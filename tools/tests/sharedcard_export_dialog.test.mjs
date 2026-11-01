@@ -1,4 +1,4 @@
-/** 「导出账面明细账」的弹窗：期间在弹窗里设，导完再导（2026-11-01，用户批注）。
+/** 共享卡两个卡级导出的期间弹窗：账面明细账与整卡流水明细（2026-11-01）。
  *
  * 跑的是**构建产物**（plugins/com.cwq.sharedcard/frontend/index.js）——
  * 那一版走的是白名单渲染器 sharedCardSafeReplace：弹窗的标签或属性
@@ -56,6 +56,24 @@ page.on('pageerror', e => errors.push(e.message));
 try {
   await page.goto(`http://127.0.0.1:${server.address().port}`);
   await page.locator('[data-tab="members"]').click();
+  // 两颗导出按钮必须并排；先补的「导出流水明细」在「导出账面明细账」左边。
+  assert.deepEqual(await page.locator('.scv-toolbar button').allTextContents(),
+    ['查看归属冲突', '导出流水明细', '导出账面明细账', '管理成员']);
+
+  await page.locator('[data-action="flow-export-open"]').click();
+  const flowDialog = page.getByRole('dialog', { name: '导出流水明细' });
+  await flowDialog.waitFor();
+  assert.equal(await page.evaluate(() => document.activeElement?.getAttribute('aria-label')), '导出流水明细');
+  // 流水出口按银行月份选，默认当前月份，不拿账面月份凑。
+  assert.equal(await page.locator('[data-field="exportFrom"]').inputValue(), '2026-09');
+  assert.equal(await page.locator('[data-field="exportTo"]').inputValue(), '2026-09');
+  await page.locator('[data-action="export-confirm"]').click();
+  const flowCalls = (await page.evaluate(() => window.__calls))
+    .filter(call => call.url.includes('flow-export'));
+  assert.equal(flowCalls.length, 1, '没有发出流水导出请求');
+  assert.equal(flowCalls[0].params.months, '2026-09', JSON.stringify(flowCalls[0].params));
+  assert.equal(await page.getByRole('dialog').count(), 0, '流水导完弹窗还开着');
+
   await page.locator('[data-action="export-open"]').click();
   const dialog = page.getByRole('dialog', { name: '导出账面明细账' });
   await dialog.waitFor();
@@ -93,7 +111,7 @@ try {
   assert((await empty.getByRole('dialog').innerText()).includes('还没有账面期间可导出'));
   await empty.close();
 
-  console.log(JSON.stringify({ passed: ['导出期间在弹窗里选，选完把 months 传给后端', '起止颠倒不导出', '没有账面期间时说清为什么'], calls }, null, 2));
+  console.log(JSON.stringify({ passed: ['流水与账面导出并排', '流水出口按银行月份选并传 months', '账面期间在弹窗里选并把 months 传给后端', '起止颠倒不导出', '没有账面期间时说清为什么'], calls }, null, 2));
 } finally {
   await browser.close();
   server.close();

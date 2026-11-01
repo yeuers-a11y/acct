@@ -163,6 +163,8 @@ def build():
     style.write_text(old_style + '\n\n/* === Shared-card continuity bundle === */\n' + css)
     manifest_path = PLUGIN / 'plugin.json'
     manifest = json.loads(manifest_path.read_text())
+    # 2.1.17：在「导出账面明细账」旁补回「导出流水明细」（2026-11-01，用户批注）——
+    # 导出整卡连续银行线；期间按银行月份选，重叠来源沿用资金线口径合并。
     # 2.1.16：「导出账面明细账」改成**弹窗里设导出期间**（2026-11-01，用户批注）——
     # 原来一点就导，导的是哪几个月由后端默认（最新一份对账单的匹配月份）说了算；
     # 现在先弹出起始/截止期间两个下拉，选完再导。
@@ -211,12 +213,12 @@ def build():
     # 两边表头横向对齐。
     # **必须升版本** —— 宿主只接受「更高版本」的升级，同版本重装会被
     # DOWNGRADE_OR_REPLAY_REJECTED 挡掉。
-    manifest['version'] = '2.1.16'
+    manifest['version'] = '2.1.17'
     # **2.1.0 起要用宿主 SDK 1.5.0**（跨账套一次读）。装到旧宿主上会被
     # 宿主在**安装时**按区间挡掉，并说清「请先更新宿主」—— 比装上了却
     # 一路报 TypeError 好。
     manifest['api_version'] = '>=1.5.0 <2.0.0'
-    manifest['description'] = '以银行卡为主线接续原始对账单，保留交叠来源；账面按宿主账簿引擎连接跨期余额与逐笔凭证。支持跨月、多笔同向等额人工核对、原子占用与撤销、归属冲突复核、限高可搜索月份选择。核对记录单独成页；确认核对只算被选中那本账；跨账套一次读，读的次数不再随账套数涨。只对账，不制证。'
+    manifest['description'] = '以银行卡为主线接续原始对账单，保留交叠来源；账面按宿主账簿引擎连接跨期余额与逐笔凭证。支持跨月、多笔同向等额人工核对、原子占用与撤销、归属冲突复核、限高可搜索月份选择，以及按期间导出账面明细账和整卡流水明细。核对记录单独成页；确认核对只算被选中那本账；跨账套一次读，读的次数不再随账套数涨。只对账，不制证。'
     if not any(t['name'] == 'plugin_275b391c351a_recon' for t in manifest['tables']):
         manifest['tables'].append({'name': 'plugin_275b391c351a_recon', 'schema': 'public', 'scope': 'book'})
     manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + '\n')
@@ -269,35 +271,34 @@ LIVE_EVENTS = r'''
     finally{writing=false;root.removeAttribute('aria-busy');render();}
   }
   function saveOwner(id, book) {if(book)return liveWrite(()=>host.api.post(`/cards/${D.card.id}/ownership`,{tx_id:id,book_id:Number(book)}),'归属已保存；原有归属证据完整保留。');}
-  // **导出账面明细账**：对账单明细那一页删了，但这个导出是**卡级**的 ——
-  // 导的是这张卡登记在各成员账套上的现金科目明细账，功能要留下。
-  //
-  // **期间在弹窗里设**（2026-11-01，用户批注）：``months`` 传界面上选的那几个月
-  // （逗号分隔）；不传就是后端那个默认口径（最新一份对账单的匹配月份）。
+  // **两个卡级导出**：账面明细账走宿主明细账；流水明细走整卡连续银行线。
+  // 期间都在弹窗里设（2026-11-01，用户批注），``months`` 传逗号分隔的月份。
   // 文件是宿主生成的真 xlsx（插件沙箱只能读、不能造 xlsx），这里拿到的是
   // base64，转成 Blob 交给浏览器下载。
-  async function exportLedger(months){
+  async function downloadExport(path,months,fallback,label){
     try{
-      const body=await host.api.get(`/cards/${D.card.id}/ledger-export`,months?{months}:undefined);
+      const body=await host.api.get(path,months?{months}:undefined);
       const binary=atob(body.content_base64||'');
       const bytes=new Uint8Array(binary.length);
       for(let index=0;index<binary.length;index++)bytes[index]=binary.charCodeAt(index);
       const blob=new Blob([bytes],{type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'});
       const url=URL.createObjectURL(blob);
-      const link=document.createElement('a');link.href=url;link.download=body.filename||'共享卡账面明细账.xlsx';
+      const link=document.createElement('a');link.href=url;link.download=body.filename||fallback;
       document.body.appendChild(link);link.click();link.remove();URL.revokeObjectURL(url);
       // **有话要说就说在下载之后**：某本账缺期间、某个科目不存在 ——
       // 这些话不能只藏在文件里。
       const notes=body.notes||[];
-      setMessage(notes.length?notes.join('\n'):'已导出账面明细账。',notes.length>0);
+      setMessage(notes.length?notes.join('\n'):`已导出${label}。`,notes.length>0);
       render();
     }catch(error){setMessage(String(error?.message||error),true);render();}
   }
+  function exportLedger(months){return downloadExport(`/cards/${D.card.id}/ledger-export`,months,'共享卡账面明细账.xlsx','账面明细账');}
+  function exportFlow(months){return downloadExport(`/cards/${D.card.id}/flow-export`,months,'共享卡流水明细.xlsx','流水明细');}
   root.addEventListener('change',event=>{if(event.target.dataset.ownerTx){event.stopImmediatePropagation();saveOwner(event.target.dataset.ownerTx,event.target.value);}},true);
   root.addEventListener('click',event=>{
     const control=event.target.closest('[data-action]');if(!control||control.disabled)return;
     const action=control.dataset.action;
-    if(!['confirm','revoke','resolve-owner','import','export-open','export-cancel','export-confirm','back','manage-files','manage-members'].includes(action))return;
+    if(!['confirm','revoke','resolve-owner','import','export-open','flow-export-open','export-cancel','export-confirm','back','manage-files','manage-members'].includes(action))return;
     event.stopImmediatePropagation();event.preventDefault();
     if(action==='back'){manage('back');return;}
     if(action==='manage-files'){manage('files');return;}
@@ -309,22 +310,19 @@ LIVE_EVENTS = r'''
         result=>{const group=result&&result.group;if(!group)return;patchGroups([...(D.groups||[]),group]);state.selectedBank.clear();state.selectedEntries.clear();});
     }else if(action==='revoke')liveWrite(()=>host.api.delete(`/cards/${D.card.id}/reconciliations/${control.dataset.group}`),'关联已撤销；两侧恢复待核对，原始资料和确认历史保留。',
         result=>{const id=Number(control.dataset.group);patchGroups((D.groups||[]).filter(g=>Number(g.id)!==id));patchHistory(result&&result.group);});
-    else if(action==='export-open'){
-      const picked=exportDefaultMonths().filter(m=>ledgerChoices.includes(m));
-      state.exportFrom=picked[0]||ledgerChoices.at(-1)||'';
-      state.exportTo=picked.at(-1)||ledgerChoices.at(-1)||'';
-      state.exportOpen=true;render();
+    else if(action==='export-open'||action==='flow-export-open'){
+      openExport(action==='flow-export-open'?'flow':'ledger');render();
       // 焦点挪进弹窗：不然焦点掉回页面顶上，键盘走不到那两个下拉。
       root.querySelector('.scv-modal-panel')?.focus();return;}
     else if(action==='export-cancel'){state.exportOpen=false;render();return;}
     else if(action==='export-confirm'){
-      const from=state.exportFrom,to=state.exportTo;
-      if(!from||!to){setMessage('没有可导出的账面期间。',true);render();return;}
+      const from=state.exportFrom,to=state.exportTo,kind=state.exportKind;
+      if(!from||!to){setMessage(kind==='flow'?'没有可导出的银行流水期间。':'没有可导出的账面期间。',true);render();return;}
       if(from>to){setMessage('起始期间不能晚于截止期间。',true);render();return;}
-      // **只传有账的那几个月**：中间没有的月份导不出来，写进去只会变成
-      // 「账套没有这个期间」的一串提醒。
-      const months=ledgerChoices.filter(m=>m>=from&&m<=to);
-      state.exportOpen=false;render();exportLedger(months.join(','));return;}
+      // **只传这个出口有数据的那几个月**：另一个出口的月份不能混进来。
+      const months=exportChoices().filter(m=>m>=from&&m<=to);
+      state.exportOpen=false;render();
+      (kind==='flow'?exportFlow:exportLedger)(months.join(','));return;}
     else if(action==='import'){
       const input=document.createElement('input');input.type='file';input.accept='.xlsx,.xls,.csv,.pdf';
       input.addEventListener('change',()=>{const file=input.files?.[0];if(file)liveWrite(async()=>{const result=await host.api.upload(`/cards/${D.card.id}/statements`,file);if((result.diagnosis||[]).length)throw new Error('原件已接收，请在原始资料核实解析诊断：'+result.diagnosis.join('；'));},'对账单已导入，资金线和原件来源已更新。');});input.click();

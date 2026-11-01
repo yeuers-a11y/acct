@@ -336,6 +336,8 @@ def test_插件不再声明凭证权限(shared, client, auth, db):
     # 「导出账面明细账」挪到「成员账套」那一页。
     # 2.1.10：资金线**自己把差额和断点说出来** —— 生产上「首笔前 + 收入 − 支出
     # ≠ 末笔后」（差额 92,674.65），页面上只有四个数字，没有任何提示。
+    # 2.1.17：在「导出账面明细账」旁补回「导出流水明细」—— 按银行月份
+    # 导出整卡连续资金线，重叠来源合并，金额、余额与归属账套保留。
     # 2.1.16：「导出账面明细账」改成**弹窗里设导出期间**（2026-11-01，用户批注）——
     # 原来一点就导，导哪几个月由后端默认（最新一份对账单的匹配月份）说了算；
     # 现在先弹出起始/截止期间两个下拉，选完再导。弹窗的默认值跟原来的
@@ -354,7 +356,7 @@ def test_插件不再声明凭证权限(shared, client, auth, db):
     # 2.1.11：月份栏去掉那条横排的月份按钮条（14 个月挤一行，右边几个被
     # 容器截断），只留「跳转月份」下拉，笔数搬进选项文字。
     # 版本号跟着走，别让它停在老版本上假装还是老插件。
-    assert registry.version == "2.1.16", registry.version
+    assert registry.version == "2.1.17", registry.version
 
 
 def test_卡可以删(shared, client, auth, loaded, cash_subjects):
@@ -2039,6 +2041,47 @@ def test_导出账面明细账按指定期间(shared, client, auth, db, admin_us
     assert periods({"months": "2026-09"}) == {"2026-09"}
     # 不指定期间 = 原来那个默认口径（这份对账单覆盖 2026-09）。
     assert periods({}) == {"2026-09"}
+
+
+def test_导出流水明细按指定期间包含整卡连续资金线(shared, client, auth, loaded):
+    """「导出流水明细」是卡级连续银行线，不是单份对账单的原始行。
+
+    指定月份后只保留银行日期落在该月的交易；重叠来源先由资金线口径合并，
+    导出列同时保留金额、交易后余额与归属账套，方便直接拿去向出纳核对。
+    """
+    import io
+
+    import openpyxl
+
+    export = _json(client.get(shared + f"/cards/{loaded['card_id']}/flow-export",
+                              headers=auth, params={"months": "2026-09"}))
+    assert export["filename"].endswith("_流水明细_2026-09.xlsx"), export["filename"]
+    workbook = openpyxl.load_workbook(io.BytesIO(base64.b64decode(export["content_base64"])))
+    sheet = workbook.active
+    assert sheet.title == "流水明细"
+    titles = [cell.value for cell in sheet[1]]
+    assert titles == ["序号", "日期", "时间", "方向", "金额", "余额",
+                      "对方户名", "摘要", "用途", "归属账套", "来源份数"], titles
+
+    columns = {title: index + 1 for index, title in enumerate(titles)}
+    dates = [sheet.cell(row=row, column=columns["日期"]).value
+             for row in range(2, sheet.max_row + 1)]
+    # 样例一份对账单 5 行、没有重叠；工作台上的资金线也是这 5 笔。
+    assert len(dates) == 5, dates
+    assert all(str(value)[:7] == "2026-09" for value in dates), dates
+    directions = {sheet.cell(row=row, column=columns["方向"]).value
+                  for row in range(2, sheet.max_row + 1)}
+    assert directions == {"收入", "支出"}, directions
+    amounts = [sheet.cell(row=row, column=columns["金额"]).value
+               for row in range(2, sheet.max_row + 1)]
+    assert all(isinstance(value, (int, float)) and value > 0 for value in amounts), amounts
+    assert {sheet.cell(row=row, column=columns["来源份数"]).value
+            for row in range(2, sheet.max_row + 1)} == {1}
+
+    missing = client.get(shared + f"/cards/{loaded['card_id']}/flow-export",
+                         headers=auth, params={"months": "2026-08"})
+    assert missing.status_code == 422, missing.text
+    assert "没有银行流水" in missing.json()["detail"], missing.text
 
 
 def test_老宿主不认窗口参数时退回旧口径(shared, client, auth, prescreen_ready):
