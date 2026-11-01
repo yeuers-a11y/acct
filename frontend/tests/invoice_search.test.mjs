@@ -88,9 +88,24 @@ t('输入框弹性占满横向宽度（右边不留一大块空白）', () => {
   assert.match(SEARCH, /\.search-bar :deep\(\.el-input\) \{ flex: 1 1/)
 })
 
+console.log('== 列宽 ==')
+
+t('「对方单位」比「凭证号」宽（用户 2026-11-01：对方单位加宽、凭证号收窄）', () => {
+  const w = (label) => {
+    const m = SEARCH.match(new RegExp(`label="${label}"[^>]*width="(\\d+)"`))
+    assert.ok(m, `找不到 ${label} 列的宽度`)
+    return Number(m[1])
+  }
+  assert.ok(w('对方单位') > w('凭证号'), '对方单位应该比凭证号宽')
+})
+
+t('「来源批次」用 min-width：它当弹性列，表格才铺满容器（右边不留白带）', () => {
+  assert.match(SEARCH, /label="来源批次" min-width="\d+"/)
+})
+
 console.log('== 展开行上方没有空白 ==')
 
-t('展开单元格的上下内边距去掉（element-plus 默认 20px）', () => {
+t('展开单元格的四周内边距去掉（element-plus 默认 20px 50px）', () => {
   assert.match(SEARCH, /\.el-table__expanded-cell\) \{ padding: 0/)
 })
 

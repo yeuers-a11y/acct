@@ -75,17 +75,22 @@
           980px 出头。列宽按各自要显示的最长内容定死，十列加起来不许超过它 ——
           超了就出横向滚动条，「来源批次」被推到看不见的地方，而那一列正是
           「这张票是哪一批的」—— 用户以为系统里没有。
+
+          **「来源批次」用 min-width 而不是 width**：定死宽度的列加起来比容器窄，
+          表格右边就会空出**一条白带**（用户 2026-11-01：「还有这个空白区域」）。
+          留一列当**弹性列**，多出来的宽度全给它 —— 表格正好铺满容器，窗口怎么
+          变都不留白带（宽度不够时才按 min-width 收缩，然后出横向滚动条）。
         -->
         <el-table-column prop="invoice_no" label="发票号" width="180" show-overflow-tooltip />
         <el-table-column prop="issue_date" label="开票日期" width="100" />
         <el-table-column label="类型" width="56" align="center">
           <template #default="{ row }">{{ typeText(row.invoice_type) }}</template>
         </el-table-column>
-        <el-table-column prop="counterparty" label="对方单位" width="120" show-overflow-tooltip />
+        <el-table-column prop="counterparty" label="对方单位" width="160" show-overflow-tooltip />
         <el-table-column label="价税合计" width="96" align="right">
           <template #default="{ row }">{{ row.total_incl_tax }}</template>
         </el-table-column>
-        <el-table-column label="凭证号" width="92">
+        <el-table-column label="凭证号" width="72">
           <template #default="{ row }">{{ row.voucher_no || '未入账' }}</template>
         </el-table-column>
         <el-table-column label="状态" width="76" align="center">
@@ -93,7 +98,7 @@
             <el-tag size="small" :type="statusTag(row.status)">{{ statusText(row.status) }}</el-tag>
           </template>
         </el-table-column>
-        <el-table-column prop="batch_filename" label="来源批次" width="104" show-overflow-tooltip />
+        <el-table-column prop="batch_filename" label="来源批次" min-width="96" show-overflow-tooltip />
         <!--
           「查看」= **看这张票长什么样**（用户 2026-11-01）。
           不是跳去批次页 —— 批次页给的是「这一批有多少张票」，看不出
@@ -281,11 +286,12 @@ load()
 .search-bar :deep(.el-button) { flex: 0 0 auto; }
 .search-hint { margin: 8px 0 12px; font-size: 12px; line-height: 1.7; }
 /*
-  摊开的票面明细**贴着**上一行：element-plus 默认给展开单元格 20px 50px 的
-  内边距，上面那一圈空白看着像表格里多了一行空行。
-  左右的 50px 留着 —— 明细表要对齐「发票号」列，也避开右侧固定的「操作」列。
+  摊开的票面明细**贴着**上一行、**顶到两边**：element-plus 默认给展开单元格
+  20px 50px 的内边距 —— 上面那一圈空白看着像表格里多了一行空行，左右那两片
+  更是没人要（用户 2026-11-01：「两侧留空白区域做什么」）。
+  明细表自己画边线，靠边不影响它跟表格外框对齐。
 */
-.invoice-search :deep(.el-table__expanded-cell) { padding: 0 50px; }
+.invoice-search :deep(.el-table__expanded-cell) { padding: 0; }
 /* 摊开的票面明细：原生表格，样式照批次页那张「已忽略明细表」。 */
 .detail-table { width: 100%; border-collapse: collapse; font-size: 12px; }
 .detail-table th, .detail-table td { border: 1px solid #ebeef5; padding: 5px 8px; text-align: left; }
