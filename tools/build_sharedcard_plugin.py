@@ -41,6 +41,48 @@ def build():
         if name == 'assign' and '所选交易已有核对关系' not in block:
             block = block.replace('        wanted = {int(item) for item in row_ids}\n', '        wanted = {int(item) for item in row_ids}\n        if any(r["kind"] == "CLAIM" and r.get("bank_row_id") in wanted for r in _recon_rows(ctx, stmt["card_id"], books)):\n            _fail("所选交易已有核对关系，请先在工作台撤销。", 409)\n', 1)
         legacy = legacy[:start] + block + legacy[end:]
+    # 流水行翻页**按主键读、按 seq 排**（2026-11-01）。
+    #
+    # ``seq`` 只在**一份对账单内**唯一。一次读几十份对账单时，同一个 ``seq``
+    # 有几十行并列，并列行的先后由数据库决定 —— 同样的查询两次可以给出不同
+    # 顺序，于是 ``offset/limit`` 翻页会**重复读到某些行、又漏掉另一些**。
+    # 一进一出正好抵消，行数不变，看着「行数对得上」，实际拿到的是一份
+    # **有重复、有缺失**的表：资金线的收入/支出因此对不上，余额链断在断点上。
+    #
+    # 生产实测（兴业银行那张卡，30 份对账单、2189 行）：按 ``seq`` 翻页读出
+    # 2189 行，其中 **13 行重复、13 行漏掉**；改按主键翻页，2189 行不多不少，
+    # 重复与漏掉都是 0。
+    #
+    # 宿主那边也补了主键兜底排序键（``_order_clauses``），两边都做：这一边
+    # 让插件在**老宿主**上也稳，宿主那一边护住所有插件。
+    #
+    # 次序仍在 Python 里按 ``seq`` 排（``sort_key``），模型看到的顺序与从前一致。
+    ROW_PAGE_NOTE = (
+        "    # **翻页按主键读、按 ``seq`` 排**（2026-11-01）：``seq`` 只在**一份对账单内**\n"
+        "    # 唯一，一次读几十份时同一个 ``seq`` 有几十行并列，并列行的次序由数据库\n"
+        "    # 决定 —— 两次查询可以给出不同顺序，``offset/limit`` 翻页于是重复读到某些行、\n"
+        "    # 又漏掉另一些（行数不变，看着「行数对得上」，实际有重复也有缺失）。\n"
+        "    # 生产实测：30 份对账单 2189 行，按 ``seq`` 翻页 13 行重复、13 行漏掉。\n"
+        "    # 次序仍在 Python 里按 ``seq`` 排，模型看到的顺序与从前一致。\n"
+    )
+    # 注释插在**两个函数之前**（它讲的是这两个函数合起来的事）。
+    #
+    # 判据必须扫**整段 legacy**：注释是插在 ``def`` **前面**的，而下面那个
+    # 循环只看「def 到下一个 def」之间的块 —— 永远扫不到它，于是**每跑一次
+    # 构建就多插一份**。踩过一次：连跑两遍构建，注释在文件里堆到 8 份。
+    # 构建脚本必须是幂等的：跑两遍，输出必须逐字相同。
+    if '翻页按主键读' not in legacy:
+        start = legacy.index('def _stmt_rows(')
+        legacy = legacy[:start] + ROW_PAGE_NOTE + legacy[start:]
+    for name in ('_stmt_rows', '_stmt_rows_many'):
+        start = legacy.index('def ' + name + '(')
+        end = legacy.find('\ndef ', start + 1)
+        if end < 0:
+            end = len(legacy)
+        block = legacy[start:end]
+        if 'order_by="seq"' in block:
+            block = block.replace('order_by="seq"', 'order_by="id"')
+        legacy = legacy[:start] + block + legacy[end:]
     projection = (ROOT / 'tools/sharedcard_redesign.py').read_text()
     projection = projection[projection.index('def cents('):projection.index('\ndef write_private(')]
     adapter = (ROOT / 'tools/sharedcard_live.py').read_text()
@@ -91,7 +133,7 @@ def build():
     html = html.replace('<span class="scv-preview-tag">流程预览</span>', '<span class="scv-preview-tag">2.0 连续资金线</span>')
     html = html.replace('确认与撤销仅在本页演示', '核对关系持久保存 · 原件与凭证可追溯')
     css = css.replace('var(--scv-panel,#fff)', 'var(--scv-surface,#fff)').replace('var(--scv-border,#d8dde5)', 'var(--scv-line,#d8dde5)')
-    css += '\n#shared-card-v2{overflow:visible}#shared-card-v2[aria-busy=true]{opacity:.7;pointer-events:none}#shared-card-v2 .scv-month{flex:0 0 auto;min-width:65px}#shared-card-v2 .scv-months{display:flex;flex-wrap:nowrap;overflow-x:auto}#shared-card-v2 .scv-appbar{display:none}\n'
+    css += '\n#shared-card-v2{overflow:visible}#shared-card-v2[aria-busy=true]{opacity:.7;pointer-events:none}#shared-card-v2 .scv-appbar{display:none}\n'
     css += '#shared-card-v2 .scv-root-message{padding:24px}#shared-card-v2 .scv-period-search{width:150px;margin:8px 0}\n'
     front = PLUGIN / 'frontend/index.js'
     legacy_front = (PLUGIN / 'frontend/management.js').read_text()
@@ -116,6 +158,26 @@ def build():
     style.write_text(old_style + '\n/* === Shared-card continuity bundle === */\n' + css)
     manifest_path = PLUGIN / 'plugin.json'
     manifest = json.loads(manifest_path.read_text())
+    # 2.1.13：构建卫生（2026-11-01）——
+    # 「翻页按主键读」的注释**归位到 _stmt_rows / _stmt_rows_many 之前**
+    # （它讲的是这两个函数合起来的事，原来插在两者中间，读起来像是只讲后一个），
+    # 同时修掉构建脚本**不幂等**：判据原先只看「def 到下一个 def」之间的块，
+    # 扫不到插在 def 前面的注释，于是每跑一次构建就多插一份 —— 连跑两遍，
+    # 注释在源文件里堆到 8 份。
+    # 功能与界面都没变；这一版是为了让**本地预览的包与将来发上生产的包逐字一致**
+    # （同版本、不同字节说不清哪一份被批准过）。
+    # 2.1.12：月份栏重排（2026-11-01，按用户批注）——
+    # 去掉横排的月份按钮条（14 个月挤一行，右边几个被容器截断），
+    # 只留「跳转月份」下拉、笔数搬进选项文字；
+    # 再把「跳转月份」并进「账面查找范围」那一块，两个下拉并排成一行，
+    # 读作一个整体（仍是两个下拉 —— 口径那栏是策略，合并不了）。
+    # 2.1.11：月份栏去掉那条横排的月份按钮条（2026-11-01，按用户批注）——
+    # 14 个月挤成一行，右边几个被容器截断（截图里「26.09」只露出一半），
+    # 点不着的月份等于没有。现在只留「跳转月份」下拉，笔数搬进选项文字。
+    # 2.1.10：资金线**自己把差额和断点说出来**（2026-11-01）——
+    # 生产上「首笔前 + 收入 − 支出 ≠ 末笔后」（差额 92,674.65），
+    # 页面上只有四个数字，没有任何提示，用户只能自己按计算器。
+    # 现在资金线下方直接标出差额、断点处数，并可展开看断在哪一笔。
     # 2.1.9：工作台按用户意见调整版面（去掉顶部摘要条与「原始资料」那一页、
     # 两条资金线与搜索栏互换位置、勾选不再置顶、工作台上的「查看归属冲突」
     # 跳转与「汇总收入核对」按钮、查找框与收付方向挪进「银行交易」栏头、
@@ -125,7 +187,7 @@ def build():
     # 两边表头横向对齐。
     # **必须升版本** —— 宿主只接受「更高版本」的升级，同版本重装会被
     # DOWNGRADE_OR_REPLAY_REJECTED 挡掉。
-    manifest['version'] = '2.1.9'
+    manifest['version'] = '2.1.13'
     # **2.1.0 起要用宿主 SDK 1.5.0**（跨账套一次读）。装到旧宿主上会被
     # 宿主在**安装时**按区间挡掉，并说清「请先更新宿主」—— 比装上了却
     # 一路报 TypeError 好。

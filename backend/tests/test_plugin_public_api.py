@@ -494,6 +494,81 @@ def test_plugin_data_read_supports_filter_paging_and_count(plugin_env, client, a
     assert r.json() == []
 
 
+def test_插件排序补主键兜底键_翻页的排序键必须唯一():
+    """``offset/limit`` 翻页要求**排序键唯一**。
+
+    只按插件给的字段排，值相同的行谁在前由数据库决定；同样的查询两次可以
+    给出不同顺序，于是翻页会**重复读到某些行、又漏掉另一些** —— 行数不变
+    （一进一出正好抵消），看着「行数对得上」，实际拿到的是一份有重复、
+    有缺失的表。
+
+    生产实测（共享卡插件，30 份对账单 2189 行）：按 ``seq`` 翻页读出 2189 行，
+    其中 **13 行重复、13 行漏掉**；资金线因此对不上，差额 92,674.65。
+
+    所以宿主在插件给的排序字段后面**补上主键**做兜底排序键 ——
+    插件给的排序语义不变，翻页变确定。
+    """
+    import sqlalchemy as sa
+    from app.plugins.public_api import _order_clauses
+    meta = sa.MetaData()
+    table = sa.Table('probe_items', meta,
+                      sa.Column('id', sa.Integer(), primary_key=True),
+                      sa.Column('label', sa.String(120)))
+    # 排序列不唯一 → 主键补在最后。
+    assert [str(c) for c in _order_clauses(table, 'label')] == ['probe_items.label ASC', 'probe_items.id ASC']
+    # 插件已经按主键排 → 不再追加（追加也不改变顺序，但要少一条 SQL 项）。
+    assert [str(c) for c in _order_clauses(table, 'id desc')] == ['probe_items.id DESC']
+    # 不指定排序 → 就是主键。
+    assert [str(c) for c in _order_clauses(table, None)] == ['probe_items.id']
+
+
+def test_按不唯一的字段翻页_读到的行不多也不少(plugin_env, client, auth, plain_auth, plain_user, book, db):
+    """排序列不唯一时翻页，**每一行恰好读到一次**。
+
+    这是上一条那条规则的实际后果：共享卡插件按 ``seq`` 读流水行，
+    ``seq`` 只在**一份对账单内**唯一（30 份对账单就有 30 个 seq=1），
+    按它翻页就出现了「13 行重复、13 行漏掉」。
+
+    这里造同一形状的表：``label`` 只有 20 个取值、620 行，按它翻两页。
+    """
+    from sqlalchemy import text
+    build, restart = plugin_env
+    pid = 'com.test.tiepaging'
+    name = table_prefix(pid) + 'items'
+    code = f'''def register(registrar, ctx):
+    def rows(book_id: int, payload: dict):
+        return ctx.data.read("{name}", book_id=book_id, limit=payload.get("limit", 100),
+            offset=payload.get("offset", 0), where=payload.get("where"), order_by=payload.get("order_by"))
+    registrar.post("/rows", rows)
+'''.encode()
+    raw, manifest, _, _ = build(plugin_id=pid, tables=True,
+        files={'backend/main.py': code, 'frontend/index.js': b'export default host => ({render: () => host.h("div")});'},
+        edit=lambda m: m.update(permissions=['plugin_data:rw', 'book:read']))
+    assert client.post('/api/system/plugins/install', files={'file': ('tie.cwp', raw)}, headers=auth).status_code == 200
+    restart()
+    assert client.put(f'/api/system/plugins/{pid}/users', headers=auth, json={'user_ids': [plain_user.id]}).status_code == 200
+    link = UserBook(user_id=plain_user.id, book_id=book.id, role='ACCOUNTANT')
+    db.add(link); db.commit()
+
+    total = 620
+    db.execute(text(f'INSERT INTO {name} (book_id, label) VALUES (:b, :l)'),
+               [{'b': book.id, 'l': f'group-{index % 20}'} for index in range(total)])
+    db.commit()
+
+    path = f'/api/plugins/{pid}'
+    seen, pages = [], []
+    for offset in (0, 500):
+        r = client.post(path + '/rows', params={'book_id': book.id},
+                        json={'limit': 500, 'offset': offset, 'order_by': 'label'}, headers=plain_auth)
+        assert r.status_code == 200, r.text
+        page = r.json()
+        pages.append(len(page))
+        seen.extend(row['id'] for row in page)
+    assert pages == [500, 120], pages
+    assert len(seen) == total, f'翻页读到的行数不对：{len(seen)} != {total}'
+    assert len(set(seen)) == total, '翻页读到了重复的行 —— 排序键不唯一，翻页不稳定'
+
+
 def test_插件表反射只做一次_重复读不再反射(plugin_env, client, auth, plain_auth, plain_user, book, db, monkeypatch):
     """同一张表**只反射一次**，之后复用。
 

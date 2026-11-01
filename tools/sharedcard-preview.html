@@ -60,10 +60,6 @@
 #shared-card-v2 .scv-navigation button {border:0;border-bottom:2px solid transparent;background:transparent;padding:10px 0;color:var(--scv-muted)}
 #shared-card-v2 .scv-navigation button[aria-current="page"] {color:var(--scv-blue);border-color:var(--scv-blue);font-weight:500}
 #shared-card-v2 #scv-content {padding:16px 22px 20px;min-width:0}
-#shared-card-v2 .scv-months {display:grid;grid-template-columns:repeat(13,minmax(0,1fr));gap:3px;margin-bottom:13px}
-#shared-card-v2 .scv-month {border:1px solid transparent;background:transparent;padding:7px 2px;border-radius:5px;display:flex;flex-direction:column;align-items:center;gap:2px;min-width:0;white-space:nowrap}
-#shared-card-v2 .scv-month .scv-small {color:var(--scv-muted)}
-#shared-card-v2 .scv-month[aria-pressed="true"] {background:var(--scv-blue-soft);border-color:var(--scv-blue);color:var(--scv-blue)}
 #shared-card-v2 .scv-panel {background:var(--scv-surface);border:1px solid var(--scv-line);border-radius:7px;min-width:0}
 #shared-card-v2 .scv-panel-head {padding:11px 13px;border-bottom:1px solid var(--scv-line);display:flex;align-items:center;gap:10px;justify-content:space-between;flex-wrap:wrap}
 #shared-card-v2 .scv-panel-body {padding:13px}
@@ -94,6 +90,8 @@
 #shared-card-v2 .scv-page {display:flex;justify-content:space-between;align-items:center;gap:8px;padding:9px 12px;border-top:1px solid var(--scv-line);color:var(--scv-muted);font-size:11px;flex-wrap:wrap}
 #shared-card-v2 .scv-page .scv-button {min-height:27px;padding:3px 8px;font-size:11px}
 #shared-card-v2 .scv-scope {padding:12px 13px;margin-bottom:12px;border:1px solid var(--scv-line);border-radius:6px;background:var(--scv-surface)}
+#shared-card-v2 .scv-scope-controls {gap:14px;flex-wrap:wrap;align-items:center}
+#shared-card-v2 .scv-scope-field {display:inline-flex;align-items:center;gap:6px;white-space:nowrap;color:var(--scv-muted);font-size:12px}
 #shared-card-v2 .scv-scope-chips {display:flex;gap:5px;flex-wrap:wrap;margin-top:9px}
 #shared-card-v2 .scv-scope-chip {background:transparent;border:1px solid var(--scv-line);border-radius:4px;padding:3px 7px;color:var(--scv-muted);font-size:11px}
 #shared-card-v2 .scv-scope-chip[aria-pressed="true"] {background:var(--scv-blue-soft);border-color:var(--scv-blue);color:var(--scv-blue)}
@@ -136,6 +134,9 @@
 #shared-card-v2 .scv-notice {padding:10px 12px;border-radius:5px;background:var(--scv-blue-soft);color:var(--scv-text);font-size:12px;line-height:1.65;margin-bottom:11px}
 #shared-card-v2 .scv-notice-warn {background:var(--scv-amber-soft)}
 #shared-card-v2 .scv-notice-danger {background:var(--scv-red-soft)}
+#shared-card-v2 .scv-chain-gaps {display:flex;flex-direction:column;gap:4px;margin:7px 0}
+#shared-card-v2 .scv-chain-gap {display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;font-size:11px}
+#shared-card-v2 .scv-chain-gap .scv-number {font-variant-numeric:tabular-nums;white-space:nowrap}
 #shared-card-v2 .scv-empty {padding:25px 15px;text-align:center;color:var(--scv-muted)}
 #shared-card-v2 .scv-empty p {margin-top:5px;font-size:11px}
 #shared-card-v2 #scv-message:not(:empty) {padding:9px 22px;background:var(--scv-green-soft);color:var(--scv-green);border-top:1px solid var(--scv-line)}
@@ -151,7 +152,6 @@
 #shared-card-v2 [hidden] {display:none!important}
 #shared-card-v2[data-density="relaxed"] td,#shared-card-v2[data-density="relaxed"] th {padding-top:13px;padding-bottom:13px}
 @media(max-width:800px) {
-  #shared-card-v2 .scv-months {grid-template-columns:repeat(7,minmax(0,1fr))}
   #shared-card-v2 .scv-work-grid {grid-template-columns:minmax(0,1fr)}
   #shared-card-v2 .scv-dual-summary {grid-template-columns:minmax(0,1fr)}
   #shared-card-v2 .scv-equation {gap:6px}
@@ -167,7 +167,6 @@
   #shared-card-v2 .scv-equation-value {font-size:18px}
   #shared-card-v2 .scv-navigation {padding:0 12px;gap:18px}
   #shared-card-v2 #scv-content {padding:12px}
-  #shared-card-v2 .scv-months {grid-template-columns:repeat(5,minmax(0,1fr))}
   #shared-card-v2 .scv-import-panel {margin:12px 12px 0}
   #shared-card-v2 .scv-selection-sums {gap:16px}
   #shared-card-v2 .scv-source-line {grid-template-columns:minmax(0,1fr)}
@@ -180,8 +179,8 @@
   #shared-card-v2 input[type="checkbox"] {width:22px;height:22px}
 }
 
-#shared-card-v2 .scv-combobox{position:relative;display:inline-block;min-width:125px;max-width:100%}#shared-card-v2 .scv-combobox-input{width:100%;padding-right:24px;background-image:linear-gradient(45deg,transparent 50%,currentColor 50%),linear-gradient(135deg,currentColor 50%,transparent 50%);background-position:calc(100% - 14px) 50%,calc(100% - 10px) 50%;background-size:4px 4px;background-repeat:no-repeat}#shared-card-v2 .scv-combobox-options{position:absolute;top:calc(100% + 4px);left:0;z-index:50;min-width:100%;width:max-content;max-width:min(340px,80vw);max-height:240px;overflow-y:auto;overscroll-behavior:contain;background:var(--scv-surface,#fff);color:var(--scv-text,#222);border:1px solid var(--scv-line,#d8dde5);border-radius:8px;box-shadow:0 8px 28px #0002;padding:4px}#shared-card-v2 .scv-combobox-options[hidden]{display:none}#shared-card-v2 .scv-combobox-option{padding:8px 12px;cursor:pointer;white-space:nowrap;border-radius:4px}#shared-card-v2 .scv-combobox-option:hover,#shared-card-v2 .scv-combobox-option.is-active{background:var(--scv-blue-soft,#e9f2ff)}#shared-card-v2 .scv-combobox-option[aria-selected=true]{font-weight:600}#shared-card-v2 .scv-combobox-empty{padding:10px;color:var(--scv-muted,#778)}#shared-card-v2 .scv-scope-chips{max-height:128px;overflow-y:auto}#shared-card-v2 .scv-months{display:flex;flex-wrap:nowrap;overflow-x:auto;max-width:100%}
-#shared-card-v2 .scv-month{flex:0 0 auto;min-width:65px}#shared-card-v2 .scv-period-search{width:160px;margin:8px 0}
+#shared-card-v2 .scv-combobox{position:relative;display:inline-block;min-width:125px;max-width:100%}#shared-card-v2 .scv-combobox-input{width:100%;padding-right:24px;background-image:linear-gradient(45deg,transparent 50%,currentColor 50%),linear-gradient(135deg,currentColor 50%,transparent 50%);background-position:calc(100% - 14px) 50%,calc(100% - 10px) 50%;background-size:4px 4px;background-repeat:no-repeat}#shared-card-v2 .scv-combobox-options{position:absolute;top:calc(100% + 4px);left:0;z-index:50;min-width:100%;width:max-content;max-width:min(340px,80vw);max-height:240px;overflow-y:auto;overscroll-behavior:contain;background:var(--scv-surface,#fff);color:var(--scv-text,#222);border:1px solid var(--scv-line,#d8dde5);border-radius:8px;box-shadow:0 8px 28px #0002;padding:4px}#shared-card-v2 .scv-combobox-options[hidden]{display:none}#shared-card-v2 .scv-combobox-option{padding:8px 12px;cursor:pointer;white-space:nowrap;border-radius:4px}#shared-card-v2 .scv-combobox-option:hover,#shared-card-v2 .scv-combobox-option.is-active{background:var(--scv-blue-soft,#e9f2ff)}#shared-card-v2 .scv-combobox-option[aria-selected=true]{font-weight:600}#shared-card-v2 .scv-combobox-empty{padding:10px;color:var(--scv-muted,#778)}#shared-card-v2 .scv-scope-chips{max-height:128px;overflow-y:auto}
+#shared-card-v2 .scv-period-search{width:160px;margin:8px 0}
 </style>
 <script type="application/json" id="shared-card-v2-data">__SHARED_CARD_DATA__</script>
 <script>
@@ -254,14 +253,36 @@
     window.openai.setWidgetState({modelContent:{design:'共享卡连续资金线',view:state.tab,bankMonth:state.bankMonth||'全部',ledgerMonths:state.ledgerMonths,layout:design.layout},
       privateContent:{version:1,tab:state.tab,bankMonth:state.bankMonth,policy:state.policy,ledgerMonths:state.ledgerMonths,density:design.density,layout:design.layout}}).catch(()=>{});
   }
+  // **「全部月份」在两处的写法必须一致**（2026-11-01）。
+  //
+  // modelContent 是给模型看的，用人话「全部」；privateContent 是给下一次
+  // 挂载还原用的，只能是 state.bankMonth 的原值（'' 或某个真实月份）。
+  // 原来这里把 '全部' 写进 modelContent，而 restore() 只认 '' 和 months 里的
+  // 真实月份 —— 于是「全部」这个状态还原时被静默丢弃，月份被复位到最新月。
+  // 现在还原时把「全部」翻译回 ''，两个口径对得上。
   function restore(saved) {if(saved?.version!==1)return;if(['work','records','members'].includes(saved.tab))state.tab=saved.tab;
-    if(saved.bankMonth===''||months.includes(saved.bankMonth))state.bankMonth=saved.bankMonth;
+    const savedMonth=saved.bankMonth==='全部'?'':saved.bankMonth;
+    if(savedMonth===''||months.includes(savedMonth))state.bankMonth=savedMonth;
     if(['same','previous','both','custom'].includes(saved.policy))state.policy=saved.policy;
     if(Array.isArray(saved.ledgerMonths)&&saved.ledgerMonths.length)state.ledgerMonths=saved.ledgerMonths.filter(m=>ledgerChoices.includes(m));
     state.lineMonth=state.ledgerMonths.at(-1);
     if(['columns','stack'].includes(saved.layout))design.layout=saved.layout;if(['compact','relaxed'].includes(saved.density))design.density=saved.density;}
-  function monthRail() {return `<div class="scv-toolbar"><label>跳转月份 <select class="scv-select" aria-label="跳转银行月份" data-field="bankMonth"><option value="">全部月份</option>${months.map(m=>`<option value="${m}"${state.bankMonth===m?' selected':''}>${m}</option>`).join('')}</select></label></div><div class="scv-months" aria-label="银行交易月份">${[['','全部',D.summary.transactions],...D.months.map(m=>[m.month,m.month.slice(2).replace('-','.'),m.count])].map(([value,label,count])=>`<button type="button" class="scv-month cursor-interaction" data-month="${value}" aria-label="${value||'全部月份'}，${count}笔" aria-pressed="${state.bankMonth===value}"><span>${label}</span><span class="scv-small scv-number">${count} 笔</span></button>`).join('')}</div>`;}
-  function scopeBar() {return `<section class="scv-scope" aria-label="账面查找范围"><div class="scv-row scv-spread"><div class="scv-row"><span>账面查找范围</span><select class="scv-select" aria-label="常用账面范围" data-field="policy"><option value="previous"${state.policy==='previous'?' selected':''}>银行上月</option><option value="both"${state.policy==='both'?' selected':''}>银行上月及当月</option><option value="same"${state.policy==='same'?' selected':''}>银行当月</option><option value="custom"${state.policy==='custom'?' selected':''}>自选期间</option></select><strong class="scv-number">${state.ledgerMonths.length>3?state.ledgerMonths[0]+' 至 '+state.ledgerMonths.at(-1):state.ledgerMonths.join('、')}</strong></div>${link(state.showPeriods?'收起期间':'调整期间','periods')}</div>${state.showPeriods?`<input type="search" class="scv-select scv-period-search" aria-label="查找账面期间" data-field="periodSearch" placeholder="输入年份 / 月份" value="${esc(state.periodSearch)}"><div class="scv-scope-chips">${ledgerChoices.filter(m=>m.includes(state.periodSearch.trim())).map(m=>`<button type="button" class="scv-scope-chip cursor-interaction" data-period="${m}" aria-pressed="${state.ledgerMonths.includes(m)}">${m}</button>`).join('')}</div>`:''}<div class="scv-subline">银行日期与凭证日期并列保留；调整范围只影响查找，不改账期。</div></section>`;}
+  // **月份只有下拉，没有第二条横排按钮条**（2026-11-01，按用户批注去掉）。
+  //
+  // 原来下面那条横排的月份按钮把 14 个月挤成一行，右边几个被容器截断
+  // （截图里「26.09」只露出一半），点不着的月份等于没有。
+  // 现在只留「跳转月份」下拉，**每个月的笔数搬进选项文字** ——
+  // 横排条上真正有信息量的就是那个笔数，月份本身下拉里已经有了。
+  //
+  // **「跳转月份」并进「账面查找范围」那一块**（2026-11-01，按用户批注
+  // 「这两个控件融合成一个」）。两个下拉说的是同一件事的两半：
+  // 银行侧看哪个月、账面侧按哪条口径找。拆成上下两块，用户得先看上面、
+  // 再看下面才知道现在查的是哪个月对哪几个月。现在并排在同一行里，
+  // 读作一个整体 —— 但**仍然是两个下拉**：口径那栏是策略（银行上月 /
+  // 当月 / 上月及当月 / 自选期间），月份那栏是具体月份，合并不了。
+  function monthRail() {const count=month=>month?D.months.find(m=>m.month===month)?.count:null;
+    return `<label class="scv-scope-field">跳转月份 <select class="scv-select" aria-label="跳转银行月份" data-field="bankMonth"><option value="">全部月份（${D.summary.transactions} 笔）</option>${months.map(m=>`<option value="${m}"${state.bankMonth===m?' selected':''}>${m}（${count(m)??0} 笔）</option>`).join('')}</select></label>`;}
+  function scopeBar() {return `<section class="scv-scope" aria-label="查找范围"><div class="scv-row scv-spread"><div class="scv-row scv-scope-controls">${monthRail()}<label class="scv-scope-field">账面查找范围 <select class="scv-select" aria-label="常用账面范围" data-field="policy"><option value="previous"${state.policy==='previous'?' selected':''}>银行上月</option><option value="both"${state.policy==='both'?' selected':''}>银行上月及当月</option><option value="same"${state.policy==='same'?' selected':''}>银行当月</option><option value="custom"${state.policy==='custom'?' selected':''}>自选期间</option></select></label><strong class="scv-number">${state.ledgerMonths.length>3?state.ledgerMonths[0]+' 至 '+state.ledgerMonths.at(-1):state.ledgerMonths.join('、')}</strong></div>${link(state.showPeriods?'收起期间':'调整期间','periods')}</div>${state.showPeriods?`<input type="search" class="scv-select scv-period-search" aria-label="查找账面期间" data-field="periodSearch" placeholder="输入年份 / 月份" value="${esc(state.periodSearch)}"><div class="scv-scope-chips">${ledgerChoices.filter(m=>m.includes(state.periodSearch.trim())).map(m=>`<button type="button" class="scv-scope-chip cursor-interaction" data-period="${m}" aria-pressed="${state.ledgerMonths.includes(m)}">${m}</button>`).join('')}</div>`:''}<div class="scv-subline">银行日期与凭证日期并列保留；调整范围只影响查找，不改账期。</div></section>`;}
   function searchToolbar() {return `<div class="scv-panel-tools"><label class="scv-search">${icon('search')}<input type="search" aria-label="查找银行流水" data-field="query" placeholder="用途、对方、摘要或金额" value="${esc(state.query)}"></label><select class="scv-select" aria-label="收付方向" data-field="direction">${[['ALL','全部收付'],['IN','收入'],['OUT','支出']].map(([value,label])=>`<option value="${value}"${state.direction===value?' selected':''}>${label}</option>`).join('')}</select></div>`;}
   function lanes() {const rows=bankRows(true),definitions=[['all','全部',rows.length],['candidates','有候选',rows.filter(t=>!txGroup(t.id)&&exactCandidates(t).length).length],['receipts','收款待核对',rows.filter(t=>t.direction==='IN'&&!txGroup(t.id)).length],['conflict','归属冲突',rows.filter(ownerConflict).length],['confirmed','本页已核对',rows.filter(t=>txGroup(t.id)).length]];if(state.lane==='new')definitions.push(['new','本次新增',rows.filter(t=>D.imports.at(-1).new_ids.includes(t.id)).length]);return `<div class="scv-lanes">${definitions.map(([key,label,count])=>`<button type="button" class="scv-lane cursor-interaction" data-lane="${key}" aria-pressed="${state.lane===key}">${label}<span class="scv-lane-count">${count}</span></button>`).join('')}</div>`;}
   function pagination(total,page,kind) {const last=Math.max(0,Math.ceil(total/PAGE)-1);return `<div class="scv-page"><span>${total?`${page*PAGE+1}—${Math.min(total,(page+1)*PAGE)} / ${total} ${kind==='month'?'期':'笔'}`:`0 ${kind==='month'?'期':'笔'}`}</span><div class="scv-row">${button('上一页','page',`data-kind="${kind}" data-delta="-1"`,page===0)}<span>${page+1} / ${last+1}</span>${button('下一页','page',`data-kind="${kind}" data-delta="1"`,page>=last)}</div></div>`;}
@@ -284,11 +305,31 @@
   function fundValues(values,labels=['期初','收入','支出','期末']) {
     return `<div class="scv-fund-values">${['opening','debit','credit','closing'].map((key,i)=>`<div><span>${labels[i]}</span><strong>${cash(values?.[key]??null)}</strong></div>`).join('')}</div>`;
   }
+  // **资金线自己说话** —— 页面上原来只有四个数字，「首笔前 + 收入 − 支出 ≠ 末笔后」
+  // 这件事只能靠用户自己按计算器。差额、断在哪一笔，直接摊开。
+  //
+  // 断点来自服务器算的 balance_gap（每一笔的「交易前余额」与上一笔的
+  // 「交易后余额」对不上）。它跟「差额」是两回事：差额说明差多少，
+  // 断点说明**从哪一笔开始接不上**。
+  function chainGaps(month) {
+    return (D.issues||[]).filter(i=>i.kind==='balance_gap')
+      .map(i=>({issue:i,tx:txMap.get(i.transaction)}))
+      .filter(g=>g.tx&&(!month||String(g.tx.tx_date||'').startsWith(month)));
+  }
+  function chainNotice(values,month) {
+    if(!values||values.opening==null||values.debit==null||values.credit==null||values.closing==null)return '';
+    const diff=values.closing-(values.opening+values.debit-values.credit);
+    if(!diff)return '';
+    const gaps=chainGaps(month);
+    const detail=gaps.map(g=>`<div class="scv-chain-gap"><span class="scv-number">${esc(g.tx.tx_date)} ${esc(g.tx.tx_time||'')}</span><span class="scv-red">差 ${cash(toCents(g.issue.difference))}</span><span class="scv-subline">上笔末余额 ${cash(toCents(g.issue.previous_balance))} → 本笔前余额 ${cash(toCents(g.issue.next_before_balance))}</span></div>`).join('');
+    return `<div class="scv-notice scv-notice-danger" role="alert"><strong>资金线对不上：差额 ${cash(diff)}</strong><div>首笔前余额 + 收入 − 支出 与末笔后余额相差 ${cash(diff)}${gaps.length?`，共 ${gaps.length} 处衔接不上`:''}。</div>${detail?`<details style="width:100%"><summary class="scv-small cursor-interaction">查看断点位置</summary><div class="scv-chain-gaps">${detail}</div></details>`:''}<div class="scv-subline">多半是对账单漏了行、或原件没有解析全 —— 请到「原始资料」逐份核实，不要按差额自动补数。</div></div>`;
+  }
   function dualSummary() {
     const bank=D.months.find(m=>m.month===state.bankMonth),whole=D.summary;
     const bankValues={opening:toCents(bank?bank.opening:whole.opening_inferred),debit:toCents(bank?bank.income:whole.income),credit:toCents(bank?bank.expense:whole.expense),closing:toCents(bank?bank.closing:whole.closing_observed)};
     const summaryBook=state.ledgerBook,period=D.ledger.months.find(m=>m.month===state.lineMonth),v=monthLedger(period,summaryBook);
-    return `<div class="scv-dual-summary"><section class="scv-fund-summary" aria-label="银行所选月份资金"><div class="scv-row scv-spread"><strong>银行资金线</strong><span class="scv-small scv-muted">${state.bankMonth||'全部已导入范围'}</span></div>${fundValues(bankValues,['首笔前余额','收入','支出','末笔后余额'])}</section><section class="scv-fund-summary" aria-label="账面所选期间资金"><div class="scv-row scv-spread"><strong>账面资金线</strong><span class="scv-small scv-muted">${esc(state.lineMonth)} · ${summaryBook==='ALL'?'登记科目合计':esc(bookMap.get(Number(summaryBook))?.name)}</span></div>${fundValues(v,['期初余额','借方增加','贷方减少','期末余额'])}</section></div>`;
+    const gaps=chainGaps(state.bankMonth);
+    return `<div class="scv-dual-summary"><section class="scv-fund-summary" aria-label="银行所选月份资金"><div class="scv-row scv-spread"><strong>银行资金线</strong><span class="scv-row">${gaps.length?`<span class="scv-tag scv-tag-red">衔接不上 ${gaps.length} 处</span>`:''}<span class="scv-small scv-muted">${state.bankMonth||'全部已导入范围'}</span></span></div>${fundValues(bankValues,['首笔前余额','收入','支出','末笔后余额'])}${chainNotice(bankValues,state.bankMonth)}</section><section class="scv-fund-summary" aria-label="账面所选期间资金"><div class="scv-row scv-spread"><strong>账面资金线</strong><span class="scv-small scv-muted">${esc(state.lineMonth)} · ${summaryBook==='ALL'?'登记科目合计':esc(bookMap.get(Number(summaryBook))?.name)}</span></div>${fundValues(v,['期初余额','借方增加','贷方减少','期末余额'])}</section></div>`;
   }
   function availableEntries() {
     const picked=pickedBank(),amount=sum(picked),amounts=new Set(picked.map(t=>t.amount_cents));const query=state.ledgerQuery.trim().toLowerCase();
@@ -333,14 +374,17 @@
     const bank=active.reduce((n,g)=>n+(g.bank||[]).length,0),entries=active.reduce((n,g)=>n+(g.entries||[]).length,0);
     return `<div class="scv-toolbar"><div><h2>已保存的核对记录</h2><p class="scv-subline">银行交易与账面分录的连接关系 · 跨月关联 · 刷新后保留</p></div><span class="scv-small scv-muted">${active.length} 组生效 · 覆盖 ${bank} 笔银行 / ${entries} 笔账面</span></div><section class="scv-panel" aria-label="生效中的核对组"><div class="scv-panel-head"><h2>生效中</h2><span class="scv-small scv-muted">撤销后两侧恢复待核对，原始资料与凭证保留</span></div>${active.length?active.map(g=>groupRow(g,true)).join(''):'<div class="scv-panel-body"><div class="scv-empty">还没有保存过核对记录。在「对账工作台」核实两侧对应关系后确认，这里会留下可追溯的记录。</div></div>'}</section>${revoked.length?`<section class="scv-panel" style="margin-top:12px" aria-label="已撤销的核对组"><div class="scv-panel-head"><h2>已撤销</h2><span class="scv-small scv-muted">原始资料与凭证保留</span></div>${revoked.map(g=>groupRow(g,false)).join('')}</section>`:''}`;}
   function workPane() {
-const picked=pickedBank();return `${monthRail()}${scopeBar()}${dualSummary()}${picked.length?`<div class="scv-selection-summary"><span>银行侧已选 ${picked.length} 笔</span><span class="scv-small scv-muted">${[...new Set(picked.map(t=>t.tx_date.slice(0,7)))].sort().join('、')} · 可跨文件保留选择</span></div>`:''}${inspector()}<div class="scv-work-grid"><section class="scv-panel"><div class="scv-panel-head"><div><h2>银行交易</h2><span class="scv-subline">按银行时间排列</span></div>${searchToolbar()}</div>${lanes()}${bankTable(true)}</section><section class="scv-panel"><div class="scv-panel-head"><div><h2>账面待核对</h2><span class="scv-subline">候选可回到本账资金线；初筛不等于核对</span></div><select class="scv-select" aria-label="账面账套" data-field="ledgerBook"><option value="ALL">全部成员账套</option>${D.books.map(b=>`<option value="${b.id}"${state.ledgerBook===String(b.id)?' selected':''}>${esc(b.name)}</option>`).join('')}</select></div><div class="scv-subrow"><label class="scv-search" style="max-width:none">${icon('search')}<input type="search" aria-label="查找账面摘要" data-field="ledgerQuery" placeholder="账面摘要、凭证号或金额" value="${esc(state.ledgerQuery)}"></label></div>${ledgerTable()}</section></div>${actionBar()}<div class="scv-row scv-spread" style="margin-top:12px"><span class="scv-small scv-muted">已保存的核对记录集中在「核对记录」页。</span>${link('查看已保存核对记录','go-records')}</div>`;}
+const picked=pickedBank();return `${scopeBar()}${dualSummary()}${picked.length?`<div class="scv-selection-summary"><span>银行侧已选 ${picked.length} 笔</span><span class="scv-small scv-muted">${[...new Set(picked.map(t=>t.tx_date.slice(0,7)))].sort().join('、')} · 可跨文件保留选择</span></div>`:''}${inspector()}<div class="scv-work-grid"><section class="scv-panel"><div class="scv-panel-head"><div><h2>银行交易</h2><span class="scv-subline">按银行时间排列</span></div>${searchToolbar()}</div>${lanes()}${bankTable(true)}</section><section class="scv-panel"><div class="scv-panel-head"><div><h2>账面待核对</h2><span class="scv-subline">候选可回到本账资金线；初筛不等于核对</span></div><select class="scv-select" aria-label="账面账套" data-field="ledgerBook"><option value="ALL">全部成员账套</option>${D.books.map(b=>`<option value="${b.id}"${state.ledgerBook===String(b.id)?' selected':''}>${esc(b.name)}</option>`).join('')}</select></div><div class="scv-subrow"><label class="scv-search" style="max-width:none">${icon('search')}<input type="search" aria-label="查找账面摘要" data-field="ledgerQuery" placeholder="账面摘要、凭证号或金额" value="${esc(state.ledgerQuery)}"></label></div>${ledgerTable()}</section></div>${actionBar()}<div class="scv-row scv-spread" style="margin-top:12px"><span class="scv-small scv-muted">已保存的核对记录集中在「核对记录」页。</span>${link('查看已保存核对记录','go-records')}</div>`;}
   function membersPane() {return `<div class="scv-toolbar"><div><h2>成员账套</h2><p class="scv-subline">保留现有登记范围；账套是资金归属与账面证据的来源。</p></div>${button('查看7笔归属冲突','all-conflicts')}${button('导出账面明细账','ledger-export')}${link('管理成员','manage-members')}</div><div class="scv-notice scv-notice-warn">“待删除”仍登记在卡下，7 笔交易同时留有它与“优境”的归属。这里保留原记录，需核实范围及逐笔归属。</div><section class="scv-panel"><div class="scv-table-wrap"><table aria-label="成员账套与现金科目"><thead><tr><th>账套</th><th>登记科目</th><th class="scv-td-number">旧归属记录</th><th>范围复核</th><th>账面</th></tr></thead><tbody>${D.members.map(m=>{const book=bookMap.get(m.book_id),count=D.transactions.reduce((n,t)=>n+t.allocation_evidence.filter(a=>a.book_id===m.book_id).length,0),conflicts=D.transactions.filter(t=>t.ownership==='CONFLICT'&&t.allocation_evidence.some(a=>a.book_id===m.book_id)).length;return `<tr><td>${esc(book?.name||m.book_id)}</td><td>${esc(m.subject_code)} · ${esc(m.subject_name||'')}</td><td class="scv-td-number">${count}</td><td>${conflicts?`<span class="scv-tag scv-tag-red">${conflicts} 笔归属冲突</span>`:'<span class="scv-muted">已登记</span>'}</td><td>${link('查看分录','filter-book',`data-book="${m.book_id}"`)}</td></tr>`}).join('')}</tbody></table></div></section>`;}
   function renderImport() {const file=D.imports.at(-1);root.querySelector('#scv-import').innerHTML=state.importOpen?`<section class="scv-panel scv-import-panel" aria-label="导入接续预演"><div class="scv-panel-head"><h2>把9月对账单接入已有资金线</h2>${button('关闭','close-import')}</div><div class="scv-panel-body"><div class="scv-file-title">${esc(file.filename)}</div><div class="scv-import-numbers"><div><strong>${file.raw_count}</strong><span>原始文件行</span></div><div><strong>${file.overlap_count}</strong><span>已有交易，增加来源</span></div><div><strong class="scv-green">${file.new_count}</strong><span>新增交易</span></div></div><div class="scv-row scv-spread"><span>已有末笔 ${file.before_latest_date} · ${fmt(file.before_latest_balance)}<br><span class="scv-green">接续至 ${file.period_end} · ${fmt(file.last_observed_balance)}</span></span>${button('查看接续后的流水','import-result','',false,true)}</div><div class="scv-subline" style="margin-top:11px">重放这份已上传文件的接入过程；此预览不接收新文件、不修改生产记录。</div></div></section>`:'';}
 /** Bounded, searchable controls. The original select remains the value/event source. */
 function enhanceSharedCardSelects(root) {
   let serial = Number(root.dataset.comboboxSerial || 0);
   root.querySelectorAll('select.scv-select').forEach(select => {
-    if (select.hidden || select.options.length < 7) return;
+    // 选项少的下拉默认保持原生外观；只有显式点名的才升级成可搜索的组合框。
+    // 「账面查找范围」只有 4 项，但它和「跳转月份」并排放在同一块里 ——
+    // 一个是组合框、一个是原生 select，看起来不像一排（2026-11-01）。
+    if (select.hidden || (select.options.length < 7 && !['lineFrom', 'lineTo', 'policy'].includes(select.dataset.field))) return;
     const wrap = document.createElement('span');
     wrap.className = 'scv-combobox';
     const input = document.createElement('input');
@@ -402,7 +446,6 @@ function enhanceSharedCardSelects(root) {
   function enterWork(txId) {state.tab='work';state.page=0;state.entryPage=0;state.focus=null;state.lane='all';if(txId){const tx=txMap.get(txId);state.bankMonth=tx.tx_date.slice(0,7);state.selectedBank=new Set([txId]);state.selectedEntries.clear();state.direction='ALL';state.query='';applyScope();} }
   root.addEventListener('click',event=>{
     const tab=event.target.closest('[data-tab]');if(tab){state.tab=tab.dataset.tab;state.focus=null;if(state.tab==='work'){state.direction='ALL';state.lane='all';state.query='';state.page=0;applyScope();}render();saveState();return;}
-    const month=event.target.closest('[data-month]');if(month){state.bankMonth=month.dataset.month;state.page=0;state.focus=null;applyScope();render();saveState();return;}
     const lane=event.target.closest('[data-lane]');if(lane){state.lane=lane.dataset.lane;state.page=0;state.focus=null;render();return;}
     const period=event.target.closest('[data-period]');if(period){const m=period.dataset.period,index=state.ledgerMonths.indexOf(m);if(index>=0&&state.ledgerMonths.length===1){setMessage('至少保留一个账面期间。',true);}else{state.policy='custom';if(index>=0)state.ledgerMonths.splice(index,1);else state.ledgerMonths.push(m);state.ledgerMonths.sort();applyScope();setMessage('账面查找范围已调整，银行日期和凭证日期不变。');}render();saveState();return;}
     const control=event.target.closest('[data-action]');if(!control||control.disabled)return;const action=control.dataset.action;

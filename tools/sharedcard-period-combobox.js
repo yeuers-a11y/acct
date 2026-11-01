@@ -2,7 +2,10 @@
 export function enhanceSharedCardSelects(root) {
   let serial = Number(root.dataset.comboboxSerial || 0);
   root.querySelectorAll('select.scv-select').forEach(select => {
-    if (select.hidden || (select.options.length < 7 && !['lineFrom', 'lineTo'].includes(select.dataset.field))) return;
+    // 选项少的下拉默认保持原生外观；只有显式点名的才升级成可搜索的组合框。
+    // 「账面查找范围」只有 4 项，但它和「跳转月份」并排放在同一块里 ——
+    // 一个是组合框、一个是原生 select，看起来不像一排（2026-11-01）。
+    if (select.hidden || (select.options.length < 7 && !['lineFrom', 'lineTo', 'policy'].includes(select.dataset.field))) return;
     const wrap = document.createElement('span');
     wrap.className = 'scv-combobox';
     const input = document.createElement('input');

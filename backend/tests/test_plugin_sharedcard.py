@@ -22,6 +22,7 @@ from __future__ import annotations
 import base64
 import json
 import pathlib
+import re
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -333,8 +334,18 @@ def test_插件不再声明凭证权限(shared, client, auth, db):
     # 跳转与「汇总收入核对」按钮、查找框与收付方向挪进「银行交易」栏头、
     # 左右两块面板对齐），「对账单明细」那一页整页去掉，
     # 「导出账面明细账」挪到「成员账套」那一页。
+    # 2.1.10：资金线**自己把差额和断点说出来** —— 生产上「首笔前 + 收入 − 支出
+    # ≠ 末笔后」（差额 92,674.65），页面上只有四个数字，没有任何提示。
+    # 2.1.13：把「翻页按主键读」的注释**归位到两个函数之前**、并修掉构建脚本
+    # 不幂等的问题（每跑一次构建就多插一份注释，连跑两遍堆到 8 份）。
+    # 功能不变，界面不变 —— 这一版只为了让**本地预览的包与将来发上生产的包
+    # 逐字一致**（版本号不同会走版本闸门，同版本不同字节则说不清哪份被批准过）。
+    # 2.1.12：月份栏重排 —— 「跳转月份」并进「账面查找范围」那一块，
+    # 两个下拉并排成一行（2026-11-01，按用户批注）。
+    # 2.1.11：月份栏去掉那条横排的月份按钮条（14 个月挤一行，右边几个被
+    # 容器截断），只留「跳转月份」下拉，笔数搬进选项文字。
     # 版本号跟着走，别让它停在老版本上假装还是老插件。
-    assert registry.version == "2.1.9", registry.version
+    assert registry.version == "2.1.13", registry.version
 
 
 def test_卡可以删(shared, client, auth, loaded, cash_subjects):
@@ -1164,6 +1175,55 @@ def test_连续资金线使用宿主余额及真实分录标识(continuous_case,
     assert workspace['ledger']['summary']['chain_ok'], workspace['ledger']
     assert entry['book_balance_cents'] == -entry['amount_cents']
     assert len(workspace['transactions']) == 5
+
+
+def test_资金线自己就对得上_首笔前加收入减支出等于末笔后(shared, client, auth, loaded):
+    """资金线的一条硬恒等式：**首笔前余额 + 收入 − 支出 = 末笔后余额**。
+
+    页面上那四个数字摆在同一行，用户是能自己核的 —— 前提是它真的对得上。
+
+    生产上这条恒等式被打破了（差额 92,674.65），而页面上**没有任何提示**：
+    插件按 ``seq`` 读流水行，翻页时排序键不唯一，读到的表有重复也有缺失
+    （见宿主 ``_order_clauses`` 那条规则）。恒等式一旦成立，这条用例就是
+    「读到的流水表没被动过手脚」的守门人。
+    """
+    path = shared + f'/cards/{loaded["card_id"]}'
+    summary = _json(client.get(path + '/workspace', headers=auth))['summary']
+    opening = Decimal(summary['opening_inferred'])
+    income = Decimal(summary['income'])
+    expense = Decimal(summary['expense'])
+    closing = Decimal(summary['closing_observed'])
+    assert opening + income - expense == closing, summary
+    assert summary['chain_ok'] is True, summary
+    assert summary['chain_issues'] == 0, summary
+
+
+def test_少了一行时资金线要报出断点(shared, client, auth, db, loaded):
+    """**缺了一行就要说缺在哪** —— 不然用户只看到四个对不上的数字。
+
+    这里直接删掉中间一行流水（模拟「对账单漏了一行」）：工作台模型必须
+    报出断点 —— ``chain_ok`` 为假、有 ``balance_gap``、差额正好等于那一行
+    的金额。页面上的提醒就是拿这份 ``issues`` 做的。
+    """
+    rows = _rows(shared, client, auth, loaded['stmt_id'])
+    missing = _seq_row(rows, 3)
+    db.execute(text('DELETE FROM plugin_275b391c351a_row WHERE id=:id'), {'id': missing['id']})
+    db.commit()
+    path = shared + f'/cards/{loaded["card_id"]}'
+    workspace = _json(client.get(path + '/workspace', headers=auth))
+    summary = workspace['summary']
+    assert summary['chain_ok'] is False, summary
+    gaps = [issue for issue in workspace['issues'] if issue['kind'] == 'balance_gap']
+    assert gaps, workspace['issues']
+    opening = Decimal(summary['opening_inferred'])
+    income = Decimal(summary['income'])
+    expense = Decimal(summary['expense'])
+    closing = Decimal(summary['closing_observed'])
+    diff = closing - (opening + income - expense)
+    assert diff != 0, '少了一行，首笔前+收入-支出 仍等于末笔后 —— 断点没被认出来'
+    # 断点就落在被删掉的那一行后面那笔上，差额等于那一行的金额。
+    assert abs(Decimal(gaps[0]['difference'])) == abs(Decimal(str(missing['amount']))), gaps[0]
+    assert gaps[0]['transaction'], gaps[0]
 
 
 def test_核对组持久保存重复占用整组拒绝(continuous_case, client, auth, db):
@@ -2145,3 +2205,106 @@ def test_撤销把这一组交回页面(continuous_case, client, auth, db):
     assert revoked['group']['id'] == group['id']
     assert revoked['group']['active'] is False
     assert revoked['group'] == fresh['history'][0]
+
+
+# ---------------------------------------------------------------------------
+# 月份栏的版面（2026-11-01，按用户批注两次调整）
+#
+# 这条查的是**被跟踪的模板源文件**，不是 ``plugins/`` 下那份生成产物 ——
+# ``plugins/`` 不入库，新克隆里根本没有；查它等于「本机全绿、CI 全红」。
+# 模板是 ``tools/build_sharedcard_plugin.py`` 生成前端的唯一来源，所以它才是
+# 判据所在。
+# ---------------------------------------------------------------------------
+
+TEMPLATE = REPO / "tools" / "sharedcard-preview.html"
+COMBO = REPO / "tools" / "sharedcard-period-combobox.js"
+
+
+def _template_source() -> str:
+    """前端模板源文件的内容。
+
+    ``plugins/`` 不入库，新克隆里没有那份生成产物 —— 判据必须落在**源**上，
+    否则就是「本机全绿、CI 全红」。
+    """
+    if not TEMPLATE.is_file():
+        pytest.skip("没有共享卡前端模板（tools/sharedcard-preview.html）")
+    return TEMPLATE.read_text(encoding="utf-8")
+
+
+def _js_func(source: str, name: str) -> str:
+    """取一个 JS 函数的**函数体**。
+
+    **按函数名切，不按字符偏移猜位置。** 上一版用
+    ``source.index("scv-scope-controls") + 2000`` 开窗取「两个下拉所在的那一块」，
+    命中的却是 **CSS 里**的第一处（样式块在第 93 行，markup 在第 285 行），
+    2000 字符根本够不到 JS 的 markup —— 于是「两个下拉并排」这条判据自己先
+    翻了车。样式与 markup 同名是常态，按函数切才靠得住。
+    """
+    start = source.index(f"function {name}(")
+    nxt = source.find("\n  function ", start + 1)
+    return source[start: nxt if nxt != -1 else len(source)]
+
+
+def test_月份栏没有横排按钮条且两个下拉并排():
+    """月份栏只留两个下拉，并排放在同一块里。
+
+    两次批注各改一处：
+
+    1. 去掉那条**横排的月份按钮条**。原来 14 个月挤成一行，右侧几个被容器
+       截断（截图里「26.09」只露出一半）—— **点不着的月份等于没有**。
+    2. 把「跳转月份」并进「账面查找范围」那一块，两个下拉并排成一行，
+       读作一个整体。**仍是两个下拉**：口径那栏是策略（银行上月 / 当月 /
+       上月及当月 / 自选期间），月份那栏是具体月份，合并不了。
+
+    判据：
+    - 横排按钮条的痕迹（``scv-month`` / ``scv-months`` / ``data-month``）
+      必须**一个都不剩**；
+    - 两个下拉必须在**同一个** ``scv-scope-controls`` 容器里；
+    - 月份下拉**不能**再在别处单独挂一份 —— 那就等于又变回两块；
+    - 笔数要留在选项文字里 —— 横排条上真正有信息量的就是它，删了条子不能
+      把信息也删了。
+    """
+    source = _template_source()
+
+    # 横排条真的没了：类名、事件属性，一处都不留。
+    assert not re.search(r"scv-months?\b", source), "横排月份按钮条还在"
+    assert "data-month" not in source, "横排月份按钮条的事件属性还在"
+
+    # 两个下拉在同一块里：月份下拉（经 monthRail）与口径下拉共用一个容器。
+    scope = _js_func(source, "scopeBar")
+    assert "scv-scope-controls" in scope, "两个下拉没有并到同一块"
+    start = scope.index("scv-scope-controls")
+    # 容器里只有 label/select/strong，没有嵌套 div —— 第一个 </div> 就是它自己。
+    container = scope[start:scope.index("</div>", start)]
+    assert "${monthRail()}" in container, "「跳转月份」下拉不在同一块里"
+    assert 'data-field="policy"' in container, "「账面查找范围」下拉不在同一块里"
+    assert 'data-field="bankMonth"' in _js_func(source, "monthRail"), "「跳转月份」下拉不见了"
+
+    # 不能在别处再单独挂一个月份下拉。
+    assert "monthRail()" not in _js_func(source, "workPane"), "月份下拉又跑回单独一块了"
+
+    # 笔数进了选项文字。
+    assert "笔）" in _js_func(source, "monthRail"), "月份选项里没有笔数"
+
+
+def test_月份栏的两个下拉外观一致():
+    """两个下拉并排，外观必须一致。
+
+    「跳转月份」有 15 个选项、原本就会被升级成可搜索的组合框；「账面查找范围」
+    只有 4 个项，留在原生 select 的样子 —— 一个是组合框、一个是原生 select，
+    并排摆着**不像一排**。
+
+    判据：两个下拉都在组合框的升级名单里。
+
+    盯的是 ``tools/sharedcard-period-combobox.js`` —— 构建脚本会拿它**覆盖**
+    模板里内联的那一份，所以它才是真正决定出厂外观的那个文件；模板内联那份
+    一并查，是为了两份别悄悄跑偏。
+    """
+    for path, label in ((COMBO, "组合框源文件"), (TEMPLATE, "模板内联那份")):
+        if not path.is_file():
+            pytest.skip(f"没有 {label}（{path.name}）")
+        source = path.read_text(encoding="utf-8")
+        line = next((l for l in source.splitlines() if "options.length < 7" in l), None)
+        assert line is not None, f"{label}：找不到组合框的升级判据"
+        assert "'policy'" in line, f"{label}：「账面查找范围」没进组合框名单，两个下拉外观不一致"
+

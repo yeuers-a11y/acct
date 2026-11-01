@@ -272,6 +272,7 @@ def _order_clauses(table, order_by):
     if not isinstance(order_by, (list, tuple)) or not order_by:
         raise HTTPException(400, "插件排序字段无效")
     columns = []
+    fields = []
     for item in order_by:
         if not isinstance(item, str):
             raise HTTPException(400, "插件排序字段无效")
@@ -282,6 +283,26 @@ def _order_clauses(table, order_by):
         if direction not in {"asc", "desc"}:
             raise HTTPException(400, "插件排序方向无效")
         columns.append(table.c[field].desc() if direction == "desc" else table.c[field].asc())
+        fields.append(field)
+    # **主键补在最后当兜底排序键** —— 分页必须是确定性的。
+    #
+    # 只按插件给的字段排，值相同的行谁在前由数据库决定；同样的查询两次
+    # 可以给出不同顺序，于是 ``offset/limit`` 翻页会**重复读到某些行、
+    # 又漏掉另一些**。行数不变（一进一出正好抵消），看上去一切正常，
+    # 实际拿到的是一份「有重复、有缺失」的表。
+    #
+    # 这不是理论问题：共享卡插件按 ``seq`` 读流水行（seq 只在**一份对账单
+    # 内**唯一，30 份对账单就有 30 个 seq=1），再按 500 一页翻页 ——
+    # 生产上实测 2189 行读出 2189 行，却有 13 行重复、13 行丢失，
+    # 资金线因此对不上（差额 92,674.65）。
+    #
+    # 主键唯一，补上它，翻页就是确定的；插件给的排序语义不变。
+    #
+    # 判「这个字段排过了」要拿**字段名**比，不能拿 ``column.name`` ——
+    # 排序列可能是 ``desc()``/``asc()`` 表达式，它没有 ``name``。
+    for pk in table.primary_key.columns:
+        if pk.name not in fields:
+            columns.append(pk.asc())
     return columns
 
 
