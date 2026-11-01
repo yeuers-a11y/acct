@@ -36,20 +36,26 @@
 
           <!-- 打印顺序（用户 2026-10-30 批注）。
                **这里是两件不同的事，所以是两个开关**：
-               「打印顺序优化」管**怎么配对**（一页两张时上下两格错开配对，
+               「顺序优化」管**怎么配对**（一页两张时上下两格错开配对，
                裁开两半后两堆各自成序）；「倒序打印」管**出纸的先后**
                （整叠倒着印）。合成一个开关，就得在旁边解释「这一项在两种
                模板上分别是什么意思」，解释不清就等于没写。
 
-               「打印顺序优化」只在**一页两张**时出现 —— 一页一张时每张纸上
+               「顺序优化」只在**一页两张**时出现 —— 一页一张时每张纸上
                只有一张凭证，没有「配对」这回事，摆出来只会让人猜它有什么用。
 
-               默认值分开：错位配对默认开（批注 2「默认开启打印顺序优化」），
+               默认值分开：错位配对默认开（批注 2「默认开启顺序优化」），
                倒序打印默认关（批注 3：他的打印机出纸顺序本来就是对的）。
 
                它是**这一次打印**的设置（跟方向一样），所以住在弹窗里，
-               不进模板 —— 模板只管版式，不管这叠纸按什么顺序出。 -->
-          <el-form-item v-if="isVoucher && isTwoUp" label="打印顺序优化">
+               不进模板 —— 模板只管版式，不管这叠纸按什么顺序出。
+
+               **标签文案 2026-11-01 由「打印顺序优化」改成「顺序优化」**：
+               用户批注「改成顺序优化」—— **只改文案**，行为一个字没动
+               （错位配对一直默认开着，后端 `print_order` 的默认值也没动）。
+               与它并列的「倒序打印」讲的是「出纸的先后」，标签再长一点
+               两个开关摆在一起就容易看混。 -->
+          <el-form-item v-if="isVoucher && isTwoUp" label="顺序优化">
             <el-switch v-model="interleaveOn" @change="refreshPreview" />
           </el-form-item>
 
@@ -57,7 +63,9 @@
             <el-switch v-model="reverseOn" @change="refreshPreview" />
           </el-form-item>
 
-          <!-- 标准原票与凭证连续拼成半页队列，长票整页前置；只在两张模板上显示。 -->
+          <!-- 标准原票与凭证连续拼成半页队列，长票整页前置；只在两张模板上显示。
+               **默认打开**（2026-11-01 批注「默认打开」）：发票原件是凭证的附件，
+               印凭证不印它等于漏印附件。 -->
           <el-form-item v-if="isVoucher && isTwoUp" label="发票打印">
             <el-switch v-model="invoiceOn" @change="refreshPreview" />
           </el-form-item>
@@ -212,10 +220,22 @@ const printDate = ref('')
  */
 const interleaveOn = ref(PRINT_ORDER_DEFAULTS.interleave)  // 错位配对，默认开
 const reverseOn = ref(PRINT_ORDER_DEFAULTS.reverse)        // 整叠倒着印，默认关
-/** 打开后将对应发票原件加入打印队列。 */
-const invoiceOn = ref(false)
+/**
+ * 打开后将对应发票原件加入打印队列。
+ *
+ * **默认开**（2026-11-01 用户批注「默认打开」）：发票原件本来就是凭证的附件，
+ * 印凭证不印它等于**漏印附件** —— 而漏印往往要到对账时才发现。默认关的话，
+ * 每次都得记得把开关打开，忘一次就少印几张票。
+ *
+ * **只改这一层的初值**：后端接口的默认仍是「没要求就不印」
+ * （`print_invoices: bool = Query(False)`）—— 那是给**不经过这个弹窗**的调用方
+ * 兜底的；弹窗这一侧每次都把自己的意图显式发过去（`buildParams` 里
+ * `if (isTwoUp.value) p.print_invoices = invoiceOn.value`），所以开关关掉
+ * 也一样生效。
+ */
+const invoiceOn = ref(true)
 
-/** 当前模板一页放几张凭证 —— 决定「打印顺序优化」这一项露不露。 */
+/** 当前模板一页放几张凭证 —— 决定「顺序优化」这一项露不露。 */
 const slotsOfTemplate = computed(() => {
   const t = tplList.value.find((x) => x.id === templateId.value)
   return slotsPerPage(t?.content)

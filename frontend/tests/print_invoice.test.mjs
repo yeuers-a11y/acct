@@ -56,9 +56,22 @@ t('请求里带上 print_invoices', () => {
   assert.ok(/p\.print_invoices\s*=/.test(DIALOG_CODE), '请求里没有带 print_invoices')
 })
 
+t('开关默认是打开的', () => {
+  // 用户 2026-11-01 批注「默认打开」：发票原件是凭证的附件，
+  // 印凭证不印它等于漏印附件。
+  assert.ok(/const invoiceOn = ref\(true\)/.test(DIALOG_CODE),
+    '「发票打印」开关默认不是打开的')
+})
+
 console.log('== 口径与后端一致 ==')
 
 t('后端认得 print_invoices 这个参数', () => {
+  // **接口层的默认仍是「没要求就不印」**（Query(False)）——
+  // 那是给不经过弹窗的调用方兜底的；弹窗这一侧每次都显式发自己的意图
+  // （buildParams 里 `if (isTwoUp.value) p.print_invoices = invoiceOn.value`），
+  // 所以弹窗里的开关默认打开、关掉也一样生效。
+  // **两层默认值不一样不是 bug，是两件事** —— 改接口层那个默认值会连带
+  // 放松 CSP（img-src）与两条后端用例的契约。
   assert.ok(/print_invoices: bool = Query\(False\)/.test(BACKEND_API_CODE),
     '后端接口没有 print_invoices 参数')
 })

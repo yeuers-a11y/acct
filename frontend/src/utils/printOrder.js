@@ -16,7 +16,7 @@
  *   那张压在最上面，有的把最后印的那张压在最上面，倒过来印才能对上。
  *
  * 合成一个开关，那一项在两种模板上分别是什么意思就说不清了 —— 所以是
- * **两个开关**：「打印顺序优化」管配对，「倒序打印」管先后。
+ * **两个开关**：「顺序优化」管配对，「倒序打印」管先后。
  */
 
 export const PRINT_ORDER_NORMAL = 'normal'
@@ -37,7 +37,7 @@ export const PRINT_ORDER_DEFAULTS = { interleave: true, reverse: false }
  * 这一页要送给后端的**配对**口径。
  *
  * @param {number} slots 当前模板一页放几张凭证
- * @param {{interleave?: boolean}} opts 「打印顺序优化」开关的状态
+ * @param {{interleave?: boolean}} opts 「顺序优化」开关的状态
  * @returns {string} ``normal`` / ``optimized``
  */
 export function printOrderParam(slots, opts = {}) {

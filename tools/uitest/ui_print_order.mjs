@@ -125,8 +125,8 @@ await step('打开打印记账凭证弹窗', async () => {
 })
 
 await step('一页一张：只露「倒序打印」，默认关', async () => {
-  const interleave = await readSwitch('打印顺序优化')
-  if (interleave !== null) throw new Error('一页一张时不该露「打印顺序优化」')
+  const interleave = await readSwitch('顺序优化')
+  if (interleave !== null) throw new Error('一页一张时不该露「顺序优化」')
   const s = await readSwitch('倒序打印')
   if (!s) throw new Error('弹窗里没有「倒序打印」开关')
   if (s.on) throw new Error('默认是打开的')
@@ -148,8 +148,8 @@ await step('打开倒序打印后请求带 reverse=true', async () => {
 
 await step('一页两张：两个开关都露，错位配对默认开、倒序默认关', async () => {
   await pickTemplate('基础模板')
-  const interleave = await readSwitch('打印顺序优化')
-  if (!interleave) throw new Error('一页两张时没有「打印顺序优化」开关')
+  const interleave = await readSwitch('顺序优化')
+  if (!interleave) throw new Error('一页两张时没有「顺序优化」开关')
   if (!interleave.on) throw new Error('错位配对默认没有打开')
   const rev = await readSwitch('倒序打印')
   if (!rev) throw new Error('一页两张时没有「倒序打印」开关')
@@ -164,10 +164,10 @@ await step('一页两张时请求带 print_order=optimized', async () => {
 })
 
 await step('关掉错位配对后请求带 print_order=normal', async () => {
-  await toggleSwitch('打印顺序优化')
+  await toggleSwitch('顺序优化')
   const last = await lastOrder()
   if (last.order !== 'normal') throw new Error('请求上是 ' + last.order)
-  await toggleSwitch('打印顺序优化')
+  await toggleSwitch('顺序优化')
 })
 
 await step('打开倒序打印后请求带 reverse=true', async () => {
