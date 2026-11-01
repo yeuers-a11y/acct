@@ -12,7 +12,7 @@ export function enhanceSharedCardSelects(root) {
     // 选项少、又不在可搜名单里的：只读，不给搜索提示，点了直接出选项。
     const field = select.dataset.field;
     const searchable = select.options.length >= 7 || ['lineFrom', 'lineTo'].includes(field);
-    const PLACEHOLDERS = {bankMonth: '输入年份 / 月份搜索', lineFrom: '输入年份 / 月份搜索', lineTo: '输入年份 / 月份搜索', ledgerBook: '输入账套名搜索'};
+    const PLACEHOLDERS = {bankMonth: '输入年份 / 月份搜索', lineFrom: '输入年份 / 月份搜索', lineTo: '输入年份 / 月份搜索', exportFrom: '输入年份 / 月份搜索', exportTo: '输入年份 / 月份搜索', ledgerBook: '输入账套名搜索'};
     const wrap = document.createElement('span');
     wrap.className = 'scv-combobox';
     const input = document.createElement('input');

@@ -187,6 +187,14 @@
 }
 
 #shared-card-v2 .scv-combobox{position:relative;display:inline-block;min-width:125px;max-width:100%}#shared-card-v2 .scv-combobox-input{width:100%;padding-right:24px;background-image:linear-gradient(45deg,transparent 50%,currentColor 50%),linear-gradient(135deg,currentColor 50%,transparent 50%);background-position:calc(100% - 14px) 50%,calc(100% - 10px) 50%;background-size:4px 4px;background-repeat:no-repeat}#shared-card-v2 .scv-combobox-options{position:absolute;top:calc(100% + 4px);left:0;z-index:50;min-width:100%;width:max-content;max-width:min(340px,80vw);max-height:240px;overflow-y:auto;overscroll-behavior:contain;background:var(--scv-surface,#fff);color:var(--scv-text,#222);border:1px solid var(--scv-line,#d8dde5);border-radius:8px;box-shadow:0 8px 28px #0002;padding:4px}#shared-card-v2 .scv-combobox-options[hidden]{display:none}#shared-card-v2 .scv-combobox-option{padding:8px 12px;cursor:pointer;white-space:nowrap;border-radius:4px}#shared-card-v2 .scv-combobox-option:hover,#shared-card-v2 .scv-combobox-option.is-active{background:var(--scv-blue-soft,#e9f2ff)}#shared-card-v2 .scv-combobox-option[aria-selected=true]{font-weight:600}#shared-card-v2 .scv-combobox-empty{padding:10px;color:var(--scv-muted,#778)}
+/* 导出期间的弹窗（2026-11-01，用户批注）：期间在弹窗里设，导完再说。 */
+#shared-card-v2 .scv-modal-backdrop {position:fixed;inset:0;z-index:80;display:flex;align-items:center;justify-content:center;padding:16px;background:light-dark(#1f273355,#0b0f16a6)}
+#shared-card-v2 .scv-modal-panel {width:min(430px,100%);background:var(--scv-surface);border:1px solid var(--scv-line);border-radius:10px;box-shadow:0 16px 44px #0004;padding:16px}
+#shared-card-v2 .scv-modal-head {margin-bottom:10px}
+#shared-card-v2 .scv-modal-body {display:flex;flex-direction:column;gap:10px}
+#shared-card-v2 .scv-modal-field {display:inline-flex;align-items:center;gap:8px;color:var(--scv-muted);font-size:12px}
+#shared-card-v2 .scv-modal-field .scv-select {min-width:120px}
+#shared-card-v2 .scv-modal-foot {display:flex;align-items:center;justify-content:flex-end;gap:8px;margin-top:14px}
 </style>
 <script type="application/json" id="shared-card-v2-data">__SHARED_CARD_DATA__</script>
 <script>
@@ -204,6 +212,7 @@
     direction:'ALL',bankOrder:'asc',lane:'all',query:'',ledgerQuery:'',ledgerBook:'ALL',page:0,entryPage:0,
     selectedBank:new Set(),selectedEntries:new Set(),groups:[],owners:new Map(),focus:null,
     importOpen:false,showPeriods:false,message:'',error:false,nextGroup:1,
+    exportOpen:false,exportFrom:'',exportTo:'',
     lineMonth:previousMonth(latestMonth)};
   const design = {layout:'columns',density:'compact'};
   const PAGE = 8;
@@ -381,7 +390,27 @@
     return `<div class="scv-toolbar"><div><h2>已保存的核对记录</h2><p class="scv-subline">银行交易与账面分录的连接关系 · 跨月关联 · 刷新后保留</p></div><span class="scv-small scv-muted">${active.length} 组生效 · 覆盖 ${bank} 笔银行 / ${entries} 笔账面</span></div><section class="scv-panel" aria-label="生效中的核对组"><div class="scv-panel-head"><h2>生效中</h2><span class="scv-small scv-muted">撤销后两侧恢复待核对，原始资料与凭证保留</span></div>${active.length?active.map(g=>groupRow(g,true)).join(''):'<div class="scv-panel-body"><div class="scv-empty">还没有保存过核对记录。在「对账工作台」核实两侧对应关系后确认，这里会留下可追溯的记录。</div></div>'}</section>${revoked.length?`<section class="scv-panel" style="margin-top:12px" aria-label="已撤销的核对组"><div class="scv-panel-head"><h2>已撤销</h2><span class="scv-small scv-muted">原始资料与凭证保留</span></div>${revoked.map(g=>groupRow(g,false)).join('')}</section>`:''}`;}
   function workPane() {
 const picked=pickedBank();return `${scopeBar()}${dualSummary()}${picked.length?`<div class="scv-selection-summary"><span>银行侧已选 ${picked.length} 笔</span><span class="scv-small scv-muted">${[...new Set(picked.map(t=>t.tx_date.slice(0,7)))].sort().join('、')} · 可跨文件保留选择</span></div>`:''}${inspector()}<div class="scv-work-grid"><section class="scv-panel"><div class="scv-panel-head"><div><h2>银行交易</h2><span class="scv-subline">按银行时间排列</span></div>${searchToolbar()}</div>${lanes()}${bankTable(true)}</section><section class="scv-panel"><div class="scv-panel-head"><div><h2>账面待核对</h2><span class="scv-subline">候选可回到本账资金线；初筛不等于核对</span></div><select class="scv-select" aria-label="账面账套" data-field="ledgerBook"><option value="ALL">全部成员账套</option>${D.books.map(b=>`<option value="${b.id}"${state.ledgerBook===String(b.id)?' selected':''}>${esc(b.name)}</option>`).join('')}</select></div><div class="scv-subrow"><label class="scv-search" style="max-width:none">${icon('search')}<input type="search" aria-label="查找账面摘要" data-field="ledgerQuery" placeholder="账面摘要、凭证号或金额" value="${esc(state.ledgerQuery)}"></label></div>${ledgerTable()}</section></div>${actionBar()}<div class="scv-row scv-spread" style="margin-top:12px"><span class="scv-small scv-muted">已保存的核对记录集中在「核对记录」页。</span>${link('查看已保存核对记录','go-records')}</div>`;}
-  function membersPane() {return `<div class="scv-toolbar"><div><h2>成员账套</h2><p class="scv-subline">保留现有登记范围；账套是资金归属与账面证据的来源。</p></div>${button('查看7笔归属冲突','all-conflicts')}${button('导出账面明细账','ledger-export')}${link('管理成员','manage-members')}</div><div class="scv-notice scv-notice-warn">“待删除”仍登记在卡下，7 笔交易同时留有它与“优境”的归属。这里保留原记录，需核实范围及逐笔归属。</div><section class="scv-panel"><div class="scv-table-wrap"><table aria-label="成员账套与现金科目"><thead><tr><th>账套</th><th>登记科目</th><th class="scv-td-number">旧归属记录</th><th>范围复核</th><th>账面</th></tr></thead><tbody>${D.members.map(m=>{const book=bookMap.get(m.book_id),count=D.transactions.reduce((n,t)=>n+t.allocation_evidence.filter(a=>a.book_id===m.book_id).length,0),conflicts=D.transactions.filter(t=>t.ownership==='CONFLICT'&&t.allocation_evidence.some(a=>a.book_id===m.book_id)).length;return `<tr><td>${esc(book?.name||m.book_id)}</td><td>${esc(m.subject_code)} · ${esc(m.subject_name||'')}</td><td class="scv-td-number">${count}</td><td>${conflicts?`<span class="scv-tag scv-tag-red">${conflicts} 笔归属冲突</span>`:'<span class="scv-muted">已登记</span>'}</td><td>${link('查看分录','filter-book',`data-book="${m.book_id}"`)}</td></tr>`}).join('')}</tbody></table></div></section>`;}
+  // **导出账面明细账**：期间在**弹窗里**设，导完再说（2026-11-01，用户批注）。
+  //
+  // 弹窗的默认那几个月 = **原来导出的那几个月**（最新一份对账单声明的匹配月份；
+  // 没声明就用它自己覆盖的月份）—— 不这么算，默认导出的内容就变了。
+  function exportDefaultMonths(){
+    const latest=[...(D.imports||[])].sort((a,b)=>String(b.period_end||'').localeCompare(String(a.period_end||'')))[0];
+    if(!latest)return [];
+    const declared=String(latest.declared_match_months||'').split(/[,，;]/).map(x=>x.trim()).filter(x=>/^\d{4}-\d{2}$/.test(x)).sort();
+    if(declared.length)return declared;
+    const out=[];let m=String(latest.period_start||'').slice(0,7),last=String(latest.period_end||'').slice(0,7);
+    for(let i=0;i<120&&m&&m<=last;i++){out.push(m);const[y,mm]=m.split('-').map(Number),n=y*12+mm;m=`${Math.floor(n/12)}-${String(n%12+1).padStart(2,'0')}`;}
+    return out;
+  }
+  function exportDialog(){
+    if(!state.exportOpen)return '';
+    const options=field=>ledgerChoices.map(m=>`<option value="${m}"${m===state[field]?' selected':''}>${m}</option>`).join('');
+    // 账上一笔分录都没有的时候，两个下拉是空的 —— 得说清为什么，别让人对着空框猜。
+    const note=ledgerChoices.length?`导出 ${state.exportFrom||'—'} 至 ${state.exportTo||'—'} 各成员账套现金科目的逐笔明细（凭证号 / 日期 / 摘要 / 借方 / 贷方）。`:'还没有账面期间可导出 —— 成员账套的现金科目上一笔分录都没有。';
+    return `<div class="scv-modal-backdrop"><div class="scv-modal-panel" role="dialog" aria-modal="true" aria-label="导出账面明细账" tabindex="-1"><div class="scv-modal-head"><h2>导出账面明细账</h2></div><div class="scv-modal-body"><label class="scv-modal-field">起始期间 <select class="scv-select" aria-label="导出起始期间" data-field="exportFrom">${options('exportFrom')}</select></label><label class="scv-modal-field">截止期间 <select class="scv-select" aria-label="导出截止期间" data-field="exportTo">${options('exportTo')}</select></label><p class="scv-subline">${note}</p></div><div class="scv-modal-foot">${button('取消','export-cancel')}${button('导出','export-confirm','',false,true)}</div></div></div>`;
+  }
+  function membersPane() {return `<div class="scv-toolbar"><div><h2>成员账套</h2><p class="scv-subline">保留现有登记范围；账套是资金归属与账面证据的来源。</p></div>${button('查看7笔归属冲突','all-conflicts')}${button('导出账面明细账','export-open')}${link('管理成员','manage-members')}</div><div class="scv-notice scv-notice-warn">“待删除”仍登记在卡下，7 笔交易同时留有它与“优境”的归属。这里保留原记录，需核实范围及逐笔归属。</div><section class="scv-panel"><div class="scv-table-wrap"><table aria-label="成员账套与现金科目"><thead><tr><th>账套</th><th>登记科目</th><th class="scv-td-number">旧归属记录</th><th>范围复核</th><th>账面</th></tr></thead><tbody>${D.members.map(m=>{const book=bookMap.get(m.book_id),count=D.transactions.reduce((n,t)=>n+t.allocation_evidence.filter(a=>a.book_id===m.book_id).length,0),conflicts=D.transactions.filter(t=>t.ownership==='CONFLICT'&&t.allocation_evidence.some(a=>a.book_id===m.book_id)).length;return `<tr><td>${esc(book?.name||m.book_id)}</td><td>${esc(m.subject_code)} · ${esc(m.subject_name||'')}</td><td class="scv-td-number">${count}</td><td>${conflicts?`<span class="scv-tag scv-tag-red">${conflicts} 笔归属冲突</span>`:'<span class="scv-muted">已登记</span>'}</td><td>${link('查看分录','filter-book',`data-book="${m.book_id}"`)}</td></tr>`}).join('')}</tbody></table></div></section>${exportDialog()}`;}
   function renderImport() {const file=D.imports.at(-1);root.querySelector('#scv-import').innerHTML=state.importOpen?`<section class="scv-panel scv-import-panel" aria-label="导入接续预演"><div class="scv-panel-head"><h2>把9月对账单接入已有资金线</h2>${button('关闭','close-import')}</div><div class="scv-panel-body"><div class="scv-file-title">${esc(file.filename)}</div><div class="scv-import-numbers"><div><strong>${file.raw_count}</strong><span>原始文件行</span></div><div><strong>${file.overlap_count}</strong><span>已有交易，增加来源</span></div><div><strong class="scv-green">${file.new_count}</strong><span>新增交易</span></div></div><div class="scv-row scv-spread"><span>已有末笔 ${file.before_latest_date} · ${fmt(file.before_latest_balance)}<br><span class="scv-green">接续至 ${file.period_end} · ${fmt(file.last_observed_balance)}</span></span>${button('查看接续后的流水','import-result','',false,true)}</div><div class="scv-subline" style="margin-top:11px">重放这份已上传文件的接入过程；此预览不接收新文件、不修改生产记录。</div></div></section>`:'';}
 /** Bounded, searchable controls. The original select remains the value/event source. */
 function enhanceSharedCardSelects(root) {
@@ -486,7 +515,7 @@ function enhanceSharedCardSelects(root) {
   function shiftPeriods(dir){const box=root.querySelector('.scv-scope-chips');if(!box)return;
     box.scrollBy({top:dir*PERIOD_ROW,behavior:'smooth'});syncPeriodButtons();}
   root.addEventListener('click',event=>{
-    const tab=event.target.closest('[data-tab]');if(tab){state.tab=tab.dataset.tab;state.focus=null;if(state.tab==='work'){state.direction='ALL';state.lane='all';state.query='';state.page=0;applyScope();}render();saveState();return;}
+    const tab=event.target.closest('[data-tab]');if(tab){state.tab=tab.dataset.tab;state.focus=null;state.exportOpen=false;if(state.tab==='work'){state.direction='ALL';state.lane='all';state.query='';state.page=0;applyScope();}render();saveState();return;}
     const lane=event.target.closest('[data-lane]');if(lane){state.lane=lane.dataset.lane;state.page=0;state.focus=null;render();return;}
     const period=event.target.closest('[data-period]');if(period){const m=period.dataset.period,index=state.ledgerMonths.indexOf(m);if(index>=0&&state.ledgerMonths.length===1){setMessage('至少保留一个账面期间。',true);}else{state.policy='custom';if(index>=0)state.ledgerMonths.splice(index,1);else state.ledgerMonths.push(m);state.ledgerMonths.sort();applyScope();setMessage('账面查找范围已调整，银行日期和凭证日期不变。');}render();saveState();return;}
     const control=event.target.closest('[data-action]');if(!control||control.disabled)return;const action=control.dataset.action;
@@ -503,13 +532,17 @@ function enhanceSharedCardSelects(root) {
     else if(action==='go-records'){state.tab='records';state.focus=null;render();saveState();}
     else if(action==='all-conflicts'){state.tab='work';state.bankMonth='';state.query='';state.direction='ALL';state.lane='conflict';state.page=0;state.focus=null;applyScope();}
     else if(action==='resolve-owner'){const t=txMap.get(control.dataset.id);if(!txGroup(t.id)&&!t.has_legacy_voucher){state.owners.set(t.id,Number(control.dataset.book));setMessage('本页选择已记录；原来的两套归属证据都保留。');}}
-    else if(action==='ledger-export'){setMessage('离线预览里不接导出；线上点这个会下载这张卡的账面明细账。',true);}
+    else if(action==='export-open'){const picked=exportDefaultMonths().filter(m=>ledgerChoices.includes(m));state.exportFrom=picked[0]||ledgerChoices.at(-1)||'';state.exportTo=picked.at(-1)||ledgerChoices.at(-1)||'';state.exportOpen=true;}
+    else if(action==='export-cancel')state.exportOpen=false;
+    else if(action==='export-confirm'){const from=state.exportFrom,to=state.exportTo;if(!from||!to)setMessage('没有可导出的账面期间。',true);else if(from>to)setMessage('起始期间不能晚于截止期间。',true);else{state.exportOpen=false;setMessage(`离线预览里不接导出；线上会导出 ${from} 至 ${to} 的账面明细账。`);}}
     else if(action==='confirm'){const v=verdict();if(!v.ok)setMessage(v.text,true);else{const group={id:state.nextGroup++,book_id:v.entries[0].book_id,bank:v.bank.map(t=>t.id),entries:v.entries.map(e=>e.id),amount_cents:Math.abs(v.bankTotal)};state.groups.push(group);state.selectedBank.clear();state.selectedEntries.clear();setMessage(`本页确认：${bookMap.get(group.book_id)?.name}，${group.bank.length} 笔银行交易对应 ${group.entries.length} 笔账面分录，合计 ${cash(group.amount_cents)}。`);}}
     else if(action==='revoke'){state.groups=state.groups.filter(g=>g.id!==Number(control.dataset.group));setMessage('已撤销本页的核对关联，两侧记录恢复待核对；原始交易与凭证保留。');}
     else if(action==='page'){const delta=Number(control.dataset.delta),keys={bank:'page',entry:'entryPage'},key=keys[control.dataset.kind];if(key)state[key]=Math.max(0,state[key]+delta);}
     else if(action==='filter-book'){state.tab='work';state.ledgerBook=control.dataset.book||'ALL';state.ledgerQuery='';state.entryPage=0;state.page=0;state.focus=null;}
     else if(action==='entry-work'){const e=entryMap.get(Number(control.dataset.entryId)),[y,m]=e.period.split('-').map(Number),i=y*12+m,next=`${Math.floor(i/12)}-${String(i%12+1).padStart(2,'0')}`;state.tab='work';state.bankMonth=months.includes(next)?next:'';state.policy='custom';state.ledgerMonths=[e.period];state.ledgerBook=String(e.book_id);state.selectedEntries=new Set([e.id]);state.selectedBank.clear();state.direction=e.direction==='DEBIT'?'IN':'OUT';state.query='';state.ledgerQuery='';state.lane='all';state.page=0;state.entryPage=0;applyScope();setMessage(`已选 ${e.book_name} ${e.period} 分录，请选择实际对应的银行流水；日期跨月保留。`);}
     render();if(['confirm','revoke','resolve-owner','import-result'].includes(action))saveState();
+    // 弹窗打开后把焦点挪进去：不然焦点掉回页面顶上，键盘走不到那两个下拉。
+    if(action==='export-open')root.querySelector('.scv-modal-panel')?.focus();
   });
   root.addEventListener('change',event=>{
     const target=event.target;

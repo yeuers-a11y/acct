@@ -336,6 +336,10 @@ def test_插件不再声明凭证权限(shared, client, auth, db):
     # 「导出账面明细账」挪到「成员账套」那一页。
     # 2.1.10：资金线**自己把差额和断点说出来** —— 生产上「首笔前 + 收入 − 支出
     # ≠ 末笔后」（差额 92,674.65），页面上只有四个数字，没有任何提示。
+    # 2.1.16：「导出账面明细账」改成**弹窗里设导出期间**（2026-11-01，用户批注）——
+    # 原来一点就导，导哪几个月由后端默认（最新一份对账单的匹配月份）说了算；
+    # 现在先弹出起始/截止期间两个下拉，选完再导。弹窗的默认值跟原来的
+    # 默认口径一致，所以默认导出的内容一个字没变。
     # 2.1.15：查找范围那一块的收尾 —— 左右切换按钮**上下居中**、
     # 期间按钮条**默认停在最新的一端**（2026-11-01，用户批注）。
     # 2.1.14：查找范围那一块按用户批注改 ——「账面查找范围」改成只读组合框、
@@ -350,7 +354,7 @@ def test_插件不再声明凭证权限(shared, client, auth, db):
     # 2.1.11：月份栏去掉那条横排的月份按钮条（14 个月挤一行，右边几个被
     # 容器截断），只留「跳转月份」下拉，笔数搬进选项文字。
     # 版本号跟着走，别让它停在老版本上假装还是老插件。
-    assert registry.version == "2.1.15", registry.version
+    assert registry.version == "2.1.16", registry.version
 
 
 def test_卡可以删(shared, client, auth, loaded, cash_subjects):
@@ -2000,6 +2004,41 @@ def test_导出账面明细账按声明的月份(shared, client, auth, db, admin
     assert periods == {"2026-08"}, periods
     values = [sheet.cell(row=r, column=debit_col).value for r in range(2, sheet.max_row + 1)]
     assert float(amount) in values, values
+
+
+def test_导出账面明细账按指定期间(shared, client, auth, db, admin_user,
+                                  loaded, cash_subjects):
+    """**界面上选的期间**说了算（``months=2026-08``）—— 弹窗里选完导出的就是那几个月。
+
+    不传 ``months`` 时还是那个默认口径（最新一份对账单覆盖的月份）；
+    传了就以传的为准 —— 这正是弹窗那个下拉要用的那条路。
+    """
+    import io
+
+    import openpyxl
+
+    first = cash_subjects[0]
+    maker = build_voucher_factory(db, first["book"], admin_user)
+    august = Decimal("50000000.00")
+    september = Decimal("70000000.00")
+    maker("2026-08-15", dr=[(first["cash"].code, august, "记八月的收款")],
+          cr=[(first["counter"].code, august, "记八月的收款")])
+    maker("2026-09-15", dr=[(first["cash"].code, september, "记九月的收款")],
+          cr=[(first["counter"].code, september, "记九月的收款")])
+
+    def periods(params):
+        export = _json(client.get(shared + f"/cards/{loaded['card_id']}/ledger-export",
+                                  headers=auth, params=params))
+        workbook = openpyxl.load_workbook(io.BytesIO(base64.b64decode(export["content_base64"])))
+        sheet = workbook.active
+        column = [cell.value for cell in sheet[1]].index("期间") + 1
+        return {sheet.cell(row=row, column=column).value
+                for row in range(2, sheet.max_row + 1)}
+
+    assert periods({"months": "2026-08"}) == {"2026-08"}
+    assert periods({"months": "2026-09"}) == {"2026-09"}
+    # 不指定期间 = 原来那个默认口径（这份对账单覆盖 2026-09）。
+    assert periods({}) == {"2026-09"}
 
 
 def test_老宿主不认窗口参数时退回旧口径(shared, client, auth, prescreen_ready):

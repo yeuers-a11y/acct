@@ -163,6 +163,13 @@ def build():
     style.write_text(old_style + '\n\n/* === Shared-card continuity bundle === */\n' + css)
     manifest_path = PLUGIN / 'plugin.json'
     manifest = json.loads(manifest_path.read_text())
+    # 2.1.16：「导出账面明细账」改成**弹窗里设导出期间**（2026-11-01，用户批注）——
+    # 原来一点就导，导的是哪几个月由后端默认（最新一份对账单的匹配月份）说了算；
+    # 现在先弹出起始/截止期间两个下拉，选完再导。
+    # 弹窗的默认值**跟原来的默认口径一致**（最新一份对账单声明的匹配月份，
+    # 没声明就用它自己覆盖的月份）—— 默认导出的内容一个字没变。
+    # **必须升版本** —— 宿主只接受「更高版本」的升级，同版本重装会被
+    # DOWNGRADE_OR_REPLAY_REJECTED 挡掉。
     # 2.1.15：查找范围那一块的收尾（2026-11-01，用户批注）——
     # 左右切换按钮相对**可见的两行区域**上下居中（原先吊在第一行上沿，
     # 看着像掉队的一行）；期间按钮条**默认停在最新的一端** ——
@@ -204,7 +211,7 @@ def build():
     # 两边表头横向对齐。
     # **必须升版本** —— 宿主只接受「更高版本」的升级，同版本重装会被
     # DOWNGRADE_OR_REPLAY_REJECTED 挡掉。
-    manifest['version'] = '2.1.15'
+    manifest['version'] = '2.1.16'
     # **2.1.0 起要用宿主 SDK 1.5.0**（跨账套一次读）。装到旧宿主上会被
     # 宿主在**安装时**按区间挡掉，并说清「请先更新宿主」—— 比装上了却
     # 一路报 TypeError 好。
@@ -264,11 +271,14 @@ LIVE_EVENTS = r'''
   function saveOwner(id, book) {if(book)return liveWrite(()=>host.api.post(`/cards/${D.card.id}/ownership`,{tx_id:id,book_id:Number(book)}),'归属已保存；原有归属证据完整保留。');}
   // **导出账面明细账**：对账单明细那一页删了，但这个导出是**卡级**的 ——
   // 导的是这张卡登记在各成员账套上的现金科目明细账，功能要留下。
+  //
+  // **期间在弹窗里设**（2026-11-01，用户批注）：``months`` 传界面上选的那几个月
+  // （逗号分隔）；不传就是后端那个默认口径（最新一份对账单的匹配月份）。
   // 文件是宿主生成的真 xlsx（插件沙箱只能读、不能造 xlsx），这里拿到的是
   // base64，转成 Blob 交给浏览器下载。
-  async function exportLedger(){
+  async function exportLedger(months){
     try{
-      const body=await host.api.get(`/cards/${D.card.id}/ledger-export`);
+      const body=await host.api.get(`/cards/${D.card.id}/ledger-export`,months?{months}:undefined);
       const binary=atob(body.content_base64||'');
       const bytes=new Uint8Array(binary.length);
       for(let index=0;index<binary.length;index++)bytes[index]=binary.charCodeAt(index);
@@ -287,7 +297,7 @@ LIVE_EVENTS = r'''
   root.addEventListener('click',event=>{
     const control=event.target.closest('[data-action]');if(!control||control.disabled)return;
     const action=control.dataset.action;
-    if(!['confirm','revoke','resolve-owner','import','ledger-export','back','manage-files','manage-members'].includes(action))return;
+    if(!['confirm','revoke','resolve-owner','import','export-open','export-cancel','export-confirm','back','manage-files','manage-members'].includes(action))return;
     event.stopImmediatePropagation();event.preventDefault();
     if(action==='back'){manage('back');return;}
     if(action==='manage-files'){manage('files');return;}
@@ -299,7 +309,22 @@ LIVE_EVENTS = r'''
         result=>{const group=result&&result.group;if(!group)return;patchGroups([...(D.groups||[]),group]);state.selectedBank.clear();state.selectedEntries.clear();});
     }else if(action==='revoke')liveWrite(()=>host.api.delete(`/cards/${D.card.id}/reconciliations/${control.dataset.group}`),'关联已撤销；两侧恢复待核对，原始资料和确认历史保留。',
         result=>{const id=Number(control.dataset.group);patchGroups((D.groups||[]).filter(g=>Number(g.id)!==id));patchHistory(result&&result.group);});
-    else if(action==='ledger-export'){exportLedger();}
+    else if(action==='export-open'){
+      const picked=exportDefaultMonths().filter(m=>ledgerChoices.includes(m));
+      state.exportFrom=picked[0]||ledgerChoices.at(-1)||'';
+      state.exportTo=picked.at(-1)||ledgerChoices.at(-1)||'';
+      state.exportOpen=true;render();
+      // 焦点挪进弹窗：不然焦点掉回页面顶上，键盘走不到那两个下拉。
+      root.querySelector('.scv-modal-panel')?.focus();return;}
+    else if(action==='export-cancel'){state.exportOpen=false;render();return;}
+    else if(action==='export-confirm'){
+      const from=state.exportFrom,to=state.exportTo;
+      if(!from||!to){setMessage('没有可导出的账面期间。',true);render();return;}
+      if(from>to){setMessage('起始期间不能晚于截止期间。',true);render();return;}
+      // **只传有账的那几个月**：中间没有的月份导不出来，写进去只会变成
+      // 「账套没有这个期间」的一串提醒。
+      const months=ledgerChoices.filter(m=>m>=from&&m<=to);
+      state.exportOpen=false;render();exportLedger(months.join(','));return;}
     else if(action==='import'){
       const input=document.createElement('input');input.type='file';input.accept='.xlsx,.xls,.csv,.pdf';
       input.addEventListener('change',()=>{const file=input.files?.[0];if(file)liveWrite(async()=>{const result=await host.api.upload(`/cards/${D.card.id}/statements`,file);if((result.diagnosis||[]).length)throw new Error('原件已接收，请在原始资料核实解析诊断：'+result.diagnosis.join('；'));},'对账单已导入，资金线和原件来源已更新。');});input.click();
