@@ -435,8 +435,11 @@ nginx -t && systemctl reload nginx    # 宝塔上用 nginx -s reload
 必须在生产机上执行。每一条都给了判据。
 
 > 数字来自 2026-10-24 的生产机实测：`nproc=2`、`Mem total 1973 MB`
-> （约 1.9 GB，取整按 1.6 GB 档配）、无 swap、`oom_kill=0`。
+> （约 1.9 GB，取整按 1.6 GB 档配）、`oom_kill=0`。
 > **先量再改** —— 别把别的机器的数搬过来。
+>
+> **2026-11-01 变更：本机已配置 1 GB swap**（`/swapfile`）—— 详见 §11.7。
+> 此前这里记的是「无 swap」：该机从换机（2026-10-24）起一直是**零交换区**。
 >
 > **2026-10-24 换机说明**：本节原先写的是旧机 `8.155.171.57`
 > （PG 15、`/www/wwwroot/acct.xins.live` 宝塔布局）。
@@ -557,8 +560,10 @@ systemctl daemon-reload && systemctl restart cwq-api
 ```
 
 > **发布顺序是硬约束：先发代码，后装这一段。**
-> `MemoryHigh=400M` 是按**优化之后**的稳态（**实测 290 MB**）定的，
-> 而生产上**旧代码**的稳态实测是 **313 MB** —— 先装 unit 再发代码，
+> `MemoryHigh=640M`、`MemoryMax=768M` 是按 **2026-11-01** 当前 2 GB 单项目主机的实测调整的：
+> API 历史峰值约 **443 MB**，整机可用内存约 **1.1 GB**。
+> 这样整本发票预览不会在正常峰值阶段就被 `memory.high` 节流，
+> 同时给批量发票渲染留出峰值空间，并保留整机余量。
 > unit 一装上就会把正在跑的旧版本节流掉，表现为「发版后接口变慢」，
 > 而根因是「上限按新代码的数定的，却先套在了旧代码上」。
 
@@ -656,3 +661,50 @@ ps -eo args | grep '[u]vicorn app.main:app'
 > 同一台机还同时跑着另外 11 个子域，本项目只是其中一个乘客 ——
 > 所以 unit 里给的是 `CPUWeight=50`（**竞争时让路**）而不是 `CPUQuota`
 > （那是把整台机的 CPU 当成独占额度）。
+
+### 11.7 1 GB swap（2026-11-01 配）
+
+**这台机此前没有 swap。** 2026-10-24 换机后一直零交换区（`/proc/swaps` 只有表头），
+而 1.9 GB 内存要同时扛 PG 16 + API（2 worker）+ nginx + 另外 11 个子域 ——
+**没有交换区，内存尖峰只能靠 OOM killer 收场**。已加 1 GB swap 作安全阀。
+
+| 项 | 值 |
+|---|---|
+| 文件 | `/swapfile`（1024 MiB，权限 `600 root:root`） |
+| 持久化 | `/etc/fstab`：`/swapfile none swap sw 0 0` |
+| systemd 单元 | `swapfile.swap`（由 fstab 生成，**重启后自动挂载**） |
+| `vm.swappiness` | `10`（写在 `/etc/sysctl.d/99-swap.conf`） |
+| 优先级 | `-2`（默认） |
+
+**为什么 `swappiness=10` 而不是默认的 60**：这台机是 PG 主机，
+低值让内核**不主动**把热页换出（PG 的 `shared_buffers` 尤其不该被换走），
+但在**分配失败时仍然会启用 swap** —— 它把「内核随机挑一个进程杀掉」
+换成「先换出冷页，实在不行再 OOM」。60 会在内存还充裕时就开始换页，
+把 1.9 GB 的机器拖进不必要的换页抖动。
+
+> **调低 swappiness 不等于「禁用 swap」**：内核在匿名页分配失败时仍会回收
+> 交换区。真正「不用 swap」是设成 0，但那样这 1 GB 就只剩一个占位文件。
+
+**不影响 `cwq-api` 的内存上限。** unit 里的 `MemoryHigh=640M` /
+`MemoryMax=768M`（cgroup v2）是**独立于整机 swap 的另一道闸**，
+加 swap 不会放松它。而且这台机整机 `available` 有 1100 MB 出头，
+768M 的硬上限仍给系统和 PostgreSQL 留有余量。
+
+**判据**（一条条验，别只看「配置写了」）：
+
+```bash
+swapon --show                       # 要有 /swapfile  1024M
+cat /proc/swaps                     # 要有 /swapfile  file  1048572
+sysctl vm.swappiness                # 要 = 10
+systemctl is-active swapfile.swap   # 要 active
+findmnt --verify --verbose | grep -A1 swapfile   # 要看到 "FS type is swap"
+```
+
+> `findmnt --verify` 对 swap 文件会打一条 `[W] non-bind mount source /swapfile
+> is a directory or regular file` —— **这是常规提示，不是错误**（swap 的源本来
+> 就是普通文件）。判据看它下面那行 `FS type is swap`。
+
+**这是主机状态，不在 `deploy.sh` 里。** 发布脚本不创建 swap —— 它属于
+本节「生产机上手工做的事」那一类：代码改不到，必须在机器上执行一次。
+复现脚本留在生产机 `/root/setup-swap.sh`（幂等：已启用则不重写 swap 头），
+输出落盘 `/root/swap-setup.log`。
