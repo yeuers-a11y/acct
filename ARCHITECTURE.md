@@ -9791,17 +9791,23 @@ ARTIFACT_DIR=/root/cwq-release-<sha>/artifact \
 SHA="$(git rev-parse HEAD)"; SHA="${SHA:0:12}"; OUT=dist-artifacts; mkdir -p "$OUT"
 tar -czf "$OUT/cwq-backend-${SHA}.tar.gz" -C backend \
   --exclude='tests' --exclude='.venv' --exclude='__pycache__' \
-  --exclude='*.pyc' --exclude='logs' \
+  --exclude='*.pyc' --exclude='logs' --exclude='.DS_Store' \
   app scripts migrations alembic.ini requirements.lock pytest.ini
 tar -czf "$OUT/cwq-frontend-${SHA}.tar.gz" -C frontend dist
 tar -czf "$OUT/cwq-deploy-${SHA}.tar.gz" -C . \
-  --exclude='__pycache__' --exclude='*.pyc' deploy
+  --exclude='__pycache__' --exclude='*.pyc' --exclude='.DS_Store' deploy
 { echo "sha=${SHA}"; echo "commit=$(git rev-parse HEAD)"; echo "ref=$(git rev-parse --abbrev-ref HEAD)"
   echo "built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   echo "backend=cwq-backend-${SHA}.tar.gz"; echo "frontend=cwq-frontend-${SHA}.tar.gz"
   echo "deploy=cwq-deploy-${SHA}.tar.gz"; } > "$OUT/manifest.txt"
 ( cd "$OUT" && sha256sum ./*.tar.gz > SHA256SUMS )
 ```
+
+**`--exclude='.DS_Store'` 是为本地出产物补的（2026-11-01）**：本地是 macOS，
+工作区里散着 `.DS_Store`；CI 在 Linux 上 checkout 压根不会有这个文件。
+两边命令必须**逐字相同**才能保证「本地产物 = CI 产物」，所以这条排除在
+CI 那边也写上（那边是无害的 no-op）。不排除的话，`.DS_Store` 会跟着
+deploy 产物被拷进生产机的 `$APP/deploy`。
 
 产物仍然是**五个文件**（三个 tarball + `manifest.txt` + `SHA256SUMS`），
 `deploy.sh` 的 `verify_artifacts` 一道都不少：目标机上再

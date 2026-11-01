@@ -831,10 +831,16 @@ jobs:
           # 后端：源码 + 运行时锁 + 迁移文件。**不含** tests / .venv /
           # requirements-dev.* —— 生产机不需要测试框架（那是「机器上装的
           # 东西到底是给谁用的」说不清的老问题）。
+          # `--exclude='.DS_Store'` 是为「产物在本地出」补的（2026-11-01）：
+          # 本地从 macOS 打包时，工作区里散着 `.DS_Store`；CI 在 Linux 上
+          # checkout 压根不会有这个文件。两边命令必须**逐字相同**才能保证
+          # 「本地产物 = CI 产物」，所以这条排除在 CI 上也要写上（那边是
+          # 无害的 no-op）。不排除的话，`.DS_Store` 会跟着 deploy 产物
+          # 被拷进生产机的 `$APP/deploy`。
           tar -czf "$OUT/cwq-backend-${SHA}.tar.gz" \
             -C backend \
             --exclude='tests' --exclude='.venv' --exclude='__pycache__' \
-            --exclude='*.pyc' --exclude='logs' \
+            --exclude='*.pyc' --exclude='logs' --exclude='.DS_Store' \
             app scripts migrations alembic.ini requirements.lock pytest.ini
 
           # 前端：只有产物目录，不含 src / node_modules
@@ -852,7 +858,7 @@ jobs:
           # 还会比对「我正在跑的」与「产物里那份」的 sha256，不一致就中止
           # （见 deploy.sh 的 verify_release_script）。
           tar -czf "$OUT/cwq-deploy-${SHA}.tar.gz" -C . \
-            --exclude='__pycache__' --exclude='*.pyc' deploy
+            --exclude='__pycache__' --exclude='*.pyc' --exclude='.DS_Store' deploy
 
           # 清单：版本 + 构件名。生产机据此确认「拿到的是 CI 出品的那一份」。
           {
