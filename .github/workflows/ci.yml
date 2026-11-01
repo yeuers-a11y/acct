@@ -831,22 +831,29 @@ jobs:
           # 后端：源码 + 运行时锁 + 迁移文件。**不含** tests / .venv /
           # requirements-dev.* —— 生产机不需要测试框架（那是「机器上装的
           # 东西到底是给谁用的」说不清的老问题）。
-          # `--exclude='.DS_Store' --exclude='._*' --no-xattrs` 是为「产物在本地出」
-          # 补的（2026-11-01）：本地是 macOS，bsdtar 会给带 xattr 的文件**自动生成
-          # AppleDouble 伴随文件**（`._xxx`）并写进归档。Linux 的 GNU tar 不认识
-          # 这个约定，会把它们**当普通文件解出来** —— 于是 migrations/versions/ 下
-          # 多出 259 个 `._*.py`，alembic 遍历迁移脚本时把它们当脚本加载，撞上
-          # AppleDouble 里的 NUL 字节，报 `source code string cannot contain null
-          # bytes`，发布死在第 4 步。
+          # `COPYFILE_DISABLE=1` 是为「产物在本地出」补的（2026-11-01）：
+          # 本地是 macOS，bsdtar 会给带 xattr 的文件**自动生成 AppleDouble 伴随
+          # 文件**（`._xxx`）并写进归档。Linux 的 GNU tar 不认识这个约定，会把
+          # 它们**当普通文件解出来** —— 于是 migrations/versions/ 下多出 259 个
+          # `._*.py`，alembic 遍历迁移脚本时把它们当脚本加载，撞上 AppleDouble
+          # 里的 NUL 字节，报 `source code string cannot contain null bytes`，
+          # 发布死在第 4 步。
+          #
+          # **为什么不是 `--exclude='._*'`**：AppleDouble 成员是 bsdtar 打包时
+          # **从 xattr 动态合成**的虚拟成员，根本不经过 exclude 匹配 ——
+          # 实测 `--exclude='._*'` 一个都排不掉。`COPYFILE_DISABLE=1` 才是
+          # 对的开关（libarchive 的既定约定）。GNU tar 不认识这个环境变量，
+          # 会直接忽略它 —— 所以这一行在 CI 上是**无害的**，而两边命令逐字相同。
           #
           # **本地 bsdtar 自己看不见这个问题** —— 它读回归档时会自动剥离
           # AppleDouble，`tar -tzf` 列不出来。所以校验必须用不会做这层剥离的
           # 工具（见 tools/check-artifact-clean.py，它用 Python 的 tarfile）。
           #
-          # `--no-xattrs` 再把 xattr 的 pax 扩展头也去掉，免得生产机解包时刷几百行
-          # "Ignoring unknown extended header keyword"。CI 在 Linux 上 checkout 时
-          # 本来就没有 xattr，这三个选项在那边是无害的 no-op。
-          tar -czf "$OUT/cwq-backend-${SHA}.tar.gz" \
+          # `--exclude='.DS_Store'` 防的是**真实存在于工作区**的 macOS 目录
+          # 元数据；`--no-xattrs` 再把 xattr 的 pax 扩展头去掉，免得生产机解包时
+          # 刷几百行 "Ignoring unknown extended header keyword"。CI 在 Linux 上
+          # checkout 时本来就没有 xattr，这两个选项在那边也是无害的 no-op。
+          COPYFILE_DISABLE=1 tar -czf "$OUT/cwq-backend-${SHA}.tar.gz" \
             -C backend \
             --exclude='tests' --exclude='.venv' --exclude='__pycache__' \
             --exclude='*.pyc' --exclude='logs' --exclude='.DS_Store' \
@@ -854,7 +861,7 @@ jobs:
             app scripts migrations alembic.ini requirements.lock pytest.ini
 
           # 前端：只有产物目录，不含 src / node_modules
-          tar -czf "$OUT/cwq-frontend-${SHA}.tar.gz" -C frontend \
+          COPYFILE_DISABLE=1 tar -czf "$OUT/cwq-frontend-${SHA}.tar.gz" -C frontend \
             --exclude='._*' --no-xattrs dist
 
           # 发布脚本自己也进产物。
@@ -868,7 +875,7 @@ jobs:
           # 进了产物之后，生产机跑的脚本就是 CI 验过的那一份；deploy.sh 自己
           # 还会比对「我正在跑的」与「产物里那份」的 sha256，不一致就中止
           # （见 deploy.sh 的 verify_release_script）。
-          tar -czf "$OUT/cwq-deploy-${SHA}.tar.gz" -C . \
+          COPYFILE_DISABLE=1 tar -czf "$OUT/cwq-deploy-${SHA}.tar.gz" -C . \
             --exclude='__pycache__' --exclude='*.pyc' --exclude='.DS_Store' \
             --exclude='._*' --no-xattrs deploy
 

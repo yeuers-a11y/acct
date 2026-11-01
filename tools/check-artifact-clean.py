@@ -57,22 +57,27 @@ def _is_junk_member(name: str) -> str | None:
     return None
 
 
-def check_archive(path: Path, problems: list[str]) -> int:
-    """逐个成员检查一个 tar.gz。返回成员数。"""
+def check_archive(path: Path, problems: dict[str, list[str]]) -> int:
+    """逐个成员检查一个 tar.gz。返回成员数。
+
+    **问题按类别聚合计数**：一个脏产物能报出几百条同一个毛病，逐条列没有意义。
+    但例子要留 —— 看到「AppleDouble 393 个」时，得能点一个出来看。
+    """
     count = 0
     with tarfile.open(path, "r:gz") as tf:
         for member in tf.getmembers():
             count += 1
             reason = _is_junk_member(member.name)
             if reason:
-                problems.append(f"{path.name}: 成员 {member.name!r} 不该在产物里（{reason}）")
+                problems.setdefault(f"{path.name}：{reason}", []).append(member.name)
             # xattr 的 pax 扩展头：GNU tar 会忽略，但会在解包时刷几百行警告
             for key in (member.pax_headers or {}):
                 if "xattr" in key.lower():
-                    problems.append(
-                        f"{path.name}: 成员 {member.name!r} 带 xattr 扩展头 {key!r} —— "
-                        f"GNU tar 解包时会刷 'Ignoring unknown extended header keyword'"
-                    )
+                    problems.setdefault(
+                        f"{path.name}：带 xattr 扩展头 {key!r}"
+                        f"（GNU tar 解包时会刷 'Ignoring unknown extended header keyword'）",
+                        [],
+                    ).append(member.name)
                     break
     return count
 
@@ -83,7 +88,10 @@ def main(argv: list[str]) -> int:
         print(f"❌ 产物目录不存在：{out}")
         return 1
 
-    problems: list[str] = []
+    problems: dict[str, list[str]] = {}
+
+    def add(msg: str) -> None:
+        problems.setdefault(msg, [])
 
     # ---- 1) 五个文件都在吗 ----
     tarballs = sorted(p.name for p in out.glob("*.tar.gz"))
@@ -94,7 +102,7 @@ def main(argv: list[str]) -> int:
     sums = out / "SHA256SUMS"
     for f in (manifest, sums):
         if not f.is_file():
-            problems.append(f"缺 {f.name}")
+            add(f"缺 {f.name}")
     if problems:
         print("❌ 产物文件不全：")
         for p in problems:
@@ -109,13 +117,13 @@ def main(argv: list[str]) -> int:
             fields[k.strip()] = v.strip()
     sha = fields.get("sha", "")
     if not re.fullmatch(r"[0-9a-f]{12}", sha):
-        problems.append(f"manifest 的 sha={sha!r} 不是 12 位小写十六进制")
+        add(f"manifest 的 sha={sha!r} 不是 12 位小写十六进制")
     for key in ("backend", "frontend", "deploy"):
         name = fields.get(key, "")
         if name not in tarballs:
-            problems.append(f"manifest 里的 {key}={name!r} 不在产物目录里")
+            add(f"manifest 里的 {key}={name!r} 不在产物目录里")
         elif sha and sha not in name:
-            problems.append(f"manifest 的 {key}={name!r} 里没有 sha {sha}")
+            add(f"manifest 的 {key}={name!r} 里没有 sha {sha}")
 
     # ---- 3) SHA256SUMS 覆盖全部 tarball，且校验通过 ----
     listed = {}
@@ -125,11 +133,11 @@ def main(argv: list[str]) -> int:
             listed[Path(parts[1]).name] = parts[0]
     for name in tarballs:
         if name not in listed:
-            problems.append(f"SHA256SUMS 没覆盖 {name}")
+            add(f"SHA256SUMS 没覆盖 {name}")
             continue
         digest = hashlib.sha256((out / name).read_bytes()).hexdigest()
         if digest != listed[name]:
-            problems.append(f"{name} 的实际 sha256 与 SHA256SUMS 不符")
+            add(f"{name} 的实际 sha256 与 SHA256SUMS 不符")
 
     # ---- 4) 归档里不许有 macOS 的垃圾 ----
     print("检查产物洁净性：")
@@ -139,8 +147,13 @@ def main(argv: list[str]) -> int:
 
     if problems:
         print("\n❌ 发现问题：")
-        for p in problems:
-            print(f"   • {p}")
+        for p, examples in problems.items():
+            if examples:
+                shown = "、".join(repr(e) for e in examples[:3])
+                more = f" 等 {len(examples)} 处" if len(examples) > 3 else ""
+                print(f"   • {p}\n       例如：{shown}{more}")
+            else:
+                print(f"   • {p}")
         return 1
 
     print("\n✅ 产物洁净：没有 AppleDouble / .DS_Store / 编译缓存，manifest 与校验和自洽")

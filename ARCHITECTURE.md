@@ -9790,14 +9790,14 @@ ARTIFACT_DIR=/root/cwq-release-<sha>/artifact \
 
 ```bash
 SHA="$(git rev-parse HEAD)"; SHA="${SHA:0:12}"; OUT=dist-artifacts; mkdir -p "$OUT"
-tar -czf "$OUT/cwq-backend-${SHA}.tar.gz" -C backend \
+COPYFILE_DISABLE=1 tar -czf "$OUT/cwq-backend-${SHA}.tar.gz" -C backend \
   --exclude='tests' --exclude='.venv' --exclude='__pycache__' \
   --exclude='*.pyc' --exclude='logs' --exclude='.DS_Store' \
   --exclude='._*' --no-xattrs \
   app scripts migrations alembic.ini requirements.lock pytest.ini
-tar -czf "$OUT/cwq-frontend-${SHA}.tar.gz" -C frontend \
+COPYFILE_DISABLE=1 tar -czf "$OUT/cwq-frontend-${SHA}.tar.gz" -C frontend \
   --exclude='._*' --no-xattrs dist
-tar -czf "$OUT/cwq-deploy-${SHA}.tar.gz" -C . \
+COPYFILE_DISABLE=1 tar -czf "$OUT/cwq-deploy-${SHA}.tar.gz" -C . \
   --exclude='__pycache__' --exclude='*.pyc' --exclude='.DS_Store' \
   --exclude='._*' --no-xattrs deploy
 { echo "sha=${SHA}"; echo "commit=$(git rev-parse HEAD)"; echo "ref=$(git rev-parse --abbrev-ref HEAD)"
@@ -9808,8 +9808,8 @@ tar -czf "$OUT/cwq-deploy-${SHA}.tar.gz" -C . \
 python3 tools/check-artifact-clean.py "$OUT"
 ```
 
-**`--exclude='.DS_Store' --exclude='._*' --no-xattrs` 是本地出产物必须带的三件套**
-（2026-11-01 第一次本地出产物就栽在这里）：
+**`COPYFILE_DISABLE=1` 是本地出产物必须带的那一件**（2026-11-01 第一次本地
+出产物就栽在这里）：
 
 本地是 macOS，bsdtar 会给带 xattr 的文件**自动生成 AppleDouble 伴随文件**
 （`._xxx`）并写进归档。Linux 上的 GNU tar 不认识这个约定，会把它们
@@ -9818,13 +9818,21 @@ python3 tools/check-artifact-clean.py "$OUT"
 NUL 字节，报 `SyntaxError: source code string cannot contain null bytes`，
 发布死在第 4 步（迁移）。
 
+**为什么不是 `--exclude='._*'`**：AppleDouble 成员是 bsdtar 打包时**从 xattr
+动态合成**的虚拟成员，**根本不经过 exclude 匹配** —— 实测 `--exclude='._*'`
+一个都排不掉。`COPYFILE_DISABLE=1` 才是对的开关（libarchive 的既定约定）。
+GNU tar 不认识这个环境变量、会直接忽略它，所以这一行在 CI 上是**无害的**，
+而两边命令保持逐字相同。
+
+`--exclude='.DS_Store'` 防的是**真实存在于工作区**的 macOS 目录元数据；
+`--no-xattrs` 把 xattr 的 pax 扩展头也去掉，免得生产机解包时刷几百行
+"Ignoring unknown extended header keyword"。CI 在 Linux 上 checkout 时本来
+就没有 xattr，这两个选项在那边也是无害的 no-op。
+
 **本地自己查不出来**：bsdtar 读回归档时会**自动剥离** AppleDouble，
 `tar -tzf` 列出来是干净的。只有 GNU tar（生产机）才会把它们解出来。
 所以洁净性检查必须用**不做这层剥离**的工具 ——
 `tools/check-artifact-clean.py` 用 Python 的 `tarfile`，忠实列出每一个成员。
-
-CI 在 Linux 上 checkout 时本来就没有 xattr，那三个选项在那边是无害的 no-op；
-但**两边命令必须逐字相同**，才能保证「本地产物 = CI 产物」。
 
 产物仍然是**五个文件**（三个 tarball + `manifest.txt` + `SHA256SUMS`），
 `deploy.sh` 的 `verify_artifacts` 一道都不少：目标机上再
