@@ -130,19 +130,28 @@ def test_没开开关时不添发票页(client, auth, book, periods, make_vouche
     _invoice_for(db, book, voucher, store)
     html = _print(client, auth, book, periods[1].id)
     assert "data:image/png;base64," not in html
+    assert "/api/print/invoices/" not in html
     assert '<div class="invoice-page">' not in html
 
 
 def test_开了发票打印才放开图片(client, auth, book, periods, make_voucher, db, store):
-    """CSP 的 ``img-src``：平时是 ``'none'``，印发票时才放开 ``data:``。
+    """CSP 的 ``img-src``：平时是 ``'none'``，印发票时才放开 ``'self'``。
 
-    只放开 ``data:`` —— 那张图是我们自己渲染的发票原件，不是用户填的地址。
+    **2026-11-01：从 ``data:`` 改成 ``'self'``** —— 发票图不再 base64 内联，
+    改成同源的独立 URL（走浏览器与边缘缓存）。
+
+    只放开 ``'self'`` —— 那张图是我们自己渲染的发票原件，路径写死在模板里，
+    不是用户填的地址；外站地址仍然一律拒绝。
+
+    **``data:`` 那条口子就此关掉** —— 它是「图片内联」时代才需要的。
     """
     voucher = _voucher(make_voucher)
     _invoice_for(db, book, voucher, store)
     assert "img-src 'none'" in _print(client, auth, book, periods[1].id)
-    assert "img-src data:" in _print(client, auth, book, periods[1].id,
-                                     template_id=_template(client, auth, book), print_invoices="true")
+    opened = _print(client, auth, book, periods[1].id,
+                    template_id=_template(client, auth, book), print_invoices="true")
+    assert "img-src 'self'" in opened
+    assert "img-src data:" not in opened
 
 
 def test_没有发票的凭证不添页(client, auth, book, periods, make_voucher):
@@ -150,6 +159,7 @@ def test_没有发票的凭证不添页(client, auth, book, periods, make_vouche
     _voucher(make_voucher)
     html = _print(client, auth, book, periods[1].id, print_invoices="true")
     assert "data:image/png;base64," not in html
+    assert "/api/print/invoices/" not in html
 
 
 def test_拆成多格的凭证只印一次发票(client, auth, book, periods, make_voucher,
@@ -231,12 +241,16 @@ def test_发票页太大时明说而不是硬打(client, auth, book, periods, ma
 
 
 def test_体积闸不影响正常打印(client, auth, book, periods, make_voucher, db, store):
-    """字节闸是**兜底**，不是常态 —— 正常的一两张票不该撞上它。"""
+    """字节闸是**兜底**，不是常态 —— 正常的一两张票不该撞上它。
+
+    **2026-11-01**：打印页里放的是**图片 URL**，不再有 base64 内联。
+    """
     first = _voucher(make_voucher, day="2026-01-05")
     _invoice_for(db, book, first, store, "inv_a.pdf", "1")
     html = _print(client, auth, book, periods[1].id,
                   template_id=_template(client, auth, book), print_invoices="true")
-    assert "data:image/png;base64," in html
+    assert "/api/print/invoices/" in html
+    assert "data:image/png;base64," not in html
 
 
 def test_发票页是灰度但分辨率一点没降(db, book, store):
@@ -251,16 +265,14 @@ def test_发票页是灰度但分辨率一点没降(db, book, store):
     2. **不许悄悄回到真彩** —— 真彩那一版是 24 位（颜色类型 2），
        数据量 3 倍、编码慢一截；改回去等于把这次优化白做。
     """
-    import base64
     import struct
 
-    from app.invoice.print_pages import PAGE_DPI, page_data_uri
+    from app.invoice.print_pages import PAGE_DPI, page_bytes
 
     path = store / "batch_1.pdf"
     store.mkdir(parents=True, exist_ok=True)
     _test_pdf(path, [(210, 140)])
-    uri, width, height = page_data_uri(path, 0)
-    raw = base64.b64decode(uri.split(",", 1)[1])
+    raw, width, height = page_bytes(path, 0)
     assert raw[:8] == b"\x89PNG\r\n\x1a\n", "原件要给的是 PNG"
     # IHDR：宽(4) 高(4) 位深(1) 颜色类型(1)
     png_w, png_h, depth, color_type = struct.unpack(">IIBB", raw[16:26])
@@ -279,18 +291,21 @@ def test_凭证与发票统一配对而不预留空格(client, auth, book, perio
     """连续配对：凭证1+发票1 / 凭证2+发票2。"""
     first = _voucher(make_voucher, day="2026-01-05")
     second = _voucher(make_voucher, day="2026-01-06")
-    _invoice_for(db, book, first, store, "inv_a.pdf", "1")
-    _invoice_for(db, book, second, store, "inv_b.pdf", "2")
+    one = _invoice_for(db, book, first, store, "inv_a.pdf", "1")
+    two = _invoice_for(db, book, second, store, "inv_b.pdf", "2")
     tpl_id = _template(client, auth, book)
     html = _print(client, auth, book, periods[1].id,
                   template_id=tpl_id, print_invoices="true")
     pages = html.split('<div class="page">')[1:]
     assert len(pages) == 2
     assert all(page.count('class="voucher-slot') == 2 for page in pages)
-    from app.invoice.print_pages import page_data_uri
+    from app.invoice.print_pages import page_image
 
-    actual = re.findall(r'<img src="(data:image/png;base64,[^"]+)"', html)
-    expected = [page_data_uri(store / f"batch_{n}.pdf", 0)[0] for n in (1, 2)]
+    # **URL 里带的是批次主键**（不是批次编号）—— 拿编号去拼会拼出一个
+    # 根本不存在的 URL，而断言照样「通过」（比的是两边都错）。
+    actual = re.findall(r'<img src="([^"]+)"', html)
+    expected = [page_image(db.get(InvoiceBatch, one.batch_id).id, store / "batch_1.pdf", 0)[0],
+                page_image(db.get(InvoiceBatch, two.batch_id).id, store / "batch_2.pdf", 0)[0]]
     assert expected[0] != expected[1]
     assert actual == expected
 
@@ -302,12 +317,14 @@ def test_凭证与发票统一配对而不预留空格(client, auth, book, perio
 ])
 def test_缺少附件的凭证也连续排版且顺序开关作用于整条队列(
         client, auth, book, periods, make_voucher, db, store, order, reverse, expected):
-    from app.invoice.print_pages import page_data_uri
+    from app.invoice.print_pages import page_image
 
     vouchers = [_voucher(make_voucher, f"2026-01-0{i}") for i in (1, 2, 3)]
+    records = {}
     for n in (1, 3):
-        _invoice_for(db, book, vouchers[n - 1], store, number=str(n))
-    images = {page_data_uri(store / f"batch_{n}.pdf", 0)[0]: f"I{n}" for n in (1, 3)}
+        records[n] = _invoice_for(db, book, vouchers[n - 1], store, number=str(n))
+    images = {page_image(db.get(InvoiceBatch, records[n].batch_id).id,
+                         store / f"batch_{n}.pdf", 0)[0]: f"I{n}" for n in (1, 3)}
     html = _print(client, auth, book, periods[1].id, template_id=_template(client, auth, book),
                   print_invoices="true", print_order=order, reverse=reverse)
     actual = []
@@ -403,7 +420,7 @@ def test_同批次只打开一次且复用缓存并随原件更新失效(tmp_pat
 
 @pytest.mark.skipif(not os.environ.get("CWQ_INVOICE_PRINT_SAMPLE"), reason="需提供真实原票路径")
 def test_真实原票使用对应原始PDF页(client, auth, book, periods, make_voucher, db, store, tmp_path):
-    from app.invoice.print_pages import page_data_uri
+    from app.invoice.print_pages import page_image
     import pypdfium2 as pdfium
 
     source = pathlib.Path(os.environ["CWQ_INVOICE_PRINT_SAMPLE"])
@@ -413,10 +430,11 @@ def test_真实原票使用对应原始PDF页(client, auth, book, periods, make_
     record = _invoice_for(db, book, voucher, store, str(source))
     record.payload = {"page_span": count}
     db.commit()
+    batch = db.get(InvoiceBatch, record.batch_id)
     html = _print(client, auth, book, periods[1].id,
                   template_id=_template(client, auth, book), print_invoices="true")
-    actual = re.findall(r'<img src="(data:image/png;base64,[^"]+)"', html)
-    assert actual == [page_data_uri(source, index)[0] for index in range(count)]
+    actual = re.findall(r'<img src="([^"]+)"', html)
+    assert actual == [page_image(batch.id, source, index)[0] for index in range(count)]
     preview = tmp_path / "real-invoice-print.html"
     preview.write_text(html, encoding="utf-8")
     print(f"真实原票打印预览：{preview}")

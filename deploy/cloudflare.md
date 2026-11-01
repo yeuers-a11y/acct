@@ -148,15 +148,29 @@ Cloudflare 的默认缓存行为（官方文档
 
 按这套默认行为，本项目各路径的**实际**结果：
 
-| 路径 | 源站头 | Cloudflare 默认 | 判定 |
+> ⚠️ **2026-11-01 更正：这张表原先只写了「应用层发的头」，漏了 nginx 那一层。**
+> **边缘看到的是 nginx 改写之后的响应头** —— 而 nginx 的 `location /api/`
+> 有一条 `proxy_hide_header Cache-Control` + `add_header Cache-Control
+> "no-store" always`，**把 `/api/` 下所有响应（包括应用层自己发
+> `public, max-age=31536000, immutable` 的插件资产）统一改成 `no-store`**。
+> 所以下面「源站头」那一列写的是**边缘真正看到的那一条**。
+> 生产实测（2026-11-01，`curl -sI` 看 `cache-control` 与 `x-site-cache-status`）：
+> `/api/books/1/openings.xlsx` → `no-store` + `DYNAMIC`；
+> `/api/plugins/assets/…` → `no-store` + `BYPASS`。
+> **两个 ⚠️ 里的问题在部署形态下其实并不存在** —— 它们是「文档写的口径」错了，
+> 不是「线上真的在缓存用户数据」。
+
+| 路径 | 边缘看到的源站头 | Cloudflare 默认 | 判定 |
 | --- | --- | --- | --- |
 | `/assets/*.js` `/assets/*.css` | `public, max-age=31536000, immutable` | 缓存一年 | ✅ 正是想要的 |
 | `/`（入口 HTML） | `no-cache` | 不发陈旧内容 | ✅ |
 | `/runtime-config.js` | `no-cache, must-revalidate` | 不发陈旧内容，但每次都回源重验 | ✅ 但多一跳 |
-| `/api/**`（JSON） | 多数**没有** `Cache-Control`；少数 `private, no-store` / `no-store` | 默认不缓存（JSON 不在扩展名列表里） | ✅ |
-| `/api/plugins/assets/**` | **`public, max-age=31536000, immutable`** | **缓存一年** | ⚠️ 见 4.3 |
-| `/api/books/**.xlsx`（导出） | **一个 `Cache-Control` 都没有** | **缓存 120 分钟** | ⚠️ 见 4.3 |
-| `/downloads/*.exe` | **一个 `Cache-Control` 都没有** | **缓存 120 分钟** | ⚠️ 见 4.3 |
+| `/api/**`（JSON） | **`no-store`**（nginx 那条统一改写） | 不缓存 | ✅ |
+| `/api/print/fonts/**` | `public, max-age=31536000, immutable` | 缓存一年 | ✅ 静态资源，URL 带版本号 |
+| `/api/print/invoices/**` | `public, max-age=31536000, immutable`（200）/ `no-store`（错误） | 缓存一年 | ✅ **2026-11-01 新增**，见 `deploy/esa-mtls.md` §8 |
+| `/api/plugins/assets/**` | **`no-store`**（nginx 改写；应用层现在也发 `private, no-store`） | 不缓存 | ✅ 原先记的 ⚠️ 已消 |
+| `/api/books/**.xlsx`（导出） | **`no-store`**（应用层显式 + nginx 改写） | 不缓存 | ✅ 原先记的 ⚠️ 已消 |
+| `/downloads/*.exe` | `public, max-age=3600`（**2026-11-01 显式写死**） | 缓存一小时 | ✅ TTL 不再取决于 CDN 默认规则 |
 
 > **官方两页的口径略有出入**：[Default cache behavior](https://developers.cloudflare.com/cache/concepts/default-cache-behavior/) 写「`no-cache`
 > → 不缓存」，[Origin Cache Control](https://developers.cloudflare.com/cache/concepts/cache-control/)
@@ -169,19 +183,31 @@ Cloudflare 的默认缓存行为（官方文档
 **光靠「遵循源站的 Cache-Control」（Edge TTL 选项 ②）不够**，两个原因：
 
 1. **它管的是「缓存多久」，管不了「哪些 URL 有资格被缓存」。** 资格是由
-   扩展名启发式 + 源站响应头**共同**决定的 —— 而本项目有三处响应头的
-   口径不对（上表三个 ⚠️），换哪个 Edge TTL 选项都救不了。
+   扩展名启发式 + 源站响应头**共同**决定的 —— 而本项目有几处响应头的
+   口径需要显式写死（上表），换哪个 Edge TTL 选项都救不了。
 2. **它不管「源站没给 `Cache-Control` 时怎么办」** —— 选项 ② 的答案是
-   「按 Cloudflare 默认行为缓存 120 分钟」，而这正是导出 `.xlsx` 与
-   `/downloads/*.exe` 的下场。选选项 ① 就没有这个问题。
+   「按 Cloudflare 默认行为缓存 120 分钟」。选选项 ① 就没有这个问题。
 
-**最小集：三条规则，缺一不可**（Caching → Cache Rules → Create rule）：
+**最小集：五条规则，缺一不可**（Caching → Cache Rules → Create rule）：
 
 | # | 匹配表达式 | 缓存资格 | Edge TTL |
 | --- | --- | --- | --- |
-| ① 业务接口 | `starts_with(http.request.uri.path, "/api/")` | **Bypass cache** | — |
+| ① 业务接口 | `starts_with(http.request.uri.path, "/api/")` 且**不以** `/api/print/fonts/`、`/api/print/invoices/` 开头 | **Bypass cache** | — |
 | ② 运行时配置 | `http.request.uri.path eq "/runtime-config.js"` | **Bypass cache** | — |
 | ③ 静态资源 | `starts_with(http.request.uri.path, "/assets/")` | **Eligible for cache** | ① `bypass_by_default` |
+| ④ 打印字体 | `starts_with(http.request.uri.path, "/api/print/fonts/")` | **Eligible for cache** | 遵循源站 |
+| ⑤ 发票图片 | `starts_with(http.request.uri.path, "/api/print/invoices/")` | **Eligible for cache** | 遵循源站 |
+
+> **①② 与 ④⑤ 是互斥的**（前缀不同），所以「靠后的一条赢」那条规则在这里
+> 不打架 —— **前提是 ① 的表达式把两个 `/api/print/` 前缀排除掉**。
+> ④⑤ 的 Edge TTL 选「**遵循源站**」即可：源站给的
+> `public, max-age=31536000, immutable` 已经把「缓存多久」说清楚了。
+>
+> **生产用的是阿里云 ESA 而不是 Cloudflare**（见 `deploy/esa-mtls.md` §8）：
+> 那边**已经有一条针对 `/api/print/**` 的 Bypass 规则**（字体是它的例外），
+> 所以**发票图片那条路径现在也是被挡着的** —— 要在 ESA 控制台里补一条
+> 放行规则，且**必须排在那条 Bypass 之后**。实测与验法都在
+> `deploy/esa-mtls.md` §8。
 
 **表达式怎么写**：`starts with` / `ends with` 在「编辑表达式」里是**函数**，
 要写成 `starts_with(http.request.uri.path, "/api/")`；而 `eq` / `matches` /
@@ -263,31 +289,25 @@ CDN 上会发生的。期望结果：命中 `/api/` 三条 + `/assets/` 一条 +
 **①为什么必须加**：
 
 - **插件资产**（`/api/plugins/assets/{plugin_id}/{digest}/frontend/t/{token}/…`，
-  见 `backend/app/plugins/api.py`）返回的是
-  `Cache-Control: public, max-age=31536000, immutable`。它在 `/api/` 路径下，
-  但 **Cloudflare 的默认判定只看扩展名**（`.js` / `.css` / `.png` 都在列表里），
-  **路径前缀不算** —— 于是它会被**缓存一年**。
-  后果：票据是**短期凭据**（`verify_asset_token` 校验），边缘缓存一年等于把
-  「短期」这个语义**抹掉** —— 票据过期后同一条 URL 仍然打得开，边缘直接命中，
-  压根不回源做票据校验。
-  它也躲不过 OCC 那条兜底：浏览器是用 `import()` 动态加载插件资产的
-  （`frontend/src/plugins/runtime.js`），**模块脚本不带 `Authorization` 头**，
-  OCC 的「带 Authorization 的响应必须同时有 `public` / `s-maxage` /
+  见 `backend/app/plugins/api.py`）的 URL 里带着一张**有过期时间的票据**
+  （`verify_asset_token` 校验）。一旦被共享缓存存下，「短期凭据」这个语义
+  就被抹掉了 —— 票据过期后同一条 URL 仍然打得开，边缘直接命中，压根不回源
+  做票据校验。它也躲不过 OCC 那条兜底：浏览器是用 `import()` 动态加载插件
+  资产的（`frontend/src/plugins/runtime.js`），**模块脚本不带 `Authorization`
+  头**，OCC 的「带 Authorization 的响应必须同时有 `public` / `s-maxage` /
   `must-revalidate` 才缓存」对它不适用。
+  **2026-11-01 起源站自己就发 `private, no-store`**（原先是
+  `public, max-age=31536000, immutable` —— 那与「票据会过期」直接矛盾）。
+  nginx 的 `location /api/` 本来也把它统一成 `no-store`；两边都写死，
+  才不依赖「反代那一层没被改过」。
 - **导出接口**（`/api/books/{id}/vouchers.xlsx`、`balance.xlsx`、
   `general-ledger.xlsx`、`report.xlsx`、`detail-ledger.xlsx`、`openings.xlsx`）
-  **一个 `Cache-Control` 都没设**，只设了 `Content-Disposition`。
-  `.xlsx` 在默认缓存扩展名列表里 → 按默认 Edge TTL **缓存 120 分钟**。
-  现在之所以没出事，靠的是 axios 带上 `Authorization` 头 + OCC 那条
-  **行为**兜着。**行为不是规则** —— 哪天有人给导出接口加一句看起来很合理的
-  `Cache-Control: public, max-age=600`，它就变成「把 A 账套的账目发给 B」。
+  导的是**按登录用户区分的账目数据**。`.xlsx` 在默认缓存扩展名列表里 →
+  一旦被缓存就是「把 A 账套的账目发给 B」。
+  **2026-11-01 起源站显式发 `no-store`**（原先一个 `Cache-Control` 都没设，
+  只设了 `Content-Disposition`），nginx 的 `location /api/` 也统一成 `no-store`。
 - 代价：插件资源每次都回源。插件包不大，源站只吃插件那一部分流量，
-  **可以接受**，而且是刻意的：浏览器侧那个 `immutable` **不要动**，
-  否则票据过期后插件页会崩。
-- 想再稳一档的话，可以把 `backend/app/plugins/api.py` 里那个响应头从
-  `public, max-age=31536000, immutable` 改成 `private, max-age=31536000, immutable`
-  —— 浏览器照样缓存一年，但共享缓存按 RFC 7234 一律不存（`private` 的本义）。
-  规则 ① 已经够了，这一步是可选的加固。
+  **可以接受**，而且是刻意的。
 
 **②为什么必须加**：`runtime-config.js` 就是 `.js`，在默认缓存扩展名列表里。
 源站已经给了 `no-cache, must-revalidate`，所以它**不会**发陈旧内容（改了配置
@@ -307,20 +327,21 @@ Bypass 规则时，不会把静态资源误伤掉。）
 
 **推荐形态：再加一条兜底，做成路径白名单**
 
-上面三条覆盖了所有 ⚠️，但**没被任何规则命中的路径**（`/`、`/downloads/`、
-`/docs` 等）仍然走默认行为 —— `/downloads/*.exe` 会被缓存 120 分钟。
-想彻底关掉的话，再加一条规则：
+上面五条覆盖了所有需要区分的路径，但**没被任何规则命中的路径**（`/`、`/docs` 等）
+仍然走默认行为。想彻底关掉的话，再加一条规则：
 
 | # | 匹配表达式 | 缓存资格 | Edge TTL |
 | --- | --- | --- | --- |
-| ④ 兜底 | `not starts_with(http.request.uri.path, "/assets/")` | **Bypass cache** | — |
+| ⑥ 兜底 | `not (starts_with(http.request.uri.path, "/assets/") or starts_with(http.request.uri.path, "/api/print/fonts/") or starts_with(http.request.uri.path, "/api/print/invoices/"))` | **Bypass cache** | — |
 
-（等价的其它写法：`not http.request.uri.path wildcard "/assets/*"`、
-`not http.request.uri.path matches r"^/assets/"`。）
+（等价的其它写法：`not http.request.uri.path wildcard "/assets/*"` 之类，
+但要放行两个 `/api/print/` 前缀就不能只写一个 `wildcard` 了。）
 
 加上它之后，**缓存资格就从「扩展名启发式」变成了路径白名单** —— 只有
-`/assets/` 进缓存，其余一律不进。这是本项目更想要的形态：`/downloads/`
-里的 exe 几十 MB，让它每次回源反而更符合「省源站带宽」的目标。
+`/assets/` 与两个 `/api/print/` 前缀进缓存，其余一律不进。
+`/downloads/` 里的 exe 几十 MB，让它每次回源反而更符合「省源站带宽」的目标
+（不过 2026-11-01 起源站给它写死了 `public, max-age=3600`，边缘会存一小时 ——
+装包的人不用每次都从 5 Mbps 的源站拉几十 MB）。
 
 ### 4.4 必须关掉的开关
 

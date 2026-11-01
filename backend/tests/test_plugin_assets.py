@@ -19,7 +19,19 @@ def test_plugin_assets_need_a_ticket_and_are_not_manifest_or_business_api(plugin
     token = asset_token(pid, digest)
     r = client.get(f"{base}/_t/{token}/index.js")
     assert r.status_code == 200, r.text
-    assert "immutable" in r.headers["cache-control"]
+    # **2026-11-01：不可缓存。**
+    #
+    # 这条 URL 里带着一张**有过期时间的票据**（asset_token 覆盖到期时间），
+    # 而原先那个 ``public, max-age=31536000, immutable`` 与它直接矛盾 ——
+    # 拿到过一次的人可以在票据过期后继续用缓存里的那份，「短期凭据」形同虚设。
+    #
+    # 现在源站发 ``private, no-store``：共享缓存（边缘）一律不存，
+    # 浏览器也不留。**行为上与从前一致** —— nginx 的 ``location /api/``
+    # 本来就把这一段统一成 ``no-store``；改的是**源站这一层的口径**，
+    # 不再依赖「反代那一层没被改过」。
+    cache_control = r.headers["cache-control"]
+    assert "no-store" in cache_control, cache_control
+    assert "immutable" not in cache_control, cache_control
     assert r.headers["x-content-type-options"] == "nosniff"
     assert "access-control-allow-origin" not in r.headers
     assert client.get(f"{base}/_t/{token}/backend/main.py").status_code == 404

@@ -100,7 +100,16 @@ t('「查看」调的是原件接口', () => {
 
 t('原件在弹窗里按图片摆出来（能预览、能放大）', () => {
   assert.match(SEARCH, /<el-dialog[^>]*originalVisible/)
-  assert.match(SEARCH, /<el-image[\s\S]*?preview-src-list="originalPages"/)
+  // **2026-11-01：原件图改成独立 URL**（走浏览器与边缘缓存），
+  // 所以放大预览那串是**从页面对象里映射出来的 URL 列表**，
+  // 不再是原来那个「页面数组本身就是 URI 列表」的老写法。
+  assert.match(SEARCH, /<el-image[\s\S]*?preview-src-list="originalUrls"/)
+  assert.match(SEARCH, /originalUrls = computed\(\(\) => originalPages\.value\.map\(page => page\.url\)\)/)
+})
+
+t('原件图取不到时有错误态（不再是 data URI 那种「立刻失败」）', () => {
+  assert.match(SEARCH, /<template #error>/)
+  assert.match(SEARCH, /original-error/)
 })
 
 t('原件不进查询缓存（一份几百 KB 的 PNG data URI）', () => {

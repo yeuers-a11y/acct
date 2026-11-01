@@ -801,7 +801,7 @@ def _esc(value: Any) -> str:
 #: ``style-src 'unsafe-inline'`` 不能去掉：版式全靠 ``_page_css`` 拼的内联
 #: ``<style>``。``script-src 'none'`` 才是重点 —— 模板校验是第一道防线，
 #: 这条是第二道，两道独立成立。
-def print_csp_meta(tpl: dict | None = None, *, data_images: bool = False) -> str:
+def print_csp_meta(tpl: dict | None = None, *, invoice_images: bool = False) -> str:
     """打印页的 CSP。**只有「锁定字体」打开时才会松一条。**
 
     字体内嵌时要多放开两条：``font-src 'self'``（字体文件）、
@@ -814,16 +814,24 @@ def print_csp_meta(tpl: dict | None = None, *, data_images: bool = False) -> str
     没开锁定字体时，这两条与从前**逐字相同** —— 不用这个功能的人不该为它
     付任何代价。
 
-    ``data_images`` 是给「发票打印」用的：那一页要把发票原件渲染成图片贴进
-    打印页，图片是 ``data:`` URI，所以 ``img-src`` 得放开 ``data:``。
-    **只放开 ``data:``，不放开 ``http(s):``** —— 那张图是我们自己渲染的
-    发票原件，不是用户填的地址；脚本仍然全禁（``script-src 'none'``），
-    ``data:`` 图也发不出任何请求。
+    ``invoice_images`` 是给「发票打印」用的：那一页要把发票原件渲染成图片贴进
+    打印页，图片是**同源的独立 URL**（``/api/print/invoices/…``），
+    所以 ``img-src`` 得放开 ``'self'``。
+    **只放开 ``'self'``，不放开 ``http(s):``** —— 那张图是我们自己渲染的
+    发票原件，路径写死在模板里，不是用户填的地址；脚本仍然全禁
+    （``script-src 'none'``）。
+
+    **2026-11-01 的两处变更**：
+    1. ``img-src`` 从 ``data:`` 改成 ``'self'`` —— 发票图不再 base64 内联，
+       改成独立 URL（走浏览器与边缘缓存）。**``data:`` 那条口子就此关掉。**
+    2. 参数名从 ``data_images`` 改成 ``invoice_images`` —— 旧名字说的是
+       「图片是 data: URI」，语义已经不成立了（叫 ``data_images`` 而实际
+       是同源 URL，迟早有人照着名字加一条 ``data:``）。
     """
     embed = embedded_key(tpl)
     style_src = "'unsafe-inline' 'self'" if embed else "'unsafe-inline'"
     font_src = "'self'" if embed else "'none'"
-    img_src = "data:" if data_images else "'none'"
+    img_src = "'self'" if invoice_images else "'none'"
     return (
         '<meta http-equiv="Content-Security-Policy" content="'
         f"default-src 'none'; style-src {style_src}; script-src 'none'; "
@@ -2167,11 +2175,11 @@ def _voucher_element_html(tpl: dict, ctx: dict, voucher: dict, el: dict,
 
 def render_voucher_sheet(tpl: dict, ctx: dict, vouchers: list[dict],
                          page: int, total_pages: int, *,
-                         data_images: bool = False) -> str:
+                         invoice_images: bool = False) -> str:
     """一张**物理纸**。``vouchers`` 是要放进本页槽位的凭证（分片后）。
 
-    ``data_images`` 是给「发票打印」用的：这份文档里要贴发票原件的图片，
-    CSP 得放开 ``img-src data:``（见 :func:`print_csp_meta`）。"""
+    ``invoice_images`` 是给「发票打印」用的：这份文档里要贴发票原件的图片，
+    CSP 得放开 ``img-src 'self'``（见 :func:`print_csp_meta`）。"""
     slots = voucher_slots_per_page(tpl)
     # 横排还是竖排只看纸的横竖，与放几张无关：横向时上下两张会非常扁，
     # 横排更符合直觉；纵向则上下叠。放几张只决定放几个 .voucher-slot 进去，
@@ -2188,7 +2196,7 @@ def render_voucher_sheet(tpl: dict, ctx: dict, vouchers: list[dict],
 
     doc_title = _esc((tpl.get("title") or {}).get("text", "") or "记 账 凭 证")
     return f"""<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
-{print_csp_meta(tpl, data_images=data_images)}
+{print_csp_meta(tpl, invoice_images=invoice_images)}
 <title>{doc_title}</title>
 {font_stylesheet_link(tpl)}
 <style>{_page_css(tpl)}</style></head><body>
@@ -2204,7 +2212,7 @@ def render_invoice_page(tpl: dict, image: str, label: str) -> str:
     inner = (f'<div class="invoice-page"><div class="invoice-label">{_esc(label)}</div>'
              f'<div class="invoice-image">{image}</div></div>')
     return f"""<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
-{print_csp_meta(tpl, data_images=True)}
+{print_csp_meta(tpl, invoice_images=True)}
 <title>发票原件</title>
 {font_stylesheet_link(tpl)}
 <style>{_page_css(tpl)}</style></head><body>

@@ -468,19 +468,33 @@ def check_structure(conf: Path) -> None:
     # 普通前缀 location（nginx 只挑一个最优块执行），所以 /api/ 上写了
     # 不代表 ^/api/mcp 上也有。
     #
-    # **打印字体是唯一的例外**（2026-10-30 加）：
-    # ``/api/print/fonts/`` 下面发的是随应用一起发布的**静态资源** ——
-    # 全站一份，跟登录用户无关；而且 URL 里带着**资源版本号**
-    # （``/api/print/fonts/v/<版本>/…``），同一个 URL 的字节永远不变，
-    # 所以可以 immutable 缓存一年。
+    # **打印字体与发票图片是仅有的两个例外**（字体 2026-10-30 加，
+    # 发票图片 2026-11-01 加）：
+    # ``/api/print/fonts/`` 与 ``/api/print/invoices/`` 下面发的是
+    # **静态资源** —— 全站一份，跟登录用户无关；而且 URL 里带着
+    # **版本号/内容摘要**（``/api/print/fonts/v/<版本>/…``、
+    # ``/api/print/invoices/<批次>/<页码>.<摘要>.png``），
+    # 同一个 URL 的字节永远不变，所以可以 immutable 缓存一年。
     # 「/api/* 一律 no-store」那条规矩防的是「按登录用户区分的接口响应被
-    # CDN/浏览器缓存住、串给别的用户」—— 字体不是那种响应。
+    # CDN/浏览器缓存住、串给别的用户」—— 这两个不是那种响应。
     # 反过来：字体若也 no-store，每次打印都要重下 849 KB 的样式表 + 分片，
     # 而源站只有 2 个 worker —— 这正是「打开锁定字体之后明显变慢」的来源。
-    CACHEABLE_API = "/api/print/fonts/"
+    #
+    # **两者的缓存头来源不一样**（这一点必须分开断言）：
+    #   · 字体：nginx **藏掉**上游那条、自己发 public+immutable；
+    #   · 发票图片：nginx **只做透传**（不藏也不加）—— 缓存语义由应用层
+    #     定（200 → public+immutable、错误 → no-store），这样「200 可缓存 /
+    #     错误不可缓存」这条语义只在一处（应用层），nginx 不参与决策。
+    #     发票图片的 404 **必须**不可缓存 —— 被边缘缓存住就意味着那张图
+    #     补上来之前一直取不到，**而且不报错**。
+    CACHEABLE_API = ("/api/print/fonts/", "/api/print/invoices/")
     api_blocks = [(h, b) for h, b in all_location_blocks(lines) if "/api" in h]
-    font_blocks = [(h, b) for h, b in api_blocks if CACHEABLE_API in h]
-    api_blocks = [(h, b) for h, b in api_blocks if CACHEABLE_API not in h]
+    cacheable_blocks = [(h, b) for h, b in api_blocks
+                        if any(c in h for c in CACHEABLE_API)]
+    font_blocks = [(h, b) for h, b in cacheable_blocks if "/api/print/fonts/" in h]
+    image_blocks = [(h, b) for h, b in cacheable_blocks if "/api/print/invoices/" in h]
+    api_blocks = [(h, b) for h, b in api_blocks
+                  if not any(c in h for c in CACHEABLE_API)]
     if not api_blocks:
         no("找不到任何 /api 的 location")
     else:
@@ -511,6 +525,64 @@ def check_structure(conf: Path) -> None:
     else:
         no("找不到打印字体的 location —— 字体是静态资源，"
            "每次打印重下 849 KB 就是「打开锁定字体之后变慢」的来源")
+
+    # --- 发票图片段（2026-11-01 新增）---
+    #
+    # 盯三件事，每一件都对应一种「**不报错**」的失败：
+    #
+    # 1. **必须带 ``^~``** —— 不带就落回普通前缀 ``/api/``（no-store），
+    #    图片每次回源、边缘不缓存，而页面看着一切正常。
+    # 2. **必须透传**（不藏也不加 Cache-Control）—— 缓存语义在应用层，
+    #    那里才分得清「200 可缓存 / 错误不可缓存」。
+    # 3. **安全头要写全** —— ``add_header`` 是逐层替换不是继承，
+    #    本层写了任何一条，server 层那几条就全部不继承。
+    if not image_blocks:
+        no("找不到发票图片的 location（/api/print/invoices/）—— "
+           "图片会落回 /api/ 那条 no-store，边缘不缓存，"
+           "「发票图走 CDN」这次改造就白做了（而且不报错）")
+    else:
+        for head, blk in image_blocks:
+            if "^~" not in head:
+                no(f"{head} 没有 ^~ —— 它会落回普通前缀 /api/（no-store），"
+                   "边缘不缓存（不报错，只是没收益）")
+            else:
+                ok(f"{head} 带 ^~（优先于 /api/ 那条普通前缀）")
+            if any("proxy_hide_header Cache-Control" in l for l in blk):
+                no(f"{head} 藏了上游的 Cache-Control —— "
+                   "缓存语义在应用层（200 可缓存 / 错误不可缓存），藏掉就没有了")
+            elif any("add_header Cache-Control" in l for l in blk):
+                no(f"{head} 自己加了 Cache-Control —— 会盖掉应用层那条，"
+                   "错误响应也会变成可缓存")
+            else:
+                ok(f"{head} 透传应用层的 Cache-Control（不藏也不加）")
+            missing = [name for name, token in (
+                ("Alt-Svc", "Alt-Svc"), ("Strict-Transport-Security",
+                                        "Strict-Transport-Security"),
+                ("Content-Security-Policy", "Content-Security-Policy"),
+                ("X-Content-Type-Options", "X-Content-Type-Options"),
+                ("Referrer-Policy", "Referrer-Policy"),
+                ("X-Frame-Options", "X-Frame-Options"),
+            ) if not any(token in l for l in blk)]
+            if missing:
+                no(f"{head} 少了安全头：{'、'.join(missing)}"
+                   "（add_header 逐层替换不继承 —— 这些路径上安全头会静默失效）")
+            else:
+                ok(f"{head} 的安全头写全了（6 条）")
+
+    # --- /downloads/ 的缓存语义必须写死在源站 ---
+    #
+    # 以前这里一个 Cache-Control 都没有 → 缓存行为完全取决于 CDN 的默认
+    # 规则（换一家 CDN、或者控制台改个设置，行为就变，**而且不报错**）。
+    dl = location_blocks(lines, "location /downloads/ {")
+    if dl:
+        cc = [l for l in dl[0] if "Cache-Control" in l and not l.strip().startswith("#")]
+        if cc:
+            ok("/downloads/ 的缓存语义写死在源站（不再取决于 CDN 的默认规则）")
+        else:
+            no("/downloads/ 没有 Cache-Control —— 缓存行为完全取决于 CDN 的"
+               "默认规则（换个 CDN 或改个设置就变，而且不报错）")
+    else:
+        ok("这份配置里没有 /downloads/（桌面端安装包的分发目录只在宝塔形态里）")
 
     # --- Cloudflare 在前时的真实客户端 IP 还原 ---
     #
@@ -911,7 +983,7 @@ def check_real_nginx(root: Path, *, require_nginx: bool = False) -> None:
                 ok(f"{label}：按文档启用限流后 nginx -t 通过")
             else:
                 no(f"{label}：按文档启用限流后 nginx -t 失败 —— "
-                   "限流开关在这一形态下开不了\n{out}")
+                   f"限流开关在这一形态下开不了\n{out}")
 
             # (3) **装了令牌文件**的真实形态（生产就是这个形态）。
             #     令牌键是 48 个十六进制字符，比 nginx 默认的
@@ -926,7 +998,7 @@ def check_real_nginx(root: Path, *, require_nginx: bool = False) -> None:
                 ok(f"{label}：装了令牌文件后 nginx -t 通过")
             else:
                 no(f"{label}：装了令牌文件后 nginx -t 失败 —— 令牌键比 "
-                   "map_hash_bucket_size 还长，配置根本加载不上去\n{out}")
+                   f"map_hash_bucket_size 还长，配置根本加载不上去\n{out}")
 
             # (3) 独立形态：**拿掉 host-map，nginx 必须起不来**。
             #     这是配置刻意设计的 fail-closed —— 少了跳转白名单就宁可

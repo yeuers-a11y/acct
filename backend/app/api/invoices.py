@@ -296,6 +296,11 @@ def get_invoice_original(record_id: int, request: Request, book: Book = Depends(
     检索页要能「看到这张票长什么样」—— 光有号码和金额，看不出是不是要找的
     那一张。渲染成图片而不是把 PDF 贴出来：PDF 插件在页面里不参与显示，
     图片则是浏览器直接认得的（见 app/invoice/print_pages.py 的说明）。
+
+    **返回的是图片 URL，不是图片本身**（2026-11-01）：每页给
+    ``{"url": …, "width": …, "height": …}``。URL 是**内容寻址**的
+    （``/api/print/invoices/{批次}/{页码}.{摘要}.png``），图片流量走浏览器
+    与边缘缓存 —— 以前是把几十 KB 的 base64 塞进这个 JSON 响应里。
     """
     try:
         pages = print_pages.original_pages(db, book.id, record_id)

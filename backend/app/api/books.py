@@ -667,7 +667,12 @@ def export_openings(book_id: int, year: int | None = None, period_id: int | None
         book_name=book.name, year=first.year,
     )
     return Response(content=data, media_type=XLSX_MIME,
-                    headers={"Content-Disposition": _xlsx_name(f"期初余额_{book.name}.xlsx")})
+                    headers={"Content-Disposition": _xlsx_name(f"期初余额_{book.name}.xlsx"),
+                             # **导出的是按登录用户区分的数据**（账套的期初余额），
+                             # 绝不能被任何一层缓存住（2026-11-01 显式写死在源站）。
+                             # nginx 的 ``location /api/`` 也会补一条 no-store ——
+                             # 但源站自己写清楚，才不依赖「反代那一层没被改过」。
+                             "Cache-Control": "no-store"})
 
 
 @router.post("/{book_id}/openings/parse")

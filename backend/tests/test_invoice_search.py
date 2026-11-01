@@ -312,7 +312,15 @@ def test_查看给出这张票的原件(client, db, book, auth, tmp_path, monkey
     assert r.status_code == 200, r.text
     pages = r.json()["pages"]
     assert len(pages) == 1, pages
-    assert pages[0].startswith("data:image/png;base64,"), "原件要给的是图片"
+    # **2026-11-01：返回的是图片 URL，不是 base64 内联。**
+    # 图片流量走浏览器与边缘缓存 —— 以前是把几十 KB 的 base64 塞进这个 JSON。
+    page = pages[0]
+    assert page["url"].startswith("/api/print/invoices/"), page
+    assert page["width"] > 0 and page["height"] > 0, page
+    # 那个 URL 要真的能取到图（否则界面上就是一张裂图）。
+    image = client.get(page["url"])
+    assert image.status_code == 200, image.text
+    assert image.headers["content-type"] == "image/png"
 
 
 def test_分页票的几页都给(db, book, tmp_path, monkeypatch):

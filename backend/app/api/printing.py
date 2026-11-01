@@ -667,11 +667,19 @@ def _require_global_template_write(link: UserBook, user: SysUser) -> None:
 #:
 #: 注意 nginx 那层也该有全局 CSP（由部署工作包负责）。这一条是**应用层**的：
 #: 即便反代没配、或有人直接用后端端口起服务，防护也仍然成立。
+#:
+#: **``img-src 'self'``（2026-11-01 改）**：发票原件图从「base64 内联」
+#: 改成「同源独立 URL」（``/api/print/invoices/…``），所以要放开同源图片。
+#: **只放开 ``'self'``** —— 那张图是我们自己渲染的发票原件（同源路径），
+#: 不是用户填的地址；外站地址仍然一律拒绝，脚本照旧全禁。
+#: **这一条必须与 meta 那条一起改**：直接导航打开打印页时**两条都生效**，
+#: 而 CSP 取**更严**的那条 —— 只改 meta 会让直接打开的路径上图片全被挡掉
+#: （症状是「预览里有发票，直接打开没有」）。
 PRINT_CSP = (
     "default-src 'none'; "
     "style-src 'unsafe-inline'; "
     "script-src 'none'; "
-    "img-src 'none'; "
+    "img-src 'self'; "
     "font-src 'none'; "
     "connect-src 'none'; "
     "form-action 'none'; "
@@ -855,7 +863,7 @@ def _voucher_html(db: Session, book: Book, period: Period, tpl: dict,
 
     ctx = pv.context(db, book, period)
     docs = prefix + [render_voucher_sheet(tpl, ctx, group, i, total_pages,
-                                 data_images=print_invoices)
+                                 invoice_images=print_invoices)
             for i, group in enumerate(sheets, start=len(prefix) + 1)]
 
     return _with_note(wrap_pages(docs), note)

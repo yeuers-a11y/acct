@@ -11,10 +11,18 @@
 
 **为什么自己写 PNG 编码。** 运行环境里没有 Pillow、没有 numpy
 （``requirements.lock`` 里就没有这两个），使用标准库编码无损 PNG。
+
+**为什么图片走独立 URL，而不是 base64 内联进打印页。** 2026-11-01 之前
+那张图是 ``data:image/png;base64,…`` 内联在打印页的 HTML 里 —— 17 张票
+就是 3.6 MB 的 HTML 字符串，源站只有 5 Mbps 出网，切一次「顺序优化 /
+倒序打印 / 发票打印」开关就要重拉整份（实测约 5.8 秒）。
+现在发票页渲染成**内容寻址的独立 URL**（``/api/print/invoices/…``），
+图片流量交给浏览器缓存与阿里云 ESA 边缘缓存接管，源站只在**第一次**回源。
+详见 :func:`page_url` 与 ``app/api/print_invoice_assets.py``。
 """
 from __future__ import annotations
 
-import base64
+import hashlib
 import logging
 import struct
 import zlib
@@ -81,7 +89,7 @@ _cache_bytes = 0
 _render_lock = RLock()
 
 
-#: 单次打印的发票页**字节**预算（base64 之后）。
+#: 单次打印的发票页**字节**预算（PNG 原始字节）。
 #:
 #: **为什么按张数的那道闸不够用了**：``MAX_INVOICE_PAGES`` 按张数算，
 #: 而一张票的字节随 DPI 涨 —— 150 DPI 时 200 张约 23 MB，300 DPI 时约 50 MB。
@@ -93,10 +101,32 @@ _render_lock = RLock()
 #: **体积上限没变**，只是同样体积能印的发票页从 200 张变成约 90 张。
 #: 超了明说，不静默截断出缺页的账（与张数那道闸同一条规矩）。
 #:
-#: **灰度之后（2026-11-01）这个预算反而宽松了**：300 DPI 灰度一页约 218 KB，
-#: 24 MB 能装约 **110 张**发票页（真彩那一版只有约 90 张）。
+#: **灰度之后（2026-11-01）这个预算反而宽松了**：300 DPI 灰度一页约 164 KB，
+#: 24 MB 能装约 **150 张**发票页（真彩那一版只有约 90 张）。
 #: 预算值本身没动 —— 它守的是「别把 API 那一组顶到 OOM」，不是「印多少张」。
+#:
+#: **2026-11-01 语义变更：从 base64 字符数改成 PNG 原始字节。**
+#: 以前图片是内联进 HTML 的，闸量的是「一次打印的 HTML 字符串有多大」；
+#: 现在图片走独立 URL，HTML 恒定只有几 KB —— 那个量法已经不成立。
+#: 闸现在量的是**一次打印要传的发票图总量**，这才是它该守的东西
+#: （源站出网 + 浏览器内存 + 边缘首次回源）。预算值 24 MiB 没动，
+#: 同一预算下能装更多页（base64 是 4/3 倍）。
 MAX_INVOICE_BYTES = 24 * 1024 * 1024
+
+#: 发票页图片的 URL 前缀。
+#:
+#: **为什么前缀与字体那条一样挂在 ``/api/print`` 下面**：nginx 给它单开一条
+#: ``location ^~ /api/print/invoices/``（可缓存），而 ``/api/`` 那条是
+#: ``no-store``（防「按登录用户区分的接口响应被缓存住、串给别的用户」）。
+#: 发票页图片不是那种响应 —— 它是**内容寻址**的，同一个 URL 的字节永远不变。
+INVOICE_IMAGE_URL_PREFIX = "/api/print/invoices"
+
+#: URL 里那个内容摘要的十六进制长度。
+#:
+#: 16 个十六进制字符 = 64 位。够用来区分「不同的渲染结果」，又短到 URL 不难看。
+#: 碰撞的后果只是「两张不同的票碰巧同一个 URL」—— 概率是 2⁻⁶⁴，
+#: 而且真撞上了也只是取到另一张的图，不会串数据。
+DIGEST_LEN = 16
 
 
 class InvoicePrintTooLarge(Exception):
@@ -199,21 +229,72 @@ def _cached_page(path: Path, page_index: int, document: pdfium.PdfDocument) -> t
     return rendered
 
 
-def page_data_uri(path: Path, page_index: int) -> tuple[str, int, int]:
-    """一页发票的 data URI（PNG）与它的像素尺寸。"""
+def page_digest(data: bytes) -> str:
+    """这一页发票 PNG 的内容摘要（URL 里那 16 位十六进制）。
+
+    **规则只在这里定义一次**：拼 URL 的地方与核对 URL 的地方
+    （``app/api/print_invoice_assets.py``）必须用同一个函数，
+    否则「生成与核对」两边的口径会悄悄分叉 —— 症状是图片 404，
+    而日志里什么都查不到。
+    """
+    return hashlib.sha256(data).hexdigest()[:DIGEST_LEN]
+
+
+def page_url(batch_id: int, page_index: int, data: bytes) -> str:
+    """这一页发票的图片 URL（**内容寻址**）。
+
+    **为什么 URL 里要带内容摘要。** 要让边缘缓存敢把这份图片留一年
+    （``immutable``），前提是「同一个 URL 的字节永远不变」。而发票原件
+    是会被替换的（重新导入、PDF 被换掉）—— 只用 ``batch_id/page_index``
+    的话 URL 不变、边缘却一直发旧图，**而且不报错**。
+    把 ``sha256(png)[:16]`` 放进 URL，内容变则 URL 变，旧缓存自动作废。
+
+    **摘要取的是 PNG 字节，不是 PDF 字节。** PNG 才是最终发出去的东西；
+    对 PDF 取摘要的话，PDF 里任何无关的改动（时间戳、元数据）都会让
+    URL 变，而图像一模一样 —— 缓存白白分裂成两份。
+
+    **为什么摘要稳定。** PNG 编码是确定性的（filter 0 + zlib 默认级别），
+    同一台机器上同一页反复渲染得到同一串字节 —— 于是 URL 不变，
+    切开关时浏览器与边缘都命中。
+    跨机器 / 跨 zlib 版本可能得到不同摘要：那只会让边缘缓存**分裂成两份**
+    （多占空间），**不会串数据** —— URL 里的摘要与内容一一对应。
+
+    **根相对路径**：打印页是塞进 ``iframe.srcdoc`` / ``document.write``
+    的（token 在 localStorage，``iframe.src`` 带不上 Authorization），
+    那两种文档的 base URL 都继承父页 —— 根相对路径正好落在同一个源上。
+    """
+    digest = page_digest(data)
+    return f"{INVOICE_IMAGE_URL_PREFIX}/{int(batch_id)}/{int(page_index)}.{digest}.png"
+
+
+def page_bytes(path: Path, page_index: int) -> tuple[bytes, int, int]:
+    """一页发票的 PNG 字节与它的像素尺寸。
+
+    走的是与打印那条**同一套**渲染与缓存（``PAGE_DPI``、灰度、进程内 LRU）——
+    两处各渲染一遍，同一张票在屏幕上和在纸上就不是同一副样子了。
+    """
     with _render_lock, pdfium.PdfDocument(str(path)) as document:
-        data, width, height = _cached_page(path, page_index, document)
-    return "data:image/png;base64," + base64.b64encode(data).decode("ascii"), width, height
+        return _cached_page(path, page_index, document)
 
 
-def original_pages(db: Session, book_id: int, record_id: int) -> list[str]:
-    """这张发票的**原件**页（PNG data URI 列表）。
+def page_image(batch_id: int, path: Path, page_index: int) -> tuple[str, int, int]:
+    """一页发票的**图片 URL**与它的像素尺寸。"""
+    data, width, height = page_bytes(path, page_index)
+    return page_url(batch_id, page_index, data), width, height
+
+
+def original_pages(db: Session, book_id: int, record_id: int) -> list[dict]:
+    """这张发票的**原件**页（图片 URL 与尺寸）。
 
     发票在批次原件里占哪几页是**已知**的：``page_index`` 是它在合并 PDF 里的
     起始页，``payload.page_span`` 是它占几页（分页票 >1）。
 
     渲染这条路与打印那条是同一套（``PAGE_DPI``、PNG）—— 两处各渲染一遍，
     同一张票在屏幕上和在纸上就不是同一副样子了。
+
+    **2026-11-01：返回的不再是 data URI，而是独立 URL。**
+    检索页要「看到这张票长什么样」，那张图以前是几十 KB 的 base64 塞进
+    JSON 响应里；现在是一个 URL，图片流量走浏览器与边缘缓存。
     """
     record = db.scalar(select(InvoiceRecord).where(
         InvoiceRecord.id == record_id, InvoiceRecord.book_id == book_id))
@@ -226,7 +307,11 @@ def original_pages(db: Session, book_id: int, record_id: int) -> list[str]:
     start = max(0, int(record.page_index or 0))
     span = max(1, int(payload.get("page_span") or 1))
     path = storage.path_for(batch.file_path)
-    return [page_data_uri(path, index)[0] for index in range(start, start + span)]
+    out: list[dict] = []
+    for index in range(start, start + span):
+        url, width, height = page_image(batch.id, path, index)
+        out.append({"url": url, "width": width, "height": height})
+    return out
 
 
 def pages_by_voucher(db: Session, book_id: int,
@@ -269,10 +354,13 @@ def invoice_pages_html(refs: dict[int, list[InvoicePage]],
     ``refs`` 是 :func:`pages_by_voucher` 的结果 —— **查**与**渲染**分开，
     是为了让接口层能在渲染之前先量一量这次要印多少张（量闸在那儿）。
 
-    **体积闸也在这儿**：``max_bytes`` 是这一次允许的 base64 字节总量，
+    **体积闸也在这儿**：``max_bytes`` 是这一次允许的发票页**原始字节**总量，
     累计到就抛 :class:`InvoicePrintTooLarge` —— 与「张数超限」同一条规矩：
     超了明说，不静默截断出缺页的账。**它必须在渲染时累计**：
     只按张数算闸，页一大（300 DPI）那张闸就形同虚设（见 ``MAX_INVOICE_BYTES``）。
+
+    **2026-11-01：HTML 里放的是图片 URL，不是 base64 内联。**
+    打印页因此恒定只有几 KB；图片走浏览器与边缘缓存（见 :func:`page_url`）。
     """
     out: dict[int, list[InvoicePrintPage]] = {}
     total_bytes = 0
@@ -297,12 +385,15 @@ def invoice_pages_html(refs: dict[int, list[InvoicePage]],
                                     abs(h * 25.4 / 72 - 140) > 2 for w, h in sizes)
                     for page_index in indices:
                         data, width, height = _cached_page(path, page_index, document)
-                        uri = "data:image/png;base64," + base64.b64encode(data).decode("ascii")
+                        url = page_url(item.batch_id, page_index, data)
                         snippet = (
-                            f'<img src="{uri}" width="{width}" height="{height}" alt="发票原件">')
+                            f'<img src="{url}" width="{width}" height="{height}" alt="发票原件">')
                         # **预算检查放在 try 外面**：里面那个 except 会把 ValueError
                         # 一律当成「原件坏了」，体积超限混进去就成了误导人的提示。
-                        total_bytes += len(snippet)
+                        #
+                        # **量的是 PNG 原始字节**（2026-11-01 语义变更）：
+                        # 图片不再内联进 HTML，闸守的是「这一次要传的发票图总量」。
+                        total_bytes += len(data)
                         if total_bytes > max_bytes:
                             # 上限不到 1 MB 时（测试里的小预算）要显示小数 ——
                             # 整除成「0 MB」等于没告诉人上限到底是多少。

@@ -504,8 +504,19 @@ def asset(plugin_id: str, digest: str, path: str, request: Request, db: Session 
         media = {".js": "text/javascript", ".css": "text/css", ".json": "application/json", ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"}.get(suffix)
         if not media:
             raise not_found()
+        # **不可缓存（2026-11-01 改）**。
+        #
+        # 以前这里是 ``public, max-age=31536000, immutable``。那与这条 URL 的
+        # 语义是矛盾的：**URL 里带着一张有过期时间的票据**
+        # （HMAC 覆盖 plugin_id|digest|到期），而 ``immutable`` 一年 = 拿到过
+        # 一次的人可以在票据过期后继续用缓存里的那份 —— 票据的过期就形同虚设。
+        #
+        # nginx 的 ``location /api/`` 本来就把这一段统一成 ``no-store``
+        # （``/api/*`` 是按登录用户区分的响应，防的是被缓存住串给别的用户），
+        # 所以改成 ``private, no-store`` **不改变对外行为**，只是把语义
+        # 钉在源站这一层，不依赖「反代那一层没被改过」。
         return FileResponse(target, media_type=media, headers={"X-Content-Type-Options": "nosniff",
-            "Cache-Control": "public, max-age=31536000, immutable", "ETag": '"' + entry[0] + '"',
+            "Cache-Control": "private, no-store", "ETag": '"' + entry[0] + '"',
             "Cross-Origin-Resource-Policy": "same-origin"})
     except (PluginError, OSError):
         raise not_found()

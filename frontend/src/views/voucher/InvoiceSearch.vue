@@ -127,15 +127,25 @@
     <el-dialog v-model="originalVisible" :title="originalTitle" width="900px" append-to-body>
       <div v-loading="originalLoading" class="original-body">
         <el-image
-          v-for="(uri, index) in originalPages"
-          :key="index"
-          :src="uri"
-          :preview-src-list="originalPages"
+          v-for="(page, index) in originalPages"
+          :key="page.url"
+          :src="page.url"
+          :preview-src-list="originalUrls"
           :initial-index="index"
           preview-teleported
           fit="contain"
           class="original-page"
-        />
+        >
+          <!--
+            图片取不到时的错误态。以前那张图是 data URI，失败是**立刻**失败；
+            现在是独立 URL，失败可能是网络/边缘缓存的问题 ——
+            没有错误态的话，界面上就是一片灰，用户不知道是「票坏了」
+            还是「没加载出来」。
+          -->
+          <template #error>
+            <div class="original-error">原件图取不到（网络或缓存问题），刷新页面重试。</div>
+          </template>
+        </el-image>
         <el-empty v-if="!originalLoading && !originalPages.length" description="这张发票没有可显示的原件" />
       </div>
     </el-dialog>
@@ -143,7 +153,7 @@
 </template>
 
 <script setup>
-import { reactive, ref } from 'vue'
+import { computed, reactive, ref } from 'vue'
 import * as invoiceApi from '@/api/invoice'
 import { invoiceStatusTag, invoiceStatusText } from './invoice_upload'
 import { useLatestLoad } from '@/composables/useLatestLoad'
@@ -183,10 +193,13 @@ function params() {
 
 // ---- 发票原件 ------------------------------------------------------------
 const originalVisible = ref(false)
+/** 原件页：``[{url, width, height}]``（2026-11-01 起是 URL，不再是 base64）。 */
 const originalPages = ref([])
 const originalLoading = ref(false)
 const originalId = ref(null)
 const originalTitle = ref('发票原件')
+/** 放大预览要的是「一串能直接加载的地址」—— el-image 的 preview-src-list 是 URL 列表。 */
+const originalUrls = computed(() => originalPages.value.map(page => page.url))
 
 /**
  * 把这张票的原件摆出来。
@@ -276,5 +289,6 @@ load()
   不许压扁，滚动条才滚得到整张票。
 */
 .original-page { flex: 0 0 auto; width: 100%; background: #f5f7fa; }
+.original-error { padding: 32px 16px; color: #909399; font-size: 13px; text-align: center; }
 .mb { margin-bottom: 12px; }
 </style>

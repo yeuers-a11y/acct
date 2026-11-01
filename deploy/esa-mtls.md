@@ -361,7 +361,94 @@ ssh -i ~/.ssh/<你的私钥> root@43.138.178.174 \
 
 ---
 
-## 8. 已知限制
+## 8. ESA 侧的缓存规则（2026-11-01 实测）
+
+> 这一节与 mTLS 无关，是「ESA 在前」这套形态的**另一半**：哪些 URL 允许进
+> 边缘缓存。**控制台里的规则不在仓库里** —— 这一节是那份规则的**记录**，
+> 换人接手时不至于不知道规则长什么样。
+
+### 8.1 实测的缓存行为（2026-11-01）
+
+用 `curl -sI` 打生产域名，看两个头：`cache-control`（源站给什么）与
+`x-site-cache-status`（ESA 怎么判的）：
+
+| 路径 | `cache-control` | `x-site-cache-status` | 判定 |
+| --- | --- | --- | --- |
+| `/api/print/fonts/v/x/y.woff2` | `public, max-age=31536000, immutable` | 第一次 `MISS`，第二次 **`HIT`** | ✅ 进边缘缓存 |
+| `/api/print/nonexistent` | `no-store` | **`BYPASS`** | ⛔ 被规则明确挡掉 |
+| `/api/print/invoices/1/0.xxx.png` | `no-store` | **`BYPASS`** | ⛔ **新路径当前也是被挡掉的** |
+| `/api/plugins/assets/…` | `no-store` | **`BYPASS`** | ⛔ 被规则明确挡掉 |
+| `/api/books/1/openings.xlsx` | `no-store` | `DYNAMIC` | ✅ 不缓存（源站给了 no-store） |
+| `/api/health` | `no-store` | `DYNAMIC` | ✅ 不缓存 |
+| `/downloads/nonexistent.exe` | **（没有）** | `DYNAMIC` | ⚠️ 源站没给头 → 行为取决于 ESA 默认规则 |
+| `/assets/nonexistent.js` | `public, max-age=31536000, immutable` | `MISS` → `HIT` | ✅ 进边缘缓存 |
+
+**三条要记住的**：
+
+1. **`BYPASS` 与 `DYNAMIC` 不是一回事。** `DYNAMIC` = 源站给了 `no-store`
+   （或响应本身不可缓存）；**`BYPASS` = 控制台里有一条规则明确让它不进缓存**。
+   `/api/health` 是 DYNAMIC 而 `/api/print/nonexistent` 是 BYPASS ——
+   同样带 `no-store`，判定却不同 ⇒ **差别来自路径规则，不是响应头**。
+2. **ESA 确实遵循源站的 `Cache-Control`**：字体那条第二次请求就是 `HIT`
+   （源站给的是 `public, max-age=31536000, immutable`）。
+   ⇒ **源站把缓存语义写对，边缘就会照办** —— 这条是「发票图走边缘缓存」
+   整个方案成立的前提。
+3. **`/api/print/**` 当前有一条 BYPASS 规则**，而 `/api/print/fonts/**`
+   是它的例外。**新加的 `/api/print/invoices/**` 落在 BYPASS 里** ⇒
+   **源站改完了，边缘也不会缓存**（症状：图片每次都回源，界面正常、
+   不报错，只是「这次改造白做」）。
+
+### 8.2 需要在控制台加的规则（⬜ 需要你操作）
+
+**目标**：让 `/api/print/invoices/**` 与 `/api/print/fonts/**` 一样能进边缘缓存。
+
+控制台路径：**站点管理 → `acct.xins.live` → 缓存 → Cache Rules / 缓存规则**
+
+| 规则 | 匹配 | 缓存资格 | Edge TTL |
+| --- | --- | --- | --- |
+| 发票图片 | URI Path 以 `/api/print/invoices/` 开头 | **Eligible for cache** | 遵循源站（源站给的是 `public, max-age=31536000, immutable`） |
+| 打印字体 | URI Path 以 `/api/print/fonts/` 开头 | **Eligible for cache** | 遵循源站（**这条已经生效**，别动） |
+
+⚠️ **顺序**：ESA 的规则是「**靠后的一条赢**」（与 Cloudflare 一样）。
+所以「发票图片」这条要排在**现有多条 BYPASS 规则之后**，否则被前面那条盖掉。
+
+**不需要**为它单独设 TTL：源站已经给了 `public, max-age=31536000, immutable`，
+「遵循源站」即可。**也不需要**放行 `/api/**` —— 只有这一条路径要放行。
+
+### 8.3 配完怎么验（本地就能跑）
+
+```bash
+# 第一次应当是 MISS，第二次应当是 HIT
+curl -sI 'https://acct.xins.live/api/print/invoices/<批次>/<页码>.<摘要>.png' \
+  | grep -i 'x-site-cache-status\|cache-control'
+curl -sI 'https://acct.xins.live/api/print/invoices/<批次>/<页码>.<摘要>.png' \
+  | grep -i 'x-site-cache-status\|cache-control'
+```
+
+期望：第一行 `MISS`、第二行 **`HIT`**，`cache-control` 两行都是
+`public, max-age=31536000, immutable`。
+
+**还是 `BYPASS`** ⇒ 规则顺序不对（被前面那条盖掉了），或者匹配表达式写错。
+**`DYNAMIC`** ⇒ 源站那头没给对头（检查 nginx 那条 `location` 有没有被别的
+前缀抢走 —— 漏了 `^~` 就是这个症状）。
+
+### 8.4 顺带记一笔：源站侧的口径（2026-11-01 起）
+
+- `/api/**` 一律 `no-store`（nginx 的 `location /api/`）：业务数据绝不进缓存。
+- `/api/print/fonts/**`、`/api/print/invoices/**`：**透传**应用层给的
+  `Cache-Control`（200 → `public…immutable`；错误 → `no-store`）。
+  发票图片那条 nginx **不藏也不加** `Cache-Control` —— 语义只在应用层一处。
+- `/api/plugins/assets/**`：源站给 `private, no-store`（URL 里带着**有过期
+  时间的票据**，不能给一年 `immutable`）；nginx 的 `/api/` 那条本来就把它
+  统一成 `no-store`。
+- `/api/books/**.xlsx`（导出）：源站显式 `no-store`（**导出的是按登录用户
+  区分的账目数据**）。
+- `/downloads/**`：桌面端安装包，路径带 32 位随机串（能力 URL、每次换产物
+  都换），源站给 `public, max-age=3600` —— 明确的 TTL，不取决于 CDN 默认规则。
+
+---
+
+## 9. 已知限制
 
 | 限制 | 说明 |
 | --- | --- |
@@ -375,7 +462,7 @@ ssh -i ~/.ssh/<你的私钥> root@43.138.178.174 \
 
 ---
 
-## 9. 相关文件
+## 10. 相关文件
 
 | 位置 | 作用 |
 | --- | --- |
@@ -389,4 +476,5 @@ ssh -i ~/.ssh/<你的私钥> root@43.138.178.174 \
 | `deploy/nginx/cwq.conf` | 仓库模板（独立 nginx 形态） |
 | `deploy/verify_cdn.sh` | 发布后自检：认 Cloudflare / EdgeOne / **ESA** 三家的缓存状态头 |
 | `deploy/cloudflare.md` | 通用 CDN 部署形态（缓存规则、真实 IP 还原） |
+| `deploy/esa-mtls.md` §8 | **ESA 侧的缓存规则**（哪些路径进边缘缓存；2026-11-01 实测） |
 

@@ -1,0 +1,217 @@
+"""发票原件图片端点（``/api/print/invoices/…``）。
+
+**为什么要有这个端点。** 2026-11-01 之前，发票原件图是
+``data:image/png;base64,…`` 内联在打印页的 HTML 里 —— 17 张票就是
+3.6 MB 的 HTML 字符串，源站只有 5 Mbps 出网，切一次打印开关就要重拉
+整份（实测约 5.8 秒）。现在打印页里放的是一个**内容寻址的独立 URL**，
+图片流量交给浏览器缓存与阿里云 ESA 边缘缓存接管。
+
+盯的是四件事：
+
+1. **拿到图**：URL 对得上 → 200 + ``image/png`` + 可缓存的头；
+2. **URL 对不上就 404**：不发「摘要随便给、内容永远是当前这份」的响应 ——
+   那样「同一个 URL 的字节永远不变」的前提就失效了；
+3. **错误不可缓存**：404 被边缘缓存住 = 那张图补上来之前一直取不到，
+   而**不报错**（页面只是少张图）；
+4. **URL 稳定、内容变则 URL 变**：切开关时 URL 不变（缓存命中），
+   原件被换掉时 URL 变（旧缓存自动作废）。
+"""
+from __future__ import annotations
+
+import hashlib
+import pathlib
+
+import pytest
+
+from app.core.config import settings
+from app.models import InvoiceBatch, InvoiceRecord
+
+
+@pytest.fixture
+def store(tmp_path, monkeypatch):
+    """发票原件落到临时目录 —— 绝不写进仓库的 data/invoices。"""
+    monkeypatch.setattr(settings, "invoice_storage_dir", str(tmp_path / "invoices"))
+    return tmp_path / "invoices"
+
+
+def _test_pdf(path, sizes, label="invoice"):
+    """尺寸、文字可控的合成夹具，仅用于逻辑测试。"""
+    objects = [b"<< /Type /Catalog /Pages 2 0 R >>", b"",
+               b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"]
+    kids = []
+    for i, (width, height) in enumerate(sizes):
+        w, h = width * 72 / 25.4, height * 72 / 25.4
+        n = len(objects) + 1
+        kids.append(f"{n} 0 R")
+        text = f"BT /F1 12 Tf 20 {h - 30} Td ({label}-{i}) Tj ET".encode()
+        objects.extend([
+            (f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {w} {h}] "
+             f"/Resources << /Font << /F1 3 0 R >> >> /Contents {n + 1} 0 R >>").encode(),
+            f"<< /Length {len(text)} >>\nstream\n".encode() + text + b"\nendstream",
+        ])
+    objects[1] = f"<< /Type /Pages /Count {len(kids)} /Kids [{' '.join(kids)}] >>".encode()
+    output = bytearray(b"%PDF-1.4\n")
+    offsets = [0]
+    for n, obj in enumerate(objects, 1):
+        offsets.append(len(output))
+        output.extend(f"{n} 0 obj\n".encode() + obj + b"\nendobj\n")
+    xref = len(output)
+    output.extend(b"xref\n0 %d\n0000000000 65535 f \n" % len(offsets))
+    output.extend(b"".join(f"{offset:010d} 00000 n \n".encode() for offset in offsets[1:]))
+    output.extend(b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF"
+                  % (len(offsets), xref))
+    path.write_bytes(output)
+
+
+def _batch(db, book, store, number="1", sizes=((210, 140),)):
+    store.mkdir(parents=True, exist_ok=True)
+    relative = f"batch_{number}.pdf"
+    _test_pdf(store / relative, sizes, f"invoice-{number}")
+    batch = InvoiceBatch(book_id=book.id, filename=f"inv_{number}.pdf",
+                          file_path=relative, status="COMMITTED", total=1,
+                          committed_count=1, created_by="tester")
+    db.add(batch)
+    db.commit()
+    return batch
+
+
+def _url_for(batch, page_index: int) -> str:
+    """这一页在打印页里会用的那个 URL（由发票模块自己算，不手写摘要）。"""
+    from app.invoice import print_pages
+
+    path = print_pages.storage.path_for(batch.file_path)
+    url, _w, _h = print_pages.page_image(batch.id, path, page_index)
+    return url
+
+
+def test_能取到图片且带可缓存的头(client, db, book, store):
+    """200 + ``image/png`` + ``public, max-age=31536000, immutable``。
+
+    **必须有可缓存的头**：边缘缓存靠它决定「这条要不要存」。
+    没有它 = 图片流量每次都回源 = 这次改造白做（而且不报错）。
+    """
+    batch = _batch(db, book, store)
+    url = _url_for(batch, 0)
+
+    r = client.get(url)
+    assert r.status_code == 200, r.text
+    assert r.headers["content-type"] == "image/png"
+    assert r.headers["cache-control"] == "public, max-age=31536000, immutable"
+    assert r.content[:8] == b"\x89PNG\r\n\x1a\n"
+
+
+def test_不需要鉴权(client, db, book, store):
+    """**不鉴权是刻意的**（用户 2026-11-01：「不用考虑授权」）。
+
+    而且是**必须**的：打印页是塞进 ``iframe.srcdoc`` / ``document.write``
+    的，那张 ``<img>`` 是裸请求、不带 Authorization —— 鉴权了就一定显示不出来。
+    """
+    batch = _batch(db, book, store)
+    url = _url_for(batch, 0)
+
+    r = client.get(url)
+    assert r.status_code == 200, r.text
+
+
+def test_摘要对不上就404且不可缓存(client, db, book, store):
+    """URL 里的摘要与实际内容对不上 → 404，且**必须 no-store**。
+
+    404 被边缘缓存住 = 那张图补上来之前一直取不到，而且**不报错**。
+    """
+    batch = _batch(db, book, store)
+    url = _url_for(batch, 0)
+    wrong = url[:-len(".png")] + "0" * 16 + ".png"
+    if wrong == url:                       # 极小概率撞上同一个摘要
+        pytest.skip("摘要碰巧相同")
+
+    r = client.get(wrong)
+    assert r.status_code == 404, r.text
+    assert "public" not in r.headers.get("cache-control", "")
+    assert r.headers["cache-control"] == "no-store"
+
+
+def test_批次不存在或页码越界都404且不可缓存(client, db, book, store):
+    batch = _batch(db, book, store)
+
+    missing = client.get("/api/print/invoices/999999/0.0123456789abcdef.png")
+    assert missing.status_code == 404
+    assert missing.headers["cache-control"] == "no-store"
+
+    out_of_range = client.get(
+        f"/api/print/invoices/{batch.id}/99.0123456789abcdef.png")
+    assert out_of_range.status_code == 404
+    assert out_of_range.headers["cache-control"] == "no-store"
+
+
+def test_文件名形状不对就404(client, db, book, store):
+    """**白名单而不是「过滤非法字符」**：形状不对的根本进不来。"""
+    batch = _batch(db, book, store)
+    for name in ("0.png", "0.abc.png", "0.0123456789abcdef.svg", "..%2Fetc.png"):
+        r = client.get(f"/api/print/invoices/{batch.id}/{name}")
+        assert r.status_code == 404, (name, r.text)
+        assert r.headers["cache-control"] == "no-store"
+
+
+def test_同一页的URL稳定而内容变则URL变(client, db, book, store):
+    """**内容寻址的两条性质**，少一条缓存就白做：
+
+    1. 同一页反复渲染 → URL 不变 → 切开关时浏览器与边缘都命中；
+    2. 原件被换掉 → URL 变 → 旧缓存自动作废（不会一直发旧图）。
+    """
+    batch = _batch(db, book, store)
+    first = _url_for(batch, 0)
+    assert first == _url_for(batch, 0)
+
+    _test_pdf(store / "batch_1.pdf", ((210, 140),), "changed")
+    second = _url_for(batch, 0)
+    assert second != first, "原件换了但 URL 没变 —— 边缘会一直发旧图，而且不报错"
+    assert first.rsplit(".", 2)[-2] != second.rsplit(".", 2)[-2]
+
+
+def test_摘要就是PNG字节的sha256前16位(client, db, book, store):
+    """**摘要取的是 PNG 字节，不是 PDF 字节**。
+
+    对 PDF 取摘要的话，PDF 里任何无关改动（时间戳、元数据）都会让 URL 变，
+    而图像一模一样 —— 缓存白白分裂成两份。
+    """
+    batch = _batch(db, book, store)
+    url = _url_for(batch, 0)
+
+    r = client.get(url)
+    assert r.status_code == 200
+    digest = hashlib.sha256(r.content).hexdigest()[:16]
+    assert f".{digest}.png" in url
+
+
+def test_打印页里的图片URL就是这个端点(client, auth, book, periods, make_voucher,
+                                          db, store):
+    """打印页里那张 ``<img>`` 的 src 必须**就是**这个端点的 URL。
+
+    两边各写一套 URL 拼法 → 拼错一处就是「预览少一张图」，而日志里
+    什么都查不到 —— 所以这里直接把打印页里的 src 取出来打这个端点。
+    """
+    import re
+
+    from app.models import Voucher
+
+    voucher = make_voucher("2026-01-05", dr=[("1001", 100, "一笔")],
+                            cr=[("5001", 100, "一笔")], posted=True)
+    batch = _batch(db, book, store)
+    db.add(InvoiceRecord(batch_id=batch.id, book_id=book.id, page_index=0,
+                          invoice_no="2441700000003333333001", invoice_type="INPUT",
+                          status="COMMITTED", voucher_id=voucher.id,
+                          payload={"page_span": 1}))
+    db.commit()
+
+    r = client.get(f"/api/books/{book.id}/print/vouchers.html",
+                   params={"period_id": periods[1].id, "print_invoices": "true"},
+                   headers=auth)
+    assert r.status_code == 200, r.text
+    srcs = re.findall(r'<img src="([^"]+)"', r.text)
+    assert srcs, "打印页里没有图片"
+    assert "data:image/png;base64," not in r.text
+    for src in srcs:
+        assert src.startswith("/api/print/invoices/")
+        image = client.get(src)
+        assert image.status_code == 200, (src, image.text)
+        assert image.headers["content-type"] == "image/png"
