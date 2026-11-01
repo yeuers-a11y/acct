@@ -136,3 +136,9 @@ tools/desktop-shell/.probe-stub/
 # 以前这个目录没被忽略，``git status`` 里长期挂着一条 ``?? backend/data/``，
 # 随手一个 ``git add .`` 就把发票原件和密钥名单一起提交了。
 backend/data/
+
+# 本地产物目录（2026-11-01）：产物改在本地出之后，这个目录里躺着
+# 三个 tarball + manifest + SHA256SUMS。它是**发布用的中间物**，
+# 不是源码 —— 进了版本库就等于把二进制产物也存档一份。
+# （`dist/` 那条只管根目录与前端的 dist，管不到这个。）
+dist-artifacts/
