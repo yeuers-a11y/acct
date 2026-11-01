@@ -74,3 +74,19 @@ def test_元信息解析不受影响(payload):
     assert meta.invoice_no == "24417000000011111111"
     assert meta.total_in_c_c == "壹佰零陆整"
     assert elapsed < 5.0
+
+
+def test_开票日期校验真实日历日期():
+    valid = extract_meta("发票号码：24417000000011111111\n开票日期：2024年2月29日")
+    invalid = extract_meta("发票号码：24417000000011111111\n开票日期：2026年2月29日")
+
+    assert valid.issue_date == "2024-02-29"
+    assert invalid.issue_date == ""
+    assert invalid.issue_date_raw == "2026年2月29日"
+
+
+def test_日期格式看似有效但日历无效时提示人工核对():
+    invoice = parse_page(0, "发票号码：24417000000011111111\n开票日期：2026年2月31日")
+
+    assert invoice.meta.issue_date == ""
+    assert "开票日期无效" in invoice.parse_warning

@@ -290,6 +290,30 @@ def test_销项按购方名称命中供应商客户规则(db, book, subjects, ad
     assert revenue["summary"] == "*生产生活服务*房屋租赁"
 
 
+def test_规则匹配忽略全半角和空白差异(db, book, subjects, admin_user):
+    """PDF/OCR 的排版差异不应让仅销项规则漏掉客户。"""
+    _config(db, book, subjects,
+            output_debit_subject_id=subjects["1002"].id,
+            output_tax_subject_id=subjects["22210106"].id)
+    service.create_rule(db, book.id, admin_user, {
+        "match_type": "SELLER", "invoice_type": "OUTPUT",
+        "keyword": "万海供应链", "subject_id": subjects["5001"].id,
+        "priority": 0, "active": True,
+    })
+    batch, _record = _make_record(
+        db, book, invoice_type="OUTPUT", buyer="泉州 万海供应链（管理）有限公司",
+        lines=[_line("*生产生活服务*房屋租赁", "100.00", "3.00")],
+        total="103.00", base="100.00", tax="3.00")
+
+    from app.models import InvoiceRule
+
+    previews, ready, errors = service._build_preview(
+        db, batch, db.query(InvoiceRule).all(), service.get_config(db, book.id), {})
+
+    assert errors == 0 and ready == 1, previews[0]["errors"]
+    assert any(e["subject_id"] == subjects["5001"].id for e in previews[0]["resolution"]["entries"])
+
+
 # --------------------------------------------------------------- 端到端：真 PDF
 
 

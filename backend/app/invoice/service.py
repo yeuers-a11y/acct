@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from datetime import date, datetime, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -362,10 +363,15 @@ def delete_rule(db: Session, book_id: int, rule_id: int, user: SysUser) -> None:
 def _rule_matches(rule: InvoiceRule, invoice_type: str, counterparty: str, item: str) -> bool:
     if not rule.active or rule.invoice_type not in ("BOTH", invoice_type):
         return False
-    keyword = rule.keyword.casefold()
+    keyword = _rule_match_text(rule.keyword)
     if rule.match_type == "SELLER":
-        return bool(counterparty) and keyword in counterparty.casefold()
-    return bool(item) and keyword in item.casefold()
+        return bool(counterparty) and keyword in _rule_match_text(counterparty)
+    return bool(item) and keyword in _rule_match_text(item)
+
+
+def _rule_match_text(value: str) -> str:
+    """消除 OCR/PDF 的大小写、全半角和空白差异后再做关键词匹配。"""
+    return re.sub(r"\s+", "", unicodedata.normalize("NFKC", _text(value))).casefold()
 
 
 def _resolve_rule(rules: list[InvoiceRule], invoice_type: str, counterparty: str, item: str) -> tuple[int | None, str | None, str]:

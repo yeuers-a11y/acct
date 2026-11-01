@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field, asdict, replace
+from datetime import date
 from decimal import Decimal
 from typing import List, Optional, Tuple
 
@@ -402,7 +403,7 @@ def _looks_like_company(line: str) -> bool:
 
 
 def _norm_date(y: str, m: str, d: str) -> str:
-    return f"{int(y):04d}-{int(m):02d}-{int(d):02d}"
+    return date(int(y), int(m), int(d)).isoformat()
 
 
 def find_big_amount(text: str) -> str:
@@ -474,8 +475,11 @@ def extract_meta(text: str) -> InvoiceMeta:
 
     m = RE_DATE.search(text)
     if m:
-        meta.issue_date = _norm_date(m.group(1), m.group(2), m.group(3))
         meta.issue_date_raw = m.group(0)
+        try:
+            meta.issue_date = _norm_date(m.group(1), m.group(2), m.group(3))
+        except ValueError:
+            pass
 
     cleaned = RE_INVOICE_NO.sub("", text)
     # 归一化前先保留一份（用于位置定位）
@@ -970,6 +974,8 @@ def parse_page(page_index: int, text: str) -> Invoice:
             )
     if not inv.meta.invoice_no:
         inv.parse_warning = (inv.parse_warning + "; " if inv.parse_warning else "") + "未识别到发票号码。"
+    if inv.meta.issue_date_raw and not inv.meta.issue_date:
+        inv.parse_warning = (inv.parse_warning + "; " if inv.parse_warning else "") + "开票日期无效。"
     return inv
 
 
@@ -1165,4 +1171,4 @@ def merge_invoice_pages(invoices: List[Invoice]) -> List[Invoice]:
 
 def parse_pdf(pdf_path: str) -> List[Invoice]:
     pages = extract_pages_text(pdf_path)
-    return [parse_page(i, t) for i, t in enumerate(pages)]
+    return merge_invoice_pages([parse_page(i, t) for i, t in enumerate(pages)])

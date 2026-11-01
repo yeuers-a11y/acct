@@ -205,3 +205,14 @@ def test_单页发票原样通过():
     merged = merge_invoice_pages(_pages(PAGE2.replace("共2页 第2页\n", "")))
     assert len(merged) == 1
     assert merged[0].page_span == 1
+
+
+def test_公开的parse_pdf入口也合并分页票(monkeypatch):
+    """批处理入口与上传/重解析入口必须使用同一分页口径。"""
+    from app.invoice import text_parser
+
+    monkeypatch.setattr(text_parser, "extract_pages_text", lambda _path: [PAGE1, PAGE2])
+    parsed = text_parser.parse_pdf("ignored.pdf")
+
+    assert len(parsed) == 1
+    assert parsed[0].page_span == 2
