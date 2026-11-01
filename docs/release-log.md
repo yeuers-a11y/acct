@@ -12,6 +12,70 @@
 
 ---
 
+## 2026-11-01 · `c43d5009f7dc` → 生产机 43.138.178.174（科目排序 + 共享卡流水导出）
+
+**版本**：`c43d5009f7dc`（分支 `master`，提交 `c43d5009f7dca2b94b63f4ce314ab3e10d8fb19f`）
+**产物**：本地出（`dist-artifacts/release-c43d5009f7dc/`，五个文件；打包时 `COPYFILE_DISABLE=1`）
+**发布结果**：✅ 成功，退出码 0，日志 `/root/deploy-c43d5009f7dc.log`
+**schema**：未变（`0049_bank_statement_review_set`，head）—— 这次**没有一条新迁移**
+
+### 上了什么
+
+用户 2026-11-01 在生产页报的两件事，装在同一个发布里：
+
+| 内容 | 提交 |
+|---|---|
+| 新建 `1134` 等科目时不再因为 `sort_no=0` 排到同级最上方；科目树、综合明细账和子科目范围统一按编码数字升序，非数字编码随后按字典序 | `887f295` |
+| 共享卡成员账套页恢复「导出流水明细」，按银行月份选择期间，导出整卡连续资金线；共享卡插件升到 `2.1.17` | `c43d500` |
+
+科目的库表结构没有改，也没有批量改历史 `sort_no`：排序键改为从编码派生，避免修显示时动账务数据。
+
+### 闸门
+
+| 闸门 | 结果 |
+|---|---|
+| 后端全量 pytest（本地，不收窄） | ✅ 退出码 0 |
+| 后端全量 pytest（CI，同一提交） | ✅ `4160 passed, 121 skipped`，覆盖率 88% |
+| 前端 `node --test`（同一提交） | ✅ 301 条：282 passed / 19 skipped / 0 failed |
+| 前端 `npm run check` + `npm run build` | ✅ 通过，产物生成 |
+| 文档三闸（regroup / toc / refs） | ✅ 全绿 |
+| 发布脚本沙箱演练 `deploy/tests/test_deploy.sh` | ✅ 242 / 242 |
+| `docker` job（CI） | ✅ 通过，迁移文件在镜像里 |
+| 产物洁净性与 SHA-256 | ✅ 无 AppleDouble / `.DS_Store` / 编译缓存；`SHA256SUMS` 校验通过 |
+| 共享卡 2.1.17 可重复构建 | ✅ 连续两次哈希一致：`b87fdf1510b67940d1d069260b1f6b7d085058224bceb5d4fecf2430a917792b` |
+| `plugin-browser` job（CI） | ❌ 红；见下「已知问题」 |
+| `build-artifacts` job（CI） | ⚠️ 因上一项失败而跳过；本次生产用的是已逐项校验的本地出产物 |
+
+### 生产验证
+
+- 发布目录：`/www/wwwroot/acct.xins.live/.releases/20261101-220903`
+- `frontend/dist` → `releases/dist-c43d5009f7dc-20261101-220903`；
+  `runtime-config.js` 版本为 `c43d5009f7dc`
+- `cwq-api` active，`NRestarts=0`，`/api/health` 正常；
+  插件 `periodic 1.5.3` / `reimburse 1.4.0` / `sharedcard 2.1.17` 均为 READY
+- 生产后端文件哈希与本地产物一致
+- 发版前后账务基线逐字相同：15 本账、9756 个科目、8880 张凭证、38478 条分录；
+  借贷合计各 `406886487.27`，不平衡凭证 0；凭证状态 `UNPOSTED 1309 / POSTED 7571`
+- 科目表在生产浏览器实测：筛选 `113` 后，`1134` 按编码数字顺序就位；
+  截图 `subject-code-order.png`
+- 共享卡在生产浏览器实测：成员账套页显示「查看归属冲突 / 导出流水明细 /
+  导出账面明细账 / 管理成员」，流水导出弹窗正常；
+  截图 `sharedcard-export-dialog.png`
+- 实际导出 `周宇翔_流水明细_2026-09.xlsx`：sheet「流水明细」，11 列、66 行，
+  日期为 `2026-09-01` 至 `2026-09-30`，同时包含收入和支出，来源份数为 1 或 2；
+  浏览器控制台无报错
+- 发版前库备份：`.releases/20261101-220903/database-before-migration.sql`
+  （21,239,573 字节，`db_backup.err` 为空）
+- 临时目录 `/root/cwq-release-c43d5009f7dc` 已清理；发布目录、备份、日志和回滚材料保留
+
+### 已知问题 / 限制
+
+- CI `plugin-browser` 的断言期望资源响应头含 `immutable`，实际为
+  `private, no-store`（`tools/uitest/plugin_e2e.mjs:323`）。这是响应头契约不一致，
+  不是本次科目排序或共享卡导出失败；因此 **CI 本次并非全绿**。
+- 同一原因让 `build-artifacts` job 被跳过，GitHub 侧没有本次的可部署产物；
+  生产发布使用的是上述本地产物。
+
 ## 2026-11-01 · `9f95b8ea464c` → 生产机 43.138.178.174（凭证：增加凭证 + 跨期插入）
 
 **版本**：`9f95b8ea464c`（分支 `master`，提交 `9f95b8ea464c82ab4a39d85074b3eeea3780e8d6`）
