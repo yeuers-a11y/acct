@@ -38,25 +38,33 @@ t('组件是懒加载的：标签页内容单独成文件', () => {
   assert.match(IMPORT, /import InvoiceSearch from '\.\/InvoiceSearch\.vue'/)
 })
 
-console.log('== 四个条件都在 ==')
+console.log('== 五个条件都在 ==')
 
-t('发票号、项目、凭证号、含税金额各一个输入框', () => {
+t('发票号、对方单位、项目、凭证号、含税金额各一个输入框', () => {
   assert.match(SEARCH, /v-model="query\.invoice_no"/)
+  assert.match(SEARCH, /v-model="query\.counterparty"/)
   assert.match(SEARCH, /v-model="query\.item"/)
   assert.match(SEARCH, /v-model="query\.voucher_no"/)
   assert.match(SEARCH, /v-model="query\.amount"/)
 })
 
+t('「对方单位」框夹在发票号与项目名称之间', () => {
+  const bar = SEARCH.match(/<div class="search-bar">([\s\S]*?)<\/div>/)
+  assert.ok(bar, '找不到条件栏')
+  const order = [...bar[1].matchAll(/v-model="query\.(\w+)"/g)].map(m => m[1])
+  assert.deepEqual(order, ['invoice_no', 'counterparty', 'item', 'voucher_no', 'amount'])
+})
+
 t('条件是回车即查（不摆「查询」按钮）', () => {
-  for (const field of ['invoice_no', 'item', 'voucher_no', 'amount']) {
+  for (const field of ['invoice_no', 'counterparty', 'item', 'voucher_no', 'amount']) {
     assert.match(SEARCH, new RegExp(`v-model="query\\.${field}"[\\s\\S]{0,200}@keyup\\.enter="search"`))
   }
 })
 
-t('四个条件一起发给后端', () => {
+t('五个条件一起发给后端', () => {
   const m = SEARCH.match(/function params\(\) \{[\s\S]*?\n\}/)
   assert.ok(m, '找不到 params()')
-  for (const key of ['invoice_no', 'item', 'voucher_no', 'amount']) {
+  for (const key of ['invoice_no', 'counterparty', 'item', 'voucher_no', 'amount']) {
     assert.ok(m[0].includes(`${key}:`), `params 里没有 ${key}`)
   }
 })
@@ -66,6 +74,28 @@ console.log('== 口径写在界面上 ==')
 t('明说号码是「包含」、金额是「完全相同」', () => {
   assert.match(SEARCH, /包含/)
   assert.match(SEARCH, /完全相同/)
+})
+
+t('「重置」把对方单位也一起清掉', () => {
+  const m = SEARCH.match(/function reset\(\) \{[\s\S]*?\n\}/)
+  assert.ok(m, '找不到 reset()')
+  assert.match(m[0], /query\.counterparty = ''/)
+})
+
+console.log('== 条件栏占满整行 ==')
+
+t('输入框弹性占满横向宽度（右边不留一大块空白）', () => {
+  assert.match(SEARCH, /\.search-bar :deep\(\.el-input\) \{ flex: 1 1/)
+})
+
+console.log('== 展开行上方没有空白 ==')
+
+t('展开单元格的上下内边距去掉（element-plus 默认 20px）', () => {
+  assert.match(SEARCH, /\.el-table__expanded-cell\) \{ padding: 0/)
+})
+
+t('票面明细表不再自带顶部外边距', () => {
+  assert.doesNotMatch(SEARCH, /\.detail-table \{[^}]*margin-top/)
 })
 
 console.log('== 只认最新一趟 ==')

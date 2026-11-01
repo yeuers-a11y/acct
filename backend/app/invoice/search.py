@@ -1,4 +1,4 @@
-"""发票检索：按发票号、项目、凭证号、含税金额找回一张发票。
+"""发票检索：按发票号、对方单位、项目、凭证号、含税金额找回一张发票。
 
 **为什么要有这个。** 批次页只管**当前打开的那一批**。用户手上拿着一张纸质
 发票，或收到一条「那张 1234.56 的票入账了吗」的消息时，他不知道那张票在哪一批
@@ -7,7 +7,7 @@
 
 **三条口径（别自创第四条）**
 
-* 发票号、项目、凭证号：**子串**匹配 —— 号码常常只记得尾几位。
+* 发票号、对方单位、项目、凭证号：**子串**匹配 —— 号码常常只记得尾几位。
 * 含税金额：**数值相等**。金额做前缀匹配会命中一堆无关的票（1234 命中
   12345.67），宁可搜不到也不给错答案。
 * 几个条件之间是**并且**：填哪个按哪个筛，一个都不填就是列出全部。
@@ -67,6 +67,21 @@ def _item_clause(keyword: str):
             element.c.value["display_name"].astext.ilike(like),
         ),
     ).exists()
+
+
+def _counterparty_clause(keyword: str):
+    """这张票的**对方单位**命中关键词。
+
+    与 :func:`app.invoice.service.counterparty` **同一个口径**：进项看销方、
+    销项看购方 —— 表格里那一列显示的就是这个值，搜的必须是同一个值，
+    否则用户会看到「列里写着某某公司，搜某某公司却搜不到」。
+    """
+    meta = InvoiceRecord.payload["meta"]
+    name = case(
+        (InvoiceRecord.invoice_type == "INPUT", meta["seller_name"].astext),
+        else_=meta["buyer_name"].astext,
+    )
+    return name.ilike(_like(keyword))
 
 
 def _text(value: Any) -> str:
@@ -133,6 +148,7 @@ def search_records(
     book_id: int,
     *,
     invoice_no: str | None = None,
+    counterparty: str | None = None,
     item: str | None = None,
     voucher_no: str | None = None,
     amount: Decimal | None = None,
@@ -148,6 +164,8 @@ def search_records(
 
     if invoice_no:
         stmt = stmt.where(InvoiceRecord.invoice_no.ilike(_like(invoice_no)))
+    if counterparty:
+        stmt = stmt.where(_counterparty_clause(counterparty))
     if item:
         stmt = stmt.where(_item_clause(item))
     if voucher_no:

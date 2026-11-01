@@ -266,13 +266,14 @@ def upload_invoice_batch(request: Request, files: list[UploadFile] = File(...), 
 @router.get("/search")
 def search_invoices(request: Request, book: Book = Depends(get_my_book),
                     db: Session = Depends(get_db),
-                    invoice_no: Optional[str] = None, item: Optional[str] = None,
+                    invoice_no: Optional[str] = None, counterparty: Optional[str] = None,
+                    item: Optional[str] = None,
                     voucher_no: Optional[str] = None, amount: Optional[Decimal] = None,
                     page: int = Query(1, ge=1), page_size: int = Query(50, ge=1, le=200)):
-    """跨批次检索发票（发票号 / 项目 / 凭证号 / 含税金额）。
+    """跨批次检索发票（发票号 / 对方单位 / 项目 / 凭证号 / 含税金额）。
 
     口径见 :mod:`app.invoice.search` 的模块说明：**号码类条件是子串匹配，
-    金额是数值相等**。四个条件之间是「并且」，一个都不填就是列出全部。
+    金额是数值相等**。五个条件之间是「并且」，一个都不填就是列出全部。
     """
     if amount is not None:
         try:
@@ -281,7 +282,8 @@ def search_invoices(request: Request, book: Book = Depends(get_my_book),
             raise HTTPException(400, "含税金额不是合法数字") from exc
     try:
         return search.search_records(
-            db, book.id, invoice_no=invoice_no, item=item, voucher_no=voucher_no,
+            db, book.id, invoice_no=invoice_no, counterparty=counterparty,
+            item=item, voucher_no=voucher_no,
             amount=amount, page=page, page_size=page_size)
     except SQLAlchemyError as exc:
         db.rollback()

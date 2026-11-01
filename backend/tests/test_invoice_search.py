@@ -30,16 +30,17 @@ def _batch(db, book: Book, filename: str = "十月.pdf") -> InvoiceBatch:
 
 def _record(db, book: Book, batch: InvoiceBatch, *, invoice_no: str,
             item: str = "粮油米面", seller: str = "某供应商",
+            buyer: str = "测试公司", invoice_type: str = "INPUT",
             total: str = "1234.00", issue_date: str = "2026-10-01",
             voucher_id: int | None = None) -> InvoiceRecord:
     record = InvoiceRecord(
         batch_id=batch.id, book_id=book.id, page_index=0,
         invoice_no=invoice_no, issue_date=date.fromisoformat(issue_date),
-        invoice_type="INPUT", status="COMMITTED" if voucher_id else "READY",
+        invoice_type=invoice_type, status="COMMITTED" if voucher_id else "READY",
         voucher_id=voucher_id,
         payload={
             "meta": {"invoice_no": invoice_no, "issue_date": issue_date,
-                     "seller_name": seller, "buyer_name": "测试公司",
+                     "seller_name": seller, "buyer_name": buyer,
                      "total_excl_tax": "1092.04", "total_tax": "141.96",
                      "total_incl_tax": total},
             "lines": [{"name": f"*{item}*6930536003708", "display_name": item,
@@ -97,6 +98,52 @@ def test_项目只认项目名_买卖方名称里同一个词不算(db, book):
             seller="粮油贸易公司")
 
     assert search.search_records(db, book.id, item="粮油")["total"] == 0
+
+
+# -------------------------------------------------------------- 对方单位
+
+
+def test_按对方单位查到(db, book):
+    batch = _batch(db, book)
+    _record(db, book, batch, invoice_no="2441700000003333333001",
+            seller="泉州江鸿跨境电商有限公司")
+    _record(db, book, batch, invoice_no="2441700000003333333002",
+            seller="泉州丰泽供应链有限公司")
+
+    result = search.search_records(db, book.id, counterparty="江鸿")
+    assert _numbers(result) == ["2441700000003333333001"], result
+
+
+def test_对方单位认的是对方不是本方(db, book):
+    """进项票的对方单位是**销方**：搜买方名字不该命中。
+
+    界面上那一列显示的就是「对方」，搜的必须是同一个值 ——
+    否则用户会看到「列里写着某某公司，搜某某公司却搜不到」。
+    """
+    batch = _batch(db, book)
+    _record(db, book, batch, invoice_no="2441700000003333333001", seller="某供应商")
+
+    assert search.search_records(db, book.id, counterparty="某供应商")["total"] == 1
+    assert search.search_records(db, book.id, counterparty="测试公司")["total"] == 0
+
+
+def test_销项票的对方单位是购方(db, book):
+    batch = _batch(db, book)
+    _record(db, book, batch, invoice_no="2441700000003333333001",
+            invoice_type="OUTPUT", seller="某供应商", buyer="泉州客户公司")
+
+    assert search.search_records(db, book.id, counterparty="泉州客户")["total"] == 1
+    assert search.search_records(db, book.id, counterparty="某供应商")["total"] == 0
+
+
+def test_对方单位脏数据不炸整页(db, book):
+    """payload 结构不对时，那一条当空的即可 —— 不能把整页检索炸成 500。"""
+    batch = _batch(db, book)
+    record = _record(db, book, batch, invoice_no="2441700000003333333001")
+    record.payload = {"meta": "不是对象"}
+    db.flush()
+
+    assert search.search_records(db, book.id, counterparty="某供应商")["total"] == 0
 
 
 # ---------------------------------------------------------------- 凭证号
@@ -251,6 +298,20 @@ def test_检索接口返回结果(client, db, book, auth):
     assert r.status_code == 200, r.text
     body = r.json()
     assert body["total"] == 1
+    assert body["items"][0]["invoice_no"] == "2441700000003333333001"
+
+
+def test_接口能按对方单位筛(client, db, book, auth):
+    batch = _batch(db, book)
+    _record(db, book, batch, invoice_no="2441700000003333333001", seller="泉州江鸿公司")
+    _record(db, book, batch, invoice_no="2441700000003333333002", seller="泉州丰泽公司")
+    db.commit()
+
+    r = client.get(f"/api/books/{book.id}/invoices/search", headers=auth,
+                   params={"counterparty": "江鸿"})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["total"] == 1, body
     assert body["items"][0]["invoice_no"] == "2441700000003333333001"
 
 

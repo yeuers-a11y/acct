@@ -4,7 +4,7 @@
       <template #header>
         <div class="section-head">
           <span>发票检索</span>
-          <span class="muted">跨批次找一张发票：发票号、项目、凭证号、含税金额，填哪个按哪个筛。</span>
+          <span class="muted">跨批次找一张发票：发票号、对方单位、项目、凭证号、含税金额，填哪个按哪个筛。</span>
         </div>
       </template>
 
@@ -16,6 +16,7 @@
       -->
       <div class="search-bar">
         <el-input v-model="query.invoice_no" placeholder="发票号" clearable @keyup.enter="search" />
+        <el-input v-model="query.counterparty" placeholder="对方单位" clearable @keyup.enter="search" />
         <el-input v-model="query.item" placeholder="项目名称" clearable @keyup.enter="search" />
         <el-input v-model="query.voucher_no" placeholder="凭证号" clearable @keyup.enter="search" />
         <el-input-number v-model="query.amount" class="amt-input" :controls="false" :precision="2"
@@ -29,7 +30,7 @@
         用户只会以为「这功能不准」。
       -->
       <p class="muted search-hint">
-        发票号、项目、凭证号按「包含」匹配；含税金额要完全相同（1234 就是 1234.00，1234 查不到 12345.67）。几个条件同时填是「并且」。
+        发票号、对方单位、项目、凭证号按「包含」匹配；含税金额要完全相同（1234 就是 1234.00，1234 查不到 12345.67）。几个条件同时填是「并且」。
       </p>
 
       <!-- 加载失败不能与「没有数据」同形：断网时表格空着，用户会以为真没有发票。 -->
@@ -170,7 +171,7 @@ const { loading, error: loadError, run, isStale } = useLatestLoad('invoice/searc
 const rows = ref([])
 const total = ref(0)
 const query = reactive({
-  invoice_no: '', item: '', voucher_no: '', amount: null,
+  invoice_no: '', counterparty: '', item: '', voucher_no: '', amount: null,
   page: 1, page_size: 50,
 })
 
@@ -183,6 +184,7 @@ const subjectText = (line) =>
 function params() {
   return {
     invoice_no: query.invoice_no || undefined,
+    counterparty: query.counterparty || undefined,
     item: query.item || undefined,
     voucher_no: query.voucher_no || undefined,
     amount: query.amount ?? undefined,
@@ -248,6 +250,7 @@ function search() {
 
 function reset() {
   query.invoice_no = ''
+  query.counterparty = ''
   query.item = ''
   query.voucher_no = ''
   query.amount = null
@@ -268,13 +271,23 @@ load()
 .invoice-search { padding-bottom: 4px; }
 .section-head { display: flex; align-items: center; justify-content: space-between; gap: 14px; font-weight: 600; }
 .section-head .muted { font-size: 12px; font-weight: 400; }
-/* 条件栏：控件高度一致、间距一致，一眼看过去是一排。 */
+/*
+  条件栏：控件高度一致、间距一致，一眼看过去是一排。
+  宽度**占满整行** —— 右边空一大块，看着像这块没做完。
+*/
 .search-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
-.search-bar :deep(.el-input) { width: 170px; }
-.search-bar :deep(.el-input-number) { width: 130px; }
+.search-bar :deep(.el-input) { flex: 1 1 150px; width: auto; min-width: 120px; }
+.search-bar :deep(.el-input-number) { flex: 1 1 130px; width: auto; }
+.search-bar :deep(.el-button) { flex: 0 0 auto; }
 .search-hint { margin: 8px 0 12px; font-size: 12px; line-height: 1.7; }
+/*
+  摊开的票面明细**贴着**上一行：element-plus 默认给展开单元格 20px 50px 的
+  内边距，上面那一圈空白看着像表格里多了一行空行。
+  左右的 50px 留着 —— 明细表要对齐「发票号」列，也避开右侧固定的「操作」列。
+*/
+.invoice-search :deep(.el-table__expanded-cell) { padding: 0 50px; }
 /* 摊开的票面明细：原生表格，样式照批次页那张「已忽略明细表」。 */
-.detail-table { margin-top: 6px; width: 100%; border-collapse: collapse; font-size: 12px; }
+.detail-table { width: 100%; border-collapse: collapse; font-size: 12px; }
 .detail-table th, .detail-table td { border: 1px solid #ebeef5; padding: 5px 8px; text-align: left; }
 .detail-table th { background: #f5f7fa; font-weight: 600; color: #606266; }
 .detail-table .idx { width: 48px; }
