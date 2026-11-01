@@ -478,11 +478,19 @@ def validate_new_voucher(db: Session, *, book_id: int, voucher_date: date,
         if anchor is None or anchor.book_id != book_id:
             raise ValueError("插入位置的参照凭证不存在")
         if anchor.period_id != period.id:
-            where = db.get(Period, anchor.period_id)
-            raise ValueError(
-                f"只能插在同一个会计期间里：参照凭证 {anchor.voucher_no} 在 "
-                f"{where.code if where else '别的期间'}，这张在 {period.code}"
-            )
+            # **参照凭证在别的期间**：插入位（占参照的号、后面的号整体顺位）是
+            # **期间内**的说法 —— 跨期没有「插在谁前面」这回事。
+            #
+            # 这一张就当**它自己那一期的一张普通凭证**建：号由那一期自己发
+            # （create_voucher 里 anchor 为空的那条路），参照所在那一期的号
+            # 原封不动 —— 不该为了别家期间的一张凭证去顶走别人的号。
+            #
+            # 用户 2026-11-01 说的：「做本月的凭证，会顺手做一个其他月份的凭证」——
+            # 日期改到别的期间就不该被拒（原来那句「只能插在同一个会计期间里」
+            # 把人挡在门外）。日期本身**不受限制**：这一张的号落在那一期的末尾，
+            # 要是它的日期比那期最后一张还早，那个月会判「时序不对」——
+            # 月底「整理凭证」按日期重排就是（见 insert_position 那条路）。
+            anchor = None
 
     payload = [
         {

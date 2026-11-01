@@ -1545,6 +1545,19 @@ function addRow(row) {
 }
 
 /**
+ * **这一页现在指的是哪一张凭证。**
+ *
+ * 路由记录 + 路由里的 id + 插入/增加的**参照凭证**（?after=&position=）。
+ *
+ * 「增加凭证 / 插入凭证」跳的是**同一条路由记录**（voucher-new），只是 query 变了 ——
+ * MainLayout 的 viewKey 里没有 query，组件**不会重挂**（见 layouts/MainLayout.vue），
+ * 所以光盯着 route.params.id 会漏掉这一次：上一张的分录、幂等键、乐观锁令牌
+ * 全留在新凭证上（用户 2026-11-01 报的）。
+ */
+const pageTarget = computed(() =>
+  `${route.name}|${route.params.id || ''}|${route.query.after || ''}|${route.query.position || ''}`)
+
+/**
  * 从列表带过来的筛选条件（kw / min / max）。
  * 凭证页自己不知道账是怎么筛的，全靠列表页把条件写在 URL 上带过来 ——
  * 进来的路上带着，返回的时候原样捎回去，前一张后一张时也一路带着。
@@ -1619,6 +1632,48 @@ function addVoucher() {
     query: { date: form.voucher_date, after: voucherId.value, position: 'after' }
   })
 }
+
+/**
+ * 日期落在哪一期 —— 按年月找，与后端 ``find_period`` 同一口径。
+ *
+ * 找不到 = 不在本账套的会计期间范围内（后端也会这么拒），
+ * 这里返回 null，让服务端把那句话说出来。
+ */
+function periodOfDate(d) {
+  if (!d) return null
+  return store.periods.find((p) =>
+    p.year === Number(d.slice(0, 4)) && p.month === Number(d.slice(5, 7))) || null
+}
+
+/**
+ * **日期改到了别的期间** → 插入位作废，号换那一期该发的。
+ *
+ * 插入位（占参照的号、后面的号整体顺位）是**期间内**的说法 —— 跨到别的期间，
+ * 那一期里没有「插在谁后面」这回事，号该由那一期自己发。后端也是这么处理的：
+ * 参照凭证不在同一期时插入位作废，这张就是目标期的一张普通凭证
+ * （见 backend/app/accounting/vouchers.py 的 validate_new_voucher）。
+ *
+ * 这里只换**号**：号是只读的，摆着别家期间的号，人只会以为这张就该是那个号。
+ * 参照还留着（请求照旧带着 insert_after）—— 后端自己会判断这一期对不对得上。
+ */
+watch(() => form.voucher_date, async (d) => {
+  // 已落库的凭证改日期走服务端换号那条路（见 update_voucher）；
+  // 不在插入位上的新凭证压根没有「插入位」这回事。
+  if (voucherId.value || !insertCtx.value) return
+  const p = periodOfDate(d)
+  if (!p) return
+  if (p.id === insertCtx.value.period_id) {
+    // 改回参照那一期：号还是插入位那个
+    if (form.voucher_no !== insertCtx.value.voucher_no) {
+      form.voucher_no = insertCtx.value.voucher_no || ''
+    }
+    return
+  }
+  let n = null
+  try { n = await api.nextVoucher(store.bookId, p.id) } catch { return }
+  if (form.voucher_date !== d) return      // 日期又变了：这趟作废
+  form.voucher_no = n?.voucher_no || ''
+})
 
 // --------------------------------------------------------------------- 拆分凭证
 
@@ -2466,19 +2521,30 @@ onMounted(async () => {
  *  前一张/后一张只是换 route.params，组件不会重新挂载 —— 必须盯着 id。
  */
 // 换年度也要重取科目面板：另一个年度是**另一张**科目表
-watch(() => [store.bookId, store.periodId, store.currentYear, route.params.id], async () => {
-  if (store.bookId !== formBookId.value) {
-    resetForm()
-    formBookId.value = store.bookId
+watch(() => [store.bookId, store.periodId, store.currentYear, pageTarget.value],
+  async (now, before) => {
+    if (store.bookId !== formBookId.value) {
+      resetForm()
+      formBookId.value = store.bookId
+      await load()
+      return
+    }
+    await flushIfDirty()
+    // **换了一张凭证**（参照凭证变了，或翻到了别的凭证）：上一张的痕迹得先抹干净 ——
+    // 分录、幂等键、乐观锁令牌。不抹的话新凭证一打开就摆着上一张的账
+    // （用户 2026-11-01 报的：点「增加凭证」后新凭证上留着上一张填的内容）。
+    //
+    // 期间/账套变了不算「换了一张」：那时候组件整个重挂（新实例），走不到这里。
+    if (before && now[3] !== before[3]) {
+      // 「刚建出来的那张」记号说的是**上一张**，留着 load() 会把它当成这一张
+      store.createdVoucher = null
+      if (route.name === 'voucher-new') resetForm()
+    }
     await load()
-    return
-  }
-  await flushIfDirty()
-  await load()
-  await nextTick(() => {
-    syncGridWidth()
+    await nextTick(() => {
+      syncGridWidth()
+    })
   })
-})
 </script>
 
 <style scoped>

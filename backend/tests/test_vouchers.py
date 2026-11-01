@@ -1019,17 +1019,41 @@ def test_插入凭证不建就不顺位(db, book, admin_user, subjects, make_vou
     assert [db.get(Voucher, v.id).voucher_no for v in stack] == before
 
 
-def test_插入位不能跨会计期间(db, book, admin_user, subjects, make_voucher):
+def test_插入位跨会计期间就当那一期的普通凭证(db, book, admin_user, subjects, make_voucher):
+    """用户 2026-11-01 说的：做本月的凭证时顺手做一张别的月份的凭证 —— 不该被拒。
+
+    插入位（占参照的号、后面的号整体顺位）是**期间内**的说法，跨期没有
+    「插在谁前面」这回事：这张就落在它自己那一期，号由那一期自己发，
+    参照所在那一期的号原封不动（不该为别家期间的一张凭证去顶别人的号）。
+    """
     jan = make_voucher("2026-01-05", dr=[("1001", 10, "a")], cr=[("5001", 10, "a")])
     mar = make_voucher("2026-03-05", dr=[("1001", 10, "a")], cr=[("5001", 10, "a")])
-    with pytest.raises(ValueError, match="同一个会计期间"):
-        create_voucher(
-            db, book_id=book.id, user=admin_user,
-            voucher_date=date(2026, 3, 6),
-            entries=_entries(subjects, [("1001", 10, "b")], [("5001", 10, "b")]),
-            insert_after_id=jan.id,
-        )
+    new = create_voucher(
+        db, book_id=book.id, user=admin_user,
+        voucher_date=date(2026, 3, 6),
+        entries=_entries(subjects, [("1001", 10, "b")], [("5001", 10, "b")]),
+        insert_after_id=jan.id,
+    )
+    # 落在 3 月：号由 3 月自己发（3 月原来只有记0001）
+    assert new.period_id == mar.period_id
+    assert new.voucher_no == "记0002"
+    # 1 月那张的号一个没动
+    assert db.get(Voucher, jan.id).voucher_no == "记0001"
     assert db.get(Voucher, mar.id).voucher_no == "记0001"
+
+
+def test_插入位跨会计期间也不改日期(db, book, admin_user, subjects, make_voucher):
+    """跨期插入时**日期不受限制**：这一张落在哪一期，就归哪一期管。"""
+    jan = make_voucher("2026-01-05", dr=[("1001", 10, "a")], cr=[("5001", 10, "a")])
+    mar = make_voucher("2026-03-05", dr=[("1001", 10, "a")], cr=[("5001", 10, "a")])
+    new = create_voucher(
+        db, book_id=book.id, user=admin_user,
+        voucher_date=date(2026, 3, 6),
+        entries=_entries(subjects, [("1001", 10, "b")], [("5001", 10, "b")]),
+        insert_after_id=jan.id,
+    )
+    assert new.voucher_date == date(2026, 3, 6)
+    assert new.period_id == mar.period_id
 
 
 def test_手改了号就照人的号来_顺位照做(db, book, admin_user, subjects, make_voucher):
