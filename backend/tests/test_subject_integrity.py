@@ -50,6 +50,34 @@ def _payload(**kw):
     return base
 
 
+def _find_node(nodes, code):
+    for node in nodes:
+        if node["code"] == code:
+            return node
+        hit = _find_node(node.get("children", []), code)
+        if hit:
+            return hit
+    return None
+
+
+def test_新建科目按编码数字顺序显示(client, auth, book, subjects):
+    """新建表单固定提交 sort_no=0，不能因此把新科目排到同级最上面。"""
+    r = client.post(f"/api/books/{book.id}/subjects", headers=auth, json=_payload(
+        code="1134", name="新增一级科目"))
+    assert r.status_code == 201, r.text
+    r = client.post(f"/api/books/{book.id}/subjects", headers=auth, json=_payload(
+        code="110104", name="新增下级科目", parent_id=subjects["1101"].id))
+    assert r.status_code == 201, r.text
+
+    tree = client.get(f"/api/books/{book.id}/subjects", headers=auth).json()
+    root_codes = [node["code"] for node in tree]
+    assert root_codes.index("1131") < root_codes.index("1134") < root_codes.index("1221")
+
+    parent = _find_node(tree, "1101")
+    child_codes = [node["code"] for node in parent["children"]]
+    assert child_codes == ["110101", "110102", "110103", "110104", "110110"]
+
+
 def _seed_opening(db, book, subject, amount="100.00"):
     """给某科目造一条期初记录。"""
     first = db.scalar(select(Period).where(

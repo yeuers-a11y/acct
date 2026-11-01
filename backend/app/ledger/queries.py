@@ -330,7 +330,7 @@ def detail_ledger(
         if child.parent_id in by_id:
             children[child.parent_id].append(child)
     for siblings in children.values():
-        siblings.sort(key=lambda s: (s.sort_no, s.code))
+        siblings.sort(key=subject_code_order)
 
     comprehensive = bool(children.get(subject.id))
     selected_branches: list[Subject] = []
@@ -555,7 +555,7 @@ def detail_ledger_groups(
         if s.parent_id:
             children[s.parent_id].append(s)
     for siblings in children.values():
-        siblings.sort(key=lambda s: (s.sort_no, s.code))
+        siblings.sort(key=subject_code_order)
 
     def leaves_of(node: Subject) -> list[Subject]:
         out: list[Subject] = []
@@ -795,22 +795,21 @@ KIND_CLOSING = "CLOSING"            # 结转下年
 
 
 def subject_code_order(subject: Subject) -> tuple:
-    """册页单位按**科目编码数字**升序的排序键。
+    """科目按**编码数字**升序的排序键。
 
     科目表本身的顺序（``subject_tree`` 的 ``category, code``）是按会计科目表
     的**分类**排的：资产 → 所有者权益 → 负债 → 损益。照那个顺序打出来的册子，
     「本年利润(4103)」会排在「应付账款(2202)」前面 —— 翻账的人是**按编码
     找**的，这个目录看着是乱的（用户 2026-10-22）。
 
-    册页单位是**一册账的目录**，目录按编码排：编码就是这一行账在纸上的地址。
+    科目的阅读和筛选都按编码：编码就是这一行账在纸上的地址。
 
     比较用**数字**而不是字符串：编码是数字串，按字符串比会得出「22」排在
     「2」前面这种反直觉的结果。非纯数字的编码（自定义科目）排在数字编码
     之后，按字典序。
 
-    **只用于册页单位（一级科目）这一层**：综合明细账里下级科目的顺序仍是
-    科目表顺序 —— 前端那个「子科目范围」下拉也是按科目表顺序列的，两边
-    必须一致，否则用户在下拉里选的「起始/结束」在后端会被判成倒置。
+    科目树、综合明细账和「子科目范围」下拉共用这一把尺子，否则同一批
+    同级科目在页面上与账簿里的顺序不同，起止科目会被判成倒置。
     """
     code = str(subject.code or "")
     if code.isdigit():

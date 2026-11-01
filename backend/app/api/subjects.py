@@ -15,6 +15,7 @@ from app.api.schemas import SubjectEditIn, SubjectIn
 from app.core.db import get_db
 from app.core.deps import get_current_user, get_my_book, require_book_write
 from app.core.uploads import UploadTooLarge, read_upload_sync as read_upload
+from app.ledger.queries import subject_code_order
 from app.models import Book, Entry, Period, PeriodOpening, Subject, SysUser, UserBook, Voucher
 
 router = APIRouter(prefix="/api/books/{book_id}/subjects", tags=["科目"])
@@ -66,7 +67,7 @@ def _tree(rows: list[Subject], current_year_activity: set[int] | None = None) ->
     for s in rows:
         by_parent.setdefault(s.parent_id, []).append(s)
     for lst in by_parent.values():
-        lst.sort(key=lambda x: (x.sort_no, x.code))
+        lst.sort(key=subject_code_order)
 
     def build(parent):
         return [
