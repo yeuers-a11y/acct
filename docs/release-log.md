@@ -58,6 +58,28 @@
   | PNG 头 | 2481×1654 / 位深 8 / **颜色类型 0（灰度）** | 2481×1654 / 位深 8 / 颜色类型 2 |
 
   → 完整流程快 **50%**，体积小 **61%**。
+- **生产界面实测**（浏览器打开 https://acct.xins.live，已登录）：
+
+  - 控制台 **0 条 error/warn**；
+  - 打印弹窗三项**实测值**（label 的 `for` 与控件 `id` 一一对应，不是靠位置猜的）：
+    打印模板 = **基础模板（默认）**；顺序优化 `aria-checked="true"`（开）；
+    倒序打印 `aria-checked="false"`（关）；发票打印 `aria-checked="true"`（**开**）；
+  - 预览里**发票原件真的渲染出来了**（记0030 下方接着电子发票：二维码 + 发票号
+    26352000002246942626 + 印章）；
+  - **请求参数直接印证默认值**（nginx access.log）：
+    `?period_id=341&voucher_ids=6752&template_id=9&orientation=portrait&print_order=optimized&reverse=false&print_invoices=true`
+    —— `template_id=9` 是基础模板、`print_order=optimized` 是顺序优化开、
+    `reverse=false` 是倒序关、**`print_invoices=true` 是发票打印默认开**；
+  - **响应体积**（同一台 nginx 的 access.log）：
+
+    | 预览请求 | 响应体 |
+    |---|---|
+    | `voucher_ids=1881`（该凭证没挂发票） | 4,594 字节 |
+    | `voucher_ids=6752`（挂 1 张发票） | 160,831 字节 |
+
+    差值 156,237 字节 ≈ 一张 300 DPI 灰度发票页的 base64；同样一张若仍是真彩，
+    约 430 KB —— **差了近 3 倍**。
+
 - schema 版本 `0049_bank_statement_review_set`（head）—— **本次未执行任何新迁移**
 - 生产库打印模板默认值：VOUCHER scope = **基础模板**（#9 全局 + #10 user 10）
 
