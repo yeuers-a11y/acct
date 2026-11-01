@@ -140,11 +140,33 @@ def test_基线带着用户调过的那些参数(migration):
 
 
 def test_凭证纸专用不在这次替换范围内(migration):
-    """它是这一档的默认打印版式，用户 2026-10-29 明确说过它不参与基线换人。"""
+    """**它不参与内容替换**：纸型与内容原样不动。
+
+    用户 2026-10-29 明确说过它不参与基线换人，2026-10-30 又说过
+    「不要影响凭证纸专用，这是我好不容易调出来的」—— 这一份版式从头到尾
+    一个字节都不该被 ``--sync-content`` 换掉。
+
+    注意这里**不再断言它是不是默认**：出厂默认在 2026-11-01 换成了
+    「基础模板」（见下一个用例），但那动的是**标记**，不是**内容** ——
+    它那份 A5 仿宋版式仍然是所有人可见、可改的基线。
+    """
     entry = _entry(migration, "凭证纸专用")
-    assert entry["is_default"] is True
     assert entry["paper"] == "A5"
     assert entry["content"] != _entry(migration, "基础模板")["content"]
+
+
+def test_出厂默认是基础模板(migration):
+    """**出厂默认（2026-11-01 起）是「基础模板」**。
+
+    用户原话：「把这个作为出厂默认，每个用户如果没有修改的情况下，
+    默认的凭证模板改成『基础模板』。」
+
+    判据只看迁移 0022 的登记 —— 那是「出厂」的唯一出处；落地脚本
+    （``--set-default``）照它落库，**不在脚本里再写一份名字**
+    （两处各写一份，迟早分叉成「仓库说 A、库说 B」，而那个分叉是静默的）。
+    """
+    marked = [e["name"] for e in migration.BASELINE if e.get("is_default")]
+    assert marked == ["基础模板"], f"出厂默认不是「基础模板」：{marked}"
 
 
 # --------------------------------------------------------------------- 新库 / 老库
@@ -349,3 +371,152 @@ def test_基线里不许拿半角空格做字距(migration):
             f"《基础模板》的 {el.get('id')} 元素用了连续半角空格做字距：{text!r}"
             f" —— 宽度随字体变，改成一个全角空格 U+3000"
         )
+
+
+# --------------------------------------------------------------------- 出厂默认
+
+
+def _old_default_state(db):
+    """把库改成「出厂默认还挂在『凭证纸专用』上」的老样子。
+
+    **老库就是这样**：迁移的 upgrade 按 (scope, name, book_id IS NULL) 判存在，
+    存量库里那两行原样留下 —— 当年种进去时，默认标记挂在「凭证纸专用」上。
+    """
+    plain = _seeded_baseline(db)
+    paper = db.scalar(select(PrintTemplate).where(
+        PrintTemplate.scope == "VOUCHER",
+        PrintTemplate.book_id.is_(None),
+        PrintTemplate.user_id.is_(None),
+        PrintTemplate.name == "凭证纸专用",
+    ))
+    assert paper is not None, "库里没有「凭证纸专用」这条基线行"
+    plain.is_default = False
+    paper.is_default = True
+    db.flush()
+    return plain, paper
+
+
+def test_脚本认的出厂默认跟迁移一致(script, migration):
+    """**单一出处**：脚本不写死名字，它读迁移 0022 的登记。
+
+    两处各写一份名字，迟早分叉成「仓库说 A、库说 B」—— 而那个分叉是**静默**的：
+    库里默认挂着标记，却不是出厂那一份，取用时按 id 升序挑中另一份，没人报错。
+    """
+    marked = [e["name"] for e in migration.BASELINE if e.get("is_default")]
+    assert script.factory_default_name() == marked[0]
+    assert script.factory_default_name() == "基础模板"
+
+
+def test_新库出厂默认就是基础模板(db):
+    """**新库**（迁移刚种完）：默认标记落在「基础模板」上，「凭证纸专用」上没有。"""
+    plain = _seeded_baseline(db)
+    assert plain.is_default is True, "新库的出厂默认不是「基础模板」"
+    paper = db.scalar(select(PrintTemplate).where(
+        PrintTemplate.scope == "VOUCHER",
+        PrintTemplate.book_id.is_(None),
+        PrintTemplate.user_id.is_(None),
+        PrintTemplate.name == "凭证纸专用",
+    ))
+    assert paper.is_default is False, (
+        "「凭证纸专用」还挂着默认标记 —— 同组按 id 升序，它排在前面，永远生效"
+    )
+
+
+def test_老库的出厂默认被换到基础模板(db, script):
+    """**老库**（出厂默认还挂在「凭证纸专用」上）：脚本把它换到「基础模板」。"""
+    plain, paper = _old_default_state(db)
+    assert script.set_default(db, apply=True) == 0
+    db.refresh(plain)
+    db.refresh(paper)
+    assert plain.is_default is True, "「基础模板」没拿到出厂默认"
+    assert paper.is_default is False, "「凭证纸专用」还挂着默认标记"
+    # **内容一个字都不动** —— 这一步只挪标记。
+    assert plain.content == script.factory_content("基础模板")
+    assert paper.content != script.factory_content("基础模板")
+
+
+def test_没改过的用户取到的是基础模板(db, script, book, admin_user):
+    """**端到端**：用后端真实的取用函数（``_template``）断言。
+
+    这是整件事的落点 —— 用户原话：「每个用户如果没有修改的情况下，
+    默认的凭证模板改成『基础模板』」。
+    """
+    from app.api.printing import _template
+
+    _old_default_state(db)
+    assert script.set_default(db, apply=True) == 0
+    db.flush()
+
+    got = _template(db, book, "VOUCHER", None, admin_user.id)
+    assert got is not None and got.name == "基础模板", (
+        f"没改过默认的用户取到的是《{getattr(got, 'name', None)}》"
+    )
+
+
+def test_自己设过默认的用户不受影响(db, script, book, admin_user):
+    """**「如果没有修改的」这半句**：改过的人那份仍然是他自己的。
+
+    用户自己的私有副本住在**另一组**（``user_id`` 不同）——
+    ``is_default`` 按 ``(user_id, book_id, scope)`` 分组各算各的，
+    所以切出厂默认**不会**推到任何人已经定好的那份。
+    """
+    from app.api.printing import _template
+
+    plain, _paper = _old_default_state(db)
+    mine = PrintTemplate(
+        scope="VOUCHER", name="基础模板", paper="A4",
+        content=dict(plain.content or {}), is_default=True,
+        user_id=admin_user.id, forked_from_id=plain.id,
+    )
+    db.add(mine)
+    db.flush()
+
+    assert script.set_default(db, apply=True) == 0
+    db.flush()
+
+    db.refresh(mine)
+    assert mine.is_default is True, "用户自己设的默认被出厂默认的切换推翻了"
+    got = _template(db, book, "VOUCHER", None, admin_user.id)
+    assert got is not None and got.id == mine.id, (
+        "改过默认的用户取到的不是自己那份 —— 切出厂默认不该动他"
+    )
+
+
+def test_dry_run不写库(db, script):
+    """默认 dry-run：不加 ``--apply`` 就只看不写。"""
+    plain, paper = _old_default_state(db)
+    assert script.set_default(db, apply=False) == 0
+    db.refresh(plain)
+    db.refresh(paper)
+    assert plain.is_default is False, "dry-run 竟然写了库"
+    assert paper.is_default is True, "dry-run 竟然写了库"
+
+
+def test_重复跑是幂等的(db, script, capsys):
+    """已经改对了就不该再写库（白写一次审计日志、多一次 updated_at）。"""
+    _old_default_state(db)
+    assert script.set_default(db, apply=True) == 0
+    capsys.readouterr()
+    assert script.set_default(db, apply=True) == 0
+    out = capsys.readouterr().out
+    assert "无需改动" in out, "第二次还在动手 —— 不幂等"
+
+
+def test_改之前先留一份底(db, script, backup_dir):
+    """改默认也要留底 —— 改错了照着那份 JSON 就能还原。"""
+    _old_default_state(db)
+    assert script.set_default(db, apply=True) == 0
+    files = list(backup_dir.glob("print_template_*.json"))
+    assert files, "没有留底 —— 改错了连还原的东西都没有"
+
+
+def test_改默认会留审计日志(db, script):
+    """这是一件会影响**所有人**打印版式的改动，必须留痕。"""
+    from app.models.audit import AuditLog
+
+    _old_default_state(db)
+    assert script.set_default(db, apply=True) == 0
+    rows = db.scalars(select(AuditLog).where(
+        AuditLog.entity == "print_template",
+    )).all()
+    assert rows, "没有审计日志 —— 这是一次会影响所有人打印版式的改动"

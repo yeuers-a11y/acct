@@ -33,6 +33,9 @@
   ``forked_from_id`` 归位），版式由它自己带着走。
 * ``--sync-content``：**同步内容** —— 把**仓库里那份出厂 content**（迁移 0022
   内嵌的那一段 JSON）写进库里的「基础模板」基线行，归属不动。
+* ``--set-default``：**设出厂默认** —— 把「谁是默认模板」这一条按迁移 0022 的
+  登记落到库里（2026-11-01 起出厂默认是「基础模板」）。**内容一个字都不动**，
+  同组之外的标记也一个字都不动。
 
 为什么需要第二个模式：出厂 content 住在迁移里（迁移必须自包含，不能 import
 应用代码），但**已经在跑的库不会被再种一次** —— 迁移的 upgrade 按
@@ -42,15 +45,27 @@
 作为基线，替换现在的 tpl=2 的旧参数」—— 仓库改完之后，**本地库与生产库
 用同一个脚本拉齐**，三处是同一份。
 
+**第三个模式为什么不能靠改 ``is_default`` 一列了事。** 「谁是默认」是在
+``(user_id, book_id, scope)`` **同一组**里才有意义的（见
+``api/printing.py::_clear_other_defaults`` 与 ``_template`` 的取用顺序）。
+同组的基线里若有两份都挂着 ``is_default``，取用时按
+``user_id IS NULL, book_id IS NULL, id`` 排 —— 同为基线的两份按 **id 升序**，
+凭证纸专用（tpl=1）在前 —— 于是新挂上标记的那份**永远不会生效**。
+所以切默认必须**成对**地清掉同组其它行的标记；而**同组之外**（用户自己的
+私有副本、账套模板）**一律不动** —— 那是「用户自己的选择」：用户
+2026-11-01 的原话是「每个用户**如果没有修改的**情况下」，谁改过就不该被动。
+
 用法
 ----
     python scripts/set_voucher_baseline.py --id 8            # 换人：看看会做什么（默认）
     python scripts/set_voucher_baseline.py --id 8 --apply    # 换人：真的执行
     python scripts/set_voucher_baseline.py --sync-content     # 同步内容：看看会做什么
     python scripts/set_voucher_baseline.py --sync-content --apply   # 同步内容：真的执行
+    python scripts/set_voucher_baseline.py --set-default       # 设出厂默认：看看会做什么
+    python scripts/set_voucher_baseline.py --set-default --apply   # 设出厂默认：真的执行
 
 不写 ``--id`` 时，先在 dry-run 里看看它认出了哪一行，再决定要不要执行。
-两种模式都是**幂等、默认 dry-run、``--apply`` 才写库、写审计日志**。
+三种模式都是**幂等、默认 dry-run、``--apply`` 才写库、写审计日志**。
 """
 from __future__ import annotations
 
@@ -88,6 +103,20 @@ MIGRATION_PATH = (Path(__file__).resolve().parents[1] / "migrations" / "versions
                   / "0022_voucher_baseline_templates.py")
 
 
+def _migration_module():
+    """加载迁移 0022 那个文件（**只当数据读**，不执行它的 upgrade/downgrade）。
+
+    它跑在 alembic 的上下文里，这里没有 ``op`` 可用，也不需要 ——
+    我们只要那几行 ``BASELINE`` 登记。
+    """
+    spec = importlib.util.spec_from_file_location("_cwq_baseline_0022", MIGRATION_PATH)
+    if spec is None or spec.loader is None:
+        raise SystemExit(f"读不到迁移文件：{MIGRATION_PATH}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
 def factory_content(name: str = BASELINE_NAME) -> dict:
     """仓库里持有的那份出厂 content（迁移 0022 里内嵌的那一段 JSON）。
 
@@ -98,15 +127,31 @@ def factory_content(name: str = BASELINE_NAME) -> dict:
     那是用户 2026-10-30 明确说过「不要影响、我好不容易调出来的」那份 ——
     脚本不碰它，仓库里它的出厂 content 也原样不动。
     """
-    spec = importlib.util.spec_from_file_location("_cwq_baseline_0022", MIGRATION_PATH)
-    if spec is None or spec.loader is None:
-        raise SystemExit(f"读不到迁移文件：{MIGRATION_PATH}")
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    mod = _migration_module()
     for entry in mod.BASELINE:
         if entry["name"] == name:
             return entry["content"]
     raise SystemExit(f"迁移 0022 里没有基线《{name}》")
+
+
+def factory_default_name() -> str:
+    """出厂默认是哪一份 —— **不在脚本里写死名字**，照迁移 0022 的登记。
+
+    **单一出处。** 出厂默认这件事如果脚本里再写一份名字，迟早又分叉成
+    「仓库说 A、库说 B」—— 而这个分叉是**静默**的：库里默认挂着标记，
+    却不是出厂那一份，取用时按 id 升序挑中另一份，没人报错。
+
+    出厂默认必须**唯一**：迁移里挂着 ``is_default`` 的基线多于一份时，
+    脚本不知道该把标记落在哪一份上 —— 这种情况直接拒绝执行，而不是猜一个。
+    """
+    mod = _migration_module()
+    marked = [e["name"] for e in mod.BASELINE if e.get("is_default")]
+    if len(marked) != 1:
+        raise SystemExit(
+            f"迁移 0022 里挂着 is_default 的基线有 {len(marked)} 份（{marked}）—— "
+            "出厂默认必须唯一，否则不知道该把标记落在哪一份上。"
+        )
+    return marked[0]
 
 
 def _is_baseline(t: PrintTemplate) -> bool:
@@ -341,8 +386,139 @@ def sync_main(apply: bool) -> int:
         db.close()
 
 
+def set_default(db, apply: bool) -> int:
+    """把「谁是出厂默认」按迁移 0022 的登记落到库里。
+
+    与 ``sync_content``（改内容）是两件事：它**一个字节的内容都不动**，
+    只在**基线组**（``book_id IS NULL AND user_id IS NULL``）内挪
+    ``is_default`` 标记。
+
+    **为什么同组之外一律不动**：``is_default`` 只在
+    ``(user_id, book_id, scope)`` 同一组里有意义（见
+    ``api/printing.py::_clear_other_defaults``）—— 用户自己的私有副本、
+    账套模板都在别的组里，各算各的。用户 2026-11-01 的原话是「每个用户
+    **如果没有修改的**情况下」，所以谁自己设过默认，谁那份就该原样留着。
+
+    **为什么必须成对地清**：同组里两份都挂着 ``is_default`` 时，
+    ``_template`` 按 ``user_id IS NULL, book_id IS NULL, id`` 取 ——
+    同为基线的两份按 **id 升序**，凭证纸专用（tpl=1）在前 ——
+    新挂上标记的那份**永远不会生效**。清掉同组其它行是这件事的一半。
+    """
+    print("=== 凭证范围：设出厂默认 ===")
+    print("模式：", "执行" if apply else "dry-run（加 --apply 才写库）")
+    print(f"出厂默认来自：{MIGRATION_PATH}")
+
+    target_name = factory_default_name()
+    print(f"  出厂默认：{target_name}")
+
+    baselines = db.scalars(
+        select(PrintTemplate).where(
+            PrintTemplate.scope == SCOPE,
+            PrintTemplate.book_id.is_(None),
+            PrintTemplate.user_id.is_(None),
+        ).order_by(PrintTemplate.id)
+    ).all()
+    if not baselines:
+        print("  这一范围里一条基线行都没有 —— 什么也没做。")
+        return 1
+    target = next((t for t in baselines if t.name == target_name), None)
+    if target is None:
+        print(f"  库里没有《{target_name}》这条基线行 —— 本脚本只改已有行，不新建。")
+        print("  （新建库由迁移 0022 种进去；已有库却没这一行，说明被删过，"
+              "先查清楚是谁删的再补。）")
+        return 1
+
+    # 同组之外（私有副本 / 账套模板）的默认标记 —— **一个都不动**。
+    personal = db.scalars(
+        select(PrintTemplate).where(
+            PrintTemplate.scope == SCOPE,
+            PrintTemplate.is_default.is_(True),
+            PrintTemplate.user_id.isnot(None) | PrintTemplate.book_id.isnot(None),
+        ).order_by(PrintTemplate.id)
+    ).all()
+    for t in personal:
+        print(f"  不动：#{t.id}《{t.name}》"
+              f"（user_id={t.user_id}, book_id={t.book_id}）"
+              "—— 用户自己设的默认，与出厂默认各算各的")
+
+    to_clear = [t for t in baselines if t.id != target.id and t.is_default]
+    need_set = not target.is_default
+
+    if not need_set and not to_clear:
+        print("  库里已经是出厂默认 —— 无需改动（幂等）。")
+        return 0
+
+    if need_set:
+        print(f"  设为默认：#{target.id}《{target.name}》")
+    for t in to_clear:
+        print(f"  取消默认：#{t.id}《{t.name}》"
+              "（同一组里必须唯一：两份都挂着标记时按 id 升序取，"
+              "凭证纸专用（tpl=1）排在前面，新挂标记的那份永远不生效）")
+
+    if not apply:
+        print("  （dry-run：没有写库）")
+        return 0
+
+    # 改之前先留一份底：改错了照着这份 JSON 就能还原。
+    backup = write_backup(db)
+    print(f"  改前已备份：{backup}")
+
+    actor = db.scalars(select(SysUser).order_by(SysUser.id)).first()
+    if need_set:
+        before = target.is_default
+        target.is_default = True
+        db.flush()
+        log(db, action="UPDATE_PRINT_TEMPLATE", entity="print_template",
+            entity_id=target.id, user=actor,
+            detail=f"把《{target.name}》设为凭证范围的出厂默认模板",
+            before={"is_default": before}, after={"is_default": True})
+    for t in to_clear:
+        before = t.is_default
+        t.is_default = False
+        db.flush()
+        log(db, action="UPDATE_PRINT_TEMPLATE", entity="print_template",
+            entity_id=t.id, user=actor,
+            detail=f"取消《{t.name}》的默认标记（出厂默认改成了《{target_name}》）",
+            before={"is_default": before}, after={"is_default": False})
+    # 审计日志必须跟着标记改动**一起落库**：session 是 autoflush=False
+    # （``app/core/db.py``），不显式 flush 它就只挂在会话里 —— 读的人看不到。
+    db.flush()
+
+    print(f"  已写入：出厂默认 = #{target.id}《{target.name}》")
+    return 0
+
+
+def set_default_main(apply: bool) -> int:
+    """``set_default`` 的命令行外壳：自己开 session、自己提交。"""
+    assert_schema_ready()
+    db = SessionLocal()
+    try:
+        rc = set_default(db, apply)
+        if rc == 0 and apply:
+            db.commit()
+            print("\n已提交。")
+        else:
+            db.rollback()
+            if rc == 0:
+                print("\n（dry-run：已回滚，库未改动）")
+        return rc
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+
 def main() -> int:
     apply = "--apply" in sys.argv
+
+    # 三种模式各自开自己的 session，所以要在碰 ``--id`` 之前分派 ——
+    # ``--set-default`` 不带 id，走「换人」那条分支会被当成「最近动过的那一行」。
+    if "--sync-content" in sys.argv:
+        return sync_main(apply)
+    if "--set-default" in sys.argv:
+        return set_default_main(apply)
+
     template_id = None
     for arg in sys.argv[1:]:
         if arg.startswith("--id"):
@@ -351,9 +527,6 @@ def main() -> int:
         idx = sys.argv.index("--id")
         if idx + 1 < len(sys.argv):
             template_id = int(sys.argv[idx + 1])
-
-    if "--sync-content" in sys.argv:
-        return sync_main(apply)
 
     print("=== 凭证范围：系统基线 ===")
     print("模式：", "执行" if apply else "dry-run（加 --apply 才写库）")

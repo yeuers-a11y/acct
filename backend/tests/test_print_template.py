@@ -1652,17 +1652,29 @@ def test_科目路径查不到时退回科目名():
 
 
 def _baseline(client, headers, book_id, scope="VOUCHER"):
-    """从设计器列表里取一份**系统基线**模板（book_id 与 user_id 都是 NULL 的那一层）。
+    """从设计器列表里取**那一档正在生效的系统基线**（基线层里挂着默认标记的那份）。
 
     从接口取而不是自己往库里塞：这份模板的真身是迁移 0022 的种子，而种子的
     价值就在于「每个环境都有」—— 自己造一份就绕过了这层保证，用例也不再
     验「基线真的在库里」。
+
+    **为什么按「挂着默认标记」挑，而不是拿列表里的第一份。** 这些用例验的是
+    **分层语义**（私有副本优先于基线、我的副本不该清掉基线的默认标记）——
+    它们要盯的是「基线里**正在生效**的那一份」。拿第一份会在出厂默认换人时
+    集体失真：2026-11-01 出厂默认从「凭证纸专用」换成了「基础模板」，
+    用例却还在盯着早已不是默认的那一份，于是断言「基线的默认标记被清掉了」——
+    **错的不是实现，是用例盯错了对象**。
     """
     r = client.get(f"/api/books/{book_id}/print/templates", headers=headers)
     assert r.status_code == 200, r.text
     rows = [t for t in r.json() if t["is_baseline"] and t["scope"] == scope]
     assert rows, f"库里没有 {scope} 的系统基线模板：{r.json()}"
-    return rows[0]
+    defaults = [t for t in rows if t["is_default"]]
+    assert len(defaults) == 1, (
+        f"基线层里挂着默认标记的应当**只有一份**（取用时按层级+id 排序，"
+        f"两份都挂着时排前面那份永远生效）：{[t['name'] for t in rows]}"
+    )
+    return defaults[0]
 
 
 def _as_accountant(db, book_id, user):
