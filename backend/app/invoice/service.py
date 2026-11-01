@@ -104,7 +104,12 @@ def _lines(record: InvoiceRecord) -> list[dict[str, Any]]:
     return list((record.payload or {}).get("lines") or [])
 
 
-def _counterparty(meta: dict[str, Any], invoice_type: str) -> str:
+def counterparty(meta: dict[str, Any], invoice_type: str) -> str:
+    """这张票的**对方单位**：进项是销方（供应商），销项是购方（客户）。
+
+    公开是因为发票检索页也要显示同一列 —— 「对方是谁」这条口径不许在两处
+    各写一遍（改了其中一处，另一处就会对不上）。
+    """
     return _text(meta.get("seller_name") if invoice_type == "INPUT" else meta.get("buyer_name"))
 
 
@@ -202,7 +207,13 @@ def subjects_by_id(db: Session, book_id: int, records: Iterable[InvoiceRecord]) 
     wanted: set[int] = set()
     for record in records:
         resolution = (record.payload or {}).get("resolution") or {}
+        # resolution 该是对象；若不是（脏数据），当作没有科目 ——
+        # 一条坏记录不该让**整个页面** 500。
+        if not isinstance(resolution, dict):
+            continue
         for item in list(resolution.get("entries") or []) + list(resolution.get("line_resolution") or []):
+            if not isinstance(item, dict):
+                continue
             value = item.get("subject_id")
             if value is None:
                 continue
@@ -723,7 +734,7 @@ def _build_preview(
         if record.parse_warning:
             problems.append(record.parse_warning)
 
-        counterparty = _counterparty(meta, invoice_type)
+        party = counterparty(meta, invoice_type)
         # 兜底科目分进项/销项：进项兜底记成本费用、销项兜底记收入，
         # 混用必有一边记错。UNKNOWN 不给兜底 —— 那张发票本来就要人工判定
         # 进项/销项，判定完自然会走对应的那一列。
@@ -749,7 +760,7 @@ def _build_preview(
                 reason = "人工指定"
             else:
                 subject_id, reason, kind = _resolve_rule(
-                    rules, invoice_type, counterparty, _text(line.get("name")))
+                    rules, invoice_type, party, _text(line.get("name")))
                 if subject_id is None and kind == "unmatched" and fallback_subject_id:
                     # 配不出规则的项目落到兜底科目，不再报错。
                     #
@@ -971,7 +982,7 @@ def _build_preview(
                 "settlement_source": settlement_source,
                 "settlement_note": settlement_note,
                 "line_resolution": line_resolution,
-                "counterparty": counterparty,
+                "counterparty": party,
                 "base": _decimal_string(base),
                 "tax": _decimal_string(tax),
                 "total": _decimal_string(total),

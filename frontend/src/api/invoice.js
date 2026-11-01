@@ -1,4 +1,4 @@
-import { http } from './client'
+import { http, getLatest } from './client'
 
 export const getConfig = (bookId) => http.get(`/books/${bookId}/invoices/config`).then(r => r.data)
 export const saveConfig = (bookId, payload) => http.put(`/books/${bookId}/invoices/config`, payload).then(r => r.data)
@@ -50,3 +50,21 @@ export const setRecordIgnored = (bookId, batchId, recordId, ignored, overrides =
     { ignored, overrides }).then(r => r.data)
 export const commitBatch = (bookId, id) => http.post(`/books/${bookId}/invoices/batches/${id}/commit`).then(r => r.data)
 export const discardBatch = (bookId, id) => http.post(`/books/${bookId}/invoices/batches/${id}/discard`).then(r => r.data)
+
+/**
+ * 跨批次检索发票：按发票号 / 项目 / 凭证号 / 含税金额找一张票。
+ *
+ * 走 getLatest：翻页与改条件都能连点，只有最新那一趟的结果算数
+ * （理由见 api/client.js 里 getLatest 的说明）。
+ */
+export const searchRecords = (bookId, params) =>
+  getLatest('invoice/search', `/books/${bookId}/invoices/search`, params)
+
+/**
+ * 这张发票的**原件**（它在那份批次 PDF 里的那几页，渲染成图片）。
+ *
+ * **不进查询缓存**：一份原件是上百 KB 的 PNG data URI，缓存它占的是内存，
+ * 换来的却只是「同一张票再看一次不用重新渲染」—— 而那个渲染只要几百毫秒。
+ */
+export const getOriginal = (bookId, recordId) =>
+  http.get(`/books/${bookId}/invoices/records/${recordId}/original`, { skipCache: true }).then(r => r.data)

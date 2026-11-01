@@ -1,0 +1,280 @@
+<template>
+  <div class="invoice-search">
+    <el-card shadow="never">
+      <template #header>
+        <div class="section-head">
+          <span>发票检索</span>
+          <span class="muted">跨批次找一张发票：发票号、项目、凭证号、含税金额，填哪个按哪个筛。</span>
+        </div>
+      </template>
+
+      <!--
+        条件栏。**回车即查**，不摆「查询」按钮 ——
+        与凭证列表同一套做法（见 VoucherList.vue 的说明）：多摆一个按钮，
+        「条件什么时候算改了」就有两个入口，人很容易只记住一种，
+        然后对着没反应的列表以为坏了。
+      -->
+      <div class="search-bar">
+        <el-input v-model="query.invoice_no" placeholder="发票号" clearable @keyup.enter="search" />
+        <el-input v-model="query.item" placeholder="项目名称" clearable @keyup.enter="search" />
+        <el-input v-model="query.voucher_no" placeholder="凭证号" clearable @keyup.enter="search" />
+        <el-input-number v-model="query.amount" class="amt-input" :controls="false" :precision="2"
+                         :value-on-clear="null" placeholder="含税金额" @keyup.enter="search" />
+        <el-button @click="reset">重置</el-button>
+      </div>
+      <!--
+        口径要写在界面上：**号码是「包含」，金额是「完全相同」**。
+        用户照着纸发票敲「1234」，票上印的是「1234.00」—— 要能对上；
+        但 1234 绝不该把 12345.67 也带出来。这条不写出来，
+        用户只会以为「这功能不准」。
+      -->
+      <p class="muted search-hint">
+        发票号、项目、凭证号按「包含」匹配；含税金额要完全相同（1234 就是 1234.00，1234 查不到 12345.67）。几个条件同时填是「并且」。
+      </p>
+
+      <!-- 加载失败不能与「没有数据」同形：断网时表格空着，用户会以为真没有发票。 -->
+      <el-alert v-if="loadError" type="error" :closable="false" show-icon class="mb"
+                :title="`加载失败：${loadError}。请检查网络后重试。`" />
+
+      <el-table v-loading="loading" :data="rows" size="small" border stripe row-key="id">
+        <el-table-column type="expand">
+          <template #default="{ row }">
+            <!--
+              票面明细用**原生表格**，不用 el-table：展开行里再套一张 el-table，
+              组件开销会翻倍（批次页那 62 张发票的 DOM 节点数就是这么降下来的）。
+              这里一屏最多几十行，原生表格够用。
+            -->
+            <table class="detail-table">
+              <thead>
+                <tr>
+                  <th class="idx">#</th>
+                  <th>发票项目</th>
+                  <th class="num">不含税金额</th>
+                  <th class="num">税额</th>
+                  <th>入账科目</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="(line, index) in row.items" :key="index">
+                  <td class="idx">{{ index + 1 }}</td>
+                  <td>{{ line.name }}</td>
+                  <td class="num">{{ line.amount }}</td>
+                  <td class="num">{{ line.tax }}</td>
+                  <td>{{ subjectText(line) }}</td>
+                </tr>
+                <tr v-if="!row.items.length">
+                  <td colspan="5" class="muted">这张发票没有解析出明细</td>
+                </tr>
+              </tbody>
+            </table>
+          </template>
+        </el-table-column>
+        <!--
+          列宽是**量出来的**：这一屏（1539 宽的窗口、左侧菜单展开）内容区只有
+          980px 出头。列宽按各自要显示的最长内容定死，十列加起来不许超过它 ——
+          超了就出横向滚动条，「来源批次」被推到看不见的地方，而那一列正是
+          「这张票是哪一批的」—— 用户以为系统里没有。
+        -->
+        <el-table-column prop="invoice_no" label="发票号" width="180" show-overflow-tooltip />
+        <el-table-column prop="issue_date" label="开票日期" width="100" />
+        <el-table-column label="类型" width="56" align="center">
+          <template #default="{ row }">{{ typeText(row.invoice_type) }}</template>
+        </el-table-column>
+        <el-table-column prop="counterparty" label="对方单位" width="120" show-overflow-tooltip />
+        <el-table-column label="价税合计" width="96" align="right">
+          <template #default="{ row }">{{ row.total_incl_tax }}</template>
+        </el-table-column>
+        <el-table-column label="凭证号" width="92">
+          <template #default="{ row }">{{ row.voucher_no || '未入账' }}</template>
+        </el-table-column>
+        <el-table-column label="状态" width="76" align="center">
+          <template #default="{ row }">
+            <el-tag size="small" :type="statusTag(row.status)">{{ statusText(row.status) }}</el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column prop="batch_filename" label="来源批次" width="104" show-overflow-tooltip />
+        <!--
+          「查看」= **看这张票长什么样**（用户 2026-11-01）。
+          不是跳去批次页 —— 批次页给的是「这一批有多少张票」，看不出
+          「我手里这张是不是它」。这里直接把原件摆出来。
+        -->
+        <el-table-column label="操作" width="76" fixed="right">
+          <template #default="{ row }">
+            <el-button link type="primary" :loading="originalId === row.id" @click="showOriginal(row)">查看</el-button>
+          </template>
+        </el-table-column>
+        <template #empty><span class="muted">没有符合条件的发票</span></template>
+      </el-table>
+
+      <div class="pager">
+        <el-pagination
+          layout="total, sizes, prev, pager, next"
+          :total="total"
+          v-model:current-page="query.page"
+          v-model:page-size="query.page_size"
+          :page-sizes="[20, 50, 100]"
+          @current-change="load"
+          @size-change="onSizeChange"
+        />
+      </div>
+    </el-card>
+
+    <!--
+      发票原件。一张票可能**跨几页**（分页票），所以是「几张图」而不是一张 ——
+      只给第一页的话，用户看到的半张票反而更看不懂。
+      点图片放大（el-image 自带预览），多页之间也能翻。
+    -->
+    <el-dialog v-model="originalVisible" :title="originalTitle" width="900px" append-to-body>
+      <div v-loading="originalLoading" class="original-body">
+        <el-image
+          v-for="(uri, index) in originalPages"
+          :key="index"
+          :src="uri"
+          :preview-src-list="originalPages"
+          :initial-index="index"
+          preview-teleported
+          fit="contain"
+          class="original-page"
+        />
+        <el-empty v-if="!originalLoading && !originalPages.length" description="这张发票没有可显示的原件" />
+      </div>
+    </el-dialog>
+  </div>
+</template>
+
+<script setup>
+import { reactive, ref } from 'vue'
+import * as invoiceApi from '@/api/invoice'
+import { invoiceStatusTag, invoiceStatusText } from './invoice_upload'
+import { useLatestLoad } from '@/composables/useLatestLoad'
+import { useSessionStore } from '@/stores/session'
+
+const store = useSessionStore()
+/**
+ * 只认最新一趟：翻页能连点，条件改了也能连点 ——
+ * 两趟并发时后发先至，旧响应会把表格换成旧条件的结果
+ * （理由见 composables/useLatestLoad.js 的文件头）。
+ */
+const { loading, error: loadError, run, isStale } = useLatestLoad('invoice/search')
+
+const rows = ref([])
+const total = ref(0)
+const query = reactive({
+  invoice_no: '', item: '', voucher_no: '', amount: null,
+  page: 1, page_size: 50,
+})
+
+const typeText = (v) => ({ INPUT: '进项', OUTPUT: '销项' }[v] || '未判断')
+const statusText = invoiceStatusText
+const statusTag = invoiceStatusTag
+const subjectText = (line) =>
+  (line.subject_code ? `${line.subject_code} ${line.subject_name || ''}`.trim() : '')
+
+function params() {
+  return {
+    invoice_no: query.invoice_no || undefined,
+    item: query.item || undefined,
+    voucher_no: query.voucher_no || undefined,
+    amount: query.amount ?? undefined,
+    page: query.page,
+    page_size: query.page_size,
+  }
+}
+
+// ---- 发票原件 ------------------------------------------------------------
+const originalVisible = ref(false)
+const originalPages = ref([])
+const originalLoading = ref(false)
+const originalId = ref(null)
+const originalTitle = ref('发票原件')
+
+/**
+ * 把这张票的原件摆出来。
+ *
+ * **失败不弹第二遍红字**：拦截器已经按后端给的 detail 弹过了
+ * （见 api/client.js 的响应拦截器），这里只把弹窗收成「没有可显示的原件」。
+ */
+async function showOriginal(row) {
+  originalId.value = row.id
+  originalPages.value = []
+  originalLoading.value = true
+  originalTitle.value = row.invoice_no ? `发票原件 · ${row.invoice_no}` : '发票原件'
+  originalVisible.value = true
+  try {
+    const data = await invoiceApi.getOriginal(store.bookId, row.id)
+    originalPages.value = data?.pages || []
+  } catch {
+    originalPages.value = []
+  } finally {
+    originalLoading.value = false
+    originalId.value = null
+  }
+}
+
+async function load() {
+  if (!store.bookId) return
+  let d
+  try {
+    d = await run(() => invoiceApi.searchRecords(store.bookId, params()))
+  } catch {
+    // 加载失败**不是**「没有发票」：这两件事在页面上长得一模一样。
+    // run() 把真错照原样往外抛，这里接住它，顶部由 loadError 挂一条提示。
+    return
+  }
+  // 过期的那一趟：结果到了，但条件早被改掉了 —— 不能写进页面。
+  if (isStale(d)) return
+  rows.value = d.items || []
+  total.value = d.total || 0
+}
+
+/** 改了条件就回第一页：停在原来那页会看着像「票少了」。 */
+function search() {
+  query.page = 1
+  load()
+}
+
+function reset() {
+  query.invoice_no = ''
+  query.item = ''
+  query.voucher_no = ''
+  query.amount = null
+  search()
+}
+
+/** 改页大小也回第一页：否则新页大小下当前页可能已经不存在了。 */
+function onSizeChange() {
+  query.page = 1
+  load()
+}
+
+// 第一次打开这个标签页时才加载 —— 标签页是懒渲染的，没打开就不该发这一趟。
+load()
+</script>
+
+<style scoped>
+.invoice-search { padding-bottom: 4px; }
+.section-head { display: flex; align-items: center; justify-content: space-between; gap: 14px; font-weight: 600; }
+.section-head .muted { font-size: 12px; font-weight: 400; }
+/* 条件栏：控件高度一致、间距一致，一眼看过去是一排。 */
+.search-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.search-bar :deep(.el-input) { width: 170px; }
+.search-bar :deep(.el-input-number) { width: 130px; }
+.search-hint { margin: 8px 0 12px; font-size: 12px; line-height: 1.7; }
+/* 摊开的票面明细：原生表格，样式照批次页那张「已忽略明细表」。 */
+.detail-table { margin-top: 6px; width: 100%; border-collapse: collapse; font-size: 12px; }
+.detail-table th, .detail-table td { border: 1px solid #ebeef5; padding: 5px 8px; text-align: left; }
+.detail-table th { background: #f5f7fa; font-weight: 600; color: #606266; }
+.detail-table .idx { width: 48px; }
+.detail-table .num { text-align: right; }
+.pager { display: flex; justify-content: flex-end; margin-top: 12px; }
+/* 原件：一张票可能跨几页，图一张一张往下排（看得出是同一张票的几页）。 */
+.original-body { display: flex; flex-direction: column; gap: 12px; max-height: 72vh; overflow-y: auto; }
+/*
+  `flex: 0 0 auto` 是**必须**的：flex 子项默认会被压扁（flex-shrink: 1），
+  于是 el-image 那个盒子的高度被压到容器的 72vh，而它自己是 overflow:hidden
+  —— 票的下半截被**裁掉**，而且滚动条也救不回来（被裁掉的是盒子，不是页面）。
+  不许压扁，滚动条才滚得到整张票。
+*/
+.original-page { flex: 0 0 auto; width: 100%; background: #f5f7fa; }
+.mb { margin-bottom: 12px; }
+</style>

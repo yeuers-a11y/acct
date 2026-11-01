@@ -208,3 +208,18 @@ export function duplicateWarningText(row) {
 export function duplicateWarningCount(rows) {
   return (rows || []).filter((row) => duplicateWarningMatches(row).length).length
 }
+
+/**
+ * 发票状态的中文说法与标签颜色。
+ *
+ * **放在这个文件里是为了只留一份**：批次页与发票检索页都要显示同一批状态，
+ * 各写一份的话，改了其中一处，另一处就会对不上
+ * （同一个量只允许一个权威实现，见 ARCHITECTURE.md §4.5）。
+ */
+export const invoiceStatusText = (v) =>
+  ({ READY: '可生成', REJECTED: '有问题', COMMITTED: '已生成',
+     IGNORED: '已忽略', DISCARDED: '已作废' }[v] || v)
+
+export const invoiceStatusTag = (v) =>
+  ({ READY: 'success', REJECTED: 'danger', COMMITTED: 'success',
+     IGNORED: 'info', DISCARDED: 'info' }[v] || 'warning')

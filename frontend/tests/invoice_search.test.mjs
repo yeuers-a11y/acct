@@ -1,0 +1,123 @@
+/**
+ * 发票检索（src/views/voucher/InvoiceSearch.vue）。
+ *
+ * 用户 2026-11-01 提的：批次页只管当前打开的那一批，找一张票要翻十几个
+ * 批次的「处理历史」，翻不到就以为系统里没有这张票。所以加了一页**跨批次**
+ * 的检索，按发票号、项目、凭证号、含税金额找票。
+ *
+ * 这一组盯三件事：
+ *  ① 四个条件都在（少一个就是用户提的需求没实现）；
+ *  ② 条件之间的口径写在界面上（号码是「包含」、金额是「完全相同」——
+ *     不写出来，用户只会以为这功能不准）；
+ *  ③ 分页与改条件只认最新一趟（连点时旧响应会把表格换成旧条件的结果）。
+ */
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+
+const SEARCH = fs.readFileSync(
+  new URL('../src/views/voucher/InvoiceSearch.vue', import.meta.url), 'utf8')
+const IMPORT = fs.readFileSync(
+  new URL('../src/views/voucher/InvoiceImport.vue', import.meta.url), 'utf8')
+const API = fs.readFileSync(
+  new URL('../src/api/invoice.js', import.meta.url), 'utf8')
+
+let pass = 0, fail = 0
+const t = (name, fn) => {
+  try { fn(); console.log('  OK  ', name); pass++ }
+  catch (e) { console.log('  FAIL', name, '—', e.message); fail++ }
+}
+
+console.log('== 这个标签页挂上了 ==')
+
+t('发票导入页有「发票检索」这个标签页', () => {
+  assert.match(IMPORT, /<el-tab-pane label="发票检索" name="search">/)
+  assert.match(IMPORT, /<InvoiceSearch \/>/)
+})
+
+t('组件是懒加载的：标签页内容单独成文件', () => {
+  assert.match(IMPORT, /import InvoiceSearch from '\.\/InvoiceSearch\.vue'/)
+})
+
+console.log('== 四个条件都在 ==')
+
+t('发票号、项目、凭证号、含税金额各一个输入框', () => {
+  assert.match(SEARCH, /v-model="query\.invoice_no"/)
+  assert.match(SEARCH, /v-model="query\.item"/)
+  assert.match(SEARCH, /v-model="query\.voucher_no"/)
+  assert.match(SEARCH, /v-model="query\.amount"/)
+})
+
+t('条件是回车即查（不摆「查询」按钮）', () => {
+  for (const field of ['invoice_no', 'item', 'voucher_no', 'amount']) {
+    assert.match(SEARCH, new RegExp(`v-model="query\\.${field}"[\\s\\S]{0,200}@keyup\\.enter="search"`))
+  }
+})
+
+t('四个条件一起发给后端', () => {
+  const m = SEARCH.match(/function params\(\) \{[\s\S]*?\n\}/)
+  assert.ok(m, '找不到 params()')
+  for (const key of ['invoice_no', 'item', 'voucher_no', 'amount']) {
+    assert.ok(m[0].includes(`${key}:`), `params 里没有 ${key}`)
+  }
+})
+
+console.log('== 口径写在界面上 ==')
+
+t('明说号码是「包含」、金额是「完全相同」', () => {
+  assert.match(SEARCH, /包含/)
+  assert.match(SEARCH, /完全相同/)
+})
+
+console.log('== 只认最新一趟 ==')
+
+t('用 useLatestLoad 的代次守卫', () => {
+  assert.match(SEARCH, /useLatestLoad\('invoice\/search'\)/)
+  assert.match(SEARCH, /if \(isStale\(d\)\) return/)
+})
+
+t('改了条件回第一页', () => {
+  const m = SEARCH.match(/function search\(\) \{[\s\S]*?\n\}/)
+  assert.ok(m)
+  assert.match(m[0], /query\.page = 1/)
+})
+
+t('后端接口是 /invoices/search，且走 getLatest', () => {
+  assert.match(API, /getLatest\('invoice\/search', `\/books\/\$\{bookId\}\/invoices\/search`, params\)/)
+})
+
+console.log('== 「查看」看的是原件 ==')
+
+t('操作列的按钮叫「查看」，不是「查看批次」', () => {
+  assert.match(SEARCH, />查看<\/el-button>/)
+  assert.doesNotMatch(SEARCH, /查看批次/)
+})
+
+t('「查看」调的是原件接口', () => {
+  assert.match(SEARCH, /invoiceApi\.getOriginal\(/)
+  assert.match(API, /getOriginal = \(bookId, recordId\) =>/)
+  assert.match(API, /invoices\/records\/\$\{recordId\}\/original/)
+})
+
+t('原件在弹窗里按图片摆出来（能预览、能放大）', () => {
+  assert.match(SEARCH, /<el-dialog[^>]*originalVisible/)
+  assert.match(SEARCH, /<el-image[\s\S]*?preview-src-list="originalPages"/)
+})
+
+t('原件不进查询缓存（一份几百 KB 的 PNG data URI）', () => {
+  assert.match(API, /skipCache: true/)
+})
+
+console.log('== 状态文案只有一份 ==')
+
+t('状态文案与标签颜色放在 invoice_upload.js（批次页与检索页共用）', () => {
+  const helpers = fs.readFileSync(
+    new URL('../src/views/voucher/invoice_upload.js', import.meta.url), 'utf8')
+  assert.match(helpers, /export const invoiceStatusText/)
+  assert.match(helpers, /export const invoiceStatusTag/)
+  // 批次页不再自己抄一份
+  assert.match(IMPORT, /invoiceStatusTag, invoiceStatusText/)
+  assert.doesNotMatch(IMPORT, /const invoiceStatusText = /)
+})
+
+console.log(`\n${pass} 通过，${fail} 失败`)
+if (fail) process.exit(1)

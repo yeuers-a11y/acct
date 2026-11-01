@@ -164,6 +164,16 @@
         </el-card>
       </el-tab-pane>
 
+      <!--
+        发票检索（用户 2026-11-01 要的）：批次页只管**当前打开的那一批**。
+        用户拿着一张纸质发票、或收到一条「那张票入账了吗」的消息时，
+        不知道它在哪一批里 —— 找一张票要翻十几个批次的「处理历史」。
+        这一页是**跨批次**的检索，条件与口径见 InvoiceSearch.vue。
+      -->
+      <el-tab-pane label="发票检索" name="search">
+        <InvoiceSearch />
+      </el-tab-pane>
+
       <el-tab-pane label="科目规则" name="rules">
         <el-card shadow="never">
           <template #header>
@@ -532,7 +542,7 @@
           <el-table-column label="状态" width="150" align="center">
             <template #default="{ row }">
               <div class="status-cell">
-                <el-tag size="small" :type="invoiceType(row.status)">{{ invoiceStatusText(row.status) }}</el-tag>
+                <el-tag size="small" :type="invoiceStatusTag(row.status)">{{ invoiceStatusText(row.status) }}</el-tag>
                 <el-tag v-if="duplicateWarningMatches(row).length" size="small" type="warning">{{ DUPLICATE_WARNING_LABEL }}</el-tag>
               </div>
             </template>
@@ -563,9 +573,10 @@ import * as invoiceApi from '@/api/invoice'
 import * as subjectApi from '@/api/subject'
 import {
   DEFAULT_UPLOAD_LIMITS, DUPLICATE_WARNING_LABEL, duplicateWarningCount, duplicateWarningMatches,
-  duplicateWarningText, filesFromDataTransfer, humanBytes, isCommittedRow, isIgnoredRow,
-  partitionFiles, skipNote,
+  duplicateWarningText, filesFromDataTransfer, humanBytes, invoiceStatusTag, invoiceStatusText,
+  isCommittedRow, isIgnoredRow, partitionFiles, skipNote,
 } from './invoice_upload'
+import InvoiceSearch from './InvoiceSearch.vue'
 import { formatDateTime } from '@/utils/datetime'
 import { useSessionStore } from '@/stores/session'
 
@@ -628,8 +639,6 @@ const settlementSourceType = (row) => ({
 const settlementNote = (row) => row?.resolution?.settlement_note || ''
 
 const invoiceTypeText = (v) => ({ INPUT: '进项', OUTPUT: '销项', BOTH: '进项和销项', UNKNOWN: '未判断' }[v] || v || '未判断')
-const invoiceStatusText = (v) => ({ READY: '可生成', REJECTED: '有问题', COMMITTED: '已生成', IGNORED: '已忽略', DISCARDED: '已作废' }[v] || v)
-const invoiceType = (v) => ({ READY: 'success', REJECTED: 'danger', COMMITTED: 'success', IGNORED: 'info', DISCARDED: 'info' }[v] || 'warning')
 const itemKey = (file, index) => `${file.name}|${file.size}|${file.lastModified || index}`
 // 分页票跨了几页就显示成「起-止」；普通单页发票仍显示一个页码。
 const pageLabel = (row) => {

@@ -3,13 +3,17 @@ from __future__ import annotations
 
 import io
 import logging
+from decimal import Decimal
 from typing import Optional
 
-from fastapi import APIRouter, Depends, File, HTTPException, Request, Response, UploadFile
+from fastapi import (APIRouter, Depends, File, HTTPException, Query, Request,
+                     Response, UploadFile)
+import pypdfium2 as pdfium
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from app.accounting.util import money
 from app.api.schemas import (InvoiceConfigIn, InvoiceIgnoreIn, InvoicePreviewIn,
                              InvoiceRuleIn, InvoiceRulePatch)
 from app.core.config import settings
@@ -19,8 +23,7 @@ from app.core.deps import get_current_user, get_my_book, require_book_write
 # 指向的其实是同步版 —— 端点是同步 ``def``，不能再 await。
 from app.core.uploads import (UploadTooLarge, human_bytes, read_upload_sync as read_upload,
                               save_upload_to_temp)
-from app.invoice import service
-from app.invoice import storage
+from app.invoice import print_pages, search, service, storage
 from app.models import InvoiceBatch, InvoiceRecord, Book, SysUser, UserBook
 
 
@@ -258,6 +261,53 @@ def upload_invoice_batch(request: Request, files: list[UploadFile] = File(...), 
         db.rollback()
         raise _db_error(request, exc) from exc
     return preview
+
+
+@router.get("/search")
+def search_invoices(request: Request, book: Book = Depends(get_my_book),
+                    db: Session = Depends(get_db),
+                    invoice_no: Optional[str] = None, item: Optional[str] = None,
+                    voucher_no: Optional[str] = None, amount: Optional[Decimal] = None,
+                    page: int = Query(1, ge=1), page_size: int = Query(50, ge=1, le=200)):
+    """跨批次检索发票（发票号 / 项目 / 凭证号 / 含税金额）。
+
+    口径见 :mod:`app.invoice.search` 的模块说明：**号码类条件是子串匹配，
+    金额是数值相等**。四个条件之间是「并且」，一个都不填就是列出全部。
+    """
+    if amount is not None:
+        try:
+            amount = money(amount)
+        except ValueError as exc:
+            raise HTTPException(400, "含税金额不是合法数字") from exc
+    try:
+        return search.search_records(
+            db, book.id, invoice_no=invoice_no, item=item, voucher_no=voucher_no,
+            amount=amount, page=page, page_size=page_size)
+    except SQLAlchemyError as exc:
+        db.rollback()
+        raise _db_error(request, exc) from exc
+
+
+@router.get("/records/{record_id}/original")
+def get_invoice_original(record_id: int, request: Request, book: Book = Depends(get_my_book),
+                         db: Session = Depends(get_db)):
+    """这张发票的**原件**（它在那份批次 PDF 里的那几页，渲染成图片）。
+
+    检索页要能「看到这张票长什么样」—— 光有号码和金额，看不出是不是要找的
+    那一张。渲染成图片而不是把 PDF 贴出来：PDF 插件在页面里不参与显示，
+    图片则是浏览器直接认得的（见 app/invoice/print_pages.py 的说明）。
+    """
+    try:
+        pages = print_pages.original_pages(db, book.id, record_id)
+    except (OSError, ValueError, IndexError, pdfium.PdfiumError) as exc:
+        log.warning("发票原件渲染失败（记录 %s）：%s", record_id, exc)
+        raise HTTPException(404, "发票原件无法读取") from exc
+    except SQLAlchemyError as exc:
+        db.rollback()
+        raise _db_error(request, exc) from exc
+    if not pages:
+        raise HTTPException(404, "发票原件不存在")
+    return {"record_id": record_id, "pages": pages}
 
 
 @router.get("/batches")

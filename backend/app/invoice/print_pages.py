@@ -135,6 +135,29 @@ def page_data_uri(path: Path, page_index: int) -> tuple[str, int, int]:
     return "data:image/png;base64," + base64.b64encode(data).decode("ascii"), width, height
 
 
+def original_pages(db: Session, book_id: int, record_id: int) -> list[str]:
+    """这张发票的**原件**页（PNG data URI 列表）。
+
+    发票在批次原件里占哪几页是**已知**的：``page_index`` 是它在合并 PDF 里的
+    起始页，``payload.page_span`` 是它占几页（分页票 >1）。
+
+    渲染这条路与打印那条是同一套（150 DPI、PNG）—— 两处各渲染一遍，
+    同一张票在屏幕上和在纸上就不是同一副样子了。
+    """
+    record = db.scalar(select(InvoiceRecord).where(
+        InvoiceRecord.id == record_id, InvoiceRecord.book_id == book_id))
+    if record is None:
+        return []
+    batch = db.get(InvoiceBatch, record.batch_id)
+    if batch is None or not batch.file_path:
+        return []
+    payload = record.payload or {}
+    start = max(0, int(record.page_index or 0))
+    span = max(1, int(payload.get("page_span") or 1))
+    path = storage.path_for(batch.file_path)
+    return [page_data_uri(path, index)[0] for index in range(start, start + span)]
+
+
 def pages_by_voucher(db: Session, book_id: int,
                      voucher_ids: Iterable[int]) -> dict[int, list[InvoicePage]]:
     """这些凭证各自带着哪些发票。
