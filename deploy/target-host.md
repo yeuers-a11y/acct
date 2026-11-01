@@ -248,11 +248,19 @@ bash deploy/tests/test_deploy.sh                                            # �
 
 再按 CI 逐字相同的命令打包（`sha` = 提交 sha 前 12 位，见
 ARCHITECTURE §11.19.5），产出**五个文件**：三个 tarball + `manifest.txt` +
-`SHA256SUMS`。本地校验一次：
+`SHA256SUMS`。本地校验两次：
 
 ```bash
 ( cd dist-artifacts && sha256sum --check SHA256SUMS )
+python3 tools/check-artifact-clean.py dist-artifacts
 ```
+
+**第二道不能省**：本地是 macOS，打出来的归档里会混着 AppleDouble 伴随文件
+（`._xxx`）。本地 `tar -tzf` **看不见**它们（bsdtar 读回归档时会自动剥离），
+但生产机的 GNU tar 会把它们**当普通文件解出来** —— `migrations/versions/` 下
+多出 259 个 `._*.py`，alembic 当迁移脚本加载，撞上 NUL 字节，
+报 `source code string cannot contain null bytes`。
+2026-11-01 第一次本地出产物就是这么死在第 4 步的。
 
 `plugin-browser` 那一轮验的是插件的构建与授权闭环，**插件不在产物里**
 （插件走管理页单独安装），与本次发布无关；`docker` 那一轮要联网装依赖，

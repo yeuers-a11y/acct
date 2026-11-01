@@ -831,20 +831,31 @@ jobs:
           # 后端：源码 + 运行时锁 + 迁移文件。**不含** tests / .venv /
           # requirements-dev.* —— 生产机不需要测试框架（那是「机器上装的
           # 东西到底是给谁用的」说不清的老问题）。
-          # `--exclude='.DS_Store'` 是为「产物在本地出」补的（2026-11-01）：
-          # 本地从 macOS 打包时，工作区里散着 `.DS_Store`；CI 在 Linux 上
-          # checkout 压根不会有这个文件。两边命令必须**逐字相同**才能保证
-          # 「本地产物 = CI 产物」，所以这条排除在 CI 上也要写上（那边是
-          # 无害的 no-op）。不排除的话，`.DS_Store` 会跟着 deploy 产物
-          # 被拷进生产机的 `$APP/deploy`。
+          # `--exclude='.DS_Store' --exclude='._*' --no-xattrs` 是为「产物在本地出」
+          # 补的（2026-11-01）：本地是 macOS，bsdtar 会给带 xattr 的文件**自动生成
+          # AppleDouble 伴随文件**（`._xxx`）并写进归档。Linux 的 GNU tar 不认识
+          # 这个约定，会把它们**当普通文件解出来** —— 于是 migrations/versions/ 下
+          # 多出 259 个 `._*.py`，alembic 遍历迁移脚本时把它们当脚本加载，撞上
+          # AppleDouble 里的 NUL 字节，报 `source code string cannot contain null
+          # bytes`，发布死在第 4 步。
+          #
+          # **本地 bsdtar 自己看不见这个问题** —— 它读回归档时会自动剥离
+          # AppleDouble，`tar -tzf` 列不出来。所以校验必须用不会做这层剥离的
+          # 工具（见 tools/check-artifact-clean.py，它用 Python 的 tarfile）。
+          #
+          # `--no-xattrs` 再把 xattr 的 pax 扩展头也去掉，免得生产机解包时刷几百行
+          # "Ignoring unknown extended header keyword"。CI 在 Linux 上 checkout 时
+          # 本来就没有 xattr，这三个选项在那边是无害的 no-op。
           tar -czf "$OUT/cwq-backend-${SHA}.tar.gz" \
             -C backend \
             --exclude='tests' --exclude='.venv' --exclude='__pycache__' \
             --exclude='*.pyc' --exclude='logs' --exclude='.DS_Store' \
+            --exclude='._*' --no-xattrs \
             app scripts migrations alembic.ini requirements.lock pytest.ini
 
           # 前端：只有产物目录，不含 src / node_modules
-          tar -czf "$OUT/cwq-frontend-${SHA}.tar.gz" -C frontend dist
+          tar -czf "$OUT/cwq-frontend-${SHA}.tar.gz" -C frontend \
+            --exclude='._*' --no-xattrs dist
 
           # 发布脚本自己也进产物。
           #
@@ -858,7 +869,8 @@ jobs:
           # 还会比对「我正在跑的」与「产物里那份」的 sha256，不一致就中止
           # （见 deploy.sh 的 verify_release_script）。
           tar -czf "$OUT/cwq-deploy-${SHA}.tar.gz" -C . \
-            --exclude='__pycache__' --exclude='*.pyc' --exclude='.DS_Store' deploy
+            --exclude='__pycache__' --exclude='*.pyc' --exclude='.DS_Store' \
+            --exclude='._*' --no-xattrs deploy
 
           # 清单：版本 + 构件名。生产机据此确认「拿到的是 CI 出品的那一份」。
           {
@@ -874,6 +886,9 @@ jobs:
 
           cat "$OUT/manifest.txt"
           ls -lh "$OUT"
+
+      - name: 产物洁净性检查
+        run: python3 tools/check-artifact-clean.py "$OUT"
 
       - name: 上传产物
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

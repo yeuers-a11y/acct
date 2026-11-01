@@ -9780,6 +9780,7 @@ ARTIFACT_DIR=/root/cwq-release-<sha>/artifact \
 | `frontend` | `node --test tests/*.test.mjs` + `npm run build` | 全绿，且 `dist/` 真的生成了 |
 | `docs` | `python3 tools/archdoc-regroup.py` + `archdoc-toc.mjs` + `archdoc-refs.mjs` | 重建后逐字未变；目录与段号引用全解 |
 | `deploy` | `bash deploy/tests/test_deploy.sh` | 沙箱演练全过（242 条断言） |
+| `release` | `python3 tools/check-artifact-clean.py dist-artifacts` | 归档里没有 AppleDouble / `.DS_Store` / 编译缓存；manifest 与校验和自洽 |
 | `docker` | `docker build -t cwq-api:ci backend` | 离线环境跑不了（要装依赖）—— 记为「本次未跑」 |
 
 `plugin-browser` 那一轮验的是**插件**的构建、签名安装与授权闭环；插件不在
@@ -9792,22 +9793,38 @@ SHA="$(git rev-parse HEAD)"; SHA="${SHA:0:12}"; OUT=dist-artifacts; mkdir -p "$O
 tar -czf "$OUT/cwq-backend-${SHA}.tar.gz" -C backend \
   --exclude='tests' --exclude='.venv' --exclude='__pycache__' \
   --exclude='*.pyc' --exclude='logs' --exclude='.DS_Store' \
+  --exclude='._*' --no-xattrs \
   app scripts migrations alembic.ini requirements.lock pytest.ini
-tar -czf "$OUT/cwq-frontend-${SHA}.tar.gz" -C frontend dist
+tar -czf "$OUT/cwq-frontend-${SHA}.tar.gz" -C frontend \
+  --exclude='._*' --no-xattrs dist
 tar -czf "$OUT/cwq-deploy-${SHA}.tar.gz" -C . \
-  --exclude='__pycache__' --exclude='*.pyc' --exclude='.DS_Store' deploy
+  --exclude='__pycache__' --exclude='*.pyc' --exclude='.DS_Store' \
+  --exclude='._*' --no-xattrs deploy
 { echo "sha=${SHA}"; echo "commit=$(git rev-parse HEAD)"; echo "ref=$(git rev-parse --abbrev-ref HEAD)"
   echo "built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   echo "backend=cwq-backend-${SHA}.tar.gz"; echo "frontend=cwq-frontend-${SHA}.tar.gz"
   echo "deploy=cwq-deploy-${SHA}.tar.gz"; } > "$OUT/manifest.txt"
 ( cd "$OUT" && sha256sum ./*.tar.gz > SHA256SUMS )
+python3 tools/check-artifact-clean.py "$OUT"
 ```
 
-**`--exclude='.DS_Store'` 是为本地出产物补的（2026-11-01）**：本地是 macOS，
-工作区里散着 `.DS_Store`；CI 在 Linux 上 checkout 压根不会有这个文件。
-两边命令必须**逐字相同**才能保证「本地产物 = CI 产物」，所以这条排除在
-CI 那边也写上（那边是无害的 no-op）。不排除的话，`.DS_Store` 会跟着
-deploy 产物被拷进生产机的 `$APP/deploy`。
+**`--exclude='.DS_Store' --exclude='._*' --no-xattrs` 是本地出产物必须带的三件套**
+（2026-11-01 第一次本地出产物就栽在这里）：
+
+本地是 macOS，bsdtar 会给带 xattr 的文件**自动生成 AppleDouble 伴随文件**
+（`._xxx`）并写进归档。Linux 上的 GNU tar 不认识这个约定，会把它们
+**当普通文件原样解出来** —— 于是 `migrations/versions/` 下多出 259 个
+`._*.py`，alembic 遍历迁移脚本时把它们当脚本加载，撞上 AppleDouble 里的
+NUL 字节，报 `SyntaxError: source code string cannot contain null bytes`，
+发布死在第 4 步（迁移）。
+
+**本地自己查不出来**：bsdtar 读回归档时会**自动剥离** AppleDouble，
+`tar -tzf` 列出来是干净的。只有 GNU tar（生产机）才会把它们解出来。
+所以洁净性检查必须用**不做这层剥离**的工具 ——
+`tools/check-artifact-clean.py` 用 Python 的 `tarfile`，忠实列出每一个成员。
+
+CI 在 Linux 上 checkout 时本来就没有 xattr，那三个选项在那边是无害的 no-op；
+但**两边命令必须逐字相同**，才能保证「本地产物 = CI 产物」。
 
 产物仍然是**五个文件**（三个 tarball + `manifest.txt` + `SHA256SUMS`），
 `deploy.sh` 的 `verify_artifacts` 一道都不少：目标机上再
