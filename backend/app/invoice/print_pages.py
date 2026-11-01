@@ -43,15 +43,70 @@ log = logging.getLogger("cwq.invoice.print")
 MAX_INVOICE_PAGES = 200
 
 #: 发票页的分辨率（DPI）。72 是 PDF 的单位，scale = dpi / 72。
-#: 150 DPI 印在 A4 上是 1240×1750 左右 —— 小票上的字还认得清；
-#: 再往上调只是让同一张纸的体积翻倍（data URI 走 base64，还要再涨三分之一）。
-PAGE_DPI = 150
+#:
+#: **300 DPI 是 2026-11-01 从 150 提上来的**（用户：「150 DPI 我感觉还差点意思」）。
+#: 实测同一张 216×279 mm 的真实原票（2026-11-01，24 位真彩那一版）：
+#:
+#: ======  ==========  ==========  ==========  ======
+#:   DPI     像素         PNG 字节     base64 后   相对 150
+#: ======  ==========  ==========  ==========  ======
+#:    150    1275×1651      86,295     115,060     1.00x
+#:    200    1700×2200     130,450     173,936     1.51x
+#:    300    2550×3301     198,173     264,232     2.30x
+#: ======  ==========  ==========  ==========  ======
+#:
+#: **像素翻两倍，字节只涨 2.3 倍** —— PNG 这里是 filter 0 + zlib，
+#: 白底黑字的页面几乎全是重复行，位图越大重复越多、压得越狠。
+#:
+#: 300 DPI 是文印界的**打印质量**标准分辨率；再往上 600 DPI 对小票没有意义，
+#: 字节却要再翻一倍。
+#:
+#: **同一天的另一件事：改成灰度渲染**（见 ``_render_page_png``）。
+#: 上面这张表是**真彩**那一版的数字；灰度之后同一张票：
+#:
+#: ======  ==========  ==========  ==========  ======
+#:   颜色     像素         PNG 字节     base64 后   渲染+编码
+#: ======  ==========  ==========  ==========  ======
+#:   真彩    2481×1654     398,779     531,708        54 ms
+#:   灰度    2481×1654     163,669     218,228        23 ms
+#: ======  ==========  ==========  ==========  ======
+#:
+#: **像素一点没变**（还是 300 DPI、还是同样的笔画），省的只是颜色。
+PAGE_DPI = 300
 _PAGE_SCALE = PAGE_DPI / 72
 _CACHE_LIMIT = 32 * 1024 * 1024
 _cache: OrderedDict[tuple, tuple[bytes, int, int]] = OrderedDict()
 _cache_bytes = 0
 # 本打印路径串行调用 PDFium，同时保护有容量上限的缓存。
 _render_lock = RLock()
+
+
+#: 单次打印的发票页**字节**预算（base64 之后）。
+#:
+#: **为什么按张数的那道闸不够用了**：``MAX_INVOICE_PAGES`` 按张数算，
+#: 而一张票的字节随 DPI 涨 —— 150 DPI 时 200 张约 23 MB，300 DPI 时约 50 MB。
+#: 50 MB 的 HTML 字符串在一台 1.9 GB 的机器上（``cwq-api`` 的
+#: ``MemoryMax=512M``）会把 API 那一组顶到 OOM —— 症状是「打印一下服务就没了」，
+#: 比明说「这次太大」糟得多。
+#:
+#: 所以预算定在**原来 150 DPI 的最坏情况**附近（200 张 × 115 KB ≈ 23 MB）：
+#: **体积上限没变**，只是同样体积能印的发票页从 200 张变成约 90 张。
+#: 超了明说，不静默截断出缺页的账（与张数那道闸同一条规矩）。
+#:
+#: **灰度之后（2026-11-01）这个预算反而宽松了**：300 DPI 灰度一页约 218 KB，
+#: 24 MB 能装约 **110 张**发票页（真彩那一版只有约 90 张）。
+#: 预算值本身没动 —— 它守的是「别把 API 那一组顶到 OOM」，不是「印多少张」。
+MAX_INVOICE_BYTES = 24 * 1024 * 1024
+
+
+class InvoicePrintTooLarge(Exception):
+    """这次打印的发票页体积超了预算。
+
+    **刻意不继承 ``ValueError``**：``invoice_pages_html`` 里渲染单页的那段
+    ``except (OSError, ValueError, ...)`` 会把 ``ValueError`` 一律翻译成
+    「发票原件无法打印」—— 体积超限混进那个分支，就会变成一句误导人的提示。
+    接口层把它翻译成 413（与 Excel 通道那道行数闸同一种呈现）。
+    """
 
 
 @dataclass(frozen=True)
@@ -72,10 +127,18 @@ class InvoicePrintPage:
 
 
 def _png_bytes(width: int, height: int, rows: list[bytes]) -> bytes:
-    """把 RGB 行编成 PNG（每行 filter 0，靠 zlib 压）。
+    """把**灰度**行编成 PNG（每行 filter 0，靠 zlib 压）。
 
     **不引 Pillow**：运行环境里没有它，而发票是白底黑字 ——
-    使用 filter 0 + zlib 压缩，保留渲染后的 RGB 像素。
+    使用 filter 0 + zlib 压缩，保留渲染后的灰度像素。
+
+    **8 位灰度（颜色类型 0），不是 24 位真彩（颜色类型 2）**：
+    2026-11-01 用户批注「打印发票不需要颜色，可以灰度渲染，只要能节省渲染时间」。
+    发票要的是**看清字**，颜色不参与任何业务判断；而灰度让要压的字节少 2/3 ——
+    zlib 编码时间与 PNG 体积都跟着降（实测同一张 2481×1654 的原票，
+    300 DPI：真彩 398,779 B / base64 531,708 B，灰度 163,669 B / base64 218,228 B）。
+    **清晰度一点没动**：分辨率仍是 300 DPI，笔画还是同样的像素，只是每像素
+    从 3 个通道变成 1 个。
     """
     raw = b"".join(b"\x00" + row for row in rows)
 
@@ -83,8 +146,8 @@ def _png_bytes(width: int, height: int, rows: list[bytes]) -> bytes:
         return (struct.pack(">I", len(data)) + tag + data
                 + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF))
 
-    # IHDR：8 位、真彩（颜色类型 2）、无隔行、无透明。
-    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    # IHDR：8 位、灰度（颜色类型 0）、无隔行、无透明。
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 0, 0, 0, 0)
     return (b"\x89PNG\r\n\x1a\n"
             + _chunk(b"IHDR", ihdr)
             + _chunk(b"IDAT", zlib.compress(raw, 6))
@@ -94,11 +157,15 @@ def _png_bytes(width: int, height: int, rows: list[bytes]) -> bytes:
 def _render_page_png(document: pdfium.PdfDocument, page_index: int) -> tuple[bytes, int, int]:
     """把 PDF 的第 ``page_index`` 页（0 起）渲染成 PNG 字节，返回 (数据, 宽, 高)。
 
-    让 PDFium 直接输出 RGB，避免再在 Python 层复制、交换每行通道。
+    **灰度渲染**（``grayscale=True``，2026-11-01）：PDFium 直接输出 8 位灰度位图，
+    缓冲区只有 RGB 的 1/3（2481×1654：4.1 MB vs 12.3 MB）—— 后面 zlib 要压的
+    字节少 2/3，编码快一截，PNG 也小一截。
+
+    让 PDFium 直接输出像素，避免再在 Python 层复制、交换每行通道。
     """
     page = document[page_index]
     try:
-        bitmap = page.render(scale=_PAGE_SCALE, rev_byteorder=True)
+        bitmap = page.render(scale=_PAGE_SCALE, grayscale=True)
         try:
             width, height = bitmap.width, bitmap.height
             stride, channels = bitmap.stride, bitmap.n_channels
@@ -107,6 +174,10 @@ def _render_page_png(document: pdfium.PdfDocument, page_index: int) -> tuple[byt
             bitmap.close()
     finally:
         page.close()
+    if channels != 1:
+        # 灰度位图必须只有 1 个通道 —— 通道数变了，下面的切行就切错了，
+        # 而且 PNG 头会写成「灰度」但数据是彩色的（浏览器会显示错颜色）。
+        raise ValueError(f"发票页渲染不是灰度（通道数 {channels}）")
     rows = [raw[y * stride:y * stride + width * channels] for y in range(height)]
     return _png_bytes(width, height, rows), width, height
 
@@ -141,7 +212,7 @@ def original_pages(db: Session, book_id: int, record_id: int) -> list[str]:
     发票在批次原件里占哪几页是**已知**的：``page_index`` 是它在合并 PDF 里的
     起始页，``payload.page_span`` 是它占几页（分页票 >1）。
 
-    渲染这条路与打印那条是同一套（150 DPI、PNG）—— 两处各渲染一遍，
+    渲染这条路与打印那条是同一套（``PAGE_DPI``、PNG）—— 两处各渲染一遍，
     同一张票在屏幕上和在纸上就不是同一副样子了。
     """
     record = db.scalar(select(InvoiceRecord).where(
@@ -188,15 +259,23 @@ def pages_by_voucher(db: Session, book_id: int,
     return out
 
 
-def invoice_pages_html(refs: dict[int, list[InvoicePage]]) -> dict[int, list[InvoicePrintPage]]:
+def invoice_pages_html(refs: dict[int, list[InvoicePage]],
+                       max_bytes: int = MAX_INVOICE_BYTES,
+                       ) -> dict[int, list[InvoicePrintPage]]:
     """读取原票；标准 210×140 mm 票占半页，其余票整张前置。
 
     打开发票打印后，原件缺失或页码错误必须报错，不能静默漏印附件。
 
     ``refs`` 是 :func:`pages_by_voucher` 的结果 —— **查**与**渲染**分开，
     是为了让接口层能在渲染之前先量一量这次要印多少张（量闸在那儿）。
+
+    **体积闸也在这儿**：``max_bytes`` 是这一次允许的 base64 字节总量，
+    累计到就抛 :class:`InvoicePrintTooLarge` —— 与「张数超限」同一条规矩：
+    超了明说，不静默截断出缺页的账。**它必须在渲染时累计**：
+    只按张数算闸，页一大（300 DPI）那张闸就形同虚设（见 ``MAX_INVOICE_BYTES``）。
     """
     out: dict[int, list[InvoicePrintPage]] = {}
+    total_bytes = 0
     # 每个批次只打开一次，关闭后仅缓存 PNG 字节，不保留 PDFium 对象。
     with _render_lock, ExitStack() as stack:
         documents = {}
@@ -219,10 +298,21 @@ def invoice_pages_html(refs: dict[int, list[InvoicePage]]) -> dict[int, list[Inv
                     for page_index in indices:
                         data, width, height = _cached_page(path, page_index, document)
                         uri = "data:image/png;base64," + base64.b64encode(data).decode("ascii")
-                        pages.append(InvoicePrintPage(
-                            f'<img src="{uri}" width="{width}" height="{height}" alt="发票原件">',
-                            full_page,
-                        ))
+                        snippet = (
+                            f'<img src="{uri}" width="{width}" height="{height}" alt="发票原件">')
+                        # **预算检查放在 try 外面**：里面那个 except 会把 ValueError
+                        # 一律当成「原件坏了」，体积超限混进去就成了误导人的提示。
+                        total_bytes += len(snippet)
+                        if total_bytes > max_bytes:
+                            # 上限不到 1 MB 时（测试里的小预算）要显示小数 ——
+                            # 整除成「0 MB」等于没告诉人上限到底是多少。
+                            mib = max_bytes / (1024 * 1024)
+                            limit = (f"{mib:.0f} MB" if mib >= 1
+                                     else f"{mib * 1024:.0f} KB")
+                            raise InvoicePrintTooLarge(
+                                f"这次打印的发票页体积超过单次上限 {limit}。"
+                                "请缩小打印范围（按期间分段打印）后重试。")
+                        pages.append(InvoicePrintPage(snippet, full_page))
                 except (OSError, ValueError, IndexError, pdfium.PdfiumError) as exc:
                     log.warning("发票页渲染失败（批次 %s 第 %s 页）：%s",
                                 item.batch_id, page_index, exc)

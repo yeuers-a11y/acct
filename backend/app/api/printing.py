@@ -865,7 +865,8 @@ def _with_invoice_pieces(db: Session, book: Book, tpl: dict,
                          pieces: list[dict]) -> tuple[list[dict], list[str]]:
     """半页队列不留占位：凭证末片后接原票，长票整张前置供人工回插。"""
     from app.invoice.print_pages import (
-        MAX_INVOICE_PAGES, invoice_pages_html, pages_by_voucher,
+        MAX_INVOICE_BYTES, MAX_INVOICE_PAGES, InvoicePrintTooLarge,
+        invoice_pages_html, pages_by_voucher,
     )
 
     ids = list(dict.fromkeys(piece["id"] for piece in pieces if piece.get("id")))
@@ -882,7 +883,14 @@ def _with_invoice_pieces(db: Session, book: Book, tpl: dict,
             f"这次打印要带 {total} 张发票，超过单次上限 {MAX_INVOICE_PAGES} 张。"
             "请缩小打印范围（按期间分段打印）后重试。")
     try:
-        pages = invoice_pages_html(refs)
+        # **体积闸按字节算**（张数闸兜不住：一张票的字节随 DPI 涨，
+        # 300 DPI 时 200 张是 50 MB）。**显式传进去**而不是吃默认值 ——
+        # 默认值在函数定义时就绑定了，测试里 monkeypatch 不到它。
+        pages = invoice_pages_html(refs, max_bytes=MAX_INVOICE_BYTES)
+    except InvoicePrintTooLarge as exc:
+        # 翻译成 413 + 可操作提示（与 Excel 通道那道行数闸同一种呈现）。
+        from app.printing import excel as xl
+        raise xl.ExportTooLarge(str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(409, str(exc)) from exc
     out: list[dict] = []
@@ -1324,7 +1332,7 @@ def _render_scope(
     默认打开（用户 2026-10-22 批注 2）。它是**这一次打印的设置**，不是模板
     字段 —— 模板里再放一份就等于同一个设置有两个地方能改。
 
-    ``print_order`` 与 ``reverse`` 只给凭证用：打印弹窗上的「打印顺序优化」与
+    ``print_order`` 与 ``reverse`` 只给凭证用：打印弹窗上的「顺序优化」与
     「倒序打印」两个开关（用户 2026-10-30 批注）。它们同样只作用于**这一次
     打印**，不进模板。
 

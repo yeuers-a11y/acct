@@ -205,6 +205,75 @@ def test_发票太多时明说而不是硬打(client, auth, book, periods, make_
     assert "发票" in r.json()["detail"]
 
 
+def test_发票页太大时明说而不是硬打(client, auth, book, periods, make_voucher, db,
+                                store, monkeypatch):
+    """**张数闸兜不住体积** —— 一张票的字节随 DPI 涨（300 DPI 是 150 的 2.3 倍），
+    所以另有一道**字节闸**：超了明说，不静默截断出缺页的账。
+
+    **没有这道闸的后果**：印满 200 张发票 = 50 MB 的 HTML 字符串，
+    在 1.9 GB 的机器上（``cwq-api`` 的 ``MemoryMax=512M``）把 API 那一组
+    顶到 OOM —— 症状是「打印一下服务就没了」，比报错糟得多。
+    """
+    import app.invoice.print_pages as print_pages
+
+    monkeypatch.setattr(print_pages, "MAX_INVOICE_BYTES", 1024)
+    first = _voucher(make_voucher, day="2026-01-05")
+    _invoice_for(db, book, first, store, "inv_a.pdf", "1")
+    r = client.get(f"/api/books/{book.id}/print/vouchers.html",
+                   params={"period_id": periods[1].id, "print_invoices": "true",
+                           "template_id": _template(client, auth, book)},
+                   headers=auth)
+    assert r.status_code == 413, r.text
+    assert "发票" in r.json()["detail"]
+    assert "缩小打印范围" in r.json()["detail"]
+    # 上限不到 1 MB 时不能显示成「0 MB」—— 那等于没告诉人上限到底是多少。
+    assert "0 MB" not in r.json()["detail"]
+
+
+def test_体积闸不影响正常打印(client, auth, book, periods, make_voucher, db, store):
+    """字节闸是**兜底**，不是常态 —— 正常的一两张票不该撞上它。"""
+    first = _voucher(make_voucher, day="2026-01-05")
+    _invoice_for(db, book, first, store, "inv_a.pdf", "1")
+    html = _print(client, auth, book, periods[1].id,
+                  template_id=_template(client, auth, book), print_invoices="true")
+    assert "data:image/png;base64," in html
+
+
+def test_发票页是灰度但分辨率一点没降(db, book, store):
+    """**灰度渲染**（2026-11-01，用户：「打印发票不需要颜色，可以灰度渲染，
+    只要能节省渲染时间」）。
+
+    盯两件事，缺一不可：
+
+    1. **省的是颜色，不是清晰度** —— PNG 头里的颜色类型必须是 0（8 位灰度），
+       而宽高仍要按 300 DPI 算（210 mm 宽的票 ≈ 2480 px）。
+       只盯着「变小了」会漏掉「小到看不清了」这种更糟的改法。
+    2. **不许悄悄回到真彩** —— 真彩那一版是 24 位（颜色类型 2），
+       数据量 3 倍、编码慢一截；改回去等于把这次优化白做。
+    """
+    import base64
+    import struct
+
+    from app.invoice.print_pages import PAGE_DPI, page_data_uri
+
+    path = store / "batch_1.pdf"
+    store.mkdir(parents=True, exist_ok=True)
+    _test_pdf(path, [(210, 140)])
+    uri, width, height = page_data_uri(path, 0)
+    raw = base64.b64decode(uri.split(",", 1)[1])
+    assert raw[:8] == b"\x89PNG\r\n\x1a\n", "原件要给的是 PNG"
+    # IHDR：宽(4) 高(4) 位深(1) 颜色类型(1)
+    png_w, png_h, depth, color_type = struct.unpack(">IIBB", raw[16:26])
+    assert color_type == 0, f"发票页应当是 8 位灰度（颜色类型 0），现在是 {color_type}"
+    assert depth == 8, f"位深应当是 8，现在是 {depth}"
+    assert (png_w, png_h) == (width, height)
+    # 210 mm 宽的票，300 DPI 下应当是 210/25.4*300 ≈ 2480 px
+    # （PDFium 是**向上取整**的：595.28 pt × 300/72 = 2480.3 → 2481 px）
+    import math
+    assert png_w == math.ceil(210 / 25.4 * 72 * PAGE_DPI / 72), (png_w, PAGE_DPI)
+    assert png_h == math.ceil(140 / 25.4 * 72 * PAGE_DPI / 72), (png_h, PAGE_DPI)
+
+
 def test_凭证与发票统一配对而不预留空格(client, auth, book, periods,
                                               make_voucher, db, store):
     """连续配对：凭证1+发票1 / 凭证2+发票2。"""
