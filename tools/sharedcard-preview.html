@@ -92,8 +92,15 @@
 #shared-card-v2 .scv-scope {padding:12px 13px;margin-bottom:12px;border:1px solid var(--scv-line);border-radius:6px;background:var(--scv-surface)}
 #shared-card-v2 .scv-scope-controls {gap:14px;flex-wrap:wrap;align-items:center}
 #shared-card-v2 .scv-scope-field {display:inline-flex;align-items:center;gap:6px;white-space:nowrap;color:var(--scv-muted);font-size:12px}
-#shared-card-v2 .scv-scope-chips {display:flex;gap:5px;flex-wrap:wrap;margin-top:9px}
-#shared-card-v2 .scv-scope-chip {background:transparent;border:1px solid var(--scv-line);border-radius:4px;padding:3px 7px;color:var(--scv-muted);font-size:11px}
+/* 左右切换按钮相对**可见的两行区域**上下居中（2026-11-01，用户批注）。
+   chips 容器高 53px（两行 × 24px + 5px 间距），按钮高 24px ——
+   用 align-items:center 让按钮落在可见区域的正中，而不是吊在第一行上沿。 */
+#shared-card-v2 .scv-scope-periods {display:flex;align-items:center;gap:6px;margin-top:9px}
+#shared-card-v2 .scv-scope-shift {flex:0 0 auto;width:22px;height:24px;padding:0;border:1px solid var(--scv-line);border-radius:4px;background:transparent;color:var(--scv-muted);font-size:13px;line-height:1;cursor:pointer;display:inline-flex;align-items:center;justify-content:center}
+#shared-card-v2 .scv-scope-shift:disabled {opacity:.35;cursor:default}
+#shared-card-v2 .scv-scope-chips {flex:1 1 auto;display:flex;gap:5px;flex-wrap:wrap;margin-top:0;max-height:53px;overflow-y:auto;scrollbar-width:none}
+#shared-card-v2 .scv-scope-chips::-webkit-scrollbar {display:none}
+#shared-card-v2 .scv-scope-chip {height:24px;display:inline-flex;align-items:center;background:transparent;border:1px solid var(--scv-line);border-radius:4px;padding:0 7px;color:var(--scv-muted);font-size:11px}
 #shared-card-v2 .scv-scope-chip[aria-pressed="true"] {background:var(--scv-blue-soft);border-color:var(--scv-blue);color:var(--scv-blue)}
 #shared-card-v2 .scv-work-grid {display:grid;grid-template-columns:minmax(0,1.1fr) minmax(0,1fr);gap:12px;align-items:stretch}
 #shared-card-v2[data-work-layout="stack"] .scv-work-grid {grid-template-columns:minmax(0,1fr)}
@@ -179,8 +186,7 @@
   #shared-card-v2 input[type="checkbox"] {width:22px;height:22px}
 }
 
-#shared-card-v2 .scv-combobox{position:relative;display:inline-block;min-width:125px;max-width:100%}#shared-card-v2 .scv-combobox-input{width:100%;padding-right:24px;background-image:linear-gradient(45deg,transparent 50%,currentColor 50%),linear-gradient(135deg,currentColor 50%,transparent 50%);background-position:calc(100% - 14px) 50%,calc(100% - 10px) 50%;background-size:4px 4px;background-repeat:no-repeat}#shared-card-v2 .scv-combobox-options{position:absolute;top:calc(100% + 4px);left:0;z-index:50;min-width:100%;width:max-content;max-width:min(340px,80vw);max-height:240px;overflow-y:auto;overscroll-behavior:contain;background:var(--scv-surface,#fff);color:var(--scv-text,#222);border:1px solid var(--scv-line,#d8dde5);border-radius:8px;box-shadow:0 8px 28px #0002;padding:4px}#shared-card-v2 .scv-combobox-options[hidden]{display:none}#shared-card-v2 .scv-combobox-option{padding:8px 12px;cursor:pointer;white-space:nowrap;border-radius:4px}#shared-card-v2 .scv-combobox-option:hover,#shared-card-v2 .scv-combobox-option.is-active{background:var(--scv-blue-soft,#e9f2ff)}#shared-card-v2 .scv-combobox-option[aria-selected=true]{font-weight:600}#shared-card-v2 .scv-combobox-empty{padding:10px;color:var(--scv-muted,#778)}#shared-card-v2 .scv-scope-chips{max-height:128px;overflow-y:auto}
-#shared-card-v2 .scv-period-search{width:160px;margin:8px 0}
+#shared-card-v2 .scv-combobox{position:relative;display:inline-block;min-width:125px;max-width:100%}#shared-card-v2 .scv-combobox-input{width:100%;padding-right:24px;background-image:linear-gradient(45deg,transparent 50%,currentColor 50%),linear-gradient(135deg,currentColor 50%,transparent 50%);background-position:calc(100% - 14px) 50%,calc(100% - 10px) 50%;background-size:4px 4px;background-repeat:no-repeat}#shared-card-v2 .scv-combobox-options{position:absolute;top:calc(100% + 4px);left:0;z-index:50;min-width:100%;width:max-content;max-width:min(340px,80vw);max-height:240px;overflow-y:auto;overscroll-behavior:contain;background:var(--scv-surface,#fff);color:var(--scv-text,#222);border:1px solid var(--scv-line,#d8dde5);border-radius:8px;box-shadow:0 8px 28px #0002;padding:4px}#shared-card-v2 .scv-combobox-options[hidden]{display:none}#shared-card-v2 .scv-combobox-option{padding:8px 12px;cursor:pointer;white-space:nowrap;border-radius:4px}#shared-card-v2 .scv-combobox-option:hover,#shared-card-v2 .scv-combobox-option.is-active{background:var(--scv-blue-soft,#e9f2ff)}#shared-card-v2 .scv-combobox-option[aria-selected=true]{font-weight:600}#shared-card-v2 .scv-combobox-empty{padding:10px;color:var(--scv-muted,#778)}
 </style>
 <script type="application/json" id="shared-card-v2-data">__SHARED_CARD_DATA__</script>
 <script>
@@ -195,7 +201,7 @@
   const ledgerChoices = [...new Set([...months,...months.map(previousMonth)])].sort();
   const latestMonth = months.at(-1);
   const state = {tab:'work',bankMonth:latestMonth,policy:'previous',ledgerMonths:[previousMonth(latestMonth)],
-    direction:'ALL',bankOrder:'asc',lane:'all',query:'',ledgerQuery:'',periodSearch:'',ledgerBook:'ALL',page:0,entryPage:0,
+    direction:'ALL',bankOrder:'asc',lane:'all',query:'',ledgerQuery:'',ledgerBook:'ALL',page:0,entryPage:0,
     selectedBank:new Set(),selectedEntries:new Set(),groups:[],owners:new Map(),focus:null,
     importOpen:false,showPeriods:false,message:'',error:false,nextGroup:1,
     lineMonth:previousMonth(latestMonth)};
@@ -282,7 +288,7 @@
   // 当月 / 上月及当月 / 自选期间），月份那栏是具体月份，合并不了。
   function monthRail() {const count=month=>month?D.months.find(m=>m.month===month)?.count:null;
     return `<label class="scv-scope-field">跳转月份 <select class="scv-select" aria-label="跳转银行月份" data-field="bankMonth"><option value="">全部月份（${D.summary.transactions} 笔）</option>${months.map(m=>`<option value="${m}"${state.bankMonth===m?' selected':''}>${m}（${count(m)??0} 笔）</option>`).join('')}</select></label>`;}
-  function scopeBar() {return `<section class="scv-scope" aria-label="查找范围"><div class="scv-row scv-spread"><div class="scv-row scv-scope-controls">${monthRail()}<label class="scv-scope-field">账面查找范围 <select class="scv-select" aria-label="常用账面范围" data-field="policy"><option value="previous"${state.policy==='previous'?' selected':''}>银行上月</option><option value="both"${state.policy==='both'?' selected':''}>银行上月及当月</option><option value="same"${state.policy==='same'?' selected':''}>银行当月</option><option value="custom"${state.policy==='custom'?' selected':''}>自选期间</option></select></label><strong class="scv-number">${state.ledgerMonths.length>3?state.ledgerMonths[0]+' 至 '+state.ledgerMonths.at(-1):state.ledgerMonths.join('、')}</strong></div>${link(state.showPeriods?'收起期间':'调整期间','periods')}</div>${state.showPeriods?`<input type="search" class="scv-select scv-period-search" aria-label="查找账面期间" data-field="periodSearch" placeholder="输入年份 / 月份" value="${esc(state.periodSearch)}"><div class="scv-scope-chips">${ledgerChoices.filter(m=>m.includes(state.periodSearch.trim())).map(m=>`<button type="button" class="scv-scope-chip cursor-interaction" data-period="${m}" aria-pressed="${state.ledgerMonths.includes(m)}">${m}</button>`).join('')}</div>`:''}<div class="scv-subline">银行日期与凭证日期并列保留；调整范围只影响查找，不改账期。</div></section>`;}
+  function scopeBar() {return `<section class="scv-scope" aria-label="查找范围"><div class="scv-row scv-spread"><div class="scv-row scv-scope-controls">${monthRail()}<label class="scv-scope-field">账面查找范围 <select class="scv-select" aria-label="常用账面范围" data-field="policy"><option value="previous"${state.policy==='previous'?' selected':''}>银行上月</option><option value="both"${state.policy==='both'?' selected':''}>银行上月及当月</option><option value="same"${state.policy==='same'?' selected':''}>银行当月</option><option value="custom"${state.policy==='custom'?' selected':''}>自选期间</option></select></label><strong class="scv-number">${state.ledgerMonths.length>3?state.ledgerMonths[0]+' 至 '+state.ledgerMonths.at(-1):state.ledgerMonths.join('、')}</strong></div>${link(state.showPeriods?'收起期间':'调整期间','periods')}</div>${state.showPeriods?`<div class="scv-scope-periods"><button type="button" class="scv-scope-shift" data-action="period-prev" aria-label="较早的账面期间" title="较早的账面期间">‹</button><div class="scv-scope-chips">${ledgerChoices.map(m=>`<button type="button" class="scv-scope-chip cursor-interaction" data-period="${m}" aria-pressed="${state.ledgerMonths.includes(m)}">${m}</button>`).join('')}</div><button type="button" class="scv-scope-shift" data-action="period-next" aria-label="较晚的账面期间" title="较晚的账面期间">›</button></div>`:''}</section>`;}
   function searchToolbar() {return `<div class="scv-panel-tools"><label class="scv-search">${icon('search')}<input type="search" aria-label="查找银行流水" data-field="query" placeholder="用途、对方、摘要或金额" value="${esc(state.query)}"></label><select class="scv-select" aria-label="收付方向" data-field="direction">${[['ALL','全部收付'],['IN','收入'],['OUT','支出']].map(([value,label])=>`<option value="${value}"${state.direction===value?' selected':''}>${label}</option>`).join('')}</select></div>`;}
   function lanes() {const rows=bankRows(true),definitions=[['all','全部',rows.length],['candidates','有候选',rows.filter(t=>!txGroup(t.id)&&exactCandidates(t).length).length],['receipts','收款待核对',rows.filter(t=>t.direction==='IN'&&!txGroup(t.id)).length],['conflict','归属冲突',rows.filter(ownerConflict).length],['confirmed','本页已核对',rows.filter(t=>txGroup(t.id)).length]];if(state.lane==='new')definitions.push(['new','本次新增',rows.filter(t=>D.imports.at(-1).new_ids.includes(t.id)).length]);return `<div class="scv-lanes">${definitions.map(([key,label,count])=>`<button type="button" class="scv-lane cursor-interaction" data-lane="${key}" aria-pressed="${state.lane===key}">${label}<span class="scv-lane-count">${count}</span></button>`).join('')}</div>`;}
   function pagination(total,page,kind) {const last=Math.max(0,Math.ceil(total/PAGE)-1);return `<div class="scv-page"><span>${total?`${page*PAGE+1}—${Math.min(total,(page+1)*PAGE)} / ${total} ${kind==='month'?'期':'笔'}`:`0 ${kind==='month'?'期':'笔'}`}</span><div class="scv-row">${button('上一页','page',`data-kind="${kind}" data-delta="-1"`,page===0)}<span>${page+1} / ${last+1}</span>${button('下一页','page',`data-kind="${kind}" data-delta="1"`,page>=last)}</div></div>`;}
@@ -385,6 +391,13 @@ function enhanceSharedCardSelects(root) {
     // 「账面查找范围」只有 4 项，但它和「跳转月份」并排放在同一块里 ——
     // 一个是组合框、一个是原生 select，看起来不像一排（2026-11-01）。
     if (select.hidden || (select.options.length < 7 && !['lineFrom', 'lineTo', 'policy'].includes(select.dataset.field))) return;
+    // **能不能打字，要看这个下拉有没有搜索的价值**（2026-11-01，用户批注）。
+    // 「账面查找范围」只有 4 个固定项，升级成组合框只是为了和「跳转月份」并排
+    // 摆着像一排 —— 它的输入框却写着「输入年份 / 月份搜索」，点开就骗人。
+    // 选项少、又不在可搜名单里的：只读，不给搜索提示，点了直接出选项。
+    const field = select.dataset.field;
+    const searchable = select.options.length >= 7 || ['lineFrom', 'lineTo'].includes(field);
+    const PLACEHOLDERS = {bankMonth: '输入年份 / 月份搜索', lineFrom: '输入年份 / 月份搜索', lineTo: '输入年份 / 月份搜索', ledgerBook: '输入账套名搜索'};
     const wrap = document.createElement('span');
     wrap.className = 'scv-combobox';
     const input = document.createElement('input');
@@ -393,9 +406,10 @@ function enhanceSharedCardSelects(root) {
     const id = 'scv-options-' + (++serial);
     input.type = 'text'; input.className = 'scv-select scv-combobox-input';
     input.setAttribute('role', 'combobox'); input.setAttribute('aria-label', label);
-    input.setAttribute('aria-autocomplete', 'list'); input.setAttribute('aria-controls', id);
+    input.setAttribute('aria-autocomplete', searchable ? 'list' : 'none'); input.setAttribute('aria-controls', id);
     input.setAttribute('aria-expanded', 'false'); input.autocomplete = 'off';
     input.disabled = select.disabled;
+    if (!searchable) input.readOnly = true;
     list.id = id; list.className = 'scv-combobox-options'; list.setAttribute('role', 'listbox'); list.hidden = true;
     const options = Array.from(select.options).map(option => ({ value: option.value, label: option.textContent, disabled: option.disabled }));
     let visible = options, active = -1, open = false;
@@ -416,10 +430,11 @@ function enhanceSharedCardSelects(root) {
       if (active >= 0) { input.setAttribute('aria-activedescendant', id + '-' + active); list.children[active]?.scrollIntoView({ block: 'nearest' }); }
       else input.removeAttribute('aria-activedescendant');
     };
-    const show = () => { if (open) return; open = true; input.value = ''; visible = options; active = options.findIndex(option => option.value === select.value); list.hidden = false; input.setAttribute('aria-expanded', 'true'); paint(); };
-    input.value = selected(); input.placeholder = '输入年份 / 月份搜索';
+    const show = () => { if (open) return; open = true; if (searchable) input.value = ''; visible = options; active = options.findIndex(option => option.value === select.value); list.hidden = false; input.setAttribute('aria-expanded', 'true'); paint(); };
+    input.value = selected();
+    input.placeholder = searchable ? (PLACEHOLDERS[field] || '输入关键字搜索') : '';
     input.addEventListener('focus', show); input.addEventListener('click', show);
-    input.addEventListener('input', () => { const query = input.value.trim().toLowerCase(); visible = options.filter(option => option.label.toLowerCase().includes(query) || option.value.toLowerCase().includes(query)); active = visible.length ? 0 : -1; paint(); });
+    if (searchable) input.addEventListener('input', () => { const query = input.value.trim().toLowerCase(); visible = options.filter(option => option.label.toLowerCase().includes(query) || option.value.toLowerCase().includes(query)); active = visible.length ? 0 : -1; paint(); });
     input.addEventListener('keydown', event => {
       if (event.key === 'Escape') { close(); event.preventDefault(); return; }
       if (event.key === 'ArrowDown' || event.key === 'ArrowUp' || event.key === 'Home' || event.key === 'End') {
@@ -441,9 +456,35 @@ function enhanceSharedCardSelects(root) {
     const message=root.querySelector('#scv-message');message.textContent=state.message;message.dataset.error=String(state.error);
     root.querySelector('#scv-snapshot').textContent=`生产快照 ${D.captured_at.slice(0,10)} ${D.captured_at.slice(11,16)}（北京时间）`;
     enhanceSharedCardSelects(root);
+    const chips=root.querySelector('.scv-scope-chips');
+    if(chips){
+      chips.addEventListener('scroll',()=>{periodScrollTop=chips.scrollTop;syncPeriodButtons();});
+      // **默认停在最新的一端**（2026-11-01，用户批注）：三十来个期间正序排着，
+      // 容器默认停在顶部，最新的月份藏在最后一屏 —— 「最新」该在眼前，不该藏起来。
+      // 手动翻过之后记住位置，重新渲染不把人拽回去。
+      chips.scrollTop=periodScrollTop===null?chips.scrollHeight:periodScrollTop;
+      syncPeriodButtons();}
     globalThis.lucide?.createIcons({attrs:{width:15,height:15}});
   }
   function enterWork(txId) {state.tab='work';state.page=0;state.entryPage=0;state.focus=null;state.lane='all';if(txId){const tx=txMap.get(txId);state.bankMonth=tx.tx_date.slice(0,7);state.selectedBank=new Set([txId]);state.selectedEntries.clear();state.direction='ALL';state.query='';applyScope();} }
+  // 账面期间**最多显示两行**，多出来的靠左右的切换按钮翻（2026-11-01，用户批注）。
+  // 期间多到 30 多个时铺成三四行，把下面的两条资金线挤到屏幕外 —— 一眼看不全，
+  // 又没有搜索（搜索框已按同一次批注删掉：「下面的一眼就看到了」）。
+  // 一行 = 24px 的按钮 + 5px 间距 = 29px；两行 = 53px，与 CSS 的 max-height 对齐。
+  const PERIOD_ROW=29;
+  // 期间按钮条默认停在**最新**的一端（2026-11-01，用户批注）——
+  // 三十来个期间按时间正序排着，容器默认停在顶部（最早那个），
+  // 最新的 2026-09 藏在最后一屏，**要按右按钮才看得见** ——
+  // 「最新」是默认值该出现的地方，不该藏起来。
+  // 用户手动翻过的位置要记住：重新渲染时回到原处，别把人又拽回最新。
+  let periodScrollTop=null;
+  function syncPeriodButtons(){const box=root.querySelector('.scv-scope-chips');if(!box)return;
+    const prev=root.querySelector('[data-action="period-prev"]'),next=root.querySelector('[data-action="period-next"]');
+    const top=box.scrollTop,max=box.scrollHeight-box.clientHeight;
+    if(prev)prev.disabled=top<=1;
+    if(next)next.disabled=top>=max-1;}
+  function shiftPeriods(dir){const box=root.querySelector('.scv-scope-chips');if(!box)return;
+    box.scrollBy({top:dir*PERIOD_ROW,behavior:'smooth'});syncPeriodButtons();}
   root.addEventListener('click',event=>{
     const tab=event.target.closest('[data-tab]');if(tab){state.tab=tab.dataset.tab;state.focus=null;if(state.tab==='work'){state.direction='ALL';state.lane='all';state.query='';state.page=0;applyScope();}render();saveState();return;}
     const lane=event.target.closest('[data-lane]');if(lane){state.lane=lane.dataset.lane;state.page=0;state.focus=null;render();return;}
@@ -454,6 +495,7 @@ function enhanceSharedCardSelects(root) {
     else if(action==='close-import')state.importOpen=false;
     else if(action==='import-result'){const file=D.imports.at(-1);state.importOpen=false;state.tab='work';state.bankMonth=latestMonth;state.query='';state.direction='ALL';state.lane='new';state.page=0;applyScope();setMessage(`${file.overlap_count} 笔已有交易保留来源，${file.new_count} 笔新增交易接入同一资金线（导入预演）。`);}
     else if(action==='periods')state.showPeriods=!state.showPeriods;
+    else if(action==='period-prev'||action==='period-next'){shiftPeriods(action==='period-prev'?-1:1);return;}
     else if(action==='inspect')state.focus=control.dataset.id;
     else if(action==='close-inspect')state.focus=null;
     else if(action==='inspect-work')enterWork(control.dataset.id);
@@ -477,7 +519,7 @@ function enhanceSharedCardSelects(root) {
     const field=target.dataset.field;if(!field||field==='query'||field==='ledgerQuery')return;state[field]=target.value;state.page=0;state.entryPage=0;if(field==='policy'||field==='bankMonth')applyScope();render();saveState();
   });
   root.addEventListener('input',event=>{
-    const input=event.target,field=input.dataset.field;if(field!=='query'&&field!=='ledgerQuery'&&field!=='periodSearch')return;
+    const input=event.target,field=input.dataset.field;if(field!=='query'&&field!=='ledgerQuery')return;
     const position=input.selectionStart;state[field]=input.value;state.page=0;state.entryPage=0;render();const next=root.querySelector(`[data-field="${field}"]`);next.focus();if(position!==null)try{next.setSelectionRange(position,position);}catch{}
   });
   restore(window.openai?.widgetState?.privateContent);render();

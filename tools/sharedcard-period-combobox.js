@@ -6,6 +6,13 @@ export function enhanceSharedCardSelects(root) {
     // 「账面查找范围」只有 4 项，但它和「跳转月份」并排放在同一块里 ——
     // 一个是组合框、一个是原生 select，看起来不像一排（2026-11-01）。
     if (select.hidden || (select.options.length < 7 && !['lineFrom', 'lineTo', 'policy'].includes(select.dataset.field))) return;
+    // **能不能打字，要看这个下拉有没有搜索的价值**（2026-11-01，用户批注）。
+    // 「账面查找范围」只有 4 个固定项，升级成组合框只是为了和「跳转月份」并排
+    // 摆着像一排 —— 它的输入框却写着「输入年份 / 月份搜索」，点开就骗人。
+    // 选项少、又不在可搜名单里的：只读，不给搜索提示，点了直接出选项。
+    const field = select.dataset.field;
+    const searchable = select.options.length >= 7 || ['lineFrom', 'lineTo'].includes(field);
+    const PLACEHOLDERS = {bankMonth: '输入年份 / 月份搜索', lineFrom: '输入年份 / 月份搜索', lineTo: '输入年份 / 月份搜索', ledgerBook: '输入账套名搜索'};
     const wrap = document.createElement('span');
     wrap.className = 'scv-combobox';
     const input = document.createElement('input');
@@ -14,9 +21,10 @@ export function enhanceSharedCardSelects(root) {
     const id = 'scv-options-' + (++serial);
     input.type = 'text'; input.className = 'scv-select scv-combobox-input';
     input.setAttribute('role', 'combobox'); input.setAttribute('aria-label', label);
-    input.setAttribute('aria-autocomplete', 'list'); input.setAttribute('aria-controls', id);
+    input.setAttribute('aria-autocomplete', searchable ? 'list' : 'none'); input.setAttribute('aria-controls', id);
     input.setAttribute('aria-expanded', 'false'); input.autocomplete = 'off';
     input.disabled = select.disabled;
+    if (!searchable) input.readOnly = true;
     list.id = id; list.className = 'scv-combobox-options'; list.setAttribute('role', 'listbox'); list.hidden = true;
     const options = Array.from(select.options).map(option => ({ value: option.value, label: option.textContent, disabled: option.disabled }));
     let visible = options, active = -1, open = false;
@@ -37,10 +45,11 @@ export function enhanceSharedCardSelects(root) {
       if (active >= 0) { input.setAttribute('aria-activedescendant', id + '-' + active); list.children[active]?.scrollIntoView({ block: 'nearest' }); }
       else input.removeAttribute('aria-activedescendant');
     };
-    const show = () => { if (open) return; open = true; input.value = ''; visible = options; active = options.findIndex(option => option.value === select.value); list.hidden = false; input.setAttribute('aria-expanded', 'true'); paint(); };
-    input.value = selected(); input.placeholder = '输入年份 / 月份搜索';
+    const show = () => { if (open) return; open = true; if (searchable) input.value = ''; visible = options; active = options.findIndex(option => option.value === select.value); list.hidden = false; input.setAttribute('aria-expanded', 'true'); paint(); };
+    input.value = selected();
+    input.placeholder = searchable ? (PLACEHOLDERS[field] || '输入关键字搜索') : '';
     input.addEventListener('focus', show); input.addEventListener('click', show);
-    input.addEventListener('input', () => { const query = input.value.trim().toLowerCase(); visible = options.filter(option => option.label.toLowerCase().includes(query) || option.value.toLowerCase().includes(query)); active = visible.length ? 0 : -1; paint(); });
+    if (searchable) input.addEventListener('input', () => { const query = input.value.trim().toLowerCase(); visible = options.filter(option => option.label.toLowerCase().includes(query) || option.value.toLowerCase().includes(query)); active = visible.length ? 0 : -1; paint(); });
     input.addEventListener('keydown', event => {
       if (event.key === 'Escape') { close(); event.preventDefault(); return; }
       if (event.key === 'ArrowDown' || event.key === 'ArrowUp' || event.key === 'Home' || event.key === 'End') {

@@ -336,6 +336,11 @@ def test_插件不再声明凭证权限(shared, client, auth, db):
     # 「导出账面明细账」挪到「成员账套」那一页。
     # 2.1.10：资金线**自己把差额和断点说出来** —— 生产上「首笔前 + 收入 − 支出
     # ≠ 末笔后」（差额 92,674.65），页面上只有四个数字，没有任何提示。
+    # 2.1.15：查找范围那一块的收尾 —— 左右切换按钮**上下居中**、
+    # 期间按钮条**默认停在最新的一端**（2026-11-01，用户批注）。
+    # 2.1.14：查找范围那一块按用户批注改 ——「账面查找范围」改成只读组合框、
+    # 「查找账面期间」搜索框删掉、期间按钮最多两行 + 左右切换按钮、
+    # 「银行日期与凭证日期并列保留…」那行提示删掉（2026-11-01）。
     # 2.1.13：把「翻页按主键读」的注释**归位到两个函数之前**、并修掉构建脚本
     # 不幂等的问题（每跑一次构建就多插一份注释，连跑两遍堆到 8 份）。
     # 功能不变，界面不变 —— 这一版只为了让**本地预览的包与将来发上生产的包
@@ -345,7 +350,7 @@ def test_插件不再声明凭证权限(shared, client, auth, db):
     # 2.1.11：月份栏去掉那条横排的月份按钮条（14 个月挤一行，右边几个被
     # 容器截断），只留「跳转月份」下拉，笔数搬进选项文字。
     # 版本号跟着走，别让它停在老版本上假装还是老插件。
-    assert registry.version == "2.1.13", registry.version
+    assert registry.version == "2.1.15", registry.version
 
 
 def test_卡可以删(shared, client, auth, loaded, cash_subjects):
@@ -2307,4 +2312,160 @@ def test_月份栏的两个下拉外观一致():
         line = next((l for l in source.splitlines() if "options.length < 7" in l), None)
         assert line is not None, f"{label}：找不到组合框的升级判据"
         assert "'policy'" in line, f"{label}：「账面查找范围」没进组合框名单，两个下拉外观不一致"
+
+
+# ---------------------------------------------------------------------------
+# 查找范围那一块（2026-11-01，用户批注）
+#
+# 同一次批注提了四件事，一件一件钉住：
+#   ① 「账面查找范围」是 4 个固定项的下拉，却被做成能打字的组合框、还提示
+#      「输入年份 / 月份搜索」—— 点开就骗人（**不许输入**）。
+#   ② 「查找账面期间」的搜索框删掉 —— 下面三十来个期间按钮一眼就看到了。
+#   ③ 期间按钮最多显示两行，多出来的靠左右切换按钮翻。
+#   ④ 「银行日期与凭证日期并列保留……」那行提示删掉。
+# 加上后来的一条：⑤ 左右切换按钮要**上下居中**（原先吊在第一行上沿）。
+#
+# 判据落在**被跟踪的源文件**上：模板 ``tools/sharedcard-preview.html`` 与组合框
+# 权威源 ``tools/sharedcard-period-combobox.js``（构建脚本用它覆盖模板内联那份）。
+# ---------------------------------------------------------------------------
+
+
+def test_账面查找范围不许输入且不给搜索提示():
+    """4 个固定项的下拉不许打字，也就不许骗人说「输入…搜索」。
+
+    **能不能打字由「有没有搜索的价值」决定**，不由「外观是否统一」决定：
+    「跳转月份」有十五六个选项，搜索有意义；「账面查找范围」只有 4 项，
+    搜索纯属多余 —— 而且它的输入框写着「输入年份 / 月份搜索」，点开就骗人。
+
+    判据：
+    - 可搜索的判定里，``policy`` **不在**名单里（名单只认选项多的和
+      「起止期间」这类真需要筛选的）；
+    - 不可搜索时输入框 **readonly**、``aria-autocomplete="none"``；
+    - 不可搜索时 **不设 placeholder**（不给搜索提示）。
+    """
+    for path, label in ((COMBO, "组合框源文件"), (TEMPLATE, "模板内联那份")):
+        if not path.is_file():
+            pytest.skip(f"没有 {label}（{path.name}）")
+        source = path.read_text(encoding="utf-8")
+
+        line = next((l for l in source.splitlines() if "const searchable =" in l), None)
+        assert line is not None, f"{label}：找不到「能不能搜索」的判定"
+        assert "'policy'" not in line, f"{label}：「账面查找范围」被算成可搜索了，它只有 4 个固定项"
+
+        assert "input.readOnly = true" in source, f"{label}：不可搜索的下拉没有置为只读"
+        assert "aria-autocomplete" in source, f"{label}：没有设置 aria-autocomplete"
+        assert "searchable ? 'list' : 'none'" in source, f"{label}：不可搜索时 aria-autocomplete 不是 none"
+        assert "searchable ? (PLACEHOLDERS[field]" in source, f"{label}：placeholder 没有按可否搜索分开"
+
+        # 「输入年份 / 月份搜索」只能出现在「跳转月份」「起止期间」这类真能搜的字段上。
+        for field in ("bankMonth", "lineFrom", "lineTo"):
+            assert f"{field}: '输入年份 / 月份搜索'" in source, f"{label}：{field} 的搜索提示没了"
+        assert "policy: '输入年份 / 月份搜索'" not in source, f"{label}：「账面查找范围」还挂着搜索提示"
+
+
+def test_查找账面期间的搜索框已删():
+    """「查找账面期间」的搜索框删掉 —— 三十来个期间按钮一眼就看到了。
+
+    删干净三处：状态里的 ``periodSearch``、输入事件处理器、模板里的
+    input 与过滤逻辑；连那条只服务于它的 CSS 也要一起走（留着就是死代码，
+    而且会跟着进包）。
+    """
+    source = _template_source()
+    assert "periodSearch" not in source, "「查找账面期间」的搜索框还在"
+    assert "scv-period-search" not in source, "「查找账面期间」搜索框的样式还留着（元素已删，样式是死代码）"
+
+
+def test_期间按钮最多两行且靠左右按钮翻():
+    """期间按钮最多显示两行，多出来的按左右切换按钮才看得到。
+
+    三十来个期间按钮铺成三四行，把下面的两条资金线挤出屏幕 —— 一眼看不全。
+    判据：
+    - 容器高度封顶在**两行**（chip 高 24px + 间距 5px ⇒ 一行 29px、两行 53px）；
+    - 左右各一个切换按钮（``period-prev`` / ``period-next``），带 aria-label；
+    - 翻页按**一行**的步长走（``PERIOD_ROW``），不是按像素瞎滚。
+    """
+    source = _template_source()
+
+    chips = next((l for l in source.splitlines() if ".scv-scope-chips {" in l), None)
+    assert chips is not None, "找不到期间按钮容器的样式"
+    assert "max-height:53px" in chips, "期间按钮没有封顶在两行（53px = 24 + 5 + 24）"
+
+    chip = next((l for l in source.splitlines() if ".scv-scope-chip {" in l), None)
+    assert chip is not None, "找不到单个期间按钮的样式"
+    assert "height:24px" in chip, "期间按钮高度变了，两行的高度算法会跟着对不上"
+
+    scope = _js_func(source, "scopeBar")
+    assert 'data-action="period-prev"' in scope, "少了「较早」切换按钮"
+    assert 'data-action="period-next"' in scope, "少了「较晚」切换按钮"
+    assert 'aria-label="较早的账面期间"' in scope, "「较早」按钮没有 aria-label"
+    assert 'aria-label="较晚的账面期间"' in scope, "「较晚」按钮没有 aria-label"
+
+    assert "const PERIOD_ROW=29" in source, "翻页步长不是一行（29px = 24 + 5）"
+    assert "function shiftPeriods(dir)" in source, "没有翻页逻辑"
+    assert "function syncPeriodButtons()" in source, "没有同步按钮可用状态的逻辑"
+
+
+def test_左右切换按钮上下居中():
+    """左右切换按钮相对**可见的两行区域**上下居中。
+
+    期间区固定两行（53px），按钮高 24px —— 原先 ``align-items:flex-start``
+    把按钮吊在第一行上沿，看着像掉队的一行。改成 ``align-items:center``，
+    字形再用 inline-flex 摆正（``‹``/``›`` 是字形，不加 inline-flex 会
+    靠 baseline 对齐，看起来偏上）。
+    """
+    source = _template_source()
+
+    periods = next((l for l in source.splitlines() if ".scv-scope-periods {" in l), None)
+    assert periods is not None, "找不到期间区的样式"
+    assert "align-items:center" in periods, "左右按钮没有上下居中（还在 flex-start 吊着）"
+    assert "align-items:flex-start" not in periods, "左右按钮还是吊在第一行上沿"
+
+    shift = next((l for l in source.splitlines() if ".scv-scope-shift {" in l), None)
+    assert shift is not None, "找不到切换按钮的样式"
+    assert "display:inline-flex" in shift, "按钮字形没有用 inline-flex 摆正"
+    assert "align-items:center" in shift, "按钮字形没有垂直居中"
+
+
+def test_调整范围那行提示已删():
+    """「银行日期与凭证日期并列保留；调整范围只影响查找，不改账期。」删掉。
+
+    这行字讲的是**会计口径**，不是这段控件的用法 —— 摆在查找栏下方，
+    每次都要读一遍才知道这几个按钮是干什么的。
+    """
+    source = _template_source()
+    assert "银行日期与凭证日期并列保留" not in source, "调整范围那行提示还在"
+    assert "调整范围只影响查找" not in source, "调整范围那行提示还在"
+
+
+def test_期间按钮条默认停在最新的一端():
+    """默认显示**最新**的期间，不是最早的那个。
+
+    三十来个期间按时间正序排着，容器默认停在顶部 —— 最新的 2026-09 藏在
+    最后一屏，**要按右按钮才看得见**。「最新」是默认值该出现的地方：
+    银行月份默认就是最新的那个（``state.bankMonth=latestMonth``），
+    账面期间却停在最旧的那个，两边对不上。
+
+    判据：
+    - 渲染时把滚动位置设到**末尾**（``scrollHeight``），不是 0；
+    - 手动翻过的位置要**记住**（``periodScrollTop``），重新渲染不把人拽回去；
+    - 翻页按钮的状态跟着滚动位置走（到顶/到底自动置灰）。
+
+    注意「记住位置」和「默认最新」不冲突：第一次打开（还没翻过）停在最新，
+    翻过之后就留在用户翻到的地方。
+    """
+    source = _template_source()
+
+    render = _js_func(source, "render")
+    assert "periodScrollTop" in render, "渲染时没有处理期间按钮条的滚动位置"
+    assert "chips.scrollHeight" in render, "期间按钮条没有默认定位到末尾（最新的一端）"
+    assert "periodScrollTop===null" in render, "没有区分「第一次打开」与「手动翻过」"
+
+    assert "let periodScrollTop=null" in source, "没有记住用户手动翻到的位置"
+    assert "periodScrollTop=chips.scrollTop" in source, "滚动时没有记录当前位置"
+    assert "const PERIOD_ROW=29" in source, "翻页步长不是一行（29px = 24 + 5）"
+
+    # 按钮可用状态跟滚动位置走：到顶/到底自动置灰。
+    sync = _js_func(source, "syncPeriodButtons")
+    assert "prev.disabled=top<=1" in sync, "「较早」按钮没有在到顶时置灰"
+    assert "next.disabled=top>=max-1" in sync, "「较晚」按钮没有在到底时置灰"
 

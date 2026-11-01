@@ -134,7 +134,7 @@ def build():
     html = html.replace('确认与撤销仅在本页演示', '核对关系持久保存 · 原件与凭证可追溯')
     css = css.replace('var(--scv-panel,#fff)', 'var(--scv-surface,#fff)').replace('var(--scv-border,#d8dde5)', 'var(--scv-line,#d8dde5)')
     css += '\n#shared-card-v2{overflow:visible}#shared-card-v2[aria-busy=true]{opacity:.7;pointer-events:none}#shared-card-v2 .scv-appbar{display:none}\n'
-    css += '#shared-card-v2 .scv-root-message{padding:24px}#shared-card-v2 .scv-period-search{width:150px;margin:8px 0}\n'
+    css += '#shared-card-v2 .scv-root-message{padding:24px}\n'
     front = PLUGIN / 'frontend/index.js'
     legacy_front = (PLUGIN / 'frontend/management.js').read_text()
     # **不再给外层加那条页签条**（2026-10-31）：详情页顶栏整条去掉了 ——
@@ -154,10 +154,27 @@ def build():
     entry = legacy_front + FRONT_MARKER + safe_dom + '\n' + WORKSPACE_COMPONENT + '\nexport function mountSharedCardTimeline(container, D, host, manage) {\n  sharedCardSafeReplace(container, ' + json.dumps(html, ensure_ascii=False) + ');\n' + script + '\n}\n'
     front.write_text(entry)
     style = PLUGIN / 'frontend/style.css'
-    old_style = style.read_text().split('/* === Shared-card continuity bundle === */')[0]
-    style.write_text(old_style + '\n/* === Shared-card continuity bundle === */\n' + css)
+    # **前缀要 rstrip** —— 否则每跑一次构建，标记前面就多一个空行：
+    # ``split(MARKER)[0]`` 拿到的是「标记之前的内容」，它末尾已经含着
+    # 上一轮写入时补的那个换行，再补一个就成了两个 —— 跑几次多几行。
+    # 后果不是难看：同一个版本号会打出**字节不同**的包，说不清哪一份被批准过。
+    # 判据：连跑两次，产物必须逐字相同。
+    old_style = style.read_text().split('/* === Shared-card continuity bundle === */')[0].rstrip('\n')
+    style.write_text(old_style + '\n\n/* === Shared-card continuity bundle === */\n' + css)
     manifest_path = PLUGIN / 'plugin.json'
     manifest = json.loads(manifest_path.read_text())
+    # 2.1.15：查找范围那一块的收尾（2026-11-01，用户批注）——
+    # 左右切换按钮相对**可见的两行区域**上下居中（原先吊在第一行上沿，
+    # 看着像掉队的一行）；期间按钮条**默认停在最新的一端** ——
+    # 三十来个期间正序排着，默认停在顶部时最新的 2026-09 藏在最后一屏，
+    # 要按右按钮才看得见，「最新」该在眼前；手动翻过的位置记住，不把人拽回去。
+    # 2.1.14：查找范围那一块按用户批注改（2026-11-01）——
+    # 「账面查找范围」只有 4 个固定项，却做成了能打字的组合框、还提示
+    # 「输入年份 / 月份搜索」：点开就骗人。改成**只读**，不给搜索提示。
+    # 「查找账面期间」的搜索框删掉 —— 下面三十来个期间按钮一眼就看到了，
+    # 搜索框是多余的。期间按钮改成**最多显示两行**，左右各放一个切换按钮，
+    # 多出来的按按钮才看得到（原先铺三四行，把下面的资金线挤出屏幕）。
+    # 「银行日期与凭证日期并列保留；调整范围只影响查找，不改账期。」这行提示删掉。
     # 2.1.13：构建卫生（2026-11-01）——
     # 「翻页按主键读」的注释**归位到 _stmt_rows / _stmt_rows_many 之前**
     # （它讲的是这两个函数合起来的事，原来插在两者中间，读起来像是只讲后一个），
@@ -187,7 +204,7 @@ def build():
     # 两边表头横向对齐。
     # **必须升版本** —— 宿主只接受「更高版本」的升级，同版本重装会被
     # DOWNGRADE_OR_REPLAY_REJECTED 挡掉。
-    manifest['version'] = '2.1.13'
+    manifest['version'] = '2.1.15'
     # **2.1.0 起要用宿主 SDK 1.5.0**（跨账套一次读）。装到旧宿主上会被
     # 宿主在**安装时**按区间挡掉，并说清「请先更新宿主」—— 比装上了却
     # 一路报 TypeError 好。
