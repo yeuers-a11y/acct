@@ -228,27 +228,64 @@ MCP_ALLOWED_HOSTS=acct.xins.live,acct.xins.live:*,test.xins.live,test.xins.live:
    与本系统「天级保留 30 天」几乎同时到期，边界上的那一份可能要留到
    保留期结束才删得掉。
 
-这台机**没有 `gh`**（也不该有 GitHub 凭据），所以走 `ARTIFACT_DIR` 人工投放：
+这台机**没有 `gh`**（也不该有 GitHub 凭据），所以走 `ARTIFACT_DIR` 人工投放。
+
+### 产物在本地出（2026-11-01 起）
+
+**发布流程改了：产物在本地出，GitHub 只做备份存档。** 用户原话：「以后就本地出
+产物部署生产，github纯备份存档作用。」起因是发布当天 GitHub 不可达 ——
+`git push` 与 `gh run download` 双双卡死。
+
+闸门没消失，只是从 CI 挪到了本地。**出产物前**先跑这几条（与 CI 的 job 一一对应）：
 
 ```bash
-# 1) 本地：下载 CI 产物并校验
-gh run download <run-id> -n "cwq-deploy-<完整 sha>" -D /tmp/cwq-release-<sha12>/artifact
-( cd /tmp/cwq-release-<sha12>/artifact && sha256sum --check SHA256SUMS )
+cd backend && PLUGIN_ENABLED=false .venv/bin/python -m pytest tests/ -q   # 后端全量
+cd frontend && node --test tests/*.test.mjs && npm run build               # 前端测试 + 构建
+python3 tools/archdoc-regroup.py && node tools/archdoc-toc.mjs \
+  && node tools/archdoc-refs.mjs                                            # 文档三闸
+bash deploy/tests/test_deploy.sh                                            # 发布脚本沙箱演练
+```
 
-# 2) 传到目标机
-scp -i <私钥> /tmp/cwq-release-<sha12>/artifact/* \
-    root@43.138.178.174:/root/cwq-release-<sha12>/artifact/
+再按 CI 逐字相同的命令打包（`sha` = 提交 sha 前 12 位，见
+ARCHITECTURE §11.19.5），产出**五个文件**：三个 tarball + `manifest.txt` +
+`SHA256SUMS`。本地校验一次：
+
+```bash
+( cd dist-artifacts && sha256sum --check SHA256SUMS )
+```
+
+`plugin-browser` 那一轮验的是插件的构建与授权闭环，**插件不在产物里**
+（插件走管理页单独安装），与本次发布无关；`docker` 那一轮要联网装依赖，
+离线环境跑不了 —— 这两条要在发布记录里写清「本次未跑」。
+
+> **别在这趟发布里改 `deploy.sh`**：它会比对「我正在跑的」与「产物里那份」的
+> sha256，不一致就中止。要改就单独一次，先把新脚本同步到机器上。
+
+### 投放与发布（参数一个都不能少）
+
+```bash
+# 1) 本地：把产物传上去（先在本地 sha256sum --check 过）
+SHA12=<12 位 sha>
+scp -i <私钥> dist-artifacts/* \
+    root@43.138.178.174:/root/cwq-release-$SHA12/artifact/
+
+# 2) 目标机上：再校验一次（传输可能截断）
+ssh root@43.138.178.174 \
+  "cd /root/cwq-release-$SHA12/artifact && sha256sum --check SHA256SUMS"
 
 # 3) 目标机上：发布脚本**从产物里取**，不手工拷贝
-cd /root/cwq-release-<sha12>
-tar -xzf artifact/cwq-deploy-<sha12>.tar.gz -C .
-chown -R root:root deploy          # 归档里记的是 CI 构建身份
+cd /root/cwq-release-$SHA12
+tar -xzf artifact/cwq-deploy-$SHA12.tar.gz -C .
+chown -R root:root deploy          # 归档里记的是构建身份
 APP_DIR=/www/wwwroot/acct.xins.live \
 BACKUP_DIR=/www/wwwroot/acct.xins.live/backups \
-ARTIFACT_DIR=/root/cwq-release-<sha12>/artifact \
+ARTIFACT_DIR=/root/cwq-release-$SHA12/artifact \
 CWQ_DEPLOY_ALLOW_NONSTANDARD_APP_DIR=1 \
 bash deploy/deploy.sh
 ```
+
+> `gh run download <run-id> -n "cwq-deploy-<完整 sha>"` 那条路仍然通 ——
+> 产物来自 CI 时用它。本机现在走的是上面这条「本地出 → scp 投放」的路。
 
 ### 发布输出必须落盘（2026-10-31 补）
 

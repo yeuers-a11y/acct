@@ -9763,6 +9763,57 @@ ARTIFACT_DIR=/root/cwq-release-<sha>/artifact \
 `$APP/deploy` 会在发布第 5 步被刷新成与产物同版 —— 所以「手工跑
 `$APP/deploy/deploy.sh`」这个老习惯，跑的也是当前这一版。
 
+#### 11.19.5 产物现在本地出
+
+*（2026-11-01 补）*
+
+**发布流程改了：产物在本地出，GitHub 只做备份存档。**
+用户原话：「以后就本地出产物部署生产，github纯备份存档作用。」
+起因是发布当天 GitHub 不可达 —— `git push` 与 `gh run download` 双双卡死，
+而发布不能等网络。
+
+**闸门没有消失，只是从 CI 挪到了本地。** 本地出产物前要把 CI 那几条等价跑一遍：
+
+| CI 的 job | 本地等价物 | 判据 |
+|---|---|---|
+| `backend` | `PLUGIN_ENABLED=false .venv/bin/python -m pytest tests/ -q` | 全量通过（不许 `-k` / `-m` 收窄） |
+| `frontend` | `node --test tests/*.test.mjs` + `npm run build` | 全绿，且 `dist/` 真的生成了 |
+| `docs` | `python3 tools/archdoc-regroup.py` + `archdoc-toc.mjs` + `archdoc-refs.mjs` | 重建后逐字未变；目录与段号引用全解 |
+| `deploy` | `bash deploy/tests/test_deploy.sh` | 沙箱演练全过（242 条断言） |
+| `docker` | `docker build -t cwq-api:ci backend` | 离线环境跑不了（要装依赖）—— 记为「本次未跑」 |
+
+`plugin-browser` 那一轮验的是**插件**的构建、签名安装与授权闭环；插件不在
+本产物的三个 tarball 里（插件走管理页单独安装），所以它与本次发布无关。
+
+**打包命令与 CI 逐字相同**（`sha` = 提交 sha 的前 12 位）：
+
+```bash
+SHA="$(git rev-parse HEAD)"; SHA="${SHA:0:12}"; OUT=dist-artifacts; mkdir -p "$OUT"
+tar -czf "$OUT/cwq-backend-${SHA}.tar.gz" -C backend \
+  --exclude='tests' --exclude='.venv' --exclude='__pycache__' \
+  --exclude='*.pyc' --exclude='logs' \
+  app scripts migrations alembic.ini requirements.lock pytest.ini
+tar -czf "$OUT/cwq-frontend-${SHA}.tar.gz" -C frontend dist
+tar -czf "$OUT/cwq-deploy-${SHA}.tar.gz" -C . \
+  --exclude='__pycache__' --exclude='*.pyc' deploy
+{ echo "sha=${SHA}"; echo "commit=$(git rev-parse HEAD)"; echo "ref=$(git rev-parse --abbrev-ref HEAD)"
+  echo "built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  echo "backend=cwq-backend-${SHA}.tar.gz"; echo "frontend=cwq-frontend-${SHA}.tar.gz"
+  echo "deploy=cwq-deploy-${SHA}.tar.gz"; } > "$OUT/manifest.txt"
+( cd "$OUT" && sha256sum ./*.tar.gz > SHA256SUMS )
+```
+
+产物仍然是**五个文件**（三个 tarball + `manifest.txt` + `SHA256SUMS`），
+`deploy.sh` 的 `verify_artifacts` 一道都不少：目标机上再
+`sha256sum --check SHA256SUMS` 一次，manifest 里的 `sha=` 与文件名要对得上。
+
+**「发布脚本本身也是产物」这条不变**（11.19.2 第 2 条）：`deploy.sh` 会比对
+「我正在跑的」与「产物里那份」的 sha256，不一致就中止。所以**改 `deploy.sh`
+不能搭车进这次发布** —— 要改就单独一次，先把新脚本同步到机器上。
+
+**CI 仍然照跑**，但它不再是生产发布的闸门：它是一次独立的复核，
+红了要查，只是**不阻塞发布**。
+
 ---
 
 ## 测试与取舍
