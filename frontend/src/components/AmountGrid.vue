@@ -103,10 +103,16 @@ function reportClipping(notices) {
   clipNote.value = notices.length ? notices.map((n) => n.text).join('；') : null
   for (const n of notices) {
     // grouping：连续敲第 10、11 位弹的是同一条，合并成一条，别刷屏
+    //
+    // ⚠️ 选项要**并成一个对象**传：Element Plus 的 `ElMessage.warning(text, opts)`
+    // 把第二个参数当 Vue 的 appContext（不是选项）—— 传对象进去，
+    // 消息组件挂载时 `appContext.provides` 是 undefined，
+    // 直接抛「Object prototype may only be an Object or null」，
+    // 提示根本弹不出来（金额格的超位提示就栽在这儿）。
     if (n.code === 'MONEY_LIMIT') {
-      ElMessage.error(`金额超限：${n.text}`, { grouping: true, duration: 4000 })
+      ElMessage.error({ message: `金额超限：${n.text}`, grouping: true, duration: 4000 })
     } else {
-      ElMessage.warning(`金额超位：${n.text}`, { grouping: true, duration: 2600 })
+      ElMessage.warning({ message: `金额超位：${n.text}`, grouping: true, duration: 2600 })
     }
   }
 }
@@ -139,6 +145,19 @@ const shown = computed(() => {
   const [i, d = ''] = s.split('.')
   return d.length >= 2 ? s : `${i}.${d.padEnd(2, '0')}`
 })
+
+/**
+ * 「小数输入模式」：**下一个数字直接落角位**。
+ *
+ *  这一格的角分两位**是显示时补出来的**（整数也摆成 2332.00），
+ *  框里那串字未必有那个小数点。点角分那一段（红线右边）时，框里没有点，
+ *  光标只能停在整数末尾 —— 接着敲的数就长在整数后头：敲 5 变成 23325，
+ *  人要的是 2332.50，**差十倍**（用户 2026-11-02：「我输入的数字翻了10倍」）。
+ *
+ *  所以点角分那一段时先把「下一键当角位」记下来（armed），
+ *  敲小数点也是同一件事 —— 一敲「.」就进小数模式，角位等着人敲。
+ */
+let armed = false
 
 /** 这次聚焦是鼠标点进来的吗。mousedown 先于 focus，所以这里分得出两条路 */
 let byMouse = false
@@ -179,10 +198,16 @@ function onInput(e) {
     return
   }
   const pos = e.target.selectionStart ?? typed.length
+  // 小数位是**两位一格的窗口**，光标在末尾接着敲时，新敲的数**从后往前顶**：
+  // 敲 0.3567 得 0.67（顶掉最前面那一位），不是 0.35（把后头那两位丢掉）。
+  // 中间插进去的照旧按插入算 —— 插进去的那一位得留住。
+  // 粘进来的不算「接着敲」：粘 0.3567 的人要的是 0.35，不是 0.67。
+  const tail = pos >= typed.length
+    && e.inputType !== 'insertFromPaste' && e.inputType !== 'insertFromDrop'
   // 净化把「动过手」的地方一并说出来：钱只有 亿…分 那么多格，超出的位
   // 落不下只能丢，但丢了就得有人知道（审计 P2-19）。提示挂在这一格的角上，
   // 同时弹一条 —— grouping 让连续敲第 10、11 位只弹一条，不会刷屏。
-  const { value: next, notices } = sanitizeAmountDetailed(typed)
+  const { value: next, notices } = sanitizeAmountDetailed(typed, { tail })
   // 超出**数据模型上限**（18 位整数，后端也存不下）：**不收**。
   // 这一类不是「丢了几位」，是「这个数根本不认」——
   // 悄悄截成 18 位会让人以为那就是这笔钱（差一分就是另一笔钱）。
@@ -225,6 +250,10 @@ function onClick(e) {
   if (!inp) return
   const s0 = inp.selectionStart ?? 0
   if ((inp.selectionEnd ?? s0) !== s0) return
+  const r = inp.getBoundingClientRect()
+  // 点在角分那一段（红线右边 = 9/11 处）而这一格还没有小数点：
+  // 把「下一键落角位」记下来 —— 不然接着敲的数就长在整数后头（差十倍）。
+  armed = (e.clientX - r.left) / r.width > 9 / 11 && !sanitizeAmount(inp.value).includes('.')
   const p = posFromX(e.clientX)
   inp.setSelectionRange(p, p)
   syncSelection()
@@ -288,9 +317,42 @@ function onKeydown(e) {
   // 它不是往数字中间插的字符，所以不用先挪光标，也不用管有没有选区。
   if (e.key === '-') {
     e.preventDefault()
+    armed = false
     toggleSign()
     return
   }
+
+  // 小数点：**一敲就进小数模式**（角位等着人敲）。
+  // 空格子敲「.」以前连点都留不住（净化把「.」当成没数，整个抹掉），
+  // 于是要填角分还得先敲个 0 垫着 —— 白白多一个键，还多一个「0」在那儿晃眼。
+  if (e.key === '.') {
+    e.preventDefault()
+    const v = inp.value
+    if (v.includes('.')) return          // 已经有小数点了：不加第二个点
+    const base = v === '' ? '0.' : v === '-' ? '-0.' : v + '.'
+    inp.value = base
+    inp.setSelectionRange(base.length, base.length)
+    armed = true
+    onInput({ target: inp })   // onInput 读的是 e.target，这里直接把框本身当 target 递进去
+    return
+  }
+
+  // 小数输入模式：这个数字直接落**角位**，不是接在整数后头。
+  if (armed && /^[0-9]$/.test(e.key)) {
+    // 空格子先敲个 0（0.35 的写法）：这个 0 落**元位**，小数模式留着 ——
+    // 下一个数才是角位。要是把这个 0 也塞进角位，就成了 0.03，不是 0.35。
+    if (e.key === '0' && inp.value === '') return
+    e.preventDefault()
+    armed = false
+    const v = inp.value
+    const base = v.includes('.') ? v : v === '' ? '0.' : v === '-' ? '-0.' : v + '.'
+    const next = base + e.key
+    inp.value = next
+    inp.setSelectionRange(next.length, next.length)
+    onInput({ target: inp })
+    return
+  }
+  armed = false   // 别的键：这一下不是小数模式
 
   // 光标走到这一头的边界上，方向键就**出格**：← 出到左边那一格，→ 出到右边那一格。
   //
@@ -314,7 +376,12 @@ function onKeydown(e) {
   const s = inp.selectionStart ?? 0
   if (s !== (inp.selectionEnd ?? s)) return          // 有选区：按默认的来
   const atDot = e.key === 'Backspace' ? s === dot + 1 : s === dot
-  if (!atDot) return
+  // 删除键按在**角位那一头**（贴着元位）：先把角位那一位删掉，**还留在小数模式里**；
+  // 只剩一位（或者一位都不剩）时，再按一下才退出小数模式 —— 连小数点一起抹掉。
+  // （用户 2026-11-02：「删除十分位数据后，要再点击一次删除键才能退出小数输入模式」）
+  const delInJiao = e.key === 'Delete' && s === dot + 1
+  if (!atDot && !delInJiao) return
+  if (delInJiao && v.length - dot - 1 >= 2) return    // 角分还有两位：按默认的删一位
   e.preventDefault()
   inp.value = v.slice(0, dot)
   inp.setSelectionRange(dot, dot)
@@ -323,6 +390,7 @@ function onKeydown(e) {
 
 function onBlur() {
   byMouse = false        // 走了就把「刚才是鼠标点进来的」作废，别留给下一次键盘聚焦
+  armed = false          // 这一格的事到这儿为止，别把「小数模式」留给下一格
   focused.value = false
   caret.value = -1
   sel.value = null

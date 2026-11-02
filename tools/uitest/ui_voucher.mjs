@@ -299,6 +299,44 @@ await page.keyboard.type('.5'); await sleep(350)
 await check('接着敲小数点，角位接上、没打上的那位补 0',
   (await rows().first().locator('.td-amt.d .amt-cell').allTextContents()).join('|'),
   ' | | | | |2|3|3|2|5|0')
+// ---- 小数输入模式（用户 2026-11-02）----
+// ① 点角分那一段 → 直接进小数填写。角分那两位是**显示时补出来的 00**，
+//    点它进不去小数位：光标只能停在整数末尾，敲的数就长在整数后头
+//    （2332 敲 5 变成 23325 —— 差十倍，「我输入的数字翻了10倍」就是它）。
+// ② 敲「.」→ 立即进小数模式（空格子敲「.」以前连点都留不住）。
+// ③ 小数位是「两位一格的窗口」：末尾接着敲，新敲的数从后往前顶（0.3567 → 0.67）。
+// ④ 小数模式里按删除键：先删角位那一位，**还留在小数模式里**；再按一次才退出。
+{
+  const amtCell = rows().first().locator('.td-amt.d .amt-input')
+  await retype('2332')
+  await clickAt(0.86)                       // 点角位那一格
+  await page.keyboard.type('5'); await sleep(350)
+  await check('点角位 → 接着敲的数落角位（不是接在整数后头）', await val(), '2332.5')
+  await check('点角位 → 角位接上、没打上的那位补 0',
+    (await rows().first().locator('.td-amt.d .amt-cell').allTextContents()).join('|'),
+    ' | | | | |2|3|3|2|5|0')
+
+  await fillAmt(amtCell, ''); await sleep(300)
+  await page.keyboard.type('.'); await sleep(350)
+  await check('空格子敲「.」→ 立即进小数模式（不是把点吞掉）', await val(), '0')
+  await page.keyboard.type('35'); await sleep(350)
+  await check('敲「.」再敲 35 = 0.35', await val(), '0.35')
+
+  await fillAmt(amtCell, ''); await sleep(300)
+  await clickAt(0.97)                       // 点分位那一格（空格子）
+  await page.keyboard.type('0.3567'); await sleep(400)
+  await check('小数位从后往前顶：0.3567 → 0.67', await val(), '0.67')
+  await check('让位不是「丢了东西」，不弹提示',
+    await page.locator('.el-message:has-text("小数只到分")').count(), 0)
+
+  await retype('0.35')
+  await amtCell.evaluate(e => { e.focus(); e.setSelectionRange(2, 2) }); await sleep(250)
+  await page.keyboard.press('Delete'); await sleep(350)
+  await check('小数模式里按删除：先删掉角位那一位，还在小数模式里', await val(), '0.5')
+  await page.keyboard.press('Delete'); await sleep(350)
+  await check('再按一次删除才退出小数模式（小数点一起抹掉）', await val(), '0')
+}
+
 // 拨回 1234.56：下面自动保存那几项拿的是这一行的借方，
 // 留个 2332.50 在这儿，后面的 1234.56 就永远配不平了
 await retype('1234.56')

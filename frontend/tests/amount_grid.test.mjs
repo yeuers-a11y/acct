@@ -113,6 +113,21 @@ t('小数超过分位：截断 + 说明', () => {
   assert.equal(value, '1234.56')
   assert.equal(notices[0].code, 'DEC_CLIPPED')
 })
+t('末尾接着敲：小数位从后往前顶（0.3567 → 0.67，不是 0.35）', () => {
+  // 用户 2026-11-02：「我希望我输入后能不断以从后往前覆盖，期望的效果：0.67」
+  const { value, notices } = sanitizeAmountDetailed('0.3567', { tail: true })
+  assert.equal(value, '0.67')
+  assert.deepEqual(notices, [], '让位不是「丢了东西」，不提示')
+})
+t('末尾接着敲：顶的只是小数，整数一位都不动', () => {
+  assert.equal(sanitizeAmountDetailed('1234.567', { tail: true }).value, '1234.67')
+  assert.equal(sanitizeAmountDetailed('1234567890123.45', { tail: true }).value, '1234567890123.45')
+})
+t('中间插进去的照旧按插入算（顶掉的是原来那一位，要说明白）', () => {
+  const { value, notices } = sanitizeAmountDetailed('0.375')
+  assert.equal(value, '0.37')
+  assert.equal(notices[0].code, 'DEC_CLIPPED')
+})
 t('没截断时不啰嗦（提示只对真丢了东西的时候说话）', () => {
   assert.deepEqual(sanitizeAmountDetailed('1234.56').notices, [])
   assert.deepEqual(sanitizeAmountDetailed('１２３').notices, [], '全角归一化没丢东西，不该报警')

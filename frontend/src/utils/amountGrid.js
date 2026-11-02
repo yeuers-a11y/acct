@@ -93,8 +93,8 @@ function splitAmount(v) {
  * 只敲了一个负号（还没敲数字）也认：`-` 原样带回去，
  * 否则负号在受控输入里会被当场抹掉，人接着敲的 1 就成了正数。
  */
-export function sanitizeAmount(v) {
-  return sanitizeAmountDetailed(v).value
+export function sanitizeAmount(v, opts = {}) {
+  return sanitizeAmountDetailed(v, opts).value
 }
 
 /**
@@ -124,12 +124,17 @@ export function sanitizeAmount(v) {
  * 值没变、只是显示成了能落格的半角，没必要惊动人。被丢掉的位数才会。
  *
  * @param {string|number|null|undefined} v
+ * @param {{tail?: boolean}} [opts]
+ *   `tail` —— 光标在末尾接着敲时开：小数位是**两位一格的窗口**，新敲的数
+ *   从后往前顶，敲满两位再敲就把最前面那一位顶掉（0.3567 → 0.67）。
+ *   不开（默认）就是老规矩：多出来的位从**后头**丢（0.3567 → 0.35）。
  * @returns {{value: string, notices: Array<{code: string, text: string}>}}
  */
-export function sanitizeAmountDetailed(v) {
+export function sanitizeAmountDetailed(v, opts = {}) {
   const { neg, int, dec } = splitAmount(v)
   const notices = []
   const sign = neg ? '-' : ''
+  const tail = !!opts.tail
 
   // ① 数据模型上限：拒绝，不进值。
   if (int.length > MAX_MONEY_INT_DIGITS) {
@@ -149,13 +154,21 @@ export function sanitizeAmountDetailed(v) {
   }
 
   // ③ 小数只到分。
+  //    末尾接着敲（tail）：小数位是「两位一格」的窗口，新敲的数从后往前顶，
+  //    顶掉最前面那一位 —— 敲 0.3567 得 0.67，不是 0.35。
+  //    中间插进去的（默认）：多出来的位照旧从后头丢，插进去的那一位留住。
   let d = dec
   if (d.length > MAX_DEC_DIGITS) {
-    notices.push({
-      code: 'DEC_CLIPPED',
-      text: `小数只到分，第 ${MAX_DEC_DIGITS + 1} 位起的「${d.slice(MAX_DEC_DIGITS)}」已丢弃`
-    })
-    d = d.slice(0, MAX_DEC_DIGITS)
+    // 「末尾接着敲」的多出来的位是**让位**给后面敲的（老规矩那样顶掉前面的），
+    // 这就是这一格小数位的用法，不是什么「丢了东西」—— 不提示（用户 2026-11-02）。
+    // 中间插进去的照旧要说明白：插进去的那一位留住了，被顶掉的是**原来**那一位。
+    if (!tail) {
+      notices.push({
+        code: 'DEC_CLIPPED',
+        text: `小数只到分，第 ${MAX_DEC_DIGITS + 1} 位起的「${d.slice(MAX_DEC_DIGITS)}」已丢弃`
+      })
+    }
+    d = tail ? d.slice(-MAX_DEC_DIGITS) : d.slice(0, MAX_DEC_DIGITS)
   }
 
   if (!int) {
