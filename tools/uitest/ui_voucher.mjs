@@ -83,7 +83,10 @@ await page.click('button:has-text("登录")')
 await page.waitForSelector('.sidebar .sb-list li', { timeout: 15000 })
 await sleep(1800)
 await page.locator('.topbar .el-select').first().click(); await sleep(800)
-await page.locator('.el-select-dropdown__item:visible', { hasText: '启明物业' }).first().click()
+// 账套下拉：优先「启明物业」（本地开发库里的那本），这台机器上没有就取第一项
+const bookItems = page.locator('.el-select-dropdown__item:visible')
+const wantedBook = bookItems.filter({ hasText: '启明物业' })
+await (await wantedBook.count() ? wantedBook.first() : bookItems.first()).click()
 await sleep(1800)
 
 // ---- 新凭证 ----
@@ -92,6 +95,30 @@ await check('新凭证至少 4 行', await rows().count(), 4)
 await check('行高不小于 60px', (await page.locator('.td-idx').first().boundingBox()).height >= 60, true)
 await check('没有凭证级备注框', await page.locator('input[placeholder="备注"]').count(), 0)
 await check('工具栏没有保存按钮了', await page.locator('.toolbar button:has-text("保存")').count(), 0)
+
+// ---- 填制凭证页换期间 → 直接跳到那个期间的凭证列表 ----
+// （用户 2026-11-02 在生产页提的：换期间时人是要去看那个期间的凭证，
+//   不是想把这张挪到别的期间去，停在填制页上只会对着「算哪一期」绕）
+{
+  const monthBox = page.locator('.topbar .el-select').nth(2)
+  const curMonth = (await monthBox.textContent()).trim()
+  await monthBox.click(); await sleep(800)
+  const opts = (await page.locator('.el-select-dropdown__item:visible').allTextContents())
+    .map(t => t.trim()).filter(Boolean)
+  const target = opts.find(t => t !== curMonth && !t.includes('已结账')) || opts.find(t => t !== curMonth)
+  if (target) {
+    await page.locator('.el-select-dropdown__item:visible', { hasText: target }).first().click()
+    await sleep(2200)
+    await check('填制凭证页换期间 → 跳到那个期间的凭证列表',
+      /#\/vouchers(\?|$)/.test(page.url()), true)
+    await check('跳过去以后顶栏停在新期间',
+      (await monthBox.textContent()).trim(), target)
+  } else {
+    console.log(`   （期间下拉里除了当前 ${curMonth} 没有第二个可选项，跳转这条跳过）`)
+  }
+  // 回到填制凭证页，后面的用例还要一张空白新凭证
+  await page.goto(`${BASE}/#/vouchers/new`); await sleep(1800)
+}
 
 // ---- 一行之内：先填科目还是先填金额都认 ----
 await check('没选科目也能填金额', await page.locator('.td-amt.d .amt-input').first().isDisabled(), false)
@@ -240,7 +267,9 @@ await clickAt(0.98)
 await page.keyboard.press('ArrowLeft'); await page.keyboard.press('ArrowLeft'); await sleep(250)
 await check('挪到元/角之间（紧贴小数点后头）', await caretAt(), at(9))
 await page.keyboard.press('Backspace'); await sleep(350)
-await check('退格删的是角分，小数点不能单独没', await val(), '200')
+await check('退格删的是十分位那一位，小数点不能单独没', await val(), '200.0')
+await page.keyboard.press('Backspace'); await sleep(350)
+await check('再按一次：角分连小数点一起抹掉（退出小数模式），但绝不出现 20000', await val(), '200')
 await page.keyboard.press('Delete'); await sleep(350)
 await check('再按删除也还是 200', await val(), '200')
 await retype('1234.56')
@@ -329,12 +358,24 @@ await check('接着敲小数点，角位接上、没打上的那位补 0',
   await check('让位不是「丢了东西」，不弹提示',
     await page.locator('.el-message:has-text("小数只到分")').count(), 0)
 
+  // ④ 删除键：**退格（⌫，macOS 上人嘴里的「删除键」）与前删是同一件事**。
+  //    删掉十分位那一位后**还在小数模式里**，再按一次才退出小数模式。
+  //    （之前这条只做在前删键上：退格走的是老规矩「连小数位一起抹掉」，
+  //      一下就退出了 —— 用户 2026-11-02 在生产页报的「随随便便就退出」就是这个。）
+  for (const key of ['Backspace', 'Delete']) {
+    await retype('0.35')
+    await amtCell.evaluate(e => { e.focus(); e.setSelectionRange(2, 2) }); await sleep(250)
+    await page.keyboard.press(key); await sleep(350)
+    await check(`${key}：先删掉十分位那一位，小数点留着，还在小数模式里`, await val(), '0.5')
+    await page.keyboard.press(key); await sleep(350)
+    await check(`${key}：再按一次才退出小数模式（角分连小数点一起抹掉）`, await val(), '0')
+  }
+  // 删掉十分位之后**还在小数模式里**：接着敲的数仍然落在角位
   await retype('0.35')
   await amtCell.evaluate(e => { e.focus(); e.setSelectionRange(2, 2) }); await sleep(250)
-  await page.keyboard.press('Delete'); await sleep(350)
-  await check('小数模式里按删除：先删掉角位那一位，还在小数模式里', await val(), '0.5')
-  await page.keyboard.press('Delete'); await sleep(350)
-  await check('再按一次删除才退出小数模式（小数点一起抹掉）', await val(), '0')
+  await page.keyboard.press('Backspace'); await sleep(300)
+  await page.keyboard.type('3'); await sleep(350)
+  await check('删掉十分位后还在小数模式里：接着敲的数落在角位', await val(), '0.35')
 }
 
 // 拨回 1234.56：下面自动保存那几项拿的是这一行的借方，
@@ -913,7 +954,7 @@ await page.screenshot({ path: OUT + 'ui-voucher-new.png' })
 const old = await page.evaluate(async () => {
   const h = { Authorization: 'Bearer ' + localStorage.getItem('cwq_token') }
   const books = await (await fetch('/api/books', { headers: h })).json()
-  const book = books.find(b => b.name === '启明物业')
+  const book = books.find(b => b.name === '启明物业') || books[0]
   const list = await (await fetch(`/api/books/${book.id}/vouchers`, { headers: h })).json()
   const rows = Array.isArray(list) ? list : (list.items || list.data || [])
   const v = rows.find(x => x.status !== 'POSTED') || rows[0]

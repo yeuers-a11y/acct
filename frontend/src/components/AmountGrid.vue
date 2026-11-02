@@ -342,9 +342,15 @@ function onKeydown(e) {
     // 空格子先敲个 0（0.35 的写法）：这个 0 落**元位**，小数模式留着 ——
     // 下一个数才是角位。要是把这个 0 也塞进角位，就成了 0.03，不是 0.35。
     if (e.key === '0' && inp.value === '') return
-    e.preventDefault()
     armed = false
     const v = inp.value
+    const dot = v.indexOf('.')
+    // 值里已经有小数、且光标就落在小数那一段 → **浏览器默认的插入**正落对了地方
+    // （插在光标上 = 落在角位/分位），不用自己造点、也不用接在最后头 ——
+    // 接在最后头会把这一个数顶到分位上去（角位空着，分位反倒是新的）。
+    // 注意这一条**不能 preventDefault**：得让浏览器自己插。
+    if (dot !== -1 && (inp.selectionStart ?? 0) > dot) return
+    e.preventDefault()
     const base = v.includes('.') ? v : v === '' ? '0.' : v === '-' ? '-0.' : v + '.'
     const next = base + e.key
     inp.value = next
@@ -375,13 +381,30 @@ function onKeydown(e) {
   if (dot === -1) return
   const s = inp.selectionStart ?? 0
   if (s !== (inp.selectionEnd ?? s)) return          // 有选区：按默认的来
-  const atDot = e.key === 'Backspace' ? s === dot + 1 : s === dot
-  // 删除键按在**角位那一头**（贴着元位）：先把角位那一位删掉，**还留在小数模式里**；
-  // 只剩一位（或者一位都不剩）时，再按一下才退出小数模式 —— 连小数点一起抹掉。
-  // （用户 2026-11-02：「删除十分位数据后，要再点击一次删除键才能退出小数输入模式」）
-  const delInJiao = e.key === 'Delete' && s === dot + 1
-  if (!atDot && !delInJiao) return
-  if (delInJiao && v.length - dot - 1 >= 2) return    // 角分还有两位：按默认的删一位
+  // 光标压在**角位那一头**（紧贴小数点后头）：删的就是**十分位**那一位。
+  // 退格（macOS 的 ⌫ —— 人嘴里的「删除键」）与前删在这一头是**同一件事**。
+  //
+  // 角分还有两位 → **只删十分位那一位**：小数点留着，**还留在小数模式里**；
+  // 只剩一位（或者一位都不剩）→ 才连小数位一起抹掉，退出小数模式。
+  // 「删掉十分位」与「退出小数模式」**不许是同一下**（用户 2026-11-02：
+  // 「删除十分位数据后，要再点击一次删除键才能退出小数输入模式」——
+  // 之前这条只做在前删键上，退格走的是老规矩，一下就把整个小数位抹了）。
+  const inJiao = s === dot + 1
+  // 光标压在**小数点前头**：前删会把小数点吃掉（「200.00」→「20000」，
+  // 金额凭空大了一百倍）。这一处照旧：连小数位一起抹掉。
+  const beforeDot = e.key === 'Delete' && s === dot
+  if (!inJiao && !beforeDot) return
+  if (inJiao && v.length - dot - 1 >= 2) {
+    // 只删十分位那一位。
+    // **不能走默认行为**：退格删的是**光标前头**那一位 —— 那是小数点，
+    // 「200.00」会变成「20000」（金额凭空大一百倍）。
+    e.preventDefault()
+    inp.value = v.slice(0, dot + 1) + v.slice(dot + 2)
+    inp.setSelectionRange(dot + 1, dot + 1)
+    armed = true          // 小数模式还在：接着敲的数仍落在角位
+    onInput({ target: inp })   // onInput 读的是 e.target，这里直接把框本身当 target 递进去
+    return
+  }
   e.preventDefault()
   inp.value = v.slice(0, dot)
   inp.setSelectionRange(dot, dot)

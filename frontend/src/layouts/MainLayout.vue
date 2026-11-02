@@ -384,11 +384,32 @@ async function onBookChange(id) {
   await store.setBook(id)
 }
 function onYearChange(y) {
+  const before = store.periodId
   store.setYear(y)
+  afterPeriodChange(before)
 }
 function onMonthChange(m) {
   const target = store.periods.find((p) => p.year === selYear.value && p.month === m)
-  if (target) store.setPeriod(target.id)
+  if (!target) return
+  const before = store.periodId
+  store.setPeriod(target.id)
+  afterPeriodChange(before)
+}
+
+/**
+ * 填制凭证页换期间 → **直接跳到那个期间的凭证列表**。
+ *
+ * 人换期间，多半是要去看/去挑那个期间的凭证，不是想把这张挪到别的期间去；
+ * 停在填制页上，人只会对着「这张凭证算哪一期」绕（用户 2026-11-02 在生产页提的）。
+ *
+ * 别的页（账簿、报表、科目表…）换期间照旧留在原页 —— 那些页本来就是**按期间看数**的，
+ * 换期间就该看着跟着变。只有填制凭证这一页是「录一张」的页：换期间在那儿没有意义，
+ * 该去的地方是那个期间的凭证列表。
+ */
+function afterPeriodChange(before) {
+  if (store.periodId === before) return
+  if (route.name !== 'voucher-new' && route.name !== 'voucher-edit') return
+  router.push({ name: 'vouchers' })
 }
 function onCommand(cmd) {
   if (cmd === 'logout') {
