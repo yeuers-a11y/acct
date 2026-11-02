@@ -14,7 +14,7 @@ from sqlalchemy.orm import Session, selectinload
 
 from app.accounting import vouchers as voucher_service
 from app.accounting.audit_helper import log
-from app.accounting.util import constraint_name, money, period_label
+from app.accounting.util import constraint_name, find_period, money, period_label
 from app.core.config import settings
 from app.core.system_settings import ocr_config
 from app.invoice import duplicates, storage
@@ -131,6 +131,70 @@ def _year_of(db: Session, book_id: int, when: date | None) -> int:
             return period.year
     book = db.get(Book, book_id)
     return current_accounting_year(db, book) if book is not None else 0
+
+
+def _resolve_book_date(db: Session, book_id: int, issue_date: date | None,
+                       override: dict[str, Any]) -> tuple[date | None, str, list[str], Any]:
+    """这张发票**实际入账**的日期、界面上的模式、要报的问题、那天的期间。
+
+    默认是**开票日期** —— 跟过去完全一样（制证时凭证日期就是开票日期）。
+    人工在预览里改过就按改的来：跨月收付款时，账要记在钱动的那天。
+
+    期间不存在或已结账的，在这里报出来。等到「确认生成」才炸的话，
+    ``create_voucher`` 抛的是「会计期间不存在」/「已结账」，而那是**整批
+    回滚** —— 几十张本来没问题的凭证陪着这一张白干。
+
+    返回的 ``period`` 是那天的会计期间（没有就是 ``None``）：调用方要拿它
+    的年度去搬科目 —— 科目表每个年度各有一份，跨年时得搬到入账那一年。
+    """
+    mode = _text(override.get("book_date_mode"))
+    raw = _text(override.get("book_date"))
+    if raw:
+        when = _date(raw)
+        if when is None:
+            return issue_date, mode or "CUSTOM", ["入账时间不是有效日期"], None
+    else:
+        # 没指定就是开票时间。模式可以是「自定义但还没挑日子」——
+        # 那种情况界面要把日期选择器摆出来，日期本身先空着。
+        when = issue_date
+    if when is None:
+        return None, mode or "ISSUE", [], None
+    try:
+        period = find_period(db, book_id, when)
+    except ValueError:
+        period = None
+    problems: list[str] = []
+    if period is None:
+        problems.append(f"入账时间 {when} 不在本账套的会计期间范围内")
+    elif period.locked:
+        problems.append(f"{period.code} 已结账，不能入账")
+    return when, mode or ("CUSTOM" if raw else "ISSUE"), problems, period
+
+
+def _safe_year_of(db: Session, book_id: int, when: date | None) -> int:
+    """某个日期落进哪个会计年度 —— 那天不在任何期间里就退回当前年度。
+
+    与 :func:`_year_of` 的区别只在一处：找不到期间时**不抛**。
+    发票的入账日期落在没开立的月份（或已结账）时，那一张已经标了红，
+    不该再让整批预览炸掉 —— 那是几十张本来没问题的票陪着白干。
+    """
+    from app.accounting.periods import current_accounting_year
+    from app.models import Book
+
+    try:
+        return _year_of(db, book_id, when)
+    except ValueError:
+        book = db.get(Book, book_id)
+        return current_accounting_year(db, book) if book is not None else 0
+
+
+def _book_date(record: InvoiceRecord) -> date | None:
+    """这张发票**实际入账**的日期（预览算出来的那一个）。
+
+    预览过的发票都有；没有就退回开票日期 —— 跟过去完全一样。
+    """
+    resolution = (record.payload or {}).get("resolution") or {}
+    return _date(resolution.get("book_date")) or record.issue_date
 
 
 def _remap_to_year(db: Session, book_id: int, year: int,
@@ -739,6 +803,10 @@ def _build_preview(
             problems.append("无法根据账套税号判断进项/销项，请在预览中选择")
         if record.parse_warning:
             problems.append(record.parse_warning)
+        # **入账时间**：默认开票时间（跟过去完全一样），人工改过就按改的来。
+        book_date, book_mode, book_problems, book_period = _resolve_book_date(
+            db, batch.book_id, issue_date, override)
+        problems.extend(book_problems)
 
         party = counterparty(meta, invoice_type)
         # 兜底科目分进项/销项：进项兜底记成本费用、销项兜底记收入，
@@ -938,7 +1006,12 @@ def _build_preview(
         # 这一步放在这里而不是等生成凭证时：预览页要显示的就是最终会
         # 记到哪个科目上，两边不一致的话用户核对的是一张不存在的凭证。
         if entries:
-            target_year = _year_of(db, batch.book_id, issue_date)
+            # 目标年度按**入账日期**算：跨年时，科目要搬到入账那一年去。
+            #
+            # 入账时间不在任何期间里（用户把日期选到了没开立的月份）时，
+            # 退回开票日期那一年 —— 这一张已经标了红，不该再让整批预览炸掉。
+            target_year = (book_period.year if book_period is not None
+                           else _safe_year_of(db, batch.book_id, issue_date))
             mapping, missing = _remap_to_year(
                 db, batch.book_id, target_year, [int(e["subject_id"]) for e in entries])
             if missing:
@@ -983,6 +1056,10 @@ def _build_preview(
             **(record.payload or {}),
             "resolution": {
                 "invoice_type": invoice_type,
+                # **实际入账的日期**（默认开票时间）与界面上的模式。
+                # 凭证日期就是它 —— 「确认生成」那一步照着它记账。
+                "book_date": book_date.isoformat() if book_date else "",
+                "book_date_mode": book_mode,
                 # 结算科目**从哪来**：MANUAL 人工指定 / STATEMENT 对账单识别 /
                 # CONFIG 自动制证配置。界面上要给用户看这三个标签。
                 "settlement_source": settlement_source,
@@ -1196,8 +1273,10 @@ def duplicate_warnings(db: Session, batch: InvoiceBatch,
     wanted = [record for record in records if not record.voucher_id]
     if not wanted:
         return {}
+    # 期间按**入账日期**算：凭证记在哪个月，就该在那个月的账上找同一笔。
+    # 入账时间默认就是开票日期，所以默认口径与过去完全一样。
     ords = duplicates.period_ords(db, batch.book_id,
-                                  [record.issue_date for record in wanted])
+                                  [_book_date(record) for record in wanted])
     probes: list[tuple[InvoiceRecord, duplicates.Probe]] = []
     for record in wanted:
         resolution = (record.payload or {}).get("resolution") or {}
@@ -1210,9 +1289,10 @@ def duplicate_warnings(db: Session, batch: InvoiceBatch,
         subject_id = _settlement_subject_id(resolution, direction, total)
         if subject_id is None:
             continue
-        if not record.issue_date:
+        when = _book_date(record)
+        if when is None:
             continue
-        period_ord = ords.get((record.issue_date.year, record.issue_date.month))
+        period_ord = ords.get((when.year, when.month))
         if period_ord is None:
             # 那天不在本账套的会计期间里 —— 这张票本来就入不了账，
             # 不该由这里报「可能重复」。
@@ -1233,7 +1313,7 @@ def duplicate_warnings(db: Session, batch: InvoiceBatch,
         if not matched:
             continue
         warnings[record.id] = {
-            "period": period_label(record.issue_date.year, record.issue_date.month),
+            "period": period_label(when.year, when.month),
             "amount": _decimal_string(probe.amount),
             "direction": probe.direction,
             "matches": matched,
@@ -1649,16 +1729,44 @@ def set_record_ignored(
     # 的发票类型和科目要跟着生效。别的记录的覆盖项不参与。
     row_override = {**((overrides or {}).get(str(record.id)) or {})}
     row_override["ignored"] = bool(ignored)
+    _repreview_record(db, batch, record, {str(record.id): row_override})
+    db.commit()
+    return _preview_payload(db, batch)
+
+
+def _repreview_record(db: Session, batch: InvoiceBatch, record: InvoiceRecord,
+                      overrides: dict[str, dict]) -> None:
+    """重算**这一张**并把结果刷进库（还没提交事务）。
+
+    只重算这一张：别的记录上还没点「重新计算预览」的改动不跟着落库 ——
+    点一下「忽略这张」，不该顺手把用户还没确认的科目改动一起存了。
+    """
     config = get_config(db, batch.book_id)
-    rules = db.scalars(select(InvoiceRule).where(InvoiceRule.book_id == batch.book_id, InvoiceRule.active.is_(True))).all()
-    _build_preview(db, batch, rules, config, {str(record.id): row_override},
-                   only_ids={str(record.id)})
+    rules = db.scalars(select(InvoiceRule).where(
+        InvoiceRule.book_id == batch.book_id, InvoiceRule.active.is_(True))).all()
+    _build_preview(db, batch, rules, config, overrides, only_ids={str(record.id)})
     # 先把状态刷进库，再按现算的分布回写批次表上那两列快照 —— 那两列是
     # 预览那一刻的快照，只重算一张时不能拿那一张的张数去覆盖整批。
     db.flush()
     counts = status_counts(db, [batch.id]).get(batch.id, {})
     batch.ready_count = counts.get("READY", 0)
     batch.error_count = counts.get("REJECTED", 0)
+
+
+def preview_record(db: Session, batch: InvoiceBatch, record: InvoiceRecord,
+                   overrides: dict[str, dict] | None = None) -> dict[str, Any]:
+    """重算**这一张**发票并立刻落库（改「入账时间」走这条路）。
+
+    为什么要有这条路：改入账时间是用户**已经做好的决定** —— 改完就该按
+    新日期生成凭证，不能还等用户再点一次「重新计算预览」。跟「忽略这张」
+    同一条道理：立刻落库、只重算这一张。
+    """
+    if record.status == "COMMITTED" and record.voucher_id is not None:
+        raise ValueError("已生成凭证的发票不能改入账时间")
+    if batch.status not in ("PENDING", "REJECTED", "COMMITTED"):
+        raise ValueError(f"该批次已是「{batch.status}」状态，不能改入账时间")
+    row_override = dict((overrides or {}).get(str(record.id)) or {})
+    _repreview_record(db, batch, record, {str(record.id): row_override})
     db.commit()
     return _preview_payload(db, batch)
 
@@ -1871,6 +1979,11 @@ def commit_batch(db: Session, batch: InvoiceBatch, user: SysUser) -> dict[str, A
             record.voucher_id = None
             resolution = (record.payload or {}).get("resolution") or {}
             entries = resolution.get("entries") or []
+            # **凭证日期 = 入账时间**（默认就是开票日期，与过去一致）。
+            book_date = _book_date(record)
+            if book_date is None:
+                raise ValueError(
+                    f"发票 {record.invoice_no or '未识别'} 缺少入账日期")
             # **0 金额的分录不让存**（数据库的 ck_entry_amount_nonzero 也会拦）。
             #
             # 净额抵成 0 的明细行（整额折扣）在预览时就已经不生成分录了，
@@ -1888,7 +2001,7 @@ def commit_batch(db: Session, batch: InvoiceBatch, user: SysUser) -> dict[str, A
             # 开票日期所在的那一年。预览时已经搬过一次，这里是权威的一遍 ——
             # 预览到确认之间可能隔着一次年度结转，那之后科目表就不是同一张了。
             if entries:
-                target_year = _year_of(db, batch.book_id, record.issue_date)
+                target_year = _year_of(db, batch.book_id, book_date)
                 mapping, missing = _remap_to_year(
                     db, batch.book_id, target_year, [int(e["subject_id"]) for e in entries])
                 if missing:
@@ -1917,7 +2030,7 @@ def commit_batch(db: Session, batch: InvoiceBatch, user: SysUser) -> dict[str, A
                 db,
                 book_id=batch.book_id,
                 user=user,
-                voucher_date=record.issue_date,
+                voucher_date=book_date,
                 entries=entries,
                 remark=f"发票 {record.invoice_no}",
                 attachments=1,

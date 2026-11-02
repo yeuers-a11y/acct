@@ -102,10 +102,13 @@ t('落到兜底科目的行有标记', () => {
 
 console.log('== 入账科目那一格：下拉与标记同一行 ==')
 
-t('下拉不占满整格，留出「兜底」标记的位置', () => {
-  // 占满了整个格子，「兜底」就被挤到第二行 —— 一个格子里两行字看着是散的。
-  assert.match(VIEW, /style="width: 160px"/)
-  assert.doesNotMatch(VIEW, /style="width: 100%"[^\n]*setLineSubject/)
+t('下拉填满整格，「兜底」标记还在同一行', () => {
+  // 用户 2026-11-02 批注：「右边空着干啥」—— 下拉要占满这一格；
+  // 「兜底」标记用 flex 跟在右边，不换行。
+  assert.match(VIEW, /class="subject-cell"/)
+  assert.match(VIEW, /\.subject-cell \{ display: flex;/)
+  assert.match(VIEW, /\.subject-cell \.el-select \{ flex: 1 1 0; min-width: 0; \}/)
+  assert.doesNotMatch(VIEW, /style="width: 160px"/)
 })
 
 console.log('== 金额：显示实际入账的那个数 ==')

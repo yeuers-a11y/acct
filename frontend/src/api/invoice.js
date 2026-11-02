@@ -35,6 +35,18 @@ export const previewBatch = (bookId, id, overrides = {}) =>
 export const reparseRecord = (bookId, batchId, recordId, overrides = {}) =>
   http.post(`/books/${bookId}/invoices/batches/${batchId}/records/${recordId}/reparse`, { overrides }, { timeout: 660000 }).then(r => r.data)
 /**
+ * 重算**这一张**发票并立刻落库。
+ *
+ * 改「入账时间」走这条路：那是用户**已经做好的决定** —— 改完就该按新
+ * 日期生成凭证，不该还要再点一次「重新计算预览」才知道改没改成。
+ *
+ * 服务端只重算这一张：别的记录上还没点「重新计算预览」的改动不跟着落库。
+ */
+export const previewRecord = (bookId, batchId, recordId, overrides = {}) =>
+  http.post(`/books/${bookId}/invoices/batches/${batchId}/records/${recordId}/preview`,
+    { overrides }).then(r => r.data)
+
+/**
  * 点名忽略（或取消忽略）一张发票，**立刻落库**。
  *
  * 以前「忽略这张」只是前端的一个本地标记：状态那一列不会变，用户还得

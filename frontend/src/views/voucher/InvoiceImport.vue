@@ -381,8 +381,16 @@
                         <el-option v-for="s in subjects" :key="s.id" :label="subjectLabel(s)" :value="s.id" />
                       </el-select>
                     </el-form-item>
+                    <!--
+                      「税额」这一格**只放一句短的**。
+
+                      这一排要一行放得下（右边紧跟着「忽略这张 / 重新解析」，
+                      挤出去按钮就看不全）。原来那句「不单列，并入第一条
+                      明细行」有 13 个字，占掉大半个身位 —— 「不单列」
+                      从「这里没有下拉框」就能看出来，说出来是多余的。
+                    -->
                     <el-form-item v-else label="税额">
-                      <span class="muted">不单列，并入第一条明细行</span>
+                      <span class="muted">并入第一条明细行</span>
                     </el-form-item>
                     <el-form-item label="结算科目">
                       <el-select :model-value="settlementSubjectFor(row)" :disabled="!store.canWrite" filterable :persistent="false" style="width: 142px" @update:model-value="(v) => setSettlementSubject(row, v)">
@@ -401,6 +409,48 @@
                         :type="settlementSourceType(row)"
                         class="settlement-badge"
                       >{{ settlementSourceText(row) }}</el-tag>
+                    </el-form-item>
+                    <!--
+                      「入账时间」：这张票记到哪一天。
+
+                      默认是**开票时间** —— 跟过去完全一样（制证时凭证日期
+                      就是开票日期）。手工改了就按改的来：跨月收付款时，
+                      账要记在钱动的那天，凭证日期跟着走。
+
+                      日期选择器**只在选了「自定义日期」时才出现**：
+                      el-date-picker 的日历面板是常驻渲染的（关着也在
+                      DOM 里），几十张发票全部展开时，一堆日历会一起堆
+                      出来 —— 这个页面卡过一次，教训记在上面的
+                      「persistent=false」注释里。
+                    -->
+                    <el-form-item label="入账时间">
+                      <el-select
+                        v-if="bookDateMode(row) !== 'CUSTOM'"
+                        :model-value="bookDateMode(row)"
+                        :disabled="!store.canWrite || savingDateId === row.id"
+                        :persistent="false" style="width: 92px"
+                        @update:model-value="(v) => setBookDateMode(row, v)"
+                      >
+                        <el-option label="开票时间" value="ISSUE" />
+                        <el-option label="自定义日期" value="CUSTOM" />
+                      </el-select>
+                      <!--
+                        自定义日期时，日期选择器**顶替**那个下拉，不跟它并排。
+
+                        原因：这一排本来就挤（发票类型、税额说明、结算科目、
+                        按钮都在），并排放不下 —— 顶替之后这一项的宽度不变，
+                        右边的按钮不会被挤出屏幕。
+
+                        清空（×）就是回到「开票时间」。
+                      -->
+                      <el-date-picker
+                        v-else
+                        :model-value="bookDateValue(row)"
+                        type="date" value-format="YYYY-MM-DD" clearable
+                        :disabled="!store.canWrite || savingDateId === row.id"
+                        style="width: 120px"
+                        @update:model-value="(v) => setBookDate(row, v)"
+                      />
                     </el-form-item>
                     <!--
                       没有标签：原来那个「这张」是个从两栏布局里剩下的残骸 ——
@@ -479,25 +529,28 @@
                     -->
                     <template #default="{ row: line, $index }">
                       <!--
-                        已入账的发票改不了科目了（服务端跳过重算），
-                        摆个下拉框只会让人以为还能改 —— 直接显示
-                        「编码 名称」，这一格保持只读。
+                        一格里的东西排成一行：下拉**填满整格**（用户
+                        2026-11-02 批注：「右边空着干啥」），「兜底」标记
+                        跟在右边 —— 有标记时下拉让出标记的位置，两样东西
+                        仍然同一行，不会挤成两行字。
                       -->
-                      <span v-if="isCommitted(row)" class="subject-text">{{ lineSubjectText(row, $index) }}</span>
-                      <!--
-                        下拉**不占满**整格：占满了「兜底」标记就被挤到第二行，
-                        一个格子里两行字看着是散的。留出标记的位置，两样东西
-                        同一行。
-                      -->
-                      <el-select v-else :model-value="lineSubjectFor(row, $index)" :disabled="!store.canWrite" filterable clearable :persistent="false" style="width: 160px" @update:model-value="(v) => setLineSubject(row, $index, v)">
-                        <el-option v-for="s in subjects" :key="s.id" :label="subjectLabel(s)" :value="s.id" />
-                      </el-select>
-                      <!--
-                        落到兜底科目的行要标出来：它是「先记着、等人核对」，
-                        不是「已经对了」。不标出来的话，界面上看不出哪几行是
-                        系统替用户猜的。
-                      -->
-                      <el-tag v-if="isFallbackLine(row, $index)" size="small" type="warning" class="fallback-tag">兜底</el-tag>
+                      <div class="subject-cell">
+                        <!--
+                          已入账的发票改不了科目了（服务端跳过重算），
+                          摆个下拉框只会让人以为还能改 —— 直接显示
+                          「编码 名称」，这一格保持只读。
+                        -->
+                        <span v-if="isCommitted(row)" class="subject-text">{{ lineSubjectText(row, $index) }}</span>
+                        <el-select v-else :model-value="lineSubjectFor(row, $index)" :disabled="!store.canWrite" filterable clearable :persistent="false" @update:model-value="(v) => setLineSubject(row, $index, v)">
+                          <el-option v-for="s in subjects" :key="s.id" :label="subjectLabel(s)" :value="s.id" />
+                        </el-select>
+                        <!--
+                          落到兜底科目的行要标出来：它是「先记着、等人核对」，
+                          不是「已经对了」。不标出来的话，界面上看不出哪几行是
+                          系统替用户猜的。
+                        -->
+                        <el-tag v-if="isFallbackLine(row, $index)" size="small" type="warning" class="fallback-tag">兜底</el-tag>
+                      </div>
                     </template>
                   </el-table-column>
                 </el-table>
@@ -601,6 +654,8 @@ const previewing = ref(false)
 const reparsingId = ref(null)
 // 正在点名忽略/取消忽略的那一行。用来挡重复点击，也是按钮上的转圈。
 const ignoringId = ref(null)
+// 正在保存「入账时间」的那一行。用来挡重复点击（一行只让改一次）。
+const savingDateId = ref(null)
 const savingConfig = ref(false)
 const savingRule = ref(false)
 // 兜底科目也在这里：saveConfig 整个 config 提交，少一个字段就等于把那一项清空。
@@ -749,6 +804,53 @@ function settlementSubjectFor(row) {
     if (entry?.subject_id) return entry.subject_id
   }
   return input ? config.input_credit_subject_id : config.output_debit_subject_id
+}
+/**
+ * 「入账时间」：默认开票时间，人工改过就按改的来。
+ *
+ * 覆盖项里存两样：``book_date_mode``（ISSUE / CUSTOM）与 ``book_date``
+ * （自定义时那一天）。ISSUE 时 ``book_date`` 存**空串**而不是删掉 ——
+ * 服务端把落库的覆盖项与新传的合并（落库的垫底），删键是删不掉的。
+ */
+const bookDateMode = (row) => overrides[row.id]?.book_date_mode || row.resolution?.book_date_mode || 'ISSUE'
+const bookDateValue = (row) => overrides[row.id]?.book_date ?? row.resolution?.book_date ?? row.issue_date ?? ''
+
+async function setBookDateMode(row, mode) {
+  const override = ensureOverride(row)
+  override.book_date_mode = mode
+  if (mode === 'ISSUE') override.book_date = ''
+  else if (!override.book_date) override.book_date = bookDateValue(row) || row.issue_date || ''
+  await saveBookDate(row)
+}
+async function setBookDate(row, value) {
+  const override = ensureOverride(row)
+  if (!value) {
+    // 清空了就是回到「开票时间」—— 那个下拉会重新出现。
+    override.book_date_mode = 'ISSUE'
+    override.book_date = ''
+  } else {
+    override.book_date_mode = 'CUSTOM'
+    override.book_date = value
+  }
+  await saveBookDate(row)
+}
+/**
+ * 改完「入账时间」，**立刻落库**。
+ *
+ * 与「忽略这张」同一个道理：改入账时间是用户**已经做好的决定** ——
+ * 改完就该按新日期生成凭证，不能还等用户再点一次「重新计算预览」。
+ * 服务端只重算这一张（别的记录上还没确认的改动不跟着落库）。
+ */
+async function saveBookDate(row) {
+  savingDateId.value = row.id
+  try {
+    const payload = await invoiceApi.previewRecord(store.bookId, batch.value.id, row.id, overridePayload())
+    mergeBatchPayload(payload)
+  } catch (err) {
+    ElMessage.error(err?.response?.data?.detail || '入账时间保存失败')
+  } finally {
+    savingDateId.value = null
+  }
 }
 function setInvoiceType(row, value) { ensureOverride(row).invoice_type = value }
 function setTaxSubject(row, value) { ensureOverride(row).tax_subject_id = value }
@@ -1002,6 +1104,12 @@ onMounted(loadAll)
 .mb { margin-bottom: 12px; }
 .rule-help { margin-bottom: 12px; }
 .invoice-detail { padding: 2px 10px 12px 44px; }
+/* 这一排**只占一行**（用户 2026-11-02 批注：「怎么搞到第二行去了」）。
+
+ * 放不下的时候不能靠换行解决 —— 换行会把右边的「忽略这张 / 重新解析」
+ * 挤到第二行去。宁可把这一排的内容压紧一点（见「税额」那一格的说明、
+ * 「入账时间」用下拉而不是两个控件并排），也要让按钮**一行里看全**。
+ */
 .detail-toolbar { overflow-x: auto; padding: 4px 0 8px; border-bottom: 1px solid #edf0f4; }
 .detail-toolbar :deep(.detail-toolbar-form) { display: flex; flex-wrap: nowrap; align-items: center; width: max-content; min-width: 100%; gap: 4px; }
 .detail-toolbar :deep(.el-form-item) { flex: 0 0 auto; margin: 0; }
@@ -1024,7 +1132,12 @@ onMounted(loadAll)
 .entry-summary { color: #667085; }
 .rounding-note { margin-top: 8px; font-size: 12px; color: #b45309; }
 .zero-note { margin-top: 6px; font-size: 12px; color: #667085; }
-.fallback-tag { margin-left: 6px; }
+/* 「入账科目」这一格：下拉填满整格，「兜底」标记跟在右边（同一行）。 */
+.subject-cell { display: flex; align-items: center; gap: 6px; width: 100%; }
+.subject-cell .el-select { flex: 1 1 0; min-width: 0; }
+.subject-cell .subject-text { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* 「兜底」标记不许被压扁 —— 挤的是下拉，不是它。 */
+.subject-cell .fallback-tag { flex: 0 0 auto; }
 .entry-chip { padding: 4px 7px; border: 1px solid #dfe6ef; background: #f8fafc; color: #344054; }
 :deep(.invoice-row-bad) { background: #fff5f4; }
 @media (max-width: 900px) {

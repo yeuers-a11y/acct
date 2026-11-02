@@ -358,6 +358,35 @@ def preview_invoice_batch(batch_id: int, request: Request, payload: InvoicePrevi
         raise _db_error(request, exc) from exc
 
 
+@router.post("/batches/{batch_id}/records/{record_id}/preview")
+def preview_invoice_record(batch_id: int, record_id: int, request: Request,
+                           payload: InvoicePreviewIn | None = None,
+                           book: Book = Depends(get_my_book), db: Session = Depends(get_db),
+                           _link: UserBook = Depends(require_book_write)):
+    """重算**这一张**发票并立刻落库。
+
+    改「入账时间」走这条路：那是用户**已经做好的决定** —— 改完就该按新
+    日期生成凭证，不该还要再点一次「重新计算预览」才知道改没改成。
+
+    只重算这一张：别的记录上还没点「重新计算预览」的改动不跟着落库。
+    """
+    batch = _batch(book, db, batch_id)
+    record = db.scalar(
+        select(InvoiceRecord).where(InvoiceRecord.id == record_id,
+                                     InvoiceRecord.batch_id == batch.id))
+    if record is None:
+        raise HTTPException(404, "这张发票不在这个批次里")
+    try:
+        return service.preview_record(db, batch, record,
+                                      (payload.overrides if payload else {}))
+    except ValueError as exc:
+        db.rollback()
+        raise HTTPException(400, str(exc)) from exc
+    except SQLAlchemyError as exc:
+        db.rollback()
+        raise _db_error(request, exc) from exc
+
+
 @router.post("/batches/{batch_id}/records/{record_id}/ignore")
 def set_invoice_record_ignored(batch_id: int, record_id: int, request: Request,
                                payload: InvoiceIgnoreIn,
