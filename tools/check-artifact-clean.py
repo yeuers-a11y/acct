@@ -83,7 +83,12 @@ def check_archive(path: Path, problems: dict[str, list[str]]) -> int:
 
 
 def main(argv: list[str]) -> int:
-    out = Path(argv[1]) if len(argv) > 1 else Path("dist-artifacts")
+    # 空参数落回文档里写明的默认目录。
+    #
+    # **不要**让 ``Path("")`` 变成 ``Path(".")``：那样会去查仓库根目录，
+    # 报出来的「❌ . 里没有 .tar.gz」把排查方向指到别处去了
+    # （2026-11-03 踩过 —— CI 那个 step 传的就是空字符串）。
+    out = Path(argv[1]) if len(argv) > 1 and argv[1].strip() else Path("dist-artifacts")
     if not out.is_dir():
         print(f"❌ 产物目录不存在：{out}")
         return 1

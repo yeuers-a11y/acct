@@ -741,6 +741,18 @@ jobs:
     runs-on: ubuntu-latest
     needs: [backend, frontend, plugin-browser]
 
+    # **产物目录是 job 级的。**
+    #
+    # 2026-11-03 踩过：``OUT="dist-artifacts"`` 原先写在「打包产物」那个
+    # step 的 shell 里，而**每个 ``run:`` 都是一个独立的 shell** —— 下一步
+    # 的 ``$OUT`` 是空的。于是「产物洁净性检查」那步查的是**仓库根目录**
+    # 而不是 ``dist-artifacts/``，报「❌ . 里没有 .tar.gz」：
+    # 一道**查错了目录**的闸门，等于从上线那天起就没有真的查过产物。
+    #
+    # 提到 job 级 ``env:``，每个 step 都看得见，也只有一个来源。
+    env:
+      OUT: dist-artifacts
+
     # **services 必须挂在 job 上，不能挂在 step 上。**
     #
     # 它原先写在下面「验证 schema 自洽」那个 step 里面，而 step 的 schema 里
@@ -825,7 +837,6 @@ jobs:
         run: |
           set -euo pipefail
           SHA="${GITHUB_SHA::12}"
-          OUT="dist-artifacts"
           mkdir -p "$OUT"
 
           # 后端：源码 + 运行时锁 + 迁移文件。**不含** tests / .venv /
