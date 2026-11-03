@@ -37,7 +37,7 @@ def build():
         if name == 'delete_card' and '_recon_rows(ctx, card_id, books)' not in block:
             block = block.replace('        books = _books(ctx)\n', '        books = _books(ctx)\n        if _recon_rows(ctx, card_id, books):\n            _fail("这张卡已有核对或归属历史，请保留卡片及原始证据。", 409)\n', 1)
         if name == 'delete_member' and '_recon_rows(ctx, card_id, books)' not in block:
-            block = block.replace('                ctx.data.delete(MEMBER_TABLE,', '                if int(item["card_id"]) != int(card_id):\n                    _fail("这个成员不属于这张卡。", 404)\n                if any(r["kind"] == "GROUP" and r["book_id"] == book["id"] for r in _recon_rows(ctx, card_id, books)):\n                    _fail("这本账仍有有效核对组，请先核实并撤销关联。", 409)\n                ctx.data.delete(MEMBER_TABLE,', 1)
+            block = block.replace('                ctx.data.delete(MEMBER_TABLE,', '                if int(item["card_id"]) != int(card_id):\n                    _fail("这个成员不属于这张卡。", 404)\n                if any(r["kind"] == "GROUP" and (r["book_id"] == book["id"] or book["id"] in [share.get("book_id") for share in (r.get("payload") or {}).get("books") or []]) for r in _recon_rows(ctx, card_id, books)):\n                    _fail("这本账仍有有效核对组，请先核实并撤销关联。", 409)\n                ctx.data.delete(MEMBER_TABLE,', 1)
         if name == 'assign' and '所选交易已有核对关系' not in block:
             block = block.replace('        wanted = {int(item) for item in row_ids}\n', '        wanted = {int(item) for item in row_ids}\n        if any(r["kind"] == "CLAIM" and r.get("bank_row_id") in wanted for r in _recon_rows(ctx, stmt["card_id"], books)):\n            _fail("所选交易已有核对关系，请先在工作台撤销。", 409)\n', 1)
         legacy = legacy[:start] + block + legacy[end:]
@@ -119,7 +119,9 @@ def build():
     script = script.replace('本页已核对', '已核对').replace('确认核对（本页）', '确认核对')
     script = script.replace('本页已关联核对组', '已关联核对组')
     script = script.replace("if(txGroup(tx.id))return", "if(txGroup(tx.id)?.stale)return '<span class=\"scv-tag scv-tag-red\">关联变更待复核</span>';if(txGroup(tx.id))return", 1)
-    script = script.replace("    const targetBook=entries[0].book_id;", "    const targetBook=entries[0].book_id;\n    if(entries.some(e=>!e.reference_ok)||!D.can_write_books.includes(targetBook))return {...base,text:'所选分录缺少唯一标识或没有账套写权限，不能确认。'};")
+    # 「分录必须有唯一标识 / 每本账都要有写权限」这道校验**写在模板里**了
+    # （2.2.0 起支持跨账套核对，判据变成「组内每一本账都可写」，
+    # 不再是「页面上第一个分录那本账可写」）—— 不再在构建时注入。
     script = script.replace("${D.books.map(b=>`<option value=\"${b.id}\"${ownerOf(tx)===b.id?' selected':''}>", "${D.books.filter(b=>D.can_write_books.includes(b.id)).map(b=>`<option value=\"${b.id}\"${ownerOf(tx)===b.id?' selected':''}>")
     script = script.replace('当前期间没有可演示的月度收入分录', '当前期间没有可用的月度收入分录')
     script = script.replace('账面线目前汇总 8 个登记账套的 1001 科目', '账面线汇总当前成员账套的登记科目')
@@ -163,6 +165,24 @@ def build():
     style.write_text(old_style + '\n\n/* === Shared-card continuity bundle === */\n' + css)
     manifest_path = PLUGIN / 'plugin.json'
     manifest = json.loads(manifest_path.read_text())
+    # 2.3.2：**归属跟着核对组分账显示**（2026-11-02，用户定口径）——
+    # 跨账套的组，一段到账同时落在几本账上；只显示「落点那本账」会把另一本账
+    # 记进去的那一份说没看见。现在按组里的分账显示「优尚 10,285.71 + 小酒馆
+    # 4,000.00」，单账套的组（季付那一类）显示那一本；**没进核对组的行不动**。
+    # 页面与导出的「归属账套」列用同一口径。
+    # 2.3.1：泳道「收款待核对」改成**「待核对」，付款也纳入**（2026-11-02，用户批注）——
+    # 原来这条泳道只筛收入方向，「哪些还没对上」在页面上只能看一半：账上还没核的
+    # 支出根本不出现。泳道表示**状态**不是方向，方向另有「收付方向」下拉管。
+    # 2.3.0：工作台两张表各加一个**导出按钮**（2026-11-02，用户批注）——
+    # 按钮就放在「1—8 / 2153 笔」那个笔数统计边上，导的是**当前筛选后的
+    # 全部行**（不是这一页的 8 行）。页面只送 id，服务器按自己的账重算这些行
+    # 再导 —— 金额、余额、核对状态一律以服务器为准。
+    # 2.2.0：**一个核对组可以落多本账**（2026-11-01，用户批注）——
+    # 共享卡被多本账共用时，一段银行到账可能同时对应两本账的凭证
+    # （门店 A 的美团结算里含着门店 B 的刷单收入）。原来「一组只能归一本账」
+    # 把这种配对挡在门外：两侧合计明明相等，却说「不能跨账套拆分」。
+    # 现在只剩等额与同向两条硬约束，组里用 ``books`` 记下各账套分到多少；
+    # 组本身仍落一本账（金额最大那本）—— 表按账套分范围、占用行按账套级联。
     # 2.1.17：在「导出账面明细账」旁补回「导出流水明细」（2026-11-01，用户批注）——
     # 导出整卡连续银行线；期间按银行月份选，重叠来源沿用资金线口径合并。
     # 2.1.16：「导出账面明细账」改成**弹窗里设导出期间**（2026-11-01，用户批注）——
@@ -213,12 +233,12 @@ def build():
     # 两边表头横向对齐。
     # **必须升版本** —— 宿主只接受「更高版本」的升级，同版本重装会被
     # DOWNGRADE_OR_REPLAY_REJECTED 挡掉。
-    manifest['version'] = '2.1.17'
+    manifest['version'] = '2.3.2'
     # **2.1.0 起要用宿主 SDK 1.5.0**（跨账套一次读）。装到旧宿主上会被
     # 宿主在**安装时**按区间挡掉，并说清「请先更新宿主」—— 比装上了却
     # 一路报 TypeError 好。
     manifest['api_version'] = '>=1.5.0 <2.0.0'
-    manifest['description'] = '以银行卡为主线接续原始对账单，保留交叠来源；账面按宿主账簿引擎连接跨期余额与逐笔凭证。支持跨月、多笔同向等额人工核对、原子占用与撤销、归属冲突复核、限高可搜索月份选择，以及按期间导出账面明细账和整卡流水明细。核对记录单独成页；确认核对只算被选中那本账；跨账套一次读，读的次数不再随账套数涨。只对账，不制证。'
+    manifest['description'] = '以银行卡为主线接续原始对账单，保留交叠来源；账面按宿主账簿引擎连接跨期余额与逐笔凭证。支持跨月、跨账套的多笔同向等额人工核对（一组可含多本账的凭证）、原子占用与撤销、归属冲突复核、限高可搜索月份选择，以及按期间导出账面明细账和整卡流水明细。工作台两张表可一键导出当前筛选结果。核对记录单独成页；单账套核对只算那一本账；跨账套一次读，读的次数不再随账套数涨。只对账，不制证。'
     if not any(t['name'] == 'plugin_275b391c351a_recon' for t in manifest['tables']):
         manifest['tables'].append({'name': 'plugin_275b391c351a_recon', 'schema': 'public', 'scope': 'book'})
     manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + '\n')
@@ -238,7 +258,8 @@ function sharedCardWorkspace(host) {
 RECORDS_PANE = r'''
   function groupBankDate(g){const snaps=(g.bank_snapshot||[]).map(t=>t.tx_date).filter(Boolean).sort();if(snaps.length)return snaps[0];return (g.bank||[]).map(id=>txMap.get(id)?.tx_date).filter(Boolean).sort()[0]||'';}
   function groupPeriods(g){const snaps=[...new Set((g.entry_snapshot||[]).map(e=>e.period).filter(Boolean))];if(snaps.length)return snaps.join('、');return [...new Set((g.entries||[]).map(id=>entryMap.get(id)?.period).filter(Boolean))].join('、');}
-  function groupRow(g,canRevoke){const can=Array.isArray(D.can_write_books),locked=can&&!D.can_write_books.includes(g.book_id);return `<div class="scv-group"><span>${esc(bookMap.get(g.book_id)?.name||g.book_id)} · ${(g.bank||[]).length} 笔银行 ↔ ${(g.entries||[]).length} 笔账面 <span class="scv-tag ${g.stale?'scv-tag-red':'scv-tag-green'}">${g.stale?'来源已变化，待复核':'合计 '+cash(g.amount_cents)}</span><span class="scv-subline">${esc((g.created_at||'').slice(0,10))} · 银行 ${esc(groupBankDate(g))} · 账面 ${esc(groupPeriods(g))}</span></span>${canRevoke?button('撤销本组','revoke',`data-group="${g.id}"`,locked):''}</div>`;}
+  function groupBooks(g){const list=(Array.isArray(g.books)?g.books:[]).filter(b=>b&&Number.isSafeInteger(b.book_id)).map(b=>({book_id:b.book_id,name:bookMap.get(b.book_id)?.name||String(b.book_id),amount_cents:Number.isSafeInteger(b.amount_cents)?b.amount_cents:null}));if(list.length)return list;return [{book_id:g.book_id,name:bookMap.get(g.book_id)?.name||String(g.book_id),amount_cents:Number.isSafeInteger(g.amount_cents)?g.amount_cents:null}];}
+  function groupRow(g,canRevoke){const can=Array.isArray(D.can_write_books),locked=can&&!D.can_write_books.includes(g.book_id),books=groupBooks(g);return `<div class="scv-group"><span>${books.map(b=>esc(b.name)).join(' + ')} · ${(g.bank||[]).length} 笔银行 ↔ ${(g.entries||[]).length} 笔账面 <span class="scv-tag ${g.stale?'scv-tag-red':'scv-tag-green'}">${g.stale?'来源已变化，待复核':'合计 '+cash(g.amount_cents)}</span><span class="scv-subline">${books.length>1?'分账 '+books.map(b=>esc(b.name)+' '+cash(b.amount_cents)).join(' · ')+' · ':''}${esc((g.created_at||'').slice(0,10))} · 银行 ${esc(groupBankDate(g))} · 账面 ${esc(groupPeriods(g))}</span></span>${canRevoke?button('撤销本组','revoke',`data-group="${g.id}"`,locked):''}</div>`;}
   function recordsPane() {const active=state.groups||[],revoked=(D.history||[]).filter(g=>!g.active);
     const bank=active.reduce((n,g)=>n+(g.bank||[]).length,0),entries=active.reduce((n,g)=>n+(g.entries||[]).length,0);
     return `<div class="scv-toolbar"><div><h2>已保存的核对记录</h2><p class="scv-subline">银行交易与账面分录的连接关系 · 跨月关联 · 刷新后保留</p></div><span class="scv-small scv-muted">${active.length} 组生效 · 覆盖 ${bank} 笔银行 / ${entries} 笔账面</span></div><section class="scv-panel" aria-label="生效中的核对组"><div class="scv-panel-head"><h2>生效中</h2><span class="scv-small scv-muted">撤销后两侧恢复待核对，原始资料与凭证保留</span></div>${active.length?active.map(g=>groupRow(g,true)).join(''):'<div class="scv-panel-body"><div class="scv-empty">还没有保存过核对记录。在「对账工作台」核实两侧对应关系后确认，这里会留下可追溯的记录。</div></div>'}</section>${revoked.length?`<section class="scv-panel" style="margin-top:12px" aria-label="已撤销的核对组"><div class="scv-panel-head"><h2>已撤销</h2><span class="scv-small scv-muted">原始资料与凭证保留</span></div>${revoked.map(g=>groupRow(g,false)).join('')}</section>`:''}`;}
@@ -294,11 +315,30 @@ LIVE_EVENTS = r'''
   }
   function exportLedger(months){return downloadExport(`/cards/${D.card.id}/ledger-export`,months,'共享卡账面明细账.xlsx','账面明细账');}
   function exportFlow(months){return downloadExport(`/cards/${D.card.id}/flow-export`,months,'共享卡流水明细.xlsx','流水明细');}
+  // **导出工作台当前那张表**：分页栏上的「导出这 N 笔」。
+  //
+  // 页面只送**筛选后的 id 列表**，服务器按自己的账重算这些行再导 ——
+  // 金额、余额、核对状态一律以服务器为准。导的是**筛选后的全部行**，
+  // 不是这一页的 8 行：分页只是看的方式，导 8 行没有用处。
+  async function exportView(kind,ids,label){
+    try{
+      const body=await host.api.post(`/cards/${D.card.id}/export-view`,{kind,ids});
+      const binary=atob(body.content_base64||'');
+      const bytes=new Uint8Array(binary.length);
+      for(let index=0;index<binary.length;index++)bytes[index]=binary.charCodeAt(index);
+      const blob=new Blob([bytes],{type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'});
+      const url=URL.createObjectURL(blob);
+      const link=document.createElement('a');link.href=url;link.download=body.filename||'共享卡导出.xlsx';
+      document.body.appendChild(link);link.click();link.remove();URL.revokeObjectURL(url);
+      setMessage(`已导出 ${label} ${ids.length} 笔（当前筛选结果）。`);
+    }catch(error){setMessage(String(error?.message||error),true);}
+    render();
+  }
   root.addEventListener('change',event=>{if(event.target.dataset.ownerTx){event.stopImmediatePropagation();saveOwner(event.target.dataset.ownerTx,event.target.value);}},true);
   root.addEventListener('click',event=>{
     const control=event.target.closest('[data-action]');if(!control||control.disabled)return;
     const action=control.dataset.action;
-    if(!['confirm','revoke','resolve-owner','import','export-open','flow-export-open','export-cancel','export-confirm','back','manage-files','manage-members'].includes(action))return;
+    if(!['confirm','revoke','resolve-owner','import','export-open','flow-export-open','export-cancel','export-confirm','bank-export','entry-export','back','manage-files','manage-members'].includes(action))return;
     event.stopImmediatePropagation();event.preventDefault();
     if(action==='back'){manage('back');return;}
     if(action==='manage-files'){manage('files');return;}
@@ -315,6 +355,8 @@ LIVE_EVENTS = r'''
       // 焦点挪进弹窗：不然焦点掉回页面顶上，键盘走不到那两个下拉。
       root.querySelector('.scv-modal-panel')?.focus();return;}
     else if(action==='export-cancel'){state.exportOpen=false;render();return;}
+    else if(action==='bank-export'){exportView('bank',bankRows().map(t=>t.id),'银行交易');return;}
+    else if(action==='entry-export'){exportView('entry',availableEntries().map(e=>e.id),'账面分录');return;}
     else if(action==='export-confirm'){
       const from=state.exportFrom,to=state.exportTo,kind=state.exportKind;
       if(!from||!to){setMessage(kind==='flow'?'没有可导出的银行流水期间。':'没有可导出的账面期间。',true);render();return;}

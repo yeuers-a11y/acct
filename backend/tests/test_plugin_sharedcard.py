@@ -336,6 +336,14 @@ def test_插件不再声明凭证权限(shared, client, auth, db):
     # 「导出账面明细账」挪到「成员账套」那一页。
     # 2.1.10：资金线**自己把差额和断点说出来** —— 生产上「首笔前 + 收入 − 支出
     # ≠ 末笔后」（差额 92,674.65），页面上只有四个数字，没有任何提示。
+    # 2.3.2：**归属跟着核对组分账显示** —— 跨账套的组两本账都写出来，
+    # 单账套的组写那一本；没进核对组的行不动。
+    # 2.3.1：泳道「收款待核对」改成**「待核对」，付款也纳入** —— 泳道是状态不是方向。
+    # 2.3.0：工作台两张表各加一个**导出按钮** —— 导当前筛选后的全部行，
+    # 页面只送 id，服务器按自己的账重算这些行再导。
+    # 2.2.0：**一个核对组可以落多本账** —— 共享卡被多本账共用时，一段到账
+    # 可能同时对应两本账的凭证（门店 A 的结算里含着门店 B 的刷单收入）。
+    # 只剩等额与同向两条硬约束，组里用 ``books`` 记下各账套分到多少。
     # 2.1.17：在「导出账面明细账」旁补回「导出流水明细」—— 按银行月份
     # 导出整卡连续资金线，重叠来源合并，金额、余额与归属账套保留。
     # 2.1.16：「导出账面明细账」改成**弹窗里设导出期间**（2026-11-01，用户批注）——
@@ -356,7 +364,7 @@ def test_插件不再声明凭证权限(shared, client, auth, db):
     # 2.1.11：月份栏去掉那条横排的月份按钮条（14 个月挤一行，右边几个被
     # 容器截断），只留「跳转月份」下拉，笔数搬进选项文字。
     # 版本号跟着走，别让它停在老版本上假装还是老插件。
-    assert registry.version == "2.1.17", registry.version
+    assert registry.version == "2.3.2", registry.version
 
 
 def test_卡可以删(shared, client, auth, loaded, cash_subjects):
@@ -2295,6 +2303,239 @@ def test_撤销把这一组交回页面(continuous_case, client, auth, db):
 
 
 # ---------------------------------------------------------------------------
+# 跨账套核对（2.2.0 起）
+#
+# 共享卡被多本账共用时，**一段银行到账可能同时对应两本账的凭证**：
+# 门店 A 的美团结算里含着门店 B 的刷单收入，两本账各自记自己那一部分。
+# 原来「一组只能归一本账」把这种配对挡在门外 —— 两侧合计明明相等，
+# 却说「不能跨账套拆分」。现在只剩两条硬约束：**等额、同向**。
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def cross_book_case(shared, client, auth, db, admin_user, loaded, cash_subjects):
+    """一笔银行交易 ↔ **两本账**的两张凭证（金额 60% / 40%）。
+
+    金额故意不相等：两笔同额会让分录标识失去唯一性，用例就测不到
+    「按账套分组」这件事了。
+    """
+    # 挑一行**还没有归属**的流水：既有归属会把缺口指向那一本账，
+    # 跨账套的组就装不进去（那不是本用例要测的东西）。
+    row = next(item for item in _rows(shared, client, auth, loaded["stmt_id"])
+               if not (item.get("alloc") or {}).get("book_id"))
+    total = Decimal(str(row["amount"]))
+    part = (total * Decimal("0.6")).quantize(Decimal("0.01"))
+    rest = total - part
+    assert part > 0 and rest > 0 and part != rest, (total, part, rest)
+    vouchers = []
+    for item, value in ((cash_subjects[0], part), (cash_subjects[1], rest)):
+        maker = build_voucher_factory(db, item["book"], admin_user)
+        if row["direction"] == "IN":
+            vouchers.append(maker("2026-08-31",
+                                  dr=[(item["cash"].code, value, "跨账套收款")],
+                                  cr=[(item["counter"].code, value, "跨账套收款")]))
+        else:
+            assert row["direction"] == "OUT", row
+            vouchers.append(maker("2026-08-31",
+                                  dr=[(item["counter"].code, value, "跨账套支出")],
+                                  cr=[(item["cash"].code, value, "跨账套支出")]))
+    path = shared + f'/cards/{loaded["card_id"]}'
+    workspace = _json(client.get(path + '/workspace', headers=auth))
+    tx = next(t for t in workspace['transactions'] if any(s['row_id'] == row['id'] for s in t['sources']))
+    entries = [next(e for e in workspace['entries'] if e['voucher_id'] == voucher.id)
+               for voucher in vouchers]
+    bank_keys = ('id','card_id','tx_date','tx_time','direction','amount_cents','balance_cents')
+    entry_keys = ('id','book_id','voucher_id','voucher_no','voucher_date','period','subject_code','amount_cents','direction','summary','voucher_status')
+    payload = {'bank': [tx['id']], 'entries': [e['id'] for e in entries],
+               'bank_snapshot': [{k: tx.get(k) for k in bank_keys}],
+               'entry_snapshot': [{k: e.get(k) for k in entry_keys} for e in entries]}
+    return path, workspace, tx, entries, payload
+
+
+def test_跨账套等额可以确认并记下每本账的金额(cross_book_case, client, auth):
+    """**两侧合计相等就成立** —— 凭证可以来自不同账套。
+
+    判据两件事：组里 ``books`` 按金额从大到小记下每本账分到多少；
+    组本身落在金额最大那本账上（表按账套分范围，这是落点不是限制）。
+    """
+    path, workspace, tx, entries, payload = cross_book_case
+    body = _json(client.post(path + '/reconciliations', headers=auth, json=payload))
+    group = body['group']
+    assert {item['book_id'] for item in group['books']} == {e['book_id'] for e in entries}
+    assert [item['amount_cents'] for item in group['books']] == sorted(
+        [item['amount_cents'] for item in group['books']], reverse=True)
+    assert sum(item['amount_cents'] for item in group['books']) == tx['amount_cents']
+    assert group['book_id'] == group['books'][0]['book_id']
+    fresh = _json(client.get(path + '/workspace', headers=auth))
+    active = fresh['groups'][0]
+    assert active['stale'] is False
+    assert active['books'] == group['books']
+
+
+def test_跨账套金额不等仍然不能确认(cross_book_case, client, auth):
+    """跨账套只放开了「哪本账」，**没有放开等额**。"""
+    path, workspace, tx, entries, payload = cross_book_case
+    payload = {**payload, 'entries': [entries[0]['id']], 'entry_snapshot': payload['entry_snapshot'][:1]}
+    response = client.post(path + '/reconciliations', headers=auth, json=payload)
+    assert response.status_code == 422, response.text
+    assert '两侧金额不相等' in response.json()['detail'], response.text
+
+
+def test_跨账套组撤销后两侧都恢复(cross_book_case, client, auth):
+    path, workspace, tx, entries, payload = cross_book_case
+    group = _json(client.post(path + '/reconciliations', headers=auth, json=payload))
+    revoked = _json(client.delete(path + '/reconciliations/' + str(group['id']), headers=auth))
+    assert revoked['group']['active'] is False
+    fresh = _json(client.get(path + '/workspace', headers=auth))
+    assert fresh['groups'] == []
+    assert {item['book_id'] for item in fresh['history'][0]['books']} == {e['book_id'] for e in entries}
+
+
+# ---------------------------------------------------------------------------
+# 导出工作台当前那张表（2.3.0 起）
+#
+# 按钮就放在「1—8 / 2153 笔」那个笔数统计边上，导的是**当前筛选后的全部行**
+# —— 分页只是看的方式，导 8 行没有用处。
+#
+# **页面只送 id，服务器按自己的账重算这些行**：金额、余额、核对状态一律以
+# 服务器为准，客户端送来的数一个都不信。这条约束要有用例守着 ——
+# 否则「导出」就成了另一条可以造假的数据通道。
+# ---------------------------------------------------------------------------
+
+
+def _xlsx_rows(payload):
+    """把导出的 base64 读回工作簿，返回 (表头, 行)。"""
+    import base64
+    import io
+
+    from openpyxl import load_workbook
+
+    buffer = io.BytesIO(base64.b64decode(payload["content_base64"]))
+    sheet = load_workbook(buffer).active
+    rows = list(sheet.iter_rows(values_only=True))
+    return rows[0], rows[1:]
+
+
+def test_导出银行交易按页面给的id列表(cross_book_case, client, auth):
+    """导出的行 = 页面点名要的那些行，顺序照旧。
+
+    金额取服务器重算的值：页面把金额改成 0 也没用。
+    """
+    path, workspace, tx, entries, payload = cross_book_case
+    body = _json(client.post(path + "/export-view", headers=auth,
+                             json={"kind": "bank", "ids": [tx["id"]]}))
+    header, rows = _xlsx_rows(body)
+    assert "银行日期" in header and "金额" in header and "核对状态" in header
+    assert len(rows) == 1, rows
+    row = dict(zip(header, rows[0]))
+    assert row["银行日期"] == tx["tx_date"]
+    assert row["金额"] == float(tx["amount_cents"]) / 100
+    assert row["核对状态"] == "待核对"
+    assert body["filename"].endswith(".xlsx")
+
+
+def test_导出的金额以服务器为准_不采信页面送来的数(cross_book_case, client, auth):
+    """页面只能给 id —— 给金额没有入口，给了也不认。"""
+    path, workspace, tx, entries, payload = cross_book_case
+    body = _json(client.post(path + "/export-view", headers=auth,
+                             json={"kind": "bank", "ids": [tx["id"]],
+                                   "amount": 1, "rows": [{"amount": 1}]}))
+    header, rows = _xlsx_rows(body)
+    row = dict(zip(header, rows[0]))
+    assert row["金额"] == float(tx["amount_cents"]) / 100
+    assert row["金额"] != 1
+
+
+def test_导出账面分录带出对应银行流水(cross_book_case, client, auth):
+    """已核对的分录导出时要带出它对上的银行流水 —— 这正是对账要看的那一栏。"""
+    path, workspace, tx, entries, payload = cross_book_case
+    _json(client.post(path + "/reconciliations", headers=auth, json=payload))
+    body = _json(client.post(path + "/export-view", headers=auth,
+                             json={"kind": "entry", "ids": [e["id"] for e in entries]}))
+    header, rows = _xlsx_rows(body)
+    assert "账套" in header
+    assert "方向" in header and "对应银行流水" in header
+    assert len(rows) == len(entries)
+    first = dict(zip(header, rows[0]))
+    assert first["核对状态"] == "已核对"
+    assert tx["tx_date"] in str(first["对应银行流水"])
+
+
+def test_导出的行数照页面给的清单来(continuous_case, client, auth):
+    """给两笔就导两笔；给不存在的 id 不报错，只是没有那一行。"""
+    path, workspace, tx, entry, payload = continuous_case
+    body = _json(client.post(path + "/export-view", headers=auth,
+                             json={"kind": "bank", "ids": [tx["id"], "tx-999999"]}))
+    header, rows = _xlsx_rows(body)
+    assert len(rows) == 1, rows
+
+
+def test_导出清单为空要报错(cross_book_case, client, auth):
+    path, workspace, tx, entries, payload = cross_book_case
+    response = client.post(path + "/export-view", headers=auth, json={"kind": "bank", "ids": []})
+    assert response.status_code == 422, response.text
+
+
+def test_导出的归属账套按跨账套组分账显示(cross_book_case, client, auth):
+    """跨账套的组，归属列要**两本账都写出来**，不能只报落点那本。
+
+    核对回答「哪些流水对上了哪些凭证」，归属回答「这笔钱算在哪本账上」。
+    跨账套的组两本账都记了一份，只报一本就等于把另一本记进去的钱说没看见。
+    """
+    path, workspace, tx, entries, payload = cross_book_case
+    group = _json(client.post(path + '/reconciliations', headers=auth, json=payload))['group']
+    names = {book['id']: book['name'] for book in workspace['books']}
+    body = _json(client.post(path + '/export-view', headers=auth,
+                             json={"kind": "bank", "ids": [tx['id']]}))
+    header, rows = _xlsx_rows(body)
+    assert '归属账套' in header
+    row = dict(zip(header, rows[0]))
+    assert row['归属账套'] == ' + '.join(
+        '%s %.2f' % (names[item['book_id']], item['amount_cents'] / 100)
+        for item in group['books'])
+
+
+def test_导出的归属账套对单账套组只写那一本(continuous_case, client, auth):
+    """单账套的组（季付那一类）归属就是那一本 —— 不带金额、不带别的账。"""
+    path, workspace, tx, entry, payload = continuous_case
+    group = _json(client.post(path + '/reconciliations', headers=auth, json=payload))['group']
+    names = {book['id']: book['name'] for book in workspace['books']}
+    body = _json(client.post(path + '/export-view', headers=auth,
+                             json={"kind": "bank", "ids": [tx['id']]}))
+    header, rows = _xlsx_rows(body)
+    row = dict(zip(header, rows[0]))
+    assert row['归属账套'] == names[group['books'][0]['book_id']]
+    assert ' + ' not in row['归属账套']
+
+
+def test_页面不再限制一组只能一本账():
+    """页面与后端要同一个口径 —— 后端放开了，页面还拦着等于没放开。
+
+    查的是**模板源文件**（``tools/sharedcard-preview.html``）：``plugins/``
+    下那份是构建产物、不入库，判据必须落在源上。
+    """
+    source = _template_source()
+    assert '一个核对组只能归到一本账' not in source
+    assert 'books.some(b=>!D.can_write_books.includes(b))' in source
+    assert 'function groupBooks(g)' in source
+
+
+def test_老记录没有books字段时从分录快照反推(shared, client, auth, db, cross_book_case):
+    """2.2.0 之前写下的组只有一个 ``book_id`` —— 读的时候补齐，不改写历史。"""
+    path, workspace, tx, entries, payload = cross_book_case
+    group = _json(client.post(path + '/reconciliations', headers=auth, json=payload))
+    from sqlalchemy import text as sql_text
+    db.execute(sql_text(
+        "UPDATE plugin_275b391c351a_recon SET payload = payload - 'books' "
+        "WHERE kind='HISTORY' AND payload->>'root_id' = :rid"), {'rid': str(group['id'])})
+    db.commit()
+    fresh = _json(client.get(path + '/workspace', headers=auth))
+    books = fresh['groups'][0]['books']
+    assert {item['book_id'] for item in books} == {e['book_id'] for e in entries}
+    assert sum(item['amount_cents'] for item in books) == tx['amount_cents']
+
+
+# ---------------------------------------------------------------------------
 # 月份栏的版面（2026-11-01，按用户批注两次调整）
 #
 # 这条查的是**被跟踪的模板源文件**，不是 ``plugins/`` 下那份生成产物 ——
@@ -2330,6 +2571,28 @@ def _js_func(source: str, name: str) -> str:
     start = source.index(f"function {name}(")
     nxt = source.find("\n  function ", start + 1)
     return source[start: nxt if nxt != -1 else len(source)]
+
+
+def _js_arrow(source: str, name: str) -> str:
+    """取一个 JS 箭头函数（``const 名 = (…) => {…}``）的函数体。
+
+    ``_js_func`` 只认 ``function 名(``；归属标签这种「箭头 + 花括号」的写法
+    认不到，所以这里按箭头写法切，**按花括号配对数切，不按字符偏移猜位置** ——
+    归属标签里嵌着模板字符串，里面也有花括号。
+    """
+    marker = f"const {name} = "
+    start = source.index(marker)
+    body_start = source.index("{", source.index("=>", start))
+    depth = 0
+    for index in range(body_start, len(source)):
+        char = source[index]
+        if char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0:
+                return source[body_start:index + 1]
+    raise AssertionError(f"{name} 的函数体没切到")
 
 
 def test_月份栏没有横排按钮条且两个下拉并排():
@@ -2551,3 +2814,93 @@ def test_期间按钮条默认停在最新的一端():
     assert "prev.disabled=top<=1" in sync, "「较早」按钮没有在到顶时置灰"
     assert "next.disabled=top>=max-1" in sync, "「较晚」按钮没有在到底时置灰"
 
+
+
+# ---------------------------------------------------------------------------
+# 泳道「待核对」（2.3.1 起）
+#
+# 用户在生产页批注：「改成待核对，把付款也纳入进来，不能只显示收款」。
+#
+# 原来那条泳道只挑收入方向 —— 付款被挡在外面，于是「哪些还没对上」这件事
+# 在页面上只能看一半：账上那笔还没核的支出根本不出现。泳道表示的是**状态**
+# （待核对 / 已核对），方向另有「收付方向」下拉管，两件事不该挤在一个按钮里。
+#
+# 判据落在**模板源文件**上：``plugins/`` 下那份是构建产物、不入库，
+# 判据必须落在源上，否则就是「本机全绿、CI 全红」。
+# ---------------------------------------------------------------------------
+
+
+def test_待核对泳道涵盖付款():
+    """泳道叫「待核对」，而且不再只挑收入。
+
+    判据：
+    - 泳道定义是 ``['pending','待核对',…]`` —— 旧文案与旧 key 都不能再出现在
+      **渲染与筛选这两处代码**里（注释里记下旧名字不算，那是给后来人看的）；
+    - 计数口径 = **所有没有核对组的行**，与方向无关；
+    - 筛选口径 = 同上，且**不许**再出现 ``direction`` 的限制。
+    """
+    source = _template_source()
+
+    lanes = _js_func(source, "lanes")
+    rows = _js_func(source, "bankRows")
+
+    # 泳道定义：文案、key、计数口径。
+    assert "['pending','待核对',rows.filter(t=>!txGroup(t.id)).length]" in lanes, \
+        "泳道不是「待核对」，或者计数口径不是「所有没核对的行」"
+    assert "收款待核对" not in lanes, "泳道文案还是「收款待核对」"
+    assert "'receipts'" not in lanes, "泳道 key 还叫 'receipts'"
+
+    # 筛选口径：接上了，且没有方向限制。
+    assert "state.lane==='pending'&&!txGroup(tx.id)" in rows, "「待核对」泳道没有接上筛选"
+    assert "'receipts'" not in rows, "bankRows 里还按旧的 'receipts' key 过滤"
+    pending_line = next(
+        (line for line in rows.splitlines() if "state.lane==='pending'" in line), None
+    )
+    assert pending_line is not None, "bankRows 里找不到「待核对」那一行"
+    assert "direction" not in pending_line, "「待核对」泳道还在卡收付方向"
+
+    # 全局：没有任何地方还按旧 key 过滤。
+    assert "state.lane==='receipts'" not in source, "还有地方按旧泳道 key 过滤"
+
+
+# ---------------------------------------------------------------------------
+# 归属跟着核对组分账显示（2.3.2 起）
+#
+# 核对回答「哪些流水对上了哪些凭证」，归属回答「这笔钱算在哪本账上」——
+# **两件事**。跨账套的核对组一段到账同时落在几本账上：归属只报「落点那本账」，
+# 就把另一本账记进去的那一份说没看见。
+#
+# 口径（2026-11-02 用户定的）：
+#   ① 跨账套的组 → 按组分账显示「优尚 10,285.71 + 小酒馆 4,000.00」；
+#   ② 单账套的组（季付那一类）→ 显示那一本；
+#   ③ **没进核对组的行不动** —— 归属仍只由归属表或人工指定说了算，
+#      核对关系不顺手接管，否则「人工指定归属」就没有意义了。
+#
+# 判据落在**模板源文件**上：``plugins/`` 下那份是构建产物、不入库。
+# ---------------------------------------------------------------------------
+
+
+def test_归属显示按跨账套组分账来():
+    """归属标签按组里的分账显示，多账套要写出金额。"""
+    source = _template_source()
+
+    helper = _js_func(source, "groupOwnership")
+    assert "groupBooks(g)" in helper, "归属没有按组里的分账取"
+    assert "amount_cents" in helper, "分账金额没进归属显示"
+    assert "join(' + ')" in helper, "多账套的归属不是按「A 金额 + B 金额」拼的"
+    assert "books.length>1" in helper, "多账套与单账套没有分开"
+
+    label = _js_arrow(source, "ownershipLabel")
+    assert "groupOwnership(tx)" in label, "归属标签没有用组里的分账口径"
+    assert "txGroup(tx.id)" in label, "归属标签没有区分「在核对组里」与「不在」"
+
+    # 没进核对组的行：仍然只看归属证据，核对关系不许顺手接管。
+    assert "tx.owner_book_id" in label, "没进核对组的行不再按归属证据显示"
+    assert "state.owners" in label, "人工指定的归属没被算进去"
+
+
+def test_已连接组在流水上标明分账归属():
+    """流水详情里也要写明「本组归属」—— 表格上那一行是缩写的。"""
+    source = _template_source()
+    assert "本组归属" in source, "流水详情里没有「本组归属」"
+    assert "groupOwnership(tx)" in source, "「本组归属」没有用组分账口径"

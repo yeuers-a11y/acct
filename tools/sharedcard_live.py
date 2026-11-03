@@ -11,8 +11,9 @@ RECON_TABLE = "plugin_275b391c351a_recon"
 def _recon_rows(ctx, card_id, books=None):
     """这张卡的核对记录 —— **跨账套一次读完**。
 
-    核对组天然跨账套：一个核对组只写**一本账**，但**读**要读全部账套
-    （撤销要找到那一组、stale 判定要看到全部组）。
+    核对组天然跨账套：一组可以含**好几本账**的凭证（2.2.0 起），组的行
+    落在其中一本账里，但**读**要读全部账套（撤销要找到那一组、
+    stale 判定要看到全部组）。
     """
     return _read_across(ctx, RECON_TABLE, books=books, where={"card_id": int(card_id)})
 
@@ -35,6 +36,54 @@ def _bank_signature(tx):
         "id", "card_id", "tx_date", "tx_time", "direction", "amount_cents", "balance_cents")}
 
 
+def _group_books(group):
+    """核对组落在哪几本账、各记多少 —— **一组可以跨账套**（1.5.0 起）。
+
+    一段银行到账可以同时对应几本账的凭证（例：门店 A 的美团结算里含着
+    门店 B 的刷单收入，账本各自记各的）。因此组里存 ``books``：
+    ``[{"book_id": .., "amount_cents": ..}]``，按金额从大到小。
+
+    **老记录从分录快照反推**：1.5.0 之前写下的组只有一个 ``book_id``，
+    那时一条核对组只能落一本账，反推出来的就是那一本、全额，与当年
+    写下的完全一致 —— 不迁移、不改写历史，读的时候补齐即可。
+    """
+    books = group.get("books")
+    if isinstance(books, list) and books:
+        return books
+    totals = {}
+    for entry in group.get("entry_snapshot") or []:
+        if not isinstance(entry, dict):
+            continue
+        book_id, amount = entry.get("book_id"), entry.get("amount_cents")
+        if type(book_id) is not int or type(amount) is not int:
+            continue
+        totals[book_id] = totals.get(book_id, 0) + amount
+    return [{"book_id": book_id, "amount_cents": totals[book_id]}
+            for book_id in sorted(totals, key=lambda item: (-totals[item], item))]
+
+
+def _owner_label(tx, group, names):
+    """归属账套 —— **进过核对组的行按组分账显示**，没进过的按归属证据。
+
+    跨账套的组，一段到账同时落在几本账上：只报「落点那本账」，会把另一本账记
+    进去的那一份说没看见。单账套的组（季付那一类：一笔付款对连续三个月的凭证）
+    就报那一本。**没进核对组的行不动** —— 归属只由归属表或人工指定说了算。
+    """
+    if group:
+        books = [item for item in _group_books(group) if isinstance(item, dict)]
+        if len(books) > 1:
+            parts = []
+            for item in books:
+                amount = item.get("amount_cents")
+                parts.append("%s %s" % (
+                    names.get(item.get("book_id"), {}).get("name", item.get("book_id")),
+                    money(amount) if type(amount) is int else ""))
+            return " + ".join(parts)
+        if books:
+            return names.get(books[0].get("book_id"), {}).get("name", "")
+    return names.get(tx.get("owner_book_id"), {}).get("name", "")
+
+
 def _group_view(group, active=True, stale=False):
     """核对组给页面的形状 —— 与工作台 ``groups`` 里的那一份同款。
 
@@ -48,12 +97,13 @@ def _group_view(group, active=True, stale=False):
 def _target_book_hint(payload):
     """从客户端送来的分录快照里取出「这次核对落在哪本账」的提示。
 
-    **这是提示，不是依据**：真正判定靠服务器重算那本账的分录 ——
+    **这是提示，不是依据**：真正判定靠服务器重算这些账套的分录 ——
     提示指向的账里找不到这些分录就一律 409，页面上选得到、服务器认不出
     的分录照样写不进去。
 
-    快照缺失、或者快照本身指向好几本账，就返回 ``None``：那就不缩小范围，
-    按从前的方式把全部账套重算一遍（行为一模一样，只是慢一点）。
+    快照缺失、或者快照本身指向好几本账（跨账套核对），就返回 ``None``：
+    那就不缩小范围，按从前的方式把全部账套重算一遍（行为一模一样，
+    只是慢一点）。
     """
     snapshot = payload.get("entry_snapshot")
     if not isinstance(snapshot, list) or not snapshot:
@@ -70,8 +120,8 @@ def _live_workspace(ctx, card_id, only_book=None, with_ledger=True):
     """取这张卡的工作台模型。
 
     ``only_book`` —— 只算**这一本账**的账面侧（明细账、余额锚点、分录匹配）。
-    一次核对只写一本账，其余账套的明细账读回来既写不进去、也校验不到，
-    白读六倍时间（实测七本账要 580 ms，只读一本 80 ms）。
+    单账套的核对只需要这一本；跨账套核对不传，按全部账套算 ——
+    传错范围会让「页面选得到的分录服务器认不出」。
 
     ``with_ledger=False`` —— 账面侧整段不算（只需要银行侧时用）。
     这时核对组的「来源已变化」判定只看银行侧 —— 账面侧没读，
@@ -233,11 +283,14 @@ def _live_workspace(ctx, card_id, only_book=None, with_ledger=True):
             continue
         group = dict(row["payload"])
         group.update(id=group["root_id"], active=row["group_key"] in headers)
+        group["books"] = _group_books(group)
         history.append(group)
         if not group["active"]:
             continue
+        group_books = {item["book_id"] for item in group["books"] if isinstance(item, dict)}
+        group_books.add(group["book_id"])
         valid = all(tx_map.get(t["id"]) and _bank_signature(tx_map[t["id"]]) == t
-                    and tx_map[t["id"]].get("owner_book_id") in (None, group["book_id"])
+                    and tx_map[t["id"]].get("owner_book_id") in (None, *group_books)
                     and tx_map[t["id"]]["ownership"] != "CONFLICT" for t in group["bank_snapshot"]) \
             and (not with_ledger
                  or all(entry_map.get(e["id"]) and _entry_signature(entry_map[e["id"]]) == e
@@ -282,10 +335,12 @@ def register_workspace(registrar, ctx):
         return {"ok": True}
 
     def confirm(card_id: int, payload: dict):
-        # 一次核对只写**一本账**。把七本账的明细账全读一遍，六本的结果
-        # 既写不进去也校验不到 —— 白读六倍时间。客户端送来的分录快照
-        # 只当提示用（见 _target_book_hint），真正的判定仍是服务器自己
-        # 重算出来的那本账。
+        # **一组可以跨账套**（1.5.0 起）：一段银行到账对应几本账的凭证时
+        # （共享卡被多个账套共用），只要两侧合计相等就成立。
+        #
+        # 分录快照只当提示用（见 _target_book_hint）：只有单账套时才能拿它
+        # 缩小明细账的读取范围；跨账套就按全部账套重算 —— 判定依据始终是
+        # 服务器自己读回来的账，不是页面送来的快照。
         model = _live_workspace(ctx, card_id, only_book=_target_book_hint(payload))
         tx_map = {t["id"]: t for t in model.get("transactions", [])}
         entry_map = {e["id"]: e for e in model.get("entries", [])}
@@ -300,12 +355,18 @@ def register_workspace(registrar, ctx):
         entries = [entry_map.get(key) for key in entry_ids]
         if not all(bank) or not all(entries) or any(not e.get("reference_ok") for e in entries):
             _fail("来源已变化或无法取得唯一分录标识，请刷新后重选。", 409)
-        bid = entries[0]["book_id"]
-        if bid not in model["can_write_books"]:
+        shares = {}
+        for entry in entries:
+            book_id = entry["book_id"]
+            shares[book_id] = shares.get(book_id, 0) + entry["amount_cents"]
+        if any(book_id not in model["can_write_books"] for book_id in shares):
             _fail("没有这本账的写权限。", 403)
-        if any(e["book_id"] != bid for e in entries):
-            _fail("一个核对组只能归到一本账。")
-        if any(t["ownership"] == "CONFLICT" or t.get("has_legacy_voucher") or t.get("owner_book_id") not in (None, bid) for t in bank):
+        # 组的**落点**仍是一本账（表按账套分范围、占用行按账套级联），
+        # 但落点不再是限制：多账套的组记在金额最大那本账上，
+        # 各账套分到多少写在组的 ``books`` 里。
+        bid = min(shares, key=lambda book_id: (-shares[book_id], book_id))
+        if any(t["ownership"] == "CONFLICT" or t.get("has_legacy_voucher")
+               or t.get("owner_book_id") not in (None, *shares) for t in bank):
             _fail("请先核实银行交易的归属冲突或既有凭证。", 409)
         direction = bank[0]["direction"]
         if direction not in ("IN", "OUT") or any(t["direction"] != direction for t in bank) \
@@ -323,7 +384,10 @@ def register_workspace(registrar, ctx):
         # Negative UUID-derived header IDs cannot collide with the positive sequence.
         key = str(uuid4())
         root_id = -int(key.replace("-", "")[:13], 16)
-        group = {"root_id": root_id, "key": key, "book_id": bid, "bank": tx_ids, "entries": entry_ids,
+        group = {"root_id": root_id, "key": key, "book_id": bid,
+            "books": [{"book_id": book_id, "amount_cents": shares[book_id]}
+                      for book_id in sorted(shares, key=lambda item: (-shares[item], item))],
+            "bank": tx_ids, "entries": entry_ids,
             "amount_cents": amount, "direction": direction, "created_at": datetime.now(timezone.utc).isoformat(),
             "bank_snapshot": [_bank_signature(t) for t in bank], "entry_snapshot": [_entry_signature(e) for e in entries]}
         records = [{"id": root_id, "kind": "GROUP", "root_id": None, "bank_row_id": None, "entry_id": None, "payload": {}},
@@ -361,7 +425,170 @@ def register_workspace(registrar, ctx):
             revoked = {**dict(history["payload"]), "id": int(group_id), "active": False}
         return {"ok": True, "group": revoked}
 
+    def export_view(card_id: int, payload: dict):
+        """导出**工作台当前那张表里的行**（Excel）。
+
+        **「当前那张表」= 页面筛选后的全部行，不是这一页的几行**：
+        银行交易表按月份 / 方向 / 搜索 / 通道筛，账面表按期间 / 账套 / 搜索筛；
+        分页只是看的方式，不是取数的口径 —— 导 8 行出来没有用处。
+
+        **页面只送 id，服务器自己重算这些行**：金额、余额、归属、核对状态
+        一律以服务器读回来的账为准 —— 客户端送来的数一个都不信。
+
+        银行侧只算银行（``with_ledger=False``）：那一侧的列里没有账面金额。
+        账面侧要算全量：分录本身来自明细账。
+        """
+        _require_caps()
+        if "export_xlsx" in _SOFT_MISSING:
+            _fail("宿主还没有提供「导出 Excel」的能力（%s），请升级宿主后再用。"
+                  % "、".join(_SOFT_MISSING), 503)
+        kind = _text(payload.get("kind"))
+        ids = payload.get("ids")
+        if kind not in ("bank", "entry"):
+            _fail("导出类型不对。")
+        if not isinstance(ids, list) or not ids or len(ids) > 20000:
+            _fail("请选择要导出的行。")
+        if len(set(ids)) != len(ids):
+            _fail("导出清单里有重复的行。")
+        model = _live_workspace(ctx, card_id, with_ledger=(kind == "entry"))
+        names = _book_names(model.get("books") or [])
+        groups = model.get("groups") or []
+        tx_group, entry_group = {}, {}
+        for group in groups:
+            for key in group.get("bank") or []:
+                tx_group[key] = group
+            for key in group.get("entries") or []:
+                entry_group[key] = group
+
+        def voucher_label(group):
+            """这一组配的是哪几张凭证 —— 「优尚 2024-09 记0002 4201.96」。"""
+            if not group:
+                return ""
+            parts = []
+            for item in group.get("entry_snapshot") or []:
+                if not isinstance(item, dict):
+                    continue
+                book = names.get(item.get("book_id"), {}).get("name") or str(item.get("book_id"))
+                amount = item.get("amount_cents")
+                parts.append("%s %s %s %s" % (
+                    book, item.get("period") or "", item.get("voucher_no") or "",
+                    money(amount) if type(amount) is int else ""))
+            return "；".join(part for part in parts if part.strip())
+
+        def bank_label(group):
+            """这一组配的是哪几笔银行流水 —— 「2024-09-12 12:20:46 收入 972.71」。"""
+            if not group:
+                return ""
+            direction_label = {"IN": "收入", "OUT": "支出"}
+            parts = []
+            for item in group.get("bank_snapshot") or []:
+                if not isinstance(item, dict):
+                    continue
+                amount = item.get("amount_cents")
+                parts.append("%s %s %s %s" % (
+                    item.get("tx_date") or "", item.get("tx_time") or "",
+                    direction_label.get(item.get("direction"), item.get("direction") or ""),
+                    money(amount) if type(amount) is int else ""))
+            return "；".join(part for part in parts if part.strip())
+
+        def group_amount(group):
+            if not group:
+                return ""
+            books = group.get("books") or []
+            if len(books) > 1:
+                return "；".join("%s %s" % (names.get(item.get("book_id"), {}).get("name")
+                                            or str(item.get("book_id")), money(item.get("amount_cents")))
+                                 for item in books)
+            return money(group.get("amount_cents"))
+
+        if kind == "bank":
+            tx_map = {t["id"]: t for t in model.get("transactions", [])}
+            picked = [tx_map[key] for key in ids if key in tx_map]
+            if not picked:
+                _fail("这些流水已经不在了，请刷新后重试。", 409)
+            direction_label = {"IN": "收入", "OUT": "支出"}
+            rows = []
+            for tx in picked:
+                group = tx_group.get(tx["id"])
+                rows.append({
+                    "tx_date": _text(tx.get("tx_date")),
+                    "tx_time": _text(tx.get("tx_time")),
+                    "direction": direction_label.get(_text(tx.get("direction")), _text(tx.get("direction"))),
+                    # **amount_cents 已经是分** —— 别再过一遍 ``cents()``
+                    # （那个函数是把「元」换算成「分」的，过两遍会放大 100 倍）。
+                    "amount": float(tx.get("amount_cents") or 0) / 100,
+                    "balance": float(tx.get("balance_cents") or 0) / 100,
+                    "counterparty": _text(tx.get("counterparty")),
+                    "purpose": _text(tx.get("purpose")),
+                    "summary": _text(tx.get("summary")),
+                    "sources": len(tx.get("sources") or []),
+                    "owner": _owner_label(tx, group, names),
+                    "ownership": _text(tx.get("ownership")),
+                    "reconciled": "已核对" if group else "待核对",
+                    "group_amount": group_amount(group),
+                    "vouchers": voucher_label(group),
+                })
+            columns = [
+                {"key": "tx_date", "title": "银行日期", "width": 12},
+                {"key": "tx_time", "title": "时间", "width": 10},
+                {"key": "direction", "title": "方向", "width": 8},
+                {"key": "amount", "title": "金额", "width": 14},
+                {"key": "balance", "title": "交易后余额", "width": 14},
+                {"key": "counterparty", "title": "对方户名", "width": 20},
+                {"key": "purpose", "title": "用途", "width": 18},
+                {"key": "summary", "title": "摘要", "width": 20},
+                {"key": "sources", "title": "来源份数", "width": 10},
+                {"key": "owner", "title": "归属账套", "width": 16},
+                {"key": "reconciled", "title": "核对状态", "width": 10},
+                {"key": "group_amount", "title": "核对金额", "width": 14},
+                {"key": "vouchers", "title": "对应凭证", "width": 46},
+            ]
+            sheet, filename = "银行交易", "%s_银行交易_%d笔.xlsx" % (
+                _text((_card(ctx, card_id) or {}).get("name")) or "共享卡", len(rows))
+        else:
+            entry_map = {e["id"]: e for e in model.get("entries", [])}
+            picked = [entry_map[key] for key in ids if key in entry_map]
+            if not picked:
+                _fail("这些分录已经不在了，请刷新后重试。", 409)
+            rows = []
+            for entry in picked:
+                group = entry_group.get(entry["id"])
+                rows.append({
+                    "book_name": names.get(entry.get("book_id"), {}).get("name", ""),
+                    "voucher_date": _text(entry.get("voucher_date")),
+                    "voucher_no": _text(entry.get("voucher_no")),
+                    "period": _text(entry.get("period")),
+                    "subject_code": _text(entry.get("subject_code")),
+                    "summary": _text(entry.get("summary")),
+                    "direction": "借方" if entry.get("direction") == "DEBIT" else "贷方",
+                    "amount": float(entry.get("amount_cents") or 0) / 100,
+                    "voucher_status": "已记账" if entry.get("voucher_status") == "POSTED" else "未记账",
+                    "reconciled": "已核对" if group else "待核对",
+                    "group_amount": group_amount(group),
+                    "bank_rows": bank_label(group),
+                })
+            columns = [
+                {"key": "book_name", "title": "账套", "width": 18},
+                {"key": "voucher_date", "title": "凭证日期", "width": 12},
+                {"key": "voucher_no", "title": "凭证号", "width": 10},
+                {"key": "period", "title": "账面期间", "width": 12},
+                {"key": "subject_code", "title": "科目", "width": 10},
+                {"key": "summary", "title": "摘要", "width": 26},
+                {"key": "direction", "title": "方向", "width": 8},
+                {"key": "amount", "title": "金额", "width": 14},
+                {"key": "voucher_status", "title": "凭证状态", "width": 10},
+                {"key": "reconciled", "title": "核对状态", "width": 10},
+                {"key": "group_amount", "title": "核对金额", "width": 14},
+                {"key": "bank_rows", "title": "对应银行流水", "width": 46},
+            ]
+            sheet, filename = "账面分录", "%s_账面分录_%d笔.xlsx" % (
+                _text((_card(ctx, card_id) or {}).get("name")) or "共享卡", len(rows))
+        for bad in '\\/:*?"<>|':
+            filename = filename.replace(bad, "_")
+        return ctx.export_xlsx(filename, columns, rows, sheet_name=sheet)
+
     registrar.get("/cards/{card_id}/workspace", workspace)
     registrar.post("/cards/{card_id}/ownership", set_owner)
     registrar.post("/cards/{card_id}/reconciliations", confirm)
+    registrar.post("/cards/{card_id}/export-view", export_view)
     registrar.add("/cards/{card_id}/reconciliations/{group_id}", revoke, ["DELETE"])
