@@ -5096,11 +5096,15 @@ locator.waitFor: Timeout 30000ms exceeded.
 
 #### 后台解析：上传请求只落文件，不等人
 
-上传接口（`POST /invoices/batches`）先把 PDF 合并成 `batch_{id}.pdf`，把批次写成
-`PARSING` 并立即返回；真正的文字提取、OCR、判重和预览由 FastAPI 后台任务
-（`service.process_batch`）在独立数据库会话里跑。前端凭批次 `id` 轮询详情
-（`GET /invoices/batches/{id}`，必须跳过 GET 缓存），完成后拿到的已经是预览好的
-`PENDING` 批次。
+上传接口（`POST /invoices/batches`）只做三件事：把上传的 PDF 落盘、把批次写成
+`PARSING`、立即返回。**合并也在后台**（用户 2026-11-03 要求：「合并也挪进后台
+任务，彻底消除上传后的被迫等待时间」）：多份文件先各自改成 `batch_{id}_srcN.pdf`，
+「原文件名 ↔ 暂存文件」写进一份小清单（`storage.write_sources`），后台任务照单
+合并成 `batch_{id}.pdf`、算出页码来源、随即删掉清单与源文件。
+
+后台任务（`service.process_batch`）在独立数据库会话里接着做合并、文字提取、
+OCR、判重和预览。前端凭批次 `id` 轮询详情（`GET /invoices/batches/{id}`，
+必须跳过 GET 缓存），完成后拿到的已经是预览好的 `PENDING` 批次。
 
 解析失败（重复发票、OCR 不可用等）把批次写成 `FAILED`，原因放 `batch.message`；
 失败批次仍可在历史里作废。后台任务随进程消失，所以应用启动时

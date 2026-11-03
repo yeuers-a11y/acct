@@ -354,6 +354,30 @@ def test_接口先返回解析中再由后台任务补齐结果(client, auth, co
     assert body["invoices"][0]["source_file"] in ("10月8日.pdf", "10月9日.pdf")
 
 
+def test_合并也挪到后台_登记时不产生合并件(db, store, configured, admin_user):
+    """上传请求只登记：合并件（batch_N.pdf）要等后台任务跑完才出现。
+
+    用户 2026-11-03：「合并也挪进后台任务，彻底消除上传后的被迫等待时间」。
+    多份文件在登记阶段只有各自的源文件与一份待合并清单，合并与解析都由后台任务做。
+    """
+    staged = [("一.pdf", storage.stage_temp_bytes(_pdf_bytes("inv_a.pdf"))),
+              ("二.pdf", storage.stage_temp_bytes(_pdf_bytes("inv_b.pdf")))]
+    batch = service.stage_batch_from_staged(db, configured.id, admin_user, staged, [])
+    assert batch.status == "PARSING"
+    assert batch.file_path == "", "登记阶段不该已经有合并件"
+    assert not (store / f"batch_{batch.id}.pdf").exists()
+    assert (store / f"batch_{batch.id}_sources.json").exists(), "待合并清单要在"
+    assert len(list(store.glob(f"batch_{batch.id}_src*.pdf"))) == 2
+
+    service.process_batch(batch.id)
+    db.expire_all()
+    row = db.get(InvoiceBatch, batch.id)
+    assert row.status == "PENDING"
+    assert row.file_path == f"batch_{batch.id}.pdf", "后台任务才合并出原件"
+    assert not (store / f"batch_{batch.id}_sources.json").exists()
+    assert not list(store.glob(f"batch_{batch.id}_src*.pdf")), "合并完要清掉源文件"
+
+
 def test_接口_上传完能直接确认生成(client, auth, configured, store):
     """上传结果的批次键必须能直接拿去 commit。
 

@@ -250,10 +250,10 @@ def upload_invoice_batch(request: Request, background: BackgroundTasks,
                 storage.delete(relative)
             db.rollback()
             raise HTTPException(413, str(exc)) from exc
-        batch, spans = service.stage_batch_from_staged(db, book.id, user, staged, skipped)
-        # 响应先返回，解析在本进程的后台线程里继续跑。前端只轮询批次状态；
-        # 耗时的 OCR / 文字提取不再占着这个请求。
-        background.add_task(service.process_batch, batch.id, spans)
+        batch = service.stage_batch_from_staged(db, book.id, user, staged, skipped)
+        # 响应先返回，合并 + 解析都在本进程的后台任务里跑。前端只轮询批次状态；
+        # 耗时的合并 PDF / OCR / 文字提取都不再占着这个请求。
+        background.add_task(service.process_batch, batch.id)
     except UploadTooLarge as exc:
         db.rollback()
         raise HTTPException(413, str(exc)) from exc

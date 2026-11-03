@@ -1504,24 +1504,24 @@ def create_batch_from_staged(db: Session, book_id: int, user: SysUser,
 def stage_batch_from_staged(db: Session, book_id: int, user: SysUser,
                             staged: list[tuple[str, str]],
                             skipped: list[str]
-                            ) -> tuple[InvoiceBatch, list[tuple[str, int, int]]]:
-    """保存并合并原件，返回待后台解析的批次与页码来源。
+                            ) -> InvoiceBatch:
+    """登记这批上传，返回待后台解析的批次。
 
-    这一步故意**不解析**：上传请求只做落盘与合并，响应发出后才跑耗时的
-    文字提取 / OCR / 字段解析。那个页码来源表也随后台任务交过去，不必为了
-    它再加一列数据库字段。
+    这一步故意**不合并也不解析**：上传请求只做落盘与建行，响应发出后，
+    合并、文字提取 / OCR、字段解析都在后台任务里跑（用户 2026-11-03：
+    「合并也挪进后台任务，彻底消除上传后的被迫等待时间」）。
     """
-    batch, spans = _stage_batch(db, book_id, user, staged, skipped)
-    saved_path = batch.file_path
+    batch = _stage_batch(db, book_id, user, staged, skipped)
     try:
         db.commit()
     except Exception:
         db.rollback()
-        if saved_path:
-            storage.delete(saved_path)
+        if batch.file_path:
+            storage.delete(batch.file_path)
+        storage.discard_sources(batch.id)
         raise
     db.refresh(batch)
-    return batch, spans
+    return batch
 
 
 def _create_batch(db: Session, book_id: int, user: SysUser,
@@ -1531,9 +1531,12 @@ def _create_batch(db: Session, book_id: int, user: SysUser,
     保留这条入口是为了内部调用与既有测试；HTTP 上传不再走它，否则用户仍要
     等整批解析完才能拿到响应。
     """
-    batch, spans = _stage_batch(db, book_id, user, staged, skipped)
-    saved_path = batch.file_path
+    batch = _stage_batch(db, book_id, user, staged, skipped)
+    spans: list[tuple[str, int, int]] = []
+    saved_path = ""
     try:
+        spans = _ensure_merged(db, batch)
+        saved_path = batch.file_path
         _parse_staged(db, batch, spans)
         db.commit()
     except _DuplicateInvoice as dup:
@@ -1552,8 +1555,13 @@ def _create_batch(db: Session, book_id: int, user: SysUser,
 
 def _stage_batch(db: Session, book_id: int, user: SysUser,
                  staged: list[tuple[str, str]], skipped: list[str]
-                 ) -> tuple[InvoiceBatch, list[tuple[str, int, int]]]:
-    """把已落盘源文件合并成批次原件；不解析，不提交。"""
+                 ) -> InvoiceBatch:
+    """把已落盘源文件登记成批次；**不在这里合并**，不解析，不提交。
+
+    单份：原文件原样落盘（改名不改内容），没有可合并的。
+    多份：每份改成 ``batch_{id}_srcN.pdf``，并把「原文件名 ↔ 暂存文件」
+    写进一份小清单 —— 后台任务照单合并、算页码来源、合并完删清单。
+    """
     names = [name for name, _ in staged]
     if not staged:
         detail = f"，本次 {len(skipped)} 个文件都不是 PDF：{'、'.join(skipped[:5])}" if skipped else ""
@@ -1564,36 +1572,57 @@ def _stage_batch(db: Session, book_id: int, user: SysUser,
                          status="PARSING", message=message)
     db.add(batch)
     db.flush()
-    saved_path = ""
     staged_paths: list[str] = []
     temps = [relative for _, relative in staged]
     try:
         if len(staged) == 1:
             # 单份：原文件原样落盘，**不重写**（改名不改内容）。
-            saved_path = storage.promote(temps[0], f"batch_{batch.id}.pdf")
+            batch.file_path = storage.promote(temps[0], f"batch_{batch.id}.pdf")
         else:
             staged_paths = [
                 storage.promote(temp, f"batch_{batch.id}_src{index}.pdf")
                 for index, temp in enumerate(temps, start=1)
             ]
-            saved_path = storage.merge_pdfs(list(zip(staged_paths, names)), batch.id)
-        batch.file_path = saved_path
-        spans = _page_sources(names, staged_paths or [saved_path])
-        for relative in staged_paths:
-            storage.delete(relative)
-        staged_paths = []
+            storage.write_sources(batch.id, list(zip(names, staged_paths)))
         db.flush()
-        return batch, spans
+        return batch
     except Exception:
         for relative in staged_paths:
             storage.delete(relative)
         # promote 改的是名字不是复制：源文件列表也清一遍，避免半路失败留下暂存件。
         for relative in temps:
             storage.delete(relative)
-        if saved_path:
-            storage.delete(saved_path)
+        # 单份那一份已经被改名成 batch_N.pdf（上面那句 delete 删的是旧名，删不到它）。
+        if batch.file_path:
+            storage.delete(batch.file_path)
+        storage.discard_sources(batch.id)
         db.rollback()
         raise
+
+
+def _ensure_merged(db: Session, batch: InvoiceBatch) -> list[tuple[str, int, int]]:
+    """把批次原件准备好，返回页码来源（每个源文件在合并后各占哪几页）。
+
+    单份文件在登记时就已就位；多份文件到这里才合并 —— 合并是**上传请求
+    返回之后**才发生的事，用户不必站在那儿等。
+    """
+    if batch.file_path:
+        return _page_sources([batch.filename], [batch.file_path])
+    sources = storage.read_sources(batch.id)
+    if not sources:
+        raise ValueError("这批上传的源文件不在了，无法合并，请重新上传")
+    try:
+        # 先合并再数页：坏文件在 merge_pdfs 里会变成一句点名的人话，
+        # 而数页抛的是 pdfium 的原始异常（用户看不懂，也不知道是哪个文件）。
+        saved = storage.merge_pdfs([(relative, name) for name, relative in sources], batch.id)
+        spans = _page_sources([name for name, _ in sources],
+                              [relative for _, relative in sources])
+    finally:
+        # 合成功合失败都不留源文件：失败时这一批已经没法解析了。
+        storage.discard_sources(batch.id)
+    batch.file_path = saved
+    db.flush()
+    return spans
 
 
 def _parse_staged(db: Session, batch: InvoiceBatch,
@@ -1696,10 +1725,12 @@ def _mark_batch_failed(db: Session, batch_id: int, message: str) -> None:
             storage.delete(saved_path)
         except OSError:
             pass
+    # 还没合并完的源文件（合并本身就失败的那一种）：一并清掉，别占着磁盘。
+    storage.discard_sources(batch_id)
 
 
-def process_batch(batch_id: int, spans: list[tuple[str, int, int]]) -> None:
-    """后台解析一个已保存批次；HTTP 响应早已发出，不占用请求等待。"""
+def process_batch(batch_id: int) -> None:
+    """后台合并并解析一个已保存批次；HTTP 响应早已发出，不占用请求等待。"""
     from app.core.db import SessionLocal, engine
 
     # 锁必须钉在一条**独占借出**的连接上。业务 Session 会 commit / 换事务，
@@ -1713,7 +1744,13 @@ def process_batch(batch_id: int, spans: list[tuple[str, int, int]]) -> None:
                 if batch is None or batch.status != "PARSING":
                     return
                 book_id = batch.book_id
+                spans: list[tuple[str, int, int]] = []
                 try:
+                    spans = _ensure_merged(db, batch)
+                    # 合并结果**先落库**：解析失败时 _mark_batch_failed 要靠
+                    # 这一行找到并删掉合并出来的原件。
+                    db.commit()
+                    db.refresh(batch)
                     _parse_staged(db, batch, spans)
                     # 在同一个事务里先算好预览，再提交。用户轮询到 PENDING 时，
                     # 拿到的已经是可确认的结果，而不是还要再等一次预览。
@@ -1775,6 +1812,9 @@ def fail_interrupted_parses() -> None:
                 storage.delete(path)
             except OSError:
                 pass
+        for batch_id in locked:
+            # 中断在「合并还没做完」的批次：源文件与清单也得清掉。
+            storage.discard_sources(batch_id)
         if locked:
             logger.warning("已收尾 %s 个中断的发票解析批次", len(locked))
 
@@ -2262,6 +2302,7 @@ def discard_batch(db: Session, batch: InvoiceBatch, user: SysUser) -> None:
             storage.delete(batch.file_path)
         except OSError:
             pass
+    storage.discard_sources(batch.id)
     log(db, action="DISCARD_INVOICES", entity="invoice_batch", entity_id=batch.id,
         user=user, book_id=batch.book_id,
         detail=f"作废发票批次并删除记录与原件（{batch.filename}）")

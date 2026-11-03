@@ -1,6 +1,7 @@
 """发票原件的本地文件留存。"""
 from __future__ import annotations
 
+import json
 import os
 import tempfile
 from pathlib import Path
@@ -119,6 +120,48 @@ def merge_pdfs(sources: list[tuple[str, str]], batch_id: int) -> str:
             pass
         raise
     return filename
+
+
+def sources_name(batch_id: int) -> str:
+    return f"batch_{batch_id}_sources.json"
+
+
+def write_sources(batch_id: int, sources: list[tuple[str, str]]) -> None:
+    """记下「上传时的文件名 ↔ 暂存文件」，等后台任务来合并。
+
+    合并挪到后台任务之后（用户 2026-11-03：上传后不许再等合并），而**原始
+    文件名只在这份清单里有** —— 合并完就算页码来源，随即删掉。
+    """
+    path_for(sources_name(batch_id)).write_text(
+        json.dumps([{"name": name, "file": relative} for name, relative in sources],
+                   ensure_ascii=False),
+        encoding="utf-8")
+
+
+def read_sources(batch_id: int) -> list[tuple[str, str]]:
+    """读回那份清单；没有或读坏了就当没有源文件。"""
+    try:
+        raw = json.loads(path_for(sources_name(batch_id)).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(raw, list):
+        return []
+    return [(str(item.get("name") or ""), str(item["file"]))
+            for item in raw if isinstance(item, dict) and item.get("file")]
+
+
+def discard_sources(batch_id: int) -> None:
+    """清掉还没合并的源文件与清单。
+
+    合并完、合并失败、批次作废、服务重启收尾 —— 四条路都要调它，
+    否则源文件会一直占着磁盘。清源文件按名字扫一遍：清单可能刚好没写成。
+    """
+    delete(sources_name(batch_id))
+    for path in root().glob(f"batch_{batch_id}_src*.pdf"):
+        try:
+            path.unlink()
+        except OSError:
+            pass
 
 
 def path_for(relative_path: str) -> Path:
