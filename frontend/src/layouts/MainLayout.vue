@@ -299,6 +299,17 @@ async function refreshView() {
 /** 当前标签页 / 侧栏高亮的 key —— 凭证三种路由共用一个入口，所以不能直接用 route.name */
 const activeKey = computed(() => menuKeyOf(route.name))
 
+// 收起会话到期或 403：先把当前数据页的标签收掉，再回公开账套列表。
+// 凭证页 URL 里没有账套 id，单靠标签路径判断不出它属于哪本账，所以这里
+// 只认当前标签 —— 这正是会话结束时唯一确定要撤走的那一页。
+watch(() => store.archiveExitPending, (pending) => {
+  if (!pending) return
+  store.archiveExitPending = false
+  if (route.name === 'books') return
+  if (activeKey.value) tabs.close(activeKey.value, activeKey.value)
+  void router.replace({ name: 'books' })
+})
+
 /** 当前该亮哪个顶部模块：以当前路由在菜单里的归属为准，而不是记住上次点的那个。
  *  记住会出岔子：手敲地址栏进 /users 时顶部还亮着「凭证处理」，侧栏也跟着空。 */
 const activeModuleObj = computed(

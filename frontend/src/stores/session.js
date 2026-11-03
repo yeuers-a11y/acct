@@ -292,7 +292,9 @@ const useSessionStoreBase = defineStore('session', {
     archivedBooks: [],
     archiveUntil: 0,
     archiveSessionMs: 0,
-    archiveSessionRemote: false
+    archiveSessionRemote: false,
+    /** 会话到期/403 后，MainLayout 据此把当前页带回账套管理。 */
+    archiveExitPending: false
     }
   },
   getters: {
@@ -764,6 +766,13 @@ const useSessionStoreBase = defineStore('session', {
         merged[b.id] = y != null ? { ...prev, [y]: b.init } : prev
       }
       this.initByBook = merged
+      // 收起态没有出现在公开 bootstrap 里。当前正看收起账套时，
+      // 这一份结果只能刷新公开列表，不能把当前账套/期间顶回公开账。
+      if (this.archivedMode && this.isArchivedBook(this.bookId)) {
+        this.contextStatus = 'ready'
+        writeContextSnapshot(this)
+        return
+      }
       const wantedBook = Number(data.selected_book_id || this.bookId || 0)
       const nextBook = this.books.find((book) => book.id === wantedBook) || this.books[0]
       this.bookId = nextBook?.id || 0
@@ -886,6 +895,7 @@ const useSessionStoreBase = defineStore('session', {
       this.archiveSessionMs = 0
       this.archiveLimits = null
       this.archiveSessionRemote = false
+      this.archiveExitPending = false
       this.disarmArchiveWatch()
       // 下一个人登录时重新问一次阈值。
       archiveLimitAsked.delete(this)
@@ -1193,9 +1203,13 @@ const useSessionStoreBase = defineStore('session', {
       try {
         list = await bookApi.listArchivedBooks()
       } catch {
+        await this.closeArchiveSession()
         return false
       }
-      if (!Array.isArray(list) || !list.length) return false
+      if (!Array.isArray(list) || !list.length) {
+        await this.closeArchiveSession()
+        return false
+      }
       const openedAt = Date.now()
       this.enterArchivedMode(list, until, until > openedAt ? until - openedAt : 0)
       return true
@@ -1208,8 +1222,23 @@ const useSessionStoreBase = defineStore('session', {
       this.archiveUntil = until || 0
       this.archiveSessionMs = sessionMs || 0
       this.archiveCount = this.archivedBooks.length
+      this.archiveExitPending = false
       this.armArchiveWatch()
       writeContextSnapshot(this)
+    },
+
+    /** 收起列表里的账套被改名、删除或初始化后，重新取那一批。 */
+    async refreshArchivedBooks() {
+      if (!this.archivedMode) return []
+      const list = await bookApi.listArchivedBooks()
+      this.archivedBooks = Array.isArray(list) ? list : []
+      this.archiveCount = this.archivedBooks.length
+      // 当前这本被删掉了：还有收起账套就落到第一本，否则退回公开列表。
+      if (!this.archivedBooks.some((b) => b.id === this.bookId)) {
+        if (this.archivedBooks.length) await this.setBook(this.archivedBooks[0].id)
+        else await this.exitArchivedMode()
+      }
+      return this.archivedBooks
     },
 
     /**
@@ -1223,6 +1252,7 @@ const useSessionStoreBase = defineStore('session', {
      */
     async exitArchivedMode(opts = {}) {
       const ids = (this.archivedBooks || []).map((b) => b.id)
+      if (opts.toBooks) this.archiveExitPending = true
       this.archivedMode = false
       this.archivedBooks = []
       this.archiveUntil = 0
@@ -1231,7 +1261,8 @@ const useSessionStoreBase = defineStore('session', {
       // 缓存里还留着那一批的数据 —— 不清的话，撤走之后页面照样渲染它。
       for (const id of ids) queryCache.remove({ scope: 'book', bookId: id })
       let switched = false
-      if (ids.includes(this.bookId)) {
+      const currentMissing = this.bookId && !this.books.some((b) => b.id === this.bookId)
+      if (!opts.keepCurrentBook && (ids.includes(this.bookId) || currentMissing)) {
         const next = this.books.find((b) => !ids.includes(b.id))
         this.bookId = next?.id || 0
         this.periods = []
@@ -1269,7 +1300,7 @@ const useSessionStoreBase = defineStore('session', {
       if (!this.archiveUntil) return false
       if (Date.now() < this.archiveUntil) return false
       // 退出那一段要拉期间，是异步的 —— 这里只报「到期了」这个事实。
-      void this.exitArchivedMode().catch(() => {})
+      void this.exitArchivedMode({ toBooks: true }).catch(() => {})
       return true
     },
 

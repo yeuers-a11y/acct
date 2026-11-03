@@ -236,6 +236,7 @@ await ta('到期：撤走、清缓存、换账套', async () => {
   assert.equal(s.archivedMode, false)
   assert.deepEqual(s.archivedBooks, [])
   assert.equal(s.bookId, 1, '当前账套还指着收着的那本')
+  assert.equal(s.archiveExitPending, true, '没有要求回账套列表')
   assert.equal(queryCache.peek('archived-key'), null, '缓存没清')
 })
 
@@ -295,6 +296,55 @@ await ta('刷新列表：不清掉正看着的那本', async () => {
   assert.equal(s.bookId, 9, '正看着的那本被清掉了')
 })
 
+await ta('公开 bootstrap：不把收起态的当前账套顶掉', async () => {
+  const s = fresh({
+    user: { id: 1 },
+    books: [{ id: 1, role: 'OWNER', years: [] }],
+    bookId: 9,
+    periods: [{ id: 91, year: 2026, month: 1, locked: false }],
+    periodId: 91,
+    periodsBookId: 9
+  })
+  s.enterArchivedMode([{ id: 9, role: 'OWNER', years: [] }], Date.now() + 50000, 100000)
+  s.applyBootstrap({
+    user: { id: 1 },
+    books: [{ id: 1, role: 'OWNER', years: [] }],
+    periods: [{ id: 11, year: 2026, month: 2, locked: false }],
+    selected_book_id: 1,
+    selected_period_id: 11,
+    archived_count: 1
+  })
+  assert.equal(s.archivedMode, true)
+  assert.equal(s.bookId, 9, '当前账套被公开 bootstrap 顶掉了')
+  assert.equal(s.periodId, 91, '当前期间被公开 bootstrap 顶掉了')
+})
+
+await ta('收起列表刷新：改名/删除后跟着更新', async () => {
+  archived = [{ id: 9, role: 'OWNER' }, { id: 10, role: 'OWNER' }]
+  const s = fresh({ books: [{ id: 1, role: 'OWNER' }], bookId: 9 })
+  s.enterArchivedMode([{ id: 9, role: 'OWNER' }, { id: 10, role: 'OWNER' }], Date.now() + 50000, 100000)
+  await s.refreshArchivedBooks()
+  assert.deepEqual(s.archivedBooks.map((b) => b.id), [9, 10])
+
+  archived = [{ id: 10, role: 'OWNER' }]
+  await s.refreshArchivedBooks()
+  assert.equal(s.bookId, 10, '当前这本被删后没落到下一本')
+  assert.equal(s.archivedMode, true)
+
+  archived = []
+  await s.refreshArchivedBooks()
+  assert.equal(s.archivedMode, false)
+  assert.equal(s.bookId, 1, '没有收起账套后没退回公开账')
+})
+
+await ta('放回最后一本：当前账套不先跳走', async () => {
+  const s = fresh({ books: [{ id: 1, role: 'OWNER' }], bookId: 9 })
+  s.enterArchivedMode([{ id: 9, role: 'OWNER' }], Date.now() + 50000, 100000)
+  await s.exitArchivedMode({ keepCurrentBook: true })
+  assert.equal(s.archivedMode, false)
+  assert.equal(s.bookId, 9, '放回的那本还没进公开列表就被切走了')
+})
+
 await ta('跟那一本无关的请求：不关会话', async () => {
   calls.length = 0
   const s = fresh({ books: [{ id: 1, role: 'OWNER' }], bookId: 1 })
@@ -340,6 +390,23 @@ t('界面上不出现那两个词', () => {
   const tpl = (src) => src.slice(src.indexOf('<template>'), src.indexOf('</template>'))
   assert.doesNotMatch(tpl(BOOKS), /隐藏|归档/)
   assert.doesNotMatch(tpl(LAYOUT), /隐藏|归档/)
+})
+
+t('放回列表不按写权限藏起来', () => {
+  const tpl = BOOKS.slice(BOOKS.indexOf('<template>'), BOOKS.indexOf('</template>'))
+  assert.match(tpl, /v-if="store\.archivedMode"\s+class="tile-action restore-book-button"/)
+  assert.doesNotMatch(tpl, /canWriteRole\(row\.role\)/)
+})
+
+t('收起列表内的编辑与初始化会刷新那一批', () => {
+  assert.match(blockOf(BOOKS, 'async function onInitUpdated'), /refreshArchivedBooks/)
+  assert.match(blockOf(BOOKS, 'async function submitEdit'), /refreshArchivedBooks/)
+  assert.match(blockOf(BOOKS, 'async function restoreBook'), /keepCurrentBook: true/)
+})
+
+t('到期后由布局回账套管理', () => {
+  const watcher = blockOf(LAYOUT, 'watch(() => store.archiveExitPending')
+  assert.match(watcher, /router\.replace\(\{ name: 'books' \}\)/)
 })
 
 /** 源码里的 .js 全文与 .vue 的脚本段。 */

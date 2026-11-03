@@ -45,7 +45,7 @@ onMfaReauth(() => session.requestMfaReauth())
 
 // 会话到期时的善后：退回公开的那一批账套。client.js 不能直接 import store
 // （那是环），所以在这里注入。
-onArchiveExpired(() => { session.exitArchivedMode().catch(() => {}) })
+onArchiveExpired(() => { session.exitArchivedMode({ toBooks: true }).catch(() => {}) })
 
 // 一趟指向某本账的请求：先看会话有没有过期，用得上就续上。
 onArchiveActivity((bookId) => session.touchArchiveActivity(bookId))

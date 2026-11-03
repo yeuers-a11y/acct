@@ -4898,6 +4898,25 @@ periodsReady   =  periodsBookId === bookId   （当前账套的期间到位了�
 就成了「拿上一本账的条件查这一本账」。这条的口径与做法见
 「凭证列表：筛选按全部期间」那节（判定在 `utils/filterScope.js`）。
 
+#### 收起账套：它是第二套上下文，不是公开列表的临时筛选
+
+账套收起后不进入公开的 `/api/books`、`/api/bootstrap`、`/auth/me`，但当前
+正看着收起账套时，它仍然是完整的账套上下文。四条不变量：
+
+- **公开 bootstrap 不能顶掉收起态。** `applyBootstrap()` 只刷新公开列表、
+  归档数量和用户信息；若当前 `bookId` 属于 `archivedBooks`，当前账套与期间
+  原样保留。否则刷新当前页或重新进入账套管理就会悄悄切到另一本公开账。
+- **会话到期/403 必须真的回公开列表。** store 置 `archiveExitPending`，
+  `MainLayout` 收掉当前数据页标签并 `replace` 到账套管理。不能只换
+  `bookId` 却把用户留在旧凭证路由上。
+- **放回列表是个人显示状态，不是账套写权限。** 只读用户也能把收起的账套
+  放回自己的列表；入口不能按 `OWNER/ACCOUNTANT` 过滤。
+- **收起列表自己的数据要自己刷新。** 改名、删除、初始化完成后不能只刷新
+  公开 `books`；收起态必须重新拉 `/api/books/archived`。当前这本被删时落到
+  下一本收起账套，一本不剩再退出收起态。
+
+回归测试：`frontend/tests/book_list_slot.test.mjs`。
+
 ---
 
 ### §1.8 应用级查询缓存：写完之后读到的必须是写之后的值

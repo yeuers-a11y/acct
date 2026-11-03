@@ -55,7 +55,7 @@
           <div class="book-tile-side">
             <!-- 只在已结转时提示；未结转是常态，不必挂标签占版面 -->
             <el-tag v-if="yearOf(row).carried" type="info" size="small">已结转</el-tag>
-            <el-button v-if="store.archivedMode && store.canWriteRole(row.role)"
+            <el-button v-if="store.archivedMode"
                        class="tile-action restore-book-button" @click="restoreBook(row)">
               放回列表
             </el-button>
@@ -332,7 +332,7 @@ async function restoreBook(row) {
     store.setArchiveCount(res?.archived_count)
     store.archivedBooks = store.archivedBooks.filter((b) => b.id !== row.id)
     // 一本都不剩了就回到公开的那一批。
-    if (!store.archivedBooks.length) await store.exitArchivedMode()
+    if (!store.archivedBooks.length) await store.exitArchivedMode({ keepCurrentBook: true })
     await store.loadBooks()
     ElMessage.success('已放回列表')
   } catch (e) {
@@ -395,7 +395,8 @@ async function openInit(row) {
 
 /** 向导里做完一步：把账套列表整体拉一遍（向导只更新了那一个账套的 init） */
 async function onInitUpdated() {
-  await store.loadBooks()
+  if (store.archivedMode) await store.refreshArchivedBooks()
+  else await store.loadBooks()
 }
 
 async function submit() {
@@ -491,7 +492,8 @@ async function submitEdit() {
   saving.value = true
   try {
     const res = await api.updateBook(editTarget.value.id, { ...editForm })
-    await store.loadBooks()
+    if (store.archivedMode) await store.refreshArchivedBooks()
+    else await store.loadBooks()
     editVisible.value = false
     // 账套名改成「删除」时，**账套本身没了** —— 不是改了个名。
     // 那时磁贴会从列表里消失，提示一句「账套已删除」，

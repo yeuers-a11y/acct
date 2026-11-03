@@ -5,7 +5,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-const ROOT = fileURLToPath(new URL('../../frontend/dist/', import.meta.url))
+const ROOT = fs.realpathSync(fileURLToPath(new URL('../../frontend/dist/', import.meta.url)))
 const PORT = Number(process.argv[2] || 5180)
 
 const TYPES = {
@@ -25,9 +25,13 @@ http.createServer((req, res) => {
     req.pipe(p)
     return
   }
-  const clean = decodeURIComponent(req.url.split('?')[0])
-  let file = path.join(ROOT, clean)
+  let clean = req.url.split('?')[0]
+  try { clean = decodeURIComponent(clean) } catch { res.writeHead(400); res.end(); return }
+  let file = path.resolve(ROOT, clean.replace(/^[/\\]+/, ''))
+  if (!(file === ROOT || file.startsWith(ROOT + path.sep))) { res.writeHead(404); res.end(); return }
   if (!fs.existsSync(file) || fs.statSync(file).isDirectory()) file = path.join(ROOT, 'index.html')
+  file = fs.realpathSync(file)
+  if (!(file === ROOT || file.startsWith(ROOT + path.sep))) { res.writeHead(404); res.end(); return }
   const ext = path.extname(file)
   res.writeHead(200, { 'Content-Type': TYPES[ext] || 'application/octet-stream' })
   fs.createReadStream(file).pipe(res)
