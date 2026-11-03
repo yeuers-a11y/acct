@@ -12,6 +12,74 @@
 
 ---
 
+## 2026-11-03 · `cde822ecf44c` → 生产机 43.138.178.174（发票合并挪进后台 + 科目面板分类复位）
+
+**版本**：`cde822ecf44c`（分支 `master`，提交 `cde822ecf44c49235afca1f024da429482c68cf8`；含前一条 `cce4c54`）
+**产物**：GitHub Actions `41621257316`（CI 构建后下载并校验；后端 396 / 前端 324 / 发布 34 个成员）
+**发布结果**：✅ 成功，退出码 0（`/root/deploy-cde822ecf44c.exit`），日志 `/root/deploy-cde822ecf44c.log`
+**schema**：未变，仍是 `0050_book_archive (head)`；迁移前备份 `.releases/20261103-185449/database-before-migration.sql`（24,660,960 字节）
+
+### 改了什么
+
+这一版装了两条：
+
+1. **合并 PDF 也挪进后台任务**（`cde822e`，用户 2026-11-03 要求「彻底消除上传后的
+   被迫等待时间」）。原先解析进了后台，合并还留在上传请求里：几十份 PDF 合成一份
+   要几十秒，按钮一直转圈。现在上传请求只做落盘 + 建批次行就返回；多份文件先各自
+   改成 `batch_{id}_srcN.pdf`，「原文件名 ↔ 暂存文件」写进一份小清单
+   （`storage.write_sources`），后台任务 `process_batch` 照单合并、算页码来源、
+   删清单与源文件，再解析、预览。合并结果先落库，解析失败时 `_mark_batch_failed`
+   靠它找到并删掉原件。源文件在四条路上都清：合并完、合并失败、批次作废、
+   服务重启收尾（`fail_interrupted_parses`）。
+2. **科目面板每次打开都回到「全部」分类**（`cce4c54`，用户报的现象：第一行选了
+   「负债」，点「增加凭证」接着记下一张，第一行还留在「负债」）。根因是同一条
+   路由记录不重挂、分录行按下标做 key，`SubjectPicker` 是同一个实例。两条复位：
+   开面板时（仅当面板原来收着）与这一格科目被清空时。
+
+### 闸门
+
+| 闸门 | 结果 |
+|---|---|
+| CI `41621257316` | ✅ 全部 7 个 job 通过 |
+| 后端全量 pytest（CI） | ✅ **4205 passed / 136 skipped / 0 failed** |
+| 前端测试 + 构建（CI） | ✅ **309 tests**（290 pass / 19 skip / 0 fail）；`npm run check` 229 个文件；build 成功 |
+| 文档三闸（CI） | ✅ 目录链接 44 条、断链 0；段号契约全部命中 |
+| 发布脚本沙箱演练（CI） | ✅ 通过 |
+| 产物洁净性 | ✅ 无 AppleDouble / `.DS_Store` / `__pycache__`，`SHA256SUMS` 本地与生产机各校验一遍都通过 |
+| 产物一致性 | ✅ `manifest.txt`：`sha=cde822ecf44c`、`ref=master`、`commit` 与本次发布一致 |
+| 发布前 `--check-only` 预演 | ✅ 通过（依赖、锁文件、磁盘 43G 正常），退出码 0 |
+
+### 发布过程
+
+发布脚本 7 步全部跑完（18:54:49 → 18:55:14，退出码 0）。发布目录
+`/www/wwwroot/acct.xins.live/.releases/20261103-185449`，前端 `frontend/dist` →
+`releases/dist-cde822ecf44c-20261103-185449`，`runtime-config.js` 版本 `cde822ecf44c`。
+
+### 生产验证
+
+- `cwq-api` active，`NRestarts=0`；内网与公网 `/api/health` 都是 200
+- 3 个改动的后端文件（`app/api/invoices.py`、`app/invoice/service.py`、
+  `app/invoice/storage.py`）在生产机的 sha256 与提交逐个一致
+- `alembic current` = `0050_book_archive (head)`
+- 三个插件 `periodic` / `reimburse` / `sharedcard` 均为 **READY**（发布后体检自带）
+- 四个定时器在跑；磁盘剩余 43G
+- 账务基线发版前后**逐项相同**：16 本账、11259 个科目、648 个期间、9696 张凭证、
+  41437 条分录；借贷各 `424867522.71`，不平衡凭证 0；`archived=0`、
+  `archive_hits=1`、`archive_at` 非空 1；发票批次 20 个，`PARSING` 0、`FAILED` 0
+
+### 已知问题 / 限制
+
+- **没有在生产真的传一次多份 PDF** 去走「上传 → 后台合并 → 后台解析」：那会写批次与
+  发票记录，验收要求是不污染生产数据。合并挪进后台这条路由新的单测
+  （登记阶段只有源文件与清单，合并件要等后台任务跑完才出现）+ 现有 24 条上传接口
+  测试覆盖，部署后的代码也逐个 sha256 核对过；真实链路的第一次验证要等下一次
+  正常业务上传。
+- 后台任务随进程消失：合并或解析到一半重启，遗留的 `PARSING` 批次会被
+  `fail_interrupted_parses()` 标成 `FAILED`，源文件与清单一起清掉，用户需要重新上传。
+- 本次没有写入任何账簿数据。
+
+---
+
 ## 2026-11-03 · `8e8be6285c32` → 生产机 43.138.178.174（发票上传按钮：改成「上传」，成功即提示）
 
 **版本**：`8e8be6285c32`（分支 `master`，提交 `8e8be6285c327495caaf248fe698ea001f1bae66`）
