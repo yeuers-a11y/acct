@@ -11,11 +11,15 @@
         <div v-if="isComprehensive" class="ledger-toolbar__group ledger-toolbar__group--range">
           <span class="ledger-toolbar__label">子科目范围</span>
           <el-select v-model="fromSubjectId" class="ledger-range-select" @change="onFromSubjectChange">
-            <el-option v-for="s in rangeSubjects" :key="s.id" :label="s.name" :value="s.id" />
+            <el-option-group v-for="g in rangeGroups" :key="g.id" :label="g.name">
+              <el-option v-for="s in g.items" :key="s.id" :label="s.name" :value="s.id" />
+            </el-option-group>
           </el-select>
           <span class="ledger-toolbar__separator">至</span>
           <el-select v-model="toSubjectId" class="ledger-range-select" @change="onToSubjectChange">
-            <el-option v-for="s in rangeSubjects" :key="s.id" :label="s.name" :value="s.id" />
+            <el-option-group v-for="g in rangeGroups" :key="g.id" :label="g.name">
+              <el-option v-for="s in g.items" :key="s.id" :label="s.name" :value="s.id" />
+            </el-option-group>
           </el-select>
         </div>
       </div>
@@ -122,6 +126,7 @@ import { fmt } from '@/utils/format'
 import {
   LEDGER_PRINT_RANGES, PRINT_RANGE_CURRENT, SKIP_EMPTY_DEFAULT, ledgerPrintParams,
 } from '@/utils/ledgerPrint'
+import { alignRangeEnds, buildRangeGroups } from '@/utils/subjectRange'
 
 const store = useSessionStore()
 const router = useRouter()
@@ -175,8 +180,24 @@ const fromId = ref(store.periodId)
 const toId = ref(store.periodId)
 const data = ref({ rows: [] })
 const selectedSubject = computed(() => subjects.value.find((s) => s.id === subjectId.value))
-const rangeSubjects = computed(() => selectedSubject.value?.children || [])
-const isComprehensive = computed(() => rangeSubjects.value.length > 0)
+/**
+ * 范围下拉按**上级科目**分组：组内就是同一级。
+ *
+ * 以前只列直接下级（用户 2026-11-03 批注：「明细账子科目只支持到2级科目，
+ * 那我想查更详细的范围怎么办？要更细一些，每一级子科目都要可选」）——
+ * 要看三级科目只能先把「科目」切到那个二级科目去，父科目一换，整本账的
+ * 上下文跟着变了。现在每一级都在下拉里，组名就是它们的上级科目。
+ */
+const rangeGroups = computed(() => buildRangeGroups(subjects.value, subjectId.value))
+/** 全部下级（任意层级），按科目表顺序。 */
+const rangeSubjects = computed(() => rangeGroups.value.flatMap((g) => g.items))
+/** 直接下级 —— 默认范围就是这一段。 */
+const childSubjects = computed(() => {
+  const root = selectedSubject.value
+  if (!root) return []
+  return rangeGroups.value.find((g) => g.id === root.id)?.items || []
+})
+const isComprehensive = computed(() => childSubjects.value.length > 0)
 const periodLabel = computed(() => {
   const from = data.value.from_period?.slice(5, 7)
   const to = data.value.to_period?.slice(5, 7)
@@ -292,8 +313,8 @@ function onPeriodChange(which) {
 }
 
 function resetSubjectRange() {
-  fromSubjectId.value = rangeSubjects.value[0]?.id ?? null
-  toSubjectId.value = rangeSubjects.value.at(-1)?.id ?? null
+  fromSubjectId.value = childSubjects.value[0]?.id ?? null
+  toSubjectId.value = childSubjects.value.at(-1)?.id ?? null
 }
 
 /**
@@ -303,10 +324,15 @@ function resetSubjectRange() {
  *  不属于当前科目的（换了科目、换了年度）才补回整段。
  */
 function alignSubjectRange() {
-  const kids = rangeSubjects.value
+  const kids = childSubjects.value
   if (!kids.length) { fromSubjectId.value = null; toSubjectId.value = null; return }
-  if (!kids.some((s) => s.id === fromSubjectId.value)) fromSubjectId.value = kids[0].id
-  if (!kids.some((s) => s.id === toSubjectId.value)) toSubjectId.value = kids[kids.length - 1].id
+  if (!rangeSubjects.value.some((s) => s.id === fromSubjectId.value)) fromSubjectId.value = kids[0].id
+  if (!rangeSubjects.value.some((s) => s.id === toSubjectId.value)) toSubjectId.value = kids[kids.length - 1].id
+  // URL 里带来的一对可能来自不同的支 —— 两端必须同一级
+  const fixed = alignRangeEnds(subjects.value, rangeGroups.value,
+    fromSubjectId.value, toSubjectId.value, 'from')
+  fromSubjectId.value = fixed.fromId
+  toSubjectId.value = fixed.toId
 }
 
 function onSubjectChange() {
@@ -314,17 +340,26 @@ function onSubjectChange() {
   page.value = 1; load()
 }
 
+/**
+ * 两端必须**同一支**（同一个上级科目 ⇒ 同一级，用户 2026-11-03 批注）。
+ *
+ * 用户动了哪一头，另一头就跟到那一支去 —— 与倒置时「带过去」是同一个做法。
+ * 跨支的区间后端直接 400，屏幕上让它先动起来比弹一条红提示有用。
+ */
+function alignRangeEndsHere(changed) {
+  const fixed = alignRangeEnds(subjects.value, rangeGroups.value,
+    fromSubjectId.value, toSubjectId.value, changed)
+  fromSubjectId.value = fixed.fromId
+  toSubjectId.value = fixed.toId
+}
+
 function onFromSubjectChange() {
-  const start = rangeSubjects.value.findIndex((s) => s.id === fromSubjectId.value)
-  const end = rangeSubjects.value.findIndex((s) => s.id === toSubjectId.value)
-  if (start > end) toSubjectId.value = fromSubjectId.value
+  alignRangeEndsHere('from')
   page.value = 1; load()
 }
 
 function onToSubjectChange() {
-  const start = rangeSubjects.value.findIndex((s) => s.id === fromSubjectId.value)
-  const end = rangeSubjects.value.findIndex((s) => s.id === toSubjectId.value)
-  if (end < start) fromSubjectId.value = toSubjectId.value
+  alignRangeEndsHere('to')
   page.value = 1; load()
 }
 

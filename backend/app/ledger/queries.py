@@ -195,6 +195,58 @@ def subject_of_book(db: Session, book_id: int, subject_id: int,
     return subject
 
 
+def _subject_range(
+    db: Session, book_id: int, year: int, root: Subject,
+    children: dict[int, list[Subject]], by_id: dict[int, Subject],
+    from_subject_id: int | None, to_subject_id: int | None,
+) -> tuple[Subject, Subject, list[Subject]]:
+    """「子科目范围」的两端 → (起始科目, 结束科目, 选中的那一组科目)。
+
+    **两端可以落在任意一级**，不再只认所选科目的直接下级（用户 2026-11-03
+    批注：「明细账子科目只支持到2级科目，那我想查更详细的范围怎么办？
+    要更细一些，每一级子科目都要可选」）。以前要查三级科目，只能先把
+    「科目」切到那个二级科目去 —— 父科目一换，整本账的上下文跟着变了。
+
+    **两端必须同一级**（同一条批注）：跨级的两个科目之间没有可比的大小
+    关系，「从三级到二级」是一个没有定义的区间。
+
+    选中的那一组 = 所选科目子树里、**同一级**、落在起止之间的全部科目
+    （先序遍历，与科目表顺序一致）。只给了一头时，另一头取同一级的头/尾。
+    """
+    order: list[Subject] = []
+
+    def walk(node: Subject) -> None:
+        for child in children.get(node.id, []):
+            order.append(child)
+            walk(child)
+
+    walk(root)
+    position = {s.id: i for i, s in enumerate(order)}
+
+    start = (subject_of_book(db, book_id, from_subject_id, year=year)
+             if from_subject_id else None)
+    end = (subject_of_book(db, book_id, to_subject_id, year=year)
+           if to_subject_id else None)
+    for node in (start, end):
+        if node is not None and node.id not in position:
+            raise HTTPException(400, "起止科目必须是所选科目的下级科目")
+    if start is None and end is None:
+        kids = children.get(root.id, [])
+        return kids[0], kids[-1], list(kids)
+    level = (start or end).level
+    if start is None:
+        start = next((s for s in order if s.level == level), end)
+    if end is None:
+        end = next((s for s in reversed(order) if s.level == level), start)
+    if start.level != end.level:
+        raise HTTPException(400, "起止科目必须处于同一级")
+    if position[start.id] > position[end.id]:
+        raise HTTPException(400, "起始科目不能排在结束科目之后")
+    selected = [s for s in order[position[start.id]:position[end.id] + 1]
+                if s.level == level]
+    return start, end, selected
+
+
 def _detail_account_rows(
     node: Subject,
     *,
@@ -334,29 +386,38 @@ def detail_ledger(
 
     comprehensive = bool(children.get(subject.id))
     selected_branches: list[Subject] = []
+    range_start = range_end = None
     if comprehensive:
-        siblings = children[subject.id]
-        start_subject = subject_of_book(db, book_id, from_subject_id, year=year) if from_subject_id else siblings[0]
-        end_subject = subject_of_book(db, book_id, to_subject_id, year=year) if to_subject_id else siblings[-1]
-        if start_subject.parent_id != subject.id or end_subject.parent_id != subject.id:
-            raise HTTPException(400, "起止科目必须是所选父科目的直接下级科目")
-        sibling_index = {s.id: i for i, s in enumerate(siblings)}
-        start_index = sibling_index[start_subject.id]
-        end_index = sibling_index[end_subject.id]
-        if start_index > end_index:
-            raise HTTPException(400, "起始科目不能排在结束科目之后")
-        selected_branches = siblings[start_index:end_index + 1]
-    else:
-        if from_subject_id is not None or to_subject_id is not None:
-            raise HTTPException(400, "起止科目范围仅适用于有下级科目的父科目")
+        range_start, range_end, selected_branches = _subject_range(
+            db, book_id, year, subject, children, by_id,
+            from_subject_id, to_subject_id)
+    elif from_subject_id is not None or to_subject_id is not None:
+        raise HTTPException(400, "起止科目范围仅适用于有下级科目的父科目")
 
     included_nodes: set[int] = set()
     selected_leaf_ids: list[int] = []
     branch_order: dict[int, list[Subject]] = {}
 
+    # **树要保留哪些节点**：选中的那些，加上它们的祖先（中间那一层）。
+    #
+    # 范围落在第三级时，「1002 → 100201 → 10020101」这条链上的 100201
+    # 仍要留在树上（它自己那一行是父科目的小计），但 100201 底下的
+    # 10020102 不在范围内 —— 不能进树，否则期初会漏进来。
+    keep: set[int] = {subject.id}
+    selected_ids = {s.id for s in selected_branches}
+    for node in selected_branches:
+        parent = by_id.get(node.parent_id) if node.parent_id else None
+        while parent is not None and parent.id != subject.id:
+            keep.add(parent.id)
+            parent = by_id.get(parent.parent_id) if parent.parent_id else None
+    keep |= selected_ids
+
     def collect(node: Subject) -> None:
         included_nodes.add(node.id)
-        node_children = children.get(node.id, [])
+        # 选中的那一支 **整支**留下（它的下级全在范围内）；
+        # 中间层只留下通往范围内科目的那一条。
+        node_children = (children.get(node.id, []) if node.id in selected_ids
+                         else [c for c in children.get(node.id, []) if c.id in keep])
         branch_order[node.id] = node_children
         if not node_children:
             selected_leaf_ids.append(node.id)
@@ -365,11 +426,10 @@ def detail_ledger(
             collect(child)
 
     included_nodes.add(subject.id)
-    branch_order[subject.id] = selected_branches if comprehensive else []
     if comprehensive:
-        for branch in selected_branches:
-            collect(branch)
+        collect(subject)
     else:
+        branch_order[subject.id] = []
         selected_leaf_ids = [subject.id]
 
     # ---- 跨年区间：科目表每个年度各有一份 --------------------------------
@@ -500,10 +560,10 @@ def detail_ledger(
     range_info = None
     if comprehensive:
         range_info = {
-            "from": {"id": selected_branches[0].id, "code": selected_branches[0].code,
-                     "name": selected_branches[0].name},
-            "to": {"id": selected_branches[-1].id, "code": selected_branches[-1].code,
-                   "name": selected_branches[-1].name},
+            "from": {"id": range_start.id, "code": range_start.code,
+                     "name": range_start.name},
+            "to": {"id": range_end.id, "code": range_end.code,
+                   "name": range_end.name},
         }
 
     return {
@@ -551,6 +611,7 @@ def detail_ledger_groups(
     """
     tree = subject_tree(db, book_id, year)
     children: dict[int, list[Subject]] = defaultdict(list)
+    by_id = {s.id: s for s in tree}
     for s in tree:
         if s.parent_id:
             children[s.parent_id].append(s)
@@ -576,17 +637,11 @@ def detail_ledger_groups(
         kids = children.get(root.id, [])
         if not kids:
             return [{"subject": root, "leaves": [root], "comprehensive": False}]
-        start = (subject_of_book(db, book_id, from_subject_id, year=year)
-                 if from_subject_id else kids[0])
-        end = (subject_of_book(db, book_id, to_subject_id, year=year)
-               if to_subject_id else kids[-1])
-        if start.parent_id != root.id or end.parent_id != root.id:
-            raise HTTPException(400, "起止科目必须是所选父科目的直接下级科目")
-        index = {s.id: i for i, s in enumerate(kids)}
-        if index[start.id] > index[end.id]:
-            raise HTTPException(400, "起始科目不能排在结束科目之后")
+        _, _, selected = _subject_range(
+            db, book_id, year, root, children, by_id,
+            from_subject_id, to_subject_id)
         leaves: list[Subject] = []
-        for branch in kids[index[start.id]:index[end.id] + 1]:
+        for branch in selected:
             leaves.extend(leaves_of(branch))
         return [{"subject": root, "leaves": leaves, "comprehensive": True}]
 
