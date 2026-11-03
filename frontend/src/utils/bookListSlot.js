@@ -22,6 +22,18 @@ export function resetTaps() {
 }
 
 /**
+ * 顶栏账套下拉的选项：公开列表 + 当前正在看的收起账套。
+ *
+ * 收起账套不在公开 books 里，只渲染 books 会让 el-select 把当前值显示成裸 id。
+ * 只补当前这一本，不把整批收起账套塞进公开上下文。
+ */
+export function bookSelectOptions(books, currentBook) {
+  const rows = Array.isArray(books) ? books : []
+  if (!currentBook || rows.some((b) => b.id === currentBook.id)) return rows
+  return [currentBook, ...rows]
+}
+
+/**
  * 记一次连点。
  *
  * @param {number[]} taps 已记录的时刻

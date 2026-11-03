@@ -4906,6 +4906,9 @@ periodsReady   =  periodsBookId === bookId   （当前账套的期间到位了�
 - **公开 bootstrap 不能顶掉收起态。** `applyBootstrap()` 只刷新公开列表、
   归档数量和用户信息；若当前 `bookId` 属于 `archivedBooks`，当前账套与期间
   原样保留。否则刷新当前页或重新进入账套管理就会悄悄切到另一本公开账。
+- **顶栏仍要显示当前收起账套的名称。** 账套下拉的选项是公开 `books` 加上
+  当前 `currentBook`（若它只在 `archivedBooks` 里），只补这一本，不把整批
+  收起账套塞回公开上下文。否则 `el-select` 找不到 label，只会显示裸 `bookId`。
 - **会话到期/403 必须真的回公开列表。** store 置 `archiveExitPending`，
   `MainLayout` 收掉当前数据页标签并 `replace` 到账套管理。不能只换
   `bookId` 却把用户留在旧凭证路由上。

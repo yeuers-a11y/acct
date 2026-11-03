@@ -52,7 +52,7 @@
       <!-- 账套/期间是全局上下文，跟着顶栏走。菜单挪到左边之后这里成了
            顶栏唯一的「我现在在看哪本账」提示，不能再往侧栏里塞。 -->
       <el-select v-model="store.bookId" class="ctx-select" @change="onBookChange">
-        <el-option v-for="b in store.books" :key="b.id" :label="b.name" :value="b.id" />
+        <el-option v-for="b in topBookOptions" :key="b.id" :label="b.name" :value="b.id" />
       </el-select>
       <span v-if="store.contextRefreshing" class="context-sync" aria-live="polite">同步中</span>
       <span v-if="syncError" class="context-sync context-error" aria-live="polite" :title="syncError">
@@ -168,7 +168,7 @@ import { useSessionStore } from '@/stores/session'
 import { useTabsStore } from '@/stores/tabs'
 import { landingOf, menuKeyOf, visibleNav } from '@/router/nav'
 import { prefetchRouteChunk } from '@/utils/routePrefetch'
-import { pushTap, resetTaps } from '@/utils/bookListSlot'
+import { bookSelectOptions, pushTap, resetTaps } from '@/utils/bookListSlot'
 import { pluginEntries } from '@/plugins/runtime'
 import MfaReauthDialog from '@/components/MfaReauthDialog.vue'
 import PageSkeleton from '@/components/PageSkeleton.vue'
@@ -181,6 +181,9 @@ const store = useSessionStore()
 const tabs = useTabsStore()
 const route = useRoute()
 const router = useRouter()
+
+// 收起账套不在公开 store.books 里，顶栏仍要把当前这一本的名称显示出来。
+const topBookOptions = computed(() => bookSelectOptions(store.books, store.currentBook))
 
 const routeDataLoading = ref(false)
 const showRouteSkeleton = computed(() => routeDataLoading.value || store.contextStatus === 'loading')

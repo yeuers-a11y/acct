@@ -23,7 +23,7 @@ const server = await createServer({
   root: ROOT, logLevel: 'error', server: { middlewareMode: true }
 })
 
-const { pushTap, resetTaps } = await server.ssrLoadModule('/src/utils/bookListSlot.js')
+const { bookSelectOptions, pushTap, resetTaps } = await server.ssrLoadModule('/src/utils/bookListSlot.js')
 const { useSessionStore } = await server.ssrLoadModule('/src/stores/session.js')
 const { http } = await server.ssrLoadModule('/src/api/client.js')
 const queryCache = (await server.ssrLoadModule('/src/data/queryCache.js')).default
@@ -126,6 +126,16 @@ t('没有阈值就不成立', () => {
 
 t('清零就是空数组', () => {
   assert.deepEqual(resetTaps(), [])
+})
+
+t('顶栏补上当前收起账套的名称', () => {
+  const hidden = { id: 7, name: '泉州星悦荟商业管理有限公司' }
+  const publicBooks = [{ id: 1, name: '公开账套' }]
+  assert.deepEqual(
+    bookSelectOptions(publicBooks, hidden).map((b) => [b.id, b.name]),
+    [[7, '泉州星悦荟商业管理有限公司'], [1, '公开账套']],
+  )
+  assert.deepEqual(bookSelectOptions(publicBooks, publicBooks[0]), publicBooks, '公开账套不该重复')
 })
 
 console.log('')
@@ -402,6 +412,11 @@ t('收起列表内的编辑与初始化会刷新那一批', () => {
   assert.match(blockOf(BOOKS, 'async function onInitUpdated'), /refreshArchivedBooks/)
   assert.match(blockOf(BOOKS, 'async function submitEdit'), /refreshArchivedBooks/)
   assert.match(blockOf(BOOKS, 'async function restoreBook'), /keepCurrentBook: true/)
+})
+
+t('顶栏账套下拉不是只读公开列表', () => {
+  assert.match(LAYOUT, /v-for="b in topBookOptions"/)
+  assert.match(LAYOUT, /bookSelectOptions\(store\.books, store\.currentBook\)/)
 })
 
 t('到期后由布局回账套管理', () => {
