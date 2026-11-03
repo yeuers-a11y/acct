@@ -12,6 +12,52 @@
 
 ---
 
+## 2026-11-03 · `1b9f1e0d3bcd` → 生产机 43.138.178.174（收起账套：顶栏显示账套名称）
+
+**版本**：`1b9f1e0d3bcd`（分支 `master`，提交 `1b9f1e0d3bcda00397e841a035c5308e27943a03`）
+**产物**：GitHub Actions `41592947422`（CI 构建后下载并校验；后端 396 / 前端 325 / 发布 34 个成员）
+**发布结果**：✅ 成功，退出码 0（`/root/deploy-1b9f1e0d3bcd.exit`），日志 `/root/deploy-1b9f1e0d3bcd.log`
+**schema**：未变，仍是 `0050_book_archive (head)`；迁移前备份 `.releases/20261103-151815/database-before-migration.sql`
+
+### 修复
+
+生产反馈：正查看收起账套时，顶栏账套下拉只显示裸 id（如 `7`），没有账套名。根因是下拉只渲染公开的 `store.books`，而当前收起账套只在 `store.archivedBooks` 里，`el-select` 找不到对应 option 的 label。
+
+修复方式：把当前 `store.currentBook` 作为**唯一一个临时选项**并入顶栏下拉；已经在公开列表里就不重复。公开 `books` 列表和后端可见性不变。
+
+做了两层测试：
+
+- 纯函数：公开账套不重复，收起账套补到第一位且带名称；
+- 源码契约：`MainLayout.vue` 的 option 来源必须是 `topBookOptions`，不能退回只读 `store.books`。
+
+### 闸门
+
+| 闸门 | 结果 |
+|---|---|
+| CI `41592947422` | ✅ 全部 7 个 job 通过 |
+| 后端全量 pytest（CI） | ✅ **4202 passed / 136 skipped / 0 failed** |
+| 前端测试 + 构建（CI） | ✅ **304 tests**（285 pass / 19 skip / 0 fail）；`npm run check` 227 个文件；build 成功 |
+| 文档三闸（CI） | ✅ 目录 44 条、断链 0；51 项路线图终审通过 |
+| 发布脚本沙箱演练 | ✅ CI 通过；本地专项前面已跑过 |
+| 产物洁净性 | ✅ 无 AppleDouble / `.DS_Store` / 缓存，校验和自洽 |
+
+### 生产验证
+
+- `frontend/dist` → `releases/dist-1b9f1e0d3bcd-20261103-151815`；`runtime-config.js` 版本为 `1b9f1e0d3bcd`
+- `cwq-api` active，`NRestarts=0`；`/api/health` 正常；三个插件均为 **READY**
+- `alembic current` = `0050_book_archive (head)`
+- 发版前后账务基线相同：15 本账、10836 个科目、612 个期间、9659 张凭证、41380 条分录；借贷各 `424836122.66`，不平衡 0
+- 发版前后的收起状态也保持原样：`archived=0`、`archive_hits=1`、`archive_at` 非空 1、活动归档会话 1
+- 生产浏览器打开 `/books`：12 本公开账套正常显示，顶栏账套名正常显示为「金龙」；新版资源版本正确
+- 本次没有写入任何账簿数据
+
+### 已知问题 / 限制
+
+- 生产当前没有处于 archived 状态的账套，因此没有为了验收再制造一条归档记录；收起账套名称的显示由专项测试直接覆盖。
+- “隐藏”仍是界面层语义，不是安全边界；专用归档路由仍可被开发者工具枚举。
+
+---
+
 ## 2026-11-03 · `e329b1543258` → 生产机 43.138.178.174（收起账套：上下文不变量与退出收尾）
 
 **版本**：`e329b1543258`（分支 `master`，提交 `e329b1543258c2b11c6138ba3ddeae05c54c26e9`）
