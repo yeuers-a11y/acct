@@ -320,7 +320,21 @@ try {
     const publicAsset = await browser.newContext()
     const source = await publicAsset.request.get(state.url + assets.entry)
     assert.equal(source.status(), 200)
-    assert.match(source.headers()['cache-control'], /immutable/)
+    // **不可缓存**（2026-11-01 改，源站口径见 backend/app/plugins/api.py）。
+    //
+    // 这条 URL 里带着一张**有过期时间的票据**，原先那个
+    // ``public, max-age=31536000, immutable`` 与它直接矛盾 ——
+    // 拿到过一次的人可以在票据过期后继续用缓存里的那份，短期凭据形同虚设。
+    // 源站现在发 ``private, no-store``（nginx 的 ``location /api/`` 本来
+    // 也把这一段统一成 no-store，所以对外行为没变）。
+    //
+    // 这条断言原先还在等 ``immutable``，2026-11-01 那次改动只更新了后端
+    // 单测（test_plugin_assets.py），漏了这里 —— 于是「签名插件安装与授权
+    // 浏览器演练」这一门从那天起一直红，**产物门被它带着跳过**，
+    // master 上所有提交都发不出去。
+    assert.match(source.headers()['cache-control'], /no-store/)
+    assert.ok(!/immutable/.test(source.headers()['cache-control'] || ''),
+      `插件资产不该再宣称 immutable：${source.headers()['cache-control']}`)
     assert.equal((await publicAsset.request.get(state.url + `/api/plugins/${normal.id}/notes?book_id=${state.bookId}`)).status(), 401)
     const main = staff.document
     // **在导航之前就把等待挂上**（2026-10-21 修）。
