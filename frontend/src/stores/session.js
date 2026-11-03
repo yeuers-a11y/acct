@@ -4,6 +4,7 @@ import * as authApi from '@/api/auth'
 import * as bookApi from '@/api/book'
 import { errorText } from '@/utils/errorText'
 import queryCache from '@/data/queryCache'
+import { useTabsStore } from '@/stores/tabs'
 
 /** 能写的角色。与后端 ROLES（app/api/system.py）保持一致。 */
 const WRITABLE_ROLES = ['OWNER', 'ACCOUNTANT']
@@ -11,7 +12,28 @@ const WRITABLE_ROLES = ['OWNER', 'ACCOUNTANT']
 /** 已经装过「切账套」守卫的 store 实例（一个 store 只装一次）。 */
 const bookWatchInstalled = new WeakSet()
 const bootstrapPromises = new WeakMap()
+/** 阈值只问一次：问过就记下，问不成也不再来一遍。 */
+const archiveLimitAsked = new WeakSet()
+const archiveLimitPromises = new WeakMap()
+/** 会话巡检的定时器与可见性监听（同一时刻只有一份）。 */
+let archiveTimer = null
+let archiveVisibilityHandler = null
 const CONTEXT_SNAPSHOT_KEY = 'cwq_context_v1'
+
+/**
+ * 一条标签是不是指向这些账套之一。
+ *
+ * 认两种写法：路径里的 ``/books/{id}`` 与查询里的 ``book_id={id}``。
+ * 凭证 id 之类**不是账套 id**，所以不按「路径里有没有这个数字」来判断。
+ */
+function tabRefersToBook(tab, ids) {
+  const text = `${tab?.path || ''} ${tab?.full || ''}`
+  for (const id of ids) {
+    if (new RegExp(`/books/${id}(?:[/?#]|$)`).test(text)) return true
+    if (new RegExp(`[?&](?:book_id|bookId)=${id}(?:&|$)`).test(text)) return true
+  }
+  return false
+}
 
 function readContextSnapshot(userId) {
   if (!userId) return null
@@ -27,14 +49,18 @@ function readContextSnapshot(userId) {
 
 function writeContextSnapshot(store) {
   if (!store.user?.id) return
+  // 快照里只放公开的那一批。
+  const archived = new Set((store.archivedBooks || []).map((b) => b.id))
+  const books = (store.books || []).filter((b) => !archived.has(b.id))
+  const currentArchived = archived.has(store.bookId)
   localStorage.setItem(CONTEXT_SNAPSHOT_KEY, JSON.stringify({
     version: 1,
     userId: store.user.id,
     savedAt: Date.now(),
-    books: store.books,
-    bookId: store.bookId,
-    periodId: store.periodId,
-    periods: store.periods,
+    books,
+    bookId: currentArchived ? 0 : store.bookId,
+    periodId: currentArchived ? 0 : store.periodId,
+    periods: currentArchived ? [] : store.periods,
   }))
 }
 
@@ -246,14 +272,37 @@ const useSessionStoreBase = defineStore('session', {
      * 两件事不会同时发生，但**收尾方式不同**（登录成功要拉账套列表，
      * 重新验证不要），混在一份里迟早会串。
      */
-    mfaReauth: null
+    mfaReauth: null,
+    /**
+     * 收着的那一批账套。
+     *
+     *  archiveLimits —— 阈值：点几次、窗口多长、两次至少隔多久、会话多长。
+     *  archiveCount  —— 收着的有几本。
+     *  archivedMode  —— 现在看的是不是那一批。
+     *  archivedBooks —— 那一批的账套行。
+     *  archiveUntil  —— 会话到什么时候（毫秒时间戳）。
+     *  archiveSessionMs —— 一次会话有多长（毫秒）。
+     *  archiveSessionRemote —— 服务端那边还有没有会话。跟本地那份分开记：
+     *  本地已经退出（空闲到期）之后，服务端那份可能还在 —— 切到公开账时
+     *  仍然要把它作废掉。
+     */
+    archiveLimits: null,
+    archiveCount: 0,
+    archivedMode: false,
+    archivedBooks: [],
+    archiveUntil: 0,
+    archiveSessionMs: 0,
+    archiveSessionRemote: false
     }
   },
   getters: {
     isAuthed: (s) => !!s.token,
     // 直接用后端下发的字段，别在前端拿用户名另立一套标准
     isAdmin: (s) => !!s.user?.is_admin,
-    currentBook: (s) => s.books.find((b) => b.id === s.bookId) || null,
+    // 收着的那一批不在 books 里 —— 只看 books 的话，正看着它的时候
+    // currentBook 会是 null（角色、年份、能不能写全都跟着塌）。
+    currentBook: (s) => s.books.find((b) => b.id === s.bookId)
+      || (s.archivedBooks || []).find((b) => b.id === s.bookId) || null,
     /**
      * 某账套的初始化状态。拿不到时返回 **null 而不是一份全 false 的假状态** ——
      * 「不知道」和「知道了，还没做」在界面上是两回事：前者不该弹出
@@ -303,6 +352,19 @@ const useSessionStoreBase = defineStore('session', {
      *  多认一个角色只会在后端拒的时候让用户困惑，少认一个顶多按钮
      *  灰着 —— 两个方向的代价不对称。 */
     canWrite: (s) => !!s.currentBook && WRITABLE_ROLES.includes(s.currentBook.role),
+    /** 某个角色能不能写（白名单）。认不得的角色一律当不能写。 */
+    canWriteRole: (s) => (role) => WRITABLE_ROLES.includes(role),
+    /** 一次会话有多长（毫秒）。阈值里没给 session_seconds 时，按回执里的截止时刻推。 */
+    archiveSessionLength: (s) => {
+      const seconds = Number(s.archiveLimits?.session_seconds)
+      if (Number.isFinite(seconds) && seconds > 0) return seconds * 1000
+      return s.archiveSessionMs || 0
+    },
+    /** 这一本是不是收着的那一批之一。 */
+    isArchivedBook: (s) => (id) =>
+      (s.archivedBooks || []).some((b) => b.id === Number(id)),
+    /** 会话是不是还开着。做成函数：时刻每次都要重新问，不能拿缓存。 */
+    archiveSessionOpen: (s) => () => s.archivedMode || s.archiveUntil > Date.now(),
     /** 正在看的年度 —— 年度是账套的属性，不是另一个账套。
      *  由期间反推，不再单独存一份，免得两边对不上。 */
     currentYear: (s) => s.periods.find((p) => p.id === s.periodId)?.year
@@ -652,6 +714,8 @@ const useSessionStoreBase = defineStore('session', {
 
       this.contextStatus = this.books.length ? 'refreshing' : 'loading'
       const promise = (async () => {
+        // 阈值单独问，不等它：登录这条路上多等一趟是白等。
+        void this.loadArchiveLimits()
         try {
           const data = await authApi.bootstrap(this.bookId, this.periodId)
           if (!data || !Array.isArray(data.books) || !Array.isArray(data.periods)) {
@@ -688,6 +752,7 @@ const useSessionStoreBase = defineStore('session', {
       }
       this.books = Array.isArray(data.books) ? data.books : []
       this.booksLoaded = true
+      this.setArchiveCount(data.archived_count)
       const merged = {}
       for (const b of this.books) {
         const prev = this.initByBook[b.id] || {}
@@ -813,6 +878,18 @@ const useSessionStoreBase = defineStore('session', {
       // 跟下一个用户无关。留着的话，下一个用户新开一张凭证就可能被
       // 认成「刚才那张」（审计 N5）。
       this.createdVoucher = null
+      // 收着的那一批也是**这个人的账**：下一个登录的人不该接着看它。
+      this.archivedMode = false
+      this.archivedBooks = []
+      this.archiveCount = 0
+      this.archiveUntil = 0
+      this.archiveSessionMs = 0
+      this.archiveLimits = null
+      this.archiveSessionRemote = false
+      this.disarmArchiveWatch()
+      // 下一个人登录时重新问一次阈值。
+      archiveLimitAsked.delete(this)
+      archiveLimitPromises.delete(this)
       localStorage.removeItem('cwq_token')
       localStorage.removeItem('cwq_user')
       localStorage.removeItem('cwq_book')
@@ -859,7 +936,10 @@ const useSessionStoreBase = defineStore('session', {
         merged[b.id] = y != null ? { ...prev, [y]: b.init } : prev
       }
       this.initByBook = merged
-      if (!this.books.find((b) => b.id === this.bookId)) {
+      // 正看着收着的那一本时，别把它当成「没了的账套」给清掉 ——
+      // 它只是不在公开列表里，不是消失了。
+      const currentArchived = this.archivedMode && this.isArchivedBook(this.bookId)
+      if (!currentArchived && !this.books.find((b) => b.id === this.bookId)) {
         this.bookId = 0
         this.periodId = 0
         // 记住的账套没了（被删了，或者换人了）：它那批期间也是**别的账**的，
@@ -896,8 +976,19 @@ const useSessionStoreBase = defineStore('session', {
       // 判据跟「谁写的 bookId」无关。
       // 这里只保证守卫装上了（万一 setBook 是第一次碰这个 store）。
       ensureBookSwitchWatch(this)
+      // 切到没收着的那一批：会话就地关掉，那一批立刻就看不到了。
+      //
+      // 判据是「目标是不是收着的那一本」，不是「现在是不是开着」——
+      // 本地已经退出（空闲到期）之后，服务端那份可能还在，那种情况下
+      // 切到公开账仍然要把它作废掉。
+      if (!this.isArchivedBook(id) && (this.archiveSessionOpen() || this.archiveSessionRemote)) {
+        await this.closeArchiveSession()
+        await this.exitArchivedMode()
+      }
       this.bookId = id
-      localStorage.setItem('cwq_book', String(id))
+      // 收着的那本不写进本地记忆 —— 刷新之后不该又回到它。
+      if (this.isArchivedBook(id)) localStorage.removeItem('cwq_book')
+      else localStorage.setItem('cwq_book', String(id))
       // 「要不要清掉旧期间」问的是**手上的期间属于哪个账套**，不是 bookId 变没变。
       // 顶栏那行是 v-model="store.bookId"：v-model 会先把新账套写进 store，
       // @change 里再进来时 bookId 早就是新的了 —— 拿「变了没有」当判据，
@@ -924,6 +1015,8 @@ const useSessionStoreBase = defineStore('session', {
         this.periodsBookId = 0
         return
       }
+      // 那一批开着的时候，不去查没收着的那本的期间。
+      if (this.archivedMode && !this.isArchivedBook(bookId)) return
       const periods = await bookApi.listPeriods(bookId, { cache: false })
       // 期间是**账套的属性**：请求在路上时用户可能又切了账套。
       // 旧账套的那份这时候回来，直接盖上去就是「拿着 A 的期间查 B」。
@@ -1038,6 +1131,200 @@ const useSessionStoreBase = defineStore('session', {
     },
     periodCodeOf(id) {
       return this.periods.find((p) => p.id === id)?.code || ''
+    },
+
+    // ================================================================
+    // 收着的那一批账套
+    // ================================================================
+
+    /**
+     * 问一次阈值。**问一次就够**：问不成也当没有（不重来）。
+     *
+     * 失败不抛 —— 拿不到阈值时连点一次也不成立，界面上什么都不会发生。
+     */
+    async loadArchiveLimits() {
+      if (this.archiveLimits) return this.archiveLimits
+      const pending = archiveLimitPromises.get(this)
+      if (pending) return pending
+      if (archiveLimitAsked.has(this)) return this.archiveLimits
+      archiveLimitAsked.add(this)
+      const promise = (async () => {
+        try {
+          const limits = await bookApi.getArchiveLimits()
+          this.archiveLimits = limits && typeof limits === 'object' ? limits : null
+        } catch (e) {
+          console.warn('[session] 阈值拉取失败', e)
+          this.archiveLimits = null
+        } finally {
+          archiveLimitPromises.delete(this)
+        }
+        return this.archiveLimits
+      })()
+      archiveLimitPromises.set(this, promise)
+      return promise
+    },
+
+    /** 记下收着的有几本。传不进来就当没变。 */
+    setArchiveCount(count) {
+      if (count == null) return
+      const n = Number(count)
+      if (!Number.isFinite(n)) return
+      this.archiveCount = n
+    },
+
+    /**
+     * 打开收着的那一批账套。
+     *
+     * 一本都没有时不发请求（连会话都不开）。
+     * 列表取回来是空的，同样什么都不做。
+     */
+    async openArchivedList() {
+      if (!this.archiveCount) return false
+      let session = null
+      try {
+        session = await bookApi.openArchiveSession()
+      } catch {
+        return false
+      }
+      // 服务端那边已经开着了 —— 本地这一份是它的影子，两边分开记。
+      this.archiveSessionRemote = true
+      const until = Date.parse(session?.until || '') || 0
+      let list = null
+      try {
+        list = await bookApi.listArchivedBooks()
+      } catch {
+        return false
+      }
+      if (!Array.isArray(list) || !list.length) return false
+      const openedAt = Date.now()
+      this.enterArchivedMode(list, until, until > openedAt ? until - openedAt : 0)
+      return true
+    },
+
+    /** 切到收着的那一批账套。 */
+    enterArchivedMode(books, until = 0, sessionMs = 0) {
+      this.archivedMode = true
+      this.archivedBooks = Array.isArray(books) ? books : []
+      this.archiveUntil = until || 0
+      this.archiveSessionMs = sessionMs || 0
+      this.archiveCount = this.archivedBooks.length
+      this.armArchiveWatch()
+      writeContextSnapshot(this)
+    },
+
+    /**
+     * 退回公开的那一批账套。
+     *
+     * 顺序有讲究：先撤状态，再清缓存，再换当前账套，
+     * 最后重写快照与标签 —— 撤完之后，界面上只剩公开的那一批。
+     *
+     * @param {{activeKey?: string|null}} [opts] 当前那条标签的 key
+     * @returns {Promise<number[]>} 撤走的那一批账套 id
+     */
+    async exitArchivedMode(opts = {}) {
+      const ids = (this.archivedBooks || []).map((b) => b.id)
+      this.archivedMode = false
+      this.archivedBooks = []
+      this.archiveUntil = 0
+      this.archiveSessionMs = 0
+      this.disarmArchiveWatch()
+      // 缓存里还留着那一批的数据 —— 不清的话，撤走之后页面照样渲染它。
+      for (const id of ids) queryCache.remove({ scope: 'book', bookId: id })
+      let switched = false
+      if (ids.includes(this.bookId)) {
+        const next = this.books.find((b) => !ids.includes(b.id))
+        this.bookId = next?.id || 0
+        this.periods = []
+        this.periodId = 0
+        this.periodsBookId = 0
+        localStorage.removeItem('cwq_period')
+        if (this.bookId) localStorage.setItem('cwq_book', String(this.bookId))
+        else localStorage.removeItem('cwq_book')
+        switched = true
+      }
+      writeContextSnapshot(this)
+      this.closeArchivedTabs(ids, opts.activeKey)
+      // 换账套之后要把那本账的期间重新拉回来 —— 顶栏那个期间下拉
+      // 不然是空的。拉不到就空着，不让这一段把整条链带崩。
+      if (switched) {
+        try { await this.loadPeriods() } catch { /* 期间先空着 */ }
+      }
+      return ids
+    },
+
+    /** 关掉指向收着那些账套的标签。 */
+    closeArchivedTabs(ids, activeKey = null) {
+      if (!ids.length) return
+      let tabs = null
+      try { tabs = useTabsStore() } catch { return }
+      for (const tab of [...tabs.opened]) {
+        if (!tabRefersToBook(tab, ids)) continue
+        tabs.close(tab.key, activeKey)
+      }
+    },
+
+    /** 会话到期了就退回公开的那一批。 */
+    checkArchiveSession() {
+      if (!this.archivedMode) return false
+      if (!this.archiveUntil) return false
+      if (Date.now() < this.archiveUntil) return false
+      // 退出那一段要拉期间，是异步的 —— 这里只报「到期了」这个事实。
+      void this.exitArchivedMode().catch(() => {})
+      return true
+    },
+
+    /** 用到收着那些账套时，把会话续上。 */
+    refreshArchiveDeadline() {
+      if (!this.archivedMode) return 0
+      const length = this.archiveSessionLength
+      if (!length) return this.archiveUntil
+      this.archiveUntil = Date.now() + length
+      return this.archiveUntil
+    },
+
+    /** 一趟指向收着那些账套的请求：先看过期没有，用得上就续上。 */
+    touchArchiveActivity(bookId) {
+      if (!this.archivedMode) return
+      const id = Number(bookId)
+      if (!Number.isFinite(id)) return
+      if (!this.archivedBooks.some((b) => b.id === id)) return
+      if (this.checkArchiveSession()) return
+      this.refreshArchiveDeadline()
+    },
+
+    /** 定期看一眼会话到没到。 */
+    armArchiveWatch() {
+      this.disarmArchiveWatch()
+      if (typeof setInterval !== 'function') return
+      archiveTimer = setInterval(() => { this.checkArchiveSession() }, 30000)
+      // Node（测试）里不 unref 的话，这个定时器会让进程**不退出**。
+      archiveTimer?.unref?.()
+      if (typeof document !== 'undefined' && document?.addEventListener) {
+        archiveVisibilityHandler = () => { this.checkArchiveSession() }
+        document.addEventListener('visibilitychange', archiveVisibilityHandler)
+      }
+    },
+
+    /** 收掉巡检。 */
+    disarmArchiveWatch() {
+      if (archiveTimer) { clearInterval(archiveTimer); archiveTimer = null }
+      if (archiveVisibilityHandler && typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', archiveVisibilityHandler)
+      }
+      archiveVisibilityHandler = null
+    },
+
+    /** 关掉会话。关不掉也照旧撤（本地那一半不能留着）。 */
+    async closeArchiveSession() {
+      try {
+        const res = await bookApi.closeArchiveSession()
+        // 服务端那边确实没有会话了 —— 影子也就散了。
+        this.archiveSessionRemote = false
+        return res
+      } catch (e) {
+        console.warn('[session] 会话关闭失败', e)
+        return null
+      }
     }
   }
 })

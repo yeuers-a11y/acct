@@ -3,9 +3,9 @@
     <div class="book-page-head">
       <div class="book-page-heading">
         <h2 class="book-page-title">账套管理</h2>
-        <span class="book-count">{{ store.books.length }} 个账套</span>
+        <span class="book-count">{{ tiles.length }} 个账套</span>
         <!-- 磁贴能拖这件事没有任何图标提示，不说一句就等于没有这个功能 -->
-        <span v-if="store.books.length > 1" class="book-order-hint">
+        <span v-if="!store.archivedMode && tiles.length > 1" class="book-order-hint">
           拖动磁贴可排序 · Alt/⌘ + ↑↓ 也可以
         </span>
       </div>
@@ -16,17 +16,18 @@
       </el-button>
     </div>
 
-    <PageSkeleton v-if="loading && !store.books.length" />
+    <PageSkeleton v-if="loading && !tiles.length" />
     <section
       v-else
       class="book-grid"
+      :class="{ 'is-locked': store.archivedMode }"
       v-loading="loading"
       aria-label="账套列表"
       @dragover.prevent
       @drop.prevent="onDrop"
     >
       <article
-        v-for="(row, i) in store.books"
+        v-for="(row, i) in tiles"
         :key="row.id"
         class="book-tile"
         :class="{ 'is-current': row.id === store.bookId, 'is-dragging': row.id === dragId }"
@@ -51,8 +52,14 @@
               <el-tag v-if="uninitialized(row)" type="warning" size="small">待初始化</el-tag>
             </div>
           </div>
-          <!-- 只在已结转时提示；未结转是常态，不必挂标签占版面 -->
-          <el-tag v-if="yearOf(row).carried" type="info" size="small">已结转</el-tag>
+          <div class="book-tile-side">
+            <!-- 只在已结转时提示；未结转是常态，不必挂标签占版面 -->
+            <el-tag v-if="yearOf(row).carried" type="info" size="small">已结转</el-tag>
+            <el-button v-if="store.archivedMode && store.canWriteRole(row.role)"
+                       class="tile-action restore-book-button" @click="restoreBook(row)">
+              放回列表
+            </el-button>
+          </div>
         </div>
 
         <div class="book-tile-meta">
@@ -198,6 +205,7 @@ import PageSkeleton from '@/components/PageSkeleton.vue'
 import { hasInit, initStep, STEP_DONE } from '@/utils/bookInit'
 import { dropInto, moveBy, moveDelta, moveTo, orderIds, sameOrder } from '@/utils/bookOrder'
 import { startYearOptions } from '@/utils/startYear'
+import { errorText } from '@/utils/errorText'
 
 const store = useSessionStore()
 const router = useRouter()
@@ -207,6 +215,9 @@ const visible = ref(false)
 /** 正在初始化向导里操作的账套 */
 const initVisible = ref(false)
 const initBookId = ref(0)
+
+/** 这一屏显示哪一批账套。 */
+const tiles = computed(() => (store.archivedMode ? store.archivedBooks : store.books))
 
 /** 这本账的第 1 步还没做 → 卡片上挂「待初始化」+ 一个「继续初始化」。
  *  走 hasInit：拿不到 init（后端还没这字段）不等于「没做」，别凭空挂标签。 */
@@ -230,6 +241,8 @@ let rollback = null
 let landed = false
 
 function onDragStart(row, event) {
+  // 那一批不排顺序：拖起来没有落库的地方。
+  if (store.archivedMode) { event.preventDefault(); return }
   dragId.value = row.id
   rollback = store.books.slice()
   landed = false
@@ -260,14 +273,20 @@ function onDragOver(row, event) {
 }
 
 async function onDrop() {
+  if (store.archivedMode) return
   landed = true
   const next = store.books
   const prev = rollback
+  const movedId = dragId.value        // 拖的那一本要在清掉之前记下来
   dragId.value = 0
   rollback = null
   if (!prev || sameOrder(prev, next)) return   // 拖了个寂寞就别打扰后端
+  const before = store.archiveCount
   try {
-    await api.saveBookOrder(orderIds(next))
+    const res = await api.saveBookOrder(orderIds(next), movedId)
+    store.setArchiveCount(res?.archived_count)
+    // 数量变多了：列表要重新拉，那一本已经不在列表里了。
+    if (store.archiveCount > before) await store.loadBooks()
   } catch (e) {
     // 前端已经换了序，不退回去的话用户眼前是一套**存不住**的顺序，
     // 刷新一下就弹回原样 —— 那比一开始就不动更让人不信这个功能
@@ -286,6 +305,7 @@ function onDragEnd() {
 
 /** 键盘排：原生拖拽只认鼠标，卡片可聚焦 + Alt/⌘ + ↑↓ 补上这一路 */
 async function onTileKeydown(row, event) {
+  if (store.archivedMode) return
   const delta = moveDelta(event)
   if (!delta) return
   event.preventDefault()
@@ -293,11 +313,30 @@ async function onTileKeydown(row, event) {
   const next = moveBy(prev, row.id, delta)
   if (!next) return                            // 到头了
   store.books = next
+  const before = store.archiveCount
   try {
-    await api.saveBookOrder(orderIds(next))
+    const res = await api.saveBookOrder(orderIds(next), row.id)
+    store.setArchiveCount(res?.archived_count)
+    // 数量变多了：列表要重新拉，那一本已经不在列表里了。
+    if (store.archiveCount > before) await store.loadBooks()
   } catch (e) {
     store.books = prev
     ElMessage.error(e?.response?.data?.detail || '排序没存住，已还原')
+  }
+}
+
+/** 把一本账放回列表。 */
+async function restoreBook(row) {
+  try {
+    const res = await api.clearBookArchive(row.id)
+    store.setArchiveCount(res?.archived_count)
+    store.archivedBooks = store.archivedBooks.filter((b) => b.id !== row.id)
+    // 一本都不剩了就回到公开的那一批。
+    if (!store.archivedBooks.length) await store.exitArchivedMode()
+    await store.loadBooks()
+    ElMessage.success('已放回列表')
+  } catch (e) {
+    ElMessage.error(errorText(e, '放回失败'))
   }
 }
 
@@ -570,6 +609,7 @@ onMounted(() => {
   box-shadow: inset 3px 0 0 var(--cwq-primary);
 }
 .book-tile-head { display: flex; min-height: 42px; align-items: flex-start; justify-content: space-between; gap: 10px; }
+.book-tile-side { display: flex; flex: none; align-items: center; gap: 8px; }
 .book-tile-ident { display: flex; min-width: 0; align-items: flex-start; gap: 9px; }
 .book-tile-icon {
   display: grid;
@@ -622,6 +662,7 @@ onMounted(() => {
    落点靠磁贴在拖动中**让位**来表达 —— 比在两卡之间画一条线省事，
    也不用额外维护一个插入指示器元素。 */
 .book-tile { cursor: grab; }
+.book-grid.is-locked .book-tile { cursor: default; }
 .book-tile.is-dragging { opacity: .45; cursor: grabbing; }
 .book-tile:focus-visible { outline: 2px solid var(--el-color-primary); outline-offset: 2px; }
 .book-order-hint { color: var(--cwq-muted, #8993a1); font-size: 12px; }

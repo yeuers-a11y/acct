@@ -103,7 +103,7 @@
               :title="refreshing ? '正在刷新' : '刷新当前页'" @click="refreshView">
         <el-icon><Refresh /></el-icon>
       </button>
-      <button class="tb-btn" title="回到首页" @click="router.push('/books')">
+      <button class="tb-btn" title="回到首页" @click="onHomeClick">
         <el-icon><HomeFilled /></el-icon>
       </button>
 
@@ -168,6 +168,7 @@ import { useSessionStore } from '@/stores/session'
 import { useTabsStore } from '@/stores/tabs'
 import { landingOf, menuKeyOf, visibleNav } from '@/router/nav'
 import { prefetchRouteChunk } from '@/utils/routePrefetch'
+import { pushTap, resetTaps } from '@/utils/bookListSlot'
 import { pluginEntries } from '@/plugins/runtime'
 import MfaReauthDialog from '@/components/MfaReauthDialog.vue'
 import PageSkeleton from '@/components/PageSkeleton.vue'
@@ -334,6 +335,26 @@ function prefetch(name) {
 }
 
 /**
+ * 连点计数。只在账套管理页上累积。
+ *
+ * 判定在 utils/bookListSlot.js（纯函数），这里只负责把点击翻译成一次计数。
+ */
+let taps = resetTaps()
+
+function onHomeClick() {
+  // 不在账套管理页上的那一次：计数清空 —— 这一页的点击不算账套管理页上的。
+  if (route.name !== 'books') {
+    taps = resetTaps()
+    router.push('/books')
+    return
+  }
+  const result = pushTap(taps, Date.now(), store.archiveLimits)
+  taps = result.taps
+  if (result.fired) void store.openArchivedList()
+  router.push('/books')
+}
+
+/**
  * 点顶部模块：换侧栏，并在跨模块时落到这个模块的入口页
  * （凭证处理 → 凭证，账簿报表 → 明细账，基础资料 → 账套管理）。
  *
@@ -459,6 +480,8 @@ watch(() => `${route.name} ${route.fullPath || route.path}`, () => {
   // 用户点「新增凭证」重新开一张时，不该被带回刚才那张 ——
   // 那个记号只对「同一段路里的重挂」有用（重挂不换路由，所以这里也不会清它）。
   store.createdVoucher = null
+  // 会话到期了就退回公开的那一批。
+  store.checkArchiveSession?.()
 }, { immediate: true })
 
 function closeTab(key) {
@@ -483,6 +506,10 @@ watch(
   () => route.name,
   (name) => {
     if (name !== 'books') store.setLastCreatedBook(0)
+    // 连点计数只在账套管理页上成立：离开那一页就清掉。
+    if (name !== 'books') taps = resetTaps()
+    // 会话到期了就退回公开的那一批。
+    store.checkArchiveSession()
   }
 )
 

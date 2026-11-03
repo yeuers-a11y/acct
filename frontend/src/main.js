@@ -10,7 +10,7 @@ import 'element-plus/es/components/message-box/style/css'
 import App from './App.vue'
 import router from './router'
 import './styles/main.css'
-import { onUnauthorized, onPluginRejected, onMfaReauth } from './api/client'
+import { onUnauthorized, onPluginRejected, onMfaReauth, onArchiveExpired, onArchiveActivity } from './api/client'
 import { createPluginRuntime } from './plugins/runtime'
 import { useTabsStore } from './stores/tabs'
 import { useSessionStore } from './stores/session'
@@ -42,5 +42,12 @@ onUnauthorized(() => { plugins.clear(); session.logout() })
 // 通过之后由拦截器**自动重试**那个被拦下的动作。
 // 同样地，client.js 不能直接 import store（那是环），所以在这里注入。
 onMfaReauth(() => session.requestMfaReauth())
+
+// 会话到期时的善后：退回公开的那一批账套。client.js 不能直接 import store
+// （那是环），所以在这里注入。
+onArchiveExpired(() => { session.exitArchivedMode().catch(() => {}) })
+
+// 一趟指向某本账的请求：先看会话有没有过期，用得上就续上。
+onArchiveActivity((bookId) => session.touchArchiveActivity(bookId))
 
 app.mount('#app')
