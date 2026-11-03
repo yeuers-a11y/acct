@@ -121,43 +121,38 @@ def year_of_period(db: Session, period_ord: int, book_id: int) -> Optional[int]:
 
 
 def copy_chart(db: Session, book_id: int, from_year: int, to_year: int) -> int:
-    """把某年度的科目表**整份复制**到另一年度，返回复制的科目数。
+    """把源年度有、目标年度还没有的科目补进目标年度，返回新增科目数。
 
-    **为什么要复制而不是共用。** 共享意味着两个年度的科目是同一批行 ——
-    那就回到了「改 2027 的科目会改到 2026」的老问题，年度隔离等于没做。
+    年度科目表各自独立，不能被覆盖：目标年度已有的同编码科目原样保留，
+    用户在新年度改过的名称、方向、启停状态都不会被上一年度冲掉。
 
-    **按编码配对，不按 id。** 复制的正是「同一套账的下一年度」，
-    编码是唯一稳定的对应关系（新行是新 id，id 之间没有任何对应关系）。
+    **按编码配对，不按 id。** 编码是同一套账跨年度的稳定对应关系；新行有
+    新 id，父指针必须重连到目标年度里同编码的那一行。
 
-    父指针要**重连到新行**：新行有新的 id，父指针必须指向新行里同编码的那一个，
-    否则科目树在新年度是断的（父节点指向别的年度的科目）。
-
-    调用方（年度结转）保证目标年度**还没有科目表**时才会调这里；
-    目标年度已经有自己的科目表时**不复制**——那是用户自己导入的，
-    覆盖它等于把用户刚做的工作抹掉。
+    年度结转、改完往年账再结一次，都走这里补齐缺失科目。这样上一年度后来
+    新增或恢复使用的科目不会再让年末余额卡在「新年度找不到同编码科目」上。
     """
     # **目标年度的年度账套行必须先建出来**（``fk_subject_book_year``）。
-    #
     # 组合外键 ``(book_id, year) → book_year`` 钉死了：科目行所属的年度必须
-    # 先在年度账套里登记过。顺序反过来（先插科目、最后才建年度行）就会当场
-    # 撞外键 —— 而报错信息是「insert or update on table subject violates
-    # foreign key constraint fk_subject_book_year」，报的是科目表，指向的
-    # 却是年度账套没登记，读的人要在两个模型之间来回猜。
-    #
-    # 所以这里先建年度行，再插科目。
+    # 先在年度账套里登记过。顺序反过来会得到一条指向科目表、真正原因却是
+    # 年度账套没登记的外键报错。
     book_year = ensure_book_year(db, db.get(Book, book_id), to_year)
 
     src = subjects_of(db, book_id, from_year)
     if not src:
         return 0
 
-    by_code = {s.code: s for s in src}
-    created: dict[str, Subject] = {}
+    # 目标年度已有的科目必须原样保留；只补缺，不覆盖。
+    by_code = {s.code: s for s in subjects_of(db, book_id, to_year)}
+    src_parent_code = {s.id: s.parent_id for s in src}
+    src_by_id = {s.id: s for s in src}
+    created: set[str] = set()
     count = 0
-    # 按级次从浅到深建：父级必须先有 id，子级才能指过去。
+
+    # 按级次从浅到深建：父级先有 id，子级才能指过去。
     for level in range(1, max(s.level for s in src) + 1):
         for s in src:
-            if s.level != level:
+            if s.level != level or s.code in by_code:
                 continue
             new = Subject(
                 book_id=book_id,
@@ -178,19 +173,24 @@ def copy_chart(db: Session, book_id: int, from_year: int, to_year: int) -> int:
                 ext_attrs=dict(s.ext_attrs or {}),
             )
             db.add(new)
-            created[s.code] = new
+            by_code[s.code] = new
+            created.add(s.code)
             count += 1
         db.flush()
         # 本级建完再连父指针：父级在上一轮已经 flush 过，id 有了。
         for s in src:
-            if s.level != level or not s.parent_id:
+            if s.level != level or s.code not in created:
                 continue
-            parent = by_code.get(
-                next((p.code for p in src if p.id == s.parent_id), "")
-            )
+            parent_id = src_parent_code[s.id]
+            parent_src = src_by_id.get(parent_id)
+            parent = by_code.get(parent_src.code) if parent_src else None
             if parent is None:
                 continue
-            created[s.code].parent_id = created[parent.code].id
+            by_code[s.code].parent_id = parent.id
+            # is_leaf 是派生字段：目标年度原本的末级科目一旦接上缺失下级，
+            # 就必须同步变成非末级，否则期初/凭证校验会把它当成可记账明细。
+            if parent.is_leaf:
+                parent.is_leaf = False
         db.flush()
 
     # **第 1 步（确定科目）对目标年度就是「已完成」。**

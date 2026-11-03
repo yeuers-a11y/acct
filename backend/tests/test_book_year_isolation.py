@@ -24,8 +24,8 @@
 4. 凭证按年度：2027 的凭证不能挂 2026 的科目（**库层**也挡，裸 SQL 一样挡）
 5. 期初按年度：期初的科目必须与期间同年度
 6. 科目树按年度：父节点必须与子节点同年度
-7. 年度结转：科目表**复制**到新年度，期初**按编码**承接
-8. 结转对不上就**拒绝**：宁可报错，也不让钱凭空消失
+7. 年度结转：科目表按编码**承袭**到新年度，期初**按编码**承接
+8. 缺科目编码时**自动补齐**：已有同编码科目不覆盖，余额不丢
 """
 from __future__ import annotations
 
@@ -331,32 +331,81 @@ def test_年度结转按编码把期初承接过去(db, book, periods, subjects,
     assert row.amount == Decimal("1000"), row.amount
 
 
-def test_编码对不上时拒绝结转并列出差异(db, book, periods, subjects,
-                                        admin_user, make_voucher):
-    """宁可报错，也不让钱凭空消失。
+def test_年度结转自动补齐次年度缺少的科目(db, book, periods, subjects,
+                                          admin_user, make_voucher):
+    """上一年有、下一年缺的科目，结转时自动补进下一年度的科目表。
 
-    新年度的科目表里没有 1002，而 1002 上有 1000 的余额 —— 搬不过去。
-    静默丢弃的后果是「钱没了，而借贷仍然平衡，系统自检查不出来」，
-    那正是这套系统反复强调的头号风险。
+    用户经常回头改往年账，可能在旧年度新增科目。新年度的科目表本来就应当
+    承袭旧年度；缺一个编码时不应当逼用户先手工建科目，更不能让余额丢掉。
     """
-    make_voucher("2026-03-10", dr=[("1002", 1000, "存钱")],
-                 cr=[("5001", 1000, "存钱")], posted=True)
+    # 往 2026 年补一个用户自己的下级科目（线上「民宿借款」的 200102 查店）
+    parent = subjects["2001"]
+    child = Subject(
+        book_id=book.id, year=2026, code="200102", name="查店",
+        category="LIABILITY", direction="CREDIT", parent_id=parent.id,
+        level=2, is_leaf=True, carry_forward=False,
+    )
+    parent.is_leaf = False
+    db.add(child)
+    db.commit()
+    make_voucher("2026-03-10", dr=[("1002", 21668.67, "借款")],
+                 cr=[("200102", 21668.67, "借款")], posted=True)
     _close_year(db, book, periods, admin_user)
 
-    # 把新年度的科目表换成一张**没有 1002** 的表
+    # 模拟 2027 已经有自己的科目表，但缺少 200102
     from app.accounting.years import copy_chart
 
     copy_chart(db, book.id, 2026, 2027)
     db.execute(text("DELETE FROM subject WHERE book_id = :b AND year = 2027 "
-                    "AND code = '1002'"), {"b": book.id})
+                    "AND code = '200102'"), {"b": book.id})
     db.commit()
 
-    with pytest.raises(ValueError) as e:
-        year_end_carry(db, book, admin_user, 2026, 2027)
-    msg = str(e.value)
-    assert "1002" in msg, msg
-    assert "搬不过去" in msg or "找不到" in msg, msg
-    db.rollback()
+    r = year_end_carry(db, book, admin_user, 2026, 2027)
+    assert r["copied_subjects"] == 1
+
+    db.expire_all()
+    s27 = db.scalar(select(Subject).where(
+        Subject.book_id == book.id, Subject.year == 2027, Subject.code == "200102"))
+    assert s27 is not None, "年度结转没有补上 2027 年缺失的 200102"
+    assert s27.parent_id == db.scalar(select(Subject.id).where(
+        Subject.book_id == book.id, Subject.year == 2027, Subject.code == "2001"))
+    assert s27.name == "查店"
+
+    jan27 = db.scalar(select(Period).where(
+        Period.book_id == book.id, Period.year == 2027, Period.month == 1))
+    row = db.scalar(select(PeriodOpening).where(
+        PeriodOpening.period_id == jan27.id, PeriodOpening.subject_id == s27.id))
+    assert row is not None and row.amount == Decimal("-21668.67"), row
+
+
+def test_年度结转不覆盖新年度已有科目的设置(db, book, periods, subjects,
+                                            admin_user, make_voucher):
+    """只补缺编码，新年度已有的同编码科目保持用户自己的设置。"""
+    make_voucher("2026-03-10", dr=[("1002", 1000, "存钱")],
+                 cr=[("5001", 1000, "存钱")], posted=True)
+    _close_year(db, book, periods, admin_user)
+
+    from app.accounting.years import copy_chart
+
+    copy_chart(db, book.id, 2026, 2027)
+    bank27 = db.scalar(select(Subject).where(
+        Subject.book_id == book.id, Subject.year == 2027, Subject.code == "1002"))
+    bank27.name = "银行存款（次年自定义）"
+    bank27.active = False
+    db.execute(text("DELETE FROM subject WHERE book_id = :b AND year = 2027 "
+                    "AND code = '2001'"), {"b": book.id})
+    db.commit()
+
+    year_end_carry(db, book, admin_user, 2026, 2027)
+
+    db.expire_all()
+    kept = db.scalar(select(Subject).where(
+        Subject.book_id == book.id, Subject.year == 2027, Subject.code == "1002"))
+    assert kept.name == "银行存款（次年自定义）"
+    assert kept.active is False
+    assert db.scalar(select(Subject.id).where(
+        Subject.book_id == book.id, Subject.year == 2027,
+        Subject.code == "2001")) is not None
 
 
 def test_两个年度的账簿各算各的(db, book, periods, subjects, admin_user,
