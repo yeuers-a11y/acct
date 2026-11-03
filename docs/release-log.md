@@ -12,6 +12,88 @@
 
 ---
 
+## 2026-11-03 · `afb9be85039b` → 生产机 43.138.178.174（发票批量上传：后台异步解析）
+
+**版本**：`afb9be85039b`（分支 `master`，提交 `afb9be85039ba850e0c620d305696f3ec7315e5e`）
+**产物**：GitHub Actions `41595724496`（CI 构建后下载并校验；后端 396 / 前端 325 / 发布 34 个成员）
+**发布结果**：✅ 成功，退出码 0，7/7 步骤全部跑完（**这次没有落盘的发布日志文件**，见「已知问题」）
+**schema**：未变，仍是 `0050_book_archive (head)`；迁移前备份 `.releases/20261103-154123/database-before-migration.sql`（24,463,363 字节）
+
+### 改了什么
+
+批量上传发票原来在 HTTP 请求里同步解析：几十上百页 PDF 的文字提取 + OCR +
+判重全在请求里跑完，前端只能转圈等。这次把它改成后台异步：
+
+- `POST /invoices/batches` 只负责把 PDF 合并成 `batch_{id}.pdf`、把批次写成
+  `PARSING` 就返回；真正的解析由 FastAPI 后台任务 `service.process_batch` 在
+  **独立数据库会话**里跑，失败写成 `FAILED`（原因放 `batch.message`）。
+- 解析任务用 PostgreSQL advisory lock 防重复执行；服务启动时
+  `service.fail_interrupted_parses()` 只收尾**没有活动锁**的遗留 `PARSING` 批次，
+  不会跟正在跑的批次抢。
+- 前端改成轮询批次详情（`GET /invoices/batches/{id}`，跳过 GET 缓存），解析中 /
+  失败 / 可作废都有界面反馈，用户可以离开页面。
+
+### 闸门
+
+| 闸门 | 结果 |
+|---|---|
+| CI `41595724496` | ✅ 全部 7 个 job 通过 |
+| 后端全量 pytest（CI） | ✅ **4204 passed / 136 skipped / 0 failed** |
+| 前端测试 + 构建（CI） | ✅ **305 tests**（286 pass / 19 skip / 0 fail）；`npm run check` 228 个文件；build 成功 |
+| 文档三闸（CI） | ✅ 目录链接 44 条、断链 0；段号契约全部命中 |
+| 发布脚本沙箱演练（CI） | ✅ 通过 |
+| 产物洁净性 | ✅ 无 AppleDouble / `.DS_Store` / `__pycache__`，`SHA256SUMS` 本地与生产机各校验一遍都通过 |
+| 产物一致性 | ✅ `manifest.txt`：`sha=afb9be85039b`、`ref=master`、`commit` 与本次发布一致 |
+
+### 发布过程
+
+发布脚本 7 步全部跑完（退出码 0）：1/7 取 CI 产物 → 2/7 备份当前版本 →
+3/7 解包新代码并按这一版的锁文件装依赖 → 4/7 备份数据库并执行迁移 →
+5/7 切换代码与前端产物 → 6/7 重启服务 → 7/7 发布后体检。
+
+发布目录 `/www/wwwroot/acct.xins.live/.releases/20261103-154123`，前端
+`frontend/dist` → `releases/dist-afb9be85039b-20261103-154123`，
+`runtime-config.js` 版本 `afb9be85039b`。
+
+### 生产验证
+
+- `cwq-api` active，`NRestarts=0`，重启后日志里没有 Traceback/ERROR；内网与公网
+  `/api/health` 都是 200
+- 4 个改动的后端文件（`app/api/invoices.py`、`app/invoice/service.py`、`app/main.py`、
+  `app/models/invoice.py`）在生产机的 sha256 与提交逐个一致
+- `alembic current` = `0050_book_archive (head)`
+- 插件 `periodic 1.5.3` / `reimburse 1.4.0` / `sharedcard 2.3.2` 均为 **READY**
+- 四个定时器（scheduler-tick / scheduler-watchdog / backup / cert-expiry-check）都在跑
+- 磁盘剩余 43G；`cwq-api` 内存约 310MB（`MemoryCurrent` ≈ 331MB），两个 worker RSS 各约 180MB
+- 发版前后账务基线**逐项相同**：15 本账、10836 个科目、612 个期间、9659 张凭证、
+  41380 条分录；借贷各 `424836122.66`，不平衡凭证 0；`archived=0`、`archive_hits=1`、
+  `archive_at` 非空 1、活动归档会话 0
+- 发票批次：共 18 个（`COMMITTED` 9 / `DISCARDED` 6 / `PENDING` 3），
+  **`PARSING` 0、`FAILED` 0**，没有卡住的批次
+- 生产代码行为验收（只读）：把生产机上 11 个真实批次 PDF 直接交给生产代码
+  `app.invoice.parser.parse_pdf_with_fallback` 跑，合计 **594 张发票全部解析成功**，
+  全部走文本层（没有触发 OCR），单批 0.1~0.5 秒，无 parse_warning。
+  脚本在 `/tmp` 下运行（`PYTHONDONTWRITEBYTECODE=1`），**不落库、不打印发票号**，
+  临时文件已删除
+
+### 已知问题 / 限制
+
+- **没有在生产上跑一次真实的「上传 → 异步解析 → 制证」**：那会往生产库写批次和发票
+  记录，验收要求是不污染生产数据。异步链路这次只验到「生产代码能正确解析真实
+  PDF」这一层，上传接口、后台任务、轮询、作废这四段由 CI 的接口测试 + 并发测试覆盖，
+  真实链路的第一次验证要等下一次正常业务上传。
+- **计划中的 `--check-only` 预演没有生效**：包装脚本 `/root/run-deploy-afb9be85039b.sh`
+  没有透传参数，命令直接执行了完整发布。发布本身仍按同一套 7 步闸门全跑完，
+  没有跳过任何一步，退出码 0；但「先空跑一遍看看」这个预演实际上没发生。
+- **这次没有生成 `/root/deploy-afb9be85039b.log` / `.exit`**：发布是在会话里前台执行
+  的，输出留在当次终端里，机器上没有留底。往后的发布都应该把标准输出重定向到
+  `/root/deploy-<sha>.log`。
+- 后台解析任务随进程消失：服务重启时没有活动锁的 `PARSING` 批次会被标成
+  `FAILED`，用户需要重新上传；大批量发票解析到一半重启会白跑一次。
+- 本次没有写入任何账簿数据。
+
+---
+
 ## 2026-11-03 · `1b9f1e0d3bcd` → 生产机 43.138.178.174（收起账套：顶栏显示账套名称）
 
 **版本**：`1b9f1e0d3bcd`（分支 `master`，提交 `1b9f1e0d3bcda00397e841a035c5308e27943a03`）
