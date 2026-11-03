@@ -11,6 +11,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.accounting import periods as svc
+from app.accounting import archive
 from app.accounting.book_deletion import (DELETION_NAME, TRIGGER_RENAME, delete_book,
                                           is_deletion_name)
 from app.accounting.initialization import (OPENINGS_SOURCE_IMPORT, blocked_reason,
@@ -91,19 +92,29 @@ def _years_of(db: Session, book_ids: list[int]) -> dict[int, list[dict]]:
     return out
 
 
-@router.get("")
-def list_my_books(user: SysUser = Depends(get_current_user), db: Session = Depends(get_db)):
-    rows = db.execute(
+def _book_rows(db: Session, user_id: int, archived: bool) -> list[tuple[Book, str]]:
+    """这个用户的账套，按生效顺序排好。
+
+    ``archived`` 决定取收着的那一批还是没收着的那一批 —— **同一个查询**，
+    两种口径只有这一个参数不同。分成两条查询的话，两边的排序迟早对不上，
+    而对不上时用户看到的是「两个列表里同一本书位置不一样」。
+    """
+    stmt = (
         select(Book, UserBook.role)
         .join(UserBook, UserBook.book_id == Book.id)
-        .where(UserBook.user_id == user.id)
+        .where(UserBook.user_id == user_id, UserBook.archived.is_(archived))
         # 先按**这个人自己排的顺序**，没排过的（NULL）沉到最后，
         # 最后再退回 company_name/name —— 那个子句同时管住两件事：
         # 从不拖动的用户看到的顺序和以前一模一样；同一个用户里多个
         # NULL（新账套）之间也有稳定的次序，不会每次刷新都在跳。
         .order_by(UserBook.sort_order.asc().nulls_last(),
                   Book.company_name, Book.name)
-    ).all()
+    )
+    return list(db.execute(stmt).all())
+
+
+def _books_payload(db: Session, rows: list[tuple[Book, str]]) -> list[dict]:
+    """把账套行摊成列表接口的形状。"""
     # 一次算完所有账套的初始化状态（四条 group by），不给每个账套单开一轮 count
     inits = init_states(db, [b for b, _role in rows])
     # 年度进度同理：一次算完所有账套，不给每个账套单开一轮两条查询
@@ -124,6 +135,67 @@ def list_my_books(user: SysUser = Depends(get_current_user), db: Session = Depen
             "init": inits[b.id],
         })
     return out
+
+
+def _archived_count(db: Session, user_id: int) -> int:
+    """这个用户收着几本账。"""
+    return int(db.scalar(
+        select(func.count()).select_from(UserBook).where(
+            UserBook.user_id == user_id, UserBook.archived.is_(True))
+    ) or 0)
+
+
+@router.get("")
+def list_my_books(user: SysUser = Depends(get_current_user), db: Session = Depends(get_db)):
+    return _books_payload(db, _book_rows(db, user.id, archived=False))
+
+
+@router.get("/archived")
+def list_archived_books(user: SysUser = Depends(get_current_user),
+                         db: Session = Depends(get_db)):
+    """收着的那一批账套。会话没了就拒 —— 403 带机器可读的错误码，
+    前端据此退回公开列表，不弹红色报错。"""
+    if not archive.session_active(db, user.id):
+        raise HTTPException(
+            403,
+            {"code": archive.ARCHIVE_EXPIRED_CODE, "message": "会话已结束"},
+        )
+    return _books_payload(db, _book_rows(db, user.id, archived=True))
+
+
+@router.get("/archive-limits")
+def archive_limits(user: SysUser = Depends(get_current_user),
+                   db: Session = Depends(get_db)):
+    """手势阈值。放在服务端下发，前端构建产物里不留这些数字。"""
+    return archive.tap_limits()
+
+
+@router.post("/archive-session", status_code=201)
+def open_archive_session(user: SysUser = Depends(get_current_user),
+                         db: Session = Depends(get_db)):
+    """开一个会话。"""
+    until = archive.open_session(db, user.id)
+    return {"ok": True, "until": until.isoformat()}
+
+
+@router.delete("/archive-session")
+def close_archive_session(user: SysUser = Depends(get_current_user),
+                          db: Session = Depends(get_db)):
+    """作废当前会话。切到没收着的账之后就调它 —— 幂等。"""
+    was = archive.close_session(db, user.id)
+    db.commit()
+    return {"ok": True, "was_open": was}
+
+
+@router.delete("/{book_id}/archive")
+def clear_book_archive(book_id: int, user: SysUser = Depends(get_current_user),
+                        db: Session = Depends(get_db)):
+    """把一本账放回列表。只动**自己**那一行 —— 别人收着的账套与此人无关。"""
+    was = archive.clear_archive(db, user.id, book_id)
+    db.commit()
+    return {"ok": True, "book_id": book_id, "was_archived": was,
+            "archived_count": _archived_count(db, user.id)}
+
 
 
 @router.post("", status_code=201)
@@ -235,14 +307,44 @@ def reorder_books(payload: BookOrderIn, user: SysUser = Depends(get_current_user
         .order_by(UserBook.sort_order.asc().nulls_last(), Book.company_name, Book.name)
     ).all())
 
+    # 收着的那一批不在用户眼前，却仍然占着全局顺序里的位置。
+    # 归属判定必须**只看用户眼前的那一批** —— 把收着的也算进去，
+    # 位移会被它们挤歪，「用户动的是哪一本」就判错了。
+    archived_ids = set(db.scalars(
+        select(UserBook.book_id).where(
+            UserBook.user_id == user.id, UserBook.archived.is_(True))
+    ).all())
+    visible = [b for b in current if b not in archived_ids]
+
     # 提交里出现、但不属于这个用户的 id 一律拒掉：不然就成了
     # 「拿别人的账套 id 探自己有没有权限」的探测口。
-    mine = set(current)
+    mine = set(visible)
     alien = [i for i in ids if i not in mine]
     if alien:
         raise HTTPException(400, f"有 {len(alien)} 个账套不在你的列表里")
 
-    final = ids + [i for i in current if i not in set(ids)]
+    # 用户眼前那部分的新顺序；没提交的那几本接在后面。
+    new_visible = ids + [i for i in visible if i not in set(ids)]
+
+    # 收着的账套**留在原来的槽位上** —— 它们不显示，位置无所谓，
+    # 但整体挪到末尾的话，放回来时就会跑到列表最后而不是原来的位置附近。
+    final: list[int] = []
+    vi = 0
+    ai = 0
+    hidden = [b for b in current if b in archived_ids]
+    for book_id in current:
+        if book_id in archived_ids:
+            final.append(hidden[ai])
+            ai += 1
+        else:
+            final.append(new_visible[vi])
+            vi += 1
+
+    # 这次变化算在哪本账头上：客户端报「用户动的是哪一本」，
+    # 服务端拿它跟独立算出来的位移核对 —— 核不上就不计数，排序照常落库。
+    if archive.attribute_move(visible, new_visible, payload.moved_book_id):
+        archive.note_change(db, user.id, payload.moved_book_id)
+
     links = {
         link.book_id: link
         for link in db.scalars(
@@ -252,7 +354,9 @@ def reorder_books(payload: BookOrderIn, user: SysUser = Depends(get_current_user
     for pos, book_id in enumerate(final):
         links[book_id].sort_order = pos
     db.commit()
-    return {"ok": True, "book_ids": final}
+    return {"ok": True, "book_ids": final,
+            "archived_count": _archived_count(db, user.id)}
+
 
 
 @router.get("/{book_id}")

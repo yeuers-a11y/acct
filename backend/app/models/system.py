@@ -78,6 +78,11 @@ class SysUser(Base, TimestampMixin):
     # 撤销只撤销了其中一份；重启即清零，等于没实现。
     token_version: Mapped[int] = mapped_column(Integer, default=0, nullable=False, server_default="0")
 
+    # 会话截止时刻（迁移 0050）。NULL = 没有进行中的会话。
+    archive_until: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True, default=None
+    )
+
 
 class LoginIpThrottle(Base, TimestampMixin):
     """登录失败的 **IP 维度** 聚合状态（审计 P2-11 的另一半）。
@@ -209,6 +214,16 @@ class UserBook(Base, TimestampMixin):
     # 完全不可见。建新账套不写这一列，新账套因此落在已排序的末尾，
     # 而不是把用户排好的布局顶开。
     sort_order: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+
+    # 归档标记与计数（迁移 0050）。
+    #
+    # ``archived`` = 这本账对这个用户是不是收起来了；``archive_hits`` /
+    # ``archive_at`` 是当前计数窗口的起点与已计次数。
+    archived: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    archive_hits: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    archive_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
 
     user: Mapped["SysUser"] = relationship()
     book: Mapped["Book"] = relationship()

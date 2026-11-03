@@ -1078,7 +1078,8 @@ def login(payload: LoginIn, request: Request, db: Session = Depends(get_db)):
     db.commit()
     token, expires = create_access_token(user.id, user.username, is_admin=bool(user.is_admin),
                                          token_version=user.token_version or 0)
-    books = db.scalars(select(UserBook).where(UserBook.user_id == user.id)).all()
+    books = db.scalars(select(UserBook).where(
+        UserBook.user_id == user.id, UserBook.archived.is_(False))).all()
     return TokenOut(
         access_token=token,
         expires_at=expires,
@@ -1105,7 +1106,8 @@ def _mfa_audit(db: Session, action: str, user, detail: str, **extra) -> None:
 
 def _mfa_user_payload(db: Session, user: SysUser) -> dict:
     """令牌里带回的用户信息（与 /login 的 TokenOut.user 同构）。"""
-    books = db.scalars(select(UserBook).where(UserBook.user_id == user.id)).all()
+    books = db.scalars(select(UserBook).where(
+        UserBook.user_id == user.id, UserBook.archived.is_(False))).all()
     return {
         "id": user.id,
         "username": user.username,
@@ -1550,7 +1552,8 @@ def logout(request: Request, db: Session = Depends(get_db),
 
 @router.get("/me")
 def me(user: SysUser = Depends(get_current_user), db: Session = Depends(get_db)):
-    books = db.scalars(select(UserBook).where(UserBook.user_id == user.id)).all()
+    books = db.scalars(select(UserBook).where(
+        UserBook.user_id == user.id, UserBook.archived.is_(False))).all()
     return {
         "id": user.id,
         "username": user.username,

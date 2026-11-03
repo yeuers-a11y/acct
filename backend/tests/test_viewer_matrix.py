@@ -49,6 +49,14 @@ _EXEMPT_EXACT = {
     # 边界由 tests/test_book_order.py 单独钉：它只能排自己的账套，
     # 别人的 id 一律 400。
     "/api/books/order",
+    # 账套归档的**个人**可见性。写的是「这本账在我自己的列表里收没收起来」
+    # 与「我这个人的会话到什么时候」—— 都在本人那一行上，不碰凭证、科目、
+    # 期初，也影响不到别的用户。与上面那条磁贴排序同一类。
+    #
+    # **数据访问仍然受闸门管着**：会话没了，收着的账套照样读不到
+    # （app/core/deps.py::_link_or_403）。放开的只是「能不能改自己的显示」。
+    "/api/books/archive-session",
+    "/api/books/{book_id}/archive",
 }
 _EXEMPT_PREFIXES = ("/api/auth/", "/api/system/")
 # MCP 密钥的自助面（/api/mcp-tokens）：写的是**本人名下的凭据行**

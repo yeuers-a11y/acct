@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 
 from app.accounting.audit_helper import log
 from app.api.schemas import CellIn
+from app.accounting import archive
 from app.core.db import get_db
 from app.core.deps import (get_current_user, get_my_book, normalize_role,
                             require_book_write)
@@ -137,6 +138,7 @@ def _require_template_write(db: Session, user: SysUser, book_id: int | None) -> 
         UserBook.user_id == user.id, UserBook.book_id == book_id))
     if link is None:
         raise HTTPException(403, "没有该账套的访问权限")
+    archive.gate(db, user.id, link)
     if user.is_admin:
         return
     if normalize_role(link.role) != "OWNER":

@@ -101,6 +101,9 @@ class BookOrderIn(BaseModel):
     # 那不是「排个序」而是别的东西，不该由这个接口默默接下
     book_ids: list[int] = Field(min_length=0, max_length=500)
 
+    # 用户动的是哪一本。服务端拿它和独立算出来的位移核对，核不上就不计数。
+    moved_book_id: Optional[int] = None
+
 
 class OpeningIn(BaseModel):
     subject_id: int

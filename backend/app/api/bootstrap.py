@@ -6,7 +6,7 @@ from time import perf_counter
 from fastapi import APIRouter, Depends, Query, Response
 from sqlalchemy.orm import Session
 
-from app.api.books import list_my_books, list_periods
+from app.api.books import _archived_count, list_my_books, list_periods
 from app.core.db import get_db
 from app.core.deps import get_current_user
 from app.models import Book, SysUser
@@ -60,6 +60,9 @@ def bootstrap(
             "books": [{"id": book["id"], "role": book["role"]} for book in books],
         },
         "books": books,
+        # 收着的那一批有几本。前端拿它决定「这个手势要不要有反应」——
+        # 没有就完全不动，连请求都不发。
+        "archived_count": _archived_count(db, user.id),
         "selected_book_id": selected_book.get("id") if selected_book else None,
         "selected_period_id": selected_period.get("id") if selected_period else None,
         "periods": periods,
