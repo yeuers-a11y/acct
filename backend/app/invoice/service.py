@@ -1,6 +1,7 @@
 """发票批次解析、规则匹配与自动凭证预览/提交。"""
 from __future__ import annotations
 
+import logging
 import re
 import unicodedata
 from datetime import date, datetime, timezone
@@ -9,6 +10,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from sqlalchemy import and_, case, delete, func, or_, select, update
+from sqlalchemy.engine import Connection
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
@@ -31,6 +33,8 @@ from app.models import (
     SysUser,
 )
 
+logger = logging.getLogger("cwq")
+
 
 class BatchConflict(ValueError):
     """批次状态冲突：同一个批次的第二次「确认生成」，或发票已被别的批次认领。
@@ -48,12 +52,30 @@ class _DuplicateInvoice(Exception):
     号码（来自哪个文件）」，而那要等事务回滚之后才能查得出来。
     """
 
+    def __init__(self, pages: list[int], numbers: list[str]):
+        super().__init__("duplicate invoice")
+        self.pages = pages
+        self.numbers = numbers
+
 
 #: 发票号码在账套内唯一的那个约束。并发上传同一份发票时撞的是它。
 #:
 #: 约束名**只用来判断**「这是不是重复上传」，**绝不进响应** ——
 #: 约束名属于库结构，回给客户端等于抄送内部数据模型。
 INVOICE_NO_UNIQUE_CONSTRAINT = "uq_invoice_record_book_no"
+
+#: 后台解析的会话级 advisory lock 命名空间。进程崩溃时连接断开，锁自动释放；
+#: 启动收尾只会处理**拿得到锁**的批次，不会误杀另一个 worker 正在解析的任务。
+PARSE_LOCK_NAMESPACE = 0x43575149
+
+
+def _try_parse_lock(db: Connection, batch_id: int) -> bool:
+    return bool(db.scalar(select(func.pg_try_advisory_lock(
+        PARSE_LOCK_NAMESPACE, batch_id))))
+
+
+def _release_parse_lock(db: Connection, batch_id: int) -> None:
+    db.scalar(select(func.pg_advisory_unlock(PARSE_LOCK_NAMESPACE, batch_id)))
 
 
 # 账套配置里可指定科目的那几个字段。**刻意不带默认值。**
@@ -1456,7 +1478,8 @@ def create_batch(db: Session, book_id: int, user: SysUser, files: list[tuple[str
     字节先落成临时源文件，再走 :func:`_create_batch` —— **同一份实现**，
     不写第二遍，免得两条路漂移。
 
-    想让内存里不放大头，走 :func:`create_batch_from_staged`（上传接口用的就是它）。
+    想让内存里不放大头，走 :func:`create_batch_from_staged`；HTTP 上传再往前
+    一步，走 :func:`stage_batch_from_staged` + :func:`process_batch` 异步解析。
     """
     staged: list[tuple[str, str]] = []
     skipped: list[str] = []
@@ -1473,38 +1496,72 @@ def create_batch_from_staged(db: Session, book_id: int, user: SysUser,
                              skipped: list[str]) -> InvoiceBatch:
     """**已落盘**的源文件入口：``staged`` 是 ``(用户文件名, 临时相对路径)``。
 
-    上传接口走这条：上传的字节流本来就在磁盘上
-    （FastAPI 的 ``UploadFile.file`` 是 ``SpooledTemporaryFile``，超过 1 MB
-    自动溢写），把它 ``read()`` 成 ``bytes`` 等于把已经在磁盘上的东西
-    **又抄一份进内存** —— 一批最多 50 MB，全部同时驻留。
-
-    改成边读边写之后，峰值内存 = 一个 64 KB 的块，与上传大小无关。
+    这是同步内部入口；HTTP 上传走 :func:`stage_batch_from_staged` + 后台解析。
     """
     return _create_batch(db, book_id, user, staged, skipped)
 
 
+def stage_batch_from_staged(db: Session, book_id: int, user: SysUser,
+                            staged: list[tuple[str, str]],
+                            skipped: list[str]
+                            ) -> tuple[InvoiceBatch, list[tuple[str, int, int]]]:
+    """保存并合并原件，返回待后台解析的批次与页码来源。
+
+    这一步故意**不解析**：上传请求只做落盘与合并，响应发出后才跑耗时的
+    文字提取 / OCR / 字段解析。那个页码来源表也随后台任务交过去，不必为了
+    它再加一列数据库字段。
+    """
+    batch, spans = _stage_batch(db, book_id, user, staged, skipped)
+    saved_path = batch.file_path
+    try:
+        db.commit()
+    except Exception:
+        db.rollback()
+        if saved_path:
+            storage.delete(saved_path)
+        raise
+    db.refresh(batch)
+    return batch, spans
+
+
 def _create_batch(db: Session, book_id: int, user: SysUser,
                   staged: list[tuple[str, str]], skipped: list[str]) -> InvoiceBatch:
-    """建批次的**唯一一份实现**（源文件已经在磁盘上）。
+    """同步建批次：保存原件后在**当前事务**里立即解析。
 
-    ``staged`` 是 ``(用户文件名, 临时相对路径)``；``skipped`` 是被忽略的
-    非 PDF 文件名。
-
-    单份时就是原来的行为：原文件原样落盘，不合并、不重写。多份时先各自暂存，
-    再按选择顺序合并成一份 —— 解析器本来就是按页切发票的，所以合并之后
-    「一份批次 N 张发票」的老链路一个字不用改，页码也天然连续。
-
-    **非 PDF 被忽略，PDF 却解析不了就不放行**：整个文件夹里混着 jpg/xlsx 是
-    常态，让它们把整批判掉等于这个功能不可用；而该成功的文件失败了还静默
-    跳过，等于用户以为传进去了。忽略掉的名字写进批次备注，不无声消失。
+    保留这条入口是为了内部调用与既有测试；HTTP 上传不再走它，否则用户仍要
+    等整批解析完才能拿到响应。
     """
+    batch, spans = _stage_batch(db, book_id, user, staged, skipped)
+    saved_path = batch.file_path
+    try:
+        _parse_staged(db, batch, spans)
+        db.commit()
+    except _DuplicateInvoice as dup:
+        db.rollback()
+        if saved_path:
+            storage.delete(saved_path)
+        raise _duplicate_error(db, book_id, spans, dup) from dup
+    except Exception:
+        db.rollback()
+        if saved_path:
+            storage.delete(saved_path)
+        raise
+    db.refresh(batch)
+    return batch
+
+
+def _stage_batch(db: Session, book_id: int, user: SysUser,
+                 staged: list[tuple[str, str]], skipped: list[str]
+                 ) -> tuple[InvoiceBatch, list[tuple[str, int, int]]]:
+    """把已落盘源文件合并成批次原件；不解析，不提交。"""
     names = [name for name, _ in staged]
     if not staged:
         detail = f"，本次 {len(skipped)} 个文件都不是 PDF：{'、'.join(skipped[:5])}" if skipped else ""
         raise ValueError(f"没有可解析的 PDF 文件{detail}")
     message = skip_note(skipped)
     filename = batch_label(names)
-    batch = InvoiceBatch(book_id=book_id, filename=filename, created_by=user.username)
+    batch = InvoiceBatch(book_id=book_id, filename=filename, created_by=user.username,
+                         status="PARSING", message=message)
     db.add(batch)
     db.flush()
     saved_path = ""
@@ -1525,100 +1582,201 @@ def _create_batch(db: Session, book_id: int, user: SysUser,
         for relative in staged_paths:
             storage.delete(relative)
         staged_paths = []
-        # 凭据从系统配置解析（库里优先、.env 兜底），解析层只负责执行。
-        ocr = ocr_config(db)
-        invoices, ocr_used = parse_pdf_with_fallback(str(storage.path_for(saved_path)), ocr)
-        config = get_config(db, book_id)
-        rules = db.scalars(select(InvoiceRule).where(InvoiceRule.book_id == book_id, InvoiceRule.active.is_(True))).all()
-
-        invoice_numbers = [
-            _text((invoice_dict(invoice).get("meta") or {}).get("invoice_no"))
-            for invoice in invoices
-        ]
-        # 每张发票对应哪一页，判重报错要靠它点名来源文件
-        page_of_invoice = [invoice.page_index for invoice in invoices]
-        duplicate_in_file = sorted({number for number in invoice_numbers if number and invoice_numbers.count(number) > 1})
-        if duplicate_in_file:
-            raise ValueError("本次上传中有重复发票号码，无法导入："
-                             + _duplicate_detail(spans, page_of_invoice, invoice_numbers, duplicate_in_file))
-        # 判重（口径见 _existing_invoice_numbers）。这是**无锁的先读后写**，
-        # 并发下必然有洞 —— 洞被踩到时靠下面那条唯一约束兜住，
-        # 并把数据库异常翻成同一句人话（审计 P1-3）。
-        existing_numbers = _existing_invoice_numbers(
-            db, book_id, {number for number in invoice_numbers if number})
-        if existing_numbers:
-            raise ValueError("发票已存在，不能重复导入："
-                             + _duplicate_detail(spans, page_of_invoice, invoice_numbers,
-                                                 sorted(existing_numbers)))
-
-        records: list[InvoiceRecord] = []
-        for invoice, invoice_no in zip(invoices, invoice_numbers):
-            payload = {**invoice_dict(invoice),
-                       "source_file": _source_of_page(spans, invoice.page_index)}
-            meta = payload.get("meta") or {}
-            record = InvoiceRecord(
-                batch=batch,
-                book_id=book_id,
-                page_index=invoice.page_index,
-                invoice_no=invoice_no or None,
-                issue_date=_date(meta.get("issue_date")),
-                invoice_type=_type_from_taxpayer(meta, config.get("taxpayer_id", "")),
-                parse_warning=payload.get("parse_warning", ""),
-                payload=payload,
-            )
-            db.add(record)
-            records.append(record)
-        try:
-            db.flush()
-        except IntegrityError as exc:
-            # 并发上传同一份发票：上面那次判重是**无锁的先读后写**，两个请求
-            # 都可能通过判重，第二个在唯一约束上撞了（审计 P1-3）。
-            #
-            # 这里**不把数据库异常带进响应**（它含整条 SQL、绑定参数与约束名），
-            # 只记下「是这张发票重复了」；回滚之后再查一次，把到底是哪一张、
-            # 来自哪个文件说清楚 —— 事务已经失败的时候是查不了的。
-            if constraint_name(exc) != INVOICE_NO_UNIQUE_CONSTRAINT:
-                raise
-            raise _DuplicateInvoice() from exc
-        batch.total = len(records) if records else len(invoices)
-        batch.ocr_used = ocr_used
-        batch.message = message
-        # 解析时只写暂存记录；预览接口再按最新规则计算，允许先维护规则再回来看批次。
-        batch.status = "PENDING"
-        db.commit()
-    except _DuplicateInvoice as dup:
-        for relative in staged_paths:
-            storage.delete(relative)
-        for relative in temps:
-            storage.delete(relative)
-        if saved_path:
-            storage.delete(saved_path)
-        db.rollback()
-        # 回滚之后再查：并发的另一个请求这时已经提交了，于是能点出到底是
-        # 哪张发票重复、来自哪个文件 —— 和非并发路径上那句人话一模一样。
-        try:
-            existing = _existing_invoice_numbers(
-                db, book_id, {number for number in invoice_numbers if number})
-        except Exception:  # noqa: BLE001 - 查不到就退回一句不带细节的提示
-            existing = set()
-        if existing:
-            raise ValueError("发票已存在，不能重复导入："
-                             + _duplicate_detail(spans, page_of_invoice, invoice_numbers,
-                                                 sorted(existing))) from dup
-        raise ValueError("发票已存在，不能重复导入（这份文件与已上传的发票重复）") from dup
+        db.flush()
+        return batch, spans
     except Exception:
         for relative in staged_paths:
             storage.delete(relative)
-        # 临时源文件也要清掉 —— 它们是被 promote 之前的名字，
-        # promote 成功的那几个已经不在这个列表里了（改的是名字，不是复制）。
+        # promote 改的是名字不是复制：源文件列表也清一遍，避免半路失败留下暂存件。
         for relative in temps:
             storage.delete(relative)
         if saved_path:
             storage.delete(saved_path)
         db.rollback()
         raise
-    db.refresh(batch)
-    return batch
+
+
+def _parse_staged(db: Session, batch: InvoiceBatch,
+                  spans: list[tuple[str, int, int]]) -> None:
+    """解析批次原件并把发票记录放进**当前事务**，不提交。"""
+    if not batch.file_path:
+        raise ValueError("这个批次没有留下原始文件，无法解析")
+    pdf_path = storage.path_for(batch.file_path)
+    if not pdf_path.exists():
+        raise ValueError("这个批次的原始文件已经不在了，无法解析")
+
+    book_id = batch.book_id
+    # 凭据从系统配置解析（库里优先、.env 兜底），解析层只负责执行。
+    ocr = ocr_config(db)
+    invoices, ocr_used = parse_pdf_with_fallback(str(pdf_path), ocr)
+    config = get_config(db, book_id)
+    rules = db.scalars(select(InvoiceRule).where(
+        InvoiceRule.book_id == book_id, InvoiceRule.active.is_(True))).all()
+
+    invoice_numbers = [
+        _text((invoice_dict(invoice).get("meta") or {}).get("invoice_no"))
+        for invoice in invoices
+    ]
+    page_of_invoice = [invoice.page_index for invoice in invoices]
+    duplicate_in_file = sorted({
+        number for number in invoice_numbers
+        if number and invoice_numbers.count(number) > 1
+    })
+    if duplicate_in_file:
+        raise ValueError("本次上传中有重复发票号码，无法导入："
+                         + _duplicate_detail(spans, page_of_invoice,
+                                             invoice_numbers, duplicate_in_file))
+    # 判重（口径见 _existing_invoice_numbers）。这是**无锁的先读后写**，
+    # 并发下必然有洞 —— 洞被踩到时靠下面那条唯一约束兜住。
+    existing_numbers = _existing_invoice_numbers(
+        db, book_id, {number for number in invoice_numbers if number})
+    if existing_numbers:
+        raise ValueError("发票已存在，不能重复导入："
+                         + _duplicate_detail(spans, page_of_invoice,
+                                             invoice_numbers, sorted(existing_numbers)))
+
+    records: list[InvoiceRecord] = []
+    for invoice, invoice_no in zip(invoices, invoice_numbers):
+        payload = {**invoice_dict(invoice),
+                   "source_file": _source_of_page(spans, invoice.page_index)}
+        meta = payload.get("meta") or {}
+        record = InvoiceRecord(
+            batch=batch,
+            book_id=book_id,
+            page_index=invoice.page_index,
+            invoice_no=invoice_no or None,
+            issue_date=_date(meta.get("issue_date")),
+            invoice_type=_type_from_taxpayer(meta, config.get("taxpayer_id", "")),
+            parse_warning=payload.get("parse_warning", ""),
+            payload=payload,
+        )
+        db.add(record)
+        records.append(record)
+    try:
+        db.flush()
+    except IntegrityError as exc:
+        if constraint_name(exc) != INVOICE_NO_UNIQUE_CONSTRAINT:
+            raise
+        raise _DuplicateInvoice(page_of_invoice, invoice_numbers) from exc
+
+    batch.total = len(records) if records else len(invoices)
+    batch.ocr_used = ocr_used
+    # 解析只写暂存记录；预览完成后再把批次交还给用户确认。
+    batch.status = "PENDING"
+
+
+def _duplicate_error(db: Session, book_id: int,
+                     spans: list[tuple[str, int, int]],
+                     dup: _DuplicateInvoice) -> ValueError:
+    """回滚后再查一次，把并发重复上传翻成能点出号码与文件的人话。"""
+    try:
+        existing = _existing_invoice_numbers(
+            db, book_id, {number for number in dup.numbers if number})
+    except Exception:  # noqa: BLE001 - 查不到就退回一句不带细节的提示
+        existing = set()
+    if existing:
+        return ValueError("发票已存在，不能重复导入："
+                          + _duplicate_detail(spans, dup.pages, dup.numbers,
+                                              sorted(existing)))
+    return ValueError("发票已存在，不能重复导入（这份文件与已上传的发票重复）")
+
+
+def _mark_batch_failed(db: Session, batch_id: int, message: str) -> None:
+    """把仍处于解析中的批次标成失败，并清掉不可能再用的原件。"""
+    batch = db.get(InvoiceBatch, batch_id)
+    if batch is None or batch.status != "PARSING":
+        return
+    saved_path = batch.file_path
+    batch.status = "FAILED"
+    batch.file_path = ""
+    batch.message = message
+    db.commit()
+    if saved_path:
+        try:
+            storage.delete(saved_path)
+        except OSError:
+            pass
+
+
+def process_batch(batch_id: int, spans: list[tuple[str, int, int]]) -> None:
+    """后台解析一个已保存批次；HTTP 响应早已发出，不占用请求等待。"""
+    from app.core.db import SessionLocal, engine
+
+    # 锁必须钉在一条**独占借出**的连接上。业务 Session 会 commit / 换事务，
+    # 不能拿它持有会话级 advisory lock。
+    with engine.connect() as lock_conn:
+        if not _try_parse_lock(lock_conn, batch_id):
+            return
+        try:
+            with SessionLocal() as db:
+                batch = db.get(InvoiceBatch, batch_id)
+                if batch is None or batch.status != "PARSING":
+                    return
+                book_id = batch.book_id
+                try:
+                    _parse_staged(db, batch, spans)
+                    # 在同一个事务里先算好预览，再提交。用户轮询到 PENDING 时，
+                    # 拿到的已经是可确认的结果，而不是还要再等一次预览。
+                    preview_batch(db, batch)
+                except _DuplicateInvoice as dup:
+                    db.rollback()
+                    _mark_batch_failed(db, batch_id, str(_duplicate_error(
+                        db, book_id, spans, dup)))
+                except (ValueError, RuntimeError) as exc:
+                    db.rollback()
+                    logger.warning("发票批次后台解析失败 batch=%s: %s", batch_id, exc)
+                    _mark_batch_failed(db, batch_id, f"解析失败：{exc}")
+                except Exception:
+                    db.rollback()
+                    logger.exception("发票批次后台解析异常 batch=%s", batch_id)
+                    _mark_batch_failed(db, batch_id, "解析失败：后台任务异常，请重新上传")
+        finally:
+            try:
+                _release_parse_lock(lock_conn, batch_id)
+                lock_conn.commit()
+            except Exception:
+                logger.exception("释放发票解析锁失败 batch=%s", batch_id)
+
+
+def fail_interrupted_parses() -> None:
+    """启动时收尾上一个进程留下的「解析中」批次。
+
+    后台任务只在当前进程内有意义；进程重启时它已经丢了。把状态标成失败
+    并清掉原件，用户能看见真实结果，也不会永远卡在「解析中」。
+    """
+    from app.core.db import SessionLocal, engine
+
+    with SessionLocal() as db, engine.connect() as lock_conn:
+        rows = db.scalars(select(InvoiceBatch).where(
+            InvoiceBatch.status == "PARSING")).all()
+        if not rows:
+            return
+        locked = []
+        paths = []
+        for row in rows:
+            # 另一个 worker 正握着锁：它还在解析，不能碰。
+            if not _try_parse_lock(lock_conn, row.id):
+                continue
+            locked.append(row.id)
+            paths.append(row.file_path)
+            row.status = "FAILED"
+            row.file_path = ""
+            row.message = "解析被服务重启中断，请重新上传"
+        try:
+            db.commit()
+        finally:
+            for batch_id in locked:
+                _release_parse_lock(lock_conn, batch_id)
+            lock_conn.commit()
+        for path in paths:
+            if not path:
+                continue
+            try:
+                storage.delete(path)
+            except OSError:
+                pass
+        if locked:
+            logger.warning("已收尾 %s 个中断的发票解析批次", len(locked))
 
 
 def batch_sources(db: Session, batch_id: int) -> list[str]:
@@ -2079,7 +2237,7 @@ def commit_batch(db: Session, batch: InvoiceBatch, user: SysUser) -> dict[str, A
 
 
 def discard_batch(db: Session, batch: InvoiceBatch, user: SysUser) -> None:
-    if batch.status != "PENDING":
+    if batch.status not in ("PENDING", "FAILED"):
         raise ValueError(f"该批次已是「{batch.status}」状态，不能作废")
     batch.status = "DISCARDED"
     batch.message = "已作废"

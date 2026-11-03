@@ -208,7 +208,9 @@ def test_接口_重新解析走的是那个路由(client, auth, configured, stor
         files={"files": ("十月发票.pdf", (FIXTURES / "inv_a.pdf").read_bytes(), "application/pdf")},
     )
     assert created.status_code == 201, created.text
-    body = created.json()
+    body = client.get(
+        f"/api/books/{configured.id}/invoices/batches/{created.json()['id']}",
+        headers=auth).json()
     record_id = body["invoices"][0]["id"]
 
     response = client.post(

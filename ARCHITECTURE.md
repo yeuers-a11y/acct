@@ -5094,6 +5094,19 @@ locator.waitFor: Timeout 30000ms exceeded.
 钉它们的地方是 `tests/test_invoice_batch_upload.py`（夹具是真的可解析的
 中文发票 PDF，跑的是真的文本层解析与真的合并）。
 
+#### 后台解析：上传请求只落文件，不等人
+
+上传接口（`POST /invoices/batches`）先把 PDF 合并成 `batch_{id}.pdf`，把批次写成
+`PARSING` 并立即返回；真正的文字提取、OCR、判重和预览由 FastAPI 后台任务
+（`service.process_batch`）在独立数据库会话里跑。前端凭批次 `id` 轮询详情
+（`GET /invoices/batches/{id}`，必须跳过 GET 缓存），完成后拿到的已经是预览好的
+`PENDING` 批次。
+
+解析失败（重复发票、OCR 不可用等）把批次写成 `FAILED`，原因放 `batch.message`；
+失败批次仍可在历史里作废。后台任务随进程消失，所以应用启动时
+`service.fail_interrupted_parses()` 会把遗留的 `PARSING` 标成失败并清掉原件，
+避免永久卡住。
+
 #### 一页一张发票：合并 PDF 是既有能力，不需要新链路
 
 解析器本来就是按页切的（`text_parser.extract_pages_text` → 每页
@@ -5126,7 +5139,7 @@ locator.waitFor: Timeout 30000ms exceeded.
 | 配置 | 默认 | 为什么是这个量级 |
 |---|---|---|
 | `invoice_max_total_bytes` | 50MB | 网关 `client_max_body_size=52m` 限的是**整个请求体**。「每个文件 20MB」不等于「一次能传 20MB」，小的那条先生效。50MB = 300 张电子发票（单张约 150~300KB）的量级 |
-| `invoice_max_files` | 300 | 解析按页同步跑，没有这道闸，一次几千个文件能占住一个 worker 线程几十分钟 |
+| `invoice_max_files` | 300 | 解析在后台跑，但一批几千个文件仍会长时间占住一个后台线程并堆出巨量记录，所以仍要设闸 |
 | `invoice_max_pdf_pages` | 900 | **这才是「一批能传多少张发票」真正的天花板**：多文件先合并成一份 PDF 再解析，合并后的总页数要过这道闸。300 张发票至少 300 页 —— 留在 200 的话，第三百张照样被它挡下来，还报一句「请分成几批上传」 |
 
 四道闸（单个文件、合计请求体、文件数、页数）与网关那条 `client_max_body_size`

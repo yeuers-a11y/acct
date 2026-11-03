@@ -6,8 +6,8 @@ import logging
 from decimal import Decimal
 from typing import Optional
 
-from fastapi import (APIRouter, Depends, File, HTTPException, Query, Request,
-                     Response, UploadFile)
+from fastapi import (APIRouter, BackgroundTasks, Depends, File, HTTPException,
+                     Query, Request, Response, UploadFile)
 import pypdfium2 as pdfium
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
@@ -210,7 +210,8 @@ def _check_single_file_size(upload: UploadFile, name: str) -> None:
 
 
 @router.post("/batches", status_code=201)
-def upload_invoice_batch(request: Request, files: list[UploadFile] = File(...), book: Book = Depends(get_my_book),
+def upload_invoice_batch(request: Request, background: BackgroundTasks,
+                         files: list[UploadFile] = File(...), book: Book = Depends(get_my_book),
                          db: Session = Depends(get_db),
                          _link: UserBook = Depends(require_book_write), user: SysUser = Depends(get_current_user)):
     try:
@@ -249,8 +250,10 @@ def upload_invoice_batch(request: Request, files: list[UploadFile] = File(...), 
                 storage.delete(relative)
             db.rollback()
             raise HTTPException(413, str(exc)) from exc
-        batch = service.create_batch_from_staged(db, book.id, user, staged, skipped)
-        preview = service.preview_batch(db, batch)
+        batch, spans = service.stage_batch_from_staged(db, book.id, user, staged, skipped)
+        # 响应先返回，解析在本进程的后台线程里继续跑。前端只轮询批次状态；
+        # 耗时的 OCR / 文字提取不再占着这个请求。
+        background.add_task(service.process_batch, batch.id, spans)
     except UploadTooLarge as exc:
         db.rollback()
         raise HTTPException(413, str(exc)) from exc
@@ -260,7 +263,11 @@ def upload_invoice_batch(request: Request, files: list[UploadFile] = File(...), 
     except SQLAlchemyError as exc:
         db.rollback()
         raise _db_error(request, exc) from exc
-    return preview
+    return {
+        **service.batch_summary(batch),
+        "sources": [],
+        "invoices": [],
+    }
 
 
 @router.get("/search")

@@ -15,12 +15,14 @@ from __future__ import annotations
 
 import io
 import pathlib
+import time
 
 import pytest
 import pypdfium2 as pdfium
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from app.core.config import settings
+from app.core.db import engine
 from app.invoice import service, storage
 from app.models import InvoiceBatch, InvoiceRecord
 
@@ -320,14 +322,32 @@ def _post_files(client, book, auth, files: list[tuple[str, bytes]]):
     ])
 
 
-def test_接口一次收多份文件并夹带非PDF(client, auth, configured, store):
+def _wait_batch(client, book, auth, batch_id: int) -> dict:
+    """等后台解析落定；生产里前端轮询走的就是同一条详情接口。"""
+    for _ in range(100):
+        detail = client.get(
+            f"/api/books/{book.id}/invoices/batches/{batch_id}", headers=auth)
+        assert detail.status_code == 200, detail.text
+        body = detail.json()
+        if body["status"] != "PARSING":
+            return body
+        time.sleep(0.02)
+    raise AssertionError("后台解析在 2 秒内没有结束")
+
+
+def test_接口先返回解析中再由后台任务补齐结果(client, auth, configured, store):
     response = _post_files(client, configured, auth, [
         ("10月8日.pdf", _pdf_bytes("inv_a.pdf")),
         ("10月9日.pdf", _pdf_bytes("inv_b.pdf")),
         ("IMG_0021.HEIC", b"not-a-pdf"),
     ])
     assert response.status_code == 201, response.text
-    body = response.json()
+    created = response.json()
+    assert created["status"] == "PARSING", "上传请求不能等解析完"
+    assert created["total"] == 0 and created["invoices"] == []
+
+    body = _wait_batch(client, configured, auth, created["id"])
+    assert body["status"] == "PENDING", body
     assert body["total"] == 2
     assert body["sources"] == ["10月8日.pdf", "10月9日.pdf"]
     assert "IMG_0021.HEIC" in body["message"]
@@ -347,6 +367,7 @@ def test_接口_上传完能直接确认生成(client, auth, configured, store):
     body = created.json()
     assert body["id"] == body["batch_id"] if "batch_id" in body else True
     batch_id = body["id"]
+    assert _wait_batch(client, configured, auth, batch_id)["status"] == "PENDING"
 
     preview = client.post(f"/api/books/{configured.id}/invoices/batches/{batch_id}/preview",
                           headers=auth, json={})
@@ -358,10 +379,71 @@ def test_接口_上传完能直接确认生成(client, auth, configured, store):
     assert committed.json()["created"] == 2
 
 
+def test_服务重启只收尾没有解析锁的遗留批次(db, store, configured, admin_user):
+    """后台任务随进程消失，重启后不能留下永远转圈的 PARSING。
+
+    另一个 worker 还握着 advisory lock 时，它仍在解析 —— 启动收尾不能误杀。
+    """
+    files = {"orphan.pdf": b"orphan", "active.pdf": b"active"}
+    batches = {}
+    for name, content in files.items():
+        storage.root().joinpath(name).write_bytes(content)
+        row = InvoiceBatch(
+            book_id=configured.id, filename=name, file_path=name,
+            status="PARSING", created_by=admin_user.username,
+        )
+        db.add(row)
+        db.flush()
+        batches[name] = row.id
+    db.commit()
+
+    with engine.connect() as lock_conn:
+        assert lock_conn.scalar(select(func.pg_try_advisory_lock(
+            service.PARSE_LOCK_NAMESPACE, batches["active.pdf"])))
+        service.fail_interrupted_parses()
+        db.expire_all()
+        assert db.get(InvoiceBatch, batches["active.pdf"]).status == "PARSING"
+        assert db.get(InvoiceBatch, batches["orphan.pdf"]).status == "FAILED"
+        lock_conn.scalar(select(func.pg_advisory_unlock(
+            service.PARSE_LOCK_NAMESPACE, batches["active.pdf"])))
+        lock_conn.commit()
+
+    service.fail_interrupted_parses()
+    db.expire_all()
+    active = db.get(InvoiceBatch, batches["active.pdf"])
+    assert active.status == "FAILED"
+    assert "服务重启中断" in active.message
+    assert not list(store.glob("*.pdf"))
+
+
 def test_接口_全是非PDF被拒(client, auth, configured, store):
     response = _post_files(client, configured, auth, [("照片.jpg", b"x")])
     assert response.status_code == 400
     assert "没有可解析的 PDF" in response.json()["detail"]
+
+
+def test_后台解析失败落成可见状态且可作废(client, auth, configured, store, monkeypatch):
+    def boom(*args, **kwargs):
+        raise RuntimeError("OCR 服务暂时不可用")
+
+    monkeypatch.setattr(service, "parse_pdf_with_fallback", boom)
+    response = _post_files(client, configured, auth, [
+        ("10月8日.pdf", _pdf_bytes("inv_a.pdf")),
+    ])
+    assert response.status_code == 201, response.text
+    created = response.json()
+    assert created["status"] == "PARSING"
+
+    failed = _wait_batch(client, configured, auth, created["id"])
+    assert failed["status"] == "FAILED"
+    assert "OCR 服务暂时不可用" in failed["message"]
+    assert failed["invoices"] == []
+    assert not list(store.glob("*.pdf")), "失败批次不再保留无法处理的原件"
+
+    discarded = client.post(
+        f"/api/books/{configured.id}/invoices/batches/{created['id']}/discard",
+        headers=auth)
+    assert discarded.status_code == 200, discarded.text
 
 
 def test_接口_文件数超限返回413(client, auth, configured, store, monkeypatch):
@@ -394,7 +476,8 @@ def test_重开批次仍报得出几张被忽略(client, auth, configured, store
     ])
     assert created.status_code == 201, created.text
     batch_id = created.json()["id"]
-    cover = next(row for row in created.json()["invoices"] if not row["invoice_no"])
+    parsed = _wait_batch(client, configured, auth, batch_id)
+    cover = next(row for row in parsed["invoices"] if not row["invoice_no"])
 
     recomputed = client.post(f"/api/books/{configured.id}/invoices/batches/{batch_id}/preview",
                              headers=auth, json={"overrides": {str(cover["id"]): {"ignored": True}}})

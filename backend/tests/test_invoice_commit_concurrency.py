@@ -75,10 +75,24 @@ def _post_files(client, book, auth, files: list[tuple[str, bytes]]):
     ])
 
 
+def _wait_uploaded(client, book, auth, batch_id: int) -> dict:
+    for _ in range(100):
+        response = client.get(
+            f"/api/books/{book.id}/invoices/batches/{batch_id}", headers=auth)
+        assert response.status_code == 200, response.text
+        body = response.json()
+        if body["status"] != "PARSING":
+            return body
+        time.sleep(0.02)
+    raise AssertionError("后台解析在 2 秒内没有结束")
+
+
 def _upload_one(client, book, auth, name: str = "10月8日.pdf") -> int:
     created = _post_files(client, book, auth, [(name, _pdf_bytes("inv_a.pdf"))])
     assert created.status_code == 201, created.text
-    return created.json()["id"]
+    batch_id = created.json()["id"]
+    assert _wait_uploaded(client, book, auth, batch_id)["status"] == "PENDING"
+    return batch_id
 
 
 # --------------------------------------------------------------------- P0-1
@@ -224,7 +238,7 @@ def test_上传接口的数据库异常同样脱敏(client, auth, configured, st
     # 上传接口走的是「已落盘的源文件」那个入口（2026-10-24 性能审计：
     # 字节不再在内存里攒，改成边读边写）。脱敏的断言与入口无关 ——
     # 它验的是「异常不能把 SQL 原文回给客户端」，所以打在真正的那个入口上。
-    monkeypatch.setattr(service, "create_batch_from_staged", boom)
+    monkeypatch.setattr(service, "stage_batch_from_staged", boom)
 
     response = _post_files(client, configured, auth, [("10月8日.pdf", _pdf_bytes("inv_a.pdf"))])
 
@@ -280,18 +294,19 @@ def test_并发上传同一份发票给的是人话不是SQL(client, auth, confi
     monkeypatch.setattr(service, "_existing_invoice_numbers", flaky_check)
 
     second = _post_files(client, configured, auth, [("第二次.pdf", _pdf_bytes("inv_a.pdf"))])
-
-    assert second.status_code == 400, second.text
-    detail = second.json()["detail"]
+    assert second.status_code == 201, second.text
+    failed = _wait_uploaded(client, configured, auth, second.json()["id"])
+    assert failed["status"] == "FAILED", failed
+    detail = failed["message"]
     assert "发票已存在" in detail, detail
     assert FAKE_INVOICE_NO in detail, "要点名是哪一张重复了"
     for fragment in ("[SQL:", "INSERT INTO", "[parameters:", "uq_invoice_record_book_no",
                      "psycopg", "constraint"):
-        assert fragment not in second.text, second.text
+        assert fragment not in detail, detail
 
 
-def test_落败的并发上传不会留下批次与原件(client, auth, configured, store, monkeypatch):
-    """被拒的上传不许留下批次行，也不许留下原件（和别的失败路径同一口径）。"""
+def test_解析失败的并发上传留下可追踪的失败批次(client, auth, configured, store, monkeypatch):
+    """异步上传已经把批次和文件落到盘上；判重失败只能标 FAILED，不能装没发生过。"""
     assert _upload_one(client, configured, auth, "第一次.pdf") > 0
     original_check = service._existing_invoice_numbers
     calls = {"n": 0}
@@ -305,12 +320,16 @@ def test_落败的并发上传不会留下批次与原件(client, auth, configur
     monkeypatch.setattr(service, "_existing_invoice_numbers", flaky_check)
 
     second = _post_files(client, configured, auth, [("第二次.pdf", _pdf_bytes("inv_a.pdf"))])
-    assert second.status_code == 400, second.text
+    assert second.status_code == 201, second.text
+    failed = _wait_uploaded(client, configured, auth, second.json()["id"])
+    assert failed["status"] == "FAILED"
+    assert "发票已存在" in failed["message"]
 
     batches = client.get(f"/api/books/{configured.id}/invoices/batches", headers=auth).json()
-    assert len(batches) == 1, f"被拒的上传留下了批次行：{batches}"
+    assert len(batches) == 2, batches
+    assert {row["status"] for row in batches} == {"PENDING", "FAILED"}
     stored = list(store.glob("*.pdf")) if store.exists() else []
-    assert len(stored) == 1, f"被拒的上传留下了原件：{stored}"
+    assert len(stored) == 1, f"失败上传的原件没有清掉：{stored}"
 
 
 # ------------------------------------------------------------------ 账上核对

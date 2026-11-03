@@ -96,6 +96,11 @@ async def _lifespan(application: FastAPI):
     validate_production_settings(settings)
     assert_schema_ready()
 
+    # 后台解析任务随进程消失。启动时把上一进程遗留的「解析中」批次收尾成
+    # 失败，用户能看到真实结果，而不是永远等一个已经不存在的任务。
+    from app.invoice import service as invoice_service
+    invoice_service.fail_interrupted_parses()
+
     # **启动时先清一次日志类表。**
     #
     # 平时的清理由应用内调度器的 tick 驱动（见 app/maintenance.py）。但 tick

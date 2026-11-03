@@ -223,7 +223,11 @@ def _upload(client, book_id, auth):
     r = client.post(f"/api/books/{book_id}/invoices/batches", headers=auth,
                     files=[("files", ("两份.pdf", buf.getvalue(), "application/pdf"))])
     assert r.status_code == 201, r.text
-    return r.json()
+    batch_id = r.json()["id"]
+    detail = client.get(
+        f"/api/books/{book_id}/invoices/batches/{batch_id}", headers=auth)
+    assert detail.status_code == 200, detail.text
+    return detail.json()
 
 
 def _http_config(db, book, subjects):

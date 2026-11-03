@@ -21,8 +21,11 @@ export const uploadBatch = (bookId, files) => {
   for (const file of files) fd.append('files', file, file.name)
   return http.post(`/books/${bookId}/invoices/batches`, fd, { timeout: 660000 }).then(r => r.data)
 }
-export const listBatches = (bookId) => http.get(`/books/${bookId}/invoices/batches`).then(r => r.data)
-export const getBatch = (bookId, id) => http.get(`/books/${bookId}/invoices/batches/${id}`).then(r => r.data)
+export const listBatches = (bookId) =>
+  http.get(`/books/${bookId}/invoices/batches`, { skipCache: true }).then(r => r.data)
+// 解析在后台跑，轮询必须拿服务端最新状态；默认 GET 缓存会把「解析中」一直端回来。
+export const getBatch = (bookId, id) =>
+  http.get(`/books/${bookId}/invoices/batches/${id}`, { skipCache: true }).then(r => r.data)
 export const previewBatch = (bookId, id, overrides = {}) =>
   http.post(`/books/${bookId}/invoices/batches/${id}/preview`, { overrides }).then(r => r.data)
 /**

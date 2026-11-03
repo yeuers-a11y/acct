@@ -144,7 +144,7 @@
           <div class="upload-footer">
             <span class="muted">{{ files.length ? '' : '尚未选择文件' }}</span>
             <el-button type="primary" :disabled="!files.length || !store.canWrite" :loading="uploading" @click="upload">
-              <el-icon><Upload /></el-icon>上传并解析{{ files.length > 1 ? `（${files.length} 个文件）` : '' }}
+              <el-icon><Upload /></el-icon>上传并在后台解析{{ files.length > 1 ? `（${files.length} 个文件）` : '' }}
             </el-button>
           </div>
         </el-card>
@@ -239,7 +239,7 @@
                 开关要是也染成主色，两个蓝按钮并排，谁是正事就说不清了。
                 开关的状态由旁边那一句说明。
               -->
-              <el-button @click="onlyUnbooked = !onlyUnbooked">
+              <el-button v-if="batch.status !== 'PARSING' && batch.status !== 'FAILED'" @click="onlyUnbooked = !onlyUnbooked">
                 {{ onlyUnbooked ? '显示全部发票' : '只显示未入账发票' }}
               </el-button>
               <!--
@@ -254,20 +254,24 @@
                 留着它们的坏处是：两段灰字挤在按钮中间，占掉的是
                 「确认生成 N 张凭证」那个主操作的位置，而那才是正事。
               -->
-              <el-button :disabled="!store.canWrite" :loading="previewing" @click="recalculate">重新计算预览</el-button>
+              <el-button v-if="batch.status !== 'PARSING' && batch.status !== 'FAILED'" :disabled="!store.canWrite" :loading="previewing" @click="recalculate">重新计算预览</el-button>
               <!--
                 已生成过的批次不能作废：凭证已经在账上了，作废批次删记录、
                 删原件，却不会把那几张凭证撤下来 —— 账上留着、记录没了，
                 更难查。所以这里直接不让点。
               -->
-              <el-button type="danger" plain :disabled="!store.canWrite || batch.status === 'COMMITTED'" @click="discard">作废批次</el-button>
-              <el-button type="primary" :disabled="!store.canWrite || batch.error_count > 0 || !batch.ready_count" :loading="committing" @click="commit">
+              <el-button v-if="batch.status !== 'PARSING'" type="danger" plain :disabled="!store.canWrite || batch.status === 'COMMITTED'" @click="discard">作废批次</el-button>
+              <el-button v-if="batch.status !== 'PARSING' && batch.status !== 'FAILED'" type="primary" :disabled="!store.canWrite || batch.error_count > 0 || !batch.ready_count" :loading="committing" @click="commit">
                 确认生成 {{ batch.ready_count || 0 }} 张凭证
               </el-button>
             </div>
           </div>
         </template>
-        <el-alert
+        <el-alert v-if="batch.status === 'PARSING'" type="info" :closable="false" show-icon class="mb"
+                  title="正在后台解析。文件已保存，可以离开本页；完成后回到处理历史打开即可。" />
+        <el-alert v-else-if="batch.status === 'FAILED'" type="error" :closable="false" show-icon class="mb"
+                  :title="batchSummaryTitle" />
+        <el-alert v-else
           :type="batch.error_count ? 'error' : 'success'" :closable="false" show-icon class="mb"
           :title="batchSummaryTitle"
         />
@@ -291,7 +295,7 @@
           每次都要点 23 次箭头才看得全。
           手动收起某一行仍然有效 —— 它只在数据换新（重新计算预览）时重置。
         -->
-        <el-table :data="visibleInvoices" size="small" border row-key="id" default-expand-all :row-class-name="invoiceRowClass">
+        <el-table v-if="batch.status !== 'PARSING' && batch.status !== 'FAILED'" :data="visibleInvoices" size="small" border row-key="id" default-expand-all :row-class-name="invoiceRowClass">
           <!--
             整批都已入账的时候，开了筛选的表就是空的 —— 空表本身不说明
             「没有了」还是「筛掉了」，所以这里把话讲全：都入账了，点一下
@@ -619,7 +623,7 @@
 </template>
 
 <script setup>
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Check, FolderOpened, InfoFilled, Plus, Refresh, Upload, WarningFilled } from '@element-plus/icons-vue'
 import * as invoiceApi from '@/api/invoice'
@@ -735,6 +739,8 @@ const duplicateCount = computed(() => duplicateWarningCount(allInvoices.value))
 const batchSummaryTitle = computed(() => {
   const current = batch.value
   if (!current) return ''
+  if (current.status === 'PARSING') return '正在后台解析，可以离开本页'
+  if (current.status === 'FAILED') return current.message || '解析失败，请重新上传'
   const parts = [`共 ${current.total} 张发票`]
   if (current.ready_count) parts.push(`${current.ready_count} 张可生成`)
   // 已入账的张数要讲出来：补生成（取消忽略后再确认）之后，
@@ -747,8 +753,8 @@ const batchSummaryTitle = computed(() => {
   if (duplicateCount.value) parts.push(`${duplicateCount.value} 张可能重复记账`)
   return parts.join('，')
 })
-const batchText = (v) => ({ PENDING: '待确认', COMMITTED: '已生成', DISCARDED: '已作废' }[v] || v)
-const batchType = (v) => ({ PENDING: 'warning', COMMITTED: 'success', DISCARDED: 'info' }[v] || '')
+const batchText = (v) => ({ PARSING: '解析中', FAILED: '解析失败', PENDING: '待确认', COMMITTED: '已生成', DISCARDED: '已作废' }[v] || v)
+const batchType = (v) => ({ PARSING: 'info', FAILED: 'danger', PENDING: 'warning', COMMITTED: 'success', DISCARDED: 'info' }[v] || '')
 
 // 选文件、拖文件、选文件夹都汇到这一处：追加、去重、挑出 PDF，
 // 非 PDF 进 skipped（会被提示出来，不无声消失）。
@@ -908,6 +914,52 @@ async function saveConfig() {
   savingConfig.value = true
   try { Object.assign(config, await invoiceApi.saveConfig(store.bookId, { ...config })); ElMessage.success('发票制证配置已保存') } finally { savingConfig.value = false }
 }
+let batchPollTimer = null
+let pollingBatchId = null
+
+function stopBatchPolling() {
+  clearTimeout(batchPollTimer)
+  batchPollTimer = null
+  pollingBatchId = null
+}
+
+/**
+ * 后台解析完成前只轮询批次详情，不阻塞页面，也不让用户干等。
+ *
+ * getBatch 必须跳过前端 GET 缓存；否则第一趟「解析中」会一直被当成最新状态。
+ */
+async function pollBatch(id) {
+  if (pollingBatchId !== id) return
+  let latest
+  try {
+    latest = await invoiceApi.getBatch(store.bookId, id)
+  } catch (err) {
+    if (pollingBatchId === id) batchPollTimer = setTimeout(() => pollBatch(id), 2000)
+    return
+  }
+  if (pollingBatchId !== id || batch.value?.id !== id) return
+  batch.value = latest
+  if (latest.status === 'PARSING') {
+    batchPollTimer = setTimeout(() => pollBatch(id), 1500)
+    return
+  }
+  stopBatchPolling()
+  await loadAll()
+  if (latest.status === 'FAILED') {
+    ElMessage.error(latest.message || '发票解析失败，请重新上传')
+    return
+  }
+  ElMessage.success(`解析完成：${latest.total} 张发票`)
+  if (latest.ignored_count) ElMessage.warning(`其中 ${latest.ignored_count} 张被忽略`)
+  if (latest.error_count) ElMessage.warning(`${latest.error_count} 张需要核对后才能确认`)
+}
+
+function startBatchPolling(id) {
+  stopBatchPolling()
+  pollingBatchId = id
+  void pollBatch(id)
+}
+
 async function upload() {
   if (!files.value.length) return
   uploading.value = true
@@ -915,9 +967,8 @@ async function upload() {
     batch.value = await invoiceApi.uploadBatch(store.bookId, files.value)
     clearFiles()
     await loadAll()
-    ElMessage.success(`解析完成：${batch.value.total} 张发票`)
-    if (batch.value.ignored_count) ElMessage.warning(`其中 ${batch.value.ignored_count} 张被忽略`)
-    if (batch.value.error_count) ElMessage.warning(`${batch.value.error_count} 张需要核对后才能确认`)
+    ElMessage.success('文件已上传，正在后台解析')
+    startBatchPolling(batch.value.id)
   } finally { uploading.value = false }
 }
 /**
@@ -940,8 +991,8 @@ async function upload() {
 async function autoRecalculate() {
   const current = batch.value
   if (!current) return
-  // 已作废的批次不能重算 —— 跳过，别去撞那个必然失败的请求。
-  if (current.status === 'DISCARDED') return
+  // 解析中/失败/已作废的批次不能重算 —— 跳过，别去撞那个必然失败的请求。
+  if (['PARSING', 'FAILED', 'DISCARDED'].includes(current.status)) return
   previewing.value = true
   try {
     const payload = await invoiceApi.previewBatch(store.bookId, current.id, overridePayload())
@@ -961,11 +1012,17 @@ async function autoRecalculate() {
   } finally { previewing.value = false }
 }
 async function loadBatch(row) {
+  stopBatchPolling()
   batch.value = await invoiceApi.getBatch(store.bookId, row.id || row)
   tab.value = 'batches'
+  if (batch.value.status === 'PARSING') {
+    startBatchPolling(batch.value.id)
+    return
+  }
+  if (batch.value.status === 'FAILED') return
   await autoRecalculate()
 }
-function newBatch() { batch.value = null; clearFiles(); Object.keys(overrides).forEach(key => delete overrides[key]) }
+function newBatch() { stopBatchPolling(); batch.value = null; clearFiles(); Object.keys(overrides).forEach(key => delete overrides[key]) }
 function isIgnored(row) { return isIgnoredRow(row, overrides) }
 // 已入账（已生成）的发票：服务端跳过重算，这一行**没有可执行的操作**。
 function isCommitted(row) { return isCommittedRow(row) }
@@ -1047,6 +1104,7 @@ async function discard() {
   await ElMessageBox.confirm(
     '作废后本批次不会生成凭证，<strong>发票记录与原始 PDF 会一并删除</strong>（不保留原文件），省下磁盘空间。历史里仍能看到这批曾经传过。确认作废吗？',
     '作废批次', { type: 'warning', dangerouslyUseHTMLString: true })
+  stopBatchPolling()
   await invoiceApi.discardBatch(store.bookId, batch.value.id)
   ElMessage.success('批次已作废'); newBatch(); await loadAll()
 }
@@ -1062,6 +1120,7 @@ async function removeRule(row) {
 }
 
 onMounted(loadAll)
+onBeforeUnmount(stopBatchPolling)
 </script>
 
 <style scoped>

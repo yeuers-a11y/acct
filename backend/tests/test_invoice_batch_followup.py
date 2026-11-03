@@ -178,8 +178,9 @@ def test_走接口也能补生成(client, db, book, subjects, auth):
     r = client.post(f"/api/books/{book.id}/invoices/batches", headers=auth,
                     files=[("files", ("两份.pdf", buf.getvalue(), "application/pdf"))])
     assert r.status_code == 201, r.text
-    preview = r.json()
-    batch_id = preview["id"]
+    batch_id = r.json()["id"]
+    preview = client.get(
+        f"/api/books/{book.id}/invoices/batches/{batch_id}", headers=auth).json()
     assert preview["total"] == 2, preview
     invoices = sorted(preview["invoices"], key=lambda row: row["page_index"])
 

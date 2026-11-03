@@ -75,7 +75,8 @@ class InvoiceBatch(Base, TimestampMixin):
     book_id: Mapped[int] = mapped_column(ForeignKey("book.id", ondelete="CASCADE"), nullable=False)
     filename: Mapped[str] = mapped_column(String(256), default="", nullable=False)
     file_path: Mapped[str] = mapped_column(String(512), default="", nullable=False)
-    # PENDING 待确认 / COMMITTED 已生成凭证 / DISCARDED 已作废。
+    # PARSING 后台解析中 / FAILED 解析失败 / PENDING 待确认 /
+    # COMMITTED 已生成凭证 / DISCARDED 已作废。
     status: Mapped[str] = mapped_column(String(16), default="PENDING", nullable=False)
     total: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     ready_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
