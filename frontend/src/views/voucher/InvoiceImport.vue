@@ -143,8 +143,13 @@
           </div>
           <div class="upload-footer">
             <span class="muted">{{ files.length ? '' : '尚未选择文件' }}</span>
-            <el-button type="primary" :disabled="!files.length || !store.canWrite" :loading="uploading" @click="upload">
-              <el-icon><Upload /></el-icon>上传并在后台解析{{ files.length > 1 ? `（${files.length} 个文件）` : '' }}
+            <!--
+              按钮**不转圈**：用户 2026-11-03 批注 —— 一直转圈会让人以为还得
+              等。解析在后台跑，上传请求一回来就报成功，忙碌状态只用一句
+              「上传中…」表示，按钮不会看起来卡住。
+            -->
+            <el-button type="primary" :disabled="!files.length || !store.canWrite || uploading" @click="upload">
+              <el-icon><Upload /></el-icon>{{ uploading ? '上传中…' : '上传' }}{{ files.length > 1 ? `（${files.length} 个文件）` : '' }}
             </el-button>
           </div>
         </el-card>
@@ -963,13 +968,17 @@ function startBatchPolling(id) {
 async function upload() {
   if (!files.value.length) return
   uploading.value = true
+  let uploaded
   try {
-    batch.value = await invoiceApi.uploadBatch(store.bookId, files.value)
-    clearFiles()
-    await loadAll()
-    ElMessage.success('文件已上传，正在后台解析')
-    startBatchPolling(batch.value.id)
+    uploaded = await invoiceApi.uploadBatch(store.bookId, files.value)
   } finally { uploading.value = false }
+  batch.value = uploaded
+  clearFiles()
+  // 上传一成功就报成功 —— 解析在后台跑，别让用户盯着按钮以为还得等
+  // （用户 2026-11-03 批注）。列表刷新放最后，不占着按钮。
+  ElMessage.success('上传成功，正在后台解析')
+  startBatchPolling(batch.value.id)
+  await loadAll()
 }
 /**
  * 打开批次页就**自动重新计算一次**（用户 2026-10-29 要求）。

@@ -27,6 +27,23 @@ t('上传成功后启动批次轮询，而不是直接宣布解析完成', () =>
   assert.doesNotMatch(m[0], /解析完成/)
 })
 
+t('上传按钮不转圈，文案就是「上传」', () => {
+  const m = VIEW.match(/<el-button[^>]*@click="upload"[^>]*>[\s\S]*?<\/el-button>/)
+  assert.ok(m, '找不到上传按钮')
+  assert.doesNotMatch(m[0], /:loading="uploading"/)
+  assert.doesNotMatch(m[0], /上传并在后台解析/)
+  assert.match(m[0], /上传中/)
+})
+
+t('上传成功先报成功，再刷新列表', () => {
+  const m = VIEW.match(/async function upload\(\) \{[\s\S]*?\n\}/)
+  assert.ok(m, '找不到 upload')
+  const okAt = m[0].indexOf('上传成功')
+  const reloadAt = m[0].indexOf('loadAll')
+  assert.ok(okAt > 0, '没有上传成功的提示')
+  assert.ok(reloadAt > okAt, '成功提示要早于列表刷新')
+})
+
 t('轮询详情走 getBatch，且解析中就继续等', () => {
   const m = VIEW.match(/async function pollBatch\(id\) \{[\s\S]*?\n\}/)
   assert.ok(m, '找不到 pollBatch')
