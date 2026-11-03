@@ -203,6 +203,10 @@ const wraps = ref(false)
 // 后面不会再变 —— 没有 immediate，watcher 一次都不触发，格子就一直空着
 watch(resting, (v) => { if (!focused.value) { text.value = v; nextTick(autosize) } }, { immediate: true })
 
+// 这一格的科目被清空（换了一张凭证、或者这一行被重置）→ 分类页签回到「全部」。
+// 光靠「开面板时复位」不够：面板正开着的时候换凭证，那一下就复位不到。
+watch(() => props.modelValue, (v) => { if (v == null) tab.value = 'all' })
+
 // 拼音字典是按需加载的：它到位之前按「搜不到首字母」过滤，到位后要把
 // 同一串输入重新过滤一次，否则先打后加载的用户就永远搜不到了
 const dictReady = ref(false)
@@ -456,6 +460,15 @@ function openPanel({ reset = true } = {}) {
   if (!open.value) lastHover = null
   if (!open.value && reset) {
     keyword.value = ''
+    // 分类页签每次开面板都回到「全部」。
+    //
+    // 「增加凭证」跳的是同一条路由记录（voucher-new，只是 query 变了），
+    // 组件不重挂；分录行又按**下标**做 key —— 第一行那个面板还是同一个实例，
+    // 上一张翻过的「负债」就这么带到了下一张（用户 2026-11-03 报的）。
+    //
+    // 页签留着还有第二个坏处：搜的时候只搜**这一类**（可见行从当前页签的一级目录起走），
+    // 翻到下一张凭证后敲别的类的编码，搜不着 —— 面板上写着「没有找到匹配的科目」。
+    tab.value = 'all'
     // 「点着收起来的」是上一趟搜索留下的，不跟着带到这一趟：
     // expanded 这边紧接着就按当前科目重铺了，两边得同步作废
     collapsed.value = new Set()
