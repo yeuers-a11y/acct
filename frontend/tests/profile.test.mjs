@@ -127,6 +127,21 @@ test('开一个个人资料标签，刷新一次之后它还在', () => {
     '刷新之后标签标题空了 —— 标题是从路由 meta 借的，借不到就只剩 key')
 })
 
+test('开一个外部拓展标签，刷新一次之后它还在', () => {
+  localStorage.removeItem(TABS_KEY)
+  setUser(7)
+  setActivePinia(createPinia())
+  const s = useTabsStore()
+  s.open({ name: 'external-extensions', path: '/external-extensions',
+           fullPath: '/external-extensions', meta: { title: '外部拓展' } })
+
+  const again = reload()
+  assert.equal(again.opened.length, 1,
+    '刷新之后外部拓展的标签没了 —— 页面还开着，但「关掉这一页」的把手没了')
+  assert.equal(again.opened[0].key, 'external-extensions')
+  assert.equal(again.opened[0].title, '外部拓展')
+})
+
 test('菜单里没有的 key 仍然会被丢掉（这条别被 EXTRA_KEYS 带歪）', () => {
   localStorage.removeItem(TABS_KEY)
   setUser(7)
@@ -321,6 +336,8 @@ test('生成密钥后可一键复制 agent 配置提示词', () => {
     '配置提示词没有按当前部署的 API 基址生成 MCP 地址')
   assert.match(EXT_VIEW, /名称：财务数据/,
     '配置提示词里的 MCP 名称不对')
+  assert.doesNotMatch(EXT_VIEW, /财务记账/,
+    '配置提示词里还叫「财务记账」')
   assert.match(EXT_VIEW, /不要把密钥写进日志或聊天记录/,
     '配置提示词的密钥安全提示不对')
   assert.doesNotMatch(EXT_VIEW, /这个服务只提供只读查询/,

@@ -162,7 +162,7 @@ const copyAgentPrompt = () => copyText(agentPrompt.value, '已复制配置提示
 
 function configurePrompt(token) {
   const endpoint = new URL(toApiUrl('/api/mcp'), window.location.origin).href
-  return `请帮我把这个财务记账 MCP 服务加入你当前的 MCP 配置并完成连接验证：
+  return `请帮我把这个财务数据 MCP 服务加入你当前的 MCP 配置并完成连接验证：
 
 - 名称：财务数据
 - 传输方式：Streamable HTTP

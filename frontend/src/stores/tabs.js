@@ -34,7 +34,7 @@ const KNOWN_KEYS = new Set(NAV.flatMap((m) => m.items).map((it) => menuKeyOf(it.
  * 按一下 F5 刷新页面，标签就没了 —— 页面还开着，但标签栏里那条不见了，
  * 于是「关掉这一页」的把手也没了。
  */
-const EXTRA_KEYS = new Set(['profile'])
+const EXTRA_KEYS = new Set(['profile', 'external-extensions'])
 
 /**
  * 这个 key 认不认得。
