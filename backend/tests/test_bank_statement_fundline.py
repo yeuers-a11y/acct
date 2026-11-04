@@ -252,6 +252,24 @@ def test_文件首尾余额不符分别报出(db, book):
     assert "CLOSING_MISMATCH" in kinds
 
 
+def test_对账单倒序导出时按时间识别首末笔(db, book):
+    account = _account(db, book)
+    _statement(db, book, account, "倒序.pdf",
+               date(2026, 1, 1), date(2026, 1, 15), [
+                   # 银行 PDF 常见：最新一笔在第 1 行，最早一笔在最后一行。
+                   {"date": date(2026, 1, 2), "time": "10:00:00",
+                    "direction": "IN", "amount": "100", "balance": "1100"},
+                   {"date": date(2026, 1, 1), "time": "09:00:00",
+                    "direction": "IN", "amount": "100", "balance": "1000"},
+               ], opening=Decimal("900"), closing=Decimal("1100"))
+    line = _line(db, book, account)
+    assert line["summary"]["chain_status"] == "OK"
+    assert [txn["balance"] for txn in line["transactions"]] == [
+        "1000.00", "1100.00"]
+    assert not any(issue["kind"] in {"OPENING_MISMATCH", "CLOSING_MISMATCH"}
+                   for issue in line["issues"])
+
+
 def test_相邻文件期初期末不衔接会定位到后一份文件(db, book):
     account = _account(db, book)
     _statement(db, book, account, "7月.xlsx", date(2026, 7, 1), date(2026, 7, 31), [

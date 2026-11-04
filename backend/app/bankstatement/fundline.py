@@ -337,12 +337,17 @@ def _sort_transactions(txns: list[_Txn]) -> tuple[list[_Txn], list[dict[str, Any
 
 def _statement_checks(statements: list[BankStatement],
                       sources: list[_Source],
+                      txns: list[_Txn],
                       from_date: Optional[date], to_date: Optional[date]
                       ) -> list[dict[str, Any]]:
     issues: list[dict[str, Any]] = []
     by_statement: dict[int, list[_Source]] = defaultdict(list)
     for source in sources:
         by_statement[source.statement.id].append(source)
+    ordered_by_statement: dict[int, list[_Source]] = defaultdict(list)
+    for txn in txns:
+        for source in txn.sources:
+            ordered_by_statement[source.statement.id].append(source)
 
     for statement in statements:
         if statement.parse_status == PARSE_FAILED:
@@ -354,7 +359,7 @@ def _statement_checks(statements: list[BankStatement],
             issues.append(_issue(
                 "PARSE_INCOMPLETE", f"对账单「{statement.filename}」是部分解析，"
                 "资金线可能缺行；请先核对原件。", statement=statement))
-        own = sorted(by_statement.get(statement.id, []), key=lambda s: (s.row.seq, s.row.id))
+        own = by_statement.get(statement.id, [])
         if not own:
             continue
         full_range = ((from_date is None or (statement.period_start is not None
@@ -363,7 +368,12 @@ def _statement_checks(statements: list[BankStatement],
                                                and statement.period_end <= to_date)))
         if not full_range:
             continue
-        first, last = own[0], own[-1]
+        # 有些银行按时间倒序导出（最新一笔在第 1 行）。对账单的“首/末笔”
+        # 必须跟资金线时序一致，不能拿原文件 seq 首尾冒充时间首尾。
+        ordered = ordered_by_statement.get(statement.id, [])
+        if not ordered:
+            continue
+        first, last = ordered[0], ordered[-1]
         change = _signed_amount(first.row.amount, first.row.direction)
         if (statement.opening_balance is not None and first.row.balance is not None
                 and change is not None):
@@ -562,7 +572,7 @@ def account_line(db: Session, book_id: int, subject_id: int,
     sources, statements = _load_scope(db, book_id, subject, from_date, to_date)
     txns, merge_issues, raw_count = _merge_sources(sources)
     txns, order_issues = _sort_transactions(txns)
-    statement_issues = _statement_checks(statements, sources, from_date, to_date)
+    statement_issues = _statement_checks(statements, sources, txns, from_date, to_date)
     overlap_issues = _ambiguous_overlaps(txns)
     chain_status, chain_issues, opening, closing = _chain_checks(txns)
     issues = [*statement_issues, *_account_conflicts(statements),
