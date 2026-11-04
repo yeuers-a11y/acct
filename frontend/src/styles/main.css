@@ -391,3 +391,7 @@ table input, table textarea, table [contenteditable="true"] {
   background: #e7f0ff !important;
   box-shadow: inset 0 0 0 1px #93bdf0;
 }
+
+/* 复制完成只报个结果，不吃鼠标：提示悬停会暂停自动关闭，碰巧停在上面
+   就一直盖着下面的按钮。 */
+.cwq-copy-message { pointer-events: none; }

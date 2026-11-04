@@ -162,7 +162,11 @@ function onMouseUp() {
   const rows = liveRows()
   if (!rows) { refuseCopy(); return }
   writeClipboard(tsvOf(rows))
-  ElMessage.success(`已复制 ${size.rows} 行 × ${size.cols} 列`)
+  ElMessage.success({
+    message: `已复制 ${size.rows} 行 × ${size.cols} 列`,
+    placement: 'top-left',
+    customClass: 'cwq-copy-message',
+  })
 }
 
 /** Ctrl/Cmd+C 走浏览器的 copy 事件：单格选区也能复制，且不依赖安全上下文。 */

@@ -236,6 +236,11 @@ t('点击行内按钮也不接管（插删行、加粗那些 ⊕ ✕ B ◉ ⇤ �
 t('单击不抢剪贴板（表格里单击多半是打开详情）', () => {
   assert.match(HOOK, /size\.rows \* size\.cols < 2/)
 })
+t('复制提示靠左上且不拦截鼠标（不盖操作按钮，也不会悬停续命）', () => {
+  assert.match(HOOK, /placement: 'top-left'/)
+  assert.match(HOOK, /customClass: 'cwq-copy-message'/)
+  assert.match(CSS, /\.cwq-copy-message \{ pointer-events: none; \}/)
+})
 t('Ctrl+C 走 copy 事件，局域网 http 部署也有兜底', () => {
   assert.match(HOOK, /addEventListener\('copy', onCopy\)/)
   assert.match(HOOK, /clipboardData\?\.setData\('text\/plain'/)
