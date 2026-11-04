@@ -162,14 +162,12 @@ const copyAgentPrompt = () => copyText(agentPrompt.value, '已复制配置提示
 
 function configurePrompt(token) {
   const endpoint = new URL(toApiUrl('/api/mcp'), window.location.origin).href
-  return `请帮我把这个财务数据 MCP 服务加入你当前的 MCP 配置并完成连接验证：
+  return `请帮我把这个加入到你当前的 MCP 配置：
 
 - 名称：财务数据
 - 传输方式：Streamable HTTP
 - URL：${endpoint}
-- 请求头：Authorization: Bearer ${token}
-
-添加后请重新连接，确认能列出账套和工具，再告诉我配置结果。不要把密钥写进日志或聊天记录。后续查账涉及金额、日期、凭证号和统计口径时，以 MCP 工具返回的数据为准。`
+- 请求头：Authorization: Bearer ${token}`
 }
 
 async function deleteOne(row) {

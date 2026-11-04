@@ -330,6 +330,8 @@ test('生成密钥后可一键复制 agent 配置提示词', () => {
     '复制按钮没有写入剪贴板')
   assert.match(EXT_VIEW, /copyAgentPrompt/,
     '配置提示词没有一键复制入口')
+  assert.match(EXT_VIEW, /请帮我把这个加入到你当前的 MCP 配置：/,
+    '配置提示词的开头不对')
   assert.match(EXT_VIEW, /Authorization: Bearer \$\{token\}/,
     '配置提示词没有带上 MCP 密钥')
   assert.match(EXT_VIEW, /toApiUrl\('\/api\/mcp'\)/,
@@ -338,8 +340,8 @@ test('生成密钥后可一键复制 agent 配置提示词', () => {
     '配置提示词里的 MCP 名称不对')
   assert.doesNotMatch(EXT_VIEW, /财务记账/,
     '配置提示词里还叫「财务记账」')
-  assert.match(EXT_VIEW, /不要把密钥写进日志或聊天记录/,
-    '配置提示词的密钥安全提示不对')
+  assert.doesNotMatch(EXT_VIEW, /添加后请重新连接|不要把密钥写进日志或聊天记录/,
+    '配置提示词还保留着用户要求删除的说明')
   assert.doesNotMatch(EXT_VIEW, /这个服务只提供只读查询/,
     '配置提示词还保留着用户要求删除的说明')
 })
