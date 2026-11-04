@@ -58,18 +58,16 @@
           <template v-if="periodLabel"> · {{ periodLabel }}</template>
         </div>
       </div>
-      <!-- 明细账是唯一逐笔列凭证的账簿，所以只有它的凭证行能点。 -->
+      <!-- 明细账是唯一逐笔列凭证的账簿，所以只有它的凭证行能点。
+           叶子列都用 min-width：Element Plus 会按最小宽度比例分配剩余空间；
+           综合明细账十列最小宽度合计 828px，桌面账页里无需横向滚动。 -->
       <el-table :data="viewRows" border size="small" v-loading="loading"
                 :row-class-name="rowClass" @row-click="openVoucher">
         <el-table-column :label="`${store.currentYear}年`" align="center">
-          <el-table-column label="月" width="48" align="center" prop="month" />
-          <el-table-column label="日" width="48" align="center" prop="day" />
+          <el-table-column label="月" min-width="36" align="center" prop="month" />
+          <el-table-column label="日" min-width="36" align="center" prop="day" />
         </el-table-column>
-        <!-- 凭证号是「记 + 3 位数字」（记001），内容本身很窄。
-             原来给到 95，标题「凭证号」三个字撑满、左右各空一截，
-             而同级的月/日两列各只有 48，横向被这一列拉得松垮。
-             收到 72：标题与内容都不折行，还比原来省出 23px 给摘要。 -->
-        <el-table-column label="凭证号" width="72">
+        <el-table-column label="凭证号" min-width="60">
           <template #default="{ row }">
             <button v-if="row.voucher_id" type="button" class="vno-link"
                     :title="`打开凭证 ${row.voucher_no}`"
@@ -77,17 +75,17 @@
           </template>
         </el-table-column>
         <template v-if="data.comprehensive">
-          <el-table-column prop="subject_code" label="科目编码" width="105" />
+          <el-table-column prop="subject_code" label="科目编码" min-width="76" />
           <!-- 科目名有长有短（「银行存款—中国工商银行基本户」这类），
                固定宽度下只能截断。截断成省略号、悬停出全称，
                与全站其它表格一致（见 VoucherList 的摘要列）。 -->
-          <el-table-column label="科目名称" width="180" prop="subjectText" show-overflow-tooltip />
+          <el-table-column label="科目名称" min-width="108" prop="subjectText" show-overflow-tooltip />
         </template>
-        <el-table-column label="摘要" min-width="240" prop="summary" />
-        <el-table-column label="借方" width="120" align="right" prop="debitText" />
-        <el-table-column label="贷方" width="120" align="right" prop="creditText" />
-        <el-table-column label="方向" width="60" align="center" prop="direction" />
-        <el-table-column label="余额" width="130" align="right">
+        <el-table-column label="摘要" min-width="156" prop="summary" show-overflow-tooltip />
+        <el-table-column label="借方" min-width="104" align="right" prop="debitText" />
+        <el-table-column label="贷方" min-width="104" align="right" prop="creditText" />
+        <el-table-column label="方向" min-width="44" align="center" prop="direction" />
+        <el-table-column label="余额" min-width="104" align="right">
           <template #default="{ row }"><b>{{ row.balanceText }}</b></template>
         </el-table-column>
         <template #empty><span class="muted">请先选择科目</span></template>
@@ -113,7 +111,7 @@
 
 <script setup>
 import { computed, onMounted, ref, watch } from 'vue'
-import { useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import * as api from '@/api/ledger'
 import * as subjectApi from '@/api/subject'
 import { downloadFile } from '@/api/print'
@@ -129,6 +127,7 @@ import {
 import { alignRangeEnds, buildRangeGroups } from '@/utils/subjectRange'
 
 const store = useSessionStore()
+const route = useRoute()
 const router = useRouter()
 
 /** 只有凭证行能点；期初余额、月合计和累计行都是计算行。 */
@@ -235,7 +234,7 @@ function periodCodeOf(id) { return yearPeriods.value.find((p) => p.id === id)?.c
  * **URL 里放编码，不放 id。** 科目表每个年度各有一份（后端迁移 0032），
  * 编码跨年度不变，id 每年都换 —— 放 id 的话，换个年度再点回标签就指空了。
  */
-const { restore } = useUrlConditions({
+const { restore, sync: syncUrlConditions } = useUrlConditions({
   subject: { type: 'str', get: () => subjectCodeOf(subjectId.value), set: (c) => { const id = subjectIdOf(c); if (id) subjectId.value = id } },
   // 子科目范围只有选了父科目才有意义，末级科目上就不带它
   subFrom: { type: 'str', get: () => (isComprehensive.value ? subjectCodeOf(fromSubjectId.value) : ''), set: (c) => { const id = subjectIdOf(c); if (id) fromSubjectId.value = id } },
@@ -422,6 +421,27 @@ watch(() => [store.bookId, store.currentYear, store.periods.length], async () =>
     if (!yearPeriods.value.length) return
   }
   load()
+})
+
+/** 顶栏换了月份，页内起止一起落到那一期，表格随之重查。
+ *  顶栏期间也是外层 viewKey 的一部分，页面会重挂；同步写 URL，
+ *  免得新组件又从 URL 把旧期间捡回来。 */
+watch(() => store.periodId, (id) => {
+  if (!id || !yearPeriods.value.some((p) => p.id === id)) return
+  fromId.value = id
+  toId.value = id
+  syncUrlConditions()
+}, { flush: 'sync' })
+
+/** 顶栏换期间时 URL 的更新可能比页面重挂晚一步：等 query 真正到位再查一次。 */
+watch(() => [route.query.from, route.query.to], ([from, to]) => {
+  const fromPeriod = periodIdOf(from)
+  const toPeriod = periodIdOf(to)
+  if (!fromPeriod || !toPeriod) return
+  if (fromPeriod === fromId.value && toPeriod === toId.value) return
+  fromId.value = fromPeriod
+  toId.value = toPeriod
+  onFilterChange()
 })
 
 function previewHtml() {

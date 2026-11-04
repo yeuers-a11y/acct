@@ -68,6 +68,23 @@ t('起止科目范围只跟着「仅当前科目」走', () => {
 })
 
 console.log('')
+console.log('== 期间跟随顶栏 + 列宽自适应 ==')
+
+t('顶栏换月份后，页内起止一起跟到那一期', () => {
+  assert.match(DETAIL, /watch\(\(\) => store\.periodId,[\s\S]*?fromId\.value = id[\s\S]*?toId\.value = id[\s\S]*?syncUrlConditions\(\)[\s\S]*?flush:\s*'sync'/)
+  assert.match(DETAIL, /watch\(\(\) => \[route\.query\.from, route\.query\.to\][\s\S]*?onFilterChange\(\)/)
+})
+t('十列都用最小宽度自适应，且合计能在同一页放下', () => {
+  const start = DETAIL_TPL.indexOf('<el-table :data="viewRows"')
+  const end = DETAIL_TPL.indexOf('</el-table>', start)
+  const table = DETAIL_TPL.slice(start, end)
+  const widths = [...table.matchAll(/min-width="(\d+)"/g)].map((m) => Number(m[1]))
+  assert.equal(widths.length, 10, '综合明细账应有十列最小宽度')
+  assert.ok(widths.reduce((a, b) => a + b, 0) <= 840, '列宽合计超过桌面账页')
+  assert.doesNotMatch(table, /\swidth="\d+"/, '还有固定宽度列，不会随账页伸缩')
+})
+
+console.log('')
 console.log('== 累计行的标签由后端给，屏幕与纸上同一份 ==')
 //
 // 以前前端硬写「累　　计」，于是整年那一行纸上写「本年累计」、屏幕写「累计」。
