@@ -1,12 +1,14 @@
-"""资金线 Excel：银行资金流水 + 同一账户的账面分录。
+"""资金线 Excel：只导出银行资金流水。
 
-两张表都是明细，不预先写「匹配/未匹配」结论 —— 匹配关系仍由现有页面和
-MCP 的使用者判断。这样导出的内容不会与``流水对账``页上的人工结论悄悄分叉。
+明细不预先写「匹配/未匹配」结论 —— 匹配关系仍由现有页面和 MCP 的使用者
+判断。这样导出的内容不会与``流水对账``页上的人工结论悄悄分叉。
 """
 from __future__ import annotations
 
 import io
+import re
 from datetime import date
+from decimal import Decimal, InvalidOperation
 from typing import Any, Optional
 
 from app.core.text_clean import scrub_xml_chars
@@ -37,18 +39,40 @@ def _date(value: Any):
         return _text(value)
 
 
-def _direction(value: str) -> str:
-    return {"IN": "收入", "OUT": "支出"}.get(value, value or "")
+def _decimal(value: Any) -> Optional[Decimal]:
+    if value in (None, ""):
+        return None
+    try:
+        return Decimal(str(value))
+    except (InvalidOperation, ValueError):
+        return None
 
 
-def make_workbook(line: dict[str, Any], entries: list[dict[str, Any]]) -> bytes:
+def _transaction_span(line: dict[str, Any]) -> str:
+    tx_dates = [str(txn["tx_date"]) for txn in line["transactions"] if txn.get("tx_date")]
+    return (f"{min(tx_dates).replace('-', '')}-{max(tx_dates).replace('-', '')}"
+            if tx_dates else "全部已上传")
+
+
+def _filename_part(value: Any) -> str:
+    return re.sub(r'[<>:"/\\|?*\x00-\x1f]', '', str(value or "")).strip()
+
+
+def fund_line_filename(book_name: str, line: dict[str, Any]) -> str:
+    """账套名-银行名（没有就用科目名）-首笔到末笔日期。"""
+    bank_name = line.get("bank_name") or line.get("account_name") or "银行账户"
+    parts = [_filename_part(book_name), _filename_part(bank_name), _transaction_span(line)]
+    return "-".join(parts) + ".xlsx"
+
+
+def make_workbook(line: dict[str, Any]) -> bytes:
     """生成并返回 xlsx 字节；调用方负责权限、日期和行数闸门。"""
     from openpyxl import Workbook
 
-    total = len(line["transactions"]) + len(entries)
+    total = len(line["transactions"])
     if total > MAX_EXPORT_ROWS:
         raise ExportTooLarge(
-            f"资金线双向明细共 {total:,} 行，超过单次导出上限 "
+            f"资金流水共 {total:,} 行，超过单次导出上限 "
             f"{MAX_EXPORT_ROWS:,} 行。请缩小日期范围后重试。")
 
     wb = Workbook()
@@ -56,69 +80,50 @@ def make_workbook(line: dict[str, Any], entries: list[dict[str, Any]]) -> bytes:
     ws.title = "资金流水"
     summary = line["summary"]
     account = " ".join(filter(None, [line["account_code"], line["account_name"]]))
-    span = " ~ ".join(filter(None, [line["from_date"], line["to_date"]])) or "全部已上传"
+    span = _transaction_span(line)
     title = f"资金流水 - {account}".strip(" -")
-    meta = (
-        f"银行账号：{line.get('bank_account_no') or '未识别'}    "
-        f"范围：{span}    期初：{summary.get('opening_balance') or '-'}    "
-        f"收入：{summary.get('income_total') or '-'}    "
-        f"支出：{summary.get('expense_total') or '-'}    "
-        f"期末：{summary.get('closing_balance') or '-'}    "
-        f"资金线：{summary.get('chain_status')}"
-    )
-    headers = ["序号", "日期", "时间", "方向", "金额", "余额", "对方户名",
-               "对方账号", "摘要", "用途", "对账状态", "关联凭证号",
-               "来源文件", "来源行号", "来源份数"]
+    meta_parts = []
+    account_no = str(line.get("bank_account_no") or "").strip()
+    if account_no:
+        meta_parts.append(f"银行账号：{account_no}")
+    meta_parts.extend([
+        f"范围：{span}",
+        f"期初：{summary.get('opening_balance') or '-'}",
+        f"收入：{summary.get('income_total') or '-'}",
+        f"支出：{summary.get('expense_total') or '-'}",
+        f"期末：{summary.get('closing_balance') or '-'}",
+    ])
+    meta = "    ".join(meta_parts)
+    headers = ["序号", "日期", "时间", "收入", "支出", "余额", "对方户名",
+               "对方账号", "摘要", "用途"]
     _fill_sheet(ws, title, meta, headers, len(line["transactions"]))
+    previous_balance = None
     for index, txn in enumerate(line["transactions"], start=1):
-        sources = txn.get("sources") or []
-        filenames = "；".join(dict.fromkeys(
-            source.get("statement_filename", "") for source in sources if source.get("statement_filename")))
-        seqs = "、".join(str(source.get("seq")) for source in sources if source.get("seq") is not None)
-        statuses = "、".join(dict.fromkeys(
-            source.get("status", "") for source in sources if source.get("status"))) or txn.get("status", "")
+        amount = _decimal(txn.get("amount"))
+        balance = _decimal(txn.get("balance"))
+        direction = txn.get("direction")
+        expected = None
+        if previous_balance is not None and amount is not None:
+            if direction == "IN":
+                expected = previous_balance + amount
+            elif direction == "OUT":
+                expected = previous_balance - amount
+        mismatch = expected is not None and balance is not None and balance != expected
         values = [
             index,
             _date(txn.get("tx_date")),
             _text(txn.get("tx_time")),
-            _direction(txn.get("direction", "")),
-            _number(txn.get("amount")),
+            _number(txn.get("amount")) if direction == "IN" else None,
+            _number(txn.get("amount")) if direction == "OUT" else None,
             _number(txn.get("balance")),
             _text(txn.get("counterparty_name")),
             _text(txn.get("counterparty_account")),
             _text(txn.get("summary")),
             _text(txn.get("purpose")),
-            _text(statuses),
-            txn.get("matched_voucher_id"),
-            _text(filenames),
-            _text(seqs),
-            len(sources),
         ]
-        _append_row(ws, values, date_columns=(2,), number_columns=(5, 6))
-
-    ws2 = wb.create_sheet("账面分录")
-    book_title = f"账面分录 - {account}".strip(" -")
-    book_meta = f"范围：{span}    分录数：{len(entries)}（含已记账和未记账）"
-    book_headers = ["日期", "期间", "凭证号", "凭证状态", "分录号",
-                    "科目编码", "科目名称", "借方金额", "贷方金额", "摘要"]
-    _fill_sheet(ws2, book_title, book_meta, book_headers, len(entries))
-    for index, entry in enumerate(entries, start=1):
-        amount = _number(entry.get("amount"))
-        debit = amount if entry.get("direction") == "DEBIT" else None
-        credit = amount if entry.get("direction") == "CREDIT" else None
-        values = [
-            _date(entry.get("voucher_date")),
-            _text(entry.get("period_code")),
-            _text(entry.get("voucher_no")),
-            _text(entry.get("voucher_status")),
-            _text(entry.get("line_no")),
-            _text(line["account_code"]),
-            _text(line["account_name"]),
-            debit,
-            credit,
-            _text(entry.get("summary")),
-        ]
-        _append_row(ws2, values, date_columns=(1,), number_columns=(8, 9))
+        _append_row(ws, values, date_columns=(2,), number_columns=(4, 5, 6),
+                    fill="FFC7CE" if mismatch else None)
+        previous_balance = balance
 
     # 落盘前再扫一遍：历史脏字符不应让整份工作簿都写不出来。
     for sheet in wb.worksheets:
@@ -140,7 +145,7 @@ def _fill_sheet(ws, title: str, meta: str, headers: list[str], count: int) -> No
     ws.cell(1, 1).alignment = Alignment(horizontal="center")
     ws.merge_cells(start_row=2, start_column=1, end_row=2, end_column=len(headers))
     ws.cell(2, 1, _text(meta)).font = Font(name="宋体", size=10)
-    ws.cell(2, 1).alignment = Alignment(horizontal="left")
+    ws.cell(2, 1).alignment = Alignment(horizontal="center")
     fill = PatternFill("solid", fgColor="D9EAF7")
     for column, header in enumerate(headers, start=1):
         cell = ws.cell(3, column, _text(header))
@@ -149,7 +154,7 @@ def _fill_sheet(ws, title: str, meta: str, headers: list[str], count: int) -> No
         cell.alignment = Alignment(horizontal="center", vertical="center")
     ws.freeze_panes = "A4"
     ws.auto_filter.ref = f"A3:{get_column_letter(len(headers))}{max(3, count + 3)}"
-    widths = [8, 12, 10, 8, 14, 14, 20, 22, 28, 24, 10, 14, 28, 10, 10]
+    widths = [8, 12, 10, 14, 14, 14, 20, 22, 28, 24]
     for index in range(1, len(headers) + 1):
         ws.column_dimensions[get_column_letter(index)].width = widths[index - 1] if index <= len(widths) else 14
     ws.row_dimensions[1].height = 24
@@ -158,18 +163,21 @@ def _fill_sheet(ws, title: str, meta: str, headers: list[str], count: int) -> No
 
 
 def _append_row(ws, values: list[Any], *, date_columns: tuple[int, ...] = (),
-                number_columns: tuple[int, ...] = ()) -> None:
-    from openpyxl.styles import Alignment, Font
+                number_columns: tuple[int, ...] = (), fill: Optional[str] = None) -> None:
+    from openpyxl.styles import Alignment, Font, PatternFill
 
     row = ws.max_row + 1
+    row_fill = PatternFill("solid", fgColor=fill) if fill else None
     for column, value in enumerate(values, start=1):
         cell = ws.cell(row, column, value)
         cell.font = Font(name="宋体", size=10)
-        cell.alignment = Alignment(vertical="center")
+        cell.alignment = Alignment(horizontal="center", vertical="center")
+        if row_fill is not None:
+            cell.fill = row_fill
         if column in date_columns and isinstance(value, date):
             cell.number_format = "yyyy-mm-dd"
         if column in number_columns:
             cell.number_format = "#,##0.00"
 
 
-__all__ = ["make_workbook"]
+__all__ = ["fund_line_filename", "make_workbook"]

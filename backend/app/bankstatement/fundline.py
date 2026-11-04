@@ -23,7 +23,7 @@ from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from app.bankstatement.caliber import CASH_SUBJECT_PREFIXES
-from app.models import BankStatement, BankStatementRow, Entry, Period, Subject, Voucher
+from app.models import BankStatement, BankStatementRow, Subject
 from app.models.bankstatement import PARSE_FAILED, PARSE_PARTIAL
 
 CHAIN_OK = "OK"
@@ -595,6 +595,7 @@ def account_line(db: Session, book_id: int, subject_id: int,
     expense = sum((txn.amount for txn in txns
                    if txn.direction == "OUT" and txn.amount is not None), _ZERO)
     account_nos = sorted({s.account_no.strip() for s in statements if s.account_no.strip()})
+    bank_names = sorted({s.bank_name.strip() for s in statements if s.bank_name.strip()})
     summary = {
         "transaction_count": len(txns),
         "raw_row_count": raw_count,
@@ -618,6 +619,7 @@ def account_line(db: Session, book_id: int, subject_id: int,
         "account_subject_year": subject.year,
         "bank_account_nos": account_nos,
         "bank_account_no": account_nos[0] if len(account_nos) == 1 else "、".join(account_nos),
+        "bank_name": bank_names[0] if bank_names else subject.name,
         "from_date": from_date.isoformat() if from_date else "",
         "to_date": to_date.isoformat() if to_date else "",
         "summary": summary,
@@ -658,42 +660,6 @@ def all_issues(db: Session, book_id: int, from_date: Optional[date] = None,
     }
 
 
-def book_entries(db: Session, book_id: int, account_code: str,
-                 from_date: Optional[date] = None,
-                 to_date: Optional[date] = None) -> list[dict[str, Any]]:
-    """该账户对应的账面分录（含未记账），供 Excel 双向明细使用。"""
-    subject_ids = list(db.scalars(select(Subject.id).where(
-        Subject.book_id == book_id, Subject.code == account_code)).all())
-    if not subject_ids:
-        return []
-    stmt = (
-        select(Entry, Voucher, Period)
-        .join(Voucher, Voucher.id == Entry.voucher_id)
-        .join(Period, Period.id == Voucher.period_id)
-        .where(Voucher.book_id == book_id, Entry.subject_id.in_(subject_ids))
-        .order_by(Voucher.voucher_date, Voucher.voucher_no, Entry.line_no, Entry.id)
-    )
-    if from_date is not None:
-        stmt = stmt.where(Voucher.voucher_date >= from_date)
-    if to_date is not None:
-        stmt = stmt.where(Voucher.voucher_date <= to_date)
-    rows = []
-    for entry, voucher, period in db.execute(stmt).tuples().all():
-        rows.append({
-            "voucher_id": voucher.id,
-            "voucher_no": voucher.voucher_no,
-            "voucher_date": voucher.voucher_date.isoformat() if voucher.voucher_date else "",
-            "voucher_status": voucher.status,
-            "period_code": f"{period.year}-{period.month:02d}",
-            "entry_id": entry.id,
-            "line_no": entry.line_no,
-            "direction": entry.direction,
-            "amount": str(entry.amount),
-            "summary": entry.summary or "",
-        })
-    return rows
-
-
 def parse_date_range(from_date: Optional[str], to_date: Optional[str]
                      ) -> tuple[Optional[date], Optional[date]]:
     """REST/MCP 共用的 YYYY-MM-DD 解析。"""
@@ -714,5 +680,5 @@ def parse_date_range(from_date: Optional[str], to_date: Optional[str]
 
 __all__ = [
     "CHAIN_BROKEN", "CHAIN_OK", "CHAIN_UNVERIFIABLE", "account_line",
-    "all_issues", "book_entries", "parse_date_range",
+    "all_issues", "parse_date_range",
 ]

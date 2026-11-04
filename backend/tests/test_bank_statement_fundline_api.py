@@ -1,9 +1,10 @@
-"""资金线 REST：断点清单与双向 Excel。"""
+"""资金线 REST：断点清单与资金流水 Excel。"""
 from __future__ import annotations
 
 import io
 from datetime import date
 from decimal import Decimal
+from urllib.parse import unquote
 
 import openpyxl
 from sqlalchemy import select
@@ -29,12 +30,12 @@ def _account(db, book):
     return account
 
 
-def _statement(db, book, account, rows):
+def _statement(db, book, account, rows, *, account_no="62220001", bank_name="测试银行"):
     statement = BankStatement(
         book_id=book.id, account_subject_id=account.id,
         account_subject_code=account.code, filename="断点.xlsx",
         file_path=f"{book.id}/断点.xlsx", container_format="XLSX",
-        bank_name="测试银行", account_no="62220001", account_name="基本户",
+        bank_name=bank_name, account_no=account_no, account_name="基本户",
         period_start=date(2026, 7, 1), period_end=date(2026, 7, 31),
         opening_balance=Decimal("1000"), closing_balance=Decimal("900"),
         row_count=len(rows), parse_status="OK", parse_message="",
@@ -79,9 +80,10 @@ def test_fund_line_issue_api拒绝倒置日期(book, client, auth):
     assert "起始日期不能晚于结束日期" in response.json()["detail"]
 
 
-def test_导出资金线包含双向明细(book, client, auth, db, make_voucher):
+def test_导出资金线只含流水并按实际首末笔标范围(book, client, auth, db, make_voucher):
     account = _account(db, book)
-    _statement(db, book, account, [("IN", "100", "1100"), ("OUT", "50", "900")])
+    _statement(db, book, account, [("IN", "100", "1100"), ("OUT", "50", "900"),
+                                    ("IN", "60", "960")])
     make_voucher(date(2026, 7, 1), dr=[("100201", 100, "收款")],
                  cr=[("560202", 100, "收款")])
     response = client.get(
@@ -94,11 +96,44 @@ def test_导出资金线包含双向明细(book, client, auth, db, make_voucher)
     assert response.headers["content-type"].startswith(
         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
     assert "filename*=UTF-8''" in response.headers["content-disposition"]
+    filename = unquote(response.headers["content-disposition"].split("''", 1)[1])
+    assert filename == f"{book.name}-测试银行-20260701-20260703.xlsx"
     workbook = openpyxl.load_workbook(io.BytesIO(response.content))
-    assert workbook.sheetnames == ["资金流水", "账面分录"]
-    assert workbook["资金流水"].max_row == 5  # 标题、说明、表头、两笔流水
-    assert workbook["账面分录"].cell(3, 1).value == "日期"
-    assert workbook["账面分录"].max_row >= 4
+    assert workbook.sheetnames == ["资金流水"]
+    sheet = workbook["资金流水"]
+    assert sheet.max_row == 6  # 标题、说明、表头、三笔流水
+    assert sheet.max_column == 10
+    assert [sheet.cell(3, col).value for col in (4, 5)] == ["收入", "支出"]
+    assert sheet["D4"].value == 100
+    assert sheet["E4"].value is None
+    assert sheet["D5"].value is None
+    assert sheet["E5"].value == 50
+    assert sheet["D6"].value == 60
+    assert sheet["E6"].value is None
+    meta = sheet.cell(2, 1).value
+    assert "银行账号：62220001" in meta
+    assert "范围：20260701-20260703" in meta
+    assert "资金线" not in meta and "BROKEN" not in meta
+    assert sheet["B4"].alignment.horizontal == "center"
+    assert sheet["A5"].fill.fgColor.rgb.endswith("FFC7CE")
+    assert all(sheet.cell(5, col).fill.fgColor.rgb.endswith("FFC7CE")
+               for col in range(1, 11))
+    assert not sheet["A4"].fill.fill_type
+    assert not sheet["A6"].fill.fill_type
+
+
+def test_未识别银行账号和银行名时用科目名导出(book, client, auth, db):
+    account = _account(db, book)
+    _statement(db, book, account, [("IN", "100", "1100")],
+               account_no="", bank_name="")
+    response = client.get(
+        f"/api/books/{book.id}/bank-statements/fund-line.xlsx",
+        headers=auth, params={"account_subject_id": account.id})
+    assert response.status_code == 200, response.text
+    assert "银行账号" not in openpyxl.load_workbook(
+        io.BytesIO(response.content))["资金流水"].cell(2, 1).value
+    filename = unquote(response.headers["content-disposition"].split("''", 1)[1])
+    assert filename == f"{book.name}-基本户-20260701-20260701.xlsx"
 
 
 def test_导出无流水返回422(book, client, auth, db):

@@ -889,7 +889,7 @@
         </el-form-item>
       </el-form>
       <div class="muted small">
-        导出「资金流水」和「账面分录」两张表；明细不预写匹配结论。
+        导出「资金流水」一张表；明细不预写匹配结论。
         日期留空表示该账户全部已上传对账单。
       </div>
       <template #footer>
@@ -1427,7 +1427,8 @@ async function doExportFundLine() {
     await downloadFile(
       `/books/${store.bookId}/bank-statements/fund-line.xlsx`,
       params,
-      `资金线_${subject?.code || ''}.xlsx`,
+      [store.currentBook?.name, subject?.name || subject?.code]
+        .filter(Boolean).join('-') + '.xlsx',
     )
     exportDialog.open = false
   } finally {

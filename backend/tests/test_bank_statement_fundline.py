@@ -1,4 +1,4 @@
-"""连续资金线、断点定位与双向导出。
+"""连续资金线、断点定位与资金流水导出。
 
 这些用例直接造对账单行，不经过解析器：资金线要回答的是「已经落库的
 流水能不能接成一条线」，与某一种银行模板长什么样是两件事。
@@ -327,7 +327,7 @@ def test_资金线issues按账户返回(db, book):
     assert result["broken_total"] >= 1
 
 
-def test_双向Excel两张表和账面分录状态(db, book, make_voucher, subjects):
+def test_资金线Excel只含流水且保持文本公式为字符串(db, book, make_voucher, subjects):
     account = _account(db, book)
     _statement(db, book, account, "7月.xlsx", date(2026, 7, 1), date(2026, 7, 31), [
         {"date": date(2026, 7, 1), "direction": "IN", "amount": "100",
@@ -336,13 +336,10 @@ def test_双向Excel两张表和账面分录状态(db, book, make_voucher, subje
     make_voucher(date(2026, 7, 1), dr=[("100201", 100, "收款")],
                  cr=[("560202", 100, "收款")])
     line = _line(db, book, account)
-    entries = fundline.book_entries(db, book.id, account.code)
-    assert entries and entries[0]["voucher_status"] in {"POSTED", "UNPOSTED"}
     from app.bankstatement.export import make_workbook
-    data = make_workbook(line, entries)
+    data = make_workbook(line)
     workbook = openpyxl.load_workbook(io.BytesIO(data))
-    assert workbook.sheetnames == ["资金流水", "账面分录"]
+    assert workbook.sheetnames == ["资金流水"]
     assert workbook["资金流水"].cell(3, 1).value == "序号"
     assert workbook["资金流水"].cell(4, 9).value == "'=1+1"
     assert workbook["资金流水"].cell(4, 9).data_type == "s"
-    assert workbook["账面分录"].cell(3, 1).value == "日期"
