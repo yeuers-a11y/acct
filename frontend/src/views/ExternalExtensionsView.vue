@@ -167,7 +167,9 @@ function configurePrompt(token) {
 - 名称：finance-data
 - 传输方式：Streamable HTTP
 - URL：${endpoint}
-- 请求头：Authorization: Bearer ${token}`
+- 请求头：Authorization: Bearer ${token}
+
+使用这个 MCP 返回的数据回答时，先用大白话说业务结论，再说明范围和限制；不要把字段名、状态值、ID 等内部参数原样发给用户。`
 }
 
 async function deleteOne(row) {

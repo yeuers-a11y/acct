@@ -88,11 +88,21 @@ READ_ONLY_ANNOTATIONS = ToolAnnotations(
     open_world_hint=False,
 )
 
+#: 有些客户端（当前已知 Hermes）会丢掉 initialize 的 instructions，但工具
+#: 描述会随 tools/list 一起进入模型上下文。把回答方式挂在这里，才不依赖客户
+#: 端是否实现 optional 的 instructions 字段。
+AGENT_ANSWER_GUIDE = (
+    "回答用户时，先用大白话说业务结论，再说明范围和限制；金额、日期、凭证号"
+    "照结果引用。不要把工具名、字段名、caliber、notes、coverage、状态枚举、"
+    "账套/科目/期间 id 等内部参数原样发给用户。"
+)
+
 
 def add_readonly_tool(server, fn, *, name: str, title: str, description: str) -> None:
     """注册一个带只读注解的工具。"""
     server.add_tool(
-        fn, name=name, title=title, description=description,
+        fn, name=name, title=title,
+        description=f"{description}\n\n回答要求：{AGENT_ANSWER_GUIDE}",
         annotations=READ_ONLY_ANNOTATIONS,
     )
 

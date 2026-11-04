@@ -327,10 +327,14 @@ def test_工具清单的字段说明与只读注解完整():
     import asyncio
 
     from app.mcp.server import mcp_server
+    from app.mcp.tools.base import AGENT_ANSWER_GUIDE
 
     tools = asyncio.run(mcp_server.list_tools())
     for tool in tools:
         assert tool.title, f"{tool.name} 没有 title"
+        assert AGENT_ANSWER_GUIDE in (tool.description or ""), (
+            f"{tool.name} 的工具描述没有回答方式引导；"
+            "忽略 initialize.instructions 的客户端会看不到这条要求")
         assert tool.annotations is not None, f"{tool.name} 没有 annotations"
         assert tool.annotations.read_only_hint is True
         assert tool.annotations.destructive_hint is False
