@@ -86,6 +86,7 @@
                  这两件事的先后顺序就是人对「我要走了」的直觉顺序 ——
                  先看看自己的资料，最后才是走。 -->
             <el-dropdown-item command="profile">个人资料</el-dropdown-item>
+            <el-dropdown-item command="external-extensions">外部拓展</el-dropdown-item>
             <el-dropdown-item command="logout" divided>退出登录</el-dropdown-item>
           </el-dropdown-menu>
         </template>
@@ -454,6 +455,8 @@ function onCommand(cmd) {
   } else if (cmd === 'profile') {
     // 走路由名而不是写死的路径：路径写两遍，改一处忘一处就是 404。
     router.push({ name: 'profile' })
+  } else if (cmd === 'external-extensions') {
+    router.push({ name: 'external-extensions' })
   }
 }
 

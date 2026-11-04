@@ -1,7 +1,7 @@
 import { http } from './client'
 
 /**
- * **自己名下**的 MCP 密钥（个人资料页那一块）。
+ * **自己名下**的 MCP 密钥（“外部拓展”页）。
  *
  * **这里的每个接口都只动「本人」的密钥**：请求体里**没有「改谁」这个字段**
  * —— 目标永远是令牌对应的那个人。所以不存在「改到别人头上」的可能，
@@ -49,13 +49,3 @@ export const createMyToken = (payload) =>
  */
 export const deleteMyToken = (id) =>
   http.delete(`/mcp-tokens/${id}`).then(r => r.data)
-
-/**
- * 一次性**删掉**自己名下**全部**密钥（任何状态都删）。
- *
- * 这是「改密后的标准处置」：MCP 密钥不会随改密自动失效（这是产品决定的，
- * 见架构文档 §11.15 —— 把取舍摆在明面上，而不是让它悄悄发生），所以这条
- * 明面上的处置必须由本人自己来点。
- */
-export const deleteAllMyTokens = () =>
-  http.delete('/mcp-tokens').then(r => r.data)

@@ -57,6 +57,8 @@ const routes = [
       // **不标 requiresBook**：改自己的名字与口令跟账套无关 —— 管理员自己
       // 未必有账套，标了就把这条路堵死。
       { path: 'profile', name: 'profile', component: () => import('@/views/ProfileView.vue'), meta: { title: '个人资料' } },
+      // 外部 agent 的 MCP 密钥单独成页：凭据管理与个人资料不是同一件事。
+      { path: 'external-extensions', name: 'external-extensions', component: () => import('@/views/ExternalExtensionsView.vue'), meta: { title: '外部拓展' } },
       { path: 'ocr-settings', name: 'ocr-settings', component: () => import('@/views/system/OcrSettings.vue'), meta: { title: '外部服务', adminOnly: true } },
       { path: 'notify-settings', name: 'notify-settings', component: () => import('@/views/system/NotifySettings.vue'), meta: { title: '邮件通知', adminOnly: true } },
       { path: 'data-security', name: 'data-security', component: () => import('@/views/system/DataSecurity.vue'), meta: { title: '数据安全', adminOnly: true } },

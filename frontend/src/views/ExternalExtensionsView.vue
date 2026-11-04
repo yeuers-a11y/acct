@@ -1,0 +1,216 @@
+<template>
+  <div class="page external-page">
+    <div class="page-head">
+      <div>
+        <h2 class="page-title">外部拓展</h2>
+        <p class="page-subtitle">供外部 AI agent 连接财务数据的只读 MCP 密钥</p>
+      </div>
+      <div class="actions">
+        <el-button text :loading="loadingTokens" @click="loadTokens">刷新</el-button>
+        <el-button type="primary" @click="openCreate">生成密钥</el-button>
+      </div>
+    </div>
+
+    <div class="card key-card">
+      <el-table v-if="mcpTokens.length" :data="mcpTokens" size="default" class="token-table">
+        <el-table-column prop="name" label="用途" width="180" show-overflow-tooltip />
+        <el-table-column label="最后使用" min-width="260">
+          <template #default="{ row }">
+            <span v-if="row.last_used_at" class="time-cell">
+              {{ formatDateTime(row.last_used_at) }}
+            </span>
+            <span v-else class="muted">从未使用</span>
+          </template>
+        </el-table-column>
+        <el-table-column label="操作" width="64" align="right">
+          <template #default="{ row }">
+            <el-button link type="danger" @click="deleteOne(row)">删除</el-button>
+          </template>
+        </el-table-column>
+      </el-table>
+
+      <el-empty v-else description="还没有 MCP 密钥" :image-size="64" />
+    </div>
+
+    <el-dialog v-model="createVisible" title="生成 MCP 密钥" width="460px">
+      <el-form :model="mcpForm" label-width="88px">
+        <el-form-item label="用途">
+          <el-input
+            v-model="mcpForm.name"
+            maxlength="64"
+          />
+        </el-form-item>
+        <el-form-item label="当前密码">
+          <el-input
+            v-model="mcpForm.current_password"
+            type="password"
+            show-password
+            autocomplete="current-password"
+          />
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="createVisible = false">取消</el-button>
+        <el-button type="primary" :loading="creating" @click="createToken">生成</el-button>
+      </template>
+    </el-dialog>
+
+    <el-dialog
+      v-model="plainVisible"
+      title="密钥已生成"
+      width="640px"
+      :close-on-click-modal="false"
+    >
+      <el-input :model-value="plainToken" readonly class="plain-input">
+        <template #append>
+          <el-button @click="copyToken">复制</el-button>
+        </template>
+      </el-input>
+      <p class="plain-note">
+        这是唯一一次显示完整密钥。关掉之后找不回来 —— 服务器上只存着它的摘要。
+      </p>
+      <div class="prompt-head">
+        <span class="prompt-title">配置提示词</span>
+        <el-button type="primary" plain @click="copyAgentPrompt">复制提示词</el-button>
+      </div>
+      <el-input
+        :model-value="agentPrompt"
+        type="textarea"
+        :rows="10"
+        readonly
+        class="prompt-input"
+      />
+      <p class="plain-note">
+        把这段提示词发给你的 AI agent，它会按当前的 MCP 地址和密钥完成配置。
+      </p>
+      <template #footer>
+        <el-button type="primary" @click="plainVisible = false">我已保存</el-button>
+      </template>
+    </el-dialog>
+  </div>
+</template>
+
+<script setup>
+import { onMounted, reactive, ref } from 'vue'
+import { ElMessage, ElMessageBox } from 'element-plus'
+import * as mcpApi from '@/api/mcp'
+import { toApiUrl } from '@/config'
+import { formatDateTime } from '@/utils/datetime'
+
+const mcpTokens = ref([])
+const loadingTokens = ref(false)
+const createVisible = ref(false)
+const creating = ref(false)
+const plainVisible = ref(false)
+const plainToken = ref('')
+const agentPrompt = ref('')
+const mcpForm = reactive({ name: '', current_password: '' })
+
+async function loadTokens() {
+  loadingTokens.value = true
+  try {
+    mcpTokens.value = await mcpApi.listMyTokens()
+  } catch (e) {
+    // 错误提示由 http 拦截器统一发；这里只保证页面还能继续显示。
+    mcpTokens.value = []
+  } finally {
+    loadingTokens.value = false
+  }
+}
+
+function openCreate() {
+  mcpForm.name = ''
+  mcpForm.current_password = ''
+  createVisible.value = true
+}
+
+async function createToken() {
+  const name = (mcpForm.name || '').trim()
+  if (!name) {
+    ElMessage.error('请填写密钥用途')
+    return
+  }
+  creating.value = true
+  try {
+    const data = await mcpApi.createMyToken({
+      name,
+      current_password: mcpForm.current_password,
+    })
+    createVisible.value = false
+    plainToken.value = data.token
+    agentPrompt.value = configurePrompt(data.token)
+    plainVisible.value = true
+    await loadTokens()
+  } catch (e) {
+    // 失败留在生成框，方便修正当前密码后重试。
+  } finally {
+    creating.value = false
+  }
+}
+
+async function copyText(value, successText) {
+  try {
+    await navigator.clipboard.writeText(value)
+    ElMessage.success(successText)
+  } catch (e) {
+    ElMessage.warning('复制不了，请手动选中上面的内容复制')
+  }
+}
+
+const copyToken = () => copyText(plainToken.value, '已复制密钥')
+const copyAgentPrompt = () => copyText(agentPrompt.value, '已复制配置提示词')
+
+function configurePrompt(token) {
+  const endpoint = new URL(toApiUrl('/api/mcp'), window.location.origin).href
+  return `请帮我把这个财务记账 MCP 服务加入你当前的 MCP 配置并完成连接验证：
+
+- 名称：财务数据
+- 传输方式：Streamable HTTP
+- URL：${endpoint}
+- 请求头：Authorization: Bearer ${token}
+
+添加后请重新连接，确认能列出账套和工具，再告诉我配置结果。不要把密钥写进日志或聊天记录。后续查账涉及金额、日期、凭证号和统计口径时，以 MCP 工具返回的数据为准。`
+}
+
+async function deleteOne(row) {
+  try {
+    await ElMessageBox.confirm(
+      `删除「${row.name}」之后，用它的 agent 立刻就连不上了，这一条记录也找不回来。确定删除吗？`,
+      '删除 MCP 密钥',
+      { type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消' },
+    )
+  } catch (e) {
+    return
+  }
+  try {
+    await mcpApi.deleteMyToken(row.id)
+    ElMessage.success('已删除')
+    await loadTokens()
+  } catch (e) {
+    // 文案由拦截器统一发。
+  }
+}
+
+onMounted(loadTokens)
+</script>
+
+<style scoped>
+.external-page { max-width: 840px; margin: 0 auto; }
+.page-head { align-items: flex-start; margin-bottom: 16px; }
+.page-subtitle { margin: 5px 0 0; color: var(--cwq-muted); font-size: 13px; }
+.actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.actions :deep(.el-button + .el-button) { margin-left: 0; }
+.key-card { padding: 4px 22px; border-radius: 8px; box-shadow: 0 1px 4px rgba(30, 48, 80, .04); }
+.token-table :deep(.el-table__cell) { padding: 12px 0; }
+.time-cell { white-space: nowrap; }
+.plain-input { margin-bottom: 10px; }
+.plain-note { margin: 0; font-size: 13px; color: #64748b; line-height: 1.6; }
+.prompt-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 16px 0 8px; }
+.prompt-title { font-size: 14px; font-weight: 600; }
+.prompt-input { margin-bottom: 8px; }
+@media (max-width: 720px) {
+  .page-head { flex-direction: column; }
+  .actions { width: 100%; }
+  .key-card { padding: 4px 14px; }
+}
+</style>
