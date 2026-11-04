@@ -12,6 +12,41 @@
 
 ---
 
+## 2026-11-04 · `8f75b3150ca5` → 生产机 43.138.178.174（MCP 工具描述加入大白话回答引导）
+
+**版本**：`8f75b3150ca5`（分支 `master`，提交 `8f75b3150ca5da865c6b102079678f7a3e0d0876`）
+**产物**：本地构建，`dist-artifacts/release-8f75b3150ca5/`；三份归档本地与生产机 SHA256 均通过
+**发布结果**：✅ 成功，退出码 0（`/root/deploy-8f75b3150ca5.exit`），日志 `/root/deploy-8f75b3150ca5.log`
+**schema**：未变，仍是 `0050_book_archive (head)`
+
+### 改了什么
+
+- 已知 Hermes 会丢弃 `initialize.instructions`；将回答方式引导移入每个 `tools/list` 工具描述，使不依赖 optional instructions 的客户端也能收到。
+- 引导要求先给业务结论，再用大白话解释范围和限制；金额、日期、凭证号照结果引用，不把字段名、状态值或 id 等内部参数原样发给用户。
+- 生成密钥后的配置提示词也加入同一份精简引导。
+
+### 闸门
+
+| 闸门 | 结果 |
+|---|---|
+| 后端全量 pytest（本地，`PLUGIN_ENABLED=false`） | ✅ 全量通过，退出码 0 |
+| 前端测试 | ✅ 316 passed / 0 failed |
+| 前端 `pnpm run check` | ✅ 230 个文件通过 |
+| 前端 build | ✅ 通过 |
+| 产物洁净性与 SHA256 | ✅ 后端 397 / 前端 329 / 发布脚本 34 个成员；本地和生产机校验均通过 |
+
+### 生产验证
+
+- 发布目录 `/www/wwwroot/acct.xins.live/.releases/20261104-163939`；运行时版本为 `8f75b3150ca5`。
+- `https://acct.xins.live/api/health` 返回 200；未认证 `/api/mcp` 返回 401。
+- 生产 MCP `tools/list` 共 10 个工具，10 个描述均包含大白话回答引导；生产前端提示词也包含同一要求。
+
+### 已知问题 / 限制
+
+- 未在 Hermes 客户端内重新建立连接复测；Hermes 需要刷新或重连 MCP 后才会重新拉取更新后的 `tools/list`。
+
+---
+
 ## 2026-11-04 · `c649424488e0` → 生产机 43.138.178.174（MCP 配置名称改为 finance-data）
 
 **版本**：`c649424488e0`（分支 `master`，提交 `c649424488e022ef9deea58a775cabd70b59960c`）
