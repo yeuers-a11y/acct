@@ -12,6 +12,48 @@
 
 ---
 
+## 2026-11-04 · `98b4e8cd83d5` → 生产机 43.138.178.174（移除过期项目 Skill，将口径说明内置到 MCP）
+
+**版本**：`98b4e8cd83d5`（分支 `master`，提交 `98b4e8cd83d578620bdc3e7b08f9449f24af980f`）
+**产物**：本地构建，`dist-artifacts/release-98b4e8cd83d5/`；三份归档在本地与生产机均通过 SHA256 校验，manifest 的 SHA / ref / commit 一致
+**发布结果**：✅ 成功，退出码 0（`/root/deploy-98b4e8cd83d5.exit`），日志 `/root/deploy-98b4e8cd83d5.log`
+**schema**：未变，仍是 `0050_book_archive (head)`；迁移前数据库备份由发布脚本保留在 `.releases/` 下
+
+### 改了什么
+
+- 把旧说明中“口径要用大白话讲”的原则写入 MCP `instructions`：先说业务结论，再用用户听得懂的话解释范围；区分没查到付款、应付未付、未记账和期间无记录；明确结转口径差异，并要求金额、日期、凭证号以工具结果为准。
+- 删除仓库里的 `.minimax/skills/cwq-accounting-mcp/`，README 改为说明 agent 从 MCP 服务本身获取使用和口径说明。
+
+### 闸门
+
+| 闸门 | 结果 |
+|---|---|
+| 后端全量 pytest（本地，`PLUGIN_ENABLED=false`） | ✅ 100% 完成，退出码 0 |
+| 前端测试 | ✅ 309 passed / 0 failed |
+| 前端 `pnpm run check` | ✅ 229 个文件通过 |
+| 前端 build | ✅ 通过 |
+| 文档引用测试 `node --test tools/archdoc-refs.test.mjs` | ✅ 7 / 7 |
+| 发布脚本沙箱演练 `bash deploy/tests/test_deploy.sh` | ✅ 242 / 242 |
+| 产物洁净性与 SHA256 | ✅ 后端 397 / 前端 324 / 发布脚本 34 个成员；本地和生产机校验均通过 |
+| 生产机 `--check-only` | ✅ 授权标记、目录、依赖与磁盘空间正常 |
+| GitHub Actions | ⚠️ 未作为发布闸门；本次按本地构建发布流程执行 |
+
+### 生产验证
+
+- 发布目录 `/www/wwwroot/acct.xins.live/.releases/20261104-152329`；前端切换到
+  `releases/dist-98b4e8cd83d5-20261104-152329`，`runtime-config.js` 版本为 `98b4e8cd83d5`。
+- `cwq-api` active，`NRestarts=0`；公网和本机 `/api/health`、`/api/ready` 均返回 200；
+  `periodic` / `reimburse` / `sharedcard` 均为 READY。
+- 生产 MCP `server.py` 的 SHA256 与发布源一致；回退辅助脚本在发布后的应用目录存在。
+- `alembic current` 为 `0050_book_archive (head)`。无需数据库迁移。
+- 未使用生产 MCP 令牌做带权限的业务查询验收，也未创建临时令牌或写入业务数据。
+
+### 已知问题 / 限制
+
+- 发布启动器目录只解出了 `deploy.sh`，导致脚本早期提示回退辅助脚本未预装。正式归档包含该脚本，发布后随 `deploy/` 同步到应用目录且文件存在；本次没有待执行迁移，也没有触发回退。后续发布应在启动器目录一并解出 `deploy/scripts/`，让迁移前回退辅助脚本也可用。
+
+---
+
 ## 2026-11-03 · `69a976235836` → 生产机 43.138.178.174（年度结转：新年度缺科目时按编码补齐）
 
 **版本**：`69a976235836`（分支 `master`，提交 `69a976235836b304fb3e08d7c4d135cf4704a16d`）
