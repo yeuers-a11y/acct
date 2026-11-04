@@ -164,7 +164,7 @@ function configurePrompt(token) {
   const endpoint = new URL(toApiUrl('/api/mcp'), window.location.origin).href
   return `请帮我把这个加入到你当前的 MCP 配置：
 
-- 名称：财务数据
+- 名称：finance-data
 - 传输方式：Streamable HTTP
 - URL：${endpoint}
 - 请求头：Authorization: Bearer ${token}`

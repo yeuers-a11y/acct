@@ -336,7 +336,7 @@ test('生成密钥后可一键复制 agent 配置提示词', () => {
     '配置提示词没有带上 MCP 密钥')
   assert.match(EXT_VIEW, /toApiUrl\('\/api\/mcp'\)/,
     '配置提示词没有按当前部署的 API 基址生成 MCP 地址')
-  assert.match(EXT_VIEW, /名称：财务数据/,
+  assert.match(EXT_VIEW, /名称：finance-data/,
     '配置提示词里的 MCP 名称不对')
   assert.doesNotMatch(EXT_VIEW, /财务记账/,
     '配置提示词里还叫「财务记账」')
