@@ -10,7 +10,7 @@
 
 所以这里有四种形态的断言：
 
-1. **白名单**：工具清单**恰好**是计划里定的那 10 个 —— 多一个少一个都红。
+1. **白名单**：工具清单**恰好**是计划里定的那 11 个 —— 多一个少一个都红。
    「少一个」也是错：有人悄悄删掉一个工具，agent 的能力就无声地变了。
 2. **词汇**：工具名与描述里不出现写入动词。
 3. **行为**：调用前后对业务表做计数快照，**一个数都不许变**。
@@ -27,7 +27,7 @@ from sqlalchemy import func, select
 from app.core.db import SessionLocal
 from app.models import Entry, Period, Subject, Voucher
 
-#: 计划 §3.5 定死的 10 个工具。**白名单**。
+#: 计划 §3.5 定死的 11 个工具。**白名单**。
 EXPECTED_TOOLS = {
     "list_books",
     "list_periods",
@@ -36,6 +36,7 @@ EXPECTED_TOOLS = {
     "latest_payment",
     "check_period_payments",
     "ledger_balance",
+    "get_fund_line",
     "income_expense_trend",
     "render_report",
     "accounting_context",
@@ -78,7 +79,7 @@ def _registered_tool_names() -> set[str]:
 # --------------------------------------------------------------------- ① 白名单
 
 def test_工具清单恰好是计划定的那十个():
-    """工具清单**恰好**等于计划 §3.5 的 10 个。
+    """工具清单**恰好**等于计划 §3.5 的 11 个。
 
     多一个 = 有人加了能力（哪怕是只读的，也要走计划评审）；
     少一个 = 有人悄悄删了能力（agent 的能力就无声地变了）。

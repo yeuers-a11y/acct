@@ -9,7 +9,7 @@ from __future__ import annotations
 import logging
 from typing import Any, Optional
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -24,8 +24,7 @@ from app.core.db import get_db
 from app.core.deps import get_current_user, get_my_book, require_book_write
 # 共享容量闸：读字节数有上限，超了翻成 413（见 app/core/uploads.py）。
 from app.core.uploads import (UploadTooLarge, human_bytes, read_upload_sync as read_upload)
-from app.bankstatement import service
-from app.bankstatement import suspicious
+from app.bankstatement import fundline, service, suspicious
 from app.models import Book, SysUser, UserBook
 
 router = APIRouter(prefix="/api/books/{book_id}/bank-statements", tags=["流水对账"])
@@ -117,6 +116,70 @@ def get_suspicious_vouchers(request: Request, book: Book = Depends(get_my_book),
     except SQLAlchemyError as exc:
         db.rollback()
         raise _db_error(request, exc) from exc
+
+
+XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
+
+def _xlsx_filename(name: str) -> str:
+    from urllib.parse import quote
+    return f"attachment; filename*=UTF-8''{quote(name)}"
+
+
+@router.get("/fund-line-issues")
+def get_fund_line_issues(request: Request, book: Book = Depends(get_my_book),
+                         db: Session = Depends(get_db),
+                         from_date: Optional[str] = None,
+                         to_date: Optional[str] = None):
+    """全部 1002 末级账户的资金线异常。
+
+    这是现有流水对账页顶部断点提示的取数口。它不修数、不补行，只把
+    具体是哪份文件的哪一行、差多少说清楚。
+    """
+    try:
+        start, end = fundline.parse_date_range(from_date, to_date)
+        return fundline.all_issues(db, book.id, start, end)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except SQLAlchemyError as exc:
+        db.rollback()
+        raise _db_error(request, exc) from exc
+
+
+@router.get("/fund-line.xlsx")
+def export_fund_line(request: Request, account_subject_id: int = Query(...),
+                     from_date: Optional[str] = None,
+                     to_date: Optional[str] = None,
+                     book: Book = Depends(get_my_book),
+                     db: Session = Depends(get_db)):
+    """导出资金流水 + 同一账户的账面分录。"""
+    try:
+        start, end = fundline.parse_date_range(from_date, to_date)
+        line = fundline.account_line(db, book.id, account_subject_id, start, end)
+        if not line["transactions"]:
+            raise HTTPException(422, "该账户在所选日期范围没有已解析的银行流水")
+        entries = fundline.book_entries(db, book.id, line["account_code"], start, end)
+        from app.bankstatement import export
+        try:
+            data = export.make_workbook(line, entries)
+        except ValueError as exc:
+            # ExportTooLarge 是 ValueError 的子类；这里只翻超限，其他参数错误仍走 400。
+            from app.printing.excel import ExportTooLarge
+            if isinstance(exc, ExportTooLarge):
+                raise HTTPException(413, str(exc)) from exc
+            raise
+    except HTTPException:
+        raise
+    except ValueError as exc:
+        db.rollback()
+        raise HTTPException(400, str(exc)) from exc
+    except SQLAlchemyError as exc:
+        db.rollback()
+        raise _db_error(request, exc) from exc
+    label = f"{line['account_code']}_{line['from_date'] or '起'}_{line['to_date'] or '止'}"
+    name = f"资金线_{label}.xlsx".replace(" ", "")
+    return Response(content=data, media_type=XLSX_MIME,
+                    headers={"Content-Disposition": _xlsx_filename(name)})
 
 
 @router.get("/{statement_id}")

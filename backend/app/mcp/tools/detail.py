@@ -51,6 +51,7 @@ from sqlalchemy import func, not_, or_, select
 from app.accounting.organize import carry_forward_clause, is_carry_forward
 from app.accounting.vouchers import query_vouchers, side_totals
 from app.accounting.years import subjects_of
+from app.bankstatement import fundline
 from app.core.config import settings
 from app.core.voucher_no import seq_of
 from app.ledger.queries import (
@@ -83,6 +84,7 @@ from app.mcp.coverage import coverage_note, voucher_coverage
 from app.mcp.errors import McpBadRequest, McpNotFoundError
 from app.mcp.schemas import (
     CheckPeriodPaymentsResult,
+    FundLineResult,
     LatestPaymentResult,
     LedgerBalanceResult,
     SearchVouchersResult,
@@ -1573,6 +1575,77 @@ def ledger_balance(
         totals_scope="leaf", coverage=coverage)
 
 
+_DESC_FUND_LINE = (
+    "读取一个 1002 末级银行账户的连续资金线（银行侧）。资金线跨对账单、跨期间，"
+    "按日/时间/余额链排序，重复来源可合并但保留全部来源。返回链状态与具体断点；"
+    "BROKEN 表示余额接不上，UNVERIFIABLE 表示缺余额或来源歧义。"
+    "这里只有银行侧；要核账面侧，请继续用 find_subjects 找同一科目，"
+    "再调用 search_vouchers / ledger_balance，本工具不修改任何数据。"
+)
+
+
+@mcp_tool(name="get_fund_line", description=_DESC_FUND_LINE)
+def get_fund_line(
+    ctx: Context,
+    book_id: BookId,
+    subject_id: Annotated[int, Field(
+        description="1002 下的末级银行账户科目 id；可用 find_subjects(only_leaf=true) 获取")],
+    from_date: Annotated[Optional[str], Field(
+        description="起始日期 YYYY-MM-DD（含）；不传表示全部已上传流水")] = None,
+    to_date: Annotated[Optional[str], Field(
+        description="结束日期 YYYY-MM-DD（含）；不传表示全部已上传流水")] = None,
+    page: Page = 1,
+    page_size: PageSize = None,
+) -> FundLineResult:
+    """读取一个银行账户的连续资金线。"""
+    tc = current_tool_context(ctx)
+    require_book(tc, book_id)
+    try:
+        start, end = fundline.parse_date_range(from_date, to_date)
+        line = fundline.account_line(tc.db, book_id, subject_id, start, end)
+    except ValueError as exc:
+        raise McpBadRequest(str(exc)) from exc
+    total = len(line["transactions"])
+    current_page = clamp_page(page)
+    size = clamp_page_size(page_size)
+    begin = (current_page - 1) * size
+    rows = line["transactions"][begin:begin + size]
+    tc.count(total)
+    notes = [
+        "这是银行对账单形成的资金线，不含账面分录；账面侧请用 "
+        "find_subjects + search_vouchers 或 ledger_balance 查询。",
+        "金额是正数，方向 IN=账户余额增加（收入）/ OUT=账户余额减少（支出）。",
+        "summary 与 issues 覆盖完整查询范围；rows 只返回当前页。",
+        "chain_status=BROKEN 表示有明确余额断点；UNVERIFIABLE 表示缺少余额、"
+        "来源歧义或解析不完整，不能据此断言连续。",
+    ]
+    if total:
+        notes.append(
+            f"共 {total} 笔，本次返回第 {current_page} 页（每页最多 {size} 笔）。")
+    else:
+        notes.append("该账户在所选范围内没有已解析的银行流水。")
+    return envelope(
+        FundLineResult,
+        caliber="bank_statement_line",
+        notes=notes,
+        book_id=book_id,
+        account_subject_id=line["account_subject_id"],
+        account_code=line["account_code"],
+        account_name=line["account_name"],
+        account_subject_year=line["account_subject_year"],
+        bank_account_no=line["bank_account_no"],
+        bank_account_nos=line["bank_account_nos"],
+        from_date=line["from_date"],
+        to_date=line["to_date"],
+        total=total,
+        page=current_page,
+        page_size=size,
+        rows=rows,
+        summary=line["summary"],
+        issues=line["issues"],
+    )
+
+
 # --------------------------------------------------------------------- 注册
 
 
@@ -1583,6 +1656,7 @@ def register(server) -> None:
         (latest_payment, "查最近付款", "查某科目最近一次实际付款，并区分计提与未记账"),
         (check_period_payments, "核对期间付款", "核对某期间某科目是否付款及付款金额"),
         (ledger_balance, "查科目余额表", "查询科目余额表，可按科目筛选和分页"),
+        (get_fund_line, "查银行资金线", _DESC_FUND_LINE),
     ):
         add_readonly_tool(
             server, fn, name=fn.__name__, title=title, description=description)

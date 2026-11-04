@@ -29,7 +29,7 @@ const {
   suspiciousRows, statementsInPeriod, statementsOtherPeriods,
   suspiciousCounts, suspiciousOtherPeriods, suspiciousNoCountText,
   reviewCandidateText, reviewDismissConfirm, reviewVoucherLabel,
-  bankAccountSubjects,
+  bankAccountSubjects, fundLineIssueRows, fundLineIssueCounts, fundLineExportParams,
 } = STATE
 
 const VIEW = fs.readFileSync(
@@ -1249,6 +1249,52 @@ t('流水明细页上有复核的那两颗按钮', () => {
   assert.match(VIEW, /review\/confirm|confirmRowReview/)
   assert.match(VIEW, /review\/dismiss|dismissRowReview/)
   assert.match(VIEW, /待复核/)
+})
+
+
+console.log('== 资金线断点与导出 ==')
+
+t('断点按账户摊平并保留文件名、行号和差额', () => {
+  const rows = fundLineIssueRows({
+    accounts: [{
+      account_subject_id: 7, account_code: '100201', account_name: '基本户',
+      bank_account_no: '6222',
+      issues: [{ kind: 'BALANCE_GAP', severity: 'error', statement_filename: '7月.xlsx',
+        seq: 3, difference: '-150.00', statement_id: 9, row_id: 33 }],
+    }],
+  })
+  assert.equal(rows.length, 1)
+  assert.equal(rows[0].account_code, '100201')
+  assert.equal(rows[0].statement_filename, '7月.xlsx')
+  assert.equal(rows[0].seq, 3)
+  assert.equal(rows[0].difference, '-150.00')
+})
+
+t('断点计数把明确错误和无法校验分开', () => {
+  assert.deepEqual(fundLineIssueCounts([
+    { severity: 'error' }, { severity: 'warning' }, { severity: 'warning' },
+  ]), { broken: 1, unverifiable: 2 })
+})
+
+t('导出参数不带空日期', () => {
+  assert.deepEqual(fundLineExportParams(7, null), { account_subject_id: 7 })
+  assert.deepEqual(fundLineExportParams(7, ['2026-07-01', '2026-07-31']), {
+    account_subject_id: 7, from_date: '2026-07-01', to_date: '2026-07-31',
+  })
+})
+
+t('流水对账页有断点定位与资金线导出入口', () => {
+  assert.match(VIEW, /fundLineIssueRows/)
+  assert.match(VIEW, /跳出|具体|来源文件/)
+  assert.match(VIEW, /导出资金线/)
+  assert.match(VIEW, /fund-line\.xlsx/)
+  assert.match(VIEW, /fund-line-issue-row/)
+})
+
+t('导出可列停用账户，上传仍只列启用账户', () => {
+  assert.match(VIEW, /include_inactive: true/)
+  assert.match(VIEW, /bankAccountSubjects\(subjects\.value\)[\s\S]*?active !== false/)
+  assert.match(VIEW, /leafCashSubjects = computed\(\(\) => bankAccountSubjects\(subjects\.value\)/)
 })
 
 console.log('')

@@ -628,10 +628,112 @@ class RenderReportResult(McpResult):
                     "与总账、科目余额表的默认口径一致）")
 
 
+# --------------------------------------------------------------------- 资金线
+
+
+class FundLineSource(_Row):
+    """资金线里一笔银行交易的原始来源。"""
+
+    statement_id: int = Field(description="来源对账单 id")
+    statement_filename: str = Field(description="来源文件名")
+    period_start: str = Field(description="来源对账单起始日期")
+    period_end: str = Field(description="来源对账单结束日期")
+    row_id: int = Field(description="来源流水行 id")
+    seq: int = Field(description="来源文件里的原行号")
+    account_no: str = Field(description="来源文件里的银行账号")
+    bank_name: str = Field(description="来源文件里的银行名")
+    parse_status: str = Field(description="来源文件解析状态")
+    status: str = Field(description="该来源行当时的对账状态")
+
+
+class FundLineRow(_Row):
+    """连续资金线里的一笔银行交易。"""
+
+    id: int = Field(description="稳定交易标识（合并来源时取最小来源行 id）")
+    tx_date: str = Field(description="交易日期 YYYY-MM-DD；无法识别时为空串")
+    tx_time: str = Field(description="交易时间；原文件没有时为空串")
+    direction: str = Field(description="IN 收入 / OUT 支出 / UNKNOWN 未知")
+    amount: Optional[str] = Field(default=None, description="交易金额，两位小数正数字符串")
+    balance: Optional[str] = Field(default=None, description="交易后余额，两位小数字符串")
+    summary: str = Field(description="银行摘要")
+    purpose: str = Field(description="银行用途/附言")
+    counterparty_name: str = Field(description="对方户名")
+    counterparty_account: str = Field(description="对方账号")
+    status: str = Field(description="现有对账状态：OPEN/POSTED/IGNORED/REVIEW")
+    matched_voucher_id: Optional[int] = Field(
+        default=None, description="已经关联的凭证 id；未关联为 null")
+    source_row_ids: list[int] = Field(default_factory=list, description="合并前的全部流水行 id")
+    source_statement_ids: list[int] = Field(default_factory=list, description="来源对账单 id")
+    source_count: int = Field(description="这笔交易由多少份来源构成")
+    sources: list[FundLineSource] = Field(default_factory=list, description="可追溯来源")
+
+
+class FundLineSummary(_Row):
+    """资金线全范围汇总；即使 rows 分页，这个块仍覆盖全范围。"""
+
+    transaction_count: int = Field(description="去重后的交易数")
+    raw_row_count: int = Field(description="去重前的原始流水行数")
+    merged_source_count: int = Field(description="被合并掉的重复来源数")
+    statement_count: int = Field(description="覆盖的对账单份数")
+    income_total: str = Field(description="收入合计")
+    expense_total: str = Field(description="支出合计")
+    net_change: str = Field(description="收入减支出")
+    opening_balance: Optional[str] = Field(default=None, description="首笔前余额（推断）")
+    closing_balance: Optional[str] = Field(default=None, description="末笔后余额（观察）")
+    chain_status: str = Field(description="OK / BROKEN / UNVERIFIABLE")
+    issue_count: int = Field(description="异常总数")
+    broken_count: int = Field(description="明确的错误数")
+    unverifiable_count: int = Field(description="无法校验的提示数")
+
+
+class FundLineIssue(_Row):
+    """资金线异常，带文件、行号和差额定位。"""
+
+    kind: str = Field(description="异常类型，如 BALANCE_GAP / BOUNDARY_GAP / MISSING_BALANCE")
+    severity: str = Field(description="error / warning")
+    message: str = Field(description="可直接展示的中文说明")
+    tx_date: str = Field(description="相关交易日期")
+    tx_time: str = Field(description="相关交易时间")
+    statement_id: Optional[int] = Field(default=None, description="相关对账单 id")
+    statement_filename: str = Field(description="相关文件名")
+    row_id: Optional[int] = Field(default=None, description="相关流水行 id")
+    seq: Optional[int] = Field(default=None, description="相关原行号")
+    previous_balance: Optional[str] = Field(default=None, description="上笔余额")
+    expected_balance: Optional[str] = Field(default=None, description="按资金线应有的余额")
+    actual_balance: Optional[str] = Field(default=None, description="实际观察到的余额")
+    difference: Optional[str] = Field(default=None, description="实际减应有")
+    direction: str = Field(description="相关流水方向")
+    amount: Optional[str] = Field(default=None, description="相关流水金额")
+    source_row_ids: list[int] = Field(default_factory=list, description="相关流水行 id")
+    source_statement_ids: list[int] = Field(default_factory=list, description="相关对账单 id")
+
+
+class FundLineResult(McpResult):
+    """``get_fund_line`` 的出参：一个 1002 末级账户的银行侧连续资金线。"""
+
+    book_id: int = Field(description="账套 id")
+    account_subject_id: int = Field(description="查询使用的当前年度科目 id")
+    account_code: str = Field(description="银行账户科目编码")
+    account_name: str = Field(description="银行账户科目名")
+    account_subject_year: int = Field(description="查询使用的科目所属年度")
+    bank_account_no: str = Field(description="银行账号；同一科目有多个账号时用顿号连接")
+    bank_account_nos: list[str] = Field(default_factory=list, description="识别到的全部银行账号")
+    from_date: str = Field(description="实际查询起始日期；未限定为空串")
+    to_date: str = Field(description="实际查询结束日期；未限定为空串")
+    total: int = Field(description="去重后的资金线交易总数")
+    page: int = Field(description="当前页")
+    page_size: int = Field(description="每页条数")
+    rows: list[FundLineRow] = Field(default_factory=list, description="当前页银行流水")
+    summary: FundLineSummary = Field(description="全范围资金线汇总")
+    issues: list[FundLineIssue] = Field(default_factory=list, description="资金线异常与无法校验项")
+
+
 __all__ = [
     "CURRENCY", "AccountingContextResult", "BalanceCheck", "BalanceRow",
     "BookBrief", "BookInit", "BookSummary", "CashSubject", "CheckPeriodPaymentsResult",
     "ClosedPeriod", "ContextPeriod", "ContextYear", "FindSubjectsResult",
+    "FundLineIssue", "FundLineResult", "FundLineRow", "FundLineSource",
+    "FundLineSummary",
     "IncomeExpenseTrendResult",
     "LatestPaymentResult", "LedgerBalanceResult", "ListBooksResult",
     "ListPeriodsResult", "McpResult", "PaymentRecord", "PeriodRow",

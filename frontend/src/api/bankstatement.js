@@ -191,3 +191,12 @@ export const saveProfile = (bookId, payload) =>
   http.post(`/books/${bookId}/bank-statement-profiles`, payload).then(r => r.data)
 export const deleteProfile = (bookId, id) =>
   http.delete(`/books/${bookId}/bank-statement-profiles/${id}`).then(r => r.data)
+
+/**
+ * 资金线断点：按 1002 末级账户分组返回。
+ *
+ * 这不是「预览」，而是和导出、MCP 共用后端同一份资金线服务；页面上
+ * 断点提示拿的就是这里的具体文件、行号和差额。
+ */
+export const listFundLineIssues = (bookId, params = {}) =>
+  http.get(`/books/${bookId}/bank-statements/fund-line-issues`, { params }).then(r => r.data)

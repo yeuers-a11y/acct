@@ -119,16 +119,18 @@ def flat_subjects(book: Book = Depends(get_my_book), db: Session = Depends(get_d
                       False, description="是否连上级科目一起返回。报表公式可以引用"
                                          "上级科目并自动汇总其下所有末级；凭证录入、"
                                          "发票制证这些地方仍然只要末级。"),
+                  include_inactive: bool = Query(
+                      False, description="是否连停用科目一起返回；历史资金线导出需要。"),
                   year: int | None = Query(None, description="会计年度；不传取账套当前在记的那一年")):
     from app.accounting.years import resolve_year, subjects_of
 
     resolved = resolve_year(db, book, year)
-    rows = subjects_of(db, book.id, resolved, include_inactive=False)
+    rows = subjects_of(db, book.id, resolved, include_inactive=include_inactive)
     if not include_parents:
         rows = [s for s in rows if s.is_leaf]
     return [{"id": s.id, "code": s.code, "name": s.name, "direction": s.direction,
              "level": s.level, "category": s.category, "is_leaf": s.is_leaf,
-             "carry_forward": s.carry_forward,
+             "carry_forward": s.carry_forward, "active": s.active,
              "qty_calc": s.qty_calc, "aux_calc": s.aux_calc, "fx_calc": s.fx_calc} for s in rows]
 
 

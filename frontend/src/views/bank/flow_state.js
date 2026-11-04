@@ -706,3 +706,38 @@ export const statementsOtherPeriods = (statements, year, month) => {
   return [...groups.values()].sort(
     (a, b) => a.year - b.year || a.month - b.month)
 }
+
+/**
+ * 把后端按账户分组的资金线异常摊平成一条条可定位的记录。
+ *
+ * 页面上需要同时看到账户、文件、行号和差额；分组只是后端为了复用资金线
+ * 服务，展示层摊平才不会把「哪个账户断了」藏进折叠层。
+ */
+export const fundLineIssueRows = (data) => (data?.accounts || []).flatMap(
+  (account) => (account.issues || []).map((issue) => ({
+    ...issue,
+    account_subject_id: account.account_subject_id,
+    account_code: account.account_code,
+    account_name: account.account_name,
+    bank_account_no: account.bank_account_no,
+  }))
+)
+
+export const fundLineIssueCounts = (rows) => (rows || []).reduce(
+  (counts, issue) => {
+    if (issue.severity === 'error') counts.broken += 1
+    else counts.unverifiable += 1
+    return counts
+  },
+  { broken: 0, unverifiable: 0 },
+)
+
+/** 导出参数只收空日期以外的值，避免把空串传成“筛选”。 */
+export const fundLineExportParams = (accountSubjectId, range) => {
+  const [fromDate, toDate] = Array.isArray(range) ? range : []
+  return {
+    account_subject_id: accountSubjectId,
+    ...(fromDate ? { from_date: fromDate } : {}),
+    ...(toDate ? { to_date: toDate } : {}),
+  }
+}

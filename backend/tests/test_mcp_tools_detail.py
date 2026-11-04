@@ -861,5 +861,5 @@ def test_tools_are_registered():
     register_tools(mcp_server)
     names = [t.name for t in asyncio.run(mcp_server.list_tools())]
     for expected in ("search_vouchers", "latest_payment",
-                     "check_period_payments", "ledger_balance"):
+                     "check_period_payments", "ledger_balance", "get_fund_line"):
         assert expected in names

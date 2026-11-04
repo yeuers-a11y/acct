@@ -5,9 +5,65 @@
         <h2>流水对账</h2>
       </div>
       <div class="flow-head-actions">
+        <el-button @click="openExportDialog">
+          <el-icon><Download /></el-icon>导出资金线
+        </el-button>
         <el-button :disabled="!store.canWrite" @click="loadAll">
           <el-icon><Refresh /></el-icon>刷新
         </el-button>
+      </div>
+    </div>
+
+    <div
+      v-if="fundIssueRows.length"
+      class="flow-fund-issues"
+      :class="{ 'is-broken': fundIssueCounts.broken }"
+      role="alert"
+    >
+      <div class="flow-fund-issues__head">
+        <div>
+          <strong>
+            资金线
+            <template v-if="fundIssueCounts.broken && fundIssueCounts.unverifiable">
+              有 {{ fundIssueCounts.broken }} 处不连续，{{ fundIssueCounts.unverifiable }} 处无法校验
+            </template>
+            <template v-else-if="fundIssueCounts.broken">
+              有 {{ fundIssueCounts.broken }} 处不连续
+            </template>
+            <template v-else>
+              有 {{ fundIssueCounts.unverifiable }} 处无法校验
+            </template>
+          </strong>
+          <span class="small">
+            已定位到账户、来源文件和原行号；系统不会自动补行或改余额。
+          </span>
+        </div>
+        <el-button link type="primary" @click="fundIssuesOpen = !fundIssuesOpen">
+          {{ fundIssuesOpen ? '收起明细' : '查看明细' }}
+        </el-button>
+      </div>
+      <div v-if="fundIssuesOpen" class="flow-fund-issues__list">
+        <button
+          v-for="(issue, index) in fundIssueRows"
+          :key="`${issue.account_subject_id}-${issue.kind}-${issue.statement_id}-${issue.row_id}-${index}`"
+          type="button"
+          class="flow-fund-issue"
+          :disabled="!issue.statement_id"
+          @click="openFundIssue(issue)"
+        >
+          <div class="flow-fund-issue__title">
+            <span class="flow-fund-issue__kind">{{ fundIssueKindText(issue.kind) }}</span>
+            <strong>{{ issue.account_code }} {{ issue.account_name }}</strong>
+            <span class="small">
+              {{ issue.statement_filename || '账户整体' }}
+              <template v-if="issue.seq"> · 第 {{ issue.seq }} 行</template>
+            </span>
+            <span v-if="issue.difference" class="flow-fund-issue__diff">
+              差额 {{ money(issue.difference) }}
+            </span>
+          </div>
+          <div class="flow-fund-issue__message">{{ issue.message }}</div>
+        </button>
       </div>
     </div>
 
@@ -501,6 +557,7 @@
             empty-text="先选一份对账单"
             row-key="id"
             :expand-row-keys="expandedRowIds"
+            :row-class-name="fundRowClass"
             @expand-change="onExpandChange"
           >
             <!-- 「对账信息」：**往下展开**，不是往右加列。
@@ -801,6 +858,53 @@
       </el-tab-pane>
     </el-tabs>
 
+    <!-- ======================================================== 资金线导出 -->
+    <el-dialog v-model="exportDialog.open" title="导出资金线" width="560px">
+      <el-form label-width="88px">
+        <el-form-item label="银行账户">
+          <el-select
+            v-model="exportDialog.account_subject_id"
+            filterable clearable :persistent="false"
+            placeholder="选择 1002 末级账户"
+            class="flow-export-account"
+          >
+            <el-option
+              v-for="s in leafCashSubjects"
+              :key="s.id"
+              :label="subjectLabel(s)"
+              :value="s.id"
+            />
+          </el-select>
+        </el-form-item>
+        <el-form-item label="日期范围">
+          <el-date-picker
+            v-model="exportDialog.range"
+            type="daterange"
+            value-format="YYYY-MM-DD"
+            range-separator="至"
+            start-placeholder="全部已上传"
+            end-placeholder="全部已上传"
+            class="flow-export-range"
+          />
+        </el-form-item>
+      </el-form>
+      <div class="muted small">
+        导出「资金流水」和「账面分录」两张表；明细不预写匹配结论。
+        日期留空表示该账户全部已上传对账单。
+      </div>
+      <template #footer>
+        <el-button @click="exportDialog.open = false">取消</el-button>
+        <el-button
+          type="primary"
+          :disabled="!exportDialog.account_subject_id"
+          :loading="exportDialog.exporting"
+          @click="doExportFundLine"
+        >
+          导出 Excel
+        </el-button>
+      </template>
+    </el-dialog>
+
     <!-- ======================================================== 对方科目 -->
     <el-dialog v-model="planDialog.open" title="对方科目" width="640px">
       <div class="muted small">
@@ -917,12 +1021,13 @@
 </template>
 
 <script setup>
-import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { Check, Refresh, Upload } from '@element-plus/icons-vue'
+import { Check, Download, Refresh, Upload } from '@element-plus/icons-vue'
 import * as api from '@/api/bankstatement'
 import * as subjectApi from '@/api/subject'
+import { downloadFile } from '@/api/print'
 import { reportNumber } from '@/utils/format'
 import {
   FIELD_OPTIONS, canCommit, canEditPlanSubject, canToggleIgnore, defaultExpandedRowIds,
@@ -931,6 +1036,8 @@ import {
   isCrossPeriod, planSubjectCents, planSubjectSummary,
   planSubjectText, planTotalDiff, planTotalMatches, reclassifyCandidateText,
   reclassifyCrossPeriodConfirm, reclassifyCrossPeriodText, reclassifyRowCount,
+  fundLineExportParams, fundLineIssueCounts as countFundLineIssues,
+  fundLineIssueRows,
   renderSummary, settlementSourceText, settlementSourceType,
   bankAccountSubjects,
   statementsInPeriod, statementsOtherPeriods,
@@ -982,6 +1089,9 @@ function rememberTab(name) {
 
 const statements = ref([])
 const subjects = ref([])
+const fundIssues = ref({ accounts: [], total: 0, broken_total: 0 })
+const fundIssuesOpen = ref(true)
+const highlightRowId = ref(null)
 const rules = ref([])
 const profiles = ref([])
 const rows = ref([])
@@ -1141,6 +1251,12 @@ const planDialog = reactive({
 const reclassifyDialog = reactive({ open: false, row: null })
 
 const uploadForm = reactive({ account_subject_id: null })
+const exportDialog = reactive({
+  open: false,
+  account_subject_id: null,
+  range: null,
+  exporting: false,
+})
 const ruleForm = reactive({
   match_field: 'SUMMARY', keyword: '', subject_id: null, priority: 0, active: true,
   summary_template: '',
@@ -1236,7 +1352,7 @@ const rulePreviewText = computed(
 const previewValuesText = computed(
   () => (previewRow.value ? summaryTemplateValuesText(previewRow.value) : ''))
 
-const subjectLabel = (s) => `${s.code} ${s.name}`
+const subjectLabel = (s) => `${s.code} ${s.name}${s.active === false ? '（停用）' : ''}`
 
 /**
  * **可绑定的账户**：只有 1002 银行存款（含它的明细科目）。
@@ -1246,12 +1362,78 @@ const subjectLabel = (s) => `${s.code} ${s.name}`
  * 都不是银行账户 —— 网银导出的对账单对不上它们。后端也按同一份口径拒，
  * 两边各判一次的话，迟早出现「界面选不了、接口却收下」。
  */
-const cashSubjects = computed(() => bankAccountSubjects(subjects.value))
+const cashSubjects = computed(() => bankAccountSubjects(subjects.value)
+  .filter((s) => s.active !== false))
+const leafCashSubjects = computed(() => bankAccountSubjects(subjects.value)
+  .filter((s) => s.is_leaf))
+const fundIssueRows = computed(() => fundLineIssueRows(fundIssues.value))
+const fundIssueCounts = computed(() => countFundLineIssues(fundIssueRows.value))
 
 const canUpload = computed(() => !!pickedFile.value && !!uploadForm.account_subject_id)
 
 /** 有多少行「账上可能已有同一笔、只是记错了账户」。 */
 const reclassifyCount = computed(() => reclassifyRowCount(rows.value))
+
+const FUND_ISSUE_LABELS = {
+  BALANCE_GAP: '余额断点',
+  OPENING_MISMATCH: '期初不符',
+  CLOSING_MISMATCH: '期末不符',
+  BOUNDARY_GAP: '文件衔接',
+  MISSING_BALANCE: '缺余额',
+  INCOMPLETE_ROW: '流水不完整',
+  AMBIGUOUS_OVERLAP: '重复待判',
+  AMBIGUOUS_ORDER: '顺序待判',
+  ACCOUNT_CONFLICT: '账号冲突',
+  PARSE_INCOMPLETE: '解析不全',
+  SOURCE_CONFLICT: '来源冲突',
+}
+const fundIssueKindText = (kind) => FUND_ISSUE_LABELS[kind] || kind
+
+function fundRowClass({ row }) {
+  return row?.id === highlightRowId.value ? 'fund-line-issue-row' : ''
+}
+
+async function openFundIssue(issue) {
+  if (!issue?.statement_id) return
+  const statement = statements.value.find((s) => s.id === issue.statement_id)
+  if (!statement) {
+    ElMessage.warning('这条异常对应的对账单已不在当前列表里')
+    return
+  }
+  if (!visibleStatements.value.some((s) => s.id === statement.id)) {
+    await switchToStatementPeriod(statement)
+  }
+  highlightRowId.value = issue.row_id
+  await openRows(statement)
+  await nextTick()
+}
+
+function openExportDialog() {
+  const activeId = activeStatement.value?.account_subject_id
+  exportDialog.account_subject_id = leafCashSubjects.value.some((s) => s.id === activeId)
+    ? activeId
+    : (exportDialog.account_subject_id || leafCashSubjects.value[0]?.id || null)
+  exportDialog.range = null
+  exportDialog.open = true
+}
+
+async function doExportFundLine() {
+  if (!exportDialog.account_subject_id) return
+  const subject = leafCashSubjects.value.find(
+    (s) => s.id === exportDialog.account_subject_id)
+  const params = fundLineExportParams(exportDialog.account_subject_id, exportDialog.range)
+  exportDialog.exporting = true
+  try {
+    await downloadFile(
+      `/books/${store.bookId}/bank-statements/fund-line.xlsx`,
+      params,
+      `资金线_${subject?.code || ''}.xlsx`,
+    )
+    exportDialog.open = false
+  } finally {
+    exportDialog.exporting = false
+  }
+}
 
 /** 当前这份对账单。 */
 const activeStatement = computed(
@@ -1323,16 +1505,20 @@ const manualMappingCount = computed(() => Object.keys(manualMapping).filter(
 async function loadAll() {
   loading.value = true
   try {
-    const [list, flat, ruleList, profileList] = await Promise.all([
+    const [list, flat, ruleList, profileList, issueData] = await Promise.all([
       api.listStatements(store.bookId),
-      subjectApi.subjectFlat(store.bookId, { year: store.currentYear }),
+      subjectApi.subjectFlat(store.bookId, {
+        year: store.currentYear, include_inactive: true,
+      }),
       api.listRules(store.bookId),
       api.listProfiles(store.bookId),
+      api.listFundLineIssues(store.bookId),
     ])
     statements.value = list || []
     subjects.value = flat || []
     rules.value = ruleList || []
     profiles.value = profileList || []
+    fundIssues.value = issueData || { accounts: [], total: 0, broken_total: 0 }
     if (current.value) {
       const again = statements.value.find((s) => s.id === current.value.id)
       if (again) current.value = again
@@ -2046,6 +2232,67 @@ onMounted(async () => {
 }
 .flow-head h2 { margin: 0 0 4px; font-size: 20px; }
 .flow-head p { margin: 0; color: var(--el-text-color-secondary); max-width: 760px; line-height: 1.6; }
+ .flow-head-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.flow-head-actions .el-button + .el-button { margin-left: 0; }
+.flow-fund-issues {
+  margin-bottom: 12px;
+  border: 1px solid var(--el-color-warning-light-5);
+  border-left: 4px solid var(--el-color-warning);
+  border-radius: 6px;
+  background: var(--el-color-warning-light-9);
+  padding: 12px 14px;
+}
+.flow-fund-issues.is-broken {
+  border-color: var(--el-color-danger-light-5);
+  border-left-color: var(--el-color-danger);
+  background: var(--el-color-danger-light-9);
+}
+.flow-fund-issues__head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+}
+.flow-fund-issues__head > div { display: flex; flex-direction: column; gap: 4px; }
+.flow-fund-issues__list { margin-top: 10px; display: flex; flex-direction: column; gap: 6px; }
+.flow-fund-issue {
+  display: block;
+  width: 100%;
+  text-align: left;
+  padding: 9px 10px;
+  border: 1px solid var(--el-border-color-lighter);
+  border-radius: 5px;
+  background: #fff;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+.flow-fund-issue:hover:not(:disabled) { border-color: var(--el-color-primary); }
+.flow-fund-issue:disabled { cursor: default; opacity: 1; }
+.flow-fund-issue__title {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.flow-fund-issue__kind {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: 3px;
+  background: var(--el-color-warning-light-8);
+  color: var(--el-color-warning-dark-2);
+  font-size: 12px;
+}
+.is-broken .flow-fund-issue__kind {
+  background: var(--el-color-danger-light-8);
+  color: var(--el-color-danger-dark-2);
+}
+.flow-fund-issue__diff { margin-left: auto; color: var(--el-color-danger); font-weight: 600; }
+.flow-fund-issue__message { margin-top: 4px; font-size: 12px; line-height: 1.6; }
+:deep(.el-table__row.fund-line-issue-row > td) {
+  background: var(--el-color-danger-light-9) !important;
+}
+.flow-export-account, .flow-export-range { width: 100%; }
 .section-head {
   display: flex;
   align-items: baseline;
