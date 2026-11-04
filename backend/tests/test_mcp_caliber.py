@@ -341,6 +341,16 @@ def test_工具清单的字段说明与只读注解完整():
         assert not missing, f"{tool.name} 的入参没有说明：{missing}"
 
 
+def test_MCP连接说明指导用大白话解释口径():
+    """服务说明必须提醒 agent 不要把内部状态直接当成用户答案。"""
+    from app.mcp.server import INSTRUCTIONS
+
+    assert "口径要用大白话讲" in INSTRUCTIONS
+    assert "不要断言「没付过」" in INSTRUCTIONS
+    assert "还没记账" in INSTRUCTIONS
+    assert "结合本次结果里的 `notes[]` 和 `coverage`" in INSTRUCTIONS
+
+
 def test_每个工具的真实出参都带currency(db, book, principal, periods,
                                           make_voucher):
     """**运行时**出参（不是 schema）里，10 个工具都带 ``currency="CNY"``。

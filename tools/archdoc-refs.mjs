@@ -196,6 +196,7 @@ function main() {
   const owner = new Map()
   const docFiles = trackedMarkdownFiles()
   for (const full of docFiles) {
+    if (!fs.existsSync(full)) continue
     const rel = path.relative(REPO, full)
     if (full === DOC && docPath !== DOC) continue
     const { sections: s } = parseSections(fs.readFileSync(full, 'utf8'))
@@ -254,6 +255,7 @@ function main() {
   // 只扫**被跟踪的**文件：CI 的干净 checkout 里只有这些，
   // 扫本地那些 gitignore 的文件会让两边的引用点数量对不上。
   for (const file of trackedFiles(f => SCAN_EXT.has(path.extname(f)))) {
+    if (!fs.existsSync(file)) continue
     const rel = path.relative(REPO, file)
     if (SKIP_FILES.has(rel) || rel.startsWith('tools' + path.sep)) continue
     fs.readFileSync(file, 'utf8').split('\n').forEach((line, i) => {
