@@ -291,6 +291,8 @@ class AccountingContextResult(McpResult):
     voucher_count: int = Field(description="当前年度的凭证数")
     cash_subjects: list[CashSubject] = Field(
         default_factory=list, description="现金类科目清单（1001/1002/1012）")
+    templates: list["ReportTemplateRef"] = Field(
+        default_factory=list, description="账套实际可用的报表模板；账套副本优先于内置基线")
 
 
 # --------------------------------------------------------------------- 明细类
@@ -310,6 +312,7 @@ class VoucherEntryRow(_Row):
 class VoucherRow(_Row):
     """一张凭证。"""
 
+    voucher_id: int = Field(description="凭证 id")
     voucher_no: str = Field(description="凭证号")
     voucher_date: str = Field(description="凭证日期（YYYY-MM-DD）")
     status: str = Field(description="状态：POSTED 已记账 / UNPOSTED 未记账")
@@ -364,7 +367,8 @@ class SearchVouchersResult(McpResult):
     matched_entries: int = Field(
         default=0,
         description="**命中过滤条件的分录条数**。凭证是按分录筛的（金额区间、"
-                    "关键字），所以命中的分录条数与返回的凭证张数不是一回事")
+                    "关键字），所以命中的分录条数与返回的凭证张数不是一回事；"
+                    "凭证号/备注命中时整张凭证的分录都计入，摘要命中只计命中行")
 
 
 class PaymentRecord(_Row):
@@ -490,6 +494,9 @@ class LedgerBalanceResult(McpResult):
     book_id: int = Field(description="账套 id")
     year: int = Field(description="该期间所属年度")
     period: str = Field(description="期末所在期间（YYYY-MM）")
+    total: int = Field(default=0, description="过滤后的余额行总数（不是本页条数）")
+    page: int = Field(default=1, description="当前页号")
+    page_size: int = Field(default=200, description="每页行数；超限会被夹住")
     rows: list[BalanceRow] = Field(default_factory=list, description="余额行")
     check: BalanceCheck = Field(description="试算平衡结果")
     totals_scope: str = Field(
@@ -559,7 +566,8 @@ class ReportCell(_Row):
     col_no: int = Field(description="列号")
     label: str = Field(description="列名")
     kind: str = Field(description="取数口径，如 YTD_AMOUNT 本年累计")
-    formula: str = Field(description="该格的公式")
+    formula: Optional[str] = Field(
+        default=None, description="该格的公式；只有 include_formula=true 时返回")
     value: Optional[str] = Field(default=None, description="算出来的值（两位小数的字符串）")
     error: Optional[str] = Field(default=None, description="该格的报错（若有）")
 
@@ -572,7 +580,6 @@ class ReportRow(_Row):
     indent: int = Field(description="缩进层级")
     bold: bool = Field(description="是否加粗")
     hidden: bool = Field(description="是否隐藏")
-    style: dict[str, Any] = Field(default_factory=dict, description="该行的样式")
     cells: list[ReportCell] = Field(default_factory=list, description="各列的取值")
 
 

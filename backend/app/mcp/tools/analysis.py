@@ -31,9 +31,10 @@ MCP SDK 解析工具注解时用的是**装饰器所在模块**（``base.py``）
 """
 import logging
 from decimal import Decimal
-from typing import Any, Optional
+from typing import Annotated, Any, Optional
 
 from mcp.server.mcpserver import Context
+from pydantic import Field
 from sqlalchemy import or_, select
 
 from app.accounting.years import subjects_of
@@ -55,7 +56,17 @@ from app.mcp.schemas import (
     IncomeExpenseTrendResult,
     RenderReportResult,
 )
-from app.mcp.tools.base import current_tool_context, envelope, mcp_tool, require_book
+from app.mcp.tools.base import (
+    BookId,
+    IncludeUnposted,
+    PeriodCode,
+    RequiredYear,
+    add_readonly_tool,
+    current_tool_context,
+    envelope,
+    mcp_tool,
+    require_book,
+)
 from app.reports.evaluate import evaluate
 
 log = logging.getLogger("cwq")
@@ -94,6 +105,8 @@ REPORT_DESCRIPTION = (
     "渲染某个账套的报表：内置基线（资产负债表 BALANCE_SHEET / 利润表 INCOME_SHEET）"
     "或该账套自己的模板副本。返回行与单元格、单元格级公式报错，以及口径标注。"
     "默认只统计已记账凭证；include_unposted=true 才把未记账的也算进来。"
+    "如果 accounting_context.templates 里有 builtin=false 的用户模板，优先传它的 "
+    "template_id；不要继续使用同名的内置模板。默认不返回公式和样式。"
 )
 
 #: 趋势工具支持的粒度。
@@ -239,11 +252,14 @@ def _buckets(periods: list[Period], granularity: str) -> list[tuple[str, list[Pe
 @mcp_tool(name="income_expense_trend", description=TREND_DESCRIPTION)
 def income_expense_trend(
     ctx: Context,
-    book_id: int,
-    year: int,
-    granularity: str = "month",
-    categories: Optional[list[str]] = None,
-    include_unposted: bool = False,
+    book_id: BookId,
+    year: RequiredYear,
+    granularity: Annotated[str, Field(
+        description="汇总粒度：month 按月 / quarter 按季 / year 按年",
+        json_schema_extra={"enum": ["month", "quarter", "year"]})] = "month",
+    categories: Annotated[Optional[list[str]], Field(
+        description="只统计这些损益科目类别；可传英文码或中文名")] = None,
+    include_unposted: IncludeUnposted = False,
 ) -> IncomeExpenseTrendResult:
     """某一会计年度的收支趋势（按月 / 按季 / 按年）。
 
@@ -486,12 +502,17 @@ def _cell_money(cell: dict) -> dict:
 @mcp_tool(name="render_report", description=REPORT_DESCRIPTION)
 def render_report(
     ctx: Context,
-    book_id: int,
-    template_code: Optional[str] = None,
-    template_id: Optional[int] = None,
-    period_code: Optional[str] = None,
-    period_id: Optional[int] = None,
-    include_unposted: bool = False,
+    book_id: BookId,
+    template_code: Annotated[Optional[str], Field(
+        description="报表模板编码；内置为 BALANCE_SHEET/INCOME_SHEET，自定义模板请优先传 accounting_context.templates 里的 template_id")] = None,
+    template_id: Annotated[Optional[int], Field(
+        description="报表模板 id；优先使用它，可精确命中账套自定义模板")] = None,
+    period_code: PeriodCode = None,
+    period_id: Annotated[Optional[int], Field(
+        description="期间 id；与 period_code 二选一，id 优先")] = None,
+    include_unposted: IncludeUnposted = False,
+    include_formula: Annotated[bool, Field(
+        description="是否返回报表公式；默认 false，只返回行标题、列名和金额")] = False,
 ) -> RenderReportResult:
     """渲染某个账套的报表。
 
@@ -500,12 +521,15 @@ def render_report(
     * ``book_id`` —— 账套 id（**必填**）。
     * ``template_code`` / ``template_id`` —— 二选一。内置基线的 code 是
       ``BALANCE_SHEET``（资产负债表）与 ``INCOME_SHEET``（利润表）。
+      如果 ``accounting_context.templates`` 里有 ``builtin=false`` 的用户模板，
+      优先传它的 ``template_id``；同 code 时用户模板已经顶替内置模板。
     * ``period_code`` / ``period_id`` —— 二选一；都不传时取「当前在记的那一期」。
     * ``include_unposted`` —— 默认 ``false``（只含**已记账**凭证，与总账、
       科目余额表的默认口径一致）。这一条以前没有，于是「账还没记账」这件事
       在报表里看不出来：期初栏与期末栏会一起停在期初快照上、平衡校验照样
       是 0.00 —— 看着一切正常，其实整个数是记账状态决定的。现在可以显式
       切换口径，而且无论开关如何都带 ``coverage`` 说明覆盖度。
+    * ``include_formula`` —— 默认 ``false``，只返回数值；排查模板时才传 ``true``。
     """
     tc = current_tool_context(ctx)
     book = require_book(tc, book_id)
@@ -520,7 +544,20 @@ def render_report(
 
     rows = []
     for row in result.get("rows") or []:
-        rows.append({**row, "cells": [_cell_money(c) for c in row.get("cells") or []]})
+        cells = []
+        for cell in row.get("cells") or []:
+            item = _cell_money(cell)
+            if not include_formula:
+                item["formula"] = None
+            cells.append(item)
+        rows.append({
+            "row_no": row.get("row_no"),
+            "label": row.get("label") or "",
+            "indent": row.get("indent") or 0,
+            "bold": bool(row.get("bold")),
+            "hidden": bool(row.get("hidden")),
+            "cells": cells,
+        })
 
     cols = result.get("cols") or []
     # 口径标识按**这张表实际用了哪套取数口径**给：
@@ -560,6 +597,9 @@ def render_report(
     errors = result.get("errors") or []
     if errors:
         notes.append(f"有 {len(errors)} 个单元格的公式报错（见 errors），其余单元格照常算出。")
+    if not include_formula:
+        notes.append(
+            "本次只返回报表数值与提示，不返回公式和样式；排查模板公式时请传 include_formula=true。")
     if period.locked:
         notes.append("该期间已结账（locked=true），报表照读不误。")
 
@@ -596,10 +636,12 @@ def render_report(
 
 def register(server) -> None:
     """把本模块的工具注册到 MCP 服务上。"""
-    server.add_tool(income_expense_trend, name="income_expense_trend",
-                    description=TREND_DESCRIPTION)
-    server.add_tool(render_report, name="render_report",
-                    description=REPORT_DESCRIPTION)
+    add_readonly_tool(
+        server, income_expense_trend, name="income_expense_trend",
+        title="收支趋势", description=TREND_DESCRIPTION)
+    add_readonly_tool(
+        server, render_report, name="render_report",
+        title="渲染财务报表", description=REPORT_DESCRIPTION)
 
 
 __all__ = ["income_expense_trend", "register", "render_report"]

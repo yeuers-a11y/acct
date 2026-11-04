@@ -70,7 +70,7 @@ mavis mcp create --name cwq --transport http \
    | 「最近一笔租金是什么时候付出去的」 | `latest_payment` |
    | 科目余额表 / 期末余额 | `ledger_balance` |
    | 收入费用怎么变 / 同比 | `income_expense_trend` |
-   | 资产负债表 / 利润表 | `render_report` |
+   | 资产负债表 / 利润表 | 先读 `accounting_context.templates`，再 `render_report` |
 
 3. **涉及金额或凭证的工具，输出后先读 `coverage` 再读数字**（见下节）。
    原因：这个服务最危险的返回不是报错，是**在数据缺失时给出一份结构完整的零值**。
@@ -83,7 +83,9 @@ mavis mcp create --name cwq --transport http \
 
 5. **金额口径核对到分录层**。`latest_payment` 的 `amount` 是整张凭证上该科目命中
    分录的带符号合计，不是单条分录的金额。一张凭证上有好几条同科目分录时两者差很多
-   —— 用 `search_vouchers` 把那张凭证的分录列出来看清楚，再决定报哪个数。
+   —— 用 `search_vouchers(include_entries=true)` 把那张凭证的分录列出来看清楚，
+   再决定报哪个数。`search_vouchers` 默认只返回凭证头和合计，这是为了控制上下文；
+   不用逐条分录时保持默认。
 
 6. **交叉校验关键数字**。单个工具给的是单一路径的数；用第二个工具对一遍再开口：
    收入 / 费用的全年数用 `ledger_balance` 的本年累计发生额核对，付款金额用
@@ -135,6 +137,11 @@ mavis mcp create --name cwq --transport http \
 - `unposted_only=true` ⇒ 有凭证但未记账（**不算已付**）。
 
 对方不是现金类科目时，只是计提，不是「付出去」。
+
+**报表模板优先用账套自己的：** `accounting_context.templates` 里
+`builtin=false` 的是用户模板。先看这个列表；有自定义模板就优先传它的 `template_id`，
+不要沿用内置模板的 `template_code`。同 `code` 时账套副本已经在列表里顶替内置基线。
+需要检查公式时再传 `render_report(include_formula=true)`，默认只返回数值。
 
 **两个容易问出口径的地方：**
 
@@ -215,7 +222,8 @@ mavis mcp create --name cwq --transport http \
 通用科目编码（如 5001 主营业务利润、5401 营业成本），而账套用的可能是另一套
 （如 6001/6401）。对不上时**单元格级会报「科目不存在: 5001」**，`errors[]` 里也会列
 出来 —— 这不是账坏了，是模板与科目表体系不匹配。此时改用 `income_expense_trend` 或
-`ledger_balance` 取数，不要反复重试同一张报表。
+`ledger_balance` 取数，不要反复重试同一张报表。若 `accounting_context.templates`
+里有 `builtin=false` 的模板，先改用它的 `template_id`；内置 `template_code` 只是兜底。
 
 **给用户看报错时同样说人话**：不要甩 `bad_request` 或 JSON。要说「这个期间不存在」、
 「查的范围太长了，拆成两次查」这类话；只有当用户明确要排查接口时才给错误码。
@@ -223,6 +231,9 @@ mavis mcp create --name cwq --transport http \
 ## 硬约束
 
 - `page_size` 上限 200（超了会被**夹到上限**而不是报错），`find_subjects` 强制分页。
+- `search_vouchers` 默认不返回 `entries[]`；需要分录时传 `include_entries=true`。
+- `ledger_balance` 支持 `subject_ids` / `keyword` 过滤与 `page` / `page_size` 分页；
+  默认尽量返回完整余额表，但超过 200 行会被截成一页。
 - `search_vouchers` 的 `subject_ids` 最多 60 个（schema 上写了 `maxItems`，服务端还会再判一次）。
 - 单次查询区间上限 60 个月；超出要拆开查再合并。
 - 语句超时 15 秒；调用频次上限 600 次/小时（多进程下按进程计）。

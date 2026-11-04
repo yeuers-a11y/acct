@@ -412,6 +412,11 @@ cd backend && .venv/bin/python scripts/data_health_check.py
 
 服务是**只读**的：令牌在 `/api/system/mcp-tokens` 签发与轮换，有调用频次上限、单次最大页数、最大查询月数、语句超时，并记录审计日志。
 
+工具返回面向 agent 做了瘦身：`search_vouchers` 默认只给凭证头和合计（看分录时传
+`include_entries=true`），`render_report` 默认不返回公式/样式；`ledger_balance` 可按
+科目过滤和分页。账套有自定义报表模板时，`accounting_context.templates` 会把它排在
+内置模板前面，并优先返回自定义模板的 `template_id`。
+
 MCP SDK **定版安装**（`mcp==2.3.0`），不写 `>=` —— 它的传输、工具注册方式与错误语义在 2.x 与 1.x 之间不兼容，而 MCP 的出参是给 AI agent 读的，行为漂移的表现是「agent 某天开始答错」，没有报错、没有堆栈。
 
 ### 给 agent 用的 Skill

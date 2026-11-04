@@ -311,6 +311,20 @@ def test_内置报表都能渲染(db, book, make_voucher, principal):
                 assert "col_no" in cell and "kind" in cell
 
 
+def test_报表默认不返回公式_可按需打开(db, book, principal):
+    compact = call_tool("render_report", principal, book_id=book.id,
+                        template_code="BALANCE_SHEET", period_code="2026-03")
+    assert all(cell["formula"] is None
+               for row in compact["rows"] for cell in row["cells"])
+    assert all("style" not in row for row in compact["rows"])
+    assert any("include_formula=true" in note for note in compact["notes"])
+
+    detailed = call_tool("render_report", principal, book_id=book.id,
+                         template_code="BALANCE_SHEET", period_code="2026-03",
+                         include_formula=True)
+    assert any(cell["formula"] for row in detailed["rows"] for cell in row["cells"])
+
+
 def test_不存在的模板给出not_found(db, book, principal):
     failure = call_tool_expect_error("render_report", principal, book_id=book.id,
                                      template_code="NO_SUCH_REPORT")

@@ -22,9 +22,11 @@ agent 回答「最近一笔租金是什么时候付出去的」，第一步不�
 注解时用的是**装饰器所在模块**（``base.py``）的全局命名空间，注解一旦变成
 字符串就会解析到错的命名空间里去。
 """
-from typing import Any, Optional
+from typing import Annotated, Any, Optional
 
 from mcp.server.mcpserver import Context
+from pydantic import Field
+from sqlalchemy import or_, select
 
 from app.accounting.initialization import init_states
 from app.accounting.periods import current_accounting_year
@@ -42,9 +44,20 @@ from app.mcp.schemas import (
     FindSubjectsResult,
     ListBooksResult,
     ListPeriodsResult,
+    ReportTemplateRef,
 )
-from app.mcp.tools.base import (current_tool_context, envelope, mcp_tool,
-                                require_book)
+from app.mcp.tools.base import (
+    BookId,
+    Page,
+    PageSize,
+    Year,
+    add_readonly_tool,
+    current_tool_context,
+    envelope,
+    mcp_tool,
+    require_book,
+)
+from app.models import ReportTemplate
 
 #: 方向的中文别名。agent 有时给「借方」「贷方」，收下它们比回一句
 #: 「参数不合法」有用 —— 它要的只是把那一边筛出来。
@@ -159,6 +172,37 @@ def _subject_counts_by_year(db, book_id: int) -> dict[int, int]:
     return {int(year): int(count) for year, count in rows}
 
 
+def _available_templates(db, book_id: int) -> list[dict[str, Any]]:
+    """这个账套实际可用的报表模板。
+
+    账套副本与内置基线可能同 code；与 ``render_report`` 的解析规则一致，
+    副本优先。只保留生效的那一条，避免 agent 拿到两个同 code 的 id 后犹豫。
+    """
+    rows = db.scalars(
+        select(ReportTemplate)
+        .where(or_(ReportTemplate.book_id.is_(None),
+                   ReportTemplate.book_id == book_id))
+        .order_by(ReportTemplate.code.asc(), ReportTemplate.book_id.is_(None))
+    ).all()
+    effective: dict[str, ReportTemplate] = {}
+    for row in rows:
+        if row.code not in effective or row.book_id is not None:
+            effective[row.code] = row
+    return [
+        {
+            "id": row.id,
+            "code": row.code,
+            "name": row.name,
+            "type": row.type,
+            "builtin": row.book_id is None,
+        }
+        for row in sorted(
+            effective.values(),
+            key=lambda item: (item.book_id is None, item.code),
+        )
+    ]
+
+
 def _year_voucher_counts(db, book_id: int, year_periods: list) -> tuple[int, int]:
     """某个年度的凭证总数与已记账数（一次区间查询算完）。
 
@@ -230,7 +274,7 @@ def list_books(ctx: Context) -> ListBooksResult:
     description="列出账套的**全部会计期间**（code 形如 2026-01），带每期的凭证数、"
                 "已记账数与结账状态（locked）。已结账的期间照读不误。",
 )
-def list_periods(ctx: Context, book_id: int) -> ListPeriodsResult:
+def list_periods(ctx: Context, book_id: BookId) -> ListPeriodsResult:
     """列出一个账套的全部会计期间。"""
     tc = current_tool_context(ctx)
     db = tc.db
@@ -272,11 +316,31 @@ def list_periods(ctx: Context, book_id: int) -> ListPeriodsResult:
                 "同一编码在不同年度是两个科目、两个 id，跨年请显式指定 year。"
                 "结果强制分页，page_size 上限 200。",
 )
-def find_subjects(ctx: Context, book_id: int, year: Optional[int] = None,
-                  keyword: Optional[str] = None, category: Optional[str] = None,
-                  direction: Optional[str] = None, only_leaf: bool = False,
-                  active_only: bool = False, page: int = 1,
-                  page_size: Optional[int] = None) -> FindSubjectsResult:
+def find_subjects(
+    ctx: Context,
+    book_id: BookId,
+    year: Year = None,
+    keyword: Annotated[Optional[str], Field(
+        description="同时模糊匹配科目编码与科目名，大小写不敏感")] = None,
+    category: Annotated[Optional[str], Field(
+        description="科目类别：ASSET/LIABILITY/EQUITY/COST/PROFIT；也收中文名",
+        json_schema_extra={"enum": [
+            "ASSET", "LIABILITY", "EQUITY", "COST", "PROFIT",
+            "资产", "负债", "权益", "成本", "损益",
+            "资产类", "负债类", "权益类", "成本类", "损益类",
+        ]})] = None,
+    direction: Annotated[Optional[str], Field(
+        description="科目自然方向：DEBIT 借 / CREDIT 贷",
+        json_schema_extra={"enum": [
+            "DEBIT", "CREDIT", "借", "贷", "借方", "贷方",
+        ]})] = None,
+    only_leaf: Annotated[bool, Field(
+        description="只返回末级科目；凭证只能挂末级科目，拿 id 去查分录时通常应为 true")] = False,
+    active_only: Annotated[bool, Field(
+        description="只返回启用中的科目；默认包含停用科目")] = False,
+    page: Page = 1,
+    page_size: PageSize = None,
+) -> FindSubjectsResult:
     """按年度查科目表，支持编码/名称模糊匹配与若干过滤。"""
     tc = current_tool_context(ctx)
     db = tc.db
@@ -366,7 +430,7 @@ def find_subjects(ctx: Context, book_id: int, year: Optional[int] = None,
                 "最近一期已结账的期间、当年的科目数与凭证数、现金类科目清单，"
                 "以及这个账套有哪些年度的科目表。",
 )
-def accounting_context(ctx: Context, book_id: int) -> AccountingContextResult:
+def accounting_context(ctx: Context, book_id: BookId) -> AccountingContextResult:
     """回答「这个账套现在是什么情况」。"""
     tc = current_tool_context(ctx)
     db = tc.db
@@ -426,6 +490,7 @@ def accounting_context(ctx: Context, book_id: int) -> AccountingContextResult:
         {"id": s.id, "code": s.code, "name": s.name, "year": s.year}
         for s in current_subjects if is_cash_code(s.code)
     ]
+    templates = _available_templates(db, book_id)
 
     # 出参是一个快照，不是一组行，所以「读了多少」要自己说：记当前年度的
     # 科目数（现金科目只是它的子集，拿子集当读量是误导）。
@@ -440,6 +505,9 @@ def accounting_context(ctx: Context, book_id: int) -> AccountingContextResult:
             "latest_closed_period 是最近一期已结账的期间；还没结过账时为 null。",
             "cash_subjects 只含现金类科目（编码前缀 1001 库存现金 / 1002 银行存款 / "
             "1012 其他货币资金），取的是当前年度的科目表。",
+            "templates 按“用户模板优先”排序：builtin=false 的是账套自定义模板，"
+            "应优先使用；同 code 的账套副本已经顶替内置基线，列表里不会重复。"
+            "调用 render_report 时优先传 template_id，不要只凭内置 template_code 猜。",
             "years[] 里 posted_vouchers / unposted_vouchers 给出**记账进度**："
             "unposted_vouchers > 0 ⇒ 这一年的账还没记完，任何只读已记账的"
             "工具在它上面看到的都是「已记账的那一部分」。",
@@ -463,13 +531,21 @@ def accounting_context(ctx: Context, book_id: int) -> AccountingContextResult:
         subject_count=len(current_subjects),
         voucher_count=current_vouchers,
         cash_subjects=cash_subjects,
+        templates=templates,
     )
 
 
 def register(server) -> None:
     """把本模块的工具注册到 MCP 服务上。"""
-    for fn in (list_books, list_periods, find_subjects, accounting_context):
-        server.add_tool(fn, name=fn.__name__, description=fn.__doc__ or "")
+    for fn, title, description in (
+        (list_books, "列出账套", "列出当前令牌用户有授权的账套及年度初始化、结账进度"),
+        (list_periods, "列出会计期间", "列出账套的全部会计期间、凭证数、记账数与结账状态"),
+        (find_subjects, "查找科目", "按年度和关键字查找科目，区分末级与非末级"),
+        (accounting_context, "查看账套现状",
+         "查看当前会计年度/期间、记账进度、现金科目与可用报表模板"),
+    ):
+        add_readonly_tool(
+            server, fn, name=fn.__name__, title=title, description=description)
 
 
 __all__ = [

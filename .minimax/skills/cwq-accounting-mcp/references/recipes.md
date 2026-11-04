@@ -67,17 +67,20 @@
 ## 4. 「给我资产负债表 / 利润表」
 
 ```
-1. render_report(book_id, template_code="BALANCE_SHEET")        # 或 INCOME_SHEET
-2. 需要指定期间时：render_report(book_id, template_code=..., period_code="2026-10")
+1. accounting_context(book_id)                                  # 先看 templates[]，自定义模板排在最前
+2. render_report(book_id, template_id=<builtin=false 的 id>)     # 有用户模板时优先这个
+3. 没有用户模板时才用 render_report(book_id, template_code="BALANCE_SHEET")
+4. 需要指定期间时再加 period_code="2026-10"
 ```
 
 出参解读：
 
 - `rows[].cells[]` 逐格给 `label` / `kind`（取数口径，如 `YTD_AMOUNT`）/ `value` /
-  `formula` / `error`。
+  `error`；公式默认不返回，排查模板时传 `include_formula=true`。
 - **单元格级报错**在 `cells[].error`，**报表级报错**在 `errors[]`。
 - `notices[]` 是人话提示（如结转口径差异），`level` 为 `info` / `warning`。
-- 账套 fork 过模板时副本优先于内置基线；`template.builtin` 可看出用的是哪一份。
+- 账套 fork 过模板时副本优先于内置基线；`accounting_context.templates[]` 里
+  `builtin=false` 的是用户模板，应优先使用，同 code 时已顶替内置模板。
 - 先读 `coverage`：报表在账没记完时**照样能渲染出一份结构完整、平衡校验为 0 的表** ——
   那时看到的数只是期初快照。
 
@@ -86,6 +89,7 @@
 ```
 1. ledger_balance(book_id, period_code=<期间>)                  # 单期
 2. ledger_balance(book_id, from_period_code=<起>, period_code=<止>)  # 区间
+3. 只问某科目：ledger_balance(..., subject_ids=[<id>]) 或 keyword="银行存款"
 ```
 
 出参解读：
@@ -98,6 +102,8 @@
   **「显示行之和 ≠ 合计」是正常的**，别当成 bug。
 - 区间查询的**期初 = 起始期自己的期初**（= 上一期期末），与单期查询同口径。
 - `subject_scope`：`all` 全部 / `top` 只顶级 / `leaf` 只末级。
+- `subject_ids` / `keyword` 只过滤 `rows[]`；`check` 仍是完整试算结果。
+- 行多时用 `page` / `page_size` 翻页，`total` 是过滤后的总行数。
 - 与界面上的「科目余额表」是同一份实现，同期间同行数字必然一致。
 
 ## 6. 「找某个科目」/「电费是哪个科目 id」
@@ -120,12 +126,13 @@
 ```
 1. search_vouchers(book_id, year=<年度>, subject_ids=[<id>], date_from="2026-10-01", date_to="2026-10-31")
 2. 按摘要汇总：search_vouchers(..., group_by="summary")
+3. 需要看分录：search_vouchers(..., include_entries=true)
 ```
 
 出参解读：
 
-- `items[]` 是凭证，每张带 `entries[]` 分录明细；`counterparty_cash` 标出该分录对方
-  是不是现金类。
+- `items[]` 默认是凭证头和合计；传 `include_entries=true` 才有 `entries[]` 分录明细，
+  `counterparty_cash` 标出该分录对方是不是现金类。
 - `matched_entries` 是**命中过滤条件的分录条数**，与返回的凭证张数不是一回事。
 - `total` 是命中总数，`page` / `page_size` 是分页状态；翻页用 `page` 递增。
 - `group_by="summary"` 一次拿到按摘要汇总；`exclude_carry_forward=true` 把结转凭证剔掉

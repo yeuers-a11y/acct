@@ -117,7 +117,8 @@ def outsider_ctx(plain_user) -> Context:
 def test_search_vouchers_normal(db, book, make_voucher, ctx):
     make_voucher("2026-10-08", dr=[("560207", "12800.00", "10月租金")],
                  cr=[("1002", "12800.00", "付租金")], posted=True)
-    result = _call(detail.search_vouchers, ctx=ctx, book_id=book.id)
+    result = _call(detail.search_vouchers, ctx=ctx, book_id=book.id,
+                   include_entries=True)
 
     assert result["total"] == 1
     assert result["page"] == 1
@@ -135,6 +136,19 @@ def test_search_vouchers_normal(db, book, make_voucher, ctx):
     bank = [e for e in item["entries"] if e["subject_code"] == "1002"][0]
     assert rent["counterparty_cash"] is True
     assert bank["counterparty_cash"] is False
+
+
+def test_search_vouchers_default_is_compact(db, book, make_voucher, ctx):
+    """默认只返回凭证头和合计；需要分录时再显式打开。"""
+    make_voucher("2026-10-08", dr=[("560207", "12800.00", "10月租金")],
+                 cr=[("1002", "12800.00", "付租金")], posted=True)
+
+    result = _call(detail.search_vouchers, ctx=ctx, book_id=book.id)
+    item = result["items"][0]
+    assert item["voucher_id"] > 0
+    assert item["entries"] == []
+    assert item["total_debit"] == "12800.00"
+    assert any("include_entries=true" in note for note in result["notes"])
 
 
 def test_search_vouchers_keyword_does_not_match_subject_name(
@@ -276,7 +290,8 @@ def test_search_vouchers_red_letter_totals_are_column_sums(
     make_voucher("2026-10-08", dr=[("560207", "-100.00", "红字冲销")],
                  cr=[("1002", "-100.00", "红字冲销")], posted=True)
 
-    item = _call(detail.search_vouchers, ctx=ctx, book_id=book.id)["items"][0]
+    item = _call(detail.search_vouchers, ctx=ctx, book_id=book.id,
+                 include_entries=True)["items"][0]
     assert item["total_debit"] == "-100.00"
     assert item["total_credit"] == "-100.00"
     amounts = {e["subject_code"]: e["amount"] for e in item["entries"]}
@@ -404,6 +419,28 @@ def test_latest_payment_distinguishes_paid_and_received(db, book, make_voucher, 
     assert income["found"] is False      # 收到钱不是「付出去」
     assert income["alternatives"][0]["kind"] == "RECEIVED"
     assert income["alternatives"][0]["counterparty"]["code"] == "1002"
+
+
+def test_latest_payment_subject_id_maps_code_across_years(db, book, make_voucher, ctx):
+    """跨年窗口传某年的 subject_id 时，要按科目编码补上其它年度的 id。"""
+    from app.accounting.periods import ensure_periods
+    from app.accounting.years import copy_chart
+
+    ensure_periods(db, book, 2027)
+    copy_chart(db, book.id, 2026, 2027)
+    db.commit()
+    make_voucher("2026-11-05", dr=[("560207", "12800.00", "11月租金")],
+                 cr=[("1002", "12800.00", "付租金")], posted=True)
+
+    subject_2027 = db.query(Subject).filter_by(
+        book_id=book.id, year=2027, code="560207").one()
+    result = _call(detail.latest_payment, ctx=ctx, book_id=book.id,
+                   subject_id=subject_2027.id, as_of="2027-03-31",
+                   lookback_months=12)
+
+    assert result["found"] is True
+    assert result["payment_date"] == "2026-11-05"
+    assert any("按科目编码 560207 映射" in note for note in result["notes"])
 
 
 def test_latest_payment_alternatives_hold_older_candidates(db, book, make_voucher,
@@ -663,6 +700,28 @@ def test_ledger_balance_range(db, book, make_voucher, ctx):
                                    from_period_code="2026-09")
     rent = [r for r in result["rows"] if r["code"] == "560207"][0]
     assert rent["period_debit"] == "12800.00"
+
+
+def test_ledger_balance_filters_and_paginates(db, book, make_voucher, ctx):
+    make_voucher("2026-10-08", dr=[("560207", "12800.00", "10月租金")],
+                 cr=[("1002", "12800.00", "付租金")], posted=True)
+    subject = db.query(Subject).filter_by(
+        book_id=book.id, year=2026, code="560207").one()
+
+    filtered = _call(detail.ledger_balance, ctx=ctx, book_id=book.id,
+                     period_code="2026-10", subject_ids=[subject.id])
+    assert filtered["total"] == 1
+    assert [row["code"] for row in filtered["rows"]] == ["560207"]
+
+    keyword = _call(detail.ledger_balance, ctx=ctx, book_id=book.id,
+                    period_code="2026-10", keyword="租赁")
+    assert keyword["total"] == 1
+    assert keyword["rows"][0]["code"] == "560207"
+
+    paged = _call(detail.ledger_balance, ctx=ctx, book_id=book.id,
+                  period_code="2026-10", page=1, page_size=1)
+    assert paged["total"] > 1
+    assert len(paged["rows"]) == 1
 
 
 def test_跨年科目级次不一致时回400而不是栈(db, book, ctx):

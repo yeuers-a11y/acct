@@ -346,6 +346,29 @@ def test_accounting_context_has_current_period_without_vouchers(principal, book)
     assert result["voucher_count"] == 0
 
 
+def test_accounting_context_prefers_user_templates(principal, book, db):
+    """自定义模板必须顶替同 code 的内置模板，并排在模板列表最前。"""
+    from app.models import ReportTemplate
+
+    override = ReportTemplate(
+        book_id=book.id, code="INCOME_SHEET", name="公司利润表",
+        type="INCOME_SHEET", is_builtin=False)
+    custom = ReportTemplate(
+        book_id=book.id, code="CUSTOM_CASH", name="自定义现金表",
+        type="BALANCE_SHEET", is_builtin=False)
+    db.add_all([override, custom])
+    db.commit()
+
+    result = call_tool("accounting_context", principal, book_id=book.id)
+    templates = result["templates"]
+    by_code = {item["code"]: item for item in templates}
+    assert by_code["INCOME_SHEET"]["id"] == override.id
+    assert by_code["INCOME_SHEET"]["builtin"] is False
+    assert by_code["CUSTOM_CASH"]["name"] == "自定义现金表"
+    assert templates[0]["builtin"] is False
+    assert any("builtin=false" in note and "优先" in note for note in result["notes"])
+
+
 def test_accounting_context_uses_accounting_year_not_server_year(
         principal, prior_year_book, db, admin_user):
     """「今年」是这个账套当前在记的那一年，**不是服务器日历年**。"""

@@ -112,12 +112,17 @@ INSTRUCTIONS = """\
   非法值会回 `bad_request` 并列出合法取值。
 * `search_vouchers` 的 `group_by="summary"` 可以一次拿到「按摘要汇总」，
   `exclude_carry_forward=true` 可以把结转凭证剔掉（结转凭证会把损益余额
-  重复计入）。
+  重复计入）。它默认只返回凭证头和合计；需要逐条分录时传
+  `include_entries=true`。
+* `render_report` 默认不返回公式和样式；排查模板时传 `include_formula=true`。
+  报表模板先从 `accounting_context.templates` 取：`builtin=false` 是用户模板，
+  有自定义模板时优先传它的 `template_id`，同 code 时它已顶替内置模板。
 * `latest_payment` 的 `amount` 是**整张凭证**对方科目的合计
   （`amount_basis="voucher_focus_side"`），不是最近那一条分录的金额 ——
   一张凭证上有好几条同科目分录时两者差很多。
 * `ledger_balance` 给区间（`from_period_code` + `period_code`）时，
-  **期初 = 起始期自己的期初**（= 上一期期末），与单期查询同一口径。
+  **期初 = 起始期自己的期初**（= 上一期期末），与单期查询同一口径；
+  可按 `subject_ids` / `keyword` 过滤并用 `page` / `page_size` 翻页。
 
 ## 账号可见性
 

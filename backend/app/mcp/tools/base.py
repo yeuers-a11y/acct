@@ -33,10 +33,11 @@ import threading
 import typing
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Any, Callable, Iterator, Optional, TypeVar
+from typing import Annotated, Any, Callable, Iterator, Optional, TypeVar
 
 from mcp.server.mcpserver import Context
-from pydantic import BaseModel
+from mcp.types import ToolAnnotations
+from pydantic import BaseModel, Field
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
@@ -52,6 +53,48 @@ log = logging.getLogger("cwq")
 #: 出参模型的类型变量。``envelope`` 用它把「传入的模型类」与「返回的实例」
 #: 的类型对上 —— 类型检查器能看出来调用处传错模型。
 ModelT = TypeVar("ModelT", bound=BaseModel)
+
+
+# --------------------------------------------------------------------- 参数契约
+#
+# 这些别名是**发布给 agent 的 JSON Schema 参数说明**。工具级 description 再详细，
+# 调用方组参数时看的仍是字段级 schema；只在 docstring 里写字，客户端看不到。
+
+BookId = Annotated[int, Field(description="账套 id，从 list_books 获取")]
+SubjectId = Annotated[Optional[int], Field(
+    description="科目 id；科目 id 按会计年度区分，跨年不能混用")]
+SubjectKeyword = Annotated[Optional[str], Field(
+    description="科目名称/编码关键字；命中多个时工具会合并或给出明确错误")]
+PeriodCode = Annotated[Optional[str], Field(
+    description="会计期间，格式 YYYY-MM，如 2026-10")]
+Year = Annotated[Optional[int], Field(
+    description="会计年度；不传时按账套当前在记年度，不是服务器日历年")]
+RequiredYear = Annotated[int, Field(
+    description="会计年度，必须显式指定")]
+IncludeUnposted = Annotated[bool, Field(
+    description="是否把未记账凭证也纳入统计；默认 false，只含已记账凭证")]
+Page = Annotated[int, Field(
+    description="页码，从 1 开始；小于 1 会被夹到 1")]
+PageSize = Annotated[Optional[int], Field(
+    description="每页条数；超过服务端上限会被夹住，不会报错")]
+
+
+#: 所有工具都是只读、幂等、无外网副作用。协议级注解比在 description 里写
+#: “只读”更可靠：客户端会据此决定是否弹写操作确认。
+READ_ONLY_ANNOTATIONS = ToolAnnotations(
+    read_only_hint=True,
+    destructive_hint=False,
+    idempotent_hint=True,
+    open_world_hint=False,
+)
+
+
+def add_readonly_tool(server, fn, *, name: str, title: str, description: str) -> None:
+    """注册一个带只读注解的工具。"""
+    server.add_tool(
+        fn, name=name, title=title, description=description,
+        annotations=READ_ONLY_ANNOTATIONS,
+    )
 
 #: 一次工具调用期间的上下文。线程局部 —— SDK 在工作线程里跑同步工具，
 #: 整个调用过程都在同一个线程内。
@@ -337,6 +380,9 @@ def _call_args(kwargs: dict) -> dict:
 
 
 __all__ = [
-    "ModelT", "ToolContext", "current_tool_context", "envelope", "mcp_tool",
-    "principal_of", "request_id_of", "require_book", "tool_context",
+    "BookId", "IncludeUnposted", "ModelT", "Page", "PageSize", "PeriodCode",
+    "READ_ONLY_ANNOTATIONS", "RequiredYear", "SubjectId", "SubjectKeyword",
+    "ToolContext", "Year", "add_readonly_tool", "current_tool_context",
+    "envelope", "mcp_tool", "principal_of", "request_id_of", "require_book",
+    "tool_context",
 ]

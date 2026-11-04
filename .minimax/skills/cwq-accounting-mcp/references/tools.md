@@ -59,7 +59,12 @@
 
 返回账套「现在是什么情况」：`book`、`years[]`（有科目表的年度）、`current_accounting_year`
 （**当前在记的那一年**，不是服务器日历年）、`current_period`、`latest_closed_period`、
-`subject_count`、`voucher_count`、`cash_subjects[]`（现金类科目 1001/1002/1012）。
+`subject_count`、`voucher_count`、`cash_subjects[]`（现金类科目 1001/1002/1012）、
+`templates[]`（账套实际可用的报表模板）。
+
+`templates[]` 按“用户模板优先”排序。`builtin=false` 表示账套自定义模板；同 `code`
+的自定义模板会顶替内置基线，列表里不会出现同 code 的两行。渲染报表时优先传自定义
+模板的 `template_id`，不要只凭内置 `template_code` 猜。
 
 ---
 
@@ -69,7 +74,7 @@
 
 参数：`book_id`（必填）、`year`、`subject_ids[]`（≤60）、`keyword`、`status`、
 `include_unposted`、`date_from`、`date_to`、`min_amount`、`max_amount`、`sort`、`group_by`、
-`exclude_carry_forward`、`page`、`page_size`（默认 50，上限 200）。
+`exclude_carry_forward`、`include_entries`、`page`、`page_size`（默认 50，上限 200）。
 
 - `status`：`POSTED`（默认）/ `UNPOSTED` / `ALL`。`include_unposted=true` 且 `status=POSTED`
   时实际不过滤状态。
@@ -78,11 +83,13 @@
 - `sort`：`date_desc`（默认）/ `date_asc` / `no_asc` / `no_desc`。
 - `group_by`：`summary` / `subject` / `period` / `counterparty` / `direction`。
 - `exclude_carry_forward=true` 剔掉结转凭证（结转会把损益余额重复计入）。
+- `include_entries` 默认 `false`，只返回凭证头和合计；需要逐条分录时显式传 `true`。
 
-返回 `items[]`（`VoucherRow`）：`voucher_no`、`voucher_date`、`status`、`source`
+返回 `items[]`（`VoucherRow`）：`voucher_id`、`voucher_no`、`voucher_date`、`status`、`source`
 （`MANUAL` / `CARRY_FORWARD` / …）、`remark`、`period_code`、`total_debit`、`total_credit`、
-`entries[]`（`VoucherEntryRow`：`subject_code`、`subject_name`、`direction`、`amount`、
-`summary`、`counterparty_cash`）、`is_carry_forward`。
+`entries[]`（`include_entries=false` 时为空；`VoucherEntryRow`：`subject_code`、
+`subject_name`、`direction`、`amount`、`summary`、`counterparty_cash`）、
+`is_carry_forward`。
 
 **字段名是 `voucher_date`，不是 `date`** —— `date` 是 `latest_payment` / `check_period_payments`
 那边 `PaymentRecord` 的字段名，两边不一样。
@@ -135,7 +142,8 @@
 科目余额表。与界面上的「科目余额表」是**同一份实现**，同一期间同一行数字必然一致。
 
 参数：`book_id`（必填）、`period_code` 或 `period_id`、`from_period_code`（给区间时用）、
-`subject_scope`（`all` / `top` / `leaf`）、`include_unposted`。
+`subject_scope`（`all` / `top` / `leaf`）、`subject_ids[]`（≤60）、`keyword`、
+`include_unposted`、`page`、`page_size`。
 
 返回 `rows[]`（`BalanceRow`）：`code`、`name`、`category`、`category_name`、`direction`、
 `opening`、`period_debit`、`period_credit`、`ytd_debit`、`ytd_credit`、`closing`、
@@ -148,6 +156,9 @@
 对应的借贷方合计。
 
 `totals_scope` 说明 check 里的合计按哪个口径算（`leaf` 恒定，不随 `subject_scope` 变）。
+
+`subject_ids` / `keyword` 只过滤 `rows[]`；`check` 的试算合计仍按完整科目表计算。
+`total` 是过滤后的余额行总数；默认尽量一次返回完整余额表，超过全局 200 行上限时按页返回。
 
 区间查询时**期初 = 起始期自己的期初**（= 上一期期末），与单期查询同一口径。
 
@@ -172,20 +183,24 @@
 ### render_report
 
 参数：`book_id`（必填）、`template_code` 或 `template_id`、`period_code` 或 `period_id`、
-`include_unposted`。
+`include_unposted`、`include_formula`。
 
 - `template_code`：`BALANCE_SHEET`（资产负债表）/ `INCOME_SHEET`（利润表）。
 - 账套 fork 过模板后，副本与内置基线**同一个 code 两行**；**账套自己的副本优先**。
+- 自定义模板的发现入口是 `accounting_context.templates[]`；调用时优先传其
+  `template_id`，不要只凭内置 `template_code` 选择。
 - `period_code` / `period_id` 都不传时取「当前在记的那一期」。
+- `include_formula` 默认 `false`；排查模板公式时才传 `true`。
 
 返回 `template`（`ReportTemplateRef`：`id`、`code`、`name`、`type`、`builtin`）、
 `period`（`ReportPeriod`）、`rows[]`（`ReportRow`：`row_no`、`label`、`indent`、`bold`、
-`hidden`、`style`、`cells[]`）、`carry_forward_excluded`、`carry_forward_period_amount`、
+`hidden`、`cells[]`）、`carry_forward_excluded`、`carry_forward_period_amount`、
 `notices[]`（`ReportNotice`：`code`、`level`、`text`、`cols`、`codes`、`amount`）、
 `errors[]`、`include_unposted`。
 
-`ReportCell`（`col_no`、`label`、`kind` 取数口径如 `YTD_AMOUNT`、`formula`、`value`、
-`error`）—— 单元格级报错在 `error` 里，报表级报错在 `errors[]` 里。
+`ReportCell`（`col_no`、`label`、`kind` 取数口径如 `YTD_AMOUNT`、`formula`（仅
+`include_formula=true` 时返回）、`value`、`error`）—— 单元格级报错在 `error` 里，
+报表级报错在 `errors[]` 里。
 
 **内置模板可能与账套科目表对不上**：内置基线引用的是一套通用科目编码（如 5001 主营业务
 利润、5401 营业成本），账套用的是另一套时（如 6001/6401），单元格会报「科目不存在: 5001」，

@@ -322,6 +322,25 @@ def test_每个工具的出参契约都带currency():
             f"{tool.name}.currency 的默认值应当是 CNY，实际 {spec.get('default')!r}")
 
 
+def test_工具清单的字段说明与只读注解完整():
+    """所有入参都要有字段级说明，所有工具都要声明只读、幂等。"""
+    import asyncio
+
+    from app.mcp.server import mcp_server
+
+    tools = asyncio.run(mcp_server.list_tools())
+    for tool in tools:
+        assert tool.title, f"{tool.name} 没有 title"
+        assert tool.annotations is not None, f"{tool.name} 没有 annotations"
+        assert tool.annotations.read_only_hint is True
+        assert tool.annotations.destructive_hint is False
+        assert tool.annotations.idempotent_hint is True
+        props = (tool.input_schema or {}).get("properties", {})
+        missing = [name for name, spec in props.items()
+                   if not spec.get("description")]
+        assert not missing, f"{tool.name} 的入参没有说明：{missing}"
+
+
 def test_每个工具的真实出参都带currency(db, book, principal, periods,
                                           make_voucher):
     """**运行时**出参（不是 schema）里，10 个工具都带 ``currency="CNY"``。

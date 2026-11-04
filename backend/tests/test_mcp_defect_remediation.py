@@ -414,6 +414,22 @@ def test_科目余额表_跨年区间期初带上年结转余额(db, book, make_
         rng["check"]["total_closing_debit"]
 
 
+def test_科目余额表_区间覆盖度包含中间期间的未记账凭证(db, book, make_voucher,
+                                               principal):
+    """区间 coverage 不能只看首尾两期，否则会把不完整数据报成 FULL。"""
+    make_voucher("2026-01-15", dr=[("1002", "100.00", "已记账")],
+                 cr=[("5001", "100.00", "收入")], posted=True)
+    make_voucher("2026-02-15", dr=[("560207", "50.00", "未记账租金")],
+                 cr=[("1002", "50.00", "付款")], posted=False)
+
+    out = call_tool("ledger_balance", principal, book_id=book.id,
+                    from_period_code="2026-01", period_code="2026-03")
+
+    assert out["coverage"]["periods_total"] == 3
+    assert out["coverage"]["excluded_unposted_vouchers"] == 1
+    assert out["coverage"]["completeness"] == "PARTIAL"
+
+
 def test_科目余额表_合计口径与逐行计入标志(db, book, make_voucher, principal):
     """**P1-4/3.6**：合计恒按末级科目算，行上要标明自己计不计入。"""
     make_voucher("2026-01-15", dr=[("1002", "100000.00", "收租")],
@@ -680,6 +696,22 @@ def test_凭证检索_给出命中分录条数(db, book, make_voucher, principal
 
     assert out["matched_entries"] == 1
     assert out["total"] == 1
+
+
+def test_凭证检索_命中分录按全部过滤条件统计(db, book, make_voucher, principal):
+    """关键字只命中的分录才计数，而且不能只数当前页。"""
+    make_voucher("2026-03-01",
+                 dr=[("560207", "100.00", "房租"), ("560206", "20.00", "电费")],
+                 cr=[("1002", "120.00", "付款")], posted=True)
+    make_voucher("2026-03-02",
+                 dr=[("560207", "200.00", "房租")],
+                 cr=[("1002", "200.00", "付款")], posted=True)
+
+    out = call_tool("search_vouchers", principal, book_id=book.id, year=2026,
+                    keyword="房租", page=1, page_size=1)
+    assert out["total"] == 2
+    assert len(out["items"]) == 1
+    assert out["matched_entries"] == 2
 
 
 def test_凭证检索_非法排序给可读错误(db, book, principal):
