@@ -190,6 +190,36 @@ def test_list_periods_counts_vouchers_and_posted(principal, book, make_voucher):
     assert row["unposted"] == 1
 
 
+def test_list_periods_counts_vouchers_in_one_grouped_query(
+        principal, book, make_voucher):
+    """凭证计数按期间聚合一次，不再逐期各查两次。"""
+    from contextlib import contextmanager
+
+    import sqlalchemy
+
+    from app.core.db import engine as app_engine
+
+    make_voucher("2026-05-10", dr=[("1122", 100, "应收")],
+                 cr=[("1002", 100, "收款")], posted=False)
+
+    @contextmanager
+    def statements():
+        rows = []
+        handler = lambda conn, cursor, statement, params, ctx, many: rows.append(statement)
+        sqlalchemy.event.listen(app_engine, "before_cursor_execute", handler)
+        try:
+            yield rows
+        finally:
+            sqlalchemy.event.remove(app_engine, "before_cursor_execute", handler)
+
+    with statements() as rows:
+        call_tool("list_periods", principal, book_id=book.id)
+
+    grouped = [sql for sql in rows
+               if "FROM voucher" in sql and "GROUP BY" in sql]
+    assert len(grouped) == 1, grouped
+
+
 # --------------------------------------------------------------------- find_subjects
 
 def test_find_subjects_returns_all_keyword_hits(principal, book, db):

@@ -46,7 +46,7 @@ from typing import Annotated, Any, Iterable, Optional
 
 from mcp.server.mcpserver import Context
 from pydantic import Field
-from sqlalchemy import func, not_, or_, select
+from sqlalchemy import and_, func, not_, or_, select
 
 from app.accounting.organize import carry_forward_clause, is_carry_forward
 from app.accounting.vouchers import query_vouchers, side_totals
@@ -654,48 +654,79 @@ def _matched_entry_count(
 ) -> int:
     """与 ``search_vouchers`` 同一套过滤条件的分录总数（跨全部分页）。
 
-    凭证过滤与分录过滤必须分开：凭证号/备注命中时，这张凭证里的分录都算命中；
-    摘要命中时只算摘要命中的分录；科目与金额则逐条过滤。
+    ``query_vouchers`` 先按凭证选一批，再返回整张凭证；科目与金额各自是
+    「凭证里至少有一条分录满足」的凭证级条件，不是同一条分录同时满足。
+    这里先复刻那套凭证级筛选，再数命中凭证里满足任一 entry 级条件的分录；
+    只有日期/状态/凭证号等纯凭证条件时，命中凭证的全部分录都计入。
     """
-    stmt = (
-        select(func.count(Entry.id))
-        .join(Voucher, Voucher.id == Entry.voucher_id)
+    selected = (
+        select(Voucher.id)
         .join(Period, Period.id == Voucher.period_id)
         .where(
             Voucher.book_id == book_id,
-            Entry.book_id == book_id,
             Period.book_id == book_id,
             Period.ord >= from_period.ord,
             Period.ord <= to_period.ord,
         )
     )
     if date_from is not None:
-        stmt = stmt.where(Voucher.voucher_date >= date_from)
+        selected = selected.where(Voucher.voucher_date >= date_from)
     if date_to is not None:
-        stmt = stmt.where(Voucher.voucher_date <= date_to)
+        selected = selected.where(Voucher.voucher_date <= date_to)
     if status:
-        stmt = stmt.where(Voucher.status == status)
+        selected = selected.where(Voucher.status == status)
     if subject_ids:
-        stmt = stmt.where(Entry.subject_id.in_(subject_ids))
+        selected = selected.where(Voucher.id.in_(
+            select(Entry.voucher_id).where(Entry.subject_id.in_(subject_ids))))
+    amount_clauses = []
     if min_amount is not None:
-        stmt = stmt.where(Entry.amount >= min_amount)
+        amount_clauses.append(Entry.amount >= min_amount)
     if max_amount is not None:
-        stmt = stmt.where(Entry.amount <= max_amount)
+        amount_clauses.append(Entry.amount <= max_amount)
+    if amount_clauses:
+        selected = selected.where(Voucher.id.in_(
+            select(Entry.voucher_id).where(*amount_clauses)))
     if keyword:
         like = f"%{keyword}%"
-        stmt = stmt.where(or_(
+        selected = selected.where(or_(
+            Voucher.voucher_no.ilike(like),
+            Voucher.remark.ilike(like),
+            Voucher.id.in_(select(Entry.voucher_id).where(
+                Entry.summary.ilike(like))),
+        ))
+    if exclude_carry_forward:
+        selected = selected.where(not_(carry_forward_clause()))
+
+    entry_filters = []
+    if subject_ids:
+        entry_filters.append(Entry.subject_id.in_(subject_ids))
+    if amount_clauses:
+        entry_filters.append(and_(*amount_clauses))
+    if keyword:
+        # 凭证号/备注命中时整张凭证的分录都算；只有摘要命中才逐条算。
+        entry_filters.append(or_(
             Voucher.voucher_no.ilike(like),
             Voucher.remark.ilike(like),
             Entry.summary.ilike(like),
         ))
-    if exclude_carry_forward:
-        stmt = stmt.where(not_(carry_forward_clause()))
+    stmt = (
+        select(func.count(Entry.id))
+        .join(Voucher, Voucher.id == Entry.voucher_id)
+        .where(Entry.book_id == book_id, Entry.voucher_id.in_(selected))
+    )
+    if entry_filters:
+        stmt = stmt.where(or_(*entry_filters))
     return int(db.scalar(stmt) or 0)
 
 
 def _record_sort_key(record):
     """候选记录的新旧排序（日期倒序，同日按凭证 id 倒序）。"""
     return (record["date"] or "", record["voucher_id"])
+
+
+def _voucher_count(records) -> int:
+    """候选记录覆盖的凭证张数（同一张凭证可以有多条命中分录）。"""
+    return len({r["voucher_id"] for r in records})
 
 
 # --------------------------------------------------------------------- 工具 4
@@ -810,6 +841,10 @@ def search_vouchers(
         notes.append(
             "本次按 group_by 聚合了**全部命中的凭证**（不是当前这一页），"
             "groups[] 给出透视结果，group_totals 是它的合计。")
+        if subject_ids:
+            notes.append(
+                "subject_ids 只用于选凭证；group_by 的聚合范围是命中凭证的"
+                "**全部分录**（包括对方现金/银行分录），不会只聚合指定科目的分录。")
         if group_key == "counterparty":
             notes.append(
                 "对方口径：对方＝同一张凭证里方向相反的分录；对方有多个时取"
@@ -1034,8 +1069,14 @@ def _resolve_window(db, book_id, *, year, as_of, lookback_months):
             raise McpBadRequest("该账套还没有会计期间，无法定位「最近」")
         anchor = date(current.year, current.month,
                       monthrange(current.year, current.month)[1])
-    to_period = find_period_by_code(
-        db, book_id, f"{anchor.year}-{anchor.month:02d}")
+    anchor_key = anchor.year * 100 + anchor.month
+    bounded = [p for p in periods
+               if p.year * 100 + p.month <= anchor_key]
+    if not bounded:
+        return periods[0], periods[0], [periods[0].year], True
+    # ``as_of`` 是「不晚于这一天」，不是要求当月恰好有会计期间。
+    # 月末之后（例如账套最后期间是 10 月，今天已是 11 月）应钳到最近一期。
+    to_period = bounded[-1]
     target_ord = to_period.ord - lookback + 1
     first_ord = periods[0].ord
     from_period = next(
@@ -1205,7 +1246,7 @@ def latest_payment(
         if received:
             note += f" 另有 {len(received)} 条收款记录（收到钱，与付出去是两回事）。"
         if unposted:
-            note += f" 另有 {len(unposted)} 条未记账凭证，未计入上述结论。"
+            note += f" 另有 {_voucher_count(unposted)} 张未记账凭证，未计入上述结论。"
         visible_rest = len([r for r in records if r is not primary and _visible(r)])
         if visible_rest > len(alternatives):
             note += (f" 候选共 {visible_rest} 条，这里只列出最近的 "
@@ -1237,7 +1278,7 @@ def latest_payment(
                 f"{received[0]['amount']} 元），没有付出去的记录。")
         alternatives = received[:MAX_ALTERNATIVES]
     elif unposted:
-        note = (f"有凭证但未记账：找到 {len(unposted)} 条相关凭证（最近一条 "
+        note = (f"有凭证但未记账：找到 {_voucher_count(unposted)} 张未记账凭证（最近一条 "
                 f"{unposted[0]['date']}，{unposted[0]['amount']} 元，状态 "
                 f"{unposted[0]['status']}），尚未记账，不能算已付。")
         alternatives = [r for r in unposted if _visible(r)][:MAX_ALTERNATIVES]
@@ -1394,13 +1435,13 @@ def check_period_payments(
         note = (f"本期仅计提未付：{len(accrued_records)} 笔费用已确认，"
                 f"对方是应付账款等负债类科目，钱还没有付出去。")
     elif unposted_only:
-        note = (f"本期有凭证但未记账：{len(unposted)} 张未记账凭证"
+        note = (f"本期有凭证但未记账：{_voucher_count(unposted)} 张未记账凭证"
                 f"（最近一张 {unposted[0]['voucher_no']}，"
                 f"{unposted[0]['date']}），尚未记账，不能算已付。")
     else:
         note = "本期没有该科目的相关记录。"
     if unposted and not unposted_only:
-        note += f" 另有 {len(unposted)} 张未记账凭证未计入上述结论。"
+        note += f" 另有 {_voucher_count(unposted)} 张未记账凭证未计入上述结论。"
     if accrued_records and paid:
         note += f" 另有 {len(accrued_records)} 笔仅计提未付的记录。"
 
@@ -1495,6 +1536,8 @@ def ledger_balance(
 
     requested_codes: Optional[set[str]] = None
     requested_ids = [int(value) for value in (subject_ids or []) if value is not None]
+    scope_years = sorted({p.year for p in _window_periods(
+        db, book_id, from_period or period, period)})
     if len(requested_ids) > _max_subjects():
         raise McpBadRequest(
             f"这次传了 {len(requested_ids)} 个科目，超过单次上限 "
@@ -1505,6 +1548,8 @@ def ledger_balance(
             subject = chosen.get(subject_id)
             if subject is None or subject.book_id != book_id:
                 raise McpBadRequest(f"科目 {subject_id} 不存在或不属于该账套")
+            if subject.year not in scope_years:
+                raise _cross_year_subject_error(subject, scope_years)
         requested_codes = {subject.code for subject in chosen.values()}
         rows = [row for row in rows if row["code"] in requested_codes]
     if keyword and keyword.strip():
@@ -1561,9 +1606,15 @@ def ledger_balance(
     for key, value in check.items():
         out_check[key] = money_str(value) if isinstance(value, Decimal) else value
 
-    window = _window_periods(db, book_id, from_period or period, period)
+    # 期末余额依赖账套首期以来的全部发生额；coverage 只看本期会把早期
+    # 未记账凭证藏掉，报出一个错误的 FULL。
+    window = [p for p in all_periods(db, book_id) if p.ord <= period.ord]
     coverage = voucher_coverage(
         db, book_id, window, include_unposted=include_unposted)
+    if window:
+        notes.append(
+            f"coverage 覆盖 {window[0].code} ~ {window[-1].code}："
+            "期末余额依赖自账套首期至本期的全部发生额，不只是本期。")
     cov_note = coverage_note(coverage)
     if cov_note:
         notes.insert(0, cov_note)

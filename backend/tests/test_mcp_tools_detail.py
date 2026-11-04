@@ -456,6 +456,20 @@ def test_latest_payment_alternatives_hold_older_candidates(db, book, make_vouche
     assert result["alternatives"][0]["date"] == "2026-06-05"
 
 
+def test_latest_payment_as_of_clamps_to_last_available_period(
+        db, book, make_voucher, ctx):
+    """as_of 晚于账套最后一期时，应回退到不晚于该日的最后一期。"""
+    make_voucher("2026-11-05", dr=[("560207", "12800.00", "11月租金")],
+                 cr=[("1002", "12800.00", "付租金")], posted=True)
+
+    result = _call(detail.latest_payment, ctx=ctx, book_id=book.id,
+                   subject_keyword="房屋租赁费", as_of="2027-03-31",
+                   lookback_months=12)
+
+    assert result["found"] is True
+    assert result["payment_date"] == "2026-11-05"
+
+
 def test_latest_payment_range_gate_rejects_huge_lookback(db, book, make_voucher,
                                                          ctx):
     """区间上限闸：跨太多个月 ⇒ 400 + 明确上限（不是让它把整本账拉走）。

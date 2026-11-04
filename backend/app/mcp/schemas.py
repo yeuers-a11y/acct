@@ -97,6 +97,8 @@ class Coverage(_Row):
     unposted_vouchers: int = Field(default=0, description="纳入统计的未记账凭证张数")
     excluded_unposted_vouchers: int = Field(
         default=0, description="**因口径被排除**的未记账凭证张数（>0 时零值不可当业务事实）")
+    excluded_posted_vouchers: int = Field(
+        default=0, description="**因口径被排除**的已记账凭证张数（只看未记账时 >0）")
     periods_with_data: int = Field(default=0, description="有凭证的期间数")
     periods_total: int = Field(default=0, description="期间总数")
     completeness: str = Field(

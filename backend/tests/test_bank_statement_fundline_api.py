@@ -30,7 +30,8 @@ def _account(db, book):
     return account
 
 
-def _statement(db, book, account, rows, *, account_no="62220001", bank_name="测试银行"):
+def _statement(db, book, account, rows, *, account_no="62220001", bank_name="测试银行",
+               counterparty_name="对方"):
     statement = BankStatement(
         book_id=book.id, account_subject_id=account.id,
         account_subject_code=account.code, filename="断点.xlsx",
@@ -48,7 +49,7 @@ def _statement(db, book, account, rows, *, account_no="62220001", bank_name="测
             statement_id=statement.id, book_id=book.id, seq=index,
             tx_date=date(2026, 7, index), tx_time="10:00:00",
             direction=direction, amount=Decimal(amount), balance=Decimal(balance),
-            summary=f"第{index}笔", purpose="", counterparty_name="对方",
+            summary=f"第{index}笔", purpose="", counterparty_name=counterparty_name,
             counterparty_account="", extra={}, status="OPEN", problems=[],
         ))
     db.commit()
@@ -82,8 +83,10 @@ def test_fund_line_issue_api拒绝倒置日期(book, client, auth):
 
 def test_导出资金线只含流水并按实际首末笔标范围(book, client, auth, db, make_voucher):
     account = _account(db, book)
+    counterparty = "福建省高速公路集团有限公司电子收费管理中心"
     _statement(db, book, account, [("IN", "100", "1100"), ("OUT", "50", "900"),
-                                    ("IN", "60", "960")])
+                                    ("IN", "60", "960")],
+               counterparty_name=counterparty)
     make_voucher(date(2026, 7, 1), dr=[("100201", 100, "收款")],
                  cr=[("560202", 100, "收款")])
     response = client.get(
@@ -103,6 +106,7 @@ def test_导出资金线只含流水并按实际首末笔标范围(book, client,
     sheet = workbook["资金流水"]
     assert sheet.max_row == 6  # 标题、说明、表头、三笔流水
     assert sheet.max_column == 10
+    assert sheet.column_dimensions["G"].width >= len(counterparty) * 2 + 2
     assert [sheet.cell(3, col).value for col in (4, 5)] == ["收入", "支出"]
     assert sheet["D4"].value == 100
     assert sheet["E4"].value is None

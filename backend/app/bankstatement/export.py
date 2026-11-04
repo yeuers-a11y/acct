@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import io
 import re
+import unicodedata
 from datetime import date
 from decimal import Decimal, InvalidOperation
 from typing import Any, Optional
@@ -124,6 +125,7 @@ def make_workbook(line: dict[str, Any]) -> bytes:
         _append_row(ws, values, date_columns=(2,), number_columns=(4, 5, 6),
                     fill="FFC7CE" if mismatch else None)
         previous_balance = balance
+    _fit_column(ws, 7, minimum=20)
 
     # 落盘前再扫一遍：历史脏字符不应让整份工作簿都写不出来。
     for sheet in wb.worksheets:
@@ -160,6 +162,21 @@ def _fill_sheet(ws, title: str, meta: str, headers: list[str], count: int) -> No
     ws.row_dimensions[1].height = 24
     ws.row_dimensions[2].height = 22
     ws.row_dimensions[3].height = 22
+
+
+def _fit_column(ws, column: int, *, minimum: float) -> None:
+    from openpyxl.utils import get_column_letter
+
+    def display_width(value: Any) -> int:
+        return sum(2 if unicodedata.east_asian_width(ch) in "WFA" else 1
+                   for ch in str(value))
+
+    width = max([minimum] + [
+        display_width(cell.value) + 2
+        for cell in ws[get_column_letter(column)]
+        if cell.value not in (None, "")
+    ])
+    ws.column_dimensions[get_column_letter(column)].width = width
 
 
 def _append_row(ws, values: list[Any], *, date_columns: tuple[int, ...] = (),

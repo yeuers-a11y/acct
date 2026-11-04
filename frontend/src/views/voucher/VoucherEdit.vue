@@ -1875,25 +1875,6 @@ function stale(seq) { return seq !== loadSeq }
  * `loadSeq` 也得一起抬一代：还在路上的旧响应回来时必须自己认得出过期，
  * 否则抹干净的表单又被它填回上一张的样子。
  */
-/**
- * 切账套时，地址栏里那个 id 是**上一个账套**的凭证号。
- *
- * 凭证 id 是**账套内自增**的，两个账套撞号是常事 —— 于是切过去有两种结果：
- *   · 新账套**恰好有**这个 id → 页面**静默打开另一本账的另一张凭证**，
- *     屏幕上那张跟人刚才看的那张长得完全不一样，却没有任何提示；
- *   · 新账套没有这个 id → 报错跳列表（那半处理得体面）。
- *
- * 这里记下「上一个账套的哪张凭证」，切过去之后**明示一次** ——
- * 只加提示，**不改加载行为**（还是打开本账套的同号凭证，不是回到上一本账）。
- */
-const crossBook = ref(null)
-
-/** 账套的名字（提示里要指名道姓，光说「另一个账套」等于没说）。 */
-function bookName(bookId) {
-  const b = store.books.find((x) => x.id === bookId)
-  return b?.company_name || b?.name || `账套 ${bookId}`
-}
-
 function resetForm() {
   ++loadSeq
   // 换一张凭证 = 换一把幂等键（这一把键只对应「这一张新建的凭证」）。
@@ -1902,9 +1883,6 @@ function resetForm() {
   voucherVersion.value = ''
   // 冲突标志也是「上一张的事」—— 换一张就该重新开始。
   versionConflict.value = false
-  // 「上一张是哪个账套的哪张」**不再在这里记** —— 见 load() 里的说明：
-  // 切账套时这个组件会被整个重挂掉，组件内记的东西活不到那一步。
-  // 跨过重挂的记号在 store 里（stores/session.js 的 prevBookId）。
   voucherId.value = 0
   voucherPeriod.value = null
   voucherPeriodId.value = 0
@@ -1968,20 +1946,10 @@ async function load() {
   if (!routeId && mine && mine.createKey && !createKey.value) {
     createKey.value = mine.createKey
   }
-  // **切账套撞号**：上一本账是从 store 里取的（见 stores/session.js 的 prevBookId）。
-  //
-  // 以前这件事记在组件内（resetForm 里），但**永远不会执行**：切账套时
-  // viewKey 变了 → router-view 先把旧组件卸载掉 → 组件内 watch 的 effect
-  // 随 scope 一起停用 → 回调根本不跑。于是「已切换到账套…」那句提示
-  // 永远发不出来，用户看着本账套的 #12，以为还是刚才那本账的那张
-  // （审计 §3.33）。
-  //
-  // 现在跨过重挂的记号放在 store 里，凭证页**重新挂载后**才来取，
-  // 所以提示这一次真的发得出来。
-  const prevBook = store.takePrevBookId()
-  if (prevBook && prevBook !== store.bookId && myId) {
-    crossBook.value = { bookId: prevBook, voucherId: myId }
-  }
+  // 切账套后地址栏仍挂着上一本的凭证 id；这里只把它用来区分「切账套后号不存在」
+  // 与「普通打开一张失效凭证」，两种情况都不再提示上一本账。
+  const prevBook = store.takePrevBookId?.() || 0
+  const switchedBook = prevBook > 0 && prevBook !== store.bookId
   // 先认下路由里的 id：换凭证的那一瞬间，工具栏不该还挂着上一张的打印预览
   voucherId.value = myId
   savedAt.value = ''
@@ -1999,34 +1967,15 @@ async function load() {
       v = await api.getVoucher(store.bookId, myId)
     } catch (e) {
       if (stale(seq)) return
-      // 这个 id 在**当前账套**里读不出来。多半是切了账套而地址栏还挂着
-      // 上一张的号（两个账套的凭证 id 是各自自增的，撞上号也不稀奇）。
       // 停在一张空表上、还绑着那个 id，只会更让人以为凭证没了 —— 回列表去。
-      const cross = crossBook.value
-      if (cross) {
-        // 切账套撞号：说清「你原来看的是哪本账的哪张」（见 crossBook 的说明）
-        crossBook.value = null
-        ElMessage.error(
-          `已切换到账套「${bookName(store.bookId)}」：原凭证（账套「${bookName(cross.bookId)}」`
-          + `#${cross.voucherId}）在此账套里不存在`)
-      } else {
-        ElMessage.error('这张凭证在当前账套里不存在')
-      }
+      // 切账套撞号是正常导航，不提示；普通失效深链仍说明原因。
+      if (!switchedBook) ElMessage.error('这张凭证在当前账套里不存在')
       router.push({ name: 'vouchers' })
       return
     }
     if (stale(seq)) return
     // 双重确认：代次之外再核对 id，防的是「代次对上了但期间切换了」
     if (Number(route.params.id || 0) !== myId) return
-    // 切账套撞号：这张是**本账套**的同号凭证，不是刚才那本账的那张 —— 明示一次。
-    // 只提示，不改加载行为（下面照旧打开本账套的这张）。
-    if (crossBook.value) {
-      const cross = crossBook.value
-      crossBook.value = null
-      ElMessage.warning(
-        `已切换到账套「${bookName(store.bookId)}」：原凭证（账套「${bookName(cross.bookId)}」`
-        + `#${cross.voucherId}）不在此账套，已打开本账套的 #${myId}`)
-    }
     voucherPeriod.value = store.periods.find((p) => p.id === v.period_id) || null
     voucherPeriodId.value = v.period_id   // store.periods 还没灌完时也能算余额
     // **这枚乐观锁令牌**是从这一份读到的 —— 保存时原样送回去。

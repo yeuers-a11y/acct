@@ -247,6 +247,31 @@ def test_同比_与上一年同期比(db, book, make_voucher, principal):
     assert any("费用为 0" in n for n in out["notes"]), out["notes"]
 
 
+def test_同比_收入单侧为零时只屏蔽该侧(db, book, make_voucher, principal):
+    """有未记账收入时，不应把已记账费用侧的同比一起丢掉。"""
+    from app.accounting.periods import ensure_periods
+    from app.accounting.years import copy_chart
+
+    make_voucher("2026-06-10", dr=[("1002", "1000.00", "收款")],
+                 cr=[("5001", "1000.00", "收入")], posted=True)
+    make_voucher("2026-06-11", dr=[("560207", "80.00", "费用")],
+                 cr=[("1002", "80.00", "付款")], posted=True)
+    ensure_periods(db, book, 2027)
+    copy_chart(db, book.id, 2026, 2027)
+    db.commit()
+    make_voucher("2027-06-10", dr=[("560207", "100.00", "费用")],
+                 cr=[("1002", "100.00", "付款")], posted=True)
+    make_voucher("2027-06-11", dr=[("1002", "1000.00", "未记账收入")],
+                 cr=[("5001", "1000.00", "未记账收入")], posted=False)
+
+    out = call_tool("income_expense_trend", principal, book_id=book.id, year=2027)
+
+    assert out["coverage"]["excluded_unposted_vouchers"] == 1
+    assert out["yoy"]["income_change_pct"] is None
+    assert out["yoy"]["expense_change_pct"] == "25.00"
+    assert any("收入为 0" in n and "未记账" in n for n in out["notes"]), out["notes"]
+
+
 def test_类别过滤只统计指定类别(db, book, make_voucher, principal):
     """``categories`` 收英文类别码与中文名；被筛掉的类别不参与合计。
 
@@ -277,6 +302,29 @@ def test_类别过滤只统计指定类别(db, book, make_voucher, principal):
     only_cn = call_tool("income_expense_trend", principal, book_id=book.id,
                         year=2026, categories=["成本"])
     assert only_cn["series"][5]["expense"] == "0.00"
+    assert any("类别过滤" in n and "不是账套没有损益科目" in n
+               for n in only_cn["notes"]), only_cn["notes"]
+
+
+def test_导入型结转凭证在趋势与利润表中都按摘要排除(
+        db, book, make_voucher, principal):
+    make_voucher("2026-01-10", dr=[("1002", "10000.00", "收租")],
+                 cr=[("5001", "10000.00", "收租")], posted=True)
+    make_voucher(
+        "2026-01-31",
+        dr=[("5001", "10000.00", "期间损益结转")],
+        cr=[("1002", "10000.00", "转入")],
+        posted=True, source="IMPORT", summary="期初导入", remark="期初导入",
+    )
+
+    trend = call_tool("income_expense_trend", principal, book_id=book.id, year=2026)
+    assert trend["series"][0]["income"] == "10000.00"
+
+    report = call_tool("render_report", principal, book_id=book.id,
+                       template_code="INCOME_SHEET", period_code="2026-01")
+    income, _expense = income_statement_items(report)
+    assert income == Decimal("10000.00")
+    assert report["carry_forward_period_amount"] == "10000.00"
 
 
 def test_没有该账套授权时给出forbidden(db, book, outsider):
@@ -309,6 +357,19 @@ def test_内置报表都能渲染(db, book, make_voucher, principal):
         for row in out["rows"]:
             for cell in row["cells"]:
                 assert "col_no" in cell and "kind" in cell
+
+
+def test_报表覆盖度包含本年早期未记账凭证(db, book, make_voucher, principal):
+    """利润表本年累计依赖 1 月至本期，coverage 不能只看本期。"""
+    make_voucher("2026-01-15", dr=[("560207", "50.00", "未记账费用")],
+                 cr=[("1002", "50.00", "付款")], posted=False)
+
+    out = call_tool("render_report", principal, book_id=book.id,
+                    template_code="INCOME_SHEET", period_code="2026-03")
+
+    assert out["coverage"]["periods_total"] == 3
+    assert out["coverage"]["excluded_unposted_vouchers"] == 1
+    assert out["coverage"]["completeness"] == "PARTIAL"
 
 
 def test_报表默认不返回公式_可按需打开(db, book, principal):

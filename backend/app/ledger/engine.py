@@ -86,9 +86,10 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import Select, and_, func, literal, select, tuple_
+from sqlalchemy import Select, and_, func, literal, not_, select, tuple_
 from sqlalchemy.orm import Session
 
+from app.accounting.organize import carry_forward_clause
 from app.core.voucher_no import seq_expr
 from app.ledger.cache import cache_for
 from app.models import Book, Entry, Period, PeriodOpening, Subject, Voucher
@@ -503,7 +504,7 @@ class LedgerEngine:
         if not self.include_unposted:
             stmt = stmt.where(Voucher.status == "POSTED")
         if self.exclude_carry_forward:
-            stmt = stmt.where(Voucher.source != "CARRY_FORWARD")
+            stmt = stmt.where(not_(carry_forward_clause()))
         if self.exclude_voucher_id:
             stmt = stmt.where(Voucher.id != self.exclude_voucher_id)
 
@@ -557,7 +558,7 @@ class LedgerEngine:
         if not self.include_unposted:
             stmt = stmt.where(Voucher.status == "POSTED")
         if self.exclude_carry_forward:
-            stmt = stmt.where(Voucher.source != "CARRY_FORWARD")
+            stmt = stmt.where(not_(carry_forward_clause()))
         stmt = stmt.where(
             tuple_(seq_expr(Voucher.voucher_no), Voucher.id)
             >= tuple_(literal(seq), literal(voucher_id))

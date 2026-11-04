@@ -153,6 +153,24 @@ def test_未记账的结转凭证不计入损益(db, book, periods, subjects, ad
     assert data["carry_forward_period_amount"] is None
 
 
+def test_导入型结转凭证按摘要标记排除并计入结转金额(
+        db, book, periods, subjects, admin_user, make_voucher):
+    """生产里的结转凭证全是 IMPORT，标记只写在分录摘要上。"""
+    make_voucher("2026-01-10", dr=[("1002", 10000, "收租")],
+                 cr=[("5001", 10000, "收租")], posted=True)
+    make_voucher(
+        "2026-01-31",
+        dr=[("5001", 10000, "期间损益结转")],
+        cr=[("1002", 10000, "转入")],
+        posted=True, source="IMPORT", summary="期初导入", remark="期初导入",
+    )
+
+    data = evaluate(db, _tpl_id(db, "INCOME_SHEET"), book, periods[1], False)
+    income = cells(data)
+    assert num(income["一、营业收入"][1]) == Decimal("10000"), income["一、营业收入"]
+    assert num(data["carry_forward_period_amount"]) == Decimal("10000")
+
+
 # --------------------------------------- P1-12 在 HTTP 层的落点：不是 500
 
 

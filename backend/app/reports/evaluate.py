@@ -30,6 +30,7 @@ from typing import Optional
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from app.accounting.organize import carry_forward_clause
 from app.core.money import money_str_or_text
 from app.ledger.engine import ZERO, LedgerEngine
 from app.models import Book, Entry, Period, ReportCell, ReportCol, ReportRow, Subject, Voucher
@@ -383,7 +384,7 @@ class ReportContext:
             .where(
                 Entry.book_id == self.book.id,
                 Entry.period_ord == self.period.ord,
-                Voucher.source == "CARRY_FORWARD",
+                carry_forward_clause(),
             )
         )
         if not self.include_unposted:

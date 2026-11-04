@@ -7907,10 +7907,13 @@ MCP 密钥是永不过期的永久读凭据，只凭一枚（可能被偷走的�
 | `posting` | `POSTED_ONLY` / `POSTED_AND_UNPOSTED` / `UNPOSTED_ONLY` |
 | `posted_vouchers` / `unposted_vouchers` | **纳入统计**的凭证张数 |
 | `excluded_unposted_vouchers` | **因口径被排除**的未记账凭证张数（>0 时零值不可当业务事实） |
+| `excluded_posted_vouchers` | 只查未记账时，**因口径被排除**的已记账凭证张数 |
 | `periods_with_data` / `periods_total` | 有凭证的期间数 / 期间总数 |
 | `completeness` | `FULL` 完整 / `PARTIAL` 有东西没算进来 / `NONE` 一张凭证都没有 |
 
-**`completeness` 是「期间级」判据，不是「过滤后级」**：`NONE` = 区间内一张凭证都没有（不论记账状态）；`PARTIAL` = 有凭证、但有未记账被口径排除；`FULL` = 全部算进来了。`periods_with_data < periods_total` **不参与判定** —— 空月份不说明问题。
+**`completeness` 是「期间级」判据，不是「过滤后级」**：`NONE` = 区间内一张凭证都没有（不论记账状态）；`PARTIAL` = 有凭证但有任一侧被记账状态口径排除；`FULL` = 全部算进来了。`periods_with_data < periods_total` **不参与判定** —— 空月份不说明问题。
+
+`periods` 必须覆盖数字真正依赖的区间：`ledger_balance` 与资产负债表覆盖账套首期至本期；利润表覆盖本年 1 月至本期。只统计当前期会把早期未记账凭证藏掉，给出错误的 `FULL`。
 
 **为什么是期间级**：跟着科目 / 摘要 / 金额过滤走，意味着每一层过滤都要复制一遍判定逻辑，少复制一层就是静默漂移。覆盖度回答的是「这个区间**有没有东西**」，这个问题本来就不该随过滤条件变化。
 
@@ -7968,7 +7971,7 @@ MCP 密钥是永不过期的永久读凭据，只凭一枚（可能被偷走的�
 
 ##### 同比在基期无数据时不给数字
 
-`income_expense_trend` 的 `yoy`：上一年没有损益发生额时不给同比；**本年一张凭证都没记账**（`excluded_unposted_vouchers > 0`）时也不给 —— 这时的「同比 -100%」是记账状态造成的假象，不是业务事实。
+`income_expense_trend` 的 `yoy`：上一年没有损益发生额时不给同比；本年的收入或费用任一侧为 0，且 `excluded_unposted_vouchers > 0` 时，只屏蔽该侧同比，另一侧仍照常计算 —— 这时的「-100%」是记账状态造成的假象，不是业务事实。
 
 ##### 报表模板与科目表不匹配，给一条提示
 

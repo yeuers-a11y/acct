@@ -79,15 +79,11 @@ function loadFromSource({ getVoucher, neighbour } = {}) {
   const prevId = { value: null }
   const nextId = { value: null }
   const neighbourScope = { value: '' }
-  // 切账套撞号的提示状态（见 VoucherEdit.vue 的 crossBook 说明）。
-  // 这里恒为 null —— 这一组用例测的是「翻凭证」这条，不涉及切账套。
-  const crossBook = { value: null }
-
   const ctx = {
     route: { params: { id: '0' }, query: {} },
     form: {},
     voucherId, savedAt, insertCtx, subjectRefs, rowEls, markingRows, committedAmounts, voucherPeriod, voucherPeriodId,
-    lastSaved, prevId, nextId, neighbourScope, crossBook,
+    lastSaved, prevId, nextId, neighbourScope,
     // 乐观锁令牌与冲突标志（审计 §3.15 的 409 契约）
     voucherVersion, versionConflict,
     // store：凭证页从它这里取「换账套前的那一本」（切账套撞号提示，见审计 §3.33）。
@@ -116,7 +112,7 @@ function loadFromSource({ getVoucher, neighbour } = {}) {
     'ctx',
     `
     const { route, form, voucherId, savedAt, insertCtx, subjectRefs, rowEls, markingRows, committedAmounts,
-            voucherPeriod, voucherPeriodId, lastSaved, prevId, nextId, neighbourScope, crossBook,
+            voucherPeriod, voucherPeriodId, lastSaved, prevId, nextId, neighbourScope,
             voucherVersion, versionConflict, store, listFilter, entrySig,
             api, loadSubjects, ensureRows, seedCommitted, loadInsertPreview, loadNextDefaults,
             defaultDate, ElMessage, router, history, location } = ctx

@@ -1,21 +1,9 @@
 /**
- * §3.33：切账套时那句「已切换到账套…」必须**真的发得出来**。
+ * 切账套后，凭证页不能再弹「已切换到账套…」。
  *
- * 复核方实测确认过的现场：
- *   · 顶栏是 ``v-model="store.bookId"`` —— v-model **先**把新账套写进 store，
- *     ``@change`` 里再进 setBook 时 bookId 早就是新的了；
- *   · 于是 store 里那句「bookId 变了没有」永远答 false，
- *     「换账套前的那一本」永远记不上；
- *   · 凭证页的 takePrevBookId() 恒返回 0 → 那句提示**一次也没发出来过**。
- *
- * 这条用例走的是**真实路径**：
- *   真实 store（stores/session.js，经 vite 加载）
- *     → 模拟顶栏的 v-model 先写 bookId
- *     → 模拟 @change 调 setBook
- *     → 真实凭证页源码里抠出来的 load()（stores 里的 prevBookId 是真的）
- *     → 断言那句提示真的弹出来了，且**旧账套**指的是对的那一本。
- *
- * 抠取器先有已知答案的自测（抠错了后面全是假绿）。
+ * 这里走真实 store + 真实 load()：模拟顶栏的 v-model 先写 bookId、再到
+ * @change 调 setBook，确认切换记号仍能被取到并消费，但页面一句话都不说。
+ * 普通打开一张失效凭证时，仍要保留「当前账套里不存在」的提示。
  */
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -129,9 +117,9 @@ t('抠取器自测：watch 调用的抠法（含嵌套的模板串）', () => {
   assert.ok(!got.includes('const after'), '多抠了下一段')
 })
 
-t('抠取器自测：三个目标都抠得出来（抠空了要让断言失败，别让用例空转）', () => {
+t('抠取器自测：目标都抠得出来，且旧提示已不在 load() 里', () => {
   assert.ok(LOAD_SRC.includes('takePrevBookId'), 'load() 里没有取 prevBookId')
-  assert.ok(LOAD_SRC.includes('已切换到账套') || LOAD_SRC.includes('crossBook'), 'load() 里没有撞号提示')
+  assert.ok(!LOAD_SRC.includes('已切换到账套'), '切账套提示又回来了')
   assert.ok(grabWatchCall(MAIN_LAYOUT, 'watch(() => `${route.name}').includes('store.prevBookId = 0'),
     'MainLayout 的路由 watcher 里没有清 prevBookId')
 })
@@ -160,7 +148,6 @@ async function voucherPage(store, over = {}) {
     nextId: ref(null),
     markingRows: ref(new Set()),
     committedAmounts: ref(new Map()),
-    crossBook: ref(null),
     formBookId: ref(1),
     voucherVersion: ref(''),
     versionConflict: ref(false),
@@ -209,7 +196,6 @@ async function voucherPage(store, over = {}) {
     const nextId = d.nextId
     const markingRows = d.markingRows
     const committedAmounts = d.committedAmounts
-    const crossBook = d.crossBook
     const formBookId = d.formBookId
     const voucherVersion = d.voucherVersion
     const versionConflict = d.versionConflict
@@ -230,10 +216,6 @@ async function voucherPage(store, over = {}) {
     const api = d.api
     const router = d.router
     const ElMessage = d.ElMessage
-    const bookName = (id) => {
-      const b = (store.books || []).find((x) => x.id === id)
-      return b?.company_name || b?.name || ('账套 ' + id)
-    }
     ${LOAD_SRC}
     return { load }
   `)
@@ -284,7 +266,7 @@ async function switchBookInTopbar(store, to) {
   await store.setBook(to)    // ← @change 后调
 }
 
-console.log('== §3.33 切账套：那句提示必须真的发得出来 ==')
+console.log('== 切账套：安静打开同号凭证，失效 id 安静回列表 ==')
 
 t('**行为**：v-model 先写 bookId（顶栏的真实顺序）→ 旧账套照样被记住', async () => {
   const store = storeOnBookA()
@@ -294,22 +276,33 @@ t('**行为**：v-model 先写 bookId（顶栏的真实顺序）→ 旧账套照
     '「换账套前的那一本」没记上 —— 判据还在问「bookId 变了没有」，那个问题已经被回答过了')
 })
 
-t('**行为**：切账套后凭证页真的弹出「已切换到账套…」，且指的是**旧的那本账**', async () => {
+t('**行为**：切账套后凭证页不再弹提示，切换记号仍会被消费', async () => {
   const store = storeOnBookA()
   await switchBookInTopbar(store, 2)
   const page = await voucherPage(store)
   await page.load()
-  assert.equal(page.said.length, 1,
-    `提示没有发出来（一次也没发）：${JSON.stringify(page.said)}`)
-  const [kind, text] = page.said[0]
-  assert.equal(kind, 'warning', '这不是错误，是一句「已经换人了」的提示')
-  assert.match(text, /已切换到账套/, '提示的第一句就不对')
-  // **旧账套**要指名道姓：甲公司（不是当前那本乙公司）
-  assert.match(text, /甲公司/, `提示里没有指名旧账套：${text}`)
-  assert.match(text, /乙公司/, `提示里没有指名当前账套：${text}`)
-  assert.match(text, /#1581/, '提示里没有指名原凭证的号')
-  // 提示是一次性的：说完就清（否则下次进凭证页又说一遍）
-  assert.equal(store.prevBookId, 0, '这份记号没有清掉 —— 下次进凭证页会又说一遍')
+  assert.deepEqual(page.said, [], `切账套不该有提示：${JSON.stringify(page.said)}`)
+  assert.equal(store.prevBookId, 0, '这份一次性记号没有消费掉')
+})
+
+t('**行为**：切账套后旧 id 在新账套不存在 → 安静回列表', async () => {
+  const store = storeOnBookA()
+  await switchBookInTopbar(store, 2)
+  const page = await voucherPage(store, {
+    api: { getVoucher: async () => { throw new Error('404') } },
+  })
+  await page.load()
+  assert.deepEqual(page.said, [], `切账套不该报错：${JSON.stringify(page.said)}`)
+  assert.deepEqual(page.pushed, [{ name: 'vouchers' }], '读不到就该回列表')
+})
+
+t('**对称**：普通打开失效凭证仍说明当前账套里不存在', async () => {
+  const store = storeOnBookA()
+  const page = await voucherPage(store, {
+    api: { getVoucher: async () => { throw new Error('404') } },
+  })
+  await page.load()
+  assert.deepEqual(page.said, [['error', '这张凭证在当前账套里不存在']])
 })
 
 t('**对称**：没有切账套时一句话都不说', async () => {

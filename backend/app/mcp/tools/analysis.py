@@ -318,8 +318,16 @@ def income_expense_trend(
         # **放在最前面**：零值的解释比零值本身更重要。
         notes.insert(0, cov_note)
     if not subjects:
-        notes.append(
-            f"该账套 {year} 年的科目表里没有可参与损益汇总的末级科目，返回的数全为 0。")
+        unfiltered = _pl_subjects(tc.db, book_id, year, None)
+        if unfiltered:
+            labels = "、".join(str(c) for c in (categories or []))
+            notes.append(
+                f"categories={labels} 的类别过滤把 {year} 年的损益科目全部排除了"
+                f"（账套实际有 {len(unfiltered)} 个可参与汇总的末级损益科目）；"
+                "返回的数全为 0 是过滤造成的，不是账套没有损益科目。")
+        else:
+            notes.append(
+                f"该账套 {year} 年的科目表里没有可参与损益汇总的末级科目，返回的数全为 0。")
     if coverage["completeness"] == "NONE":
         notes.insert(
             1, f"{year} 年这个区间里一张已记账凭证都没有 —— 下面的 0 是「没有业务」，"
@@ -369,24 +377,32 @@ def income_expense_trend(
         prev_income, prev_expense, _, _ = _split_totals(prev_subjects, prev_moves)
         if prev_income == 0 and prev_expense == 0:
             notes.append(f"上一年（{prev_year}）没有损益发生额，无法计算同比。")
-        elif annual_income == 0 and annual_expense == 0 and \
-                coverage["excluded_unposted_vouchers"]:
-            # **-100% 在这里是假的。** 本年一张凭证都没记账（被口径排除了），
-            # 于是「本年收入 0」不是业务事实，而是记账状态。拿它去同比，
-            # 得到的是「收入归零」这个**极其危险的错误结论**。
-            # 这种情况直接不给同比，并把原因说清楚。
-            notes.append(
-                f"本年（{year}）没有已记账的损益发生额，且该年还有 "
-                f"{coverage['excluded_unposted_vouchers']} 张未记账凭证没算进来 —— "
-                f"此时的「同比 -100%」是记账状态造成的假象，不是业务事实，"
-                f"因此不返回同比数字。要看含未记账的口径请传 include_unposted=true。")
         else:
+            excluded = coverage["excluded_unposted_vouchers"]
+            suppressed = []
             income_pct = _change_pct(annual_income, prev_income)
             expense_pct = _change_pct(annual_expense, prev_expense)
-            yoy = {"income_change_pct": income_pct, "expense_change_pct": expense_pct}
-            if income_pct is None:
+            # 同比按侧保护：收入或费用任一侧为 0 且还有未记账凭证被排除时，
+            # 这一侧的 -100% 是记账状态造成的假象；另一侧仍可正常给同比。
+            if excluded and annual_income == 0:
+                income_pct = None
+                suppressed.append("收入")
+            if excluded and annual_expense == 0:
+                expense_pct = None
+                suppressed.append("费用")
+            if suppressed:
+                side = "、".join(suppressed)
+                notes.append(
+                    f"本年（{year}）{side}为 0，且该年还有 {excluded} 张未记账凭证"
+                    f"没算进来 —— 此时的{side}「同比 -100%」是记账状态造成的假象，"
+                    f"不是业务事实，因此不返回{side}同比数字。"
+                    "要看含未记账的口径请传 include_unposted=true。")
+            if income_pct is not None or expense_pct is not None:
+                yoy = {"income_change_pct": income_pct,
+                       "expense_change_pct": expense_pct}
+            if income_pct is None and "收入" not in suppressed:
                 notes.append(f"上一年（{prev_year}）收入为 0，无法计算收入同比。")
-            if expense_pct is None:
+            if expense_pct is None and "费用" not in suppressed:
                 notes.append(f"上一年（{prev_year}）费用为 0，无法计算费用同比。")
 
     tc.count(len(series))
@@ -565,7 +581,15 @@ def render_report(
     # 只有期末 / 年初余额列 ⇒ 账簿口径（含结转凭证，与总账逐分相同）。
     caliber = "report" if any(c.get("excludes_carry_forward") for c in cols) else "ledger"
 
-    coverage = voucher_coverage(tc.db, book_id, [period],
+    all_book_periods = all_periods(tc.db, book_id)
+    if caliber == "report":
+        coverage_periods = [p for p in all_book_periods
+                            if p.year == period.year and p.ord <= period.ord]
+        scope = "本年 1 月至本期"
+    else:
+        coverage_periods = [p for p in all_book_periods if p.ord <= period.ord]
+        scope = "账套首期至本期"
+    coverage = voucher_coverage(tc.db, book_id, coverage_periods,
                                 include_unposted=include_unposted)
     cov_note = coverage_note(coverage)
 
@@ -580,6 +604,10 @@ def render_report(
         # **放在最前面**：口径解释比数字本身更重要 ——
         # 「数字和科目余额表对不上」的根因往往就在这里。
         notes.insert(0, cov_note)
+    if coverage_periods:
+        notes.append(
+            f"coverage 覆盖 {coverage_periods[0].code} ~ {coverage_periods[-1].code}"
+            f"（{scope}）：这是本表数字实际依赖的取数区间，不只是当前期。")
     if caliber == "report":
         notes.append(
             "「本期金额」「本年累计」等损益列已排除结转凭证；"

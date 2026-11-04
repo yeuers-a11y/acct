@@ -174,7 +174,6 @@ function page(store, over = {}) {
     nextId: ref(null),
     markingRows: ref(new Set()),
     committedAmounts: ref(new Map()),
-    crossBook: ref(null),
     formBookId: ref(0),
     voucherVersion: ref(''),
     versionConflict: ref(false),
@@ -250,7 +249,6 @@ function page(store, over = {}) {
     const nextId = d.nextId
     const markingRows = d.markingRows
     const committedAmounts = d.committedAmounts
-    const crossBook = d.crossBook
     const formBookId = d.formBookId
     const voucherVersion = d.voucherVersion
     const versionConflict = d.versionConflict

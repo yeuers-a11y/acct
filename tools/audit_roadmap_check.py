@@ -482,11 +482,13 @@ check(46, "useCellSelection.js 清 current + tsvOf() 校验 isConnected（§3.32
       ev_all(("frontend/src/composables/useCellSelection.js", r"isConnected"),
              ("frontend/src/composables/useCellSelection.js", r"current\s*=\s*null")))
 
-check(47, "「换账套/换期间」的提示上移到 MainLayout（§3.33）—— 记号存在 store，重挂后取"
-      "—— 三处都要在",
+check(47, "切账套后的凭证页不再误报上一本账（§3.33）—— 记号存在 store，失效 id 安静回列表"
+      "普通失效深链仍提示 —— 四处都要在",
       ev_all(("frontend/src/stores/session.js", r"takePrevBookId\("),
              ("frontend/src/layouts/MainLayout.vue", r"store\.prevBookId = 0"),
-             ("frontend/src/views/voucher/VoucherEdit.vue", r"store\.takePrevBookId\(\)")))
+             ("frontend/src/views/voucher/VoucherEdit.vue", r"store\.takePrevBookId\?\.\(\)"),
+             ("frontend/src/views/voucher/VoucherEdit.vue",
+              r"if \(!switchedBook\) ElMessage\.error")))
 
 # ============================================================ 第 6 步
 print("\n--- 第 6 步：插件隔离模型改造 ---")

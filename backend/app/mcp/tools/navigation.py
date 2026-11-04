@@ -26,7 +26,7 @@ from typing import Annotated, Any, Optional
 
 from mcp.server.mcpserver import Context
 from pydantic import Field
-from sqlalchemy import or_, select
+from sqlalchemy import func, or_, select
 
 from app.accounting.initialization import init_states
 from app.accounting.periods import current_accounting_year
@@ -57,7 +57,7 @@ from app.mcp.tools.base import (
     mcp_tool,
     require_book,
 )
-from app.models import ReportTemplate
+from app.models import ReportTemplate, Voucher
 
 #: 方向的中文别名。agent 有时给「借方」「贷方」，收下它们比回一句
 #: 「参数不合法」有用 —— 它要的只是把那一边筛出来。
@@ -109,23 +109,23 @@ def _normalize_direction(value: Optional[str]) -> Optional[str]:
 def _voucher_counts(db, book_id: int, periods: list) -> tuple[dict, dict]:
     """每个期间的凭证数与已记账数（按期间 id 索引）。
 
-    **用既有的凭证查询函数算，不自己拼 SQL。** 凭证数要跟凭证列表里看到的
-    数字一致，而那份列表走的就是 ``accounting.vouchers.query_vouchers`` ——
-    这里复用同一个函数，两处口径才不会漂。
-
-    ``page_size=0`` 是故意的：只要计数、不要明细。明细那两次往返在这里
-    纯属浪费（一个账套十几期，每期都要数一遍）。
+    一条按 ``period_id + status`` 分组的聚合，避免逐期各查两次。
+    统计口径与凭证列表一致：不按来源或结转标记排除。
     """
     totals: dict[int, int] = {}
     posted: dict[int, int] = {}
-    for period in periods:
-        _rows, total = query_vouchers(
-            db, book_id, from_period=period, to_period=period, page=1, page_size=0)
-        totals[period.id] = total
-        _rows, posted_count = query_vouchers(
-            db, book_id, from_period=period, to_period=period,
-            status="POSTED", page=1, page_size=0)
-        posted[period.id] = posted_count
+    period_ids = [p.id for p in periods]
+    if not period_ids:
+        return totals, posted
+    rows = db.execute(
+        select(Voucher.period_id, Voucher.status, func.count(Voucher.id))
+        .where(Voucher.book_id == book_id, Voucher.period_id.in_(period_ids))
+        .group_by(Voucher.period_id, Voucher.status)
+    ).all()
+    for period_id, status, count in rows:
+        totals[period_id] = totals.get(period_id, 0) + int(count)
+        if status == "POSTED":
+            posted[period_id] = int(count)
     return totals, posted
 
 

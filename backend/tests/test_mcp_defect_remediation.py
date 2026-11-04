@@ -430,6 +430,49 @@ def test_科目余额表_区间覆盖度包含中间期间的未记账凭证(db,
     assert out["coverage"]["completeness"] == "PARTIAL"
 
 
+def test_科目余额表单期覆盖度包含此前期间的未记账凭证(db, book, make_voucher,
+                                             principal):
+    """单期期末余额依赖自账套首期以来的发生额，coverage 不能只看本期。"""
+    make_voucher("2026-01-15", dr=[("560207", "50.00", "未记账租金")],
+                 cr=[("1002", "50.00", "付款")], posted=False)
+
+    out = call_tool("ledger_balance", principal, book_id=book.id,
+                    period_code="2026-03")
+
+    assert out["coverage"]["periods_total"] == 3
+    assert out["coverage"]["excluded_unposted_vouchers"] == 1
+    assert out["coverage"]["completeness"] == "PARTIAL"
+
+
+def test_科目余额表_跨年科目id不匹配时给结构化错误(db, book, principal):
+    """传入不属于查询年度的科目 id 时，必须报错而不是静默换年度。"""
+    from sqlalchemy import select
+
+    from app.accounting.periods import ensure_periods
+    from app.accounting.years import copy_chart
+    from app.models import Subject
+
+    ensure_periods(db, book, 2027)
+    copy_chart(db, book.id, 2026, 2027)
+    db.commit()
+    subject_2026 = db.scalar(select(Subject).where(
+        Subject.book_id == book.id, Subject.year == 2026, Subject.code == "1002"))
+    subject_2027 = db.scalar(select(Subject).where(
+        Subject.book_id == book.id, Subject.year == 2027, Subject.code == "1002"))
+
+    failure = call_tool_expect_error(
+        "ledger_balance", principal, book_id=book.id,
+        period_code="2027-03", subject_ids=[subject_2026.id])
+    assert failure.code == "bad_request"
+    assert "属于 2026 年度科目表" in failure.message
+    assert "2027" in failure.message
+
+    ok = call_tool("ledger_balance", principal, book_id=book.id,
+                   from_period_code="2026-12", period_code="2027-03",
+                   subject_ids=[subject_2026.id, subject_2027.id])
+    assert any(row["code"] == "1002" for row in ok["rows"])
+
+
 def test_科目余额表_合计口径与逐行计入标志(db, book, make_voucher, principal):
     """**P1-4/3.6**：合计恒按末级科目算，行上要标明自己计不计入。"""
     make_voucher("2026-01-15", dr=[("1002", "100000.00", "收租")],
@@ -493,6 +536,21 @@ def test_最近付款_与本期付没付口径一致(db, book, make_voucher, pri
     assert latest["amount"] == period["paid_amount"]
 
 
+def test_未记账凭证数量按凭证去重(db, book, make_voucher, principal):
+    """同一张未记账凭证有两条命中分录时，文案不能说成两张凭证。"""
+    make_voucher("2026-03-15",
+                 dr=[("560207", "100.00", "房租"), ("560207", "50.00", "房租")],
+                 cr=[("1002", "150.00", "付款")], posted=False)
+
+    latest = call_tool("latest_payment", principal, book_id=book.id,
+                       subject_keyword="房屋租赁费", year=2026)
+    period = call_tool("check_period_payments", principal, book_id=book.id,
+                       period_code="2026-03", subject_keyword="房屋租赁费")
+
+    assert "1 张未记账凭证" in latest["note"], latest["note"]
+    assert "1 张未记账凭证" in period["note"], period["note"]
+
+
 # ===================================================================== P1-2
 
 def test_凭证检索_能按摘要聚合(db, book, make_voucher, principal):
@@ -513,6 +571,25 @@ def test_凭证检索_能按摘要聚合(db, book, make_voucher, principal):
     assert groups["电费"]["debit"] == "3000.00"
     assert groups["水费"]["debit"] == "500.00"
     assert out["group_totals"]["debit"] == "3500.00"
+
+
+def test_凭证检索_按科目过滤后聚合全部分录要明说范围(db, book, make_voucher,
+                                               principal):
+    """subject_ids 只选凭证，group_totals 仍包含命中凭证的对方分录。"""
+    from sqlalchemy import select
+
+    from app.models import Subject
+
+    make_voucher("2026-03-15", dr=[("560207", "100.00", "房租")],
+                 cr=[("1002", "100.00", "付款")], posted=True)
+    subject = db.scalar(select(Subject).where(
+        Subject.book_id == book.id, Subject.year == 2026, Subject.code == "560207"))
+
+    out = call_tool("search_vouchers", principal, book_id=book.id, year=2026,
+                    subject_ids=[subject.id], group_by="subject")
+
+    assert any("聚合范围是命中凭证的**全部分录**" in n for n in out["notes"])
+    assert out["group_totals"]["entries"] == 2
 
 
 def test_凭证检索_能按对方科目聚合(db, book, make_voucher, principal):
@@ -685,6 +762,22 @@ def test_凭证检索_未记账口径的覆盖度标签不能写成已记账(db,
     assert out["coverage"]["excluded_unposted_vouchers"] == 0
 
 
+def test_凭证检索_只查未记账时标出被排除的已记账凭证(db, book, make_voucher,
+                                              principal):
+    make_voucher("2026-03-14", dr=[("560207", "100.00", "已记账费用")],
+                 cr=[("1002", "100.00", "付款")], posted=True)
+    make_voucher("2026-03-15", dr=[("560207", "100.00", "未记账费用")],
+                 cr=[("1002", "100.00", "付款")], posted=False)
+
+    out = call_tool("search_vouchers", principal, book_id=book.id, year=2026,
+                    status="UNPOSTED")
+
+    assert out["coverage"]["excluded_posted_vouchers"] == 1
+    assert out["coverage"]["completeness"] == "PARTIAL"
+    assert any("已记账凭证" in n and "没有被这次口径纳入" in n
+               for n in out["notes"]), out["notes"]
+
+
 def test_凭证检索_给出命中分录条数(db, book, make_voucher, principal):
     """**P2-5**：凭证是按分录筛的，命中分录条数要单独给出。"""
     make_voucher("2026-03-15",
@@ -711,6 +804,39 @@ def test_凭证检索_命中分录按全部过滤条件统计(db, book, make_vou
                     keyword="房租", page=1, page_size=1)
     assert out["total"] == 2
     assert len(out["items"]) == 1
+    assert out["matched_entries"] == 2
+
+
+def test_凭证检索_科目与金额按凭证级独立条件统计命中分录(
+        db, book, make_voucher, principal):
+    """科目命中与金额命中可以是不同分录，不能因此报 matched_entries=0。"""
+    from sqlalchemy import select
+
+    from app.models import Subject
+
+    make_voucher("2026-03-15",
+                 dr=[("560207", "100.00", "房租"), ("560206", "900.00", "电费")],
+                 cr=[("1002", "1000.00", "付款")], posted=True)
+    subject = db.scalar(select(Subject).where(
+        Subject.book_id == book.id, Subject.year == 2026, Subject.code == "560207"))
+
+    out = call_tool("search_vouchers", principal, book_id=book.id, year=2026,
+                    subject_ids=[subject.id], min_amount="1000")
+
+    assert out["total"] == 1
+    assert out["matched_entries"] == 2
+
+
+def test_凭证检索_凭证号命中时分录全计(db, book, make_voucher, principal):
+    voucher = make_voucher("2026-03-15",
+                           dr=[("560207", "100.00", "房租")],
+                           cr=[("1002", "100.00", "付款")], posted=True,
+                           voucher_no="记001")
+
+    out = call_tool("search_vouchers", principal, book_id=book.id, year=2026,
+                    keyword=voucher.voucher_no)
+
+    assert out["total"] == 1
     assert out["matched_entries"] == 2
 
 

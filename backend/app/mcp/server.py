@@ -87,12 +87,13 @@ INSTRUCTIONS = """\
 | `posting` | 本次取数的记账口径（`POSTED_ONLY` / `POSTED_AND_UNPOSTED`） |
 | `posted_vouchers` / `unposted_vouchers` | 区间内已记账 / 未记账的凭证张数 |
 | `excluded_unposted_vouchers` | **因口径被排除**的未记账凭证张数 |
-| `completeness` | `FULL`（全算进来了）/ `PARTIAL`（有凭证但有未记账被排除）/ `NONE`（区间内**一张凭证都没有**） |
+| `excluded_posted_vouchers` | 只查未记账时，**因口径被排除**的已记账凭证张数 |
+| `completeness` | `FULL`（全算进来了）/ `PARTIAL`（有凭证但任一侧被记账状态口径排除）/ `NONE`（区间内**一张凭证都没有**） |
 
 **`completeness` 为 `NONE` 时的 0 是「这个区间没有业务」，不是「算错了」**；
 为 `PARTIAL` 时，那个 0 里缺的是**还没记账**的部分 —— 要看全量就传
-`include_unposted=true`。同比（`yoy`）在「本年没有已记账的损益、但有未记账
-被排除」时**返回 `null`**，而不是一个由记账状态造出来的 `-100%`。
+`include_unposted=true`。同比（`yoy`）在收入或费用某一侧为 0、且有未记账
+被排除时**只屏蔽该侧**，而不是给它一个由记账状态造出来的 `-100%`；另一侧仍按实际数计算。
 
 ## 回答用户时：口径要用大白话讲
 

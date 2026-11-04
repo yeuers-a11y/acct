@@ -25,6 +25,8 @@
 * ``excluded_unposted_vouchers`` —— **因口径被排除**的未记账张数。
   **这一个字段才是「静默零值」的解药**：它是 0 时，零值就是真的零值；
   它不是 0 时，看到零值的人立刻知道「账还没记账」。
+* ``excluded_posted_vouchers`` —— 因只看未记账而被排除的已记账张数。
+  否则 ``status=UNPOSTED`` 会把「区间里只有已记账凭证」伪装成「区间没有业务」。
 * ``periods_with_data`` / ``periods_total`` —— 期间覆盖度。
 * ``completeness`` —— ``FULL`` / ``PARTIAL`` / ``NONE``。
 
@@ -85,6 +87,7 @@ def voucher_coverage(db: Session, book_id: int,
             "posted_vouchers": 0,
             "unposted_vouchers": 0,
             "excluded_unposted_vouchers": 0,
+            "excluded_posted_vouchers": 0,
             "periods_with_data": 0,
             "periods_total": 0,
             "completeness": COMPLETENESS_NONE,
@@ -113,7 +116,8 @@ def voucher_coverage(db: Session, book_id: int,
 
     in_scope_posted = posted if include_posted else 0
     in_scope_unposted = unposted if include_unposted else 0
-    excluded = 0 if include_unposted else unposted
+    excluded_unposted = 0 if include_unposted else unposted
+    excluded_posted = 0 if include_posted else posted
 
     # **判定的顺序有讲究。**
     #
@@ -123,7 +127,7 @@ def voucher_coverage(db: Session, book_id: int,
     # 恰恰是最容易被误读成「没有业务」的那种情况。
     if posted + unposted == 0:
         completeness = COMPLETENESS_NONE
-    elif excluded > 0:
+    elif excluded_unposted > 0 or excluded_posted > 0:
         completeness = COMPLETENESS_PARTIAL
     else:
         completeness = COMPLETENESS_FULL
@@ -132,7 +136,8 @@ def voucher_coverage(db: Session, book_id: int,
         "posting": _posting_label(include_posted, include_unposted),
         "posted_vouchers": in_scope_posted,
         "unposted_vouchers": in_scope_unposted,
-        "excluded_unposted_vouchers": excluded,
+        "excluded_unposted_vouchers": excluded_unposted,
+        "excluded_posted_vouchers": excluded_posted,
         "periods_with_data": periods_with_data,
         "periods_total": len(periods),
         "completeness": completeness,
@@ -159,6 +164,10 @@ def coverage_note(coverage: dict) -> Optional[str]:
         return (f"本次取数只含已记账凭证，这个区间里还有 {excluded} 张未记账凭证"
                 f"没有算进来 —— 看到的「0」很可能是「还没记账」而不是「没有这笔业务」。"
                 f"需要看全量请传 include_unposted=true。")
+    excluded_posted = coverage.get("excluded_posted_vouchers") or 0
+    if excluded_posted:
+        return (f"本次取数只含未记账凭证，这个区间里还有 {excluded_posted} 张已记账凭证"
+                f"没有被这次口径纳入 —— 不能据此判断区间里没有业务。")
     if coverage.get("completeness") == COMPLETENESS_NONE:
         return ("本次统计的区间里一张凭证都没有（连未记账的也没有）—— 这里的 0 是"
                 "「没有业务」，不是「算错了」。")
