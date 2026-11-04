@@ -12,6 +12,47 @@
 
 ---
 
+## 2026-11-04 · `4f0b9260c619` → 生产机 43.138.178.174（资料页拆分外部拓展，精简 MCP 配置提示）
+
+**版本**：`4f0b9260c619`（分支 `master`，提交 `4f0b9260c6195eb079bac75448140f476123ec2f`）
+**产物**：本地构建，`dist-artifacts/release-4f0b9260c619/`；三份归档在本地与生产机均通过 SHA256 校验，manifest 的 SHA / ref / commit 一致
+**发布结果**：✅ 成功，退出码 0（`/root/deploy-4f0b9260c619.exit`），日志 `/root/deploy-4f0b9260c619.log`
+**schema**：未变，仍是 `0050_book_archive (head)`；迁移前数据库备份在 `.releases/20261104-161438/` 下
+
+### 改了什么
+
+- 个人资料页收窄为两张紧凑设置卡；MCP 密钥管理拆到独立「外部拓展」页，账号菜单顺序为「个人资料 / 外部拓展 / 退出登录」。
+- 外部拓展列表只保留「用途 / 最后使用 / 操作」，移除「状态」「可读账套」「全部删除」；外部拓展标签刷新后仍保留。
+- 生成密钥后的配置提示词改为精简版，名称使用「财务数据」，不再附带额外连接验证或安全说明；MCP 地址按当前部署生成。
+- 生产 `apiBase` 显式为 `https://acct.xins.live/api`，对应 MCP 地址为 `https://acct.xins.live/api/mcp`。
+
+### 闸门
+
+| 闸门 | 结果 |
+|---|---|
+| 后端全量 pytest（本地，`PLUGIN_ENABLED=false`） | ✅ 全量通过，退出码 0 |
+| 前端测试 | ✅ 316 passed / 0 failed |
+| 前端 `pnpm run check` | ✅ 230 个文件通过 |
+| 前端 build | ✅ 通过 |
+| 文档三闸 | ✅ 目录、编号、引用全部通过 |
+| 发布脚本沙箱演练 `bash deploy/tests/test_deploy.sh` | ✅ 242 / 242 |
+| 产物洁净性与 SHA256 | ✅ 后端 397 / 前端 328 / 发布脚本 34 个成员；本地和生产机校验均通过 |
+| GitHub Actions | ⚠️ 未作为发布闸门；本次按本地构建发布流程执行 |
+
+### 生产验证
+
+- 发布目录 `/www/wwwroot/acct.xins.live/.releases/20261104-161438`；前端切换到
+  `releases/dist-4f0b9260c619-20261104-161438`，`runtime-config.js` 版本为 `4f0b9260c619`。
+- `https://acct.xins.live/api/health` 返回 200；未认证 `/api/mcp` 返回 401，符合预期。
+- 生产运行时配置为 `apiBase=https://acct.xins.live/api`、`assetBase=/`；`cwq-api` active。
+- 生产前端构建中已确认配置提示词开头为「请帮我把这个加入到你当前的 MCP 配置：」，且不再包含已删除的尾注。
+
+### 已知问题 / 限制
+
+- 未创建生产 MCP 密钥，也未用生产密钥发起带鉴权的业务查询；仅验证服务端点、运行时配置和生产构建内容。
+
+---
+
 ## 2026-11-04 · `98b4e8cd83d5` → 生产机 43.138.178.174（移除过期项目 Skill，将口径说明内置到 MCP）
 
 **版本**：`98b4e8cd83d5`（分支 `master`，提交 `98b4e8cd83d578620bdc3e7b08f9449f24af980f`）
