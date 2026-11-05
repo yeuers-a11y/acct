@@ -1,0 +1,800 @@
+/* 周期记账插件的样式。
+ *
+ * 宿主是 Element Plus，插件拿不到 el-* 组件（插件前端必须自包含，不能引外部
+ * 依赖），所以这里用**宿主同款的视觉语言**手写：同一套 CSS 变量、一样的控件
+ * 高度（32px）、一样的圆角与描边、一样的表格表头。看起来像宿主的一部分，
+ * 而不是嵌在页面里的外来物。
+ */
+
+.pd-root {
+  padding: 16px 20px 40px;
+  color: var(--el-text-color-primary, #303133);
+  font-size: 14px;
+  line-height: 1.5;
+}
+
+.pd-root h1 {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 600;
+  color: var(--el-text-color-primary, #303133);
+}
+
+.pd-root h3 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.pd-hint {
+  margin: 4px 0 0;
+  color: var(--el-text-color-secondary, #909399);
+  font-size: 12px;
+  line-height: 1.7;
+}
+
+/* ------------------------------------------------------------------ 页头 */
+
+.pd-books {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin: 12px 0 4px;
+}
+
+.pd-books-label {
+  font-size: 13px;
+  color: var(--el-text-color-regular, #606266);
+}
+
+.pd-warn-inline {
+  font-size: 12px;
+  color: var(--el-color-warning, #e6a23c);
+}
+
+/* ------------------------------------------------------------------ 标签页 */
+
+.pd-tabs {
+  display: flex;
+  gap: 4px;
+  margin: 4px 0 16px;
+  border-bottom: 1px solid var(--el-border-color, #dcdfe6);
+}
+
+.pd-tab {
+  padding: 10px 18px;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  cursor: pointer;
+  font-size: 14px;
+  color: var(--el-text-color-regular, #606266);
+  transition: color .15s, border-color .15s;
+}
+
+.pd-tab:hover {
+  color: var(--el-color-primary, #409eff);
+}
+
+.pd-tab.on {
+  border-bottom-color: var(--el-color-primary, #409eff);
+  color: var(--el-color-primary, #409eff);
+  font-weight: 600;
+}
+
+/* ------------------------------------------------------------------ 控件 */
+
+.pd-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 32px;
+  padding: 0 16px;
+  margin: 0 8px 0 0;
+  border: 1px solid var(--el-border-color, #dcdfe6);
+  border-radius: 4px;
+  background: var(--el-fill-color-blank, #fff);
+  cursor: pointer;
+  font-size: 14px;
+  color: var(--el-text-color-primary, #303133);
+  transition: color .15s, border-color .15s, background .15s;
+}
+
+.pd-btn:hover:not(:disabled) {
+  border-color: var(--el-color-primary, #409eff);
+  color: var(--el-color-primary, #409eff);
+}
+
+.pd-btn:disabled {
+  cursor: not-allowed;
+  opacity: .55;
+}
+
+.pd-mini {
+  height: 26px;
+  padding: 0 10px;
+  margin: 0;
+  font-size: 12px;
+}
+
+.pd-danger {
+  border-color: var(--el-border-color, #dcdfe6);
+  color: var(--el-color-danger, #f56c6c);
+}
+
+.pd-danger:hover:not(:disabled) {
+  border-color: var(--el-color-danger, #f56c6c);
+  color: var(--el-color-danger, #f56c6c);
+}
+
+.pd-root input[type='text'],
+.pd-root input[type='number'],
+.pd-root input[type='month'],
+.pd-root select {
+  height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--el-border-color, #dcdfe6);
+  border-radius: 4px;
+  background: var(--el-fill-color-blank, #fff);
+  font-size: 14px;
+  font-family: inherit;
+  color: var(--el-text-color-primary, #303133);
+  transition: border-color .15s;
+}
+
+.pd-root input:focus,
+.pd-root select:focus {
+  outline: none;
+  border-color: var(--el-color-primary, #409eff);
+}
+
+.pd-root input:disabled,
+.pd-root select:disabled {
+  background: var(--el-fill-color-light, #f5f7fa);
+  color: var(--el-text-color-placeholder, #a8abb2);
+}
+
+.pd-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--el-text-color-regular, #606266);
+}
+
+.pd-month {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  margin: 8px 0 12px;
+}
+
+.pd-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--el-text-color-regular, #606266);
+  cursor: pointer;
+}
+
+/* ------------------------------------------------------------------ 卡片 */
+
+.pd-pane {
+  min-width: 0;
+}
+
+/* 选择要记账的月份与规则那块用的 fieldset：跟卡片一个视觉。 */
+.pd-box {
+  margin: 0 0 16px;
+  padding: 16px 18px;
+  border: 1px solid var(--el-border-color-lighter, #ebeef5);
+  border-radius: 6px;
+  background: var(--el-fill-color-blank, #fff);
+}
+
+.pd-box legend {
+  padding: 0 6px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--el-text-color-regular, #606266);
+}
+
+.pd-card {
+  margin: 0 0 16px;
+  border: 1px solid var(--el-border-color-lighter, #ebeef5);
+  border-radius: 6px;
+  background: var(--el-fill-color-blank, #fff);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, .04);
+}
+
+.pd-card-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 14px 18px;
+  border-bottom: 1px solid var(--el-border-color-lighter, #ebeef5);
+}
+
+.pd-card-head h2 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.pd-card-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 14px 18px;
+  border-top: 1px solid var(--el-border-color-lighter, #ebeef5);
+  background: var(--el-fill-color-lighter, #fafafa);
+  border-radius: 0 0 6px 6px;
+}
+
+.pd-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.pd-section {
+  padding: 16px 18px;
+}
+
+.pd-section + .pd-section {
+  border-top: 1px dashed var(--el-border-color-lighter, #ebeef5);
+}
+
+.pd-section-title {
+  margin: 0 0 12px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--el-text-color-regular, #606266);
+}
+
+/* ------------------------------------------------------------------ 表单 */
+
+.pd-form-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 14px 18px;
+}
+
+.pd-form-item {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.pd-form-label {
+  font-size: 13px;
+  color: var(--el-text-color-regular, #606266);
+}
+
+.pd-form-control {
+  display: flex;
+  min-width: 0;
+}
+
+.pd-form-control > * {
+  width: 100%;
+}
+
+.pd-form-hint {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--el-text-color-secondary, #909399);
+}
+
+/* ------------------------------------------------------------------ 分录表 */
+
+/* 分录表。**不要**加 overflow:hidden：它会把浮在里面的下拉（科目选择器
+   之外的浮层）裁掉。表头圆角用 border-radius 就够。 */
+.pd-entry-table {
+  border: 1px solid var(--el-border-color-lighter, #ebeef5);
+  border-radius: 4px;
+}
+
+.pd-entry-head {
+  border-radius: 3px 3px 0 0;
+}
+
+.pd-entry-head,
+.pd-entry {
+  display: grid;
+  grid-template-columns: 96px 240px minmax(200px, 1fr) 130px 64px;
+  gap: 10px;
+  align-items: start;
+}
+
+.pd-entry-head {
+  padding: 9px 12px;
+  background: var(--el-fill-color-light, #f5f7fa);
+  border-bottom: 1px solid var(--el-border-color-lighter, #ebeef5);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--el-text-color-regular, #606266);
+}
+
+/* 金额列表头跟着金额列右对齐（数字列的表头不右对齐会看着歪）。 */
+.pd-entry-head .pd-num {
+  text-align: right;
+}
+
+.pd-entry {
+  padding: 10px 12px;
+  align-items: start;
+}
+
+.pd-entry + .pd-entry {
+  border-top: 1px solid var(--el-border-color-lighter, #ebeef5);
+}
+
+.pd-entry:hover {
+  background: var(--el-fill-color-lighter, #fafafa);
+}
+
+.pd-cell {
+  min-width: 0;
+}
+
+.pd-cell-subject,
+.pd-cell-summary {
+  min-width: 0;
+}
+
+.pd-amount {
+  width: 100%;
+}
+
+.pd-cell-dir select,
+.pd-cell-amount input {
+  width: 100%;
+}
+
+.pd-cell-amount input {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.pd-cell-action {
+  text-align: right;
+}
+
+.pd-entry-tools {
+  display: flex;
+  gap: 8px;
+  margin: 10px 0 4px;
+}
+
+/* 摘要这一列：输入框 + 「变量」按钮一行，下面跟着实时解析结果。 */
+.pd-summary {
+  position: relative;
+  display: inline-flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  width: 100%;
+}
+
+.pd-summary-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+}
+
+.pd-summary-input {
+  flex: 1;
+  min-width: 0;
+}
+
+.pd-var-preview {
+  font-size: 11px;
+  color: var(--el-color-success, #67c23a);
+  word-break: break-all;
+}
+
+.pd-var-warn {
+  font-size: 11px;
+  color: var(--el-color-warning, #e6a23c);
+}
+
+.pd-warn-list {
+  margin: 6px 0;
+  padding-left: 18px;
+  line-height: 1.7;
+}
+
+/* ------------------------------------------------------------------ 表格 */
+
+.pd-table-wrap {
+  overflow-x: auto;
+  border: 1px solid var(--el-border-color-lighter, #ebeef5);
+  border-radius: 6px;
+  background: var(--el-fill-color-blank, #fff);
+}
+
+.pd-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+
+.pd-table th,
+.pd-table td {
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--el-border-color-lighter, #ebeef5);
+  text-align: left;
+  vertical-align: top;
+}
+
+.pd-table th {
+  background: var(--el-fill-color-light, #f5f7fa);
+  font-weight: 600;
+  color: var(--el-text-color-regular, #606266);
+  white-space: nowrap;
+}
+
+.pd-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.pd-table tbody tr:hover td {
+  background: var(--el-fill-color-lighter, #fafafa);
+}
+
+/* 数字右对齐。注意要写成 `.pd-table td.pd-num`：单写 `.pd-num` 会被上面
+   `.pd-table td`（类 + 元素）压过去，右对齐不生效。 */
+.pd-table td.pd-num,
+.pd-var-table td.pd-num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.pd-strong {
+  font-weight: 600;
+  color: var(--el-text-color-primary, #303133);
+}
+
+.pd-entry-line {
+  margin-bottom: 2px;
+  white-space: nowrap;
+}
+
+.pd-dir {
+  display: inline-block;
+  min-width: 18px;
+  color: var(--el-text-color-secondary, #909399);
+}
+
+.pd-summary-text {
+  color: var(--el-text-color-secondary, #909399);
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  display: inline-block;
+  vertical-align: bottom;
+}
+
+.pd-off {
+  color: var(--el-text-color-secondary, #909399);
+  background: var(--el-fill-color-lighter, #fafafa);
+}
+
+.pd-sub {
+  font-size: 12px;
+  color: var(--el-text-color-secondary, #909399);
+}
+
+/* ------------------------------------------------------------------ 标签 */
+
+.pd-tag {
+  display: inline-block;
+  padding: 0 8px;
+  height: 22px;
+  line-height: 20px;
+  border-radius: 3px;
+  font-size: 12px;
+}
+
+.pd-tag-success {
+  border: 1px solid var(--el-color-success-light-5, #e1f3d8);
+  background: var(--el-color-success-light-9, #f0f9eb);
+  color: var(--el-color-success, #67c23a);
+}
+
+.pd-tag-info {
+  border: 1px solid var(--el-color-info-light-5, #d9ecff);
+  background: var(--el-color-info-light-9, #f4f4f5);
+  color: var(--el-text-color-secondary, #909399);
+}
+
+/* ------------------------------------------------------------------ 空状态 */
+
+.pd-empty {
+  margin-bottom: 16px;
+  padding: 28px 20px;
+  border: 1px dashed var(--el-border-color, #dcdfe6);
+  border-radius: 6px;
+  background: var(--el-fill-color-lighter, #fafafa);
+  text-align: center;
+}
+
+.pd-empty-title {
+  margin: 0 0 4px;
+  font-size: 14px;
+  color: var(--el-text-color-regular, #606266);
+}
+
+/* ------------------------------------------------------------------ 消息 */
+
+.pd-msg {
+  margin: 0 0 12px;
+  padding: 9px 14px;
+  border: 1px solid var(--el-color-primary-light-5, #d9ecff);
+  border-radius: 4px;
+  background: var(--el-color-primary-light-9, #ecf5ff);
+  color: var(--el-color-primary, #409eff);
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.pd-confirm {
+  margin: 0 0 12px;
+  padding: 9px 14px;
+  border: 1px solid var(--el-color-warning-light-5, #faecd8);
+  border-radius: 4px;
+  background: var(--el-color-warning-light-9, #fdf6ec);
+  color: var(--el-color-warning-dark-2, #b88230);
+  font-size: 13px;
+}
+
+.pd-result {
+  margin-top: 16px;
+}
+
+.pd-err {
+  margin: 8px 0;
+  padding: 9px 14px;
+  border: 1px solid var(--el-color-danger-light-5, #fde2e2);
+  border-radius: 4px;
+  background: var(--el-color-danger-light-9, #fef0f0);
+  color: var(--el-color-danger, #f56c6c);
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.pd-err ul {
+  margin: 4px 0 0;
+  padding-left: 18px;
+}
+
+.pd-skip {
+  margin: 8px 0;
+  font-size: 12px;
+  color: var(--el-text-color-secondary, #909399);
+}
+
+.pd-skip summary {
+  cursor: pointer;
+}
+
+.pd-skip ul {
+  margin: 4px 0 0;
+  padding-left: 18px;
+  line-height: 1.7;
+}
+
+.pd-row {
+  margin: 10px 0 0;
+  font-size: 13px;
+}
+
+/* ------------------------------------------------------------------ 科目组合框 */
+
+/* 可搜索的科目组合框。下拉挂在输入框正下方，不受祖先 overflow 影响，
+   所以整块的定位上下文放在 .pd-picker 上。 */
+.pd-picker {
+  position: relative;
+  display: inline-block;
+  width: 100%;
+}
+
+.pd-picker input.pd-subject {
+  width: 100%;
+  padding: 0 10px;
+}
+
+.pd-subject-menu {
+  position: absolute;
+  z-index: 30;
+  top: 100%;
+  left: 0;
+  min-width: 100%;
+  max-width: 340px;
+  max-height: 260px;
+  overflow-y: auto;
+  margin-top: 2px;
+  padding: 4px 0;
+  border: 1px solid var(--el-border-color-light, #e4e7ed);
+  border-radius: 4px;
+  background: var(--el-fill-color-blank, #fff);
+  box-shadow: 0 4px 12px rgba(0, 0, 0, .12);
+}
+
+.pd-subject-opt {
+  display: block;
+  width: 100%;
+  padding: 7px 12px;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+  text-align: left;
+  font-size: 13px;
+  color: var(--el-text-color-primary, #303133);
+}
+
+.pd-subject-opt:hover {
+  background: var(--el-fill-color-light, #f5f7fa);
+}
+
+/* 键盘高亮的那一条：回车选的就是它，不高亮用户看不出回车会选中什么。 */
+.pd-subject-opt.on {
+  background: var(--el-color-primary-light-9, #ecf5ff);
+  color: var(--el-color-primary, #409eff);
+  font-weight: 600;
+}
+
+/* ------------------------------------------------------------------ 变量面板 */
+
+/* 变量清单：整块放在卡片头部下面，**不浮动**。
+ *
+ * 之前它当浮层挂在分录输入框下面，而分录表有 overflow:hidden（给表头圆角用），
+ * 面板被裁掉一大截 —— 用户只看得见表头几行，列表显示不全。放在卡片层级就
+ * 没有这层裁剪，整块展开、列表自己滚动。
+ *
+ * 默认收起：三十多行常驻展开会把表单压得很长。收起时只留一个标题按钮，
+ * 不留空壳子边框 —— 空框比没框还占地方。
+ */
+.pd-var-bar {
+  margin: 12px 18px 0;
+}
+
+.pd-var-panel {
+  margin: 14px 18px 0;
+  padding: 10px 12px 12px;
+  border: 1px solid var(--el-border-color-light, #e4e7ed);
+  border-radius: 6px;
+  background: var(--el-fill-color-lighter, #fafafa);
+}
+
+.pd-var-head {
+  font-size: 12px;
+  color: var(--el-text-color-regular, #606266);
+  margin-bottom: 4px;
+  line-height: 1.9;
+}
+
+/* 标题兼开关：蓝色小标签 + 展开箭头。 */
+.pd-var-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-right: 10px;
+  padding: 0 8px;
+  height: 22px;
+  border: none;
+  border-radius: 3px;
+  background: var(--el-color-primary-light-9, #ecf5ff);
+  color: var(--el-color-primary, #409eff);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.pd-var-toggle:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.pd-var-caret {
+  font-size: 10px;
+  line-height: 1;
+}
+
+.pd-var-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-right: 10px;
+}
+
+/* 目标下拉与月份输入同高，整条头看起来是一排控件而不是几段文字。 */
+.pd-var-target-select {
+  height: 26px;
+  padding: 0 6px;
+  font-size: 12px;
+  border: 1px solid var(--el-border-color, #dcdfe6);
+  border-radius: 4px;
+  background: var(--el-fill-color-blank, #fff);
+  color: var(--el-text-color-regular, #606266);
+}
+
+.pd-var-head strong {
+  color: var(--el-text-color-primary, #303133);
+  font-size: 13px;
+}
+
+/* 变量有二十来条：列表自己滚，表头吸顶。 */
+.pd-var-scroll {
+  max-height: 320px;
+  overflow-y: auto;
+  border: 1px solid var(--el-border-color-lighter, #ebeef5);
+  border-radius: 4px;
+  background: var(--el-fill-color-blank, #fff);
+}
+
+.pd-var-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.pd-var-table th,
+.pd-var-table td {
+  padding: 5px 8px;
+  border-bottom: 1px solid var(--el-border-color-lighter, #ebeef5);
+  text-align: left;
+}
+
+.pd-var-table th {
+  position: sticky;
+  top: 0;
+  background: var(--el-fill-color-blank, #fff);
+  color: var(--el-text-color-secondary, #909399);
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.pd-var-row {
+  cursor: pointer;
+}
+
+.pd-var-row:hover {
+  background: var(--el-color-primary-light-9, #ecf5ff);
+}
+
+.pd-var-row td:first-child {
+  font-family: var(--el-font-family, monospace);
+  color: var(--el-color-primary, #409eff);
+  white-space: nowrap;
+}
+
+/* ------------------------------------------------------------------ 窄屏 */
+
+@media (max-width: 900px) {
+  .pd-entry-head {
+    display: none;
+  }
+
+  .pd-entry {
+    grid-template-columns: 1fr;
+    gap: 8px;
+    border-bottom: 1px solid var(--el-border-color-lighter, #ebeef5);
+  }
+
+  .pd-cell-action {
+    text-align: left;
+  }
+
+  .pd-form-grid {
+    grid-template-columns: 1fr;
+  }
+}

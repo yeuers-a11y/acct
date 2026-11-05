@@ -159,13 +159,26 @@ def test_migrations_may_use_ddl_but_not_raw_sql():
     assert "PY_IMPORT" in rules_of("backend/main.py", "import sqlalchemy as sa\n")
 
 
-@pytest.mark.parametrize("folder", ["plugins/com.cwq.periodic", "plugins/com.cwq.reimburse",
-                                    "plugins/com.cwq.sharedcard",
-                                    "docs/plugin-example", "docs/plugin-import-example"])
-def test_real_plugin_sources_pass_the_whitelist(folder):
+#: (目录, 是否受 git 追踪)。
+#:
+#: **受追踪的那几个缺失即硬失败** —— 源码不入库那阵子，这条用例在干净 checkout
+#: 里是**整段跳过**的（覆盖等于零，而 CI 依然全绿）。源码入库就是为了补回它；
+#: 要是这里还留着跳过，改一次 .gitignore 就能把覆盖再清零一次。
+#: 民宿报销（``com.cwq.reimburse``）**仍在库外**，它缺失时跳过。
+@pytest.mark.parametrize("folder,tracked", [
+    ("plugins/com.cwq.periodic", True),
+    ("plugins/com.cwq.sharedcard", True),
+    ("docs/plugin-example", True),
+    ("docs/plugin-import-example", True),
+    ("plugins/com.cwq.reimburse", False),
+])
+def test_real_plugin_sources_pass_the_whitelist(folder, tracked):
     root = REPO_ROOT / folder
     if not root.is_dir():
-        pytest.skip("本机没有该插件源码")
+        if tracked:
+            pytest.fail(f"{folder} 受 git 追踪，却不在工作区里 —— "
+                        "缺失说明 .gitignore 或工作区出了问题")
+        pytest.skip("本机没有该插件源码（它仍在库外）")
     manifest = json.loads((root / "plugin.json").read_text(encoding="utf-8"))
     for path in sorted(root.rglob("*.py")):
         relative = path.relative_to(root).as_posix()

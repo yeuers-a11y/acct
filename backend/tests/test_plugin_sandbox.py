@@ -429,17 +429,14 @@ def buffer():
 
 
 def _real_plugin_sources() -> list[Path]:
-    """仓库里那两份**真实**示例插件的源码入口（没有就返回空列表）。
+    """仓库里那几份**真实**插件的源码入口（没有就返回空列表）。
 
-    **为什么示例插件不在版本库里**：``/plugins/`` 整目录被 ``.gitignore``
-    排除（见 .gitignore 第 104 行）—— 它装的是**本机开发用的插件源码**，
-    不是仓库的一部分。所以「仓库里真实的插件源码」这件事**只在装了插件的
-    机器上成立**。
+    **哪些在版本库里、哪些不在**（2026-11-05 改）：
 
-    **踩过一次**：这条用例原来直接 ``assert sources``，于是
-    **CI（干净的 checkout，没有 plugins/）必红**，而本机全绿 ——
-    一条用例只在「跑它的那台机器」上成立，说的就不是这套代码，
-    是那台机器。
+    * ``plugins/com.cwq.periodic/`` 与 ``plugins/com.cwq.sharedcard/`` —— **受 git
+      追踪**，任何机器的干净 checkout 里都在；
+    * ``plugins/com.cwq.reimburse/`` —— **不在版本库里**，只存在于装了插件的
+      开发机上。
 
     所以这里**返回空列表而不是报错**：由调用方决定「没有就跳过」。
     （与 ``test_plugin_security_scan.py::test_real_plugin_sources_pass_the_whitelist``
@@ -448,17 +445,34 @@ def _real_plugin_sources() -> list[Path]:
     return sorted(PLUGIN_ROOT.glob("*/backend/main.py"))
 
 
+#: **受 git 追踪**的那两份插件源码（2026-11-05 起）。它们**必须永远在仓库里**
+#: —— 缺失说明 .gitignore 或工作区坏了，不是「这台机器没装」。
+TRACKED_PLUGIN_SOURCES = ("plugins/com.cwq.periodic/backend/main.py",
+                          "plugins/com.cwq.sharedcard/backend/main.py")
+
+
+def _assert_tracked_sources_present() -> None:
+    """受追踪的插件源码必须在 —— **硬失败，不跳过**。
+
+    **为什么不能跳过**：源码不入库那阵子，这条用例在 CI（干净 checkout）里是
+    「整段跳过」的 —— 覆盖等于零，而 CI 依然全绿。源码入库就是为了补回它；要是
+    这里还留着跳过，改一次 .gitignore 就能把覆盖再清零一次。
+    """
+    missing = [path for path in TRACKED_PLUGIN_SOURCES
+               if not (REPO_ROOT / path).is_file()]
+    assert not missing, (
+        "这些插件源码受 git 追踪，却不在工作区里：%s —— "
+        "缺失说明 .gitignore 或工作区出了问题" % missing)
+
+
 def test_仓库里真实的插件源码能在沙箱里加载():
-    """仓库自带的两个示例插件（plugins/）必须在沙箱里跑得起来。
+    """仓库自带的插件源码（plugins/）必须在沙箱里跑得起来。
 
     这是「没有误伤」这条要求的最终验收：真插件跑不起来，别的都白说。
-
-    **本机没有插件源码时跳过**（不是失败）—— 示例插件不在版本库里，
-    见 ``_real_plugin_sources`` 的说明。
     """
+    _assert_tracked_sources_present()
     sources = _real_plugin_sources()
-    if not sources:
-        pytest.skip("本机没有该插件源码（/plugins/ 不在版本库里）")
+    assert sources, "仓库里一份插件源码都没找到 —— 这不对"
     for plugin_dir in sources:
         module = exec_plugin_module("cwq_test_" + plugin_dir.parent.parent.name, plugin_dir)
         assert callable(module.register), f"{plugin_dir} 没有 register"
@@ -474,8 +488,8 @@ def test_真实插件源码不触发新的扫描规则():
     这条用例什么都没测，却显示通过 —— 那是最坏的一种绿。
     """
     sources = _real_plugin_sources()
-    if not sources:
-        pytest.skip("本机没有该插件源码（/plugins/ 不在版本库里）")
+    _assert_tracked_sources_present()
+    assert sources, "仓库里一份插件源码都没找到 —— 这不对"
     for plugin_dir in sources:
         findings = scan_file("backend/main.py", plugin_dir.read_bytes(),
                              permissions={"upload:read", "import:rw"})

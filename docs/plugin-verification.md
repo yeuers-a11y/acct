@@ -373,7 +373,7 @@ npm --prefix frontend run build
 bash deploy/tests/test_deploy.sh
 ```
 
-`backend/tests/test_plugin_periodic.py` 直接跑，不用再 `--ignore`：插件源码在 `plugins/`（该目录被 gitignore），干净 checkout 里没有源码，**用例会整体跳过**而不是失败；本机有源码时它会连真实插件一起装进隔离测试库，走 HTTP 验 `/variables`。
+`backend/tests/test_plugin_periodic.py` 直接跑，不用再 `--ignore`：插件源码在 `plugins/com.cwq.periodic/`，**受 git 追踪**（2026-11-05 起），干净 checkout 里也有 —— 它会连真实插件一起装进隔离测试库，走 HTTP 验 `/variables`。源码缺失时这条用例**硬失败**（不是跳过）：源码受追踪，缺了就是仓库坏了。
 
 尚未纳入版本管理的周期记账插件测试已单独诊断：创建规则请求返回 `422`（缺少 query 中的 `book_id`），随后 fixture 清理插件表遇到数据库锁等待。这发生在插件业务接口阶段，未计作调度器通过证据，也未覆盖该工作区插件的业务实现。**2026-10-26 更正**：该用例已重写并纳入版本管理（22 条，含端到端安装与 HTTP 调用），上面的诊断不再适用。
 

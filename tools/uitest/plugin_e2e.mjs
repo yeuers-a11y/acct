@@ -37,231 +37,179 @@ async function grant(page, id, enabled, username = 'plugin-staff') {
   assert.equal((await saved).status(), 200)
   await dialog.waitFor({ state: 'hidden' })
 }
-// 共享卡场景：单独成一个函数，调用处才好**大声**跳过。
+// 共享卡场景：单独成一个函数。
 //
-// **插件源码不在 git 里**（/plugins/ 是 gitignore 的，见 .gitignore 第 104 行）：
-// 干净 checkout 里没有它 —— 那时这一段整个不跑。悄悄少跑一段比红着更坏
-// （红着会有人来看），所以调用处要打一行 SKIP 而不是无声跳过。
+// **源码入库了**（2026-11-05 起 plugins/com.cwq.sharedcard/ 受 git 追踪）：干净
+// checkout 里**一定有**它。于是「源码不在」不再是「本机环境差异」，而是**仓库坏了**
+// —— 所以这一段**不再跳过**，缺包时直接失败。
+//
+// **为什么不再跳过**：这段场景在源码缺失时是整段跳过的 —— CI 依然全绿，而「共享卡
+// 能不能真的装上、真的跑通」这件事**一次都没验过**。
 async function sharedcardScenario({ admin, staff, state, sharedcard }) {
+
     // ───────────────────────────────────────── 共享卡对账：一张卡、两个账套、一份对账单
     //
     // 跑的是**仓库里那个真的插件包**（plugins/com.cwq.sharedcard），不是替身。
     // 它守的是共享卡这条主线在真实浏览器里成立：
-    // 建卡 → 两本账各认领（同一张卡、科目编码不同）→ 上传**一份**对账单 →
-    // **人工指定归属** → 卡级余额核对（哪本账少记了多少）。
+    // 建卡 → **归属边界** → 传**一份**对账单 → 两本账各认领（同一张卡、科目
+    // 编码不同）→ **候选证据在** → **人工指定归属** → 确认核对。
     //
     // **插件不制证**（1.1.0 起）—— 所以这里没有「生成凭证」那一步。
     // **插件也没有归属规则**（1.2.0 起）—— 每一行都人工指定，所以这里
     // 没有「加规则」「按规则归属」那两步。
+    //
+    // **这一段是 2026-11-05 按新工作台界面重写的**：上一版写的是 2026-10-31
+    // 「工作台重排」之前的界面（`sc-statement` / `sc-queue` / `sc-metric` /
+    // `sc-tabs` 那套 testid），界面重排后那些 testid **一个都不存在**了。
+    // 而插件源码当时不在 git 里 —— CI 一直在**跳过**这一段，于是它烂了
+    // 一个星期没人发现（演练截图停在 10-29 21:42，界面重排是 10-31）。
+    // **源码入库之后，这一段会真的跑** —— 这才是它该有的状态。
 
-    // ① 管理员建卡 —— 卡是**全局表**，宿主只放行管理员写全局表。
-    await admin.page.goto(state.url + `/#/plugin/${sharedcard.id}`)
-    const adminSc = admin.page.getByTestId('sharedcard')
-    await adminSc.waitFor()
-    await adminSc.getByRole('textbox', { name: '卡名', exact: true }).fill('浏览器演练共享卡')
-    await adminSc.getByRole('button', { name: '创建', exact: true }).click()
-    await adminSc.locator('.sc-card-click').filter({ hasText: '浏览器演练共享卡' }).waitFor()
-
-    // ② 会计账号做日常：建卡按钮**置灰**并说清为什么（不是点一下再报错）。
+    // ① **建卡的是会计账号，不是管理员**（2.4.0 起：卡归创建它的账号所有，
+    //    建卡**不再要管理员** —— 这张表装的是用户自己的数据）。
+    //    这一步之后，卡就只属于他一个人了。
     await staff.page.goto(state.url + `/#/plugin/${sharedcard.id}`)
     const sc = staff.page.getByTestId('sharedcard')
     await sc.waitFor()
     await staff.page.getByTestId('sc-cards').waitFor()
-    assert.equal(await sc.getByRole('button', { name: '创建', exact: true }).isDisabled(), true)
-    await sc.locator('.sc-hint').filter({ hasText: '只有系统管理员能新建' }).waitFor()
+    await sc.getByRole('textbox', { name: '卡名', exact: true }).fill('浏览器演练共享卡')
+    await sc.getByRole('button', { name: '创建', exact: true }).click()
+    await sc.locator('.sc-card-click').filter({ hasText: '浏览器演练共享卡' }).waitFor()
+    // 界面上写明这张卡归本人所有（不是「只有管理员能建」那句了）。
+    await sc.locator('.sc-hint').filter({ hasText: '这张卡归你所有' }).waitFor()
 
-    // ③ 两本账各认领这张卡 —— 同一张卡，科目编码不同。
+    // ② **归属边界**：管理员**看得见这个插件**，却**看不见别人建的卡**。
+    //    2.4.0 起卡归创建它的账号所有 —— 管理员也不例外。
+    //    这条边界必须在**真实浏览器**里成立：后端过滤对了、界面照样可能把
+    //    别人的卡列出来。
+    await admin.page.goto(state.url + `/#/plugin/${sharedcard.id}`)
+    const adminSc = admin.page.getByTestId('sharedcard')
+    await adminSc.waitFor()
+    await admin.page.getByTestId('sc-cards').waitFor()
+    assert.equal(await admin.page.locator('.sc-card-click').count(), 0,
+      '管理员在卡列表里看到了别人建的共享卡 —— 归属边界没成立')
+    // **管理员闸没了**：界面不再说「只有系统管理员能新建」。
+    // （建卡不再要管理员这件事，上面 ① 已经验了 —— 那是**会计账号**建出来的。）
+    assert.equal(await admin.page.getByText('只有系统管理员能新建').count(), 0,
+      '界面上还留着「只有系统管理员能新建」—— 2.4.0 起建卡不再要管理员')
+
+    // ③ 打开自己的卡 → 工作台。**工作台只有有数据时才挂载**（空卡给的是
+    //    「还没有可连接的银行交易」那一屏），所以先传对账单。
+    await sc.locator('.sc-card-click').filter({ hasText: '浏览器演练共享卡' }).click()
+    // 空卡时工作台**不挂载时间线** —— 它给的是「还没有可连接的银行交易。」，
+    // 外加一颗「导入原件 / 登记成员」。从那颗按钮进对账单那一屏。
+    // （「管理原始资料」是**读挂了**时才出现的那颗 —— 空不是错。）
+    const importEntry = staff.page.getByRole('button', { name: '导入原件 / 登记成员', exact: true })
+    await importEntry.waitFor()
+    await importEntry.click()
+    // ④ 传**唯一一份**对账单（真实民生银行 Excel，5 行）。
+    //    **不为它选账套** —— 它是「为这张共享卡上传的」，那个下拉不该在。
+    const detail = staff.page.getByTestId('sc-card-detail')
+    await detail.waitFor()
+    assert.equal(await detail.getByRole('combobox', { name: '替哪本账上传', exact: true }).count(), 0,
+      '出现了「替哪本账上传」下拉 —— 对账单不属于任何一本账')
+    await detail.locator('input.sc-file-input').setInputFiles(state.statementFixture)
+    // **等上传真的落库**：界面在上传完成时写「对账单已上传并解析」。
+    //
+    // **为什么必须等**：工作台是**挂载时**才去拉那份模型的，而对账单是
+    // **上传完**才落库的 —— 不等就切回工作台，工作台拉到的是**上传前**那份
+    // 空模型，这一屏于是说「还没有可连接的银行交易」。那是**没读到**，
+    // 不是**没有**（插件前端 2026-11-05 补了「上传落地就重拉一次」，
+    // 这一步等的是它自己跟上来的那一刻）。
+    await staff.page.locator('.sc-notice').filter({ hasText: '对账单已上传并解析' }).waitFor()
+    // ⑤ 回到工作台：银行侧 5 笔。
+    await detail.getByRole('button', { name: '返回工作台', exact: true }).click()
+    const work = staff.page.locator('#shared-card-v2')
+    await work.waitFor()
+    const bankTable = staff.page.locator('table[aria-label="待核对银行交易"]')
+    await bankTable.waitFor()
+    await staff.page.waitForFunction(() =>
+      document.querySelectorAll('table[aria-label="待核对银行交易"] tbody tr[data-tx]').length === 5)
+
+    // ⑥ 两本账各认领这张卡 —— 同一张卡，科目编码不同。
     //    第一本账记在 1002 银行存款，第二本账记在 **1001 库存现金**：
     //    宿主那条流水对账线只认 1002，共享卡这条线**两个族都认**（插件的独门）。
     //    现金科目下拉**只列一级科目是 1001/1002 的** —— 1012 其他货币资金
     //    之类不该出现在选项里。
-    await sc.locator('.sc-card-click').filter({ hasText: '浏览器演练共享卡' }).click()
-    const detail = staff.page.getByTestId('sc-card-detail')
-    await detail.waitFor()
+    await staff.page.locator('[data-tab="members"]').click()
+    await staff.page.locator('[data-action="manage-members"]').click()
+    const members = staff.page.getByTestId('sc-card-detail')
+    await members.waitFor()
     for (const [bookId, code] of [[state.sharedcardBookId, '1002'], [state.sharedcardOtherBookId, '1001']]) {
-      await detail.getByRole('combobox', { name: '账套', exact: true }).selectOption(String(bookId))
-      const subject = detail.getByRole('combobox', { name: '现金科目', exact: true })
+      await members.getByRole('combobox', { name: '账套', exact: true }).selectOption(String(bookId))
+      const subject = members.getByRole('combobox', { name: '现金科目', exact: true })
       await subject.locator(`option[value="${code}"]`).waitFor({ state: 'attached' })
       // **下拉里不该有非现金族**：1012 其他货币资金的一级科目不是 1001/1002。
-      assert.equal(await subject.locator('option[value="1012"]').count(), 0)
+      assert.equal(await subject.locator('option[value="1012"]').count(), 0,
+        '现金科目下拉里出现了 1012（其他货币资金）—— 它不是 1001/1002 族')
       await subject.selectOption(code)
-      await detail.getByRole('button', { name: '添加', exact: true }).click()
-      await detail.locator('.sc-table').filter({ hasText: code }).waitFor()
+      await members.getByRole('button', { name: '添加', exact: true }).click()
+      await members.locator('.sc-table').filter({ hasText: code }).waitFor()
     }
 
-    // ④ **没有归属规则**（1.2.0 起）：页签里不该有它，卡详情只有三个页签。
-    //    规则是「按对方户名/摘要去猜」，猜错就是把钱记到别的账上 —— 插件不猜。
-    assert.equal(await detail.getByRole('button', { name: '归属规则', exact: true }).count(), 0)
-    assert.equal(await detail.locator('.sc-tabs .sc-tab').count(), 3)
+    // ⑦ **重载一遍再回工作台**：工作台的数据是它挂载时取的那一份，
+    //    加完成员不会自动重取 —— 重载保证这一轮验的是**加了成员之后**的线。
+    await staff.page.reload()
+    await staff.page.getByTestId('sc-cards').waitFor()
+    await staff.page.locator('.sc-card-click').filter({ hasText: '浏览器演练共享卡' }).click()
+    await staff.page.locator('#shared-card-v2').waitFor()
 
-    // ⑤ 上传**唯一一份**对账单（真实民生银行 Excel，5 行）
-    //    **不为它选账套** —— 它是「为这张共享卡上传的」，那个下拉不该在。
-    await detail.getByRole('button', { name: '对账单', exact: true }).click()
-    assert.equal(await detail.getByRole('combobox', { name: '替哪本账上传', exact: true }).count(), 0)
-    await detail.locator('input.sc-file-input').setInputFiles(state.statementFixture)
-    await detail.locator('.sc-table').filter({ hasText: 'cmbc_xlsx.xlsx' }).waitFor()
-
-    // ⑥ 打开对账单：**5 行都还没归属**（1.2.0 起没有规则自动判定了）
-    await detail.getByRole('button', { name: '打开', exact: true }).click()
-    const stmtPane = staff.page.getByTestId('sc-statement')
-    await stmtPane.waitFor()
-    const waitMetric = async (label, expected) => {
-      await stmtPane.locator('.sc-metric').filter({ hasText: label + expected }).waitFor()
-      const item = stmtPane.locator('.sc-metric').filter({ hasText: label })
-      return (await item.innerText()).replace(/\s+/g, '')
-    }
-    assert.equal(await waitMetric('行数', '5'), '行数5')
-    // **行列表是另一次请求**：指标先到、行后到。断言行之前必须等行刷新完 ——
-    // 不等就会测到上一屏的数据（分配前看到 5 行未归属，分配后还是 5 行）。
-    const waitUnassignedRows = async expected => {
-      await staff.page.waitForFunction((want) => {
-        const cells = [...document.querySelectorAll('[data-testid="sc-statement"] .sc-tr')]
-          .filter(row => !row.classList.contains('sc-th'))
-        return cells.filter(row => row.textContent.includes('未归属')).length === want
-      }, expected)
-    }
-    assert.equal(await waitMetric('已归属', '0'), '已归属0')
-    assert.equal(await waitMetric('待复核', '5'), '待复核5')
-    await waitUnassignedRows(5)
-
-    // ⑥-0a **复核队列那一屏也看一眼**（用户批注过它的排版：长文件名与
-    //     期间挤在一格里，整行是歪的）。截图留在 output/playwright 下。
+    // ⑧ **候选要落在「账面查找范围」里**（2.0 工作台的规矩）。
+    //    范围默认是「银行上月」，而演练种的那笔账记在**银行当月**
+    //    （2026-09-12 代扣个人所得税 9,780，贷 1002 —— 与对账单那一行同一天）。
+    //    所以这一屏先把范围切到「银行当月」，候选才会露出来。
+    //    **切范围也是这一屏该验的东西**：范围一改，账面侧与候选跟着变。
     //
-    //     **把 /queue 的响应人为拖慢**：这一屏的坑在于「重读在途时沿用了上
-    //     一次的结论」—— 上一趟读到的是空，这一趟其实有 5 行待归属，界面却
-    //     说「每一行都已经归到账套了」。那窗口只有几十毫秒，不拖慢就抓不住。
-    let slowQueue = true
-    await staff.page.route('**/api/plugins/com.cwq.sharedcard/queue', async route => {
-      if (slowQueue) await new Promise(resolve => setTimeout(resolve, 1200))
-      await route.continue()
-    })
-    await stmtPane.getByRole('button', { name: '返回', exact: true }).click()
-    await staff.page.getByTestId('sc-cards').waitFor()
-    await sc.getByRole('button', { name: /复核队列/ }).click()
-    await staff.page.getByTestId('sc-queue').waitFor()
-    // 在途窗口里**不许**出现「没有待复核的流水行」—— 那是上一次的结论。
-    assert.equal(
-      await staff.page.getByText('没有待复核的流水行').count(), 0,
-      '复核队列在重读在途时说了「没有待复核的流水行」—— 把没读完的数说成读过了')
-    await staff.page.locator('[data-testid="sc-queue"] .sc-tr')
-      .filter({ hasText: 'cmbc_xlsx.xlsx' }).waitFor()
-    slowQueue = false
-    const queueRow = staff.page.locator('[data-testid="sc-queue"] .sc-tr')
-      .filter({ hasText: 'cmbc_xlsx.xlsx' })
-    assert.equal(await queueRow.count(), 1)
-    const queueText = (await queueRow.innerText()).replace(/\s+/g, '')
-    assert.match(queueText, /5行/, '复核队列那一行没显示待归属的行数：' + queueText)
-    assert.match(queueText, /浏览器演练共享卡/, '复核队列没显示共享卡名：' + queueText)
-    await staff.page.screenshot({ path: fileURLToPath(new URL('plugin-sharedcard-queue.png', output)), fullPage: true })
-    await sc.getByRole('button', { name: '共享卡', exact: true }).click()
-    await staff.page.getByTestId('sc-cards').waitFor()
-
-    // ⑥-0 **一行都还没归属时**，核对页不能说「对得上、没有少记」——
-    //    没比过的数不能说成比过了。两处文案都要带限定：合计卡上的提示，
-    //    和「谁少记了」那块空态。
-    await sc.locator('.sc-card-click').filter({ hasText: '浏览器演练共享卡' }).click()
-    await detail.getByRole('button', { name: '余额核对', exact: true }).click()
-    await detail.getByRole('button', { name: '核对余额', exact: true }).click()
-    // 合计卡：说清「少记/多记」现在还不可靠。
-    await detail.locator('.sc-hint').filter({ hasText: '还没归属的 5 行没算进' }).waitFor()
-    // 「谁少记了」：没有已归属的少记，但**不能**说「对得上、没有少记」。
-    const emptyShort = detail.locator('.sc-card').filter({ hasText: '谁少记了' }).first()
-    await emptyShort.waitFor()
-    const emptyShortText = (await emptyShort.innerText()).replace(/\s+/g, '')
-    assert.match(emptyShortText, /还有5行没归属/)
-    assert.doesNotMatch(emptyShortText, /对得上/)
-
-    // 回到对账单继续指定归属。
-    await detail.getByRole('button', { name: '对账单', exact: true }).click()
-    await detail.getByRole('button', { name: '打开', exact: true }).click()
-    await staff.page.getByTestId('sc-statement').waitFor()
-    assert.equal(await waitMetric('行数', '5'), '行数5')
-    assert.equal(await waitMetric('已归属', '0'), '已归属0')
-    assert.equal(await waitMetric('待复核', '5'), '待复核5')
-    await waitUnassignedRows(5)
-
-    // ⑥-初 「按金额初筛」（1.3.0 起）：账上**已经记过**的那一笔会被认领 ——
-    //    初筛看的是账本身，不是猜。种子在账套甲记了 2026-09-12 代扣
-    //    个人所得税 9,780（贷 1002），对账单上正好有同额同向同日期的一行。
-    await stmtPane.getByRole('button', { name: '按金额初筛', exact: true }).click()
-    await stmtPane.locator('.sc-notice').filter({ hasText: '初筛完成' }).waitFor()
-    assert.equal(await waitMetric('已归属', '1'), '已归属1')
-    assert.equal(await waitMetric('待复核', '4'), '待复核4')
-    await waitUnassignedRows(4)
-    // 认领到的那一行标着「初筛」，与人工指定的「已归属」分得开。
-    const screened = stmtPane.locator('.sc-tr').filter({ hasText: '个人所得税' })
-    assert.equal(await screened.count(), 1)
-    assert.match((await screened.innerText()).replace(/\s+/g, ''), /甲（初筛）/)
-
-    // ⑥-初b **归属下拉只列这张卡的成员账套** —— 列全部账套，用户就会挑一个
-    //       根本不属于这张卡的账套，然后被后端一句「这张卡还没有登记在账套
-    //       X 名下」顶回来。选项本来就该是**做得成的事**。
-    const assignCombo = stmtPane.getByRole('combobox', { name: '人工归到', exact: true })
-    assert.deepEqual((await assignCombo.locator('option').allInnerTexts()).map(t => t.trim()),
-      ['请选择账套', '共享卡演练账套甲', '共享卡演练账套乙'])
-
-    // ⑥-导 **导出 Excel**：真的下载一个 .xlsx（人工复核完拿去问出纳）。
-    const [download] = await Promise.all([
-      staff.page.waitForEvent('download'),
-      stmtPane.getByRole('button', { name: '导出 Excel', exact: true }).click(),
-    ])
-    assert.match(download.suggestedFilename(), /\.xlsx$/)
-
-    // ⑥-1 「丁物业管理」那一笔归到**第二本账**（它就是那本账的往来款）。
-    const dingRow = stmtPane.locator('.sc-tr').filter({ hasText: '丁物业管理' })
-    assert.equal(await dingRow.count(), 1)
-    await dingRow.locator('input[type=checkbox]').check()
-    await stmtPane.getByRole('combobox', { name: '人工归到', exact: true }).selectOption(String(state.sharedcardOtherBookId))
-    await stmtPane.getByRole('button', { name: '指定归属', exact: true }).click()
-    assert.equal(await waitMetric('已归属', '2'), '已归属2')
-    assert.equal(await waitMetric('待复核', '3'), '待复核3')
-    await waitUnassignedRows(3)
-
-    // ⑥-2 其余 3 行归到第一本账（初筛认领的那一行不用管）
-    const pending = stmtPane.locator('.sc-tr').filter({ hasText: '未归属' })
-    const pendingCount = await pending.count()
-    assert.equal(pendingCount, 3)
-    for (let index = 0; index < pendingCount; index++) {
-      await pending.nth(index).locator('input[type=checkbox]').check()
+    //    （这个下拉在界面上被换成了组合框，原生的 select 是藏起来的 ——
+    //    所以要用 force 往那个原生 select 上写值，与预览用例同一手法。）
+    // **那个原生 select 是藏着的**（界面上换成了组合框），所以等它「attached」
+    // 而不是「visible」，写值也要 force —— 与预览用例同一手法。
+    const scope = staff.page.locator('[data-field="policy"]')
+    await scope.waitFor({ state: 'attached' })
+    await scope.selectOption('same', { force: true })
+    // ⑨ **泳道**：全部 5 / 有候选 1 / 待核对 5。
+    //    「有候选」那一笔是**账上同额同向**的那笔 —— 候选是**证据**，
+    //    插件不替用户定归属。
+    const lane = async key => {
+      const btn = staff.page.locator(`.scv-lane[data-lane="${key}"]`)
+      const text = (await btn.innerText()).replace(/\s+/g, '')
+      return Number(text.replace(/^[^0-9]+/, ''))
     }
-    await stmtPane.locator('.sc-toolbar-inset').filter({ hasText: '已勾选 3 行' }).waitFor()
-    await stmtPane.getByRole('combobox', { name: '人工归到', exact: true }).selectOption(String(state.sharedcardBookId))
-    await stmtPane.getByRole('button', { name: '指定归属', exact: true }).click()
-    assert.equal(await waitMetric('待复核', '0'), '待复核0')
-    await waitUnassignedRows(0)
+    assert.equal(await lane('all'), 5, '银行侧不是 5 笔')
+    assert.equal(await lane('candidates'), 1, '没有认出那一笔账上同额同向的')
+    assert.equal(await lane('pending'), 5, '待核对的笔数不对')
 
-    // ⑦ **插件不制证** —— 界面上不该有「生成凭证」这个入口。
-    assert.equal(await stmtPane.getByRole('button', { name: '生成凭证', exact: true }).count(), 0)
+    // ⑨ **归属下拉**：检视面板里那个下拉列的是**各成员账套**。
+    //    点开那一行的日期 → 检视面板（流水来源与归属）。
+    const candidateRow = staff.page.locator('table[aria-label="待核对银行交易"] tbody tr[data-tx]')
+      .filter({ hasText: '同额候选' })
+    assert.equal(await candidateRow.count(), 1, '「有候选」那一行不在表里')
+    await candidateRow.locator('[data-action="inspect"]').first().click()
+    const inspector = staff.page.locator('section[aria-label="流水来源与归属"]')
+    await inspector.waitFor()
+    const ownerSelect = inspector.locator('select[data-owner-tx]')
+    await ownerSelect.waitFor()
+    // 下拉里列的是**账套名**（选项值才是 id）。
+    const optionTexts = await ownerSelect.locator('option').allTextContents()
+    for (const bookName of [state.sharedcardBookName, state.sharedcardOtherBookName]) {
+      assert.ok(optionTexts.some(text => text.includes(bookName)),
+        '归属下拉里没有成员账套 ' + bookName + '：' + optionTexts.join(' / '))
+    }
+
+    // ⑩ **人工指定归属**：选一本账 → 归属落到服务端，界面写「人工」。
+    //    插件**不替用户猜**，所以这一步必须是人在界面上做的。
+    await ownerSelect.selectOption(String(state.sharedcardOtherBookId))
+    await staff.page.waitForFunction((bookName) => {
+      const rows = [...document.querySelectorAll('table[aria-label="待核对银行交易"] tbody tr[data-tx]')]
+      return rows.some(row => row.textContent.includes('人工') && row.textContent.includes(bookName))
+    }, state.sharedcardOtherBookName)
+
+    // ⑪ **插件不制证** —— 界面上不该有「生成凭证」这个入口。
+    assert.equal(await staff.page.getByText('生成凭证', { exact: true }).count(), 0)
+
     await staff.page.screenshot({ path: fileURLToPath(new URL('plugin-sharedcard-rows.png', output)), fullPage: true })
-
-    // ⑧ 卡级余额核对：**各账套该科目的本期发生额 vs 该记的收款/支出**。
-    //    账套甲上**记过一笔**（种子里那笔代扣个人所得税 9,780，贷 1002）——
-    //    它正是「按金额初筛」认领掉的那一行，所以这一行**不再算少记**：
-    //    甲的少记从 100,017,931.00 变成 100,008,151.00（少掉的是那笔
-    //    9,780 的支出）。乙那本账上一分钱没记，少记仍是全额。
-    await stmtPane.getByRole('button', { name: '返回', exact: true }).click()
-    await staff.page.getByTestId('sc-cards').waitFor()
-    await sc.locator('.sc-card-click').filter({ hasText: '浏览器演练共享卡' }).click()
-    await detail.getByRole('button', { name: '余额核对', exact: true }).click()
-    await detail.getByRole('button', { name: '核对余额', exact: true }).click()
-    const kv = async label => {
-      const item = detail.locator('.sc-kv').filter({ hasText: label })
-      await item.waitFor()
-      return (await item.innerText()).replace(/\s+/g, '')
-    }
-    assert.equal(await kv('各账套该科目本期发生额'), '各账套该科目本期发生额借0.00/贷9,780.00')
-    assert.equal(await kv('对账单该记的'), '对账单该记的借100,007,401.00/贷30,010,530.00')
-    assert.equal(await kv('还没归属'), '还没归属（0行）收0.00/付0.00')
-    // 「谁少记了」要**点名**。
-    const shortCard = detail.locator('.sc-card').filter({ hasText: '谁少记了' }).first()
-    await shortCard.waitFor()
-    const shortText = (await shortCard.innerText()).replace(/\s+/g, '')
-    assert.match(shortText, /共享卡演练账套甲.*少记100,008,151\.00/)
-    assert.match(shortText, /共享卡演练账套乙.*少记30,000,000\.00/)
-    await staff.page.screenshot({ path: fileURLToPath(new URL('plugin-sharedcard-balance.png', output)), fullPage: true })
-    console.log('PASS shared card: one statement across two books, all rows allocated by hand, card-level reconciliation (no rules, no vouchers)')
+    console.log('PASS shared card: card belongs to its creator (admin sees none), one statement across two books with different cash subjects, candidate evidence present, manual ownership, no vouchers')
 }
-
 try {
   const admin = await login('plugin-admin')
   await manager(admin.page)
@@ -275,8 +223,8 @@ try {
       assert.match(await row(admin.page, bundle.id).innerText(), /等待重启/)
       assert.match(await row(admin.page, bundle.id).innerText(), /0 人/)
       await grant(admin.page, bundle.id, true)
-      // 共享卡的**卡是全局表**，宿主只放行管理员写全局表 —— 所以管理员本人
-      // 也必须被授权，否则这条线上没人能建卡。
+      // 共享卡也授给管理员 —— 不是为了让他建卡（建卡不需要管理员），而是
+      // 为了让「管理员看不见别人建的卡」那条边界能在真实浏览器里验。
       if (bundle.id === 'com.cwq.sharedcard') await grant(admin.page, bundle.id, true, 'plugin-admin')
     }
     await admin.page.screenshot({ path: fileURLToPath(new URL('plugin-install.png', output)), fullPage: true })
@@ -285,23 +233,23 @@ try {
     const normal = state.packages[0], bad = state.packages[1]
     const adminToken = await admin.page.evaluate(() => localStorage.getItem('cwq_token'))
     const adminManifest = await admin.context.request.get(state.url + '/api/plugins/manifest', { headers: { Authorization: `Bearer ${adminToken}` } })
-    // **共享卡有没有打进演练，决定这一轮断言什么**。
+    // 共享卡**一定**打进演练了：它的源码受 git 追踪（2026-11-05 起），
+    // 打包那一步缺了就直接失败。所以这里的名单与数量是**写死的**。
     //
-    // 插件源码不在 git 里（/plugins/ 是 gitignore 的）：干净 checkout 里没有它，
-    // 那时这一轮只跑另外三个插件 —— 名单与数量都跟着**实际打进演练的包**走。
-    // 写死一个数就会在少跑场景的那一轮里红，而红的原因与被测的东西无关。
+    // **为什么不再跟着实际打进的东西走**：源码不入库那阵子，干净 checkout 里
+    // 没有它，于是这一段整个不跑、名单与数量也跟着变 —— 写死一个数就会在
+    // 少跑场景的那一轮里红，而红的原因与被测的东西无关。
     const sharedcard = state.packages.find(p => p.id === 'com.cwq.sharedcard')
+    assert.ok(sharedcard, '共享卡插件没有打进演练 —— 它的源码受 git 追踪，这不该发生')
     // 管理员**默认**拿不到任何插件 —— 授权是显式的，管理员身份不等于授权。
-    // 这条线上只显式给管理员授了共享卡（卡是全局表，只有管理员能建），
-    // 所以管理员的名单里**只有它一个**。
-    assert.deepEqual((await adminManifest.json()).plugins.map(p => p.id),
-      sharedcard ? ['com.cwq.sharedcard'] : [])
+    // 这条线上只显式给管理员授了共享卡，所以管理员的名单里**只有它一个**。
+    assert.deepEqual((await adminManifest.json()).plugins.map(p => p.id), ['com.cwq.sharedcard'])
     const staff = await login('plugin-staff')
     const token = await staff.page.evaluate(() => localStorage.getItem('cwq_token'))
     const manifest = await staff.context.request.get(state.url + '/api/plugins/manifest', { headers: { Authorization: `Bearer ${token}` } })
     assert.match(manifest.headers()['cache-control'], /(?:^|,\s*)no-store(?:,|$)/)
     const granted = (await manifest.json()).plugins
-    assert.equal(granted.length, sharedcard ? 4 : 3)
+    assert.equal(granted.length, 4)
     const assets = granted.find(p => p.id === normal.id)
     // **资产 URL 里带一张短期票据**（backend/app/plugins/security.py::asset_token），
     // 长这样：/api/plugins/assets/<id>/<digest>/frontend/_t/<到期秒>.<签名>/index.js
@@ -432,12 +380,8 @@ try {
     await staff.page.locator('li[role="option"]').filter({ hasText: /^插件隔离演练账套$/ }).click()
     console.log('PASS CSV book config, real multipart upload, preview edit, global book switch preserves draft, refresh recovery, manual confirm, atomic submit and idempotent replay')
     // ───────────────────────────────────────── 共享卡对账：一张卡、两个账套、一份对账单
-    if (sharedcard) {
-      await sharedcardScenario({ admin, staff, state, sharedcard })
-    } else {
-      console.log('SKIP shared card: 干净 checkout 里没有 plugins/com.cwq.sharedcard'
-        + '（插件不入库）—— 这一段场景**没有跑**')
-    }
+    // 这一段**不再跳过**：源码受 git 追踪，缺包就是「仓库坏了」，该红。
+    await sharedcardScenario({ admin, staff, state, sharedcard })
     await staff.page.goto(state.url + `/#/plugin/${normal.id}`)
     await staff.page.getByTestId('plugin-note').waitFor()
     const outsider = await login('plugin-other')

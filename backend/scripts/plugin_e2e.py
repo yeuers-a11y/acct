@@ -73,8 +73,12 @@ def main():
 
         book_id = make_book('插件隔离演练账套', 0)
         other_id = make_book('切换演练账套', 1)
-        sharedcard_book_id = make_book('共享卡演练账套甲', 2)
-        sharedcard_other_id = make_book('共享卡演练账套乙', 3)
+        # 这两本账的**名字**也要带出去：演练界面上的归属下拉列的是**账套名**
+        # （不是 id），断言要对着名字说话。
+        sharedcard_book_name = '共享卡演练账套甲'
+        sharedcard_other_name = '共享卡演练账套乙'
+        sharedcard_book_id = make_book(sharedcard_book_name, 2)
+        sharedcard_other_id = make_book(sharedcard_other_name, 3)
 
         # 共享卡演练账套甲**先记一笔**：2026-09-12 代扣个人所得税 9,780
         # （贷 1002 银行存款）。
@@ -125,29 +129,32 @@ def main():
         # 不是另写一份演练用的替身 —— 浏览器里跑的那份必须是将来装到用户
         # 机器上的那一份。
         #
-        # **插件源码不在 git 里**（/plugins/ 是 gitignore 的，见 .gitignore
-        # 第 104 行）：干净 checkout 里没有它。那就**跳过这一段**，而不是让
-        # 整条演练失败 —— 但要**大声**跳过：悄悄少跑一段场景比红着更坏
-        # （红着会有人来看，悄悄少跑没人知道）。
+        # **源码入库了**（2026-11-05 起 plugins/com.cwq.sharedcard/ 受 git 追踪）：
+        # 干净 checkout 里**一定有**它。于是「源码不在」不再是「本机环境差异」，
+        # 而是**仓库坏了** —— 所以这里**直接失败**，不再跳过。
+        #
+        # **为什么不再跳过**：这段场景在源码缺失时是整段跳过的 —— CI 依然全绿，
+        # 而「共享卡能不能真的装上、真的跑通」这件事**一次都没验过**。改成硬失败
+        # 之后，改一次 .gitignore 就能被立刻看见。
         sharedcard_source = ROOT/'plugins/com.cwq.sharedcard'
+        if not sharedcard_source.is_dir():
+            raise SystemExit(
+                '共享卡插件源码不在仓库里：plugins/com.cwq.sharedcard 受 git 追踪，'
+                '缺失说明 .gitignore 或工作区出了问题 —— 这段场景不能跳过')
         sharedcard_path = temporary/'sharedcard.cwp'
-        sharedcard = None
-        if sharedcard_source.is_dir():
-            sharedcard = build(sharedcard_source, temporary/'key.pem', 'browser-test', sharedcard_path)
-        else:
-            print('· 跳过共享卡场景：干净 checkout 里没有 plugins/com.cwq.sharedcard'
-                  '（插件不入库，见 .gitignore）—— 这段场景**没有跑**')
+        sharedcard = build(sharedcard_source, temporary/'key.pem', 'browser-test', sharedcard_path)
         api_port, web_port = free_port(), free_port()
         env = dict(os.environ, PLUGIN_ROOT=str(temporary/'plugins'), PLUGIN_TRUSTED_KEYS=json.dumps(keys), CWQ_API_WORKERS='2')
         state_file = temporary/'state.json'
         state_file.write_text(json.dumps({'url': f'http://127.0.0.1:{web_port}', 'password': password, 'bookId': book_id, 'otherBookId': other_id,
             # 共享卡**自己的**两本账：不与别的场景共用，余额断言才成立得了。
             'sharedcardBookId': sharedcard_book_id, 'sharedcardOtherBookId': sharedcard_other_id,
+            'sharedcardBookName': sharedcard_book_name, 'sharedcardOtherBookName': sharedcard_other_name,
             # 对账单样例：真实的民生银行 Excel（5 行，收入支出都有）。
             'statementFixture': str(ROOT/'backend/tests/fixtures/statements/cmbc_xlsx.xlsx'),
             'packages': [{'id':normal['id'], 'path':str(package_path)}, {'id':failed['id'], 'path':str(failed_path)},
                          {'id':csv_plugin['id'], 'path':str(csv_path)}]
-                         + ([{'id':sharedcard['id'], 'path':str(sharedcard_path)}] if sharedcard else [])}))
+                         + [{'id':sharedcard['id'], 'path':str(sharedcard_path)}]}))
         def start_backend():
             log = (temporary/('backend-'+str(len(handles))+'.log')).open('w')
             handles.append(log)

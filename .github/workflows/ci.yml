@@ -593,6 +593,32 @@ jobs:
           npm ci
           pnpm --dir frontend install --frozen-lockfile
           npx playwright install --with-deps chromium
+      # 共享卡的 backend/main.py 与 frontend/index.js 是**构建产物**，连同生成物
+      # 一起入了库。这道闸门保证它们**没有漂移** —— 也就是「入库的那份」与
+      # 「tools/ 里那些源现在组装出来的那份」逐字相同。
+      #
+      # **为什么连跑两次**：一次只证明「构建出来的等于入库的」；两次才连**幂等**
+      # 一起证明（第二次若又改了字节，第一次的产物就不是稳定的）。
+      #
+      # **为什么放在这场演练之前**：这场演练装的是**真的那个 .cwp**，而它是从
+      # ``plugins/com.cwq.sharedcard`` 打包出来的 —— 生成物漂了，演练验的就是
+      # 一份与源不一致的构件，验了等于没验。
+      - name: 插件源码已入库，且构建产物没有漂移
+        run: |
+          # 源码必须真的**受追踪**。只查 working tree 是不够的：被 gitignore
+          # 的目录在干净 checkout 里是空的，那道「逐字一致」会平凡地通过。
+          test -n "$(git ls-files plugins/com.cwq.periodic plugins/com.cwq.sharedcard)" \
+            || { echo "::error::插件源码没有被 git 追踪"; exit 1; }
+          python3 tools/build_sharedcard_plugin.py
+          python3 tools/build_sharedcard_plugin.py
+          # --porcelain 把「被改了」与「多出来的新文件」都算上：
+          # 只看 git diff 会漏掉构建新写出来的文件。
+          status=$(git status --porcelain -- plugins/com.cwq.sharedcard)
+          if [ -n "$status" ]; then
+            echo "::error::共享卡插件的构建产物与入库版本不一致："
+            echo "$status"
+            exit 1
+          fi
       - name: 构建并执行真实浏览器演练
         run: |
           pnpm --dir frontend build

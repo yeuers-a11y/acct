@@ -1,0 +1,1017 @@
+"""周期记账：每月固定支出按规则自动生成凭证。
+
+SDK 1.2.0。后端入口必须是单文件：宿主用 spec_from_file_location 独立加载
+backend/main.py，插件自身没有 sys.path，兄弟模块导入不可用。
+
+三条触发路径共用同一套幂等引擎：
+- 宿主定时任务 ``monthly_posting``（每日 07:17 北京时间，扫全部账套的当月到期规则）；
+- 页面手动执行（用户点「记账」，可指定月份补记）；
+- on_period_close 结账钩子自动补记漏掉的月份。
+
+宿主把定时任务**按用户**调用：每个 active 且持有未撤销插件授权的账号各调一次，
+``task.scope`` 恒为 ``per_user``。因此同一本账可能被多个用户各跑一遍，本插件靠
+台账的业务唯一键（而不是 ``task.idempotency_key``）挡住重复 —— 幂等键只保证
+同一用户同一次运行不重放，跨用户重复记账要靠业务键，这也是宿主规范明确要求
+的。任务按**至少一次**语义执行：进程崩溃后租约过期重领，连已经成功的用户也会
+再调一次，所以幂等不能依赖「只会被调一次」。
+
+**每条规则每个自然月最多成功记账一次**，这是本插件最硬的约束，由两层闸门保证：
+
+1. 执行前先查台账。命中就把这条规则算作「已记账」直接跳过，不进凭证流程。
+2. 台账表 ``(book_id, rule_id, period_year, period_month)`` 上有唯一约束。
+   第一层是「先查后写」，两个触发器在同一时刻命中同一条规则时仍可能双双通过
+   检查；真正挡住的是这一层 —— 第二条插入会被数据库拒绝，凭证不会重复生成。
+
+因此手动执行、定时任务与结账钩子可以同时开着：先跑哪个都只记一次，后跑的会
+看到「本月已记账」而跳过。
+
+凭证一律由宿主创建（voucher_batch_create），插件不碰凭证表，也就不涉及过账、
+编号和反记账这些必须由宿主护栏守住的规则。生成的凭证是 UNPOSTED，由用户照常
+记账 —— 自动过账会跳过「上一期是否已结账」「号段是否整齐」这些宿主校验，
+在这些前提不成立时把凭证写进不该写的期间。
+"""
+import re
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
+
+from fastapi import HTTPException
+
+RULE_TABLE = "plugin_769c8e79a72c_rule"
+RUN_TABLE = "plugin_769c8e79a72c_run"
+MARK = "cwq_periodic"
+RULES_VERSION = "periodic-v1"
+
+# 宿主调度器以 Asia/Shanghai 为业务时区，插件的「这个月」必须和它一致。
+# 用固定 +08:00 而不是 ZoneInfo：中国自 1991 年起不再使用夏令时，两者等价，
+# 但精简容器镜像常常没装 tzdata，ZoneInfo 会在运行时抛异常。
+BUSINESS_TZ = timezone(timedelta(hours=8))
+
+START_LABEL_RE = re.compile(r"(\d{4})-(\d{1,2})")
+
+MAX_RULES = 200
+MAX_ENTRIES = 20
+ENTRY_SUMMARY_MAX = 256
+REMARK_MAX = 120
+
+
+# --------------------------------------------------------------------------
+# 基础工具
+# --------------------------------------------------------------------------
+
+def _text(value):
+    if value is None:
+        return ""
+    return str(value).replace("\n", " ").replace("\r", " ").strip()
+
+
+def _money(value):
+    return str(Decimal(value).quantize(Decimal("0.01")))
+
+
+def _decimal(value):
+    """把用户输入的金额读成两位小数的 Decimal；非法输入直接报错，不猜。"""
+    if isinstance(value, bool):
+        raise HTTPException(422, "金额格式不正确")
+    if isinstance(value, (int, float, Decimal)):
+        raw = Decimal(str(value))
+    else:
+        text = _text(value).replace(",", "").replace("，", "").replace("¥", "").replace("￥", "")
+        text = text.replace("元", "").strip()
+        if not text:
+            raise HTTPException(422, "金额不能为空")
+        try:
+            raw = Decimal(text)
+        except InvalidOperation:
+            raise HTTPException(422, "金额「%s」不是有效数字" % text[:20])
+    if not raw.is_finite():
+        raise HTTPException(422, "金额必须是有限数字")
+    if raw <= 0:
+        raise HTTPException(422, "金额必须大于 0（费用支出为正数，方向由分录借贷决定）")
+    if raw != raw.quantize(Decimal("0.01")):
+        raise HTTPException(422, "金额最多两位小数")
+    if abs(raw) >= Decimal("1000000000"):
+        raise HTTPException(422, "金额过大")
+    return raw
+
+
+def _fail(message, status=422):
+    raise HTTPException(status, message)
+
+
+def _period_label(year, month):
+    return "%d年%d月" % (year, month)
+
+
+def _month_end(year, month):
+    """当月最后一天：2 月按闰年判定，4/6/9/11 月 30 天。"""
+    if month == 12:
+        return date(year, 12, 31)
+    return date(year, month + 1, 1) - timedelta(days=1)
+
+
+def _resolve_day(year, month, day):
+    """把「每月第 N 天」落到具体日期。
+
+    31 号在 2 月、30 号在 2 月都不存在。这里取当月最后一天，而不是跳过这个月：
+    规则写的是「每月都记」，用户写 31 号时期待的是 2 月也有一笔（对 28 天的月份
+    而言就是月末那天）。跳过会让 2 月静默漏记，而漏记比日期偏移更难发现。
+    """
+    last = _month_end(year, month)
+    if day >= last.day:
+        return last
+    return date(year, month, day)
+
+
+def _today():
+    """业务时区的今天。
+
+    不能用 ``date.today()``：那取的是插件 worker 进程所在容器的本地时区。容器
+    常驻 UTC 时，北京时间 07:17 的定时任务在 UTC 里还是「昨天 23:17」，跨月
+    的头几天会记到上一个月去。宿主调度器已经把业务时区定为 Asia/Shanghai，
+    插件这边必须跟它对齐。
+    """
+    return datetime.now(BUSINESS_TZ).date()
+
+
+def _shift_month(year, month, delta):
+    """年月平移，跨年自动进位。delta 为负表示往前推。"""
+    index = (year * 12 + (month - 1)) + delta
+    return index // 12, index % 12 + 1
+
+
+def _year_month(payload):
+    """目标年月。缺省是当前月 —— 页面不选月份时，执行的就是「这个月」。"""
+    today = _today()
+    raw_year, raw_month = payload.get("year"), payload.get("month")
+    try:
+        year = int(raw_year) if raw_year not in (None, "") else today.year
+        month = int(raw_month) if raw_month not in (None, "") else today.month
+    except (TypeError, ValueError):
+        _fail("年月格式不正确")
+    if not 1 <= month <= 12:
+        _fail("月份要在 1 到 12 之间")
+    if not 1970 <= year <= 2999:
+        _fail("年份超出合理范围")
+    return year, month
+
+
+# --------------------------------------------------------------------------
+# 摘要与附言里的变量
+# --------------------------------------------------------------------------
+
+# 写法是 ``{名字}``，和报销插件的 ``{sheet}`` / ``{title}`` 一套习惯。
+#
+# **变量按「记账月份」算，不按「今天」算。** 3 月去补记 2 月的凭证时，``{上月}``
+# 指的是 2 月的上一个月（1 月），不是 3 月的上一个月 —— 变量跟着这张凭证要记的
+# 那个月走。同一条规则 4 月才被补记，摘要必须和当初 3 月自动生成的那张一模一样，
+# 否则补出来的凭证和自动生成的那张对不上，账自然也对不上。
+TOKEN_RE = re.compile(r"\{([^{}]{1,40})\}")
+
+# 月份基准：名字、相对记账月份的偏移、说明
+MONTH_BASES = (
+    ("本月", 0, "记账的当月"),
+    ("上月", -1, "记账当月的上一个月"),
+    ("下月", 1, "记账当月的下一个月"),
+    ("上上月", -2, "记账当月的上两个月"),
+)
+
+# 年份基准：名字、相对记账年份的偏移、说明
+YEAR_BASES = (
+    ("本年", 0, "记账的当年"),
+    ("去年", -1, "记账的上一年"),
+    ("明年", 1, "记账的下一年"),
+)
+
+
+def _ymd(value):
+    """紧凑日期 YYYYMMDD。
+
+    不用 ``strftime``：它跟着平台与区域设置走，容器里换个 locale 就可能写出
+    别的格式，而凭证摘要是要拿去对账的。
+    """
+    return "%04d%02d%02d" % (value.year, value.month, value.day)
+
+
+def _variable_catalog(year, month, rule=None, voucher_date=None):
+    """变量表：名字、取值、说明。
+
+    **这份表是变量的唯一来源** —— 取值、页面给用户看的清单、模板解析全都从它
+    派生，不另写一份。清单和解析一旦分成两处，迟早会对不上：对不上的那一份
+    是在替用户改账。
+    """
+    items = []
+    for base, delta, desc in MONTH_BASES:
+        base_year, base_month = _shift_month(year, month, delta)
+        start = date(base_year, base_month, 1)
+        end = _month_end(base_year, base_month)
+        items.append({"name": base, "value": "%04d%02d" % (base_year, base_month),
+                      "desc": desc + "（紧凑年月）"})
+        items.append({"name": base + "起", "value": _ymd(start), "desc": desc + "第一天"})
+        items.append({"name": base + "止", "value": _ymd(end), "desc": desc + "最后一天"})
+        items.append({"name": base + "区间", "value": "%s-%s" % (_ymd(start), _ymd(end)),
+                      "desc": desc + "完整区间"})
+    for base, delta, desc in YEAR_BASES:
+        base_year = year + delta
+        items.append({"name": base, "value": "%04d" % base_year, "desc": desc + "（年）"})
+        items.append({"name": base + "起", "value": "%04d0101" % base_year, "desc": desc + "第一天"})
+        items.append({"name": base + "止", "value": "%04d1231" % base_year, "desc": desc + "最后一天"})
+        items.append({"name": base + "区间", "value": "%04d0101-%04d1231" % (base_year, base_year),
+                      "desc": desc + "完整区间"})
+    items.append({"name": "期间", "value": _period_label(year, month), "desc": "记账月份的文字写法"})
+    if voucher_date is not None:
+        items.append({"name": "凭证日期", "value": voucher_date.isoformat(), "desc": "这张凭证的日期"})
+        items.append({"name": "凭证年月日", "value": _ymd(voucher_date), "desc": "凭证日期的紧凑写法"})
+    if rule is not None:
+        items.append({"name": "规则名", "value": _text(rule.get("name")), "desc": "这条规则的名称"})
+    return items
+
+
+def _resolve_template(template, values):
+    """把模板里的 ``{变量}`` 换成实际取值。
+
+    未知变量**原样留着**：把用户写的字面括号吃掉、或整条摘要退化成兜底文本，
+    都是在替他改账。返回 (替换后的文本, 未知变量名列表)，让页面把「这里可能
+    写错了」说出来，而不是让错误悄悄进凭证。
+    """
+    unknown = []
+
+    def replace(match):
+        name = match.group(1).strip()
+        if name in values:
+            return values[name]
+        unknown.append(name)
+        return match.group(0)
+
+    return TOKEN_RE.sub(replace, _text(template)), unknown
+
+
+# --------------------------------------------------------------------------
+# 规则读取与规整
+# --------------------------------------------------------------------------
+
+def _clean_entry(raw, problems):
+    """规整一条分录模板。
+
+    存科目**编码**而非 id：规则要跨账套复用，执行时才按当前账套的科目表解析。
+    """
+    if not isinstance(raw, dict):
+        return None
+    code = _text(raw.get("code"))
+    direction = _text(raw.get("direction")).upper()
+    if direction not in ("DEBIT", "CREDIT"):
+        problems.append("每条分录都要选择借方或贷方")
+        return None
+    if not code:
+        problems.append("每条分录都要选择科目")
+        return None
+    try:
+        amount = _decimal(raw.get("amount"))
+    except HTTPException as exc:
+        problems.append("分录「%s」%s" % (code, exc.detail))
+        return None
+    return {"code": code, "direction": direction, "amount": _money(amount),
+            "summary": _text(raw.get("summary"))[:ENTRY_SUMMARY_MAX]}
+
+
+def _clean_entries(raw):
+    """收敛分录模板，并在保存时就验借贷平衡。
+
+    借贷合计相等放在这里而不是等执行时才报错：规则是用户自己一次填完的，
+    保存时告诉他「借方 3000、贷方 2500，差 500」，比等到下月自动记账跑起来
+    才在执行记录里看到一行失败要好得多。
+    """
+    if not isinstance(raw, list) or not raw:
+        _fail("每条规则至少要一条分录")
+    if len(raw) > MAX_ENTRIES:
+        _fail("一条规则最多 %d 条分录" % MAX_ENTRIES)
+    problems = []
+    entries = [entry for entry in (_clean_entry(item, problems) for item in raw) if entry]
+    if problems:
+        _fail(problems[0])
+    debits = [entry for entry in entries if entry["direction"] == "DEBIT"]
+    credits = [entry for entry in entries if entry["direction"] == "CREDIT"]
+    if not debits:
+        _fail("分录里至少要有一条借方")
+    if not credits:
+        _fail("分录里至少要有一条贷方")
+    debit = sum(Decimal(entry["amount"]) for entry in debits)
+    credit = sum(Decimal(entry["amount"]) for entry in credits)
+    if debit != credit:
+        _fail("借方合计 %s 与贷方合计 %s 不相等，差 %s，请调整金额后再保存"
+              % (_money(debit), _money(credit), _money(abs(debit - credit))))
+    return entries
+
+
+def _clean_rule(payload, existing=None):
+    """把前端提交收敛成一条完整规则。existing 用于编辑时保留 id 之外的全部字段。"""
+    if not isinstance(payload, dict):
+        _fail("规则内容不合法")
+    name = _text(payload.get("name"))[:120]
+    if not name:
+        _fail("请填写规则名称")
+    day = payload.get("day_of_month")
+    try:
+        day = int(day)
+    except (TypeError, ValueError):
+        _fail("请填写凭证日期（每月 1 到 31 号）")
+    if not 1 <= day <= 31:
+        _fail("凭证日期要在每月 1 到 31 号之间")
+    entries = _clean_entries(payload.get("entries"))
+    # 规则上仍留一个「金额」：它是借方合计，即这张凭证的总额，列表页和执行台账
+    # 按它展示。来源改成由分录算出来，页面上不再单独填，避免两处数字对不上。
+    amount = sum(Decimal(entry["amount"]) for entry in entries if entry["direction"] == "DEBIT")
+    remark = _text(payload.get("remark"))[:REMARK_MAX]
+    attachments = payload.get("attachments")
+    if not isinstance(attachments, int) or isinstance(attachments, bool):
+        attachments = 1
+    attachments = max(0, min(attachments, 99))
+    enabled = payload.get("enabled") is not False
+
+    start_label = _label(payload.get("start_label"), "起始年月")
+    end_label = _label(payload.get("end_label"), "结束年月")
+    if start_label and end_label and end_label < start_label:
+        _fail("结束年月不能早于起始年月")
+    return {
+        "name": name,
+        "day_of_month": day,
+        "amount": _money(amount),
+        "entries": entries,
+        "remark": remark,
+        "attachments": attachments,
+        "enabled": enabled,
+        "start_label": start_label,
+        "end_label": end_label,
+        "note": _text(payload.get("note"))[:200],
+        "sort_no": int(payload.get("sort_no") or 0),
+    }
+
+
+def _label(raw, title):
+    """规整成 YYYY-MM；空值表示不限。写错格式直接报错，不静默忽略 ——
+    一个被静默忽略的起始年月会让规则悄悄少记几个月。"""
+    text = _text(raw).replace("/", "-").replace("年", "-").replace("月", "")
+    text = text.strip().strip("-")
+    if not text:
+        return ""
+    match = START_LABEL_RE.fullmatch(text)
+    if not match:
+        _fail("%s请用 YYYY-MM 格式，例如 2026-01" % title)
+    year, month = int(match.group(1)), int(match.group(2))
+    if not 1 <= month <= 12:
+        _fail("%s的月份要在 1 到 12 之间" % title)
+    return "%04d-%02d" % (year, month)
+
+
+def _rules_of(ctx, book_id):
+    rows = ctx.data.read(RULE_TABLE, book_id=book_id, limit=MAX_RULES + 1)
+    return sorted(rows, key=lambda row: (row.get("sort_no") or 0, row.get("id") or 0))
+
+
+def _rule_row(ctx, book_id, rule_id):
+    for row in ctx.data.read(RULE_TABLE, book_id=book_id, limit=MAX_RULES + 1):
+        if row.get("id") == rule_id:
+            return row
+    return None
+
+
+def _rule_active(row, year, month):
+    """规则是否覆盖该年月。区间为空表示不限。
+
+    比较用 YYYY-MM 字符串：定长零填充的年月串字典序即时间序，比拆成整数比较
+    更不容易写错，也不会因为闰年之类的边界搞反。
+    """
+    if row.get("enabled") is False:
+        return False
+    label = "%04d-%02d" % (year, month)
+    start = _text(row.get("start_label"))
+    end = _text(row.get("end_label"))
+    if start and label < start:
+        return False
+    if end and label > end:
+        return False
+    return True
+
+
+# --------------------------------------------------------------------------
+# 凭证构造
+# --------------------------------------------------------------------------
+
+def _resolve_subjects(ctx, book_id, rules):
+    """把规则里的科目编码批量换成当前账套的 subject_id。
+
+    同一编码只报一次问题，并区分「不存在」「已停用」「不是末级」：只说「找不到」
+    的话，用户不知道该去建科目还是去启用它。
+    """
+    index = {_text(subject["code"]): subject for subject in ctx.subject_read(book_id)}
+    wanted = []
+    for row in rules:
+        for entry in (row.get("entries") or []):
+            code = _text(entry.get("code"))
+            if code and code not in wanted:
+                wanted.append(code)
+    resolved, problems = {}, []
+    for code in wanted:
+        subject = index.get(code)
+        label = "%s %s" % (code, _text(subject.get("name"))) if subject else code
+        if subject is None:
+            problems.append("科目编码 %s 在本账套不存在" % code)
+            continue
+        if not subject.get("active"):
+            problems.append("科目 %s 已停用，不能记账" % label)
+            continue
+        if not subject.get("is_leaf"):
+            problems.append("科目 %s 不是末级科目，不能记账" % label)
+            continue
+        resolved[code] = subject["id"]
+    return resolved, problems
+
+
+def _build_draft(ctx, row, resolved, year, month):
+    """把一条规则展开成目标月份的凭证草稿。
+
+    每条分录带自己的金额和摘要，方向由规则模板决定：借方是费用，贷方是付款
+    账户。凭证日期取规则里「每月第 N 天」在该月的实际日期。
+
+    摘要的兜底值由 auto_summary 一处算出来给两处用：凭证抬头和每条分录都拿
+    它。这样「留空时摘要长什么样」只有一个答案，不会出现抬头带月份、分录
+    不带月份的对不上 —— 分录摘要是要进明细账摘要列的，核对时对不上很扎眼。
+
+    摘要与附言里的 ``{变量}`` 在这里才展开：变量跟着**这张凭证要记的月份**
+    走，所以同一条规则在哪个月被补记，出来的摘要都一样。
+
+    返回 (草稿, 问题, 提醒)。草稿是**纯粹的凭证载荷** —— 提醒不混进去，
+    免得依赖宿主「忽略多余字段」这种隐含行为。
+    """
+    day = int(row.get("day_of_month") or 1)
+    when = _resolve_day(year, month, day)
+    auto_summary = "%s %s" % (_period_label(year, month), _text(row.get("name")))
+    values = {item["name"]: item["value"]
+              for item in _variable_catalog(year, month, row, when)}
+    warnings = []
+    entries = []
+    for entry in row.get("entries") or []:
+        code = _text(entry.get("code"))
+        subject_id = resolved.get(code)
+        if subject_id is None:
+            continue
+        try:
+            amount = _decimal(entry.get("amount"))
+        except HTTPException:
+            return None, "分录「%s」没有有效金额，请重新编辑这条规则" % (code or "未命名")
+        summary, unknown = _resolve_template(entry.get("summary"), values)
+        if unknown:
+            warnings.append("分录「%s」的摘要里 {%s} 不是已知变量，会原样写进凭证"
+                            % (code, unknown[0]))
+        entries.append({
+            "subject_id": subject_id,
+            "direction": entry.get("direction"),
+            "amount": _money(amount),
+            # 展开后的文本可能比存进去的长（一个变量替换掉一串字符），所以
+            # 截断要落在展开之后。
+            "summary": (summary or auto_summary)[:ENTRY_SUMMARY_MAX],
+            "aux_ref": {MARK: {"rule": _text(row.get("name")), "period": _period_label(year, month)}},
+        })
+    if not entries:
+        return None, "分录的科目都没有解析成功"
+    debit = sum(Decimal(item["amount"]) for item in entries if item["direction"] == "DEBIT")
+    credit = sum(Decimal(item["amount"]) for item in entries if item["direction"] == "CREDIT")
+    if debit != credit:
+        # 保存时已经验过一次平衡，走到这里说明有分录的科目在别的账套解析不出来，
+        # 被 _resolve_subjects 丢掉了 —— 少一条分录余额就对不上了。
+        return None, "借方合计 %s 与贷方合计 %s 不相等" % (_money(debit), _money(credit))
+    remark, unknown = _resolve_template(row.get("remark"), values)
+    if unknown:
+        warnings.append("附言里 {%s} 不是已知变量，会原样写进凭证" % unknown[0])
+    return {
+        "voucher_date": when.isoformat(),
+        "remark": (remark or auto_summary)[:REMARK_MAX],
+        "attachments": int(row.get("attachments") or 0),
+        "entries": entries,
+    }, "", warnings
+
+
+# --------------------------------------------------------------------------
+# 执行引擎
+# --------------------------------------------------------------------------
+
+def _runs_of(ctx, book_id, rule_ids=None):
+    """读执行台账，按账套一次读全（data.read 单次上限 500 行）。
+
+    幂等的判断键是 **(规则, 年, 月)** 而不是期间序号：插件读不到宿主的 period
+    表，拿不到可靠的 period_ord，而年月是用户自己指定、宿主校验过必然存在的
+    东西。用年月做键，跨年度、账套起始年不同的情形下都不会错判。
+    """
+    rows = ctx.data.read(RUN_TABLE, book_id=book_id, limit=500)
+    if rule_ids is not None:
+        wanted = set(rule_ids)
+        rows = [row for row in rows if row.get("rule_id") in wanted]
+    return {(row.get("rule_id"), int(row.get("period_year") or 0), int(row.get("period_month") or 0)): row
+            for row in rows}
+
+
+def _plan(ctx, book_id, year, month, only=None, include_done=False):
+    """算出这个月该生成哪些凭证，返回 (计划, 跳过的规则, 问题)。
+
+    这里不碰任何宿主数据，只做规则判断，所以页面可以在生成前先给人看一遍。
+
+    这里**没有**「未到记账日就不记」的闸门。规则里的「每月第几天」只决定**凭证
+    日期写成哪天**，不决定什么时候生成这张凭证：租约定在 25 号交，1 号就该把
+    11 月这张凭证准备好（日期仍写 11-25），而不是拖到 25 号才生成。手工记账、
+    定时任务、结账补记三条路因此是同一个口径 —— 差在哪个月该补，就补哪个。
+    """
+    rules = _rules_of(ctx, book_id)
+    if only:
+        wanted = set(only)
+        rules = [row for row in rules if row.get("id") in wanted]
+    if not rules:
+        return [], [], ["这个账套还没有周期规则"]
+    active = [row for row in rules if _rule_active(row, year, month)]
+    if not active:
+        return [], [], ["没有规则覆盖 %s（检查规则的启用状态和起止年月）" % _period_label(year, month)]
+    runs = _runs_of(ctx, book_id, [row.get("id") for row in active])
+    resolved, problems = _resolve_subjects(ctx, book_id, active)
+    plan, skipped = [], []
+    for row in active:
+        key = (row.get("id"), year, month)
+        draft, problem, warnings = _build_draft(ctx, row, resolved, year, month)
+        if draft is None:
+            skipped.append({"id": row.get("id"), "name": _text(row.get("name")), "reason": problem})
+            continue
+        record = runs.get(key)
+        if record is not None and not include_done:
+            skipped.append({"id": row.get("id"), "name": _text(row.get("name")),
+                            "reason": "%s 已记账（凭证号 %s）" % (_period_label(year, month),
+                                                     _text(record.get("voucher_no")) or "未知"),
+                            "done": True, "run_id": record.get("id")})
+            continue
+        plan.append({"rule": row, "draft": draft, "run": record, "warnings": warnings})
+    return plan, skipped, problems
+
+
+def _missing_months(ctx, book_id, today, until=None, max_months=4):
+    """算出每条规则还缺哪些月份，返回 [(规则 id, 年, 月), ...]。
+
+    两条触发路径（定时任务、结账钩子）共用这一个口径，避免两边的补记范围各说
+    各话。最要紧的一条：**缺口只从「上一次记账之后」找**。
+
+    从没记过账、也没填起始年月的规则只补当月（``until`` 覆盖到当月时）。凭空
+    往前推月份补房租比不补危险得多 —— 用户刚配好规则就让系统一次生成四个月
+    凭证，这四张都得手工删掉。而用户填了起始年月（"2026-08" 起）就说明他确实
+    要这几个月，从那个月补起才对。
+
+    ``until`` 是补记的上界。定时任务传到当月；结账钩子传到**上一个月** ——
+    刚封的那个月已经锁了，往它上面写只会得到一条「已结账，不能记账」的失败
+    记录，而当月尚未到期或尚未记账本来就该由每日任务去管，不该由结账动作触发。
+
+    回补上限是 4 个月（当月 + 往前 3 个）。停用半年后再打开，系统不该一口气
+    生成半年的凭证；没补上的那几个月会在执行记录里看到，页面手动指定月份补。
+    """
+    done_by_rule = {}
+    for row in ctx.data.read(RUN_TABLE, book_id=book_id, limit=500):
+        done_by_rule.setdefault(row.get("rule_id"), set()).add(
+            (int(row.get("period_year") or 0), int(row.get("period_month") or 0)))
+    this_month = (today.year, today.month)
+    limit = until or this_month
+    missing = []
+    for row in _rules_of(ctx, book_id):
+        if row.get("enabled") is False:
+            continue
+        rule_id = row.get("id")
+        done = done_by_rule.get(rule_id) or set()
+        pending = []
+        if done:
+            cursor = max(done)
+        else:
+            parsed = START_LABEL_RE.fullmatch(_text(row.get("start_label")))
+            if parsed is None:
+                # 从没记过账，又没说从哪个月开始：只做当月，不猜。
+                if limit >= this_month and _rule_active(row, *this_month):
+                    pending.append(this_month)
+                missing.extend((rule_id, year, month) for year, month in pending)
+                continue
+            cursor = (int(parsed.group(1)), int(parsed.group(2)))
+            if cursor <= limit and _rule_active(row, cursor[0], cursor[1]):
+                # 用户声明的起始月本身就要记（此前一直没记，这本身就是缺口）。
+                pending.append(cursor)
+        while len(pending) < max_months:
+            year, month = _shift_month(cursor[0], cursor[1], 1)
+            if (year, month) > limit:
+                break
+            cursor = (year, month)
+            if (year, month) in done:
+                continue
+            if not _rule_active(row, year, month):
+                break
+            pending.append((year, month))
+        missing.extend((rule_id, year, month) for year, month in pending)
+    return missing
+
+
+def _execute(ctx, book_id, year, month, only, trigger):
+    """执行计划里的规则，每条规则每月至多成功一次。
+
+    顺序是**先占台账，再建凭证**，这是幂等能真正生效的关键：
+
+    台账的 ``(book_id, rule_id, period_year, period_month)`` 唯一约束就是闸门。
+    如果先建凭证后写台账，两个触发器（定时任务与手动执行）在同一刻命中同一条
+    规则时，双方都可能在对方写入之前通过「查台账」，结果记两遍账。改成先插台账
+    之后，第二个执行者会在这里撞唯一约束失败，被当成「本月已记」跳过，凭证
+    流程根本不会走到。
+
+    这条唯一约束同时挡住了**跨用户重复**：宿主按用户逐个调用任务时，多个账号
+    会对同一本账各跑一遍，只有第一个真正生成凭证，其余都被它挡在外面。
+
+    占位成功后再调宿主建凭证；建失败就把占位删掉，让这个月还能重试 —— 否则
+    一条配置写错的规则会把这个月永久「占住」，改好了也记不上。
+    """
+    plan, skipped, problems = _plan(ctx, book_id, year, month, only)
+    created, failed = [], []
+    if problems:
+        return {"created": created, "skipped": skipped, "failed": failed, "problems": problems}
+    for item in plan:
+        row, draft = item["rule"], item["draft"]
+        rule_id = row.get("id")
+        # 先占位。唯一约束在这里生效：撞了就说明这个月已经有执行者了。
+        try:
+            claimed = ctx.data.insert(RUN_TABLE, {
+                "rule_id": rule_id,
+                "period_year": year,
+                "period_month": month,
+                "voucher_id": None,
+                "voucher_no": "",
+                "voucher_date": draft["voucher_date"],
+                "amount": row.get("amount"),
+                "trigger": trigger,
+                "remark": "%s %s %s" % (_period_label(year, month), _text(row.get("name")), trigger),
+            }, book_id=book_id)
+        except Exception:
+            # 唯一约束冲突 = 这个月已经记过。读回那一行，把凭证号报给用户，
+            # 免得页面上只显示一句没有指向的「失败」。
+            record = _runs_of(ctx, book_id, [rule_id]).get((rule_id, year, month))
+            if record is not None:
+                skipped.append({"id": rule_id, "name": _text(row.get("name")),
+                                "reason": "%s 已记账（凭证号 %s）" % (_period_label(year, month),
+                                                         _text(record.get("voucher_no")) or "生成中"),
+                                "done": True, "run_id": record.get("id")})
+            else:
+                failed.append({"id": rule_id, "name": _text(row.get("name")),
+                               "reason": "占用本月记账名额失败，请稍后重试"})
+            continue
+        # 占位成功，建凭证。
+        try:
+            vouchers = ctx.voucher_batch_create(book_id, [draft])
+        except HTTPException as exc:
+            ctx.data.delete(RUN_TABLE, claimed["id"], book_id=book_id)
+            failed.append({"id": rule_id, "name": _text(row.get("name")), "reason": _detail(exc)})
+            continue
+        except (ValueError, ArithmeticError) as exc:
+            ctx.data.delete(RUN_TABLE, claimed["id"], book_id=book_id)
+            failed.append({"id": rule_id, "name": _text(row.get("name")), "reason": str(exc)[:200]})
+            continue
+        voucher = vouchers[0] if vouchers else {}
+        try:
+            ctx.data.update(RUN_TABLE, claimed["id"], {
+                "voucher_id": voucher.get("id"),
+                "voucher_no": _text(voucher.get("voucher_no")),
+            }, book_id=book_id)
+        except Exception as exc:  # 凭证已建、台账回填失败：明确报出，不静默
+            failed.append({"id": rule_id, "name": _text(row.get("name")),
+                           "reason": "凭证已生成（%s），但台账回填失败：%s；"
+                                     "本月不会重复记账，请到「执行记录」核对凭证号"
+                                     % (_text(voucher.get("voucher_no")) or "?", str(exc)[:120])})
+            continue
+        created.append({"id": rule_id, "name": _text(row.get("name")),
+                        "voucher_no": _text(voucher.get("voucher_no")),
+                        "voucher_id": voucher.get("id"),
+                        "amount": row.get("amount"), "voucher_date": draft["voucher_date"]})
+    if created:
+        ctx.audit_write("period_run")
+    return {"created": created, "skipped": skipped, "failed": failed, "problems": problems}
+
+
+def _detail(exc):
+    """把宿主的错误还原成人能读的一句话。
+
+    不用 ``getattr`` 取 detail：插件包的静态扫描把反射类调用列为不允许，
+    写在这里会让整个包在安装阶段被拒。HTTPException 一定有 detail，所以按
+    类型分支既安全又直白。
+    """
+    if isinstance(exc, HTTPException):
+        detail = exc.detail
+        if isinstance(detail, str):
+            return detail[:200]
+        if isinstance(detail, dict):
+            return (_text(detail.get("message")) or "宿主拒绝了这次记账")[:200]
+    return str(exc)[:200]
+    return str(exc)[:200]
+
+
+# --------------------------------------------------------------------------
+# 注册
+# --------------------------------------------------------------------------
+
+def register(registrar, ctx):
+    def chart(book_id: int):
+        ctx.book_read(book_id)
+        return ctx.subject_read(book_id)
+
+    def list_rules(book_id: int):
+        """规则 + 执行台账。前端一次拿全，切账套不再发第二个请求。"""
+        ctx.book_read(book_id)
+        rows = _rules_of(ctx, book_id)
+        runs = ctx.data.read(RUN_TABLE, book_id=book_id, limit=500)
+        return {
+            "rules": [_present(row) for row in rows],
+            "runs": [_present_run(row) for row in sorted(runs, key=lambda item: item.get("id") or 0, reverse=True)],
+            "max_rules": MAX_RULES,
+        }
+
+    def save_rule(book_id: int, payload: dict):
+        """新增或更新一条规则。写入 book 级表，需要账套写权限。"""
+        ctx.book_write(book_id)
+        ident = payload.get("id")
+        cleaned = _clean_rule(payload)
+        if ident is None:
+            rows = _rules_of(ctx, book_id)
+            if len(rows) >= MAX_RULES:
+                _fail("一个账套最多 %d 条周期规则" % MAX_RULES)
+            if any(_text(row.get("name")) == cleaned["name"] for row in rows):
+                _fail("这个账套已经有同名规则「%s」" % cleaned["name"])
+            created = ctx.data.insert(RULE_TABLE, cleaned, book_id=book_id)
+            ctx.audit_write("rule_created")
+            return _present(created)
+        ident = int(ident)
+        row = _rule_row(ctx, book_id, ident)
+        if row is None:
+            _fail("规则不存在，可能已被删除")
+        for other in _rules_of(ctx, book_id):
+            if other.get("id") != ident and _text(other.get("name")) == cleaned["name"]:
+                _fail("这个账套已经有同名规则「%s」" % cleaned["name"])
+        changed = ctx.data.update(RULE_TABLE, ident, cleaned, book_id=book_id)
+        ctx.audit_write("rule_updated")
+        return _present({**row, **cleaned, "id": ident, "updated": changed.get("updated")})
+
+    def delete_rule(book_id: int, rule_id: int):
+        ctx.book_write(book_id)
+        row = _rule_row(ctx, book_id, int(rule_id))
+        if row is None:
+            _fail("规则不存在")
+        runs = [item for item in ctx.data.read(RUN_TABLE, book_id=book_id, limit=500)
+                if item.get("rule_id") == int(rule_id)]
+        if runs:
+            _fail("这条规则已经在 %d 个月记过账，先在「执行记录」里撤销对应记录再删除"
+                  % len({(item.get("period_year"), item.get("period_month")) for item in runs}))
+        ctx.data.delete(RULE_TABLE, int(rule_id), book_id=book_id)
+        ctx.audit_write("rule_deleted")
+        return {"deleted": 1, "name": _text(row.get("name"))}
+
+    def preview(book_id: int, payload: dict):
+        """试算：只算不记。页面在执行前先让人看清楚这个月要生成什么。"""
+        ctx.book_read(book_id)
+        year, month = _year_month(payload)
+        plan, skipped, problems = _plan(ctx, book_id, year, month, only=payload.get("rule_ids"))
+        return {
+            "year": year, "month": month,
+            "plans": [_present_plan(item) for item in plan],
+            "skipped": skipped, "problems": problems,
+        }
+
+    def run(book_id: int, payload: dict):
+        """手动执行。目标月份默认取当前月，可显式指定以补记之前的月份。"""
+        ctx.book_write(book_id)
+        year, month = _year_month(payload)
+        only = payload.get("rule_ids")
+        if only is not None and (not isinstance(only, list) or not all(isinstance(i, int) for i in only)):
+            _fail("规则筛选参数不合法")
+        result = _execute(ctx, book_id, year, month, only, "manual")
+        result.update(year=year, month=month)
+        return result
+
+    def undo_run(book_id: int, run_id: int):
+        """撤销一条执行记录。
+
+        只删台账，**不动凭证**：凭证是账务事实，插件无权删。删完台账后这个月会
+        重新变成「可生成」，用户可以在凭证页自己决定那张凭证去留。
+        """
+        ctx.book_write(book_id)
+        run_id = int(run_id)
+        target = None
+        for row in ctx.data.read(RUN_TABLE, book_id=book_id, limit=500):
+            if row.get("id") == run_id:
+                target = row
+                break
+        if target is None:
+            _fail("执行记录不存在")
+        ctx.data.delete(RUN_TABLE, run_id, book_id=book_id)
+        ctx.audit_write("run_undone")
+        return {"deleted": 1, "rule_id": target.get("rule_id"),
+                "voucher_no": _text(target.get("voucher_no"))}
+
+    def on_period_close(event: dict):
+        """结账后补记漏掉的月份。
+
+        两个前提决定了这里能做什么、不能做什么：
+
+        1. 结账事件在**期间锁定之后**才发出（宿主先 ``p.locked = True`` 再发
+           事件），所以刚被封的那个月已经不能记账了。补记对象只能是**更早的
+           月份** —— 用户一般是在月底封账，而租金、管理费这类支出往往要到下个
+           月才补记凭证，正是这条路径的用武之地。
+        2. 钩子事件只带 ``period_id``，插件读不到宿主的 period 表，也拿不到该
+           期间的年月与序号。所以补哪些月份完全由**台账本身**决定（见
+           ``_missing_months``），年月直接存在台账行上，不用去猜账套的起始年。
+
+        补不上的月份（早于任何台账记录、超过回补上限）不会静默跳过：凭证创建
+        会被宿主以「已结账，不能记账」拒绝，失败原因落在规则的失败列表里，
+        页面下次打开就能看到。
+        """
+        book_id = event.get("book_id")
+        if not book_id:
+            return
+        try:
+            ctx.book_write(book_id)
+        except HTTPException:
+            # 结账人不一定有该账套的写权限；钩子失败不能连累结账（宿主已把
+            # 钩子包在 try 里，这里只是不再重复抛一次）。
+            return
+        today = _today()
+        # 只补到**上个月**：刚封的期间已经锁了，写进去必然被宿主拒绝；当月缺没
+        # 缺的，留给每日任务 —— 它在当月第一次跑的时候就会把当月补上。
+        year, month = _shift_month(today.year, today.month, -1)
+        for rule_id, gap_year, gap_month in _missing_months(ctx, book_id, today,
+                                                             until=(year, month)):
+            _execute(ctx, book_id, gap_year, gap_month, [rule_id], "catchup")
+
+    def monthly_posting(context):
+        """宿主定时任务：每天 07:17（北京时间）扫一次，把当月缺的规则补上。
+
+        任务的触发时间与规则里的凭证日期**无关**。凭证日期填 31 号的规则，在
+        当月 1 号这次扫描就会生成，日期照填的写（11 月没有 31 号就落到 11-30）。
+        之所以每天扫而不是每月一次，是为了让停机几天后恢复时能靠幂等闸门逐日
+        补齐，而不是整月漏掉。一天一次的成本只是几十行台账查询。
+
+        宿主把这个函数**按用户**调用：每个 active 且持有未撤销插件授权的账号
+        各调一次，``context.scope`` 恒为 ``per_user``，``context.user_id`` 是
+        本次对应的账号。所以这里的 ``ctx`` 只看得到**当前这个用户**有权访问的
+        账套，写凭证也以他的身份落审计 —— 插件不需要、也不该再去找一个统一的
+        「执行身份」，1.1 时代那个概念已经没有了。
+
+        多个人能访问同一本账时，他们都会跑到这条规则；真正挡住重复的是台账的
+        业务唯一键，不是宿主的 ``idempotency_key``（那个只保证同一用户同一次
+        运行不重放）。而且任务是**至少一次**语义：进程崩溃、租约过期重领时，
+        连已经成功的用户也会再被调一次，所以这里不能假设「只会被调一次」。
+
+        为什么按天扫而不是每月一次：规则自带「每月第 N 天」，按天扫才能在各自
+        的记账日当天记上；停机后恢复也能靠幂等闸门逐日补齐。一天一次的成本只是
+        几十行台账查询。
+
+        目标月份取业务时区的**今天**，而不是 ``context.scheduled_for``：任务延迟
+        或停机恢复时 scheduled_for 停在过期的那一次，用它会把「今天」算成过去，
+        而今天恰恰是规则该记账的日子。
+
+        只处理当前用户有写权限的账套 —— 只有只读权限的账号在这里直接跳过，不会
+        把整次运行记成失败。
+        """
+        today = _today()
+        errors = []
+        for book in ctx.book_list():
+            if not book.get("can_write"):
+                continue
+            book_id = book["id"]
+            try:
+                ctx.book_write(book_id)
+            except HTTPException:
+                continue
+            label = (_text(book.get("company_name")) or _text(book.get("name")) or book_id)
+            try:
+                pending = _missing_months(ctx, book_id, today)
+            except Exception as exc:
+                errors.append("%s：%s" % (label, _detail(exc)))
+                continue
+            for rule_id, year, month in pending:
+                try:
+                    # 不按记账日设闸门：任务每天跑，当月缺哪个月就补哪个月，凭证
+                    # 日期仍按规则里的「每月第几天」写。选了 31 号的规则在 11 月
+                    # 1 号就会生成，日期落在 11-30（11 月没有 31 号）。
+                    _execute(ctx, book_id, year, month, [rule_id], "scheduled")
+                except Exception as exc:
+                    # 一本账的一个月出错不该连累其余月份和其余账套：这里攒起来，
+                    # 最后统一抛出，宿主会在运行记录里留下 FAILED 和原因，
+                    # 已经记好的凭证不回滚。
+                    errors.append("%s %s：%s" % (label, _period_label(year, month), _detail(exc)))
+        if errors:
+            raise RuntimeError("；".join(errors[:5]))
+
+    def variables(payload: dict):
+        """变量表 + 模板解析：给页面的变量选择器和实时预览用。
+
+        纯计算，不碰任何宿主数据。它把「变量有哪些、各是多少」和「这段模板
+        解析出来是什么」放在同一次响应里 —— 页面上的清单和实际写进凭证的
+        文本来自同一处，不会出现清单写着 20260331、凭证里却是别的日子。
+        """
+        year, month = _year_month(payload)
+        template = _text(payload.get("template"))
+        rule_name = _text(payload.get("rule_name"))
+        voucher_date = None
+        raw_day = payload.get("day_of_month")
+        if raw_day not in (None, ""):
+            try:
+                day = int(raw_day)
+            except (TypeError, ValueError):
+                _fail("凭证日期格式不正确")
+            if not 1 <= day <= 31:
+                _fail("凭证日期要在每月 1 到 31 号之间")
+            voucher_date = _resolve_day(year, month, day)
+        catalog = _variable_catalog(year, month,
+                                     {"name": rule_name} if rule_name else None,
+                                     voucher_date)
+        values = {item["name"]: item["value"] for item in catalog}
+        resolved, unknown = _resolve_template(template, values)
+        return {
+            "year": year,
+            "month": month,
+            "variables": catalog,
+            "resolved": resolved,
+            "unknown": unknown,
+        }
+
+    registrar.get("/chart", chart)
+    registrar.get("/rules", list_rules)
+    registrar.post("/rules", save_rule)
+    registrar.post("/rules/{rule_id}/delete", delete_rule)
+    registrar.post("/variables", variables)
+    registrar.post("/preview", preview)
+    registrar.post("/run", run)
+    registrar.post("/runs/{run_id}/undo", undo_run)
+    registrar.hook("on_period_close", on_period_close)
+    registrar.task("monthly_posting", monthly_posting)
+
+
+# --------------------------------------------------------------------------
+# 展示
+# --------------------------------------------------------------------------
+
+def _present(row):
+    """规则回给前端时统一成普通 dict，避免 datetime 之类过不了 JSON。"""
+    if row is None:
+        return None
+    return {
+        "id": row.get("id"),
+        "book_id": row.get("book_id"),
+        "name": _text(row.get("name")),
+        "day_of_month": int(row.get("day_of_month") or 1),
+        "amount": _text(row.get("amount")) or "0.00",
+        "entries": row.get("entries") or [],
+        "remark": _text(row.get("remark")),
+        "attachments": int(row.get("attachments") or 0),
+        "enabled": row.get("enabled") is not False,
+        "start_label": _text(row.get("start_label")),
+        "end_label": _text(row.get("end_label")),
+        "note": _text(row.get("note")),
+        "sort_no": int(row.get("sort_no") or 0),
+    }
+
+
+def _present_run(row):
+    return {
+        "id": row.get("id"),
+        "rule_id": row.get("rule_id"),
+        "period_label": _period_label(int(row.get("period_year") or 0), int(row.get("period_month") or 0)),
+        "voucher_id": row.get("voucher_id"),
+        "voucher_no": _text(row.get("voucher_no")),
+        "voucher_date": _text(row.get("voucher_date")),
+        "amount": _text(row.get("amount")) or "0.00",
+        "trigger": _text(row.get("trigger")),
+        "remark": _text(row.get("remark")),
+    }
+
+
+def _present_plan(item):
+    rule, draft = item["rule"], item["draft"]
+    debit = sum(Decimal(entry["amount"]) for entry in draft["entries"] if entry["direction"] == "DEBIT")
+    # 分录要带上**科目编码和摘要**：试算页要让人一眼看到「这条摘要最后会写成
+    # 什么」，这是变量写对没写对的唯一现场。编码从规则模板按序号取 —— 草稿
+    # 里的分录与规则里的分录是同一顺序（解析不出来的科目在更早一步就整条
+    # 规则报错，不会走到这里只剩一条）。
+    template_entries = rule.get("entries") or []
+    entries = []
+    for index, entry in enumerate(draft["entries"]):
+        source = template_entries[index] if index < len(template_entries) else {}
+        entries.append({"direction": entry["direction"], "amount": entry["amount"],
+                        "summary": entry["summary"], "subject_id": entry["subject_id"],
+                        "code": _text(source.get("code"))})
+    return {
+        "rule_id": rule.get("id"),
+        "name": _text(rule.get("name")),
+        "day_of_month": int(rule.get("day_of_month") or 1),
+        # 金额取草稿里的借方合计，而不是规则行上的 amount：规则行的值是保存时
+        # 算好的，这里按当下分录算一次，编辑到一半的规则也能显示真实合计。
+        "amount": _money(debit),
+        "voucher_date": draft["voucher_date"],
+        "remark": draft["remark"],
+        "debit_total": _money(debit),
+        "entries": entries,
+        # 变量名写错时说的话：试算页会显示它，记账时摘要里也会留着那个原样的
+        # {xxx}，用户一眼能看出是自己写错了变量名。
+        "warnings": item.get("warnings") or [],
+        "already_done": item.get("run") is not None,
+    }

@@ -1,9 +1,12 @@
 /**
  * 周期记账插件前端：科目选择与变量插入的判定逻辑。
  *
- * 插件源码在 ``plugins/`` 下，而 ``plugins/`` 是 gitignore 的：干净 checkout
- * 里没有这份源码。所以源码缺失时**跳过**，不是失败 —— 在本机全绿、在 CI 必红
- * 的用例等于没有用例。
+ * **源码入库了**（2026-11-05 起 ``plugins/com.cwq.periodic/`` 受 git 追踪）。于是「源码
+ * 不在」不再是「本机环境差异」，而是**仓库坏了** —— 所以这里**失败**，不跳过。
+ *
+ * **为什么不再跳过**：源码不入库那阵子，这条用例在干净 checkout（也就是 CI）里
+ * 是整段跳过的 —— 覆盖等于零，而 CI 依然全绿。入库就是为了补回它；要是这里还
+ * 留着跳过，改一次 .gitignore 就能把覆盖再清零一次。
  */
 import { existsSync } from 'node:fs'
 import { test } from 'node:test'
@@ -19,19 +22,17 @@ const SUBJECTS = [
   { code: '5401', name: '主营业务收入' },
 ]
 
-function skip(t) {
-  // t.skip() 只是**标记**跳过，不会中断函数体；所以这里必须自己返回 true，
-  // 让调用方 `if (skip(t)) return` 真的停住 —— 否则源码缺失时用例会继续
-  // 往下跑，在 null 上取值而报错。
+function requirePlugin() {
+  // **硬失败，不跳过**。源码受 git 追踪，缺失说明 .gitignore 或工作区坏了 ——
+  // 把「仓库坏了」说成「这台机器没装」，就没人会来查。
   if (!plugin) {
-    t.skip('本机没有周期记账插件源码')
-    return true
+    throw new Error('com.cwq.periodic 插件源码不在仓库里：plugins/com.cwq.periodic 受 git 追踪，'
+      + '缺失说明 .gitignore 或工作区出了问题')
   }
-  return false
 }
 
 test('科目筛选：编码与名称都能搜到，大小写不敏感', t => {
-  if (skip(t)) return
+  requirePlugin()
   const { matchSubjectList } = plugin
   assert.deepEqual(matchSubjectList(SUBJECTS, '1001').map(s => s.code), ['1001'])
   assert.deepEqual(matchSubjectList(SUBJECTS, '库存').map(s => s.code), ['1001'])
@@ -43,7 +44,7 @@ test('科目筛选：编码与名称都能搜到，大小写不敏感', t => {
 })
 
 test('科目筛选：搜不到也不截断，排在后面的科目照样选得上', t => {
-  if (skip(t)) return
+  requirePlugin()
   const many = Array.from({ length: 300 }, (_item, i) => ({
     code: String(1000 + i), name: '科目' + i,
   }))
@@ -54,7 +55,7 @@ test('科目筛选：搜不到也不截断，排在后面的科目照样选得�
 })
 
 test('完整编码、完整「编码 名称」都认得', t => {
-  if (skip(t)) return
+  requirePlugin()
   const { exactSubjectCode } = plugin
   assert.equal(exactSubjectCode(SUBJECTS, '1001'), '1001')
   assert.equal(exactSubjectCode(SUBJECTS, '1001 库存现金'), '1001')
@@ -64,7 +65,7 @@ test('完整编码、完整「编码 名称」都认得', t => {
 })
 
 test('回车选中：敲完整编码直接选它', t => {
-  if (skip(t)) return
+  requirePlugin()
   const { chooseSubjectCode } = plugin
   // 用户报的场景：敲 1001 回车就选中，不必再点下拉
   assert.equal(chooseSubjectCode(SUBJECTS, '1001', 0), '1001')
@@ -73,7 +74,7 @@ test('回车选中：敲完整编码直接选它', t => {
 })
 
 test('回车选中：没有完整编码时选高亮的那一条', t => {
-  if (skip(t)) return
+  requirePlugin()
   const { chooseSubjectCode } = plugin
   assert.equal(chooseSubjectCode(SUBJECTS, '100', 0), '1001')
   assert.equal(chooseSubjectCode(SUBJECTS, '100', 1), '1002')
@@ -83,13 +84,13 @@ test('回车选中：没有完整编码时选高亮的那一条', t => {
 })
 
 test('回车选中：一个都搜不到时什么都不选', t => {
-  if (skip(t)) return
+  requirePlugin()
   const { chooseSubjectCode } = plugin
   assert.equal(chooseSubjectCode(SUBJECTS, 'zzz', 0), null)
 })
 
 test('变量插入：插在光标处，光标跟着往后挪', t => {
-  if (skip(t)) return
+  requirePlugin()
   const { insertVariableText } = plugin
   const first = insertVariableText('', '本月区间', 0)
   assert.equal(first.text, '{本月区间}')
@@ -107,7 +108,7 @@ test('变量插入：插在光标处，光标跟着往后挪', t => {
 })
 
 test('变量插入：多个变量依次插入不会互相吃掉', t => {
-  if (skip(t)) return
+  requirePlugin()
   const { insertVariableText } = plugin
   let step = insertVariableText('', '本月区间', 0)
   step = insertVariableText(step.text, '上月区间', step.caret)
@@ -115,7 +116,7 @@ test('变量插入：多个变量依次插入不会互相吃掉', t => {
 })
 
 test('变量清单：插到选中的那条分录，按各条自己的光标位置插', t => {
-  if (skip(t)) return
+  requirePlugin()
   const { variableInsertPlan } = plugin
   const entries = [{ summary: '养老保险费' }, { summary: '' }]
 

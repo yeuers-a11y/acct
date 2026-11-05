@@ -310,10 +310,399 @@ def _protect_statement_matches(ctx, stmt, books):
             _fail("这份原件仍有有效核对关系，请先在对账工作台撤销后再删除或重新解析。", 409)
 
 
+# --------------------------------------------------------------------------
+# 2.4.0：给 AI 对账用的两条线与候选匹配
+#
+# **为什么要有这三段**（而不是让 AI 自己从工作台那份 0.9MB 的模型里刨）：
+#
+# 1. **工作台那份模型是给屏幕看的**：一次要读十几本账、拼出整个工作台，
+#    返回近 1MB。agent 一次对话里翻这个，不是对账，是搬运。
+# 2. **余额必须在整条线上算**：分页返回时若拿当前页从零滚，余额就是假的 ——
+#    与页面那条线的口径也会分叉。
+# 3. **口径只有一份**：这几段读的就是 :func:`build_model` 那份模型，页面与
+#    agent 看到的是同一条线、同一个余额、同一个断点。
+#
+# 三段都是**只读**：不改归属、不落核对、不制证。
+# --------------------------------------------------------------------------
+
+#: 一页最多多少行。
+#:
+#: 为什么卡在 200：宿主那边 ``data.read`` 单次上限 500，而 agent 一次读太多
+#: 反而读不完 —— 一页给够判断的量，剩下的靠翻页。
+LINE_PAGE_MAX = 200
+
+#: 一页的默认行数。
+LINE_PAGE_DEFAULT = 50
+
+
+def _page_slice(items, page, page_size):
+    """切片并返回 ``(当前页, 每页数, 总数)``。
+
+    **余额不在这里算** —— 余额由 :func:`build_model` 在**整条线**上算完，
+    这里只切页。切页之后再滚余额就会得到一个假的余额。
+    """
+    size = max(1, min(int(page_size or LINE_PAGE_DEFAULT), LINE_PAGE_MAX))
+    index = max(1, int(page or 1))
+    total = len(items)
+    begin = (index - 1) * size
+    return items[begin:begin + size], index, size, total
+
+
+def _reconciled_ids(model):
+    """已被核对组占用的银行交易 id —— **只算有效的组**。
+
+    撤销过的组不算：撤销之后那笔交易回到「待核对」，AI 也该这么看它。
+    """
+    ids = set()
+    for group in model.get("groups") or []:
+        if not group.get("active"):
+            continue
+        for item in group.get("bank") or []:
+            ids.add(item)
+    return ids
+
+
+def _fund_line_view(model, *, month=None, page=1, page_size=LINE_PAGE_DEFAULT):
+    """银行侧连续资金线（整卡合并去重后按银行时间排列的一条线）。
+
+    **这是「银行说的」那一侧**：对账单原件解析出来的流水，多份文件重叠的
+    同一笔交易**合并成一笔**（来源仍然保留），按银行时间排列，交易后余额
+    保持原值。
+    """
+    transactions = list(model.get("transactions") or [])
+    months = model.get("months") or []
+    available = [_text(item.get("month")) for item in months]
+    wanted = _text(month)
+    if wanted:
+        if wanted not in available:
+            _fail("这张卡没有 %s 的银行流水（现有月份：%s）。"
+                  % (wanted, "、".join(available) if available else "无"))
+        transactions = [tx for tx in transactions
+                        if _text(tx.get("tx_date"))[:7] == wanted]
+    window, index, size, total = _page_slice(transactions, page, page_size)
+    reconciled = _reconciled_ids(model)
+
+    if wanted:
+        summary = next((item for item in months if _text(item.get("month")) == wanted), {})
+        totals = {"income": _money(summary.get("income")), "expense": _money(summary.get("expense")),
+                  "opening": _money(summary.get("opening")), "closing": _money(summary.get("closing")),
+                  "count": int(summary.get("count") or 0)}
+    else:
+        summary = model.get("summary") or {}
+        totals = {"income": _money(summary.get("income")), "expense": _money(summary.get("expense")),
+                  "opening": _money(summary.get("opening_inferred")), "closing": _money(summary.get("closing_observed")),
+                  "count": int(summary.get("transactions") or 0)}
+
+    rows = []
+    for tx in window:
+        rows.append({
+            "id": _text(tx.get("id")),
+            "tx_date": _text(tx.get("tx_date")),
+            "tx_time": _text(tx.get("tx_time")),
+            "direction": _text(tx.get("direction")),
+            "amount": _money(tx.get("amount")),
+            "balance": _money(tx.get("balance")),
+            "before_balance": _money(tx.get("before_cents")),
+            "counterparty": _text(tx.get("counterparty")),
+            "summary": _text(tx.get("summary")),
+            "purpose": _text(tx.get("purpose")),
+            # 归属：MANUAL=人工指定 / PRESCREENED=按账上同额分录初筛 /
+            # UNASSIGNED=还没归属 / CONFLICT=几本账都像，得人定。
+            "ownership": _text(tx.get("ownership")),
+            "owner_book_id": tx.get("owner_book_id"),
+            "owner_name": _text(tx.get("owner_name")),
+            "source_count": len(tx.get("sources") or []),
+            "reconciled": _text(tx.get("id")) in reconciled,
+        })
+
+    issues = model.get("issues") or []
+    card = model.get("card") or {}
+    return {
+        "card": {"id": card.get("id"), "name": _text(card.get("name")),
+                 "bank_name": _text(card.get("bank_name")),
+                 "account_no": _text(card.get("account_no")),
+                 "currency": _text(card.get("currency")) or "CNY"},
+        "scope": {"months": available, "month": wanted or None,
+                  "from_date": _text((model.get("summary") or {}).get("first_date")),
+                  "to_date": _text((model.get("summary") or {}).get("last_date"))},
+        "totals": totals,
+        "chain": {"ok": bool((model.get("summary") or {}).get("chain_ok")),
+                  "issue_count": len(issues),
+                  "issues": issues[:50]},
+        "rows": rows,
+        "page": index, "page_size": size, "total": total,
+    }
+
+
+def _ledger_line_view(model, *, book_id=None, month=None,
+                      page=1, page_size=LINE_PAGE_DEFAULT):
+    """账面侧资金线（各成员账套登记科目上的逐笔分录与逐期余额）。
+
+    **这是「账上说的」那一侧**：宿主账簿引擎给出的期初、逐笔发生额与期末，
+    加上每一笔之后该科目在本账的余额。
+
+    **期初来自宿主，不从零滚**：某本账启用期间之前没有数据，它显示的是宿主
+    给的**账套期初接入**（``bridges``），不是银行支出，也不是本卡的余额。
+    """
+    entries = list(model.get("entries") or [])
+    ledger = model.get("ledger") or {}
+    periods = ledger.get("months") or []
+    wanted_book = int(book_id) if book_id else None
+    wanted_month = _text(month)
+
+    if wanted_book:
+        members = [m for m in (model.get("members") or []) if int(m.get("book_id") or 0) == wanted_book]
+        if not members:
+            _fail("这本账不是这张卡的成员账套。")
+    if wanted_month:
+        available = [_text(item.get("month")) for item in periods]
+        if wanted_month not in available:
+            _fail("账面资金线没有 %s 这个期间（现有期间：%s）。"
+                  % (wanted_month, "、".join(available) if available else "无"))
+        entries = [entry for entry in entries if _text(entry.get("period")) == wanted_month]
+    if wanted_book:
+        entries = [entry for entry in entries if int(entry.get("book_id") or 0) == wanted_book]
+
+    window, index, size, total = _page_slice(entries, page, page_size)
+    reconciled = set()
+    for group in model.get("groups") or []:
+        if not group.get("active"):
+            continue
+        for item in group.get("entries") or []:
+            reconciled.add(item)
+
+    rows = []
+    for entry in window:
+        rows.append({
+            "id": entry.get("id"),
+            "book_id": entry.get("book_id"),
+            "book_name": _text(entry.get("book_name")),
+            "period": _text(entry.get("period")),
+            "voucher_date": _text(entry.get("voucher_date")),
+            "voucher_no": _text(entry.get("voucher_no")),
+            # POSTED=已记账 / 其它=还没记账。**未记账的分录也在这条线上** ——
+            # 账面就是账面，只是它还没定稿。
+            "posted": _text(entry.get("voucher_status")) == "POSTED",
+            "voucher_status": _text(entry.get("voucher_status")),
+            "subject_code": _text(entry.get("subject_code")),
+            "subject_name": _text(entry.get("subject_name")),
+            "summary": _text(entry.get("summary")),
+            "direction": _text(entry.get("direction")),
+            "amount": _money(entry.get("amount")),
+            # 本账余额（该科目在本账的滚动余额）与合计余额（各账套加总后的滚动余额）
+            "book_balance": _money(entry.get("book_balance_cents")),
+            "aggregate_balance": _money(entry.get("aggregate_balance_cents")),
+            "reconciled": entry.get("id") in reconciled,
+        })
+
+    period_rows = []
+    for item in periods:
+        if wanted_book and wanted_book not in [int(b.get("book_id") or 0) for b in item.get("books") or []]:
+            continue
+        if wanted_month and _text(item.get("month")) != wanted_month:
+            continue
+        period_rows.append({
+            "month": _text(item.get("month")),
+            "opening": _money(item.get("opening")),
+            "debit": _money(item.get("debit")),
+            "credit": _money(item.get("credit")),
+            "closing": _money(item.get("closing")),
+            "count": int(item.get("count") or 0),
+            # complete=False = 这一期的合计**不完整**（有账套缺期初锚点或未启用）
+            "complete": bool(item.get("complete")),
+            "coverage": int(item.get("coverage") or 0),
+            "expected": int(item.get("expected") or 0),
+            "missing": [int(b) for b in item.get("missing") or []],
+            "unopened": [int(b) for b in item.get("unopened") or []],
+        })
+
+    card = model.get("card") or {}
+    summary = ledger.get("summary") or {}
+    return {
+        "card": {"id": card.get("id"), "name": _text(card.get("name")),
+                 "currency": _text(card.get("currency")) or "CNY"},
+        "members": [{"book_id": m.get("book_id"), "book_name": _text(m.get("book_name")),
+                     "subject_code": _text(m.get("subject_code")),
+                     "subject_name": _text(m.get("subject_name"))}
+                    for m in (model.get("members") or [])],
+        "periods": period_rows,
+        "bridges": ledger.get("bridges") or [],
+        "summary": {"chain_ok": bool(summary.get("chain_ok")),
+                    "issue_count": int(summary.get("issues") or 0),
+                    "opening": _money(summary.get("opening")),
+                    "closing": _money(summary.get("closing")),
+                    "debit": _money(summary.get("debit")),
+                    "credit": _money(summary.get("credit")),
+                    "scope_opening": _money(summary.get("scope_opening")),
+                    "entry_count": int(summary.get("entry_count") or 0),
+                    "from_month": _text(summary.get("from_month")),
+                    "to_month": _text(summary.get("to_month"))},
+        "issues": (ledger.get("issues") or [])[:50],
+        "read_errors": ledger.get("read_errors") or [],
+        "rows": rows,
+        "page": index, "page_size": size, "total": total,
+    }
+
+
 def register_workspace(registrar, ctx):
     def workspace(card_id: int):
         _require_caps()
         return _live_workspace(ctx, card_id)
+
+    # ---------------------------------------------------------------- 两条线（只读）
+
+    def fund_line(card_id: int, month: str = None, page: int = 1,
+                  page_size: int = LINE_PAGE_DEFAULT):
+        """银行侧连续资金线（只读）。
+
+        **只读**：不改归属、不落核对、不制证。给 AI 对账用的就是这一段。
+
+        ``month`` 用 ``2026-08`` 这样的月份；不传就是整条已导入的资金线。
+
+        **账面侧不要在这里找** —— 账面侧是另一条线（``/ledger-line``），
+        银行侧与账面侧**不能直接相减**：两边的期间范围与口径都不同。
+        """
+        _require_caps()
+        model = _live_workspace(ctx, card_id, with_ledger=False)
+        if model.get("empty"):
+            _fail("这张卡还没有银行流水可读。")
+        return _fund_line_view(model, month=month, page=page, page_size=page_size)
+
+    def ledger_line(card_id: int, book_id: int = None, month: str = None,
+                    page: int = 1, page_size: int = LINE_PAGE_DEFAULT):
+        """账面侧资金线（只读）。
+
+        ``book_id`` 不传就是**全部成员账套**（各账套的加总），传了就是只看
+        那一本账。``month`` 用 ``2026-08`` 这样的期间。
+
+        **期初来自宿主账簿引擎**，不从零滚 —— 某本账在启用期间之前没有数据，
+        它显示的是宿主给的**账套期初接入**（``bridges``），不是银行支出。
+        """
+        _require_caps()
+        model = _live_workspace(ctx, card_id, only_book=book_id)
+        if model.get("empty"):
+            _fail("这张卡还没有银行流水可读。")
+        return _ledger_line_view(model, book_id=book_id, month=month,
+                                 page=page, page_size=page_size)
+
+    def candidates(card_id: int, tx_id: str = None, book_id: int = None,
+                   month: str = None, page: int = 1,
+                   page_size: int = LINE_PAGE_DEFAULT):
+        """银行流水 ↔ 账面分录的候选匹配（只读）。
+
+        **用的是宿主那把尺子**（``ctx.entry_match``）：金额相等 + 现金侧方向
+        对应 + 日期窗口（主窗口 7 天 / 复核窗口 30 天）—— 与页面上「按金额
+        初筛」**同一套判据、同一把尺子**。插件不自己写第二把。
+
+        候选分两档，**与宿主那条线同一套说法**：
+
+        * ``in_primary=true`` —— 日期差在主窗口内，宿主判它「已入账」，
+          大体就是同一笔；
+        * ``in_primary=false`` —— 金额对得上但日期差超了主窗口，**只是像**，
+          得人判。
+
+        **候选不是结论**：同一本账里有多笔同额候选、或同一笔分录被多笔流水
+        争用时，候选清单会把它们都列出来 —— 争用由人定，不替人定。
+        """
+        _require_caps()
+        if "entry_match" in _SOFT_MISSING:
+            _fail("宿主还没有提供「按金额初筛」的能力（%s），请升级宿主后再用。"
+                  % "、".join(_SOFT_MISSING), 503)
+        model = _live_workspace(ctx, card_id)
+        if model.get("empty"):
+            _fail("这张卡还没有银行流水可读。")
+        transactions = list(model.get("transactions") or [])
+        wanted = _text(month)
+        if wanted:
+            transactions = [tx for tx in transactions
+                            if _text(tx.get("tx_date"))[:7] == wanted]
+        if _text(tx_id):
+            transactions = [tx for tx in transactions
+                            if _text(tx.get("id")) == _text(tx_id)]
+            if not transactions:
+                _fail("找不到这笔交易 —— 它可能已经因为来源变化被合并或移除。")
+        if not transactions:
+            _fail("这个范围内没有银行交易。")
+
+        codes_by_book = {}
+        for member in model.get("members") or []:
+            bid = int(member.get("book_id") or 0)
+            code = _text(member.get("subject_code"))
+            if not code:
+                continue
+            codes_by_book.setdefault(bid, [])
+            if code not in codes_by_book[bid]:
+                codes_by_book[bid].append(code)
+        names = {int(b.get("id") or 0): _text(b.get("name")) for b in model.get("books") or []}
+
+        payload, tx_by_row = [], {}
+        for index, tx in enumerate(transactions, 1):
+            payload.append({"id": index, "seq": index,
+                            "tx_date": _text(tx.get("tx_date")),
+                            "amount": _money(tx.get("amount")),
+                            "direction": _text(tx.get("direction"))})
+            tx_by_row[index] = tx
+
+        found = defaultdict(list)
+        for bid, codes in codes_by_book.items():
+            if book_id and bid != int(book_id):
+                continue
+            matched = ctx.entry_match(bid, codes, payload)
+            for pair in (matched or {}).get("pairs") or []:
+                tx = tx_by_row.get(int(pair.get("row_id") or 0))
+                if not tx:
+                    continue
+                found[_text(tx.get("id"))].append({
+                    "book_id": bid,
+                    "book_name": names.get(bid, ""),
+                    "entry_id": pair.get("entry_id"),
+                    "voucher_id": pair.get("voucher_id"),
+                    "voucher_no": _text(pair.get("voucher_no")),
+                    "voucher_date": _text(pair.get("voucher_date")),
+                    "amount": _money(pair.get("amount")),
+                    "days_diff": int(pair.get("days_diff") or 0),
+                    "in_primary": bool(pair.get("in_primary")),
+                })
+
+        window, index, size, total = _page_slice(transactions, page, page_size)
+        reconciled = _reconciled_ids(model)
+        rows = []
+        for tx in window:
+            items = found.get(_text(tx.get("id"))) or []
+            items.sort(key=lambda item: (not item["in_primary"], item["days_diff"],
+                                         item["book_id"], item["voucher_no"]))
+            rows.append({
+                "id": _text(tx.get("id")),
+                "tx_date": _text(tx.get("tx_date")),
+                "direction": _text(tx.get("direction")),
+                "amount": _money(tx.get("amount")),
+                "counterparty": _text(tx.get("counterparty")),
+                "summary": _text(tx.get("summary")),
+                "ownership": _text(tx.get("ownership")),
+                "owner_book_id": tx.get("owner_book_id"),
+                "reconciled": _text(tx.get("id")) in reconciled,
+                "candidate_count": len(items),
+                "candidates": items[:20],
+            })
+        # **全范围的计数**（不是这一页的）：「多少笔没配上候选」「多少笔被
+        # 多笔候选争用」是整个范围的事 —— 分页里的那几个数回答不了
+        # 「这张卡对得平不平」。
+        with_candidate = sum(1 for tx in transactions if found.get(_text(tx.get("id"))))
+        contested = sum(1 for tx in transactions
+                        if len(found.get(_text(tx.get("id"))) or []) > 1)
+        card = model.get("card") or {}
+        return {
+            "card": {"id": card.get("id"), "name": _text(card.get("name"))},
+            "books": [{"book_id": b.get("id"), "name": _text(b.get("name"))}
+                      for b in model.get("books") or []],
+            "window": {"primary_days": PRIMARY_WINDOW_DAYS, "review_days": REVIEW_WINDOW_DAYS},
+            "counts": {"total": len(transactions),
+                       "with_candidate": with_candidate,
+                       "without_candidate": len(transactions) - with_candidate,
+                       "contested": contested},
+            "rows": rows,
+            "page": index, "page_size": size, "total": total,
+        }
 
     def set_owner(card_id: int, payload: dict):
         # 指定归属只看银行侧（这笔交易归哪本账），账面侧整段不必算。
@@ -412,6 +801,10 @@ def register_workspace(registrar, ctx):
         return {"id": root_id, "ok": True, "group": _group_view(group)}
 
     def revoke(card_id: int, group_id: int):
+        # **卡是私有的**（2.4.0 起）：核对组表是账套表 —— 能访问那本账的人
+        # 本来就能找到别人的核对组并撤掉它。不加这一道，撤销就成了跨账号的
+        # 写操作。
+        _card(ctx, card_id)
         records = _recon_rows(ctx, card_id, _books(ctx))
         header = next((r for r in records if r["kind"] == "GROUP" and r["id"] == int(group_id)), None)
         if not header:
@@ -588,6 +981,10 @@ def register_workspace(registrar, ctx):
         return ctx.export_xlsx(filename, columns, rows, sheet_name=sheet)
 
     registrar.get("/cards/{card_id}/workspace", workspace)
+    # 2.4.0：两条线与候选匹配的**只读**入口（给 AI 对账用）。
+    registrar.get("/cards/{card_id}/fund-line", fund_line)
+    registrar.get("/cards/{card_id}/ledger-line", ledger_line)
+    registrar.get("/cards/{card_id}/candidates", candidates)
     registrar.post("/cards/{card_id}/ownership", set_owner)
     registrar.post("/cards/{card_id}/reconciliations", confirm)
     registrar.post("/cards/{card_id}/export-view", export_view)

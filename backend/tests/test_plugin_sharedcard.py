@@ -43,15 +43,20 @@ REPO = pathlib.Path(__file__).resolve().parents[2]
 PLUGIN_DIR = REPO / "plugins" / "com.cwq.sharedcard"
 FIXTURES = REPO / "backend" / "tests" / "fixtures" / "statements"
 
-# **插件源码不在 git 里**（``/plugins/`` 是 gitignore 的，见 .gitignore 第 104 行）：
-# **干净 checkout 里没有这份源码**。所以源码缺失时整份用例跳过，而不是失败 ——
-# 在本机全绿、在 CI 必红的用例等于没有用例（与 ``test_plugin_periodic.py``、
-# ``test_plugin_reimburse.py`` 同一处置）。
+# **源码入库了**（2026-11-05 起 ``plugins/com.cwq.sharedcard/`` 受 git 追踪）。
+# 于是「源码不在」不再是「本机环境差异」，而是**仓库坏了** —— 所以这里**硬失败**，
+# 不再跳过。
 #:
-#: 用 skipif 而不是模块级 pytest.skip：模块级跳过会让 pytest 认为「一条都没
-#: 收集到」，退出码是 5；单跑这一个文件时 CI 会把它当成失败。
-pytestmark = pytest.mark.skipif(
-    not PLUGIN_DIR.is_dir(), reason="本机没有共享卡插件源码（plugins/ 不入库）")
+#: **为什么不再跳过**：这份源码当初不入库时，源码缺失会让整份用例**跳过** ——
+#: 干净 checkout（也就是 CI）里等于零覆盖。入库就是为了补回那片覆盖；要是这里
+#: 还留着跳过，那么**改一次 .gitignore** 就能把覆盖再悄悄清零，而 CI 依然全绿。
+#: 跳过会把「仓库坏了」说成「这台机器没装」，那就没人会来查。
+if not PLUGIN_DIR.is_dir():
+    pytest.fail(
+        "共享卡插件源码不在仓库里：plugins/com.cwq.sharedcard 受 git 追踪，"
+        "缺失说明 .gitignore 或工作区出了问题 —— 硬失败，不跳过（跳过会让 CI "
+        "悄悄少跑一整片覆盖）。",
+        pytrace=False, allow_module_level=True)
 
 #: 用哪份真实银行样例：5 行，收入支出都有，不是 PDF（不依赖 OCR 夹具）。
 SAMPLE = "cmbc_xlsx.xlsx"
@@ -363,8 +368,12 @@ def test_插件不再声明凭证权限(shared, client, auth, db):
     # 两个下拉并排成一行（2026-11-01，按用户批注）。
     # 2.1.11：月份栏去掉那条横排的月份按钮条（14 个月挤一行，右边几个被
     # 容器截断），只留「跳转月份」下拉，笔数搬进选项文字。
+    # 2.4.0：共享卡归**创建它的账号**所有 —— 卡表从「全局表」改成「用户作用域
+    # 表」，宿主在写入时盖归属、读取时按归属过滤。插件多了一条「user:read」
+    # 权限（显示卡的主人），多了三条只读路由（银行资金线 / 账面资金线 / 候选
+    # 匹配）供宿主的 MCP 工具调用。
     # 版本号跟着走，别让它停在老版本上假装还是老插件。
-    assert registry.version == "2.3.2", registry.version
+    assert registry.version == "2.4.0", registry.version
 
 
 def test_卡可以删(shared, client, auth, loaded, cash_subjects):
@@ -380,12 +389,19 @@ def test_卡可以删(shared, client, auth, loaded, cash_subjects):
     body = _json(client.delete(shared + f"/cards/{card_id}", headers=auth))
     assert body["deleted"] is True
     # 卡没了。
-    assert client.get(shared + f"/cards/{card_id}", headers=auth).status_code == 422
+    assert client.get(shared + f"/cards/{card_id}", headers=auth).status_code == 404
     cards = _json(client.get(shared + "/cards", headers=auth))["cards"]
     assert card_id not in [item["id"] for item in cards]
-    # 成员也没了。
-    assert _json(client.get(shared + f"/cards/{card_id}/members",
-                             headers=auth))["members"] == []
+    # 成员也没了 —— 卡都没了，成员那一屏**与「卡不存在」同一件事**（2.4.0 起
+    # 成员入口先过归属校验）。真正的判据是**库里没有孤儿行**：那才是
+    # 「删干净了」。
+    assert client.get(shared + f"/cards/{card_id}/members",
+                      headers=auth).status_code == 404
+    with SessionLocal() as db:
+        left = db.execute(text(
+            "SELECT count(*) FROM plugin_275b391c351a_member WHERE card_id = :card"),
+            {"card": card_id}).scalar()
+    assert int(left or 0) == 0, f"删卡后还有 {left} 行成员没删掉"
     # 对账单与它的行、归属也没了 —— 复核队列里不该再冒出这张卡的东西。
     queue = _json(client.get(shared + "/queue", headers=auth))["queue"]
     assert stmt_id not in [item["statement_id"] for item in queue]
@@ -401,11 +417,19 @@ def test_1001族的账套也能认领共享卡(shared, client, auth, cash_subjec
     assert body["member"]["subject_code"] == item["cash"].code
 
 
-def test_建卡是管理员动作_普通账号看到的是能照着做的话(shared, client, auth, admin_user, plain_user):
-    """**全局表只有管理员能写** —— 插件要把它翻成一句能照着做的话。
+def test_共享卡归创建它的账号所有_别人看不见也改不了(shared, client, auth, admin_user, plain_user):
+    """**卡归建它的人**（2.4.0 起）。
 
-    宿主那句原话是「全局配置写入需要管理员」：对着插件页面上的用户，
-    它没说清**哪件事**要管理员，用户只会以为是插件坏了。
+    从前卡住在**全局表**里：写入要管理员、读取所有人可见 —— 于是两个人的卡
+    混在同一张列表里，谁都能看见别人的卡（名字、银行、账号尾号）。
+
+    现在卡表是**用户作用域**的表，归属由宿主钉死（写入时盖、读取时过滤、
+    改与删只限本人），插件改不了。这一组盯的就是那条边界：
+
+    1. 建卡**不再需要管理员** —— 普通账号自己就能建；
+    2. 卡归建它的人（``owner_user_id`` 是他，不是管理员）；
+    3. 别人**看不见**它（列表里没有，详情读不到）；
+    4. 别人**改不了也删不掉**它。
     """
     granted = client.put("/api/system/plugins/com.cwq.sharedcard/users", headers=auth,
                          json={"user_ids": [admin_user.id, plain_user.id]})
@@ -415,13 +439,32 @@ def test_建卡是管理员动作_普通账号看到的是能照着做的话(sha
     assert login.status_code == 200, login.text
     staff = {"Authorization": "Bearer " + login.json()["access_token"]}
 
-    body = client.post(shared + "/cards", headers=staff, json={"name": "普通账号建的卡"})
-    assert body.status_code == 403, body.text
-    detail = body.json()["detail"]
-    assert "系统管理员" in detail and "共享卡" in detail, detail
-    # 管理员**能**建 —— 这道闸只挡普通账号，不挡这条路本身。
-    ok = _json(client.post(shared + "/cards", headers=auth, json={"name": "管理员建的卡"}))
-    assert ok["card"]["name"] == "管理员建的卡"
+    # 1) 普通账号**能**建卡了 —— 「全局表只有管理员能写」那条规矩不再适用。
+    created = client.post(shared + "/cards", headers=staff, json={"name": "普通账号建的卡"})
+    assert created.status_code == 200, created.text
+    card_id = created.json()["card"]["id"]
+    # 2) 归属是**他**，不是管理员。
+    assert created.json()["card"]["owner_user_id"] == plain_user.id, created.json()
+
+    # 3) 别人看不见：列表里没有，详情读不到（与「不存在」同一件事 ——
+    #    不说「这张卡存在但不归你」，免得把卡片存在这件事本身也漏出去）。
+    admin_cards = _json(client.get(shared + "/cards", headers=auth))["cards"]
+    assert card_id not in [item["id"] for item in admin_cards], admin_cards
+    assert client.get(shared + f"/cards/{card_id}", headers=auth).status_code == 404
+
+    # 4) 别人改不了、删不掉。
+    assert client.patch(shared + f"/cards/{card_id}", headers=auth,
+                        json={"name": "管理员改的名字"}).status_code == 404
+    assert client.delete(shared + f"/cards/{card_id}", headers=auth).status_code == 404
+
+    # 主人在自己眼里看得到、也改得动。
+    own = _json(client.get(shared + "/cards", headers=staff))["cards"]
+    assert [item["id"] for item in own] == [card_id], own
+    assert own[0]["owner_user_id"] == plain_user.id, own
+    renamed = _json(client.patch(shared + f"/cards/{card_id}", headers=staff,
+                                 json={"name": "改过的名字"}))
+    assert renamed["card"]["name"] == "改过的名字", renamed
+    assert client.delete(shared + f"/cards/{card_id}", headers=staff).status_code == 200
 
 
 # ---------------------------------------------------------------------------
@@ -668,8 +711,11 @@ def test_普通账号传的对账单进他自己的复核队列(shared, client, 
     「当前用户能访问的账套」扫出来的。两边的口径不一样，就得**两边都验**：
     少了普通账号这一条，权限范围一旦收窄，界面就会对真正在干活的人说
     「没有待复核的流水行」—— 而那是**谎报**：那 5 行就在那儿。
+
+    **2.4.0：卡归创建它的账号所有**，所以普通账号要传对账单，得传**他自己建的
+    那张卡** —— 管理员那张卡他根本看不见（也不是他该看见的）。于是这里改成
+    各自建卡、各自传，各自看自己的队列。
     """
-    card_id = _card_with_members(shared, client, auth, cash_subjects)
     for book in books3:
         db.add(UserBook(user_id=plain_user.id, book_id=book.id, role="ACCOUNTANT"))
     db.commit()
@@ -681,18 +727,29 @@ def test_普通账号传的对账单进他自己的复核队列(shared, client, 
     assert login.status_code == 200, login.text
     staff = {"Authorization": "Bearer " + login.json()["access_token"]}
 
+    # 普通账号**自己建一张卡**，并把成员挂上（他只能访问被授权的那几本）。
+    staff_card = _json(client.post(shared + "/cards", headers=staff,
+                                    json={"name": "普通账号的卡"}))["card"]["id"]
+    for item in cash_subjects:
+        body = client.post(shared + f"/cards/{staff_card}/members", headers=staff, json={
+            "book_id": item["book"].id, "subject_code": item["cash"].code})
+        assert body.status_code == 200, body.text
+
     data = (FIXTURES / SAMPLE).read_bytes()
-    uploaded = _json(client.post(shared + f"/cards/{card_id}/statements", headers=staff,
+    uploaded = _json(client.post(shared + f"/cards/{staff_card}/statements", headers=staff,
                                  files={"files": (SAMPLE, data, "application/octet-stream")}))
     assert uploaded["rows"] == 5, uploaded
 
+    # 他自己的队列里有这 5 行。
     queue = _json(client.get(shared + "/queue", headers=staff))["queue"]
     assert len(queue) == 1, queue
     assert queue[0]["pending"] == 5, queue
-    assert queue[0]["card_name"] == "共享卡", queue
-    # 管理员那边也得看到同一份 —— 队列是**这张卡**的，不是某个人的。
+    assert queue[0]["card_name"] == "普通账号的卡", queue
+    # 管理员那边**看不到这张卡**，所以也看不到它的队列 —— 卡是私有的（2.4.0）。
+    admin_cards = _json(client.get(shared + "/cards", headers=auth))["cards"]
+    assert staff_card not in [item["id"] for item in admin_cards], admin_cards
     admin_queue = _json(client.get(shared + "/queue", headers=auth))["queue"]
-    assert [item["statement_id"] for item in admin_queue] == [uploaded["statement_id"]]
+    assert staff_card not in [item["card_id"] for item in admin_queue], admin_queue
 
 
 def _assign_all(shared, client, auth, stmt_id, book_id):
@@ -2512,7 +2569,8 @@ def test_页面不再限制一组只能一本账():
     """页面与后端要同一个口径 —— 后端放开了，页面还拦着等于没放开。
 
     查的是**模板源文件**（``tools/sharedcard-preview.html``）：``plugins/``
-    下那份是构建产物、不入库，判据必须落在源上。
+    下那份是**构建产物**（由 ``tools/build_sharedcard_plugin.py`` 组装），
+    判据要落在源上 —— 查生成物等于查「构建那一刻的样子」。
     """
     source = _template_source()
     assert '一个核对组只能归到一本账' not in source
@@ -2539,7 +2597,8 @@ def test_老记录没有books字段时从分录快照反推(shared, client, auth
 # 月份栏的版面（2026-11-01，按用户批注两次调整）
 #
 # 这条查的是**被跟踪的模板源文件**，不是 ``plugins/`` 下那份生成产物 ——
-# ``plugins/`` 不入库，新克隆里根本没有；查它等于「本机全绿、CI 全红」。
+# 那份是**构建产物**（由 ``tools/build_sharedcard_plugin.py`` 组装），
+# 查它等于查「构建那一刻的样子」，不是查判据本身。
 # 模板是 ``tools/build_sharedcard_plugin.py`` 生成前端的唯一来源，所以它才是
 # 判据所在。
 # ---------------------------------------------------------------------------
@@ -2551,8 +2610,8 @@ COMBO = REPO / "tools" / "sharedcard-period-combobox.js"
 def _template_source() -> str:
     """前端模板源文件的内容。
 
-    ``plugins/`` 不入库，新克隆里没有那份生成产物 —— 判据必须落在**源**上，
-    否则就是「本机全绿、CI 全红」。
+    ``plugins/`` 下那份是**构建产物**（由 ``tools/build_sharedcard_plugin.py``
+    组装）—— 判据必须落在**源**上，查生成物等于查「构建那一刻的样子」。
     """
     if not TEMPLATE.is_file():
         pytest.skip("没有共享卡前端模板（tools/sharedcard-preview.html）")
@@ -2825,8 +2884,8 @@ def test_期间按钮条默认停在最新的一端():
 # 在页面上只能看一半：账上那笔还没核的支出根本不出现。泳道表示的是**状态**
 # （待核对 / 已核对），方向另有「收付方向」下拉管，两件事不该挤在一个按钮里。
 #
-# 判据落在**模板源文件**上：``plugins/`` 下那份是构建产物、不入库，
-# 判据必须落在源上，否则就是「本机全绿、CI 全红」。
+# 判据落在**模板源文件**上：``plugins/`` 下那份是**构建产物**，
+# 判据要落在源上 —— 查生成物等于查「构建那一刻的样子」。
 # ---------------------------------------------------------------------------
 
 
@@ -2876,7 +2935,8 @@ def test_待核对泳道涵盖付款():
 #   ③ **没进核对组的行不动** —— 归属仍只由归属表或人工指定说了算，
 #      核对关系不顺手接管，否则「人工指定归属」就没有意义了。
 #
-# 判据落在**模板源文件**上：``plugins/`` 下那份是构建产物、不入库。
+# 判据落在**模板源文件**上：``plugins/`` 下那份是**构建产物**，
+# 判据要落在源上 —— 查生成物等于查「构建那一刻的样子」。
 # ---------------------------------------------------------------------------
 
 

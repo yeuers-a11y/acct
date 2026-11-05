@@ -1,9 +1,12 @@
 /**
  * 共享卡对账插件前端：匹配月份范围的判定逻辑。
  *
- * 插件源码在 ``plugins/`` 下，而 ``plugins/`` 是 gitignore 的：干净 checkout
- * 里没有这份源码。所以源码缺失时**跳过**，不是失败 —— 在本机全绿、在 CI 必红
- * 的用例等于没有用例。
+ * **源码入库了**（2026-11-05 起 ``plugins/com.cwq.sharedcard/`` 受 git 追踪）。于是「源码
+ * 不在」不再是「本机环境差异」，而是**仓库坏了** —— 所以这里**失败**，不跳过。
+ *
+ * **为什么不再跳过**：源码不入库那阵子，这条用例在干净 checkout（也就是 CI）里
+ * 是整段跳过的 —— 覆盖等于零，而 CI 依然全绿。入库就是为了补回它；要是这里还
+ * 留着跳过，改一次 .gitignore 就能把覆盖再清零一次。
  */
 import { existsSync } from 'node:fs'
 import { test } from 'node:test'
@@ -12,19 +15,17 @@ import assert from 'node:assert/strict'
 const PLUGIN_ENTRY = new URL('../../plugins/com.cwq.sharedcard/frontend/index.js', import.meta.url)
 const plugin = existsSync(PLUGIN_ENTRY) ? await import(PLUGIN_ENTRY.href) : null
 
-function skip(t) {
-  // t.skip() 只是**标记**跳过，不会中断函数体；所以这里必须自己返回 true，
-  // 让调用方 `if (skip(t)) return` 真的停住 —— 否则源码缺失时用例会继续
-  // 往下跑，在 null 上取值而报错。
+function requirePlugin() {
+  // **硬失败，不跳过**。源码受 git 追踪，缺失说明 .gitignore 或工作区坏了 ——
+  // 把「仓库坏了」说成「这台机器没装」，就没人会来查。
   if (!plugin) {
-    t.skip('本机没有共享卡对账插件源码')
-    return true
+    throw new Error('com.cwq.sharedcard 插件源码不在仓库里：plugins/com.cwq.sharedcard 受 git 追踪，'
+      + '缺失说明 .gitignore 或工作区出了问题')
   }
-  return false
 }
 
 test('月份标签：年补四位、月补两位', t => {
-  if (skip(t)) return
+  requirePlugin()
   const { monthLabel } = plugin
   assert.equal(monthLabel(2026, 8), '2026-08')
   assert.equal(monthLabel(2026, 12), '2026-12')
@@ -34,7 +35,7 @@ test('月份标签：年补四位、月补两位', t => {
 })
 
 test('候选月份：前后各三个月，跨年也对得上', t => {
-  if (skip(t)) return
+  requirePlugin()
   const { monthChoices } = plugin
   assert.deepEqual(monthChoices('2026-09', 3), [
     '2026-06', '2026-07', '2026-08', '2026-09', '2026-10', '2026-11', '2026-12',
@@ -52,7 +53,7 @@ test('候选月份：前后各三个月，跨年也对得上', t => {
 })
 
 test('勾选月份：勾上就加上，勾掉就减去', t => {
-  if (skip(t)) return
+  requirePlugin()
   const { toggleMonth } = plugin
   // 「9 月的对账单去对 8 月的账」—— 勾上 8 月。
   assert.deepEqual(toggleMonth(['2026-09'], '2026-08'), ['2026-08', '2026-09'])
@@ -64,7 +65,7 @@ test('勾选月份：勾上就加上，勾掉就减去', t => {
 })
 
 test('勾选月份：结果始终按时间排序', t => {
-  if (skip(t)) return
+  requirePlugin()
   const { toggleMonth } = plugin
   // 「2026-10」排到「2026-09」前面 —— 字符串排序与时间排序在这里一致，
   // 但顺序乱了会让「现在按哪几个月对账」那句话读起来像乱码。
@@ -73,7 +74,7 @@ test('勾选月份：结果始终按时间排序', t => {
 })
 
 test('金额：千分位与差额符号', t => {
-  if (skip(t)) return
+  requirePlugin()
   const { money, diffClass } = plugin
   assert.equal(money('100007401.00'), '100,007,401.00')
   assert.equal(money('-1234.5'), '-1,234.5')
