@@ -663,13 +663,18 @@ def render_report(
 
 
 def register(server) -> None:
-    """把本模块的工具注册到 MCP 服务上。"""
+    """把本模块的工具注册到 MCP 服务上。
+
+    **说明文字一律取函数 docstring**（``fn.__doc__``）—— 也就是装饰器上的
+    那个常量。不在这里另写一份：写一份就会被 SDK 的「显式参数优先」规则
+    静默覆盖，而覆盖掉的那份说明模型再也看不到。
+    """
     add_readonly_tool(
         server, income_expense_trend, name="income_expense_trend",
-        title="收支趋势", description=TREND_DESCRIPTION)
+        title="收支趋势")
     add_readonly_tool(
         server, render_report, name="render_report",
-        title="渲染财务报表", description=REPORT_DESCRIPTION)
+        title="渲染财务报表")
 
 
 __all__ = ["income_expense_trend", "register", "render_report"]

@@ -91,18 +91,46 @@ READ_ONLY_ANNOTATIONS = ToolAnnotations(
 #: 有些客户端（当前已知 Hermes）会丢掉 initialize 的 instructions，但工具
 #: 描述会随 tools/list 一起进入模型上下文。把回答方式挂在这里，才不依赖客户
 #: 端是否实现 optional 的 instructions 字段。
+#:
+#: **为什么要压到这么短。** 这段话会挂在**每一个**工具的描述尾巴上，15 个工具
+#: 就是 15 遍重复 —— 冗余既占上下文，又稀释工具之间的区分度（每条描述里真正
+#: 讲这个工具的部分被同一段模板挤小了）。完整版留在 ``server.INSTRUCTIONS``
+#: 的「回答用户时：口径要用大白话讲」那一节里；这里是给丢 instructions 的
+#: 客户端留的兜底，够用即可。
 AGENT_ANSWER_GUIDE = (
-    "回答用户时，先用大白话说业务结论，再说明范围和限制；金额、日期、凭证号"
-    "照结果引用。不要把工具名、字段名、caliber、notes、coverage、状态枚举、"
-    "账套/科目/期间 id 等内部参数原样发给用户。"
+    "回答用户时：先说业务结论，再说范围与限制；金额、日期、凭证号照结果引用，"
+    "不要把字段名、状态值或 id 等内部参数念给用户。"
 )
 
 
-def add_readonly_tool(server, fn, *, name: str, title: str, description: str) -> None:
-    """注册一个带只读注解的工具。"""
+def add_readonly_tool(server, fn, *, name: str, title: str,
+                      description: Optional[str] = None) -> None:
+    """注册一个带只读注解的工具。
+
+    **工具说明只有一个来源：函数自己的 ``__doc__``。**
+
+    ``mcp_tool`` 装饰器把 ``description`` 写进了 ``wrapper.__doc__``，所以
+    对外说明就是那段装饰器参数。``description`` 这里只用于**自检**：显式传了
+    就必须与 ``fn.__doc__`` 一致，不一致直接报错。
+
+    **为什么必须这么严。** MCP SDK 取说明的规则是
+    ``description or fn.__doc__ or ""``（``mcp/server/mcpserver/tools/base.py``）——
+    **显式参数优先于 docstring**。所以一旦注册时另传一份说明，那份会**静默
+    覆盖**装饰器里写好的说明：装饰器里那份「keyword 不搜科目名」「金额筛的
+    是单条分录不是整张凭证」再也进不了模型上下文，而注册处那份可能只剩一句
+    「按年度、科目、日期检索凭证」。工具照常工作、测试照常通过，只有 agent
+    拿到的是残缺说明 —— 这类漂移必须从结构上堵死，不能靠人记得同步。
+    """
+    doc = fn.__doc__ or ""
+    if description is not None and description != doc:
+        raise ValueError(
+            f"工具 {name} 的 description 与函数 docstring 不一致 —— "
+            "对外说明只认 docstring（装饰器的 description 参数），"
+            "注册时另传一份会静默覆盖它。请两边引用同一个常量。"
+        )
     server.add_tool(
         fn, name=name, title=title,
-        description=f"{description}\n\n回答要求：{AGENT_ANSWER_GUIDE}",
+        description=f"{doc}\n\n回答要求：{AGENT_ANSWER_GUIDE}",
         annotations=READ_ONLY_ANNOTATIONS,
     )
 
