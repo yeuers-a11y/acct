@@ -651,74 +651,84 @@ class FundLineSource(_Row):
 class FundLineRow(_Row):
     """连续资金线里的一笔银行交易。"""
 
-    id: int = Field(description="稳定交易标识（合并来源时取最小来源行 id）")
-    tx_date: str = Field(description="交易日期 YYYY-MM-DD；无法识别时为空串")
-    tx_time: str = Field(description="交易时间；原文件没有时为空串")
-    direction: str = Field(description="IN 收入 / OUT 支出 / UNKNOWN 未知")
+    id: str = Field(default="", description="稳定交易标识（普通账户为流水行 id，共享卡为插件交易 id）")
+    tx_date: str = Field(default="", description="交易日期 YYYY-MM-DD；无法识别时为空串")
+    tx_time: str = Field(default="", description="交易时间；原文件没有时为空串")
+    direction: str = Field(default="", description="IN 收入 / OUT 支出 / UNKNOWN 未知")
     amount: Optional[str] = Field(default=None, description="交易金额，两位小数正数字符串")
     balance: Optional[str] = Field(default=None, description="交易后余额，两位小数字符串")
-    summary: str = Field(description="银行摘要")
-    purpose: str = Field(description="银行用途/附言")
-    counterparty_name: str = Field(description="对方户名")
-    counterparty_account: str = Field(description="对方账号")
-    status: str = Field(description="现有对账状态：OPEN/POSTED/IGNORED/REVIEW")
+    summary: str = Field(default="", description="银行摘要")
+    purpose: str = Field(default="", description="银行用途/附言")
+    counterparty_name: str = Field(default="", description="对方户名")
+    counterparty_account: str = Field(default="", description="对方账号")
+    status: str = Field(default="", description="现有对账状态：OPEN/POSTED/IGNORED/REVIEW")
+    before_balance: Optional[str] = Field(default=None, description="交易前余额；共享卡可用")
+    ownership: str = Field(default="", description="共享卡归属状态：MANUAL/PRESCREENED/UNASSIGNED/CONFLICT")
+    owner_book_id: Optional[int] = Field(default=None, description="共享卡归属账套 id")
+    owner_name: str = Field(default="", description="共享卡归属账套名")
+    reconciled: Optional[bool] = Field(default=None, description="共享卡流水是否已核销")
     matched_voucher_id: Optional[int] = Field(
         default=None, description="已经关联的凭证 id；未关联为 null")
     source_row_ids: list[int] = Field(default_factory=list, description="合并前的全部流水行 id")
     source_statement_ids: list[int] = Field(default_factory=list, description="来源对账单 id")
-    source_count: int = Field(description="这笔交易由多少份来源构成")
+    source_count: int = Field(default=0, description="这笔交易由多少份来源构成")
     sources: list[FundLineSource] = Field(default_factory=list, description="可追溯来源")
 
 
 class FundLineSummary(_Row):
     """资金线全范围汇总；即使 rows 分页，这个块仍覆盖全范围。"""
 
-    transaction_count: int = Field(description="去重后的交易数")
-    raw_row_count: int = Field(description="去重前的原始流水行数")
-    merged_source_count: int = Field(description="被合并掉的重复来源数")
-    statement_count: int = Field(description="覆盖的对账单份数")
-    income_total: str = Field(description="收入合计")
-    expense_total: str = Field(description="支出合计")
-    net_change: str = Field(description="收入减支出")
+    transaction_count: int = Field(default=0, description="去重后的交易数")
+    raw_row_count: int = Field(default=0, description="去重前的原始流水行数")
+    merged_source_count: int = Field(default=0, description="被合并掉的重复来源数")
+    statement_count: int = Field(default=0, description="覆盖的对账单份数")
+    income_total: str = Field(default="0.00", description="收入合计")
+    expense_total: str = Field(default="0.00", description="支出合计")
+    net_change: str = Field(default="0.00", description="收入减支出")
     opening_balance: Optional[str] = Field(default=None, description="首笔前余额（推断）")
     closing_balance: Optional[str] = Field(default=None, description="末笔后余额（观察）")
-    chain_status: str = Field(description="OK / BROKEN / UNVERIFIABLE")
-    issue_count: int = Field(description="异常总数")
-    broken_count: int = Field(description="明确的错误数")
-    unverifiable_count: int = Field(description="无法校验的提示数")
+    chain_status: str = Field(default="UNVERIFIABLE", description="OK / BROKEN / UNVERIFIABLE")
+    issue_count: int = Field(default=0, description="异常总数")
+    broken_count: int = Field(default=0, description="明确的错误数")
+    unverifiable_count: int = Field(default=0, description="无法校验的提示数")
 
 
 class FundLineIssue(_Row):
     """资金线异常，带文件、行号和差额定位。"""
 
-    kind: str = Field(description="异常类型，如 BALANCE_GAP / BOUNDARY_GAP / MISSING_BALANCE")
-    severity: str = Field(description="error / warning")
-    message: str = Field(description="可直接展示的中文说明")
-    tx_date: str = Field(description="相关交易日期")
-    tx_time: str = Field(description="相关交易时间")
+    kind: str = Field(default="", description="异常类型，如 BALANCE_GAP / BOUNDARY_GAP / MISSING_BALANCE")
+    severity: str = Field(default="warning", description="error / warning")
+    message: str = Field(default="", description="可直接展示的中文说明")
+    tx_date: str = Field(default="", description="相关交易日期")
+    tx_time: str = Field(default="", description="相关交易时间")
     statement_id: Optional[int] = Field(default=None, description="相关对账单 id")
-    statement_filename: str = Field(description="相关文件名")
+    statement_filename: str = Field(default="", description="相关文件名")
     row_id: Optional[int] = Field(default=None, description="相关流水行 id")
     seq: Optional[int] = Field(default=None, description="相关原行号")
     previous_balance: Optional[str] = Field(default=None, description="上笔余额")
     expected_balance: Optional[str] = Field(default=None, description="按资金线应有的余额")
     actual_balance: Optional[str] = Field(default=None, description="实际观察到的余额")
     difference: Optional[str] = Field(default=None, description="实际减应有")
-    direction: str = Field(description="相关流水方向")
+    direction: str = Field(default="", description="相关流水方向")
     amount: Optional[str] = Field(default=None, description="相关流水金额")
     source_row_ids: list[int] = Field(default_factory=list, description="相关流水行 id")
     source_statement_ids: list[int] = Field(default_factory=list, description="相关对账单 id")
 
 
 class FundLineResult(McpResult):
-    """``get_fund_line`` 的出参：一个 1002 末级账户的银行侧连续资金线。"""
+    """``get_fund_line`` 的出参：统一资金卡的银行侧连续资金线。"""
 
-    book_id: int = Field(description="账套 id")
-    account_subject_id: int = Field(description="查询使用的当前年度科目 id")
-    account_code: str = Field(description="银行账户科目编码")
-    account_name: str = Field(description="银行账户科目名")
-    account_subject_year: int = Field(description="查询使用的科目所属年度")
-    bank_account_no: str = Field(description="银行账号；同一科目有多个账号时用顿号连接")
+    source_kind: str = Field(default="", description="资金卡类型：ACCOUNT=单账套账户 / SHARED_CARD=共享卡")
+    source_id: str = Field(default="", description="资金卡稳定标识，来自 list_fund_sources")
+    source_name: str = Field(default="", description="资金卡名称")
+    member_book_count: int = Field(default=0, description="组成这张资金卡的账套数")
+    book_id: Optional[int] = Field(default=None, description="单账套资金卡所属账套 id")
+    account_subject_id: Optional[int] = Field(default=None, description="单账套资金卡对应的科目 id")
+    account_code: str = Field(default="", description="单账套资金卡对应的银行账户科目编码")
+    account_name: str = Field(default="", description="单账套资金卡对应的银行账户科目名")
+    account_subject_year: Optional[int] = Field(default=None, description="查询使用的科目所属年度")
+    bank_name: str = Field(default="", description="银行名称")
+    bank_account_no: str = Field(default="", description="银行账号；同一科目有多个账号时用顿号连接")
     bank_account_nos: list[str] = Field(default_factory=list, description="识别到的全部银行账号")
     from_date: str = Field(description="实际查询起始日期；未限定为空串")
     to_date: str = Field(description="实际查询结束日期；未限定为空串")
@@ -730,8 +740,32 @@ class FundLineResult(McpResult):
     issues: list[FundLineIssue] = Field(default_factory=list, description="资金线异常与无法校验项")
 
 
+class FundSource(_Row):
+    """可供资金线查询的资金卡。"""
+
+    id: str = Field(description="资金卡 id：account:账套 id:科目 id 或 shared_card:卡 id")
+    kind: str = Field(description="ACCOUNT=单账套资金卡，SHARED_CARD=跨账套共享资金卡")
+    name: str = Field(default="", description="资金卡名称")
+    bank_name: str = Field(default="", description="银行")
+    account_no: str = Field(default="", description="银行账号或尾号")
+    book_id: Optional[int] = Field(default=None, description="单账套资金卡所属账套 id")
+    book_name: str = Field(default="", description="单账套资金卡所属账套名")
+    subject_id: Optional[int] = Field(default=None, description="单账套资金卡对应的科目 id")
+    subject_code: str = Field(default="", description="单账套资金卡对应的科目编码")
+    subject_name: str = Field(default="", description="单账套资金卡对应的科目名")
+    member_book_count: int = Field(default=0, description="组成这张资金卡的账套数")
+    members: list[dict[str, Any]] = Field(default_factory=list, description="共享卡的成员账套与登记科目")
+
+
+class FundSourceListResult(McpResult):
+    """``list_fund_sources`` 的出参。"""
+
+    sources: list[FundSource] = Field(default_factory=list, description="当前账号可查询的资金卡")
+    count: int = Field(default=0, description="资金卡数量")
+
+
 class SharedCardBrief(_Row):
-    """共享卡本身。"""
+    """资金卡本身。"""
 
     id: Optional[int] = Field(default=None, description="共享卡 id")
     name: str = Field(default="", description="卡名")
@@ -747,47 +781,6 @@ class SharedCardMember(_Row):
     book_name: str = Field(default="", description="账套名")
     subject_code: str = Field(default="", description="该账套里承载这张卡的现金科目编码")
     subject_name: str = Field(default="", description="科目名")
-
-
-class SharedCardListResult(McpResult):
-    """``list_shared_cards`` 的出参：当前账号可见的共享卡。"""
-
-    cards: list[SharedCardBrief] = Field(default_factory=list, description="可见的共享卡")
-    count: int = Field(default=0, description="卡的数量")
-
-
-class SharedCardFundRow(_Row):
-    """银行侧的一笔交易。"""
-
-    id: str = Field(default="", description="交易 id（同一笔交易的多份来源已合并）")
-    tx_date: str = Field(default="", description="银行记账日")
-    tx_time: str = Field(default="", description="银行时间")
-    direction: str = Field(default="", description="银行方向：IN=余额增加（收钱）/ OUT=余额减少（付钱）")
-    amount: Optional[str] = Field(default=None, description="金额（元）")
-    balance: Optional[str] = Field(default=None, description="交易后余额（元）")
-    before_balance: Optional[str] = Field(default=None, description="交易前余额（元）")
-    counterparty: str = Field(default="", description="对方户名")
-    summary: str = Field(default="", description="摘要")
-    purpose: str = Field(default="", description="用途")
-    ownership: str = Field(default="", description="归属状态：MANUAL/PRESCREENED/UNASSIGNED/CONFLICT")
-    ownership_label: str = Field(default="", description="归属状态的人话")
-    owner_book_id: Optional[int] = Field(default=None, description="归属的账套 id")
-    owner_name: str = Field(default="", description="归属的账套名")
-    source_count: int = Field(default=0, description="这笔交易来自几份对账单")
-    reconciled: bool = Field(default=False, description="是否已核销")
-
-
-class SharedCardFundLineResult(McpResult):
-    """``get_shared_card_fund_line`` 的出参：银行侧连续资金线。"""
-
-    card: SharedCardBrief = Field(default_factory=SharedCardBrief, description="这张卡")
-    scope: dict[str, Any] = Field(default_factory=dict, description="取数范围：已有月份与起止日期")
-    totals: dict[str, Any] = Field(default_factory=dict, description="全范围合计：收入/支出/期初/期末/笔数")
-    chain: dict[str, Any] = Field(default_factory=dict, description="余额链状态与断点")
-    rows: list[SharedCardFundRow] = Field(default_factory=list, description="当前页银行流水")
-    page: int = Field(default=1, description="当前页")
-    page_size: int = Field(default=0, description="每页条数")
-    total: int = Field(default=0, description="范围内总笔数")
 
 
 class SharedCardLedgerRow(_Row):
@@ -886,14 +879,14 @@ __all__ = [
     "ClosedPeriod", "ContextPeriod", "ContextYear", "FindSubjectsResult",
     "FundLineIssue", "FundLineResult", "FundLineRow", "FundLineSource",
     "FundLineSummary",
+    "FundSource", "FundSourceListResult",
     "IncomeExpenseTrendResult",
     "LatestPaymentResult", "LedgerBalanceResult", "ListBooksResult",
     "ListPeriodsResult", "McpResult", "PaymentRecord", "PeriodRow",
     "RenderReportResult", "ReportCell", "ReportPeriod", "ReportRow",
     "ReportTemplateRef", "SearchVouchersResult", "SharedCardBrief",
     "SharedCardCandidate", "SharedCardCandidateRow", "SharedCardCandidatesResult",
-    "SharedCardFundLineResult", "SharedCardFundRow", "SharedCardLedgerLineResult",
-    "SharedCardLedgerRow", "SharedCardListResult", "SharedCardMember",
+    "SharedCardLedgerLineResult", "SharedCardLedgerRow", "SharedCardMember",
     "SharedCardReconcileResult",
     "SubjectRef", "SubjectRow",
     "TrendPoint", "TrendYoy", "VoucherEntryRow", "VoucherGroupRow",

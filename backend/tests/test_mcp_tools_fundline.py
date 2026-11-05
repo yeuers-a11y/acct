@@ -99,8 +99,10 @@ def _statement(db, book, account):
 def test_get_fund_line返回银行侧汇总断点和分页口径(db, book, ctx):
     account = _account(db, book)
     _statement(db, book, account)
-    result = _call(detail.get_fund_line, ctx=ctx, book_id=book.id,
-                   subject_id=account.id, page=1, page_size=1)
+    sources = _call(detail.list_fund_sources, ctx=ctx)
+    assert f"account:{book.id}:{account.id}" in [item["id"] for item in sources["sources"]]
+    result = _call(detail.get_fund_line, ctx=ctx,
+                   source_id=f"account:{book.id}:{account.id}", page=1, page_size=1)
     assert result["total"] == 2
     assert result["page_size"] == 1
     assert len(result["rows"]) == 1
@@ -116,8 +118,8 @@ def test_get_fund_line返回银行侧汇总断点和分页口径(db, book, ctx):
 
 
 def test_get_fund_line拒绝非1002账户(db, book, ctx, subjects):
-    result = _call(detail.get_fund_line, ctx=ctx, book_id=book.id,
-                   subject_id=subjects["1001"].id)
+    result = _call(detail.get_fund_line, ctx=ctx,
+                   source_id=f"account:{book.id}:{subjects['1001'].id}")
     assert isinstance(result, CallToolResult)
     assert result.is_error
     assert "1002" in error_of(result)["message"]
@@ -126,7 +128,8 @@ def test_get_fund_line拒绝非1002账户(db, book, ctx, subjects):
 def test_get_fund_line无授权是结构化错误(db, book, plain_user):
     ctx = _ctx(McpPrincipal(user_id=plain_user.id, username=plain_user.username,
                             token_id=0, token_name="test"))
-    result = _call(detail.get_fund_line, ctx=ctx, book_id=book.id, subject_id=1)
+    result = _call(detail.get_fund_line, ctx=ctx,
+                   source_id=f"account:{book.id}:1")
     assert isinstance(result, CallToolResult)
     assert result.is_error
     assert error_of(result)["code"] == "forbidden"

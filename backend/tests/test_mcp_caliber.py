@@ -294,7 +294,7 @@ def test_金额是字符串而不是浮点(principal, book):
 
 
 def test_每个工具的出参契约都带currency():
-    """**全部 11 个工具**的出参 schema 都声明 ``currency`` 且默认 CNY。
+    """**全部 MCP 工具**的出参 schema 都声明 ``currency`` 且默认 CNY。
 
     为什么单开一条：上面那条只验了一个工具的**运行时**出参，而 agent 真正
     依赖的是 ``tools/list`` 里那份 **schema** —— 它决定 agent 在调用前
@@ -357,13 +357,13 @@ def test_MCP连接说明指导用大白话解释口径():
 
 def test_每个工具的真实出参都带currency(db, book, principal, periods,
                                           make_voucher, subjects):
-    """**运行时**出参（不是 schema）里，11 个工具都带 ``currency="CNY"``。
+    """**运行时**出参（不是 schema）里，所有工具都带 ``currency="CNY"``。
 
     上一条验的是「声明了什么」，这条验的是「实际返回了什么」——
     两者之间可能有缝：某个工具绕过模型直接返回一个 dict，schema 照样
     漂亮，出参里却没有 ``currency``。agent 读到的就是没有单位的数字。
 
-    这里把 11 个工具**都调一遍**（有的需要先造凭证才有内容，但**出参的
+    这里把核心工具**都调一遍**（有的需要先造凭证才有内容，但**出参的
     外壳**与有没有数据无关 —— 所以「查不到」也是合法的调用成功）。
     """
     make_voucher("2026-04-08", dr=[("560207", "12800.00", "10月房租")],
@@ -381,7 +381,7 @@ def test_每个工具的真实出参都带currency(db, book, principal, periods,
                                    "period_code": period.code,
                                    "subject_keyword": "租赁"}),
         ("ledger_balance", {"book_id": book.id, "period_code": period.code}),
-        ("get_fund_line", {"book_id": book.id, "subject_id": subjects["1002"].id}),
+        ("get_fund_line", {"source_id": f"account:{book.id}:{subjects['1002'].id}"}),
         ("income_expense_trend", {"book_id": book.id, "year": 2026}),
         ("render_report", {"book_id": book.id, "template_code": "INCOME_SHEET",
                            "period_code": "2026-12"}),

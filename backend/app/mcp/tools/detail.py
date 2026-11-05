@@ -52,6 +52,7 @@ from app.accounting.organize import carry_forward_clause, is_carry_forward
 from app.accounting.vouchers import query_vouchers, side_totals
 from app.accounting.years import subjects_of
 from app.bankstatement import fundline
+from app.bankstatement.caliber import CASH_SUBJECT_PREFIXES
 from app.core.config import settings
 from app.core.voucher_no import seq_of
 from app.ledger.queries import (
@@ -59,7 +60,7 @@ from app.ledger.queries import (
     filter_balance_rows,
     subjects_for_periods,
 )
-from app.models import Entry, Period, Subject, Voucher
+from app.models import BankStatement, Entry, Period, Subject, Voucher
 
 from app.mcp.caliber import (
     CATEGORY_CN,
@@ -81,10 +82,12 @@ from app.mcp.caliber import (
     resolve_year,
 )
 from app.mcp.coverage import coverage_note, voucher_coverage
-from app.mcp.errors import McpBadRequest, McpNotFoundError
+from app.mcp.auth import accessible_books
+from app.mcp.errors import McpBadRequest, McpForbiddenError, McpInternalError, McpNotFoundError
 from app.mcp.schemas import (
     CheckPeriodPaymentsResult,
     FundLineResult,
+    FundSourceListResult,
     LatestPaymentResult,
     LedgerBalanceResult,
     SearchVouchersResult,
@@ -1627,29 +1630,114 @@ def ledger_balance(
 
 
 _DESC_FUND_LINE = (
-    "读取一个 1002 末级银行账户的连续资金线（银行侧）。资金线跨对账单、跨期间，"
+    "读取一个资金账户的连续银行资金线。普通账套里的 1002 末级银行科目是单成员资金卡；"
+    "跨账套共享卡也是资金卡。先用 list_fund_sources 获取 source_id。"
+    "资金线跨对账单、跨期间，"
     "按日/时间/余额链排序，重复来源可合并但保留全部来源。返回链状态与具体断点；"
     "BROKEN 表示余额接不上，UNVERIFIABLE 表示缺余额或来源歧义。"
-    "这里只有银行侧；要核账面侧，请继续用 find_subjects 找同一科目，"
-    "再调用 search_vouchers / ledger_balance，本工具不修改任何数据。"
+    "共享卡的账面线、候选匹配与两侧汇总请使用共享卡对账工具。"
+    "本工具不修改任何数据。"
 )
 
 
 @mcp_tool(name="get_fund_line", description=_DESC_FUND_LINE)
 def get_fund_line(
     ctx: Context,
-    book_id: BookId,
-    subject_id: Annotated[int, Field(
-        description="1002 下的末级银行账户科目 id；可用 find_subjects(only_leaf=true) 获取")],
+    source_id: Annotated[str, Field(
+        description="资金卡 id，从 list_fund_sources 获取；ACCOUNT 与 SHARED_CARD 使用同一参数")],
     from_date: Annotated[Optional[str], Field(
         description="起始日期 YYYY-MM-DD（含）；不传表示全部已上传流水")] = None,
     to_date: Annotated[Optional[str], Field(
         description="结束日期 YYYY-MM-DD（含）；不传表示全部已上传流水")] = None,
+    month: Annotated[Optional[str], Field(
+        description="共享卡可选月份 YYYY-MM；普通账户不要传，与日期参数互斥")] = None,
     page: Page = 1,
     page_size: PageSize = None,
 ) -> FundLineResult:
-    """读取一个银行账户的连续资金线。"""
+    """读取单成员或跨账套资金卡的连续银行资金线。"""
     tc = current_tool_context(ctx)
+    if source_id.startswith("shared_card:"):
+        try:
+            card_id = int(source_id.removeprefix("shared_card:"))
+        except ValueError as exc:
+            raise McpBadRequest("资金卡 id 无效；请从 list_fund_sources 获取") from exc
+        if from_date or to_date:
+            raise McpBadRequest("共享卡查询请使用 month；from_date / to_date 仅用于普通账套账户")
+        from app.mcp.tools.sharedcard import _call
+
+        payload = _call(f"/cards/{int(card_id)}/fund-line",
+                        {"month": month, "page": page,
+                         "page_size": page_size or 50})
+        card = payload.get("card") or {}
+        totals = payload.get("totals") or {}
+        chain = payload.get("chain") or {}
+        rows = [{
+            "id": row.get("id"), "tx_date": row.get("tx_date"),
+            "tx_time": row.get("tx_time"), "direction": row.get("direction"),
+            "amount": row.get("amount"), "balance": row.get("balance"),
+            "summary": row.get("summary"), "purpose": row.get("purpose"),
+            "counterparty_name": row.get("counterparty"),
+            "counterparty_account": "", "source_count": row.get("source_count") or 0,
+            "ownership": row.get("ownership"), "owner_book_id": row.get("owner_book_id"),
+            "owner_name": row.get("owner_name"), "reconciled": row.get("reconciled"),
+            "before_balance": row.get("before_balance"),
+        } for row in payload.get("rows") or []]
+        total = int(payload.get("total") or 0)
+        tc.count(total)
+        chain_issues = chain.get("issues") or []
+        broken_count = sum(
+            str(issue.get("kind") or "").lower() == "balance_gap"
+            for issue in chain_issues if isinstance(issue, dict))
+        chain_status = "BROKEN" if broken_count else ("OK" if chain.get("ok") else "UNVERIFIABLE")
+        members = payload.get("members") or []
+        return envelope(
+            FundLineResult, caliber="bank_statement_line",
+            notes=[
+                "这是跨账套共享资金卡的银行侧资金线；账面线、候选和整体汇总请使用共享卡对账工具。",
+                "余额与去重在整条资金线上计算，分页只影响 rows；共享卡按 month 过滤。",
+                "共享卡归创建者所有，插件授权和卡归属均由共享卡服务校验。",
+            ],
+            source_kind="SHARED_CARD", source_id=source_id,
+            source_name=card.get("name") or "",
+            member_book_count=len({member.get("book_id") for member in members
+                                   if member.get("book_id") is not None}),
+            bank_name=card.get("bank_name") or "", bank_account_no=card.get("account_no") or "",
+            from_date=(payload.get("scope") or {}).get("from_date") or "",
+            to_date=(payload.get("scope") or {}).get("to_date") or "",
+            total=total, page=int(payload.get("page") or 1),
+            page_size=int(payload.get("page_size") or 0), rows=rows,
+            summary={
+                "transaction_count": int(totals.get("count") or total),
+                "raw_row_count": int(totals.get("raw_row_count") or total),
+                "merged_source_count": int(totals.get("merged_source_count") or 0),
+                "statement_count": int(totals.get("statement_count") or 0),
+                "income_total": totals.get("income") or "0.00",
+                "expense_total": totals.get("expense") or "0.00",
+                "net_change": money_str(
+                    money_value(totals.get("income")) - money_value(totals.get("expense"))),
+                "opening_balance": totals.get("opening"),
+                "closing_balance": totals.get("closing"),
+                "chain_status": chain_status,
+                "issue_count": len(chain_issues), "broken_count": broken_count,
+                "unverifiable_count": len(chain_issues) - broken_count,
+            },
+            issues=[{
+                "kind": str(issue.get("kind") or "SHARED_CARD_ISSUE").upper(),
+                "severity": "error" if str(issue.get("kind") or "").lower() == "balance_gap" else "warning",
+                "message": str(issue),
+                "tx_date": "", "tx_time": "", "statement_filename": "",
+                "direction": "", "amount": None,
+            } for issue in chain_issues],
+        )
+    if not source_id.startswith("account:"):
+        raise McpBadRequest("资金卡 id 无效；请从 list_fund_sources 获取")
+    try:
+        _kind, raw_book_id, raw_subject_id = source_id.split(":", 2)
+        book_id, subject_id = int(raw_book_id), int(raw_subject_id)
+    except ValueError as exc:
+        raise McpBadRequest("资金卡 id 无效；请从 list_fund_sources 获取") from exc
+    if month is not None:
+        raise McpBadRequest("普通账套账户请使用 from_date / to_date，不要传 month")
     require_book(tc, book_id)
     try:
         start, end = fundline.parse_date_range(from_date, to_date)
@@ -1660,11 +1748,12 @@ def get_fund_line(
     current_page = clamp_page(page)
     size = clamp_page_size(page_size)
     begin = (current_page - 1) * size
-    rows = line["transactions"][begin:begin + size]
+    rows = [dict(row, id=str(row.get("id")))
+            for row in line["transactions"][begin:begin + size]]
     tc.count(total)
     notes = [
-        "这是银行对账单形成的资金线，不含账面分录；账面侧请用 "
-        "find_subjects + search_vouchers 或 ledger_balance 查询。",
+        "这是资金卡的银行侧资金线；普通账套账户可看作只有一个成员的资金卡。"
+        "它不含账面分录；共享卡的账面侧请使用共享卡对账工具。",
         "金额是正数，方向 IN=账户余额增加（收入）/ OUT=账户余额减少（支出）。",
         "summary 与 issues 覆盖完整查询范围；rows 只返回当前页。",
         "chain_status=BROKEN 表示有明确余额断点；UNVERIFIABLE 表示缺少余额、"
@@ -1679,6 +1768,10 @@ def get_fund_line(
         FundLineResult,
         caliber="bank_statement_line",
         notes=notes,
+        source_kind="ACCOUNT",
+        source_id=f"account:{book_id}:{line['account_subject_id']}",
+        source_name=line["account_name"],
+        member_book_count=1,
         book_id=book_id,
         account_subject_id=line["account_subject_id"],
         account_code=line["account_code"],
@@ -1697,6 +1790,78 @@ def get_fund_line(
     )
 
 
+@mcp_tool(
+    name="list_fund_sources",
+    description="列出当前账号可查资金线的资金卡：普通账套的 1002 末级银行账户按单成员卡列出，"
+                "共享卡按跨账套资金卡列出。将返回的 id 传给 get_fund_line。",
+)
+def list_fund_sources(ctx: Context) -> FundSourceListResult:
+    """列出普通银行账户与跨账套共享卡组成的统一资金卡清单。"""
+    tc = current_tool_context(ctx)
+    books = accessible_books(tc.db, tc.principal)
+    book_ids = [book.id for book, _role in books]
+    subjects = []
+    if book_ids:
+        subjects = list(tc.db.scalars(
+            select(Subject)
+            .join(BankStatement, and_(
+                BankStatement.book_id == Subject.book_id,
+                BankStatement.account_subject_code == Subject.code,
+            ))
+            .where(
+                Subject.book_id.in_(book_ids),
+                Subject.is_leaf.is_(True),
+                or_(*[Subject.code.startswith(prefix) for prefix in CASH_SUBJECT_PREFIXES]),
+            )
+            .distinct()
+            .order_by(Subject.book_id, Subject.code, Subject.year.desc(), Subject.id.desc())
+        ).all())
+
+    latest: dict[tuple[int, str], Subject] = {}
+    for subject in subjects:
+        latest.setdefault((subject.book_id, subject.code), subject)
+    sources = []
+    book_names = {book.id: book.name for book, _role in books}
+    for (book_id, _code), subject in latest.items():
+        try:
+            line = fundline.account_line(tc.db, book_id, subject.id)
+        except ValueError:
+            continue
+        sources.append({
+            "id": f"account:{book_id}:{subject.id}", "kind": "ACCOUNT",
+            "name": line["account_name"], "bank_name": line["bank_name"],
+            "account_no": line["bank_account_no"], "book_id": book_id,
+            "book_name": book_names.get(book_id, ""), "subject_id": subject.id,
+            "subject_code": subject.code, "member_book_count": 1,
+        })
+
+    notes = [
+        "普通账套里的银行账户按单成员资金卡列出；共享卡可以由多个账套组成。",
+        "普通账户 id 格式为 account:账套 id:科目 id；共享卡 id 格式为 shared_card:卡 id。",
+    ]
+    try:
+        from app.mcp.tools.sharedcard import _call
+
+        cards = _call("/cards").get("cards") or []
+        for card in cards:
+            members = card.get("members") or []
+            sources.append({
+                "id": f"shared_card:{card.get('id')}", "kind": "SHARED_CARD",
+                "name": card.get("name") or "", "bank_name": card.get("bank_name") or "",
+                "account_no": card.get("account_no") or "",
+                "member_book_count": len({member.get("book_id") for member in members
+                                           if member.get("book_id") is not None}),
+                "members": members,
+            })
+    except (McpForbiddenError, McpInternalError, McpNotFoundError):
+        notes.append("共享卡插件当前不可用；本次只列出了普通账套银行账户。")
+
+    sources.sort(key=lambda item: (item["kind"], item["name"], item["id"]))
+    tc.count(len(sources))
+    return envelope(FundSourceListResult, caliber="fund_sources", notes=notes,
+                    sources=sources, count=len(sources))
+
+
 # --------------------------------------------------------------------- 注册
 
 
@@ -1707,7 +1872,8 @@ def register(server) -> None:
         (latest_payment, "查最近付款", "查某科目最近一次实际付款，并区分计提与未记账"),
         (check_period_payments, "核对期间付款", "核对某期间某科目是否付款及付款金额"),
         (ledger_balance, "查科目余额表", "查询科目余额表，可按科目筛选和分页"),
-        (get_fund_line, "查银行资金线", _DESC_FUND_LINE),
+        (list_fund_sources, "列资金卡", "列出当前账号可查的单账套银行账户与跨账套共享卡"),
+        (get_fund_line, "查资金卡银行线", _DESC_FUND_LINE),
     ):
         add_readonly_tool(
             server, fn, name=fn.__name__, title=title, description=description)

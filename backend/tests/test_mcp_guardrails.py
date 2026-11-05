@@ -10,7 +10,7 @@
 
 所以这里有四种形态的断言：
 
-1. **白名单**：工具清单**恰好**是计划里定的那 11 个 —— 多一个少一个都红。
+1. **白名单**：工具清单**恰好**是当前定义的 15 个 —— 多一个少一个都红。
    「少一个」也是错：有人悄悄删掉一个工具，agent 的能力就无声地变了。
 2. **词汇**：工具名与描述里不出现写入动词。
 3. **行为**：调用前后对业务表做计数快照，**一个数都不许变**。
@@ -29,10 +29,8 @@ from app.models import Entry, Period, Subject, Voucher
 
 #: 计划 §3.5 定死的工具清单。**白名单**。
 #:
-#: **16 个**（2026-11-05 起是 16 —— 共享卡那五个是这一版加的：
-#: ``list_shared_cards`` / ``get_shared_card_fund_line`` /
-#: ``get_shared_card_ledger_line`` / ``get_shared_card_candidates`` /
-#: ``reconcile_shared_card``）。
+#: **15 个**：普通账套银行账户与跨账套共享卡共用资金卡发现和银行资金线入口；
+#: 共享卡只额外暴露账面线、候选匹配与整体对账。
 EXPECTED_TOOLS = {
     "list_books",
     "list_periods",
@@ -45,9 +43,7 @@ EXPECTED_TOOLS = {
     "income_expense_trend",
     "render_report",
     "accounting_context",
-    # 共享卡对账（一张卡被多个账套共用时的两条线）—— 只读。
-    "list_shared_cards",
-    "get_shared_card_fund_line",
+    "list_fund_sources",
     "get_shared_card_ledger_line",
     "get_shared_card_candidates",
     "reconcile_shared_card",
@@ -89,8 +85,8 @@ def _registered_tool_names() -> set[str]:
 
 # --------------------------------------------------------------------- ① 白名单
 
-def test_工具清单恰好是计划定的那十六个():
-    """工具清单**恰好**等于计划 §3.5 的 16 个。
+def test_工具清单恰好是计划定的那十五个():
+    """工具清单**恰好**等于计划 §3.5 的 15 个。
 
     多一个 = 有人加了能力（哪怕是只读的，也要走计划评审）；
     少一个 = 有人悄悄删了能力（agent 的能力就无声地变了）。

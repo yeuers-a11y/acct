@@ -17,6 +17,7 @@ import json
 import pathlib
 import uuid
 from datetime import datetime, timezone
+from decimal import Decimal
 
 import pytest
 from mcp.server.context import ServerRequestContext
@@ -30,7 +31,7 @@ from app.models.book import Book
 from app.models.system import UserBook
 from app.mcp.asgi import PRINCIPAL_KEY
 from app.mcp.auth import McpPrincipal
-from app.mcp.tools import sharedcard
+from app.mcp.tools import detail, sharedcard
 from tests.mcp_helpers import error_of
 from tests.plugin_fixtures import plugin_env
 from tests.plugin_helpers import package
@@ -199,14 +200,13 @@ def _upload(shared, client, auth, card_id):
 def test_卡清单只列自己的卡(shared, client, auth, ctx, books2, cash_subjects):
     """MCP 令牌绑的是**用户** —— 它看到的共享卡就是那个用户自己的卡。"""
     card_id = _card_with_members(shared, client, auth, cash_subjects)
-    body = _call(sharedcard.list_shared_cards, ctx=ctx)
-    ids = [card["id"] for card in body["cards"]]
-    assert card_id in ids, body
-    card = next(item for item in body["cards"] if item["id"] == card_id)
-    assert card["name"] == "MCP共享卡", card
+    body = _call(detail.list_fund_sources, ctx=ctx)
+    source_id = f"shared_card:{card_id}"
+    source = next(item for item in body["sources"] if item["id"] == source_id)
+    assert source["name"] == "MCP共享卡", source
     # 成员账套与登记科目一起给出来 —— AI 才知道这条线跨了几本账。
-    assert card["member_book_count"] == 2, card
-    assert {m["book_id"] for m in card["member_books"]} == {b.id for b in books2}, card
+    assert source["member_book_count"] == 2, source
+    assert {m["book_id"] for m in source["members"]} == {b.id for b in books2}, source
 
 
 def test_银行资金线读得到且余额在整条线上算(shared, client, auth, ctx, books2, cash_subjects):
@@ -215,19 +215,19 @@ def test_银行资金线读得到且余额在整条线上算(shared, client, aut
     uploaded = _upload(shared, client, auth, card_id)
     assert uploaded["rows"] == 5, uploaded
 
-    body = _call(sharedcard.get_shared_card_fund_line, ctx=ctx, card_id=card_id)
+    body = _call(detail.get_fund_line, ctx=ctx, source_id=f"shared_card:{card_id}")
     assert body["total"] == 5, body
     assert len(body["rows"]) == 5, body
     row = body["rows"][0]
     assert row["amount"] and isinstance(row["amount"], str), row
     assert row["direction"] in ("IN", "OUT"), row
     # 余额链是通的（这份样例的 5 行本身是连续的）。
-    assert body["chain"]["ok"] is True, body["chain"]
+    assert body["summary"]["chain_status"] == "OK", body["summary"]
     # 合计与逐行的加总一致。
-    income = sum(float(r["amount"]) for r in body["rows"] if r["direction"] == "IN")
-    expense = sum(float(r["amount"]) for r in body["rows"] if r["direction"] == "OUT")
-    assert float(body["totals"]["income"]) == pytest.approx(income)
-    assert float(body["totals"]["expense"]) == pytest.approx(expense)
+    income = sum((Decimal(r["amount"]) for r in body["rows"] if r["direction"] == "IN"), Decimal("0"))
+    expense = sum((Decimal(r["amount"]) for r in body["rows"] if r["direction"] == "OUT"), Decimal("0"))
+    assert Decimal(body["summary"]["income_total"]) == income
+    assert Decimal(body["summary"]["expense_total"]) == expense
     # 口径说明里必须写清「这是银行侧、账面侧在另一个工具」。
     assert any("银行侧" in note for note in body["notes"]), body["notes"]
 
@@ -288,19 +288,19 @@ def test_读别人的卡读不到(shared, client, auth, ctx, admin_user, plain_u
                           token_id=0, token_name="test")
     other_ctx = _ctx(other)
 
-    # 1) 没有插件授权 ⇒ 插件不可用（不是「没有卡」）。
-    denied = _call(sharedcard.list_shared_cards, ctx=other_ctx)
-    assert isinstance(denied, CallToolResult) and denied.is_error, denied
-    assert error_of(denied)["code"] == "not_found", error_of(denied)
+    # 1) 没有插件授权时，清单仍返回用户有权查看的普通账户，并注明共享卡不可用。
+    ungranted = _call(detail.list_fund_sources, ctx=other_ctx)
+    assert any("插件当前不可用" in note for note in ungranted["notes"]), ungranted
+    assert f"shared_card:{card_id}" not in [item["id"] for item in ungranted["sources"]]
 
     # 2) 给了插件授权之后，他能进插件了 —— 但**这张卡不是他的**。
     granted = client.put("/api/system/plugins/com.cwq.sharedcard/users", headers=auth,
                          json={"user_ids": [admin_user.id, plain_user.id]})
     assert granted.status_code == 200, granted.text
 
-    body = _call(sharedcard.list_shared_cards, ctx=other_ctx)
-    assert card_id not in [card["id"] for card in body["cards"]], body
-    result = sharedcard.get_shared_card_fund_line(ctx=other_ctx, card_id=card_id)
+    body = _call(detail.list_fund_sources, ctx=other_ctx)
+    assert f"shared_card:{card_id}" not in [source["id"] for source in body["sources"]], body
+    result = detail.get_fund_line(ctx=other_ctx, source_id=f"shared_card:{card_id}")
     error = error_of(result)
     assert error["code"] == "not_found", error
     # 文案要说清是「不存在或不属于你」，而不是「权限不足」——

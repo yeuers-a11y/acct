@@ -28,13 +28,14 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeoutError
 from typing import Any, Optional
 from urllib.parse import urlencode
 
 
 from fastapi import HTTPException
 from fastapi.exceptions import RequestValidationError
+from packaging.version import InvalidVersion, Version
 
 from app.plugins.errors import PluginError
 from app.plugins.public_api import current_principal, current_request_id, principal_scope
@@ -204,7 +205,8 @@ def _plugin_failure(status: int, text: str) -> PluginError:
     return PluginError("PLUGIN_ERROR", "插件操作失败", status)
 
 
-def _require_access(plugin_id: str, user_id: int) -> None:
+def _require_access(plugin_id: str, user_id: int,
+                    *, minimum_version: Optional[str] = None) -> None:
     """这个用户能不能用这个插件 —— **网关那道闸，在这里补上**。
 
     **为什么不能省**：插件路由挂在一个网关后面（``loader.PluginGateway``），
@@ -227,8 +229,25 @@ def _require_access(plugin_id: str, user_id: int) -> None:
         if user is None:
             raise PluginError("PLUGIN_NOT_FOUND_OR_UNAVAILABLE", "用户不存在", 404)
         try:
-            require_plugin_access(db, plugin_id, user,
-                                  generation=runtime.generation if runtime else None)
+            plugin = require_plugin_access(
+                db, plugin_id, user,
+                generation=runtime.generation if runtime else None)
+            if minimum_version is not None:
+                try:
+                    installed = Version(plugin.version)
+                    required = Version(minimum_version)
+                except InvalidVersion as exc:
+                    raise PluginError(
+                        "PLUGIN_CAPABILITY_UNAVAILABLE",
+                        "插件版本信息无效，请联系管理员",
+                        503,
+                    ) from exc
+                if installed < required:
+                    raise PluginError(
+                        "PLUGIN_CAPABILITY_UNAVAILABLE",
+                        f"当前插件版本不支持这项能力，请升级到 {required} 或更高版本",
+                        503,
+                    )
         except HTTPException as exc:
             detail = exc.detail if isinstance(exc.detail, dict) else {}
             raise PluginError(str(detail.get("code") or "PLUGIN_NOT_FOUND_OR_UNAVAILABLE"),
@@ -239,7 +258,8 @@ def _require_access(plugin_id: str, user_id: int) -> None:
 def call_plugin_route(plugin_id: str, route: str, *, user_id: int,
                       params: Optional[dict] = None,
                       request_id: str = "-",
-                      timeout: float = DEFAULT_TIMEOUT) -> dict:
+                      timeout: float = DEFAULT_TIMEOUT,
+                      minimum_version: Optional[str] = None) -> dict:
     """同步调用插件的一条只读路由。
 
     ``route`` 是**插件自己那段**路径（``/cards/3/fund-line``），完整前缀由
@@ -251,22 +271,39 @@ def call_plugin_route(plugin_id: str, route: str, *, user_id: int,
     插件自己那条 HTTP 路由在 FastAPI 的线程池里跑是同一件事。
 
     * 有应用事件循环且它正在跑（生产）⇒ 送回那个循环执行；
-    * 没有（测试直接调工具、宿主没起 MCP）⇒ 自己起一条线程跑自己的循环，
+    * 没有（测试直接调工具、宿主没起 MCP）⇒ 在当前线程短暂运行自己的循环；
       **不碰调用方的循环**（调用方可能正跑在某个循环里，阻塞它就是死锁）。
     """
-    _require_access(plugin_id, user_id)
-    coro = _invoke(plugin_id, plugin_path(plugin_id, route), user_id=user_id,
-                   params=params, request_id=request_id)
-    loop = current_event_loop()
-    if loop is not None and loop.is_running():
+    _require_access(plugin_id, user_id, minimum_version=minimum_version)
+    path = plugin_path(plugin_id, route)
+
+    async def invoke_with_timeout():
         try:
-            running = asyncio.get_running_loop()
-        except RuntimeError:
-            running = None
-        if running is not loop:
-            return asyncio.run_coroutine_threadsafe(coro, loop).result(timeout)
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        return pool.submit(asyncio.run, coro).result(timeout)
+            return await asyncio.wait_for(
+                _invoke(plugin_id, path, user_id=user_id,
+                        params=params, request_id=request_id),
+                timeout,
+            )
+        except asyncio.TimeoutError as exc:
+            raise PluginError("PLUGIN_TIMEOUT", "插件调用超时，请稍后重试", 504) from exc
+
+    loop = current_event_loop()
+    if loop is None or not loop.is_running():
+        return asyncio.run(invoke_with_timeout())
+    try:
+        running = asyncio.get_running_loop()
+    except RuntimeError:
+        running = None
+    if running is loop:
+        raise PluginError("PLUGIN_CALL_CONTEXT_INVALID",
+                          "插件同步调用不能直接运行在宿主事件循环线程", 500)
+
+    future = asyncio.run_coroutine_threadsafe(invoke_with_timeout(), loop)
+    try:
+        return future.result(timeout + 0.1)
+    except FutureTimeoutError as exc:
+        future.cancel()
+        raise PluginError("PLUGIN_TIMEOUT", "插件调用超时，请稍后重试", 504) from exc
 
 
 __all__ = ["DEFAULT_TIMEOUT", "call_plugin_route", "current_event_loop",

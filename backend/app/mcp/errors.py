@@ -156,6 +156,11 @@ class McpInternalError(McpError):
     status_code = 500
 
 
+class McpTimeoutError(McpError):
+    code = "query_timeout"
+    status_code = 504
+
+
 # --------------------------------------------------------------------- 出参形状
 #
 # 下面这一段解决的是「出错时回的结构体不符合 outputSchema」这件事。
@@ -474,7 +479,7 @@ def to_mcp_error(exc: Exception, *, request_id: str = "-") -> McpError:
 
 __all__ = [
     "ERROR_CALIBER", "McpAuthError", "McpBadRequest", "McpError",
-    "McpForbiddenError", "McpInternalError", "McpNotFoundError",
+    "McpForbiddenError", "McpInternalError", "McpNotFoundError", "McpTimeoutError",
     "McpRateLimited", "dbapi_to_mcp_error", "error_payload",
     "internal_error", "to_mcp_error",
 ]

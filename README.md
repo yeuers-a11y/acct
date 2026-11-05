@@ -91,7 +91,7 @@
 | **邮件通知** | SMTP 事件通知，带发送频率限制 |
 | **计划任务** | 外部 cron 驱动，租约领取 + 咨询锁，支持插件注册自己的周期任务 |
 | **插件扩展** | 受信任插件：自带后端接口、前端页面、数据表、账套级配置、hook、定时任务 |
-| **MCP 服务** | 只读数据服务，11 个工具，给外部 AI agent 查账 |
+| **MCP 服务** | 只读数据服务，15 个工具，给外部 AI agent 查账 |
 
 ---
 
@@ -263,7 +263,7 @@ cd backend && .venv/bin/python scripts/data_health_check.py
 │   │   ├── invoice/          发票解析、OCR、存储
 │   │   ├── bankstatement/    银行对账单解析（容器 / 网格 / 语义三层）、台账、流水制证
 │   │   ├── plugins/          插件加载、安装、签名、权限、hook、worker
-│   │   ├── mcp/              MCP 服务与 11 个工具
+│   │   ├── mcp/              MCP 服务与 15 个工具
 │   │   ├── scheduler/        计划任务调度
 │   │   ├── backup/           备份、保留策略、OSS 客户端
 │   │   ├── notify/           邮件通知与 MFA
@@ -418,14 +418,16 @@ cd backend && .venv/bin/python scripts/data_health_check.py
 | 分组 | 工具 |
 | --- | --- |
 | 导航 | `list_books`、`list_periods`、`find_subjects`、`accounting_context` |
-| 明细 | `search_vouchers`、`latest_payment`、`check_period_payments`、`ledger_balance`、`get_fund_line` |
+| 明细 | `search_vouchers`、`latest_payment`、`check_period_payments`、`ledger_balance`、`list_fund_sources`、`get_fund_line` |
 | 分析 | `income_expense_trend`、`render_report` |
+| 资金卡对账 | `get_shared_card_ledger_line`、`get_shared_card_candidates`、`reconcile_shared_card` |
 
 服务是**只读**的：令牌在 `/api/system/mcp-tokens` 签发与轮换，有调用频次上限、单次最大页数、最大查询月数、语句超时，并记录审计日志。
 
 工具返回面向 agent 做了瘦身：`search_vouchers` 默认只给凭证头和合计（看分录时传
 `include_entries=true`），`render_report` 默认不返回公式/样式；`ledger_balance` 可按
-科目过滤和分页。`get_fund_line` 按 1002 末级银行账户返回跨对账单的连续资金线，
+科目过滤和分页。`list_fund_sources` 列出普通账套银行账户与跨账套共享卡组成的资金卡；
+`get_fund_line` 按资金卡返回跨对账单的连续资金线，
 合并可证明的重复来源，并把余额断点与无法校验项定位到来源文件、原行号和差额。
 账套有自定义报表模板时，`accounting_context.templates` 会把它排在内置模板前面，
 并优先返回自定义模板的 `template_id`。
