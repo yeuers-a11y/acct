@@ -396,7 +396,15 @@ def test_年度结转不覆盖新年度已有科目的设置(db, book, periods, 
                     "AND code = '2001'"), {"b": book.id})
     db.commit()
 
-    year_end_carry(db, book, admin_user, 2026, 2027)
+    # **这里要带上确认**：这条用例把 1002 改成了「银行存款（次年自定义）」——
+    # 同一编码、名字变了，而 1002 有余额（1000）→ 年度结转会**先停下来**
+    # 让用户确认「这笔钱还按编码搬过去吗」（机制见
+    # ``tests/test_year_end_subject_change.py``）。这里就是那个「用户点了确认」。
+    #
+    # 确认之后结转照做，而 2027 那张表上的名字与启停状态**仍然原样** ——
+    # 这条用例本来要钉的就是「不覆盖用户自己的设置」，与确认机制无关。
+    year_end_carry(db, book, admin_user, 2026, 2027,
+                   confirmed_subject_codes=["1002"])
 
     db.expire_all()
     kept = db.scalar(select(Subject).where(

@@ -165,6 +165,13 @@
     </div>
 
     <ConfirmDialog v-model="dlgShown" v-bind="dlg" @confirm="resolveAsk(true)" @cancel="resolveAsk(false)" />
+
+    <!-- 科目改名的二次确认：只有真出现「同一编码、名字变了、余额非零」时才出现 -->
+    <SubjectChangeDialog v-model="changeShown"
+                         :changes="changeInfo.changes"
+                         :from-year="changeInfo.from_year"
+                         :to-year="changeInfo.to_year"
+                         @confirm="resolveChange(true)" @cancel="resolveChange(false)" />
   </div>
 </template>
 
@@ -175,7 +182,9 @@ import * as api from '@/api/book'
 import * as subjectApi from '@/api/subject'
 import { voucherPeriodCheck } from '@/api/voucher'
 import { useSessionStore } from '@/stores/session'
+import { errorText } from '@/utils/errorText'
 import ConfirmDialog from '@/components/ConfirmDialog.vue'
+import SubjectChangeDialog from '@/components/SubjectChangeDialog.vue'
 import { Calendar, CircleCheck, Lock, Switch, Unlock, Warning } from '@element-plus/icons-vue'
 
 const store = useSessionStore()
@@ -675,6 +684,66 @@ onMounted(() => {
   loadRetained()
 })
 
+/* ---- 科目改名的二次确认 ---- */
+/**
+ * 摆出「同一编码、名字变了」的差异清单，等人拍板。
+ *
+ * 与上面那个「确认框」是**两回事**：那个问的是「你要做年度结转吗」
+ * （每个人都问一次）；这个问的是「这些科目的余额还按编码搬过去吗」——
+ * 只有真出现改名科目时才有，而且摆的是**并排对照**（新旧两个名字 + 要搬的钱），
+ * 不是一句「是否继续」。系统判不了语义，只能让人看。
+ */
+const changeShown = ref(false)
+const changeInfo = ref({ changes: [], from_year: '', to_year: '' })
+let changeResolve = null
+
+function resolveChange(ok) {
+  changeShown.value = false
+  const r = changeResolve
+  changeResolve = null
+  r?.(ok)
+}
+
+function askSubjectChanges(data) {
+  changeInfo.value = {
+    changes: data.subject_changes || [],
+    from_year: data.from_year || store.currentYear,
+    to_year: data.to_year || store.currentYear + 1,
+  }
+  changeShown.value = true
+  return new Promise((resolve) => { changeResolve = resolve })
+}
+
+/**
+ * 提一次结转；遇到「要确认」就摆出差异清单，人点了确认再带着清单提一次。
+ *
+ * **允许再问一轮**：确认是**按编码精确到条**的 —— 后端拿当前这份清单逐条比对，
+ * 两次点击之间清单若变了（另一个标签页改了科目表），它会再要一次确认。
+ * 所以这里循环（上限 3 轮），而不是拿旧的确认无限重试、或者把新差异悄悄放过去。
+ *
+ * 返回 ``null`` = 用户在差异确认框里点了取消 —— 那不是错误，外层别弹红字。
+ */
+async function submitYearEnd(from) {
+  let codes = []
+  for (let round = 0; round < 3; round++) {
+    try {
+      return await api.yearEnd(store.bookId, from, from + 1, codes)
+    } catch (e) {
+      const data = e?.response?.data
+      if (!data?.requires_confirmation) throw e
+      if (!await askSubjectChanges(data)) return null
+      codes = (data.subject_changes || []).map(c => c.code)
+    }
+  }
+  throw new Error('年度结转需要的确认没有拿到')
+}
+
+/**
+ * 年度结转。
+ *
+ * **两次确认不是一回事**：第一次是「你要做年度结转吗」（每个人都问）；
+ * 第二次是「科目改了名字，这些余额还按编码搬吗」—— 只有真出现改名科目时才有。
+ */
 async function doYearEnd() {
   const from = store.currentYear
   if (!await ask({
@@ -685,13 +754,16 @@ async function doYearEnd() {
   })) return
   yearEnding.value = true
   try {
-    const r = await api.yearEnd(store.bookId, from, from + 1)
+    const r = await submitYearEnd(from)
+    if (!r) return          // 在改名确认框里点了取消 —— 不是错误
     await store.loadBooks()
     await store.loadPeriods()
     store.setYear(r.new_year)
     ElMessage.success(`已追加 ${r.new_year} 年度（${r.first_period} 起 12 期），结转 ${r.carried_subjects} 个科目期初余额`)
   } catch (e) {
-    ElMessage.error(e?.response?.data?.detail || '年度结转失败')
+    // **统一走 errorText**：后端的 detail 有三种形态（纯字符串 / 结构化 /
+    // 数组），取值逻辑收在一处（§4.5）—— 各地各写一遍就各会写错一遍。
+    ElMessage.error(errorText(e, '年度结转失败'))
   } finally {
     yearEnding.value = false
   }

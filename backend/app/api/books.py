@@ -6,7 +6,7 @@ from decimal import Decimal
 from typing import Optional
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
-from fastapi.responses import Response
+from fastapi.responses import JSONResponse, Response
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
@@ -1300,7 +1300,29 @@ def year_end(book_id: int, payload: YearEndIn, book: Book = Depends(get_my_book)
              db: Session = Depends(get_db), user: SysUser = Depends(get_current_user),
              _link: UserBook = Depends(require_book_write)):
     try:
-        return svc.year_end_carry(db, book, user, payload.from_year, payload.new_year)
+        return svc.year_end_carry(
+            db, book, user, payload.from_year, payload.new_year,
+            confirmed_subject_codes=payload.confirmed_subject_codes)
+    except svc.SubjectChangeConfirmRequired as e:
+        # **409 必须排在 400 前面**（与 ``PeriodVersionConflict`` 同一条规矩）。
+        #
+        # 这不是「参数写错了」，而是「这一步要人先看一眼」—— 所以不能混进
+        # 400 的一句话里：前端要靠 409 里那份**结构化清单**渲染二次确认框
+        # （哪些编码改名了、搬多少钱），混进 400 就只剩一句没法确认的报错。
+        #
+        # 回的是 JSONResponse 而不是 HTTPException：清单要放在**顶层**
+        # （``subject_changes``），而不是塞进 ``detail`` 里 —— 前端读
+        # ``detail`` 是为了显示一句话，多一个数组挂在旁边更省事。
+        db.rollback()
+        return JSONResponse(
+            status_code=409,
+            content={
+                "detail": str(e),
+                "requires_confirmation": True,
+                "subject_changes": e.changes,
+                "from_year": e.from_year,
+                "to_year": e.to_year,
+            })
     except ValueError as e:
         db.rollback()
         raise HTTPException(400, str(e))
