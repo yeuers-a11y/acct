@@ -12,7 +12,7 @@
 | `id` | 是 | 小写分段标识，例如 `com.example.periodnote` |
 | `name` | 是 | 展示名称 |
 | `version` | 是 | SemVer 版本号 |
-| `api_version` | 是 | SDK 兼容范围，例如 `>=1.1.0 <2.0.0` |
+| `api_version` | 是 | SDK 兼容范围，例如 `>=1.5.0 <2.0.0` |
 | `description` | 否 | 插件简介 |
 | `permissions` | 是 | 只声明实际使用的 capability |
 | `access` | 是 | 当前固定为 `{ "assignment": "admin_users", "default": "none" }` |
