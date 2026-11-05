@@ -35,6 +35,8 @@ from __future__ import annotations
 #:   * ``"json"``  —— 返回值是 dict / list / 标量，直接可序列化；
 #:   * ``"bytes"`` —— 返回值**含二进制**，走 IPC 要分块（或落临时文件再传路径）。
 CTX_METHOD_SERIALIZATION: dict[str, str] = {
+    # —— 调用者自己 ——
+    "user_read": "json",
     # —— 账套与科目 ——
     "book_read": "json",
     "book_list": "json",

@@ -27,7 +27,12 @@ from sqlalchemy import func, select
 from app.core.db import SessionLocal
 from app.models import Entry, Period, Subject, Voucher
 
-#: 计划 §3.5 定死的 11 个工具。**白名单**。
+#: 计划 §3.5 定死的工具清单。**白名单**。
+#:
+#: **16 个**（2026-11-05 起是 16 —— 共享卡那五个是这一版加的：
+#: ``list_shared_cards`` / ``get_shared_card_fund_line`` /
+#: ``get_shared_card_ledger_line`` / ``get_shared_card_candidates`` /
+#: ``reconcile_shared_card``）。
 EXPECTED_TOOLS = {
     "list_books",
     "list_periods",
@@ -40,6 +45,12 @@ EXPECTED_TOOLS = {
     "income_expense_trend",
     "render_report",
     "accounting_context",
+    # 共享卡对账（一张卡被多个账套共用时的两条线）—— 只读。
+    "list_shared_cards",
+    "get_shared_card_fund_line",
+    "get_shared_card_ledger_line",
+    "get_shared_card_candidates",
+    "reconcile_shared_card",
 }
 
 #: 写入动词。出现在**工具名**里就是写工具；出现在**描述**里也要看一眼
@@ -78,8 +89,8 @@ def _registered_tool_names() -> set[str]:
 
 # --------------------------------------------------------------------- ① 白名单
 
-def test_工具清单恰好是计划定的那十个():
-    """工具清单**恰好**等于计划 §3.5 的 11 个。
+def test_工具清单恰好是计划定的那十六个():
+    """工具清单**恰好**等于计划 §3.5 的 16 个。
 
     多一个 = 有人加了能力（哪怕是只读的，也要走计划评审）；
     少一个 = 有人悄悄删了能力（agent 的能力就无声地变了）。

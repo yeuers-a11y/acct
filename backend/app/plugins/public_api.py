@@ -326,6 +326,16 @@ def _book_scope_clause(table, user, book_id, across_books):
     return table.c.book_id == book_id
 
 
+def _user_scope_clause(table, user):
+    """用户作用域表的范围条件 —— **范围永远由宿主定**。
+
+    恒为 ``owner_user_id == 当前用户``：没有「跨用户读」这种参数，插件给
+    多少本书都读不到别人的行。这与账套表是同一条道理 —— 插件的 ``where``
+    只能在这个范围**之上**再收窄（AND），收不宽。
+    """
+    return table.c.owner_user_id == user.id
+
+
 def context_for(manifest, *, plugin=False):
     """给一份 manifest 造它的能力上下文。
 
@@ -350,6 +360,19 @@ def context_for(manifest, *, plugin=False):
 
     def principal(db):
         return request_user(db, pid)
+
+    def user_read():
+        """当前调用者是谁。
+
+        **只给「自己」**：插件拿不到别的用户的资料。这不是权限收紧 ——
+        插件本来就不该去查别人的账号。它要显示「这张卡是谁建的」，读自己
+        表里的 ``owner_user_id`` 就够；这里的用户名与昵称只是把 id 变成
+        人看得懂的名字。
+        """
+        with SessionLocal() as db:
+            user = principal(db)
+            return {"id": user.id, "username": user.username,
+                    "real_name": user.real_name or "", "is_admin": bool(user.is_admin)}
 
     def book_read(book_id: int):
         with SessionLocal() as db:
@@ -1001,6 +1024,18 @@ def context_for(manifest, *, plugin=False):
 
         **为什么不允许跨账套写**：写必须点名账套 —— 账套级写权限、
         归属判断、审计留痕全都挂在「哪一本账」上。跨着写，权限就没有落点。
+
+        **用户作用域表**（``scope="user"``）的规矩与账套表对称，只是归属的
+        维度是**人**而不是账：
+
+        * 读 —— 只读得到当前用户自己的行（``owner_user_id == 当前用户``），
+          过滤条件由宿主附加，插件改不掉；
+        * 写 —— **不要求管理员**：这张表装的是「某个用户自己的数据」，
+          行的归属在写入时由宿主盖上（插件给的值不作数）。全局表那条
+          「写入要管理员」的规矩是给**公司层面的配置**的，套到用户自己的
+          数据上只会逼着插件去申请管理员权限。
+        * 不接受 ``book_id``，也没有「跨用户读」—— 用户作用域表里没有
+          账套这个维度。
         """
         if name not in declarations:
             raise HTTPException(403, "只能访问当前插件声明的数据表")
@@ -1017,6 +1052,11 @@ def context_for(manifest, *, plugin=False):
                 get_my_book(book_id, db, user)
                 if write:
                     require_book_write(book_id, db, user)
+        elif scope == "user":
+            if across_books:
+                raise HTTPException(400, "用户作用域表没有账套范围，不能跨账套读取")
+            if book_id is not None:
+                raise HTTPException(400, "用户作用域表不能指定 book_id")
         elif across_books:
             raise HTTPException(400, "全局表没有账套范围，不能跨账套读取")
         elif book_id is not None:
@@ -1055,6 +1095,8 @@ def context_for(manifest, *, plugin=False):
             stmt = select(table)
             if declarations[name] == "book":
                 stmt = stmt.where(_book_scope_clause(table, user, book_id, across_books))
+            elif declarations[name] == "user":
+                stmt = stmt.where(_user_scope_clause(table, user))
             stmt = stmt.where(*_filter_clauses(table, where))
             stmt = stmt.order_by(*_order_clauses(table, order_by))
             stmt = stmt.offset(max(0, int(offset))).limit(max(1, min(int(limit), 500)))
@@ -1072,8 +1114,23 @@ def context_for(manifest, *, plugin=False):
             stmt = select(func.count()).select_from(table)
             if declarations[name] == "book":
                 stmt = stmt.where(_book_scope_clause(table, user, book_id, across_books))
+            elif declarations[name] == "user":
+                stmt = stmt.where(_user_scope_clause(table, user))
             stmt = stmt.where(*_filter_clauses(table, where))
             return int(db.scalar(stmt) or 0)
+
+    def _stamp_owner(record: dict, user) -> None:
+        """用户作用域表的归属列 —— **宿主说了算**。
+
+        插件给的值一律不作数：写进去的行归**当前用户**，不是插件挑的那个
+        人。插件要是传了别人的 id，那是它算错了或者想越权 —— 直接拒掉，
+        不静默改写（静默改写会让插件以为它写成功了）。
+        """
+        given = record.get("owner_user_id")
+        if given is not None:
+            if type(given) is not int or given != int(user.id):
+                raise HTTPException(400, "插件不能指定行的归属用户")
+        record["owner_user_id"] = int(user.id)
 
     def data_insert(name: str, values: dict, *, book_id=None):
         with SessionLocal.begin() as db:
@@ -1084,6 +1141,8 @@ def context_for(manifest, *, plugin=False):
             record = dict(values)
             if declarations[name] == "book":
                 record["book_id"] = book_id
+            elif declarations[name] == "user":
+                _stamp_owner(record, user)
             return dict(db.execute(table.insert().values(**record).returning(*table.c)).mappings().one())
 
     def data_insert_many(name: str, values_list: list, *, book_id=None):
@@ -1114,6 +1173,8 @@ def context_for(manifest, *, plugin=False):
                 record = dict(values)
                 if declarations[name] == "book":
                     record["book_id"] = book_id
+                elif declarations[name] == "user":
+                    _stamp_owner(record, user)
                 records.append(record)
             try:
                 inserted = db.execute(
@@ -1126,11 +1187,13 @@ def context_for(manifest, *, plugin=False):
         with SessionLocal.begin() as db:
             user = principal(db)
             table = table_access(db, user, name, book_id, True)
-            if "id" not in table.c or not isinstance(values, dict) or not values or set(values) - set(table.c.keys()) or set(values) & {"id", "book_id"}:
-                raise HTTPException(400, "插件更新字段不合法，不能修改主键或账套")
+            if "id" not in table.c or not isinstance(values, dict) or not values or set(values) - set(table.c.keys()) or set(values) & {"id", "book_id", "owner_user_id"}:
+                raise HTTPException(400, "插件更新字段不合法，不能修改主键、账套或归属用户")
             stmt = table.update().where(table.c.id == ident)
             if declarations[name] == "book":
                 stmt = stmt.where(table.c.book_id == book_id)
+            elif declarations[name] == "user":
+                stmt = stmt.where(table.c.owner_user_id == user.id)
             return {"updated": db.execute(stmt.values(**values)).rowcount}
 
     def data_delete(name: str, ident: int, *, book_id=None):
@@ -1142,6 +1205,8 @@ def context_for(manifest, *, plugin=False):
             stmt = table.delete().where(table.c.id == ident)
             if declarations[name] == "book":
                 stmt = stmt.where(table.c.book_id == book_id)
+            elif declarations[name] == "user":
+                stmt = stmt.where(table.c.owner_user_id == user.id)
             return {"deleted": db.execute(stmt).rowcount}
 
     def audit_write(action: str):
@@ -1181,6 +1246,7 @@ def context_for(manifest, *, plugin=False):
     exposed = {"plugin_id": pid}
     for permission, key, fn in [("book:read", "book_read", book_read), ("book:read", "book_list", book_list),
         ("book:write", "book_write", book_write),
+        ("user:read", "user_read", user_read),
         ("upload:read", "upload_read", upload_read),
         ("ledger:read", "ledger_read", ledger_read), ("subject:read", "subject_read", subject_read),
         # 明细账与余额表同属「读账」这一条权限 —— 不另开一条，免得权限表越滚越长。

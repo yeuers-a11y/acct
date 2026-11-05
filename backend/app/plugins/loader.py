@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from sqlalchemy.exc import SQLAlchemyError
 
+import asyncio
 import inspect as pyinspect
 import logging
 import sys
@@ -290,6 +291,17 @@ def startup():
     if not settings.plugin_enabled:
         return None
     _log_isolation_posture()
+    # **登记本进程的事件循环**（见 :mod:`app.plugins.call`）：宿主代用户调
+    # 插件路由那条路要把协程送回这个循环执行。startup 是在 lifespan 里跑的
+    # —— 那里正跑着事件循环。
+    try:
+        from app.plugins.call import set_event_loop
+
+        set_event_loop(asyncio.get_running_loop())
+    except RuntimeError:  # pragma: no cover - 不在事件循环里（极少见）
+        from app.plugins.call import set_event_loop
+
+        set_event_loop(None)
     from app.plugins.reconcile import reconcile
     try:
         reconcile()

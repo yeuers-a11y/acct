@@ -49,6 +49,16 @@ def set_runtime(runtime):
     _runtime = runtime
 
 
+def current_runtime():
+    """当前插件运行时（没起就是 None）。
+
+    **为什么要有这个取用口**：宿主有些地方要**代用户**调插件的路由
+    （见 :mod:`app.plugins.call`）—— 那条路上没有 HTTP 请求，插件运行时
+    只能从这里拿。
+    """
+    return _runtime
+
+
 def period_closed(db, *, user_id, book_id, period_id):
     if _runtime is not None:
         if not db.in_transaction():

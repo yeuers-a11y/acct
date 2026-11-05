@@ -314,7 +314,7 @@ def test_连续二十次调用都正常(client, auth, admin_user, book):
 # --------------------------------------------------------------------- 工具清单
 
 def test_agent能拿到完整的工具清单(client, auth, admin_user):
-    """``tools/list`` 要给得出完整的 11 个工具与它们的参数 schema。
+    """``tools/list`` 要给得出完整的 16 个工具与它们的参数 schema。
 
     agent 靠这份清单决定「先调哪个、传什么参数」—— 清单不全就等于有工具
     调不到。
@@ -332,6 +332,8 @@ def test_agent能拿到完整的工具清单(client, auth, admin_user):
         "list_books", "list_periods", "find_subjects", "search_vouchers",
         "latest_payment", "check_period_payments", "ledger_balance",
         "get_fund_line", "income_expense_trend", "render_report", "accounting_context",
+        "list_shared_cards", "get_shared_card_fund_line", "get_shared_card_ledger_line",
+        "get_shared_card_candidates", "reconcile_shared_card",
     }
     for tool in tools:
         assert tool.get("description"), f"工具 {tool['name']} 没有说明"

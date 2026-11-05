@@ -129,8 +129,26 @@ def validate_tables(conn, manifest: dict, *, expected=None) -> list[dict]:
                                   "插件表不得声明二进制列（%s），文件请走导入批次通道" % column["name"])
         if decl["scope"] == "book" and ("book_id" not in cols or cols["book_id"]["nullable"] or cols["book_id"]["type"] not in {"INTEGER", "BIGINT"}):
             raise PluginError("INVALID_TABLE_SCOPE", "账套插件表必须包含非空整数 book_id")
-        if decl["scope"] == "global" and "book_id" in cols:
-            raise PluginError("INVALID_TABLE_SCOPE", "全局配置表不得含账套业务数据")
+        # **用户作用域表**（scope=user）：一行属于**某个用户**，不属于任何账套。
+        #
+        # 为什么要有这一档：全局表（scope=global）是「公司层面的配置」，写入
+        # 要管理员；账套表（scope=book）跟着账套走。但有一类东西两头都不是 ——
+        # 比如「共享卡」：它横跨好几本账，却是**某个用户自己建的**，别的用户
+        # 不该看见也不该改。塞进全局表就得由插件自己在每次读写时过滤（插件
+        # 里的过滤不是安全边界）；塞进账套表就得硬绑到某一本账上。
+        #
+        # 所以第三档的规矩与账套表对称：**归属列由宿主钉死**（写入时盖上
+        # 当前用户、读取时按当前用户过滤），插件既不能指定集合，也不能改写它。
+        #
+        # **为什么这一列允许为空**：它是**迁移后、宿主认领前**的合法中间状态
+        # —— 插件迁移那一档没有执行 SQL 的能力，回填由宿主在同一个事务里做
+        # （见 :func:`_backfill_user_scope`）。空着的行对**谁**都不可见（读的时候
+        # 按 ``owner_user_id == 当前用户`` 过滤，NULL 匹配不上任何人），所以它
+        # 是「没有主人」，不是「人人可见」。
+        if decl["scope"] == "user" and ("owner_user_id" not in cols or cols["owner_user_id"]["type"] not in {"INTEGER", "BIGINT"}):
+            raise PluginError("INVALID_TABLE_SCOPE", "用户作用域插件表必须包含整数 owner_user_id")
+        if decl["scope"] in ("global", "user") and "book_id" in cols:
+            raise PluginError("INVALID_TABLE_SCOPE", "全局与用户作用域表不得含账套业务数据")
         has_book_fk = False
         for fk in meta["foreign_keys"]:
             if fk["schema"] != "public":
@@ -141,6 +159,8 @@ def validate_tables(conn, manifest: dict, *, expected=None) -> list[dict]:
                 target_scope = declarations[fk["table"]]["scope"]
                 if decl["scope"] == "global" and target_scope != "global":
                     raise PluginError("INVALID_TABLE_FK", "全局表不得引用账套表")
+                if decl["scope"] == "user" and target_scope != "user":
+                    raise PluginError("INVALID_TABLE_FK", "用户作用域表不得引用非用户作用域表")
                 if decl["scope"] == target_scope == "book" and ("book_id" not in fk["columns"] or "book_id" not in fk["target_columns"] or fk["columns"].index("book_id") != fk["target_columns"].index("book_id")):
                     raise PluginError("INVALID_TABLE_FK", "账套表之间外键必须包含相同 book_id")
             else:
@@ -176,6 +196,66 @@ def _non_table_objects(conn, plugin_id):
     return schemas, relations, functions, types
 
 
+def _backfill_user_scope(conn, manifest: dict) -> list[str]:
+    """把**用户作用域**表里「没有归属」的行认领掉。
+
+    **为什么宿主做这件事**：插件迁移那一档**没有执行 SQL 的能力** ——
+    扫描器拒掉 ``op.execute`` / ``op.get_bind`` / ``sa.text``（见
+    :mod:`app.plugins.scan_policy`）。插件的迁移只能改结构，不能搬数据。
+
+    **为什么要有「没有归属的行」这种状态**：一张表从「全局表」改成
+    「用户作用域表」时，老行是没有主人的（那一列是迁移新加的）。宿主在
+    同一个事务里把它们认领掉，插件自始至终碰不到它们。
+
+    **归给谁**：**系统里最早的管理员**。
+
+    * 这些行是旧版本留下的 —— 那时它们在全局表里，而全局表只有管理员能写，
+      它们本来就属于管理员。
+    * **不归「谁点的安装」**：换个管理员升级一次，数据就换个人了 —— 那不是
+      「确定的归属」，是「碰巧谁在场」。这条规则不随操作者变。
+
+    一个管理员都没有时（理论上不可能：插件是管理员装的）：退到**最早启用的
+    账号**；一个用户都没有时**不动**那些行（它们继续「没有主人」，对谁都
+    不可见 —— 宁可没人看得见，也不要乱挂给一个人）。
+
+    **在同一个事务里**：认领与结构变更要么一起成，要么一起不成。半途失败
+    留下的「有的行有主人、有的没有」是最难查的一种状态。
+    """
+    owner = conn.execute(text(
+        "SELECT id FROM sys_user WHERE is_admin IS TRUE AND active IS TRUE ORDER BY id LIMIT 1"
+    )).scalar()
+    if owner is None:
+        owner = conn.execute(text(
+            "SELECT id FROM sys_user WHERE active IS TRUE ORDER BY id LIMIT 1")).scalar()
+    if owner is None:
+        return []
+    claimed = []
+    for table in manifest.get("tables", []):
+        if table.get("scope") != "user":
+            continue
+        name = table["name"]
+        # 表名来自 manifest，已经被 :func:`app.plugins.manifest.validate_manifest`
+        # 按「插件前缀 + 小写字母数字下划线」校验过 —— 拼进 SQL 是安全的。
+        #
+        # **为什么用 information_schema 而不是 ``inspect(conn)``**：这个函数
+        # 会被两种连接形态调用 —— 迁移路径上传进来的是 **Connection**，测试
+        # 里直接调用时是 **Session**；``inspect()`` 只认 Connection（给 Session
+        # 会抛 NoInspectionAvailable）。查 information_schema 两种都能用，
+        # 也不必在函数里判断「我拿到的是哪种连接」。
+        columns = set(conn.execute(text(
+            "SELECT column_name FROM information_schema.columns "
+            "WHERE table_schema='public' AND table_name=:name"),
+            {"name": name}).scalars().all())
+        if "owner_user_id" not in columns:
+            continue
+        result = conn.execute(text(
+            "UPDATE " + name + " SET owner_user_id = :owner WHERE owner_user_id IS NULL"),
+            {"owner": int(owner)})
+        if result.rowcount:
+            claimed.append(name)
+    return claimed
+
+
 def migrate(engine, directory: Path, manifest: dict, *, on_commit=None) -> tuple[str, list]:
     pid, head = manifest["id"], read_head(directory)
     if manifest.get("tables") and not head:
@@ -204,6 +284,10 @@ def migrate(engine, directory: Path, manifest: dict, *, on_commit=None) -> tuple
                     with EnvironmentContext(config, script, fn=lambda rev, ctx: script._upgrade_revs("head", rev)) as env:
                         env.configure(connection=conn, version_table=version_table(pid), version_table_schema="public", transactional_ddl=True)
                         env.run_migrations()
+            # **存量行的归属回填**（宿主做 —— 插件迁移那一档没有执行 SQL 的
+            # 能力，见 :func:`_backfill_user_scope`）。与结构变更在**同一个
+            # 事务**里：要么一起成，要么一起不成。
+            _backfill_user_scope(conn, manifest)
             if _non_table_objects(conn, pid) != objects_before:
                 raise PluginError("MIGRATION_SCOPE_VIOLATION", "迁移修改了未开放的 schema/函数/类型/view/外部序列")
             result = validate_tables(conn, manifest)

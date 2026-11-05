@@ -72,12 +72,14 @@ def test_真实客户端能握手并拿到完整工具清单(token, book):
     assert init.server_info.name
     assert init.protocol_version
 
-    # 工具清单：11 个，一个不多一个不少，每个都有参数 schema
+    # 工具清单：16 个，一个不多一个不少，每个都有参数 schema
     names = {t.name for t in tools.tools}
     assert names == {
         "list_books", "list_periods", "find_subjects", "search_vouchers",
         "latest_payment", "check_period_payments", "ledger_balance",
         "get_fund_line", "income_expense_trend", "render_report", "accounting_context",
+        "list_shared_cards", "get_shared_card_fund_line", "get_shared_card_ledger_line",
+        "get_shared_card_candidates", "reconcile_shared_card",
     }
     for tool in tools.tools:
         assert tool.description, f"工具 {tool.name} 没有说明"

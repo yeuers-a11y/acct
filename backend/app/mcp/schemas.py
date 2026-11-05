@@ -730,6 +730,156 @@ class FundLineResult(McpResult):
     issues: list[FundLineIssue] = Field(default_factory=list, description="资金线异常与无法校验项")
 
 
+class SharedCardBrief(_Row):
+    """共享卡本身。"""
+
+    id: Optional[int] = Field(default=None, description="共享卡 id")
+    name: str = Field(default="", description="卡名")
+    bank_name: str = Field(default="", description="银行")
+    account_no: str = Field(default="", description="账号尾号")
+    currency: str = Field(default=CURRENCY, description="币种")
+
+
+class SharedCardMember(_Row):
+    """这张卡登记的成员账套。"""
+
+    book_id: Optional[int] = Field(default=None, description="账套 id")
+    book_name: str = Field(default="", description="账套名")
+    subject_code: str = Field(default="", description="该账套里承载这张卡的现金科目编码")
+    subject_name: str = Field(default="", description="科目名")
+
+
+class SharedCardListResult(McpResult):
+    """``list_shared_cards`` 的出参：当前账号可见的共享卡。"""
+
+    cards: list[SharedCardBrief] = Field(default_factory=list, description="可见的共享卡")
+    count: int = Field(default=0, description="卡的数量")
+
+
+class SharedCardFundRow(_Row):
+    """银行侧的一笔交易。"""
+
+    id: str = Field(default="", description="交易 id（同一笔交易的多份来源已合并）")
+    tx_date: str = Field(default="", description="银行记账日")
+    tx_time: str = Field(default="", description="银行时间")
+    direction: str = Field(default="", description="银行方向：IN=余额增加（收钱）/ OUT=余额减少（付钱）")
+    amount: Optional[str] = Field(default=None, description="金额（元）")
+    balance: Optional[str] = Field(default=None, description="交易后余额（元）")
+    before_balance: Optional[str] = Field(default=None, description="交易前余额（元）")
+    counterparty: str = Field(default="", description="对方户名")
+    summary: str = Field(default="", description="摘要")
+    purpose: str = Field(default="", description="用途")
+    ownership: str = Field(default="", description="归属状态：MANUAL/PRESCREENED/UNASSIGNED/CONFLICT")
+    ownership_label: str = Field(default="", description="归属状态的人话")
+    owner_book_id: Optional[int] = Field(default=None, description="归属的账套 id")
+    owner_name: str = Field(default="", description="归属的账套名")
+    source_count: int = Field(default=0, description="这笔交易来自几份对账单")
+    reconciled: bool = Field(default=False, description="是否已核销")
+
+
+class SharedCardFundLineResult(McpResult):
+    """``get_shared_card_fund_line`` 的出参：银行侧连续资金线。"""
+
+    card: SharedCardBrief = Field(default_factory=SharedCardBrief, description="这张卡")
+    scope: dict[str, Any] = Field(default_factory=dict, description="取数范围：已有月份与起止日期")
+    totals: dict[str, Any] = Field(default_factory=dict, description="全范围合计：收入/支出/期初/期末/笔数")
+    chain: dict[str, Any] = Field(default_factory=dict, description="余额链状态与断点")
+    rows: list[SharedCardFundRow] = Field(default_factory=list, description="当前页银行流水")
+    page: int = Field(default=1, description="当前页")
+    page_size: int = Field(default=0, description="每页条数")
+    total: int = Field(default=0, description="范围内总笔数")
+
+
+class SharedCardLedgerRow(_Row):
+    """账面侧的一笔分录。"""
+
+    id: Optional[int] = Field(default=None, description="分录 id")
+    book_id: Optional[int] = Field(default=None, description="账套 id")
+    book_name: str = Field(default="", description="账套名")
+    period: str = Field(default="", description="会计期间 YYYY-MM")
+    voucher_date: str = Field(default="", description="凭证日期")
+    voucher_no: str = Field(default="", description="凭证号")
+    posted: bool = Field(default=False, description="是否已记账")
+    voucher_status: str = Field(default="", description="凭证状态")
+    subject_code: str = Field(default="", description="科目编码")
+    subject_name: str = Field(default="", description="科目名")
+    summary: str = Field(default="", description="摘要")
+    direction: str = Field(default="", description="会计方向：DEBIT=借方 / CREDIT=贷方")
+    amount: Optional[str] = Field(default=None, description="金额（元）")
+    book_balance: Optional[str] = Field(default=None, description="该笔之后本账该科目的余额（元）")
+    aggregate_balance: Optional[str] = Field(default=None, description="该笔之后各账套加总的余额（元）")
+    reconciled: bool = Field(default=False, description="是否已核销")
+
+
+class SharedCardLedgerLineResult(McpResult):
+    """``get_shared_card_ledger_line`` 的出参：账面侧资金线。"""
+
+    card: SharedCardBrief = Field(default_factory=SharedCardBrief, description="这张卡")
+    members: list[SharedCardMember] = Field(default_factory=list, description="成员账套与登记科目")
+    periods: list[dict[str, Any]] = Field(default_factory=list, description="逐期的期初/借方/贷方/期末与覆盖情况")
+    bridges: list[dict[str, Any]] = Field(default_factory=list, description="账套期初接入（不是银行收支）")
+    summary: dict[str, Any] = Field(default_factory=dict, description="全范围合计与余额链状态")
+    issues: list[dict[str, Any]] = Field(default_factory=list, description="余额链断点与缺锚点")
+    rows: list[SharedCardLedgerRow] = Field(default_factory=list, description="当前页账面分录")
+    page: int = Field(default=1, description="当前页")
+    page_size: int = Field(default=0, description="每页条数")
+    total: int = Field(default=0, description="范围内总笔数")
+
+
+class SharedCardCandidate(_Row):
+    """一笔银行交易的一个候选账面分录。"""
+
+    book_id: Optional[int] = Field(default=None, description="账套 id")
+    book_name: str = Field(default="", description="账套名")
+    entry_id: Optional[int] = Field(default=None, description="分录 id")
+    voucher_no: str = Field(default="", description="凭证号")
+    voucher_date: str = Field(default="", description="凭证日期")
+    amount: Optional[str] = Field(default=None, description="金额（元）")
+    days_diff: int = Field(default=0, description="流水日与凭证日相差几天")
+    in_primary: bool = Field(default=False, description="日期差是否在主窗口内（同一笔的强候选）")
+
+
+class SharedCardCandidateRow(_Row):
+    """银行交易与它的候选。"""
+
+    id: str = Field(default="", description="交易 id")
+    tx_date: str = Field(default="", description="银行记账日")
+    direction: str = Field(default="", description="银行方向")
+    amount: Optional[str] = Field(default=None, description="金额（元）")
+    counterparty: str = Field(default="", description="对方户名")
+    summary: str = Field(default="", description="摘要")
+    ownership: str = Field(default="", description="归属状态")
+    ownership_label: str = Field(default="", description="归属状态的人话")
+    owner_book_id: Optional[int] = Field(default=None, description="归属的账套 id")
+    reconciled: bool = Field(default=False, description="是否已核销")
+    candidate_count: int = Field(default=0, description="候选个数")
+    candidates: list[SharedCardCandidate] = Field(default_factory=list, description="候选清单")
+
+
+class SharedCardCandidatesResult(McpResult):
+    """``get_shared_card_candidates`` 的出参：银行流水 ↔ 账面分录候选。"""
+
+    card: SharedCardBrief = Field(default_factory=SharedCardBrief, description="这张卡")
+    books: list[dict[str, Any]] = Field(default_factory=list, description="成员账套")
+    window: dict[str, Any] = Field(default_factory=dict, description="匹配窗口（主窗口/复核窗口天数）")
+    rows: list[SharedCardCandidateRow] = Field(default_factory=list, description="当前页交易与候选")
+    page: int = Field(default=1, description="当前页")
+    page_size: int = Field(default=0, description="每页条数")
+    total: int = Field(default=0, description="范围内总笔数")
+
+
+class SharedCardReconcileResult(McpResult):
+    """``reconcile_shared_card`` 的出参：两侧放在一起看。"""
+
+    card: SharedCardBrief = Field(default_factory=SharedCardBrief, description="这张卡")
+    scope: dict[str, Any] = Field(default_factory=dict, description="取数范围")
+    bank: dict[str, Any] = Field(default_factory=dict, description="银行侧：收入/支出/净额/期初/期末")
+    book: dict[str, Any] = Field(default_factory=dict, description="账面侧：借方/贷方/净额/期初/期末")
+    difference: dict[str, Any] = Field(default_factory=dict, description="两侧净额差与期末差")
+    match: dict[str, Any] = Field(default_factory=dict, description="候选配上的笔数、没配上的笔数与争用笔数")
+    issues: dict[str, Any] = Field(default_factory=dict, description="两侧的断点与缺锚点")
+
+
 __all__ = [
     "CURRENCY", "AccountingContextResult", "BalanceCheck", "BalanceRow",
     "BookBrief", "BookInit", "BookSummary", "CashSubject", "CheckPeriodPaymentsResult",
@@ -740,7 +890,12 @@ __all__ = [
     "LatestPaymentResult", "LedgerBalanceResult", "ListBooksResult",
     "ListPeriodsResult", "McpResult", "PaymentRecord", "PeriodRow",
     "RenderReportResult", "ReportCell", "ReportPeriod", "ReportRow",
-    "ReportTemplateRef", "SearchVouchersResult", "SubjectRef", "SubjectRow",
+    "ReportTemplateRef", "SearchVouchersResult", "SharedCardBrief",
+    "SharedCardCandidate", "SharedCardCandidateRow", "SharedCardCandidatesResult",
+    "SharedCardFundLineResult", "SharedCardFundRow", "SharedCardLedgerLineResult",
+    "SharedCardLedgerRow", "SharedCardListResult", "SharedCardMember",
+    "SharedCardReconcileResult",
+    "SubjectRef", "SubjectRow",
     "TrendPoint", "TrendYoy", "VoucherEntryRow", "VoucherGroupRow",
     "VoucherGroupTotals", "VoucherRow", "YearProgress",
 ]

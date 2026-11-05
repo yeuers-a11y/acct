@@ -44,7 +44,7 @@ DIGEST_RE = re.compile(r"[a-f0-9]{64}\Z")
 # **那把尺子**接到插件面上（插件给出行，宿主配好对回来），避免第二套口径。
 # ``export:write`` 是把一张表导成 Excel —— ``.xlsx`` 要 openpyxl 的写侧，
 # 而插件沙箱只放行读侧，所以由宿主生成。
-PERMISSIONS = frozenset({"ledger:read", "book:read", "book:write", "subject:read", "voucher:write", "plugin_data:rw", "audit:write", "settings:rw", "upload:read", "import:rw", "statement:read", "statement:parse", "entry:read", "export:write"})
+PERMISSIONS = frozenset({"ledger:read", "book:read", "book:write", "subject:read", "voucher:write", "plugin_data:rw", "audit:write", "settings:rw", "upload:read", "import:rw", "statement:read", "statement:parse", "entry:read", "export:write", "user:read"})
 HOOKS = frozenset({"on_period_close"})
 ICONS = frozenset({"Calendar", "Grid", "Document", "DataAnalysis", "Tools", "Coin", "Folder"})
 
@@ -208,10 +208,12 @@ def validate_manifest(source: dict) -> dict:
         if not isinstance(name, str) or not re.fullmatch(re.escape(table_prefix(pid)) + r"[a-z][a-z0-9_]*", name) or len(name) > 63 or name in seen:
             fail("插件表前缀、长度或唯一性错误")
         seen.add(name)
-        if table.get("schema", "public") != "public" or table["scope"] not in ("book", "global"):
+        if table.get("schema", "public") != "public" or table["scope"] not in ("book", "user", "global"):
             fail("插件表 schema/scope 不合法")
         if table["scope"] == "global" and table.get("purpose") not in ("configuration", "reference"):
             fail("global 表必须声明 configuration/reference 用途，不得存账套数据")
+        if table["scope"] == "user" and table.get("purpose") != "user_data":
+            fail("user 表必须声明 user_data 用途，不得存他人数据")
     if tables and "plugin_data:rw" not in doc["permissions"]:
         fail("插件表需要 plugin_data:rw 能力")
     files = doc["files"]

@@ -35,7 +35,7 @@ from starlette.applications import Starlette
 from app.core.config import mcp_allowed_host_list, settings
 
 from app.mcp.asgi import MCP_INNER_PATH, MCP_PATH, build_mcp_asgi
-from app.mcp.tools import analysis, detail, navigation
+from app.mcp.tools import analysis, detail, navigation, sharedcard
 
 log = logging.getLogger("cwq")
 
@@ -54,6 +54,10 @@ INSTRUCTIONS = """\
 * 「钱到底付出去没有」的判定（区分**已付** / **仅计提未付** / **有凭证但
   未记账** / **本月无记录**四种状态）；
 * 上传对账单形成的**银行连续资金线**（`get_fund_line`，含余额断点）；
+* **共享卡**（一张卡被多个账套共用）的银行资金线、账面资金线、候选匹配与
+  两侧差异（`list_shared_cards` / `get_shared_card_fund_line` /
+  `get_shared_card_ledger_line` / `get_shared_card_candidates` /
+  `reconcile_shared_card`）；
 * 收支趋势与内置报表（资产负债表 / 利润表）。
 
 ## 不读什么
@@ -144,6 +148,34 @@ INSTRUCTIONS = """\
   **期初 = 起始期自己的期初**（= 上一期期末），与单期查询同一口径；
   可按 `subject_ids` / `keyword` 过滤并用 `page` / `page_size` 翻页。
 
+## 共享卡：一张卡被几个账套共用时
+
+用户有多个账套、用的是**同一张银行卡**时，对账单只有**一份**，而各家账上
+各记了一部分。共享卡工具组给的就是这件事需要的两条线：
+
+* `get_shared_card_fund_line` —— **银行侧**：多份对账单重叠的同一笔交易已经
+  合并成一笔，按银行时间排列，交易后余额按整条线算。
+* `get_shared_card_ledger_line` —— **账面侧**：各成员账套登记科目上的逐笔
+  分录，带每笔之后该科目在本账的余额与逐期的期初/借方/贷方/期末。
+* `get_shared_card_candidates` —— **候选匹配**：金额相等、方向对应、日期差在
+  窗口内的账面分录（主窗口 7 天、复核窗口 30 天）。
+* `reconcile_shared_card` —— 两侧的收支、余额、断点与差额放在一起看。
+
+**三条必须记住的口径**：
+
+1. **两侧不能直接相减**。银行侧是这张卡的流水；账面侧是各成员账套**登记
+   科目**的合计 —— 登记科目里可能还有现金等不属于这张卡的业务，两边的区间
+   与口径都不同。`reconcile_shared_card` 给的差额是**待查的线索**，不是账实
+   差错的结论。
+2. **「没配上候选」不等于漏记**。那笔钱可能记在登记范围之外的科目上，也可能
+   压根不是业务支出。
+3. **共享卡归创建它的账号所有**。看不到别人的卡；工具返回空列表就是真的
+   没有这张卡。
+
+这几段读的是**插件**算出来的那两条线（口径只有一份），不是另算一遍。
+插件没装、没启用或没给这个账号授权时，这几个工具会明确报「插件不可用」——
+不要把它读成「没有共享卡」。
+
 ## 账号可见性
 
 你看到的账套范围＝令牌绑定那个用户被授权的账套范围。用户的权限变了
@@ -183,6 +215,7 @@ def register_tools(server: MCPServer) -> None:
     navigation.register(server)
     detail.register(server)
     analysis.register(server)
+    sharedcard.register(server)
     try:
         server._cwq_tools_registered = True
     except AttributeError:  # pragma: no cover - 防御
