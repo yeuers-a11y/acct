@@ -79,7 +79,8 @@ t('失败时把下拉拨回原值（不留一个没存上的选择）', () => {
 t('api 层有一对「读 / 设」的接口，路径与后端一致', () => {
   assert.ok(/getRetainedSubject = \(id, year\) =>\s*http\.get\(`\/books\/\$\{id\}\/years\/\$\{year\}\/retained-subject`\)/.test(API),
     '没有 getRetainedSubject，或路径与后端对不上')
-  assert.ok(/setRetainedSubject = \(id, year, code\) =>\s*http\.put\(`\/books\/\$\{id\}\/years\/\$\{year\}\/retained-subject`, \{ code: code \|\| null \}\)/.test(API),
+  // 第三个参数是 axios 的 config：这一页自己报错，所以标了 silent（见 period_error_once）
+  assert.ok(/setRetainedSubject = \(id, year, code\) =>\s*http\.put\(`\/books\/\$\{id\}\/years\/\$\{year\}\/retained-subject`, \{ code: code \|\| null \}, \{ silent: true \}\)/.test(API),
     '没有 setRetainedSubject，或路径与后端对不上')
 })
 

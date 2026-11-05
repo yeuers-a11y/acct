@@ -162,9 +162,14 @@ function onMouseUp() {
   const rows = liveRows()
   if (!rows) { refuseCopy(); return }
   writeClipboard(tsvOf(rows))
+  // 提示回到**默认的顶部居中**位置。
+  //
+  // 它曾经被挪到左上角：那时鼠标停在提示上会暂停自动关闭，而提示又正好
+  // 压在顶部按钮附近。现在这两条都不成立了 —— 全站消息提示都不吃鼠标
+  // （styles/main.css 的 .el-message { pointer-events: none }），
+  // 既不会挡住下面的按钮，也不会被悬停续命，摆在哪儿都不碍事。
   ElMessage.success({
     message: `已复制 ${size.rows} 行 × ${size.cols} 列`,
-    placement: 'top-left',
     customClass: 'cwq-copy-message',
   })
 }

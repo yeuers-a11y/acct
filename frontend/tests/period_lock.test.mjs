@@ -14,6 +14,9 @@
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 
+// 页面报错取的那句话（零依赖的纯模块，直接 import）
+const { failureText } = await import('../src/utils/errorText.js')
+
 const SRC = fs.readFileSync(
   new URL('../src/views/period/PeriodPanel.vue', import.meta.url), 'utf8')
 // 结账请求的路径与 body 构造现在在 api/book.js 里（PeriodPanel 自己拼 URL
@@ -52,11 +55,11 @@ function grab(name) {
   return SRC.slice(i, end + 1)
 }
 
-/** 把抠出来的函数放进一个最小作用域里跑：注入 ElMessage / store / http 三个依赖 */
+/** 把抠出来的函数放进一个最小作用域里跑：注入 ElMessage / store / failureText 三个依赖 */
 async function runHandlePeriodError(err) {
   const said = { warnings: [], errors: [] }
   const refreshed = []
-  const fn = new Function('ElMessage', 'store', 'deps',
+  const fn = new Function('ElMessage', 'store', 'failureText',
     `return (${grab('handlePeriodError')})`)(
     {
       warning: (arg) => (typeof arg === 'string'
@@ -64,7 +67,7 @@ async function runHandlePeriodError(err) {
       error: (arg) => said.errors.push(arg)
     },
     { loadPeriods: async () => refreshed.push(1) },
-    {}
+    failureText
   )
   await fn(err, '结账失败')
   return { said, refreshed }

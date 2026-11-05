@@ -39,5 +39,47 @@ export function errorText(error, fallback = '操作失败') {
     if (typeof detail.code === 'string' && detail.code) return detail.code
   }
 
-  return error?.message || fallback
+  // axios 的 ``message`` 是「Request failed with status code 500」这类**机器话**。
+  //
+  // 后端**答了话**却没给出可用的话时，调用方给的兜底文案比它强 ——
+  // 甩一句英文机器话给用户，不如甩一句「结账失败」。
+  // 只有「连 response 都没有」（真·网络错误）才轮到 error.message。
+  if (!error?.response && typeof error?.message === 'string' && error.message) {
+    return error.message
+  }
+  return fallback
+}
+
+/**
+ * 三句**机器话**的人话版本。与 http 拦截器共用**同一份文案** ——
+ * 同一件事说两遍是噪音，而文案抄成两份就会漂。
+ */
+export const NETWORK_ERROR_TEXT = '网络异常：请求没有发出去或没有收到回应，请检查网络后重试'
+export const TIMEOUT_ERROR_TEXT = '请求超时（30 秒），请检查网络后重试'
+
+/**
+ * 一趟失败的**最终那句话** —— 给「请求标了 ``silent``、页面自己报错」的那一路用。
+ *
+ * **为什么需要它**：全局拦截器（``api/client.js``）默认是「谁失败谁出声」，
+ * 而请求标了 ``silent`` 之后它就闭嘴了 —— 那一趟失败的话必须由调用方说。
+ * 这里把「后端说了什么 / 网络断了 / 后端没开口」三种情况收成一句话。
+ *
+ * **不要用它去替换拦截器**：拦截器认的是「有没有可用的话」，这里多认一层
+ * 「网络断了」—— 页面自己报错的那一路需要这句中文，拦截器那一路早就有了。
+ *
+ * @param {any} error axios 错误
+ * @param {string} [fallback] 连兜底文案都没有时的最后一句
+ * @returns {string}
+ */
+export function failureText(error, fallback = '操作失败') {
+  // 后端答了话 → 原样给出它那句话（字符串逐字、数组连起来、结构化取 message）
+  if (error?.response) return errorText(error, fallback)
+
+  // axios 的网络 / 超时失败 → 说人话（axios 自己的 message 是英文机器话）
+  if (error?.config || error?.isAxiosError) {
+    return error.code === 'ECONNABORTED' ? TIMEOUT_ERROR_TEXT : NETWORK_ERROR_TEXT
+  }
+
+  // 应用自己抛的错 → 它自己写的那句话（不是网络问题，别硬说成网络异常）
+  return errorText(error, fallback)
 }

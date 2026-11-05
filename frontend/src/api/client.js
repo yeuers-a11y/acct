@@ -3,6 +3,7 @@ import { ElMessage } from 'element-plus'
 import { apiBase } from '@/config'
 import queryCache, { CACHE_DEFAULTS } from '@/data/queryCache'
 import { QUERY_CACHE_VERSION } from '@/data/queryKeys'
+import { NETWORK_ERROR_TEXT, TIMEOUT_ERROR_TEXT } from '@/utils/errorText'
 
 /**
  * API 基址来自运行时配置（见 @/config）。
@@ -213,8 +214,8 @@ http.interceptors.response.use(
       // 用户打开总账看到一张空表、零提示，于是以为这个科目一整年没发生额
       // （审计 §3.25）。这里补一条兜底提示，让失败**至少**有声音。
       ElMessage.error(error.code === 'ECONNABORTED'
-        ? '请求超时（30 秒），请检查网络后重试'
-        : '网络异常：请求没有发出去或没有收到回应，请检查网络后重试')
+        ? TIMEOUT_ERROR_TEXT
+        : NETWORK_ERROR_TEXT)
     } else if (status >= 500) {
       // **服务端说「我出错了」，却没说清是什么错**（比如 500，而响应体里没有 detail）。
       // 以前这里同样一声不吭：``if (msg)`` 不成立、``!error.response`` 也不成立 →

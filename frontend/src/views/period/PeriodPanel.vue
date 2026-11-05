@@ -182,11 +182,24 @@ import * as api from '@/api/book'
 import * as subjectApi from '@/api/subject'
 import { voucherPeriodCheck } from '@/api/voucher'
 import { useSessionStore } from '@/stores/session'
-import { errorText } from '@/utils/errorText'
+import { failureText } from '@/utils/errorText'
 import ConfirmDialog from '@/components/ConfirmDialog.vue'
 import SubjectChangeDialog from '@/components/SubjectChangeDialog.vue'
 import { Calendar, CircleCheck, Lock, Switch, Unlock, Warning } from '@element-plus/icons-vue'
 
+/**
+ * **这一页的失败只出一句话。**
+ *
+ * 写接口（结转 / 结账 / 反结账 / 年度结转 / 设科目）在 api/book.js 里都标了
+ * ``silent`` —— 全局 http 拦截器因此闭嘴，由**这一页**报错。
+ *
+ * 为什么不让拦截器先报：这一页分得清 409（别人先动了手，该刷新）
+ * 与 400（参数不对），两句话完全不一样（审计 P1-06）。两处都报的话，
+ * 用户看到的是**同时两个弹窗**，其中一条还说的是「参数错误」，
+ * 把人引到错的方向上去查。
+ *
+ * 读接口不标 silent：那一路的失败由拦截器报，页面不再重复（见 previewUnclose）。
+ */
 const store = useSessionStore()
 const carryInfo = ref({ has: false, vouchers: [], posted: false })
 const carrying = ref(false)
@@ -354,7 +367,7 @@ async function onProfitChange(code) {
       : '本年利润科目回到自动识别')
   } catch (e) {
     profitFormCode.value = before || AUTO
-    ElMessage.error(e?.response?.data?.detail || '设定失败')
+    ElMessage.error(failureText(e, '设定失败'))
   }
 }
 
@@ -469,7 +482,7 @@ async function onRetainedChange(code) {
       : '未分配利润科目回到自动识别')
   } catch (e) {
     retainedFormCode.value = before || AUTO
-    ElMessage.error(e?.response?.data?.detail || '设定失败')
+    ElMessage.error(failureText(e, '设定失败'))
   }
 }
 
@@ -549,7 +562,7 @@ async function doCarry() {
       ElMessage.success(`已生成 ${r.vouchers.join('、')}`)
     }
   } catch (e) {
-    ElMessage.error(e?.response?.data?.detail || '结转失败')
+    ElMessage.error(failureText(e, '结转失败'))
   } finally {
     carrying.value = false
   }
@@ -645,14 +658,21 @@ async function handlePeriodError(e, fallback) {
     await store.loadPeriods()
     return
   }
-  ElMessage.error(detail || fallback)
+  ElMessage.error(failureText(e, fallback))
   await store.loadPeriods()
 }
 
 async function previewUnclose() {
   const p = store.currentPeriod
   if (!p) return ElMessage.warning('先在顶栏选一个会计期间')
-  const r = await api.unclosePreview(store.bookId, p.id)
+  // 这一趟**没有标 silent**：失败时全局拦截器已经报过了，
+  // 页面不再重复报一遍（重复报就是「同时两个弹窗」）。
+  let r
+  try {
+    r = await api.unclosePreview(store.bookId, p.id)
+  } catch {
+    return
+  }
   if (!r.periods.length) return ElMessage.info('所选期间及其之后没有已结账的期间，无需反结账')
 
   const ok = await ask({
@@ -761,9 +781,9 @@ async function doYearEnd() {
     store.setYear(r.new_year)
     ElMessage.success(`已追加 ${r.new_year} 年度（${r.first_period} 起 12 期），结转 ${r.carried_subjects} 个科目期初余额`)
   } catch (e) {
-    // **统一走 errorText**：后端的 detail 有三种形态（纯字符串 / 结构化 /
+    // **统一走 failureText**：后端的 detail 有三种形态（纯字符串 / 结构化 /
     // 数组），取值逻辑收在一处（§4.5）—— 各地各写一遍就各会写错一遍。
-    ElMessage.error(errorText(e, '年度结转失败'))
+    ElMessage.error(failureText(e, '年度结转失败'))
   } finally {
     yearEnding.value = false
   }

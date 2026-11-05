@@ -236,8 +236,16 @@ t('点击行内按钮也不接管（插删行、加粗那些 ⊕ ✕ B ◉ ⇤ �
 t('单击不抢剪贴板（表格里单击多半是打开详情）', () => {
   assert.match(HOOK, /size\.rows \* size\.cols < 2/)
 })
-t('复制提示靠左上且不拦截鼠标（不盖操作按钮，也不会悬停续命）', () => {
-  assert.match(HOOK, /placement: 'top-left'/)
+t('复制提示回到顶部居中，且不拦截鼠标（不盖操作按钮，也不会悬停续命）', () => {
+  // 位置：**默认的顶部居中** —— 不再单独指定 placement。
+  //
+  // 它曾经被挪到左上角：那时鼠标停在提示上会暂停自动关闭，
+  // 而提示又正好压在顶部按钮附近。现在全站消息提示都不吃鼠标
+  //（.el-message { pointer-events: none }），既不挡按钮也不会被悬停续命，
+  // 摆在哪儿都不碍事 —— 所以回到居中。
+  const toast = HOOK.slice(HOOK.indexOf('ElMessage.success({'),
+    HOOK.indexOf('ElMessage.success({') + 200)
+  assert.doesNotMatch(toast, /placement/, '复制提示又单独指定位置了 —— 默认就是顶部居中')
   assert.match(HOOK, /customClass: 'cwq-copy-message'/)
   assert.match(CSS, /\.el-message \{ pointer-events: none; \}/)
 })

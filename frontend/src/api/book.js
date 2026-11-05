@@ -1,5 +1,20 @@
 import { http } from './client'
 
+/**
+ * **本文件里「期末结账页面的写操作」都标了 ``silent``** ——
+ * 结转损益 / 结账 / 反结账 / 年度结转 / 设本年利润科目 / 设未分配利润科目。
+ *
+ * **为什么**：全局 http 拦截器默认「谁失败谁出声」（见 api/client.js），
+ * 而这些接口的失败必须**由页面说**：期末结账页分得清 409（别人先动了手，
+ * 该刷新）与 400（参数不对），两句话完全不一样（审计 P1-06）。
+ * 拦截器先弹一条、页面再弹一条 —— 用户看到的是**同时两个弹窗**，
+ * 而且其中一条说的是「参数错误」，把人引到错的方向上去查。
+ *
+ * 标了 ``silent``，拦截器闭嘴，页面那一句就是唯一的一句。
+ * 这几个接口**只有期末结账页在用**（见 views/period/PeriodPanel.vue），
+ * 所以闭嘴只影响那一页。
+ */
+
 export const listBooks = (config = {}) => http.get('/books', config).then(r => r.data)
 export const createBook = (payload) => http.post('/books', payload).then(r => r.data)
 /**
@@ -52,7 +67,7 @@ export const carryForwardInfo = (id, pid) =>
 export const getProfitSubject = (id, year) =>
   http.get(`/books/${id}/years/${year}/profit-subject`).then(r => r.data)
 export const setProfitSubject = (id, year, code) =>
-  http.put(`/books/${id}/years/${year}/profit-subject`, { code: code || null }).then(r => r.data)
+  http.put(`/books/${id}/years/${year}/profit-subject`, { code: code || null }, { silent: true }).then(r => r.data)
 /**
  * 未分配利润科目 —— **年度结转**的目的科目（本年利润的余额冲到它上面）。
  *
@@ -63,10 +78,10 @@ export const setProfitSubject = (id, year, code) =>
 export const getRetainedSubject = (id, year) =>
   http.get(`/books/${id}/years/${year}/retained-subject`).then(r => r.data)
 export const setRetainedSubject = (id, year, code) =>
-  http.put(`/books/${id}/years/${year}/retained-subject`, { code: code || null }).then(r => r.data)
+  http.put(`/books/${id}/years/${year}/retained-subject`, { code: code || null }, { silent: true }).then(r => r.data)
 // 结转损益永远是「有旧凭证就删掉、按最新余额重算」，replace 只为兼容旧调用
 export const carryForward = (id, pid, replace = true) =>
-  http.post(`/books/${id}/periods/${pid}/carry-forward`, { replace }).then(r => r.data)
+  http.post(`/books/${id}/periods/${pid}/carry-forward`, { replace }, { silent: true }).then(r => r.data)
 /**
  * 结账 —— **必须带期间版本号**（乐观锁）。
  *
@@ -83,11 +98,11 @@ export const carryForward = (id, pid, replace = true) =>
  *  说明凭证）—— 那张凭证本身就是「这个月我看过、是空的」的记录。
  */
 export const closePeriod = (id, pid, version) =>
-  http.post(`/books/${id}/periods/${pid}/close`, { version }).then(r => r.data)
+  http.post(`/books/${id}/periods/${pid}/close`, { version }, { silent: true }).then(r => r.data)
 export const unclosePreview = (id, pid) => http.get(`/books/${id}/periods/${pid}/unclose-preview`).then(r => r.data)
 /** 反结账。同样带版本号，口径与结账一致。 */
 export const unclose = (id, pid, version, revertPosting = true) =>
-  http.post(`/books/${id}/periods/${pid}/unclose`, { revert_posting: revertPosting, version }).then(r => r.data)
+  http.post(`/books/${id}/periods/${pid}/unclose`, { revert_posting: revertPosting, version }, { silent: true }).then(r => r.data)
 // 年度结转：不再新建账套，只在同一个账套里追加下一年度
 //
 // `confirmedCodes` 是**用户确认过的科目编码**（不是「一律放行」）。
@@ -100,7 +115,7 @@ export const yearEnd = (id, fromYear, newYear, confirmedCodes = []) =>
     from_year: fromYear || null,
     new_year: newYear || null,
     confirmed_subject_codes: confirmedCodes || [],
-  }).then(r => r.data)
+  }, { silent: true }).then(r => r.data)
 export const auditLogs = (id, limit = 100) => http.get(`/books/${id}/audit-logs`, { params: { limit } }).then(r => r.data)
 
 // 期初余额是**年度**口径：传的是年度，不是期间

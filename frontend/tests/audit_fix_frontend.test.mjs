@@ -21,6 +21,7 @@ const REPORT = fs.readFileSync(new URL('src/views/report/ReportView.vue', ROOT),
 const SEL = fs.readFileSync(new URL('src/composables/useCellSelection.js', ROOT), 'utf8')
 const VOUCHER_EDIT = fs.readFileSync(new URL('src/views/voucher/VoucherEdit.vue', ROOT), 'utf8')
 const CLIENT = fs.readFileSync(new URL('src/api/client.js', ROOT), 'utf8')
+const ERRTEXT = fs.readFileSync(new URL('src/utils/errorText.js', ROOT), 'utf8')
 const LEDGERS = {
   GeneralLedger: fs.readFileSync(new URL('src/views/ledger/GeneralLedger.vue', ROOT), 'utf8'),
   DetailLedger: fs.readFileSync(new URL('src/views/ledger/DetailLedger.vue', ROOT), 'utf8'),
@@ -435,7 +436,11 @@ console.log('== §3.25 网络/超时不能静默，账簿三视图不能把失�
 
 t('拦截器对网络失败/超时有兜底提示（不静默）', () => {
   assert.match(CLIENT, /ECONNABORTED/)
-  assert.match(CLIENT, /网络异常/)
+  // 文案收在 utils/errorText.js —— 拦截器与「页面自己报错」那一路共用同一份
+  assert.match(CLIENT, /NETWORK_ERROR_TEXT/)
+  assert.match(CLIENT, /TIMEOUT_ERROR_TEXT/)
+  assert.match(ERRTEXT, /网络异常/)
+  assert.match(ERRTEXT, /请求超时/)
   // 「取消」不算错 —— 但真正的失败必须出声
   assert.match(CLIENT, /isCanceled\(error\)/)
 })
