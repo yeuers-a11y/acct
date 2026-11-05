@@ -386,12 +386,17 @@ def _fund_line_view(model, *, month=None, page=1, page_size=LINE_PAGE_DEFAULT):
         summary = next((item for item in months if _text(item.get("month")) == wanted), {})
         totals = {"income": _money(summary.get("income")), "expense": _money(summary.get("expense")),
                   "opening": _money(summary.get("opening")), "closing": _money(summary.get("closing")),
-                  "count": int(summary.get("count") or 0)}
+                  "count": int(summary.get("count") or 0),
+                  "raw_row_count": int(summary.get("count") or 0),
+                  "statement_count": 0, "merged_source_count": 0}
     else:
         summary = model.get("summary") or {}
         totals = {"income": _money(summary.get("income")), "expense": _money(summary.get("expense")),
                   "opening": _money(summary.get("opening_inferred")), "closing": _money(summary.get("closing_observed")),
-                  "count": int(summary.get("transactions") or 0)}
+                  "count": int(summary.get("transactions") or 0),
+                  "raw_row_count": int(summary.get("raw_rows") or 0),
+                  "statement_count": int(summary.get("statements") or 0),
+                  "merged_source_count": int(summary.get("reused_source_rows") or 0)}
 
     rows = []
     for tx in window:
@@ -422,6 +427,10 @@ def _fund_line_view(model, *, month=None, page=1, page_size=LINE_PAGE_DEFAULT):
                  "bank_name": _text(card.get("bank_name")),
                  "account_no": _text(card.get("account_no")),
                  "currency": _text(card.get("currency")) or "CNY"},
+        "members": [{"book_id": m.get("book_id"), "book_name": _text(m.get("book_name")),
+                     "subject_code": _text(m.get("subject_code")),
+                     "subject_name": _text(m.get("subject_name"))}
+                    for m in (model.get("members") or [])],
         "scope": {"months": available, "month": wanted or None,
                   "from_date": _text((model.get("summary") or {}).get("first_date")),
                   "to_date": _text((model.get("summary") or {}).get("last_date"))},
