@@ -12,6 +12,55 @@
 
 ---
 
+## 2026-11-05 · `e55d469ac1fc` → 生产机 43.138.178.174（年度结转的科目改名二次确认）
+
+**版本**：`e55d469ac1fc8e16bcfccfaffb71f7ca02d59017`（分支 `master`）
+**产物**：本地构建，`dist-artifacts/release-e55d469ac1fc/`；manifest 的 `sha=e55d469ac1fc`，三个归档本地与生产机 SHA256 均通过
+**发布结果**：✅ 成功，退出码 0；日志 `/root/deploy-e55d469ac1fc.log`
+**发布目录**：`/www/wwwroot/acct.xins.live/.releases/20261105-180144`
+**schema**：`0050_book_archive (head)`；未执行数据库迁移
+
+### 改了什么
+
+- **年度结转的「同名不同义」闸门**：同一编码在新年度改了科目名、而期末余额非零时，结转**先停下来**把差异清单摆出来，用户确认后才继续搬。原先是直接按编码搬走 —— 而这类错**系统自己查不出来**（借贷仍然平衡、期初连续性也过、报表照样出得来）。
+- 后端新增 `detect_subject_name_changes()` 与异常 `SubjectChangeConfirmRequired`；路由层回 **409 + 结构化清单**（`requires_confirmation` / `subject_changes`），确认按科目编码**精确到条**（`confirmed_subject_codes`），两次点击之间清单若变了就重新再问一次。
+- 前端新增 `SubjectChangeDialog.vue`：并排对照表（编码｜本年科目｜次年科目｜要搬的余额），确认后带清单重提，取消不算错误。
+- 余额为零的改名**不拦**；写法差异（全角括号/空格/英文大小写）归一化后**不算改名**。
+- 改名结转在审计里留痕（`audit_log.after.subject_changes`）。
+- 既有 `test_book_year_isolation.py::test_年度结转不覆盖新年度已有科目的设置` 本就把 1002 改名成「银行存款（次年自定义）」且有余额 —— 正是新机制要拦的场景，已显式带上确认。
+- ARCHITECTURE.md 新增「科目名变了要问一次」一节；README 补记年度结转按编码对应这件事。
+
+### 闸门
+
+| 闸门 | 结果 |
+|---|---|
+| 后端全量 pytest（`PLUGIN_ENABLED=false`） | ✅ 4422 项（4412 passed / 10 skipped），退出码 0，无 FAILED / ERROR |
+| 前端 `npm test` / `npm run check` / `npm run build` | ✅ 313 passed / 0 failed；语法自检 231 个文件；生产构建通过 |
+| 文档三闸（regroup / toc / refs） | ✅ 重建后逐字未变；目录全部命中；段号契约成立 |
+| §7 路线图终审 | ✅ 51 / 51 |
+| 发布脚本沙箱演练 | ✅ 242 / 242 |
+| 产物洁净性与 SHA256 | ✅ 后端 401 / 前端 328 / 发布脚本 34 个成员；本地和生产机校验均通过 |
+| 云端 CI | ⚠️ 本次按本地出产物流程发布，未等待云端 CI 作为闸门 |
+| `docker build` 镜像构建 | ⚠️ 本次未跑（离线环境装不了依赖） |
+
+### 生产验证
+
+- `cwq-api` active、`NRestarts=0`；`/api/health` 返回 200；三个插件均为 `READY`。
+- 公网 `https://acct.xins.live/api/health` 返回 200，首页返回 200；线上 `index.html` 引用的 `index-C0VZBPUS.js` 与 `index-B1LOxGjN.css` 正是本次构建产物。
+- 线上 `runtime-config.js` 里的版本是 `e55d469ac1fc`（发布脚本自己核过版本对账）。
+- 生产 `frontend/dist` 指向 `releases/dist-e55d469ac1fc-20261105-180144`。
+- 生产代码与本地提交逐字一致：`app/accounting/periods.py`、`app/api/books.py`、`app/api/schemas.py` 三个文件 SHA256 全部相同。
+- 账务基线与上一版逐项相同：16 本账、11260 个科目、648 个期间、9714 张凭证、41320 条分录；借贷各 `424983756.60`，不平衡 0。
+- 迁移前备份 `/www/wwwroot/acct.xins.live/.releases/20261105-180144/database-before-migration.sql`（24,834,891 字节，非空）。
+- 临时发布目录 `/root/cwq-release-e55d469ac1fc` 已清理；发布目录、数据库备份与日志保留。
+
+### 已知问题
+
+- **生产机部署需显式给 `APP_DIR=/www/wwwroot/acct.xins.live` 与 `CWQ_DEPLOY_ALLOW_NONSTANDARD_APP_DIR=1`**：现网应用根不是脚本默认的 `/opt/cwq`，不给 `APP_DIR` 时 `--check-only` 会报「后端依赖缺失」并指向不存在的 `/opt/cwq`。这与 2026-11-04、2026-11-05 两次同一处，沿用即可。
+- **本次改动会给「年度结转」加一道人工确认**：新年度科目表里凡有**同名不同码**且**余额非零**的科目，结转都会先弹一张差异对照表。这是刻意的 —— 那类错账系统自己查不出来。库里若已有跨年改名的科目，第一次结转会需要人确认一次。
+
+---
+
 ## 2026-11-05 · `cfe7f90a555d` → 生产机 43.138.178.174（MCP 资金线取数来源统一）
 
 **版本**：`cfe7f90a555d49216e19eb69f373dc36cdce8fc2`（分支 `master`）
