@@ -3,7 +3,7 @@
     <header class="docs-head">
       <div class="docs-head-inner">
         <div class="docs-brand">
-          <div class="docs-kicker">SDK 1.1.0 <span>·</span> CWP 1</div>
+          <div class="docs-kicker">SDK 1.5.0 <span>·</span> CWP 1</div>
           <h1>插件开发文档</h1>
           <p class="docs-lede">
             面向插件开发者的教程、运行时契约和数据导入指南。先完成一个最小插件，再按需要查 API 和排错手册。
@@ -76,7 +76,7 @@
             <div class="section-eyebrow">EXAMPLES</div>
             <div>
               <h2>示例代码</h2>
-              <p>基础插件展示最小闭环，CSV 转凭证示例展示 SDK 1.1.0 的文件导入流程。点击文件名展开源码。</p>
+              <p>基础插件展示最小闭环，CSV 转凭证示例展示 SDK 1.5.0 的文件导入流程。点击文件名展开源码。</p>
             </div>
           </div>
           <div v-for="group in exampleGroups" :key="group.title" class="example-group">

@@ -3,7 +3,7 @@
   "id": "com.cwq.periodnote",
   "name": "期间工作笔记",
   "version": "1.0.0",
-  "api_version": ">=1.0.0 <2.0.0",
+  "api_version": ">=1.5.0 <2.0.0",
   "description": "仅在当前授权账套内记录工作笔记。",
   "permissions": [
     "book:read",

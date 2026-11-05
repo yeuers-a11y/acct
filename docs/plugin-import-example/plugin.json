@@ -3,7 +3,7 @@
   "id": "com.cwq.csvvoucher",
   "name": "CSV 转凭证",
   "version": "1.0.0",
-  "api_version": ">=1.1.0 <2.0.0",
+  "api_version": ">=1.5.0 <2.0.0",
   "description": "用户选择目标账套，预览并人工确认后整批提交。",
   "permissions": [
     "book:read",
