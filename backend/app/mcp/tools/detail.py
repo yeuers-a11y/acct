@@ -865,9 +865,11 @@ def search_vouchers(
     # 年度显式化：把查询圈在**该年度的期间**里。
     #
     # 科目表每个会计年度各有一份（迁移 0032），2026 的 1002 与 2027 的 1002
-    # 是两行、两个 id。跨年 id 混用**不会报错、只会静默返回空** —— 那是最坏
-    # 的一种错，所以这里把「年度」变成硬边界：查询只落在这一年的期间上，
-    # 混进来的另一年科目 id 自然一条都匹配不到，并在 notes 里说明为什么空。
+    # 是两行、两个 id。这里把「年度」变成硬边界：查询只落在这一年的期间上。
+    #
+    # **跨年 id 混用不是「静默返回空」，而是被挡下。** 下面调
+    # ``_cross_year_subject_error`` 回结构化 400，并指出该 id 属于哪一年 ——
+    # 「空」是最坏的一种答法，agent 会把它读成「今年没有这笔业务」。
     periods = all_periods(db, book_id)
     year_periods = [p for p in periods if p.year == resolved_year]
     if not year_periods:
