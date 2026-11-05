@@ -1,0 +1,206 @@
+"""MCP 工具说明的**防漂移**测试。
+
+**这一组守的是什么。**
+
+工具说明是**唯一**稳定进模型上下文的东西 —— 服务端 instructions 有客户端会
+丢（``app/mcp/tools/base.py`` 里记着已知会丢 instructions 的客户端），而工具
+说明随 ``tools/list`` 一起走。所以它一旦被悄悄改短、被改写、被覆盖，**工具照常
+工作、其它测试照常通过**，只有 agent 拿到的是残缺说明。表现出来不是报错，是
+**说错话**：把「仅计提」当成「已付」、把单条分录金额当成整张凭证合计、把
+「不搜科目名」当成能搜。
+
+**真发生过一次。** 九个工具在注册时另传了一份短说明，把装饰器里写好的长说明
+**静默覆盖**掉了 —— SDK 的规则是 ``description or fn.__doc__``（显式参数优先），
+于是那九段长说明从未进过模型上下文，而当时没有任何一条测试发现。
+
+所以这里用三道闸门把它钉住：
+
+1. **非占位** —— 有效说明不能短到只剩一句功能罗列；
+2. **同源** —— 对外说明必须与工具函数自身的 docstring 逐字一致（不许注册时另写）；
+3. **口径在场** —— 几个最容易让 agent 说错话的口径点，必须出现在说明里。
+
+外加两条：入参说明齐全、模板尾巴只挂一次。
+"""
+from __future__ import annotations
+
+import asyncio
+
+import pytest
+
+from app.mcp.server import mcp_server
+from app.mcp.tools import analysis, detail, navigation, sharedcard
+from app.mcp.tools.base import AGENT_ANSWER_GUIDE, add_readonly_tool
+
+
+#: 计划里的十五个工具（与 ``test_mcp_acceptance.py`` 的清单一致）。
+EXPECTED_TOOLS = {
+    "list_books", "list_periods", "find_subjects", "search_vouchers",
+    "latest_payment", "check_period_payments", "ledger_balance",
+    "get_fund_line", "income_expense_trend", "render_report",
+    "accounting_context", "list_fund_sources", "get_shared_card_ledger_line",
+    "get_shared_card_candidates", "reconcile_shared_card",
+}
+
+#: 有效说明的字数下限。
+#:
+#: **为什么是 60 而不是更严。** 现在最短的是 ``list_periods``（70 字）——
+#: 那个工具本来就简单，一句话把「期间 code 形如 2026-01、带凭证数与结账状态」
+#: 讲完就是完整的，不需要为了凑字数写废话。取 60 是为了留出余量：注册时那套
+#: 短说明平均只有 15~30 字，一旦漂移回去会**远低于**这个下限。
+MIN_EFFECTIVE_DESC = 60
+
+#: 说明尾巴的分隔符。``add_readonly_tool`` 用它把「工具自己的说明」与
+#: 「回答风格兜底」拼在一起；测试用它把前者切出来单独量。
+_TAIL_SEP = "\n\n回答要求："
+
+
+def _effective(description: str) -> str:
+    """切出工具自己的说明（去掉回答风格兜底尾巴）。"""
+    return description.split(_TAIL_SEP)[0]
+
+
+def _all_tools() -> list:
+    """运行时拿到的工具清单 —— 与模型看到的完全同源。"""
+    return asyncio.run(mcp_server.list_tools())
+
+
+def _tool_functions() -> dict:
+    """工具名 → 工具函数（``fn.__doc__`` 就是它对外的说明来源）。"""
+    found: dict = {}
+    for module in (navigation, detail, analysis, sharedcard):
+        for attr in dir(module):
+            obj = getattr(module, attr)
+            name = getattr(obj, "__name__", "")
+            if callable(obj) and name in EXPECTED_TOOLS:
+                found[name] = obj
+    return found
+
+
+@pytest.fixture(scope="module")
+def tools() -> list:
+    return _all_tools()
+
+
+# --------------------------------------------------------------------- 闸门一
+
+
+def test_工具清单没缺没多(tools):
+    assert {t.name for t in tools} == EXPECTED_TOOLS
+
+
+def test_每个工具的说明都不是占位句(tools):
+    """有效说明（去掉模板尾巴）不能短到只剩一句功能罗列。"""
+    for t in tools:
+        effective = _effective(t.description or "")
+        assert len(effective) >= MIN_EFFECTIVE_DESC, (
+            f"工具 {t.name} 的有效说明只有 {len(effective)} 字，像是占位句："
+            f"{effective!r} —— 说明被别处覆盖掉了？"
+        )
+
+
+def test_说明尾巴只挂一次(tools):
+    """「回答要求」那段模板只应出现一次，不能被拼两遍。"""
+    for t in tools:
+        description = t.description or ""
+        assert description.count(_TAIL_SEP) == 1, (
+            f"工具 {t.name} 的回答要求尾巴出现了 "
+            f"{description.count(_TAIL_SEP)} 次"
+        )
+        assert description.endswith(AGENT_ANSWER_GUIDE), (
+            f"工具 {t.name} 的说明尾巴不是当前版本的模板"
+        )
+
+
+# --------------------------------------------------------------------- 闸门二
+
+
+def test_对外说明与函数docstring同源(tools):
+    """注册时不能另写一份说明 —— 那份会静默覆盖 docstring。
+
+    SDK 取说明的规则是 ``description or fn.__doc__ or ""``（显式参数优先）。
+    所以「注册处写了另一段」=「docstring 里那段永远看不到」。这里逐字比对。
+    """
+    functions = _tool_functions()
+    assert set(functions) == EXPECTED_TOOLS, (
+        f"没找齐工具函数：缺 {EXPECTED_TOOLS - set(functions)}"
+    )
+    for t in tools:
+        doc = functions[t.name].__doc__ or ""
+        assert _effective(t.description or "") == doc, (
+            f"工具 {t.name} 的对外说明与函数 docstring 不一致 —— "
+            f"对外：{_effective(t.description or '')[:60]!r}，"
+            f"docstring：{doc[:60]!r}"
+        )
+
+
+def test_注册时另传说明会被拦下():
+    """结构性堵死：注册时另写一份说明，**直接报错**，不许静默覆盖。"""
+
+    class _StubServer:
+        def __init__(self) -> None:
+            self.calls: list = []
+
+        def add_tool(self, fn, **kwargs) -> None:
+            self.calls.append((fn, kwargs))
+
+    stub = _StubServer()
+    with pytest.raises(ValueError, match="docstring"):
+        add_readonly_tool(
+            stub, navigation.list_books, name="list_books", title="列出账套",
+            description="一份另写的短说明",
+        )
+    assert stub.calls == [], "不一致的说明不该走到注册那一步"
+
+    # 传同一份就放行（analysis.py / sharedcard.py 曾经是这个写法）。
+    stub2 = _StubServer()
+    add_readonly_tool(
+        stub2, navigation.list_books, name="list_books", title="列出账套",
+        description=navigation.list_books.__doc__,
+    )
+    assert len(stub2.calls) == 1
+    assert stub2.calls[0][1]["description"].startswith(navigation.list_books.__doc__)
+
+
+# --------------------------------------------------------------------- 闸门三
+
+
+def test_最容易说错话的口径写进了说明(tools):
+    """这些口径点丢了，agent 就会**说错**而不是报错。
+
+    每条都对应一次真实可发生的错：把计提当付款、把科目名当能搜、把分录金额
+    当凭证合计、把跨年科目 id 当同一个、把余额方向按自然方向反推。
+    """
+    descriptions = {t.name: _effective(t.description or "") for t in tools}
+
+    required = {
+        "search_vouchers": ["不搜科目名", "单条分录"],
+        "latest_payment": ["计提", "1002"],
+        "check_period_payments": ["计提", "应付账款"],
+        "ledger_balance": ["符号"],
+        "find_subjects": ["两个 id", "分页"],
+        "list_books": ["carried"],
+        "list_fund_sources": ["1002", "get_fund_line"],
+        "get_fund_line": ["BROKEN"],
+        "reconcile_shared_card": ["不是账实差错的结论"],
+    }
+    for tool_name, keywords in required.items():
+        text = descriptions[tool_name]
+        for keyword in keywords:
+            assert keyword in text, (
+                f"工具 {tool_name} 的说明里没有「{keyword}」—— "
+                f"这个口径点丢了 agent 会说错话。当前说明：{text}"
+            )
+
+
+# --------------------------------------------------------------------- 入参
+
+
+def test_每个入参都有说明(tools):
+    """参数说明是 agent 组参数的依据，缺一个就少一个可选项。"""
+    for t in tools:
+        props = (t.input_schema or {}).get("properties", {})
+        missing = [
+            name for name, spec in props.items()
+            if not (spec.get("description") or "").strip()
+        ]
+        assert not missing, f"工具 {t.name} 的入参 {missing} 没有说明"
