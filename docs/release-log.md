@@ -12,6 +12,51 @@
 
 ---
 
+## 2026-11-05 · `f236e0770a4d` → 生产机 43.138.178.174（MCP 跨年科目 id 文案更正 + 共享卡构建源回同步）
+
+**版本**：`f236e0770a4d0fa578868a610ad4944d36cc8ad7`（分支 `master`）
+**产物**：本地构建，`dist-artifacts/release-f236e0770a4d/`；manifest 的 `sha=f236e0770a4d`，三个归档本地与生产机 SHA256 均通过
+**发布结果**：✅ 成功，退出码 0；日志 `/root/deploy-f236e0770a4d.log`
+**发布目录**：`/www/wwwroot/acct.xins.live/.releases/20261105-183533`
+**schema**：`0050_book_archive (head)`；未执行数据库迁移
+
+### 改了什么
+
+本次带上生产的是两个提交（`99bfeff` 的「工具说明只认 docstring」已在上一版 `e55d469` 里上线）：
+
+- **跨年科目 id 混用的文案更正**（`79ce59a`，5 个文件）：线上实测发现，拿错年度的科目 id 去查时，四个工具（`search_vouchers` / `latest_payment` / `check_period_payments` / `ledger_balance`）**一律回 `bad_request`** 并指出该 id 属于哪一年；而代码里五处文案还停在「改成报错之前」的说法 —— 其中 `find_subjects` 的 `notes[]` 是 **agent 每次查科目都会读到的**，原文「混用不会报错，只会静默返回空」等于告诉 agent「传错年度不会出事」，agent 于是不会去校验自己手里的 id。现已改为「会被挡下（回 bad_request 并指出该 id 属于哪一年）」。`ARCHITECTURE.md §11.15` 早就写着「跨年科目 id 混用回 400，不回空结果」，是 docstring 与 notes 没跟上实现。
+- **共享卡插件的构建源回同步**（`f236e07`，1 个文件）：`cfe7f90` 手改了入库的插件产物 `plugins/com.cwq.sharedcard/backend/main.py`（给 `_fund_line_view` 加了 `raw_row_count` / `statement_count` / `merged_source_count` 与 `members`），**却没同步构建源** `tools/sharedcard_live.py`。两个后果：① CI 那道「构建产物与入库版本逐字一致」的闸门**从 `cfe7f90` 起一直红**，`build-artifacts` 因此 skipped，发布取不到 CI 产物；② 插件一旦被重新构建，那三个计数字段与 `members` 就会**消失**，而 MCP 侧的 `FundLineSummary` 出参正依赖它们（`cfe7f90` 重构的正是这条）。本次把那 11 行同步回构建源 —— 入库产物本来就是对的那一份，一字未动。
+
+### 闸门
+
+| 闸门 | 结果 |
+|---|---|
+| 后端全量 pytest（`PLUGIN_ENABLED=false`） | ✅ 退出码 0，无 FAILED / ERROR |
+| 前端 `node --test` / `npm run build` | ✅ 313 passed / 0 failed；生产构建通过 |
+| 文档三闸（regroup / toc / refs） | ✅ 重建后逐字未变；目录全部命中；段号契约成立 |
+| 发布脚本沙箱演练 | ✅ 242 / 242 |
+| 产物洁净性与 SHA256 | ✅ 后端 401 / 前端 328 / 发布脚本 34 个成员；本地与生产机校验均通过 |
+| 目标机只读体检 `deploy.sh --check-only` | ✅ 通过（目标机授权标记、依赖已就绪、磁盘 43G） |
+| 云端 CI（run 42010226809） | ⏳ 发布完成时 6 个 job 里 5 个已全绿 —— 含**「签名插件安装与授权浏览器演练」自 `cfe7f90` 起第一次转绿**；后端全量 job 当时仍在跑。云端 CI 按现行流程只是备份存档，不作为本次发布的闸门 |
+| `docker build` 镜像构建 | ✅ 云端 CI job「镜像能构建且迁移文件在镜像里」通过（本地发布流程不跑这道） |
+
+### 生产验证
+
+- `cwq-api` active、`NRestarts=0`；三个插件均为 `READY`；`/api/health` 应答正常。
+- 公网 `https://acct.xins.live/api/health` 返回 200，首页返回 200；线上 `index.html` 引用的 `index-C0VZBPUS.js` 与 `index-B1LOxGjN.css` 都在本次构建产物里。
+- 线上 `runtime-config.js` 里的版本是 `f236e0770a4d`；生产 `frontend/dist` 指向 `releases/dist-f236e0770a4d-20261105-183533`。
+- 生产代码与本地提交逐字一致：`app/mcp/server.py`、`app/mcp/caliber.py`、`app/mcp/tools/analysis.py`、`app/mcp/tools/detail.py`、`app/mcp/tools/navigation.py` 五个文件 SHA256 全部相同。
+- **线上 MCP 实测**：`tools/list` 15 个工具、说明总字数 3188（与本地逐字一致）；`find_subjects` 的 `notes[]` 已是「拿错年度的 id 去查会被挡下（回 bad_request 并指出该 id 属于哪一年）」；跨年 id 混用实测仍正确回 `bad_request`。
+- 账务基线与发布前逐项相同：16 本账、11260 个科目、648 个期间、9714 张凭证、41320 条分录；借贷各 `424983756.60`，不平衡 0。
+- 迁移前备份 `/www/wwwroot/acct.xins.live/.releases/20261105-183533/database-before-migration.sql`（24,860,416 字节，非空）；最近定时备份 `db-2026-11-05.sql`（24,812,892 字节，非空）。
+
+### 已知问题
+
+- **临时发布目录未直接删除**：`/root/cwq-release-f236e0770a4d` 已移出发布路径到 `/root/.trash/cwq-release-f236e0770a4d`（可恢复）。本地发版环境的安全网关拦下了远端 `rm -rf`，故没有直接删；下次清理生产机临时目录时一并处理。
+- 本次没有业务逻辑变更，账务基线与发布前逐项相同。
+
+---
+
 ## 2026-11-05 · `e55d469ac1fc` → 生产机 43.138.178.174（年度结转的科目改名二次确认）
 
 **版本**：`e55d469ac1fc8e16bcfccfaffb71f7ca02d59017`（分支 `master`）
