@@ -12,6 +12,53 @@
 
 ---
 
+## 2026-11-05 · `cfe7f90a555d` → 生产机 43.138.178.174（MCP 资金线取数来源统一）
+
+**版本**：`cfe7f90a555d49216e19eb69f373dc36cdce8fc2`（分支 `master`）
+**产物**：本地构建，`dist-artifacts/release-cfe7f90a555d/`；manifest 的 `sha=cfe7f90a555d`，三个归档本地与生产机 SHA256 均通过
+**发布结果**：✅ 成功，退出码 0；日志 `/root/deploy-cfe7f90a555d.log`
+**发布目录**：`/www/wwwroot/acct.xins.live/.releases/20261105-170213`
+**schema**：`0050_book_archive (head)`；未执行数据库迁移
+
+### 改了什么
+
+- MCP 资金线取数来源统一：原先 `detail` 与 `sharedcard` 两条路径各自维护一套来源与口径，现合并为同一份共享实现。
+- `backend/app/mcp/schemas.py` 收敛资金线相关的入参/出参结构，两个工具的返回口径一致。
+- `backend/app/mcp/tools/detail.py` 承接共享的资金线实现（+192/-60 行），`sharedcard` 侧移除重复实现（+6/-152 行）。
+- `backend/app/mcp/errors.py`、`server.py` 与 `backend/app/plugins/call.py` 同步调整错误与调用链。
+- 插件 `com.cwq.sharedcard` 的 `backend/main.py` 跟随改动对齐（+8/-5 行）。
+- README 补记 MCP 资金线工具的口径说明。
+
+### 闸门
+
+| 闸门 | 结果 |
+|---|---|
+| 后端全量 pytest（`PLUGIN_ENABLED=false`） | ✅ 收集 4406 项，两轮全量运行退出码 0，无 FAILED / ERROR |
+| 前端 `npm test` / `npm run check` / `npm run build` | ✅ 312 passed / 0 failed；语法自检 230 个文件；生产构建通过 |
+| 文档三闸（regroup / toc / refs） | ✅ 重建后逐字未变；目录 447 标题 0 断链；段号契约成立（引用点 922 处全解） |
+| 发布脚本沙箱演练 | ✅ 242 / 242 |
+| 产物洁净性与 SHA256 | ✅ 后端 401 / 前端 329 / 发布脚本 34 个成员；本地和生产机校验均通过 |
+| 目标机只读体检 `deploy.sh --check-only` | ✅ 通过（目标机授权标记、依赖已就绪、磁盘 43G） |
+| 云端 CI | ⚠️ 本次按本地出产物流程发布，未等待云端 CI 作为闸门 |
+| `docker build` 镜像构建 | ⚠️ 本次未跑（离线环境装不了依赖） |
+
+### 生产验证
+
+- `cwq-api` active、`NRestarts=0`；`/api/health` 返回 200；三个插件均为 `READY`。
+- 公网 `https://acct.xins.live/api/health` 返回 200，首页返回 200；线上 `index.html` 引用的 `index-xuyCKaYe.js` 与 `index-B1LOxGjN.css` 正是本次构建产物。
+- 生产 `frontend/dist` 指向 `releases/dist-cfe7f90a555d-20261105-170213`。
+- 生产代码与本地提交逐字一致：`app/mcp/tools/detail.py`、`app/mcp/schemas.py`、`app/mcp/server.py`、`app/plugins/call.py` 四个文件 SHA256 全部相同。
+- 发布前后账务基线逐项相同：16 本账、11260 个科目、648 个期间、9714 张凭证、41320 条分录；借贷各 `424983756.60`，不平衡 0。
+- 迁移前备份 `/www/wwwroot/acct.xins.live/.releases/20261105-170213/database-before-migration.sql`（24,834,288 字节）；最近定时备份 `db-2026-11-05.sql`（24,812,892 字节，非空）。
+- 临时发布目录 `/root/cwq-release-cfe7f90a555d` 已清理；发布目录、数据库备份与日志保留。
+
+### 已知问题
+
+- **发布时出现「回退辅助脚本没装上」警告**：属误报 —— `install` 的源与目标是同一个文件（`deploy/scripts/db_schema_reset.py`），报错后脚本仍在。事后核对生产机该文件存在，且 SHA256 与仓库版本一致（`3317c7472faa4d8…`），回退路径可用。本次无待执行迁移，也未触发回退。
+- **生产机部署需显式给 `APP_DIR=/www/wwwroot/acct.xins.live` 与 `CWQ_DEPLOY_ALLOW_NONSTANDARD_APP_DIR=1`**：现网应用根不是脚本默认的 `/opt/cwq`，不给 `APP_DIR` 时 `--check-only` 会报「后端依赖缺失」并指向不存在的 `/opt/cwq`。这与 2026-11-04 那次同一处，沿用即可。
+
+---
+
 ## 2026-11-04 · `8f05bf694c40` → 生产机 43.138.178.174（资金线列宽、MCP 口径与前端交互合并发布）
 
 **版本**：`8f05bf694c401961167abec286512dfcce2f8a31`（分支 `master`）
