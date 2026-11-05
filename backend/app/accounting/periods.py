@@ -21,6 +21,8 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import re
+import unicodedata
 from datetime import date
 from decimal import Decimal
 from typing import Optional
@@ -94,6 +96,34 @@ class PeriodVersionConflict(ValueError):
     （而不是 400）：409 的语义就是「你手里的版本过期了，请刷新后重试」，
     400 会让前端以为是自己参数写错了。
     """
+
+
+class SubjectChangeConfirmRequired(ValueError):
+    """跨年时**同一编码的科目名变了** —— 结转必须先经用户确认。
+
+    继承 ValueError 的理由与 ``PeriodVersionConflict`` 一样：旧调用方不会 500。
+    但**路由层必须在 ``except ValueError`` 之前**单独捕获它并返回 **409 +
+    结构化的差异清单**（而不是 400 的一句话）—— 前端要靠这份清单渲染
+    「哪些科目的名字变了、要搬多少钱」的二次确认框。
+
+    为什么不直接拒绝：这**不是**数据错误，而是**一次需要人来拍板的口径选择**。
+    2026 年的 1002「银行存款」到了 2027 年改叫「其他货币资金」，可能是
+    换了个记账口径（钱挪到了另一个账户），也可能是改个名而已 —— 系统判不了
+    语义，只能把差异摆出来让人确认。所以这里的处置是「先问一次」，
+    而不是像「新年度缺同编码科目」那样直接 fail-closed 拒掉。
+
+    ``changes`` 是给界面渲染用的结构化清单，每条形如::
+
+        {"code": "1002", "old_name": "银行存款", "new_name": "其他货币资金",
+         "amount": "1234.56", "direction": "借"}
+    """
+
+    def __init__(self, message: str, changes: list[dict],
+                 from_year: int | None = None, to_year: int | None = None):
+        super().__init__(message)
+        self.changes = changes
+        self.from_year = from_year
+        self.to_year = to_year
 
 
 def _fresh_period(db: Session, period_id: int) -> tuple[Period, bool, int]:
@@ -1245,6 +1275,104 @@ def posted_voucher_count(db: Session, book_id: int, year: int) -> int:
     ) or 0
 
 
+def _normalized_subject_name(name: str | None) -> str:
+    """科目名的「同一性」口径：NFKC → 折叠空白 → 去首尾 → 大小写归一。
+
+    **为什么要有这一层。** 结转按**科目编码**配对，于是「编码一样、名字不同」
+    有两种截然不同的成因：
+
+      · **真的换了内容** —— 1002「银行存款」变成 1002「其他货币资金」。
+        余额照编码搬过去就是**错账**，而借贷仍然平衡，系统自检一个都查不出来。
+      · **只是写法不同** —— 全角括号换半角、多一个空格、英文大小写。
+        搬过去没有任何歧义，却要人白点一次确认，纯噪音。
+
+    系统**判不了语义**（同名不同义、同义不同名都判不了），所以这一层的口径是
+    「把纯写法差异消掉，剩下的差异一律摆给人看」：宁可多问一次，
+    也不放过一次真的换了内容。
+
+    NFKC 把全角字符折成半角（１２３ → 123、（ → (）——中文科目表里这一层
+    最常见（用友导出的名称常带全角括号）。``casefold`` 只影响英文，
+    中文不受影响。
+    """
+    text = unicodedata.normalize("NFKC", name or "")
+    return re.sub(r"\s+", " ", text).strip().casefold()
+
+
+def detect_subject_name_changes(
+    src_subjects: list[Subject],
+    dst_subjects: list[Subject],
+    fmap: dict,
+) -> list[dict]:
+    """同一编码、**科目名变了**、且余额非零 —— 结转会把钱搬到「代表不同内容」的科目上。
+
+    **为什么必须有这条检查。** 年度结转把本年期末余额按**科目编码**写进下一年
+    1 月的期初（见 ``_refresh_opening``）。编码是跨年度唯一稳定的对应关系 ——
+    id 跨年根本不是一回事。但**编码相同不等于内容相同**：用户在新年度可以
+    换一张自己的科目表（导入闸门按年，见 §4.5），同一个编码在新年度可能是
+    完全不同的科目。
+
+    失效场景：2026 年 1002「银行存款」期末余额 50,000；用户把 2027 年的科目表
+    导入成 1002「其他货币资金」（钱确实挪了账户）→ 结转按编码把 50,000 搬到
+    2027 年的 1002 上，于是「其他货币资金」平白多出 50,000、「银行存款」少了
+    50,000。**全程无报错**：借贷仍然平衡、期初连续性检查也过（它只比金额）。
+
+    **余额为零的改名不拦**：没有钱要对不上，那只是科目表改了名字，
+    与「缺同编码科目」的 fail-closed 是同一条口径（余额为零就不拦）。
+
+    **新年度缺这个编码的，不归这里管**：那是 ``_refresh_opening`` 的
+    ``missing`` 那条 fail-closed（直接拒绝结转），不是「名字变了」。
+
+    返回每条形如::
+
+        {"code": "1002", "old_name": "银行存款", "new_name": "其他货币资金",
+         "amount": "50000.00", "direction": "借"}
+
+    ``amount`` 是期末余额的**绝对值**、两位小数字符串；``direction`` 是它
+    所在的方（借/贷）—— 系统内部口径是「借正贷负」，直接把这个符号丢给
+    用户会让人以为余额是负的，所以拆成「金额 + 方向」两件事。
+    """
+    dst_by_code = {s.code: s for s in dst_subjects}
+    changes: list[dict] = []
+    for s in src_subjects:
+        dst = dst_by_code.get(s.code)
+        if dst is None:
+            continue          # 新年度缺这个编码 —— 归 missing 那条 fail-closed
+        if _normalized_subject_name(dst.name) == _normalized_subject_name(s.name):
+            continue          # 名字实质相同，搬过去没有歧义
+        closing = fmap[s.id].closing
+        if closing == ZERO:
+            continue          # 没有钱要对不上：改了名字的空科目不拦
+        changes.append({
+            "code": s.code,
+            "old_name": s.name,
+            "new_name": dst.name,
+            "amount": str(money(abs(closing))),
+            "direction": "借" if closing > ZERO else "贷",
+        })
+    changes.sort(key=lambda c: c["code"])
+    return changes
+
+
+def _subject_change_message(from_year: int, to_year: int, changes: list[dict]) -> str:
+    """给「科目名变了」这件事写一句人话。
+
+    前端会另外渲染一张清单（哪一行改名了、搬多少钱），所以这句话只负责
+    说清**为什么停下来了**、以及**接下来该怎么办**。
+    """
+    lines = "\n".join(
+        f"  {c['code']} {c['old_name']} → {c['new_name']}（{c['direction']}方 {c['amount']}）"
+        for c in changes)
+    return (
+        f"{from_year} → {to_year} 年有 {len(changes)} 个科目的名称变了，"
+        f"而它们的期末余额非零。\n"
+        f"年度结转按科目编码对应科目，于是这些余额会搬到 {to_year} 年那个"
+        f"同名不同义的新科目上 —— 全程不会报错（借贷仍然平衡），但账已经错了：\n"
+        f"{lines}\n"
+        f"如果这些余额确实应该搬到新科目上，确认后再次结转即可；"
+        f"如果不该搬，请先改新年度的科目表（让编码与名称对上），或把这笔余额清零。"
+    )
+
+
 def _refresh_opening(db: Session, book_id: int, first: Period,
                      fmap: dict, src_subjects: list[Subject],
                      dst_subjects: list[Subject]) -> int:
@@ -1361,7 +1489,8 @@ def _refresh_opening(db: Session, book_id: int, first: Period,
 
 def year_end_carry(db: Session, book: Book, user: SysUser,
                    from_year: int | None = None, new_year: int | None = None,
-                   commit: bool = True) -> dict:
+                   commit: bool = True,
+                   confirmed_subject_codes: list[str] | None = None) -> dict:
     """年度结转：给**同一个账套**追加下一个会计年度。
 
     **全程单一事务**：解锁 12 月 → 删旧结转凭证 → 建结转凭证 → 记账 → 结账
@@ -1392,6 +1521,16 @@ def year_end_carry(db: Session, book: Book, user: SysUser,
 
     结转前先按编码补齐新年度缺少的科目（已有的同编码科目不覆盖）；补齐后
     仍有余额搬不过去才**拒绝结转**并列出差异，见 ``_refresh_opening``。
+
+    ---- 科目名变了：先问一次 -------------------------------------------
+    ``confirmed_subject_codes`` 是**用户确认过的科目编码**（见
+    ``detect_subject_name_changes``）。同一编码在新年度改了名字、而余额非零时，
+    结转会把钱搬到「代表不同内容」的新科目上 —— 不报错，但账已经错了。
+
+    所以这一步**先停下来问人**：确认过（清单里的编码覆盖了当前的全部差异）
+    才继续。这里的确认是**按编码精确到条**的，不是「一律放行」——
+    两次点击之间清单若变了（另一个标签页改了科目表），当前这份清单
+    没被覆盖，就重新问一次，而不是拿一份过期的确认去放行新的差异。
     """
     from app.accounting.vouchers import create_voucher, post_vouchers
     from app.accounting.years import copy_chart, subjects_of
@@ -1611,6 +1750,31 @@ def year_end_carry(db: Session, book: Book, user: SysUser,
     # 把它们也算进来会得到一堆搬不过去的余额。
     fmap = eng.compute([s.id for s in src_subjects], last.ord)
 
+    # ---- 科目名跨年变了：结转前要有人确认过一次 ------------------------
+    #
+    # 结转按**编码**把余额搬到下一年（见 ``_refresh_opening``），而新年度的
+    # 科目表可以是用户自己导入的另一张（导入闸门按年）—— 同一个编码在新年度
+    # 可能是完全不同的科目。名字变了而余额非零时，这笔账搬过去就是错的，
+    # 而借贷仍然平衡、期初连续性也过（它只比金额），系统自检一个都查不出来。
+    #
+    # 所以这里**先问一次**：差异摆给用户看，确认过才继续。
+    # 不是直接拒绝结转 —— 换名可能是有意的（钱挪了账户），
+    # 系统判不了语义，只能让人拍板。
+    #
+    # **位置在刷期初之前**：任何写入都还没发生。而这一步抛出去时整段结转
+    # 随事务回滚（结转本年利润那几步也一样撤掉），用户确认后再点一次
+    # 就是一次干净的结转。
+    changes = detect_subject_name_changes(src_subjects, dst_subjects, fmap)
+    if changes:
+        acked = {str(c).strip() for c in (confirmed_subject_codes or [])}
+        # 确认是**按编码精确到条**的：当前这份清单必须整个被覆盖过。
+        # 两次点击之间清单变了（另一个标签页改了科目表），就重新问一次 ——
+        # 拿一份过期的确认去放行新的差异，正是这里要防的那件事。
+        if not all(c["code"] in acked for c in changes):
+            raise SubjectChangeConfirmRequired(
+                _subject_change_message(current_year, target_year, changes),
+                changes, from_year=current_year, to_year=target_year)
+
     first = new_periods[0]
     count = _refresh_opening(db, book.id, first, fmap, src_subjects, dst_subjects)
 
@@ -1631,7 +1795,13 @@ def year_end_carry(db: Session, book: Book, user: SysUser,
     log(db, action="YEAR_END", entity="book", entity_id=book.id, user=user,
         book_id=book.id,
         detail=f"年度结转：{current_year} → {target_year}，"
-               f"复制科目表 {copied} 条，结转 {count} 条期初余额")
+               f"复制科目表 {copied} 条，结转 {count} 条期初余额"
+               + (f"；用户确认了 {len(changes)} 个改名科目的余额结转"
+                  f"（{'、'.join(c['code'] for c in changes)}）" if changes else ""),
+        # **改名结转要留痕**：结完之后事后再看，「这笔钱为什么挂在
+        # 一个改过名字的科目上」只有这里说得清。清单本身也存一份，
+        # 免得只剩编码、看不出搬的是哪两个名字。
+        after={"subject_changes": changes} if changes else None)
     if commit:
         db.commit()
     return {"book_id": book.id, "new_year": target_year, "carried_subjects": count,

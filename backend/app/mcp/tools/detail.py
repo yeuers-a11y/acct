@@ -1629,6 +1629,11 @@ def ledger_balance(
         totals_scope="leaf", coverage=coverage)
 
 
+_DESC_FUND_SOURCES = (
+    "列出当前账号可查资金线的资金卡：普通账套的 1002 末级银行账户按单成员卡列出，"
+    "共享卡按跨账套资金卡列出。将返回的 id 传给 get_fund_line。"
+)
+
 _DESC_FUND_LINE = (
     "读取一个资金账户的连续银行资金线。普通账套里的 1002 末级银行科目是单成员资金卡；"
     "跨账套共享卡也是资金卡。先用 list_fund_sources 获取 source_id。"
@@ -1792,8 +1797,7 @@ def get_fund_line(
 
 @mcp_tool(
     name="list_fund_sources",
-    description="列出当前账号可查资金线的资金卡：普通账套的 1002 末级银行账户按单成员卡列出，"
-                "共享卡按跨账套资金卡列出。将返回的 id 传给 get_fund_line。",
+    description=_DESC_FUND_SOURCES,
 )
 def list_fund_sources(ctx: Context) -> FundSourceListResult:
     """列出普通银行账户与跨账套共享卡组成的统一资金卡清单。"""
@@ -1866,14 +1870,19 @@ def list_fund_sources(ctx: Context) -> FundSourceListResult:
 
 
 def register(server) -> None:
-    """把本模块的工具注册到 MCP 服务上。"""
-    for fn, title, description in (
-        (search_vouchers, "检索凭证", "按年度、科目、日期、关键词和金额检索凭证"),
-        (latest_payment, "查最近付款", "查某科目最近一次实际付款，并区分计提与未记账"),
-        (check_period_payments, "核对期间付款", "核对某期间某科目是否付款及付款金额"),
-        (ledger_balance, "查科目余额表", "查询科目余额表，可按科目筛选和分页"),
-        (list_fund_sources, "列资金卡", "列出当前账号可查的单账套银行账户与跨账套共享卡"),
-        (get_fund_line, "查资金卡银行线", _DESC_FUND_LINE),
+    """把本模块的工具注册到 MCP 服务上。
+
+    **说明文字一律取函数 docstring**（``fn.__doc__``）—— 也就是装饰器上的
+    那个常量。不在这里另写一份：写一份就会被 SDK 的「显式参数优先」规则
+    静默覆盖，而覆盖掉的那份说明模型再也看不到。
+    """
+    for fn, title in (
+        (search_vouchers, "检索凭证"),
+        (latest_payment, "查最近付款"),
+        (check_period_payments, "核对期间付款"),
+        (ledger_balance, "查科目余额表"),
+        (list_fund_sources, "列资金卡"),
+        (get_fund_line, "查资金卡银行线"),
     ):
         add_readonly_tool(
-            server, fn, name=fn.__name__, title=title, description=description)
+            server, fn, name=fn.__name__, title=title)

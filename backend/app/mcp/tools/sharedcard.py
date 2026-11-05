@@ -369,14 +369,18 @@ def reconcile_shared_card(
 
 
 def register(server):
-    """把这一组工具注册到 MCP 服务上。"""
+    """把这一组工具注册到 MCP 服务上。
+
+    **说明文字一律取函数 docstring**（``fn.__doc__``）—— 也就是装饰器上的
+    那个常量。不在这里另写一份：写一份就会被 SDK 的「显式参数优先」规则
+    静默覆盖，而覆盖掉的那份说明模型再也看不到。
+    """
     for fn, title in (
         (get_shared_card_ledger_line, "查共享卡账面资金线"),
         (get_shared_card_candidates, "查共享卡候选匹配"),
         (reconcile_shared_card, "共享卡两侧对账"),
     ):
-        add_readonly_tool(server, fn, name=fn.__name__, title=title,
-                          description=fn.__doc__ or "")
+        add_readonly_tool(server, fn, name=fn.__name__, title=title)
 
 
 __all__ = ["SHARED_CARD_PLUGIN", "get_shared_card_candidates",

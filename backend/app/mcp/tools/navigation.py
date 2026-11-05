@@ -221,12 +221,45 @@ def _year_voucher_counts(db, book_id: int, year_periods: list) -> tuple[int, int
 
 
 # --------------------------------------------------------------------- 工具
+#
+# **对外说明写在这里，不写在别处。**
+#
+# 每个工具的说明是「装饰器参数」与「注册时传给 add_readonly_tool 的那份」两
+# 处文本的**同源副本** —— 两者必须是同一个常量。SDK 取说明时显式参数优先于
+# docstring（``mcp/server/mcpserver/tools/base.py``），两边一旦不同步，注册处
+# 那份会静默覆盖装饰器这份，而被覆盖掉的长说明**永远不会进模型上下文**。
+# ``add_readonly_tool`` 现在会在两边不一致时直接报错，所以这里必须是常量引用
+# 而不是字面量。
+
+_DESC_LIST_BOOKS = (
+    "列出当前令牌用户**有授权**的账套，以及每个账套的年度结账进度与初始化进度。"
+    "years[] 里的 year 是会计年度、total 是该年的期间总数、closed 是已结账期数、"
+    "vouchers 是凭证数、carried 表示该年是否已全部结完。"
+)
+
+_DESC_LIST_PERIODS = (
+    "列出账套的**全部会计期间**（code 形如 2026-01），带每期的凭证数、"
+    "已记账数与结账状态（locked）。已结账的期间照读不误。"
+)
+
+_DESC_FIND_SUBJECTS = (
+    "按年度查科目表。keyword 同时模糊匹配**科目编码与科目名**"
+    "（大小写不敏感），一次可命中多个（例：keyword='租赁' 命中「房屋租赁费」）。"
+    "不传 year 时取该账套**当前在记的那一年**（不是服务器日历年）。"
+    "同一编码在不同年度是两个科目、两个 id，跨年请显式指定 year。"
+    "结果强制分页，page_size 上限 200。"
+)
+
+_DESC_ACCOUNTING_CONTEXT = (
+    "账套的「现在是什么情况」：当前在记的会计年度、当前期间、"
+    "最近一期已结账的期间、当年的科目数与凭证数、现金类科目清单，"
+    "以及这个账套有哪些年度的科目表。"
+)
+
 
 @mcp_tool(
     name="list_books",
-    description="列出当前令牌用户**有授权**的账套，以及每个账套的年度结账进度与初始化进度。"
-                "years[] 里的 year 是会计年度、total 是该年的期间总数、closed 是已结账期数、"
-                "vouchers 是凭证数、carried 表示该年是否已全部结完。",
+    description=_DESC_LIST_BOOKS,
 )
 def list_books(ctx: Context) -> ListBooksResult:
     """列出当前主体有授权的账套。"""
@@ -271,8 +304,7 @@ def list_books(ctx: Context) -> ListBooksResult:
 
 @mcp_tool(
     name="list_periods",
-    description="列出账套的**全部会计期间**（code 形如 2026-01），带每期的凭证数、"
-                "已记账数与结账状态（locked）。已结账的期间照读不误。",
+    description=_DESC_LIST_PERIODS,
 )
 def list_periods(ctx: Context, book_id: BookId) -> ListPeriodsResult:
     """列出一个账套的全部会计期间。"""
@@ -310,11 +342,7 @@ def list_periods(ctx: Context, book_id: BookId) -> ListPeriodsResult:
 
 @mcp_tool(
     name="find_subjects",
-    description="按年度查科目表。keyword 同时模糊匹配**科目编码与科目名**"
-                "（大小写不敏感），一次可命中多个（例：keyword='租赁' 命中「房屋租赁费」）。"
-                "不传 year 时取该账套**当前在记的那一年**（不是服务器日历年）。"
-                "同一编码在不同年度是两个科目、两个 id，跨年请显式指定 year。"
-                "结果强制分页，page_size 上限 200。",
+    description=_DESC_FIND_SUBJECTS,
 )
 def find_subjects(
     ctx: Context,
@@ -426,9 +454,7 @@ def find_subjects(
 
 @mcp_tool(
     name="accounting_context",
-    description="账套的「现在是什么情况」：当前在记的会计年度、当前期间、"
-                "最近一期已结账的期间、当年的科目数与凭证数、现金类科目清单，"
-                "以及这个账套有哪些年度的科目表。",
+    description=_DESC_ACCOUNTING_CONTEXT,
 )
 def accounting_context(ctx: Context, book_id: BookId) -> AccountingContextResult:
     """回答「这个账套现在是什么情况」。"""
@@ -536,16 +562,20 @@ def accounting_context(ctx: Context, book_id: BookId) -> AccountingContextResult
 
 
 def register(server) -> None:
-    """把本模块的工具注册到 MCP 服务上。"""
-    for fn, title, description in (
-        (list_books, "列出账套", "列出当前令牌用户有授权的账套及年度初始化、结账进度"),
-        (list_periods, "列出会计期间", "列出账套的全部会计期间、凭证数、记账数与结账状态"),
-        (find_subjects, "查找科目", "按年度和关键字查找科目，区分末级与非末级"),
-        (accounting_context, "查看账套现状",
-         "查看当前会计年度/期间、记账进度、现金科目与可用报表模板"),
+    """把本模块的工具注册到 MCP 服务上。
+
+    **说明文字一律取函数 docstring**（``fn.__doc__``）—— 也就是装饰器上的
+    那个常量。不在这里另写一份：写一份就会被 SDK 的「显式参数优先」规则
+    静默覆盖，而覆盖掉的那份说明模型再也看不到。
+    """
+    for fn, title in (
+        (list_books, "列出账套"),
+        (list_periods, "列出会计期间"),
+        (find_subjects, "查找科目"),
+        (accounting_context, "查看账套现状"),
     ):
         add_readonly_tool(
-            server, fn, name=fn.__name__, title=title, description=description)
+            server, fn, name=fn.__name__, title=title)
 
 
 __all__ = [

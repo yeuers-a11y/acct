@@ -508,6 +508,17 @@ class YearEndIn(BaseModel):
     new_year: Optional[int] = None
     # 页面上正在看的那一年：结转就从这一年起算，不然后端只能靠猜
     from_year: Optional[int] = None
+    # **用户确认过的科目编码**（不是「一律放行」）。
+    #
+    # 同一编码在新年度改了名字、而余额非零时，年度结转要把钱搬到那个
+    # 「代表不同内容」的新科目上 —— 不报错，但账会错。所以服务端先把
+    # 这份清单（哪些编码改名了、搬多少钱）返回给前端，等用户看过、
+    # 点了确认，再把这些编码原样带回来。
+    #
+    # **按编码精确到条**：当前这份清单必须整个被覆盖过才放行。
+    # 两次点击之间清单若变了（另一个标签页改了科目表），就重新问一次，
+    # 而不是拿一份过期的确认去放行新的差异。
+    confirmed_subject_codes: list[str] = Field(default_factory=list)
 
 
 class ProfitSubjectIn(BaseModel):

@@ -89,7 +89,18 @@ export const unclosePreview = (id, pid) => http.get(`/books/${id}/periods/${pid}
 export const unclose = (id, pid, version, revertPosting = true) =>
   http.post(`/books/${id}/periods/${pid}/unclose`, { revert_posting: revertPosting, version }).then(r => r.data)
 // 年度结转：不再新建账套，只在同一个账套里追加下一年度
-export const yearEnd = (id, fromYear, newYear) => http.post(`/books/${id}/year-end`, { from_year: fromYear || null, new_year: newYear || null }).then(r => r.data)
+//
+// `confirmedCodes` 是**用户确认过的科目编码**（不是「一律放行」）。
+// 同一编码在新年度改了名字、而余额非零时，后端不会直接搬 —— 它先把差异清单
+// 退回来（409 + requires_confirmation），人看过、点了确认，再把这些编码原样带回来。
+// 后端拿当前这份清单**逐条**比对：两次点击之间清单若变了（另一个标签页改了科目表），
+// 它会再要一次确认，而不是拿一份过期的确认放行新的差异。
+export const yearEnd = (id, fromYear, newYear, confirmedCodes = []) =>
+  http.post(`/books/${id}/year-end`, {
+    from_year: fromYear || null,
+    new_year: newYear || null,
+    confirmed_subject_codes: confirmedCodes || [],
+  }).then(r => r.data)
 export const auditLogs = (id, limit = 100) => http.get(`/books/${id}/audit-logs`, { params: { limit } }).then(r => r.data)
 
 // 期初余额是**年度**口径：传的是年度，不是期间
