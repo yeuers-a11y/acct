@@ -417,6 +417,8 @@ const monthsOfYear = computed(() =>
  * ARCHITECTURE.md 1.7 节。
  */
 async function onBookChange(id) {
+  // 报表详情里的模板 id 属于旧账套，继续留在原页只会请求不存在的模板。
+  if (route.name === 'report-view') router.replace({ name: 'reports' })
   await store.setBook(id)
 }
 function onYearChange(y) {
