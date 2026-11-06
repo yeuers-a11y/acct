@@ -672,9 +672,6 @@ class Evaluator:
             return ZERO
         kind = self._eval(args[1]) if len(args) > 1 else "期末"
         period = self.ctx.resolve_period(self._eval(args[2]) if len(args) > 2 else None)
-        sid = self.ctx.subject_id(str(code).strip())
-        if sid is None:
-            raise FormulaError(f"科目不存在: {code}")
         m = {
             "期初": "opening", "借方累计": "debit_cum", "贷方累计": "credit_cum",
             "期末": "closing", "本期借方": "period_dr", "本期贷方": "period_cr",
@@ -685,6 +682,11 @@ class Evaluator:
         }
         if kind not in m:
             raise FormulaError(f"未知取数口径: {kind}（可用：{'、'.join(m)}）")
+        sid = self.ctx.subject_id(str(code).strip())
+        if sid is None:
+            # 模板科目与当前账套科目表不匹配时，取 0 继续算；整表仍会给出
+            # TEMPLATE_SUBJECTS_MISSING 提示，不能把这个业务缺口藏起来。
+            return ZERO
         # 引用上级科目时由账簿引擎上卷（见 ReportContext.measure）
         return self.ctx.measure(sid, m[kind], period)
 

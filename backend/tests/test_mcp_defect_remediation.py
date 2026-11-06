@@ -931,6 +931,10 @@ def test_报表_模板引用了不存在的科目时给出提示(db, book, admin
                       if n["code"] == "TEMPLATE_SUBJECTS_MISSING")
         assert "9999" in notice["codes"]
         assert "9999" in notice["text"]
+        assert out["errors"] == [], out["errors"]
+        row = next(r for r in out["rows"] if r["row_no"] == 8)
+        missing_cell = next(c for c in row["cells"] if c["col_no"] == 2)
+        assert missing_cell["value"] == "0.00", missing_cell
     finally:
         cell.formula = original
         db.commit()

@@ -92,8 +92,8 @@
             <span v-else class="canvas-hint">{{ visibleRows.length }} 行 · {{ data.cols.length }} 列</span>
             <!-- 缩放：报表动辄几十列几百行，设计模式还要在表头塞列名输入框和口径
                  下拉，挤在卡片里只能横着拖着看。做法与「打印模板」的舞台一致 ——
-                 表格按自然尺寸排版，外层整体缩放：想看全就缩到适应宽度，
-                 想读数字就放大。 -->
+                 表格按自然尺寸排版，外层整体缩放：进入页面自动适应宽度，
+                 想读数字再手动放大。 -->
             <div class="zoom-tools">
               <el-button-group size="small">
                 <el-button :disabled="scale <= MIN_SCALE" title="缩小" @click="zoomBy(-0.1)">
@@ -693,6 +693,9 @@ async function ensureOwnCopy() {
 
 async function toggleDesignMode() {
   const entering = !designMode.value
+  // 右侧公式面板一出现，画布会立刻变窄；设计模式必须重新铺满，
+  // 不能因为用户之前手动缩放过就留着横向裁切。
+  if (entering) fitMode.value = true
   designMode.value = entering
   if (!entering) {
     editing.value = null
@@ -737,8 +740,8 @@ const scrollHost = ref(null)
 const zoomLayer = ref(null)
 const tableEl = ref(null)
 const scale = ref(1)
-/** 适应宽度：跟着容器尺寸走，窗口或面板一变就重新铺满 */
-const fitMode = ref(false)
+/** 进入页面即适应宽度；手动缩放后退出，再点按钮可重新跟随容器。 */
+const fitMode = ref(true)
 /** 滚动容器的可用宽度（扣掉内边距），也就是表格按 100% 排版时的宽度 */
 const availW = ref(0)
 /** 表格未缩放时的真实尺寸，用来做缩放后的占位 */

@@ -212,11 +212,10 @@ def test_未知取数口径报可用值():
     assert "期末" in str(e.value)
 
 
-def test_科目不存在报明确错误2():
+def test_科目不存在按0继续计算():
     ctx = FakeCtx(figures={"1002": {"closing": "1"}})
-    with pytest.raises(FormulaError) as e:
-        run('科目("9999","期末")', ctx)
-    assert "9999" in str(e.value)
+    assert run('科目("9999","期末")', ctx) == Decimal("0")
+    assert run('科目("9999","期末")+5', ctx) == Decimal("5")
 
 
 def test_列名与列号互转():

@@ -345,7 +345,7 @@ def test_不再叫balanced_改叫formula_error_free(db, book, periods):
     cell = db.scalar(select(ReportCell).where(
         ReportCell.template_id == tid, ReportCell.row_no == 2, ReportCell.col_no == 3))
     old = cell.formula
-    cell.formula = "科目(\"不存在的科目\",\"期末\",{{本期}})"
+    cell.formula = "1/0"
     db.commit()
     bad = evaluate(db, tid, book, _period_of(db, book, 12), False)
     assert bad["formula_error_free"] is False

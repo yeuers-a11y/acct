@@ -114,6 +114,17 @@ await t('量测顺序：宽度变了要等 DOM 更新完再量第二遍', () => 
   assert.match(SRC, /if \(fitMode\.value\) fitToWidth\(\)/)
 })
 
+await t('进入报表页面默认适应宽度，同时保留手动缩放入口', () => {
+  assert.match(SRC, /const fitMode = ref\(true\)/,
+    '默认 100% 会让宽报表一进页面就被横向裁掉')
+  assert.match(SRC, /function zoomBy\(d\) \{[\s\S]{0,80}fitMode\.value = false/)
+})
+
+await t('进入设计模式时重新适应宽度', () => {
+  assert.match(SRC, /function toggleDesignMode\(\)[\s\S]{0,180}if \(entering\) fitMode\.value = true/,
+    '右侧面板压缩画布后，手动缩放过也不能横向裁切')
+})
+
 await t('容器与表格都要观察：少观察一个就留下半截状态', () => {
   assert.match(SRC, /canvasRO\.observe\(scrollHost\.value\)/, '窗口变了要重算')
   assert.match(SRC, /canvasRO\.observe\(zoomLayer\.value\)/, '行高变了要重算')

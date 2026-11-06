@@ -86,9 +86,9 @@ def test_上级科目取数与逐个末级相加一致(db, book, periods, subjec
     assert _run(db, book, periods, '科目("1101","期末余额")') == leaves
 
 
-def test_科目不存在仍然报错(db, book, periods):
-    with pytest.raises(FormulaError, match="科目不存在"):
-        _run(db, book, periods, '科目("999999","期末余额")')
+def test_科目不存在按0参与后续计算(db, book, periods):
+    assert _run(db, book, periods, '科目("999999","期末余额")') == Decimal("0")
+    assert _run(db, book, periods, '科目("999999","期末余额")+5') == Decimal("5")
 
 
 def test_停用的末级仍然计入上级汇总(db, book, periods, subjects, make_voucher):
