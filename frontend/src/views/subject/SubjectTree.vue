@@ -1,7 +1,9 @@
 <template>
   <div class="page">
     <div class="toolbar no-print">
-      <el-input v-model="keyword" placeholder="按编码或名称筛选" clearable style="width: 240px" />
+      <el-input v-model="keyword" placeholder="按编码或名称筛选" title="填完按回车查询"
+                clearable style="width: 240px"
+                @keyup.enter="applySearch" @clear="applySearch" />
       <span class="muted">{{ year }} 年度科目表</span>
       <span class="muted">科目编码规则 {{ rule }}</span>
       <span v-if="isFiltering" class="muted">命中 {{ hitCount }} 个科目</span>
@@ -82,6 +84,7 @@ import { SEARCH_AUTO_DEPTH, rowOpen, searchNamed } from '@/utils/subjectSearch'
 const store = useSessionStore()
 const tree = ref([])
 const keyword = ref('')
+const appliedKeyword = ref('')
 
 /**
  * 科目树的加载守卫：只认最新一趟。
@@ -120,7 +123,11 @@ const removingId = ref(null)
  * 标签栏记的完整地址带着它，回来还是那一组条件。
  */
 const { restore } = useUrlConditions({
-  kw: { type: 'str', get: () => keyword.value, set: (v) => { keyword.value = v } },
+  kw: {
+    type: 'str',
+    get: () => appliedKeyword.value,
+    set: (v) => { keyword.value = v; appliedKeyword.value = v },
+  },
 })
 const visible = ref(false)
 const parentId = ref(null)
@@ -309,12 +316,16 @@ function onExpandChange(row, expanded) {
   rowExpandOverrides.value = next
 }
 
-const isFiltering = computed(() => !!keyword.value.trim())
+function applySearch() {
+  appliedKeyword.value = keyword.value.trim()
+}
+
+const isFiltering = computed(() => !!appliedKeyword.value)
 const filtered = computed(() =>
-  isFiltering.value ? pruneTree(tree.value, keyword.value.trim().toLowerCase()) : tree.value)
+  isFiltering.value ? pruneTree(tree.value, appliedKeyword.value.toLowerCase()) : tree.value)
 
 const flatSubjects = computed(() => flattenSubjects(tree.value))
-const autoDepth = computed(() => autoDepthOf(flatSubjects.value, keyword.value))
+const autoDepth = computed(() => autoDepthOf(flatSubjects.value, appliedKeyword.value))
 const expandKeys = computed(() => expandKeysOf(
   filtered.value,
   autoDepth.value,
@@ -332,7 +343,7 @@ const expandKeys = computed(() => expandKeysOf(
 const hitCount = computed(() => {
   if (!isFiltering.value) return 0
   let total = 0
-  for (const s of flatSubjects.value) if (isHit(s, keyword.value)) total += 1
+  for (const s of flatSubjects.value) if (isHit(s, appliedKeyword.value)) total += 1
   return total
 })
 

@@ -83,7 +83,7 @@ from app.models import ImportBatch, Subject, SysUser
 
 # 字段别名：内部键 -> 可接受的表头（小写、已去空格）
 ALIASES: dict[str, tuple[str, ...]] = {
-    "voucher_date": ("日期", "制单日期", "凭证日期", "业务日期", "voucherdate", "date"),
+    "voucher_date": ("日期", "记账日期", "制单日期", "凭证日期", "业务日期", "voucherdate", "date"),
     "voucher_no": ("凭证号", "凭证字号", "凭证编号", "字号", "凭证号数", "voucherno", "no"),
     "summary": ("摘要", "业务摘要", "分录摘要", "说明", "summary", "memo"),
     "subject": ("科目编码", "科目代码", "科目编号", "科目", "subjectcode", "subject", "code"),
@@ -93,7 +93,7 @@ ALIASES: dict[str, tuple[str, ...]] = {
     "amount": ("金额", "发生额", "amount", "money"),
     # 「金额」单列模式必须有方向列才知道借贷。早期版本没注册这一项，
     # col("direction") 恒为 None，于是单列金额全部落到了贷方。
-    "direction": ("方向", "借贷", "借贷方向", "借或贷", "direction", "drcr"),
+    "direction": ("方向", "借贷", "借贷方向", "借/贷", "借或贷", "direction", "drcr"),
     "attachments": ("附单据数", "附件数", "单据数", "附单据", "attachments", "attach"),
     "remark": ("备注", "说明", "remark", "note"),
     # 用友序时账多出来的三列。注册它们不是为了取值，而是为了**别再报成
@@ -107,6 +107,8 @@ ALIASES: dict[str, tuple[str, ...]] = {
     "parent_subject": ("上级科目", "科目全路径", "上级科目名称"),
     "quantity": ("数量", "qty", "quantity"),
     "foreign_amount": ("外币", "外币金额", "原币金额", "foreignamount", "fc"),
+    # 房源不是分录字段，但它是正常业务列；注册后预览不再提示「无法识别」。
+    "property": ("房源", "房间", "房号"),
 }
 
 # 「方向」列认得的写法。用友序时账写「借 / 贷」，另一些系统写全的「借方 / 贷方」。
@@ -549,7 +551,7 @@ def _parse_rows(rows_iter, book_id: int, db: Session) -> dict:
         # 后果不脏数据但很冤：用户什么也没做错，一张正经凭证凭表尾一行
         # 就没导进去。期初导入早就按标签剔过这类行（opening_importer），
         # 凭证导入却只有结构性判据 —— 现在两处共用 util.is_summary_label。
-        if is_summary_label(col("subject_code", row), row_subject):
+        if is_summary_label(col("subject_code", row), row_subject, row_no):
             footer_rows += 1
             continue
 

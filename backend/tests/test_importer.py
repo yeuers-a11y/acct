@@ -41,6 +41,14 @@ def test_表头别名容错():
     assert unknown == []
 
 
+def test_记账软件导出的日期方向表头可识别():
+    mapping, unknown = map_columns(["凭证号", "记账日期", "房源", "摘要", "借/贷", "科目编码", "金额"])
+    assert mapping["voucher_date"] == 1
+    assert mapping["direction"] == 4
+    assert mapping["subject"] == 5
+    assert unknown == []
+
+
 def test_未识别表头会被报告():
     mapping, unknown = map_columns(["日期", "科目编码", "借方", "贷方", "随便一列"])
     assert unknown == ["随便一列"]
@@ -142,6 +150,27 @@ def test_单列金额靠方向列判断借贷(db, book):
     assert r["vouchers"][0]["ok"] is True
     assert r["vouchers"][0]["entries"][0]["direction"] == "DEBIT"
     assert r["vouchers"][0]["entries"][1]["direction"] == "CREDIT"
+
+
+def test_记账日期借貸单金额文件可导入(db, book):
+    """兼容记账软件导出的「记账日期 / 借、贷 / 金额」排版。
+
+    这份排版每张凭证的日期和凭证号逐行重复，表尾的「合计」写在凭证号列。
+    """
+    data = _xlsx(["凭证号", "记账日期", "房源", "摘要", "借/贷", "科目编码", "金额"], [
+        ["记0001", "2026-10-01", "2号楼-1006", "房屋租金", "借", "1001", 2652],
+        ["记0001", "2026-10-01", "2号楼-1006", "房屋租金", "贷", "5001", 2652],
+        ["合计", None, None, None, "贷方合计", None, 1684206.77],
+    ])
+    r = parse_workbook(data, book.id, db)
+
+    assert len(r["vouchers"]) == 1
+    v = r["vouchers"][0]
+    assert v["voucher_date"] == "2026-10-01"
+    assert [e["direction"] for e in v["entries"]] == ["DEBIT", "CREDIT"]
+    assert v["ok"] is True, v["errors"]
+    assert r["footer_rows"] == 1
+    assert r["unknown_headers"] == []
 
 
 def test_单列金额没有方向列必须报错而不是猜(db, book):

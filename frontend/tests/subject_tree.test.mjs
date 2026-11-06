@@ -527,6 +527,15 @@ t('剪枝保留命中的整棵子树与祖先路径', () => {
 
 console.log('== 模板上的展开绑定 ==')
 
+t('科目搜索只在回车后生效', () => {
+  assert.match(SRC, /@keyup\.enter="applySearch"/, '筛选框没接回车搜索')
+  assert.match(SCRIPT, /const appliedKeyword = ref\(''\)/, '输入值和已搜索值没有分开')
+  assert.match(SCRIPT, /function applySearch\(\) \{\s*appliedKeyword\.value = keyword\.value\.trim\(\)/,
+    '回车没有提交输入框里的关键字')
+  assert.match(SCRIPT, /isFiltering = computed\(\(\) => !!appliedKeyword\.value\)/,
+    '筛选仍被输入框的实时值驱动')
+})
+
 t('表格用 expand-row-keys 驱动展开，不再是 default-expand-all', () => {
   assert.match(SRC, /:expand-row-keys="expandKeys"/)
   assert.ok(!/default-expand-all/.test(SRC), 'default-expand-all 会把整棵树摊开，正是不防的那件事')
