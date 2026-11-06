@@ -12,6 +12,54 @@
 
 ---
 
+## 2026-11-06 · `fc6e7e294bb2` → 生产机 43.138.178.174（报表详情切账套后回到报表列表）
+
+**版本**：`fc6e7e294bb2382d9c9cfe4e2ac85cc62713fbe4`（分支 `master`）
+**产物**：本地构建，`dist-artifacts/release-fc6e7e294bb2/`；manifest 的 `sha=fc6e7e294bb2`，三个归档本地与生产机 SHA256 均通过
+**发布结果**：✅ 成功，退出码 0；日志 `/root/deploy-fc6e7e294bb2.log`
+**发布目录**：`/www/wwwroot/acct.xins.live/.releases/20261106-085047`
+**schema**：`0050_book_archive (head)`；未执行数据库迁移
+
+### 改了什么
+
+用户报：在具体报表页（如 `#/reports/8`、生产上复现时是 `#/reports/14`）切换其他账套，会提示「报表模板不存在」。
+
+病根是报表模板 id 属于账套上下文，但报表详情页在顶栏切账套后仍保留原 URL 里的模板 id；页面按新账套重新取数时，旧模板在新账套里不存在，于是后端回 404。
+
+修法（`fc6e7e2`）：
+
+- 顶栏 `onBookChange()` 在切换前判断当前路由是否为 `report-view`；是则立即 `router.replace({ name: 'reports' })`。
+- 其他页面切账套仍留在原页，只按新账套上下文重载。
+- 新增 `frontend/tests/report_book_switch.test.mjs`，钉住「报表详情回列表、其他页面不回列表」两条行为。
+
+### 闸门
+
+| 闸门 | 结果 |
+|---|---|
+| 后端全量 pytest（`PLUGIN_ENABLED=false`） | ✅ 4412 passed，10 skipped，0 failed（本次后端代码未改） |
+| 前端 `node --test` / `npm run check` / `npm run build` | ✅ 315 passed / 0 failed；语法检查与生产构建通过 |
+| 文档三闸（regroup / toc / refs） | ✅ 重建后 `ARCHITECTURE.md` 无差异；目录 449 个标题、44 条入口、0 断链；段号契约成立；反向测试 7 / 7 |
+| 发布脚本沙箱演练 | ✅ 242 / 242 |
+| 产物洁净性与 SHA256 | ✅ 后端 401 / 前端 330 / 发布脚本 34 个成员；本地与生产机校验均通过 |
+| 目标机只读体检 `deploy.sh --check-only` | ✅ 通过（目标机授权标记、依赖就绪、磁盘 43G） |
+| 云端 CI | ⚠️ 发布时 run `42139675185` 仍在执行；按现行流程 CI 只作独立复核，不作为本次生产发布闸门 |
+
+### 生产验证
+
+- `cwq-api` active、`NRestarts=0`；三个插件均为 `READY`；内部与公网 `/api/health` 均返回 200，首页返回 200。
+- 线上 `runtime-config.js` 版本为 `fc6e7e294bb2`；生产 `frontend/dist` 指向 `releases/dist-fc6e7e294bb2-20261106-085047`。
+- 线上 `MainLayout-BYd3mg8w.js` 与本地构建产物 SHA256 逐字一致（`9bdd1e0f…f444`），其中包含本次的 `report-view → reports` 分支。
+- **浏览器实测**：先刷新加载新版本；从账套「优雅」的 `#/reports/14` 切到「优尚」，地址变为 `#/reports`，报表列表正常显示 2 张模板，没有再出现 404。
+- 账务与运行时文件基线与发布前逐项相同：16 本账、11262 个科目、648 个期间、9752 张凭证、41618 条分录、615 条发票记录、442 条流水明细；借贷各 `425459560.41`，不平衡 0；运行时 statements / invoices / plugins 文件数分别为 50 / 13 / 519。
+- 迁移前备份 `/www/wwwroot/acct.xins.live/.releases/20261106-085047/database-before-migration.sql`（25 MB，96497 行，非空）；最近定时备份 `db-2026-11-06.sql`（25,293,477 字节，非空）。
+
+### 已知问题
+
+- 本次临时发布目录 `/root/cwq-release-fc6e7e294bb2` 已移到 `/root/.trash/`（可恢复），发布目录、数据库备份与日志保留。
+- 已打开的单页应用不会自动换掉内存里的旧 bundle；需要刷新一次页面才能加载本次修复。生产验收就是刷新后执行的。
+
+---
+
 ## 2026-11-05 · `d887722dc8a3` → 生产机 43.138.178.174（期末结账一报错弹两个窗 —— 修成只报一次；复制提示回居中）
 
 **版本**：`d887722dc8a314a0ced212a17da33317d3348231`（分支 `master`）
