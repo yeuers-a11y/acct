@@ -417,7 +417,10 @@ const monthsOfYear = computed(() =>
  * ARCHITECTURE.md 1.7 节。
  */
 async function onBookChange(id) {
-  // 报表详情里的模板 id 属于旧账套，继续留在原页只会请求不存在的模板。
+  // 报表模板 id 属于旧账套：当前详情要退出，已开的报表标签也要收回列表。
+  if (tabs.opened.some((t) => t.key === 'reports')) {
+    tabs.open({ name: 'reports', path: '/reports' })
+  }
   if (route.name === 'report-view') router.replace({ name: 'reports' })
   await store.setBook(id)
 }

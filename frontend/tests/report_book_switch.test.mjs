@@ -41,26 +41,35 @@ function grabFn(name, src) {
   return src.slice(m.index, bodyEnd + 1)
 }
 
-const makeOnBookChange = new Function('route', 'router', 'store', `
+const makeOnBookChange = new Function('route', 'router', 'store', 'tabs', `
   ${grabFn('onBookChange', MAIN_LAYOUT)}
   return onBookChange
 `)
 
-async function switchBook(routeName, id) {
+async function switchBook(routeName, id, opened = []) {
   const calls = []
   const route = { name: routeName }
   const router = { replace: async (target) => calls.push(['replace', target]) }
   const store = { setBook: async (bookId) => calls.push(['setBook', bookId]) }
-  await makeOnBookChange(route, router, store)(id)
+  const tabs = {
+    opened,
+    open: (target) => calls.push(['tab-open', target]),
+  }
+  await makeOnBookChange(route, router, store, tabs)(id)
   return calls
 }
 
-assert.deepEqual(await switchBook('report-view', 9), [
+assert.deepEqual(await switchBook('report-view', 9, [{ key: 'reports', path: '/reports/14' }]), [
+  ['tab-open', { name: 'reports', path: '/reports' }],
   ['replace', { name: 'reports' }],
+  ['setBook', 9],
+])
+assert.deepEqual(await switchBook('general-ledger', 9, [{ key: 'reports', path: '/reports/14' }]), [
+  ['tab-open', { name: 'reports', path: '/reports' }],
   ['setBook', 9],
 ])
 assert.deepEqual(await switchBook('general-ledger', 9), [
   ['setBook', 9],
 ])
 
-console.log('  OK   报表详情切账套回列表；其他页面留在原页')
+console.log('  OK   切账套时报表详情和报表标签都收回列表；没有报表标签时不额外创建')
