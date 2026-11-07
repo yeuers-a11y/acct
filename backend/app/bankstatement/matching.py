@@ -28,6 +28,7 @@ from typing import Any, Iterable, Optional
 from sqlalchemy import or_, select, update
 from sqlalchemy.orm import Session
 
+from app.bankstatement import allocate
 from app.bankstatement.caliber import CASH_SUBJECT_PREFIXES, account_subject_code
 from app.models import BankStatement, BankStatementRow, Entry, Period, Subject, Voucher
 from app.models.bankstatement import (
@@ -46,7 +47,10 @@ DIRECTION_FOR_INVOICE = {
 
 #: 流水 ↔ 账上分录的**主匹配窗口**：凭证日期离流水日期不超过这么多天，
 #: 就当是同一笔（改科目时直接给，不必多问一句）。
-MATCH_WINDOW_DAYS = 7
+#:
+#: **只有一份常量**（F32）：值在 :mod:`app.bankstatement.allocate`，
+#: 这里只是同一把尺子的别名。
+MATCH_WINDOW_DAYS = allocate.PRIMARY_WINDOW_DAYS
 
 #: **跨期提示窗口**：日期差超过主窗口、但不超过这个天数的分录，**照样列出来**
 #: 作为候选，只是标出日期差、让用户人工确认是不是同一笔。
@@ -62,7 +66,7 @@ MATCH_WINDOW_DAYS = 7
 #: 窗口越大噪音越多，而「同额」在现实里一点都不稀有。
 #:
 #: **这是口径，不是事实** —— 改这个值会改变界面上出现多少候选。
-EXTENDED_WINDOW_DAYS = 30
+EXTENDED_WINDOW_DAYS = allocate.REVIEW_WINDOW_DAYS
 
 
 def direction_for_invoice(invoice_type: str) -> Optional[str]:
@@ -241,18 +245,27 @@ def reclassify_candidates(db: Session, book_id: int, statement: BankStatement,
     entries = _cash_entries(db, book_id, lo, hi)
 
     # 按「金额 + 现金侧方向」分桶：一次查询出全部候选，逐行在桶里取。
+    # **金额键用 allocate.amount_key**（与「已入账」那条路同一把尺子）：
+    # 各写一份字符串化，"3984.0" 与 "3984.00" 就对不上（F68）。
     buckets: dict[tuple[str, str], list[Any]] = {}
     for entry in entries:
         buckets.setdefault(
-            (str(Decimal(str(entry.amount))), entry.direction), []).append(entry)
+            (allocate.amount_key(entry.amount), entry.direction), []).append(entry)
+
+    # **按科目编码判「同一个账户」，不按 id**（F29）：科目表每年一份，
+    # 同一账户的另一个年度行是不同 id。按 id 判，它会被当成「记在别的
+    # 科目上的候选」推给用户，而用户挪的其实是同一账户。
+    account = db.get(Subject, statement.account_subject_id)
+    account_code = (account.code if account is not None
+                    else statement.account_subject_code)
 
     result: dict[int, list[dict[str, Any]]] = {}
     for row in dated:
         # **银行账的方向与会计凭证相反**：流水 IN（收钱）= 现金增加 = 借方。
         entry_direction = "DEBIT" if row.direction == DIRECTION_IN else "CREDIT"
         items: list[dict[str, Any]] = []
-        for entry in buckets.get((str(Decimal(str(row.amount))), entry_direction), []):
-            if entry.subject_id == statement.account_subject_id:
+        for entry in buckets.get((allocate.amount_key(row.amount), entry_direction), []):
+            if entry.code == account_code:
                 continue
             days_diff = abs((entry.voucher_date - row.tx_date).days)
             if days_diff > extended_window_days:

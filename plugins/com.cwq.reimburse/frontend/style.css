@@ -1,0 +1,631 @@
+/* 民宿报销插件的界面。
+   取宿主的设计变量（--cwq-*），不在插件里另起一套配色 ——
+   插件页面就长在宿主页面里，颜色对不上会一眼看出是「外来的一块」。 */
+/* 插件自己声明 box-sizing：宿主的全局重置不一定在（插件页面也可能被
+   单独预览），输入框按 content-box 算就会比容器宽一截，把旁边的字压住。 */
+.rb-root,
+.rb-root *,
+.rb-root *::before,
+.rb-root *::after {
+  box-sizing: border-box;
+}
+
+.rb-root {
+  --rb-border: var(--cwq-border, #e4e7ed);
+  --rb-hairline: #eef1f5;
+  --rb-text: var(--cwq-text, #303133);
+  --rb-muted: var(--cwq-muted, #909399);
+  --rb-primary: var(--cwq-primary, #2563eb);
+  --rb-ok: var(--cwq-ok, #16a34a);
+  --rb-warn: var(--cwq-warn, #d97706);
+  --rb-danger: var(--cwq-danger, #dc2626);
+
+  padding: 18px 20px 28px;
+  color: var(--rb-text);
+  font-size: 13px;
+}
+
+/* ── 页头 ─────────────────────────────────────────────────────────── */
+.rb-head {
+  margin-bottom: 14px;
+}
+
+.rb-title {
+  margin: 0;
+  font-size: 19px;
+  font-weight: 600;
+  color: #1f2733;
+  letter-spacing: .2px;
+}
+
+.rb-sub {
+  margin: 5px 0 0;
+  max-width: 880px;
+  color: #6b7280;
+  font-size: 13px;
+  line-height: 1.7;
+}
+
+/* ── 分段标签 ─────────────────────────────────────────────────────── */
+.rb-tabs {
+  display: inline-flex;
+  gap: 2px;
+  margin: 0 0 14px;
+  padding: 3px;
+  border-radius: 9px;
+  background: #eef1f6;
+}
+
+.rb-tab {
+  padding: 7px 16px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: #5b6472;
+  cursor: pointer;
+  font-size: 13.5px;
+  line-height: 1.4;
+  transition: background .15s, color .15s, box-shadow .15s;
+}
+
+.rb-tab:hover:not(:disabled) {
+  color: #1f2733;
+}
+
+.rb-tab.on {
+  background: #fff;
+  color: var(--rb-primary);
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(20, 28, 40, .10);
+}
+
+.rb-tab:disabled {
+  opacity: .6;
+  cursor: not-allowed;
+}
+
+/* ── 提示条 ───────────────────────────────────────────────────────── */
+.rb-msg {
+  margin: 0 0 14px;
+  padding: 9px 12px;
+  border: 1px solid transparent;
+  border-left-width: 3px;
+  border-radius: 8px;
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.rb-msg-info { background: #eff6ff; border-color: #bfdbfe; color: #1d4ed8; }
+.rb-msg-ok { background: #f0fdf4; border-color: #bbf7d0; color: #15803d; }
+.rb-msg-warn { background: #fffbeb; border-color: #fde68a; color: #b45309; }
+.rb-msg-error { background: #fef2f2; border-color: #fecaca; color: #b91c1c; }
+
+/* ── 卡片 ─────────────────────────────────────────────────────────── */
+.rb-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.rb-card {
+  background: #fff;
+  border: 1px solid var(--rb-border);
+  border-radius: 10px;
+  box-shadow: 0 1px 2px rgba(20, 28, 40, .04);
+  overflow: hidden;
+}
+
+.rb-card-head {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 11px 16px;
+  border-bottom: 1px solid var(--rb-hairline);
+  background: #fcfdfe;
+}
+
+.rb-card-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: #1f2733;
+}
+
+.rb-card-hint {
+  font-size: 12px;
+  color: var(--rb-muted);
+}
+
+.rb-card-body {
+  padding: 14px 16px;
+}
+
+/* ── 工具条 ───────────────────────────────────────────────────────── */
+.rb-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  background: #fff;
+  border: 1px solid var(--rb-border);
+  border-radius: 8px;
+}
+
+.rb-toolbar-inset {
+  padding: 0 0 10px;
+  border: 0;
+  background: transparent;
+}
+
+.rb-spacer {
+  flex: 1;
+}
+
+.rb-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.rb-row-add {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px dashed var(--rb-border);
+}
+
+.rb-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 12px;
+}
+
+/* ── 按钮 ─────────────────────────────────────────────────────────── */
+.rb-btn {
+  padding: 7px 14px;
+  border: 1px solid #dcdfe6;
+  border-radius: 7px;
+  background: #fff;
+  color: var(--rb-text);
+  cursor: pointer;
+  font-size: 13px;
+  line-height: 1.4;
+  transition: background .15s, border-color .15s, color .15s;
+}
+
+.rb-btn:hover:not(:disabled) {
+  border-color: #c3c8d0;
+  background: #f7f8fa;
+}
+
+.rb-btn.rb-primary {
+  background: var(--rb-primary);
+  border-color: var(--rb-primary);
+  color: #fff;
+}
+
+.rb-btn.rb-primary:hover:not(:disabled) {
+  background: #1d4ed8;
+  border-color: #1d4ed8;
+}
+
+.rb-btn.rb-on {
+  border-color: var(--rb-primary);
+  color: var(--rb-primary);
+  background: #f0f6ff;
+}
+
+.rb-btn:disabled {
+  opacity: .5;
+  cursor: not-allowed;
+}
+
+.rb-link {
+  padding: 3px 6px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--rb-primary);
+  cursor: pointer;
+  font-size: 12.5px;
+}
+
+.rb-link:hover:not(:disabled) {
+  background: #eff6ff;
+}
+
+.rb-link.rb-danger {
+  color: #8a9099;
+}
+
+.rb-link.rb-danger:hover:not(:disabled) {
+  background: #fef2f2;
+  color: var(--rb-danger);
+}
+
+.rb-link:disabled {
+  opacity: .45;
+  cursor: not-allowed;
+}
+
+/* ── 表单控件 ─────────────────────────────────────────────────────── */
+.rb-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 14px 8px 0;
+  font-size: 13px;
+  color: #4b5563;
+}
+
+.rb-root input[type="text"],
+.rb-root input[type="date"],
+.rb-root input[type="number"],
+.rb-root select {
+  height: 32px;
+  padding: 0 10px;
+  border: 1px solid #dcdfe6;
+  border-radius: 7px;
+  background: #fff;
+  color: var(--rb-text);
+  font-size: 13px;
+  font-family: inherit;
+  transition: border-color .15s, box-shadow .15s;
+}
+
+.rb-root input:focus,
+.rb-root select:focus {
+  outline: none;
+  border-color: var(--rb-primary);
+  box-shadow: 0 0 0 3px rgba(37, 99, 235, .12);
+}
+
+.rb-root input:disabled,
+.rb-root select:disabled {
+  background: #f5f6f8;
+  color: #a1a7b0;
+  cursor: not-allowed;
+}
+
+.rb-root input[type="checkbox"] {
+  width: 15px;
+  height: 15px;
+  accent-color: var(--rb-primary);
+  cursor: pointer;
+}
+
+/* 原生 select 画不出宿主那种下拉框，套一层用 ::after 画箭头：
+   不用内联 SVG，也就不跟 CSP 打架。 */
+.rb-select {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.rb-select select {
+  appearance: none;
+  -webkit-appearance: none;
+  padding-right: 28px;
+  min-width: 180px;
+  cursor: pointer;
+}
+
+.rb-select-arrow {
+  position: absolute;
+  right: 11px;
+  width: 7px;
+  height: 7px;
+  border-right: 1.5px solid #909399;
+  border-bottom: 1.5px solid #909399;
+  transform: rotate(45deg) translateY(-2px);
+  pointer-events: none;
+}
+
+/* 文件选择：整块做成一个可点的框，真实的 file input 铺在上面，
+   这样键盘也能聚焦、也能读文件名。 */
+.rb-file {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 32px;
+  padding: 0 12px;
+  border: 1px dashed #c9cdd4;
+  border-radius: 7px;
+  background: #fafbfc;
+  cursor: pointer;
+  transition: border-color .15s, background .15s;
+}
+
+.rb-file:hover {
+  border-color: var(--rb-primary);
+  background: #f4f8ff;
+}
+
+.rb-file input[type="file"] {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.rb-file-name {
+  max-width: 320px;
+  overflow: hidden;
+  color: #4b5563;
+  font-size: 13px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ── 表格 ─────────────────────────────────────────────────────────── */
+.rb-table-wrap {
+  overflow-x: auto;
+  border: 1px solid var(--rb-border);
+  border-radius: 8px;
+}
+
+.rb-table {
+  width: 100%;
+  border-collapse: collapse;
+  background: #fff;
+  font-size: 13px;
+}
+
+.rb-table th {
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--rb-border);
+  background: #f7f8fa;
+  color: #4b5563;
+  font-weight: 600;
+  text-align: left;
+  white-space: nowrap;
+}
+
+.rb-table td {
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--rb-hairline);
+  vertical-align: middle;
+}
+
+.rb-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.rb-table tbody tr:hover td {
+  background: #fafbfc;
+}
+
+.rb-table tbody tr.rb-pending td {
+  background: #fffbeb;
+}
+
+.rb-table tbody tr.rb-pending:hover td {
+  background: #fef6e0;
+}
+
+.rb-td-num {
+  text-align: right;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.rb-th-num {
+  text-align: right;
+}
+
+.rb-td-check {
+  width: 44px;
+  text-align: center;
+}
+
+.rb-td-hint {
+  color: #b45309;
+  font-size: 12px;
+}
+
+.rb-keyword {
+  font-weight: 500;
+}
+
+.rb-note {
+  margin-left: 8px;
+  color: #9aa1ac;
+  font-size: 12px;
+}
+
+/* ── 标记 ─────────────────────────────────────────────────────────── */
+.rb-tag {
+  display: inline-block;
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: #f0f2f5;
+  color: #5b6472;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.rb-tag.rb-ok { background: #f0fdf4; color: #15803d; }
+.rb-tag.rb-warn { background: #fffbeb; color: #b45309; }
+.rb-tag.rb-info { background: #eff6ff; color: #1d4ed8; }
+.rb-tag.rb-muted { background: #f0f2f5; color: #6b7280; }
+.rb-tag.rb-matched { background: #f0fdf4; color: #15803d; }
+.rb-tag.rb-unmatched { background: #fffbeb; color: #b45309; }
+
+/* ── 科目组合框 ───────────────────────────────────────────────────── */
+.rb-picker {
+  position: relative;
+  display: inline-block;
+  min-width: 230px;
+}
+
+.rb-picker .rb-subject {
+  width: 100%;
+  min-width: 230px;
+}
+
+.rb-picker.rb-invalid .rb-subject {
+  border-color: var(--rb-danger);
+  background: #fff5f5;
+}
+
+/* 还没配编码的规则：虚线框，跟「配错了」的红框区分开 */
+.rb-picker.rb-empty .rb-subject {
+  border-style: dashed;
+  border-color: #d6d9de;
+  background: #fcfcfd;
+}
+
+.rb-subject-menu {
+  position: absolute;
+  z-index: 30;
+  top: 100%;
+  left: 0;
+  min-width: 100%;
+  max-width: 360px;
+  max-height: 280px;
+  overflow-y: auto;
+  margin-top: 4px;
+  padding: 4px;
+  border: 1px solid var(--rb-border);
+  border-radius: 8px;
+  background: #fff;
+  box-shadow: 0 8px 24px rgba(20, 28, 40, .12);
+}
+
+.rb-subject-opt {
+  display: block;
+  width: 100%;
+  padding: 7px 10px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--rb-text);
+  cursor: pointer;
+  text-align: left;
+  font-size: 13px;
+}
+
+.rb-subject-opt:hover {
+  background: #eff6ff;
+  color: #1d4ed8;
+}
+
+/* ── 凭证块 ───────────────────────────────────────────────────────── */
+.rb-voucher {
+  margin-bottom: 12px;
+  border: 1px solid var(--rb-border);
+  border-radius: 8px;
+  overflow: hidden;
+}
+
+.rb-voucher:last-child {
+  margin-bottom: 0;
+}
+
+.rb-voucher-head {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--rb-border);
+  background: #f7f8fa;
+}
+
+.rb-voucher-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: #1f2733;
+}
+
+.rb-voucher-meta {
+  color: var(--rb-muted);
+  font-size: 12px;
+}
+
+.rb-entries td input[type="text"] {
+  height: 30px;
+}
+
+.rb-amount {
+  width: 130px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.rb-dir {
+  display: inline-block;
+  min-width: 22px;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: #f0f2f5;
+  color: #4b5563;
+  font-size: 12px;
+  text-align: center;
+}
+
+.rb-dir.rb-debit { background: #eff6ff; color: #1d4ed8; }
+.rb-dir.rb-credit { background: #fff7ed; color: #c2410c; }
+
+/* ── 杂项 ─────────────────────────────────────────────────────────── */
+.rb-hint {
+  margin: 0 0 10px;
+  color: var(--rb-muted);
+  font-size: 12px;
+  line-height: 1.75;
+}
+
+.rb-list {
+  margin: 4px 0 0;
+  padding-left: 18px;
+}
+
+.rb-sum {
+  margin: 8px 0 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.rb-grid {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+}
+
+.rb-warn {
+  margin-top: 10px;
+  padding-left: 18px;
+  color: #b45309;
+  font-size: 12px;
+  line-height: 1.8;
+}
+
+.rb-ok {
+  margin: 10px 0 0;
+  color: #15803d;
+  font-weight: 600;
+}
+
+.rb-empty {
+  margin: 0;
+  color: var(--rb-muted);
+}
+
+.rb-batches {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.rb-batches li {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}

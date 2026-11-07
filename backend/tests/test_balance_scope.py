@@ -223,11 +223,11 @@ def test_三个通道同一档位的金额也一致(client, auth, db, book, make
     def cell(col):
         return Decimal(str(ws.cell(row=total_row, column=col).value))
 
-    assert cell(5) == check["total_debit"], "纸面合计本期借方与屏幕试算不一致"
-    assert cell(6) == check["total_credit"], "纸面合计本期贷方与屏幕试算不一致"
-    assert cell(10) == check["total_closing_debit"], "纸面合计期末与屏幕试算不一致"
+    assert cell(5) == Decimal(str(check["total_debit"])), "纸面合计本期借方与屏幕试算不一致"
+    assert cell(6) == Decimal(str(check["total_credit"])), "纸面合计本期贷方与屏幕试算不一致"
+    assert cell(10) == Decimal(str(check["total_closing_debit"])), "纸面合计期末与屏幕试算不一致"
     # 本年累计两列以前不在 check 里，纸面自己算 —— 那一档正是随档位变的两列
-    assert cell(7) == check["total_ytd_debit"], "纸面合计本年借方与屏幕试算不一致"
-    assert cell(8) == check["total_ytd_credit"], "纸面合计本年贷方与屏幕试算不一致"
+    assert cell(7) == Decimal(str(check["total_ytd_debit"])), "纸面合计本年借方与屏幕试算不一致"
+    assert cell(8) == Decimal(str(check["total_ytd_credit"])), "纸面合计本年贷方与屏幕试算不一致"
     # 期初这一维以前 check 没给，纸面自己加 —— 「仅一级」档位下加出来是 0
-    assert cell(4) == check["total_opening_debit"], "纸面合计期初与屏幕试算不一致"
+    assert cell(4) == Decimal(str(check["total_opening_debit"])), "纸面合计期初与屏幕试算不一致"

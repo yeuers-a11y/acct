@@ -35,7 +35,8 @@ from app.core.money import money_str_or_text
 from app.ledger.engine import ZERO, LedgerEngine
 from app.models import Book, Entry, Period, ReportCell, ReportCol, ReportRow, Subject, Voucher
 from app.models.book import book_first_ord, year_start_ord
-from app.reports.formula import D, Evaluator, FormulaError, formula_guard
+from app.reports.formula import (D, Evaluator, FormulaError, formula_guard,
+                                 subject_calls, subject_codes)
 
 #: 期间字面量里的**纯 ASCII 数字**。
 #:
@@ -85,8 +86,51 @@ MISSING_SUBJECTS_NOTICE = {
     "text": "",
 }
 
-#: 公式里 ``科目("编码", …)`` 的编码。
-_SUBJECT_CODE_RE = re.compile(r'科目\(\s*"([^"]+)"')
+#: 每种列口径**允许**在公式里用的取数口径字面量。
+#:
+#: 列上的 ``kind`` 是给用户看的「这一列算的是什么」；真正决定数字的是单元格
+#: 公式里的 ``科目("…","口径")``。两者可以不一致 —— 以前没有任何一处校验，
+#: 改了 kind 不改公式，数字一动不动、列头的「已排除结转」却换了口径。
+#: 这里就是保存期的一致性判据（见 ``caliber_conflicts``）。
+#: ``FORMULA`` / ``STATIC`` / ``LINE_NO`` 不在表里 = 不做限制。
+KIND_MEASURES = {
+    # 「期末」「期初」是不按方向取正的账簿口径，「期末余额」「期初余额」按科目
+    # 自然方向取正 —— 两种都落在同一个列口径上（种子模板用的是后者）。
+    "BALANCE_CLOSING": frozenset({"期末", "期末余额"}),
+    "BALANCE_OPENING": frozenset({"期初", "期初余额"}),
+    "PERIOD_AMOUNT": frozenset({"本期金额", "本期余额"}),
+    "YTD_AMOUNT": frozenset({"本年累计", "本年余额"}),
+    "PERIOD_DEBIT": frozenset({"本期借方"}),
+    "PERIOD_CREDIT": frozenset({"本期贷方"}),
+}
+
+#: 列口径词表里出现过的全部取数字面量。
+#:
+#: 求值器支持 12 种口径（含「借方累计 / 贷方累计」），而列下拉没有对应的
+#: 列口径 —— 这些字面量不属于任何一列，保存时不能判它们「与列口径冲突」，
+#: 否则设计器自己给出的选项永远存不进去（收口核验 D2）。
+KNOWN_MEASURES = frozenset().union(*KIND_MEASURES.values())
+
+
+def caliber_conflicts(src: str, kind: str) -> list[str]:
+    """公式里与本列口径不一致的取数口径字面量（去重，保持出现顺序）。
+
+    只看**字面量**：``科目(A1,"期末余额")`` 这种动态参数保存期判断不了，
+    交给求值期；没有 ``科目`` 调用的算式（合计、单元格引用）一律通过。
+
+    不在 ``KIND_MEASURES`` 任何一列里的口径（例如「借方累计」「贷方累计」）
+    也一律放行：列口径词表表达不了它，就不该拿它去判冲突。求值器将来再加
+    口径时，这里不需要同步补表。
+    """
+    allowed = KIND_MEASURES.get(kind)
+    if allowed is None:
+        return []
+    bad: list[str] = []
+    for _code, measure in subject_calls(src or ""):
+        if (measure is not None and measure in KNOWN_MEASURES
+                and measure not in allowed and measure not in bad):
+            bad.append(measure)
+    return bad
 
 
 class ReportContext:
@@ -189,7 +233,7 @@ class ReportContext:
         """
         missing: list[str] = []
         for src in self.formulas.values():
-            for code in _SUBJECT_CODE_RE.findall(src or ""):
+            for code in subject_codes(src or ""):
                 if code and code not in self.subjects and code not in missing:
                     missing.append(code)
         return sorted(missing)

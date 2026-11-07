@@ -1268,6 +1268,7 @@ def register(registrar, ctx):
             for alloc in _allocs(ctx, int(stmt["id"]), books):
                 ctx.data.delete(ALLOC_TABLE, alloc["id"], book_id=int(alloc["book_id"]))
             ctx.data.delete(STMT_TABLE, stmt["id"], book_id=int(stmt["book_id"]))
+            _delete_original(ctx, stmt.get("file_path"), stmt["book_id"])
         ctx.data.delete(CARD_TABLE, card["id"])
         ctx.audit_write("card_deleted")
         return {"deleted": True}
@@ -1436,33 +1437,40 @@ def register(registrar, ctx):
         if not data:
             _fail("这个文件是空的")
         result = ctx.statement.parse(data, book_id=owner["id"], column_mapping=mapping)
-        period_start = _iso_date(result.get("period_start"))
-        period_end = _iso_date(result.get("period_end"))
-        _existing_stmt(ctx, card_id, books, period_start, period_end)
-        meta = result.get("meta") or {}
-        stmt = ctx.data.insert(STMT_TABLE, {
-            "card_id": int(card_id),
-            "period_start": period_start,
-            "period_end": period_end,
-            "filename": _text(payload.get("filename"))[:256],
-            "container": _text(result.get("container"))[:8],
-            "sha256": _text((result.get("file") or {}).get("sha256"))[:64],
-            "file_path": _text((result.get("file") or {}).get("relative_path"))[:512],
-            "fingerprint": _text(result.get("fingerprint"))[:32],
-            "column_mapping": _jsonable(result.get("column_mapping")) or {},
-            "meta": _jsonable(meta),
-            "diagnosis": _jsonable(result.get("diagnosis")) or [],
-            "opening_balance": _decimal(meta.get("opening_balance")),
-            "closing_balance": _decimal(meta.get("closing_balance")),
-            "income_total": _decimal(result.get("income_total")),
-            "expense_total": _decimal(result.get("expense_total")),
-            "row_count": len(result.get("rows") or []),
-            "via_ocr": bool(result.get("via_ocr")),
-            "via_merge": bool(result.get("via_merge")),
-            "status": "PARSED",
-            "parse_message": "",
-        }, book_id=owner["id"])
-        stored = _store_rows(ctx, stmt["id"], owner["id"], result.get("rows") or [])
+        # F43：parse 已经落了一份原件。后面任何一步失败（重复期间、写行失败）
+        # 都要把它收回，否则 shared/ 只增不减。
+        new_path = _text((result.get("file") or {}).get("relative_path"))
+        try:
+            period_start = _iso_date(result.get("period_start"))
+            period_end = _iso_date(result.get("period_end"))
+            _existing_stmt(ctx, card_id, books, period_start, period_end)
+            meta = result.get("meta") or {}
+            stmt = ctx.data.insert(STMT_TABLE, {
+                "card_id": int(card_id),
+                "period_start": period_start,
+                "period_end": period_end,
+                "filename": _text(payload.get("filename"))[:256],
+                "container": _text(result.get("container"))[:8],
+                "sha256": _text((result.get("file") or {}).get("sha256"))[:64],
+                "file_path": _text((result.get("file") or {}).get("relative_path"))[:512],
+                "fingerprint": _text(result.get("fingerprint"))[:32],
+                "column_mapping": _jsonable(result.get("column_mapping")) or {},
+                "meta": _jsonable(meta),
+                "diagnosis": _jsonable(result.get("diagnosis")) or [],
+                "opening_balance": _decimal(meta.get("opening_balance")),
+                "closing_balance": _decimal(meta.get("closing_balance")),
+                "income_total": _decimal(result.get("income_total")),
+                "expense_total": _decimal(result.get("expense_total")),
+                "row_count": len(result.get("rows") or []),
+                "via_ocr": bool(result.get("via_ocr")),
+                "via_merge": bool(result.get("via_merge")),
+                "status": "PARSED",
+                "parse_message": "",
+            }, book_id=owner["id"])
+            stored = _store_rows(ctx, stmt["id"], owner["id"], result.get("rows") or [])
+        except Exception:
+            _delete_original(ctx, new_path, owner["id"])
+            raise
         ctx.audit_write("statement_uploaded")
         return {
             "statement_id": stmt["id"], "book_id": owner["id"], "rows": stored,
@@ -1522,112 +1530,121 @@ def register(registrar, ctx):
             _fail("这个文件是空的")
         result = ctx.statement.parse(data, book_id=book_id,
                                      column_mapping=mapping)
-        new_rows = result.get("rows") or []
-        old_rows = _stmt_rows(ctx, stmt_id, books)
-        allocs = _allocs(ctx, stmt_id, books)
-        old_by_seq = {int(row.get("seq") or 0): row for row in old_rows}
-        new_by_seq = {int(row.get("seq") or 0): row for row in new_rows}
-        alloc_by_row = {int(alloc["row_id"]): alloc for alloc in allocs}
+        # F43：parse 落了新原件；下面任何一步失败都收回它。
+        new_path = _text((result.get("file") or {}).get("relative_path"))
+        try:
+            new_rows = result.get("rows") or []
+            old_rows = _stmt_rows(ctx, stmt_id, books)
+            allocs = _allocs(ctx, stmt_id, books)
+            old_by_seq = {int(row.get("seq") or 0): row for row in old_rows}
+            new_by_seq = {int(row.get("seq") or 0): row for row in new_rows}
+            alloc_by_row = {int(alloc["row_id"]): alloc for alloc in allocs}
 
-        # ── 1. 历史遗留：1.0.0 装过、那几行在账上已经有凭证 ──
-        #    插件自己不再制证，但那些凭证**真的在宿主那边存在** —— 把它们
-        #    对应的行改掉，账上的凭证就挂到了别的行上。所以先确认「还是那一行」，
-        #    对不上就整次拒绝。
-        posted = [alloc for alloc in allocs
-                  if _text(alloc.get("status")) == LEGACY_VOUCHERED]
-        for alloc in posted:
-            old_row = next((row for row in old_rows
-                            if int(row["id"]) == int(alloc["row_id"])), None)
-            seq = int(old_row.get("seq") or 0) if old_row is not None else 0
-            new_row = new_by_seq.get(seq)
-            if old_row is None or new_row is None \
-                    or _row_identity(new_row) != _row_identity(old_row):
-                _fail("第 %d 行在账上已经有凭证（凭证号 %s），重新解析之后对不回去了 —— "
-                      "新解析出来的行里没有同一天、同金额、同方向的那一行。"
-                      "不能硬挂：挂错了等于把这笔钱的金额记到别的行上。"
-                      "请把这份对账单删掉重新上传，或者先把对应的凭证删掉。"
-                      % (seq, _text(alloc.get("voucher_no")) or "?"))
+            # ── 1. 历史遗留：1.0.0 装过、那几行在账上已经有凭证 ──
+            #    插件自己不再制证，但那些凭证**真的在宿主那边存在** —— 把它们
+            #    对应的行改掉，账上的凭证就挂到了别的行上。所以先确认「还是那一行」，
+            #    对不上就整次拒绝。
+            posted = [alloc for alloc in allocs
+                      if _text(alloc.get("status")) == LEGACY_VOUCHERED]
+            for alloc in posted:
+                old_row = next((row for row in old_rows
+                                if int(row["id"]) == int(alloc["row_id"])), None)
+                seq = int(old_row.get("seq") or 0) if old_row is not None else 0
+                new_row = new_by_seq.get(seq)
+                if old_row is None or new_row is None \
+                        or _row_identity(new_row) != _row_identity(old_row):
+                    _fail("第 %d 行在账上已经有凭证（凭证号 %s），重新解析之后对不回去了 —— "
+                          "新解析出来的行里没有同一天、同金额、同方向的那一行。"
+                          "不能硬挂：挂错了等于把这笔钱的金额记到别的行上。"
+                          "请把这份对账单删掉重新上传，或者先把对应的凭证删掉。"
+                          % (seq, _text(alloc.get("voucher_no")) or "?"))
 
-        # ── 2. 行数变了就别按位置结转归属 ──
-        pending = [alloc for alloc in allocs
-                   if _text(alloc.get("status")) != LEGACY_VOUCHERED]
-        if pending and len(new_by_seq) != len(old_by_seq):
-            _fail("重新解析出来的行数与原来不一样（原来 %d 行，现在 %d 行），"
-                  "而这份对账单里还有 %d 行已经归属。按「第几行」结转"
-                  "这些归属会把钱挂到别的行上，所以这次不结转："
-                  "请把这份对账单删掉重新上传（归属要重来），"
-                  "或者把列映射改对再来。"
-                  % (len(old_by_seq), len(new_by_seq), len(pending)))
-
-        # ── 3. 消失的行：有归属的不能删（删了归属就悬空了）──
-        for seq, old_row in sorted(old_by_seq.items()):
-            if seq in new_by_seq:
-                continue
-            alloc = alloc_by_row.get(int(old_row["id"]))
-            if alloc is not None:
-                owner = _book_names(books).get(int(alloc.get("book_id") or 0), {})
-                _fail("第 %d 行已经归到账套「%s」，但重新解析之后它不在流水里了。"
-                      "删掉这行会让那本账少一笔，留着这条归属又变成悬空 —— "
-                      "这次先不动它：请把这份对账单删掉重新上传，"
+            # ── 2. 行数变了就别按位置结转归属 ──
+            pending = [alloc for alloc in allocs
+                       if _text(alloc.get("status")) != LEGACY_VOUCHERED]
+            if pending and len(new_by_seq) != len(old_by_seq):
+                _fail("重新解析出来的行数与原来不一样（原来 %d 行，现在 %d 行），"
+                      "而这份对账单里还有 %d 行已经归属。按「第几行」结转"
+                      "这些归属会把钱挂到别的行上，所以这次不结转："
+                      "请把这份对账单删掉重新上传（归属要重来），"
                       "或者把列映射改对再来。"
-                      % (seq, owner.get("name") or "?"))
+                      % (len(old_by_seq), len(new_by_seq), len(pending)))
 
-        # ── 4. 同 seq 的行就地改内容（行 id 不变 → 归属不用动）──
-        refreshed = 0
-        unchanged = 0
-        for seq, new_row in sorted(new_by_seq.items()):
-            old_row = old_by_seq.get(seq)
-            if old_row is None:
-                continue
-            if _row_signature(old_row) == _row_signature(new_row):
-                unchanged += 1
-                continue
-            ctx.data.update(ROW_TABLE, int(old_row["id"]),
-                            _row_payload(new_row), book_id=book_id)
-            refreshed += 1
+            # ── 3. 消失的行：有归属的不能删（删了归属就悬空了）──
+            for seq, old_row in sorted(old_by_seq.items()):
+                if seq in new_by_seq:
+                    continue
+                alloc = alloc_by_row.get(int(old_row["id"]))
+                if alloc is not None:
+                    owner = _book_names(books).get(int(alloc.get("book_id") or 0), {})
+                    _fail("第 %d 行已经归到账套「%s」，但重新解析之后它不在流水里了。"
+                          "删掉这行会让那本账少一笔，留着这条归属又变成悬空 —— "
+                          "这次先不动它：请把这份对账单删掉重新上传，"
+                          "或者把列映射改对再来。"
+                          % (seq, owner.get("name") or "?"))
 
-        # ── 5. 新增的行：一次事务插完 ──
-        # （这些 seq 在旧行里不存在，撞不上 ``(book_id, stmt_id, seq)`` 唯一约束）
-        added = []
-        for seq, new_row in sorted(new_by_seq.items()):
-            if seq in old_by_seq:
-                continue
-            payload = _row_payload(new_row)
-            payload["stmt_id"] = int(stmt_id)
-            payload["seq"] = seq
-            added.append(payload)
-        if added:
-            ctx.data.insert_many(ROW_TABLE, added, book_id=book_id)
+            # ── 4. 同 seq 的行就地改内容（行 id 不变 → 归属不用动）──
+            refreshed = 0
+            unchanged = 0
+            for seq, new_row in sorted(new_by_seq.items()):
+                old_row = old_by_seq.get(seq)
+                if old_row is None:
+                    continue
+                if _row_signature(old_row) == _row_signature(new_row):
+                    unchanged += 1
+                    continue
+                ctx.data.update(ROW_TABLE, int(old_row["id"]),
+                                _row_payload(new_row), book_id=book_id)
+                refreshed += 1
 
-        # ── 6. 消失的行：删掉（上面已经确认过它们没有归属）──
-        removed = 0
-        for seq, old_row in sorted(old_by_seq.items()):
-            if seq in new_by_seq:
-                continue
-            ctx.data.delete(ROW_TABLE, int(old_row["id"]), book_id=book_id)
-            removed += 1
+            # ── 5. 新增的行：一次事务插完 ──
+            # （这些 seq 在旧行里不存在，撞不上 ``(book_id, stmt_id, seq)`` 唯一约束）
+            added = []
+            for seq, new_row in sorted(new_by_seq.items()):
+                if seq in old_by_seq:
+                    continue
+                payload = _row_payload(new_row)
+                payload["stmt_id"] = int(stmt_id)
+                payload["seq"] = seq
+                added.append(payload)
+            if added:
+                ctx.data.insert_many(ROW_TABLE, added, book_id=book_id)
 
-        meta = result.get("meta") or {}
-        ctx.data.update(STMT_TABLE, stmt["id"], {
-            "period_start": _iso_date(result.get("period_start")),
-            "period_end": _iso_date(result.get("period_end")),
-            "filename": _text(payload_file.get("filename"))[:256],
-            "container": _text(result.get("container"))[:8],
-            "sha256": _text((result.get("file") or {}).get("sha256"))[:64],
-            "fingerprint": _text(result.get("fingerprint"))[:32],
-            "file_path": _text((result.get("file") or {}).get("relative_path"))[:512],
-            "column_mapping": _jsonable(result.get("column_mapping")) or {},
-            "meta": _jsonable(meta),
-            "diagnosis": _jsonable(result.get("diagnosis")) or [],
-            "opening_balance": _decimal(meta.get("opening_balance")),
-            "closing_balance": _decimal(meta.get("closing_balance")),
-            "income_total": _decimal(result.get("income_total")),
-            "expense_total": _decimal(result.get("expense_total")),
-            "row_count": len(new_by_seq),
-            "via_ocr": bool(result.get("via_ocr")),
-            "via_merge": bool(result.get("via_merge")),
-            "parse_message": "",
-        }, book_id=book_id)
+            # ── 6. 消失的行：删掉（上面已经确认过它们没有归属）──
+            removed = 0
+            for seq, old_row in sorted(old_by_seq.items()):
+                if seq in new_by_seq:
+                    continue
+                ctx.data.delete(ROW_TABLE, int(old_row["id"]), book_id=book_id)
+                removed += 1
+
+            meta = result.get("meta") or {}
+            ctx.data.update(STMT_TABLE, stmt["id"], {
+                "period_start": _iso_date(result.get("period_start")),
+                "period_end": _iso_date(result.get("period_end")),
+                "filename": _text(payload_file.get("filename"))[:256],
+                "container": _text(result.get("container"))[:8],
+                "sha256": _text((result.get("file") or {}).get("sha256"))[:64],
+                "fingerprint": _text(result.get("fingerprint"))[:32],
+                "file_path": _text((result.get("file") or {}).get("relative_path"))[:512],
+                "column_mapping": _jsonable(result.get("column_mapping")) or {},
+                "meta": _jsonable(meta),
+                "diagnosis": _jsonable(result.get("diagnosis")) or [],
+                "opening_balance": _decimal(meta.get("opening_balance")),
+                "closing_balance": _decimal(meta.get("closing_balance")),
+                "income_total": _decimal(result.get("income_total")),
+                "expense_total": _decimal(result.get("expense_total")),
+                "row_count": len(new_by_seq),
+                "via_ocr": bool(result.get("via_ocr")),
+                "via_merge": bool(result.get("via_merge")),
+                "parse_message": "",
+            }, book_id=book_id)
+        except Exception:
+            _delete_original(ctx, new_path, book_id)
+            raise
+        # 新原件已写进台账，旧原件不再被引用。
+        if _text(stmt.get("file_path")) != new_path:
+            _delete_original(ctx, stmt.get("file_path"), book_id)
         ctx.audit_write("statement_reparsed")
         return {"rows": len(new_by_seq), "refreshed": refreshed,
                 "unchanged": unchanged, "added": len(added), "removed": removed,
@@ -1658,6 +1675,7 @@ def register(registrar, ctx):
         for row in _stmt_rows(ctx, stmt_id, books):
             ctx.data.delete(ROW_TABLE, row["id"], book_id=stmt["book_id"])
         ctx.data.delete(STMT_TABLE, stmt["id"], book_id=stmt["book_id"])
+        _delete_original(ctx, stmt.get("file_path"), stmt["book_id"])
         ctx.audit_write("statement_deleted")
         return {"deleted": True}
 
@@ -3031,14 +3049,17 @@ def build_model(snapshot, card_id=None):
 
     transactions, issues = order_transactions(transactions)
     if collision_groups:
-        issues.extend({"kind": "identity_conflict", "rows": group} for group in collision_groups)
+        # kind 用宿主权威词表（ACCOUNT_CONFLICT）：共享卡分支与普通账户分支
+        # 必须同一异常口径（F47 / 收口核验 D1）。
+        issues.extend({"kind": "account_conflict", "rows": group} for group in collision_groups)
     previous = transactions[0]["before_cents"]
     opening = previous
     for tx in transactions:
         if identity({"tx_date": tx["tx_date"], "tx_time": tx["tx_time"],
                      "direction": tx["direction"], "amount": tx["amount"], "balance": tx["balance"]},
                     card_id, card.get("currency", "CNY")) is None:
-            issues.append({"kind": "incomplete_bank_fields", "transaction": tx["id"]})
+            # 同上：宿主普通账户分支叫 INCOMPLETE_ROW。
+            issues.append({"kind": "incomplete_row", "transaction": tx["id"]})
         if previous is not None and tx["before_cents"] is not None and previous != tx["before_cents"]:
             issues.append({"kind": "balance_gap", "transaction": tx["id"],
                            "previous_balance": money(previous), "next_before_balance": money(tx["before_cents"]),
@@ -3450,6 +3471,27 @@ def _protect_statement_matches(ctx, stmt, books):
             _fail("这份原件仍有有效核对关系，请先在对账工作台撤销后再删除或重新解析。", 409)
 
 
+def _delete_original(ctx, relative_path, book_id):
+    """删除宿主 ``shared/`` 里这份对账单的原件（F43）。
+
+    宿主只接受 ``shared/<uuid>.<ext>`` 这个形状并校验账套访问权；插件这边
+    只把**自己台账里记着的路径**原样交回去，不拼路径、不收外部输入。
+    老宿主没有 ``statement.delete`` 能力时保留文件（不静默删台账之外的东西），
+    删除失败只记审计，不让已经完成的行处理回滚。
+    """
+    path = _text(relative_path)
+    if not path.startswith("shared/"):
+        return False
+    try:
+        ctx.statement.delete(path, book_id=int(book_id))
+    except AttributeError:
+        return False
+    except HTTPException:
+        ctx.audit_write("statement_original_cleanup_failed")
+        return False
+    return True
+
+
 # --------------------------------------------------------------------------
 # 2.4.0：给 AI 对账用的两条线与候选匹配
 #
@@ -3500,6 +3542,71 @@ def _reconciled_ids(model):
         for item in group.get("bank") or []:
             ids.add(item)
     return ids
+
+
+#: 资金线异常的可读说法。**kind 保持原样**（调用方按它分支），这里只补一句
+#: 人话和定位字段 —— 给 MCP 组的 F47 用。
+#:
+#: kind 用**宿主权威词表**（``fundline._CHAIN_BREAK_KINDS`` /
+#: ``_UNVERIFIABLE_KINDS``）：``balance_gap`` → BALANCE_GAP（断链），
+#: ``ambiguous_order`` / ``account_conflict`` / ``incomplete_row`` →
+#: AMBIGUOUS_ORDER / ACCOUNT_CONFLICT / INCOMPLETE_ROW（不可判定）。
+#: 共享卡分支与普通账户分支必须给同一套口径，agent 才不会对同一类问题
+#: 在一张卡上说「断链」、在另一张卡上说「正常」。
+CHAIN_ISSUE_MESSAGES = {
+    "balance_gap": "银行流水余额断开：上一笔余额 {previous_balance}，"
+                   "这一笔之前应为 {next_before_balance}，差 {difference}",
+    "incomplete_row": "这笔流水缺少足够的银行字段（流水号/时间/方向/金额/余额），"
+                      "无法参与余额连续性校验",
+    "ambiguous_order": "同一秒内有多笔流水，按余额无法唯一确定先后顺序",
+    "account_conflict": "多行流水的银行标识相同，无法判定是否为同一笔",
+}
+
+
+def _chain_issue_view(issue, transactions, row_to_tx):
+    """一条链异常 → 可读 message + 按实际可得的定位字段。
+
+    契约（MCP 组 F47 按这个适配）：
+      * ``kind`` 原样保留；
+      * ``message`` 是中文人话；
+      * ``transaction`` 是交易 id（``tx-N``），能定位时给出；
+      * ``tx_date`` / ``month``（YYYY-MM）/ ``book_id`` 从对应交易上取，
+        取不到就是空串 / None —— 不猜。
+    其余原始字段（``previous_balance``、``rows``、``transactions`` …）一并保留。
+    """
+    view = dict(issue)
+    kind = _text(issue.get("kind")) or "unknown"
+    tx_id = _text(issue.get("transaction"))
+    tx = transactions.get(tx_id)
+    if tx is None:
+        for candidate in issue.get("transactions") or []:
+            if _text(candidate) in transactions:
+                tx_id, tx = _text(candidate), transactions[_text(candidate)]
+                break
+    if tx is None:
+        for row_id in issue.get("rows") or []:
+            mapped = row_to_tx.get(int(row_id)) if isinstance(row_id, int) else None
+            if mapped:
+                tx_id, tx = mapped, transactions.get(mapped)
+                break
+    tx = tx or {}
+    template = CHAIN_ISSUE_MESSAGES.get(kind)
+    if template:
+        message = template.format(
+            previous_balance=_text(issue.get("previous_balance")) or "未知",
+            next_before_balance=_text(issue.get("next_before_balance")) or "未知",
+            difference=_text(issue.get("difference")) or "未知")
+    else:
+        message = "资金线存在一处未识别的异常（%s）" % kind
+    view.update({
+        "kind": kind,
+        "message": message,
+        "transaction": tx_id or None,
+        "tx_date": _text(tx.get("tx_date")),
+        "month": _text(tx.get("tx_date"))[:7],
+        "book_id": tx.get("owner_book_id"),
+    })
+    return view
 
 
 def _fund_line_view(model, *, month=None, page=1, page_size=LINE_PAGE_DEFAULT):
@@ -3560,7 +3667,15 @@ def _fund_line_view(model, *, month=None, page=1, page_size=LINE_PAGE_DEFAULT):
             "reconciled": _text(tx.get("id")) in reconciled,
         })
 
-    issues = model.get("issues") or []
+    transactions_by_id = {_text(tx.get("id")): tx for tx in model.get("transactions") or []}
+    row_to_tx = {}
+    for tx in model.get("transactions") or []:
+        for source in tx.get("sources") or []:
+            row_id = source.get("row_id")
+            if isinstance(row_id, int):
+                row_to_tx[row_id] = _text(tx.get("id"))
+    issues = [_chain_issue_view(issue, transactions_by_id, row_to_tx)
+              for issue in model.get("issues") or [] if isinstance(issue, dict)]
     card = model.get("card") or {}
     return {
         "card": {"id": card.get("id"), "name": _text(card.get("name")),
@@ -3638,35 +3753,91 @@ def _ledger_line_view(model, *, book_id=None, month=None,
             "summary": _text(entry.get("summary")),
             "direction": _text(entry.get("direction")),
             "amount": _money(entry.get("amount")),
-            # 本账余额（该科目在本账的滚动余额）与合计余额（各账套加总后的滚动余额）
-            "book_balance": _money(entry.get("book_balance_cents")),
-            "aggregate_balance": _money(entry.get("aggregate_balance_cents")),
+            # 本账余额（该科目在本账的滚动余额）与合计余额（各账套加总后的滚动余额）。
+            # 两者都是**分**，统一走 money()（分 → 元）；以前这里用 _money()
+            # 当元处理，金额被放大 100 倍。
+            "book_balance": money(entry.get("book_balance_cents")),
+            # 只看一本账时，「合计」就是这一本 —— 两者取同一个数（F75）。
+            "aggregate_balance": money(entry.get("book_balance_cents") if wanted_book
+                                       else entry.get("aggregate_balance_cents")),
             "reconciled": entry.get("id") in reconciled,
         })
 
     period_rows = []
     for item in periods:
-        if wanted_book and wanted_book not in [int(b.get("book_id") or 0) for b in item.get("books") or []]:
+        books = item.get("books") or []
+        book_item = next((b for b in books
+                          if int(b.get("book_id") or 0) == wanted_book), None) if wanted_book else None
+        if wanted_book and book_item is None:
             continue
         if wanted_month and _text(item.get("month")) != wanted_month:
             continue
+        if wanted_book:
+            # F75：单账套视图的金额**已经算在这本账的 books 里**，而顶层四个
+            # 金额只有在「全部成员账套都齐」时才填 —— 只查一本账时它们永远是
+            # null。这里按该账套投影取值，合计口径也只按这一本算。
+            opening = money(book_item.get("opening_cents"))
+            debit = money(book_item.get("debit_cents"))
+            credit = money(book_item.get("credit_cents"))
+            closing = money(book_item.get("closing_cents"))
+            complete = bool(book_item.get("valid"))
+            coverage, expected = 1, 1
+            missing = [wanted_book] if wanted_book in [int(b) for b in item.get("missing") or []] else []
+            unopened = [wanted_book] if wanted_book in [int(b) for b in item.get("unopened") or []] else []
+        else:
+            opening = _money(item.get("opening"))
+            debit = _money(item.get("debit"))
+            credit = _money(item.get("credit"))
+            closing = _money(item.get("closing"))
+            complete = bool(item.get("complete"))
+            coverage = int(item.get("coverage") or 0)
+            expected = int(item.get("expected") or 0)
+            missing = [int(b) for b in item.get("missing") or []]
+            unopened = [int(b) for b in item.get("unopened") or []]
         period_rows.append({
             "month": _text(item.get("month")),
-            "opening": _money(item.get("opening")),
-            "debit": _money(item.get("debit")),
-            "credit": _money(item.get("credit")),
-            "closing": _money(item.get("closing")),
+            "opening": opening,
+            "debit": debit,
+            "credit": credit,
+            "closing": closing,
             "count": int(item.get("count") or 0),
             # complete=False = 这一期的合计**不完整**（有账套缺期初锚点或未启用）
-            "complete": bool(item.get("complete")),
-            "coverage": int(item.get("coverage") or 0),
-            "expected": int(item.get("expected") or 0),
-            "missing": [int(b) for b in item.get("missing") or []],
-            "unopened": [int(b) for b in item.get("unopened") or []],
+            "complete": complete,
+            "coverage": coverage,
+            "expected": expected,
+            "missing": missing,
+            "unopened": unopened,
         })
 
     card = model.get("card") or {}
     summary = ledger.get("summary") or {}
+    issues = list(ledger.get("issues") or [])
+    issue_count = int(summary.get("issues") or 0)
+    if wanted_book:
+        # 单账套视图只报**这一本账**的链异常：别的账套缺锚点是合计口径的事，
+        # 不该把「只看这一本」的结论判成断链（F75）。
+        #
+        # **合计类异常（没有 book_id）也必须排除**：它们说的是「各账套加总
+        # 对不上」，不是这一本账的断点；把它算进来会出现
+        # chain_ok=false + 一条跟本账无关的 issue（收口核验 D3）。
+        issues = [issue for issue in issues
+                  if issue.get("book_id") == wanted_book]
+        complete_all = bool(period_rows) and all(row["complete"] for row in period_rows)
+        summary = {
+            "chain_ok": complete_all and not issues,
+            "issue_count": len(issues),
+            "opening": period_rows[0]["opening"] if period_rows else None,
+            "closing": period_rows[-1]["closing"] if period_rows else None,
+            "debit": money(sum(cents(row["debit"]) or 0 for row in period_rows)) if complete_all else None,
+            "credit": money(sum(cents(row["credit"]) or 0 for row in period_rows)) if complete_all else None,
+            "scope_opening": money(sum(int(b.get("amount_cents") or 0)
+                                       for b in ledger.get("bridges") or []
+                                       if int(b.get("book_id") or 0) == wanted_book)),
+            "entry_count": int(summary.get("entry_count") or 0),
+            "from_month": period_rows[0]["month"] if period_rows else None,
+            "to_month": period_rows[-1]["month"] if period_rows else None,
+        }
+        issue_count = len(issues)
     return {
         "card": {"id": card.get("id"), "name": _text(card.get("name")),
                  "currency": _text(card.get("currency")) or "CNY"},
@@ -3677,7 +3848,7 @@ def _ledger_line_view(model, *, book_id=None, month=None,
         "periods": period_rows,
         "bridges": ledger.get("bridges") or [],
         "summary": {"chain_ok": bool(summary.get("chain_ok")),
-                    "issue_count": int(summary.get("issues") or 0),
+                    "issue_count": issue_count,
                     "opening": _money(summary.get("opening")),
                     "closing": _money(summary.get("closing")),
                     "debit": _money(summary.get("debit")),
@@ -3686,7 +3857,7 @@ def _ledger_line_view(model, *, book_id=None, month=None,
                     "entry_count": int(summary.get("entry_count") or 0),
                     "from_month": _text(summary.get("from_month")),
                     "to_month": _text(summary.get("to_month"))},
-        "issues": (ledger.get("issues") or [])[:50],
+        "issues": issues[:50],
         "read_errors": ledger.get("read_errors") or [],
         "rows": rows,
         "page": index, "page_size": size, "total": total,

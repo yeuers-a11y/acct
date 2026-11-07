@@ -1,6 +1,7 @@
 import * as Vue from 'vue'
 import { validatePlugin } from './manifest'
 import { fetchManifest, pluginClient, pluginServices } from './api'
+import { isWritableRole } from '@/utils/roles'
 
 /**
  * ⚠️ **信任边界：插件 JS 与宿主同页、同权限。**
@@ -103,7 +104,7 @@ export function createPluginRuntime({ router, session, tabs, fetch = fetchManife
               books: () => (session.books || []).map(book => ({
                 id: book.id, name: book.name, companyName: book.company_name,
                 status: book.status, role: book.role,
-                canWrite: ['OWNER', 'ACCOUNTANT'].includes(String(book.role || '').trim().toUpperCase())
+                canWrite: isWritableRole(book.role)
               })) })
             return module.default(host)
           },

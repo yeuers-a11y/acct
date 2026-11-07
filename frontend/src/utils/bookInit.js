@@ -8,6 +8,8 @@
  *  单测也因此不必挂起组件就能把每条分支跑遍（tests/book_init.test.mjs）。
  */
 
+import { moneyCents } from './amountGrid.js'
+
 /** 后端 subjects_source 两个取值的中文名。别的值一律回落到「标准科目表」以外的未知文案。 */
 export const SUBJECT_SOURCE_LABEL = {
   IMPORT: '用友科目表',
@@ -213,9 +215,12 @@ export function importSummaryText(res) {
   return parts.join('，')
 }
 
-/** 借贷差额。balanced 为 true 时没有差额可言，返回 0。 */
+/** 借贷差额（**整数分**，BigInt）。balanced 为 true 时没有差额可言，返回 0n。
+ *
+ *  不能先用 Number 再相减：1000.00 − 999.99 在双精度里是 0.0100000000001…，
+ *  按两位小数一舍就变成「0.00」—— 一份确实不平的余额表被显示成平的。
+ *  整数分是前端金额的统一口径，差额也要落在同一口径上，调用方用 moneyText 排版。
+ */
 export function balanceDiff(res) {
-  const dr = Number(res?.total_debit) || 0
-  const cr = Number(res?.total_credit) || 0
-  return dr - cr
+  return moneyCents(res?.total_debit) - moneyCents(res?.total_credit)
 }

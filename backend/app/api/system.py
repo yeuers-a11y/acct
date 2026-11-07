@@ -1158,8 +1158,11 @@ def put_backup_config(payload: BackupConfigPatch, user: SysUser = Depends(get_cu
         updates["backup_include_system"] = "1" if payload.include_system else "0"
 
     if payload.clear_access_key:
+        # 写哨兵而不是空串：空串会让生效配置退回 .env 里那份旧凭据，
+        # 界面上「已清空」，备份却继续用本该吊销的 AK（审计 F55）。
         for key in ("oss_access_key_id", "oss_access_key_secret"):
-            system_settings.set_value(db, key, "", updated_by=user.username)
+            system_settings.set_value(db, key, backup_config.CLEARED_ACCESS_KEY,
+                                      updated_by=user.username)
     else:
         if payload.access_key_id:
             system_settings.set_value(db, "oss_access_key_id", payload.access_key_id,

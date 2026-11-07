@@ -92,7 +92,7 @@ import PrintDialog from '@/components/PrintDialog.vue'
 import { useLatestLoad } from '@/composables/useLatestLoad'
 import { useUrlConditions } from '@/composables/useUrlConditions'
 import { useSessionStore } from '@/stores/session'
-import { fmt } from '@/utils/format'
+import { reportNumber } from '@/utils/format'
 import {
   LEDGER_PRINT_RANGES, PRINT_RANGE_BOOK, SKIP_EMPTY_DEFAULT, ledgerPrintParams,
 } from '@/utils/ledgerPrint'
@@ -169,9 +169,9 @@ const viewRows = computed(() => {
   const start = (page.value - 1) * pageSize.value
   return data.value.rows.slice(start, start + pageSize.value).map((row) => ({
     ...row,
-    debitText: row.debit == null ? '' : fmt(row.debit),
-    creditText: row.credit == null ? '' : fmt(row.credit),
-    balanceText: row.balance == null ? '' : fmt(row.balance),
+    debitText: row.debit == null ? '' : reportNumber(row.debit),
+    creditText: row.credit == null ? '' : reportNumber(row.credit),
+    balanceText: row.balance == null ? '' : reportNumber(row.balance),
   }))
 })
 function rowClass({ row }) {

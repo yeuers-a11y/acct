@@ -25,7 +25,7 @@
 2. 确认过 → 结转照常做，余额真的搬到新科目上
 3. 余额为零的改名 → **不拦**（没有钱要对不上）
 4. 写法差异（全角括号 / 空格 / 大小写）→ **不算改名**
-5. 确认是**按编码精确到条**的：清单变了就再问一次
+5. 确认是**按 (编码, 新名字) 精确到条**的：清单变了、同一个编码又改了名，就再问一次
 6. 停下来的时候**整段结转一起回滚**（不留半成品）
 7. 接口层回 409 + 结构化清单；确认后放行；审计留痕
 """
@@ -157,7 +157,7 @@ def test_确认之后结转照做余额搬到新科目(
     _chart_2027(db, book, {"1002": "其他货币资金"})
 
     r = year_end_carry(db, book, admin_user, 2026, 2027,
-                        confirmed_subject_codes=["1002"])
+                        confirmed_subject_codes=["1002\t其他货币资金"])
     assert r["new_year"] == 2027
 
     s27 = db.scalar(select(Subject).where(
@@ -193,13 +193,14 @@ def test_确认只认已确认的编码清单变了要再问一次(
 
     with pytest.raises(SubjectChangeConfirmRequired) as e2:
         year_end_carry(db, book, admin_user, 2026, 2027,
-                       confirmed_subject_codes=["1002"])
+                       confirmed_subject_codes=["1002\t其他货币资金"])
     assert sorted(c["code"] for c in e2.value.changes) == ["1002", "1122"], \
         "只确认了 1002，却把新出现的 1122 一起放行了"
 
     # 两个都确认过 → 这一次才放行
     r = year_end_carry(db, book, admin_user, 2026, 2027,
-                        confirmed_subject_codes=["1002", "1122"])
+                        confirmed_subject_codes=["1002\t其他货币资金",
+                                                 "1122\t其他应收款"])
     assert r["new_year"] == 2027
 
 
@@ -275,7 +276,8 @@ def test_接口层先回409带清单确认后放行(
 
     r2 = client.post(f"/api/books/{book.id}/year-end",
                      json={"from_year": 2026, "new_year": 2027,
-                           "confirmed_subject_codes": ["1002"]}, headers=auth)
+                           "confirmed_subject_codes": ["1002\t其他货币资金"]},
+                     headers=auth)
     assert r2.status_code == 200, r2.text
     assert r2.json()["new_year"] == 2027
 
@@ -288,7 +290,7 @@ def test_改名结转要留痕(db, book, periods, subjects, admin_user, make_vou
     _chart_2027(db, book, {"1002": "其他货币资金"})
 
     year_end_carry(db, book, admin_user, 2026, 2027,
-                   confirmed_subject_codes=["1002"])
+                   confirmed_subject_codes=["1002\t其他货币资金"])
     db.commit()
 
     row = db.scalar(select(AuditLog).where(

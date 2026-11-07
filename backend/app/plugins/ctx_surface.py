@@ -49,6 +49,7 @@ CTX_METHOD_SERIALIZATION: dict[str, str] = {
     # —— 对账单（共享卡对账：宿主只贡献解析器与绑定清单）——
     "statement.parse": "json",
     "statement.read": "json",
+    "statement.delete": "json",
     # —— 流水行 ↔ 账上分录的配对（共享卡对账的「按金额初筛」）——
     # 复用宿主那把尺子（``app.bankstatement.allocate``），插件不自己写第二份。
     "entry_match": "json",

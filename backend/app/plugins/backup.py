@@ -71,7 +71,11 @@ def catalog(conn, *, strict: bool = False) -> Catalog:
 
 
 def validate_restore(conn, data, scope, *, require_installed=True):
-    from app.backup.export import ExportRefused, SCOPE_BOOK
+    from app.backup.export import ExportRefused, SCOPE_BOOK, SCOPE_SYSTEM
+    # 账套/系统两档之外的归档无法判断行归属，一律拒绝 —— 否则一份把
+    # scope 写成 None 的归档就能绕过下面的用户作用域校验。
+    if scope not in (SCOPE_BOOK, SCOPE_SYSTEM):
+        raise ExportRefused("归档的 scope 不是账套或系统级，拒绝恢复")
     try:
         # 恢复路径用严格模式：结构漂移时**拒绝**恢复，并指出是哪个插件。
         current, all_tables = catalog(conn, strict=True)
@@ -103,6 +107,21 @@ def validate_restore(conn, data, scope, *, require_installed=True):
             raise ExportRefused("插件 version/digest/migration head/表 metadata 不兼容；写入前拒绝恢复")
         for meta in item["tables"]:
             name = meta["name"]
+            # **用户作用域表不得出现在账套归档里。** 它的行属于某个用户、
+            # 跨账套，不是这本账的资产；旧版本的账套归档会把它整表带进来，
+            # 那正是要拒绝的越界（审计 F58）。不能"跳过这几行"换恢复成功 ——
+            # 无法确认归属的数据不该被灌进任何库。
+            #
+            # 新导出的账套归档**整张表都不写**：这里直接跳过，不要求 payload，
+            # 也不把它算进 expected_names。出现过（哪怕 0 行）就拒绝 ——
+            # 旧归档无法区分「空表」与「本不该在这里的表」。
+            if meta["scope"] == "user" and scope == SCOPE_BOOK:
+                if name in data["tables"]:
+                    raise ExportRefused(
+                        f"账套归档不得包含用户作用域插件表「{name}」："
+                        "那是某个用户跨账套的私有数据，不属于这本账。"
+                        "请改用系统级归档，或重新导出一份不含该表的账套归档。")
+                continue
             expected_names.add(name)
             payload = data["tables"].get(name)
             if not isinstance(payload, dict) or payload.get("columns") != [c["name"] for c in meta["columns"]]:
@@ -112,6 +131,15 @@ def validate_restore(conn, data, scope, *, require_installed=True):
                     raise ExportRefused("插件表归档行字段不一致")
                 if meta["scope"] == "book" and (type(row.get("book_id")) is not int or row["book_id"] != data["header"].get("book_id")):
                     raise ExportRefused("插件表数据超出归档账套 scope")
+                # 用户作用域行只允许由系统级归档携带；归属列必须是整数或
+                # 空（迁移后、宿主认领前的合法中间状态）。
+                if meta["scope"] == "user" and row.get("owner_user_id") is not None \
+                        and type(row.get("owner_user_id")) is not int:
+                    raise ExportRefused("插件表 owner_user_id 归属不合法")
+            # 系统级归档不覆盖账套数据：账套作用域插件行导出时必然是空的，
+            # 出现行就说明这份归档被改过（或来自不认识的写入路径）。
+            if meta["scope"] == "book" and scope == SCOPE_SYSTEM and payload.get("rows"):
+                raise ExportRefused("系统级归档不得包含账套作用域插件行")
     from app.models.base import Base
     # plugin_* 也包含宿主自己管理的用户授权、源文件和导入批次。
     # 只排除明确注册在宿主 metadata 中的表，未知插件表仍拒绝恢复。

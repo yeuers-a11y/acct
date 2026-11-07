@@ -265,7 +265,7 @@ def test_改之前先留一份底(db, script, backup_dir):
     assert script.sync_content(db, apply=True) == 0
 
     files = list(backup_dir.glob("print_template_*.json"))
-    assert len(files) == 1, f"备份没落盘：{list(tmp_path.iterdir())}"
+    assert len(files) == 1, f"备份没落盘：{list(backup_dir.iterdir())}"
     snapshot = json.loads(files[0].read_text(encoding="utf-8"))
     saved = next(t for t in snapshot if t["id"] == row.id)
     assert saved["content"] == old_content, "备份的是改完之后的内容 —— 那不叫备份"
@@ -502,7 +502,7 @@ def test_重复跑是幂等的(db, script, capsys):
     assert "无需改动" in out, "第二次还在动手 —— 不幂等"
 
 
-def test_改之前先留一份底(db, script, backup_dir):
+def test_改默认之前先留一份底(db, script, backup_dir):
     """改默认也要留底 —— 改错了照着那份 JSON 就能还原。"""
     _old_default_state(db)
     assert script.set_default(db, apply=True) == 0

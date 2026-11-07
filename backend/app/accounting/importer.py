@@ -40,9 +40,13 @@
 
 所以这里多认一种排版：表头里有「上级科目」这类序时账独有的列时（见
 :func:`_looks_like_journal`），改成**日期与凭证号都和当前这张相同 = 接上一张**。
-判据只能落在表头上 —— 另一种同样存在的写法（每行都填日期、凭证号留空交给
-系统自动编号）在行内容上与序时账完全一样，靠行分不开，硬改规则会把那种表
-的两张小凭证并成一张。
+
+另一种同样存在的写法（每行都填日期、凭证号留空交给系统自动编号）在行内容上
+与序时账完全一样，靠行分不开。这里的取法是：**当前这张没有凭证号**、本行
+日期与它相同时，也算「接上一张」（审计 F15）。原来的判据要求日期**与**凭证号
+同时重复，于是这种表每一行都被拆成一张单边凭证，预览里每张都挂「借贷不平衡」，
+把排版问题说成了金额问题。代价是同一天的两张自动编号凭证会被并成一张 ——
+但那种表本来也导不进去（每张只有一行，必然借贷不平衡）。
 
 容量边界（审计 P2-02）
 ---------------------
@@ -140,10 +144,9 @@ def _looks_like_journal(header: list[Any]) -> bool:
     * 序时账逐条分录都带完整的日期与凭证号数，凭证号形如 ``记-0001``；
     * 手工表是「一张凭证头一行、后续行留空」，凭证号常留空。
 
-    要是按行内容无差别地把「日期与凭证号相同」当成接上一张，那种自动编号的
-    写法就会被改掉 —— 每行都填日期的两张小凭证会被并成一张，而这种表
-    **今天是可以正常导入的**（两张各自平，凭证号留空由系统编号）。
-    宁可让序时账走一条单独的判据，也不改掉一条本来就对的规则。
+    这条判据现在只管「序时账」这个排版。「每行填日期、凭证号留空交给系统自动
+    编号」那种写法由**当前这张没有凭证号 + 日期相同**那条规则接住（审计 F15）——
+    它原来每行都被拆成一张单边凭证，预览里每张都误报「借贷不平衡」。
     """
     names = {_norm(h) for h in header if h not in (None, "")}
     if names & set(JOURNAL_HEADER_MARKERS):
@@ -395,6 +398,30 @@ def _scan_header(rows: list[list[Any]]) -> tuple[int, list[Any], int]:
     return best
 
 
+def _continues_voucher(current: dict | None, row_date: str, row_no: str) -> bool:
+    """这一行是不是「接着当前这张凭证」（F15）。
+
+    两条判据：
+
+    * **序时账**：日期与凭证号都与当前这张相同；
+    * **自动编号表**（凭证号留空交给系统编号）：当前这张没有凭证号、本行日期
+      与它相同 —— 也算接着上一张。
+
+    第二条原来没有，于是「日期逐行重复、凭证号留空」那种排版每一行都被拆成
+    一张单边凭证，预览里每张都挂「借贷不平衡：借 X / 贷 0」，把排版问题说成
+    了金额问题（用户既改不对表也提交不了）。同一天的两张自动编号凭证在行内容
+    上分不开，这种表取更常见的「同一张凭证的多行」。
+    """
+    if current is None or not row_date:
+        return False
+    if current.get("voucher_date_raw") != row_date:
+        return False
+    current_no = current.get("voucher_no")
+    if row_no:
+        return current_no == row_no
+    return not current_no
+
+
 def _parse_rows(rows_iter, book_id: int, db: Session) -> dict:
     # ---- 表头扫描（审查修复）-----------------------------------------
     #
@@ -567,11 +594,12 @@ def _parse_rows(rows_iter, book_id: int, db: Session) -> dict:
         # (期间, 凭证号)：用友每个月都从 0001 重新编号，跨月重号是正常的，
         # 落在不同期间里本来就不冲突；而按期间分组这件事 create_voucher
         # 会用日期去找，不依赖这里。
-        same_as_current = (
-            current is not None and row_date and row_no
-            and current.get("voucher_date_raw") == row_date
-            and current.get("voucher_no") == row_no
-        )
+        #
+        # 「日期逐行重复、凭证号留空交给系统自动编号」这种排版（F15）：
+        # **当前这张没有凭证号**、本行日期与它相同时，按「接上一张」处理 ——
+        # 原来要求日期**与**凭证号同时重复，于是这种表每一行都被拆成一张
+        # 单边凭证，预览里每张都挂「借贷不平衡：借 X / 贷 0」。
+        same_as_current = _continues_voucher(current, row_date, row_no)
         starts_voucher = bool(row_date or row_no) and not same_as_current
         if starts_voucher:
             close_current()
@@ -795,6 +823,74 @@ def purge_stale_batches(db: Session, book_id: int | None = None,
     return int(result.rowcount or 0)
 
 
+def _resolve_entries(db: Session, book_id: int, voucher: dict,
+                     cache: dict[int, dict[str, Subject]]) -> list[dict]:
+    """提交时按「编码 + 年度」重新解析科目（F20）。
+
+    暂存包存的是科目 id，而科目表覆盖导入是「删旧建新」：id 全变。暂存到
+    确认之间改一次科目表，整批就会因为 id 失效而作废，用户拿到的是一句
+    没有指向的 400。payload 里同时存了 ``subject_code``，所以这里按编码加上
+    这一张凭证所属年度重新找一次 —— 找不到才是真的作废。
+    """
+    year = int(str(voucher["voucher_date"])[:4])
+    if year not in cache:
+        by_code, _ = _subject_index(db, book_id, year)
+        cache[year] = by_code
+    by_code = cache[year]
+    entries = []
+    for e in voucher["entries"]:
+        code = str(e.get("subject_code") or "").strip()
+        subject = by_code.get(code)
+        if subject is None:
+            raise ValueError(
+                f"暂存包里的科目「{code or e.get('subject_id')}」在 {year} 年度的科目表里"
+                "找不到（科目表被覆盖过或科目已停用），请重新上传该文件")
+        if not subject.is_leaf:
+            raise ValueError(f"科目「{subject.code} {subject.name}」不是明细科目")
+        entries.append({
+            "subject_id": subject.id,
+            "direction": e["direction"],
+            "amount": e["amount"],
+            "summary": e.get("summary", ""),
+        })
+    return entries
+
+
+def _tidy_warnings(db: Session, book_id: int, vouchers: list[dict]) -> list[str]:
+    """导入后对涉及的期间跑一次「整理就绪」体检，把断号/混用凭证字当场说清（F16）。
+
+    导入的凭证号是表里原样带来的，服务层只挡「号已存在」，**挡不住断号与
+    凭证字混用** —— 而这两种状态会让该期间既不能记账也不能结账，错误要到
+    月底结账才炸出来，用户还得自己再点一次「整理凭证」才解得开。
+    """
+    from app.accounting import organize
+    from app.accounting.util import find_period
+
+    periods: dict[int, object] = {}
+    for v in vouchers:
+        try:
+            day = date.fromisoformat(str(v["voucher_date"])[:10])
+        except (TypeError, ValueError):
+            continue
+        try:
+            period = find_period(db, book_id, day)
+        except ValueError:
+            continue
+        periods[period.id] = period
+    warnings: list[str] = []
+    for period in periods.values():
+        report = organize.check_period(db, period)
+        for item in report.get("blocking") or []:
+            warnings.append(f"{report['period']}：{item}")
+    return warnings
+
+
+def _failed_line(item: dict) -> str:
+    """一条失败明细说成人话：第几行、哪个凭证号、为什么（F14）。"""
+    return (f"第 {item.get('line')} 行（凭证号 {item.get('voucher_no') or '无'}）："
+            f"{item.get('error')}")
+
+
 def commit(db: Session, batch: ImportBatch, user: SysUser) -> dict:
     """把暂存包里通过校验的凭证写入。任一张失败则整体回滚。"""
     from app.accounting import vouchers as svc
@@ -803,8 +899,15 @@ def commit(db: Session, batch: ImportBatch, user: SysUser) -> dict:
         raise ValueError(f"该导入批次已是「{batch.status}」状态，不能重复提交")
 
     created, failed = 0, []
+    imported: list[dict] = []
+    subjects_by_year: dict[int, dict[str, Subject]] = {}
     for v in batch.payload.get("vouchers", []):
         if not v.get("ok"):
+            continue
+        try:
+            entries = _resolve_entries(db, batch.book_id, v, subjects_by_year)
+        except ValueError as exc:
+            failed.append({"line": v["line"], "voucher_no": v.get("voucher_no"), "error": str(exc)})
             continue
         try:
             svc.create_voucher(
@@ -812,15 +915,7 @@ def commit(db: Session, batch: ImportBatch, user: SysUser) -> dict:
                 book_id=batch.book_id,
                 user=user,
                 voucher_date=date.fromisoformat(v["voucher_date"]),
-                entries=[
-                    {
-                        "subject_id": e["subject_id"],
-                        "direction": e["direction"],
-                        "amount": e["amount"],
-                        "summary": e.get("summary", ""),
-                    }
-                    for e in v["entries"]
-                ],
+                entries=entries,
                 remark=v.get("remark", ""),
                 attachments=int(v.get("attachments") or 0),
                 source="IMPORT",
@@ -828,6 +923,7 @@ def commit(db: Session, batch: ImportBatch, user: SysUser) -> dict:
                 commit=False,
             )
             created += 1
+            imported.append(v)
         except (ValueError, ArithmeticError) as exc:
             # ArithmeticError 是 Decimal 异常族的公共祖先（InvalidOperation /
             # DivisionByZero / Overflow 都从它出），**不是 ValueError 的子类**。
@@ -842,11 +938,13 @@ def commit(db: Session, batch: ImportBatch, user: SysUser) -> dict:
 
     if failed:
         db.rollback()
+        detail = "；".join(_failed_line(item) for item in failed[:5])
         return {
             "ok": False,
             "created": 0,
             "failed": failed,
-            "message": f"{len(failed)} 张凭证导入失败，已整体回滚，未写入任何数据",
+            "message": (f"{len(failed)} 张凭证导入失败，已整体回滚，未写入任何数据："
+                        + detail + ("…" if len(failed) > 5 else "")),
         }
 
     batch.status = "COMMITTED"
@@ -874,7 +972,19 @@ def commit(db: Session, batch: ImportBatch, user: SysUser) -> dict:
         after={"batch_id": batch.id, "created": created},
     )
     db.commit()
-    return {"ok": True, "created": created, "failed": [], "message": f"成功导入 {created} 张凭证"}
+    # 体检放在提交之后：断号/混用凭证字要看得见**这一批写进去之后**的样子。
+    message = f"成功导入 {created} 张凭证"
+    try:
+        warnings = _tidy_warnings(db, batch.book_id, imported)
+    except Exception as exc:
+        # 体检失败**不能**把已经落库的导入变成 500 —— 数据已经提交了。
+        warnings = []
+        message += f"（整理就绪体检没跑成：{str(exc)[:120]}）"
+    if warnings:
+        message += ("；但这几个期间的凭证号有问题：" + "；".join(warnings)
+                    + "（该期间可能无法记账或结账，请先整理凭证号）")
+    return {"ok": True, "created": created, "failed": [], "message": message,
+            "warnings": warnings}
 
 
 def discard(db: Session, batch: ImportBatch) -> None:

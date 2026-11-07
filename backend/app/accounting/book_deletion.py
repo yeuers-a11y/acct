@@ -24,6 +24,9 @@
 ===========================  ==============  ==========================
 ``invoice_config.*_subject_id`` → subject    RESTRICT   配过发票科目
 ``invoice_rule.subject_id``     → subject    RESTRICT   配过发票规则
+``bank_statement.account_subject_id`` → subject  RESTRICT  上传过对账单
+``bank_statement_rule.subject_id``    → subject  RESTRICT  配过流水规则
+``bank_statement_row_subject.subject_id`` → subject  RESTRICT  配过流水对方科目
 ``period_opening.subject_id``   → subject    RESTRICT   录过期初数
 ``entry.subject_id``            → subject    NO ACTION  有分录
 ``voucher.period_id``           → period     NO ACTION  有凭证
@@ -82,8 +85,9 @@ from sqlalchemy import bindparam, delete, func, select, text, update
 from sqlalchemy.orm import Session
 
 from app.accounting.audit_helper import log
-from app.models import (Book, Entry, InvoiceConfig, InvoiceRule, Period, PeriodOpening,
-                        ReportResult, Subject, UserBook, Voucher)
+from app.models import (BankStatement, BankStatementRule, Book, Entry, InvoiceConfig,
+                        InvoiceRule, Period, PeriodOpening, ReportResult, Subject,
+                        UserBook, Voucher)
 
 #: 保留名。账套改名叫它 = 删掉这本账（见模块说明）。
 DELETION_NAME = "删除"
@@ -297,6 +301,9 @@ def delete_book(db: Session, book: Book, actor, *, trigger: str) -> dict:
         "name": name,
         "start_year": book.start_year,
         "start_month": book.start_month,
+        # 触发来源（审查 F50）：改名成「删除」与管理员收回授权是两条不同路径，
+        # 事后审计要分得清这一本是怎么没的。
+        "trigger": trigger,
         **_counts(db, book_id),
     }
     if blocking:
@@ -329,6 +336,11 @@ def delete_book(db: Session, book: Book, actor, *, trigger: str) -> dict:
     # 最后清 entry（它自己指向 subject，NO ACTION）。
     db.execute(delete(InvoiceConfig).where(InvoiceConfig.book_id == book_id))
     db.execute(delete(InvoiceRule).where(InvoiceRule.book_id == book_id))
+    # 银行对账单三张表同样指向 subject 的 RESTRICT（审查 F02）。
+    # 先删规则与对账单本身；bank_statement 的 CASCADE 会带走
+    # bank_statement_row 与 bank_statement_row_subject。
+    db.execute(delete(BankStatementRule).where(BankStatementRule.book_id == book_id))
+    db.execute(delete(BankStatement).where(BankStatement.book_id == book_id))
     db.execute(delete(PeriodOpening).where(PeriodOpening.book_id == book_id))
     db.execute(delete(Entry).where(Entry.book_id == book_id))
     db.execute(delete(Voucher).where(Voucher.book_id == book_id))

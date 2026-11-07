@@ -202,12 +202,17 @@ def test_改列取数口径要留改前改后(client, auth, db, book, tpl):
     是哪一列、什么时候、从什么口径改成了什么口径。
     """
     design = _design(client, auth, book, tpl)
-    # 第 3 列是「期末余额」（BALANCE_CLOSING），改成期初。
-    col = next(c for c in design["cols"] if c["kind"] == "BALANCE_CLOSING")
-    old_kind = col["kind"]
-    old_label = col["label"]
+    # 靶子必须是**没有公式的空列**：F07 之后，把已有「期末余额」公式的列改成
+    # 「期初」会被 400 拦下（口径声明与公式实际口径不一致）。这里验的是
+    # 「改 kind 留不留痕」，不是校验本身，所以先插一列再改。
+    at = design["cols"][-1]["col_no"] + 1
+    assert client.post(f"/api/reports/templates/{tpl}/cols?book_id={book.id}", headers=auth,
+                       json={"col_no": at, "label": "待改口径列",
+                             "kind": "BALANCE_CLOSING"}).status_code == 201
+    old_kind = "BALANCE_CLOSING"
+    old_label = "待改口径列"
 
-    r = client.patch(f"/api/reports/templates/{tpl}/cols/{col['col_no']}?book_id={book.id}",
+    r = client.patch(f"/api/reports/templates/{tpl}/cols/{at}?book_id={book.id}",
                      headers=auth, json={"kind": "BALANCE_OPENING"})
     assert r.status_code == 200, r.text
 
@@ -350,10 +355,15 @@ def test_改口径之后审计里查得到那一列(client, auth, db, book, tpl)
     从哪个口径改到了哪个口径」。
     """
     design = _design(client, auth, book, tpl)
-    col = next(c for c in design["cols"] if c["kind"] == "BALANCE_CLOSING")
+    # 与上一条同理：用新插的空列验「改口径留痕」，已有公式的列会被 F07 的
+    # 口径一致性校验挡下（那是另一条用例的事）。
+    at = design["cols"][-1]["col_no"] + 1
+    assert client.post(f"/api/reports/templates/{tpl}/cols?book_id={book.id}", headers=auth,
+                       json={"col_no": at, "label": "待改口径列",
+                             "kind": "BALANCE_CLOSING"}).status_code == 201
     before_count = len(_logs(db, book, ACTION_STRUCTURE))
 
-    r = client.patch(f"/api/reports/templates/{tpl}/cols/{col['col_no']}?book_id={book.id}",
+    r = client.patch(f"/api/reports/templates/{tpl}/cols/{at}?book_id={book.id}",
                      headers=auth, json={"kind": "BALANCE_OPENING"})
     assert r.status_code == 200, r.text
 
@@ -362,7 +372,7 @@ def test_改口径之后审计里查得到那一列(client, auth, db, book, tpl)
     entry = rows[-1]
     assert entry.before.get("kind") == "BALANCE_CLOSING"
     assert entry.after.get("kind") == "BALANCE_OPENING"
-    assert entry.after.get("col_no") == col["col_no"]
+    assert entry.after.get("col_no") == at
 
 
 def test_模板结构改动落在正确的账套下(client, auth, db, book, tpl):

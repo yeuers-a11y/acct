@@ -6,7 +6,7 @@ backend/main.py，插件自身没有 sys.path，兄弟模块导入不可用。
 三条触发路径共用同一套幂等引擎：
 - 宿主定时任务 ``monthly_posting``（每日 07:17 北京时间，扫全部账套的当月到期规则）；
 - 页面手动执行（用户点「记账」，可指定月份补记）；
-- on_period_close 结账钩子自动补记漏掉的月份。
+- on_period_close 结账钩子补记**尚未锁定**的漏月（已锁月份写不进去）。
 
 宿主把定时任务**按用户**调用：每个 active 且持有未撤销插件授权的账号各调一次，
 ``task.scope`` 恒为 ``per_user``。因此同一本账可能被多个用户各跑一遍，本插件靠
@@ -396,13 +396,18 @@ def _rule_active(row, year, month):
 # 凭证构造
 # --------------------------------------------------------------------------
 
-def _resolve_subjects(ctx, book_id, rules):
-    """把规则里的科目编码批量换成当前账套的 subject_id。
+def _resolve_subjects(ctx, book_id, rules, year):
+    """把规则里的科目编码批量换成**目标年度**科目表的 subject_id。
+
+    **年度必须显式传**（F73）：科目表每个年度各有一份，同一个编码在 2026 和
+    2027 是两行、两个 id。宿主不传年度时取的是「账套当前在记的那一年」，
+    补记往年、或在新年度还没有任何凭证时生成跨年首月，拿到的 id 属于别的
+    年度，凭证会被宿主按目标期间年度挡下来，那个月永远生成不了。
 
     同一编码只报一次问题，并区分「不存在」「已停用」「不是末级」：只说「找不到」
     的话，用户不知道该去建科目还是去启用它。
     """
-    index = {_text(subject["code"]): subject for subject in ctx.subject_read(book_id)}
+    index = {_text(subject["code"]): subject for subject in ctx.subject_read(book_id, year)}
     wanted = []
     for row in rules:
         for entry in (row.get("entries") or []):
@@ -494,14 +499,41 @@ def _build_draft(ctx, row, resolved, year, month):
 # 执行引擎
 # --------------------------------------------------------------------------
 
-def _runs_of(ctx, book_id, rule_ids=None):
-    """读执行台账，按账套一次读全（data.read 单次上限 500 行）。
+RUN_PAGE = 500
+
+
+def _read_runs(ctx, book_id, *, where=None, order_by="id"):
+    """读执行台账，**按页读全**（宿主 ``data.read`` 单次上限 500 行）。
+
+    F76：固定 ``limit=500`` 只读得到最早 500 行。规则一多、月份一长（200 条
+    规则约 3 个月就过 500 行），最近月份的记录就读不到 —— 页面缺最近的
+    「执行记录」、``undo_run`` 说记录不存在、``_plan`` 看不到「本月已记账」，
+    该月于是又被判成可生成并撞唯一约束。目标月份明确时由调用方把年月放进
+    ``where``，把读取量直接收窄到那一期；需要全量时这里按 id 顺序翻页读全。
+    """
+    rows, offset = [], 0
+    while True:
+        page = ctx.data.read(RUN_TABLE, book_id=book_id, limit=RUN_PAGE,
+                             offset=offset, where=where, order_by=order_by)
+        rows.extend(page)
+        if len(page) < RUN_PAGE:
+            return rows
+        offset += len(page)
+
+
+def _runs_of(ctx, book_id, rule_ids=None, *, year=None, month=None):
+    """读执行台账，返回 ``{(规则, 年, 月): 行}``。
 
     幂等的判断键是 **(规则, 年, 月)** 而不是期间序号：插件读不到宿主的 period
     表，拿不到可靠的 period_ord，而年月是用户自己指定、宿主校验过必然存在的
     东西。用年月做键，跨年度、账套起始年不同的情形下都不会错判。
+
+    给了 ``year``/``month`` 就只读目标月份的行（F76）：一个月最多
+    ``MAX_RULES`` 行，不会因为账套历史台账超过 500 行而漏掉本月记录。
     """
-    rows = ctx.data.read(RUN_TABLE, book_id=book_id, limit=500)
+    where = {"period_year": int(year), "period_month": int(month)} \
+        if year is not None and month is not None else None
+    rows = _read_runs(ctx, book_id, where=where)
     if rule_ids is not None:
         wanted = set(rule_ids)
         rows = [row for row in rows if row.get("rule_id") in wanted]
@@ -528,8 +560,8 @@ def _plan(ctx, book_id, year, month, only=None, include_done=False):
     active = [row for row in rules if _rule_active(row, year, month)]
     if not active:
         return [], [], ["没有规则覆盖 %s（检查规则的启用状态和起止年月）" % _period_label(year, month)]
-    runs = _runs_of(ctx, book_id, [row.get("id") for row in active])
-    resolved, problems = _resolve_subjects(ctx, book_id, active)
+    runs = _runs_of(ctx, book_id, [row.get("id") for row in active], year=year, month=month)
+    resolved, problems = _resolve_subjects(ctx, book_id, active, year)
     plan, skipped = [], []
     for row in active:
         key = (row.get("id"), year, month)
@@ -567,7 +599,9 @@ def _missing_months(ctx, book_id, today, until=None, max_months=4):
     生成半年的凭证；没补上的那几个月会在执行记录里看到，页面手动指定月份补。
     """
     done_by_rule = {}
-    for row in ctx.data.read(RUN_TABLE, book_id=book_id, limit=500):
+    # F76：台账可能超过 500 行 —— 只读最早一页会把最近记过的月份当成「没记」，
+    # 于是重复生成、撞唯一约束。这里按页读全。
+    for row in _read_runs(ctx, book_id):
         done_by_rule.setdefault(row.get("rule_id"), set()).add(
             (int(row.get("period_year") or 0), int(row.get("period_month") or 0)))
     this_month = (today.year, today.month)
@@ -647,7 +681,7 @@ def _execute(ctx, book_id, year, month, only, trigger):
         except Exception:
             # 唯一约束冲突 = 这个月已经记过。读回那一行，把凭证号报给用户，
             # 免得页面上只显示一句没有指向的「失败」。
-            record = _runs_of(ctx, book_id, [rule_id]).get((rule_id, year, month))
+            record = _runs_of(ctx, book_id, [rule_id], year=year, month=month).get((rule_id, year, month))
             if record is not None:
                 skipped.append({"id": rule_id, "name": _text(row.get("name")),
                                 "reason": "%s 已记账（凭证号 %s）" % (_period_label(year, month),
@@ -716,13 +750,17 @@ def register(registrar, ctx):
         return ctx.subject_read(book_id)
 
     def list_rules(book_id: int):
-        """规则 + 执行台账。前端一次拿全，切账套不再发第二个请求。"""
+        """规则 + 执行台账。前端一次拿全，切账套不再发第二个请求。
+
+        台账只回**最近 500 行**（按 id 倒序）：固定读最早 500 行时，行数一过
+        500 最近月份就从页面上消失（F76）。需要整月记录时另有按月查询的路径。
+        """
         ctx.book_read(book_id)
         rows = _rules_of(ctx, book_id)
-        runs = ctx.data.read(RUN_TABLE, book_id=book_id, limit=500)
+        runs = ctx.data.read(RUN_TABLE, book_id=book_id, limit=500, order_by="id desc")
         return {
             "rules": [_present(row) for row in rows],
-            "runs": [_present_run(row) for row in sorted(runs, key=lambda item: item.get("id") or 0, reverse=True)],
+            "runs": [_present_run(row) for row in runs],
             "max_rules": MAX_RULES,
         }
 
@@ -756,8 +794,7 @@ def register(registrar, ctx):
         row = _rule_row(ctx, book_id, int(rule_id))
         if row is None:
             _fail("规则不存在")
-        runs = [item for item in ctx.data.read(RUN_TABLE, book_id=book_id, limit=500)
-                if item.get("rule_id") == int(rule_id)]
+        runs = _read_runs(ctx, book_id, where={"rule_id": int(rule_id)})
         if runs:
             _fail("这条规则已经在 %d 个月记过账，先在「执行记录」里撤销对应记录再删除"
                   % len({(item.get("period_year"), item.get("period_month")) for item in runs}))
@@ -795,11 +832,9 @@ def register(registrar, ctx):
         """
         ctx.book_write(book_id)
         run_id = int(run_id)
-        target = None
-        for row in ctx.data.read(RUN_TABLE, book_id=book_id, limit=500):
-            if row.get("id") == run_id:
-                target = row
-                break
+        # 按主键精确读：固定 limit=500 时，行数一多最近那条就找不到（F76）。
+        found = ctx.data.read(RUN_TABLE, book_id=book_id, limit=1, where={"id": run_id})
+        target = found[0] if found else None
         if target is None:
             _fail("执行记录不存在")
         ctx.data.delete(RUN_TABLE, run_id, book_id=book_id)
@@ -810,19 +845,21 @@ def register(registrar, ctx):
     def on_period_close(event: dict):
         """结账后补记漏掉的月份。
 
-        两个前提决定了这里能做什么、不能做什么：
+        三个前提决定这里能做什么、不能做什么：
 
         1. 结账事件在**期间锁定之后**才发出（宿主先 ``p.locked = True`` 再发
-           事件），所以刚被封的那个月已经不能记账了。补记对象只能是**更早的
-           月份** —— 用户一般是在月底封账，而租金、管理费这类支出往往要到下个
-           月才补记凭证，正是这条路径的用武之地。
+           事件），所以刚被封的那个月以及链上更早的月份都已经不能记账了。
+           补记对象只能是**尚未锁定**的月份（通常是「关一个旧月份时，它之后
+           到上个月之间还开着的那几期」）——已经锁定的月份在这里直接跳过，
+           留给用户反结账或在页面上手动指定月份处理。
         2. 钩子事件只带 ``period_id``，插件读不到宿主的 period 表，也拿不到该
            期间的年月与序号。所以补哪些月份完全由**台账本身**决定（见
            ``_missing_months``），年月直接存在台账行上，不用去猜账套的起始年。
-
-        补不上的月份（早于任何台账记录、超过回补上限）不会静默跳过：凭证创建
-        会被宿主以「已结账，不能记账」拒绝，失败原因落在规则的失败列表里，
-        页面下次打开就能看到。
+        3. 失败**不再吞掉**（F74）：``_execute`` 把每一条失败放进返回值，这里
+           统一转成 ``RuntimeError``。宿主对钩子异常的既定处理是记日志并写
+           ``HOOK_EXECUTION_FAILED`` 审计 —— 用户/运维查得到是哪条规则、哪个
+           月份没记上。不要再说「失败原因落在规则的失败列表里」：执行台账只有
+           成功行，失败行在重试前会被删掉。
         """
         book_id = event.get("book_id")
         if not book_id:
@@ -837,9 +874,26 @@ def register(registrar, ctx):
         # 只补到**上个月**：刚封的期间已经锁了，写进去必然被宿主拒绝；当月缺没
         # 缺的，留给每日任务 —— 它在当月第一次跑的时候就会把当月补上。
         year, month = _shift_month(today.year, today.month, -1)
+        # 结账动作会把 ord <= 目标期间 的整条链上锁。锁上的月份不尝试 ——
+        # 宿主必然拒绝，报出来的只会是一条没有出路的失败。
+        locked = {(int(row.get("year") or 0), int(row.get("month") or 0))
+                  for row in ctx.period_list(book_id) if row.get("locked")}
+        failed = []
         for rule_id, gap_year, gap_month in _missing_months(ctx, book_id, today,
                                                              until=(year, month)):
-            _execute(ctx, book_id, gap_year, gap_month, [rule_id], "catchup")
+            if (gap_year, gap_month) in locked:
+                continue
+            result = _execute(ctx, book_id, gap_year, gap_month, [rule_id], "catchup")
+            for item in result.get("failed") or []:
+                failed.append("%s 规则「%s」：%s" % (
+                    _period_label(gap_year, gap_month),
+                    _text(item.get("name")) or item.get("id"),
+                    _text(item.get("reason")) or "凭证没有生成"))
+            for problem in result.get("problems") or []:
+                failed.append("%s：%s" % (_period_label(gap_year, gap_month), _text(problem)))
+        if failed:
+            # 钩子不能静默失败：宿主会记 HOOK_EXECUTION_FAILED 审计。
+            raise RuntimeError("；".join(failed[:5]))
 
     def monthly_posting(context):
         """宿主定时任务：每天 07:17（北京时间）扫一次，把当月缺的规则补上。
@@ -892,12 +946,24 @@ def register(registrar, ctx):
                     # 不按记账日设闸门：任务每天跑，当月缺哪个月就补哪个月，凭证
                     # 日期仍按规则里的「每月第几天」写。选了 31 号的规则在 11 月
                     # 1 号就会生成，日期落在 11-30（11 月没有 31 号）。
-                    _execute(ctx, book_id, year, month, [rule_id], "scheduled")
+                    result = _execute(ctx, book_id, year, month, [rule_id], "scheduled")
                 except Exception as exc:
                     # 一本账的一个月出错不该连累其余月份和其余账套：这里攒起来，
                     # 最后统一抛出，宿主会在运行记录里留下 FAILED 和原因，
                     # 已经记好的凭证不回滚。
                     errors.append("%s %s：%s" % (label, _period_label(year, month), _detail(exc)))
+                    continue
+                # F74：``_execute`` 把逐条失败放进返回值，而三个调用方里只有
+                # 手动执行会把它们显示出来。自动任务必须**如实失败** —— 否则
+                # 凭证没生成、页面无记录、调度记录还是 SUCCESS，用户以为账已记好。
+                for item in result.get("failed") or []:
+                    errors.append("%s %s：规则「%s」%s" % (
+                        label, _period_label(year, month),
+                        _text(item.get("name")) or item.get("id"),
+                        _text(item.get("reason")) or "凭证没有生成"))
+                for problem in result.get("problems") or []:
+                    errors.append("%s %s：%s" % (label, _period_label(year, month),
+                                                 _text(problem)))
         if errors:
             raise RuntimeError("；".join(errors[:5]))
 

@@ -40,6 +40,15 @@ OSS_PUBLIC_KEYS = ("endpoint", "bucket", "prefix")
 # 配生命周期规则都只在自己的一亩地里。
 DEFAULT_PREFIX = "acct-backup"
 
+#: 「管理员明确清空凭据」的哨兵值。
+#:
+#: **不能写空串。** ``system_settings.get_value`` 把空串当成「没配」并退回
+#: 环境变量，所以清空 AccessKey 后，``.env`` 里那份旧 AK 会立刻重新生效 ——
+#: 界面上显示「已清空」，备份却继续用本该吊销的凭据往桶里写（审计 F55）。
+#: 写一个非空、不可能是合法凭据的值，让「库里有值」压住 env 兜底；
+#: :func:`oss_config` 再把它当空，``require_ready`` 会明确报「缺少 AccessKey」。
+CLEARED_ACCESS_KEY = "-"
+
 
 def _settings():
     from app.core.config import settings
@@ -51,7 +60,12 @@ def oss_config(db: Session) -> dict[str, Any]:
     values: dict[str, Any] = {}
     for storage_key, (name, env_name) in OSS_SPEC.items():
         override = system_settings.get_value(db, storage_key, "")
-        values[name] = override if override else getattr(_settings(), env_name, "")
+        if override == CLEARED_ACCESS_KEY:
+            # 明确清空：不退回 env。否则「清空」只是把库里的值抹掉，
+            # 而生效配置换成了另一份旧凭据 —— 表面成功，实际没清。
+            values[name] = ""
+        else:
+            values[name] = override if override else getattr(_settings(), env_name, "")
     return values
 
 

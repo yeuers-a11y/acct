@@ -180,6 +180,24 @@ class Settings(BaseSettings):
 
     jwt_secret: str = DEFAULT_JWT_SECRET
     jwt_algorithm: str = "HS256"
+    # 结转凭证签名密钥 —— **与 JWT_SECRET 解耦**（审查 F04）。
+    #
+    # 结转凭证 remark 尾部的签名 = HMAC(这把密钥, 账套 + 凭证 id + 前一张
+    # 结转凭证 id)。以前它直接由 JWT_SECRET 派生：按安全规范轮换一次
+    # JWT_SECRET，库里所有存量结转凭证全部验签失败，「重新结转损益 /
+    # 年度结转重跑」一律报「来源不明的结转凭证」，只能逐本逐月反结账、
+    # 手工删旧凭证。
+    #
+    # **留空的默认行为与旧版完全一致**（仍从 JWT_SECRET 派生），升级不需要
+    # 任何动作。要轮换 JWT_SECRET 时，先把它的**当前值**原样写到这里：
+    # 派生算法逐字相同，存量签名立刻继续有效，此后 JWT_SECRET 怎么换都
+    # 不再影响结转。
+    #
+    # 轮换本项时，把旧值放进 CARRY_FORWARD_SIGNATURE_PREVIOUS_SECRET；
+    # 等各期重新结转（新凭证会用当前密钥重签）后再清掉旧值。
+    # 这两项都是秘密，不输出到日志、接口或错误信息里。
+    carry_forward_signature_secret: str = ""
+    carry_forward_signature_previous_secret: str = ""
     # 签发方标识（审查 M-11）。
     #
     # **为什么要有它。** JWT 载荷里没有 ``iss`` 时，一份**为别的服务**签发的
@@ -916,7 +934,10 @@ def persistent_escape_hatches(env_file: Path | None = None) -> list[tuple[str, s
         if not line or line.startswith("#") or "=" not in line:
             continue
         key, _, value = line.partition("=")
-        key = key.strip()
+        # 归一键名再比对（审查 F66）：pydantic-settings 认小写键，也认
+        # dotenv 的 ``export KEY=value`` 写法 —— 只认全大写裸键时，这两种
+        # 写法会让逃生口「打开了但闸门看不见」，既不阻断、也不列入 problems。
+        key = re.sub(r"^export\s+", "", key.strip(), flags=re.IGNORECASE).strip().upper()
         if key not in APP_SIDE_ESCAPE_HATCHES:
             continue
         value = value.split("#", 1)[0].strip().strip("\"'").strip()

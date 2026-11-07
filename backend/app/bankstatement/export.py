@@ -103,13 +103,19 @@ def make_workbook(line: dict[str, Any]) -> bytes:
         amount = _decimal(txn.get("amount"))
         balance = _decimal(txn.get("balance"))
         direction = txn.get("direction")
-        expected = None
-        if previous_balance is not None and amount is not None:
-            if direction == "IN":
-                expected = previous_balance + amount
-            elif direction == "OUT":
-                expected = previous_balance - amount
-        mismatch = expected is not None and balance is not None and balance != expected
+        mismatch = False
+        if direction not in ("IN", "OUT") or amount is None or balance is None:
+            # **与资金线同一条断链规则**（见 fundline._chain_checks）：
+            # 方向/金额/余额不完整时，前后两段不再硬接 —— 继续拿这行的
+            # 余额往下算，会把下一行标红，而真正无法校验的是这一行（F36）。
+            previous_balance = None
+        else:
+            expected = None
+            if previous_balance is not None:
+                expected = (previous_balance + amount if direction == "IN"
+                            else previous_balance - amount)
+            mismatch = expected is not None and balance != expected
+            previous_balance = balance
         values = [
             index,
             _date(txn.get("tx_date")),
@@ -124,7 +130,6 @@ def make_workbook(line: dict[str, Any]) -> bytes:
         ]
         _append_row(ws, values, date_columns=(2,), number_columns=(4, 5, 6),
                     fill="FFC7CE" if mismatch else None)
-        previous_balance = balance
     _fit_column(ws, 7, minimum=20)
 
     # 落盘前再扫一遍：历史脏字符不应让整份工作簿都写不出来。

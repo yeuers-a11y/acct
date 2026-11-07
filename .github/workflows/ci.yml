@@ -295,7 +295,7 @@ jobs:
         #   1. 报告文件不存在（上一步没落盘）
         #   2. 报告里找不到 short test summary 段（截断 / 格式变了）
         #   3. 某个护栏文件一条 PASSED 都没有（被人用 -k 收窄了范围）
-        #   4. 某个护栏文件 PASSED 少于下限 3 条
+        #   4. 某个护栏文件 PASSED 少于 **它自己的** 基线条数（只许升不许降）
         #   5. 护栏出现任何非 PASSED 状态（FAILED/ERROR/SKIPPED/**XFAIL/XPASS**）
         # 宁可误报红，也不放过「护栏其实没跑」。比原来更严的一处是第 5 条：
         # 原来只挡 SKIPPED，现在把 xfail 也算失败 —— 给护栏打 xfail 正是不该
@@ -308,8 +308,19 @@ jobs:
           import sys
 
           REPORT = pathlib.Path("pytest-report.txt")
-          GUARDRAILS = ("tests/test_test_db_guardrail.py", "tests/test_migration_guardrails.py")
-          MIN_PASSED = 3
+          # **每个护栏文件各自的下限**，按本基线真实可收集/通过数制定：
+          #   · test_test_db_guardrail.py      11 条
+          #   · test_migration_guardrails.py   44 条（43 个 def，其中 1 个参数化 2 例）
+          #   · test_audit_roadmap_check.py     8 条（终审脚本自己的反向测试）
+          #   · test_ci_pg_client_pin.py        5 条（PG 客户端钉版本 + 本闸门基线）
+          # 只许升不许降：删掉一条就会被这一步抓住。原来共用一个
+          # MIN_PASSED = 3，两个文件都能删到只剩 3 条而流水线全绿（审查 F72）。
+          GUARDRAILS = {
+              "tests/test_test_db_guardrail.py": 11,
+              "tests/test_migration_guardrails.py": 44,
+              "tests/test_audit_roadmap_check.py": 8,
+              "tests/test_ci_pg_client_pin.py": 5,
+          }
 
           def die(msg):
               print("❌ " + msg)
@@ -348,7 +359,7 @@ jobs:
                       counts[g][status] = counts[g].get(status, 0) + 1
 
           problems = []
-          for g in GUARDRAILS:
+          for g, min_passed in GUARDRAILS.items():
               c = counts[g]
               passed = c.get("PASSED", 0)
               others = {k: v for k, v in c.items() if k != "PASSED"}
@@ -356,9 +367,9 @@ jobs:
                   problems.append(f"{g}：报告里一条 PASSED 都没有"
                                   f"（该文件的状态统计：{c or '完全没出现'}）"
                                   "—— 护栏等于没上锁")
-              elif passed < MIN_PASSED:
+              elif passed < min_passed:
                   problems.append(f"{g}：只跑出 {passed} 条 PASSED，"
-                                  f"下限是 {MIN_PASSED} 条")
+                                  f"下限是 {min_passed} 条（基线，只许升不许降）")
               for k, v in sorted(others.items()):
                   problems.append(f"{g}：有 {v} 条 {k} —— 护栏必须真的 PASSED，"
                                   "删掉或跳过护栏不该让流水线变绿")

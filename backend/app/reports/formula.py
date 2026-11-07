@@ -197,6 +197,10 @@ def formula_guard() -> Iterator[None]:
 class Token:
     kind: str
     value: Any
+    #: 在原始公式串里的起止下标（``end`` 不含）。科目编码改写按位置切片，
+    #: 不能靠 ``str.find`` —— 同一个编码在公式里出现两次时分不清是哪一处。
+    start: int = 0
+    end: int = 0
 
 
 def tokenize(src: str) -> list[Token]:
@@ -214,21 +218,21 @@ def tokenize(src: str) -> list[Token]:
             j = src.find("}}", i)
             if j < 0:
                 raise FormulaError("占位符未闭合，应写成 {{本期}} 这种形式")
-            tokens.append(Token("PLACEHOLDER", src[i:j + 2]))
+            tokens.append(Token("PLACEHOLDER", src[i:j + 2], i, j + 2))
             i = j + 2
         elif ch in "<>=!":
             two = src[i:i + 2]
             if two in ("<=", ">=", "<>", "!="):
-                tokens.append(Token("OP", "!=" if two == "!=" else two))
+                tokens.append(Token("OP", "!=" if two == "!=" else two, i, i + 2))
                 i += 2
             else:
-                tokens.append(Token("OP", ch))
+                tokens.append(Token("OP", ch, i, i + 1))
                 i += 1
         elif ch in "+-*/":
-            tokens.append(Token("OP", ch))
+            tokens.append(Token("OP", ch, i, i + 1))
             i += 1
         elif ch in "(),:":
-            tokens.append(Token("PUNCT", ch))
+            tokens.append(Token("PUNCT", ch, i, i + 1))
             i += 1
         elif ch in "\"'":
             quote = ch
@@ -239,7 +243,7 @@ def tokenize(src: str) -> list[Token]:
                 j += 1
             if j >= n:
                 raise FormulaError("字符串未闭合")
-            tokens.append(Token("STRING", "".join(buf)))
+            tokens.append(Token("STRING", "".join(buf), i, j + 1))
             i = j + 1
         elif ch.isdigit() or ch == ".":
             j = i
@@ -248,19 +252,20 @@ def tokenize(src: str) -> list[Token]:
             text = src[i:j]
             if not NUM_RE.match(text):
                 raise FormulaError(f"非法数字: {text}")
-            tokens.append(Token("NUMBER", Decimal(text)))
+            tokens.append(Token("NUMBER", Decimal(text), i, j))
             i = j
         elif ADDR_RE.match(src, i):
             # 地址单独一个分支：**先于**标识符分支，否则 ``$B$5`` 连词都切不开
             # （IDENT_PART 不含 ``$``，扫描会在第一个 ``$`` 处停住）。
             m = ADDR_RE.match(src, i)
-            tokens.append(Token("CELL", (col_to_no(m.group(2)), int(m.group(4)))))
+            tokens.append(Token("CELL", (col_to_no(m.group(2)), int(m.group(4))),
+                                i, m.end()))
             i = m.end()
         elif IDENT_START.match(ch):
             j = i
             while j < n and IDENT_PART.match(src[j]):
                 j += 1
-            tokens.append(Token("IDENT", src[i:j]))
+            tokens.append(Token("IDENT", src[i:j], i, j))
             i = j
         else:
             # **必须有这一步。**
@@ -273,8 +278,123 @@ def tokenize(src: str) -> list[Token]:
             # 这是典型的「漏一个分支就死循环」：往上翻 git 也看不出来，
             # 因为所有已有分支看起来都正常。
             raise FormulaError(f"无法识别的字符 {ch!r}（第 {i + 1} 字）")
-    tokens.append(Token("EOF", None))
+    tokens.append(Token("EOF", None, n, n))
     return tokens
+
+
+# --------------------------------------------------------------------- 科目取数调用（全仓唯一一份提取实现）
+#
+# 以前「公式里有哪些科目」在三处各用一条正则各认各的：
+#   evaluate.py   科目\(\s*"([^"]+)"      —— 认不出简写，缺科目提示永远不触发
+#   importer.py   科目\("([^"\\]+)",      —— 认不出简写
+#   api/reports.py 科目\("([^"\\]+)",     —— 导入映射替换只换完整写法
+# 三处判据互相不认识，同一条公式能有三个答案。这里收成一份，判据照抄
+# ``Parser._is_subject_args``：**``(`` 后紧跟字符串、且括号里有顶层逗号**
+# 就是省掉函数名的简写。基于 token 而不是正则，字符串字面量里的
+# ``科目("...")`` 不会被误当成取数。
+
+
+def _is_shorthand_subject_open(tokens: list[Token], open_index: int) -> bool:
+    """``(`` 包住的是「字符串, 字符串, …」实参表（与 ``Parser._is_subject_args`` 同一判据）。"""
+    i = open_index + 1
+    if i >= len(tokens) or tokens[i].kind != "STRING":
+        return False
+    depth = 0
+    while i < len(tokens):
+        t = tokens[i]
+        if t.kind == "PUNCT":
+            if t.value == "(":
+                depth += 1
+            elif t.value == ")":
+                if depth == 0:
+                    return False      # 括号在逗号之前就闭合了
+                depth -= 1
+            elif t.value == "," and depth == 0:
+                return True
+        i += 1
+    return False
+
+
+def _is_subject_code_token(tokens: list[Token], index: int) -> bool:
+    """第 ``index`` 个记号是不是 ``科目("编码"…`` / ``("编码","口径"…)`` 里的编码。"""
+    if tokens[index].kind != "STRING":
+        return False
+    if (index >= 2 and tokens[index - 1].kind == "PUNCT"
+            and tokens[index - 1].value == "("
+            and tokens[index - 2].kind == "IDENT"
+            and tokens[index - 2].value == "科目"):
+        return True
+    return (index >= 1 and tokens[index - 1].kind == "PUNCT"
+            and tokens[index - 1].value == "("
+            # 前一个记号是标识符 = 这是**函数调用**的实参表，不是裸括号分组。
+            # 否则 ``IF("a","b","c")`` 的第一个实参会把自己报成「科目 a」，
+            # 让报表按 0 算并在保存时误报口径冲突（收口核验 D7）。
+            and (index == 1 or tokens[index - 2].kind != "IDENT")
+            and _is_shorthand_subject_open(tokens, index - 1))
+
+
+def _scan_tokens(src: str) -> list[Token]:
+    """只做词法。语法错的公式返回空表 —— 错由保存/求值那一层逐格报，
+    这里再抛一次只会让「缺科目提示」变成整张表的 500。"""
+    try:
+        return tokenize(src or "")
+    except FormulaError:
+        return []
+
+
+def subject_calls(src: str) -> list[tuple[str, Optional[str]]]:
+    """公式里每个科目取数调用 -> ``(编码, 取数口径字面量或 None)``。
+
+    第二个参数不是字符串字面量（例如引用单元格）时返回 ``None`` ——
+    保存期无从判断它实际会算成哪个口径，不拦。
+    """
+    tokens = _scan_tokens(src)
+    out: list[tuple[str, Optional[str]]] = []
+    for i, tok in enumerate(tokens):
+        if not _is_subject_code_token(tokens, i):
+            continue
+        measure = None
+        if (i + 2 < len(tokens) and tokens[i + 1].kind == "PUNCT"
+                and tokens[i + 1].value == "," and tokens[i + 2].kind == "STRING"):
+            measure = tokens[i + 2].value.strip()
+        out.append((tok.value.strip(), measure))
+    return out
+
+
+def subject_codes(src: str) -> list[str]:
+    """公式引用的科目编码（去重、保持出现顺序），完整与简写写法都认。"""
+    out: list[str] = []
+    for code, _measure in subject_calls(src):
+        if code and code not in out:
+            out.append(code)
+    return out
+
+
+def replace_subject_codes(src: str, mapping: dict[str, str]) -> str:
+    """按映射替换公式里的科目编码，完整与简写两种写法都换。
+
+    只改「编码参数」那一个字符串字面量，公式的其余部分（空格、地址、
+    期间占位符）逐字保留 —— 导入映射不该顺手把用户公式格式化一遍。
+    """
+    if not src or not mapping:
+        return src
+    tokens = _scan_tokens(src)
+    pieces: list[str] = []
+    last = 0
+    for i, tok in enumerate(tokens):
+        if not _is_subject_code_token(tokens, i):
+            continue
+        code = tok.value.strip()
+        target = mapping.get(code)
+        if not target or target == code:
+            continue
+        pieces.append(src[last:tok.start])
+        pieces.append(f'"{target}"')
+        last = tok.end
+    if not pieces:
+        return src
+    pieces.append(src[last:])
+    return "".join(pieces)
 
 
 def col_to_no(letters: str) -> int:

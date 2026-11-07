@@ -199,12 +199,45 @@ def _issue(kind: str, message: str, *, severity: str = "warning",
     return payload
 
 
+def _parent_code(db: Session, subject: Subject) -> Optional[str]:
+    if not subject.parent_id:
+        return None
+    parent = db.get(Subject, subject.parent_id)
+    return parent.code if parent is not None else None
+
+
 def _account_aliases(db: Session, book_id: int, subject: Subject) -> list[Subject]:
-    """同一银行账户在不同年度的科目行（按编码串起来）。"""
-    return list(db.scalars(select(Subject).where(
+    """同一银行账户在不同年度的科目行。
+
+    **编码是跨年度的稳定身份** —— 除了编码本身也会被修改：某年度没有发生额
+    时用户可以改码（见 ``api/subjects.py``），改完之后按新码查不到往年那行，
+    旧对账单会从资金线整份消失（F38）。所以再补一条退路：对编码没覆盖到的
+    年度，找「同一上级编码 + 同名」的科目行。同名多行时不并 —— 认不出是
+    哪一本账就宁可不猜，也不把两个账户的流水混成一条线。
+    """
+    aliases = list(db.scalars(select(Subject).where(
         Subject.book_id == book_id,
         Subject.code == subject.code,
     ).order_by(Subject.year, Subject.id)).all())
+    known_years = {row.year for row in aliases}
+    parent_code = _parent_code(db, subject)
+    if parent_code:
+        parent_ids = select(Subject.id).where(
+            Subject.book_id == book_id, Subject.code == parent_code)
+        candidates = db.scalars(select(Subject).where(
+            Subject.book_id == book_id,
+            Subject.name == subject.name,
+            Subject.parent_id.in_(parent_ids),
+        ).order_by(Subject.year, Subject.id)).all()
+        by_year: dict[int, list[Subject]] = {}
+        for row in candidates:
+            if row.year in known_years:
+                continue
+            by_year.setdefault(row.year, []).append(row)
+        for rows in by_year.values():
+            if len(rows) == 1:
+                aliases.append(rows[0])
+    return aliases
 
 
 def _load_scope(db: Session, book_id: int, subject: Subject,
@@ -212,10 +245,14 @@ def _load_scope(db: Session, book_id: int, subject: Subject,
                 ) -> tuple[list[_Source], list[BankStatement]]:
     aliases = _account_aliases(db, book_id, subject)
     ids = [row.id for row in aliases] or [subject.id]
+    # **同时接受当前编码与历史编码**：改过码的账户，旧对账单的快照列还是
+    # 旧码（见 ``caliber.account_subject_code`` 对快照的说明）—— 只看当前
+    # 编码会把它们整份漏掉（F38）。
+    codes = {row.code for row in aliases} or {subject.code}
     statement_filter = (
         BankStatement.book_id == book_id,
         or_(BankStatement.account_subject_id.in_(ids),
-            BankStatement.account_subject_code == subject.code),
+            BankStatement.account_subject_code.in_(codes)),
     )
     statement_stmt = select(BankStatement).where(*statement_filter)
     if from_date is not None:
@@ -640,8 +677,16 @@ def all_issues(db: Session, book_id: int, from_date: Optional[date] = None,
     for subject in subjects:
         latest_by_code.setdefault(subject.code, subject)
     accounts = []
+    handled: set[int] = set()
     for code in sorted(latest_by_code):
-        line = account_line(db, book_id, latest_by_code[code].id, from_date, to_date)
+        subject = latest_by_code[code]
+        # **同一账户只报一次**：改过编码的账户会出现在两个 code 分组里
+        # （新旧编码各一份），按科目身份去重，否则同一个断点报两遍（F38）。
+        identity = {row.id for row in _account_aliases(db, book_id, subject)}
+        if identity & handled:
+            continue
+        handled |= identity
+        line = account_line(db, book_id, subject.id, from_date, to_date)
         if not line["issues"]:
             continue
         accounts.append({

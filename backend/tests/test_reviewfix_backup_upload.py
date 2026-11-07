@@ -21,6 +21,7 @@
 from __future__ import annotations
 
 import os
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -97,3 +98,36 @@ def test_上传用的那个文件在上传后被删掉(monkeypatch, db, book, ad
     assert seen, "备份没有走文件上传"
     for path in seen:
         assert not Path(path).exists(), f"上传完的临时文件没删：{path}"
+
+
+# --------------------------------------------------------------------- 工作目录里的明文孤儿
+
+
+def test_工作目录只清理自己过期的明文临时文件(tmp_path, monkeypatch):
+    """F54：被 SIGTERM/OOM 掐断留下的明文 gzip 要清，但只清自己的、过期的。
+
+    正常路径的 finally 会删临时文件；SIGTERM 不会跑 finally，于是全量账务
+    的明文制品会一直躺在备份工作目录里。清理范围必须窄：只认
+    ``cwq-backup-*.json.gz``，且只删超过 ``STALE_TEMP_HOURS`` 的 ——
+    同一目录里别人的文件、以及并行备份正在写的文件一律不碰。
+    """
+    monkeypatch.setenv("CWQ_BACKUP_WORK_DIR", str(tmp_path))
+    old_ts = datetime.now(timezone.utc).timestamp() - (
+        service_mod.STALE_TEMP_HOURS + 1) * 3600
+
+    stale = tmp_path / "cwq-backup-dead.json.gz"
+    stale.write_bytes(b"stale plaintext")
+    os.utime(stale, (old_ts, old_ts))
+
+    fresh = tmp_path / "cwq-backup-live.json.gz"       # 并行备份正在写
+    fresh.write_bytes(b"in progress")
+
+    other_expired = tmp_path / "someone-else.json.gz"  # 不是本进程的命名
+    other_expired.write_bytes(b"not ours")
+    os.utime(other_expired, (old_ts, old_ts))
+
+    assert service_mod._workdir() == tmp_path
+
+    assert not stale.exists(), "过期的明文备份临时文件没有被清掉"
+    assert fresh.exists(), "正在写的并行备份文件被误删"
+    assert other_expired.exists(), "不属于本进程前缀的文件被误删"

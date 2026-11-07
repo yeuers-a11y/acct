@@ -795,14 +795,43 @@ def carry_forward_status(db: Session, period: Period) -> dict:
 
     前端据此把按钮在「执行结转损益」和「重新结转损益」之间切换，
     并在确认框里点名将被删除的凭证 —— 删之前必须让人知道删的是哪几张。
+
+    ---- 判据与「哪些是结转凭证」只有一份（审查 F05）-------------------
+    这里以前只认 ``source == "CARRY_FORWARD"``，而 ``organize.is_carry_forward``
+    是全仓另一份判据（来源标记 + remark/分录摘要）。导入的结转凭证
+    ``source`` 是 ``IMPORT``、摘要写着「期间损益结转」，于是结账页说「没结转」、
+    MCP 说有 —— 两个界面给出相反答案。
+
+    现在用 ``organize.carry_forward_clause()``（同一份判据的 SQL 版）。
+    ``vouchers`` 仍然**只列系统生成、重新结转会删掉的那几张**（确认框据此
+    点名），导入的单独放在 ``imported_vouchers`` 里：它们不归「重新结转」管，
+    要人工处理。
     """
-    rows = _carry_forward_vouchers(db, period)
+    rows = list(
+        db.scalars(
+            select(Voucher).where(
+                Voucher.period_id == period.id,
+                svc_organize.carry_forward_clause(),
+            ).order_by(Voucher.id)
+        ).all()
+    )
+    era = _signed_era_start(db, period.book_id)
+    system = [
+        v for v in rows
+        if v.source == "CARRY_FORWARD"
+        and _is_system_carry_forward(v, period, db, era=era)
+    ]
+    system_ids = {v.id for v in system}
+    imported = [v for v in rows if v.id not in system_ids]
     return {
         "period": period.code,
         "has": bool(rows),
-        "vouchers": [v.voucher_no for v in rows],
+        "vouchers": [v.voucher_no for v in system],
         # 全都已记账才算已记账：混着来的话重结转会按未记账处理，需要提示用户
-        "posted": bool(rows) and all(v.status == "POSTED" for v in rows),
+        "posted": bool(system) and all(v.status == "POSTED" for v in system),
+        # 系统生成 / 导入（或手工写的）分开给 —— 后者「重新结转」不会动它
+        "system_vouchers": [v.voucher_no for v in system],
+        "imported_vouchers": [v.voucher_no for v in imported],
     }
 
 
@@ -816,24 +845,64 @@ def _carry_forward_vouchers(db: Session, period: Period) -> list[Voucher]:
     )
 
 
+def _derive_signature_key(secret: str) -> bytes:
+    """由一段秘密材料派生结转签名子密钥。"""
+    return hmac.new(
+        secret.encode("utf-8"),
+        b"cwq/carry-forward-signature/v1",
+        hashlib.sha256,
+    ).digest()
+
+
 def _signature_key() -> bytes:
     """结转凭证签名用的密钥 —— **由服务端配置派生，不出现在库里**。
 
-    取自 ``JWT_SECRET``（生产环境强制校验、fail-closed，见
-    ``app/core/config.py``），再按用途派生一把子密钥，免得与签发令牌共用
+    优先取 ``CARRY_FORWARD_SIGNATURE_SECRET``；留空时与旧版完全一致，
+    从 ``JWT_SECRET`` 派生（生产环境强制校验、fail-closed，见
+    ``app/core/config.py``），再按用途派生子密钥，免得与签发令牌共用
     同一段密钥材料。
 
     说清楚它的分量：开发 / 测试环境里 ``JWT_SECRET`` 是公开的默认值，
     那时这道签名挡的是「随手打一个 source」，不是「铁了心伪造」；
     生产环境里它是真秘密，伪造不出签名。
+
+    ---- 为什么与 JWT_SECRET 解耦（审查 F04）--------------------------
+    签名以前直接绑在 JWT_SECRET 上：按安全规范轮换一次 JWT_SECRET，库里
+    所有存量结转凭证立刻验签失败，「重新结转损益 / 年度结转重跑」全部报
+    「来源不明的结转凭证」，只能逐本逐月反结账、手工删旧凭证。
+
+    配置项留空 = 沿用旧派生方式，升级不需要任何动作。要轮换 JWT_SECRET 时，
+    **先把它的当前值写到 CARRY_FORWARD_SIGNATURE_SECRET**：派生算法逐字
+    相同，存量签名立刻继续有效，此后 JWT_SECRET 怎么换都不再影响结转。
     """
     from app.core.config import settings
 
-    return hmac.new(
-        settings.jwt_secret.encode("utf-8"),
-        b"cwq/carry-forward-signature/v1",
-        hashlib.sha256,
-    ).digest()
+    secret = (getattr(settings, "carry_forward_signature_secret", "") or "").strip()
+    return _derive_signature_key(secret or settings.jwt_secret)
+
+
+def _accepted_signature_keys() -> list[bytes]:
+    """验签时接受的密钥：当前密钥 + 向后兼容的旧密钥。
+
+    轮换边界：
+
+    * 配置项留空时只有一把（JWT_SECRET 派生），与旧版逐字相同；
+    * 设置了专用密钥后，旧版按 JWT_SECRET 派生的签名仍认 —— 只要
+      JWT_SECRET 还没换过（或者按上面的做法先把旧值固定进专用密钥）；
+    * 轮换专用密钥本身时，把旧值放进
+      ``CARRY_FORWARD_SIGNATURE_PREVIOUS_SECRET``，等各期重新结转
+      （新凭证会用新密钥重签）后再清掉旧值。
+    """
+    from app.core.config import settings
+
+    secret = (getattr(settings, "carry_forward_signature_secret", "") or "").strip()
+    keys = [_derive_signature_key(secret or settings.jwt_secret)]
+    if secret:
+        keys.append(_derive_signature_key(settings.jwt_secret))
+    previous = (getattr(settings, "carry_forward_signature_previous_secret", "") or "").strip()
+    if previous:
+        keys.append(_derive_signature_key(previous))
+    return keys
 
 
 def _prev_carry_forward_id(db: Session, v: Voucher) -> int:
@@ -848,7 +917,7 @@ def _prev_carry_forward_id(db: Session, v: Voucher) -> int:
     return int(prev or 0)
 
 
-def _carry_forward_token(db: Session, v: Voucher) -> str:
+def _carry_forward_token(db: Session, v: Voucher, key: bytes | None = None) -> str:
     """结转凭证签名里的**不可猜测成分**。
 
     ``HMAC(服务端密钥, 账套 + 凭证 id + 前一张系统结转凭证 id)``。
@@ -856,9 +925,12 @@ def _carry_forward_token(db: Session, v: Voucher) -> str:
     为什么是这三样：凭证 id 绑住「这一行」；前一张系统凭证 id 把同一期
     的几张结转凭证**串成一条链**（动一张、其余的签名就都对不上）；
     密钥在服务端，没有它谁也算不出这个值。
+
+    ``key`` 只给验签用：轮换期间要拿旧密钥复算一遍（见
+    ``_accepted_signature_keys``）；生成时永远用当前密钥。
     """
     raw = f"{v.book_id}:{v.id}:{_prev_carry_forward_id(db, v)}".encode("utf-8")
-    return hmac.new(_signature_key(), raw, hashlib.sha256).hexdigest()[:16]
+    return hmac.new(key or _signature_key(), raw, hashlib.sha256).hexdigest()[:16]
 
 
 def _remark_token(remark: str, base: str) -> str | None:
@@ -980,8 +1052,9 @@ def _is_system_carry_forward(v: Voucher, period: Period, db: Session,
                     return True
                 continue
             token = _remark_token(v.remark, base)
-            if token is not None and hmac.compare_digest(
-                token, _carry_forward_token(db, v)
+            if token is not None and any(
+                hmac.compare_digest(token, _carry_forward_token(db, v, key))
+                for key in _accepted_signature_keys()
             ):
                 return True
     return False
@@ -995,6 +1068,28 @@ _CARRY_FORWARD_SIGNATURES = {
     "结转损益（成本费用类）": "期间损益结转",
     "结转本年利润": "结转本年利润",
 }
+
+#: 「重新结转损益」只处理这两张月末凭证；第三项「结转本年利润」是年度结转的
+#: 产物，由 ``year_end_carry`` 自己管理（审查 F01）。
+_MONTH_END_CARRY_FORWARD_SUFFIXES = ("结转损益（收入类）", "结转损益（成本费用类）")
+
+
+def _resign_carry_forward(db: Session, v: Voucher) -> None:
+    """按**当前**的签名链重签一遍（改 remark 尾部的签名尾巴）。
+
+    **什么时候需要重签。** 签名链把同一期间的结转凭证串起来（签名算的是
+    「前一张系统结转凭证 id」）。删掉链上的一张，链上其余的签名就算不出来了 ——
+    而它们**不归这次删除管**：12 月的月末结转凭证被「重新结转损益」删掉时，
+    年度结转那张（``结转本年利润``）的前一张正是它，而那张归
+    ``year_end_carry`` 管。签名验不过 → 它会被当成「来源不明的结转凭证」，
+    下一次年度结转直接报错停下。
+
+    所以删完之后把**这次删之前验过是系统生成的**那些重新签一遍 ——
+    只重签「本来就验得过」的，不给伪造的凭证开口子。
+    """
+    base = v.remark.rsplit(" #", 1)[0] if " #" in v.remark else v.remark
+    v.remark = f"{base} #{_carry_forward_token(db, v)}"
+    db.flush()
 
 
 def _drop_carry_forward(db: Session, period: Period, existing: list[Voucher],
@@ -1025,6 +1120,15 @@ def _drop_carry_forward(db: Session, period: Period, existing: list[Voucher],
             "请先到凭证列表确认它的来历，手工处理后再结转。"
         )
 
+    # **删之前**先把「同期间、不是这次要删的、验过是系统生成的」记下来 ——
+    # 它们的签名链上可能有这次要删的凭证（12 月的月末凭证 → 年度结转那张），
+    # 删完链就断了（见 ``_resign_carry_forward``）。
+    doomed = {v.id for v in existing}
+    survivors = [
+        v for v in _carry_forward_vouchers(db, period)
+        if v.id not in doomed and _is_system_carry_forward(v, period, db, era=era)
+    ]
+
     removed = []
     for v in existing:
         log(
@@ -1036,6 +1140,9 @@ def _drop_carry_forward(db: Session, period: Period, existing: list[Voucher],
         removed.append(v.voucher_no)
         db.delete(v)
     db.flush()
+    # 链断了的重新签一遍（只签「本来就验得过」的）。
+    for v in survivors:
+        _resign_carry_forward(db, v)
     return removed
 
 
@@ -1078,7 +1185,21 @@ def carry_forward_profit(db: Session, book_id: int, period: Period,
             f"请先结账 {prev.code}。"
         )
 
-    existing = _carry_forward_vouchers(db, period)
+    # **只认本期的两张月末结转损益凭证**（审查 F01）。
+    #
+    # 年度结转写的那张「结转本年利润」也落在 12 月、``source`` 也是
+    # CARRY_FORWARD，签名同样验得过；以前这里不区分，重新结转 12 月时会把
+    # 它整张删掉，而本函数只重建月末那两张、不重建年度结转 ——
+    # 结果本年利润重新挂上全年利润、未分配利润归零，借贷仍然平，全程无报错。
+    #
+    # 年度结转凭证归 ``year_end_carry`` 自己删/重做（它有自己的过滤）。
+    existing = [
+        v for v in _carry_forward_vouchers(db, period)
+        if any(
+            _remark_matches(v.remark or "", f"{period.code} {suffix}")
+            for suffix in _MONTH_END_CARRY_FORWARD_SUFFIXES
+        )
+    ]
     removed: list[str] = []
     keep_posted = False
     if existing:
@@ -1523,14 +1644,16 @@ def year_end_carry(db: Session, book: Book, user: SysUser,
     仍有余额搬不过去才**拒绝结转**并列出差异，见 ``_refresh_opening``。
 
     ---- 科目名变了：先问一次 -------------------------------------------
-    ``confirmed_subject_codes`` 是**用户确认过的科目编码**（见
-    ``detect_subject_name_changes``）。同一编码在新年度改了名字、而余额非零时，
-    结转会把钱搬到「代表不同内容」的新科目上 —— 不报错，但账已经错了。
+    ``confirmed_subject_codes`` 是**用户确认过的 (科目编码, 新名字)**（见
+    ``detect_subject_name_changes``；元素形如 ``"<code>\\t<new_name>"``）。
+    同一编码在新年度改了名字、而余额非零时，结转会把钱搬到「代表不同内容」
+    的新科目上 —— 不报错，但账已经错了。
 
-    所以这一步**先停下来问人**：确认过（清单里的编码覆盖了当前的全部差异）
-    才继续。这里的确认是**按编码精确到条**的，不是「一律放行」——
-    两次点击之间清单若变了（另一个标签页改了科目表），当前这份清单
-    没被覆盖，就重新问一次，而不是拿一份过期的确认去放行新的差异。
+    所以这一步**先停下来问人**：确认过（清单里的编码与名字都覆盖了当前的全部
+    差异）才继续。确认是**按编码 + 新名字精确到条**的，不是「一律放行」——
+    两次点击之间清单若变了（另一个标签页改了科目表，哪怕编码集合不变、
+    只是名字又改了一次），当前这份确认没被覆盖，就重新问一次，
+    而不是拿一份过期的确认去放行新的差异。
     """
     from app.accounting.vouchers import create_voucher, post_vouchers
     from app.accounting.years import copy_chart, subjects_of
@@ -1627,61 +1750,89 @@ def year_end_carry(db: Session, book: Book, user: SysUser,
     # 而各期结账时的损益结平校验已经要求损益科目余额全为 0
     # （``close_period`` 会报「还没做结转损益」），没有可冲平的数。
     if profit:
-        eng = LedgerEngine.for_ledger(db, book.id)
-        bal = eng.figures(profit.id, last.ord).closing
-        if bal != ZERO:
+        # 12 月里已有的年度结转凭证先找出来，**在算冲平金额之前删掉**（审查 F03）。
+        # 它是上一次年度结转留下的「借本年利润 / 贷未分配利润」，签名也验得过；
+        # 若先按「含这张旧凭证」的余额算出 amt、再删旧凭证，amt 就少算了
+        # 旧凭证那一笔 —— 本年利润冲不平、未分配利润错位，而借贷仍然平衡。
+        stale = [v for v in _carry_forward_vouchers(db, last)
+                 if _remark_matches(v.remark, f"{current_year}年 结转本年利润")]
+        # 没有旧凭证时，才需要用「当前余额是否为 0」决定要不要动手
+        # （零余额年度不生成结转凭证）。有旧凭证则一定要删掉重做。
+        bal = LedgerEngine.for_ledger(db, book.id).figures(profit.id, last.ord).closing
+        if bal != ZERO or stale:
             if last.locked:
                 batch_unclose(db, book.id, last, user, revert_posting=True, commit=False)
                 last = db.get(Period, last.id)
                 unlocked_for_carry = True
-            # 借贷方向必须**按 bal 的正负分两套**。系统内部口径是「借正贷负」
-            # （closing = opening + period_dr - period_cr），所以：
-            #
-            #   盈利 bal<0（本年利润在贷方）→ 借 本年利润 / 贷 未分配利润（留存收益增加）
-            #   亏损 bal>0（本年利润在借方）→ 贷 本年利润 / 借 未分配利润（留存收益减少）
-            #
-            # 之前这里不分盈亏，一律生成「借本年利润 / 贷未分配利润」，
-            # 代码注释还声称两种情况都成立 —— 这个判断是错的：
-            # 亏损时那样做等于给本年利润**再记一笔借方**，
-            # 审计实测 100 的亏损被结成 200（不但没冲平，还翻倍），
-            # 未分配利润方向也跟着反。因为分录借贷平衡，系统自检不会报错，
-            # 错误会静默沉淀并污染次年每一份报表。
-            #
-            # 12 月里已有的结转凭证先删掉再重做：改了 2026 的数再点一次年度结转
-            # 是常规操作，不删就会叠出第二张结转凭证，未分配利润凭空翻倍。
-            stale = [v for v in _carry_forward_vouchers(db, last)
-                     if _remark_matches(v.remark, f"{current_year}年 结转本年利润")]
+            # 重新结转是常规操作（改了 2026 的数再点一次年度结转），
+            # 不删就会叠出第二张结转凭证，未分配利润凭空翻倍。
             if stale:
                 _drop_carry_forward(db, last, stale, user)
+                # 删旧年度结转凭证会在 12 月号段里留下一个洞；紧接着的
+                # ``post_vouchers`` 要求「整理干净」才肯记账，不补洞的话
+                # 第二次年度结转永远停在「凭证还没整理干净」。
+                # 此时期间刚被 batch_unclose 退回未结账，整理只动未记账凭证，
+                # 正好把这批（含用户刚补的调整）重新发成连续号。
+                svc_organize.apply_organize(
+                    db, book_id=book.id, user=user, period_id=last.id)
+                # **必须换一个新引擎重算**：LedgerEngine 实例内记忆化，
+                # 删除之前构造的实例拿到的仍是旧数（审查 F03）。
+                #
+                # **重算必须和 carry_forward_profit 同一口径**：上面若执行了
+                # ``batch_unclose(revert_posting=True)``，12 月的凭证（包括
+                # 用户刚补的调整分录）已经全部退回 UNPOSTED。默认引擎只看
+                # POSTED，会把它们排除在外 —— 算出的仍是删除前的旧数，
+                # 本年利润挂着一个不为零的尾巴走进次年。审查 D1。
+                bal = LedgerEngine.for_ledger(
+                    db, book.id, include_unposted=True).figures(
+                    profit.id, last.ord).closing
 
-            # 冲平本年利润 = 往它余额的反方向记一笔同额分录。
-            # 盈利在贷方（负）→ 借方冲平；亏损在借方（正）→ 贷方冲平。
-            #
-            # 摘要与 remark 一起是这张凭证的**系统签名**
-            # （``_CARRY_FORWARD_SIGNATURES``）—— 「重新结转」时
-            # ``_drop_carry_forward`` 靠它认出这张是系统生成的才肯删。
-            # 改这两处字面量必须同步改签名表，否则第二次年度结转会
-            # 撞上「来源不明的结转凭证」而拒绝执行。
-            # remark 末尾的签名尾巴由 ``_sign_carry_forward`` 在建完凭证后补上。
-            amt = abs(bal)
-            profit_dir = "DEBIT" if bal < 0 else "CREDIT"
-            entries = [
-                {"subject_id": profit.id, "direction": profit_dir, "amount": amt,
-                 "summary": "结转本年利润"},
-                {"subject_id": retained.id,
-                 "direction": "CREDIT" if bal < 0 else "DEBIT", "amount": amt,
-                 "summary": "结转本年利润"},
-            ]
-            v = create_voucher(db, book_id=book.id, user=user,
-                               voucher_date=date(current_year, 12, 31), entries=entries,
-                               source="CARRY_FORWARD", remark=f"{current_year}年 结转本年利润",
-                               internal=True, commit=False)
-            # 补签名尾巴（不可猜测的那一段，见 ``_carry_forward_token``）
-            _sign_carry_forward(db, v, f"{current_year}年 结转本年利润")
+            if bal != ZERO:
+                # 借贷方向必须**按 bal 的正负分两套**。系统内部口径是「借正贷负」
+                # （closing = opening + period_dr - period_cr），所以：
+                #
+                #   盈利 bal<0（本年利润在贷方）→ 借 本年利润 / 贷 未分配利润（留存收益增加）
+                #   亏损 bal>0（本年利润在借方）→ 贷 本年利润 / 借 未分配利润（留存收益减少）
+                #
+                # 之前这里不分盈亏，一律生成「借本年利润 / 贷未分配利润」，
+                # 代码注释还声称两种情况都成立 —— 这个判断是错的：
+                # 亏损时那样做等于给本年利润**再记一笔借方**，
+                # 审计实测 100 的亏损被结成 200（不但没冲平，还翻倍），
+                # 未分配利润方向也跟着反。因为分录借贷平衡，系统自检不会报错，
+                # 错误会静默沉淀并污染次年每一份报表。
+                #
+                # 冲平本年利润 = 往它余额的反方向记一笔同额分录。
+                # 盈利在贷方（负）→ 借方冲平；亏损在借方（正）→ 贷方冲平。
+                #
+                # 摘要与 remark 一起是这张凭证的**系统签名**
+                # （``_CARRY_FORWARD_SIGNATURES``）—— 「重新结转」时
+                # ``_drop_carry_forward`` 靠它认出这张是系统生成的才肯删。
+                # 改这两处字面量必须同步改签名表，否则第二次年度结转会
+                # 撞上「来源不明的结转凭证」而拒绝执行。
+                # remark 末尾的签名尾巴由 ``_sign_carry_forward`` 在建完凭证后补上。
+                amt = abs(bal)
+                profit_dir = "DEBIT" if bal < 0 else "CREDIT"
+                entries = [
+                    {"subject_id": profit.id, "direction": profit_dir, "amount": amt,
+                     "summary": "结转本年利润"},
+                    {"subject_id": retained.id,
+                     "direction": "CREDIT" if bal < 0 else "DEBIT", "amount": amt,
+                     "summary": "结转本年利润"},
+                ]
+                v = create_voucher(db, book_id=book.id, user=user,
+                                   voucher_date=date(current_year, 12, 31), entries=entries,
+                                   source="CARRY_FORWARD", remark=f"{current_year}年 结转本年利润",
+                                   internal=True, commit=False)
+                # 补签名尾巴（不可猜测的那一段，见 ``_carry_forward_token``）
+                _sign_carry_forward(db, v, f"{current_year}年 结转本年利润")
 
-            # 追加凭证后 12 月又变成未记账，重新记账并结账
-            post_vouchers(db, book.id, [v.id], user, commit=False)
-            close_period(db, last, user, commit=False)
+                # 追加凭证后 12 月又变成未记账，重新记账并结账
+                post_vouchers(db, book.id, [v.id], user, commit=False)
+                close_period(db, last, user, commit=False)
+            elif unlocked_for_carry:
+                # 删掉旧凭证后余额恰好归零：没有新凭证要记，
+                # 但期间已经被解锁了，必须关回去。
+                close_period(db, last, user, commit=False)
 
     # 2. 追加下一年的会计期间（ord 跨年度连续，接着往下排）
     new_periods = ensure_periods(db, book, target_year)
@@ -1766,11 +1917,22 @@ def year_end_carry(db: Session, book: Book, user: SysUser,
     # 就是一次干净的结转。
     changes = detect_subject_name_changes(src_subjects, dst_subjects, fmap)
     if changes:
-        acked = {str(c).strip() for c in (confirmed_subject_codes or [])}
-        # 确认是**按编码精确到条**的：当前这份清单必须整个被覆盖过。
-        # 两次点击之间清单变了（另一个标签页改了科目表），就重新问一次 ——
-        # 拿一份过期的确认去放行新的差异，正是这里要防的那件事。
-        if not all(c["code"] in acked for c in changes):
+        # 确认键是 **(编码, 新名字)**，不是只有编码（审查 F77）。
+        # 只比编码时，同一编码在两次点击之间被再改成第三个名字，旧确认照样有效 ——
+        # 钱会搬到用户没看过的科目上，而借贷仍然平、系统自检不报错。
+        #
+        # 协议：每个元素是 ``"<code>\t<new_name>"``（科目编码按 F67 不允许含空白，
+        # 所以 TAB 只会出现在分隔处；名字里即使有 TAB 也只会留在后半段）。
+        # 旧的「只传编码」不再放行 —— 那等于没有绑定名字。
+        acked: dict[str, str] = {}
+        for item in (confirmed_subject_codes or []):
+            code, sep, name = str(item).partition("\t")
+            if sep:
+                acked[code.strip()] = name.strip()
+        if not all(
+            acked.get(str(c["code"])) == str(c["new_name"] or "").strip()
+            for c in changes
+        ):
             raise SubjectChangeConfirmRequired(
                 _subject_change_message(current_year, target_year, changes),
                 changes, from_year=current_year, to_year=target_year)

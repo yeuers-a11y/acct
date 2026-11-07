@@ -310,6 +310,27 @@ def _protect_statement_matches(ctx, stmt, books):
             _fail("这份原件仍有有效核对关系，请先在对账工作台撤销后再删除或重新解析。", 409)
 
 
+def _delete_original(ctx, relative_path, book_id):
+    """删除宿主 ``shared/`` 里这份对账单的原件（F43）。
+
+    宿主只接受 ``shared/<uuid>.<ext>`` 这个形状并校验账套访问权；插件这边
+    只把**自己台账里记着的路径**原样交回去，不拼路径、不收外部输入。
+    老宿主没有 ``statement.delete`` 能力时保留文件（不静默删台账之外的东西），
+    删除失败只记审计，不让已经完成的行处理回滚。
+    """
+    path = _text(relative_path)
+    if not path.startswith("shared/"):
+        return False
+    try:
+        ctx.statement.delete(path, book_id=int(book_id))
+    except AttributeError:
+        return False
+    except HTTPException:
+        ctx.audit_write("statement_original_cleanup_failed")
+        return False
+    return True
+
+
 # --------------------------------------------------------------------------
 # 2.4.0：给 AI 对账用的两条线与候选匹配
 #
@@ -360,6 +381,71 @@ def _reconciled_ids(model):
         for item in group.get("bank") or []:
             ids.add(item)
     return ids
+
+
+#: 资金线异常的可读说法。**kind 保持原样**（调用方按它分支），这里只补一句
+#: 人话和定位字段 —— 给 MCP 组的 F47 用。
+#:
+#: kind 用**宿主权威词表**（``fundline._CHAIN_BREAK_KINDS`` /
+#: ``_UNVERIFIABLE_KINDS``）：``balance_gap`` → BALANCE_GAP（断链），
+#: ``ambiguous_order`` / ``account_conflict`` / ``incomplete_row`` →
+#: AMBIGUOUS_ORDER / ACCOUNT_CONFLICT / INCOMPLETE_ROW（不可判定）。
+#: 共享卡分支与普通账户分支必须给同一套口径，agent 才不会对同一类问题
+#: 在一张卡上说「断链」、在另一张卡上说「正常」。
+CHAIN_ISSUE_MESSAGES = {
+    "balance_gap": "银行流水余额断开：上一笔余额 {previous_balance}，"
+                   "这一笔之前应为 {next_before_balance}，差 {difference}",
+    "incomplete_row": "这笔流水缺少足够的银行字段（流水号/时间/方向/金额/余额），"
+                      "无法参与余额连续性校验",
+    "ambiguous_order": "同一秒内有多笔流水，按余额无法唯一确定先后顺序",
+    "account_conflict": "多行流水的银行标识相同，无法判定是否为同一笔",
+}
+
+
+def _chain_issue_view(issue, transactions, row_to_tx):
+    """一条链异常 → 可读 message + 按实际可得的定位字段。
+
+    契约（MCP 组 F47 按这个适配）：
+      * ``kind`` 原样保留；
+      * ``message`` 是中文人话；
+      * ``transaction`` 是交易 id（``tx-N``），能定位时给出；
+      * ``tx_date`` / ``month``（YYYY-MM）/ ``book_id`` 从对应交易上取，
+        取不到就是空串 / None —— 不猜。
+    其余原始字段（``previous_balance``、``rows``、``transactions`` …）一并保留。
+    """
+    view = dict(issue)
+    kind = _text(issue.get("kind")) or "unknown"
+    tx_id = _text(issue.get("transaction"))
+    tx = transactions.get(tx_id)
+    if tx is None:
+        for candidate in issue.get("transactions") or []:
+            if _text(candidate) in transactions:
+                tx_id, tx = _text(candidate), transactions[_text(candidate)]
+                break
+    if tx is None:
+        for row_id in issue.get("rows") or []:
+            mapped = row_to_tx.get(int(row_id)) if isinstance(row_id, int) else None
+            if mapped:
+                tx_id, tx = mapped, transactions.get(mapped)
+                break
+    tx = tx or {}
+    template = CHAIN_ISSUE_MESSAGES.get(kind)
+    if template:
+        message = template.format(
+            previous_balance=_text(issue.get("previous_balance")) or "未知",
+            next_before_balance=_text(issue.get("next_before_balance")) or "未知",
+            difference=_text(issue.get("difference")) or "未知")
+    else:
+        message = "资金线存在一处未识别的异常（%s）" % kind
+    view.update({
+        "kind": kind,
+        "message": message,
+        "transaction": tx_id or None,
+        "tx_date": _text(tx.get("tx_date")),
+        "month": _text(tx.get("tx_date"))[:7],
+        "book_id": tx.get("owner_book_id"),
+    })
+    return view
 
 
 def _fund_line_view(model, *, month=None, page=1, page_size=LINE_PAGE_DEFAULT):
@@ -420,7 +506,15 @@ def _fund_line_view(model, *, month=None, page=1, page_size=LINE_PAGE_DEFAULT):
             "reconciled": _text(tx.get("id")) in reconciled,
         })
 
-    issues = model.get("issues") or []
+    transactions_by_id = {_text(tx.get("id")): tx for tx in model.get("transactions") or []}
+    row_to_tx = {}
+    for tx in model.get("transactions") or []:
+        for source in tx.get("sources") or []:
+            row_id = source.get("row_id")
+            if isinstance(row_id, int):
+                row_to_tx[row_id] = _text(tx.get("id"))
+    issues = [_chain_issue_view(issue, transactions_by_id, row_to_tx)
+              for issue in model.get("issues") or [] if isinstance(issue, dict)]
     card = model.get("card") or {}
     return {
         "card": {"id": card.get("id"), "name": _text(card.get("name")),
@@ -498,35 +592,91 @@ def _ledger_line_view(model, *, book_id=None, month=None,
             "summary": _text(entry.get("summary")),
             "direction": _text(entry.get("direction")),
             "amount": _money(entry.get("amount")),
-            # 本账余额（该科目在本账的滚动余额）与合计余额（各账套加总后的滚动余额）
-            "book_balance": _money(entry.get("book_balance_cents")),
-            "aggregate_balance": _money(entry.get("aggregate_balance_cents")),
+            # 本账余额（该科目在本账的滚动余额）与合计余额（各账套加总后的滚动余额）。
+            # 两者都是**分**，统一走 money()（分 → 元）；以前这里用 _money()
+            # 当元处理，金额被放大 100 倍。
+            "book_balance": money(entry.get("book_balance_cents")),
+            # 只看一本账时，「合计」就是这一本 —— 两者取同一个数（F75）。
+            "aggregate_balance": money(entry.get("book_balance_cents") if wanted_book
+                                       else entry.get("aggregate_balance_cents")),
             "reconciled": entry.get("id") in reconciled,
         })
 
     period_rows = []
     for item in periods:
-        if wanted_book and wanted_book not in [int(b.get("book_id") or 0) for b in item.get("books") or []]:
+        books = item.get("books") or []
+        book_item = next((b for b in books
+                          if int(b.get("book_id") or 0) == wanted_book), None) if wanted_book else None
+        if wanted_book and book_item is None:
             continue
         if wanted_month and _text(item.get("month")) != wanted_month:
             continue
+        if wanted_book:
+            # F75：单账套视图的金额**已经算在这本账的 books 里**，而顶层四个
+            # 金额只有在「全部成员账套都齐」时才填 —— 只查一本账时它们永远是
+            # null。这里按该账套投影取值，合计口径也只按这一本算。
+            opening = money(book_item.get("opening_cents"))
+            debit = money(book_item.get("debit_cents"))
+            credit = money(book_item.get("credit_cents"))
+            closing = money(book_item.get("closing_cents"))
+            complete = bool(book_item.get("valid"))
+            coverage, expected = 1, 1
+            missing = [wanted_book] if wanted_book in [int(b) for b in item.get("missing") or []] else []
+            unopened = [wanted_book] if wanted_book in [int(b) for b in item.get("unopened") or []] else []
+        else:
+            opening = _money(item.get("opening"))
+            debit = _money(item.get("debit"))
+            credit = _money(item.get("credit"))
+            closing = _money(item.get("closing"))
+            complete = bool(item.get("complete"))
+            coverage = int(item.get("coverage") or 0)
+            expected = int(item.get("expected") or 0)
+            missing = [int(b) for b in item.get("missing") or []]
+            unopened = [int(b) for b in item.get("unopened") or []]
         period_rows.append({
             "month": _text(item.get("month")),
-            "opening": _money(item.get("opening")),
-            "debit": _money(item.get("debit")),
-            "credit": _money(item.get("credit")),
-            "closing": _money(item.get("closing")),
+            "opening": opening,
+            "debit": debit,
+            "credit": credit,
+            "closing": closing,
             "count": int(item.get("count") or 0),
             # complete=False = 这一期的合计**不完整**（有账套缺期初锚点或未启用）
-            "complete": bool(item.get("complete")),
-            "coverage": int(item.get("coverage") or 0),
-            "expected": int(item.get("expected") or 0),
-            "missing": [int(b) for b in item.get("missing") or []],
-            "unopened": [int(b) for b in item.get("unopened") or []],
+            "complete": complete,
+            "coverage": coverage,
+            "expected": expected,
+            "missing": missing,
+            "unopened": unopened,
         })
 
     card = model.get("card") or {}
     summary = ledger.get("summary") or {}
+    issues = list(ledger.get("issues") or [])
+    issue_count = int(summary.get("issues") or 0)
+    if wanted_book:
+        # 单账套视图只报**这一本账**的链异常：别的账套缺锚点是合计口径的事，
+        # 不该把「只看这一本」的结论判成断链（F75）。
+        #
+        # **合计类异常（没有 book_id）也必须排除**：它们说的是「各账套加总
+        # 对不上」，不是这一本账的断点；把它算进来会出现
+        # chain_ok=false + 一条跟本账无关的 issue（收口核验 D3）。
+        issues = [issue for issue in issues
+                  if issue.get("book_id") == wanted_book]
+        complete_all = bool(period_rows) and all(row["complete"] for row in period_rows)
+        summary = {
+            "chain_ok": complete_all and not issues,
+            "issue_count": len(issues),
+            "opening": period_rows[0]["opening"] if period_rows else None,
+            "closing": period_rows[-1]["closing"] if period_rows else None,
+            "debit": money(sum(cents(row["debit"]) or 0 for row in period_rows)) if complete_all else None,
+            "credit": money(sum(cents(row["credit"]) or 0 for row in period_rows)) if complete_all else None,
+            "scope_opening": money(sum(int(b.get("amount_cents") or 0)
+                                       for b in ledger.get("bridges") or []
+                                       if int(b.get("book_id") or 0) == wanted_book)),
+            "entry_count": int(summary.get("entry_count") or 0),
+            "from_month": period_rows[0]["month"] if period_rows else None,
+            "to_month": period_rows[-1]["month"] if period_rows else None,
+        }
+        issue_count = len(issues)
     return {
         "card": {"id": card.get("id"), "name": _text(card.get("name")),
                  "currency": _text(card.get("currency")) or "CNY"},
@@ -537,7 +687,7 @@ def _ledger_line_view(model, *, book_id=None, month=None,
         "periods": period_rows,
         "bridges": ledger.get("bridges") or [],
         "summary": {"chain_ok": bool(summary.get("chain_ok")),
-                    "issue_count": int(summary.get("issues") or 0),
+                    "issue_count": issue_count,
                     "opening": _money(summary.get("opening")),
                     "closing": _money(summary.get("closing")),
                     "debit": _money(summary.get("debit")),
@@ -546,7 +696,7 @@ def _ledger_line_view(model, *, book_id=None, month=None,
                     "entry_count": int(summary.get("entry_count") or 0),
                     "from_month": _text(summary.get("from_month")),
                     "to_month": _text(summary.get("to_month"))},
-        "issues": (ledger.get("issues") or [])[:50],
+        "issues": issues[:50],
         "read_errors": ledger.get("read_errors") or [],
         "rows": rows,
         "page": index, "page_size": size, "total": total,

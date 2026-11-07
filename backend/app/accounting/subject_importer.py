@@ -303,8 +303,13 @@ def _check_prefix_categories(subjects: list[dict]) -> None:
 
     * 首位**不在**本账套体系里（比如 6、7 开头）→ 不校验，无从判断。
     * 首位在，但这份表把它用在了**另一个类别**上（同一首位的所有科目都
-      不是本账套给这个首位的类别）→ 不校验：这份表用的是另一套体系，
+      不是本账套给这个首位的类别）→ 一般跳过：这份表用的是另一套体系，
       拿本账套的规则去判它就是误伤。
+
+    **例外：类别是 PROFIT 时一律按首位再核一次**（审查 F13）。整段 1xxx
+    被标成「损益类」正是最危险的一种错标（资产余额会被结转进本年利润），
+    而它恰好会让上面那条「同一首位只用一种类别」的判据整体跳过。
+    首位不在本账套体系里的（旧准则 6xxx 损益类）仍然不判。
 
     只有「这个首位在这份表里已经按本账套的体系用起来」时，才拿它去校验
     同一位位的**个别**科目 —— 那才是真正的「类型列写错了」。
@@ -322,15 +327,42 @@ def _check_prefix_categories(subjects: list[dict]) -> None:
         digit for digit, cats in used.items()
         if digit in canonical and canonical[digit] in cats
     }
-    if not checkable:
-        return
+    if checkable:
+        for item in subjects:
+            code = item.get("code") or ""
+            category = item.get("category")
+            if not code or not category:
+                continue
+            digit = code[0]
+            if digit not in checkable or category == canonical[digit]:
+                continue
+            _add_error(item, (
+                f"科目编码首位与「类型」不一致：{code} {item.get('name', '')} 的编码首位"
+                f"「{digit}」在本账套的编码体系里是"
+                f"{_CATEGORY_LABELS.get(canonical[digit], canonical[digit])}，"
+                f"而这张表把它标成了{_CATEGORY_LABELS.get(category, category)}。"
+                f"请核对外部科目表的「类型」列 —— 类型写错会让结转损益搬错科目的余额，"
+                f"而借贷仍然平衡、系统自检查不出来。"
+            ))
+
+    # **类别是 PROFIT 的科目再按编码首位独立核对一次**（审查 F13）。
+    #
+    # 上面那条有一个盲区：如果整段 1xxx 都被标成「损益类」，这个首位在
+    # 本表里就只用过 PROFIT 一种类别，`checkable` 判它「不是本账套体系」
+    # 而整体跳过 —— 可 1 在本账套里明确是资产类。结转标记正是
+    # `category == "PROFIT"` 推出来的，这段错标之后月末结转会把资产科目的
+    # 余额整体搬进本年利润，而借贷仍然平衡、试算平衡与系统自检都发现不了。
+    #
+    # 只复核 PROFIT 一侧：编码首位不在 canonical 的（旧准则 6xxx 损益类）
+    # 不判 —— 那是另一套编号，无从比较。报文与上面逐字相同，
+    # `_add_error` 会把重复项去掉。
     for item in subjects:
         code = item.get("code") or ""
         category = item.get("category")
-        if not code or not category:
+        if not code or category != "PROFIT":
             continue
         digit = code[0]
-        if digit not in checkable or category == canonical[digit]:
+        if digit not in canonical or canonical[digit] == "PROFIT":
             continue
         _add_error(item, (
             f"科目编码首位与「类型」不一致：{code} {item.get('name', '')} 的编码首位"

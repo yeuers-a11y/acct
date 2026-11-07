@@ -11,9 +11,38 @@ from app.accounting import vouchers as svc
 from app.ledger import queries
 from app.core.db import get_db
 from app.core.deps import get_my_book
+from app.core.money import money_str
 from app.models import Book, Period, Voucher
 
 router = APIRouter(prefix="/api/books/{book_id}/ledger", tags=["账簿"])
+
+
+def _money(value):
+    """账簿接口的金额出口：两位小数字符串，与凭证列表同一口径。
+
+    直接返回 Decimal 会被 FastAPI 的 decimal_encoder 转成 float，
+    18 位整数在那一步就已经不是原来那个数了（屏幕与导出的数对不上）。
+    这里在**接口边界**统一成文本，`queries` 里仍保留 Decimal 供打印、
+    Excel 与 MCP 继续计算 —— 那些通道各有自己的金额口径，不能被这里改掉。
+    """
+    return None if value is None else money_str(value)
+
+
+def _money_row(row: dict, fields: tuple[str, ...]) -> dict:
+    """把一行的指定金额字段换成两位小数字符串（其余字段原样）。"""
+    return {**row, **{f: _money(row.get(f)) for f in fields}}
+
+
+#: 余额表每行/试算合计里的金额字段。
+_BALANCE_AMOUNT_FIELDS = ("opening", "period_debit", "period_credit",
+                          "ytd_debit", "ytd_credit", "closing")
+_CHECK_AMOUNT_FIELDS = (
+    "total_debit", "total_credit", "total_ytd_debit", "total_ytd_credit",
+    "total_opening_debit", "total_opening_credit",
+    "total_closing_debit", "total_closing_credit",
+)
+#: 总账与明细账行里的金额字段。
+_LEDGER_AMOUNT_FIELDS = ("debit", "credit", "balance")
 
 
 def _period(db: Session, book_id: int, period_id: int | None) -> Period:
@@ -60,6 +89,11 @@ def balance(book_id: int, period_id: Optional[int] = None,
     subjects = queries.subjects_for_range(db, book.id, from_period, period)
     rows, check = queries.balance_sheet_of_accounts(
         db, book.id, subjects, period, include_unposted, from_period=from_period)
+    # 金额在接口边界统一成两位小数字符串（见 _money）：前端用 reportNumber
+    # 按字符串排版，18 位整数不再经过双精度。check 里的布尔位原样保留。
+    rows = [_money_row(r, _BALANCE_AMOUNT_FIELDS) for r in rows]
+    check = {**check,
+             **{k: _money(check[k]) for k in _CHECK_AMOUNT_FIELDS}}
     is_range = from_period is not None and from_period.id != period.id
     return {
         "period": period.code, "period_id": period.id,
@@ -120,7 +154,7 @@ def general(book_id: int, period_id: Optional[int] = None, from_period_id: Optio
         # 一级科目清单 —— 页面上让人挑「看哪个科目」。
         "subjects": [{"id": s.id, "code": s.code, "name": s.name} for s in subjects],
         "subject": payload["subject"],
-        "rows": payload["rows"],
+        "rows": [_money_row(r, _LEDGER_AMOUNT_FIELDS) for r in payload["rows"]],
         "include_unposted": include_unposted,
     }
 
@@ -142,10 +176,14 @@ def detail(book_id: int, subject_id: int, period_id: Optional[int] = None,
             raise HTTPException(404, "起始期间不存在")
     else:
         from_period = to_period
-    return queries.detail_ledger(
+    payload = queries.detail_ledger(
         db, book.id, subject_id, from_period, to_period, include_unposted,
         from_subject_id=from_subject_id, to_subject_id=to_subject_id,
     )
+    # 与余额表、总账同一个出口口径（见 _money）。
+    return {**payload,
+            "rows": [_money_row(r, _LEDGER_AMOUNT_FIELDS)
+                     for r in payload.get("rows", [])]}
 
 
 def _voucher_seq(db: Session, book_id: int, period_id: int, voucher_id: int) -> Optional[int]:

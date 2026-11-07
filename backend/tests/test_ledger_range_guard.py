@@ -22,6 +22,8 @@
 """
 from __future__ import annotations
 
+from decimal import Decimal
+
 import pytest
 from fastapi import HTTPException
 from sqlalchemy import select
@@ -108,7 +110,7 @@ def test_总账的正序区间仍然是200且有发生额(
     assert r.status_code == 200, r.text[:400]
     rows = r.json()["rows"]
     assert rows, "正序区间应当有行"
-    assert any(row["kind"] == "MONTH_TOTAL" and row["debit"] > 0 for row in rows), \
+    assert any(row["kind"] == "MONTH_TOTAL" and Decimal(str(row["debit"])) > 0 for row in rows), \
         f"正序区间却没有发生额，闸门可能拦过头了：{rows[:2]}"
 
 

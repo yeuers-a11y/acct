@@ -13,7 +13,7 @@
 
 1. **随产品分发的生产配置模板里不得开着任何逃生口**
    （``.env.example`` / systemd unit）—— 挡住「照抄示例部署就带着口子上线」；
-2. **部署脚本里出现的每个 ``CWQ_*`` 名字都必须登记过**
+2. **部署脚本里出现的每个 ``CWQ_*`` / ``ALLOW_*`` 名字都必须登记过**
    —— 挡住「新增了一个部署侧开关却忘了登记」（漏登记的开关没有任何检查覆盖）。
 3. **持久化配置（``.env``）里开着逃生口 → 生产环境拒绝启动**
    —— 逃生口只允许对**单次运行**生效：写进配置文件，它就从「临时放宽」
@@ -141,19 +141,36 @@ def test_deploy脚本里的每个开关都登记过():
     登记的**方向**也要对：清单里的名字必须真的在 deploy.sh 里出现，
     否则清单会慢慢变成一份没人维护的旧账。
 
-    **扫的是全部 ``CWQ_*`` 名字，不是只有 ``CWQ_DEPLOY_*`` 前缀。**
+    **扫的是全部 ``CWQ_*`` 与 ``ALLOW_*`` 名字，不是只有 ``CWQ_DEPLOY_*`` 前缀。**
     以前只扫前缀，于是 ``CWQ_ALLOW_ANY_HOST``（跳过目标机守卫）与
     ``CWQ_HOST_IP``（注入守卫用来判身份的 IP，同样能绕过目标机守卫）
     这两个**真实的逃生口**正好落在断言之外 —— 它们既没登记，
     也没有任何检查覆盖。这就是「同一个量只允许一个权威实现」被破坏的样子：
     权威清单缺了两项，于是那两项就成了没人管的暗门。
+
+    ``ALLOW_DEPLOY_SCRIPT_MISMATCH``（审计 F56）是同一个病的另一面：
+    它没有 ``CWQ_`` 前缀，所以只扫 ``CWQ_*`` 的正则永远看不见它 ——
+    哪怕它默认关、置 1 就把「发布脚本必须与产物同版」降级成告警。
     """
     assert DEPLOY_SH.is_file(), "deploy.sh 不在仓库里"
-    found = set(re.findall(r"\bCWQ_[A-Z0-9_]+", DEPLOY_SH.read_text(encoding="utf-8")))
+    found = set(re.findall(r"\b(?:CWQ|ALLOW)_[A-Z0-9_]+",
+                           DEPLOY_SH.read_text(encoding="utf-8")))
     unregistered = found - set(DEPLOY_SIDE_ALL_NAMES)
     assert not unregistered, f"这些部署侧名字没有登记：{sorted(unregistered)}"
     stale = set(DEPLOY_SIDE_ALL_NAMES) - found
     assert not stale, f"清单里这些名字 deploy.sh 里已经没有了：{sorted(stale)}"
+
+
+def test_非CWQ前缀的部署侧逃生口也登记过():
+    """``ALLOW_DEPLOY_SCRIPT_MISMATCH`` 把 fail-closed 闸降级成告警。
+
+    它长得不像 ``CWQ_*``，但正是这份清单要防的那一类：默认关、打开后
+    放行一次本该阻断的发布。漏登记 = 没有任何检查覆盖它（审计 F56）。
+    """
+    name = "ALLOW_DEPLOY_SCRIPT_MISMATCH"
+    assert name in DEPLOY_SIDE_ESCAPE_HATCHES, f"{name} 是逃生口但没登记"
+    assert name in ESCAPE_HATCH_ENV_VARS, f"{name} 不在总清单里"
+    assert name not in DEPLOY_SIDE_NON_ESCAPE_SWITCHES, "逃生口不能被当成无害开关"
 
 
 def test_目标机守卫的两个逃生口都登记过():

@@ -431,12 +431,11 @@ def buffer():
 def _real_plugin_sources() -> list[Path]:
     """仓库里那几份**真实**插件的源码入口（没有就返回空列表）。
 
-    **哪些在版本库里、哪些不在**（2026-11-05 改）：
+    **哪些在版本库里**（2026-11-07 改）：
 
-    * ``plugins/com.cwq.periodic/`` 与 ``plugins/com.cwq.sharedcard/`` —— **受 git
-      追踪**，任何机器的干净 checkout 里都在；
-    * ``plugins/com.cwq.reimburse/`` —— **不在版本库里**，只存在于装了插件的
-      开发机上。
+    * ``plugins/com.cwq.periodic/``、``plugins/com.cwq.sharedcard/``、
+      ``plugins/com.cwq.reimburse/`` —— **受 git 追踪**，任何机器的干净
+      checkout 里都在。
 
     所以这里**返回空列表而不是报错**：由调用方决定「没有就跳过」。
     （与 ``test_plugin_security_scan.py::test_real_plugin_sources_pass_the_whitelist``
@@ -445,10 +444,11 @@ def _real_plugin_sources() -> list[Path]:
     return sorted(PLUGIN_ROOT.glob("*/backend/main.py"))
 
 
-#: **受 git 追踪**的那两份插件源码（2026-11-05 起）。它们**必须永远在仓库里**
-#: —— 缺失说明 .gitignore 或工作区坏了，不是「这台机器没装」。
+#: **受 git 追踪**的那三份插件源码（2026-11-07 起补上民宿报销）。它们**必须永远
+#: 在仓库里** —— 缺失说明 .gitignore 或工作区坏了，不是「这台机器没装」。
 TRACKED_PLUGIN_SOURCES = ("plugins/com.cwq.periodic/backend/main.py",
-                          "plugins/com.cwq.sharedcard/backend/main.py")
+                          "plugins/com.cwq.sharedcard/backend/main.py",
+                          "plugins/com.cwq.reimburse/backend/main.py")
 
 
 def _assert_tracked_sources_present() -> None:

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import io
 import re
+from decimal import Decimal
 
 from openpyxl import load_workbook
 
@@ -410,10 +411,10 @@ def test_导出件的行与屏幕上那本账逐行一致(client, auth, book, pe
             sheet_row, screen_row)
         assert sheet_row[col("科目名称")] == screen_row["subject_name"], (
             sheet_row, screen_row)
-        assert sheet_row[col("借方")] == screen_row["debit"], (sheet_row, screen_row)
-        assert sheet_row[col("贷方")] == screen_row["credit"], (sheet_row, screen_row)
+        assert sheet_row[col("借方")] == Decimal(str(screen_row["debit"])), (sheet_row, screen_row)
+        assert sheet_row[col("贷方")] == Decimal(str(screen_row["credit"])), (sheet_row, screen_row)
         assert sheet_row[col("方向")] == screen_row["direction"], (sheet_row, screen_row)
-        assert sheet_row[col("余额")] == screen_row["balance"], (sheet_row, screen_row)
+        assert sheet_row[col("余额")] == Decimal(str(screen_row["balance"])), (sheet_row, screen_row)
 
 
 def test_导出件里父科目自己的汇总行也在(client, auth, book, periods, subjects):
@@ -470,9 +471,9 @@ def test_明细账与屏幕上是同一本账(db, client, auth, book, periods, s
         f"成册 {len(printed)} 行，屏幕上 {len(screen_rows)} 行")
     for a, b in zip(printed, screen_rows):
         assert a["summary"] == b["summary"], (a, b)
-        assert a["debit"] == b["debit"], (a, b)
-        assert a["credit"] == b["credit"], (a, b)
-        assert a["balance"] == b["balance"], (a, b)
+        assert Decimal(str(a["debit"])) == Decimal(str(b["debit"])), (a, b)
+        assert Decimal(str(a["credit"])) == Decimal(str(b["credit"])), (a, b)
+        assert Decimal(str(a["balance"])) == Decimal(str(b["balance"])), (a, b)
 
 
 def test_累计行标签与总账同一套规则(db, book, periods, subjects):

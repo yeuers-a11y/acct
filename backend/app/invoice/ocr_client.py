@@ -282,6 +282,9 @@ def _error_detail(response: requests.Response) -> str:
 def _markdown_pages(jsonl: str) -> list[str]:
     """把 API 返回的 JSONL 结果展开为按页排列的 **markdown 原文**。
 
+    没有文字的页保留为**空串占位**，列表下标就是 PDF 页号 —— 调用方可以
+    直接把它当页码用（审查 F23）。
+
     **页数与文字总量都有上限**（审查 H-07）：OCR 的页数来自 PDF，而 PDF 的
     页数已经被 ``merge_pdfs`` 限过；这里再限一次，是为了让「OCR 兜底」这条
     路**不成为绕过页数上限的口子**（文本层解析超限时正是它接手）。
@@ -310,18 +313,20 @@ def _markdown_pages(jsonl: str) -> list[str]:
                 continue
             markdown = layout.get("markdown") or {}
             text = markdown.get("text") if isinstance(markdown, dict) else ""
+            if len(pages) + 1 > max_pages:
+                raise OcrApiError(
+                    f"OCR 结果有超过 {max_pages} 页，超过单次上限；"
+                    "请把文件分批上传")
             if text:
                 total += len(markdown_to_plain_text(str(text)))
-                if len(pages) + 1 > max_pages:
-                    raise OcrApiError(
-                        f"OCR 结果有超过 {max_pages} 页，超过单次上限；"
-                        "请把文件分批上传")
                 if total > max_chars:
                     raise OcrApiError(
                         f"OCR 结果的文字共 {total} 个字符，超过单次上限 "
                         f"{max_chars} 个字符；请把文件分批上传")
-                pages.append(str(text))
-    if not pages:
+            # **空页也占一个位置**：OCR 按 PDF 页序返回 layout，跳过空页
+            # 会让后面的页码整体前移，发票记录就指向了错的页（审查 F23）。
+            pages.append(str(text) if text else "")
+    if not any(page.strip() for page in pages):
         raise OcrApiError("OCR 任务已完成，但结果中没有找到页面文本")
     return pages
 

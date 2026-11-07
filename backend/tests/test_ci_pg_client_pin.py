@@ -80,3 +80,33 @@ def test_client_major_matches_service_image():
     for major in set(images):
         assert f'PG16_BIN="/usr/lib/postgresql/{major}/bin"' in body, \
             f"服务端是 postgres:{major}，客户端却钉在别的版本上"
+
+
+# --------------------------------------------------------------------- F72：护栏下限按文件记录
+
+def test_护栏下限按文件记录并纳入两条遗漏护栏():
+    """「护栏必须真的被执行」不能只守两个文件，也不能共用一个下限 3。
+
+    基线（2026-11-07 本工作区实测 collect-only / 可执行数）：
+      · test_test_db_guardrail.py      11
+      · test_migration_guardrails.py   44（43 个 def，其中 1 个参数化 2 例）
+      · test_audit_roadmap_check.py     8（终审脚本自己的反向测试）
+      · test_ci_pg_client_pin.py        5（其中一条就是本用例）
+    删掉其中任意一条，PASSED 就会低于它自己的下限，这一步必须变红。
+    """
+    text = _ci_text()
+    assert not re.search(r"^\s*MIN_PASSED\s*=", text, re.M), \
+        "还在共用下限 3 —— 两个文件都可以删到只剩 3 条而流水线全绿"
+    floors = {
+        "tests/test_test_db_guardrail.py": 11,
+        "tests/test_migration_guardrails.py": 44,
+        "tests/test_audit_roadmap_check.py": 8,
+        "tests/test_ci_pg_client_pin.py": 5,
+    }
+    for path, floor in floors.items():
+        assert f'"{path}": {floor}' in text, \
+            f"ci.yml 的 GUARDRAILS 没有记录 {path} 的基线下限 {floor}"
+
+    # skip / xfail 都不算通过 —— 现有的「有非 PASSED 状态就报错」那段必须还在。
+    assert "SKIPPED" in text and "XFAIL" in text and "XPASS" in text, \
+        "护栏把 SKIPPED / XFAIL / XPASS 当成通过的风险又回来了"

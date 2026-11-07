@@ -164,13 +164,13 @@ def test_migrations_may_use_ddl_but_not_raw_sql():
 #: **受追踪的那几个缺失即硬失败** —— 源码不入库那阵子，这条用例在干净 checkout
 #: 里是**整段跳过**的（覆盖等于零，而 CI 依然全绿）。源码入库就是为了补回它；
 #: 要是这里还留着跳过，改一次 .gitignore 就能把覆盖再清零一次。
-#: 民宿报销（``com.cwq.reimburse``）**仍在库外**，它缺失时跳过。
+#: 民宿报销（``com.cwq.reimburse``）自 2026-11-07（审计 F42）起也入库了。
 @pytest.mark.parametrize("folder,tracked", [
     ("plugins/com.cwq.periodic", True),
     ("plugins/com.cwq.sharedcard", True),
     ("docs/plugin-example", True),
     ("docs/plugin-import-example", True),
-    ("plugins/com.cwq.reimburse", False),
+    ("plugins/com.cwq.reimburse", True),
 ])
 def test_real_plugin_sources_pass_the_whitelist(folder, tracked):
     root = REPO_ROOT / folder

@@ -521,7 +521,7 @@
                 :value="s.id"
               />
             </el-select>
-            <el-button :disabled="!activeStatementId" :loading="loadingRows" @click="loadRows">
+            <el-button :disabled="!activeStatementId" :loading="rowsLoad.loading" @click="loadRows">
               <el-icon><Refresh /></el-icon>刷新流水
             </el-button>
             <el-button
@@ -551,7 +551,7 @@
 
           <el-table
             :data="rows"
-            v-loading="loadingRows"
+            v-loading="rowsLoad.loading"
             size="small"
             class="flow-rows-table"
             empty-text="先选一份对账单"
@@ -1028,6 +1028,7 @@ import { Check, Download, Refresh, Upload } from '@element-plus/icons-vue'
 import * as api from '@/api/bankstatement'
 import * as subjectApi from '@/api/subject'
 import { downloadFile } from '@/api/print'
+import { useLatestLoad } from '@/composables/useLatestLoad'
 import { reportNumber } from '@/utils/format'
 import {
   FIELD_OPTIONS, canCommit, canEditPlanSubject, canToggleIgnore, defaultExpandedRowIds,
@@ -1154,7 +1155,9 @@ const suspicious = ref(null)
 const loadingSuspicious = ref(false)
 
 const loading = ref(false)
-const loadingRows = ref(false)
+/** 只认最新一趟：连点两份对账单时，先发后到的旧清单/旧流水不许写回（F61）。 */
+const rowsLoad = useLatestLoad('bank/rows')
+const planLoad = useLatestLoad('bank/plan')
 const uploading = ref(false)
 const reparsing = ref(false)
 const committing = ref(false)
@@ -1787,8 +1790,8 @@ async function openRows(statement) {
  *    ``plan`` 置空、不弹错。**拿不到可制证清单，不等于整页加载失败。**
  */
 async function loadRows() {
-  if (!activeStatementId.value) return
-  loadingRows.value = true
+  const statementId = activeStatementId.value
+  if (!statementId) return
   // **先算清单，再拉流水**（2026-10-30 改的顺序）。
   //
   // **为什么顺序要紧**：`planVouchers` 不只是给一份清单 —— 它**重算配对并
@@ -1801,24 +1804,31 @@ async function loadRows() {
   // **清单失败不许连累流水行**：它挂了就挂在这一块（见 :func:`loadPlan`）。
   await loadPlan()
   try {
-    rows.value = await api.listRows(store.bookId, activeStatementId.value)
+    const data = await rowsLoad.run(() => api.listRows(store.bookId, statementId))
+    // 过期的一趟（后一次 loadRows 已接手）或对账单已经换人：都不写。
+    if (rowsLoad.isStale(data) || activeStatementId.value !== statementId) return
+    rows.value = data
   } catch (e) {
+    if (activeStatementId.value !== statementId) return
     ElMessage.error(e?.response?.data?.detail || '加载流水失败')
-  } finally {
-    loadingRows.value = false
   }
 }
 
 /** 「可制证清单」：只读账号拿不到也不需要（它是制证用的）。 */
 async function loadPlan() {
-  if (!activeStatementId.value) return
+  const statementId = activeStatementId.value
+  if (!statementId) return
   if (!store.canWrite) {
     plan.value = null
     return
   }
   try {
-    plan.value = await api.planVouchers(store.bookId, activeStatementId.value)
+    const data = await planLoad.run(
+      () => api.planVouchers(store.bookId, statementId))
+    if (planLoad.isStale(data) || activeStatementId.value !== statementId) return
+    plan.value = data
   } catch (e) {
+    if (activeStatementId.value !== statementId) return
     // **静默降级**：拿不到清单只是「这一页少一块」，不是「页面坏了」。
     // 真出别的错（比如 500），让它照常报出来 —— 别把真错一起吞掉。
     const status = e?.response?.status

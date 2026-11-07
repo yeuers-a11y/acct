@@ -23,13 +23,13 @@ from typing import Any
 
 import olefile
 
-from app.reports.formula import ADDR_RE, FormulaError, Parser, col_to_no, no_to_col
+from app.reports.formula import (ADDR_RE, FormulaError, Parser, col_to_no, no_to_col,
+                                 subject_codes as formula_subject_codes)
 
 MAX_TEMPLATE_BYTES = 5 * 1024 * 1024
 MAX_ROWS = 500
 MAX_COLS = 32
 _ALLOWED_FUNCTIONS = {"科目", "合计", "SUM", "上期", "单元格", "IF", "四舍五入", "ROUND", "ABS", "MAX", "MIN", "绝对值"}
-_SUBJECT = re.compile(r'科目\("([^"\\]+)",')
 _UFO_CALL = re.compile(r"(?<![A-Za-z0-9_])(QC|QM|FS|LFS)\(([^()]*)\)", re.I)
 # 行次列里的行号标记。明细行用阿拉伯数字，**大类行用中文数字**（「一、二、三、四」），
 # 所以两种写法都得认 —— 只认阿拉伯数字会把最后一行大类（通常是「四、利润总额」）
@@ -52,7 +52,8 @@ class TemplateImportError(ValueError):
 
 
 def subject_codes(cells: list[dict]) -> list[str]:
-    return sorted({code for cell in cells for code in _SUBJECT.findall(cell["formula"])})
+    """这些单元格公式引用的科目编码（完整与简写写法都认，判据只有一份）。"""
+    return sorted({code for cell in cells for code in formula_subject_codes(cell["formula"])})
 
 
 def validate_formula(formula: str, rows: set[int], cols: set[int]) -> None:

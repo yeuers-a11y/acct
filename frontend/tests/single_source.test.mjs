@@ -340,3 +340,39 @@ test('报表页不许用会截位的 fmt', () => {
     '请改用 utils/format.js 的 reportNumber。\n  ' +
     offenders.join('\n  '))
 })
+
+test('角色判据必须归一（与后端 normalize_role 同一口径）', () => {
+  /**
+   * 审查 F51：后端的 `normalize_role` 是 `strip().upper()`，前端原来在
+   * session.js / printTemplate.js / runtime.js 各写一份字面量比较，其中两份
+   * 不归一。库里存在 'owner' / 'OWNER ' 这类历史行时，同一个合法 OWNER
+   * 在界面上被挡、直接调接口却被放行。
+   *
+   * 这条闸门守两件事：
+   *   ① 能写角色的白名单与归一化只有 `utils/roles.js` 一份实现；
+   *   ② 其余地方不许再出现 `String(...role...).trim().toUpperCase()`。
+   */
+  const rolesFile = path.join(SRC, 'utils', 'roles.js')
+  const offenders = []
+  for (const { file, rel, code } of ALL) {
+    if (file === rolesFile) continue
+    if (/WRITABLE_ROLES\s*=\s*\[/.test(code)) {
+      offenders.push(`${rel} —— 重复定义 WRITABLE_ROLES`)
+    }
+    if (/String\([^)]*role[^)]*\)\s*\.trim\(\)\s*\.toUpperCase\(\)/i.test(code)) {
+      offenders.push(`${rel} —— 内联角色归一化（应调用 utils/roles.js）`)
+    }
+  }
+  assert.equal(offenders.length, 0,
+    '角色判据出现了第二份实现。\n' +
+    '后端认 `strip().upper()`，前端不归一就会在脏角色上出现\n' +
+    '「界面说不能改、接口说能改」。请调用 utils/roles.js 的\n' +
+    'normalizeRole / isWritableRole。\n  ' + offenders.join('\n  '))
+
+  assert.ok(fs.existsSync(rolesFile), '角色判据的唯一实现 utils/roles.js 不见了')
+  const roles = fs.readFileSync(rolesFile, 'utf8')
+  assert.match(roles, /export function normalizeRole/,
+    'utils/roles.js 里没有 normalizeRole')
+  assert.match(roles, /String\(role \|\| ''\)\.trim\(\)\.toUpperCase\(\)/,
+    'normalizeRole 没有按后端口径 trim + upper')
+})

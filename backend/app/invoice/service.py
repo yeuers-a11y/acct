@@ -723,6 +723,41 @@ def _statement_settlement(db: Session, book_id: int, total: Decimal,
     return hit, ""
 
 
+def _booked_totals(meta: dict[str, Any], lines: list[dict[str, Any]],
+                   excluded: set[int]) -> tuple[Decimal, Decimal, Decimal]:
+    """这张发票**实际入账**的不含税额、税额与价税合计。
+
+    人工排除的明细行不入账，票面合计里属于它的部分也要扣掉 —— 只剔除明细、
+    仍按票面全额记结算分录的话，借方少了被排除的行，借贷必然不平（审查 F24）。
+    """
+    base = _money(meta.get("total_excl_tax"))
+    tax = _money(meta.get("total_tax"))
+    total = _money(meta.get("total_incl_tax"))
+    excluded_amount = sum(
+        (_money(lines[index].get("amount")) for index in excluded if index < len(lines)),
+        Decimal("0"))
+    excluded_tax = sum(
+        (_money(lines[index].get("tax")) for index in excluded if index < len(lines)),
+        Decimal("0"))
+    has_base = base != 0
+    has_tax = tax != 0
+    if has_base:
+        base -= excluded_amount
+    elif lines:
+        base = sum((_money(line.get("amount")) for index, line in enumerate(lines)
+                    if index not in excluded), Decimal("0"))
+    if has_tax:
+        tax -= excluded_tax
+    elif lines:
+        tax = sum((_money(line.get("tax")) for index, line in enumerate(lines)
+                   if index not in excluded), Decimal("0"))
+    if total:
+        total -= excluded_amount + excluded_tax
+    else:
+        total = base + tax
+    return base, tax, total
+
+
 def _build_preview(
     db: Session,
     batch: InvoiceBatch,
@@ -752,23 +787,23 @@ def _build_preview(
     subjects = _ensure_leaf_subjects(db, batch.book_id, default_ids, "发票默认科目")
     for rule in rules:
         subjects.update(_ensure_leaf_subjects(db, batch.book_id, [rule.subject_id], "发票规则科目"))
-    # 人工覆盖的科目不一定出现在默认配置或规则里，预览前统一加载并校验，
-    # 这样前端选择合法末级科目后不会被误报为「无效科目」。
-    override_subject_ids: list[int | None] = []
-    for override in overrides.values():
-        override_subject_ids.extend([
-            override.get("tax_subject_id"),
-            override.get("settlement_subject_id"),
-        ])
-        override_subject_ids.extend((override.get("line_subjects") or {}).values())
-    subjects.update(_ensure_leaf_subjects(db, batch.book_id, override_subject_ids, "人工覆盖科目"))
     # **落库的**人工覆盖项：先剔掉指向已不可用科目的那些，再垫在这次
     # 传进来的覆盖项底下（见 :func:`_override` 的说明）。
     #
-    # 这一步与上面那句严格校验是**两件事**：上面校验的是用户**刚点**的
+    # 这一步与下面那句严格校验是**两件事**：下面校验的是用户**刚点**的
     # （选错了要当场报错），这里处理的是**历史**（科目可能已经停用，
     # 历史不该拖垮整个批次）。
     saved_overrides = _saved_overrides_by_record(db, batch.book_id, record_rows)
+    # 人工覆盖的科目不一定出现在默认配置或规则里，预览前统一加载并校验，
+    # 这样前端选择合法末级科目后不会被误报为「无效科目」。
+    #
+    # **落库的覆盖项也要一起加载**：用户上次挑的逐项科目不在这次请求里，
+    # 漏了它，下面按「在不在 subjects 里」判定就会判成无效科目、整批被拦
+    # （审查 F21）。
+    override_subject_ids: list[int | None] = []
+    for override in [*overrides.values(), *saved_overrides.values()]:
+        override_subject_ids.extend(_subject_ids_in(override))
+    subjects.update(_ensure_leaf_subjects(db, batch.book_id, override_subject_ids, "人工覆盖科目"))
 
     previews: list[dict[str, Any]] = []
     ready = 0
@@ -879,15 +914,7 @@ def _build_preview(
                 "fallback": fallback,
             })
 
-        base = _money(meta.get("total_excl_tax"))
-        tax = _money(meta.get("total_tax"))
-        total = _money(meta.get("total_incl_tax"))
-        if base == 0 and lines:
-            base = sum((_money(line.get("amount")) for index, line in enumerate(lines) if index not in excluded), Decimal("0"))
-        if tax == 0 and lines:
-            tax = sum((_money(line.get("tax")) for index, line in enumerate(lines) if index not in excluded), Decimal("0"))
-        if total == 0:
-            total = base + tax
+        base, tax, total = _booked_totals(meta, lines, excluded)
         if total != base + tax:
             problems.append(f"金额校验不一致：不含税 {base} + 税额 {tax} != 价税合计 {total}")
         # **结算科目的取值序：人工指定 > 对账单识别 > 自动制证配置。**
@@ -1638,6 +1665,9 @@ def _parse_staged(db: Session, batch: InvoiceBatch,
     # 凭据从系统配置解析（库里优先、.env 兜底），解析层只负责执行。
     ocr = ocr_config(db)
     invoices, ocr_used = parse_pdf_with_fallback(str(pdf_path), ocr)
+    if not invoices:
+        # 全空白 PDF / 全是无文字页：不能静默产出一个 0 条记录的「成功」批次。
+        raise ValueError("PDF 未解析出任何发票：页面为空或没有可识别的内容")
     config = get_config(db, book_id)
     rules = db.scalars(select(InvoiceRule).where(
         InvoiceRule.book_id == book_id, InvoiceRule.active.is_(True))).all()
@@ -2035,7 +2065,12 @@ def reparse_record(
     # 重新解析换掉的是记录（新的记录新的 id），用户改过的那张发票还是那张，
     # 不能让他的修改跟着旧记录一起消失。
     overrides = dict(overrides or {})
-    carried = overrides.get(str(record.id))
+    # **落库的人工决定也要跟着搬**（审查 F22）：刷新页面后这次请求里没有
+    # 它们，只搬请求值的话，用户上次选的进项/销项与逐项科目会静默丢失 ——
+    # 销项票按进项记账，借贷方向整体颠倒。落库那份先按「现在还能用的科目」
+    # 剔一遍，与预览里的历史处理同一口径。
+    saved = _saved_overrides_by_record(db, batch.book_id, [record])
+    carried = _override(record, overrides, saved.get(record.id))
     db.delete(record)
     db.flush()
     for invoice, number in zip(invoices, numbers):

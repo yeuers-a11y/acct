@@ -791,9 +791,20 @@ t('只读账号不调「可制证清单」—— 那个接口会写库，必然 
   // 带走，弹出一条「当前账套为只读权限」：用户看着满屏正常的流水，却被
   // 告知自己没权限 —— 假错误。
   assert.match(VIEW, /if \(!store\.canWrite\) \{\s*plan\.value = null\s*return/)
-  // 流水行与制证清单**分开失败**
-  assert.match(VIEW, /rows\.value = await api\.listRows/)
+  // 流水行与制证清单**分开失败**。
+  // 写法变了（审查 F61 加了 useLatestLoad 守卫）：请求在 rowsLoad.run 里，
+  // 写回是 `rows.value = data`。判据仍是原来那句意思 ——
+  // **流水行有自己的 await 与自己的 catch**，不被制证清单的 403 连累。
+  assert.match(VIEW, /rowsLoad\.run\(\(\) => api\.listRows/)
+  assert.match(VIEW, /rows\.value = data/)
   assert.match(VIEW, /await loadPlan\(\)/)
+  // 清单在流水行**之前**算：planVouchers 会把配对结果落库，
+  // 先拉流水拿到的是上一次算出来的状态（见 loadRows 里的注释）。
+  const code = stripComments(VIEW)
+  const at = code.indexOf('async function loadRows')
+  const block = code.slice(at, code.indexOf('async function', at + 10))
+  assert.ok(block.indexOf('await loadPlan()') < block.indexOf('api.listRows'),
+    '先把制证清单算完再拉流水 —— 顺序反了会拿到上一次的状态')
 })
 
 t('制证清单拿不到只是「少一块」，不许变成「整页加载失败」', () => {

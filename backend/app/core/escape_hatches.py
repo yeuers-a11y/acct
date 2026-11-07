@@ -13,7 +13,7 @@
 2. **部署侧**：``deploy/deploy.sh`` 自己读的那几个 ——
    它们只对**单次运行**生效（从进程环境读，不落盘）；
 3. **CI**：断言随产品分发的生产配置模板里**没有**任何逃生口被置真，
-   以及「``deploy.sh`` 里出现的每个 ``CWQ_*`` 名字都登记过」。
+   以及「``deploy.sh`` 里出现的每个 ``CWQ_*`` / ``ALLOW_*`` 名字都登记过」。
 
 三处各写一份必然分叉 —— 漏一个 = 生产姿态被悄悄削弱，
 而且**没有任何地方会报错**：漏掉的那个既不告警也不阻断，
@@ -61,6 +61,10 @@ APP_SIDE_ESCAPE_HATCH_FIXES = {
 #:   * ``CWQ_DEPLOY_ALLOW_EMPTY_TRUSTED_PROXIES`` —— TRUSTED_PROXIES 为空时不再阻断部署；
 #:   * ``CWQ_DEPLOY_ALLOW_NONSTANDARD_APP_DIR``    —— 应用根不是 /opt/cwq 时不再阻断；
 #:   * ``CWQ_DEPLOY_SKIP_FRONTEND_CHECK``           —— 跳过前端可达性检查。
+#:   * ``ALLOW_DEPLOY_SCRIPT_MISMATCH``             —— 放行「跑着的发布脚本与
+#:     产物里那份不同 sha256」。它把一道 fail-closed 的闸降级成告警，是
+#:     货真价实的逃生口；前缀不是 ``CWQ_``，所以 CI 断言必须一并扫 ``ALLOW_*``
+#:     （审计 F56：它此前落在「deploy.sh 里每个开关都必须登记」这条断言之外）。
 #:
 #: **为什么 ``CWQ_HOST_IP`` 也在名单里**（它长得像个参数，其实是逃生口）：
 #: 目标机守卫判「本机是不是那台被授权的机器」，靠的是**本机出口 IP**。
@@ -76,6 +80,7 @@ DEPLOY_SIDE_ESCAPE_HATCHES = (
     "CWQ_DEPLOY_ALLOW_EMPTY_TRUSTED_PROXIES",
     "CWQ_DEPLOY_ALLOW_NONSTANDARD_APP_DIR",
     "CWQ_DEPLOY_SKIP_FRONTEND_CHECK",
+    "ALLOW_DEPLOY_SCRIPT_MISMATCH",
 )
 
 #: **不是**逃生口的一档：部署侧还有这三个 ``CWQ_*``。

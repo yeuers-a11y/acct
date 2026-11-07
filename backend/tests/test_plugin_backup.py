@@ -1,6 +1,7 @@
 import copy
 import gzip
 import json
+import uuid
 from pathlib import Path
 import pytest
 from sqlalchemy import text, select, tuple_
@@ -159,3 +160,162 @@ def upgrade():
             restore(db, bad)
     with engine.connect() as conn:
         assert conn.scalar(text(f'SELECT count(*) FROM "{child}"')) == 1
+
+
+# ------------------------------------------------------------ F58：插件 user / book 作用域隔离
+
+
+def _install_user_scope_plugin(plugin_env, admin_user):
+    """装一个同时有 user 作用域与 book 作用域表的插件。
+
+    用 ``user`` 表（owner_user_id）模拟共享卡：它跨账套、归某个用户所有；
+    ``book`` 表则是这本账自己的数据。两者的隔离正是 F58 要钉的东西。
+    """
+    build, _ = plugin_env
+    pid = "com.test.userscope"
+    prefix = table_prefix(pid)
+    cards, members = prefix + "cards", prefix + "members"
+    migration = f'''from alembic import op
+import sqlalchemy as sa
+revision = "0001_items"
+down_revision = None
+
+def upgrade():
+    op.create_table("{cards}",
+        sa.Column("id", sa.Integer, primary_key=True),
+        sa.Column("owner_user_id", sa.Integer, nullable=True),
+        sa.Column("label", sa.String(64), nullable=False, server_default=""))
+    op.create_table("{members}",
+        sa.Column("id", sa.Integer, primary_key=True),
+        sa.Column("book_id", sa.Integer, sa.ForeignKey("book.id"), nullable=False),
+        sa.Column("card_id", sa.Integer, nullable=False),
+        sa.Column("label", sa.String(64), nullable=False, server_default=""))
+
+def downgrade():
+    op.drop_table("{members}")
+    op.drop_table("{cards}")
+'''.encode()
+    files = {
+        "backend/main.py": b'def register(registrar, ctx):\n    pass\n',
+        "frontend/index.js": b'export default (host) => ({render: () => null});\n',
+        "migrations/versions/0001_items.py": migration,
+    }
+
+    def metadata(doc):
+        doc["permissions"] = ["plugin_data:rw"]
+        doc["tables"] = [
+            {"name": cards, "scope": "user", "purpose": "user_data"},
+            {"name": members, "scope": "book"},
+        ]
+
+    raw, manifest, _, _ = build(plugin_id=pid, files=files, edit=metadata)
+    install(raw, admin_user)
+    return manifest, cards, members
+
+
+def _two_users_two_books():
+    """第二个用户 + 第二本账 —— 越界数据的来源。"""
+    from app.models import Book, SysUser
+
+    tag = uuid.uuid4().hex[:8]
+    other_user = SysUser(username=f"other_{tag}", password_hash="",
+                         real_name="其他用户", active=True, is_admin=False)
+    other_book = Book(company_name=f"第二公司{tag}", name=f"第二账套{tag}",
+                      start_year=2026, start_month=1)
+    with SessionLocal() as db:
+        db.add_all([other_user, other_book])
+        db.commit()
+        db.refresh(other_user)
+        db.refresh(other_book)
+        return other_user, other_book
+
+
+def test_book_archive_excludes_user_scope_tables(plugin_env, admin_user, book, tmp_path):
+    """F58：账套归档不得带 user 作用域表，系统归档才收。
+
+    共享卡这类「某个用户跨账套的私有数据」整表塞进每本账的归档，就是
+    把所有用户、所有账套的卡记录越界带走。账套归档只留 book 作用域表；
+    系统级归档才包含全部 user 行。恢复账套归档时也不能缺 book 表。
+    """
+    from app.backup.export import export_system
+
+    _, cards, members = _install_user_scope_plugin(plugin_env, admin_user)
+    other_user, other_book = _two_users_two_books()
+    with engine.begin() as conn:
+        conn.execute(text(
+            f'INSERT INTO "{cards}" (id, owner_user_id, label) VALUES '
+            '(1, :u1, :l1), (2, :u2, :l2)'),
+            {"u1": admin_user.id, "l1": "本用户卡", "u2": other_user.id, "l2": "他人卡"})
+        conn.execute(text(
+            f'INSERT INTO "{members}" (id, book_id, card_id, label) VALUES '
+            '(1, :b1, 1, :l1), (2, :b2, 1, :l2)'),
+            {"b1": book.id, "l1": "本账成员", "b2": other_book.id, "l2": "他账成员"})
+
+    path = tmp_path / "book.gz"
+    with SessionLocal() as db:
+        export_scope(db, scope=SCOPE_BOOK, book_id=book.id,
+                     book_label=book.name, out_path=path)
+    data = read_snapshot(path)
+    assert cards not in data["tables"], "用户作用域表被带进了账套归档"
+    assert {row["book_id"] for row in data["tables"][members]["rows"]} == {book.id}
+
+    sys_path = tmp_path / "system.gz"
+    with SessionLocal() as db:
+        export_system(db, sys_path)
+    sysdata = read_snapshot(sys_path)
+    assert {row["owner_user_id"] for row in sysdata["tables"][cards]["rows"]} == {
+        admin_user.id, other_user.id}
+    assert sysdata["tables"][members]["rows"] == [], "系统归档不该带账套插件行"
+
+    # 删掉本账套后，账套归档仍然能恢复 book 作用域数据（cards 本来就不该在这里）。
+    with engine.begin() as conn:
+        conn.execute(text(f'DELETE FROM "{members}" WHERE book_id = :b'),
+                     {"b": book.id})
+        conn.execute(text("DELETE FROM audit_log WHERE book_id = :i"), {"i": book.id})
+        conn.execute(text("DELETE FROM book WHERE id = :i"), {"i": book.id})
+    with SessionLocal() as db:
+        counts = restore(db, path)
+        db.commit()
+    assert counts[members] == 1
+    with engine.connect() as conn:
+        assert conn.scalar(text(
+            f'SELECT label FROM "{members}" WHERE book_id = :b'),
+            {"b": book.id}) == "本账成员"
+        assert conn.scalar(text(f'SELECT count(*) FROM "{cards}"')) == 2
+
+
+def test_restore_rejects_user_scope_rows_injected_into_a_book_archive(
+        plugin_env, admin_user, book, tmp_path):
+    """F58：恶意账套归档塞进 user 作用域行 → 整份拒绝，一行都不写。
+
+    「跳过这几行让恢复成功」不行：无法确认归属的数据不该被灌进任何库。
+    """
+    _, cards, members = _install_user_scope_plugin(plugin_env, admin_user)
+    other_user, _ = _two_users_two_books()
+    with engine.begin() as conn:
+        conn.execute(text(
+            f'INSERT INTO "{cards}" (id, owner_user_id, label) VALUES (1, :u, :l)'),
+            {"u": admin_user.id, "l": "本用户卡"})
+        conn.execute(text(
+            f'INSERT INTO "{members}" (id, book_id, card_id, label) VALUES (1, :b, 1, :l)'),
+            {"b": book.id, "l": "本账成员"})
+
+    path = tmp_path / "book.gz"
+    with SessionLocal() as db:
+        export_scope(db, scope=SCOPE_BOOK, book_id=book.id,
+                     book_label=book.name, out_path=path)
+    data = read_snapshot(path)
+    meta = next(t for t in data["header"]["plugins"][0]["tables"] if t["name"] == cards)
+    row = {c["name"]: None for c in meta["columns"]}
+    row.update({"id": 99, "owner_user_id": other_user.id, "label": "越界卡"})
+    data["tables"][cards] = {"columns": [c["name"] for c in meta["columns"]],
+                             "rows": [row]}
+    bad = tmp_path / "bad.gz"
+    with gzip.open(bad, "wt", encoding="utf-8") as handle:
+        json.dump(data, handle)
+
+    with SessionLocal() as db, pytest.raises(ExportRefused, match="用户作用域"):
+        restore(db, bad)
+    with engine.connect() as conn:
+        assert conn.scalar(text(f'SELECT count(*) FROM "{cards}"')) == 1
+        assert conn.scalar(text(f'SELECT count(*) FROM "{members}"')) == 1

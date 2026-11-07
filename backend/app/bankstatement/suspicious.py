@@ -37,16 +37,14 @@
 from __future__ import annotations
 
 from datetime import date, timedelta
-from decimal import Decimal
-from typing import Any
+from typing import Any, Optional
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.bankstatement import service
+from app.bankstatement import allocate, service
 from app.bankstatement.caliber import OWN_MONEY_SUBJECT_PREFIXES
 from app.models import BankStatement, BankStatementRow, Entry, Subject, Voucher
-from app.models.bankstatement import DIRECTION_IN
 
 #: **邻期窗口**：期间之外这么多天以内的分录，本页**不判定**、但要报个数 ——
 #: 用户看得见「那几个月还有 N 笔没说法」，而不是以为它们不存在。
@@ -57,21 +55,22 @@ VOUCHER_STATUSES = ("POSTED", "UNPOSTED")
 
 
 def _amount_key(value: Any) -> str:
-    """金额的匹配键。
+    """金额的匹配键 —— **直接用 allocate.amount_key**（唯一权威实现）。
 
-    **统一成两位小数的字符串再比。** 同一笔钱在流水行与分录两处的
-    字符串化结果可能不一样（"3984.0" 与 "3984.00"），直接比字符串会漏配
-    —— 漏配的代价是凭空多出一张「存疑凭证」。
+    同一笔钱在流水行与分录两处的字符串化结果可能不一样（"3984.0" 与
+    "3984.00"），直接比字符串会漏配 —— 漏配的代价是凭空多出一张
+    「存疑凭证」。可空金额（解析不出）也由它兜底成空串，不会抛异常（F68）。
     """
-    return str(Decimal(str(value)).quantize(Decimal("0.01")))
+    return allocate.amount_key(value)
 
 
-def _cash_direction(row_direction: str) -> str:
-    """流水方向 → 现金侧方向。
+def _cash_direction(row_direction: str) -> Optional[str]:
+    """流水方向 → 现金侧方向 —— **直接用 allocate.cash_direction**。
 
-    **银行账与会计凭证的方向是相反的**：流水 IN（收钱）= 现金增加 = 借方。
+    认不出的方向返回 ``None``（不猜）：以前这里把 UNKNOWN 当成贷方，
+    会把无关的一行报成「同额同向」，排查时指错方向（F33）。
     """
-    return "DEBIT" if row_direction == DIRECTION_IN else "CREDIT"
+    return allocate.cash_direction(row_direction)
 
 
 def _rows_of(db: Session, statement_id: int) -> list[BankStatementRow]:

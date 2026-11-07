@@ -110,16 +110,52 @@ def _workdir() -> Path:
     显式配 ``CWQ_BACKUP_WORK_DIR`` 可以把它挪到别处（比如运维单独给的
     ``/www/wwwroot/acct.xins.live/backups/work``）—— 那是**推荐**做法，
     但缺省值本身是安全的，不该让「没配」变成「备份跑不起来」。
+
+    **顺手清理被掐断留下的明文孤儿。** 正常路径的 ``finally`` 会删掉临时
+    文件，但 SIGTERM / OOM / 发布重启都不会跑 ``finally`` —— 那些孤儿是全量
+    账务的明文 gzip。清理规则见 :func:`_prune_stale_temps`：只认本进程的
+    文件名前缀 + 早已过期的，绝不碰并行备份正在写的文件。
     """
     override = os.environ.get("CWQ_BACKUP_WORK_DIR", "").strip()
     if override:
         p = Path(override)
         p.mkdir(parents=True, exist_ok=True)
-        return p
-
-    p = Path(BACKEND_ROOT) / "data" / "backup-work"
-    p.mkdir(parents=True, exist_ok=True)
+    else:
+        p = Path(BACKEND_ROOT) / "data" / "backup-work"
+        p.mkdir(parents=True, exist_ok=True)
+    _prune_stale_temps(p)
     return p
+
+
+#: 工作目录里超过这个时长的 ``cwq-backup-*.json.gz`` 视为孤儿。
+#:
+#: systemd 给单次备份的上限是 1 小时（``cwq-oss-backup.service`` 的
+#: ``TimeoutStartSec=3600``），而每个目标的临时文件在**上传完就删**；
+#: 能活过 6 小时的只可能是被 SIGTERM / OOM 掐断留下的。留足余量是为了
+#: 绝不碰另一个进程**正在写**的文件。
+STALE_TEMP_HOURS = 6
+
+
+def _prune_stale_temps(workdir: Path, *, now: Optional[datetime] = None) -> int:
+    """删掉本进程前缀、且早已过期的明文备份临时文件。
+
+    只认 ``cwq-backup-*.json.gz`` —— 这是 :func:`_new_temp` 的完整命名；
+    同一目录里别人的文件一概不碰。清理失败只记 warning：残留一份明文是
+    卫生问题，把它变成「备份跑不起来」是更大的问题。
+    """
+    cutoff = (now or datetime.now(timezone.utc)).timestamp() - STALE_TEMP_HOURS * 3600
+    removed = 0
+    for path in workdir.glob("cwq-backup-*.json.gz"):
+        try:
+            if path.stat().st_mtime >= cutoff:
+                continue
+            path.unlink()
+            removed += 1
+        except OSError as exc:
+            logger.warning("清理过期的备份临时文件失败（跳过 %s）：%s", path, exc)
+    if removed:
+        logger.warning("清理了 %d 份过期的明文备份临时文件（%s）", removed, workdir)
+    return removed
 
 
 def _new_temp(workdir: Path, label: str) -> Path:

@@ -1113,6 +1113,17 @@ def report_excel(payload: dict, *, book_name: str) -> bytes:
         for i, e in enumerate(payload["errors"]):
             ws.cell(row=r + i + 1, column=1, value=_text(e)).font = Font(color="CC0000")
 
+    # 口径说明（审计 F08）：结转口径、缺科目提示不能只留在网页上。纸上/文件上
+    # 同一张表差一笔结转凭证、缺科目的格子印成 0.00，却没有一句话解释 ——
+    # 交出去的数就与账面数对不上。notices 是 evaluate() 的数据契约，这里原样
+    # 带出；_text 保证用户可控文本不会在 Excel 里变成可执行公式。
+    notices = [n for n in (payload.get("notices") or []) if isinstance(n, dict)]
+    if notices:
+        r += 2
+        ws.cell(row=r, column=1, value="口径说明：").font = Font(bold=True)
+        for i, notice in enumerate(notices, start=1):
+            ws.cell(row=r + i, column=1, value=_text(notice.get("text", "")))
+
     return _to_bytes(wb)
 
 

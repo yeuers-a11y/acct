@@ -127,6 +127,36 @@ def test_备份记录的保留期不能低于一个月(db):
         "月备份会每天判成新的一档，永久保留的语义就塌了")
 
 
+def test_环境变量不能把备份保留期降到31天以下(monkeypatch):
+    """F53：「不得低于 31 天」必须是**可执行**判据，不能只写在注释里。
+
+    运维按模块说明覆盖保留期（``CWQ_LOG_RETENTION_<表>_DAYS``）时，
+    ``sys_backup_run`` 设成 1 也只能得到 31 —— 否则月备份每天都在判新档，
+    永久保留的对象一天一个。
+    """
+    policy = next(p for p in maintenance.POLICIES if p.table == "sys_backup_run")
+    monkeypatch.setenv("CWQ_LOG_RETENTION_SYS_BACKUP_RUN_DAYS", "1")
+    assert maintenance.effective_days(policy) == 31
+    monkeypatch.setenv("CWQ_LOG_RETENTION_SYS_BACKUP_RUN_DAYS", "7")
+    assert maintenance.effective_days(policy) == 31
+    monkeypatch.setenv("CWQ_LOG_RETENTION_SYS_BACKUP_RUN_DAYS", "45")
+    assert maintenance.effective_days(policy) == 45
+
+
+def test_备份保留期设零仍然表示不删(monkeypatch):
+    """0 是「显式不删」—— 比 31 更保守，不该被下限抬走。"""
+    policy = next(p for p in maintenance.POLICIES if p.table == "sys_backup_run")
+    monkeypatch.setenv("CWQ_LOG_RETENTION_SYS_BACKUP_RUN_DAYS", "0")
+    assert maintenance.effective_days(policy) == 0
+
+
+def test_其他表的覆盖值不受备份下限影响(monkeypatch):
+    """31 天是 **sys_backup_run 的**硬约束，不是所有日志表的。"""
+    policy = next(p for p in maintenance.POLICIES if p.table == "audit_log")
+    monkeypatch.setenv("CWQ_LOG_RETENTION_AUDIT_LOG_DAYS", "7")
+    assert maintenance.effective_days(policy) == 7
+
+
 def test_清理之后备份分级判重仍然正确(db, book):
     """真正的那条：**清完再判，档位必须和清之前一样。**
 

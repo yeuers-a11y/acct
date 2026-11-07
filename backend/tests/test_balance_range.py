@@ -199,7 +199,8 @@ def test_接口带区间与不带区间都对(client, auth, db, book, make_vouch
     assert ranged["period"] == periods[2].code
     one = {r["code"]: r for r in single["rows"]}["1002"]
     two = {r["code"]: r for r in ranged["rows"]}["1002"]
-    assert two["period_debit"] == one["period_debit"] + 150, "区间发生额没把上一期算进去"
+    assert Decimal(str(two["period_debit"])) == Decimal(str(one["period_debit"])) + 150, \
+        "区间发生额没把上一期算进去"
 
 
 def test_起始晚于止期_400(client, auth, db, book):
@@ -250,7 +251,7 @@ def test_导出与页面是同一段区间(client, auth, db, book, make_voucher)
                                 "from_period_id": periods[1].id,
                                 "include_unposted": True}, headers=auth).json()
     total = next(r for r in ranged["rows"] if r["code"] == "1002")["period_debit"]
-    assert total == 1000
+    assert Decimal(str(total)) == Decimal("1000")
 
     r = client.get(f"/api/books/{book.id}/print/balance.xlsx",
                    params={"period_id": periods[2].id, "from_period_id": periods[1].id,

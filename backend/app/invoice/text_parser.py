@@ -1157,7 +1157,14 @@ def merge_invoice_pages(invoices: List[Invoice]) -> List[Invoice]:
 
     组内还要再判一次是不是同一张票（见 ``_group_is_one_invoice``），
     判不是就**不合并**。
+
+    **空白页先剔掉，但页码不动**（收口核验 D2）：OCR 与文字层都会为空页
+    留下占位，保证 ``page_index`` 与 PDF 真实页号一致。占位若原样进分组，
+    它会把同一张分页票的相邻两页**隔断**成两张同号发票 —— 查重随即把整批
+    拒掉；它自己还会变成一条「缺少发票号码」的空记录。空页本来就不是发票，
+    不该参与分组，更不该落库。
     """
+    invoices = [inv for inv in invoices if not _is_blank_page(inv)]
     if len(invoices) < 2:
         return invoices
     out: List[Invoice] = []
@@ -1167,6 +1174,17 @@ def merge_invoice_pages(invoices: List[Invoice]) -> List[Invoice]:
         else:
             out.append(_merge_page_group(group))
     return out
+
+
+def _is_blank_page(inv: Invoice) -> bool:
+    """空白占位页：没有原文、没有明细、也没有任何发票号码。
+
+    只认**真正的空页**；有文字但不像发票的页（封面、说明）不在这里丢弃，
+    它们仍按原有规则带警告出现在批次里，由用户判断。
+    """
+    return (not (inv.raw_text or "").strip()
+            and not inv.lines
+            and not inv.meta.invoice_no)
 
 
 def parse_pdf(pdf_path: str) -> List[Invoice]:

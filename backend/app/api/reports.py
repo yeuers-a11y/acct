@@ -4,9 +4,10 @@ from __future__ import annotations
 import uuid
 import re
 from contextlib import contextmanager
-from typing import Optional
+from typing import Annotated, Optional
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
+from pydantic import Field
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
@@ -19,8 +20,9 @@ from app.core.deps import (get_current_user, get_my_book, normalize_role,
 from app.core.uploads import UploadTooLarge, read_upload_sync as read_upload
 from app.models import (Book, Period, ReportCell, ReportCol, ReportResult, ReportRow,
                      ReportTemplate, Subject, SysUser, UserBook)
-from app.reports.evaluate import COL_KINDS
-from app.reports.formula import FormulaError, NON_FORMULA_KINDS, Parser, no_to_col, rewrite_refs
+from app.reports.evaluate import COL_KINDS, KIND_MEASURES, caliber_conflicts
+from app.reports.formula import (FormulaError, NON_FORMULA_KINDS, Parser, no_to_col,
+                                 replace_subject_codes, rewrite_refs)
 # ``app.reports.importer`` 在模块级 ``import olefile``，而实测
 # olefile + openpyxl + lxml + xlrd 合计 18.7 MB / worker。报表模板导入是
 # 偶发操作，不该让每个常驻 worker 为它付这份常驻内存，所以整行搬进用到它的
@@ -29,6 +31,13 @@ from app.reports.formula import FormulaError, NON_FORMULA_KINDS, Parser, no_to_c
 from app.reports.import_schema import ImportTemplates
 
 router = APIRouter(prefix="/api/reports", tags=["报表"])
+
+#: 单次保存公式的单元格数量上限。与模板导入的 ``ImportCell`` 列表同一口径
+#: （``app/reports/import_schema.py``：``cells = Field(max_length=16000)``）。
+#: 不给上限时，一个请求可以带着几十万条进来，每条一次 SELECT + INSERT，
+#: 全在同一个事务里把库按住几分钟，并在 report_cell 灌进永远不会被渲染的垃圾行。
+MAX_SAVE_CELLS = 16000
+SaveCellsIn = Annotated[list[CellIn], Field(max_length=MAX_SAVE_CELLS)]
 
 
 def require_report_reader(
@@ -351,7 +360,7 @@ def _check_formula(src: str, row_no: int, col_no: int) -> None:
 
 
 @router.put("/{template_id}/cells")
-def save_cells(template_id: int, payload: list[CellIn], db: Session = Depends(get_db),
+def save_cells(template_id: int, payload: SaveCellsIn, db: Session = Depends(get_db),
                book_id: Optional[int] = None, user=Depends(get_current_user),
                _gate: ReportTemplate = Depends(require_owned_template)):
     """改单元格公式。门禁与归属见 ``_require_owned_template``：
@@ -360,21 +369,54 @@ def save_cells(template_id: int, payload: list[CellIn], db: Session = Depends(ge
 
     公式本身先过一遍语法（``_check_formula``）：语法错的公式存不进去，
     而不是存进去、等报表渲染时才在某一格蹦出一行红字。
+
+    **全部校验都在碰数据之前做完**（审计 F10 / F12）：数量上限（``SaveCellsIn``）、
+    同一请求里的重复坐标、语法、以及公式取数口径与列口径是否一致。任何一条
+    不过就整批 400，一行都不写 —— 半批写入会让「保存失败」变成「保存了一半」，
+    而用户无从知道是哪一半。
     """
     _require_owned_template(db, template_id, book_id, user)
+
+    # 这一批涉及的列口径。按列号一次取全，不在循环里逐条查。
+    col_kinds = {c.col_no: c.kind
+                 for c in db.scalars(select(ReportCol).where(
+                     ReportCol.template_id == template_id)).all()}
+    seen: set[tuple[int, int]] = set()
     for item in payload:
+        coord = (item.row_no, item.col_no)
+        if coord in seen:
+            # 同一坐标两条：审计里的 before 会被中间值覆盖，新建时还会撞
+            # uq_report_cell（autoflush=False，循环里的 SELECT 看不到本轮 add 的行）。
+            raise HTTPException(
+                400, f"同一坐标重复提交：第 {item.row_no} 行 / 第 {item.col_no} 列")
+        seen.add(coord)
         _check_formula(item.formula, item.row_no, item.col_no)
+        # 列上的 kind 是「这一列算的是什么」的口径声明；公式里的取数口径是实际
+        # 口径。两者不一致时，数字与列头提示（如「已排除结转」）会对不上。
+        bad = caliber_conflicts(item.formula, col_kinds.get(item.col_no, ""))
+        if bad:
+            allowed = " / ".join(sorted(KIND_MEASURES[col_kinds[item.col_no]]))
+            raise HTTPException(
+                400, f"第 {item.row_no} 行 / {item.col_no} 列的公式用了「{bad[0]}」，"
+                     f"与这一列的取数口径（{allowed}）不一致。请改公式，"
+                     f"或先把这一列的口径改成与公式一致。"
+                     f"若两边都要保留，可先把这一列改成「按单元格公式」（FORMULA）"
+                     f"解除校验，改完公式再选目标口径。")
 
     # P3-10：改公式必须留 before。公式写错一个字符，报表就会悄无声息地
     # 少算一列，而页面照样渲染得出来 —— 没有原公式根本无从判断是哪改坏的。
+    #
+    # **快照一次性取全量再改**（审计 F12）：逐条 SELECT 在反复提交同一坐标时
+    # 会从 identity map 读到刚被本请求改过的对象，before 就不再是「改前」。
+    existing = {(c.row_no, c.col_no): c
+                for c in db.scalars(select(ReportCell).where(
+                    ReportCell.template_id == template_id)).all()}
     before: dict[str, str] = {}
     after: dict[str, str] = {}
     for item in payload:
-        cell = db.scalar(select(ReportCell).where(
-            ReportCell.template_id == template_id, ReportCell.row_no == item.row_no,
-            ReportCell.col_no == item.col_no))
         key = f"r{item.row_no}c{item.col_no}"
-        if cell:
+        cell = existing.get((item.row_no, item.col_no))
+        if cell is not None:
             before[key] = cell.formula
             cell.formula = item.formula
         else:
@@ -543,8 +585,7 @@ def import_templates(payload: ImportTemplates, book_id: Optional[int] = None,
             if coord in seen_cells or cell.row_no not in row_numbers or cell.col_no not in col_numbers or cell.col_no in fixed_cols:
                 raise HTTPException(400, "模板单元格重复、越界或位于固定列")
             seen_cells.add(coord)
-            formula = re.sub(r'科目\("([^"\\]+)",',
-                             lambda match: f'科目("{mapping.get(match.group(1), match.group(1))}",', cell.formula)
+            formula = replace_subject_codes(cell.formula, mapping)
             try:
                 validate_formula(formula, row_numbers, col_numbers)
             except FormulaError as exc:
@@ -583,7 +624,7 @@ def import_templates(payload: ImportTemplates, book_id: Optional[int] = None,
 
 # ===================================================================== 模板管理
 
-from pydantic import BaseModel, Field  # noqa: E402
+from pydantic import BaseModel  # noqa: E402
 
 
 class ReportTemplateIn(BaseModel):
@@ -1139,6 +1180,25 @@ def update_col(template_id: int, col_no: int, payload: ReportColPatch, book_id: 
     if payload.kind is not None and payload.kind != col.kind:
         if payload.kind not in COL_KINDS:
             raise HTTPException(400, f"未知的取数口径 {payload.kind}")
+        # 改 kind 只改「这一列声明算什么」，不改公式里的取数口径。两者不一致
+        # 时数字与列头提示会对不上（例如列头说「已排除结转」，公式取的却是
+        # 含结转的期末余额）。这里在写库前拦下，并指出是第一格对不上。
+        conflict = None
+        for cell in db.scalars(select(ReportCell).where(
+                ReportCell.template_id == template_id,
+                ReportCell.col_no == col_no).order_by(ReportCell.row_no)).all():
+            bad = caliber_conflicts(cell.formula, payload.kind)
+            if bad:
+                conflict = (cell.row_no, bad[0])
+                break
+        if conflict is not None:
+            allowed = " / ".join(sorted(KIND_MEASURES[payload.kind]))
+            raise HTTPException(
+                400, f"第 {conflict[0]} 行这一格用的是「{conflict[1]}」，"
+                     f"与要改成的口径（{allowed}）不一致。请先把这一列的公式改成"
+                     f"同一口径，或选择与公式一致的口径。"
+                     f"若只想先改公式，可先把这一列改成「按单元格公式」（FORMULA）"
+                     f"解除校验，改完公式再选目标口径。")
         col.kind = payload.kind
     if payload.label is not None:
         col.label = payload.label[:64]

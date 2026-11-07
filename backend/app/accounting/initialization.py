@@ -37,7 +37,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any, Optional
 
-from sqlalchemy import and_, func, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session
 
 from app.models import Book, BookYear, Entry, Period, PeriodOpening, Subject, Voucher
@@ -127,15 +127,78 @@ def subject_import_state(db: Session, book_id: int, year: int) -> dict:
     #
     # 凭证与分录仍然硬挡：它们按 ``entry.subject_id`` 指着具体的科目行，
     # 换表 = 换 id，历史凭证就指空了，而期初快照是唯一能按编码搬的东西。
+    #
+    # **发票与资金线配置也挡**（审查 F17）：invoice_config / invoice_rule /
+    # bank_statement / bank_statement_rule / bank_statement_row_subject 对
+    # subject.id 同样是 RESTRICT。以前 can_overwrite 只数凭证与分录，
+    # 预览说「可以导入」，真正删科目时撞 23503，全局处理器回一句
+    # 「引用了不存在的关联数据」—— 既不点名是哪张表，用户也查不出原因。
+    # 只数**本年度科目行**被引用的配置：别的年度的科目这次不动，不该拦。
+    subject_ids = list(db.scalars(
+        select(Subject.id).where(Subject.book_id == book_id, Subject.year == year)
+    ).all())
+    invoice_config_count = invoice_rule_count = 0
+    bank_statement_count = bank_statement_rule_count = 0
+    bank_statement_row_subject_count = 0
+    if subject_ids:
+        from app.models import (BankStatement, BankStatementRowSubject,
+                                BankStatementRule, InvoiceConfig, InvoiceRule)
+
+        invoice_config_count = db.scalar(
+            select(func.count()).select_from(InvoiceConfig).where(
+                InvoiceConfig.book_id == book_id,
+                or_(
+                    InvoiceConfig.output_tax_subject_id.in_(subject_ids),
+                    InvoiceConfig.input_credit_subject_id.in_(subject_ids),
+                    InvoiceConfig.output_debit_subject_id.in_(subject_ids),
+                    InvoiceConfig.input_fallback_subject_id.in_(subject_ids),
+                    InvoiceConfig.output_fallback_subject_id.in_(subject_ids),
+                ),
+            )
+        ) or 0
+        invoice_rule_count = db.scalar(
+            select(func.count()).select_from(InvoiceRule).where(
+                InvoiceRule.book_id == book_id,
+                InvoiceRule.subject_id.in_(subject_ids),
+            )
+        ) or 0
+        bank_statement_count = db.scalar(
+            select(func.count()).select_from(BankStatement).where(
+                BankStatement.book_id == book_id,
+                BankStatement.account_subject_id.in_(subject_ids),
+            )
+        ) or 0
+        bank_statement_rule_count = db.scalar(
+            select(func.count()).select_from(BankStatementRule).where(
+                BankStatementRule.book_id == book_id,
+                BankStatementRule.subject_id.in_(subject_ids),
+            )
+        ) or 0
+        bank_statement_row_subject_count = db.scalar(
+            select(func.count()).select_from(BankStatementRowSubject).where(
+                BankStatementRowSubject.subject_id.in_(subject_ids),
+            )
+        ) or 0
+
+    invoice_refs = invoice_config_count + invoice_rule_count
+    bank_refs = (bank_statement_count + bank_statement_rule_count
+                 + bank_statement_row_subject_count)
     return {
         "year": year,
         "subject_count": subject_count,
         "voucher_count": voucher_count,
         "entry_count": entry_count,
         "opening_count": opening_count,
+        # 发票 / 资金线配置对科目的引用（审查 F17）—— 覆盖导入会撞 RESTRICT。
+        "invoice_config_count": invoice_config_count,
+        "invoice_rule_count": invoice_rule_count,
+        "bank_statement_count": bank_statement_count,
+        "bank_statement_rule_count": bank_statement_rule_count,
+        "bank_statement_row_subject_count": bank_statement_row_subject_count,
         # 有期初时导入会把期初按编码搬到新科目表上（``opening_remap``）。
         "opening_remap": opening_count > 0,
-        "can_overwrite": voucher_count == 0 and entry_count == 0,
+        "can_overwrite": (voucher_count == 0 and entry_count == 0
+                          and invoice_refs == 0 and bank_refs == 0),
     }
 
 

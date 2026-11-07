@@ -98,6 +98,11 @@ class Policy:
     column: str
     days: int
     why: str
+    #: 环境变量覆盖的**下限**。0 = 不设下限。
+    #:
+    #: 「不得低于某个天数」必须是一条可执行判据，不能只写在 ``why`` 里：
+    #: 覆盖值是运维从环境变量给的，没有下限的话注释拦不住任何人。
+    min_days: int = 0
 
 
 #: **全系统所有只增不减的日志表，都在这张表里。**
@@ -115,6 +120,7 @@ POLICIES: tuple[Policy, ...] = (
         "**硬约束：不能低于 31 天。** tier.py::classify 用这张表判「本月/本周"
         "有没有成功过某一档」，本月的窗口最长 31 天；删得太干净会让月备份每天都"
         "判成新的一档，永久保留的对象一天一个 —— 那不是少了几行日志，是分级语义塌了。",
+        min_days=31,
     ),
     Policy(
         "sys_scheduled_task_run", ScheduledTaskRun, "finished_at", 90,
@@ -134,16 +140,25 @@ POLICIES: tuple[Policy, ...] = (
 
 
 def _days_from_env(policy: Policy) -> int:
-    """环境变量覆盖。**0 = 不删这张表**（显式选择，不是「忘了配」）。"""
+    """环境变量覆盖。**0 = 不删这张表**（显式选择，不是「忘了配」）。
+
+    正数覆盖值不得低于 ``policy.min_days``：那是代码里的硬约束，不是注释
+    里的建议（例如 ``sys_backup_run`` 低于 31 天会让备份分级塌掉）。
+    ``0`` 保留「不删」的语义 —— 删得更少不会破坏任何分级，而把它抬到 31
+    会让运维失去「这张表不自动清理」这个显式选项。
+    """
     raw = os.environ.get(ENV_PREFIX + policy.table.upper() + "_DAYS", "").strip()
     if not raw:
         return policy.days
     try:
-        return max(0, int(raw))
+        days = max(0, int(raw))
     except ValueError:
         logger.warning("保留期环境变量 %s%s_DAYS 不是整数（%r），用默认值 %d",
                        ENV_PREFIX, policy.table.upper(), raw, policy.days)
         return policy.days
+    if days == 0:
+        return 0
+    return max(policy.min_days, days)
 
 
 def effective_days(policy: Policy) -> int:

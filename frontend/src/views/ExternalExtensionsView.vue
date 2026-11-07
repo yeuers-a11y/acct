@@ -12,6 +12,10 @@
     </div>
 
     <div class="card key-card">
+      <!-- 读失败**不能**渲染成「还没有 MCP 密钥」：那会让管理员以为密钥丢了，
+           再生成一把，而旧的那把仍在生效。保留上次数据，并在卡片顶上明说失败。 -->
+      <el-alert v-if="loadError" type="error" :closable="false" show-icon class="mb"
+                :title="`密钥列表加载失败：${loadError}。请检查网络后重试。`" />
       <el-table v-if="mcpTokens.length" :data="mcpTokens" size="default" class="token-table">
         <el-table-column prop="name" label="用途" width="180" show-overflow-tooltip />
         <el-table-column label="最后使用" min-width="260">
@@ -29,7 +33,7 @@
         </el-table-column>
       </el-table>
 
-      <el-empty v-else description="还没有 MCP 密钥" :image-size="64" />
+      <el-empty v-else-if="!loadError" description="还没有 MCP 密钥" :image-size="64" />
     </div>
 
     <el-dialog v-model="createVisible" title="生成 MCP 密钥" width="460px">
@@ -99,6 +103,8 @@ import { formatDateTime } from '@/utils/datetime'
 
 const mcpTokens = ref([])
 const loadingTokens = ref(false)
+/** 最近一次加载失败的说明（空串 = 没失败）。失败与「空列表」必须区分开。 */
+const loadError = ref('')
 const createVisible = ref(false)
 const creating = ref(false)
 const plainVisible = ref(false)
@@ -110,9 +116,11 @@ async function loadTokens() {
   loadingTokens.value = true
   try {
     mcpTokens.value = await mcpApi.listMyTokens()
+    loadError.value = ''
   } catch (e) {
-    // 错误提示由 http 拦截器统一发；这里只保证页面还能继续显示。
-    mcpTokens.value = []
+    // 拦截器已经弹过红字；这里保留旧列表并留下可长久阅读的失败态，
+    // **不清空** mcpTokens —— 清空就等于告诉用户「你一把密钥都没有」。
+    loadError.value = e?.response?.data?.detail || e?.message || '加载失败'
   } finally {
     loadingTokens.value = false
   }

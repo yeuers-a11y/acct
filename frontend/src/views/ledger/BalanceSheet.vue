@@ -70,10 +70,10 @@
 
       <div class="balance-check" :class="data.check?.closing_balanced ? 'ok' : 'bad'">
         <span v-if="data.check?.closing_balanced">试算平衡 ✓</span>
-        <span v-else>试算不平 ✗ 借 {{ fmt(data.check?.total_closing_debit) }} / 贷 {{ fmt(data.check?.total_closing_credit) }}</span>
+        <span v-else>试算不平 ✗ 借 {{ reportNumber(data.check?.total_closing_debit) }} / 贷 {{ reportNumber(data.check?.total_closing_credit) }}</span>
         <!-- 口径跟着模式走：区间模式下这个数是**整段**的发生额，
              还叫「本期」的话，用户会拿它跟隔壁月份对，对不上就以为表错了 -->
-        <span class="muted">{{ moveLabel }} {{ fmt(data.check?.total_debit) }} / {{ fmt(data.check?.total_credit) }}</span>
+        <span class="muted">{{ moveLabel }} {{ reportNumber(data.check?.total_debit) }} / {{ reportNumber(data.check?.total_credit) }}</span>
       </div>
 
       <el-table :data="visibleRows" border size="small" class="ledger" v-loading="loading">
@@ -88,27 +88,27 @@
         </el-table-column>
         <el-table-column label="期初方向" width="72" align="center" prop="opening_direction" />
         <el-table-column label="期初余额" width="120" align="right">
-          <template #default="{ row }">{{ fmt(row.opening) }}</template>
+          <template #default="{ row }">{{ reportNumber(row.opening) }}</template>
         </el-table-column>
         <el-table-column :label="moveDebitLabel" width="120" align="right">
-          <template #default="{ row }">{{ fmt(row.period_debit) }}</template>
+          <template #default="{ row }">{{ reportNumber(row.period_debit) }}</template>
         </el-table-column>
         <el-table-column :label="moveCreditLabel" width="120" align="right">
-          <template #default="{ row }">{{ fmt(row.period_credit) }}</template>
+          <template #default="{ row }">{{ reportNumber(row.period_credit) }}</template>
         </el-table-column>
         <!-- 本年两列在区间模式下**不显示**：
              区间跨年（2026-11 ~ 2027-02）时「本年」是哪个年都不成立 ——
              2027-02 的本年累计只含 2027 年，摆在「区间」表里会被当成整段的数。
              与其给一个语义不对的数，不如不给这一列。 -->
         <el-table-column v-if="!isRange" label="本年借方" width="120" align="right">
-          <template #default="{ row }">{{ fmt(row.ytd_debit) }}</template>
+          <template #default="{ row }">{{ reportNumber(row.ytd_debit) }}</template>
         </el-table-column>
         <el-table-column v-if="!isRange" label="本年贷方" width="120" align="right">
-          <template #default="{ row }">{{ fmt(row.ytd_credit) }}</template>
+          <template #default="{ row }">{{ reportNumber(row.ytd_credit) }}</template>
         </el-table-column>
         <el-table-column label="期末方向" width="76" align="center" prop="direction" />
         <el-table-column label="期末余额" width="130" align="right">
-          <template #default="{ row }"><b>{{ fmt(row.closing) }}</b></template>
+          <template #default="{ row }"><b>{{ reportNumber(row.closing) }}</b></template>
         </el-table-column>
       </el-table>
     </div>
@@ -126,7 +126,7 @@ import PrintDialog from '@/components/PrintDialog.vue'
 import { useLatestLoad } from '@/composables/useLatestLoad'
 import { useUrlConditions } from '@/composables/useUrlConditions'
 import { useSessionStore } from '@/stores/session'
-import { fmt } from '@/utils/format'
+import { reportNumber } from '@/utils/format'
 
 const store = useSessionStore()
 const data = ref({ rows: [], check: {} })

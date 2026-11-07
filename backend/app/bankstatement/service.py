@@ -27,7 +27,8 @@ from datetime import date, timedelta
 from decimal import Decimal
 from typing import Any, Iterable, Optional
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, or_, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.accounting import vouchers as voucher_service
@@ -84,7 +85,11 @@ from app.bankstatement.caliber import CASH_SUBJECT_PREFIXES, account_subject_cod
 #: （发票开了几天才付款、货款到了才开票），窗口太小会漏判成重复入账，
 #: 窗口太大则会把「这个月付了两笔一样的钱」误判成同一笔 ——
 #: 那会让真正该记的第二笔永远进不了账。
-DEFAULT_DEDUPE_WINDOW_DAYS = 7
+#:
+#: **只有一份常量**（F32）：值定义在 :mod:`app.bankstatement.allocate`，
+#: 这里与 ``matching`` 都引用它 —— 三处各写一个 7 时，只改一份就会让
+#: 同一笔钱在流水页判「已入账」、在存疑页判「对得上」，两边都看不懂。
+DEFAULT_DEDUPE_WINDOW_DAYS = allocate.PRIMARY_WINDOW_DAYS
 
 #: 流水行允许的最大条数。超了直接报错，不截断 ——
 #: 截断出来的对账单会让余额对不上，而用户看不出少了尾巴。
@@ -762,15 +767,18 @@ def parse_only(db: Session, data: bytes, *,
 def _must_keep(row: BankStatementRow) -> bool:
     """这一行身上有没有**重建就丢不得**的东西。
 
-    有三样：已经生成过凭证（``matched_voucher_id``）、已经被发票占用
-    （``matched_invoice_record_id``）、用户点名不算（``IGNORED``）。
-
-    重建行会把这三样冲掉 —— 凭证还在账上，那几行却变成了「来路不明」，
-    人也就再也查不到那笔钱从哪来。
+    除了已经生成过凭证（``matched_voucher_id``）、已经被发票占用
+    （``matched_invoice_record_id``）、用户点名不算（``IGNORED``），
+    还包括**用户动过的所有选择**：人工指定的对方科目（``MANUAL``）、
+    待复核的候选（``REVIEW``）、判过「不是同一笔」的那些凭证
+    （``rejected_voucher_ids``）。不搬的话，重解析会把用户刚做过的事
+    静默抹掉，而界面上只会看到「又变回待处理了」。
     """
     return (row.matched_voucher_id is not None
             or row.matched_invoice_record_id is not None
-            or row.status == STATUS_IGNORED)
+            or row.status in (STATUS_IGNORED, STATUS_REVIEW)
+            or row.plan_status == PLAN_MANUAL
+            or bool(row.rejected_voucher_ids))
 
 
 def _match_old_rows(keep_rows: list[BankStatementRow],
@@ -778,27 +786,31 @@ def _match_old_rows(keep_rows: list[BankStatementRow],
     """旧行 → 新行（按 seq 对回去）。
 
     **按「日期 + 金额 + 方向」三项匹配**：这三样合起来在一份对账单里
-    基本唯一。**匹配不唯一或者匹配不上，就返回 ``None``** ——
-    宁可不做，也不能把凭证挂到别的行上：那比缺一个方向糟得多
-    （那是把甲流水的金额记到乙头上）。
+    基本唯一。**同一个键出现多行时按 seq 顺序一一配对** —— 同一天两笔
+    同额同向的流水是常事（付两笔一样的钱），只要旧行与新行的条数对得上，
+    按稳定次序配就不会把甲流水的金额记到乙头上。
+
+    **某一种键的新行少于旧行时返回 ``None``**：那是真的对不回去了，
+    宁可不做，也不能把凭证挂到别的行上。
 
     返回 ``{新行的 seq: 旧行}``。
     """
     if not keep_rows:
         return {}
     index: dict[tuple[Any, ...], list[int]] = {}
-    for row in new_rows:
+    for row in sorted(new_rows, key=lambda r: r.seq):
         key = (row.tx_date, row.amount, row.direction)
         index.setdefault(key, []).append(row.seq)
     matched: dict[int, BankStatementRow] = {}
-    used: set[int] = set()
-    for old in keep_rows:
+    taken: dict[tuple[Any, ...], int] = {}
+    for old in sorted(keep_rows, key=lambda r: (r.seq, r.id)):
         key = (old.tx_date, old.amount, old.direction)
-        candidates = [seq for seq in index.get(key, []) if seq not in used]
-        if len(candidates) != 1:
+        candidates = index.get(key, [])
+        position = taken.get(key, 0)
+        if position >= len(candidates):
             return None
-        used.add(candidates[0])
-        matched[candidates[0]] = old
+        taken[key] = position + 1
+        matched[candidates[position]] = old
     return matched
 
 
@@ -868,6 +880,12 @@ def _store_rows(db: Session, statement: BankStatement,
             matched_voucher_id=(old.matched_voucher_id if old is not None else None),
             matched_invoice_record_id=(
                 old.matched_invoice_record_id if old is not None else None),
+            # 人工判过的「待复核候选」与「不是同一笔」也要跟着走 ——
+            # 否则重解析会把用户刚做出的判断抹掉，那张被否过的凭证
+            # 下次重算又冒出来（F26）。
+            review_voucher_id=(old.review_voucher_id if old is not None else None),
+            rejected_voucher_ids=(
+                list(old.rejected_voucher_ids or []) if old is not None else []),
             plan_status=plan_status,
             problems=list(row.problems or []),
         )
@@ -934,7 +952,18 @@ def upload_statement(db: Session, book_id: int, user: SysUser, filename: str,
         uploaded_by=getattr(user, "username", "") or "",
     )
     db.add(statement)
-    db.flush()
+    try:
+        db.flush()
+    except IntegrityError as exc:
+        # 两个并发上传可以同时通过 ``_guard_duplicate`` 的普通查询，
+        # 后一个在唯一约束上撞库。**接住它，翻成同一句人话**，并把
+        # 刚落盘、还没人引用的原件删掉（F35）。
+        storage.delete(relative)
+        if "uq_bank_statement_book_subject_period" in str(getattr(exc, "orig", exc)):
+            raise ValueError(
+                f"这个账户在 {period_start} ~ {period_end} 期间已经有一份对账单了 —— "
+                "同一份流水不能传两遍，会记两遍账。") from exc
+        raise
     rules = list_rules(db, book_id)
     _store_rows(db, statement, parsed, rules)
     db.flush()
@@ -985,9 +1014,22 @@ def _guard_duplicate(db: Session, book_id: int, account_subject_id: int,
     if period_start is None or period_end is None:
         # 没有期间就对不了「同一份」：这时至少拦住「同一个文件再来一次」。
         return
+    # **按「科目编码 + 期间」查，不按科目 id**：科目表每年一份，同一账户在
+    # 两个年度是两行不同 id。只按 id 查，切到另一年后能把同一份流水再传一遍，
+    # 第二份还会按编码配到第一份的凭证上、变成删不掉的僵尸（F31）。
+    subject = db.get(Subject, account_subject_id)
+    if subject is None:
+        account_filter = BankStatement.account_subject_id == account_subject_id
+    else:
+        same_code_ids = select(Subject.id).where(
+            Subject.book_id == book_id, Subject.code == subject.code)
+        account_filter = or_(
+            BankStatement.account_subject_id.in_(same_code_ids),
+            BankStatement.account_subject_code == subject.code,
+        )
     stmt = select(BankStatement).where(
         BankStatement.book_id == book_id,
-        BankStatement.account_subject_id == account_subject_id,
+        account_filter,
         BankStatement.period_start == period_start,
         BankStatement.period_end == period_end,
     )
@@ -1021,9 +1063,6 @@ def reparse_statement(db: Session, book_id: int, statement_id: int, *,
     凭证，于是连「刷新一下期末余额」都做不了 —— 而他要的正是这个。）
     """
     statement = _statement(db, book_id, statement_id)
-    old_rows = db.scalars(select(BankStatementRow).where(
-        BankStatementRow.statement_id == statement.id)).all()
-    keep = [row for row in old_rows if _must_keep(row)]
     if not storage.exists(statement.file_path):
         raise ValueError("原件已不在磁盘上，无法重新解析")
 
@@ -1035,6 +1074,16 @@ def reparse_statement(db: Session, book_id: int, statement_id: int, *,
     else:
         parsed = semantics.parse_statement(
             data, column_mapping=column_mapping, header_row=header_row)
+    # **先锁住整份对账单的流水行，锁内再读旧行、算 keep** —— 与
+    # ``commit_vouchers`` 同一把锁、同一顺序。不锁的话，并发制证可以在
+    # 这里读完旧行之后给某行挂上凭证，随后 DELETE 把那条已经挂了凭证的
+    # 行删掉重建，凭证还在、来源没了（F39）。
+    db.scalars(select(BankStatementRow).where(
+        BankStatementRow.statement_id == statement.id
+    ).with_for_update()).all()
+    old_rows = db.scalars(select(BankStatementRow).where(
+        BankStatementRow.statement_id == statement.id)).all()
+    keep = [row for row in old_rows if _must_keep(row)]
     # **把「重建就丢不得」的行对回去。** 重建行会冲掉「已生成凭证 /
     # 已被发票占用 / 被用户忽略」这些标记 —— 凭证还在账上，那几行却变成
     # 了「来路不明」。对回去的依据是「日期 + 金额 + 方向」三项唯一匹配；
@@ -1058,6 +1107,10 @@ def reparse_statement(db: Session, book_id: int, statement_id: int, *,
     statement.account_name = parsed.meta.account_name or statement.account_name
     statement.period_start = period_start
     statement.period_end = period_end
+    # **期初跟着一起刷新**：它是「期末 − 收入 + 支出」推出来的，不重算的话
+    # 台账上期初与同屏的期末/收支互相对不上，资金线还会拿陈旧期初误报
+    # 「期初不符 / 文件衔接不上」（F27）。
+    statement.opening_balance = _opening_balance(parsed)
     statement.closing_balance = _dec(parsed.meta.closing_balance)
     statement.income_total = parsed.income_total
     statement.expense_total = parsed.expense_total
@@ -1078,6 +1131,12 @@ def delete_statement(db: Session, book_id: int, statement_id: int) -> dict[str, 
     这里点名告诉用户哪几条挡住了。
     """
     statement = _statement(db, book_id, statement_id)
+    # **锁住流水行后再判「有没有凭证」**：与 ``commit_vouchers`` 同一把锁、
+    # 同一顺序。不锁的话，检查通过之后、DELETE 之前，并发制证可能刚给某行
+    # 挂上凭证 —— 那份对账单连同有凭证的行一起被删掉（F39）。
+    db.scalars(select(BankStatementRow).where(
+        BankStatementRow.statement_id == statement.id
+    ).with_for_update()).all()
     blocked = db.scalars(select(BankStatementRow).where(
         BankStatementRow.statement_id == statement.id,
         BankStatementRow.matched_voucher_id.is_not(None),
@@ -2738,6 +2797,10 @@ def commit_vouchers(db: Session, book_id: int, statement_id: int,
                 summary_template=_summary_template_for(rules, row, plan_items))
             row.status = STATUS_POSTED
             row.matched_voucher_id = voucher.id
+            # 上一次失败留下的原因到此作废 —— 错误还在的话，界面会对着
+            # 一张已经生成好的凭证说「制证失败」。
+            row.problems = [p for p in (row.problems or [])
+                            if not str(p).startswith("制证失败：")]
             savepoint.commit()
             created.append({
                 "row_id": row.id,
@@ -2748,7 +2811,10 @@ def commit_vouchers(db: Session, book_id: int, statement_id: int,
         except Exception as exc:  # noqa: BLE001 —— 单行失败不许连累整批
             savepoint.rollback()
             message = str(exc) or exc.__class__.__name__
-            row.plan_status = PLAN_PENDING
+            # **保留失败前的 plan_status**：改制证失败为 PENDING 的话，
+            # 界面显示「对方科目待确认」，而这一行其实有科目、只是这次没
+            # 生成成功；反结账后重试时它还会被 PENDING 排除掉，永远不重试
+            # （F78）。失败原因只追加到 problems，状态原样不动。
             row.problems = [*(row.problems or []), f"制证失败：{message}"]
             failures.append({"row_id": row.id, "seq": row.seq, "reason": message})
     db.flush()
@@ -2878,6 +2944,17 @@ def reclassify_row_subject(db: Session, book_id: int, row_id: int,
         raise ValueError("这份对账单绑定的账户科目已停用")
     if entry.subject_id == target.id:
         raise ValueError("这条分录已经记在这个账户上了 —— 它已经是入账状态")
+    # **这条分录必须真的对应这一行流水**：金额相等、现金侧方向对应。
+    # 不核的话，任何一条无关的现金分录都能被挪到这个账户上，而这一行
+    # 会被标成「已入账」再也不制证 —— 账面少一笔钱，界面上还看不出
+    # 是错挂（F28）。与 ``_voucher_covers`` 同一把尺子。
+    entry_direction = allocate.cash_direction(row.direction)
+    if row.amount is None or row.amount <= 0 or entry_direction is None:
+        raise ValueError("这一行没有可核对的金额或方向，不能改科目")
+    if entry.direction != entry_direction or entry.amount != row.amount:
+        raise ValueError(
+            "这条分录与这一行流水对不上（金额或方向不一致），不能改科目 —— "
+            "改了会把另一笔钱挪到这个账户上。")
     if voucher.status != "UNPOSTED":
         raise ValueError(
             f"凭证 {voucher.voucher_no} 已记账，不能改。"
@@ -2960,7 +3037,6 @@ def reconcile_balance(db: Session, book_id: int, statement_id: int,
             "available": False,
             "reason": "对账单没有可用的期末余额，无法核对",
         }
-    subject_id = statement.account_subject_id
     when = statement.period_end or statement.period_start
     if when is None:
         return {"available": False, "reason": "对账单没有期间信息，无法核对"}
@@ -2974,6 +3050,21 @@ def reconcile_balance(db: Session, book_id: int, statement_id: int,
     book = db.get(Book, book_id)
     if book is None:
         return {"available": False, "reason": "账套不存在"}
+
+    # **按科目编码搬到对账单期间所在的那一年**：科目表每年一份，id 跨年
+    # 不同。直接把上传那年的科目 id 传给另一年度的账簿引擎，会取到 0
+    # 并报一个假差额（F37）。与 ``_account_entries`` / ``_voucher_covers``
+    # 同一把尺子。
+    subject = db.get(Subject, statement.account_subject_id)
+    if subject is None:
+        return {"available": False, "reason": "对账单绑定的账户科目不存在，无法核对"}
+    mapping, missing = _remap_subjects(db, book_id, period.year, [subject.id])
+    if missing:
+        return {
+            "available": False,
+            "reason": f"这个账户在 {period.year} 年度的科目表里不存在，无法核对",
+        }
+    subject_id = mapping.get(subject.id, subject.id)
 
     if engine is None:
         from app.ledger.engine import LedgerEngine

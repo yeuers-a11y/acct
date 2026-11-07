@@ -255,3 +255,32 @@ def test_重新解析把人工改过的东西搬到新记录上(db, store, confi
     assert len(invoices) == 1
     assert invoices[0]["id"] != record.id, "重新解析应当换掉原来那条记录"
     assert invoices[0]["invoice_type"] == "OUTPUT", "人工改过的类型丢了"
+
+
+def test_重新解析保留上次落库的人工覆盖项(db, store, configured, subjects, admin_user):
+    """刷新页面后点「重新解析」：上次落库的进项/销项与逐项科目不能丢。
+
+    覆盖项在第一次预览时就写进 ``payload.resolution.overrides``。重新解析
+    原先只搬「这次请求带过来的」，不带覆盖项重解析会把发票类型静默回退成
+    INPUT —— 销项票按进项记账，借贷方向整体颠倒（F22）。
+    """
+    batch = service.create_batch(db, configured.id, admin_user,
+                                 [("十月发票.pdf", (FIXTURES / "inv_a.pdf").read_bytes())])
+    record = db.scalar(select(InvoiceRecord).where(InvoiceRecord.batch_id == batch.id))
+    chosen = subjects["560203"].id
+    service.preview_batch(db, batch, {
+        str(record.id): {"invoice_type": "OUTPUT", "line_subjects": {"0": chosen}},
+    })
+    db.refresh(record)
+    saved = record.payload["resolution"]["overrides"]
+    assert saved["invoice_type"] == "OUTPUT", saved
+    assert int(saved["line_subjects"]["0"]) == chosen, saved
+
+    # 前端刷新后 overrides 已清空，重新解析请求里不带任何覆盖项。
+    result = service.reparse_record(db, batch, record, {})
+
+    row = result["invoices"][0]
+    assert row["id"] != record.id, "重新解析应当换掉原来那条记录"
+    assert row["invoice_type"] == "OUTPUT", "上次落库的发票类型被重新解析弄丢了"
+    assert row["resolution"]["line_resolution"][0]["subject_id"] == chosen, \
+        "上次落库的逐项科目被重新解析弄丢了"

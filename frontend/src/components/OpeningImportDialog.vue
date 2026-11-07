@@ -75,7 +75,7 @@
         title="这份余额表借贷不平"
       >
         借方合计 {{ result.total_debit }}，贷方合计 {{ result.total_credit }}，
-        差额 <b>{{ money(diff) }}</b>。导入后表格会照填，但<b>保存期初余额时会被后端拒绝</b>，
+        差额 <b>{{ moneyText(diff) }}</b>。导入后表格会照填，但<b>保存期初余额时会被后端拒绝</b>，
         请先查这份文件是不是漏了一行。
       </el-alert>
       <el-alert v-else type="success" :closable="false" show-icon class="mb">
@@ -147,7 +147,6 @@ import * as api from '@/api/book'
 import { useSessionStore } from '@/stores/session'
 import { balanceDiff, importSummaryText, mismatchHint } from '@/utils/bookInit'
 import { moneyText } from '@/utils/format'
-import { moneyCents } from '@/utils/amountGrid'
 
 const props = defineProps({ modelValue: { type: Boolean, default: false } })
 const emit = defineEmits(['update:modelValue', 'imported'])
@@ -199,8 +198,10 @@ const sideOf = (row) => row.display_side
  *
  * 现在统一走**整数分**（BigInt）+ utils/format.js 的 moneyText ——
  * 那是期初余额页、凭证页共用的同一份格式规则：定点到分、两位小数、带千分位。
+ *
+ * 差额 `diff` **本来就是整数分**（balanceDiff 直接返回 BigInt），
+ * 所以直接 moneyText(diff) 即可 —— 不再经过「元 → 分」那一步。
  */
-const money = (v) => moneyText(moneyCents(v))
 
 /** 预览步得宽：那几列里除「名称」「说明」都是定宽，低于 780px 就要横向滚动 */
 const dialogWidth = 'min(820px, calc(100vw - 32px))'
@@ -271,7 +272,7 @@ async function confirm() {
   if (!balanced.value) {
     try {
       await ElMessageBox.confirm(
-        `这份余额表借贷不平，差额 ${money(diff.value)}。`
+        `这份余额表借贷不平，差额 ${moneyText(diff.value)}。`
         + '导入后页面表格会照填，但点「保存期初余额」时会被后端拒绝。请确认你清楚差额来自哪里。',
         '确认导入一份不平的余额表？',
         { type: 'warning', confirmButtonText: '我清楚，仍然导入', cancelButtonText: '返回检查' }

@@ -275,7 +275,6 @@ def test_报表模板的结构改动都要留审计(client, auth, db, book):
                         headers=auth).json()
     last_row = design["rows"][-1]["row_no"] + 1
     last_col = design["cols"][-1]["col_no"] + 1
-    value_col = next(c for c in design["cols"] if c["kind"] == "BALANCE_CLOSING")
 
     # 复制
     r = client.post(f"/api/reports/templates/{tpl_id}/copy?book_id={book.id}",
@@ -302,7 +301,7 @@ def test_报表模板的结构改动都要留审计(client, auth, db, book):
     r = client.post(f"/api/reports/templates/{tpl_id}/cols?book_id={book.id}", headers=auth,
                     json={"col_no": last_col, "label": "覆盖清单加的列", "kind": "PERIOD_CREDIT"})
     assert r.status_code == 201, r.text
-    r = client.patch(f"/api/reports/templates/{tpl_id}/cols/{value_col['col_no']}"
+    r = client.patch(f"/api/reports/templates/{tpl_id}/cols/{last_col}"
                      f"?book_id={book.id}", headers=auth,
                      json={"kind": "BALANCE_OPENING"})
     assert r.status_code == 200, r.text
@@ -340,15 +339,15 @@ def test_报表模板的结构改动都要留审计(client, auth, db, book):
     # **改口径**这一条要能说清「从哪个口径改到了哪个口径」——
     # 只有「知道有人动过」是查不出事的。
     # （结构改动有多条，这里找**改口径**的那一条，不是最后一条。）
+    # 只找**改口径**那一条：删列审计的 before 也带着当时的 kind，但 after
+    # 记的是「删了几格公式」，不是新口径 —— 拿「最后一条」会把两者混起来。
     kind_rows = [e for e in _logs(db, book, "UPDATE_REPORT_TEMPLATE_STRUCTURE")
-                 if "BALANCE_CLOSING" in str(e.before) + str(e.after)
-                 or "BALANCE_OPENING" in str(e.before) + str(e.after)]
+                 if (e.before or {}).get("kind") and (e.after or {}).get("kind")
+                 and e.before["kind"] != e.after["kind"]]
     assert kind_rows, (
-        "改列取数口径的那条审计里没有口径值 —— "
+        "改列取数口径的那条审计里没有 before/after 口径 —— "
         "「把期末改成期初」必须能从审计里看出来")
     entry = kind_rows[-1]
-    assert entry.before.get("kind") and entry.after.get("kind"), (
-        f"改口径的审计没有 before/after 口径：{entry.before} / {entry.after}")
     assert entry.before["kind"] != entry.after["kind"], (
         f"改口径的审计里 before 与 after 一样：{entry.before} / {entry.after}")
 

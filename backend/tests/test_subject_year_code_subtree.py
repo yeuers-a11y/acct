@@ -52,11 +52,17 @@ def _current_year_period(db, book, periods):
     而不是跟着夹具里那个写死的数字走。
     """
     from app.accounting.periods import ensure_periods
+    from app.accounting.years import copy_chart
 
     year = dt.date.today().year
     rows = [p for p in periods.values() if p.year == year]
     if not rows:
         rows = ensure_periods(db, book, year)
+        # **补期间还不够**：ensure_periods 只建 book_year 与 12 个期间，
+        # 不复制科目表。夹具只装了 book.start_year 那一年，若不补目标年度的
+        # 科目，2027-01-01 起这 6 条用例会以「测试科目不存在」集体失败 ——
+        # 报错看起来像产品科目表坏了（F71）。
+        copy_chart(db, book.id, book.start_year, year)
         db.commit()
     assert rows, f"账套 {book.id} 没有 {year} 年的会计期间，造不出本年发生额"
     this_month = dt.date.today().month

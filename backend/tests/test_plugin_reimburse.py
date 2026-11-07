@@ -1,9 +1,8 @@
 """民宿报销插件：科目规则、账套级覆盖与表页映射。
 
-插件源码在 ``plugins/`` 下，而 ``plugins/`` 是 gitignore 的（见
-``docs/audit-remediation-2026-10-25.md``）：**干净 checkout 里没有这份源码**。
-所以源码缺失时整份用例跳过，而不是失败 —— 在本机全绿、在 CI 必红的用例
-等于没有用例。
+插件源码在 ``plugins/com.cwq.reimburse/`` 下，**受 git 追踪**（2026-11-07 起，
+审计 F42）。所以源码缺失不是「这台机器没装」，而是**仓库坏了** —— 这时要
+**硬失败**，不是跳过：跳过会把「仓库坏了」说成「环境差异」，那就没人会来查。
 """
 import importlib.util
 import json
@@ -19,11 +18,19 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 PLUGIN_ROOT = REPO_ROOT / "plugins/com.cwq.reimburse"
 PLUGIN_ENTRY = PLUGIN_ROOT / "backend/main.py"
 
-# 用 skipif 而不是模块级 pytest.skip：模块级跳过会让 pytest 认为「一条都没
-# 收集到」，退出码是 5；单跑这一个文件时 CI 会把它当成失败。skipif 仍然收集
-# 用例、只是逐条跳过，退出码是 0。
-pytestmark = pytest.mark.skipif(
-    not PLUGIN_ENTRY.is_file(), reason="本机没有民宿报销插件源码")
+# **源码入库了**（2026-11-07，审计 F42）。于是「源码不在」不再是「本机环境差异」，
+# 而是**仓库坏了** —— 所以这里**硬失败**，不再跳过。
+#:
+#: **为什么不再跳过**：这份源码当初不入库时，源码缺失会让整份用例**跳过** ——
+#: 干净 checkout（也就是 CI）里等于零覆盖（11 条用例全 skip，退出码还是 0）。
+#: 要是这里还留着跳过，那么**改一次 .gitignore** 就能把覆盖再悄悄清零，而 CI
+#: 依然全绿。跳过会把「仓库坏了」说成「这台机器没装」，那就没人会来查。
+if not PLUGIN_ENTRY.is_file():
+    pytest.fail(
+        "民宿报销插件源码不在仓库里：plugins/com.cwq.reimburse 受 git 追踪，"
+        "缺失说明 .gitignore 或工作区出了问题 —— 硬失败，不跳过（跳过会让 CI "
+        "悄悄少跑一整片覆盖）。",
+        pytrace=False, allow_module_level=True)
 
 
 def _load_plugin():

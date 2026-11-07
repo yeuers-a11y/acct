@@ -1038,11 +1038,15 @@ def search_vouchers(
 
 
 def _resolve_window(db, book_id, *, year, as_of, lookback_months):
-    """算出「往回看」的期间区间 → ``(from_period, to_period, 年度列表, 是否空)``。
+    """算出「往回看」的期间区间 → ``(from_period, to_period, 年度列表, 是否空, date_to)``。
 
     ``year`` 给了就整年看；没给就从 ``as_of`` 往回看 ``lookback_months`` 个
     月。区间里涉及哪几个年度，取决于它跨没跨年界 —— 而**跨年时科目表要按
     年度分别取**（同一编码在两个年度是两个 id）。
+
+    ``date_to`` 是 ``as_of`` 的**日**。期间只能圈到月，而 ``as_of`` 是
+    「不晚于这一天」——取凭证时必须再按这个日期收一道，否则截止日之后
+    同月的凭证会被当成「截至那天已经发生」报出去。
     """
     periods = all_periods(db, book_id)
     if not periods:
@@ -1054,20 +1058,20 @@ def _resolve_window(db, book_id, *, year, as_of, lookback_months):
         if not picked:
             raise McpBadRequest(f"该账套在 {year} 年没有会计期间")
         from_period, to_period = picked[0], picked[-1]
-        if as_of:
-            last = parse_date(as_of)
-            if last is not None:
-                anchor = last.year * 100 + last.month
-                bounded = [p for p in picked if p.year * 100 + p.month <= anchor]
-                if not bounded:
-                    # as_of 在这一年的第一期之前 —— 区间是空的。
-                    return from_period, from_period, [year], True
-                to_period = bounded[-1]
-        return from_period, to_period, [year], False
+        date_to = parse_date(as_of) if as_of else None
+        if date_to is not None:
+            anchor = date_to.year * 100 + date_to.month
+            bounded = [p for p in picked if p.year * 100 + p.month <= anchor]
+            if not bounded:
+                # as_of 在这一年的第一期之前 —— 区间是空的。
+                return from_period, from_period, [year], True, date_to
+            to_period = bounded[-1]
+        return from_period, to_period, [year], False, date_to
 
     lookback = max(1, int(lookback_months or 1))
-    if as_of:
-        anchor = parse_date(as_of)
+    date_to = parse_date(as_of) if as_of else None
+    if date_to is not None:
+        anchor = date_to
     else:
         current = current_period(db, book_id)
         if current is None:
@@ -1078,7 +1082,7 @@ def _resolve_window(db, book_id, *, year, as_of, lookback_months):
     bounded = [p for p in periods
                if p.year * 100 + p.month <= anchor_key]
     if not bounded:
-        return periods[0], periods[0], [periods[0].year], True
+        return periods[0], periods[0], [periods[0].year], True, None
     # ``as_of`` 是「不晚于这一天」，不是要求当月恰好有会计期间。
     # 月末之后（例如账套最后期间是 10 月，今天已是 11 月）应钳到最近一期。
     to_period = bounded[-1]
@@ -1088,7 +1092,7 @@ def _resolve_window(db, book_id, *, year, as_of, lookback_months):
         (p for p in periods if p.ord == max(target_ord, first_ord)), periods[0])
     window = [p for p in periods if from_period.ord <= p.ord <= to_period.ord]
     years = sorted({p.year for p in window})
-    return from_period, to_period, years, False
+    return from_period, to_period, years, False, date_to
 
 
 @mcp_tool(name="latest_payment", description=_DESC_LATEST_PAYMENT)
@@ -1126,8 +1130,12 @@ def latest_payment(
         "结论（已付 / 仅计提未付）只按已记账凭证算；未记账凭证仍会被检查，"
         "用来报出「有凭证但未记账」，include_unposted=true 才把它们列进候选。")
 
-    from_period, to_period, years, empty = _resolve_window(
+    from_period, to_period, years, empty, date_to = _resolve_window(
         db, book_id, year=year, as_of=as_of, lookback_months=lookback_months)
+    if date_to is not None:
+        notes.append(
+            f"as_of 截止到 {date_to.isoformat()}（含当日）；"
+            f"该日之后的凭证不计入本次查询与覆盖度统计。")
     if empty:
         return envelope(LatestPaymentResult, 
             caliber="payment", notes=notes, book_id=book_id,
@@ -1139,7 +1147,7 @@ def latest_payment(
     check_range(from_period, to_period)
     coverage = voucher_coverage(
         db, book_id, _window_periods(db, book_id, from_period, to_period),
-        include_unposted=include_unposted)
+        include_unposted=include_unposted, date_to=date_to)
     cov_note = coverage_note(coverage)
     if cov_note:
         notes.insert(0, cov_note)
@@ -1200,7 +1208,7 @@ def latest_payment(
     # ``include_unposted=true`` 时才进 alternatives。
     vouchers = _query_by_subjects(
         db, book_id, target_ids, from_period=from_period, to_period=to_period,
-        date_from=None, date_to=None, status=None, keyword=None,
+        date_from=None, date_to=date_to, status=None, keyword=None,
         min_amount=None, max_amount=None, sort="date_desc")
     periods = _period_map(db, [v.period_id for v in vouchers])
     records = _candidate_records(db, vouchers, set(target_ids), periods)
@@ -1631,6 +1639,100 @@ def ledger_balance(
         totals_scope="leaf", coverage=coverage)
 
 
+def _shared_issue_kind(issue: dict) -> str:
+    return str(issue.get("kind") or "SHARED_CARD_ISSUE").upper()
+
+
+def _shared_issue_message(issue: dict, kind: str,
+                          row: Optional[dict]) -> str:
+    """把插件的链异常拼成一句可定位的中文。
+
+    插件契约补齐 ``message``/``tx_date`` 等字段之前，至少不能把 Python
+    dict 的 repr 原样丢给 agent。所有已知定位字段都尽量带上：哪一笔、哪个月、
+    哪个账套、余额差多少。
+    """
+    message = str(issue.get("message") or "").strip()
+    if message:
+        return message
+    parts: list[str] = []
+    if row and row.get("tx_date"):
+        parts.append("交易 " + " ".join(
+            str(row.get(key) or "") for key in ("tx_date", "tx_time")).strip())
+    tx_id = issue.get("transaction")
+    if tx_id:
+        parts.append(f"交易 {tx_id}")
+    for key, label in (("transactions", "相关交易"), ("rows", "相关行"),
+                       ("month", "月份"), ("book_id", "账套"),
+                       ("previous_balance", "上笔余额"),
+                       ("next_before_balance", "本笔发生前余额"),
+                       ("difference", "差额")):
+        value = issue.get(key)
+        if value in (None, ""):
+            continue
+        if isinstance(value, (list, tuple)):
+            value = "、".join(str(item) for item in list(value)[:5])
+        parts.append(f"{label} {value}")
+    return f"共享卡资金线异常 {kind}" + ("：" + "，".join(parts) if parts else "")
+
+
+def _shared_issue_view(issue: dict, row: Optional[dict]) -> dict:
+    """共享卡异常 → 与普通账户分支**同一个** ``FundLineIssue`` 形状。"""
+    kind = _shared_issue_kind(issue)
+
+    def text(value) -> str:
+        return "" if value is None else str(value)
+
+    def opt_text(value) -> Optional[str]:
+        return None if value is None else str(value)
+
+    amount = (row or {}).get("amount")
+    if amount is None:
+        amount = issue.get("amount")
+    return {
+        "kind": kind,
+        "severity": "error" if kind in fundline._CHAIN_BREAK_KINDS else "warning",
+        "message": _shared_issue_message(issue, kind, row),
+        # 插件暂时只给 transaction id；能在本页 rows 里找到就带上日期/方向/
+        # 金额，找不到也至少把 transaction id 写进 message。
+        "tx_date": text((row or {}).get("tx_date") or issue.get("tx_date")),
+        "tx_time": text((row or {}).get("tx_time") or issue.get("tx_time")),
+        "statement_filename": text(issue.get("statement_filename")),
+        "direction": text((row or {}).get("direction") or issue.get("direction")),
+        "amount": opt_text(amount),
+        "previous_balance": opt_text(issue.get("previous_balance")),
+        "expected_balance": opt_text(issue.get("expected_balance")),
+        "actual_balance": opt_text(issue.get("actual_balance")
+                                   or issue.get("next_before_balance")),
+        "difference": opt_text(issue.get("difference")),
+    }
+
+
+def _shared_chain_issues(chain_issues, rows) -> tuple[list[dict], int, int]:
+    """→ ``(issues, broken_count, unverifiable_count)``。
+
+    ``kind`` 的判据**复用 fundline 的权威集合**（共享卡插件回传小写，
+    这里只做一次 ``upper()``），不在 MCP 里另建一份会漂移的清单。
+    """
+    rows_by_id = {str(row.get("id")): row for row in rows}
+    views: list[dict] = []
+    broken = unverifiable = 0
+    for raw in chain_issues:
+        issue = raw if isinstance(raw, dict) else {"kind": str(raw)}
+        tx_id = issue.get("transaction")
+        if tx_id is None:
+            tx_ids = issue.get("transactions") or []
+            if isinstance(tx_ids, (list, tuple)) and tx_ids:
+                tx_id = tx_ids[0]
+        row = rows_by_id.get(str(tx_id)) if tx_id is not None else None
+        view = _shared_issue_view(issue, row)
+        views.append(view)
+        if view["kind"] in fundline._CHAIN_BREAK_KINDS:
+            broken += 1
+        if view["kind"] in fundline._UNVERIFIABLE_KINDS:
+            unverifiable += 1
+    return views, broken, unverifiable
+
+
 _DESC_FUND_SOURCES = (
     "列出当前账号可查资金线的资金卡：普通账套的 1002 末级银行账户按单成员卡列出，"
     "共享卡按跨账套资金卡列出。将返回的 id 传给 get_fund_line。"
@@ -1691,19 +1793,27 @@ def get_fund_line(
         } for row in payload.get("rows") or []]
         total = int(payload.get("total") or 0)
         tc.count(total)
-        chain_issues = chain.get("issues") or []
-        broken_count = sum(
-            str(issue.get("kind") or "").lower() == "balance_gap"
-            for issue in chain_issues if isinstance(issue, dict))
+        chain_issues = list(chain.get("issues") or [])
+        issue_views, broken_count, unverifiable_count = _shared_chain_issues(
+            chain_issues, rows)
+        # 插件可能把 issues 截断成前 50 条；**完整条数**以它给的
+        # issue_count 为准，不能用截断后的长度冒充。
+        issue_total = int(chain.get("issue_count") or len(chain_issues))
         chain_status = "BROKEN" if broken_count else ("OK" if chain.get("ok") else "UNVERIFIABLE")
         members = payload.get("members") or []
+        notes = [
+            "这是跨账套共享资金卡的银行侧资金线；账面线、候选和整体汇总请使用共享卡对账工具。",
+            "余额与去重在整条资金线上计算，分页只影响 rows；共享卡按 month 过滤。",
+            "共享卡归创建者所有，插件授权和卡归属均由共享卡服务校验。",
+        ]
+        if issue_total > len(chain_issues):
+            notes.append(
+                f"插件只回传前 {len(chain_issues)} 条链异常，"
+                f"issue_count={issue_total} 是完整条数；"
+                f"broken_count / unverifiable_count 只按已回传的异常统计。")
         return envelope(
             FundLineResult, caliber="bank_statement_line",
-            notes=[
-                "这是跨账套共享资金卡的银行侧资金线；账面线、候选和整体汇总请使用共享卡对账工具。",
-                "余额与去重在整条资金线上计算，分页只影响 rows；共享卡按 month 过滤。",
-                "共享卡归创建者所有，插件授权和卡归属均由共享卡服务校验。",
-            ],
+            notes=notes,
             source_kind="SHARED_CARD", source_id=source_id,
             source_name=card.get("name") or "",
             member_book_count=len({member.get("book_id") for member in members
@@ -1725,16 +1835,10 @@ def get_fund_line(
                 "opening_balance": totals.get("opening"),
                 "closing_balance": totals.get("closing"),
                 "chain_status": chain_status,
-                "issue_count": len(chain_issues), "broken_count": broken_count,
-                "unverifiable_count": len(chain_issues) - broken_count,
+                "issue_count": issue_total, "broken_count": broken_count,
+                "unverifiable_count": unverifiable_count,
             },
-            issues=[{
-                "kind": str(issue.get("kind") or "SHARED_CARD_ISSUE").upper(),
-                "severity": "error" if str(issue.get("kind") or "").lower() == "balance_gap" else "warning",
-                "message": str(issue),
-                "tx_date": "", "tx_time": "", "statement_filename": "",
-                "direction": "", "amount": None,
-            } for issue in chain_issues],
+            issues=issue_views,
         )
     if not source_id.startswith("account:"):
         raise McpBadRequest("资金卡 id 无效；请从 list_fund_sources 获取")
@@ -1808,13 +1912,16 @@ def list_fund_sources(ctx: Context) -> FundSourceListResult:
     book_ids = [book.id for book, _role in books]
     subjects = []
     if book_ids:
+        # **按 account_subject_id 关联活科目，不拿上传时的编码快照 join。**
+        # bank_statement.account_subject_code 是上传那一刻的副本，科目编码
+        # 改了它不会跟着变 —— 用快照 join 会让这个银行账户从资金卡清单里
+        # 整个消失（页面与 REST 仍能看到它）。和 fundline 自己的取数口径
+        # 一致：对账单认的是它绑定的科目行，编码从活科目读。
         subjects = list(tc.db.scalars(
             select(Subject)
-            .join(BankStatement, and_(
-                BankStatement.book_id == Subject.book_id,
-                BankStatement.account_subject_code == Subject.code,
-            ))
+            .join(BankStatement, BankStatement.account_subject_id == Subject.id)
             .where(
+                BankStatement.book_id.in_(book_ids),
                 Subject.book_id.in_(book_ids),
                 Subject.is_leaf.is_(True),
                 or_(*[Subject.code.startswith(prefix) for prefix in CASH_SUBJECT_PREFIXES]),

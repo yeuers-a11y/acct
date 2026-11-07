@@ -89,8 +89,8 @@ PRIMARY_WINDOW_DAYS = 7
 #: **「待复核」的窗口**（天）—— 超过这个天数就当**不是同一笔**。
 #:
 #: 与「改科目」那条路上的跨期窗口（``matching.EXTENDED_WINDOW_DAYS``）
-#: 与存疑凭证那条路上的窗口（``suspicious.MATCH_WINDOW_DAYS``）**同一个值**：
-#: 这一条线上只有一把尺子，三处各用各的数正是「两页都不报」的成因。
+#: **同一个值**，而且现在只有这一处定义（``matching`` 直接引用本常量）：
+#: 这一条线上只有一把尺子，几处各写各的数正是「两页都不报」的成因。
 #:
 #: 为什么是 30 天：跨月（28 天左右）是最常见的那种差，再往上就明显不是
 #: 同一笔了 —— 生产实测：同额同向的候选在 ±7 天 0 条、±30 天 3 条、
@@ -312,16 +312,27 @@ def allocate(rows: Iterable[RowSide],
             return 10 ** 6
         return _gap(entry.voucher_date, row.tx_date)
 
-    def _best_entry(row: RowSide, voucher_id: int) -> Optional[tuple[int, EntrySide]]:
+    def _best_entry(row: RowSide, voucher_id: int, *,
+                    allow_amount_mismatch: bool = False
+                    ) -> Optional[tuple[int, EntrySide]]:
         """这一行与那张凭证上的分录，**哪一条对得上**。
 
         **必须是这一行对得上的那一条分录**：科目对（同一个账户）、
         方向对、金额对 —— 只是日期可能差得很远。
+
+        ``allow_amount_mismatch`` 只给**用户已确认过的关联**用：凭证先被改过
+        金额时，金额这一项就对不上了，但那张凭证仍然是这一行的账 —— 这时
+        收回标记会让同一笔钱再生成一张凭证。方向仍然必须一致（用户确认的
+        是「这一笔」的收支方向，不是任意一条分录）。
         """
         best: Optional[tuple[int, EntrySide]] = None
+        expected_direction = cash_direction(row.direction) or ""
         for entry in by_voucher.get(voucher_id, []):
             if entry.key != row.key:
-                continue
+                if not (allow_amount_mismatch
+                        and row.amount is not None and row.amount > 0
+                        and entry.direction == expected_direction):
+                    continue
             if entry.id in taken_entries:
                 continue
             gap = _claim_gap(row, entry)
@@ -341,7 +352,9 @@ def allocate(rows: Iterable[RowSide],
         ordered.sort(key=lambda row: (
             min((_claim_gap(row, entry)
                  for entry in by_voucher.get(mapping[row.id], [])
-                 if entry.key == row.key),
+                 if entry.key == row.key
+                 or (row.amount is not None and row.amount > 0
+                     and entry.direction == (cash_direction(row.direction) or ""))),
                 default=10 ** 6),
             row.tx_date or date.min,
             row.id,
@@ -350,7 +363,7 @@ def allocate(rows: Iterable[RowSide],
 
     claimed_rows = _claim_order(row_list, claims)
     for row in claimed_rows:
-        best = _best_entry(row, claims[row.id])
+        best = _best_entry(row, claims[row.id], allow_amount_mismatch=True)
         if best is not None:
             _take(best[0], row, best[1], claimed=True)
 

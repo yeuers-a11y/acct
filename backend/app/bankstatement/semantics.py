@@ -17,8 +17,10 @@ import itertools
 import re
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from typing import Any
+
+from app.accounting.util import money as _money
 
 from app.bankstatement.aliases import (DIRECTION_HINTS, direction_from_word,
                                        match_field)
@@ -153,8 +155,11 @@ def parse_amount(value: Any) -> Decimal | None:
         return None
     if isinstance(value, (int, float, Decimal)):
         try:
-            return Decimal(str(value)).quantize(Decimal("0.01"))
-        except InvalidOperation:
+            # **与凭证入库同一口径**（``accounting.util.money``，HALF_UP）：
+            # 这里用 Decimal 默认上下文（HALF_EVEN）的话，1.005 在流水侧
+            # 落成 1.00、在凭证侧落成 1.01，两侧从一开始就不是同一个数（F68）。
+            return _money(value)
+        except ValueError:
             return None
     text = str(value).strip().translate(_FULLWIDTH)
     if not text:
@@ -170,8 +175,8 @@ def parse_amount(value: Any) -> Decimal | None:
         negative = not negative
         text = text[:-1]
     try:
-        amount = Decimal(text).quantize(Decimal("0.01"))
-    except InvalidOperation:
+        amount = _money(text)
+    except ValueError:
         return None
     return -amount if negative else amount
 

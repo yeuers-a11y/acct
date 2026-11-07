@@ -1,6 +1,7 @@
 """科目表。"""
 from __future__ import annotations
 
+import re
 from decimal import Decimal
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
@@ -29,6 +30,22 @@ _CATEGORY_LABELS = {
     "COST": "成本类",
     "PROFIT": "损益类",
 }
+
+
+def _normalize_code(code: str) -> str:
+    """科目编码归一：去掉首尾空白，**内部有空白就拒**（审查 F67）。
+
+    与科目表导入（``subject_importer``）同一口径 —— 编码里不带空白。
+    以前新建路径原样入库、修改路径 strip、导入路径直接拒，三处不一致：
+    库里于是能同时存在 "1001" 与 "1001 "，而凭证导入按 strip 后的编码建索引，
+    两行塌成一个键 —— 命中哪一行看查询顺序，界面却只显示其中一条。
+    """
+    normalized = (code or "").strip()
+    if not normalized:
+        raise HTTPException(400, "科目编码不能为空")
+    if re.search(r"\s", normalized):
+        raise HTTPException(400, "科目编码不能包含空白")
+    return normalized
 
 
 def _reject_carry_forward(code: str, name: str, category: str) -> None:
@@ -187,6 +204,31 @@ def _subject_import_state(db: Session, book_id: int, year: int) -> dict:
     return subject_import_state(db, book_id, year)
 
 
+def _import_blockers(state: dict) -> list[str]:
+    """覆盖导入被谁挡住 —— **点名到表**（审查 F17）。
+
+    只说「已有业务数据」时，用户看到的是删科目撞 23503 之后那句
+    「引用了不存在的关联数据」，既不知道是发票配置还是资金线对账单挡着。
+    """
+    reasons = []
+    if state.get("voucher_count"):
+        reasons.append(f"凭证 {state['voucher_count']} 张")
+    if state.get("entry_count"):
+        reasons.append(f"分录 {state['entry_count']} 条")
+    if state.get("invoice_config_count"):
+        reasons.append(f"发票配置 {state['invoice_config_count']} 份引用了这些科目")
+    if state.get("invoice_rule_count"):
+        reasons.append(f"发票科目规则 {state['invoice_rule_count']} 条引用了这些科目")
+    if state.get("bank_statement_count"):
+        reasons.append(f"资金线对账单 {state['bank_statement_count']} 份引用了这些科目")
+    if state.get("bank_statement_rule_count"):
+        reasons.append(f"流水科目规则 {state['bank_statement_rule_count']} 条引用了这些科目")
+    if state.get("bank_statement_row_subject_count"):
+        reasons.append(
+            f"流水对方科目 {state['bank_statement_row_subject_count']} 条引用了这些科目")
+    return reasons
+
+
 def _parse_subject_upload(file: UploadFile, data: bytes | None = None) -> tuple[dict, str]:
     filename = file.filename or "未命名科目表"
     suffix = filename.lower()
@@ -230,11 +272,13 @@ def preview_subject_import(
     resolved = resolve_year(db, book, year)
     state = _subject_import_state(db, book.id, resolved)
     # 期初不算「挡路」：它们会按**编码**搬到新科目表上（见 import_subjects）。
-    # 凭证与分录才是硬挡 —— 它们按科目 id 指着具体的行，换表就指空了。
+    # 凭证、分录与发票/资金线配置才是硬挡 —— 它们按科目 id 指着具体的行，
+    # 换表就指空了（配置引用还会撞 RESTRICT 外键）。
+    blocked = _import_blockers(state)
     blocked_reason = (
-        f"{resolved} 年已有凭证或分录，不能覆盖该年度的科目表；"
-        f"请先处理完这一年的业务数据，或换一个还没有数据的年度"
-        if not state["can_overwrite"] else ""
+        f"{resolved} 年不能覆盖该年度的科目表：{'、'.join(blocked)}。"
+        f"请先处理完这些数据，或换一个还没有数据的年度"
+        if blocked else ""
     )
     remap_hint = (
         f"新科目表导入后，{resolved} 年的 {state['opening_count']} 条期初余额"
@@ -291,9 +335,8 @@ def import_subjects(
     if not state["can_overwrite"]:
         raise HTTPException(
             409,
-            f"{resolved} 年已有业务数据，不能覆盖该年度的科目表"
-            f"（凭证 {state['voucher_count']} 张、分录 {state['entry_count']} 条）。"
-            f"请先处理完 {resolved} 年的业务数据，或换一个还没有数据的年度",
+            f"{resolved} 年不能覆盖该年度的科目表：{'、'.join(_import_blockers(state))}。"
+            f"请先处理完这些数据，或换一个还没有数据的年度",
         )
 
     old_count = state["subject_count"]
@@ -465,25 +508,26 @@ def create_subject(payload: SubjectIn, book: Book = Depends(get_my_book),
     from app.accounting.years import resolve_year
 
     resolved = resolve_year(db, book, year if year is not None else payload.year)
+    code = _normalize_code(payload.code)
     exists = db.scalar(select(Subject).where(
-        Subject.book_id == book.id, Subject.year == resolved, Subject.code == payload.code))
+        Subject.book_id == book.id, Subject.year == resolved, Subject.code == code))
     if exists:
-        raise HTTPException(400, f"科目编码已存在: {payload.code}")
+        raise HTTPException(400, f"科目编码已存在: {code}")
 
     parent = _check_parent(db, book, payload.parent_id, self_id=None, year=resolved)
     # P1-1：父科目一旦有了下级就不再是末级，它**自己那份**余额（分录、期初）
     # 就脱离了明细口径。必须在动手之前就挡下来。
     if parent is not None:
-        _assert_no_own_balance(db, parent, action=f"在它下面新建子科目 {payload.code}")
+        _assert_no_own_balance(db, parent, action=f"在它下面新建子科目 {code}")
 
     # P1-1：只有**损益类**科目能参与月末结转。资产科目被标成结转科目，
     # 月末结转会把它的余额整体搬进「本年利润」——钱凭空消失，而借贷仍然
     # 平衡，系统自检查不出来。
     if payload.carry_forward and payload.category != "PROFIT":
-        _reject_carry_forward(payload.code, payload.name, payload.category)
+        _reject_carry_forward(code, payload.name, payload.category)
 
     s = Subject(
-        book_id=book.id, year=resolved, code=payload.code, name=payload.name,
+        book_id=book.id, year=resolved, code=code, name=payload.name,
         category=payload.category,
         direction=payload.direction, parent_id=payload.parent_id,
         level=(parent.level + 1) if parent else 1,
@@ -820,9 +864,8 @@ def update_subject(subject_id: int, payload: SubjectEditIn, book: Book = Depends
         if value is not None or field == "parent_id"
     }
     if "code" in changes:
-        changes["code"] = changes["code"].strip()
-        if not changes["code"]:
-            raise HTTPException(400, "科目编码不能为空")
+        # 与新建路径同一口径（审查 F67）：去首尾空白、内部带空白就拒。
+        changes["code"] = _normalize_code(changes["code"])
     if "name" in changes:
         changes["name"] = changes["name"].strip()
         if not changes["name"]:

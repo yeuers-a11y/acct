@@ -11,8 +11,7 @@
  *   - `_require_global_template_write` / `_fork_private`：谁能改哪一层
  */
 
-/** 能写的角色。与后端 WRITABLE_ROLES 同源（stores/session.js 也是这一份口径）。 */
-const WRITABLE_ROLES = ['OWNER', 'ACCOUNTANT']
+import { isWritableRole, normalizeRole } from './roles.js'
 
 /**
  * 模板属于哪一层。后端按 (book_id, user_id) 判，列表接口也把判据原样带回来了
@@ -91,11 +90,11 @@ export function templateTags(t, defId) {
  */
 export function canEditTemplate(t, ctx = {}) {
   if (!t) return false
-  if (!WRITABLE_ROLES.includes(ctx.role)) return false
+  if (!isWritableRole(ctx.role)) return false
   const layer = layerOf(t)
   if (layer === 'private') return true      // 列表里能看见它，就说明是主人
   if (layer === 'baseline') return true     // 写路径会先复制成私有副本
-  return !!ctx.isAdmin || ctx.role === 'OWNER'
+  return !!ctx.isAdmin || normalizeRole(ctx.role) === 'OWNER'
 }
 
 /**
@@ -115,8 +114,8 @@ export function canDeleteTemplate(t, ctx = {}) {
  * 才知道后端会拒。
  */
 export function canCreateTemplate(ctx = {}) {
-  if (!WRITABLE_ROLES.includes(ctx.role)) return false
-  return !!ctx.isAdmin || ctx.role === 'OWNER'
+  if (!isWritableRole(ctx.role)) return false
+  return !!ctx.isAdmin || normalizeRole(ctx.role) === 'OWNER'
 }
 
 /**
@@ -139,7 +138,7 @@ export function canCreateTemplate(ctx = {}) {
  * 「备用」而不是「漏接线」。
  */
 export function canCreatePrivateTemplate(ctx = {}) {
-  return WRITABLE_ROLES.includes(ctx.role)
+  return isWritableRole(ctx.role)
 }
 
 /**

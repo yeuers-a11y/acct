@@ -1094,7 +1094,10 @@ def _render_ledger_book(db: Session, book: Book, tpl: dict,
     from app.ledger.engine import LedgerEngine
     eng = LedgerEngine.for_ledger(db, book.id, include_unposted)
 
-    docs: list[str] = []
+    # **先取完所有科目的行、过行数闸，再开始渲染**（审计 F09）。
+    # 以前是边取边渲染、最后才判 total_rows —— 十几万行已经拼成几百 MB 的
+    # HTML 字符串，闸才说「超限了」，它想防的内存吃光照样发生。
+    sheets: list[tuple[Subject, list[dict]]] = []
     total_rows = 0
     for subject in subjects:
         payload = queries.general_ledger(
@@ -1103,6 +1106,15 @@ def _render_ledger_book(db: Session, book: Book, tpl: dict,
         if skip and _ledger_book_is_empty(rows):
             continue
         total_rows += len(rows)
+        sheets.append((subject, rows))
+    from app.printing import excel as xl
+    if total_rows > xl.MAX_EXPORT_ROWS:
+        raise xl.ExportTooLarge(
+            f"总账共 {total_rows:,} 行，超过单次打印上限 {xl.MAX_EXPORT_ROWS:,} 行。"
+            "请缩小查询范围（按期间分段打印）后重试。")
+
+    docs: list[str] = []
+    for subject, rows in sheets:
         chunks = [rows[i:i + rows_per_page] for i in range(0, len(rows), rows_per_page)]
         for index, chunk in enumerate(chunks, start=1):
             ctx = _ledger_book_context(db, book, to_period, subject.name,
@@ -1112,13 +1124,6 @@ def _render_ledger_book(db: Session, book: Book, tpl: dict,
             year = f"{str(chunk[0].get('period') or to_period.code)[:4]}年"
             docs.append(render_ledger_book_page(
                 tpl, ctx, chunk, page=index, pages=len(chunks), year=year))
-    # 行数闸：这一册是**全部一级科目**的行数相加，与 Excel 通道共用同一个上限
-    # （两个通道面对的是同一份账、同样的量级）。
-    from app.printing import excel as xl
-    if total_rows > xl.MAX_EXPORT_ROWS:
-        raise xl.ExportTooLarge(
-            f"总账共 {total_rows:,} 行，超过单次打印上限 {xl.MAX_EXPORT_ROWS:,} 行。"
-            "请缩小查询范围（按期间分段打印）后重试。")
     if not docs:
         return wrap_pages([render_ledger_book_page(
             tpl, _ledger_book_context(db, book, to_period, "", "",
@@ -1215,13 +1220,19 @@ def _render_detail_ledger_book(db: Session, book: Book, tpl: dict,
     books = _detail_book_payload(db, book, groups, from_period, to_period,
                                  include_unposted, eng)
 
+    # **行数闸在渲染之前**（审计 F09）：books 已经把全部行取出来了，
+    # 先只算行数，超限就 413；否则整册几百 MB 的 HTML 会在闸响之前拼进内存。
+    planned = [(item, item["rows"]) for item in books
+               if not (skip and _ledger_book_is_empty(item["rows"]))]
+    total_rows = sum(len(rows) for _item, rows in planned)
+    from app.printing import excel as xl
+    if total_rows > xl.MAX_EXPORT_ROWS:
+        raise xl.ExportTooLarge(
+            f"明细账共 {total_rows:,} 行，超过单次打印上限 {xl.MAX_EXPORT_ROWS:,} 行。"
+            "请缩小查询范围（按科目或按期间分段打印）后重试。")
+
     docs: list[str] = []
-    total_rows = 0
-    for item in books:
-        rows = item["rows"]
-        if skip and _ledger_book_is_empty(rows):
-            continue
-        total_rows += len(rows)
+    for item, rows in planned:
         starts = list(range(0, len(rows), rows_per_page))
         chunks = [rows[i:i + rows_per_page] for i in starts]
         for index, (chunk, start) in enumerate(zip(chunks, starts), start=1):
@@ -1232,11 +1243,6 @@ def _render_detail_ledger_book(db: Session, book: Book, tpl: dict,
             year = f"{str(rows[start].get('period') or to_period.code)[:4]}年"
             docs.append(render_ledger_book_page(
                 tpl, ctx, chunk, page=index, pages=len(chunks), year=year))
-    from app.printing import excel as xl
-    if total_rows > xl.MAX_EXPORT_ROWS:
-        raise xl.ExportTooLarge(
-            f"明细账共 {total_rows:,} 行，超过单次打印上限 {xl.MAX_EXPORT_ROWS:,} 行。"
-            "请缩小查询范围（按科目或按期间分段打印）后重试。")
     if not docs:
         return wrap_pages([render_ledger_book_page(
             tpl, _ledger_book_context(db, book, to_period, "", "",
@@ -1419,7 +1425,8 @@ def _render_scope(
         # 归属校验与 evaluate 之前：报表名/行标签/列标签/取数公式整份都会
         # 出现在纸上，钱虽不漏，口径会漏（理由见 _scoped_report_template）。
         rtpl = _scoped_report_template(db, book, report_template_id)
-        payload = pv.visible_report_payload(evaluate(db, report_template_id, book, period, False))
+        payload = pv.visible_report_payload(
+            evaluate(db, report_template_id, book, period, include_unposted))
 
         tpl = dict(tpl)
         tpl["title"] = {**tpl.get("title", {}), "text": rtpl.name}
@@ -1444,7 +1451,8 @@ def _render_scope(
         ctx = pv.context(db, book, period,
                          end_date=date(period.year, period.month,
                                        calendar.monthrange(period.year, period.month)[1]).isoformat())
-        doc = render_table_page(tpl, ctx, pv.report_rows(payload), 1, 1)
+        doc = render_table_page(tpl, ctx, pv.report_rows(payload), 1, 1,
+                                notices=payload.get("notices"))
         return _with_note(doc, note)
 
     raise HTTPException(400, f"未知的打印范围：{scope}")
@@ -1599,11 +1607,13 @@ def print_detail(book_id: int, subject_id: Optional[int] = None,
 def print_report(book_id: int, template_id: int, period_id: int,
                  print_template_id: Optional[int] = None,
                  orientation: Optional[str] = None,
+                 include_unposted: bool = Query(False),
                  book: Book = Depends(get_my_book), db: Session = Depends(get_db),
                   user: SysUser = Depends(get_current_user)):
     tpl = _with_orientation(_tpl_dict(_template(db, book, "REPORT", print_template_id, user.id)), orientation)
     return _html_response(_render_scope(db, book, "REPORT", tpl, period_id=period_id,
-                                        report_template_id=template_id))
+                                        report_template_id=template_id,
+                                        include_unposted=include_unposted))
 
 
 # --------------------------------------------------------------- 设计器实时预览
@@ -1825,7 +1835,9 @@ def export_general(book_id: int, period_id: Optional[int] = None,
 
 @router.get("/report.xlsx")
 @_xlsx
-def export_report(book_id: int, template_id: int, period_id: int, book: Book = Depends(get_my_book),
+def export_report(book_id: int, template_id: int, period_id: int,
+                  include_unposted: bool = Query(False),
+                  book: Book = Depends(get_my_book),
                   db: Session = Depends(get_db)):
     from app.printing import excel as xl
     from app.reports.evaluate import evaluate
@@ -1834,7 +1846,8 @@ def export_report(book_id: int, template_id: int, period_id: int, book: Book = D
     # 与打印同一道闸：导出的那份 xlsx 会带上报表名与全部取数公式，
     # 「能打出来但导不出来」不是理由，理由见 _scoped_report_template。
     tpl = _scoped_report_template(db, book, template_id)
-    payload = pv.visible_report_payload(evaluate(db, template_id, book, period, False))
+    payload = pv.visible_report_payload(
+        evaluate(db, template_id, book, period, include_unposted))
     payload["name"] = tpl.name
     data = xl.report_excel(payload, book_name=book.name)
     return Response(content=data, media_type=XLSX_MIME,

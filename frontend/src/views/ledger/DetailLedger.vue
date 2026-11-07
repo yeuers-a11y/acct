@@ -120,7 +120,7 @@ import SubjectPicker from '@/components/SubjectPicker.vue'
 import { useLatestLoad } from '@/composables/useLatestLoad'
 import { useUrlConditions } from '@/composables/useUrlConditions'
 import { useSessionStore } from '@/stores/session'
-import { fmt } from '@/utils/format'
+import { reportNumber } from '@/utils/format'
 import {
   LEDGER_PRINT_RANGES, PRINT_RANGE_CURRENT, SKIP_EMPTY_DEFAULT, ledgerPrintParams,
 } from '@/utils/ledgerPrint'
@@ -161,9 +161,9 @@ const viewRows = computed(() => {
     // 与总账同一套规则）。以前这里前端硬写「累　　计」，于是屏幕与纸上
     // 在整年那一行对不上 —— 纸上写本年累计、屏幕写累计。
     summary: row.summary || '',
-    debitText: row.debit == null ? '' : fmt(row.debit),
-    creditText: row.credit == null ? '' : fmt(row.credit),
-    balanceText: row.balance == null ? '' : fmt(row.balance),
+    debitText: row.debit == null ? '' : reportNumber(row.debit),
+    creditText: row.credit == null ? '' : reportNumber(row.credit),
+    balanceText: row.balance == null ? '' : reportNumber(row.balance),
     subjectText: `${'　'.repeat(Math.max(0, (row.subject_level || 1) - base))}${row.subject_name || ''}`,
   }))
 })

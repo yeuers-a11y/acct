@@ -35,7 +35,7 @@ from sqlalchemy.orm import Session
 from app.accounting.audit_helper import log
 from app.core.db import get_db
 from app.core.deps import get_current_user, require_admin, require_recent_admin_mfa
-from app.models import Book, McpToken, SysUser, UserBook
+from app.models import McpToken, SysUser
 
 from app.mcp import auth as mcp_auth
 
@@ -68,29 +68,6 @@ def _require_admin(user: SysUser) -> None:
         raise HTTPException(403, "只有系统管理员可以执行该操作")
 
 
-def _books_of(db: Session, user_id: int) -> list[dict]:
-    """这个用户能访问的账套 + 各自角色。
-
-    签发响应与列表都回带它 —— 令牌绑定的用户能访问什么，agent 就能访问
-    什么，签发人必须当场看见。
-    """
-    rows = db.execute(
-        select(Book, UserBook.role)
-        .join(UserBook, UserBook.book_id == Book.id)
-        .where(UserBook.user_id == user_id)
-        .order_by(UserBook.sort_order.asc().nulls_last(), Book.company_name, Book.name)
-    ).all()
-    return [
-        {
-            "id": book.id,
-            "name": book.name,
-            "company_name": book.company_name,
-            "role": role,
-        }
-        for book, role in rows
-    ]
-
-
 def _token_view(db: Session, row: McpToken, user: Optional[SysUser]) -> dict:
     """一个令牌的出参形状。**永远不含明文**（明文不落库，回不出来的）。"""
     grace_until = row.grace_until
@@ -113,7 +90,8 @@ def _token_view(db: Session, row: McpToken, user: Optional[SysUser]) -> dict:
         # 从来没用过 ⇒ None；用过但很久没用 ⇒ 一个天数。
         "unused_days": mcp_auth.unused_days(row),
         # 该用户当前可访问的账套与角色（可见性 100% 来自授权表）。
-        "books": _books_of(db, row.user_id),
+        # **与 MCP 运行时、个人资料页同一份查询** —— 这里不再各写一份。
+        "books": mcp_auth.books_of_user(db, row.user_id),
     }
 
 
@@ -238,8 +216,11 @@ def rotate_token(token_id: int, db: Session = Depends(get_db),
     if target is None or not target.active:
         raise HTTPException(400, "令牌绑定的用户不存在或已停用")
 
-    new_row, plain = mcp_auth.rotate_token(
-        db, row, created_by=user.username)
+    try:
+        new_row, plain = mcp_auth.rotate_token(
+            db, row, created_by=user.username)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
     log(db, action="mcp.token.rotate", entity="mcp_token", entity_id=row.id,
         user=user, detail=f"轮换 MCP 令牌「{row.name}」",
         after={"name": row.name, "user_id": row.user_id,

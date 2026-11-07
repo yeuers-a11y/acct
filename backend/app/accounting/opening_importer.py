@@ -373,7 +373,8 @@ def _first_period_label(rows: Sequence[Sequence[Any]], header_end: int, role: in
 
 def _summarize(entries: list[dict], errors: list[str], *,
                skipped: int, source: str, file_format: str, basis: str,
-               period_label: str, has_closing: bool, header_row: int) -> dict:
+               period_label: str, has_closing: bool, header_row: int,
+               skipped_rows: list[dict] | None = None) -> dict:
     """收尾：借贷合计、匹配统计、预览 payload。
 
     借贷合计**只累加算得出 ``signed`` 的行**：方向定不下来的行（借贷两栏同时
@@ -409,17 +410,31 @@ def _summarize(entries: list[dict], errors: list[str], *,
         "matched": matched,
         "unmatched": unmatched,
         "skipped": skipped,
+        # 被跳过的行（行号 + 编码/名称），审查 F19：只给「跳过 N 行」，
+        # 用户对不上源文件里的哪一行。
+        "skipped_rows": skipped_rows or [],
         "header_row": header_row,
     }
 
 
 def _parse_ufida_rows(rows: Sequence[Sequence[Any]], roles: dict[str, int], *,
                       subjects_by_code: dict[str, Any], subjects_by_name: dict[str, Any],
-                      header_end: int) -> tuple[list[dict], list[str], int]:
+                      header_end: int) -> tuple[list[dict], list[str], int, list[dict]]:
     """用友科目余额表：借贷分列 + 汇总行 + 全零行。"""
     entries: list[dict] = []
     errors: list[str] = []
     skipped = 0
+    #: 被跳过的行（行号 + 编码/名称）。「不平」时用户要能对上源文件里的行，
+    #: 只给一个「跳过 N 行」等于什么都没说。只收有编码/名称的行（汇总行、
+    #: 全零行）；纯空行没有可指认的东西，不入列表。最多 200 条 —— 够定位，
+    #: 也不会让预览响应随几千行空表膨胀。
+    skipped_rows: list[dict] = []
+
+    def _skip(line: int, code: str, name: str) -> None:
+        nonlocal skipped
+        skipped += 1
+        if (code or name) and len(skipped_rows) < 200:
+            skipped_rows.append({"line": line, "code": code, "name": name})
 
     def cell(row: Sequence[Any], role: str) -> Any:
         index = roles.get(role)
@@ -437,7 +452,7 @@ def _parse_ufida_rows(rows: Sequence[Sequence[Any]], roles: dict[str, int], *,
             skipped += 1
             continue
         if _is_summary_row(code, name):
-            skipped += 1
+            _skip(line, code, name)
             continue
 
         error = ""
@@ -453,8 +468,12 @@ def _parse_ufida_rows(rows: Sequence[Sequence[Any]], roles: dict[str, int], *,
             amount_text = offending
             error = f"金额无法识别：{offending!r}"
 
-        has_debit = opening_debit > 0
-        has_credit = opening_credit > 0
+        # **「有没有数」看 != 0，不是 > 0**（审查 F19）。用友表里的红字
+        # 余额是负数：借方栏 -100 表示贷方 100，反之亦然。按 > 0 判会把
+        # 整行当成空行静默跳过，随后整份表借贷不平、保存被拒，用户只看到
+        # 一句「期初试算不平」，指不出是哪一行。
+        has_debit = opening_debit != 0
+        has_credit = opening_credit != 0
         if not error:
             if has_debit and has_credit:
                 # 两栏同时有数在这套表里不可能是真实余额（贷方余额是另一行的事），
@@ -463,7 +482,7 @@ def _parse_ufida_rows(rows: Sequence[Sequence[Any]], roles: dict[str, int], *,
                 amount_text = f"{_amount_text(opening_debit)}/{_amount_text(opening_credit)}"
             elif not has_debit and not has_credit:
                 # 全零行：不是错误，也不该进预览框（见模块 docstring 的说明）。
-                skipped += 1
+                _skip(line, code, name)
                 continue
 
         subject = _lookup(code, name, subjects_by_code, subjects_by_name)
@@ -479,7 +498,10 @@ def _parse_ufida_rows(rows: Sequence[Sequence[Any]], roles: dict[str, int], *,
             "error": error,
         }
         if not amount_text and (has_debit or has_credit):
-            amount_text = _amount_text(opening_debit if has_debit else opening_credit)
+            # 预览显示**绝对值**，方向由 display_side 表达 —— 红字余额
+            # 显示成「-100 / 贷」等于把同一个方向说两遍。
+            amount_text = _amount_text(
+                abs(opening_debit if has_debit else opening_credit))
             entry["amount"] = amount_text
 
         if subject is None and not error:
@@ -489,13 +511,15 @@ def _parse_ufida_rows(rows: Sequence[Sequence[Any]], roles: dict[str, int], *,
 
         # 只有「匹配到科目 + 单边有数 + 是明细」才有资格定方向并进合计。
         if not error:
-            entry["signed"] = str(opening_debit if has_debit else -opening_credit)
-            entry["display_side"] = "借" if has_debit else "贷"
+            # 负数按符号定方向：借方栏负数 = 贷方红字，贷方栏负数 = 借方红字。
+            signed = opening_debit if has_debit else -opening_credit
+            entry["signed"] = str(signed)
+            entry["display_side"] = "借" if signed > 0 else "贷"
 
         entries.append(entry)
         if error:
             errors.append(f"第{line}行 {code or name}：{error}")
-    return entries, errors, skipped
+    return entries, errors, skipped, skipped_rows
 
 
 def _parse_export_rows(rows: Sequence[Sequence[Any]], cols: dict[str, int], *, head_idx: int,
@@ -596,7 +620,7 @@ def parse_opening_rows(
     file_format = "xls" if (filename or "").lower().endswith(".xls") else "xlsx"
     header_index, header_end, roles = _find_ufida_header(grid, basis)
     if header_index >= 0:
-        entries, errors, skipped = _parse_ufida_rows(
+        entries, errors, skipped, skipped_rows = _parse_ufida_rows(
             grid, roles,
             subjects_by_code=subjects_by_code, subjects_by_name=subjects_by_name,
             header_end=header_end,
@@ -605,7 +629,7 @@ def parse_opening_rows(
             entries, errors, skipped=skipped, source=SOURCE_UFIDA, file_format=file_format,
             basis=basis, period_label=_first_period_label(grid, header_end, roles.get("period")),
             has_closing=_has_closing_columns(_merged_header(grid[header_index], grid[header_end])),
-            header_row=header_index + 1,
+            header_row=header_index + 1, skipped_rows=skipped_rows,
         )
 
     head_idx, cols = _find_export_header(grid)

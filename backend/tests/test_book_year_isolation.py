@@ -404,7 +404,7 @@ def test_年度结转不覆盖新年度已有科目的设置(db, book, periods, 
     # 确认之后结转照做，而 2027 那张表上的名字与启停状态**仍然原样** ——
     # 这条用例本来要钉的就是「不覆盖用户自己的设置」，与确认机制无关。
     year_end_carry(db, book, admin_user, 2026, 2027,
-                   confirmed_subject_codes=["1002"])
+                   confirmed_subject_codes=["1002\t银行存款（次年自定义）"])
 
     db.expire_all()
     kept = db.scalar(select(Subject).where(

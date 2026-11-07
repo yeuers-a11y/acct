@@ -54,11 +54,14 @@ t('遇到 requires_confirmation 时弹清单，而不是直接报错', () => {
   assert.ok(/askSubjectChanges/.test(PANEL), '页面没有摆差异清单的那一步')
 })
 
-t('确认之后把清单里的编码原样带回去重提', () => {
-  assert.ok(/codes = \(data\.subject_changes \|\| \[\]\)\.map\(c => c\.code\)/.test(PANEL),
-    '确认之后没有把清单里的编码收集起来')
+t('确认之后把清单里的「编码 + 新名字」原样带回去重提', () => {
+  // 确认键是 **(编码, 新名字)**（审查 F77）：只带编码时，同一编码在两次
+  // 点击之间被再改成第三个名字，旧确认照样有效 —— 钱会搬到用户没看过的
+  // 科目上，而借贷仍然平、系统自检不报错。
+  assert.ok(PANEL.includes("codes = (data.subject_changes || []).map(c => `${c.code}\\t${c.new_name || ''}`)"),
+    '确认之后没有把清单里的「编码 + 新名字」收集起来')
   assert.ok(/api\.yearEnd\(store\.bookId, from, from \+ 1, codes\)/.test(PANEL),
-    '重提时没有把编码带回去')
+    '重提时没有把确认清单带回去')
 })
 
 t('确认可以再问一轮（清单变了就重新问，而不是拿旧确认无限重试）', () => {

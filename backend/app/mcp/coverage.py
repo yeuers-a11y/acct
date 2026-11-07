@@ -44,6 +44,7 @@
 """
 from __future__ import annotations
 
+from datetime import date
 from typing import Optional, Sequence
 
 from sqlalchemy import func, select
@@ -70,11 +71,18 @@ def voucher_coverage(db: Session, book_id: int,
                      periods: Sequence[Period], *,
                      include_unposted: bool = False,
                      include_posted: bool = True,
+                     date_from: Optional[date] = None,
+                     date_to: Optional[date] = None,
                      ) -> dict:
     """这几个期间里，本次统计实际覆盖了多少张凭证。
 
     ``periods`` 是本次查询涉及的期间（可以跨年）。空列表 ⇒ 什么都没有，
     覆盖度是 ``NONE``。
+
+    ``date_from`` / ``date_to`` 是**比期间更细的真实取数范围**
+    （``latest_payment`` 的 ``as_of`` 会切在某个月中间）。给了就按凭证
+    日期再收一道，否则覆盖度会把「没进查询的期间内后半段凭证」也算进来，
+    报出一个不真实的 ``FULL``。
 
     ``include_posted`` / ``include_unposted`` 说的是**本次取数纳入了哪一边**
     —— 与工具真正用的状态过滤保持一致（``search_vouchers`` 的
@@ -94,9 +102,14 @@ def voucher_coverage(db: Session, book_id: int,
         }
 
     period_ids = [p.id for p in periods]
+    scope = [Voucher.book_id == book_id, Voucher.period_id.in_(period_ids)]
+    if date_from is not None:
+        scope.append(Voucher.voucher_date >= date_from)
+    if date_to is not None:
+        scope.append(Voucher.voucher_date <= date_to)
     stmt = (
         select(Voucher.status, func.count(Voucher.id))
-        .where(Voucher.book_id == book_id, Voucher.period_id.in_(period_ids))
+        .where(*scope)
         .group_by(Voucher.status)
     )
     posted = unposted = 0
@@ -110,7 +123,7 @@ def voucher_coverage(db: Session, book_id: int,
     periods_with_data = (
         db.scalar(
             select(func.count(func.distinct(Voucher.period_id)))
-            .where(Voucher.book_id == book_id, Voucher.period_id.in_(period_ids))
+            .where(*scope)
         ) or 0
     )
 

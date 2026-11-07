@@ -336,6 +336,39 @@ def _user_scope_clause(table, user):
     return table.c.owner_user_id == user.id
 
 
+def _plugin_voucher(db, book, user, raw, label):
+    """插件建凭证的唯一实现（F40/F41）。
+
+    不调 API 层的 ``create()``（它要 request/response，插件没有），直接走
+    服务层；并守住 REST 与导入批次都守的那道：**宿主自动编号、不许指定插入位**。
+    插件 SDK 不能是更松的第三个入口 —— 客户端传的「银0001」进得来，该期就混用
+    了凭证字，整理就绪体检判死，这个月既不能记账也不能结账。
+
+    **日期序这条刻意不查**（与 ``plugins/imports.py`` 同一口径）：插件的日期来自
+    规则或文件，不是「界面上那张单张新建的表单」。硬查会把合法的补记挡掉 ——
+    周期记账插件给一个已有月份新增规则时，那张凭证天然早于本期已有凭证，
+    拒掉它等于这条规则永远生成不了。倒序录入本身是合法业务，本仓的既定解法是
+    月底「整理凭证」按日期重排。
+    """
+    from app.accounting import vouchers as svc
+    from app.api.schemas import VoucherIn
+
+    try:
+        data = VoucherIn.model_validate(raw)
+    except ValidationError as exc:
+        raise HTTPException(422, f"{label}输入不符合宿主校验规则：{exc.errors()[0]['msg']}") from exc
+    if data.voucher_no is not None or data.insert_after is not None:
+        raise HTTPException(400, f"{label}使用宿主自动编号，不能指定凭证号或插入位置")
+    try:
+        return svc.create_voucher(
+            db, book_id=book.id, user=user, voucher_date=data.voucher_date,
+            entries=[e.model_dump() for e in data.entries], remark=data.remark,
+            attachments=data.attachments, source=data.source,
+            voucher_no=None, insert_after_id=None, commit=False)
+    except (ValueError, ArithmeticError) as e:
+        raise HTTPException(400, f"{label}没建成：{e}") from e
+
+
 def context_for(manifest, *, plugin=False):
     """给一份 manifest 造它的能力上下文。
 
@@ -673,6 +706,41 @@ def context_for(manifest, *, plugin=False):
                 })
             return result
 
+    def statement_delete(relative_path: str, *, book_id=None):
+        """删除一份**由 ``statement.parse`` 落盘**的共享原件（F43）。
+
+        共享卡的对账单不属于任何账套，宿主只按 ``shared/<uuid>.<ext>`` 这个
+        形状认它。删除能力因此守三道门，**不允许任意路径删除**：
+
+        1. 必须声明 ``statement:delete`` 权限（暴露面按权限收）；
+        2. 路径必须严格是 ``shared/`` 下的 UUID 文件名 —— 账套目录里的宿主
+           原件（``{book_id}/...``）不归插件删；
+        3. 必须点名一本当前用户能访问的账套：插件是用户级授权，删原件这个
+           动作也要落在一次真实的账套访问上。
+
+        只删磁盘原件，不碰任何业务表；调用方（共享卡插件）负责先把引用它的
+        插件表行处理掉。
+        """
+        import re
+        from pathlib import PurePosixPath
+
+        from app.bankstatement import storage as bs_storage
+
+        if not isinstance(relative_path, str) or not relative_path or len(relative_path) > 512:
+            raise HTTPException(400, "对账单原件路径无效")
+        if type(book_id) is not int:
+            raise HTTPException(400, "删除对账单原件需要指定账套")
+        path = PurePosixPath(relative_path)
+        if len(path.parts) != 2 or path.parts[0] != "shared" \
+                or not re.fullmatch(r"[0-9a-f]{32}\.(?:xlsx|xls|html|csv|pdf|bin)",
+                                    path.parts[1]):
+            raise HTTPException(400, "只能删除插件解析时落在 shared/ 下的对账单原件")
+        with SessionLocal() as db:
+            user = principal(db)
+            get_my_book(book_id, db, user)
+        bs_storage.delete(relative_path)
+        return {"deleted": True}
+
     def subject_read(book_id: int, year: int | None = None):
         """当前账套**某个年度**的科目表。插件用它把文件里的科目**编码**
         换成凭证要的 ``subject_id``。
@@ -954,17 +1022,18 @@ def context_for(manifest, *, plugin=False):
         return {"filename": name, "content_base64": base64.b64encode(buf.getvalue()).decode("ascii")}
 
     def voucher_create(book_id: int, payload: dict):
-        from app.api.schemas import VoucherIn
-        from app.api.vouchers import create
-        with SessionLocal() as db:
+        """建一张凭证，与 REST 新增同口径：号由宿主自动生成，不采信客户端的
+        凭证号与插入位（与导入批次同一口径）。"""
+        from app.api.vouchers import _book_periods, _book_subjects, _serialize
+
+        with SessionLocal.begin() as db:
             user = principal(db)
             book = get_my_book(book_id, db, user)
-            link = require_book_write(book_id, db, user)
-            try:
-                data = VoucherIn.model_validate(payload)
-            except ValidationError as exc:
-                raise HTTPException(422, "插件凭证输入不符合宿主校验规则") from exc
-            return create(payload=data, book=book, db=db, _link=link, user=user)
+            require_book_write(book_id, db, user)
+            v = _plugin_voucher(db, book, user, payload, "凭证")
+            subs = _book_subjects(db, book.id)
+            periods = _book_periods(db, book.id, {v.period_id})
+            return _serialize(db, v, subs, periods)
 
     def voucher_batch_create(book_id: int, payloads: list[dict]):
         """一次建多张凭证，**整批同一个事务**。
@@ -976,10 +1045,9 @@ def context_for(manifest, *, plugin=False):
         逐张 ``commit=False``，退出时才统一提交，任一张抛错整个事务回滚。
 
         错误信息带上**第几张**，否则插件只能回一句「失败了」，用户面对 500 行
-        不知道该改哪一行。
+        不知道该改哪一行。每张都走 ``_plugin_voucher``：号由宿主自动生成，
+        不采信客户端的凭证号与插入位。
         """
-        from app.accounting import vouchers as svc
-        from app.api.schemas import VoucherIn
         from app.api.vouchers import _book_periods, _book_subjects, _serialize
         from app.core.config import settings
 
@@ -996,18 +1064,11 @@ def context_for(manifest, *, plugin=False):
             made = []
             for i, raw in enumerate(payloads, 1):
                 try:
-                    data = VoucherIn.model_validate(raw)
-                except ValidationError as exc:
-                    raise HTTPException(422, f"第 {i} 张凭证输入不符合宿主校验规则：{exc.errors()[0]['msg']}") from exc
-                try:
-                    made.append(svc.create_voucher(
-                        db, book_id=book.id, user=user, voucher_date=data.voucher_date,
-                        entries=[e.model_dump() for e in data.entries], remark=data.remark,
-                        attachments=data.attachments, source=data.source,
-                        voucher_no=data.voucher_no, insert_after_id=data.insert_after,
-                        commit=False))
-                except (ValueError, ArithmeticError) as e:
-                    raise HTTPException(400, f"第 {i} 张凭证没建成，整批已回滚：{e}") from e
+                    made.append(_plugin_voucher(db, book, user, raw, f"第 {i} 张凭证"))
+                except HTTPException as exc:
+                    if exc.status_code == 400 and isinstance(exc.detail, str):
+                        raise HTTPException(400, f"{exc.detail}，整批已回滚") from exc
+                    raise
             # 科目一次取回给所有凭证复用（见 _book_subjects 的 docstring）。
             subs = _book_subjects(db, book.id)
             # 期间同样一次取回（一条查询）：年度随凭证一起出去，形状与 REST 那边一致 ——
@@ -1263,13 +1324,18 @@ def context_for(manifest, *, plugin=False):
     # 批量与单张同权限：批量只是把同一套校验放进一个事务，不额外给权。
     if "voucher:write" in permissions:
         exposed["voucher_batch_create"] = voucher_batch_create
-    # 对账单两项能力都**只读宿主**：解析不落宿主业务表，清单不含流水行内容。
-    if "statement:parse" in permissions or "statement:read" in permissions:
+    # 对账单能力都**只读宿主业务表**：解析不落宿主业务表，清单不含流水行内容。
+    # ``statement.delete`` 删的是解析时落在 ``shared/`` 的原件（F43），
+    # 路径形状与账套归属都在能力内部校验。
+    if "statement:parse" in permissions or "statement:read" in permissions \
+            or "statement:delete" in permissions:
         statement_ns = SimpleNamespace()
         if "statement:parse" in permissions:
             statement_ns.parse = statement_parse
         if "statement:read" in permissions:
             statement_ns.read = statement_read
+        if "statement:delete" in permissions:
+            statement_ns.delete = statement_delete
         exposed["statement"] = statement_ns
     if "plugin_data:rw" in permissions:
         from app.plugins.configuration import service as configuration_service

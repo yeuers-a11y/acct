@@ -34,7 +34,10 @@ DIGEST_RE = re.compile(r"[a-f0-9]{64}\Z")
 #   * ``statement:parse`` —— 把文件解析成结构化流水行，**不写宿主业务表**；
 #   * ``statement:read``  —— 读该账套在宿主已绑的对账单**清单**（不含行内容），
 #     用途是**发现重复绑定**：同一张卡若已在宿主里绑过，插件再制一遍就是双重记账。
-# 两项都不写宿主数据，授权边界与 ``subject:read`` 同级。
+#   * ``statement:delete`` —— 删掉 ``statement:parse`` 落盘的 ``shared/`` 原件
+#     （重新解析/删除对账单时回收，F43）。只认 ``shared/<uuid>.<ext>`` 这个
+#     形状，并校验调用者对点名账套的访问权 —— 不是任意路径删除。
+# 三项都不写宿主业务表，授权边界与 ``subject:read`` 同级。
 #
 # ``entry:read`` 与 ``export:write`` 是为「**一张卡被多个账套共用**」的
 # **归属初筛**补的。那件事要回答的是「这一行流水记在哪本账上」，而唯一能
@@ -44,7 +47,7 @@ DIGEST_RE = re.compile(r"[a-f0-9]{64}\Z")
 # **那把尺子**接到插件面上（插件给出行，宿主配好对回来），避免第二套口径。
 # ``export:write`` 是把一张表导成 Excel —— ``.xlsx`` 要 openpyxl 的写侧，
 # 而插件沙箱只放行读侧，所以由宿主生成。
-PERMISSIONS = frozenset({"ledger:read", "book:read", "book:write", "subject:read", "voucher:write", "plugin_data:rw", "audit:write", "settings:rw", "upload:read", "import:rw", "statement:read", "statement:parse", "entry:read", "export:write", "user:read"})
+PERMISSIONS = frozenset({"ledger:read", "book:read", "book:write", "subject:read", "voucher:write", "plugin_data:rw", "audit:write", "settings:rw", "upload:read", "import:rw", "statement:read", "statement:parse", "statement:delete", "entry:read", "export:write", "user:read"})
 HOOKS = frozenset({"on_period_close"})
 ICONS = frozenset({"Calendar", "Grid", "Document", "DataAnalysis", "Tools", "Coin", "Folder"})
 

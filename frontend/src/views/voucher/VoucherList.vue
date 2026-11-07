@@ -141,10 +141,10 @@
           <template #default="{ row }">{{ firstSummary(row) }}</template>
         </el-table-column>
         <el-table-column label="借方合计" width="130" align="right">
-          <template #default="{ row }"><span class="money">{{ fmt(row.total_debit) }}</span></template>
+          <template #default="{ row }"><span class="money">{{ reportNumber(row.total_debit) }}</span></template>
         </el-table-column>
         <el-table-column label="贷方合计" width="130" align="right">
-          <template #default="{ row }"><span class="money">{{ fmt(row.total_credit) }}</span></template>
+          <template #default="{ row }"><span class="money">{{ reportNumber(row.total_credit) }}</span></template>
         </el-table-column>
         <el-table-column label="状态" width="90" align="center">
           <template #default="{ row }">
@@ -212,7 +212,7 @@ import { useUrlConditions } from '@/composables/useUrlConditions'
 import { useLatestLoad } from '@/composables/useLatestLoad'
 import { useSessionStore } from '@/stores/session'
 import { conditionsBelongTo } from '@/utils/filterScope'
-import { fmt } from '@/utils/format'
+import { reportNumber } from '@/utils/format'
 
 const store = useSessionStore()
 const router = useRouter()
@@ -227,9 +227,18 @@ const { loading, error: loadError, run, isStale } = useLatestLoad('voucher/list'
 const selection = ref([])
 /** 顶栏那个期间的「整理就绪」体检结果。干净就是 null，不占地方。 */
 const check = ref(null)
-/** 这张凭证能不能改/删：期间已结账、或本身已记账，都锁死。 */
+/** 这张凭证能不能改/删：**它自己所属的期间**已结账、或本身已记账，都锁死。
+ *
+ *  不能拿顶栏的期间判：填了任一筛选条件时列表跨期间（见 queryParams），
+ *  顶栏停在 12 月并不代表 11 月那行也结账了 —— 反过来更糟：顶栏停在
+ *  未结账月时，已结账月的行按钮是亮的，点下去才被后端拒绝。
+ *  行的 period_id 与本账套全部期间都在手上，判得出来；认不出这一行
+ *  （期间还没加载完）时才退回顶栏那个期间。
+ */
 function isLocked(row) {
-  return row.status === 'POSTED' || !!store.currentPeriod?.locked
+  if (row.status === 'POSTED') return true
+  const period = store.periods.find((p) => p.id === row.period_id)
+  return period ? !!period.locked : !!store.currentPeriod?.locked
 }
 
 const query = reactive({

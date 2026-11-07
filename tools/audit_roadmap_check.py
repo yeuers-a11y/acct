@@ -17,9 +17,12 @@
 this_ip、OSS 加密、vhost 探测…）命中的是**注释里提到的那句话**，
 源码其实没改 —— 现在每条判据都指向闸门代码本身。
 """
+import ast
+import io
 import os
 import re
 import sys
+import tokenize
 
 # 仓库根 = 本文件所在目录的上一级（output/ 的上一级）
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -27,6 +30,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # ---------------------------------------------------------------- 检索工具
 
 _cache = {}
+#: 每个文件里注释 / docstring / import 的行号（见 ``_非代码行``）。
+_非代码缓存 = {}
 
 
 def read(path):
@@ -77,41 +82,156 @@ def check(num, desc, evidence, note=None):
         print(f"        {path}:{lineno}  {snip[:110]}")
 
 
-def _是不是注释或导入(snippet):
-    """这一行是不是注释 / import / docstring 开头 —— 也就是**不该当证据**的那类行。"""
-    t = snippet.strip()
-    if t.startswith("#"):
-        return True
-    if t.startswith("import ") or t.startswith("from "):
-        return True
-    if t[:1] in (chr(34), chr(39)):
-        return True
-    return False
+def _python_非代码行(txt):
+    """Python 里**不能当证据**的行号：``(注释行, docstring 行)``。
 
-
-def ev(path, pattern, flags=0, limit=1):
-    """取证据。**优先报代码行**，注释/import 排在后面。
-
-    **为什么。** 判据的证据如果落在注释上，那行注释说「这里应该有个
-    XX」就足以让该项 PASS —— 而那正是审计 §3 那一版判据的老毛病
-    （命中的是**注释里提到的那句话**，源码其实没改）。
-
-    实测：63 条规格里有 17 条的**首条**命中是注释或 import
-    （``period_prefix`` 命中的是一句注释、``mktemp`` 命中的是
-    「必须用 mktemp」那句注释、``TimeoutStartSec`` 命中的也是注释）。
-
-    判据本身**仍然有牙**（那个字符串必须在文件里），但报出来的证据行
-    指向注释，会让验收记录读起来像「这只是一句说明」—— 复核方据此
-    质疑「实现是真的吗」，是合理的质疑。
-
-    所以这里把**代码行**排到前面。**全路径只有注释命中时仍然算证据**
-    （那说明判据写歪了，不是代码没写），只是会排在后面。
+    用 tokenize / ast，而不是「这一行以 # 或引号开头」：
+    · docstring 的**后续行**不以引号开头，按行首判会漏；
+    · 字符串里的 ``#``（如 ``x = "# 不是注释"``）不以 # 开头，
+      按行首判不会误伤 —— 但按「行内出现 # 就剥掉」会误伤，所以不用那种写法。
+    · import 行**算代码**：它本身就是「这里引用了那份实现」的证据
+      （第 11 项就靠迁移文件里的 import 证明用的是同一份判据）。
     """
-    hits = find(path, pattern, flags)
-    代码 = [h for h in hits if not _是不是注释或导入(h[1])]
-    注释 = [h for h in hits if _是不是注释或导入(h[1])]
-    排序 = 代码 + 注释
-    return [(path, h[0], h[1]) for h in 排序[:limit]]
+    comments: set[int] = set()
+    docstrings: set[int] = set()
+    tree = None
+    try:
+        tree = ast.parse(txt)
+    except SyntaxError:
+        pass
+    # 注释：tokenize 能分清「整行只有注释」与「代码后面跟注释」。
+    try:
+        lines = txt.splitlines()
+        for tok in tokenize.generate_tokens(io.StringIO(txt).readline):
+            if tok.type == tokenize.COMMENT:
+                # 注释前的同一行如果还有代码，这一行仍是代码（命中在代码段）。
+                before = lines[tok.start[0] - 1][:tok.start[1]]
+                if not before.strip():
+                    comments.add(tok.start[0])
+    except (tokenize.TokenError, IndentationError):
+        pass
+    if tree is not None:
+        # docstring：模块 / 函数 / 类体的第一条字符串表达式，含它的全部行。
+        for node in ast.walk(tree):
+            body = getattr(node, "body", None)
+            if not isinstance(node, (ast.Module, ast.FunctionDef,
+                                     ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            if not body:
+                continue
+            first = body[0]
+            if (isinstance(first, ast.Expr)
+                    and isinstance(first.value, ast.Constant)
+                    and isinstance(first.value.value, str)):
+                docstrings.update(range(first.lineno,
+                                        getattr(first, "end_lineno", first.lineno) + 1))
+    return comments, docstrings
+
+
+def _剥掉注释(txt, line_markers, block_pairs):
+    """把注释替换成空白（保留换行），字符串里的 ``#`` / ``//`` 原样保留。"""
+    out = []
+    i, n = 0, len(txt)
+    quote = None
+    while i < n:
+        c = txt[i]
+        if quote:
+            out.append(c)
+            if c == "\\" and i + 1 < n:
+                out.append(txt[i + 1])
+                i += 2
+                continue
+            if c == quote:
+                quote = None
+            i += 1
+            continue
+        matched = False
+        for start, end in block_pairs:
+            if txt.startswith(start, i):
+                j = txt.find(end, i + len(start))
+                j = n if j == -1 else j + len(end)
+                out.append("\n" * txt.count("\n", i, j))
+                i = j
+                matched = True
+                break
+        if matched:
+            continue
+        for marker in line_markers:
+            if txt.startswith(marker, i):
+                j = txt.find("\n", i)
+                i = n if j == -1 else j
+                matched = True
+                break
+        if matched:
+            continue
+        if c in ("'", '"', "`"):
+            quote = c
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
+def _其他语言非代码行(path, txt):
+    """非 Python 文件：注释行（含块注释的后续行）。字符串里的 # 不算注释。
+
+    这些语言没有 docstring 这个概念，返回的第二个集合永远为空。
+    """
+    suffix = os.path.splitext(path)[1].lower()
+    if suffix in (".js", ".mjs", ".vue", ".html", ".htm", ".css", ".scss"):
+        stripped = _剥掉注释(txt, ("//",), (("/*", "*/"), ("<!--", "-->")))
+    elif suffix in (".sh", ".bash", ".yml", ".yaml", ".service", ".conf",
+                    ".ini", ".toml", ".env", ".cfg"):
+        stripped = _剥掉注释(txt, ("#",), ())
+    else:
+        return set(), set()
+    return ({i for i, line in enumerate(stripped.splitlines(), 1)
+             if not line.strip()}, set())
+
+
+def _非代码行(path):
+    """这个文件里不能拿来当证据的行号：``(注释行, docstring 行)``。"""
+    if path not in _非代码缓存:
+        txt = read(path)
+        if txt is None:
+            _非代码缓存[path] = (set(), set())
+        elif path.endswith(".py"):
+            _非代码缓存[path] = _python_非代码行(txt)
+        else:
+            _非代码缓存[path] = _其他语言非代码行(path, txt)
+    return _非代码缓存[path]
+
+
+def _是不是注释(path, lineno, docstring=False):
+    """这一行是不是注释 / docstring —— 也就是**不该当证据**的那类行。
+
+    ``docstring=True`` 只给「判据本身就在检查模块说明」的那一项用
+    （见第 50 项）：那种事项的交付物就是那段说明文字，把它排除掉会让
+    判据永远 FAIL。其余判据一律只认可执行代码。
+    """
+    comments, docstrings = _非代码行(path)
+    if lineno in docstrings:
+        return not docstring
+    return lineno in comments
+
+
+def ev(path, pattern, flags=0, limit=1, docstring=False):
+    """取证据：**只认不在注释 / docstring 里的命中**。
+
+    这条闸门存在的理由就是「修复被删掉了，流水线照样绿」。以前 ``ev()``
+    把注释排在后面但**仍然算证据**：只要 docstring 里还留着一句
+    ``server_side_encryption``，把实现删掉第 37 项照样 PASS（审查 F70）。
+    同一份 ``ev()`` 服务其余 50 项，凡正则能命中 docstring 的判据都有
+    同样的假阳性。
+
+    所以现在**全注释时返回空**（= FAIL，判据写歪了就该红，不能拿一句
+    「这里应该有个 XX」当实现）。判据是「代码行命中」，不是「文件里出现过
+    这个字符串」。
+
+    ``docstring=True`` 仅用于判据本身就在检查模块说明的那一项（第 50 项）。
+    """
+    hits = [(path, h[0], h[1]) for h in find(path, pattern, flags)
+            if not _是不是注释(path, h[0], docstring)]
+    return hits[:limit]
 
 
 def ev_any(paths, pattern, flags=0, limit=1):
@@ -504,7 +624,9 @@ check(49, "（次选）裁剪过的 __builtins__ + 禁止包内非 .py 文件参
              (f"{BP}/sandbox.py", r'module\.__dict__\["__builtins__"\]')))
 
 check(50, "scan_policy.py 的模块说明不再声称已闭环那起事故",
-      ev(f"{BP}/scan_policy.py", r"不要再|不再声称|事故"))
+      # 这一项的交付物**就是模块说明本身**（「不再声称闭环」），所以它是
+      # 唯一允许把 docstring 当证据的判据；别的项一律只认可执行代码。
+      ev(f"{BP}/scan_policy.py", r"不要再|不再声称|事故", docstring=True))
 
 # ============================================================ 第 7 步
 print("\n--- 第 7 步：把「同一个量只允许有一个权威实现」变成 CI 规则 ---")

@@ -749,7 +749,10 @@ def commit_import(batch_id: int, book: Book = Depends(get_my_book), db: Session 
     batch.message = result["message"]
     db.commit()
     if not result["ok"]:
-        raise HTTPException(400, result["message"])
+        # F14：失败明细别整包丢掉 —— 用户要看到「第几行、凭证号 X：因为 Y 失败」，
+        # 而不是一句「N 张凭证导入失败」。明细同时写进了 batch.message。
+        raise HTTPException(400, {"message": result["message"],
+                                  "failed": result.get("failed") or []})
     return result
 
 

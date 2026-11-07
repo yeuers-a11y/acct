@@ -71,6 +71,19 @@ def _fake_repo(tmp_path: Path, auth_src: str, deps_src: str) -> Path:
     return root
 
 
+def _fake_audit_repo(tmp_path: Path, files: dict[str, str]) -> Path:
+    """只放指定文件的假仓库；其余项因缺文件而 FAIL，不影响要断言的那一项。"""
+    root = tmp_path / "audit-repo"
+    (root / "tools").mkdir(parents=True)
+    shutil.copy(SCRIPT, root / "tools" / "audit_roadmap_check.py")
+    (root / "backend" / "app" / "models").mkdir(parents=True)
+    for rel, content in files.items():
+        dst = root / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_text(content, encoding="utf-8")
+    return root
+
+
 def _run(root: Path) -> tuple[int, str]:
     proc = subprocess.run(
         [sys.executable, str(root / "tools" / "audit_roadmap_check.py")],
@@ -79,10 +92,10 @@ def _run(root: Path) -> tuple[int, str]:
     return proc.returncode, proc.stdout + proc.stderr
 
 
-def _item_line(output: str) -> str:
-    """取出第 24 项的判定行；没有就是空串。"""
+def _item_line(output: str, item: str = ITEM) -> str:
+    """取出指定项的判定行；没有就是空串。"""
     for line in output.splitlines():
-        if line.startswith(f"[PASS] {ITEM}.") or line.startswith(f"[FAIL] {ITEM}."):
+        if line.startswith(f"[PASS] {item}.") or line.startswith(f"[FAIL] {item}."):
             return line
     return ""
 
@@ -173,3 +186,81 @@ def test_改回去之后必须重新变绿(tmp_path):
     assert line.startswith("[PASS] "), \
         f"原样的源码第 {ITEM} 项没有通过：{line!r}\n{out[-1500:]}"
     # 别的项在沙箱里该红（文件没拷全），所以**不看退出码**，只看这一行。
+
+
+# --------------------------------------------------------------------- F70：注释 / docstring 不能当证据
+
+#: 第 37 项的判据：客户端加密那层不在，且桶的 SSE 状态看得见。
+#: present_specs 里的第二处就是审查 F70 实测的那个假阳性 —— 只要
+#: service.py 的 docstring 里还留着这个名字，实现删光了也 PASS。
+ITEM_OSS = "37"
+
+
+def test_第37项_docstring里提到名字不算实现(tmp_path):
+    """把 ``_report_server_side_encryption`` 的实现删到只剩一句 docstring ⇒ FAIL。
+
+    这是 F70 在假仓库里实测过的路径；修复前这里会 PASS（证据行就是那段说明）。
+    """
+    root = _fake_audit_repo(tmp_path, {
+        "backend/app/backup/oss_client.py":
+            "def server_side_encryption(bucket):\n"
+            "    return None\n",
+        "backend/app/backup/service.py":
+            '"""备份服务。\n'
+            "\n"
+            "桶的状态通过 app/backup/oss_client.py::server_side_encryption 看。\n"
+            '"""\n',
+    })
+    code, out = _run(root)
+    line = _item_line(out, ITEM_OSS)
+    assert line.startswith("[FAIL] "), \
+        f"实现只剩 docstring，第 {ITEM_OSS} 项居然还 PASS：{line!r}"
+    assert code != 0, "退出码还是 0 —— 闸门对外的结论没跟着变"
+
+
+def test_第37项_代码里有调用才算实现(tmp_path):
+    """同一判据的另一半：代码行真的在 ⇒ PASS（防止把判据改成永远红）。"""
+    root = _fake_audit_repo(tmp_path, {
+        "backend/app/backup/oss_client.py":
+            "def server_side_encryption(bucket):\n"
+            "    return None\n",
+        "backend/app/backup/service.py":
+            "def report(bucket):\n"
+            "    return _report_server_side_encryption(bucket)\n"
+            "def _report_server_side_encryption(bucket):\n"
+            "    return bucket\n",
+    })
+    code, out = _run(root)
+    line = _item_line(out, ITEM_OSS)
+    assert line.startswith("[PASS] "), \
+        f"代码里有实现，第 {ITEM_OSS} 项却没有通过：{line!r}\n{out[-1200:]}"
+
+
+def test_字符串里的井号不算注释(tmp_path):
+    """``NOTE = "# 不要再把它当闭环"`` 是代码，不是注释。
+
+    按「行内出现 # 就剥掉」的写法会把它误判成注释，第 50 项（唯一
+    允许 docstring 作证据的项）就会平白变红。
+    """
+    root = _fake_audit_repo(tmp_path, {
+        "backend/app/plugins/scan_policy.py":
+            'NOTE = "# 不要再把它当闭环"\n',
+    })
+    code, out = _run(root)
+    line = _item_line(out, "50")
+    assert line.startswith("[PASS] "), \
+        f"字符串里的 # 被误判成注释：{line!r}"
+    assert code != 0, "假仓库别的项应当红，退出码不该是 0"
+
+
+def test_纯注释仍然不算证据(tmp_path):
+    """给第 50 项开了 docstring 口子，但**注释**依旧不算证据 —— 全注释 ⇒ FAIL。"""
+    root = _fake_audit_repo(tmp_path, {
+        "backend/app/plugins/scan_policy.py":
+            "# 不要再把它当闭环（这句只是注释，不是交付物）\n",
+    })
+    code, out = _run(root)
+    line = _item_line(out, "50")
+    assert line.startswith("[FAIL] "), \
+        f"只有注释，第 50 项居然 PASS：{line!r}"
+    assert code != 0, "退出码还是 0"

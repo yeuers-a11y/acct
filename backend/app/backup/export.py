@@ -602,6 +602,21 @@ def export_scope(db: Session, *, scope: str, book_id: Optional[int],
             except PluginError as exc:
                 raise ExportRefused(f"插件 metadata 核验失败：{exc.code}") from exc
             plugin_scopes = {t["name"]: t["scope"] for p in plugin_metadata for t in p["tables"]}
+            # **账套归档排除 user 作用域的插件表，保留 book 与 global。**
+            #
+            # ``user`` 作用域是「某个用户跨账套的私有数据」（例如共享卡）：
+            # 它不属于任何一本账，整表塞进账套归档就是把这个用户以及其他
+            # 用户、其他账套的数据越界带进每一份账套备份（审计 F58）。
+            # 恢复侧对此也会拒绝 —— 导出侧先不写，恢复侧再兜底。
+            #
+            # ``global`` 是系统级参考配置（manifest 只允许 configuration /
+            # reference 用途），**必须留在账套归档里**：账套表的插件外键可能
+            # 指向它，拿掉会让单账套归档恢复时 FK 闭包不完整，恢复侧也会
+            # 因为 metadata 里登记了 global 表、归档里却没有而拒绝
+            # （tests/test_plugin_backup.py::test_global_reference_...）。
+            if scope == SCOPE_BOOK:
+                plugin_tables = [t for t in plugin_tables
+                                 if plugin_scopes[t.name] != "user"]
             tables = list(tables) + [TableScope(t, "direct" if plugin_scopes[t.name] == "book" else "global")
                 for t in plugin_tables]
             with open(out_path, "wb") as raw_fh:
@@ -793,6 +808,89 @@ def _force_password_reset(payloads: list[dict]) -> int:
     return count
 
 
+#: 恢复时要临时让路的**具名护栏触发器**。
+#:
+#: ``restore`` 是把灾难前的存量数据灌回空库，而这两条触发器判的是**在线写入**：
+#:
+#:   * ``trg_voucher_guard`` —— 会计期间已结账时禁止新增凭证；
+#:   * ``trg_entry_lock_guard`` —— 已记账凭证的分录禁止增删改。
+#:
+#: 真实账套必然有已记账凭证，做过一次月结就必然有已结账期间，所以逐行
+#: INSERT 归档数据时**必然**撞上它们 —— 异地归档的恢复路径会整体回滚。
+#:
+#: **只在恢复事务里** DISABLE，提交前 ENABLE，绝不用
+#: ``session_replication_role`` 一关了之：那会连外键、余额校验与其余护栏
+#: 一起关掉，恢复出来的库可能违反会计不变量。PostgreSQL 的 DDL 是事务性的，
+#: 异常回滚会把 DISABLE 一并撤销，护栏不会留在关闭状态。
+_RESTORE_GUARD_TRIGGERS = (
+    ("voucher", "trg_voucher_guard"),
+    ("entry", "trg_entry_lock_guard"),
+)
+
+
+def _pg_trigger_exists(db: Session, table: str, trigger: str) -> bool:
+    """这条普通触发器在**当前 search_path 解析到的那张表**上存在吗？
+
+    与迁移 0032 的 ``_set_trigger_enabled`` 同一个判据：``ALTER TABLE ...
+    DISABLE TRIGGER`` 没有 ``IF EXISTS``，而恢复要能在「护栏还没装上」的库上
+    照常工作（例如只跑过更早 revision 的存量库）。
+    """
+    return bool(db.scalar(
+        text("SELECT 1 FROM pg_trigger WHERE tgrelid = to_regclass(:t) "
+             "AND tgname = :n AND NOT tgisinternal"),
+        {"t": table, "n": trigger}))
+
+
+@contextlib.contextmanager
+def _guard_triggers_suspended(db: Session):
+    """恢复期间临时关掉具名护栏触发器，退出时重新启用。
+
+    事务已被数据库中止时 ENABLE 本身也会失败 —— 那正是回滚要来的时候：
+    恢复主体已经抛异常时吞掉 ENABLE 的错误，让原始异常（真正的原因）继续
+    往上抛；回滚会把 DISABLE 一起撤销，触发器仍然是启用的。没有原始异常时
+    不吞：ENABLE 失败必须当场暴露，不能把「护栏没装回去」报成恢复成功。
+    """
+    suspended: list[tuple[str, str]] = []
+    body_failed = False
+    try:
+        for table, trigger in _RESTORE_GUARD_TRIGGERS:
+            if not _pg_trigger_exists(db, table, trigger):
+                continue
+            db.execute(text(f'ALTER TABLE "{table}" DISABLE TRIGGER "{trigger}"'))
+            suspended.append((table, trigger))
+        yield
+    except BaseException:
+        body_failed = True
+        raise
+    finally:
+        # **先把挂起的延迟约束事件结算掉，再 ALTER TABLE。**
+        #
+        # ``voucher`` / ``entry`` 上的余额护栏是
+        # ``CREATE CONSTRAINT TRIGGER ... DEFERRABLE INITIALLY DEFERRED``：
+        # 恢复时插进去的行会留下挂起的触发器事件，而 PostgreSQL 拒绝在
+        # 「有未决事件」的表上执行 ALTER TABLE（ENABLE TRIGGER）——
+        # 报 ``cannot ALTER TABLE "voucher" because it has pending trigger
+        # events``，整次恢复回滚（审查 F52 收口核验）。迁移 0032 搬分录前
+        # 也先做这一步，是仓库内既有先例。
+        #
+        # ``body_failed`` 时不结算：事务已被中止，执行任何语句都会盖掉
+        # 真正的原因；回滚会把 DISABLE 与挂起事件一起撤销。
+        if not body_failed:
+            db.execute(text("SET CONSTRAINTS ALL IMMEDIATE"))
+        for table, trigger in suspended:
+            try:
+                db.execute(text(f'ALTER TABLE "{table}" ENABLE TRIGGER "{trigger}"'))
+            except Exception:                        # noqa: BLE001 - 见 docstring
+                if not body_failed:
+                    # 没有原始异常时不能假装成功：ENABLE 失败说明事务已中止，
+                    # 调用方的 commit 也必然失败，让它现在就把原因说出来。
+                    raise
+                logging.getLogger("cwq.backup.export").warning(
+                    "恢复失败后未能显式重启用触发器 %s.%s；事务回滚会把 DISABLE "
+                    "一并撤销，护栏仍保持启用。", table, trigger)
+                break
+
+
 def restore(db: Session, path: Path, *, dry_run: bool = False,
             _retained_backup_validation: bool = False) -> dict[str, int]:
     """把一份快照灌回数据库。**全有或全无**。
@@ -844,32 +942,33 @@ def restore(db: Session, path: Path, *, dry_run: bool = False,
             counts[name] = len(payload.get("rows", []))
         return counts
 
-    for table in list(Base.metadata.sorted_tables) + plugin_tables:
-        payload = tables.get(table.name)
-        if payload is None:
-            continue
-        rows = payload.get("rows", [])
-        if not rows:
-            counts[table.name] = 0
-            continue
-        cols = [c.name for c in table.c]
-        payloads = []
-        for record in rows:
-            values = {k: _coerce(_decode(v), table.c[k].type)
-                      for k, v in record.items() if k in table.c}
-            # 归档里有、当前库里也有的列才插；缺的那些列留给默认值。
-            payloads.append({c: values[c] for c in cols if c in values})
-        if table.name == "sys_user":
-            # 恢复出来的账号一律重置口令 —— 见 _force_password_reset 的说明。
-            reset = _force_password_reset(payloads)
-            if reset:
-                logging.getLogger("cwq.backup.export").warning(
-                    "恢复的 %d 个账号已置为「无密码 + 停用」：备份制品不带密码散列，"
-                    "恢复后必须逐个重置密码并启用（先给一个管理员重置密码，"
-                    "否则没有人能登录）。", reset)
-        db.execute(table.insert(), _ordered_rows(table, payloads))
-        counts[table.name] = len(payloads)
-        _reset_sequence(db, table)
+    with _guard_triggers_suspended(db):
+        for table in list(Base.metadata.sorted_tables) + plugin_tables:
+            payload = tables.get(table.name)
+            if payload is None:
+                continue
+            rows = payload.get("rows", [])
+            if not rows:
+                counts[table.name] = 0
+                continue
+            cols = [c.name for c in table.c]
+            payloads = []
+            for record in rows:
+                values = {k: _coerce(_decode(v), table.c[k].type)
+                          for k, v in record.items() if k in table.c}
+                # 归档里有、当前库里也有的列才插；缺的那些列留给默认值。
+                payloads.append({c: values[c] for c in cols if c in values})
+            if table.name == "sys_user":
+                # 恢复出来的账号一律重置口令 —— 见 _force_password_reset 的说明。
+                reset = _force_password_reset(payloads)
+                if reset:
+                    logging.getLogger("cwq.backup.export").warning(
+                        "恢复的 %d 个账号已置为「无密码 + 停用」：备份制品不带密码散列，"
+                        "恢复后必须逐个重置密码并启用（先给一个管理员重置密码，"
+                        "否则没有人能登录）。", reset)
+            db.execute(table.insert(), _ordered_rows(table, payloads))
+            counts[table.name] = len(payloads)
+            _reset_sequence(db, table)
 
     return counts
 

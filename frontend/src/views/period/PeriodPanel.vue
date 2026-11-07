@@ -26,7 +26,11 @@
           </template>
           <template v-else-if="carryInfo.has">
             <el-icon><CircleCheck /></el-icon>
-            <span>已结转 · {{ carryInfo.vouchers.join('、') }}</span>
+            <span>已结转 · {{ carryInfo.vouchers.join('、') || '—' }}</span>
+            <!-- 导入的结转凭证不算「系统生成」：重新结转不会动它们，
+                 得让人一眼看见它们的存在（审查 F05）。 -->
+            <span v-if="(carryInfo.imported_vouchers || []).length"
+                  class="plain">另有导入的 {{ carryInfo.imported_vouchers.join('、') }}，需手工处理</span>
           </template>
           <template v-else>
             <span class="plain">本期尚未结转</span>
@@ -201,7 +205,8 @@ import { Calendar, CircleCheck, Lock, Switch, Unlock, Warning } from '@element-p
  * 读接口不标 silent：那一路的失败由拦截器报，页面不再重复（见 previewUnclose）。
  */
 const store = useSessionStore()
-const carryInfo = ref({ has: false, vouchers: [], posted: false })
+const carryInfo = ref({ has: false, vouchers: [], posted: false,
+  system_vouchers: [], imported_vouchers: [] })
 const carrying = ref(false)
 const yearEnding = ref(false)
 
@@ -569,7 +574,8 @@ async function doCarry() {
 }
 
 /** 本期已有哪些结转凭证 —— 决定按钮是「执行」还是「重新结转」。 */
-const EMPTY_CARRY = { has: false, vouchers: [], posted: false }
+const EMPTY_CARRY = { has: false, vouchers: [], posted: false,
+  system_vouchers: [], imported_vouchers: [] }
 async function loadCarryInfo() {
   const p = store.currentPeriod
   if (!p) return (carryInfo.value = { ...EMPTY_CARRY })
@@ -737,8 +743,9 @@ function askSubjectChanges(data) {
 /**
  * 提一次结转；遇到「要确认」就摆出差异清单，人点了确认再带着清单提一次。
  *
- * **允许再问一轮**：确认是**按编码精确到条**的 —— 后端拿当前这份清单逐条比对，
- * 两次点击之间清单若变了（另一个标签页改了科目表），它会再要一次确认。
+ * **允许再问一轮**：确认是**按 (编码, 新名字) 精确到条**的 —— 后端拿当前这份
+ * 清单逐条比对，两次点击之间清单若变了（另一个标签页改了科目表，或同一个编码
+ * 又被改成第三个名字），它会再要一次确认。
  * 所以这里循环（上限 3 轮），而不是拿旧的确认无限重试、或者把新差异悄悄放过去。
  *
  * 返回 ``null`` = 用户在差异确认框里点了取消 —— 那不是错误，外层别弹红字。
@@ -752,7 +759,7 @@ async function submitYearEnd(from) {
       const data = e?.response?.data
       if (!data?.requires_confirmation) throw e
       if (!await askSubjectChanges(data)) return null
-      codes = (data.subject_changes || []).map(c => c.code)
+      codes = (data.subject_changes || []).map(c => `${c.code}\t${c.new_name || ''}`)
     }
   }
   throw new Error('年度结转需要的确认没有拿到')

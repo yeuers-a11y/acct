@@ -353,6 +353,15 @@ test('两页都不摆说明条', () => {
     '个人资料又摆了一条常驻说明')
   assert.doesNotMatch(VIEW, /class="muted form-hint"/,
     '个人资料又出现了常驻的字段提示条')
-  assert.doesNotMatch(EXT_VIEW, /<el-alert/,
-    '外部拓展又摆了一条常驻说明')
+  // 外部拓展这一条从「一个 el-alert 都不许有」收窄成「不许有常驻的说明条」：
+  // 读密钥失败时必须有一条**失败时才有**的提示（审查 F64）—— 失败被渲染成
+  // 「还没有 MCP 密钥」，管理员会以为密钥丢了而再生成一把，旧的那把仍在生效。
+  // 判据仍是原意：说明条不许常驻，只许挂在失败态上。
+  const alerts = EXT_VIEW.match(/<el-alert[^>]*>/g) || []
+  for (const alert of alerts) {
+    assert.match(alert, /v-if="loadError"/,
+      `外部拓展又摆了一条常驻说明：${alert}`)
+  }
+  assert.match(EXT_VIEW, /v-else-if="!loadError"/,
+    '外部拓展没有把「失败」与「空列表」分开 —— 失败时不该渲染空态')
 })

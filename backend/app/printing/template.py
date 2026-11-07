@@ -958,6 +958,9 @@ table.grid tfoot td {{ font-weight:700; }}
 .doc-form-head .fh-right {{ text-align:right; }}
 .doc-footer {{ margin-top:8px; font-size:9pt; color:#333;
   display:flex; justify-content:space-between; }}
+/* 报表口径说明（结转口径 / 缺科目）。放在表尾、页脚之前，跟着纸一起出去。 */
+.doc-notices {{ margin-top:8px; font-size:9pt; color:#333; }}
+.doc-notices .doc-notice {{ margin:2px 0; }}
 /* 凭证按「槽位」铺在纸上。
    槽位是元素的定位参照（.voucher-element 的百分比坐标都相对它）。
    **网格轨道恒按「一页两张」排，不管这一页实际放几张。**
@@ -1144,8 +1147,32 @@ def report_column_sides(cols: list[dict]) -> dict[int, int]:
     return sides
 
 
-def render_table_page(tpl: dict, ctx: dict, rows: list[dict], page: int, total: int) -> str:
-    """通用表格页：总账 / 明细账 / 余额表 / 报表共用。"""
+def _notices_html(notices: list[dict] | None) -> str:
+    """报表口径说明（结转口径 / 缺科目提示）。
+
+    审计 F08：这些话以前只出现在网页上，打印件与 Excel 导出件一个字都没有 ——
+    纸上那张利润表与总账差一笔结转凭证、缺科目的格子印成 0.00，却没有
+    任何解释。文本全部过 ``_esc``：notice 里可能带用户填的科目编码/名称。
+    """
+    items = []
+    for notice in notices or []:
+        if not isinstance(notice, dict):
+            continue
+        text = str(notice.get("text") or "")
+        if text:
+            items.append(f'<p class="doc-notice">{_esc(text)}</p>')
+    if not items:
+        return ""
+    return f'<div class="doc-notices">{"".join(items)}</div>'
+
+
+def render_table_page(tpl: dict, ctx: dict, rows: list[dict], page: int, total: int,
+                      *, notices: list[dict] | None = None) -> str:
+    """通用表格页：总账 / 明细账 / 余额表 / 报表共用。
+
+    ``notices`` 只有报表通道传（evaluate 的口径说明）；其余范围不传，
+    页面与从前逐字节一致。
+    """
     cols = tpl["columns"]
     colgroup = "".join(f'<col style="width:{c["width"]}%" />' for c in cols)
     head = "".join(
@@ -1233,6 +1260,7 @@ def render_table_page(tpl: dict, ctx: dict, rows: list[dict], page: int, total: 
     <thead><tr>{head}</tr></thead>
     <tbody>{''.join(body_rows)}</tbody>
   </table>
+  {_notices_html(notices)}
   {_footer_html(tpl, page, total)}
 </div></body></html>"""
 

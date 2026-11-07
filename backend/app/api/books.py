@@ -984,7 +984,11 @@ def set_openings(book_id: int, payload: OpeningListIn, year: int | None = None,
             # （Overflow / DivisionByZero）。money() 自己也会把它们翻译成
             # ValueError，这里是第二道。
             raise HTTPException(400, f"科目 {subject.code} 金额非法：{item.amount!r}")
-        if amount != 0 and not subject.is_leaf:
+        # 「只对末级科目写期初快照」是引擎侧的不变量（ledger/engine.py）。
+        # **金额是不是 0 都要拒**（审查 F18）：一条 0 余额的父级快照会被
+        # 上卷当成「自身是基准」，把父级期初压成 0，而下级明细有真实余额 ——
+        # 上下级对不上，试算平衡却仍然过。
+        if not subject.is_leaf:
             raise HTTPException(400, f"{subject.code} {subject.name} 不是明细科目，期初应录在明细级")
 
         planned.append((subject.id, amount))

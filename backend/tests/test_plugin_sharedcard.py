@@ -373,7 +373,7 @@ def test_插件不再声明凭证权限(shared, client, auth, db):
     # 权限（显示卡的主人），多了三条只读路由（银行资金线 / 账面资金线 / 候选
     # 匹配）供宿主的 MCP 工具调用。
     # 版本号跟着走，别让它停在老版本上假装还是老插件。
-    assert registry.version == "2.4.0", registry.version
+    assert registry.version == "2.4.1", registry.version
 
 
 def test_卡可以删(shared, client, auth, loaded, cash_subjects):
@@ -972,19 +972,22 @@ def test_宿主的对账单台账一行不多(shared, client, auth, db, loaded):
     assert rows == 0
 
 
-def test_账套级备份覆盖插件的六张表(shared, client, auth, db, loaded, cash_subjects, tmp_path):
-    """**备份覆盖**：账套级归档里，这张卡与本账套的那几张表都必须在。
+def test_账套级备份排除用户卡并按账套过滤(shared, client, auth, db, loaded, cash_subjects, tmp_path):
+    """**备份范围**（F58）：账套归档与系统归档的插件表待遇不同。
 
-    两种 scope 的待遇**不一样**，这里逐条钉住：
-
-    * ``card`` 是 **global**（卡是跨账套的配置）→ **整表**进归档。漏了它，
-      恢复出来的是一张有成员、有流水、却**没有卡**的半截数据。
+    * ``card`` 是 **user** 作用域（卡归创建它的账号、跨账套）→
+      **不进账套归档**（那是把用户私有数据越界塞进每一本账的备份），
+      只在**系统归档**里整表出现。漏了它，恢复出来的是一张有成员、
+      有流水、却没有卡的半截数据 —— 所以系统归档必须覆盖它。
     * 其余五张是 **book** → 只带**本账套**的行。别的账套的数据不该被塞进
       这一份归档（那等于把账套 A 的备份塞进账套 B 的恢复里）。
 
     这条用例是「机器证明」—— 读代码猜不出来，得看归档里到底有什么。
+    旧版把 card 当 global，断言它必须出现在账套归档里；F58 把 card 改成
+    user 作用域后，这条断言必须同步改成新的产品口径。
     """
-    from app.backup.export import export_scope, read_snapshot, SCOPE_BOOK
+    from app.backup.export import (export_scope, export_system, read_snapshot,
+                                   SCOPE_BOOK)
 
     card_id = loaded["card_id"]
     # **备份「对账单实际落在的那本账」** —— 存储账套是后端挑的（1.2.0 起优先
@@ -1000,14 +1003,11 @@ def test_账套级备份覆盖插件的六张表(shared, client, auth, db, loade
     data = read_snapshot(path)
 
     prefix = "plugin_275b391c351a_"
-    for suffix in ("card", "member", "rule", "stmt", "row", "alloc", "recon"):
+    assert prefix + "card" not in data["tables"], \
+        "用户作用域的卡被带进了账套归档（F58）"
+    for suffix in ("member", "rule", "stmt", "row", "alloc", "recon"):
         assert prefix + suffix in data["tables"], \
             "账套级备份漏了 %s 表" % suffix
-
-    # global 的卡：整表进去。
-    cards = data["tables"][prefix + "card"]["rows"]
-    assert len(cards) == 1
-    assert cards[0]["id"] == card_id
 
     # book 级的五张：只有本账套的行（库里另有另外两本账的行）。
     for suffix in ("member", "stmt", "row", "alloc"):
@@ -1018,6 +1018,15 @@ def test_账套级备份覆盖插件的六张表(shared, client, auth, db, loade
     # 规则表**还在归档里**（迁移链不改，表还在），但它已经是空表 ——
     # 1.2.0 起规则整块下线，建不出规则来了。
     assert data["tables"][prefix + "rule"]["rows"] == []
+
+    # 系统级归档才带用户作用域的行（卡是跨账套的，不属于某一本账）。
+    system_path = tmp_path / "system.json.gz"
+    with SessionLocal() as session:
+        export_system(session, out_path=system_path)
+    system = read_snapshot(system_path)
+    cards = system["tables"][prefix + "card"]["rows"]
+    assert any(row["id"] == card_id for row in cards), \
+        "系统级归档没有覆盖这张卡（F58 只允许它在这里）"
 
     # 库里明明有另外两本账的行 —— 证明上面的「只有本账套」是**过滤**出来的，
     # 不是因为库里本来就只有一本账。

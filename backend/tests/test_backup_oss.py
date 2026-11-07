@@ -24,7 +24,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy import event, func, select, text
+from sqlalchemy import event, func, select, text, update
 
 from app.backup import export as export_mod
 from app.backup import oss_client as oss_mod
@@ -415,6 +415,11 @@ def test_round_trip_restores_everything(db, book, make_voucher, tmp_path):
     # （凭证号可回收，日志是事后唯一的追溯手段）。恢复现场把它们一并清掉，
     # 对应的正是「这台机器整个没了，重装之后从归档灌回来」。
     db.execute(text("DELETE FROM audit_log WHERE book_id = :i"), {"i": book_id})
+    # 和 book_deletion.delete_book 同一顺序：先解结账锁、把已记账退回未记账，
+    # 否则 trg_voucher_guard 会拦住 DELETE book 的级联删除。
+    db.execute(update(Period).where(Period.book_id == book_id).values(locked=False))
+    db.execute(update(Voucher).where(Voucher.book_id == book_id,
+                                     Voucher.status == "POSTED").values(status="UNPOSTED"))
     db.execute(text("DELETE FROM book WHERE id = :i"), {"i": book_id})
     db.commit()
     assert db.scalar(select(func.count()).select_from(Voucher)
@@ -438,6 +443,91 @@ def test_round_trip_restores_everything(db, book, make_voucher, tmp_path):
     assert amounts == [Decimal("8888.88"), Decimal("8888.88")]
     assert db.scalar(select(func.count()).select_from(ReportTemplate)
                      .where(ReportTemplate.book_id == book_id)) == 1
+
+
+def _guard_trigger_states(db) -> dict[str, str]:
+    """两条会计护栏触发器在库里的启用状态（'O' = enabled，'D' = disabled）。"""
+    return dict(db.execute(text(
+        "SELECT tgname, tgenabled FROM pg_trigger "
+        "WHERE tgname IN ('trg_voucher_guard', 'trg_entry_lock_guard')")).all())
+
+
+def _posted_voucher_in_a_locked_period(db, book, make_voucher):
+    """造出两条恢复护栏都会触发的真实状态：已记账凭证 + 已结账期间。
+
+    真实账套必然有这种数据；旧版 restore 的裸 INSERT 就是在这里撞墙。
+    """
+    voucher = make_voucher("2026-03-10", dr=[("1002", "6666.66", "款")],
+                           cr=[("5001", "6666.66", "收入")], posted=True)
+    db.execute(update(Period).where(Period.id == voucher.period_id)
+               .values(locked=True))
+    db.commit()
+    return voucher
+
+
+def test_round_trip_restores_posted_voucher_in_a_locked_period(db, book, make_voucher, tmp_path):
+    """F52：已记账 + 已结账的账套必须能整份恢复，且恢复后护栏仍然启用。
+
+    旧实现逐表裸 INSERT，第一张凭证就被 ``trg_voucher_guard``（期间已结账）
+    或 ``trg_entry_lock_guard``（凭证已记账）挡下，整份归档回滚 —— 而 OSS
+    上的归档是整盘故障后唯一的副本。这里走一遍真实往返，并在事务提交后
+    确认两条触发器都还是启用的。
+    """
+    voucher = _posted_voucher_in_a_locked_period(db, book, make_voucher)
+    book_id, period_id = book.id, voucher.period_id
+
+    out = tmp_path / "b.json.gz"
+    export_mod.export_book(db, book, out)
+
+    db.execute(text("DELETE FROM audit_log WHERE book_id = :i"), {"i": book_id})
+    # 和 book_deletion.delete_book 同一顺序：先解结账锁、把已记账退回未记账，
+    # 否则 trg_voucher_guard 会拦住 DELETE book 的级联删除。
+    db.execute(update(Period).where(Period.book_id == book_id).values(locked=False))
+    db.execute(update(Voucher).where(Voucher.book_id == book_id,
+                                     Voucher.status == "POSTED").values(status="UNPOSTED"))
+    db.execute(text("DELETE FROM book WHERE id = :i"), {"i": book_id})
+    db.commit()
+    assert db.scalar(select(func.count()).select_from(Voucher)
+                     .where(Voucher.book_id == book_id)) == 0
+
+    counts = export_mod.restore(db, out)
+    db.commit()
+    # 清理阶段用 UPDATE 把 POSTED 退回 UNPOSTED，会话里那张 voucher 还带着
+    # 旧状态；不 expire 就会把「内存里的旧值」当成恢复结果。
+    db.expire_all()
+
+    assert counts["voucher"] == 1
+    restored = db.get(Voucher, voucher.id)
+    assert restored is not None and restored.status == "POSTED"
+    assert db.get(Period, period_id).locked is True
+    amounts = sorted(db.scalars(
+        select(Entry.amount).join(Voucher, Voucher.id == Entry.voucher_id)
+        .where(Voucher.book_id == book_id)).all())
+    assert amounts == [Decimal("6666.66"), Decimal("6666.66")]
+
+    # 成功恢复**不能**把护栏留在关闭状态。
+    assert _guard_trigger_states(db) == {
+        "trg_voucher_guard": "O", "trg_entry_lock_guard": "O"}
+
+
+def test_failed_restore_rolls_back_and_keeps_guard_triggers_enabled(db, book, make_voucher, tmp_path):
+    """F52 的另一半：恢复失败回滚后，两条护栏必须仍然是启用的。
+
+    对着已有数据的库恢复会在 book 的主键上失败。DISABLE 是事务性 DDL，
+    回滚会把它一并撤销 —— 这里在回滚之后直接查 ``pg_trigger.tgenabled``，
+    确认没有留下「恢复过一次，护栏就永久关了」的状态。
+    """
+    _posted_voucher_in_a_locked_period(db, book, make_voucher)
+    out = tmp_path / "b.json.gz"
+    export_mod.export_book(db, book, out)
+
+    with pytest.raises(Exception):
+        export_mod.restore(db, out)          # 不删原账套 → 主键冲突
+    db.rollback()
+
+    assert db.get(Book, book.id) is not None
+    assert _guard_trigger_states(db) == {
+        "trg_voucher_guard": "O", "trg_entry_lock_guard": "O"}
 
 
 def test_restore_resets_sequence(db, book, tmp_path):
@@ -556,6 +646,61 @@ def test_clear_access_key_is_explicit(db, admin_user, client, auth):
     r = client.put("/api/system/backup", json={"clear_access_key": True}, headers=auth)
     assert r.status_code == 200
     assert r.json()["access_key_secret_set"] is False
+
+
+def test_clear_access_key_sentinel_does_not_fall_back_to_env(monkeypatch):
+    """F55 的纯函数面：哨兵值让生效配置为空，而不是退回 env。
+
+    不需要数据库：只替换 ``system_settings.get_value`` 依赖的 ``db.get``。
+    """
+    from app.backup import config as backup_cfg
+    from app.core.config import settings
+
+    class _Row:
+        def __init__(self, value):
+            self.value = value
+
+    class _FakeDB:
+        def __init__(self, rows):
+            self.rows = rows
+
+        def get(self, _model, key):
+            value = self.rows.get(key)
+            return _Row(value) if value is not None else None
+
+    monkeypatch.setattr(settings, "oss_access_key_id", "ENV-AK")
+    monkeypatch.setattr(settings, "oss_access_key_secret", "ENV-SK")
+    cfg = backup_cfg.oss_config(_FakeDB({
+        "oss_access_key_id": backup_cfg.CLEARED_ACCESS_KEY,
+        "oss_access_key_secret": backup_cfg.CLEARED_ACCESS_KEY,
+    }))
+    assert cfg["access_key_id"] == ""
+    assert cfg["access_key_secret"] == ""
+
+
+def test_clear_access_key_does_not_fall_back_to_env(db, admin_user, client, auth, monkeypatch):
+    """F55：.env 里也有同一项时，清空 AccessKey 必须**真的**清空。
+
+    空串会被 ``system_settings.get_value`` 当成「没配」而退回 env，
+    于是界面报「已清空」、备份却继续用旧 AK 往桶里写。现在写一个非空
+    哨兵压住 env 兜底，生效配置里必须是空（= require_ready 会明确报缺项）。
+    """
+    from app.backup import config as backup_cfg
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "oss_access_key_id", "ENV-AK")
+    monkeypatch.setattr(settings, "oss_access_key_secret", "ENV-SK")
+
+    client.put("/api/system/backup",
+               json={"access_key_id": "DB-AK", "access_key_secret": "DB-SK"}, headers=auth)
+    r = client.put("/api/system/backup", json={"clear_access_key": True}, headers=auth)
+    assert r.status_code == 200
+    assert r.json()["access_key_id_set"] is False
+    assert r.json()["access_key_secret_set"] is False
+
+    effective = backup_cfg.oss_config(db)
+    assert effective["access_key_id"] == ""
+    assert effective["access_key_secret"] == ""
 
 
 def test_backup_config_is_admin_only(db, client, plain_auth):
@@ -1230,7 +1375,7 @@ def test_不要回到版本必须相等的写法():
 def _archive_bytes(*, version, tables=None, fmt=export_mod.FORMAT):
     """造一份最小可读归档的字节（给版本相关的用例用）。"""
     body = {
-        "header": {"format": fmt, "version": version, "scope": "book",
+        "header": {"format": fmt, "version": version, "scope": "BOOK",
                    "book_id": 1, "book_label": "x",
                    "exported_at": "2026-10-17T00:00:00"},
         "tables": tables if tables is not None else {

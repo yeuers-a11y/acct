@@ -274,14 +274,17 @@ def build_model(snapshot, card_id=None):
 
     transactions, issues = order_transactions(transactions)
     if collision_groups:
-        issues.extend({"kind": "identity_conflict", "rows": group} for group in collision_groups)
+        # kind 用宿主权威词表（ACCOUNT_CONFLICT）：共享卡分支与普通账户分支
+        # 必须同一异常口径（F47 / 收口核验 D1）。
+        issues.extend({"kind": "account_conflict", "rows": group} for group in collision_groups)
     previous = transactions[0]["before_cents"]
     opening = previous
     for tx in transactions:
         if identity({"tx_date": tx["tx_date"], "tx_time": tx["tx_time"],
                      "direction": tx["direction"], "amount": tx["amount"], "balance": tx["balance"]},
                     card_id, card.get("currency", "CNY")) is None:
-            issues.append({"kind": "incomplete_bank_fields", "transaction": tx["id"]})
+            # 同上：宿主普通账户分支叫 INCOMPLETE_ROW。
+            issues.append({"kind": "incomplete_row", "transaction": tx["id"]})
         if previous is not None and tx["before_cents"] is not None and previous != tx["before_cents"]:
             issues.append({"kind": "balance_gap", "transaction": tx["id"],
                            "previous_balance": money(previous), "next_before_balance": money(tx["before_cents"]),

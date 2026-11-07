@@ -882,7 +882,10 @@ def test_年度结转不接受跨过一年的目标(db, book, periods, admin_use
 def test_状态接口在未结转时返回空(client, auth, book, periods):
     r = client.get(f"/api/books/{book.id}/periods/{periods[1].id}/carry-forward", headers=auth)
     assert r.status_code == 200
-    assert r.json() == {"period": "2026-01", "has": False, "vouchers": [], "posted": False}
+    # F05 起状态接口把「系统生成 / 导入」的结转凭证分开列出；未结转时两者都是空。
+    assert r.json() == {"period": "2026-01", "has": False, "vouchers": [],
+                        "posted": False, "system_vouchers": [],
+                        "imported_vouchers": []}
 
 
 def test_重新结转走HTTP接口(client, auth, book, periods, make_voucher):

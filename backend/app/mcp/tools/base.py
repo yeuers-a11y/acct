@@ -210,7 +210,9 @@ def tool_context(ctx: Optional[Context], *, tool_name: str,
     """开一个数据库会话，跑完写审计，最后关会话。
 
     * 主体从请求的 scope 上取（鉴权中间件已经校验过）；
-    * 审计在**会话还没关**的时候写 —— 写审计不需要另一条连接；
+    * 审计用**独立会话、独立提交**写 —— 工具查询失败（事务已 aborted）
+      也照样留痕；
+    * 业务会话只读，结束一律回滚关闭，不提交任何业务改动；
     * 审计失败**不能**让整次调用失败：审计是可观测性，不是业务。
     """
     principal = principal_of(ctx)
@@ -223,23 +225,36 @@ def tool_context(ctx: Optional[Context], *, tool_name: str,
         _apply_statement_timeout(db)
         yield tc
     finally:
+        # 工具只读，什么都不该提交；**先回滚再关闭业务会话**。查询在库层
+        # 失败时（例如语句超时）PG 已把事务置为 aborted，回滚把连接恢复
+        # 干净，也保证审计拿不到一个可提交的业务事务。
         try:
-            log_read(
-                db,
-                principal=principal,
-                tool=tool_name,
-                book_id=tc.args.get("book_id"),
-                args=tc.args,
-                result_count=tc.result_count,
-                elapsed_ms=tc.elapsed_ms,
-            )
-            db.commit()
-        except Exception:  # pragma: no cover - 审计不该拖垮业务
             db.rollback()
-            log.exception("MCP 读取审计写入失败 rid=%s tool=%s",
-                          request_id, tool_name)
+        except Exception:  # pragma: no cover - 连接断了也不能拖垮审计
+            log.warning("MCP 工具会话回滚失败 rid=%s tool=%s",
+                        request_id, tool_name, exc_info=True)
         finally:
             db.close()
+
+        # 审计用**独立 Session/独立提交**（与 app/plugins/audit.py 的做法
+        # 一致）。以前审计挂在与工具共用的 Session 上：工具查询一失败，
+        # 那个事务已被 PG 置为 aborted，审计 INSERT 必然失败并被 rollback
+        # 抹掉 —— 最该留痕的失败路径反而没有痕迹。
+        if settings.mcp_audit_reads:
+            try:
+                with SessionLocal.begin() as audit_db:
+                    log_read(
+                        audit_db,
+                        principal=principal,
+                        tool=tool_name,
+                        book_id=tc.args.get("book_id"),
+                        args=tc.args,
+                        result_count=tc.result_count,
+                        elapsed_ms=tc.elapsed_ms,
+                    )
+            except Exception:  # pragma: no cover - 审计不该拖垮业务
+                log.exception("MCP 读取审计写入失败 rid=%s tool=%s",
+                              request_id, tool_name)
 
 
 def require_book(tc: ToolContext, book_id: int):

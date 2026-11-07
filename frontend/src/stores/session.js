@@ -5,9 +5,7 @@ import * as bookApi from '@/api/book'
 import { errorText } from '@/utils/errorText'
 import queryCache from '@/data/queryCache'
 import { useTabsStore } from '@/stores/tabs'
-
-/** 能写的角色。与后端 ROLES（app/api/system.py）保持一致。 */
-const WRITABLE_ROLES = ['OWNER', 'ACCOUNTANT']
+import { isWritableRole } from '@/utils/roles'
 
 /** 已经装过「切账套」守卫的 store 实例（一个 store 只装一次）。 */
 const bookWatchInstalled = new WeakSet()
@@ -351,9 +349,9 @@ const useSessionStoreBase = defineStore('session', {
      *  ACCOUNTANT（见 ROLES），前端跟着认同一份，不要各立一套标准。
      *  多认一个角色只会在后端拒的时候让用户困惑，少认一个顶多按钮
      *  灰着 —— 两个方向的代价不对称。 */
-    canWrite: (s) => !!s.currentBook && WRITABLE_ROLES.includes(s.currentBook.role),
+    canWrite: (s) => !!s.currentBook && isWritableRole(s.currentBook.role),
     /** 某个角色能不能写（白名单）。认不得的角色一律当不能写。 */
-    canWriteRole: (s) => (role) => WRITABLE_ROLES.includes(role),
+    canWriteRole: (s) => (role) => isWritableRole(role),
     /** 一次会话有多长（毫秒）。阈值里没给 session_seconds 时，按回执里的截止时刻推。 */
     archiveSessionLength: (s) => {
       const seconds = Number(s.archiveLimits?.session_seconds)

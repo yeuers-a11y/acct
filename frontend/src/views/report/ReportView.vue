@@ -518,7 +518,9 @@ function colKindHint(col) {
   if (col.kind === KIND_LINE_NO) {
     return '行次列是报表的「形态」，填法定行次，口径改不了。列名在上面那个输入框里能改。'
   }
-  return '这一列取数用的口径。项目名与行次不在其中，它们是报表形态，填项目与法定行次。'
+  // 改 kind 只改「这一列声明算什么」，不会改已有公式里的取数口径（审计 F07：
+  // 悄悄改用户公式比拒绝更糟）。两者不一致时后端会整批拒绝并说明是哪一格。
+  return '这一列取数用的口径。改它不会改这一列已有的公式；两者不一致时保存会被拒绝，请先把公式改成同一口径。项目名与行次不在其中，它们是报表形态，填项目与法定行次。'
 }
 
 /** 表头和表体共用的列清单，顺序与 data.cols 完全一致。
@@ -1047,7 +1049,20 @@ async function renameCol(col, label) {
 }
 
 async function changeColKind(col, kind) {
-  await api.updateCol(templateId.value, col.col_no, { kind }, store.bookId)
+  if (kind === col.kind) return
+  try {
+    await api.updateCol(templateId.value, col.col_no, { kind }, store.bookId)
+  } catch (e) {
+    // 后端会拒绝「口径声明与这一列公式实际取数口径不一致」的修改（审计 F07）。
+    // 整条 PATCH 没写库，界面上必须把原因说清并保持原口径 —— 悄悄弹个红字
+    // 就走，用户会以为改成功了，而列头提示与数字仍然对不上。
+    const detail = e?.response?.data?.detail
+    await ElMessageBox.alert(
+      typeof detail === 'string' ? detail : '这一列的口径没有改动（未写入数据库）。',
+      '口径没有改成', { type: 'error', confirmButtonText: '知道了' }
+    ).catch(() => {})
+    return
+  }
   col.kind = kind
   await load()
 }
@@ -1183,6 +1198,20 @@ watch(() => store.bookId, async (bookId) => {
   load()
 })
 watch(() => store.periodId, () => load())
+// 地址栏 / 标签指向另一张报表时跟着换（审计 F63）。
+//
+// `/reports/:id` 是同一个路由，route.name + bookId + periodId 都没变，
+// MainLayout 的 viewKey 不变、router-view 不重挂：以前只改 URL 时页面上
+// 仍是原来那张表，而打印（printParams 用 templateId）与设计模式的写操作
+// 都跟着屏幕上的那张走，与地址栏不一致。load() 内部走 useLatestLoad，
+// 旧响应会被 isStale 丢掉，这里不另造一套守卫。
+watch(() => route.params.templateId, (id) => {
+  const n = Number(id || 0)
+  if (n === templateId.value) return
+  templateId.value = n
+  dirtyKeysReset()
+  load()
+})
 </script>
 <style scoped>
 .report-page { --report-ink: #182230; --report-muted: #728094; --report-line: #dce3ec; --report-blue: #2563eb; }

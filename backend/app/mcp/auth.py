@@ -149,8 +149,11 @@ def check_rate_limit(token_id: int, limit: Optional[int] = None) -> None:
         for stale_key in stale:
             _RATE_STATE.pop(stale_key, None)
     if count > limit:
+        # 文案必须跟着**实际的桶键**走：键是用户时换令牌不换桶，说成
+        # 「该令牌」会把人引向「换一枚令牌就好了」这个无效处置。
+        who = "该用户" if key[0] == "user" else "该令牌"
         raise McpRateLimited(
-            f"该令牌本小时的调用次数已超过上限（{limit} 次），请稍后再试")
+            f"{who}本小时的调用次数已超过上限（{limit} 次），请稍后再试")
 
 
 def reset_rate_limits() -> None:
@@ -419,11 +422,17 @@ def rotate_token(db: Session, row: McpToken, *,
     这与 ``scheduler/service.py`` 的 ``rotate_trigger_secret`` 是同一个做法：
     保留 previous 密钥一段时间，避免调用方（这里是外部 agent）换密钥时
     断线。
+
+    **只轮换「当前还能用」的令牌。** 已吊销（含宽限期内）或已停用的令牌
+    不能再轮换 —— 否则 ``grace_until`` 一写，``verify_token`` 的两道检查
+    全部通过，一枚已经处置掉的凭据就重新有效，吊销这道唯一的安全阀被绕过。
+    要恢复访问请签发新令牌。
     """
+    if row.revoked_at is not None or not row.enabled:
+        raise ValueError("该令牌已吊销或已停用，不能轮换；请直接签发一枚新令牌")
     grace_days = max(0, int(settings.mcp_token_rotate_grace_days))
     row.revoked_at = now_utc()
     row.grace_until = now_utc() + timedelta(days=grace_days)
-    row.enabled = True
     db.flush()
     return issue_token(db, user=db.get(SysUser, row.user_id), name=row.name,
                        created_by=created_by)

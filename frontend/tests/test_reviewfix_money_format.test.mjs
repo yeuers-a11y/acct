@@ -18,20 +18,12 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import { moneyText } from '../src/utils/format.js'
 import { moneyCents } from '../src/utils/amountGrid.js'
+import { balanceDiff } from '../src/utils/bookInit.js'
 
 const DIALOG = fs.readFileSync(
   new URL('../src/components/OpeningImportDialog.vue', import.meta.url), 'utf8')
 const PAGE = fs.readFileSync(
   new URL('../src/views/book/OpeningBalance.vue', import.meta.url), 'utf8')
-
-/** 抠出 `const <name> = ...` 那一行（箭头函数，表达式体）。 */
-function grabConst(src, name) {
-  const m = new RegExp(`const\\s+${name}\\s*=\\s*`).exec(src)
-  assert.ok(m, `源码里找不到 const ${name} =`)
-  const start = m.index + m[0].length
-  const lineEnd = src.indexOf('\n', start)
-  return src.slice(start, lineEnd).trim().replace(/;$/, '')
-}
 
 /** 抠出 `function <name>(...) {...}` 的整段源码（按大括号配平）。 */
 function grabFn(src, name) {
@@ -55,12 +47,20 @@ function grabFn(src, name) {
   return out
 }
 
-/** 弹窗里那个 money（箭头函数）：用真的 moneyText / moneyCents 注入。 */
+/** 弹窗里的差额口径：`const diff = computed(() => balanceDiff(result.value))`
+ *  返回**整数分**（BigInt），模板直接 `moneyText(diff)`。
+ *
+ *  以前这里从源码抠 `const money = (v) => moneyText(moneyCents(v))`；F59 把
+ *  弹窗改成整数分相减后，那个箭头函数已经不存在了。测试跟着**新契约**走：
+ *  用真实的 `balanceDiff`（与弹窗同一个函数）把「元」折成整数分，再用同一份
+ *  `moneyText` 排版；同时断言弹窗源码确实接在这条链上，而不是又写一份。 */
 function dialogMoney() {
-  const expr = grabConst(DIALOG, 'money')
-  assert.match(expr, /^\(.*\)\s*=>/, `抠出来的不是箭头函数：${expr}`)
-  const factory = new Function('moneyText', 'moneyCents', `return (${expr})`)
-  return factory(moneyText, moneyCents)
+  const code = codeLines(DIALOG)
+  assert.match(code, /balanceDiff\(result\.value\)/,
+    '弹窗没有用 balanceDiff（整数分相减）')
+  assert.match(code, /moneyText\(diff\)/,
+    '弹窗没有用统一的 moneyText 排版差额')
+  return (v) => moneyText(balanceDiff({ total_debit: v, total_credit: 0 }))
 }
 
 /** 期初余额页那个 moneyText（本地函数，委托给统一的那一份）。 */
@@ -81,8 +81,10 @@ function codeLines(src) {
 test('导入预览弹窗不再用浮点的 toLocaleString（多出来的小数位就是这么来的）', () => {
   assert.doesNotMatch(codeLines(DIALOG), /toLocaleString\(/,
     '弹窗又变回浮点格式化了 —— 1.005 会显示成 1.005，跟期初页对不上')
-  assert.match(codeLines(DIALOG), /moneyText\(moneyCents\(v\)\)/,
-    '弹窗没有走整数分 + 统一格式（moneyText(moneyCents(v))）')
+  assert.match(codeLines(DIALOG), /balanceDiff\(result\.value\)/,
+    '弹窗没有走整数分差额（balanceDiff）')
+  assert.match(codeLines(DIALOG), /moneyText\(diff\)/,
+    '弹窗没有走统一格式（moneyText(diff)）')
 })
 
 test('期初余额页的 moneyText 委托给统一的那一份（别再各写各的）', () => {

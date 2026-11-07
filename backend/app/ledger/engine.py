@@ -602,6 +602,11 @@ class LedgerEngine:
             自身有快照：期初 = 自身快照 + Σ下级(子树期初 - 下级自身快照)
             自身无快照：期初 = Σ下级子树期初
 
+        **自身快照是 0 且有下级时按「无快照」算**（审查 F18）：父级上的 0
+        快照不是「它自己确实是 0」的证据（写入口已经不许给非末级写快照，
+        这类行只可能是历史数据），拿它当基准会把父级期初压成 0，而下级明细
+        里是真实余额 —— 上下级对不上，试算平衡却仍然过。
+
         自身快照写于「它还是末级」的时候，那一刻它已经包含了全部下级的余额，
         所以它是总数、不是增量；把下级再整棵加上去就是重复计入。
         减掉下级自身快照、只加上级多出来的部分，两种情况都对：
@@ -635,10 +640,15 @@ class LedgerEngine:
                 return resolved[key]
             own_row = own.get(key)
             subs = children.get(sid, []) if depth < 16 else []
+            # 「自身快照是 0」与「没有自身快照」必须分开（审查 F18）：
+            # 父级身上留了一条 0 快照时，它下面的明细仍各有余额，把 0 当基准
+            # 会把父级期初上卷成 0，与明细合计对不上。0 快照只对**没有下级**
+            # 的科目才作数（那才是「它自己确实是 0」）。
+            base = own_row if (own_row is not None and (own_row != ZERO or not subs)) else None
             if not subs:
-                total = own_row if own_row is not None else ZERO
-            elif own_row is not None:
-                total = own_row + sum(
+                total = base if base is not None else ZERO
+            elif base is not None:
+                total = base + sum(
                     (subtree_total(c, o, depth + 1) - own.get((c, o), ZERO) for c in subs), ZERO)
             else:
                 total = sum((subtree_total(c, o, depth + 1) for c in subs), ZERO)

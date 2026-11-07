@@ -14,6 +14,7 @@ import { createServer } from 'vite'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import { fileURLToPath } from 'node:url'
+import { moneyText } from '../src/utils/format.js'
 
 const ROOT = fileURLToPath(new URL('../', import.meta.url))
 const {
@@ -156,7 +157,22 @@ t('没有 unmatched/skipped 时那句话保持干净（不硬凑两个 0）', ()
 })
 t('导入结果整个缺失也不炸（老后端没这几个计数）', () => {
   assert.equal(importSummaryText(null), '已读入 0 条')
-  assert.equal(balanceDiff(null), 0)
+  assert.equal(balanceDiff(null), 0n)
+})
+t('借贷差额用整数分相减：0.01 不会被浮点吃成 0.00（F59）', () => {
+  // 原实现 Number(1000.00) - Number(999.99) = 0.0100000000001…，
+  // 按两位小数一舍就显示成 "0.00" —— 一份不平的表被显示成平的。
+  assert.equal(balanceDiff({ total_debit: '1000.00', total_credit: '999.99' }), 1n)
+  assert.equal(moneyText(balanceDiff({ total_debit: '1000.00', total_credit: '999.99' })), '0.01')
+  assert.equal(moneyText(balanceDiff({ total_debit: '100.00', total_credit: '99.90' })), '0.10')
+  assert.equal(moneyText(balanceDiff({ total_debit: '3.30', total_credit: '3.00' })), '0.30')
+  assert.equal(moneyText(balanceDiff({ total_debit: '3.00', total_credit: '3.30' })), '-0.30')
+})
+t('导入预览的差额直接用 moneyText 排版（整数分不再回炉成元）', () => {
+  // diff 现在就是整数分；再套 moneyCents 会把「1 分」当成「1 元」放大 100 倍。
+  assert.match(IMPORT, /\{\{ moneyText\(diff\) \}\}/)
+  assert.match(IMPORT, /\$\{moneyText\(diff\.value\)\}/)
+  assert.doesNotMatch(IMPORT, /money\(diff/)
 })
 
 console.log('')
