@@ -1,429 +1,671 @@
 # 云财务记账系统
 
-公司内部使用的多账套财务记账系统。FastAPI + PostgreSQL + Vue3 + Element Plus。
+面向多账套、跨年度的云端财务记账系统。后端使用 FastAPI + PostgreSQL，前端使用 Vue 3 + Element Plus，覆盖凭证处理、账簿查询、报表设计、打印导出、发票识别、期末结账、数据备份和插件扩展。
 
-一句话架构：**凭证和分录是唯一事实来源，余额、账簿、报表、打印全部由同一套聚合引擎派生。**
-因此不存在「某个报表和总账对不上」这种事 —— 它们读的是同一份数据。
+系统只有一条核心原则：**唯一事实来源是凭证与分录**。科目余额、总账、明细账、科目余额表、财务报表、打印和 Excel 导出，全部由同一套账簿聚合引擎派生，不存在另一份需要人工核对的余额数据。
 
 ---
 
-## 快速开始
+## 目录
 
-### 0. 依赖装好之后，日常起停用 `./dev.sh`
+- [1. 功能概览](#1-功能概览)
+- [2. 技术架构](#2-技术架构)
+- [3. 目录结构](#3-目录结构)
+- [4. 本地开发](#4-本地开发)
+- [5. 配置说明](#5-配置说明)
+- [6. 测试与 CI](#6-测试与-ci)
+- [7. 生产部署](#7-生产部署)
+- [8. 插件扩展](#8-插件扩展)
+- [9. 安全与数据边界](#9-安全与数据边界)
+- [10. 文档索引](#10-文档索引)
 
-```bash
-./dev.sh            # 起数据库 + 后端 8000 + 前端 5173，等到两个端口都应答了才算好
-./dev.sh status     # 看在不在跑
-./dev.sh stop       # 停掉
+---
+
+## 1. 功能概览
+
+### 1.1 账套与基础资料
+
+- **多账套**：同一单位可按用途拆分多个账套（如租金账套、管理费账套），账套之间数据隔离，用户按账套授权。
+- **跨年度**：一个账套包含多个会计年度。年度结转只向同一账套追加下一年度的 12 个会计期间，不复制账套、不复制科目表。
+- **账套初始化**：固定为「先科目、后期初」两步。科目表未确认前不能导入期初余额，避免期初数据挂不到科目上。
+- **科目体系**：支持 4-2-2 等逐级编码规则、树形科目、末级控制、停用、常用科目、手工增删改，以及用友科目表 Excel 导入。
+- **期初余额**：支持手工录入和 Excel 导入，兼容本系统导出模板与用友「科目余额表」；导入前逐行预览，非末级科目会被拒绝。
+
+### 1.2 凭证处理
+
+- **自动编号**：凭证号由系统按「凭证字 + 四位序号」生成（如 `记0001`），新增、插入、修改均不允许手工改号，期间内唯一。
+- **分录录入**：支持回车连续增加分录、借贷方向、红字冲销；数据库层校验借贷平衡、金额非零、科目必须为末级。
+- **凭证操作**：新增、修改、删除、批量删除、插入凭证、增加凭证、前后翻页、记账 / 反记账。
+- **组合查询**：按期间、日期、状态、来源、凭证号 / 摘要关键字、分录金额区间、科目筛选。
+- **整理凭证**：两种模式——补断号（保持顺序压紧编号）或按日期重排后重新编号。先预览差异再执行；已记账凭证的号原样保留，系统结转凭证排在最后。
+- **凭证体检**：检查断号、未记账凭证以及期间借贷 / 余额平衡，供列表提醒和记账、结账前的闸门使用。
+- **Excel 导入**：支持 `.xlsx` 与旧版 `.xls`，按文件内容而不是后缀分流；兼容用友序时账（每行重复日期与凭证号）。采用「解析暂存 → 逐张预览 → 确认入库 / 作废」三段式，不会边读边写。
+- **导入模板**：系统直接提供凭证导入模板下载。
+
+### 1.3 期末处理
+
+- **结转损益**：将损益类科目本期发生额结转到本年利润，生成系统结转凭证；可重复执行，旧系统结转凭证会先被识别并清理。
+- **结账**：自动处理未记账凭证，检查未记账、试算平衡与期间完整性，然后锁定期间。关闭第 N 期时，前面尚未结账的期间会一并结账。
+- **反结账**：先预览影响范围，再批量解锁；已记账凭证按规则回退。数据库触发器保证已结账期间不可写入。
+- **年度结转**：为账套追加下一年度 12 个期间，把本年期末余额结转为下一年年初余额，并处理本年利润结转。要求当年各期已结账。
+
+### 1.4 账簿查询
+
+- **科目余额表**：期初、本期发生、本年累计、期末余额；支持期间区间、科目范围（一级 / 末级 / 全部）以及是否包含未记账凭证；同时返回试算平衡校验结果。
+- **总账**：按科目汇总区间期初、区间发生、累计发生和期末余额。
+- **明细账**：末级科目逐笔展示；父级科目按科目树汇总，并可展开所选子科目范围。
+- **跨年查询**：账簿按账套内连续的期间序号聚合，跨年度区间查询天然连续；「本年累计」在每个年度 1 月重新起算。
+- **口径一致**：屏幕、打印和导出共用同一套查询结果。
+
+### 1.5 报表
+
+- **内置报表**：资产负债表、利润表，按《小企业会计准则》版式，使用科目编码取数。
+- **报表设计**：可视化增删行列、配置单元格公式、设置取数口径、隐藏行、改名、复制、删除；支持打印预览和 Excel 导出。
+- **公式能力**：支持 `科目()`、`合计()` / `SUM()`、`上期()`、`IF()`、`四舍五入()` / `ROUND()`、`ABS()`、`MAX()`、`MIN()`，支持 `A1` 单元格、`A1:B5` 区域与 `$` 锁定引用，以及 `{{本期}}`、`{{上期}}`、`{{年初}}` 期间占位符。
+- **写时复制**：内置报表为所有账套共享的只读基线。某账套第一次进入设计模式修改时，系统会先复制一份归属该账套的副本，不影响其他账套。
+- **外部模板迁移**：支持导入用友 UFO 5.10 / 8.00 的 `.rep` / `.rbk` 报表模板，仅迁移结构与公式，不导入历史金额。
+- **报表口径**：损益类「本期金额 / 本年累计」使用报表口径，排除结转凭证；总账、余额表、打印使用账簿口径，包含结转凭证。两者差额恰好是结转凭证金额，界面会明确标注，不做强行抹平。
+
+### 1.6 打印与导出
+
+- **HTML + CSS 打印**：预览、浏览器打印、另存 PDF 共用同一份 HTML，避免三套渲染结果不一致。
+- **模板可配置**：纸型（当前前端统一为 A4）、纵向 / 横向、页边距、标题、副标题、字体、列定义、页眉信息、页脚和页码。
+- **模板层级**：系统基线、账套模板、个人私有副本。财务可以自助调整版式，个人改版不会影响同事。
+- **打印范围**：记账凭证、总账、明细账、科目余额表、报表。
+- **Excel 导出**：凭证、总账、明细账、科目余额表、报表；单次导出最多 50,000 行，超限会明确报错而不是静默截断。
+
+### 1.7 发票导入
+
+- **批量上传**：支持一次上传多个 PDF，或按文件夹批量选择。
+- **解析策略**：优先提取 PDF 文本层；文本质量不足时可调用 PaddleOCR 作为兜底（需要配置 OCR API）。
+- **结构化结果**：识别购买方、销售方、发票号码、开票日期、项目明细、金额、税额、价税合计，并校验明细金额与价税合计的勾稽关系。
+- **自动制证**：按供应商 / 客户名称或发票项目关键词匹配科目规则，生成未记账凭证；确认前可逐张核对和调整。
+- **批次与追溯**：批次可查询、预览、提交、作废；原始 PDF 保留在本机 `data/invoices`，发票记录与生成的凭证建立追溯关系。
+
+### 1.8 系统管理
+
+- **用户与授权**：系统管理员可开号、停用、重置口令、分配账套；账套内角色分 `OWNER`、`ACCOUNTANT`、`VIEWER`。
+- **操作日志**：记录删除、修改、记账、结账等关键操作，审计快照保留完整凭证内容，仅管理员可查看。
+- **数据安全**：账套数据压缩后备份到阿里云 OSS，按日 / 周 / 月分级保留；每次运行（含失败）都会留下记录，包含对象键、字节数、SHA256 和错误信息。
+- **计划任务**：应用内调度器负责 OSS 备份、插件导入清理和插件声明的周期任务；也支持外部定时服务通过 tick 接口触发。
+- **外部服务配置**：OCR 地址、模型、Token 等可在「系统管理 → 外部服务」中维护，数据库配置优先于环境变量。
+
+### 1.9 插件扩展
+
+- 插件以签名后的 `.cwp` 包安装，可提供后端接口、独立数据表、前端页面、菜单和定时任务。
+- 宿主统一负责登录、插件使用权、账套角色、会计校验、文件留存和最终提交；插件只负责自身业务规则。
+- 默认关闭，详见 [插件扩展](#8-插件扩展)。
+
+---
+
+## 2. 技术架构
+
+```
+┌──────────────────────────────────────────────┐
+│ 浏览器                                        │
+│ Vue 3 + Vue Router + Pinia + Element Plus     │
+└───────────────────┬──────────────────────────┘
+                    │ /api  JSON + JWT
+┌───────────────────▼──────────────────────────┐
+│ FastAPI                                       │
+│ 路由层 → 服务层 → 账簿聚合引擎                 │
+│ 认证 / 权限 / 校验 / 审计                      │
+└───────┬───────────────────────┬──────────────┘
+        │                       │
+┌───────▼──────────────┐  ┌─────▼────────────────┐
+│ PostgreSQL 16         │  │ 本地文件              │
+│ 凭证、分录、期间、科目 │  │ data/invoices        │
+│ 报表、打印、审计、备份 │  │ data/plugins         │
+└───────────────────────┘  └──────────────────────┘
+        │
+┌───────▼──────────────┐  ┌──────────────────────┐
+│ 阿里云 OSS（备份）     │  │ PaddleOCR API（可选） │
+└───────────────────────┘  └──────────────────────┘
 ```
 
-日志在 `.run/api.log`、`.run/vite.log`。
+### 2.1 技术栈
 
-> 后端/前端是用 Python 的 `os.setsid()` 双 fork 甩出当前进程组的 —— macOS 没有
-> `setsid`（Linux 才有）。这样关掉终端、或者进程组被回收，服务都不会跟着没，
-> 也就不会再撞上「127.0.0.1 拒绝建立连接」。真要前台跑（要挂 --reload 边改边生效）
-> 就还是按下面 2、3 两步手动起。
+| 层 | 技术 |
+|---|---|
+| 后端框架 | Python 3.11、FastAPI、Uvicorn / Gunicorn |
+| 数据访问 | SQLAlchemy 2.x、Alembic |
+| 数据库 | PostgreSQL 16 |
+| 前端 | Vue 3.5、Vite 6、Vue Router 4、Pinia 2、Element Plus 2 |
+| 报表与表格 | 自研公式引擎、openpyxl、xlrd、olefile |
+| 发票解析 | pypdfium2、PaddleOCR API（可选） |
+| 备份 | 阿里云 OSS SDK（oss2） |
+| 插件 | Ed25519 签名、RFC 8785 规范化、croniter |
+| 测试 | pytest + pytest-xdist、Node.js `node --test`、Playwright |
 
-下面三步是首次安装。
+### 2.2 核心数据模型
 
-### 1. 起数据库
+| 表 | 作用 |
+|---|---|
+| `book` | 账套；记录单位名称、账套名、起始年度、启用月份、科目编码规则、初始化状态 |
+| `period` | 会计期间；每个账套每年 12 期，`ord` 在账套内跨年度连续，`locked` 是结账锁 |
+| `period_opening` | 期初快照；只存账套启用录入和年度结转写入的「真期初」 |
+| `subject` | 科目树；末级科目才能挂分录，支持余额方向、损益结转开关和核算标记 |
+| `voucher` / `entry` | 凭证与分录，是系统的唯一事实来源；分录冗余保存 `book_id` / `period_ord` 供账簿聚合 |
+| `report_template` / `report_row` / `report_col` / `report_cell` | 可配置报表的结构与公式 |
+| `print_template` | 打印模板；支持系统基线、账套模板和个人私有副本 |
+| `invoice_*` | 发票批次、发票记录、自动制证配置与科目匹配规则 |
+| `audit_log` | 操作审计与凭证快照 |
+| `sys_user` / `sys_user_book` | 用户与账套授权 |
+| `sys_backup_run` | 每次备份运行记录 |
+| `plugin_*` | 插件注册、安装尝试、用户授权、worker 租约、导入批次等 |
 
-```bash
-docker run -d --name cwq-pg -p 15432:5432 \
-  -e POSTGRES_USER=cwq -e POSTGRES_PASSWORD=cwq123 \
-  -e POSTGRES_DB=cwq postgres:16
+### 2.3 数据一致性
+
+- **单一聚合引擎**：总账、明细账、科目余额表、报表和打印都从 `ledger/engine.py` 取数，避免同一口径出现多份实现。
+- **期初可推导**：除账套启用和年度结转外，期初余额由上一期期末实时推导；反结账只需解除锁定，数字自然回算。
+- **数据库护栏**：PostgreSQL 触发器与约束负责借贷平衡、金额非零、期间锁定、已记账凭证不可随意修改、科目末级完整性、分录冗余列同步等不变量，绕过 API 直接改库也会被拦下。
+- **跨请求缓存**：账簿聚合缓存以 `book.data_version` 为键。任何影响聚合的写入都会在同一事务中递增版本号，保证写入后新请求立即读到新数据；缓存只做加速，不承担正确性。
+- **迁移唯一入口**：建表、改表只由 Alembic 负责。应用启动时只校验 schema 版本，不执行 DDL；版本不符会拒绝启动并提示执行 `alembic upgrade head`。
+
+---
+
+## 3. 目录结构
+
+```
+.
+├── backend/
+│   ├── app/
+│   │   ├── api/              # HTTP 路由：认证、账套、科目、凭证、账簿、报表、打印、发票、系统管理
+│   │   ├── accounting/       # 凭证、期间、结转、整理、Excel 导入与账套初始化
+│   │   ├── ledger/           # 账簿聚合引擎、查询与跨请求缓存
+│   │   ├── reports/          # 报表公式、求值、模板导入
+│   │   ├── printing/         # 打印模板、HTML 预览与 Excel 导出
+│   │   ├── invoice/          # 发票 PDF 解析、OCR 调用与原件存储
+│   │   ├── backup/           # OSS 备份编排、分级保留与恢复
+│   │   ├── plugins/          # 插件加载、权限、签名、钩子、worker 与导入
+│   │   ├── scheduler/        # 应用级计划任务
+│   │   ├── core/             # 配置、数据库、认证、上传限制、schema 校验
+│   │   ├── models/           # SQLAlchemy 模型
+│   │   └── seed/             # 内置科目表、内置报表、演示数据辅助
+│   ├── migrations/           # Alembic 迁移
+│   ├── scripts/              # 初始化、演示数据、预检、备份、插件打包等
+│   ├── tests/                # 后端测试
+│   ├── requirements.txt      # 运行时依赖（人工维护下界）
+│   ├── requirements.lock     # 运行时逐包定版
+│   ├── requirements-dev.txt  # 开发 / 测试依赖
+│   └── requirements-dev.lock # 开发环境逐包定版
+├── frontend/
+│   ├── src/
+│   │   ├── api/              # 后端接口封装
+│   │   ├── components/       # 通用组件与金额表格
+│   │   ├── composables/      # 组合式函数
+│   │   ├── layouts/          # 主布局、标签页、账套与期间选择
+│   │   ├── plugins/          # 插件前端运行时
+│   │   ├── stores/           # Pinia 状态
+│   │   ├── utils/            # 金额、期间、打印、报表模板等工具
+│   │   └── views/            # 各业务页面
+│   └── tests/                # 前端 Node 测试
+├── deploy/
+│   ├── deploy.sh             # 生产发布脚本
+│   ├── systemd/              # API、备份、发布等 systemd 单元
+│   ├── nginx/                # 同源反向代理与安全响应头
+│   ├── tests/                # 发布脚本与 dev.sh 的沙箱测试
+│   └── tuning.md             # 容量与调优说明
+├── docs/                     # 插件开发文档
+├── tools/uitest/             # Playwright 浏览器探测脚本
+├── .github/workflows/ci.yml  # CI：测试、构建、镜像、发布演练、插件演练
+├── dev.sh                    # 本地一键启动 / 停止 / 状态 / 诊断
+├── .env.example              # 完整配置示例
+└── ARCHITECTURE.md           # 详细设计说明
 ```
 
-首次启动**不会**自动建表：数据库起好后要执行一次迁移（见下面第 2 步的
-`alembic upgrade head`）。标准科目表与演示账号由 `scripts/init_db.py` 装载，
-同样不是启动时自动做的。
+---
 
-### 2. 起后端
+## 4. 本地开发
+
+### 4.1 环境要求
+
+| 工具 | 版本建议 | 用途 |
+|---|---|---|
+| Python | 3.11 | 后端运行时与测试 |
+| PostgreSQL | 16 | 数据库；推荐用 Docker 启动 |
+| Node.js | 22 或更高 | 前端开发、测试与构建 |
+| pnpm | 10 | 前端依赖安装（仓库提交的是 `pnpm-lock.yaml`） |
+| Docker | 可选 | 仅用于本地 PostgreSQL |
+
+> `dev.sh` 是 Bash 脚本，建议在 macOS / Linux 或 WSL 中运行。
+
+### 4.2 启动 PostgreSQL
+
+开发环境的默认连接串是 `postgresql+psycopg://cwq:cwq123@127.0.0.1:15432/cwq`，对应一个名为 `cwq-pg` 的容器：
+
+```bash
+docker run -d --name cwq-pg \
+  -e POSTGRES_USER=cwq \
+  -e POSTGRES_PASSWORD=cwq123 \
+  -e POSTGRES_DB=cwq \
+  -p 15432:5432 \
+  -v cwq-pg-data:/var/lib/postgresql/data \
+  postgres:16
+```
+
+端口使用 15432 是为了避开宿主机上可能已有的 5432 服务。若改用其他端口或已有 PostgreSQL，请同步修改 `backend/.env` 中的 `DATABASE_URL`。
+
+### 4.3 安装后端
 
 ```bash
 cd backend
 python3.11 -m venv .venv
-.venv/bin/pip install -r requirements.txt
-
-# 首次安装：执行迁移建表（schema 只由这里负责）
-.venv/bin/alembic upgrade head
-
-.venv/bin/uvicorn app.main:app --reload --port 8000
+.venv/bin/pip install -r requirements-dev.lock
+cp ../.env.example .env
 ```
 
-- 接口文档：http://localhost.8000/docs
-- **启动不会建表**：服务启动时只校验 schema 版本，对不上就拒绝启动并打印
-  该执行哪条命令。表结构的变更一律写成 `backend/migrations/versions/` 下的
-  revision 走评审，不再靠应用启动时「把缺的补上」。
+编辑 `backend/.env`，至少确认：
 
-  > 存量库（引入 Alembic 之前建的、且没有 `alembic_version` 的库）需要人工确认后
-  > 执行 `alembic stamp 0001_baseline`，不会自动标记 —— 自动 stamp 等于替人断言
-  > 「这个库恰好等于 baseline」，而那个断言无法验证。
+```dotenv
+APP_ENV=dev
+DATABASE_URL=postgresql+psycopg://cwq:cwq123@127.0.0.1:15432/cwq
+```
 
-- 演示数据（标准科目表、演示账号）：`python scripts/init_db.py --reset`
+`APP_ENV` 默认是 `prod`。本地开发必须显式设为 `dev` 或 `test`，否则会因默认 JWT 密钥和默认数据库口令被生产配置校验拒绝启动——这是有意的 fail-closed 行为。
 
-### 3. 起前端
+### 4.4 初始化数据库与演示数据
+
+```bash
+cd backend
+.venv/bin/python scripts/init_db.py --reset
+```
+
+该命令会执行全部 Alembic 迁移，创建基础用户和两个账套：
+
+- 用户：`admin` / `zhangsan`，初始密码均为 `123456`
+- 账套：`紫欣星悦荟 · 租金账套`、`紫欣星悦荟 · 管理费账套`
+- 每个账套自动安装标准科目表，并生成 2026 年 12 个会计期间
+
+如果需要一套更完整的演示账，再执行：
+
+```bash
+cd backend
+.venv/bin/python scripts/seed_demo.py --reset
+```
+
+演示账套为「启明物业 2026 年度」：1～11 月已结转损益并结账，12 月已录业务但未结转、未结账，适合体验「结转损益 → 结账 → 年度结转」的完整流程。
+
+> `init_db.py --reset` 会清空数据库 schema；`seed_demo.py --reset` 会删除并重建演示账套。两者都只应在本地开发库使用。
+
+如果不想清空数据库，也可以只执行迁移，再由管理员在界面中建账：
+
+```bash
+cd backend
+.venv/bin/alembic upgrade head
+```
+
+### 4.5 安装前端
 
 ```bash
 cd frontend
-npm install
-npm run dev        # http://localhost:5173
+pnpm install --frozen-lockfile
 ```
 
-演示账号：`admin / 123456`（管理员）、`zhangsan / 123456`（普通用户）
+### 4.6 启动开发环境
 
-> 连接串里的端口是 **15432**，与上面 `docker run -p 15432:5432` 一致；
-> `backend/.env.example` 里也是这个端口。
+推荐使用仓库根目录的一键脚本：
 
-登录页的**注册**页签默认**不显示**：自助注册默认是关的，
-`config.py` 里 `registration_enabled: bool = False`，`REGISTRATION_ENABLED` 没配或
-配成 false 时，调注册接口直接 **403**。
+```bash
+./dev.sh
+```
 
-开关有三个来源，**库里优先、env 兜底**（与 OCR、OSS 备份同一套约定）：
+它会依次完成：
 
-| 来源 | 用途 |
+1. 启动已存在的 `cwq-pg` 容器；
+2. 执行 schema / 数据库预检，预检不通过就不启动后端；
+3. 启动后端 `http://127.0.0.1:8000`；
+4. 启动前端 `http://127.0.0.1:5173`；
+5. 真正请求健康检查和就绪探针，确认服务能应答后才打印访问地址。
+
+其他命令：
+
+```bash
+./dev.sh status
+```
+
+```bash
+./dev.sh stop
+```
+
+```bash
+./dev.sh doctor
+```
+
+`doctor` 用于诊断「端口在监听但没人应答」这类假活状态。若启用了插件（`PLUGIN_ENABLED=true`），`dev.sh` 会改用 supervisor 启动器并放弃热重载，以保证多 worker 的插件代次一致；修改后端代码后需要重新执行 `./dev.sh stop && ./dev.sh`。
+
+也可以分别手工启动：
+
+```bash
+cd backend
+.venv/bin/python scripts/preflight.py
+.venv/bin/uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
+```
+
+```bash
+cd frontend
+npm run dev
+```
+
+### 4.7 访问地址
+
+- 前端：`http://127.0.0.1:5173`
+- 后端健康检查：`http://127.0.0.1:8000/api/health`
+- 后端就绪检查：`http://127.0.0.1:8000/api/ready`
+- 接口文档：仅在 `dev` / `test` 环境开放 `/docs` 与 `/openapi.json`，生产环境默认关闭
+
+### 4.8 常用脚本
+
+| 脚本 | 用途 |
 |---|---|
-| 「系统管理 → 用户与授权」页的**允许自助注册**开关 | 日常开关，管理员点一下即生效 |
-| `sys_setting.registration_enabled` | 上面那个开关落库的那一行 |
-| `backend/.env` 的 `REGISTRATION_ENABLED` | 库里没有那一行时的兜底默认值 |
+| `backend/scripts/preflight.py` | 启动前检查数据库与 schema 版本；退出码 3 = 版本不符，4 = 连不上数据库 |
+| `backend/scripts/init_db.py` | 迁移建表 + 基础用户 / 账套 + 标准科目表 |
+| `backend/scripts/seed_demo.py` | 生成完整演示账套 |
+| `backend/scripts/seed_perf.py` | 生成压测数据 |
+| `backend/scripts/db_backup.py` | `pg_dump` 备份与 `--restore` 恢复 |
+| `backend/scripts/backup_to_oss.py` | 手动触发 OSS 备份 |
+| `backend/scripts/merge_book_years.py` | 将旧模型「一年一个账套」的数据合并为「一个账套多个年度」 |
+| `backend/scripts/plugin_package.py` | 生成 Ed25519 密钥、签名 `.cwp` 插件包、校验插件包 |
+| `backend/scripts/plugin_status.py` | 检查插件 worker 屏障状态 |
+| `backend/scripts/loadtest.py` | 压测脚本 |
 
-关着的时候登录页会把「注册」页签整个去掉，**不只是点了撞 403**。库里没有那一行时读 env，
-所以服务器上原有的 `REGISTRATION_ENABLED=false` 会继续生效，升级不会把注册意外打开。
+---
 
-> 兜底默认值仍然是 `False`，它与 `backend/.env.example`、`ARCHITECTURE.md` §9.5
-> 必须保持一致，改任何一处都要同步另两处。**不要为了「让文档说得通」去改成 True** ——
-> 那等于把刚收掉的口子重新打开。
+## 5. 配置说明
 
-注册只创建账号，**不授予任何账套**，注册成功也不签发 token ——
-需要管理员在「用户与授权」里分配账套。用户名限 3-32 位字母/数字/下划线，密码至少 8 位。
+所有配置都可通过环境变量覆盖。完整清单、默认值和取舍说明见 [`.env.example`](.env.example)。后端从 `backend/.env` 读取配置，因此本地开发时应把文件放在 `backend/` 目录下。
 
-### 4. 生成演示账套（推荐）
+### 5.1 关键配置
+
+| 变量 | 默认值 | 说明 |
+|---|---|---|
+| `APP_ENV` | `prod` | 运行环境。`dev` / `test` 跳过生产配置校验；未显式配置时按生产处理 |
+| `DATABASE_URL` | `postgresql+psycopg://cwq:cwq123@localhost:15432/cwq` | 数据库连接串 |
+| `JWT_SECRET` | 开发默认值 | 生产必须改为随机长串（至少 32 字节），否则拒绝启动 |
+| `JWT_ALGORITHM` | `HS256` | 只允许 `HS256` / `HS384` / `HS512` |
+| `ACCESS_TOKEN_MINUTES` | `720` | 普通用户令牌有效期 |
+| `ADMIN_TOKEN_MINUTES` | `240` | 管理员令牌上限，实际取它与全局值的较小者 |
+| `CWQ_API_WORKERS` | `2` | 后端 worker 进程数，生产与开发 supervisor 共用 |
+| `DB_POOL_SIZE` / `DB_POOL_MAX_OVERFLOW` / `DB_POOL_TIMEOUT` | `5` / `10` / `30` | 每个进程的连接池参数；实际 PG 连接数为「进程数 ×（池大小 + 溢出）」 |
+| `DB_POOL_RECYCLE` | `300` | 连接回收秒数，用于兜住云数据库 / NAT 的空闲断连 |
+| `REGISTRATION_ENABLED` | `false` | 自助注册开关；默认关闭，由管理员开号 |
+| `TRUSTED_PROXIES` | 空 | 可信反向代理 IP / CIDR。留空时只认 TCP 对端；在 nginx 后面建议设为 `127.0.0.1` |
+| `LOG_LEVEL` | `INFO` | 日志级别；生产禁止 `DEBUG` |
+| `DB_ECHO` | `false` | SQL 回显；生产禁止开启，避免把凭证金额写进日志 |
+| `IMPORT_MAX_BYTES` 等 | 20 MB 等 | Excel 导入容量上限；修改时要同步调整 nginx 的 `client_max_body_size` |
+| `INVOICE_MAX_BYTES` / `INVOICE_MAX_TOTAL_BYTES` / `INVOICE_MAX_FILES` | 20 MB / 20 MB / 60 | 发票上传限制 |
+| `INVOICE_OCR_API_URL` / `INVOICE_OCR_API_TOKEN` | PaddleOCR 地址 / 空 | OCR 兜底服务；不配置 Token 时仅处理文本型 PDF |
+| `OSS_ENDPOINT` / `OSS_ACCESS_KEY_ID` / `OSS_ACCESS_KEY_SECRET` / `OSS_BUCKET` | 空 | 阿里云 OSS 备份凭据；也可在「系统管理 → 数据安全」中配置，数据库配置优先 |
+| `BACKUP_ENABLED` / `BACKUP_INCLUDE_SYSTEM` | `true` / `true` | 定时备份开关与是否包含系统级数据 |
+| `PLUGIN_ENABLED` | `false` | 插件总开关；生产启用前请阅读插件规范与风险评估 |
+| `PLUGIN_TRUSTED_KEYS` | `{}` | `key_id -> Base64 Ed25519 公钥` 的 JSON；不要填私钥 |
+
+### 5.2 生产配置校验
+
+非 `dev` / `test` 环境下，应用启动前会拒绝以下配置：
+
+- `JWT_SECRET` 仍为默认值、长度不足 32 字节或属于常见占位符；
+- `JWT_ALGORITHM` 不是 HMAC 白名单中的算法；
+- 数据库口令仍是源码默认值；
+- 生产环境使用 `DEBUG` 日志级别；
+- 生产环境开启 `DB_ECHO`。
+
+校验失败时进程不会启动，并会一次性列出所有问题和修改方法。这一步发生在连接数据库之前，避免「库已经改过、进程才退出」。
+
+---
+
+## 6. 测试与 CI
+
+### 6.1 后端测试
+
+后端测试需要一个**独立的** PostgreSQL 测试库，库名必须以 `_test` 结尾。测试夹具会执行 `DROP SCHEMA public CASCADE`，绝不能指向开发库或生产库。
+
+创建测试库：
+
+```bash
+docker exec cwq-pg createdb -U cwq cwq_test
+```
+
+运行全量测试：
 
 ```bash
 cd backend
-.venv/bin/python scripts/seed_demo.py          # 生成
-.venv/bin/python scripts/seed_demo.py --reset  # 重建（会先删掉旧的）
-.venv/bin/python scripts/seed_demo.py --clean  # 只清理历史测试残留账套
+APP_ENV=test \
+CWQ_TEST_DATABASE_URL=postgresql+psycopg://cwq:cwq123@127.0.0.1:15432/cwq_test \
+.venv/bin/pytest
 ```
 
-生成「启明物业管理有限公司 · 启明物业 2026」账套，内容是**能直接上手看**的真实场景：
+`pytest.ini` 默认使用 `-n 6` 并行执行，每个 worker 会创建独立的测试库。调试单条用例时可追加 `-n 0` 或 `-p no:xdist`。
 
-- 期初余额 12 条（银行存款 185 万、固定资产 240 万、累计折旧 48 万…）
-- 全年 **199 张凭证**：租金收入、物业管理费、代收水电、保洁外包、计提工资、
-  办公差旅、计提折旧、缴纳税费、银行结算
-- **1~11 月已结转损益 + 已结账**，22 张结转凭证都在，可以直接看结转长什么样
-- **12 月业务已录但未结转未结账** —— 正好用来上手试「结转损益 → 结账 → 年度结转」
-- 金额全部写死，不随机，每次生成的数据完全一致，便于对着核
+### 6.2 前端测试与构建
 
-运行完会自检并打印勾稽结果：
-
-```
-2026-01 试算平衡 ✓  借=1,117,812.00 贷=1,117,812.00
-...
-资产总计                        4,950,188.00
-负债合计                        1,353,129.60
-所有者权益合计                   3,534,314.80
-  其中 本年利润(1~11月已结转)         522,314.80
-加 期末未结转损益(12月)                 62,743.60
-勾稽 资产(4,950,188.00) = 负债+权益+期末损益(4,950,188.00)  ✓
+```bash
+cd frontend
+npm run test
 ```
 
-> **12 月的资产负债表故意不平**，差额恰好等于 12 月当月损益。
-> 这是正确行为 —— 没结转的损益还没进本年利润。把 12 月结转损益并记账后即归零。
+```bash
+cd frontend
+npm run build
+```
 
-### 演示动线
+### 6.3 CI
 
-| 页面 | 看什么 |
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml) 包含六类任务：
+
+| Job | 内容 |
 |---|---|
-| `/books` | 新建账套、切账套、看每个账套结了几期 |
-| `/openings` | 期初录入：方向可逐行翻转，试算平衡实时提示 |
-| `/vouchers` | 199 张凭证；填了筛选条件就按全部期间筛，分录金额筛的是「某一行」 |
-| `/balance` | 科目余额表，顶部绿色「试算平衡 ✓」，借/贷方向正确 |
-| `/reports` → 资产负债表 | 年初余额 = 2026 期初，与期初余额录入逐条对得上 |
-| `/reports` → 利润表 | 本年累计 585,058.40，与本年利润科目一致 |
-| `/periods` | 1~11 月已结账、12 月未结账；四个期末操作都能点 |
-| `/vouchers/organize` | 断号体检与重编号（先预览差异再确认） |
-| `/print-templates` | 改纸型/页边距，右侧实时预览 |
-
+| `backend` | 全量 pytest（真实 PostgreSQL + `pg_dump` / `psql`），并断言安全护栏用例确实 PASSED、收集用例数不低于下限 |
+| `frontend` | `node --test`、测试文件发现数量校验、`vite build` |
+| `docker` | 构建后端镜像，确认 `alembic.ini` 与 `migrations/` 进入镜像 |
+| `deploy` | 用沙箱演练发布脚本 `deploy/deploy.sh` |
+| `plugin-browser` | 生产构建 / CSP、签名插件安装、双 worker 重启、用户授权闭环 |
+| `build-artifacts` | 生成后端 / 前端部署产物；依赖 `backend`、`frontend`、`plugin-browser` 全部成功 |
 
 ---
 
-## 功能清单
+## 7. 生产部署
 
-| 模块 | 路径 | 已完成 |
-|---|---|---|
-| 凭证 | `/vouchers` | 新增 / 修改 / 删除 / 查询 / 批量。**记账与反记账不在这里** —— 走「期末结账」的结账与反结账 |
-| 凭证整理 | `/vouchers/organize` | 断号体检、重编号、按日期排序重排 |
-| 凭证导入 | `/vouchers/import` | Excel 三段式：暂存 → 预览 → 确认入库 |
-| 账簿 | `/balance` `/general-ledger` `/detail-ledger` | 科目余额表 / 总账 / 明细账，含试算平衡 |
-| 报表 | `/reports` | 资产负债表 / 利润表，**每格公式可配 + 行列可增删改** |
-| 打印 | `/print-templates` | 自由模板、纸型方向可调、实时预览 |
-| 账套管理 | `/books` | 新建账套、切换账套、看结账进度 |
-| 期初余额 | `/openings` | 按科目分组录入、**借贷实时试算平衡**、Excel 导入导出 |
-| 期末结账 | `/periods` | 结转损益 / 结账 / **批量反结账** / 年度结转 |
-| 科目表 | `/subjects` | 树形维护，**每账套独立** |
-| 系统 | `/users` `/audit` | 用户授权（OWNER / ACCOUNTANT / VIEWER）、审计日志。仅管理员可见 |
-| 扩展 | `/plugins` / `/plugin/{id}` | 管理员安装签名插件、重启生效、指定使用用户；能力与用户授权分别检查。默认关闭 |
-| 数据安全 | `/data-security` | 阿里云 OSS 备份：配置 / 连通性测试 / 立即备份 / 运行历史。**仅管理员可见** |
+生产部署走 [`deploy/`](deploy/) 目录，不使用根目录的 `backend/Dockerfile`。该 Dockerfile 只用于开发 / 试验，不是生产方案。
 
----
+### 7.1 部署形态
 
-## 受信任插件（默认关闭）
+```
+GitHub Actions
+    │ 构建并产出 backend / frontend tar.gz + manifest + SHA256
+    ▼
+deploy/deploy.sh
+    │ 取产物 → 校验 SHA256 → 备份数据库 → 解包到暂存
+    │ 安装运行时依赖 → Alembic 迁移 → 切换 release → 重启 systemd → 健康检查
+    ▼
+systemd: cwq-api.service  →  preflight.py  →  start_server.py (2 workers)
+nginx:  同源反向代理 /api 与前端静态文件，TLS 终结
+```
 
-系统支持签名 `.cwp` 全栈扩展，包括后端 API、预编译前端和独立迁移。插件与宿主同进程、同操作系统权限，**没有沙箱**；只安装经人工审阅、受信任发布者签名的代码。扫描用于拦截明显危险行为，不保证任意代码安全。规范、限制和验收记录分别见 [插件规范](docs/plugin-spec.md)、[风险记录](docs/plugin-risk.md)、[验证记录](docs/plugin-verification.md)。
+发布脚本遵循几条硬规则：
 
-首次启用前先执行主迁移 `alembic upgrade head`（当前 head 为 `0028_scheduled_tasks`，包含注册表、导入批次和计划任务），在服务环境中配置 `PLUGIN_ENABLED=true`、`PLUGIN_TRUSTED_KEYS`（`key_id → base64 Ed25519 公钥` 的 JSON），并设置持久化的 `PLUGIN_ROOT`。systemd 默认工作目录下为 `backend/data/plugins`，Docker 为 `/app/data/plugins`；部署产物不包含、也不覆盖这个运行目录。Docker 应持久化挂载 `/app/data`。配置项及配额见根目录 `.env.example`。
+- 产物取不到或校验不通过，不改动现网；
+- 表结构变更只由 Alembic 负责，迁移前必须先备份数据库；
+- 备份失败就不迁移；
+- 依赖与迁移以本次产物里的文件为准，不读上一版残留；
+- 上一版保留若干个 release，回滚是切回旧目录，而不是重新构建。
 
-从仓库根目录可生成仅供本地演示的签名包；生产私钥应保存在独立签名环境，不能复制进服务器或插件目录：
+### 7.2 服务器要求
+
+- Linux（推荐 Debian 12 / Ubuntu 24.04）与 systemd；
+- PostgreSQL 16；
+- Python 3.11 与 `backend/requirements.lock` 中的运行时依赖；
+- nginx（需支持 `http2 on`，即 nginx ≥ 1.25.1）；
+- `pg_dump` / `psql`（备份与恢复使用）；
+- **不需要** Node.js、pnpm 或 pytest。
+
+### 7.3 部署步骤
 
 ```bash
-mkdir -p /tmp/cwq-plugin-demo
-backend/.venv/bin/python backend/scripts/plugin_package.py keygen \
-  --key-id demo-local --private /tmp/cwq-plugin-demo/signing.pem \
-  > /tmp/cwq-plugin-demo/public-keys.json
-backend/.venv/bin/python backend/scripts/plugin_package.py build docs/plugin-example \
-  --private /tmp/cwq-plugin-demo/signing.pem --key-id demo-local \
-  --output /tmp/cwq-plugin-demo/periodnote.cwp
-backend/.venv/bin/python backend/scripts/plugin_package.py verify \
-  /tmp/cwq-plugin-demo/periodnote.cwp \
-  --public-keys /tmp/cwq-plugin-demo/public-keys.json
+sudo deploy/deploy.sh
 ```
 
-启用插件时必须使用 supervisor 入口，使同一批 worker 继承同一个随机 generation。不要为每个 worker 各自设置 generation。systemd 和 Docker 已接入，手动演练可在 `backend/` 下运行：
+只做检查、不发布：
 
 ```bash
-CWQ_API_WORKERS=2 .venv/bin/python scripts/start_server.py --port 8000
-# 在另一个终端检查整个 worker 屏障；失败返回非零
-.venv/bin/python scripts/plugin_status.py --wait 30
+sudo deploy/deploy.sh --check-only
 ```
 
-管理员在「系统管理 → 扩展管理」上传包，安装结果是“等待重启”。**安装后默认无人获得使用授权，安装者和管理员也不例外**；通过“管理用户”搜索并选择使用者。重启整个服务并通过屏障后，已授权用户才会看到扩展。授权和撤销无需重启，后端按每次请求的当前数据库记录检查；账套读写仍检查原有账套角色。
-
-停用也需要重启。升级、卸载和清理表之前，先停用并重启全部 worker，确认没有旧 lease。升级前生成校验过的本地数据快照，成功后保持停用并保留授权；卸载撤销授权、保留业务表。表清理是单独确认操作。代码/数据库/文件系统没有跨资源原子事务，未完成操作由 journal + reconcile 检测和恢复。恢复必须保留匹配版本的签名包、公钥、registry/迁移现场及数据备份，不能把新版本快照强灌到旧版本。
-
-前端代码资产为不含业务数据、带 digest 的同源只读资源，原生 `import()` 不带 Bearer；manifest 和业务 API 则实时鉴权。不通过 query string 传 token，也不放宽现有 CSP。插件模块加载失败会展示降级页，核心记账页面仍可使用。
-
-SDK 1.2.0 支持由用户在插件页面选择目标账套、保存账套配置、上传文件、持久预览、人工确认和整批原子制证，并增加由宿主调度器按当前有效授权逐用户执行的插件定时任务。可签名运行的示例为 `docs/plugin-import-example/`；契约见 [插件规范](docs/plugin-spec.md) 和 [数据接口](docs/plugin-data.md)。
-
----
-
-## 业务口径（已定稿，代码按此实现）
-
-这几条是需求的硬约束，改动前请先看 `ARCHITECTURE.md`。
-
-1. **月度结转 = 自动生成结转损益凭证**，一张收入类、一张成本费用类，`source=CARRY_FORWARD`
-2. **报表每格公式自由可配**（柠檬云式），不是写死在代码里的模板
-3. **不做辅助核算**（无核算项目/客户/供应商维度）
-4. **不审核凭证**，只有 `未记账 UNPOSTED` / `已记账 POSTED` 两态
-5. **凭证号作废不留号** —— 删除后序号可复用，改完凭证重新打印
-6. **批量反结账** —— 从任意期间起一次解锁到最后一个已锁期间，区间凭证自动回未记账
-7. **一个账套就是一个完整的记账单元**，公司名只是账套的属性；同一家公司可以开多个账套，每个账套有独立的科目表和独立的期间
-8. **期初余额一律「借正贷负」存储**，与账内其它地方同一口径。
-   科目属性只是「通常方向」，不是强约束 —— 应收账款出现贷方余额（客户预付挂账）、
-   应交税费为负（留抵）都是真实业务，界面按行给方向开关，反方向的行标「反」。
-   存、取、Excel 导出再导入三个环节都按实际方位走，往返一次不会把方向洗掉
-
----
-
-## 数据安全：备份到阿里云 OSS
-
-界面在 **系统管理 → 数据安全**（`/data-security`，仅管理员可见）。填 OSS 参数并点「测试连接」验通后，由应用级调度器执行备份。外部调度服务每分钟调用一次 tick 接口，应用再按数据库中的计划领取到期任务。
-
-### 备份的是什么
-
-每个账套一份 **gzip JSON 逻辑快照**，外加一份系统级快照（用户、授权、审计日志、
-系统参数等不属于任何账套的表）。不用 `pg_dump` 分表，因为要的是「能把某一本书原样
-搬走」，不是「把整个库搬走」。
-
-产物长这样：
-
-```json
-{"header": {"format": "cwq-book-backup", "version": 1,
-            "scope": "book", "book_id": 3, "book_label": "某某公司/2026 年度",
-            "exported_at": "2026-10-17T03:47:12+08:00"},
- "tables": {"entry": {"columns": [...], "rows": [{...}, ...]}, ...}}
-```
-
-对应的对象键是 `acct-backup/monthly/book-3/20261001-031700.json.gz` ——
-**档位必须是第一层目录**，因为按档位清理和按目录清理是同一件事。
-键里刻意不含中文（公司名写在归档头和运行记录里，界面上看得到），
-非 ASCII 键在 `ossutil` 和各种第三方工具的日志里反复出问题。
-
-取的是哪几张表不是「有 book_id 列就算」，而是**沿外键递归到闭包**
-（`app/backup/export.py::build_table_scopes`）。原因：`report_row` / `report_col` /
-`report_cell` 自己没有 `book_id`，只有 `template_id → report_template.id`。按
-book_id 筛表的话，用户设计的那套报表版式**不在任何一个备份里，而且不报错**。
-现在账套级 = book + direct + indirect 共 19 张表，系统级 = 其余全部
-（direct 取 `book_id IS NULL`，global 取全表）。
-
-`sys_backup_run` 在排除表里（`EXCLUDED_TABLES`），避免运行记录递归膨胀。插件 registry、安装 journal、cohort 和 worker lease 也不作为可移植业务行恢复；用户插件授权仍属于 SYSTEM 快照。
-
-没有插件元数据时继续写 v1；包含插件元数据/表时写 v2，增加 digest、独立迁移 head 和实时表结构。v1 reader 保留。插件数据只在目标库已安装完全匹配的代码、迁移和表结构时允许恢复，未知插件、卸载状态及任何漂移均在写入前拒绝。详见[插件备份约束](docs/plugin-spec.md#备份与恢复)。
-
-### 分级：够格的最高一档
-
-```
-这个月还没成功过月度  ->  monthly（永久保留）
-本周里还没成功过周备份 ->  weekly （保留 365 天）
-其余                 ->  daily  （保留 30 天）
-```
-
-判重只看 `status='success'` —— **失败不算占位**。一次失败的月度备份如果算成
-「本月已留档」，接下来一个月都不会再补，月度档就悄悄空了一个月。
-
-判重用 `Asia/Shanghai`（`tier.BUSINESS_TZ`），不依赖部署机的 TZ：机器在 UTC 上
-跑，周一 00:00 UTC 是周日的 8 点，按机器时区判会整周错位。
-
-### 保留：月度是结构性的，不是配出来的
-
-`.env` 里只有 `BACKUP_KEEP_DAILY_DAYS` / `BACKUP_KEEP_WEEKLY_DAYS`，
-**月度备份没有对应配置项**。`app/backup/retention.py` 对 `tier == monthly`
-直接 `continue`（连对象列表都不列），`plan_deletions` 入口再挡一次 ——
-将来谁新写一条清理路径，也碰不到月度档。
-
-做成「保留天数 = 一个很大的数」是危险的：哪天有人觉得 3650 太大改成 1095，
-「永久」就悄悄变成了 3 年，而且没人会发现。
-
-清理按 `daily/` `weekly/` 前缀 + 对象修改时间判定，**跑完当轮备份立即执行**
-（不单独排一个清理任务）。systemd unit 里那个 `--no-prune` 不是可选的 ——
-留着过期产物不只是浪费存储费，还让人以为回溯窗口比实际更长。
-
-### 凭据只写不读
-
-`GET /system/backup` 永远不返回 AccessKey 明文，只回 `…EYID` / `…0000`
-这样的 mask 提示。改密钥只能整份重填，没有「回显」这条路
-（和「系统管理 → 外部服务」里的 OCR token 同一套规矩）。
-`OSS_PUBLIC_KEYS` 里根本没有那两个键。
-
-### 出事了怎么恢复
+如果 CI 产物已经下载到本地目录，可以完全绕开 GitHub CLI：
 
 ```bash
-# 1. 先干跑：只校验归档并报行数，一个字节都不写库
-.venv/bin/python scripts/backup_to_oss.py \
-    --restore /tmp/book-3-20261001.json.gz --restore-dry-run
-
-# 2. 确认无误再灌（整批一个事务，中途失败整体回滚）
-.venv/bin/python scripts/backup_to_oss.py \
-    --restore /tmp/book-3-20261001.json.gz
+sudo ARTIFACT_DIR=/path/to/artifacts deploy/deploy.sh
 ```
 
-`read_snapshot` 先验后跑：format / version 不认、tables 为空，一律拒绝。
-恢复是**灾难恢复，不是覆盖写** —— 往一个有数据的库里灌会撞主键并整体回滚
-（有测试锁住这个行为）。也就是说「恢复」永远是「恢复到一个空库/新环境」。
+### 7.4 关键运维文件
 
-恢复完 `_reset_sequence` 会把序列推到当前最大值之后，不然恢复之后第一张
-新凭证就会撞主键；`_ordered_rows` 会对自引用外键（`subject.parent_id`）
-做表内拓扑排序，否则多行 INSERT 逐行校验 FK 时父行还没插进去。
+| 文件 | 说明 |
+|---|---|
+| `deploy/systemd/cwq-api.service` | API 服务；启动前执行 `preflight.py`，worker 数由 `CWQ_API_WORKERS` 控制 |
+| `deploy/systemd/cwq-deploy.service` | 发布任务单元 |
+| `deploy/systemd/cwq-backup.*` / `cwq-oss-backup.*` | 数据库备份与 OSS 备份定时器 |
+| `deploy/nginx/cwq.conf` | 同源反向代理、TLS、安全响应头、上传大小限制 |
+| `deploy/tuning.md` | 连接池、worker、文件描述符等容量说明 |
 
-### 启用定时调度
+### 7.5 备份与恢复
 
-```bash
-# 先把主迁移升级到 0028_scheduled_tasks
-cd backend
-.venv/bin/alembic upgrade head
-```
-
-然后用管理员令牌调用 `POST /api/system/scheduler/secret/rotate`，将响应中的明文密钥只保存到外部调度服务的密钥配置中。外部服务每分钟请求：
-
-```text
-GET https://<域名>/api/scheduler/tick?key=<调度密钥>
-```
-
-接口只接受当前密钥或轮换期间保留的上一把密钥；数据库只保存 SHA-256 摘要，轮换完成后用 `DELETE /api/system/scheduler/secret/previous` 关闭旧密钥。提供的 Nginx 配置会关闭该路径及其末尾斜杠形式的访问日志，但云负载均衡、CDN、外部调度平台仍可能记录 URL，必须在这些位置开启查询参数脱敏。不要把密钥放进普通脚本、聊天或监控标签。
-
-tick 返回 `202` 表示本次任务领取已接受，最终结果通过 `GET /api/system/scheduler/runs` 查看。内置 OSS 备份每天北京时间 03:47 执行，沿用数据安全页面的 `backup_enabled` 开关、OSS 参数和保留策略；插件导入过期文件每小时清理一次。每次最多领取 20 个任务，同一任务租约有效时不会重复领取，错过的周期合并执行。
-
-插件任务默认关闭，管理员可通过 `GET /api/system/scheduler/tasks` 查看，并用 `PUT /api/system/scheduler/tasks/{plugin_id}/{task_name}` 传入 `{"enabled": true}` 启用。启用是全局开关；每次运行按当时仍 active 且未撤销插件授权的用户逐个执行。旧的 `cwq-oss-backup.timer` 不应再启用，否则会产生重复备份；旧的本地 pg_dump timer 仍保持禁用。
-
-### 手动跑一轮
+- 定时备份由应用内调度器执行，默认每天北京时间 03:47 触发 OSS 备份（`system:oss_backup`）。
+- 备份按日 / 周 / 月分级：日备保留 30 天，周备保留 365 天，月备永久保留。
+- 每次运行都会写入 `sys_backup_run`，失败也留痕；界面上的「数据安全」页读取的就是这张表。
+- 数据库级备份 / 恢复使用 `pg_dump` / `psql`：
 
 ```bash
 cd backend
-.venv/bin/python scripts/backup_to_oss.py --dry-run    # 只打印会传什么、会删什么
-.venv/bin/python scripts/backup_to_oss.py              # 真跑
-.venv/bin/python scripts/backup_to_oss.py --book 3 --tier monthly   # 补一份永久档
+.venv/bin/python scripts/db_backup.py > backup.sql
 ```
-
-退出码：`0` 至少一本成功；`2` 配置不全 / 没东西可备；`4` 一本都没成功。
-一轮全灭必须是非零 —— 返回 0 的表现就是「定时任务每天都是绿的」。
-
-### 接口
-
-| 方法 | 路径 | 说明 |
-|---|---|---|
-| GET | `/api/system/backup` | 读配置（**无 AccessKey 明文**）+ 开关 + 保留天数 |
-| PUT | `/api/system/backup` | 改配置（凭据留空 = 不动已存的值） |
-| POST | `/api/system/backup/test` | 连通性测试：上传一个探针对象再删掉 |
-| POST | `/api/system/backup/run` | 立即备份（后台任务 + 轮询历史，页面不靠超时猜） |
-| GET | `/api/scheduler/tick?key=...` | 外部每分钟触发应用级计划任务 |
-| GET | `/api/system/scheduler/tasks` | 管理员查看内置与插件计划任务 |
-| PUT | `/api/system/scheduler/tasks/{plugin_id}/{task_name}` | 管理员启用/停用插件计划任务 |
-| GET | `/api/system/scheduler/runs` | 管理员查看计划任务运行记录与逐用户结果 |
-| GET | `/api/system/backup/runs` | 运行历史（状态 / OSS key / 字节数 / SHA256 / 行数 / 错误全文） |
-
-五个都要求管理员。
-
-「测试连接」是**写探针再删**，不是 `head_bucket`：只读权限的 Key 在
-`head_bucket` 上是绿的，真备份时却写不进去 —— 那才是最难在事后发现的形态。
-
----
-
-## 测试
 
 ```bash
 cd backend
-
-.venv/bin/python -m pytest                      # 全量单元/接口测试；当前数量以收集与验证记录为准
-.venv/bin/python scripts/demo_e2e.py            # 69 项端到端流程
-.venv/bin/python scripts/demo_modules.py        # 53 项模块冒烟
-node onboard.mjs                                # 19 步浏览器开户全流程（需前后端都起着）
-node report_design.mjs                          # 7 步浏览器报表设计器（需前后端都起着）
-
-cd ../frontend && npm run test                  # 全量前端测试（node --test）
+.venv/bin/python scripts/db_backup.py --restore --file backup.sql
 ```
 
-- 插件专项及完整回归命令见 [验证记录](docs/plugin-verification.md)。真实浏览器演练使用专用 `*_plugin_browser_test` 库和临时签名密钥，不能传业务库连接串。
-- pytest 用**独立测试库** `cwq_test`，每个用例一个全新账套，绝不碰开发库
-- 两个 demo 脚本每次运行自建 uuid 账套，可以反复跑
-- `onboard.mjs` 跑真实浏览器：新建账套 → 初始化两步向导 → 录期初（含反方向余额）
-  → 试算平衡 → 保存回读 → 导出再导入 → 下载文件鉴权 → 拖拽磁贴排序并验证刷新后仍在
-- 跑完用 `seed_demo.py --clean` 收掉测试账套
+恢复前脚本会检查输入是否像真正的 `pg_dump` 输出，并使用单事务执行，避免留下「恢复了一半」的数据库。
 
 ---
 
-## 目录结构
+## 8. 插件扩展
 
+插件系统默认关闭。启用前请阅读：
+
+- [插件开发总览](docs/plugin-overview.md)
+- [Manifest、权限与运行时参考](docs/plugin-spec.md)
+- [快速开始](docs/plugin-guide.md)
+- [插件数据与导入 API](docs/plugin-data.md)
+- [插件风险说明](docs/plugin-risk.md)
+- [插件验收与排查](docs/plugin-verification.md) / [troubleshooting](docs/plugin-troubleshooting.md)
+
+### 8.1 插件能做什么
+
+- 提供后端 HTTP 接口和前端页面；
+- 创建并维护插件自己的数据表；
+- 读取当前用户有权访问的账套与科目；
+- 接收文件、解析为凭证草稿，由用户确认后整批提交；
+- 监听宿主事件（当前支持期末结账）；
+- 声明由外部 tick 驱动的周期任务。
+
+### 8.2 权限模型
+
+插件必须在 `plugin.json` 中声明 capability，未声明的能力不会出现在运行上下文中：
+
+`book:read`、`book:write`、`ledger:read`、`subject:read`、`voucher:write`、`plugin_data:rw`、`audit:write`、`settings:rw`、`upload:read`、`import:rw`。
+
+插件授权与账套权限是两层独立判断：管理员决定谁可以使用插件，账套角色决定该用户能读写哪个账套。
+
+### 8.3 打包与安装
+
+生成 Ed25519 密钥：
+
+```bash
+cd backend
+.venv/bin/python scripts/plugin_package.py keygen \
+  --private /secure/plugin-key.pem \
+  --key-id local-dev
 ```
-backend/
-  app/
-    accounting/     # 业务服务：凭证、期间、结转、整理、导入
-      vouchers.py   #   凭证 CRUD + 记账/反记账 + 查询
-      periods.py    #   结账、批量反结账、结转损益、年度结转
-      organize.py   #   整理凭证（两阶段改号）
-      importer.py   #   Excel 导入（三段式）
-    ledger/         # 账簿聚合引擎 —— 全系统唯一的算账逻辑
-      engine.py     #   四原语 + 上卷
-      queries.py    #   总账 / 明细账 / 余额表 / 试算平衡
-    reports/        # 报表公式引擎（自由配公式）
-    printing/       # 打印模板引擎（HTML+CSS @page）
-    backup/         # 账套快照 → OSS：分级 / 保留清理 / v1、v2 导出与恢复
-    plugins/        # 签名、安装 journal、worker 屏障、SDK、授权、独立迁移
-    api/            # HTTP 层，只做参数转换和错误翻译
-    models/         # 宿主 ORM 和插件注册/授权/运行记录
-    core/           # 配置、连接、鉴权、初始化 SQL
-    seed/           # 标准科目表、内置报表模板
-  scripts/          # seed_demo.py 演示数据 + demo_e2e/demo_modules 端到端脚本
-                   # + db_backup.py（pg_dump）+ backup_to_oss.py（账套快照）
-  tests/            # pytest
-frontend/
-  src/views/        # 按业务模块分目录
-  src/api/          # axios 封装，token 拦截器
+
+签名插件包：
+
+```bash
+cd backend
+.venv/bin/python scripts/plugin_package.py build /path/to/plugin-source \
+  --private /secure/plugin-key.pem \
+  --key-id local-dev \
+  --output /path/to/plugin.cwp
 ```
 
-## 技术选型理由
+校验插件包：
 
-- **PostgreSQL**：会计护栏（结账写保护、借贷平衡、冗余列同步）全部落在触发器里。
-  绕过 API 直接改库也改不动，这是财务系统最需要的性质。
-- **Decimal 而非 float**：金额绝不能用浮点。
-- **期初余额是推导值**：平时不物化任何快照，反结账只要删快照即可自动恢复可写。
-  这是「批量反结账」能做到一键完成的前提。
+```bash
+cd backend
+.venv/bin/python scripts/plugin_package.py verify /path/to/plugin.cwp \
+  --key-id local-dev \
+  --public-key <Base64 公钥>
+```
+
+安装时由管理员在「系统管理 → 扩展管理」上传 `.cwp`，配置 `PLUGIN_TRUSTED_KEYS` 后重启服务，再授权用户。插件启用后，`dev.sh` 与生产环境都会走 supervisor 启动器。
+
+> 插件是运行在宿主进程内的受信任代码，签名和 SDK 约束用于控制发布来源与误装风险，**不是安全沙箱**。只安装经过内部审阅的插件包。
+
+---
+
+## 9. 安全与数据边界
+
+### 9.1 认证与权限
+
+- 口令使用 PBKDF2-HMAC-SHA256（240,000 次迭代）加随机盐存储。
+- JWT 为服务端无状态令牌，但用户表保存 `token_version`；重置口令或停用账号会立即作废该用户此前签发的所有令牌。
+- 账套角色采用白名单判定：只有 `OWNER`、`ACCOUNTANT` 可写，`VIEWER` 及任何无法识别的角色值一律按只读处理。
+- 管理员可查看全量审计日志；普通会计不可访问。
+- 登录失败按账号锁定，同时按来源 IP 做软节流（429 + `Retry-After`），默认不做 IP 硬锁，避免 NAT 环境下误伤整个办公网。
+
+### 9.2 数据库护栏
+
+会计不变量不依赖前端按钮，最终由 PostgreSQL 触发器与约束保证：
+
+- 凭证借贷必须平衡，分录金额不得为 0（负数合法，用于红字冲销）；
+- 已结账期间拒绝任何凭证 / 分录写入；
+- 已记账凭证不可随意修改或删除；
+- 科目必须为末级才能挂分录，科目树不能有环；
+- 分录的账套与期间冗余列由触发器维护，不允许自行漂移；
+- 错误的角色值无法写入 `sys_user_book`。
+
+### 9.3 敏感数据
+
+- `data/invoices/` 保存发票原件和解析结果，含购销方税号等敏感信息，已被 `.gitignore` 排除。
+- `data/plugins/` 保存插件包与插件数据，必须位于持久数据盘；升级主程序不得覆盖或清空。
+- 备份产物包含完整账套数据，应按生产数据同等保护；OSS 凭据不要提交到仓库。
+- SQL 回显、调试日志、备份口令都可能泄露数据，生产环境已通过启动校验禁止相关配置。
+
+### 9.4 错误与审计
+
+- 每个请求生成或透传 `X-Request-ID`，响应头和日志使用同一个请求号。
+- 数据库约束类错误返回可读中文提示；非约束类错误只返回脱敏提示与请求号，详细信息留在服务端日志。
+- 登录失败、数据库护栏拒绝、结账 / 反结账、凭证删除和修改等关键路径都会留痕。
+
+---
+
+## 10. 文档索引
+
+| 文档 | 内容 |
+|---|---|
+| [`ARCHITECTURE.md`](ARCHITECTURE.md) | 详细架构、账务模型、口径约定与设计取舍 |
+| [`docs/plugin-overview.md`](docs/plugin-overview.md) | 插件开发总览 |
+| [`docs/plugin-spec.md`](docs/plugin-spec.md) | Manifest、capability、运行时与定时任务契约 |
+| [`docs/plugin-guide.md`](docs/plugin-guide.md) | 从零创建第一个插件 |
+| [`docs/plugin-data.md`](docs/plugin-data.md) | 插件数据表与导入 API |
+| [`docs/plugin-risk.md`](docs/plugin-risk.md) | 插件安全边界与风险 |
+| [`docs/plugin-verification.md`](docs/plugin-verification.md) | 插件验收流程 |
+| [`docs/plugin-troubleshooting.md`](docs/plugin-troubleshooting.md) | 插件常见问题 |
+| [`deploy/tuning.md`](deploy/tuning.md) | 部署容量与调优 |
+| [`压测基线报告_2026-10-15.md`](压测基线报告_2026-10-15.md) | 性能基线与压测方法 |
+| [`项目审计报告_2026-10-17.md`](项目审计报告_2026-10-17.md) | 最近一次项目审计记录 |
+
+---
+
+## 许可证
+
+本仓库未附带开源许可证文件。在获得明确授权前，请勿将代码、数据或备份产物对外分发。
