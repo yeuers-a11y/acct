@@ -263,6 +263,41 @@ def test_伪造凭证拦下来之后正常的重新结转仍然可用(
     assert db.get(Voucher, forged_id) is None, "前置：伪造凭证已被人工删掉"
 
 
+def test_有来源不明的凭证时连系统自己生成的那张也不删(
+    db, book, periods, subjects, admin_user, make_voucher
+):
+    """未知来源必须在任何删除之前报错，不能只跳过那张伪造凭证。"""
+    make_voucher("2026-01-10", dr=[("5001", 1000, "收入")],
+                 cr=[("1002", 1000, "收款")], posted=True)
+    period = _period(db, book, 1)
+    db.commit()
+
+    svc.carry_forward_profit(db, book.id, period, admin_user)
+    db.expire_all()
+    system = db.scalars(select(Voucher).where(
+        Voucher.period_id == period.id, Voucher.source == CARRY)).all()
+    assert len(system) == 1, "前置：应当有一张系统生成的结转凭证"
+    system_id, system_no = system[0].id, system[0].voucher_no
+
+    forged = _forge(db, book, admin_user, subjects)
+    forged_id = forged.id
+
+    with pytest.raises(ValueError, match="来源不明"):
+        svc.carry_forward_profit(db, book.id, period, admin_user)
+    db.flush()
+    db.expire_all()
+
+    still = db.get(Voucher, system_id)
+    assert still is not None, \
+        "系统自己生成的那张结转凭证被删掉了 —— fail closed 不是「删有把握的那几张」"
+    assert still.voucher_no == system_no
+    assert db.get(Voucher, forged_id) is not None, "伪造凭证被删掉了"
+    # 一张都没重建：结转是停下来的，不是「结了但没成功」
+    assert set(db.scalars(select(Voucher.id).where(
+        Voucher.period_id == period.id, Voucher.source == CARRY))) == {
+        system_id, forged_id}, "结转停下来之后不该多出或删掉任何结转凭证"
+
+
 def test_系统自己生成的结转凭证可以被正常重新结转(
     db, book, periods, subjects, admin_user, make_voucher
 ):

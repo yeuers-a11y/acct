@@ -1,7 +1,8 @@
 """插件建凭证这条路的回归：F40（``ctx.voucher_create`` 永远 500）、
 F41（插件建凭证绕过了自动编号/插入位/日期序三道约束）。
 
-**纯函数用例直接跑**；带 DB 的端到端用例在最终串行收口的隔离库中真实执行。
+**载荷里的科目 id 取自夹具**：科目 id 是全局序列，写死的 1/2 只在「本账套
+恰好第一个装科目表」时成立 —— 所以连守卫生效这几条也要带 ``subjects`` 夹具。
 """
 from __future__ import annotations
 
@@ -14,18 +15,35 @@ from app.models import UserBook
 from app.plugins import public_api
 from tests.plugin_fixtures import plugin_env  # noqa: F401  （插件夹具不是 conftest）
 
-#: 本阶段禁跑数据库用例（F40/F41 的端到端回归留给最终串行收口）。
 
-def _payload(**extra) -> dict:
+def _payload(subjects, **extra) -> dict:
+    """插件建凭证的载荷。
+
+    **科目 id 必须取自夹具，不能写死。** 科目 id 是**全局序列**：写死的 1/2
+    只在「本账套恰好是本库里第一个装科目表的那本」时才对得上 —— 换个执行
+    顺序（前面有别的用例先建了账套），1/2 就是**别家账套**的科目，宿主按
+    「账套 + 年度」校验，会拒成「科目不存在或已停用」。
+    """
     payload = {
         "voucher_date": "2026-03-01",
         "entries": [
-            {"subject_id": 1, "direction": "DEBIT", "amount": "10.00", "summary": "x"},
-            {"subject_id": 2, "direction": "CREDIT", "amount": "10.00", "summary": "x"},
+            {"subject_id": subjects["1001"].id, "direction": "DEBIT",
+             "amount": "10.00", "summary": "x"},
+            {"subject_id": subjects["5001"].id, "direction": "CREDIT",
+             "amount": "10.00", "summary": "x"},
         ],
     }
     payload.update(extra)
     return payload
+
+
+# --------------------------------------------------------------------------- 载荷里的科目从哪来
+
+
+def test_载荷里的科目取自夹具而不是写死的1和2(subjects):
+    """把「载荷的科目来自夹具」钉死 —— 写死 1/2 的老载荷换个执行顺序就废。"""
+    ids = {e["subject_id"] for e in _payload(subjects)["entries"]}
+    assert ids == {subjects["1001"].id, subjects["5001"].id}
 
 
 # --------------------------------------------------------------------------- F40 · 不再调 API 层的 create
@@ -49,34 +67,37 @@ def test_单张与批量走同一个实现():
 # --------------------------------------------------------------------------- F41 · 自动编号与插入位
 
 
-def test_不许指定凭证号():
+def test_不许指定凭证号(subjects):
     """宿主 REST 新增与导入批次都不采信客户端的凭证号（号一律自动生成）。
     插件这条路原来原样透传 —— 一张「银0001」就能让该期间混用凭证字，
     于是既不能记账也不能结账。"""
     with pytest.raises(HTTPException) as exc:
-        public_api._plugin_voucher(None, None, None, _payload(voucher_no="银0001"), "凭证")
+        public_api._plugin_voucher(None, None, None,
+                                    _payload(subjects, voucher_no="银0001"), "凭证")
     assert exc.value.status_code == 400
     assert "自动编号" in str(exc.value.detail)
 
 
-def test_不许指定插入位置():
+def test_不许指定插入位置(subjects):
     with pytest.raises(HTTPException) as exc:
-        public_api._plugin_voucher(None, None, None, _payload(insert_after=7), "凭证")
+        public_api._plugin_voucher(None, None, None,
+                                    _payload(subjects, insert_after=7), "凭证")
     assert exc.value.status_code == 400
     assert "自动编号" in str(exc.value.detail)
 
 
-def test_批量里报的是第几张():
+def test_批量里报的是第几张(subjects):
     with pytest.raises(HTTPException) as exc:
-        public_api._plugin_voucher(None, None, None, _payload(voucher_no="银0001"),
+        public_api._plugin_voucher(None, None, None,
+                                    _payload(subjects, voucher_no="银0001"),
                                     "第 3 张凭证")
     assert "第 3 张凭证" in str(exc.value.detail)
 
 
-def test_合法的载荷过得了校验这一关():
+def test_合法的载荷过得了校验这一关(subjects):
     """守卫只挡那两件事：合法载荷不该在这里被拒（真正建凭证要连库）。"""
     try:
-        public_api._plugin_voucher(None, None, None, _payload(), "凭证")
+        public_api._plugin_voucher(None, None, None, _payload(subjects), "凭证")
     except HTTPException as exc:
         # 走到了建凭证那一步（那里会因缺 db/book 报错），说明校验这一关过了。
         assert exc.status_code == 400, exc.detail
@@ -87,7 +108,7 @@ def test_合法的载荷过得了校验这一关():
         raise AssertionError("守卫不在预期位置：合法载荷不该在这里成功返回")
 
 
-# --------------------------------------------------------------------------- 端到端（本阶段不跑）
+# --------------------------------------------------------------------------- 端到端
 
 
 def test_插件建一张真凭证(client, auth, plain_auth, plain_user, book, db, subjects, plugin_env):
@@ -113,7 +134,7 @@ def test_插件建一张真凭证(client, auth, plain_auth, plain_user, book, db
     db.add(UserBook(user_id=plain_user.id, book_id=book.id, role="ACCOUNTANT"))
     db.commit()
     r = client.post(f"/api/plugins/{pid}/one", headers=plain_auth,
-                    params={"book_id": book.id}, json=_payload())
+                    params={"book_id": book.id}, json=_payload(subjects))
     assert r.status_code == 200, r.text
     assert r.json()["voucher_no"], r.text
 
@@ -143,6 +164,6 @@ def test_插件批量建凭证不许带凭证号(client, auth, plain_auth, plain
     db.commit()
     r = client.post(f"/api/plugins/{pid}/one", headers=plain_auth,
                     params={"book_id": book.id},
-                    json={"rows": [_payload(voucher_no="银0001")]})
+                    json={"rows": [_payload(subjects, voucher_no="银0001")]})
     assert r.status_code == 400, r.text
     assert "自动编号" in str(r.json()["detail"])
