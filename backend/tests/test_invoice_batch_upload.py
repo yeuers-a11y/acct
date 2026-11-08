@@ -13,6 +13,7 @@
 """
 from __future__ import annotations
 
+import ctypes
 import io
 import pathlib
 import time
@@ -88,13 +89,29 @@ def test_一份合并PDF按页拆成多张发票(db, store, configured, admin_us
 
 
 def _blank_pdf_bytes() -> bytes:
-    """一页纯白：合并件里夹的封面/装订页就是这样 —— 没有发票号码。"""
+    """纯白占位不落记录；有文字的非发票封面另见 _cover_pdf_bytes。"""
     doc = pdfium.PdfDocument.new()
     doc.new_page(595, 842)
     buf = io.BytesIO()
     doc.save(buf)
     doc.close()
     return buf.getvalue()
+
+
+def _cover_pdf_bytes() -> bytes:
+    """用已有 PDF 库生成有文字、没有发票号码的封面，不伪装成纯白页。"""
+    text = "Expense reimbursement cover sheet - Administration department"
+    with pdfium.PdfDocument.new() as doc:
+        page = doc.new_page(595, 842)
+        obj = pdfium.raw.FPDFPageObj_NewTextObj(doc, b"Helvetica", 16)
+        buf = (ctypes.c_ushort * (len(text) + 1))(*map(ord, text), 0)
+        assert pdfium.raw.FPDFText_SetText(obj, buf)
+        pdfium.raw.FPDFPageObj_Transform(obj, 1, 0, 0, 1, 72, 760)
+        pdfium.raw.FPDFPage_InsertObject(page, obj)
+        assert pdfium.raw.FPDFPage_GenerateContent(page)
+        out = io.BytesIO()
+        doc.save(out)
+        return out.getvalue()
 
 
 def _merge(parts: list[bytes]) -> bytes:
@@ -112,7 +129,7 @@ def _merge(parts: list[bytes]) -> bytes:
 
 def test_合并PDF里的非发票页可以忽略(db, store, configured, admin_user):
     """封面/装订页本来就没有发票号码。点名忽略后整批照常能确认。"""
-    merged = _merge([_blank_pdf_bytes(), _pdf_bytes("inv_a.pdf"), _pdf_bytes("inv_b.pdf")])
+    merged = _merge([_cover_pdf_bytes(), _pdf_bytes("inv_a.pdf"), _pdf_bytes("inv_b.pdf")])
     batch = service.create_batch(db, configured.id, admin_user, [("带封面的合并件.pdf", merged)])
     preview = service.preview_batch(db, batch)
     assert preview["total"] == 3, "三页三条记录，封面页不该被悄悄丢掉"
@@ -124,6 +141,16 @@ def test_合并PDF里的非发票页可以忽略(db, store, configured, admin_us
     assert recomputed["error_count"] == 0, "封面被点名忽略后不该再拦下整批"
     assert recomputed["ignored_count"] == 1
     assert {row["status"] for row in recomputed["invoices"]} == {"READY", "IGNORED"}
+
+
+def test_合并件里的纯白页不落成记录但后面的页码不前移(db, store, configured, admin_user):
+    """D2 的空白占位不落记录，但必须保留其后发票的原 PDF 页码。"""
+    merged = _merge([_blank_pdf_bytes(), _pdf_bytes("inv_a.pdf"), _pdf_bytes("inv_b.pdf")])
+    batch = service.create_batch(db, configured.id, admin_user, [("夹着空白页.pdf", merged)])
+    assert batch.total == 2, "纯白页不是发票页，不该占一条记录"
+    records = sorted(batch.invoices, key=lambda r: r.page_index)
+    assert [r.page_index for r in records] == [1, 2], "页码是 PDF 的真实页号，不能前移"
+    assert [r.invoice_no for r in records] == ["24417000000011111111", "24417000000022222222"]
 
 
 def test_忽略的页不生成凭证(db, store, configured, admin_user):
@@ -496,7 +523,7 @@ def test_重开批次仍报得出几张被忽略(client, auth, configured, store
     既不在可生成里也不在异常里，像凭空多出来的一页。
     """
     created = _post_files(client, configured, auth, [
-        ("带封面的合并件.pdf", _merge([_blank_pdf_bytes(), _pdf_bytes("inv_a.pdf")])),
+        ("带封面的合并件.pdf", _merge([_cover_pdf_bytes(), _pdf_bytes("inv_a.pdf")])),
     ])
     assert created.status_code == 201, created.text
     batch_id = created.json()["id"]
