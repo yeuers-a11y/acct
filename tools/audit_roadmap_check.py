@@ -1,8 +1,6 @@
 #!/usr/bin/env python3
 """§7 路线图 50 项终审：逐项找**可复现的代码证据**。
 
-配套文档：``docs/audit-remediation-2026-10-25.md``
-
 用法（仓库根）::
 
     python3 tools/audit_roadmap_check.py

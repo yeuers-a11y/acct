@@ -246,9 +246,6 @@ python3 tools/audit_plugin_sandbox_recheck.py --mutate
 cd backend && .venv/bin/python scripts/data_health_check.py
 ```
 
-逐条落点与机制偏离见 [`docs/audit-remediation-2026-10-25.md`](docs/audit-remediation-2026-10-25.md)，
-存量数据体检的用法与退出码含义见该文档 §1.1。
-
 ---
 
 ## 五、仓库结构
@@ -783,7 +780,6 @@ CWQ_CDN_UPLOAD=1   # 发布时把 dist/assets/ 传到 OSS
 | 文档 | 内容 |
 | --- | --- |
 | [`ARCHITECTURE.md`](ARCHITECTURE.md) | 架构细节（很长，按模块逐层展开） |
-| [`docs/audit-remediation-2026-10-25.md`](docs/audit-remediation-2026-10-25.md) | **2026-10-25 审计报告的修复验收记录**：45 条发现 + 路线图 50 项的逐条落点、机制偏离、明确未做项，以及两条可复现的取证命令 |
 | [`deploy/cloudflare.md`](deploy/cloudflare.md) | **部署到 CDN（Cloudflare 形态）**：缓存规则、必关开关、真实 IP 还原、已知限制 |
 | [`deploy/esa-mtls.md`](deploy/esa-mtls.md) | **阿里云 ESA 回源双向校验（mTLS）**：源站侧配置、控制台步骤、切换与回滚、真实 IP 还原、实测结论 |
 | [`docs/plugin-overview.md`](docs/plugin-overview.md) | 插件开发总览与快速开始 |
