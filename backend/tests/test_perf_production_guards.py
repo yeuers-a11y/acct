@@ -191,6 +191,53 @@ def test_并发上限是可配的():
     assert "CWQ_API_MAX_REQUESTS" in src
 
 
+# --------------------------------------------------------------------- worker 回收
+
+
+def test_worker回收不会卡死在关闭里():
+    """``--timeout-graceful-shutdown`` 必须给 —— 这是 2026-11-08 生产挂死的根因。
+
+    到了 ``--limit-max-requests``，uvicorn 走**优雅关闭**：停止收新连接，
+    等所有连接自己关完。连接关不完（客户端半关、socket 里还压着没读走的
+    请求数据、或有长请求在途），它就**永远**等下去。
+
+    2026-11-08 生产就是这么挂的：两个 worker 先后到点，都卡在
+    ``Waiting for connections to close``（140 个 CLOSE-WAIT），
+    进程还在、端口还在、systemd 也说 running，但**没有 worker 再应答** ——
+    静态页面照常，接口全部超时。
+
+    supervisor 救不了场：它只在进程**退出**时才换 worker
+    （``keep_subprocess_alive`` 判的是 ``is_alive``），卡住不退出就永远不被换。
+    它那个健康检查也救不了 —— 它 ping 的是子进程里另一个守护线程，
+    事件循环卡住时那个线程照样答。
+
+    这个超时的作用就是把「等不到就强退」变成确定的事：
+    超时 → 取消在途任务 → 进程退出 → supervisor 换上新 worker。
+    """
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("cwq_start_server", START_SERVER)
+    launcher = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(launcher)
+
+    uvicorn_cmd = launcher.launch_command("uvicorn", host="127.0.0.1", port=8000, workers=2)
+    assert "--timeout-graceful-shutdown" in uvicorn_cmd, (
+        "uvicorn 没有 --timeout-graceful-shutdown —— worker 到点回收时可能永远卡在"
+        f"关闭里，整个 API 挂死且不会被自动换掉：{uvicorn_cmd}")
+
+    # gunicorn 那条路是同一件事的另一个名字，写出来才能被这条用例守住。
+    gunicorn_cmd = launcher.launch_command("gunicorn", host="127.0.0.1", port=8000, workers=2)
+    assert "--graceful-timeout" in gunicorn_cmd, (
+        f"gunicorn 没有 --graceful-timeout：{gunicorn_cmd}")
+
+
+def test_优雅退出超时是可配的():
+    """超时值要能从 .env 调 —— 机器的负载不一样，最长请求也不一样。"""
+    src = START_SERVER.read_text(encoding="utf-8")
+    assert "CWQ_API_GRACEFUL_TIMEOUT" in src, (
+        "优雅退出超时应可以用环境变量调 —— 写死就是又一个随手写的数字")
+
+
 # --------------------------------------------------------------------- tmpfs 备份
 
 
