@@ -133,7 +133,8 @@ _DESC_LEDGER = (
     "读取一张共享卡的**账面侧资金线**：各成员账套登记科目上的逐笔分录，"
     "带每一笔之后该科目在本账的余额，以及逐期的期初、借方、贷方、期末。"
     "期初来自宿主账簿引擎；某本账启用期间之前没有数据时，显示的是账套期初"
-    "接入，不是银行支出。只读。"
+    "接入，不是银行支出。**不需要先上传对账单** —— 账面侧取的是账上那一本；"
+    "没有对账单时 bank_available=false、银行侧为空。只读。"
 )
 
 _DESC_CANDIDATES = (
@@ -144,7 +145,8 @@ _DESC_CANDIDATES = (
 )
 
 _DESC_RECONCILE = (
-    "优先用这个工具查看一张跨账套资金卡的整体对账情况。它把银行侧与账面侧各自的收支、余额与"
+    "优先用这个工具查看一张跨账套资金卡的整体对账情况（**这张卡要已有对账单**；"
+    "没有对账单时用 get_shared_card_ledger_line 读账面侧）。它把银行侧与账面侧各自的收支、余额与"
     "断点，以及差额、还没配上候选的笔数。只读，不落库。"
     "它给的是差异的**位置**，不是账实差错的结论 —— 账面侧是各账套登记科目的"
     "合计，不等于这张卡的应有余额。"
@@ -218,10 +220,12 @@ def get_shared_card_ledger_line(
                      "（issues 里是具体位置）—— 缺锚点的期间期末显示为未知，不补零。")
     # **只认这个插件版本给的标志**：旧版插件（2.4.x / 2.5.0）根本不回这个字段，
     # 用 `not ...` 判会把「没这个字段」当成「银行侧是空的」—— 对有对账单的卡
-    # 说谎。
+    # 说谎。标志是「有没有可读流水」，不是「上传没上传」：上传了但解析出 0 行
+    # 也是空的，话要两种成因都说得对。
     if payload.get("bank_available") is False:
-        notes.append("这张卡**还没有上传对账单**：上面读到的只是**账上那一本**"
-                     "（账面侧），银行侧是空的 —— 没有可对的对象，两侧差异无从谈起。")
+        notes.append("这张卡**没有可读的对账单流水**（还没上传，或上传的文件"
+                     "没有解析出流水行）：上面读到的只是**账上那一本**（账面侧），"
+                     "银行侧是空的 —— 没有可对的对象，两侧差异无从谈起。")
     if total:
         notes.append(f"共 {total} 笔，本次返回第 {payload.get('page')} 页。")
     else:
@@ -230,6 +234,8 @@ def get_shared_card_ledger_line(
         SharedCardLedgerLineResult, caliber="shared_card_ledger_line", notes=notes,
         card=payload.get("card") or {},
         members=payload.get("members") or [],
+        # 缺键（旧版插件）按「有」算 —— 见上面注释。
+        bank_available=payload.get("bank_available") is not False,
         periods=periods,
         bridges=payload.get("bridges") or [],
         summary={"chain_ok": bool(summary.get("chain_ok")),

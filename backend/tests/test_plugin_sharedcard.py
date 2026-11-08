@@ -2195,19 +2195,24 @@ def test_没有对账单的卡也能读账面资金线(shared, client, auth, db,
     card_id = _card_with_members(shared, client, auth, cash_subjects)
     first = cash_subjects[0]
     maker = build_voucher_factory(db, first["book"], admin_user)
+    # 先在 8 月记一笔：九月那笔的余额得是**从期初滚下来的**，不是回显本笔金额。
+    august = Decimal("30000000.00")
+    maker("2026-08-15", dr=[(first["cash"].code, august, "记八月的收款")],
+          cr=[(first["counter"].code, august, "记八月的收款")])
     amount = Decimal("50000000.00")
     maker("2026-09-15", dr=[(first["cash"].code, amount, "记卡上的收款")],
           cr=[(first["counter"].code, amount, "记卡上的收款")])
 
     line = _json(client.get(shared + f"/cards/{card_id}/ledger-line", headers=auth))
-    assert line["total"] == 1, line
-    row = line["rows"][0]
-    assert row["period"] == "2026-09", row
+    assert line["total"] == 2, line
+    # **期间来自账套自己的会计期间**，不是银行流水的月份（这张卡没有银行流水）。
+    assert [p["month"] for p in line["periods"]] == [f"2026-{m:02d}" for m in range(1, 13)], line["periods"]
+    row = next(item for item in line["rows"] if item["period"] == "2026-09")
     assert row["summary"] == "记卡上的收款", row
     assert row["direction"] == "DEBIT", row
     assert row["amount"] == "50000000.00", row
-    assert row["book_balance"] == "50000000.00", row
-    assert line["summary"]["entry_count"] == 1, line["summary"]
+    assert row["book_balance"] == "80000000.00", row
+    assert line["summary"]["entry_count"] == 2, line["summary"]
     # 银行侧是空的 —— 得说清「没有可对的对象」，不能让 AI 以为核对过了。
     assert line["bank_available"] is False, line
 
@@ -2241,6 +2246,19 @@ def test_没有对账单的卡也能只读其中一本账(shared, client, auth, 
     assert line["summary"]["chain_ok"] is True, line["summary"]
 
 
+def test_只读一本账时指到非成员账套要说清楚(shared, client, auth, cash_subjects,
+                                          outsider_book):
+    """``book_id`` 指的不是成员账套 —— 直说，别回「先去登记账套与科目」。
+
+    那句是给「一张卡什么都没登记」的；指错了账套时它会把查错方向带偏。
+    """
+    card_id = _card_with_members(shared, client, auth, cash_subjects)
+    response = client.get(shared + f"/cards/{card_id}/ledger-line", headers=auth,
+                          params={"book_id": outsider_book.id})
+    assert response.status_code == 422, response.text
+    assert "不是这张卡的成员账套" in response.json()["detail"], response.text
+
+
 def test_有对账单时账面资金线照旧且银行侧算数(shared, client, auth, db, admin_user,
                                      loaded, cash_subjects):
     """**有对账单**时这条线照旧 —— 这次只是给它加了一条「没有对账单」的路。
@@ -2256,7 +2274,11 @@ def test_有对账单时账面资金线照旧且银行侧算数(shared, client, 
     line = _json(client.get(shared + f"/cards/{loaded['card_id']}/ledger-line",
                              headers=auth))
     assert line["total"] == 1, line
+    # **有对账单时期间来自银行流水**（含首月前一个月），不是账套的全年期间。
+    assert [p["month"] for p in line["periods"]] == ["2026-08", "2026-09"], line["periods"]
     assert line["rows"][0]["period"] == "2026-09", line["rows"][0]
+    assert line["rows"][0]["amount"] == "50000000.00", line["rows"][0]
+    assert line["rows"][0]["book_balance"] == "50000000.00", line["rows"][0]
     assert line["summary"]["entry_count"] == 1, line["summary"]
     # 银行侧有流水 —— 这个标志必须是真的。
     assert line["bank_available"] is True, line

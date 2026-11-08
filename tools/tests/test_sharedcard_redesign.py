@@ -148,6 +148,18 @@ class ContinuousProjectionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "没有流水"):
             audit.build_model(data)
 
+    def test_book_only_model_leaves_bank_side_unknown(self):
+        """只读账面侧时银行侧空着 —— 不许把空当 0，也不许宣称连续性。"""
+        data = snapshot()
+        data["rows"] = []
+        model = audit.build_model(data, allow_empty_bank=True)
+        summary = model["summary"]
+        self.assertEqual(summary["transactions"], 0)
+        self.assertIsNone(summary["opening_inferred"])
+        self.assertIsNone(summary["closing_observed"])
+        self.assertIsNone(summary["first_date"])
+        self.assertFalse(summary["chain_ok"])
+
     def test_ledger_rolls_from_authoritative_opening_and_keeps_unposted(self):
         model = audit.build_model(ledger_snapshot())
         ledger = model["ledger"]

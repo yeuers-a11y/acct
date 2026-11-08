@@ -246,7 +246,8 @@ def test_账面资金线带每笔之后的余额(shared, client, auth, ctx, book
     # 关键口径必须写着：合计不等于这张卡的应有余额。
     assert any("不等于这张卡" in note or "合计" in note for note in body["notes"]), body["notes"]
     # **有对账单时不能说「银行侧是空的」** —— 那句话只在真没上传对账单时说。
-    assert not any("还没有上传对账单" in note for note in body["notes"]), body["notes"]
+    assert body["bank_available"] is True, body
+    assert not any("没有可读的对账单流水" in note for note in body["notes"]), body["notes"]
 
 
 def test_没有对账单的卡也能读账面明细账(shared, client, auth, ctx, db, admin_user,
@@ -260,20 +261,43 @@ def test_没有对账单的卡也能读账面明细账(shared, client, auth, ctx
     card_id = _card_with_members(shared, client, auth, cash_subjects)
     first = cash_subjects[0]
     maker = build_voucher_factory(db, first["book"], admin_user)
-    amount = Decimal("50000000.00")
+    # **带角分**：整元金额挡不住「丢分 / 四舍五入到元」那类错。
+    amount = Decimal("1234.56")
     maker("2026-09-15", dr=[(first["cash"].code, amount, "记卡上的收款")],
           cr=[("2202", amount, "记卡上的收款")])
+    # 第二笔只验余额是**滚出来的**，不是回显本笔金额。
+    maker("2026-09-16", dr=[(first["cash"].code, Decimal("0.44"), "第二笔")],
+          cr=[("2202", Decimal("0.44"), "第二笔")])
 
     body = _call(sharedcard.get_shared_card_ledger_line, ctx=ctx, card_id=card_id)
-    assert body["rows"], body
+    assert len(body["rows"]) == 2, body
     row = body["rows"][0]
     assert row["period"] == "2026-09", row
     assert row["summary"] == "记卡上的收款", row
     assert row["direction"] == "DEBIT", row
-    assert row["amount"] == "50000000.00", row
-    assert row["book_balance"] == "50000000.00", row
+    assert row["amount"] == "1234.56", row
+    assert row["book_balance"] == "1234.56", row
+    assert body["rows"][1]["amount"] == "0.44", body["rows"][1]
+    assert body["rows"][1]["book_balance"] == "1235.00", body["rows"][1]
     # **银行侧是空的** —— 得说清「没有可对的对象」，别让 AI 以为核对过了。
-    assert any("还没有上传对账单" in note for note in body["notes"]), body["notes"]
+    assert body["bank_available"] is False, body
+    assert any("没有可读的对账单流水" in note for note in body["notes"]), body["notes"]
+
+
+def test_旧插件不回bank_available时不说银行侧是空的(ctx, monkeypatch):
+    """2.4.x / 2.5.0 插件不返回 ``bank_available`` —— 缺键不等于银行侧为空。
+
+    宿主允许的最低插件版本仍是 2.4.0，那些插件照样能回这条路由、只是不带
+    这个字段。用 ``not payload.get(...)`` 判会把「没这个字段」当成「空的」，
+    对本来有对账单的卡说假话。
+    """
+    payload = {"card": {"id": 1}, "members": [], "periods": [], "bridges": [],
+               "summary": {"chain_ok": True}, "issues": [], "rows": [],
+               "page": 1, "page_size": 50, "total": 0}
+    monkeypatch.setattr(sharedcard, "_call", lambda *a, **k: payload)
+    body = _call(sharedcard.get_shared_card_ledger_line, ctx=ctx, card_id=1)
+    assert body["bank_available"] is True, body
+    assert not any("没有可读的对账单流水" in note for note in body["notes"]), body["notes"]
 
 
 def test_候选匹配用宿主那把尺子(shared, client, auth, ctx, books2, cash_subjects):

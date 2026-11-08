@@ -140,8 +140,8 @@ export function diffClass(value) {
  * 「没选出期间」，而不是把一个空的月份列表发给后端。
  *
  * **参数不叫 ``from``**：插件的静态扫描有一条粗规则（``export … from``），
- * 而这个文件里没有分号 —— 「export」到「from」之间一跨就是几十行，
- * 那个词一出现就会被当成动态代码。换个名字就绕开了，语义不变。
+ * 它在「export」到下一个分号之间一见到这个词就判成动态代码 —— 这段窗口
+ * 跨了几十行，参数叫 ``from`` 会被误伤。换个名字就绕开了，语义不变。
  */
 export function monthsInRange(months, start, end) {
   if (!start || !end || start > end) return []

@@ -3367,6 +3367,10 @@ def _live_workspace(ctx, card_id, only_book=None, with_ledger=True, book_only=Fa
     books = _books(ctx)
     members = [m for m in _members(ctx, card_id, books) if m.get("enabled", True)]
     book_ids = {m["book_id"] for m in members}
+    # **先认这本账是不是成员**：不是成员时，没对账单的路会落进「期间算不出来」
+    # 那句「先去登记账套与科目」—— 那是另一回事，会把人带偏。
+    if only_book is not None and only_book not in book_ids:
+        _fail("这本账不是这张卡的成员账套。")
     visible_books = [dict(b) for b in books if b["id"] in book_ids]
     # 对账单、归属、流水行：**跨账套各读一次**。从前是「按账套读一遍再合并」，
     # 读几次随账套数涨；这些表**总共只有一百多行**，读一百多遍同一批数据
@@ -3400,7 +3404,13 @@ def _live_workspace(ctx, card_id, only_book=None, with_ledger=True, book_only=Fa
         bid = book["id"]
         if not with_ledger or (only_book is not None and bid != only_book):
             continue
-        periods = ctx.period_list(bid)
+        try:
+            periods = ctx.period_list(bid)
+        except HTTPException as exc:
+            # 这本账的期间表读不了（归档会话过期、没权限）—— 记下来并跳过，
+            # 别让一本账的读错误把整条线都带走。
+            errors.append({"book_id": bid, "error": _detail(exc)})
+            continue
         by_month = {_month_label(int(p["year"]), int(p["month"])): p for p in periods}
         if periods:
             first = min(periods, key=lambda p: p["ord"])
@@ -3988,6 +3998,11 @@ def register_workspace(registrar, ctx):
         _require_caps()
         model = _live_workspace(ctx, card_id, only_book=book_id, book_only=True)
         if model.get("empty"):
+            if model.get("members"):
+                # 账套登记了、期间却一本都读不到（归档会话过期、没权限）——
+                # 话说准，别让人去重登记。
+                _fail("这张卡的成员账套读不到会计期间（可能已归档或没有权限），"
+                      "账面明细暂时读不出来。")
             _fail("这张卡还没有可读的账面明细 —— 先在「成员账套」里登记账套与科目。")
         return _ledger_line_view(model, book_id=book_id, month=month,
                                  page=page, page_size=page_size)

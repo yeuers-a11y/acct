@@ -965,6 +965,12 @@ class SharedCardLedgerLineResult(McpResult):
 
     card: SharedCardBrief = Field(default_factory=SharedCardBrief, description="这张卡")
     members: list[SharedCardMember] = Field(default_factory=list, description="成员账套与登记科目")
+    #: 默认 True 是给**旧版插件**的：2.4.x / 2.5.0 不回这个字段，缺键不能当成
+    #: 「银行侧是空的」—— 那会对有对账单的卡说假话。
+    bank_available: bool = Field(
+        default=True,
+        description="银行侧有没有可读的流水；false = 这张卡没有对账单，"
+                    "或上传的对账单没有解析出流水行")
     periods: list[dict[str, Any]] = Field(default_factory=list, description="逐期的期初/借方/贷方/期末与覆盖情况")
     bridges: list[dict[str, Any]] = Field(default_factory=list, description="账套期初接入（不是银行收支）")
     summary: dict[str, Any] = Field(default_factory=dict, description="全范围合计与余额链状态")
