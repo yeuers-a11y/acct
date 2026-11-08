@@ -1142,30 +1142,64 @@ END $$;
 
 
 -- =====================================================================
--- 账套数据版本号（2026-10 性能收尾 P0，与迁移 0015 同源）
+-- 数据版本号（迁移 0015 + 0051）
 --
 -- **本段幂等**。
 --
 -- `LedgerEngine` 的聚合结果要被跨请求复用，就必须知道什么时候过期了。
--- 判据是 `book.data_version`：任何影响聚合的写都在**同一个事务里**把它 +1，
--- 引擎构造时**先读版本号**再拿它当缓存键。版本号只增不减，所以旧版本的
--- 缓存键一旦失效就再也不会被读到 —— 于是「写提交之后开始的请求一定读到新数」
--- 这个保证成立，且多个 worker 之间天然一致（版本号在库里，不在进程里）。
+-- 判据是三个**各管一件事**的计数器，都在**同一个事务里**由触发器 +1，
+-- 引擎构造时**先读它们**再拿它们当缓存键：
+--
+--   book.data_version              subject / period 的写 → 科目树、期间表、
+--                                                        **以及发生额**
+--   book.openings_version          period_opening 的写   → 期初快照
+--   period_data_version 的一行     **该期**凭证/分录的写 → 该期发生额
+--
+-- 发生额的键里**也要带 `book.data_version`**：存进去的是已经上卷到祖先链的
+-- 金额，科目树一改（改挂父级），每一期的父子分配都变了。不带就会读到旧
+-- 上卷结果，旧父级继续含着那笔钱、新父级为 0，且不报错。
+--
+-- 为什么不是「整本一个」（0015 的原样）：那时任何一张凭证都顶起
+-- `book.data_version`，于是改一张 2026-01 的凭证会让 60 个期间的聚合一起作废。
+-- 发生额是按期独立的 —— 2026-02 的发生额在 2026-01 的凭证被改后一行都没变。
+-- 拆开之后一次写只作废它自己那一期。完整推演见
+-- `migrations/versions/0051_period_data_version.py` 的 docstring。
+--
+-- **为什么不能把计数加在 period 上。** 写凭证/分录之前，
+-- `fn_voucher_guard` / `trg_entry_lock_guard` 已经对那一行 period 取了
+-- `FOR SHARE`（见第 91-117 行：那是**故意**的，为了写侧与结账侧同序）。
+-- 写后再 `UPDATE period` 要求 `FOR NO KEY UPDATE`，与另一事务手里的
+-- `FOR SHARE` 冲突 —— 两个并发写同一期就是共享锁升级死锁（40P01，落 500）。
+-- 独立表让写路径彻底不碰 period 行，这条边就不存在。
+--
+-- 版本号只增不减，所以旧版本的缓存键一旦失效就再也不会被读到 —— 于是
+-- 「写提交之后开始的请求一定读到新数」成立，且多个 worker 之间天然一致
+-- （版本号在库里，不在进程里）。
 --
 -- **为什么不用 TTL**：TTL 会让「用户刚记完账、刷新总账看到的还是旧数」
 -- 成为可能。README 的核心承诺是不存在报表与总账对不上的情况，
 -- 这条不能在缓存上打折。理由的完整版见
 -- `migrations/versions/0015_book_data_version.py` 的 docstring。
 --
--- **为什么必须语句级**：行级触发器会在每写一行时执行一次，而 `book` 行
--- 是整个账套共用的那一行 —— 一次 5000 行导入就是 5000 次排队等同一把锁。
--- 语句级 + 过渡表是每条语句一次。
+-- **为什么必须语句级**：行级触发器会在每写一行时执行一次，而这几行
+-- （book 行、period_data_version 的一行）是整个账套/整期共用的 ——
+-- 一次 5000 行导入就是 5000 次排队等同一把锁。语句级 + 过渡表是每条语句一次。
+-- 多期间写还要**按 period_id 升序取锁**（函数体里的 ORDER BY 1），
+-- 否则跨月批量导入的两条语句按相反顺序成环，又是 40P01。
 --
--- 每个 (表, 事件) 三个触发器不是啰嗦：INSERT 只能引 NEW TABLE、
--- DELETE 只能引 OLD TABLE、UPDATE 两者皆可。过渡表在三个触发器里
--- 都叫 `book_impact`，函数体因此可以只写一份。
+-- INSERT 只能引 NEW TABLE、DELETE 只能引 OLD TABLE、UPDATE 两者皆可：
+-- voucher / entry / period_opening 的 UPDATE 拆成两个触发器（旧期间要失效：
+-- 这张凭证走了；新期间也要失效：这张凭证来了）。函数体因此只有三个
+-- （按 book_id、按 period_id、按 (book_id, ord)），触发器名随便起。
 -- =====================================================================
-ALTER TABLE book ADD COLUMN IF NOT EXISTS data_version bigint NOT NULL DEFAULT 0;
+ALTER TABLE book ADD COLUMN IF NOT EXISTS data_version     bigint NOT NULL DEFAULT 0;
+ALTER TABLE book ADD COLUMN IF NOT EXISTS openings_version bigint NOT NULL DEFAULT 0;
+
+-- **独立表，不是 period 上的一列** —— 理由见上面那段（共享锁升级死锁）。
+CREATE TABLE IF NOT EXISTS period_data_version (
+    period_id    bigint PRIMARY KEY REFERENCES period(id) ON DELETE CASCADE,
+    data_version bigint NOT NULL DEFAULT 0
+);
 
 CREATE OR REPLACE FUNCTION fn_bump_book_data_version() RETURNS trigger AS $$
 DECLARE
@@ -1179,32 +1213,100 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
+CREATE OR REPLACE FUNCTION fn_bump_book_openings_version() RETURNS trigger AS $$
+DECLARE
+    v_book bigint;
+BEGIN
+    FOR v_book IN SELECT DISTINCT book_id FROM impact LOOP
+        UPDATE book SET openings_version = openings_version + 1 WHERE id = v_book;
+    END LOOP;
+    RETURN NULL;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE FUNCTION fn_bump_period_dv_by_id() RETURNS trigger AS $$
+DECLARE
+    v_id bigint;
+BEGIN
+    -- **只给还活着的期间记账**。删账套时 book 的级联先删 period、再删
+    -- voucher：voucher 的 DELETE 触发器拿到的 period_id 已经没有对应行，
+    -- 直接 INSERT 就撞外键，整条 ``DELETE FROM book`` 失败（2026-11-08
+    -- 全量回归抓到）。所以从 period 表里取，不直接信 impact。
+    --
+    -- **锁顺序按主键升序钉死**：一条语句可能碰多个期间（跨月导入），
+    -- 两个并发写按不同顺序取锁就会成环（40P01）。
+    FOR v_id IN
+        SELECT DISTINCT p.id FROM period p
+        WHERE p.id IN (SELECT period_id FROM impact)
+        ORDER BY 1
+    LOOP
+        INSERT INTO period_data_version(period_id, data_version) VALUES (v_id, 1)
+        ON CONFLICT (period_id) DO UPDATE
+            SET data_version = period_data_version.data_version + 1;
+    END LOOP;
+    RETURN NULL;
+END;
+$$ LANGUAGE plpgsql;
+
+-- entry 上没有 period_id，冗余下来的是 (book_id, period_ord)。
+CREATE OR REPLACE FUNCTION fn_bump_period_dv_by_ord() RETURNS trigger AS $$
+DECLARE
+    v_id bigint;
+BEGIN
+    FOR v_id IN
+        SELECT DISTINCT p.id FROM period p
+        WHERE (p.book_id, p.ord) IN (SELECT DISTINCT book_id, period_ord FROM impact)
+        ORDER BY 1
+    LOOP
+        INSERT INTO period_data_version(period_id, data_version) VALUES (v_id, 1)
+        ON CONFLICT (period_id) DO UPDATE
+            SET data_version = period_data_version.data_version + 1;
+    END LOOP;
+    RETURN NULL;
+END;
+$$ LANGUAGE plpgsql;
+
+
 -- 幂等：先 DROP 再 CREATE，跑第二遍结果一致。
 DROP TRIGGER IF EXISTS trg_voucher_dv_ins ON voucher;
 DROP TRIGGER IF EXISTS trg_voucher_dv_upd ON voucher;
 DROP TRIGGER IF EXISTS trg_voucher_dv_del ON voucher;
-CREATE TRIGGER trg_voucher_dv_ins AFTER INSERT ON voucher
-    REFERENCING NEW TABLE AS book_impact FOR EACH STATEMENT
-    EXECUTE FUNCTION fn_bump_book_data_version();
-CREATE TRIGGER trg_voucher_dv_upd AFTER UPDATE ON voucher
-    REFERENCING OLD TABLE AS book_impact FOR EACH STATEMENT
-    EXECUTE FUNCTION fn_bump_book_data_version();
-CREATE TRIGGER trg_voucher_dv_del AFTER DELETE ON voucher
-    REFERENCING OLD TABLE AS book_impact FOR EACH STATEMENT
-    EXECUTE FUNCTION fn_bump_book_data_version();
+DROP TRIGGER IF EXISTS trg_voucher_pv_ins ON voucher;
+DROP TRIGGER IF EXISTS trg_voucher_pv_upd_old ON voucher;
+DROP TRIGGER IF EXISTS trg_voucher_pv_upd_new ON voucher;
+DROP TRIGGER IF EXISTS trg_voucher_pv_del ON voucher;
+CREATE TRIGGER trg_voucher_pv_ins AFTER INSERT ON voucher
+    REFERENCING NEW TABLE AS impact FOR EACH STATEMENT
+    EXECUTE FUNCTION fn_bump_period_dv_by_id();
+CREATE TRIGGER trg_voucher_pv_upd_old AFTER UPDATE ON voucher
+    REFERENCING OLD TABLE AS impact FOR EACH STATEMENT
+    EXECUTE FUNCTION fn_bump_period_dv_by_id();
+CREATE TRIGGER trg_voucher_pv_upd_new AFTER UPDATE ON voucher
+    REFERENCING NEW TABLE AS impact FOR EACH STATEMENT
+    EXECUTE FUNCTION fn_bump_period_dv_by_id();
+CREATE TRIGGER trg_voucher_pv_del AFTER DELETE ON voucher
+    REFERENCING OLD TABLE AS impact FOR EACH STATEMENT
+    EXECUTE FUNCTION fn_bump_period_dv_by_id();
 
 DROP TRIGGER IF EXISTS trg_entry_dv_ins ON entry;
 DROP TRIGGER IF EXISTS trg_entry_dv_upd ON entry;
 DROP TRIGGER IF EXISTS trg_entry_dv_del ON entry;
-CREATE TRIGGER trg_entry_dv_ins AFTER INSERT ON entry
-    REFERENCING NEW TABLE AS book_impact FOR EACH STATEMENT
-    EXECUTE FUNCTION fn_bump_book_data_version();
-CREATE TRIGGER trg_entry_dv_upd AFTER UPDATE ON entry
-    REFERENCING OLD TABLE AS book_impact FOR EACH STATEMENT
-    EXECUTE FUNCTION fn_bump_book_data_version();
-CREATE TRIGGER trg_entry_dv_del AFTER DELETE ON entry
-    REFERENCING OLD TABLE AS book_impact FOR EACH STATEMENT
-    EXECUTE FUNCTION fn_bump_book_data_version();
+DROP TRIGGER IF EXISTS trg_entry_pv_ins ON entry;
+DROP TRIGGER IF EXISTS trg_entry_pv_upd_old ON entry;
+DROP TRIGGER IF EXISTS trg_entry_pv_upd_new ON entry;
+DROP TRIGGER IF EXISTS trg_entry_pv_del ON entry;
+CREATE TRIGGER trg_entry_pv_ins AFTER INSERT ON entry
+    REFERENCING NEW TABLE AS impact FOR EACH STATEMENT
+    EXECUTE FUNCTION fn_bump_period_dv_by_ord();
+CREATE TRIGGER trg_entry_pv_upd_old AFTER UPDATE ON entry
+    REFERENCING OLD TABLE AS impact FOR EACH STATEMENT
+    EXECUTE FUNCTION fn_bump_period_dv_by_ord();
+CREATE TRIGGER trg_entry_pv_upd_new AFTER UPDATE ON entry
+    REFERENCING NEW TABLE AS impact FOR EACH STATEMENT
+    EXECUTE FUNCTION fn_bump_period_dv_by_ord();
+CREATE TRIGGER trg_entry_pv_del AFTER DELETE ON entry
+    REFERENCING OLD TABLE AS impact FOR EACH STATEMENT
+    EXECUTE FUNCTION fn_bump_period_dv_by_ord();
 
 DROP TRIGGER IF EXISTS trg_subject_dv_ins ON subject;
 DROP TRIGGER IF EXISTS trg_subject_dv_upd ON subject;
@@ -1222,15 +1324,23 @@ CREATE TRIGGER trg_subject_dv_del AFTER DELETE ON subject
 DROP TRIGGER IF EXISTS trg_period_opening_dv_ins ON period_opening;
 DROP TRIGGER IF EXISTS trg_period_opening_dv_upd ON period_opening;
 DROP TRIGGER IF EXISTS trg_period_opening_dv_del ON period_opening;
-CREATE TRIGGER trg_period_opening_dv_ins AFTER INSERT ON period_opening
-    REFERENCING NEW TABLE AS book_impact FOR EACH STATEMENT
-    EXECUTE FUNCTION fn_bump_book_data_version();
-CREATE TRIGGER trg_period_opening_dv_upd AFTER UPDATE ON period_opening
-    REFERENCING OLD TABLE AS book_impact FOR EACH STATEMENT
-    EXECUTE FUNCTION fn_bump_book_data_version();
-CREATE TRIGGER trg_period_opening_dv_del AFTER DELETE ON period_opening
-    REFERENCING OLD TABLE AS book_impact FOR EACH STATEMENT
-    EXECUTE FUNCTION fn_bump_book_data_version();
+DROP TRIGGER IF EXISTS trg_period_opening_ov_ins ON period_opening;
+DROP TRIGGER IF EXISTS trg_period_opening_ov_upd_old ON period_opening;
+DROP TRIGGER IF EXISTS trg_period_opening_ov_upd_new ON period_opening;
+DROP TRIGGER IF EXISTS trg_period_opening_ov_del ON period_opening;
+-- 期初快照不参与发生额聚合：动它不该让整期发生额作废，只让 openings 作废。
+CREATE TRIGGER trg_period_opening_ov_ins AFTER INSERT ON period_opening
+    REFERENCING NEW TABLE AS impact FOR EACH STATEMENT
+    EXECUTE FUNCTION fn_bump_book_openings_version();
+CREATE TRIGGER trg_period_opening_ov_upd_old AFTER UPDATE ON period_opening
+    REFERENCING OLD TABLE AS impact FOR EACH STATEMENT
+    EXECUTE FUNCTION fn_bump_book_openings_version();
+CREATE TRIGGER trg_period_opening_ov_upd_new AFTER UPDATE ON period_opening
+    REFERENCING NEW TABLE AS impact FOR EACH STATEMENT
+    EXECUTE FUNCTION fn_bump_book_openings_version();
+CREATE TRIGGER trg_period_opening_ov_del AFTER DELETE ON period_opening
+    REFERENCING OLD TABLE AS impact FOR EACH STATEMENT
+    EXECUTE FUNCTION fn_bump_book_openings_version();
 
 DROP TRIGGER IF EXISTS trg_period_dv_ins ON period;
 DROP TRIGGER IF EXISTS trg_period_dv_upd ON period;

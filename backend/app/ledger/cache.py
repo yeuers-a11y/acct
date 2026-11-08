@@ -17,9 +17,18 @@ TTL 会让「用户刚记完一张凭证，刷新总账看到的还是记之前�
 ------------------------------------------------------------------
 用的是「数据库里一个单调递增的整数」
 ------------------------------------------------------------------
-任何影响聚合的写（凭证/分录/科目/期初/期间）都在**同一个事务里**把
-``book.data_version`` +1 —— 由 PostgreSQL 触发器做，见迁移 0015。
+任何影响聚合的写都在**同一个事务里**把版本号 +1 —— 由 PostgreSQL 触发器做，
+见迁移 0015 与 0051。一共三个，各管一件事：
+
+* ``book.data_version``     科目、期间的写      → 科目树、期间表
+* ``book.openings_version`` 期初的写            → 期初快照
+* ``period_data_version.data_version``   **该期**凭证/分录的写 → 该期发生额
+
 引擎构造时**先读版本号**，再拿它当缓存键的一部分。
+
+为什么要按期拆：只有一个整本计数器时，改一张 2026-01 的凭证会让 60 个期间
+的发生额缓存一起作废，而那些期间一行都没变。拆开之后一次写只废掉它自己
+那一期。推演见 ``migrations/versions/0051_period_data_version.py``。
 
 于是保证的是：
 
@@ -88,6 +97,47 @@ class BoundedTTLCache:
         self.hits = 0
         self.misses = 0
 
+    def get(self, key: Hashable) -> Any:
+        """只读地取一次，**不命中就返回 None，绝不调用 produce**。
+
+        给「批量补齐」用的：调用方要先知道**哪些键缺**，才能一次 SQL 把它们
+        全查出来（见 ``engine._query_movements``）。``get_or_set`` 表达不了
+        这件事 —— 它在缺失时会立刻回调，把「1 次批量查询」变成「N 次单条查询」，
+        而 N 就是期间数（60 期就是 60 趟往返）。
+
+        返回值用 ``None`` 表示未命中，所以**缓存的载荷不能是 None**
+        （这层缓存放的都是字典）。
+        """
+        now = time.monotonic()
+        with self._lock:
+            entry = self._data.get(key)
+            if entry is None:
+                self.misses += 1
+                return None
+            expires_at, value = entry
+            if now < expires_at:
+                self._data.move_to_end(key)
+                self.hits += 1
+                return value
+            # 过期只影响「何时让位」，不影响正确性：版本号已经在键里了。
+            self._data.pop(key, None)
+            self.misses += 1
+            return None
+
+    def set(self, key: Hashable, value: Any) -> None:
+        """直接放一个**已经算好**的值。
+
+        批量补齐用（见 ``engine._query_movements``）：那里值是从一次批量
+        查询里切出来的，``get_or_set`` 用不上 —— 它会先查一遍（记一次
+        miss），再调一个只会原样返回的回调（又记一次 miss），把命中率
+        统计算成两遍。
+        """
+        with self._lock:
+            self._data[key] = (time.monotonic() + self._ttl, value)
+            self._data.move_to_end(key)
+            while len(self._data) > self._maxsize:
+                self._data.popitem(last=False)   # 挤掉最久没用的
+
     def get_or_set(self, key: Hashable, produce: Callable[[], Any]) -> Any:
         now = time.monotonic()
         with self._lock:
@@ -106,11 +156,7 @@ class BoundedTTLCache:
         # 一个慢查询会把所有并发请求堵在同一个锁上 —— 那比不缓存还糟。
         value = produce()
 
-        with self._lock:
-            self._data[key] = (time.monotonic() + self._ttl, value)
-            self._data.move_to_end(key)
-            while len(self._data) > self._maxsize:
-                self._data.popitem(last=False)   # 挤掉最久没用的
+        self.set(key, value)
         return value
 
     def clear(self) -> None:

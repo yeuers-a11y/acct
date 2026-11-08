@@ -40,16 +40,24 @@ def launch_command(mode, *, host, port, workers):
     # ---- 护栏参数（2026-10-24 性能审计给 1.6 GB 生产机加的）----
     #
     # --limit-concurrency
-    #   **排队中的请求照样占内存。** uvicorn 默认不限制并发，于是慢请求
-    #   （比如一次整本账的打印）会把后续请求全排在队列里，每个排队请求
-    #   都攥着已解析的 body、连接与协程栈。峰值内存 = 并发数 × 单请求占用。
-    #   设了上限之后，超出的请求立刻 503 —— **明确失败**比「全都慢到
-    #   超时」好：用户知道要少来几个人，而不是看着页面一直转。
+    #   **它数的是「开着的 socket」，不是「在途请求」。** uvicorn 的实现是
+    #   ``len(self.connections) >= limit``，而 ``connection_made`` 一进来
+    #   就登记 —— **空闲的 keep-alive 连接照样占名额**。上游 nginx 配了
+    #   ``keepalive 32``（deploy/nginx/*.conf），所以这个上限必须**不低于**
+    #   那个空闲池，否则一波突发之后，挂在池里的空闲连接会把正常请求打成 503。
     #
-    #   默认 32 是按「2 worker、每 worker 16 个在途」定的。
-    #   **注意 MCP 的 SSE 连接会长期占住一个名额**（nginx 侧读超时 360s），
-    #   所以这个数不能压得太低 —— 32 是「MCP 有人用 + 十几个人同时查账」
-    #   都放得下的余量。真的不够用就调大它（``CWQ_API_MAX_CONCURRENCY``）。
+    #   默认 32 = nginx 上游 keepalive 池的大小。它是**fd 与内存的安全网**，
+    #   不承担「保护数据库」的职责 —— 那件事由
+    #   ``DB_POOL_SIZE + DB_POOL_MAX_OVERFLOW``（每进程 10）加
+    #   ``DB_POOL_TIMEOUT``（5 秒，超时转 503）精确负责。
+    #
+    #   **2026-11-08 的教训不是「这个值该小」，是「池的上限超过了 PG 的可用槽」。**
+    #   当时 2 worker × (5 + 10) = 30，而 cwq 是非超级用户只有 27 个槽 ——
+    #   第 28 路并发必然 FATAL。修的是池（5 + 5 = 10/进程），不是这里。
+    #   把这里调小反而会与 keepalive 打架：曾经试过 10，等于让空闲连接先
+    #   吃掉 10 个名额里的绝大多数。
+    #
+    #   **注意 MCP 的 SSE 连接会长期占住一个名额**（nginx 侧读超时 360s）。
     #
     # --limit-max-requests（+jitter）
     #   **worker 永不回收，账却越记越多。** 任何慢泄漏（缓存、对象池、
@@ -90,6 +98,9 @@ def launch_command(mode, *, host, port, workers):
     #   与 nginx 的 ``keepalive_timeout 65`` 对齐（原来这里是 120）：
     #   65~120 秒之间会留着一批 nginx 认为已经可以复用、但后端还攥着的
     #   僵尸连接。
+    # 10 = DB_POOL_SIZE(5) + DB_POOL_MAX_OVERFLOW(5)，与 config.py 对齐。
+    # 改这个数之前先看上面那段「每 worker 的在途上限必须 ≤ 每 worker 的连接上限」，
+    # 并且跑一遍 tests/test_prod_config_guard.py 的连接预算断言。
     max_concurrency = _env_int('CWQ_API_MAX_CONCURRENCY', 32)
     max_requests = _env_int('CWQ_API_MAX_REQUESTS', 2000)
     jitter = _env_int('CWQ_API_MAX_REQUESTS_JITTER', 200)

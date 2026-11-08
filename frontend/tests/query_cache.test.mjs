@@ -61,7 +61,18 @@ queryCache.fetch(key, async () => ({ rows: [++refreshed + 1] }), {
 })
 await waitFor(() => queryCache.peek(key)?.data?.rows?.[0] === 2)
 queryCache.invalidate({ scope: 'book', bookId: 7, tags: ['vouchers'] })
-await waitFor(() => events.filter((type) => type === 'success').length >= 2)
+// **作废不重放**（2026-11-08）：旧数据留着给正在渲染的页面用，等下一次真的
+// 去读时才回网络。原来这里会顺势把 entry.query 重发一遍，一次保存就重放
+// 会话里所有命中查询 —— 生产实测 59 次写放大了 769 条整本账聚合。
+assert.deepEqual(queryCache.peek(key)?.data, { rows: [2] }, '作废不该丢掉最后一屏可用数据')
+assert.equal(queryCache.peek(key).invalidated, true, '作废必须打上标记')
+assert.equal(events.filter((type) => type === 'success').length, 1,
+  '作废本身不该发起请求 —— 重放就是请求放大的来源')
+
+const third = await queryCache.fetch(key, async () => ({ rows: [3] }), {
+  profile: 'list', tags: ['vouchers', 'book:7'], scope: 'book'
+})
+assert.deepEqual(third, { rows: [3] })
 assert.deepEqual(queryCache.peek(key)?.data, { rows: [3] })
 assert.equal(queryCache.peek(key).stale, true, 'staleTime 0 requires each completed read to revalidate')
 assert.equal(queryCache.peek(key).invalidated, false, 'a fresh response is not invalidated')

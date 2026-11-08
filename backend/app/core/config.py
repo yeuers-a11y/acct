@@ -88,6 +88,51 @@ class Settings(BaseSettings):
 
     # ------------------------------------------------ SQLAlchemy 连接池容量
     #
+    # **第一原则：池的上限不是「我想开多少」，是「PG 还剩多少」。**
+    #
+    # 2026-11-08 生产 500 事故的根因就是这个不等式没成立：
+    #     应用侧上限 = 进程数 × (pool_size + max_overflow)
+    #                 = 2 × (5 + 10) = 30
+    #     PG 侧可用   = max_connections - superuser_reserved_connections
+    #                 = 30 - 3 = 27        ← 普通角色拿不到那 3 个预留槽
+    # 突发时 PG 直接拒绝建连：
+    #     FATAL: remaining connection slots are reserved for roles with the
+    #            SUPERUSER attribute
+    # 应用侧看到的是「拿不到连接」，排查方向整个跑到「数据库慢」上，
+    # 而数据库其实好好的（事故当天 PG 拒绝 107 次，与 nginx 5xx 逐分钟 1:1）。
+    #
+    # **正确的公式**（少算任何一项都会重现这次事故）：
+    #     进程数 × (pool_size + max_overflow)
+    #   + 其它进程占用的连接
+    #   + superuser_reserved_connections
+    #   ≤ max_connections
+    #
+    # 这条不等式由 ``tests/test_prod_config_guard.py`` 断言 ——
+    # **护栏是测试，不是启动闸门**：不等式的两端分别住在两个地方
+    # （PG 的 postgresql.auto.conf 与本文件的默认值），
+    # 拿它去启动时硬拦，一个数字写错就是「服务起不来」，
+    # 那是拿一次配置事故换另一次事故。
+    #
+    # 下面那几个 PG 侧的数是**声明值**：必须与 ``deploy/tuning.md`` 里
+    # ``ALTER SYSTEM SET max_connections`` 写的那个一致。
+    # 改了 PG 那边就要改这里（测试会盯住两边对不对得上）。
+    db_max_connections: int = 30
+    db_superuser_reserved_connections: int = 3
+    # **除了 API 之外，还有谁在建连。** 下面这几个各自 import
+    # ``app.core.db`` 的 engine —— 也就是**各自一套池**：
+    #   · scripts/scheduler_watchdog.py  调度看门狗
+    #   · scripts/backup_to_oss.py       OSS 备份
+    #   · pg_dump（备份脚本的子进程）    另开一条连接
+    # 它们平时各占 1 条，但上限同样是 pool_size + max_overflow。
+    # 留 4 是给这三个 + 人工连库排查的余量。
+    db_other_conn_reserve: int = 4
+    # **进程数不在这里。** ``CWQ_API_WORKERS`` 是给 systemd / 启动脚本读的
+    # 进程参数，读它的是 ``scripts/start_server.py`` 而不是应用代码 ——
+    # 在 config.py 里再放一份，就是多了一个没人读的配置项
+    # （``start_server.py`` 顶部的 docstring 专门说过这件事）。
+    # 连接预算里的那个乘数由 ``tests/test_prod_config_guard.py``
+    # 从 ``.env.example`` 里取，测试因此同时盯住了两份声明。
+    #
     # 原来 ``create_engine`` 只传了 ``pool_pre_ping``，四个池参数全是 QueuePool
     # 的默认值，而全仓（排除 .venv / node_modules）grep ``pool_size`` /
     # ``max_overflow`` / ``pool_timeout`` / ``pool_recycle`` **零命中** ——
@@ -95,34 +140,41 @@ class Settings(BaseSettings):
     # 库的默认值。把它们变成配置项不是为了调大，而是让「当前值」变成一个
     # **写下来的、可以被讨论的决定**。
     #
-    # **下面三个的默认值逐字等于 QueuePool 的默认值**（5 / 10 / 30），
-    # 一个都没改。改默认值会让「打了一次补丁之后并发行为悄悄变了」，
-    # 而这次要解决的是「不可配置」，不是「容量不够」——
-    # 后者要拿业务峰值说话，而那件事还没有数据。
-    #
     # 调大会付出什么（这一段是给「想调大的人」看的）：
-    #   PostgreSQL 的 ``max_connections`` 默认 100，而**每个进程各有一套池**。
-    #   systemd 与 Docker 都跑 2 个 worker 进程，于是
-    #       连接数 = 进程数 × (pool_size + max_overflow)
-    #             = 2 × (5 + 10) = 30          ← 当前默认
-    #   越过 ``max_connections`` 的表现不是「变慢」，而是**新连接直接被拒**
-    #   （``FATAL: sorry, too many clients already``）：应用侧看到的是连接
-    #   拿不到，排查方向会整个跑偏到「数据库慢」上，而数据库其实好好的。
-    #   反方向同样有代价：每个 PG 连接在服务端是一个独立进程，池越大，
-    #   一次性 fork 出来的 backend 就越多，PG 自己的内存也吃得越多。
+    #   每个 PG 连接在服务端是一个独立进程。池越大，一次性 fork 出来的
+    #   backend 就越多，PG 自己的内存也吃得越多 —— 不过实测（2026-11-08
+    #   生产 PSS 口径）空闲的 client backend 只有 1~5 MB PSS，整个 PG 才
+    #   103 MB，而主机还有 793 MB 可用，所以**内存不是限制**。
+    #   真正的限制是上面那条不等式。
     db_pool_size: int = 5
-    # 单进程允许超出的**临时**连接数。默认 10 = QueuePool 默认。
+    # 单进程允许超出的**临时**连接数。
+    #
+    # **从 10 改成 5 的理由**：应用侧上限要能在**不动 PG** 的前提下装进
+    # PG 现有的 27 个槽里（2 × (5 + 5) = 20，加 4 个其它进程的预留 = 24 ≤ 27）。
+    # 改 PG 的 max_connections 要重启 PG，那是一次有停机窗口的运维动作；
+    # 改池参数只要重启应用 —— 后者是常规发布流程里本来就有的一步。
+    #
     # 调大的代价比 pool_size 更容易被忽略：overflow 里的连接在用完归还时
     # 是**直接关闭**、不回池的。把 max_overflow 调大等于把「复用连接」
     # 换成「反复建连」，而建连要走 TCP + 认证往返，比复用贵一个量级 ——
     # 也就是说这条参数调到很大时，它会同时把并发能力和连接效率都换掉。
-    db_pool_max_overflow: int = 10
+    db_pool_max_overflow: int = 5
     # 从池里等一个连接的最长秒数。默认 30 = QueuePool 默认。
+    #
+    # **从 30 改成 5 的理由**：过载要**快速失败**，不能挂起。
+    # 排队 30 秒的请求在用户眼里是「页面一直转」，而它最终多半还是超时 ——
+    # 等 30 秒换来的只是一个更晚才暴露的问题，中间还白占着内存。
+    # 改成 5 秒之后，超载表现为一个能看懂的 503，而不是一片假死。
+    #
     # 调**小**的代价：并发一上来就开始抛 ``QueuePool limit ...`` 超时，
     # 而这个错误和「数据库慢」在日志里长得几乎一样；调**大**的代价是
     # 请求会一直挂着直到客户端/网关先超时，而连接还留在池里被下一个请求
     # 拿走 —— 等于用更长的挂起时间换了一个更晚才暴露的问题。
-    db_pool_timeout: int = 30
+    #
+    # 注意：正常情况下这条路**根本不该走到**。``--limit-concurrency``
+    # 被设成「每 worker 的连接上限」（见 ``scripts/start_server.py``），
+    # 于是每个在途请求都分得到连接，不用排队。
+    db_pool_timeout: int = 5
     #
     # 连接回收时间（秒）。**这是四项里唯一给了新默认值的一个。**
     #
@@ -147,9 +199,10 @@ class Settings(BaseSettings):
 
     # ---- 账簿聚合的跨请求缓存（2026-10 性能收尾 P0）----
     #
-    # **这两个值都不是「多久算过期」。** 正确性由数据库里的
-    # ``book.data_version`` 保证（任何写都 +1，缓存键里带它），
-    # 所以这里调大调小都**不影响对错**，只影响命中率与内存。
+    # **这两个值都不是「多久算过期」。** 正确性由数据库里的版本号保证
+    # （科目/期间顶 book.data_version，凭证/分录只顶它自己那一期的
+    # period_data_version.data_version，缓存键里带它们），所以这里调大调小都**不影响对错**，
+    # 只影响命中率与内存。
     #
     # ledger_cache_maxsize 是**硬上界**：每个 worker 各自一份缓存，
     # 而 worker 不重启、账却越记越多，没有上界的话内存会一路涨。
@@ -159,22 +212,21 @@ class Settings(BaseSettings):
     #
     # 四个缓存共用一个 maxsize 是不合适的，因为**一条的大小差了两个数量级**：
     # ``periods``/``ancestors``/``openings`` 一条是几百个科目 × 几十个期间的
-    # 小字典，量级在几十 KB；而 ``moves`` 的**一条就是整本账的发生额聚合** ——
-    # 压测规模（317 末级 × 24 期间 = 7,608 组）下实测约 2.7 MB/条。
+    # 小字典，量级在几十 KB；而 ``moves`` 的一条是发生额聚合 ——
+    # 整本账口径下压测规模（317 末级 × 24 期间 = 7,608 组）约 2.7 MB。
     #
-    # 按 16 条算：只有 moves 的那一份就是 **~43 MB 常驻/worker**，
-    # 两个 worker = 86 MB —— 而生产机总共只有 1.6 GB，还同时跑着
-    # PostgreSQL、nginx 与另外三个容器。这不是「可以接受的开销」，
-    # 是「账簿聚合缓存一个人吃掉了整台机器的 5%」。
+    # **2026-11 按期分键之后，一条不再是「整本账」，而是「一期」。**
+    # 生产账套 30（60 期 / 36,447 条分录）的整本聚合一次 51.5 ms，
+    # 单期只要 6.3 ms，结果行数也按期间比例摊薄（~0.14 MB/条）。
+    # 60 期就是一本账，所以上界要装得下**至少一整本** —— 原来 4 条
+    # 装不下一本账的任何一期，改一张凭证就整本重来。
     #
-    # 调成 4 之后：4 × 2.7 MB ≈ **11 MB/worker**（省 ~32 MB/worker）。
-    # 命中率的损失很小：moves 的键带 ``data_version``，任何一次写入就作废，
-    # 而**同一时刻真正会重复用到整本聚合的只有「正在看这本账的那几个人」** ——
-    # 4 条足够覆盖同一本账的几个不同筛选口径。
+    # 64 条 ≈ 9 MB/worker（与旧上界 4 × 2.7 MB ≈ 11 MB 同量级），
+    # 够放一整本 60 期 + 几条明细账的窄范围键。
     #
     # 想要更多缓存位就调这个数，但先看 ``app/ledger/cache.py`` 里
     # 「边界：必须有上界」那一节：**上界是硬约束**。
-    ledger_cache_moves_maxsize: int = 4
+    ledger_cache_moves_maxsize: int = 64
     # TTL 只是让长期没人访问的键早点让位。它**不承担**过期语义。
     ledger_cache_ttl_seconds: float = 60.0
 
@@ -835,6 +887,17 @@ class Settings(BaseSettings):
     # 默认 INFO：启动校验、生产配置校验、登录审计这些运维必须看得见的事
     # 在 INFO 及以上；SQL 回显、SQLAlchemy echo 那些调试内容一律不默认开。
     log_level: str = "INFO"
+    # 处理耗时超过这个毫秒数就打一行 WARNING（2026-11-08）。
+    #
+    # **为什么需要它**：服务是 ``--no-access-log`` 起的，nginx 的 log_format
+    # 里也没有 ``$request_time`` —— 一次 3 秒的请求和一次 30 毫秒的请求在
+    # 日志里长得一模一样。「系统卡不卡」因此只能靠时间戳猜，而 2026-11-08
+    # 那次「点保存卡十几秒」事后就是查不清的。
+    #
+    # 500ms 是「人开始觉得顿」的门槛，也远高于正常请求（账簿页最重的一次
+    # 聚合实测 51.5ms）。**这不是全量访问日志** —— 全量会让日志平时没人看。
+    # 设成 0 等于全量（不推荐）；设得很大等于关掉。
+    slow_request_ms: int = 500
 
     @model_validator(mode="after")
     def _check_plugin_limits(self):

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 import threading
@@ -604,3 +605,31 @@ def test_备份任务失败发的是备份告警(scheduler_db, monkeypatch):
     assert event == "BACKUP_FAILED"
     assert "AccessKey 无效" in body
     assert "退路" in body, f"备份告警里没有点明它是退路：{body!r}"
+
+
+def test_一轮调度不会同时把连接池吃干(monkeypatch):
+    """``execute_claims`` 同时最多跑 ``MAX_PARALLEL_CLAIMS`` 个（2026-11-08）。
+
+    ``claim_due`` 一次最多给 20 个，而每进程连接池是 5 + 5 —— 全放出去，
+    抢不到连接的线程 5 秒后抛 ``TimeoutError``，任务被记成 FAILED 还推一条
+    失败通知，**而它其实只是没排上队**。这条钉住上限真的生效。
+    """
+    lock = threading.Lock()
+    in_flight, peak, done = [0], [0], [0]
+
+    def fake_claim(claim, runtime=None):
+        with lock:
+            in_flight[0] += 1
+            peak[0] = max(peak[0], in_flight[0])
+        time.sleep(0.02)          # 不加延迟，线程池里根本重叠不起来
+        with lock:
+            in_flight[0] -= 1
+            done[0] += 1
+
+    monkeypatch.setattr(service, "execute_claim", fake_claim)
+    asyncio.run(service.execute_claims([{"run_id": str(i)} for i in range(20)]))
+
+    assert done[0] == 20, f"只跑了 {done[0]} 个，丢任务了"
+    assert peak[0] <= service.MAX_PARALLEL_CLAIMS, (
+        f"同时跑了 {peak[0]} 个，上限是 {service.MAX_PARALLEL_CLAIMS}"
+    )

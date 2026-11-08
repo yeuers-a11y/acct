@@ -124,16 +124,20 @@ def test_明细账行里的字段一个都不少(db, book, periods, subjects, ma
 # --------------------------------------------------------------------- 2. 缓存上界
 
 
-def test_moves缓存有自己的上界():
-    """moves 一条 = 整本账的发生额聚合，必须**单独**限容。
+def test_moves缓存要装得下一整本账():
+    """moves 一条 = **一期**的发生额（2026-11 按期分键之后），上界按期间算。
 
-    另外三种缓存（periods / ancestors / openings）一条是几十 KB，
-    共用一个上界就等于让 moves 按那个上界常驻 —— 16 × 2.7 MB = 43 MB/worker。
+    分键之前一条是整本账（压测规模 2.7 MB），所以当年的结论是「必须比其它
+    缓存的上界更小」。按期之后一条只有 ~0.14 MB，真正的判据反过来了：
+    **要装得下至少一整本账**（生产账套 30 是 60 期）。
+
+    装不下就会互相挤：翻到 2026-12，前面 63 期全被挤掉，用户点「上一期」
+    时又重新算 —— 每期 6.3 ms 直接落在那一下点击上，缓存等于不存在。
+    64 条 ≈ 9 MB/worker，与旧上界 4 × 2.7 ≈ 11 MB 同量级，**不是调大了**。
     """
-    assert settings.ledger_cache_moves_maxsize < settings.ledger_cache_maxsize, (
-        "moves 缓存必须比其它缓存的上界更小 —— 它的一条就是整本账的聚合"
-        f"（moves={settings.ledger_cache_moves_maxsize}，"
-        f"其它={settings.ledger_cache_maxsize}）")
+    assert settings.ledger_cache_moves_maxsize >= 60, (
+        "moves 缓存装不下一整本账（60 期）就会互相挤，等于没有缓存"
+        f"（moves={settings.ledger_cache_moves_maxsize}）")
     assert settings.ledger_cache_moves_maxsize >= 1, "上界不能是 0"
 
 

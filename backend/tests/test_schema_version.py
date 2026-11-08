@@ -541,12 +541,16 @@ def test_会计护栏触发器确实装上了(db):
         "trg_entry_subject_year_guard", "trg_opening_subject_year_guard",
         "trg_subject_parent_year_guard",
     }
-    # 账套数据版本号（迁移 0015）：每张影响聚合的表三个（增/改/删）。
-    # 必须是**语句级**而不是行级 —— 一次 5000 行导入用行级会对 book 行
+    # 数据版本号（迁移 0015 + 0051）：subject / period 是**整本**级的，三个一组
+    # （增/改/删）；voucher / entry / period_opening 是**按期**级的 —— 改要拆
+    # 成两个触发器（旧期间要失效、新期间也要失效），所以是四个。
+    # 全部必须是**语句级**而不是行级 —— 一次 5000 行导入用行级会对同一行
     # 排队 5000 次，跨请求缓存本是为了变快，不能反过来把写堵死。
-    # 三个一组是语法要求：INSERT 只能引 NEW TABLE、DELETE 只能引 OLD TABLE。
-    for _t in ("voucher", "entry", "subject", "period_opening", "period"):
+    for _t in ("subject", "period"):
         required |= {f"trg_{_t}_dv_ins", f"trg_{_t}_dv_upd", f"trg_{_t}_dv_del"}
+    for _t, _p in (("voucher", "pv"), ("entry", "pv"), ("period_opening", "ov")):
+        required |= {f"trg_{_t}_{_p}_ins", f"trg_{_t}_{_p}_upd_old",
+                     f"trg_{_t}_{_p}_upd_new", f"trg_{_t}_{_p}_del"}
     missing = required - names
     assert not missing, f"护栏触发器缺失：{sorted(missing)}"
 

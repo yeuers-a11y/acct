@@ -34,6 +34,9 @@ LEASE_SECONDS = 600
 #: 租约续期的间隔（秒）。**必须显著小于租约本身** —— 续期失败到租约过期
 #: 之间留出的时间，就是「另一个 worker 接管而前一个还在跑」的窗口。
 LEASE_RENEW_SECONDS = 60
+#: 一次调度轮次里**同时**跑的定时任务数上限（见 ``execute_claims``）。
+#: 每进程的连接池是 5 + 5，调度与接口共用；放到 20 就是自己把池子抢干。
+MAX_PARALLEL_CLAIMS = 4
 #: 运行记录的保留期**不在这里** —— 它和其余日志类表的保留期一起放在
 #: ``app/maintenance.py``，那才是「全系统留多久」的唯一真相。
 SCHEDULER_LOCK = 0x4357515343484544
@@ -595,4 +598,15 @@ def execute_claim(claim, runtime=None):
 async def execute_claims(claims, runtime=None):
     from starlette.concurrency import run_in_threadpool
 
-    await asyncio.gather(*(run_in_threadpool(execute_claim, claim, runtime) for claim in claims))
+    # **同时最多 4 个**。``claim_due`` 一次最多给 20 个，而每进程的连接池只有
+    # 5 + 5 = 10 条；20 个线程全放出去，抢不到连接的会在 pool_timeout（5 秒）
+    # 后抛 TimeoutError —— 任务被记成 FAILED 还推一条失败通知，**而它其实只是
+    # 排队没排上**。4 个名额给接口层留足余量：调度跑在同一个进程里，
+    # 它把池子吃干的时候，用户那边的请求就会开始 503（2026-11-08）。
+    sem = asyncio.Semaphore(MAX_PARALLEL_CLAIMS)
+
+    async def one(claim):
+        async with sem:
+            await run_in_threadpool(execute_claim, claim, runtime)
+
+    await asyncio.gather(*(one(claim) for claim in claims))

@@ -79,15 +79,20 @@ class Book(Base, TimestampMixin):
 
     # 数据版本号：**由触发器维护**，应用层只读不写（迁移 0015）。
     #
-    # 任何影响聚合的写（凭证/分录/科目/期初/期间）都在同一个事务里把它 +1。
+    # 任何改动**科目树或期间结构**的写都在同一个事务里把它 +1。
     # `LedgerEngine` 构造时先读它、再用它当跨请求缓存的键的一部分，
     # 于是「写提交之后开始的请求一定读到新数」成立，且多 worker 天然一致
     # （版本号在库里，不在各进程手里）。
     #
-    # **不要在应用代码里写这个字段** —— 手写的赋值不会可靠地与写入同一事务，
+    # 凭证/分录的写**不**顶它 —— 那些只顶各自那一期的 `period_data_version.data_version`；
+    # 期初的写只顶 `openings_version`。三个计数器各管一件事的理由见
+    # migrations/versions/0051_period_data_version.py。
+    #
+    # **不要在应用代码里写这三个字段** —— 手写的赋值不会可靠地与写入同一事务，
     # 而漏 bump 一次的后果是「用户改完账看到的还是旧余额」。规则见
-    # migrations/versions/0015_book_data_version.py。
+    # migrations/versions/0015_book_data_version.py 与 0051。
     data_version: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False)
+    openings_version: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False)
 
     periods: Mapped[list["Period"]] = relationship(
         back_populates="book", cascade="all, delete-orphan", order_by="Period.ord"
@@ -233,6 +238,28 @@ class Period(Base, TimestampMixin):
     @property
     def code(self) -> str:
         return f"{self.year}-{self.month:02d}"
+
+
+class PeriodDataVersion(Base):
+    """某一期的**发生额**版本号：该期的凭证/分录被写就 +1（触发器维护，迁移 0051）。
+
+    与 ``Period.version`` 是两件事 —— 那个是「这一期被重算过」（结账版本号），
+    这个是「这一期的数被改过」。
+
+    **为什么是独立的表而不是 ``period`` 上的一列**：写凭证之前
+    ``fn_voucher_guard`` / ``trg_entry_lock_guard`` 已经对那一行 ``period``
+    取了 ``FOR SHARE``；写后再 ``UPDATE period`` 要求排他锁，两个并发写同一期
+    就是共享锁升级死锁（40P01）。独立表让写路径彻底不碰 ``period`` 行。
+
+    **不要在应用代码里写这个表** —— 手写赋值不会可靠地与写入同一事务，
+    漏 bump 一次的后果是「用户改完账看到的还是旧余额」。
+    """
+
+    __tablename__ = "period_data_version"
+
+    period_id: Mapped[int] = mapped_column(
+        ForeignKey("period.id", ondelete="CASCADE"), primary_key=True)
+    data_version: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False)
 
 
 class PeriodOpening(Base, TimestampMixin):

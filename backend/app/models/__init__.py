@@ -1,8 +1,9 @@
 from app.models.base import Base
 from app.models.system import (REAL_NAME_MAX_LENGTH, SysUser, SystemSetting,
                              UserBook)
-from app.models.book import (Book, BookYear, Period, PeriodOpening, book_first_ord,
-                           ord_to_month, period_ord, year_start_ord)
+from app.models.book import (Book, BookYear, Period, PeriodDataVersion,
+                           PeriodOpening, book_first_ord, ord_to_month,
+                           period_ord, year_start_ord)
 from app.models.accounting import Entry, Subject, Voucher
 from app.models.report import ReportCell, ReportCol, ReportResult, ReportRow, ReportTemplate
 from app.models.printing import PrintTemplate
@@ -32,7 +33,7 @@ from app.models import text_guard  # noqa: F401
 
 __all__ = [
     "Base", "SysUser", "UserBook", "SystemSetting",
-    "Book", "BookYear", "Period", "PeriodOpening",
+    "Book", "BookYear", "Period", "PeriodDataVersion", "PeriodOpening",
     "period_ord", "year_start_ord", "ord_to_month", "book_first_ord",
     "Subject", "Voucher", "Entry",
     "ReportTemplate", "ReportRow", "ReportCol", "ReportCell", "ReportResult",

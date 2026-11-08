@@ -4,6 +4,7 @@ from __future__ import annotations
 import logging
 import re
 import sys
+import time
 import uuid
 from contextlib import AsyncExitStack, asynccontextmanager
 
@@ -12,6 +13,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.orm import Session
 from starlette.routing import Route
 
@@ -257,10 +259,25 @@ async def request_id_middleware(request: Request, call_next):
         request.scope["query_string"] = b""
         request.__dict__.pop("_url", None)
         request.__dict__.pop("_query_params", None)
+    started = time.perf_counter()
     response = await call_next(request)
     response.headers["X-Request-ID"] = rid
     if scheduler_tick:
         response.headers["Cache-Control"] = "no-store"
+    # 慢请求留痕（2026-11-08）。**没有这一行，「流畅」就没法回答** ——
+    # 服务是 ``--no-access-log`` 起的，nginx 的 log_format 里也没有
+    # ``$request_time``，于是一次 3 秒的请求和一次 30 毫秒的请求在日志里
+    # 长得一模一样。生产上那次「点保存卡十几秒」最后只能靠时间戳猜。
+    #
+    # 只记路径不记查询串（令牌在那个 tick 端点里走 query，已在上面抹掉）。
+    # 阈值而不是全量：全量会让日志从「查问题时有用」变成「平时没人看」。
+    #
+    # **这不含排队时间**：``--limit-concurrency`` 排在上游，请求进到进程
+    # 才开始计时。所以它是「处理慢」的判据，不是「用户等了多久」的判据。
+    elapsed_ms = (time.perf_counter() - started) * 1000.0
+    if elapsed_ms >= settings.slow_request_ms:
+        log.warning("慢请求 %.0fms %s %s id=%s", elapsed_ms,
+                    request.method, request.scope.get("path", ""), rid)
     return response
 
 for r in (auth.router, system.router, scheduler.router, books.router, subjects.router, vouchers.router, invoices.router,
@@ -446,6 +463,28 @@ async def dbapi_error_handler(request, exc: DBAPIError):
         status_code=500,
         content={"detail": f"数据库内部错误（请求号 {rid}），请联系管理员并提供该请求号"},
         headers={"X-Request-ID": rid},
+    )
+
+
+@app.exception_handler(PoolTimeoutError)
+async def pool_timeout_handler(request, exc: PoolTimeoutError):
+    """连接池排空 → 503 + Retry-After，**不是 500**。
+
+    ``DB_POOL_TIMEOUT``（5 秒）到点时 SQLAlchemy 抛的是
+    ``sqlalchemy.exc.TimeoutError`` —— 它不是 ``DBAPIError``，上面那个处理器
+    接不住，落到 Starlette 的兜底就是 500「服务器错误」。
+
+    而这里的事实是「**现在忙，过两秒再来**」：库没坏、数据没坏、SQL 没错。
+    两者的用户体感差得很远 —— 500 是「系统坏了」，503 是「等一下」；
+    前者会让人以为刚记的账丢了。``Retry-After`` 让浏览器/代理知道该等多久，
+    而不是立刻重试把池子压得更狠。
+    """
+    rid = getattr(request.state, "request_id", "-")
+    log.warning("连接池超时 %s %s rid=%s", request.method, request.url.path, rid)
+    return JSONResponse(
+        status_code=503,
+        content={"detail": f"系统繁忙，请稍后重试（请求号 {rid}）"},
+        headers={"X-Request-ID": rid, "Retry-After": "2"},
     )
 
 

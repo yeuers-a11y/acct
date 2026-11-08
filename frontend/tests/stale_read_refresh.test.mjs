@@ -11,7 +11,8 @@
  *
  * 这里守四件事：
  *   · 已完成的业务缓存不作为后续读取的来源；
- *   · 写成功后命中的缓存会主动重取；
+ *   · **写成功后命中的缓存会被作废，但不会被重放一遍**（2026-11-08 改：
+ *     重放是请求放大的来源，见下面那段的注释）；
  *   · 同一趟在途请求仍会被相同调用共享；
  *   · 切回前台时只重取安全的只读页面。
  */
@@ -177,46 +178,55 @@ await t('第二批 GET 不复用上一批已完成缓存', async () => {
 })
 
 console.log('')
-console.log('== 提交成功后自动重取 ==')
+console.log('== 写成功之后：缓存作废，但**不**把旧查询重放一遍 ==')
 
-console.log('')
-console.log('== 顶栏那个「刷新当前页」必须真的刷新 ==')
+// **这两条在 2026-11-08 改过断言方向。** 原来断言的是「写完之后缓存自动重取」，
+// 而那圈「作废就把每条旧查询原样重发一遍」正是生产上请求放大的来源：
+// 一次凭证保存（700ms 防抖）重放会话里攒下的每一条命中查询 ——
+// 19:40–20:05 的 1693 条请求里有 769 条 `ledger/voucher-balances`（每条都是
+// 一次整本账聚合）就是这么来的，59 次写 × 每次约 22.7 条。
+//
+// 它换来的「界面是新数」并不来自重放：四个 profile 的 staleTime 全是 0，
+// 读取侧永远回网络，而重放写回条目之后没有任何页面读到它。
+// 所以现在钉住的是**真正要紧的两件事**：写完之后这条缓存必须被作废
+// （在途的旧响应要能被丢弃），以及**下一次真的去读了，拿到的是新数**。
 
-await t('提交凭证后，已打开的凭证列表缓存会自动重取', async () => {
+await t('提交凭证后，已打开的凭证列表被作废但不重放', async () => {
   freshContext()
   const be = stubBackend()
+  const key = ['v1', 'http-get', 'user:1', 11, null, '/books/11/vouchers', {}]
   try {
     await http.get('/books/11/vouchers')
     await http.post('/books/11/vouchers', { x: 1 })
-    await waitFor(() => queryCache.peek([
-      'v1', 'http-get', 'user:1', 11, null, '/books/11/vouchers', {},
-    ])?.data?.version === be.version)
-    const gets = be.countGets('/books/11/vouchers')
+    assert.equal(queryCache.peek(key)?.invalidated, true,
+      '写之后没有作废缓存 —— 写之前在途的旧响应会被当成新数写回去')
+    assert.equal(be.countGets('/books/11/vouchers'), 1,
+      '写操作把缓存里的旧查询重放了一遍（请求放大又回来了）')
     const after = await http.get('/books/11/vouchers')
     assert.equal(after.data.version, be.version,
-      '提交凭证后缓存没有自动重取，凭证列表仍可能显示旧数据')
-    assert.equal(be.countGets('/books/11/vouchers'), gets + 1,
-      '第二次读取未重新校验服务端')
+      '提交凭证后再读，拿到的还是旧数')
   } finally { be.restore() }
 })
 
-await t('提交科目后，已打开的科目表缓存会自动重取', async () => {
+await t('提交科目后，已打开的科目表被作废但不重放', async () => {
   freshContext()
   const be = stubBackend()
+  const key = ['v1', 'http-get', 'user:1', 11, null, '/books/11/subjects', {}]
   try {
     await http.get('/books/11/subjects')
     await http.post('/books/11/subjects', { code: '1001', name: '测试科目' })
-    await waitFor(() => queryCache.peek([
-      'v1', 'http-get', 'user:1', 11, null, '/books/11/subjects', {},
-    ])?.data?.version === be.version)
-    const gets = be.countGets('/books/11/subjects')
+    assert.equal(queryCache.peek(key)?.invalidated, true,
+      '写之后没有作废缓存 —— 写之前在途的旧响应会被当成新数写回去')
+    assert.equal(be.countGets('/books/11/subjects'), 1,
+      '写操作把缓存里的旧查询重放了一遍（请求放大又回来了）')
     const after = await http.get('/books/11/subjects')
     assert.equal(after.data.version, be.version,
-      '提交科目后缓存没有自动重取，科目表仍可能显示旧数据')
-    assert.equal(be.countGets('/books/11/subjects'), gets + 1,
-      '第二次读取未重新校验服务端')
+      '提交科目后再读，拿到的还是旧数')
   } finally { be.restore() }
 })
+
+console.log('')
+console.log('== 顶栏那个「刷新当前页」必须真的刷新 ==')
 
 await t('「刷新当前页」作废得到这一册的缓存（以前一条都作废不了）', async () => {
   freshContext()

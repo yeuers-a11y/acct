@@ -186,7 +186,6 @@ export const queryCache = {
     const wantedTags = new Set(tags)
     const bookScope = bookId === undefined || bookId === null ? null : `book:${bookId}`
     const removed = []
-    const refresh = []
     // **「要作废哪几条」只问标签和 key；scope/bookId 是「在哪一册里作废」。**
     //
     // 以前把 scope 也算进了 hasSelector，于是顶栏那个「刷新当前页」按钮
@@ -213,9 +212,6 @@ export const queryCache = {
         entry.updatedAt = now()
         removed.push(serialized)
         notify(serialized, { type: 'invalidate', key: serialized })
-        // 缓存条目本身保存了最近一次查询函数；即使页面没有订阅者，
-        // 写成功后也要主动把命中的缓存重取成新数据。
-        if (typeof entry.query === 'function') refresh.push({ serialized, entry })
       }
     }
     for (const [serialized, request] of inflight) {
@@ -231,9 +227,29 @@ export const queryCache = {
         versioned.add(serialized)
       }
     }
-    for (const { serialized, entry } of refresh) {
-      void startFetch(serialized, entry.key, entry.query, entry.options).catch(() => {})
-    }
+    // **「作废之后把每条旧查询原样重发一遍」在这里被删掉了（2026-11-08）。**
+    //
+    // 原来这里有一圈 ``for (… refresh) void startFetch(…)``：作废时把每条
+    // 缓存条目里存着的 ``entry.query`` 重新发一趟，想让缓存「写完之后是新数」。
+    //
+    // 它从来没起到那个作用 —— ``CACHE_DEFAULTS`` 里四个 profile 的
+    // ``staleTime`` 全是 0，``isStale()`` 因此恒为真，``client.js`` 的读取侧
+    // 永远回网络（那边的注释也写了这一点）。也就是说**这份缓存从不作读源**，
+    // 重取回来的数据写进条目之后没有任何人会读到它：``useCachedQuery`` 那套
+    // 订阅机制全仓没有一个页面在用。
+    //
+    // 而它付出的代价是实打实的：一次凭证自动保存（700ms 防抖）就重放
+    // 会话里攒下的**每一条**命中查询。生产日志实测 19:40–20:05 的 1693 条
+    // 请求里，769 条 ``ledger/voucher-balances``（每条都是一次整本账聚合）
+    // 就是这么来的 —— 59 次写 × 每次约 22.7 条，98% 落在写后同一簇里。
+    //
+    // 页面「写完之后要看到新数」靠的**不是**这里，是各页面自己在写完之后的
+    // 显式重载。缓存作废本身仍然照常：``keyVersions`` 照旧递增，
+    // **写之前在途的旧响应照样会被丢弃**（见 ``startFetch`` 里的版本比较）。
+    //
+    // shortcut: 这里不再主动预热缓存；哪天 ``staleTime`` 调成大于 0
+    // （让缓存真的作读源），需要把「写后预热」按需补回来，否则写完的第一屏
+    // 会先拿到旧值再自己过期。
     return removed.length
   },
 

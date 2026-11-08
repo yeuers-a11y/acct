@@ -60,8 +60,14 @@ Figures，closing 即账套首期的期初，区间查询不再需要分叉。
 
 压测（``压测基线报告_2026-10-15.md``）量出来多人同时看同一账套时，
 每次请求都把同一份聚合重算一遍，77.7ms 就在这里。判据是数据库里的
-``book.data_version``：任何影响聚合的写都在同一事务里 +1（迁移 0015，
-PostgreSQL 语句级触发器做的），引擎构造时**第一条 SQL** 就是读它。
+版本号：科目/期间的写顶 ``book.data_version``，期初的写顶
+``book.openings_version``，凭证/分录的写只顶**它自己那一期**的
+``period_data_version.data_version``（迁移 0015 + 0051，PostgreSQL 语句级触发器做的）。
+引擎构造时**第一批 SQL** 就是读它们。
+
+为什么按期间拆（2026-11）：整本一个版本号时，改一张 2026-01 的凭证会让
+60 个期间的聚合一起白算，而那些期间的发生额一行都没变。拆开之后一次写
+只废掉它自己那一期。
 
 保证的是：写提交之后，**任何在此之后开始的请求**一定读到新数；
 多 worker 之间天然一致（版本号在库里，缓存只是各自一份副本）。
@@ -92,7 +98,8 @@ from sqlalchemy.orm import Session
 from app.accounting.organize import carry_forward_clause
 from app.core.voucher_no import seq_expr
 from app.ledger.cache import cache_for
-from app.models import Book, Entry, Period, PeriodOpening, Subject, Voucher
+from app.models import (Book, Entry, Period, PeriodDataVersion, PeriodOpening,
+                        Subject, Voucher)
 from app.models.book import book_first_ord
 
 ZERO = Decimal("0")
@@ -121,11 +128,11 @@ def shared(kind: str, key: Any):
     「某种东西缓存多大、留多久」在 config.py 里，不是每个调用点各写一遍 ——
     写在调用点的话，改一次要翻半个目录。
 
-    **不同种类的缓存用不同的上界**（2026-10-24 性能审计）：``moves`` 的
-    一条是**整本账**的发生额聚合（压测规模 ~2.7 MB/条），其余三种
+    **不同种类的缓存用不同的上界**（2026-10-24 性能审计）：``moves`` 的一条
+    是一**期**的发生额聚合（2026-11 按期分键之后，原来一条是整本账），其余三种
     （periods / ancestors / openings）一条只有几十 KB。共用一个上界的话，
-    光是 moves 就会在每个 worker 里常驻十几 MB —— 在 1.6 GB 的生产机上
-    这不是小数目。详见 config.py 里 ``ledger_cache_moves_maxsize`` 的注释。
+    moves 会挤掉另外三种 —— 而在 1.6 GB 的生产机上它自己也不能无界。
+    详见 config.py 里 ``ledger_cache_moves_maxsize`` 的注释。
     """
     from app.core.config import settings
 
@@ -239,17 +246,49 @@ class LedgerEngine:
     _shared_ancestors: dict[Any, dict[int, list[int]]] | None = None
     _shared_openings: dict[Any, dict[tuple[int, int], Decimal]] | None = None
     _shared_moves: dict[Any, dict[tuple[int, int], tuple[Decimal, Decimal]]] | None = None
-    # 本实例读到的账套数据版本。**在 __post_init__ 里读，且必须是第一条 SQL** ——
+    # 本实例读到的三个版本号。**在 __post_init__ 里读，且必须是第一批 SQL** ——
     # 顺序是硬约束，反序会把旧数据缓存进新版本的键（见 cache.py 的说明）。
     _data_version: int | None = field(default=None, init=False, repr=False)
+    _openings_version: int | None = field(default=None, init=False, repr=False)
+    _period_versions: dict[int, int] = field(default_factory=dict, init=False, repr=False)
 
     def __post_init__(self) -> None:
         # 先读版本号，之后才允许有任何别的查询。
         # 这一行是整个跨请求缓存的地基：它决定了后面所有缓存键的形状。
-        # 代价是一次主键查询；收益是「写完立刻刷新总账看到的一定是新数」。
-        self._data_version = self.db.scalar(
-            select(Book.data_version).where(Book.id == self.book_id)
-        ) or 0
+        # 代价是两次只走索引的查询；收益是「写完立刻刷新总账看到的一定是新数」。
+        #
+        # **为什么是两个账套级版本 + 一张期间版本表**：任何一张凭证的写
+        # 都顶起 ``book.data_version`` 时，改一张 2026-01 的凭证会让 60 个
+        # 期间的聚合一起白算 —— 而那些期间的发生额一行都没变。拆开之后
+        # 一次写只废掉它自己那一期。推演见
+        # migrations/versions/0051_period_data_version.py。
+        row = self.db.execute(
+            select(Book.data_version, Book.openings_version)
+            .where(Book.id == self.book_id)
+        ).first()
+        self._data_version = int(row[0] or 0) if row else 0
+        self._openings_version = int(row[1] or 0) if row else 0
+        # 按期版本在**独立的表**里（迁移 0051）。没写过的期间没有行，
+        # 按 0 算 —— 第一次写会把它变成 1，键照样变。
+        self._period_versions = self._versions_of(None)
+
+    def _versions_of(self, ords: list[int] | None) -> dict[int, int]:
+        """读若干期（``None`` = 全部）的版本号。**一条语句、一个快照。**
+
+        取数前后各读一次、要求两次完全相同，是 :meth:`_query_movements`
+        判断「这段时间里有没有写落地」的办法 —— 版本号只增不减，
+        两次相同就说明中间没有任何写提交过，那条 SQL 看到的必然是同一个
+        状态（回滚的写不留痕迹，所以不会把「写到一半又退了」误判成没写）。
+        """
+        stmt = (
+            select(Period.ord, PeriodDataVersion.data_version)
+            .outerjoin(PeriodDataVersion,
+                       PeriodDataVersion.period_id == Period.id)
+            .where(Period.book_id == self.book_id)
+        )
+        if ords is not None:
+            stmt = stmt.where(Period.ord.in_(ords))
+        return {int(o): int(v or 0) for o, v in self.db.execute(stmt).all()}
 
     # 口径相关的键片段。两个口径必须分开 —— 它们的差额恰好是结转凭证金额，
     # 混在一起会让利润表在月度结转之后显示「本期净额恒为 0」。
@@ -263,9 +302,30 @@ class LedgerEngine:
 
         漏一个的后果不是「慢」，是**算错**：比如漏了 include_unposted，
         未记账凭证的余额就不会出现在账簿上，而缓存照样命中。
+
+        这里的 ``_data_version`` 是**账套级**的（科目树、期间表的写才顶它），
+        **不包括**凭证/分录的写 —— 那些只在 :meth:`_moves_key` 里按期间进键。
         """
         return (self.book_id, self._data_version, self._caliber,
                 self.include_unposted, self.exclude_voucher_id)
+
+    def _moves_key(self, scope: Any, ord_: int, version: int | None = None) -> tuple:
+        """**一期一条**的发生额缓存键。
+
+        期间版本号在这里、而不是 :attr:`_key_salt` 里：写一张 2026-01 的凭证
+        只该废掉 2026-01 那一条。口径维度必须一起带 —— 报表口径排除了结转
+        凭证，两个口径混用会让利润表在结转后显示「本期净额恒为 0」。
+
+        **但账套级版本（`_data_version`）也必须在键里。** 存进去的是
+        **已经上卷到祖先链**的金额；科目树一改（把一棵子树改挂到新父级），
+        每一期的父子分配都变了，而那只顶 `book.data_version`、不顶期间版本。
+        少了它，旧父级会继续含着那笔钱、新父级为 0，直到 TTL —— 全程不报错。
+        `_data_version` 只随科目/期间的写变，凭证写不会顶它，所以带上它
+        不会让按期分键白做。
+        """
+        return ("moves", self.book_id, self._data_version, self._caliber,
+                self.include_unposted, self.exclude_voucher_id, scope, ord_,
+                self._period_versions.get(ord_, 0) if version is None else version)
 
     # ---------------- 构造入口（口径契约） ----------------
 
@@ -493,18 +553,87 @@ class LedgerEngine:
         （:meth:`_cum_movements` 负责展开）—— 直接传父科目 id 会匹配不到
         任何分录，且不报错。
 
-        **结果跨请求复用。** 这是压测里那条 77.7ms 的聚合，缓存键带
-        ``data_version`` 与全部口径过滤条件（见 :attr:`_key_salt`）。
-        返回的是**共享的字典**，调用方只读不改 —— 真去改它就是在改别人的缓存。
+        **结果跨请求复用，而且是按期一存的。** 键见 :meth:`_moves_key`：
+        改一张 2026-01 的凭证只废掉 2026-01 那一条，另外 59 期照旧命中。
+        实测（账套 30）累计到第 49 期一次 51.5 ms，单期只要 6.3 ms ——
+        日常的「改一张重看一次」几乎只碰得到一期。
+
+        **必须一次补齐缺失的期，不能逐个 ``get_or_set``。** 后者会把
+        「1 次查询」变成「N 次单条查询」，N 就是期间数（60 期 = 60 趟往返），
+        比不缓存还慢。所以先只读地探一遍（``BoundedTTLCache.get``），
+        把缺的期攒起来一次查回来。
+
+        返回的是拼好的新字典，调用方只读不改。
         """
         scope = tuple(subject_ids) if subject_ids else None
-        key = ("moves",) + self._key_salt + (scope, up_to_ord)
-        return shared("moves", key).get_or_set(
-            key, lambda: self._query_movements_uncached(up_to_ord, subject_ids))
+        cache = shared("moves", scope)
+        wanted = sorted(o for o in self._period_map() if o <= up_to_ord)
 
-    def _query_movements_uncached(self, up_to_ord: int, subject_ids: list[int] | None
-                                  ) -> dict[tuple[int, int], tuple[Decimal, Decimal]]:
-        """真正发 SQL 的那一半。与 :meth:`_query_movements` 只差「有没有走缓存」。"""
+        got: dict[int, Any] = {}
+        missing: list[int] = []
+        for o in wanted:
+            hit = cache.get(self._moves_key(scope, o))
+            if hit is None:
+                missing.append(o)
+            else:
+                got[o] = hit
+
+        if missing:
+            slices, versions = self._fetch_slices(missing, subject_ids)
+            # **两个时点不能拼成一份余额**（2026-11-08 对抗式复核）。
+            #
+            # 命中的那些期是「构造这个引擎那一刻」的切片，刚补回来的期是
+            # 「现在」的。单期写不会让它们打架（改这一期不影响别期的发生额），
+            # 但**一次事务里跨期写**会：改凭证日期跨月、批量退回记账、
+            # 年度结转，都在同一个事务里顶起两个及以上的期。这时混着用，
+            # 逐期滚出来的余额**在任何已提交状态里都不存在** —— 而且看起来
+            # 完全正常，试算也平，没有任何闸门能发现。
+            #
+            # 判据是版本号：补回来的期里只要有一期的版本与构造时不同，
+            # 就说明有写落在了窗口里。这一趟整批重取（一条语句，内部一致），
+            # 旧命中全部作废；取不出来的那一趟就不进缓存，只保证这次是对的。
+            drifted = versions is None or any(
+                versions.get(o, 0) != self._period_versions.get(o, 0) for o in missing)
+            if drifted:
+                slices, versions = self._fetch_slices(wanted, subject_ids)
+                got = dict(slices)
+            else:
+                got.update(slices)
+            if versions:
+                for o, slice_ in slices.items():
+                    cache.set(self._moves_key(scope, o, versions.get(o)), slice_)
+
+        merged: dict[tuple[int, int], tuple[Decimal, Decimal]] = {}
+        for o in wanted:
+            merged.update(got[o])
+        return merged
+
+    def _fetch_slices(self, ords: list[int], subject_ids: list[int] | None
+                      ) -> tuple[dict[int, dict[tuple[int, int], tuple[Decimal, Decimal]]],
+                                 dict[int, int] | None]:
+        """取数，并把这个切片**属于哪个版本**一起确定下来（括号法）。
+
+        返回 ``(slices, versions)``。``versions is None`` 表示**这次判断不了**：
+        取数前后各读一次版本号，两次不同就说明这期间有写落地（版本号只增
+        不减），这次拿到的数可能是两个时点之间的东西 —— 调用方据此重取。
+
+        为什么不在数据 SQL 里顺手把版本号选出来：那要把 ``period`` /
+        ``period_data_version`` 挂进聚合的 join 与 group by，而这条语句的形状
+        是照着覆盖索引 ``ix_entry_book_period`` 调的（见迁移 0051 性能实测）。
+        两次只走索引的小查询便宜得多，也不动那条语句的执行计划。
+        """
+        before = self._versions_of(ords)
+        slices = self._query_movements_uncached(ords, subject_ids)
+        after = self._versions_of(ords)
+        return slices, (before if before == after else None)
+
+    def _query_movements_uncached(self, ords: list[int], subject_ids: list[int] | None
+                                  ) -> dict[int, dict[tuple[int, int], tuple[Decimal, Decimal]]]:
+        """真正发 SQL 的那一半：一次查回**多个期间**，按期间分好再返回。
+
+        按期间分是因为缓存也是按期存的（见 :meth:`_moves_key`）——
+        一次 SQL 拆成 N 份小结果，各自进各自的键。
+        """
         stmt = (
             select(
                 Entry.subject_id,
@@ -517,7 +646,7 @@ class LedgerEngine:
                 ).label("cr"),
             )
             .join(Voucher, Voucher.id == Entry.voucher_id)
-            .where(Entry.book_id == self.book_id, Entry.period_ord <= up_to_ord)
+            .where(Entry.book_id == self.book_id, Entry.period_ord.in_(ords))
             .group_by(Entry.subject_id, Entry.period_ord)
         )
         if subject_ids:
@@ -532,15 +661,15 @@ class LedgerEngine:
         if self.exclude_voucher_id:
             stmt = stmt.where(Voucher.id != self.exclude_voucher_id)
 
-        rolled: dict[tuple[int, int], list[Decimal]] = {}
+        acc: dict[int, dict[tuple[int, int], list[Decimal]]] = {o: {} for o in ords}
         ancestors = self._ancestor_map()
         for sid, o, dr, cr in self.db.execute(stmt).all():
+            bucket = acc.setdefault(o, {})
             for node in ancestors.get(sid, [sid]):
-                key = (node, o)
-                cell = rolled.setdefault(key, [ZERO, ZERO])
+                cell = bucket.setdefault((node, o), [ZERO, ZERO])
                 cell[0] += Decimal(dr)
                 cell[1] += Decimal(cr)
-        return {k: (v[0], v[1]) for k, v in rolled.items()}
+        return {o: {k: (v[0], v[1]) for k, v in b.items()} for o, b in acc.items()}
 
     def period_net_from_voucher(self, period_ord: int, seq: int,
                                 voucher_id: int) -> dict[int, Decimal]:
@@ -600,9 +729,11 @@ class LedgerEngine:
         return {sid: cell[0] - cell[1] for sid, cell in rolled.items()}
 
     def _openings(self) -> dict[tuple[int, int], Decimal]:
-        """期初快照上卷后的结果。跨请求复用（键里带 data_version）。"""
+        """期初快照上卷后的结果。跨请求复用（键里带版本号）。"""
         if self._openings_cache is None:
-            key = ("openings",) + self._key_salt
+            # 除了 openings_version 还要带 _data_version：上卷要过科目树
+            # （``_roll_up_openings`` 里的 ``_ancestor_map``），科目改了就得重算。
+            key = ("openings", self.book_id, self._data_version, self._openings_version)
             self._openings_cache = shared("openings", key).get_or_set(
                 key, self._roll_up_openings)
         return self._openings_cache

@@ -42,8 +42,14 @@ macOS + PostgreSQL 16 容器）。
 **放大连接池让系统慢了 27%。** 连接数不是瓶颈；更多并发只会让更多查询去抢
 PG 的同一批 buffer，放大争用。
 
-> 若调整 `db_pool_size` / `db_pool_max_overflow`，**必须同时核算**
-> `worker 数 × (pool_size + max_overflow)` 与 PG 的 `max_connections`。
+> 若调整 `db_pool_size` / `db_pool_max_overflow`，**必须同时核算**完整的
+> 连接预算 —— 不是只比「池上限 vs max_connections」：
+>
+> ```
+> worker 数 × (pool_size + max_overflow) + 其它进程 + superuser_reserved ≤ max_connections
+> ```
+>
+> 漏掉后两项正是 2026-11-08 生产 500 的成因，完整推导见第四节「连接预算」。
 > 这是一条耦合的等式，不是两个独立旋钮。
 
 ---
@@ -99,7 +105,7 @@ API 只占 210%），应用侧再加进程只是让更多请求同时去挤 PG�
 | `effective_cache_size` | `3GB` | 内存的 75%，**只给规划器做参考，不占内存** |
 | `work_mem` | `8MB` | **按连接数反推**：30 条连接 × 8 MB = 240 MB，最坏情况可控 |
 | `maintenance_work_mem` | `256MB` | 只给建索引/改表这类一次性操作 |
-| `max_connections` | `50` | 应用稳态只用 30，默认 100 偏大 |
+| `max_connections` | `30` | 按连接预算算：`2×(5+5) + 4 + 3 = 27 ≤ 30`。**不要写 50** —— 这一档的 `work_mem=8MB` 是按 30 条连接反推的，写 50 最坏会变成 400 MB（见下面的内存预算告警） |
 | `max_wal_size` | `2GB` | Excel 导入会产生大量 WAL |
 
 ### 1.6 GB 档（**当前生产机**，43.138.178.174，2026-10-24 新增）
@@ -108,7 +114,7 @@ API 只占 210%），应用侧再加进程只是让更多请求同时去挤 PG�
 |---|---|---|
 | `shared_buffers` | **`160MB`** | 10% × 1600。共享机上它是**永不回收**的常驻内存，必须小 |
 | `work_mem` | **`2MB`** | 30 连接 × 2 = 60 MB 最坏（4 GB 档的 8 MB 按比例下来） |
-| `max_connections` | **`30`** | = 2 worker × (pool 5 + overflow 10) = 30，与 `config.py` 的默认值精确对齐 |
+| `max_connections` | **`30`** | 装得下「应用池上限 + 其它进程 + 超级用户预留」：`2×(5+5) + 4 + 3 = 27 ≤ 30`。**不能拿池上限直接跟它比** —— 见下面的「连接预算」 |
 | `maintenance_work_mem` | **`64MB`** | 夜间建索引独占；PG 峰值 = 200 + 210 + 64 ≈ 474 MB |
 | `effective_cache_size` | **`640MB`** | 40% × 1600 ≈ shared_buffers 160 + 可用页缓存 ~480 |
 | `max_wal_size` | **`512MB`** | 磁盘；2 GB 在小盘上会挤掉 `.releases` 的 dump 空间 |
@@ -116,6 +122,59 @@ API 只占 210%），应用侧再加进程只是让更多请求同时去挤 PG�
 | `autovacuum_work_mem` | **`32MB`** | 默认 64 MB × 3 workers = 192 MB 尖峰 |
 | `max_parallel_workers` | **`4`** | PG 默认 8；每个并行 worker 独立吃 `work_mem` |
 | `max_parallel_workers_per_gather` | **`2`** | 每个并行 worker 独立吃 `work_mem` |
+
+#### 连接预算：这条等式少算任何一项都会重现 2026-11-08 的 500
+
+上表那一行原来写的是「= 2 worker × (pool 5 + overflow 10) = 30，与
+`config.py` 的默认值**精确对齐**」—— **那是假对齐**。30 只算了应用侧的
+池上限，漏掉两样：
+
+1. **`superuser_reserved_connections`（默认 3）** —— 普通角色 `cwq` 拿不到
+   这三个槽，可用的是 **27**，不是 30；
+2. **其它进程各自建池** —— `scripts/scheduler_watchdog.py` 与
+   `scripts/backup_to_oss.py` 都 `from app.core.db import SessionLocal`，
+   也就是**各自一套池**；`pg_dump` 备份还另开一条连接。
+
+于是事故当天：应用侧上限 30 > 普通角色可用 27，突发时 PG 直接拒绝建连：
+
+```
+FATAL: remaining connection slots are reserved for roles with the SUPERUSER attribute
+```
+
+> **注意报错不是** `sorry, too many clients already`。在 PG 日志里 grep 后者
+> 是 **0 命中** —— 这两个报错来自不同的拒绝路径，判错会让整个排查方向跑偏。
+> 事故当天 `remaining connection slots` 有 118 条，与 nginx 5xx 逐分钟 1:1。
+
+正确的等式：
+
+```
+进程数 × (pool_size + max_overflow)      ← 应用侧上限
++ 其它进程的预留                          ← 看门狗 / OSS 备份 / pg_dump / 人工排查
++ superuser_reserved_connections          ← PG 自己要留的
+≤ max_connections                         ← 实际生效值
+```
+
+当前取值：`2 × (5 + 5) + 4 + 3 = 27 ≤ 30`，余量 3。
+
+**判据不能只看 `max_connections` 生效值**，要看普通角色的**可用槽位**：
+
+```bash
+sudo -u postgres psql -d cwq -Atc "
+  select current_setting('max_connections')::int
+       - current_setting('superuser_reserved_connections')::int as usable_for_normal_role"
+```
+
+**这条等式由 `backend/tests/test_prod_config_guard.py` 断言。** 它同时读三份
+声明 —— `config.py` 的池默认值、`.env.example` 的 `CWQ_API_WORKERS` /
+`CWQ_API_MAX_CONCURRENCY`、以及本文件 `ALTER SYSTEM` 里的那个数 ——
+任何一份改了而另外两份没跟上，测试就红。
+
+**内存不是这条式子的限制。** 2026-11-08 实测（PSS 口径，不是 RSS ——
+RSS 会把 `shared_buffers` 在每个 backend 上重复计一遍）：PG 全部进程合计
+**103 MB**，空闲 client backend 每个 **1~5 MB**，主机可用 **793 MB**。
+`max_connections` 从 30 提到 50 也只要多占 40~100 MB。
+**限制在应用侧别把池开到装不下**，不在机器。
+
 
 **改完必须重启 PG**（`ALTER SYSTEM` 只改配置文件；而且这台机上的 PG
 **不在容器里** —— 完整改法与判据见第十一节）：
@@ -146,14 +205,15 @@ ALTER SYSTEM SET max_parallel_workers_per_gather=2;"
 | Docker 容器 ×3 | **待实测** | `docker stats --no-stream` —— 这一格是整个预算里最不确定的 |
 | uvicorn 父进程 | 28 | 本文第一节 |
 | uvicorn worker ×2 | 208 | 2 × 104 MB（延迟导入后） |
-| 账簿聚合缓存 ×2 worker | 22 | `LEDGER_CACHE_MOVES_MAXSIZE=4` × 2.7 MB × 2（见下） |
+| 账簿聚合缓存 ×2 worker | 18 | `LEDGER_CACHE_MOVES_MAXSIZE=64` × 0.14 MB × 2（见下） |
 | PostgreSQL（按 1.6 GB 档参数） | 300 | 见上表算式 |
 | **合计（不含 Docker）** | **948** | 1600 − 948 = **652 MB** 给 Docker 与发版尖峰 |
 
-> 账簿聚合缓存这一格在 2026-10-24 从 48 MB 降到了 22 MB：
-> `moves` 缓存一条就是**整本账**的发生额聚合（压测规模 7,608 组 ≈ 2.7 MB），
-> 原来的 maxsize=16 对它太大。现在 `moves` 单独用
-> `LEDGER_CACHE_MOVES_MAXSIZE=4`（见 `config.py`）。
+> 账簿聚合缓存这一格 2026-10-24 从 48 MB 降到 22 MB，2026-11-08 又改成 18 MB：
+> 迁移 `0051_period_data_version` 之后 `moves` **按会计期间分键**，
+> 一条不再是整本账（≈ 2.7 MB），而是**一期**（生产账套 30 实测 ≈ 0.14 MB）。
+> 上界从 4 调到 64 是为了**装得下一整本 60 期** —— 原来 4 条连一本账的
+> 任何一期都装不下，改一张凭证就整本重算（见 `config.py`）。
 
 ### 为什么 `work_mem` 要按连接数反推
 
@@ -164,8 +224,8 @@ ALTER SYSTEM SET max_parallel_workers_per_gather=2;"
 
 > ⚠️ 4 GB 档那张表里 `work_mem=8MB` 与 `max_connections=50` **自身矛盾**：
 > 正文按 30 条连接算 240 MB，表里的 50 会让最坏情况变成 400 MB。
-> 4 GB 档的 `max_connections` 应改成 **30**（与 `config.py` 的
-> `pool_size 5 + overflow 10` × 2 worker 精确对齐）。
+> 那一格现在已改成 **30**，与第四节「连接预算」的等式一致
+> （`2×(5+5) + 4 + 3 = 27 ≤ 30`）。
 
 ### 验证方法
 
@@ -461,7 +521,7 @@ nginx -t && systemctl reload nginx    # 宝塔上用 nginx -s reload
 |---|---|---|---|
 | `shared_buffers` | 20 MB | 160 MB | ⚠️ 偏低但可用（PG 16 默认；新机实测 2 GB 内存下够用，见下注） |
 | `work_mem` | 2 MB | 2 MB | ✅ 已达标 |
-| `max_connections` | 30 | 30 | ✅ 已达标 |
+| `max_connections` | 30 | 30 | ✅ 已达标（**还要单独核一遍普通角色可用槽位**：30 − 3 预留 = 27，见第四节「连接预算」） |
 | `maintenance_work_mem` | 64 MB | 64 MB | ✅ 已达标 |
 | `effective_cache_size` | 640 MB | 640 MB | ✅ 已达标 |
 | `max_wal_size` | 512 MB | 512 MB | ✅ 已达标 |
@@ -610,19 +670,30 @@ logrotate -d /etc/logrotate.d/cwq-api
 `INVOICE_STORAGE_DIR=…/backend/data/invoices`。
 
 **下面三项在代码里都有默认值，不配也能正常工作**
-（`ledger_cache_moves_maxsize=4`、`CWQ_API_MAX_CONCURRENCY=32`、
+（`ledger_cache_moves_maxsize=64`、`CWQ_API_MAX_CONCURRENCY=32`、
 `CWQ_API_MAX_REQUESTS=2000`）。**建议显式写上**，理由是「配置文件要能读出
 当前生效值」，而不是「不配就会出错」：
 
 ```
-LEDGER_CACHE_MOVES_MAXSIZE=4
+LEDGER_CACHE_MOVES_MAXSIZE=64
 CWQ_API_MAX_CONCURRENCY=32
 CWQ_API_MAX_REQUESTS=2000
 CWQ_API_MAX_REQUESTS_JITTER=200
 ```
 
-> `CWQ_API_MAX_CONCURRENCY` 注意 **MCP 的 SSE 连接会长期占住一个名额**
-> （nginx 侧读超时 360 s）。真的不够用就调大。
+`CWQ_API_MAX_CONCURRENCY` 是**每进程**的，它数的是**开着的 socket**，
+不是「在途请求」：uvicorn 的判据是 `len(self.connections) >= limit`，
+而空闲的 keep-alive 连接照样在集合里。上游 nginx 配了 `keepalive 32`
+（`deploy/nginx/*.conf`），所以这个值**必须不低于 32** —— 曾经试过 10，
+一波突发之后挂在池里的空闲连接会把正常请求打成 503。
+
+> 它是 **fd 与内存的安全网**，不负责保护数据库。那件事由
+> `DB_POOL_SIZE + DB_POOL_MAX_OVERFLOW`（每进程 10）加 `DB_POOL_TIMEOUT`
+> （5 秒，超时转 503）精确负责。2026-11-08 的教训是「池的上限超过了 PG 的
+> 可用槽」（2 × (5+10) = 30 > 27），不是「这个值该小」。
+>
+> **MCP 的 SSE 连接会长期占住一个名额**（nginx 侧读超时 360 s）。
+
 
 ### 11.5 发布后验收（判据）
 
@@ -641,6 +712,16 @@ ps -eo args | grep '[u]vicorn app.main:app'
 #   期望：--workers 2 --timeout-keep-alive 60
 #         --limit-concurrency 32 --limit-max-requests 2000
 #         --limit-max-requests-jitter 200 --no-access-log
+#
+#   判据：--limit-concurrency 必须 **≥ nginx upstream 的 keepalive**（32）——
+#   它数的是开着的 socket，空闲 keep-alive 连接也占名额。数据库那一侧的保护
+#   由 DB_POOL_TIMEOUT=5（超时转 503）负责，不靠这个值。
+
+# 连接预算（普通角色真正拿得到的槽位，不是 max_connections 字面值）
+sudo -u postgres psql -d cwq -Atc "
+  select current_setting('max_connections')::int
+       - current_setting('superuser_reserved_connections')::int"
+#   期望：27。应用侧上限 2×(5+5) + 其它进程 4 = 24 ≤ 27，余 3
 ```
 
 ### 11.6 ~~给 3 个 Docker 容器设内存上限~~ —— **撤回**

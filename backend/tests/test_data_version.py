@@ -32,7 +32,7 @@ from sqlalchemy import select, text
 
 from app.ledger import cache as cache_mod
 from app.ledger.engine import LedgerEngine
-from app.models import Book, Entry, Period, Subject, Voucher
+from app.models import Book, Entry, Period, PeriodDataVersion, Subject, Voucher
 
 
 @pytest.fixture(autouse=True)
@@ -51,6 +51,20 @@ def _clean_shared_cache():
 def _version(db, book_id: int) -> int:
     db.expire_all()
     return db.scalar(select(Book.data_version).where(Book.id == book_id)) or 0
+
+
+def _openings_version(db, book_id: int) -> int:
+    db.expire_all()
+    return db.scalar(select(Book.openings_version).where(Book.id == book_id)) or 0
+
+
+def _period_version(db, book_id: int, ord_: int) -> int:
+    """该期的**发生额**版本号（独立表 ``period_data_version``，迁移 0051）。"""
+    db.expire_all()
+    return db.scalar(
+        select(PeriodDataVersion.data_version)
+        .join(Period, Period.id == PeriodDataVersion.period_id)
+        .where(Period.book_id == book_id, Period.ord == ord_)) or 0
 
 
 def _subjects(db, book_id: int) -> dict:
@@ -92,25 +106,32 @@ def _movements_total(db, book_id: int, subject_ids=None) -> Decimal:
 def test_版本号会被每一种写顶起来(db, book, admin_user, make_voucher):
     """**漏掉任何一种写，那条写之后余额就不刷新。**
 
-    触发器覆盖 voucher / entry / subject / period_opening / period 五张表。
-    这里逐张表走一遍真实写路径。
+    三个计数器各管一件事（迁移 0051），所以要分别断言 ——
+    顶错一个的效果和大面积作废一样糟：要么该失效的没失效（算错），
+    要么不该失效的全废了（改一张 2026-01 的凭证白算 60 期）。
     """
     bid = book.id
+    first_period = db.scalar(
+        select(Period).where(Period.book_id == bid).order_by(Period.ord))
+    po = first_period.ord
 
-    # voucher + entry：建一张凭证
-    before = _version(db, bid)
+    # voucher + entry：建一张凭证。顶的是**那一期**，不是整本。
+    book_before, p_before = _version(db, bid), _period_version(db, bid, po)
     make_voucher("2026-01-15", dr=[("1001", 100, "买货")], cr=[("2001", 100, "付钱")])
-    assert _version(db, bid) > before, "建凭证没有顶起版本号"
+    assert _period_version(db, bid, po) > p_before, "建凭证没有顶起该期版本号"
+    assert _version(db, bid) == book_before, (
+        "建凭证顶起了 book.data_version —— 那会让整本每一期的缓存一起作废，"
+        "正是迁移 0051 要拆掉的东西")
 
     # entry：改一张已有凭证的分录
     v = db.scalar(select(Voucher).where(Voucher.book_id == bid).order_by(Voucher.id))
     e = db.scalar(select(Entry).where(Entry.voucher_id == v.id))
-    before = _version(db, bid)
+    p_before = _period_version(db, bid, po)
     e.summary = "改了摘要"
     db.commit()
-    assert _version(db, bid) > before, "改分录没有顶起版本号"
+    assert _period_version(db, bid, po) > p_before, "改分录没有顶起该期版本号"
 
-    # subject：新增一个科目
+    # subject：新增一个科目 —— 科目树是所有期间共用的，属整本级
     before = _version(db, bid)
     # 年度必填：科目表每个年度各有一份（迁移 0032）
     s = Subject(book_id=bid, year=db.scalar(
@@ -121,16 +142,17 @@ def test_版本号会被每一种写顶起来(db, book, admin_user, make_voucher
     db.commit()
     assert _version(db, bid) > before, "新增科目没有顶起版本号"
 
-    # period_opening：录一次期初
-    first_period = db.scalar(
-        select(Period).where(Period.book_id == bid).order_by(Period.ord))
-    before = _version(db, bid)
+    # period_opening：录一次期初 —— 只顶 openings_version
+    before, book_before = _openings_version(db, bid), _version(db, bid)
     db.execute(
         text("INSERT INTO period_opening (book_id, period_id, subject_id, amount) "
              "VALUES (:b, :p, :s, 10.00)"),
         {"b": bid, "p": first_period.id, "s": s.id})
     db.commit()
-    assert _version(db, bid) > before, "录期初没有顶起版本号"
+    assert _openings_version(db, bid) > before, "录期初没有顶起 openings_version"
+    assert _version(db, bid) == book_before, (
+        "录期初顶起了 book.data_version —— 期初不参与发生额聚合，"
+        "它只该废掉 openings 那一条")
 
     # period：改一次期间（locked 是期间上真实存在的列）
     before = _version(db, bid)
@@ -138,6 +160,36 @@ def test_版本号会被每一种写顶起来(db, book, admin_user, make_voucher
                {"b": bid})
     db.commit()
     assert _version(db, bid) > before, "改期间没有顶起版本号"
+
+
+def test_改一月的凭证不动二月的缓存键(db, book, admin_user, make_voucher):
+    """**这条是本次改造的目的本身。**
+
+    2026-01 记一张、2026-02 记一张，再改 01 那张：01 的缓存键必须变，
+    02 的必须**一个字节都不变** —— 否则改一个月的账就要重算整本，
+    账记得越多越慢。
+    """
+    bid = book.id
+    v1 = make_voucher("2026-01-15", dr=[("1001", 100, "一月")], cr=[("2001", 100, "一月")])
+    make_voucher("2026-02-15", dr=[("1001", 200, "二月")], cr=[("2001", 200, "二月")])
+    db.expire_all()
+
+    jan = db.scalar(select(Period).where(Period.book_id == bid, Period.year == 2026,
+                                         Period.month == 1))
+    feb = db.scalar(select(Period).where(Period.book_id == bid, Period.year == 2026,
+                                         Period.month == 2))
+    e = LedgerEngine.for_ledger(db, bid)
+    jan_key, feb_key = e._moves_key(None, jan.ord), e._moves_key(None, feb.ord)
+
+    v1.remark = "一月的凭证改了个摘要"
+    db.commit()
+    db.expire_all()
+
+    e2 = LedgerEngine.for_ledger(db, bid)
+    assert e2._moves_key(None, jan.ord) != jan_key, "改了 2026-01，01 的缓存键却没变"
+    assert e2._moves_key(None, feb.ord) == feb_key, (
+        "改了 2026-01，2026-02 的缓存键也跟着变了 —— "
+        "按期分键的意义就在这里，变了等于没拆")
 
 
 def test_删凭证也顶起版本号(db, book, make_voucher, admin_user):
@@ -150,10 +202,74 @@ def test_删凭证也顶起版本号(db, book, make_voucher, admin_user):
 
     bid = book.id
     v = make_voucher("2026-01-15", dr=[("1001", 100, "买货")], cr=[("2001", 100, "付钱")])
-    before = _version(db, bid)
+    po = db.scalar(select(Period.ord).where(Period.id == v.period_id))
+    before = _period_version(db, bid, po)
     delete_voucher(db, v, admin_user)
     db.commit()
-    assert _version(db, bid) > before, "删凭证没有顶起版本号 —— 余额会一直留着"
+    assert _period_version(db, bid, po) > before, (
+        "删凭证没有顶起该期版本号 —— 余额会一直留着")
+
+
+def test_删账套不会撞外键(db, book, make_voucher):
+    """删账套必须删得掉（2026-11-08 全量回归抓到）。
+
+    ``DELETE FROM book`` 的级联**先删 period、再删 voucher**。voucher 的
+    DELETE 触发器若拿 ``impact.period_id`` 直接 upsert，那一行期间已经没了 ——
+    撞 ``period_data_version_period_id_fkey``，整条删除失败。生产上的表现是
+    「账套删不掉，只回一句数据库内部错误」。
+
+    所以 bump 函数一律**从 ``period`` 表里取**还活着的期间，不信 impact。
+    """
+    make_voucher("2026-01-15", dr=[("1001", 100, "买货")], cr=[("2001", 100, "付钱")])
+    db.commit()
+
+    db.execute(text("DELETE FROM book WHERE id = :i"), {"i": book.id})
+    db.commit()
+
+    assert db.scalar(select(Book.id).where(Book.id == book.id)) is None, "账套没删掉"
+
+
+def test_跨期改动落在两次读之间时不能拼出两个时点(db, book, make_voucher):
+    """一个请求里「命中的期」与「回库的期」必须来自同一个时点（2026-11-08 复核）。
+
+    改凭证日期跨月、批量退回记账、年度结转，都会在**一个事务**里顶起两个及
+    以上的期。若这个请求的 1 月来自缓存（写之前）、2 月回库（写之后），
+    逐期滚出来的余额**在任何已提交状态里都不存在** —— 而试算照样平、
+    界面照常显示，没有任何闸门能发现。长导出还会把撕裂摊到整份文件上。
+
+    构造：先把 1 月装进缓存，再拿一个已看过版本号的引擎，然后把唯一一张
+    凭证从 1 月挪到 2 月（一条事务、两期一起变），最后用那个旧引擎算。
+    修好之前：1 月还说有 100、2 月也说有 100 —— 同一笔钱算了两遍。
+    """
+    from decimal import Decimal
+
+    bid = book.id
+    subs = _subjects(db, bid)
+    v = make_voucher("2026-01-15", dr=[("1001", 100, "买货")], cr=[("2001", 100, "付钱")])
+    # posted=False：记账之后分录被库层触发器钉住，挪不动
+
+    warm = LedgerEngine.for_ledger(db, bid, include_unposted=True)
+    warm.compute(up_to_ord=1)                       # 只把 1 月装进缓存
+    stale = LedgerEngine.for_ledger(db, bid, include_unposted=True)  # 快照 = 写之前
+
+    db.execute(text("UPDATE entry SET period_ord = 2 WHERE voucher_id = :v"), {"v": v.id})
+    # 日期也得跟着走：库层有一条「凭证日期与所属期间必须一致」的护栏
+    db.execute(text("UPDATE voucher SET period_id = "
+                    "(SELECT id FROM period WHERE book_id = :b AND ord = 2), "
+                    "voucher_date = DATE '2026-02-15' WHERE id = :v"), {"b": bid, "v": v.id})
+    db.commit()
+
+    # 同一个请求里 1 月命中缓存（写之前）、2 月回库（写之后）—— 这正是要防的那一幕
+    stale.compute(up_to_ord=2)
+    movs = stale._cum_movements(2)
+
+    def amount(ord_: int) -> Decimal:
+        return sum((dr for (sid, o), (dr, _cr) in movs.items()
+                    if sid == subs["1001"].id and o == ord_), Decimal("0"))
+
+    assert amount(1) == Decimal("0"), (
+        "1 月用的是写之前的缓存切片 —— 同一笔钱在 1 月和 2 月各算了一遍")
+    assert amount(2) == Decimal("100"), "2 月的发生额没算进来"
 
 
 # ====================================================================== 2
@@ -362,8 +478,8 @@ def test_版本号每条语句只加一次(db, book, make_voucher):
     """**语句级触发器的语义 —— 锁竞争的防线。**
 
     一次插 500 行分录：语句级 +1（左右），行级 +500。
-    ``book`` 行是整个账套共用的那一行，500 次 UPDATE 就是 500 次排队 ——
-    跨请求缓存本是为了让读变快，不能反过来把写堵死。
+    ``period`` 行是一个期间里所有凭证共用的那一行，500 次 UPDATE 就是 500 次
+    排队 —— 跨请求缓存本是为了让读变快，不能反过来把写堵死。
 
     这条用例会挡住「有人顺手把触发器改成行级」。
     """
@@ -372,7 +488,8 @@ def test_版本号每条语句只加一次(db, book, make_voucher):
     db.expire_all()
 
     subs = _subjects(db, bid)
-    before = _version(db, bid)
+    po = db.scalar(select(Period.ord).where(Period.id == v.period_id))
+    before = _period_version(db, bid, po)
 
     # **一条** INSERT 语句插 500 行分录（250 借 + 250 贷）。
     # 借贷必须配平：trg_entry_balance 是延迟到提交时校验的约束，
@@ -403,10 +520,10 @@ def test_版本号每条语句只加一次(db, book, make_voucher):
     # make_voucher 自己已经建了 2 行（1 借 1 贷），这里再加 500 行
     assert inserted == 502, f"测试数据没插进去（实际 {inserted} 行），本条用例失去意义"
 
-    delta = _version(db, bid) - before
+    delta = _period_version(db, bid, po) - before
     assert delta <= 3, (
         f"插 500 行分录，版本号涨了 {delta} —— 触发器可能不是语句级。"
-        "行级会让 book 行排队 500 次，那正是这条 revision 想避免的瓶颈")
+        "行级会让 period 行排队 500 次，那正是这条 revision 想避免的瓶颈")
 
 
 def test_触发器必须是语句级(db, book):
@@ -417,20 +534,21 @@ def test_触发器必须是语句级(db, book):
     """
     rows = db.execute(text("""
         SELECT trigger_name FROM information_schema.triggers
-        WHERE trigger_schema = current_schema() AND trigger_name LIKE 'trg_entry_dv_%'
+        WHERE trigger_schema = current_schema() AND trigger_name LIKE 'trg_entry_pv_%'
     """)).scalars().all()
-    assert len(rows) == 3, f"entry 上应该有 3 个版本号触发器，实际 {rows}"
+    # 改要拆两个（旧期间 + 新期间），所以是 4 个而不是 3 个。
+    assert len(rows) == 4, f"entry 上应该有 4 个版本号触发器，实际 {rows}"
 
     # pg_trigger.tgtype 的最低位是 1 时表示 FOR EACH ROW
     row_level = db.execute(text("""
         SELECT t.tgname FROM pg_trigger t
         JOIN pg_class c ON c.oid = t.tgrelid
-        WHERE c.relname = 'entry' AND t.tgname LIKE 'trg_entry_dv_%'
+        WHERE c.relname = 'entry' AND t.tgname LIKE 'trg_entry_pv_%'
           AND (t.tgtype & 1) = 1
     """)).scalars().all()
     assert not row_level, (
         f"这些触发器是行级（{row_level}）—— 必须改成 FOR EACH STATEMENT，"
-        "否则一次 5000 行导入会让 book 行排队 5000 次")
+        "否则一次 5000 行导入会让 period 行排队 5000 次")
 
 
 # ====================================================================== 引擎契约
@@ -439,27 +557,33 @@ def test_触发器必须是语句级(db, book):
 def test_版本号必须先于任何聚合查询读(db, book):
     """**顺序是硬约束。**
 
-    构造引擎时的**第一条** SQL 必须是读 ``book.data_version``。
+    构造引擎时的**第一批** SQL 必须是读版本号（0051 之后是三个：
+    book 的两个版本列 + 全表的 ``period_data_version.data_version``）。
     反序（先查数据、后读版本号）会把「旧数据」缓存进「新版本」的键 ——
     那个键之后会一直被命中，直到下一次写入。
     """
     order: list[str] = []
-    orig = db.scalar
+    orig = db.execute
 
     def spy(stmt, *a, **kw):
         order.append(str(stmt))
         return orig(stmt, *a, **kw)
 
-    db.scalar = spy
+    db.execute = spy
     try:
         LedgerEngine.for_ledger(db, book.id)
     finally:
-        db.scalar = orig
+        db.execute = orig
 
     assert order, "构造引擎时一条查询都没发"
     assert "data_version" in order[0], (
         "构造引擎的第一条查询不是读版本号 —— 顺序反了会把旧数据"
         "缓存进新版本的键，而那是最难查的一类 bug。")
+    # 期间版本表也必须是构造期读的，不能等到真要聚合时才补 ——
+    # 那时已经读过数据了，同一个反序陷阱。
+    assert any("period" in s and "data_version" in s for s in order), (
+        "引擎构造时没有读 period_data_version.data_version —— 按期间的缓存键会全部落在"
+        "版本号 0 上，写完永远看不到新数")
 
 
 def test_缓存键带上所有会改变结果的过滤条件(db, book):

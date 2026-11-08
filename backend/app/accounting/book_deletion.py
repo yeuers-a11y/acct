@@ -48,10 +48,11 @@
 解开的锁、反记账的凭证，都是**即将被删掉的行**上的锁与状态：
 这笔账马上就消失了，谈不上「有人改了已结账的账」。
 
-**三、子表顺序不能乱**：``data_version`` 的触发器
-（``fn_bump_book_data_version``）在删子表时会 ``UPDATE book SET data_version
-= data_version + 1``。先删 book 再删子表，这条 UPDATE 打在一行已经不存在的
-账套上（不报错，但版本号就丢了）。所以**子表一律先删，book 最后删**。
+**三、子表顺序不能乱**：版本号触发器在删子表时会 ``UPDATE`` 版本列 ——
+``voucher``/``entry`` 顶 ``period_data_version.data_version``，``period_opening`` 顶
+``book.openings_version``，``subject``/``period`` 顶 ``book.data_version``。
+先删 book 再删子表，这些 UPDATE 打在已经不存在的行上（不报错，但版本号就丢了）。
+所以**子表一律先删，book 最后删**。
 
 **四、外键不肯级联的，宿主自己动手清**（2026-10-31 补）：插件表是**插件自己
 建的**，它们的 ``book_id`` 外键**不一定**写了 ``ON DELETE CASCADE`` ——

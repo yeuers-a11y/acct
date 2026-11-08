@@ -84,7 +84,9 @@ def cors_middleware_options(settings: Any, env: str | None = None) -> dict[str, 
         # 只让 JS 看到「被暴露」的那几个响应头 —— 不暴露的话这个头读不到，
         # 表现是「所有导出都叫 导出.xlsx」（后端给的好名字被丢掉），
         # 而且不报错，只是名字不对，很难联想到是 CORS 的问题。
-        "expose_headers": ["Content-Disposition"],
+        # Retry-After 同理：连接池排空时回的 503 带它（main.pool_timeout_handler），
+        # 前端要能读到才知道该等多久，而不是立刻重试把池子压得更狠。
+        "expose_headers": ["Content-Disposition", "Retry-After", "X-Request-ID"],
         # 预检结果缓存 10 分钟。前端每次请求都带 Authorization 头，
         # 也就是说**每个请求之前都跟着一次预检**（OPTIONS）—— 不缓存的话
         # 跨源部署下 API 请求数直接翻倍，而小带宽服务器的出向流量是按

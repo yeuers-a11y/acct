@@ -14,6 +14,9 @@ FastAPI 启动单独测。
 """
 from __future__ import annotations
 
+import re
+from pathlib import Path
+
 import pytest
 
 from app.core.config import Settings, validate_production_settings
@@ -411,3 +414,137 @@ def test_百分号编码撑长度的口令过不了长度下限():
 
 def test_够长的库口令放行():
     _check(_prod(database_url="postgresql+psycopg://cwq:Str0ngP%40ssXYZwAB@h:5432/d"))
+
+
+# --------------------------------------------------------------------- 连接预算
+#
+# 2026-11-08 生产 500 的根因：应用侧池上限 **30** > 普通角色可用槽位 **27**。
+#
+# 这个缺口能长期存活，是因为**没有任何一处断言过这条不等式**：
+# `deploy/tuning.md` 第 111 行把「池上限 30」与 `max_connections 30` 写成
+# 「精确对齐」，而 `superuser_reserved_connections` 那 3 个槽从来没进过算式。
+#
+# 下面三条把这条等式钉死。它们读的是**仓库里的三份声明**：
+#
+#   · `config.py` 的池默认值             （应用侧）
+#   · `.env.example` 的进程数与在途上限   （部署侧）
+#   · `deploy/tuning.md` 的 ALTER SYSTEM （PG 侧）
+#
+# 任何一份改了、另外两份没跟上，测试就红 —— 2026-11-08 的缺口正是这么长出来的。
+#
+# 用 `model_fields[...].default` 而不是 `Settings()`：要断言的是**仓库里
+# 提交的那份默认值**，不是某台机器上被 `.env` 覆盖之后的样子。
+
+
+def _root() -> Path:
+    return Path(__file__).resolve().parents[2]
+
+
+def _default(name: str):
+    """``Settings`` 上某个字段的**类默认值**（不读 .env、不读环境变量）。"""
+    return Settings.model_fields[name].default
+
+
+def _env_example() -> dict[str, str]:
+    """把 ``.env.example`` 读成键值表（与 ``test_env_example里的APP_ENV必须留空`` 同一套解析）。"""
+    values: dict[str, str] = {}
+    for line in (_root() / ".env.example").read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        values[key.strip()] = value.strip()
+    return values
+
+
+def _tuning_md() -> str:
+    return (_root() / "deploy" / "tuning.md").read_text(encoding="utf-8")
+
+
+def test_连接池上限必须装得进PG的可用槽里():
+    """**这条是 2026-11-08 生产 500 的护栏。**
+
+    完整等式（少算任何一项都会重现那次事故）::
+
+        进程数 × (pool_size + max_overflow)      ← 应用侧上限
+        + 其它进程的预留                          ← 看门狗 / OSS 备份 / pg_dump
+        + superuser_reserved_connections          ← PG 自己要留的
+        ≤ max_connections                         ← 实际生效值
+
+    事故当天：应用侧 2 × (5 + 10) = 30，PG 侧 30 − 3 = 27，**超 3 个槽**。
+    突发时 PG 直接拒绝建连（``FATAL: remaining connection slots are reserved
+    for roles with the SUPERUSER attribute``）→ 接口 500。
+
+    **注意那个报错不是** ``sorry, too many clients already``：两者来自不同的
+    拒绝路径，在 PG 日志里 grep 后者是 0 命中，判错会让排查方向整个跑偏。
+    """
+    workers = int(_env_example()["CWQ_API_WORKERS"])
+    pool_ceiling = workers * (_default("db_pool_size") + _default("db_pool_max_overflow"))
+    reserve = _default("db_other_conn_reserve")
+    usable = _default("db_max_connections") - _default("db_superuser_reserved_connections")
+    assert pool_ceiling + reserve <= usable, (
+        f"连接预算装不下：{workers} 进程 × "
+        f"({_default('db_pool_size')} + {_default('db_pool_max_overflow')}) "
+        f"= {pool_ceiling}，加其它进程预留 {reserve} = {pool_ceiling + reserve}，"
+        f"而 PG 普通角色只有 {usable} 个槽"
+        f"（max_connections {_default('db_max_connections')} − "
+        f"superuser_reserved {_default('db_superuser_reserved_connections')}）。"
+        "超了就是 2026-11-08 那次：突发时新连接被 PG 直接拒，接口 500。"
+    )
+
+
+def _nginx_keepalive() -> int:
+    """``deploy/nginx/*.conf`` 里 upstream 声明的 keepalive，取最大值。
+
+    **只看非注释行** —— 这两份配置里大段注释在解释 keepalive，正文里没有分号。
+    """
+    values = [
+        int(m.group(1))
+        for conf in sorted((_root() / "deploy" / "nginx").glob("*.conf"))
+        for line in conf.read_text(encoding="utf-8").splitlines()
+        if not line.lstrip().startswith("#")
+        for m in [re.match(r"\s*keepalive\s+(\d+)\s*;", line)]
+        if m
+    ]
+    assert values, "deploy/nginx/*.conf 里找不到 upstream keepalive"
+    return max(values)
+
+
+def test_在途请求上限必须盖得住nginx的keepalive():
+    """``--limit-concurrency`` 数的是**开着的 socket**，不是「在途请求」。
+
+    uvicorn 的判据是 ``len(self.connections) >= limit``（h11_impl.py），
+    而空闲的 keep-alive 连接照样留在那个集合里。nginx 上游配了
+    ``keepalive 32``，也就是说**常态**就有 32 条连接挂着 —— 上限低于它，
+    一波突发之后正常请求直接被回 503，而且看起来像「服务挂了」。
+
+    这条原来断言的是反方向（「不得超过每 worker 的连接上限 10」），
+    并在 2026-11-08 把默认值从 32 压到了 10。压错了：数据库那一侧的保护
+    由 ``DB_POOL_SIZE + DB_POOL_MAX_OVERFLOW`` 加 ``DB_POOL_TIMEOUT`` 负责
+    （超时转 503，见 ``main.pool_timeout_handler``），不靠这个值。
+    """
+    keepalive = _nginx_keepalive()
+    concurrency = int(_env_example()["CWQ_API_MAX_CONCURRENCY"])
+    assert concurrency >= keepalive, (
+        f"CWQ_API_MAX_CONCURRENCY={concurrency} 低于 nginx upstream 的 "
+        f"keepalive {keepalive} —— 它数的是开着的 socket，空闲 keep-alive "
+        "连接也占名额，正常请求会被当成超限回 503。"
+    )
+
+
+def test_PG侧的max_connections与仓库声明一致():
+    """``deploy/tuning.md`` 里 ALTER SYSTEM 写的数，必须与 ``config.py`` 一致。
+
+    **这条防的是「两边各说各话」**。2026-11-08 的缺口正是这么来的：
+    tuning.md 说「与 config.py 的默认值精确对齐」，而对齐的那个算式本身
+    漏了超级用户预留。现在两边各有一份声明，测试逼它们对上 ——
+    否则上面两条算的连接预算，算的不是生产上真正生效的那个 ``max_connections``。
+    """
+    found = re.findall(r"ALTER SYSTEM SET max_connections\s*=\s*'(\d+)'", _tuning_md())
+    assert found, "deploy/tuning.md 里找不到 ALTER SYSTEM SET max_connections"
+    for value in found:
+        assert int(value) == _default("db_max_connections"), (
+            f"deploy/tuning.md 里写的 max_connections={value}，"
+            f"而 config.py 的 db_max_connections={_default('db_max_connections')}。"
+        )
+
