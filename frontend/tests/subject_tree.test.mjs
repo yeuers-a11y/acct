@@ -347,14 +347,14 @@ const deps = {
 function treeFns(overrides = {}) {
   // `matchTree` 也要抠：`isHit` 调它、`autoDepthOf` 把它当参数传给 searchNamed。
   // 少抠一个，页面上真正在用的那段代码就少了一半 —— 测的就不是它了。
-  const src = ['flattenSubjects', 'autoDepthOf', 'expandKeysOf', 'pruneTree', 'isHit', 'matchTree', 'onExpandChange']
+  const src = ['flattenSubjects', 'autoDepthOf', 'expandKeysOf', 'visibleRowsOf', 'pruneTree', 'isHit', 'matchTree', 'onExpandChange']
     // **不能直接 .map(grabFn)**：map 会把「下标」当第二个参数传过去，
     // 而 grabFn 的第二个参数是「从哪抠」—— 拿到的就成了 0，抠的是空字符串。
     .map((name) => grabFn(name)).join('\n')
   const factory = new Function('deps', `
     ${DEP_DEPS}
     ${src}
-    return { flattenSubjects, autoDepthOf, expandKeysOf, pruneTree, isHit, matchTree, onExpandChange }
+    return { flattenSubjects, autoDepthOf, expandKeysOf, visibleRowsOf, pruneTree, isHit, matchTree, onExpandChange }
   `)
   return factory({ ...deps, ...overrides })
 }
@@ -427,13 +427,9 @@ t('叶子节点不占展开位（没有下级，展开它没有意义）', () =>
   assert.ok(!keys.includes('1'), '库存现金是叶子，不该被列进展开位')
 })
 
-t('展开位是**字符串** id（Element Plus 拿字符串键比，传数字一行都不展开）', () => {
+t('展开位统一用字符串 id，与手动开合记录一致', () => {
   const f = treeFns()
   const keys = f.expandKeysOf(TREE, SEARCH_AUTO_DEPTH)
-  // Element Plus 的树形表把行收进 treeData[parentId] 这个普通对象里，
-  // Object.keys(treeData) 拿到的是**字符串**键，而 :expand-row-keys 的值
-  // 是拿 includes(key) 跟它比的 —— 数字永远对不上，一行都不展开。
-  // 实测症状：行上画着 ▸（认得出下级），但点了没反应、默认也不展开。
   for (const k of keys) assert.equal(typeof k, 'string', `展开位 ${k} 不是字符串`)
   assert.ok(keys.includes('2'), '1002 该在展开位里')
 })
@@ -462,11 +458,9 @@ t('手动点开/点收都记进名单（记的是用户的意愿，不是当前�
   assert.equal(rowExpandOverrides.value.get('6'), false, '点收的行要记 false')
 })
 
-t('树形表的 expand-change 第二个参数是**布尔**（不是「展开行数组」）', () => {
+t('箭头回调明确传入开合布尔值', () => {
   const rowExpandOverrides = { value: new Map() }
   const f = treeFns({ rowExpandOverrides })
-  // `type="expand"` 的列发的是**数组**，树形表发的是**布尔**。
-  // 照抄流水对账页那版（拿数组 .some() 判开合）到这里会永远当成「开了」。
   f.onExpandChange({ id: 6 }, false)
   assert.equal(rowExpandOverrides.value.get('6'), false, 'false 必须记成「收着」')
 })
@@ -536,9 +530,69 @@ t('科目搜索只在回车后生效', () => {
     '筛选仍被输入框的实时值驱动')
 })
 
-t('表格用 expand-row-keys 驱动展开，不再是 default-expand-all', () => {
-  assert.match(SRC, /:expand-row-keys="expandKeys"/)
-  assert.ok(!/default-expand-all/.test(SRC), 'default-expand-all 会把整棵树摊开，正是不防的那件事')
+t('表格只接可见行，不再递归渲染隐藏科目', () => {
+  assert.match(SRC, /:data="visibleRows"/)
+  assert.match(SCRIPT, /visibleRows = computed\(\(\) => visibleRowsOf\(filtered\.value, expandKeys\.value\)\)/)
+  assert.doesNotMatch(SRC, /:expand-row-keys=|:tree-props=|default-expand-all/)
+})
+
+t('展开箭头无常驻边框，支持键盘与开合状态', () => {
+  assert.match(SRC, /<button v-if="row\._hasKids" type="button" class="subject-toggle"/)
+  assert.match(SRC, /:aria-expanded="row\._expanded"/)
+  assert.match(SRC, /@click\.stop="onExpandChange\(row, !row\._expanded\)"/)
+  assert.match(SRC, /\.subject-toggle \{[^}]*border: 0;[^}]*background: transparent;/)
+  assert.match(SRC, /\.subject-toggle:focus-visible/)
+})
+
+t('默认只生成一、二级可见行，隐藏后代不交给表格', () => {
+  const f = treeFns()
+  const rows = f.visibleRowsOf(TREE, f.expandKeysOf(TREE, SEARCH_AUTO_DEPTH))
+  assert.deepEqual(rows.map(r => r.id), [1, 2, 3, 5, 6])
+  assert.deepEqual(rows.map(r => r._depth), [0, 0, 1, 0, 1])
+  assert.equal(rows.find(r => r.id === 2)._expanded, true)
+  assert.equal(rows.find(r => r.id === 3)._hasKids, true)
+  assert.equal(rows.find(r => r.id === 3)._expanded, false)
+  assert.equal(rows.find(r => r.id === 1)._hasKids, false)
+  assert.ok(rows.every(r => !('children' in r)))
+  assert.equal(TREE[1].children[0].children[0].id, 4, '原始树不能被剪掉')
+  assert.deepEqual(f.visibleRowsOf([], []), [])
+})
+
+t('收起父级隐藏整支，重新展开保留其子级的手动展开意愿', () => {
+  const f = treeFns()
+  const expanded = new Set(['6'])
+  const collapsed = new Set(['5'])
+  const shown = () => f.visibleRowsOf(TREE, f.expandKeysOf(TREE, 1, expanded, collapsed)).map(r => r.id)
+  assert.deepEqual(shown(), [1, 2, 3, 5])
+  collapsed.clear()
+  assert.deepEqual(shown(), [1, 2, 3, 5, 6, 7])
+})
+
+t('指名搜索保留祖先路径，并显示到指名科目的下一级', () => {
+  const f = treeFns()
+  const kw = '500101'
+  const filtered = f.pruneTree(TREE, kw)
+  const depth = f.autoDepthOf(f.flattenSubjects(TREE), kw)
+  const rows = f.visibleRowsOf(filtered, f.expandKeysOf(filtered, depth))
+  assert.deepEqual(rows.map(r => r.id), [5, 6, 7])
+  assert.deepEqual(rows.map(r => r._depth), [0, 1, 2])
+})
+
+t('1406 个节点的树只生成 197 条可见行，数据重载后新增下级可见', () => {
+  const f = treeFns()
+  let id = 0
+  const roots = Array.from({ length: 49 }, () => ({ id: ++id, children: [] }))
+  for (let i = 0; i < 148; i++) roots[i % roots.length].children.push({ id: ++id, children: [] })
+  const parents = roots.flatMap(r => r.children)
+  for (let i = 0; i < 1209; i++) parents[i % parents.length].children.push({ id: ++id, children: [] })
+  assert.equal(id, 1406)
+  const rows = f.visibleRowsOf(roots, f.expandKeysOf(roots, 1))
+  assert.equal(rows.length, 197)
+  assert.ok(rows.every(r => !('children' in r)))
+  const reloaded = structuredClone(roots)
+  reloaded[0].children.push({ id: ++id, code: 'new', children: [] })
+  assert.equal(f.visibleRowsOf(reloaded, f.expandKeysOf(reloaded, 1)).length, 198)
+  assert.equal(f.visibleRowsOf(roots, f.expandKeysOf(roots, 1)).length, 197)
 })
 
 t('这一页用的是选择面板那一份判定（同一件事、同一个口径）', () => {

@@ -25,13 +25,22 @@
               :title="`加载失败：${loadError}。请检查网络后重试。`" />
 
     <div class="card">
-      <el-table :data="filtered" row-key="id" border
-                :expand-row-keys="expandKeys"
-                :tree-props="{ children: 'children' }"
-                @expand-change="onExpandChange" v-loading="loading">
-        <!-- 编码列的宽度按本账套的编码规则算，见下面 codeWidth 的注释。
-             写死一个数只对某一种规则成立，换个多级账套就折行。 -->
-        <el-table-column label="编码" :width="codeWidth" prop="code" />
+      <el-table :data="visibleRows" row-key="id" border v-loading="loading">
+        <!-- 只渲染可见行；el-table 树模式会把收起的整棵子树也渲染出来。 -->
+        <el-table-column label="编码" :width="codeWidth" prop="code">
+          <template #default="{ row }">
+            <span class="subject-code" :style="{ paddingLeft: `${row._depth * 16}px` }">
+              <button v-if="row._hasKids" type="button" class="subject-toggle"
+                      :aria-label="row._expanded ? '收起当前行' : '展开当前行'"
+                      :aria-expanded="row._expanded"
+                      @click.stop="onExpandChange(row, !row._expanded)">
+                <el-icon :class="{ 'is-expanded': row._expanded }"><ArrowRight /></el-icon>
+              </button>
+              <span v-else class="subject-toggle-placeholder" />
+              {{ row.code }}
+            </span>
+          </template>
+        </el-table-column>
         <el-table-column label="科目名称" min-width="240" prop="name" />
         <el-table-column label="类别" width="90" align="center">
           <template #default="{ row }">{{ CATEGORY_LABEL[row.category] || row.category }}</template>
@@ -70,7 +79,7 @@
 <script setup>
 import { computed, onMounted, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { Upload } from '@element-plus/icons-vue'
+import { ArrowRight, Upload } from '@element-plus/icons-vue'
 import * as api from '@/api/subject'
 import SubjectFormDialog from '@/components/SubjectFormDialog.vue'
 import SubjectEditDialog from '@/components/SubjectEditDialog.vue'
@@ -165,13 +174,11 @@ const codeWidth = computed(() => {
 
 // ------------------------------------------------------------------ 搜索
 //
-// 筛选放在前端做：整棵树本来就一次性铺在内存里（表格也没有分页，
-// 三千个科目照样全渲染），再为每敲一个键往回要一趟数据是白折腾。
+// 筛选放在前端做：整棵树一次加载，表格只渲染当前展开可见的行。
 //
 // 命中项**连同它下面整棵子树**一起留下 —— 科目是表，搜到 1122 却看不到
 // 112201/112202，等于还得再搜一次。不命中的节点只保留有命中的后代那条路径，
-// 祖先必须留着：剪枝时把父节点剪掉，这行就成了没有位置的孤儿，
-// el-table 按 parent_id 找不着它的上级，整行直接不显示。
+// 祖先路径必须留全，可见行的嵌套深度与逐级展开都依赖它。
 //
 // **命中的口径是这一页自己的契约**：筛选框上写的是「按编码或名称筛选」，
 // 就是编码或名称（子串）。全应用那一份 `matchSubject` 还多一条拼音首字母，
@@ -239,23 +246,7 @@ function autoDepthOf(flat, kw) {
   return named ? named.level : SEARCH_AUTO_DEPTH
 }
 
-/**
- * 默认要展开的行（**字符串** id）。
- *
- * 摊到 `autoDepth` 那一级就收住，再深的**留在数据里**：用户点那支 ▸ 还能自己
- * 往下走 —— 限制的是「默认摊开多少」，不是「能看多少」。
- *
- * 「这一支摊不摊开」问的还是面板那条 `rowOpen`（同一件事，同一个判据），
- * 不在这儿另写一遍 `depth < autoDepth`。`rowOpen` 本来就管三件事：
- * 默认摊到哪一级、**人点开的一律作数**、**人点收的压过一切** ——
- * 后两件正是这一页要的（见下面 manualExpanded / manualCollapsed）。
- *
- * ⚠️ **id 要转成字符串再交出去**：Element Plus 的树形表把行收进
- * `treeData[parentId]` 这个**普通对象**里，于是 `Object.keys(treeData)` 拿到的
- * 是字符串键（"12"），而 `:expand-row-keys` 的值是拿 `includes(key)` 跟它比的。
- * 传数字进去 → 数字跟字符串永远对不上 → 一行都不展开（看起来像「表格不认下级」）。
- * 它的 TS 契约本来就写的是 `Array<string>`，照契约给。
- */
+/** 展开的科目 id；仍用 rowOpen 统一默认深度与手动开合的优先级。 */
 function expandKeysOf(nodes, autoDepth, expanded = null, collapsed = null) {
   const keys = []
   const walk = (list, depth) => list.forEach((n) => {
@@ -271,17 +262,26 @@ function expandKeysOf(nodes, autoDepth, expanded = null, collapsed = null) {
 }
 
 /**
- * **用户手动开过 / 关过的行**（行 id → true / false）。
- *
- * **为什么单独记一份**：``:expand-row-keys`` 一变，el-table 会把展开状态
- * **整个换成**那批 key（`setExpandRowKeys` 是赋值，不是合并）。而摊开深度一改、
- * 筛选一变，那个数组都会重算 —— 不记这一份，用户刚点开的行就被弹回去了。
- *
- * 记的是**用户的意愿**，不是「当前状态」：开了记 true，关了记 false。
- * 没记过的行按默认来（摊到 `autoDepth` 那一级为止）。
- *
- * 与 `views/bank/FlowReconciliation.vue` 是**同一套做法** —— 本仓库里
- * 「按行控制展开」只有这一种写法。
+ * 只遍历已展开的分支，并去掉 children，避免 el-table 再次递归渲染隐藏行。
+ * 原始科目树不变，新增下级等弹窗仍使用完整数据。
+ */
+function visibleRowsOf(nodes, keys) {
+  const expanded = new Set(keys)
+  const rows = []
+  const walk = (list, depth) => {
+    for (const node of list) {
+      const { children = [], ...subject } = node
+      const open = expanded.has(String(node.id))
+      rows.push({ ...subject, _depth: depth, _hasKids: children.length > 0, _expanded: open })
+      if (open) walk(children, depth + 1)
+    }
+  }
+  walk(nodes, 0)
+  return rows
+}
+
+/**
+ * 用户手动开过 / 关过的行；筛选、重载时保留意愿，不被默认深度覆盖。
  */
 const rowExpandOverrides = ref(new Map())
 
@@ -301,14 +301,7 @@ const manualSets = computed(() => {
   return { expanded, collapsed }
 })
 
-/**
- * el-table 的展开变化（只有**人点**才会来这一趟）。
- *
- * ⚠️ **两种 `expand-change` 的签名不一样**：
- * - `type="expand"` 的列（流水对账页那样）发的是**展开行的数组**；
- * - **树形表**（这一页）发的是 `(row, expanded)` 的**布尔**。
- * 照抄流水对账页那版（拿数组 `.some()` 判开合）到这里会**永远当成「开了」**。
- */
+/** 箭头点击只更新用户意愿，不再驱动 el-table 的全树展开状态。 */
 function onExpandChange(row, expanded) {
   if (!row || row.id === undefined || row.id === null) return
   const next = new Map(rowExpandOverrides.value)
@@ -332,6 +325,7 @@ const expandKeys = computed(() => expandKeysOf(
   manualSets.value.expanded,
   manualSets.value.collapsed,
 ))
+const visibleRows = computed(() => visibleRowsOf(filtered.value, expandKeys.value))
 
 /**
  * 「命中 N 个科目」数的是**真正命中的那些**。
@@ -425,3 +419,49 @@ onMounted(() => {
 // 换账套、换年度都要重取：另一个年度是**另一张**科目表
 watch(() => [store.bookId, year.value], load)
 </script>
+
+<style scoped>
+.subject-code {
+  display: inline-flex;
+  align-items: center;
+  vertical-align: middle;
+  white-space: nowrap;
+}
+.subject-toggle,
+.subject-toggle-placeholder {
+  flex: 0 0 20px;
+  width: 20px;
+  height: 20px;
+  margin-right: 3px;
+}
+.subject-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--el-text-color-secondary);
+  font: inherit;
+  cursor: pointer;
+}
+.subject-toggle:hover {
+  background: var(--el-fill-color);
+  color: var(--el-color-primary);
+}
+.subject-toggle:focus-visible {
+  outline: 2px solid var(--el-color-primary);
+  outline-offset: 1px;
+}
+.subject-toggle .el-icon {
+  font-size: 12px;
+  transition: transform 0.15s ease;
+}
+.subject-toggle .is-expanded {
+  transform: rotate(90deg);
+}
+@media (prefers-reduced-motion: reduce) {
+  .subject-toggle .el-icon { transition: none; }
+}
+</style>
