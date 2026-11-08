@@ -9,6 +9,7 @@
  */
 import { createServer } from 'vite'
 import assert from 'node:assert/strict'
+import fs from 'node:fs'
 import { fileURLToPath } from 'node:url'
 
 const ROOT = fileURLToPath(new URL('../', import.meta.url))
@@ -251,6 +252,23 @@ t('光标与落格反推对得上：任取一串，边界必落在 0-11 且非�
       prev = b
     }
   }
+})
+
+console.log('')
+console.log('== 鼠标首次点入金额格：不管点哪儿都先落元/角 ==')
+
+t('首次点击的 firstClick 分支排在 x 定位之前', () => {
+  const src = fs.readFileSync(
+    new URL('../src/components/AmountGrid.vue', import.meta.url), 'utf8')
+  assert.match(src, /if \(byMouse\) firstClick = true\s*\n\s*else caretToDecimal\(\)/,
+    '鼠标聚焦没有标出「首次点击」')
+  const click = src.slice(src.indexOf('function onClick(e)'))
+  const first = click.indexOf('if (firstClick)')
+  const map = click.indexOf('posFromX(e.clientX)')
+  assert.ok(first !== -1 && first < map,
+    'firstClick 没有在 x 定位之前拦下首次点击')
+  assert.match(click.slice(first, map), /caretToDecimal\(\)/,
+    '首次点击没有落到元/角之间')
 })
 
 console.log('')

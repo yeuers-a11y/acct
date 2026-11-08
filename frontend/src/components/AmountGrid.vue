@@ -161,12 +161,13 @@ let armed = false
 
 /** 这次聚焦是鼠标点进来的吗。mousedown 先于 focus，所以这里分得出两条路 */
 let byMouse = false
+/** 这一次鼠标按下是不是从格外交接进来的首次点击；首次点击固定落元/角 */
+let firstClick = false
 function onFocus() {
   focused.value = true
-  // 鼠标点进来：浏览器已经把光标摆到点中的位置，别再去动它 ——
-  // 人要点哪儿就得能在哪儿落笔；「一律落到元/角」是把点哪儿的能力也一起收走了
-  // 键盘进来（Tab、↑↓）：没有点中的位置可依，才落到元/角之间
-  if (byMouse) byMouse = false
+  // 鼠标首次点进来：先留着浏览器原生落点，拖选还得靠它；等 click 再统一改到元/角。
+  // 键盘进来（Tab、↑↓）：没有点中的位置可依，直接落到元/角之间。
+  if (byMouse) firstClick = true
   else caretToDecimal()
   // 聚焦要把「当前行」告诉外面：整行高亮跟着光标走
   emit('focus')
@@ -249,7 +250,14 @@ function onClick(e) {
   const inp = el.value
   if (!inp) return
   const s0 = inp.selectionStart ?? 0
-  if ((inp.selectionEnd ?? s0) !== s0) return
+  if ((inp.selectionEnd ?? s0) !== s0) { firstClick = false; return }  // 拖选/双击选词：别动
+  // 还没聚焦时第一次点进来：不管点在哪一格，光标都落在元/角之间。
+  // 已经聚焦后的再次点击仍按 x 定位，保留「点哪儿改哪儿」。
+  if (firstClick) {
+    firstClick = false
+    caretToDecimal()
+    return
+  }
   const r = inp.getBoundingClientRect()
   // 点在角分那一段（红线右边 = 9/11 处）而这一格还没有小数点：
   // 把「下一键落角位」记下来 —— 不然接着敲的数就长在整数后头（差十倍）。
@@ -413,6 +421,7 @@ function onKeydown(e) {
 
 function onBlur() {
   byMouse = false        // 走了就把「刚才是鼠标点进来的」作废，别留给下一次键盘聚焦
+  firstClick = false
   armed = false          // 这一格的事到这儿为止，别把「小数模式」留给下一格
   focused.value = false
   caret.value = -1
