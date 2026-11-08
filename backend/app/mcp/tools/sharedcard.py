@@ -216,6 +216,12 @@ def get_shared_card_ledger_line(
     if not summary.get("chain_ok"):
         notes.append(f"账面这条线有 {summary.get('issue_count') or 0} 处断点或缺锚点"
                      "（issues 里是具体位置）—— 缺锚点的期间期末显示为未知，不补零。")
+    # **只认这个插件版本给的标志**：旧版插件（2.4.x / 2.5.0）根本不回这个字段，
+    # 用 `not ...` 判会把「没这个字段」当成「银行侧是空的」—— 对有对账单的卡
+    # 说谎。
+    if payload.get("bank_available") is False:
+        notes.append("这张卡**还没有上传对账单**：上面读到的只是**账上那一本**"
+                     "（账面侧），银行侧是空的 —— 没有可对的对象，两侧差异无从谈起。")
     if total:
         notes.append(f"共 {total} 笔，本次返回第 {payload.get('page')} 页。")
     else:

@@ -65,6 +65,9 @@ INSTRUCTIONS = """\
 * **不提供任意 SQL 或原始表达式入口**。
 * 资金线工具只读银行侧；账面侧继续用 `find_subjects` + `search_vouchers` /
   `ledger_balance`，AI 不修改匹配或凭证。
+* **共享卡的账面侧**用 `get_shared_card_ledger_line`：它读各成员账套登记科目上的
+  逐笔分录，**不必先上传对账单** —— 没有对账单时 `notes[]` 会说明银行侧是空的，
+  那时只有「账上那一本」，没有可对的对象。
 
 ## 口径（每个返回体都带 `caliber` 与 `notes[]`，请一并读）
 

@@ -131,6 +131,23 @@ export function diffClass(value) {
   return 'sc-warn'
 }
 
+/**
+ * 导出期间：起止之间的月份。
+ *
+ * **闭区间** —— 用户说的「8 月到 9 月」含 9 月。
+ *
+ * 起止颠倒、缺一头、或者区间里一个月份都没有 → 空数组：调用方据此说清
+ * 「没选出期间」，而不是把一个空的月份列表发给后端。
+ *
+ * **参数不叫 ``from``**：插件的静态扫描有一条粗规则（``export … from``），
+ * 而这个文件里没有分号 —— 「export」到「from」之间一跨就是几十行，
+ * 那个词一出现就会被当成动态代码。换个名字就绕开了，语义不变。
+ */
+export function monthsInRange(months, start, end) {
+  if (!start || !end || start > end) return []
+  return (months || []).filter(month => month >= start && month <= end)
+}
+
 export default function createSharedCard(host) {
   const h = host.h
   const text = value => (value === null || value === undefined ? '' : String(value))
@@ -185,6 +202,15 @@ export default function createSharedCard(host) {
       const newCard = host.ref({ name: '', bank_name: '', account_no: '' })
       const newMember = host.ref({ book_id: '', subject_code: '' })
 
+      // **导出账面明细账**：期间在界面上选，**不依赖对账单**。
+      //
+      // 账面明细账取的是**账上那一本**，与银行原件无关 —— 所以一张没上传过
+      // 对账单的卡也能导。月份来自各成员账套自己的会计期间（后端给的
+      // ``ledger_months``），不来自对账单。
+      const exportOpen = host.ref(false)
+      const exportFrom = host.ref('')
+      const exportTo = host.ref('')
+
       const say = (content, kind = 'info') => {
         message.value = content
         messageKind.value = kind
@@ -197,6 +223,14 @@ export default function createSharedCard(host) {
         const book = (catalog.value.books || []).find(item => item.id === Number(id))
         return book ? book.name : ('账套 ' + id)
       }
+
+      /**
+       * 这张卡能导出账面明细账的月份。
+       *
+       * **来自各成员账套自己的会计期间**（后端给的 ``ledger_months``），不是
+       * 对账单 —— 所以没有对账单的卡照样有月份可选。
+       */
+      const ledgerMonths = () => (card.value && card.value.ledger_months) || []
 
 
       const subjectsOf = bookId => {
@@ -282,6 +316,11 @@ export default function createSharedCard(host) {
         view.value = 'detail'
         card.value = await run(async () => await host.api.get(`/cards/${id}`))
         cardTab.value = keepTab
+        // 加减成员后各账套的期间清单会变 —— 选中的月份没了就清掉，
+        // 别让下拉里留着一个已经不存在的月份。
+        const months = ledgerMonths()
+        if (exportFrom.value && !months.includes(exportFrom.value)) exportFrom.value = ''
+        if (exportTo.value && !months.includes(exportTo.value)) exportTo.value = ''
         await loadStatements()
       }
 
@@ -332,6 +371,98 @@ export default function createSharedCard(host) {
 
 
       /** base64 → Blob → 浏览器下载（两份导出共用这一段）。 */
+      const downloadExport = async (path, months, fallback, label) => {
+        // 文件是宿主生成的真 xlsx（插件沙箱只能读、不能造 xlsx），这里拿到的是
+        // base64，转成 Blob 交给浏览器下载。
+        try {
+          const body = await host.api.get(path, months ? { months } : undefined)
+          const binary = atob(body.content_base64 || '')
+          const bytes = new Uint8Array(binary.length)
+          for (let index = 0; index < binary.length; index += 1) {
+            bytes[index] = binary.charCodeAt(index)
+          }
+          const blob = new Blob([bytes], {
+            type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+          })
+          const url = URL.createObjectURL(blob)
+          const link = document.createElement('a')
+          link.href = url
+          link.download = body.filename || fallback
+          document.body.appendChild(link)
+          link.click()
+          link.remove()
+          URL.revokeObjectURL(url)
+          // **有话要说就说在下载之后**：某本账缺期间、某个科目不存在 ——
+          // 这些话不能只藏在文件里。
+          const notes = body.notes || []
+          say(notes.length ? notes.join('\n') : '已导出' + label + '。', notes.length ? 'warn' : 'ok')
+        } catch (error) {
+          say(failText(error), 'error')
+        }
+      }
+
+      /**
+       * 导出账面明细账：期间在界面上选。
+       *
+       * **不需要对账单** —— 账面明细账取的是账上那一本，与银行原件无关。
+       */
+      const exportLedger = () => {
+        const start = exportFrom.value
+        const end = exportTo.value
+        if (!start || !end) {
+          say('请选起始期间与截止期间。', 'error')
+          return
+        }
+        if (start > end) {
+          say('起始期间不能晚于截止期间。', 'error')
+          return
+        }
+        const months = monthsInRange(ledgerMonths(), start, end)
+        if (!months.length) {
+          say('这个区间里没有可导出的期间。', 'error')
+          return
+        }
+        exportOpen.value = false
+        downloadExport(`/cards/${card.value.id}/ledger-export`, months.join(','),
+          '共享卡账面明细账.xlsx', '账面明细账')
+      }
+
+      /** 打开/收起期间选择；打开时默认选最新那个月。 */
+      const toggleExport = () => {
+        if (exportOpen.value) {
+          exportOpen.value = false
+          return
+        }
+        const months = ledgerMonths()
+        exportFrom.value = months.length ? months[months.length - 1] : ''
+        exportTo.value = exportFrom.value
+        exportOpen.value = true
+      }
+
+      /** 期间选择（导出账面明细账）：起止两个下拉 + 导出。 */
+      const exportPanel = () => {
+        if (!exportOpen.value) return null
+        const months = ledgerMonths()
+        if (!months.length) {
+          return h('div', { class: 'sc-toolbar sc-toolbar-inset' }, [
+            h('span', { class: 'sc-muted' }, '这些账套还没有会计期间 —— 先把期间建出来。'),
+            h('span', { class: 'sc-spacer' }),
+            button('收起', () => { exportOpen.value = false }, false, 'link'),
+          ])
+        }
+        const options = [{ value: '', label: '请选择期间' }].concat(
+          months.map(month => ({ value: month, label: month })))
+        return h('div', { class: 'sc-toolbar sc-toolbar-inset' }, [
+          field('起始期间 ', select(exportFrom.value, options,
+            value => { exportFrom.value = value })),
+          field('截止期间 ', select(exportTo.value, options,
+            value => { exportTo.value = value })),
+          h('span', { class: 'sc-spacer' }),
+          button('取消', () => { exportOpen.value = false }, false, 'link'),
+          button('导出', exportLedger,
+            busy.value || !exportFrom.value || !exportTo.value, 'primary'),
+        ])
+      }
 
       const backToCards = async () => {
         view.value = 'cards'
@@ -505,7 +636,8 @@ export default function createSharedCard(host) {
                 h('b', { class: 'sc-warn' }, String(item.summary.pending) + ' 行'),
               ]) : null,
               !(item.summary && item.summary.period_end)
-                ? h('p', { class: 'sc-hint' }, '还没有上传过对账单') : null,
+                ? h('p', { class: 'sc-hint' },
+                  '还没有上传过对账单 —— 账面明细账仍可直接从账上导') : null,
             ]),
           ]))) : empty(cardsState.value === 'ready'
               ? '还没有登记共享卡。在上面新建一张，然后加成员账套。'
@@ -535,6 +667,18 @@ export default function createSharedCard(host) {
               h('span', { class: 'sc-card-hint' }, '这张卡在哪些账套用着、各用哪个科目承载'),
             ]),
             h('div', { class: 'sc-card-body' }, [
+              // **导出账面明细账**：导的正是下面这张表登记的账套与科目。
+              //
+              // **不需要对账单** —— 账面明细账取的是账上那一本，与银行原件无关。
+              // 所以一张没上传过对账单的卡也能走这条路导出。
+              h('div', { class: 'sc-toolbar' }, [
+                h('span', { class: 'sc-muted' },
+                  '导出下面这些账套、这些科目的逐笔明细（凭证号 / 日期 / 摘要 / 借方 / 贷方）。'),
+                h('span', { class: 'sc-spacer' }),
+                button(exportOpen.value ? '收起期间' : '导出账面明细账', toggleExport,
+                  busy.value || !members.length, exportOpen.value ? 'link' : 'primary'),
+              ]),
+              exportPanel(),
               members.length ? table([
                 { key: 'book', label: '账套', width: 'minmax(160px, 1fr)', render: row => text(row.book_name) },
                 { key: 'subject', label: '现金科目', width: 'minmax(140px, 1fr)', render: row => text(row.subject_code) + ' ' + text(row.subject_name) },

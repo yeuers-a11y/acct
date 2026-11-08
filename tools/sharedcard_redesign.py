@@ -200,7 +200,13 @@ def build_ledger_line(snapshot, entries, members, books):
             "bridges": bridges, "issues": issues, "summary": summary}
 
 
-def build_model(snapshot, card_id=None):
+def build_model(snapshot, card_id=None, allow_empty_bank=False):
+    """把这张卡的快照算成工作台模型。
+
+    ``allow_empty_bank`` —— **允许银行侧为空**（这张卡还没有对账单）。
+    默认关着：没有流水却硬算「资金连续性结论」，算出来的是一句没有依据的话。
+    只有「只读账面侧」那条路才打开它 —— 那条路不看银行侧，也就不需要连续性。
+    """
     cards = snapshot.get("cards") or []
     if card_id is None:
         if len(cards) != 1:
@@ -213,7 +219,7 @@ def build_model(snapshot, card_id=None):
             "last4": str(card.get("last4") or card.get("account_no") or "")[-4:]}
     statements = {s["id"]: s for s in snapshot.get("statements", []) if s["card_id"] == card_id}
     rows = [r for r in snapshot.get("rows", []) if r["stmt_id"] in statements]
-    if not rows:
+    if not rows and not allow_empty_bank:
         raise ValueError("这张卡的快照没有流水，不能建立资金连续性结论")
     members = [m for m in snapshot.get("members", []) if m["card_id"] == card_id and m.get("enabled", True)]
     book_ids = {m["book_id"] for m in members}
@@ -277,7 +283,7 @@ def build_model(snapshot, card_id=None):
         # kind 用宿主权威词表（ACCOUNT_CONFLICT）：共享卡分支与普通账户分支
         # 必须同一异常口径（F47 / 收口核验 D1）。
         issues.extend({"kind": "account_conflict", "rows": group} for group in collision_groups)
-    previous = transactions[0]["before_cents"]
+    previous = transactions[0]["before_cents"] if transactions else None
     opening = previous
     for tx in transactions:
         if identity({"tx_date": tx["tx_date"], "tx_time": tx["tx_time"],
@@ -372,8 +378,10 @@ def build_model(snapshot, card_id=None):
                "owner_conflicts": sum(tx["ownership"] == "CONFLICT" for tx in transactions),
                "legacy_allocations_without_voucher": sum(not a.get("voucher_id") for a in active_allocations),
                "income": money(total(transactions, "IN")), "expense": money(total(transactions, "OUT")),
-               "opening_inferred": money(opening), "closing_observed": transactions[-1]["balance"],
-               "first_date": transactions[0]["tx_date"], "last_date": transactions[-1]["tx_date"],
+               "opening_inferred": money(opening),
+               "closing_observed": transactions[-1]["balance"] if transactions else None,
+               "first_date": transactions[0]["tx_date"] if transactions else None,
+               "last_date": transactions[-1]["tx_date"] if transactions else None,
                "chain_ok": not issues and opening is not None, "chain_issues": len(issues),
                "same_amount_candidate_rows": sum(bool(tx["candidate_entry_ids"]) for tx in transactions),
                "ledger_entries_in_preview": len(entries),

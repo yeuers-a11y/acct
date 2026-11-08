@@ -32,6 +32,7 @@ from app.models.system import UserBook
 from app.mcp.asgi import PRINCIPAL_KEY
 from app.mcp.auth import McpPrincipal
 from app.mcp.tools import detail, sharedcard
+from tests.conftest import build_voucher_factory
 from tests.mcp_helpers import error_of
 from tests.plugin_fixtures import plugin_env
 from tests.plugin_helpers import package
@@ -244,6 +245,35 @@ def test_账面资金线带每笔之后的余额(shared, client, auth, ctx, book
     assert any("登记科目" in note for note in body["notes"]), body["notes"]
     # 关键口径必须写着：合计不等于这张卡的应有余额。
     assert any("不等于这张卡" in note or "合计" in note for note in body["notes"]), body["notes"]
+    # **有对账单时不能说「银行侧是空的」** —— 那句话只在真没上传对账单时说。
+    assert not any("还没有上传对账单" in note for note in body["notes"]), body["notes"]
+
+
+def test_没有对账单的卡也能读账面明细账(shared, client, auth, ctx, db, admin_user,
+                                      books2, cash_subjects):
+    """**没有上传过对账单**，AI 也读得到这张卡的账面明细账。
+
+    账面侧取的是**账上那一本**，与银行原件无关。以前这条工具挂在工作台模型
+    上，而工作台没有银行流水就整片算不出来 —— 于是 AI 读不到「把某几本账的
+    某几个科目连起来形成账面明细账」这件事。
+    """
+    card_id = _card_with_members(shared, client, auth, cash_subjects)
+    first = cash_subjects[0]
+    maker = build_voucher_factory(db, first["book"], admin_user)
+    amount = Decimal("50000000.00")
+    maker("2026-09-15", dr=[(first["cash"].code, amount, "记卡上的收款")],
+          cr=[("2202", amount, "记卡上的收款")])
+
+    body = _call(sharedcard.get_shared_card_ledger_line, ctx=ctx, card_id=card_id)
+    assert body["rows"], body
+    row = body["rows"][0]
+    assert row["period"] == "2026-09", row
+    assert row["summary"] == "记卡上的收款", row
+    assert row["direction"] == "DEBIT", row
+    assert row["amount"] == "50000000.00", row
+    assert row["book_balance"] == "50000000.00", row
+    # **银行侧是空的** —— 得说清「没有可对的对象」，别让 AI 以为核对过了。
+    assert any("还没有上传对账单" in note for note in body["notes"]), body["notes"]
 
 
 def test_候选匹配用宿主那把尺子(shared, client, auth, ctx, books2, cash_subjects):

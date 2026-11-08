@@ -83,3 +83,26 @@ test('金额：千分位与差额符号', t => {
   assert.equal(diffClass('0.00'), 'sc-ok')
   assert.equal(diffClass('12.00'), 'sc-warn')
 })
+
+test('导出期间：起止之间的月份（闭区间）', t => {
+  requirePlugin()
+  const { monthsInRange } = plugin
+  const months = ['2026-07', '2026-08', '2026-09', '2026-10']
+  // 「8 月到 9 月」含 9 月 —— 用户说的是这段，不是「到 9 月之前」。
+  assert.deepEqual(monthsInRange(months, '2026-08', '2026-09'), ['2026-08', '2026-09'])
+  // 只选一个月也是一段。
+  assert.deepEqual(monthsInRange(months, '2026-09', '2026-09'), ['2026-09'])
+  // 账套没有的那些月不在清单里 —— 不硬凑。
+  assert.deepEqual(monthsInRange(['2026-09'], '2026-08', '2026-09'), ['2026-09'])
+})
+
+test('导出期间：没选出区间就是空', t => {
+  requirePlugin()
+  const { monthsInRange } = plugin
+  const months = ['2026-08', '2026-09']
+  // 缺一头：用户还没选完 —— 不能拿半个区间去导。
+  assert.deepEqual(monthsInRange(months, '', '2026-09'), [])
+  assert.deepEqual(monthsInRange(months, '2026-08', ''), [])
+  // 起止颠倒：宁可空着让人改，也不要导出一个反着的区间。
+  assert.deepEqual(monthsInRange(months, '2026-09', '2026-08'), [])
+})

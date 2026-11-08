@@ -241,12 +241,34 @@ def build():
     # 存量卡在迁移里归给系统里第一个管理员（老卡本来就是管理员建的）。
     # 同时新增三条**只读**路由（银行资金线 / 账面资金线 / 候选匹配），
     # 供宿主的 MCP 工具调用 —— AI 对账要拿到的就是这两条线，口径只有一份。
-    manifest['version'] = '2.4.1'
+    # 2.6.0：**没有对账单的卡，MCP 也读得到账面明细账**（2026-11-08，用户提的）——
+    # 「账面侧资金线」这条只读路由原来挂在工作台模型上，而工作台模型没有银行
+    # 流水就整片算不出来（``empty``）—— 于是 AI 那条路同样被挡在上传对账单
+    # 之前。现在：
+    #   * 工作台模型多一个「只读账面侧」的口子：银行侧没有流水时，期间改由
+    #     **各成员账套自己的会计期间**决定，账面那条线照读；
+    #   * 读出来的结果带 ``bank_available`` —— 这张卡还没上传对账单时它是
+    #     False，不给这个标志，AI 会把「读到账面侧」当成「两边对过了」。
+    # 2.5.0：**没有对账单的卡也能导账面明细账**（2026-11-08，用户提的）——
+    # 原来「导出账面明细账」只长在工作区里，而工作区模型没有对账单就整个
+    # 渲染不出来（后端返回 ``empty``）—— 于是「把某几本账的某几个科目连起来
+    # 形成账面明细账」这件事**被卡在上传对账单那一步**，还没法跳过。
+    # 现在：
+    #   * 卡片详情带上 ``ledger_months`` —— 各成员账套**自己**的会计期间，
+    #     所以没有对账单也有月份可选（月份不再只能来自对账单）；
+    #   * 「成员账套」那一页直接有「导出账面明细账」：选起止期间就导，
+    #     不经过工作区，也就不经过对账单；
+    #   * 工作区空态分成两颗按钮：「登记成员账套」与「导入对账单」——
+    #     原来那颗「导入原件 / 登记成员」其实只会把人送去上传对账单。
+    # 对账本身仍然要有银行流水 —— 没有对账单就没有可对的一侧，那条没改。
+    # **必须升版本** —— 宿主只接受「更高版本」的升级，同版本重装会被
+    # DOWNGRADE_OR_REPLAY_REJECTED 挡掉。
+    manifest['version'] = '2.6.0'
     # **2.1.0 起要用宿主 SDK 1.5.0**（跨账套一次读）。装到旧宿主上会被
     # 宿主在**安装时**按区间挡掉，并说清「请先更新宿主」—— 比装上了却
     # 一路报 TypeError 好。
     manifest['api_version'] = '>=1.5.0 <2.0.0'
-    manifest['description'] = '以银行卡为主线接续原始对账单，保留交叠来源；账面按宿主账簿引擎连接跨期余额与逐笔凭证。支持跨月、跨账套的多笔同向等额人工核对（一组可含多本账的凭证）、原子占用与撤销、归属冲突复核、限高可搜索月份选择，以及按期间导出账面明细账和整卡流水明细。工作台两张表可一键导出当前筛选结果。核对记录单独成页；单账套核对只算那一本账；跨账套一次读，读的次数不再随账套数涨。共享卡归创建它的账号所有，只有本人能看见与改动。银行资金线、账面资金线与候选匹配可经 MCP 供 AI 对账。只对账，不制证。'
+    manifest['description'] = '以银行卡为主线接续原始对账单，保留交叠来源；账面按宿主账簿引擎连接跨期余额与逐笔凭证。支持跨月、跨账套的多笔同向等额人工核对（一组可含多本账的凭证）、原子占用与撤销、归属冲突复核、限高可搜索月份选择，以及按期间导出账面明细账和整卡流水明细；没有对账单的卡也能直接按期间导出账面明细账，MCP 也读得到它的账面明细账。工作台两张表可一键导出当前筛选结果。核对记录单独成页；单账套核对只算那一本账；跨账套一次读，读的次数不再随账套数涨。共享卡归创建它的账号所有，只有本人能看见与改动。银行资金线、账面资金线与候选匹配可经 MCP 供 AI 对账。只对账，不制证。'
     if not any(t['name'] == 'plugin_275b391c351a_recon' for t in manifest['tables']):
         manifest['tables'].append({'name': 'plugin_275b391c351a_recon', 'schema': 'public', 'scope': 'book'})
     manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + '\n')
@@ -258,7 +280,7 @@ function sharedCardWorkspace(host) {
     const model=host.ref(null), error=host.ref('');let mounted=null, disposed=false;
     host.onMounted(async()=>{try{const result=await host.api.get(`/cards/${props.cardId}/workspace`);if(!disposed)model.value=result;}catch(e){if(!disposed)error.value=String(e?.message||e);}});
     host.onUnmounted(()=>{disposed=true;mounted=null;});
-    return ()=> error.value?host.h('div',{role:'alert',class:'sc-notice sc-notice-danger'},[error.value,host.h('button',{class:'sc-btn',onClick:()=>props.onManage('files')},'管理原始资料')]):!model.value?host.h('p',{role:'status'},'正在连接银行与账面资金线…'):model.value.empty?host.h('div',{class:'sc-empty'},['还没有可连接的银行交易。',host.h('button',{class:'sc-btn',onClick:()=>props.onManage('files')},'导入原件 / 登记成员')]):host.h('div',{ref:node=>{if(node&&mounted!==node){mounted=node;mountSharedCardTimeline(node,model.value,host,(kind,id)=>props.onManage(kind,id));}}});
+    return ()=> error.value?host.h('div',{role:'alert',class:'sc-notice sc-notice-danger'},[error.value,host.h('button',{class:'sc-btn',onClick:()=>props.onManage('files')},'管理原始资料')]):!model.value?host.h('p',{role:'status'},'正在连接银行与账面资金线…'):model.value.empty?host.h('div',{class:'sc-empty'},['这张卡还没有银行流水，所以对账工作台是空的。',host.h('p',{class:'sc-hint'},'对账要对银行流水，没有对账单就无从谈起；但「账面明细账」取的是账上那一本，登记好成员账套就能导。'),host.h('button',{class:'sc-btn',onClick:()=>props.onManage('members')},'登记成员账套'),host.h('button',{class:'sc-btn',onClick:()=>props.onManage('files')},'导入对账单')]):host.h('div',{ref:node=>{if(node&&mounted!==node){mounted=node;mountSharedCardTimeline(node,model.value,host,(kind,id)=>props.onManage(kind,id));}}});
   }};
 }
 '''

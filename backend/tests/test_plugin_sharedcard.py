@@ -368,12 +368,22 @@ def test_插件不再声明凭证权限(shared, client, auth, db):
     # 两个下拉并排成一行（2026-11-01，按用户批注）。
     # 2.1.11：月份栏去掉那条横排的月份按钮条（14 个月挤一行，右边几个被
     # 容器截断），只留「跳转月份」下拉，笔数搬进选项文字。
+    # 2.6.0：**没有对账单的卡，MCP 也读得到账面明细账**（2026-11-08，用户提的）——
+    # 「账面侧资金线」那条只读路由原来挂在工作台模型上，而工作台没有银行流水
+    # 就整片算不出来 —— 于是 AI 那条路同样被挡在上传对账单之前。现在工作台
+    # 模型多一个「只读账面侧」的口子：没有对账单时，期间来自各成员账套自己的
+    # 会计期间；读出来的结果带 ``bank_available``，告诉 AI 银行侧是空的。
+    # 2.5.0：**没有对账单的卡也能导账面明细账**（2026-11-08，用户提的）——
+    # 「导出账面明细账」原来只长在工作区里，而工作区没有对账单就整个渲染不
+    # 出来 —— 于是「把某几本账的某几个科目连起来形成账面明细账」被卡在上传
+    # 对账单那一步。月份现在来自各成员账套自己的会计期间（卡片详情里的
+    # ``ledger_months``），「成员账套」那一页直接可以选期间导出。
     # 2.4.0：共享卡归**创建它的账号**所有 —— 卡表从「全局表」改成「用户作用域
     # 表」，宿主在写入时盖归属、读取时按归属过滤。插件多了一条「user:read」
     # 权限（显示卡的主人），多了三条只读路由（银行资金线 / 账面资金线 / 候选
     # 匹配）供宿主的 MCP 工具调用。
     # 版本号跟着走，别让它停在老版本上假装还是老插件。
-    assert registry.version == "2.4.1", registry.version
+    assert registry.version == "2.6.0", registry.version
 
 
 def test_卡可以删(shared, client, auth, loaded, cash_subjects):
@@ -2115,6 +2125,141 @@ def test_导出账面明细账按指定期间(shared, client, auth, db, admin_us
     assert periods({"months": "2026-09"}) == {"2026-09"}
     # 不指定期间 = 原来那个默认口径（这份对账单覆盖 2026-09）。
     assert periods({}) == {"2026-09"}
+
+
+def test_没有对账单的卡也能导出账面明细账(shared, client, auth, db, admin_user,
+                                          cash_subjects):
+    """**没有上传过对账单**，也能按期间导出账面明细账。
+
+    账面明细账取的是**账上那一本**，与银行原件无关 —— 原来月份只能从对账单上
+    取，于是「把某几本账的某几个科目连起来形成账面明细账」这件事被卡在上传
+    对账单那一步。月份现在来自**各成员账套自己的会计期间**。
+    """
+    import io
+
+    import openpyxl
+
+    card_id = _card_with_members(shared, client, auth, cash_subjects)
+    first = cash_subjects[0]
+    maker = build_voucher_factory(db, first["book"], admin_user)
+    amount = Decimal("50000000.00")
+    maker("2026-09-15", dr=[(first["cash"].code, amount, "记卡上的收款")],
+          cr=[(first["counter"].code, amount, "记卡上的收款")])
+
+    # 卡片详情给出的可导出月份来自**账套自己的期间表**，没有对账单也有。
+    detail = _json(client.get(shared + f"/cards/{card_id}", headers=auth))
+    assert detail["statements"] == [], detail["statements"]
+    assert "2026-09" in detail["ledger_months"], detail["ledger_months"]
+
+    export = _json(client.get(shared + f"/cards/{card_id}/ledger-export",
+                              headers=auth, params={"months": "2026-09"}))
+    workbook = openpyxl.load_workbook(io.BytesIO(base64.b64decode(export["content_base64"])))
+    sheet = workbook.active
+    titles = [cell.value for cell in sheet[1]]
+    assert titles == ["账套", "期间", "日期", "凭证号", "摘要", "借方", "贷方"], titles
+    columns = {title: index + 1 for index, title in enumerate(titles)}
+    # 只有那一笔逐笔：另外两本账这段时间没有分录。
+    assert sheet.max_row == 2, sheet.max_row
+    assert sheet.cell(row=2, column=columns["期间"]).value == "2026-09"
+    assert sheet.cell(row=2, column=columns["借方"]).value == float(amount)
+
+
+def test_没有对账单也没定月份时要说清怎么走(shared, client, auth, cash_subjects):
+    """既没有对账单、也没有指定期间 —— 说清「选一个期间区间」，而不是让人
+    以为必须去上传对账单。"""
+    card_id = _card_with_members(shared, client, auth, cash_subjects)
+    missing = client.get(shared + f"/cards/{card_id}/ledger-export", headers=auth)
+    assert missing.status_code == 422, missing.text
+    detail = missing.json()["detail"]
+    assert "期间" in detail, detail
+    assert "上传" not in detail, detail
+
+
+def test_没有成员账套时导不出账面明细账(shared, client, auth):
+    """一张卡什么都没登记 —— 说清先去登记账套与科目。"""
+    card_id = _json(client.post(shared + "/cards", headers=auth,
+                                json={"name": "空卡"}))["card"]["id"]
+    missing = client.get(shared + f"/cards/{card_id}/ledger-export", headers=auth,
+                         params={"months": "2026-09"})
+    assert missing.status_code == 422, missing.text
+    assert "成员账套" in missing.json()["detail"], missing.text
+
+
+def test_没有对账单的卡也能读账面资金线(shared, client, auth, db, admin_user,
+                                     cash_subjects):
+    """**没有上传过对账单**，账面那条线也读得到 —— 这正是 MCP 读的那条。
+
+    账面侧取的是**账上那一本**。原来这条线挂在工作台模型上，而工作台没有
+    银行流水就整片算不出来，于是 AI 那条路同样被挡在「上传对账单」之前。
+    """
+    card_id = _card_with_members(shared, client, auth, cash_subjects)
+    first = cash_subjects[0]
+    maker = build_voucher_factory(db, first["book"], admin_user)
+    amount = Decimal("50000000.00")
+    maker("2026-09-15", dr=[(first["cash"].code, amount, "记卡上的收款")],
+          cr=[(first["counter"].code, amount, "记卡上的收款")])
+
+    line = _json(client.get(shared + f"/cards/{card_id}/ledger-line", headers=auth))
+    assert line["total"] == 1, line
+    row = line["rows"][0]
+    assert row["period"] == "2026-09", row
+    assert row["summary"] == "记卡上的收款", row
+    assert row["direction"] == "DEBIT", row
+    assert row["amount"] == "50000000.00", row
+    assert row["book_balance"] == "50000000.00", row
+    assert line["summary"]["entry_count"] == 1, line["summary"]
+    # 银行侧是空的 —— 得说清「没有可对的对象」，不能让 AI 以为核对过了。
+    assert line["bank_available"] is False, line
+
+
+def test_没有成员账套时读不出账面资金线(shared, client, auth):
+    """一张卡什么都没登记 —— 说清先去登记账套与科目，别只回一句 422。"""
+    card_id = _json(client.post(shared + "/cards", headers=auth,
+                                json={"name": "空卡"}))["card"]["id"]
+    missing = client.get(shared + f"/cards/{card_id}/ledger-line", headers=auth)
+    assert missing.status_code == 422, missing.text
+    assert "成员账套" in missing.json()["detail"], missing.text
+
+
+def test_没有对账单的卡也能只读其中一本账(shared, client, auth, db, admin_user,
+                                    cash_subjects):
+    """``book_id`` 限一本账时也读得到 —— 而且结论**只说这一本**。
+
+    别的账套缺锚点是**合计**口径的事，不该混进「只看这一本」的判断里。
+    """
+    card_id = _card_with_members(shared, client, auth, cash_subjects)
+    first = cash_subjects[0]
+    maker = build_voucher_factory(db, first["book"], admin_user)
+    amount = Decimal("50000000.00")
+    maker("2026-09-15", dr=[(first["cash"].code, amount, "记卡上的收款")],
+          cr=[(first["counter"].code, amount, "记卡上的收款")])
+
+    line = _json(client.get(shared + f"/cards/{card_id}/ledger-line", headers=auth,
+                             params={"book_id": first["book"].id}))
+    assert line["total"] == 1, line
+    assert line["rows"][0]["book_id"] == first["book"].id, line["rows"][0]
+    assert line["summary"]["chain_ok"] is True, line["summary"]
+
+
+def test_有对账单时账面资金线照旧且银行侧算数(shared, client, auth, db, admin_user,
+                                     loaded, cash_subjects):
+    """**有对账单**时这条线照旧 —— 这次只是给它加了一条「没有对账单」的路。
+
+    ``bank_available`` 得是真的：这时银行侧有流水，AI 才不会以为「没对过」。
+    """
+    first = cash_subjects[0]
+    maker = build_voucher_factory(db, first["book"], admin_user)
+    amount = Decimal("50000000.00")
+    maker("2026-09-15", dr=[(first["cash"].code, amount, "记卡上的收款")],
+          cr=[(first["counter"].code, amount, "记卡上的收款")])
+
+    line = _json(client.get(shared + f"/cards/{loaded['card_id']}/ledger-line",
+                             headers=auth))
+    assert line["total"] == 1, line
+    assert line["rows"][0]["period"] == "2026-09", line["rows"][0]
+    assert line["summary"]["entry_count"] == 1, line["summary"]
+    # 银行侧有流水 —— 这个标志必须是真的。
+    assert line["bank_available"] is True, line
 
 
 def test_导出流水明细按指定期间包含整卡连续资金线(shared, client, auth, loaded):

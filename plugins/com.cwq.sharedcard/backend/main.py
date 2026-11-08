@@ -362,6 +362,34 @@ def _members(ctx, card_id: int, books=None):
     return _read_across(ctx, MEMBER_TABLE, books=books, where={"card_id": int(card_id)})
 
 
+def _ledger_months(ctx, members) -> list:
+    """这张卡能导出**账面明细账**的月份 —— 各成员账套真实存在的会计期间。
+
+    **月份只能来自账套自己的期间表**：账面明细账取的是**账上那一本**，与银行
+    原件无关。所以一张**没有对账单**的卡照样有月份可导 —— 这一点是对账单那套
+    流程给不了的（那份的月份是从对账单上取的）。
+
+    各账套的账期**可以不一样**（有的账套用 4-4-5 财年），所以取**并集**：
+    具体某本账缺哪几个月，导出时按那本账自己的期间表跳过并说明。
+    """
+    months = set()
+    for member in members or []:
+        if not member.get("enabled", True):
+            continue
+        book_id = int(member.get("book_id") or 0)
+        if not book_id:
+            continue
+        try:
+            periods = ctx.period_list(book_id)
+        except HTTPException:
+            # 账没了或没权限读了 —— 这一本的月份跳过，不让整张卡读不出来。
+            continue
+        for period in periods or []:
+            months.add(_month_label(int(period.get("year") or 0),
+                                    int(period.get("month") or 0)))
+    return sorted(months)
+
+
 def _allocs(ctx, stmt_id: int, books=None):
     """这一份对账单的归属行（跨账套）。
 
@@ -1179,7 +1207,11 @@ def register(registrar, ctx):
         return {"card": card}
 
     def card_detail(card_id: int):
-        """卡详情：卡本身 + 成员 + 最近一份对账单的状态。"""
+        """卡详情：卡本身 + 成员 + 最近一份对账单的状态。
+
+        **带上这张卡能导出账面明细账的月份**（``ledger_months``）：那些月份来自
+        各成员账套自己的期间表，所以**没有对账单也有** —— 界面据此给出期间选择。
+        """
         _require_caps()
         books = _books(ctx)
         names = _book_names(books)
@@ -1200,6 +1232,7 @@ def register(registrar, ctx):
             "note": _text(card.get("note")),
             "status": _text(card.get("status")) or "ACTIVE",
             "owner_user_id": card.get("owner_user_id"),
+            "ledger_months": _ledger_months(ctx, members),
             "members": [{
                 "id": item.get("id"), "book_id": item["book_id"],
                 "book_name": names.get(item["book_id"], {}).get("name") or str(item["book_id"]),
@@ -2275,6 +2308,10 @@ def register(registrar, ctx):
 
         **月份**：默认取这张卡最新一份对账单的匹配月份范围（也就是用户刚
         认定的那几个月）；也可以用 ``months=2026-08,2026-09`` 指定。
+
+        **指定了月份就不需要对账单**：账面明细账取的是**账上那一本**，与银行
+        原件无关 —— 一张**没有上传过对账单**的卡，只要登记了成员账套与科目，
+        照样能导出账面明细账。
         """
         _require_caps()
         if "export_xlsx" in _SOFT_MISSING:
@@ -2285,8 +2322,12 @@ def register(registrar, ctx):
                   % "、".join(_SOFT_MISSING), 503)
         books = _books(ctx)
         card = _card(ctx, card_id)
-        members = _members(ctx, card_id, books)
+        # **停用的成员不导**：工作台那边也只算启用的成员（口径只有一份），
+        # 两边不一致会让「页面上没登记的科目」出现在导出件里。
+        members = [m for m in _members(ctx, card_id, books) if m.get("enabled", True)]
         names = _book_names(books)
+        if not members:
+            _fail("这张卡还没有登记成员账套 —— 先在「成员账套」里登记账套与科目。")
 
         # ── 这张卡的对账单：月份范围的来处 ──
         statements = _read_across(ctx, STMT_TABLE, books=books,
@@ -2305,7 +2346,7 @@ def register(registrar, ctx):
         if not selected and stmt is not None:
             selected = _match_months(stmt)
         if not selected:
-            _fail("没定月份 —— 先上传一份对账单，或者用 months=2026-08 这样的参数指定。")
+            _fail("没定月份 —— 请选一个期间区间，或用 months=2026-08 这样的参数指定。")
 
         months_effective = selected
 
@@ -2975,7 +3016,13 @@ def build_ledger_line(snapshot, entries, members, books):
             "bridges": bridges, "issues": issues, "summary": summary}
 
 
-def build_model(snapshot, card_id=None):
+def build_model(snapshot, card_id=None, allow_empty_bank=False):
+    """把这张卡的快照算成工作台模型。
+
+    ``allow_empty_bank`` —— **允许银行侧为空**（这张卡还没有对账单）。
+    默认关着：没有流水却硬算「资金连续性结论」，算出来的是一句没有依据的话。
+    只有「只读账面侧」那条路才打开它 —— 那条路不看银行侧，也就不需要连续性。
+    """
     cards = snapshot.get("cards") or []
     if card_id is None:
         if len(cards) != 1:
@@ -2988,7 +3035,7 @@ def build_model(snapshot, card_id=None):
             "last4": str(card.get("last4") or card.get("account_no") or "")[-4:]}
     statements = {s["id"]: s for s in snapshot.get("statements", []) if s["card_id"] == card_id}
     rows = [r for r in snapshot.get("rows", []) if r["stmt_id"] in statements]
-    if not rows:
+    if not rows and not allow_empty_bank:
         raise ValueError("这张卡的快照没有流水，不能建立资金连续性结论")
     members = [m for m in snapshot.get("members", []) if m["card_id"] == card_id and m.get("enabled", True)]
     book_ids = {m["book_id"] for m in members}
@@ -3052,7 +3099,7 @@ def build_model(snapshot, card_id=None):
         # kind 用宿主权威词表（ACCOUNT_CONFLICT）：共享卡分支与普通账户分支
         # 必须同一异常口径（F47 / 收口核验 D1）。
         issues.extend({"kind": "account_conflict", "rows": group} for group in collision_groups)
-    previous = transactions[0]["before_cents"]
+    previous = transactions[0]["before_cents"] if transactions else None
     opening = previous
     for tx in transactions:
         if identity({"tx_date": tx["tx_date"], "tx_time": tx["tx_time"],
@@ -3147,8 +3194,10 @@ def build_model(snapshot, card_id=None):
                "owner_conflicts": sum(tx["ownership"] == "CONFLICT" for tx in transactions),
                "legacy_allocations_without_voucher": sum(not a.get("voucher_id") for a in active_allocations),
                "income": money(total(transactions, "IN")), "expense": money(total(transactions, "OUT")),
-               "opening_inferred": money(opening), "closing_observed": transactions[-1]["balance"],
-               "first_date": transactions[0]["tx_date"], "last_date": transactions[-1]["tx_date"],
+               "opening_inferred": money(opening),
+               "closing_observed": transactions[-1]["balance"] if transactions else None,
+               "first_date": transactions[0]["tx_date"] if transactions else None,
+               "last_date": transactions[-1]["tx_date"] if transactions else None,
                "chain_ok": not issues and opening is not None, "chain_issues": len(issues),
                "same_amount_candidate_rows": sum(bool(tx["candidate_entry_ids"]) for tx in transactions),
                "ledger_entries_in_preview": len(entries),
@@ -3277,7 +3326,29 @@ def _target_book_hint(payload):
     return book_id if type(book_id) is int else None
 
 
-def _live_workspace(ctx, card_id, only_book=None, with_ledger=True):
+def _book_period_labels(ctx, visible_books, only_book=None):
+    """各成员账套**自己有的会计期间**（月份标签）。
+
+    **为什么不用银行流水的月份**：这张卡没有对账单就没有银行流水 —— 账面侧
+    取的是**账上那一本**，它的区间由账上的会计期间决定，不是由银行原件决定。
+    """
+    labels = set()
+    for book in visible_books:
+        bid = book["id"]
+        if only_book is not None and bid != only_book:
+            continue
+        try:
+            periods = ctx.period_list(bid)
+        except HTTPException:
+            # 这本账读不了 —— 跳过它，别让整条线都读不出来。
+            continue
+        for period in periods or []:
+            labels.add(_month_label(int(period.get("year") or 0),
+                                    int(period.get("month") or 0)))
+    return sorted(labels)
+
+
+def _live_workspace(ctx, card_id, only_book=None, with_ledger=True, book_only=False):
     """取这张卡的工作台模型。
 
     ``only_book`` —— 只算**这一本账**的账面侧（明细账、余额锚点、分录匹配）。
@@ -3287,6 +3358,10 @@ def _live_workspace(ctx, card_id, only_book=None, with_ledger=True):
     ``with_ledger=False`` —— 账面侧整段不算（只需要银行侧时用）。
     这时核对组的「来源已变化」判定只看银行侧 —— 账面侧没读，
     就没有「分录变没变」的依据，不能凭空说它变了。
+
+    ``book_only=True`` —— **只读账面侧**（银行侧可以没有）。
+    这张卡还没上传对账单时，账面那条线照样读得到：期间改由**各成员账套自己的
+    会计期间**决定，银行侧空着。
     """
     card = _card(ctx, card_id)
     books = _books(ctx)
@@ -3299,18 +3374,24 @@ def _live_workspace(ctx, card_id, only_book=None, with_ledger=True):
     statements = _read_across(ctx, STMT_TABLE, books=books, where={"card_id": int(card_id)})
     allocations = _read_across(ctx, ALLOC_TABLE, books=books, where={"card_id": int(card_id)})
     rows = _stmt_rows_many(ctx, statements, books)
-    if not rows:
+    labels = []
+    if rows:
+        days = sorted(_text(r.get("tx_date"))[:10] for r in rows if r.get("tx_date"))
+        if not days:
+            _fail("对账单没有可识别的银行日期，请在原始资料中校正解析。")
+        lo = previous_month(days[0][:7])
+        hi = days[-1][:7]
+        lo_index = int(lo[:4]) * 12 + int(lo[5:]) - 1
+        hi_index = int(hi[:4]) * 12 + int(hi[5:]) - 1
+        labels = ["%04d-%02d" % (n // 12, n % 12 + 1) for n in range(lo_index, hi_index + 1)]
+    elif book_only:
+        # **没有对账单也要能读账面侧**：期间来自各成员账套自己的会计期间。
+        labels = _book_period_labels(ctx, visible_books, only_book)
+    if not labels:
         return {"empty": True, "card": {"id": card["id"], "name": card["name"]},
                 "members": members, "books": visible_books, "imports": []}
-    days = sorted(_text(r.get("tx_date"))[:10] for r in rows if r.get("tx_date"))
-    if not days:
-        _fail("对账单没有可识别的银行日期，请在原始资料中校正解析。")
-    lo = previous_month(days[0][:7])
-    hi = days[-1][:7]
-    lo_index = int(lo[:4]) * 12 + int(lo[5:]) - 1
-    hi_index = int(hi[:4]) * 12 + int(hi[5:]) - 1
-    labels = ["%04d-%02d" % (n // 12, n % 12 + 1) for n in range(lo_index, hi_index + 1)]
-    # 账簿覆盖哪些月份，由**银行流水覆盖的区间**决定，不由「哪几本账这一年
+    # 账簿覆盖哪些月份，由**这张卡的区间**决定：银行流水覆盖的区间（有对账单
+    # 时），或各成员账套自己的会计期间（没有对账单时）—— 不由「哪几本账这一年
     # 有余额锚点」决定。否则「只算被选中那本账」的核对路径与「算全部账套」的
     # 工作台会给出不同的分录清单 —— 页面选得到的分录，服务器却认不出来。
     month_gate = sorted(set(labels) | {previous_month(labels[0])})
@@ -3420,7 +3501,7 @@ def _live_workspace(ctx, card_id, only_book=None, with_ledger=True):
         "statements": statements, "rows": rows, "allocations": allocations, "entries": entries,
         "ledger_anchors": combined, "ledger_months": month_gate,
         "captured_at": datetime.now(timezone.utc).isoformat(), "source": "宿主实时账簿与银行原件"})
-    model = build_model(snapshot, int(card_id))
+    model = build_model(snapshot, int(card_id), allow_empty_bank=bool(book_only))
     model["members"] = _jsonable(members)
     model["ledger"]["read_errors"] = errors
     if errors:
@@ -3841,6 +3922,9 @@ def _ledger_line_view(model, *, book_id=None, month=None,
     return {
         "card": {"id": card.get("id"), "name": _text(card.get("name")),
                  "currency": _text(card.get("currency")) or "CNY"},
+        # **银行侧有没有东西** —— 这张卡还没上传对账单时它是 False。
+        # 不给这个标志，AI 会把「账面侧读到了」当成「两边对过了」。
+        "bank_available": bool((model.get("summary") or {}).get("transactions")),
         "members": [{"book_id": m.get("book_id"), "book_name": _text(m.get("book_name")),
                      "subject_code": _text(m.get("subject_code")),
                      "subject_name": _text(m.get("subject_name"))}
@@ -3897,11 +3981,14 @@ def register_workspace(registrar, ctx):
 
         **期初来自宿主账簿引擎**，不从零滚 —— 某本账在启用期间之前没有数据，
         它显示的是宿主给的**账套期初接入**（``bridges``），不是银行支出。
+
+        **没有对账单也读得到**：账面侧取的是**账上那一本**，与银行原件无关 ——
+        没有对账单时，期间来自各成员账套自己的会计期间，银行侧空着。
         """
         _require_caps()
-        model = _live_workspace(ctx, card_id, only_book=book_id)
+        model = _live_workspace(ctx, card_id, only_book=book_id, book_only=True)
         if model.get("empty"):
-            _fail("这张卡还没有银行流水可读。")
+            _fail("这张卡还没有可读的账面明细 —— 先在「成员账套」里登记账套与科目。")
         return _ledger_line_view(model, book_id=book_id, month=month,
                                  page=page, page_size=page_size)
 
