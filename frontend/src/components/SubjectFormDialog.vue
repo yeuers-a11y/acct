@@ -16,11 +16,11 @@
       </el-form-item>
 
       <el-form-item label="科目编码" required>
-        <el-input v-model="form.code" placeholder="选好上级科目会自动接号" />
+        <el-input ref="codeInputEl" v-model="form.code" placeholder="选好上级科目会自动接号" />
       </el-form-item>
 
       <el-form-item label="科目名称" required>
-        <el-input v-model="form.name" placeholder="如：银行存款-中国银行" @keyup.enter="submit" />
+        <el-input ref="nameInputEl" v-model="form.name" placeholder="如：银行存款-中国银行" @keyup.enter="submit" />
       </el-form-item>
 
       <el-form-item label="科目类别" required>
@@ -51,11 +51,11 @@
 </template>
 
 <script setup>
-import { computed, reactive, ref, watch } from 'vue'
+import { computed, nextTick, reactive, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import * as api from '@/api/subject'
 import { useSessionStore } from '@/stores/session'
-import { CATEGORY_DEFAULT_DIRECTION, CATEGORY_LABEL, nextCode, segmentOf } from '@/utils/subjectCode'
+import { CATEGORY_DEFAULT_DIRECTION, CATEGORY_LABEL, nextCode, nextSiblingCode, pointedSubject, segmentOf } from '@/utils/subjectCode'
 import { validateSubjectForm } from '@/composables/useSubjectForm'
 
 const props = defineProps({
@@ -68,6 +68,18 @@ const props = defineProps({
   // 整份表单照它铺：编码留他敲的，上级按编码的最长前缀判，类别方向跟着上级走
   preset: { type: String, default: '' },
   /**
+   * 人**指着**的那个已有科目（面板里点的那一行）。
+   *
+   * 跟 preset 正好反过来：preset 是「我要照这个**新**号建一个」，
+   * 这一个是「我指的是这个**已有**科目，在它底下再建一个」——
+   * 它当上级，编码由系统接一个**没用过的**。
+   *
+   * （用户 2026-11-08 批注：凭证的科目格填了 11220402 —— 那是个已有的
+   * 下级科目 —— 再点「＋点击添加」，弹窗里编码不该还是 11220402，
+   * 上级该是 11220402，编码另接一个没用过的。）
+   */
+  contextCode: { type: String, default: '' },
+  /**
    * 新科目落在**哪一年**的科目表上。
    *
    * 科目表每个会计年度各有一份（后端迁移 0032），落在哪一年决定它能出现在
@@ -77,12 +89,21 @@ const props = defineProps({
    *
    * 不传就退回账套当前在记的那一年（科目表页、科目余额表走的就是这个）。
    */
-  year: { type: Number, default: 0 }
+  year: { type: Number, default: 0 },
+  /**
+   * 连续添加：保存后**不关弹窗**，编码顺位到下一个、名称清空，等着接着建下一条。
+   *
+   * 科目表页要这个 —— 人一次要建一串科目，关一次弹窗、点一次「新增科目」太磨人。
+   * 凭证页不要：那边建完这一个就该选中它、关窗（凭证里只有一格要填）。
+   */
+  continuous: { type: Boolean, default: false }
 })
 const emit = defineEmits(['update:modelValue', 'saved'])
 
 const store = useSessionStore()
 const saving = ref(false)
+const codeInputEl = ref(null)
+const nameInputEl = ref(null)
 const visible = computed({
   get: () => props.modelValue,
   set: (v) => emit('update:modelValue', v)
@@ -105,15 +126,18 @@ const targetYear = computed(() =>
   Number(props.year) || store.currentYear || store.currentBook?.latest_year || 0)
 
 /** 下拉里显示「编码 名称」：科目一多，光看名字根本分不清是哪一张 */
-const selectTree = computed(() => props.tree.map(n => ({
+/**
+ * 下拉里显示「编码 名称」：科目一多，光看名字根本分不清是哪一张。
+ *
+ * **一层一层往下带**：早先只摆三层（第四级往下的科目不在下拉里），
+ * 拿它当上级时这一格就显示不出来 —— 用户 2026-11-08 报的就是这个。
+ */
+const toSelectNode = (n) => ({
   id: n.id,
   label: `${n.code} ${n.name}`,
-  children: (n.children || []).map(c => ({
-    id: c.id,
-    label: `${c.code} ${c.name}`,
-    children: (c.children || []).map(g => ({ id: g.id, label: `${g.code} ${g.name}` }))
-  }))
-})))
+  children: (n.children || []).map(toSelectNode)
+})
+const selectTree = computed(() => props.tree.map(toSelectNode))
 
 /** 摊平整棵树：算序号要看所有兄弟编码，不只是叶子 */
 const allSubjects = computed(() => {
@@ -186,9 +210,29 @@ function setAutoCode() {
 watch(() => props.modelValue, (open) => {
   if (!open) return
   const typed = String(props.preset || '').trim()
+  const ctx = String(props.contextCode || '').trim()
   // 人敲的是编码还是名字：带中文的一律当名字（「工商银行」），
   // 其余当编码（「100204」「b00104」）。落到哪个框，别让人自己再判断一遍。
   const asName = typed && /[\u4e00-\u9fa5]/.test(typed)
+
+  // **人指着的那个科目**当上级，编码自动接一个**没用过的**：
+  //   · 敲进去的号**已经存在**（11220402 就是个已有的下级科目）
+  //   · 或者什么都没敲、在面板里点了那一行
+  // 这两样都是「我刚才填的那个」—— 它是**上级**，不是新科目自己的编码。
+  //
+  // 以前把敲进去的号原样留在编码格里：那个号已经存在，保存必被服务端拒
+  // （编码重复），人也说不清到底要建什么。
+  const target = pointedSubject(allSubjects.value, typed, ctx)
+  if (target) {
+    form.parent_id = target.id
+    form.category = target.category
+    form.direction = target.direction || dirOf(target.category)
+    form.name = asName ? typed : ''
+    autoCode.value = ''
+    setAutoCode()          // 按新上级接下一个没用过的号
+    return
+  }
+
   // 上级先按「人敲的编码」判（100204 → 1002），判不出来才用打开时带着的那个
   const guess = typed && !asName ? parentForCode(typed) : null
   const parent = parentOf(guess ? guess.id : props.parentId)
@@ -239,8 +283,25 @@ async function submit() {
       is_leaf: true, carry_forward: false, sort_no: 0
     })
     ElMessage.success(`已新增科目 ${created.code} ${created.name}`)
-    visible.value = false
+    if (!props.continuous) {
+      visible.value = false
+      emit('saved', created)
+      return
+    }
     emit('saved', created)
+    // 连续添加（科目表页）：弹窗不关，编码顺位到下一个、名称清空，等着接着建。
+    //
+    // 上级科目、类别、余额方向都留着 —— 连着建的是同一挂下的几个小科目，
+    // 换挂点就不是「连着建」了。顺着的是**同级的下一个号**：
+    // 1101 底下建了 110111，下一个就摆 110112。
+    const parent = parentOf(form.parent_id)
+    form.code = nextSiblingCode(
+      parent, parent ? (parent.children || []) : props.tree, created.code)
+    autoCode.value = form.code
+    form.name = ''
+    // 码接上了就把光标放回名称格：人接着敲名字、回车就能再建一个。
+    // 接不出下一号（末段排满）就把光标放回编码格，让人自己敲。
+    nextTick(() => (form.code ? nameInputEl.value : codeInputEl.value)?.focus())
   } catch (error) {
     // 与编辑弹窗同一句。原来这里只有 finally：新增失败时除了 axios 拦截器
     // 兜底之外什么都不说，而编辑失败是有提示的 —— 同一个失败，两种体验。

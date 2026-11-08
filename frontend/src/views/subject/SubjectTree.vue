@@ -70,7 +70,11 @@
       </el-table>
     </div>
 
-    <SubjectFormDialog v-model="visible" :tree="tree" :parent-id="parentId" :year="year" />
+    <!-- 连续添加：建完一个不关弹窗，编码顺位到下一个，等着接着建下一条。
+         @saved="load" 把树重载一遍 —— 新科目要立刻出现在表里，
+         下一个号也才接得上（接号看的是树里同级最大的那个号）。 -->
+    <SubjectFormDialog v-model="visible" :tree="tree" :parent-id="parentId" :year="year"
+                       continuous @saved="load" />
     <SubjectEditDialog v-model="editVisible" :subject="editingSubject" @saved="load" />
     <SubjectImportDialog v-model="importVisible" :year="year" @imported="onImported" />
   </div>

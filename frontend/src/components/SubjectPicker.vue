@@ -120,6 +120,14 @@ const collapsed = ref(new Set())
 const inputEl = ref(null)
 const panelEl = ref(null)
 const rootEl = ref(null)
+/**
+ * 人在面板里**点过**的那一行（点箭头展开也算）。
+ *
+ * 留着它，是为了回答「我刚才指着的是哪个科目」：新增科目弹窗要拿它当上级。
+ * 不用光标行代替 —— 光标跟着鼠标走，手往「＋点击添加」那边挪一挪，
+ * 路过哪行光标就跟到哪行，「我指着的」就变成了一个碰巧路过的号。
+ */
+const lastClicked = ref(null)
 
 const TABS = [
   { key: 'all', label: '全部' },
@@ -401,12 +409,14 @@ function flipRow(n) {
  */
 function toggleRow(n) {
   if (!hasKids(n)) return
+  lastClicked.value = n
   if (searching.value && !collapsed.value.has(n.id)) { expand(n.id, true); return }
   flipRow(n)
 }
 
 /** 点一行：带下级的只是展开，不带下级的（末级）才算选中 */
 function onRow(n, event) {
+  lastClicked.value = n
   if (hasKids(n) && (!props.selectParents || event?.target.closest('.sp-caret'))) {
     flipRow(n)
     return
@@ -433,16 +443,16 @@ function onHover(e, i) {
 function onHoverEnd() { lastHover = null }
 
 // 面板贴着格子展开；下面放不上就翻到上面去。
-// 宽度**就取这一格有多宽**：面板是这一格的下拉，宽出一截来，边线对不上格子边 ——
-// 看着总像哪里歪了一点。高度跟着画出来的行数走：一级目录就那么几行，
-// 面板不该还占着一屏空白
+// 宽度**固定 303.5px**：不跟着格子一起伸缩，科目名折行和页签间距才不会随窗口跳。
+// 高度跟着画出来的行数走：一级目录就那么几行，面板不该还占着一屏空白
+const PANEL_W = 303.5
 const PANEL_H = 340
 const pos = reactive({ left: 0, top: 0, width: '0px' })
 function place() {
   const el = rootEl.value
   if (!el) return
   const r = el.getBoundingClientRect()
-  const w = Math.round(r.width)
+  const w = PANEL_W
   pos.width = `${w}px`
   const h = panelEl.value?.offsetHeight || PANEL_H
   const below = window.innerHeight - r.bottom
@@ -665,7 +675,14 @@ function onAdd() {
   // 人一个字没敲就点添加，也会把「1001」当成他要新建的号带过去 ——
   // 接着选个上级，编码就死死卡在这个已存在的号上，后端直接 400。
   // keyword 只装人自己敲的那些字，没敲就是空的，正好回到原来那套「照上级接号」。
-  emit('add', String(keyword.value ?? '').trim())
+  //
+  // 还要把**人指着的那个科目**带出去（code）：
+  // 敲进去的号要是已经存在（11220402 就是一个已有的下级科目），它就是上级，
+  // 不是新科目自己的编码；什么都没敲但在面板里点了那一行，那一行同样是上级。
+  // 敲了字就以字为准（字是明说的话），没敲才轮到点过的那一行。
+  const kw = String(keyword.value ?? '').trim()
+  const pointed = kw ? null : (lastClicked.value || current.value || null)
+  emit('add', { keyword: kw, code: pointed ? String(pointed.code ?? '') : '' })
 }
 
 /** ↑↓ 走列表，←→ 换格子，Enter 选中，Esc 收起面板 —— 全程不用碰鼠标 */

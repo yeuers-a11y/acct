@@ -163,7 +163,7 @@
                 :allow-inactive="false"
                 @focusin="activeRow = row"
                 @change="onSubject(row)"
-                @add="(kw) => openSubjectCreate(i, kw)"
+                @add="(ctx) => openSubjectCreate(i, ctx)"
                 @editing="(v) => onMarking(row, v)"
                 @enter="moveNext(i, 'subj')"
                 @picked="moveNext(i, 'subj')"
@@ -249,7 +249,7 @@
       </div>
 
       <SubjectFormDialog v-model="subjectCreateOpen" :tree="subjectTree" :preset="subjectPreset"
-                        :year="subjectYear" @saved="onSubjectCreated" />
+                        :context-code="subjectContextCode" :year="subjectYear" @saved="onSubjectCreated" />
     </div>
 
     <PrintDialog
@@ -481,12 +481,22 @@ const subjectCreateRow = ref(0)
 /** 人刚在格子里敲的那串字（填了查不到的编码再点添加）。带进弹窗去自动铺，
  *  不用人把同一串号在两个地方各敲一遍。 */
 const subjectPreset = ref('')
-function openSubjectCreate(i, kw) {
+/**
+ * 人**指着**的那个已有科目（面板里点的那一行 / 格子里已经填着的那个）。
+ *
+  跟 preset 是两回事：preset 是「我要照这个**新**号建一个」，
+  而这一个是「我指的是这个**已有**科目，在它底下再建一个」——
+  它当上级，编码由系统接一个没用过的。
+  （用户 2026-11-08 批注：填了 11220402 再点添加，编码不该还是 11220402。）
+ */
+const subjectContextCode = ref('')
+function openSubjectCreate(i, ctx) {
   // 科目格本身在只读时是关着的，这里再挡一道：新增科目是个**写**动作，
   // VIEWER 走到这一步只会被服务端 403 拒一次，白等一趟。
   if (readonly.value) return
   subjectCreateRow.value = i
-  subjectPreset.value = String(kw || '').trim()
+  subjectPreset.value = String(ctx?.keyword ?? '').trim()
+  subjectContextCode.value = String(ctx?.code ?? '').trim()
   subjectCreateOpen.value = true
 }
 async function onSubjectCreated(s) {

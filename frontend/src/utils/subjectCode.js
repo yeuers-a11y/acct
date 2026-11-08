@@ -58,7 +58,12 @@ export function nextCode(rule, parent, tree) {
   if (!parent) {
     let max = 0
     for (const t of tree || []) {
-      if (/^\d+$/.test(String(t.code))) max = Math.max(max, parseInt(t.code, 10))
+      const c = String(t.code)
+      // **只看一级科目**：传进来的树是摊平的，里头还有 1122040206 这种十位的号，
+      // 拿它接号会接出 '0602' 这种废号（用户 2026-11-08 在弹窗里见到的就是这个）。
+      // 有 level 就认 level，没有才按「本级该占几位」数位数。
+      const isRoot = t.level != null ? Number(t.level) === 1 : c.length === width
+      if (isRoot && /^\d+$/.test(c)) max = Math.max(max, parseInt(c, 10))
     }
     return pad(Math.max(max + 1, 1001))
   }
@@ -69,6 +74,71 @@ export function nextCode(rule, parent, tree) {
     if (/^\d+$/.test(tail)) max = Math.max(max, parseInt(tail, 10))
   }
   return String(parent.code) + pad(Math.max(max + 1, 1))
+}
+
+/**
+ * 连续建科目时的「下一个编码」：**同级最大的那个号加一**。
+ *
+ *   1101 底下已经有 110110、110111 → 下一个 110112
+ *
+ * 为什么不按「刚建好的那个 + 1」：人跳号建了 110105（110110 还在），
+ * 按 110105 + 1 接着接，下一个就是 110106 —— 那一号可能早就有了。
+ *
+ * 位数跟着**刚建好的那个号**走（110111 → 末段两位 → 110112）：
+ * 规则只管「第几级占几位」，人自己也能改编码；接号要接得跟人刚用的那一串同形。
+ * 末段排满了（同级最大 110199 → 110200 越了位）就接不了：返回空串，
+ * 让人自己敲。
+ *
+ * @param parent      上级科目；新建一级科目时传 null
+ * @param siblings    同级科目（父的 children；一级科目传根节点数组）
+ * @param createdCode 刚建好的那个编码
+ */
+export function nextSiblingCode(parent, siblings, createdCode) {
+  const prefix = parent ? String(parent.code) : ''
+  const code = String(createdCode ?? '')
+  if (!code.startsWith(prefix)) return ''
+  const tail = code.slice(prefix.length)
+  if (!tail || !/^\d+$/.test(tail)) return ''
+
+  let max = 0
+  const take = (c) => {
+    const s = String(c ?? '')
+    if (!s.startsWith(prefix)) return
+    const t = s.slice(prefix.length)
+    if (/^\d+$/.test(t)) max = Math.max(max, parseInt(t, 10))
+  }
+  for (const s of siblings || []) take(s.code)
+  take(code)
+
+  const next = String(max + 1)
+  if (next.length > tail.length) return ''      // 这一段排满了，接不了下一号
+  return prefix + next.padStart(tail.length, '0')
+}
+
+/**
+ * 新增科目时，人**指着**的那个**已有**科目是哪个。
+ *
+ * 「指着」有两种来法：
+ *   · 敲进去的号**已经存在**（11220402 就是一个已有的下级科目）
+ *   · 什么都没敲，但在面板里点了那一行
+ *
+ * 判出来的那个科目当**上级**，新科目的编码由系统另接一个没用过的 ——
+ * 人指的号已经存在，拿它当新科目的编码，保存必被服务端拒（编码重复）。
+ *
+ * 敲了号就以号为准：那个号**不存在**时，它是「我要照这个新号建一个」，
+ * 不是上级（返回 null，弹窗照旧把号留在编码格里）。
+ *
+ * @param subjects 全量科目（摊平的也行，认 code 就行）
+ * @param typed    人敲进去的那串字
+ * @param contextCode 人在面板里点过的那一行的编码
+ */
+export function pointedSubject(subjects, typed, contextCode) {
+  const hit = (code) =>
+    (subjects || []).find((s) => String(s.code) === String(code ?? '').trim()) || null
+  const t = String(typed ?? '').trim()
+  const c = String(contextCode ?? '').trim()
+  if (t && /^\d+$/.test(t)) return hit(t)
+  return c ? hit(c) : null
 }
 
 const _py = new Map()
