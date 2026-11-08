@@ -1,9 +1,11 @@
 import { serializeQueryKey } from './queryKeys.js'
 
 export const CACHE_DEFAULTS = Object.freeze({
-  metadata: Object.freeze({ staleTime: 120_000, cacheTime: 600_000 }),
-  list: Object.freeze({ staleTime: 15_000, cacheTime: 300_000 }),
-  ledger: Object.freeze({ staleTime: 30_000, cacheTime: 300_000 }),
+  // 前端没有服务端 data_version；业务数据不应在已完成缓存中命中旧值。
+  // cacheTime 保留用于写后重取和同时发出的相同查询共享结果。
+  metadata: Object.freeze({ staleTime: 0, cacheTime: 600_000 }),
+  list: Object.freeze({ staleTime: 0, cacheTime: 300_000 }),
+  ledger: Object.freeze({ staleTime: 0, cacheTime: 300_000 }),
   immediate: Object.freeze({ staleTime: 0, cacheTime: 300_000 }),
 })
 
@@ -117,7 +119,8 @@ export const queryCache = {
       updatedAt: entry.updatedAt,
       stale: isStale(entry),
       // 「因为有写操作而作废」和「只是放久了过期」是两回事：
-      // 前者必须回网络重取（界面不能停在写之前），后者可以先给旧值再后台刷新。
+      // 前者要立刻主动重取命中的条目（界面不能停在写之前）；
+      // 后者只影响事件语义。两者在读取侧都已经表现为「回网络」。
       invalidated: entry.invalidated === true,
       age: now() - entry.updatedAt,
       tags: [...entry.tags],
@@ -127,6 +130,11 @@ export const queryCache = {
 
   has(key) {
     return Boolean(this.peek(key))
+  },
+
+  /** The invalidation generation used to reject a pre-write in-flight read. */
+  version(key) {
+    return `${cacheEpoch}:${keyVersions.get(serializeQueryKey(key)) || 0}`
   },
 
   /** Start or join one request. The promise is shared by all callers of the key. */

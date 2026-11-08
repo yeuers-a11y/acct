@@ -187,31 +187,27 @@ await t('MCP 密钥这一路**不进**应用级缓存', async () => {
   } finally { be.restore() }
 })
 
-console.log('')
-console.log('== 缓存本身还得有效（这次改动的目的是性能，不能顺手把缓存关掉） ==')
+console.log('== staleTime 为 0：顺序读取重新校验，并发读取仍去重 ==')
 
-await t('同样的 GET 连着问两次，只发一趟网络请求', async () => {
+await t('同样的 GET 连着问两次，分别校验服务端', async () => {
   freshContext()
   const be = stubBackend()
   try {
     await http.get('/books/11/vouchers')
     await http.get('/books/11/vouchers')
-    assert.equal(be.countGets('/books/11/vouchers'), 1,
-      '业务端的缓存没了 —— 这次改动本来是要省往返的')
+    assert.equal(be.countGets('/books/11/vouchers'), 2,
+      '业务读仍复用已完成缓存，无法及时看到别的写入')
   } finally { be.restore() }
 })
 
-await t('作废之后的第一趟读回网络，**之后**又回到缓存', async () => {
+await t('作废后读取仍拿到新值', async () => {
   freshContext()
   const be = stubBackend()
   try {
     await http.get('/books/11/vouchers')
     await http.post('/books/11/vouchers', { x: 1 })
-    await http.get('/books/11/vouchers')   // 作废后的第一趟：回网络
-    const after = be.countGets('/books/11/vouchers')
-    await http.get('/books/11/vouchers')   // 之后：走缓存
-    assert.equal(be.countGets('/books/11/vouchers'), after,
-      '作废后没有恢复缓存 —— 每读一次都白发一趟网络')
+    const after = await http.get('/books/11/vouchers')
+    assert.notEqual(after.data.version, 1, '作废后没有读到新值')
   } finally { be.restore() }
 })
 

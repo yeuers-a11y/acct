@@ -283,6 +283,26 @@ const viewKey = computed(() => {
  */
 const refreshKey = ref(0)
 const refreshing = ref(false)
+// **切回前台重取一遍。** 不做 keep-alive（见 stores/tabs.js），所以切页签回来
+// 本来就会重挂重取；但「停在凭证列表上，去别的窗口改完再回来」不会切页签，
+// 页面就一直停在离开前那一屏。这里只对只读列表页补这一刀：编辑页（凭证、
+// 期初余额、报表设置）重挂会把没保存的输入丢掉，一律不动。
+// 切页签回来时 focus 与 visibilitychange 会各来一次，按时间窗去重。
+const REFRESH_ON_RETURN_ROUTES = new Set([
+  'vouchers', 'balance', 'general-ledger', 'detail-ledger', 'audit',
+])
+let lastReturnRefresh = 0
+
+function refreshReadOnlyRoute() {
+  if (!store.bookId || !REFRESH_ON_RETURN_ROUTES.has(route.name) || refreshing.value) return
+  const now = Date.now()
+  if (now - lastReturnRefresh < 1000) return
+  lastReturnRefresh = now
+  // 只重挂，不作废整册缓存：staleTime 为 0，重挂后这一页读的就是服务端新值；
+  // 作废会把别的页面的缓存也一起拉一遍，白白多出一串请求。
+  refreshKey.value += 1
+}
+
 watch(viewKey, beginRouteLoad, { immediate: true, flush: 'sync' })
 
 async function refreshView() {
@@ -537,9 +557,17 @@ watch(
 onMounted(() => {
   // 上下文快照已经能让壳层立即渲染；权威 bootstrap 在后台完成。
   void store.bootstrap().catch(() => {})
+  window.addEventListener('focus', refreshReadOnlyRoute)
+  document.addEventListener('visibilitychange', onVisibilityChange)
 })
 
+function onVisibilityChange() {
+  if (document.visibilityState === 'visible') refreshReadOnlyRoute()
+}
+
 onUnmounted(() => {
+  window.removeEventListener('focus', refreshReadOnlyRoute)
+  document.removeEventListener('visibilitychange', onVisibilityChange)
   clearTimeout(routeLoadTimer)
   stopQueryTracking()
 })

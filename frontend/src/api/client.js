@@ -272,7 +272,8 @@ function canCacheGet(path, config = {}) {
   // 建完用户看名单。而作废缓存的 ``invalidationFor()`` 只认业务标签
   // （vouchers/ledger/…），**不认 /system 这个命名空间**：写到 /system/plugins/install
   // 只会作废 'audit' 标签的条目，而扩展列表这条的标签是 'resource:plugins'，
-  // 两边对不上 → 写完之后读到的还是写之前的值，要等 staleTime（15s）过期才恢复。
+  // 两边对不上 → 写完之后读到的还是写之前的值，要等缓存过期才恢复
+  // （当时各档 staleTime 是 15s～2 分钟，现在统一为 0，不进缓存更干脆）。
   //
   // 管理页本来就不是热点路径，缓存对它没有收益，风险却是实打实的
   // （2026-10-28：装完扩展列表不刷新，CI 的签名插件演练直接超时）。
@@ -303,7 +304,7 @@ function queryProfile(path) {
   // **按「这是哪一类数据」分档，不要按 URL 形状分。**
   //
   // 以前这三条里没有「凭证/发票/流水」这一档，于是 `/\/books(?:\/|$)/` 把
-  // **凡是账套下的路径**都吃进了 'metadata' 档（staleTime 是两分钟）——
+  // **凡是账套下的路径**都吃进了 'metadata' 档（当时它的 staleTime 是两分钟）——
   // 凭证列表、科目表、流水明细、发票检索全在里面。凭证列表是「列表」，
   // 不是「元数据」：它的旧值能在页面上挂两分钟，用户看到的正是「过期内容」。
   if (/\/vouchers?(?:\/|$)|\/invoices?(?:\/|$)|\/bank-statements?(?:\/|$)/.test(path)) return 'list'
@@ -318,6 +319,7 @@ function queryTags(path, bookId) {
   if (/\/reports?(?:\/|$)/.test(path)) tags.push('reports')
   if (/\/subjects?(?:\/|$)/.test(path)) tags.push('subjects')
   if (/\/periods?(?:\/|$)/.test(path)) tags.push('periods')
+  if (/\/openings?(?:\/|$)/.test(path)) tags.push('openings')
   if (/\/books?(?:\/|$)/.test(path)) tags.push('books')
   if (/audit/.test(path)) tags.push('audit')
   if (/\/users?(?:\/|$)|permissions|roles/.test(path)) tags.push('users')
@@ -397,7 +399,7 @@ function invalidationFor(path) {
   if (/\/vouchers?(?:\/|$)|\/invoices?(?:\/|$)|\/bank-statements?(?:\/|$)/.test(path)) {
     return ['vouchers', 'ledger', 'reports', 'periods', 'audit']
   }
-  if (/\/subjects?(?:\/|$)/.test(path)) return ['subjects', 'ledger', 'reports', 'voucher-form', 'audit']
+  if (/\/subjects?(?:\/|$)/.test(path)) return ['subjects', 'ledger', 'reports', 'openings', 'voucher-form', 'audit']
   if (/\/periods?(?:\/|$)|\/openings?(?:\/|$)|year-end|carry-forward/.test(path)) {
     return ['books', 'periods', 'vouchers', 'ledger', 'reports', 'openings', 'audit']
   }
@@ -434,7 +436,8 @@ function invalidateAfterMutation(config = {}) {
   const tags = invalidationFor(path)
   if (!tags.length) return
   const bookId = requestBookId(path, config.params)
-  const globalMutation = /\/(?:books|users|permissions|roles)(?:\/|$)/.test(path)
+  const globalMutation = /^\/books(?:\/\d+)?\/?$/.test(path)
+    || /^\/(?:users|permissions|roles)(?:\/|$)/.test(path)
     || /\/auth(?:\/|$)/.test(path)
   queryCache.invalidate({
     tags,
@@ -480,9 +483,10 @@ export async function getLatest(key, url, params) {
   const path = requestPath(url)
   const cacheKey = requestCacheKey(path, { params })
   const serialized = JSON.stringify(cacheKey)
+  const cacheVersion = queryCache.version(cacheKey)
   const previous = inflight.get(key)
   if (previous && previous.serialized !== serialized) previous.controller.abort()
-  if (previous && previous.serialized === serialized) {
+  if (previous && previous.serialized === serialized && previous.cacheVersion === cacheVersion) {
     return previous.promise
   }
 
@@ -503,7 +507,7 @@ export async function getLatest(key, url, params) {
         ? queryCache.fetch(cacheKey, request, { ...policy, profile, tags, scope })
         : Promise.resolve(snapshot.data))
     : queryCache.fetch(cacheKey, request, { ...policy, profile, tags, scope })
-  const record = { controller: ctl, serialized, promise }
+  const record = { controller: ctl, serialized, cacheVersion, promise }
   inflight.set(key, record)
   promise.finally(() => {
     // 只摘自己这一趟：期间可能已经换人了

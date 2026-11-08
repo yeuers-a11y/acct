@@ -50,6 +50,19 @@ t('刷新是真的重挂当前页：viewKey 带上刷新计数', () => {
   assert.match(LAYOUT, /await store\.bootstrap\(\{ force: true \}\)/)
 })
 
+t('切回前台只重挂只读页：编辑页里没保存的输入不能被扔掉', () => {
+  // 重挂 = 组件重建 = 表单内容清空。只读列表页可以，编辑页不行。
+  const allow = LAYOUT.match(/REFRESH_ON_RETURN_ROUTES = new Set\(\[([\s\S]*?)\]\)/)
+  assert.ok(allow, '找不到切回前台的重取白名单')
+  const names = [...allow[1].matchAll(/'([^']+)'/g)].map((m) => m[1]).sort()
+  assert.deepEqual(names, ['audit', 'balance', 'detail-ledger', 'general-ledger', 'vouchers'])
+  assert.match(LAYOUT, /addEventListener\('focus', refreshReadOnlyRoute\)/)
+  assert.match(LAYOUT, /addEventListener\('visibilitychange', onVisibilityChange\)/)
+  assert.match(LAYOUT, /removeEventListener\('focus', refreshReadOnlyRoute\)/)
+  // 切页签回来 focus 与 visibilitychange 都会来一次：去重，别重挂两遍
+  assert.match(LAYOUT, /now - lastReturnRefresh < 1000/)
+})
+
 console.log('')
 console.log(fail ? `通过 ${pass} / 失败 ${fail}` : `通过 ${pass} / 失败 0`)
 process.exit(fail ? 1 : 0)

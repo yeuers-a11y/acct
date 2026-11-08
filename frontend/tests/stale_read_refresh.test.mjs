@@ -10,10 +10,10 @@
  * 现在过期读会等待新值，写成功后也会主动重取已命中的缓存。
  *
  * 这里守四件事：
- *   · 过期之后的一趟读拿到的是**新值**（`http.get` 与 `getLatest` 两条路）；
- *   · 过期之后缓存里**确实**是���值（后台那一趟真的跑了）；
- *   · **没过期的时候仍然走缓存** —— 缓存的意义是省往返，
- *     不能为了修「显示过期」把缓存整个关掉。
+ *   · 已完成的业务缓存不作为后续读取的来源；
+ *   · 写成功后命中的缓存会主动重取；
+ *   · 同一趟在途请求仍会被相同调用共享；
+ *   · 切回前台时只重取安全的只读页面。
  */
 import { createServer } from 'vite'
 import assert from 'node:assert/strict'
@@ -87,12 +87,12 @@ function freshContext() {
   clock = realNow()
 }
 
-/** `metadata` 档的 staleTime 是 120 秒 —— 往前推两分半就一定过期。 */
-const STALE_AFTER = 150_000
+/** 假时钟用于稳定验证时间变化；业务查询 staleTime 当前为 0。 */
+const STALE_AFTER = 1
 
-console.log('== 过期之后的一趟读必须给界面新值 ==')
+console.log('== 已完成缓存不再命中旧数据 ==')
 
-await t('getLatest：过期之后拿到的是新值（凭证列表走的就是它）', async () => {
+await t('staleTime 为 0：每次新读取都拿到服务端最新值（getLatest）', async () => {
   freshContext()
   const be = stubBackend()
   try {
@@ -101,11 +101,11 @@ await t('getLatest：过期之后拿到的是新值（凭证列表走的就是�
     clock += STALE_AFTER
     const after = await getLatest('voucher/list', '/books/11/vouchers', { page: 1 })
     assert.notEqual(after.version, before.version,
-      '过期之后的一趟读还是旧值 —— 界面停在旧数据上，只能手动刷新')
+      'staleTime 为 0 后仍返回旧值')
   } finally { be.restore() }
 })
 
-await t('http.get：过期之后拿到的是新值', async () => {
+await t('staleTime 为 0：每次新读取都拿到服务端最新值（http.get）', async () => {
   freshContext()
   const be = stubBackend()
   try {
@@ -114,11 +114,11 @@ await t('http.get：过期之后拿到的是新值', async () => {
     clock += STALE_AFTER
     const after = await http.get('/books/11/vouchers')
     assert.notEqual(after.data.version, before.data.version,
-      '过期之后的一趟读还是旧值 —— 界面停在旧数据上，只能手动刷新')
+      'staleTime 为 0 后仍返回旧值')
   } finally { be.restore() }
 })
 
-await t('过期之后缓存里存的是新值（下一趟读不再回网络）', async () => {
+await t('自动重取完成后，下一趟读取会重新校验服务端', async () => {
   freshContext()
   const be = stubBackend()
   try {
@@ -128,51 +128,56 @@ await t('过期之后缓存里存的是新值（下一趟读不再回网络）',
     await getLatest('voucher/list', '/books/11/vouchers', { page: 1 })
     const gets = be.countGets('/books/11/vouchers')
     const again = await getLatest('voucher/list', '/books/11/vouchers', { page: 1 })
-    assert.equal(be.countGets('/books/11/vouchers'), gets,
-      '过期之后缓存里不是新值 —— 下一趟读拿到的还是旧数据')
-    assert.equal(again.version, be.version, '缓存里存的不是新值')
+    assert.equal(be.countGets('/books/11/vouchers'), gets + 1,
+      'staleTime 为 0 后没有重新校验服务端')
+    assert.equal(again.version, be.version, '重新校验没有拿到服务端新值')
   } finally { be.restore() }
 })
 
 console.log('')
 console.log('== 分档按「数据种类」，不按 URL 形状 ==')
 
-await t('凭证列表不在「元数据」档：20 秒后的一趟读会回网络', async () => {
+await t('凭证列表按 list 档不再保留旧的长窗口', async () => {
   freshContext()
   const be = stubBackend()
   try {
     await http.get('/books/11/vouchers')
-    clock += 20_000
     await http.get('/books/11/vouchers')
     assert.equal(be.countGets('/books/11/vouchers'), 2,
-      '凭证列表还落在「元数据」档（120 秒）—— 它的旧值能在页面上挂两分钟')
+      '已完成的凭证列表缓存仍然命中')
   } finally { be.restore() }
 })
 
 console.log('')
-console.log('== 没过期的时候仍然走缓存（不能把缓存整个关掉） ==')
+console.log('== 同时请求仍然去重，但已完成缓存不复用 ==')
 
-await t('没过期：同样的 GET 连着问两次，只发一趟网络请求', async () => {
+await t('同一批并发 GET 只发一趟网络请求', async () => {
+  freshContext()
+  const be = stubBackend()
+  try {
+    const [a, b] = await Promise.all([
+      http.get('/books/11/vouchers'),
+      http.get('/books/11/vouchers'),
+    ])
+    assert.equal(a.data.version, b.data.version)
+    assert.equal(be.countGets('/books/11/vouchers'), 1,
+      '同一批并发查询没有共享在途请求')
+  } finally { be.restore() }
+})
+
+await t('第二批 GET 不复用上一批已完成缓存', async () => {
   freshContext()
   const be = stubBackend()
   try {
     await http.get('/books/11/vouchers')
     await http.get('/books/11/vouchers')
-    assert.equal(be.countGets('/books/11/vouchers'), 1,
-      '业务端的缓存没了 —— 这个缓存本来是要省往返的')
+    assert.equal(be.countGets('/books/11/vouchers'), 2,
+      'staleTime 为 0 后仍复用已完成缓存')
   } finally { be.restore() }
 })
 
-await t('没过期：getLatest 同样只发一趟网络请求', async () => {
-  freshContext()
-  const be = stubBackend()
-  try {
-    await getLatest('voucher/list', '/books/11/vouchers', { page: 1 })
-    await getLatest('voucher/list', '/books/11/vouchers', { page: 1 })
-    assert.equal(be.countGets('/books/11/vouchers'), 1,
-      '业务端的缓存没了 —— 这个缓存本来是要省往返的')
-  } finally { be.restore() }
-})
+console.log('')
+console.log('== 提交成功后自动重取 ==')
 
 console.log('')
 console.log('== 顶栏那个「刷新当前页」必须真的刷新 ==')
@@ -190,8 +195,8 @@ await t('提交凭证后，已打开的凭证列表缓存会自动重取', async
     const after = await http.get('/books/11/vouchers')
     assert.equal(after.data.version, be.version,
       '提交凭证后缓存没有自动重取，凭证列表仍可能显示旧数据')
-    assert.equal(be.countGets('/books/11/vouchers'), gets,
-      '缓存已经自动重取，却又重复发起了一趟网络请求')
+    assert.equal(be.countGets('/books/11/vouchers'), gets + 1,
+      '第二次读取未重新校验服务端')
   } finally { be.restore() }
 })
 
@@ -208,8 +213,8 @@ await t('提交科目后，已打开的科目表缓存会自动重取', async ()
     const after = await http.get('/books/11/subjects')
     assert.equal(after.data.version, be.version,
       '提交科目后缓存没有自动重取，科目表仍可能显示旧数据')
-    assert.equal(be.countGets('/books/11/subjects'), gets,
-      '科目表缓存已经自动重取，却又重复发起了一趟网络请求')
+    assert.equal(be.countGets('/books/11/subjects'), gets + 1,
+      '第二次读取未重新校验服务端')
   } finally { be.restore() }
 })
 
@@ -227,7 +232,7 @@ await t('「刷新当前页」作废得到这一册的缓存（以前一条都�
   } finally { be.restore() }
 })
 
-await t('「刷新当前页」不碰别的账套', async () => {
+await t('刷新 11 号账后只重新验证 11 号缓存，12 号不受影响', async () => {
   freshContext()
   const be = stubBackend()
   try {
@@ -235,10 +240,22 @@ await t('「刷新当前页」不碰别的账套', async () => {
     localStorage.setItem('cwq_book', '12')
     await http.get('/books/12/vouchers')
     queryCache.invalidate({ scope: 'book', bookId: 11 })
-    const gets = be.countGets('/books/12/vouchers')
-    await http.get('/books/12/vouchers')
-    assert.equal(be.countGets('/books/12/vouchers'), gets,
-      '刷新 11 号账把 12 号账的缓存也作废了 —— 别的账白跑一趟网络')
+    assert.equal(queryCache.peek([
+      'v1', 'http-get', 'user:1', 12, null, '/books/12/vouchers', {},
+    ])?.invalidated, false, '刷新 11 号账错误地作废了 12 号缓存')
+  } finally { be.restore() }
+})
+
+await t('科目写入使期初余额缓存失效', async () => {
+  freshContext()
+  const be = stubBackend()
+  try {
+    await http.get('/books/11/openings', { params: { year: 2026 } })
+    await http.post('/books/11/subjects', { code: '1001', name: '测试科目' })
+    const opening = queryCache.peek([
+      'v1', 'http-get', 'user:1', 11, null, '/books/11/openings', { year: 2026 },
+    ])
+    assert.ok(opening?.invalidated, '科目写入没有失效期初余额缓存')
   } finally { be.restore() }
 })
 
