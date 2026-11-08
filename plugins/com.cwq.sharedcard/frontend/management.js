@@ -673,7 +673,7 @@ export default function createSharedCard(host) {
               // 所以一张没上传过对账单的卡也能走这条路导出。
               h('div', { class: 'sc-toolbar' }, [
                 h('span', { class: 'sc-muted' },
-                  '导出下面这些账套、这些科目的逐笔明细（凭证号 / 日期 / 摘要 / 借方 / 贷方）。'),
+                  '导出下面这些账套、这些科目的逐笔明细（按日期先后；凭证号 / 日期 / 摘要 / 借方 / 贷方 / 方向 / 余额，余额是整张卡的）。'),
                 h('span', { class: 'sc-spacer' }),
                 button(exportOpen.value ? '收起期间' : '导出账面明细账', toggleExport,
                   busy.value || !members.length, exportOpen.value ? 'link' : 'primary'),

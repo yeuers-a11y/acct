@@ -368,6 +368,9 @@ def test_插件不再声明凭证权限(shared, client, auth, db):
     # 两个下拉并排成一行（2026-11-01，按用户批注）。
     # 2.1.11：月份栏去掉那条横排的月份按钮条（14 个月挤一行，右边几个被
     # 容器截断），只留「跳转月份」下拉，笔数搬进选项文字。
+    # 2.7.0：**账面明细账导出按时间排、加方向与余额**（2026-11-08，用户提的）——
+    # 行按凭证日期排、同一天再按账套；H 列方向、I 列余额，余额是整张卡的
+    # 滚动余额（各成员账套登记科目合计），不是某一本账上科目的余额。
     # 2.6.0：**没有对账单的卡，MCP 也读得到账面明细账**（2026-11-08，用户提的）——
     # 「账面侧资金线」那条只读路由原来挂在工作台模型上，而工作台没有银行流水
     # 就整片算不出来 —— 于是 AI 那条路同样被挡在上传对账单之前。现在工作台
@@ -383,7 +386,7 @@ def test_插件不再声明凭证权限(shared, client, auth, db):
     # 权限（显示卡的主人），多了三条只读路由（银行资金线 / 账面资金线 / 候选
     # 匹配）供宿主的 MCP 工具调用。
     # 版本号跟着走，别让它停在老版本上假装还是老插件。
-    assert registry.version == "2.6.0", registry.version
+    assert registry.version == "2.7.0", registry.version
 
 
 def test_卡可以删(shared, client, auth, loaded, cash_subjects):
@@ -2006,8 +2009,8 @@ def test_余额核对按声明的月份取账上的发生额(shared, client, aut
 
 
 def test_导出账面明细账(shared, client, auth, db, admin_user, loaded, cash_subjects):
-    """导出**账上那一本**明细账，但**只导逐笔**、**只导那七列** ——
-    账套、期间、日期、凭证号、摘要、借方、贷方。
+    """导出**账上那一本**明细账，但**只导逐笔**、**只导这九列** ——
+    账套、期间、日期、凭证号、摘要、借方、贷方、方向、余额。
 
     期初、本月合计、累计那些**汇总行不导** —— 混在逐笔里，核账的人分不清
     哪一行是「真的一笔」，汇总行的借方加起来还会跟逐笔对不上。
@@ -2031,8 +2034,10 @@ def test_导出账面明细账(shared, client, auth, db, admin_user, loaded, cas
     workbook = openpyxl.load_workbook(io.BytesIO(base64.b64decode(export["content_base64"])))
     sheet = workbook.active
     titles = [cell.value for cell in sheet[1]]
-    # **就这七列**，一列不多一列不少。
-    assert titles == ["账套", "期间", "日期", "凭证号", "摘要", "借方", "贷方"], titles
+    # **就这九列**，一列不多一列不少；余额在 I 列。
+    assert titles == ["账套", "期间", "日期", "凭证号", "摘要", "借方", "贷方",
+                      "方向", "余额"], titles
+    assert titles.index("余额") + 1 == 9, titles
 
     book_col = titles.index("账套") + 1
     period_col = titles.index("期间") + 1
@@ -2061,6 +2066,119 @@ def test_导出账面明细账(shared, client, auth, db, admin_user, loaded, cas
     assert sheet.cell(row=2, column=credit_col).value in (None, 0)
 
 
+def test_导出账面明细账按时间排_余额是整张卡的(shared, client, auth, db, admin_user,
+                                              cash_subjects):
+    """**行按日期排、同一天再按账套；余额是整张卡的滚动余额**（2026-11-08 用户定口径）。
+
+    以前外层循环按账套，导出来一本账一段、日期跳着走；余额列要的是
+    「几本账合起来这张卡还剩多少」，不是某一本账上那个科目的余额 ——
+    所以同一天的下一本账接着上一本账滚，而不是各滚各的。
+    """
+    import io
+
+    import openpyxl
+
+    card_id = _card_with_members(shared, client, auth, cash_subjects)
+    first, second = cash_subjects[0], cash_subjects[1]
+    first_maker = build_voucher_factory(db, first["book"], admin_user)
+    second_maker = build_voucher_factory(db, second["book"], admin_user)
+    first_maker("2026-09-15", dr=[(first["cash"].code, Decimal("1000.00"), "第一本十五号")],
+                cr=[(first["counter"].code, Decimal("1000.00"), "第一本十五号")])
+    second_maker("2026-09-15", dr=[(second["cash"].code, Decimal("500.00"), "第二本十五号")],
+                 cr=[(second["counter"].code, Decimal("500.00"), "第二本十五号")])
+    first_maker("2026-09-20", dr=[(first["counter"].code, Decimal("200.00"), "第一本二十号")],
+                cr=[(first["cash"].code, Decimal("200.00"), "第一本二十号")])
+
+    # 同一天里哪本账在前，跟用户账套列表的次序一致 —— 不从测试里另猜一个次序。
+    catalog = _json(client.get(shared + "/catalog", headers=auth))
+    order = [book["id"] for book in catalog["books"]]
+    first_book, second_book = (first, second) if order.index(first["book"].id) < order.index(second["book"].id) \
+        else (second, first)
+    first_amount = 1000.0 if first_book is first else 500.0
+
+    export = _json(client.get(shared + f"/cards/{card_id}/ledger-export",
+                              headers=auth, params={"months": "2026-09"}))
+    workbook = openpyxl.load_workbook(io.BytesIO(base64.b64decode(export["content_base64"])))
+    sheet = workbook.active
+    columns = {cell.value: index + 1 for index, cell in enumerate(sheet[1])}
+    rows = [{title: sheet.cell(row=row, column=column).value for title, column in columns.items()}
+            for row in range(2, sheet.max_row + 1)]
+
+    # **时间优先**：十五号两笔在前，二十号那笔在后。
+    assert [row["日期"] for row in rows] == ["2026-09-15", "2026-09-15", "2026-09-20"], rows
+    # **同一天再按账套**（用户账套列表的次序）。
+    assert [row["账套"] for row in rows[:2]] == [first_book["book"].name,
+                                                 second_book["book"].name], rows
+    # **余额是整张卡的**：第二笔接着第一笔滚（500 那一笔的余额是 1500，
+    # 不是它自己那本账的 500），二十号的支出再减 200。
+    assert [row["余额"] for row in rows] == [first_amount, 1500.0, 1300.0], rows
+    assert [row["方向"] for row in rows] == ["借", "借", "借"], rows
+
+
+def test_导出账面明细账_后启用的账套期初不提前算(shared, client, auth, db, admin_user,
+                                                cash_subjects):
+    """九月才启用的账套，它的期初**不能算进八月那几行**的卡级余额。
+
+    共享卡横跨的几本账可以先后启用：先启用那本八月的余额里没有后来者的
+    期初 —— 账套期初是**范围接入**，不是收入（与工作台 ``BOOK_OPENING``
+    桥同一个口径）。
+    """
+    import io
+
+    import openpyxl
+
+    from app.accounting.periods import create_periods
+    from app.accounting.years import ensure_book_year
+    from app.models.book import Period, PeriodOpening
+    from app.seed.chart_of_accounts import install_chart
+
+    # 九月才启用的账：期初 200，九月再记一笔 300。
+    book = Book(company_name="共享卡公司后启用", name="九月启用账套",
+                start_year=2026, start_month=9)
+    db.add(book)
+    db.flush()
+    create_periods(db, book)
+    install_chart(db, book.id)
+    by = ensure_book_year(db, book, 2026)
+    by.init_subjects_at = datetime.now(timezone.utc)
+    by.init_subjects_source = "CHART"
+    db.add(UserBook(user_id=admin_user.id, book_id=book.id, role="OWNER"))
+    cash = _leaf(db, book, "1002", "100203", "银行存款-基本户")
+    counter = _leaf(db, book, "2202", "224101", "其他应付款-往来款")
+    september = db.scalar(select(Period).where(
+        Period.book_id == book.id, Period.year == 2026, Period.month == 9))
+    db.add(PeriodOpening(book_id=book.id, period_id=september.id,
+                         subject_id=cash.id, amount=Decimal("200.00")))
+    db.commit()
+
+    first = cash_subjects[0]
+    card_id = _json(client.post(shared + "/cards", headers=auth,
+                                json={"name": "后启用卡"}))["card"]["id"]
+    for book_id, code in ((first["book"].id, first["cash"].code), (book.id, cash.code)):
+        _json(client.post(shared + f"/cards/{card_id}/members", headers=auth,
+                          json={"book_id": book_id, "subject_code": code}))
+    maker = build_voucher_factory(db, first["book"], admin_user)
+    maker("2026-08-15", dr=[(first["cash"].code, Decimal("1000.00"), "八月收款")],
+          cr=[(first["counter"].code, Decimal("1000.00"), "八月收款")])
+    maker("2026-09-15", dr=[(first["cash"].code, Decimal("500.00"), "九月收款")],
+          cr=[(first["counter"].code, Decimal("500.00"), "九月收款")])
+    late_maker = build_voucher_factory(db, book, admin_user)
+    late_maker("2026-09-16", dr=[(cash.code, Decimal("300.00"), "九月十六")],
+               cr=[(counter.code, Decimal("300.00"), "九月十六")])
+
+    export = _json(client.get(shared + f"/cards/{card_id}/ledger-export",
+                              headers=auth, params={"months": "2026-08,2026-09"}))
+    workbook = openpyxl.load_workbook(io.BytesIO(base64.b64decode(export["content_base64"])))
+    sheet = workbook.active
+    columns = {cell.value: index + 1 for index, cell in enumerate(sheet[1])}
+    rows = [{title: sheet.cell(row=row, column=column).value for title, column in columns.items()}
+            for row in range(2, sheet.max_row + 1)]
+    assert [row["日期"] for row in rows] == ["2026-08-15", "2026-09-15", "2026-09-16"], rows
+    # 八月：只有先启用那本的 1000（后启用账套的 200 期初还没到）。
+    # 九月：1000 + 500 + 200 期初接入 = 1700；九月十六那笔再 +300。
+    assert [row["余额"] for row in rows] == [1000.0, 1700.0, 2000.0], rows
+
+
 def test_导出账面明细账按声明的月份(shared, client, auth, db, admin_user,
                                      loaded, cash_subjects):
     """导出的月份跟着**声明的匹配月份范围**走 —— 9 月的对账单去对 8 月的账，
@@ -2082,7 +2200,8 @@ def test_导出账面明细账按声明的月份(shared, client, auth, db, admin
     workbook = openpyxl.load_workbook(io.BytesIO(base64.b64decode(export["content_base64"])))
     sheet = workbook.active
     titles = [cell.value for cell in sheet[1]]
-    assert titles == ["账套", "期间", "日期", "凭证号", "摘要", "借方", "贷方"], titles
+    assert titles == ["账套", "期间", "日期", "凭证号", "摘要", "借方", "贷方",
+                      "方向", "余额"], titles
     period_col = titles.index("期间") + 1
     debit_col = titles.index("借方") + 1
     periods = {sheet.cell(row=r, column=period_col).value
@@ -2156,7 +2275,8 @@ def test_没有对账单的卡也能导出账面明细账(shared, client, auth, 
     workbook = openpyxl.load_workbook(io.BytesIO(base64.b64decode(export["content_base64"])))
     sheet = workbook.active
     titles = [cell.value for cell in sheet[1]]
-    assert titles == ["账套", "期间", "日期", "凭证号", "摘要", "借方", "贷方"], titles
+    assert titles == ["账套", "期间", "日期", "凭证号", "摘要", "借方", "贷方",
+                      "方向", "余额"], titles
     columns = {title: index + 1 for index, title in enumerate(titles)}
     # 只有那一笔逐笔：另外两本账这段时间没有分录。
     assert sheet.max_row == 2, sheet.max_row

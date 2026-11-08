@@ -2290,12 +2290,24 @@ def register(registrar, ctx):
         """导出**共享卡在账面上的明细账**（Excel）。
 
         **导的是账上那一本**：各成员账套那张现金科目的明细账 —— 但**只导逐笔**
-        （凭证号 / 日期 / 摘要 / 借方 / 贷方），期初、本月合计、累计那些
+        （凭证号 / 日期 / 摘要 / 借方 / 贷方 / 余额），期初、本月合计、累计那些
         **汇总行不导**。
 
-        **列就这七列**：账套、期间、日期、凭证号、摘要、借方、贷方。导出件是给
-        人**拿着对账单一行一行核**用的 —— 列一多，核的人要先在十几列里
-        找「哪几列是要的」，反而更容易看漏。
+        **列就这九列**：账套、期间、日期、凭证号、摘要、借方、贷方、方向、余额。
+        导出件是给**人拿着对账单一行一行核**用的 —— 列一多，核的人要先在
+        十几列里找「哪几列是要的」，反而更容易看漏；余额是按用户 2026-11-08
+        的要求补的（**这张卡**的余额，不是某一本账上科目的余额）。方向是
+        明细账的通用读法（借 / 贷 / 平），放在余额前一列 —— 余额正好落在
+        I 列。
+
+        **行序按时间，同一天再按账套**（用户 2026-11-08 定口径）：以前外层
+        循环是账套，导出来一本账一段，日期是跳的。现在按凭证日期排，同一天
+        再按用户账套列表的次序 —— 拿着对账单逐行核，日期是一路向前的。
+
+        **余额是整张卡的滚动余额**：各成员账套登记科目的期初合计，加上此前
+        每一笔的借贷发生额（按上面的行序滚）。它**不是**某一本账上那个科目
+        的余额。任何一本账的明细账取不全，余额就不成立 —— 这时余额列留空并
+        在说明里讲清楚，不拿缺一本账的数充数。
 
         **借贷两列都要**：卡片收进来的钱记借方、付出去的记贷方 —— 只留一列，
         支出那一侧就只剩一句摘要、**金额没了**，核账时看不出差多少。
@@ -2351,8 +2363,14 @@ def register(registrar, ctx):
         months_effective = selected
 
         out_rows = []
+        entries = []
+        running = {}
+        started = {}
+        balance_known = True
+        rank = _book_rank(books)
         notes = []
-        for member in members:
+        last_selected = max(y * 12 + m for (y, m) in months_effective)
+        for member_index, member in enumerate(members):
             book_id = int(member.get("book_id") or 0)
             code = _text(member.get("subject_code"))
             book = next((item for item in books if item["id"] == book_id), None)
@@ -2372,17 +2390,34 @@ def register(registrar, ctx):
                 notes.append("账套「%s」没有 %s 这几个会计期间（已跳过）"
                              % (book_name, "、".join(missing)))
             if not picked:
+                # 账套在本次区间**之后**才启用：这一段里它还没有余额，算 0；
+                # 其它「缺期」都可能藏着一笔余额 —— 余额列不填，别猜。
+                first_period = min(periods, key=lambda item: int(item.get("ord") or 0)) \
+                    if periods else None
+                if (first_period is None
+                        or int(first_period.get("year") or 0) * 12
+                        + int(first_period.get("month") or 0) <= last_selected):
+                    balance_known = False
                 continue
             first = min(picked, key=lambda item: int(item.get("ord") or 0))
             last = max(picked, key=lambda item: int(item.get("ord") or 0))
             ledger = ctx.detail_ledger_read(book_id, [code], int(first["id"]),
                                             int(last["id"]), include_unposted=True)
+            opening = None
             for item in (ledger or {}).get("subjects") or []:
                 if not item.get("ok"):
                     notes.append("账套「%s」的科目 %s：%s"
                                  % (book_name, code, _text(item.get("error"))))
+                    balance_known = False
                     continue
-                for line in item.get("rows") or []:
+                rows = item.get("rows") or []
+                # 第一行是**这个登记科目（连下级）的期初** —— 卡级余额从这里起滚。
+                if opening is None:
+                    opening_row = next((row for row in rows
+                                        if _text(row.get("kind")) == "OPENING"), None)
+                    if opening_row is not None:
+                        opening = _signed_balance(opening_row)
+                for line in rows:
                     kind = _text(line.get("kind"))
                     # **只导逐笔**：期初、本月合计、累计都是**汇总行** ——
                     # 混在逐笔里，核账的人分不清哪一行是「真的一笔」，
@@ -2391,18 +2426,67 @@ def register(registrar, ctx):
                         continue
                     debit = _decimal(line.get("debit"))
                     credit = _decimal(line.get("credit"))
-                    out_rows.append({
+                    entries.append({
+                        "book_id": book_id,
                         "book_name": book_name,
                         "period": _text(line.get("period")),
                         "voucher_date": _text(line.get("voucher_date")),
                         "voucher_no": _text(line.get("voucher_no")),
                         "summary": _text(line.get("summary")),
-                        "debit": float(debit) if debit is not None else "",
-                        "credit": float(credit) if credit is not None else "",
+                        "debit": debit,
+                        "credit": credit,
+                        "movement": (debit or Decimal("0")) - (credit or Decimal("0")),
                     })
+            if opening is None:
+                balance_known = False
+            else:
+                running[member_index] = opening
+                # 这本账从**哪一期**起有余额：它在这之前还没启用，卡级余额
+                # 不能把它的期初算进更早的那些行（2.5.0 的「账套期初接入」）。
+                started[member_index] = (int(first.get("year") or 0) * 12
+                                         + int(first.get("month") or 0))
 
-        if not out_rows:
+        if not entries:
             _fail("这几本账上取不到逐笔明细 —— 也许这几个月的现金科目上一笔都没有。")
+
+        # **时间优先，同一天再按账套**；同一账套同一天内保持明细账自己的
+        # 逐笔顺序（列表排序是稳定的）。
+        entries.sort(key=lambda item: (item["voucher_date"],
+                                       rank.get(int(item["book_id"]), len(rank))))
+        movements = Decimal("0")
+        for entry in entries:
+            if balance_known:
+                movements += entry["movement"]
+                entry_month = (int(entry["period"][:4]) * 12 + int(entry["period"][5:])
+                               if len(entry["period"]) >= 7 else last_selected + 1)
+                opening_total = sum((opening for index, opening in running.items()
+                                     if started[index] <= entry_month), Decimal("0"))
+                total = opening_total + movements
+                if total > 0:
+                    side, amount = "借", total
+                elif total < 0:
+                    side, amount = "贷", -total
+                else:
+                    side, amount = "平", Decimal("0")
+                entry["direction"] = side
+                entry["balance"] = float(amount)
+            else:
+                entry["direction"] = ""
+                entry["balance"] = ""
+            out_rows.append({
+                "book_name": entry["book_name"],
+                "period": entry["period"],
+                "voucher_date": entry["voucher_date"],
+                "voucher_no": entry["voucher_no"],
+                "summary": entry["summary"],
+                "debit": float(entry["debit"]) if entry["debit"] is not None else "",
+                "credit": float(entry["credit"]) if entry["credit"] is not None else "",
+                "direction": entry["direction"],
+                "balance": entry["balance"],
+            })
+        if not balance_known:
+            notes.append("余额列留空：这张卡的余额要把每本账的明细账合起来算，"
+                         "有一本取不全就不成立 —— 不拿缺一本账的数充数。")
 
         columns = [
             {"key": "book_name", "title": "账套", "width": 24},
@@ -2412,6 +2496,8 @@ def register(registrar, ctx):
             {"key": "summary", "title": "摘要", "width": 26},
             {"key": "debit", "title": "借方", "width": 14},
             {"key": "credit", "title": "贷方", "width": 14},
+            {"key": "direction", "title": "方向", "width": 8},
+            {"key": "balance", "title": "余额", "width": 14},
         ]
         card_name = _text((card or {}).get("name")) or "共享卡"
         label = "、".join(_month_label(y, m) for (y, m) in months_effective)

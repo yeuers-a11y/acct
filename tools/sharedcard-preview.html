@@ -454,7 +454,7 @@ const picked=pickedBank();return `${scopeBar()}${dualSummary()}${picked.length?`
     // 没有可导的月份时，两个下拉会是空的 —— 得说清为什么，别让人对着空框猜。
     const note=choices.length?(kind==='flow'
       ?`导出 ${state.exportFrom||'—'} 至 ${state.exportTo||'—'} 的整卡银行流水（按银行时间排列，重叠来源已合并）。`
-      :`导出 ${state.exportFrom||'—'} 至 ${state.exportTo||'—'} 各成员账套现金科目的逐笔明细（凭证号 / 日期 / 摘要 / 借方 / 贷方）。`)
+      :`导出 ${state.exportFrom||'—'} 至 ${state.exportTo||'—'} 各成员账套现金科目的逐笔明细（按日期先后；凭证号 / 日期 / 摘要 / 借方 / 贷方 / 方向 / 余额，余额是整张卡的）。`)
       :(kind==='flow'?'还没有银行流水可导出。':'还没有账面期间可导出 —— 成员账套的现金科目上一笔分录都没有。');
     return `<div class="scv-modal-backdrop"><div class="scv-modal-panel" role="dialog" aria-modal="true" aria-label="${title}" tabindex="-1"><div class="scv-modal-head"><h2>${title}</h2></div><div class="scv-modal-body"><label class="scv-modal-field">起始期间 <select class="scv-select" aria-label="导出起始期间" data-field="exportFrom">${options('exportFrom')}</select></label><label class="scv-modal-field">截止期间 <select class="scv-select" aria-label="导出截止期间" data-field="exportTo">${options('exportTo')}</select></label><p class="scv-subline">${note}</p></div><div class="scv-modal-foot">${button('取消','export-cancel')}${button('导出','export-confirm','',false,true)}</div></div></div>`;
   }
