@@ -12,6 +12,53 @@
 
 ---
 
+## 2026-11-08 · `5f23607c6b97` → 生产机 43.138.178.174（共享卡复核修复 + 插件 2.6.0 上线）
+
+**版本**：`5f23607c6b97b9c4e178bb42ec22161a436278bf`（分支 `master`）
+**组成**：共享卡复核修复 `5f23607`；同批上线插件 `com.cwq.sharedcard` **2.6.0**（含 2.5.0 的账面明细账导出与 2.6.0 的 MCP 账面侧）
+**产物**：本地构建，`dist-artifacts/release-5f23607c6b97/`；三个归档本地与生产机 SHA256 均通过，manifest 对应上述完整提交
+**发布结果**：成功，退出码 0；日志 `/root/deploy-5f23607c6b97.log`
+**回退材料**：`/www/wwwroot/acct.xins.live/.releases/20261108-170131`（旧后端/前端、迁移前数据库备份）；插件旧包 `/tmp/com.cwq.sharedcard-2.3.2.cwp` 保留
+**schema**：`0050_book_archive (head)`，本次无新增迁移；插件迁移 head `0004_owner`
+
+### 改了什么
+
+- **共享卡没有对账单也能读账面明细账**（插件 2.6.0）：MCP 的 `get_shared_card_ledger_line` 走「只读账面侧」，期间改由各成员账套自己的会计期间决定；返回体带 `bank_available`，宿主把它透进结构化出参。
+- **复核修复 15 条**（`5f23607`）：非成员账套与期间读失败的报错指对方向、`bank_available` 进 `SharedCardLedgerLineResult`、话术与工具描述同步、测试补强（角分金额、滚余额、期间来源断言、旧插件缺键回归）。
+- 前端与后端其余代码与 `3f24016404d0` 相同（本次无业务逻辑变更）。
+
+### 闸门
+
+| 闸门 | 结果 |
+| --- | --- |
+| 后端全量 `pytest`（`PLUGIN_ENABLED=false`） | ✅ 退出码 0，进度到 100%，无 FAILED / ERROR（本机 pytest 仍不打印收尾计数行） |
+| 前端 `node --test` / `npm run check` / `pnpm run build` | ✅ 329 passed / 0 failed；语法自检 241 个文件；生产构建通过（dist 3.7 MB） |
+| 文档重建 / toc / refs / 反向测试 | ✅ 重建后逐字未变；目录全部命中；段号契约成立；反向测试 7 / 7 |
+| 部署沙箱 | ✅ 242 passed / 0 failed |
+| 产物洁净性 / SHA256 | ✅ 后端 401 / 前端 329 / 部署 34 个成员；本地与生产机校验通过 |
+| 生产预检 `--check-only` | ✅ 目标机授权标记、依赖就绪、磁盘 42G |
+| 插件包验签 | ✅ `plugin_package.py verify` 通过（key_id `acct-prod-2026`，digest `ca144aef254ce61227a4efbcaa426891d66873277fd7dae12d0652948d62117a`） |
+| 云端 CI | 未等待终态；按本地门禁发布 |
+| Docker / plugin-browser | 本轮未运行；插件安装按既定「停用 → 重启 → 升级 → 启用 → 重启」流程执行 |
+
+### 生产验证
+
+- 服务 active；`/api/health`、`/api/ready` 均 ok；公网 `runtime-config.js` 的 `version=5f23607c6b97`，与产物一致；首页 200。
+- 插件 `com.cwq.sharedcard`：**2.6.0 / READY**；两个 worker（`7c064d90…`、`617ffdac…`）均 `LOADED`，digest 均为 `ca144aef…`，`desired_revision` 与注册表一致；升级窗口留下的旧代 `LOADING` 行是过期租约，不影响判定。
+- 发布动作只做停用 / 升级 / 启用 / 重启，**没有写业务数据**；插件迁移 head 仍是 `0004_owner`。
+- 数据库：迁移前备份 `.releases/20261108-170131/database-before-migration.sql`（200,840 行）；定时备份已启用，最近 `db-2026-11-08.sql` 52,151,976 字节。
+
+### 验收边界
+
+- 未做登录态浏览器点击验收（新前端需用户刷新一次页面）；本机保存的管理员令牌已过期（401），未在生产做带令牌的 MCP / 插件路由调用。
+- 生产上目前没有「无对账单」的共享卡可做真实数据验证；2.6.0 的账面明细账路径以本机插件与 MCP 集成用例为准。
+
+### 已知问题 / 限制
+
+- 复核中有 3 条判定不改：带 `month` 的调用仍按全史读取（改口径不是小改）；`book_only` 下 month_gate 的 `previous_month` 是死代码（无输出差异）；多账套期间不一致时标「缺锚点」是保守诚实（那几个月合计确实不可知）。
+
+---
+
 ## 2026-11-08 · `3f24016404d0` → 生产机 43.138.178.174（前端缓存收紧：不做旧值命中 + 切回前台重取）
 
 **版本**：`3f24016404d0a5aa20d90aa55ca7dd62a99b4a8a`（推送至 `master`）
