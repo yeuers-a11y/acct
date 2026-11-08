@@ -36,7 +36,7 @@ def token(client, auth, admin_user) -> str:
     return issue(client, auth, admin_user.id)
 
 
-def _run_client(url: str, token: str, tool_args: dict):
+def _run_client(url: str, token: str, tool_args: dict, tool_name: str = "list_periods"):
     """用 SDK 客户端连一次端点，跑完 initialize → tools/list → tools/call。"""
     import anyio
     import httpx2
@@ -57,7 +57,7 @@ def _run_client(url: str, token: str, tool_args: dict):
                 async with ClientSession(read_stream, write_stream) as session:
                     init = await session.initialize()
                     tools = await session.list_tools()
-                    call = await session.call_tool("list_periods", tool_args)
+                    call = await session.call_tool(tool_name, tool_args)
                     return init, tools, call
 
     return anyio.run(_main)

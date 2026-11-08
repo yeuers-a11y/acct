@@ -923,8 +923,21 @@ def test_报表_模板引用了不存在的科目时给出提示(db, book, admin
     db.commit()
 
     try:
+        # **质量闸**（2026-11-08 评估 P0-1）：模板引用了本科目表里没有的科目 ⇒
+        # 引用它的公式按 0 计算 ⇒ 依赖它的合计可能不对 ⇒ 默认**不返回这张表**。
+        failure = call_tool_expect_error("render_report", principal,
+                                         book_id=book.id,
+                                         template_code="INCOME_SHEET",
+                                         period_code="2026-01")
+        assert failure.code == "constraint_violation", failure.code
+        assert "9999" in failure.message, failure.message
+
+        # 显式允许降级时，那条「缺哪些编码」的提示仍然给 —— 诊断不能丢。
         out = call_tool("render_report", principal, book_id=book.id,
-                        template_code="INCOME_SHEET", period_code="2026-01")
+                        template_code="INCOME_SHEET", period_code="2026-01",
+                        allow_degraded=True)
+        assert out["quality"] == "DEGRADED", out["quality"]
+        assert "9999" in out["checks"]["missing_subject_codes"]
         codes = [n["code"] for n in out["notices"]]
         assert "TEMPLATE_SUBJECTS_MISSING" in codes, out["notices"]
         notice = next(n for n in out["notices"]

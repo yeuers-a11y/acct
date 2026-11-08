@@ -35,18 +35,19 @@ from typing import Annotated, Any, Optional
 
 from mcp.server.mcpserver import Context
 from pydantic import Field
-from sqlalchemy import or_, select
+from sqlalchemy import func, or_, select
 
 from app.accounting.years import subjects_of
 from app.core.money import money_str_or_text
 from app.ledger.engine import LedgerEngine
-from app.models import Period, ReportTemplate, Subject
+from app.models import Period, ReportTemplate, Subject, Voucher
 from app.mcp.caliber import (
     CATEGORY_CN,
     all_periods,
     current_period,
     find_period_by_code,
     money_str,
+    money_value,
     orient,
     resolve_year,
 )
@@ -68,6 +69,7 @@ from app.mcp.tools.base import (
     require_book,
 )
 from app.reports.evaluate import evaluate
+from app.reports.formula import subject_calls
 
 log = logging.getLogger("cwq")
 
@@ -99,14 +101,24 @@ TREND_DESCRIPTION = (
     "（损益口径，已排除结转凭证）。"
     "金额单位为元、两位小数，以字符串承载。"
     "默认只统计已记账凭证；include_unposted=true 才把未记账的也算进来。"
+    "同比只比**同月区间**（本年有数的那几个月 vs 上一年同样的那几个月），"
+    "比较的两段区间写在 yoy_basis 里；比不了就不给数字。"
 )
 
 REPORT_DESCRIPTION = (
     "渲染某个账套的报表：内置基线（资产负债表 BALANCE_SHEET / 利润表 INCOME_SHEET）"
-    "或该账套自己的模板副本。返回行与单元格、单元格级公式报错，以及口径标注。"
+    "或该账套自己的模板副本。返回列定义（顶层 columns[]）、行与单元格、"
+    "单元格级公式报错，以及口径标注。"
     "默认只统计已记账凭证；include_unposted=true 才把未记账的也算进来。"
     "如果 accounting_context.templates 里有 builtin=false 的用户模板，优先传它的 "
-    "template_id；不要继续使用同名的内置模板。默认不返回公式和样式。"
+    "template_id；不要继续使用同名的内置模板。"
+    "默认紧凑返回：只给有值的单元格，列信息在 columns[] 里声明一次，不给隐藏行；"
+    "include_empty=true 给全部单元格，include_hidden=true 给隐藏行，"
+    "include_formula=true 给公式。"
+    "**质量校验**：模板引用了本科目表里没有的科目、资产负债表不平、"
+    "利润表净利润与同口径收支趋势对不上，这三种情况都会直接报错、"
+    "不返回可能错误的数字；确认要拿降级结果（quality=DEGRADED）再传 "
+    "allow_degraded=true。"
 )
 
 #: 趋势工具支持的粒度。
@@ -217,6 +229,28 @@ def _change_pct(current: Decimal, base: Decimal) -> Optional[str]:
         return None
     value = ((current - base) / base * Decimal(100)).quantize(Decimal("0.01"))
     return f"{value:f}"
+
+
+def _last_data_month(db, book_id: int, year: int,
+                     include_unposted: bool) -> Optional[int]:
+    """这个年度**有数到哪个月**（月份号 1~12）；一年一张凭证都没有时是 None。
+
+    **为什么同比要它。** 本年只有 1~9 月有数、上一年 12 个月都有数时，拿整年
+    比整年是「9 个月比 12 个月」—— 得到的百分比看着精确，比的却不是同一件事
+    （评估报告 P1-5）。所以同比只比**同月区间**。
+
+    **口径跟着取数口径走**：默认只数**已记账**凭证（未记账的那几个月不算
+    「有数」，它们在这个口径下贡献的也是 0）。
+    """
+    stmt = (
+        select(func.max(Period.month))
+        .join(Voucher, Voucher.period_id == Period.id)
+        .where(Voucher.book_id == book_id, Period.year == year)
+    )
+    if not include_unposted:
+        stmt = stmt.where(Voucher.status == "POSTED")
+    month = db.scalar(stmt)
+    return int(month) if month is not None else None
 
 
 # --------------------------------------------------------------------- 工具 8
@@ -335,8 +369,6 @@ def income_expense_trend(
                f"不是「算错了」。")
 
     series: list[dict[str, Any]] = []
-    annual_income = ZERO
-    annual_expense = ZERO
 
     # **报表口径**：排除结转凭证。与 ``for_ledger`` 的差额恰是结转凭证金额。
     # 引擎是只读的（实例内记忆化），本模块一次调用只建一个。
@@ -344,10 +376,9 @@ def income_expense_trend(
     ids = [s.id for s in subjects]
 
     if ids:
-        # 年度合计：区间逐期累加。先算它 —— 它覆盖的区间最大，
-        # 引擎的聚合缓存命中它之后，各桶的那几次调用就不用再发 SQL 了。
-        annual_moves = eng.range_movements(ids, periods[0].ord, periods[-1].ord)
-        annual_income, annual_expense, _, _ = _split_totals(subjects, annual_moves)
+        # 先把整年的发生额算出来 —— 它覆盖的区间最大，引擎的聚合缓存命中它
+        # 之后，各桶的那几次调用就不用再发 SQL 了。
+        eng.range_movements(ids, periods[0].ord, periods[-1].ord)
 
     for label, bucket in _buckets(periods, gran):
         # 没有可汇总的科目时也要把这一段列出来（全 0）——
@@ -363,32 +394,56 @@ def income_expense_trend(
             "expense_by_category": {k: money_str(v) for k, v in expense_cat.items()},
         })
 
-    # 同比：与**上一年同期**比。上一年用**它自己那一年的科目表** ——
+    # 同比：与**上一年同月区间**比。上一年用**它自己那一年的科目表** ——
     # 科目 id 跨年不通用，拿本年的 id 去查上年的分录只会静默返回 0。
+    #
+    # **为什么只比同月区间**（评估报告 P1-5）：本年只有 1~9 月有数、上一年
+    # 12 个月都有数时，拿整年比整年是「9 个月比 12 个月」—— 得到的
+    # 「同比 -58.61%」会被直接写进汇报，而它比的不是同一件事。所以同比比的是
+    # **本年有数的那几个月 vs 上一年同样的那几个月**；上一年缺月份时，
+    # 只比两年都有的月份（宁可少比，也不要拿不等长的两段凑一个百分比）。
     yoy: Optional[dict[str, Any]] = None
+    yoy_basis: Optional[str] = None
     prev_year = year - 1
     prev_periods = [p for p in all_periods(tc.db, book_id) if p.year == prev_year]
     prev_subjects = _pl_subjects(tc.db, book_id, prev_year, categories)
+    last_month = _last_data_month(tc.db, book_id, year, include_unposted)
+    cur_months = {p.month for p in periods
+                  if last_month is None or p.month <= last_month}
+    common = sorted(cur_months & {p.month for p in prev_periods})
     if not prev_periods or not prev_subjects:
         notes.append(f"上一年（{prev_year}）在本账套没有会计期间或没有科目表，无法计算同比。")
+    elif not common:
+        notes.append(
+            f"上一年（{prev_year}）与本年（{year}）没有共同的会计月份，"
+            "无法按同月区间比较，同比不给数字。")
     else:
+        cur_window = [p for p in periods if p.month in common]
+        prev_window = [p for p in prev_periods if p.month in common]
+        yoy_basis = (f"{cur_window[0].code}~{cur_window[-1].code} vs "
+                     f"{prev_window[0].code}~{prev_window[-1].code}")
         prev_ids = [s.id for s in prev_subjects]
         prev_moves = eng.range_movements(
-            prev_ids, prev_periods[0].ord, prev_periods[-1].ord)
+            prev_ids, prev_window[0].ord, prev_window[-1].ord)
         prev_income, prev_expense, _, _ = _split_totals(prev_subjects, prev_moves)
+        # 本年**同一区间**的数：窗口外的月份不参与比较。
+        cur_ids = [s.id for s in subjects]
+        cur_moves = eng.range_movements(
+            cur_ids, cur_window[0].ord, cur_window[-1].ord)
+        cur_income, cur_expense, _, _ = _split_totals(subjects, cur_moves)
         if prev_income == 0 and prev_expense == 0:
             notes.append(f"上一年（{prev_year}）没有损益发生额，无法计算同比。")
         else:
             excluded = coverage["excluded_unposted_vouchers"]
             suppressed = []
-            income_pct = _change_pct(annual_income, prev_income)
-            expense_pct = _change_pct(annual_expense, prev_expense)
+            income_pct = _change_pct(cur_income, prev_income)
+            expense_pct = _change_pct(cur_expense, prev_expense)
             # 同比按侧保护：收入或费用任一侧为 0 且还有未记账凭证被排除时，
             # 这一侧的 -100% 是记账状态造成的假象；另一侧仍可正常给同比。
-            if excluded and annual_income == 0:
+            if excluded and cur_income == 0:
                 income_pct = None
                 suppressed.append("收入")
-            if excluded and annual_expense == 0:
+            if excluded and cur_expense == 0:
                 expense_pct = None
                 suppressed.append("费用")
             if suppressed:
@@ -405,17 +460,294 @@ def income_expense_trend(
                 notes.append(f"上一年（{prev_year}）收入为 0，无法计算收入同比。")
             if expense_pct is None and "费用" not in suppressed:
                 notes.append(f"上一年（{prev_year}）费用为 0，无法计算费用同比。")
+    if yoy_basis:
+        notes.append(
+            f"同比只比**同月区间**：{yoy_basis} —— 不是拿有数的这几个月去比"
+            "上一年整整一年。")
 
     tc.count(len(series))
-    return envelope(IncomeExpenseTrendResult, 
+    return envelope(IncomeExpenseTrendResult,
         caliber=TREND_CALIBER,
         notes=notes,
         year=year,
         series=series,
         yoy=yoy,
+        yoy_basis=yoy_basis,
         carry_forward_excluded=True,
         coverage=coverage,
     )
+
+
+# --------------------------------------------------------------------- 报表质量
+#
+# **为什么报表要有一道质量闸。**
+# 报表最大的风险不是报错，是**算出一张看起来完全正常、结论却是错的表**：
+#
+# * 模板引用的科目在这本账里不存在 —— 引用它们的公式按 0 计算，合计照样算得出来；
+# * 资产总计与负债和所有者权益总计对不上 —— 差几千万，返回体仍是一张格式完整的表；
+# * 利润表净利润与同口径的收支趋势对不上 —— 两个工具给出两个净利润。
+#
+# 这三件事以前只以一条 warning 混在 ``notices[]`` 里，``errors`` 是空的 ——
+# 不看 notices 的人会把错数当结论用（评估报告 P0-1）。
+#
+# **所以：校验不过就不给数字。** 默认直接报错（fail closed），调用方显式传
+# ``allow_degraded=true`` 才拿得到降级结果（带 ``quality=DEGRADED`` 标记）。
+
+#: 质量判定：全部校验通过。
+QUALITY_OK = "OK"
+
+#: 质量判定：有校验没过，**数字可能不完整或不对**。
+QUALITY_DEGRADED = "DEGRADED"
+
+#: 列口径 → 该列引用的科目**应当**是什么类别。
+#:
+#: **这是报表自己的业务语义，不是猜出来的映射**：损益列（本期金额/本年累计）
+#: 里的科目只能是损益类；余额列（期末/年初）里的科目只能是资产/负债/权益类。
+#: 科目表里同一个编码却是别的类别 ⇒ 模板在这本账上取到的是**另一个科目的数**
+#: （「同码不同义」），而且**不报错**。
+_COLUMN_CATEGORIES = {
+    "PERIOD_AMOUNT": frozenset({"PROFIT"}),
+    "YTD_AMOUNT": frozenset({"PROFIT"}),
+    "BALANCE_CLOSING": frozenset({"ASSET", "LIABILITY", "EQUITY"}),
+    "BALANCE_OPENING": frozenset({"ASSET", "LIABILITY", "EQUITY"}),
+}
+
+#: 双栏表（资产负债表）左栏只放资产类。
+_LEFT_CATEGORIES = frozenset({"ASSET"})
+
+#: 右栏（负债和所有者权益侧）只放负债类与权益类。
+_RIGHT_CATEGORIES = frozenset({"LIABILITY", "EQUITY"})
+
+
+def _column_sides(cols: list[dict]) -> dict[int, str]:
+    """列号 → 侧别（LEFT 资产侧 / RIGHT 负债和所有者权益侧）。
+
+    双栏表按 **STATIC 列**切成两半：第一个 STATIC 列起是左栏，第二个 STATIC
+    列起是右栏。只有一张 STATIC 列的表（利润表）没有侧别，返回空字典。
+
+    **为什么要有侧别。** 资产负债表的第 3 列与第 7 列**都叫「期末余额」**，
+    光看列名分不出哪个是资产、哪个是负债。侧别 + 行的 ``right_label``
+    合起来，agent 才知道右边那个数是什么。
+    """
+    starts = [i for i, c in enumerate(cols) if (c.get("kind") or "") == "STATIC"]
+    if len(starts) < 2:
+        return {}
+    bounds = starts + [len(cols)]
+    out: dict[int, str] = {}
+    for n, side in enumerate(("LEFT", "RIGHT")):
+        for c in cols[bounds[n]:bounds[n + 1]]:
+            out[int(c["col_no"])] = side
+    return out
+
+
+def _cell_value(row: dict, kind: str) -> Optional[str]:
+    """一行里某种口径（``BALANCE_CLOSING`` 等）那一格的值。"""
+    for cell in row.get("cells") or []:
+        if (cell.get("kind") or "") == kind:
+            value = cell.get("value")
+            return None if value is None else str(value)
+    return None
+
+
+def _pl_roots(db, book_id: int, year: int) -> list[Subject]:
+    """损益类里**最顶层**的科目（父科目不是损益类，或没有父科目）。
+
+    **为什么是顶层而不是末级。** 账簿引擎把分录与期初快照**上卷**到父科目
+    （``ledger/engine.py::_query_movements``），而期初上卷的规则是
+    「自身快照是基准、下级只补增量」—— 父科目身上的期初余额已经含着下级的数。
+    末级相加与父科目的引擎值**不是同一个数**。这里要的是「账上还开着多少
+    损益」，必须取顶层科目的引擎值。
+    """
+    subjects = subjects_of(db, book_id, year)
+    profit_ids = {s.id for s in subjects if (s.category or "") in PL_CATEGORIES}
+    return [s for s in subjects
+            if s.id in profit_ids and s.parent_id not in profit_ids]
+
+
+def _uncarried_profit(db, book_id: int, period: Period,
+                      include_unposted: bool) -> Decimal:
+    """期末**还没结转**的净损益（账簿口径：含结转凭证）。
+
+    **为什么要有它。** 账没做期末结转时，资产比负债和所有者权益多出正好
+    一份未结转的损益 —— 那**不是报表算错，是账还没关**。所以平衡校验的差额
+    恰好等于它时，不能当成报表缺陷（否则每本没结转的账都渲染不出报表）。
+
+    取**账簿口径**（``for_ledger``，含结转凭证）：结转过的损益科目余额是 0，
+    没结转的才留着一份余额 —— 这正是「有没有结转」的判据。
+
+    **符号。** 借贷相等的账里恒有：资产 − 负债与权益 = −（损益科目的**有符号**
+    余额之和）。收入类记贷方（有符号余额为负）、费用类记借方（为正），
+    整体取负之后正好是「净损益」。所以这里取有符号余额再取负 ——
+    取正数会把费用算成收入（收入 + 费用 ≠ 净损益），差额的判据就废了。
+    """
+    roots = _pl_roots(db, book_id, period.year)
+    if not roots:
+        return ZERO
+    eng = LedgerEngine.for_ledger(db, book_id, include_unposted)
+    figures = eng.compute([s.id for s in roots], period.ord)
+    total = ZERO
+    for s in roots:
+        f = figures.get(s.id)
+        if f is None:
+            continue
+        total -= f.closing
+    return total
+
+
+def _net_profit_row(rows: list[dict]) -> Optional[dict]:
+    """利润表里的「净利润」行。
+
+    **按行名找，不按行号找**：行号会随模板改版变，「净利润」是这张表上真正
+    认得的东西。找不到就不做这项校验（宁可少查一项，也不要查错一行）。
+    """
+    for row in rows:
+        if "净利润" in (row.get("label") or ""):
+            return row
+    return None
+
+
+def _profit_mismatch(db, book_id: int, period: Period, result: dict,
+                      include_unposted: bool) -> Optional[Decimal]:
+    """利润表「本年累计」的净利润 − 同口径（收支趋势）的净额。
+
+    **为什么要比。** 内置利润表按**固定科目编码**取数（5001/5051/…），
+    而收支趋势按**本科目表的损益类科目**汇总（``_pl_subjects``）。两者在
+    标准科目表上相等；在**非标准科目表**上不相等 —— 那说明这份利润表没有
+    覆盖本账的全部损益科目，净利润是错的（评估报告 P0-1 的验收 #2）。
+
+    **返回的是差额**（不是布尔）：差多少要一起报出去，光说「对不上」没有用。
+    """
+    row = _net_profit_row(result.get("rows") or [])
+    if row is None:
+        return None
+    subjects = _pl_subjects(db, book_id, period.year, None)
+    if not subjects:
+        return None
+    year_periods = [p for p in all_periods(db, book_id) if p.year == period.year]
+    if not year_periods:
+        return None
+    eng = LedgerEngine.for_report(db, book_id, include_unposted)
+    ids = [s.id for s in subjects]
+    moves = eng.range_movements(ids, year_periods[0].ord, period.ord)
+    income, expense, _, _ = _split_totals(subjects, moves)
+    # 两边都按「两位小数」比：报表值已经舍入过，趋势净额要先舍入再比，
+    # 否则 0.005 的尾差会被当成「对不上」。
+    trend_net = money_value(money_str(income - expense))
+    report_net = _cell_value(row, "YTD_AMOUNT")
+    if report_net is None:
+        return None
+    return money_value(report_net) - trend_net
+
+
+def _report_checks(db, book_id: int, template: ReportTemplate, result: dict,
+                   period: Period, include_unposted: bool,
+                   sides: dict[int, str]) -> tuple[dict, list[str]]:
+    """报表质量校验。返回 ``(checks, reasons)``。
+
+    **checks** 是给 agent 看的结构化判据（进 ``checks`` 字段）；
+    **reasons** 是人话原因（一行一条），空列表＝全部通过。
+
+    **哪些模板走哪些校验**（自定义模板不会被强制套用内置表的那一套）：
+
+    * **缺科目 / 科目类别不符** —— 走**模板自己的结构**：公式引用了哪个编码、
+      那个编码在本科目表里是什么类别、它被放在哪种口径的列上。这条与
+      「这是不是内置表」无关，所以自定义模板同样适用。
+    * **平衡校验** —— 只对**自己带「平衡校验」行**的模板生效（内置资产负债表
+      有；没有这一行的自定义模板无从判断，不硬套）。
+    * **利润表 vs 趋势** —— 只对**类型是利润表、且有「净利润」行**的模板生效。
+    """
+    checks: dict[str, Any] = {
+        "balanced": None,
+        "difference": None,
+        "difference_reason": None,
+        "missing_subject_codes": [],
+        "incompatible_subject_codes": [],
+        "profit_difference": None,
+    }
+    reasons: list[str] = []
+
+    subjects = {s.code: s for s in subjects_of(db, book_id, period.year)}
+    kind_of = {int(c["col_no"]): (c.get("kind") or "") for c in result.get("cols") or []}
+
+    missing: list[str] = []
+    incompatible: list[str] = []
+    for row in result.get("rows") or []:
+        for cell in row.get("cells") or []:
+            col_no = int(cell.get("col_no") or 0)
+            for code, _measure in subject_calls(cell.get("formula") or ""):
+                subject = subjects.get(code)
+                if subject is None:
+                    # 模板引用了本科目表里没有的编码：引用它的公式按 0 计算。
+                    if code not in missing:
+                        missing.append(code)
+                    continue
+                allowed = _COLUMN_CATEGORIES.get(kind_of.get(col_no, ""))
+                if not allowed:
+                    continue
+                if kind_of.get(col_no) in ("BALANCE_CLOSING", "BALANCE_OPENING"):
+                    side = sides.get(col_no)
+                    if side == "LEFT":
+                        allowed = allowed & _LEFT_CATEGORIES
+                    elif side == "RIGHT":
+                        allowed = allowed & _RIGHT_CATEGORIES
+                if (subject.category or "") not in allowed and code not in incompatible:
+                    incompatible.append(code)
+
+    checks["missing_subject_codes"] = missing
+    checks["incompatible_subject_codes"] = incompatible
+    if missing:
+        reasons.append(
+            f"模板引用了本科目表（{period.year} 年度）里不存在的 {len(missing)} 个科目编码"
+            f"（{'、'.join(missing)}）—— 引用它们的公式按 0 计算，"
+            "依赖这些科目的合计可能不对。")
+    if incompatible:
+        reasons.append(
+            f"有 {len(incompatible)} 个科目编码的**类别**与模板用法矛盾"
+            f"（{'、'.join(incompatible)}）—— 同一个编码在这本账里是另一个类别的科目，"
+            "报表会静默取到另一个科目的数。")
+
+    # -- 平衡校验（模板自带的「平衡校验」行）--
+    for row in result.get("rows") or []:
+        style = row.get("style") or {}
+        # 「平衡校验」是**左半侧**的性质：安装双栏表时行级 kind 保持 ITEM，
+        # 真正的标记在 ``kind_left``（见 ``seed/builtin_reports.py::_install_balance``）。
+        if style.get("kind") != "CHECK" and style.get("kind_left") != "CHECK":
+            continue
+        raw = _cell_value(row, "BALANCE_CLOSING")
+        if raw is None:
+            break
+        diff = money_value(raw)
+        checks["difference"] = money_str(diff)
+        if diff == 0:
+            checks["balanced"] = True
+            break
+        uncarried = _uncarried_profit(db, book_id, period, include_unposted)
+        if abs(diff - uncarried) < Decimal("0.005"):
+            # 差额恰好是未结转的损益 —— 是**账还没关**，不是报表算错。
+            checks["balanced"] = False
+            checks["difference_reason"] = "未结转损益"
+            break
+        checks["balanced"] = False
+        reasons.append(
+            f"资产负债表不平：资产总计与负债和所有者权益（或股东权益）总计相差 "
+            f"{money_str(diff)} 元，而且差额不是未结转损益造成的"
+            f"（未结转损益 {money_str(uncarried)} 元）。"
+            "差额可能来自**本模板没有覆盖的科目**（例如结转到了另一个"
+            "「本年利润」科目），也可能来自账上本身的错账 —— 先核科目表再核账。")
+        break
+
+    # -- 利润表净利润 vs 同口径收支趋势 --
+    if (template.type or "") == "INCOME_SHEET":
+        diff = _profit_mismatch(db, book_id, period, result, include_unposted)
+        if diff is not None:
+            checks["profit_difference"] = money_str(diff)
+            if diff != 0:
+                reasons.append(
+                    f"这份利润表的本年累计净利润与**同口径**（排除结转凭证）的收支趋势净额"
+                    f"相差 {money_str(diff)} 元 —— 内置利润表按固定科目编码取数，"
+                    "本科目表与它对不上时，这份利润表没有覆盖本账的全部损益科目。"
+                    "本工具不猜科目映射，所以这里只报差额、不改数。")
+    return checks, reasons
 
 
 # --------------------------------------------------------------------- 工具 9
@@ -530,6 +862,13 @@ def render_report(
     include_unposted: IncludeUnposted = False,
     include_formula: Annotated[bool, Field(
         description="是否返回报表公式；默认 false，只返回行标题、列名和金额")] = False,
+    include_empty: Annotated[bool, Field(
+        description="是否返回没有数值的单元格；默认 false（紧凑输出：只返回有值的单元格）")] = False,
+    include_hidden: Annotated[bool, Field(
+        description="是否返回隐藏的行（如平衡校验行）与隐藏列；默认 false")] = False,
+    allow_degraded: Annotated[bool, Field(
+        description="质量校验没过时是否仍返回这张表；默认 false —— 校验不过直接报错，"
+                    "不返回可能错误的数字。true 时返回的行带 quality=DEGRADED 标记")] = False,
 ) -> RenderReportResult:
     """渲染某个账套的报表。
 
@@ -547,6 +886,14 @@ def render_report(
       是 0.00 —— 看着一切正常，其实整个数是记账状态决定的。现在可以显式
       切换口径，而且无论开关如何都带 ``coverage`` 说明覆盖度。
     * ``include_formula`` —— 默认 ``false``，只返回数值；排查模板时才传 ``true``。
+    * ``include_empty`` / ``include_hidden`` —— 默认 ``false``：只返回**有值的
+      单元格**，隐藏行（平衡校验行）与隐藏列不返回。列信息在顶层
+      ``columns[]`` 声明一次，行里的单元格只带列号与值。
+    * ``allow_degraded`` —— 默认 ``false``。**质量校验没过就不给数字**
+      （直接报错）：模板引用了本科目表没有的科目、资产负债表不平、
+      利润表净利润与同口径收支趋势对不上 —— 这三种情况都会让返回体
+      「看起来完全正常、结论却是错的」。确认要拿降级结果（带
+      ``quality=DEGRADED``）再传 ``true``。
     """
     tc = current_tool_context(ctx)
     book = require_book(tc, book_id)
@@ -559,24 +906,67 @@ def render_report(
     # 这里**不要**自己 try/except 吞掉它。
     result = evaluate(tc.db, template.id, book, period, include_unposted)
 
+    cols = result.get("cols") or []
+    cols_by_no = {int(c["col_no"]): c for c in cols}
+    sides = _column_sides(cols)
+
+    # -- 质量校验：先判能不能给数，再整形 --
+    checks, reasons = _report_checks(tc.db, book_id, template, result, period,
+                                     include_unposted, sides)
+    quality = QUALITY_OK if not reasons else QUALITY_DEGRADED
+    if reasons and not allow_degraded:
+        raise McpBadRequest(
+            "这份报表的质量校验没过，已拒绝返回可能错误的数字：\n"
+            + "\n".join(f"{i}. {r}" for i, r in enumerate(reasons, start=1))
+            + "\n确认要拿降级结果（会带 quality=DEGRADED 标记）请传 allow_degraded=true；"
+              "或者先修科目表 / 报表模板再问一次。",
+            code="constraint_violation",
+            detail={"quality": QUALITY_DEGRADED, "checks": checks,
+                    "reasons": reasons},
+        )
+
     rows = []
     for row in result.get("rows") or []:
+        if bool(row.get("hidden")) and not include_hidden:
+            continue
         cells = []
         for cell in row.get("cells") or []:
+            col_no = int(cell.get("col_no") or 0)
+            col = cols_by_no.get(col_no) or {}
+            if bool(col.get("hidden")) and not include_hidden:
+                continue
             item = _cell_money(cell)
-            if not include_formula:
-                item["formula"] = None
-            cells.append(item)
+            value = item.get("value")
+            error = item.get("error") or None
+            if value is None and not error and not include_empty:
+                # 空单元格不逐格重复：资产负债表 33 行 × 8 列里绝大多数格是空的，
+                # 逐格返回一次是这张表变胖的主因。
+                continue
+            out = {"col_no": col_no, "value": value, "error": error}
+            if include_formula:
+                out["formula"] = item.get("formula")
+            cells.append(out)
         rows.append({
             "row_no": row.get("row_no"),
             "label": row.get("label") or "",
+            # 右半侧的行名（资产负债表的「负债和所有者权益」那一栏）。
+            # 它只存在模板的 style 里 —— 以前整个 style 被丢掉，于是右半侧
+            # 只有一串没有名字的数。
+            "right_label": (row.get("style") or {}).get("label_right") or "",
             "indent": row.get("indent") or 0,
             "bold": bool(row.get("bold")),
             "hidden": bool(row.get("hidden")),
             "cells": cells,
         })
 
-    cols = result.get("cols") or []
+    columns = [{
+        "col_no": int(c["col_no"]),
+        "label": c.get("label") or "",
+        "kind": c.get("kind") or "",
+        "hidden": bool(c.get("hidden")),
+        "side": sides.get(int(c["col_no"])),
+    } for c in cols]
+
     # 口径标识按**这张表实际用了哪套取数口径**给：
     # 有「本期金额 / 本年累计」这类损益列 ⇒ 报表口径（排除结转凭证）；
     # 只有期末 / 年初余额列 ⇒ 账簿口径（含结转凭证，与总账逐分相同）。
@@ -605,6 +995,18 @@ def render_report(
         # **放在最前面**：口径解释比数字本身更重要 ——
         # 「数字和科目余额表对不上」的根因往往就在这里。
         notes.insert(0, cov_note)
+    if reasons:
+        # 降级结果（allow_degraded=true）必须**先说清它不可信**。
+        notes.insert(0, "这份报表的质量校验没过（quality=DEGRADED），"
+                        "下面的数字可能不完整或不对："
+                        + "；".join(reasons))
+    elif checks.get("difference_reason") == "未结转损益":
+        # 差额恰好是未结转的损益 ⇒ 账还没关，不是报表算错。
+        notes.insert(0, (
+            f"这张表**不平**：资产总计与负债和所有者权益（或股东权益）总计相差 "
+            f"{checks.get('difference')} 元，而差额恰好等于本期**未结转的损益** —— "
+            "说明这本账还没做期末结转，结转之后两边就平了。"
+            "表里的数按账上原样给出，不要把「不平」当成算错。"))
     if coverage_periods:
         notes.append(
             f"coverage 覆盖 {coverage_periods[0].code} ~ {coverage_periods[-1].code}"
@@ -629,11 +1031,15 @@ def render_report(
     if not include_formula:
         notes.append(
             "本次只返回报表数值与提示，不返回公式和样式；排查模板公式时请传 include_formula=true。")
+    if not include_empty or not include_hidden:
+        notes.append(
+            "本次默认只返回**有值的单元格**，列信息在顶层 columns[] 声明一次；"
+            "要全部单元格传 include_empty=true，要隐藏行（如平衡校验行）传 include_hidden=true。")
     if period.locked:
         notes.append("该期间已结账（locked=true），报表照读不误。")
 
     tc.count(len(rows))
-    return envelope(RenderReportResult, 
+    return envelope(RenderReportResult,
         caliber=caliber,
         notes=notes,
         template={
@@ -650,6 +1056,9 @@ def render_report(
             "month": period.month,
             "locked": bool(period.locked),
         },
+        quality=quality,
+        checks=checks,
+        columns=columns,
         rows=rows,
         carry_forward_excluded=bool(result.get("carry_forward_excluded")),
         carry_forward_period_amount=carry,

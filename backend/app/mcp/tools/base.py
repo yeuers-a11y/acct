@@ -22,9 +22,9 @@ X")`` —— **原因不会给模型**。这对「不泄栈」是对的，但对
 修正」不够：agent 拿不到「期间不存在」还是「没有权限」的区别。
 
 所以这里**不抛**：工具函数体里的异常被这一层接住，翻成
-``CallToolResult(is_error=True)``，``structured_content`` 是
-``{"code": ..., "message": ...}``。于是 agent 拿到的是一条**可自我修正的
-结构化回执**，而不是一句「执行工具失败」。
+``CallToolResult(is_error=True)``，``structured_content`` 与文本内容都是
+符合工具出参模型的 ``{caliber: "error", notes: [...], error: {code, message, ...}}``。
+于是 agent 拿到的是一条**可自我修正的结构化回执**，而不是一句「执行工具失败」。
 """
 from __future__ import annotations
 

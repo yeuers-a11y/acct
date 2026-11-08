@@ -60,10 +60,15 @@ def outsider(db, plain_user):
 # --------------------------------------------------------------------- 小工具
 
 
-def ytd_of(row: dict) -> Decimal:
-    """一行里的「本年累计」那一格。"""
+def ytd_of(report: dict, row: dict) -> Decimal:
+    """一行里的「本年累计」那一格。
+
+    **列口径在顶层 ``columns[]`` 里声明一次**（紧凑输出），所以这里拿列口径
+    要先查那张表，而不是在单元格里逐格找。
+    """
+    kinds = {c["col_no"]: c["kind"] for c in report["columns"]}
     for cell in row["cells"]:
-        if cell["kind"] == "YTD_AMOUNT":
+        if kinds.get(cell["col_no"]) == "YTD_AMOUNT":
             return Decimal(cell["value"])
     raise AssertionError(f"这一行没有「本年累计」列：{row['label']!r}")
 
@@ -71,8 +76,8 @@ def ytd_of(row: dict) -> Decimal:
 def income_statement_items(report: dict) -> tuple[Decimal, Decimal]:
     """从渲染出来的利润表里取出收入方 / 费用方的「本年累计」合计。"""
     rows = {r["label"].strip(): r for r in report["rows"]}
-    income = sum((ytd_of(rows[name]) for name in INCOME_ITEMS), Decimal("0"))
-    expense = sum((ytd_of(rows[name]) for name in EXPENSE_ITEMS), Decimal("0"))
+    income = sum((ytd_of(report, rows[name]) for name in INCOME_ITEMS), Decimal("0"))
+    expense = sum((ytd_of(report, rows[name]) for name in EXPENSE_ITEMS), Decimal("0"))
     return income, expense
 
 
@@ -353,10 +358,14 @@ def test_内置报表都能渲染(db, book, make_voucher, principal):
         assert out["period"]["locked"] is False
         assert out["rows"], code
         assert out["errors"] == [], out["errors"]
-        # 每个单元格都带列号、列名与列口径，agent 才分得清「本期」与「本年累计」
+        # 列信息在**顶层声明一次**（columns[]），单元格只带列号与值 ——
+        # agent 照样分得清「本期金额」与「本年累计」，不用逐格重复列名。
+        assert out["columns"], code
+        col_nos = {c["col_no"] for c in out["columns"]}
         for row in out["rows"]:
             for cell in row["cells"]:
-                assert "col_no" in cell and "kind" in cell
+                assert "col_no" in cell and "value" in cell
+                assert cell["col_no"] in col_nos
 
 
 def test_报表覆盖度包含本年早期未记账凭证(db, book, make_voucher, principal):

@@ -111,6 +111,9 @@ INSTRUCTIONS = """\
 * 只有计提、没有现金类对方科目：说「记了应付，还没有查到钱付出去」。
 * 有凭证但尚未记账：说「有凭证，但还没记账，暂时不能按已记账的付款算」。
 * 报表数与余额数因结转不同：说明一个是报表展示口径、一个是账上余额口径，并点明差异来自结转；不要把差异直接说成错误。
+* 报表被质量闸拦下（`constraint_violation`）：用大白话说明**差多少、缺哪几个科目**
+  （`error.detail.checks` 里有），并说清「这张表不可信」；**不要**绕过闸门改口径
+  凑一个能用的数，也不要把 `allow_degraded=true` 拿到的降级结果说成「表已经平了」。
 
 金额、日期、凭证号照结果引用，不自行改数或补猜。若结果提示不完整或无法判断，
 明确说清限制；需要时再补查，不要把不确定的结果说成确定结论。
@@ -126,19 +129,37 @@ INSTRUCTIONS = """\
 
 * `error.code` 给分支用：`unauthorized` / `forbidden` / `bad_request` /
   `not_found` / `constraint_violation` / `query_timeout` / `rate_limited` /
-  `internal_error`；
+  `internal_error` / `not_supported`；
+* 业务错误同时放在 `content` 的 JSON 文本中；只读文本的客户端也能解析同一份回执。
 * `error.message` 是中文、可直接读；
 * `error.detail` 是原始异常的摘要 —— **出错先看它**，不要只猜 `code`。
 
 ## 几个容易问错的口径
 
 * `income_expense_trend` 的 `granularity` 支持 `month` / `quarter` / `year`；
-  非法值会回 `bad_request` 并列出合法取值。
+  非法值会回 `bad_request` 并列出合法取值。**同比只比同月区间**（本年有数的
+  那几个月 vs 上一年同样的那几个月），比较的两段区间在 `yoy_basis` 里；
+  没有共同的月份就不给数字。
 * `search_vouchers` 的 `group_by="summary"` 可以一次拿到「按摘要汇总」，
   `exclude_carry_forward=true` 可以把结转凭证剔掉（结转凭证会把损益余额
   重复计入）。它默认只返回凭证头和合计；需要逐条分录时传
   `include_entries=true`。
-* `render_report` 默认不返回公式和样式；排查模板时传 `include_formula=true`。
+* `search_vouchers` **一次只查一个会计年度**：显式 `date_from`/`date_to`
+  超出该年度窗口会回 `bad_request`（不会被悄悄夹窄成「0 条」，那会被读成
+  「系统里没有数据」）；跨年请按 `year` 分段调用。分组默认按 |净额| 降序取
+  前 `group_limit`（默认 50）组，翻页用 `group_page`；`group_total` 与
+  `group_totals` 始终是**全部分组**的合计。
+* `render_report` **默认紧凑**：只返回有值的单元格，列名与列口径在顶层
+  `columns[]` 里声明一次（单元格里只有 `col_no` 与值），隐藏行不返回 ——
+  要全部单元格传 `include_empty=true`，要隐藏行传 `include_hidden=true`，
+  要公式传 `include_formula=true`。
+* `render_report` **有质量闸**：模板引用了本科目表里没有的科目、资产负债表不平
+  且差额不是未结转损益、利润表净利润与同口径收支趋势对不上 —— 这三种情况
+  **直接报错，不返回可能错的数字**（错误回执的 `error.detail` 里带
+  `quality=DEGRADED`、`checks` 与原因）。确实要拿降级结果时传
+  `allow_degraded=true`，返回体带 `quality=DEGRADED` 与 `checks`。
+  资产负债表右半侧的行名在 `rows[].right_label`，列归属在 `columns[].side`
+  （`LEFT` 资产侧 / `RIGHT` 负债和所有者权益侧）。
   报表模板先从 `accounting_context.templates` 取：`builtin=false` 是用户模板，
   有自定义模板时优先传它的 `template_id`，同 code 时它已顶替内置模板。
 * `latest_payment` 的 `amount` 是**整张凭证**对方科目的合计
@@ -147,14 +168,21 @@ INSTRUCTIONS = """\
 * `ledger_balance` 给区间（`from_period_code` + `period_code`）时，
   **期初 = 起始期自己的期初**（= 上一期期末），与单期查询同一口径；
   可按 `subject_ids` / `keyword` 过滤并用 `page` / `page_size` 翻页。
+  传 `group_by_period=true` 可一次拿到窗口内**每一期**的期初/借方/贷方/期末
+  （`period_rows`），数字与单独查那一期逐字一致；期数与科目数有上限，
+  超出回 `bad_request`。
+* `latest_payment` / `check_period_payments` 的 `matched_summaries` 给的是
+  命中分录**实际记的摘要**（一条「水电费」就是一条「水电费」，服务端不替
+  记账的人拆成电费/水费）；关键字没命中任何科目时，`nearby_subjects` 给出
+  名字接近的科目，**只作提示，不自动改查别的科目**。
 
 ## 资金卡：一个普通账户或一张跨账套卡
 
 用户有多个账套、用的是**同一张银行卡**时，对账单只有**一份**，而各家账上
 各记了一部分。共享卡工具组给的就是这件事需要的两条线：
 
-* `list_fund_sources` —— 列出当前账号可查的资金卡；普通账套银行账户是单成员资金卡。
-* `get_fund_line` —— **银行侧**：普通账户与跨账套共享卡统一从这里查，多份对账单重叠的同一笔交易已经合并成一笔，按银行时间排列，交易后余额按整条线算。
+* `list_fund_sources` —— 列出当前账号可查的资金卡；普通账套启用中的 1002 末级银行科目是单成员资金卡，即使未导入对账单也列出（`has_statement=false`）。
+* `get_fund_line` —— **银行侧**：普通账户与跨账套共享卡统一从这里查，多份对账单重叠的同一笔交易已经合并成一笔，按银行时间排列；查最近一笔传 `order="desc", page_size=1`，交易后余额仍按完整正序资金线算。`status=POSTED` 仅指流水已关联凭证，不代表凭证已记账；账号为空表示来源未提供。
 * `get_shared_card_ledger_line` —— **账面侧**：各成员账套登记科目上的逐笔
   分录，带每笔之后该科目在本账的余额与逐期的期初/借方/贷方/期末。
 * `get_shared_card_candidates` —— **候选匹配**：金额相等、方向对应、日期差在
@@ -173,8 +201,8 @@ INSTRUCTIONS = """\
    没有这张卡。
 
 这几段读的是**插件**算出来的那两条线（口径只有一份），不是另算一遍。
-插件没装、没启用或没给这个账号授权时，这几个工具会明确报「插件不可用」——
-不要把它读成「没有共享卡」。
+功能未部署、未启用或版本不支持时返回中文 `not_supported`，请联系管理员；
+账号没有权限时仍返回权限错误。不要把不可用或无权限读成「没有共享卡」。
 
 ## 账号可见性
 
