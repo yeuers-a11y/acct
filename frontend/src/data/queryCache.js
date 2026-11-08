@@ -165,13 +165,31 @@ export const queryCache = {
     return () => globalListeners.delete(listener)
   },
 
+  /**
+   * 作废缓存条目。
+   *
+   * 三种选法 —— **给了标签或 key 就按它们挑；两样都没给，就是「这一册里全作废」**：
+   *   · `key` / `keys` —— 就这几条；
+   *   · `tags` —— 带这些标签的全部；
+   *   · `scope` + `bookId` —— 这一册里的全部（顶栏「刷新当前页」走这条）。
+   */
   invalidate({ key, keys, tags = [], scope, bookId } = {}) {
     const exact = new Set([...(keys || []), ...(key ? [key] : [])].map(serializeQueryKey))
     const wantedTags = new Set(tags)
     const bookScope = bookId === undefined || bookId === null ? null : `book:${bookId}`
     const removed = []
     const refresh = []
-    const hasSelector = exact.size > 0 || wantedTags.size > 0 || Boolean(scope) || bookScope
+    // **「要作废哪几条」只问标签和 key；scope/bookId 是「在哪一册里作废」。**
+    //
+    // 以前把 scope 也算进了 hasSelector，于是顶栏那个「刷新当前页」按钮
+    // （`invalidate({ scope: 'book', bookId })` —— 不带标签也不带 key）
+    // 落进了「必须命中某个标签或某个 key」的分支，而它一个都没给 ——
+    // 于是**一条都作废不了**：点刷新 → 页面重挂 → 重新读 → 读到的是
+    // 没被作废的缓存 → 界面上还是原来那一屏，网络面板里连一趟新请求都没有。
+    // 只有按浏览器的 F5 才作数（整页 reload 把内存里那份缓存一起带走了）。
+    //
+    // 现在：给了标签或 key 就按它们挑；两样都没给就是「这一册里全作废」。
+    const hasSelector = exact.size > 0 || wantedTags.size > 0
     const versioned = new Set()
     for (const [serialized, entry] of entries) {
       const exactMatch = exact.has(serialized)
@@ -187,9 +205,9 @@ export const queryCache = {
         entry.updatedAt = now()
         removed.push(serialized)
         notify(serialized, { type: 'invalidate', key: serialized })
-        if (listeners.get(serialized)?.size && typeof entry.query === 'function') {
-          refresh.push({ serialized, entry })
-        }
+        // 缓存条目本身保存了最近一次查询函数；即使页面没有订阅者，
+        // 写成功后也要主动把命中的缓存重取成新数据。
+        if (typeof entry.query === 'function') refresh.push({ serialized, entry })
       }
     }
     for (const [serialized, request] of inflight) {

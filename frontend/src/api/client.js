@@ -300,7 +300,14 @@ function queryProfile(path) {
       || /period-check/.test(path)
       || /\/books\/\d+\/init(?:\/|$)/.test(path)) return 'immediate'
   if (/\/ledger\/|\/balance(?:\/|$)|\/reports\/\d+\/render/.test(path)) return 'ledger'
-  if (/\/books(?:\/|$)|\/subjects(?:\/|$)|\/print-templates(?:\/|$)|\/templates(?:\/|$)/.test(path)) return 'metadata'
+  // **按「这是哪一类数据」分档，不要按 URL 形状分。**
+  //
+  // 以前这三条里没有「凭证/发票/流水」这一档，于是 `/\/books(?:\/|$)/` 把
+  // **凡是账套下的路径**都吃进了 'metadata' 档（staleTime 是两分钟）——
+  // 凭证列表、科目表、流水明细、发票检索全在里面。凭证列表是「列表」，
+  // 不是「元数据」：它的旧值能在页面上挂两分钟，用户看到的正是「过期内容」。
+  if (/\/vouchers?(?:\/|$)|\/invoices?(?:\/|$)|\/bank-statements?(?:\/|$)/.test(path)) return 'list'
+  if (/\/subjects(?:\/|$)|\/books(?:\/|$)|\/print-templates(?:\/|$)|\/templates(?:\/|$)/.test(path)) return 'metadata'
   return 'list'
 }
 
@@ -362,24 +369,21 @@ http.get = function cachedGet(url, config = {}) {
     __cwqBackground: true,
   }).then((response) => response.data)
   if (snapshot) {
-    // **被写操作作废过的键：这一趟必须回网络。**
+    // **作废（invalidated）和过期（stale）都要回网络，而且要等新值回来。**
     //
-    // 作废（invalidated）和「放久了过期」（stale）是两回事：
-    //   · 过期 → 先把旧值给界面，后台刷新（这是缓存该做的事）；
-    //   · 作废 → 刚刚有写操作发生过，界面上要看到的必须是**写之后**的数据。
+    //   · 作废 —— 刚刚有写操作发生过，界面上要看到的必须是**写之后**的数据。
+    //   · 过期 —— 这条缓存放久了。
     //
-    // 以前两种都当成「过期」处理，于是作废之后的第一趟读**先拿旧值**：
-    // 页面把旧值写进表格，后台刷新虽然把缓存更新了，但页面没订阅这个缓存
-    // （视图层用的是裸 http.get / getLatest，不是 useCachedQuery），
-    // 于是界面就一直停在写之前的状态 —— 「凭证存好了，回列表却看不到它」。
-    if (snapshot.invalidated) {
+    // 以前「过期」这一档是「先把旧值给界面，再偷偷在后台刷一遍」。后台那一趟
+    // 的结果**没有任何人接收** —— `useCachedQuery` 那套订阅机制实际上没有页面
+    // 在用（`grep -rn queryCache frontend/src/views` 是空的），所以更新后的缓存
+    // 没有一条路能回到界面上。界面就一直停在旧值：用户看到的是几分钟前的那一屏，
+    // 唯一的出路是手动点刷新 —— 正是要修的那个症状。
+    //
+    // 所以过期也等新值。**没过期才走缓存**：那一次往返是真的省下来了。
+    if (snapshot.invalidated || snapshot.stale) {
       return queryCache.fetch(key, fetchData, { ...policy, profile, tags, scope })
         .then((data) => axiosCachedResponse(data, config))
-    }
-    if (snapshot.stale) {
-      void queryCache.fetch(key, fetchData, {
-        ...policy, profile, tags, scope, cacheBackground: true
-      }).catch(() => {})
     }
     return Promise.resolve(axiosCachedResponse(snapshot.data, config))
   }
@@ -397,6 +401,12 @@ function invalidationFor(path) {
   if (/\/periods?(?:\/|$)|\/openings?(?:\/|$)|year-end|carry-forward/.test(path)) {
     return ['books', 'periods', 'vouchers', 'ledger', 'reports', 'openings', 'audit']
   }
+  // 本年利润 / 未分配利润科目：改的是**结转与利润表的口径**，利润表那一屏
+  // 必须跟着变。以前这一条落到兜底的 `/books/` 分支上，而那个分支的作废标签
+  // 里没有 'reports' —— 改完科目，利润表还是旧的，要等它自己过期。
+  if (/\/years\/\d+\/(?:profit|retained)-subject(?:\/|$)/.test(path)) {
+    return ['reports', 'ledger', 'periods', 'books', 'audit']
+  }
   if (/\/reports?(?:\/|$)|report-template/.test(path)) return ['reports', 'templates', 'audit']
   if (/\/users?(?:\/|$)|permissions|roles/.test(path)) return ['users', 'context', 'books', 'audit']
   if (/\/books?(?:\/|$)/.test(path)) return ['books', 'context', 'periods', 'subjects', 'audit']
@@ -405,6 +415,15 @@ function invalidationFor(path) {
   // 上面 `canCacheGet` 已经把这一路排除在缓存之外了，这里是**第二道** ——
   // 万一将来那条排除被去掉，写完读到的仍然是写之前的那一屏。
   if (/\/mcp-tokens(?:\/|$)/.test(path)) return ['mcp-tokens', 'audit']
+  // 插件：扩展会写**宿主**的数据 —— `com.cwq.periodic` 与 `com.cwq.reimburse`
+  // 都是直接请宿主建凭证的（`ctx.voucher_batch_create`）。
+  //
+  // 而插件的读**不进**应用级缓存（`canCacheGet` 把 /api/plugins 排除了），
+  // 于是「插件那页永远是新的，宿主的业务页是旧的」—— 插件跑完回到凭证列表，
+  // 看到的还是插件跑之前的那一份。插件动作很少发生，作废宽一点没有代价。
+  if (/\/plugins?(?:\/|$)/.test(path)) {
+    return ['vouchers', 'ledger', 'reports', 'subjects', 'periods', 'books', 'audit']
+  }
   return ['audit']
 }
 
@@ -490,15 +509,11 @@ export async function getLatest(key, url, params) {
     // 只摘自己这一趟：期间可能已经换人了
     if (inflight.get(key) === record) inflight.delete(key)
   }).catch(() => {})
-  if (snapshot?.invalidated) {
-    // 刚刚有写操作把这个键作废了 → 这一趟要等**写之后**的新值。
-    // 凭证页存完凭证回到列表，走的就是这条：拿旧值 = 「存好了却看不见」。
-    return promise
-  }
-  if (snapshot?.stale) {
-    // The old value is immediately usable; the network refresh is shared above.
-    return snapshot.data
-  }
+  // 过期/作废的那一档，`promise` 就是回网络的那一趟 —— **要等它**。
+  //
+  // 以前是「先把旧值给界面，刷新丢在后台」：后台那一趟的结果没有任何人接收
+  // （页面不订阅这个缓存），于是界面停在旧值上，只能手动刷新。
+  // 没过期的那一档，`promise` 就是缓存值本身。两种都是 promise，直接返回。
   return promise
 }
 
