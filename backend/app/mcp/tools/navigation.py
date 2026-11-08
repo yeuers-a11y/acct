@@ -35,7 +35,6 @@ from sqlalchemy import func, or_, select
 
 from app.accounting.initialization import init_states
 from app.accounting.periods import current_accounting_year
-from app.accounting.vouchers import query_vouchers
 from app.accounting.years import subjects_of
 from app.api.books import _years_of
 from app.mcp.auth import accessible_books
@@ -62,7 +61,7 @@ from app.mcp.tools.base import (
     mcp_tool,
     require_book,
 )
-from app.models import ReportTemplate, Voucher
+from app.models import Period, ReportTemplate, Voucher
 
 #: 方向的中文别名。agent 有时给「借方」「贷方」，收下它们比回一句
 #: 「参数不合法」有用 —— 它要的只是把那一边筛出来。
@@ -208,21 +207,26 @@ def _available_templates(db, book_id: int) -> list[dict[str, Any]]:
     ]
 
 
-def _year_voucher_counts(db, book_id: int, year_periods: list) -> tuple[int, int]:
-    """某个年度的凭证总数与已记账数（一次区间查询算完）。
-
-    区间查询而不是逐期相加：一条区间查询抵十二次单期查询，而口径与
-    ``list_periods`` 里的逐期计数一致（同一个 ``query_vouchers``）。
-    """
-    if not year_periods:
-        return 0, 0
-    first, last = year_periods[0], year_periods[-1]
-    _rows, total = query_vouchers(
-        db, book_id, from_period=first, to_period=last, page=1, page_size=0)
-    _rows, posted = query_vouchers(
-        db, book_id, from_period=first, to_period=last,
-        status="POSTED", page=1, page_size=0)
-    return total, posted
+def _year_progress(db, book_ids: list[int]) -> dict[int, list[dict]]:
+    """列表与上下文共用记账进度，批量统计，不能让模型默认值冒充实测零值。"""
+    progress = _years_of(db, book_ids)
+    counts = {
+        (book_id, year): (total, posted)
+        for book_id, year, total, posted in db.execute(
+            select(Voucher.book_id, Period.year, func.count(Voucher.id),
+                   func.count(Voucher.id).filter(Voucher.status == "POSTED"))
+            .join(Period, Period.id == Voucher.period_id)
+            .where(Voucher.book_id.in_(book_ids))
+            .group_by(Voucher.book_id, Period.year)
+        ).all()
+    } if book_ids else {}
+    for book_id, years in progress.items():
+        for row in years:
+            total, posted = counts.get((book_id, row["year"]), (0, 0))
+            row["vouchers"] = total
+            row["posted_vouchers"] = posted
+            row["unposted_vouchers"] = total - posted
+    return progress
 
 
 # --------------------------------------------------------------------- 工具
@@ -239,7 +243,8 @@ def _year_voucher_counts(db, book_id: int, year_periods: list) -> tuple[int, int
 _DESC_LIST_BOOKS = (
     "列出当前令牌用户**有授权**的账套，以及每个账套的年度结账进度与初始化进度。"
     "years[] 里的 year 是会计年度、total 是该年的期间总数、closed 是已结账期数、"
-    "vouchers 是凭证数、carried 表示该年是否已全部结完。"
+    "vouchers 是凭证数，posted_vouchers / unposted_vouchers 是真实记账进度，"
+    "carried 表示该年是否已全部结完；init 用 subjects_ready / openings_ready 标识初始化完成状态。"
 )
 
 _DESC_LIST_PERIODS = (
@@ -275,8 +280,11 @@ def list_books(ctx: Context) -> ListBooksResult:
     books = [book for book, _role in rows]
     # 年度进度与初始化状态都是「一批账套一次算完」的形状 —— 直接复用 HTTP
     # 层那两份现成算法，别在这儿再写一份（同一个口径两份实现迟早对不上）。
-    years_by_book = _years_of(db, [book.id for book in books])
+    years_by_book = _year_progress(db, [book.id for book in books])
     inits = init_states(db, books)
+    for state in inits.values():
+        # HTTP 向导的 step=0 表示完成，不是进度；MCP 只保留两项明确的完成标记。
+        state.pop("step", None)
 
     items: list[dict[str, Any]] = []
     for book, role in rows:
@@ -467,11 +475,6 @@ def accounting_context(ctx: Context, book_id: BookId) -> AccountingContextResult
     tc = current_tool_context(ctx)
     db = tc.db
     book = require_book(tc, book_id)
-    periods = all_periods(db, book_id)
-    periods_by_year: dict[int, list] = {}
-    for period in periods:
-        periods_by_year.setdefault(period.year, []).append(period)
-
     # 「有科目表」的年度 —— 期间是账套启用后自动铺的，科目表可能还没有。
     years = known_years(db, book_id)
     # 年度进度**直接复用 list_books 那一份**（``api/books.py::_years_of``）。
@@ -481,7 +484,7 @@ def accounting_context(ctx: Context, book_id: BookId) -> AccountingContextResult
     # 而这两个工具报的是**同一个事实**，字段名还不一样（一边 closed，一边
     # locked_periods），agent 对着看会以为它们是两回事。
     progress = {row["year"]: row
-                for row in _years_of(db, [book_id]).get(book_id, [])}
+                for row in _year_progress(db, [book_id]).get(book_id, [])}
     year_rows: list[dict[str, Any]] = []
     for year in years:
         subjects = subjects_of(db, book_id, year)
@@ -492,19 +495,11 @@ def accounting_context(ctx: Context, book_id: BookId) -> AccountingContextResult
         # 本工具额外多给一个科目数 —— agent 判断「这一年的账能不能查」
         # 需要知道这一年的科目表里有多少个科目。
         row["subject_count"] = len(subjects)
-        # **记账进度**：「哪些年没记账」是本次评估里最关键、也最难自己
-        # 拼出来的信息 —— 以前要逐期读 list_periods 的几十行才拼得出
-        # 「2022–2025 已记账、2026 未记账」这个结论。
-        y_total, y_posted = _year_voucher_counts(
-            db, book_id, periods_by_year.get(year, []))
-        row["posted_vouchers"] = y_posted
-        row["unposted_vouchers"] = max(0, y_total - y_posted)
         year_rows.append(row)
 
     current_year = current_accounting_year(db, book)
     current_subjects = subjects_of(db, book_id, current_year)
-    current_vouchers, _posted = _year_voucher_counts(
-        db, book_id, periods_by_year.get(current_year, []))
+    current_vouchers = progress.get(current_year, {}).get("vouchers", 0)
 
     now = current_period(db, book_id)
     now_out = None

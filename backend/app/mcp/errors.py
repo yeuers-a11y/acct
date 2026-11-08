@@ -43,6 +43,7 @@
 """
 from __future__ import annotations
 
+import json
 import logging
 import os
 import traceback
@@ -84,7 +85,8 @@ class McpError(Exception):
 
         所以这里按工具的出参模型拼一个**形状对得上**的结构体：
         必填字段补上类型正确的占位值，错误本身放在 ``error`` 字段里。
-        ``notes[]`` 同时写一句人话，``content`` 文本段写原始异常。
+        ``notes[]`` 同时写一句人话，``content`` 文本段放同一份 JSON，
+        兼容不读取 structuredContent 的客户端。
 
         **连出参模型都认不出来时**（理论上不会：工具模块刻意不写
         ``from __future__ import annotations``），退回**基类契约**
@@ -101,7 +103,12 @@ class McpError(Exception):
         structured = error_payload(output_model or McpResult, self.code,
                                    self.message, self.detail)
         return CallToolResult(
-            content=[TextContent(type="text", text=self.content_text())],
+            # 只读取 content 的客户端也能拿到同一份结构化错误。
+            # ``default=str``：错误路径**不能再抛** —— 载荷里万一有
+            # 不可序列化的值，这里也要出得来。
+            content=[TextContent(type="text",
+                                 text=json.dumps(structured, ensure_ascii=False,
+                                                default=str))],
             structured_content=structured,
             is_error=True,
         )
@@ -132,6 +139,11 @@ class McpForbiddenError(McpError):
 
     code = "forbidden"
     status_code = 403
+
+
+class McpNotSupportedError(McpError):
+    code = "not_supported"
+    status_code = 503
 
 
 class McpNotFoundError(McpError):
@@ -479,7 +491,7 @@ def to_mcp_error(exc: Exception, *, request_id: str = "-") -> McpError:
 
 __all__ = [
     "ERROR_CALIBER", "McpAuthError", "McpBadRequest", "McpError",
-    "McpForbiddenError", "McpInternalError", "McpNotFoundError", "McpTimeoutError",
+    "McpForbiddenError", "McpInternalError", "McpNotFoundError", "McpNotSupportedError", "McpTimeoutError",
     "McpRateLimited", "dbapi_to_mcp_error", "error_payload",
     "internal_error", "to_mcp_error",
 ]

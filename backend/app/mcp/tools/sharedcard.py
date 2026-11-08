@@ -33,7 +33,7 @@ from typing import Annotated, Optional
 from mcp.server.mcpserver import Context
 from pydantic import Field
 
-from app.mcp.errors import McpBadRequest, McpForbiddenError, McpInternalError, McpNotFoundError, McpTimeoutError
+from app.mcp.errors import McpBadRequest, McpForbiddenError, McpInternalError, McpNotFoundError, McpNotSupportedError, McpTimeoutError
 from app.mcp.schemas import (
     SharedCardCandidatesResult,
     SharedCardLedgerLineResult,
@@ -68,11 +68,14 @@ def _plugin_error(exc: PluginError) -> Exception:
     插件抛的 ``HTTPException`` 里那句话是写给用户看的业务提示（「这张卡没有
     2026-08 的银行流水」），换掉它就等于把「为什么不行」这条信息丢了。
     """
-    message = exc.message or "共享卡对账插件调用失败"
+    if exc.status == 403:
+        return McpForbiddenError(exc.message or "当前账号没有共享卡对账权限")
+    if exc.code in {"PLUGIN_CAPABILITY_UNAVAILABLE", "PLUGIN_NOT_FOUND_OR_UNAVAILABLE",
+                    "PLUGIN_UNAVAILABLE", "PLUGIN_NOT_RUNNING"}:
+        return McpNotSupportedError("共享卡对账功能尚未在当前部署中启用，请联系管理员。")
+    message = exc.message or "共享卡对账调用失败"
     if exc.status == 404:
         return McpNotFoundError(message)
-    if exc.status == 403:
-        return McpForbiddenError(message)
     if exc.status == 504 or exc.code == "PLUGIN_TIMEOUT":
         return McpTimeoutError(message)
     if exc.status in (400, 409, 422):

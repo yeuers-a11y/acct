@@ -804,8 +804,14 @@ def carry_forward_status(db: Session, period: Period) -> dict:
 
     现在用 ``organize.carry_forward_clause()``（同一份判据的 SQL 版）。
     ``vouchers`` 仍然**只列系统生成、重新结转会删掉的那几张**（确认框据此
-    点名），导入的单独放在 ``imported_vouchers`` 里：它们不归「重新结转」管，
+    点名），其余的单独放在 ``imported_vouchers`` 里：它们不归「重新结转」删，
     要人工处理。
+
+    ``imported_vouchers`` 里混着两种：导入进来的（``source`` 是 IMPORT）
+    与**认不出来历的**（``source`` 是 CARRY_FORWARD 但签名对不上，见
+    ``_is_system_carry_forward``）。第二种会让「重新结转」直接停下
+    （fail closed，见 ``carry_forward_profit``），所以一并列在这里 ——
+    用户点之前就能看见「这张要手工处理」，而不是点完才吃一个报错。
     """
     rows = list(
         db.scalars(
@@ -1092,6 +1098,19 @@ def _resign_carry_forward(db: Session, v: Voucher) -> None:
     db.flush()
 
 
+def _assert_known_carry_forward(db: Session, period: Period,
+                                vouchers: list[Voucher]) -> None:
+    """月末重结转和删除入口共用来源判据，保持旧凭证兼容规则。"""
+    era = _signed_era_start(db, period.book_id)
+    unknown = [v for v in vouchers if not _is_system_carry_forward(v, period, db, era=era)]
+    if unknown:
+        raise ValueError(
+            f"{period.code} 有一张来源不明的结转凭证（{'、'.join(v.voucher_no for v in unknown)}），"
+            "已停止结转、什么都没删。这类凭证不是系统生成的（见「结转凭证的删除保护」），"
+            "请先到凭证列表确认它的来历，手工处理后再结转。"
+        )
+
+
 def _drop_carry_forward(db: Session, period: Period, existing: list[Voucher],
                         user: SysUser) -> list[str]:
     """删掉本期已生成的结转凭证，为重新结转腾位置。
@@ -1112,13 +1131,7 @@ def _drop_carry_forward(db: Session, period: Period, existing: list[Voucher],
     from app.accounting.audit_helper import voucher_snapshot
 
     era = _signed_era_start(db, period.book_id)
-    unknown = [v for v in existing if not _is_system_carry_forward(v, period, db, era=era)]
-    if unknown:
-        raise ValueError(
-            f"{period.code} 有一张来源不明的结转凭证（{'、'.join(v.voucher_no for v in unknown)}），"
-            "已停止结转、什么都没删。这类凭证不是系统生成的（见「结转凭证的删除保护」），"
-            "请先到凭证列表确认它的来历，手工处理后再结转。"
-        )
+    _assert_known_carry_forward(db, period, existing)
 
     # **删之前**先把「同期间、不是这次要删的、验过是系统生成的」记下来 ——
     # 它们的签名链上可能有这次要删的凭证（12 月的月末凭证 → 年度结转那张），
@@ -1193,13 +1206,17 @@ def carry_forward_profit(db: Session, book_id: int, period: Period,
     # 结果本年利润重新挂上全年利润、未分配利润归零，借贷仍然平，全程无报错。
     #
     # 年度结转凭证归 ``year_end_carry`` 自己删/重做（它有自己的过滤）。
+    period_carry = _carry_forward_vouchers(db, period)
     existing = [
-        v for v in _carry_forward_vouchers(db, period)
+        v for v in period_carry
         if any(
             _remark_matches(v.remark or "", f"{period.code} {suffix}")
             for suffix in _MONTH_END_CARRY_FORWARD_SUFFIXES
         )
     ]
+    # 删除范围只限月末凭证，但来源校验必须覆盖本期全部结转凭证（F01）。
+    _assert_known_carry_forward(db, period, period_carry)
+
     removed: list[str] = []
     keep_posted = False
     if existing:

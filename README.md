@@ -427,10 +427,31 @@ cd backend && .venv/bin/python scripts/data_health_check.py
 服务是**只读**的：令牌在 `/api/system/mcp-tokens` 签发与轮换，有调用频次上限、单次最大页数、最大查询月数、语句超时，并记录审计日志。
 
 工具返回面向 agent 做了瘦身：`search_vouchers` 默认只给凭证头和合计（看分录时传
-`include_entries=true`），`render_report` 默认不返回公式/样式；`ledger_balance` 可按
-科目过滤和分页。`list_fund_sources` 列出普通账套银行账户与跨账套共享卡组成的资金卡；
-`get_fund_line` 按资金卡返回跨对账单的连续资金线，
-合并可证明的重复来源，并把余额断点与无法校验项定位到来源文件、原行号和差额。
+`include_entries=true`），`ledger_balance` 可按
+科目过滤和分页。`render_report` 默认紧凑：只给有值的单元格，列名与列口径在顶层
+`columns[]` 里声明一次（不再逐格重复），隐藏行不返回（要全部单元格传
+`include_empty=true`、要隐藏行传 `include_hidden=true`、要公式传 `include_formula=true`）。
+**报表有质量闸**：模板引用了本科目表没有的科目、资产负债表不平且差额不是未结转损益、
+利润表净利润与同口径收支趋势对不上，这三种情况**直接报错、不给可能错的数字**；
+确实要拿降级结果时传 `allow_degraded=true`，返回体带 `quality=DEGRADED` 与
+`checks`（差多少、缺哪几个科目）。资产负债表的右半侧行名在 `rows[].right_label`、
+列归属在 `columns[].side`（LEFT 资产侧 / RIGHT 负债权益侧）。
+`income_expense_trend` 的同比只比**同月区间**，比较的两段区间写在 `yoy_basis` 里。
+`search_vouchers` 的显式日期区间**超出本次年度窗口直接报错**
+（不会被悄悄夹窄成「0 条」），`group_by` 的分组默认按 |净额| 降序取前
+`group_limit`（默认 50）组、可用 `group_page` 翻页，而 `group_total` 与
+`group_totals` 始终是**全部分组**的合计。`ledger_balance` 传
+`group_by_period=true` 可一次拿到窗口内每一期的期初/借方/贷方/期末。
+`latest_payment` 与 `check_period_payments` 用 `matched_summaries` 给出命中分录
+**实际记的摘要**（不替记账的人拆分复合科目），关键字没命中科目时用
+`nearby_subjects` 给出名字接近的科目。
+`list_fund_sources` 完整列出启用中的普通账套 1002 末级银行科目与跨账套共享卡，
+无对账单的普通账户标记 `has_statement=false`，不再从账户清单消失；科目名与所属年度明确返回。
+`get_fund_line` 按资金卡返回跨对账单的连续资金线，可用 `order=desc` 查最近交易；
+分页或倒序不改变全范围余额链。资金线合并可证明的重复来源，并把余额断点与无法校验项
+定位到来源文件、原行号和差额。流水 `POSTED` 仅表示已关联凭证，不代表凭证已记账。
+共享卡能力未部署或不支持时返回中文 `not_supported`，不暴露内部插件版本要求；
+业务错误同时以结构化回执和相同 JSON 文本返回，兼容只读文本的客户端。
 账套有自定义报表模板时，`accounting_context.templates` 会把它排在内置模板前面，
 并优先返回自定义模板的 `template_id`。
 

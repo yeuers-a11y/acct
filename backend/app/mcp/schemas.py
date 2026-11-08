@@ -28,7 +28,7 @@ from __future__ import annotations
 
 from typing import Any, Optional
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_serializer
 
 #: 金额单位。全服务只有一种货币，标记写在出参里是为了让 agent 不用猜
 #: 「12800.00 是元还是分」。
@@ -139,7 +139,6 @@ class BookInit(_Row):
 
     book_id: int = Field(description="账套 id")
     year: int = Field(description="当前在记的那一年度")
-    step: int = Field(description="当前进行到第几步")
     subjects_ready: bool = Field(description="科目是否已确定")
     subjects_at: Optional[str] = Field(default=None, description="科目确定的时刻")
     subjects_source: Optional[str] = Field(default=None, description="科目来源")
@@ -311,6 +310,20 @@ class VoucherEntryRow(_Row):
     counterparty_cash: bool = Field(description="对方是不是现金类科目（碰到钱）")
 
 
+class SummaryAmount(_Row):
+    """命中分录**按摘要**的分布。
+
+    **它是「事实」不是「拆分」。** 摘要写着「水电费」的一笔 11,233.60 元，
+    这里就写着「水电费 / 1 条 / 11233.60」—— 服务端**不**把它拆成
+    「电费多少、水费多少」，因为凭证上根本没这么记过。要按电费/水费分
+    口径，得让记账的人把摘要写清楚。
+    """
+
+    summary: str = Field(description="摘要原文（空摘要记作「（空摘要）」）")
+    entries: int = Field(default=0, description="该摘要下的分录条数")
+    amount: str = Field(default="0.00", description="该摘要下的金额合计（带符号）")
+
+
 class VoucherRow(_Row):
     """一张凭证。"""
 
@@ -365,7 +378,18 @@ class SearchVouchersResult(McpResult):
     groups: list[VoucherGroupRow] = Field(
         default_factory=list, description="按 group_by 聚合出来的透视结果（未传 group_by 时为空）")
     group_totals: Optional[VoucherGroupTotals] = Field(
-        default=None, description="聚合结果的合计")
+        default=None, description="聚合结果的合计（**覆盖全部分组**，不是本次返回的那几组）")
+    group_total: int = Field(
+        default=0, description="分组总数（**截断前**的组数；groups 最多返回 group_limit 组）")
+    group_page: int = Field(default=1, description="分组当前页号")
+    group_limit: int = Field(default=50, description="本次最多返回多少组（上限由服务端夹住）")
+    requested_range: Optional[str] = Field(
+        default=None,
+        description="调用方**请求**的日期区间（YYYY-MM-DD ~ YYYY-MM-DD）；没传日期时为 null")
+    actual_range: Optional[str] = Field(
+        default=None,
+        description="本次**实际查询**的日期区间。与 requested_range 不一致说明区间被夹过，"
+                    "别把两者的差别当成「没有数据」")
     matched_entries: int = Field(
         default=0,
         description="**命中过滤条件的分录条数**。凭证是按分录筛的（金额区间、"
@@ -424,6 +448,15 @@ class LatestPaymentResult(McpResult):
     period_code: Optional[str] = Field(default=None, description="所属期间（YYYY-MM）")
     alternatives: list[PaymentRecord] = Field(
         default_factory=list, description="其它候选记录（带 kind 标签）")
+    matched_summaries: list[SummaryAmount] = Field(
+        default_factory=list,
+        description="命中分录**按摘要**的分布（摘要 + 条数 + 金额）。"
+                    "用来核对「这笔钱到底是记的什么」—— 关键词命中的是复合科目"
+                    "（如「电费」命中「水电费」）时，金额里混着什么一目了然；"
+                    "服务端只报**实际记的摘要**，不替你拆分")
+    nearby_subjects: list[SubjectRef] = Field(
+        default_factory=list,
+        description="关键词**没命中任何科目**时给出的近似科目（按名字像的程度排序）")
     note: str = Field(default="", description="一句话结论（人话）")
 
 
@@ -448,6 +481,14 @@ class CheckPeriodPaymentsResult(McpResult):
     accrued_only: bool = Field(description="仅计提未付（对方是应付账款等负债类科目）")
     unposted_only: bool = Field(description="有凭证但未记账（未记账的不算已付）")
     records: list[PaymentRecord] = Field(default_factory=list, description="相关记录明细")
+    matched_summaries: list[SummaryAmount] = Field(
+        default_factory=list,
+        description="命中分录**按摘要**的分布（摘要 + 条数 + 金额）。"
+                    "已付时是构成已付金额的那些分录；没有已付时是本期命中的分录。"
+                    "只报**实际记的摘要**，不替你把复合科目拆成几项")
+    nearby_subjects: list[SubjectRef] = Field(
+        default_factory=list,
+        description="关键词**没命中任何科目**时给出的近似科目（按名字像的程度排序）")
     note: str = Field(default="", description="一句话结论（人话）")
 
 
@@ -487,6 +528,28 @@ class BalanceCheck(_Row):
     total_closing_credit: str = Field(description="期末贷方合计")
 
 
+class PeriodBalanceRow(_Row):
+    """**逐期**的科目余额行（``group_by_period=true`` 时给出）。
+
+    一个科目在窗口内的每一期一行：期初、本期借方、本期贷方、期末。
+    数字与**单期查询**同一口径（同一份余额引擎算的），所以「逐期行相加」
+    与「区间查询」对得上。
+
+    **余额带符号（借正贷负）** —— 逐期看下来，方向会变：一个账户 3 月还是
+    借方余额、4 月就变成贷方了，只给绝对值就看不出这个转折。
+    """
+
+    period_code: str = Field(description="所属期间（YYYY-MM）")
+    code: str = Field(description="科目编码")
+    name: str = Field(description="科目名")
+    category: str = Field(description="科目类别")
+    category_name: str = Field(description="类别的中文名")
+    opening: str = Field(description="该期期初余额（带符号：借正贷负）")
+    debit: str = Field(description="该期借方发生额")
+    credit: str = Field(description="该期贷方发生额")
+    closing: str = Field(description="该期期末余额（带符号：借正贷负）")
+
+
 class LedgerBalanceResult(McpResult):
     """``ledger_balance`` 的出参：科目余额表。"""
 
@@ -504,6 +567,15 @@ class LedgerBalanceResult(McpResult):
     totals_scope: str = Field(
         default="leaf",
         description="check 里的合计按哪个口径算的：leaf 只算末级科目（恒定，不随 subject_scope 变）/ all 含父科目")
+    group_by_period: bool = Field(
+        default=False,
+        description="有没有按期间展开（group_by_period=true 时 period_rows 才有内容）")
+    period_rows: list[PeriodBalanceRow] = Field(
+        default_factory=list,
+        description="**逐期**余额行（每个科目每一期一行）。"
+                    "回答「这个科目每个月进出多少」不用再按 12 次单期查询拼")
+    period_total: int = Field(
+        default=0, description="逐期行的总数（period_rows 的条数上限由服务端把住）")
 
 
 # --------------------------------------------------------------------- 分析类
@@ -538,6 +610,11 @@ class IncomeExpenseTrendResult(McpResult):
     year: int = Field(description="会计年度")
     series: list[TrendPoint] = Field(default_factory=list, description="逐期收支")
     yoy: Optional[TrendYoy] = Field(default=None, description="与上一年的同比")
+    yoy_basis: Optional[str] = Field(
+        default=None,
+        description="同比比较的两段区间，如「2026-01~2026-09 vs 2025-01~2025-09」。"
+                    "**同比只比同月区间**（本年有数的那几个月 vs 上一年同样的几个月），"
+                    "不是拿 9 个月比 12 个月；算不出来时为 null。")
     carry_forward_excluded: bool = Field(
         description="是否已排除结转凭证（报表口径恒为真）")
 
@@ -562,12 +639,28 @@ class ReportPeriod(_Row):
     locked: bool = Field(description="是否已结账")
 
 
-class ReportCell(_Row):
-    """报表的一个单元格。"""
+class ReportColumn(_Row):
+    """报表的一列。**列信息在顶层声明一次**，行里的单元格不再重复它。"""
 
     col_no: int = Field(description="列号")
     label: str = Field(description="列名")
     kind: str = Field(description="取数口径，如 YTD_AMOUNT 本年累计")
+    hidden: bool = Field(default=False, description="该列是否隐藏")
+    side: Optional[str] = Field(
+        default=None,
+        description="双栏表（资产负债表）里这一列属于哪一栏：LEFT 资产侧 / "
+                    "RIGHT 负债和所有者权益侧；单栏表为 null")
+
+
+class ReportCell(_Row):
+    """报表的一个单元格。
+
+    **列名与列口径不在这里重复** —— 它们在顶层 ``columns[]`` 里声明一次，
+    单元格只带列号与值。资产负债表是 33 行 × 8 列，逐格重复一遍列名与口径
+    会让一次返回胖上好几倍，而那些字对 agent 没有任何新信息。
+    """
+
+    col_no: int = Field(description="列号（对着顶层 columns[] 查列名与口径）")
     formula: Optional[str] = Field(
         default=None, description="该格的公式；只有 include_formula=true 时返回")
     value: Optional[str] = Field(default=None, description="算出来的值（两位小数的字符串）")
@@ -578,7 +671,11 @@ class ReportRow(_Row):
     """报表的一行。"""
 
     row_no: int = Field(description="行号")
-    label: str = Field(description="行标题")
+    label: str = Field(description="行标题（双栏表里是左栏那一侧的行名）")
+    right_label: str = Field(
+        default="",
+        description="右半侧的行名（资产负债表「负债和所有者权益」那一栏的项目名）；"
+                    "单栏表为空串")
     indent: int = Field(description="缩进层级")
     bold: bool = Field(description="是否加粗")
     hidden: bool = Field(description="是否隐藏")
@@ -610,6 +707,42 @@ class ReportNotice(_Row):
         default=None, description="涉及的金额（两位小数的字符串）")
 
 
+class ReportChecks(_Row):
+    """报表的**质量校验**结果。
+
+    **为什么要单独一块。** 报表最大的风险不是「报错」，是**算出一张看起来
+    完全正常、结论却是错的表**：模板引用的科目在这本账里不存在（公式按 0
+    计算）、资产总计与负债和所有者权益总计对不上、利润表净利润与同口径的
+    收支趋势对不上。这三件事以前只以一条 warning 的形式混在 ``notices[]``
+    里，而 ``errors`` 是空的 —— 不看 notices 的人会把错数当结论用。
+
+    所以校验结果**提到顶层**：每条都带机器可读的判据与差额数字，
+    agent 不用去翻公式就能判断这张表能不能用。
+    """
+
+    balanced: Optional[bool] = Field(
+        default=None,
+        description="资产负债表是否平（资产总计 = 负债和所有者权益总计）；"
+                    "模板没有平衡校验行时为 null")
+    difference: Optional[str] = Field(
+        default=None,
+        description="资产总计 − 负债和所有者权益总计（两位小数的字符串）")
+    difference_reason: Optional[str] = Field(
+        default=None,
+        description="差额的成因（如「未结转损益」）；无成因或未校验时为 null")
+    missing_subject_codes: list[str] = Field(
+        default_factory=list,
+        description="模板引用了、但本科目表里没有的科目编码（引用它们的公式按 0 计算）")
+    incompatible_subject_codes: list[str] = Field(
+        default_factory=list,
+        description="模板引用了、但科目类别与模板用法矛盾的编码"
+                    "（同码不同义：报表会静默取到另一个科目的数）")
+    profit_difference: Optional[str] = Field(
+        default=None,
+        description="利润表净利润 − 同口径收支趋势净额（两位小数的字符串）；"
+                    "不相等说明这份利润表没有覆盖本账的全部损益科目")
+
+
 class RenderReportResult(McpResult):
     """``render_report`` 的出参：渲染一张报表。"""
 
@@ -618,6 +751,16 @@ class RenderReportResult(McpResult):
 
     template: ReportTemplateRef = Field(description="模板信息")
     period: ReportPeriod = Field(description="报表所属期间")
+    quality: Optional[str] = Field(
+        default=None,
+        description="报表质量：OK 通过全部校验 / DEGRADED 有校验没过，"
+                    "**数字可能不完整或不对**（默认不返回行数据）。"
+                    "出错时为 null —— 那张表压根没渲染出来")
+    checks: ReportChecks = Field(
+        default_factory=ReportChecks, description="质量校验明细")
+    columns: list[ReportColumn] = Field(
+        default_factory=list,
+        description="列定义（**声明一次**）；行里的单元格只带列号与值")
     rows: list[ReportRow] = Field(default_factory=list, description="报表行")
     carry_forward_excluded: bool = Field(description="是否已排除结转凭证")
     carry_forward_period_amount: Optional[str] = Field(
@@ -661,7 +804,7 @@ class FundLineRow(_Row):
     purpose: str = Field(default="", description="银行用途/附言")
     counterparty_name: str = Field(default="", description="对方户名")
     counterparty_account: str = Field(default="", description="对方账号")
-    status: str = Field(default="", description="现有对账状态：OPEN/POSTED/IGNORED/REVIEW")
+    status: str = Field(default="", description="银行流水处理状态：OPEN 待处理 / POSTED 已关联凭证（不代表凭证已记账）/ IGNORED 已忽略 / REVIEW 待复核")
     before_balance: Optional[str] = Field(default=None, description="交易前余额；共享卡可用")
     ownership: str = Field(default="", description="共享卡归属状态：MANUAL/PRESCREENED/UNASSIGNED/CONFLICT")
     owner_book_id: Optional[int] = Field(default=None, description="共享卡归属账套 id")
@@ -673,6 +816,15 @@ class FundLineRow(_Row):
     source_statement_ids: list[int] = Field(default_factory=list, description="来源对账单 id")
     source_count: int = Field(default=0, description="这笔交易由多少份来源构成")
     sources: list[FundLineSource] = Field(default_factory=list, description="可追溯来源")
+
+
+    @model_serializer(mode="wrap")
+    def _omit_empty_ownership(self, handler):
+        data = handler(self)
+        for key in ("ownership", "owner_book_id", "owner_name", "reconciled"):
+            if data.get(key) is None or data.get(key) == "":
+                data.pop(key, None)
+        return data
 
 
 class FundLineSummary(_Row):
@@ -735,6 +887,7 @@ class FundLineResult(McpResult):
     total: int = Field(description="去重后的资金线交易总数")
     page: int = Field(description="当前页")
     page_size: int = Field(description="每页条数")
+    order: str = Field(default="asc", description="rows 的交易顺序：asc 正序 / desc 倒序；不改变全范围余额链")
     rows: list[FundLineRow] = Field(default_factory=list, description="当前页银行流水")
     summary: FundLineSummary = Field(description="全范围资金线汇总")
     issues: list[FundLineIssue] = Field(default_factory=list, description="资金线异常与无法校验项")
@@ -753,6 +906,9 @@ class FundSource(_Row):
     subject_id: Optional[int] = Field(default=None, description="单账套资金卡对应的科目 id")
     subject_code: str = Field(default="", description="单账套资金卡对应的科目编码")
     subject_name: str = Field(default="", description="单账套资金卡对应的科目名")
+    subject_year: Optional[int] = Field(default=None, description="单账套资金卡代表科目所属年度")
+    has_statement: Optional[bool] = Field(default=None, description="普通账户是否导入过对账单；共享卡未统计时为 null")
+    statement_note: str = Field(default="", description="普通账户：已导入对账单 / 未导入对账单")
     member_book_count: int = Field(default=0, description="组成这张资金卡的账套数")
     members: list[dict[str, Any]] = Field(default_factory=list, description="共享卡的成员账套与登记科目")
 
@@ -882,13 +1038,16 @@ __all__ = [
     "FundSource", "FundSourceListResult",
     "IncomeExpenseTrendResult",
     "LatestPaymentResult", "LedgerBalanceResult", "ListBooksResult",
-    "ListPeriodsResult", "McpResult", "PaymentRecord", "PeriodRow",
-    "RenderReportResult", "ReportCell", "ReportPeriod", "ReportRow",
+    "ListPeriodsResult", "McpResult", "PaymentRecord", "PeriodBalanceRow",
+    "PeriodRow",
+    "RenderReportResult", "ReportCell", "ReportChecks", "ReportColumn",
+    "ReportPeriod", "ReportRow",
     "ReportTemplateRef", "SearchVouchersResult", "SharedCardBrief",
     "SharedCardCandidate", "SharedCardCandidateRow", "SharedCardCandidatesResult",
     "SharedCardLedgerLineResult", "SharedCardLedgerRow", "SharedCardMember",
     "SharedCardReconcileResult",
     "SubjectRef", "SubjectRow",
+    "SummaryAmount",
     "TrendPoint", "TrendYoy", "VoucherEntryRow", "VoucherGroupRow",
     "VoucherGroupTotals", "VoucherRow", "YearProgress",
 ]

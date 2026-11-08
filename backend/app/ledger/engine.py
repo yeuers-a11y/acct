@@ -98,6 +98,23 @@ from app.models.book import book_first_ord
 ZERO = Decimal("0")
 
 
+def _period_copy(p: Period) -> Period:
+    """复制一行期间：**脱离会话**的副本。
+
+    跨请求缓存里存的是副本，不是会话里那一份 —— 会话里那一份会被调用方
+    改（结账要写 ``locked``），也会在只读会话回滚时被**过期**（属性一读
+    就 ``DetachedInstanceError``）。副本两样都不沾：改它不落库，回滚也
+    不会让它失效。
+
+    期间行没有懒加载关系被用到（``Period.book`` 全项目无人访问），所以
+    只带列属性就够。
+    """
+    return Period(id=p.id, book_id=p.book_id, year=p.year, month=p.month,
+                  ord=p.ord, locked=p.locked, version=p.version,
+                  closed_at=p.closed_at, closed_by=p.closed_by,
+                  created_at=p.created_at, updated_at=p.updated_at)
+
+
 def shared(kind: str, key: Any):
     """取某个跨请求缓存。
 
@@ -285,12 +302,19 @@ class LedgerEngine:
             key = ("periods",) + self._key_salt
 
             def produce() -> dict[int, Period]:
-                return {
-                    p.ord: p for p in self.db.scalars(
-                        select(Period).where(Period.book_id == self.book_id)
-                        .order_by(Period.ord)
-                    ).all()
-                }
+                rows = self.db.scalars(
+                    select(Period).where(Period.book_id == self.book_id)
+                    .order_by(Period.ord)
+                ).all()
+                # **进缓存的是副本，不是会话里那一份。**
+                #
+                # 这份缓存要活过请求，而只读会话（MCP）结束时会**回滚** ——
+                # 回滚把会话里的实例**过期**，属性一读就
+                # ``DetachedInstanceError``：同一个账套第二次查区间余额
+                # 直接 500。会话里那一份还得留给调用方改（结账要写
+                # ``locked``），所以复制一份：副本与会话无关，回滚不会让它
+                # 失效，调用方改动也不会把缓存里的值带偏。
+                return {p.ord: _period_copy(p) for p in rows}
 
             self._period_map_cache = shared("periods", key).get_or_set(key, produce)
         return self._period_map_cache

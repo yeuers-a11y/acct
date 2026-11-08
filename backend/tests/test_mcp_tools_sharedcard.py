@@ -290,7 +290,7 @@ def test_读别人的卡读不到(shared, client, auth, ctx, admin_user, plain_u
 
     # 1) 没有插件授权时，清单仍返回用户有权查看的普通账户，并注明共享卡不可用。
     ungranted = _call(detail.list_fund_sources, ctx=other_ctx)
-    assert any("插件当前不可用" in note for note in ungranted["notes"]), ungranted
+    assert any("共享卡对账功能未启用或当前账号不可用" in note for note in ungranted["notes"]), ungranted
     assert f"shared_card:{card_id}" not in [item["id"] for item in ungranted["sources"]]
 
     # 2) 给了插件授权之后，他能进插件了 —— 但**这张卡不是他的**。

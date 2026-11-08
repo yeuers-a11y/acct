@@ -213,8 +213,16 @@ def test_期初页加载再保存不会删掉停用科目的期初(client, auth,
     # 提交 signed 而不是 amount：响应里 amount 是**绝对值**，
     # 方向在 side/signed 里（前端 OpeningBalance.vue 的 signedOf 同理）。
     # 用 amount 会把贷方余额洗成借方，一进去就「试算不平」。
+    #
+    # **只提交末级科目、且只提交有余额的** —— 与前端 ``OpeningBalance.vue``
+    # 里 ``save()`` 的过滤条件一字不差（``s.is_leaf && amountOf(s) !== 0n``）。
+    # 期初只记在末级上：响应里那些上级行是下级的合计，``set_openings`` 一律拒收
+    # （审查 F18，``tests/test_openings.py::test_non_leaf_subject_rejected``
+    # 钉着这条）。把它们一起发过去只会换一个 400 回来，测的就不是本用例
+    # 的那件事了 —— 本用例要答的是「停用科目的期初能不能活过一次往返」。
     payload = [{"subject_id": s["id"], "amount": s["signed"]}
-               for s in body["subjects"]]
+               for s in body["subjects"]
+               if s["is_leaf"] and Decimal(s["signed"]) != 0]
 
     r2 = client.post(f"/api/books/{book.id}/periods?period_id={p1.id}",
                      json=payload, headers=auth)
