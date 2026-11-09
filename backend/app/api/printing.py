@@ -1851,7 +1851,10 @@ def export_report(book_id: int, template_id: int, period_id: int,
     payload["name"] = tpl.name
     data = xl.report_excel(payload, book_name=book.name)
     return Response(content=data, media_type=XLSX_MIME,
-                    headers={"Content-Disposition": _filename(f"{tpl.name}_{period.code}.xlsx")})
+                    # 文件名带**企业名**（用户 2026-11-09 批注）：同一个企业
+                    # 多本账套时，下载目录里一眼认得出是哪家公司的哪张表。
+                    headers={"Content-Disposition": _filename(
+                        f"{book.company_name}_{tpl.name}_{period.code}.xlsx")})
 
 
 @router.get("/detail-ledger.xlsx")

@@ -1,8 +1,11 @@
-"""报表打印件与 Excel 导出件必须带上口径说明（审计 F08）。
+"""报表**打印件**必须带上口径说明（审计 F08）；**Excel 导出件不带**。
 
 原症状：网页上有「损益列已排除结转凭证」「模板引用的编码不存在」的提示，
 打印出来 / 导出去的纸上却一个字都没有 —— 结转过的那个月，纸面利润表与
 总账差一笔结转凭证，没有任何解释；缺科目的格子就是 0.00。
+
+**2026-11-09 用户批注**：导出的 Excel 只保留「那张表」，表尾的「口径说明：」
+一段不要了（页面上仍然显示、打印件仍然带 —— 纸面上还是要能解释差额）。
 
 本文件只测两个**纯渲染函数**（不碰数据库）：
 ``app.printing.excel.report_excel`` 与 ``app.printing.template.render_table_page``。
@@ -63,22 +66,17 @@ def _html(payload):
 # ---------------------------------------------------------------- Excel
 
 
-def test_excel_表尾带出结转与缺科目两条提示():
+def test_excel_导出件不带口径说明():
+    """导出件只要「那张表」（用户 2026-11-09 批注）。"""
     texts = _excel_texts(_payload([CARRY, MISSING]))
-    assert "口径说明：" in texts
-    assert any("已排除结转凭证" in t for t in texts), texts
-    assert any("9999" in t for t in texts), texts
+    assert "口径说明：" not in texts, texts
+    assert not any("已排除结转凭证" in t for t in texts), texts
+    assert not any("9999" in t for t in texts), texts
 
 
-def test_excel_没有提示时不凭空加口径说明():
+def test_excel_没有提示时也不多出说明():
     texts = _excel_texts(_payload([]))
     assert "口径说明：" not in texts
-
-
-def test_excel_提示文本按纯文本写出_不会变成公式():
-    # 用户可控文本以 = 开头时，_text 会加前导单引号，Excel 不当公式执行。
-    texts = _excel_texts(_payload([{**CARRY, "text": "=HYPERLINK(\"http://x\")"}]))
-    assert any(t.startswith("'=") for t in texts), texts
 
 
 # ---------------------------------------------------------------- HTML

@@ -118,6 +118,17 @@ FONT_CELL_BOLD = Font(name="宋体", size=12, bold=True)
 #: 那是全表唯一比正文还小的一批字。统一成宋体 12pt。
 FONT_TEXT = Font(name="宋体", size=12)
 
+#: 错误清单那几行（公式错误）。同样是宋体 12pt，只是红的。
+FONT_ERROR = Font(name="宋体", size=12, color="CC0000")
+FONT_ERROR_BOLD = Font(name="宋体", size=12, bold=True, color="CC0000")
+
+#: 报表导出的版式（用户 2026-11-09 批注「资产负债表导出格式调整一下」）：
+#: 第一行是标题，22pt / 行高 30；**除第一行外**每行 12pt / 行高 20。
+#: 以前表体落回 openpyxl 默认（Calibri 11pt、行高随内容），整张表大小不一。
+REPORT_TITLE_FONT = Font(name="宋体", size=22, bold=True)
+REPORT_TITLE_HEIGHT = 30
+REPORT_ROW_HEIGHT = 20
+
 
 def _propagate_merged_borders(ws) -> None:
     """把合并区的框线补到合并区外圈的**每一段边**上。
@@ -995,18 +1006,19 @@ def report_excel(payload: dict, *, book_name: str) -> bytes:
     _check_size("报表", len(rows))
 
     ws["A1"] = _text(name)
-    ws["A1"].font = Font(name="宋体", size=16, bold=True)
+    ws["A1"].font = REPORT_TITLE_FONT
     # 标题合并宽度 = **实际数据列数**。原来是 max(len(cols), 1)，那个 +1 是当初
     # 「可能一列都没有」时的兜底，代价是列数为 8 的双栏表会把标题格多并一格，
     # 标题跑出表体范围（Excel 里表现为标题盖住表头右侧）。
     last_col = len(cols) or 1
     ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=last_col)
     ws["A1"].alignment = CENTER
-    ws.row_dimensions[1].height = 30
+    ws.row_dimensions[1].height = REPORT_TITLE_HEIGHT
 
     ws.merge_cells(start_row=2, start_column=1, end_row=2, end_column=last_col)
     ws["A2"] = _text(f"{book_name} · 期间 {payload['period']}")
     ws["A2"].alignment = CENTER
+    ws["A2"].font = FONT_CELL
 
     # 每个报表列落在**自己那一列**，不整体右移。原来是「第 1 列写行标签，
     # 之后 enumerate(cells, start=2)」：会小企01表有 8 个报表列、其中 2 个是
@@ -1041,7 +1053,7 @@ def report_excel(payload: dict, *, book_name: str) -> bytes:
     for idx, col in enumerate(cols, start=1):
         ws.column_dimensions[get_column_letter(idx)].width = col.get("width", 120) / 7
         c = ws.cell(row=r, column=idx, value=_text(col["label"]))
-        c.font = Font(bold=True)
+        c.font = FONT_CELL_BOLD
         c.alignment = CENTER
         c.border = HEADER_BOX
 
@@ -1088,7 +1100,7 @@ def report_excel(payload: dict, *, book_name: str) -> bytes:
                     depth = 0
                 c = ws.cell(row=r, column=idx, value=_text("　" * depth + str(label)))
                 c.alignment = LEFT
-                c.font = Font(bold=bold)
+                c.font = FONT_CELL_BOLD if bold else FONT_CELL
                 c.fill = cell_fill
             elif kind == REPORT_LINE_NO:
                 # 行次是法定固定编号，写成字符串：openpyxl 见到纯数字字符串无所谓，
@@ -1096,33 +1108,32 @@ def report_excel(payload: dict, *, book_name: str) -> bytes:
                 no = style.get("line_right" if side else "line_left")
                 c = ws.cell(row=r, column=idx, value="" if no is None else str(no))
                 c.alignment = CENTER
-                c.font = Font(bold=row_bold)
+                c.font = FONT_CELL_BOLD if row_bold else FONT_CELL
             else:
                 value = (cells_by_no.get(col.get("col_no")) or {}).get("value")
                 c = ws.cell(row=r, column=idx, value=_num(value))
                 c.alignment = RIGHT
                 c.number_format = "#,##0.00"
-                c.font = Font(bold=row_bold or bool(row.get("bold")))
+                c.font = FONT_CELL_BOLD if (row_bold or bool(row.get("bold"))) else FONT_CELL
             c.border = BOX
 
     if payload.get("errors"):
         r += 2
-        ws.cell(row=r, column=1, value="公式错误：").font = Font(bold=True, color="CC0000")
+        ws.cell(row=r, column=1, value="公式错误：").font = FONT_ERROR_BOLD
         # 错误清单不截断：JSON 通道（api/reports.py）和 HTML 通道都给出全量，
         # 这里若只写前 20 条，Excel 上其余出错格就被静默藏起来了。
         for i, e in enumerate(payload["errors"]):
-            ws.cell(row=r + i + 1, column=1, value=_text(e)).font = Font(color="CC0000")
+            ws.cell(row=r + i + 1, column=1, value=_text(e)).font = FONT_ERROR
 
-    # 口径说明（审计 F08）：结转口径、缺科目提示不能只留在网页上。纸上/文件上
-    # 同一张表差一笔结转凭证、缺科目的格子印成 0.00，却没有一句话解释 ——
-    # 交出去的数就与账面数对不上。notices 是 evaluate() 的数据契约，这里原样
-    # 带出；_text 保证用户可控文本不会在 Excel 里变成可执行公式。
-    notices = [n for n in (payload.get("notices") or []) if isinstance(n, dict)]
-    if notices:
-        r += 2
-        ws.cell(row=r, column=1, value="口径说明：").font = Font(bold=True)
-        for i, notice in enumerate(notices, start=1):
-            ws.cell(row=r + i, column=1, value=_text(notice.get("text", "")))
+    # **导出件不再带「口径说明」**（用户 2026-11-09 批注）：表尾那一段
+    # 「口径说明：……」是给纸上/文件看的话，导出的 Excel 只需是那张表。
+    # 口径提示仍在**页面**上（notices 告警条）与**打印件**上
+    # （``app.printing.template.render_table_page``），两处都没动。
+
+    # 行高：除第一行外一律 20（用户 2026-11-09 批注）。第 3 行是空行，
+    # 也一起定高 —— 否则表头与数据行之间那段留白会随内容忽高忽低。
+    for row_idx in range(2, ws.max_row + 1):
+        ws.row_dimensions[row_idx].height = REPORT_ROW_HEIGHT
 
     return _to_bytes(wb)
 
