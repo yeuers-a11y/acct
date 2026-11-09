@@ -262,16 +262,39 @@ await check('光标跟着刚敲的数走到末尾', await caretAt(), at(11))
 
 // 光标紧贴着小数点时按退格：抹掉的得是角分，不是那个点本身
 // （只删小数点的话 200.00 就成了 20000 —— 金额凭空大一百倍，还会被自动保存存进账）
+// 而角分里那两个补出来的零**删了也不改数**（200.00 → 200.0，屏幕还是 200.00）：
+// 零位要跳过 —— 一下删掉一位**真的**（用户 2026-11-09）。
 await retype('200.00')
 await clickAt(0.98)
 await page.keyboard.press('ArrowLeft'); await page.keyboard.press('ArrowLeft'); await sleep(250)
 await check('挪到元/角之间（紧贴小数点后头）', await caretAt(), at(9))
 await page.keyboard.press('Backspace'); await sleep(350)
-await check('退格删的是十分位那一位，小数点不能单独没', await val(), '200.0')
+await check('退格：跳过补出来的零，一下删掉一位整数（绝不出现 20000）', await val(), '20.00')
+await check('退格后光标停在删掉的那一位上（不是甩到末尾）', await pos(), 3)
 await page.keyboard.press('Backspace'); await sleep(350)
-await check('再按一次：角分连小数点一起抹掉（退出小数模式），但绝不出现 20000', await val(), '200')
+await check('再按一次：又删一位整数', await val(), '2.00')
+await page.keyboard.press('Backspace'); await sleep(350)
+await check('再按一次：整格空了', await val(), '')
+// val() 读的是 document.activeElement.value：焦点跑掉时它对任何元素都返回 '' ，
+// 所以「空了」得跟「焦点还在金额格」一起断言，否则这条什么也没证明
+await check('空了以后焦点还在金额格', await page.evaluate(
+  () => document.activeElement === document.querySelector('.td-amt.d .amt-input')), true)
 await page.keyboard.press('Delete'); await sleep(350)
-await check('再按删除也还是 200', await val(), '200')
+await check('整格空了，按删除还是空', await val(), '')
+// 前删撞上小数点：删的是**右边那一整段小数**（200.00 → 200，金额不变），
+// 不是把整数位啃掉一位（那一下就少了十倍）
+await retype('200.00')
+await clickAt(0.818)                    // 点元位右缘 = 光标正好压在小数点上
+await check('光标压在小数点上', await pos(), 3)
+await page.keyboard.press('Delete'); await sleep(350)
+await check('前删撞上小数点：抹掉整段小数，金额不变', await val(), '200')
+// Shift+← 从角位那头选过来的就是那个小数点：浏览器默认只删那个点
+// （1234.56 → 123456，金额大一百倍），这里得连整段小数一起抹。
+await retype('1234.56')
+await page.keyboard.press('.'); await sleep(200)          // 进「重打角分」，光标落角位
+await page.keyboard.press('Shift+ArrowLeft'); await sleep(150)
+await page.keyboard.press('Backspace'); await sleep(350)
+await check('选中小数点再删：连小数一起抹，金额不变', await val(), '1234')
 await retype('1234.56')
 await page.locator('.toolbar input').first().click(); await sleep(300)
 await check('金额落格 亿千百十万千百十元角分',
@@ -329,10 +352,9 @@ await check('接着敲小数点，角位接上、没打上的那位补 0',
   (await rows().first().locator('.td-amt.d .amt-cell').allTextContents()).join('|'),
   ' | | | | |2|3|3|2|5|0')
 // ---- 小数输入模式（用户 2026-11-02）----
-// ① 点角分那一段 → 直接进小数填写。角分那两位是**显示时补出来的 00**，
-//    点它进不去小数位：光标只能停在整数末尾，敲的数就长在整数后头
-//    （2332 敲 5 变成 23325 —— 差十倍，「我输入的数字翻了10倍」就是它）。
-// ② 敲「.」→ 立即进小数模式（空格子敲「.」以前连点都留不住）。
+// ① 敲「.」→ 立即进小数模式（空格子敲「.」以前连点都留不住）。
+//    **点角分那一段不再进小数模式**（用户 2026-11-09：「太容易进小数输入了，
+//    必须按小数点后才能进入小数输入」）：点哪儿都只挪光标。
 // ③ 小数位是「两位一格的窗口」：末尾接着敲，新敲的数从后往前顶（0.3567 → 0.67）。
 // ④ 小数模式里按删除键：先删角位那一位，**还留在小数模式里**；再按一次才退出。
 {
@@ -340,10 +362,32 @@ await check('接着敲小数点，角位接上、没打上的那位补 0',
   await retype('2332')
   await clickAt(0.86)                       // 点角位那一格
   await page.keyboard.type('5'); await sleep(350)
-  await check('点角位 → 接着敲的数落角位（不是接在整数后头）', await val(), '2332.5')
-  await check('点角位 → 角位接上、没打上的那位补 0',
+  await check('点角位不再进小数模式（必须按小数点）', await val(), '23325')
+  await retype('2332')
+  await page.keyboard.press('.'); await sleep(300)
+  await page.keyboard.type('5'); await sleep(350)
+  await check('按「.」才进小数模式：接着敲的数落角位', await val(), '2332.5')
+  await check('角位接上、没打上的那位补 0',
     (await rows().first().locator('.td-amt.d .amt-cell').allTextContents()).join('|'),
     ' | | | | |2|3|3|2|5|0')
+
+  // 按「.」**改角位**：框里已经有小数点时，光标落在**角位与分位之间**——
+  // 敲进去的数**换掉角位**、分位原样留着（跟以前点角位那一格是一个落点）。
+  // 落在角位**前头**就反了：那个数会把角位顶到分位、分位再被顶掉 ——
+  // 「1234.56」按「.」再敲 9 得「1234.95」（角位还是 5、分位成了 5），
+  // 而不是「1234.96」。金额错一位，离开格子还会自动保存存进账里。
+  await retype('1234.56')
+  await page.keyboard.press('.'); await sleep(300)
+  await check('按「.」不动数（只挪光标、开小数模式）', await val(), '1234.56')
+  await page.keyboard.type('9'); await sleep(400)
+  await check('按「.」改角位：角位换掉、分位留着（1234.56 → 1234.96）', await val(), '1234.96')
+  await check('改角位不弹「小数只到分」的提示',
+    await page.locator('.el-message:has-text("小数只到分")').count(), 0)
+  await check('改角位后落格也对（角分是 9 和 6）',
+    (await rows().first().locator('.td-amt.d .amt-cell').allTextContents()).join('|'),
+    ' | | | | |1|2|3|4|9|6')
+  await page.keyboard.type('0'); await sleep(400)
+  await check('第二个数换掉分位（1234.96 → 1234.90）', await val(), '1234.90')
 
   await fillAmt(amtCell, ''); await sleep(300)
   await page.keyboard.type('.'); await sleep(350)

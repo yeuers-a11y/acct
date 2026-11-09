@@ -52,8 +52,8 @@ import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import AmountCells from './AmountCells.vue'
 import {
-  amountInputText, caretBoundary, inspectAmount, MAX_INT_DIGITS,
-  sanitizeAmount, sanitizeAmountDetailed, toggleAmountSign,
+  amountDelete, amountInputText, amountRedoDec, caretBoundary, inspectAmount, MAX_INT_DIGITS,
+  normalizeAmountText, sanitizeAmount, sanitizeAmountDetailed, toggleAmountSign,
 } from '@/utils/amountGrid'
 
 const props = defineProps({
@@ -149,15 +149,27 @@ const shown = computed(() => {
 /**
  * 「小数输入模式」：**下一个数字直接落角位**。
  *
- *  这一格的角分两位**是显示时补出来的**（整数也摆成 2332.00），
- *  框里那串字未必有那个小数点。点角分那一段（红线右边）时，框里没有点，
- *  光标只能停在整数末尾 —— 接着敲的数就长在整数后头：敲 5 变成 23325，
- *  人要的是 2332.50，**差十倍**（用户 2026-11-02：「我输入的数字翻了10倍」）。
+ *  进去的路**只有一条**：按小数点「.」。
  *
- *  所以点角分那一段时先把「下一键当角位」记下来（armed），
- *  敲小数点也是同一件事 —— 一敲「.」就进小数模式，角位等着人敲。
+ *  这一格的角分两位**是显示时补出来的**（整数也摆成 2332.00），
+ *  框里那串字未必有那个小数点。点角分那一段进小数模式太容易了 ——
+ *  手一碰就进去，人想改整数位时却进了小数位（用户 2026-11-09：
+ *  「太容易进小数输入了，改一下，必须按小数点后才能进入小数输入」）。
+ *  所以点哪儿都只挪光标，**不**改模式；「.」才是那把钥匙。
  */
 let armed = false
+
+/**
+ * 按「.」**改角位**：这一格的小数位正在被**重打**。
+ *
+ *  存的是人已经敲进去的那几位小数（'9'、'96'…），null = 不在重打。
+ *
+ *  为什么不能靠浏览器原生插入：原生插入会把小数位撑成三位
+ *  （「1234.56」在角位后头插一个 9 → 「1234.596」），再按「小数只到分」
+ *  从**后头**丢 —— 丢掉的正是分位，角位还是原来那个（用户 2026-11-09：
+ *  「1234.56」按「.」再敲 9 要的是 1234.96，不是 1234.59）。
+ */
+let redoDec = null
 
 /** 这次聚焦是鼠标点进来的吗。mousedown 先于 focus，所以这里分得出两条路 */
 let byMouse = false
@@ -189,6 +201,13 @@ function caretToDecimal() {
 }
 function onInput(e) {
   const typed = e.target.value
+  // 粘贴、拖放、输入法上屏都**不走 keydown**：那份「重打角分」的记性到这儿就作废。
+  // 不然右键粘一个数进来，下一键还按上次的重打位置改角位，数就错位了。
+  // （这一格自己调 onInput 时递的是不带 inputType 的假事件 —— 那几路要留着状态。）
+  if (e.inputType) {
+    armed = false
+    redoDec = null
+  }
   // 「=」不是金额，是一句指令：把这一格补成让整张凭证平掉的那个数。
   // 它不能落进格子里，所以这里不让它变成值 —— 把输入框恢复原样，
   // 具体补多少由外面按借贷差额算（这一格只知道有个人在这儿点了「=」）。
@@ -249,6 +268,10 @@ function onInput(e) {
 function onClick(e) {
   const inp = el.value
   if (!inp) return
+  // 点哪儿都**不**进小数模式（用户 2026-11-09）：点整数位就是整数位，
+  // 点角分也只是把光标挪过去 —— 要改角分得先按「.」。
+  armed = false
+  redoDec = null
   const s0 = inp.selectionStart ?? 0
   if ((inp.selectionEnd ?? s0) !== s0) { firstClick = false; return }  // 拖选/双击选词：别动
   // 还没聚焦时第一次点进来：不管点在哪一格，光标都落在元/角之间。
@@ -258,10 +281,6 @@ function onClick(e) {
     caretToDecimal()
     return
   }
-  const r = inp.getBoundingClientRect()
-  // 点在角分那一段（红线右边 = 9/11 处）而这一格还没有小数点：
-  // 把「下一键落角位」记下来 —— 不然接着敲的数就长在整数后头（差十倍）。
-  armed = (e.clientX - r.left) / r.width > 9 / 11 && !sanitizeAmount(inp.value).includes('.')
   const p = posFromX(e.clientX)
   inp.setSelectionRange(p, p)
   syncSelection()
@@ -287,16 +306,6 @@ function posFromX(clientX) {
   return Math.max(0, Math.min(p, v.length))
 }
 
-/**
- * 退格/删除不许只吃掉那个小数点。
- *
- *  点格子时光标落在元/角之间，也就是**紧贴在小数点后面**（老数据存回来是「200.00」，
- *  角分两位是它自带的）。这时候按一下退格，默认行为会把小数点删掉：
- *  「200.00」→「20000」，金额凭空大了一百倍，还被自动保存存进账里。
- *
- *  所以光标紧贴小数点时的退格/删除，一并把小数点和它后面的小数删干净 ——
- *  人想抹的本来就是「那角分」，不是「那个点」。
- */
 /**
  * 按一下负号：整格翻负号。
  *
@@ -326,17 +335,30 @@ function onKeydown(e) {
   if (e.key === '-') {
     e.preventDefault()
     armed = false
+    redoDec = null
     toggleSign()
     return
   }
 
-  // 小数点：**一敲就进小数模式**（角位等着人敲）。
+  // 小数点：**一敲就进小数模式**（角位等着人敲）——
+  // 这是进小数模式的**唯一**入口（用户 2026-11-09：「必须按小数点后才能进入
+  // 小数输入」；点角分那一段就进太容易了，人想改整数位却进了小数位）。
   // 空格子敲「.」以前连点都留不住（净化把「.」当成没数，整个抹掉），
   // 于是要填角分还得先敲个 0 垫着 —— 白白多一个键，还多一个「0」在那儿晃眼。
   if (e.key === '.') {
     e.preventDefault()
     const v = inp.value
-    if (v.includes('.')) return          // 已经有小数点了：不加第二个点
+    const dot = v.indexOf('.')
+    if (dot !== -1) {
+      // 已经有小数点了：按「.」= 「我要改角分了」——
+      // 小数位**重打**：头一个数换掉角位，第二个数换掉分位。
+      // 框里那个点不能删：删了就成了「20000」（金额凭空大一百倍）。
+      redoDec = ''
+      armed = true
+      inp.setSelectionRange(dot + 1, dot + 1)   // 光标落在角位那一头
+      syncSelection()
+      return
+    }
     const base = v === '' ? '0.' : v === '-' ? '-0.' : v + '.'
     inp.value = base
     inp.setSelectionRange(base.length, base.length)
@@ -346,13 +368,27 @@ function onKeydown(e) {
   }
 
   // 小数输入模式：这个数字直接落**角位**，不是接在整数后头。
-  if (armed && /^[0-9]$/.test(e.key)) {
+  // 全角数字（输入法里常这样打出来）先折成半角再认：不然它绕过这条规矩，
+  // 被浏览器原生插入 —— 重打角分就落到了分位（要 1234.96，得 1234.95）。
+  const digit = normalizeAmountText(e.key)
+  if (armed && /^[0-9]$/.test(digit)) {
     // 空格子先敲个 0（0.35 的写法）：这个 0 落**元位**，小数模式留着 ——
     // 下一个数才是角位。要是把这个 0 也塞进角位，就成了 0.03，不是 0.35。
-    if (e.key === '0' && inp.value === '') return
-    armed = false
+    if (digit === '0' && inp.value === '') return
     const v = inp.value
     const dot = v.indexOf('.')
+    // 按「.」**重打角分**：头一个数换掉角位，第二个数换掉分位。
+    if (redoDec !== null) {
+      const next = amountRedoDec(v, redoDec, digit)
+      if (next == null) return        // 不该发生：重打模式里框里一定有小数点
+      redoDec += digit
+      e.preventDefault()
+      inp.value = next
+      inp.setSelectionRange(next.length, next.length)
+      onInput({ target: inp })
+      return
+    }
+    armed = false
     // 值里已经有小数、且光标就落在小数那一段 → **浏览器默认的插入**正落对了地方
     // （插在光标上 = 落在角位/分位），不用自己造点、也不用接在最后头 ——
     // 接在最后头会把这一个数顶到分位上去（角位空着，分位反倒是新的）。
@@ -360,13 +396,14 @@ function onKeydown(e) {
     if (dot !== -1 && (inp.selectionStart ?? 0) > dot) return
     e.preventDefault()
     const base = v.includes('.') ? v : v === '' ? '0.' : v === '-' ? '-0.' : v + '.'
-    const next = base + e.key
+    const next = base + digit
     inp.value = next
     inp.setSelectionRange(next.length, next.length)
     onInput({ target: inp })
     return
   }
   armed = false   // 别的键：这一下不是小数模式
+  redoDec = null  // 重打角分也就到此为止
 
   // 光标走到这一头的边界上，方向键就**出格**：← 出到左边那一格，→ 出到右边那一格。
   //
@@ -384,38 +421,19 @@ function onKeydown(e) {
   }
 
   if (e.key !== 'Backspace' && e.key !== 'Delete') return
-  const v = inp.value
-  const dot = v.indexOf('.')
-  if (dot === -1) return
   const s = inp.selectionStart ?? 0
-  if (s !== (inp.selectionEnd ?? s)) return          // 有选区：按默认的来
-  // 光标压在**角位那一头**（紧贴小数点后头）：删的就是**十分位**那一位。
-  // 退格（macOS 的 ⌫ —— 人嘴里的「删除键」）与前删在这一头是**同一件事**。
-  //
-  // 角分还有两位 → **只删十分位那一位**：小数点留着，**还留在小数模式里**；
-  // 只剩一位（或者一位都不剩）→ 才连小数位一起抹掉，退出小数模式。
-  // 「删掉十分位」与「退出小数模式」**不许是同一下**（用户 2026-11-02：
-  // 「删除十分位数据后，要再点击一次删除键才能退出小数输入模式」——
-  // 之前这条只做在前删键上，退格走的是老规矩，一下就把整个小数位抹了）。
-  const inJiao = s === dot + 1
-  // 光标压在**小数点前头**：前删会把小数点吃掉（「200.00」→「20000」，
-  // 金额凭空大了一百倍）。这一处照旧：连小数位一起抹掉。
-  const beforeDot = e.key === 'Delete' && s === dot
-  if (!inJiao && !beforeDot) return
-  if (inJiao && v.length - dot - 1 >= 2) {
-    // 只删十分位那一位。
-    // **不能走默认行为**：退格删的是**光标前头**那一位 —— 那是小数点，
-    // 「200.00」会变成「20000」（金额凭空大一百倍）。
-    e.preventDefault()
-    inp.value = v.slice(0, dot + 1) + v.slice(dot + 2)
-    inp.setSelectionRange(dot + 1, dot + 1)
-    armed = true          // 小数模式还在：接着敲的数仍落在角位
-    onInput({ target: inp })   // onInput 读的是 e.target，这里直接把框本身当 target 递进去
-    return
-  }
+  // 小数那一段的删除规矩全在 utils/amountGrid.js 里（一份规矩，两处用）：
+  //  · 角位那一头删的是**十分位**，删掉**还留在小数模式里**（用户 2026-11-02）；
+  //  · **退格的零位要跳过**（用户 2026-11-09）：角分里补出来的零删了也不改数，
+  //    「200.00」按一下退格屏幕还是「200.00」—— 一下就该删掉一位真的。
+  //  · 小数点**绝不能单独没**（「200.00」→「20000」，金额凭空大一百倍）——
+  //    折叠光标撞上点是，Shift+← 选中那个点再删也是。
+  const del = amountDelete(inp.value, s, e.key, inp.selectionEnd ?? s)
+  if (!del) return                       // 不归它管：按浏览器默认的来
   e.preventDefault()
-  inp.value = v.slice(0, dot)
-  inp.setSelectionRange(dot, dot)
+  if (inp.value !== del.value) inp.value = del.value
+  inp.setSelectionRange(del.pos, del.pos)
+  armed = del.armed
   onInput({ target: inp })     // onInput 读的是 e.target，这里直接把框本身当 target 递进去
 }
 
@@ -423,6 +441,7 @@ function onBlur() {
   byMouse = false        // 走了就把「刚才是鼠标点进来的」作废，别留给下一次键盘聚焦
   firstClick = false
   armed = false          // 这一格的事到这儿为止，别把「小数模式」留给下一格
+  redoDec = null         // 「重打角分」也是这一格的事
   focused.value = false
   caret.value = -1
   sel.value = null

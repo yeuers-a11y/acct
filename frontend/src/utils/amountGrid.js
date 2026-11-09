@@ -41,7 +41,7 @@ export const MAX_DEC_DIGITS = 2
  * Excel / PDF 复制来的）。把它们认回来，是净化该干的事；把别人写的数字
  * 悄悄扔掉，才是最贵的那种错。
  */
-function normalizeAmountText(raw) {
+export function normalizeAmountText(raw) {
   return raw
     // 全角数字 ０-９ → 0-9
     .replace(/[\uFF10-\uFF19]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xFEE0))
@@ -162,7 +162,11 @@ export function sanitizeAmountDetailed(v, opts = {}) {
     // 「末尾接着敲」的多出来的位是**让位**给后面敲的（老规矩那样顶掉前面的），
     // 这就是这一格小数位的用法，不是什么「丢了东西」—— 不提示（用户 2026-11-02）。
     // 中间插进去的照旧要说明白：插进去的那一位留住了，被顶掉的是**原来**那一位。
-    if (!tail) {
+    //
+    // 但被顶掉的**全是补出来的零**时也不提示：零不是数据，丢了它什么也没丢
+    // （中间插一位把小数撑成三位、被从后头丢掉的又正好是那个 0 ——
+    //  屏幕上还是 200.50，弹一句「金额超位」只会把人唬住）。
+    if (!tail && !/^0+$/.test(d.slice(MAX_DEC_DIGITS))) {
       notices.push({
         code: 'DEC_CLIPPED',
         text: `小数只到分，第 ${MAX_DEC_DIGITS + 1} 位起的「${d.slice(MAX_DEC_DIGITS)}」已丢弃`
@@ -369,4 +373,133 @@ export function caretBoundary(v, pos) {
   const head = dot === -1 ? body : body.slice(0, dot)
   const at = dot === -1 ? p : Math.min(p, dot)
   return Math.max(0, Math.min(9 - head.length + at, AMOUNT_UNITS.length + 1))
+}
+
+/**
+ * 按「.」**重打角分**：敲进去的数**换掉角位**，分位原样留着。
+ *
+ *  为什么不能靠浏览器原生插入：原生插入会把小数位撑成三位
+ *  （「1234.56」在角位后头插一个 9 → 「1234.596」），再按「小数只到分」
+ *  从**后头**丢 —— 丢掉的正是分位，角位还是原来那个（用户 2026-11-09：
+ *  「1234.56」按「.」再敲 9 要的是 1234.96，不是 1234.59）。
+ *
+ *  角分是**两位一格的窗口**：敲满两位再敲，新敲的从后往前顶
+ *  （跟末尾接着敲的老规矩一样）。
+ *
+ * @param {string} v     框里那串字（**得已经有小数点**）
+ * @param {string} typed 人已经敲进去的那几位小数（'9'、'96'…）
+ * @param {string} digit 这一下敲进来的那一位
+ * @returns {string|null} 重打之后的新值；null —— 框里没有小数点，不归它管
+ */
+export function amountRedoDec(v, typed, digit) {
+  const s = String(v ?? '')
+  const dot = s.indexOf('.')
+  if (dot === -1) return null
+  const dec = s.slice(dot + 1)
+  const t = `${typed ?? ''}${digit}`
+  const nd = t.length > MAX_DEC_DIGITS ? t.slice(-MAX_DEC_DIGITS) : t + dec.slice(t.length)
+  return `${s.slice(0, dot + 1)}${nd}`
+}
+
+/**
+ * 退格 / 前删在小数那一段的规矩：**退格的零位要跳过**。
+ *
+ *  角分那两位常常是**补出来的零**（框里只有一个小数点，角分是显示层补的 00）。
+ *  删掉一个补出来的零，**数一点没变**：「200.00」按一下退格变成「200.0」，
+ *  屏幕上还是「200.00」—— 人按了两下什么也没看见，只觉得「这格删不掉」
+ *  （用户 2026-11-09：「前两次都是删小数位，可是当小数位为 00……应该要跳过」）。
+ *
+ *  所以**退格**要**跳过零位**：一直往左找**第一位删了真会改数的**。
+ *  角分里全是零 → 整段小数都是补出来的 → 跳过整段，去删整数最后那一位：
+ *  「200.00」一下退格 → 「20.00」（一下删掉一位，屏幕立刻就变了）。
+ *  前删不吃这条：它删的是**右边**，右边那个零删了不改数，
+ *  可**左边是整数位** —— 一起跳过去就成了 200.00 → 20.00。
+ *
+ *  角位那一头（光标贴着小数点后头）按老规矩删**十分位**，删掉**还留在小数模式里**
+ *  —— 那是用户 2026-11-02 定的：「删除十分位数据后，要再点击一次删除键才能退出
+ *  小数输入模式」。角分只剩一位时，那一位连小数点一起抹掉，模式这才退出。
+ *
+ *  小数点**绝不能单独没**：只删那个点的话「200.00」就成了「20000」
+ *  （金额凭空大一百倍，还会被自动保存存进账里）。所以前删键碰上小数点，
+ *  改删**整段小数**。
+ *
+ *  方向还是各走各的：**退格**删的是光标**左边**那一位，**前删**删的是光标
+ *  **右边**那一位（角位那一头按老规矩，两者在小数段里都当「删十分位」）。
+ *  分位那一头的前删不在这里管 —— 浏览器默认的本来就对（删掉百分位）。
+ *
+ * @param {string} v    框里那串字
+ * @param {number} pos  光标位置（字符下标）
+ * @param {'Backspace'|'Delete'} key
+ * @returns {{value: string, pos: number, armed: boolean}|null}
+ *   null —— 这一下不归我管（没有小数点 / 不在小数段里），按浏览器默认的来
+ */
+export function amountDelete(v, pos, key, end = pos) {
+  const dot = v.indexOf('.')
+  if (dot === -1) return null                    // 没有小数点：按浏览器默认的来
+  const int = v.slice(0, dot)
+  const dec = v.slice(dot + 1)
+  const s = Math.max(0, Math.min(pos ?? v.length, v.length))
+  const e = Math.max(s, Math.min(end ?? s, v.length))
+
+  // 选中了**小数点本身**（Shift+← 从角位那头选过来就是它）：浏览器会把那个点
+  // 单独删掉 —— 「1234.56」→「123456」，金额凭空大一百倍。
+  // 连小数点带小数一起抹（1234.56 → 1234），跟折叠光标撞上点是同一个规矩。
+  // 选区从整数位就开始了（整格选中）：那是「清掉这一格」，按浏览器默认的来。
+  if (s !== e) {
+    if (s !== dot) return null
+    return { value: int, pos: dot, armed: false }
+  }
+
+  // 这一位是不是「补出来的零」：它是 0，且它右边的位次全是 0
+  // （删了它，数一点没变）
+  const isPad = (i) => dec[i] === '0' && /^[0]*$/.test(dec.slice(i + 1))
+
+  /** 整段小数都是补出来的零 → 跳过整段小数，去删整数最后那一位 */
+  const skipToInteger = () => {
+    // 负号不是数字位：「-2」末位是 2，删完就整格空了 ——
+    // 照 int.slice(0, -1) 会得到「-」，归一成「-0.00」，再删一下删不动
+    // （负号卡在那儿，第三次才被吃掉，敲一位就成了正数）。
+    const neg = int.startsWith('-')
+    const body = neg ? int.slice(1) : int
+    const head = body.slice(0, -1)
+    if (!head) return { value: '', pos: 0, armed: false }          // 整格空了
+    return {
+      value: `${neg ? '-' : ''}${head}.${dec}`,
+      pos: head.length + (neg ? 1 : 0) + 1,
+      armed: false,
+    }
+  }
+
+  // 前删、光标在小数点前头：小数点不能单独没（200.00 → 20000）。
+  // 前删删的是**右边**那一段：小数点连小数一起抹掉（200.00 → 200，金额不变）。
+  if (key === 'Delete' && s === dot) {
+    return { value: int, pos: int.length, armed: false }
+  }
+
+  // 光标在角位那一头（紧贴小数点后头）：老规矩，删的是**十分位**
+  if (s === dot + 1) {
+    if (!dec) return { value: int, pos: int.length, armed: false }  // 刚敲的「.」：撤掉它
+    // 零位跳过**只给退格**：退格删的是左边（角位），跳过补出来的零不丢数；
+    // 前删删的是右边，右边那个零删了不改数，**左边却是整数位** ——
+    // 一起跳过去就成了 200.00 → 20.00，金额小十倍。
+    if (key === 'Backspace' && isPad(0)) return skipToInteger()
+    if (dec.length === 1) {
+      return { value: int, pos: int.length, armed: false }          // 最后一位小数：连点一起抹掉，模式退出
+    }
+    return { value: `${int}.${dec.slice(1)}`, pos: dot + 1, armed: true }  // 只删十分位，模式还在
+  }
+
+  // 光标在小数段里再往右（角/分之间、或末尾）：退格删的是**光标左边那一位**
+  if (key === 'Backspace' && s > dot + 1) {
+    let k = s - dot - 2                                             // dec 里的下标：0 = 十分位，1 = 百分位
+    while (k >= 0 && isPad(k)) k -= 1                               // 零位跳过：往左找第一位真会改数的
+    if (k < 0) return skipToInteger()
+    return {
+      value: `${int}.${dec.slice(0, k)}${dec.slice(k + 1)}`,
+      pos: dot + k + 1,
+      armed: true,
+    }
+  }
+
+  return null   // 其余的按浏览器默认的来
 }
