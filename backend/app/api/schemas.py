@@ -285,7 +285,9 @@ class InvoiceConfigIn(BaseModel):
     混用必有一边记错。
     """
 
-    taxpayer_id: str = Field(default="", max_length=32)
+    # 一个账套可以有**多个**本方税号（关联公司、子公司共用一本账），
+    # 逗号隔开 —— 32 位只放得下一个 18 位税号，两个就超了。
+    taxpayer_id: str = Field(default="", max_length=128)
     output_tax_subject_id: Optional[int] = None
     input_credit_subject_id: Optional[int] = None
     output_debit_subject_id: Optional[int] = None

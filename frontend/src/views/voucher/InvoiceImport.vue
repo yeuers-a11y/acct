@@ -37,7 +37,7 @@
             <el-row :gutter="'0 28'">
               <el-col :xs="24" :sm="12">
                 <el-form-item label="单位税号">
-                  <el-input v-model="config.taxpayer_id" :disabled="!store.canWrite" placeholder="用于判断发票类型" />
+                  <el-input v-model="config.taxpayer_id" :disabled="!store.canWrite" placeholder="用于判断发票类型，多个用逗号隔开" />
                 </el-form-item>
               </el-col>
               <el-col :xs="24" :sm="12">
@@ -376,6 +376,19 @@
                       <el-select :model-value="invoiceTypeFor(row)" :disabled="!store.canWrite" style="width: 74px" @update:model-value="(v) => setInvoiceType(row, v)">
                         <el-option label="进项" value="INPUT" /><el-option label="销项" value="OUTPUT" />
                       </el-select>
+                      <!--
+                        方向**凭什么判的**：按税号、按名称都是「板上钉钉」的，
+                        不必标出来。只有**按对方单位科目推断**出来的方向要标 ——
+                        那是从「对方在这个账套里是客户还是供应商」倒推的，
+                        用户得一眼看见它不是按自家税号判的，判错了才改得动。
+                      -->
+                      <el-tag
+                        v-if="directionSourceBadge(row)"
+                        size="small"
+                        :type="directionSourceType(row)"
+                        class="settlement-badge"
+                        :title="directionSourceHint(row)"
+                      >{{ directionSourceText(row) }}</el-tag>
                     </el-form-item>
                     <el-form-item label="税额科目" v-if="invoiceTypeFor(row) === 'OUTPUT'">
                       <!--
@@ -559,6 +572,19 @@
                           系统替用户猜的。
                         -->
                         <el-tag v-if="isFallbackLine(row, $index)" size="small" type="warning" class="fallback-tag">兜底</el-tag>
+                        <!--
+                          规则没配、但账套里有个**同名**的往来科目时，
+                          系统拿那个科目顶上（对方单位名与科目名一字不差）。
+                          这不是规则命中 —— 标出来，用户才知道这个科目是
+                          系统替他找的，不对就自己改。
+                        -->
+                        <el-tag
+                          v-if="isNamedAccountLine(row, $index)"
+                          size="small"
+                          type="info"
+                          class="fallback-tag"
+                          title="没命中科目规则：这个科目是按对方单位名在账套里找到的同名往来科目"
+                        >同名科目</el-tag>
                       </div>
                     </template>
                   </el-table-column>
@@ -701,6 +727,28 @@ const settlementSourceType = (row) => ({
   CONFIG: 'warning',
 }[settlementSource(row)] || 'info')
 const settlementNote = (row) => row?.resolution?.settlement_note || ''
+
+/**
+ * 进项/销项**凭什么判出来的**。
+ *
+ * MANUAL 人工指定 / TAX_ID 按税号 / NAME 按单位名称 /
+ * COUNTERPARTY 按对方单位科目推断 / SAVED 沿用上次判定。
+ *
+ * 只有「按对方单位科目推断」与「沿用上次判定」要摆到界面上 ——
+ * 按自家税号判的是板上钉钉的，标出来只是噪声；而推断出来的方向用户
+ * 得一眼看见它不是按税号判的。
+ */
+const directionSource = (row) => row?.resolution?.direction_source || ''
+const DIRECTION_SOURCE_TEXT = {
+  COUNTERPARTY: '科目推断',
+  SAVED: '沿用上次',
+}
+const directionSourceBadge = (row) => Boolean(DIRECTION_SOURCE_TEXT[directionSource(row)])
+const directionSourceText = (row) => DIRECTION_SOURCE_TEXT[directionSource(row)] || ''
+const directionSourceType = (row) => (directionSource(row) === 'SAVED' ? 'info' : 'warning')
+const directionSourceHint = (row) => (directionSource(row) === 'SAVED'
+  ? '这张票的方向是上次判定留下的 —— 按现在的单位税号或单位名已经判不出（或者判出来的不一样）。不对就改成正确的。'
+  : '方向不是按本方税号判的，是按对方单位在本账套里的往来科目推断的 —— 不对就改成正确的。')
 
 const invoiceTypeText = (v) => ({ INPUT: '进项', OUTPUT: '销项', BOTH: '进项和销项', UNKNOWN: '未判断' }[v] || v || '未判断')
 const itemKey = (file, index) => `${file.name}|${file.size}|${file.lastModified || index}`
@@ -872,6 +920,10 @@ function invoiceRowClass({ row }) { return row.status === 'REJECTED' ? 'invoice-
 function lineName(line) { return line?.display_name || line?.name || '' }
 // 这行是不是落到了兜底科目上（服务端算的，不是前端猜的）。
 function isFallbackLine(row, index) { return row.resolution?.line_resolution?.[index]?.fallback === true }
+// 这行是不是「没命中规则、按对方单位名找到的同名往来科目」（服务端算的）。
+function isNamedAccountLine(row, index) {
+  return row.resolution?.line_resolution?.[index]?.reason === '同名往来科目'
+}
 // 科目 id → 「编码 名称」。
 //
 // 服务端返回的 resolution 里已经带了编码和名称；这里再兜一层，

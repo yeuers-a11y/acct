@@ -999,6 +999,7 @@ def test_head_是本文件认识的那一版():
         "0049_bank_statement_review_set",       # 待复核的判否记成**一组**（rejected_voucher_ids）+ 待复核候选不换人（review_voucher_id）
         "0050_book_archive",                    # 账套归档：sys_user_book.archived/archive_hits/archive_at + sys_user.archive_until
         "0051_period_data_version",             # 按会计期间分键：book.openings_version + period_data_version 表 + 按期版本触发器
+        "0052_invoice_taxpayer_ids",            # 发票配置的单位税号列放宽到 128：一个账套可以填多个本方税号
     }, (
         f"head 变成了 {head_revision()!r} —— 迁移链是不是被改动了？"
         "（新增 revision 的话，把新 head 登记进上面那个集合）")
@@ -1308,8 +1309,9 @@ def test_跨年账套_次年只有期初没有凭证_迁移照样跑得完(scrat
         # 0048 是登录令牌的**单枚**吊销名单（§9.9），
         # 0049 把待复核的判否记成一组、外加「待复核候选不换人」那一列，
         # 0050 给账套归档与它的会话加了几列，
-        # 0051 把发生额缓存的失效范围从整本账收到「它自己那一期」。
-        assert ver == "0051_period_data_version", f"schema 只到 {ver}"
+        # 0051 把发生额缓存的失效范围从整本账收到「它自己那一期」，
+        # 0052 把发票配置的「单位税号」列放宽到装得下多个本方税号。
+        assert ver == "0052_invoice_taxpayer_ids", f"schema 只到 {ver}"
 
         # 科目表按年度拆开
         rows = conn.execute(text(

@@ -35,6 +35,16 @@ from app.models import (
 
 logger = logging.getLogger("cwq")
 
+#: **行政区划用字**。票面上的单位名带不带「市」「区」不一定 ——
+#: 「泉州市锦基电子商务有限公司」与「泉州锦基电子商务有限公司」是同一家，
+#: 规则只写了其中一种 → 另一张就匹配不上，票被卡住。比对时把这些字去掉
+#: 再比一次，两边才是同一个名字。
+_ADMIN_CHARS = "省市区县"
+
+#: 去掉行政区划之后，关键词至少要剩这么多字才拿来比 —— 「市区」去掉「区」
+#: 只剩「区」，那不是关键词，是个通配符。
+_LOOSE_KEYWORD_MIN = 4
+
 
 class BatchConflict(ValueError):
     """批次状态冲突：同一个批次的第二次「确认生成」，或发票已被别的批次认领。
@@ -446,13 +456,35 @@ def delete_rule(db: Session, book_id: int, rule_id: int, user: SysUser) -> None:
     db.commit()
 
 
-def _rule_matches(rule: InvoiceRule, invoice_type: str, counterparty: str, item: str) -> bool:
+def _rule_matches(rule: InvoiceRule, invoice_type: str, counterparty: str, item: str,
+                  aliases: Iterable[str] = ()) -> bool:
     if not rule.active or rule.invoice_type not in ("BOTH", invoice_type):
         return False
-    keyword = _rule_match_text(rule.keyword)
     if rule.match_type == "SELLER":
-        return bool(counterparty) and keyword in _rule_match_text(counterparty)
-    return bool(item) and keyword in _rule_match_text(item)
+        # 对方单位可能**同一个税号印着不同的名字**（「福建嗨嗨信息科技
+        # 有限公司」与「漳州嗨嗨信息科技有限公司」是同一家）—— 规则只写了
+        # 其中一个名字时，另一个名字也要能配上（见 :func:`_counterparty_aliases`）。
+        return any(_name_matches_keyword(rule.keyword, name)
+                   for name in (counterparty, *aliases))
+    return bool(item) and _rule_match_text(rule.keyword) in _rule_match_text(item)
+
+
+def _name_matches_keyword(keyword: str, name: str) -> bool:
+    """关键词是不是命中了这个单位名。
+
+    命中有两种：原样命中，以及**去掉行政区划用字之后**命中 ——
+    票面上的单位名带不带「市」「区」不一定（规则写「泉州市锦基电子商务
+    有限公司」、票上印「泉州锦基电子商务有限公司」），差一个字就配不上。
+    """
+    if not name:
+        return False
+    key = _rule_match_text(keyword)
+    if key and key in _rule_match_text(name):
+        return True
+    loose = _rule_match_text_loose(keyword)
+    # 去掉行政区划之后至少要剩几个字 —— 「市区」去掉「区」只剩「区」，
+    # 那不是关键词，是个通配符。
+    return len(loose) >= _LOOSE_KEYWORD_MIN and loose in _rule_match_text_loose(name)
 
 
 def _rule_match_text(value: str) -> str:
@@ -460,7 +492,17 @@ def _rule_match_text(value: str) -> str:
     return re.sub(r"\s+", "", unicodedata.normalize("NFKC", _text(value))).casefold()
 
 
-def _resolve_rule(rules: list[InvoiceRule], invoice_type: str, counterparty: str, item: str) -> tuple[int | None, str | None, str]:
+def _rule_match_text_loose(value: str) -> str:
+    """再宽松一档：把行政区划用字（省/市/区/县）也去掉。
+
+    票面上的单位名带不带「市」不一定，规则写的是一种、票上印的是另一种，
+    差一个字就匹配不上 —— 去掉这些字之后两边才是同一个名字。
+    """
+    return re.sub(f"[{_ADMIN_CHARS}]", "", _rule_match_text(value))
+
+
+def _resolve_rule(rules: list[InvoiceRule], invoice_type: str, counterparty: str, item: str,
+                  aliases: Iterable[str] = ()) -> tuple[int | None, str | None, str]:
     """按规则给一个发票项目找科目。
 
     返回 ``(科目 id, 原因, 命中类型)``，命中类型只有三种：
@@ -473,7 +515,7 @@ def _resolve_rule(rules: list[InvoiceRule], invoice_type: str, counterparty: str
     冲突是**规则配重了**（同一个关键词两个科目），兜底会把配错悄悄盖住，
     用户永远不知道自己写重了。所以冲突仍然报错。
     """
-    matched = [r for r in rules if _rule_matches(r, invoice_type, counterparty, item)]
+    matched = [r for r in rules if _rule_matches(r, invoice_type, counterparty, item, aliases)]
     if not matched:
         return None, "没有命中科目规则", "unmatched"
     matched.sort(key=lambda rule: (rule.priority, len(rule.keyword)), reverse=True)
@@ -483,6 +525,96 @@ def _resolve_rule(rules: list[InvoiceRule], invoice_type: str, counterparty: str
     if len(subject_ids) > 1:
         return None, "多条同优先级规则命中不同科目：" + "、".join(rule.keyword for rule in tied), "conflict"
     return top.subject_id, None, "matched"
+
+
+def _counterparty_aliases(db: Session, book_id: int) -> dict[str, set[str]]:
+    """**税号 → 这个税号在票面上出现过的其他名称**。
+
+    税号是单位的唯一身份。同一个税号印出来的名字可能不一样 —— 生产上
+    「福建嗨嗨信息科技有限公司」与「漳州嗨嗨信息科技有限公司」是同一个
+    税号（91350626MADY3CR617），规则只写了其中一个名字，另一张票就
+    匹配不上，整批被卡住。
+
+    这里从本账套已有的发票里把见过的名字记下来：匹配不上时，拿同一个税号
+    的其他名字再试一次。
+    """
+    rows = db.execute(
+        select(
+            InvoiceRecord.payload["meta"]["buyer_tax_id"].as_string(),
+            InvoiceRecord.payload["meta"]["buyer_name"].as_string(),
+            InvoiceRecord.payload["meta"]["seller_tax_id"].as_string(),
+            InvoiceRecord.payload["meta"]["seller_name"].as_string(),
+        ).where(InvoiceRecord.book_id == book_id)
+    ).all()
+    aliases: dict[str, set[str]] = {}
+    for buyer_tax, buyer_name, seller_tax, seller_name in rows:
+        for tax, name in ((buyer_tax, buyer_name), (seller_tax, seller_name)):
+            key = _norm_tax_id(tax or "")
+            label = _text(name)
+            if key and label:
+                aliases.setdefault(key, set()).add(label)
+    return aliases
+
+
+def _party_aliases(aliases: dict[str, set[str]], meta: dict[str, Any],
+                   invoice_type: str, party: str) -> list[str]:
+    """对方单位在**同一个税号**下出现过的其他名字（不含它自己）。"""
+    tax = _norm_tax_id(
+        meta.get("seller_tax_id") if invoice_type == "INPUT" else meta.get("buyer_tax_id"))
+    if not tax:
+        return []
+    return [name for name in aliases.get(tax, ()) if name != party]
+
+
+def _counterparty_accounts(db: Session, book_id: int) -> dict[tuple[str, str], list[Subject]]:
+    """对方单位名 → 账套里**同名**的往来科目（按科目方向分）。
+
+    账套的科目表里已经写着「哪个客户记到哪个收入科目」（500101xx 一个客
+    户一个科目），而科目规则是另一遍手抄的活 —— 用户常常先建了科目、
+    忘了建规则，那张票就「匹配不到规则」卡住整批。
+
+    这里用**同名**把两边对上：对方单位的名字与某个往来科目一字不差，
+    就用它。方向也要对得上 —— 销项找收入类（损益且贷方），进项找费用类
+    （损益且借方）。
+    """
+    rows = db.scalars(select(Subject).where(
+        Subject.book_id == book_id,
+        Subject.is_leaf.is_(True),
+        Subject.active.is_(True),
+        Subject.category == "PROFIT",
+    )).all()
+    index: dict[tuple[str, str], list[Subject]] = {}
+    for subject in rows:
+        name = _rule_match_text_loose(subject.name)
+        if name:
+            index.setdefault((subject.direction, name), []).append(subject)
+    return index
+
+
+def _account_by_counterparty(accounts: dict[tuple[str, str], list[Subject]],
+                             invoice_type: str, party: str,
+                             aliases: Iterable[str] = ()) -> Subject | None:
+    """对方单位名对应的往来科目（认不准就返回 None）。
+
+    同名科目**跨年度各有一份**（2026 与 2027 是两行），那不算歧义 ——
+    按编码搬年度就行（见 :func:`_remap_to_year`）。真歧义是**同一个名字
+    对着好几个编码**（两个不同的科目用了同一个名字），那种不猜 ——
+    宁可不配，等用户配规则。
+
+    **别名也认**：同一个税号在票面上印过几个名字（规则写「福建嗨嗨」、
+    票上印「漳州嗨嗨」），科目是按其中一个名字建的 —— 只认票面那个名字
+    就找不到它。名字相近但**税号不同**的单位不许互相配上：别名表是按
+    税号建的（见 :func:`_counterparty_aliases`）。
+    """
+    direction = "CREDIT" if invoice_type == "OUTPUT" else "DEBIT"
+    names = {_rule_match_text_loose(party)}
+    names.update(_rule_match_text_loose(alias) for alias in aliases if _text(alias))
+    candidates: list[Subject] = []
+    for name in names:
+        candidates.extend(accounts.get((direction, name), []))
+    if len({subject.code for subject in candidates}) != 1:
+        return None
+    return candidates[0]
 
 
 def _persisted_overrides(record: InvoiceRecord) -> dict[str, Any]:
@@ -631,16 +763,143 @@ def _is_ignored(record: InvoiceRecord, override: dict[str, Any]) -> bool:
     return bool(resolution.get("ignored"))
 
 
-def _type_from_taxpayer(meta: dict[str, Any], taxpayer_id: str) -> str:
-    if not taxpayer_id:
-        return "UNKNOWN"
-    buyer = re.sub(r"\s+", "", _text(meta.get("buyer_tax_id"))).casefold()
-    seller = re.sub(r"\s+", "", _text(meta.get("seller_tax_id"))).casefold()
-    own = re.sub(r"\s+", "", taxpayer_id).casefold()
-    if buyer == own:
-        return "INPUT"
-    if seller == own:
+def _norm_tax_id(value: str) -> str:
+    """税号比对的键：去空白 + 小写。"""
+    return re.sub(r"\s+", "", _text(value)).casefold()
+
+
+def _own_tax_ids(taxpayer_id: str) -> set[str]:
+    """账套配置里的**本方税号**（可以填多个）。
+
+    一个账套里可能有多个主体开票（母子公司、关联公司共用一本账）。只填一个
+    时，另一家的票一律判不出进项/销项 —— 整批卡在「无法根据账套税号判断
+    进项/销项」上，只能一张张手选。
+
+    **分隔符只用标点**，不用空白：税号里带空格（``91350626 MADY3CR617``）
+    是常见写法，按空白切会把一个税号切成两半碎片，谁都配不上。空白交给
+    :func:`_norm_tax_id` 去 —— 它本来就去掉所有空白。
+    """
+    ids: set[str] = set()
+    for part in re.split(r"[,;、，；]+", _text(taxpayer_id)):
+        key = _norm_tax_id(part)
+        if key:
+            ids.add(key)
+    return ids
+
+
+def _type_from_taxpayer(meta: dict[str, Any], taxpayer_id: str,
+                        own_names: Iterable[str] = ()) -> str:
+    """判断这张票是进项还是销项。
+
+    进项 = 我方是购方；销项 = 我方是销方。判据按可靠程度排：
+
+    1. **税号** —— 票上的购方/销方税号等于账套配置的本方税号（可以配多个）；
+    2. **单位名称** —— 税号对不上（对方是另一家关联公司开的票，或票面税号
+       解析错了），但票面上的名字就是账套自己的名字。
+
+    两个判据都判不出来才返回 UNKNOWN —— 那是真的看不出来，交给用户选，不猜。
+    """
+    invoice_type, _ = _detect_invoice_type(meta, taxpayer_id, own_names)
+    return invoice_type
+
+
+def _detect_invoice_type(meta: dict[str, Any], taxpayer_id: str,
+                         own_names: Iterable[str] = ()) -> tuple[str, str]:
+    """判断方向，**并说明凭什么判的**。
+
+    返回 ``(方向, 依据)``，依据是给界面看的：
+
+    * ``TAX_ID`` —— 票上的税号是账套配置的本方税号；
+    * ``NAME`` —— 税号对不上，但票面上的名字就是账套自己的名字；
+    * ``UNKNOWN`` —— 真的看不出来。
+
+    **方向是自动判出来的，界面必须告诉用户依据** —— 判错了用户得能看出来，
+    也得能自己改（人工指定的依据是 ``MANUAL``，见 :func:`_build_preview`）。
+    """
+    own_ids = _own_tax_ids(taxpayer_id)
+    buyer = _norm_tax_id(meta.get("buyer_tax_id"))
+    seller = _norm_tax_id(meta.get("seller_tax_id"))
+    if buyer and buyer in own_ids:
+        return "INPUT", "TAX_ID"
+    if seller and seller in own_ids:
+        return "OUTPUT", "TAX_ID"
+    names = {_rule_match_text_loose(name) for name in own_names if _text(name)}
+    if names:
+        if _rule_match_text_loose(meta.get("buyer_name")) in names:
+            return "INPUT", "NAME"
+        if _rule_match_text_loose(meta.get("seller_name")) in names:
+            return "OUTPUT", "NAME"
+    return "UNKNOWN", "UNKNOWN"
+
+
+def _own_names(db: Session, book_id: int) -> list[str]:
+    """账套自己的单位名 —— 税号认不出本方时，用它认「这是我方的票」。"""
+    from app.models import Book
+
+    book = db.get(Book, book_id)
+    if book is None:
+        return []
+    return [book.company_name, book.name]
+
+
+def _counterparty_role(rules: list[InvoiceRule], subjects: dict[int, Subject],
+                       name: str) -> str:
+    """对方单位在这个账套里是**客户**还是**供应商**（看不出来就返回空串）。
+
+    判据是「对方单位命中的那条 SELLER 规则指向什么」：
+
+    * 规则写明了 ``invoice_type``（OUTPUT/INPUT）—— 那是用户自己说的；
+    * 规则是 BOTH —— 看科目：收入类（损益且贷方）是客户，费用类（损益且借方）
+      是供应商；既不是收入也不是费用的（资产、负债）说明不了角色。
+
+    **只用 SELLER 规则**：项目规则（ITEM）指向费用科目是常事，从它推出
+    「对方是供应商」会把销项票判成进项。
+    """
+    label = _text(name)
+    if not label:
+        return ""
+    roles: set[str] = set()
+    for rule in rules:
+        if rule.match_type != "SELLER" or not rule.active:
+            continue
+        if not _name_matches_keyword(rule.keyword, label):
+            continue
+        if rule.invoice_type == "OUTPUT":
+            roles.add("CUSTOMER")
+        elif rule.invoice_type == "INPUT":
+            roles.add("SUPPLIER")
+        else:
+            subject = subjects.get(rule.subject_id)
+            if subject is None or subject.category != "PROFIT":
+                continue
+            roles.add("CUSTOMER" if subject.direction == "CREDIT" else "SUPPLIER")
+    return roles.pop() if len(roles) == 1 else ""
+
+
+def _type_from_counterparty(rules: list[InvoiceRule], subjects: dict[int, Subject],
+                            meta: dict[str, Any],
+                            own_names: Iterable[str] = ()) -> str:
+    """税号认不出本方时，用**对方单位的角色**反推方向。
+
+    对方单位命中了指向收入科目的规则 ⇒ 对方是客户 ⇒ 我方是销方 ⇒ 销项；
+    命中了指向费用科目的规则 ⇒ 对方是供应商 ⇒ 我方是购方 ⇒ 进项。
+
+    两边都像（买的是客户、卖的又是供应商）说明这张票两边都不是我方，
+    判不出来就还是 UNKNOWN。
+
+    **只拿「对方」的规则当证据。** 规则关键词命中**我方**单位名的那条，
+    说的是我方自己是谁，不能拿来反推 —— 否则我方自己被判成「客户」，
+    销项票会被推成进项（借成本费用、贷结算科目），方向直接反。
+    """
+    own = [name for name in own_names if _text(name)]
+    usable = [rule for rule in rules
+              if not any(_name_matches_keyword(rule.keyword, name) for name in own)]
+    buyer_role = _counterparty_role(usable, subjects, meta.get("buyer_name"))
+    seller_role = _counterparty_role(usable, subjects, meta.get("seller_name"))
+    if buyer_role == "CUSTOMER" and seller_role != "SUPPLIER":
         return "OUTPUT"
+    if seller_role == "SUPPLIER" and buyer_role != "CUSTOMER":
+        return "INPUT"
     return "UNKNOWN"
 
 
@@ -805,6 +1064,14 @@ def _build_preview(
         override_subject_ids.extend(_subject_ids_in(override))
     subjects.update(_ensure_leaf_subjects(db, batch.book_id, override_subject_ids, "人工覆盖科目"))
 
+    # 对方单位在同一个税号下出现过的其他名字 —— 规则只写了其中一个名字
+    # 时，靠它把另一个名字的票也配上（见 :func:`_counterparty_aliases`）。
+    aliases = _counterparty_aliases(db, batch.book_id)
+    # 账套自己的单位名 —— 税号认不出本方时，用它认「这是我方的票」。
+    own_names = _own_names(db, batch.book_id)
+    # 与对方单位**同名**的往来科目 —— 规则没配、但科目早建好了的那种。
+    accounts = _counterparty_accounts(db, batch.book_id)
+
     previews: list[dict[str, Any]] = []
     ready = 0
     errors = 0
@@ -846,9 +1113,52 @@ def _build_preview(
             }
             previews.append(serialize_record(record, subjects))
             continue
-        invoice_type = str(override.get("invoice_type") or record.invoice_type or "UNKNOWN")
-        if invoice_type == "UNKNOWN":
-            invoice_type = _type_from_taxpayer(meta, config.get("taxpayer_id", ""))
+        # 方向：**人工指定 > 上次判定的 > 自动判出来的**。
+        #
+        # 「上次判定的」是这张票上一次的结论 —— 解析时按税号判的，或上一次
+        # 预览判出来的。它优先于自动判定：用户觉得方向不对，可以在预览里
+        # 改，改完存成人工指定；不该由系统在背后悄悄翻回去。
+        #
+        # **但「上次」里有一种不算数：猜的。** 上一次是对方角色的推断
+        # （COUNTERPARTY）、这一次税号或单位名能判 —— 用这一次的。否则
+        # 上一次猜错之后，用户把「单位税号」填对了，方向也纠不回来。
+        #
+        # 自动判定按可靠程度排三档：税号 → 单位名称 → 对方单位角色。
+        # 判出来是什么依据要**记下来** —— 用户得看得出这个方向是凭什么
+        # 判的，判错了才改得动。
+        manual = _text(override.get("invoice_type"))
+        if manual not in ("INPUT", "OUTPUT"):
+            manual = ""
+        stored = str(record.invoice_type or "UNKNOWN")
+        # 上次这个方向**是怎么来的** —— 「猜的」还是「按事实判的」。
+        # 猜的是对方角色的推断（COUNTERPARTY），事实是税号或单位名。
+        stored_source = str(((record.payload or {}).get("resolution") or {})
+                            .get("direction_source") or "")
+        detected, source = _detect_invoice_type(meta, config.get("taxpayer_id", ""), own_names)
+        if detected == "UNKNOWN":
+            # 税号和名称都认不出本方（关联公司开的票、票面税号解析错了）：
+            # 用**对方单位在这个账套里的角色**反推 —— 对方是客户就是我方
+            # 卖出去的（销项），对方是供应商就是我方买进来的（进项）。
+            detected = _type_from_counterparty(rules, subjects, meta, own_names)
+            source = "COUNTERPARTY" if detected != "UNKNOWN" else "UNKNOWN"
+        if manual:
+            invoice_type, source = manual, "MANUAL"
+        elif stored in ("INPUT", "OUTPUT"):
+            if stored_source == "COUNTERPARTY" and detected != "UNKNOWN":
+                # 上一版是**猜**的（对方角色的推断），而现在有**事实**能判 ——
+                # 用事实。猜的不算数：配置改对了、方向判对了，却因为上一次
+                # 猜错而一直沿用，用户把税号填对了也救不回来。
+                invoice_type = detected
+            else:
+                # 方向照旧，但**依据按现在算出来的标**：依据仍然是税号（事实）
+                # 就不必标；判出来是推断（对方单位的角色）就得标出来；现在判
+                # 不出来（配置改了）或判出来的不一样，依据已经变了 —— 标
+                # 「沿用上次」，用户得知道这个方向不是按现在的配置判的。
+                invoice_type = stored
+                if detected == "UNKNOWN" or detected != stored:
+                    source = "SAVED"
+        else:
+            invoice_type = detected
         problems: list[str] = []
         issue_date = _date(meta.get("issue_date"))
         invoice_no = _text(meta.get("invoice_no"))
@@ -890,18 +1200,30 @@ def _build_preview(
                     continue
                 reason = "人工指定"
             else:
+                party_aliases = _party_aliases(aliases, meta, invoice_type, party)
                 subject_id, reason, kind = _resolve_rule(
-                    rules, invoice_type, party, _text(line.get("name")))
-                if subject_id is None and kind == "unmatched" and fallback_subject_id:
-                    # 配不出规则的项目落到兜底科目，不再报错。
-                    #
-                    # 以前这里是**整张发票作废**：一个没见过的怪项目就把这批
-                    # 发票全堵住，而用户除了「给每个项目名都配一条规则」之外
-                    # 没有第二条路。兜底让它们先记着 —— 但要在预览里标出来，
-                    # 这些行是「等人回头核对」，不是「已经对了」。
-                    subject_id = int(fallback_subject_id)
-                    reason = "兜底科目"
-                    fallback = True
+                    rules, invoice_type, party, _text(line.get("name")),
+                    party_aliases)
+                if subject_id is None and kind == "unmatched":
+                    # 规则没配上，先看账套的科目表里有没有一个与对方单位
+                    # **同名**的往来科目（客户收入科目）—— 那是用户早就建好的
+                    # 对应关系，不必再配一遍规则。
+                    named = _account_by_counterparty(accounts, invoice_type, party,
+                                                     party_aliases)
+                    if named is not None:
+                        subjects[named.id] = named
+                        subject_id = named.id
+                        reason = "同名往来科目"
+                    elif fallback_subject_id:
+                        # 配不出规则的项目落到兜底科目，不再报错。
+                        #
+                        # 以前这里是**整张发票作废**：一个没见过的怪项目就把这批
+                        # 发票全堵住，而用户除了「给每个项目名都配一条规则」之外
+                        # 没有第二条路。兜底让它们先记着 —— 但要在预览里标出来，
+                        # 这些行是「等人回头核对」，不是「已经对了」。
+                        subject_id = int(fallback_subject_id)
+                        reason = "兜底科目"
+                        fallback = True
             if subject_id is None:
                 problems.append(f"第 {index + 1} 行「{_text(line.get('name')) or '未命名项目'}」{reason or '没有科目'}")
             else:
@@ -1105,6 +1427,11 @@ def _build_preview(
             **(record.payload or {}),
             "resolution": {
                 "invoice_type": invoice_type,
+                # 方向**凭什么判的**：MANUAL 人工指定 / TAX_ID 按税号 /
+                # NAME 按单位名称 / COUNTERPARTY 按对方单位科目推断 /
+                # SAVED 沿用上次判定。界面上要标出来 —— 自动判的方向用户
+                # 得看得出依据。
+                "direction_source": source,
                 # **实际入账的日期**（默认开票时间）与界面上的模式。
                 # 凭证日期就是它 —— 「确认生成」那一步照着它记账。
                 "book_date": book_date.isoformat() if book_date else "",
@@ -1669,6 +1996,9 @@ def _parse_staged(db: Session, batch: InvoiceBatch,
         # 全空白 PDF / 全是无文字页：不能静默产出一个 0 条记录的「成功」批次。
         raise ValueError("PDF 未解析出任何发票：页面为空或没有可识别的内容")
     config = get_config(db, book_id)
+    # 账套自己的单位名 —— 税号认不出本方时，用它认「这是我方的票」
+    # （见 :func:`_detect_invoice_type`）。
+    own_names = _own_names(db, book_id)
     rules = db.scalars(select(InvoiceRule).where(
         InvoiceRule.book_id == book_id, InvoiceRule.active.is_(True))).all()
 
@@ -1705,7 +2035,7 @@ def _parse_staged(db: Session, batch: InvoiceBatch,
             page_index=invoice.page_index,
             invoice_no=invoice_no or None,
             issue_date=_date(meta.get("issue_date")),
-            invoice_type=_type_from_taxpayer(meta, config.get("taxpayer_id", "")),
+            invoice_type=_type_from_taxpayer(meta, config.get("taxpayer_id", ""), own_names),
             parse_warning=payload.get("parse_warning", ""),
             payload=payload,
         )
@@ -2082,7 +2412,8 @@ def reparse_record(
             page_index=invoice.page_index,
             invoice_no=number or None,
             issue_date=_date(meta.get("issue_date")),
-            invoice_type=_type_from_taxpayer(meta, config.get("taxpayer_id", "")),
+            invoice_type=_type_from_taxpayer(meta, config.get("taxpayer_id", ""),
+                                             _own_names(db, batch.book_id)),
             parse_warning=payload.get("parse_warning", ""),
             payload=payload,
         )

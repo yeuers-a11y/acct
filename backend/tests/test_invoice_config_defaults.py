@@ -74,6 +74,20 @@ def test_选了就是选的(client, auth, book, db):
         assert r.json()[key] is None
 
 
+def test_能存两个本方税号(client, auth, book):
+    """一个账套两个主体开票时，「单位税号」要能填两个。
+
+    两个 18 位税号加一个逗号是 **37 位** —— 接口当年卡在 32 位上，
+    用户一填就报错，功能等于没有（方向判定认得多个税号，库只让填一个）。
+    """
+    pair = "91350503MA8TNNBY4C,91350503MAKH8H8Y84"
+    r = client.put(f"/api/books/{book.id}/invoices/config", headers=auth, json={
+        "taxpayer_id": pair,
+    })
+    assert r.status_code == 200, r.text
+    assert r.json()["taxpayer_id"] == pair
+
+
 def test_配置里没有进项税额科目(client, auth, book):
     """小微企业不做进项抵扣：配置里压根不该有这一项。"""
     r = client.get(f"/api/books/{book.id}/invoices/config", headers=auth)

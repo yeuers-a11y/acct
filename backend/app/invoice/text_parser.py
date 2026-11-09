@@ -369,6 +369,23 @@ RE_COLUMN_TITLE = re.compile(
 RE_CJK_GAP = re.compile(r"(?<=[\u4e00-\u9fff])[ \t]+(?=[\u4e00-\u9fff])")
 
 
+#: 票面上的「名称：」前缀。值在冒号后面，前缀本身不是名字的一部分 ——
+#: 留着它，对方单位就成了「名称：泉州紫欣工贸有限公司」，规则匹配与界面
+#: 显示都别扭。
+RE_NAME_PREFIX = re.compile(r"^名\s*称\s*[:：]\s*")
+
+#: **栏目标题里的那两句**（「统一社会信用代码」「纳税人识别号」）。
+#:
+#: 票面版式常把它们单独占一行，而这一行就卡在**税号行上面** ——
+#: 它被当成公司名候选（``RE_COMPANY_HINT`` 里的单字「社」正好命中
+#: 「统一社会**社**会信用代码」），真正的公司名反而被挤掉。生产上
+#: 588 张里有 18 张的对方单位变成了这一串标签。
+#:
+#: ``LABEL_LINE_RE`` 只认**整行精确匹配**的写法（「统一社会信用代码/纳税人
+#: 识别号：」），票面上一旦多个空格就漏 —— 所以这里按**包含**来剔。
+RE_LABEL_PHRASE = re.compile(r"统一社会信用代码|纳税人识别号")
+
+
 def _column_title_count(line: str) -> int:
     """这一行里有几个**列名**。≥2 个就说明它是一张票的表头，不是公司名。"""
     return len({m.group(0) for m in RE_COLUMN_TITLE.finditer(line)})
@@ -505,6 +522,15 @@ def extract_meta(text: str) -> InvoiceMeta:
         # 汉字之间的空格是 PDF 排版产物（「福 建 省 泉 州紫欣工贸有限公司」），
         # 去掉它才是票面上印的那个名字。
         s = RE_CJK_GAP.sub("", line.strip())
+        # 「名称：XXX」的前缀不是名字的一部分。
+        s = RE_NAME_PREFIX.sub("", s)
+        # 栏目标题行不是公司名（见 ``RE_LABEL_PHRASE`` 的说明）。只取标签
+        # 之前的那一段 —— 「XX公司 统一社会信用代码：」这种挤在一行的版式
+        # 还能保住名字。
+        cut = RE_LABEL_PHRASE.search(s)
+        if cut:
+            s = s[:cut.start()]
+        s = s.strip()
         if s and s not in seen and _looks_like_company(s):
             candidates.append((line_index, s))
             seen.add(s)

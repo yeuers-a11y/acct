@@ -100,6 +100,20 @@ t('落到兜底科目的行有标记', () => {
   assert.match(VIEW, /兜底</)
 })
 
+console.log('== 没命中规则、但账套里有同名往来科目 ==')
+
+t('同名往来科目那一行要标出来', () => {
+  // 规则没配，但账套里有个与对方单位**一字不差**的往来科目时，
+  // 系统拿它顶上 —— 这不是规则命中，用户得知道这个科目是系统替他找的。
+  assert.match(VIEW, /function isNamedAccountLine\(row, index\)/)
+  assert.match(VIEW, /isNamedAccountLine\(row, \$index\)/)
+  assert.match(VIEW, /同名科目<\/el-tag>/)
+})
+
+t('判断读的是服务端算出来的 reason', () => {
+  assert.match(VIEW, /reason === '同名往来科目'/)
+})
+
 console.log('== 入账科目那一格：下拉与标记同一行 ==')
 
 t('下拉填满整格，「兜底」标记还在同一行', () => {
