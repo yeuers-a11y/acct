@@ -521,7 +521,7 @@
                 :value="s.id"
               />
             </el-select>
-            <el-button :disabled="!activeStatementId" :loading="rowsLoad.loading" @click="loadRows">
+            <el-button :disabled="!activeStatementId" :loading="loadingRows" @click="loadRows">
               <el-icon><Refresh /></el-icon>刷新流水
             </el-button>
             <el-button
@@ -551,7 +551,7 @@
 
           <el-table
             :data="rows"
-            v-loading="rowsLoad.loading"
+            v-loading="loadingRows"
             size="small"
             class="flow-rows-table"
             empty-text="先选一份对账单"
@@ -1158,6 +1158,17 @@ const loading = ref(false)
 /** 只认最新一趟：连点两份对账单时，先发后到的旧清单/旧流水不许写回（F61）。 */
 const rowsLoad = useLatestLoad('bank/rows')
 const planLoad = useLatestLoad('bank/plan')
+// **模板里的 loading 必须是顶层 ref**（2026-11-09 修）。
+//
+// `rowsLoad.loading` 是「普通对象里的 Ref」—— Vue 在模板里**只解包顶层
+// 绑定**的 ref，嵌在普通对象里的不解包。于是传进 `:loading` / `v-loading`
+// 的不是布尔值而是那个 Ref 对象，**永远为真**：表格的加载遮罩撤不掉、
+// 「刷新流水」按钮永远转圈（还是 disabled，点不动）。数据其实早就到了，
+// 用户看着的却是一张永远在加载的表。
+//
+// 全站其余页面都是解构用的（`const { loading, run, isStale } = useLatestLoad(...)`），
+// 这一页原来写成对象再取 `.loading` —— 全站独一份，也是唯一的破口。
+const loadingRows = rowsLoad.loading
 const uploading = ref(false)
 const reparsing = ref(false)
 const committing = ref(false)

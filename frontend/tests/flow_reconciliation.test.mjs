@@ -1308,6 +1308,20 @@ t('导出可列停用账户，上传仍只列启用账户', () => {
   assert.match(VIEW, /leafCashSubjects = computed\(\(\) => bankAccountSubjects\(subjects\.value\)/)
 })
 
+t('加载遮罩绑的是顶层 ref（不是嵌在对象里的 Ref）', () => {
+  // Vue 在模板里**只解包顶层绑定**的 ref：`rowsLoad.loading` 是「普通对象里的
+  // Ref」，不解包 —— 传进 `:loading` / `v-loading` 的于是那个 Ref 对象，
+  // **永远为真**。后果：表格的加载遮罩撤不掉、「刷新流水」按钮永远转圈
+  // （还是 disabled，点不动），用户看着一张永远在加载的表，而数据其实早就到了。
+  //
+  // 2026-11-08 的审查整改（95b5df0）把顶层 ref `loadingRows = ref(false)`
+  // 换成了 `rowsLoad.loading`，顺手把这个破口带上了线。
+  assert.doesNotMatch(VIEW, /[:v-]loading="[A-Za-z_$][\w$]*[Ll]oad\.loading"/)
+  assert.match(VIEW, /const loadingRows = rowsLoad\.loading/)
+  assert.match(VIEW, /:loading="loadingRows"/)
+  assert.match(VIEW, /v-loading="loadingRows"/)
+})
+
 console.log('')
 console.log(`通过 ${pass} / 失败 ${fail}`)
 process.exit(fail ? 1 : 0)
