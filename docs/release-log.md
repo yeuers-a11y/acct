@@ -12,6 +12,54 @@
 
 ---
 
+## 2026-11-09 · `97eedf52816f` → 生产机 43.138.178.174（流水对账加载遮罩撤不掉）
+
+**版本**：`97eedf52816f716859937bbb5ca99d9a0dd576f1`（分支 `master`）
+**产物**：本地门禁构建，`dist-artifacts/release-97eedf52816f/`；三个归档双端 SHA256 通过，manifest 与完整提交一致。
+**发布结果**：第一次启动**失败**（退出码 1，投放前预置的空 `preflight-backup` 目录让脚本首行 `mkdir -m 700` 报「File exists」，脚本在第一行就退出，**未触碰任何服务与数据**）；清掉那个空目录后第二次启动成功，退出码 0，7/7 步；2026-11-09 12:36:58（北京时间）发布完成，日志 `/root/deploy-97eedf52816f.log`。
+**回退材料**：`/www/wwwroot/acct.xins.live/.releases/20261109-123637/`；迁移前 SQL 备份 52,962,156 字节，完整结束标记通过。发布前另留预备份 `/root/cwq-release-97eedf52816f/preflight-backup/database.sql` 52,963,942 字节，SHA256 `27495c687947224ca1b3819f69953baecda71decfe1cfeed7548ef70ca07a04e`。
+**schema**：`0051_period_data_version (head)`，本次无迁移，版本未变。
+**本次提交**：`97eedf5` 流水对账加载遮罩绑顶层 ref。
+
+### 改了什么
+
+- 用户报「点『查看流水』一直加载」，服务器侧无异常：全部 bank-statements 请求 200、<1 秒、无 5xx、无慢请求、无库锁。问题在前端。
+- 根因：`FlowReconciliation.vue` 用 `const rowsLoad = useLatestLoad('bank/rows')`，模板绑 `:loading="rowsLoad.loading"` / `v-loading="rowsLoad.loading"`。**Vue 在模板里只解包顶层绑定的 ref**，嵌在普通对象里的 Ref 不解包 —— 传进 `v-loading` 的是那个 Ref 对象，**永远为真**：表格的加载遮罩撤不掉、「刷新流水」按钮永远转圈（还是 disabled，点不动）。数据其实早就到了。
+- 回归由 2026-11-08 的 `95b5df0`（审查整改）引入：那一轮把顶层 ref `loadingRows = ref(false)` 换成了 `rowsLoad.loading`，顺手把这个破口带上了线，昨天已上线。**不是今天这次部署造成的。**
+- 修复：新增顶层 ref `const loadingRows = rowsLoad.loading`，模板两处改绑并留原因注释；全站其余页面本来就是解构用的（`const { loading, run, isStale } = useLatestLoad(...)`），这一页是全站独一份的写法。
+- 新增回归测试（`frontend/tests/flow_reconciliation.test.mjs`）：断言模板里不得再出现 `xxxLoad.loading` 这类嵌在对象里的 Ref 绑定。
+- 纯前端改动；后端代码未动，无数据库迁移，无插件版本变化，生产 `.env` 未动。
+
+### 闸门与产物
+
+| 闸门 | 结果 |
+| --- | --- |
+| 后端全量 | ✅ 本会话全量 exit 0，无 FAILED/ERROR，未用 `-k`/`-m` 收窄；此后无后端文件改动 |
+| 前端测试 | ✅ 329 passed / 0 failed |
+| 前端 check / build | ✅ Vite 构建通过，160 文件 Brotli 预压缩 |
+| 文档三闸 | ✅ 重建后逐字未变；目录全部命中，段号契约成立 |
+| 部署脚本沙箱 | ✅ 242 passed / 0 failed |
+| 洁净性与双端SHA256 | ✅ 后端402 / 前端329 / 部署34个归档成员；无AppleDouble、`.DS_Store`、编译缓存 |
+| 生产预检 | ✅ 目标机授权标记、运行依赖、42G空间通过 |
+| 云端CI / Docker / 插件授权浏览器演练 | 本次未跑，按现行本地门禁流程发布；CI 仍是独立复核，不是发布闸门（ARCHITECTURE §11.19.5） |
+
+### 生产验收
+
+- API `active/running`、`NRestarts=0`、`ExecMainStartTimestamp=12:36:48`；内网与公网 `/api/health`、`/api/ready` 均 ok。
+- 公网 `runtime-config.js` 版本为 `97eedf52816f`；后端 378 个文件、前端 324 个文件逐文件字节匹配产物。唯一不同的是 `dist/runtime-config.js`（325 号），它是**部署时按版本与 API 基址重新渲染**的配置（`emit_frontend_runtime.py`），与上一版发布同因，不要求与产物里的构建期模板逐字相同。
+- 数据保全：39 行基线（37 项表内容摘要及 2 项金额/平衡检查）发布前后逐项完全一致；84 个业务附件的 SHA256 清单发布前后完全一致。
+- schema 仍为 `0051_period_data_version`，`period_data_version` 表在；tick、watchdog、backup 三个 timer 均 active；回退辅助脚本 `deploy/scripts/db_schema_reset.py` 可读。
+- 浏览器实测：刷新生产页 → 「查看流水」→ **加载遮罩消失**（全页 0 个遮罩）、流水明细 12 行正常显示、「刷新流水」按钮 `disabled=false` 且无 `is-loading`，再点一次刷新仍正常 —— 这三样在修复前分别是「遮罩不撤」「按钮转圈且点不动」「刷新后照旧卡住」。
+
+### 边界与已知问题
+
+- 首次启动失败是**投放脚本自己的疏漏**，不是产品问题：上传产物时顺手预建了空的 `preflight-backup` 目录，而 `run-deploy.sh` 首行用的是 `mkdir -m 700`（不接受已存在）。脚本在第一行就退出，服务、数据库、定时器全程未动。已 `rmdir` 那个空目录后重跑成功。**下次投放不要再预建这个目录**，或把脚本改成 `mkdir -p -m 700`。
+- `verify.sh` 的「产物逐文件字节校验」把 `runtime-config.js` 也算进去，而它必然与产物不同（部署时重新渲染），**在该断言处会报错退出**（上一版发布同样如此）。本次改为逐文件比对并单独列出差异，确认只有这一个文件，其余全部字节一致。`verify.sh` 属本地证据脚本（`dist-artifacts/` 下，不在版本库里），未随本次改动。
+- 未做恢复演练、未做并发/压力试验、未在生产写凭证；未以只读冒烟替代这些验证。
+- 同类写法（全站独一份的 `xxxLoad.loading`）本次只在流水对账这一页确认；其余页面均为解构用法，未逐页复查。
+
+---
+
 ## 2026-11-09 · `8dd061ea9b8e` → 生产机 43.138.178.174（报表 Excel 导出统一版式与文件名）
 
 **版本**：`8dd061ea9b8e550c8440c9f0b90fd96457db4e78`（分支 `master`）
