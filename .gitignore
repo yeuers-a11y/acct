@@ -43,6 +43,11 @@ dl.mjs
 .idea/
 .vscode/
 
+# 本机工具目录（Claude 桌面端的 launch.json 与它自己建的 git worktree）。
+# worktrees/ 里是**一整份仓库副本** —— 不忽略的话，一次 `git add .` 就会把
+# 副本里的源码连同 node_modules 一起塞进版本库。
+.claude/
+
 # 本地开发环境（dev.sh 生成的 pid/日志）
 .run/
 
