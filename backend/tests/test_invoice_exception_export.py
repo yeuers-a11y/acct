@@ -41,7 +41,8 @@ def _record(db, book, batch, *, page_index: int, invoice_no: str,
             total: str = "100.00", resolution: dict | None = None,
             voucher_id: int | None = None, issue_date: str = "2026-10-01",
             invoice_type: str = "INPUT", seller: str = "某供应商",
-            buyer: str = "测试公司") -> InvoiceRecord:
+            buyer: str = "测试公司",
+            lines: list[dict] | None = None) -> InvoiceRecord:
     record = InvoiceRecord(
         batch_id=batch.id, book_id=book.id, page_index=page_index,
         invoice_no=invoice_no, issue_date=date.fromisoformat(issue_date),
@@ -52,8 +53,8 @@ def _record(db, book, batch, *, page_index: int, invoice_no: str,
                      "seller_name": seller, "buyer_name": buyer,
                      "total_excl_tax": total, "total_tax": "0.00",
                      "total_incl_tax": total},
-            "lines": [{"name": "粮油米面", "display_name": "粮油米面",
-                       "amount": total, "tax": "0.00"}],
+            "lines": lines or [{"name": "粮油米面", "display_name": "粮油米面",
+                                "amount": total, "tax": "0.00"}],
             "resolution": resolution or {},
         },
     )
@@ -216,6 +217,51 @@ def test_金额是数值格(db, book, subjects, make_voucher, client, auth):
     cell = ws.cell(4, column)
     assert cell.value == 100, cell.value
     assert cell.number_format == "#,##0.00", cell.number_format
+
+
+def test_明细行加上税额能对平价税合计(db, book, subjects, make_voucher, client, auth):
+    """「发票项目」是不含税金额（页面上那列就叫「不含税金额」）—— 税额单列
+    一格，否则同一行里明细加不到价税合计，拿去核账时差多少都没法解释。"""
+    batch = _batch(db, book)
+    _record(db, book, batch, page_index=0, invoice_no="24417000000055555555",
+            total="113.00",
+            resolution={"base": "100.00", "tax": "13.00", "total": "113.00",
+                        "line_amounts": {"0": "100.00"},
+                        "line_resolution": [{"line_index": 0, "excluded": False}]})
+    db.commit()
+
+    ws = _export(client, book, batch, auth)
+    headers = [cell.value for cell in ws[3]]
+    row = {header: ws.cell(4, headers.index(header) + 1)
+           for header in ("价税合计", "税额", "发票项目")}
+
+    assert row["价税合计"].value == 113, row["价税合计"].value
+    assert row["税额"].value == 13, row["税额"].value
+    assert row["税额"].number_format == "#,##0.00", row["税额"].number_format
+    assert "100.00" in row["发票项目"].value, row["发票项目"].value
+
+
+def test_人工排除的行不写金额(db, book, subjects, make_voucher, client, auth):
+    """排除的那一行不在 line_amounts、也不在价税合计里 —— 照抄票面原额，
+    这一行就再也加不平了；只留名字并标出来。"""
+    batch = _batch(db, book)
+    _record(db, book, batch, page_index=0, invoice_no="24417000000066666666",
+            lines=[{"name": "粮油米面", "display_name": "粮油米面", "amount": "100.00"},
+                   {"name": "只送不卖", "display_name": "只送不卖", "amount": "500.00"}],
+            resolution={"base": "100.00", "tax": "0.00", "total": "100.00",
+                        "line_amounts": {"0": "100.00"},
+                        "line_resolution": [{"line_index": 0, "excluded": False},
+                                            {"line_index": 1, "excluded": True,
+                                             "reason": "人工排除"}]})
+    db.commit()
+
+    ws = _export(client, book, batch, auth)
+    headers = [cell.value for cell in ws[3]]
+    items = ws.cell(4, headers.index("发票项目") + 1).value
+
+    assert "粮油米面 100.00" in items, items
+    assert "只送不卖（已排除）" in items, items
+    assert "500.00" not in items, items
 
 
 def test_没有未入账的就没有可导出的(db, book, make_voucher, client, auth):

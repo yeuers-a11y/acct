@@ -19,6 +19,9 @@
 * 「异常」= 状态 REJECTED 或 errors 非空；
 * 「可能重复记账」= ``duplicate_warning.matches`` 非空（判据见
   ``app/invoice/duplicates.py``）。
+* 「价税合计」是**含税**数，「发票项目」各行的金额是**不含税**的（页面上
+  那一列就叫「不含税金额」）—— 所以「税额」单列一格：各行相加 + 税额 =
+  价税合计。人工排除的行只留名字、标「已排除」，不写金额（它不在合计里）。
 
 **发票号码写成文本。** 全电发票的号码是 20 位数字；写成数值格会被 Excel
 变成 2.6342E+18 —— 用户拿着那个号码回检索页找不到票，这份导出就废了。
@@ -40,10 +43,10 @@ from app.printing.excel import (MAX_EXPORT_ROWS, ExportTooLarge, _num, _text,
 
 #: 表头。顺序就是列顺序。
 HEADERS = ["分类", "发票号码", "开票日期", "类型", "对方单位", "价税合计",
-           "发票项目", "页码", "来源文件", "状态", "异常原因", "可能重复记账"]
+           "税额", "发票项目", "页码", "来源文件", "状态", "异常原因", "可能重复记账"]
 
 #: 列宽。「发票项目」与「可能重复记账」最宽 —— 那两列是用户拿去核对的内容。
-WIDTHS = [12, 24, 12, 10, 24, 14, 36, 8, 20, 10, 30, 46]
+WIDTHS = [12, 24, 12, 10, 24, 14, 12, 36, 8, 20, 10, 30, 46]
 
 #: 状态 → 中文。与前端 ``invoice_upload.js`` 的 ``invoiceStatusText`` 一致：
 #: 同一批票，屏幕上叫「有问题」，导出里不能叫别的说法。
@@ -118,12 +121,25 @@ def _items(row: dict[str, Any]) -> str:
 
     金额取 ``resolution.line_amounts`` —— 那是**实际入账**的金额（服务端
     为了与发票合计对齐改过的那几分钱就在这里），与页面上逐行显示的一致。
+    该列是**不含税**金额（页面上那一列就叫「不含税金额」），所以税额单列一格：
+    ``发票项目`` 各额相加 + ``税额`` = ``价税合计``，逐行能加平。
+
+    **人工排除的行只写名字、标「已排除」，不写金额**：它不在
+    ``line_amounts`` 里，也不在 ``价税合计`` 里；照抄票面原额，这一行就
+    再也加不平了。
     """
     lines = row.get("lines") or []
-    amounts = (row.get("resolution") or {}).get("line_amounts") or {}
+    resolution = row.get("resolution") or {}
+    amounts = resolution.get("line_amounts") or {}
+    excluded = {int(item.get("line_index"))
+                for item in (resolution.get("line_resolution") or [])
+                if item.get("excluded") and item.get("line_index") is not None}
     parts = []
     for index, line in enumerate(lines):
         name = line.get("display_name") or line.get("name") or ""
+        if index in excluded:
+            parts.append(f"{name}（已排除）")
+            continue
         amount = amounts.get(str(index)) or line.get("amount") or ""
         parts.append(f"{name} {amount}".strip())
     return "；".join(part for part in parts if part)
@@ -172,6 +188,7 @@ def _sheet_row(row: dict[str, Any]) -> list[Any]:
         _text(TYPE_TEXT.get(row.get("invoice_type"), row.get("invoice_type") or "")),
         _text(service.counterparty(meta, row.get("invoice_type") or "")),
         _num(resolution.get("total") or meta.get("total_incl_tax")),
+        _num(resolution.get("tax") or meta.get("total_tax")),
         _text(_items(row)),
         _text(_page_label(row)),
         _text(row.get("source_file") or ""),
@@ -257,11 +274,11 @@ def _append_row(ws, values: list[Any]) -> None:
         cell = ws.cell(row, column, value)
         cell.font = Font(name="宋体", size=10)
         cell.alignment = Alignment(horizontal="center", vertical="center",
-                                   wrap_text=column in (7, 11, 12))
+                                   wrap_text=column in (8, 12, 13))
         if column == 2:
             cell.number_format = "@"
         if column == 3 and isinstance(value, date):
             cell.number_format = "yyyy-mm-dd"
-        if column == 6:
+        if column in (6, 7):
             cell.number_format = "#,##0.00"
             cell.alignment = Alignment(horizontal="right", vertical="center")
