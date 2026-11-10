@@ -273,6 +273,144 @@ TAIL_RE = re.compile(
     r"(-?\d+(?:\.\d+)?)\s+(\d+%|不征税|免税|\*)"
     r"(?:\s+(?:(-?\d+(?:\.\d+)?)|(\*)))?"
 )
+#: 「税率/征收率」那一格：``1%`` ``6%`` ``免税`` ``不征税``。
+#: 标准版式里它紧挨着金额（``TAIL_RE`` 认得）；这一条是给**税率被拆行甩到
+#: 别处**的版式兜底用的（见 ``_tail_by_rate_arithmetic``）。
+RE_RATE_CELL = re.compile(r"(\d+(?:\.\d+)?)\s*%|免税|不征税")
+#: 尾部三列的**算术自检**容差。票面税额是「金额 × 税率」四舍五入到分，
+#: 舍入误差最大 0.005 —— 这里留到 0.01，多给一点余量。
+TAIL_ARITHMETIC_TOL = Decimal("0.01")
+
+
+def _rate_fraction(token: str) -> Optional[Decimal]:
+    """税率那一格的数值形式：``1%`` → 0.01；``免税``/``不征税``/``*`` → 0。"""
+    token = (token or "").strip()
+    if token in ("免税", "不征税", "*"):
+        return Decimal(0)
+    if token.endswith("%"):
+        try:
+            return Decimal(token[:-1].strip()) / Decimal(100)
+        except (ArithmeticError, ValueError):
+            return None
+    return None
+
+
+def _tail_arithmetic_ok(amount: Decimal, rate_token: str, tax: Decimal) -> bool:
+    """「金额 × 税率 ≈ 税额」这条票面恒等式过不过。
+
+    税额那一列就是金额乘税率（四舍五入到分）。线上全量语料（14 个批次、
+    1312 行明细）里**每一行**都满足它 —— 所以它既能当**判据**
+    （列认错了就过不了），也能当**兜底的凭据**
+    （税率被拆行甩走时，靠它把金额与税额认出来）。
+    """
+    fraction = _rate_fraction(rate_token)
+    if fraction is None:
+        return False
+    return abs(amount * fraction - tax) <= TAIL_ARITHMETIC_TOL
+
+
+@dataclass
+class _Tail:
+    """一行明细的「尾巴」：金额、税率、税额，以及它们前面那一段。"""
+
+    amount: Decimal
+    tax_rate: str
+    tax: Decimal
+    prefix: str
+    quantity: Optional[Decimal] = None
+    unit_price: Optional[Decimal] = None
+
+
+def _tail_by_rate_arithmetic(flat: str) -> Optional[_Tail]:
+    """税率被拆行甩到别处时的兜底还原：**列序不变，位置会变**。
+
+    PDF 的表格是**按格排版**：文字流里各格的先后是渲染顺序，不是列顺序。
+    一格里的字太长会换行，于是下一格的内容（常见的是「税率/征收率」那格）
+    会插到**别的行**里去，「金额 税率 税额」三格就分家了。
+
+    真实案例（2026-11-10，线上票 26352000002384360776，物业电费 + 水费）：
+
+        *供电*电费 千瓦时 1%
+        （度）
+        26240 0.7425742574257 19485.15 194.85
+
+    「单位」那格是「千瓦时（度）」，太长被折成两行；「税率」那格的「1%」
+    就跟着跑到第一行末尾去了。``TAIL_RE``（「金额 税率 [税额]」）整行匹配
+    不上 —— **这一行明细被整条丢掉**：票上两行明细只认出「水费」那一行，
+    明细合计与票面合计对不上，凭证借贷不平。
+
+    还原办法：数字列的顺序永远是「数量 单价 金额 税额」，所以**末尾两个
+    数字就是金额与税额**；税率在整行里找。认出来的唯一凭据是**算术**：
+    金额 × 税率 ≈ 税额（``_tail_arithmetic_ok``）。对不上就**不认** ——
+    宁可像现在这样整行丢掉，也不给出一行胡来的金额。
+    """
+    # 「合 计 / 价税合计」以后是**票面合计**，不是这一行的数字列。有的版式把
+    # 合计印在明细**后面**，那几行会被并进最后一条明细 —— 不切掉的话，兜底
+    # 会把合计的金额当成这一行的金额（实测 100.00 变 500.00、折扣行翻成正数）。
+    for marker in END_MARKERS:
+        cut = flat.find(marker)
+        if cut >= 0:
+            flat = flat[:cut]
+    numbers: List[Tuple[int, int, Decimal]] = []
+    for m in RE_NUMBER.finditer(flat):
+        # 「1%」是税率那一格，不是金额或税额：它紧贴着 %，跳过。
+        if flat[m.end():].lstrip().startswith("%"):
+            continue
+        # 数量那一列可以是整数（``26240`` 度），所以这里**不**要求带小数点 ——
+        # 认错列的风险由下面那条算术自检兜着（对不上就不认）。
+        head = m.group().split(".")[0].lstrip("-").lstrip("0") or "0"
+        if len(head) > 8:
+            continue
+        numbers.append((m.start(), m.end(), Decimal(m.group())))
+    if len(numbers) < 2:
+        return None
+    # 找**最后一段**连续数字（中间只隔空白）。不要求它就在 item 末尾：
+    # ``_split_items`` 把明细后面那些不以 ``*`` 开头的行（开户银行、起止
+    # 期间）并进了同一个 item，所以「折行的那一行正好是最后一条明细」时，
+    # 数字段后面还跟着一大截字。那些行自己也可能夹着数字（「2026年09月
+    # 30日」），所以要从末尾往前找**第一段凑得出两个数**的。
+    run: List[Tuple[int, int, Decimal]] = []
+    for end in range(len(numbers) - 1, 0, -1):
+        candidate = [numbers[end]]
+        for i in range(end - 1, -1, -1):
+            if flat[numbers[i][1]:numbers[i + 1][0]].strip():
+                break
+            candidate.insert(0, numbers[i])
+        if len(candidate) >= 2:
+            run = candidate
+            break
+    if not run:
+        return None
+    amount, tax = run[-2][2], run[-1][2]
+    if amount == 0 and tax == 0:
+        # 0 元行没有算术可验（0 × 任何税率都等于 0），名字里随便一个百分数
+        # 都能冒充税率 —— 不猜。
+        return None
+    for m in reversed(list(RE_RATE_CELL.finditer(flat))):
+        token = m.group()
+        fraction = _rate_fraction(token)
+        if not fraction:
+            # 免税 / 不征税 / 0%：金额乘上去恒等于 0，自检对「金额」这一列
+            # 没有任何鉴别力（数量、单价随便哪个数字都能当金额）。没有算式
+            # 可核就不猜 —— 和整行丢掉一个代价，比写进去一行胡来的金额轻。
+            continue
+        if not _tail_arithmetic_ok(amount, token, tax):
+            continue
+        head = run[:-2]
+        quantity = unit_price = None
+        if len(head) >= 2:
+            quantity, unit_price = head[-2][2], head[-1][2]
+        elif len(head) == 1:
+            quantity = head[0][2]
+        prefix = flat[: run[0][0]]
+        if m.start() < len(prefix):
+            # 税率那一格不是名字的一部分：从名字里摘掉
+            prefix = prefix[: m.start()] + " " + prefix[m.end():]
+        return _Tail(
+            amount=amount, tax_rate=token, tax=tax, prefix=prefix.strip(),
+            quantity=quantity, unit_price=unit_price,
+        )
+    return None
 # 项目名末尾的常见单位词白名单。仅在前导空白存在时剥，避免误伤产品名本身
 # 以这些字结尾的合法情况（如"扫把"/"配件"/"机票款"等）。中英文单字/缩写/2-3 字单位。
 #
@@ -312,6 +450,10 @@ _UNIT_TOKENS = frozenset({
     "kV", "KV", "kw", "KW", "kwh", "KWH", "hp", "kVA",
 })
 
+#: 单位格末尾的括注别名：「千瓦时（度）」「瓶（箱）」。
+#: 括注是**单位的别名**，不是规格型号 —— 摘错地方，规格里就会多出半截单位。
+RE_UNIT_ALIAS = re.compile(r"[（(]([^（()）]*)[）)]$")
+
 def _extract_unit(rest: str) -> Tuple[str, str]:
     """从 rest 末尾抓取单位词（最长匹配），返回 (unit, rest_不含单位词)。
 
@@ -321,6 +463,26 @@ def _extract_unit(rest: str) -> Tuple[str, str]:
     s = rest.rstrip()
     if not s:
         return "", rest
+    # 单位格里常有括注别名（「千瓦时（度）」）。别名是**单位**的一部分，
+    # 不是规格型号：把整段当成规格型号，规格里就多出半截单位；而这一格里若
+    # 还夹着别的字（「电费 千瓦时（度）」），末尾抓单位词更是**一个都抓不到**
+    # —— 单位那格在票面上被折成两行时，文字流里就是这样拼的（见
+    # ``_tail_by_rate_arithmetic`` 那个案例）。所以先把括注摘下来，认出单位
+    # 词再把括注装回去。
+    #
+    # 两道门槛，缺一条就会把**规格**当成单位摘走（凭证摘要跟着变短）：
+    # 括注里本身得是单位词（「（度）」是，「（A4）」「（2.5）」「（电动）」不是）；
+    # 括注前那个单位词得自成一段（「钢筋 米（2.5）」的「米」不认，
+    # 「塑料米（袋）」的「米」也不认）。
+    alias = RE_UNIT_ALIAS.search(s)
+    if alias and alias.group(1).strip() in _UNIT_TOKENS:
+        head = s[: alias.start()].rstrip()
+        for L in (3, 2, 1):
+            if len(head) < L or head[-L:] not in _UNIT_TOKENS:
+                continue
+            if len(head) == L or head[-L - 1].isspace():
+                return head[-L:] + s[alias.start():], head[:-L].rstrip()
+        # 括注前面不是单位词：整段留给规格型号（原来就是这么处理的）
     for L in (3, 2, 1):
         if len(s) >= L and s[-L:] in _UNIT_TOKENS:
             return s[-L:], s[:-L].rstrip()
@@ -757,6 +919,8 @@ def _parse_item(raw: str, header: str = "") -> Optional[InvoiceLine]:
     # 与税额丢掉。所以：**有真税率的匹配优先**，实在没有才用星号档。
     best = None
     best_star = None
+    best_ok = None
+    best_ok_star = None
     for cand in TAIL_RE.finditer(flat):
         try:
             amt = Decimal(cand.group(1))
@@ -768,26 +932,48 @@ def _parse_item(raw: str, header: str = "") -> Optional[InvoiceLine]:
         head = cand.group(1).split(".")[0].lstrip("-").lstrip("0") or "0"
         if len(head) > 8:
             continue
+        # 算术自检过的那一档另存一份：票面恒等式是「税额 = 金额 × 税率」，
+        # 列认错了就过不了它（线上语料 1312 行明细**每一行**都过，
+        # 所以这一挑不改结果，只把认错列的候选剔掉）。
+        tax_val = Decimal(cand.group(3)) if cand.group(3) is not None else Decimal("0")
+        ok = _tail_arithmetic_ok(amt, cand.group(2), tax_val)
         if cand.group(2) == "*":
             best_star = cand
+            if ok:
+                best_ok_star = cand
         else:
             best = cand
-    if best is None:
-        best = best_star
-    if best is None:
+            if ok:
+                best_ok = cand
+    m = best_ok
+    tail: Optional[_Tail] = None
+    if m is None:
+        # 算术自检挑不出一个真税率候选：要么标准列序认不出来，要么认出来的
+        # 那一段**过不了自检** —— 三格分家时还会凑出一个「税额 税率」的假
+        # 尾巴（金额那一格被当成税额）。先试兜底；兜底也不成立才退回没校验
+        # 的候选（真税率档仍排在星号档前面），老版式照旧。
+        tail = _tail_by_rate_arithmetic(flat)
+        if tail is None:
+            m = best or best_ok_star or best_star
+    if m is None and tail is None:
         return None
-    m = best
-    amount = amt
-    tax_rate = m.group(2)
-    if tax_rate == "*":
-        # 票面把「免税」印成星号。界面上直接显示「*」没人看得懂，
-        # 而这一栏是给人看的 —— 显示「免税」，语义与票面一致
-        # （免税的票没有税额，进项不可抵扣）。
-        tax_rate = "免税"
-    # 税额同样走 Decimal —— 「1.41」进、「1.41」出，不经 float。
-    # 税额那一栏印星号（免税/不征税）时就是 0。
-    tax = Decimal(m.group(3)) if m.group(3) is not None else Decimal("0")
-    prefix = flat[: m.start()].strip()
+    if tail is not None:
+        amount = tail.amount
+        tax_rate = tail.tax_rate
+        tax = tail.tax
+        prefix = tail.prefix
+    else:
+        amount = Decimal(m.group(1))
+        tax_rate = m.group(2)
+        if tax_rate == "*":
+            # 票面把「免税」印成星号。界面上直接显示「*」没人看得懂，
+            # 而这一栏是给人看的 —— 显示「免税」，语义与票面一致
+            # （免税的票没有税额，进项不可抵扣）。
+            tax_rate = "免税"
+        # 税额同样走 Decimal —— 「1.41」进、「1.41」出，不经 float。
+        # 税额那一栏印星号（免税/不征税）时就是 0。
+        tax = Decimal(m.group(3)) if m.group(3) is not None else Decimal("0")
+        prefix = flat[: m.start()].strip()
 
     # 项目名：第一个 `*类 名*`（类名中允许空格）
     name_match = re.search(r"\*([^\*]+?)\*(.*)", prefix)
@@ -858,7 +1044,10 @@ def _parse_item(raw: str, header: str = "") -> Optional[InvoiceLine]:
     # 但 PDF 拆行常造成前缀只剩 1 个数字（通常是数量）。所以 len==1 也按 quantity 提取。
     #
     # **通行费版式不适用**：它没有这两列，那两个 8 位数是通行日期。
-    if not is_discount and numbers and not is_toll:
+    # **兜底那条路也不适用**（``tail is not None``）：数字列已经在尾巴里被
+    # 剥出去了，剩下的数字是规格型号里的（「厢式车 4.2米」的 4.2）—— 再剥
+    # 一遍就把规格砍掉半截，数量还成了 4.2。数量与单价从尾巴那边拿。
+    if not is_discount and numbers and not is_toll and tail is None:
         if len(numbers) >= 2:
             quantity = numbers[-2]
             unit_price = numbers[-1]
@@ -879,6 +1068,14 @@ def _parse_item(raw: str, header: str = "") -> Optional[InvoiceLine]:
                     continue
 
     rest = rest.strip()
+    if tail is not None and not is_toll and not is_discount:
+        # 兜底那条路：数字列都在「尾巴」里，已经被剥出去了（rest 里没有数字
+        # 时），数量与单价得从尾巴那边拿回来。名字区若已经抽到值就别用空值
+        # 冲掉它；折扣行不给（与上面标准路径同一口径）。
+        if tail.quantity is not None:
+            quantity = tail.quantity
+        if tail.unit_price is not None:
+            unit_price = tail.unit_price
     # 单位词提取：用 _UNIT_TOKENS 白名单替代原来的 RE_CHINESE_SHORT 末尾 1-3 字启发式，
     # 避免"设基金/服务/费"等被错识别为 unit，并补上 kg/pcs/m 等英文/缩写单位。
     spec = rest
