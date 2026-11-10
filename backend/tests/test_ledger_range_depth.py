@@ -53,6 +53,23 @@ def _build_deep(db, book) -> dict[str, Subject]:
     return made
 
 
+def _build_deeper(db, book) -> dict[str, Subject]:
+    """再往下撑一层：110101 → 11010101 → 1101010101（真正的末级）。
+
+    分录只挂在末级上，所以「末级在选中层级的下面两层」才是用户遇到的情形
+    （用户 2026-11-10：物业账套预收账款 2026-08）。
+    """
+    deep = _build_deep(db, book)
+    parent = deep["11010101"]
+    parent.is_leaf = False
+    child = Subject(book_id=book.id, year=parent.year, code="1101010101", name="甲一",
+                    category=parent.category, direction=parent.direction,
+                    level=parent.level + 1, parent_id=parent.id, sort_no=0)
+    db.add(child)
+    db.commit()
+    return {**deep, "1101010101": child}
+
+
 def _codes_in_tree(payload: dict) -> list[str]:
     """树里出现过的科目编码（按出现顺序，相邻重复只算一次）。"""
     out: list[str] = []
@@ -73,6 +90,46 @@ def _detail(db, book, periods, subs, root_code: str, lo: str | None, hi: str | N
 
 
 # --------------------------------------------------------------------- 范围能到第三级
+
+
+def test_范围框在二级时整支下面的末级分录也查得到(
+    db, book, periods, subjects, make_voucher
+):
+    """范围框在二级（110101）时，**它下面那层的末级上的分录**也得在账上。
+
+    用户 2026-11-10 批注：物业账套预收账款 2026-08 明细账只查出 6 条分录，
+    而科目余额表上同一月同一科目的发生额大得多 —— 差的就是末级那一层：
+    树在选中层级处被截断，末级上的分录既不在「分录」行里，也不在
+    父科目的「本月合计」里（期初却是对的，期初走引擎、按整棵子树汇总）。
+    """
+    deep = _build_deeper(db, book)
+    subs = {**subjects, **deep}
+    make_voucher("2026-02-10", dr=[("1101010101", 300, "买股票")],
+                 cr=[("5001", 300, "买股票")], posted=True)
+
+    payload = _detail(db, book, periods, subs, "1101", "110101", "110101")
+    codes = _codes_in_tree(payload)
+    assert "11010101" in codes, f"中间层没进树，实际 {codes}"
+    assert "1101010101" in codes, f"末级科目没进树，实际 {codes}"
+
+    entries = [r for r in payload["rows"] if r["kind"] == "ENTRY"]
+    assert len(entries) == 1, f"那一笔分录没查出来，实际 {len(entries)} 条"
+    assert Decimal(str(entries[0]["debit"])) == Decimal("300")
+
+    # 父科目的「本月合计」也要含这一笔 —— 它是逐级上卷出来的
+    parent = next(r for r in payload["rows"]
+                  if r["subject_code"] == "1101" and r["kind"] == "MONTH_TOTAL")
+    assert Decimal(str(parent["debit"])) == Decimal("300"), (
+        f"父科目借方应为 300，实际 {parent['debit']}")
+
+    # **明细账与总账必须同数**（用户 2026-11-10：明细账一个月只有 6 笔，
+    # 总账上那一月的发生额却是明细账的好几倍）。总账走引擎、明细账直查分录，
+    # 两条路给出的数必须一样，否则用户无从判断该信哪一个。
+    total = queries.general_ledger(
+        db, book.id, subs["1101"], periods[2], periods[2], False)
+    gl = next(r for r in total["rows"] if r["kind"] == "MONTH_TOTAL")
+    assert Decimal(str(gl["debit"])) == Decimal(str(parent["debit"])), (
+        f"总账借方 {gl['debit']} 与明细账父科目借方 {parent['debit']} 对不上")
 
 
 def test_范围框到第三级时中间层仍在树上而范围外的兄弟不在(

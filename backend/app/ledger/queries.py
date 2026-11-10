@@ -412,18 +412,27 @@ def detail_ledger(
             parent = by_id.get(parent.parent_id) if parent.parent_id else None
     keep |= selected_ids
 
-    def collect(node: Subject) -> None:
+    def collect(node: Subject, in_range: bool = False) -> None:
         included_nodes.add(node.id)
         # 选中的那一支 **整支**留下（它的下级全在范围内）；
         # 中间层只留下通往范围内科目的那一条。
-        node_children = (children.get(node.id, []) if node.id in selected_ids
+        #
+        # 「整支」必须**一路递归下去**（用户 2026-11-10 批注：物业账套
+        # 预收账款 2026-08 只查出 6 条分录，而余额表上那一月明明有上百笔）：
+        # 分录只挂在**末级**科目上，只把直接下级留下、它下面那层全砍掉，
+        # 那些末级上的分录一条都查不出来 —— 页面上表现为「这个月只有几笔」，
+        # 而期初余额还是对的（期初走引擎，按整棵子树汇总），
+        # 两处对不上，用户只能看着一笔笔数。
+        if node.id in selected_ids:
+            in_range = True
+        node_children = (children.get(node.id, []) if in_range
                          else [c for c in children.get(node.id, []) if c.id in keep])
         branch_order[node.id] = node_children
         if not node_children:
             selected_leaf_ids.append(node.id)
             return
         for child in node_children:
-            collect(child)
+            collect(child, in_range)
 
     included_nodes.add(subject.id)
     if comprehensive:
