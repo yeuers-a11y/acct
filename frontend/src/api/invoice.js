@@ -1,4 +1,5 @@
 import { http, getLatest } from './client'
+import { downloadFile } from './print'
 
 export const getConfig = (bookId) => http.get(`/books/${bookId}/invoices/config`).then(r => r.data)
 export const saveConfig = (bookId, payload) => http.put(`/books/${bookId}/invoices/config`, payload).then(r => r.data)
@@ -83,3 +84,13 @@ export const searchRecords = (bookId, params) =>
  */
 export const getOriginal = (bookId, recordId) =>
   http.get(`/books/${bookId}/invoices/records/${recordId}/original`, { skipCache: true }).then(r => r.data)
+
+/**
+ * 导出这一批**还没入账**的发票明细（未入账、异常、可能重复记账、已忽略）。
+ *
+ * 走带鉴权的下载：token 存在 localStorage、由 axios 拦截器注入请求头，
+ * `window.open` 那种裸请求会 401（理由见 api/print.js 的说明）。
+ */
+export const exportExceptions = (bookId, batchId) =>
+  downloadFile(`/books/${bookId}/invoices/batches/${batchId}/exceptions.xlsx`, {},
+    '发票异常明细.xlsx')

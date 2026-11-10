@@ -128,9 +128,17 @@ export async function downloadFile(path, params = {}, fallbackName = '导出.xls
   saveBlob(res.data, filenameOf(res) || fallbackName)
 }
 
-function blobDetail(res) {
+/**
+ * 从 blob 响应里取出后端那句中文说明（**取不到就返回 null**，由调用方兜底）。
+ *
+ * **必须是 async**：`res.data.text()` 返回的是 Promise，不是字符串。
+ * 直接 JSON.parse 它会拿到 "[object Promise]" 抛 SyntaxError，被下面的 catch
+ * 吞掉，于是**永远**返回 null —— 所有下载失败都只剩一句笼统的「导出失败」，
+ * 后端写好的原因（哪一批、为什么不行）一句也传不到界面上。
+ */
+async function blobDetail(res) {
   try {
-    return JSON.parse(res.data.text())?.detail
+    return JSON.parse(await res.data.text())?.detail
   } catch {
     return null
   }

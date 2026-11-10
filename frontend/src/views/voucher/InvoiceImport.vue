@@ -276,10 +276,27 @@
                   title="正在后台解析。文件已保存，可以离开本页；完成后回到处理历史打开即可。" />
         <el-alert v-else-if="batch.status === 'FAILED'" type="error" :closable="false" show-icon class="mb"
                   :title="batchSummaryTitle" />
+        <!--
+          「导出异常明细」摆在概要条**右边的空白里**。
+
+          为什么不在卡片头部那排按钮旁边：那一排是「重新计算预览 / 作废批次 /
+          确认生成」—— 三个都是**会改数据**的动作。导出是**只读**的，
+          混进去容易被当成第四个动作点下去。
+
+          el-alert 的内容区默认按内容宽度排（不撑满），按钮就靠不到右边 ——
+          所以下面把内容区撑满，让这一行自己把按钮推到右边。
+        -->
         <el-alert v-else
-          :type="batch.error_count ? 'error' : 'success'" :closable="false" show-icon class="mb"
-          :title="batchSummaryTitle"
-        />
+          :type="batch.error_count ? 'error' : 'success'" :closable="false" show-icon class="mb alert-summary"
+        >
+          <template #title>
+            <div class="alert-summary-row">
+              <span>{{ batchSummaryTitle }}</span>
+              <el-button size="small" :loading="exporting" :disabled="!unbookedCount"
+                         @click="exportExceptionDetail">导出异常明细</el-button>
+            </div>
+          </template>
+        </el-alert>
         <el-alert v-if="batch.error_count" type="warning" :closable="false" show-icon class="mb"
                   title="请展开红色发票，修正类型或科目后点击「重新计算预览」；所有异常消除后才能确认。" />
         <el-alert v-if="batch.error_count" type="info" :closable="false" show-icon class="mb"
@@ -684,6 +701,9 @@ const totalBytes = computed(() => files.value.reduce((sum, file) => sum + (file.
 const uploading = ref(false)
 const committing = ref(false)
 const previewing = ref(false)
+// 正在导出异常明细（按钮上的转圈）。导出会下载一个文件，
+// 用户等的是文件，所以按钮得给个「在动」的反馈。
+const exporting = ref(false)
 // 正在重新解析的那一张（按钮上的 loading）。用 id 而不是布尔量 ——
 // 一批几十张发票，哪一张转圈要能看出来。
 const reparsingId = ref(null)
@@ -770,13 +790,16 @@ const pageLabel = (row) => {
 // 入账，它该留在列表里 —— 用户就是靠这个列表把它取消忽略、补生成凭证的。
 const onlyUnbooked = ref(true)
 const allInvoices = computed(() => batch.value?.invoices || [])
-const visibleInvoices = computed(() => {
-  const rows = allInvoices.value
-  if (!onlyUnbooked.value) return rows
-  return rows.filter(row => !row.voucher_id)
-})
+// 这一批**还没入账**的那些。判据只写这一处，下面三样都由它算出来：
+// **有没有凭证**，不是状态写的什么 —— 凭证被删掉时状态还停在 COMMITTED，
+// 那张票其实已经不在账上了。与后端导出（app/invoice/export.py）、
+// service.status_counts 是同一个判据。
+const unbookedRows = computed(() => allInvoices.value.filter(row => !row.voucher_id))
+const visibleInvoices = computed(() => onlyUnbooked.value ? unbookedRows.value : allInvoices.value)
 // 被筛掉的那几张（已生成凭证的）—— 用来把「藏了多少」讲清楚。
-const bookedCount = computed(() => allInvoices.value.filter(row => row.voucher_id).length)
+const bookedCount = computed(() => allInvoices.value.length - unbookedRows.value.length)
+// 这一批**还没入账**的张数 —— 导出异常明细导的就是它们。
+const unbookedCount = computed(() => unbookedRows.value.length)
 // 空表时要讲清楚是「筛掉了」还是「本来就没有」—— 空表本身不说明任何事。
 const emptyHint = computed(() => {
   if (onlyUnbooked.value && bookedCount.value) {
@@ -1143,6 +1166,13 @@ async function recalculate() {
   previewing.value = true
   try { batch.value = await invoiceApi.previewBatch(store.bookId, batch.value.id, overridePayload()); ElMessage.success('预览已重新计算') } finally { previewing.value = false }
 }
+// 导出这一批还没入账的发票明细（未入账、异常、可能重复记账、已忽略）。
+// 走带鉴权的下载（api/print.js 的 downloadFile），错误提示由它弹。
+async function exportExceptionDetail() {
+  if (!batch.value?.id) return
+  exporting.value = true
+  try { await invoiceApi.exportExceptions(store.bookId, batch.value.id) } finally { exporting.value = false }
+}
 async function reparse(row) {
   reparsingId.value = row.id
   try {
@@ -1192,6 +1222,12 @@ onBeforeUnmount(stopBatchPolling)
 .invoice-head p { margin: 6px 0 0; color: var(--cwq-muted); font-size: 13px; }
 .invoice-head-actions, .result-actions { gap: 8px; }
 .invoice-tabs :deep(.el-tabs__content) { overflow: visible; }
+/* 概要条右边的「导出异常明细」按钮。
+   el-alert 的内容区默认按内容宽度排（不撑满），按钮就靠不到右边 ——
+   先把内容区撑满，标题那一行再自己把按钮推到右边。 */
+.alert-summary :deep(.el-alert__content) { flex: 1; }
+.alert-summary :deep(.el-alert__title) { width: 100%; }
+.alert-summary-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .invoice-config-card, .invoice-upload-card, .invoice-history-card, .invoice-result-card { margin-bottom: 14px; }
 .section-head { justify-content: space-between; gap: 14px; font-weight: 600; }
 .section-head .muted { font-size: 12px; font-weight: 400; }

@@ -6,13 +6,12 @@
 from __future__ import annotations
 
 import io
-import re
 import unicodedata
 from datetime import date
 from decimal import Decimal, InvalidOperation
 from typing import Any, Optional
 
-from app.core.text_clean import scrub_xml_chars
+from app.core.text_clean import filename_part, scrub_xml_chars
 from app.printing.excel import MAX_EXPORT_ROWS, ExportTooLarge
 from app.printing.excel import _num as _excel_number
 from app.printing.excel import _text as _excel_text
@@ -55,14 +54,10 @@ def _transaction_span(line: dict[str, Any]) -> str:
             if tx_dates else "全部已上传")
 
 
-def _filename_part(value: Any) -> str:
-    return re.sub(r'[<>:"/\\|?*\x00-\x1f]', '', str(value or "")).strip()
-
-
 def fund_line_filename(book_name: str, line: dict[str, Any]) -> str:
     """账套名-银行名（没有就用科目名）-首笔到末笔日期。"""
     bank_name = line.get("bank_name") or line.get("account_name") or "银行账户"
-    parts = [_filename_part(book_name), _filename_part(bank_name), _transaction_span(line)]
+    parts = [filename_part(book_name), filename_part(bank_name), _transaction_span(line)]
     return "-".join(parts) + ".xlsx"
 
 

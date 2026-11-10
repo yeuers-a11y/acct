@@ -44,10 +44,12 @@ t('表格的数据源是过滤后的那份', () => {
 })
 
 t('过滤口径是「没有凭证」，不是状态', () => {
-  const m = VIEW.match(/const visibleInvoices = computed\(\(\) => \{[\s\S]*?\}\)\n/)
-  assert.ok(m, '找不到 visibleInvoices')
+  // 判据只有 unbookedRows 一处：按钮禁用、概要张数、这张表都从它取数。
+  const m = VIEW.match(/const unbookedRows = computed\([^\n]*\)\n/)
+  assert.ok(m, '找不到 unbookedRows')
   assert.match(m[0], /!row\.voucher_id/)
   assert.doesNotMatch(m[0], /row\.status/)
+  assert.match(VIEW, /const visibleInvoices = computed\(\(\) => onlyUnbooked\.value \? unbookedRows\.value : allInvoices\.value\)/)
 })
 
 t('开关开着时按钮变成「显示全部发票」', () => {

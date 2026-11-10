@@ -2675,6 +2675,26 @@ def discard_batch(db: Session, batch: InvoiceBatch, user: SysUser) -> None:
     db.commit()
 
 
+def effective_status(status: str, voucher_id: int | None) -> str:
+    """这张票**实际上**是什么状态。
+
+    **判据是「有没有凭证」，不是状态写的什么。**
+
+    凭证被删掉之后，数据库的外键 ``ON DELETE SET NULL`` 会把
+    ``voucher_id`` 清空，而 ``status`` 还停在「COMMITTED」——
+    那条记录其实**已经不在账上了**，却会被算进「已入账」那一格。
+    后果是界面上「可生成」永远是 0、「确认生成 N 张凭证」那个按钮
+    永远是灰的：用户明明有一张没入账的票，却再也点不动它。
+
+    **这是「有效状态」的唯一出处**：``status_counts`` 用的是同一规则的
+    SQL 版本（``case()`` —— 分组统计要下推到数据库才快），要拿单条记录
+    算的时候用这个函数。两处都指着这一段说明。
+    """
+    if status == "COMMITTED" and not voucher_id:
+        return "READY"
+    return status or ""
+
+
 def status_counts(db: Session, batch_ids: list[int]) -> dict[int, dict[str, int]]:
     """一批批次的各状态张数，按批次 id 归拢。
 
@@ -2701,6 +2721,9 @@ def status_counts(db: Session, batch_ids: list[int]) -> dict[int, dict[str, int]
     # 永远是灰的：用户明明有一张没入账的票，却再也点不动它。
     #
     # 所以这里按「有没有凭证」来分类：没有凭证的「已生成」一律算「可生成」。
+    #
+    # **这条规则的出处是 :func:`effective_status`** —— 这里的 ``case()`` 是
+    # 它的 SQL 版（分组统计要下推到数据库才快），两处必须同时改。
     effective = case(
         (
             and_(InvoiceRecord.status == "COMMITTED", InvoiceRecord.voucher_id.is_(None)),

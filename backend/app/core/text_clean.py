@@ -30,6 +30,7 @@
 from __future__ import annotations
 
 import re
+from typing import Any
 
 #: **XML 1.0 不允许写进文档的字符**：
 #:
@@ -82,3 +83,22 @@ def has_illegal_xml_chars(text: str) -> bool:
     if not text:
         return False
     return bool(_ILLEGAL_XML_CHARS.search(text))
+
+
+#: 文件名里**不能出现**的字符：路径分隔符与 Windows 保留的那几个。
+#:
+#: 导出件的名字常常来自上传方（``multipart`` 的 filename 原样入库），不是
+#: 浏览器保证过的干净 basename。带着 ``../`` 的名字进了 ``Content-Disposition``，
+#: 浏览器会截成最后一段 —— 用户下到的文件叫 ``passwd.xlsx``，既丢了前缀；
+#: 响应头里留着「/」也不合 RFC 5987（attr-char 不含它）。
+_ILLEGAL_FILENAME_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+
+
+def filename_part(value: Any) -> str:
+    """文件名的一段：去掉路径分隔符与文件系统非法字符。
+
+    与发票导出、资金线导出用的是**同一份**（原先是资金线模块里的私有函数，
+    两边各写一遍迟早会漂）。这里不做别的加工 —— 大小写、空白、空名都原样
+    交给调用方判断。
+    """
+    return _ILLEGAL_FILENAME_CHARS.sub("", str(value or "")).strip()

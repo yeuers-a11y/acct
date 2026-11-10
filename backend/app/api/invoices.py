@@ -23,13 +23,15 @@ from app.core.deps import get_current_user, get_my_book, require_book_write
 # 指向的其实是同步版 —— 端点是同步 ``def``，不能再 await。
 from app.core.uploads import (UploadTooLarge, human_bytes, read_upload_sync as read_upload,
                               save_upload_to_temp)
-from app.invoice import print_pages, search, service, storage
+from app.invoice import export, print_pages, search, service, storage
 from app.models import InvoiceBatch, InvoiceRecord, Book, SysUser, UserBook
 
 
 router = APIRouter(prefix="/api/books/{book_id}/invoices", tags=["发票"])
 
 log = logging.getLogger("cwq")
+
+XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
 
 def _request_id(request: Request) -> str:
@@ -348,6 +350,42 @@ def get_invoice_batch(batch_id: int, book: Book = Depends(get_my_book), db: Sess
         # 两处口径必须一致（漏一处，用户在历史里点开批次就看不到提示）。
         "invoices": service.serialize_records(db, batch, records, subjects),
     }
+
+
+@router.get("/batches/{batch_id}/exceptions.xlsx")
+def export_invoice_exceptions(batch_id: int, request: Request,
+                              book: Book = Depends(get_my_book),
+                              db: Session = Depends(get_db)):
+    """导出这一批**还没入账**的发票明细（未入账、异常、可能重复记账、已忽略）。
+
+    **只读**：导出的就是批次页上那一屏，一行不多一行不少。它不改任何数据，
+    所以只读权限就能导（``get_my_book``，VIEWER 也可以）。
+    """
+    from app.printing.excel import ExportTooLarge
+
+    batch = _batch(book, db, batch_id)
+    records = db.scalars(select(InvoiceRecord).where(
+        InvoiceRecord.batch_id == batch.id).order_by(InvoiceRecord.page_index)).all()
+    try:
+        rows = export.exception_rows(db, batch, records)
+        if not rows:
+            raise HTTPException(422, "这一批没有未入账的发票，没有可导出的异常明细")
+        data = export.make_workbook(book, batch, rows)
+    except HTTPException:
+        raise
+    except ExportTooLarge as exc:
+        raise HTTPException(413, str(exc)) from exc
+    except SQLAlchemyError as exc:
+        db.rollback()
+        raise _db_error(request, exc) from exc
+    name = export.export_filename(book.name, batch.filename)
+    return Response(content=data, media_type=XLSX_MIME,
+                    headers={"Content-Disposition": f"attachment; {_rfc5987(name)}",
+                             # **源站自己写死这一条**：这份 xlsx 是按登录用户区分的
+                             # 账套数据（发票号、对方单位、金额，还带着账上匹配到的
+                             # 凭证号），不能进任何缓存。反代那边也会补一条，但 CDN
+                             # 规则漏一条就出事 —— 与 books.py 的期初余额导出同款。
+                             "Cache-Control": "no-store"})
 
 
 @router.post("/batches/{batch_id}/preview")

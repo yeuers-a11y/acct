@@ -182,9 +182,13 @@ def match_summary(matches: Sequence[dict[str, Any]]) -> str:
     parts = []
     for item in matches:
         subject = " ".join(x for x in (item.get("subject_code"), item.get("subject_name")) if x)
-        parts.append(
-            f"{item.get('voucher_no', '')}（{item.get('voucher_date', '')}，"
-            f"{'借' if item.get('direction') == 'DEBIT' else '贷'} {subject} "
-            f"{item.get('amount', '')}）"
-        )
+        # **摘要要带上**：用户靠它认出账上到底是哪一笔（界面上那份渲染就带着，
+        # 前端用例也钉住了这一点）—— 这里少了它，导出件就认不出那一笔。
+        summary = (item.get("summary") or "").strip()
+        text = (f"{item.get('voucher_no', '')}（{item.get('voucher_date', '')}，"
+                f"{'借' if item.get('direction') == 'DEBIT' else '贷'} {subject} "
+                f"{item.get('amount', '')}")
+        if summary:
+            text += f"，{summary}"
+        parts.append(text + "）")
     return "、".join(parts)
