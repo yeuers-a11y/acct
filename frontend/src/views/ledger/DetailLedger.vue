@@ -118,6 +118,7 @@ import { downloadFile } from '@/api/print'
 import PrintDialog from '@/components/PrintDialog.vue'
 import SubjectPicker from '@/components/SubjectPicker.vue'
 import { useLatestLoad } from '@/composables/useLatestLoad'
+import { useForegroundRefresh } from '@/composables/useForegroundRefresh'
 import { useUrlConditions } from '@/composables/useUrlConditions'
 import { useSessionStore } from '@/stores/session'
 import { reportNumber } from '@/utils/format'
@@ -259,7 +260,9 @@ function anchorPeriods() {
 /** 只认最新一趟：期间/科目下拉连点时，旧响应不许覆盖新数据。 */
 const { loading, error: loadError, run, isStale } = useLatestLoad('ledger/detail')
 
-async function load() {
+async function load(opts) {
+  // **opts 可能是模板传进来的事件对象**（@change="load"），所以按 === true 判。
+  const silent = opts?.silent === true
   if (!store.bookId || !subjectId.value) return
   // 期间还没灌完就查，后端会拿**它自己默认的那一期**当上下界 ——
   // 请求里压根没有 from/to，回来的数是另一段区间，页面上看着还像那么回事。
@@ -272,7 +275,7 @@ async function load() {
       from_subject_id: isComprehensive.value ? fromSubjectId.value : undefined,
       to_subject_id: isComprehensive.value ? toSubjectId.value : undefined,
       include_unposted: includeUnposted.value
-    }))
+    }), { silent })
   } catch (e) {
     // 加载失败**不是**「没有数据」：这两件事在页面上长得一模一样。
     // 拦截器已经弹过提示了，这里只要别让它变成一个没人接的 rejection ——
@@ -289,6 +292,23 @@ async function load() {
   const maxPage = Math.max(1, Math.ceil(d.rows.length / pageSize.value))
   if (page.value > maxPage) page.value = maxPage
 }
+/**
+ * 切回前台重取一次（原地重取，不整页重挂 —— 理由见 composables/useForegroundRefresh.js）。
+ *
+ * 科目树也一起重取（有人新加了科目，这一页要看得见），但**保留用户选的科目**：
+ * 整页重挂那会儿是把它悄悄拨回 1001 的 —— 用户白选一趟，还以为是自己点错了。
+ */
+useForegroundRefresh(async () => {
+  try {
+    await loadSubjects({ keepSelection: true })
+    // 科目树变了（别人改了科目表），起止子科目可能已经不在这一支里 ——
+    // 不对齐，后端直接 400（见 alignSubjectRange 的说明）。
+    alignSubjectRange()
+  } catch {
+    // 科目树拉不到就还用原来那份，下面照样取数
+  }
+  load({ silent: true })
+})
 
 /** 条件变了就回第一页：停在原来那页会看着像「明细少了」。 */
 function onFilterChange() { page.value = 1; load() }
@@ -362,7 +382,7 @@ function onToSubjectChange() {
   page.value = 1; load()
 }
 
-async function loadSubjects() {
+async function loadSubjects({ keepSelection = false } = {}) {
   // **年度必带**：科目表每个年度各有一份（后端迁移 0032）
   const tree = await subjectApi.subjectTree(
     store.bookId, { include_inactive: true, year: store.currentYear })
@@ -371,6 +391,9 @@ async function loadSubjects() {
     return [item, ...flatten(node.children || [], node.id)]
   })
   subjects.value = flatten(tree)
+  // 用户选的科目还在树上就留着它（切回前台重取科目树时走这条）。
+  // 不在了才落回默认 —— 落回默认是「原来那个 id 已经查不出数了」的兜底。
+  if (keepSelection && subjects.value.some((s) => s.id === subjectId.value)) return
   /** 默认落在 **1001 库存现金**。
    *
    *  翻明细账十有八九是先看「钱搁在哪儿」，1001 是这张表的头一条。

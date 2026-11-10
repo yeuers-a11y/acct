@@ -209,6 +209,7 @@ import * as api from '@/api/voucher'
 // 只有真的点「打印」才去取。
 const PrintDialog = defineAsyncComponent(() => import('@/components/PrintDialog.vue'))
 import { useUrlConditions } from '@/composables/useUrlConditions'
+import { useForegroundRefresh } from '@/composables/useForegroundRefresh'
 import { useLatestLoad } from '@/composables/useLatestLoad'
 import { useSessionStore } from '@/stores/session'
 import { conditionsBelongTo } from '@/utils/filterScope'
@@ -348,7 +349,9 @@ function firstSummary(row) {
   return s || row.remark || '—'
 }
 
-async function load() {
+async function load(opts) {
+  // **opts 可能是模板传进来的事件对象**（@keyup.enter="load"），所以按 === true 判。
+  const silent = opts?.silent === true
   if (!store.bookId) return
   // 切账套的**那一瞬间**期间还在路上（store 已经把上一个账套的期间清干净了）。
   // 这时 periodId 是 0，不带期间查就是「把整本账的凭证全拉一遍」——
@@ -363,7 +366,7 @@ async function load() {
   // 是两道防线，缺一不可（理由见 useLatestLoad 的文件头）。
   let d
   try {
-    d = await run(() => api.queryVouchers(store.bookId, queryParams()))
+    d = await run(() => api.queryVouchers(store.bookId, queryParams()), { silent })
   } catch {
     // 加载失败**不是**「没有凭证」：这两件事在页面上长得一模一样。
     // 以前这里一声不吭：run() 把真错照原样往外抛，这里没人接 →
@@ -379,8 +382,29 @@ async function load() {
   if (isStale(d)) return
   rows.value = d.items
   total.value = d.total
+  // **页码夹回有效范围**：切回前台重取是**原地**重取，用户停着的页码留着
+  // （重挂那会儿是回第一页）。可期间里别的凭证被删掉、被结账之后，
+  // 停着的那一页可能已经不存在了 —— 停在越界的页码上就是一张空表，
+  // 看着像「这批凭证没了」。夹回最后一页，再取一次。
+  const maxPage = Math.max(1, Math.ceil((d.total || 0) / query.page_size))
+  if (query.page > maxPage) {
+    query.page = maxPage
+    return load(opts)
+  }
   loadCheck()
 }
+/**
+ * 切回前台（窗口重新拿到焦点 / 标签页重新可见）时重取一次。
+ *
+ * 以前这一刀是「整页重挂」（壳层改 viewKey → 组件连同 DOM 一起销毁重建）：
+ * 表格先空后满、滚动与勾选全丢，用户刚点下去的那一下也被吞掉 ——
+ * 「点一下，整页刷新，动作没发生」。这里改成**原地重取**：数据照旧是服务端新值，
+ * 页面不重建，点击照常生效。
+ *
+ * **静默**：不亮 loading —— 表格的遮罩会盖住整张表，用户刚点下去的那一下
+ * 正好落在遮罩上，动作照样被吃掉（见 composables/useLatestLoad.js）。
+ */
+useForegroundRefresh(() => load({ silent: true }))
 /**
  * 断号和时序只跟「期间」有关，跟筛选条件无关：条件栏筛的是跨年的一堆凭证，
  * 而断号说的是号段本身连不连得上。所以这里固定查顶栏那个期间，不跟着条件走。

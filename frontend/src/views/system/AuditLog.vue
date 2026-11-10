@@ -40,6 +40,7 @@
 import { computed, onMounted, ref, watch } from 'vue'
 import * as api from '@/api/book'
 import { useLatestLoad } from '@/composables/useLatestLoad'
+import { useForegroundRefresh } from '@/composables/useForegroundRefresh'
 import { useSessionStore } from '@/stores/session'
 import { formatDateTime } from '@/utils/datetime'
 
@@ -66,11 +67,13 @@ const typeOf = (a) => ({ CREATE: 'success', UPDATE: 'warning', DELETE: 'danger',
 const snapshotText = computed(() => JSON.stringify(snapshot.value, null, 2))
 function show(row) { snapshot.value = { before: row.before, after: row.after }; snapVisible.value = true }
 
-async function load() {
+async function load(opts) {
+  // **opts 可能是模板传进来的事件对象**（@click="load"），所以按 === true 判。
+  const silent = opts?.silent === true
   if (!store.bookId) return
   let d
   try {
-    d = await run(() => api.auditLogs(store.bookId, 200))
+    d = await run(() => api.auditLogs(store.bookId, 200), { silent })
   } catch {
     // 加载失败**不是**「没有日志」：这两件事在页面上长得一模一样。
     // 以前这里一声不吭：run() 把真错照原样往外抛，这里没人接 →
@@ -85,6 +88,9 @@ async function load() {
   if (isStale(d)) return
   logs.value = d
 }
+// 切回前台重取一次（原地重取，不整页重挂 —— 理由见 composables/useForegroundRefresh.js）
+// 静默：不亮 loading，表格的遮罩别把用户刚点下去的那一下吃掉
+useForegroundRefresh(() => load({ silent: true }))
 onMounted(load)
 watch(() => store.bookId, load)
 </script>

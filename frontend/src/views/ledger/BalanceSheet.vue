@@ -124,6 +124,7 @@ import * as api from '@/api/ledger'
 import { downloadFile } from '@/api/print'
 import PrintDialog from '@/components/PrintDialog.vue'
 import { useLatestLoad } from '@/composables/useLatestLoad'
+import { useForegroundRefresh } from '@/composables/useForegroundRefresh'
 import { useUrlConditions } from '@/composables/useUrlConditions'
 import { useSessionStore } from '@/stores/session'
 import { reportNumber } from '@/utils/format'
@@ -238,7 +239,9 @@ const visibleRows = computed(() => {
   return rows
 })
 
-async function load() {
+async function load(opts) {
+  // **opts 可能是模板传进来的事件对象**（@change="load"），所以按 === true 判。
+  const silent = opts?.silent === true
   if (!store.bookId || !periodId.value) return
   // 单期不带 from_period_id：后端据此分叉，多传一个空值会变成「一段空区间」
   let d
@@ -247,7 +250,7 @@ async function load() {
       period_id: periodId.value,
       ...(isRange.value ? { from_period_id: fromId.value } : {}),
       include_unposted: includeUnposted.value
-    }))
+    }), { silent })
   } catch (e) {
     // 加载失败**不是**「没有数据」：这两件事在页面上长得一模一样。
     // 拦截器已经弹过提示了，这里只要别让它变成一个没人接的 rejection ——
@@ -260,6 +263,9 @@ async function load() {
   if (isStale(d)) return
   data.value = d
 }
+// 切回前台重取一次（原地重取，不整页重挂 —— 理由见 composables/useForegroundRefresh.js）
+// 静默：不亮 loading，表格的遮罩别把用户刚点下去的那一下吃掉
+useForegroundRefresh(() => load({ silent: true }))
 
 function previewHtml() {
   printVisible.value = true

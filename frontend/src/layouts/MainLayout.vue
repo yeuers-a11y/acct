@@ -170,6 +170,7 @@ import { useTabsStore } from '@/stores/tabs'
 import { landingOf, menuKeyOf, visibleNav } from '@/router/nav'
 import { prefetchRouteChunk } from '@/utils/routePrefetch'
 import { bookSelectOptions, pushTap, resetTaps } from '@/utils/bookListSlot'
+import { FOREGROUND_REFRESH_EVENT } from '@/composables/useForegroundRefresh'
 import { pluginEntries } from '@/plugins/runtime'
 import MfaReauthDialog from '@/components/MfaReauthDialog.vue'
 import PageSkeleton from '@/components/PageSkeleton.vue'
@@ -298,9 +299,15 @@ function refreshReadOnlyRoute() {
   const now = Date.now()
   if (now - lastReturnRefresh < 1000) return
   lastReturnRefresh = now
-  // 只重挂，不作废整册缓存：staleTime 为 0，重挂后这一页读的就是服务端新值；
-  // 作废会把别的页面的缓存也一起拉一遍，白白多出一串请求。
-  refreshKey.value += 1
+  // **派事件让当前页自己重取，不重挂整页**（理由见 composables/useForegroundRefresh.js）。
+  //
+  // 以前这里是 ``refreshKey.value += 1``：viewKey 变 → ``<component :key="viewKey">``
+  // 把整页组件销毁重建 → 表格先空后满、滚动位置与勾选全丢，
+  // 而用户刚点下去的那一下会被这一重挂吞掉 —— 「点一下，整页刷新，动作没发生」。
+  //
+  // 改成就地重取：数据照旧是服务端的新值（不显示过期业务数据这条不变），
+  // 但页面不重建，点击照常生效。
+  window.dispatchEvent(new CustomEvent(FOREGROUND_REFRESH_EVENT))
 }
 
 watch(viewKey, beginRouteLoad, { immediate: true, flush: 'sync' })

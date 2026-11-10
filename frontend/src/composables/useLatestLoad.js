@@ -86,11 +86,15 @@ export function useLatestLoad(key) {
 
   /**
    * @param {() => Promise<any>} task 真正发请求的活
+   * @param {{silent?: boolean}} [opts] silent：不亮 loading（表格不盖遮罩）
    * @returns {Promise<any>} 认账时的结果；过期/被取消时是 STALE 哨兵
    */
-  async function run(task) {
+  async function run(task, { silent = false } = {}) {
     const mine = ++seq
-    loading.value = true
+    // **静默的一趟不亮 loading**：切回前台的顺手重取就是这一档。
+    // 表格的遮罩（z-index 2000）会盖住整张表 —— 用户刚点下去的那一下正好落在
+    // 遮罩上，动作被吃掉，「点了没反应」。这一趟不亮灯，点击才落得到实处。
+    if (!silent) loading.value = true
     try {
       const value = await task()
       if (mine === seq) error.value = ''

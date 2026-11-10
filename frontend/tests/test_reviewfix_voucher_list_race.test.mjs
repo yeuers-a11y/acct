@@ -104,7 +104,7 @@ function grabFn(name) {
 const LOAD_SRC = grabFn('load')
 
 /** 用真源码 + 真守卫搭一套 load()；api 与 store 由测试喂进去。 */
-function buildLoad({ run, isStale, api, rows, total, checks = [] }) {
+function buildLoad({ run, isStale, api, rows, total, checks = [], query = { page: 1, page_size: 50 } }) {
   const factory = new Function('deps', `
     const store = deps.store
     const queryParams = deps.queryParams
@@ -114,13 +114,14 @@ function buildLoad({ run, isStale, api, rows, total, checks = [] }) {
     const rows = deps.rows
     const total = deps.total
     const loadCheck = deps.loadCheck
+    const query = deps.query
     ${LOAD_SRC}
     return load
   `)
   return factory({
     store: { bookId: 7, periodsReady: true },
     queryParams: () => ({ page: 3 }),
-    run, isStale, api, rows, total,
+    run, isStale, api, rows, total, query,
     loadCheck: () => checks.push('check'),
   })
 }
@@ -182,6 +183,19 @@ test('后发的那一趟照样写进表格（守卫不是「一律不写」）',
   await p
   assert.deepEqual(rows.value, [{ id: 3 }], '只有一趟时反而不写了')
   assert.equal(total.value, 3)
+})
+
+test('结果变少时页码夹回有效范围（切回前台原地重取，不再回第一页）', async () => {
+  const { run, isStale } = useLatestLoad('voucher/list')
+  const rows = { value: [] }
+  const total = { value: 0 }
+  // 用户停在第 5 页，而期间里别的凭证被删掉之后只剩 3 张 —— 第 5 页早就不存在了
+  const query = { page: 5, page_size: 50 }
+  const api = { queryVouchers: () => Promise.resolve({ items: [{ id: 1 }], total: 3 }) }
+  const load = buildLoad({ run, isStale, api, rows, total, query })
+
+  await load()
+  assert.equal(query.page, 1, '页码没夹回去 —— 停在越界的页码上就是一张空表，看着像「凭证没了」')
 })
 
 test('api 层：queryVouchers 发的是 getLatest("voucher/list", …)，不是普通 http.get', async () => {

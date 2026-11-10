@@ -90,6 +90,7 @@ import * as api from '@/api/ledger'
 import { downloadFile } from '@/api/print'
 import PrintDialog from '@/components/PrintDialog.vue'
 import { useLatestLoad } from '@/composables/useLatestLoad'
+import { useForegroundRefresh } from '@/composables/useForegroundRefresh'
 import { useUrlConditions } from '@/composables/useUrlConditions'
 import { useSessionStore } from '@/stores/session'
 import { reportNumber } from '@/utils/format'
@@ -237,7 +238,9 @@ function anchorPeriods(resetToYear = false) {
   if (!pool.some((p) => p.id === toId.value)) toId.value = pool[pool.length - 1].id
 }
 
-async function load() {
+async function load(opts) {
+  // **opts 可能是模板传进来的事件对象**（@change="load"），所以按 === true 判。
+  const silent = opts?.silent === true
   if (!store.bookId) return
   // 期间还没灌完就查，后端会拿**它自己默认的那一期**当上下界 ——
   // 请求里压根没有 from/to，回来的数是另一段区间，页面上看着还像那么回事。
@@ -251,7 +254,7 @@ async function load() {
       subject_id: id ?? undefined,
       from_period_id: fromId.value, period_id: toId.value,
       include_unposted: includeUnposted.value,
-    }))
+    }), { silent })
   } catch (e) {
     // 加载失败**不是**「没有数据」：这两件事在页面上长得一模一样。
     // 拦截器已经弹过提示了，这里只要别让它变成一个没人接的 rejection ——
@@ -277,6 +280,9 @@ async function load() {
   const maxPage = Math.max(1, Math.ceil(d.rows.length / pageSize.value))
   if (page.value > maxPage) page.value = maxPage
 }
+// 切回前台重取一次（原地重取，不整页重挂 —— 理由见 composables/useForegroundRefresh.js）
+// 静默：不亮 loading，表格的遮罩别把用户刚点下去的那一下吃掉
+useForegroundRefresh(() => load({ silent: true }))
 
 /** 条件变了就回第一页：停在原来那页会看着像「科目少了」。 */
 function onFilterChange() { page.value = 1; load() }
