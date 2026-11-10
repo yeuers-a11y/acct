@@ -2352,8 +2352,22 @@ def reparse_record(
     那就一张一张建出来，而不是只留第一张把另外两张丢掉 —— 丢掉了用户就
     永远不知道自己少了两张票。
     """
-    if batch.status not in ("PENDING", "REJECTED"):
+    # **已生成过的批次也允许重新解析** —— 与「重新预览」「补生成」同一条口径。
+    #
+    # 现实里的样子（2026-11-10 线上批次 31）：18 张票先确认了 13 张，另外 5 张
+    # 因为解析器认不出那种版式被点了「忽略」。解析器修好之后要救这 5 张，以前
+    # 这里拿批次状态一刀切（"该批次已是「COMMITTED」状态"），用户又只能回到
+    # 「整批重传」那条路 —— 而重传会被查重拦下（号码已经入过账）。
+    #
+    # 安全性靠的是**这一张票有没有凭证**，不是批次的状态：重新解析换掉的是
+    # 记录本身，凭证不会跟着重算。已经入过账的那张若被静默换掉，账上的旧数字
+    # 就再也没人管了 —— 那种要先删凭证（删了它自己回到「可生成」）。
+    # 没凭证的那些（可生成 / 已忽略 / 凭证已删）换掉是安全的，换完走
+    # 「确认生成」补一张凭证即可。
+    if batch.status not in ("PENDING", "REJECTED", "COMMITTED"):
         raise ValueError(f"该批次已是「{batch.status}」状态，不能重新解析")
+    if record.voucher_id is not None:
+        raise ValueError("这张发票已经生成过凭证：先在凭证页删掉那张凭证（删掉后它回到「可生成」），再来重新解析")
     if not batch.file_path:
         raise ValueError("这个批次没有留下原始文件，无法重新解析")
     pdf_path = storage.path_for(batch.file_path)

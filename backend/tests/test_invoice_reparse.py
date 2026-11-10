@@ -197,6 +197,54 @@ def test_重新解析撞上已有的发票照样报错(db, store, configured, ad
     assert again.invoice_no == "24417000000011111111"
 
 
+def test_已生成的批次里没凭证的那张也能重新解析(db, store, configured, admin_user, monkeypatch):
+    """批次确认过之后，当时被「忽略」的坏票（没有凭证）照样要能救回来。
+
+    2026-11-10 线上批次 31：18 张票先确认了 13 张，另外 5 张因为解析器认不出
+    那种版式被点了「忽略」。解析器修好之后要救这 5 张，旧守卫拿批次状态一刀切
+    （"该批次已是「COMMITTED」状态"），用户又只能回到「整批重传」—— 而重传会
+    被查重拦下（号码已经入过账）。
+    """
+    import app.invoice.parser as parser_mod
+    import app.invoice.service as service_mod
+
+    real = parser_mod.parse_page
+    flaky = _flaky_parser(real)
+    monkeypatch.setattr(parser_mod, "parse_page", flaky)
+    monkeypatch.setattr(service_mod, "parse_page", flaky)
+
+    batch = service.create_batch(db, configured.id, admin_user,
+                                 [("十月发票.pdf", (FIXTURES / "inv_a.pdf").read_bytes())])
+    record = db.scalar(select(InvoiceRecord).where(InvoiceRecord.batch_id == batch.id))
+    # 确认过的那一批：批次已 COMMITTED，这张因为解析不出来没生成凭证
+    batch.status = "COMMITTED"
+    record.status = "REJECTED"
+    db.flush()
+
+    flaky.state["broken"] = False
+    result = service.reparse_record(db, batch, record, {})
+
+    assert result["error_count"] == 0
+    assert result["ready_count"] == 1, "已生成批次里的坏票没救回来"
+    assert result["invoices"][0]["lines"], "重新解析后仍然没有明细"
+
+
+def test_已经生成凭证的那张不许重新解析(db, store, configured, admin_user):
+    """凭证是按旧数字生成的：静默换掉记录，账上那张凭证就再也没人管了。
+
+    这种要先删凭证（删了它自己回到「可生成」），提示里得说清这一步。
+    """
+    batch = service.create_batch(db, configured.id, admin_user,
+                                 [("十月发票.pdf", (FIXTURES / "inv_a.pdf").read_bytes())])
+    record = db.scalar(select(InvoiceRecord).where(InvoiceRecord.batch_id == batch.id))
+    batch.status = "COMMITTED"
+    # 只设内存里的外键、不 flush：守卫在删记录之前就要挡下，不该有任何写入
+    record.voucher_id = 1
+
+    with pytest.raises(ValueError, match="凭证"):
+        service.reparse_record(db, batch, record, {})
+
+
 # ------------------------------------------------------------------ 接口层
 
 
