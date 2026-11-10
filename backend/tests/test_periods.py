@@ -564,6 +564,26 @@ def test_损益没结平就不许结账并说明先结转(db, book, periods, sub
     assert db.get(Period, periods[1].id).locked is False
 
 
+def test_关掉结转的损益科目有余额时也不许结账(db, book, periods, subjects,
+                                        admin_user, make_voucher):
+    """结平校验必须看**所有**末级损益科目，而不是「参与结转」的那个子集。
+
+    两者共用一份集合时，同一个标记会让结转与校验**一起**看不见那个科目：
+    余额没搬走、结账也不查，期间照样锁上（2026-11-10 生产事故：
+    账套 7 的 2026-08 就是这样带着 8014.86 元未结转收入结的账）。
+    """
+    make_voucher("2026-01-10", dr=[("560206", 300, "x")], cr=[("1002", 300, "x")], posted=True)
+    subjects["560206"].carry_forward = False
+    db.flush()
+
+    with pytest.raises(ValueError) as e:
+        close_period(db, periods[1], admin_user)
+    assert "560206" in str(e.value), f"报错里应当点名那个科目，实际：{e.value}"
+    assert "结转" in str(e.value), e.value
+    db.rollback()
+    assert db.get(Period, periods[1].id).locked is False
+
+
 # --------------------------------------------------------------------- 年度结转
 
 

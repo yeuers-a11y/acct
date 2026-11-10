@@ -534,7 +534,13 @@ def create_subject(payload: SubjectIn, book: Book = Depends(get_my_book),
         # P1-01：is_leaf 是服务端派生的，不接受客户端提交的值。
         # 刚建出来的科目必然没有下级，所以这里一定是 True —— 写死而不是
         # 读 payload，是为了让「客户端说了不算」这件事在代码里看得见。
-        is_leaf=True, carry_forward=payload.carry_forward,
+        #
+        # carry_forward 同理，由 category 派生（2026-11-10 生产事故）：
+        # 新增科目的弹窗一直硬编码 ``carry_forward: false``，而界面上根本
+        # 没有这个开关 —— 于是从界面上新增的每一个损益科目都不参与结转，
+        # 结账校验与结转共用同一份集合，两边一起看不见它，账就这么悄悄不平了。
+        # 损益类科目的余额必须被结转走，这不是可选项。
+        is_leaf=True, carry_forward=payload.category == "PROFIT",
         qty_calc=payload.qty_calc, aux_calc=payload.aux_calc, fx_calc=payload.fx_calc,
         sort_no=payload.sort_no, active=True, ext_attrs={},
     )

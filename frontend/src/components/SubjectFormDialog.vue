@@ -280,7 +280,9 @@ async function submit() {
       category: form.category, direction: form.direction,
       // is_leaf 由服务端按「有没有下级」算（ARCHITECTURE §9.6），客户端提交的值不读。
       // 这里仍然带上，只是让老接口也能正常收下 —— 别把它当一道防线。
-      is_leaf: true, carry_forward: false, sort_no: 0
+      // carry_forward 不发：它由服务端按类别派生（损益类恒参与结转）。
+      // 以前这里写死 false，于是界面上新增的损益科目全都不参与结转。
+      is_leaf: true, sort_no: 0
     })
     ElMessage.success(`已新增科目 ${created.code} ${created.name}`)
     if (!props.continuous) {

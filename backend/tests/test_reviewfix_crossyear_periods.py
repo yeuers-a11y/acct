@@ -43,6 +43,20 @@ def _open_next_year(db, book, year: int) -> None:
     db.commit()
 
 
+def _lock_all(db, book, year: int) -> None:
+    """把某一年的期间直接标成已结账 —— **不经过 close_period**。
+
+    造「这种账已经存在」的存量状态：结账闸是这一版才补上的，
+    而生产库里已经有带着未结转损益结掉的月份（2026-11-10，账套 7 的 2026-08）。
+    """
+    from sqlalchemy import func, update
+
+    db.execute(update(Period)
+               .where(Period.book_id == book.id, Period.year == year)
+               .values(locked=True, closed_by="test", closed_at=func.now()))
+    db.commit()
+
+
 # --------------------------------------------------------------------- 1. 跨年链
 
 
@@ -125,9 +139,15 @@ def test_关掉结转的损益科目挡住年度结转(db, book, admin_user, mak
 
     修好之前：它的余额被写进下一年度 1 月的期初快照（挂在损益科目上）——
     下一年利润表看不到它、资产负债表不平，而全程无报错。
+
+    ---- 为什么直接标 locked（2026-11-10）--------------------------------
+    ``close_period`` 现在也会拦住这种余额（结账时就报「结转是关着的」，
+    见 ``test_periods.test_关掉结转的损益科目有余额时也不许结账``），
+    正常路径根本结不完这一年。但**存量库里确实躺着这样的账**（2026-11-10
+    生产事故：账套 7 的 2026-08 就是这样结掉的），年度结转这一侧仍然必须
+    fail closed —— 所以这里手工把期间标成已结账，造出那个状态。
     """
     from app.accounting.periods import year_end_carry
-    from tests.accounting_helpers import close_any
 
     subject = db.scalar(select(Subject).where(
         Subject.book_id == book.id, Subject.year == 2026, Subject.code == "5001"))
@@ -135,12 +155,10 @@ def test_关掉结转的损益科目挡住年度结转(db, book, admin_user, mak
     subject.carry_forward = False       # 用户把「结转」关掉了
     db.commit()
 
-    make_voucher("2026-12-10", dr=[("1002", 100, "收款")], cr=[("5001", 100, "收入")])
+    make_voucher("2026-12-10", dr=[("1002", 100, "收款")],
+                 cr=[("5001", 100, "收入")], posted=True)
     db.commit()
-
-    for month in range(1, 13):
-        close_any(db, book, _period(db, book, 2026, month), admin_user)
-    db.commit()
+    _lock_all(db, book, 2026)
 
     with pytest.raises(ValueError) as exc:
         year_end_carry(db, book, admin_user, from_year=2026)
@@ -152,18 +170,16 @@ def test_关掉结转的损益科目挡住年度结转(db, book, admin_user, mak
 def test_年度结转被拒时没有写下年期初(db, book, admin_user, make_voucher):
     """拒绝必须是**什么都没做**：下一年度的期初不能被写出来。"""
     from app.accounting.periods import year_end_carry
-    from tests.accounting_helpers import close_any
 
     subject = db.scalar(select(Subject).where(
         Subject.book_id == book.id, Subject.year == 2026, Subject.code == "5001"))
     subject.carry_forward = False
     db.commit()
 
-    make_voucher("2026-12-10", dr=[("1002", 100, "收款")], cr=[("5001", 100, "收入")])
+    make_voucher("2026-12-10", dr=[("1002", 100, "收款")],
+                 cr=[("5001", 100, "收入")], posted=True)
     db.commit()
-    for month in range(1, 13):
-        close_any(db, book, _period(db, book, 2026, month), admin_user)
-    db.commit()
+    _lock_all(db, book, 2026)
 
     with pytest.raises(ValueError, match="5001"):
         year_end_carry(db, book, admin_user, from_year=2026)

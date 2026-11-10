@@ -97,6 +97,28 @@ def test_损益类科目可以标成结转科目(client, auth, book):
     assert r.status_code == 201, r.text
 
 
+def test_新增的损益科目服务端派生成参与结转(client, auth, db, book):
+    """新增科目弹窗一直写死 ``carry_forward: false``，界面上又没有这个开关。
+
+    服务端照抄请求体，于是界面上新增的每一个损益科目都不参与结转、
+    结账校验也看不见它（2026-11-10 生产事故）。标记必须按类别派生。
+    """
+    r = client.post(f"/api/books/{book.id}/subjects", headers=auth, json={
+        "code": "6052", "name": "其他业务收入二", "category": "PROFIT",
+        "direction": "CREDIT", "carry_forward": False,
+    })
+    assert r.status_code == 201, r.text
+    db.expire_all()
+    row = db.scalar(select(Subject).where(
+        Subject.book_id == book.id, Subject.year == book.start_year,
+        Subject.code == "6052"))
+    assert row is not None, "科目没建出来"
+    assert row.carry_forward is True, (
+        "新增的损益科目被写成了不参与结转 —— 它的余额结转损益搬不走，"
+        "结账校验也查不到")
+    assert row.id in {s.id for s in carry_forward_subjects(db, book.id, book.start_year)}
+
+
 def test_把损益类改成非损益类时不能留着结转标记(client, auth, book, subjects):
     """反方向也要挡：类别改成资产、结转标记还留着 = 同样的违规。"""
     s = subjects["5001"]

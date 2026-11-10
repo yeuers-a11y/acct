@@ -426,6 +426,26 @@ def _excluded_profit_ids(db: Session, book_id: int, year: int) -> set[int]:
     return ids
 
 
+def profit_leaf_subjects(db: Session, book_id: int, year: int) -> list[Subject]:
+    """**所有**末级损益科目（排除本年利润）——**不看 ``carry_forward``**。
+
+    结账的损益结平校验用它，结转损益用 ``carry_forward_subjects`` 那个子集。
+    多出来的那些正是 ``carry_forward=False`` 的损益科目：结转不会搬走它们的
+    余额，而期间一锁，余额就只能跨年挂着，资产负债表永远不平 —— 所以结账
+    必须看见它们并当场拒绝（2026-11 生产事故，见 ``close_period`` 那段）。
+    """
+    stmt = select(Subject).where(
+        Subject.book_id == book_id,
+        Subject.year == year,
+        Subject.is_leaf.is_(True),
+        Subject.category == "PROFIT",
+    )
+    excluded = _excluded_profit_ids(db, book_id, year)
+    if excluded:
+        stmt = stmt.where(Subject.id.notin_(excluded))
+    return list(db.scalars(stmt.order_by(Subject.code)).all())
+
+
 def current_accounting_year(db: Session, book: Book) -> int:
     """这个账套**当前在记的那一个会计年度**（审计 P2-5）。
 
@@ -608,23 +628,44 @@ def close_period(db: Session, period: Period, user: SysUser, auto_post: bool = T
     # 的科目行**：那些行在那些期间既没有分录也没有期初快照，closing 恒为 0，
     # 于是**被判成「已结平」**，损益余额就这么被放过去了。
     #
-    # 同一个年度只查一次（``carry_forward_subjects`` 每次调用都发一条查询），
+    # 同一个年度只查一次（``profit_leaf_subjects`` 每次调用都发一条查询），
     # 不是每期查一次。
+    #
+    # ---- 取「所有末级损益科目」，**不看 carry_forward**（2026-11-10）----
+    # 以前这里取的是 ``carry_forward_subjects``（= 上面那个集合的子集）。
+    # 那份集合同时被结转损益用着，于是**同一个错误标记会让两边一起看不见
+    # 那个科目**：结转不搬、结账也不查，期间照样结得掉。
+    # 生产事故：界面新增的损益科目全部被写成 carry_forward=False
+    # （新增弹窗硬编码，界面上又没有这个开关），8 月有 8014.86 元收入的
+    # 余额没结走，资产负债表不平，而 2026-08 结账成功。
+    #
+    # ``carry_forward`` 只该决定「结转搬不搬」，不该决定「结账查不查」——
+    # 后者是「期间锁上时账是不是平的」，那是结账的根本职责。
     by_year: dict[int, list[Subject]] = {}
     for year in chain_years:
-        by_year[year] = carry_forward_subjects(db, target.book_id, year)
+        by_year[year] = profit_leaf_subjects(db, target.book_id, year)
     subject_ids = sorted({s.id for subs in by_year.values() for s in subs})
     # 一次算到最后一期，中间每一期的中间结果都会留在缓存里
     eng.compute(subject_ids, max(p.ord for p in pending))
-    unsettled = []
+    unsettled, switched_off = [], []
     for p in pending:
-        residual = [
-            f"{s.code} {s.name} 余额 {f.closing}"
-            for s in by_year[p.year]
-            if abs((f := eng.figures(s.id, p.ord)).closing) > ZERO
-        ]
+        residual, off = [], []
+        for s in by_year[p.year]:
+            if abs((f := eng.figures(s.id, p.ord)).closing) <= ZERO:
+                continue
+            row = f"{s.code} {s.name} 余额 {f.closing}"
+            (residual if s.carry_forward else off).append(row)
         if residual:
             unsettled.append(f"{p.code}：{'，'.join(residual)}")
+        if off:
+            switched_off.append(f"{p.code}：{'，'.join(off)}")
+    if switched_off:
+        raise ValueError(
+            "以下损益科目的「结转」是关着的，余额搬不进「本年利润」，"
+            "结账后资产负债表会不平：\n" + "\n".join(switched_off)
+            + "\n损益类科目必须参与结转。请把这些科目的「结转」打开"
+            "（新增的科目默认就是打开的），再做一次「结转损益」，然后结账。"
+        )
     if unsettled:
         raise ValueError(
             "以下期间还没做「结转损益」，损益科目有余额，不能结账：\n" + "\n".join(unsettled)
