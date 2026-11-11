@@ -528,6 +528,29 @@ def _reset_notify_budget():
     notify_events._budget.reset()
 
 
+@pytest.fixture(autouse=True)
+def _隔离原件目录(tmp_path_factory, monkeypatch):
+    """把原件目录指到临时目录 —— **测试绝不碰开发者本机的 data/**。
+
+    发票原件与对账单原件落在 ``data/invoices``、``data/statements``。备份会
+    遍历这两个目录（``app/backup/files.py``），不隔离的话，一条备份用例会
+    把本机 ``data/statements/shared/`` 里的一万多个文件算一遍哈希再传上去 ——
+    慢，而且把别人的业务数据带进了测试。
+
+    **用 ``tmp_path_factory`` 而不是 ``tmp_path``**：有的用例把 ``tmp_path``
+    当作备份工作目录，并断言「跑完之后它是空的」—— 往同一个目录里塞原件
+    目录会把那条断言打挂。
+
+    **这是全局的，不是一条测试的事。** 各测试文件自己那套「落到临时目录」的
+    夹具仍然照旧（它们更细，会覆盖这一层）。
+    """
+    from app.core.config import settings
+
+    root = tmp_path_factory.mktemp("origins")
+    monkeypatch.setattr(settings, "invoice_storage_dir", str(root / "invoices"))
+    monkeypatch.setattr(settings, "statement_storage_dir", str(root / "statements"))
+
+
 @pytest.fixture
 def db():
     s = SessionLocal()
@@ -536,7 +559,6 @@ def db():
     finally:
         s.rollback()
         s.close()
-
 
 @pytest.fixture
 def client():

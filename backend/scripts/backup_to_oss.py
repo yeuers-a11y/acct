@@ -35,6 +35,7 @@ from sqlalchemy import select  # noqa: E402
 
 from app.backup import config as cfg_mod           # noqa: E402
 from app.backup import export as export_mod        # noqa: E402
+from app.backup import files as files_mod          # noqa: E402
 from app.backup import service                     # noqa: E402
 from app.core.db import SessionLocal                # noqa: E402
 from app.notify import events as notify_events      # noqa: E402
@@ -105,12 +106,17 @@ def main(argv: list[str] | None = None) -> int:
                     help="只列出这轮会备什么、传什么，一个字节都不写")
     ap.add_argument("--restore", metavar="FILE",
                     help="从这份归档恢复（先验后跑，整批一个事务）")
+    ap.add_argument("--restore-files", metavar="FILE",
+                    help="只把这份归档带的**原件**（发票 PDF、对账单）从 OSS 取回磁盘，"
+                         "不动数据库")
     ap.add_argument("--restore-dry-run", action="store_true",
                     help="配合 --restore：只校验归档并报行数，不写库")
     args = ap.parse_args(argv)
 
     session = SessionLocal()
     try:
+        if args.restore_files:
+            return _restore_files_only(session, args)
         if args.restore:
             return _restore(session, args)
 
@@ -145,6 +151,8 @@ def main(argv: list[str] | None = None) -> int:
             if cfg_mod.include_system(session):
                 t = tier_mod.classify(session, SCOPE_SYSTEM, None)
                 print(f"  系统数据（用户/授权/参数）  → {t}")
+            print(f"\n原件（发票 PDF、对账单）按内容寻址进 {cfg['prefix']}/blobs/ —— "
+                  "同一份内容一辈子只占一份空间，重复内容不重传。")
             print("\n试跑结束，没有上传任何东西。")
             _打印服务端加密状态(cfg)
             return 0
@@ -216,26 +224,92 @@ def _待重填的凭据(session) -> list[str]:
             if not (get_value(session, k, "") or "").strip()]
 
 
+def _取回原件(session, manifest: dict) -> int:
+    """把清单里的原件从 OSS 原件池取回磁盘。返回退出码。
+
+    **原件池是内容寻址的**：同一个文件只存一份，所以恢复时要逐个去取 ——
+    这比「下载一个打包文件」慢，但它换来的是**备份不重复占空间**。
+    """
+    try:
+        cfg = cfg_mod.require_ready(session)
+    except cfg_mod.ConfigIncomplete as e:
+        print(f"❌ 原件没有取回：{e}", file=sys.stderr)
+        print("    原件还在 OSS 上，配好 OSS 参数后重跑一次即可补回。",
+              file=sys.stderr)
+        return 2
+    from app.backup import oss_client
+    bucket = oss_client.make_bucket(cfg)
+    try:
+        written, total = files_mod.restore_pool(bucket, cfg["prefix"], manifest)
+    except Exception as exc:                          # noqa: BLE001
+        print(f"❌ 原件取回失败：{type(exc).__name__}: {exc}", file=sys.stderr)
+        print("    原件还在 OSS 上，重跑 --restore-files 即可（幂等，可反复跑）。",
+              file=sys.stderr)
+        return 4
+    finally:
+        oss_client.close_bucket(bucket)
+    print(f"原件已取回：{written} 个文件 / {total / 1024:.1f} KiB")
+    return 0
+
+
+def _restore_files_only(session, args) -> int:
+    """只恢复原件，不动数据库。
+
+    **为什么单独一条命令。** 数据库恢复与原件恢复是**两件独立的事**：
+    数据库恢复是一个事务，原件恢复是往磁盘上拷文件。原件那一步失败时，
+    数据库已经恢复好了 —— 再跑一次 ``--restore`` 只会撞「主键重复」，
+    所以补回原件必须有一条**不动数据库**的路。
+    """
+    path = Path(args.restore_files)
+    if not path.is_file():
+        print(f"❌ 归档不存在：{path}", file=sys.stderr)
+        return 2
+    try:
+        manifest = files_mod.read_manifest({"header": files_mod.read_header(path)})
+    except export_mod.ExportRefused as e:
+        print(f"❌ 拒绝恢复：{e}", file=sys.stderr)
+        return 3
+    if not manifest:
+        print("这份归档不带原件（它是加「原件入备份」之前导出的，或者这本账本来就没有原件）。")
+        return 0
+    print(f"这份归档带 {len(manifest)} 个原件，开始从 OSS 取回…")
+    return _取回原件(session, manifest)
+
+
 def _restore(session, args) -> int:
     path = Path(args.restore)
     if not path.is_file():
         print(f"❌ 归档不存在：{path}", file=sys.stderr)
         return 2
     try:
+        # **只读一次快照头**：清单在里面，而整份归档解析要留给 restore ——
+        # 恢复本来就全表在内存里，再解析一遍是实打实的内存翻倍。
+        header = files_mod.read_header(path)
         counts = export_mod.restore(session, path, dry_run=args.restore_dry_run)
     except export_mod.ExportRefused as e:
         print(f"❌ 拒绝恢复：{e}", file=sys.stderr)
         return 3
+    manifest = files_mod.read_manifest({"header": header})
     if args.restore_dry_run:
         print("校验通过（未写库）。各表行数：")
         for name, n in counts.items():
             print(f"  {name:20} {n}")
+        if manifest:
+            print(f"这份归档还带 {len(manifest)} 个原件"
+                  "（恢复时会从 OSS 原件池取回）。")
         print("提示：备份制品**不含凭据**（有意为之），恢复后需要在页面上重新配置。")
         return 0
     session.commit()
     print("恢复完成：")
     for name, n in counts.items():
         print(f"  {name:20} {n}")
+    if manifest:
+        print()
+        print("取回原件（发票 PDF、对账单）…")
+        code = _取回原件(session, manifest)
+        if code != 0:
+            print("数据库已经恢复好了；原件没取回的那部分，用 --restore-files 补。",
+                  file=sys.stderr)
     待填 = _待重填的凭据(session)
     if 待填:
         print()

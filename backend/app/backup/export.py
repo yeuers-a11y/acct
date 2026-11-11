@@ -551,7 +551,8 @@ def _decode(value: Any) -> Any:
 
 def export_scope(db: Session, *, scope: str, book_id: Optional[int],
                  book_label: str, out_path: Path,
-                 now: Optional[datetime] = None) -> ExportStats:
+                 now: Optional[datetime] = None,
+                 files_manifest: Optional[dict] = None) -> ExportStats:
     """导出一份快照并压缩落盘。
 
     **整个导出在一条 REPEATABLE READ 的连接里完成** —— 见下面那段注释，
@@ -635,6 +636,14 @@ def export_scope(db: Session, *, scope: str, book_id: Optional[int],
                     }
                     if plugin_metadata:
                         header["plugins"] = plugin_metadata
+                    if files_manifest is not None:
+                        # 原件清单（相对路径 → sha256）。**原件本身不在这个文件里**，
+                        # 它们在内容寻址的池子（app/backup/files.py）里；这里只记
+                        # 「这一份备份带了哪些原件」，恢复时据此去池子里取。
+                        #
+                        # **老归档没有这一段，恢复照样能跑** —— 那一段是纯附加信息，
+                        # 不是格式的一部分，不升版本号。
+                        header["files"] = files_manifest
                     gz.write(b'{"header":'
                              + json.dumps(header, ensure_ascii=False).encode("utf-8")
                              + b',"tables":{')

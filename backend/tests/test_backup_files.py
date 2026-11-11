@@ -1,0 +1,269 @@
+"""原件入备份的测试。
+
+盯的是三件事，按重要性排：
+
+1. **原件真的进了备份** —— 发票 PDF 与对账单原件不在快照里，而在内容寻址的
+   原件池里；快照的 header 记着「这一份备份带了哪些原件」，恢复据此去取。
+2. **不重复占空间** —— 同一份原件备第二遍时，OSS 上不新增对象。这是用户
+   2026-11-11 明确要求的：「发票和对账单做增量备份，不要重复备份，以免备份
+   文件快速占用 oss 空间额度」。
+3. **恢复能把原件取回来** —— 落在对的目录，内容与指纹对得上。
+
+第 2 条是这份测试存在的主要理由。一个只测「导出成功」的备份测试，证明的
+只是 gzip 写出来了 —— 而那不是退路，也不是用户要的。
+"""
+from __future__ import annotations
+
+import gzip
+import json
+from pathlib import Path
+
+import pytest
+
+from app.backup import export as export_mod
+from app.backup import files as files_mod
+from app.backup import retention
+from app.backup.export import ExportRefused
+from app.backup.oss_client import RemoteObject
+from app.core.config import settings
+from app.models import SCOPE_BOOK, SCOPE_SYSTEM
+from app.models.invoice import InvoiceBatch
+
+
+class _FakeBucket:
+    """假的 OSS：只存字节，顺带记下每次上传的键。"""
+
+    def __init__(self) -> None:
+        self.objects: dict[str, bytes] = {}
+        self.puts: list[str] = []
+
+
+def _fake_oss(monkeypatch, bucket: _FakeBucket) -> None:
+    """把 oss_client 的三个动作换成内存实现。"""
+    monkeypatch.setattr(
+        files_mod.oss_client, "iter_objects",
+        lambda b, prefix: [RemoteObject(key=k, size=len(v), last_modified=None)
+                           for k, v in b.objects.items() if k.startswith(prefix)])
+
+    def _put(b, key, path):
+        b.objects[key] = Path(path).read_bytes()
+        b.puts.append(key)
+        return "etag"
+
+    monkeypatch.setattr(files_mod.oss_client, "put_file", _put)
+    monkeypatch.setattr(files_mod.oss_client, "get_bytes", lambda b, key: b.objects[key])
+
+
+@pytest.fixture
+def 存储目录(tmp_path, monkeypatch):
+    """把原件目录指到 tmp_path —— 测试不该碰真实的 data/。"""
+    monkeypatch.setattr(settings, "invoice_storage_dir", str(tmp_path / "invoices"))
+    monkeypatch.setattr(settings, "statement_storage_dir", str(tmp_path / "statements"))
+    return tmp_path
+
+
+def _放原件(存储目录: Path, rel: str, content: bytes) -> Path:
+    """按归档内的相对路径放一个原件，返回它的磁盘位置。"""
+    root = 存储目录 / ("invoices" if rel.startswith("invoices/") else "statements")
+    path = root / rel.split("/", 1)[1]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(content)
+    return path
+
+
+# ------------------------------------------------------------ 归属
+
+
+def test_collect_scopes_files_to_the_target(db, book, 存储目录, monkeypatch):
+    """账套级只收**这本账**的原件；共享卡原件归系统级。
+
+    发票原件的目录是所有账套共用的（``data/invoices/batch_{批次id}.pdf``），
+    所以只能按批次表反查 —— 靠目录切分会把别的账套的发票也塞进来。
+    """
+    _放原件(存储目录, "invoices/batch_1.pdf", b"%PDF-1.4 one")
+    _放原件(存储目录, f"statements/{book.id}/a.csv", b"a,b")
+    _放原件(存储目录, "statements/shared/s.xlsx", b"x")
+    db.add(InvoiceBatch(book_id=book.id, filename="a.pdf", file_path="batch_1.pdf"))
+    db.commit()
+
+    账套的 = {f.rel for f in files_mod.collect(db, SCOPE_BOOK, book.id)}
+    assert 账套的 == {"invoices/batch_1.pdf", f"statements/{book.id}/a.csv"}
+
+    系统的 = {f.rel for f in files_mod.collect(db, SCOPE_SYSTEM, None)}
+    assert 系统的 == {"statements/shared/s.xlsx"}
+
+
+def test_collect_skips_batches_without_a_file(db, book, 存储目录):
+    """没有原件的批次（还在上传、或已被清理）不产生空引用。"""
+    db.add(InvoiceBatch(book_id=book.id, filename="a.pdf", file_path=""))
+    db.commit()
+    assert files_mod.collect(db, SCOPE_BOOK, book.id) == []
+
+
+# ------------------------------------------------------------ 增量：不重复占空间
+
+
+def test_second_backup_uploads_nothing_new(db, book, 存储目录, monkeypatch):
+    """**用户 2026-11-11 提的硬要求：增量备份，不要重复备份。**
+
+    同一份原件备第二遍时，OSS 上不能多出一个对象 —— 否则一天一份备份就把
+    额度吃光。
+    """
+    _放原件(存储目录, "invoices/batch_1.pdf", b"%PDF-1.4 one")
+    db.add(InvoiceBatch(book_id=book.id, filename="a.pdf", file_path="batch_1.pdf"))
+    db.commit()
+
+    bucket = _FakeBucket()
+    _fake_oss(monkeypatch, bucket)
+    sources = files_mod.collect(db, SCOPE_BOOK, book.id)
+
+    清单一, 第一轮 = files_mod.upload_pool(bucket, "acct-backup", sources)
+    assert 第一轮.uploaded == 1 and 第一轮.reused == 0
+
+    清单二, 第二轮 = files_mod.upload_pool(bucket, "acct-backup", sources)
+    assert 第二轮.uploaded == 0, "同一份原件被重复上传了"
+    assert 第二轮.reused == 1
+    assert 清单一 == 清单二
+    assert len(bucket.objects) == 1, "OSS 上多出了对象 —— 空间在涨"
+
+
+def test_没有原件时不列池子(db, book, 存储目录, monkeypatch):
+    """空目标不该触发一次上万对象的分页列举。
+
+    一轮备份有多个目标（每本账 + 系统），每个都列一遍池子就是多几次上万对象的
+    列举 —— 而大多数账本目录里根本没有原件。
+    """
+    列过: list[str] = []
+    bucket = _FakeBucket()
+    monkeypatch.setattr(files_mod.oss_client, "iter_objects",
+                        lambda b, prefix: 列过.append(prefix) or [])
+
+    清单, 统计 = files_mod.upload_pool(bucket, "acct-backup", [])
+
+    assert 列过 == []
+    assert 清单 == {} and 统计.uploaded == 0
+
+
+def test_same_content_two_paths_shares_one_blob(db, book, 存储目录, monkeypatch):
+    """两份路径不同、内容相同的文件只占一份空间，恢复时各写一份。"""
+    _放原件(存储目录, "invoices/batch_1.pdf", b"same bytes")
+    _放原件(存储目录, f"statements/{book.id}/a.csv", b"same bytes")
+    db.add(InvoiceBatch(book_id=book.id, filename="a.pdf", file_path="batch_1.pdf"))
+    db.commit()
+
+    bucket = _FakeBucket()
+    _fake_oss(monkeypatch, bucket)
+    sources = files_mod.collect(db, SCOPE_BOOK, book.id)
+    清单, 统计 = files_mod.upload_pool(bucket, "acct-backup", sources)
+
+    assert 统计.uploaded == 1
+    assert len(bucket.objects) == 1
+    assert len(清单) == 2
+    assert len(set(清单.values())) == 1
+
+
+def test_blob_pool_is_not_pruned_by_retention(monkeypatch):
+    """原件池**不能**被分档清理删掉。
+
+    池子是所有备份共用的：删掉一个 blob，还在保留期内的备份就恢复不出
+    它的原件了。而清理只列 ``{prefix}/{tier}/`` —— 池子在 ``{prefix}/blobs/``，
+    结构上就列不到。
+    """
+    listed: list[str] = []
+
+    def fake_iter(bucket, prefix):
+        listed.append(prefix)
+        return iter([])
+
+    monkeypatch.setattr(retention, "iter_objects", fake_iter)
+    retention.apply_retention(_FakeBucket(), "acct-backup",
+                              {"daily": 30, "weekly": 365, "monthly": 0})
+
+    assert "acct-backup/blobs/" not in listed
+    assert files_mod.blob_prefix("acct-backup") == "acct-backup/blobs/"
+
+
+# ------------------------------------------------------------ 快照里带清单
+
+
+def test_snapshot_header_carries_the_manifest(db, book, tmp_path):
+    """快照的 header 带着「这一份备份带了哪些原件」。"""
+    out = tmp_path / "b.json.gz"
+    export_mod.export_scope(
+        db, scope=SCOPE_BOOK, book_id=book.id, book_label="测试账套", out_path=out,
+        files_manifest=files_mod.manifest_section({"invoices/batch_1.pdf": "abc"}))
+    data = json.loads(gzip.decompress(out.read_bytes()))
+
+    assert data["header"]["files"]["items"] == {"invoices/batch_1.pdf": "abc"}
+    assert files_mod.read_manifest(data) == {"invoices/batch_1.pdf": "abc"}
+
+
+def test_old_archive_without_manifest_is_fine():
+    """加「原件入备份」之前导出的归档没有这一段 —— 恢复照样能跑。"""
+    assert files_mod.read_manifest({"header": {}}) == {}
+    assert files_mod.read_manifest({}) == {}
+
+
+def test_read_header_reads_only_the_head(tmp_path):
+    """只读快照头，不把整份归档读进内存。
+
+    恢复本来就要全表在内存里；再解析一遍是实打实的内存翻倍，而这台生产机
+    只有 1.6 GB。
+    """
+    out = tmp_path / "b.json.gz"
+    body = {"header": {"format": export_mod.FORMAT, "version": 1, "scope": "book"},
+            "tables": {"voucher": {"columns": ["id"], "rows": [[i] for i in range(50000)]}}}
+    with gzip.open(out, "wb") as fh:
+        fh.write(json.dumps(body).encode("utf-8"))
+
+    header = files_mod.read_header(out)
+    assert header["format"] == export_mod.FORMAT
+
+
+def test_read_header_rejects_a_file_that_is_not_a_snapshot(tmp_path):
+    """解不开的东西一律拒绝，不给「尽力而为」留路。"""
+    bad = tmp_path / "bad.gz"
+    bad.write_bytes(b"not a gzip at all")
+    with pytest.raises(ExportRefused):
+        files_mod.read_header(bad)
+
+
+# ------------------------------------------------------------ 恢复
+
+
+def test_restore_pool_writes_originals_back(db, book, 存储目录, monkeypatch):
+    """磁盘上的原件没了，能从池子里原样取回来。"""
+    _放原件(存储目录, "invoices/batch_1.pdf", b"%PDF-1.4 one")
+    _放原件(存储目录, f"statements/{book.id}/a.csv", b"a,b")
+    db.add(InvoiceBatch(book_id=book.id, filename="a.pdf", file_path="batch_1.pdf"))
+    db.commit()
+
+    bucket = _FakeBucket()
+    _fake_oss(monkeypatch, bucket)
+    sources = files_mod.collect(db, SCOPE_BOOK, book.id)
+    清单, _ = files_mod.upload_pool(bucket, "acct-backup", sources)
+
+    # 磁盘坏了：原件全没了
+    for f in sources:
+        f.path.unlink()
+
+    写的, 字节 = files_mod.restore_pool(bucket, "acct-backup", 清单)
+
+    assert 写的 == 2 and 字节 == len(b"%PDF-1.4 one") + len(b"a,b")
+    assert (存储目录 / "invoices" / "batch_1.pdf").read_bytes() == b"%PDF-1.4 one"
+    assert (存储目录 / "statements" / str(book.id) / "a.csv").read_bytes() == b"a,b"
+
+
+def test_restore_refuses_content_that_does_not_match_its_key(存储目录, monkeypatch):
+    """键就是指纹；对不上就拒绝落盘。
+
+    原件写错了地方比原件缺失更难查，而这两件事在事后看起来一模一样。
+    """
+    bucket = _FakeBucket()
+    _fake_oss(monkeypatch, bucket)
+    键 = files_mod.blob_key("acct-backup", "a" * 64)
+    bucket.objects[键] = "被改过的内容".encode("utf-8")
+
+    with pytest.raises(ValueError):
+        files_mod.restore_pool(bucket, "acct-backup",
+                               {"invoices/batch_1.pdf": "a" * 64})

@@ -57,6 +57,8 @@ def test_上传走的是文件而不是把整份gzip读进内存(monkeypatch, db
     monkeypatch.setattr(oss_mod, "make_bucket", lambda cfg, **kw: object())
     monkeypatch.setattr(oss_mod, "put_file", fake_put_file)
     monkeypatch.setattr(oss_mod, "put_bytes", lambda b, k, d: "etag")
+    # 备份会列一次原件池（内容寻址，用来判「这个文件是不是已经传过了」）。
+    monkeypatch.setattr(oss_mod, "iter_objects", lambda b, p: iter([]))
     monkeypatch.setattr(service_mod.retention, "apply_retention", lambda *a, **k: [])
 
     service_mod.run_backup(db, actor=admin_user, book_ids=[book.id])
@@ -91,6 +93,8 @@ def test_上传用的那个文件在上传后被删掉(monkeypatch, db, book, ad
     monkeypatch.setattr(oss_mod, "make_bucket", lambda cfg, **kw: object())
     monkeypatch.setattr(oss_mod, "put_file", fake_put_file)
     monkeypatch.setattr(oss_mod, "put_bytes", lambda b, k, d: "etag")
+    # 备份会列一次原件池（内容寻址，用来判「这个文件是不是已经传过了」）。
+    monkeypatch.setattr(oss_mod, "iter_objects", lambda b, p: iter([]))
     monkeypatch.setattr(service_mod.retention, "apply_retention", lambda *a, **k: [])
 
     service_mod.run_backup(db, actor=admin_user, book_ids=[book.id])

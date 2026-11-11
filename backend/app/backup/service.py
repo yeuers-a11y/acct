@@ -37,6 +37,7 @@ from sqlalchemy.orm import Session
 from app.accounting.audit_helper import log
 from app.backup import config as cfg_mod
 from app.backup import export as export_mod
+from app.backup import files as files_mod
 from app.backup import oss_client, retention, tier as tier_mod
 from app.core.schema_version import BACKEND_ROOT
 from app.models import (SCOPE_BOOK, SCOPE_SYSTEM, STATUS_FAILED, STATUS_SUCCESS,
@@ -279,9 +280,17 @@ def _run_backup_with_bucket(db: Session, cfg: dict, bucket, *, actor=None,
             status=STATUS_FAILED, oss_key="", started_at=started,
         )
         try:
+            # **原件先进池子，再导快照。** 顺序不能反：快照里带着一张
+            # 「这一份备份带了哪些原件」的清单，而原件本身在池子里 ——
+            # 先传快照再传原件，中途挂掉就留下一份**指向空原件**的备份，
+            # 而它看上去跟好的一样。原件传失败（网络、权限、桶不通）时，
+            # 这一整个目标判失败，不产出快照。
+            sources = files_mod.collect(db, scope, book_id)
+            manifest, file_stats = files_mod.upload_pool(bucket, cfg["prefix"], sources)
             stats = export_mod.export_scope(
                 db, scope=scope, book_id=book_id, book_label=label,
-                out_path=tmp, now=now_utc)
+                out_path=tmp, now=now_utc,
+                files_manifest=files_mod.manifest_section(manifest))
             # **上传的就是这份 gzip 本身**（2026-10-26 起不再在客户端加密），
             # 所以校验和与字节数直接取导出那一层的 —— 那已经是**压缩后**、
             # 写进文件里的那串字节，正是 OSS 上存着的那份。
@@ -296,7 +305,8 @@ def _run_backup_with_bucket(db: Session, cfg: dict, bucket, *, actor=None,
             run.row_count = stats.rows
             # 校验和是 OSS 上真正存着的那串字节的 SHA256。
             run.checksum = stats.checksum
-            run.message = f"{len(stats.tables)} 张表 / {stats.rows} 行"
+            run.message = (f"{len(stats.tables)} 张表 / {stats.rows} 行 / "
+                           f"原件 {len(manifest)} 个（新传 {file_stats.uploaded}）")
         except Exception as exc:                      # noqa: BLE001 - 逐个隔离
             # **失败也要落记录，而且要全文。** 「上传失败」四个字在排障时等于
             # 没写：同一个报错可能来自网络、权限、桶不存在、Bucket 在别的地域。

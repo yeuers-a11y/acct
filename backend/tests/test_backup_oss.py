@@ -843,6 +843,8 @@ def oss(monkeypatch, db):
     monkeypatch.setattr(oss_mod, "make_bucket", fake.make_bucket)
     monkeypatch.setattr(oss_mod, "put_bytes", fake.put_bytes)
     monkeypatch.setattr(oss_mod, "put_file", fake.put_file)
+    # 备份会列一次原件池（内容寻址，用来判「这个文件是不是已经传过了」）。
+    monkeypatch.setattr(oss_mod, "iter_objects", lambda b, p: fake.iter_objects(p))
     monkeypatch.setattr(ret, "iter_objects", lambda b, p: fake.iter_objects(p))
     monkeypatch.setattr(ret, "delete_object", lambda b, k: fake.delete_object(k))
     return fake
@@ -1573,6 +1575,39 @@ def test_清理失败要留审计痕迹(db, book, admin_user, oss, monkeypatch):
                      .order_by(AuditLog.id.desc())).first()
     assert row is not None
     assert "AccessDenied" in row.detail, row.detail
+
+
+def test_备份把原件放进池子_快照带着清单(db, book, admin_user, oss_sdk):
+    """端到端：原件进了内容寻址的池子，快照的 header 记着「这一份带了哪些原件」。
+
+    **顺序也是规矩的一部分**：原件先入池，再导快照。反过来的话，中途挂掉会
+    留下一份「指向空原件」的备份 —— 而它看上去跟好的一样。
+    """
+    import hashlib
+
+    from app.core.config import settings
+    from app.models.invoice import InvoiceBatch
+
+    发票目录 = Path(settings.invoice_storage_dir)
+    发票目录.mkdir(parents=True, exist_ok=True)
+    (发票目录 / "batch_1.pdf").write_bytes(b"%PDF-1.4 one")
+    db.add(InvoiceBatch(book_id=book.id, filename="a.pdf", file_path="batch_1.pdf"))
+    db.commit()
+
+    result = service.run_backup(db, actor=admin_user, now=NOW)
+    assert result.ok, [(r.scope, r.status, r.message[:200]) for r in result.runs]
+
+    键序 = list(oss_sdk.objects)          # dict 保序 = 上传先后
+    池 = [k for k in 键序 if k.startswith("acct-backup/blobs/")]
+    快照 = [k for k in 键序 if k.endswith(".json.gz") and f"/book-{book.id}/" in k]
+    assert len(池) == 1 and len(快照) == 1
+
+    指纹 = hashlib.sha256(b"%PDF-1.4 one").hexdigest()
+    assert 池[0] == f"acct-backup/blobs/{指纹[:2]}/{指纹}"
+
+    header = json.loads(gzip.decompress(oss_sdk.objects[快照[0]]))["header"]
+    assert header["files"]["items"] == {"invoices/batch_1.pdf": 指纹}
+    assert 键序.index(池[0]) < 键序.index(快照[0]), "原件必须先于快照传上去"
 
 
 def test_判龄看到不像时间的东西时宁可多留():

@@ -89,7 +89,7 @@
 | **登录防护** | 账号渐进锁定（前两轮 5 → 10 秒**递增延迟**，第 3 轮起转入**分钟级硬锁**：30 → 40 → 50 …，上限 `LOGIN_LOCK_MAX_MINUTES`）+ IP 节流 + 可信代理解析 |
 | **登录状态不限时** | 登录令牌没有到期时间（`ACCESS_TOKEN_MINUTES=0`）：只由**登出**（单枚吊销）、**改口令/停用**（账号级撤销）、**密钥轮换**三者终结 —— 见 ARCHITECTURE.md §9.9 |
 | **二次验证** | 管理员邮箱 MFA：验证、轮询、重发、重新认证 |
-| **数据安全** | 账套数据导出 → gzip → SHA256 → 阿里云 OSS，按日/周档位保留。制品的**静态加密由 OSS 服务端加密（SSE）承担**（桶上的默认加密规则，2026-10-26 起本项目不再在客户端加密）；SHA256 只是**校验和**，不提供机密性 |
+| **数据安全** | 账套数据导出 → gzip → SHA256 → 阿里云 OSS，按日/周档位保留。制品的**静态加密由 OSS 服务端加密（SSE）承担**（桶上的默认加密规则，2026-10-26 起本项目不再在客户端加密）；SHA256 只是**校验和**，不提供机密性。**发票 PDF 与对账单原件也进备份**：它们按内容寻址存在一个原件池里（`{prefix}/blobs/{sha256}`），同一份原件一辈子只占一份空间 —— 备份跑多少次都不涨 OSS 额度 |
 | **邮件通知** | SMTP 事件通知，带发送频率限制 |
 | **计划任务** | 外部 cron 驱动，租约领取 + 咨询锁，支持插件注册自己的周期任务 |
 | **插件扩展** | 受信任插件：自带后端接口、前端页面、数据表、账套级配置、hook、定时任务 |
@@ -226,6 +226,12 @@ cd backend && .venv/bin/python scripts/scheduler_watchdog.py
 
 # 账套数据备份到阿里云 OSS
 cd backend && .venv/bin/python scripts/backup_to_oss.py
+
+# 从 OSS 下载的归档恢复（数据库；原件一并从 OSS 原件池取回）
+cd backend && .venv/bin/python scripts/backup_to_oss.py --restore /tmp/book-1-20261001.json.gz
+
+# 只补回原件（发票 PDF、对账单），不动数据库
+cd backend && .venv/bin/python scripts/backup_to_oss.py --restore-files /tmp/book-1-20261001.json.gz
 ```
 
 ### 审计修复的取证命令

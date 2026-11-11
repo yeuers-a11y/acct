@@ -333,6 +333,26 @@ def put_bytes(bucket, key: str, data: bytes) -> str:
         raise OssError(f"上传失败：{key} → {exc}{_note_for(bucket)}") from exc
 
 
+def get_bytes(bucket, key: str) -> bytes:
+    """取回一个对象的字节。
+
+    **为什么对称地要有「取」。** 备份产物的另一半是**原件**（发票 PDF、
+    对账单原件），它们存在一个内容寻址的池子里（``app/backup/files.py``）。
+    恢复时要把它们逐个取回来 —— 没有这一条，恢复就只剩一个空壳库。
+
+    **只用于原件这种「一次只取一个」的场景。** 数据库快照不走这里：那是按
+    文件下载的（``put_file`` 那一侧同样按文件），大文件读进内存是备份任务
+    跑在 API 进程里最该避免的事。
+    """
+    oss2 = _import_oss2()
+    try:
+        return bucket.get_object(key).read()
+    except oss2.exceptions.NoSuchKey as exc:
+        raise OssError(f"对象不存在：{key}") from exc
+    except oss2.exceptions.OssError as exc:
+        raise OssError(f"下载失败：{key} → {exc}{_note_for(bucket)}") from exc
+
+
 def put_file(bucket, key: str, path: str) -> str:
     """**从文件**上传一个对象，返回它的 ETag。
 

@@ -102,6 +102,8 @@ def test_上传的字节就是gzip本身_不是密文(monkeypatch, db, book, adm
     monkeypatch.setattr(oss_mod, "make_bucket", lambda cfg, **kw: object())
     monkeypatch.setattr(oss_mod, "put_file", fake_put_file)
     monkeypatch.setattr(oss_mod, "put_bytes", lambda b, k, d: "etag")
+    # 备份会列一次原件池（内容寻址，用来判「这个文件是不是已经传过了」）。
+    monkeypatch.setattr(oss_mod, "iter_objects", lambda b, p: iter([]))
     monkeypatch.setattr(service_mod.retention, "apply_retention", lambda *a, **k: [])
 
     service_mod.run_backup(db, actor=admin_user, book_ids=[book.id])
@@ -138,6 +140,8 @@ def test_校验和就是上传那份字节的sha256(monkeypatch, db, book, admin
     monkeypatch.setattr(oss_mod, "make_bucket", lambda cfg, **kw: object())
     monkeypatch.setattr(oss_mod, "put_file", fake_put_file)
     monkeypatch.setattr(oss_mod, "put_bytes", lambda b, k, d: "etag")
+    # 备份会列一次原件池（内容寻址，用来判「这个文件是不是已经传过了」）。
+    monkeypatch.setattr(oss_mod, "iter_objects", lambda b, p: iter([]))
     monkeypatch.setattr(service_mod.retention, "apply_retention", lambda *a, **k: [])
 
     result = service_mod.run_backup(db, actor=admin_user, book_ids=[book.id])
@@ -208,6 +212,8 @@ def test_备份时会把SSE状态记进日志(monkeypatch, db, book, admin_user,
 
     monkeypatch.setattr(oss_mod, "put_file", lambda b, k, p: "etag")
     monkeypatch.setattr(oss_mod, "put_bytes", lambda b, k, d: "etag")
+    # 备份会列一次原件池（内容寻址，用来判「这个文件是不是已经传过了」）。
+    monkeypatch.setattr(oss_mod, "iter_objects", lambda b, p: iter([]))
     monkeypatch.setattr(service_mod.retention, "apply_retention", lambda *a, **k: [])
 
     monkeypatch.setattr(oss_mod, "make_bucket", lambda cfg, **kw: _FakeBucket(algorithm="AES256"))
@@ -247,6 +253,8 @@ def test_读不到SSE状态不该让备份失败(monkeypatch, db, book, admin_us
     monkeypatch.setattr(oss_mod, "make_bucket", lambda cfg, **kw: _坏桶())
     monkeypatch.setattr(oss_mod, "put_file", lambda b, k, p: "etag")
     monkeypatch.setattr(oss_mod, "put_bytes", lambda b, k, d: "etag")
+    # 备份会列一次原件池（内容寻址，用来判「这个文件是不是已经传过了」）。
+    monkeypatch.setattr(oss_mod, "iter_objects", lambda b, p: iter([]))
     monkeypatch.setattr(service_mod.retention, "apply_retention", lambda *a, **k: [])
 
     with caplog.at_level(logging.WARNING, logger="app.backup.service"):
@@ -274,6 +282,8 @@ def test_测试连接会报出桶的服务端加密状态(client, auth, db, monk
     bucket = _FakeBucket(algorithm="AES256")
     monkeypatch.setattr(oss_mod, "make_bucket", lambda cfg, **kw: bucket)
     monkeypatch.setattr(oss_mod, "put_bytes", lambda b, k, d: "etag")
+    # 备份会列一次原件池（内容寻址，用来判「这个文件是不是已经传过了」）。
+    monkeypatch.setattr(oss_mod, "iter_objects", lambda b, p: iter([]))
     monkeypatch.setattr(oss_mod, "delete_object", lambda b, k: None)
     monkeypatch.setattr(system_api.oss_client, "oss_bucket",
                         lambda cfg, **kw: _nullcontext(bucket))
@@ -330,6 +340,8 @@ def test_测试连接在保留策略下仍然可用(monkeypatch):
     bucket = _FakeBucket(immutable=True)
     monkeypatch.setattr(oss_mod, "make_bucket", lambda cfg, **kw: bucket)
     monkeypatch.setattr(oss_mod, "put_bytes", lambda b, k, d: "etag")
+    # 备份会列一次原件池（内容寻址，用来判「这个文件是不是已经传过了」）。
+    monkeypatch.setattr(oss_mod, "iter_objects", lambda b, p: iter([]))
 
     message = oss_mod.check_connection({"bucket": "acct963", "prefix": "backup",
                                         "endpoint": "https://oss-cn-x.aliyuncs.com",
