@@ -136,8 +136,8 @@ class ParsedStatement:
 # 值归一
 # ----------------------------------------------------------------------
 
-_FULLWIDTH = str.maketrans("０１２３４５６７８９．，－（）　",
-                            "0123456789.,-() ")
+_FULLWIDTH = str.maketrans("０１２３４５６７８９．，－（）　：",
+                            "0123456789.,-() :")
 
 _CURRENCY = "¥￥$€£元人民币RMB人民币"
 
@@ -272,7 +272,12 @@ def parse_time(value: Any) -> str:
     一丢就分不出谁在前，「末行余额是哪笔之后的」就成了猜），而**接不上的
     余额链意味着推不出期末余额**，期末余额对账整个用不了。
 
-    认得：``16:55:22`` / ``16:55`` / ``16时55分22秒``（全角也认）。
+    认得：``16:55:22`` / ``16:55`` / ``171718``（紧凑六位）/ 全角写法。
+
+    **紧凑写法是光大那份 PDF 带出来的**：它的「时间」列印的是 ``171718``，
+    没有分隔符。不认它 → 时间列丢空 → 同一天里的多笔流水排不出先后 →
+    **余额链接不上** → 推不出期末余额（生产上「润维辰基本户10月.pdf」
+    就是这样没的，界面上显示「对账单没有可用的期末余额」）。
     """
     if value is None:
         return ""
@@ -284,9 +289,17 @@ def parse_time(value: Any) -> str:
     compact = re.sub(r"\s+", "", text)
     match = re.search(r"(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?", compact)
     if not match:
-        return ""
-    hour, minute = int(match.group(1)), int(match.group(2))
-    second = int(match.group(3) or 0)
+        # **紧凑写法**：六位 = 时分秒。
+        #
+        # **只认六位**：四位（``1717``）不认 —— 四位数字更像年份
+        # （``2026`` 会被读成 20:26），宁可留空也不给一个假时间。
+        digits = re.fullmatch(r"(\d{2})(\d{2})(\d{2})", compact)
+        if not digits:
+            return ""
+        hour, minute, second = (int(part) for part in digits.groups())
+    else:
+        hour, minute = int(match.group(1)), int(match.group(2))
+        second = int(match.group(3) or 0)
     if hour > 23 or minute > 59 or second > 59:
         return ""
     return f"{hour:02d}:{minute:02d}:{second:02d}"
