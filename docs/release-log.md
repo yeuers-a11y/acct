@@ -124,20 +124,39 @@ OSS 桶 `acct-bachup`（`oss-cn-shanghai`，prefix `backup`）。发布前桶里
 #### 审查补记：原件池 6 维审查 + 对抗验证的结论
 
 发布后又对原件池做了一轮 6 维审查（增量承诺 / 保留期 / 归属覆盖 / 恢复路径 / 资源占用 / 失败语义），
-每个发现再派一个独立怀疑者去推翻。**26 条原始发现里，对抗验证后仍然成立的是两条**；
-其余多数是「拿本机 1.7 万份原件（生产只有 87 份）套到生产上」或「把有意取舍当成缺陷」，
-逐条裁决与原始清单见交接笔记「原件池审查结论.md」。**代码未改**，留待下一轮：
+33 条发现每条再派一个独立怀疑者去推翻。结果 **7 条成立、16 条被推翻、8 条没跑成**
+（那 8 个验证代理撞上模型服务过载，逐条清单见交接笔记「原件池审查结论.md」）。
+**代码未改**，留待下一轮；成立的 7 条按维度合并了重复项：
 
-- **恢复端不校验清单路径的剩余段**（`app/backup/files.py::restore_pool`）：只查了第一段是
-  `invoices`/`statements`，剩下的 `..` 与绝对路径原样拼进落点 —— `invoices/../../x` 与
-  `invoices//etc/x` 都写得出去。自家清单不会长成这样（`collect()` 用 `relative_to()`），
-  但 `--restore` / `--restore-files` 接受运维手上的任意本地归档文件。
-- **`--restore` 在原件没取回时仍退出 0**（`scripts/backup_to_oss.py::_restore`）：stdout 在取原件
-  **之前**就打印了「恢复完成」，`_取回原件` 的返回码只往 stderr 写一行。**换机恢复正是这条路** ——
-  备份制品有意脱敏了 OSS AccessKey（审计 P0-1），新机上 `require_ready` 抛 `ConfigIncomplete`，
-  原件一件没落盘而退出码是 0。原件这一段要看 stderr，或单独跑 `--restore-files`（退出码是对的）。
+- **恢复端不校验清单落点**（`files.py::restore_pool`，medium）：只查了第一段是
+  `invoices`/`statements`，剩下的 `..` 与绝对路径原样拼进落点 —— `statements/../../x` 与
+  `statements//etc/x` 都写得出去。自家清单不会长成这样（`collect()` 用 `relative_to()`），
+  触发要一份被改过的归档 + 人工恢复；但同仓库的 `invoice/storage.py`、`bankstatement/storage.py`
+  都有 `base not in path.parents` 这道防线，这里是第三处漏掉的。
+- **`--restore` 在原件没取回时仍退出 0**（`scripts/backup_to_oss.py::_restore`，medium）：
+  stdout 在取原件**之前**就打印了「恢复完成」，`_取回原件` 的返回码只往 stderr 写一行。
+  **换机恢复正是这条路** —— 备份制品有意脱敏了 OSS AccessKey（审计 P0-1），新机上
+  `require_ready` 抛 `ConfigIncomplete`，原件一件没落盘而退出码是 0。原件这段要看 stderr，
+  或单独跑 `--restore-files`（退出码是对的）。
+- **恢复落盘不原子、权限落到 0644**（`files.py::restore_pool`，medium）：`write_bytes` 直写最终
+  文件、先截断后写，权限按 umask（生产 022 ⇒ 0644），属主是跑恢复的账号。另一路怀疑者认为
+  生产上无可指名的受害者（`backend/data` 是 `cwq:cwq 0750`、`cwq` 组无成员）；但同仓库那两处
+  落盘都是 `mkstemp` + `os.replace` + 0600，这里是唯一例外 —— 与它们对齐即可。
+- **恢复时缺一个 blob 就整批中止**（medium）：`pool.map` 一抛就停，已落盘的那部分留着；
+  `--restore-files` 幂等，重跑即可续。当前生产实测：19 份最新归档的清单 0 缺失。
+- **两轮备份重叠会对同一个键各 PUT 一次**（medium）：手工「立即备份」与定时任务之间没有任何
+  互斥（`api/system.py::trigger_backup` 不打租约、不查运行中状态），而 blob 键由内容决定。
+  **生产桶没有 WORM**（`get_bucket_worm` → `NoSuchWORMConfiguration`），重复 PUT 只是把同一份
+  内容覆盖回去，所以今天无害；怀疑者判 medium 用的是 `deploy/target-host.md` 里那份**已过期**的
+  「WORM Locked 30 天」描述（真实桶是 `acct-bachup`、无 WORM）。
+  ⇒ **给桶开 WORM 之前必须先加互斥**，否则撞键会变成 `FileImmutable`、把那本账当天的快照拖没。
+- **清单在快照事务之外收集**（low）：`collect()` 与 `export_scope()` 的 REPEATABLE READ 快照之间
+  隔着「哈希 + 列池子 + 上传」，这个窗口里提交的对账单行、发票批次的 `file_path` 会进快照，
+  它的原件却不在清单里。稳态是秒级窗口，首次上线是分钟级；丢的是一份原件，下一轮备份就补上。
+- **整轮原件备份跑在 API 进程内，与定时任务无互斥**（low）：与上一条同源，另外还意味着备份与
+  在线请求共享 1.6 GB 的内存。生产定时任务在 03:47，与人工点按钮撞上的概率低。
 
-**机制成立、但按现有证据不构成生产问题（先记着，别当成新问题）**：
+**被推翻的（16 条）大多不是机制错，是拿本机开发目录的规模套到生产上，或把有意取舍当成缺陷：**
 
 - **共享卡对账单原件只进系统级归档**：生产实测账套 12 有 30 行、账套 13 有 1 行
   `plugin_275b391c351a_stmt` 引用 `shared/<uuid>.xls`，而这两份归档的清单是 **0 条**、
@@ -146,14 +165,12 @@ OSS 桶 `acct-bachup`（`oss-cn-shanghai`，prefix `backup`）。发布前桶里
   而且账套级归档本来就不含用户与参数表 —— 单份账套归档从来不是完整恢复。
   运维要知道的只有一句：**恢复账套 12/13 时，原件要连系统级归档一起恢复**
   （或对它跑 `--restore-files`）；`--book N` 那一轮不产生系统级目标，所以那一次也不会传 `shared/` 原件。
-- **恢复写盘不原子、不沿用 0600**：`write_bytes` 直写最终文件，权限按 umask（通常 0644）、
-  属主是跑恢复的账号。生产 `backend/data` 是 `cwq:cwq 0750`、`cwq` 组无成员，所以不构成
-  「同机任何账号可读」；要跟原盘一致就恢复后 `chown cwq:cwq && chmod 600`
-  （反过来钉成 `root:root 0600` 会让 cwq 读不到）。
-- **恢复时清单里缺一个 blob，整批原件中止**：`pool.map` 一抛就停，已落盘的那部分留着；
-  `--restore-files` 幂等，重跑即可续。
-- **清单不记桶与前缀**：恢复用**当前**配置拼键，换过 prefix 之后历史归档的原件定位不到。
-- **并发两轮会重复 PUT 同一个键**：本桶没有 WORM，只是把同一份内容覆盖回去。
+- **规模类**：「1.7 万个原件 / 137 MB / 3,000 多次 LIST / 上万条清单 json.dumps」都是**本机开发目录**
+  `backend/data/statements/shared` 的数字（生产 87 个原件 / 86 份唯一内容）；而且 `upload_pool`
+  对没有原件的目标直接早退不列池子，生产 19 个目标里只有 3 个会列，一轮稳态 31 秒。
+- **有意取舍类**：collect 与上传之间文件被删/改名、先算 sha 再上传的 TOCTOU、清单与快照不在同一
+  时刻、恢复覆盖同名文件（路径由构造唯一且内容不可变）、`STATEMENT_STORAGE_DIR` 的相对路径
+  （systemd 的 `WorkingDirectory` 是 `backend/`）、删账套后原件失去归属（之前的快照已经带清单）。
 
 ---
 
