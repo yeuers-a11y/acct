@@ -277,7 +277,9 @@ out["period_start"] / out["period_end"]
   **尺子还是宿主这把**（`allocate` 一字未改），变的只是**窗口** —— 窗口本来就
   是「同一笔」这一定义的一部分。
 
-- `ctx.export_xlsx(filename, columns, rows, sheet_name)` —— 把一张表导成 `.xlsx`，
+- `ctx.export_xlsx(filename, columns, rows, sheet_name, fund_line=None)` —— 把一张表导成 `.xlsx`；
+  传 `fund_line` 时改用宿主资金线工作簿（与流水对账页导出同一版式），
+  不再走 `columns` / `rows` 的通用表头。
   回传 `{"filename": ..., "content_base64": ...}`。
 
   **为什么在宿主生成**：`.xlsx` 是个 ZIP 包，插件沙箱只放行

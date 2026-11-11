@@ -300,7 +300,12 @@ _EXPORT_PLUGIN = '''def register(registrar, ctx):
                                payload.get("rows") or [],
                                payload.get("sheet_name") or "Sheet1")
 
+    def fund(payload: dict):
+        return ctx.export_xlsx(payload.get("filename") or "",
+                               fund_line=payload.get("fund_line") or {})
+
     registrar.post("/export", export)
+    registrar.post("/fund", fund)
 '''
 
 
@@ -433,6 +438,66 @@ def test_导出能力在宿主生成真xlsx_并按权限露脸(plugin_env, clien
     manifest['permissions'] = ['book:read']
     ctx = context_for(manifest)
     assert not hasattr(ctx, 'export_xlsx')
+
+
+def test_插件资金线导出复用流水对账工作簿(plugin_env, client, auth, admin_user):
+    """共享卡导资金线不另造一套版式，直接走宿主资金线生成器。
+
+    这里钉住的是**同一个文件形状**：标题、说明、收入 / 支出两列、余额列，
+    以及余额接不上时整行标红。共享卡只负责给数据，版式不再各写一份。
+    """
+    import base64
+    import io
+
+    from openpyxl import load_workbook
+
+    build, restart = plugin_env
+    pid = 'com.test.fund'
+    raw, _, _, _ = build(
+        plugin_id=pid,
+        files={'backend/main.py': _EXPORT_PLUGIN.encode(),
+               'frontend/index.js': b'export default host => ({render: () => host.h("div")});'},
+        edit=lambda m: m.update(permissions=['export:write']))
+    assert client.post('/api/system/plugins/install', files={'file': ('fund.cwp', raw)}, headers=auth).status_code == 200
+    restart()
+    assert client.put(f'/api/system/plugins/{pid}/users', headers=auth,
+                      json={'user_ids': [admin_user.id]}).status_code == 200
+
+    response = client.post(f'/api/plugins/{pid}/fund', headers=auth, json={
+        'filename': '共享卡-银行账户-20260701-20260702.xlsx',
+        'fund_line': {
+            'account_code': '62220001',
+            'account_name': '共享卡',
+            'bank_name': '测试银行',
+            'bank_account_no': '62220001',
+            'transactions': [
+                {'tx_date': '2026-07-01', 'tx_time': '09:00:00', 'direction': 'IN',
+                 'amount': '100.00', 'balance': '1100.00',
+                 'counterparty_name': '甲', 'counterparty_account': '1',
+                 'summary': '收款', 'purpose': '货款'},
+                {'tx_date': '2026-07-02', 'tx_time': '10:00:00', 'direction': 'OUT',
+                 'amount': '50.00', 'balance': '900.00',
+                 'counterparty_name': '乙', 'counterparty_account': '2',
+                 'summary': '付款', 'purpose': '货款'},
+            ],
+            'summary': {
+                'opening_balance': '1000.00',
+                'income_total': '100.00',
+                'expense_total': '50.00',
+                'closing_balance': '900.00',
+            },
+        },
+    })
+    assert response.status_code == 200, response.text
+    workbook = load_workbook(io.BytesIO(base64.b64decode(response.json()['content_base64'])))
+    sheet = workbook['资金流水']
+    assert sheet.cell(3, 1).value == '序号'
+    assert [sheet.cell(3, col).value for col in (4, 5)] == ['收入', '支出']
+    assert sheet['D4'].value == 100
+    assert sheet['E4'].value is None
+    assert sheet['D5'].value is None
+    assert sheet['E5'].value == 50
+    assert sheet['A5'].fill.fgColor.rgb.endswith('FFC7CE')
 
 
 def test_plugin_data_read_supports_filter_paging_and_count(plugin_env, client, auth, plain_auth, plain_user, book, db):

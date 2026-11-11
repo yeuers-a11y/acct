@@ -368,6 +368,8 @@ def test_插件不再声明凭证权限(shared, client, auth, db):
     # 两个下拉并排成一行（2026-11-01，按用户批注）。
     # 2.1.11：月份栏去掉那条横排的月份按钮条（14 个月挤一行，右边几个被
     # 容器截断），只留「跳转月份」下拉，笔数搬进选项文字。
+    # 2.8.0：**导出流水明细改用流水对账页同一份资金线工作簿**（2026-11-11，
+    # 用户要求两处导出一致）—— 收入 / 支出两列、余额断行标红、标题说明同版式。
     # 2.7.0：**账面明细账导出按时间排、加方向与余额**（2026-11-08，用户提的）——
     # 行按凭证日期排、同一天再按账套；H 列方向、I 列余额，余额是整张卡的
     # 滚动余额（各成员账套登记科目合计），不是某一本账上科目的余额。
@@ -386,7 +388,7 @@ def test_插件不再声明凭证权限(shared, client, auth, db):
     # 权限（显示卡的主人），多了三条只读路由（银行资金线 / 账面资金线 / 候选
     # 匹配）供宿主的 MCP 工具调用。
     # 版本号跟着走，别让它停在老版本上假装还是老插件。
-    assert registry.version == "2.7.0", registry.version
+    assert registry.version == "2.8.0", registry.version
 
 
 def test_卡可以删(shared, client, auth, loaded, cash_subjects):
@@ -2408,7 +2410,8 @@ def test_导出流水明细按指定期间包含整卡连续资金线(shared, cl
     """「导出流水明细」是卡级连续银行线，不是单份对账单的原始行。
 
     指定月份后只保留银行日期落在该月的交易；重叠来源先由资金线口径合并，
-    导出列同时保留金额、交易后余额与归属账套，方便直接拿去向出纳核对。
+    导出件与流水对账页共用宿主资金线工作簿：收入 / 支出分列、余额列、
+    标题说明与断行标红都一致。
     """
     import io
 
@@ -2416,28 +2419,34 @@ def test_导出流水明细按指定期间包含整卡连续资金线(shared, cl
 
     export = _json(client.get(shared + f"/cards/{loaded['card_id']}/flow-export",
                               headers=auth, params={"months": "2026-09"}))
-    assert export["filename"].endswith("_流水明细_2026-09.xlsx"), export["filename"]
+    assert export["filename"] == "共享卡-银行账户-20260912-20260921.xlsx", export["filename"]
     workbook = openpyxl.load_workbook(io.BytesIO(base64.b64decode(export["content_base64"])))
-    sheet = workbook.active
-    assert sheet.title == "流水明细"
-    titles = [cell.value for cell in sheet[1]]
-    assert titles == ["序号", "日期", "时间", "方向", "金额", "余额",
-                      "对方户名", "摘要", "用途", "归属账套", "来源份数"], titles
+    assert workbook.sheetnames == ["资金流水"]
+    sheet = workbook["资金流水"]
+    assert sheet.cell(1, 1).value == "资金流水 - 共享卡", sheet.cell(1, 1).value
+    assert "范围：20260912-20260921" in sheet.cell(2, 1).value
+    assert "收入：100007401.00" in sheet.cell(2, 1).value
+    assert "支出：30010530.00" in sheet.cell(2, 1).value
+    titles = [cell.value for cell in sheet[3]]
+    assert titles == ["序号", "日期", "时间", "收入", "支出", "余额",
+                      "对方户名", "对方账号", "摘要", "用途"], titles
 
     columns = {title: index + 1 for index, title in enumerate(titles)}
     dates = [sheet.cell(row=row, column=columns["日期"]).value
-             for row in range(2, sheet.max_row + 1)]
+             for row in range(4, sheet.max_row + 1)]
     # 样例一份对账单 5 行、没有重叠；工作台上的资金线也是这 5 笔。
     assert len(dates) == 5, dates
     assert all(str(value)[:7] == "2026-09" for value in dates), dates
-    directions = {sheet.cell(row=row, column=columns["方向"]).value
-                  for row in range(2, sheet.max_row + 1)}
-    assert directions == {"收入", "支出"}, directions
-    amounts = [sheet.cell(row=row, column=columns["金额"]).value
-               for row in range(2, sheet.max_row + 1)]
-    assert all(isinstance(value, (int, float)) and value > 0 for value in amounts), amounts
-    assert {sheet.cell(row=row, column=columns["来源份数"]).value
-            for row in range(2, sheet.max_row + 1)} == {1}
+    income = sum(sheet.cell(row=row, column=columns["收入"]).value or 0
+                 for row in range(4, sheet.max_row + 1))
+    expense = sum(sheet.cell(row=row, column=columns["支出"]).value or 0
+                  for row in range(4, sheet.max_row + 1))
+    assert income == Decimal("100007401.00"), income
+    assert expense == Decimal("30010530.00"), expense
+    # 每笔只落在收到或付出的一侧，另一侧留空。
+    assert all((sheet.cell(row=row, column=columns["收入"]).value is None)
+               != (sheet.cell(row=row, column=columns["支出"]).value is None)
+               for row in range(4, sheet.max_row + 1))
 
     missing = client.get(shared + f"/cards/{loaded['card_id']}/flow-export",
                          headers=auth, params={"months": "2026-08"})

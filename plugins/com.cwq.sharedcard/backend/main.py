@@ -2516,8 +2516,9 @@ def register(registrar, ctx):
 
         对账单文件会带上月初的重叠行；这里不按文件切开，也不把原始行直出，
         而是复用工作台那条连续资金线：同一交易的多份来源合并成一笔，按银行
-        时间排列，金额与交易后余额保留原值。这样导出件才是用户看到的资金线，
-        不要求收件人再按文件名去重。
+        时间排列，金额与交易后余额保留原值。工作簿由**流水对账页同一个生成器**
+        落盘：收入 / 支出分列，标题、说明、列宽和余额断行标红都一致，收件人
+        不必拿两份导出件对着找差异。
 
         ``months`` 用逗号分隔（``2026-08,2026-09``）；不传就是整条已导入
         资金线。界面弹窗总会传选定期间。
@@ -2551,58 +2552,92 @@ def register(registrar, ctx):
             _fail("期间格式不对 —— 用 2026-08,2026-09 这样的月份。")
         wanted = {_month_label(year, month) for (year, month) in selected} if selected else None
 
-        out_rows = []
-        direction_label = {"IN": "收入", "OUT": "支出"}
+        transactions = []
+        income_cents = 0
+        expense_cents = 0
+        opening = None
         for tx in model.get("transactions") or []:
             period = _text(tx.get("tx_date"))[:7]
             if wanted is not None and period not in wanted:
                 continue
-            ownership = _text(tx.get("ownership"))
-            book_name = "归属冲突" if ownership == "CONFLICT" else _text(tx.get("owner_name"))
-            amount = _decimal(tx.get("amount"))
-            balance = _decimal(tx.get("balance"))
-            out_rows.append({
-                "seq": len(out_rows) + 1,
+            if not transactions:
+                opening = tx.get("before_cents")
+            amount_cents = tx.get("amount_cents")
+            if amount_cents is not None and _text(tx.get("direction")) == "IN":
+                income_cents += int(amount_cents)
+            elif amount_cents is not None and _text(tx.get("direction")) == "OUT":
+                expense_cents += int(amount_cents)
+            transactions.append({
                 "tx_date": _text(tx.get("tx_date")),
                 "tx_time": _text(tx.get("tx_time")),
-                "direction": direction_label.get(_text(tx.get("direction")),
-                                                  _text(tx.get("direction"))),
-                "amount": float(amount) if amount is not None else "",
-                "balance": float(balance) if balance is not None else "",
-                "counterparty": _text(tx.get("counterparty")),
+                "direction": _text(tx.get("direction")),
+                "amount": tx.get("amount"),
+                "balance": tx.get("balance"),
+                "counterparty_name": _text(tx.get("counterparty")),
+                "counterparty_account": _text(tx.get("cp_account")),
                 "summary": _text(tx.get("summary")),
                 "purpose": _text(tx.get("purpose")),
-                "book_name": book_name,
-                "source_count": len(tx.get("sources") or []),
             })
 
-        if not out_rows:
+        if not transactions:
             _fail("选定的期间没有银行流水 —— 请调整起止期间。")
 
-        columns = [
-            {"key": "seq", "title": "序号", "width": 6},
-            {"key": "tx_date", "title": "日期", "width": 12},
-            {"key": "tx_time", "title": "时间", "width": 10},
-            {"key": "direction", "title": "方向", "width": 8},
-            {"key": "amount", "title": "金额", "width": 14},
-            {"key": "balance", "title": "余额", "width": 14},
-            {"key": "counterparty", "title": "对方户名", "width": 22},
-            {"key": "summary", "title": "摘要", "width": 24},
-            {"key": "purpose", "title": "用途", "width": 20},
-            {"key": "book_name", "title": "归属账套", "width": 24},
-            {"key": "source_count", "title": "来源份数", "width": 10},
-        ]
         card_name = _text(card.get("name")) or "共享卡"
-        if selected:
-            first = _month_label(*selected[0])
-            last = _month_label(*selected[-1])
-            label = first if first == last else "%s至%s" % (first, last)
-        else:
-            label = "全部"
-        filename = "%s_流水明细_%s.xlsx" % (card_name, label)
+        last = transactions[-1]
+        span = "%s-%s" % (
+            transactions[0]["tx_date"].replace("-", ""),
+            last["tx_date"].replace("-", ""),
+        )
+        filename = "-".join([
+            card_name,
+            _text(card.get("bank_name")) or "银行账户",
+            span,
+        ]) + ".xlsx"
         for bad in '\\/:*?"<>|':
             filename = filename.replace(bad, "_")
-        return ctx.export_xlsx(filename, columns, out_rows, sheet_name="流水明细")
+        account_no = _text(card.get("account_no"))
+        line = {
+            "account_code": account_no,
+            "account_name": card_name,
+            "bank_name": _text(card.get("bank_name")),
+            "bank_account_no": account_no,
+            "transactions": transactions,
+            "summary": {
+                "opening_balance": money(opening) if opening is not None else None,
+                "income_total": money(income_cents),
+                "expense_total": money(expense_cents),
+                "closing_balance": last.get("balance"),
+            },
+        }
+        try:
+            return ctx.export_xlsx(filename, [], [], fund_line=line)
+        except TypeError as exc:
+            if "fund_line" not in str(exc):
+                raise
+
+        # 老宿主没有 ``fund_line`` 参数：仍按同一组列导出，只是没有宿主那份版式。
+        columns = [
+            {"key": "seq", "title": "序号", "width": 8},
+            {"key": "tx_date", "title": "日期", "width": 12},
+            {"key": "tx_time", "title": "时间", "width": 10},
+            {"key": "income", "title": "收入", "width": 14},
+            {"key": "expense", "title": "支出", "width": 14},
+            {"key": "balance", "title": "余额", "width": 14},
+            {"key": "counterparty_name", "title": "对方户名", "width": 20},
+            {"key": "counterparty_account", "title": "对方账号", "width": 22},
+            {"key": "summary", "title": "摘要", "width": 28},
+            {"key": "purpose", "title": "用途", "width": 24},
+        ]
+        out_rows = []
+        for index, tx in enumerate(transactions, start=1):
+            amount = tx["amount"]
+            out_rows.append({
+                **tx,
+                "seq": index,
+                "income": amount if tx["direction"] == "IN" else "",
+                "expense": amount if tx["direction"] == "OUT" else "",
+            })
+        return ctx.export_xlsx(filename, columns, out_rows, sheet_name="资金流水")
 
     def queue(card_id: int = None):
         """复核队列：还没归属的行。
@@ -3171,7 +3206,8 @@ def build_model(snapshot, card_id=None, allow_empty_bank=False):
               "balance": money(balance), "balance_cents": balance,
               "before_cents": None if balance is None or signed is None else balance - signed,
               "summary": row.get("summary") or "", "purpose": row.get("purpose") or "",
-              "counterparty": row.get("cp_name") or "", "sources": sources,
+              "counterparty": row.get("cp_name") or "",
+              "cp_account": row.get("cp_account") or "", "sources": sources,
               "ownership": ownership, "owner_book_id": owner,
               "owner_name": books.get(owner, {}).get("name", ""),
               "allocation_evidence": evidence,

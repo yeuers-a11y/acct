@@ -955,8 +955,9 @@ def context_for(manifest, *, plugin=False):
         return {"pairs": pairs,
                 "unmatched_row_ids": [side.id for side in sides if side.id not in matched]}
 
-    def export_xlsx(filename: str, columns: list[dict], rows: list[dict],
-                    sheet_name: str = "Sheet1"):
+    def export_xlsx(filename: str, columns: list[dict] | None = None,
+                    rows: list[dict] | None = None,
+                    sheet_name: str = "Sheet1", fund_line: dict | None = None):
         """把一张表导成 Excel（``.xlsx``），回传 **base64**。
 
         **为什么在宿主生成，而不是插件自己造**：``.xlsx`` 是个 ZIP 包，而插件
@@ -973,12 +974,31 @@ def context_for(manifest, *, plugin=False):
           ``width`` 是 Excel 列宽（字符数），不给就用默认。
         * ``rows`` —— 行列表，每行一个 dict，键与 ``columns[].key`` 对应。
           取不到的键**留空，不猜**。
+        * ``fund_line`` —— 直接传宿主资金线的数据形状（账户、流水、汇总）。
+          给了它就复用流水对账页的同一份工作簿生成器，列、标题、说明、
+          断行标红与 ``流水对账`` 的导出完全一致。
         """
         import base64
         import io
 
         from openpyxl import Workbook
         from openpyxl.styles import Alignment, Font, PatternFill
+
+        if fund_line is not None:
+            if not isinstance(fund_line, dict):
+                raise HTTPException(400, "资金线数据格式无效")
+            from app.bankstatement.export import ExportTooLarge, make_workbook
+
+            try:
+                blob = make_workbook(fund_line)
+            except ExportTooLarge as exc:
+                raise HTTPException(413, str(exc))
+            except (KeyError, TypeError, ValueError) as exc:
+                raise HTTPException(400, "资金线数据格式无效：%s" % exc)
+            name = filename if isinstance(filename, str) and filename.strip() else "导出.xlsx"
+            if not name.lower().endswith(".xlsx"):
+                name = name + ".xlsx"
+            return {"filename": name, "content_base64": base64.b64encode(blob).decode("ascii")}
 
         if not isinstance(columns, list) or not columns:
             raise HTTPException(400, "导出列清单不能为空")
