@@ -12,6 +12,93 @@
 
 ---
 
+## 2026-11-11 · `df0d2aacf95b` → 生产机 43.138.178.174（归档不再挡插件读账套的路）
+
+**版本**：`df0d2aacf95b4ba26bbe59b075bd88d1aafdbc4a`（分支 `master`）
+**产物**：本地门禁构建，`dist-artifacts/release-df0d2aacf95b/`；三个归档双端 SHA256 通过，manifest 与完整提交一致。
+
+| 产物 | 字节 | SHA256 |
+|---|---|---|
+| `cwq-backend-df0d2aacf95b.tar.gz` | 7,719,912 | `1d23a58c837247b6a0243dead237e357187f5b2aa1a03615d54bd1ccf536e04d` |
+| `cwq-frontend-df0d2aacf95b.tar.gz` | 1,522,722 | `aaad5c1f4dd7533c99f55d6ec8556b24eeaae7b6b96f633dd786208c05bfd306` |
+| `cwq-deploy-df0d2aacf95b.tar.gz` | 223,908 | `3303d35eb69dff660f1c5c7b86296e40191f2165e500ed76c4a5128a8f8ac12d` |
+
+**发布结果**：一次成功，退出码 0，7/7 步；2026-11-11 16:54:21（北京时间）发布完成，日志 `/root/deploy-df0d2aacf95b.log`。
+**回退材料**：`/www/wwwroot/acct.xins.live/.releases/20261111-165356/`（上一版 backend 387 MB + dist 3.8 MB + 产物副本 9.1 MB + 迁移前 SQL 备份 206,344 行 / 52 MB，`db_backup.err` 0 字节）；上一版前端仍在 `frontend/releases/dist-bb89777bc0ed-20261111-085043/`。
+**schema**：无迁移，保持 `0053_profit_carry_forward (head)`（脚本第 4 步执行、第 5 步复核过）。
+**本次提交**：`df0d2aa`（代码 + 文档）。
+
+### 改了什么
+
+用户在生产页批注「怎么生产进不去这个插件的页面了」，并要求：「要允许插件读归档账套」
+「归档只是在视觉上不让外人轻易发现，不是要对系统内部也隐藏」。
+
+- **现象**：`GET /api/plugins/com.cwq.sharedcard/catalog` 返回 **403 / 73 字节**，
+  与 `{"detail":{"code":"ARCHIVE_SESSION_EXPIRED","message":"会话已结束"}}` 逐字节吻合；
+  前端 `client.js` 拦到 `ARCHIVE_SESSION_EXPIRED` 就 `exitArchivedMode`，
+  把用户踢回 `#/books` —— 所以是「整个插件页面进不去」，不是「某一处读不到」。
+- **根因**：账套 31「租金」在 2026-11-11 16:12:09 因**账套排序来回拖够 5 次**被
+  **自动收起**（`sys_user_book.archived=t`，`archive_hits=5`），而没有人开着归档会话。
+  插件的 `catalog` 遍历 `ctx.book_list()` 返回的**全部**账套（含收起的 31），
+  对每本读科目（`ctx.subject_read` → `get_my_book` → `archive.gate`）→ 闸门把插件挡了。
+  **收起来是自动发生的，用户自己未必察觉** —— 归档本来只是界面上的隐藏。
+- **修法**：`accounting/archive.py` 新增 `plugin_scope()`（ContextVar），
+  `gate()` 在插件作用域里放行；`plugins/public_api.py` 的 `principal_scope()`
+  顺带开这段作用域（它是插件子系统的唯一入口：HTTP 网关、插件钩子、定时任务、
+  插件互调四处都从这里过）。
+- **放行的边界**：**账套授权照查**（没有 `UserBook` 照样 403），放行的只是
+  「收着的账要不要先开会话」这一条；宿主自己的业务接口那道闸门**原样保留** ——
+  界面上那本账仍然点不开，仍要手势 + 会话。
+- **连带效果**：插件在归档账套上的**写**也一并放行（角色权限不变），
+  否则会出现「读得到、写不进」的半截状态。
+
+### 闸门与产物
+
+| 闸门 | 结果 |
+| --- | --- |
+| 后端全量 | ✅ 退出码 0，4790 项全过（`PLUGIN_ENABLED=false`） |
+| 新增回归用例 | ✅ `test_收起来的账套插件照样读得到` —— **不打补丁时红**（403），打上后绿（已用 `git stash` 实测两遍）；钉住「插件读得到 / 界面仍挡」两条 |
+| 文档三闸 | ✅ regroup 重建后 `ARCHITECTURE.md` 逐字未变；refs 编号唯一、引用全可解；ARCHITECTURE 补一条不变量「插件读得起收起的账套」 |
+| 部署脚本沙箱 | ✅ 242 / 242（`deploy.sh` sha256 `eece0f36db92…`，与上一版逐字相同；**目标机上那份 sha256 也一致**） |
+| 产物洁净性与双端 SHA256 | ✅ backend 405 / frontend 330 / deploy 34 个成员；无 AppleDouble、`.DS_Store`、编译缓存；目标机 `sha256sum --check` 三道全 OK |
+| 前端 | 本次未改 `frontend/` —— 前端归档与上一版**逐成员逐字相同**（`diff -r` 无差异） |
+| 迁移链 | 无迁移；生产脚本第 4 步复核 schema 仍是 `0053 (head)` |
+| 云端 CI / Docker / 插件浏览器演练 | 本次未跑（离线环境跑不了） |
+
+### 生产验收
+
+- **代码到位**：`app/accounting/archive.py` sha256 `1dfb103d0fe5…`、`app/plugins/public_api.py`
+  sha256 `fce72fe25840…`，与本地**逐字相同**。
+- **服务**：`cwq-api` active、`NRestarts=0`，`/api/health` 200；
+  `runtime-config.js` 里 `version=df0d2aacf95b`；插件三个全 READY；
+  `frontend/dist` → `releases/dist-df0d2aacf95b-20261111-165356`。
+- **那个 403 的请求，现在是 200**：nginx `GET /api/plugins/com.cwq.sharedcard/catalog`
+  → **200 / 50,970 字节**（16:55:24）。
+- **插件真的读到了归档的那本**（服务器上用真实鉴权路径直接打，只读 GET）：
+  `/api/plugins/com.cwq.sharedcard/catalog` → 200，**15 本账套，含 31「租金」（1,280 个科目）**。
+- **界面上那道闸门原样保留**（同一枚令牌、同一次检查）：
+  `/api/books/31` → **403 `ARCHIVE_SESSION_EXPIRED`**；`/api/books` → **14 本公开账套，不含 31**。
+- **浏览器实测**：生产页面点开「共享卡对账」→ **页面正常渲染**（共享卡列表、本期收支、
+  期末余额、待复核都在），**URL 停在 `#/plugin/com.cwq.sharedcard`，没有被踢回 `#/books`**。
+- **数据基线前后一致**（发布前 / 发布后逐项相同）：18 个账套、凭证 20,457 张、
+  分录 110,080 条、借贷各 911,976,328.08、**不平衡凭证 0**、发票记录 679 张、
+  导入批次 66 个、对账单 39 张；插件版本 periodic 1.6.0 / reimburse 1.4.0 /
+  sharedcard 2.7.0 均未变。
+
+### 已知问题 / 限制
+
+- **插件在归档账套上的写入也放行了**（角色权限不变）。这是「归档不是数据边界」
+  的直接后果 —— 读得到却写不进是半截状态。若将来要收紧，改 `archive.gate()`
+  放行那一处即可（读、写分开）。
+- **插件的 `book_list` 不告诉插件哪本账是收着的**：插件对归档账套与普通账套
+  一视同仁（符合「归档只是视觉隐藏」的意思）。页面上因此看不出哪本被收着。
+- 账套 31 仍然收着（`archived=t`）。用户若要把它放回列表，走界面上那个动作即可 ——
+  插件读它不再需要先做那个手势。
+- GitHub 推送本次**已完成**（`93ce655..df0d2aa master -> master`）—— 前几次发布
+  因代理不可达只停在本地，这次通了。推送是纯存档，不影响生产。
+
+---
+
 ## 2026-11-11 · 周期记账插件 1.6.0 → 生产机 43.138.178.174（跨期摊销计划）
 
 **版本**：插件 `com.cwq.periodic` **1.6.0**（源码提交 `9dc74c3`）。**宿主应用代码一个字没动** —— 线上仍是 `bb89777bc0ed`，这一版只换插件包，没有跑 `deploy/deploy.sh`。
