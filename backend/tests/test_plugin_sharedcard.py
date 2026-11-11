@@ -3260,3 +3260,56 @@ def test_已连接组在流水上标明分账归属():
     source = _template_source()
     assert "本组归属" in source, "流水详情里没有「本组归属」"
     assert "groupOwnership(tx)" in source, "「本组归属」没有用组分账口径"
+
+
+# ---------------------------------------------------------------------------
+# 收起来的账套（归档），插件照样读得到
+# ---------------------------------------------------------------------------
+#
+# 归档是**界面上的隐藏**：收起来的账套不出现在默认账套列表里，要看它得先
+# 做那个手势、开会话。它**不是数据边界** —— 插件照常读写用户自己的账套。
+#
+# 而且收起来是**自动**发生的：账套排序来回拖够次数就收（用户未必察觉）。
+# 插件因此被挡在门外的话，用户没做错任何事，共享卡对账却整个打不开 ——
+# 生产上就是这么进的：``/catalog`` 拿到 403，前端把用户踢回账套列表。
+
+
+def _archive_book(client, auth, db, user_id, book_id):
+    """把一本账拖到收起来：排序来回拖够次数就会自动收。"""
+    listed = client.get("/api/books", headers=auth)
+    assert listed.status_code == 200, listed.text
+    order = [b["id"] for b in listed.json()]
+    assert book_id in order, "这本账不在用户自己的列表里"
+    for _ in range(5):
+        rest = [i for i in order if i != book_id]
+        # 来回拖到最前/最后 —— 每次都是一次真正的位移（归属判定只认最大的那个）。
+        order = rest + [book_id] if order.index(book_id) == 0 else [book_id] + rest
+        moved = client.put("/api/books/order",
+                           json={"book_ids": order, "moved_book_id": book_id},
+                           headers=auth)
+        assert moved.status_code == 200, moved.text
+    db.expire_all()
+    link = db.scalar(select(UserBook).where(UserBook.user_id == user_id,
+                                            UserBook.book_id == book_id))
+    assert link.archived, "这本账没有被收起来"
+    return link
+
+
+def test_收起来的账套插件照样读得到(shared, client, auth, db, admin_user, books3):
+    """插件读归档账套：放行。界面上那一道闸门：原样保留。"""
+    target = books3[0].id
+    _archive_book(client, auth, db, admin_user.id, target)
+
+    # 界面上它已经不见了 —— 归档是**视觉上的隐藏**。
+    visible = client.get("/api/books", headers=auth)
+    assert visible.status_code == 200, visible.text
+    assert target not in [b["id"] for b in visible.json()]
+
+    # 界面上直接去翻它：还是挡着（要先做那个手势、那个会话）。
+    denied = client.get(f"/api/books/{target}", headers=auth)
+    assert denied.status_code == 403, denied.text
+    assert denied.json()["detail"]["code"] == "ARCHIVE_SESSION_EXPIRED"
+
+    # 插件读它：放行。归档不是数据边界。
+    catalog = _json(client.get(shared + "/catalog", headers=auth))
+    assert target in [b["id"] for b in catalog["books"]]

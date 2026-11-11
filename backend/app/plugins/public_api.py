@@ -10,6 +10,7 @@ from fastapi import HTTPException
 from pydantic import ValidationError
 from sqlalchemy import MetaData, Table, func, or_, select
 from sqlalchemy.exc import SQLAlchemyError
+from app.accounting import archive
 from app.core.db import SessionLocal
 from app.core.deps import WRITE_ROLES, get_my_book, require_book_write
 from app.models.book import Book
@@ -51,10 +52,16 @@ def principal_scope():
 
     **区间必须与「一个用户的一次操作」一一对应**：
     区间里缓存的调用者，只在这一个操作内有效。
+
+    **顺带开一段「插件作用域」**（``archive.plugin_scope``）：归档只是
+    **界面上的隐藏**，不是数据边界 —— 插件照常读写用户自己的账套，包括
+    收起来的那几本。收起来是排序攒够次数就自动发生的，用户未必察觉；
+    插件被挡在门外的话，用户没做错任何事，插件却整个打不开了。
     """
     token = _principal_cache.set({})
     try:
-        yield
+        with archive.plugin_scope():
+            yield
     finally:
         _principal_cache.reset(token)
 
