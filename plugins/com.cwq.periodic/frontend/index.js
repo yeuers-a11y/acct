@@ -2,7 +2,26 @@ const TABS = [
   { key: 'rules', label: '周期规则' },
   { key: 'execute', label: '试算与记账' },
   { key: 'runs', label: '执行记录' },
+  { key: 'amort', label: '摊销计划' },
+  { key: 'amort-execute', label: '摊销记账' },
+  { key: 'amort-runs', label: '摊销记录' },
 ]
+
+const blankPlan = () => ({
+  id: null,
+  name: '',
+  total_amount: '',
+  period_count: 12,
+  start_label: '',
+  day_of_month: 1,
+  debit_code: '',
+  credit_code: '',
+  summary: '',
+  remark: '',
+  attachments: 1,
+  enabled: true,
+  note: '',
+})
 
 const blankRule = () => ({
   id: null,
@@ -94,6 +113,87 @@ export function variableInsertPlan(entries, targetIndex, name, carets = {}) {
   return { index, key: 'entry:' + index, text: inserted.text, caret: inserted.caret }
 }
 
+/**
+ * 摊销计划的表单初值。
+ *
+ * 服务端没给的字段补齐：输入框里渲染出 undefined，用户看不出是漏了还是坏了。
+ */
+export function planDraftFrom(plan) {
+  const row = plan || {}
+  const periods = Number(row.period_count)
+  const day = Number(row.day_of_month)
+  return {
+    id: row.id ?? null,
+    name: row.name ?? '',
+    total_amount: row.total_amount ?? '',
+    period_count: Number.isInteger(periods) && periods > 0 ? periods : 12,
+    start_label: row.start_label ?? '',
+    day_of_month: Number.isInteger(day) && day >= 1 ? day : 1,
+    debit_code: row.debit_code ?? '',
+    credit_code: row.credit_code ?? '',
+    summary: row.summary ?? '',
+    remark: row.remark ?? '',
+    attachments: Number.isInteger(row.attachments) ? row.attachments : 1,
+    enabled: row.enabled !== false,
+    note: row.note ?? '',
+  }
+}
+
+/** 月份的文字写法，与后端的「2026年11月」一致 —— 两边对不上就串不到一起。 */
+export function amortPeriodLabel(year, month) {
+  return Number(year) + '年' + Number(month) + '月'
+}
+
+/**
+ * 某条计划在目标月份摊多少。
+ *
+ * **金额由后端算**：摊销每期的金额是（总额、期数、期号）的函数，尾差还落在
+ * 最后一期。页面再算一遍必然算不一致 —— 不一致的时候，用户看到的是哪个？
+ */
+export function amortPeriodAmount(plan, year, month) {
+  const missing = Array.isArray(plan?.missing) ? plan.missing : []
+  const hit = missing.find(item =>
+    Number(item.year) === Number(year) && Number(item.month) === Number(month))
+  return hit || null
+}
+
+/**
+ * 一条计划在目标月份是什么状态。
+ *
+ * 「已摊」看台账（摊销记录），「不在本期」看待摊清单 —— 两个都是后端算出来
+ * 的，页面只做对照。
+ */
+export function amortMonthState(plan, runs, year, month) {
+  const row = plan || {}
+  if (row.enabled === false) return '停用'
+  const label = amortPeriodLabel(year, month)
+  const done = (Array.isArray(runs) ? runs : []).some(item =>
+    Number(item.plan_id) === Number(row.id) && item.period_label === label)
+  if (done) return '本期已摊'
+  const hit = amortPeriodAmount(row, year, month)
+  if (!hit) return '不在本期'
+  return hit.locked ? '该月已结账' : '待摊销'
+}
+
+/** 一条计划的待摊情况，一句话说完：下一期是哪期、还差几期。 */
+export function amortPendingText(plan) {
+  const row = plan || {}
+  const missing = Array.isArray(row.missing) ? row.missing : []
+  const next = row.next || missing[0] || null
+  if (!next) return '没有待摊的期数'
+  const left = Number(row.missing_count) || missing.length
+  const tail = left > 1 ? '，还差 ' + left + ' 期' : ''
+  const locked = next.locked ? '，该月已结账' : ''
+  return '下一期 ' + next.label + '（' + next.amount + ' 元）' + tail + locked
+}
+
+/** 摊销状态 → 徽标。状态是后端算好的，页面只挑颜色。 */
+export function amortStatusTag(status) {
+  if (status === '已摊完') return 'pd-tag pd-tag-success'
+  if (status === '进行中') return 'pd-tag pd-tag-warning'
+  return 'pd-tag pd-tag-info'
+}
+
 export default function createPeriodic(host) {
   const h = host.h
   const text = value => (value === null || value === undefined ? '' : String(value))
@@ -116,6 +216,14 @@ export default function createPeriodic(host) {
       const preview = host.ref(null)
       const result = host.ref(null)
       const picked = host.ref({})
+      // 摊销：计划、台账、试算结果各一份，与周期规则那边平行。
+      const plans = host.ref([])
+      const amortRuns = host.ref([])
+      const planDraft = host.ref(blankPlan())
+      const editingPlanId = host.ref(null)
+      const amortPreview = host.ref(null)
+      const amortResult = host.ref(null)
+      const amortPicked = host.ref({})
       // 删除和撤销都用页面内二次确认，不用全局 confirm：插件运行在宿主页面里，
       // 全局 confirm 不保证存在，且会被宿主的安全策略拦下。宁可让用户多点一次。
       const confirmText = host.ref('')
@@ -126,6 +234,7 @@ export default function createPeriodic(host) {
       const current = () => books.value.find(book => book.id === bookId.value) || null
       const writable = () => Boolean(current()?.can_write)
       const ruleName = id => rules.value.find(rule => rule.id === id)?.name || ('规则 ' + id)
+      const planName = id => plans.value.find(plan => plan.id === id)?.name || ('计划 ' + id)
 
       const errorText = error => {
         const detail = error?.response?.data?.detail
@@ -162,6 +271,13 @@ export default function createPeriodic(host) {
         preview.value = null
         result.value = null
         await loadSubjects()
+        await loadPlans()
+      }
+      async function loadPlans() {
+        if (!bookId.value) return
+        const data = await host.api.get('/plans', { book_id: bookId.value })
+        plans.value = data.plans || []
+        amortRuns.value = data.runs || []
       }
       async function loadBooks() {
         books.value = await host.services.books()
@@ -179,6 +295,8 @@ export default function createPeriodic(host) {
         subjects.value = []
         draft.value = blankRule()
         editingId.value = null
+        planDraft.value = blankPlan()
+        editingPlanId.value = null
         await loadBook()
       }
 
@@ -232,6 +350,66 @@ export default function createPeriodic(host) {
         message.value = '规则「' + rule.name + '」已删除'
         if (editingId.value === rule.id) resetDraft()
         await loadBook()
+      }
+
+      // ------------------------------------------------------------- 摊销
+      function patchPlan(patch) {
+        planDraft.value = { ...planDraft.value, ...patch }
+      }
+      function editPlan(plan) {
+        editingPlanId.value = plan.id
+        planDraft.value = planDraftFrom(plan)
+        tab.value = 'amort'
+      }
+      function resetPlan() {
+        editingPlanId.value = null
+        planDraft.value = blankPlan()
+      }
+      async function savePlan() {
+        const saved = await host.api.post('/plans', { ...planDraft.value, book_id: bookId.value })
+        message.value = saved.id ? '摊销计划「' + saved.name + '」已保存' : '摊销计划已保存'
+        resetPlan()
+        await loadPlans()
+      }
+      async function removePlan(plan) {
+        await host.api.post('/plans/' + plan.id + '/delete', { book_id: bookId.value })
+        message.value = '摊销计划「' + plan.name + '」已删除'
+        if (editingPlanId.value === plan.id) resetPlan()
+        await loadPlans()
+      }
+      async function doAmortPreview() {
+        const result0 = await host.api.post('/amort/preview', {
+          book_id: bookId.value,
+          year: Number(year.value) || undefined,
+          month: Number(month.value) || undefined,
+          plan_ids: Object.keys(amortPicked.value).filter(key => amortPicked.value[key]).map(Number),
+        })
+        amortPreview.value = result0
+        amortResult.value = null
+      }
+      async function doAmortRun() {
+        const ids = Object.keys(amortPicked.value).filter(key => amortPicked.value[key]).map(Number)
+        const done = await host.api.post('/amort/run', {
+          book_id: bookId.value,
+          year: Number(year.value) || undefined,
+          month: Number(month.value) || undefined,
+          plan_ids: ids.length ? ids : undefined,
+        })
+        amortResult.value = done
+        message.value = done.created.length
+          ? '已生成 ' + done.created.length + ' 张摊销凭证：' + done.created.map(item => item.name).join('、')
+          : '没有生成新凭证'
+        if (done.failed?.length) {
+          message.value += '；' + done.failed.length + ' 条失败，请看下面的原因'
+        }
+        await loadPlans()
+      }
+      async function undoAmortRun(row) {
+        await host.api.post('/amort/runs/' + row.id + '/undo', { book_id: bookId.value })
+        message.value = row.voucher_no
+          ? '已撤销「' + row.period_label + ' ' + planName(row.plan_id) + '」的摊销记录（凭证 ' + row.voucher_no + ' 仍在，请到凭证页自行处理）'
+          : '已撤销摊销记录'
+        await loadPlans()
       }
 
       async function doPreview() {
@@ -303,6 +481,10 @@ export default function createPeriodic(host) {
       // 科目选择器。原生 <select> 到了几十个科目就只能拖着滚动条找，改为可输入
       // 的组合框：打字按编码或名称过滤，点选项选上；直接敲完整编码或
       // 「编码 名称」失焦也能认。同一时刻只展开一个，避免多行分录的下拉互相盖住。
+      //
+      // **一份实现，多处用**：分录科目与摊销计划的借贷科目共用它（用 key 区分
+      // 是谁展开的）。两份实现必然走偏 —— 而摊销那边要的正是分录那边那套
+      // 「敲编码回车就选中」的手感。
       const openSubject = host.ref(null)
       const subjectKeyword = host.ref('')
       // 高亮项：回车选的是它，不是列表第一行。上下键移动它，鼠标移上去也跟着。
@@ -314,31 +496,8 @@ export default function createPeriodic(host) {
         return found ? found.code + ' ' + found.name : (code || '')
       }
       const matchSubjects = () => matchSubjectList(subjects.value, subjectKeyword.value)
-      const pickSubject = (index, code) => patchEntry(index, { code })
       // 敲完整编码、完整「编码 名称」，或「编码 + 空格 + 别的字」都算认下了这个科目。
       const findExact = typed => exactSubjectCode(subjects.value, typed)
-      // 选定并收起。回车和点选项走同一条路，不各写一套，免得两边行为不一样。
-      const commitSubject = (index, code) => {
-        pickSubject(index, code)
-        openSubject.value = null
-        subjectKeyword.value = ''
-        subjectHighlight.value = 0
-      }
-      const closeSubject = index => {
-        // 延迟一拍再收：选项的 click 是在 mousedown 之后触发的，立刻关会把那一下
-        // 点击连同它要选的科目一起丢掉。
-        setTimeout(() => {
-          if (openSubject.value !== index) return
-          const typed = subjectKeyword.value.trim()
-          openSubject.value = null
-          subjectKeyword.value = ''
-          subjectHighlight.value = 0
-          if (!typed) return
-          // 直接敲完整编码或「编码 名称」也算选上了，不必回列表里点。
-          const exact = findExact(typed)
-          if (exact) pickSubject(index, exact.code)
-        }, 120)
-      }
       // 高亮项滚进可视区：科目多的时候列表要滚，不滚就看不见选中的那一条。
       const scrollHighlight = () => {
         const root = pickerBox.value
@@ -347,68 +506,98 @@ export default function createPeriodic(host) {
         if (node && typeof node.scrollIntoView === 'function') node.scrollIntoView({ block: 'nearest' })
       }
 
-      const subjectPicker = (index, entry) => h('div', {
-        class: 'pd-picker',
-        // 引用只挂在展开的那一个上：同时展开多个时，引用指向最后渲染的那个。
-        ref: openSubject.value === index ? pickerBox : undefined,
-      }, [
-        h('input', {
-          type: 'text',
-          class: 'pd-subject',
-          value: openSubject.value === index ? subjectKeyword.value : subjectLabel(entry.code),
-          placeholder: '搜科目编码或名称',
-          'aria-label': '分录 ' + (index + 1) + ' 科目',
-          disabled: busy.value,
-          onFocus: () => { openSubject.value = index; subjectKeyword.value = ''; subjectHighlight.value = 0 },
-          onInput: event => {
-            openSubject.value = index
-            subjectKeyword.value = event.target.value
-            subjectHighlight.value = 0
-          },
-          onBlur: () => closeSubject(index),
-          onKeydown: event => {
-            const list = matchSubjects()
-            const last = Math.max(list.length - 1, 0)
-            if (event.key === 'ArrowDown') {
-              event.preventDefault()
-              subjectHighlight.value = Math.min(subjectHighlight.value + 1, last)
-              setTimeout(scrollHighlight, 0)
-              return
-            }
-            if (event.key === 'ArrowUp') {
-              event.preventDefault()
-              subjectHighlight.value = Math.max(subjectHighlight.value - 1, 0)
-              setTimeout(scrollHighlight, 0)
-              return
-            }
-            if (event.key === 'Escape') {
-              // Esc 是「不选」：关掉下拉，但已经敲进去的字留在框里由用户改。
-              event.preventDefault()
-              openSubject.value = null
-              subjectKeyword.value = ''
+      /**
+       * 一个科目选择器。
+       *
+       * key 区分是哪个字段展开的，value 是当前选中的编码，commit 负责把选中的
+       * 编码写回去 —— 选择器本身不关心写到哪儿去。
+       */
+      const subjectPicker = (key, value, commit, ariaLabel) => {
+        const opened = () => openSubject.value === key
+        const reset = () => {
+          openSubject.value = null
+          subjectKeyword.value = ''
+          subjectHighlight.value = 0
+        }
+        // 选定并收起。回车和点选项走同一条路，不各写一套，免得两边行为不一样。
+        const choose = code => {
+          commit(code)
+          reset()
+        }
+        const close = () => {
+          // 延迟一拍再收：选项的 click 是在 mousedown 之后触发的，立刻关会把那一下
+          // 点击连同它要选的科目一起丢掉。
+          setTimeout(() => {
+            if (!opened()) return
+            const typed = subjectKeyword.value.trim()
+            reset()
+            if (!typed) return
+            // 直接敲完整编码或「编码 名称」也算选上了，不必回列表里点。
+            const exact = findExact(typed)
+            if (exact) commit(exact.code)
+          }, 120)
+        }
+        return h('div', {
+          class: 'pd-picker',
+          // 引用只挂在展开的那一个上：同时展开多个时，引用指向最后渲染的那个。
+          ref: opened() ? pickerBox : undefined,
+        }, [
+          h('input', {
+            type: 'text',
+            class: 'pd-subject',
+            value: opened() ? subjectKeyword.value : subjectLabel(value),
+            placeholder: '搜科目编码或名称',
+            'aria-label': ariaLabel,
+            disabled: busy.value,
+            onFocus: () => { openSubject.value = key; subjectKeyword.value = ''; subjectHighlight.value = 0 },
+            onInput: event => {
+              openSubject.value = key
+              subjectKeyword.value = event.target.value
               subjectHighlight.value = 0
-              return
-            }
-            if (event.key !== 'Enter') return
-            // 回车选中。敲了完整编码就选它，否则选高亮的那一条 ——
-            // 「敲 1001 然后回车」不必再伸手去点下拉。
-            event.preventDefault()
-            const code = chooseSubjectCode(subjects.value, subjectKeyword.value, subjectHighlight.value)
-            if (code) commitSubject(index, code)
-          },
-        }),
-        openSubject.value === index ? h('div', {
-          class: 'pd-subject-menu',
-          // 阻止默认行为才点得到选项：不然指针按下的一瞬间输入框先失焦，
-          // 下拉会被关掉，第一下点击永远选不中。
-          onMousedown: event => event.preventDefault(),
-        }, [matchSubjects().map((subject, i) => h('button', {
-          key: subject.code, type: 'button',
-          class: 'pd-subject-opt' + (i === subjectHighlight.value ? ' on' : ''),
-          onMouseEnter: () => { subjectHighlight.value = i },
-          onClick: () => commitSubject(index, subject.code),
-        }, subject.code + ' ' + subject.name))]) : null,
-      ])
+            },
+            onBlur: () => close(),
+            onKeydown: event => {
+              const list = matchSubjects()
+              const last = Math.max(list.length - 1, 0)
+              if (event.key === 'ArrowDown') {
+                event.preventDefault()
+                subjectHighlight.value = Math.min(subjectHighlight.value + 1, last)
+                setTimeout(scrollHighlight, 0)
+                return
+              }
+              if (event.key === 'ArrowUp') {
+                event.preventDefault()
+                subjectHighlight.value = Math.max(subjectHighlight.value - 1, 0)
+                setTimeout(scrollHighlight, 0)
+                return
+              }
+              if (event.key === 'Escape') {
+                // Esc 是「不选」：关掉下拉，但已经敲进去的字留在框里由用户改。
+                event.preventDefault()
+                reset()
+                return
+              }
+              if (event.key !== 'Enter') return
+              // 回车选中。敲了完整编码就选它，否则选高亮的那一条 ——
+              // 「敲 1001 然后回车」不必再伸手去点下拉。
+              event.preventDefault()
+              const code = chooseSubjectCode(subjects.value, subjectKeyword.value, subjectHighlight.value)
+              if (code) choose(code)
+            },
+          }),
+          opened() ? h('div', {
+            class: 'pd-subject-menu',
+            // 阻止默认行为才点得到选项：不然指针按下的一瞬间输入框先失焦，
+            // 下拉会被关掉，第一下点击永远选不中。
+            onMousedown: event => event.preventDefault(),
+          }, [matchSubjects().map((subject, i) => h('button', {
+            key: subject.code, type: 'button',
+            class: 'pd-subject-opt' + (i === subjectHighlight.value ? ' on' : ''),
+            onMouseEnter: () => { subjectHighlight.value = i },
+            onClick: () => choose(subject.code),
+          }, subject.code + ' ' + subject.name))]) : null,
+        ])
+      }
 
       // ------------------------------------------------------------- 摘要变量
       // 变量表由后端算：清单、实时预览、最后写进凭证的摘要是**同一处**算出来的，
@@ -498,6 +687,12 @@ export default function createPeriodic(host) {
           if (key.startsWith('rule:')) {
             const rule = rules.value.find(item => item.id === Number(key.slice(5)))
             if (rule) act(() => removeRule(rule))
+          } else if (key.startsWith('plan:')) {
+            const plan = plans.value.find(item => item.id === Number(key.slice(5)))
+            if (plan) act(() => removePlan(plan))
+          } else if (key.startsWith('amortrun:')) {
+            const row = amortRuns.value.find(item => item.id === Number(key.slice(9)))
+            if (row) act(() => undoAmortRun(row))
           } else {
             const row = runs.value.find(item => item.id === Number(key.slice(4)))
             if (row) act(() => undoRun(row))
@@ -695,7 +890,8 @@ export default function createPeriodic(host) {
           value => patchEntry(index, { direction: value }), {
             options: [h('option', { value: 'DEBIT' }, '借方'), h('option', { value: 'CREDIT' }, '贷方')],
           })),
-        h('div', { class: 'pd-cell pd-cell-subject' }, subjectPicker(index, entry)),
+        h('div', { class: 'pd-cell pd-cell-subject' }, subjectPicker('entry:' + index, entry.code,
+          code => patchEntry(index, { code }), '分录 ' + (index + 1) + ' 科目')),
         h('div', { class: 'pd-cell pd-cell-summary' }, h('div', { class: 'pd-summary' }, [
           h('div', { class: 'pd-summary-row' }, [
             input('分录 ' + (index + 1) + ' 摘要', entry.summary,
@@ -965,6 +1161,254 @@ export default function createPeriodic(host) {
         ]),
       ])
 
+      // ------------------------------------------------------------- 摊销页
+      const amortPlanTable = () => {
+        if (!plans.value.length) {
+          return h('div', { class: 'pd-empty' }, [
+            h('p', { class: 'pd-empty-title' }, '这个账套还没有摊销计划'),
+            h('p', { class: 'pd-hint' }, '用下面的表单加一条，比如「软件使用费 3600 元分 12 期」：'
+              + '借 管理费用，贷 长期待摊费用，每期一张凭证。'),
+          ])
+        }
+        return h('div', { class: 'pd-table-wrap' }, h('table', { class: 'pd-table' }, [
+          h('thead', {}, h('tr', {}, ['计划', '总额', '期数', '已摊', '剩余', '状态', '操作']
+            .map(title => h('th', { scope: 'col' }, title)))),
+          h('tbody', {}, plans.value.map(plan => h('tr', { key: plan.id, class: plan.enabled ? '' : 'pd-off' }, [
+            h('td', {}, [
+              h('span', { class: 'pd-strong' }, plan.name),
+              h('div', { class: 'pd-sub' }, amortPendingText(plan)),
+            ]),
+            h('td', { class: 'pd-num' }, Number(plan.total_amount || 0).toFixed(2)),
+            h('td', { class: 'pd-num' }, plan.period_count),
+            h('td', { class: 'pd-num' }, Number(plan.amortized || 0).toFixed(2)),
+            h('td', { class: 'pd-num' }, Number(plan.remaining || 0).toFixed(2)),
+            h('td', {}, h('span', { class: amortStatusTag(plan.status) }, plan.status)),
+            h('td', {}, [
+              h('button', {
+                type: 'button', class: 'pd-btn pd-mini', disabled: busy.value,
+                onClick: () => editPlan(plan),
+              }, '编辑'),
+              ' ',
+              h('button', {
+                type: 'button', class: 'pd-btn pd-mini pd-danger', disabled: busy.value || !writable(),
+                onClick: () => askConfirm('plan:' + plan.id, '删除摊销计划「' + plan.name + '」？已摊过的计划要先撤销摊销记录。'),
+              }, '删除'),
+            ]),
+          ]))),
+        ]))
+      }
+
+      const planForm = () => h('section', { class: 'pd-card' }, [
+        h('header', { class: 'pd-card-head' }, [
+          h('h2', {}, editingPlanId.value ? '编辑摊销计划' : '新增摊销计划'),
+          editingPlanId.value ? h('span', { class: 'pd-tag pd-tag-info' }, '编辑中') : null,
+        ]),
+        h('div', { class: 'pd-section' }, [
+          h('h3', { class: 'pd-section-title' }, '基本信息'),
+          h('div', { class: 'pd-form-grid' }, [
+            formItem('计划名称', input('摊销计划名称', planDraft.value.name,
+              value => patchPlan({ name: value }), { attrs: { placeholder: '如 软件使用费' } })),
+            formItem('摊销总额', input('摊销总额', planDraft.value.total_amount,
+              value => patchPlan({ total_amount: value }),
+              { attrs: { placeholder: '如 3600', inputmode: 'decimal' } }),
+            '这一笔要摊掉的总金额。'),
+            formItem('摊销期数', input('摊销期数', planDraft.value.period_count,
+              // 存原文不转数字：转成 Number 之后清空输入框会弹回 1，
+              // 想改期数就得先删再打，反而别扭。校验在后端做。
+              value => patchPlan({ period_count: value }),
+              { attrs: { type: 'number', min: 1, max: 120, inputmode: 'numeric' } }),
+            '分几期摊完。尾差自动补到最后一期，所以各期加起来正好等于总额。'),
+            formItem('起始年月', h('input', {
+              type: 'month', value: planDraft.value.start_label,
+              'aria-label': '摊销起始年月', disabled: busy.value,
+              onInput: event => patchPlan({ start_label: event.target.value }),
+            }), '第一期摊在哪个月；第 k 期就是它往后 k-1 个月。'),
+            formItem('凭证日期', h('input', {
+              type: 'number', min: 1, max: 31, value: planDraft.value.day_of_month,
+              'aria-label': '摊销凭证日期', disabled: busy.value,
+              onInput: event => patchPlan({ day_of_month: Number(event.target.value) || 1 }),
+            }), '每期凭证写在每月第几天；当月没有这一天就落在当月最后一天。'),
+          ]),
+        ]),
+        h('div', { class: 'pd-section' }, [
+          h('h3', { class: 'pd-section-title' }, '分录'),
+          h('div', { class: 'pd-form-grid' }, [
+            formItem('借方科目', subjectPicker('amort:debit', planDraft.value.debit_code,
+              code => patchPlan({ debit_code: code }), '摊销借方科目'),
+            '当期摊销计入的费用科目，如 5602 管理费用。'),
+            formItem('贷方科目', subjectPicker('amort:credit', planDraft.value.credit_code,
+              code => patchPlan({ credit_code: code }), '摊销贷方科目'),
+            '被摊销掉的资产科目，如 1801 长期待摊费用。'),
+            formItem('摘要', input('摊销摘要', planDraft.value.summary,
+              value => patchPlan({ summary: value }),
+              { attrs: { placeholder: '留空自动写「月份 + 计划名」' } }),
+            '可以用 {本月区间}、{上月区间} 这样的变量，按摊销月份算。'),
+            formItem('附言', input('摊销附言', planDraft.value.remark,
+              value => patchPlan({ remark: value }))),
+          ]),
+          h('p', { class: 'pd-hint' },
+            '每期生成一张凭证：借方记当期摊销额，贷方把待摊的资产转销掉。'
+            + '两条金额相同，所以借贷必然平。'),
+        ]),
+        h('footer', { class: 'pd-card-foot' }, [
+          h('label', { class: 'pd-check' }, [
+            h('input', {
+              type: 'checkbox', checked: planDraft.value.enabled,
+              'aria-label': '启用这条摊销计划', disabled: busy.value,
+              onChange: event => patchPlan({ enabled: event.target.checked }),
+            }),
+            ' 启用这条摊销计划',
+          ]),
+          h('div', { class: 'pd-card-actions' }, [
+            editingPlanId.value ? button('取消编辑', resetPlan) : null,
+            button(editingPlanId.value ? '保存修改' : '添加计划', savePlan, !writable()),
+          ]),
+        ]),
+      ])
+
+      const amortPickPane = () => h('fieldset', { class: 'pd-box' }, [
+        h('legend', {}, '选择要摊销的月份和计划'),
+        monthPicker(),
+        h('div', { class: 'pd-table-wrap' }, h('table', { class: 'pd-table' }, [
+          h('thead', {}, h('tr', {}, ['选', '计划', '期数', '本期金额', '凭证日期', '状态']
+            .map(title => h('th', { scope: 'col' }, title)))),
+          h('tbody', {}, plans.value.length ? plans.value.map(plan => {
+            const hit = amortPeriodAmount(plan, year.value, month.value)
+            const state = amortMonthState(plan, amortRuns.value, year.value, month.value)
+            return h('tr', { key: plan.id, class: state === '待摊销' ? '' : 'pd-off' }, [
+              h('td', {}, h('input', {
+                type: 'checkbox', checked: Boolean(amortPicked.value[plan.id]),
+                // 只有「这个月该摊这一期」才能勾：已摊过的重复勾了也摊不动，
+                // 结账封住的月份写不进凭证。
+                disabled: busy.value || state !== '待摊销',
+                'aria-label': '选择 ' + plan.name,
+                onChange: event => { amortPicked.value = { ...amortPicked.value, [plan.id]: event.target.checked } },
+              })),
+              h('td', {}, h('span', { class: 'pd-strong' }, plan.name)),
+              h('td', {}, plan.period_count + ' 期'),
+              h('td', { class: 'pd-num' }, hit ? Number(hit.amount || 0).toFixed(2) : '—'),
+              h('td', {}, plan.day_of_month + ' 号'),
+              h('td', {}, h('span', {
+                class: state === '待摊销' ? 'pd-tag pd-tag-success' : 'pd-tag pd-tag-info',
+              }, state)),
+            ])
+          }) : [h('tr', { key: 'empty' }, h('td', { colspan: 6 }, '这个账套还没有摊销计划，先到「摊销计划」添加。'))]),
+        ])),
+        h('p', { class: 'pd-row' }, [
+          button('试算', doAmortPreview, !bookId.value),
+          button('按选中计划摊销', doAmortRun, !writable() || !bookId.value),
+        ]),
+        h('p', { class: 'pd-hint' },
+          '不勾选任何计划时，点「摊销」会把这个月到期的计划都摊一遍。同一条计划同一期只会摊一次：'
+          + '重复点不会多摊，手动执行与结账补记撞在一起也只会摊一次。'),
+      ])
+
+      const amortPreviewPane = () => {
+        const data = amortPreview.value
+        if (!data) return null
+        const rows = data.plans || []
+        const warnings = rows.flatMap(row => (row.warnings || []).map(item => row.name + '：' + item))
+        return h('div', { class: 'pd-result', 'data-testid': 'pd-amort-preview' }, [
+          h('h3', {}, '试算结果（' + data.year + '年' + data.month + '月）'),
+          data.problems?.length ? h('ul', { class: 'pd-err' }, data.problems.map((item, i) => h('li', { key: i }, item))) : null,
+          warnings.length ? h('ul', { class: 'pd-var-warn pd-warn-list' },
+            warnings.map((item, i) => h('li', { key: i }, item))) : null,
+          rows.length ? h('div', { class: 'pd-table-wrap' }, h('table', { class: 'pd-table' }, [
+            h('thead', {}, h('tr', {}, ['计划', '期次', '凭证日期', '摊销金额', '分录']
+              .map(title => h('th', { scope: 'col' }, title)))),
+            h('tbody', {}, rows.map(row => h('tr', { key: row.plan_id }, [
+              h('td', {}, h('span', { class: 'pd-strong' }, row.name)),
+              h('td', {}, '第 ' + row.index + ' 期'),
+              h('td', {}, row.voucher_date),
+              h('td', { class: 'pd-num' }, Number(row.amount || 0).toFixed(2)),
+              h('td', {}, h('div', {}, (row.entries || []).map(entry => h('div', {
+                key: entry.direction + '|' + (entry.code || ''),
+                class: 'pd-entry-line',
+              }, h('span', { class: 'pd-dir' }, entry.direction === 'DEBIT' ? '借' : '贷'),
+                ' ', entry.code || '',
+                ' ', h('span', { class: 'pd-num' }, Number(entry.amount).toFixed(2)),
+                entry.summary
+                  ? h('span', { class: 'pd-summary-text', title: entry.summary }, '（' + entry.summary + '）')
+                  : null)))),
+            ]))),
+          ])) : h('div', { class: 'pd-empty' }, [
+            h('p', { class: 'pd-empty-title' }, '这个月没有要摊的期数'),
+            h('p', { class: 'pd-hint' }, '没有到期的摊销期数，或这一期已经摊过了。'),
+          ]),
+          data.skipped?.length ? h('details', { class: 'pd-skip' }, [
+            h('summary', {}, '跳过 ' + data.skipped.length + ' 条'),
+            h('ul', {}, data.skipped.map((item, i) => h('li', { key: i }, item.name + '：' + item.reason))),
+          ]) : null,
+        ])
+      }
+
+      const amortResultPane = () => {
+        const data = amortResult.value
+        if (!data) return null
+        return h('div', { class: 'pd-result', 'data-testid': 'pd-amort-result' }, [
+          h('h3', {}, '摊销结果'),
+          data.created?.length ? h('div', { class: 'pd-table-wrap' }, h('table', { class: 'pd-table' }, [
+            h('thead', {}, h('tr', {}, ['计划', '凭证号', '凭证日期', '金额']
+              .map(title => h('th', { scope: 'col' }, title)))),
+            h('tbody', {}, data.created.map(item => h('tr', { key: item.voucher_id || item.name }, [
+              h('td', {}, h('span', { class: 'pd-strong' }, item.name)),
+              h('td', {}, item.voucher_no || '—'),
+              h('td', {}, item.voucher_date),
+              h('td', { class: 'pd-num' }, Number(item.amount).toFixed(2)),
+            ]))),
+          ])) : h('div', { class: 'pd-empty' }, [
+            h('p', { class: 'pd-empty-title' }, '这次没有生成新凭证'),
+            h('p', { class: 'pd-hint' }, '这个月没有到期的摊销期数，或这些期数已经摊过了。'),
+          ]),
+          data.failed?.length ? h('div', { class: 'pd-err' }, [
+            h('p', {}, data.failed.length + ' 条没有摊上：'),
+            h('ul', {}, data.failed.map((item, i) => h('li', { key: i }, item.name + '：' + item.reason))),
+          ]) : null,
+          data.skipped?.length ? h('details', { class: 'pd-skip' }, [
+            h('summary', {}, '跳过 ' + data.skipped.length + ' 条'),
+            h('ul', {}, data.skipped.map((item, i) => h('li', { key: i }, item.name + '：' + item.reason))),
+          ]) : null,
+        ])
+      }
+
+      const amortRunsPane = () => h('section', { class: 'pd-pane', 'data-testid': 'pd-amort-runs' }, [
+        h('p', { class: 'pd-hint' },
+          '这里记录每条摊销计划每一期是否摊过。每条计划每个自然月最多生成一张凭证：'
+          + '手动执行、定时任务与结账补记撞在一起也只会摊一次。撤销只删除这条记录，'
+          + '凭证本身仍在，需要请到凭证页自行处理。'),
+        amortRuns.value.length ? h('div', { class: 'pd-table-wrap' }, h('table', { class: 'pd-table' }, [
+          h('thead', {}, h('tr', {}, ['月份', '计划', '凭证号', '凭证日期', '金额', '触发方式', '操作']
+            .map(title => h('th', { scope: 'col' }, title)))),
+          h('tbody', {}, amortRuns.value.map(row => h('tr', { key: row.id }, [
+            h('td', {}, row.period_label),
+            h('td', {}, h('span', { class: 'pd-strong' }, planName(row.plan_id))),
+            h('td', {}, row.voucher_no || '—'),
+            h('td', {}, row.voucher_date),
+            h('td', { class: 'pd-num' }, Number(row.amount || 0).toFixed(2)),
+            h('td', {}, ({ catchup: '结账补记', scheduled: '定时任务', manual: '手动执行' })[row.trigger] || row.trigger),
+            h('td', {}, h('button', {
+              type: 'button', class: 'pd-btn pd-mini', disabled: busy.value || !writable(),
+              onClick: () => askConfirm('amortrun:' + row.id,
+                '撤销「' + row.period_label + ' ' + planName(row.plan_id) + '」的摊销记录？凭证 ' + (row.voucher_no || '') + ' 不会被删除。'),
+            }, '撤销记录')),
+          ]))),
+        ])) : h('div', { class: 'pd-empty' }, [
+          h('p', { class: 'pd-empty-title' }, '还没有摊销记录'),
+          h('p', { class: 'pd-hint' }, '摊销之后，这里会列出每条计划每一期是否摊过。'),
+        ]),
+      ])
+
+      const amortPane = () => h('section', { class: 'pd-pane', 'data-testid': 'pd-amort' }, [
+        amortPlanTable(),
+        planForm(),
+      ])
+
+      const amortExecutePane = () => h('section', { class: 'pd-pane', 'data-testid': 'pd-amort-execute' }, [
+        amortPickPane(),
+        amortPreviewPane(),
+        amortResultPane(),
+      ])
+
       return () => h('section', { class: 'pd-root', 'data-testid': 'periodic' }, [
         h('h1', {}, '周期记账'),
         bookBar(),
@@ -972,7 +1416,11 @@ export default function createPeriodic(host) {
         message.value ? h('p', { role: 'alert', class: 'pd-msg' }, message.value) : null,
         confirmBar(),
         tab.value === 'rules' ? rulesPane()
-          : tab.value === 'execute' ? executePane() : runsPane(),
+          : tab.value === 'execute' ? executePane()
+          : tab.value === 'amort' ? amortPane()
+          : tab.value === 'amort-execute' ? amortExecutePane()
+          : tab.value === 'amort-runs' ? amortRunsPane()
+          : runsPane(),
       ])
     },
   }

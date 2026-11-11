@@ -5,13 +5,13 @@
 跳过会把「仓库坏了」说成「环境差异」，那就没人会来查。
 """
 import importlib.util
-import json
 import sys
 from pathlib import Path
 
 import pytest
 
 from tests.plugin_fixtures import plugin_env
+from tests.plugin_helpers import real_package
 
 # 加载插件源码时**不要写 .pyc**：插件目录是要原样打进 .cwp 安装包的，落一个
 # __pycache__ 进去会让打包被静态扫描以 RESOURCE_TYPE 拒掉（1.5.0 打包时真踩过）。
@@ -308,40 +308,9 @@ def test_variables_endpoint_rejects_bad_day():
 PLUGIN_ROOT = REPO_ROOT / "plugins/com.cwq.periodic"
 
 
-def _real_package(build):
-    """用真实的插件源码与 manifest 打一个测试签名包。"""
-    manifest = json.loads((PLUGIN_ROOT / "plugin.json").read_text(encoding="utf-8"))
-    files = {}
-    for path in sorted(PLUGIN_ROOT.rglob("*")):
-        if not path.is_file():
-            continue
-        if "__pycache__" in path.parts or path.suffix in (".pyc", ".pyo"):
-            continue
-        if path.name == ".DS_Store":
-            # Finder 元数据不是插件资源：真实打包器会排除它，测试打包器不会，
-            # 带进去会被静态扫描以 RESOURCE_TYPE 拒掉整个包。
-            continue
-        relative = path.relative_to(PLUGIN_ROOT).as_posix()
-        # plugin.json 是 manifest 本身，不进 files 清单（清单里再出现一次会被
-        # 判成「重复或包含 plugin.json」）。
-        if relative == "plugin.json":
-            continue
-        files[relative] = path.read_bytes()
-
-    def edit(target):
-        # 换成插件自己的 manifest（id、权限、表、钩子、定时任务），
-        # files 沿用夹具按同一份源码算出来的清单。
-        for key, value in manifest.items():
-            if key not in ("files", "signature"):
-                target[key] = value
-
-    raw, built, _keys, _private = build(files=files, edit=edit)
-    return raw, built
-
-
 def test_real_plugin_installs_and_serves_variables_over_http(plugin_env, client, auth, admin_user):
     build, restart = plugin_env
-    raw, manifest = _real_package(build)
+    raw, manifest = real_package(build, PLUGIN_ROOT)
     pid = manifest["id"]
 
     install = client.post("/api/system/plugins/install",
@@ -370,7 +339,7 @@ def test_real_plugin_installs_and_serves_variables_over_http(plugin_env, client,
 
 def test_real_plugin_reports_unknown_variable_over_http(plugin_env, client, auth, admin_user):
     build, restart = plugin_env
-    raw, manifest = _real_package(build)
+    raw, manifest = real_package(build, PLUGIN_ROOT)
     pid = manifest["id"]
     assert client.post("/api/system/plugins/install",
                        files={"file": ("periodic.cwp", raw)}, headers=auth).status_code == 200

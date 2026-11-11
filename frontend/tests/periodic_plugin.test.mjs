@@ -141,3 +141,94 @@ test('变量清单：插到选中的那条分录，按各条自己的光标位�
   // 没有分录就没什么可插。
   assert.equal(variableInsertPlan([], 0, '本月区间', {}), null)
 })
+
+// ---------------------------------------------------------------------------
+// 跨期摊销：页面上那些「算出来给人看」的小函数
+// ---------------------------------------------------------------------------
+
+const PLAN = {
+  id: 7,
+  name: '软件使用费',
+  total_amount: '3600.00',
+  period_count: 12,
+  start_label: '2026-01',
+  day_of_month: 1,
+  debit_code: '560211',
+  credit_code: '1801',
+  enabled: true,
+  amortized_periods: 1,
+  missing_count: 11,
+  missing: [
+    { index: 2, year: 2026, month: 2, label: '2026年2月', amount: '300.00', locked: false },
+    { index: 3, year: 2026, month: 3, label: '2026年3月', amount: '300.00', locked: true },
+  ],
+  next: { index: 2, year: 2026, month: 2, label: '2026年2月', amount: '300.00', locked: false },
+}
+
+test('摊销表单初值：服务端缺的字段补齐，不渲染出 undefined', t => {
+  requirePlugin()
+  const { planDraftFrom } = plugin
+  const draft = planDraftFrom(PLAN)
+  assert.equal(draft.id, 7)
+  assert.equal(draft.name, '软件使用费')
+  assert.equal(draft.total_amount, '3600.00')
+  assert.equal(draft.period_count, 12)
+  assert.equal(draft.debit_code, '560211')
+  assert.equal(draft.enabled, true)
+
+  // 全空的计划也不能给出 undefined：输入框里渲染出 undefined，用户看不出是漏了还是坏了。
+  const blank = planDraftFrom({})
+  assert.equal(blank.name, '')
+  assert.equal(blank.total_amount, '')
+  assert.equal(blank.period_count, 12)
+  assert.equal(blank.day_of_month, 1)
+  assert.equal(blank.enabled, true)
+})
+
+test('月份文字写法与后端一致', t => {
+  requirePlugin()
+  const { amortPeriodLabel } = plugin
+  assert.equal(amortPeriodLabel(2026, 11), '2026年11月')
+  assert.equal(amortPeriodLabel(2026, 3), '2026年3月')
+})
+
+test('本期金额从后端给的待摊清单里取，页面不自己算', t => {
+  requirePlugin()
+  const { amortPeriodAmount } = plugin
+  assert.equal(amortPeriodAmount(PLAN, 2026, 2).amount, '300.00')
+  assert.equal(amortPeriodAmount(PLAN, 2026, 3).locked, true)
+  // 不在这一期就没有金额 —— 不是 0 元，是「这一期不存在」。
+  assert.equal(amortPeriodAmount(PLAN, 2026, 5), null)
+  assert.equal(amortPeriodAmount({}, 2026, 2), null)
+})
+
+test('目标月份的状态：已摊、待摊、结账封住、不在这一期、停用', t => {
+  requirePlugin()
+  const { amortMonthState } = plugin
+  const runs = [{ plan_id: 7, period_label: '2026年1月' }]
+  assert.equal(amortMonthState(PLAN, runs, 2026, 1), '本期已摊')
+  assert.equal(amortMonthState(PLAN, runs, 2026, 2), '待摊销')
+  assert.equal(amortMonthState(PLAN, runs, 2026, 3), '该月已结账')
+  assert.equal(amortMonthState(PLAN, runs, 2026, 5), '不在本期')
+  assert.equal(amortMonthState({ ...PLAN, enabled: false }, runs, 2026, 2), '停用')
+})
+
+test('待摊情况一句话说完：下一期是哪期、还差几期', t => {
+  requirePlugin()
+  const { amortPendingText } = plugin
+  assert.equal(amortPendingText(PLAN), '下一期 2026年2月（300.00 元），还差 11 期')
+  assert.equal(amortPendingText({ ...PLAN, missing: [], next: null, missing_count: 0 }),
+    '没有待摊的期数')
+  // 下一期那个月结账了 —— 说出来，免得用户点了才知道写不进去。
+  const locked = { ...PLAN, next: PLAN.missing[1], missing_count: 1 }
+  assert.match(amortPendingText(locked), /该月已结账/)
+})
+
+test('摊销状态挑颜色：摊完是绿的，进行中是黄的，其余是灰的', t => {
+  requirePlugin()
+  const { amortStatusTag } = plugin
+  assert.match(amortStatusTag('已摊完'), /success/)
+  assert.match(amortStatusTag('进行中'), /warning/)
+  assert.match(amortStatusTag('停用'), /info/)
+  assert.match(amortStatusTag('未开始'), /info/)
+})

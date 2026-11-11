@@ -29,7 +29,13 @@ backend/main.py，插件自身没有 sys.path，兄弟模块导入不可用。
 编号和反记账这些必须由宿主护栏守住的规则。生成的凭证是 UNPOSTED，由用户照常
 记账 —— 自动过账会跳过「上一期是否已结账」「号段是否整齐」这些宿主校验，
 在这些前提不成立时把凭证写进不该写的期间。
+
+**跨期摊销**（本插件的第二件事）是同一套引擎的另一种用法：一笔总额分 N 期，
+每期一张摊销凭证。摊销有自己的计划表与台账表（摊销有总额、期数、尾差这些
+语义，固定支出没有，混在一张表里迟早读错），但**幂等的做法完全一样** ——
+台账唯一约束 + 先占台账再建凭证，两边共用 :func:`_claim_and_create`。
 """
+
 import re
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
@@ -38,6 +44,8 @@ from fastapi import HTTPException
 
 RULE_TABLE = "plugin_769c8e79a72c_rule"
 RUN_TABLE = "plugin_769c8e79a72c_run"
+AMORT_PLAN_TABLE = "plugin_769c8e79a72c_amort_plan"
+AMORT_RUN_TABLE = "plugin_769c8e79a72c_amort_run"
 MARK = "cwq_periodic"
 RULES_VERSION = "periodic-v1"
 
@@ -49,6 +57,8 @@ BUSINESS_TZ = timezone(timedelta(hours=8))
 START_LABEL_RE = re.compile(r"(\d{4})-(\d{1,2})")
 
 MAX_RULES = 200
+MAX_PLANS = 100
+MAX_PERIODS = 120
 MAX_ENTRIES = 20
 ENTRY_SUMMARY_MAX = 256
 REMARK_MAX = 120
@@ -192,12 +202,15 @@ def _ymd(value):
     return "%04d%02d%02d" % (value.year, value.month, value.day)
 
 
-def _variable_catalog(year, month, rule=None, voucher_date=None):
+def _variable_catalog(year, month, rule=None, voucher_date=None, name_label="规则名"):
     """变量表：名字、取值、说明。
 
     **这份表是变量的唯一来源** —— 取值、页面给用户看的清单、模板解析全都从它
     派生，不另写一份。清单和解析一旦分成两处，迟早会对不上：对不上的那一份
     是在替用户改账。
+
+    ``name_label`` 决定「名称」这个变量叫什么：周期规则叫「规则名」，摊销计划
+    叫「计划名」。默认值保持原样，既有页面不受影响。
     """
     items = []
     for base, delta, desc in MONTH_BASES:
@@ -222,7 +235,8 @@ def _variable_catalog(year, month, rule=None, voucher_date=None):
         items.append({"name": "凭证日期", "value": voucher_date.isoformat(), "desc": "这张凭证的日期"})
         items.append({"name": "凭证年月日", "value": _ymd(voucher_date), "desc": "凭证日期的紧凑写法"})
     if rule is not None:
-        items.append({"name": "规则名", "value": _text(rule.get("name")), "desc": "这条规则的名称"})
+        items.append({"name": name_label, "value": _text(rule.get("name")),
+                      "desc": "这条" + name_label.rstrip("名") + "的名称"})
     return items
 
 
@@ -396,8 +410,8 @@ def _rule_active(row, year, month):
 # 凭证构造
 # --------------------------------------------------------------------------
 
-def _resolve_subjects(ctx, book_id, rules, year):
-    """把规则里的科目编码批量换成**目标年度**科目表的 subject_id。
+def _resolve_codes(ctx, book_id, codes, year):
+    """把一批科目编码换成**目标年度**科目表的 subject_id。
 
     **年度必须显式传**（F73）：科目表每个年度各有一份，同一个编码在 2026 和
     2027 是两行、两个 id。宿主不传年度时取的是「账套当前在记的那一年」，
@@ -406,14 +420,16 @@ def _resolve_subjects(ctx, book_id, rules, year):
 
     同一编码只报一次问题，并区分「不存在」「已停用」「不是末级」：只说「找不到」
     的话，用户不知道该去建科目还是去启用它。
+
+    **规则与摊销共用这一把尺子** —— 两边对「科目能不能记账」的判断必须是同一条，
+    否则同一件事在两个入口给出两种结论。
     """
     index = {_text(subject["code"]): subject for subject in ctx.subject_read(book_id, year)}
     wanted = []
-    for row in rules:
-        for entry in (row.get("entries") or []):
-            code = _text(entry.get("code"))
-            if code and code not in wanted:
-                wanted.append(code)
+    for raw in codes:
+        code = _text(raw)
+        if code and code not in wanted:
+            wanted.append(code)
     resolved, problems = {}, []
     for code in wanted:
         subject = index.get(code)
@@ -429,6 +445,15 @@ def _resolve_subjects(ctx, book_id, rules, year):
             continue
         resolved[code] = subject["id"]
     return resolved, problems
+
+
+def _resolve_subjects(ctx, book_id, rules, year):
+    """规则里的科目编码批量解析（走 :func:`_resolve_codes` 那把尺子）。"""
+    codes = []
+    for row in rules:
+        for entry in (row.get("entries") or []):
+            codes.append(entry.get("code"))
+    return _resolve_codes(ctx, book_id, codes, year)
 
 
 def _build_draft(ctx, row, resolved, year, month):
@@ -502,7 +527,7 @@ def _build_draft(ctx, row, resolved, year, month):
 RUN_PAGE = 500
 
 
-def _read_runs(ctx, book_id, *, where=None, order_by="id"):
+def _read_runs(ctx, book_id, *, where=None, order_by="id", table=RUN_TABLE):
     """读执行台账，**按页读全**（宿主 ``data.read`` 单次上限 500 行）。
 
     F76：固定 ``limit=500`` 只读得到最早 500 行。规则一多、月份一长（200 条
@@ -510,10 +535,13 @@ def _read_runs(ctx, book_id, *, where=None, order_by="id"):
     「执行记录」、``undo_run`` 说记录不存在、``_plan`` 看不到「本月已记账」，
     该月于是又被判成可生成并撞唯一约束。目标月份明确时由调用方把年月放进
     ``where``，把读取量直接收窄到那一期；需要全量时这里按 id 顺序翻页读全。
+
+    ``table`` 让摊销台账走同一段读取逻辑 —— 两张台账的行数特征一样（按月增长），
+    各写一份翻页逻辑，迟早一份忘了翻页。
     """
     rows, offset = [], 0
     while True:
-        page = ctx.data.read(RUN_TABLE, book_id=book_id, limit=RUN_PAGE,
+        page = ctx.data.read(table, book_id=book_id, limit=RUN_PAGE,
                              offset=offset, where=where, order_by=order_by)
         rows.extend(page)
         if len(page) < RUN_PAGE:
@@ -641,6 +669,61 @@ def _missing_months(ctx, book_id, today, until=None, max_months=4):
     return missing
 
 
+def _claim_and_create(ctx, book_id, table, claim_values, draft, lookup):
+    """**先占台账，再建凭证** —— 幂等能真正生效的那一步。
+
+    台账上的唯一约束就是闸门。如果先建凭证后写台账，两个触发器（定时任务与手动
+    执行）在同一刻命中同一条时，双方都可能在对方写入之前通过「查台账」，结果记
+    两遍账。改成先插台账之后，第二个执行者会在这里撞唯一约束失败，被当成「本期
+    已记」跳过，凭证流程根本不会走到。
+
+    这条唯一约束同时挡住了**跨用户重复**：宿主按用户逐个调用任务时，多个账号
+    会对同一本账各跑一遍，只有第一个真正生成凭证，其余都被它挡在外面。
+
+    占位成功后再调宿主建凭证；建失败就把占位删掉，让这一期还能重试 —— 否则
+    一条配置写错的规则会把这一期永久「占住」，改好了也记不上。
+
+    **周期规则与跨期摊销共用这一段。** 幂等是本插件唯一的记账入口，两边各写
+    一份必然走偏 —— 而「摊销被记了两次」是那种事后很难看出来的错。
+
+    返回 (状态, 明细)：
+    - ``"created"`` —— 明细是 {"voucher_id":…, "voucher_no":…}；
+    - ``"taken"`` —— 这一期已经记过，明细是 {"run_id":…, "voucher_no":…}；
+    - ``"failed"`` —— 明细是失败原因（文字）。
+    """
+    try:
+        claimed = ctx.data.insert(table, claim_values, book_id=book_id)
+    except Exception:
+        # 唯一约束冲突 = 这一期已经有执行者了。读回那一行，把凭证号报给用户，
+        # 免得页面上只显示一句没有指向的「失败」。
+        record = lookup()
+        if record is not None:
+            return "taken", {"run_id": record.get("id"),
+                             "voucher_no": _text(record.get("voucher_no"))}
+        return "failed", "占用本期记账名额失败，请稍后重试"
+    # 占位成功，建凭证。
+    try:
+        vouchers = ctx.voucher_batch_create(book_id, [draft])
+    except HTTPException as exc:
+        ctx.data.delete(table, claimed["id"], book_id=book_id)
+        return "failed", _detail(exc)
+    except (ValueError, ArithmeticError) as exc:
+        ctx.data.delete(table, claimed["id"], book_id=book_id)
+        return "failed", str(exc)[:200]
+    voucher = vouchers[0] if vouchers else {}
+    try:
+        ctx.data.update(table, claimed["id"], {
+            "voucher_id": voucher.get("id"),
+            "voucher_no": _text(voucher.get("voucher_no")),
+        }, book_id=book_id)
+    except Exception as exc:  # 凭证已建、台账回填失败：明确报出，不静默
+        return "failed", ("凭证已生成（%s），但台账回填失败：%s；"
+                          "本期不会重复记账，请到「执行记录」核对凭证号"
+                          % (_text(voucher.get("voucher_no")) or "?", str(exc)[:120]))
+    return "created", {"voucher_id": voucher.get("id"),
+                       "voucher_no": _text(voucher.get("voucher_no"))}
+
+
 def _execute(ctx, book_id, year, month, only, trigger):
     """执行计划里的规则，每条规则每月至多成功一次。
 
@@ -665,9 +748,8 @@ def _execute(ctx, book_id, year, month, only, trigger):
     for item in plan:
         row, draft = item["rule"], item["draft"]
         rule_id = row.get("id")
-        # 先占位。唯一约束在这里生效：撞了就说明这个月已经有执行者了。
-        try:
-            claimed = ctx.data.insert(RUN_TABLE, {
+        status, detail = _claim_and_create(
+            ctx, book_id, RUN_TABLE, {
                 "rule_id": rule_id,
                 "period_year": year,
                 "period_month": month,
@@ -677,47 +759,21 @@ def _execute(ctx, book_id, year, month, only, trigger):
                 "amount": row.get("amount"),
                 "trigger": trigger,
                 "remark": "%s %s %s" % (_period_label(year, month), _text(row.get("name")), trigger),
-            }, book_id=book_id)
-        except Exception:
-            # 唯一约束冲突 = 这个月已经记过。读回那一行，把凭证号报给用户，
-            # 免得页面上只显示一句没有指向的「失败」。
-            record = _runs_of(ctx, book_id, [rule_id], year=year, month=month).get((rule_id, year, month))
-            if record is not None:
-                skipped.append({"id": rule_id, "name": _text(row.get("name")),
-                                "reason": "%s 已记账（凭证号 %s）" % (_period_label(year, month),
-                                                         _text(record.get("voucher_no")) or "生成中"),
-                                "done": True, "run_id": record.get("id")})
-            else:
-                failed.append({"id": rule_id, "name": _text(row.get("name")),
-                               "reason": "占用本月记账名额失败，请稍后重试"})
-            continue
-        # 占位成功，建凭证。
-        try:
-            vouchers = ctx.voucher_batch_create(book_id, [draft])
-        except HTTPException as exc:
-            ctx.data.delete(RUN_TABLE, claimed["id"], book_id=book_id)
-            failed.append({"id": rule_id, "name": _text(row.get("name")), "reason": _detail(exc)})
-            continue
-        except (ValueError, ArithmeticError) as exc:
-            ctx.data.delete(RUN_TABLE, claimed["id"], book_id=book_id)
-            failed.append({"id": rule_id, "name": _text(row.get("name")), "reason": str(exc)[:200]})
-            continue
-        voucher = vouchers[0] if vouchers else {}
-        try:
-            ctx.data.update(RUN_TABLE, claimed["id"], {
-                "voucher_id": voucher.get("id"),
-                "voucher_no": _text(voucher.get("voucher_no")),
-            }, book_id=book_id)
-        except Exception as exc:  # 凭证已建、台账回填失败：明确报出，不静默
-            failed.append({"id": rule_id, "name": _text(row.get("name")),
-                           "reason": "凭证已生成（%s），但台账回填失败：%s；"
-                                     "本月不会重复记账，请到「执行记录」核对凭证号"
-                                     % (_text(voucher.get("voucher_no")) or "?", str(exc)[:120])})
-            continue
-        created.append({"id": rule_id, "name": _text(row.get("name")),
-                        "voucher_no": _text(voucher.get("voucher_no")),
-                        "voucher_id": voucher.get("id"),
-                        "amount": row.get("amount"), "voucher_date": draft["voucher_date"]})
+            }, draft,
+            lookup=lambda: _runs_of(ctx, book_id, [rule_id], year=year,
+                                     month=month).get((rule_id, year, month)))
+        if status == "taken":
+            skipped.append({"id": rule_id, "name": _text(row.get("name")),
+                            "reason": "%s 已记账（凭证号 %s）" % (_period_label(year, month),
+                                                     detail.get("voucher_no") or "生成中"),
+                            "done": True, "run_id": detail.get("run_id")})
+        elif status == "failed":
+            failed.append({"id": rule_id, "name": _text(row.get("name")), "reason": detail})
+        else:
+            created.append({"id": rule_id, "name": _text(row.get("name")),
+                            "voucher_no": detail.get("voucher_no"),
+                            "voucher_id": detail.get("voucher_id"),
+                            "amount": row.get("amount"), "voucher_date": draft["voucher_date"]})
     if created:
         ctx.audit_write("period_run")
     return {"created": created, "skipped": skipped, "failed": failed, "problems": problems}
@@ -737,7 +793,356 @@ def _detail(exc):
         if isinstance(detail, dict):
             return (_text(detail.get("message")) or "宿主拒绝了这次记账")[:200]
     return str(exc)[:200]
-    return str(exc)[:200]
+
+
+# --------------------------------------------------------------------------
+# 跨期摊销
+# --------------------------------------------------------------------------
+#
+# 一笔总额分 N 期，每期一张摊销凭证。
+#
+# **每期金额是 (总额, 期数, 期号) 的纯函数**，不依赖「已经摊了多少」——
+# 于是漏掉中间一期（那个月结账了、没补记）也不会把后面的期数带偏：尾差永远
+# 落在最后一期，而漏掉的那一期对应的份额原样留在长期待摊费用上，等反结账后
+# 补记。
+#
+#     总额 100 元分 3 期 → 33.33 / 33.33 / 33.34
+#
+# **已摊不另存一份**：它是台账金额的和。存两份就一定会有一份是错的 —— 而错的
+# 那一份会算出错的摊销金额，直接把账做错。页面上现算。
+
+
+def _amort_total(row):
+    """计划的总额。金额存字符串，这里读成 Decimal。"""
+    text = _text(row.get("total_amount")) or "0"
+    try:
+        return Decimal(text)
+    except InvalidOperation:
+        return Decimal("0")
+
+
+def _amort_periods(row):
+    """计划分几期摊完。"""
+    try:
+        return max(0, int(row.get("period_count") or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _amort_start(row):
+    """计划的起始年月 (年, 月)。摊销的时间表由它定死。"""
+    parsed = START_LABEL_RE.fullmatch(_text(row.get("start_label")))
+    if parsed is None:
+        return None
+    return int(parsed.group(1)), int(parsed.group(2))
+
+
+def _amort_period_no(start, year, month):
+    """目标月份是第几期。0 表示还没到起始月。"""
+    return (year * 12 + (month - 1)) - (start[0] * 12 + (start[1] - 1)) + 1
+
+
+def _amort_month_of(start, index):
+    """第 index 期摊在哪个月。"""
+    return _shift_month(start[0], start[1], index - 1)
+
+
+def _amort_amount(total, periods, index):
+    """第 index 期摊多少。返回 None 表示这一期不存在。
+
+    **按分平分**：总额 100 元分 3 期是 33.33 / 33.33 / 33.34，多出的那一分落在
+    最后一期 —— 用户期待的就是这个，而不是甩到中间那期。
+
+    不能写成「前 N-1 期各摊 总额/期数 四舍五入到分，最后一期补齐」，那样总会有
+    期数被摊成 0 元甚至负数：0.06 元分 4 期时每期是 0.02（0.015 进位），最后一期
+    成了 0.00；1.50 元分 100 期时最后一期是 -0.48。宿主的闸门只拦「金额为 0 的
+    分录」，红字不是 0 —— 负数的最后一期会被静默写进凭证。
+    """
+    if periods < 1 or index < 1 or index > periods:
+        return None
+    cents = int(total.quantize(Decimal("0.01")) * 100)
+    base, extra = divmod(cents, periods)
+    return Decimal(base + (1 if index > periods - extra else 0)) / 100
+
+
+def _clean_plan(payload):
+    """把前端提交收敛成一条完整的摊销计划。"""
+    if not isinstance(payload, dict):
+        _fail("计划内容不合法")
+    name = _text(payload.get("name"))[:120]
+    if not name:
+        _fail("请填写计划名称")
+    total = _decimal(payload.get("total_amount"))
+    try:
+        periods = int(payload.get("period_count"))
+    except (TypeError, ValueError):
+        _fail("请填写摊销期数")
+    if not 1 <= periods <= MAX_PERIODS:
+        _fail("摊销期数要在 1 到 %d 之间" % MAX_PERIODS)
+    if total < Decimal("0.01") * periods:
+        # 每期至少一分钱：否则会出现「摊 0 元」的凭证，而那期照样占一个名额。
+        _fail("总额 %s 元不够分 %d 期：每期至少 0.01 元" % (_money(total), periods))
+    start_label = _label(payload.get("start_label"), "起始年月")
+    if not start_label:
+        _fail("请填写起始年月（第一期摊在哪个月）")
+    try:
+        day = int(payload.get("day_of_month"))
+    except (TypeError, ValueError):
+        _fail("请填写凭证日期（每月 1 到 31 号）")
+    if not 1 <= day <= 31:
+        _fail("凭证日期要在每月 1 到 31 号之间")
+    debit_code = _text(payload.get("debit_code"))[:32]
+    credit_code = _text(payload.get("credit_code"))[:32]
+    if not debit_code or not credit_code:
+        _fail("请选择借方科目与贷方科目")
+    if debit_code == credit_code:
+        _fail("借方科目与贷方科目不能是同一个")
+    attachments = payload.get("attachments")
+    if not isinstance(attachments, int) or isinstance(attachments, bool):
+        attachments = 1
+    attachments = max(0, min(attachments, 99))
+    try:
+        sort_no = int(payload.get("sort_no") or 0)
+    except (TypeError, ValueError):
+        sort_no = 0
+    return {
+        "name": name,
+        "total_amount": _money(total),
+        "period_count": periods,
+        "start_label": start_label,
+        "day_of_month": day,
+        "debit_code": debit_code,
+        "credit_code": credit_code,
+        "summary": _text(payload.get("summary"))[:ENTRY_SUMMARY_MAX],
+        "remark": _text(payload.get("remark"))[:REMARK_MAX],
+        "attachments": attachments,
+        "enabled": payload.get("enabled") is not False,
+        "note": _text(payload.get("note"))[:200],
+        "sort_no": sort_no,
+    }
+
+
+def _plans_of(ctx, book_id):
+    rows = ctx.data.read(AMORT_PLAN_TABLE, book_id=book_id, limit=MAX_PLANS + 1)
+    return sorted(rows, key=lambda row: (row.get("sort_no") or 0, row.get("id") or 0))
+
+
+def _plan_row(ctx, book_id, plan_id):
+    for row in ctx.data.read(AMORT_PLAN_TABLE, book_id=book_id, limit=MAX_PLANS + 1):
+        if row.get("id") == plan_id:
+            return row
+    return None
+
+
+def _amort_runs(ctx, book_id, plan_ids=None, *, year=None, month=None):
+    """读摊销台账。给了年/月就只读那一期（台账行数会随月份增长）。"""
+    where = {"period_year": int(year), "period_month": int(month)} \
+        if year is not None and month is not None else None
+    rows = _read_runs(ctx, book_id, where=where, table=AMORT_RUN_TABLE)
+    if plan_ids is not None:
+        wanted = set(plan_ids)
+        rows = [row for row in rows if row.get("plan_id") in wanted]
+    return rows
+
+
+def _amort_run_row(ctx, book_id, plan_id, year, month):
+    """按业务键精确读一行台账（幂等冲突后要拿凭证号回报用户）。"""
+    rows = ctx.data.read(AMORT_RUN_TABLE, book_id=book_id, limit=1,
+                         where={"plan_id": int(plan_id), "period_year": int(year),
+                                "period_month": int(month)})
+    return rows[0] if rows else None
+
+
+def _build_amort_draft(ctx, plan, resolved, year, month, amount):
+    """把一条摊销计划展开成目标月份的凭证草稿。
+
+    **两条分录**：借方是当期摊销的费用，贷方是把待摊/长期待摊转销掉。两条金额
+    相同，所以借贷必然平 —— 不需要像规则那样校验平不平。
+    """
+    day = int(plan.get("day_of_month") or 1)
+    when = _resolve_day(year, month, day)
+    auto_summary = "%s %s" % (_period_label(year, month), _text(plan.get("name")))
+    values = {item["name"]: item["value"]
+              for item in _variable_catalog(year, month, plan, when, "计划名")}
+    warnings, entries = [], []
+    for code, direction in ((_text(plan.get("debit_code")), "DEBIT"),
+                            (_text(plan.get("credit_code")), "CREDIT")):
+        subject_id = resolved.get(code)
+        if subject_id is None:
+            return None, "科目 %s 没有解析成功（不存在、已停用或不是末级）" % (code or "未选择"), []
+        summary, unknown = _resolve_template(plan.get("summary"), values)
+        if unknown:
+            warnings.append("摘要里 {%s} 不是已知变量，会原样写进凭证" % unknown[0])
+        entries.append({
+            "subject_id": subject_id,
+            "direction": direction,
+            "amount": _money(amount),
+            "summary": (summary or auto_summary)[:ENTRY_SUMMARY_MAX],
+            # aux_ref 记下「这是哪条计划的第几期」：将来要查「这笔摊销从哪来」，
+            # 或者要按计划撤账时，凭证本身带着线索。
+            "aux_ref": {MARK: {"plan": _text(plan.get("name")),
+                               "period": _period_label(year, month)}},
+        })
+    remark, unknown = _resolve_template(plan.get("remark"), values)
+    if unknown:
+        warnings.append("附言里 {%s} 不是已知变量，会原样写进凭证" % unknown[0])
+    return {
+        "voucher_date": when.isoformat(),
+        "remark": (remark or auto_summary)[:REMARK_MAX],
+        "attachments": int(plan.get("attachments") or 0),
+        "entries": entries,
+    }, "", warnings
+
+
+def _amort_plan(ctx, book_id, year, month, only=None, include_done=False):
+    """算出这个月该摊哪些计划，返回 (计划, 跳过的, 问题)。
+
+    与规则那边的 ``_plan`` 是一套口径：**先查台账，命中就算已摊过**，页面因此
+    能在生成之前先给人看一遍。
+    """
+    plans = _plans_of(ctx, book_id)
+    if only:
+        wanted = set(only)
+        plans = [row for row in plans if row.get("id") in wanted]
+    if not plans:
+        return [], [], ["这个账套还没有摊销计划"]
+    rows = _amort_runs(ctx, book_id, [row.get("id") for row in plans], year=year, month=month)
+    done = {(int(row.get("plan_id") or 0), int(row.get("period_year") or 0),
+             int(row.get("period_month") or 0)): row for row in rows}
+    codes = []
+    for row in plans:
+        codes.append(row.get("debit_code"))
+        codes.append(row.get("credit_code"))
+    resolved, problems = _resolve_codes(ctx, book_id, codes, year)
+    plan, skipped = [], []
+    for row in plans:
+        if row.get("enabled") is False:
+            continue
+        start = _amort_start(row)
+        periods = _amort_periods(row)
+        if start is None or periods < 1:
+            skipped.append({"id": row.get("id"), "name": _text(row.get("name")),
+                            "reason": "计划缺少起始年月或期数"})
+            continue
+        index = _amort_period_no(start, year, month)
+        if index < 1 or index > periods:
+            # 还没到起始月，或已经摊完 —— 都不是错误，页面上看计划状态就够。
+            continue
+        amount = _amort_amount(_amort_total(row), periods, index)
+        record = done.get((row.get("id"), year, month))
+        if record is not None and not include_done:
+            skipped.append({"id": row.get("id"), "name": _text(row.get("name")),
+                            "reason": "%s 已摊销（凭证号 %s）"
+                                      % (_period_label(year, month),
+                                         _text(record.get("voucher_no")) or "生成中"),
+                            "done": True, "run_id": record.get("id")})
+            continue
+        draft, problem, warnings = _build_amort_draft(ctx, row, resolved, year, month, amount)
+        if draft is None:
+            skipped.append({"id": row.get("id"), "name": _text(row.get("name")), "reason": problem})
+            continue
+        plan.append({"plan": row, "draft": draft, "run": record, "warnings": warnings,
+                     "index": index, "amount": _money(amount)})
+    return plan, skipped, problems
+
+
+def _execute_amort(ctx, book_id, year, month, only, trigger):
+    """执行这个月的摊销。每条计划每一期至多成功一次。
+
+    幂等与规则那边**完全同一套**：先占台账再建凭证（见 :func:`_claim_and_create`）。
+    """
+    plan, skipped, problems = _amort_plan(ctx, book_id, year, month, only)
+    created, failed = [], []
+    if problems:
+        return {"created": created, "skipped": skipped, "failed": failed, "problems": problems}
+    for item in plan:
+        row, draft = item["plan"], item["draft"]
+        plan_id = row.get("id")
+        status, detail = _claim_and_create(
+            ctx, book_id, AMORT_RUN_TABLE, {
+                "plan_id": plan_id,
+                "period_year": year,
+                "period_month": month,
+                "voucher_id": None,
+                "voucher_no": "",
+                "voucher_date": draft["voucher_date"],
+                "amount": item["amount"],
+                "trigger": trigger,
+                "remark": "%s %s %s" % (_period_label(year, month), _text(row.get("name")), trigger),
+            }, draft,
+            lookup=lambda: _amort_run_row(ctx, book_id, plan_id, year, month))
+        if status == "taken":
+            skipped.append({"id": plan_id, "name": _text(row.get("name")),
+                            "reason": "%s 已摊销（凭证号 %s）"
+                                      % (_period_label(year, month),
+                                         detail.get("voucher_no") or "生成中"),
+                            "done": True, "run_id": detail.get("run_id")})
+        elif status == "failed":
+            failed.append({"id": plan_id, "name": _text(row.get("name")), "reason": detail})
+        else:
+            created.append({"id": plan_id, "name": _text(row.get("name")),
+                            "voucher_no": detail.get("voucher_no"),
+                            "voucher_id": detail.get("voucher_id"),
+                            "amount": item["amount"], "voucher_date": draft["voucher_date"],
+                            "index": item["index"]})
+    if created:
+        ctx.audit_write("amort_run")
+    return {"created": created, "skipped": skipped, "failed": failed, "problems": problems}
+
+
+def _locked_months(ctx, book_id):
+    """这本账里已经结账（锁定）的月份集合 {(年, 月)}。
+
+    锁定月份写不进凭证 —— 宿主必然拒绝。插件碰到它只能跳过：不是错误，是
+    「这个月封了，等用户反结账」。
+    """
+    return {(int(row.get("year") or 0), int(row.get("month") or 0))
+            for row in ctx.period_list(book_id) if row.get("locked")}
+
+
+def _amort_missing(ctx, book_id, today, until=None, max_periods=4, locked=()):
+    """算出每条计划还缺哪几期，返回 [(计划 id, 年, 月), ...]。
+
+    **摊销的时间表是定死的**：第 k 期就是「起始年月 + k-1 个月」。所以「缺哪几期」
+    是算出来的，不是「上次记到哪儿往后接」—— 漏掉的那一期始终留在待摊清单里，
+    反结账后补记的就是它。
+
+    回补上限与周期规则一致（一次最多 4 期）：刚配好计划就一次生成半年凭证，
+    那几张都得手工删掉。已结账的月份由 ``locked`` 传进来、**在计入额度之前就
+    跳过**：先取满 4 期再让调用方过滤，连着 4 个已锁月份就能把后面的月份永远
+    挡在门外 —— 那笔费用一直摊不出去，页面上还看不出为什么。
+    """
+    plans = _plans_of(ctx, book_id)
+    if not plans:
+        return []
+    locked = set(locked)
+    done = {}
+    for row in _read_runs(ctx, book_id, table=AMORT_RUN_TABLE):
+        done.setdefault(int(row.get("plan_id") or 0), set()).add(
+            (int(row.get("period_year") or 0), int(row.get("period_month") or 0)))
+    limit = until or (today.year, today.month)
+    missing = []
+    for plan in plans:
+        if plan.get("enabled") is False:
+            continue
+        start = _amort_start(plan)
+        periods = _amort_periods(plan)
+        if start is None or periods < 1:
+            continue
+        plan_id = plan.get("id")
+        seen = done.get(plan_id) or set()
+        pending = []
+        for index in range(1, periods + 1):
+            year, month = _amort_month_of(start, index)
+            if (year, month) > limit:
+                break
+            if (year, month) in seen or (year, month) in locked:
+                continue
+            pending.append((year, month))
+            if len(pending) >= max_periods:
+                break
+        missing.extend((plan_id, year, month) for year, month in pending)
+    return missing
 
 
 # --------------------------------------------------------------------------
@@ -842,6 +1247,118 @@ def register(registrar, ctx):
         return {"deleted": 1, "rule_id": target.get("rule_id"),
                 "voucher_no": _text(target.get("voucher_no"))}
 
+    # ------------------------------------------------------------ 跨期摊销
+
+    def list_plans(book_id: int):
+        """摊销计划 + 摊销台账，并带上算出来的摊销状态。
+
+        状态（总额 / 已摊 / 剩余 / 下一期）是**现算**的：已摊金额是台账金额的
+        和，页面上看到的数不会与台账对不上。
+        """
+        ctx.book_read(book_id)
+        rows = _plans_of(ctx, book_id)
+        runs = _read_runs(ctx, book_id, order_by="id desc", table=AMORT_RUN_TABLE)
+        by_plan = {}
+        for row in runs:
+            by_plan.setdefault(row.get("plan_id"), []).append(row)
+        locked = _locked_months(ctx, book_id)
+        return {
+            "plans": [_present_amort(row, by_plan.get(row.get("id")) or [], locked)
+                      for row in rows],
+            "runs": [_present_amort_run(row) for row in runs[:500]],
+            "max_plans": MAX_PLANS,
+        }
+
+    def save_plan(book_id: int, payload: dict):
+        """新增或更新一条摊销计划。"""
+        ctx.book_write(book_id)
+        ident = payload.get("id")
+        cleaned = _clean_plan(payload)
+        if ident is None:
+            rows = _plans_of(ctx, book_id)
+            if len(rows) >= MAX_PLANS:
+                _fail("一个账套最多 %d 条摊销计划" % MAX_PLANS)
+            if any(_text(row.get("name")) == cleaned["name"] for row in rows):
+                _fail("这个账套已经有同名计划「%s」" % cleaned["name"])
+            created = ctx.data.insert(AMORT_PLAN_TABLE, cleaned, book_id=book_id)
+            ctx.audit_write("amort_plan_created")
+            return _present_amort(created, [], set())
+        ident = int(ident)
+        row = _plan_row(ctx, book_id, ident)
+        if row is None:
+            _fail("计划不存在，可能已被删除")
+        for other in _plans_of(ctx, book_id):
+            if other.get("id") != ident and _text(other.get("name")) == cleaned["name"]:
+                _fail("这个账套已经有同名计划「%s」" % cleaned["name"])
+        # 已经摊过就不能再改「这笔钱怎么分」：每期金额是按（总额、期数、期号）算的，
+        # 改总额或期数会让已经摊出去的那几期与计划对不上，账上剩下多少也说不清。
+        runs = _amort_runs(ctx, book_id, [ident])
+        if runs:
+            frozen = [label for key, label in (
+                ("total_amount", "摊销总额"), ("period_count", "摊销期数"),
+                ("start_label", "起始年月"), ("debit_code", "借方科目"),
+                ("credit_code", "贷方科目")) if _text(row.get(key)) != _text(cleaned[key])]
+            if frozen:
+                _fail("这条计划已经摊过 %d 期，%s不能再改 —— 改了已摊的金额就对不上总额。"
+                      "要改请先到「摊销记录」里把记录撤销。"
+                      % (len(runs), "、".join(frozen)))
+        ctx.data.update(AMORT_PLAN_TABLE, ident, cleaned, book_id=book_id)
+        ctx.audit_write("amort_plan_updated")
+        return _present_amort({**row, **cleaned, "id": ident}, [], set())
+
+    def delete_plan(book_id: int, plan_id: int):
+        ctx.book_write(book_id)
+        row = _plan_row(ctx, book_id, int(plan_id))
+        if row is None:
+            _fail("计划不存在")
+        runs = _amort_runs(ctx, book_id, [int(plan_id)])
+        if runs:
+            _fail("这条计划已经摊过 %d 期，先在「摊销记录」里撤销对应记录再删除"
+                  % len(runs))
+        ctx.data.delete(AMORT_PLAN_TABLE, int(plan_id), book_id=book_id)
+        ctx.audit_write("amort_plan_deleted")
+        return {"deleted": 1, "name": _text(row.get("name"))}
+
+    def amort_preview(book_id: int, payload: dict):
+        """试算：这个月该摊哪些计划。只算不记。"""
+        ctx.book_read(book_id)
+        year, month = _year_month(payload)
+        plan, skipped, problems = _amort_plan(ctx, book_id, year, month,
+                                               only=payload.get("plan_ids"))
+        return {
+            "year": year, "month": month,
+            "plans": [_present_amort_plan(item) for item in plan],
+            "skipped": skipped, "problems": problems,
+        }
+
+    def amort_run(book_id: int, payload: dict):
+        """手动执行摊销。目标月份默认当前月，可显式指定以补记之前的月份。"""
+        ctx.book_write(book_id)
+        year, month = _year_month(payload)
+        only = payload.get("plan_ids")
+        if only is not None and (not isinstance(only, list) or not all(isinstance(i, int) for i in only)):
+            _fail("计划筛选参数不合法")
+        result = _execute_amort(ctx, book_id, year, month, only, "manual")
+        result.update(year=year, month=month)
+        return result
+
+    def amort_undo(book_id: int, run_id: int):
+        """撤销一条摊销记录。
+
+        只删台账，**不动凭证**：凭证是账务事实，插件无权删。删掉台账后这一期会
+        重新变成「可摊」，用户可以在凭证页自己决定那张凭证去留。
+        """
+        ctx.book_write(book_id)
+        run_id = int(run_id)
+        found = ctx.data.read(AMORT_RUN_TABLE, book_id=book_id, limit=1, where={"id": run_id})
+        target = found[0] if found else None
+        if target is None:
+            _fail("摊销记录不存在")
+        ctx.data.delete(AMORT_RUN_TABLE, run_id, book_id=book_id)
+        ctx.audit_write("amort_run_undone")
+        return {"deleted": 1, "plan_id": target.get("plan_id"),
+                "voucher_no": _text(target.get("voucher_no"))}
+
     def on_period_close(event: dict):
         """结账后补记漏掉的月份。
 
@@ -876,8 +1393,7 @@ def register(registrar, ctx):
         year, month = _shift_month(today.year, today.month, -1)
         # 结账动作会把 ord <= 目标期间 的整条链上锁。锁上的月份不尝试 ——
         # 宿主必然拒绝，报出来的只会是一条没有出路的失败。
-        locked = {(int(row.get("year") or 0), int(row.get("month") or 0))
-                  for row in ctx.period_list(book_id) if row.get("locked")}
+        locked = _locked_months(ctx, book_id)
         failed = []
         for rule_id, gap_year, gap_month in _missing_months(ctx, book_id, today,
                                                              until=(year, month)):
@@ -886,6 +1402,20 @@ def register(registrar, ctx):
             result = _execute(ctx, book_id, gap_year, gap_month, [rule_id], "catchup")
             for item in result.get("failed") or []:
                 failed.append("%s 规则「%s」：%s" % (
+                    _period_label(gap_year, gap_month),
+                    _text(item.get("name")) or item.get("id"),
+                    _text(item.get("reason")) or "凭证没有生成"))
+            for problem in result.get("problems") or []:
+                failed.append("%s：%s" % (_period_label(gap_year, gap_month), _text(problem)))
+        # 摊销也要补：结账前漏掉的期数在这里补上。**只补尚未锁定的月份** ——
+        # 锁上的月份写不进去，而摊销的时间表是定死的，那一期会一直留在待摊
+        # 清单里，等用户反结账后补记。
+        for plan_id, gap_year, gap_month in _amort_missing(ctx, book_id, today,
+                                                           until=(year, month),
+                                                           locked=locked):
+            result = _execute_amort(ctx, book_id, gap_year, gap_month, [plan_id], "catchup")
+            for item in result.get("failed") or []:
+                failed.append("%s 计划「%s」：%s" % (
                     _period_label(gap_year, gap_month),
                     _text(item.get("name")) or item.get("id"),
                     _text(item.get("reason")) or "凭证没有生成"))
@@ -964,6 +1494,32 @@ def register(registrar, ctx):
                 for problem in result.get("problems") or []:
                     errors.append("%s %s：%s" % (label, _period_label(year, month),
                                                  _text(problem)))
+            # 摊销：时间表是定死的（第 k 期 = 起始年月 + k-1 个月），所以「缺哪
+            # 几期」是算出来的。**已结账的月份跳过，不算失败** —— 那个月本来
+            # 就写不进去，那一期会留在待摊清单里等用户反结账后补记；把它算成
+            # 失败只会让每天的任务都是红的。
+            try:
+                locked = _locked_months(ctx, book_id)
+                amort_pending = _amort_missing(ctx, book_id, today, locked=locked)
+            except Exception as exc:
+                errors.append("%s：%s" % (label, _detail(exc)))
+                amort_pending = []
+            for plan_id, gap_year, gap_month in amort_pending:
+                try:
+                    result = _execute_amort(ctx, book_id, gap_year, gap_month,
+                                            [plan_id], "scheduled")
+                except Exception as exc:
+                    errors.append("%s %s：%s" % (label, _period_label(gap_year, gap_month),
+                                                 _detail(exc)))
+                    continue
+                for item in result.get("failed") or []:
+                    errors.append("%s %s：计划「%s」%s" % (
+                        label, _period_label(gap_year, gap_month),
+                        _text(item.get("name")) or item.get("id"),
+                        _text(item.get("reason")) or "凭证没有生成"))
+                for problem in result.get("problems") or []:
+                    errors.append("%s %s：%s" % (label, _period_label(gap_year, gap_month),
+                                                 _text(problem)))
         if errors:
             raise RuntimeError("；".join(errors[:5]))
 
@@ -1004,6 +1560,12 @@ def register(registrar, ctx):
     registrar.get("/rules", list_rules)
     registrar.post("/rules", save_rule)
     registrar.post("/rules/{rule_id}/delete", delete_rule)
+    registrar.get("/plans", list_plans)
+    registrar.post("/plans", save_plan)
+    registrar.post("/plans/{plan_id}/delete", delete_plan)
+    registrar.post("/amort/preview", amort_preview)
+    registrar.post("/amort/run", amort_run)
+    registrar.post("/amort/runs/{run_id}/undo", amort_undo)
     registrar.post("/variables", variables)
     registrar.post("/preview", preview)
     registrar.post("/run", run)
@@ -1078,6 +1640,107 @@ def _present_plan(item):
         "entries": entries,
         # 变量名写错时说的话：试算页会显示它，记账时摘要里也会留着那个原样的
         # {xxx}，用户一眼能看出是自己写错了变量名。
+        "warnings": item.get("warnings") or [],
+        "already_done": item.get("run") is not None,
+    }
+
+
+def _present_amort(plan, rows, locked=()):
+    """摊销计划 + **现算的摊销状态**。
+
+    已摊金额是台账金额的和 —— 不另存一份，所以这里显示的数与台账永远一致。
+    「下一期」是**还没摊的第一期**（按期号算，不是按台账行数）：中间漏掉一期
+    （那个月结账了）时，它会留在待摊清单里等反结账后补记，而不是被后面的期
+    顶掉。
+    """
+    total = _amort_total(plan)
+    periods = _amort_periods(plan)
+    start = _amort_start(plan)
+    done = {(int(row.get("period_year") or 0), int(row.get("period_month") or 0))
+            for row in rows}
+    amortized = sum((Decimal(_text(row.get("amount")) or "0") for row in rows), Decimal("0"))
+    missing = []
+    if start is not None and periods >= 1:
+        for index in range(1, periods + 1):
+            year, month = _amort_month_of(start, index)
+            if (year, month) in done:
+                continue
+            missing.append({"index": index, "year": year, "month": month,
+                            "label": _period_label(year, month),
+                            "amount": _money(_amort_amount(total, periods, index)),
+                            "locked": (year, month) in locked})
+    today = _today()
+    if plan.get("enabled") is False:
+        status = "停用"
+    elif start is None or periods < 1:
+        status = "配置不全"
+    elif not missing:
+        status = "已摊完"
+    elif (start[0], start[1]) > (today.year, today.month):
+        status = "未开始"
+    else:
+        status = "进行中"
+    return {
+        "id": plan.get("id"),
+        "book_id": plan.get("book_id"),
+        "name": _text(plan.get("name")),
+        "total_amount": _money(total),
+        "period_count": periods,
+        "start_label": _text(plan.get("start_label")),
+        "day_of_month": int(plan.get("day_of_month") or 1),
+        "debit_code": _text(plan.get("debit_code")),
+        "credit_code": _text(plan.get("credit_code")),
+        "summary": _text(plan.get("summary")),
+        "remark": _text(plan.get("remark")),
+        "attachments": int(plan.get("attachments") or 0),
+        "enabled": plan.get("enabled") is not False,
+        "note": _text(plan.get("note")),
+        "sort_no": int(plan.get("sort_no") or 0),
+        # —— 算出来的状态 ——
+        "status": status,
+        "amortized": _money(amortized),
+        "amortized_periods": len(done),
+        "remaining": _money(total - amortized),
+        "missing_count": len(missing),
+        # 待摊清单最多给 12 期：一条 120 期的计划在开始前会缺 120 期，全列出来
+        # 页面没法看。剩下的看 missing_count。
+        "missing": missing[:12],
+        "next": missing[0] if missing else None,
+    }
+
+
+def _present_amort_run(row):
+    return {
+        "id": row.get("id"),
+        "plan_id": row.get("plan_id"),
+        "period_label": _period_label(int(row.get("period_year") or 0),
+                                      int(row.get("period_month") or 0)),
+        "voucher_id": row.get("voucher_id"),
+        "voucher_no": _text(row.get("voucher_no")),
+        "voucher_date": _text(row.get("voucher_date")),
+        "amount": _text(row.get("amount")) or "0.00",
+        "trigger": _text(row.get("trigger")),
+        "remark": _text(row.get("remark")),
+    }
+
+
+def _present_amort_plan(item):
+    """试算页里的一条摊销：这一期摊多少、摊在哪天、两条分录是什么。"""
+    plan, draft = item["plan"], item["draft"]
+    entries = []
+    for entry in draft["entries"]:
+        entries.append({"direction": entry["direction"], "amount": entry["amount"],
+                        "summary": entry["summary"], "subject_id": entry["subject_id"],
+                        "code": _text(plan.get("debit_code")) if entry["direction"] == "DEBIT"
+                        else _text(plan.get("credit_code"))})
+    return {
+        "plan_id": plan.get("id"),
+        "name": _text(plan.get("name")),
+        "index": item.get("index"),
+        "amount": item.get("amount"),
+        "voucher_date": draft["voucher_date"],
+        "remark": draft["remark"],
+        "entries": entries,
         "warnings": item.get("warnings") or [],
         "already_done": item.get("run") is not None,
     }

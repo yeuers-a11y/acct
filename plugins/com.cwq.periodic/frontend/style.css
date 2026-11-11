@@ -57,6 +57,7 @@
 
 .pd-tabs {
   display: flex;
+  flex-wrap: wrap;
   gap: 4px;
   margin: 4px 0 16px;
   border-bottom: 1px solid var(--el-border-color, #dcdfe6);
@@ -514,6 +515,13 @@
   border: 1px solid var(--el-color-info-light-5, #d9ecff);
   background: var(--el-color-info-light-9, #f4f4f5);
   color: var(--el-text-color-secondary, #909399);
+}
+
+/* 进行中：摊销计划的状态之一（其余两种是「已摊完」与「停用/未开始」）。 */
+.pd-tag-warning {
+  border: 1px solid var(--el-color-warning-light-5, #faecd8);
+  background: var(--el-color-warning-light-9, #fdf6ec);
+  color: var(--el-color-warning, #e6a23c);
 }
 
 /* ------------------------------------------------------------------ 空状态 */
