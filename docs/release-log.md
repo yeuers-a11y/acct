@@ -14,6 +14,100 @@
 
 ---
 
+## 2026-11-12 · `521df1561901` → 生产机 43.138.178.174（同日第二轮：把 503 那条路堵上）
+
+**版本**：`521df156190138c30d76531a1cc9a8ed228172a6`（分支 `master`）
+**产物**：本地构建，`dist-artifacts/release-521df1561901/`；三个归档双端 SHA256 通过，产物洁净性检查通过（无 AppleDouble / .DS_Store / 编译缓存）。
+
+| 产物 | 字节 | SHA256 |
+|---|---|---|
+| `cwq-backend-521df1561901.tar.gz` | 7,724,786 | `c490d731a54c6d1ad558246bd95517dbf690993df5b3f105d90b80d8e77a5704` |
+| `cwq-frontend-521df1561901.tar.gz` | 1,522,815 | `a7e963aebcff9253ba213874b9ac703d1ac8cab3477c0e111e541c732294bf5c` |
+| `cwq-deploy-521df1561901.tar.gz` | 231,767 | `c4ab43a89635ee2908cd92091853d4ac50d12af650f4562fadaa180e42d5c5a4` |
+
+**发布结果**：一次成功，退出码 **0**，2026-11-12 21:39:54（北京时间）发布完成，日志 `/root/deploy-521df1561901.log`。
+**回退材料**：`/www/wwwroot/acct.xins.live/.releases/20261112-213934/`（上一版 backend + dist + 产物副本 + 迁移前 SQL 备份 55,208,532 字节，`db_backup.err` 0 字节）。
+**schema**：**无新迁移**（head 仍是 `0054_subject_parent_index`）。
+**本次提交**：`a79f26f`（上限与护栏）、`521df15`（代码）、`docs(发布)`（本条）。
+
+### 改了什么
+
+第一轮上线后把生产日志里所有非 200 的响应都数了一遍，发现 **29 条 19 字节的 503**，
+而第一轮改过的 `keepalive 8` **正是其中一条成因**。完整推导见
+`docs/性能优化方案_20261112.md` §5。
+
+- **nginx upstream `keepalive` 8 → 4**：第一轮的推导用的是「总量」——
+  `4 × 8 = 32` 条空闲上游连接对着 `4 × 32 = 128` 个名额。**但「均分」不成立**：
+  这个 upstream **只有一个 server**（`server 127.0.0.1:8000`），uvicorn 的 4 个
+  worker 共享同一个监听 socket，**归哪个 worker 由内核决定、而且会粘住**，
+  最坏情况 32 条空闲连接**全落在同一个 worker** 上 → 那个 worker 的名额被吃光
+  → 新连接直接被回 503。收到 4 之后最坏只占 96 个名额的 1/6。
+- **`CWQ_API_MAX_CONCURRENCY` 32 → 96**：一次 200 页的打印（`MAX_INVOICE_PAGES`）
+  会让 200 个 PNG 请求同时在飞，平均每个 worker 扛 50 个，加最坏 16 条空闲
+  ≈ 66 —— 32 装不下。这不是拆安全网：socket 名额只是把「排队」与「拒绝」拉开，
+  而 sync endpoint 真正并行的线程数是 anyio 线程池的 40。
+- **upstream 补 `keepalive_timeout 50s`**：线上此前**没有**这条指令，走的是模块
+  默认 60 秒，与 uvicorn 的 `--timeout-keep-alive 60` 秒**正好打平** —— 到点
+  nginx 认为能复用、uvicorn 同时关闭，复用到正在关闭的连接就 502。
+  让 nginx 早 10 秒放弃。
+- **nginx 主配置补 `worker_rlimit_nofile 8192`**（**主机侧改动，仓库模板里
+  `deploy/tuning.md` 早就这么写**）：不设的话 worker 继承 systemd 的软限 1024，
+  而 `worker_connections` 是 768 —— nginx 会先撞 EMFILE 再撞 worker_connections。
+- **发票 PNG 端点在渲染之前归还数据库连接**：`db.get(InvoiceBatch)` 之后一直
+  占着连接直到响应生成完，而渲染是 300 DPI 栅格化（几十毫秒）且
+  `print_pages._render_lock` 是**进程级**的 —— 排队的请求攥着连接干等，
+  会把每进程只有 7 条（4+3）的池占满，别的正常接口在 `pool_timeout` 里排队 5 秒
+  后 503。
+- **导入发号不再多查一次凭证字**：`create_voucher` 原来无条件调 `period_prefix`
+  （一次按期间分组计数的聚合查询），而导入路径的号是 Excel 给定的，算出来的
+  凭证字**根本不会被用到** —— 一次 5000 张的导入就是 5000 次用不上的查询。
+- **账簿缓存**：`LEDGER_CACHE_TTL_SECONDS` 60 → **3600**（生产请求数中位数
+  1 请求/分钟，60 秒的窗口里几乎每个请求进来时上次的结果都已过期，跨请求缓存
+  名存实亡；**不影响正确性** —— 正确性由缓存键里的版本号保证）；
+  `LEDGER_CACHE_MOVES_MAXSIZE` 64 → **96**（生产最大账套 **84 期**，而 moves
+  是按期分键的，64 条连一本账都装不下）。
+
+### 跑了哪些闸门
+
+| 闸门 | 结果 |
+|---|---|
+| 后端全量 pytest（`-n 2`、`PLUGIN_ENABLED=false`） | **4,788 passed + 10 skipped / 0 failed**（xdist 未打印最终汇总行，用**进度标记独立核对**过：4,798 个标记，F=0、E=0、s=10、进度到 100%） |
+| 前端 vitest | **339 passed / 0 failed** |
+| 前端 node:test | 通过 15 / 失败 0（其余各组均「0 failed」） |
+| 发布脚本沙箱演练 `deploy/tests/test_deploy.sh` | **242 / 0** |
+| nginx 配置静态校验 `deploy/tests/nginx_conf_check.py` | **81 / 1** —— 那 1 条是「当前不是 root，`nginx -t` 跑不了」，**与配置无关**；真实校验在生产机以 root 跑 `nginx -t`（通过） |
+| 架构文档闸门（`archdoc-regroup` / `archdoc-toc` / `archdoc-refs` / `audit_roadmap_check`） | 全部通过，`ARCHITECTURE.md` 无改动 |
+| 产物洁净性 `tools/check-artifact-clean.py` | 通过 |
+| **GitHub Actions 全量** | **没跑** —— 自 2026-11-07 起账号的付款/额度问题让每个 job 都被拒绝启动（`The job was not started because recent account payments have failed or your spending limit needs to be increased`）。**11-07 以来所有发布都只有本地闸门。**要恢复得去 GitHub 的 `Billing & plans` 处理，**仓库里改不了** |
+
+### 生产验收
+
+| 项 | 值 |
+|---|---|
+| 进程参数 | `--workers 4`，`CWQ_API_MAX_CONCURRENCY=96`、`LEDGER_CACHE_TTL_SECONDS=3600`、`LEDGER_CACHE_MOVES_MAXSIZE=96`、`DB_POOL_SIZE=4`/`DB_POOL_MAX_OVERFLOW=3`（四个 worker 的 `/proc/<pid>/environ` 一致） |
+| 服务 | `ActiveState=active`、**`NRestarts=0`**、`journalctl -p err` 无条目 |
+| 内存 | `MemoryCurrent` **627 MB** / `MemoryPeak` 629 MB（上限 1152M/1536M，未触顶）；整机 `available` **2477 MiB**、swap 仍为 0 |
+| nginx | `keepalive 4`、**`keepalive_timeout 50s`**、`worker_rlimit_nofile 8192`（worker 的 `Max open files` 实测 8192；**master 仍是 1024**，直到下次 nginx 重启 —— master 不持连接，无影响） |
+| 健康 | 内网与公网 `/api/health` 均 **200**，`{"ok":true,"service":"cwq-accounting","env":"prod"}` |
+| 插件屏障 | `expected_workers=4`，4 条 HOST 行，三个插件在 4 个 worker 上都是 `LOADED` |
+| PG | 9 条连接（普通角色可用 37，远未逼近） |
+| 调度器 | `cwq-scheduler-tick` 每分钟推进，成功 |
+| 端到端 | 用日志里的真实发票图 URL 打生产端点：**200 / 126,946 字节 / `PNG image data, 2481 x 1654, 8-bit grayscale`** —— 渲染路径确实通着 |
+
+### 已知问题
+
+1. **CI 仍未真正运行过**（见上表）。本条发布同样只有本地闸门。
+2. **nginx master 的 fd 软限仍是 1024**：worker 已经是 8192（`worker_rlimit_nofile`
+   只作用于 worker）。master 不持连接，无实际影响；下次 nginx 重启后自动变成 8192。
+3. **「503 归零」这件事还没有被观测到**：本轮上线后没有发生过一次多页打印，
+   所以「29 条 503 归零」目前是**推理**，不是实测。要等真下一次打印（或者
+   主动在生产上跑一次多页打印）才能确认。**下一次打印之后应当回查
+   `/var/log/nginx/acct.xins.live.log` 里有没有新的 503。**
+4. **延迟样本仍然很弱**：这一轮没有改日志格式，nginx 日志里的 `rt`/`urt`
+   样本要靠自然流量积累。
+
+---
+
 ## 2026-11-12 · `c33573dcb225` → 生产机 43.138.178.174（4 核 4G 之后把容量闸门一起打开）
 
 **版本**：`c33573dcb225ef37a11380f4d2f8c4cc8b842b96`（分支 `master`）
