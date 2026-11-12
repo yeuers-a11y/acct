@@ -43,12 +43,14 @@ def launch_command(mode, *, host, port, workers):
     #   **它数的是「开着的 socket」，不是「在途请求」。** uvicorn 的实现是
     #   ``len(self.connections) >= limit``，而 ``connection_made`` 一进来
     #   就登记 —— **空闲的 keep-alive 连接照样占名额**。上游 nginx 配了
-    #   ``keepalive 32``（deploy/nginx/*.conf），所以这个上限必须**不低于**
-    #   那个空闲池，否则一波突发之后，挂在池里的空闲连接会把正常请求打成 503。
+    #   ``keepalive 8``（deploy/nginx/*.conf，2026-11-12 从 32 收到 8），
+    #   所以这个上限必须**不低于**那个空闲池，否则一波突发之后，
+    #   挂在池里的空闲连接会把正常请求打成 503。
     #
-    #   默认 32 = nginx 上游 keepalive 池的大小。它是**fd 与内存的安全网**，
-    #   不承担「保护数据库」的职责 —— 那件事由
-    #   ``DB_POOL_SIZE + DB_POOL_MAX_OVERFLOW``（每进程 10）加
+    #   默认 32 是 fd 与内存的安全网（4 worker × 32 = 128 个 socket 名额，
+    #   而 nginx 4 worker × 8 = 32 条空闲上游连接，只占四分之一）。
+    #   它不承担「保护数据库」的职责 —— 那件事由
+    #   ``DB_POOL_SIZE + DB_POOL_MAX_OVERFLOW``（每进程 7）加
     #   ``DB_POOL_TIMEOUT``（5 秒，超时转 503）精确负责。
     #
     #   **2026-11-08 的教训不是「这个值该小」，是「池的上限超过了 PG 的可用槽」。**
@@ -98,7 +100,7 @@ def launch_command(mode, *, host, port, workers):
     #   与 nginx 的 ``keepalive_timeout 65`` 对齐（原来这里是 120）：
     #   65~120 秒之间会留着一批 nginx 认为已经可以复用、但后端还攥着的
     #   僵尸连接。
-    # 10 = DB_POOL_SIZE(5) + DB_POOL_MAX_OVERFLOW(5)，与 config.py 对齐。
+    # 7 = DB_POOL_SIZE(4) + DB_POOL_MAX_OVERFLOW(3)，与 config.py 对齐。
     # 改这个数之前先看上面那段「每 worker 的在途上限必须 ≤ 每 worker 的连接上限」，
     # 并且跑一遍 tests/test_prod_config_guard.py 的连接预算断言。
     max_concurrency = _env_int('CWQ_API_MAX_CONCURRENCY', 32)

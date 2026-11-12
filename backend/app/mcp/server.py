@@ -6,7 +6,7 @@
 是三块独立的业务语义，合在一个文件里会有六百行以上的单文件。
 
 **传输方式：Streamable HTTP + stateless。**
-生产是 2 worker 多进程（``scripts/start_server.py``）。有状态的 MCP session
+生产是 4 worker 多进程（``scripts/start_server.py``）。有状态的 MCP session
 会把 ``initialize`` 与后续调用分散到不同 worker 上，于是「刚初始化完就
 报 session not found」。``stateless_http=True`` 每次请求独立建传输，规避
 这个问题。
@@ -282,7 +282,7 @@ def build_inner_app(server: MCPServer) -> Starlette:
     """MCP 的**子应用**（Starlette）。
 
     ``stateless_http=True``：每次请求独立建传输，规避多 worker 下会话
-    错乱（生产是 2 worker，见 ``scripts/start_server.py``）。
+    错乱（生产是 4 worker，见 ``scripts/start_server.py``）。
 
     ``json_response=False``（默认，SSE 回包）：这是 Streamable HTTP 的
     规范主路径，第三方客户端（Claude Desktop / Cherry Studio / Dify）都是

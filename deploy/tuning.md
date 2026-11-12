@@ -4,22 +4,31 @@
 清单 —— 每一项都写明「为什么是这个数」，以及「什么情况下要改」。
 
 数据来源：`压测基线报告_2026-10-15.md`（60,000 分录 / 320 科目 / 1 账套，
-macOS + PostgreSQL 16 容器）。
+macOS + PostgreSQL 16 容器）+ 2026-11-12 的生产机实测。
 
 > **定稿前必须在 Linux 上复测。** 本机是 macOS + Docker Desktop，
 > 绝对值不能直接当作 VPS 上的表现。
+>
+> **2026-11-12：生产机从 2 核 2G 升到 4 核 4G**，本文第三、四节的结论
+> 随之改写 —— 那些结论原来是按 2 核 / 1.6 GB / 2 worker 算的。
 
 ---
 
 ## 一、当前实测占用（定容量的依据）
 
-| 组件 | 稳态实测 | 说明 |
-|---|---|---|
-| uvicorn 父进程 | ~28 MB | 只负责 fork 与信号 |
-| 每个 worker | ~114 MB（延迟导入后 ~104 MB） | 见下 |
-| API 合计（2 worker） | ~250 MB | 压测负载下峰值 ~330~430 MB |
-| PostgreSQL 16 | 实测占用 ~200 MB（`docker stats`） | 含 shared_buffers |
-| 磁盘：venv + dist + .releases×3 | ~600 MB | |
+> **两台机器的数字不能混用。** 左列是压测机（2 核 macOS + PG 容器），
+> 右列是**当前生产机**（acct.xins.live，4 核 4G + 宿主机 PG 16，
+> 2026-11-12 实测）。**定生产容量要用右列。**
+
+| 组件 | 压测机稳态 | **生产机实测（2026-11-12）** | 说明 |
+|---|---|---|---|
+| uvicorn 父进程 | ~28 MB | **29.4 MB** | 只负责 fork 与信号 |
+| 每个 worker | ~114 MB（延迟导入后 ~104 MB） | **184.5 MB** | 生产上的账簿缓存与框架更大 |
+| API 合计 | ~250 MB（2 worker） | **407 MB**（2 worker）/ **767 MB**（4 worker） | `MemoryCurrent` 366 MB、`MemoryPeak` 438 MB |
+| PostgreSQL 16 | ~200 MB（`docker stats`） | **288 MB**（RSS） | 含 shared_buffers 160 MB |
+| nginx | — | **44 MB** | master + 4 worker |
+| 系统 + 腾讯云 agent | — | **~310 MB** | YunJing / barad / tat_agent / journald |
+| 磁盘：venv + dist + .releases×3 | ~600 MB | 59 G（已用 7.6 G） | |
 
 ### worker 内存的两个已知构成
 
@@ -42,6 +51,16 @@ macOS + PostgreSQL 16 容器）。
 **放大连接池让系统慢了 27%。** 连接数不是瓶颈；更多并发只会让更多查询去抢
 PG 的同一批 buffer，放大争用。
 
+**当前取值是每进程 `4 + 3 = 7`**（2026-11-12，worker 从 2 抬到 4 之后
+定下的）—— 方向与这条实测一致：**池不是往大调，是按「每进程真实需要几条」
+重新算出来的**。算式见第四节「连接预算」。
+
+> **「不要调大」说的是「不要拍脑袋调大」，不是「越小越好」。**
+> 池的上限必须**盖住每进程的真实并发**，而每进程真实并发是数得出来的：
+> 4 路 claim + 1 条插件心跳 + 1~2 条请求 = 7（见第三节末）。
+> 池比它小，缺的那几条就变成「排队 5 秒然后 503」——
+> 那才是自己给自己制造瓶颈。
+
 > 若调整 `db_pool_size` / `db_pool_max_overflow`，**必须同时核算**完整的
 > 连接预算 —— 不是只比「池上限 vs max_connections」：
 >
@@ -54,7 +73,12 @@ PG 的同一批 buffer，放大争用。
 
 ---
 
-## 三、worker 数：**保持 2**
+## 三、worker 数：**4**（2026-11-12 从 2 抬上来）
+
+> **这一节的结论在 2026-11-12 改过。原文保留在下面对照 —— 它不是错的，
+> 是**前提已经不成立**了。**
+
+原文（2026-10-15 压测，2 核 macOS + PG 容器）：
 
 | 配置 | 总 RPS | ledger-1 p95 | 服务 RSS 峰值 |
 |---|---|---|---|
@@ -66,62 +90,140 @@ API 只占 210%），应用侧再加进程只是让更多请求同时去挤 PG�
 
 > 前提：若日后解决了 PG 侧瓶颈（见第六节），这条结论需要重测。
 
+**前提变了，结论也跟着变。** 2026-11-12 生产机从 2 核 2G 升到
+**4 核 4G**（AMD EPYC 7K62，4 vCPU 无 SMT，3729 MiB，swap 1 GiB **已用 0**），
+而这台机**现在只跑 acct.xins.live 一个站点**（`docker ps` 为空，
+除腾讯云的几个 agent 之外没有别的业务进程）：
+
+| 事实 | 2026-10-15 压测机 | 2026-11-12 生产机 |
+|---|---|---|
+| CPU | 2 核 | **4 核** |
+| 内存 | 1.6 GB | **3.6 GiB** |
+| 独占 | 与别的站点同机 | **独占** |
+| PG 侧 | 容器，PG 占 400~450% CPU | PG 占 288 MB RSS，CPU 远未饱和 |
+| 真实负载 | 压测（16 并发打满） | **每天几百个请求**，峰值 ~13 rps |
+
+**抬 worker 买的不是吞吐，是隔离与余量。** 真实流量下多 worker 不会让 RPS
+变高（单请求 50 ms 量级，总负载不到单核的 5%），它买到的是：
+
+* **一次慢请求不再砍掉一半的服务能力** —— CPU 密集的 Excel 导入 / 发票 PDF
+  解析 / 整本聚合会占住一个 worker；2 worker 时它占住的是**一半**，
+  而且此刻另一个 worker 若正好在处理调度 tick（4 路 claim），就只剩一半了。
+* **4 核不再是「只用一半」** —— 2 个 worker 在 4 核机器上物理上就用不满。
+
+**配套的三个改动缺一不可**（任何一个单独做都是新的瓶颈）：
+
+| # | 改动 | 不配套会怎样 |
+|---|---|---|
+| 1 | 每进程池 `5+5` → **`4+3`** | 4 × 10 = 40 条 > PG 普通角色的 27 个槽 → **重演 2026-11-08 的生产 500** |
+| 2 | PG `max_connections` 30 → **40** | 每进程该有 7 条，4 个 worker 就得 28 条 + 4 条其它进程预留；30 的槽位根本分不出来 |
+| 3 | systemd `MemoryMax` 768M → **1536M** | 4 worker 稳态 767 MB、峰值 920 MB → **cgroup OOM → OOMPolicy=kill → 重启风暴** |
+| 4 | nginx 上游 `keepalive` 32 → **8** | nginx 4 worker × 32 = 128 条空闲连接，正好占满 uvicorn 的 128 个 socket 名额 → **新连接直接 503** |
+
+**每进程 7 条连接是怎么数出来的？** 不是拍的，是把同一个 worker 进程里
+**同时**要碰数据库的几条路数加起来的：
+
+| 路数 | 几条 | 是什么 |
+|---|---|---|
+| 调度 claim | 4 | `MAX_PARALLEL_CLAIMS` —— `api/scheduler.py` 的 BackgroundTask 跑在 worker 里 |
+| 插件心跳 | 1 | `app/plugins/loader.py` → `workers.py` 的 `_heartbeat` 线程，**共用这个池** |
+| 用户请求 | 1~2 | uvicorn 的同步 endpoint 走线程池，一个 worker 里可以有多个请求同时在飞 |
+
+4 + 1 + 2 = **7**。生产实测常态只有 **4 条 idle 连接**，真实流量极低
+（中位数 1 请求/分钟），所以这 7 条是**上限**而不是常态 ——
+但池必须盖住它，否则「4 路 claim 撞上一条请求」这种时刻就会排队 5 秒。
+
 ---
 
 ## 四、PostgreSQL 参数
 
 **这一节有两套值，别混用。**
 
-- **1.6 GB 档**（**当前生产机**，43.138.178.174）：下表「1.6 GB 档」列。
-- ~~**4 GB 档**~~（`/opt/cwq` 那台机，110.42.44.53）：**已下线**。
-  2026-10-24 该机已清理完毕，本项目不再部署到它。那张表保留在下面，
-  是因为**换成别的小内存机器时还要照着「1.6 GB 档」重算一遍**，
-  而这两张表就是那份算式的来源。
+- **4 GB 档**（**当前生产机**，43.138.178.174，2026-11-12 起）：
+  下表「4 GB 档」列。这台机已从 2 核 2G 升到 **4 核 4G**。
+- ~~**1.6 GB 档**~~（2026-10-24 至 2026-11-12 用的那套）：**已作废**。
+  保留在下面，是因为**换成别的小内存机器时还要照着它重算一遍**。
 
-> ### ⚠️ 2026-10-24：1.6 GB 机器按 4 GB 档配 = 必然 swap
+> ### ⚠️ 2026-11-12：PG 参数整套餐是按 1.6 GB 配的 = 自己在给自己制造瓶颈
 >
-> 这台机总内存只有 **1.6 GB**。4 GB 档那套参数落在这台机上，光是 PG 自己就要：
+> 生产实测（`pg_settings`，2026-11-12）证实线上跑的是 1.6 GB 档：
 >
-> | 参数 | 4 GB 档 | 占 1600 MB | 算式 |
+> | 参数 | 线上值 | 1.6 GB 档给的 | 问题 |
 > |---|---|---|---|
-> | `shared_buffers` | 1 GB | **64%** | 1024 MB，单它就吃掉三分之二整机 |
-> | `wal_buffers` | auto | 2% | = shared_buffers/32 = 32 MB |
-> | `work_mem` × `max_connections` | 8 MB × 50 | **25%** | 400 MB |
-> | `maintenance_work_mem` | 256 MB | 16% | 建索引/autovacuum 时独占 |
-> | **PG 下限** | | **≥ 1712 MB** | **> 全机 1600 MB** |
-> | + nginx 40 + API 236 + OS 200 | | **≥ 2188 MB** | **= 全机的 137%** |
+> | `shared_buffers` | 160 MB | 160 MB | 库只有 **95 MB**，已 100% 命中 —— **不是瓶颈，刻意不动** |
+> | `work_mem` | **2 MB** | 2 MB | **落盘排序**，见下 |
+> | `effective_cache_size` | **640 MB** | 640 MB | 规划器以为只有 640 MB 可用 → 选错计划 |
+> | `maintenance_work_mem` | 64 MB | 64 MB | 年结建索引偏慢 |
+> | `max_wal_size` | 512 MB | 512 MB | checkpoint 偏频 |
 >
-> `effective_cache_size = 3GB` 更是 **187%** —— 它不占内存，但**有害**：
-> 规划器以为有 3 GB 缓存可用，于是低估磁盘 I/O、选错执行计划。
+> **最要命的是 `work_mem=2MB`。** 生产只读 EXPLAIN ANALYZE 实测
+> （整本发生额聚合，60 个期间）：
 >
-> **所以生产机必须用 1.6 GB 档那一列。** 这不是「保守一点」，
-> 是照抄 4 GB 档会让 PG 在启动时就把自己算进 swap。
+> | work_mem | 执行计划 | 耗时 |
+> |---|---|---|
+> | 2 MB | `Sort Method: external merge  Disk: 1072kB` | 57.7 ms |
+> | 4 MB | `HashAggregate  Batches: 5  Memory Usage: 8241kB  Disk Usage: 240kB`（**还在溢写**） | 53.6 ms |
+> | **8 MB** | `HashAggregate`，**不溢写** | **47.4 ms** |
+> | 16 MB | 同上，无额外收益 | 47.0 ms |
+>
+> **8 MB 是消除溢写的临界点** —— 再往上只有内存代价、没有速度收益。
+>
+> ### 生效方式：**分级的，别一律重启**
+>
+> `ALTER SYSTEM` 只写配置文件。**哪些参数要重启 PG、哪些只要 reload**，
+> 由 `pg_settings.context` 决定（生产实测）：
+>
+> | context | 参数 | 生效方式 |
+> |---|---|---|
+> | `postmaster` | `shared_buffers`、`max_connections`、`autovacuum_max_workers` | **必须重启 PG**（有停机窗口） |
+> | `sighup` / `user` | `work_mem`、`effective_cache_size`、`maintenance_work_mem`、`max_wal_size`、`autovacuum_work_mem` | `SELECT pg_reload_conf();` → **零停机**（新连接取新值） |
+>
+> **本轮 `sighup`/`user` 级的参数零停机改完（只 reload）；**
+> **另外为了把每进程的连接余量还回去，`max_connections` 抬到了 40 ——
+> 它是 `postmaster` 级，需要一次 PG 重启**（已随本次上线一起做，
+> 停机窗口在发布流程内，见第九节）。
+> `shared_buffers` 与 `autovacuum_max_workers` 仍然刻意不动。
 
-### 4 GB 档（`/opt/cwq` 布局那台机）
-
-| 参数 | 建议值 | 理由 |
-|---|---|---|
-| `shared_buffers` | `1GB` | 内存的 25%。实测工作集约 200 MB，给足余量 |
-| `effective_cache_size` | `3GB` | 内存的 75%，**只给规划器做参考，不占内存** |
-| `work_mem` | `8MB` | **按连接数反推**：30 条连接 × 8 MB = 240 MB，最坏情况可控 |
-| `maintenance_work_mem` | `256MB` | 只给建索引/改表这类一次性操作 |
-| `max_connections` | `30` | 按连接预算算：`2×(5+5) + 4 + 3 = 27 ≤ 30`。**不要写 50** —— 这一档的 `work_mem=8MB` 是按 30 条连接反推的，写 50 最坏会变成 400 MB（见下面的内存预算告警） |
-| `max_wal_size` | `2GB` | Excel 导入会产生大量 WAL |
-
-### 1.6 GB 档（**当前生产机**，43.138.178.174，2026-10-24 新增）
+### 4 GB 档（**当前生产机**，43.138.178.174，2026-11-12 起）
 
 | 参数 | 建议值 | 算式 |
 |---|---|---|
-| `shared_buffers` | **`160MB`** | 10% × 1600。共享机上它是**永不回收**的常驻内存，必须小 |
-| `work_mem` | **`2MB`** | 30 连接 × 2 = 60 MB 最坏（4 GB 档的 8 MB 按比例下来） |
-| `max_connections` | **`30`** | 装得下「应用池上限 + 其它进程 + 超级用户预留」：`2×(5+5) + 4 + 3 = 27 ≤ 30`。**不能拿池上限直接跟它比** —— 见下面的「连接预算」 |
-| `maintenance_work_mem` | **`64MB`** | 夜间建索引独占；PG 峰值 = 200 + 210 + 64 ≈ 474 MB |
-| `effective_cache_size` | **`640MB`** | 40% × 1600 ≈ shared_buffers 160 + 可用页缓存 ~480 |
-| `max_wal_size` | **`512MB`** | 磁盘；2 GB 在小盘上会挤掉 `.releases` 的 dump 空间 |
-| `autovacuum_max_workers` | **`2`** | 默认 3 × `autovacuum_work_mem` 会造成尖峰 |
-| `autovacuum_work_mem` | **`32MB`** | 默认 64 MB × 3 workers = 192 MB 尖峰 |
+| `shared_buffers` | **`160MB`**（**不动**） | 库只有 **95 MB**，`blks_hit` 202 M / `blks_read` 4.7 K —— **命中率已 99.998%**。抬到 1 GB 只是把永不回收的常驻内存换成一个用不上的缓存；而且它是 `postmaster` 级，要重启 PG 才生效 |
+| `work_mem` | **`8MB`** | **实测临界点**：2 MB 落盘排序（`external merge Disk: 1072kB`）、4 MB 仍溢写 240 kB、8 MB 起 HashAggregate 不溢写（57.7 → 47.4 ms）。最坏 40 连接 × 8 MB × `hash_mem_multiplier` 2 = **640 MB** |
+| `max_connections` | **`40`**（**本轮从 30 抬上来**） | 见下面「为什么 `max_connections` 抬到 40 而不是 50」 |
+| `maintenance_work_mem` | **`256MB`** | 年结建索引 / VACUUM 一次性独占；4 GB 机器放得下。`sighup` 级，零停机 |
+| `effective_cache_size` | **`2GB`** | 规划器的**参考值**，不占内存。60% × 3729 ≈ 2 GB。原来的 640 MB 是 1.6 GB 时代的值 —— 规划器以为只有那么多缓存可用，会低估索引扫描的可信度 |
+| `max_wal_size` | **`2GB`** | 磁盘 51 G 可用；减少 checkpoint 频率。`sighup` 级 |
+| `autovacuum_max_workers` | **`2`**（**不动**） | `postmaster` 级，要重启 PG |
+| `autovacuum_work_mem` | **`64MB`** | `sighup` 级，零停机可改 |
 | `max_parallel_workers` | **`4`** | PG 默认 8；每个并行 worker 独立吃 `work_mem` |
 | `max_parallel_workers_per_gather` | **`2`** | 每个并行 worker 独立吃 `work_mem` |
+
+> ### 为什么 `max_connections` 抬到 40，而不是 50
+>
+> **先说清楚它不是为了「多扛并发」。** 实测证据表明连接数从来不是瓶颈：
+>
+> * 生产常态只有 **4 条 idle + 1 条 active** 连接；真实并发不到 5 个请求
+>   （峰值 ~13 rps，单请求 50 ms 量级）；
+> * 本节第二节实测：**池放大到 20+20 反而慢 27%** —— 连接数不是瓶颈，
+>   更多并发只会让更多查询去抢 PG 的同一批 buffer。
+>
+> 抬它的理由是**算术**：worker 从 2 抬到 4 之后，30 个槽要分给 4 个进程，
+> 扣掉 3 个超级用户预留和 4 个其它进程的预留，普通角色只剩 **23** 个可用 ——
+> **每人 5 条**，而每进程真实需要 7 条（第三节末那张表）。
+> 少的那 2 条不会自己消失：它们变成「排队 5 秒然后 503」，
+> 也就是**自己给自己制造瓶颈**。抬到 40 之后普通角色可用 37，
+> 应用侧 4 × 7 = 28 + 其它进程 4 = 32，**余 5 槽**。
+>
+> **为什么不是 50**：50 需要多占的内存更多，而**用不上的槽就是纯浪费** ——
+> 第二节那个实测就是教训：连接越多，抢 buffer 越激烈。40 已经把
+> 「4 worker × 每进程 7 条」这条真实需求盖住，还留 5 槽给备份 / 看门狗
+> / `pg_dump` 的突发。**再往上就是为不存在的问题花内存。**
+>
+> 什么时候该回头再抬？当**实测并发真的顶到 20 个请求以上**，
+> 或者连接预算这条等式开始报警（护栏测试变红）时 —— 那时把
+> `config.py` 的 `db_max_connections`、`.env.example` 的池参数与本文件的
+> ALTER SYSTEM **三处一起**改，再排一次重启窗口。
 
 #### 连接预算：这条等式少算任何一项都会重现 2026-11-08 的 500
 
@@ -154,7 +256,8 @@ FATAL: remaining connection slots are reserved for roles with the SUPERUSER attr
 ≤ max_connections                         ← 实际生效值
 ```
 
-当前取值：`2 × (5 + 5) + 4 + 3 = 27 ≤ 30`，余量 3。
+当前取值：`4 × (4 + 3) + 4 + 3 = 35 ≤ 40`（普通角色可用 37，应用侧 32，
+**余 5 槽**）。
 
 **判据不能只看 `max_connections` 生效值**，要看普通角色的**可用槽位**：
 
@@ -172,42 +275,68 @@ sudo -u postgres psql -d cwq -Atc "
 **内存不是这条式子的限制。** 2026-11-08 实测（PSS 口径，不是 RSS ——
 RSS 会把 `shared_buffers` 在每个 backend 上重复计一遍）：PG 全部进程合计
 **103 MB**，空闲 client backend 每个 **1~5 MB**，主机可用 **793 MB**。
-`max_connections` 从 30 提到 50 也只要多占 40~100 MB。
+`max_connections` 从 30 提到 40 也只多占十几 MB。
 **限制在应用侧别把池开到装不下**，不在机器。
 
 
-**改完必须重启 PG**（`ALTER SYSTEM` 只改配置文件；而且这台机上的 PG
-**不在容器里** —— 完整改法与判据见第十一节）：
+**这一批怎么生效（2026-11-12 起按 `pg_settings.context` 分档，不再一律重启）：**
 
 ```bash
 # ⚠️ 用宿主机 psql，不是 docker exec —— 这台机上没有名为 cwq-pg 的容器
 # ⚠️ 路径里的 16 是当前生产机（43.138.178.174）的 PG 大版本
 sudo -u postgres /usr/lib/postgresql/16/bin/psql -d cwq -c "
-ALTER SYSTEM SET shared_buffers='160MB';
-ALTER SYSTEM SET work_mem='2MB';
-ALTER SYSTEM SET max_connections='30';
-ALTER SYSTEM SET maintenance_work_mem='64MB';
-ALTER SYSTEM SET effective_cache_size='640MB';
-ALTER SYSTEM SET max_wal_size='512MB';
-ALTER SYSTEM SET autovacuum_max_workers='2';
-ALTER SYSTEM SET autovacuum_work_mem='32MB';
+ALTER SYSTEM SET shared_buffers='160MB';          -- postmaster，要重启 PG
+ALTER SYSTEM SET work_mem='8MB';                  -- sighup，reload 即生效
+ALTER SYSTEM SET max_connections='40';            -- postmaster，要重启 PG
+ALTER SYSTEM SET maintenance_work_mem='256MB';    -- sighup
+ALTER SYSTEM SET effective_cache_size='2GB';      -- sighup
+ALTER SYSTEM SET max_wal_size='2GB';              -- sighup
+ALTER SYSTEM SET autovacuum_max_workers='2';      -- postmaster，要重启 PG
+ALTER SYSTEM SET autovacuum_work_mem='64MB';      -- sighup
 ALTER SYSTEM SET max_parallel_workers=4;
 ALTER SYSTEM SET max_parallel_workers_per_gather=2;"
+
+# 只改了 sighup/user 级的 → 零停机（新连接取新值）：
+sudo -u postgres /usr/lib/postgresql/16/bin/psql -d cwq -c "SELECT pg_reload_conf();"
+
+# 本轮 max_connections 也改了（postmaster 级）→ 这一次必须重启 PG：
+sudo -u postgres /usr/lib/postgresql/16/bin/psql -d cwq -c "SELECT pg_reload_conf();"
+sudo systemctl restart postgresql
 ```
 
-### 1.6 GB 机器的内存预算（改完之后）
+**本轮 `max_connections` 改了，所以这一次要重启 PG**（停机窗口几秒，
+应用侧 `pool_pre_ping` 会自动重建死连接）。
+`shared_buffers` 与 `autovacuum_max_workers` 仍然**刻意没动** ——
+前者已经 99.998% 命中，后者改了也只是给 autovacuum 多两个 worker。
 
-| 组件 | 稳态 MB | 依据 |
+### 4 GB 机器的内存预算（2026-11-12 实测）
+
+**整机实测**（`free -m` + `ps` 按 RSS 汇总）：
+
+| 组件 | 实测 MB | 依据 |
 |---|---|---|
-| OS + 宝塔面板 + sshd + cron | 200 | 宝塔自跑 PHP/MySQL，需实测 |
-| 页缓存（可回收） | 150 | 给 PG 缓存外的查询留底 |
-| nginx（master + 2 worker，含另 11 个子域） | 40 | 每连接约 50 KB |
-| Docker 容器 ×3 | **待实测** | `docker stats --no-stream` —— 这一格是整个预算里最不确定的 |
-| uvicorn 父进程 | 28 | 本文第一节 |
-| uvicorn worker ×2 | 208 | 2 × 104 MB（延迟导入后） |
-| 账簿聚合缓存 ×2 worker | 18 | `LEDGER_CACHE_MOVES_MAXSIZE=64` × 0.14 MB × 2（见下） |
-| PostgreSQL（按 1.6 GB 档参数） | 300 | 见上表算式 |
-| **合计（不含 Docker）** | **948** | 1600 − 948 = **652 MB** 给 Docker 与发版尖峰 |
+| uvicorn 父进程 | 29.4 | `ps` RSS |
+| uvicorn worker ×2（当时） | 369 | 2 × 184.5 |
+| PostgreSQL | 288 | RSS，含 shared_buffers 160 |
+| nginx（master + 4 worker） | 44 | |
+| OS + 腾讯云 agent + journald | ~310 | YunJing / barad / tat_agent |
+| **合计（已用）** | **~1040** | 整机 3729 MiB，**available 2928 MiB，swap 已用 0** |
+
+> **这台机现在没有 Docker**（`docker ps` 为空），也不再跑另外 11 个子域 ——
+> 1.6 GB 时代那张预算表里的「Docker 容器 ×3」和「另 11 个子域」两格
+> **已经不存在**，它们当时是整张表里最不确定的两格。
+
+**API 的 cgroup 上限另算**（`MemoryHigh=1152M` / `MemoryMax=1536M`）——
+那是**上限**不是预分配，实际用多少占多少。抬到 4 worker 之后的最坏叠加：
+
+| 项 | MB |
+|---|---|
+| API 稳态（4 worker） | **767**（实测每 worker 184.5 + 父进程 29.4） |
+| API 峰值（4 worker） | **~920**（实测峰值比稳态高 20%） |
+| PG 抬 `work_mem` 后最坏 | 288 + 640（40 × 8 MB × 2）+ 256（maintenance）+ 128（autovacuum）≈ **1310** |
+| nginx | 50 |
+| 系统 + 腾讯云 agent | 400 |
+| **最坏叠加** | **3296 < 3729** ✅ 余 433 MB 给页缓存 |
 
 > 账簿聚合缓存这一格 2026-10-24 从 48 MB 降到 22 MB，2026-11-08 又改成 18 MB：
 > 迁移 `0051_period_data_version` 之后 `moves` **按会计期间分键**，
@@ -217,15 +346,23 @@ ALTER SYSTEM SET max_parallel_workers_per_gather=2;"
 
 ### 为什么 `work_mem` 要按连接数反推
 
-`work_mem` 是**每个排序/哈希节点**的额度，30 条连接同时各跑一个报表聚合就是
-30 份。默认 4MB × 30 = 120 MB 尚可，但一旦调大到 64MB 就是 1.9 GB ——
+`work_mem` 是**每个排序/哈希节点**的额度，40 条连接同时各跑一个报表聚合就是
+40 份。默认 4MB × 40 = 160 MB 尚可，但一旦调大到 64MB 就是 2.5 GB ——
 **在 4 GB 机器上直接把 PG 推到 swap**。这正是「调大 work_mem 提升查询」
-最常见的翻车方式。在 1.6 GB 机器上同理：2 MB × 30 = 60 MB 才是能兜住的数。
+最常见的翻车方式。
 
-> ⚠️ 4 GB 档那张表里 `work_mem=8MB` 与 `max_connections=50` **自身矛盾**：
-> 正文按 30 条连接算 240 MB，表里的 50 会让最坏情况变成 400 MB。
-> 那一格现在已改成 **30**，与第四节「连接预算」的等式一致
-> （`2×(5+5) + 4 + 3 = 27 ≤ 30`）。
+**当前是 8 MB**（40 连接 × 8 MB × `hash_mem_multiplier` 2 = 最坏 640 MB）。
+它不是「按比例从 8 MB 降下来」的 —— 是**实测出来的临界点**：2 MB 落盘排序、
+4 MB 仍溢写、8 MB 才不溢写（见上面第四节开头那张表）。再往上只有内存代价、
+没有速度收益。
+
+> ⚠️ 调 `work_mem` 时最容易漏掉的是 **`hash_mem_multiplier`（默认 2）**：
+> 它专管哈希节点，于是哈希聚合的真实额度是 `work_mem × 2`。
+
+> ⚠️ 4 GB 档那张表里的 `max_connections` 与正文要**对得上**：
+> 正文按 40 条连接算 640 MB，表里的连接数一改，内存预算那一格就得跟着改。
+> 现在表里是 **40**，与第四节「连接预算」的等式一致
+> （`4×(4+3) + 4 + 3 = 35 ≤ 40`）。
 
 ### 验证方法
 
@@ -498,6 +635,10 @@ nginx -t && systemctl reload nginx    # 宝塔上用 nginx -s reload
 > （约 1.9 GB，取整按 1.6 GB 档配）、`oom_kill=0`。
 > **先量再改** —— 别把别的机器的数搬过来。
 >
+> **2026-11-12 变更：生产机已升级为 4 核 4G**（`nproc=4`、`Mem total 3729 MB`、
+> swap 1 GiB **已用 0**），且**只跑这一个站点**（无 Docker、无另外 11 个子域）。
+> 下面 11.1 的参数值按新规格重算过。
+>
 > **2026-11-01 变更：本机已配置 1 GB swap**（`/swapfile`）—— 详见 §11.7。
 > 此前这里记的是「无 swap」：该机从换机（2026-10-24）起一直是**零交换区**。
 >
@@ -507,7 +648,7 @@ nginx -t && systemctl reload nginx    # 宝塔上用 nginx -s reload
 > 当前生产机是 **Debian 13 + PG 16 + `/www/wwwroot/acct.xins.live`**，
 > 规格与下表一致，下面各条按新机复核过。
 
-### 11.1 PostgreSQL 换成 1.6 GB 档
+### 11.1 PostgreSQL 参数（2026-11-12 起按 4 GB 档）
 
 **⚠️ 这台机的 PG 不在 Docker 里。** 生产机跑的是 **Debian/Ubuntu 打包的
 宿主机 PostgreSQL 16**（`/usr/lib/postgresql/16/bin/postgres -D /var/lib/postgresql/16/main`），
@@ -515,29 +656,23 @@ nginx -t && systemctl reload nginx    # 宝塔上用 nginx -s reload
 **没有名为 `cwq-pg` 的容器** —— `docker exec cwq-pg psql` 照抄会直接报
 `No such container`。
 
-2026-10-24 在**当前生产机**上实测的**实际生效值**与第四节「1.6 GB 档」的对照：
+2026-11-12 在**当前生产机**上实测的**实际生效值**与第四节「4 GB 档」的对照：
 
-| 参数 | 实测值 | 1.6 GB 档目标 | 要不要改 |
+| 参数 | 实测值（改之前） | 4 GB 档目标 | 要不要改 |
 |---|---|---|---|
-| `shared_buffers` | 20 MB | 160 MB | ⚠️ 偏低但可用（PG 16 默认；新机实测 2 GB 内存下够用，见下注） |
-| `work_mem` | 2 MB | 2 MB | ✅ 已达标 |
-| `max_connections` | 30 | 30 | ✅ 已达标（**还要单独核一遍普通角色可用槽位**：30 − 3 预留 = 27，见第四节「连接预算」） |
-| `maintenance_work_mem` | 64 MB | 64 MB | ✅ 已达标 |
-| `effective_cache_size` | 640 MB | 640 MB | ✅ 已达标 |
-| `max_wal_size` | 512 MB | 512 MB | ✅ 已达标 |
+| `shared_buffers` | 160 MB | 160 MB | ✅ 不动 —— 库只有 95 MB，已 100% 命中；且 `postmaster` 级，改它要重启 PG |
+| `work_mem` | **2 MB** | **8 MB** | ⚠️ **改** —— 2 MB 会落盘排序（`external merge Disk: 1072kB`），8 MB 是消除溢写的临界点（57.7 → 47.4 ms） |
+| `max_connections` | 30 | **40** | ⚠️ **改** —— 4 个 worker × 每进程 7 条 = 28，加其它进程预留 4 = 32，普通角色可用 37（40 − 3 预留）；30 的话每人只有 5 条，**装不下**（`postmaster` 级，要重启 PG） |
+| `maintenance_work_mem` | 64 MB | **256 MB** | ⚠️ **改** —— 年结建索引快 |
+| `effective_cache_size` | **640 MB** | **2 GB** | ⚠️ **改** —— 640 MB 是 1.6 GB 时代的值，规划器以为只有那么多缓存可用 |
+| `max_wal_size` | 512 MB | **2 GB** | ⚠️ **改** —— 磁盘 51 G 可用 |
+| `autovacuum_max_workers` | 2 | 2 | ✅ 不动（`postmaster` 级） |
+| `autovacuum_work_mem` | 32 MB | **64 MB** | ⚠️ **改** |
+| `max_parallel_workers` | 4 | 4 | ✅ 不动 |
+| `max_parallel_workers_per_gather` | 2 | 2 | ✅ 不动 |
 | `min_wal_size` | 80 MB | 80 MB | ✅ 可不动 |
-| `autovacuum_max_workers` | 2 | 2 | ✅ 已达标 |
-| `autovacuum_work_mem` | 32 MB | 32 MB | ✅ 已达标 |
-| `max_parallel_workers` | 4 | 4 | ✅ 已达标 |
-| `max_parallel_workers_per_gather` | 2 | 2 | ✅ 已达标 |
 | `checkpoint_timeout` | 300 s | 300 s | ✅ 可不动 |
 | `random_page_cost` | 4 | 4 | ✅ 可不动（SSD 调 1.1 收益不确定，先不动） |
-
-> **`shared_buffers` 只有 20 MB 这件事**：PG 16 的默认值比 1.6 GB 档的
-> 160 MB 更保守。当前生产机实测 2 GB 内存、且**不再与 11+ 子域共用**
-> （旧机那种「同机跑 19 个站点」的压力已经没有了），20 MB 实测够用。
-> 若日后发现查询计划变差、或命中率掉下来，再按上面的 `ALTER SYSTEM`
-> 提到 160 MB —— 改法见本节下方（把路径里的 15 换成 16）。
 
 改法（`ALTER SYSTEM` 写进 `postgresql.auto.conf`，优先级高于
 `postgresql.conf`，且不动主配置文件）：
@@ -547,41 +682,54 @@ nginx -t && systemctl reload nginx    # 宝塔上用 nginx -s reload
 # ⚠️ 路径里的 16 是当前生产机的 PG 大版本（15 是已下线旧机的）
 sudo -u postgres /usr/lib/postgresql/16/bin/psql -d cwq -c "
 ALTER SYSTEM SET shared_buffers='160MB';
-ALTER SYSTEM SET work_mem='2MB';
-ALTER SYSTEM SET max_connections='30';
-ALTER SYSTEM SET maintenance_work_mem='64MB';
-ALTER SYSTEM SET effective_cache_size='640MB';
-ALTER SYSTEM SET max_wal_size='512MB';
+ALTER SYSTEM SET work_mem='8MB';
+ALTER SYSTEM SET max_connections='40';
+ALTER SYSTEM SET maintenance_work_mem='256MB';
+ALTER SYSTEM SET effective_cache_size='2GB';
+ALTER SYSTEM SET max_wal_size='2GB';
 ALTER SYSTEM SET autovacuum_max_workers='2';
-ALTER SYSTEM SET autovacuum_work_mem='32MB';
+ALTER SYSTEM SET autovacuum_work_mem='64MB';
 ALTER SYSTEM SET max_parallel_workers=4;
 ALTER SYSTEM SET max_parallel_workers_per_gather=2;"
 ```
 
-**其中 5 个参数必须重启 PG 才生效**（`shared_buffers` / `max_connections` /
-`max_wal_size` / `max_parallel_workers` / `autovacuum_max_workers`），
-其余是 `SIGHUP` 级 —— 所以**必须重启，不能只 reload**：
+**这一批里 `sighup`/`user` 级的只需要 reload；`max_connections` 是
+`postmaster` 级，要重启 PG。** 2026-11-12 起按 `pg_settings.context` 分级：
+
+| context | 参数 | 生效方式 |
+|---|---|---|
+| `postmaster` | `shared_buffers`、`max_connections`、`autovacuum_max_workers` | 重启 PG |
+| `sighup` / `user` | `work_mem`、`effective_cache_size`、`maintenance_work_mem`、`max_wal_size`、`autovacuum_work_mem` | `pg_reload_conf()` |
+
+**本轮 `sighup`/`user` 级的零停机，`max_connections` 要一次重启 PG**：
 
 ```bash
-# 重启前先记下当前连接数，确认降到 30 不会把现有连接挤掉
-sudo -u postgres /usr/lib/postgresql/16/bin/psql -d cwq -tAc \
-  "select count(*) from pg_stat_activity;"
-systemctl restart postgresql
+sudo -u postgres /usr/lib/postgresql/16/bin/psql -d cwq -c "SELECT pg_reload_conf();"
+# reload 只影响**新连接**；已有会话继续用旧值。
+# psql 每次都是新连接，所以下面这条直接看就是新值。
+sudo systemctl restart postgresql
 ```
-
-> **重启 PG 会断开 API 的连接池。** 池带 `pool_pre_ping`，重连是自动的；
-> 但重启窗口内（几秒）接口会 500。**在低峰期做**，重启后立刻按 11.5 的判据
-> 确认 API 自己爬起来了 —— 如果没爬起来，`systemctl restart cwq-api`
-> （那不是故障，是池没恢复）。
 
 **判据**：
 
 ```bash
 sudo -u postgres /usr/lib/postgresql/16/bin/psql -d cwq -c \
-  "SHOW shared_buffers; SHOW work_mem; SHOW max_connections; SHOW effective_cache_size;"
-# 期望：160MB / 2MB / 30 / 640MB
+  "SHOW shared_buffers; SHOW work_mem; SHOW max_connections; SHOW effective_cache_size; SHOW maintenance_work_mem; SHOW max_wal_size;"
+# 期望：160MB / 8MB / 40 / 2GB / 256MB / 2GB
 systemctl show postgresql -p ActiveState        # active
+
+# 还要看有没有落盘排序（落盘 = work_mem 还是不够）
+sudo -u postgres /usr/lib/postgresql/16/bin/psql -d cwq -c \
+  "EXPLAIN (ANALYZE, BUFFERS) <整本发生额聚合>;" | grep -iE "Sort Method|Disk Usage"
+# 期望：没有 external merge、没有 Disk Usage
 ```
+
+> **重启 PG 会断开 API 的连接池**。池带 `pool_pre_ping`，重连是自动的；
+> 但重启窗口内（几秒）接口会 500。**在低峰期做**，重启后立刻按 11.5 的判据
+> 确认 API 自己爬起来了 —— 如果没爬起来，`systemctl restart cwq-api`
+> （那不是故障，是池没恢复）。
+> `shared_buffers` / `autovacuum_max_workers` 仍然是 `postmaster` 级，
+> 但这一轮**刻意不动**它们。
 
 ### 11.2 systemd 单元
 
@@ -620,12 +768,14 @@ systemctl daemon-reload && systemctl restart cwq-api
 ```
 
 > **发布顺序是硬约束：先发代码，后装这一段。**
-> `MemoryHigh=640M`、`MemoryMax=768M` 是按 **2026-11-01** 当前 2 GB 单项目主机的实测调整的：
-> API 历史峰值约 **443 MB**，整机可用内存约 **1.1 GB**。
-> 这样整本发票预览不会在正常峰值阶段就被 `memory.high` 节流，
-> 同时给批量发票渲染留出峰值空间，并保留整机余量。
-> unit 一装上就会把正在跑的旧版本节流掉，表现为「发版后接口变慢」，
-> 而根因是「上限按新代码的数定的，却先套在了旧代码上」。
+> `MemoryHigh=1152M`、`MemoryMax=1536M` 是按 **2026-11-12** 4 核 4G 单项目主机的
+> 实测算的：4 worker 稳态 **767 MB**、峰值 **~920 MB**（每 worker 实测 184.5 MB，
+> 父进程 29.4 MB）。旧的 640M/768M 在 4 个 worker 下**必炸** ——
+> 光稳态 767 MB 就已经贴着 768M，峰值 920 MB 必然越线 → cgroup OOM →
+> `OOMPolicy=kill` → 整个单元被杀 → `StartLimitBurst=5/300s` 下变成
+> 5 分钟 5 轮重启风暴。
+> unit 一装上就会套到**正在跑的旧版本**上，所以代码与 `.env`
+> （`CWQ_API_WORKERS` / 池参数）必须**同时**就位 —— 详见第三节的配套表。
 
 ### 11.3 logrotate
 
@@ -664,12 +814,13 @@ logrotate -d /etc/logrotate.d/cwq-api
 
 ### 11.4 `.env`：三项建议显式写上
 
-生产机当前的 `.env` **已经有的**：`CWQ_API_WORKERS=2`、
+生产机当前的 `.env` **已经有的**：`CWQ_API_WORKERS=2`（2026-11-12 改成 **4**）、
+`DB_POOL_SIZE=5` / `DB_POOL_MAX_OVERFLOW=5`（2026-11-12 改成 **4 / 3**）、
 `LEDGER_CACHE_MAXSIZE=16`、`LEDGER_CACHE_TTL_SECONDS=60`、
 `CWQ_BACKUP_WORK_DIR=…/backups/work`（已是推荐值）、
 `INVOICE_STORAGE_DIR=…/backend/data/invoices`。
 
-**下面三项在代码里都有默认值，不配也能正常工作**
+**下面这几项在代码里都有默认值，不配也能正常工作**
 （`ledger_cache_moves_maxsize=64`、`CWQ_API_MAX_CONCURRENCY=32`、
 `CWQ_API_MAX_REQUESTS=2000`）。**建议显式写上**，理由是「配置文件要能读出
 当前生效值」，而不是「不配就会出错」：
@@ -683,14 +834,17 @@ CWQ_API_MAX_REQUESTS_JITTER=200
 
 `CWQ_API_MAX_CONCURRENCY` 是**每进程**的，它数的是**开着的 socket**，
 不是「在途请求」：uvicorn 的判据是 `len(self.connections) >= limit`，
-而空闲的 keep-alive 连接照样在集合里。上游 nginx 配了 `keepalive 32`
-（`deploy/nginx/*.conf`），所以这个值**必须不低于 32** —— 曾经试过 10，
+而空闲的 keep-alive 连接照样在集合里。上游 nginx 配了 `keepalive 8`
+（`deploy/nginx/*.conf`），所以这个值**必须不低于 8** —— 曾经试过 10，
 一波突发之后挂在池里的空闲连接会把正常请求打成 503。
 
 > 它是 **fd 与内存的安全网**，不负责保护数据库。那件事由
-> `DB_POOL_SIZE + DB_POOL_MAX_OVERFLOW`（每进程 10）加 `DB_POOL_TIMEOUT`
+> `DB_POOL_SIZE + DB_POOL_MAX_OVERFLOW`（每进程 7）加 `DB_POOL_TIMEOUT`
 > （5 秒，超时转 503）精确负责。2026-11-08 的教训是「池的上限超过了 PG 的
-> 可用槽」（2 × (5+10) = 30 > 27），不是「这个值该小」。
+> 可用槽」，不是「这个值该小」。
+>
+> **2026-11-12 的连接预算**：`4 × (4 + 3) + 4 + 3 = 35 ≤ 40`，
+> 普通角色可用 40 − 3 = 37，应用侧 32，**余 5 槽**。
 >
 > **MCP 的 SSE 连接会长期占住一个名额**（nginx 侧读超时 360 s）。
 
@@ -709,11 +863,11 @@ curl -fsS https://acct.xins.live/api/health && echo   # 公网
 
 # 启动参数（应当能看到四道护栏）
 ps -eo args | grep '[u]vicorn app.main:app'
-#   期望：--workers 2 --timeout-keep-alive 60
+#   期望：--workers 4 --timeout-keep-alive 60
 #         --limit-concurrency 32 --limit-max-requests 2000
 #         --limit-max-requests-jitter 200 --no-access-log
 #
-#   判据：--limit-concurrency 必须 **≥ nginx upstream 的 keepalive**（32）——
+#   判据：--limit-concurrency 必须 **≥ nginx upstream 的 keepalive**（8）——
 #   它数的是开着的 socket，空闲 keep-alive 连接也占名额。数据库那一侧的保护
 #   由 DB_POOL_TIMEOUT=5（超时转 503）负责，不靠这个值。
 
@@ -721,7 +875,7 @@ ps -eo args | grep '[u]vicorn app.main:app'
 sudo -u postgres psql -d cwq -Atc "
   select current_setting('max_connections')::int
        - current_setting('superuser_reserved_connections')::int"
-#   期望：27。应用侧上限 2×(5+5) + 其它进程 4 = 24 ≤ 27，余 3
+#   期望：37。应用侧上限 4×(4+3) + 其它进程 4 = 32 ≤ 37，余 5
 ```
 
 ### 11.6 ~~给 3 个 Docker 容器设内存上限~~ —— **撤回**

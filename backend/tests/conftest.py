@@ -148,6 +148,20 @@ os.environ["JWT_SECRET"] = "test-secret-not-for-production"
 os.environ["APP_ENV"] = "test"
 os.environ["DB_ECHO"] = "false"
 
+# **测试池不继承生产值。**
+#
+# 生产池是按「worker 数 × 每进程上限」与 PG 的 max_connections 一起算出来的
+# （见 config.py 里 db_pool_size 的注释），改成什么数取决于生产机几核。
+# 而测试是**单进程**跑 8 路并发请求（tests/test_audit_fix_login_failure_counter.py
+# 测的是「并发下失败计数一个都不丢」），那 8 路必须同时拿到连接 ——
+# 继承生产池的话，生产把池一收，这条用例就卡在 pool_timeout 里排队，
+# 然后超时、断言失败。**那条用例要测的是并发下的计数，不是生产的池有多大。**
+#
+# 20 条（10 + 10）够 8 路并发，xdist 两个进程也才 40 条，远低于本地 PG 的
+# 上限；而且 SQLAlchemy 的池是懒建连的，跑不满也不会真开 20 条。
+os.environ["DB_POOL_SIZE"] = "10"
+os.environ["DB_POOL_MAX_OVERFLOW"] = "10"
+
 from fastapi.testclient import TestClient  # noqa: E402
 from sqlalchemy import create_engine, select, text, update  # noqa: E402
 

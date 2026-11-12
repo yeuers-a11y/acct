@@ -116,7 +116,18 @@ class Settings(BaseSettings):
     # 下面那几个 PG 侧的数是**声明值**：必须与 ``deploy/tuning.md`` 里
     # ``ALTER SYSTEM SET max_connections`` 写的那个一致。
     # 改了 PG 那边就要改这里（测试会盯住两边对不对得上）。
-    db_max_connections: int = 30
+    #
+    # **2026-11-12：30 → 40。** 抬它的理由是「worker 从 2 抬到 4 之后，
+    # 每进程该分到的连接数反而变少了」—— 4 个 worker 分 30 个槽，
+    # 扣掉 3 个超级用户预留、4 个其它进程的预留，只剩 23 个可用，
+    # 摊到 4 个进程是**每人 5 条**，而每进程的实际需求是 7 条（见下面
+    # db_pool_max_overflow 的注释）。少的那 2 条不会自己消失 ——
+    # 它变成「排队 5 秒然后 503」，也就是自己给自己造瓶颈。
+    #
+    # 代价是一次 PG 重启（postmaster 级参数，只能重启生效）。
+    # 内存不是问题：实测空闲 client backend 只有 1~5 MB PSS，
+    # 40 个槽最坏情况也就多几百 MB，而机器有 3.7 GB。
+    db_max_connections: int = 40
     db_superuser_reserved_connections: int = 3
     # **除了 API 之外，还有谁在建连。** 下面这几个各自 import
     # ``app.core.db`` 的 engine —— 也就是**各自一套池**：
@@ -146,7 +157,12 @@ class Settings(BaseSettings):
     #   生产 PSS 口径）空闲的 client backend 只有 1~5 MB PSS，整个 PG 才
     #   103 MB，而主机还有 793 MB 可用，所以**内存不是限制**。
     #   真正的限制是上面那条不等式。
-    db_pool_size: int = 5
+    #
+    # **2026-11-12：5 → 4。** 抬 worker 数之后每进程能分到的槽变少了，
+    # 池跟着收，但**收得比需求狠**：下面数过，每进程真实需要 7 条
+    # （4 路 claim + 1 条插件心跳 + 1~2 条请求），收成 5 条会让
+    # 「4 路 claim 撞上一条请求」这种时刻排队 5 秒然后 503。
+    db_pool_size: int = 4
     # 单进程允许超出的**临时**连接数。
     #
     # **从 10 改成 5 的理由**：应用侧上限要能在**不动 PG** 的前提下装进
@@ -158,7 +174,24 @@ class Settings(BaseSettings):
     # 是**直接关闭**、不回池的。把 max_overflow 调大等于把「复用连接」
     # 换成「反复建连」，而建连要走 TCP + 认证往返，比复用贵一个量级 ——
     # 也就是说这条参数调到很大时，它会同时把并发能力和连接效率都换掉。
-    db_pool_max_overflow: int = 5
+    #
+    # **2026-11-12：worker 2 → 4 之后这一对定成 4 + 3（每进程 7 条）。**
+    # 每进程 7 条是**数出来的**，不是拍的：
+    #   · 4 条 —— 调度 tick 的 4 路 claim（``MAX_PARALLEL_CLAIMS``），
+    #     跑在同一个 worker 里（``api/scheduler.py`` 的 BackgroundTask）；
+    #   · 1 条 —— 插件心跳线程（``app/plugins/loader.py`` → ``workers.py``
+    #     的 ``_heartbeat``），它跑在 worker 进程里，**共用这一个池**；
+    #   · 1~2 条 —— 用户请求。uvicorn 的同步 endpoint 走线程池，
+    #     所以一个 worker 里可以有多个请求同时在飞（实测生产流量
+    #     中位数 1 请求/分钟、峰值 653 请求/分钟，并发极低）。
+    # 4 + 1 + 2 = 7，余量留给偶发的租约续期线程。
+    #
+    # 预算：4 × (4 + 3) = 28，加其它进程预留 4 = 32 ≤ 37
+    # （PG 侧 40 − 3 个超级用户预留），余 5 槽。
+    # **这轮把 PG 的 max_connections 从 30 抬到了 40**（postmaster 级，
+    # 要重启 PG）：否则 4 个 worker 分 23 个可用槽，每人只有 5 条，
+    # 正好装不下上面数出来的 7 条。
+    db_pool_max_overflow: int = 3
     # 从池里等一个连接的最长秒数。默认 30 = QueuePool 默认。
     #
     # **从 30 改成 5 的理由**：过载要**快速失败**，不能挂起。

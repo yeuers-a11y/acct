@@ -5,10 +5,10 @@ Wants=postgresql.service
 # ---------------------------------------------------------------------------
 # 重启风暴闸（2026-10-24 性能审计补上）
 # ---------------------------------------------------------------------------
-# **默认的 5 次 / 10 秒对一台 1.6 GB 的机器是灾难性的。**
+# **默认的 5 次 / 10 秒对一台内存有限、CPU 不多的机器是灾难性的。**
 #
 # 记忆吃满 → 进程被杀 → systemd 拉起来 → 进程又吃满 → 再被杀 ——
-# 每 3 秒一轮，每一轮都要：fork 两个 worker、重新导入框架、重新建连接池、
+# 每 3 秒一轮，每一轮都要：fork worker、重新导入框架、重新建连接池、
 # 跑一次 schema 预检。CPU 与磁盘 I/O 全耗在这上面，**而真正的服务一次都没起来**。
 #
 # 收紧成「5 分钟内最多 5 次」之后：偶发的一次崩溃仍然会自动恢复（5 次以内），
@@ -25,8 +25,17 @@ Type=simple
 User=cwq
 Group=cwq
 WorkingDirectory=/opt/cwq/backend
-# worker 进程数。**默认值 = 2**，与这里原来写死的 `--workers 2` 完全一致 ——
-# 这次只是让它可配，容量要不要动是另一件事（要拿 CPU 核数与并发数据说话）。
+# worker 进程数。**默认值 = 4**（2026-11-12 从 2 抬上来）——
+# 生产机从 2 核 2G 升到 4 核 4G 之后，2 个 worker 只用到一半 CPU。
+# 真实流量很低（每天几百个请求），抬 worker 数买的**不是吞吐，是隔离**：
+# 一次 CPU 密集的导入/发票解析不再占住一半的服务能力。
+#
+# **这个数必须与 `.env` 里的 DB_POOL_SIZE/DB_POOL_MAX_OVERFLOW 一起看。**
+# 连接预算是
+#     进程数 × (pool_size + max_overflow) + 其它进程预留 + superuser 预留槽
+#     ≤ max_connections
+# 4 个 worker 配每进程 7 条连接（4+3）才是 28 + 4 + 3 = 35 ≤ 40。
+# 改这个数而不改池参数，就是 2026-11-08 那次生产 500 的复刻。
 #
 # 为什么写成变量而不是把它留在 ExecStart 里：同一个数在 deploy/systemd 和
 # backend/Dockerfile 里各写死一份，改一处忘一处就会出现「systemd 4 个、
@@ -42,7 +51,7 @@ WorkingDirectory=/opt/cwq/backend
 # 名字带 CWQ_ 前缀是为了和 .env 里其它应用侧配置区分开：这个变量是
 # **给 systemd 读的**，config.py 里没有、也不应该有对应字段（Python 那边
 # 读不到它，留一个读不到的配置项比没有更危险）。
-Environment=CWQ_API_WORKERS=2
+Environment=CWQ_API_WORKERS=4
 EnvironmentFile=/opt/cwq/backend/.env
 Environment=TZ=Asia/Shanghai
 # 只做一件事：把「.env 里把这一项清空了」这种手滑，从「uvicorn 收到空的
@@ -92,29 +101,36 @@ RestartSec=10
 # 这与本文件 ExecStartPre 那段注释里描述的「服务挂了但端口还在」是同一类
 # 故障，只是触发原因不同。
 OOMPolicy=kill
-# **CPUWeight=50**：这台机同时跑着另外 11 个子域与 3 个 Docker 容器，
-# API 不是唯一的乘客。CPUWeight 只在**竞争**时按权重分配，机器空闲时
-# 仍然把 CPU 全给它 —— 所以它不影响本服务的独占性能，只在抢的时候让路。
+# **CPUWeight=100**（2026-11-12 从 50 抬上来）。
+#
+# **原来那个 50 的前提已经没了。** 原注释写的是「这台机同时跑着另外
+# 11 个子域与 3 个 Docker 容器，API 不是唯一的乘客」——
+# 2026-11-12 实测：那台机现在只跑 acct.xins.live 一个站点，
+# `docker ps` 是空的，除腾讯云的几个 agent 之外没有别的业务进程。
+# 留着 50 就是让一个已经失效的前提继续生效：systemd 按权重在**同级单元**
+# 之间分 CPU，PostgreSQL 与 nginx 的默认值都是 100，于是整机 CPU 饱和时
+# API 只拿到 1/3。
 #
 # 刻意**不**用 CPUQuota：限流是把「这台机器一共多少 CPU」当成 API 的独享
 # 额度，而实际配额要按 `nproc` 与其它负载实测定，猜一个数写死在模板里
 # 只会变成新的「随手写的数字」。要限就用 systemd 的
 # `CPUQuota=` 在**生产机上手工**加，且必须先量出并发与延迟的取舍。
-CPUWeight=50
+CPUWeight=100
 # **TasksMax=512**：线程/进程数上限。
 #
-# 算式：2 个 worker × anyio 默认线程池 40 = 80，再加调度器一次 tick 的
-# 最多 20 路 fan-out（`asyncio.gather(run_in_threadpool(...))`）= 100，
-# 加两个 worker 本身与余量。512 给的是余量，不是紧箍咒。
+# 算式：4 个 worker × anyio 默认线程池 40 = 160，再加调度器一次 tick 的
+# 最多 20 路 fan-out（`asyncio.gather(run_in_threadpool(...))`）= 180，
+# 加 4 个 worker 本身与余量。512 给的是余量，不是紧箍咒。
 TasksMax=512
 
 # ---------------------------------------------------------------------------
 # 文件描述符上限（2026-10-15 压测基线后补）
 # ---------------------------------------------------------------------------
 # 这个数**不是随手写的**，它要同时盖住三样东西，取它们的最大值再加余量：
-#   * nginx upstream keepalive 32（cwq.conf 里每个 worker 进程持有）
-#   * 数据库连接 2 ×(pool_size 5 + max_overflow 10) = 30
+#   * nginx upstream keepalive 8 × 4 个 nginx worker = 32 条到上游的连接
+#   * 数据库连接 4 ×(pool_size 4 + max_overflow 3) = 28
 #   * 每个入站 HTTP 连接本身也要占一个 fd
+# 实测占用远低于这个上限（4 worker 稳定在几百个 fd），8192 是余量。
 # systemd 的默认值是 1024，而 **LimitNOFILE 是硬上限，不是软限**：
 # 超了进程报 EMFILE，日志里表现为
 # ``OSError: [Errno 24] Too many open files`` 或 uvicorn 直接退出重启，
@@ -213,7 +229,7 @@ LimitNOFILE=8192
 # 而不是「让整机进入 swap 混战」。所以它必须**小于整机剩余可用内存**。
 #
 # 这个数仍由 ``backend/tests/test_perf_production_guards.py`` 钉住，
-# 当前 2 GB 单项目主机的硬上限不超过 768M。
+# 当前生产机（acct.xins.live，4 核 4G）的硬上限不超过 1536M。
 #
 # **为什么软上限不是 320M**（第一版写的那个数）：320M 对 290 MB 的稳态
 # 只剩 **10% 余量** —— 那意味着**常态就贴着软上限跑**，
@@ -229,8 +245,43 @@ LimitNOFILE=8192
 # 另一台生产机（110.42.44.53，/opt/cwq 布局）是 4 GB 档，两档都可以放宽；
 # 但**先用 systemctl show cwq-api -p MemoryCurrent 量出真实占用再改**，
 # 别把这里的数直接搬过去。
-MemoryHigh=640M
-MemoryMax=768M
+#
+# ---- 2026-11-12：生产机 2 核 2G → 4 核 4G，两档重算 ----
+#
+# 上面那一整套算式的**前提全部失效了**，逐条对照实测：
+#
+#   * 「1.6 GB / 2 GB 生产机」   → 现在 **4 核 / 3729 MiB**，swap 1 GiB **已用 0**
+#   * 「同时跑着 11 个子域与 3 个 Docker 容器」 → **现在只跑这一个站点**，
+#     `docker ps` 是空的，除腾讯云的几个 agent 外没有别的业务进程
+#   * 「worker 数 = 2」          → 现在 **4**（见上面 Environment=）
+#
+# 按 2026-11-12 实测重算（`ps` RSS 口径，不含跨 worker 共享页重复计数）：
+#
+#   * 每 worker 稳态 RSS **184.5 MB**，uvicorn 父进程 **29.4 MB**
+#     → 4 worker 稳态 ≈ 4 × 184.5 + 29 = **767 MB**
+#   * 实测峰值比稳态高约 20%（`MemoryPeak` 437.8 MB vs `MemoryCurrent`
+#     365.9 MB，2 worker 时）→ 4 worker 峰值 ≈ **920 MB**
+#
+# 于是：
+#   * **MemoryHigh=1152M** —— 相对峰值 920 MB 留 232 MB（25%）。定这个数
+#     是因为它必须**高于真实峰值**：软上限一旦低于峰值，就会在**正常**
+#     的发票批量渲染期间开始节流，保护也就从「异常时的保护」变成了
+#     「常态」。
+#   * **MemoryMax=1536M** —— 相对峰值留 616 MB。硬闸触发就是 cgroup OOM
+#     杀进程（配合 OOMPolicy=kill 整个单元一起走），所以它要留得比软上限
+#     宽得多：软上限是「先慢下来」，硬上限是「最后才死」。
+#
+# **768M 在 4 个 worker 下是必炸的**：光稳态 767 MB 就已经贴着它，
+# 峰值 920 MB 必然越线 → cgroup OOM → OOMPolicy=kill → 整个单元被杀 →
+# StartLimitBurst=5/300s 下变成 5 分钟 5 轮重启风暴。这正是
+# 「自己给自己制造瓶颈」的典型形态：扩容了，闸门没跟着开。
+#
+# 整机预算（最坏叠加）：API 1536 + PG 1310（shared_buffers 160 +
+# work_mem 8MB × 40 连接 × 2 + maintenance 256 + autovacuum 128 +
+# 后端私有 90，PG 稳态实测只有 288 MB）+ nginx 50 + 系统/腾讯云 agent 400
+# = **3296 MiB < 3729 MiB**，余 433 MiB 给页缓存，实测 swap 已用 0。
+MemoryHigh=1152M
+MemoryMax=1536M
 
 # 财务系统只读代码目录；运行时目录包含发票和可信插件包、journal 备份。
 NoNewPrivileges=true

@@ -294,7 +294,7 @@ def test_新增账套授权后agent立刻看得到(db, admin_user, principal):
 def test_连续二十次调用都正常(client, auth, admin_user, book):
     """stateless 模式：连续 20 次调用不出现会话错乱。
 
-    生产是 2 worker（``scripts/start_server.py``）—— 有状态的 MCP session
+    生产是 4 worker（``scripts/start_server.py``）—— 有状态的 MCP session
     会把 ``initialize`` 与后续调用分散到不同 worker 上，于是「刚初始化完
     就报 session not found」。stateless 模式下每个请求独立建传输。
     """

@@ -55,8 +55,8 @@ from app.core.config import settings
 from app.core.db import SessionLocal, engine
 from app.models import SysUser
 
-#: 并发请求数。**不能超过连接池的上限**（``db_pool_size=5`` +
-#: ``db_pool_max_overflow=10`` = 15），否则多余的请求会卡在连接池上，
+#: 并发请求数。**不能超过连接池的上限**（测试池由 ``tests/conftest.py``
+#: 单独指定为 10 + 10 = 20），否则多余的请求会卡在连接池上，
 #: 而它们又都在等 ``Barrier`` —— 那是一个自己把自己锁死的死锁。
 CONCURRENCY = 8
 

@@ -515,7 +515,7 @@ def test_在途请求上限必须盖得住nginx的keepalive():
 
     uvicorn 的判据是 ``len(self.connections) >= limit``（h11_impl.py），
     而空闲的 keep-alive 连接照样留在那个集合里。nginx 上游配了
-    ``keepalive 32``，也就是说**常态**就有 32 条连接挂着 —— 上限低于它，
+    ``keepalive 8``，也就是说**常态**就有 8 条连接挂着 —— 上限低于它，
     一波突发之后正常请求直接被回 503，而且看起来像「服务挂了」。
 
     这条原来断言的是反方向（「不得超过每 worker 的连接上限 10」），
@@ -529,6 +529,42 @@ def test_在途请求上限必须盖得住nginx的keepalive():
         f"CWQ_API_MAX_CONCURRENCY={concurrency} 低于 nginx upstream 的 "
         f"keepalive {keepalive} —— 它数的是开着的 socket，空闲 keep-alive "
         "连接也占名额，正常请求会被当成超限回 503。"
+    )
+
+
+# nginx 的 ``worker_processes auto`` 在 4 核生产机上就是 4 个 worker。
+# keepalive 是**每个 nginx worker 各一份**，所以这一项要乘它。
+NGINX_WORKERS = 4
+
+
+def test_空闲上游连接不能占满uvicorn的socket名额():
+    """nginx 的 keepalive 与 uvicorn 的 ``--limit-concurrency`` **都要乘自己的 worker 数**。
+
+    2026-11-12 之前这条没人算过：nginx 的 ``keepalive 32`` 是**每个
+    nginx worker 各一份**，uvicorn 的 ``--limit-concurrency`` 是**每个
+    uvicorn worker 各一份**，两边要相乘比::
+
+        空闲上游连接总数 = nginx worker 数 × keepalive
+        socket 名额总数   = uvicorn worker 数 × --limit-concurrency
+
+    2 核时刚好卡满（2×32 = 2×32 = 64）；升到 4 核后**仍然**刚好卡满
+    （4×32 = 4×32 = 128）—— 而卡满的后果不是「慢」，是**新连接直接被回
+    503**（空闲 keep-alive 连接照样占名额），现象像「服务挂了」。
+
+    这里钉的是**留足余量**：空闲连接最多占 socket 名额的一半。
+    """
+    keepalive = _nginx_keepalive()
+    concurrency = int(_env_example()["CWQ_API_MAX_CONCURRENCY"])
+    api_workers = int(_env_example()["CWQ_API_WORKERS"])
+    idle_upstream = NGINX_WORKERS * keepalive
+    socket_slots = api_workers * concurrency
+    assert idle_upstream * 2 <= socket_slots, (
+        f"nginx 的 {NGINX_WORKERS} 个 worker × keepalive {keepalive} = "
+        f"{idle_upstream} 条空闲上游连接，对着 uvicorn 的 "
+        f"{api_workers} worker × --limit-concurrency {concurrency} = "
+        f"{socket_slots} 个 socket 名额。空闲 keep-alive 连接**照样占名额**"
+        "（uvicorn 判的是 len(self.connections) >= limit），"
+        "名额被占满时新连接直接被回 503。"
     )
 
 

@@ -12,6 +12,8 @@
 | 生产机 | `43.138.178.174` |
 | SSH | `ssh -i <私钥> root@43.138.178.174` |
 | 操作系统 | Debian 13 |
+| **规格** | **4 核 / 4 GB**（AMD EPYC 7K62，4 vCPU 无 SMT；`Mem total 3729 MiB` + 1 GiB swap，**已用 0**）—— 2026-11-12 从 2 核 2G 升级 |
+| **独占性** | **只跑 acct.xins.live 一个站点**（`docker ps` 为空，除腾讯云的几个 agent 外无别的业务进程）—— 这一点在 2026-11-12 之前不成立 |
 | nginx | 1.26.3（源码编译，`/usr/sbin/nginx`） |
 | PostgreSQL | 16.15（宿主机，`/usr/lib/postgresql/16/bin/`） |
 | 应用根 | `/www/wwwroot/acct.xins.live` |
