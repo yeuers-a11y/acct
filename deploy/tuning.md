@@ -118,7 +118,7 @@ API 只占 210%），应用侧再加进程只是让更多请求同时去挤 PG�
 | 1 | 每进程池 `5+5` → **`4+3`** | 4 × 10 = 40 条 > PG 普通角色的 27 个槽 → **重演 2026-11-08 的生产 500** |
 | 2 | PG `max_connections` 30 → **40** | 每进程该有 7 条，4 个 worker 就得 28 条 + 4 条其它进程预留；30 的槽位根本分不出来 |
 | 3 | systemd `MemoryMax` 768M → **1536M** | 4 worker 稳态 767 MB、峰值 920 MB → **cgroup OOM → OOMPolicy=kill → 重启风暴** |
-| 4 | nginx 上游 `keepalive` 32 → **8** | nginx 4 worker × 32 = 128 条空闲连接，正好占满 uvicorn 的 128 个 socket 名额 → **新连接直接 503** |
+| 4 | nginx 上游 `keepalive` 32 → **8** → **4** | nginx 4 worker × 32 = 128 条空闲连接，正好占满 uvicorn 的 128 个 socket 名额 → **新连接直接 503**。收到 8 之后总量是 32 对 384，但**倾斜没算**：upstream 只有一个 server，空闲连接归哪个 uvicorn worker 由内核决定、会粘住 → 最坏 32 条全落一个 worker 上，仍然卡满 → **再收到 4** |
 
 **每进程 7 条连接是怎么数出来的？** 不是拍的，是把同一个 worker 进程里
 **同时**要碰数据库的几条路数加起来的：
@@ -816,27 +816,39 @@ logrotate -d /etc/logrotate.d/cwq-api
 
 生产机当前的 `.env` **已经有的**：`CWQ_API_WORKERS=2`（2026-11-12 改成 **4**）、
 `DB_POOL_SIZE=5` / `DB_POOL_MAX_OVERFLOW=5`（2026-11-12 改成 **4 / 3**）、
-`LEDGER_CACHE_MAXSIZE=16`、`LEDGER_CACHE_TTL_SECONDS=60`、
+`LEDGER_CACHE_MAXSIZE=16`、`LEDGER_CACHE_TTL_SECONDS=60`（2026-11-12 改成 **3600**）、
 `CWQ_BACKUP_WORK_DIR=…/backups/work`（已是推荐值）、
 `INVOICE_STORAGE_DIR=…/backend/data/invoices`。
 
 **下面这几项在代码里都有默认值，不配也能正常工作**
-（`ledger_cache_moves_maxsize=64`、`CWQ_API_MAX_CONCURRENCY=32`、
+（`ledger_cache_moves_maxsize=96`、`CWQ_API_MAX_CONCURRENCY=96`、
 `CWQ_API_MAX_REQUESTS=2000`）。**建议显式写上**，理由是「配置文件要能读出
 当前生效值」，而不是「不配就会出错」：
 
 ```
-LEDGER_CACHE_MOVES_MAXSIZE=64
-CWQ_API_MAX_CONCURRENCY=32
+LEDGER_CACHE_MOVES_MAXSIZE=96
+CWQ_API_MAX_CONCURRENCY=96
 CWQ_API_MAX_REQUESTS=2000
 CWQ_API_MAX_REQUESTS_JITTER=200
 ```
 
 `CWQ_API_MAX_CONCURRENCY` 是**每进程**的，它数的是**开着的 socket**，
 不是「在途请求」：uvicorn 的判据是 `len(self.connections) >= limit`，
-而空闲的 keep-alive 连接照样在集合里。上游 nginx 配了 `keepalive 8`
-（`deploy/nginx/*.conf`），所以这个值**必须不低于 8** —— 曾经试过 10，
-一波突发之后挂在池里的空闲连接会把正常请求打成 503。
+而空闲的 keep-alive 连接照样在集合里。上游 nginx 配了 `keepalive 4`
+（`deploy/nginx/*.conf`），**2026-11-12 从 32 收到 8、当天再收到 4**。
+
+**为什么是 4 而不是 8**：这个 upstream **只有一个 server**
+（`server 127.0.0.1:8000`，uvicorn 的 4 个 worker 共享同一个监听 socket），
+**空闲连接归哪个 uvicorn worker 由内核决定、而且会粘住** ——
+最坏情况是 4 个 nginx worker 的空闲连接**全落在同一个 uvicorn worker** 上，
+那个 worker 的名额被吃光，新连接直接被回 503。生产上已经发生过：
+29 条 19 字节的 503（10-29 / 11-01 / 11-08），**全部**是
+`/api/print/invoices/…` 的 PNG 请求 —— 一次多页打印浏览器会并发拉几十张。
+
+**为什么是 96 而不是 32**：32 挡不住一次多页打印（硬上限
+`MAX_INVOICE_PAGES = 200`，实测同一秒最多 26 个 PNG 请求）。每个请求从建立到
+响应写完都占着一个 socket，名额不够就是 503。96 = 200 ÷ 4 个 worker ≈ 50
+个在途 + 最坏 16 条空闲 ≈ 66，留出余量。
 
 > 它是 **fd 与内存的安全网**，不负责保护数据库。那件事由
 > `DB_POOL_SIZE + DB_POOL_MAX_OVERFLOW`（每进程 7）加 `DB_POOL_TIMEOUT`
@@ -864,12 +876,14 @@ curl -fsS https://acct.xins.live/api/health && echo   # 公网
 # 启动参数（应当能看到四道护栏）
 ps -eo args | grep '[u]vicorn app.main:app'
 #   期望：--workers 4 --timeout-keep-alive 60
-#         --limit-concurrency 32 --limit-max-requests 2000
+#         --limit-concurrency 96 --limit-max-requests 2000
 #         --limit-max-requests-jitter 200 --no-access-log
 #
-#   判据：--limit-concurrency 必须 **≥ nginx upstream 的 keepalive**（8）——
+#   判据：--limit-concurrency 必须 **≥ nginx upstream 的 keepalive**（4）——
 #   它数的是开着的 socket，空闲 keep-alive 连接也占名额。数据库那一侧的保护
 #   由 DB_POOL_TIMEOUT=5（超时转 503）负责，不靠这个值。
+#   还要装得下一次多页打印的并发：200 页 ÷ 4 个 worker ≈ 50，
+#   加上最坏 16 条空闲连接 ≈ 66 ≤ 96。
 
 # 连接预算（普通角色真正拿得到的槽位，不是 max_connections 字面值）
 sudo -u postgres psql -d cwq -Atc "

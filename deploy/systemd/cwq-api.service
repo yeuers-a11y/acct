@@ -127,9 +127,12 @@ TasksMax=512
 # 文件描述符上限（2026-10-15 压测基线后补）
 # ---------------------------------------------------------------------------
 # 这个数**不是随手写的**，它要同时盖住三样东西，取它们的最大值再加余量：
-#   * nginx upstream keepalive 8 × 4 个 nginx worker = 32 条到上游的连接
+#   * nginx upstream keepalive 4 × 4 个 nginx worker = 16 条到上游的连接
+#     （2026-11-12 从 8 收到 4：upstream 只有一个 server，空闲连接归哪个
+#     uvicorn worker 由内核决定、会粘住，要按「最坏全落一个 worker」算）
 #   * 数据库连接 4 ×(pool_size 4 + max_overflow 3) = 28
 #   * 每个入站 HTTP 连接本身也要占一个 fd
+#     （入站上限由 CWQ_API_MAX_CONCURRENCY=96 × 4 个 worker = 384 盖住）
 # 实测占用远低于这个上限（4 worker 稳定在几百个 fd），8192 是余量。
 # systemd 的默认值是 1024，而 **LimitNOFILE 是硬上限，不是软限**：
 # 超了进程报 EMFILE，日志里表现为

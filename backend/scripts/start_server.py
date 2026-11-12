@@ -43,14 +43,22 @@ def launch_command(mode, *, host, port, workers):
     #   **它数的是「开着的 socket」，不是「在途请求」。** uvicorn 的实现是
     #   ``len(self.connections) >= limit``，而 ``connection_made`` 一进来
     #   就登记 —— **空闲的 keep-alive 连接照样占名额**。上游 nginx 配了
-    #   ``keepalive 8``（deploy/nginx/*.conf，2026-11-12 从 32 收到 8），
-    #   所以这个上限必须**不低于**那个空闲池，否则一波突发之后，
-    #   挂在池里的空闲连接会把正常请求打成 503。
+    #   ``keepalive 4``（deploy/nginx/*.conf，2026-11-12 从 32 收到 8，
+    #   同一天再收到 4），所以这个上限必须**不低于**那个空闲池，
+    #   否则一波突发之后，挂在池里的空闲连接会把正常请求打成 503。
     #
-    #   默认 32 是 fd 与内存的安全网（4 worker × 32 = 128 个 socket 名额，
-    #   而 nginx 4 worker × 8 = 32 条空闲上游连接，只占四分之一）。
-    #   它不承担「保护数据库」的职责 —— 那件事由
-    #   ``DB_POOL_SIZE + DB_POOL_MAX_OVERFLOW``（每进程 7）加
+    #   默认 **96**（2026-11-12 从 32 上调）：32 挡不住一次多页发票打印。
+    #   打印页里那张 ``<img>`` 是裸请求，浏览器会一次性并发拉全部页
+    #   （硬上限 ``MAX_INVOICE_PAGES = 200``；生产实测同一秒最多 26 个）。
+    #   每个请求从建立到响应写完都占着一个 socket，而 **upstream 只有一个
+    #   server** —— 空闲连接归哪个 worker 由内核决定、会粘住，最坏情况
+    #   「16 条空闲 + 50 个在途」会挤在同一个 worker 上，32 个名额直接满，
+    #   新连接被回 503（19 字节的 Service Unavailable）。
+    #   **生产日志里已经有过 29 条这样的 503**，全部是
+    #   ``/api/print/invoices/…`` 的 PNG 请求。
+    #
+    #   它是 fd 与内存的安全网，**不承担「保护数据库」的职责** ——
+    #   那件事由 ``DB_POOL_SIZE + DB_POOL_MAX_OVERFLOW``（每进程 7）加
     #   ``DB_POOL_TIMEOUT``（5 秒，超时转 503）精确负责。
     #
     #   **2026-11-08 的教训不是「这个值该小」，是「池的上限超过了 PG 的可用槽」。**
@@ -97,13 +105,19 @@ def launch_command(mode, *, host, port, workers):
     #   机器上是白付的固定开销。nginx 那份才是要长期留存的。
     #
     # --timeout-keep-alive 60
-    #   与 nginx 的 ``keepalive_timeout 65`` 对齐（原来这里是 120）：
-    #   65~120 秒之间会留着一批 nginx 认为已经可以复用、但后端还攥着的
-    #   僵尸连接。
+    #   与 nginx **upstream** 的 `keepalive_timeout 50s` 对齐
+    #   （2026-11-12 补上：nginx 侧此前**根本没有**这条指令，走的是
+    #   upstream 模块的默认值 60 秒 —— **与这里正好打平**）。
+    #   两边打平时，到点 nginx 认为「这条还能复用」、uvicorn 同时把它关了，
+    #   于是复用到一条正在关闭的连接 → nginx 回 502
+    #   （`upstream prematurely closed connection`，生产 error_log 里有 3 次）。
+    #   **必须让 nginx 先放弃**，所以是 50s vs 60s。
+    #   原来这里是 120：nginx 侧当时给的是 65 秒，留着「nginx 认为可以复用、
+    #   但后端还攥着」的僵尸连接。
     # 7 = DB_POOL_SIZE(4) + DB_POOL_MAX_OVERFLOW(3)，与 config.py 对齐。
     # 改这个数之前先看上面那段「每 worker 的在途上限必须 ≤ 每 worker 的连接上限」，
     # 并且跑一遍 tests/test_prod_config_guard.py 的连接预算断言。
-    max_concurrency = _env_int('CWQ_API_MAX_CONCURRENCY', 32)
+    max_concurrency = _env_int('CWQ_API_MAX_CONCURRENCY', 96)
     max_requests = _env_int('CWQ_API_MAX_REQUESTS', 2000)
     jitter = _env_int('CWQ_API_MAX_REQUESTS_JITTER', 200)
     graceful_timeout = _env_int('CWQ_API_GRACEFUL_TIMEOUT', 30)

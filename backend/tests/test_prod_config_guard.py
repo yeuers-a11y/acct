@@ -515,7 +515,7 @@ def test_在途请求上限必须盖得住nginx的keepalive():
 
     uvicorn 的判据是 ``len(self.connections) >= limit``（h11_impl.py），
     而空闲的 keep-alive 连接照样留在那个集合里。nginx 上游配了
-    ``keepalive 8``，也就是说**常态**就有 8 条连接挂着 —— 上限低于它，
+    ``keepalive 4``，也就是说**常态**就有 4 条连接挂着 —— 上限低于它，
     一波突发之后正常请求直接被回 503，而且看起来像「服务挂了」。
 
     这条原来断言的是反方向（「不得超过每 worker 的连接上限 10」），
@@ -538,33 +538,122 @@ NGINX_WORKERS = 4
 
 
 def test_空闲上游连接不能占满uvicorn的socket名额():
-    """nginx 的 keepalive 与 uvicorn 的 ``--limit-concurrency`` **都要乘自己的 worker 数**。
+    """**按「最坏全落在一个 worker 上」算，不是按总量算。**
 
-    2026-11-12 之前这条没人算过：nginx 的 ``keepalive 32`` 是**每个
-    nginx worker 各一份**，uvicorn 的 ``--limit-concurrency`` 是**每个
-    uvicorn worker 各一份**，两边要相乘比::
+    这条原来只比总量：``nginx worker 数 × keepalive × 2 ≤
+    uvicorn worker 数 × --limit-concurrency``。总量对上了，**倾斜没算** ——
+    这个 upstream **只有一个 server**（``server 127.0.0.1:8000``，
+    uvicorn 的几个 worker 共享同一个监听 socket），**空闲连接归哪个
+    uvicorn worker 由内核决定**，而且一旦建立就**粘住**（内核唤醒的是
+    同一个在 epoll 上等待的 worker）。最坏情况下，**所有 nginx worker
+    的空闲连接都落在同一个 uvicorn worker 上**。
 
-        空闲上游连接总数 = nginx worker 数 × keepalive
-        socket 名额总数   = uvicorn worker 数 × --limit-concurrency
+    那个 worker 的名额被空闲连接吃光 → 新连接直接被回 503
+    （uvicorn 判的是 ``len(self.connections) >= limit``，空闲 keep-alive
+    连接照样占名额），现象像「服务挂了」。
 
-    2 核时刚好卡满（2×32 = 2×32 = 64）；升到 4 核后**仍然**刚好卡满
-    （4×32 = 4×32 = 128）—— 而卡满的后果不是「慢」，是**新连接直接被回
-    503**（空闲 keep-alive 连接照样占名额），现象像「服务挂了」。
+    **这不是理论**：生产日志里有 29 条 19 字节的 503（10-29 八条、
+    11-01 十七条、11-08 四条），**全部**是 ``/api/print/invoices/…`` 的
+    PNG 请求 —— 一次多页发票打印，浏览器会并发拉几十张 PNG，
+    撞上被空闲连接占满的那个 worker 就是 503。
 
-    这里钉的是**留足余量**：空闲连接最多占 socket 名额的一半。
+    所以判据落在**每个 uvicorn worker**上：最坏空闲连接数
+    （= nginx worker 数 × keepalive）不能超过它的 socket 名额的一半。
     """
     keepalive = _nginx_keepalive()
     concurrency = int(_env_example()["CWQ_API_MAX_CONCURRENCY"])
-    api_workers = int(_env_example()["CWQ_API_WORKERS"])
-    idle_upstream = NGINX_WORKERS * keepalive
-    socket_slots = api_workers * concurrency
-    assert idle_upstream * 2 <= socket_slots, (
+    worst_case_idle = NGINX_WORKERS * keepalive
+    assert worst_case_idle * 2 <= concurrency, (
         f"nginx 的 {NGINX_WORKERS} 个 worker × keepalive {keepalive} = "
-        f"{idle_upstream} 条空闲上游连接，对着 uvicorn 的 "
-        f"{api_workers} worker × --limit-concurrency {concurrency} = "
-        f"{socket_slots} 个 socket 名额。空闲 keep-alive 连接**照样占名额**"
-        "（uvicorn 判的是 len(self.connections) >= limit），"
-        "名额被占满时新连接直接被回 503。"
+        f"{worst_case_idle} 条空闲上游连接，**最坏会全落在同一个 uvicorn "
+        f"worker 上**（upstream 只有一个 server，归哪个 worker 由内核决定）。"
+        f"那个 worker 只有 {concurrency} 个 socket 名额"
+        f"（--limit-concurrency，空闲 keep-alive 连接照样占名额），"
+        f"空闲连接吃掉一半以上，新连接就会直接被回 503。"
+    )
+
+
+def _max_invoice_pages() -> int:
+    """``print_pages.MAX_INVOICE_PAGES`` —— 一次打印最多带多少张发票页。"""
+    text = (_root() / "backend" / "app" / "invoice" / "print_pages.py").read_text(
+        encoding="utf-8")
+    m = re.search(r"^MAX_INVOICE_PAGES\s*=\s*(\d+)", text, re.M)
+    assert m, "print_pages.py 里找不到 MAX_INVOICE_PAGES"
+    return int(m.group(1))
+
+
+def test_socket名额要装得下一次多页打印的并发():
+    """**一次多页打印会让几十上百个 PNG 请求同时在飞。**
+
+    打印页里那张 ``<img>`` 是**裸请求**（token 在 localStorage，
+    ``iframe.src`` 带不上 Authorization），浏览器一拿到打印页就把全部页
+    一起拉。生产实测：同一秒最多 26 个 PNG 请求，那一分钟 74 个；
+    硬上限是 ``MAX_INVOICE_PAGES``（200）。
+
+    每个请求从建立到响应写完都**占着一个 socket**，而 ``--limit-concurrency``
+    数的就是 socket —— 名额不够就是 503（19 字节的
+    ``Service Unavailable``），现象像「打印就坏几张图」。
+
+    判据按**每个 worker**算：``一次打印的页数 ÷ worker 数`` 加上
+    最坏情况下的空闲连接数，不能超过该 worker 的 socket 名额。
+    """
+    pages = _max_invoice_pages()
+    keepalive = _nginx_keepalive()
+    api_workers = int(_env_example()["CWQ_API_WORKERS"])
+    concurrency = int(_env_example()["CWQ_API_MAX_CONCURRENCY"])
+    need = pages // api_workers + NGINX_WORKERS * keepalive
+    assert need <= concurrency, (
+        f"一次打印最多 {pages} 张发票页，{api_workers} 个 uvicorn worker "
+        f"平均要扛 {pages // api_workers} 个并发 PNG 请求，加上最坏 "
+        f"{NGINX_WORKERS} × keepalive {keepalive} = "
+        f"{NGINX_WORKERS * keepalive} 条空闲连接，需要 {need} 个 socket 名额，"
+        f"而 --limit-concurrency 只有 {concurrency} —— 不够就是 503。"
+    )
+
+
+def _nginx_keepalive_timeout() -> int:
+    """``deploy/nginx/*.conf`` 里 upstream 的 ``keepalive_timeout``（秒），取最小。"""
+    values = [
+        int(m.group(1))
+        for conf in sorted((_root() / "deploy" / "nginx").glob("*.conf"))
+        for line in conf.read_text(encoding="utf-8").splitlines()
+        if not line.lstrip().startswith("#")
+        for m in [re.match(r"\s*keepalive_timeout\s+(\d+)\s*s\s*;", line)]
+        if m
+    ]
+    assert values, "deploy/nginx/*.conf 里找不到 upstream keepalive_timeout"
+    return min(values)
+
+
+def _uvicorn_timeout_keep_alive() -> int:
+    """``start_server.py`` 里 uvicorn 的 ``--timeout-keep-alive``（秒）。"""
+    text = (_root() / "backend" / "scripts" / "start_server.py").read_text(
+        encoding="utf-8")
+    m = re.search(r"--timeout-keep-alive',\s*'(\d+)'", text)
+    assert m, "start_server.py 里找不到 --timeout-keep-alive"
+    return int(m.group(1))
+
+
+def test_nginx的空闲上游连接必须比后端先放弃():
+    """nginx upstream 的 ``keepalive_timeout`` 必须**小于** uvicorn 的
+    ``--timeout-keep-alive``。
+
+    两边**正好打平**（都是 60 秒）时，到点 nginx 认为「这条还能复用」，
+    uvicorn 同时把它关了 —— 于是复用到一条正在关闭的连接，
+    nginx 收到 ``upstream prematurely closed connection`` → 回 502。
+    生产 error_log 里能查到这种（3 次）。
+
+    **必须让 nginx 先放弃**：早 10 秒（50s vs 60s）就够，
+    不用改 uvicorn 那一侧（那是「后端多久不吭声就断开」的语义，
+    改它会影响真实的慢请求）。
+    """
+    nginx_timeout = _nginx_keepalive_timeout()
+    uvicorn_timeout = _uvicorn_timeout_keep_alive()
+    assert nginx_timeout < uvicorn_timeout, (
+        f"nginx upstream 的 keepalive_timeout 是 {nginx_timeout}s，"
+        f"uvicorn 的 --timeout-keep-alive 是 {uvicorn_timeout}s —— "
+        "两边打平或 nginx 更慢，就会复用到一条正在关闭的连接，"
+        "nginx 回 502（upstream prematurely closed）。"
     )
 
 

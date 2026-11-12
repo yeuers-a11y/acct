@@ -257,11 +257,33 @@ class Settings(BaseSettings):
     # 64 条 ≈ 9 MB/worker（与旧上界 4 × 2.7 MB ≈ 11 MB 同量级），
     # 够放一整本 60 期 + 几条明细账的窄范围键。
     #
+    # **2026-11-12：64 → 96**。生产实测最大账套是 **84 期**
+    # （``select book_id, count(*) from period group by 1``：book_id 11 与 12
+    # 各 84 期，25 是 72 期）—— 上界 64 **连一本账都装不下**，翻到后面的期
+    # 就把前面的挤掉，点「上一期」整期重算（单期约 6.3 ms）。
+    # 96 = 84 期 + 12 条余量。
+    # 内存账：一条 ≈ 0.14 MB → 96 × 0.14 ≈ 13.5 MB/worker，4 个 worker
+    # ≈ 54 MB（原来 64 条 ≈ 36 MB，多 18 MB；API 的 MemoryMax 是 1536M，
+    # 实测 MemoryCurrent 638 MB，余量够）。
+    #
     # 想要更多缓存位就调这个数，但先看 ``app/ledger/cache.py`` 里
     # 「边界：必须有上界」那一节：**上界是硬约束**。
-    ledger_cache_moves_maxsize: int = 64
+    ledger_cache_moves_maxsize: int = 96
     # TTL 只是让长期没人访问的键早点让位。它**不承担**过期语义。
-    ledger_cache_ttl_seconds: float = 60.0
+    #
+    # **2026-11-12：60 → 3600**。60 秒对真实流量来说**太短，短到缓存等于不存在**：
+    # 全站请求数中位数是 **1 请求/分钟**（峰值 653 请求/分钟），一个 60 秒的
+    # 窗口里几乎**每个请求进来时上一次的结果都已经过期** —— 跨请求缓存
+    # 名存实亡，每次翻总账都重算一遍（整本 51.5 ms）。
+    #
+    # **抬高它不影响正确性**：正确性由缓存键里的版本号保证
+    # （``book.data_version`` / ``openings_version`` /
+    # ``period_data_version.data_version``，见 ``app/ledger/cache.py``），
+    # 版本号只增不减，改了数据键就变了，**旧键永远不会被读到**。
+    # TTL 只决定「一条没人访问的键多久让位」。
+    #
+    # 内存不涨：上界（maxsize）是硬约束，TTL 再长也只是让已占的位置活久一点。
+    ledger_cache_ttl_seconds: float = 3600.0
 
     jwt_secret: str = DEFAULT_JWT_SECRET
     jwt_algorithm: str = "HS256"
