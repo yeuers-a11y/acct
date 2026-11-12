@@ -14,6 +14,113 @@
 
 ---
 
+## 2026-11-12 · `8c3a0f6cb462` → 生产机 43.138.178.174（同日第三轮：核验推翻了四个数，外加三处旧上限）
+
+**版本**：`8c3a0f6cb462158ca3d9250c231edb6e6b2a6921`（分支 `master`）
+**产物**：本地构建，`dist-artifacts/release-8c3a0f6cb462/`；三个归档双端 SHA256 通过，产物洁净性检查通过。
+
+| 产物 | 字节 | SHA256 |
+|---|---|---|
+| `cwq-backend-8c3a0f6cb462.tar.gz` | 7,725,950 | `34568b395a1a92f05f3eabe00386b97f64400b321d9223be58c2bd04bc0b4f0b` |
+| `cwq-frontend-8c3a0f6cb462.tar.gz` | 1,522,816 | `b7daecea79afca801870711e53dcc4509762682f4f52337ff1487f012ca78db8` |
+| `cwq-deploy-8c3a0f6cb462.tar.gz` | 232,416 | `c949bf4b58a1e8e21266323fb3172ff00239c61ae5fcb8d3f35d3081274e3556` |
+
+**发布结果**：一次成功，退出码 **0**，7/7 步，2026-11-12 22:31:50（北京时间），日志 `/root/deploy-8c3a0f6cb462.log`。
+**回退材料**：`/www/wwwroot/acct.xins.live/.releases/20261112-223135/`（上一版 backend + dist + 产物副本 + 迁移前 SQL 备份 55,208,948 字节，`db_backup.err` 0 字节）。
+**schema**：**无新迁移**（head 仍是 `0054_subject_parent_index`）。
+**本次提交**：`a245c43`（架构表）、`00abd06`（纠正数字）、`ada96e4`（残留上限）、`2224cc5`（文档措辞）、`8c3a0f6`（gunicorn 参数名）。
+
+### 改了什么
+
+这一轮的主体**不是新优化，是核验**：上一条发布之后跑了一次 6 路取证 + 逐条证伪的
+对抗式复核（24 个 agent），它推翻了第二轮写下的四个数。我在生产上把每个数
+**自己重数了一遍**，确认复核是对的，然后改文档与注释。
+
+| 第二轮写的 | 实测 | 影响 |
+|---|---|---|
+| 29 条 503 **全部**是发票 PNG | 29 条是三类三件事：**17** 条打印 PNG（11-01 一次 64 页打印）、**4** 条 11-08 的 `/api/books/30/…`（PG 槽耗尽顶过上限的**下游症状**）、**8** 条 sharedcard 插件的 **92 字节 JSON** 503（与 uvicorn 无关） | 只有注释/文档 |
+| 502 有 **170** 条，keepalive 竞态 **3** 次 | 502 有 **194** 条；按最近的 error_log 事件逐条归属，**185** 条是发版重启窗口的 `connect() failed`，**5** 条是 keepalive 竞态，4 条 `recv() failed` | 只有注释/文档 |
+| TTL 60 秒 ⇒「缓存等于不存在」 | 同账套相邻请求中位间隔 **2–5 秒**，突发里 60 秒**能命中**；漏掉的是间隔 >60 秒的 **6.2%–19.0%**。真正让缓存半失效的是**容量**（64 条装不下 84 期，`book 11` 热请求 `ord=81` 每次至少 miss 17 期） | 只有注释/文档 |
+
+代码侧这一轮真正动了两处**旧机器残留**：
+
+- **`ledger_cache_maxsize` 16 → 64**（`backend/app/core/config.py`）。它只管
+  `periods`/`ancestors`/`openings`（一条几十 KB），键是
+  `(book_id, data_version, 口径, include_unposted)`，生产 18 本账 × 2 × 2 ≈ **72**
+  个活跃组合 —— 16 会让账套互相挤掉。原来那条「7,608 组所以上界不能给大」是
+  `moves` 的论证，而 `moves` 早已独立成 96。
+- **`start_server.py` 的 worker 兜底 2 → 4**，以及**修了一条 2026-10-24 引入的
+  回归**：gunicorn 分支把 uvicorn 的 `--limit-max-requests` 照抄成
+  `--limit-requests`，而 gunicorn 26.2.0（lock 里钉的版本）认不出这个开关就
+  **以参数错误退出** —— 也就是 `backend/Dockerfile` 的 CMD 那条路根本起不来，
+  且报错发生在 worker 数生效之前。**生产不走这条路**（systemd + uvicorn），
+  对线上零影响。
+
+另有几处注释滞后一并改掉：notify 的 `_MAX_CONCURRENT = 4` 是**每进程**的
+（4 worker 下全局 16）、scheduler 的「连接池 5 + 5」早就是 4 + 3 = 7、
+`.env.example` 的「keepalive 32 → 8」没跟上同日的 8 → 4、
+`deploy/tuning.md` §五 补上 `worker_connections` 并写明「这些 nginx 主配置不在仓库里」、
+`ARCHITECTURE.md` §11.16 的三层护栏表从 2 核 2G 的数改成 4 核 4G 的实际生效值。
+
+### 跑了哪些闸门
+
+| 闸门 | 结果 |
+|---|---|
+| 后端全量 pytest（`-n 2`、`PLUGIN_ENABLED=false`） | **4,788 passed + 17 skipped / 0 failed**（exit 0；xdist 不打印汇总行，用**进度标记独立核对**：4,805 个标记、F=0、E=0、进度到 100%） |
+| ↑ 这条跑的是哪棵树 | 跑在 `2224cc5`（含全部改动的树）。`8c3a0f6` 只动 `launch_command` 的 gunicorn 分支 + 加一条断言，**另跑受影响的 4 个文件 72 条全绿**，没为它再跑一次全量 |
+| 前端 `node --test` | **339 passed / 0 failed** |
+| 前端 `npm run build` | 通过，160 个文件 Brotli 预压缩（2302 KB → 693 KB） |
+| 发布脚本沙箱 `deploy/tests/test_deploy.sh` | **242 / 0** |
+| nginx 配置静态校验 | **81 / 1** —— 那 1 条是「当前不是 root，`nginx -t` 跑不了」；真实校验在生产机以 root 跑 `nginx -t`（**通过**） |
+| 架构文档闸门（`archdoc-regroup` / `archdoc-toc` / `archdoc-refs` / `audit_roadmap_check`） | 全部通过（44 章、目录全命中、段号契约成立、51/0） |
+| 产物洁净性 + 双端 SHA256 | 通过（406 / 34 / 330 个成员；主机侧 `sha256sum -c` 三道 OK） |
+| **GitHub Actions 全量** | **没跑** —— 自 2026-11-07 起账号付款/额度问题让每个 job 都被拒绝启动。**11-07 以来所有发布都只有本地闸门。** 要去 GitHub 的 `Billing & plans` 处理，仓库里改不了 |
+
+> **一次闸门失败要如实记**：第一次全量跑出现过 **1 FAILED + 1 ERROR**，两条都挂在
+> `psycopg.errors.OutOfMemory: out of shared memory … max_locks_per_transaction`。
+> 根因是**两个 pytest 同时在跑**（我第一次的后台启动方式留了一个脱离子进程），
+> 一起撞上本机测试 PG 的锁表上限。两条用例单独跑都通过；清干净后重跑全量是绿的。
+
+### 生产验收
+
+| 项 | 值 |
+|---|---|
+| 进程参数 | `--workers 4 --limit-concurrency 96 --timeout-keep-alive 60` |
+| worker 生效值 | `LEDGER_CACHE_MAXSIZE=64`（**本轮新值**）、`LEDGER_CACHE_MOVES_MAXSIZE=96`、`LEDGER_CACHE_TTL_SECONDS=3600`、`CWQ_API_MAX_CONCURRENCY=96` |
+| 服务 | `ActiveState=active`、**`NRestarts=0`**、`journalctl -p err` 无条目 |
+| 内存 | `MemoryCurrent` **598 MiB** / `MemoryPeak` 605 MiB（上限 1152M/1536M）；整机 `available` **2443 MiB**、swap 仍为 0 |
+| 健康 | 内网与公网 `/api/health` 均 **200**，`{"ok":true,"service":"cwq-accounting","env":"prod"}` |
+| 插件屏障 | 当前 generation `2e18534501c9…`，**4 个 worker × 4 条 HOST 行**，`periodic` / `reimburse` / `sharedcard` 全部 **LOADED** |
+| PG | 8 条连接（普通角色可用 37，远未逼近）；`max_connections=40` |
+| 数据基线 | 发布前后逐项一致：voucher **20,486** / entry **110,193** / invoice_batch **25** / subject **22,962** / period **768** / book **18**；**借贷不等的凭证 0 张** |
+| 调度器 | `cwq-scheduler-tick` 每分钟推进，成功 |
+| 发布窗口 5xx | **0**（22:30 之后） |
+| 前端 | `dist` 已切到 `8c3a0f6cb462`，`assets/index-B9XHzCl6.js` 313,847 字节、sha256 `8248dcf0…` |
+
+### 已知问题
+
+1. **CI 仍未真正运行过**（见上表）。本条发布同样只有本地闸门。
+2. **「打印 503 归零」仍未被观测到**：自第二轮上线以来没有发生过一次多页打印。
+   **下一次打印之后应当回查 `/var/log/nginx/acct.xins.live.log` 有没有新的 503。**
+3. **502 的大头是发布路径，不是 nginx 超时**：194 条里 185 条是发版重启窗口的
+   `connect() failed`，其中 11-04 那次是 preflight 退出码 3 导致服务 4 分钟起不来。
+   消掉这批得改发布路径（旧进程活到新进程 ready，或把 preflight 失败与服务已停
+   分开处理），**两轮都没动**。
+4. **「渲染期占连接」只修了一个端点**：`printing.py` 的 `invoice_pages_html` 与
+   `invoices.py` 的 `original_pages` 仍在渲染期间攥着连接 —— 那两处调用方渲染完
+   还要继续用 `db`，不是挪一行能解决的。
+5. **账簿缓存命中率仍不可度量**：`cache.stats()` 只有测试在调，没有日志、没有诊断
+   接口，`pg_stat_statements` 也没装。「96 够不够」只能靠容量推算；要再加到
+   120/168（报表双口径）得先有数据。
+6. **gunicorn 那条路修完仍未实跑过**：本地 `.venv` 刻意不装 gunicorn，只对照
+   lock 里钉的 26.2.0 的 `gunicorn/config.py` 验了参数名。要真验证得构建 Docker
+   镜像起一次 —— 没做。
+7. **生产 `.env` 里还留着几处旧注释**（例如「16 条 = 43 MB 常驻/worker，两个
+   worker 86 MB …1.6 GB 的生产机」）。值是新的，注释是旧的；改它要再动一次
+   `.env`，**这一次没动**。
+
+---
+
 ## 2026-11-12 · `521df1561901` → 生产机 43.138.178.174（同日第二轮：把 503 那条路堵上）
 
 **版本**：`521df156190138c30d76531a1cc9a8ed228172a6`（分支 `master`）
