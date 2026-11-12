@@ -239,8 +239,17 @@ class Settings(BaseSettings):
     #
     # ledger_cache_maxsize 是**硬上界**：每个 worker 各自一份缓存，
     # 而 worker 不重启、账却越记越多，没有上界的话内存会一路涨。
-    # 一次全账套聚合在压测规模下是 7,608 组，所以上界不能给大。
-    ledger_cache_maxsize: int = 16
+    # 它管的是 ``periods`` / ``ancestors`` / ``openings`` 三个缓存
+    # （``moves`` 有自己的 ``ledger_cache_moves_maxsize``，见下）——
+    # 一条是「几百个科目 × 几十个期间」的小字典，量级几十 KB，
+    # 所以**上界可以给得比 moves 宽**。
+    #
+    # **2026-11-12：16 → 64。** 键是
+    # ``(book_id, data_version, 口径, include_unposted)``，而生产有 18 本账、
+    # 2 种口径、include_unposted 2 种 → 活跃组合能到 18×2×2 ≈ **72**。
+    # 16 会让账套之间互相挤掉（每挤掉一次就是一次小查询/科目上卷，不是大病，
+    # 但那是白付的）。64 ≈ 每条几十 KB × 64 ≈ 一两 MB/worker，代价可忽略。
+    ledger_cache_maxsize: int = 64
     # **moves 缓存要单独限容**（2026-10-24 性能审计）。
     #
     # 四个缓存共用一个 maxsize 是不合适的，因为**一条的大小差了两个数量级**：

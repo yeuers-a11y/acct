@@ -71,7 +71,8 @@ _TRUTHY = ("1", "true", "yes", "on")
 #: 两串密钥的长度（``secrets.token_urlsafe``，约 43 个字符）。
 _SECRET_BYTES = 32
 
-#: 同时最多几封二次验证邮件在发。与 :mod:`app.notify.events` 的口径一致：
+#: 同时最多几封二次验证邮件在发 —— **每进程**一份信号量（4 个 worker 下
+#: 全局 16）。与 :mod:`app.notify.events` 的口径一致：
 #: 发信的并发成本是真的（每封一个 SMTP 连接），而登录路径上的每一次尝试
 #: 都在攻击者的放大器射程之内。
 _MAX_CONCURRENT = 4

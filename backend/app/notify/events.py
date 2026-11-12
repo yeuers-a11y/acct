@@ -37,7 +37,8 @@ from app.notify.config import notify_enabled, recipients, smtp_config
 
 log = logging.getLogger("cwq.notify")
 
-#: 同时最多几封在发。理由见模块头。
+#: 同时最多几封在发 —— **每进程**一份信号量。4 个 uvicorn worker 下的
+#: 全局上限是 4 × worker 数 = 16，不是 4。理由见模块头。
 _MAX_CONCURRENT = 4
 _slots = threading.BoundedSemaphore(_MAX_CONCURRENT)
 

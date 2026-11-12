@@ -87,7 +87,9 @@ EXPOSE 8000
 # 并发边界（明说）：两个容器同时起会同时跑 upgrade。这里是开发/试验通道，
 # 不做迁移锁；要并发部署请走 deploy/，那里由 systemd 串行化。
 #
-# worker 数：默认 2，与 deploy/systemd/cwq-api.service 的默认值一致。
+# worker 数：默认 4（`scripts/start_server.py` 的兜底值），与
+# deploy/systemd/cwq-api.service 的 `CWQ_API_WORKERS=4` 一致。
+# 用 `ENV CWQ_API_WORKERS=…` 覆盖（别指望 CMD 里的 shell 展开 —— 见下条）。
 # 这里**能**用 ${VAR:-默认} —— 因为 CMD 走的是 `sh -c`，有 shell 做展开。
 # （systemd 那边没有 shell，用的是另一套写法，见那个 unit 里的注释。）
 #

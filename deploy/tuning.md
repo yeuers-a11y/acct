@@ -386,10 +386,19 @@ psql -c "EXPLAIN (ANALYZE, BUFFERS) <你的聚合查询>;" | grep -i "Sort Metho
 worker_processes auto;      # 跟随 CPU 核数
 worker_rlimit_nofile 8192;  # 与 systemd 的 LimitNOFILE 对齐
 
+events {
+    # 发行版默认 768。**本轮保持不变**：4 个 nginx worker × 768 = 3,072 条，
+    # 而应用侧上限是 `CWQ_API_MAX_CONCURRENCY 96 × 4 worker = 384` 个 socket，
+    # 每个代理请求最多占 2 条（客户端 + 上游）→ 768 条并发，离 3,072 很远。
+    # 换机时**别漏 `worker_rlimit_nofile`**：worker 继承 systemd 软限 1024 时，
+    # 会先撞 EMFILE（打开文件数），轮不到 worker_connections 生效。
+    worker_connections 768;
+}
+
 http {
     sendfile on;            # 零拷贝发静态文件
     tcp_nopush on;          # 与 sendfile 配套；关掉它 sendfile 的收益会打折
-    keepalive_timeout 65;
+    keepalive_timeout 65;   # 这是**客户端**侧的空闲连接；上游那份见 cwq.conf
 }
 ```
 
@@ -816,7 +825,7 @@ logrotate -d /etc/logrotate.d/cwq-api
 
 生产机当前的 `.env` **已经有的**：`CWQ_API_WORKERS=2`（2026-11-12 改成 **4**）、
 `DB_POOL_SIZE=5` / `DB_POOL_MAX_OVERFLOW=5`（2026-11-12 改成 **4 / 3**）、
-`LEDGER_CACHE_MAXSIZE=16`、`LEDGER_CACHE_TTL_SECONDS=60`（2026-11-12 改成 **3600**）、
+`LEDGER_CACHE_MAXSIZE=16`（2026-11-12 改成 **64**）、`LEDGER_CACHE_TTL_SECONDS=60`（2026-11-12 改成 **3600**）、
 `CWQ_BACKUP_WORK_DIR=…/backups/work`（已是推荐值）、
 `INVOICE_STORAGE_DIR=…/backend/data/invoices`。
 
@@ -826,6 +835,7 @@ logrotate -d /etc/logrotate.d/cwq-api
 当前生效值」，而不是「不配就会出错」：
 
 ```
+LEDGER_CACHE_MAXSIZE=64
 LEDGER_CACHE_MOVES_MAXSIZE=96
 CWQ_API_MAX_CONCURRENCY=96
 CWQ_API_MAX_REQUESTS=2000

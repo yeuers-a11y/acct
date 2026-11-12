@@ -35,7 +35,8 @@ LEASE_SECONDS = 600
 #: 之间留出的时间，就是「另一个 worker 接管而前一个还在跑」的窗口。
 LEASE_RENEW_SECONDS = 60
 #: 一次调度轮次里**同时**跑的定时任务数上限（见 ``execute_claims``）。
-#: 每进程的连接池是 5 + 5，调度与接口共用；放到 20 就是自己把池子抢干。
+#: 每进程的连接池是 4 + 3 = 7（``DB_POOL_SIZE`` / ``DB_POOL_MAX_OVERFLOW``），
+#: 调度与接口共用；4 条 claim 已经占了池子的 4/7，再大就是自己把池子抢干。
 MAX_PARALLEL_CLAIMS = 4
 #: 运行记录的保留期**不在这里** —— 它和其余日志类表的保留期一起放在
 #: ``app/maintenance.py``，那才是「全系统留多久」的唯一真相。

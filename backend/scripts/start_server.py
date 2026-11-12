@@ -163,7 +163,9 @@ def main():
     parser.add_argument('--workers', type=int, default=None)
     args = parser.parse_args()
     try:
-        workers = args.workers if args.workers is not None else int(os.environ.get('CWQ_API_WORKERS', '2'))
+        # 兜底 4：单机 4 核时的合理值。Dockerfile 的 CMD 不传 --workers
+        # 也不设 CWQ_API_WORKERS，落到这里 —— 留 2 就是在 4 核机上只开一半。
+        workers = args.workers if args.workers is not None else int(os.environ.get('CWQ_API_WORKERS', '4'))
         command = launch_command(args.server, host=args.host, port=args.port, workers=workers)
     except ValueError as exc:
         parser.error(str(exc))
