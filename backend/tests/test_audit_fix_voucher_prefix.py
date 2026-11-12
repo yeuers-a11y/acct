@@ -75,6 +75,39 @@ def test_银期间里新建的凭证拿银号(db, book, subjects, make_voucher, 
     assert v.voucher_no == "银0004", f"新凭证拿到了 {v.voucher_no}（该期在用的是「银」）"
 
 
+def test_给了凭证号就不查凭证字(db, book, subjects, admin_user, monkeypatch):
+    """**导入路径不该查凭证字**（2026-11-12）。
+
+    导入的号是 Excel 给定的（``given_no`` 非空），算出来的凭证字
+    **根本不会被用到** —— 而 ``period_prefix`` 是一次「按期间分组计数」的
+    聚合查询，一次 5000 张的导入就是 **5000 次用不上的查询**。
+
+    这里钉住「号已经给定时，一次都不查」；反过来「没给号时必须查」
+    由上面那条用例（银期间里新建的凭证拿到银号）保证。
+    """
+    calls = []
+    real = svc_organize.period_prefix
+
+    def spy(db_, period, fallback="记"):
+        calls.append(period.id)
+        return real(db_, period, fallback=fallback)
+
+    monkeypatch.setattr(svc_organize, "period_prefix", spy)
+
+    v = create_voucher(
+        db, book_id=book.id, user=admin_user, voucher_date=date(2026, 1, 20),
+        voucher_no="银0001",
+        entries=[
+            {"subject_id": subjects["1001"].id, "direction": "DEBIT",
+             "amount": "500", "summary": "x"},
+            {"subject_id": subjects["5001"].id, "direction": "CREDIT",
+             "amount": "500", "summary": "x"},
+        ], commit=False)
+    db.commit()
+    assert v.voucher_no == "银0001", v.voucher_no
+    assert calls == [], f"号已经给定了，还去查了 {len(calls)} 次凭证字"
+
+
 def test_银期间新建凭证之后这个月照样能记账(db, book, subjects, periods, make_voucher,
                                        admin_user):
     """修好之后：这个月**既不是混用凭证字，也不是断号** → 体检放行。

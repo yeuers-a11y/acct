@@ -183,6 +183,45 @@ def test_摘要就是PNG字节的sha256前16位(client, db, book, store):
     assert f".{digest}.png" in url
 
 
+def test_渲染期间不占着数据库连接(client, db, book, store, monkeypatch):
+    """**渲染之前必须把连接还回去**（2026-11-12）。
+
+    渲染是 300 DPI 栅格化 + PNG 编码，几十毫秒起步；而且
+    ``print_pages._render_lock`` 是**进程级**的 —— 一个进程同时只渲染一页，
+    排队的请求**攥着连接干等**。
+
+    一次多页打印会让几十上百个 PNG 请求同时在飞，它们占着每进程只有
+    ``DB_POOL_SIZE + DB_POOL_MAX_OVERFLOW``（4 + 3 = 7）条的连接池，
+    **别的正常接口**（记账、查账）就排队超时 —— 症状是「打印一下，
+    别的页面转圈」。
+
+    所以这里断言：**渲染那一刻，池里没有多出连接**。
+    """
+    from app.api import print_invoice_assets
+    from app.core.db import engine
+
+    batch = _batch(db, book, store)
+    url = _url_for(batch, 0)
+
+    baseline = engine.pool.checkedout()
+    seen: list[int] = []
+    real = print_invoice_assets.page_bytes
+
+    def spy(path, page_index):
+        seen.append(engine.pool.checkedout())
+        return real(path, page_index)
+
+    monkeypatch.setattr(print_invoice_assets, "page_bytes", spy)
+
+    r = client.get(url)
+    assert r.status_code == 200, r.text
+    assert seen, "没走到渲染那一步"
+    assert seen[0] == baseline, (
+        f"渲染期间池里多占了 {seen[0] - baseline} 条连接 —— "
+        "这个端点必须在渲染之前把连接还回去"
+    )
+
+
 def test_打印页里的图片URL就是这个端点(client, auth, book, periods, make_voucher,
                                           db, store):
     """打印页里那张 ``<img>`` 的 src 必须**就是**这个端点的 URL。

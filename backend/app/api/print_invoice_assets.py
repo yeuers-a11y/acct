@@ -103,8 +103,22 @@ def print_invoice_page(batch_id: int, name: str, db: Session = Depends(get_db)):
     batch = db.get(InvoiceBatch, batch_id)
     if batch is None or not batch.file_path:
         return _not_found()
+    file_path = batch.file_path
+    # **渲染之前就把连接还回去**（2026-11-12）。
+    #
+    # 渲染是 300 DPI 栅格化 + PNG 编码，**几十毫秒起步**，而且
+    # ``print_pages._render_lock`` 是**进程级**的 —— 一个进程同时只渲染一页，
+    # 排队的请求攥着连接干等。
+    #
+    # 一次多页打印会让几十上百个 PNG 请求同时在飞（实测同一秒最多 26 个，
+    # 那一分钟 74 个）。连接被渲染期攥着的话，它们会把这个进程的连接池
+    # （4 + 3 = 7 条）占满，**别的正常接口**（记账、查账）就排队超时。
+    #
+    # ``Session.close()`` 只归还连接、不清掉已加载的列属性，所以
+    # ``file_path`` 在关闭之后照样读得到（上面已经取成了局部变量）。
+    db.close()
     try:
-        path = storage.path_for(batch.file_path)
+        path = storage.path_for(file_path)
         data, _width, _height = page_bytes(path, page_index)
     except (OSError, ValueError, IndexError, pdfium.PdfiumError) as exc:
         log.warning("发票页图片读取失败（批次 %s 第 %s 页）：%s", batch_id, page_index, exc)

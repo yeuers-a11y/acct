@@ -621,9 +621,17 @@ def create_voucher(
         # 修法与「把一张凭证挪进另一个期间」那条路**同一口径**
         # （``update_voucher`` 里的跨期改号）：``period_prefix`` 给出该期
         # 出现次数最多的凭证字；期间一张都没有时回落成「记」。
-        prefix = svc_organize.period_prefix(db, period, fallback="记")
+        #
+        # **凭证字只在这条路上去查**（2026-11-12）：导入路径的号是 Excel
+        # 给定的（``given_no`` 非空），算出来的凭证字**根本不会被用到** ——
+        # 而 ``period_prefix`` 是一次「按期间分组计数」的聚合查询，
+        # 一次 5000 张的导入就是 **5000 次用不上的查询**。
         given_no = svc_organize.require_no(voucher_no)
-        no = given_no or next_voucher_no(db, period, prefix=prefix)
+        if given_no:
+            no = given_no
+        else:
+            prefix = svc_organize.period_prefix(db, period, fallback="记")
+            no = next_voucher_no(db, period, prefix=prefix)
         # **日期不能早于本期已存在的最后一张**（审计报告 §3.18 的后半句）。
         #
         # 新凭证拿的是本期**最大**的号（排在最后），而「整理就绪」体检要求
