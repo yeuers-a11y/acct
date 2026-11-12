@@ -12,6 +12,120 @@
 
 ---
 
+---
+
+## 2026-11-12 · `c33573dcb225` → 生产机 43.138.178.174（4 核 4G 之后把容量闸门一起打开）
+
+**版本**：`c33573dcb225ef37a11380f4d2f8c4cc8b842b96`（分支 `master`）
+**产物**：本地门禁构建，`dist-artifacts/release-c33573dcb225/`；三个归档双端 SHA256 通过，manifest 与完整提交一致。
+
+| 产物 | 字节 | SHA256 |
+|---|---|---|
+| `cwq-backend-c33573dcb225.tar.gz` | 7,722,963 | `a43bf62a57aebfb0868fe82be0f4aab8195d410ce01db3657db2a64f5a3d3233` |
+| `cwq-frontend-c33573dcb225.tar.gz` | 1,522,815 | `0ef40c8e71408fb864b80b26e03b5c78fe7b330e788ade644eea6113d6ac1265` |
+| `cwq-deploy-c33573dcb225.tar.gz` | 230,181 | `1dc9fc78800a126b5c19ad2ef0f849e6ec9cd921ee96eae472acc0ad1ac3058d` |
+
+**发布结果**：一次成功，退出码 0，7/7 步；2026-11-12 20:57:06（北京时间）发布完成，日志 `/root/deploy-c33573dcb225.log`。
+**回退材料**：`/www/wwwroot/acct.xins.live/.releases/20261112-205636/`（上一版 backend + dist + 产物副本 + 迁移前 SQL 备份 55,206,593 字节，`db_backup.err` 0 字节）。
+**schema**：迁移 `0053_profit_carry_forward → 0054_subject_parent_index`（第 4 步执行、第 5 步复核过，head = `0054_subject_parent_index`）。
+**本次提交**：`9ba6d79`（部署与容量）、`c33573d`（数据库索引）、`docs(发布)`（本条）。
+
+### 改了什么
+
+用户要求：「重新做线上项目的性能优化，目前的生产服务器性能要利用起来，不能自己给自己制造瓶颈」。
+
+生产机 2026-11-12 从 2 核 2G 升到 **4 核 4G**（AMD EPYC 7K62，4 vCPU 无 SMT，3729 MiB，swap 1 GiB 已用 0），
+而**闸门还停在 2 核 2G 时代**。这一轮撤掉的是那些**按旧硬件写的**限制。
+完整推导见 `docs/性能优化方案_20261112.md`。
+
+- **worker 2 → 4**：4 核机器上 2 个 worker 物理上就用不满一半；一次慢请求不再砍掉一半服务能力。
+- **systemd**：`MemoryHigh` 640M → **1152M**、`MemoryMax` 768M → **1536M**
+  （768M 在 4 个 worker 下是必炸的：稳态 767 MB、峰值 920 MB 越线 → cgroup OOM →
+  `OOMPolicy=kill` → `StartLimitBurst=5/300s` 下变成重启风暴）、`CPUWeight` 50 → **100**
+  （旧注释写的「同机还有 11 个子域与 3 个 Docker 容器」已不成立；PG 与 nginx 的 systemd 默认值
+  都是 100，API 只给 50 的话整机 CPU 饱和时 API 只拿到 1/3）。
+- **nginx upstream keepalive 32 → 8**：keepalive 是**每个 nginx worker 一份**，
+  4 × 32 = 128 正好卡满 uvicorn 的 4 × 32 = 128 个 socket 名额 —— 卡满的后果不是「慢」，
+  是**新连接直接被回 503**。补了护栏断言
+  （`test_空闲上游连接不能占满uvicorn的socket名额`）。
+- **PG 参数**（sighup 级，`pg_reload_conf()` 即生效，**零停机**）：`work_mem` 2MB → **8MB**
+  （实测消除溢写的临界点：2MB 落盘排序、4MB 仍溢写 240kB、8MB 起 HashAggregate 不溢写）、
+  `effective_cache_size` 640MB → **2GB**、`maintenance_work_mem` 64MB → **256MB**、
+  `max_wal_size` 512MB → **2GB**、`autovacuum_work_mem` 32MB → **64MB**。
+  `shared_buffers` **不动**（库只有 95 MB，`blks_hit` 命中率 99.998%，抬它只是把常驻内存
+  换成一个用不上的缓存，而它是 `postmaster` 级）。
+- **连接池**：每进程 `5+5` → **`4+3`**，PG `max_connections` **30 → 40**（`postmaster` 级，
+  本次随发布重启 PG 生效）。理由是**算术**：4 个 worker 分 30 个槽，扣掉 3 个超级用户预留与
+  4 个其它进程预留只剩 23 个可用 —— 每人 5 条，而每进程真实需要 **7** 条
+  （4 路 claim + 1 条插件心跳 + 1~2 条用户请求，这是数出来的）；少的那几条不会消失，
+  它们变成「在 `pool_timeout` 里排队 5 秒然后 503」。
+  预算：`4 × (4 + 3) + 4 + 3 = 35 ≤ 40`（普通角色可用 37，应用侧 32，余 5 槽）。
+- **nginx 日志补 `$request_time` / `$upstream_response_time`**：应用侧是 `--no-access-log`，
+  这两个字段是「用户感知延迟」的唯一来源 —— 原先那套 `log_format` 里没有时间字段，
+  「流畅」既不可度量、也无法验收。
+- **`subject.parent_id` 补单列索引**（迁移 `0054`）：`parent_id` 原先只在复合索引
+  `ix_subject_book_year_tree` 的**第三位**，「只按 parent_id 查」用不上它 —— 而那正是
+  `fn_subject_leaf_guard` 这个行级触发器每次插/改科目都要跑的 EXISTS。
+  生产实测 25 天累计 `seq_scan 46,264`（约 1.0 G 行），与 `n_tup_ins 39,114` + `n_tup_upd 11,642`
+  几乎一一对应。
+
+### 闸门与产物
+
+| 闸门 | 结果 |
+|---|---|
+| 后端全量 | ✅ 退出码 0，**无 failed / error**（`PLUGIN_ENABLED=false`，`-n 2`）。**xdist 未打印最终汇总行**，用例数用 `--collect-only` 单独数得 **4,794**；确切 passed/skipped 数以 CI 的 backend job 为准 |
+| 受影响文件定向复跑 | ✅ `test_prod_config_guard.py` / `test_perf_production_guards.py` / `test_migration_guardrails.py` / `test_audit_fix_login_failure_counter.py` 共 104 条全过（池参数改小曾把其中 2 条并发用例搞红，见下） |
+| 前端测试 + 构建 | ✅ `node --test tests/*.test.mjs`：**339 passed / 0 failed**；`npm run build` 成功（160 个文件 Brotli 预压缩，2302 KB → 693 KB） |
+| 文档三闸 | ✅ `archdoc-regroup`（`ARCHITECTURE.md` 重建后逐字未变）/ `archdoc-toc`（目录全部命中）/ `archdoc-refs`（段号契约成立：编号唯一、基线未变、所有引用可解） |
+| 发布脚本沙箱 | ✅ `deploy/tests/test_deploy.sh` **242 通过 / 0 失败**（本轮 `deploy/` 改过，这条是真跑的） |
+| nginx 配置检查 | ✅ `deploy/tests/nginx_conf_check.py` **81 通过 / 1 失败** —— 失败那一条是「当前不是 root，`nginx -t` 要 bind 80/443」，**与配置内容无关** |
+| 产物洁净性 | ✅ `check-artifact-clean.py`：406 / 34 / 330 个成员，无 AppleDouble；manifest 与校验和自洽 |
+| 目标机只读体检 | ✅ `deploy.sh --check-only`：授权标记 ✅、后端依赖已就绪、锁文件 `requirements.lock`、磁盘可用 51G |
+| 生产验收 | 见下 |
+
+### 生产验收
+
+| 项 | 实测 |
+|---|---|
+| 服务 | `ActiveState=active`、**`NRestarts=0`**、`journalctl -p err` 无条目 |
+| worker | **4 个** uvicorn worker（RSS 各 ~185 MB），启动参数 `--workers 4 --limit-concurrency 32` |
+| worker 环境 | 四个进程的 `/proc/<pid>/environ` 都是 `DB_POOL_SIZE=4`、`DB_POOL_MAX_OVERFLOW=3`、`CWQ_API_WORKERS=4`、`CWQ_PLUGIN_EXPECTED_WORKERS=4` |
+| 内存 | `MemoryCurrent` **638 MB** / `MemoryPeak` 640 MB（上限 1152M / 1536M，**未触顶**）；整机 3729 MiB 中 available 2537 MiB，**swap 仍为 0** |
+| PG | `max_connections=40`、`superuser_reserved_connections=3` → 普通角色可用 **37**；`work_mem=8MB`、`effective_cache_size=2GB`、`maintenance_work_mem=256MB`、`max_wal_size=2GB`、`autovacuum_work_mem=64MB`、`shared_buffers=160MB` 全部生效 |
+| schema | `alembic_version = 0054_subject_parent_index`（head）；`subject` 表多出 `ix_subject_parent` |
+| 索引效果 | 触发器那条 EXISTS 从 `Seq Scan 22,962 行 / 5.769 ms` 变成 **`Index Only Scan using ix_subject_parent` / 0.589 ms**（Heap Fetches: 0）—— **约 10 倍** |
+| 插件屏障 | `plugin_cohort.expected_workers=4`，4 条 HOST 行齐；三个插件在 4 个 worker 上都 `LOADED`；`/api/health` 返回插件 `READY` |
+| 双端健康 | `http://127.0.0.1:8000/api/health` 与 `https://acct.xins.live/api/health` 都返回 `{"ok":true,...,"env":"prod"}` |
+| 延迟 | nginx 日志已带 `rt=` / `urt=`；发布后样本 p50 **13 ms**（样本量小，见下） |
+
+### 过程中踩到的一个坑（值得记）
+
+把生产池从 `5+5` 收到 `3+2` 之后，`test_audit_fix_login_failure_counter.py` 的两条**并发**用例红了
+（日志是「连接池超时 POST /api/auth/login」与「慢请求 5013ms」）—— 它打的 8 路并发**继承了生产的池大小**，
+池一收就排队超时。
+
+**根因是测试继承了生产配置**：生产池是按「worker 数 × 每进程上限」与 PG 的 `max_connections`
+一起算出来的，而测试是**单进程**跑 8 路并发。修法是让测试池**单独指定**（`tests/conftest.py`
+里显式设 `DB_POOL_SIZE=10` / `DB_POOL_MAX_OVERFLOW=10`），而不是去迁就生产参数 ——
+那条用例要测的是「并发下失败计数一个都不丢」，不是「生产的池有多大」。
+
+### 已知问题 / 未做的
+
+- **SQL 层还有两处没有收窄**：`carry_forward_clause()`（`app/accounting/organize.py:432`）与
+  关键词 `summary ILIKE` 子查询（`app/accounting/vouchers.py:1743`、`app/api/vouchers.py:889`、
+  `app/mcp/tools/detail.py:713`）**都没按 `book_id` 过滤**。实测加上 `book_id` 能快 2 倍以上
+  （关键词 160 ms → 71 ms，结转 51.8 ms → 22.9 ms），但要改 **7 处**调用点；
+  MCP 那条路径实际只有 ~30 次/天，当前流量下用户感知不到 —— **留作下一轮**。
+- **延迟样本很弱**：nginx 日志这一轮才补上 `rt`/`urt`，发布后只取到 9 条样本。
+  「用户感知延迟」目前**可度量了，但样本量还不足以下结论**。
+- **本轮没有重测**「池放大到 20+20 反而慢 27%」那个 2026-11-08 的压测结论（沿用）。
+- **没有跑**生产压测 —— 真实流量只有个位数 rps，压出来的数字对「用户感知」没有参考价值。
+- **CI 未跑完**：本次提交已推上 `origin/master`，GitHub Actions 的 backend / frontend /
+  build-artifacts 三道 job 在本条记录写下时**尚未确认终态**；上面的用例数以本地全量为准，
+  CI 终态请以 GitHub 上那次 run 为准。
+
+---
+
 ## 2026-11-11 · `36d56adb3f52` → 生产机 43.138.178.174（光大 PDF 的紧凑时间列不再丢）
 
 **版本**：`36d56adb3f5212a765169401a8038987e0d9204a`（分支 `master`）
