@@ -120,9 +120,16 @@
   「用户感知延迟」目前**可度量了，但样本量还不足以下结论**。
 - **本轮没有重测**「池放大到 20+20 反而慢 27%」那个 2026-11-08 的压测结论（沿用）。
 - **没有跑**生产压测 —— 真实流量只有个位数 rps，压出来的数字对「用户感知」没有参考价值。
-- **CI 未跑完**：本次提交已推上 `origin/master`，GitHub Actions 的 backend / frontend /
-  build-artifacts 三道 job 在本条记录写下时**尚未确认终态**；上面的用例数以本地全量为准，
-  CI 终态请以 GitHub 上那次 run 为准。
+- **CI 这次根本没跑起来**：本次提交推上 `origin/master` 后，GitHub Actions 的 run
+  `43222899768` 里**每个 job 都被拒绝启动**，注解是
+  `The job was not started because recent account payments have failed or your
+  spending limit needs to be increased` —— 这是**账号账单/额度**问题，与本次改动无关
+  （job 在 1~2 秒内就失败了，连 runner 都没起来）。
+  **但这不是「这一次」的例外**：查最近 60 次 run，**最后一次 job 真的跑起来并且全绿是
+  2026-11-06**（`17eab0218`）；2026-11-07 之后的每一次 run 都是同一个拒启动注解。
+  也就是说 **11-07 以来所有发布（含本条）都只有本地闸门，没有 CI 全量闸门**。
+  要恢复 CI，得去 GitHub 的 `Billing & plans` 把额度或付款方式处理掉 ——
+  **这件事本仓库改不了，得人去点**。
 
 ---
 
