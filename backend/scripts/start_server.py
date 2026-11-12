@@ -54,8 +54,10 @@ def launch_command(mode, *, host, port, workers):
     #   server** —— 空闲连接归哪个 worker 由内核决定、会粘住，最坏情况
     #   「16 条空闲 + 50 个在途」会挤在同一个 worker 上，32 个名额直接满，
     #   新连接被回 503（19 字节的 Service Unavailable）。
-    #   **生产日志里已经有过 29 条这样的 503**，全部是
-    #   ``/api/print/invoices/…`` 的 PNG 请求。
+    #   **生产日志里 29 条 503 中有 21 条是这种 19 字节的 uvicorn 拒绝** ——
+    #   17 条是 ``/api/print/invoices/…`` 的 PNG（11-01 一次 64 页打印），
+    #   4 条是 11-08 的 ``/api/books/30/…``（PG 连接槽耗尽顶过上限，属下游
+    #   症状）；另外 8 条是 92 字节的插件 JSON 503，与这里无关。
     #
     #   它是 fd 与内存的安全网，**不承担「保护数据库」的职责** ——
     #   那件事由 ``DB_POOL_SIZE + DB_POOL_MAX_OVERFLOW``（每进程 7）加
@@ -110,7 +112,9 @@ def launch_command(mode, *, host, port, workers):
     #   upstream 模块的默认值 60 秒 —— **与这里正好打平**）。
     #   两边打平时，到点 nginx 认为「这条还能复用」、uvicorn 同时把它关了，
     #   于是复用到一条正在关闭的连接 → nginx 回 502
-    #   （`upstream prematurely closed connection`，生产 error_log 里有 3 次）。
+    #   （`upstream prematurely closed connection`：生产 error_log 里共 14 次，
+    #   其中**真正落成 502 的只有 5 条**；194 条 502 里的另外 185 条是发版
+    #   重启窗口的 `connect() failed`，与这条无关）。
     #   **必须让 nginx 先放弃**，所以是 50s vs 60s。
     #   原来这里是 120：nginx 侧当时给的是 65 秒，留着「nginx 认为可以复用、
     #   但后端还攥着」的僵尸连接。

@@ -552,10 +552,10 @@ def test_空闲上游连接不能占满uvicorn的socket名额():
     （uvicorn 判的是 ``len(self.connections) >= limit``，空闲 keep-alive
     连接照样占名额），现象像「服务挂了」。
 
-    **这不是理论**：生产日志里有 29 条 19 字节的 503（10-29 八条、
-    11-01 十七条、11-08 四条），**全部**是 ``/api/print/invoices/…`` 的
-    PNG 请求 —— 一次多页发票打印，浏览器会并发拉几十张 PNG，
-    撞上被空闲连接占满的那个 worker 就是 503。
+    **这不是理论**：生产日志里 29 条 503 中有 **21 条**是这种 19 字节的
+    uvicorn 拒绝 —— 17 条是 ``/api/print/invoices/…`` 的 PNG（11-01 一次
+    64 页打印），4 条是 11-08 的 ``/api/books/30/…``（PG 连接槽耗尽顶过
+    上限，属下游症状）；剩下 8 条是 92 字节的插件 JSON 503，不是 uvicorn 发的。
 
     所以判据落在**每个 uvicorn worker**上：最坏空闲连接数
     （= nginx worker 数 × keepalive）不能超过它的 socket 名额的一半。
@@ -641,7 +641,8 @@ def test_nginx的空闲上游连接必须比后端先放弃():
     两边**正好打平**（都是 60 秒）时，到点 nginx 认为「这条还能复用」，
     uvicorn 同时把它关了 —— 于是复用到一条正在关闭的连接，
     nginx 收到 ``upstream prematurely closed connection`` → 回 502。
-    生产 error_log 里能查到这种（3 次）。
+    生产 error_log 里共 14 次，其中**真正落成 502 的只有 5 条**
+    （194 条 502 里另外 185 条是发版重启窗口的 ``connect() failed``）。
 
     **必须让 nginx 先放弃**：早 10 秒（50s vs 60s）就够，
     不用改 uvicorn 那一侧（那是「后端多久不吭声就断开」的语义，
