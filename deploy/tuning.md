@@ -378,9 +378,11 @@ psql -c "EXPLAIN (ANALYZE, BUFFERS) <你的聚合查询>;" | grep -i "Sort Metho
 
 ## 五、nginx 主配置
 
-以下三条属 `http {}` / main 级，**必须改 `/etc/nginx/nginx.conf` 主配置**，
-`conf.d/cwq.conf` 里写不了（写在 conf.d 反而会因为主配置的 include 规则被
-加载两次）。`cwq.conf` 文件头已说明这条边界。
+下面这几条属 main 级 / `events {}` / `http {}`，**必须改 `/etc/nginx/nginx.conf`
+主配置**，`conf.d/cwq.conf` 里写不了（写在 conf.d 反而会因为主配置的 include
+规则被加载两次）。`cwq.conf` 文件头已说明这条边界。
+**这些都不在仓库里** —— `deploy/nginx/` 只有站点 conf，没有主配置模板，
+换机或重装 nginx 会丢，必须照着这份手工配。
 
 ```nginx
 worker_processes auto;      # 跟随 CPU 核数
