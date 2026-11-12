@@ -142,8 +142,14 @@ def launch_command(mode, *, host, port, workers):
     # 而那个默认值将来谁改了就没人知道了。
     return [sys.executable, '-m', 'gunicorn', 'app.main:app', '-k', 'uvicorn.workers.UvicornWorker',
             '--bind', f'{host}:{port}', '--workers', str(workers), '--timeout', '120',
-            '--limit-requests', str(max_requests),
-            '--limit-requests-jitter', str(jitter),
+            # **gunicorn 的名字是 --max-requests**，不是 uvicorn 的
+            # --limit-max-requests。2026-10-24 那次重写把 uvicorn 的名字照抄
+            # 过来了（写成 --limit-requests），gunicorn 认不出就**直接以参数
+            # 错误退出** —— 容器起不来，且报错发生在 worker 数生效之前，
+            # 所以「Docker 只有 2 个 worker」这类症状从来不会出现。
+            # 对照过 lock 里钉的 gunicorn 26.2.0 的 `gunicorn/config.py`。
+            '--max-requests', str(max_requests),
+            '--max-requests-jitter', str(jitter),
             '--graceful-timeout', str(graceful_timeout)]
 
 
@@ -163,8 +169,10 @@ def main():
     parser.add_argument('--workers', type=int, default=None)
     args = parser.parse_args()
     try:
-        # 兜底 4：单机 4 核时的合理值。Dockerfile 的 CMD 不传 --workers
-        # 也不设 CWQ_API_WORKERS，落到这里 —— 留 2 就是在 4 核机上只开一半。
+        # 兜底 4：单机 4 核时的合理值。**注意 Docker 那条路目前起不来** ——
+        # Dockerfile 的 CMD 走 --server gunicorn，而 gunicorn 在本机 .venv
+        # 里没装（只在镜像里由 requirements.lock 装）；这是刻意的，别在本地
+        # 补装它。这个兜底值等那条路修好后才有意义。
         workers = args.workers if args.workers is not None else int(os.environ.get('CWQ_API_WORKERS', '4'))
         command = launch_command(args.server, host=args.host, port=args.port, workers=workers)
     except ValueError as exc:

@@ -242,6 +242,29 @@ def test_worker回收不会卡死在关闭里():
         f"gunicorn 没有 --graceful-timeout：{gunicorn_cmd}")
 
 
+def test_gunicorn那条路的参数名必须是gunicorn自己的():
+    """gunicorn 与 uvicorn 的**同名不同字**参数不能照抄。
+
+    2026-10-24 那次重写把 uvicorn 的 ``--limit-max-requests`` 照抄成
+    ``--limit-requests`` 塞进 gunicorn 分支 —— gunicorn 认不出这个开关，
+    **启动就以参数错误退出**（对照 lock 里钉的 gunicorn 26.2.0 的
+    ``gunicorn/config.py``：它叫 ``--max-requests`` / ``--max-requests-jitter``）。
+    这条用例钉住名字，免得下次又「统一一下」。
+    """
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("cwq_start_server", START_SERVER)
+    launcher = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(launcher)
+
+    cmd = launcher.launch_command("gunicorn", host="0.0.0.0", port=8000, workers=4)
+    assert "--max-requests" in cmd, f"gunicorn 的请求数上限要用它自己的名字：{cmd}"
+    assert "--max-requests-jitter" in cmd, f"gunicorn 的抖动参数同上：{cmd}"
+    assert "--limit-requests" not in cmd, (
+        "``--limit-requests`` 不是 gunicorn 的开关（那是 uvicorn 的 "
+        f"``--limit-max-requests``）—— 它会以参数错误退出：{cmd}")
+
+
 def test_优雅退出超时是可配的():
     """超时值要能从 .env 调 —— 机器的负载不一样，最长请求也不一样。"""
     src = START_SERVER.read_text(encoding="utf-8")
