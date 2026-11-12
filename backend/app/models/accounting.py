@@ -42,6 +42,16 @@ class Subject(Base, TimestampMixin):
         # 少了 year 这一维，2027 年导入一张编码相同的科目表就会撞 2026 年的行。
         UniqueConstraint("book_id", "year", "code", name="uq_subject_book_year_code"),
         Index("ix_subject_book_year_tree", "book_id", "year", "parent_id", "sort_no"),
+        # **单列 parent_id**（迁移 0054）。上面那条复合索引的第三列才是
+        # parent_id，所以「只按 parent_id 查」用不上它 —— 而这正是系统里
+        # 最频繁的一类查询：
+        #   * ``fn_subject_leaf_guard`` 这个 BEFORE INSERT OR UPDATE 行级
+        #     触发器，**每插/改一个科目就跑一次**；
+        #   * ``api/subjects.py`` 里改父级、删科目、重算叶子标记的那几处
+        #     N+1 式子查询（每层循环一次）。
+        # 生产实测：没有这个索引时那条 EXISTS 是全表扫（22,962 行 /
+        # 5.77 ms），25 天里触发了约 46,264 次 ≈ 1.0 G 行。
+        Index("ix_subject_parent", "parent_id"),
         # 每个科目必须挂在一个已登记的年度账套上（迁移 0032）。
         # 与 ``period`` 的那条组合外键同源：期间与科目都只能落在登记过的年度上。
         ForeignKeyConstraint(
