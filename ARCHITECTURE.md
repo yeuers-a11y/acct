@@ -9981,7 +9981,10 @@ AttributeError: 'int' object has no attribute 'tzinfo'
 
 - `moves` **按期间分键**，一条不再是整本账而是**一期**（生产账套 30 实测：
   整本一次 51.5 ms，单期 6.3 ms）。所以上界必须装得下**至少一整本**
-  （60 期），从 `4` 调到 `64` ≈ 9 MB/worker，与旧上界同量级。
+  （生产账套实测 **84 期**），从 `4` 调到 `96` ≈ 9 MB/worker，与旧上界同量级。
+  TTL 同步从 `60` 秒抬到 `3600` 秒：键里带的是**库里的版本号**，数据一变键就变，
+  TTL 只决定「一条没人访问的键多久让位」；而生产请求中位数是 1 请求/分钟 ——
+  60 秒的窗口等于没有缓存。**抬 TTL 不影响正确性**，理由见下一段。
 - `period_data_version.data_version` 进 `moves` 的键 —— 改一张凭证只废掉它自己那一期。
   但 `moves` 里存的是**沿科目树汇总额**，所以键里**还要**带 `book.data_version`：
   科目重挂父级（只顶整本级计数器）会改变这一期的汇总，漏了它就会读到旧汇总、
@@ -10004,9 +10007,9 @@ AttributeError: 'int' object has no attribute 'tzinfo'
 
 | 层 | 改了什么 | 为什么 |
 |---|---|---|
-| **PostgreSQL** | `deploy/tuning.md` 拆出「1.6 GB 档」（`shared_buffers=160MB` / `work_mem=2MB` / `max_connections=30` …） | 原来的 4 GB 档落在这台机上，PG 自己就要 **≥1712 MB** —— **超过全机 1600 MB**，必然 swap |
-| **systemd** | `MemoryHigh=320M` + `MemoryMax=512M`（**原来那行是注释掉的**）、`Restart=on-failure`、`StartLimitBurst=5`、`OOMPolicy=kill` | 没有 cgroup 上限 = OOM killer **挑最大的进程杀** = 杀 PostgreSQL（未提交事务回滚、连接断开），症状却在应用这边 |
-| **uvicorn** | `--limit-concurrency 32` / `--limit-max-requests 2000` / `--no-access-log` | 排队中的请求照样占内存；worker 永不回收而账越记越多；访问日志与 nginx 的那份**完全重复** |
+| **PostgreSQL** | `deploy/tuning.md` 的「**4 GB 档**」（`shared_buffers=160MB` / `work_mem=8MB` / `max_connections=40` / `maintenance_work_mem=256MB` …） | 4 GB 机器上 4 GB 档放得下；`work_mem` 还是**实测临界点**（2 MB 会落盘排序）。`max_connections` 从 30 抬到 40 是为了给 4 个 worker 的连接池让路（`4 × (4+3) + 4 + 3 = 35`） |
+| **systemd** | `MemoryHigh=1152M` + `MemoryMax=1536M`、`Restart=on-failure`、`StartLimitBurst=5`、`OOMPolicy=kill`、`LimitNOFILE=8192` | 没有 cgroup 上限 = OOM killer **挑最大的进程杀** = 杀 PostgreSQL（未提交事务回滚、连接断开），症状却在应用这边。上限按 `ps` RSS 实测值（4 worker 稳态 ≈ 767 MB / 峰值 ≈ 920 MB）留 25% 余量 |
+| **uvicorn** | `--workers 4` / `--limit-concurrency 96` / `--limit-max-requests 2000` / `--timeout-keep-alive 60` / `--no-access-log` | 排队中的请求照样占内存；worker 永不回收而账越记越多；访问日志与 nginx 的那份**完全重复**。`--limit-concurrency` 判的是**打开的 socket 数**（空闲 keep-alive 也占名额），所以它要装得下「一次多页打印的并发 + 最坏倾斜下的空闲连接」——`200 页 ÷ 4 worker + 16 = 66 ≤ 96` |
 
 #### 11.16.5 备份不能落在 /tmp
 
