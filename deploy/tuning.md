@@ -770,6 +770,8 @@ sudo -u postgres /usr/lib/postgresql/16/bin/psql -d cwq -c \
 反过来不成立。服务坏掉而套接字还在 listen 时，请求会**连得上却没人应答**，
 nginx 一直等到 `proxy_read_timeout`（180 秒）才回 504；停掉 socket 才会
 连着停掉服务。
+（**「服务起不来」≠「服务被 stop」**：被 stop 的服务会被下一个入站连接**按需
+拉回来** ⇒ 那种形态是**延迟后的 200**，不是 504。systemd 257 容器实测过。）
 
 **⚠️ 生产机上已经有一份手工修过路径的 unit**
 （`/etc/systemd/system/cwq-api.service`），它的路径类键已经是

@@ -724,6 +724,12 @@ on_exit() {
       log "     socket 激活下：套接字**仍在监听**、没人应答 ⇒ nginx 的现象是"
       log "       **504**（挂到 nginx 的 proxy_read_timeout，本机 180 秒），**不是 502**。"
       log "       看到 504 就说明走的是这条路径（服务没起来），而不是「端口没人监听」。"
+      log "     **两个例外，别把它们当成上面那条**："
+      log "       * socket 单元进了 failure mode（TriggerLimit 撞满 —— 服务一直"
+      log "         起不来时，**每个**入站连接都在消耗它）⇒ 套接字不再接受连接 ⇒"
+      log "         现象变成**立刻 502** 而且**不自愈** ⇒ systemctl restart cwq-api.socket"
+      log "       * 服务只是被 stop（不是起不来）⇒ 下一个入站连接会由 systemd 按需"
+      log "         拉回来 ⇒ 请求是**延迟后的 200**，不是 504"
       log "     拉起上一版：systemctl restart cwq-api"
       log "       （socket 激活下**这一步不再产生 502 窗口** —— 套接字一直在）"
       log "     想让 :8000 **彻底没人监听**（立刻回 502 而不是挂 180 秒）："
@@ -1447,9 +1453,14 @@ unit_fd_numbers(){
   code="$(sed -e 's/[[:space:]]*#.*$//' "$unit")"
   grep -oE -- '--fd([[:space:]]+|=)[0-9]+' <<<"$code" | grep -oE '[0-9]+' || true
 }
-# 现网是不是 socket 激活的形态 —— 决定「服务停了」时 nginx 看到的是 502 还是 504：
+# 现网是不是 socket 激活的形态 —— 决定「服务起不来」时 nginx 看到的是 502 还是 504：
 #   socket 形态 ⇒ 套接字还在 listen、没人应答 ⇒ **504**（挂到 proxy_read_timeout）
 #   老形态     ⇒ 进程一死端口就没人监听 ⇒ **502**（connect() 被拒）
+#
+# **是「起不来」，不是「被 stop」**：socket 激活是**按需**的 —— 被 stop 的服务
+# 会被下一个入站连接**重新拉起来**（systemd 257 容器实测：停掉 1 秒后又变
+# active，端口一直有人监听）⇒ 那种形态下请求是**延迟后的 200**，不是 504。
+# 只有「服务起不来」（代码坏了、启动预检失败、依赖装不上）才是没人应答的 504。
 socket_form_installed(){
   [[ -f "$SYSTEMD_UNIT_DIR/cwq-api.socket" ]] && unit_uses_socket_fd
 }

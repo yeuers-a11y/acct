@@ -133,14 +133,17 @@ ExecStartPre=/opt/cwq/backend/.venv/bin/python scripts/preflight.py
 # 服务照常起），再把这一行换成 --fd 3**。换完必须 systemctl daemon-reload，
 # 否则 systemd 用的是缓存里的旧 ExecStart。
 #
-# **一条已知的代价（核实过，这一版不改代码，只记在这里）**：uvicorn 的
-# bind_socket() 在 fd 分支上把地址族写死成 AF_UNIX
+# **TCP_NODELAY 由我们自己打开**（2026-11-13 补；代码在
+# scripts/start_server.py 的 _enable_tcp_nodelay()，在 exec 之前设）。
+# uvicorn 的 bind_socket() 在 fd 分支上把地址族写死成 AF_UNIX
 # （``socket.fromfd(self.fd, socket.AF_UNIX, socket.SOCK_STREAM)``），
 # 而 uvloop 按 family 选传输实现 ⇒ 这个连接走的是 UnixTransport，
-# **TCP_NODELAY 不会被打开**（uvicorn 自己 bind 的 TCP 路径会显式关掉它）。
-# 本机 loopback 的往返本来就在微秒级，Nagle 能合并的东西很少，所以这条在
-# 现在这个部署形态下（nginx 与 API 同机）可以接受；
-# **一旦 nginx 挪到别的机器（跨网卡），必须重新量** —— 那时 Nagle + delayed ACK
+# **那条路上没有任何人设 TCP_NODELAY**（uvloop 只在 TCPTransport 的构造里
+# 调一句 ``uv_tcp_nodelay(handle, 1)``）⇒ 连接的 Nagle 停在「内核默认值
+# （开着）」。
+# 修法：在**继承来的监听套接字**上设一次 —— Linux 的 accept 会从监听套接字
+# **继承** TCP_NODELAY（实测 listener=1 → accepted=1）。
+# **nginx 一旦挪到别的机器（跨网卡）更要紧**：那时 Nagle + delayed ACK
 # 会以 40 ms 为台阶拖慢小响应。
 # getsockname()/getpeername() 仍返回正确的 TCP 元组，``scope["client"]`` 不受影响。
 ExecStart=/opt/cwq/backend/.venv/bin/python scripts/start_server.py \
