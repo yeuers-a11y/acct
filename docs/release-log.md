@@ -14,6 +14,79 @@
 
 ---
 
+## 2026-11-13 · `1971e72ff115` → 生产机 43.138.178.174（消 502 的第 0.5 步：先发一版认 `--fd` 的代码，unit 不动）
+
+**版本**：`1971e72ff1159843c31ba2954a09fc9d082d9c41`（分支 `master`）
+**产物**：本地构建，`dist-artifacts/release-1971e72ff115/`；三个归档双端 SHA256 通过，产物洁净性检查通过。
+
+| 产物 | 字节 | SHA256 |
+|---|---|---|
+| `cwq-backend-1971e72ff115.tar.gz` | 7,727,716 | `5e7e3e33071fcd59d23d8f0e2bc740b5a2eba04f07633091a137d7ec59143ebf` |
+| `cwq-frontend-1971e72ff115.tar.gz` | 1,522,834 | `e38e85eb77dfb64510fcf50e2465f68e79cd582e7e7d71c241735caff48b61e0` |
+| `cwq-deploy-1971e72ff115.tar.gz` | 266,415 | `4e7584bdc4f621cfc2b56c76e4b2757eac48b97977e84fe21f325291ad88b483` |
+
+**发布结果**：一次成功，退出码 **0**，7/7 步，2026-11-13 11:58:19 → 11:58:32（北京时间）。
+运行命令存于目标机 `/root/run-deploy-1971e72ff115.sh`；退出码 `/root/deploy-1971e72ff115.exit`。
+本次是**流式执行**（输出直接回到 SSH 会话），所以没有 `/root/deploy-*.log` 全文，只有现场留下的 `.exit` 与命令副本。
+**回退材料**：`/www/wwwroot/acct.xins.live/.releases/20261113-115811/`（上一版 backend + dist + 产物副本 + 迁移前 SQL 备份 55,222,710 字节，`db_backup.err` 0 字节）。
+**schema**：**无新迁移**（发布前后 `alembic current` 都是 `0054_subject_parent_index (head)`；deploy.sh 按 revision 前后比对判为「空操作」，没有喊「库已经前进」）。
+**本次提交**：`4122de6`（预检前移 + socket 激活）、`52858f0`（半迁移形态中止、FreeBind）、`4865db2`（socket 判定边界、老形态显式承认、空迁移不误报）、`acf84f0`（合并 master）、`d605539`（计数订正对齐、「起不来」与「被 stop」分开）、`1971e72`（socket 单元被判 failed 的机制订正 + 重启前 reset-failed）。
+
+### 改了什么
+
+**这一版的目的不是功能，是把「socket 激活」的地基先铺好。** socket 激活要求服务进程从 systemd 手里接过监听套接字（`--fd 3`），而现网的 `start_server.py` 不认这个参数 —— 顺序是硬的：**先发认 `--fd` 的代码，再改 unit**。反了就是「用 `--fd` 去起不认它的旧代码」→ argparse 拒绝 → 服务起不来。
+
+| 改动 | 位置 |
+|---|---|
+| `--fd` 入口（给 fd 就不再自己 bind）；gunicorn 走这条路直接报错 | `backend/scripts/start_server.py` |
+| 继承来的监听套接字上补 `TCP_NODELAY`（uvloop 对 `--fd` 建的是 UnixTransport，**没人设 NODELAY**；Linux 的 accept 会从监听套接字继承这个选项） | 同上 |
+| 三道新闸：迁移前后 revision 比对、用**这一版**的 `preflight.py` 在**现网 cwd** 上预检、socket 形态判定（半迁移形态一律中止） | `deploy/deploy.sh` |
+| **默认中止**「会有 502 窗口」的发布，要显式 `CWQ_DEPLOY_ALLOW_502_WINDOW=1` | 同上 |
+| 重启前先 `systemctl reset-failed cwq-api cwq-api.socket`（服务崩过 5 次之后，5 分钟内的 restart 会被直接拒绝） | 同上 |
+| `cwq-api.socket` 模板 + `cwq-api.service` 模板（**这一步不装到生产机**） | `deploy/systemd/` |
+| 端到端冒烟：真把一个监听套接字 dup 到 fd 3、`uvicorn --fd 3 --workers 2`、请求一次断言 200 | `backend/tests/test_socket_activation_e2e.py` |
+| 部署沙箱 +174 条断言（共 345） | `deploy/tests/test_deploy.sh` |
+
+### 闸门
+
+| 闸门 | 结果 |
+|---|---|
+| 后端全量（`PLUGIN_ENABLED=false`、`-n 2`，在 `1971e72` 的**干净克隆**上跑） | **4803 项 / 0 失败 / 0 错误 / 10 skipped** |
+| 前端 | **339 通过 / 0 失败**；`npm run build` 通过（160 个文件 brotli 预压缩，2302 KB → 693 KB） |
+| 发布脚本沙箱演练 | **345 通过 / 0 失败**，退出码 0 |
+| 文档三闸（`archdoc-regroup` / `archdoc-toc` / `archdoc-refs`） | 全过（11081 行 / 44 章 / 9 组；段号契约成立） |
+| 产物洁净性 + 双端 SHA256 | 通过（406 / 330 / 35 个成员，本地与目标机各校验一次） |
+| **本次没跑** | `plugin-browser`（验的是插件构建与授权闭环，插件不在产物里）、`docker`（要联网装依赖，离线跑不了）—— 与本次改动无关，但按本文件的规矩写出来 |
+
+### 本次同时改的生产机 nginx（发布脚本不装 nginx，手工改的）
+
+`/etc/nginx/conf.d/acct.xins.live.conf` 的 upstream：`server 127.0.0.1:8000;` → `server 127.0.0.1:8000 **max_fails=0**;`
+备份 `acct.xins.live.conf.bak-maxfails-<时间戳>`，`nginx -t` 通过后 `nginx -s reload`。
+
+**为什么。** 默认 `max_fails=1` / `fail_timeout=10s`：一次 connect 失败就把**唯一**上游标记不可用 10 秒，这 10 秒里所有请求直接 502（`no live upstreams`）。加上它之后，窗口只剩「真正没人监听」的那一段。
+
+### 生产验收（发布后只读取证）
+
+| 项 | 实测 |
+|---|---|
+| `/api/health` | **200**，4.1 ms；`{"enabled": true, plugins [periodic/reimburse/sharedcard 全 READY]}` |
+| 站点 | `https://` 首页 200、`/api/health` 200（Host: acct.xins.live） |
+| 这一版的代码认 `--fd` | 是（`start_server.py --help` 里有 `[--fd FD]`） |
+| 已安装的 unit | **仍是老形态**：`--server uvicorn --host 127.0.0.1 --port 8000`；`/etc/systemd/system/cwq-api.socket` **不存在** |
+| `:8000` | uvicorn 自己 bind（5 个 python 进程 fd=3） |
+| 内存 | `MemoryCurrent` 633 MB / `MemoryPeak` 635 MB（上限 1152M/1536M，未触顶） |
+| 依赖 | `requirements.lock` 与现网逐字相同（`2cd0b587e479…`）→ venv 没被改写 |
+| **发布窗口的 502** | **0 条**。窗口是 11:58:20–11:58:27，那 7 秒里**没有请求到达**（access log 11:56:29 与 11:58:28 之间空了 2 分钟），所以 `connect() failed` 一条都没有；当天 5xx 合计 0 |
+
+**别把上面的 0 条读成「老形态没有窗口」**：窗口是真实存在的，只是这次没人撞上。要它消失，得做下一步。
+
+### 留下的问题
+
+1. **socket 迁移还没做**（第 1 步）。清单在 `deploy/systemd/cwq-api.socket` 的文件头：先装 socket 单元、再改 `cwq-api.service`（`Requires`/`After` + `--fd 3`）、`daemon-reload`、然后在**低峰窗口**里 `stop cwq-api && start cwq-api.socket && start cwq-api && enable cwq-api.socket`。那一步**自己会产生一次 502**（对照组），做完之后每一次发版才真的没有窗口。
+2. **「服务起不来」的失败形态与直觉相反**（systemd 257 容器实测，已写进 `deploy/systemd/cwq-api.socket` 与 `deploy/deploy.sh`）：撞满**服务的**启动限额（5 次 / 300 秒）之后，systemd 会把 socket 单元**一并**判 failed 并**关掉监听套接字** ⇒ 现象从「挂到 504」变成「立刻 502 且不自愈」；救法是 `systemctl reset-failed cwq-api cwq-api.socket && systemctl restart cwq-api.socket`，**只 restart socket 不够**。触发它的**不是** socket 单元自己的 TriggerLimit（服务 activating 期间连接只是排队，不计入触发计数）。
+
+---
+
 ## 2026-11-12 · `8c3a0f6cb462` → 生产机 43.138.178.174（同日第三轮：核验推翻了四个数，外加三处旧上限）
 
 **版本**：`8c3a0f6cb462158ca3d9250c231edb6e6b2a6921`（分支 `master`）
