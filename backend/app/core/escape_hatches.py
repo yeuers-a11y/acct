@@ -83,7 +83,7 @@ DEPLOY_SIDE_ESCAPE_HATCHES = (
     "ALLOW_DEPLOY_SCRIPT_MISMATCH",
 )
 
-#: **不是**逃生口的一档：部署侧还有这三个 ``CWQ_*``。
+#: **不是**逃生口的一档：部署侧还有这四个 ``CWQ_*``。
 #:
 #: 之所以要把它们**显式登记**（而不是「不在清单里就算了」），是因为
 #: CI 有一条断言：「deploy.sh 里出现的每个 ``CWQ_*`` 名字都必须在这里
@@ -95,11 +95,16 @@ DEPLOY_SIDE_ESCAPE_HATCHES = (
 #:     这一档**升级**成阻断，是**收紧**不是放宽；
 #:   * ``CWQ_CDN_UPLOAD=1`` —— 打开「发布时把静态资源上传到 CDN」这个
 #:     **附加动作**，不放松任何一道闸（缺脚本时它反而会拒绝）；
-#:   * ``CWQ_DEPLOY_TARGET_FILE`` —— 发布目标文件的位置，是**参数**不是开关。
+#:   * ``CWQ_DEPLOY_TARGET_FILE`` —— 发布目标文件的位置，是**参数**不是开关；
+#:   * ``CWQ_DEPLOY_DRILL_PREFLIGHT_FAIL=1`` —— **演练**用的：把启动预检的结果
+#:     打成失败，用来在生产上证明「预检不过 ⇒ 服务一秒都没停」。
+#:     它的方向与逃生口**相反**（逃生口是放行一道闸，它是逼一道闸失败），
+#:     所以不是逃生口 —— 但它同样是个部署侧开关，同样必须登记。
 DEPLOY_SIDE_NON_ESCAPE_SWITCHES = (
     "CWQ_DEPLOY_REQUIRE_BACKUP_ARTIFACT",
     "CWQ_CDN_UPLOAD",
     "CWQ_DEPLOY_TARGET_FILE",
+    "CWQ_DEPLOY_DRILL_PREFLIGHT_FAIL",
 )
 
 #: 部署侧的**参数**：它们只提供一个值，不改变任何一道闸的开合。

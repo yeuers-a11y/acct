@@ -3,6 +3,25 @@ Description=云财务记账系统 API (FastAPI)
 After=network.target postgresql.service
 Wants=postgresql.service
 # ---------------------------------------------------------------------------
+# socket 激活（2026-11-13）
+# ---------------------------------------------------------------------------
+# **监听套接字归 systemd 所有**（见 deploy/systemd/cwq-api.socket），
+# 服务只是接过来用。于是 ``systemctl restart cwq-api`` 时：
+#
+#     旧进程退出 → **套接字还在** → 新进程接的是同一个套接字
+#
+# 改之前套接字是 uvicorn 自己 bind 的，旧进程一退，:8000 上就没人监听，
+# nginx 的 connect() 直接被拒 → 发版窗口每一个请求都是 502
+# （生产 error_log 里历史 153 条 connect() failed，全部落在发版窗口）。
+#
+# Requires= 的两个作用在这里都要：
+#   * 启服务时把 socket 单元一起拉起来（套接字先 listen，服务后起来）；
+#   * **socket 单元被停掉时，服务一起停掉** —— 这是我们要的：
+#     套接字没了而服务还在，就是「端口在监听但没人应答」那种最难认的形态。
+# After= 只管顺序（socket 先起），**不产生依赖**。
+Requires=cwq-api.socket
+After=cwq-api.socket
+# ---------------------------------------------------------------------------
 # 重启风暴闸（2026-10-24 性能审计补上）
 # ---------------------------------------------------------------------------
 # **默认的 5 次 / 10 秒对一台内存有限、CPU 不多的机器是灾难性的。**
@@ -75,9 +94,33 @@ ExecStartPre=/bin/sh -c 'case "$CWQ_API_WORKERS" in ""|*[!0-9]*|0) echo "CWQ_API
 #   3 = schema 版本对不上 → 跑 alembic upgrade head（或 stamp，见报错文案）
 #   4 = 数据库连不上     → 查 postgresql.service / 网络 / 连接串
 # 它**不执行任何 DDL**：建表改表只由 Alembic 负责，启动路径只做版本检查。
+#
+# **它与 deploy.sh 里的那道预检不是同一件事，别当成重复。**
+# deploy.sh 的那道跑在**旧进程还在服务的时候**（迁移之后、切产物之前）——
+# 预检不过就**根本不停服务**，现网一个字节都没换。这一道是最后一道防线：
+# 手工 systemctl restart、改了 .env、机器重启之后走 systemd 起来的那些路径，
+# 只有它拦。
+#
+# 两道都跑不是浪费：它们量的是**不同时刻**的两个事实（发版前 / 起进程前），
+# 中间隔着一次迁移与一次切产物。
 ExecStartPre=/opt/cwq/backend/.venv/bin/python scripts/preflight.py
+# **--fd 3：接过来 systemd 已经 listen 好的套接字。**
+#
+# 监听地址与端口**不再写在这里** —— 它们写在 cwq-api.socket 的 ListenStream 里，
+# 那儿是唯一真源。两边都写就成两处真源，而「写错了一处」的后果是
+# 「服务起来但 nobody 听那个端口」。
+#
+# fd 3 是 systemd 的 socket 激活约定：传给服务的第一个套接字固定在 fd 3，
+# 并用 LISTEN_FDS/LISTEN_PID 告知数量与属主进程。
+#
+# **这一行与代码是一对**：``--fd`` 是 scripts/start_server.py 这一版才有的
+# 参数。用这一行去起一份**不认这个参数**的代码，argparse 当场拒绝 →
+# **服务起不来**（比「502 窗口」更糟）。
+# 所以顺序是硬的：**先发一版认 --fd 的代码（这一行还是 --host/--port，
+# 服务照常起），再把这一行换成 --fd 3**。换完必须 systemctl daemon-reload，
+# 否则 systemd 用的是缓存里的旧 ExecStart。
 ExecStart=/opt/cwq/backend/.venv/bin/python scripts/start_server.py \
-    --server uvicorn --host 127.0.0.1 --port 8000
+    --server uvicorn --fd 3
 # **Restart=on-failure，不是 always**（2026-10-24 性能审计改）。
 #
 # `always` 的语义是「**不管怎么退出都重启**」—— 包括**干净退出**。

@@ -34,9 +34,14 @@ def _env_int(name: str, default: int) -> int:
     return value
 
 
-def launch_command(mode, *, host, port, workers):
+def launch_command(mode, *, host, port, workers, fd=None):
     if not 1 <= workers <= 64:
         raise ValueError('CWQ_API_WORKERS 必须在 1 到 64 之间')
+    if fd is not None and mode != 'uvicorn':
+        # gunicorn 没有 --fd（它只认 --bind），套接字激活那条路它走不了。
+        # 早失败好过起来之后 bind 失败：那时 systemd 看到的是「进程反复退出」，
+        # 真实原因埋在日志中段。
+        raise ValueError('--fd 只能配 --server uvicorn（gunicorn 不支持 socket 激活）')
     # ---- 护栏参数（2026-10-24 性能审计给 1.6 GB 生产机加的）----
     #
     # --limit-concurrency
@@ -126,13 +131,22 @@ def launch_command(mode, *, host, port, workers):
     jitter = _env_int('CWQ_API_MAX_REQUESTS_JITTER', 200)
     graceful_timeout = _env_int('CWQ_API_GRACEFUL_TIMEOUT', 30)
     if mode == 'uvicorn':
-        return [sys.executable, '-m', 'uvicorn', 'app.main:app', '--host', host,
-                '--port', str(port), '--workers', str(workers), '--timeout-keep-alive', '60',
-                '--limit-concurrency', str(max_concurrency),
-                '--limit-max-requests', str(max_requests),
-                '--limit-max-requests-jitter', str(jitter),
-                '--timeout-graceful-shutdown', str(graceful_timeout),
-                '--no-access-log']
+        command = [sys.executable, '-m', 'uvicorn', 'app.main:app',
+                   '--workers', str(workers), '--timeout-keep-alive', '60',
+                   '--limit-concurrency', str(max_concurrency),
+                   '--limit-max-requests', str(max_requests),
+                   '--limit-max-requests-jitter', str(jitter),
+                   '--timeout-graceful-shutdown', str(graceful_timeout),
+                   '--no-access-log']
+        if fd is None:
+            command += ['--host', host, '--port', str(port)]
+        else:
+            # **--fd 与 --host/--port 互斥**：给了 fd 就由 systemd 持有监听套接字，
+            # 进程只管接过来用（uvicorn 的 bind_socket 优先看 fd）。
+            # 两边都给的话地址会被忽略 —— 而「忽略」在这里是危险的：
+            # 监听地址就写在了 socket 单元里，进程这边再写一份就成了两处真源。
+            command += ['--fd', str(fd)]
+        return command
     # gunicorn 那条路的访问日志**默认就是关的**（不传 --access-logfile 就没有）——
     # 刻意保持原样，不要加 ``--access-logfile -``：nginx 那份已经记了同一批
     # 请求，app 这份记第二遍只是在 2 vCPU 的机器上多花格式化与写盘。
@@ -167,6 +181,9 @@ def main():
     parser.add_argument('--host', default='127.0.0.1')
     parser.add_argument('--port', type=int, default=8000)
     parser.add_argument('--workers', type=int, default=None)
+    parser.add_argument('--fd', type=int, default=None,
+                        help='接过来一个已经 listen 的套接字（systemd socket 激活）。'
+                             '给了它就不再自己 bind --host/--port。')
     args = parser.parse_args()
     try:
         # 兜底 4：单机 4 核时的合理值。**注意 Docker 那条路目前起不来** ——
@@ -174,7 +191,8 @@ def main():
         # 里没装（只在镜像里由 requirements.lock 装）；这是刻意的，别在本地
         # 补装它。这个兜底值等那条路修好后才有意义。
         workers = args.workers if args.workers is not None else int(os.environ.get('CWQ_API_WORKERS', '4'))
-        command = launch_command(args.server, host=args.host, port=args.port, workers=workers)
+        command = launch_command(args.server, host=args.host, port=args.port,
+                                 workers=workers, fd=args.fd)
     except ValueError as exc:
         parser.error(str(exc))
     os.execvpe(command[0], command, restart_environment(workers))

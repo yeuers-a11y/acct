@@ -516,6 +516,44 @@ print_db_restore_procedure() {
   # 所以恢复命令把「schema 在 head」并进了成功判据：对不上就是非零退出。
 }
 
+# ---------------------------------------------------------------------------
+# 「库已经前进，而现网跑的还是上一版」—— 这两件事必须分开说
+# ---------------------------------------------------------------------------
+#
+# trap 里那段「库已迁移，不要直接重启服务」只在**代码被回退**之后才打
+# （ROLLBACK_SCOPE=code）。但迁移之后的**两道新闸**（启动预检、套接字检查）
+# 失败时，现网代码根本没被换过 —— trap 走的是「发布已生效」那条分支
+# （ROLLBACK_SCOPE 仍是 none），于是那句警告**永远不打印**。
+#
+# 而那正是最需要它的时刻：库已经前进到新 revision，跑着的还是上一版代码，
+# 上一版拒绝在比自己新的 schema 上启动（启动闸门 fail-closed）。
+# 谁在这时候 systemctl restart 一下，服务就再也起不来了。
+#
+# **判据不能是「迁移跑过了」（DB_MIGRATED=1）。**
+# 迁移跑过 ≠ 库前进了：这一版没有新迁移时 upgrade head 是**空操作**，
+# 而「库没前进」时喊「不要直接重启服务」会把人引到最贵的那条路上
+# （清空 schema 再灌 dump —— 丢写入）。
+# 所以判据是**现网正在跑的那份代码能不能接受现在的库** —— 拿 preflight 自己问
+# （它对「库比代码新」是 fail-closed 的，退出码 3）。
+# 退出码 0 = 兼容 = 重启安全；其它退出码（含 1/4：预检自己坏了、数据库连不上）
+# 一律按「不能证明兼容」处理 —— 说错方向的代价（多一次不必要的恢复）比
+# 漏说（服务再也起不来）小得多。
+warn_db_migrated(){
+  [[ "${DB_MIGRATED:-0}" == "1" ]] || return 0
+  local rc=0
+  ( cd "${APP:?}/backend" && "${VENV}/bin/python" scripts/preflight.py ) >/dev/null 2>&1 || rc=$?
+  if [[ $rc -eq 0 ]]; then
+    log "  ℹ️  迁移跑过了；现网这份代码也能接受现在的库（预检退出码 0）—— 重启服务是安全的。"
+    return 0
+  fi
+  log "  ⚠️  库已经前进到新版本，而现网跑的仍是上一版（现网代码的预检退出码 ${rc}）"
+  log "     **不要直接重启服务**（上一版代码拒绝在比自己新的 schema 上启动：启动闸门 fail-closed）"
+  log "     两个出路："
+  log "       1) 修好之后重新发布一次（迁移幂等，alembic 从当前 revision 接着走）—— 推荐"
+  log "       2) 回退库（**先清空 schema**，会丢掉备份之后的写入）："
+  print_db_restore_procedure "${RELEASES:-<无>}/${STAMP:-<无>}/database-before-migration.sql"
+}
+
 rollback_code() {
   # 从本次快照里把后端代码换回上一版。
   #
@@ -1124,6 +1162,34 @@ print_db_restore_procedure "$DUMP"
 # 「库已迁移、代码没换」不是本脚本能消灭的状态 —— 消灭它需要停服迁移
 # 或多阶段发布，那是另一个量级的改动。这里做的是：**窗口尽量短、
 # 状态如实、自动退回到可重发的状态**。
+# ---------------------------------------------------------------------------
+# 演练（CWQ_DEPLOY_DRILL_PREFLIGHT_FAIL=1）的前置检查
+# ---------------------------------------------------------------------------
+# 演练把预检打成失败，而预检那道闸在**迁移之后**。若这一版带着新迁移，
+# 演练本身就是一次「把生产库升到新 head 然后失败退出」—— 留下
+# 「旧代码 + 新 schema」这个最糟的组合（上一版代码拒绝在新 schema 上启动，
+# 机器一重启就起不来）。
+#
+# 所以演练只在**这一版没有新迁移**时允许。判据就用 preflight 自己 ——
+# **迁移之前**跑它：退出码 3 就说明「库还没到这一版的 head」，也就是
+# 「这一版带着新迁移」；退出码 0 说明库已经在这版的 head，迁移是空操作，
+# 这次演练不会动库。
+#
+# （这里多跑一次 preflight 是有意的：它把「演练会不会动库」这件事从
+# 「文档里写着的前提」变成「脚本自己验过的事实」。）
+if [[ "${CWQ_DEPLOY_DRILL_PREFLIGHT_FAIL:-0}" == "1" ]]; then
+  drill_rc=0
+  ( cd "$INCOMING" && "$VENV/bin/python" scripts/preflight.py ) >/dev/null 2>&1 || drill_rc=$?
+  if [[ $drill_rc -ne 0 ]]; then
+    die "演练拒绝执行：库还没到这一版的 head（预检退出码 ${drill_rc}）。
+   这一版带着新迁移 —— 演练会把生产库升到新 head 然后失败退出，
+   留下「旧代码 + 新 schema」（上一版代码拒绝在新 schema 上启动）。
+   先把这一版正常发布出去，或者用一份没有新迁移的产物来演练。
+   **库一个字节都没动**，现网代码、产物与服务都没改。"
+  fi
+  log "  演练前置检查：库已经在这版的 head（迁移是空操作，这次演练不会动库）"
+fi
+
 if ! ( cd "$INCOMING" && "$VENV/bin/alembic" upgrade head ); then
   log "❌ 数据库迁移失败"
   log "   现网代码、前端产物与服务**都未改动**（线上跑的仍是上一版）"
@@ -1140,6 +1206,185 @@ if ! ( cd "$INCOMING" && "$VENV/bin/alembic" upgrade head ); then
 fi
 DB_MIGRATED=1
 log "  schema 版本：$( cd "$INCOMING" && "$VENV/bin/alembic" current 2>/dev/null | tail -1 )"
+
+# ---------------------------------------------------------------------------
+# 启动预检：**旧进程还在服务的时候**，用这一版的代码先验一遍「能不能起」
+# ---------------------------------------------------------------------------
+# **它为什么必须排在这里（迁移之后、切现网代码之前）。**
+#
+# 2026-11-04 那次发布就是这么挂的：preflight 退出码 3（schema 版本对不上）
+# 把服务停下之后再也没起来，4 分钟内所有请求都是 502。根因不是 preflight
+# 拦错了人，而是**它长在「停服务」之后**：
+#
+#     systemctl restart cwq-api
+#       ├─ 旧进程停了          ← 服务从这一刻起就没了
+#       ├─ ExecStartPre=preflight.py 跑一遍 → 退出码 3 → **新进程没起来**
+#       └─ 于是服务是「停着」的形态，而不是「没发版」的形态
+#
+# 那个形态最坏的地方在于**它看起来像发布成功了**：迁移跑了、产物切了、
+# 日志里也有「重启服务」，只有服务没起来 —— 而运维的第一反应往往是
+# 「再发一次」，于是在坏的那一版上又跑一遍迁移。
+#
+# 所以这里把同一道闸**挪到旧进程还在服务的时候**：
+#   * 预检用的是**这一版的代码**（暂存目录 ${INCOMING}，不是现网那份旧的）、
+#     **现网的 venv**、**现网的 .env**（${INCOMING}/.env 是指向它的软链）；
+#   * 跑的是**同一个入口** scripts/preflight.py（与 unit 的 ExecStartPre 同源）；
+#   * **不通过就中止**：现网代码没切、前端产物没切、服务没停 ——
+#     线上仍是上一版在跑，一个字节都没换。
+#
+# 为什么必须排在迁移之后：这一版的代码要求库停在**这一版**的 head，
+# 迁移之前跑它必然报「版本对不上」—— 那不是故障，那是还没到检查的时候。
+# 为什么必须排在切产物之前：切了产物再失败，trap 会把代码换回上一版，
+# 而库已经是新的 → 上一版代码拒绝在新 schema 上启动（启动闸门 fail-closed），
+# 留下的正是「库已迁移、代码没换」这个最糟的组合。
+#
+# **与 unit 里那道 ExecStartPre 不是重复**（理由见 deploy/systemd/cwq-api.service
+# 里的说明）：这一道拦的是「发版前」，那一道拦的是「起进程前」。
+# ---------------------------------------------------------------------------
+preflight_gate(){
+  local rc=0
+  # 用 $INCOMING 里的新代码：cwd 决定它读到哪份 .env 与哪条迁移链
+  # （schema_version.py 的 BACKEND_ROOT 取自 __file__，alembic.ini 的 %(here)s 同理）。
+  ( cd "$INCOMING" && "$VENV/bin/python" scripts/preflight.py ) || rc=$?
+
+  # 演练开关：让这道闸**真的失败**，用来在生产上证明
+  # 「preflight 失败 ⇒ 服务一秒都没停」（2026-11-13 的验收项之一）。
+  # 真实预检照常跑（它的输出留在日志里），只是结果被改成失败。
+  if [[ "${CWQ_DEPLOY_DRILL_PREFLIGHT_FAIL:-0}" == "1" ]]; then
+    log "  ⚠️  演练（CWQ_DEPLOY_DRILL_PREFLIGHT_FAIL=1）：把预检结果打成失败"
+    rc=3
+  fi
+
+  if [[ $rc -eq 0 ]]; then
+    log "  启动预检通过（这一版的代码 + 迁移后的库）"
+    return 0
+  fi
+
+  log "❌ 启动预检不通过（退出码 ${rc}）"
+  log "   **服务一秒都没停过** —— 正在跑的仍是上一版。"
+  log "   现网代码、前端产物都还没切，这一版没有上线。"
+  log "   预检的退出码是有含义的："
+  log "     3 = schema 版本对不上 → 库没到这一版要求的 head（迁移没跑到位/打错了库）"
+  log "     4 = 数据库连不上     → 查 postgresql.service / 网络 / 连接串"
+  log "     1 = 其它（预检本身坏了，比如 migrations 目录没跟着代码走）"
+  if [[ $rc -eq 3 && "$DB_MIGRATED" == "1" ]]; then
+    log "   ⚠️  库已经迁到 ${DUMP} 这一步之后的 revision（迁移成功过），但预检说对不上："
+    log "      迁移链与这一版的代码对不上。多数情况**不需要动库**（迁移是幂等的），"
+    log "      修好之后重新发布一次即可。"
+  fi
+  # 「库有没有前进」这件事**必须在这里说**：这一步失败时 trap 走的是
+  # 「发布已生效」那条分支（ROLLBACK_SCOPE 仍是 none），那句
+  # 「不要直接重启服务」不会打印 —— 见 warn_db_migrated 的注释。
+  warn_db_migrated
+  return $rc
+}
+
+log "  启动预检（用这一版的代码；旧进程仍在服务，预检不过就不切产物、不重启）"
+if ! preflight_gate; then
+  # trap 会接手：代码没切（CODE_SWITCHED=0）⇒ 依赖回退成旧版，
+  # 「代码与依赖必须同版本」这条不变量不能破。库不回退（见 trap 的说明）。
+  exit 1
+fi
+
+# ---------------------------------------------------------------------------
+# 套接字激活检查：这次发版会不会在重启窗口产生 502
+# ---------------------------------------------------------------------------
+# **这关系到「这次发版会不会 502」，所以它必须在切产物之前问。**
+#
+# 套接字归 systemd 所有（cwq-api.socket）时，重启服务不会让 :8000 消失：
+# 旧进程退出、新进程接过来，中间那几秒里新来的请求**排队等 accept**，
+# 对外是「晚几秒应答」而不是「502」。
+#
+# 套接字归应用自己时（迁移前的老形态），旧进程一退，:8000 上就没人监听，
+# nginx 的 connect() 被拒 → **每一个请求都是 502**
+# （生产 error_log 里 ``connect() failed`` 历史 153 条，全部落在发版窗口）。
+#
+# 两件事必须同时成立，缺一件都不能重启：
+#   1) 已安装的 cwq-api.service 用 --fd 接套接字（否则它会自己去 bind :8000，
+#      与 systemd 持有的监听套接字抢 → EADDRINUSE → 服务起不来）；
+#   2) cwq-api.socket 处于 active（否则 Requires 会在启动服务时把它拉起来，
+#      而那一刻旧进程还占着 :8000 → socket 单元 bind 失败 → 服务起不来）。
+#
+# 判据要**避开注释**：unit 里到处是注释，正则全文匹配会把「注释里提到
+# --fd」当成「服务真的用 socket 激活」。
+SOCKET_UNIT="cwq-api.socket"
+unit_uses_socket_fd(){
+  local unit="$SYSTEMD_UNIT_DIR/cwq-api.service"
+  [[ -f "$unit" ]] || return 1
+  # **不用 `sed | grep -q` 的管道**：``grep -q`` 一匹配就退出，上游 sed 收到
+  # SIGPIPE → ``set -o pipefail`` 把整条管道判成 141 → 「用了 socket 激活」
+  # 会被误判成「没用」。先落成变量再匹配，管道里就没有会早退的读方。
+  local code
+  code="$(sed -e 's/[[:space:]]*#.*$//' "$unit")"
+  grep -qE -- '--fd[[:space:]]+[0-9]+' <<<"$code"
+}
+# 这一份代码认不认 --fd（socket 激活的入口）。
+#
+# **unit 与代码是一对，改一个必须改另一个。** `--fd` 是
+# scripts/start_server.py 这一版才有的参数：用这个 unit 去起一份**不认这个
+# 参数**的代码，argparse 直接退出 → **服务起不来**（比 502 窗口更糟）。
+#
+# 所以迁移的顺序是硬的：**先发一版认 --fd 的代码（unit 还是老形态，服务照常
+# 起），再改 unit**。顺序反了就是「用 --fd 去起旧代码」。
+code_supports_fd(){
+  local f="$1/scripts/start_server.py"
+  [[ -f "$f" ]] || return 1
+  grep -qE -- '--fd' "$f"
+}
+if unit_uses_socket_fd; then
+  if ! code_supports_fd "$INCOMING"; then
+    die "已安装的 ${SYSTEMD_UNIT_DIR}/cwq-api.service 用的是 --fd，
+   但**这一版的代码不认 --fd**（${INCOMING}/scripts/start_server.py 里没有）。
+   用这个 unit 起这一版 → argparse 报错 → **服务起不来**。
+   这一版没有上线：代码没切、产物没切、服务也没重启。
+   两个出路：
+     1) 发一版认 --fd 的代码（这一版就是）—— 推荐
+     2) 把已安装的 unit 改回 --host/--port（那就退回「每次发版都有 502 窗口」的老形态）"
+  fi
+  if ! code_supports_fd "${APP:?}/backend"; then
+    log "  ⚠️  现网正在跑的这份代码**不认 --fd**（${APP}/backend/scripts/start_server.py 里没有）"
+    log "     ⇒ 万一这次发布失败、trap 把代码回退到它，服务会起不来（unit 仍用 --fd）。"
+    log "     正确的迁移顺序是**先发一版认 --fd 的代码，再改 unit**；现在就改 unit 属于顺序反了。"
+  fi
+  if systemctl is-active --quiet "$SOCKET_UNIT"; then
+    log "  监听套接字由 ${SOCKET_UNIT} 持有 —— 重启期间 :8000 不会没人监听（不会有 connect() failed）"
+  else
+    # 中止而不是「照样发」：这个状态下重启的结果不是「有 502 窗口」，
+    # 而是**服务根本起不来**（socket 单元 bind 失败）。
+    warn_db_migrated
+    die "服务已经是 socket 激活的，但 ${SOCKET_UNIT} **没有在跑**。
+   现在重启会出事：Requires=cwq-api.socket 会在启动服务时把 socket 单元拉起来，
+   而那一刻 :8000 可能还被旧进程占着 → socket 单元 bind 失败 → **服务起不来**。
+   **这一版没有上线**：代码没切、产物没切、服务也没重启。
+   先让监听套接字有人持有，再发版：
+     systemctl start ${SOCKET_UNIT} && systemctl is-active ${SOCKET_UNIT}
+   若这一步报 Address already in use，说明旧进程还占着 :8000 ——
+   那是「socket 迁移还没做完」的形态，按一次性迁移的顺序来
+   （见 deploy/systemd/cwq-api.socket 的说明；中间 :8000 会短暂没人监听，
+   安排在低峰窗口）：
+     systemctl stop cwq-api && systemctl start ${SOCKET_UNIT}
+   然后**重跑一次 deploy.sh**（新代码切上去之后，服务才会用 --fd 起来）。
+   别直接 systemctl start cwq-api —— 现网这份代码还不认 --fd，
+   会被 argparse 当场拒绝；那之后 :8000 上没人监听，直到重跑完成。"
+  fi
+else
+  log "  ⚠️  服务**不是** socket 激活的（已安装的 ${SYSTEMD_UNIT_DIR}/cwq-api.service 里没有 --fd）"
+  log "     ⇒ 这次发版**仍有 502 窗口**：旧进程一停，:8000 上没人监听，"
+  log "        nginx 的 connect() 会被拒，直到新进程 bind 上去。"
+  log "     一次性迁移见 deploy/systemd/cwq-api.socket 的说明："
+  log "       0) **等这一版发完**（这一版的代码认 --fd 了）再改 unit ——"
+  log "          顺序反了就是「用 --fd 去起不认 --fd 的旧代码」→ argparse 拒绝 → 服务起不来"
+  log "       1) cp deploy/systemd/cwq-api.socket ${SYSTEMD_UNIT_DIR}/ && systemctl daemon-reload"
+  log "       2) 改已安装的 cwq-api.service：加 Requires/After=cwq-api.socket、"
+  log "          ExecStart 换成 --fd 3（删掉 --host/--port）；"
+  log "          ExecStartPre=preflight.py **保留**（它是「起进程前」的最后一道防线）；"
+  log "          **改完必须 systemctl daemon-reload** —— 否则 systemd 用的是缓存里的旧"
+  log "          ExecStart（--host/--port）→ uvicorn 自己 bind :8000 → 与 socket 单元抢 →"
+  log "          EADDRINUSE → **服务起不来**（比 502 窗口更糟）"
+  log "       3) systemctl stop cwq-api && systemctl start ${SOCKET_UNIT} && systemctl start cwq-api"
+  log "          && systemctl enable ${SOCKET_UNIT}"
+  log "          （第 3 步中间 :8000 会短暂没人监听 —— 一次性迁移的窗口，放在低峰做）"
+fi
 
 chown_if_possible() {
   # 非致命：属主是卫生问题，不是正确性闸门。
@@ -1480,10 +1725,23 @@ systemctl restart cwq-api
 # 运维看到「发布失败」，而新版本其实已经在跑 —— 于是这个失败信号指向了一个
 # 回滚不回去的状态。按失败处理（回滚）等于把正在服务的版本撤掉，不处理又
 # 会以为线上还是旧版。所以这里轮询，把「是不是真失败」和「只是没起来」分开。
-log "  等待 /api/health 应答（最多 30 秒）"
+#
+# **轮询按「截止时间」而不是「固定次数」。**
+# socket 激活下有个新形态：连接**建得起来**（套接字在 listen），但还没有
+# 人 accept —— curl 会挂在「等应答」上直到自己超时，而不是像以前那样
+# connect 立刻被拒。于是固定 60 次 × (2 秒超时 + 0.5 秒间隔) 最坏要 150 秒，
+# 与日志里写的「最多 30 秒」对不上。按截止时间算，墙钟时间就是承诺的那个数。
+log "  等待 /api/health 应答（最多 60 秒）"
 health_ok=0
-for _ in $(seq 1 60); do
-  curl -fsS -m 2 -o /dev/null http://127.0.0.1:8000/api/health 2>/dev/null && { health_ok=1; break; }
+health_deadline=$(( $(date +%s) + 60 ))
+while :; do
+  if curl -fsS -m 5 -o /dev/null http://127.0.0.1:8000/api/health 2>/dev/null; then
+    health_ok=1
+    break
+  fi
+  if [ "$(date +%s)" -ge "$health_deadline" ]; then
+    break
+  fi
   sleep 0.5
 done
 
@@ -1493,12 +1751,17 @@ if [ "$health_ok" -ne 1 ]; then
   # 可能只是慢、可能只是探活口径不对。所以明确关掉自动回退，让 trap
   # 不动现网，改为把现场与处置方式说清楚。
   ROLLBACK_SCOPE=none
-  log "❌ 发布后 30 秒内 /api/health 没有给出 2xx/3xx"
+  log "❌ 发布后 60 秒内 /api/health 没有给出 2xx/3xx"
   log "   ⚠️  此时**新版本已经上线**：迁移已执行、产物已切换、服务已重启。"
   log "      这次发布不是「没发生」，不要直接当作「什么都没上线」。"
   log "   先分清是新版本起不来，还是探活口径不对："
   log "     journalctl -u cwq-api -n 200 --no-pager"
   log "     tail -50 /opt/cwq/backend/logs/api.err.log"
+  log "   **要立刻让 :8000 停下来**（止血）："
+  log "     systemctl stop cwq-api.socket"
+  log "     ← 停 **service** 不会释放端口：Requires 只从 socket 传播到 service，"
+  log "       反过来不成立。socket 还在 listen 而没人应答时，请求会一直挂到"
+  log "       proxy_read_timeout 才回 504。停掉 socket 才会连着停掉服务。"
   log "   需要回滚时（人工确认后再做）：备份在 ${RELEASES}/${STAMP}"
   log "     产物也在 ${RELEASES}/${STAMP}/artifact（回滚不必重新下载）"
   exit 1

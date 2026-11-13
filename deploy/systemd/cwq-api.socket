@@ -1,0 +1,96 @@
+[Unit]
+Description=云财务记账系统 API 监听套接字（由 systemd 持有，发版重启期间不消失）
+Documentation=man:systemd.socket(5)
+# Before= 只保证顺序：套接字先 listen，服务后起来。
+# **真正的关联在下面 [Socket] 段的 Service=**（它决定「这个套接字交给谁」）。
+Before=cwq-api.service
+
+[Socket]
+# ---------------------------------------------------------------------------
+# **监听地址与端口写在这里，而不是服务的命令行。**
+# ---------------------------------------------------------------------------
+# 这是 2026-11-13 那次改动的全部要点：**监听套接字归 systemd 所有**，
+# 服务只是「接过来用」的一个消费者。
+#
+# 改之前，套接字是 uvicorn 自己 bind 的。于是发版时：
+#
+#     systemctl restart cwq-api
+#       ├─ 旧进程退出 → **:8000 上没人监听了**（套接字随进程一起消失）
+#       ├─ ExecStartPre 跑一遍预检
+#       └─ 新进程起来、重新 bind :8000
+#
+# 中间那几秒里 nginx 往 :8000 建连直接被拒（ECONNREFUSED）→
+# 每一个请求都是 502（``connect() failed (111: Connection refused)``）。
+# 生产 error_log 里这类条目历史共 153 条，**全部落在发版窗口**。
+#
+# 改成 socket 激活之后：
+#
+#     systemctl restart cwq-api
+#       ├─ 旧进程退出 → **套接字还在**（它归 systemd，systemd 没停它）
+#       ├─ ExecStartPre 跑一遍预检
+#       └─ 新进程起来 → **接的是同一个套接字**，没有一个字节的「没人监听」窗口
+#
+# 那一几秒里新来的请求会**排队等 accept**（内核的 backlog），
+# 于是对外的形态从「立刻 502」变成「晚几秒才应答」——
+# 5xx 从 0 变成 0，而延迟曲线多了一个台阶。
+#
+# **代价（说清楚，不藏）**：服务真的起不来时（代码坏了、依赖装不上），
+# 套接字仍然在监听，于是请求会**连得上却没人应答**，nginx 一直等到
+# proxy_read_timeout（本机 180 秒）才回 504 —— 改之前是立刻 502。
+# 「立刻失败」与「零 502」这两件事在同一个套接字上互斥：
+# 要么端口在服务坏掉时也消失（那发版窗口就会 502），
+# 要么端口一直在（那服务坏掉时是 504 而不是 502）。这里选后者，
+# 因为发版窗口的 502 是**每次发布都发生**的，而服务坏掉是**很少发生**的。
+#
+# **止血的快动作：``systemctl stop cwq-api.socket``。**
+# 停 **service** 不会释放 :8000 —— Requires 只从 socket 传播到 service，
+# 反过来不成立（service 被停掉时 socket 还在 listen）。于是「服务坏掉、
+# 端口还在」的形态下，请求会一直挂到 180 秒才回 504。
+# 停掉 socket 才会连着停掉服务（Requires 的正向传播），:8000 才真的没人监听。
+# ---------------------------------------------------------------------------
+ListenStream=127.0.0.1:8000
+# Accept=no：**一个**监听套接字交给服务，不是每个连接 fork 一个实例。
+# Accept=yes（inetd 模式）在这里是错的：服务的生命周期会变成「来一个连接起一次」。
+Accept=no
+# 这个套接字交给谁。缺这一行时 systemd 按名字配对（cwq-api.socket ↔ cwq-api.service），
+# 写出来是为了让「谁用这个套接字」在文件里看得见。
+Service=cwq-api.service
+
+[Install]
+# sockets.target：**开机就 listen**，不等服务起来。
+# 于是机器重启后，:8000 从 systemd 起来那一刻就有人 listen ——
+# 服务的启动耗时（import 框架、建连接池）不再是一个「没人应答」的窗口。
+WantedBy=sockets.target
+
+# ===========================================================================
+# 一次性迁移（装上这个文件之后要做的事）
+# ===========================================================================
+#
+# **顺序是硬的**：先发一版**认 --fd** 的代码（unit 还是老形态、服务照常起），
+# 再改 unit。反过来就是「用 --fd 3 去起一份不认这个参数的旧代码」→
+# argparse 当场拒绝 → **服务起不来**。
+#
+#   0) 先发一版认 --fd 的代码（deploy.sh 会打印「这次发版仍有 502 窗口」的
+#      告警 —— 那是正常的，socket 激活要等第 3 步才生效）。
+#      验证：grep -c -- "--fd" <应用根>/backend/scripts/start_server.py  ≥ 1
+#   1) cp deploy/systemd/cwq-api.socket /etc/systemd/system/
+#      systemctl daemon-reload
+#   2) 改 /etc/systemd/system/cwq-api.service（三处）：
+#        [Unit]  加 Requires=cwq-api.socket 与 After=cwq-api.socket
+#        ExecStart 换成
+#          ExecStart=<应用根>/backend/.venv/bin/python scripts/start_server.py \
+#              --server uvicorn --fd 3
+#        （删掉 --host/--port；ExecStartPre=preflight.py **保留**）
+#      **改完必须 systemctl daemon-reload** —— 否则 systemd 用的是缓存里的
+#      旧 ExecStart（--host/--port），uvicorn 会自己去 bind :8000，与本单元
+#      抢同一个地址 → EADDRINUSE → **服务起不来**（比 502 窗口更糟）。
+#   3) 低峰窗口（这一步本身会产生 502，是「对照组」）：
+#        systemctl stop cwq-api
+#        systemctl start cwq-api.socket
+#        systemctl start cwq-api
+#        systemctl enable cwq-api.socket
+#
+# 回退：systemctl disable --now cwq-api.socket → 把 ExecStart 改回
+#       --server uvicorn --host 127.0.0.1 --port 8000、去掉 Requires/After
+#       → systemctl daemon-reload → systemctl restart cwq-api。
+# ===========================================================================

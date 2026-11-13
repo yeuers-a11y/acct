@@ -747,6 +747,30 @@ sudo -u postgres /usr/lib/postgresql/16/bin/psql -d cwq -c \
 `deploy.sh` **不安装** `cwq-api.service`（它只 `systemctl restart cwq-api`），
 所以必须手工渲染后装上去。
 
+**⚠️ 2026-11-13 起，`cwq-api.service` 是 socket 激活的** ——
+监听套接字归 systemd 所有（`cwq-api.socket`），服务用 `--fd 3` 接过来。
+这是为了**消掉发版窗口的 502**：套接字归应用自己 bind 的话，
+`systemctl restart` 的那几秒里 :8000 上没人监听，nginx 的 connect() 被拒
+→ 发版窗口的每一个请求都是 502（生产 error_log 里历史 153 条 `connect() failed`）。
+
+**两个单元必须一起装**：只装 service 不装 socket，服务会**起不来**
+（`Requires=cwq-api.socket` 指向一个不存在的单元）。
+
+**⚠️ 顺序是硬的：先发一版认 `--fd` 的代码，再改 unit。**
+`--fd` 是 `scripts/start_server.py` 这一版才有的参数：用 `--fd 3` 去起一份
+**不认这个参数**的代码，argparse 当场拒绝 → **服务起不来**（比 502 窗口更糟）。
+所以先把带 `--fd` 的这一版发出去（此时 unit 还是老的 `--host/--port`，
+服务照常起），再按下面的步骤改 unit。
+改完 unit **必须 `systemctl daemon-reload`** —— 否则 systemd 用的是缓存里的
+旧 `ExecStart`（`--host/--port`），uvicorn 会自己去 bind :8000，与 socket 单元
+抢同一个地址 → EADDRINUSE → 服务起不来。
+
+**止血的快动作：`systemctl stop cwq-api.socket`。**
+停 **service** 不会释放 :8000 —— `Requires` 只从 socket 传播到 service，
+反过来不成立。服务坏掉而套接字还在 listen 时，请求会**连得上却没人应答**，
+nginx 一直等到 `proxy_read_timeout`（180 秒）才回 504；停掉 socket 才会
+连着停掉服务。
+
 **⚠️ 生产机上已经有一份手工修过路径的 unit**
 （`/etc/systemd/system/cwq-api.service`），它的路径类键已经是
 `/www/wwwroot/acct.xins.live`（不是模板里的 `/opt/cwq`），
@@ -758,6 +782,9 @@ sudo -u postgres /usr/lib/postgresql/16/bin/psql -d cwq -c \
 # 1) 备份现有的手工 unit
 cp -a /etc/systemd/system/cwq-api.service \
       /etc/systemd/system/cwq-api.service.bak.$(date +%Y%m%d-%H%M%S)
+
+# 1b) 装 socket 单元（**2026-11-13 新增，必须与 service 一起装**）
+cp deploy/systemd/cwq-api.socket /etc/systemd/system/cwq-api.socket
 
 # 2) 从仓库模板渲染（把 /opt/cwq 换成生产路径）
 sed -e 's|/opt/cwq/backups|/www/wwwroot/acct.xins.live/backups|g' \
@@ -775,8 +802,24 @@ grep -n 'ReadWritePaths' /etc/systemd/system/cwq-api.service
 #         /www/wwwroot/acct.xins.live/backend/data
 #         /www/wwwroot/acct.xins.live/backups
 
-systemctl daemon-reload && systemctl restart cwq-api
+systemctl daemon-reload
+
+# 5) 切换到 socket 激活（**低峰窗口**）
+#    旧进程退出到 socket 起来之间，:8000 上没人监听 —— **这一次切换会有 502**，
+#    之后就再也没有了（重启期间套接字一直在，nginx 的请求排队等 accept）。
+systemctl stop cwq-api
+systemctl start cwq-api.socket
+systemctl start cwq-api
+systemctl enable cwq-api.socket
+
+# 6) 确认新形态生效（监听 :8000 的应该是 systemd，不是 uvicorn）
+ss -ltnp | grep ':8000'
+systemctl is-active cwq-api.socket cwq-api
 ```
+
+> **回退**：`systemctl disable --now cwq-api.socket`，把 `ExecStart` 改回
+> `--server uvicorn --host 127.0.0.1 --port 8000`，去掉 `Requires`/`After`
+> 里的 `cwq-api.socket`，然后 `systemctl daemon-reload && systemctl restart cwq-api`。
 
 > **发布顺序是硬约束：先发代码，后装这一段。**
 > `MemoryHigh=1152M`、`MemoryMax=1536M` 是按 **2026-11-12** 4 核 4G 单项目主机的
@@ -892,12 +935,19 @@ ps -eo args | grep '[u]vicorn app.main:app'
 #   期望：--workers 4 --timeout-keep-alive 60
 #         --limit-concurrency 96 --limit-max-requests 2000
 #         --limit-max-requests-jitter 200 --no-access-log
+#         --fd 3            ← socket 激活：接过来 systemd 已 listen 的套接字
 #
 #   判据：--limit-concurrency 必须 **≥ nginx upstream 的 keepalive**（4）——
 #   它数的是开着的 socket，空闲 keep-alive 连接也占名额。数据库那一侧的保护
 #   由 DB_POOL_TIMEOUT=5（超时转 503）负责，不靠这个值。
 #   还要装得下一次多页打印的并发：200 页 ÷ 4 个 worker ≈ 50，
 #   加上最坏 16 条空闲连接 ≈ 66 ≤ 96。
+
+# socket 激活（2026-11-13）：监听 :8000 的应该是 systemd，不是 uvicorn
+systemctl is-active cwq-api.socket
+ss -ltnp | grep ':8000'
+#   期望：:8000 的持有进程是 systemd（pid 1）；cwq-api.socket = active
+#   **这一条不成立就说明套接字还在应用手里** —— 发版窗口仍会有 502
 
 # 连接预算（普通角色真正拿得到的槽位，不是 max_connections 字面值）
 sudo -u postgres psql -d cwq -Atc "
