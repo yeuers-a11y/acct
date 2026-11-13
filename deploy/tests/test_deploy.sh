@@ -3057,7 +3057,7 @@ if calls_has "systemctl restart"; then
 else
   ok "演练时同样没有重启服务"
 fi
-if grep -q "演练" <<<"$OUT"; then
+if grep -q "演练（CWQ_DEPLOY_DRILL_PREFLIGHT_FAIL=1）：把预检结果打成失败" <<<"$OUT"; then
   ok "日志明说这是一次演练（不是真的预检失败）"
 else
   no "演练没有在日志里标出来"
@@ -3201,6 +3201,13 @@ if calls_has "systemctl restart"; then
   ok "老形态下发布照常进行（显式承认了就放行）"
 else
   no "老形态下没有发布"
+fi
+# 「碰了服务」不等于「发布跑完了」——后面任何一步失败都会让 RC 非零，
+# 而那次发版的 502 窗口已经付出去了。所以要钉住「整条流程跑到底」。
+if [[ "$RC" == "0" ]]; then
+  ok "显式承认之后整条发布跑完了（RC=0）"
+else
+  no "发布在中途失败了（RC=${RC}）—— 502 窗口已经付出去，收益却没拿到"
 fi
 
 echo "== 34.7 unit 用 --fd，但这一版的代码不认 ⇒ 中止（argparse 会拒绝）=="
@@ -3368,6 +3375,11 @@ if [[ "$RC" != "0" ]]; then
 else
   no "却返回成功"
 fi
+if grep -q "都只差一步" <<<"$OUT"; then
+  ok "走的是「半迁移」那条专用判定（而不是别的闸顺手拦下的）"
+else
+  no "没走到半迁移判定 —— 这条用例钉不住它"
+fi
 if grep -q "EADDRINUSE" <<<"$OUT"; then
   ok "明确报出了 EADDRINUSE 的成因"
 else
@@ -3403,7 +3415,7 @@ if [[ "$RC" != "0" ]]; then
 else
   no "却返回成功 —— 那等于默认允许 502 窗口"
 fi
-if grep -q "502 窗口" <<<"$OUT"; then
+if grep -q "这一版的整个目的就是消掉那个 502" <<<"$OUT"; then
   ok "说清了后果（这次发版会有 502 窗口）"
 else
   no "没说清后果"
@@ -3445,8 +3457,10 @@ if grep -q "Requires=cwq-api.socket" <<<"$OUT" && grep -q "After=cwq-api.socket"
 else
   no "没说要补哪两行"
 fi
-if grep -q "504" <<<"$OUT"; then
-  ok "说清了半迁移的后果是 504（端口在、没人应答），不是 502"
+# **不能只 grep "504"**：同一份日志里现在也写着「之后变成立刻 502」，
+# 随便哪一句都能让这条断言变绿。钉住这条 die 独有的那句话。
+if grep -q "After= 缺了" <<<"$OUT"; then
+  ok "说清了半迁移的后果是先挂到 504（拿不到 fd、没人应答），不是一开始就 502"
 else
   no "没说清半迁移的后果"
 fi
@@ -3466,7 +3480,8 @@ if [[ "$RC" != "0" ]]; then
 else
   no "却返回成功"
 fi
-if grep -q "127.0.0.1:8000" <<<"$OUT"; then
+if grep -q "监听的地址不是 nginx 连的那个地址" <<<"$OUT" \
+   && grep -q "127.0.0.1:8000" <<<"$OUT"; then
   ok "报出了 nginx 实际连的地址（127.0.0.1:8000）"
 else
   no "没报出 nginx 连的是哪个地址"
@@ -3504,7 +3519,9 @@ if grep -q "新版本根本没起来" <<<"$OUT"; then
 else
   no "没分清是服务没起来还是探活口径不对"
 fi
-if grep -q "504" <<<"$OUT"; then
+# 同一份日志里既有 504 也有「变成立刻 502」——只 grep "504" 钉不住「分清了两种形态」。
+if grep -q "socket 激活下 nginx 那边看到的不是「立刻 502」" <<<"$OUT" \
+   && grep -q "504" <<<"$OUT"; then
   ok "点明了这时 nginx 那边是 504（不是 502）"
 else
   no "没点明 504"
@@ -3525,7 +3542,7 @@ if grep -q "服务现在是「停的」形态" <<<"$OUT"; then
 else
   no "没说清服务现在是停的 —— 运维会以为「发布失败 = 线上还是旧版在跑」"
 fi
-if grep -q "504" <<<"$OUT"; then
+if grep -q "进程在跑但不应答" <<<"$OUT" && grep -q "504" <<<"$OUT"; then
   ok "点明了现象是 504（套接字还在监听、没人应答）"
 else
   no "没点明 504"
@@ -3551,6 +3568,16 @@ if [[ -n "$PIPE_GREPQ" ]]; then
   no "deploy.sh 里有「管道 + grep -q」的早退读方：${PIPE_GREPQ}"
 else
   ok "deploy.sh 里没有「管道 + grep -q」（判据不会被 SIGPIPE 随机改写）"
+fi
+# **第二遍：命令替换里的管道**。`local z="$(echo hi | grep -q H)"` 把管道
+# 藏在双引号里，code 模式（抠掉引号内容）看不见它 —— 但它在判据位置上一样
+# 会被 SIGPIPE 随机改写。text 模式保留引号里的内容，注释仍然会被剥掉。
+TEXT_LINES=$(shell_code_lines "$SCRIPT" text)
+PIPE_GREPQ_SUBST=$(grep -E '\$\([^)]*\|[[:space:]]*(grep|egrep|fgrep)[[:space:]]+-[a-zA-Z]*q' <<<"$TEXT_LINES")
+if [[ -n "$PIPE_GREPQ_SUBST" ]]; then
+  no "deploy.sh 的命令替换里也有「管道 + grep -q」：${PIPE_GREPQ_SUBST}"
+else
+  ok "命令替换里也没有「管道 + grep -q」"
 fi
 # `| head` 只允许「截断输出、结果不当判据」的那两处：取出口 IP（head -c 64）
 # 与打印 logrotate 演练输出（head -10）。多出一处就必须人来确认一次。
@@ -3659,7 +3686,9 @@ if [[ "$RC" != "0" ]]; then
 else
   no "探活失败了却返回成功"
 fi
-if grep -q "在 nginx 那边是 502" <<<"$OUT"; then
+# 只 grep 结论句不够：迁移清单里也有「502 窗口」之类的话，顺手就能满足它。
+# 先钉住 trap 走的是**老形态**那条分支。
+if grep -q "下这个形态在 nginx 那边是 502" <<<"$OUT"; then
   ok "说清了老形态下现象是 502（进程死了端口就没人监听）"
 else
   no "还在说 504 —— 老形态下进程一死端口就没了，那是 502"
@@ -3669,8 +3698,9 @@ if grep -q "systemctl stop cwq-api.socket" <<<"$OUT"; then
 else
   ok "没有给不存在的 socket 单元下命令"
 fi
-# 不能用子串判据：「systemctl stop cwq-api.socket」也含这一段。
-if grep -qE "systemctl stop cwq-api($|[^.])" <<<"$OUT"; then
+# 钉住探活失败分支**自己**给的那句：「systemctl stop cwq-api」在迁移清单里
+# 也出现过，光 grep 命令字面量分不清是谁说的。
+if grep -q "要止血只需保证它别半启动" <<<"$OUT"; then
   ok "给出了老形态下真正有用的止血命令（停 service）"
 else
   no "没给出停 service 的命令"
@@ -3724,10 +3754,12 @@ if grep -q "socket 判定" <<<"$OUT"; then
 else
   no "没走 socket 激活这条分支"
 fi
-if grep -q "仍有 502 窗口" <<<"$OUT"; then
-  no "被误判成老形态（说了「仍有 502 窗口」）"
+# 不能拿「没出现某句话」当断言（判错时脚本可能早在别处就 die 了，
+# 那句话根本没机会打印）。直接钉住判定**通过**的那一行。
+if grep -q "socket 判定：--fd ✔" <<<"$OUT"; then
+  ok "等号写法走的是 socket 判定的通过分支（没被误判成老形态）"
 else
-  ok "没有被误判成老形态"
+  no "被误判成老形态（没打出「socket 判定：--fd ✔」）"
 fi
 
 echo "== 34.24 socket 单元在跑但没 enable ⇒ 警告（不中止，重启机器才出事）=="
@@ -3863,6 +3895,39 @@ if [[ "$RC" == "0" ]]; then
   ok "加了 reset-failed 之后发布照常完成（RC=0）"
 else
   no "reset-failed 把那一步弄挂了（RC=${RC}）"
+fi
+
+echo "== 34.30 unit 里写了两个 --fd（3 和 4）⇒ 中止（argparse 后一个覆盖前一个）=="
+# `--fd 3 --fd 4` 会让 `unit_uses_socket_fd` 判 true（有 --fd 3），于是
+# 「fd 号必须是 3」那条判据原来只在**没有** --fd 的分支里跑 ⇒ 混过全部五道闸。
+# 而 argparse 取最后一个是 4 ⇒ uvicorn 去接 systemd 根本没交出来的 fd。
+setup_sandbox
+cat > "$DEPDIR/units/cwq-api.service" <<'UNIT'
+[Unit]
+Description=沙箱桩：两个 --fd
+
+Requires=cwq-api.socket
+After=cwq-api.socket
+
+[Service]
+Type=simple
+ExecStart=/opt/cwq/backend/.venv/bin/python scripts/start_server.py --server uvicorn --fd 3 --fd 4
+UNIT
+OUT=$(run_script); RC=$?
+if service_touched; then
+  no "fd 号有歧义却重启了服务"
+else
+  ok "没有碰服务"
+fi
+if [[ "$RC" != "0" ]]; then
+  ok "以非零退出（${RC}）"
+else
+  no "却返回成功 —— 起来也是去接一个没人 listen 的 fd"
+fi
+if grep -q "fd 号必须是 3" <<<"$OUT" && grep -q -- "--fd 号是 4" <<<"$OUT"; then
+  ok "点名了多出来的那个 fd 号（4）"
+else
+  no "没说清是多了一个 --fd 4"
 fi
 
 echo

@@ -105,7 +105,7 @@ def get_current_user(
     # 所以它的终点只有三个：这里、上一行的 ``tv``、以及签名对不上。
     #
     # **查库，不做跨请求缓存。** 缓存会让「A 机器登出、B 机器上的同一枚令牌
-    # 还能用」—— 生产是两个 uvicorn worker（``deploy/systemd/cwq-api.service``），
+    # 还能用」—— 生产是 4 个 uvicorn worker（``deploy/systemd/cwq-api.service``），
     # 进程内缓存只看得见自己那一份。吊销必须**对下一次请求立刻生效**，
     # 这与「改密 / 停用立刻生效」是同一条纪律。
     #

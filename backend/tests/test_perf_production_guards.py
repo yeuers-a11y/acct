@@ -140,11 +140,13 @@ def test_有重启风暴闸():
 def test_oom时整个单元一起收掉():
     """``OOMPolicy=kill``：cgroup 被 OOM 命中时整个单元一起走。
 
-    默认的 ``stop`` 只杀主进程，两个 worker 可能活下来变成孤儿 ——
-    端口还占着、请求没人应答，而 systemd 认为服务已经停了。
+    默认的 ``stop`` 走的是**正常停机流程**（KillMode 默认 control-group，
+    SIGTERM 发给整个 cgroup）—— 所以「worker 变孤儿」不是选 ``kill`` 的理由。
+    理由是**不再给优雅退出的时间**：内存已经打满时，shutdown 钩子与连接
+    收尾只会继续加剧压力。
     """
     assert _unit_directive("OOMPolicy") == "kill", (
-        "OOMPolicy 应该是 kill —— 否则 worker 会变成孤儿，端口还占着")
+        "OOMPolicy 应该是 kill —— 否则 OOM 之后还要走一遍优雅停机")
 
 
 # --------------------------------------------------------------------- 在途请求

@@ -8977,12 +8977,22 @@ directory`——active 且 enabled，看起来是有的，实际一次都没产�
 `cwq-api.service`——这既是它手工修正能长期存活的原因，也意味着新机部署仍需
 按本节命令自行渲染。
 
+**`cwq-api.socket` 同样要手工装（2026-11-13 起）**，而且它与 service 是
+**一对**：装 socket 之前，先发一版认 `--fd` 的代码（旧的 `start_server.py`
+不认这个参数，argparse 直接退出 ⇒ 服务起不来）；两者都不装的话服务仍是
+「自己 bind :8000」的老形态，发版窗口照旧有 502。顺序与一次性迁移的完整
+步骤写在 `deploy/systemd/cwq-api.socket` 的文件头里，deploy.sh 每次发版
+也会把当前形态与「还差哪一步」打出来。
+
 判据（渲染后逐条核对，漏一条症状都是「服务起了但不写日志」或「前端 404」）：
 
 ```bash
 grep -n '/opt/cwq' /etc/systemd/system/cwq-api.service          # 应无输出
 grep -n 'WorkingDirectory\|ReadWritePaths' /etc/systemd/system/cwq-api.service
 grep -n 'root ' /www/server/panel/vhost/nginx/acct.xins.live.conf
+# socket 形态的机器（没有它上面几条也算「看起来正常」）：
+grep -n 'Requires\|After\|--fd' /etc/systemd/system/cwq-api.service
+systemctl show cwq-api.socket -p Listen --value                 # 应含 127.0.0.1:8000
 ```
 
 **模板曾刻意不改，2026-10-19 起这个限制只对 `cwq-api.service` 与 nginx 生效。**
@@ -9398,6 +9408,7 @@ Alembic 照抄，库里落成 PG 默认的 **NO ACTION**。宿主的插件契约
 | `CWQ_DEPLOY_ALLOW_EMPTY_TRUSTED_PROXIES` | 部署 | TRUSTED_PROXIES 为空时不再阻断部署 |
 | `CWQ_DEPLOY_ALLOW_NONSTANDARD_APP_DIR` | 部署 | 应用根不是 `/opt/cwq` 时不再阻断 |
 | `CWQ_DEPLOY_SKIP_FRONTEND_CHECK` | 部署 | 跳过前端可达性检查 |
+| `CWQ_DEPLOY_ALLOW_502_WINDOW` | 部署 | 承认一次发版的 502 窗口（显式放行老形态） |
 
 > `BACKUP_ENCRYPTION_KEY_WARN_ONLY` **已于 2026-10-26 移出清单** ——
 > 备份制品的静态加密改由 **OSS 服务端加密（SSE）** 承担，客户端不再加密，
@@ -10010,7 +10021,7 @@ AttributeError: 'int' object has no attribute 'tzinfo'
 |---|---|---|
 | **PostgreSQL** | `deploy/tuning.md` 的「**4 GB 档**」（`shared_buffers=160MB` / `work_mem=8MB` / `max_connections=40` / `maintenance_work_mem=256MB` …） | 4 GB 机器上 4 GB 档放得下；`work_mem` 还是**实测临界点**（2 MB 会落盘排序）。`max_connections` 从 30 抬到 40 是为了给 4 个 worker 的连接池让路（`4 × (4+3) + 4 + 3 = 35`） |
 | **systemd** | `MemoryHigh=1152M` + `MemoryMax=1536M`、`Restart=on-failure`、`StartLimitBurst=5`、`OOMPolicy=kill`、`LimitNOFILE=8192` | 没有 cgroup 上限 = OOM killer **挑最大的进程杀** = 杀 PostgreSQL（未提交事务回滚、连接断开），症状却在应用这边。上限按 `ps` RSS 实测值（4 worker 稳态 ≈ 767 MB / 峰值 ≈ 920 MB）留 25% 余量 |
-| **uvicorn** | `--workers 4` / `--limit-concurrency 96` / `--limit-max-requests 2000` / `--timeout-keep-alive 60` / `--no-access-log` | 排队中的请求照样占内存；worker 永不回收而账越记越多；访问日志与 nginx 的那份**完全重复**。`--limit-concurrency` 判的是**打开的 socket 数**（空闲 keep-alive 也占名额），所以它要装得下「一次多页打印的并发 + 最坏倾斜下的空闲连接」——`200 页 ÷ 4 worker + 16 = 66 ≤ 96` |
+| **uvicorn** | `--workers 4` / `--limit-concurrency 96` / `--limit-max-requests 2000` / `--timeout-keep-alive 60` / `--no-access-log` | 排队中的请求照样占内存；worker 永不回收而账越记越多；访问日志与 nginx 的那份**完全重复**。`--limit-concurrency` 的判据是 `len(connections) >= 96` **或** `len(tasks) >= 96`（连接数与**在途请求数**任一触顶就拒；空闲 keep-alive 也占一个连接名额），所以它要装得下「一次多页打印的并发 + 最坏倾斜下的空闲连接」——`200 页 ÷ 4 worker + 16 = 66 ≤ 96` |
 
 #### 11.16.5 备份不能落在 /tmp
 
