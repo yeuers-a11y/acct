@@ -887,9 +887,11 @@ CWQ_API_MAX_REQUESTS=2000
 CWQ_API_MAX_REQUESTS_JITTER=200
 ```
 
-`CWQ_API_MAX_CONCURRENCY` 是**每进程**的，它数的是**开着的 socket**，
-不是「在途请求」：uvicorn 的判据是 `len(self.connections) >= limit`，
-而空闲的 keep-alive 连接照样在集合里。上游 nginx 配了 `keepalive 4`
+`CWQ_API_MAX_CONCURRENCY` 是**每进程**的。uvicorn 的判据是
+`len(self.connections) >= limit` **或** `len(self.tasks) >= limit`
+（`uvicorn/protocols/http/h11_impl.py:228`）——**开着的 socket**（空闲的
+keep-alive 连接照样在集合里）**或在途请求**，**任一个**到上限就回 503。
+上游 nginx 配了 `keepalive 4`
 （`deploy/nginx/*.conf`），**2026-11-12 从 32 收到 8、当天再收到 4**。
 
 **为什么是 4 而不是 8**：这个 upstream **只有一个 server**
@@ -897,10 +899,11 @@ CWQ_API_MAX_REQUESTS_JITTER=200
 **空闲连接归哪个 uvicorn worker 由内核决定、而且会粘住** ——
 最坏情况是 4 个 nginx worker 的空闲连接**全落在同一个 uvicorn worker** 上，
 那个 worker 的名额被吃光，新连接直接被回 503。生产上已经发生过：
-29 条 503 里有 **21 条是这种 19 字节的 uvicorn 拒绝** —— 17 条是
-`/api/print/invoices/…` 的 PNG（11-01 一次 64 页打印，13:55 那一秒 16 条），
-4 条是 11-08 的 `/api/books/30/…`（PG 连接槽耗尽顶过上限，属下游症状）；
-剩下 8 条是 92 字节的插件 JSON 503，不是 uvicorn 发的。
+保留窗口内（2026-10-31 起）的 21 条 503 **全是**这种 19 字节的 uvicorn 拒绝
+—— 17 条是 `/api/print/invoices/…` 的 PNG（11-01 一次 64 页打印，13:55
+那一秒 16 条），4 条是 11-08 的 `/api/books/30/…`（PG 连接槽耗尽顶过
+上限，属下游症状）。另有 8 条 92 字节的插件 JSON 503 发生在 10-29
+（日志已轮转掉，现在核不回来），不是 uvicorn 发的。
 
 **为什么是 96 而不是 32**：32 挡不住一次多页打印（硬上限
 `MAX_INVOICE_PAGES = 200`，实测同一秒最多 26 个 PNG 请求）。每个请求从建立到
