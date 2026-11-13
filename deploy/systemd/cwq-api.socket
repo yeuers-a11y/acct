@@ -42,13 +42,32 @@ Before=cwq-api.service
 # 要么端口一直在（那服务坏掉时是 504 而不是 502）。这里选后者，
 # 因为发版窗口的 502 是**每次发布都发生**的，而服务坏掉是**很少发生**的。
 #
+# （systemd 会按 Restart=on-failure 重试：ExecStartPre 失败也算启动失败，
+# 于是 5 分钟内重试 5 次然后放弃。对外仍然是「端口在监听、没人应答」，
+# 也就是上面那个 504 形态 —— 重试不会把它变回 502。）
+#
 # **止血的快动作：``systemctl stop cwq-api.socket``。**
 # 停 **service** 不会释放 :8000 —— Requires 只从 socket 传播到 service，
-# 反过来不成立（service 被停掉时 socket 还在 listen）。于是「服务坏掉、
-# 端口还在」的形态下，请求会一直挂到 180 秒才回 504。
+# 反过来不成立（service 被停掉时 socket 还在 listen）。而且 socket 激活是
+# **按需启动**的：下一个入站连接会由 systemd 重新把服务拉起来。
+# 于是「服务坏掉、端口还在」的形态下，请求会一直挂到 180 秒才回 504。
 # 停掉 socket 才会连着停掉服务（Requires 的正向传播），:8000 才真的没人监听。
 # ---------------------------------------------------------------------------
 ListenStream=127.0.0.1:8000
+# **FreeBind=yes**：地址还没配上也允许把套接字绑上去。
+#
+# 为什么需要这一行：本单元是 WantedBy=sockets.target 的 —— 也就是**开机极早期**
+# 就 bind（basic.target 拉 sockets.target，sockets.target 拉本单元），
+# 那时 Debian 的 networking.service（ifup -a）可能还没跑。
+# 绑 127.0.0.1 本身是安全的（回环地址由内核在 lo 注册时就配好了），
+# 但「绑定失败」这个后果**不对称**：socket 单元 bind 失败 → 单元 failed →
+# 而 service 写了 Requires=cwq-api.socket + After=cwq-api.socket
+# → **服务单元根本不会被启动**（systemd.unit(5)：依赖单元激活失败且有
+# After= 时，本单元不启动）。于是「机器重启后服务起不来」。
+#
+# 加上 FreeBind 之后，bind 不会因为「地址还没配」而失败；最坏的情况是
+# 套接字绑上了而那个地址暂时不可达（连接被拒，而不是整个服务起不来）。
+FreeBind=yes
 # Accept=no：**一个**监听套接字交给服务，不是每个连接 fork 一个实例。
 # Accept=yes（inetd 模式）在这里是错的：服务的生命周期会变成「来一个连接起一次」。
 Accept=no

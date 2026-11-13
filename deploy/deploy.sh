@@ -1267,7 +1267,7 @@ preflight_gate(){
   log "     3 = schema 版本对不上 → 库没到这一版要求的 head（迁移没跑到位/打错了库）"
   log "     4 = 数据库连不上     → 查 postgresql.service / 网络 / 连接串"
   log "     1 = 其它（预检本身坏了，比如 migrations 目录没跟着代码走）"
-  if [[ $rc -eq 3 && "$DB_MIGRATED" == "1" ]]; then
+  if [[ $rc -eq 3 && "$DB_MIGRATED" == "1" && "${CWQ_DEPLOY_DRILL_PREFLIGHT_FAIL:-0}" != "1" ]]; then
     log "   ⚠️  库已经迁到 ${DUMP} 这一步之后的 revision（迁移成功过），但预检说对不上："
     log "      迁移链与这一版的代码对不上。多数情况**不需要动库**（迁移是幂等的），"
     log "      修好之后重新发布一次即可。"
@@ -1368,6 +1368,22 @@ if unit_uses_socket_fd; then
    会被 argparse 当场拒绝；那之后 :8000 上没人监听，直到重跑完成。"
   fi
 else
+  # **已安装的 unit 还在自己 bind，但 socket 单元已经在跑** —— 这是「迁移做了一半」
+  # 的形态，比「没迁移」危险得多：Requires=cwq-api.socket 会让 restart **先把
+  # socket 单元拉起来占住 127.0.0.1:8000**，然后老形态的 ExecStart 再去 bind
+  # 同一个地址 → EADDRINUSE → **服务根本起不来**（比「有 502 窗口」糟得多）。
+  # 所以这一支也要先问 socket 单元的状态，不能只看 unit 里有没有 --fd。
+  if systemctl is-active --quiet "$SOCKET_UNIT"; then
+    die "已安装的 ${SYSTEMD_UNIT_DIR}/cwq-api.service 还是**自己 bind** 的形态（没有 --fd），
+   但 ${SOCKET_UNIT} **已经在跑**：:8000 归 systemd 持有。
+   服务再自己去 bind 同一个地址 → EADDRINUSE → **服务起不来**。
+   这一版没有上线：代码没切、产物没切、服务也没重启。
+   两个出路（都只差一步）：
+     1) 把已安装的 service 改成 socket 形态（Requires/After=cwq-api.socket +
+        ExecStart 换成 --fd 3），**改完 systemctl daemon-reload** —— 推荐
+     2) 把 socket 单元停掉（systemctl stop cwq-api.socket）：
+        退回「每次发版都有 502 窗口」的老形态，但服务能起来"
+  fi
   log "  ⚠️  服务**不是** socket 激活的（已安装的 ${SYSTEMD_UNIT_DIR}/cwq-api.service 里没有 --fd）"
   log "     ⇒ 这次发版**仍有 502 窗口**：旧进程一停，:8000 上没人监听，"
   log "        nginx 的 connect() 会被拒，直到新进程 bind 上去。"
@@ -1760,8 +1776,9 @@ if [ "$health_ok" -ne 1 ]; then
   log "   **要立刻让 :8000 停下来**（止血）："
   log "     systemctl stop cwq-api.socket"
   log "     ← 停 **service** 不会释放端口：Requires 只从 socket 传播到 service，"
-  log "       反过来不成立。socket 还在 listen 而没人应答时，请求会一直挂到"
-  log "       proxy_read_timeout 才回 504。停掉 socket 才会连着停掉服务。"
+  log "       反过来不成立；而且 socket 激活是按需启动的，下一个入站连接会由"
+  log "       systemd 把服务重新拉起来。socket 还在 listen 而没人应答时，请求会"
+  log "       一直挂到 proxy_read_timeout 才回 504。停掉 socket 才会连着停掉服务。"
   log "   需要回滚时（人工确认后再做）：备份在 ${RELEASES}/${STAMP}"
   log "     产物也在 ${RELEASES}/${STAMP}/artifact（回滚不必重新下载）"
   exit 1

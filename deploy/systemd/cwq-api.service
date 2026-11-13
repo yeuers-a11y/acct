@@ -19,6 +19,11 @@ Wants=postgresql.service
 #   * **socket 单元被停掉时，服务一起停掉** —— 这是我们要的：
 #     套接字没了而服务还在，就是「端口在监听但没人应答」那种最难认的形态。
 # After= 只管顺序（socket 先起），**不产生依赖**。
+#
+# **但反向不成立**：停 **service** 不会停 socket。端口还在监听，而且
+# socket 激活是**按需启动**的 —— 下一个入站连接会由 systemd 重新把服务拉起来
+# （Accept=no 的语义）。所以「systemctl stop cwq-api」既不释放 :8000，
+# 也停不住服务；要止血得停 socket（cwq-api.socket 里有说明）。
 Requires=cwq-api.socket
 After=cwq-api.socket
 # ---------------------------------------------------------------------------

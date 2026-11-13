@@ -141,10 +141,11 @@ def launch_command(mode, *, host, port, workers, fd=None):
         if fd is None:
             command += ['--host', host, '--port', str(port)]
         else:
-            # **--fd 与 --host/--port 互斥**：给了 fd 就由 systemd 持有监听套接字，
-            # 进程只管接过来用（uvicorn 的 bind_socket 优先看 fd）。
-            # 两边都给的话地址会被忽略 —— 而「忽略」在这里是危险的：
-            # 监听地址就写在了 socket 单元里，进程这边再写一份就成了两处真源。
+            # **给了 fd 就不再带 --host/--port**：监听套接字归 systemd 所有，
+            # 进程只管接过来用（uvicorn 的 bind_socket 走 fd 分支，不自己 bind）。
+            # 监听地址的**唯一真源**在 socket 单元的 ListenStream 里 ——
+            # 进程这边再写一份就成了两处真源，而「写错了一处」的后果是
+            # 「服务起来但 nobody 听那个端口」。
             command += ['--fd', str(fd)]
         return command
     # gunicorn 那条路的访问日志**默认就是关的**（不传 --access-logfile 就没有）——

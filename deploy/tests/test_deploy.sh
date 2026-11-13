@@ -159,6 +159,9 @@ setup_sandbox(){
   # 另加一个注入点：**socket 单元是不是 active**（STUB_SOCKET_INACTIVE=1
   # ⇒ ``systemctl is-active cwq-api.socket`` 返回非零）。deploy.sh 在重启前
   # 要确认「监听套接字有人持有」，这一条判据必须能被单独打挂才测得到。
+  #
+  # **默认是「没在跑」**（返回非零）：沙箱代表的是**还没迁移**的机器 ——
+  # socket 单元压根没装。迁移之后才有的形态要显式 STUB_SOCKET_INACTIVE=0。
   cat > "$DEPDIR/bin/systemctl" <<'STUB'
 #!/bin/sh
 echo "systemctl $*" >> "$DEPDIR/calls"
@@ -166,7 +169,7 @@ case "$*" in
   *restart*) exit ${STUB_RESTART_RC:-0} ;;
   *is-active*)
     case "$*" in
-      *cwq-api.socket*) exit ${STUB_SOCKET_INACTIVE:-0} ;;
+      *cwq-api.socket*) exit ${STUB_SOCKET_INACTIVE:-1} ;;
     esac
     exit 0 ;;
 esac
@@ -2982,7 +2985,9 @@ After=cwq-api.socket
 Type=simple
 ExecStart=/opt/cwq/backend/.venv/bin/python scripts/start_server.py --server uvicorn --fd 3
 UNIT
+export STUB_SOCKET_INACTIVE=0
 OUT=$(run_script)
+unset STUB_SOCKET_INACTIVE
 assert_ran "socket 激活形态下的发布" || exit 1
 if calls_has "systemctl restart"; then
   ok "套接字在跑时发布照常完成（重启照做）"
@@ -3110,7 +3115,9 @@ After=cwq-api.socket
 Type=simple
 ExecStart=/opt/cwq/backend/.venv/bin/python scripts/start_server.py --server uvicorn --fd 3
 UNIT
+export STUB_SOCKET_INACTIVE=0
 OUT=$(run_script)
+unset STUB_SOCKET_INACTIVE
 assert_ran "socket 激活形态下的发布" || exit 1
 if grep -q "回退到它，服务会起不来" <<<"$OUT"; then
   ok "警告了「回退目标不认 --fd ⇒ 服务起不来」"
@@ -3189,6 +3196,40 @@ if grep -q "不会释放端口" <<<"$OUT"; then
   ok "说清了「停 service 不会释放端口」"
 else
   no "没说清停 service 不释放端口"
+fi
+
+echo "== 22.12 迁移做了一半（socket 在跑、unit 还自己 bind）⇒ 中止，不是「仍有 502 窗口」=="
+setup_sandbox
+cat > "$DEPDIR/units/cwq-api.service" <<'UNIT'
+[Unit]
+Description=沙箱桩：老形态（套接字由应用自己 bind）
+
+[Service]
+Type=simple
+ExecStart=/opt/cwq/backend/.venv/bin/python scripts/start_server.py --server uvicorn --host 127.0.0.1 --port 8000
+UNIT
+export STUB_SOCKET_INACTIVE=0
+OUT=$(run_script); RC=$?
+unset STUB_SOCKET_INACTIVE
+if calls_has "systemctl restart"; then
+  no "半迁移形态下重启了服务 —— 会 EADDRINUSE，服务根本起不来"
+else
+  ok "没有重启服务"
+fi
+if [[ "$RC" != "0" ]]; then
+  ok "以非零退出（${RC}）"
+else
+  no "却返回成功"
+fi
+if grep -q "EADDRINUSE" <<<"$OUT"; then
+  ok "明确报出了 EADDRINUSE 的成因"
+else
+  no "没有报出半迁移形态（只说「仍有 502 窗口」是误导）"
+fi
+if [[ -e "$APP/backend/app/main.py" ]]; then
+  no "中止了却把新代码铺到现网了"
+else
+  ok "现网代码没切"
 fi
 
 echo
