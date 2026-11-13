@@ -718,20 +718,28 @@ on_exit() {
     #   * 碰过而失败 ⇒ 服务是**停的**形态。
     log "   **服务现在是「停的」形态**（重启失败或之后又出事了）。"
     # 现象按**现网装的形态**说，不按这一版想要什么说：
-    # socket 激活（套接字归 systemd）⇒ 端口还在 listen ⇒ 504；
+    # socket 激活（套接字归 systemd）⇒ 端口还在 listen ⇒ 服务不应答就是 504
+    #   （但「起不来」超过启动限额后端口会被关掉 ⇒ 立刻 502，见下面）；
     # 老形态（套接字归进程）      ⇒ 进程一死端口就没人监听 ⇒ 502。
     if socket_form_installed; then
-      log "     socket 激活下：套接字**仍在监听**、没人应答 ⇒ nginx 的现象是"
-      log "       **504**（挂到 nginx 的 proxy_read_timeout，本机 180 秒），**不是 502**。"
-      log "       看到 504 就说明走的是这条路径（服务没起来），而不是「端口没人监听」。"
-      log "     **两个例外，别把它们当成上面那条**："
-      log "       * socket 单元进了 failure mode（TriggerLimit 撞满 —— 服务一直"
-      log "         起不来时，**每个**入站连接都在消耗它）⇒ 套接字不再接受连接 ⇒"
-      log "         现象变成**立刻 502** 而且**不自愈** ⇒ systemctl restart cwq-api.socket"
-      log "       * 服务只是被 stop（不是起不来）⇒ 下一个入站连接会由 systemd 按需"
-      log "         拉回来 ⇒ 请求是**延迟后的 200**，不是 504"
+      log "     socket 激活下套接字**仍在监听**，nginx 的现象按服务坏成什么样分两种："
+      log "       * **进程在跑但不应答**（挂死，2026-11-08 那种）⇒ 请求挂到"
+      log "         proxy_read_timeout（本机 180 秒）才回 **504**；"
+      log "       * **进程起不来**（崩、依赖装不上、预检失败）⇒ 前 ~50 秒也是"
+      log "         「连得上、没应答」，之后**服务的启动限额**被撞满"
+      log "         （StartLimitBurst=5 / 300 秒，RestartSec=10）⇒ systemd 把这个"
+      log "         socket 单元一并判 failed（Result=service-start-limit-hit）、"
+      log "         **监听套接字被关掉** ⇒ 变成**立刻 502** 而且**不自愈**。"
+      log "         救法（**只 restart socket 不够** —— service 的 failed 状态还在、"
+      log "         限额没清）："
+      log "           systemctl reset-failed cwq-api cwq-api.socket"
+      log "           systemctl restart cwq-api.socket   # 必要时再 restart cwq-api"
+      log "     **还有一个例外**：服务只是被 stop（不是起不来）⇒ 下一个入站连接"
+      log "       会由 systemd 按需拉回来 ⇒ 请求是**延迟后的 200**，不是 504。"
       log "     拉起上一版：systemctl restart cwq-api"
-      log "       （socket 激活下**这一步不再产生 502 窗口** —— 套接字一直在）"
+      log "       （**先 reset-failed**：服务撞过启动限额之后，5 分钟内的 restart"
+      log "         会被直接拒绝 ⇒ systemctl reset-failed cwq-api cwq-api.socket；"
+      log "         socket 激活下**这一步不再产生 502 窗口** —— 套接字一直在）"
       log "     想让 :8000 **彻底没人监听**（立刻回 502 而不是挂 180 秒）："
       log "       systemctl stop cwq-api.socket cwq-api"
       log "       ← **停服务要连 socket 一起停**：只停 service 不会释放端口"
@@ -1708,11 +1716,15 @@ else
   log "          （第 3 步中间 :8000 会短暂没人监听 —— 一次性迁移的窗口，放在低峰做）"
   log "       **第 3 步的 enable 与第 2 步的改 unit 必须同一批做完**："
   log "          只 enable 不改 unit ⇒ 下次开机 sockets.target 先占住 :8000，"
-  log "          老 ExecStart 再去 bind → EADDRINUSE → 重试 5 次后单元 failed；"
-  log "          而服务不可用期间每个入站连接都消耗 socket 单元的 TriggerLimit，"
-  log "          撞满后 socket 单元进 failure mode、不再接受连接 ⇒ 现象从"
-  log "          「挂到 proxy_read_timeout 才回 504」变成「**立刻 502**」而且**不自愈**，"
-  log "          只能手工 systemctl restart ${SOCKET_UNIT}。"
+  log "          老 ExecStart 再去 bind → EADDRINUSE → 服务反复起不来。前 ~50 秒"
+  log "          端口还在监听（现象是挂到 504），之后**服务的启动限额**被撞满"
+  log "          （StartLimitBurst=5 / 300 秒，RestartSec=10）⇒ systemd 把这个"
+  log "          socket 单元一并判 failed（Result=service-start-limit-hit）、"
+  log "          **监听套接字被关掉** ⇒ 现象变成「**立刻 502**」而且**不自愈**。"
+  log "          救法（**只 restart socket 不够** —— service 的 failed 状态还在、"
+  log "          限额没清，端口回来了服务仍起不来）："
+  log "            systemctl reset-failed cwq-api ${SOCKET_UNIT}"
+  log "            systemctl restart ${SOCKET_UNIT}   # 必要时再 restart cwq-api"
   # **默认中止**：让「知道会有 502」的人显式承认，而不是让它悄悄发生。
   # 发布脚本自己在制造它要消灭的那个 502 —— 这件事不该是默认行为。
   if [[ "${CWQ_DEPLOY_ALLOW_502_WINDOW:-0}" != "1" ]]; then
@@ -2083,6 +2095,14 @@ log "6/7 重启服务"
 # 从这里开始服务就「被碰过」了：万一重启失败或之后出事，报告要按
 # 「服务是停的形态」说（现网是 504，不是「一直在跑、什么都没变」）。
 SERVICE_TOUCHED=1
+# **先清掉上一轮的 failed 状态**：服务的启动限额是 5 次 / 300 秒
+# （StartLimitBurst=5 / StartLimitIntervalSec=300）。上一轮发布如果崩了 5 次，
+# 五分钟内的**每一次** `systemctl restart` 都会被直接拒绝
+# （"start request repeated too quickly"）—— 于是「修好之后重发一次」这个最
+# 常见的处置动作，会在**切完产物之后**卡死在重启这一步。清 failed 不会掩盖
+# 崩溃：新版本要是还崩，会再撞一次限额。socket 单元在老形态的机器上不存在，
+# 所以掉错误信息、不判失败。
+systemctl reset-failed cwq-api cwq-api.socket 2>/dev/null || true
 systemctl restart cwq-api
 
 # 探活**轮询**而不是「睡 3 秒打一发」。
@@ -2138,9 +2158,16 @@ if [ "$health_ok" -ne 1 ]; then
   log "     journalctl -u cwq-api -n 200 --no-pager"
   log "     tail -50 /opt/cwq/backend/logs/api.err.log"
   if socket_form_installed; then
-    log "   **socket 激活下这个形态在 nginx 那边是 504，不是 502**：套接字还在"
-    log "     listen，只是没人 accept ⇒ 请求挂到 proxy_read_timeout 才回 504。"
-    log "     看到 504 就是这条路径（服务没起来），别去查「端口为什么没人监听」。"
+    log "   **socket 激活下 nginx 那边看到的不是「立刻 502」**，按服务坏成什么样分："
+    log "     * **进程在跑但不应答**（挂死）⇒ 请求挂到 proxy_read_timeout（180 秒）"
+    log "       才回 **504**；"
+    log "     * **进程起不来**（崩、依赖装不上、预检失败）⇒ 前 ~50 秒「连得上、"
+    log "       没应答」，之后**服务的启动限额**被撞满（StartLimitBurst=5 / 300 秒，"
+    log "       RestartSec=10）⇒ systemd 把这个 socket 单元一并判 failed"
+    log "       （Result=service-start-limit-hit）、**监听套接字被关掉** ⇒ 变成"
+    log "       **立刻 502** 而且**不自愈**。救法（**只 restart socket 不够**）："
+    log "         systemctl reset-failed cwq-api cwq-api.socket"
+    log "         systemctl restart cwq-api.socket   # 必要时再 restart cwq-api"
     log "   **要立刻让 :8000 停下来**（止血）："
     log "     systemctl stop cwq-api.socket"
     log "     ← 停 **service** 不会释放端口：Requires 只从 socket 传播到 service，"

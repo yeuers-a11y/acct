@@ -772,6 +772,11 @@ nginx 一直等到 `proxy_read_timeout`（180 秒）才回 504；停掉 socket �
 连着停掉服务。
 （**「服务起不来」≠「服务被 stop」**：被 stop 的服务会被下一个入站连接**按需
 拉回来** ⇒ 那种形态是**延迟后的 200**，不是 504。systemd 257 容器实测过。）
+（「504」只在起不来的**前 ~50 秒**成立：服务的启动限额被撞满
+（`StartLimitBurst=5` / 300 秒、`RestartSec=10`）之后 systemd 会把 socket 单元
+一并判 failed、**关掉监听套接字** ⇒ 变成**立刻 502** 且不自愈；救法是
+`systemctl reset-failed cwq-api cwq-api.socket && systemctl restart cwq-api.socket`
+—— 只 restart socket 不够。）
 
 **⚠️ 生产机上已经有一份手工修过路径的 unit**
 （`/etc/systemd/system/cwq-api.service`），它的路径类键已经是

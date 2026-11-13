@@ -3841,6 +3841,30 @@ else
   no "没说清 ListenStream 只能有一条"
 fi
 
+echo "== 34.29 重启前必须先 reset-failed（崩过 5 次之后 restart 会被直接拒绝）=="
+# 服务的启动限额是 5 次 / 300 秒。上一轮发布崩了 5 次之后，五分钟内的**每一次**
+# `systemctl restart` 都会被 systemd 直接拒绝（"start request repeated too
+# quickly"）—— 而「修好之后重发一次」正是最常见的处置动作。脚本必须先清掉
+# failed 状态，否则会在**切完产物之后**卡死在重启这一步。
+setup_sandbox
+OUT=$(run_script); RC=$?
+if grep -qE "systemctl reset-failed cwq-api( |$)" "$DEPDIR/calls"; then
+  ok "重启前清了 failed 状态（reset-failed）"
+else
+  no "没 reset-failed —— 上一轮崩过 5 次时，这一步的 restart 会被直接拒绝"
+fi
+# reset-failed 必须排在 restart **之前**，否则没有任何作用。
+if [ "$(grep -nE "systemctl (reset-failed cwq-api|restart cwq-api)" "$DEPDIR/calls" | head -2 | cut -d: -f2- | tr "\n" "|")" = "systemctl reset-failed cwq-api cwq-api.socket|systemctl restart cwq-api|" ]; then
+  ok "reset-failed 排在 restart 之前（顺序反了等于没清）"
+else
+  no "reset-failed 与 restart 的顺序不对"
+fi
+if [[ "$RC" == "0" ]]; then
+  ok "加了 reset-failed 之后发布照常完成（RC=0）"
+else
+  no "reset-failed 把那一步弄挂了（RC=${RC}）"
+fi
+
 echo
 echo "通过 $PASS / 失败 $FAIL"
 [[ "$FAIL" == "0" ]]
