@@ -48,7 +48,8 @@ def launch_command(mode, *, host, port, workers, fd=None):
     # --limit-concurrency
     #   **它数两样东西：开着的 socket、在途请求，各自都算名额。** uvicorn 的
     #   判据是 ``len(self.connections) >= limit or len(self.tasks) >= limit``
-    #   （h11_impl.py）—— 任一份超了就直接回 503。``connection_made`` 一进来
+    #   （h11_impl.py；生产装了 httptools，httptools_impl.py 里是同一行）——
+    #   任一份超了就直接回 503。``connection_made`` 一进来
     #   就登记 connection，请求进来又占一个 task，所以**空闲的 keep-alive
     #   连接照样占名额**。上游 nginx 配了
     #   ``keepalive 4``（deploy/nginx/*.conf，2026-11-12 从 32 收到 8，

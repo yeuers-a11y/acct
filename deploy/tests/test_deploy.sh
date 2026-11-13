@@ -3057,7 +3057,7 @@ if calls_has "systemctl restart"; then
 else
   ok "演练时同样没有重启服务"
 fi
-if grep -q "演练" <<<"$OUT"; then
+if grep -q "演练（CWQ_DEPLOY_DRILL_PREFLIGHT_FAIL=1）：把预检结果打成失败" <<<"$OUT"; then
   ok "日志明说这是一次演练（不是真的预检失败）"
 else
   no "演练没有在日志里标出来"
@@ -3201,6 +3201,13 @@ if calls_has "systemctl restart"; then
   ok "老形态下发布照常进行（显式承认了就放行）"
 else
   no "老形态下没有发布"
+fi
+# 「碰了服务」不等于「发布跑完了」——后面任何一步失败都会让 RC 非零，
+# 而那次发版的 502 窗口已经付出去了。所以要钉住「整条流程跑到底」。
+if [[ "$RC" == "0" ]]; then
+  ok "显式承认之后整条发布跑完了（RC=0）"
+else
+  no "发布在中途失败了（RC=${RC}）—— 502 窗口已经付出去，收益却没拿到"
 fi
 
 echo "== 34.7 unit 用 --fd，但这一版的代码不认 ⇒ 中止（argparse 会拒绝）=="
@@ -3368,6 +3375,11 @@ if [[ "$RC" != "0" ]]; then
 else
   no "却返回成功"
 fi
+if grep -q "都只差一步" <<<"$OUT"; then
+  ok "走的是「半迁移」那条专用判定（而不是别的闸顺手拦下的）"
+else
+  no "没走到半迁移判定 —— 这条用例钉不住它"
+fi
 if grep -q "EADDRINUSE" <<<"$OUT"; then
   ok "明确报出了 EADDRINUSE 的成因"
 else
@@ -3403,7 +3415,7 @@ if [[ "$RC" != "0" ]]; then
 else
   no "却返回成功 —— 那等于默认允许 502 窗口"
 fi
-if grep -q "502 窗口" <<<"$OUT"; then
+if grep -q "这一版的整个目的就是消掉那个 502" <<<"$OUT"; then
   ok "说清了后果（这次发版会有 502 窗口）"
 else
   no "没说清后果"
@@ -3445,10 +3457,13 @@ if grep -q "Requires=cwq-api.socket" <<<"$OUT" && grep -q "After=cwq-api.socket"
 else
   no "没说要补哪两行"
 fi
-if grep -q "504" <<<"$OUT"; then
-  ok "说清了半迁移的后果是 504（端口在、没人应答），不是 502"
+# 钉住这条 die **独有**的那句话。顺带钉住「哪一行才真的会坏」—— 原来的文案
+# 把 After= 说成 fd 传不过去的原因，那是错的（socket 单元自带隐式 Before=）。
+if grep -q "那个形态下 LISTEN_FDS 是空的" <<<"$OUT" \
+   && grep -q "这一条真会坏" <<<"$OUT"; then
+  ok "说清了缺 Require= 才是真会坏的那一条（LISTEN_FDS 为空 ⇒ EBADF）"
 else
-  no "没说清半迁移的后果"
+  no "没说清半迁移的后果，或又把 After= 说成 fd 传不过去的原因"
 fi
 
 echo "== 34.15 套接字监听的地址不对 ⇒ 中止（nginx 连的那个地址没人监听）=="
@@ -3466,7 +3481,8 @@ if [[ "$RC" != "0" ]]; then
 else
   no "却返回成功"
 fi
-if grep -q "127.0.0.1:8000" <<<"$OUT"; then
+if grep -q "监听的地址不是 nginx 连的那个地址" <<<"$OUT" \
+   && grep -q "127.0.0.1:8000" <<<"$OUT"; then
   ok "报出了 nginx 实际连的地址（127.0.0.1:8000）"
 else
   no "没报出 nginx 连的是哪个地址"
@@ -3504,7 +3520,9 @@ if grep -q "新版本根本没起来" <<<"$OUT"; then
 else
   no "没分清是服务没起来还是探活口径不对"
 fi
-if grep -q "504" <<<"$OUT"; then
+# 同一份日志里既有 504 也有「变成立刻 502」——只 grep "504" 钉不住「分清了两种形态」。
+if grep -q "socket 激活下 nginx 那边看到的不是「立刻 502」" <<<"$OUT" \
+   && grep -q "504" <<<"$OUT"; then
   ok "点明了这时 nginx 那边是 504（不是 502）"
 else
   no "没点明 504"
@@ -3525,7 +3543,7 @@ if grep -q "服务现在是「停的」形态" <<<"$OUT"; then
 else
   no "没说清服务现在是停的 —— 运维会以为「发布失败 = 线上还是旧版在跑」"
 fi
-if grep -q "504" <<<"$OUT"; then
+if grep -q "进程在跑但不应答" <<<"$OUT" && grep -q "504" <<<"$OUT"; then
   ok "点明了现象是 504（套接字还在监听、没人应答）"
 else
   no "没点明 504"
@@ -3551,6 +3569,16 @@ if [[ -n "$PIPE_GREPQ" ]]; then
   no "deploy.sh 里有「管道 + grep -q」的早退读方：${PIPE_GREPQ}"
 else
   ok "deploy.sh 里没有「管道 + grep -q」（判据不会被 SIGPIPE 随机改写）"
+fi
+# **第二遍：命令替换里的管道**。`local z="$(echo hi | grep -q H)"` 把管道
+# 藏在双引号里，code 模式（抠掉引号内容）看不见它 —— 但它在判据位置上一样
+# 会被 SIGPIPE 随机改写。text 模式保留引号里的内容，注释仍然会被剥掉。
+TEXT_LINES=$(shell_code_lines "$SCRIPT" text)
+PIPE_GREPQ_SUBST=$(grep -E '\$\([^)]*\|[[:space:]]*(grep|egrep|fgrep)[[:space:]]+-[a-zA-Z]*q' <<<"$TEXT_LINES")
+if [[ -n "$PIPE_GREPQ_SUBST" ]]; then
+  no "deploy.sh 的命令替换里也有「管道 + grep -q」：${PIPE_GREPQ_SUBST}"
+else
+  ok "命令替换里没有「同一行的管道 + grep -q」（这个正则只看同一行；见下）"
 fi
 # `| head` 只允许「截断输出、结果不当判据」的那两处：取出口 IP（head -c 64）
 # 与打印 logrotate 演练输出（head -10）。多出一处就必须人来确认一次。
@@ -3659,7 +3687,9 @@ if [[ "$RC" != "0" ]]; then
 else
   no "探活失败了却返回成功"
 fi
-if grep -q "在 nginx 那边是 502" <<<"$OUT"; then
+# 只 grep 结论句不够：迁移清单里也有「502 窗口」之类的话，顺手就能满足它。
+# 先钉住 trap 走的是**老形态**那条分支。
+if grep -q "下这个形态在 nginx 那边是 502" <<<"$OUT"; then
   ok "说清了老形态下现象是 502（进程死了端口就没人监听）"
 else
   no "还在说 504 —— 老形态下进程一死端口就没了，那是 502"
@@ -3669,8 +3699,9 @@ if grep -q "systemctl stop cwq-api.socket" <<<"$OUT"; then
 else
   ok "没有给不存在的 socket 单元下命令"
 fi
-# 不能用子串判据：「systemctl stop cwq-api.socket」也含这一段。
-if grep -qE "systemctl stop cwq-api($|[^.])" <<<"$OUT"; then
+# 钉住探活失败分支**自己**给的那句：「systemctl stop cwq-api」在迁移清单里
+# 也出现过，光 grep 命令字面量分不清是谁说的。
+if grep -q "要止血只需保证它别半启动" <<<"$OUT"; then
   ok "给出了老形态下真正有用的止血命令（停 service）"
 else
   no "没给出停 service 的命令"
@@ -3724,10 +3755,12 @@ if grep -q "socket 判定" <<<"$OUT"; then
 else
   no "没走 socket 激活这条分支"
 fi
-if grep -q "仍有 502 窗口" <<<"$OUT"; then
-  no "被误判成老形态（说了「仍有 502 窗口」）"
+# 不能拿「没出现某句话」当断言（判错时脚本可能早在别处就 die 了，
+# 那句话根本没机会打印）。直接钉住判定**通过**的那一行。
+if grep -q "socket 判定：--fd ✔" <<<"$OUT"; then
+  ok "等号写法走的是 socket 判定的通过分支（没被误判成老形态）"
 else
-  ok "没有被误判成老形态"
+  no "被误判成老形态（没打出「socket 判定：--fd ✔」）"
 fi
 
 echo "== 34.24 socket 单元在跑但没 enable ⇒ 警告（不中止，重启机器才出事）=="
@@ -3740,10 +3773,11 @@ if [[ "$RC" == "0" ]]; then
 else
   no "把「没 enable」当成致命闸（RC=${RC}）—— 那是一次没必要的停发"
 fi
-if grep -q "没有 enable" <<<"$OUT"; then
-  ok "警告了「socket 单元没 enable，机器重启后不会自己起来」"
+# 钉住**后果**那句，不是「没有 enable」这四个字（措辞一改就恒绿了）。
+if grep -q "开机后 :8000 上没人监听" <<<"$OUT"; then
+  ok "警告了「没 enable ⇒ 机器重启后 :8000 上没人监听」"
 else
-  no "没说「没 enable」这件事 —— 下次开机服务起不来，没人知道为什么"
+  no "没说清没 enable 的后果 —— 下次开机会有一段没人监听、没人按需拉起"
 fi
 
 echo "== 34.25 这一次发布自己迁了库、重启失败 ⇒ 必须说「库没有回退 + 不要直接重启」=="
@@ -3863,6 +3897,232 @@ if [[ "$RC" == "0" ]]; then
   ok "加了 reset-failed 之后发布照常完成（RC=0）"
 else
   no "reset-failed 把那一步弄挂了（RC=${RC}）"
+fi
+
+echo "== 34.30 unit 里写了两个 --fd（3 和 4）⇒ 中止（argparse 后一个覆盖前一个）=="
+# `--fd 3 --fd 4` 会让 `unit_uses_socket_fd` 判 true（有 --fd 3），于是
+# 「fd 号必须是 3」那条判据原来只在**没有** --fd 的分支里跑 ⇒ 混过全部五道闸。
+# 而 argparse 取最后一个是 4 ⇒ uvicorn 去接 systemd 根本没交出来的 fd。
+setup_sandbox
+cat > "$DEPDIR/units/cwq-api.service" <<'UNIT'
+[Unit]
+Description=沙箱桩：两个 --fd
+
+Requires=cwq-api.socket
+After=cwq-api.socket
+
+[Service]
+Type=simple
+ExecStart=/opt/cwq/backend/.venv/bin/python scripts/start_server.py --server uvicorn --fd 3 --fd 4
+UNIT
+OUT=$(run_script); RC=$?
+if service_touched; then
+  no "fd 号有歧义却重启了服务"
+else
+  ok "没有碰服务"
+fi
+if [[ "$RC" != "0" ]]; then
+  ok "以非零退出（${RC}）"
+else
+  no "却返回成功 —— 起来也是去接一个没人 listen 的 fd"
+fi
+if grep -q "fd 号必须是 3" <<<"$OUT" && grep -q -- "--fd 号是 4" <<<"$OUT"; then
+  ok "点名了多出来的那个 fd 号（4）"
+else
+  no "没说清是多了一个 --fd 4"
+fi
+
+echo "== 34.31 老形态 + service 里有 Requires= + socket 没在跑 ⇒ 中止（重启会把 socket 拉起来抢端口）=="
+# 这一支最容易漏：socket 单元**没在跑**，看起来「这次发布没事」，但 service 里
+# 那行 Requires= 会在 `systemctl restart cwq-api` 时把 socket 拉起来先绑 :8000，
+# 老 ExecStart 再去 bind ⇒ EADDRINUSE ⇒ 服务起不来。**disable 挡不住它。**
+setup_sandbox
+export STUB_SOCKET_INACTIVE=1
+cat > "$DEPDIR/units/cwq-api.service" <<'UNIT'
+[Unit]
+Description=沙箱桩：老 ExecStart 但已经写了 Requires
+Requires=cwq-api.socket
+After=cwq-api.socket
+
+[Service]
+Type=simple
+ExecStart=/opt/cwq/backend/.venv/bin/python scripts/start_server.py --server uvicorn --host 127.0.0.1 --port 8000
+UNIT
+OUT=$(run_script); RC=$?
+unset STUB_SOCKET_INACTIVE
+if service_touched; then
+  no "重启会把 socket 拉起来抢 :8000，却还是重启了服务"
+else
+  ok "没有碰服务"
+fi
+if [[ "$RC" != "0" ]]; then
+  ok "以非零退出（${RC}）"
+else
+  no "却返回成功 —— 那一发 restart 会 EADDRINUSE"
+fi
+if grep -q "systemctl disable 挡不住这条" <<<"$OUT"; then
+  ok "说清了 Requires= 是按需拉起的（disable 挡不住）"
+else
+  no "没走到 Requires= 那条判定，或没说清 disable 挡不住"
+fi
+
+echo "== 34.32 drop-in 里写两个 --fd（3 和 4）⇒ 中止（只读主 unit 会漏）=="
+setup_sandbox
+mkdir -p "$DEPDIR/units/cwq-api.service.d"
+cat > "$DEPDIR/units/cwq-api.service.d/10-extra-fd.conf" <<'UNIT'
+[Service]
+ExecStart=
+ExecStart=/opt/cwq/backend/.venv/bin/python scripts/start_server.py --server uvicorn --fd 3 --fd 4
+UNIT
+OUT=$(run_script); RC=$?
+if service_touched; then
+  no "drop-in 里的 --fd 4 没被拦下，服务被重启了"
+else
+  ok "没有碰服务"
+fi
+if [[ "$RC" != "0" ]]; then
+  ok "以非零退出（${RC}）"
+else
+  no "却返回成功 —— argparse 取后一个，uvicorn 会去接 fd 4"
+fi
+if grep -q -- "--fd 号是 4" <<<"$OUT"; then
+  ok "读到了 drop-in 里的 fd 号（不是只看主 unit）"
+else
+  no "没读到 drop-in 里的 --fd 4"
+fi
+
+echo "== 34.33 socket drop-in 里「先清空再写一条」ListenStream ⇒ 放行（不是两条）=="
+# systemd 的列表语义：`ListenStream=` 赋空值 = 清空前面的列表。这是 drop-in 里
+# 换监听地址的标准写法 —— 数成两条会把一次合法发布误停。
+setup_sandbox
+mkdir -p "$DEPDIR/units/cwq-api.socket.d"
+cat > "$DEPDIR/units/cwq-api.socket.d/10-bind.conf" <<'SOCKUNIT'
+[Socket]
+ListenStream=
+ListenStream=127.0.0.1:8000
+SOCKUNIT
+OUT=$(run_script); RC=$?
+if [[ "$RC" == "0" ]]; then
+  ok "清空 + 新值被合并成一条，发布照常完成（RC=0）"
+else
+  no "把「清空 + 新值」数成了两条（RC=${RC}）—— 一次合法发布被误停"
+fi
+if grep -q "不是恰好一条 ListenStream" <<<"$OUT"; then
+  no "报了「不是恰好一条 ListenStream」"
+else
+  ok "没有误报 ListenStream 条数"
+fi
+
+echo "== 34.34 「Requires = cwq-api.socket」（等号两边有空白）⇒ 放行（systemd 忽略空白）=="
+# systemd.syntax(7)：等号两边的空白一律忽略 —— `Requires = x` 与 `Requires=x`
+# 是同一句话。正则只认紧贴等号的写法时，一个**合法的 socket 形态**会被判成
+# 「缺 Requires」而停掉一次发布。
+setup_sandbox
+cat > "$DEPDIR/units/cwq-api.service" <<'UNIT'
+[Unit]
+Description=沙箱桩：等号带空格的合法写法
+Requires = cwq-api.socket
+After	=	cwq-api.socket
+
+[Service]
+Type=simple
+ExecStart=/opt/cwq/backend/.venv/bin/python scripts/start_server.py --server uvicorn --fd 3
+UNIT
+OUT=$(run_script); RC=$?
+if [[ "$RC" == "0" ]]; then
+  ok "空格写法的 Requires/After 被认出来了（RC=0）"
+else
+  no "把合法的空格写法判成了「缺 Requires/After」（RC=${RC}）"
+fi
+if grep -q "缺 Requires=cwq-api.socket" <<<"$OUT"; then
+  no "报了「缺 Requires=cwq-api.socket」"
+else
+  ok "没有误报缺依赖"
+fi
+
+echo "== 34.35 「ListenStream = 127.0.0.1:8000」（等号两边有空白）⇒ 放行 =="
+# 同一个空白规则。只认紧贴写法时这条会被数成 **0 条** ⇒ 一次合法发布被
+# 「不是恰好一条 ListenStream（现在有 0 条）」拦下。
+setup_sandbox
+cat > "$DEPDIR/units/cwq-api.socket" <<'SOCKUNIT'
+[Unit]
+Description=沙箱桩：等号带空格的 ListenStream
+Before=cwq-api.service
+
+[Socket]
+ListenStream = 127.0.0.1:8000
+Accept=no
+Service=cwq-api.service
+SOCKUNIT
+OUT=$(run_script); RC=$?
+if [[ "$RC" == "0" ]]; then
+  ok "空格写法的 ListenStream 被数到了（RC=0）"
+else
+  no "把空格写法数成 0 条（RC=${RC}）—— 一次合法发布被误停"
+fi
+if grep -q "不是恰好一条 ListenStream" <<<"$OUT"; then
+  no "报了「不是恰好一条 ListenStream」"
+else
+  ok "没有误报 ListenStream 条数"
+fi
+
+echo "== 34.36 老形态 + 「Requires = cwq-api.socket」（空格写法）+ socket 没在跑 ⇒ 中止 =="
+# 空格写法漏判的**另一头**：老 ExecStart + 空格写的 Requires 会被放行，
+# 而重启时 socket 照样被按需拉起来抢 :8000。
+setup_sandbox
+export STUB_SOCKET_INACTIVE=1
+cat > "$DEPDIR/units/cwq-api.service" <<'UNIT'
+[Unit]
+Description=沙箱桩：老 ExecStart + 空格写法的 Requires
+Requires = cwq-api.socket
+After = cwq-api.socket
+
+[Service]
+Type=simple
+ExecStart=/opt/cwq/backend/.venv/bin/python scripts/start_server.py --server uvicorn --host 127.0.0.1 --port 8000
+UNIT
+OUT=$(run_script); RC=$?
+unset STUB_SOCKET_INACTIVE
+if service_touched; then
+  no "空格写法的 Requires 漏判，服务被重启了（会 EADDRINUSE）"
+else
+  ok "没有碰服务"
+fi
+if [[ "$RC" != "0" ]]; then
+  ok "以非零退出（${RC}）"
+else
+  no "却返回成功 —— 那一发 restart 会 EADDRINUSE"
+fi
+
+echo "== 34.37 老形态 + socket「已 enable 但没在跑」+ 无 Requires ⇒ 警告下次开机 EADDRINUSE =="
+# 运维照 die 的「出路 2」停了 socket、去了 Requires，却忘了 disable —— 这次发版
+# 确实能跑，但下次开机 sockets.target 会先占住 :8000。**不许说「这次没事」。**
+setup_sandbox
+export STUB_SOCKET_INACTIVE=1
+export CWQ_DEPLOY_ALLOW_502_WINDOW=1
+cat > "$DEPDIR/units/cwq-api.service" <<'UNIT'
+[Unit]
+Description=沙箱桩：老 ExecStart，没有 Requires
+[Service]
+Type=simple
+ExecStart=/opt/cwq/backend/.venv/bin/python scripts/start_server.py --server uvicorn --host 127.0.0.1 --port 8000
+UNIT
+OUT=$(run_script); RC=$?
+unset STUB_SOCKET_INACTIVE CWQ_DEPLOY_ALLOW_502_WINDOW
+if [[ "$RC" == "0" ]]; then
+  ok "这次发版放行（现在没人抢 :8000）"
+else
+  no "把「能跑但下次开机会炸」的形态当成硬失败（RC=${RC}）"
+fi
+if grep -q "已 enable 但没在跑" <<<"$OUT"; then
+  ok "警告了「已 enable 但没在跑」"
+else
+  no "没警告 —— 下次开机 sockets.target 占住 :8000 时没有任何提示"
+fi
+if grep -q "下次开机" <<<"$OUT"; then
+  ok "说清了后果发生在下次开机（不是这次发版）"
+else
+  no "没说清后果发生在什么时候"
 fi
 
 echo

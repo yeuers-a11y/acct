@@ -30,9 +30,9 @@ Before=cwq-api.service
 #       ├─ ExecStartPre 跑一遍预检
 #       └─ 新进程起来 → **接的是同一个套接字**，没有一个字节的「没人监听」窗口
 #
-# 那一几秒里新来的请求会**排队等 accept**（内核的 backlog），
+# 那几秒里新来的请求会**排队等 accept**（内核的 backlog），
 # 于是对外的形态从「立刻 502」变成「晚几秒才应答」——
-# 5xx 从 0 变成 0，而延迟曲线多了一个台阶。
+# 发版窗口的 5xx 从 153 条 ``connect() failed`` 变成 0，而延迟曲线多了一个台阶。
 #
 # **代价（说清楚，不藏）**：服务真的起不来时（代码坏了、依赖装不上），
 # **前 ~50 秒**套接字仍然在监听，请求**连得上却没人应答**，nginx 一直等到
@@ -92,8 +92,8 @@ ListenStream=127.0.0.1:8000
 #     systemctl stop cwq-api.socket cwq-api
 # 只停 service 不会释放 :8000 —— Requires 只从 socket 传播到 service，
 # 反过来不成立；而 socket 激活是**按需启动**的，下一个入站连接会由 systemd
-# 重新把服务拉起来，于是「服务坏掉、端口还在」的形态会一直持续（现象是
-# 504 而不是 502）。
+# 把服务重新拉起来 ⇒ 那一发只是**延迟后的 200**，你等于什么都没停。
+# 要真把它停下来，必须**连 socket 一起停**（停 socket 会把服务一起带走）。
 # **FreeBind=yes**：地址还没配上也允许把套接字绑上去。
 #
 # 为什么需要这一行：本单元是 WantedBy=sockets.target 的 —— 也就是**开机极早期**
@@ -129,8 +129,10 @@ WantedBy=sockets.target
 # 再改 unit。反过来就是「用 --fd 3 去起一份不认这个参数的旧代码」→
 # argparse 当场拒绝 → **服务起不来**。
 #
-#   0) 先发一版认 --fd 的代码（deploy.sh 会打印「这次发版仍有 502 窗口」的
-#      告警 —— 那是正常的，socket 激活要等第 3 步才生效）。
+#   0) 先发一版认 --fd 的代码。**这一版落在老形态上，deploy.sh 默认会中止**
+#      （它拒绝在发布脚本里悄悄制造 502）。显式承认这一次：
+#        CWQ_DEPLOY_ALLOW_502_WINDOW=1 bash deploy/deploy.sh
+#      socket 激活要等第 3 步才生效，这一次确实带一个 502 窗口。
 #      验证：grep -c -- "--fd" <应用根>/backend/scripts/start_server.py  ≥ 1
 #   1) cp deploy/systemd/cwq-api.socket /etc/systemd/system/
 #      systemctl daemon-reload

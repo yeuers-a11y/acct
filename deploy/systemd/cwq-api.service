@@ -15,9 +15,12 @@ Wants=postgresql.service
 # （生产 error_log 里历史 153 条 connect() failed，全部落在发版窗口）。
 #
 # Requires= 的两个作用在这里都要：
-#   * 启服务时把 socket 单元一起拉起来（套接字先 listen，服务后起来）；
-#   * **socket 单元被停掉时，服务一起停掉** —— 这是我们要的：
-#     套接字没了而服务还在，就是「端口在监听但没人应答」那种最难认的形态。
+#   * 启服务时把 socket 单元一起拉起来（套接字先 listen，服务后起来）——**这一条
+#     是真必需的**：没有它，socket 单元只能靠 sockets.target 在开机时被带起来，
+#     其余时候没人拉起 ⇒ 服务拿不到 fd 3 ⇒ EBADF；
+#   * **socket 单元被停掉时，服务一起停掉**。没有这一条，`systemctl stop
+#     cwq-api.socket` 之后服务手里还握着那个监听套接字的 dup，照样 accept、
+#     照样应答（端口在、人也还在）—— 你以为停了，其实没停。
 # After= 只管顺序（socket 先起），**不产生依赖**。
 #
 # **但反向不成立**：停 **service** 不会停 socket。端口还在监听，而且
@@ -74,7 +77,7 @@ WorkingDirectory=/opt/cwq/backend
 #   * Environment= 必须写在 EnvironmentFile= **之前**。systemd >= 250 是
 #     「后写的覆盖先写的」，< 250 是「文件无条件覆盖 Environment=」——
 #     放在前面，两种版本下结论一致：都是 .env 说了算。
-#   * .env 里没有这一项时，用的仍然是这里的 2，不会展开成空。
+#   * .env 里没有这一项时，用的仍然是这里的 4，不会展开成空。
 # 名字带 CWQ_ 前缀是为了和 .env 里其它应用侧配置区分开：这个变量是
 # **给 systemd 读的**，config.py 里没有、也不应该有对应字段（Python 那边
 # 读不到它，留一个读不到的配置项比没有更危险）。
@@ -82,7 +85,8 @@ Environment=CWQ_API_WORKERS=4
 EnvironmentFile=/opt/cwq/backend/.env
 Environment=TZ=Asia/Shanghai
 # 只做一件事：把「.env 里把这一项清空了」这种手滑，从「uvicorn 收到空的
-# --workers 参数、Restart=always 无限重启刷日志」变成一条看得懂的启动失败。
+# --workers 参数、Restart=on-failure 一轮轮重启刷日志（撞上 StartLimitBurst=5 /
+# 300 秒的启动限额才停）」变成一条看得懂的启动失败。
 ExecStartPre=/bin/sh -c 'case "$CWQ_API_WORKERS" in ""|*[!0-9]*|0) echo "CWQ_API_WORKERS 必须是正整数（.env 里不能把它清空）" >&2; exit 1;; esac'
 # schema/数据库预检，与开发环境 dev.sh 调的是**同一个入口**。
 #
@@ -94,8 +98,9 @@ ExecStartPre=/bin/sh -c 'case "$CWQ_API_WORKERS" in ""|*[!0-9]*|0) echo "CWQ_API
 # 「服务挂了但端口还在」。
 #
 # 生产这里虽然**没有 --reload**（走 --workers），但闸门放在 startup 里仍有一个
-# 真实的代价：失败时 systemd 看到的是「进程反复退出」，配 Restart=always
-# 就是每 3 秒刷一轮，而真实原因埋在日志中段。放在 ExecStartPre 里，失败会
+# 真实的代价：失败时 systemd 看到的是「进程反复退出」，**假如**再配上
+# Restart=always（本单元不是，见下面 Restart=on-failure）就是每 RestartSec
+# 刷一轮，而真实原因埋在日志中段。放在 ExecStartPre 里，失败会
 # 变成一条明确的启动失败，日志里紧挨着原因与该执行的命令。
 #
 # 退出码是有含义的，systemd 的日志能直接分辨处置方向：
@@ -152,7 +157,7 @@ ExecStart=/opt/cwq/backend/.venv/bin/python scripts/start_server.py \
 #
 # `always` 的语义是「**不管怎么退出都重启**」—— 包括**干净退出**。
 # 内存吃满被 OOM killer 杀掉时当然要重启，但 `always` + `RestartSec=3`
-# 意味着「一杀一拉」每 3 秒一轮，每一轮都要重新 fork 两个 worker、重新导入
+# 意味着「一杀一拉」每 3 秒一轮，每一轮都要重新 fork 四个 worker、重新导入
 # 框架、重新建连接池。**服务一次都没真正起来**，CPU 与 I/O 却全耗在重启上 ——
 # 这正是「生产服务器性能不够高」最容易被误判成「数据库慢」的那种形态。
 #
@@ -163,13 +168,20 @@ Restart=on-failure
 # 自行退让的时间（Linux 会在压力下回收页缓存，而不是立刻杀进程），
 # 同时把持续失败时的重启风暴压到 5 分钟 5 次。
 RestartSec=10
-# **OOMPolicy=kill**：cgroup 被 OOM killer 命中时，把**整个单元**一起收掉，
-# 由 systemd 干净地重启。
+# **OOMPolicy=kill**：cgroup 被 OOM killer 命中时，让内核把**整个 cgroup
+# 一次杀干净**（内核侧 ``memory.oom.group=1``），再由 systemd 按
+# Restart=on-failure 干净地重启。
 #
-# 默认的 `stop` 只杀掉主进程（uvicorn 父进程），两个 worker 可能活下来变成
-# 孤儿 —— 于是端口还占着、请求没人应答，而 systemd 认为服务已经停了。
-# 这与本文件 ExecStartPre 那段注释里描述的「服务挂了但端口还在」是同一类
-# 故障，只是触发原因不同。
+# 与默认的 `stop` 的差别是**「立刻、整组、SIGKILL」**：`stop` 是让 systemd 走
+# 一遍**正常停机**（默认 KillMode=control-group ⇒ 先 SIGTERM 整个 cgroup，
+# TimeoutStopSec 之后才 SIGKILL），`kill` 则让内核一口气把整个 cgroup 杀掉。
+# 内存已经被打满的那一刻，省掉这段「体面退出」正是我们要的。
+#
+# **别把理由写成「stop 只杀主进程、worker 变孤儿」**（这里原来就是那么写的，
+# 是错的）：默认 KillMode=control-group 会把父进程与全部 worker 一起收掉。
+# 真正会「只死一个、单元照旧在跑」的是第三个取值 ``continue``，本机不用它。
+# 另外 socket 激活下「端口还在」与 worker 是不是孤儿无关 —— 监听套接字归
+# cwq-api.socket 所有。
 OOMPolicy=kill
 # **CPUWeight=100**（2026-11-12 从 50 抬上来）。
 #

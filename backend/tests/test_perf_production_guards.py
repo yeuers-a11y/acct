@@ -140,11 +140,13 @@ def test_有重启风暴闸():
 def test_oom时整个单元一起收掉():
     """``OOMPolicy=kill``：cgroup 被 OOM 命中时整个单元一起走。
 
-    默认的 ``stop`` 只杀主进程，两个 worker 可能活下来变成孤儿 ——
-    端口还占着、请求没人应答，而 systemd 认为服务已经停了。
+    ``kill`` 的真正作用是内核侧 ``memory.oom.group=1``：一次性把整个 cgroup
+    杀干净，而不是只挑占用最大的那个进程。**「stop 只杀主进程、worker 变
+    孤儿」不是理由**（那一段注释原来就是那么写的）：``systemctl stop`` 走正常
+    停机流程，默认 KillMode=control-group 会收掉整个 cgroup。
     """
     assert _unit_directive("OOMPolicy") == "kill", (
-        "OOMPolicy 应该是 kill —— 否则 worker 会变成孤儿，端口还占着")
+        "OOMPolicy 应该是 kill —— 否则 OOM 之后还要走一遍优雅停机")
 
 
 # --------------------------------------------------------------------- 在途请求

@@ -142,7 +142,7 @@ def test_登出只吊销这一枚_另一台设备照常能用(client, plain_user
 def test_吊销对下一次请求立刻生效(client, db, plain_user):
     """**不做跨请求缓存** —— 吊销必须对下一次请求就生效。
 
-    生产是**两个 uvicorn worker**（``deploy/systemd/cwq-api.service``）：
+    生产是**4 个 uvicorn worker**（``deploy/systemd/cwq-api.service``）：
     只在进程内记一份吊销名单，A 机器登出、B 机器上的同一枚令牌就还能用。
     """
     token = _login(client, plain_user.username, "staff123")
