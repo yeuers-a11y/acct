@@ -4013,6 +4013,118 @@ else
   ok "没有误报 ListenStream 条数"
 fi
 
+echo "== 34.34 「Requires = cwq-api.socket」（等号两边有空白）⇒ 放行（systemd 忽略空白）=="
+# systemd.syntax(7)：等号两边的空白一律忽略 —— `Requires = x` 与 `Requires=x`
+# 是同一句话。正则只认紧贴等号的写法时，一个**合法的 socket 形态**会被判成
+# 「缺 Requires」而停掉一次发布。
+setup_sandbox
+cat > "$DEPDIR/units/cwq-api.service" <<'UNIT'
+[Unit]
+Description=沙箱桩：等号带空格的合法写法
+Requires = cwq-api.socket
+After	=	cwq-api.socket
+
+[Service]
+Type=simple
+ExecStart=/opt/cwq/backend/.venv/bin/python scripts/start_server.py --server uvicorn --fd 3
+UNIT
+OUT=$(run_script); RC=$?
+if [[ "$RC" == "0" ]]; then
+  ok "空格写法的 Requires/After 被认出来了（RC=0）"
+else
+  no "把合法的空格写法判成了「缺 Requires/After」（RC=${RC}）"
+fi
+if grep -q "缺 Requires=cwq-api.socket" <<<"$OUT"; then
+  no "报了「缺 Requires=cwq-api.socket」"
+else
+  ok "没有误报缺依赖"
+fi
+
+echo "== 34.35 「ListenStream = 127.0.0.1:8000」（等号两边有空白）⇒ 放行 =="
+# 同一个空白规则。只认紧贴写法时这条会被数成 **0 条** ⇒ 一次合法发布被
+# 「不是恰好一条 ListenStream（现在有 0 条）」拦下。
+setup_sandbox
+cat > "$DEPDIR/units/cwq-api.socket" <<'SOCKUNIT'
+[Unit]
+Description=沙箱桩：等号带空格的 ListenStream
+Before=cwq-api.service
+
+[Socket]
+ListenStream = 127.0.0.1:8000
+Accept=no
+Service=cwq-api.service
+SOCKUNIT
+OUT=$(run_script); RC=$?
+if [[ "$RC" == "0" ]]; then
+  ok "空格写法的 ListenStream 被数到了（RC=0）"
+else
+  no "把空格写法数成 0 条（RC=${RC}）—— 一次合法发布被误停"
+fi
+if grep -q "不是恰好一条 ListenStream" <<<"$OUT"; then
+  no "报了「不是恰好一条 ListenStream」"
+else
+  ok "没有误报 ListenStream 条数"
+fi
+
+echo "== 34.36 老形态 + 「Requires = cwq-api.socket」（空格写法）+ socket 没在跑 ⇒ 中止 =="
+# 空格写法漏判的**另一头**：老 ExecStart + 空格写的 Requires 会被放行，
+# 而重启时 socket 照样被按需拉起来抢 :8000。
+setup_sandbox
+export STUB_SOCKET_INACTIVE=1
+cat > "$DEPDIR/units/cwq-api.service" <<'UNIT'
+[Unit]
+Description=沙箱桩：老 ExecStart + 空格写法的 Requires
+Requires = cwq-api.socket
+After = cwq-api.socket
+
+[Service]
+Type=simple
+ExecStart=/opt/cwq/backend/.venv/bin/python scripts/start_server.py --server uvicorn --host 127.0.0.1 --port 8000
+UNIT
+OUT=$(run_script); RC=$?
+unset STUB_SOCKET_INACTIVE
+if service_touched; then
+  no "空格写法的 Requires 漏判，服务被重启了（会 EADDRINUSE）"
+else
+  ok "没有碰服务"
+fi
+if [[ "$RC" != "0" ]]; then
+  ok "以非零退出（${RC}）"
+else
+  no "却返回成功 —— 那一发 restart 会 EADDRINUSE"
+fi
+
+echo "== 34.37 老形态 + socket「已 enable 但没在跑」+ 无 Requires ⇒ 警告下次开机 EADDRINUSE =="
+# 运维照 die 的「出路 2」停了 socket、去了 Requires，却忘了 disable —— 这次发版
+# 确实能跑，但下次开机 sockets.target 会先占住 :8000。**不许说「这次没事」。**
+setup_sandbox
+export STUB_SOCKET_INACTIVE=1
+export CWQ_DEPLOY_ALLOW_502_WINDOW=1
+cat > "$DEPDIR/units/cwq-api.service" <<'UNIT'
+[Unit]
+Description=沙箱桩：老 ExecStart，没有 Requires
+[Service]
+Type=simple
+ExecStart=/opt/cwq/backend/.venv/bin/python scripts/start_server.py --server uvicorn --host 127.0.0.1 --port 8000
+UNIT
+OUT=$(run_script); RC=$?
+unset STUB_SOCKET_INACTIVE CWQ_DEPLOY_ALLOW_502_WINDOW
+if [[ "$RC" == "0" ]]; then
+  ok "这次发版放行（现在没人抢 :8000）"
+else
+  no "把「能跑但下次开机会炸」的形态当成硬失败（RC=${RC}）"
+fi
+if grep -q "已 enable 但没在跑" <<<"$OUT"; then
+  ok "警告了「已 enable 但没在跑」"
+else
+  no "没警告 —— 下次开机 sockets.target 占住 :8000 时没有任何提示"
+fi
+if grep -q "下次开机" <<<"$OUT"; then
+  ok "说清了后果发生在下次开机（不是这次发版）"
+else
+  no "没说清后果发生在什么时候"
+fi
+
 echo
 echo "通过 $PASS / 失败 $FAIL"
 [[ "$FAIL" == "0" ]]

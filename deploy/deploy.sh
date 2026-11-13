@@ -733,7 +733,18 @@ on_exit() {
       log "         救法（**只 restart socket 不够** —— service 的 failed 状态还在、"
       log "         限额没清）："
       log "           systemctl reset-failed cwq-api cwq-api.socket"
-      log "           systemctl restart cwq-api.socket   # 必要时再 restart cwq-api"
+      log "           systemctl restart cwq-api.socket"
+      # **「restart socket」与「restart service」必须分开说**：两者在这里的
+      # 风险完全不同。套接字归 socket 单元，重启它不碰代码；重启**服务**跑的是
+      # 上一版代码，而库可能已经被这次发布推前了 —— 那一步必然失败在启动预检上。
+      if [[ "${DB_MIGRATED:-0}" == "1" ]]; then
+        log "           **不要 restart cwq-api**：库可能已经被这次发布推到新版本，"
+        log "           上一版代码会拒绝在它上面启动（见下面「库可能已迁到新版本」那段）。"
+        log "           socket 恢复之后，服务会被下一个入站连接按需拉起 ——"
+        log "           在库处理好之前，它每次都会在启动预检上再失败一次。"
+      else
+        log "           systemctl restart cwq-api   # 或等下一个入站连接按需拉起"
+      fi
       log "     **还有一个例外**：服务只是被 stop（不是起不来）⇒ 下一个入站连接"
       log "       会由 systemd 按需拉回来 ⇒ 请求是**延迟后的 200**，不是 504。"
       log "     想让 :8000 **彻底没人监听**（立刻回 502 而不是挂 180 秒）："
@@ -1510,9 +1521,12 @@ socket_unit_listen_lines(){
       [[ -f "$d" ]] || continue
       sed -e 's/[[:space:]]*#.*$//' "$d"
     done
+  # **等号两边的空白 systemd 一律忽略**（systemd.syntax(7)）：`ListenStream = x`
+  # 是合法写法。两条模式都要放宽 `[[:space:]]*=`，否则它会被数成 **0 条** ——
+  # 一次完全合法的发布被「不是恰好一条」拦下来。
   } | awk '
-    /^[[:space:]]*ListenStream=[[:space:]]*$/      { n = 0; next }
-    /^[[:space:]]*ListenStream=[[:space:]]*[^[:space:]]/ { a[++n] = $0; next }
+    /^[[:space:]]*ListenStream[[:space:]]*=[[:space:]]*$/      { n = 0; next }
+    /^[[:space:]]*ListenStream[[:space:]]*=[[:space:]]*[^[:space:]]/ { a[++n] = $0; next }
     END { for (i = 1; i <= n; i++) print a[i] }
   '
 }
@@ -1557,8 +1571,11 @@ unit_has_socket_dependency(){
   [[ -f "$unit" ]] || return 1
   local code
   code="$(service_unit_code)"
-  grep -qE -- '^[[:space:]]*Requires=.*cwq-api\.socket' <<<"$code" || return 1
-  grep -qE -- '^[[:space:]]*After=.*cwq-api\.socket' <<<"$code" || return 1
+  # **等号两边的空白 systemd 一律忽略**（systemd.syntax(7)）：`Requires = x`
+  # 与 `Requires=x` 是同一句话。正则必须跟着放宽，否则合法的 unit 会被判成
+  # 「缺 Requires」而**停掉一次完全合法的发布**。
+  grep -qE -- '^[[:space:]]*Requires[[:space:]]*=[[:space:]]*.*cwq-api\.socket' <<<"$code" || return 1
+  grep -qE -- '^[[:space:]]*After[[:space:]]*=[[:space:]]*.*cwq-api\.socket' <<<"$code" || return 1
   return 0
 }
 # service 里**有没有** Require=cwq-api.socket（不含 After= 那一半）。
@@ -1566,7 +1583,7 @@ unit_has_socket_dependency(){
 service_requires_socket(){
   local code
   code="$(service_unit_code)" || return 1
-  grep -qE -- '^[[:space:]]*Requires=.*cwq-api\.socket' <<<"$code"
+  grep -qE -- '^[[:space:]]*Requires[[:space:]]*=[[:space:]]*.*cwq-api\.socket' <<<"$code"
 }
 # 套接字单元监听的地址必须**就是 nginx 走的那个地址**。
 # 监听别的地址时：服务起来了、端口也「在」，但 nginx 连的 127.0.0.1:8000 上
@@ -1665,7 +1682,12 @@ if unit_uses_socket_fd; then
    **这一版没有上线**：代码没切、产物没切、服务也没重启。
    systemd 报的 ExecStart 是：
      $(systemctl show cwq-api.service -p ExecStart --value 2>/dev/null || echo '<问不到>')
-   先让它读到新配置，再重跑 deploy.sh：
+   **先看有没有 drop-in 把 ExecStart 改回去了**：
+     grep -n 'ExecStart' ${SYSTEMD_UNIT_DIR}/cwq-api.service.d/*.conf 2>/dev/null
+   drop-in 里再写一次 ``ExecStart=...--host/--port`` 时，主文件里的 --fd 会被
+   **整条覆盖** —— 那个形态下 daemon-reload 一百次也还是 --host/--port，
+   要改的是 drop-in 本身（改完一样要 daemon-reload）。
+   否则先让它读到新配置，再重跑 deploy.sh：
      systemctl daemon-reload
      systemctl show cwq-api.service -p ExecStart --value   # 这里应当能看到 --fd 3"
   fi
@@ -1766,8 +1788,28 @@ else
   #   b) service 里写了 Requires=cwq-api.socket ⇒ 重启服务时 systemd 先把它
   #      拉起来 bind :8000。**这条 `systemctl disable` 挡不住**（disable 只影响
   #      开机，Requires 是按需拉起的）—— 所以这里不能只警告"下次开机会出事"。
-  if systemctl is-active --quiet "$SOCKET_UNIT" || service_requires_socket; then
+  requires_socket=0
+  service_requires_socket && requires_socket=1
+  socket_active=0
+  systemctl is-active --quiet "$SOCKET_UNIT" && socket_active=1
+  if [[ "$socket_active" == "1" || "$requires_socket" == "1" ]]; then
     warn_db_migrated
+    if [[ "$requires_socket" == "1" && "$socket_active" == "0" \
+          && ! -f "$SYSTEMD_UNIT_DIR/${SOCKET_UNIT}" ]]; then
+      # **机理不同，别一律说 EADDRINUSE**：依赖单元**不存在**时 systemd 直接
+      # 拒绝启动服务（systemd.unit(5)），端口冲突根本没有发生。
+      die "已安装的 ${SYSTEMD_UNIT_DIR}/cwq-api.service 还是**自己 bind** 的形态（没有 --fd），
+   但它写了 Requires=${SOCKET_UNIT}，而那个单元**文件根本不存在**
+   （${SYSTEMD_UNIT_DIR}/${SOCKET_UNIT} 不在）。
+   结果是**服务起不来**：systemd 的依赖单元不存在 ⇒ 直接拒绝启动服务
+   （systemd.unit(5)），而不是「抢 :8000 的 EADDRINUSE」—— 现象一样难看，
+   但排查方向完全不同，别去查端口。
+   这一版没有上线：代码没切、产物没切、服务也没重启。
+   两个出路：
+     1) 把 ${SOCKET_UNIT} 装上、迁移做到位（推荐，见 deploy/systemd/cwq-api.socket）
+     2) 把 service 里的 Requires=cwq-api.socket 去掉（连同 After=），
+        **改完 systemctl daemon-reload** —— 退回老形态"
+    fi
     die "已安装的 ${SYSTEMD_UNIT_DIR}/cwq-api.service 还是**自己 bind** 的形态（没有 --fd），
    而 ${SOCKET_UNIT} 会在重启服务时占住 127.0.0.1:8000：
      * 它现在就在跑（:8000 已经归 systemd 持有）；或
@@ -1782,6 +1824,18 @@ else
         把 service 里的 Requires=cwq-api.socket 去掉（连同 After=），
         **改完 systemctl daemon-reload** —— 退回「每次发版都有 502 窗口」的
         老形态，但服务能起来"
+  elif systemctl is-enabled --quiet "$SOCKET_UNIT" 2>/dev/null; then
+    # 这里**不 die**：这次发版确实能跑（现在没人抢 :8000，service 也没有
+    # Requires= 把它拉起来）。但**下次开机** sockets.target 会先占住 :8000，
+    # 老形态的 ExecStart 再去 bind 同一个地址 → EADDRINUSE → 服务反复起不来。
+    # 运维照上面 die 的「出路 2」停了 socket、去了 Requires，却**忘了 disable**，
+    # 就会落在这个形态 —— 所以要警告，且**不能**说「这次发版没事」那种话。
+    log "  ⚠️  ${SOCKET_UNIT} **已 enable 但没在跑**，service 里也没有 Requires= 指向它"
+    log "     ⇒ 这次发版能跑，**但下次开机** sockets.target 会先占住 :8000，"
+    log "       而老形态的 ExecStart 会去 bind 同一个地址 → EADDRINUSE → 服务反复起不来。"
+    log "     二选一："
+    log "       systemctl disable ${SOCKET_UNIT}   # 这次还用不上它，先把开机自启关掉"
+    log "       或者把迁移做完（第 2、3 步同一批做，见下面的 0)~3)）"
   fi
   log "  ⚠️  服务**不是** socket 激活的（已安装的 ${SYSTEMD_UNIT_DIR}/cwq-api.service 里没有 --fd）"
   log "     ⇒ 这次发版**仍有 502 窗口**：旧进程一停，:8000 上没人监听，"

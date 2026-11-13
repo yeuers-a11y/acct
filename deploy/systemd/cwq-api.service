@@ -157,7 +157,7 @@ ExecStart=/opt/cwq/backend/.venv/bin/python scripts/start_server.py \
 #
 # `always` 的语义是「**不管怎么退出都重启**」—— 包括**干净退出**。
 # 内存吃满被 OOM killer 杀掉时当然要重启，但 `always` + `RestartSec=3`
-# 意味着「一杀一拉」每 3 秒一轮，每一轮都要重新 fork 两个 worker、重新导入
+# 意味着「一杀一拉」每 3 秒一轮，每一轮都要重新 fork 四个 worker、重新导入
 # 框架、重新建连接池。**服务一次都没真正起来**，CPU 与 I/O 却全耗在重启上 ——
 # 这正是「生产服务器性能不够高」最容易被误判成「数据库慢」的那种形态。
 #

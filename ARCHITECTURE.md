@@ -8362,11 +8362,11 @@ MCP 的错误**不抛异常**，翻成 `isError: true` + 一份**符合该工具
 
 #### 为什么 stateless
 
-生产是 2 worker 多进程（`scripts/start_server.py`）。有状态的 MCP session 会把 `initialize` 与后续调用分散到不同 worker 上，于是第二个请求报「session not found」。所以走 `stateless_http=True`：每次请求独立建传输，绕开这个问题；代价是不能用 server-initiated notifications，本仓不需要它。
+生产是 4 worker 多进程（`scripts/start_server.py`）。有状态的 MCP session 会把 `initialize` 与后续调用分散到不同 worker 上，于是第二个请求报「session not found」。所以走 `stateless_http=True`：每次请求独立建传输，绕开这个问题；代价是不能用 server-initiated notifications，本仓不需要它。
 
 #### 多 worker 与 nginx 的注意点
 
-- **MCP 不新增连接池预算**：复用 `SessionLocal`，仍是每进程一套（`pool_size=5` + `max_overflow=5`）。账簿引擎的跨请求缓存是**每进程**一份、键含三个版本号（科目/期间、期初、**该期**发生额），所以多 worker 天然一致。**MCP 不得另建缓存**，否则会出现「写完立刻查还是旧数」。
+- **MCP 不新增连接池预算**：复用 `SessionLocal`，仍是每进程一套（`pool_size=4` + `max_overflow=3`，4 个 worker ⇒ 4 × 7 = 28）。账簿引擎的跨请求缓存是**每进程**一份、键含三个版本号（科目/期间、期初、**该期**发生额），所以多 worker 天然一致。**MCP 不得另建缓存**，否则会出现「写完立刻查还是旧数」。
 - **令牌校验不做跨请求缓存**：吊销 / 停用 / 改角色必须对下一次调用立即生效。
 - **端点必须在 `/api/` 前缀下**，否则被 `location /` 的前端回退（`try_files … /index.html`）吞成 HTML，故障表现是「协议解析失败」而不是 404，排查方向整个跑偏。
 - **nginx 必须单开一个 location**：`add_header` 是逐层替换不是合并，而正则 location **不继承**同级普通前缀 location 的代理指令（nginx 只挑一个最优块执行）—— 所以 MCP 块的代理指令与安全头是 `/api/` 的**逐条复制**，改一处必须改两处。
@@ -9424,7 +9424,8 @@ Alembic 照抄，库里落成 PG 默认的 **NO ACTION**。宿主的插件契约
 2. **CI 断言「deploy.sh 里出现的每个 `CWQ_*` 名字都登记过」**。这一条最初只扫
    `CWQ_DEPLOY_*` 前缀，于是 `CWQ_ALLOW_ANY_HOST` 与 `CWQ_HOST_IP` 这两个**真实
    的逃生口**正好从缝里漏过去 —— 它们既没登记，也没有任何检查覆盖。现在扫全部
-   `CWQ_*`（17 个），每个都必须被归类为逃生口 / 非逃生口开关 / 参数。
+   `CWQ_*` 与 `ALLOW_*`（18 个 = 17 个 `CWQ_*` + `ALLOW_DEPLOY_SCRIPT_MISMATCH`），
+   每个都必须被归类为逃生口 / 非逃生口开关 / 参数。
 3. **`CWQ_HOST_IP` 在脚本里打 stderr 告警**。它长得像参数，其实是逃生口：守卫
    判「本机是不是那台被授权的机器」靠的就是这个 IP，注成被授权的 IP 就都过了。
    豁免是设计成安静放行的，而这一条安静不得。
