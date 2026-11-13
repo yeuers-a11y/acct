@@ -3457,12 +3457,13 @@ if grep -q "Requires=cwq-api.socket" <<<"$OUT" && grep -q "After=cwq-api.socket"
 else
   no "没说要补哪两行"
 fi
-# **不能只 grep "504"**：同一份日志里现在也写着「之后变成立刻 502」，
-# 随便哪一句都能让这条断言变绿。钉住这条 die 独有的那句话。
-if grep -q "After= 缺了" <<<"$OUT"; then
-  ok "说清了半迁移的后果是先挂到 504（拿不到 fd、没人应答），不是一开始就 502"
+# 钉住这条 die **独有**的那句话。顺带钉住「哪一行才真的会坏」—— 原来的文案
+# 把 After= 说成 fd 传不过去的原因，那是错的（socket 单元自带隐式 Before=）。
+if grep -q "那个形态下 LISTEN_FDS 是空的" <<<"$OUT" \
+   && grep -q "这一条真会坏" <<<"$OUT"; then
+  ok "说清了缺 Require= 才是真会坏的那一条（LISTEN_FDS 为空 ⇒ EBADF）"
 else
-  no "没说清半迁移的后果"
+  no "没说清半迁移的后果，或又把 After= 说成 fd 传不过去的原因"
 fi
 
 echo "== 34.15 套接字监听的地址不对 ⇒ 中止（nginx 连的那个地址没人监听）=="
@@ -3577,7 +3578,7 @@ PIPE_GREPQ_SUBST=$(grep -E '\$\([^)]*\|[[:space:]]*(grep|egrep|fgrep)[[:space:]]
 if [[ -n "$PIPE_GREPQ_SUBST" ]]; then
   no "deploy.sh 的命令替换里也有「管道 + grep -q」：${PIPE_GREPQ_SUBST}"
 else
-  ok "命令替换里也没有「管道 + grep -q」"
+  ok "命令替换里没有「同一行的管道 + grep -q」（这个正则只看同一行；见下）"
 fi
 # `| head` 只允许「截断输出、结果不当判据」的那两处：取出口 IP（head -c 64）
 # 与打印 logrotate 演练输出（head -10）。多出一处就必须人来确认一次。
@@ -3929,6 +3930,87 @@ if grep -q "fd 号必须是 3" <<<"$OUT" && grep -q -- "--fd 号是 4" <<<"$OUT"
   ok "点名了多出来的那个 fd 号（4）"
 else
   no "没说清是多了一个 --fd 4"
+fi
+
+echo "== 34.31 老形态 + service 里有 Requires= + socket 没在跑 ⇒ 中止（重启会把 socket 拉起来抢端口）=="
+# 这一支最容易漏：socket 单元**没在跑**，看起来「这次发布没事」，但 service 里
+# 那行 Requires= 会在 `systemctl restart cwq-api` 时把 socket 拉起来先绑 :8000，
+# 老 ExecStart 再去 bind ⇒ EADDRINUSE ⇒ 服务起不来。**disable 挡不住它。**
+setup_sandbox
+export STUB_SOCKET_INACTIVE=1
+cat > "$DEPDIR/units/cwq-api.service" <<'UNIT'
+[Unit]
+Description=沙箱桩：老 ExecStart 但已经写了 Requires
+Requires=cwq-api.socket
+After=cwq-api.socket
+
+[Service]
+Type=simple
+ExecStart=/opt/cwq/backend/.venv/bin/python scripts/start_server.py --server uvicorn --host 127.0.0.1 --port 8000
+UNIT
+OUT=$(run_script); RC=$?
+unset STUB_SOCKET_INACTIVE
+if service_touched; then
+  no "重启会把 socket 拉起来抢 :8000，却还是重启了服务"
+else
+  ok "没有碰服务"
+fi
+if [[ "$RC" != "0" ]]; then
+  ok "以非零退出（${RC}）"
+else
+  no "却返回成功 —— 那一发 restart 会 EADDRINUSE"
+fi
+if grep -q "systemctl disable 挡不住这条" <<<"$OUT"; then
+  ok "说清了 Requires= 是按需拉起的（disable 挡不住）"
+else
+  no "没走到 Requires= 那条判定，或没说清 disable 挡不住"
+fi
+
+echo "== 34.32 drop-in 里写两个 --fd（3 和 4）⇒ 中止（只读主 unit 会漏）=="
+setup_sandbox
+mkdir -p "$DEPDIR/units/cwq-api.service.d"
+cat > "$DEPDIR/units/cwq-api.service.d/10-extra-fd.conf" <<'UNIT'
+[Service]
+ExecStart=
+ExecStart=/opt/cwq/backend/.venv/bin/python scripts/start_server.py --server uvicorn --fd 3 --fd 4
+UNIT
+OUT=$(run_script); RC=$?
+if service_touched; then
+  no "drop-in 里的 --fd 4 没被拦下，服务被重启了"
+else
+  ok "没有碰服务"
+fi
+if [[ "$RC" != "0" ]]; then
+  ok "以非零退出（${RC}）"
+else
+  no "却返回成功 —— argparse 取后一个，uvicorn 会去接 fd 4"
+fi
+if grep -q -- "--fd 号是 4" <<<"$OUT"; then
+  ok "读到了 drop-in 里的 fd 号（不是只看主 unit）"
+else
+  no "没读到 drop-in 里的 --fd 4"
+fi
+
+echo "== 34.33 socket drop-in 里「先清空再写一条」ListenStream ⇒ 放行（不是两条）=="
+# systemd 的列表语义：`ListenStream=` 赋空值 = 清空前面的列表。这是 drop-in 里
+# 换监听地址的标准写法 —— 数成两条会把一次合法发布误停。
+setup_sandbox
+mkdir -p "$DEPDIR/units/cwq-api.socket.d"
+cat > "$DEPDIR/units/cwq-api.socket.d/10-bind.conf" <<'SOCKUNIT'
+[Socket]
+ListenStream=
+ListenStream=127.0.0.1:8000
+SOCKUNIT
+OUT=$(run_script); RC=$?
+if [[ "$RC" == "0" ]]; then
+  ok "清空 + 新值被合并成一条，发布照常完成（RC=0）"
+else
+  no "把「清空 + 新值」数成了两条（RC=${RC}）—— 一次合法发布被误停"
+fi
+if grep -q "不是恰好一条 ListenStream" <<<"$OUT"; then
+  no "报了「不是恰好一条 ListenStream」"
+else
+  ok "没有误报 ListenStream 条数"
 fi
 
 echo

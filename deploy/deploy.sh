@@ -736,19 +736,6 @@ on_exit() {
       log "           systemctl restart cwq-api.socket   # 必要时再 restart cwq-api"
       log "     **还有一个例外**：服务只是被 stop（不是起不来）⇒ 下一个入站连接"
       log "       会由 systemd 按需拉回来 ⇒ 请求是**延迟后的 200**，不是 504。"
-      # **库里已经前进时不能叫人 restart** —— 上一版代码会在启动预检上
-      # fail-closed，重启一次服务就再也起不来了（下面 DB_MIGRATED 那段说的
-      # 正是这件事）。同一份报告里两句话互相打架，先读到的是错的那句。
-      if [[ "${DB_MIGRATED:-0}" == "1" ]]; then
-        log "     **先别重启**：库已经被这次发布推到新版本，上一版代码拒绝在"
-        log "       比自己新的 schema 上启动（启动预检 fail-closed）。"
-        log "       处置见下面的「库已经迁到新版本」那段。"
-      else
-        log "     拉起上一版：systemctl restart cwq-api"
-        log "       （**先 reset-failed**：服务撞过启动限额之后，5 分钟内的 restart"
-        log "         会被直接拒绝 ⇒ systemctl reset-failed cwq-api cwq-api.socket；"
-        log "         socket 激活下**这一步不再产生 502 窗口** —— 套接字一直在）"
-      fi
       log "     想让 :8000 **彻底没人监听**（立刻回 502 而不是挂 180 秒）："
       log "       systemctl stop cwq-api.socket cwq-api"
       log "       ← **停服务要连 socket 一起停**：只停 service 不会释放端口"
@@ -758,18 +745,35 @@ on_exit() {
     else
       log "     现网还是老形态（套接字归应用自己 bind）：进程死了 :8000 就没人监听"
       log "       ⇒ nginx 的现象是 **502**（connect() 被拒），**不是 504**。"
-      log "     拉起上一版：systemctl restart cwq-api（老形态下这一步就是一次 502 窗口）"
       log "     想确认端口确实空着：ss -lntp | grep ':8000'   # 应当没有任何输出"
+    fi
+    # **「拉起上一版」这句必须两个分支共用、而且要先问库。** 上一版代码在
+    # 比自己新的 schema 上会 fail-closed（启动预检），重启一次服务就再也起不来 ——
+    # 下面 DB_MIGRATED 那段说的正是这件事。两句并排出现在同一份报告里时，
+    # 先读到的是错的那句。
+    if [[ "${DB_MIGRATED:-0}" == "1" ]]; then
+      log "     **先别重启**：库可能已经被这次发布推到新版本（或 revision 读不到，"
+      log "       按「可能动过」处理），上一版代码拒绝在比自己新的 schema 上启动"
+      log "       （启动预检 fail-closed）。处置见下面的「库可能已迁到新版本」那段。"
+    elif socket_form_installed; then
+      log "     拉起上一版：systemctl restart cwq-api"
+      log "       （**先 reset-failed**：服务撞过启动限额之后，5 分钟内的 restart"
+      log "         会被直接拒绝 ⇒ systemctl reset-failed cwq-api cwq-api.socket；"
+      log "         socket 激活下**这一步不再产生 502 窗口** —— 套接字一直在）"
+    else
+      log "     拉起上一版：systemctl restart cwq-api（老形态下这一步就是一次 502 窗口）"
     fi
   fi
   if [[ "$DB_MIGRATED" == "1" ]]; then
-    # 判据是「**这一次发布**把库往前推了」（DB_MIGRATED 只在 revision 真的
-    # 变了时才置 1）。upgrade 是空操作的那一版不会喊 —— 喊了会把人引到
-    # 「清空 schema 再灌 dump」那条会丢写入的路上。
+    # 判据是「**这一次发布可能**把库往前推了」：revision 真的变了 ⇒ 置 1；
+    # 两次探测有一次读不到（空串）也算 —— 证明不了「没动」，就不能说没动。
+    # upgrade 是空操作、两个 revision 都读得到且相等的那一版不会喊 —— 喊了
+    # 会把人引到「清空 schema 再灌 dump」那条会丢写入的路上。
     # **已知的盲区**：库是**上一次**发布推上去的、而那次也被回退了，这次的
     # 空操作回退就不会提醒。那种形态下重启会失败在启动预检上（fail-closed），
     # 不会静默出事，所以这里不为此多跑一次预检。
-    log "  ⚠️ 库**已经迁到新版本**（这次发布的迁移成功过），**没有回退**。"
+    log "  ⚠️ 库**可能已经迁到新版本**（这次发布的迁移跑过；revision 变了，或"
+    log "     两次探测有一次读不到 —— 读不到时不假装「没动」），**没有回退**。"
     log "     库的回退是「清空 schema 再把 dump 灌回去」，会丢掉备份之后的写入，"
     log "     不该由脚本在失败现场自动做。"
     log "     代码与前端已换回上一版，而**上一版代码拒绝在新 schema 上启动**"
@@ -1397,7 +1401,8 @@ preflight_gate(){
   # **库已经前进了这件事必须在这里说清楚。** 接口上「发布没上线」是对的，
   # 但库**不是**没动的：这次发布唯一改了就回不去的东西就是它。
   if [[ "${DB_MIGRATED:-0}" == "1" ]]; then
-    log "   ⚠️  **库已经迁到 ${SCHEMA_REV:-<未知>}**（迁移在预检之前跑过，成功）。"
+    log "   ⚠️  **库可能已经迁到 ${SCHEMA_REV:-<未知>}**（迁移在预检之前跑过；"
+    log "       revision 变了，或两次探测有一次读不到 —— 读不到时不假装「没动」）。"
     log "       现网这份**旧代码正在新 schema 上跑**：读一般没问题，"
     log "       **写可能失败**（新迁移改了列类型/加了非空列/加了唯一约束，"
     log "       旧代码的写入都可能撞上）。"
@@ -1439,11 +1444,35 @@ fi
 #   1) 已安装的 cwq-api.service 用 --fd 接套接字（否则它会自己去 bind :8000，
 #      与 systemd 持有的监听套接字抢 → EADDRINUSE → 服务起不来）；
 #   2) cwq-api.socket 处于 active（否则 Requires 会在启动服务时把它拉起来，
-#      而那一刻旧进程还占着 :8000 → socket 单元 bind 失败 → 服务起不来）。
+#      而那一刻**旧进程还握着那个监听套接字的 dup** + 套接字单元自己也要 bind
+#      → EADDRINUSE → socket 单元起不来 ⇒ 服务跟着起不来）。
 #
 # 判据要**避开注释**：unit 里到处是注释，正则全文匹配会把「注释里提到
 # --fd」当成「服务真的用 socket 激活」。
 SOCKET_UNIT="cwq-api.socket"
+
+# 已安装的 cwq-api.service **合并 drop-in 之后**的正文（注释已剥掉）。
+#
+# drop-in（``cwq-api.service.d/*.conf``）能整段改写 [Service]，包括
+# ``ExecStart=`` 赋空清空列表、下一行再重写 —— 只看主文件会把「drop-in 里才有的
+# --fd」和「drop-in 里多出来的 --fd 4」一起漏掉。socket 侧的 ListenStream 早就
+# 是这么读的，service 侧不能落后。
+#
+# **已知局限**：合并只看「文本里出现过什么」，不做列表语义。主文件写 --fd 3、
+# drop-in 又把它清空改成 --host/--port 这种「改写回老形态」的情况，这里仍会
+# 判成 socket 形态 —— 但下一道 ``unit_loaded_uses_fd``（问 systemd 实际在用
+# 哪条 ExecStart）会把它拦下来，所以不会放行。
+service_unit_code(){
+  local unit="$SYSTEMD_UNIT_DIR/cwq-api.service"
+  [[ -f "$unit" ]] || return 1
+  local code d
+  code="$(sed -e 's/[[:space:]]*#.*$//' "$unit")"
+  for d in "$unit".d/*.conf; do
+    [[ -f "$d" ]] || continue
+    code+=$'\n'"$(sed -e 's/[[:space:]]*#.*$//' "$d")"
+  done
+  printf '%s\n' "$code"
+}
 unit_uses_socket_fd(){
   local unit="$SYSTEMD_UNIT_DIR/cwq-api.service"
   [[ -f "$unit" ]] || return 1
@@ -1451,7 +1480,7 @@ unit_uses_socket_fd(){
   # SIGPIPE → ``set -o pipefail`` 把整条管道判成 141 → 「用了 socket 激活」
   # 会被误判成「没用」。先落成变量再匹配，管道里就没有会早退的读方。
   local code
-  code="$(sed -e 's/[[:space:]]*#.*$//' "$unit")"
+  code="$(service_unit_code)"
   # `--fd 3` 与 `--fd=3` 两种写法都算数（systemd 的 ExecStart 两种都能用）。
   # **fd 号必须是 3**：systemd 的 LISTEN_FDS 约定里**第一个**套接字固定在 fd 3，
   # 而 start_server.py 把这个号原样交给 uvicorn。写 `--fd 4` 就是去接「第二个」
@@ -1466,16 +1495,26 @@ unit_uses_socket_fd(){
 socket_unit_listen_lines(){
   local unit="$SYSTEMD_UNIT_DIR/cwq-api.socket"
   [[ -f "$unit" ]] || return 1
-  local code
-  code="$(sed -e 's/[[:space:]]*#.*$//' "$unit")"
-  # **drop-in 也要算**：systemd 会把 ``cwq-api.socket.d/*.conf`` 合并进来，
-  # 而合并后的 ListenStream 列表才是真正交给服务的那些套接字。
   local d
-  for d in "$unit".d/*.conf; do
-    [[ -f "$d" ]] || continue
-    code+=$'\n'"$(sed -e 's/[[:space:]]*#.*$//' "$d")"
-  done
-  grep -E '^[[:space:]]*ListenStream=' <<<"$code" || true
+  # **drop-in 也要算**，而且**要按 systemd 的列表语义合并**：
+  #   * 主 unit 在前，``cwq-api.socket.d/*.conf`` 按文件名字典序在后；
+  #   * `ListenStream=` **赋空值 = 清空前面的列表**（这是 drop-in 里「换监听地址」
+  #     的标准写法：先清空、再写新值）；
+  #   * 赋了值的行追加到列表。
+  # 只数「非空行」会把「清空 + 新值」数成两条，从而误停一次完全合法的发布 ——
+  # 所以这里按顺序合并，不是简单 grep。
+  # （管道里没有早退的读方：sed 写完、awk 读完才结束，pipefail 下不会误判。）
+  {
+    sed -e 's/[[:space:]]*#.*$//' "$unit"
+    for d in "$unit".d/*.conf; do
+      [[ -f "$d" ]] || continue
+      sed -e 's/[[:space:]]*#.*$//' "$d"
+    done
+  } | awk '
+    /^[[:space:]]*ListenStream=[[:space:]]*$/      { n = 0; next }
+    /^[[:space:]]*ListenStream=[[:space:]]*[^[:space:]]/ { a[++n] = $0; next }
+    END { for (i = 1; i <= n; i++) print a[i] }
+  '
 }
 socket_unit_has_single_listen(){
   local n
@@ -1487,7 +1526,7 @@ unit_fd_numbers(){
   local unit="$SYSTEMD_UNIT_DIR/cwq-api.service"
   [[ -f "$unit" ]] || return 1
   local code
-  code="$(sed -e 's/[[:space:]]*#.*$//' "$unit")"
+  code="$(service_unit_code)"
   grep -oE -- '--fd([[:space:]]+|=)[0-9]+' <<<"$code" | grep -oE '[0-9]+' || true
 }
 # 现网是不是 socket 激活的形态 —— 决定「服务起不来」时 nginx 看到的是 502 还是 504：
@@ -1502,24 +1541,32 @@ socket_form_installed(){
   [[ -f "$SYSTEMD_UNIT_DIR/cwq-api.socket" ]] && unit_uses_socket_fd
 }
 # [Unit] 里的 Requires=cwq-api.socket 与 After=cwq-api.socket **两条都要有**，
-# 分工是两件事，谁也替不了谁：
+# 但两者的分量**不一样**，别把理由写反：
 #
-#   * **Requires=** 负责「把套接字弄出来」：启服务时把 socket 单元一起拉起来
-#     （没有它、socket 单元又没被 sockets.target 起来时，根本没有套接字可交），
-#     以及「停 socket 时服务跟着停」。
-#   * **After=** 负责「顺序」：service_collect_fds() 只把**已经 LISTENING** 的
-#     socket 单元的 fd 传给服务进程。没有 After= 时，开机那一刻服务可能先于
-#     套接字起来 → 拿不到 fd → uvicorn 抛 EBADF 退出 → systemd 每 10 秒重试
-#     → 5 次后单元 failed，而端口还在监听、没人应答 ⇒ 每个请求挂到
-#     proxy_read_timeout 才回 504。
+#   * **Requires=** 是真正必需的：启服务时把 socket 单元一起拉起来（没有它、
+#     socket 单元又没被 sockets.target 起来时，**根本没有套接字可交** ⇒
+#     LISTEN_FDS 为空 ⇒ uvicorn 用 fd 3 直接 EBADF），以及「停 socket 时服务
+#     跟着停」。
+#   * **After=** **不是** fd 传递的前提：socket 单元对它激活的那个服务有**隐式
+#     Before=**（systemd.socket(5) 的 Implicit Dependencies），本模板里还显式写了
+#     `Before=cwq-api.service`。所以缺 After= 不会让 fd 传不过去（容器实测：
+#     只写 Requires= 也能拿到 LISTEN_FDS=1）。这里仍然要求它，是因为**模板与迁移
+#     清单里就是这一对** —— 缺一条说明 unit 被人手改过，先补齐再发版。
 unit_has_socket_dependency(){
   local unit="$SYSTEMD_UNIT_DIR/cwq-api.service"
   [[ -f "$unit" ]] || return 1
   local code
-  code="$(sed -e 's/[[:space:]]*#.*$//' "$unit")"
+  code="$(service_unit_code)"
   grep -qE -- '^[[:space:]]*Requires=.*cwq-api\.socket' <<<"$code" || return 1
   grep -qE -- '^[[:space:]]*After=.*cwq-api\.socket' <<<"$code" || return 1
   return 0
+}
+# service 里**有没有** Require=cwq-api.socket（不含 After= 那一半）。
+# 「服务自己 bind :8000」时，只要有这一行，重启服务就会先把 socket 拉起来抢端口。
+service_requires_socket(){
+  local code
+  code="$(service_unit_code)" || return 1
+  grep -qE -- '^[[:space:]]*Requires=.*cwq-api\.socket' <<<"$code"
 }
 # 套接字单元监听的地址必须**就是 nginx 走的那个地址**。
 # 监听别的地址时：服务起来了、端口也「在」，但 nginx 连的 127.0.0.1:8000 上
@@ -1583,18 +1630,22 @@ if unit_uses_socket_fd; then
   # ---- 半迁移形态：unit 认 --fd，但 [Unit] 里缺 Requires/After ----
   # 三种组合的后果各不相同，所以**逐条查**，不合并成一个「像 socket 激活就算过」：
   #   有 --fd + 有 Requires/After  ⇒ 真的 socket 激活
-  #   有 --fd + 缺 Requires/After  ⇒ **开机时拿不到 fd** → uvicorn 抛 EBADF
-  #        退出 → systemd 重试 5 次 → 单元 failed，而端口还在监听、没人应答
-  #        ⇒ 每个请求挂到 proxy_read_timeout 才回 504（不是 502）
+  #   有 --fd + 缺 Requires=       ⇒ **套接字可能根本没人拉起**（socket 单元没被
+  #        sockets.target 起来时）⇒ 服务拿不到 fd 3 ⇒ EBADF ⇒ 单元 failed
+  #   有 --fd + 缺 After=          ⇒ **不会坏**（socket 单元自带隐式 Before=），
+  #        只是 unit 与模板/迁移清单对不上，说明有人手改过
   if ! unit_has_socket_dependency; then
     warn_db_migrated
     die "已安装的 ${SYSTEMD_UNIT_DIR}/cwq-api.service 里有 --fd，
    但 [Unit] 里**缺 Requires=cwq-api.socket 或 After=cwq-api.socket**。
-   这是「迁移做了一半」的形态，后果不是「有 502 窗口」，而是**开机时服务起不来**：
-     * After= 缺了 ⇒ 服务可能先于套接字起来 ⇒ 拿不到 fd ⇒ uvicorn 抛 EBADF
-       退出 ⇒ systemd 重试 5 次后单元 failed，而端口还在监听、没人应答
-       ⇒ 每个请求挂到 proxy_read_timeout 才回 504；
-     * Requires= 缺了 ⇒ 停 socket 不会把服务带走，止血时容易漏。
+   这是「迁移做了一半」的形态，**这两行的分量不一样**：
+     * **Requires= 缺了**（这一条真会坏）⇒ 启服务时没人保证 socket 单元被拉起
+       （它只被 sockets.target 在开机时带起来），那个形态下 LISTEN_FDS 是空的
+       ⇒ uvicorn 用 fd 3 直接 EBADF ⇒ 单元 failed；另外停 socket 也不会把服务
+       带走，止血时容易漏。
+     * **After= 缺了**（这一条不会坏）⇒ socket 单元对它激活的服务有**隐式
+       Before=**，fd 该传还是传。要求它是因为模板与迁移清单里就是这一对，
+       缺一条说明 unit 被人手改过 —— 先补齐，别留一个没人解释的差异。
    **这一版没有上线**：代码没切、产物没切、服务也没重启。
    补齐这两行（改完**必须 systemctl daemon-reload**）：
      [Unit]
@@ -1709,25 +1760,28 @@ else
   # socket 单元拉起来占住 127.0.0.1:8000**，然后老形态的 ExecStart 再去 bind
   # 同一个地址 → EADDRINUSE → **服务根本起不来**（比「有 502 窗口」糟得多）。
   # 所以这一支也要先问 socket 单元的状态，不能只看 unit 里有没有 --fd。
-  if systemctl is-active --quiet "$SOCKET_UNIT"; then
+  # 「服务自己 bind」时，只要 socket 单元会在**重启服务的那一刻**占住 :8000，
+  # 后果就是 EADDRINUSE、服务起不来。两条触发路径，**都要拦**：
+  #   a) 它现在就在跑 ⇒ :8000 已经归 systemd 持有；
+  #   b) service 里写了 Requires=cwq-api.socket ⇒ 重启服务时 systemd 先把它
+  #      拉起来 bind :8000。**这条 `systemctl disable` 挡不住**（disable 只影响
+  #      开机，Requires 是按需拉起的）—— 所以这里不能只警告"下次开机会出事"。
+  if systemctl is-active --quiet "$SOCKET_UNIT" || service_requires_socket; then
     warn_db_migrated
     die "已安装的 ${SYSTEMD_UNIT_DIR}/cwq-api.service 还是**自己 bind** 的形态（没有 --fd），
-   但 ${SOCKET_UNIT} **已经在跑**：:8000 归 systemd 持有。
+   而 ${SOCKET_UNIT} 会在重启服务时占住 127.0.0.1:8000：
+     * 它现在就在跑（:8000 已经归 systemd 持有）；或
+     * service 里写了 Requires=cwq-api.socket ⇒ 重启服务时 systemd 会先把它拉起来
+       （**systemctl disable 挡不住这条** —— disable 只管开机，Requires 是按需拉起）。
    服务再自己去 bind 同一个地址 → EADDRINUSE → **服务起不来**。
    这一版没有上线：代码没切、产物没切、服务也没重启。
    两个出路（都只差一步）：
      1) 把已安装的 service 改成 socket 形态（Requires/After=cwq-api.socket +
         ExecStart 换成 --fd 3），**改完 systemctl daemon-reload** —— 推荐
-     2) 把 socket 单元停掉（systemctl stop cwq-api.socket）：
-        退回「每次发版都有 502 窗口」的老形态，但服务能起来"
-  elif systemctl is-enabled --quiet "$SOCKET_UNIT" 2>/dev/null; then
-    # 「装了、enable 了、但现在没在跑」—— 最容易漏的一种：这次发布没事，
-    # **下次开机**才出事（sockets.target 先占住 :8000，老 ExecStart 再 bind）。
-    log "  ⚠️  ${SOCKET_UNIT} 已安装、已 enable，但**现在没在跑**。这次发布没事"
-    log "     （老形态自己 bind :8000），但**下次开机** sockets.target 会先把 :8000"
-    log "     占住，老 ExecStart 再去 bind 同一个地址 → EADDRINUSE → 服务起不来"
-    log "     （端口在监听、没人应答）。要么把 unit 改成 socket 形态，要么"
-    log "     systemctl disable ${SOCKET_UNIT}。"
+     2) 把 socket 单元**彻底移出**这条路：systemctl stop cwq-api.socket，并且
+        把 service 里的 Requires=cwq-api.socket 去掉（连同 After=），
+        **改完 systemctl daemon-reload** —— 退回「每次发版都有 502 窗口」的
+        老形态，但服务能起来"
   fi
   log "  ⚠️  服务**不是** socket 激活的（已安装的 ${SYSTEMD_UNIT_DIR}/cwq-api.service 里没有 --fd）"
   log "     ⇒ 这次发版**仍有 502 窗口**：旧进程一停，:8000 上没人监听，"

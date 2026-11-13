@@ -15,11 +15,12 @@ Wants=postgresql.service
 # （生产 error_log 里历史 153 条 connect() failed，全部落在发版窗口）。
 #
 # Requires= 的两个作用在这里都要：
-#   * 启服务时把 socket 单元一起拉起来（套接字先 listen，服务后起来）；
-#   * **socket 单元被停掉时，服务一起停掉** —— 这是我们要的：服务手里握的是
-#     那个监听套接字的 dup，socket 单元一停它就会变成「systemd 眼里已经不该
-#     存在、却还在 accept」的孤儿（没人管、也没人再能通过 unit 停掉它），
-#     而且下一次重启时 fd 也接不上。
+#   * 启服务时把 socket 单元一起拉起来（套接字先 listen，服务后起来）——**这一条
+#     是真必需的**：没有它，socket 单元只能靠 sockets.target 在开机时被带起来，
+#     其余时候没人拉起 ⇒ 服务拿不到 fd 3 ⇒ EBADF；
+#   * **socket 单元被停掉时，服务一起停掉**。没有这一条，`systemctl stop
+#     cwq-api.socket` 之后服务手里还握着那个监听套接字的 dup，照样 accept、
+#     照样应答（端口在、人也还在）—— 你以为停了，其实没停。
 # After= 只管顺序（socket 先起），**不产生依赖**。
 #
 # **但反向不成立**：停 **service** 不会停 socket。端口还在监听，而且
@@ -84,8 +85,8 @@ Environment=CWQ_API_WORKERS=4
 EnvironmentFile=/opt/cwq/backend/.env
 Environment=TZ=Asia/Shanghai
 # 只做一件事：把「.env 里把这一项清空了」这种手滑，从「uvicorn 收到空的
-# --workers 参数、Restart=on-failure 就会一直重启刷日志」变成一条看得懂的
-# 启动失败。
+# --workers 参数、Restart=on-failure 一轮轮重启刷日志（撞上 StartLimitBurst=5 /
+# 300 秒的启动限额才停）」变成一条看得懂的启动失败。
 ExecStartPre=/bin/sh -c 'case "$CWQ_API_WORKERS" in ""|*[!0-9]*|0) echo "CWQ_API_WORKERS 必须是正整数（.env 里不能把它清空）" >&2; exit 1;; esac'
 # schema/数据库预检，与开发环境 dev.sh 调的是**同一个入口**。
 #
@@ -171,15 +172,16 @@ RestartSec=10
 # 一次杀干净**（内核侧 ``memory.oom.group=1``），再由 systemd 按
 # Restart=on-failure 干净地重启。
 #
-# 不设成 kill 时，OOM killer 只挑 cgroup 里**占用最大的那一个**进程杀掉：
-# 少掉的 worker 会被 uvicorn 立刻再拉起来，内存压力原样重来；被杀的是父进程时，
-# 几个 worker 各自为政，而单元状态仍是「在跑」。
+# 与默认的 `stop` 的差别是**「立刻、整组、SIGKILL」**：`stop` 是让 systemd 走
+# 一遍**正常停机**（默认 KillMode=control-group ⇒ 先 SIGTERM 整个 cgroup，
+# TimeoutStopSec 之后才 SIGKILL），`kill` 则让内核一口气把整个 cgroup 杀掉。
+# 内存已经被打满的那一刻，省掉这段「体面退出」正是我们要的。
 #
-# **别把这条理由和「stop 只杀主进程、worker 变孤儿」混起来**（这里原来就是
-# 那么写的，是错的）：``systemctl stop`` 走的是正常停机流程，默认
-# KillMode=control-group 会把父进程与全部 worker 一起收掉（先 SIGTERM，
-# TimeoutStopSec 之后 SIGKILL）。而且 socket 激活下「端口还占着」与 worker
-# 是不是孤儿无关 —— 监听套接字归 cwq-api.socket 所有。
+# **别把理由写成「stop 只杀主进程、worker 变孤儿」**（这里原来就是那么写的，
+# 是错的）：默认 KillMode=control-group 会把父进程与全部 worker 一起收掉。
+# 真正会「只死一个、单元照旧在跑」的是第三个取值 ``continue``，本机不用它。
+# 另外 socket 激活下「端口还在」与 worker 是不是孤儿无关 —— 监听套接字归
+# cwq-api.socket 所有。
 OOMPolicy=kill
 # **CPUWeight=100**（2026-11-12 从 50 抬上来）。
 #
