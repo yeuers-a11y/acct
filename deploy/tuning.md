@@ -844,9 +844,11 @@ CWQ_API_MAX_REQUESTS=2000
 CWQ_API_MAX_REQUESTS_JITTER=200
 ```
 
-`CWQ_API_MAX_CONCURRENCY` 是**每进程**的，它数的是**开着的 socket**，
-不是「在途请求」：uvicorn 的判据是 `len(self.connections) >= limit`，
-而空闲的 keep-alive 连接照样在集合里。上游 nginx 配了 `keepalive 4`
+`CWQ_API_MAX_CONCURRENCY` 是**每进程**的。uvicorn 的判据是
+`len(self.connections) >= limit` **或** `len(self.tasks) >= limit`
+（`uvicorn/protocols/http/h11_impl.py:228`）——**开着的 socket**（空闲的
+keep-alive 连接照样在集合里）**或在途请求**，**任一个**到上限就回 503。
+上游 nginx 配了 `keepalive 4`
 （`deploy/nginx/*.conf`），**2026-11-12 从 32 收到 8、当天再收到 4**。
 
 **为什么是 4 而不是 8**：这个 upstream **只有一个 server**
