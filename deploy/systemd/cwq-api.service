@@ -167,15 +167,19 @@ Restart=on-failure
 # 自行退让的时间（Linux 会在压力下回收页缓存，而不是立刻杀进程），
 # 同时把持续失败时的重启风暴压到 5 分钟 5 次。
 RestartSec=10
-# **OOMPolicy=kill**：cgroup 被 OOM killer 命中时，把**整个单元**一起收掉
-# （整个 cgroup 直接 SIGKILL），由 systemd 干净地重启。
+# **OOMPolicy=kill**：cgroup 被 OOM killer 命中时，让内核把**整个 cgroup
+# 一次杀干净**（内核侧 ``memory.oom.group=1``），再由 systemd 按
+# Restart=on-failure 干净地重启。
 #
-# **默认值是 `stop`，它走的是「正常停机流程」**：KillMode 默认 control-group，
-# SIGTERM 发给 cgroup 里的**全部**进程，TimeoutStopSec 之后再 SIGKILL ——
-# 所以 worker 不会因为「只杀了主进程」而变成孤儿（这里原来那样写是错的）。
-# 选 `kill` 的理由是**不再给优雅退出的时间**：内存已经被打满时，uvicorn 的
-# 优雅停机还要跑 shutdown 钩子、等连接收尾，那段时间只会继续加剧压力；
-# 直接收掉整组、再由 RestartSec=10 拉一遍更干净。
+# 不设成 kill 时，OOM killer 只挑 cgroup 里**占用最大的那一个**进程杀掉：
+# 少掉的 worker 会被 uvicorn 立刻再拉起来，内存压力原样重来；被杀的是父进程时，
+# 几个 worker 各自为政，而单元状态仍是「在跑」。
+#
+# **别把这条理由和「stop 只杀主进程、worker 变孤儿」混起来**（这里原来就是
+# 那么写的，是错的）：``systemctl stop`` 走的是正常停机流程，默认
+# KillMode=control-group 会把父进程与全部 worker 一起收掉（先 SIGTERM，
+# TimeoutStopSec 之后 SIGKILL）。而且 socket 激活下「端口还占着」与 worker
+# 是不是孤儿无关 —— 监听套接字归 cwq-api.socket 所有。
 OOMPolicy=kill
 # **CPUWeight=100**（2026-11-12 从 50 抬上来）。
 #
