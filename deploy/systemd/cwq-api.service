@@ -24,6 +24,9 @@ Wants=postgresql.service
 # socket 激活是**按需启动**的 —— 下一个入站连接会由 systemd 重新把服务拉起来
 # （Accept=no 的语义）。所以「systemctl stop cwq-api」既不释放 :8000，
 # 也停不住服务；要止血得停 socket（cwq-api.socket 里有说明）。
+#
+# ⇒ **停服务一律连 socket 一起停**：
+#     systemctl stop cwq-api.socket cwq-api
 Requires=cwq-api.socket
 After=cwq-api.socket
 # ---------------------------------------------------------------------------
@@ -118,12 +121,28 @@ ExecStartPre=/opt/cwq/backend/.venv/bin/python scripts/preflight.py
 # fd 3 是 systemd 的 socket 激活约定：传给服务的第一个套接字固定在 fd 3，
 # 并用 LISTEN_FDS/LISTEN_PID 告知数量与属主进程。
 #
+# **fd 3 成立的前提是 socket 单元里只有一个 ListenStream**（顺序按书写
+# 顺序）。有人往 cwq-api.socket 里加第二个 ListenStream 或调整顺序时，
+# fd 3 可能指向另一个套接字 ⇒ uvicorn 接了一个没在监听的 fd ⇒ 请求永远等
+# 不到应答（504）。要第二个端口就**另起一个 socket 单元**。
+#
 # **这一行与代码是一对**：``--fd`` 是 scripts/start_server.py 这一版才有的
 # 参数。用这一行去起一份**不认这个参数**的代码，argparse 当场拒绝 →
 # **服务起不来**（比「502 窗口」更糟）。
 # 所以顺序是硬的：**先发一版认 --fd 的代码（这一行还是 --host/--port，
 # 服务照常起），再把这一行换成 --fd 3**。换完必须 systemctl daemon-reload，
 # 否则 systemd 用的是缓存里的旧 ExecStart。
+#
+# **一条已知的代价（核实过，这一版不改代码，只记在这里）**：uvicorn 的
+# bind_socket() 在 fd 分支上把地址族写死成 AF_UNIX
+# （``socket.fromfd(self.fd, socket.AF_UNIX, socket.SOCK_STREAM)``），
+# 而 uvloop 按 family 选传输实现 ⇒ 这个连接走的是 UnixTransport，
+# **TCP_NODELAY 不会被打开**（uvicorn 自己 bind 的 TCP 路径会显式关掉它）。
+# 本机 loopback 的往返本来就在微秒级，Nagle 能合并的东西很少，所以这条在
+# 现在这个部署形态下（nginx 与 API 同机）可以接受；
+# **一旦 nginx 挪到别的机器（跨网卡），必须重新量** —— 那时 Nagle + delayed ACK
+# 会以 40 ms 为台阶拖慢小响应。
+# getsockname()/getpeername() 仍返回正确的 TCP 元组，``scope["client"]`` 不受影响。
 ExecStart=/opt/cwq/backend/.venv/bin/python scripts/start_server.py \
     --server uvicorn --fd 3
 # **Restart=on-failure，不是 always**（2026-10-24 性能审计改）。

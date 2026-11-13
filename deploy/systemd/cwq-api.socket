@@ -54,6 +54,32 @@ Before=cwq-api.service
 # 停掉 socket 才会连着停掉服务（Requires 的正向传播），:8000 才真的没人监听。
 # ---------------------------------------------------------------------------
 ListenStream=127.0.0.1:8000
+# **只能有一个 ListenStream。**
+#
+# systemd 把交给服务的套接字按 LISTEN_FDS 约定排好，**第一个固定是 fd 3**、
+# 第二个 fd 4、依此类推。服务的命令行里写的是 ``--fd 3`` —— 一旦这里有第二个
+# ListenStream，fd 3 仍然是第一个（顺序按文件里的书写顺序），但一旦有人
+# **调整顺序**（把 8000 那行挪到后面），fd 3 就会变成另一个套接字 ⇒
+# uvicorn 接了一个**没在监听**的 fd ⇒ 请求永远等不到应答（504，不是 502）。
+# 需要第二个端口时**另起一个 socket 单元**，别往这个文件里加第二行。
+#
+# ---------------------------------------------------------------------------
+# **禁止 `systemctl restart cwq-api.socket`。**
+#
+# restart 这个单元 = **真的关掉一次监听套接字再 bind 一次**。那一瞬间
+# :8000 上没人监听 ⇒ nginx 的 connect() 被拒 ⇒ **亲手制造出
+# `connect() failed (111: Connection refused)`** —— 正是这套改动要消灭的东西。
+#
+# 想让服务重新拿一次套接字，restart **service** 就行（套接字不动）。
+# 真要重建套接字（比如换了 ListenStream），那必须安排在低峰窗口，并接受
+# 那几秒的 502。
+# ---------------------------------------------------------------------------
+# **停服务要连 socket 一起停**：
+#     systemctl stop cwq-api.socket cwq-api
+# 只停 service 不会释放 :8000 —— Requires 只从 socket 传播到 service，
+# 反过来不成立；而 socket 激活是**按需启动**的，下一个入站连接会由 systemd
+# 重新把服务拉起来，于是「服务坏掉、端口还在」的形态会一直持续（现象是
+# 504 而不是 502）。
 # **FreeBind=yes**：地址还没配上也允许把套接字绑上去。
 #
 # 为什么需要这一行：本单元是 WantedBy=sockets.target 的 —— 也就是**开机极早期**
@@ -108,6 +134,14 @@ WantedBy=sockets.target
 #        systemctl start cwq-api.socket
 #        systemctl start cwq-api
 #        systemctl enable cwq-api.socket
+#
+#   **第 3 步的 enable 与第 2 步的改 unit 必须同一批做完。**
+#   只 enable 不改 unit 的形态最危险：下次开机 sockets.target 先占住 :8000，
+#   老 ExecStart 再去 bind 同一个地址 → EADDRINUSE → 重试 5 次后单元 failed；
+#   而服务不可用期间**每个入站连接都消耗 socket 单元的 TriggerLimit**，
+#   撞满后 socket 单元进 failure mode、不再接受连接 ⇒ 现象从「挂到
+#   proxy_read_timeout 才回 504」变成「**立刻 502**」，而且**不自愈** ——
+#   只能手工 systemctl restart cwq-api.socket。
 #
 # 回退：systemctl disable --now cwq-api.socket → 把 ExecStart 改回
 #       --server uvicorn --host 127.0.0.1 --port 8000、去掉 Requires/After

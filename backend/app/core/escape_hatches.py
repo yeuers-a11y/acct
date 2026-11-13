@@ -61,6 +61,10 @@ APP_SIDE_ESCAPE_HATCH_FIXES = {
 #:   * ``CWQ_DEPLOY_ALLOW_EMPTY_TRUSTED_PROXIES`` —— TRUSTED_PROXIES 为空时不再阻断部署；
 #:   * ``CWQ_DEPLOY_ALLOW_NONSTANDARD_APP_DIR``    —— 应用根不是 /opt/cwq 时不再阻断；
 #:   * ``CWQ_DEPLOY_SKIP_FRONTEND_CHECK``           —— 跳过前端可达性检查。
+#:   * ``CWQ_DEPLOY_ALLOW_502_WINDOW``              —— 服务**不是** socket 激活的
+#:     （套接字归应用自己 bind）时，放行这次发布。默认是**中止**：那种形态下
+#:     每次重启都有 ``connect() failed`` 的 502 窗口，而消掉它正是这套改动的
+#:     目的 —— 发布脚本不该悄悄制造它。设成 1 = 「我知道这一次会有 502」。
 #:   * ``ALLOW_DEPLOY_SCRIPT_MISMATCH``             —— 放行「跑着的发布脚本与
 #:     产物里那份不同 sha256」。它把一道 fail-closed 的闸降级成告警，是
 #:     货真价实的逃生口；前缀不是 ``CWQ_``，所以 CI 断言必须一并扫 ``ALLOW_*``
@@ -80,6 +84,7 @@ DEPLOY_SIDE_ESCAPE_HATCHES = (
     "CWQ_DEPLOY_ALLOW_EMPTY_TRUSTED_PROXIES",
     "CWQ_DEPLOY_ALLOW_NONSTANDARD_APP_DIR",
     "CWQ_DEPLOY_SKIP_FRONTEND_CHECK",
+    "CWQ_DEPLOY_ALLOW_502_WINDOW",
     "ALLOW_DEPLOY_SCRIPT_MISMATCH",
 )
 

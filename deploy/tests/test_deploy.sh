@@ -51,10 +51,14 @@ make_artifacts(){
   # deploy.sh 会检查「unit 用 --fd 时这一版的代码认不认」——
   # 沙箱里必须像真的，否则那道闸在沙箱里恒不触发（等于没测）。
   # STUB_ARTIFACT_NO_FD=1 → 造一份「不认 --fd」的产物（socket 迁移之前的老代码）。
+  # **判据是「真的注册了这个参数」**（add_argument），不是「文件里出现过
+  # --fd 这个字样」—— 所以 NO_FD 那份特意在**注释**里写上 --fd，
+  # 桩文件要是退回宽匹配，34.7 立刻红。
   if [ "${STUB_ARTIFACT_NO_FD:-0}" = "1" ]; then
-    echo "# 这一版还没有 socket 激活的入口" > "$be/scripts/start_server.py"
+    printf "%s\n" "# 这一版还没有 socket 激活的入口（注释里提一句 --fd 也不算数）" \
+      "# uvicorn --fd 3" > "$be/scripts/start_server.py"
   else
-    echo "# uvicorn --fd 3" > "$be/scripts/start_server.py"
+    echo "parser.add_argument('--fd', type=int, default=None)" > "$be/scripts/start_server.py"
   fi
   # 运行时配置装配脚本：**用仓库里真的那份**。桩掉它的话，沙箱就只验证了
   # 「脚本被调用了」，而不是「配置真的被装配对了」—— 而后者才是这一步的意义。
@@ -137,10 +141,11 @@ setup_sandbox(){
   # STUB_CURRENT_NO_FD=1 → 现网是「socket 迁移之前的老代码」。
   if [ "${STUB_CURRENT_NO_FD:-0}" = "1" ]; then
     mkdir -p "$APP/backend/scripts"
-    echo "# 现网这一版没有 socket 激活的入口" > "$APP/backend/scripts/start_server.py"
+    printf "%s\n" "# 现网这一版没有 socket 激活的入口（注释里提一句 --fd 也不算数）" \
+      "# uvicorn --fd 3" > "$APP/backend/scripts/start_server.py"
   else
     mkdir -p "$APP/backend/scripts"
-    echo "# uvicorn --fd 3" > "$APP/backend/scripts/start_server.py"
+    echo "parser.add_argument('--fd', type=int, default=None)" > "$APP/backend/scripts/start_server.py"
   fi
   # 现网（上一版）留下的锁文件与迁移链，内容都与产物里的**刻意不同**。
   # 「装的是哪一份锁」「跑的是哪一条链」必须能被断言直接读出来，
@@ -150,31 +155,82 @@ setup_sandbox(){
   # 现网的 .env：连接串在这里。真实机器上 systemd 的 EnvironmentFile
   # 指向的也是这个文件，迁移必须打在它说的那个库上。
   echo "DATABASE_URL=postgresql+psycopg://cwq:pw@127.0.0.1:15432/cwq" > "$APP/backend/.env"
+  # 库现在停在哪一版（alembic 桩用它模拟「迁移有没有真的动库」）。
+  # 默认在**上一版**的 head ⇒ 这一版的 upgrade 会把它推到新 head（真迁移）；
+  # STUB_SCHEMA_NOOP=1 ⇒ 已经在**这一版**的 head ⇒ upgrade 是空操作
+  # （演练的前提就是「这一版没有新迁移」，必须能用桩摆出来）。
+  if [ "${STUB_SCHEMA_NOOP:-0}" = "1" ]; then
+    echo "0027_plugin_imports (head)" > "$DEPDIR/schema-rev"
+  else
+    echo "0021_youyou_chart_of_accounts (head)" > "$DEPDIR/schema-rev"
+  fi
   make_artifacts "$DEPDIR/artifacts"
 
   # systemctl 桩：**只有 restart 能被单独打挂**（STUB_RESTART_RC）。
   # 「重启失败」是唯一能触发 trap 自动回退的注入点 —— 别的步骤失败时
   # 要么还没动现网，要么已经过了「可以回退」的阶段。
   #
-  # 另加一个注入点：**socket 单元是不是 active**（STUB_SOCKET_INACTIVE=1
-  # ⇒ ``systemctl is-active cwq-api.socket`` 返回非零）。deploy.sh 在重启前
-  # 要确认「监听套接字有人持有」，这一条判据必须能被单独打挂才测得到。
+  # 另有五个注入点，都是 deploy.sh 重启前那几道判据的观测点：
+  #   * socket 单元是不是 active（STUB_SOCKET_INACTIVE=1 ⇒ ``is-active`` 非零）；
+  #   * socket 单元有没有 enable（STUB_SOCKET_DISABLED=1 ⇒ ``is-enabled`` 非零）；
+  #   * systemd **实际在用**的 ExecStart（STUB_EXECSTART，默认带 --fd 3；
+  #     设成 ``--host/--port`` 的形态就模拟「改了 unit 却忘了 daemon-reload」）；
+  #   * 套接字监听的地址（STUB_SOCKET_LISTEN，``systemctl show … -p Listen``）——
+  #     **桩里写的是 systemd 的真实格式**：``<地址> (<类型>)``（生产机实测：
+  #     ``/run/systemd/journal/socket (Datagram)``、``vsock::22 (Stream)``，
+  #     TCP 的那条就是 ``127.0.0.1:8000 (Stream)``）。桩要是写成裸地址，
+  #     沙箱证的就是另一件事。
+  #   * 服务单元的 SubState（STUB_SUBSTATE，探活循环在 failed 时提前收工）。
   #
-  # **默认是「没在跑」**（返回非零）：沙箱代表的是**还没迁移**的机器 ——
-  # socket 单元压根没装。迁移之后才有的形态要显式 STUB_SOCKET_INACTIVE=0。
+  # **默认是「已迁移」的形态**（socket 单元在跑、Listen 是 127.0.0.1:8000）：
+  # 2026-11-13 之后 deploy.sh 默认**拒绝**在「套接字归应用自己 bind」的老形态上
+  # 发版（那正是每次发布 502 的来源），所以沙箱的常态必须是迁移后的形态；
+  # 要测老形态的用例自己写一份没有 --fd 的 cwq-api.service。
   cat > "$DEPDIR/bin/systemctl" <<'STUB'
 #!/bin/sh
 echo "systemctl $*" >> "$DEPDIR/calls"
 case "$*" in
   *restart*) exit ${STUB_RESTART_RC:-0} ;;
+  *show*)
+    case "$*" in
+      *"-p ExecStart"*) echo "${STUB_EXECSTART:-/opt/cwq/backend/.venv/bin/python scripts/start_server.py --server uvicorn --fd 3}" ;;
+      *"-p Listen"*)   echo "${STUB_SOCKET_LISTEN:-127.0.0.1:8000 (Stream)}" ;;
+      *"-p SubState"*) echo "${STUB_SUBSTATE:-running}" ;;
+    esac
+    exit 0 ;;
+  *is-enabled*)
+    case "$*" in
+      *cwq-api.socket*) exit ${STUB_SOCKET_DISABLED:-0} ;;
+    esac
+    exit 0 ;;
   *is-active*)
     case "$*" in
-      *cwq-api.socket*) exit ${STUB_SOCKET_INACTIVE:-1} ;;
+      *cwq-api.socket*) exit ${STUB_SOCKET_INACTIVE:-0} ;;
     esac
     exit 0 ;;
 esac
 exit 0
 STUB
+  # 已安装的 cwq-api.service 的**默认形态**：socket 激活（--fd + Requires/After）。
+  # 用例要测别的形态（老形态、半迁移、代码不认 --fd）时自己覆盖这个文件。
+  # （`$DEPDIR/units` 要到下面才 mkdir —— 先建目录再写，否则重定向就失败。）
+  mkdir -p "$DEPDIR/units"
+  cat > "$DEPDIR/units/cwq-api.service" <<'UNIT'
+[Unit]
+Description=沙箱桩：socket 激活的服务
+Requires=cwq-api.socket
+After=cwq-api.socket
+
+[Service]
+Type=simple
+ExecStart=/opt/cwq/backend/.venv/bin/python scripts/start_server.py --server uvicorn --fd 3
+UNIT
+  # 已安装的 cwq-api.socket（socket 形态才需要它；文件在不在决定了
+  # deploy.sh 给运维的止血命令是「停 socket」还是「停 service」）。
+  cat > "$DEPDIR/units/cwq-api.socket" <<'SOCKUNIT'
+[Socket]
+ListenStream=127.0.0.1:8000
+SOCKUNIT
   # curl 桩：**要真的模拟 nginx 干了什么**，否则前端可达性那两道闸
   # 永远测不到东西（它们量的是「线上回来的那一份」）。
   #
@@ -311,6 +367,18 @@ STUB
 if grep -rqs "NEW MIGRATION CHAIN" migrations 2>/dev/null; then chain=NEW; else chain=OLD; fi
 if [ -e .env ] && grep -q DATABASE_URL .env 2>/dev/null; then envsrc=ok; else envsrc=MISSING; fi
 echo "alembic $* [chain=${chain}] [env=${envsrc}]" >> "$DEPDIR/calls"
+# **库停在哪一版用文件模拟**。deploy.sh 现在要靠「迁移前后 revision 有没有变」
+# 判断这次迁移到底动了库没有（空操作时不许喊「库已经前进」），所以桩子
+# 必须真的会变：upgrade head 把文件推到这一版的 head。
+rev_file="$DEPDIR/schema-rev"
+case "$1" in
+  current)
+    if [ -f "$rev_file" ]; then cat "$rev_file"; else echo "0021_youyou_chart_of_accounts (head)"; fi
+    exit 0 ;;
+  upgrade)
+    [ "${STUB_ALEMBIC_RC:-0}" = "0" ] && echo "0027_plugin_imports (head)" > "$rev_file"
+    exit ${STUB_ALEMBIC_RC:-0} ;;
+esac
 exit ${STUB_ALEMBIC_RC:-0}
 STUB
   # db_backup.py 走 venv 里的 python，要真的吐点东西当备份。
@@ -323,12 +391,20 @@ STUB
   # 这正是本文件开头说的那种恒绿测试。
   #
   # **preflight 桩按「第几次调用」分别返回不同的退出码**：deploy.sh 现在会跑
-  # 两次 preflight —— 演练的前置检查（在迁移**之前**）与启动预检闸（在迁移
-  # **之后**）。两次都是同一个调用形态（cwd 一样、参数一样），桩子光看调用
-  # 分不开，于是用计数器区分：第 1 次（演练前置检查）走
+  # 最多三次 preflight —— ① 演练的前置检查（只在 CWQ_DEPLOY_DRILL_PREFLIGHT_FAIL=1
+  # 时跑，在迁移**之前**）、② 启动预检闸（迁移**之后**）、③ warn_db_migrated
+  # 里那次（只在闸门失败、且库已经前进时跑，问的是「**现网这份代码**能不能
+  # 接受现在的库」）。三次的调用形态几乎一样（cwd 都是现网后端目录），
+  # 桩子光看调用分不开，于是用计数器区分：第 1 次走
   # STUB_PREFLIGHT_RC_FIRST，第 2 次起走 STUB_PREFLIGHT_RC。
   # （不设 STUB_PREFLIGHT_RC_FIRST 时两者一样，既有行为不变。）
-  printf '#!/bin/sh\nif [ "$(basename "$1")" = "emit_frontend_runtime.py" ]; then echo "python $*" >> "$DEPDIR/calls"; exec python3 "$@"; fi\nif [ "$1" = "scripts/db_backup.py" ]; then\n  echo "python $*" >> "$DEPDIR/calls"\n  out=""; next=0\n  for a in "$@"; do\n    if [ "$next" = "1" ]; then out="$a"; next=0; continue; fi\n    if [ "$a" = "--out" ]; then next=1; fi\n  done\n  if [ -n "$out" ]; then\n    if [ "${STUB_BACKUP_RC:-0}" != "0" ]; then echo "backup failed (simulated)" >&2; exit "${STUB_BACKUP_RC}"; fi\n    printf "SELECT 1;\\n" > "$out.part"\n    mv "$out.part" "$out"\n  else\n    echo "SELECT 1;"\n  fi\n  exit ${STUB_BACKUP_RC:-0}\nfi\necho "python $*" >> "$DEPDIR/calls"\nif [ "$1" = "scripts/plugin_status.py" ]; then exit ${STUB_PLUGIN_STATUS_RC:-0}; fi\nif [ "$1" = "scripts/scheduler_state.py" ]; then exit ${STUB_SCHEDULER_OWNS_RC:-1}; fi\nif [ "$1" = "scripts/preflight.py" ]; then echo "preflight [cwd=$PWD]" >> "$DEPDIR/calls"; n=$(cat "$DEPDIR/preflight-n" 2>/dev/null || echo 0); n=$((n+1)); echo "$n" > "$DEPDIR/preflight-n"; if [ "$n" -eq 1 ]; then exit ${STUB_PREFLIGHT_RC_FIRST:-${STUB_PREFLIGHT_RC:-0}}; fi; exit ${STUB_PREFLIGHT_RC:-0}; fi\nexit 0\n' \
+  #
+  # **匹配用 basename**：deploy.sh 传的是**绝对路径**（$INCOMING/scripts/preflight.py），
+  # 按整串比对会匹配不上 —— 桩子只把调用记一笔就返回 0，脚本其实一次都没跑，
+  # 而「调用被记录了」这个断言照样是绿的（恒绿测试）。
+  # 桩子同时记下 **cwd 与脚本路径**：这两样正是「预检跑的是哪份代码、
+  # 在哪个目录下解析 .env」的判据，光记「调用过」什么也证明不了。
+  printf '#!/bin/sh\nif [ "$(basename "$1")" = "emit_frontend_runtime.py" ]; then echo "python $*" >> "$DEPDIR/calls"; exec python3 "$@"; fi\nif [ "$1" = "scripts/db_backup.py" ]; then\n  echo "python $*" >> "$DEPDIR/calls"\n  out=""; next=0\n  for a in "$@"; do\n    if [ "$next" = "1" ]; then out="$a"; next=0; continue; fi\n    if [ "$a" = "--out" ]; then next=1; fi\n  done\n  if [ -n "$out" ]; then\n    if [ "${STUB_BACKUP_RC:-0}" != "0" ]; then echo "backup failed (simulated)" >&2; exit "${STUB_BACKUP_RC}"; fi\n    printf "SELECT 1;\\n" > "$out.part"\n    mv "$out.part" "$out"\n  else\n    echo "SELECT 1;"\n  fi\n  exit ${STUB_BACKUP_RC:-0}\nfi\necho "python $*" >> "$DEPDIR/calls"\nif [ "$1" = "scripts/plugin_status.py" ]; then exit ${STUB_PLUGIN_STATUS_RC:-0}; fi\nif [ "$1" = "scripts/scheduler_state.py" ]; then exit ${STUB_SCHEDULER_OWNS_RC:-1}; fi\nif [ "$(basename "$1")" = "preflight.py" ]; then echo "preflight [cwd=$PWD] [path=$1]" >> "$DEPDIR/calls"; n=$(cat "$DEPDIR/preflight-n" 2>/dev/null || echo 0); n=$((n+1)); echo "$n" > "$DEPDIR/preflight-n"; if [ "$n" -eq 1 ]; then exit ${STUB_PREFLIGHT_RC_FIRST:-${STUB_PREFLIGHT_RC:-0}}; fi; exit ${STUB_PREFLIGHT_RC:-0}; fi\nexit 0\n' \
     > "$APP/backend/.venv/bin/python"
   # rm 桩：**透明转发**给真的 rm。
   #
@@ -424,6 +500,14 @@ calls_has(){ grep -cE -- "$1" "$DEPDIR/calls" >/dev/null 2>&1; }
 # （`grep ... | head -1` 里 head 先退，上游可能被 SIGPIPE 打断，
 #   那条还没写出来的匹配行就丢了 —— 断言会拿到空串。）
 calls_first(){ grep -m1 -F -- "$1" "$DEPDIR/calls" 2>/dev/null; }
+# **服务有没有被碰过**：``systemctl (restart|stop|start) cwq-api``。
+#
+# 为什么用这个宽判据而不是「有没有 restart」：题目要证明的是
+# 「**服务没有停**」，而不只是「没有重启」。停掉再起来也算碰过 ——
+# 而那正是 2026-11-04 那 4 分钟的形态（服务停了，但没人把它拉回来）。
+# 注意 ``cwq-api.socket`` 也要算进去：``systemctl stop cwq-api.socket``
+# 在 socket 激活下**连着停掉服务**（Requires 的正向传播）。
+service_touched(){ grep -cE -- 'systemctl (restart|stop|start) cwq-api(\.socket)?( |$)' "$DEPDIR/calls" >/dev/null 2>&1; }
 
 # --------------------------------------------------------------------------
 # 抠取器：把一份 shell 脚本里的**注释**（可选地连**字符串内容**一起）去掉，
@@ -1360,16 +1444,18 @@ if grep -q "OLD backend content" "$APP/backend/app.py" 2>/dev/null; then
 else
   no "重启失败后后端代码不是上一版"
 fi
-# 库已经迁移过 → 回退报告必须**说清楚**库没有回退，以及为什么
+# **这一次**发布没有动库（上一版发布已经把它推到 head 了）⇒ 不许喊
+# 「库已经前进 / 不要直接重启服务」：那是误报，会把人引到清库灌 dump 那条
+# 会丢写入的路上。反向对照（这次发布自己迁了库）在 34.25。
 if grep -q "没有回退" <<<"$OUT"; then
-  ok "明确说明「库已迁移但没有回退」"
+  no "这次发布没动库，却喊「库已迁移但没有回退」—— 误报"
 else
-  no "没有说明库的状态（运维会以为库也退回去了）"
+  ok "这次发布没动库 ⇒ 没有误报库的状态"
 fi
 if grep -q "不要直接重启服务" <<<"$OUT"; then
-  ok "明确警告「不要直接重启服务」（上一版代码拒绝在新 schema 上启动）"
+  no "这次发布没动库，却警告「不要直接重启服务」—— 误报"
 else
-  no "没有警告重启的风险"
+  ok "这次发布没动库 ⇒ 没有误报重启风险"
 fi
 
 # 情形四：同一份产物**再发一次**（上次发布失败后重跑）——
@@ -2863,7 +2949,7 @@ else
 fi
 
 # --------------------------------------------------------------------------
-# 22. 启动预检与套接字激活（2026-11-13）
+# 34. 启动预检与套接字激活（2026-11-13）
 # --------------------------------------------------------------------------
 # 两条都是「发版窗口不出事」的闸门：
 #   * 预检在**旧进程还在服务**的时候跑 —— 不过就不切产物、不重启，
@@ -2872,7 +2958,7 @@ fi
 #     发版窗口的每一个请求都是 502（``connect() failed (111: Connection refused)``）。
 # --------------------------------------------------------------------------
 
-echo "== 22.1 预检不过 ⇒ 服务一秒都没停（2026-11-04 那 4 分钟不许再发生）=="
+echo "== 34.1 预检不过 ⇒ 服务一秒都没停（2026-11-04 那 4 分钟不许再发生）=="
 setup_sandbox
 export STUB_PREFLIGHT_RC=3
 OUT=$(run_script); RC=$?
@@ -2922,20 +3008,32 @@ else
   no "依赖没回退：$(cat "$APP/backend/.venv/lib/deps-marker" 2>/dev/null)"
 fi
 
-echo "== 22.2 预检跑的是这一版的代码，且排在重启之前 =="
+echo "== 34.2 预检跑的是这一版的代码（cwd 用现网后端目录），且排在重启之前 =="
 setup_sandbox
 OUT=$(run_script)
 assert_ran "正常发布" || exit 1
-PRE_CWD=$(grep -m1 -F "preflight [cwd=" "$DEPDIR/calls" | sed -e 's/.*preflight \[cwd=//' -e 's/\]$//')
-if [[ -n "$PRE_CWD" && "$PRE_CWD" == *"/.incoming."* ]]; then
-  ok "预检跑在暂存目录里（这一版的代码）：${PRE_CWD}"
+PRE_REC=$(grep -m1 -F "preflight [cwd=" "$DEPDIR/calls")
+PRE_CWD=$(sed -e 's/.*preflight \[cwd=//' -e 's/\] \[path=.*//' <<<"$PRE_REC")
+PRE_PATH=$(sed -e 's/.*\[path=//' -e 's/\]$//' <<<"$PRE_REC")
+if [[ -n "$PRE_CWD" ]]; then
+  ok "预检被调用了（cwd=${PRE_CWD}）"
 else
-  no "预检不在暂存目录里跑：${PRE_CWD:-（根本没有预检调用）}"
+  no "根本没有预检调用 —— 后面的断言全在空值上打转"
 fi
-if [[ "$PRE_CWD" != "$APP/backend" ]]; then
-  ok "预检用的不是现网那份旧的代码"
+# **cwd 必须是现网后端目录**：.env 是**相对 cwd** 解析的
+# （config.py 的 _env_file_path 明说了这一点），而 unit 的 WorkingDirectory
+# 就是 $APP/backend。cwd 不一致 ⇒ 预检读到的 .env 可能不是真启动会读的那个。
+if [[ "$PRE_CWD" == "$APP/backend" ]]; then
+  ok "预检的 cwd 是现网后端目录（与 unit 的 WorkingDirectory 一致 ⇒ .env 口径相同）"
 else
-  no "预检跑的是现网旧代码 —— 这一版的问题它根本发现不了"
+  no "预检的 cwd 是 ${PRE_CWD:-（无）} —— 与真启动（WorkingDirectory=$APP/backend）不一致"
+fi
+# **脚本路径必须指向这一版的代码**：preflight.py 用 __file__ 推出 BACKEND_ROOT，
+# 所以「跑哪一份代码、查哪条迁移链」由脚本路径决定，与 cwd 无关。
+if [[ "$PRE_PATH" == *"/.incoming."*"/scripts/preflight.py" ]]; then
+  ok "预检跑的是这一版的代码：${PRE_PATH}"
+else
+  no "预检跑的不是这一版的代码：${PRE_PATH:-（没记录到路径）}"
 fi
 PRE_LINE=$(grep -m1 -n -F "scripts/preflight.py" "$DEPDIR/calls" | cut -d: -f1)
 RES_LINE=$(grep -m1 -n -F "systemctl restart" "$DEPDIR/calls" | cut -d: -f1)
@@ -2945,8 +3043,12 @@ else
   no "预检没有排在重启之前（预检 ${PRE_LINE:-无} / 重启 ${RES_LINE:-无}）"
 fi
 
-echo "== 22.3 演练开关：把预检打成失败，结论必须与真失败一样 =="
+echo "== 34.3 演练开关：把预检打成失败，结论必须与真失败一样 =="
+# 演练的前提是「这一版没有新迁移」（deploy.sh 自己会先验一遍）⇒
+# 沙箱的库要摆成**已经在这一版的 head**，这样 upgrade 是空操作。
+export STUB_SCHEMA_NOOP=1
 setup_sandbox
+unset STUB_SCHEMA_NOOP
 export CWQ_DEPLOY_DRILL_PREFLIGHT_FAIL=1
 OUT=$(run_script); RC=$?
 unset CWQ_DEPLOY_DRILL_PREFLIGHT_FAIL
@@ -2972,8 +3074,23 @@ if grep -q "不要直接重启服务" <<<"$OUT"; then
 else
   ok "演练时没有误报库的状态"
 fi
+if [[ "$RC" != "0" ]]; then
+  ok "演练以非零退出（${RC}）—— 演练是一次**失败**的发布，不能假装成功"
+else
+  no "演练却返回成功 —— 那就证不了「预检失败 ⇒ 服务不会停」"
+fi
+# **负控**：同一个沙箱，不开演练开关 ⇒ 发布必须成功。
+# 没有这一条，「演练以非零退出」可能只是因为**任何**发布都会失败
+# （那是沙箱坏了，不是演练生效了）。
+setup_sandbox
+OUT=$(run_script); RC=$?
+if [[ "$RC" == "0" ]]; then
+  ok "负控：不开演练开关时同一个发布成功（RC=0）—— 上面的失败确实是演练造成的"
+else
+  no "负控失败：不开演练开关也发布不成功（RC=${RC}）—— 上面的断言什么也证明不了"
+fi
 
-echo "== 22.4 套接字由 systemd 持有 ⇒ 重启窗口不会 502 =="
+echo "== 34.4 套接字由 systemd 持有 ⇒ 重启窗口不会 502 =="
 setup_sandbox
 cat > "$DEPDIR/units/cwq-api.service" <<'UNIT'
 [Unit]
@@ -2986,7 +3103,7 @@ Type=simple
 ExecStart=/opt/cwq/backend/.venv/bin/python scripts/start_server.py --server uvicorn --fd 3
 UNIT
 export STUB_SOCKET_INACTIVE=0
-OUT=$(run_script)
+OUT=$(run_script); RC=$?
 unset STUB_SOCKET_INACTIVE
 assert_ran "socket 激活形态下的发布" || exit 1
 if calls_has "systemctl restart"; then
@@ -2994,13 +3111,25 @@ if calls_has "systemctl restart"; then
 else
   no "套接字在跑却没发布成功"
 fi
+if [[ "$RC" == "0" ]]; then
+  ok "socket 激活形态下发布成功（RC=0）"
+else
+  no "socket 激活形态下发布失败（RC=${RC}）"
+fi
 if grep -q "监听套接字由 cwq-api.socket 持有" <<<"$OUT"; then
   ok "日志说明了重启窗口 :8000 不会没人监听"
 else
   no "没有说明重启窗口是否有 502 风险"
 fi
+# **反向对照**：socket 激活的形态下**不该**再出现「仍有 502 窗口」那句 ——
+# 留着它就是在已经消掉 502 的形态上继续吓唬人（而且会让人以为迁移没生效）。
+if grep -q "仍有 502 窗口" <<<"$OUT"; then
+  no "socket 激活形态下还在说「仍有 502 窗口」—— 那是**反向**的误导"
+else
+  ok "socket 激活形态下没有「仍有 502 窗口」那句（反向对照）"
+fi
 
-echo "== 22.5 socket 单元没在跑 ⇒ 中止，绝不重启 =="
+echo "== 34.5 socket 单元没在跑 ⇒ 中止，绝不重启 =="
 setup_sandbox
 cat > "$DEPDIR/units/cwq-api.service" <<'UNIT'
 [Unit]
@@ -3041,7 +3170,9 @@ else
   ok "中止时现网代码没切"
 fi
 
-echo "== 22.6 注释里写着 --fd 不算数（还没迁移的老形态）=="
+echo "== 34.6 老形态 + 显式承认 ⇒ 放行，但必须把「这次会有 502」说在前面 =="
+# 真·老形态的机器：socket 单元还没装/没在跑（沙箱默认是迁移后的常态）。
+export STUB_SOCKET_INACTIVE=1
 setup_sandbox
 cat > "$DEPDIR/units/cwq-api.service" <<'UNIT'
 [Unit]
@@ -3052,20 +3183,27 @@ Type=simple
 # ExecStart=/opt/cwq/backend/.venv/bin/python scripts/start_server.py --server uvicorn --fd 3
 ExecStart=/opt/cwq/backend/.venv/bin/python scripts/start_server.py --server uvicorn --host 127.0.0.1 --port 8000
 UNIT
-OUT=$(run_script)
+export CWQ_DEPLOY_ALLOW_502_WINDOW=1
+OUT=$(run_script); RC=$?
+unset CWQ_DEPLOY_ALLOW_502_WINDOW STUB_SOCKET_INACTIVE
 assert_ran "老形态下的发布" || exit 1
 if grep -q "仍有 502 窗口" <<<"$OUT"; then
   ok "老形态下大声说出「这次发版仍有 502 窗口」"
 else
   no "老形态下没有提醒 502 窗口"
 fi
+if grep -q "已显式承认这一次" <<<"$OUT"; then
+  ok "日志明说这次是被显式承认的（CWQ_DEPLOY_ALLOW_502_WINDOW=1）"
+else
+  no "没有说清这次是有意放行的 —— 事后看日志会以为迁移已经生效"
+fi
 if calls_has "systemctl restart"; then
-  ok "老形态下发布照常进行（不因为警告就停发）"
+  ok "老形态下发布照常进行（显式承认了就放行）"
 else
   no "老形态下没有发布"
 fi
 
-echo "== 22.7 unit 用 --fd，但这一版的代码不认 ⇒ 中止（argparse 会拒绝）=="
+echo "== 34.7 unit 用 --fd，但这一版的代码不认 ⇒ 中止（argparse 会拒绝）=="
 export STUB_ARTIFACT_NO_FD=1
 setup_sandbox
 unset STUB_ARTIFACT_NO_FD
@@ -3101,7 +3239,7 @@ else
   ok "现网代码没切"
 fi
 
-echo "== 22.8 unit 用 --fd，但现网这份代码不认 ⇒ 必须警告（回退目标是它）=="
+echo "== 34.8 unit 用 --fd，但现网这份代码不认 ⇒ 必须警告（回退目标是它）=="
 export STUB_CURRENT_NO_FD=1
 setup_sandbox
 unset STUB_CURRENT_NO_FD
@@ -3125,7 +3263,7 @@ else
   no "没有警告回退目标与 unit 不匹配"
 fi
 
-echo "== 22.9 演练不许把生产库升到新 head ⇒ 库没到 head 就拒绝演练 =="
+echo "== 34.9 演练不许把生产库升到新 head ⇒ 库没到 head 就拒绝演练 =="
 setup_sandbox
 export CWQ_DEPLOY_DRILL_PREFLIGHT_FAIL=1 STUB_PREFLIGHT_RC_FIRST=3
 OUT=$(run_script); RC=$?
@@ -3146,8 +3284,13 @@ else
   ok "服务没被重启"
 fi
 
-echo "== 22.10 一次性迁移清单：改完 unit 必须 daemon-reload，顺序是先代码后 unit =="
+echo "== 34.10 一次性迁移清单：改完 unit 必须 daemon-reload，顺序是先代码后 unit =="
+# 真·老形态的机器：socket 单元还没装/没在跑（沙箱默认是迁移后的常态）。
+# 现网这份代码**还不认 --fd**（生产上就是这个状态：这一版是第一个带 --fd 的版本），
+# 所以清单必须说「等这一版发完再改 unit」。
+export STUB_SOCKET_INACTIVE=1 STUB_CURRENT_NO_FD=1
 setup_sandbox
+unset STUB_CURRENT_NO_FD
 cat > "$DEPDIR/units/cwq-api.service" <<'UNIT'
 [Unit]
 Description=沙箱桩：老形态（套接字由应用自己 bind）
@@ -3156,7 +3299,11 @@ Description=沙箱桩：老形态（套接字由应用自己 bind）
 Type=simple
 ExecStart=/opt/cwq/backend/.venv/bin/python scripts/start_server.py --server uvicorn --host 127.0.0.1 --port 8000
 UNIT
+# 清单是在**中止之前**打的（这几行之后才 die），所以开不开逃生开关都看得到；
+# 开着它让这一趟发完，用例的语义更清楚：「运维读了清单并显式承认」。
+export CWQ_DEPLOY_ALLOW_502_WINDOW=1
 OUT=$(run_script)
+unset CWQ_DEPLOY_ALLOW_502_WINDOW STUB_SOCKET_INACTIVE
 if grep -q "改完必须 systemctl daemon-reload" <<<"$OUT"; then
   ok "清单说了改完 unit 必须 daemon-reload"
 else
@@ -3168,7 +3315,7 @@ else
   no "清单没说顺序 —— 顺序反了就是用 --fd 去起不认 --fd 的旧代码"
 fi
 
-echo "== 22.11 探活失败 ⇒ 必须给出止血的快动作（停 service 不释放端口）=="
+echo "== 34.11 探活失败 ⇒ 必须给出止血的快动作（停 service 不释放端口）=="
 setup_sandbox
 # date 桩：只接管「+%s」（探活的截止时间用的就是它）。第 1 次（算截止时间）
 # 返回 0、第 2 次起返回 1000 ⇒ 60 秒轮询**立刻**到达截止时间，
@@ -3198,7 +3345,7 @@ else
   no "没说清停 service 不释放端口"
 fi
 
-echo "== 22.12 迁移做了一半（socket 在跑、unit 还自己 bind）⇒ 中止，不是「仍有 502 窗口」=="
+echo "== 34.12 迁移做了一半（socket 在跑、unit 还自己 bind）⇒ 中止，不是「仍有 502 窗口」=="
 setup_sandbox
 cat > "$DEPDIR/units/cwq-api.service" <<'UNIT'
 [Unit]
@@ -3230,6 +3377,468 @@ if [[ -e "$APP/backend/app/main.py" ]]; then
   no "中止了却把新代码铺到现网了"
 else
   ok "现网代码没切"
+fi
+
+echo "== 34.13 老形态 + 没有显式承认 ⇒ 中止（发布脚本不该悄悄制造 502）=="
+# 真·老形态的机器：socket 单元还没装/没在跑（沙箱默认是迁移后的常态）。
+export STUB_SOCKET_INACTIVE=1
+setup_sandbox
+cat > "$DEPDIR/units/cwq-api.service" <<'UNIT'
+[Unit]
+Description=沙箱桩：老形态（套接字由应用自己 bind）
+
+[Service]
+Type=simple
+ExecStart=/opt/cwq/backend/.venv/bin/python scripts/start_server.py --server uvicorn --host 127.0.0.1 --port 8000
+UNIT
+OUT=$(run_script); RC=$?
+unset STUB_SOCKET_INACTIVE
+if service_touched; then
+  no "老形态下竟然碰了服务 —— 那一次发布就会有 502 窗口"
+else
+  ok "老形态下没有碰服务（一次 restart/stop/start 都没有）"
+fi
+if [[ "$RC" != "0" ]]; then
+  ok "以非零退出（${RC}）"
+else
+  no "却返回成功 —— 那等于默认允许 502 窗口"
+fi
+if grep -q "502 窗口" <<<"$OUT"; then
+  ok "说清了后果（这次发版会有 502 窗口）"
+else
+  no "没说清后果"
+fi
+if grep -q "CWQ_DEPLOY_ALLOW_502_WINDOW=1" <<<"$OUT"; then
+  ok "给出了显式承认的办法（否则运维只看到一句「不行」）"
+else
+  no "没给出显式承认的办法"
+fi
+if [[ -e "$APP/backend/app/main.py" ]]; then
+  no "中止了却把新代码铺到现网了"
+else
+  ok "现网代码没切"
+fi
+
+echo "== 34.14 unit 认 --fd 但缺 Requires/After ⇒ 中止（开机时拿不到 fd）=="
+setup_sandbox
+cat > "$DEPDIR/units/cwq-api.service" <<'UNIT'
+[Unit]
+Description=沙箱桩：半迁移（有 --fd，没有 Requires/After）
+
+[Service]
+Type=simple
+ExecStart=/opt/cwq/backend/.venv/bin/python scripts/start_server.py --server uvicorn --fd 3
+UNIT
+OUT=$(run_script); RC=$?
+if service_touched; then
+  no "半迁移形态下碰了服务 —— 端口在监听却没人应答（504）比 502 更难认"
+else
+  ok "半迁移形态下没有碰服务"
+fi
+if [[ "$RC" != "0" ]]; then
+  ok "以非零退出（${RC}）"
+else
+  no "却返回成功"
+fi
+if grep -q "Requires=cwq-api.socket" <<<"$OUT" && grep -q "After=cwq-api.socket" <<<"$OUT"; then
+  ok "报出了要补的那两行（Requires/After）"
+else
+  no "没说要补哪两行"
+fi
+if grep -q "504" <<<"$OUT"; then
+  ok "说清了半迁移的后果是 504（端口在、没人应答），不是 502"
+else
+  no "没说清半迁移的后果"
+fi
+
+echo "== 34.15 套接字监听的地址不对 ⇒ 中止（nginx 连的那个地址没人监听）=="
+setup_sandbox
+export STUB_SOCKET_LISTEN=0.0.0.0:8000
+OUT=$(run_script); RC=$?
+unset STUB_SOCKET_LISTEN
+if service_touched; then
+  no "监听地址不对却碰了服务 —— 每个请求都会 connect() 被拒 → 502，而且日志看着一切正常"
+else
+  ok "监听地址不对就没有碰服务"
+fi
+if [[ "$RC" != "0" ]]; then
+  ok "以非零退出（${RC}）"
+else
+  no "却返回成功"
+fi
+if grep -q "127.0.0.1:8000" <<<"$OUT"; then
+  ok "报出了 nginx 实际连的地址（127.0.0.1:8000）"
+else
+  no "没报出 nginx 连的是哪个地址"
+fi
+if grep -q "0.0.0.0:8000" <<<"$OUT"; then
+  ok "把 systemd 报的实际 Listen 打了出来（0.0.0.0:8000）"
+else
+  no "没打出实际的 Listen 地址 —— 运维看不出差在哪"
+fi
+
+echo "== 34.16 探活时单元已经 failed ⇒ 立刻收工，并说清「新版本没起来」=="
+setup_sandbox
+# date 桩（同 34.11）：让 60 秒轮询立刻到截止时间，沙箱不用真等。
+cat > "$DEPDIR/bin/date" <<'STUB'
+#!/bin/sh
+case "$*" in
+  *+%s*)
+    n=$(cat "$DEPDIR/date-n" 2>/dev/null || echo 0); n=$((n+1)); echo "$n" > "$DEPDIR/date-n"
+    if [ "$n" -eq 1 ]; then echo 0; else echo 1000; fi
+    exit 0 ;;
+esac
+exec /bin/date "$@"
+STUB
+chmod +x "$DEPDIR/bin/date"
+export STUB_HEALTH_RC=1 STUB_SUBSTATE=failed
+OUT=$(run_script); RC=$?
+unset STUB_HEALTH_RC STUB_SUBSTATE
+if grep -q "服务单元已经 failed" <<<"$OUT"; then
+  ok "识别出「单元已经 failed」（systemd 放弃了），没傻等到截止时间"
+else
+  no "没识别出单元 failed —— 白等 60 秒，而那段时间线上一直没人应答"
+fi
+if grep -q "新版本根本没起来" <<<"$OUT"; then
+  ok "分清了「服务没起来」与「只是探活口径不对」"
+else
+  no "没分清是服务没起来还是探活口径不对"
+fi
+if grep -q "504" <<<"$OUT"; then
+  ok "点明了这时 nginx 那边是 504（不是 502）"
+else
+  no "没点明 504"
+fi
+
+echo "== 34.17 重启失败 ⇒ 报告必须说清「服务是停的、现象是 504 不是 502」=="
+setup_sandbox
+export STUB_RESTART_RC=1
+OUT=$(run_script); RC=$?
+unset STUB_RESTART_RC
+if [[ "$RC" == "0" ]]; then
+  no "重启失败了却返回成功"
+else
+  ok "重启失败以非零退出（${RC}）"
+fi
+if grep -q "服务现在是「停的」形态" <<<"$OUT"; then
+  ok "说清了服务现在是停的形态"
+else
+  no "没说清服务现在是停的 —— 运维会以为「发布失败 = 线上还是旧版在跑」"
+fi
+if grep -q "504" <<<"$OUT"; then
+  ok "点明了现象是 504（套接字还在监听、没人应答）"
+else
+  no "没点明 504"
+fi
+if grep -q "systemctl stop cwq-api.socket cwq-api" <<<"$OUT"; then
+  ok "给出了「停服务要连 socket 一起停」的完整命令"
+else
+  no "没给出停 socket 的命令"
+fi
+
+echo "== 34.18 全文 SIGPIPE 自查：pipefail 下「早退的读方」不能出现在判据位置 =="
+# **为什么要有这条自查。**
+# deploy.sh 开着 `set -euo pipefail`。管道里只要有一个读方**提前退出**
+# （grep -q 一匹配就退、head -N 读够就退），写方就收到 SIGPIPE（141）→
+# pipefail 把整条管道判成非零。而当那条管道的状态**就是判据**时，
+# 结论会随机地变成「没匹配」—— 2026-11-13 的 socket 判定就踩过这个坑：
+# `sed | grep -q` 让「用了 socket 激活」被判成「没用」。
+#
+# 查之前先把注释与字符串内容抠掉（`log "… | head -20"` 里那段不是管道）。
+CODE_LINES=$(shell_code_lines "$SCRIPT" code)
+PIPE_GREPQ=$(grep -E '\|[[:space:]]*(grep|egrep|fgrep)[[:space:]]+-[a-zA-Z]*q' <<<"$CODE_LINES")
+if [[ -n "$PIPE_GREPQ" ]]; then
+  no "deploy.sh 里有「管道 + grep -q」的早退读方：${PIPE_GREPQ}"
+else
+  ok "deploy.sh 里没有「管道 + grep -q」（判据不会被 SIGPIPE 随机改写）"
+fi
+# `| head` 只允许「截断输出、结果不当判据」的那两处：取出口 IP（head -c 64）
+# 与打印 logrotate 演练输出（head -10）。多出一处就必须人来确认一次。
+PIPE_HEAD=$(grep -E '\|[[:space:]]*head([[:space:]]|$)' <<<"$CODE_LINES")
+UNEXPECTED_HEAD=$(grep -vE 'head -c 64|head -10' <<<"$PIPE_HEAD" || true)
+if [[ -z "$UNEXPECTED_HEAD" ]]; then
+  ok "deploy.sh 里「管道 + head」只剩那两处截断输出的"
+else
+  no "deploy.sh 里多出「管道 + head」，先确认它不当判据：${UNEXPECTED_HEAD}"
+fi
+
+echo "== 34.19 磁盘上写了 --fd、systemd 缓存里还是老形态（忘了 daemon-reload）⇒ 中止 =="
+setup_sandbox
+# unit 文件是 socket 形态（沙箱默认），但 systemd 报的 ExecStart 还是老的：
+# 这正是「改了 unit 没 daemon-reload」的机器。
+export STUB_EXECSTART="/opt/cwq/backend/.venv/bin/python scripts/start_server.py --server uvicorn --host 127.0.0.1 --port 8000"
+OUT=$(run_script); RC=$?
+unset STUB_EXECSTART
+if service_touched; then
+  no "systemd 会按旧 ExecStart 自己 bind :8000（EADDRINUSE）却重启了服务"
+else
+  ok "缓存里的 ExecStart 还是老形态 ⇒ 没有碰服务"
+fi
+if [[ "$RC" != "0" ]]; then
+  ok "以非零退出（${RC}）"
+else
+  no "却返回成功"
+fi
+if grep -q "缓存里的旧 ExecStart" <<<"$OUT"; then
+  ok "说清了成因：systemd 用的还是缓存里的旧 ExecStart"
+else
+  no "没说清是 daemon-reload 的问题 —— 运维会去查别的地方"
+fi
+if grep -q "systemctl daemon-reload" <<<"$OUT"; then
+  ok "给出了要跑的命令（systemctl daemon-reload）"
+else
+  no "没给出 daemon-reload"
+fi
+
+echo "== 34.20 老形态 + 现网代码不认 --fd ⇒ 唯一出路是显式承认（「先迁移」会起不来）=="
+# 生产上第一次带 --fd 的那一版就是这个形态：现网跑的还不认 --fd。
+export STUB_CURRENT_NO_FD=1 STUB_SOCKET_INACTIVE=1
+setup_sandbox
+unset STUB_CURRENT_NO_FD
+cat > "$DEPDIR/units/cwq-api.service" <<'UNIT'
+[Unit]
+Description=沙箱桩：老形态（套接字由应用自己 bind）
+
+[Service]
+Type=simple
+ExecStart=/opt/cwq/backend/.venv/bin/python scripts/start_server.py --server uvicorn --host 127.0.0.1 --port 8000
+UNIT
+OUT=$(run_script); RC=$?
+unset STUB_SOCKET_INACTIVE
+if [[ "$RC" != "0" ]]; then
+  ok "以非零退出（${RC}）"
+else
+  no "却返回成功 —— 那等于默认允许 502 窗口"
+fi
+if grep -q "先把 socket 迁移做完" <<<"$OUT"; then
+  no "还在推荐「先迁移再发版」—— 现网代码不认 --fd，改完 unit 服务就起不来"
+else
+  ok "没有推荐「先迁移再发版」（现网代码不认 --fd，那条路走不通）"
+fi
+if grep -q "还不认 --fd" <<<"$OUT"; then
+  ok "说清了为什么不能先迁移：现网这份代码还不认 --fd"
+else
+  no "没说清「先迁移」为什么走不通"
+fi
+if grep -q "CWQ_DEPLOY_ALLOW_502_WINDOW=1" <<<"$OUT"; then
+  ok "给出了唯一出路：显式承认这一次（CWQ_DEPLOY_ALLOW_502_WINDOW=1）"
+else
+  no "没给出显式承认的办法"
+fi
+
+echo "== 34.21 老形态 + 探活失败 ⇒ 现象是 502 不是 504，止血是停 service =="
+export STUB_SOCKET_INACTIVE=1
+setup_sandbox
+# 真·老形态的机器上**根本装过 socket 单元** —— 不能给一个不存在的单元下命令。
+rm -f "$DEPDIR/units/cwq-api.socket"
+cat > "$DEPDIR/units/cwq-api.service" <<'UNIT'
+[Unit]
+Description=沙箱桩：老形态（套接字由应用自己 bind）
+
+[Service]
+Type=simple
+ExecStart=/opt/cwq/backend/.venv/bin/python scripts/start_server.py --server uvicorn --host 127.0.0.1 --port 8000
+UNIT
+# date 桩（同 34.11）：让 60 秒轮询立刻到截止时间。
+cat > "$DEPDIR/bin/date" <<'STUB'
+#!/bin/sh
+case "$*" in
+  *+%s*)
+    n=$(cat "$DEPDIR/date-n" 2>/dev/null || echo 0); n=$((n+1)); echo "$n" > "$DEPDIR/date-n"
+    if [ "$n" -eq 1 ]; then echo 0; else echo 1000; fi
+    exit 0 ;;
+esac
+exec /bin/date "$@"
+STUB
+chmod +x "$DEPDIR/bin/date"
+export CWQ_DEPLOY_ALLOW_502_WINDOW=1 STUB_HEALTH_RC=1
+OUT=$(run_script); RC=$?
+unset CWQ_DEPLOY_ALLOW_502_WINDOW STUB_HEALTH_RC STUB_SOCKET_INACTIVE
+if [[ "$RC" != "0" ]]; then
+  ok "探活失败以非零退出（${RC}）"
+else
+  no "探活失败了却返回成功"
+fi
+if grep -q "在 nginx 那边是 502" <<<"$OUT"; then
+  ok "说清了老形态下现象是 502（进程死了端口就没人监听）"
+else
+  no "还在说 504 —— 老形态下进程一死端口就没了，那是 502"
+fi
+if grep -q "systemctl stop cwq-api.socket" <<<"$OUT"; then
+  no "叫人停一个**没装**的 socket 单元 —— 那条命令会直接报错"
+else
+  ok "没有给不存在的 socket 单元下命令"
+fi
+# 不能用子串判据：「systemctl stop cwq-api.socket」也含这一段。
+if grep -qE "systemctl stop cwq-api($|[^.])" <<<"$OUT"; then
+  ok "给出了老形态下真正有用的止血命令（停 service）"
+else
+  no "没给出停 service 的命令"
+fi
+
+echo "== 34.22 这一版没有新迁移（upgrade 是空操作）⇒ 不许喊「库已经前进」=="
+export STUB_SCHEMA_NOOP=1
+setup_sandbox
+unset STUB_SCHEMA_NOOP
+export STUB_PREFLIGHT_RC=3
+OUT=$(run_script); RC=$?
+unset STUB_PREFLIGHT_RC
+if [[ "$RC" != "0" ]]; then
+  ok "预检不通过以非零退出（${RC}）"
+else
+  no "预检不通过却返回成功"
+fi
+if grep -q "与迁移前相同" <<<"$OUT"; then
+  ok "认出这次迁移是空操作（迁移前后 revision 一样）"
+else
+  no "没有判出「迁移是空操作」—— 那就会把没动过的库说成「已经前进」"
+fi
+if grep -q "不要直接重启服务" <<<"$OUT"; then
+  no "库一个字节都没动，却喊「不要直接重启服务」—— 会把人引到清库灌 dump 那条路上"
+else
+  ok "没有误报库的状态（库没前进就不喊）"
+fi
+
+echo "== 34.23 --fd=3 的等号写法也算 socket 激活（不能只认 --fd 3）=="
+setup_sandbox
+cat > "$DEPDIR/units/cwq-api.service" <<'UNIT'
+[Unit]
+Description=沙箱桩：socket 激活的服务（等号写法）
+
+# 写法差异（--fd=3 vs --fd 3）不该改变判定
+Requires=cwq-api.socket
+After=cwq-api.socket
+
+[Service]
+Type=simple
+ExecStart=/opt/cwq/backend/.venv/bin/python scripts/start_server.py --server uvicorn --fd=3
+UNIT
+OUT=$(run_script); RC=$?
+if [[ "$RC" == "0" ]]; then
+  ok "等号写法被认成 socket 激活，发布照常完成（RC=0）"
+else
+  no "等号写法没被认出来（RC=${RC}）—— 会被判成老形态"
+fi
+if grep -q "socket 判定" <<<"$OUT"; then
+  ok "打出了 socket 判定那一行"
+else
+  no "没走 socket 激活这条分支"
+fi
+if grep -q "仍有 502 窗口" <<<"$OUT"; then
+  no "被误判成老形态（说了「仍有 502 窗口」）"
+else
+  ok "没有被误判成老形态"
+fi
+
+echo "== 34.24 socket 单元在跑但没 enable ⇒ 警告（不中止，重启机器才出事）=="
+setup_sandbox
+export STUB_SOCKET_DISABLED=1
+OUT=$(run_script); RC=$?
+unset STUB_SOCKET_DISABLED
+if [[ "$RC" == "0" ]]; then
+  ok "没有因为「没 enable」中止发布（现在能跑，问题在下次开机）"
+else
+  no "把「没 enable」当成致命闸（RC=${RC}）—— 那是一次没必要的停发"
+fi
+if grep -q "没有 enable" <<<"$OUT"; then
+  ok "警告了「socket 单元没 enable，机器重启后不会自己起来」"
+else
+  no "没说「没 enable」这件事 —— 下次开机服务起不来，没人知道为什么"
+fi
+
+echo "== 34.25 这一次发布自己迁了库、重启失败 ⇒ 必须说「库没有回退 + 不要直接重启」=="
+setup_sandbox
+export STUB_RESTART_RC=1
+OUT=$(run_script); RC=$?
+unset STUB_RESTART_RC
+if [[ "$RC" != "0" ]]; then
+  ok "重启失败以非零退出（${RC}）"
+else
+  no "重启失败却返回成功"
+fi
+if grep -q "没有回退" <<<"$OUT"; then
+  ok "明确说明「库已迁移但没有回退」"
+else
+  no "没有说明库的状态（运维会以为库也退回去了）"
+fi
+if grep -q "不要直接重启服务" <<<"$OUT"; then
+  ok "明确警告「不要直接重启服务」（上一版代码拒绝在新 schema 上启动）"
+else
+  no "没有警告重启的风险"
+fi
+
+echo "== 34.26 --fd 号不是 3 ⇒ 中止并说清「fd 号必须是 3」=="
+setup_sandbox
+cat > "$DEPDIR/units/cwq-api.service" <<'UNIT'
+[Unit]
+Description=沙箱桩：fd 号写错了
+
+Requires=cwq-api.socket
+After=cwq-api.socket
+
+[Service]
+Type=simple
+ExecStart=/opt/cwq/backend/.venv/bin/python scripts/start_server.py --server uvicorn --fd 4
+UNIT
+OUT=$(run_script); RC=$?
+if service_touched; then
+  no "fd 号是错的却重启了服务 —— 起来也是起不来的"
+else
+  ok "没有碰服务"
+fi
+if [[ "$RC" != "0" ]]; then
+  ok "以非零退出（${RC}）"
+else
+  no "却返回成功"
+fi
+if grep -q "fd 号必须是 3" <<<"$OUT"; then
+  ok "明确指出 fd 号必须是 3（systemd 的 LISTEN_FDS 约定）"
+else
+  no "没说清 fd 号必须是 3 —— 运维会以为「老形态」而已"
+fi
+
+echo "== 34.27 service 用 --fd，但 socket 单元根本没装 ⇒ 中止 =="
+setup_sandbox
+rm -f "$DEPDIR/units/cwq-api.socket"
+OUT=$(run_script); RC=$?
+if service_touched; then
+  no "socket 单元不存在却重启了服务（Requires 指向不存在的单元 ⇒ 起不来）"
+else
+  ok "没有碰服务"
+fi
+if [[ "$RC" != "0" ]]; then
+  ok "以非零退出（${RC}）"
+else
+  no "却返回成功"
+fi
+if grep -q "找不到已安装的" <<<"$OUT"; then
+  ok "说清了是「socket 单元没装」（不是「老形态」）"
+else
+  no "没说清 socket 单元没装"
+fi
+
+echo "== 34.28 socket 单元里有两条 ListenStream ⇒ 中止（fd 3 可能不是它）=="
+setup_sandbox
+cat > "$DEPDIR/units/cwq-api.socket" <<'UNIT'
+[Socket]
+ListenStream=127.0.0.1:8000
+ListenStream=127.0.0.1:8001
+UNIT
+OUT=$(run_script); RC=$?
+if service_touched; then
+  no "fd 3 可能指向另一个套接字却重启了服务（请求永远等不到应答）"
+else
+  ok "没有碰服务"
+fi
+if [[ "$RC" != "0" ]]; then
+  ok "以非零退出（${RC}）"
+else
+  no "却返回成功"
+fi
+if grep -q "恰好一条 ListenStream" <<<"$OUT"; then
+  ok "说清了必须是恰好一条 ListenStream（fd 3 是第一个）"
+else
+  no "没说清 ListenStream 只能有一条"
 fi
 
 echo

@@ -511,12 +511,12 @@ def _nginx_keepalive() -> int:
 
 
 def test_在途请求上限必须盖得住nginx的keepalive():
-    """``--limit-concurrency`` 数的是**开着的 socket**，不是「在途请求」。
+    """``--limit-concurrency`` 数**开着的 socket 与在途请求**，两份各算各的。
 
-    uvicorn 的判据是 ``len(self.connections) >= limit``（h11_impl.py），
-    而空闲的 keep-alive 连接照样留在那个集合里。nginx 上游配了
-    ``keepalive 4``，也就是说**常态**就有 4 条连接挂着 —— 上限低于它，
-    一波突发之后正常请求直接被回 503，而且看起来像「服务挂了」。
+    uvicorn 的判据是 ``len(self.connections) >= limit or len(self.tasks) >= limit``
+    （h11_impl.py），空闲的 keep-alive 连接照样留在 connection 那一份里。
+    nginx 上游配了 ``keepalive 4``，也就是说**常态**就有 4 条连接挂着 ——
+    上限低于它，一波突发之后正常请求直接被回 503，而且看起来像「服务挂了」。
 
     这条原来断言的是反方向（「不得超过每 worker 的连接上限 10」），
     并在 2026-11-08 把默认值从 32 压到了 10。压错了：数据库那一侧的保护
@@ -549,7 +549,8 @@ def test_空闲上游连接不能占满uvicorn的socket名额():
     的空闲连接都落在同一个 uvicorn worker 上**。
 
     那个 worker 的名额被空闲连接吃光 → 新连接直接被回 503
-    （uvicorn 判的是 ``len(self.connections) >= limit``，空闲 keep-alive
+    （uvicorn 判的是 ``len(self.connections) >= limit or len(self.tasks) >= limit``，
+    空闲 keep-alive
     连接照样占名额），现象像「服务挂了」。
 
     **这不是理论**：生产日志里 29 条 503 中有 **21 条**是这种 19 字节的

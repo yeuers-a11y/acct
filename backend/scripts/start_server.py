@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import os
 import secrets
+import socket
 import sys
 import time
 
@@ -45,9 +46,11 @@ def launch_command(mode, *, host, port, workers, fd=None):
     # ---- 护栏参数（2026-10-24 性能审计给 1.6 GB 生产机加的）----
     #
     # --limit-concurrency
-    #   **它数的是「开着的 socket」，不是「在途请求」。** uvicorn 的实现是
-    #   ``len(self.connections) >= limit``，而 ``connection_made`` 一进来
-    #   就登记 —— **空闲的 keep-alive 连接照样占名额**。上游 nginx 配了
+    #   **它数两样东西：开着的 socket、在途请求，各自都算名额。** uvicorn 的
+    #   判据是 ``len(self.connections) >= limit or len(self.tasks) >= limit``
+    #   （h11_impl.py）—— 任一份超了就直接回 503。``connection_made`` 一进来
+    #   就登记 connection，请求进来又占一个 task，所以**空闲的 keep-alive
+    #   连接照样占名额**。上游 nginx 配了
     #   ``keepalive 4``（deploy/nginx/*.conf，2026-11-12 从 32 收到 8，
     #   同一天再收到 4），所以这个上限必须**不低于**那个空闲池，
     #   否则一波突发之后，挂在池里的空闲连接会把正常请求打成 503。
@@ -176,6 +179,36 @@ def restart_environment(workers):
     return env
 
 
+def _enable_tcp_nodelay(fd: int) -> None:
+    """在继承来的监听套接字上打开 TCP_NODELAY（socket 激活那条路）。
+
+    **为什么需要它**：uvicorn 自己 bind 的时候，uvloop 给每条 accept 出来的
+    连接建的是 TCPTransport，而 TCPTransport 的构造里带一句
+    ``uv_tcp_nodelay(handle, 1)``（uvloop/handles/tcp.pyx）。走 ``--fd`` 时，
+    uvicorn 的 bind_socket() 把地址族写死成 AF_UNIX
+    （``socket.fromfd(self.fd, socket.AF_UNIX, socket.SOCK_STREAM)``），
+    uvloop 于是建 **UnixTransport** —— 那条路上**没有任何人设 NODELAY**，
+    连接的 Nagle 行为就停在「内核默认值」（开着）。
+
+    Linux 的 accept 会从监听套接字**继承** TCP_NODELAY，所以在监听套接字上
+    设一次就够了（继承这一点在 Debian 上实测过：listener=1 → accepted=1）。
+
+    **不是 TCP 套接字时静默跳过**（setsockopt 会报错）：那不是我们要管的情况。
+    """
+    try:
+        # 用 os.dup 而不是 socket.socket(fileno=fd)：后者会**接管** fd 的所有权，
+        # 关闭 socket 时顺带把 fd 关掉 —— 那个 fd 是 systemd 交给 uvicorn 的，
+        # 关掉它服务就起不来了。dup 出来的是同一个套接字（新 fd），
+        # 设选项对原 fd 一样生效（socket 选项属于套接字，不属于 fd）。
+        sock = socket.socket(fileno=os.dup(fd))
+        try:
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        finally:
+            sock.close()
+    except OSError:
+        pass
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--server', choices=['uvicorn', 'gunicorn'], default='uvicorn')
@@ -192,6 +225,8 @@ def main():
         # 里没装（只在镜像里由 requirements.lock 装）；这是刻意的，别在本地
         # 补装它。这个兜底值等那条路修好后才有意义。
         workers = args.workers if args.workers is not None else int(os.environ.get('CWQ_API_WORKERS', '4'))
+        if args.fd is not None:
+            _enable_tcp_nodelay(args.fd)
         command = launch_command(args.server, host=args.host, port=args.port,
                                  workers=workers, fd=args.fd)
     except ValueError as exc:
