@@ -18,6 +18,8 @@ from app.accounting.periods import (
     batch_unclose,
     carry_forward_profit,
     close_period,
+    preview_carry_forward,
+    preview_close,
     preview_unclose,
     year_end_carry,
 )
@@ -430,6 +432,110 @@ def test_反结账预览(db, book, periods, admin_user, make_voucher):
     assert p["periods"] == ["2026-01"]
     assert p["total_vouchers"] == 2
     assert p["will_unpost_vouchers"] == 2
+    # 第二阶段：完整期间链 + 实际凭证清单（不只给计数）
+    chain = p["period_chain"]
+    assert len(chain) == 1
+    assert chain[0]["period"] == "2026-01" and chain[0]["locked"] is True
+    assert len(chain[0]["will_unpost"]) == 2
+    assert {v["voucher_no"] for v in chain[0]["will_unpost"]} == {
+        v.voucher_no for v in db.scalars(
+            select(Voucher).where(Voucher.period_id == periods[1].id)).all()}
+
+
+# --------------------------------------------------------------------- 第二阶段预览
+
+
+def test_结转损益预览与执行同源_重复结转也不写库(
+        db, book, periods, admin_user, make_voucher):
+    """预览与执行给同一份金额；已有旧结转凭证时预览也要显示删旧建新后的数。"""
+    make_voucher("2026-01-10", dr=[("1002", 5000, "租金")],
+                 cr=[("5001", 5000, "租金")], posted=True)
+    make_voucher("2026-01-15", dr=[("560206", 800, "水电")],
+                 cr=[("1002", 800, "水电")], posted=True)
+
+    before = db.scalar(
+        select(func.count()).select_from(Voucher).where(Voucher.book_id == book.id))
+    preview = preview_carry_forward(db, book.id, periods[1])
+    assert preview["blocked_reason"] is None
+    assert len(preview["vouchers"]) == 2
+    # 预览不删旧、不发号、不落库
+    assert db.scalar(
+        select(func.count()).select_from(Voucher).where(Voucher.book_id == book.id)) == before
+
+    first = carry_forward_profit(db, book.id, periods[1], admin_user)
+    assert [tuple(x) for x in preview["income"]] == first["income"]
+    assert [tuple(x) for x in preview["expense"]] == first["expense"]
+
+    # 第二次结转：预览要按「删掉旧结转凭证之后」的余额算，不能算成 0
+    again = preview_carry_forward(db, book.id, periods[1])
+    assert again["blocked_reason"] is None
+    assert [v["voucher_no"] for v in again["existing_vouchers"]] == first["vouchers"]
+    assert [tuple(x) for x in again["income"]] == first["income"]
+    assert [tuple(x) for x in again["expense"]] == first["expense"]
+
+    second = carry_forward_profit(db, book.id, periods[1], admin_user)
+    assert second["income"] == first["income"]
+    assert second["expense"] == first["expense"]
+
+
+def test_结转损益预览被上一期未结账挡住(db, book, periods, make_voucher):
+    make_voucher("2026-02-10", dr=[("1002", 100, "x")],
+                 cr=[("5001", 100, "x")], posted=False)
+    p = preview_carry_forward(db, book.id, periods[2])
+    assert p["blocked_reason"] and "2026-01 还没结账" in p["blocked_reason"]
+    assert p["vouchers"] == []
+
+
+def test_结账预览给出完整链与自动记账清单(
+        db, book, periods, admin_user, make_voucher):
+    v = make_voucher("2026-01-10", dr=[("1001", 100, "x")], cr=[("1002", 100, "x")])
+    p = preview_close(db, book.id, periods[1])
+    assert p["blocked_reason"] is None
+    assert p["will_lock_periods"] == ["2026-01"]
+    assert p["auto_posted_count"] == 1
+    assert p["period_chain"][0]["will_auto_post"] == [
+        {"id": v.id, "voucher_no": v.voucher_no}]
+    # 预览不记账、不锁期间
+    db.refresh(v)
+    assert v.status == "UNPOSTED"
+    assert db.get(Period, periods[1].id).locked is False
+
+    r = close_period(db, periods[1], admin_user)
+    assert r["auto_posted"] == 1
+    db.refresh(v)
+    assert v.status == "POSTED"
+
+
+def test_结账预览挡住空期间(db, book, periods):
+    p = preview_close(db, book.id, periods[1])
+    assert p["blocked_reason"] and "没有任何凭证" in p["blocked_reason"]
+    assert db.get(Period, periods[1].id).locked is False
+
+
+def test_结账预览按执行口径看到未记账损益(
+        db, book, periods, admin_user, make_voucher):
+    """执行会先自动记账再查损益；预览不能因为凭证还没记账就放过。"""
+    make_voucher("2026-01-10", dr=[("1002", 100, "x")], cr=[("5001", 100, "x")],
+                 posted=False)
+    p = preview_close(db, book.id, periods[1])
+    assert p["blocked_reason"] and "结转损益" in p["blocked_reason"]
+    with pytest.raises(ValueError, match="结转损益"):
+        close_period(db, periods[1], admin_user)
+    assert db.get(Period, periods[1].id).locked is False
+
+
+def test_结转损益commit_False由调用方回滚(db, book, periods, admin_user, make_voucher):
+    make_voucher("2026-01-10", dr=[("1002", 100, "x")],
+                 cr=[("5001", 100, "x")], posted=True)
+    carry_forward_profit(db, book.id, periods[1], admin_user, commit=False)
+    assert db.scalar(
+        select(func.count()).select_from(Voucher).where(
+            Voucher.book_id == book.id, Voucher.source == "CARRY_FORWARD")) == 1
+
+    db.rollback()
+    assert db.scalar(
+        select(func.count()).select_from(Voucher).where(
+            Voucher.book_id == book.id, Voucher.source == "CARRY_FORWARD")) == 0
 
 
 def test_反结账后凭证回到未记账且可再记账(db, book, periods, admin_user, make_voucher):

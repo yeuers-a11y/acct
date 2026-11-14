@@ -32,8 +32,8 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Optional
 
-from sqlalchemy import (CheckConstraint, DateTime, ForeignKey, Index, Integer,
-                        String, Text, UniqueConstraint)
+from sqlalchemy import (Boolean, CheckConstraint, DateTime, ForeignKey, Index,
+                        Integer, String, Text, UniqueConstraint)
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -54,6 +54,8 @@ PROPOSAL_STATUSES = (
 
 #: 当前冻结载荷的格式版本。载荷结构变了就 +1，旧提案仍按旧版本读。
 PROPOSAL_FORMAT_VERSION = 1
+#: 第二阶段动作提案的格式版本（严格动作联合、服务端密码策略）。
+ACCOUNTING_PROPOSAL_FORMAT_VERSION = 2
 
 
 class McpProposal(Base, TimestampMixin):
@@ -88,10 +90,21 @@ class McpProposal(Base, TimestampMixin):
     source_token_name: Mapped[str] = mapped_column(
         String(64), default="", nullable=False)
 
-    period_id: Mapped[int] = mapped_column(
-        ForeignKey("period.id", ondelete="CASCADE"), nullable=False)
+    period_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("period.id", ondelete="CASCADE"), nullable=True)
     #: ``YYYY-MM``。冗余在提案行上，列表/详情不必再 join period。
-    period_code: Mapped[str] = mapped_column(String(16), nullable=False)
+    #: 纯科目提案没有单一期间，这里为空串。
+    #: 只有 ORM 侧的 ``default``：库里的列（0055）没写过 server_default，
+    #: 在这里声明一个只存在于模型里的默认值，会让模型与迁移出来的库对不上。
+    period_code: Mapped[str] = mapped_column(String(16), default="", nullable=False)
+    #: 动作族（第二阶段）；首期凭证新增/修改为 ``VOUCHER_EDIT`` / NULL。
+    action_family: Mapped[Optional[str]] = mapped_column(String(32))
+    #: 第二阶段由服务端计算的密码复核要求；首期行迁移后默认 TRUE。
+    requires_password: Mapped[bool] = mapped_column(
+        Boolean, default=True, nullable=False, server_default="true")
+    #: 为什么需要密码（纯文本，绑定预览摘要）。
+    password_reason: Mapped[str] = mapped_column(
+        Text, default="", nullable=False, server_default="")
 
     idempotency_key: Mapped[str] = mapped_column(String(128), nullable=False)
     #: 规范化请求的 SHA-256（不含 idempotency_key 本身）。同键不同载荷据此报冲突。
@@ -127,3 +140,8 @@ class McpProposal(Base, TimestampMixin):
     #: 实际确认人（快照）。首期只会是 owner 本人。
     confirmed_by: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     confirmed_user_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    #: 这一份是**AI 直接执行**的：服务端判定该动作免身份验证，没有等人确认
+    #: 就落库了。回答「这笔改动谁拍板」时看它 —— TRUE = AI 直接执行，
+    #: FALSE = 本人复核密码后确认。
+    executed_directly: Mapped[bool] = mapped_column(
+        Boolean, default=False, nullable=False, server_default="false")

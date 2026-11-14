@@ -198,7 +198,7 @@ export function plainEntry(entry) {
   const direction = String(entry.direction || '').toUpperCase()
   return {
     subject: entry.subject_name || entry.subject_code || '未指定科目',
-    dir: direction === 'CREDIT' ? '贷方' : '借方',
+    dir: direction === 'CREDIT' ? '贷' : '借',
     amount: amountText(entry.amount),
     red: isRedAmount(entry.amount),
     summary: entry.summary || '',

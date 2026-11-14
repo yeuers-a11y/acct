@@ -444,6 +444,8 @@ def rotate_token(db: Session, row: McpToken, *,
     # **显式继承**。``getattr`` 的兜底是「列还没落时按关闭处理」—— 提案能力
     # 默认必须是关的，缺列时静默放行才是事故。
     new_row.can_propose_changes = bool(getattr(row, "can_propose_changes", False))
+    new_row.can_propose_accounting_changes = bool(
+        getattr(row, "can_propose_accounting_changes", False))
     db.flush()
     return new_row, plain
 
@@ -470,6 +472,27 @@ def token_can_propose(db: Session, token_id: Optional[int],
     if not row.enabled or row.revoked_at is not None or row.grace_until is not None:
         return False
     if not getattr(row, "can_propose_changes", False):
+        return False
+    user = db.get(SysUser, row.user_id)
+    return user is not None and bool(user.active)
+
+
+def token_can_propose_accounting(db: Session, token_id: Optional[int],
+                                 owner_user_id: int) -> bool:
+    """这枚令牌**现在**能不能提第二阶段账务变更提案。
+
+    与 :func:`token_can_propose` 同一套强谓词，只把能力位换成
+    ``can_propose_accounting_changes``。两个能力位**互不蕴含**：首期凭证
+    提案能力不会隐式扩成第二阶段，只开第二阶段也不会放开首期动作。
+    """
+    if token_id is None:
+        return False
+    row = db.get(McpToken, token_id)
+    if row is None or row.user_id != owner_user_id:
+        return False
+    if not row.enabled or row.revoked_at is not None or row.grace_until is not None:
+        return False
+    if not getattr(row, "can_propose_accounting_changes", False):
         return False
     user = db.get(SysUser, row.user_id)
     return user is not None and bool(user.active)
@@ -504,6 +527,29 @@ def require_propose_capability(db: Session, principal: McpPrincipal) -> McpToken
                 "（请本人在「外部拓展」页为这枚密钥开启）")
     if not token_can_propose(db, principal.token_id, principal.user_id):
         raise McpForbiddenError("该 MCP 密钥当前不能提出修改提案")
+    return row
+
+
+def require_accounting_propose_capability(db: Session,
+                                          principal: McpPrincipal) -> McpToken:
+    """MCP 侧对第二阶段账务变更提案的 fail-closed 前置筛。
+
+    权威判据仍在领域层（:func:`token_can_propose_accounting`），这里只是
+    在链路最前面给出可读原因。
+    """
+    row = db.get(McpToken, principal.token_id)
+    if row is not None and row.user_id == principal.user_id:
+        if not row.enabled:
+            raise McpForbiddenError("该 MCP 密钥当前不能提出账务变更提案")
+        if row.revoked_at is not None or row.grace_until is not None:
+            raise McpForbiddenError(
+                "该 MCP 密钥已被吊销或处于轮换宽限期内，不能提出账务变更提案")
+        if not getattr(row, "can_propose_accounting_changes", False):
+            raise McpForbiddenError(
+                "该 MCP 密钥没有「提出账务变更提案」的能力"
+                "（请本人在「外部拓展」页为这枚密钥开启）")
+    if not token_can_propose_accounting(db, principal.token_id, principal.user_id):
+        raise McpForbiddenError("该 MCP 密钥当前不能提出账务变更提案")
     return row
 
 

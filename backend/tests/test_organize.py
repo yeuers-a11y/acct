@@ -9,6 +9,8 @@ from sqlalchemy import select
 from app.accounting.organize import (
     PAYMENT,
     build_income_lookup,
+    delete_blocked_reason,
+    preview_organize,
     RECEIPT,
     TRANSFER,
     apply_organize,
@@ -708,3 +710,71 @@ def test_RENUM_插入凭证后不破坏时序(db, book, periods, subjects, admin
     final = {v.id: v.voucher_no for v in db.scalars(
         select(Voucher).where(Voucher.book_id == book.id)).all()}
     assert final[inserted.id] == "记0002", f"插入的凭证应留在 记0002，实际 {final[inserted.id]}"
+
+
+# --------------------------------------------------------------------- 第二阶段整理/删除预览
+
+
+def test_整理预览与执行同一份映射且不落库(db, book, periods, subjects, admin_user):
+    a = _mk(db, book, admin_user, subjects, "2026-01-05", no="记0001")
+    b = _mk(db, book, admin_user, subjects, "2026-01-06", no="记0003")
+    before = _nos(db, book)
+
+    p = preview_organize(db, book_id=book.id, period_id=periods[1].id,
+                         strategy="RENUM")
+    assert p["locked"] is False and p["blocked_reason"] is None
+    mapping = {c["voucher_id"]: (c["old_no"], c["new_no"]) for c in p["changes"]}
+    assert mapping[a.id] == ("记0001", "记0001")
+    assert mapping[b.id] == ("记0003", "记0002")
+    assert _nos(db, book) == before, "预览不能改号"
+
+    apply_organize(db, book_id=book.id, user=admin_user,
+                   period_id=periods[1].id, strategy="RENUM")
+    assert sorted(_nos(db, book)) == [(a.id, "记0001"), (b.id, "记0002")]
+
+
+def test_整理预览拒绝整账套隐式整理(db, book):
+    with pytest.raises(ValueError, match="单个期间"):
+        preview_organize(db, book_id=book.id, period_id=None)
+
+
+def test_删除预览与死路判据同源(db, book, admin_user, make_voucher):
+    from app.accounting.vouchers import preview_delete_vouchers
+
+    v1 = make_voucher("2026-01-05", dr=[("1001", 10, "x")],
+                      cr=[("5001", 10, "x")], voucher_no="记0001")
+    v2 = make_voucher("2026-01-06", dr=[("1001", 10, "x")],
+                      cr=[("5001", 10, "x")], voucher_no="记0002")
+    make_voucher("2026-01-07", dr=[("1001", 10, "x")],
+                 cr=[("5001", 10, "x")], voucher_no="记0003", posted=True)
+
+    # 删未记账的 记0002：整理之后 记0002 仍然空着（已记账的 记0003 占着上限）
+    bad = preview_delete_vouchers(db, book.id, [v2.id])
+    assert bad["deletable"] is False
+    assert bad["gap_impact"][0]["gaps_after"] == ["记0002"]
+    assert bad["gap_impact"][0]["stuck"] == ["记0002"]
+    assert bad["blocked_reason"] == delete_blocked_reason(db, book.id, [v2])
+    assert "整理凭证" in bad["blocked_reason"]
+    assert db.get(Voucher, v2.id) is not None, "预览不能删行"
+
+    # 删未记账的 记0001：整理能把 记0002 压成 记0001，号段补得回来
+    ok = preview_delete_vouchers(db, book.id, [v1.id])
+    assert ok["deletable"] is True
+    assert ok["gap_impact"][0]["stuck"] == []
+    assert ok["gap_impact"][0]["fixable"] == ["记0001"]
+    snap = ok["vouchers"][0]["snapshot"]
+    assert snap["voucher_no"] == "记0001"
+    assert [e["subject_code"] for e in snap["entries"]] == ["1001", "5001"]
+
+
+def test_整理commit_False由调用方回滚(db, book, periods, subjects, admin_user):
+    _mk(db, book, admin_user, subjects, "2026-01-05", no="记0001")
+    b = _mk(db, book, admin_user, subjects, "2026-01-06", no="记0003")
+
+    apply_organize(db, book_id=book.id, user=admin_user,
+                   period_id=periods[1].id, strategy="RENUM", commit=False)
+    db.expire_all()
+    assert db.get(Voucher, b.id).voucher_no == "记0002"
+
+    db.rollback()
+    assert db.get(Voucher, b.id).voucher_no == "记0003"

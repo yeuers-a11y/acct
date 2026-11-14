@@ -114,8 +114,8 @@ def test_create_freezes_preview_and_writes_no_business_data(
     assert db.scalar(select(McpProposal).where(McpProposal.id == out["id"]))
 
 
-def test_capability_is_off_by_default_and_strongly_checked(db, book, subjects,
-                                                           admin_user):
+def test_capability_flag_off_and_grace_period_are_checked(db, book, subjects,
+                                                          admin_user):
     off = _token(db, admin_user, can_propose=False)
     assert off.can_propose_changes is False
     with pytest.raises(McpForbiddenError):

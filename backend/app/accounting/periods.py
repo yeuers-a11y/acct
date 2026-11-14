@@ -29,10 +29,10 @@ from typing import Optional
 
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 
 from app.accounting import organize as svc_organize
-from app.accounting.audit_helper import log
+from app.accounting.audit_helper import log, voucher_snapshot
 from app.accounting.util import ZERO, money, period_label
 from app.ledger.engine import LedgerEngine
 from app.models import (
@@ -475,6 +475,116 @@ def current_accounting_year(db: Session, book: Book) -> int:
 # --------------------------------------------------------------------- 结账
 
 
+def _chain_rows(db: Session, target: Period, *, lock: bool) -> list:
+    """结账链的期间行（目标期及之前全部期间），按 ord 升序。
+
+    ``lock=True`` 时 ``FOR UPDATE`` 一次锁住整条链 —— 结账与预览共用同一份
+    期间选择，预览不锁。
+    """
+    stmt = (
+        select(Period.id, Period.locked, Period.version)
+        .where(Period.book_id == target.book_id, Period.ord <= target.ord)
+        .order_by(Period.ord)
+    )
+    if lock:
+        stmt = stmt.with_for_update()
+    return db.execute(stmt).all()
+
+
+def _load_chain(db: Session, fresh: dict[int, tuple[bool, int]]) -> list[Period]:
+    """一条查询补齐整条链的 ORM 对象，并用库里的值覆盖会话里的旧值。"""
+    return list(db.scalars(
+        select(Period)
+        .where(Period.id.in_(list(fresh)))
+        .order_by(Period.ord)
+        .execution_options(populate_existing=True)
+    ).all())
+
+
+def _voucher_counts(db: Session, period_ids: list[int]) -> dict[int, int]:
+    if not period_ids:
+        return {}
+    return dict(
+        db.execute(
+            select(Voucher.period_id, func.count())
+            .where(Voucher.period_id.in_(period_ids))
+            .group_by(Voucher.period_id)
+        ).all()
+    )
+
+
+def _cross_year_error(chain_years: list[int]) -> str:
+    first_year, last_year = chain_years[0], chain_years[-1]
+    return (
+        f"结账链跨了年度（{'、'.join(str(y) for y in chain_years)}），已停止结账："
+        f"级联结账会把 {first_year} 年的期间一起锁上，而每个年度的科目表是两套 —— "
+        f"跨年的损益结平校验会拿错科目表算，等于没校验。"
+        f"请先结完上一年度（{first_year} 年）的全部期间，再结 {last_year} 年的期间。"
+    )
+
+
+def _empty_periods_error(empty: list[Period]) -> str:
+    return (
+        f"{'、'.join(p.code for p in empty)} 没有任何凭证，不能结账。"
+        "结账会把这些月份一起锁上，而期间一锁，补凭证就得反结账"
+        "（连带把后面已经结好的月份全部退回）。"
+        "请确认这些月份是不是漏录了；若确实没有业务，"
+        "请录入凭证（哪怕只是一张说明凭证）后再结账。"
+    )
+
+
+def _switched_off_error(switched_off: list[str]) -> str:
+    return (
+        "以下损益科目的「结转」是关着的，余额搬不进「本年利润」，"
+        "结账后资产负债表会不平：\n" + "\n".join(switched_off)
+        + "\n损益类科目必须参与结转。请把这些科目的「结转」打开"
+        "（新增的科目默认就是打开的），再做一次「结转损益」，然后结账。"
+    )
+
+
+def _unsettled_error(unsettled: list[str]) -> str:
+    return (
+        "以下期间还没做「结转损益」，损益科目有余额，不能结账：\n"
+        + "\n".join(unsettled)
+    )
+
+
+def _profit_settle_blockers(db: Session, target: Period,
+                            pending: list[Period], *,
+                            include_unposted: bool = False) -> tuple[list[str], list[str]]:
+    """链上每一期的损益结平校验（**只读**）。返回 ``(switched_off, unsettled)``。
+
+    结账与 ``preview_close`` 共用；科目表按**被校验期间自己的年度**取。
+    ``carry_forward`` 只决定结转搬不搬，不决定结账查不查 —— 后者是结账的
+    根本职责（2026-11-10 生产事故）。
+
+    ``include_unposted`` 只给预览用：结账执行会先把未记账凭证自动记账，
+    预览还没有那一步，必须用「含未记账」口径才能与执行看到同一份余额。
+    """
+    chain_years = sorted({p.year for p in pending})
+    by_year: dict[int, list[Subject]] = {
+        year: profit_leaf_subjects(db, target.book_id, year)
+        for year in chain_years
+    }
+    subject_ids = sorted({s.id for subs in by_year.values() for s in subs})
+    eng = LedgerEngine.for_ledger(
+        db, target.book_id, include_unposted=include_unposted)
+    eng.compute(subject_ids, max(p.ord for p in pending))
+    unsettled, switched_off = [], []
+    for p in pending:
+        residual, off = [], []
+        for s in by_year[p.year]:
+            if abs((f := eng.figures(s.id, p.ord)).closing) <= ZERO:
+                continue
+            row = f"{s.code} {s.name} 余额 {f.closing}"
+            (residual if s.carry_forward else off).append(row)
+        if residual:
+            unsettled.append(f"{p.code}：{'，'.join(residual)}")
+        if off:
+            switched_off.append(f"{p.code}：{'，'.join(off)}")
+    return switched_off, unsettled
+
+
 def close_period(db: Session, period: Period, user: SysUser, auto_post: bool = True,
                  commit: bool = True, expected_version: int | None = None) -> dict:
     """关闭指定期间，并顺带关闭其之前所有未结账期间。
@@ -486,12 +596,13 @@ def close_period(db: Session, period: Period, user: SysUser, auto_post: bool = T
 
     **一张凭证都没有的期间结不了账**，没有旁路 —— 理由与后果见下面那道闸门。
     """
-    # P1-19：locked 与 version 都从**库里**读，不读传入对象上的旧值。
-    target, locked_now, version_now = _fresh_period(db, period.id)
-    assert_version(expected_version, version_now, target.code)
-    if locked_now:
-        raise ValueError(f"{target.code} 已经结账")
-
+    # **先锁整条链（ord 升序），再读目标期的现值** —— 目标期就在链里，
+    # 链锁上了它也就锁上了。
+    #
+    # 顺序不能反：全项目的期间锁都是 ord 升序（整理、结转、记账、
+    # MCP 直接执行都是按升序），唯独这里「先锁目标期、再锁链」是反的 ——
+    # 两条路同时动一个账套时各自攥着对方要等的那把锁 → PostgreSQL 死锁。
+    #
     # 锁链上每一期。列查询拿 locked / version：identity map 里可能是别人读进来
     # 的旧值，直接读属性会把「别人已经结过了」当成没结过。
     #
@@ -499,12 +610,12 @@ def close_period(db: Session, period: Period, user: SysUser, auto_post: bool = T
     # 锁一直持有到事务结束（不是到这条语句结束）。所以下面那条补 ORM 对象的
     # 查询不需要（也不能）再加 ``with_for_update()``：同一事务里对同一批行
     # 重复加锁只会自查自锁，那是另一种死锁。
-    chain_rows = db.execute(
-        select(Period.id, Period.locked, Period.version)
-        .where(Period.book_id == target.book_id, Period.ord <= target.ord)
-        .order_by(Period.ord)
-        .with_for_update()
-    ).all()
+    chain_rows = _chain_rows(db, period, lock=True)
+    # P1-19：locked 与 version 都从**库里**读，不读传入对象上的旧值。
+    target, locked_now, version_now = _fresh_period(db, period.id)
+    assert_version(expected_version, version_now, target.code)
+    if locked_now:
+        raise ValueError(f"{target.code} 已经结账")
     fresh = {r[0]: (bool(r[1]), int(r[2])) for r in chain_rows}
     # 一条查询补齐整条链的 ORM 对象，替代原来逐个 ``db.get`` 的 N 次往返
     # （十年账套结一次 12 月就是 24 次）。
@@ -516,12 +627,7 @@ def close_period(db: Session, period: Period, user: SysUser, auto_post: bool = T
     #
     # 也正因为 populate_existing 是「用库里的值盖掉会话里的」，这一句必须待在
     # 任何期间写入之前 —— 放在上锁循环之后就变成拿自己刚写的值盖自己。
-    chain = list(db.scalars(
-        select(Period)
-        .where(Period.id.in_(list(fresh)))
-        .order_by(Period.ord)
-        .execution_options(populate_existing=True)
-    ).all())
+    chain = _load_chain(db, fresh)
 
     # 整条链都要先过一遍「整理就绪」：断号、时序不对的月份一旦封进历史，
     # 纸质凭证按号装订就跟系统对不上，再想改只能作废重记。
@@ -550,15 +656,9 @@ def close_period(db: Session, period: Period, user: SysUser, auto_post: bool = T
     # 那张凭证本身就是「这个月我看过、是空的」的记录。
     #
     # 一条 group by 拿到链上各期的凭证数，不是一期一条。
-    counts: dict[int, int] = {}
-    if to_lock:
-        counts = dict(
-            db.execute(
-                select(Voucher.period_id, func.count())
-                .where(Voucher.period_id.in_([p.id for p in to_lock]))
-                .group_by(Voucher.period_id)
-            ).all()
-        )
+    # 一条 group by 拿到链上各期的凭证数，不是一期一条。
+    counts: dict[int, int] = _voucher_counts(
+        db, [p.id for p in to_lock]) if to_lock else {}
     # ---- 跨年链：显式拒绝（审查修复）----------------------------------
     #
     # 级联结账的链是「ord <= 被结那一期的全部未结账期间」，而 **ord 跨年度
@@ -580,23 +680,11 @@ def close_period(db: Session, period: Period, user: SysUser, auto_post: bool = T
     # 用户才不会以为「补几张凭证就能跨年结账」。
     chain_years = sorted({p.year for p in to_lock})
     if len(chain_years) > 1:
-        first_year, last_year = chain_years[0], chain_years[-1]
-        raise ValueError(
-            f"结账链跨了年度（{'、'.join(str(y) for y in chain_years)}），已停止结账："
-            f"级联结账会把 {first_year} 年的期间一起锁上，而每个年度的科目表是两套 —— "
-            f"跨年的损益结平校验会拿错科目表算，等于没校验。"
-            f"请先结完上一年度（{first_year} 年）的全部期间，再结 {last_year} 年的期间。"
-        )
+        raise ValueError(_cross_year_error(chain_years))
 
     empty = [p for p in to_lock if not counts.get(p.id)]
     if empty:
-        raise ValueError(
-            f"{'、'.join(p.code for p in empty)} 没有任何凭证，不能结账。"
-            "结账会把这些月份一起锁上，而期间一锁，补凭证就得反结账"
-            "（连带把后面已经结好的月份全部退回）。"
-            "请确认这些月份是不是漏录了；若确实没有业务，"
-            "请录入凭证（哪怕只是一张说明凭证）后再结账。"
-        )
+        raise ValueError(_empty_periods_error(empty))
 
     auto_closed, auto_posted = [], 0
     pending = []
@@ -612,7 +700,6 @@ def close_period(db: Session, period: Period, user: SysUser, auto_post: bool = T
     # 科目上没人结走。结转损益是按**本年累计**算的，12 月那张凭证会把 11 月
     # 的收入一并扫进本年利润，于是 11 月的钱出现在 12 月的凭证里，
     # 两边都「结账成功」，账面却已经错了，而且再也查不出来是谁动的手。
-    eng = LedgerEngine.for_ledger(db, target.book_id)
     # 结账校验取的是**「要结转的末级科目」**—— 与结转损益用的是**同一个
     # helper**（``carry_forward_subjects``，审计 P1-1 / P1-2）。以前这里是
     # 另写一份（不排除本年利润、也不看 category），两份口径不一致的直接
@@ -621,55 +708,15 @@ def close_period(db: Session, period: Period, user: SysUser, auto_post: bool = T
     # 不过滤 active：停用 ≠ 删除。一个挂着余额的停用损益科目若被过滤掉，
     # 就能被直接结过去 —— 期间锁了、损益却留在科目上跨年，而且没有任何报错。
     #
-    # ---- 科目表按**被校验期间自己的年度**取（审查修复）----------------
-    # 科目表每个年度各有一份，而结平校验要问的是「**这一期**的损益科目在
-    # **这一期**还剩多少余额」。以前这里只取 ``target.year`` 那一套 ——
-    # 链上跨年的那些期间（虽然现在已经被上面那道闸挡住了）会拿到**另一年
-    # 的科目行**：那些行在那些期间既没有分录也没有期初快照，closing 恒为 0，
-    # 于是**被判成「已结平」**，损益余额就这么被放过去了。
-    #
-    # 同一个年度只查一次（``profit_leaf_subjects`` 每次调用都发一条查询），
-    # 不是每期查一次。
-    #
-    # ---- 取「所有末级损益科目」，**不看 carry_forward**（2026-11-10）----
-    # 以前这里取的是 ``carry_forward_subjects``（= 上面那个集合的子集）。
-    # 那份集合同时被结转损益用着，于是**同一个错误标记会让两边一起看不见
-    # 那个科目**：结转不搬、结账也不查，期间照样结得掉。
-    # 生产事故：界面新增的损益科目全部被写成 carry_forward=False
-    # （新增弹窗硬编码，界面上又没有这个开关），8 月有 8014.86 元收入的
-    # 余额没结走，资产负债表不平，而 2026-08 结账成功。
-    #
-    # ``carry_forward`` 只该决定「结转搬不搬」，不该决定「结账查不查」——
-    # 后者是「期间锁上时账是不是平的」，那是结账的根本职责。
-    by_year: dict[int, list[Subject]] = {}
-    for year in chain_years:
-        by_year[year] = profit_leaf_subjects(db, target.book_id, year)
-    subject_ids = sorted({s.id for subs in by_year.values() for s in subs})
-    # 一次算到最后一期，中间每一期的中间结果都会留在缓存里
-    eng.compute(subject_ids, max(p.ord for p in pending))
-    unsettled, switched_off = [], []
-    for p in pending:
-        residual, off = [], []
-        for s in by_year[p.year]:
-            if abs((f := eng.figures(s.id, p.ord)).closing) <= ZERO:
-                continue
-            row = f"{s.code} {s.name} 余额 {f.closing}"
-            (residual if s.carry_forward else off).append(row)
-        if residual:
-            unsettled.append(f"{p.code}：{'，'.join(residual)}")
-        if off:
-            switched_off.append(f"{p.code}：{'，'.join(off)}")
+    # 科目表按**被校验期间自己的年度**取；取「所有末级损益科目」而**不看
+    # carry_forward**（2026-11-10 生产事故：关掉结转的损益科目余额没结走，
+    # 资产负债表不平而结账成功）。这两条都在 ``_profit_settle_blockers`` 里，
+    # 与 ``preview_close`` 共用同一份判据。
+    switched_off, unsettled = _profit_settle_blockers(db, target, pending)
     if switched_off:
-        raise ValueError(
-            "以下损益科目的「结转」是关着的，余额搬不进「本年利润」，"
-            "结账后资产负债表会不平：\n" + "\n".join(switched_off)
-            + "\n损益类科目必须参与结转。请把这些科目的「结转」打开"
-            "（新增的科目默认就是打开的），再做一次「结转损益」，然后结账。"
-        )
+        raise ValueError(_switched_off_error(switched_off))
     if unsettled:
-        raise ValueError(
-            "以下期间还没做「结转损益」，损益科目有余额，不能结账：\n" + "\n".join(unsettled)
-        )
+        raise ValueError(_unsettled_error(unsettled))
 
     # 体检全过了才真的上锁 —— 别一边改 locked 一边验，验不过就是脏数据
     for p in pending:
@@ -700,10 +747,101 @@ def close_period(db: Session, period: Period, user: SysUser, auto_post: bool = T
     }
 
 
+def preview_close(db: Session, book_id: int, period: Period,
+                  auto_post: bool = True) -> dict:
+    """结账的**只读**预览：完整级联期间链、目标状态与实际凭证清单。
+
+    与 ``close_period`` 共用 ``_chain_rows`` / ``assert_tidy`` / 期间校验和
+    ``_profit_settle_blockers``；这里不锁、不自动记账、不改任何期间。
+    旧键之外的 ``period_chain`` 给出每一期的现状与将被自动记账的凭证。
+    """
+    target = db.scalar(select(Period).where(
+        Period.id == period.id, Period.book_id == book_id))
+    if target is None:
+        raise ValueError("会计期间不存在")
+    if target.locked:
+        return {
+            "period": target.code, "target_status": "LOCKED",
+            "will_lock_periods": [], "auto_posted_count": 0,
+            "period_chain": [],
+            "blocked_reason": f"{target.code} 已经结账",
+        }
+
+    rows = _chain_rows(db, target, lock=False)
+    fresh = {r[0]: (bool(r[1]), int(r[2])) for r in rows}
+    chain = _load_chain(db, fresh)
+    to_lock = [p for p in chain if not fresh[p.id][0]]
+    blockers: list[str] = []
+    try:
+        svc_organize.assert_tidy(db, chain)
+    except ValueError as exc:
+        blockers.append(str(exc))
+
+    chain_years = sorted({p.year for p in to_lock})
+    if len(chain_years) > 1:
+        blockers.append(_cross_year_error(chain_years))
+
+    counts = _voucher_counts(db, list(fresh))
+    empty = [p for p in to_lock if not counts.get(p.id)]
+    if empty:
+        blockers.append(_empty_periods_error(empty))
+
+    auto_rows: dict[int, list[Voucher]] = {}
+    if auto_post:
+        for p in to_lock:
+            auto_rows[p.id] = _unposted_rows(db, p)
+    else:
+        for p in to_lock:
+            nos = [v.voucher_no for v in _unposted_rows(db, p)]
+            if nos:
+                blockers.append(
+                    f"{p.code} 仍有 {len(nos)} 张未记账凭证："
+                    f"{', '.join(nos[:10])}")
+
+    if to_lock:
+        # 预览里自动记账还没发生，用「含未记账」口径模拟执行后余额。
+        switched_off, unsettled = _profit_settle_blockers(
+            db, target, to_lock, include_unposted=auto_post)
+        if switched_off:
+            blockers.append(_switched_off_error(switched_off))
+        if unsettled:
+            blockers.append(_unsettled_error(unsettled))
+
+    will_lock = {p.id for p in to_lock}
+    return {
+        "period": target.code,
+        "target_status": "LOCKED",
+        "will_lock_periods": [p.code for p in to_lock],
+        "auto_posted_count": sum(len(v) for v in auto_rows.values()),
+        "period_chain": [
+            {
+                "period_id": p.id,
+                "period": p.code,
+                "locked": fresh[p.id][0],
+                "will_lock": p.id in will_lock,
+                "voucher_total": counts.get(p.id, 0),
+                "will_auto_post": [
+                    {"id": v.id, "voucher_no": v.voucher_no}
+                    for v in auto_rows.get(p.id, [])
+                ] if auto_post else [],
+            }
+            for p in chain
+        ],
+        "blocked_reason": "\n".join(blockers) if blockers else None,
+    }
+
+
+def _unposted_rows(db: Session, period: Period) -> list[Voucher]:
+    """结账时将自动记账的凭证（按 id 稳定排序，预览与执行共用）。"""
+    return list(db.scalars(
+        select(Voucher).where(
+            Voucher.period_id == period.id, Voucher.status == "UNPOSTED")
+        .order_by(Voucher.id)
+    ).all())
+
+
 def _auto_post(db: Session, period: Period, user: SysUser) -> int:
-    rows = db.scalars(
-        select(Voucher).where(Voucher.period_id == period.id, Voucher.status == "UNPOSTED")
-    ).all()
+    rows = _unposted_rows(db, period)
     for v in rows:
         v.status = "POSTED"
         v.posted_by = f"{user.username}(结账自动)"
@@ -727,7 +865,11 @@ def _check_unposted(db: Session, period: Period) -> int:
 
 
 def preview_unclose(db: Session, book_id: int, period: Period) -> dict:
-    """反结账影响范围预览。"""
+    """反结账影响范围预览：完整期间链 + 每期将被退回未记账的凭证清单。
+
+    与 ``batch_unclose`` 共用同一份期间选择（``ord >=`` 的全部已锁期间），
+    这里只读。旧键（``periods`` / 计数）保持不变，新增 ``period_chain``。
+    """
     locked = list(
         db.scalars(
             select(Period).where(
@@ -744,11 +886,33 @@ def preview_unclose(db: Session, book_id: int, period: Period) -> dict:
     voucher_total = db.scalar(
         select(func.count()).select_from(Voucher).where(Voucher.period_id.in_(ids))
     ) or 0
+    rows = db.execute(
+        select(Voucher.period_id, Voucher.id, Voucher.voucher_no, Voucher.status)
+        .where(Voucher.period_id.in_(ids))
+        .order_by(Voucher.period_id, Voucher.id)
+    ).all() if ids else []
+    by_period: dict[int, list[dict]] = {}
+    for period_id, vid, no, status in rows:
+        by_period.setdefault(int(period_id), []).append(
+            {"id": vid, "voucher_no": no, "status": status})
     return {
         "from_period": period.code,
         "periods": [p.code for p in locked],
         "will_unpost_vouchers": posted_count,
         "total_vouchers": voucher_total,
+        "period_chain": [
+            {
+                "period_id": p.id,
+                "period": p.code,
+                "locked": True,
+                "voucher_total": len(by_period.get(p.id, [])),
+                "will_unpost": [
+                    v for v in by_period.get(p.id, [])
+                    if v["status"] == "POSTED"
+                ],
+            }
+            for p in locked
+        ],
     }
 
 
@@ -821,7 +985,10 @@ def batch_unclose(
         book_id=book_id,
         detail=f"反结账 {preview['from_period']} ~ {locked[-1].code}，{len(locked)} 个期间，"
                f"{reverted} 张凭证转未记账",
-        after=preview,
+        # 审计只留摘要，不把逐张凭证清单（可能上千行）塞进 JSONB；
+        # ``preview_unclose`` 的完整清单只给页面/提案预览用。
+        after={k: preview[k] for k in (
+            "from_period", "periods", "will_unpost_vouchers", "total_vouchers")},
     )
     if commit:
         db.commit()
@@ -885,7 +1052,9 @@ def carry_forward_status(db: Session, period: Period) -> dict:
 def _carry_forward_vouchers(db: Session, period: Period) -> list[Voucher]:
     return list(
         db.scalars(
-            select(Voucher).where(
+            select(Voucher)
+            .options(selectinload(Voucher.entries))
+            .where(
                 Voucher.period_id == period.id, Voucher.source == "CARRY_FORWARD"
             ).order_by(Voucher.id)
         ).all()
@@ -1200,13 +1369,223 @@ def _drop_carry_forward(db: Session, period: Period, existing: list[Voucher],
     return removed
 
 
+def _month_end_carry_forward(db: Session, period: Period) -> list[Voucher]:
+    """本期**月末**结转损益凭证（不含年度结转那张「结转本年利润」）。"""
+    return [
+        v for v in _carry_forward_vouchers(db, period)
+        if any(_remark_matches(v.remark or "", f"{period.code} {suffix}")
+               for suffix in _MONTH_END_CARRY_FORWARD_SUFFIXES)
+    ]
+
+
+def _carry_forward_drafts(period: Period, profit: Subject,
+                          income: list, expense: list) -> list[dict]:
+    """按同一份金额构造将要生成的结转凭证（预览与执行共用）。"""
+    last_day = date(period.year, period.month,
+                    _days_in_month(period.year, period.month))
+    summary = "期间损益结转"
+    drafts: list[dict] = []
+    if income:
+        entries = [{"subject_id": s.id, "direction": "DEBIT", "amount": amt,
+                    "summary": summary} for s, amt in income]
+        entries.append({"subject_id": profit.id, "direction": "CREDIT",
+                        "amount": sum(a for _, a in income), "summary": summary})
+        drafts.append({"remark": f"{period.code} 结转损益（收入类）",
+                       "voucher_date": last_day, "entries": entries})
+    if expense:
+        entries = [{"subject_id": profit.id, "direction": "DEBIT",
+                    "amount": sum(a for _, a in expense), "summary": summary}]
+        entries += [{"subject_id": s.id, "direction": "CREDIT", "amount": amt,
+                     "summary": summary} for s, amt in expense]
+        drafts.append({"remark": f"{period.code} 结转损益（成本费用类）",
+                       "voucher_date": last_day, "entries": entries})
+    return drafts
+
+
+def _lock_carry_forward(db: Session, book_id: int,
+                        period: Period) -> tuple[Period, Period | None]:
+    """锁「上一期 → 本期」（ord 升序），与结账/整理同一条期间锁序。"""
+    target = db.scalar(select(Period).where(
+        Period.id == period.id, Period.book_id == book_id))
+    if target is None:
+        raise ValueError("会计期间不存在")
+    prev_id = db.scalar(select(Period.id).where(
+        Period.book_id == book_id, Period.ord == target.ord - 1))
+    ids = [target.id] + ([prev_id] if prev_id else [])
+    locked = list(db.scalars(
+        select(Period).where(Period.id.in_(ids))
+        .order_by(Period.ord)
+        .with_for_update()
+        .execution_options(populate_existing=True)).all())
+    fresh = {p.id: p for p in locked}
+    return fresh[target.id], (fresh.get(prev_id) if prev_id else None)
+
+
+def _carry_forward_plan(db: Session, book_id: int, period: Period,
+                        prev: Period | None) -> dict:
+    """结转损益的**只读**计划：旧系统凭证 + 新分录/金额（预览与执行共用）。
+
+    预览不能靠「先删再回滚」模拟。旧结转凭证的效果直接从引擎余额里**加回**
+    （删一笔借方 = 余额 +金额，删一笔贷方 = 余额 −金额），与执行时
+    「先删旧、flush、再重算」得到完全相同的数。
+    """
+    if period.locked:
+        raise ValueError(f"{period.code} 已结账，不能结转")
+    if prev is not None and not prev.locked:
+        raise ValueError(
+            f"{prev.code} 还没结账，不能先给 {period.code} 结转损益。"
+            f"请先结账 {prev.code}。"
+        )
+
+    period_carry = _carry_forward_vouchers(db, period)
+    existing = _month_end_carry_forward(db, period)
+    # 删除范围只限月末凭证，但来源校验必须覆盖本期全部结转凭证（F01）。
+    _assert_known_carry_forward(db, period, period_carry)
+
+    profit, source = resolve_profit_subject(db, book_id, period.year)
+    if profit is None:
+        raise ValueError(
+            f"{period.year} 年的科目表里没有「本年利润」科目"
+            f"（自动识别的编码 {'、'.join(PROFIT_SUBJECT_CODES)} 都不是）。"
+            f"请到「期末结账 → 结转损益 → 设置本年利润科目」里指定一个。"
+        )
+
+    # 结转损益的科目集合 = **共享 helper**（``carry_forward_subjects``）。
+    # 口径：**含未记账** —— 反结账会把区间内凭证退回未记账，按已记账口径算
+    # 出来全是 0，而现在要的是「本期实际发生额」。
+    subjects = carry_forward_subjects(db, book_id, period.year)
+    eng = LedgerEngine.for_ledger(db, book_id, include_unposted=True)
+    fmap = eng.compute([s.id for s in subjects], period.ord)
+
+    # 把「这次会被删掉的旧结转凭证」的效果加回，得到删完之后的余额。
+    addback = {s.id: ZERO for s in subjects}
+    for v in existing:
+        for e in v.entries:
+            if e.subject_id in addback:
+                addback[e.subject_id] += (
+                    e.amount if e.direction == "DEBIT" else -e.amount)
+
+    income, expense = [], []
+    for s in subjects:
+        bal = fmap[s.id].closing - addback[s.id]
+        if bal == ZERO:
+            continue
+        (expense if bal > 0 else income).append((s, abs(bal)))
+
+    if not income and not expense:
+        raise ValueError(
+            f"{period.code} 损益类科目本期发生额全部为 0，没有可结转的内容"
+            + ("（该期间已结账，若要重做请先反结账）" if not existing else "")
+        )
+
+    return {
+        "period": period,
+        "existing": existing,
+        "period_carry": period_carry,
+        "profit": profit,
+        "profit_source": source,
+        "income": income,
+        "expense": expense,
+        # 记账状态跟着重来：旧的是已记账，新生成的也要已记账，否则账上数字
+        # 会凭空变一笔。
+        "keep_posted": bool(existing) and all(
+            v.status == "POSTED" for v in existing),
+        "drafts": _carry_forward_drafts(period, profit, income, expense),
+        "removed": [v.voucher_no for v in existing],
+    }
+
+
+def preview_carry_forward(db: Session, book_id: int, period: Period) -> dict:
+    """结转损益的**只读**预览：旧系统结转凭证、删除/替换清单、新分录与金额。
+
+    与 ``carry_forward_profit`` 共用 ``_carry_forward_plan``；这里不锁、不删、
+    不发号。被业务校验挡住时把原因放进 ``blocked_reason`` 而不是抛异常，
+    供提案层展示。
+    """
+    period = db.scalar(select(Period).where(
+        Period.id == period.id, Period.book_id == book_id))
+    if period is None:
+        raise ValueError("会计期间不存在")
+    prev = db.scalar(select(Period).where(
+        Period.book_id == book_id, Period.ord == period.ord - 1))
+
+    existing = _month_end_carry_forward(db, period)
+    subject_ids = {e.subject_id for v in existing for e in v.entries}
+    try:
+        plan = _carry_forward_plan(db, book_id, period, prev)
+    except ValueError as exc:
+        plan, blocked = None, str(exc)
+    else:
+        blocked = None
+        subject_ids.update(int(e["subject_id"])
+                           for d in plan["drafts"] for e in d["entries"])
+    subjects = {s.id: s for s in db.scalars(
+        select(Subject).where(Subject.id.in_(subject_ids))).all()} \
+        if subject_ids else {}
+
+    from app.accounting.vouchers import version_token
+
+    existing_rows = []
+    for v in existing:
+        snap = voucher_snapshot(v)
+        for row in snap["entries"]:
+            s = subjects.get(int(row["subject_id"]))
+            row["subject_code"] = s.code if s else None
+            row["subject_name"] = s.name if s else None
+            row["subject_year"] = s.year if s else None
+        existing_rows.append({
+            "id": v.id, "voucher_no": v.voucher_no, "status": v.status,
+            "version": version_token(v.updated_at), "snapshot": snap,
+        })
+
+    out = {
+        "period": period.code,
+        "existing_vouchers": existing_rows,
+        "removed": [v.voucher_no for v in existing],
+        "keep_posted": bool(existing) and all(
+            v.status == "POSTED" for v in existing),
+        "profit_subject": None,
+        "income": [],
+        "expense": [],
+        "vouchers": [],
+        "blocked_reason": blocked,
+    }
+    if plan is None:
+        return out
+    profit = plan["profit"]
+    out["profit_subject"] = {
+        "subject_id": profit.id, "code": profit.code, "name": profit.name,
+        "source": plan["profit_source"],
+    }
+    out["income"] = [[s.code, s.name, str(amt)] for s, amt in plan["income"]]
+    out["expense"] = [[s.code, s.name, str(amt)] for s, amt in plan["expense"]]
+    status = "POSTED" if plan["keep_posted"] else "UNPOSTED"
+    out["vouchers"] = [{
+        "remark": draft["remark"],
+        "voucher_date": draft["voucher_date"].isoformat(),
+        "status": status,
+        "entries": [
+            {**e, "amount": str(e["amount"]),
+             "subject_code": subjects[e["subject_id"]].code
+             if e["subject_id"] in subjects else None,
+             "subject_name": subjects[e["subject_id"]].name
+             if e["subject_id"] in subjects else None}
+            for e in draft["entries"]
+        ],
+    } for draft in plan["drafts"]]
+    return out
+
+
 def carry_forward_profit(db: Session, book_id: int, period: Period,
-                         user: SysUser) -> dict:
+                         user: SysUser, commit: bool = True) -> dict:
     """月末结转损益：把损益类科目余额结转到「本年利润」。
 
     永远「先删旧、再重算」：本期只要已经有结转凭证，就删掉重新生成。
     财务最常见的动作就是「结完发现金额不对，改完再结一次」，
     让人自己去凭证列表里找出来删，既啰嗦又容易漏。
+
+    ``commit=False`` 让调用方把结转并入外层事务（年度结转、MCP 提案执行）；
+    默认 ``True``，历史调用方一字不改。
 
     P2-3：这里原来有个 ``replace: bool = True`` 形参。它**从未被函数体读过**
     —— 无论传什么都是「先删旧再重算」。而 API 层 ``books.py`` 一路把
@@ -1216,156 +1595,35 @@ def carry_forward_profit(db: Session, book_id: int, period: Period,
     形参已删：留着它就是在对外承诺一个这个函数从不兑现的开关。请求体里
     那个 ``replace`` 字段也一并降级为「收下但不用」的兼容项（见 schemas）。
     """
-    period = db.execute(select(Period).where(Period.id == period.id).with_for_update()).scalar_one()
-    if period.locked:
-        raise ValueError(f"{period.code} 已结账，不能结转")
-
-    # 上一个月没结账，就不许先给这个月结转。
-    #
-    # 结转损益走的是「本年累计」口径：本年利润要的是从年初到现在的总损益。
-    # 所以 12 月那张凭证天生就会把 11 月没结走的收入一起扫进来。正常情况下
-    # 11 月已经结过转、收入科目余额是 0，扫进来的是 0，没有影响；
-    # 但要是 11 月的结转凭证被删了、又没补上，11 月的收入就会顶着 12 月的
-    # 凭证走掉 —— 11 月结账时报「已结账」，12 月凭证里却写着 11 月的钱。
-    # 拦住入口比事后查账便宜得多：上个月没封口，这个月就别想结转。
-    prev = db.scalar(
-        select(Period).where(
-            Period.book_id == period.book_id, Period.ord == period.ord - 1
-        )
-    )
-    if prev is not None and not prev.locked:
-        raise ValueError(
-            f"{prev.code} 还没结账，不能先给 {period.code} 结转损益。"
-            f"请先结账 {prev.code}。"
-        )
-
-    # **只认本期的两张月末结转损益凭证**（审查 F01）。
-    #
-    # 年度结转写的那张「结转本年利润」也落在 12 月、``source`` 也是
-    # CARRY_FORWARD，签名同样验得过；以前这里不区分，重新结转 12 月时会把
-    # 它整张删掉，而本函数只重建月末那两张、不重建年度结转 ——
-    # 结果本年利润重新挂上全年利润、未分配利润归零，借贷仍然平，全程无报错。
-    #
-    # 年度结转凭证归 ``year_end_carry`` 自己删/重做（它有自己的过滤）。
-    period_carry = _carry_forward_vouchers(db, period)
-    existing = [
-        v for v in period_carry
-        if any(
-            _remark_matches(v.remark or "", f"{period.code} {suffix}")
-            for suffix in _MONTH_END_CARRY_FORWARD_SUFFIXES
-        )
-    ]
-    # 删除范围只限月末凭证，但来源校验必须覆盖本期全部结转凭证（F01）。
-    _assert_known_carry_forward(db, period, period_carry)
+    period, prev = _lock_carry_forward(db, book_id, period)
+    plan = _carry_forward_plan(db, book_id, period, prev)
 
     removed: list[str] = []
-    keep_posted = False
-    if existing:
-        # 记账状态要跟着重来：账簿只统计已记账凭证，若旧的是已记账而新生成的是
-        # 未记账，用户点一次重结转，账上的数字就会凭空变一笔。
-        keep_posted = all(v.status == "POSTED" for v in existing)
-        removed = _drop_carry_forward(db, period, existing, user)
-        # 旧凭证已经 flush 掉，下面重算余额时看到的才是「未结转」的真实损益
+    if plan["existing"]:
+        removed = _drop_carry_forward(db, period, plan["existing"], user)
+        # 旧凭证已经 flush 掉，下面创建设置的余额以删完之后的为准；
+        # ``_carry_forward_plan`` 已用加回口径算出了同一份金额。
         db.flush()
 
-    profit, _source = resolve_profit_subject(db, book_id, period.year)
-    if profit is None:
-        # 报错要说清**下一步做什么**。原来那句「账套缺少「本年利润」科目」只说了
-        # 现象，用户既不知道该去哪儿改，也不知道这件事能改 —— 而这一版之前
-        # 确实无处可改，只能干看着。
-        raise ValueError(
-            f"{period.year} 年的科目表里没有「本年利润」科目"
-            f"（自动识别的编码 {'、'.join(PROFIT_SUBJECT_CODES)} 都不是）。"
-            f"请到「期末结账 → 结转损益 → 设置本年利润科目」里指定一个。"
-        )
+    from app.accounting.vouchers import create_voucher, post_vouchers
 
-    # 结转损益的科目集合 = **共享 helper**（``carry_forward_subjects``）。
-    #
-    # 以前这里是另写一份：carry_forward=True + is_leaf=True + 排除本年利润。
-    # 现在连「只看损益类科目」也一起收进来了 —— 读侧不再信任 ``carry_forward``
-    # 这个标记，**只认真正的损益类科目**（审计 P1-1）。于是库里已经存在的
-    # 脏标记（资产科目被勾成结转科目）不会再把它的余额搬进本年利润。
-    #
-    # 不过滤 active：停用的收入/费用科目如果被排除，
-    # 它的本年累计就不会被结走，损益永远留在科目上，本年利润也算不对。
-    subjects = carry_forward_subjects(db, book_id, period.year)
-
-    # 口径：**含未记账**。账簿默认只统计已记账凭证，可反结账会把区间内的凭证
-    # 全部退回未记账 —— 那一刻按已记账口径算出来的损益全是 0，
-    # 结转损益就会回一句「无需结转」，而用户明明看到满屏的收入凭证。
-    # 期末结转要的是「本期实际发生额」，跟记账状态无关；
-    # 新生成的结转凭证默认也是未记账，结账时统一自动记账，口径自然对齐。
-    eng = LedgerEngine.for_ledger(db, book_id, include_unposted=True)
-    fmap = eng.compute([s.id for s in subjects], period.ord)
-
-    income, expense = [], []
-    for s in subjects:
-        bal = fmap[s.id].closing
-        if bal == ZERO:
-            continue
-        (expense if bal > 0 else income).append((s, abs(bal)))
-
-    if not income and not expense:
-        raise ValueError(
-            f"{period.code} 损益类科目本期发生额全部为 0，没有可结转的内容"
-            + ("（该期间已结账，若要重做请先反结账）" if not removed else "")
-        )
-
-    from app.accounting.vouchers import create_voucher
-
-    last_day = date(period.year, period.month, _days_in_month(period.year, period.month))
     created = []
-
-    # 摘要**不写期间**：这些分录是一个月一笔的动作，凭证日期已经落在月末那天，
-    # 期间在凭证头上摆着，摘要再抄一遍「结转 2026-09 损益」只是把同一句话说两遍
-    # —— 而且那张凭证日后是要打印出来给人核对的，一行摘要挤掉半个字都不值当。
-    # 写死成「期间损益结转」：全仓凡是这一类分录都长这样，肉眼一眼分得出
-    # 「这张是系统结转出来的」，不用先去凭证头确认它是哪一期结的。
-    #
-    # 这行摘要连同下面的 remark 一起构成结转凭证的**系统签名**，
-    # ``_is_system_carry_forward`` 靠它把「系统自己生成的」和
-    # 「客户端伪造的 CARRY_FORWARD」分开（见那里的说明）。改这里就得同步改那里。
-    SUMMARY = "期间损益结转"
-
-    # 两张凭证一起提交，不各自 commit：replace 模式下旧凭证已经删掉了，
-    # 中途失败若留下「删了旧的、只生成一半新的」，比直接报错糟糕得多。
-    if income:
-        entries = [{"subject_id": s.id, "direction": "DEBIT", "amount": amt,
-                    "summary": SUMMARY} for s, amt in income]
-        entries.append({"subject_id": profit.id, "direction": "CREDIT",
-                        "amount": sum(a for _, a in income), "summary": SUMMARY})
+    for draft in plan["drafts"]:
         v = create_voucher(
-            db, book_id=book_id, user=user, voucher_date=last_day, entries=entries,
-            source="CARRY_FORWARD", remark=f"{period.code} 结转损益（收入类）",
+            db, book_id=book_id, user=user,
+            voucher_date=draft["voucher_date"], entries=draft["entries"],
+            source="CARRY_FORWARD", remark=draft["remark"],
             internal=True, commit=False)
         # remark 末尾补签名尾巴（不可猜测的那一段，见 ``_carry_forward_token``）。
         # 凭证 id 这时才拿到，所以签名只能落在 create_voucher 之后。
-        _sign_carry_forward(db, v, f"{period.code} 结转损益（收入类）")
-        created.append(v)
-
-    if expense:
-        entries = [{"subject_id": profit.id, "direction": "DEBIT",
-                    "amount": sum(a for _, a in expense), "summary": SUMMARY}]
-        entries += [{"subject_id": s.id, "direction": "CREDIT", "amount": amt,
-                     "summary": SUMMARY} for s, amt in expense]
-        v = create_voucher(
-            db, book_id=book_id, user=user, voucher_date=last_day, entries=entries,
-            source="CARRY_FORWARD", remark=f"{period.code} 结转损益（成本费用类）",
-            internal=True, commit=False)
-        _sign_carry_forward(db, v, f"{period.code} 结转损益（成本费用类）")
+        _sign_carry_forward(db, v, draft["remark"])
         created.append(v)
 
     nos = [v.voucher_no for v in created]
-    if created and keep_posted:
-        from app.accounting.vouchers import post_vouchers
-
+    if created and plan["keep_posted"]:
         post_vouchers(db, book_id, [v.id for v in created], user, commit=False)
 
-    # P1-20：这里原来先 ``db.commit()`` 把凭证落库、再写审计日志、再 commit。
-    # 两个事务之间任何失败（磁盘、连接中断、进程被杀）都留下「账已改、审计无记录」
-    # 的状态 —— 而本系统的凭证号可回收，审计快照是**唯一**的追溯手段
-    # （见 accounting/audit_helper 的自陈）。现在凭证与日志一起提交，
-    # 与同文件 ``year_end_carry`` 的单事务做法对齐。
+    # P1-20：凭证与日志一起提交，避免「账已改、审计无记录」。
     log(
         db, action="CARRY_FORWARD", entity="period", entity_id=period.id, user=user,
         book_id=book_id,
@@ -1374,15 +1632,16 @@ def carry_forward_profit(db: Session, book_id: int, period: Period,
             + (f"，删除旧结转凭证 {'、'.join(removed)}" if removed else "")
         ),
     )
-    db.commit()
+    if commit:
+        db.commit()
 
     return {
         "period": period.code,
         "vouchers": nos,
         "removed": removed,
         "replaced": bool(removed),
-        "income": [(s.code, s.name, str(amt)) for s, amt in income],
-        "expense": [(s.code, s.name, str(amt)) for s, amt in expense],
+        "income": [(s.code, s.name, str(amt)) for s, amt in plan["income"]],
+        "expense": [(s.code, s.name, str(amt)) for s, amt in plan["expense"]],
     }
 
 
@@ -1832,7 +2091,8 @@ def year_end_carry(db: Session, book: Book, user: SysUser,
                 # 此时期间刚被 batch_unclose 退回未结账，整理只动未记账凭证，
                 # 正好把这批（含用户刚补的调整）重新发成连续号。
                 svc_organize.apply_organize(
-                    db, book_id=book.id, user=user, period_id=last.id)
+                    db, book_id=book.id, user=user, period_id=last.id,
+                    commit=False)
                 # **必须换一个新引擎重算**：LedgerEngine 实例内记忆化，
                 # 删除之前构造的实例拿到的仍是旧数（审查 F03）。
                 #

@@ -48,14 +48,16 @@ def proposals_on(monkeypatch):
 
 @pytest.fixture
 def proposal_token(client, auth, admin_user, proposals_on) -> str:
-    """一枚**开了提案能力**的管理员令牌（管理员对 ``book`` 有 OWNER 角色）。"""
+    """一枚管理员令牌（管理员对 ``book`` 有 OWNER 角色）。
+
+    提案能力**默认就开着**，签发后不必再改库（用户 2026-11-14 定的）。
+    """
     token = issue(client, auth, admin_user.id, name="提案 agent")
     with SessionLocal() as s:
         row = s.scalar(select(McpToken).where(
             McpToken.user_id == admin_user.id, McpToken.name == "提案 agent"))
         assert row is not None, "刚签发的令牌查不到"
-        row.can_propose_changes = True
-        s.commit()
+        assert row.can_propose_changes, "新签发的令牌应当默认能提提案"
     return token
 
 
@@ -110,13 +112,21 @@ def _error(payload) -> dict:
 
 # --------------------------------------------------------------------- 权限
 
-def test_令牌没有提案能力时拒绝且不落提案(client, auth, admin_user, book,
-                                        subjects, proposals_on):
-    """**默认关闭**：令牌没开提案能力 ⇒ 结构化 ``forbidden``，业务表不变。
+def test_能力位被置回关闭时拒绝且不落提案(client, auth, admin_user, book,
+                                      subjects, proposals_on):
+    """能力位仍是服务端的一道闸：被置回 ``FALSE`` 的令牌 ⇒ ``forbidden``，
+    业务表不变。
 
-    这条挡的是「上线即增权」：既有令牌升级后仍然只能读。
+    新签发的令牌**默认就开着**（用户 2026-11-14 定的，页面也不再有关闭开关），
+    所以这条只覆盖「运维手工置回 / 宽限期旧密钥」这类兜底路径。
     """
     token = issue(client, auth, admin_user.id, name="只读 agent")
+    with SessionLocal() as s:
+        row = s.scalar(select(McpToken).where(
+            McpToken.user_id == admin_user.id, McpToken.name == "只读 agent"))
+        assert row is not None, "刚签发的令牌查不到"
+        row.can_propose_changes = False
+        s.commit()
     before = _business_counts(book.id)
 
     status, payload = call_tool(client, token, "propose_voucher_changes",

@@ -39,15 +39,22 @@ EXPECTED_TOOLS = {
     "get_fund_line", "income_expense_trend", "render_report",
     "accounting_context", "list_fund_sources", "get_shared_card_ledger_line",
     "get_shared_card_candidates", "reconcile_shared_card",
-    "propose_voucher_changes", "get_change_proposal",
+    "propose_voucher_changes", "propose_accounting_changes",
+    "get_change_proposal",
 }
 
-#: 提案工具的说明里**必须出现**的三件事（方案 §5.1）：它没保存业务数据、
-#: 结果不能说已记账、重试要用同一个幂等键。这三句丢了，agent 就会对用户
+#: 提案工具的说明里**必须出现**的几件事（方案 §5.1）：它没保存业务数据、
+#: 结果不能说已记账、重试要用同一个幂等键。这几件丢了，agent 就会对用户
 #: 说「已经记好账了」—— 那是这套功能最严重的一种错。
+#:
+#: 第二阶段的账务工具多两件：**免身份验证的动作直接执行**（不说清它，
+#: agent 会把「已落库」说成「等你确认」，反过来也会把「已落库」说成
+#: 「还没改」）；**要验证的动作才有审核链接**。
 PROPOSAL_REQUIRED = {
     "propose_voucher_changes": ["尚未", "不等于已记账", "idempotency_key"],
-    "get_change_proposal": ["未变", "idempotency_key"],
+    "propose_accounting_changes": ["直接执行", "requires_password",
+                                    "idempotency_key", "review_url"],
+    "get_change_proposal": ["未变", "idempotency_key", "executed_directly"],
 }
 
 #: 有效说明的字数下限。
@@ -220,17 +227,20 @@ def test_提案工具的说明说清了没有保存业务与同键重试(tools):
 
 
 def test_服务说明不再声称没有任何写能力(tools):
-    """服务说明要按**真实能力**写：能起草提案，但**不能执行**。
+    """服务说明要按**真实能力**写。
 
-    以前那句「没有任何写能力」现在**不准确了** —— 提案工具确实会写一行提案。
-    留着它，agent 会以为「根本没有这种工具」；改成「能执行」则更糟。正确
-    说法是「没有**直接改业务数据**的能力；提案要本人网页确认」。
+    早先那句「没有任何写能力」不准确了 —— 提案工具确实会写一行提案。改到
+    「能改业务数据」也不行：只有**免身份验证的动作**会直接落库，其余仍要
+    本人复核密码确认。说明必须把**两种结局**分开讲，否则 agent 会把
+    「已落库」说成「等你确认」，或反过来。
     """
     from app.mcp.server import INSTRUCTIONS
 
     assert "没有任何写能力" not in INSTRUCTIONS, (
         "服务说明还写着「没有任何写能力」，与新增的提案工具矛盾")
-    assert "提案：能起草，不能执行" in INSTRUCTIONS
+    assert "改账：免验证的直接做，要验证的给人看" in INSTRUCTIONS
+    assert "提案：能起草，不能执行" not in INSTRUCTIONS, (
+        "服务说明还按「一律不能执行」讲，与免身份验证动作直接执行的规则矛盾")
     assert "不等于已记账" in INSTRUCTIONS
     assert "idempotency_key" in INSTRUCTIONS
 

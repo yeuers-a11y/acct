@@ -331,6 +331,12 @@ function queryTags(path, bookId) {
   if (/\/periods?(?:\/|$)/.test(path)) tags.push('periods')
   if (/\/openings?(?:\/|$)/.test(path)) tags.push('openings')
   if (/\/books?(?:\/|$)/.test(path)) tags.push('books')
+  // 账套/期间那一份**上下文**（账套清单 + 期间的清单）。结账、反结账之后
+  // 它就是旧值 —— 单独给一个标签，「上下文作废」不必连业务标签一起带。
+  if (path === '/books' || /\/periods(?:\/|$)/.test(path)) tags.push('context')
+  // 凭证表单里那张**科目表**（与科目树同一份缓存，页面上却是另一处用途）：
+  // 科目一改，凭证表单里那张也得跟着作废。
+  if (/\/subjects?(?:\/|$)/.test(path)) tags.push('voucher-form')
   if (/audit/.test(path)) tags.push('audit')
   if (/\/users?(?:\/|$)|permissions|roles/.test(path)) tags.push('users')
   if (/print|template/.test(path)) tags.push('templates')
@@ -420,11 +426,19 @@ function invalidationFor(path) {
     return ['reports', 'ledger', 'periods', 'books', 'audit']
   }
   if (/\/reports?(?:\/|$)|report-template/.test(path)) return ['reports', 'templates', 'audit']
-  // AI 提案的确认**真的写凭证**（新增 / 修改未记账凭证）。必须落在业务标签上：
+  // AI 提案的确认**真的写凭证**（首期新增 / 修改未记账凭证；第二阶段还要删凭证、
+  // 改科目、记账/反记账、整理、结转、结账）。必须落在业务标签上：
   // 落到下面 `/books/` 那条兜底分支只会作废 books/context/periods/subjects，
-  // 凭证列表、账簿、报表都还挂在旧值上。
+  // 凭证列表、账簿、报表、期初都还挂在旧值上。
+  //
+  // `openings`（期初余额）、`voucher-form`（凭证表单那张科目表）、
+  // `context`（账套/期间上下文）也一起作废 —— **科目一改，这三处的旧值
+  // 就都是错的**（期初那屏显示的还是改之前的科目名）。
   if (/\/mcp-proposals(?:\/|$)/.test(path)) {
-    return ['vouchers', 'ledger', 'reports', 'periods', 'subjects', 'books', 'audit']
+    return [
+      'vouchers', 'ledger', 'reports', 'periods', 'subjects', 'books',
+      'openings', 'voucher-form', 'context', 'audit',
+    ]
   }
   if (/\/users?(?:\/|$)|permissions|roles/.test(path)) return ['users', 'context', 'books', 'audit']
   if (/\/books?(?:\/|$)/.test(path)) return ['books', 'context', 'periods', 'subjects', 'audit']

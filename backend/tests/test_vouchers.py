@@ -15,6 +15,8 @@ from sqlalchemy import func, select
 from app.accounting.vouchers import (
     create_voucher,
     insert_slot,
+    preview_delete_vouchers,
+    preview_voucher_status,
     side_totals,
     delete_voucher,
     next_voucher_no,
@@ -1680,3 +1682,54 @@ def test_排序_筛选与分页在四个档位下总数一致(db, book, periods,
     counts = {s: query_vouchers(db, book.id, sort=s, page_size=200)[1]
               for s in ("no_asc", "no_desc", "date_asc", "date_desc")}
     assert set(counts.values()) == {6}
+
+
+# --------------------------------------------------------------------- 第二阶段预览
+
+
+def test_记账预览给出凭证集与状态且不写库(db, book, admin_user, make_voucher):
+    a = make_voucher("2026-01-05", dr=[("1001", 10, "x")], cr=[("5001", 10, "x")])
+    b = make_voucher("2026-01-06", dr=[("1001", 20, "x")], cr=[("5001", 20, "x")])
+
+    p = preview_voucher_status(db, book.id, [a.id, b.id], target="POSTED")
+    assert p["blocked_reason"] is None
+    assert p["changed_ids"] == [a.id, b.id]
+    assert {v["status"] for v in p["vouchers"]} == {"UNPOSTED"}
+    assert {v["target_status"] for v in p["vouchers"]} == {"POSTED"}
+    db.refresh(a)
+    assert a.status == "UNPOSTED", "预览不能记账"
+
+    post_vouchers(db, book.id, [a.id], admin_user)
+    p2 = preview_voucher_status(db, book.id, [a.id, b.id], target="UNPOSTED")
+    assert p2["changed_ids"] == [a.id]
+    assert {v["id"]: v["will_change"] for v in p2["vouchers"]} == {
+        a.id: True, b.id: False}
+
+
+def test_记账反记账预览在已结账期间给出阻塞原因(
+        db, book, periods, admin_user, make_voucher):
+    from app.accounting.periods import close_period
+
+    v = make_voucher("2026-01-10", dr=[("1001", 10, "x")], cr=[("1002", 10, "x")])
+    close_period(db, periods[1], admin_user)
+
+    p = preview_voucher_status(db, book.id, [v.id], target="UNPOSTED")
+    assert p["blocked_reason"] and "已结账" in p["blocked_reason"]
+    assert p["changed_ids"] == []
+
+
+def test_删除预览给出原值_占用释放与断号影响(db, book, admin_user, make_voucher):
+    v = make_voucher("2026-01-05", dr=[("1001", 10, "x")], cr=[("5001", 10, "x")])
+    p = preview_delete_vouchers(db, book.id, [v.id])
+
+    assert p["deletable"] is True and p["blocked_reason"] is None
+    item = p["vouchers"][0]
+    assert item["snapshot"]["voucher_no"] == v.voucher_no
+    assert item["snapshot"]["status"] == "UNPOSTED"
+    assert item["version"] == v.updated_at.isoformat()
+    assert item["invoice_record_ids"] == []
+    assert item["bank_statement_row_ids"] == []
+    assert p["gap_impact"][0]["removed_nos"] == [v.voucher_no]
+    assert p["gap_impact"][0]["gaps_after"] == []
+    # 只读：凭证还在
+    assert db.get(Voucher, v.id) is not None

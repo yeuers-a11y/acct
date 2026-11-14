@@ -628,8 +628,15 @@ def serialize(db: Session, row: McpProposal, *, validate: bool = False) -> dict:
     now = _now()
     status = _effective_status(row, now)
     book = db.get(Book, row.book_id)
-    token_ok = mcp_auth.token_can_propose(db, row.source_token_id, row.owner_user_id)
-    enabled = bool(settings.mcp_write_proposals_enabled)
+    is_format2 = int(row.format_version or 0) >= 2
+    if is_format2:
+        token_ok = mcp_auth.token_can_propose_accounting(
+            db, row.source_token_id, row.owner_user_id)
+        enabled = bool(settings.mcp_accounting_proposals_enabled)
+    else:
+        token_ok = mcp_auth.token_can_propose(db, row.source_token_id, row.owner_user_id)
+        enabled = bool(settings.mcp_write_proposals_enabled)
+    kill_switch = bool(settings.mcp_proposals_kill_switch)
     # **当前**的写权限：账号被降为只读之后，can_confirm 不该还报 true ——
     # 那样用户点了只会撞一个 403，而按钮一直亮着。
     link = db.scalar(select(UserBook).where(
@@ -641,8 +648,11 @@ def serialize(db: Session, row: McpProposal, *, validate: bool = False) -> dict:
         blocked = "提案已过期"
     elif status != STATUS_PENDING:
         blocked = f"提案状态为 {status}"
+    elif kill_switch:
+        blocked = "MCP 受控写入已被紧急关闭"
     elif not enabled:
-        blocked = "MCP 受控写入功能已关闭"
+        blocked = ("MCP 账务变更提案功能已关闭" if is_format2
+                   else "MCP 受控写入功能已关闭")
     elif not token_ok:
         blocked = "来源令牌已失效或已关闭提案能力，请重新提交提案"
     elif not role_ok:
@@ -650,27 +660,52 @@ def serialize(db: Session, row: McpProposal, *, validate: bool = False) -> dict:
     elif validate:
         blocked = _freshness_problem(db, row)
 
+    if is_format2:
+        from app.accounting import mcp_actions
+
+        operations = mcp_actions.serialize_operations(row)
+        requires_password = bool(row.requires_password)
+        password_reason = row.password_reason or ""
+        action_family = row.action_family
+    else:
+        operations = [{
+            "action": op.get("action"),
+            "voucher_id": op.get("voucher_id"),
+            "before": op.get("before"),
+            "after": op.get("after"),
+            "impact": None,
+        } for op in (row.operations or [])]
+        requires_password = True
+        password_reason = "凭证内容一改，账上的数就跟着变"
+        action_family = "VOUCHER_EDIT"
+
     return {
         "id": row.id,
         "book_id": row.book_id,
         "book_name": book.name if book else "",
         "company_name": book.company_name if book else "",
         "period_code": row.period_code,
+        # 提案格式：**1 = 首期凭证提案，2 = 第二阶段账务变更**。
+        # 「已执行」在两种格式下含义不同（未记账凭证 vs 已记账/已结转/已结账），
+        # 说错就是假话 —— 出参自带这个标记，调用方才分得清该怎么说。
+        "format_version": int(row.format_version or 1),
+        "action_family": action_family,
+        "requires_password": requires_password,
+        "password_reason": password_reason,
         "token_name": row.source_token_name,
         "status": status,
         "can_confirm": bool(status == STATUS_PENDING and blocked is None),
         "blocked_reason": blocked,
         "preview_digest": row.preview_digest,
-        "review_url": _review_url(row.id, row.book_id),
+        # 直接执行的提案**没有审核链接**：它没有等人确认，不需要用户点开
+        # 什么。给一个链接只会让人以为还有一步没做。
+        "review_url": None if row.executed_directly else _review_url(
+            row.id, row.book_id),
+        "executed_directly": bool(row.executed_directly),
         "created_at": _iso(row.created_at),
         "expires_at": _iso(row.expires_at),
         "reason": row.reason,
-        "operations": [{
-            "action": op.get("action"),
-            "voucher_id": op.get("voucher_id"),
-            "before": op.get("before"),
-            "after": op.get("after"),
-        } for op in (row.operations or [])],
+        "operations": operations,
         # 未执行时是空列表而不是 null：出参 schema 承诺「回执是一个列表」，
         # 用 null 会让 MCP 的 outputSchema 校验直接失败。
         "result": row.result or [],
@@ -702,6 +737,8 @@ def create_proposal(principal: mcp_auth.McpPrincipal, payload: ProposalIn) -> di
 
 
 def _create_proposal(principal: mcp_auth.McpPrincipal, payload: ProposalIn) -> dict:
+    if settings.mcp_proposals_kill_switch:
+        raise ProposalForbidden("MCP 受控写入已被紧急关闭")
     if not settings.mcp_write_proposals_enabled:
         raise ProposalForbidden("MCP 受控写入功能已关闭")
     _review_base()   # 配置缺失/不可信时提前拒绝，不回一个空链接
@@ -819,6 +856,11 @@ def read_proposal(principal: mcp_auth.McpPrincipal, proposal_id: str) -> dict:
 
 def _lock_dependencies(db: Session, row: McpProposal) -> None:
     """系统一致锁序：期间 → 按固定顺序的凭证 → 科目依赖。"""
+    if int(row.format_version or 0) >= 2:
+        from app.accounting import mcp_actions
+
+        mcp_actions.lock_dependencies(db, row)
+        return
     db.execute(select(Period.id).where(Period.id == row.period_id)
                .with_for_update()).all()
     voucher_ids = sorted({
@@ -833,6 +875,10 @@ def _lock_dependencies(db: Session, row: McpProposal) -> None:
 
 def _freshness_problem(db: Session, row: McpProposal) -> Optional[str]:
     """按**当前库**核冻结依赖。返回不可确认的原因，没问题返回 ``None``。"""
+    if int(row.format_version or 0) >= 2:
+        from app.accounting import mcp_actions
+
+        return mcp_actions.freshness_problem(db, row)
     period = db.get(Period, row.period_id)
     if period is None:
         return "会计期间已不存在"
@@ -944,11 +990,22 @@ def _execute(db: Session, *, proposal_id: str, book_id: int,
     if preview_digest != row.preview_digest:
         raise ProposalConflict(
             "审核摘要不一致（页面内容可能已变化），请刷新后重试", code="digest")
-    if not settings.mcp_write_proposals_enabled:
-        raise ProposalForbidden("MCP 受控写入功能已关闭")
-    if not mcp_auth.token_can_propose(db, row.source_token_id, row.owner_user_id):
-        raise ProposalRevoked(
-            "来源令牌已失效或已关闭提案能力，请重新提交提案")
+    if settings.mcp_proposals_kill_switch:
+        raise ProposalForbidden("MCP 受控写入已被紧急关闭")
+    is_format2 = int(row.format_version or 0) >= 2
+    if is_format2:
+        if not settings.mcp_accounting_proposals_enabled:
+            raise ProposalForbidden("MCP 账务变更提案功能已关闭")
+        if not mcp_auth.token_can_propose_accounting(
+                db, row.source_token_id, row.owner_user_id):
+            raise ProposalRevoked(
+                "来源令牌已失效或已关闭提案能力，请重新提交提案")
+    else:
+        if not settings.mcp_write_proposals_enabled:
+            raise ProposalForbidden("MCP 受控写入功能已关闭")
+        if not mcp_auth.token_can_propose(db, row.source_token_id, row.owner_user_id):
+            raise ProposalRevoked(
+                "来源令牌已失效或已关闭提案能力，请重新提交提案")
 
     link = db.scalar(select(UserBook).where(
         UserBook.user_id == user.id, UserBook.book_id == book_id))
@@ -964,66 +1021,89 @@ def _execute(db: Session, *, proposal_id: str, book_id: int,
     if problem:
         raise ProposalStale(problem)
 
-    saved: list[tuple[dict, Voucher]] = []
-    try:
-        for op in row.operations or []:
-            after = op["after"]
-            entries = [{
-                "subject_id": int(entry["subject_id"]),
-                "direction": entry["direction"],
-                "amount": entry["amount"],       # 两位小数字符串，money() 再量化
-                "summary": entry.get("summary") or "",
-                "aux_ref": {},
-            } for entry in after["entries"]]
-            when = date.fromisoformat(after["voucher_date"])
+    if is_format2:
+        from app.accounting import mcp_actions
 
+        try:
+            results = mcp_actions.execute_frozen(db, row, user)
+        except ValueError as exc:
+            raise ProposalStale(f"执行时业务校验未通过：{exc}") from exc
+        saved = []
+        log_after = {
+            "proposal_id": row.id,
+            "source_token_id": row.source_token_id,
+            "source_token_name": row.source_token_name,
+            "action_family": row.action_family,
+            "results": results,
+        }
+    else:
+        saved: list[tuple[dict, Voucher]] = []
+        try:
+            for op in row.operations or []:
+                after = op["after"]
+                entries = [{
+                    "subject_id": int(entry["subject_id"]),
+                    "direction": entry["direction"],
+                    "amount": entry["amount"],       # 两位小数字符串，money() 再量化
+                    "summary": entry.get("summary") or "",
+                    "aux_ref": {},
+                } for entry in after["entries"]]
+                when = date.fromisoformat(after["voucher_date"])
+
+                if op["action"] == "create_voucher":
+                    voucher = create_voucher(
+                        db, book_id=book_id, user=user, voucher_date=when,
+                        entries=entries, remark=after.get("remark") or "",
+                        attachments=int(after.get("attachments") or 0),
+                        source="MANUAL", commit=False, enforce_date_order=True)
+                    if voucher.period_id != row.period_id:
+                        raise ProposalStale("新增凭证落到了别的会计期间，已整批撤销")
+                else:
+                    voucher = db.get(Voucher, int(op["voucher_id"]))
+                    if voucher is None or voucher.book_id != book_id:
+                        raise ProposalStale("原凭证已被删除")
+                    update_voucher(
+                        db, voucher, user,
+                        {"voucher_date": when, "entries": entries,
+                         "remark": after.get("remark") or "",
+                         "attachments": int(after.get("attachments") or 0)},
+                        expected_version=op.get("expected_version"), commit=False)
+                saved.append((op, voucher))
+
+            # **flush 后从库回读**，与冻结的右栏逐字段比 —— 只排除自动分配的凭证号。
+            db.flush()
+        except ValueError as exc:
+            # 业务校验（借贷平衡、科目年度/末级、日期顺序等）在执行时才失败：
+            # 这是「冻结之后依赖变了」，按 STALE 处理并提示重提，不是 500。
+            raise ProposalStale(f"执行时业务校验未通过：{exc}") from exc
+        # 快照要用的科目直接从冻结载荷取（与冻结时同一批 id，已经锁住）。
+        subject_ids = {
+            int(entry["subject_id"])
+            for op in (row.operations or [])
+            for entry in op["after"]["entries"]
+        }
+        subjects = _subject_map(db, subject_ids)
+
+        results = []
+        for op, voucher in saved:
+            db.expire(voucher, ["entries"])
+            real = _snapshot(voucher, voucher.entries, subjects)
+            actual = real
+            expected = op["after"]
             if op["action"] == "create_voucher":
-                voucher = create_voucher(
-                    db, book_id=book_id, user=user, voucher_date=when,
-                    entries=entries, remark=after.get("remark") or "",
-                    attachments=int(after.get("attachments") or 0),
-                    source="MANUAL", commit=False, enforce_date_order=True)
-                if voucher.period_id != row.period_id:
-                    raise ProposalStale("新增凭证落到了别的会计期间，已整批撤销")
-            else:
-                voucher = db.get(Voucher, int(op["voucher_id"]))
-                if voucher is None or voucher.book_id != book_id:
-                    raise ProposalStale("原凭证已被删除")
-                update_voucher(
-                    db, voucher, user,
-                    {"voucher_date": when, "entries": entries,
-                     "remark": after.get("remark") or "",
-                     "attachments": int(after.get("attachments") or 0)},
-                    expected_version=op.get("expected_version"), commit=False)
-            saved.append((op, voucher))
-
-        # **flush 后从库回读**，与冻结的右栏逐字段比 —— 只排除自动分配的凭证号。
-        db.flush()
-    except ValueError as exc:
-        # 业务校验（借贷平衡、科目年度/末级、日期顺序等）在执行时才失败：
-        # 这是「冻结之后依赖变了」，按 STALE 处理并提示重提，不是 500。
-        raise ProposalStale(f"执行时业务校验未通过：{exc}") from exc
-    # 快照要用的科目直接从冻结载荷取（与冻结时同一批 id，已经锁住）。
-    subject_ids = {
-        int(entry["subject_id"])
-        for op in (row.operations or [])
-        for entry in op["after"]["entries"]
-    }
-    subjects = _subject_map(db, subject_ids)
-
-    results = []
-    for op, voucher in saved:
-        db.expire(voucher, ["entries"])
-        real = _snapshot(voucher, voucher.entries, subjects)
-        actual = real
-        expected = op["after"]
-        if op["action"] == "create_voucher":
-            # 凭证号是「确认时按正常规则自动分配」的生成型字段，不算审批内容。
-            actual = {k: v for k, v in actual.items() if k != "voucher_no"}
-            expected = {k: v for k, v in expected.items() if k != "voucher_no"}
-        if actual != expected:
-            raise ProposalStale("保存结果与已确认的预览不一致，已整批撤销")
-        results.append(real)
+                # 凭证号是「确认时按正常规则自动分配」的生成型字段，不算审批内容。
+                actual = {k: v for k, v in actual.items() if k != "voucher_no"}
+                expected = {k: v for k, v in expected.items() if k != "voucher_no"}
+            if actual != expected:
+                raise ProposalStale("保存结果与已确认的预览不一致，已整批撤销")
+            results.append(real)
+        log_after = {
+            "proposal_id": row.id,
+            "source_token_id": row.source_token_id,
+            "source_token_name": row.source_token_name,
+            "vouchers": [{"id": v.id, "voucher_no": v.voucher_no}
+                         for _op, v in saved],
+        }
 
     row.status = STATUS_APPLIED
     row.result = results
@@ -1038,16 +1118,10 @@ def _execute(db: Session, *, proposal_id: str, book_id: int,
         entity_id=row.id,
         user=user,
         book_id=book_id,
-        detail=(f"确认 MCP 提案 {row.id}：{len(saved)} 个动作"
+        detail=(f"确认 MCP 提案 {row.id}：{len(results)} 个动作"
                 f"（来源令牌 {row.source_token_name or '已删除'}）"),
         before={"status": STATUS_PENDING},
-        after={
-            "proposal_id": row.id,
-            "source_token_id": row.source_token_id,
-            "source_token_name": row.source_token_name,
-            "vouchers": [{"id": v.id, "voucher_no": v.voucher_no}
-                         for _op, v in saved],
-        },
+        after=log_after,
     )
     # 业务变更 + 提案消费 + 成功审计：**同一次 commit**。
     db.commit()

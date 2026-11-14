@@ -262,7 +262,10 @@ def test_改凭证日期跨期自动换号且不漏数据库英文原文(client,
 
 
 def _book_2025_voucher(db, book, subjects, amount="100"):
+    from sqlalchemy import update
+
     from app.accounting.vouchers import create_voucher
+    from app.models import Voucher
 
     user = db.query(SysUser).join(UserBook, UserBook.user_id == SysUser.id).filter(
         UserBook.book_id == book.id).first()
@@ -274,6 +277,10 @@ def _book_2025_voucher(db, book, subjects, amount="100"):
                  {"subject_id": subjects["5001"].id, "direction": "CREDIT",
                   "amount": amount, "summary": "2025 年的业务"}],
     )
+    # 直接置成已记账：2026-11-14 起改编码的禁令只看**已记账**凭证 / 非零期初，
+    # 未记账的发生额不再单独挡住它（迁移 0056）。这里要钉的是「年度」口径。
+    db.execute(update(Voucher).where(Voucher.id == v.id)
+               .values(status="POSTED", posted_by=user.username))
     db.commit()
     return v
 

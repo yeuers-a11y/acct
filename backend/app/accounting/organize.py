@@ -833,6 +833,33 @@ def plan_organize(
     return plans
 
 
+def preview_organize(db: Session, *, book_id: int, period_id: int | None,
+                     strategy: str = "SORT_DATE") -> dict:
+    """**单期间**整理的只读预览：完整旧号→新号映射（直接复用 ``plan_organize``）。
+
+    提案只能整理一个期间，所以这里拒绝 ``period_id=None``（整账套隐式整理）。
+    预览不锁、不发号、不落库；执行端 ``apply_organize`` 走的就是同一个
+    ``plan_organize``，确认时在锁内重算。
+    """
+    if period_id is None:
+        raise ValueError("只能预览单个期间的整理，请指定 period_id")
+    period = db.scalar(select(Period).where(
+        Period.id == period_id, Period.book_id == book_id))
+    if period is None:
+        raise ValueError("会计期间不存在")
+    plan = plan_organize(db, book_id=book_id, period_id=period_id,
+                         strategy=strategy)[0]
+    out = plan.to_dict()
+    out.update({
+        "strategy": strategy,
+        "locked": bool(period.locked),
+        "blocked_reason": (
+            f"会计期间 {period_label(period.year, period.month)} 已结账，不能整理凭证"
+            if period.locked else None),
+    })
+    return out
+
+
 def _dominant_prefix_of_nos(nos: list[str]) -> str:
     """取出现次数最多的前缀，保证重编号后仍是原来的凭证字。
 
@@ -913,6 +940,70 @@ def period_prefix(db: Session, period: Period, fallback: str = "记") -> str:
     return max(counts.items(), key=lambda kv: (kv[1], kv[0] == "记"))[0]
 
 
+def delete_gap_impact(db: Session, book_id: int, period: Period,
+                      deleting: set[int]) -> dict:
+    """删除凭证对号段的完整影响（**只读**）：断号、可在哪一侧补、以及死路。
+
+    ``irreparable_gaps``（删除闸门）与 ``vouchers.preview_delete_vouchers``
+    （提案预览）都调这一份 —— 预览若另写一套「近似」号段算法，用户确认的
+    右栏就会与实际删完之后的号段不一致。
+    """
+    rows = list(db.scalars(
+        select(Voucher).where(
+            Voucher.period_id == period.id, Voucher.book_id == book_id)
+    ).all())
+    removed = [v.voucher_no for v in rows if v.id in deleting]
+    keep = [v for v in rows if v.id not in deleting]
+    before = _analyze_rows([
+        _VoucherRow(v.voucher_no, v.voucher_date, v.status) for v in rows])
+    out = {
+        "period_id": period.id,
+        "period": period_label(period.year, period.month),
+        "removed_nos": removed,
+        "gaps_before": before["gaps"],
+        "gaps_after": [],
+        "fixable": [],
+        "stuck": [],
+    }
+    if not keep:
+        return out
+    keep_rows = [_VoucherRow(v.voucher_no, v.voucher_date, v.status)
+                 for v in keep]
+    out["gaps_after"] = _analyze_rows(keep_rows)["gaps"]
+    out["fixable"], out["stuck"] = fixable_gaps(keep_rows)
+    return out
+
+
+def delete_blocked_reason(db: Session, book_id: int,
+                          rows: list[Voucher]) -> str | None:
+    """删除入口的断号死路判据（**只读**）。能删返回 ``None``。
+
+    Web 删除路由与 MCP 预览共用这一份；路由层只把返回的字符串翻成 400。
+    已记账凭证由调用方/删除服务先拒，这里跳过号段分析。
+    """
+    if any(v.status == "POSTED" for v in rows):
+        return None
+    by_period: dict[int, list[Voucher]] = {}
+    for v in rows:
+        by_period.setdefault(v.period_id, []).append(v)
+    for period_id, victims in by_period.items():
+        period = db.scalar(select(Period).where(
+            Period.id == period_id, Period.book_id == book_id))
+        if period is None:
+            continue
+        impact = delete_gap_impact(
+            db, book_id, period, {v.id for v in victims})
+        if impact["stuck"]:
+            return (
+                f"删掉之后 {period.code} 的号段会断在 {'、'.join(impact['stuck'])}，"
+                f"而这个洞「整理凭证」补不上（它只给未记账的凭证重新发号，"
+                f"已记账的那些号动不了）—— 那样这个月就既不能记账也不能结账了。"
+                f"请先到「期末结账」对 {period.code} 执行「反结账」"
+                f"（把已记账的凭证退回未记账），再删这几张。"
+            )
+    return None
+
+
 def irreparable_gaps(db: Session, book_id: int, period: Period,
                      deleting: set[int]) -> list[str]:
     """删掉 ``deleting``（凭证 id 集合）之后，这个期间会留下哪些
@@ -935,18 +1026,9 @@ def irreparable_gaps(db: Session, book_id: int, period: Period,
 
     返回断号的凭证号（空列表 = 删掉之后号段仍然修得回来）。
     """
-    rows = list(db.scalars(
-        select(Voucher).where(
-            Voucher.period_id == period.id, Voucher.book_id == book_id)
-    ).all())
-    keep = [v for v in rows if v.id not in deleting]
-    if not keep:
-        return []
     # 断号用**与体检同一份**算法（``_analyze_rows``）算 —— 用户看到的
     # 「断在 记0002」和体检报出来的「断号 1 个：记0002」必须是同一个。
-    _fixable, stuck = fixable_gaps([
-        _VoucherRow(v.voucher_no, v.voucher_date, v.status) for v in keep])
-    return stuck
+    return delete_gap_impact(db, book_id, period, deleting)["stuck"]
 
 
 def assert_tidy(db: Session, periods: list[Period]) -> None:
@@ -1063,8 +1145,13 @@ def apply_organize(
     user: SysUser,
     period_id: int | None = None,
     strategy: str = "SORT_DATE",
+    commit: bool = True,
 ) -> dict:
-    """落库整理。返回每期的实际改动张数。"""
+    """落库整理。返回每期的实际改动张数。
+
+    ``commit=False`` 让调用方把整理并入外层事务（年度结转的补洞步骤、
+    MCP 提案执行都要求这一点）。默认 ``True``，历史调用方一字不改。
+    """
     # P2-1：**先锁，再算**。
     #
     # 原来是「先 plan_organize 算方案、再取行锁」，而 plan_organize 自己就是
@@ -1080,8 +1167,9 @@ def apply_organize(
     # 全部期间），不需要看凭证就能确定，所以完全可以在算方案之前拿到。
     #
     # 锁粒度选期间而不是账套：整理是逐期发号的，锁期间就够把「同一个期间的
-    # 号段」串行化，不同期间仍可并行。锁顺序按 ``ord`` 升序 —— 全项目行锁
-    # 只有这两处，顺序一致才不会成环。
+    # 号段」串行化，不同期间仍可并行。锁顺序按 ``ord`` 升序 —— **全项目的
+    # 期间行锁都是这个顺序**（结账、结转、记账、MCP 直接执行都是），
+    # 顺序一致才不会成环。
     #
     # 代价：不指定期间时，锁的是本账套**全部**期间，而不是「算下来有改动的
     # 那些」。那是没办法的 —— 「有改动」这件事正是要读凭证才知道的，而读
@@ -1131,7 +1219,8 @@ def apply_organize(
         before={"old": {str(k): v for k, v in before.items()}} if before else None,
         after={"count": total_changed},
     )
-    db.commit()
+    if commit:
+        db.commit()
 
     return {"strategy": strategy, "total_changed": total_changed, "periods": result}
 

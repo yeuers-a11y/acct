@@ -385,15 +385,15 @@ CREATE TRIGGER trg_voucher_delete_guard BEFORE DELETE ON voucher
 CREATE OR REPLACE FUNCTION fn_subject_guard() RETURNS trigger AS $$
 BEGIN
     IF TG_OP = 'UPDATE' AND NEW.code IS DISTINCT FROM OLD.code THEN
-        -- 判据是**整棵子树**的本年度发生额，不是这个科目自己身上的分录。
+        -- 第二阶段判据（用户 2026-11-14 确认）：
+        --   ① 本科目所属年度的整棵子树存在 POSTED 凭证 —— **存在性**，不按净额，
+        --      不加 ``amount <> 0``（冲销后净额为 0 也仍然算「有已记账凭证」）；
+        --   ② 子树存在非零期初 —— 没有 POSTED 发生额时，余额就等于期初。
+        -- 未记账的非零发生额**不再单独构成改编码禁令**；它仍然是真实引用，
+        -- 所以删除科目时照样挡住。
         --
-        -- 账簿引擎把分录上卷到各级父科目（app/ledger/engine.py::_ancestor_map），
-        -- 所以父科目的本年发生额来自它的下级，对使用者来说「它有记账」是真的。
-        -- 只查 e.subject_id = OLD.id 的话，汇总级科目一律查不到分录，
-        -- 于是「末级改不了编码、汇总级随便改」——同一棵树上自相矛盾。
-        --
-        -- 与 app/api/subjects.py::update_subject 的 current_year_activity 同口径，
-        -- 两边都错才会被 test_subject_guardrails 的同源断言抓住。
+        -- 与 app/accounting/subjects.py::subject_facts / update_subject 同口径，
+        -- 两边都错才会被 tests/test_subject_year_code_subtree.py 的同源断言抓住。
         -- 深度上限 32 与引擎的 guard < 32 对齐：科目树不该有环，万一有也不能把
         -- 触发器挂死在这里。
         IF EXISTS (
@@ -411,23 +411,34 @@ BEGIN
             )
             SELECT 1
             FROM entry e
+            JOIN voucher v ON v.id = e.voucher_id
             JOIN period p ON p.book_id = e.book_id AND p.ord = e.period_ord
             WHERE e.book_id = OLD.book_id
               AND e.subject_id IN (SELECT id FROM sub)
-              AND e.amount <> 0
-              -- 「本年度」= **这个科目自己的年度**（``OLD.year``），迁移 0032 之后。
-              --
-              -- 原来这里是「账套最近一期有凭证的年度」——那是个**账套级**的口径，
-              -- 在「一个账套挂多个年度」的新模型下不再成立：2027 年那张科目表
-              -- 是另一张表，它有没有发生额要按 2027 算，而不是看账套最近记到哪年。
-              --
-              -- 顺带修掉一个旧的口径错位：旧写法在「账套有 2026/2027 两年的
-              -- 期间、但凭证只记到 2026」时，2027 年新增的科目改编码会被
-              -- 拿 2026 年的发生额来拦 —— 判据和被改的科目根本不是同一年。
-              -- 现在判据与被改对象同年度（``OLD.year``），口径自洽。
               AND p.year = OLD.year
+              AND v.status = 'POSTED'
+        ) OR EXISTS (
+            WITH RECURSIVE sub AS (
+                SELECT s.id, 0 AS depth
+                FROM subject s
+                WHERE s.id = OLD.id
+                UNION ALL
+                SELECT c.id, sub.depth + 1
+                FROM subject c
+                JOIN sub ON c.parent_id = sub.id
+                WHERE c.book_id = OLD.book_id
+                  AND c.year = OLD.year
+                  AND sub.depth < 32
+            )
+            SELECT 1
+            FROM period_opening po
+            JOIN period p ON p.id = po.period_id
+            WHERE po.book_id = OLD.book_id
+              AND po.subject_id IN (SELECT id FROM sub)
+              AND p.year = OLD.year
+              AND po.amount <> 0
         ) THEN
-            RAISE EXCEPTION '科目 % 本年度已有发生额，不能修改编码', OLD.code
+            RAISE EXCEPTION '科目 % 本年度已有余额或已记账凭证，不能修改编码', OLD.code
                 USING ERRCODE = 'check_violation';
         END IF;
     END IF;

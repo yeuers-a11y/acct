@@ -39,8 +39,6 @@ const {
 const {
   compareVoucher, isRedAmount, operationLabel, plainVoucher, proposalCounts, voucherTotals,
 } = await vite.ssrLoadModule('/src/utils/proposalDiff.js')
-const { normalizeTokenList, canToggleProposalPermission } =
-  await vite.ssrLoadModule('/src/utils/mcpTokenList.js')
 const {
   notifyBookChanged, onBookChanged, BOOK_CHANGE_STORAGE_KEY, EXTERNAL_CHANGE_EVENT,
 } = await vite.ssrLoadModule('/src/utils/bookChangeBroadcast.js')
@@ -232,8 +230,8 @@ await t('改成大白话：科目名 + 借方/贷方 + 金额，差额由系统�
   assert.equal(plain.create, false)
   assert.equal(plain.rows.length, 2)
   assert.equal(plain.rows[0].before.subject, '办公费')
-  assert.equal(plain.rows[0].before.dir, '借方')
-  assert.equal(plain.rows[1].after.dir, '贷方')
+  assert.equal(plain.rows[0].before.dir, '借')
+  assert.equal(plain.rows[1].after.dir, '贷')
   assert.equal(plain.rows[0].after.amount, '1,200.00')
   assert.equal(plain.rows[0].amountChanged, true)
   assert.equal(plain.rows[0].delta, '+200.00', '差额没算出来 —— 用户要自己做减法')
@@ -370,43 +368,6 @@ await t('附单据张数不上页：快照里有也不显示，也不进修改�
   const plain = plainVoucher(op)
   assert.equal(plain.attachments, undefined, '小公司不看张数，这一行不该再出现')
   assert.equal(plain.changedCount, 0)
-})
-
-// ---------------------------------------------------------------- 密钥能力位
-
-console.log('')
-console.log('== 密钥列表：能力位与总开关 ==')
-
-await t('老形状（数组、没有能力位）按“服务端未开启”处理', () => {
-  const normalized = normalizeTokenList([{ id: 1, name: 'x' }])
-  assert.equal(normalized.items.length, 1)
-  assert.equal(normalized.proposalsEnabled, false)
-})
-
-await t('新形状：顶层总开关说了算', () => {
-  assert.equal(normalizeTokenList({
-    items: [{ id: 1, can_propose_changes: false }], proposals_enabled: true,
-  }).proposalsEnabled, true)
-  assert.equal(normalizeTokenList({
-    items: [{ id: 1, can_propose_changes: true }], proposals_enabled: false,
-  }).proposalsEnabled, false)
-})
-
-await t('数组回执：总开关在每枚令牌上（全局关着时卡片不点亮）', () => {
-  const off = normalizeTokenList([
-    { id: 1, can_propose_changes: true, proposals_enabled: false },
-  ])
-  assert.equal(off.proposalsEnabled, false)
-  assert.equal(normalizeTokenList([
-    { id: 1, can_propose_changes: true, proposals_enabled: true },
-  ]).proposalsEnabled, true)
-})
-
-await t('吊销 / 宽限期的令牌不能切换提案能力', () => {
-  assert.equal(canToggleProposalPermission({ status: 'ACTIVE' }), true)
-  assert.equal(canToggleProposalPermission({ status: 'REVOKED' }), false)
-  assert.equal(canToggleProposalPermission({ status: 'ACTIVE', in_grace: true }), false)
-  assert.equal(canToggleProposalPermission({ status: 'ACTIVE', enabled: false }), false)
 })
 
 // ---------------------------------------------------------------- 跨标签页

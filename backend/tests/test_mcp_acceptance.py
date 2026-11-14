@@ -334,7 +334,8 @@ def test_agent能拿到完整的工具清单(client, auth, admin_user):
         "get_fund_line", "income_expense_trend", "render_report", "accounting_context",
         "list_fund_sources", "get_shared_card_ledger_line",
         "get_shared_card_candidates", "reconcile_shared_card",
-        "propose_voucher_changes", "get_change_proposal",
+        "propose_voucher_changes", "propose_accounting_changes",
+        "get_change_proposal",
     }
     for tool in tools:
         assert tool.get("description"), f"工具 {tool['name']} 没有说明"

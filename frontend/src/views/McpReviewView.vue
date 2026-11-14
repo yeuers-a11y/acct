@@ -13,7 +13,7 @@
     <header class="review-top">
       <div class="review-heading">
         <h1>AI 要改你的账</h1>
-        <p v-if="proposal" class="review-sub">账套：{{ bookLabel }} · {{ periodLabel }}</p>
+        <p v-if="proposal" class="review-sub">账套：{{ bookLabel }}<template v-if="periodLabel"> · {{ periodLabel }}</template></p>
       </div>
       <div class="review-side">
         <template v-if="proposal">
@@ -38,21 +38,19 @@
     </div>
 
     <template v-else-if="proposal">
-      <!-- 「会发生什么」：四句话，一眼看懂点下去会发生什么。**只在待确认时出现** ——
+      <!-- 「会发生什么」：几句话，一眼看懂点下去会发生什么。**只在待确认时出现** ——
            终态顶栏已经有状态、「系统核对」那一行也说了结局，再来一块横幅只是重复。 -->
       <section v-if="!terminal" class="review-hero is-wait">
         <p class="hero-title">这还只是一条建议</p>
-        <p class="hero-desc">AI 只是提了个建议，什么都还没发生。</p>
-        <ul class="hero-points">
-          <li>确认前，你的账一个数都没动</li>
-          <li>确认后存成凭证</li>
-          <li>要再输一次你的当前密码，才算数</li>
-          <li>选「不用改」，你的账一个数都不会动</li>
-        </ul>
+        <p class="hero-desc">AI 只是提了个建议，经过你确认后才会改动。</p>
       </section>
 
-      <div v-if="staleDetected || expired || systemBlocked || verifying || errorText" class="review-notices">
-        <el-alert v-if="staleDetected" type="error" :closable="false" show-icon
+      <div v-if="unknownAction || staleDetected || expired || systemBlocked || verifying || errorText"
+           class="review-notices">
+        <el-alert v-if="unknownAction" type="error" :closable="false" show-icon
+          title="这份提案里有本页不认识的改动"
+          description="不能确认 —— 这一页没法把它讲清楚。请让 AI 重新提交一份。"/>
+        <el-alert v-else-if="staleDetected" type="error" :closable="false" show-icon
           title="这份预览已经过期"
           description="账上内容在这期间变了，你看到的已经不是将要保存的内容。点下面的「重新加载」重新看一遍。" />
         <el-alert v-else-if="expired" type="warning" :closable="false" show-icon
@@ -85,17 +83,64 @@
 
         </section>
 
+        <!-- 第二阶段的动作：各按各的业务内容左右对照。**不套凭证分录那张表** ——
+             删凭证看的是释放了什么，改科目看的是年度与前后值，整理看的是旧号新号。 -->
+        <section v-for="(op, index) in actionOps" :key="`acc-${index}`" class="paper-block">
+          <div class="op-head">
+            <h2>{{ op.title }}</h2>
+            <span v-if="op.subtitle" class="op-sub">{{ op.subtitle }}</span>
+          </div>
+
+          <div class="compare">
+            <div class="compare-head">
+              <div class="cell">{{ beforeLabel }}</div>
+              <div class="cell">{{ afterLabel }}</div>
+            </div>
+
+            <div v-for="(r, i) in op.rows" :key="i" class="compare-row" :class="{ 'is-changed': r.changed }">
+              <div v-for="(side, si) in [r.left, r.right]" :key="si" class="cell" :class="si === 0 ? 'before' : 'after'">
+                <span v-if="side.label || side.total" class="line-head">
+                  <span v-if="side.label" class="line-label">{{ side.label }}</span>
+                  <span v-if="side.total" class="line-total">{{ side.total }}</span>
+                </span>
+                <span v-if="side.text" class="line-text">{{ side.text }}</span>
+                <span v-if="side.sub" class="line-sub">{{ side.sub }}</span>
+                <ul v-if="side.items && side.items.length" class="mini-list">
+                  <li v-for="(item, j) in side.items" :key="j">
+                    <span class="line-main">{{ item.main }}</span>
+                    <span v-if="item.sub" class="line-sub">{{ item.sub }}</span>
+                  </li>
+                </ul>
+                <span v-if="side.lines && side.lines.length" class="mini-lines">
+                  <span v-for="(line, j) in side.lines" :key="j" class="line-main">
+                    <span class="subject">{{ line.subject }}</span>
+                    <span class="dir">{{ line.dir }}</span>
+                    <span class="amount" :class="{ red: line.red }">{{ line.amount }} 元</span>
+                    <span v-if="line.summary" class="line-sub">{{ line.summary }}</span>
+                  </span>
+                </span>
+                <span v-if="side.empty" class="muted">{{ side.empty }}</span>
+              </div>
+            </div>
+          </div>
+
+          <p v-for="(note, i) in op.notes" :key="i" class="op-note">{{ note }}</p>
+        </section>
+
+        <!-- 首期：凭证新增/修改 —— 老的分录对照表原样保留。 -->
+        <template v-if="!accounting">
         <section v-for="(op, index) in ops" :key="index" class="paper-block">
           <div class="op-head">
             <h2>{{ op.title }}</h2>
             <span v-if="!op.create && op.changedCount" class="op-changed">改了 {{ op.changedCount }} 处</span>
             <span v-if="op.orderChanged" class="op-changed">分录顺序调整</span>
             <span class="op-sub">{{ opSubtitle(op) }}</span>
+            <!-- 借贷平跟着标题一行、推到最右（用户 2026-11-14 让挪上来的），
+                 不再单占表格下面那行。 -->
+            <p class="balance-note" :class="{ bad: !op.total.balanced }">
+              {{ op.total.balanced ? '✓ 借贷平' : '✗ 借贷不平，请不要确认' }}
+            </p>
           </div>
-          <p v-if="!op.remark.changed && op.remark.after" class="op-remark">
-            备注：{{ op.remark.after }}
-          </p>
-
           <div class="compare">
             <div class="compare-head">
               <div class="cell">{{ beforeLabel }}</div>
@@ -135,31 +180,36 @@
                  class="compare-row" :class="[`is-${row.state}`, { quiet: row.state === 'same' }]">
               <div class="cell before">
                 <template v-if="row.before">
-                  <span class="line-main">
-                    <span class="subject">{{ row.before.subject }}</span>
-                    <span class="dir">{{ row.before.dir }}</span>
-                    <span class="amount" :class="{ red: row.before.red }">{{ row.before.amount }} 元</span>
+                  <span class="mini-lines entry-lines">
+                    <span class="line-main">
+                      <span class="dir">{{ row.before.dir }}</span>
+                      <span class="subject">{{ row.before.subject }}</span>
+                      <span class="amount" :class="{ red: row.before.red }">{{ row.before.amount }} 元</span>
+                      <span v-if="row.before.summary" class="line-sub">{{ row.before.summary }}</span>
+                    </span>
                   </span>
-                  <span v-if="row.before.summary" class="line-sub">{{ row.before.summary }}</span>
                 </template>
                 <span v-else class="muted">没有这一行</span>
               </div>
               <div class="cell after">
                 <template v-if="row.after">
-                  <span class="line-main">
-                    <!-- 每一处变化都要有**文字**标记，不能只靠左边那条颜色：
-                         科目换了名字、金额改了数、摘要改了几个字，都长得很像。 -->
-                    <span class="subject">{{ row.after.subject }}<em v-if="row.subjectChanged" class="chip">换了科目</em></span>
-                    <span class="dir">{{ row.after.dir }}<em v-if="row.directionChanged" class="chip">方向变更</em></span>
-                    <span class="amount" :class="{ red: row.after.red, strong: row.amountChanged }">
-                      {{ row.after.amount }} 元
-                      <em v-if="row.amountChanged" class="chip">变了</em>
+                  <span class="mini-lines entry-lines">
+                    <span class="line-main">
+                      <!-- 每一处变化都要有**文字**标记，不能只靠左边那条颜色：
+                           科目换了名字、金额改了数、摘要改了几个字，都长得很像。 -->
+                      <span class="dir">{{ row.after.dir }}<em v-if="row.directionChanged" class="chip">方向变更</em></span>
+                      <span class="subject">{{ row.after.subject }}<em v-if="row.subjectChanged" class="chip">换了科目</em></span>
+                      <span class="amount" :class="{ red: row.after.red, strong: row.amountChanged }">{{ row.after.amount }} 元</span>
+                      <!-- 金额的变化量挂在金额下面一行，不跟金额挤在一行（用户 2026-11-14 定的）。 -->
+                      <span v-if="row.amountChanged || row.delta" class="amount-change">
+                        <em v-if="row.amountChanged" class="chip">变了</em>
+                        <span v-if="row.delta" class="delta">{{ row.delta }} 元</span>
+                      </span>
+                      <span v-if="row.after.summary || row.summaryChanged" class="line-sub">
+                        {{ row.after.summary || '（摘要已清空）' }}
+                        <em v-if="row.summaryChanged" class="chip">变了</em>
+                      </span>
                     </span>
-                    <span v-if="row.delta" class="delta">{{ row.delta }} 元</span>
-                  </span>
-                  <span v-if="row.after.summary || row.summaryChanged" class="line-sub">
-                    {{ row.after.summary || '（摘要已清空）' }}
-                    <em v-if="row.summaryChanged" class="chip">变了</em>
                   </span>
                 </template>
                 <span v-else class="muted">{{ applied ? '这一行已删除' : terminal ? '原拟删除这一行' : '这一行会被删掉' }}</span>
@@ -168,27 +218,32 @@
 
             <div class="compare-row compare-total" :class="{ 'is-changed': op.total.changed }">
               <div class="cell before">
-                <span class="line-label">合计</span>
-                <span class="line-main">
+                <span class="line-main total-line">
+                  <span class="total-label">合计</span>
                   <span class="amount">{{ op.total.before ? `${op.total.before} 元` : '—' }}</span>
                 </span>
               </div>
               <div class="cell after">
-                <span class="line-label">合计</span>
-                <span class="line-main">
+                <span class="line-main total-line">
+                  <span class="total-label">合计</span>
                   <span class="amount strong">{{ op.total.after ? `${op.total.after} 元` : '—' }}</span>
                   <span v-if="op.total.changed" class="delta">{{ op.total.delta }} 元</span>
                 </span>
               </div>
             </div>
           </div>
+        </section>
+        </template>
 
-          <p class="balance-note" :class="{ bad: !op.total.balanced }">
-            {{ op.total.balanced ? '✓ 借贷平' : '✗ 借贷不平，请不要确认' }}
-          </p>
+        <!-- 执行回执：首期是凭证快照，第二阶段是「做了什么」的一句话。 -->
+        <section v-if="accounting && actionResults.length" class="paper-block">
+          <h2 class="brief-title">已经执行完</h2>
+          <div v-for="(row, i) in actionResults" :key="i" class="result-row">
+            <span>{{ row.text }}</span>
+          </div>
         </section>
 
-        <section v-if="resultRows.length" class="paper-block">
+        <section v-else-if="resultRows.length" class="paper-block">
           <h2 class="brief-title">已经保存成这几张凭证</h2>
           <div v-for="(row, i) in resultRows" :key="i" class="result-row">
             <span class="result-no">{{ row.voucher_no || '—' }}</span>
@@ -210,24 +265,32 @@
           </el-button>
           <el-button v-if="staleDetected" @click="load">重新加载</el-button>
           <el-button type="primary" :disabled="!canConfirm" @click="openConfirm">
-            就这样改，保存 {{ count.total }} 张凭证
+            {{ confirmButtonText }}
           </el-button>
         </div>
       </footer>
     </template>
 
-    <el-dialog v-model="confirmVisible" title="确认保存这条修改？" width="440px"
+    <el-dialog v-model="confirmVisible" :title="confirmDialogTitle" width="440px"
                :close-on-click-modal="false" @closed="password = ''">
       <ul class="confirm-list">
-        <li>你要确认的改动：{{ count.total }} 张凭证。</li>
-        <li>确认之后：凭证才会真的存进去，你的账从这一刻才改动。</li>
+        <li>你要确认的改动：{{ confirmSummary }}。</li>
+        <li>确认之后：{{ confirmEffect }}，你的账从这一刻才改动。</li>
       </ul>
-      <p class="confirm-password">请输入你的当前密码（只核对这一次，不会保存）</p>
-      <el-input v-model="password" type="password" show-password autocomplete="current-password"
-                placeholder="当前密码" @keyup.enter="doConfirm" />
+      <!-- 要不要复核当前密码由服务端决定（提案里冻结着）。免密码的动作
+           **照样要本人点确认** —— 不自动提交，也没有第二个人的闸。 -->
+      <template v-if="requiresPassword">
+        <p class="confirm-password">请输入你的当前密码（只核对这一次，不会保存）</p>
+        <el-input v-model="password" type="password" show-password autocomplete="current-password"
+                  placeholder="当前密码" @keyup.enter="doConfirm" />
+      </template>
+      <p v-else class="confirm-password">
+        这次不用再输密码 —— 但仍要你本人点「确认保存」才会写进账里。
+      </p>
       <template #footer>
         <el-button :disabled="busy" @click="confirmVisible = false">再想想</el-button>
-        <el-button type="primary" :loading="busy" :disabled="!password" @click="doConfirm">
+        <el-button type="primary" :loading="busy"
+                   :disabled="!canConfirm || (requiresPassword && !password)" @click="doConfirm">
           确认保存
         </el-button>
       </template>
@@ -241,6 +304,9 @@ import { useRoute } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { blockedSummary, useProposalReview } from '@/composables/useProposalReview'
 import { plainVoucher, proposalCounts, voucherTotals } from '@/utils/proposalDiff'
+import {
+  actionSummary, isAccountingProposal, plainActions, plainResults,
+} from '@/utils/proposalActions'
 import { proposalStatusText } from '@/utils/proposalStatus'
 
 const route = useRoute()
@@ -259,7 +325,8 @@ const proposalId = ref((() => {
 const review = useProposalReview(bookId.value, proposalId.value)
 const {
   proposal, loading, loadError, busy, verifying, staleDetected,
-  terminal, expired, remainingMs, canConfirm, load, confirm, reject, start, stop,
+  terminal, expired, remainingMs, canConfirm, requiresPassword, unknownAction,
+  load, confirm, reject, start, stop,
 } = review
 
 /**
@@ -288,7 +355,8 @@ const password = ref('')
 const confirmVisible = ref(false)
 const rejecting = ref(false)
 
-const statusText = computed(() => proposalStatusText(proposal.value?.status))
+const statusText = computed(() => proposalStatusText(
+  proposal.value?.status, proposal.value?.executed_directly))
 const applied = computed(() => String(proposal.value?.status || '').toUpperCase() === 'APPLIED')
 const statusClass = computed(() => {
   const s = String(proposal.value?.status || '').toUpperCase()
@@ -316,7 +384,22 @@ const countText = computed(() => {
   return parts.join(' · ')
 })
 
+/**
+ * 第二阶段（账务变更）提案：**不套凭证分录那张表**。
+ *
+ * 删凭证要看到「释放了什么」，改科目要看到「所属年度与前后值」，记账要看到
+ * 「每张凭证现在什么状态」，整理要看到「旧号→新号」，结账要看到「连带哪几个
+ * 期间」—— 各按各的业务内容左右对照。
+ */
+const accounting = computed(() => isAccountingProposal(proposal.value))
+// 首期提案走下面那张老的分录对照表；这一组只画第二阶段的动作 ——
+// 否则首期的 update_voucher 会在这里落成一行「这一条改动本页不认识」。
+const actionOps = computed(() => (accounting.value ? plainActions(proposal.value) : []))
+const actionResults = computed(() => plainResults(proposal.value))
+const actionSummaryText = computed(() => actionSummary(proposal.value))
+
 const briefTitle = computed(() => {
+  if (accounting.value) return actionSummaryText.value.title
   const c = count.value
   const applied = String(proposal.value?.status || '').toUpperCase() === 'APPLIED'
   if (!c.total) return applied ? '已经保存好了' : '这次 AI 要改几张凭证'
@@ -330,10 +413,29 @@ const periodLabel = computed(() => {
 })
 
 const actionHint = computed(() => {
-  if (terminal.value) return `这张提案已经结束（${statusText.value}），不能再确认或驳回。`
+  if (terminal.value) {
+    // 直接执行的那一份**从来没有人确认过** —— 说「不能确认也不能驳回」会让人
+    // 以为自己漏掉了什么。
+    if (proposal.value?.executed_directly) {
+      return '这张改动已经由 AI 直接执行并落库了，没有待你确认的步骤。'
+    }
+    return `这张提案已经结束（${statusText.value}），不能再确认或驳回。`
+  }
   if (staleDetected.value) return '账上内容变了。请先点「重新加载」，重新看一遍再决定。'
+  if (accounting.value) return '确认后这次改动才会写进账里。选「不用改」你的账一个数都不会动。'
   return '确认后凭证才会存进去。选「不用改」你的账一个数都不会动。'
 })
+
+const confirmButtonText = computed(() => (
+  accounting.value ? actionSummaryText.value.confirm : `就这样改，保存 ${count.value.total} 张凭证`
+))
+const confirmDialogTitle = computed(() => (accounting.value ? '确认这次改动？' : '确认保存这条修改？'))
+const confirmSummary = computed(() => (
+  accounting.value ? actionSummaryText.value.title : `${count.value.total} 张凭证`
+))
+const confirmEffect = computed(() => (
+  accounting.value ? actionSummaryText.value.effect : '凭证才会真的存进去'
+))
 
 const systemBlocked = computed(() => blockedSummary(proposal.value))
 
@@ -345,9 +447,16 @@ const systemBlocked = computed(() => blockedSummary(proposal.value))
  */
 const checkLine = computed(() => {
   const status = String(proposal.value?.status || '').toUpperCase()
-  if (status === 'APPLIED') return { ok: true, text: '已经按你确认的保存好了' }
+  if (status === 'APPLIED') {
+    // 直接执行的那一份**没有人确认过**，说成「按你确认的」是撒谎。
+    return proposal.value?.executed_directly
+      ? { ok: true, text: 'AI 已直接执行并保存好了（这一步不需要你确认）' }
+      : { ok: true, text: '已经按你确认的保存好了' }
+  }
   if (status === 'REJECTED') return { ok: true, text: '已驳回，你的账没有任何改动' }
-  if (proposal.value?.can_confirm) return { ok: true, text: '系统已经替你核对过，可以保存' }
+  // 能确认时**不再说一句「系统已经替你核对过，可以保存」**（用户 2026-11-14 定的）：
+  // 按钮就在下面，能点就是能存；真要说不的时候下面那几个分支才出声。
+  if (proposal.value?.can_confirm) return null
   if (terminal.value) return { ok: true, text: systemBlocked.value || '这张提案已经结束，不会再改动任何账务数据' }
   if (systemBlocked.value) return { ok: false, text: `现在不能确认：${systemBlocked.value}` }
   return { ok: false, text: '现在不能确认' }
@@ -411,21 +520,27 @@ function openConfirm() {
 
 async function doConfirm() {
   if (busy.value || verifying.value) return
-  if (!password.value) return ElMessage.warning('请输入当前密码')
+  if (requiresPassword.value && !password.value) return ElMessage.warning('请输入当前密码')
   const path = route.fullPath
-  const result = await confirm(password.value)
+  // 免密码的动作照样要本人点这一下 —— 只是不替服务端「顺手」递一个空密码。
+  const result = await confirm(requiresPassword.value ? password.value : '')
   if (path !== route.fullPath || result.reason === 'retargeted') return
   if (result.reason === 'busy') return
   password.value = ''
   if (result.ok) {
     confirmVisible.value = false
     ElMessage.success(result.recovered
-      ? '执行结果已核实：凭证已保存'
-      : '凭证已保存')
+      ? (accounting.value ? '执行结果已核实：改动已生效' : '执行结果已核实：凭证已保存')
+      : (accounting.value ? '改动已生效' : '凭证已保存'))
     return
   }
   if (result.reason === 'password') {
     ElMessage.warning('请输入当前密码')
+    return
+  }
+  if (result.reason === 'unknown-action') {
+    confirmVisible.value = false
+    ElMessage.warning('这份提案里有本页不认识的改动，不能确认。请让 AI 重新提交一份。')
     return
   }
   if (result.reason === 'stale') {
@@ -492,7 +607,7 @@ onUnmounted(stop)
 /* ---------------- 顶部 ---------------- */
 .review-top {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
   gap: 16px;
   flex-wrap: wrap;
@@ -536,22 +651,6 @@ onUnmounted(stop)
 .hero-title { margin: 0; font-size: 16px; font-weight: 700; }
 .review-hero.is-wait .hero-title { color: #1d4ed8; }
 .hero-desc { margin: 6px 0 0; font-size: 13px; line-height: 1.7; color: #475569; }
-.hero-points {
-  margin: 10px 0 0;
-  padding: 0;
-  list-style: none;
-  font-size: 13px;
-  line-height: 1.9;
-  color: #334155;
-}
-.hero-points li { position: relative; padding-left: 16px; }
-.hero-points li::before {
-  content: '·';
-  position: absolute;
-  left: 4px;
-  font-weight: 700;
-  color: var(--cwq-primary);
-}
 
 .review-notices { display: flex; flex-direction: column; gap: 8px; margin-bottom: 12px; }
 .review-loading, .review-error { margin-bottom: 12px; }
@@ -565,7 +664,9 @@ onUnmounted(stop)
   overflow: hidden;
 }
 .paper-block { padding: 18px 20px; }
-.paper-block + .paper-block { border-top: 1px solid #f1f5f9; }
+/* 从第二块起，标题上下各留一样的白：上面那道分隔线到标题 11px，
+   标题到对照表也是 11px（用户 2026-11-14 指出的）。 */
+.paper-block + .paper-block { border-top: 1px solid #f1f5f9; padding-top: 10px; }
 
 /* ---------------- 摘要 ---------------- */
 .brief-title { margin: 0; font-size: 16px; }
@@ -586,10 +687,12 @@ onUnmounted(stop)
 /* ---------------- 对照表 ---------------- */
 .op-head {
   display: flex;
-  align-items: baseline;
+  /* 标题、徽章、日期按基线排的时候，带底色的小徽章会歪下去一两个像素
+     —— 改成上下居中，三样才对得齐（用户 2026-11-14 指出的）。 */
+  align-items: center;
   gap: 10px;
   flex-wrap: wrap;
-  margin-bottom: 4px;
+  margin-bottom: 11px;
 }
 .op-head h2 { margin: 0; font-size: 15px; }
 .op-changed {
@@ -623,10 +726,19 @@ onUnmounted(stop)
   min-width: 0;
   display: flex;
   flex-direction: column;
+  /* 两侧行高不一样时（一边一张凭证、一边三行说明），短的那边居中，
+     不要贴着上沿留一段空白。 */
+  justify-content: center;
   gap: 3px;
 }
 .cell.after { border-left: 1px solid #f1f5f9; }
 .line-label { font-size: 12px; color: var(--cwq-muted); }
+/* 凭证号·日期一行，合计靠这行的右边（用户 2026-11-14 定的）。 */
+.line-head { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; }
+.line-total { font-size: 13px; }
+/* 合计一行：标签与金额同一行、上下居中，标签不再是灰色小字（用户 2026-11-14 定的）。 */
+.total-line { align-items: center; }
+.total-label { font-size: 14px; }
 .line-text { font-size: 13px; line-height: 1.7; white-space: pre-wrap; word-break: break-word; }
 .line-main { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
 .subject { font-size: 14px; }
@@ -655,6 +767,30 @@ onUnmounted(stop)
   white-space: nowrap;
 }
 .line-sub { font-size: 12px; color: #64748b; line-height: 1.6; white-space: pre-wrap; word-break: break-word; }
+/* 账务提案的一条分录（版式按用户 2026-11-14 的批注）：
+   最左边方向徽章，右边科目名 + 紧贴它下面的摘要，最右金额整块上下居中。 */
+.mini-lines .line-main {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  column-gap: 8px;
+  row-gap: 0;
+  align-items: baseline;
+}
+.mini-lines .line-main > .dir { grid-area: 1 / 1 / 3 / 2; align-self: center; }
+.mini-lines .line-main > .subject { grid-area: 1 / 2; }
+.mini-lines .line-main > .amount { grid-area: 1 / 3 / 3 / 4; align-self: center; justify-self: end; margin-left: 0; }
+.mini-lines .line-main > .line-sub { grid-area: 2 / 2 / 3 / 3; line-height: 1.35; }
+/* 首期那一栏：金额与科目同一行 —— 它下面还压着摘要和变化量两行，
+   再上下居中就会跟变化量叠在一起（用户 2026-11-14 指出的）。 */
+.entry-lines .line-main > .amount { grid-area: 1 / 3 / 2 / 4; }
+/* 金额的变化量（「变了」+ 差额）挂在金额下面一行，不跟金额挤在一行。 */
+.mini-lines .line-main > .amount-change {
+  grid-area: 2 / 3 / 3 / 4;
+  justify-self: end;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
 .chip {
   font-style: normal;
   font-size: 11px;
@@ -663,12 +799,34 @@ onUnmounted(stop)
   background: #fef3c7;
   color: #92400e;
   margin-left: 4px;
+  /* 「变了」只有两个字，摘要一长就被折成「变/了」两行（用户 2026-11-14 指出的）。 */
+  white-space: nowrap;
+  display: inline-block;
 }
 .compare-total { background: #fafbfc; }
 .compare-total .amount { font-weight: 600; }
 .compare-total.is-changed .cell.after { box-shadow: inset 3px 0 0 #f59e0b; }
-.balance-note { margin: 8px 0 0; font-size: 12px; color: var(--cwq-ok); }
+/* 已经挪进标题那一行：margin-left:auto 推到最右，上下由 op-head 的 align-items 居中。 */
+.balance-note { margin: 0 0 0 auto; font-size: 12px; color: var(--cwq-ok); }
 .balance-note.bad { color: var(--cwq-danger); font-weight: 600; }
+
+/* 第二阶段的动作清单：凭证清单、科目清单、期间链 */
+.mini-list {
+  margin: 4px 0 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.mini-list { font-size: 13px; }
+.mini-list li { display: flex; flex-direction: column; gap: 1px; }
+.mini-lines { margin: 4px 0 0; display: flex; flex-direction: column; gap: 4px; font-size: 13px; }
+/* 首期那一栏里也用它画一条分录：格子里已经有 3px 间距，别再叠 4px。 */
+.cell > .mini-lines { margin: 0; }
+/* 空清单的兜底文案：与说明文字同一档，不要跟着页面 16px 基准放大。 */
+.cell .muted { font-size: 12px; }
+.op-note { margin: 8px 0 0; font-size: 12px; color: var(--cwq-muted); line-height: 1.7; }
 
 /* ---------------- 执行结果 ---------------- */
 .result-row {

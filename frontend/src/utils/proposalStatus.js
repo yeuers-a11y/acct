@@ -16,9 +16,17 @@ export const PROPOSAL_STATUS = {
   REVOKED: '已撤销',
 }
 
-/** 状态 → 给人看的一句话。认不出来的状态一律显示「—」，不猜。 */
-export function proposalStatusText(status) {
-  return PROPOSAL_STATUS[String(status || '').toUpperCase()] || '—'
+/**
+ * 状态 → 给人看的一句话。认不出来的状态一律显示「—」，不猜。
+ *
+ * ``direct`` 是「这一份是 AI 直接执行的」（服务端判定免身份验证，没等人
+ * 确认就落库了）。它与「本人确认后保存」是两回事，页面上要分得开 ——
+ * 说成同一句「已保存」，用户会以为自己也确认过。
+ */
+export function proposalStatusText(status, direct = false) {
+  const s = String(status || '').toUpperCase()
+  if (s === 'APPLIED' && direct) return 'AI 已直接执行'
+  return PROPOSAL_STATUS[s] || '—'
 }
 
 /** Element Plus 的 el-tag 类型。 */

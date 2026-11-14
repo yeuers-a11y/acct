@@ -88,22 +88,14 @@ MCP 令牌是**永不过期的永久读凭据**。会话令牌是可以被拿走
 
 ### 提案能力：给 AI 的**写入口**，仍要本人网页确认
 
-``PATCH /api/mcp-tokens/{id}/proposal-permission`` 开关一枚密钥的
-「提出修改提案」能力（``can_propose_changes``）。**这不是「让 AI 改账」** ——
-它让 AI 能**起草**一张待审提案，而提案落到业务数据要本人登录网页、
-左右对照、复核密码确认。所以：
+「提出修改提案」（``can_propose_changes`` / ``can_propose_accounting_changes``）
+**每枚密钥默认开着，页面上不再有开关**（用户 2026-11-14 定的）。**这不是
+「让 AI 改账」** —— 它让 AI 能**起草**一张待审提案，而提案落到业务数据要
+本人登录网页、左右对照、复核密码确认。所以真正拦得住的是这几道：
 
-* 新签发的密钥**默认关闭**，既有密钥升级后仍是只读；
-* 轮换时新密钥**显式继承**旧密钥的能力位（``mcp_auth.rotate_token``），
-  而进了宽限期的旧密钥**不能再提提案**（只保留查询能力）；
+* 轮换时进了宽限期的旧密钥**不能再提提案**（只保留查询能力）；
 * 全局紧急开关 ``mcp_write_proposals_enabled`` 关着时，即使令牌能力开着
-  也提不了提案 —— 开关拒绝的是「提案」本身，不只是把界面藏起来；
-* 两侧都要复核当前密码（开启 = 给出写入口，关闭 = 收回写入口）。
-
-与「管理动作不留痕」**不同**：开关提案能力**写审计**
-（``mcp.token.proposal_permission``）。那条「不留痕」的口径针对的是
-**处置一枚私人凭据**；而这里是「本人把这枚凭据的写能力打开了」，它是
-审计里唯一能回答「什么时候给了 AI 改账的入口」的那一行。
+  也提不了提案 —— 开关拒绝的是「提案」本身，不只是把界面藏起来。
 
 ### 管理动作不留痕，但读取审计一条不少
 
@@ -159,18 +151,6 @@ class CreateIn(BaseModel):
         return v
 
 
-class ProposalPermissionIn(BaseModel):
-    """开启 / 关闭一枚密钥的「提出修改提案」能力。
-
-    **两侧都要当前密码**：开启是**给出写能力**（AI 从此可以起草改账方案），
-    关闭是**收回写能力** —— 收回也要密码，是因为拿走密码就能关掉别人（或
-    AI 自己）的写能力，不是安全阀，而是另一种干预。
-    """
-
-    enabled: bool
-    password: str = Field(min_length=1, max_length=256)
-
-
 def _token_view(db: Session, row: McpToken) -> dict:
     """一枚令牌的出参形状（**永远不含明文**，明文不落库，回不出来的）。
 
@@ -185,12 +165,19 @@ def _token_view(db: Session, row: McpToken) -> dict:
         "enabled": state["enabled"],
         "in_grace": state["in_grace"],
         #: 这枚密钥能不能**提出**修改提案（业务数据仍然要本人网页确认才变）。
-        #: **默认关闭**：既有令牌升级后仍是只读，新签发的也默认关闭。
+        #: **默认开着**（用户 2026-11-14 定的）；置回 FALSE 只留给运维兜底。
         "can_propose_changes": bool(getattr(row, "can_propose_changes", False)),
+        #: 第二阶段账务变更提案能力（删除/科目/状态/整理/结转/期间）。
+        "can_propose_accounting_changes": bool(
+            getattr(row, "can_propose_accounting_changes", False)),
         #: 全局开关（部署配置）。关着的时候，即使令牌能力开了也提不了提案 ——
         #: 这是**全局紧急开关**，它拒绝的是「提案」本身，不只是把界面藏起来。
         "proposals_enabled": bool(
             getattr(settings, "mcp_write_proposals_enabled", False)),
+        "accounting_proposals_enabled": bool(
+            getattr(settings, "mcp_accounting_proposals_enabled", False)),
+        "proposals_kill_switch": bool(
+            getattr(settings, "mcp_proposals_kill_switch", False)),
         "created_by": row.created_by,
         "created_at": row.created_at.isoformat() if row.created_at else None,
         "updated_at": row.updated_at.isoformat() if row.updated_at else None,
@@ -281,58 +268,6 @@ def create_my_token(payload: CreateIn, db: Session = Depends(get_db),
     return view
 
 
-@router.patch("/{token_id}/proposal-permission")
-def set_proposal_permission(token_id: int, payload: ProposalPermissionIn,
-                            db: Session = Depends(get_db),
-                            user: SysUser = Depends(get_current_user)):
-    """开启 / 关闭**本人**某枚密钥的「提出修改提案」能力。
-
-    **这是「让 AI 能起草改账方案」的那道开关，不是「让 AI 能改账」** ——
-    提案本身不改任何业务数据，执行要本人登录网页、左右对照、复核密码确认。
-
-    **两侧都复核当前密码**（与签发密钥同一道闸、同一套失败计数与锁定阶梯）：
-    会话令牌可以被拿走，而「开启提案能力」是给这枚永久凭据加一条写路径 ——
-    没有密码这道关，拿到会话令牌的人就能替本人把它打开。关掉也要密码，
-    是因为它同样是对本人授权的干预。
-
-    **失败计数必须提交**（``db.commit()``）：慢口令校验发生在任何业务写入
-    之前，失败计数不能随业务事务回滚被抹掉 —— 否则「猜密码」就没有代价。
-
-    **只对还能用的密钥开启**：已吊销（含宽限期内）或已停用的密钥不能开启；
-    **关闭任何状态都允许**（收回能力不该被卡住）。
-    """
-    row = _my_token(db, token_id, user)
-
-    # ---- 1. 复核「当前密码」 -------------------------------------------
-    gate = verify_current_password(db, user, payload.password)
-    if not gate["ok"]:
-        _audit_gate_failure(db, user, row.name, gate,
-                            action="mcp.token.proposal_permission_denied")
-        db.commit()
-        raise_gate_failure(gate)
-
-    # ---- 2. 已失效的密钥不能开启 ---------------------------------------
-    if payload.enabled and (row.revoked_at is not None or not row.enabled):
-        raise HTTPException(
-            status.HTTP_400_BAD_REQUEST,
-            "该密钥已吊销或已停用，不能开启提案能力；请签发一枚新密钥")
-
-    # ---- 3. 落库 ------------------------------------------------------
-    row.can_propose_changes = bool(payload.enabled)
-    # **成功也留痕**：与「密钥生命周期不留痕」不同 —— 这里记的不是处置一枚
-    # 私人凭据，而是「本人把这枚凭据的写能力打开了/关上了」。它是审计里唯一
-    # 能回答「什么时候给了 AI 改账的入口」的那一行。
-    log(db, action="mcp.token.proposal_permission", entity="mcp_token",
-        entity_id=row.id, user=user,
-        detail=(f"{'开启' if payload.enabled else '关闭'} MCP 密钥「{row.name}」"
-                "的提案能力"),
-        after={"name": row.name,
-               "can_propose_changes": bool(payload.enabled)})
-    db.commit()
-    db.refresh(row)
-    return _token_view(db, row)
-
-
 @router.delete("/{token_id}")
 def delete_my_token(token_id: int, db: Session = Depends(get_db),
                     user: SysUser = Depends(get_current_user)):
@@ -395,4 +330,4 @@ def _audit_gate_failure(db: Session, user: SysUser, name: str, gate: dict,
         after={"name": name, "reason": gate.get("reason", "")})
 
 
-__all__ = ["CreateIn", "ProposalPermissionIn", "router"]
+__all__ = ["CreateIn", "router"]

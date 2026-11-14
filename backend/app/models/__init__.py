@@ -20,6 +20,7 @@ from app.models.bankstatement import (DIRECTION_IN, DIRECTION_OUT,
 from app.models.audit import AuditLog
 from app.models.mcp import McpToken
 from app.models.mcp_proposal import (McpProposal, PROPOSAL_FORMAT_VERSION,
+                                     ACCOUNTING_PROPOSAL_FORMAT_VERSION,
                                      PROPOSAL_STATUSES, STATUS_APPLIED,
                                      STATUS_EXPIRED, STATUS_PENDING,
                                      STATUS_REJECTED, STATUS_REVOKED,
@@ -44,6 +45,7 @@ __all__ = [
     "ReportTemplate", "ReportRow", "ReportCol", "ReportCell", "ReportResult",
     "PrintTemplate", "AuditLog", "ImportBatch", "McpToken",
     "McpProposal", "PROPOSAL_STATUSES", "PROPOSAL_FORMAT_VERSION",
+    "ACCOUNTING_PROPOSAL_FORMAT_VERSION",
     "SysTokenRevocation",
     "InvoiceConfig", "InvoiceRule", "InvoiceBatch", "InvoiceRecord",
     "BankStatement", "BankStatementRow", "BankStatementRule", "BankStatementProfile",

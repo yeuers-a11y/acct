@@ -180,6 +180,12 @@ def test_凭证按科目筛选不再需要回堆(db, book, subjects, make_vouche
     make_voucher("2026-01-10", dr=[("1001", 100, "x")], cr=[("5001", 100, "x")],
                  posted=True)
 
+    # **先把这条会话的读事务结束掉。** REINDEX 要 ACCESS EXCLUSIVE，而只要还有
+    # 一个事务开着（哪怕只是读过 entry），它就会一直等下去 —— 表现为这条用例
+    # 静默挂死（2026-11 实测：记账路径多读一次分录就复现）。commit 之后行已落库，
+    # 这里 rollback 与 commit 等价，只是不假装要写什么。
+    db.rollback()
+
     vacuum = sa.create_engine(app_engine.url, isolation_level="AUTOCOMMIT")
     try:
         with vacuum.connect() as c:

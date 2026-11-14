@@ -1,16 +1,19 @@
-"""MCP 提案类工具：把「想改账」变成一张**待人工审核**的提案。
+"""MCP 提案类工具：把「想改账」交出去 —— 要复核的变成待审提案，免复核的直接落库。
 
-**这一组是 MCP 里唯一会写库的两个工具，而它们写的不是业务数据。**
+**这一组是 MCP 里唯一会写库的工具**，写的是什么分两种：
 
-写的是**提案元数据**（一行提案记录：谁、哪个账套、哪一期、想改什么、冻结的
-预览摘要）；**凭证、分录、编号、占用、余额一个都不动**。业务数据只在
-**令牌绑定的那个本人**于网页上复核密码确认之后才变 —— 而那一步 MCP 做不到，
-也没有工具做得到。
+* **要身份验证的动作**：写的是**提案元数据**（一行提案记录：谁、哪个账套、
+  哪一期、想改什么、冻结的预览摘要）；**凭证、分录、编号、占用、余额一个都
+  不动**。业务数据只在**令牌绑定的那个本人**于网页上复核密码确认之后才变 ——
+  而那一步 MCP 做不到，也没有工具做得到。
+* **免身份验证的动作**（2026-11-14 用户定的口径）：调用即落库。记账、
+  反记账、结转损益、结账/反结账、科目创建/删除、无余额的科目改名、科目改编码、
+  两个月以内的凭证整理 ——
+  这些动作本来就不需要身份验证，于是也**不需要**用户点链接确认：提案行记成
+  ``executed_directly``，返回里没有审核链接。**需要身份验证的动作（删除凭证、
+  有余额的科目改名、两个月以外的整理）照旧走人工复核。**
 
-**因此这里没有、也不会有 approve / execute / confirm 工具。** 加一个能执行的
-工具等于把「人工确认」这道闸拆掉，而那道闸是整个方案的全部意义。
-
-**为什么不复用只读工具的那条会话。** ``tool_context`` 的会话结束一律回滚，
+**为什么不用只读工具的那条会话。** ``tool_context`` 的会话结束一律回滚，
 它读不到的东西也不会写进去。提案要走**领域层自己的独立事务**（领域层
 ``create_proposal`` 内部开自己的 Session），所以这里只是**转调**：
 校验入参 → 调领域层 → 把冻结好的提案快照包进出参。领域层自己重查权限与原值，
@@ -28,7 +31,8 @@ from typing import Annotated, Any
 from mcp.server.mcpserver import Context
 from pydantic import Field
 
-from app.mcp.auth import require_propose_capability
+from app.mcp.auth import (require_accounting_propose_capability,
+                          require_propose_capability)
 from app.mcp.schemas import ProposalResult
 from app.mcp.tools.base import (BookId, add_proposal_tool, current_tool_context,
                                 envelope, mcp_tool, require_book)
@@ -67,12 +71,15 @@ _DESC_PROPOSE = (
 _DESC_GET = (
     "查一张提案现在的状态：提案还在不在、能不能确认、有没有被驳回或失效、"
     "执行回执是什么。"
-    "提案号来自 propose_voucher_changes 的返回值；**只能查本令牌来源的提案**，"
-    "别人的提案一律查不到。"
-    "回执里要分清三件事：PENDING（还在等本人确认，**业务数据未变**）、"
-    "APPLIED（已执行，保存为**未记账**凭证 —— 不等于已记账）、"
-    "以及 REJECTED / STALE / EXPIRED / REVOKED（没执行，或已失效，"
-    "**业务数据未变**）。"
+    "提案号来自 propose_voucher_changes 或 propose_accounting_changes 的返回值；"
+    "**只能查本令牌来源的提案**，别人的提案一律查不到。"
+    "回执里要分清两件事：**还没执行**（PENDING，业务数据**未变**；"
+    "REJECTED / STALE / EXPIRED / REVOKED 也是没执行）与**已经执行**"
+    "（APPLIED）。已执行还要再分两种：**executed_directly=true** 是 AI 按"
+    "服务端规则直接执行的，**业务数据已经变了**（不需要人确认）；"
+    "executed_directly=false 是本人复核密码后执行的 —— 第一期保存的是"
+    "**未记账**凭证（**不等于已记账**），第二期是记账、结转、结账这类动作，"
+    "**已经记账、已经结转、已经结账**。"
     "同一请求重试请用**同一个 idempotency_key**，不要换键重造一批。"
 )
 
@@ -87,6 +94,13 @@ def _proposal_api():
     from app.accounting import mcp_proposals
 
     return mcp_proposals
+
+
+def _accounting_api():
+    """取第二阶段动作领域层（``app.accounting.mcp_actions``）。延迟导入同上。"""
+    from app.accounting import mcp_actions
+
+    return mcp_actions
 
 
 def _notes(proposal: dict) -> list[str]:
@@ -189,7 +203,110 @@ def get_change_proposal(
     api = _proposal_api()
     proposal = api.read_proposal(tc.principal, proposal_id)
     return envelope(ProposalResult, caliber="proposal",
-                    notes=_notes(proposal), proposal=proposal)
+                    notes=_notes_for(proposal), proposal=proposal)
+
+
+_DESC_ACCOUNTING = (
+    "提交一笔账务变更（删除凭证、科目维护、记账/反记账、凭证整理、结转损益、"
+    "结账/反结账）。**返回有两种结局，由服务端按密码策略决定，不是你能选的**："
+    "免身份验证的动作（记账/反记账、结转损益、结账/反结账、科目创建/删除、"
+    "无余额的科目改名、科目改编码、距今不超过 2 个月的凭证整理）"
+    "**当场直接执行并落库**，返回 status=APPLIED "
+    "与逐动作回执，**没有审核链接，也不需要用户确认**；"
+    "需要身份验证的动作（删除凭证、有余额的科目改名、距今超过 2 个月的整理）"
+    "只生成一张待审提案，**业务数据一个数都没变**，返回 status=PENDING 与 "
+    "review_url，要令牌绑定的本人登录复核密码确认后才落库。"
+    "operations 是动作列表，**一份只能包含一种动作族**，每个动作是一个对象："
+    "delete_voucher（voucher_ids）、"
+    "create_subject（year, code, name, category, direction, parent_id, carry_forward）、"
+    "rename_subject / recode_subject / delete_subject（year, subject_id，改名带 name，"
+    "改编码带 code）、"
+    "post_vouchers / unpost_vouchers（voucher_ids）、"
+    "organize_vouchers（period_code，单期；strategy 取 SORT_DATE 或 RENUM）、"
+    "carry_forward_profit（period_code）、"
+    "close_period（period_code, auto_post）、unclose_period（period_code）。"
+    "科目动作必须显式给科目所属年度；整理、结转、结账/反结账必须显式给目标期间。"
+    "未知动作或多余字段一律拒绝。"
+    "返回里 requires_password 与 password_reason 由**服务端**计算：删除凭证、"
+    "有余额的科目改名、与当前月份相差超过 2 个月的整理需要密码；改编码有余额或"
+    "本年有已记账凭证时直接禁止（密码不能覆盖）；其余动作免密码、**直接执行**。"
+    "**执行的是服务端冻结的预览，不是这份原始入参。**"
+    "idempotency_key 是幂等键：同一个请求重试要用同一个键。"
+)
+
+
+def _notes_accounting(proposal: dict) -> list[str]:
+    status = str(proposal.get("status") or "")
+    if proposal.get("executed_directly"):
+        return [
+            "这次改动**已经直接执行并落库**：该动作按服务端规则免身份验证，"
+            "**没有等用户确认，也没有审核链接**。result 里是逐动作的实际回执。",
+            "同一个请求重试请用同一个 idempotency_key（拿到的是同一份回执，"
+            "不会执行第二次）。",
+        ]
+    notes = [
+        "这是一张**待人工审核的账务变更提案**：尚未保存任何业务数据。",
+    ]
+    if status == "PENDING":
+        # PENDING 必然是要密码的：免身份验证的动作当场就执行了，不会留待审。
+        notes.append(
+            "请把 review_url 交给用户本人登录后审核、复核当前密码后确认；"
+            "确认后才会落库。")
+    elif status == "APPLIED":
+        notes.append("这张提案已经执行，result 里是逐动作的实际回执。")
+    elif status == "REJECTED":
+        notes.append("这张提案已被本人驳回，业务数据未变。")
+    else:
+        notes.append(f"这张提案当前状态是 {status or '未知'}，不可执行，业务数据未变。")
+    notes.append("同一个请求重试请用同一个 idempotency_key。")
+    return notes
+
+
+def _notes_for(proposal: dict) -> list[str]:
+    """按提案格式给话。
+
+    **首期与第二阶段对「已执行」的说法完全不同**：首期保存的是**未记账**
+    凭证，第二期可能已经**记账、结转、结账**了。拿错一套话就是在骗用户。
+    """
+    if int(proposal.get("format_version") or 1) >= 2:
+        return _notes_accounting(proposal)
+    return _notes(proposal)
+
+
+@mcp_tool(name="propose_accounting_changes", description=_DESC_ACCOUNTING)
+def propose_accounting_changes(
+    ctx: Context,
+    book_id: BookId,
+    idempotency_key: Annotated[str, Field(
+        description="幂等键。同一个请求重试要用同一个键。",
+        min_length=1, max_length=128)],
+    operations: Annotated[list[dict[str, Any]], Field(
+        description=("动作列表（最多 20 个，且只能同属一个动作族）。"
+                     "每个动作的 action 见工具说明；科目动作显式给 year，"
+                     "整理/结转/结账/反结账显式给 period_code。"),
+        min_length=1, max_length=20)],
+    reason: Annotated[str, Field(
+        description="变更依据（你提供的说明，不是系统校验结论）。",
+        min_length=1, max_length=500)],
+) -> ProposalResult:
+    """提交一笔账务变更。
+
+    免身份验证的动作**直接执行**；需要身份验证的动作生成一张待审提案。
+    对外说明见装饰器上的 ``_DESC_ACCOUNTING``。
+    """
+    tc = current_tool_context(ctx)
+    require_book(tc, book_id)
+    require_accounting_propose_capability(tc.db, tc.principal)
+    api = _accounting_api()
+    payload = api.AccountingProposalIn(
+        book_id=book_id,
+        idempotency_key=idempotency_key,
+        reason=reason,
+        operations=operations,
+    )
+    proposal = api.create_accounting_proposal(tc.principal, payload)
+    return envelope(ProposalResult, caliber="proposal",
+                    notes=_notes_accounting(proposal), proposal=proposal)
 
 
 def register(server) -> None:
@@ -199,9 +316,11 @@ def register(server) -> None:
     """
     for fn, title in (
         (propose_voucher_changes, "提交凭证修改提案"),
+        (propose_accounting_changes, "提交账务变更"),
         (get_change_proposal, "查提案状态"),
     ):
         add_proposal_tool(server, fn, name=fn.__name__, title=title)
 
 
-__all__ = ["get_change_proposal", "propose_voucher_changes", "register"]
+__all__ = ["get_change_proposal", "propose_accounting_changes",
+           "propose_voucher_changes", "register"]

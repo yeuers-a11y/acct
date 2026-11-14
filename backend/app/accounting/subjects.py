@@ -1,0 +1,638 @@
+"""科目维护的共享领域服务。
+
+MCP 受控写入必须调用**同一套**校验（父级、末级、余额、引用、审计），只是
+``commit=False`` 把提交留给外层事务；因此写路径从 ``api/subjects.py`` 搬到
+这里，API 只剩薄包装。本模块不 import ``app.api``，依赖方向仍是
+``api → accounting → ledger → models``。
+
+**编码守卫（第二阶段，用户 2026-11-14 确认）：** 改编码只在
+「本科目年度整棵子树有已记账余额（含期初）」或「本年存在 POSTED 凭证」
+时禁止。未记账的非零发生额不再单独构成禁令；它仍然是真实引用，所以
+**删除**科目时照样挡住。数据库 ``fn_subject_guard`` 与这里的
+:func:`subject_facts` 同口径。
+"""
+from __future__ import annotations
+
+import re
+from decimal import Decimal
+from typing import Optional
+
+from sqlalchemy import and_, func, or_, select
+from sqlalchemy.orm import Session
+
+from app.accounting.audit_helper import log
+from app.ledger.engine import LedgerEngine
+from app.models import (
+    BankStatement, BankStatementRowSubject, BankStatementRule, Book, Entry,
+    InvoiceConfig, InvoiceRule, Period, PeriodOpening, Subject, Voucher,
+)
+
+_CATEGORY_LABELS = {
+    "ASSET": "资产类",
+    "LIABILITY": "负债类",
+    "EQUITY": "所有者权益类",
+    "COST": "成本类",
+    "PROFIT": "损益类",
+}
+
+#: 改编码禁令的统一文案。API 与 MCP 预览都从这里取，避免两处措辞漂移。
+CODE_LOCKED_HINT = "本年度已有余额或已记账凭证，不能修改编码"
+
+
+class SubjectWriteError(Exception):
+    """科目写操作的业务拒绝；``status_code`` 由 HTTP 薄包装原样映射。"""
+
+    def __init__(self, message: str, status_code: int = 400):
+        super().__init__(message)
+        self.message = message
+        self.status_code = status_code
+
+
+# --------------------------------------------------------------------- 基础
+
+
+def normalize_code(code: str) -> str:
+    """去掉首尾空白；内部有空白就拒。与科目表导入同一口径。"""
+    normalized = (code or "").strip()
+    if not normalized:
+        raise SubjectWriteError("科目编码不能为空")
+    if re.search(r"\s", normalized):
+        raise SubjectWriteError("科目编码不能包含空白")
+    return normalized
+
+
+def subject_snapshot(s: Subject) -> dict:
+    """科目快照。改名、换父、停用、删除都靠它还原「改之前长什么样」。"""
+    return {
+        "id": s.id, "code": s.code, "name": s.name, "category": s.category,
+        "direction": s.direction, "parent_id": s.parent_id, "level": s.level,
+        "is_leaf": s.is_leaf, "carry_forward": s.carry_forward,
+        "active": s.active, "sort_no": s.sort_no, "year": s.year,
+    }
+
+
+def descendant_ids(db: Session, subject_id: int) -> set[int]:
+    """某科目下所有后代（含各级子孙）。科目树通常只有几百条。"""
+    out: set[int] = set()
+    frontier = [subject_id]
+    while frontier:
+        rows = list(db.scalars(
+            select(Subject.id).where(Subject.parent_id.in_(frontier))
+        ).all())
+        rows = [r for r in rows if r not in out]
+        if not rows:
+            break
+        out.update(rows)
+        frontier = rows
+    return out
+
+
+def subject_scope_ids(db: Session, subject_id: int) -> set[int]:
+    """「这个科目当前管着的钱」= 自身 ∪ 全部后代。"""
+    return {subject_id} | descendant_ids(db, subject_id)
+
+
+def lock_subject_year(db: Session, book_id: int, year: int) -> None:
+    """锁住一个年度的整张科目表，作为余额/引用检查的共享锁协议。
+
+    **先期间、后科目**，与全项目锁序一致：
+
+    * 期间取 ``FOR SHARE``：与记账/反记账/结账的 ``FOR UPDATE`` 互斥，
+      于是「查有没有 POSTED 凭证 → 改编码」期间不会有人把一张未记账凭证
+      记上账；检查完提交后记账再继续，它看到的是已经改过的编码（合法）。
+      凭证新增只对期间取 ``FOR SHARE``，与这里兼容 —— 未记账分录不进余额，
+      但它仍是真实引用，由下面的科目行锁兜住。
+    * 科目取 ``FOR UPDATE``：分录、期初与发票/流水配置插入时都会对
+      ``subject.id`` 取 FK 的 ``FOR KEY SHARE``，与 ``FOR UPDATE`` 互斥。
+      所以检查期间不会有新的引用悄悄写进来；按 id 排序避免反向加锁。
+
+    锁整年而不是只锁一棵子树：``subject`` 表一年最多几百行，换来的确定性
+    比逐节点加锁高得多。
+    """
+    db.execute(
+        select(Period.id)
+        .where(Period.book_id == book_id, Period.year == year)
+        .order_by(Period.ord)
+        .with_for_update(read=True)
+    ).all()
+    db.execute(
+        select(Subject)
+        .where(Subject.book_id == book_id, Subject.year == year)
+        .order_by(Subject.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).scalars().all()
+
+
+def check_parent(db: Session, book: Book, parent_id: Optional[int],
+                 self_id: Optional[int], year: int) -> Optional[Subject]:
+    """要挂的父节点必须属于本账套、同一张年度科目表，且不能构成环。"""
+    if not parent_id:
+        return None
+    if self_id is not None and parent_id == self_id:
+        raise SubjectWriteError("上级科目不能是它自己")
+    parent = db.get(Subject, parent_id)
+    if parent is None:
+        raise SubjectWriteError("上级科目不存在")
+    if parent.book_id != book.id:
+        raise SubjectWriteError("上级科目不存在（它不属于当前账套）")
+    if parent.year != year:
+        raise SubjectWriteError(
+            f"上级科目不存在（它属于 {parent.year} 年科目表，当前操作的是 {year} 年，"
+            f"两张表不是同一份）。请把年度切到 {parent.year} 年再新建。")
+    if self_id is not None and parent_id in descendant_ids(db, self_id):
+        raise SubjectWriteError("上级科目不能是它自己的下级（会形成循环）")
+    return parent
+
+
+def _reject_carry_forward(code: str, name: str, category: str) -> None:
+    """「结转科目」标记只许落在损益类科目上（审计 P1-1）。"""
+    raise SubjectWriteError(
+        f"只有损益类科目可以参与月末结转：{code} {name} 是"
+        f"{_CATEGORY_LABELS.get(category, category)}，不能标成「结转科目」。"
+        f"标错了的话，月末结转会把它的余额整体搬进「本年利润」——"
+        f"钱凭空消失，而借贷仍然平衡，系统自检查不出来。"
+        f"如果它确实是损益类科目，请先把科目类别改成「损益类」再勾选。",
+        422,
+    )
+
+
+# --------------------------------------------------------------------- 余额
+
+
+def _own_entries_count(db: Session, subject_id: int) -> int:
+    return db.scalar(
+        select(func.count()).select_from(Entry).where(Entry.subject_id == subject_id)
+    ) or 0
+
+
+def _unexplained_openings(
+    db: Session, subject: Subject
+) -> list[tuple[str, Decimal, Decimal]]:
+    """该科目自己那份、下级没有替它解释掉的期初余额。
+
+    父科目身上的期初快照通常是**子树汇总快照**，不是它自己的一笔余额；
+    真正要拦的是 ``自身快照 − Σ下级自身快照`` 不为 0 的期间。
+    """
+    own_rows = db.execute(
+        select(PeriodOpening.period_id, PeriodOpening.amount, Period.year, Period.month)
+        .join(Period, Period.id == PeriodOpening.period_id)
+        .where(PeriodOpening.subject_id == subject.id)
+    ).all()
+    if not own_rows:
+        return []
+
+    child_ids = list(db.scalars(
+        select(Subject.id).where(Subject.parent_id == subject.id)
+    ).all())
+    child_sum: dict[int, Decimal] = {}
+    if child_ids:
+        for period_id, total in db.execute(
+            select(PeriodOpening.period_id, func.sum(PeriodOpening.amount))
+            .where(PeriodOpening.subject_id.in_(child_ids))
+            .group_by(PeriodOpening.period_id)
+        ).all():
+            child_sum[period_id] = Decimal(total)
+
+    out: list[tuple[str, Decimal, Decimal]] = []
+    for period_id, amount, year, month in own_rows:
+        own = Decimal(amount)
+        kids = child_sum.get(period_id, Decimal("0"))
+        if own - kids != 0:
+            out.append((f"{year}-{month:02d}", own, kids))
+    return out
+
+
+def assert_no_own_balance(db: Session, subject: Subject, action: str) -> None:
+    """没有自带余额的科目才允许被升格为汇总级（审计 P1-1）。"""
+    n_entries = _own_entries_count(db, subject.id)
+    gaps = _unexplained_openings(db, subject)
+    if not (n_entries or gaps):
+        return
+
+    what = []
+    if n_entries:
+        what.append(f"{n_entries} 条分录")
+    if gaps:
+        code, own, kids = gaps[0]
+        detail = f"{code}：自身 {own}，下级合计 {kids}"
+        more = f"（另有 {len(gaps) - 1} 期同样对不上）" if len(gaps) > 1 else ""
+        what.append(f"{len(gaps)} 期期初余额与下级对不上（{detail}{more}）")
+
+    raise SubjectWriteError(
+        f"{subject.code} {subject.name} 上已经有{'、'.join(what)}，不能{action}。"
+        f"它一旦有了下级就不再是末级科目，自己那份余额就会脱离明细口径 —— "
+        f"明细账只按末级出账，这笔钱在明细里看不到。"
+        f"\n处理办法：先新建一个末级科目（先不要挂在它下面），把这些分录逐条改挂到"
+        f"新科目上、期初余额也重新录到新科目上；余额下沉之后再{action}。"
+        f"如果只是想停用这个科目，那用「停用」即可 —— 停用不影响历史统计与年度结转。"
+    )
+
+
+def _children_map(db: Session, book_id: int, year: int) -> dict[int, list[int]]:
+    rows = db.execute(
+        select(Subject.parent_id, Subject.id).where(
+            Subject.book_id == book_id, Subject.year == year)
+    ).all()
+    out: dict[int, list[int]] = {}
+    for parent_id, child_id in rows:
+        if parent_id is not None:
+            out.setdefault(parent_id, []).append(child_id)
+    return out
+
+
+def _recompute_subtree(db: Session, book_id: int, root_id: int, year: int) -> None:
+    """从 root_id 起递归重算整棵子树的 level 与 is_leaf（审计 P3-01 / P1-01）。"""
+    children = _children_map(db, book_id, year)
+    root = db.get(Subject, root_id)
+    if root is None:
+        return
+    queue: list[tuple[int, int]] = [(root_id, root.level)]
+    while queue:
+        subject_id, level = queue.pop(0)
+        kids = children.get(subject_id, [])
+        subject = db.get(Subject, subject_id)
+        if subject is None:
+            continue
+        if subject.level != level:
+            subject.level = level
+        is_leaf = not kids
+        if subject.is_leaf != is_leaf:
+            subject.is_leaf = is_leaf
+        queue.extend((kid, level + 1) for kid in kids)
+
+
+def _sync_leaf_flags(db: Session, old_parent_id: Optional[int],
+                     new_parent_id: Optional[int]) -> None:
+    """改父 / 删子之后，把新旧两个父节点的 is_leaf 重新算一遍。"""
+    for pid in {old_parent_id, new_parent_id}:
+        if pid is None:
+            continue
+        # 会话是 autoflush=False：刚改的 parent_id 还没落库，先 flush 再判。
+        db.flush()
+        has_child = db.scalar(
+            select(Subject.id).where(Subject.parent_id == pid).limit(1)
+        ) is not None
+        parent = db.get(Subject, pid)
+        if parent is not None and parent.is_leaf != (not has_child):
+            parent.is_leaf = not has_child
+
+
+def _recompute_root_leaf_flags(db: Session, book_id: int, year: int) -> None:
+    """重算树根的 is_leaf（删掉根的直接下级时用）。"""
+    db.flush()
+    for root in db.scalars(select(Subject).where(
+            Subject.book_id == book_id, Subject.year == year,
+            Subject.parent_id.is_(None))).all():
+        has_child = db.scalar(
+            select(Subject.id).where(Subject.parent_id == root.id).limit(1)
+        ) is not None
+        if root.is_leaf != (not has_child):
+            root.is_leaf = not has_child
+
+
+# --------------------------------------------------------------------- 判据
+
+
+def _config_references(db: Session, subject_id: int) -> dict[str, int]:
+    """发票 / 资金线配置对科目的引用计数（都是 RESTRICT 外键）。
+
+    删除科目时先把它们点出来，否则真正 DELETE 撞 23503，用户只看到
+    「引用了不存在的关联数据」，不知道是哪张表挡着。
+    """
+    return {
+        "invoice_config_count": db.scalar(
+            select(func.count()).select_from(InvoiceConfig).where(or_(
+                InvoiceConfig.output_tax_subject_id == subject_id,
+                InvoiceConfig.input_credit_subject_id == subject_id,
+                InvoiceConfig.output_debit_subject_id == subject_id,
+                InvoiceConfig.input_fallback_subject_id == subject_id,
+                InvoiceConfig.output_fallback_subject_id == subject_id,
+            ))
+        ) or 0,
+        "invoice_rule_count": db.scalar(
+            select(func.count()).select_from(InvoiceRule).where(
+                InvoiceRule.subject_id == subject_id)
+        ) or 0,
+        "bank_statement_count": db.scalar(
+            select(func.count()).select_from(BankStatement).where(
+                BankStatement.account_subject_id == subject_id)
+        ) or 0,
+        "bank_statement_rule_count": db.scalar(
+            select(func.count()).select_from(BankStatementRule).where(
+                BankStatementRule.subject_id == subject_id)
+        ) or 0,
+        "bank_statement_row_subject_count": db.scalar(
+            select(func.count()).select_from(BankStatementRowSubject).where(
+                BankStatementRowSubject.subject_id == subject_id)
+        ) or 0,
+    }
+
+
+def _scope_posted_voucher_exists(db: Session, subject: Subject,
+                                 scope_ids: set[int]) -> bool:
+    """本科目年度、整棵子树内是否存在 POSTED 凭证。
+
+    **存在性，不按净额**：冲销后净额为 0、零金额分录都仍然算「有已记账凭证」。
+    这里刻意不加 ``entry.amount <> 0``，与 ``fn_subject_guard`` 同口径。
+    """
+    return db.scalar(
+        select(Entry.id)
+        .join(Voucher, Voucher.id == Entry.voucher_id)
+        .join(Period, and_(Period.book_id == Entry.book_id,
+                           Period.ord == Entry.period_ord))
+        .where(Entry.book_id == subject.book_id,
+               Entry.subject_id.in_(scope_ids),
+               Period.year == subject.year,
+               Voucher.status == "POSTED")
+        .limit(1)
+    ) is not None
+
+
+def _scope_balances(db: Session, subject: Subject,
+                    scope_ids: set[int]) -> dict[int, Decimal]:
+    """目标科目及各级下级的已记账余额（含期初，不含未记账凭证）。
+
+    复用账簿引擎，口径与总账/科目余额表一致；逐科目检查，不能把不同下级
+    正负相抵后的 0 当成「整棵子树无余额」。
+    """
+    last_ord = db.scalar(
+        select(func.max(Period.ord)).where(
+            Period.book_id == subject.book_id, Period.year == subject.year)
+    )
+    if last_ord is None:
+        return {sid: Decimal("0") for sid in scope_ids}
+    engine = LedgerEngine.for_ledger(db, subject.book_id)
+    figures = engine.compute(sorted(scope_ids), last_ord)
+    return {sid: figures[sid].closing for sid in scope_ids if sid in figures}
+
+
+def subject_facts(db: Session, subject: Subject) -> dict:
+    """MCP 策略与预览要用的权威判据（不写库）。
+
+    返回的是服务端从当前数据算出来的事实，不接受调用方自报。执行前应在
+    :func:`lock_subject_year` 之后重算一次，余额/引用变了就由提案层判 STALE。
+
+    传入的科目必须已持久化；「尚不存在」的创建预览由调用方自己展示拟建值
+    （这里返回一份空判据，不假装它已有余额或引用）。
+    """
+    if subject.id is None:
+        return {
+            "snapshot": subject_snapshot(subject),
+            "scope_subject_ids": [],
+            "balances": {},
+            "nonzero_balance_subject_ids": [],
+            "has_balance": False,
+            "has_nonzero_opening": False,
+            "has_posted_entries": False,
+            "can_change_code": True,
+            "code_locked_hint": CODE_LOCKED_HINT,
+            "delete_blockers": [],
+            "can_delete": False,
+        }
+    scope_ids = subject_scope_ids(db, subject.id)
+    balances = _scope_balances(db, subject, scope_ids)
+    nonzero_ids = sorted(sid for sid, amount in balances.items() if amount != 0)
+    has_posted = _scope_posted_voucher_exists(db, subject, scope_ids)
+    # DB 触发器在「没有 POSTED」时用非零期初判余额；这里也带上，
+    # 保证两层不会因为期初的极端历史形态给出相反结论。
+    has_nonzero_opening = db.scalar(
+        select(PeriodOpening.id)
+        .join(Period, Period.id == PeriodOpening.period_id)
+        .where(PeriodOpening.book_id == subject.book_id,
+               PeriodOpening.subject_id.in_(scope_ids),
+               Period.year == subject.year,
+               PeriodOpening.amount != 0)
+        .limit(1)
+    ) is not None
+    has_balance = bool(nonzero_ids)
+    delete_blockers = subject_delete_blockers(db, subject)
+    return {
+        "snapshot": subject_snapshot(subject),
+        "scope_subject_ids": sorted(scope_ids),
+        "balances": {str(sid): str(amount) for sid, amount in balances.items()},
+        "nonzero_balance_subject_ids": nonzero_ids,
+        "has_balance": has_balance,
+        "has_nonzero_opening": has_nonzero_opening,
+        "has_posted_entries": has_posted,
+        # 编码守卫还要带上「非零期初」：没有 POSTED 时余额就等于期初，
+        # 但极端历史数据里多条期初可能互相抵消；DB 触发器按存在性判，
+        # 应用层跟着一起严，两层才不会给出相反结论。
+        "can_change_code": not (has_balance or has_posted or has_nonzero_opening),
+        "code_locked_hint": CODE_LOCKED_HINT,
+        "delete_blockers": delete_blockers,
+        "can_delete": not delete_blockers,
+    }
+
+
+def subject_delete_blockers(db: Session, subject: Subject) -> list[str]:
+    """物理删除的阻塞对象。不级联删、不清空、不替换引用来凑删除条件。"""
+    blockers: list[str] = []
+    child_count = db.scalar(
+        select(func.count()).select_from(Subject).where(
+            Subject.parent_id == subject.id)
+    ) or 0
+    if child_count:
+        blockers.append(f"{child_count} 个下级科目")
+    entry_count = db.scalar(
+        select(func.count()).select_from(Entry).where(
+            Entry.subject_id == subject.id)
+    ) or 0
+    if entry_count:
+        blockers.append(f"{entry_count} 条凭证分录（含未记账）")
+    opening_count = db.scalar(
+        select(func.count()).select_from(PeriodOpening).where(
+            PeriodOpening.subject_id == subject.id)
+    ) or 0
+    if opening_count:
+        blockers.append(f"{opening_count} 期期初余额")
+
+    refs = _config_references(db, subject.id)
+    labels = {
+        "invoice_config_count": "份发票配置",
+        "invoice_rule_count": "条发票科目规则",
+        "bank_statement_count": "份资金线对账单",
+        "bank_statement_rule_count": "条流水科目规则",
+        "bank_statement_row_subject_count": "条流水对方科目",
+    }
+    for key, suffix in labels.items():
+        if refs[key]:
+            blockers.append(f"{refs[key]} {suffix}")
+    return blockers
+
+
+# --------------------------------------------------------------------- 写路径
+
+
+def create_subject(
+    db: Session, *, book: Book, year: int, code: str, name: str, category: str,
+    direction: str = "DEBIT", parent_id: Optional[int] = None,
+    carry_forward: bool = False, sort_no: int = 0, qty_calc: bool = False,
+    aux_calc: bool = False, fx_calc: bool = False, user=None,
+    commit: bool = True,
+) -> Subject:
+    """在某个年度的科目表里新建科目。``commit=False`` 供 MCP 外层事务使用。"""
+    lock_subject_year(db, book.id, year)
+    code = normalize_code(code)
+
+    exists = db.scalar(select(Subject).where(
+        Subject.book_id == book.id, Subject.year == year, Subject.code == code))
+    if exists:
+        raise SubjectWriteError(f"科目编码已存在: {code}")
+
+    parent = check_parent(db, book, parent_id, self_id=None, year=year)
+    if parent is not None:
+        assert_no_own_balance(db, parent, action=f"在它下面新建子科目 {code}")
+
+    if carry_forward and category != "PROFIT":
+        _reject_carry_forward(code, name, category)
+
+    s = Subject(
+        book_id=book.id, year=year, code=code, name=name,
+        category=category, direction=direction, parent_id=parent_id,
+        level=(parent.level + 1) if parent else 1,
+        # is_leaf 是服务端派生值；carry_forward 由 category 派生（2026-11-10 事故）。
+        is_leaf=True, carry_forward=category == "PROFIT",
+        qty_calc=qty_calc, aux_calc=aux_calc, fx_calc=fx_calc,
+        sort_no=sort_no, active=True, ext_attrs={},
+    )
+    db.add(s)
+    _sync_leaf_flags(db, None, parent_id)
+    db.flush()
+    log(db, action="CREATE_SUBJECT", entity="subject", entity_id=s.id, user=user,
+        book_id=book.id,
+        detail=f"新增 {year} 年科目 {s.code} {s.name}",
+        after=subject_snapshot(s))
+    if commit:
+        db.commit()
+        db.refresh(s)
+    else:
+        db.flush()
+    return s
+
+
+def update_subject(
+    db: Session, *, book: Book, subject_id: int, changes: dict, user=None,
+    commit: bool = True,
+) -> Subject:
+    """修改科目。编码、类别/方向、父级的业务禁令与 Web 老行为一致。"""
+    s = db.get(Subject, subject_id)
+    if s is None or s.book_id != book.id:
+        raise SubjectWriteError("科目不存在", 404)
+    lock_subject_year(db, book.id, s.year)
+    db.refresh(s)
+    before = subject_snapshot(s)
+    was_active = s.active
+
+    changes = {
+        field: value for field, value in (changes or {}).items()
+        if value is not None or field == "parent_id"
+    }
+    if "code" in changes:
+        changes["code"] = normalize_code(changes["code"])
+    if "name" in changes:
+        changes["name"] = changes["name"].strip()
+        if not changes["name"]:
+            raise SubjectWriteError("科目名称不能为空")
+    changed = {
+        field: value for field, value in changes.items()
+        if field != "is_leaf" and getattr(s, field) != value
+    }
+    if not changed:
+        return s
+
+    new_category = changes.get("category", s.category)
+    new_carry = changes.get("carry_forward", s.carry_forward)
+    if "carry_forward" in changes and changes["carry_forward"] and new_category != "PROFIT":
+        _reject_carry_forward(s.code, s.name, new_category)
+    if "category" in changes and new_category != "PROFIT" and new_carry:
+        _reject_carry_forward(s.code, s.name, new_category)
+
+    if "code" in changed:
+        # 判据是**整棵子树**、**本科目所属年度**：有余额（含期初、已记账口径）
+        # 或存在 POSTED 凭证就禁止。未记账发生额不单独构成禁令。
+        # 与 fn_subject_guard 同源，统一从 subject_facts 取结论。
+        if not subject_facts(db, s)["can_change_code"]:
+            raise SubjectWriteError(f"科目 {s.code} {CODE_LOCKED_HINT}")
+
+    used = db.scalar(select(Entry.id).where(Entry.subject_id == subject_id).limit(1)) is not None
+    if used and any(field in changed for field in ("direction", "category")):
+        raise SubjectWriteError("科目已被凭证使用，不能修改类别 / 余额方向")
+
+    if "code" in changed:
+        duplicate = db.scalar(select(Subject.id).where(
+            Subject.book_id == book.id, Subject.year == s.year,
+            Subject.code == changes["code"],
+            Subject.id != subject_id).limit(1))
+        if duplicate is not None:
+            raise SubjectWriteError(f"科目编码已存在: {changes['code']}")
+
+    if "parent_id" in changed:
+        parent = check_parent(db, book, changes["parent_id"], self_id=subject_id,
+                              year=s.year)
+        if parent is not None:
+            assert_no_own_balance(db, parent, action=f"在它下面挂子科目 {s.code}")
+        if changes["parent_id"] is not None and s.is_leaf:
+            assert_no_own_balance(
+                db, s, action=f"改挂到上级科目 {parent.code}" if parent else "改挂到上级科目")
+        old_parent_id = s.parent_id
+        s.parent_id = changes["parent_id"]
+        s.level = (parent.level + 1) if parent else 1
+        _recompute_subtree(db, book.id, subject_id, s.year)
+        _sync_leaf_flags(db, old_parent_id, changes["parent_id"])
+
+    for field in ("code", "name", "category", "direction", "carry_forward", "sort_no",
+                  "qty_calc", "aux_calc", "fx_calc"):
+        if field in changed:
+            setattr(s, field, changes[field])
+    if "active" in changed:
+        s.active = changes["active"]
+    db.flush()
+
+    verb = "停用" if (was_active and not s.active) else (
+        "启用" if (not was_active and s.active) else "修改")
+    log(db, action="UPDATE_SUBJECT", entity="subject", entity_id=s.id, user=user,
+        book_id=book.id,
+        detail=f"{verb}科目 {s.code} {s.name}"
+               + (f"（active {was_active} → {s.active}）" if was_active != s.active else ""),
+        before=before, after=subject_snapshot(s))
+    if commit:
+        db.commit()
+        db.refresh(s)
+    else:
+        db.flush()
+    return s
+
+
+def delete_subject(
+    db: Session, *, book: Book, subject_id: int, user=None, commit: bool = True,
+) -> None:
+    """物理删除科目。无余额、无本年 POSTED 凭证、无任何真实引用才放行。"""
+    s = db.get(Subject, subject_id)
+    if s is None or s.book_id != book.id:
+        raise SubjectWriteError("科目不存在", 404)
+    lock_subject_year(db, book.id, s.year)
+    db.refresh(s)
+
+    blockers = subject_delete_blockers(db, s)
+    if blockers:
+        raise SubjectWriteError(
+            f"科目 {s.code} {s.name} 仍被引用，不能删除：{'、'.join(blockers)}。"
+            f"可改为停用（停用不影响历史统计与年度结转）")
+
+    before = subject_snapshot(s)
+    log(db, action="DELETE_SUBJECT", entity="subject", entity_id=subject_id,
+        user=user, book_id=book.id,
+        detail=f"删除科目 {s.code} {s.name}", before=before)
+    old_parent_id = s.parent_id
+    year = s.year
+    db.delete(s)
+    db.flush()
+    if old_parent_id is None:
+        _recompute_root_leaf_flags(db, book.id, year)
+    else:
+        _sync_leaf_flags(db, old_parent_id, None)
+    if commit:
+        db.commit()
+    else:
+        db.flush()

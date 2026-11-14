@@ -1003,6 +1003,10 @@ def test_head_是本文件认识的那一版():
         "0053_profit_carry_forward",            # 修数据：损益类科目一律参与结转（新增科目曾被写成不参与）
         "0054_subject_parent_index",           # 性能：subject.parent_id 单列索引（触发器与 N+1 子查询不再全表扫）
         "0055_mcp_proposals",                  # MCP 受控写入：mcp_proposal 提案表 + 令牌的提案能力位
+        "0056_subject_write_guards",           # 科目编码守卫：改为「已记账余额 / 本年 POSTED 凭证」判据
+        "0057_mcp_accounting_proposals",       # MCP 第二阶段：提案格式 2 字段 + 令牌账务变更能力位
+        "0058_mcp_direct_execution",          # 免身份验证的动作直接执行：提案行记 executed_directly
+        "0059_mcp_propose_default_on",        # 提案能力不再按令牌开关：默认 TRUE 并补既有行
     }, (
         f"head 变成了 {head_revision()!r} —— 迁移链是不是被改动了？"
         "（新增 revision 的话，把新 head 登记进上面那个集合）")
@@ -1316,8 +1320,11 @@ def test_跨年账套_次年只有期初没有凭证_迁移照样跑得完(scrat
         # 0052 把发票配置的「单位税号」列放宽到装得下多个本方税号，
         # 0053 把「损益类 + carry_forward=False」的科目改回参与结转，
         # 0054 给 subject.parent_id 建了单列索引，
-        # 0055 新建 MCP 提案表并给 mcp_token 加了提案能力位。
-        assert ver == "0055_mcp_proposals", f"schema 只到 {ver}"
+        # 0055 新建 MCP 提案表并给 mcp_token 加了提案能力位，
+        # 0056 把科目编码守卫改成「已记账余额 / 本年 POSTED 凭证」判据，
+        # 0057 给 MCP 第二阶段加提案字段与令牌账务变更能力位，
+        # 0058 记下「这一份是 AI 直接执行的」。
+        assert ver == "0059_mcp_propose_default_on", f"schema 只到 {ver}"
 
         # 科目表按年度拆开
         rows = conn.execute(text(

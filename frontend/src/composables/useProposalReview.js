@@ -13,6 +13,7 @@ import * as api from '@/api/mcpProposals'
 import { notifyBookChanged } from '@/utils/bookChangeBroadcast'
 import { dateTimeMs } from '@/utils/datetime'
 import { failureText } from '@/utils/errorText'
+import { proposalRequiresPassword, unknownActions } from '@/utils/proposalActions'
 
 /** 终态：这些状态下的提案不能再确认、也不能再驳回。 */
 export const TERMINAL_STATUSES = ['APPLIED', 'REJECTED', 'STALE', 'EXPIRED', 'REVOKED']
@@ -105,9 +106,24 @@ export function useProposalReview(bookId, proposalId, options = {}) {
   // 终态（已执行/已驳回/已失效…）的提案即使时间过了也不算「过期」——
   // 那会让人以为已保存的改动没落库。只有还能确认的提案才谈倒计时。
   const expired = computed(() => !terminal.value && remainingMs.value !== null && remainingMs.value <= 0)
+  /**
+   * 这次确认要不要复核当前密码。
+   *
+   * **由服务端决定**：提案里冻结的 `requires_password`。首期提案恒为需要，
+   * 服务端没带这个字段时也按需要处理（fail-closed）。
+   */
+  const requiresPassword = computed(() => proposalRequiresPassword(proposal.value))
+  /**
+   * 提案里本页不认识的动作。
+   *
+   * **不认识 = 禁确认**：这一页没法把那条改动讲清楚，让人确认一份没看懂的
+   * 内容，比不让他确认更糟。
+   */
+  const unknownAction = computed(() => unknownActions(proposal.value)[0] || '')
   const canConfirm = computed(() => Boolean(
     proposal.value?.can_confirm && !terminal.value && !staleDetected.value
       && !expired.value && !busy.value && !verifying.value
+      && !unknownAction.value
   ))
 
   function applyProposal(data) {
@@ -191,9 +207,11 @@ export function useProposalReview(bookId, proposalId, options = {}) {
    * 确认执行。
    *
    * @param {string} password 本次密码复核用；只随这一趟请求发出，不留存。
+   *   **免密码的动作可以传空** —— 要不要复核由服务端提案行上冻结的策略决定。
    * @returns {Promise<{ok:boolean, reason?:string}>}
    *   reason：``busy``（上一趟还在提交/核实）/ ``stale``（预览/状态已变）/
-   *   ``password`` / ``terminal`` / ``retargeted``（期间换了提案，这一趟作废）/
+   *   ``password`` / ``terminal`` / ``unknown-action``（本页不认识这个动作）/
+   *   ``retargeted``（期间换了提案，这一趟作废）/
    *   ``rejected``（服务端明确拒绝）/ ``unknown``（结果不明，正在核实）。
    */
   async function confirm(password) {
@@ -201,7 +219,11 @@ export function useProposalReview(bookId, proposalId, options = {}) {
     // 重复提交在这里拦住：结果不明时**只查不重发**，不能靠按钮禁用来保证。
     if (busy.value || verifying.value) return { ok: false, reason: 'busy' }
     if (terminal.value) return { ok: false, reason: 'terminal' }
-    if (!String(password || '')) return { ok: false, reason: 'password' }
+    // 本页讲不清楚的动作一律不确认。
+    if (unknownAction.value) return { ok: false, reason: 'unknown-action' }
+    if (requiresPassword.value && !String(password || '').trim()) {
+      return { ok: false, reason: 'password' }
+    }
     const gen = generation
     // 这一趟从开始到结束都钉在**这一张**提案上；期间换目标就整趟作废。
     const book = target.bookId
@@ -242,10 +264,11 @@ export function useProposalReview(bookId, proposalId, options = {}) {
         return { ok: false, reason: 'stale' }
       }
       try {
-        const response = await api.confirmProposal(book, pid, {
-          preview_digest: fresh.preview_digest,
-          password,
-        })
+        const payload = { preview_digest: fresh.preview_digest }
+        // **免密码的动作不带 password 字段**：复核与否是服务端提案行上冻结
+        // 的策略，客户端塞一个空串不该把它变成一次密码校验。
+        if (String(password || '')) payload.password = password
+        const response = await api.confirmProposal(book, pid, payload)
         if (gen !== generation) {
           // 请求已经成功落到发起账套：即使视图回执要丢弃，别的标签页也得作废缓存。
           notifyBookChanged(book, 'mcp-proposal')
@@ -432,6 +455,8 @@ export function useProposalReview(bookId, proposalId, options = {}) {
     expired,
     remainingMs,
     canConfirm,
+    requiresPassword,
+    unknownAction,
     load,
     confirm,
     reject,

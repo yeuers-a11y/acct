@@ -93,7 +93,7 @@
 | **邮件通知** | SMTP 事件通知，带发送频率限制 |
 | **计划任务** | 外部 cron 驱动，租约领取 + 咨询锁，支持插件注册自己的周期任务 |
 | **插件扩展** | 受信任插件：自带后端接口、前端页面、数据表、账套级配置、hook、定时任务 |
-| **MCP 服务** | 15 个查询工具 + 2 个提案工具；AI 不能确认或执行业务修改 |
+| **MCP 服务** | 15 个查询工具 + 3 个提案工具；AI 不能替人确认，但免身份验证的账务动作它直接执行 |
 
 ---
 
@@ -345,7 +345,7 @@ cd backend && .venv/bin/python scripts/data_health_check.py
 | 导入与发票 | `IMPORT_MAX_BYTES`、`IMPORT_MAX_VOUCHERS`、`INVOICE_STORAGE_DIR`、`INVOICE_OCR_*` |
 | 通知与 MFA | `SMTP_*`、`NOTIFY_*`、`ADMIN_MFA_*` |
 | 备份 | `OSS_*`、`BACKUP_ENABLED`、`BACKUP_KEEP_DAILY_DAYS`、`BACKUP_KEEP_WEEKLY_DAYS` |
-| MCP | `MCP_ENABLED`、`MCP_MAX_PAGE_SIZE`、`MCP_MAX_RANGE_MONTHS`、`MCP_MAX_CALLS_PER_HOUR`、`MCP_WRITE_PROPOSALS_ENABLED`、`MCP_REVIEW_BASE_URL` |
+| MCP | `MCP_ENABLED`、`MCP_MAX_PAGE_SIZE`、`MCP_MAX_RANGE_MONTHS`、`MCP_MAX_CALLS_PER_HOUR`、`MCP_WRITE_PROPOSALS_ENABLED`、`MCP_ACCOUNTING_PROPOSALS_ENABLED`、`MCP_REVIEW_BASE_URL` |
 | 跨源（动静分离） | `CORS_ALLOW_ORIGINS`（**默认空 = 不开 CORS**；只有前端与 API 不同源时才配） |
 
 生产环境的配置校验是 **fail-closed**：缺关键项或仍在用默认密钥就拒绝启动。开发环境用 `APP_ENV=dev` 跳过。
@@ -421,7 +421,7 @@ cd backend && .venv/bin/python scripts/data_health_check.py
 
 挂载在 `/api/mcp`，Streamable HTTP（stateless），供外部 AI agent 查账及提出待审修改。
 
-**原查询保持只读，新增/修改凭证只能提交提案，不能由 AI 执行。** 用户必须打开本站审核链接，以本人 Web 身份核对双栏预览并重新输入当前密码，确认后才保存为未记账凭证。既有令牌的提案能力默认关闭。
+**原查询保持只读，新增/修改凭证只能提交提案，不能由 AI 执行。** 用户必须打开本站审核链接，以本人 Web 身份核对双栏预览并重新输入当前密码，确认后才保存为未记账凭证。**提案能力默认全开**：不再按密钥开关，界面上也没有这两个开关；真正拦住提案的是服务端总开关与轮换宽限期。
 
 | 分组 | 工具 |
 | --- | --- |
@@ -429,13 +429,15 @@ cd backend && .venv/bin/python scripts/data_health_check.py
 | 明细 | `search_vouchers`、`latest_payment`、`check_period_payments`、`ledger_balance`、`list_fund_sources`、`get_fund_line` |
 | 分析 | `income_expense_trend`、`render_report` |
 | 资金卡对账 | `get_shared_card_ledger_line`、`get_shared_card_candidates`、`reconcile_shared_card` |
-| 待审修改 | `propose_voucher_changes`、`get_change_proposal` |
+| 提案与账务变更 | `propose_voucher_changes`、`propose_accounting_changes`、`get_change_proposal` |
 
-管理员可在 `/api/system/mcp-tokens` 签发、轮换和吊销令牌；本人在“外部拓展”管理自己的密钥及提案能力。有调用频次上限、单次最大页数、最大查询月数、语句超时，并记录审计日志。
+管理员可在 `/api/system/mcp-tokens` 签发、轮换和吊销令牌；本人在“外部拓展”管理自己的密钥。有调用频次上限、单次最大页数、最大查询月数、语句超时，并记录审计日志。
 
-受控写入的启用条件：配置 `MCP_WRITE_PROPOSALS_ENABLED=true`、可信的 `MCP_REVIEW_BASE_URL`（生产使用 HTTPS），并由用户复核当前密码显式开启本人密钥的提案权限。首期每张提案只属于一个账套、一个期间，最多 20 个动作、200 条分录，30 分钟有效；整批保存或整批回滚。链接可以重复查看，但确认、驳回或到期后不能再执行；链接不代替登录授权。来源令牌停用、吊销、轮换或权限撤回会阻止旧待审提案执行。关闭全局开关同时停止新提案与待审确认，不反向撤销已确认的业务。
+受控写入的启用条件：配置 `MCP_WRITE_PROPOSALS_ENABLED=true` 与可信的 `MCP_REVIEW_BASE_URL`（生产使用 HTTPS）。首期每张提案只属于一个账套、一个期间，最多 20 个动作、200 条分录，30 分钟有效；整批保存或整批回滚。链接可以重复查看，但确认、驳回或到期后不能再执行；链接不代替登录授权。来源令牌停用、吊销、轮换或权限撤回会阻止旧待审提案执行。关闭全局开关同时停止新提案与待审确认，不反向撤销已确认的业务。
 
-修改前用 `search_vouchers` 显式包含未记账凭证及分录，携带返回的 `version` 提案；超时必须使用原 `idempotency_key` 恢复，不换键重做。`get_change_proposal` 用于查询状态和正式回执，不是继续执行入口。任意 SQL、删除、记账、结账、科目维护和跨期搬迁不在首期开放范围。设计及验收契约见 [MCP 受控写入方案](docs/MCP受控写入方案_20261114.md)。
+修改前用 `search_vouchers` 显式包含未记账凭证及分录，携带返回的 `version` 提案；超时必须使用原 `idempotency_key` 恢复，不换键重做。`get_change_proposal` 用于查询状态和正式回执，不是继续执行入口。任意 SQL 与跨期搬迁不在开放范围。设计及验收契约见 [MCP 受控写入方案](docs/MCP受控写入方案_20261114.md)。
+
+**第二阶段：账务变更（`propose_accounting_changes`）。** 删除凭证、科目维护、记账/反记账、凭证整理、结转损益、结账/反结账。服务端按动作判定是否要身份验证：**要验证的**（删除凭证、有余额的科目改名、距今超两个月的整理）生成待审提案，本人复核当前密码后才落库；**免验证的**（记账/反记账、结转损益、结账/反结账、科目创建/删除、无余额的科目改名、科目改编码、两个月以内的整理）**当场直接执行并落库**，回执里 `executed_directly=true`，**不给审核链接**。服务端总闸 `MCP_ACCOUNTING_PROPOSALS_ENABLED`（默认关闭）管这一档，令牌侧不再单独开关。
 
 工具返回面向 agent 做了瘦身：`search_vouchers` 默认只给凭证头和合计（看分录时传
 `include_entries=true`），`ledger_balance` 可按

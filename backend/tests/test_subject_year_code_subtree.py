@@ -128,7 +128,7 @@ def test_父科目有上卷发生额时不能改编码(
     assert r.status_code == 400, (
         f"汇总级父科目改编码被放行了：HTTP {r.status_code} {r.text} —— "
         "它的本年发生额全部来自下级，改掉编码会让按 2221 取数的报表归零")
-    assert "本年度已有发生额" in r.json()["detail"], r.json()
+    assert "本年度已有余额或已记账凭证" in r.json()["detail"], r.json()
     db.expire_all()
     assert db.get(Subject, parent.id).code == "2221", "被拒之后编码不该变"
 
@@ -196,7 +196,7 @@ def test_孙级有本年发生额时祖父级也不能改编码(
     assert r.status_code == 400, (
         f"隔一层的发生额没被算进来：HTTP {r.status_code} {r.text} —— "
         "判据必须是整棵子树，不是直接下级")
-    assert "本年度已有发生额" in r.json()["detail"], r.json()
+    assert "本年度已有余额或已记账凭证" in r.json()["detail"], r.json()
 
 
 # --------------------------------------------------------------------- 库层触发器
@@ -219,7 +219,7 @@ def test_裸UPDATE时触发器同样拦住有发生额的父科目(
     err = ei.value.orig
     assert getattr(err, "sqlstate", None) == "23514", (
         f"期望 check_violation(23514)，实际 {getattr(err, 'sqlstate', None)}：{err}")
-    assert "本年度已有发生额" in str(err), str(err)
+    assert "本年度已有余额或已记账凭证" in str(err), str(err)
     db.rollback()
     db.expire_all()
     assert db.get(Subject, parent.id).code == "2221", "触发器抛错后编码不该变"
@@ -235,7 +235,7 @@ def test_裸UPDATE时触发器同样认孙级发生额(
     _post_year_activity(db, book, periods, make_voucher, grandchild)
     db.expire_all()
 
-    with pytest.raises(DBAPIError, match="本年度已有发生额"):
+    with pytest.raises(DBAPIError, match="本年度已有余额或已记账凭证"):
         _raw_update_code(db, parent.id, "2221X")
     db.rollback()
     db.expire_all()
@@ -299,7 +299,7 @@ def test_两层同源_接口挡住的场景裸UPDATE也挡得住(
     r = _patch(client, auth, book, parent.id, code="2221X")
     assert r.status_code == 400, f"应用层没挡住：HTTP {r.status_code} {r.text}"
 
-    with pytest.raises(DBAPIError, match="本年度已有发生额"):
+    with pytest.raises(DBAPIError, match="本年度已有余额或已记账凭证"):
         _raw_update_code(db, parent.id, "2221X")
     db.rollback()
     db.expire_all()

@@ -63,6 +63,7 @@ QUERY_TOOLS = {
 #: 提案工具（方案 §5.1）。写的是**提案元数据**，不是业务数据。
 PROPOSAL_TOOLS = {
     "propose_voucher_changes",
+    "propose_accounting_changes",
     "get_change_proposal",
 }
 
@@ -267,6 +268,10 @@ def test_MCP调用不产生任何业务表写入(client, auth, admin_user, book,
         ("tools/call", {"name": "propose_voucher_changes",
                         "arguments": {"book_id": book.id, "period_code": "2026-01",
                                       "idempotency_key": "guardrail-1",
+                                      "operations": [], "reason": "护栏用例"}}),
+        ("tools/call", {"name": "propose_accounting_changes",
+                        "arguments": {"book_id": book.id,
+                                      "idempotency_key": "guardrail-2",
                                       "operations": [], "reason": "护栏用例"}}),
         ("tools/call", {"name": "get_change_proposal",
                         "arguments": {"proposal_id": "not-a-real-proposal"}}),

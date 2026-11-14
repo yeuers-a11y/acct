@@ -15,7 +15,7 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException, Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -34,13 +34,25 @@ LIST_LIMIT = 50
 
 
 class ConfirmIn(BaseModel):
-    """确认请求**只收摘要与密码**，绝不收修改载荷。"""
+    """确认请求**只收摘要与可选密码**，绝不收修改载荷。
+
+    是否需要密码由**提案行上服务端冻结的策略**决定（旧格式恒为需要）；
+    客户端传来的密码只是本次复核输入，不能改变策略。
+
+    ``extra="forbid"``：客户端塞 ``requires_password``/``book_id`` 之类的字段
+    一律 422 拒绝，而不是静默忽略 —— 静默忽略会让「策略不可由客户端指定」
+    在验收时看不出是否真的成立。
+    """
+
+    model_config = ConfigDict(extra="forbid")
 
     preview_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
-    password: str = Field(min_length=1, max_length=256)
+    password: str | None = Field(default=None, max_length=256)
 
 
 class RejectIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     preview_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
 
 
@@ -99,20 +111,27 @@ def confirm_proposal(proposal_id: str, payload: ConfirmIn, response: Response,
     """本人确认并执行。业务变更 + 提案消费 + 审计**一次提交**。"""
     _no_store(response)
     # 先确认存在与归属，别拿别人的提案触发密码校验（那是白送的限速入口）。
-    _load_owned(db, proposal_id, book.id, user)
+    row = _load_owned(db, proposal_id, book.id, user)
 
-    # 当前密码复核：慢校验发生在**拿业务锁之前**。
-    gate = verify_current_password(db, user, payload.password)
-    if not gate["ok"]:
-        # 失败计数/锁定必须落库 —— 后面的业务事务回滚不能把它一起抹掉。
-        # **这条路径也要留痕**：它是唯一一条「拿着会话令牌就能撞口令」的
-        # 入口（自助改密与签发密钥那条都有审计）。
-        log(db, action="MCP_CONFIRM_DENIED", entity="mcp_proposal",
-            entity_id=proposal_id, user=user, book_id=book.id,
-            detail=f"确认 MCP 提案 {proposal_id} 被拒（当前密码未通过）",
-            after={"reason": gate.get("reason", "")})
-        db.commit()
-        raise_gate_failure(gate)
+    # 旧格式保持首期规则：每次确认都要当前密码。新格式按服务端冻结策略；
+    # 免密码动作**不调用**密码失败计数流程。
+    requires_password = (True if int(row.format_version or 0) < 2
+                         else bool(row.requires_password))
+    if requires_password:
+        if not (payload.password or "").strip():
+            raise HTTPException(400, "本次确认需要复核当前密码")
+        # 当前密码复核：慢校验发生在**拿业务锁之前**。
+        gate = verify_current_password(db, user, payload.password)
+        if not gate["ok"]:
+            # 失败计数/锁定必须落库 —— 后面的业务事务回滚不能把它一起抹掉。
+            # **这条路径也要留痕**：它是唯一一条「拿着会话令牌就能撞口令」的
+            # 入口（自助改密与签发密钥那条都有审计）。
+            log(db, action="MCP_CONFIRM_DENIED", entity="mcp_proposal",
+                entity_id=proposal_id, user=user, book_id=book.id,
+                detail=f"确认 MCP 提案 {proposal_id} 被拒（当前密码未通过）",
+                after={"reason": gate.get("reason", "")})
+            db.commit()
+            raise_gate_failure(gate)
 
     try:
         return svc.execute_proposal(

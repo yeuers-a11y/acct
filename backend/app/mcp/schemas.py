@@ -596,25 +596,43 @@ class ProposalOperationRow(_Row):
     自报「修改前」。
     """
 
-    action: str = Field(default="", description="动作：create_voucher 新增 / update_voucher 修改")
-    voucher_id: Optional[int] = Field(default=None, description="修改时是原凭证 id；新增时为 null")
+    action: str = Field(default="", description="动作：create_voucher 新增 / update_voucher 修改 / "
+                                                "delete_voucher / create_subject / rename_subject / "
+                                                "recode_subject / delete_subject / post_vouchers / "
+                                                "unpost_vouchers / organize_vouchers / "
+                                                "carry_forward_profit / close_period / unclose_period")
+    voucher_id: Optional[int] = Field(default=None, description="修改/删除凭证时是原凭证 id；其余为 null")
     before: Optional[dict[str, Any]] = Field(
-        default=None, description="修改前的凭证快照（新增时为 null）")
+        default=None, description="动作前的完整业务快照（新增时为 null）")
     after: Optional[dict[str, Any]] = Field(
-        default=None, description="拟保存的凭证快照（**尚未保存**）")
+        default=None, description="拟执行的完整业务快照（**尚未保存**）")
+    impact: Optional[dict[str, Any]] = Field(
+        default=None, description="该动作的完整影响范围（释放的占用、号段变化、期间链等）")
 
 
 class ProposalView(_Row):
-    """一张待审提案。
+    """一张提案。
 
-    **这不是一张凭证。** 它是「想改什么」的冻结快照 —— 业务数据在用户本人
-    于网页上确认之前**一个数都不会变**。
+    **这不是一张凭证。** 它是「想改什么」的冻结快照 —— 要身份验证的动作，
+    业务数据在用户本人于网页上确认之前**一个数都不会变**。
+    **例外是 AI 直接执行的动作**（``executed_directly=true``）：那些动作
+    免身份验证，调用即落库，**没有等任何人确认**。
     """
 
     id: str = Field(default="", description="提案号（高熵随机串，只用于定位，不是授权凭证）")
     book_id: int = Field(default=0, description="账套 id")
     book_name: str = Field(default="", description="账套名")
-    period_code: str = Field(default="", description="所属会计期间（YYYY-MM）")
+    period_code: str = Field(default="", description="所属会计期间（YYYY-MM）；纯科目提案为空")
+    format_version: int = Field(
+        default=1, description="提案格式：1 = 首期凭证提案（确认后保存的是未记账凭证）；"
+                                "2 = 第二阶段账务变更（记账/结转/结账等，可能已直接执行）")
+    action_family: Optional[str] = Field(
+        default=None, description="动作族：VOUCHER_EDIT / VOUCHER_DELETE / SUBJECT / "
+                                  "VOUCHER_STATUS / ORGANIZE / CARRY_FORWARD / PERIOD_STATUS")
+    requires_password: bool = Field(
+        default=True, description="本次确认是否需要复核当前密码（由服务端计算，调用方不能指定）")
+    password_reason: str = Field(
+        default="", description="为什么需要/不需要复核密码（简短原因，绑定预览摘要）")
     token_name: str = Field(default="", description="来源 MCP 密钥名")
     status: str = Field(default="", description="提案状态：PENDING 待审核 / APPLIED 已执行 / "
                                                  "REJECTED 已驳回 / STALE 已失效 / EXPIRED 已过期 / "
@@ -624,7 +642,11 @@ class ProposalView(_Row):
         default=None, description="不能确认的原因（可确认时为 null）")
     preview_digest: str = Field(default="", description="预览摘要（确认时必须原样回传）")
     review_url: Optional[str] = Field(
-        default=None, description="审核链接（**只定位，不授权**；要本人登录后复核密码才能执行）")
+        default=None, description="审核链接（**只定位，不授权**；要本人登录后复核密码才能执行）。"
+                                  "AI 直接执行的动作没有链接（null）")
+    executed_directly: bool = Field(
+        default=False, description="这一份是否由 AI 直接执行（服务端判定免身份验证，"
+                                   "没有等人确认就落库了）")
     created_at: Optional[str] = Field(default=None, description="创建时刻")
     expires_at: Optional[str] = Field(default=None, description="过期时刻（到期后不可执行）")
     reason: str = Field(default="", description="AI 提供的变更依据（**非系统校验结论**）")

@@ -20,7 +20,8 @@ from app.core.voucher_no import seq_expr
 # accounting 模块**，所以这里 import 它不会成环（app.invoice.service 会
 # import 本模块，所以那一个不能在这里 import）。
 from app.invoice.release import release_records_for_vouchers
-from app.models import Book, Entry, Period, Subject, SysUser, Voucher
+from app.models import (BankStatementRow, Book, Entry, InvoiceRecord, Period,
+                        Subject, SysUser, Voucher)
 
 # 凭证号在期间内唯一。撞号时数据库只会说「违反唯一约束」，看到的人
 # 不知道该改哪个字段，所以把它翻成人话时要认得出**是哪一条**约束。
@@ -1176,6 +1177,104 @@ def delete_voucher(db: Session, voucher: Voucher, user: SysUser,
         db.commit()
 
 
+def _decorate_snapshot(snapshot: dict, subjects: dict[int, Subject]) -> dict:
+    """给 ``voucher_snapshot`` 的分录补上科目编码/名称/年度（审核页要显示）。"""
+    for row in snapshot["entries"]:
+        subject = subjects.get(int(row["subject_id"]))
+        row["subject_code"] = subject.code if subject else None
+        row["subject_name"] = subject.name if subject else None
+        row["subject_year"] = subject.year if subject else None
+    return snapshot
+
+
+def preview_delete_vouchers(db: Session, book_id: int,
+                            voucher_ids: list[int]) -> dict:
+    """删除凭证的**只读**预览：原值、将释放的发票/流水占用、断号影响。
+
+    与执行同源：号段走 ``organize.delete_gap_impact``，占用释放对象走
+    ``invoice/release.py`` 里同一组列（``invoice_record.voucher_id`` /
+    ``bank_statement_row.matched_*``）。这里不删行、不发号、不写业务数据。
+    """
+    vouchers = _resolve_vouchers(db, book_id, voucher_ids)
+    ids = [v.id for v in vouchers]
+
+    records = list(db.scalars(
+        select(InvoiceRecord).where(InvoiceRecord.voucher_id.in_(ids))
+        .order_by(InvoiceRecord.id)).all())
+    record_ids = [r.id for r in records]
+    claim_clauses = [BankStatementRow.matched_voucher_id.in_(ids)]
+    if record_ids:
+        claim_clauses.append(
+            BankStatementRow.matched_invoice_record_id.in_(record_ids))
+    claims = list(db.scalars(
+        select(BankStatementRow).where(or_(*claim_clauses))
+        .order_by(BankStatementRow.id)).all())
+
+    subject_ids = {int(e.subject_id) for v in vouchers for e in v.entries}
+    subjects = ({s.id: s for s in db.scalars(
+        select(Subject).where(Subject.id.in_(subject_ids))).all()}
+        if subject_ids else {})
+
+    items, blocked = [], []
+    for v in vouchers:
+        ids_of_this = {r.id for r in records if r.voucher_id == v.id}
+        if v.status == "POSTED":
+            blocked.append(
+                f"凭证 {v.voucher_no} 已记账，不能删除。"
+                f"请到「期末结账」对本期执行「反结账」后再删。")
+        items.append({
+            "id": v.id,
+            "voucher_no": v.voucher_no,
+            "voucher_date": v.voucher_date.isoformat(),
+            "status": v.status,
+            "period_id": v.period_id,
+            "version": version_token(v.updated_at),
+            "snapshot": _decorate_snapshot(voucher_snapshot(v), subjects),
+            "invoice_record_ids": sorted(ids_of_this),
+            "bank_statement_row_ids": sorted(
+                row.id for row in claims
+                if row.matched_voucher_id == v.id
+                or row.matched_invoice_record_id in ids_of_this),
+        })
+
+    # 断号死路判据：与 Web 删除路由 / 整理执行共用同一份。
+    gap_reason = svc_organize.delete_blocked_reason(db, book_id, vouchers)
+    if gap_reason:
+        blocked.append(gap_reason)
+
+    by_period: dict[int, set[int]] = {}
+    for v in vouchers:
+        by_period.setdefault(v.period_id, set()).add(v.id)
+    impacts = []
+    for period_id in sorted(by_period):
+        period = db.scalar(select(Period).where(
+            Period.id == period_id, Period.book_id == book_id))
+        if period is None:
+            continue
+        impacts.append(svc_organize.delete_gap_impact(
+            db, book_id, period, by_period[period_id]))
+
+    return {
+        "vouchers": items,
+        "invoice_records": [
+            {"id": r.id, "batch_id": r.batch_id, "invoice_no": r.invoice_no,
+             "status": r.status, "voucher_id": r.voucher_id}
+            for r in records
+        ],
+        "bank_statement_rows": [
+            {"id": row.id,
+             "tx_date": row.tx_date.isoformat() if row.tx_date else None,
+             "amount": str(row.amount) if row.amount is not None else None,
+             "matched_voucher_id": row.matched_voucher_id,
+             "matched_invoice_record_id": row.matched_invoice_record_id}
+            for row in claims
+        ],
+        "gap_impact": impacts,
+        "blocked_reason": "；".join(blocked) if blocked else None,
+        "deletable": not blocked,
+    }
+
+
 # --------------------------------------------------------------------- 拆分凭证
 #
 # 把一张凭证在**分录边界**处切成两张：前半段留在原凭证，后半段另起一张新凭证。
@@ -1542,45 +1641,94 @@ def _resolve_vouchers(db: Session, book_id: int, voucher_ids: list[int]) -> list
         select(Voucher)
         .options(selectinload(Voucher.entries))
         .where(Voucher.id.in_(wanted), Voucher.book_id == book_id)
+        .order_by(Voucher.id)
     ).all())
     found = {v.id for v in rows}
     missing = [i for i in wanted if i not in found]
     if missing:
-        raise ValueError(
-            f"凭证不存在或不属于当前账套，已整批拒绝：{', '.join(str(i) for i in missing[:10])}"
-            + ("…" if len(missing) > 10 else ""))
+        raise _missing_error(missing)
     return rows
 
 
-def post_vouchers(db: Session, book_id: int, voucher_ids: list[int], user: SysUser,
-                  commit: bool = True) -> int:
-    """批量记账。``book_id`` 是**必填**的账套归属约束，不是可选参数。
+def _missing_error(missing: list[int]) -> ValueError:
+    """越界 / 不存在的凭证整批拒绝时的那一句话（预览与执行同一条）。"""
+    return ValueError(
+        f"凭证不存在或不属于当前账套，已整批拒绝：{', '.join(str(i) for i in missing[:10])}"
+        + ("…" if len(missing) > 10 else ""))
 
-    ``commit=False`` 让调用方把多步操作合成一个事务。
+
+def _lock_status_targets(db: Session, book_id: int, voucher_ids: list[int]
+                         ) -> tuple[list[Period], list[Voucher]]:
+    """记账/反记账前按全项目统一的锁序锁住对象：**期间 ord → 凭证 id**。
+
+    锁期间而不是只锁凭证：结账/整理也先锁期间，而 ``fn_entry_lock_guard``
+    对期间取 FOR SHARE —— 两把锁互斥，于是「记账」与「结账/整理」被串行化。
+    锁完再 ``populate_existing`` 把 ORM 对象刷成库里的现状（列查询绕开
+    identity map，别人刚提交的 POSTED / locked 才看得见），**返回刷新后的
+    这一份** —— 调用方若还用锁之前的旧对象，等于没加锁。
+
+    顺带承担 ``_resolve_vouchers`` 的归属校验：整批里有一个越界就全拒。
     """
-    if not voucher_ids:
-        return 0
-    vouchers = _resolve_vouchers(db, book_id, voucher_ids)
-    period_ids = {v.period_id for v in vouchers}
-    rows = db.execute(select(Period).where(Period.id.in_(period_ids))).scalars().all() if period_ids else []
+    wanted = sorted(set(voucher_ids))
+    period_ids = sorted(set(db.scalars(
+        select(Voucher.period_id)
+        .where(Voucher.id.in_(wanted), Voucher.book_id == book_id)
+    ).all()))
+    rows = db.execute(
+        select(Period.id, Period.locked)
+        .where(Period.id.in_(period_ids), Period.book_id == book_id)
+        .order_by(Period.ord)
+        .with_for_update()
+    ).all()
+    periods = list(db.scalars(
+        select(Period)
+        .where(Period.id.in_([r[0] for r in rows]))
+        .order_by(Period.ord)
+        .execution_options(populate_existing=True)
+    ).all())
 
-    locked = sorted(p.code for p in rows if p.locked)
+    found = set(db.scalars(
+        select(Voucher.id)
+        .where(Voucher.id.in_(wanted), Voucher.book_id == book_id)
+        .order_by(Voucher.id)
+        .with_for_update()
+    ).all())
+    missing = [i for i in wanted if i not in found]
+    if missing:
+        raise _missing_error(missing)
+    vouchers = list(db.scalars(
+        select(Voucher)
+        .where(Voucher.id.in_(wanted), Voucher.book_id == book_id)
+        .options(selectinload(Voucher.entries))
+        .order_by(Voucher.id)
+        .execution_options(populate_existing=True)
+    ).all())
+    return periods, vouchers
+
+
+def _post_blocker(db: Session, book_id: int, vouchers: list[Voucher],
+                  periods: list[Period]) -> str | None:
+    """记账前全部业务校验（**只读**）。预览与执行共用，避免两边答案不同。"""
+    locked = sorted(p.code for p in periods if p.locked)
     if locked:
-        raise ValueError(f"会计期间 {', '.join(locked)} 已结账，不能记账")
+        return f"会计期间 {', '.join(locked)} 已结账，不能记账"
 
     # 号段有洞、或者号序跟日期对不上：这个月就还不能记账。记了账这些凭证就锁死，
     # 而纸质的已经打印装订，月底对不上账只能整月作废重来。
-    svc_organize.assert_tidy(db, rows)
+    try:
+        svc_organize.assert_tidy(db, periods)
+    except ValueError as exc:
+        return str(exc)
 
     # **只有上一期已结账，本期才允许记账。**
     # 上一期没封账，本期凭证再去改上期已经变动的数字，账就对不回来了 ——
     # 这正是「先结账、再记下个月」这条规矩要挡住的事。
     # 账套的第一个期间没有上一期，不受此限制。
-    prev_ords = {p.ord - 1 for p in rows if not p.locked}
+    prev_ords = {p.ord - 1 for p in periods if not p.locked}
     prev_rows = (
         db.execute(
             select(Period).where(
-                Period.book_id.in_({p.book_id for p in rows}),
+                Period.book_id == book_id,
                 Period.ord.in_(prev_ords),
             )
         ).scalars().all()
@@ -1589,24 +1737,103 @@ def post_vouchers(db: Session, book_id: int, voucher_ids: list[int], user: SysUs
     )
     prev_map = {(p.book_id, p.ord): p for p in prev_rows}
     pending = {}
-    for p in rows:
+    for p in periods:
         if p.locked:
             continue
         prev = prev_map.get((p.book_id, p.ord - 1))
         if prev is not None and not prev.locked:
             pending[p.code] = prev.code
     if pending:
-        detail = "；".join(f"{code} 需先结账 {prev}" for code, prev in sorted(pending.items()))
-        raise ValueError(f"上一期尚未结账，不能记账：{detail}")
+        detail = "；".join(f"{code} 需先结账 {prev}"
+                           for code, prev in sorted(pending.items()))
+        return f"上一期尚未结账，不能记账：{detail}"
 
-    count = 0
     for v in vouchers:
         if v.status == "POSTED":
             continue
         dr = sum(money(e.amount) for e in v.entries if e.direction == "DEBIT")
         cr = sum(money(e.amount) for e in v.entries if e.direction == "CREDIT")
         if dr != cr:
-            raise ValueError(f"凭证 {v.voucher_no} 借贷不平衡，不能记账")
+            return f"凭证 {v.voucher_no} 借贷不平衡，不能记账"
+    return None
+
+
+def _unpost_blocker(periods: list[Period]) -> str | None:
+    """反记账前唯一的业务校验：期间已结账就不能退。"""
+    locked = sorted(p.code for p in periods if p.locked)
+    if locked:
+        return f"会计期间 {', '.join(locked)} 已结账，不能反记账"
+    return None
+
+
+def preview_voucher_status(db: Session, book_id: int, voucher_ids: list[int],
+                           *, target: str) -> dict:
+    """记账/反记账的**只读**预览：明确的凭证集、当前状态与阻塞原因。
+
+    ``target`` 只接受 ``POSTED`` / ``UNPOSTED``。校验调用与执行同一个
+    ``_post_blocker`` / ``_unpost_blocker``；这里不写状态、不拿行锁。
+    """
+    if target not in ("POSTED", "UNPOSTED"):
+        raise ValueError("target 只能是 POSTED 或 UNPOSTED")
+    if not voucher_ids:
+        return {"target_status": target, "vouchers": [], "changed_ids": [],
+                "blocked_reason": None}
+    vouchers = _resolve_vouchers(db, book_id, voucher_ids)
+    period_ids = {v.period_id for v in vouchers}
+    periods = list(db.scalars(
+        select(Period).where(Period.id.in_(period_ids))
+        .order_by(Period.ord)).all())
+    problem = (_post_blocker(db, book_id, vouchers, periods)
+               if target == "POSTED" else _unpost_blocker(periods))
+    codes = {p.id: p.code for p in periods}
+
+    rows = []
+    for v in vouchers:
+        dr, cr = side_totals(
+            [{"direction": e.direction, "amount": e.amount} for e in v.entries])
+        rows.append({
+            "id": v.id,
+            "voucher_no": v.voucher_no,
+            "voucher_date": v.voucher_date.isoformat(),
+            # 期间要给两份：编码给人看，id 给提案层记住「这份提案属于哪个期间」
+            # （少了 id，提案行的 period_id / period_code 会双双落空）。
+            "period_id": v.period_id,
+            "period": codes.get(v.period_id),
+            "status": v.status,
+            "target_status": target,
+            "will_change": v.status != target,
+            "total_debit": str(dr),
+            "total_credit": str(cr),
+        })
+    return {
+        "target_status": target,
+        "vouchers": rows,
+        # 被挡住时执行会整批拒绝，所以「实际会变的凭证」是空集；
+        # 每一行仍保留 will_change，供审核页说明状态差异。
+        "changed_ids": [r["id"] for r in rows if r["will_change"]]
+        if problem is None else [],
+        "blocked_reason": problem,
+    }
+
+
+def post_vouchers(db: Session, book_id: int, voucher_ids: list[int], user: SysUser,
+                  commit: bool = True) -> int:
+    """批量记账。``book_id`` 是**必填**的账套归属约束，不是可选参数。
+
+    ``commit=False`` 让调用方把多步操作合成一个事务；失败时由调用方回滚，
+    本函数不自己撤销已改的内存状态。
+    """
+    if not voucher_ids:
+        return 0
+    periods, vouchers = _lock_status_targets(db, book_id, voucher_ids)
+    problem = _post_blocker(db, book_id, vouchers, periods)
+    if problem:
+        raise ValueError(problem)
+
+    count = 0
+    for v in vouchers:
+        if v.status == "POSTED":
+            continue
         v.status = "POSTED"
         v.posted_at = datetime.now(timezone.utc)
         v.posted_by = user.username
@@ -1627,14 +1854,10 @@ def unpost_vouchers(db: Session, book_id: int, voucher_ids: list[int], user: Sys
     """批量反记账。归属约束与 post_vouchers 同一条，不能一边松一边紧。"""
     if not voucher_ids:
         return 0
-    vouchers = _resolve_vouchers(db, book_id, voucher_ids)
-    period_ids = {v.period_id for v in vouchers}
-    locked = db.execute(
-        select(Period.year, Period.month).where(Period.id.in_(period_ids), Period.locked.is_(True))
-    ).all()
-    if locked:
-        codes = [period_label(y, m) for y, m in locked]
-        raise ValueError(f"会计期间 {', '.join(codes)} 已结账，不能反记账")
+    periods, vouchers = _lock_status_targets(db, book_id, voucher_ids)
+    problem = _unpost_blocker(periods)
+    if problem:
+        raise ValueError(problem)
 
     count = 0
     for v in vouchers:

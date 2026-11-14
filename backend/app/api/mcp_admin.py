@@ -87,10 +87,11 @@ def _token_view(db: Session, row: McpToken, user: Optional[SysUser]) -> dict:
         "grace_until": grace_until.isoformat() if grace_until else None,
         # 宽限期内仍可用 —— 与「已吊销」是两件事，界面上要能分开看。
         "in_grace": in_grace,
-        # 这枚密钥能不能**提出**修改提案（默认关闭）。管理员只读展示，
-        # **开关在本人那一侧**（``api/mcp_tokens.py``，要复核本人当前密码）——
-        # 管理面不提供替别人打开写入口的按钮。
+        # 这枚密钥能不能**提出**修改提案（默认开着，2026-11-14 起页面无开关）。
+        # 管理面只读展示，不提供替别人打开写入口的按钮。
         "can_propose_changes": bool(getattr(row, "can_propose_changes", False)),
+        "can_propose_accounting_changes": bool(
+            getattr(row, "can_propose_accounting_changes", False)),
         # 从来没用过 ⇒ None；用过但很久没用 ⇒ 一个天数。
         "unused_days": mcp_auth.unused_days(row),
         # 该用户当前可访问的账套与角色（可见性 100% 来自授权表）。

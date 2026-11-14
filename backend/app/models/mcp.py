@@ -100,7 +100,13 @@ class McpToken(Base, TimestampMixin):
     #: 总开关，关掉等于连查询都停；而本列只关「提案」这一件事，查询照旧。
     #: 关闭一枚令牌的提案能力不该把它的只读用途一起废掉。
     can_propose_changes: Mapped[bool] = mapped_column(
-        Boolean, default=False, nullable=False, server_default="false")
+        Boolean, default=True, nullable=False, server_default="true")
+
+    #: **能不能提交第二阶段的账务变更提案**（删除凭证、科目维护、记账/反记账、
+    #: 整理、结转损益、结账/反结账）。与 ``can_propose_changes`` 一样**默认开**
+    #: （用户 2026-11-14 定的：不再按密钥开关，页面上也没有这两个开关了）。
+    can_propose_accounting_changes: Mapped[bool] = mapped_column(
+        Boolean, default=True, nullable=False, server_default="true")
 
     #: 每次成功调用更新。管理面用它算 ``unused_days``，让管理员一眼看出
     #: 哪些令牌是僵尸、哪些还在被外部 agent 使用。

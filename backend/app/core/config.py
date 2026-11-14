@@ -726,6 +726,19 @@ class Settings(BaseSettings):
     # 默认关闭、显式灰度，是本仓一贯的分寸（对照 ``plugin_enabled``）。
     mcp_write_proposals_enabled: bool = False
 
+    # 第二阶段（账务变更动作）的功能开关。**默认关**，与首期开关分开：
+    # 打开首期只代表「能提案新增/修改未记账凭证」，不会让既有令牌隐式获得
+    # 删除凭证、科目维护、记账/反记账、整理、结转、结账/反结账的提案能力。
+    #
+    # **它也管「免身份验证的动作直接执行」那条路**（2026-11-14 用户口径）：
+    # 免复核的动作由 AI 直接落库，不产出待审提案。关掉这个开关时，提案与
+    # 直接执行**一并**拒绝 —— 否则会出现「关了提案功能，账却被改了」。
+    mcp_accounting_proposals_enabled: bool = False
+
+    # **紧急总开关。默认 False；置 True 时同时拒绝新提案与待审执行**
+    # （包括首期凭证提案），不是只把工具藏起来。
+    mcp_proposals_kill_switch: bool = False
+
     # 审核链接的**可信站点根地址**（如 ``https://cwq.example.com``）。
     #
     # 链接只由它 + ``/#/mcp-review/{id}?book_id={book_id}`` 拼出来，

@@ -431,8 +431,8 @@ def _assert_no_dead_gap(db: Session, book: Book, rows: list[Voucher]) -> None:
     把已记账的凭证退回未记账，整理才排得动。
 
     删一张和删一批走同一道闸（批量那几行更要命：一次删 3 张能一次性
-    把整段号打乱）。判据在 ``accounting/organize.irreparable_gaps`` 里，
-    与整理自己用的是**同一份**号段语义。
+    把整段号打乱）。判据已经下沉到 ``accounting/organize.delete_blocked_reason``，
+    Web 路由、MCP 预览与整理自己用的是**同一份**号段语义。
 
     **判据的口径是「整理跑完之后这个号还是不是一个断号」**（不是「断号的
     序号大不大于整理发出去的最大序号」那个启发式 —— 审计报告 §3.17 的
@@ -445,29 +445,9 @@ def _assert_no_dead_gap(db: Session, book: Book, rows: list[Voucher]) -> None:
     它后面（已记账的号原样留着，把整段的上限撑着）—— 所以这里不存在
     「其实没有已记账凭证、却让人去反结账」的死路建议。
     """
-    by_period: dict[int, list[Voucher]] = {}
-    for v in rows:
-        # 已记账的凭证本来就删不掉（服务层会先拒），那时的号段分析没有意义 ——
-        # 而且该给用户看的是「已记账的凭证不能删除」，不是号段那一套。
-        if v.status == "POSTED":
-            return
-        by_period.setdefault(v.period_id, []).append(v)
-    for period_id, victims in by_period.items():
-        period = db.get(Period, period_id)
-        if period is None:
-            continue
-        gaps = svc_organize.irreparable_gaps(
-            db, book.id, period, {v.id for v in victims})
-        if not gaps:
-            continue
-        raise HTTPException(
-            400,
-            f"删掉之后 {period.code} 的号段会断在 {'、'.join(gaps)}，"
-            f"而这个洞「整理凭证」补不上（它只给未记账的凭证重新发号，"
-            f"已记账的那些号动不了）—— 那样这个月就既不能记账也不能结账了。"
-            f"请先到「期末结账」对 {period.code} 执行「反结账」"
-            f"（把已记账的凭证退回未记账），再删这几张。"
-        )
+    reason = svc_organize.delete_blocked_reason(db, book.id, rows)
+    if reason:
+        raise HTTPException(400, reason)
 
 
 @router.delete("/{voucher_id}")
