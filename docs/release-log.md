@@ -14,7 +14,74 @@
 
 ---
 
-## 2026-11-14 · 生产机 43.138.178.174（MCP 受控写入：`e330b96`）
+## 2026-11-15 · 生产机 43.138.178.174（MCP 受控写入第二阶段：`9006ebf`）
+
+**上的是什么**：MCP 从「AI 只能提提案」再扩一档 —— 账务动作入口 `propose_accounting_changes`（删除凭证、科目维护、记账/反记账、凭证整理、结转损益、结账/反结账）。服务端按动作算密码策略：**免验证的当场落库**（`executed_directly=true`，不给审核链接），**要验证的**（删除凭证、有余额的科目改名、距今超两个月的整理）才生成待审提案。新增迁移 `0056_subject_write_guards` / `0057_mcp_accounting_proposals` / `0058_mcp_direct_execution` / `0059_mcp_propose_default_on`（0056 改 `fn_subject_guard` 判据，0057–0059 只动提案与令牌元数据）。**两档服务端总闸默认关**，上线本身不改变任何人的现有行为。
+
+**版本**：`9006ebf18c06e251d13ea6c4a858decca82001e3`（分支 `master`，从 `feat/mcp-reviewed-writes-phase2` 快进；父提交 `aed1ed3`）
+**产物**：本地构建，`dist-artifacts/release-9006ebf18c06/`；三个归档双端 SHA256 通过，产物洁净性检查通过（417 / 333 / 35 个成员，无 AppleDouble）。
+
+| 产物 | 字节 | SHA256 |
+|---|---|---|
+| `cwq-backend-9006ebf18c06.tar.gz` | 7,782,429 | `faf0955bc035d3aaad85e0a21833f8f539da2c6e9e756be78587acfb4559f071` |
+| `cwq-frontend-9006ebf18c06.tar.gz` | 1,556,184 | `26304d2ff7ba64ce7d8db42d9317cb3423adaf991aeff84ffb7e9c774944a2f9` |
+| `cwq-deploy-9006ebf18c06.tar.gz` | 273,480 | `4862cf2611db2a101823d4238de95980606fb432d520ed0f7c54ce921f986f3b` |
+
+### 闸门（本地，全部在 `9006ebf` 上跑）
+
+| 闸门 | 结果 |
+|---|---|
+| 后端全量 pytest（`PLUGIN_ENABLED=false`，`-n 2`） | **4878 passed / 10 skipped**，exit 0（405.65s） |
+| 前端 `node --test tests/*.test.mjs` | **347 pass / 0 fail** |
+| 前端 `npm run build` | 通过（brotli 预压缩 162 个文件） |
+| 文档三闸（regroup / toc / refs） | 全部命中，段号契约成立 |
+| `deploy/tests/test_deploy.sh` 沙箱演练 | **368 通过 / 0 失败** |
+| 发布前对抗复核（五代理：密码策略 / 迁移 / 锁序 / 确认页 + 逐条反证） | 15 条候选 → **7 条存活、5 条被反证**；存活的四处已修（见下） |
+| `plugin-browser` | **未跑**：插件不在产物里（走管理页单独安装），本次发布与插件无关 |
+| `docker` | **未跑**：要联网装依赖，离线环境跑不了 |
+
+**这一轮多了一道「发布前对抗复核」**，修掉的四处（都被反证代理确认过）：
+
+1. 凭证状态（记账/反记账）提案**永远拿不到所属期间** —— 预览行只有期间编码、没有 `period_id`，提案行 `period_id` 落空、`period_code` 空串。修法：预览行补 `period_id`，测试钉住 `period_code == "2026-01"`。
+2. 迁移 `0057` 回滚拿**全局** `min(period.id)` 兜底，多账套时把 A 账套的期间写到 B 账套的提案上；而 `period_id` 是 `ON DELETE CASCADE` —— 删 A 账套的期间会连带删掉 B 账套提案的审计记录。修法：按各提案自己的账套取期间，补不上时用一句能看懂的报错挡住降级。
+3. 结转提案的科目只登记进 `subjects`、没进 `subject_years`，那些科目既不加锁也不刷新，锁内重验读到的是冻结时的旧余额。
+4. `lock_dependencies` 锁了凭证行却没刷新 ORM 对象，重验读到 identity map 里的旧状态；与期间一样补 `populate_existing`。
+
+顺带：`0059` 回滚改成一律关（fail-closed，原值已不可知，且按密钥关闭的端点已删）、升级只更新真需要改的行（别把每枚令牌的 `updated_at` 刷成迁移时刻）、删掉模型上库里并不存在的 `period_code` `server_default`。
+
+另外，全量测试在这轮里**卡死过三次**（93% / 97% 各停一次，`test_凭证按科目筛选不再需要回堆` 单跑也挂）：那条用例做 `REINDEX TABLE entry` 前没有结束 `db` 会话的读事务，而记账路径这次多读了一次分录 —— 只要那个事务碰过 `entry`，`REINDEX` 要的 ACCESS EXCLUSIVE 就永远等下去。修法是那条用例在 DDL 前 `db.rollback()`。**这不是产品缺陷**：生产没有「开着事务去 REINDEX」的路径。
+
+### 发布过程
+
+投放走「本地出产物 → scp → `ARTIFACT_DIR`」那条路（ARCHITECTURE §11.19.5）。目标机先复核 SHA256 与发布脚本（`dc235231…`，与本机逐字相同），再从产物里取发布脚本，`setsid` 脱离 SSH 会话跑，输出落盘 `/root/deploy-9006ebf18c06.log`。
+
+| 时刻 | 事件 |
+|---|---|
+| 01:23:33 | 开始 |
+| 01:23:36 | 备份当前版本 → `/www/wwwroot/acct.xins.live/.releases/20261115-012334` |
+| 01:23:37 | 备份数据库 → 迁移 `0055 → 0056 → 0057 → 0058 → 0059`，01:23:39 完成 |
+| 01:23:39 | `schema 版本：0059_mcp_propose_default_on (head)`（迁移前 `0055_mcp_proposals`） |
+| 01:23:40 | 启动预检通过（这一版的代码 + 迁移后的库） |
+| 01:23:41 | 切后端与前端产物（`dist -> releases/dist-9006ebf18c06-20261115-012334`） |
+| 01:23:48 | 发布完成，**全程 15 秒** |
+
+**发版窗口 0 个 502**：`/var/log/nginx/access.log` 在 01:23:30–01:23:55 之间**一条请求都没有**（凌晨，线上无用户），整份 access.log 里 502 计数为 0，所以这一次没有可统计的用户影响面。
+
+### 上线后核对
+
+- `/api/health` **200**（公网与 127.0.0.1 各一次）；`cwq-api.service` **active**。
+- `alembic current` → **`0059_mcp_propose_default_on (head)`**。
+- 公网 `index.html` 引的 `index-BQOKOFsS.js` 与本地构建同一份；`dist/assets` 里 `McpReviewView-*` 两个文件在。
+- 未登录 `POST /api/mcp` 与 `GET /api/books/1/mcp-proposals` 都回 **401**；已删除的 `PATCH /api/mcp-tokens/{id}/proposal-permission` 回 **404**。
+- `mcp_token`：**3 枚令牌，3 枚两个能力位都是 TRUE**（0059 回填生效）；`mcp_proposal` **0 行**。
+
+### 已知问题 / 留给下一步
+
+- **功能是暗发布**：生产 `.env` 没设任何 MCP 提案开关 —— `MCP_WRITE_PROPOSALS_ENABLED` / `MCP_ACCOUNTING_PROPOSALS_ENABLED` 都是 **False**，`MCP_REVIEW_BASE_URL` 是空串。要真给用户用，得先设这两个开关、再配审核站点根地址（`https://acct.xins.live`），否则调提案工具会被明确拒绝。
+- **免验证的动作没有 Web 页面**（用户 2026-11-14 定的）：它们直接落库，审议页只对「要密码」的三类动作出现。想事后查只读 `mcp.read` 之外的执行痕迹，看提案行（`executed_directly`）与审计。
+- **提案能力没有界面开关了**：两个能力位默认全开、`PATCH …/proposal-permission` 已删。真要单独收回某枚令牌，目前只能改库或关服务端总闸 —— 这是刻意取舍，不是缺口。
+- **`0057` 回滚需要各账套都有期间**：降级会按提案自己的账套补期间；某个账套一个期间都没有时，回滚会带着明确文案失败（而不是抛一句对不上根因的 `NotNullViolation`）。
+- 附单据张数仍在首期范围之外，AI 侧继续拒绝该字段。
 
 **上的是什么**：MCP 从「只读」扩到「AI 只能提提案」，落库必须由本人在网页上双栏复核、再输当前密码确认。新增迁移 `0055_mcp_proposals`（只加提案表，不动业务表）。**功能开关默认关**，上线本身不改变任何人的现有行为。
 
