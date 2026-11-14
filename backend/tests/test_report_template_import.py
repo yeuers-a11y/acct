@@ -29,8 +29,13 @@ _HEADER_SIZE = 1816
 _TEXT_RECORD = 76
 
 
-def _ufo_stream(cells: dict, rows: int, cols: int, version: bytes = b"UFO8.00") -> bytes:
-    """``cells`` 是 ``(row, col) -> (文本, 公式)``，下标从 1 起。"""
+def _ufo_stream(cells: dict, rows: int, cols: int, version: bytes = b"UFO8.00",
+                font_count: int = 1, font_slots: int = 1) -> bytes:
+    """``cells`` 是 ``(row, col) -> (文本, 公式)``，下标从 1 起。
+
+    ``font_count`` 是头里声明的字体数，``font_slots`` 是表实际占的槽数 ——
+    真实模板里两者可以不等（见 ``test_字体数声明小于字体表槽数时仍能定位公式``）。
+    """
     grid = bytearray()
     texts: list[tuple[int, bytes]] = []
     formulas: list[bytes] = []
@@ -52,13 +57,13 @@ def _ufo_stream(cells: dict, rows: int, cols: int, version: bytes = b"UFO8.00") 
 
     header = bytearray(_HEADER_SIZE)
     header[0:9] = b"\x00" + version + b"\x00"
-    header[44:48] = struct.pack("<I", 1)          # 字体数取 1
+    header[44:48] = struct.pack("<I", font_count)
     header[452:456] = struct.pack("<HH", rows, cols)
     text_area = b"".join(
         struct.pack("<I", key) + raw.ljust(_TEXT_RECORD - 4, b"\x00") for key, raw in texts)
     # 维度记录：行块 + 列块，字节数必须与 importer 的 grid_start 偏移一致
     dimensions = b"\x00" * (rows * 16 + cols * 12)
-    return bytes(header) + dimensions + bytes(grid) + b"\x00" * 360 + text_area + b"".join(formulas)
+    return bytes(header) + dimensions + bytes(grid) + b"\x00" * (360 * font_slots) + text_area + b"".join(formulas)
 
 
 def _wide_income_cells() -> dict:
@@ -230,6 +235,25 @@ def test_有内容的第5列仍然拒收不静默丢列(monkeypatch):
 
     with pytest.raises(TemplateImportError, match="4 列利润表和 8 列资产负债表"):
         parse_ufo_report(b"fixture", "带比较列的利润表.rep")
+
+
+def test_字体数声明小于字体表槽数时仍能定位公式(monkeypatch):
+    """头里的字体数是「用了几种字体」，字体表本身仍按 12 槽预留。
+
+    照「声明数 × 360」算文本区起点，声明 8 个的模板会少算 1440 字节，文本区
+    整体前移，公式对象一条都对不上 —— 报的却是「版本无法识别」。真实来源：
+    用户的《2026利润表.rep》《2026资产负债表.rep》（两份都是声明 8、表占 12）。
+    """
+    import app.reports.importer as importer
+
+    stream = _ufo_stream(_wide_income_cells(), rows=3, cols=7, font_count=8, font_slots=12)
+    monkeypatch.setattr(importer, "_stream", lambda raw: stream)
+
+    parsed = parse_ufo_report(b"fixture", "2026利润表.rep")
+
+    assert parsed["type"] == "INCOME_SHEET"
+    assert parsed["stats"]["formulas"] == 4
+    assert parsed["rows"][0]["label"] == "主营业务收入"
 
 
 # ------------------------------------------- 末行大类行：行次列走的是中文数字

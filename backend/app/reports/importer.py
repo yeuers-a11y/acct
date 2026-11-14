@@ -29,6 +29,9 @@ from app.reports.formula import (ADDR_RE, FormulaError, Parser, col_to_no, no_to
 MAX_TEMPLATE_BYTES = 5 * 1024 * 1024
 MAX_ROWS = 500
 MAX_COLS = 32
+#: 字体表固定预留的槽数（每槽 360 字节）。头里那个数字是「用了几种字体」，
+#: 不是表的长度；真按它算，声明 8 个的模板会少算 1440 字节，整块文本区前移。
+_FONT_SLOTS = 12
 _ALLOWED_FUNCTIONS = {"科目", "合计", "SUM", "上期", "单元格", "IF", "四舍五入", "ROUND", "ABS", "MAX", "MIN", "绝对值"}
 _UFO_CALL = re.compile(r"(?<![A-Za-z0-9_])(QC|QM|FS|LFS)\(([^()]*)\)", re.I)
 # 行次列里的行号标记。明细行用阿拉伯数字，**大类行用中文数字**（「一、二、三、四」），
@@ -109,22 +112,13 @@ def _last_used_column(grid: list[list[dict]]) -> int:
     return last
 
 
-def _grid(data: bytes) -> tuple[list[list[dict]], str]:
-    if len(data) < 1816:
-        raise TemplateImportError("模板结构不完整")
-    row_count, col_count = struct.unpack_from("<HH", data, 452)
-    font_count = struct.unpack_from("<I", data, 44)[0]
-    # 这里只挡畸形与超宽网格（下面的逐格循环要按 col_count 开数组）；
-    # 「是不是 4 列 / 8 列」要等网格解析完、裁掉尾部空列之后才能判。
-    if not (1 <= row_count <= MAX_ROWS and 1 <= col_count <= MAX_COLS and 1 <= font_count <= 100):
-        raise TemplateImportError("模板结构超出支持范围，请使用原系统导出的标准 UFO 模板")
-    grid_start = 1816 + row_count * 16 + col_count * 12
-    text_start = grid_start + row_count * col_count * 12 + font_count * 360
-    if text_start >= len(data):
-        raise TemplateImportError("模板行列或字体结构不完整")
+def _formula_objects(data: bytes, text_start: int, row_count: int,
+                     col_count: int) -> tuple[dict[tuple[int, int, int], str], int]:
+    """文本区之后的公式对象，以及公式区起点（没找到时是流长度）。
 
-    # 公式对象：ID(4) + 状态(2) + 行列(4) + 状态(2) + 行列(4)
-    #           + 标志(4，固定 1) + 字节长度(2) + GBK 正文。
+    对象布局：ID(4) + 状态(2) + 行列(4) + 状态(2) + 行列(4)
+    + 标志(4，固定 1) + 字节长度(2) + GBK 正文。
+    """
     formulas: dict[tuple[int, int, int], str] = {}
     formula_start = len(data)
     for marker in re.finditer(b"\x01\x00\x00\x00", data[text_start:]):
@@ -144,8 +138,35 @@ def _grid(data: bytes) -> tuple[list[list[dict]], str]:
             continue
         formula_start = min(formula_start, offset - 16)
         formulas[(ident, row, col)] = source
+    return formulas, formula_start
 
-    if not formulas or (formula_start - text_start) % 76:
+
+def _grid(data: bytes) -> tuple[list[list[dict]], str]:
+    if len(data) < 1816:
+        raise TemplateImportError("模板结构不完整")
+    row_count, col_count = struct.unpack_from("<HH", data, 452)
+    font_count = struct.unpack_from("<I", data, 44)[0]
+    # 这里只挡畸形与超宽网格（下面的逐格循环要按 col_count 开数组）；
+    # 「是不是 4 列 / 8 列」要等网格解析完、裁掉尾部空列之后才能判。
+    if not (1 <= row_count <= MAX_ROWS and 1 <= col_count <= MAX_COLS and 1 <= font_count <= 100):
+        raise TemplateImportError("模板结构超出支持范围，请使用原系统导出的标准 UFO 模板")
+    grid_start = 1816 + row_count * 16 + col_count * 12
+    text_base = grid_start + row_count * col_count * 12
+    if text_base + font_count * 360 >= len(data):
+        raise TemplateImportError("模板行列或字体结构不完整")
+    # **字体表按 12 槽预留，头里的字体数只表示「用了几个」。** 照「声明数 × 360」
+    # 算文本区起点，声明 8 个字体的模板会少算 4 个槽（1440 字节），整块文本区
+    # 往前挪，后面按 76 字节对齐的公式对象就一条也对不上 —— 报的却是「版本
+    # 无法识别」，跟真正的原因毫无关系。先按声明数算（声明数就是表长的模板
+    # 不能动），对不上 76 字节步长再按 12 槽算。
+    for font_slots in dict.fromkeys((font_count, max(font_count, _FONT_SLOTS))):
+        text_start = text_base + font_slots * 360
+        if text_start >= len(data):
+            continue
+        formulas, formula_start = _formula_objects(data, text_start, row_count, col_count)
+        if formulas and (formula_start - text_start) % 76 == 0:
+            break
+    else:
         raise TemplateImportError("无法定位主报表公式对象，模板可能使用了不同的 UFO 存储版本")
     texts: dict[int, str] = {}
     for offset in range(text_start, formula_start, 76):
