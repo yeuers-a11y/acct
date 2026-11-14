@@ -340,10 +340,11 @@ def _link_or_403(request: Optional[Request], db: Session,
 # **为什么这两块住在 core，而不是 ``api/auth.py``。**
 #
 # 「一次口令算错就记一次、连续算错到阈值就按阶梯延迟、再错就硬锁」这条规则
-# 现在有**三个执行点**：登录（``api/auth.py::login``）、自助改密码
-# （``api/auth.py::change_own_password``）、签发 MCP 密钥
-# （``api/mcp_tokens.py``）。三处各写一份，迟早会对不上 —— 而对不上的那处
-# 几乎总是**更松**的那侧（少记一次失败 = 白送一个不限速的密码猜测机）。
+# 现在有**四个执行点**：自助改密码（``api/auth.py::change_own_password``）、
+# 签发 MCP 密钥与开关提案能力（``api/mcp_tokens.py``）、确认 MCP 提案
+# （``api/mcp_proposals.py``），登录那边走的是同一套计数与阶梯。
+# 几处各写一份，迟早会对不上 —— 而对不上的那处几乎总是**更松**的那侧
+# （少记一次失败 = 白送一个不限速的密码猜测机）。
 #
 # 所以规则与算术都住在 core：时长与阶梯的口径在 ``core/lockout.py``，
 # 执行（那把行锁 + 计数 + 锁定）在下面这个模块。两个 api 模块都往下依赖它，
@@ -512,3 +513,31 @@ def verify_current_password(db: Session, user: SysUser, password: str) -> dict:
     return {"ok": False, "reason": "mismatch",
             "left_seconds": lockout.lock_left_seconds(user),
             "locked": locked}
+
+
+def raise_gate_failure(gate: dict) -> None:
+    """把 :func:`verify_current_password` 的结论翻成 HTTP。
+
+    **文案与状态码只有这一份** —— 同一个账号、同一种错法，在「自助改密码」
+    「签发 MCP 密钥」「确认 MCP 提案」几个界面上给出两套说法，会让人以为
+    撞上了另一个系统的规则。
+
+    它抛 ``HTTPException``：调用方是 api 层。
+    """
+    reason = gate.get("reason")
+    left = int(gate.get("left_seconds") or 0)
+    if reason == "hard_locked":
+        raise HTTPException(423, f"账号已锁定，请 {left // 60 + 1} 分钟后再试")
+    if reason == "delayed":
+        raise HTTPException(429, f"连续验证失败次数过多，请 {left} 秒后重试",
+                            headers={"Retry-After": str(left)})
+    locked = gate.get("locked") or {}
+    if locked.get("hard"):
+        raise HTTPException(
+            423,
+            f"当前密码不正确，且账号已被锁定 {locked['minutes']} 分钟"
+            f"（第 {locked['level']} 轮）：请联系管理员解锁或稍后再试")
+    if locked:
+        raise HTTPException(429, f"当前密码不正确，请 {locked['seconds']} 秒后再试",
+                            headers={"Retry-After": str(locked["seconds"])})
+    raise HTTPException(400, "当前密码不正确")

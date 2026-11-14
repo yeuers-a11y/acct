@@ -913,7 +913,7 @@ BEGIN
         'book', 'period', 'period_opening', 'subject', 'voucher', 'entry',
         'sys_user', 'sys_user_book', 'import_batch',
         'print_template', 'report_template', 'report_result',
-        'mcp_token'
+        'mcp_token', 'mcp_proposal'
     ] LOOP
         -- **表还不存在就跳过。**
         --

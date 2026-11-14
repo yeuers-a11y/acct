@@ -57,6 +57,17 @@ _EXEMPT_EXACT = {
     # （app/core/deps.py::_link_or_403）。放开的只是「能不能改自己的显示」。
     "/api/books/archive-session",
     "/api/books/{book_id}/archive",
+    # 驳回一张待审提案：写的是**本人名下那一行提案**（status → REJECTED），
+    # **不碰任何一本账的数据** —— 业务数据一个字节都不变。
+    # 与上面 /api/mcp-tokens 同一类：个人资源，不动别的账。
+    #
+    # 谁能驳回：提案行的 owner 本人（api/mcp_proposals.py::_load_owned，
+    # 不是本人一律 404）。只读账号**根本不可能有提案** —— 提案是 MCP 用
+    # 写角色提的（mcp_proposals._require_write_role）。所以放开的只是
+    # 「关掉我自己的那张待审单」，不构成越权写。
+    #
+    # **同段的 confirm 不在豁免里**：它要落账，必须挂 require_book_write。
+    "/api/books/{book_id}/mcp-proposals/{proposal_id}/reject",
 }
 _EXEMPT_PREFIXES = ("/api/auth/", "/api/system/")
 # MCP 密钥的自助面（/api/mcp-tokens）：写的是**本人名下的凭据行**

@@ -42,6 +42,11 @@ AUDITABLE_ARGS = (
 #: 不设上限就等于给审计表开了一个「往里塞大字符串」的口子。
 MAX_VALUE_LEN = 120
 
+#: 会**提议改账**的工具。审计里它们不能自称「读取」——
+#: 审计员按「谁让 AI 动过账」筛写类 action 时，靠的就是这一条
+#: （提案记录本身另有 ``MCP_PROPOSE`` 一条，与提案行同一个事务）。
+PROPOSE_TOOLS = frozenset({"propose_voucher_changes"})
+
 
 def _safe_args(args: Optional[dict]) -> dict:
     """挑出可以记的关键入参，并截断。"""
@@ -85,12 +90,13 @@ def log_read(db: Session, *, principal: McpPrincipal, tool: str,
     }
     audit_log(
         db,
-        action="mcp.read",
+        action="mcp.propose" if tool in PROPOSE_TOOLS else "mcp.read",
         entity="mcp_token",
         entity_id=principal.token_id,
         user=user,
         book_id=book_id,
-        detail=f"MCP 读取：{tool}",
+        detail=(f"MCP 提议改账：{tool}" if tool in PROPOSE_TOOLS
+                else f"MCP 读取：{tool}"),
         after=after,
     )
 

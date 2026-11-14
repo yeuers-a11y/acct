@@ -28,17 +28,26 @@ import asyncio
 import pytest
 
 from app.mcp.server import mcp_server
-from app.mcp.tools import analysis, detail, navigation, sharedcard
+from app.mcp.tools import analysis, detail, navigation, proposals, sharedcard
 from app.mcp.tools.base import AGENT_ANSWER_GUIDE, add_readonly_tool
 
 
-#: 计划里的十五个工具（与 ``test_mcp_acceptance.py`` 的清单一致）。
+#: 计划里的工具清单（15 个查询 + 2 个提案；与 ``test_mcp_guardrails.py`` 一致）。
 EXPECTED_TOOLS = {
     "list_books", "list_periods", "find_subjects", "search_vouchers",
     "latest_payment", "check_period_payments", "ledger_balance",
     "get_fund_line", "income_expense_trend", "render_report",
     "accounting_context", "list_fund_sources", "get_shared_card_ledger_line",
     "get_shared_card_candidates", "reconcile_shared_card",
+    "propose_voucher_changes", "get_change_proposal",
+}
+
+#: 提案工具的说明里**必须出现**的三件事（方案 §5.1）：它没保存业务数据、
+#: 结果不能说已记账、重试要用同一个幂等键。这三句丢了，agent 就会对用户
+#: 说「已经记好账了」—— 那是这套功能最严重的一种错。
+PROPOSAL_REQUIRED = {
+    "propose_voucher_changes": ["尚未", "不等于已记账", "idempotency_key"],
+    "get_change_proposal": ["未变", "idempotency_key"],
 }
 
 #: 有效说明的字数下限。
@@ -67,7 +76,7 @@ def _all_tools() -> list:
 def _tool_functions() -> dict:
     """工具名 → 工具函数（``fn.__doc__`` 就是它对外的说明来源）。"""
     found: dict = {}
-    for module in (navigation, detail, analysis, sharedcard):
+    for module in (navigation, detail, analysis, sharedcard, proposals):
         for attr in dir(module):
             obj = getattr(module, attr)
             name = getattr(obj, "__name__", "")
@@ -173,7 +182,7 @@ def test_最容易说错话的口径写进了说明(tools):
     descriptions = {t.name: _effective(t.description or "") for t in tools}
 
     required = {
-        "search_vouchers": ["不搜科目名", "单条分录"],
+        "search_vouchers": ["不搜科目名", "单条分录", "version"],
         "latest_payment": ["计提", "1002"],
         "check_period_payments": ["计提", "应付账款"],
         "ledger_balance": ["符号"],
@@ -192,8 +201,41 @@ def test_最容易说错话的口径写进了说明(tools):
             )
 
 
-# --------------------------------------------------------------------- 入参
+def test_提案工具的说明说清了没有保存业务与同键重试(tools):
+    """提案工具的说明必须同时讲清三件事，少一件 agent 就会说错话。
 
+    1. **还没有保存业务数据** —— 不然 agent 会对用户说「已经记好账了」；
+    2. **确认后保存的是未记账凭证，不等于已记账** —— 不然会把它当成记账；
+    3. **重试要用同一个幂等键** —— 换键重造会真的落两批。
+
+    这三句是本方案安全性的一部分：**AI 说什么取决于它读到了什么**。
+    """
+    descriptions = {t.name: _effective(t.description or "") for t in tools}
+    for tool_name, keywords in PROPOSAL_REQUIRED.items():
+        text = descriptions[tool_name]
+        for keyword in keywords:
+            assert keyword in text, (
+                f"提案工具 {tool_name} 的说明里没有「{keyword}」—— "
+                f"agent 会把提案当成已保存的业务。当前说明：{text}")
+
+
+def test_服务说明不再声称没有任何写能力(tools):
+    """服务说明要按**真实能力**写：能起草提案，但**不能执行**。
+
+    以前那句「没有任何写能力」现在**不准确了** —— 提案工具确实会写一行提案。
+    留着它，agent 会以为「根本没有这种工具」；改成「能执行」则更糟。正确
+    说法是「没有**直接改业务数据**的能力；提案要本人网页确认」。
+    """
+    from app.mcp.server import INSTRUCTIONS
+
+    assert "没有任何写能力" not in INSTRUCTIONS, (
+        "服务说明还写着「没有任何写能力」，与新增的提案工具矛盾")
+    assert "提案：能起草，不能执行" in INSTRUCTIONS
+    assert "不等于已记账" in INSTRUCTIONS
+    assert "idempotency_key" in INSTRUCTIONS
+
+
+# --------------------------------------------------------------------- 入参
 
 def test_每个入参都有说明(tools):
     """参数说明是 agent 组参数的依据，缺一个就少一个可选项。"""
@@ -204,3 +246,28 @@ def test_每个入参都有说明(tools):
             if not (spec.get("description") or "").strip()
         ]
         assert not missing, f"工具 {t.name} 的入参 {missing} 没有说明"
+
+
+def test_提案入参说明不能与实际语义相反(tools):
+    """remark 的说明必须与**真正行为**一致，附单据张数则不该出现在入参里。
+
+    **真错过一次**：入参说明写的是「remark 默认空串，attachments 默认 0」，
+    而实际行为是「**不给就沿用原值**」（``ProposalOperationIn`` 里是
+    ``Optional[str] = None``）。agent 照着说明做，就会在每张只改金额的提案里
+    顺手传一个空 remark —— **原来的备注被悄悄抹掉**，而那是 AI 自己塞进去的，
+    页面上只表现为「备注变了」。
+
+    附单据张数不再由 AI 指定（审核页不展示它，小公司也不看）：说明里还留着它
+    会诱导 agent 传一个页面上根本没有的值。
+    """
+    spec = next(t for t in tools if t.name == "propose_voucher_changes")
+    props = (spec.input_schema or {}).get("properties", {})
+    text = props.get("operations", {}).get("description", "")
+
+    assert "沿用原值" in text, (
+        "提案入参说明里没写「不给就沿用原值」—— agent 会以为不传就是清空。"
+        f"当前说明：{text}")
+    for wrong in ("默认空串", "默认 0", "attachments"):
+        assert wrong not in text, (
+            f"提案入参说明里还留着「{wrong}」—— 与实际行为相反，"
+            f"agent 照着做会把原值抹掉或传一个页面不展示的字段。当前说明：{text}")

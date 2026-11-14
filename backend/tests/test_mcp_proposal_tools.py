@@ -1,0 +1,311 @@
+"""MCP 提案工具的**行为**测试。
+
+**这一组守的是「提案不是凭证」。**
+
+提案工具是 MCP 里唯一会写库的两个工具，而它们写的必须是**提案元数据**：
+提交提案前后，凭证、分录、凭证号、占用与科目余额**一个数都不许变**。
+业务数据只有本人网页确认后才变 —— 那条路在 Web API 那一侧，不在这里。
+
+**因此这里有一条最关键的断言**：``propose_voucher_changes`` 成功返回之后，
+业务表（voucher / entry）的行数与内容仍然是原样。它不是靠「工具名里没有
+写动词」证明的，是**数出来的**。
+
+其余几条钉的是方案 §5.1/§7.3 的硬要求：
+
+* 令牌没有提案能力 / 全局开关关着 ⇒ **结构化拒绝**，不落提案；
+* 同一幂等键重试 ⇒ **同一张**提案（不是第二张）；同键不同载荷 ⇒ 冲突；
+* 操作里出现多余字段 ⇒ 拒绝（严格模型）；
+* 别人的提案查不到（``not_found``）；
+* 凭证日期跨出声明期间 ⇒ 拒绝。
+"""
+from __future__ import annotations
+
+import uuid
+
+import pytest
+from sqlalchemy import func, select
+
+from app.core.config import settings
+from app.core.db import SessionLocal
+from app.models import Entry, McpToken, Voucher
+
+from tests.test_mcp_auth import issue
+from tests.test_mcp_self_service import call_tool
+
+
+# --------------------------------------------------------------------- 夹具
+
+@pytest.fixture
+def proposals_on(monkeypatch):
+    """打开全局提案开关，并给一个可信的审核站点地址。
+
+    全局开关**默认是关的**（发布时所有能力都关着），所以要用它就得显式打开。
+    ``review_url`` 由配置拼出来 —— 不接受请求 Host，也不接受模型给的 URL。
+    """
+    monkeypatch.setattr(settings, "mcp_write_proposals_enabled", True)
+    monkeypatch.setattr(settings, "mcp_review_base_url", "https://books.example.com")
+
+
+@pytest.fixture
+def proposal_token(client, auth, admin_user, proposals_on) -> str:
+    """一枚**开了提案能力**的管理员令牌（管理员对 ``book`` 有 OWNER 角色）。"""
+    token = issue(client, auth, admin_user.id, name="提案 agent")
+    with SessionLocal() as s:
+        row = s.scalar(select(McpToken).where(
+            McpToken.user_id == admin_user.id, McpToken.name == "提案 agent"))
+        assert row is not None, "刚签发的令牌查不到"
+        row.can_propose_changes = True
+        s.commit()
+    return token
+
+
+def _payload(book, subjects, **over) -> dict:
+    """一份最小的「新增一张未记账凭证」提案载荷。"""
+    body = {
+        "book_id": book.id,
+        "period_code": "2026-03",
+        "idempotency_key": f"case-{uuid.uuid4().hex[:10]}",
+        "reason": "测试：3 月的房租记成 1200（由测试用例提交）",
+        "operations": [{
+            "action": "create_voucher",
+            "voucher_date": "2026-03-08",
+            "remark": "提案测试",
+            "entries": [
+                {"subject_id": subjects["560207"].id, "direction": "DEBIT",
+                 "amount": "1200.00", "summary": "3月房租"},
+                {"subject_id": subjects["1002"].id, "direction": "CREDIT",
+                 "amount": "1200.00", "summary": "付3月房租"},
+            ],
+        }],
+    }
+    body.update(over)
+    return body
+
+
+def _business_counts(book_id: int) -> tuple[int, int, str]:
+    """业务表的**行数与内容摘要**（凭证数、分录数、凭证号+金额串）。"""
+    with SessionLocal() as s:
+        vouchers = s.scalar(
+            select(func.count()).select_from(Voucher)
+            .where(Voucher.book_id == book_id)) or 0
+        entries = s.scalar(
+            select(func.count()).select_from(Entry)
+            .where(Entry.book_id == book_id)) or 0
+        digest = "|".join(
+            f"{no}:{amount}"
+            for no, amount in s.execute(
+                select(Voucher.voucher_no, Entry.amount)
+                .join(Entry, Entry.voucher_id == Voucher.id)
+                .where(Voucher.book_id == book_id)
+                .order_by(Voucher.id, Entry.line_no)
+            ).all())
+    return vouchers, entries, digest
+
+
+def _error(payload) -> dict:
+    error = (payload or {}).get("error")
+    assert error, f"回执里没有 error 段：{payload}"
+    return error
+
+
+# --------------------------------------------------------------------- 权限
+
+def test_令牌没有提案能力时拒绝且不落提案(client, auth, admin_user, book,
+                                        subjects, proposals_on):
+    """**默认关闭**：令牌没开提案能力 ⇒ 结构化 ``forbidden``，业务表不变。
+
+    这条挡的是「上线即增权」：既有令牌升级后仍然只能读。
+    """
+    token = issue(client, auth, admin_user.id, name="只读 agent")
+    before = _business_counts(book.id)
+
+    status, payload = call_tool(client, token, "propose_voucher_changes",
+                                _payload(book, subjects))
+    assert status == 200, status
+    error = _error(payload)
+    assert error["code"] == "forbidden", error
+    assert "提案" in error["message"]
+    assert _business_counts(book.id) == before, "被拒绝的提案改动了业务数据"
+
+
+def test_全局开关关着时拒绝(client, auth, admin_user, book, subjects, monkeypatch):
+    """全局紧急开关关着 ⇒ 即使令牌能力开着也提不了提案。
+
+    **开关拒绝的是提案本身，不只是把工具藏起来**（方案 §10 阶段 C）。
+    """
+    monkeypatch.setattr(settings, "mcp_write_proposals_enabled", False)
+    token = issue(client, auth, admin_user.id, name="提案 agent")
+    with SessionLocal() as s:
+        row = s.scalar(select(McpToken).where(
+            McpToken.user_id == admin_user.id, McpToken.name == "提案 agent"))
+        row.can_propose_changes = True
+        s.commit()
+
+    before = _business_counts(book.id)
+    status, payload = call_tool(client, token, "propose_voucher_changes",
+                                _payload(book, subjects))
+    assert status == 200, status
+    assert _error(payload)["code"] in ("not_supported", "forbidden", "bad_request")
+    assert _business_counts(book.id) == before
+
+
+# --------------------------------------------------------------------- 提案
+
+def test_提交提案不改动任何业务数据(client, book, subjects, proposal_token):
+    """**最关键的一条**：提案成功返回时，业务表一个数都没变。
+
+    返回里要能看见：提案号、审核链接、预览摘要、状态、能不能确认，
+    以及原值/拟保存值的对照（``operations[].before/after``）。
+    """
+    before = _business_counts(book.id)
+    body = _payload(book, subjects)
+
+    status, payload = call_tool(client, proposal_token,
+                                "propose_voucher_changes", body)
+    assert status == 200, status
+    assert "error" not in (payload or {}) or payload["error"] is None, payload
+
+    proposal = payload["proposal"]
+    assert proposal["id"], "提案没有提案号"
+    assert proposal["book_id"] == book.id
+    assert proposal["period_code"] == "2026-03"
+    assert proposal["status"] == "PENDING", proposal["status"]
+    assert proposal["can_confirm"] is True, proposal.get("blocked_reason")
+    assert proposal["preview_digest"], "提案没有预览摘要"
+    assert proposal["expires_at"], "提案没有过期时刻"
+    # 审核链接由配置拼出来，只定位不授权
+    assert proposal["review_url"].startswith("https://books.example.com/#/mcp-review/")
+    assert proposal["id"] in proposal["review_url"]
+    assert f"book_id={book.id}" in proposal["review_url"]
+    # 余额不变 —— 这是本工具存在的全部意义
+    assert _business_counts(book.id) == before, "提交提案改动了业务数据"
+
+    op = proposal["operations"][0]
+    assert op["action"] == "create_voucher"
+    assert op["before"] is None, "新增动作的 before 必须是 null（不能画成空白）"
+    after = op["after"]
+    assert after["voucher_date"] == "2026-03-08"
+    assert after["remark"] == "提案测试"
+    assert after["attachments"] == 0, "AI 不能指定附单据张数，新增一律 0"
+    assert after["debit"] == "1200.00" and after["credit"] == "1200.00"
+    codes = {e["subject_code"] for e in after["entries"]}
+    assert codes == {"560207", "1002"}
+    # 科目年度也带出来（科目表每年一份，跨年不能混）
+    assert all(e["subject_year"] == 2026 for e in after["entries"])
+    # 金额是字符串，不是浮点
+    assert all(isinstance(e["amount"], str) for e in after["entries"])
+
+    # 出参外壳：口径 + 人话说明（必须说清「尚未保存业务数据」）
+    assert payload["caliber"] == "proposal"
+    assert payload["currency"] == "CNY"
+    assert any("尚未保存" in note for note in payload["notes"]), payload["notes"]
+
+
+def test_同幂等键返回同一张提案(client, book, subjects, proposal_token):
+    """同一幂等键 + 同一载荷 ⇒ **同一张**提案（不是第二张）。
+
+    超时后 agent 会重试；这条保证重试不会造出两批业务。
+    """
+    body = _payload(book, subjects)
+    _, first = call_tool(client, proposal_token, "propose_voucher_changes", body)
+    _, second = call_tool(client, proposal_token, "propose_voucher_changes", body)
+    assert first["proposal"]["id"] == second["proposal"]["id"]
+
+
+def test_同幂等键不同载荷报冲突(client, book, subjects, proposal_token):
+    """同键不同载荷 ⇒ 冲突（不能悄悄返回旧的那张，也不能新建一张）。"""
+    body = _payload(book, subjects)
+    call_tool(client, proposal_token, "propose_voucher_changes", body)
+
+    changed = dict(body)
+    changed["operations"] = [{
+        **body["operations"][0],
+        "entries": [
+            {"subject_id": subjects["560207"].id, "direction": "DEBIT",
+             "amount": "1300.00", "summary": "3月房租"},
+            {"subject_id": subjects["1002"].id, "direction": "CREDIT",
+             "amount": "1300.00", "summary": "付3月房租"},
+        ],
+    }]
+    status, payload = call_tool(client, proposal_token,
+                                "propose_voucher_changes", changed)
+    assert status == 200, status
+    assert _error(payload)["code"] in ("bad_request", "constraint_violation"), payload
+
+
+def test_多余字段被拒绝(client, book, subjects, proposal_token):
+    """严格模型：操作里出现没声明的字段 ⇒ 拒绝。
+
+    AI 不能借一个自造字段塞「内部豁免」「系统来源」「确认状态」这类东西。
+    """
+    body = _payload(book, subjects)
+    body["operations"][0]["is_system_approved"] = True
+    status, payload = call_tool(client, proposal_token,
+                                "propose_voucher_changes", body)
+    assert status == 200, status
+    assert _error(payload)["code"] == "bad_request", payload
+    assert "is_system_approved" in _error(payload)["message"]
+
+
+def test_凭证日期跨出声明期间被拒绝(client, book, subjects, proposal_token):
+    """期间是提案的硬边界：4 月的凭证不能塞进 3 月的提案。
+
+    「只锁提案期间、实际按载荷日期写进别期」是方案 §7.1 明令禁止的形态。
+    """
+    body = _payload(book, subjects)
+    body["operations"][0]["voucher_date"] = "2026-04-08"
+    status, payload = call_tool(client, proposal_token,
+                                "propose_voucher_changes", body)
+    assert status == 200, status
+    assert _error(payload)["code"] == "bad_request", payload
+
+
+# --------------------------------------------------------------------- 查询
+
+def test_查提案拿回同一张_and_别人的提案查不到(client, auth, admin_user, book,
+                                            subjects, proposal_token, db):
+    """本人能查自己的提案；换成别人的令牌 ⇒ 查不到（不给存在性）。"""
+    _, created = call_tool(client, proposal_token, "propose_voucher_changes",
+                           _payload(book, subjects))
+    pid = created["proposal"]["id"]
+
+    status, payload = call_tool(client, proposal_token, "get_change_proposal",
+                                {"proposal_id": pid})
+    assert status == 200, status
+    assert payload["proposal"]["id"] == pid
+    assert payload["proposal"]["status"] == "PENDING"
+    # 「还没保存业务」这句话在查询回执里也要有
+    assert any("尚未保存" in note or "未变" in note for note in payload["notes"])
+
+    # 另一个用户（有账套授权）的令牌查不到这张提案
+    from app.models import SysUser, UserBook
+
+    other = SysUser(username=f"other_{uuid.uuid4().hex[:8]}", password_hash="x",
+                    real_name="别人", active=True, is_admin=False)
+    db.add(other)
+    db.flush()
+    db.add(UserBook(user_id=other.id, book_id=book.id, role="OWNER"))
+    db.commit()
+    other_token = issue(client, auth, other.id, name="别人的 agent")
+
+    status2, payload2 = call_tool(client, other_token, "get_change_proposal",
+                                  {"proposal_id": pid})
+    assert status2 == 200, status2
+    assert _error(payload2)["code"] in ("not_found", "forbidden"), payload2
+
+
+def test_提案工具走读上下文不提交业务事务():
+    """结构断言：提案工具自己**不碰**业务会话的提交。
+
+    这条是给「将来有人在工具里顺手 ``db.commit()``」留的锚 —— 提交必须发生在
+    提案领域层自己的事务里，而不是只读的 tool_context 会话。
+    """
+    from pathlib import Path
+
+    from app.mcp.tools import proposals as module
+
+    code = Path(module.__file__).read_text(encoding="utf-8")
+    for forbidden in ("db.commit(", "db.flush(", "db.add("):
+        assert forbidden not in code, (
+            f"提案工具里出现了 {forbidden} —— 提案要走领域层自己的事务，"
+            "不能在只读的工具会话里写库")

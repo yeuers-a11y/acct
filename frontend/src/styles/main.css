@@ -320,6 +320,10 @@ body {
 
 .content { flex: 1; min-height: 0; overflow: auto; position: relative; }
 
+/* 「这本账已在别处发生变化」提示条：贴在内容区顶部，可关闭；
+   只提示，不重挂页面（编辑中的稿子不能丢）。 */
+.external-change-alert { margin: 10px 12px 0; }
+
 /* ── 路由页：数据还在路上时**不能 display:none** ──────────────────────
    壳层在数据没到齐的时候摆一个骨架（PageSkeleton），路由页要暂时让位。
    原来让位用的是 v-show —— 那就是 display:none：整棵子树**没有布局盒**。

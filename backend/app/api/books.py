@@ -30,7 +30,8 @@ from app.core.uploads import RowBudget, UploadTooLarge, check_archive_size
 # 指向的其实是同步版 —— 端点已改成同步 ``def``，不能再 await。
 from app.core.uploads import read_upload_sync as read_upload
 from app.ledger.engine import LedgerEngine
-from app.models import Book, Period, PeriodOpening, Subject, SysUser, UserBook, Voucher
+from app.models import (Book, Period, PeriodDataVersion, PeriodOpening, Subject,
+                        SysUser, UserBook, Voucher)
 
 router = APIRouter(prefix="/api/books", tags=["账套与期间"])
 
@@ -369,6 +370,33 @@ def get_book(book: Book = Depends(get_my_book), db: Session = Depends(get_db)):
         "start_year": book.start_year, "start_month": book.start_month,
         "status": book.status, "years": _years_of(db, [book.id]).get(book.id, []),
         "init": init_state(db, book),
+    }
+
+
+@router.get("/{book_id}/data-version")
+def get_data_version(book: Book = Depends(get_my_book),
+                     db: Session = Depends(get_db)):
+    """这本账的**数据版本号**：给「别的浏览器/别的用户改了没有」当探针。
+
+    **只读接口**：只返回一个整数，不带任何账务内容。
+
+    **版本源**（迁移 0015 / 0051 的库层触发器维护，别在应用代码里写）：
+    ``book.data_version``（科目/期间的写）、``book.openings_version``（期初的写）、
+    ``period_data_version.data_version``（该期凭证/分录的写）。
+
+    三个都**只增不减**，所以它们的和也是只增不减的：任何一处被写，这个数
+    就严格变大。前端拿它当变化探针 —— 变了才作废缓存并原地重取，没变什么
+    也不做（**不是推送，是轮询**：最长一个间隔之后页面才会自己更新）。
+    """
+    period_sum = db.scalar(
+        select(func.coalesce(func.sum(PeriodDataVersion.data_version), 0))
+        .select_from(PeriodDataVersion)
+        .join(Period, Period.id == PeriodDataVersion.period_id)
+        .where(Period.book_id == book.id)) or 0
+    return {
+        "book_id": book.id,
+        "data_version": int(book.data_version or 0)
+        + int(book.openings_version or 0) + int(period_sum),
     }
 
 

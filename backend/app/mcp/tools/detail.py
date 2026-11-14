@@ -49,7 +49,7 @@ from pydantic import Field
 from sqlalchemy import and_, func, not_, or_, select
 
 from app.accounting.organize import carry_forward_clause, is_carry_forward
-from app.accounting.vouchers import query_vouchers, side_totals
+from app.accounting.vouchers import query_vouchers, side_totals, version_token
 from app.accounting.years import subjects_of
 from app.bankstatement import fundline
 from app.bankstatement.caliber import CASH_SUBJECT_PREFIXES
@@ -186,6 +186,9 @@ _DESC_SEARCH = (
     "报错（不会被悄悄夹窄），跨年请按 year 分段查。"
     "group_by 的分组**默认按 |净额| 降序取前 group_limit 组（默认 50）**，"
     "group_total 与 group_totals 仍是全部分组的数，翻页用 group_page。"
+    "每一张凭证都带 `version`（乐观锁令牌）与 `attachments`（附单据张数）："
+    "要**修改**一张未记账凭证时，先用 status=UNPOSTED 配 include_entries=true "
+    "把它查全，再把 `version` 原样带进提案的 expected_version。"
 )
 
 _DESC_LATEST_PAYMENT = (
@@ -1156,6 +1159,10 @@ def search_vouchers(
             for entry in entries:
                 subject = subject_of.get(entry.subject_id)
                 entry_items.append({
+                    # 提案的 entries 要的是 **subject_id**（科目编码还要另查
+                    # find_subjects 才能换到 id）—— 一并给出去，改一张凭证
+                    # 才不用来回查两遍。
+                    "subject_id": entry.subject_id,
                     "subject_code": subject.code if subject else None,
                     "subject_name": subject.name if subject else None,
                     "direction": entry.direction,
@@ -1171,6 +1178,12 @@ def search_vouchers(
             "status": voucher.status,
             "source": voucher.source,
             "remark": voucher.remark or "",
+            # **附单据张数**与**乐观锁令牌**：修改一张凭证要先把这两样看全 ——
+            # 附单据张数是凭证本身的一个业务字段（漏了它，改完就少了一栏），
+            # version 是「改的是哪一版」的凭据（令牌格式由
+            # ``accounting.vouchers.version_token`` 独家生成，不要自己拼）。
+            "attachments": voucher.attachments or 0,
+            "version": version_token(voucher.updated_at),
             "period_code": period.code if period is not None else None,
             "total_debit": money_str(debit),
             "total_credit": money_str(credit),

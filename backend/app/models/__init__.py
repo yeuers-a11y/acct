@@ -19,6 +19,11 @@ from app.models.bankstatement import (DIRECTION_IN, DIRECTION_OUT,
                                      BankStatementRule)
 from app.models.audit import AuditLog
 from app.models.mcp import McpToken
+from app.models.mcp_proposal import (McpProposal, PROPOSAL_FORMAT_VERSION,
+                                     PROPOSAL_STATUSES, STATUS_APPLIED,
+                                     STATUS_EXPIRED, STATUS_PENDING,
+                                     STATUS_REJECTED, STATUS_REVOKED,
+                                     STATUS_STALE)
 from app.models.token_revocation import SysTokenRevocation
 from app.models.backup import (BackupRun, KEEP_DAYS, SCOPE_BOOK, SCOPE_SYSTEM, STATUS_FAILED,
                           STATUS_SUCCESS, TIER_DAILY, TIER_MONTHLY, TIERS, TIER_WEEKLY)
@@ -38,6 +43,7 @@ __all__ = [
     "Subject", "Voucher", "Entry",
     "ReportTemplate", "ReportRow", "ReportCol", "ReportCell", "ReportResult",
     "PrintTemplate", "AuditLog", "ImportBatch", "McpToken",
+    "McpProposal", "PROPOSAL_STATUSES", "PROPOSAL_FORMAT_VERSION",
     "SysTokenRevocation",
     "InvoiceConfig", "InvoiceRule", "InvoiceBatch", "InvoiceRecord",
     "BankStatement", "BankStatementRow", "BankStatementRule", "BankStatementProfile",

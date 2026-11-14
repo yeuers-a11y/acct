@@ -302,6 +302,7 @@ class AccountingContextResult(McpResult):
 class VoucherEntryRow(_Row):
     """凭证里的一条分录。"""
 
+    subject_id: int = Field(description="科目 id（提案的 entries 用它）")
     subject_code: str = Field(description="科目编码")
     subject_name: str = Field(description="科目名")
     direction: str = Field(description="方向：DEBIT 借 / CREDIT 贷")
@@ -333,6 +334,12 @@ class VoucherRow(_Row):
     status: str = Field(description="状态：POSTED 已记账 / UNPOSTED 未记账")
     source: str = Field(description="来源：MANUAL 手工 / CARRY_FORWARD 结转 / …")
     remark: str = Field(description="备注")
+    attachments: int = Field(default=0, description="附单据张数")
+    version: str = Field(
+        default="",
+        description="乐观锁令牌（**修改这张凭证时必须原样带回**；"
+                    "令牌由 accounting.vouchers.version_token 独家生成，"
+                    "不要自己拼）")
     period_code: str = Field(description="所属期间（YYYY-MM）")
     total_debit: str = Field(description="借方合计")
     total_credit: str = Field(description="贷方合计")
@@ -576,6 +583,70 @@ class LedgerBalanceResult(McpResult):
                     "回答「这个科目每个月进出多少」不用再按 12 次单期查询拼")
     period_total: int = Field(
         default=0, description="逐期行的总数（period_rows 的条数上限由服务端把住）")
+
+
+# --------------------------------------------------------------------- 提案类
+
+
+class ProposalOperationRow(_Row):
+    """提案里的**一个动作**。
+
+    ``before`` 是修改前的原值（新增时为 null —— 「尚不存在」不能画成空白），
+    ``after`` 是拟保存的值。**两者都由服务端从库里读出来生成**，agent 不能
+    自报「修改前」。
+    """
+
+    action: str = Field(default="", description="动作：create_voucher 新增 / update_voucher 修改")
+    voucher_id: Optional[int] = Field(default=None, description="修改时是原凭证 id；新增时为 null")
+    before: Optional[dict[str, Any]] = Field(
+        default=None, description="修改前的凭证快照（新增时为 null）")
+    after: Optional[dict[str, Any]] = Field(
+        default=None, description="拟保存的凭证快照（**尚未保存**）")
+
+
+class ProposalView(_Row):
+    """一张待审提案。
+
+    **这不是一张凭证。** 它是「想改什么」的冻结快照 —— 业务数据在用户本人
+    于网页上确认之前**一个数都不会变**。
+    """
+
+    id: str = Field(default="", description="提案号（高熵随机串，只用于定位，不是授权凭证）")
+    book_id: int = Field(default=0, description="账套 id")
+    book_name: str = Field(default="", description="账套名")
+    period_code: str = Field(default="", description="所属会计期间（YYYY-MM）")
+    token_name: str = Field(default="", description="来源 MCP 密钥名")
+    status: str = Field(default="", description="提案状态：PENDING 待审核 / APPLIED 已执行 / "
+                                                 "REJECTED 已驳回 / STALE 已失效 / EXPIRED 已过期 / "
+                                                 "REVOKED 已撤销")
+    can_confirm: bool = Field(default=False, description="此刻是否可以确认执行")
+    blocked_reason: Optional[str] = Field(
+        default=None, description="不能确认的原因（可确认时为 null）")
+    preview_digest: str = Field(default="", description="预览摘要（确认时必须原样回传）")
+    review_url: Optional[str] = Field(
+        default=None, description="审核链接（**只定位，不授权**；要本人登录后复核密码才能执行）")
+    created_at: Optional[str] = Field(default=None, description="创建时刻")
+    expires_at: Optional[str] = Field(default=None, description="过期时刻（到期后不可执行）")
+    reason: str = Field(default="", description="AI 提供的变更依据（**非系统校验结论**）")
+    operations: list[ProposalOperationRow] = Field(
+        default_factory=list, description="这张提案包含的动作")
+    result: list[dict[str, Any]] = Field(
+        default_factory=list, description="执行回执里的凭证快照（未执行时为空）")
+    error: Optional[dict[str, Any]] = Field(
+        default=None, description="提案自身的结构化错误（未出错时为 null）")
+    similar_proposals: list[dict[str, Any]] = Field(
+        default_factory=list, description="同账套内容相近的其它提案摘要（供用户分辨，不自动合并）")
+
+
+class ProposalResult(McpResult):
+    """提案工具的出参。
+
+    **提案整体放在 ``proposal`` 里**，不铺到顶层 —— 顶层那个 ``error`` 是
+    **工具自己的**结构化错误回执，提案自己的失败原因在 ``proposal.error``，
+    两件事不能抢同一个键。
+    """
+
+    proposal: ProposalView = Field(description="提案快照")
 
 
 # --------------------------------------------------------------------- 分析类
@@ -1046,6 +1117,7 @@ __all__ = [
     "LatestPaymentResult", "LedgerBalanceResult", "ListBooksResult",
     "ListPeriodsResult", "McpResult", "PaymentRecord", "PeriodBalanceRow",
     "PeriodRow",
+    "ProposalOperationRow", "ProposalResult", "ProposalView",
     "RenderReportResult", "ReportCell", "ReportChecks", "ReportColumn",
     "ReportPeriod", "ReportRow",
     "ReportTemplateRef", "SearchVouchersResult", "SharedCardBrief",

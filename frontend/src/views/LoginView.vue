@@ -125,6 +125,7 @@ import { Clock, Message } from '@element-plus/icons-vue'
 import * as authApi from '@/api/auth'
 import { useSessionStore } from '@/stores/session'
 import { registrationView } from '@/utils/registration'
+import { afterLoginPath } from '@/utils/reviewRedirect'
 
 const store = useSessionStore()
 const router = useRouter()
@@ -217,7 +218,8 @@ async function submitLogin() {
       password.value = ''
       return
     }
-    router.push('/books')
+    // 审核深链接：登录成功后回到那张提案；没有回跳目标照旧去账套列表。
+    router.push(afterLoginPath())
   } catch (e) {
     ElMessage.error(err(e, '登录失败'))
   } finally {
@@ -232,7 +234,8 @@ async function submitPoll() {
     const r = await store.pollMfa()
     if (r.status === 'VERIFIED') {
       ElMessage.success('二次验证已完成')
-      router.push('/books')
+      // 二次验证通过同样要回到审核深链接（如果是从那儿来的）。
+      router.push(afterLoginPath())
     } else {
       ElMessage.info('还没验证成功，请先点开邮件里的链接')
     }

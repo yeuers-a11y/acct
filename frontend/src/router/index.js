@@ -1,6 +1,7 @@
 import { createRouter, createWebHashHistory } from 'vue-router'
 import { useSessionStore } from '@/stores/session'
 import { needsBookRedirect } from '@/utils/bookGuard'
+import { rememberReviewRedirect } from '@/utils/reviewRedirect'
 
 const routes = [
   // 登录页。这里注册的是 **hash 路由里的路径段**（'/login'），
@@ -19,6 +20,13 @@ const routes = [
   // 放成顶层路由而不是 '/' 的 children，正是为了不经过 MainLayout：
   // 不创建标签页，也不用它的账套/期间选择器。
   { path: '/docs', name: 'docs', component: () => import('@/views/docs/DocsView.vue'), meta: { public: true, title: '插件开发文档' } },
+  // AI 修改提案的审核页。
+  //
+  // **顶层、受登录保护、不经过 MainLayout**：审核页不依赖全局账套选择器，
+  // 也不改变用户原工作页的账套（账套来自链接上的 book_id 与提案行本身）。
+  // 它**不是**免登录页面 —— 链接只定位对象，不是授权凭据。
+  // 登录 / 二次验证 / 401 重登后的回跳由 utils/reviewRedirect.js 负责。
+  { path: '/mcp-review/:id', name: 'mcp-review', component: () => import('@/views/McpReviewView.vue'), meta: { title: 'AI 修改审核' } },
   {
     path: '/',
     name: 'workspace',
@@ -73,7 +81,12 @@ const router = createRouter({ history: createWebHashHistory(), routes })
 router.beforeEach(async (to) => {
   const store = useSessionStore()
   if (to.meta.public) return true
-  if (!store.isAuthed) return { name: 'login' }
+  if (!store.isAuthed) {
+    // 审核深链接：未登录时记下目标，登录（普通 / 二次验证 / 401 重登）后回到
+    // 同一张提案。只认本站审核路由，别的目标记不进去（见 reviewRedirect.js）。
+    rememberReviewRedirect(to.fullPath)
+    return { name: 'login' }
+  }
   // 菜单已经对非管理员隐藏，这里再兜一道：手敲地址栏也不该进来
   if (to.meta.adminOnly && !store.isAdmin) return { name: 'books' }
   // 账套相关的页面：没有账套就回账套管理 —— 那里是唯一能建账套的地方，

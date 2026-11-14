@@ -1,0 +1,443 @@
+/**
+ * 审核页的行为（页面只负责画）。
+ *
+ * 这里钉住的是**执行规则**，不是视觉效果：
+ *   · 确认前重验：服务端此刻的预览摘要必须还是人看过的那一份，否则拒绝执行；
+ *   · 提交结果不明（断网 / 超时 / 没有响应）**只查不重发** —— 确认是
+ *     「执行一次」的动作，重发就是拿幂等键赌一把；
+ *   · 终态（已执行 / 已驳回 / 已失效 / 已过期 / 已撤销）不再执行；
+ *   · 切回前台、每 30 秒各重验一次当前状态，失效立刻反映到按钮上。
+ */
+import { computed, ref } from 'vue'
+import * as api from '@/api/mcpProposals'
+import { notifyBookChanged } from '@/utils/bookChangeBroadcast'
+import { dateTimeMs } from '@/utils/datetime'
+import { failureText } from '@/utils/errorText'
+
+/** 终态：这些状态下的提案不能再确认、也不能再驳回。 */
+export const TERMINAL_STATUSES = ['APPLIED', 'REJECTED', 'STALE', 'EXPIRED', 'REVOKED']
+
+/** 服务端把终态原样塞进 blocked_reason 时，前端要换成大白话。 */
+const STATUS_BLOCK_TEXT = {
+  STALE: '账上的内容已经变了，这张提案不能再执行，请重新提交',
+  REVOKED: '这张提案的来源已失效，不能再执行',
+  EXPIRED: '这张提案已经过期，不能再执行',
+}
+const MACHINE_BLOCK_REASON = /^提案状态为\s+[A-Z_]+\s*$/
+
+/**
+ * 「系统校验没通过」的文案来源。
+ *
+ * **已执行 / 已驳回是正常结局，不是校验失败** —— 服务端此时仍会回
+ * 「提案状态为 APPLIED」，照抄成警告会让人以为这次改动没落库。
+ * 所以这两种状态不产出「阻塞原因」，页面上只留状态徽标与执行回执。
+ * 失效 / 撤销 / 过期同理：服务端回的机器状态不能原样念给用户。
+ */
+export function blockedSummary(proposal) {
+  if (!proposal || proposal.can_confirm) return ''
+  const status = String(proposal.status || '').toUpperCase()
+  if (status === 'APPLIED' || status === 'REJECTED') return ''
+  const reason = proposal.blocked_reason || ''
+  const mapped = STATUS_BLOCK_TEXT[status]
+  // 服务端给了人话（例如「原凭证内容已变化」）就留着；只有机器状态或空话才替换。
+  if (mapped && (!reason || MACHINE_BLOCK_REASON.test(reason))) return mapped
+  return reason
+}
+
+/** 页面停留在待审状态时的状态校验间隔。 */
+export const REVIEW_POLL_MS = 30000
+
+const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+export function useProposalReview(bookId, proposalId, options = {}) {
+  const pollMs = options.pollMs ?? REVIEW_POLL_MS
+  const recoverAttempts = options.recoverAttempts ?? 5
+  const recoverWaitMs = options.recoverWaitMs ?? 2000
+  /**
+   * 当前看的是哪一张提案。
+   *
+   * **可换**（retarget）：审核页里点「同账套的相似提案」会跳到另一张提案，
+   * 路由参数变了但组件不会重建 —— 不换目标就会拿着上一张的 id 继续轮询、
+   * 甚至拿上一张的摘要去确认另一张。
+   */
+  const target = { bookId, proposalId }
+  /** 当前看的是哪一张提案（换目标后，旧请求的迟到响应必须被丢掉）。 */
+  const targetKey = () => `${target.bookId}::${target.proposalId}`
+  /** 与审核深链接同一条口径：正整数账套 + 8~128 位提案号。 */
+  const PROPOSAL_ID_RE = /^[A-Za-z0-9_-]{8,128}$/
+  function targetIsValid() {
+    const id = Number(target.bookId)
+    return Number.isSafeInteger(id) && id > 0
+      && PROPOSAL_ID_RE.test(String(target.proposalId ?? ''))
+  }
+  const proposal = ref(null)
+  const loading = ref(false)
+  const loadError = ref('')
+  const busy = ref(false)
+  /** 提交结果不明：页面显示「正在核实执行结果」，期间只查不重发。 */
+  const verifying = ref(false)
+  /**
+   * 服务端的内容已经和人看过的不一样了（摘要变了）。
+   *
+   * **不能悄悄把右栏换成新的**：那等于让人确认一份没看过的预览。这里只亮
+   * 「原预览已失效」，保留旧快照供解释；要接着办必须显式重新加载、重新审核。
+   */
+  const staleDetected = ref(false)
+  /** 每轮状态校验刷新的时钟（剩余有效期跟着走）。 */
+  const now = ref(Date.now())
+  let timer = null
+  let focusHandler = null
+  let visibilityHandler = null
+  /**
+   * 换目标的代数：每次 retarget 加一。
+   *
+   * 只比「当前目标是哪一张」不够 —— 用户可能 A → B → A，旧目标的迟到响应
+   * 回来时 key 又对上了。代数只增不减，旧请求一律作废。
+   */
+  let generation = 0
+
+  const status = computed(() => String(proposal.value?.status || '').toUpperCase())
+  const terminal = computed(() => TERMINAL_STATUSES.includes(status.value))
+  const remainingMs = computed(() => {
+    const expires = dateTimeMs(proposal.value?.expires_at)
+    return expires === null ? null : expires - now.value
+  })
+  // 终态（已执行/已驳回/已失效…）的提案即使时间过了也不算「过期」——
+  // 那会让人以为已保存的改动没落库。只有还能确认的提案才谈倒计时。
+  const expired = computed(() => !terminal.value && remainingMs.value !== null && remainingMs.value <= 0)
+  const canConfirm = computed(() => Boolean(
+    proposal.value?.can_confirm && !terminal.value && !staleDetected.value
+      && !expired.value && !busy.value && !verifying.value
+  ))
+
+  function applyProposal(data) {
+    if (!data || typeof data !== 'object') return null
+    proposal.value = data
+    if (terminal.value) verifying.value = false
+    return data
+  }
+
+  /**
+   * 确定性回执可能是「提案本身」，也可能包一层 `{proposal}`；都不认就重读。
+   *
+   * @returns {Promise<object|null>} 写回页面的权威快照；`null` = 期间换了目标，
+   *   这份回执属于上一张提案，已丢弃。
+   */
+  async function applyConfirmResponse(response, gen) {
+    const data = response?.proposal || response
+    if (data && typeof data === 'object' && (data.status || data.result)) {
+      if (gen !== generation) return null
+      applyProposal(data)
+      staleDetected.value = false
+      return data
+    }
+    const fresh = await refresh({ silent: true }).catch(() => null)
+    if (gen !== generation) return null
+    return fresh
+  }
+
+  async function refresh({ silent = true } = {}) {
+    if (!targetIsValid()) return null
+    const gen = generation
+    const key = targetKey()
+    const data = await api.getProposal(target.bookId, target.proposalId, { silent })
+    // 等待期间用户换了一张提案：这份回执是**上一张**的，丢掉。
+    if (gen !== generation || key !== targetKey()) return null
+    const applied = applyProposal(data)
+    // 显式重读 = 人重新看一眼这份预览；失效标记到这儿才算解除。
+    staleDetected.value = false
+    return applied
+  }
+
+  async function refreshQuietly() {
+    // 无效目标（脏路由/被清空的参数）不发请求，轮询也不发。
+    if (!targetIsValid()) return
+    const gen = generation
+    const key = targetKey()
+    const book = target.bookId
+    const pid = target.proposalId
+    try {
+      const fresh = await api.getProposal(book, pid, { silent: true })
+      if (!fresh || typeof fresh !== 'object') return
+      if (gen !== generation || key !== targetKey()) return   // 目标换过了，别把上一张的内容盖上来
+      // 摘要变了 = 人看过的右栏已经不是服务端此刻要执行的内容：
+      // 只亮失效，**不用新快照覆盖**，否则确认的会是没看过的那一份。
+      if (proposal.value && fresh.preview_digest !== proposal.value.preview_digest) {
+        staleDetected.value = true
+        return
+      }
+      applyProposal(fresh)
+    } catch {
+      // 状态校验失败不改变页面（详情仍按「不可确认」显示，见 canConfirm）
+    }
+  }
+
+  async function load() {
+    const gen = generation
+    loading.value = true
+    loadError.value = ''
+    staleDetected.value = false
+    try {
+      await refresh({ silent: false })
+    } catch (error) {
+      if (gen === generation) loadError.value = failureText(error, '加载失败')
+    } finally {
+      // 旧目标的加载不能把新目标的「正在加载」提前关掉。
+      if (gen === generation) loading.value = false
+    }
+  }
+
+  /**
+   * 确认执行。
+   *
+   * @param {string} password 本次密码复核用；只随这一趟请求发出，不留存。
+   * @returns {Promise<{ok:boolean, reason?:string}>}
+   *   reason：``busy``（上一趟还在提交/核实）/ ``stale``（预览/状态已变）/
+   *   ``password`` / ``terminal`` / ``retargeted``（期间换了提案，这一趟作废）/
+   *   ``rejected``（服务端明确拒绝）/ ``unknown``（结果不明，正在核实）。
+   */
+  async function confirm(password) {
+    if (!proposal.value) return { ok: false, reason: 'missing' }
+    // 重复提交在这里拦住：结果不明时**只查不重发**，不能靠按钮禁用来保证。
+    if (busy.value || verifying.value) return { ok: false, reason: 'busy' }
+    if (terminal.value) return { ok: false, reason: 'terminal' }
+    if (!String(password || '')) return { ok: false, reason: 'password' }
+    const gen = generation
+    // 这一趟从开始到结束都钉在**这一张**提案上；期间换目标就整趟作废。
+    const book = target.bookId
+    const pid = target.proposalId
+    busy.value = true
+    try {
+      // 先记下人看过的那份摘要，再去服务端取**此刻**的权威状态 ——
+      // 顺序反了就成了「拿刷新后的摘要当人看过的」。
+      // 这一趟**不写回页面**：摘要不一样时页面必须停在人看过的那一份上。
+      const reviewedDigest = proposal.value.preview_digest
+      let fresh
+      try {
+        fresh = await api.getProposal(book, pid, { silent: true })
+      } catch {
+        if (gen !== generation) return { ok: false, reason: 'retargeted' }
+        return { ok: false, reason: 'stale' }
+      }
+      if (gen !== generation) return { ok: false, reason: 'retargeted' }
+      if (!fresh || typeof fresh !== 'object') {
+        staleDetected.value = true
+        return { ok: false, reason: 'stale' }
+      }
+      if (String(fresh.status || '').toUpperCase() === 'APPLIED') {
+        // 权威状态已经是「已执行」（上一趟其实成功了 / 别人先确认了）。
+        // 这不是 stale —— 说「什么都没保存」是错的。
+        applyProposal(fresh)
+        staleDetected.value = false
+        notifyBookChanged(book, 'mcp-proposal')
+        return { ok: true, recovered: true }
+      }
+      if (fresh.preview_digest !== reviewedDigest) {
+        staleDetected.value = true
+        return { ok: false, reason: 'stale' }
+      }
+      if (!fresh.can_confirm) {
+        // 摘要没变、只是不可执行了（被驳回/过期/权限被撤）：这是权威状态，照实显示。
+        applyProposal(fresh)
+        return { ok: false, reason: 'stale' }
+      }
+      try {
+        const response = await api.confirmProposal(book, pid, {
+          preview_digest: fresh.preview_digest,
+          password,
+        })
+        if (gen !== generation) {
+          // 请求已经成功落到发起账套：即使视图回执要丢弃，别的标签页也得作废缓存。
+          notifyBookChanged(book, 'mcp-proposal')
+          return { ok: false, reason: 'retargeted' }
+        }
+        await applyConfirmResponse(response, gen)
+        // 换过目标时 applyConfirmResponse 会丢弃回执；只认代数，避免把「回执形状陌生
+        // + 重读取不到」误判成换目标。写入已成功，照发起账套发通知（不是新账套）。
+        if (gen !== generation) {
+          notifyBookChanged(book, 'mcp-proposal')
+          return { ok: false, reason: 'retargeted' }
+        }
+        // 通知的是**这一趟**操作的账套；换过目标后不能拿初始 bookId 去通知。
+        notifyBookChanged(book, 'mcp-proposal')
+        return { ok: true }
+      } catch (error) {
+        if (gen !== generation) return { ok: false, reason: 'retargeted' }
+        if (error?.response) {
+          // 服务端明确拒绝（摘要旧了、已被别人处理、密码不对……）：
+          // 把权威状态拉回来，按钮跟着变。
+          await refreshQuietly()
+          if (gen !== generation) return { ok: false, reason: 'retargeted' }
+          return { ok: false, reason: 'rejected', error }
+        }
+        // **没有响应 = 结果不明**：可能已经执行成功，也可能没有。
+        // 不重发、不换幂等键，只查权威状态（且只查**这一张**）。
+        verifying.value = true
+        const outcome = await recoverUnknown({ gen, book, proposalId: pid })
+        if (outcome.discarded) return { ok: false, reason: 'retargeted' }
+        if (outcome.recovered) return { ok: true, recovered: true }
+        if (outcome.status) return { ok: false, reason: 'not-applied', status: outcome.status }
+        return { ok: false, reason: 'unknown' }
+      }
+    } finally {
+      // 旧目标的 finally 不能清掉新目标正在提交的 busy。
+      if (gen === generation) busy.value = false
+    }
+  }
+
+  /**
+   * 结果不明后的核实：短轮询几次详情。
+   *
+   * **返回「保存成功了吗」，而不是「有没有到终态」** —— 已驳回/已失效/已过期
+   * 也是终态，但那些终态恰恰意味着**没有保存**。把两者混为一谈，页面就会
+   * 在什么都没存的情况下告诉用户「已保存」。
+   *
+   * 核实永远只问**发起这一趟的那张提案**（gen/book/proposalId 在开始时钉住）；
+   * 期间换了目标就丢弃，不能顺手把新目标的页面/忙碌状态改掉。
+   *
+   * @returns {Promise<{recovered: boolean, status: string, discarded?: boolean}>}
+   *   recovered=true → 已保存；status 非空 → 已到终态但没保存（那张提案没成）；
+   *   discarded=true → 期间换了目标，这一趟不再作数。
+   */
+  async function recoverUnknown({
+    attempts = recoverAttempts, waitMs = recoverWaitMs, gen, book, proposalId: pid,
+  } = {}) {
+    for (let i = 0; i < attempts; i += 1) {
+      await delay(waitMs)
+      if (gen !== generation) return { recovered: false, status: '', discarded: true }
+      try {
+        const fresh = await api.getProposal(book, pid, { silent: true })
+        if (gen !== generation) return { recovered: false, status: '', discarded: true }
+        if (!fresh || typeof fresh !== 'object') continue
+        const applied = applyProposal(fresh)
+        staleDetected.value = false
+        const status = String(applied?.status || '').toUpperCase()
+        if (status === 'APPLIED' || (Array.isArray(applied?.result) && applied.result.length)) {
+          verifying.value = false
+          // 结果不明之后的真实成功也要让别的标签页作废缓存，不能只在页面里悄悄变绿。
+          notifyBookChanged(book, 'mcp-proposal')
+          return { recovered: true, status }
+        }
+        if (TERMINAL_STATUSES.includes(status)) {
+          // 到了终态，但**不是已保存** —— 提案没成，账没动。
+          verifying.value = false
+          return { recovered: false, status }
+        }
+        // 服务端还停在待审：**不代表失败**（别的标签页可能正在执行），继续核实。
+      } catch {
+        // 网络还没恢复，下一轮再试
+        if (gen !== generation) return { recovered: false, status: '', discarded: true }
+      }
+    }
+    return { recovered: false, status: '' }
+  }
+
+  /** 驳回（不改业务数据，只关掉提案）。 */
+  async function reject() {
+    if (!proposal.value) return { ok: false, reason: 'missing' }
+    if (busy.value || verifying.value) return { ok: false, reason: 'busy' }
+    if (terminal.value) return { ok: false, reason: 'terminal' }
+    const gen = generation
+    const book = target.bookId
+    const pid = target.proposalId
+    busy.value = true
+    try {
+      const digest = proposal.value.preview_digest
+      const response = await api.rejectProposal(book, pid, { preview_digest: digest })
+      // 提案列表/审核页在同账套的其他标签页里也要跟着变。
+      notifyBookChanged(book, 'mcp-proposal')
+      if (gen !== generation) return { ok: false, reason: 'retargeted' }
+      await applyConfirmResponse(response, gen)
+      if (gen !== generation) return { ok: false, reason: 'retargeted' }
+      return { ok: true }
+    } catch (error) {
+      if (gen !== generation) return { ok: false, reason: 'retargeted' }
+      await refreshQuietly()
+      if (gen !== generation) return { ok: false, reason: 'retargeted' }
+      return { ok: false, reason: 'rejected', error }
+    } finally {
+      if (gen === generation) busy.value = false
+    }
+  }
+
+  /**
+   * 换一张提案（页内跳到另一张：相似提案列表、重新打开另一条链接）。
+   *
+   * **必须换目标**：路由参数变了但组件不重建 —— 沿用旧 id 会拿着上一张的
+   * 摘要去确认另一张，那是在没人看过的那份预览上落库。
+   */
+  async function retarget(nextBookId, nextProposalId) {
+    // 先换代：任何在途请求从这里开始作废（包括 A → B → A 回到同一张）。
+    generation += 1
+    target.bookId = nextBookId
+    target.proposalId = nextProposalId
+    proposal.value = null
+    staleDetected.value = false
+    verifying.value = false
+    busy.value = false
+    // 脏路由/无效参数：只清页面，不发请求，轮询也会被 targetIsValid 拦住。
+    if (!targetIsValid()) return null
+    return load()
+  }
+
+  /** 切回前台 / 每 30 秒：重验一次状态。只订阅、不重挂页面。 */
+  function start() {
+    stop()
+    focusHandler = () => {
+      now.value = Date.now()
+      void refreshQuietly()
+    }
+    visibilityHandler = () => {
+      if (typeof document === 'undefined' || !document.hidden) focusHandler()
+    }
+    if (typeof window !== 'undefined' && window.addEventListener) {
+      window.addEventListener('focus', focusHandler)
+    }
+    if (typeof document !== 'undefined' && document.addEventListener) {
+      document.addEventListener('visibilitychange', visibilityHandler)
+    }
+    timer = setInterval(() => {
+      now.value = Date.now()
+      if (typeof document !== 'undefined' && document.hidden) return
+      if (terminal.value) return
+      void refreshQuietly()
+    }, pollMs)
+    // Node 里的定时器会把进程钉住；浏览器没有这个方法。
+    timer?.unref?.()
+  }
+
+  function stop() {
+    if (timer) clearInterval(timer)
+    timer = null
+    if (focusHandler && typeof window !== 'undefined' && window.removeEventListener) {
+      window.removeEventListener('focus', focusHandler)
+    }
+    if (visibilityHandler && typeof document !== 'undefined' && document.removeEventListener) {
+      document.removeEventListener('visibilitychange', visibilityHandler)
+    }
+    focusHandler = null
+    visibilityHandler = null
+  }
+
+  return {
+    proposal,
+    loading,
+    loadError,
+    busy,
+    verifying,
+    staleDetected,
+    now,
+    status,
+    terminal,
+    expired,
+    remainingMs,
+    canConfirm,
+    load,
+    confirm,
+    reject,
+    refresh,
+    retarget,
+    start,
+    stop,
+  }
+}

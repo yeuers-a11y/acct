@@ -54,6 +54,7 @@
 
 <script setup>
 import { onMounted, ref } from 'vue'
+import { useExternalChange } from '@/composables/useExternalChange'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Delete, EditPen, Upload } from '@element-plus/icons-vue'
@@ -116,6 +117,10 @@ async function removeTemplate(row) {
 }
 
 onMounted(load)
+// 别处改了这本账：只读列表原地重取，不重挂页面（别的账套变了不重取）。
+useExternalChange((detail) => {
+  if (!detail.bookId || Number(detail.bookId) === Number(store.bookId)) void load()
+})
 </script>
 
 <style scoped>

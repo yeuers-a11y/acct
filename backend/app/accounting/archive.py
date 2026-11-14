@@ -271,6 +271,39 @@ def clear_archive(db: Session, user_id: int, book_id: int) -> bool:
 # ---------------------------------------------------------------------------
 
 
+def can_access(db: Session, user_id: int, link: UserBook,
+               now: Optional[datetime] = None) -> bool:
+    """**只读判据**：这本书现在能不能看（不续期、不提交）。
+
+    ``gate`` 会顺手续期并 ``commit()`` —— 那是 HTTP 依赖该做的事。但
+    「确认提案」这类路径在**持有业务锁之后**还要再核一次归档授权，
+    那时调用 ``gate`` 会隐式提交，把行锁和半个事务一起交出去。
+
+    所以把判据单独抽出来，需要提交的那一侧继续包一层（见 ``gate``）。
+    插件作用域照旧放行（归档是界面隐藏，不是数据边界）。
+    """
+    if not getattr(link, "archived", False):
+        return True
+    if _plugin_scope.get():
+        return True
+    moment = now or utcnow()
+    until = session_until(db, user_id)
+    return until is not None and until > moment
+
+
+def gate_readonly(db: Session, user_id: int, link: UserBook,
+                  now: Optional[datetime] = None) -> None:
+    """``gate`` 的**不提交**版本：只看当前会话，不续期。"""
+    if not can_access(db, user_id, link, now):
+        raise HTTPException(
+            403,
+            {
+                "code": ARCHIVE_EXPIRED_CODE,
+                "message": "会话已结束",
+            },
+        )
+
+
 def gate(db: Session, user_id: int, link: UserBook,
          request=None) -> None:
     """这本书收着的话，会话没了就拒。
@@ -288,15 +321,8 @@ def gate(db: Session, user_id: int, link: UserBook,
     if _plugin_scope.get():
         return
     now = utcnow()
-    until = session_until(db, user_id)
-    if until is None or until <= now:
-        raise HTTPException(
-            403,
-            {
-                "code": ARCHIVE_EXPIRED_CODE,
-                "message": "会话已结束",
-            },
-        )
+    # 判据只有一份（``can_access``）；这里只管拒绝与续期两件事。
+    gate_readonly(db, user_id, link, now)
     if request is not None and getattr(request.state, "_cwq_archive_touched", False):
         return
     touch_session(db, user_id, now)
@@ -308,7 +334,7 @@ def gate(db: Session, user_id: int, link: UserBook,
 __all__ = [
     "ARCHIVE_EXPIRED_CODE", "ARCHIVE_HIT_LIMIT", "ARCHIVE_SESSION_SECONDS",
     "ARCHIVE_WINDOW_SECONDS", "TAP_COUNT", "TAP_MIN_GAP_MS", "TAP_WINDOW_MS",
-    "attribute_move", "clear_archive", "close_session", "gate", "note_change",
-    "open_session", "plugin_scope", "session_active", "session_until", "tap_limits",
-    "touch_session", "utcnow",
+    "attribute_move", "can_access", "clear_archive", "close_session", "gate",
+    "gate_readonly", "note_change", "open_session", "plugin_scope",
+    "session_active", "session_until", "tap_limits", "touch_session", "utcnow",
 ]

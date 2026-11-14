@@ -533,6 +533,30 @@ def _clean_entry_payload(entries: list[dict]) -> list[dict]:
     return out
 
 
+def assert_date_order(db: Session, period: Period, voucher_date: date) -> None:
+    """新凭证的日期不能早于本期已存在的最后一张（审计报告 §3.18 的后半句）。
+
+    新凭证拿的是本期**最大**的号（排在最后），而「整理就绪」体检要求
+    **号序与日期同向**（``organize._time_order_issues``：号大的那张
+    日期反而更早 → 判「时序不对」→ 这个月既不能记账也不能结账）。
+
+    **抽成函数**是为了让「预览」与「执行」共用同一条判据：MCP 提案在冻结
+    右栏时就要知道这条日期规则过不过，不能等用户点了确认才被拒。
+    """
+    last_date = db.scalar(
+        select(func.max(Voucher.voucher_date))
+        .where(Voucher.period_id == period.id)
+    )
+    if last_date is not None and voucher_date < last_date:
+        raise ValueError(
+            f"凭证日期 {voucher_date} 早于 {period.code} 期已存在的最后一张"
+            f"凭证（{last_date}）。新凭证的号会排在那张之后，日期却更早 ——"
+            "期末结账的「时序不对」体检会把这个月拦死（既不能记账也不能结账）。"
+            f"请把日期改到 {last_date} 或之后；确实要补一张更早的凭证，"
+            "请用「插入凭证」把它插到该在的位置。"
+        )
+
+
 def create_voucher(
     db: Session,
     *,
@@ -658,18 +682,7 @@ def create_voucher(
         # 只在「号是服务端刚发的」时才查 —— 号码是调用方自己带来的
         # （导入路径），它未必排在最后，那条时序判据就不成立。
         if enforce_date_order and given_no is None:
-            last_date = db.scalar(
-                select(func.max(Voucher.voucher_date))
-                .where(Voucher.period_id == period.id)
-            )
-            if last_date is not None and voucher_date < last_date:
-                raise ValueError(
-                    f"凭证日期 {voucher_date} 早于 {period.code} 期已存在的最后一张"
-                    f"凭证（{last_date}）。新凭证的号会排在那张之后，日期却更早 ——"
-                    "期末结账的「时序不对」体检会把这个月拦死（既不能记账也不能结账）。"
-                    f"请把日期改到 {last_date} 或之后；确实要补一张更早的凭证，"
-                    "请用「插入凭证」把它插到该在的位置。"
-                )
+            assert_date_order(db, period, voucher_date)
 
     # 页面上会预填下一个号（/vouchers/next），两个人同时开一张就会撞号。
     # 撞了就报人话 —— 数据库只会说「违反唯一约束 uq_voucher_period_no」，
@@ -782,7 +795,15 @@ def version_token(updated_at: datetime | None) -> str:
 def update_voucher(
     db: Session, voucher: Voucher, user: SysUser, payload: dict,
     expected_version: str | None = None,
+    commit: bool = True,
 ) -> Voucher:
+    """修改一张未记账凭证。
+
+    ``commit=False`` 让调用方把多步操作合成一个事务 —— 与 ``create_voucher``
+    同一个参数、同一个含义。MCP 受控写入必须用它：业务变更、提案消费与
+    成功审计要落在**同一个 commit** 里，分成两次就会留下「账改了、提案还是
+    待审」的中间态。默认 ``True``，历史调用方一字不改。
+    """
     # ==================================================================
     # 并发闸门（审计报告 §3.15 —— 本仓最严重的一条）
     # ==================================================================
@@ -1111,8 +1132,9 @@ def update_voucher(
         before=before,
         after=voucher_snapshot(voucher),
     )
-    db.commit()
-    db.refresh(voucher)
+    if commit:
+        db.commit()
+        db.refresh(voucher)
     return voucher
 
 

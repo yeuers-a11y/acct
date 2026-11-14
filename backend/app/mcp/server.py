@@ -1,9 +1,9 @@
 """MCP 服务本体：工具注册表、子应用工厂。
 
 **这一层只做三件事**：建 ``MCPServer``、把工具注册进去、把子应用包成父应用
-能挂的一条路由。工具的实现分散在 ``app/mcp/tools/`` 下三个模块里
-（导航 / 明细 / 分析），各自导出 ``register(server)`` —— 分开是因为它们
-是三块独立的业务语义，合在一个文件里会有六百行以上的单文件。
+能挂的一条路由。工具的实现分散在 ``app/mcp/tools/`` 下五个模块里
+（导航 / 明细 / 分析 / 资金卡 / 提案），各自导出 ``register(server)`` ——
+分开是因为它们是五块独立的业务语义，合在一个文件里会有六百行以上的单文件。
 
 **传输方式：Streamable HTTP + stateless。**
 生产是 4 worker 多进程（``scripts/start_server.py``）。有状态的 MCP session
@@ -35,7 +35,7 @@ from starlette.applications import Starlette
 from app.core.config import mcp_allowed_host_list, settings
 
 from app.mcp.asgi import MCP_INNER_PATH, MCP_PATH, build_mcp_asgi
-from app.mcp.tools import analysis, detail, navigation, sharedcard
+from app.mcp.tools import analysis, detail, navigation, proposals, sharedcard
 
 log = logging.getLogger("cwq")
 
@@ -61,13 +61,32 @@ INSTRUCTIONS = """\
 
 ## 不读什么
 
-* **没有任何写能力**：不能建凭证、记账、结账、改科目、导入。
+* **没有直接改业务数据的能力**：不能建凭证、记账、结账、改科目、导入。
+  唯一会写库的是「提案」（见下节），它写的是**提案记录**，不是账。
 * **不提供任意 SQL 或原始表达式入口**。
 * 资金线工具只读银行侧；账面侧继续用 `find_subjects` + `search_vouchers` /
   `ledger_balance`，AI 不修改匹配或凭证。
 * **共享卡的账面侧**用 `get_shared_card_ledger_line`：它读各成员账套登记科目上的
   逐笔分录，**不必先上传对账单** —— 没有对账单时 `notes[]` 会说明银行侧是空的，
   那时只有「账上那一本」，没有可对的对象。
+
+## 提案：能起草，不能执行
+
+`propose_voucher_changes` 可以把「想改什么」提交成一张**待人工审核**的提案，
+`get_change_proposal` 可以查它的状态。**这两件事都不改账务数据**：
+
+* 提案返回时，凭证、分录、凭证编号、发票与流水占用、科目余额**一个都没变**；
+* 提案要由**令牌绑定的那个本人**登录网页、左右对照原值与拟保存值、
+  复核密码确认之后才落库；
+* 确认后保存的是**未记账**凭证 —— **不等于已记账**，也不会触发任何付款；
+* MCP **没有** approve / execute / confirm 工具，也永远不会有。
+
+所以**不要**对用户说「已经记好账了」「已经改好了」：工具调用成功只说明
+「提案提交成功」。要说「已生成待审核方案，账务数据尚未修改」，并把
+`review_url` 给用户去确认。
+
+提案超时时用**同一个** `idempotency_key` 重试（拿到的是同一张提案）；
+**不要换键重造一批** —— 换键会被当成另一批业务，真的会落两次。
 
 ## 口径（每个返回体都带 `caliber` 与 `notes[]`，请一并读）
 
@@ -152,6 +171,11 @@ INSTRUCTIONS = """\
   「系统里没有数据」）；跨年请按 `year` 分段调用。分组默认按 |净额| 降序取
   前 `group_limit`（默认 50）组，翻页用 `group_page`；`group_total` 与
   `group_totals` 始终是**全部分组**的合计。
+* `search_vouchers` 的每一张凭证都带 `version`（乐观锁令牌）与 `attachments`
+  （附单据张数）。要**修改**一张未记账凭证时：先用 `status=UNPOSTED`
+  （或 `include_unposted=true`）配 `include_entries=true` 把整张凭证查全，
+  再把它的 `version` 原样带进提案的 `expected_version` —— 带了旧值会被拒，
+  **不会**按当前值重新解释。
 * `render_report` **默认紧凑**：只返回有值的单元格，列名与列口径在顶层
   `columns[]` 里声明一次（单元格里只有 `col_no` 与值），隐藏行不返回 ——
   要全部单元格传 `include_empty=true`，要隐藏行传 `include_hidden=true`，
@@ -247,6 +271,8 @@ def register_tools(server: MCPServer) -> None:
     detail.register(server)
     analysis.register(server)
     sharedcard.register(server)
+    # 提案类工具（写的是提案元数据，不是业务数据；见 ``tools/proposals.py``）。
+    proposals.register(server)
     try:
         server._cwq_tools_registered = True
     except AttributeError:  # pragma: no cover - 防御

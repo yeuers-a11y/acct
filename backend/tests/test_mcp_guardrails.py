@@ -1,24 +1,35 @@
 """MCP 的**只读护栏**测试。
 
-这一组盯的是「MCP 永远不能写」这件事。为什么值得单独一组：
+这一组盯的是「MCP 永远不能改业务数据」这件事。为什么值得单独一组：
 
 * MCP 的令牌**永不过期** —— 一旦它能写，泄漏的后果从「读了不该读的账」升级
   成「改了账」，而改账会牵动结账、结转、审计快照这一整条链；
 * 现有 HTTP 写接口全都有 ``require_book_write`` 这道门，MCP **不经过它**
-  （MCP 走自己的鉴权链）—— 所以「MCP 没有写能力」不能靠「写接口都挂了
-  门禁」来保证，只能靠**工具集里根本没有写工具**。
+  （MCP 走自己的鉴权链）—— 所以「MCP 没有业务写能力」不能靠「写接口都挂了
+  门禁」来保证，只能靠**工具集里根本没有业务写工具**。
 
-所以这里有四种形态的断言：
+**2026-11-14 的边界调整（方案 §5.1）**：MCP 新增了**两个提案工具**
+（``propose_voucher_changes`` / ``get_change_proposal``）。它们写的是**提案
+元数据**（一行待审提案），**不是业务数据** —— 凭证、分录、编号、占用、余额
+一个都不动，执行只能在网页上由本人复核密码确认。所以护栏按**分类**更新：
 
-1. **白名单**：工具清单**恰好**是当前定义的 15 个 —— 多一个少一个都红。
+* **查询工具（15 个）**：只读、幂等；
+* **提案工具（2 个）**：``read_only_hint=False``（它确实落库，谎标只读会让
+  客户端不弹写确认），但**不许调用任何业务写路径**。
+
+四种形态的断言仍然保留：
+
+1. **白名单**：工具清单**恰好**是当前定义的 17 个 —— 多一个少一个都红。
    「少一个」也是错：有人悄悄删掉一个工具，agent 的能力就无声地变了。
-2. **词汇**：工具名与描述里不出现写入动词。
+2. **词汇**：工具名里不出现业务写入动词。
 3. **行为**：调用前后对业务表做计数快照，**一个数都不许变**。
-4. **结构**：MCP 包的源码里不 import 任何写路径。
+4. **结构**：MCP 包的**代码**（去掉字符串与注释）里不引用任何业务写路径。
 """
 from __future__ import annotations
 
+import io
 import re
+import tokenize
 from pathlib import Path
 
 import pytest
@@ -27,11 +38,11 @@ from sqlalchemy import func, select
 from app.core.db import SessionLocal
 from app.models import Entry, Period, Subject, Voucher
 
-#: 计划 §3.5 定死的工具清单。**白名单**。
+#: 计划 §3.5 定死的查询工具清单。**白名单**。
 #:
 #: **15 个**：普通账套银行账户与跨账套共享卡共用资金卡发现和银行资金线入口；
 #: 共享卡只额外暴露账面线、候选匹配与整体对账。
-EXPECTED_TOOLS = {
+QUERY_TOOLS = {
     "list_books",
     "list_periods",
     "find_subjects",
@@ -49,11 +60,22 @@ EXPECTED_TOOLS = {
     "reconcile_shared_card",
 }
 
-#: 写入动词。出现在**工具名**里就是写工具；出现在**描述**里也要看一眼
-#: （描述是给模型看的，写着「删除」的只读工具会把模型带偏）。
+#: 提案工具（方案 §5.1）。写的是**提案元数据**，不是业务数据。
+PROPOSAL_TOOLS = {
+    "propose_voucher_changes",
+    "get_change_proposal",
+}
+
+EXPECTED_TOOLS = QUERY_TOOLS | PROPOSAL_TOOLS
+
+#: 业务写入动词。出现在**工具名**里就是写工具。
 #:
 #: 注意别把**正常词**收进来 —— 第一版收了 ``book``，结果 ``list_books``
 #: 被判成写工具。判据要挑**只有写路径才会用**的词。
+#:
+#: ``propose_voucher_changes`` / ``get_change_proposal`` **不在**这张表里：
+#: 提案不是记账，动作名（``create_voucher`` / ``update_voucher``）是**载荷
+#: 取值**，不是这个工具在写凭证。
 WRITE_VERBS = (
     "create", "insert", "add_", "update", "edit", "modify", "set_",
     "delete", "remove", "drop", "post", "unpost", "close", "unclose",
@@ -61,7 +83,10 @@ WRITE_VERBS = (
     "issue", "rotate", "adjust", "amend", "void",
 )
 
-#: MCP 包里**不允许**出现的写路径符号。
+#: MCP 包里**不允许**出现的**业务写路径**符号。
+#:
+#: 提案领域层那一侧的 ``create_proposal`` / ``read_proposal`` 不在这张表里 ——
+#: 它们写的是提案，不是账。
 FORBIDDEN_IMPORTS = (
     "create_voucher", "delete_voucher", "update_voucher", "post_voucher",
     "close_period", "unclose_period", "carry_forward", "year_end",
@@ -75,6 +100,26 @@ def _mcp_source_files() -> list[Path]:
     return sorted(p for p in root.rglob("*.py"))
 
 
+def _code_only(text: str) -> str:
+    """把源码里的**字符串与注释**去掉，只留代码。
+
+    判据是「这段代码**引用/调用**了写路径」，不是「这个文件里出现过这个词」。
+    提案工具必须把 ``create_voucher`` / ``update_voucher`` 作为**动作取值**
+    写进给 agent 看的说明里 —— 那是枚举值，与「调用建凭证函数」是两件事。
+    不剥字符串的话，这条护栏会把「写动作名」误判成「MCP 会建凭证」。
+    """
+    parts: list[str] = []
+    try:
+        for tok in tokenize.generate_tokens(io.StringIO(text).readline):
+            if tok.type in (tokenize.STRING, tokenize.COMMENT, tokenize.NL,
+                            tokenize.NEWLINE, tokenize.INDENT, tokenize.DEDENT):
+                continue
+            parts.append(tok.string)
+    except (tokenize.TokenError, IndentationError):  # pragma: no cover
+        return text  # 解析不了就退回全文扫描 —— 更严，不会放过
+    return " ".join(parts)
+
+
 def _registered_tool_names() -> set[str]:
     import asyncio
 
@@ -85,13 +130,34 @@ def _registered_tool_names() -> set[str]:
 
 # --------------------------------------------------------------------- ① 白名单
 
-def test_工具清单恰好是计划定的那十五个():
-    """工具清单**恰好**等于计划 §3.5 的 15 个。
+def test_工具清单恰好是计划定的那十七个():
+    """工具清单**恰好**等于 15 个查询工具 + 2 个提案工具。
 
     多一个 = 有人加了能力（哪怕是只读的，也要走计划评审）；
     少一个 = 有人悄悄删了能力（agent 的能力就无声地变了）。
     """
     assert _registered_tool_names() == EXPECTED_TOOLS
+
+
+def test_提案工具按分类标注只读():
+    """**只读的标只读，落库的别谎标只读。**
+
+    ``propose_voucher_changes`` 写一行提案记录 —— 它标 ``read_only_hint=True``
+    的话，客户端不会弹写操作确认，那是**骗客户端**。反过来，把查询工具标成
+    非只读也是错的（会让每一次查询都多一次确认）。
+    """
+    import asyncio
+
+    from app.mcp.server import mcp_server
+
+    for tool in asyncio.run(mcp_server.list_tools()):
+        expected = tool.name not in PROPOSAL_TOOLS
+        assert tool.annotations is not None, f"{tool.name} 没有 annotations"
+        assert tool.annotations.read_only_hint is expected, (
+            f"{tool.name} 的 read_only_hint 应当是 {expected}"
+            f"（提案工具落库、查询工具只读）")
+        assert tool.annotations.destructive_hint is False
+        assert tool.annotations.idempotent_hint is True
 
 
 def test_MCP端点真的挂上了():
@@ -131,7 +197,11 @@ def test_启动期自检会在没挂上时拒绝启动():
 
 
 def test_没有写工具():
-    """工具名里不出现写入动词。"""
+    """工具名里不出现**业务写入**动词。
+
+    提案工具也在这条之下 —— ``propose_voucher_changes`` 说的是「提交提案」，
+    不是「建凭证」。
+    """
     for name in _registered_tool_names():
         lowered = name.lower()
         for verb in WRITE_VERBS:
@@ -192,6 +262,14 @@ def test_MCP调用不产生任何业务表写入(client, auth, admin_user, book,
                                       "period_code": "2026-01"}}),
         ("tools/call", {"name": "accounting_context",
                         "arguments": {"book_id": book.id}}),
+        # 提案工具也在这一遍里：令牌默认**没有**提案能力，所以这两次调用
+        # 会被挡下 —— 要证明的正是「无论成功还是被拒，业务表一个数都不变」。
+        ("tools/call", {"name": "propose_voucher_changes",
+                        "arguments": {"book_id": book.id, "period_code": "2026-01",
+                                      "idempotency_key": "guardrail-1",
+                                      "operations": [], "reason": "护栏用例"}}),
+        ("tools/call", {"name": "get_change_proposal",
+                        "arguments": {"proposal_id": "not-a-real-proposal"}}),
     ]
     for i, (method, params) in enumerate(calls):
         mcp_post(client, token, method, params, request_id=i + 1)
@@ -245,25 +323,36 @@ def test_MCP调用不写凭证(client, auth, admin_user, book, db, make_voucher)
 # --------------------------------------------------------------------- ④ 结构
 
 def test_MCP包不引用任何写路径():
-    """MCP 包的源码里**不出现**任何写路径的函数名。
+    """MCP 包的**代码**里**不出现**任何业务写路径的函数名。
 
     这是结构层面的护栏：行为断言只能覆盖「已经写出来的调用」，这条覆盖
     「将来有人 import 了一个写函数进来」。
+
+    **只看代码，不看字符串**（``_code_only``）：提案工具把
+    ``create_voucher`` / ``update_voucher`` 当**动作取值**写进说明，那是
+    给 agent 看的枚举值，不是写函数调用。
     """
     offenders = []
     for path in _mcp_source_files():
-        text = path.read_text(encoding="utf-8")
+        code = _code_only(path.read_text(encoding="utf-8"))
         for symbol in FORBIDDEN_IMPORTS:
-            # 注释里提到不算 —— 只看真正的代码引用。
-            for match in re.finditer(rf"\b{re.escape(symbol)}\b", text):
-                line_no = text[: match.start()].count("\n") + 1
-                line = text.splitlines()[line_no - 1]
-                stripped = line.strip()
-                if stripped.startswith("#") or stripped.startswith('"') \
-                        or stripped.startswith("'''") or stripped.startswith('"'):
-                    continue
-                offenders.append(f"{path.name}:{line_no} {symbol}")
-    assert not offenders, f"MCP 包引用了写路径：{offenders}"
+            if re.search(rf"\b{re.escape(symbol)}\b", code):
+                offenders.append(f"{path.name} {symbol}")
+    assert not offenders, f"MCP 包引用了业务写路径：{offenders}"
+
+
+def test_提案工具只走提案领域层():
+    """两个提案工具只调用 ``app.accounting.mcp_proposals``。
+
+    **允许落库的只有一种**：提案元数据（``create_proposal`` / ``read_proposal``）。
+    它们不改一张凭证 —— 业务写路径仍然一个都不许出现（见上一条）。
+    """
+    from app.mcp.tools import proposals
+
+    code = _code_only(Path(proposals.__file__).read_text(encoding="utf-8"))
+    assert "mcp_proposals" in code, "提案工具没有走提案领域层"
+    assert "create_proposal" in code and "read_proposal" in code, (
+        "提案工具应当只调用提案领域层的 create_proposal / read_proposal")
 
 
 def test_MCP包不写业务表():

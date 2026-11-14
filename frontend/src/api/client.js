@@ -4,6 +4,7 @@ import { apiBase } from '@/config'
 import queryCache, { CACHE_DEFAULTS } from '@/data/queryCache'
 import { QUERY_CACHE_VERSION } from '@/data/queryKeys'
 import { NETWORK_ERROR_TEXT, TIMEOUT_ERROR_TEXT } from '@/utils/errorText'
+import { rememberReviewRedirect } from '@/utils/reviewRedirect'
 
 /**
  * API 基址来自运行时配置（见 @/config）。
@@ -184,7 +185,12 @@ http.interceptors.response.use(
       // 改成惰性取：store 还没被创建（用户从没登录）时就不清，那本来也没有
       // 需要清的内存态。
       if (clearSession) clearSession()
-      if (!location.hash.includes('/login')) location.hash = LOGIN_HASH
+      if (!location.hash.includes('/login')) {
+        // 401 会直接把 hash 改写成登录页。若此刻正停在 AI 提案审核页，
+        // 先把目标记下来 —— 否则重新登录后人被丢回账套列表，那张提案就找不到了。
+        rememberReviewRedirect(location.hash)
+        location.hash = LOGIN_HASH
+      }
       return Promise.reject(error)
     }
     if (status === 404 && detail?.code === 'PLUGIN_NOT_FOUND_OR_UNAVAILABLE') {
@@ -289,6 +295,10 @@ function canCacheGet(path, config = {}) {
   // 直接不缓存，比「指望作废标签对得上」可靠。
   if (/(?:^|\/)api\/mcp-tokens(?:\/|$)/.test(path)
       || /^(?:\/)?mcp-tokens(?:\/|$)/.test(path)) return false
+  // AI 提案（列表 / 详情）：服务端已声明 `Cache-Control: no-store`，前端也不进
+  // 应用级缓存 —— 提案状态会随确认、驳回、过期而变，缓存里那一屏可能正是
+  // 上一份预览，而审核页最不能出的错就是「看着旧预览点了确认」。
+  if (/\/mcp-proposals(?:\/|$)/.test(path)) return false
   if (/(?:^|[/-])(?:download|export|upload|parse|next|neighbour|neighbor|mfa|poll|tick)(?:[-/]|$)/.test(path)) return false
   if (/\/print\/preview(?:\/|$)/.test(path)) return false
   if (/\/print(?:\/|$)/.test(path) && !/\/print\/templates(?:\/|$)/.test(path)) return false
@@ -410,6 +420,12 @@ function invalidationFor(path) {
     return ['reports', 'ledger', 'periods', 'books', 'audit']
   }
   if (/\/reports?(?:\/|$)|report-template/.test(path)) return ['reports', 'templates', 'audit']
+  // AI 提案的确认**真的写凭证**（新增 / 修改未记账凭证）。必须落在业务标签上：
+  // 落到下面 `/books/` 那条兜底分支只会作废 books/context/periods/subjects，
+  // 凭证列表、账簿、报表都还挂在旧值上。
+  if (/\/mcp-proposals(?:\/|$)/.test(path)) {
+    return ['vouchers', 'ledger', 'reports', 'periods', 'subjects', 'books', 'audit']
+  }
   if (/\/users?(?:\/|$)|permissions|roles/.test(path)) return ['users', 'context', 'books', 'audit']
   if (/\/books?(?:\/|$)/.test(path)) return ['books', 'context', 'periods', 'subjects', 'audit']
   if (/\/print|template/.test(path)) return ['templates']

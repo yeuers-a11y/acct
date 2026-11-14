@@ -2,7 +2,7 @@
 
 > 面向中小企业财务人员的在线会计系统。
 >
-> 一套账从期初建账、凭证记账、月末结转损益、期末结账，一路走到总账、明细账、资产负债表与利润表，全链路在同一个系统里闭环；在此之上提供受信任插件扩展，以及给外部 AI 用的只读 MCP 数据服务。
+> 一套账从期初建账、凭证记账、月末结转损益、期末结账，一路走到总账、明细账、资产负债表与利润表，全链路在同一个系统里闭环；在此之上提供受信任插件扩展，以及给外部 AI 用的 MCP 财务数据服务（查询只读，修改须网页人工确认）。
 
 ---
 
@@ -16,7 +16,7 @@
 - [HTTP API](#六http-api)
 - [配置](#七配置)
 - [插件系统](#八插件系统)
-- [MCP 只读数据服务](#九mcp-只读数据服务)
+- [MCP 财务数据服务](#九mcp-财务数据服务)
 - [计划任务](#十计划任务)
 - [测试](#十一测试)
 - [CI](#十二ci)
@@ -93,7 +93,7 @@
 | **邮件通知** | SMTP 事件通知，带发送频率限制 |
 | **计划任务** | 外部 cron 驱动，租约领取 + 咨询锁，支持插件注册自己的周期任务 |
 | **插件扩展** | 受信任插件：自带后端接口、前端页面、数据表、账套级配置、hook、定时任务 |
-| **MCP 服务** | 只读数据服务，15 个工具，给外部 AI agent 查账 |
+| **MCP 服务** | 15 个查询工具 + 2 个提案工具；AI 不能确认或执行业务修改 |
 
 ---
 
@@ -106,7 +106,7 @@
 | 数据库 | PostgreSQL 16 + Alembic（35 个迁移版本） |
 | 认证 | JWT Bearer + `pbkdf2_sha256` 口令散列 + 可选管理员 MFA |
 | 插件 | 自研 SDK（`API_VERSION = 1.2.0`），Ed25519 全包签名 |
-| AI 集成 | MCP 2.3（Streamable HTTP，只读） |
+| AI 集成 | MCP 2.3（Streamable HTTP，查询 + 待审提案） |
 | 桌面端 | PyInstaller 打包的 Windows 壳，零第三方运行时依赖 |
 
 ### 两个值得知道的设计决定
@@ -268,7 +268,7 @@ cd backend && .venv/bin/python scripts/data_health_check.py
 │   │   ├── invoice/          发票解析、OCR、存储
 │   │   ├── bankstatement/    银行对账单解析（容器 / 网格 / 语义三层）、台账、流水制证
 │   │   ├── plugins/          插件加载、安装、签名、权限、hook、worker
-│   │   ├── mcp/              MCP 服务与 15 个工具
+│   │   ├── mcp/              MCP 查询与待审提案工具
 │   │   ├── scheduler/        计划任务调度
 │   │   ├── backup/           备份、保留策略、OSS 客户端
 │   │   ├── notify/           邮件通知与 MFA
@@ -322,7 +322,8 @@ cd backend && .venv/bin/python scripts/data_health_check.py
 | `/api/books/{book_id}/print` | 打印模板、凭证 / 余额表 / 总账 / 明细账 / 报表的 `.html` 与 `.xlsx`、预览 |
 | `/api/reports` | 报表模板、设计与渲染、单元格、行列增删改、复制、模板导入 |
 | `/api/scheduler/tick` | 外部 cron 触发入口（HMAC 密钥校验） |
-| `/api/mcp` | MCP 只读服务（Streamable HTTP，stateless） |
+| `/api/mcp` | MCP 查询与提案服务（Streamable HTTP，stateless；无确认工具） |
+| `/api/books/{id}/mcp-proposals` | 本人提案列表、双栏详情、Web 密码确认及驳回 |
 | `/api/health`、`/api/ready` | 存活 / 就绪探针 |
 
 **接口文档在生产环境默认关闭** —— `/openapi.json` 不是一张无害的静态图，它是一份完整的路由表加每个字段的约束，等于主动告诉未授权方「这个系统有哪些入口、各自要什么」。开发环境可用 `/docs` 查看。
@@ -344,7 +345,7 @@ cd backend && .venv/bin/python scripts/data_health_check.py
 | 导入与发票 | `IMPORT_MAX_BYTES`、`IMPORT_MAX_VOUCHERS`、`INVOICE_STORAGE_DIR`、`INVOICE_OCR_*` |
 | 通知与 MFA | `SMTP_*`、`NOTIFY_*`、`ADMIN_MFA_*` |
 | 备份 | `OSS_*`、`BACKUP_ENABLED`、`BACKUP_KEEP_DAILY_DAYS`、`BACKUP_KEEP_WEEKLY_DAYS` |
-| MCP | `MCP_ENABLED`、`MCP_MAX_PAGE_SIZE`、`MCP_MAX_RANGE_MONTHS`、`MCP_MAX_CALLS_PER_HOUR` |
+| MCP | `MCP_ENABLED`、`MCP_MAX_PAGE_SIZE`、`MCP_MAX_RANGE_MONTHS`、`MCP_MAX_CALLS_PER_HOUR`、`MCP_WRITE_PROPOSALS_ENABLED`、`MCP_REVIEW_BASE_URL` |
 | 跨源（动静分离） | `CORS_ALLOW_ORIGINS`（**默认空 = 不开 CORS**；只有前端与 API 不同源时才配） |
 
 生产环境的配置校验是 **fail-closed**：缺关键项或仍在用默认密钥就拒绝启动。开发环境用 `APP_ENV=dev` 跳过。
@@ -416,9 +417,11 @@ cd backend && .venv/bin/python scripts/data_health_check.py
 
 ---
 
-## 九、MCP 只读数据服务
+## 九、MCP 财务数据服务
 
-挂载在 `/api/mcp`，Streamable HTTP（stateless），供外部 AI agent 查账。
+挂载在 `/api/mcp`，Streamable HTTP（stateless），供外部 AI agent 查账及提出待审修改。
+
+**原查询保持只读，新增/修改凭证只能提交提案，不能由 AI 执行。** 用户必须打开本站审核链接，以本人 Web 身份核对双栏预览并重新输入当前密码，确认后才保存为未记账凭证。既有令牌的提案能力默认关闭。
 
 | 分组 | 工具 |
 | --- | --- |
@@ -426,8 +429,13 @@ cd backend && .venv/bin/python scripts/data_health_check.py
 | 明细 | `search_vouchers`、`latest_payment`、`check_period_payments`、`ledger_balance`、`list_fund_sources`、`get_fund_line` |
 | 分析 | `income_expense_trend`、`render_report` |
 | 资金卡对账 | `get_shared_card_ledger_line`、`get_shared_card_candidates`、`reconcile_shared_card` |
+| 待审修改 | `propose_voucher_changes`、`get_change_proposal` |
 
-服务是**只读**的：令牌在 `/api/system/mcp-tokens` 签发与轮换，有调用频次上限、单次最大页数、最大查询月数、语句超时，并记录审计日志。
+管理员可在 `/api/system/mcp-tokens` 签发、轮换和吊销令牌；本人在“外部拓展”管理自己的密钥及提案能力。有调用频次上限、单次最大页数、最大查询月数、语句超时，并记录审计日志。
+
+受控写入的启用条件：配置 `MCP_WRITE_PROPOSALS_ENABLED=true`、可信的 `MCP_REVIEW_BASE_URL`（生产使用 HTTPS），并由用户复核当前密码显式开启本人密钥的提案权限。首期每张提案只属于一个账套、一个期间，最多 20 个动作、200 条分录，30 分钟有效；整批保存或整批回滚。链接可以重复查看，但确认、驳回或到期后不能再执行；链接不代替登录授权。来源令牌停用、吊销、轮换或权限撤回会阻止旧待审提案执行。关闭全局开关同时停止新提案与待审确认，不反向撤销已确认的业务。
+
+修改前用 `search_vouchers` 显式包含未记账凭证及分录，携带返回的 `version` 提案；超时必须使用原 `idempotency_key` 恢复，不换键重做。`get_change_proposal` 用于查询状态和正式回执，不是继续执行入口。任意 SQL、删除、记账、结账、科目维护和跨期搬迁不在首期开放范围。设计及验收契约见 [MCP 受控写入方案](docs/MCP受控写入方案_20261114.md)。
 
 工具返回面向 agent 做了瘦身：`search_vouchers` 默认只给凭证头和合计（看分录时传
 `include_entries=true`），`ledger_balance` 可按

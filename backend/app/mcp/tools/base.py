@@ -88,6 +88,21 @@ READ_ONLY_ANNOTATIONS = ToolAnnotations(
     open_world_hint=False,
 )
 
+#: **提案类**工具的注解。
+#:
+#: ``read_only_hint`` **是 False** —— 提案工具会写一行提案记录（业务数据不动，
+#: 但它确实落库了）。把它标成只读是撒谎：客户端据此决定要不要弹写操作确认，
+#: 而「保存提案」本来就该被当成一次写操作对待。
+#:
+#: ``idempotent_hint`` 仍是 True —— 同一个幂等键重复提交返回**同一张**提案，
+#: 不会产生第二张。
+PROPOSAL_ANNOTATIONS = ToolAnnotations(
+    read_only_hint=False,
+    destructive_hint=False,
+    idempotent_hint=True,
+    open_world_hint=False,
+)
+
 #: 有些客户端（当前已知 Hermes）会丢掉 initialize 的 instructions，但工具
 #: 描述会随 tools/list 一起进入模型上下文。把回答方式挂在这里，才不依赖客户
 #: 端是否实现 optional 的 instructions 字段。
@@ -121,6 +136,25 @@ def add_readonly_tool(server, fn, *, name: str, title: str,
     「按年度、科目、日期检索凭证」。工具照常工作、测试照常通过，只有 agent
     拿到的是残缺说明 —— 这类漂移必须从结构上堵死，不能靠人记得同步。
     """
+    _register_tool(server, fn, name=name, title=title, description=description,
+                   annotations=READ_ONLY_ANNOTATIONS)
+
+
+def add_proposal_tool(server, fn, *, name: str, title: str,
+                      description: Optional[str] = None) -> None:
+    """注册一个**提案类**工具（落库的是提案元数据，不是业务数据）。
+
+    与 :func:`add_readonly_tool` **只有一处不同**：注解不是只读。说明的
+    同源校验是同一套（见那个函数的说明）。
+    """
+    _register_tool(server, fn, name=name, title=title, description=description,
+                   annotations=PROPOSAL_ANNOTATIONS)
+
+
+def _register_tool(server, fn, *, name: str, title: str,
+                   description: Optional[str],
+                   annotations: ToolAnnotations) -> None:
+    """注册工具的共同部分：说明同源校验 + 挂上去。"""
     doc = fn.__doc__ or ""
     if description is not None and description != doc:
         raise ValueError(
@@ -131,8 +165,9 @@ def add_readonly_tool(server, fn, *, name: str, title: str,
     server.add_tool(
         fn, name=name, title=title,
         description=f"{doc}\n\n回答要求：{AGENT_ANSWER_GUIDE}",
-        annotations=READ_ONLY_ANNOTATIONS,
+        annotations=annotations,
     )
+
 
 #: 一次工具调用期间的上下文。线程局部 —— SDK 在工作线程里跑同步工具，
 #: 整个调用过程都在同一个线程内。
@@ -433,9 +468,11 @@ def _call_args(kwargs: dict) -> dict:
 
 
 __all__ = [
-    "BookId", "IncludeUnposted", "ModelT", "Page", "PageSize", "PeriodCode",
+    "BookId", "IncludeUnposted", "ModelT", "PROPOSAL_ANNOTATIONS", "Page",
+    "PageSize", "PeriodCode",
     "READ_ONLY_ANNOTATIONS", "RequiredYear", "SubjectId", "SubjectKeyword",
-    "ToolContext", "Year", "add_readonly_tool", "current_tool_context",
+    "ToolContext", "Year", "add_proposal_tool", "add_readonly_tool",
+    "current_tool_context",
     "envelope", "mcp_tool", "principal_of", "request_id_of", "require_book",
     "tool_context",
 ]

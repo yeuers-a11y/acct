@@ -136,6 +136,12 @@
     </div>
 
     <main class="content">
+      <!-- 别的标签页 / 别的浏览器改了这本账：**不重挂页面**（编辑中的稿子不能丢），
+           只提示一句。只读页由「切回前台」那套事件自己原地重取；编辑页保留
+           输入，保存时仍按服务端版本校验（409 走原来的冲突提示）。 -->
+      <el-alert v-if="externalChangeNotice" type="warning" show-icon class="external-change-alert"
+                title="这本账的数据已在别处发生变化：只读页会自动取新；正在编辑的内容不会被覆盖，保存时会按服务端版本校验。"
+                @close="externalChangeNotice = false" />
       <PageSkeleton v-if="showRouteSkeleton" />
       <!-- 数据还在路上时，这一层**不能 display:none**（见 main.css 里 .route-page 的说明）。
            v-show 就是 display:none：那一藏，整棵子树没有布局盒，
@@ -171,6 +177,8 @@ import { landingOf, menuKeyOf, visibleNav } from '@/router/nav'
 import { prefetchRouteChunk } from '@/utils/routePrefetch'
 import { bookSelectOptions, pushTap, resetTaps } from '@/utils/bookListSlot'
 import { FOREGROUND_REFRESH_EVENT } from '@/composables/useForegroundRefresh'
+import { useDataVersionWatch } from '@/composables/useDataVersionWatch'
+import { EXTERNAL_CHANGE_EVENT } from '@/utils/bookChangeBroadcast'
 import { pluginEntries } from '@/plugins/runtime'
 import MfaReauthDialog from '@/components/MfaReauthDialog.vue'
 import PageSkeleton from '@/components/PageSkeleton.vue'
@@ -191,6 +199,8 @@ const routeDataLoading = ref(false)
 const showRouteSkeleton = computed(() => routeDataLoading.value || store.contextStatus === 'loading')
 const syncError = ref('')
 const syncErrorKey = ref('')
+/** 别处改了这本账（跨标签页通知 / 版本轮询）—— 顶部提示条，编辑页不重挂。 */
+const externalChangeNotice = ref(false)
 const pendingInitialQueries = new Set()
 let routeLoadGeneration = 0
 let routeLoadTimer = null
@@ -566,6 +576,24 @@ onMounted(() => {
   void store.bootstrap().catch(() => {})
   window.addEventListener('focus', refreshReadOnlyRoute)
   document.addEventListener('visibilitychange', onVisibilityChange)
+  window.addEventListener(EXTERNAL_CHANGE_EVENT, onExternalChange)
+})
+
+/** 外部变更提示：编辑页不重挂、不丢稿，只让人知道「源数据已经变了」。 */
+function onExternalChange(event) {
+  const changed = Number(event?.detail?.bookId) || 0
+  if (changed && store.bookId && changed !== store.bookId) return
+  externalChangeNotice.value = true
+}
+
+// 跨浏览器（不是本机其他标签页）的变更：只读列表 / 报表页做最小版本轮询
+// （报表页订的是 EXTERNAL_CHANGE_EVENT，不在「切回前台」白名单里 ——
+//  它可能是正在编辑公式的设计模式）。端点还没上时轮询自己停掉，不刷错误。
+const READ_ONLY_VERSION_ROUTES = new Set([
+  'vouchers', 'balance', 'general-ledger', 'detail-ledger', 'audit', 'reports', 'report-view',
+])
+useDataVersionWatch(() => store.bookId, {
+  enabled: () => READ_ONLY_VERSION_ROUTES.has(route.name),
 })
 
 function onVisibilityChange() {
@@ -575,6 +603,7 @@ function onVisibilityChange() {
 onUnmounted(() => {
   window.removeEventListener('focus', refreshReadOnlyRoute)
   document.removeEventListener('visibilitychange', onVisibilityChange)
+  window.removeEventListener(EXTERNAL_CHANGE_EVENT, onExternalChange)
   clearTimeout(routeLoadTimer)
   stopQueryTracking()
 })

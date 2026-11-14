@@ -25,26 +25,36 @@ const ISO = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2}))?(?:\.\d+)?(
 const pad = n => String(n).padStart(2, '0')
 
 /**
+ * ISO 时间串 → UTC 毫秒（认后端那种 6 位微秒与可选时区）。
+ *
+ * 认不出来返回 null —— 调用方据此决定「原样显示」还是「算剩余时间」。
+ * 与 {@link formatDateTime} 用同一个正则、同一套偏移换算，两处不会分叉。
+ */
+export function dateTimeMs(value) {
+  const parts = ISO.exec(String(value ?? '').trim())
+  if (!parts) return null
+  const [, year, month, day, hour, minute, second, zone] = parts
+  const offsetMinutes = !zone || zone.toUpperCase() === 'Z'
+    ? 0
+    : (zone[0] === '-' ? -1 : 1) *
+      (Number(zone.slice(1, 3)) * 60 + Number(zone.slice(-2)))
+  const utc = Date.UTC(
+    Number(year), Number(month) - 1, Number(day),
+    Number(hour), Number(minute), Number(second || 0),
+  )
+  return utc - offsetMinutes * MINUTE
+}
+
+/**
  * @param {string|null|undefined} value 后端返回的 ISO 时间串
  * @param {{seconds?: boolean}} [options] seconds=false 时只到分钟
  * @returns {string} 北京时间；无法解析时原样返回，认不出来就不要显示空白
  */
 export function formatDateTime(value, options = {}) {
   if (value === null || value === undefined || value === '') return ''
-  const parts = ISO.exec(String(value).trim())
-  if (!parts) return String(value)
-
-  const [, year, month, day, hour, minute, second, zone] = parts
-  const offsetMinutes = !zone || zone.toUpperCase() === 'Z'
-    ? 0
-    : (zone[0] === '-' ? -1 : 1) *
-      (Number(zone.slice(1, 3)) * 60 + Number(zone.slice(-2)))
-
-  const utc = Date.UTC(
-    Number(year), Number(month) - 1, Number(day),
-    Number(hour), Number(minute), Number(second || 0),
-  )
-  const beijing = new Date(utc - offsetMinutes * MINUTE + CN_OFFSET)
+  const ms = dateTimeMs(value)
+  if (ms === null) return String(value)
+  const beijing = new Date(ms + CN_OFFSET)
 
   const date = `${beijing.getUTCFullYear()}-${pad(beijing.getUTCMonth() + 1)}-${pad(beijing.getUTCDate())}`
   const clock = `${pad(beijing.getUTCHours())}:${pad(beijing.getUTCMinutes())}`

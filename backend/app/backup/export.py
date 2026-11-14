@@ -46,13 +46,16 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any, Iterator, Optional
 
-from sqlalchemy import func, select, text
+from sqlalchemy import func, select, text, update
 from sqlalchemy.orm import Session
 
 from app.core.schema_version import BACKEND_ROOT
 
-from app.models import SCOPE_BOOK, SCOPE_SYSTEM
+from app.models import McpProposal, SCOPE_BOOK, SCOPE_SYSTEM
 from app.models.base import Base
+# 状态常量**按模块取**：``app.models`` 里同名常量有好几份（mfa 的
+# ``STATUS_PENDING`` 会盖掉提案的那一份），从包上取等于赌它们字面量相同。
+from app.models.mcp_proposal import STATUS_PENDING, STATUS_REVOKED
 
 FORMAT = "cwq-book-backup"
 
@@ -979,7 +982,38 @@ def restore(db: Session, path: Path, *, dry_run: bool = False,
             counts[table.name] = len(payloads)
             _reset_sequence(db, table)
 
+    # **恢复出来后，旧审核链接一律不可执行**（方案 §8）。
+    # 与数据在同一个事务里：恢复失败就一起回滚；成功则旧预览立刻作废。
+    _revoke_pending_proposals(db, data["header"])
+
     return counts
+
+
+def _revoke_pending_proposals(db: Session, header: dict) -> None:
+    """把待审 MCP 提案批量置为 ``REVOKED``。
+
+    * 全库恢复（``SCOPE_SYSTEM``）作用于全部待审提案 —— 恢复后的库不再是
+      提案提出时那个库，旧链接当然不能再落账；
+    * 单账套恢复只作废目标账套的。
+
+    表还不存在（只跑过更早 revision 的存量库）时跳过 —— 与恢复流程里其他
+    「护栏可能还没装上」的判据同一分寸。
+    """
+    if db.scalar(text("SELECT to_regclass('mcp_proposal')")) is None:
+        return
+    condition = McpProposal.status == STATUS_PENDING
+    if header.get("scope") == SCOPE_BOOK and header.get("book_id") is not None:
+        condition = condition & (McpProposal.book_id == int(header["book_id"]))
+    db.execute(
+        update(McpProposal)
+        .where(condition)
+        .values(
+            status=STATUS_REVOKED,
+            decided_at=func.now(),
+            error={"code": "restore",
+                   "message": "备份恢复后旧提案作废，请重新提交"},
+        )
+    )
 
 
 def _reset_sequence(db: Session, table) -> None:

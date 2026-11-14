@@ -86,6 +86,25 @@ MCP 令牌是**永不过期的永久读凭据**。会话令牌是可以被拿走
 **全部删除**（``DELETE /api/mcp-tokens``）—— 那就是文档里说的「改密后的
 标准处置」。
 
+### 提案能力：给 AI 的**写入口**，仍要本人网页确认
+
+``PATCH /api/mcp-tokens/{id}/proposal-permission`` 开关一枚密钥的
+「提出修改提案」能力（``can_propose_changes``）。**这不是「让 AI 改账」** ——
+它让 AI 能**起草**一张待审提案，而提案落到业务数据要本人登录网页、
+左右对照、复核密码确认。所以：
+
+* 新签发的密钥**默认关闭**，既有密钥升级后仍是只读；
+* 轮换时新密钥**显式继承**旧密钥的能力位（``mcp_auth.rotate_token``），
+  而进了宽限期的旧密钥**不能再提提案**（只保留查询能力）；
+* 全局紧急开关 ``mcp_write_proposals_enabled`` 关着时，即使令牌能力开着
+  也提不了提案 —— 开关拒绝的是「提案」本身，不只是把界面藏起来；
+* 两侧都要复核当前密码（开启 = 给出写入口，关闭 = 收回写入口）。
+
+与「管理动作不留痕」**不同**：开关提案能力**写审计**
+（``mcp.token.proposal_permission``）。那条「不留痕」的口径针对的是
+**处置一枚私人凭据**；而这里是「本人把这枚凭据的写能力打开了」，它是
+审计里唯一能回答「什么时候给了 AI 改账的入口」的那一行。
+
 ### 管理动作不留痕，但读取审计一条不少
 
 令牌永不过期 ⇒ 处置是唯一安全阀 ⇒ **读取**必须可查：每一次 MCP 调用都写
@@ -104,7 +123,8 @@ from sqlalchemy.orm import Session
 from app.accounting.audit_helper import log
 from app.core.config import settings
 from app.core.db import get_db
-from app.core.deps import get_current_user, verify_current_password
+from app.core.deps import (get_current_user, raise_gate_failure,
+                           verify_current_password)
 from app.models import McpToken, SysUser
 
 from app.mcp import auth as mcp_auth
@@ -139,6 +159,18 @@ class CreateIn(BaseModel):
         return v
 
 
+class ProposalPermissionIn(BaseModel):
+    """开启 / 关闭一枚密钥的「提出修改提案」能力。
+
+    **两侧都要当前密码**：开启是**给出写能力**（AI 从此可以起草改账方案），
+    关闭是**收回写能力** —— 收回也要密码，是因为拿走密码就能关掉别人（或
+    AI 自己）的写能力，不是安全阀，而是另一种干预。
+    """
+
+    enabled: bool
+    password: str = Field(min_length=1, max_length=256)
+
+
 def _token_view(db: Session, row: McpToken) -> dict:
     """一枚令牌的出参形状（**永远不含明文**，明文不落库，回不出来的）。
 
@@ -152,6 +184,13 @@ def _token_view(db: Session, row: McpToken) -> dict:
         "status": state["status"],
         "enabled": state["enabled"],
         "in_grace": state["in_grace"],
+        #: 这枚密钥能不能**提出**修改提案（业务数据仍然要本人网页确认才变）。
+        #: **默认关闭**：既有令牌升级后仍是只读，新签发的也默认关闭。
+        "can_propose_changes": bool(getattr(row, "can_propose_changes", False)),
+        #: 全局开关（部署配置）。关着的时候，即使令牌能力开了也提不了提案 ——
+        #: 这是**全局紧急开关**，它拒绝的是「提案」本身，不只是把界面藏起来。
+        "proposals_enabled": bool(
+            getattr(settings, "mcp_write_proposals_enabled", False)),
         "created_by": row.created_by,
         "created_at": row.created_at.isoformat() if row.created_at else None,
         "updated_at": row.updated_at.isoformat() if row.updated_at else None,
@@ -217,7 +256,7 @@ def create_my_token(payload: CreateIn, db: Session = Depends(get_db),
     if not gate["ok"]:
         _audit_gate_failure(db, user, payload.name, gate)
         db.commit()
-        _raise_gate_failure(gate)
+        raise_gate_failure(gate)
 
     # ---- 2. 上限 ------------------------------------------------------
     # 令牌永不过期 ⇒ 「能铸出多少枚永久凭据」必须有界。否则一枚被偷走的
@@ -240,6 +279,58 @@ def create_my_token(payload: CreateIn, db: Session = Depends(get_db),
     # 明文只在这里出现。
     view["token"] = plain
     return view
+
+
+@router.patch("/{token_id}/proposal-permission")
+def set_proposal_permission(token_id: int, payload: ProposalPermissionIn,
+                            db: Session = Depends(get_db),
+                            user: SysUser = Depends(get_current_user)):
+    """开启 / 关闭**本人**某枚密钥的「提出修改提案」能力。
+
+    **这是「让 AI 能起草改账方案」的那道开关，不是「让 AI 能改账」** ——
+    提案本身不改任何业务数据，执行要本人登录网页、左右对照、复核密码确认。
+
+    **两侧都复核当前密码**（与签发密钥同一道闸、同一套失败计数与锁定阶梯）：
+    会话令牌可以被拿走，而「开启提案能力」是给这枚永久凭据加一条写路径 ——
+    没有密码这道关，拿到会话令牌的人就能替本人把它打开。关掉也要密码，
+    是因为它同样是对本人授权的干预。
+
+    **失败计数必须提交**（``db.commit()``）：慢口令校验发生在任何业务写入
+    之前，失败计数不能随业务事务回滚被抹掉 —— 否则「猜密码」就没有代价。
+
+    **只对还能用的密钥开启**：已吊销（含宽限期内）或已停用的密钥不能开启；
+    **关闭任何状态都允许**（收回能力不该被卡住）。
+    """
+    row = _my_token(db, token_id, user)
+
+    # ---- 1. 复核「当前密码」 -------------------------------------------
+    gate = verify_current_password(db, user, payload.password)
+    if not gate["ok"]:
+        _audit_gate_failure(db, user, row.name, gate,
+                            action="mcp.token.proposal_permission_denied")
+        db.commit()
+        raise_gate_failure(gate)
+
+    # ---- 2. 已失效的密钥不能开启 ---------------------------------------
+    if payload.enabled and (row.revoked_at is not None or not row.enabled):
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            "该密钥已吊销或已停用，不能开启提案能力；请签发一枚新密钥")
+
+    # ---- 3. 落库 ------------------------------------------------------
+    row.can_propose_changes = bool(payload.enabled)
+    # **成功也留痕**：与「密钥生命周期不留痕」不同 —— 这里记的不是处置一枚
+    # 私人凭据，而是「本人把这枚凭据的写能力打开了/关上了」。它是审计里唯一
+    # 能回答「什么时候给了 AI 改账的入口」的那一行。
+    log(db, action="mcp.token.proposal_permission", entity="mcp_token",
+        entity_id=row.id, user=user,
+        detail=(f"{'开启' if payload.enabled else '关闭'} MCP 密钥「{row.name}」"
+                "的提案能力"),
+        after={"name": row.name,
+               "can_propose_changes": bool(payload.enabled)})
+    db.commit()
+    db.refresh(row)
+    return _token_view(db, row)
 
 
 @router.delete("/{token_id}")
@@ -283,7 +374,8 @@ def delete_all_my_tokens(db: Session = Depends(get_db),
 
 # --------------------------------------------------------------------- 闸门
 
-def _audit_gate_failure(db: Session, user: SysUser, name: str, gate: dict) -> None:
+def _audit_gate_failure(db: Session, user: SysUser, name: str, gate: dict,
+                        *, action: str = "mcp.token.self_issue_denied") -> None:
     """「当前密码」没过 —— 留痕。
 
     **为什么失败留痕、而成功不留**：这一条记的不是「密钥的生命周期」，
@@ -293,36 +385,14 @@ def _audit_gate_failure(db: Session, user: SysUser, name: str, gate: dict) -> No
 
     成功的签发**不留痕**（那正是「处置方式：删掉记录，不留管理痕迹」
     那条口径要说的）。
+
+    ``action`` 由调用方给：签发密钥与开关提案能力是两件事，审计里要分得开
+    （否则复盘时「有人在试口令」会指向错误的动作）。
     """
-    log(db, action="mcp.token.self_issue_denied", entity="mcp_user",
+    log(db, action=action, entity="mcp_user",
         entity_id=user.id, user=user,
-        detail=f"本人签发 MCP 密钥被拒（当前密码未通过）：{name}",
+        detail=f"本人操作 MCP 密钥被拒（当前密码未通过）：{name}",
         after={"name": name, "reason": gate.get("reason", "")})
 
 
-def _raise_gate_failure(gate: dict) -> None:
-    """把闸门的结论翻成 HTTP 响应。
-
-    **文案与状态码与「自助改密码」那一条逐字一致** —— 同一个账号、同一个
-    错法，在两个界面上给出两套说法会让人以为自己撞上了另一个系统的规则。
-    """
-    reason = gate.get("reason")
-    left = int(gate.get("left_seconds") or 0)
-    if reason == "hard_locked":
-        raise HTTPException(423, f"账号已锁定，请 {left // 60 + 1} 分钟后再试")
-    if reason == "delayed":
-        raise HTTPException(429, f"连续验证失败次数过多，请 {left} 秒后重试",
-                            headers={"Retry-After": str(left)})
-    locked = gate.get("locked") or {}
-    if locked.get("hard"):
-        raise HTTPException(
-            423,
-            f"当前密码不正确，且账号已被锁定 {locked['minutes']} 分钟"
-            f"（第 {locked['level']} 轮）：请联系管理员解锁或稍后再试")
-    if locked:
-        raise HTTPException(429, f"当前密码不正确，请 {locked['seconds']} 秒后再试",
-                            headers={"Retry-After": str(locked["seconds"])})
-    raise HTTPException(400, "当前密码不正确")
-
-
-__all__ = ["CreateIn", "router"]
+__all__ = ["CreateIn", "ProposalPermissionIn", "router"]

@@ -49,3 +49,21 @@ export const createMyToken = (payload) =>
  */
 export const deleteMyToken = (id) =>
   http.delete(`/mcp-tokens/${id}`).then(r => r.data)
+
+/**
+ * 开启 / 关闭一枚密钥的「提出修改提案」能力（`can_propose_changes`）。
+ *
+ * **这不是「让 AI 改账」**：它让 AI 能**起草**一张待审提案；提案要本人登录
+ * 网页、左右对照、复核密码确认之后才会落到业务数据。**默认关闭**。
+ *
+ * **必须带当前密码**（开启和关闭都要）：会话令牌可以被拿走，而「打开写入口」
+ * 是给这枚永久凭据加一条写路径 —— 没有密码这道关，拿到会话令牌的人就能替
+ * 本人把它打开。后端与签发密钥共用同一套失败计数与锁定阶梯。
+ *
+ * 返回这枚密钥的最新视图（含 `can_propose_changes` 与顶层 `proposals_enabled`
+ * —— 后者是**全局**开关，关着时即使令牌能力开着也提不了提案）。
+ */
+export const setTokenProposalPermission = (id, { enabled, password }) =>
+  http
+    .patch(`/mcp-tokens/${id}/proposal-permission`, { enabled, password })
+    .then(r => r.data)

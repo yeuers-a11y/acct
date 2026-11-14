@@ -426,6 +426,12 @@ def rotate_token(db: Session, row: McpToken, *,
     不能再轮换 —— 否则 ``grace_until`` 一写，``verify_token`` 的两道检查
     全部通过，一枚已经处置掉的凭据就重新有效，吊销这道唯一的安全阀被绕过。
     要恢复访问请签发新令牌。
+
+    **「能不能提提案」的能力位**在这里**显式继承**（方案 §6.1）：轮换换的是
+    密钥，不是授权 —— 新密钥**默认只读**，但本人当初显式开过的那一枚的提案
+    能力要搬过去，而且是**显式**搬（不是碰巧继承）。反过来，旧令牌进了宽限期
+    就**不能再提提案**（见 :func:`require_propose_capability`）—— 宽限期只
+    保留**查询**能力。
     """
     if row.revoked_at is not None or not row.enabled:
         raise ValueError("该令牌已吊销或已停用，不能轮换；请直接签发一枚新令牌")
@@ -433,8 +439,72 @@ def rotate_token(db: Session, row: McpToken, *,
     row.revoked_at = now_utc()
     row.grace_until = now_utc() + timedelta(days=grace_days)
     db.flush()
-    return issue_token(db, user=db.get(SysUser, row.user_id), name=row.name,
-                       created_by=created_by)
+    new_row, plain = issue_token(db, user=db.get(SysUser, row.user_id),
+                                 name=row.name, created_by=created_by)
+    # **显式继承**。``getattr`` 的兜底是「列还没落时按关闭处理」—— 提案能力
+    # 默认必须是关的，缺列时静默放行才是事故。
+    new_row.can_propose_changes = bool(getattr(row, "can_propose_changes", False))
+    db.flush()
+    return new_row, plain
+
+
+def token_can_propose(db: Session, token_id: Optional[int],
+                      owner_user_id: int) -> bool:
+    """这枚令牌**现在**能不能提修改提案 —— **判据只有这一份**（方案 §6.1）。
+
+    令牌存在、``enabled``、**未被吊销**、**不在轮换宽限期内**、
+    ``can_propose_changes`` 为真，**且绑定用户仍是有效账号**。
+
+    比 ``verify_token`` 更严 —— 那个允许轮换后的宽限期令牌继续
+    **查询**；但宽限期只保留原查询能力，不能新提案，也不能执行旧提案。
+
+    **为什么连 owner 与用户有效性一起判**：提案是「本人」的事 ——
+    令牌易主（换人绑定）或者本人已被停用，都不该再能提、能执行。
+    领域层（``accounting/mcp_proposals``）与 MCP 前置筛调的是**同一个**函数。
+    """
+    if token_id is None:
+        return False
+    row = db.get(McpToken, token_id)
+    if row is None or row.user_id != owner_user_id:
+        return False
+    if not row.enabled or row.revoked_at is not None or row.grace_until is not None:
+        return False
+    if not getattr(row, "can_propose_changes", False):
+        return False
+    user = db.get(SysUser, row.user_id)
+    return user is not None and bool(user.active)
+
+
+def require_propose_capability(db: Session, principal: McpPrincipal) -> McpToken:
+    """这枚令牌**现在**能不能提修改提案。
+
+    **判据只有这一份**（方案 §6.1），实现在 :func:`token_can_propose` ——
+    MCP 前置筛与领域层（``accounting/mcp_proposals``）调的是同一个函数，
+    不是两份写法相同的代码。
+
+    **为什么宽限期也不行**：宽限期是**轮换**的语义 —— 旧密钥在宽限期内仍可
+    **查询**（免得 agent 换密钥时断线），但它已经不是本人现在在用的那枚凭据
+    了。让它继续能提提案，等于「换密钥」没有真正收回旧密钥的写能力。
+
+    **为什么放在这里**：MCP 侧要有一道 fail-closed **前置筛** —— 权威判据在
+    领域层（``accounting/mcp_proposals``），但前置筛保证「宽限期里的旧令牌」
+    在链路最前面就被挡住。
+    """
+    row = db.get(McpToken, principal.token_id)
+    # 分情况给可读的原因（只影响文案）；最终判据是下面那一条。
+    if row is not None and row.user_id == principal.user_id:
+        if not row.enabled:
+            raise McpForbiddenError("该 MCP 密钥当前不能提出修改提案")
+        if row.revoked_at is not None or row.grace_until is not None:
+            raise McpForbiddenError(
+                "该 MCP 密钥已被吊销或处于轮换宽限期内，不能提出修改提案")
+        if not getattr(row, "can_propose_changes", False):
+            raise McpForbiddenError(
+                "该 MCP 密钥没有「提出修改提案」的能力"
+                "（请本人在「外部拓展」页为这枚密钥开启）")
+    if not token_can_propose(db, principal.token_id, principal.user_id):
+        raise McpForbiddenError("该 MCP 密钥当前不能提出修改提案")
+    return row
 
 
 def revoke_token(db: Session, row: McpToken) -> None:
@@ -525,6 +595,7 @@ __all__ = [
     "active_token_count", "books_of_user", "check_rate_limit", "delete_token",
     "delete_user_tokens", "digest_matches", "extract_bearer", "generate_token",
     "issue_token", "now_utc", "require_book", "require_book_access",
+    "require_propose_capability",
     "reset_rate_limits", "revoke_token", "revoke_user_tokens", "rotate_token",
     "token_digest", "token_state", "unused_days", "verify_token",
 ]

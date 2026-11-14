@@ -715,6 +715,27 @@ class Settings(BaseSettings):
     # 15000 留给冷缓存下的慢查询。
     mcp_statement_timeout_ms: int = 15000
 
+    # ------------------------------------------------ MCP 受控写入（提案）
+    #
+    # **总开关，默认关。** 打开之后 MCP 侧才多出「提交修改提案 / 查询提案」
+    # 两个只读之外的入口；而**执行仍然只属于用户本人的 Web 会话** ——
+    # 令牌永远没有确认能力。关掉时新提案与待审确认一并拒绝（不是只藏工具）。
+    #
+    # 为什么默认关而不是像 ``mcp_enabled`` 那样默认开：这一面会让 AI 起草
+    # **账务变更**。哪怕最终要人点确认，它也是一个全新的写路径 —— 新写路径
+    # 默认关闭、显式灰度，是本仓一贯的分寸（对照 ``plugin_enabled``）。
+    mcp_write_proposals_enabled: bool = False
+
+    # 审核链接的**可信站点根地址**（如 ``https://cwq.example.com``）。
+    #
+    # 链接只由它 + ``/#/mcp-review/{id}?book_id={book_id}`` 拼出来，
+    # **不接受模型传入的 URL，也不信任请求的 Host 头** —— 否则 agent 就能
+    # 把一个伪造站点的链接塞给用户。必须是 HTTPS（本机 localhost 除外）。
+    #
+    # 留空 = 功能虽开着也无法生成链接：``create_proposal`` 会明确拒绝，
+    # 而不是回一个空链接让人点。
+    mcp_review_base_url: str = ""
+
     # 发票原件与解析结果的本地留存目录。数据库只保存相对文件名，便于迁移部署。
     invoice_storage_dir: str = "data/invoices"
     # 银行对账单原件的本地留存目录。**与发票原件分开存** ——

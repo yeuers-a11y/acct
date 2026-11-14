@@ -375,6 +375,7 @@
 
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { useExternalChange } from '@/composables/useExternalChange'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
@@ -1159,6 +1160,12 @@ function onTemplateChange(id) {
   dirtyKeysReset()
   load()
 }
+
+// 别处改了这本账：**原地重取**，并保留正在改的公式（keepDirty=true）——
+// 报表页可能是编辑中的设计模式，重挂整页会把没保存的公式冲掉。
+useExternalChange((detail) => {
+  if (!detail.bookId || Number(detail.bookId) === Number(store.bookId)) void load(true)
+})
 const printVisible = ref(false)
 const printPath = computed(() => `/books/${store.bookId}/print/report.html`)
 /**

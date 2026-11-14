@@ -43,7 +43,11 @@ from app.models.base import Base, TimestampMixin
 
 
 class McpToken(Base, TimestampMixin):
-    """外部 AI agent 接入用的**只读**服务令牌。"""
+    """外部 AI agent 接入用的服务令牌（默认只读）。
+
+    ``can_propose_changes`` 打开后，它仍然**写不了业务数据** —— 只能提交
+    ``mcp_proposal`` 待审提案，执行权只属于用户本人的 Web 会话。
+    """
 
     __tablename__ = "mcp_token"
     __table_args__ = (
@@ -85,6 +89,18 @@ class McpToken(Base, TimestampMixin):
     #: 在未来（此时仍可用）。
     revoked_at: Mapped[Optional[datetime]] = mapped_column(
         DateTime(timezone=True), nullable=True, default=None)
+
+    #: **能不能提交「未记账凭证的修改提案」**（默认关，既有令牌升级后仍为关）。
+    #:
+    #: 它**不是**写业务数据的权限：有它也只是能往 ``mcp_proposal`` 写一份待审
+    #: 提案，业务数据仍要用户本人在网页上复核当前密码后才落库。它也不是
+    #: ``book_scope`` —— 创建提案仍然要求绑定用户对该账套有当前写角色。
+    #:
+    #: 单独一列而不是复用 ``enabled``：``enabled`` 是「这枚令牌还能不能用」的
+    #: 总开关，关掉等于连查询都停；而本列只关「提案」这一件事，查询照旧。
+    #: 关闭一枚令牌的提案能力不该把它的只读用途一起废掉。
+    can_propose_changes: Mapped[bool] = mapped_column(
+        Boolean, default=False, nullable=False, server_default="false")
 
     #: 每次成功调用更新。管理面用它算 ``unused_days``，让管理员一眼看出
     #: 哪些令牌是僵尸、哪些还在被外部 agent 使用。
