@@ -14,6 +14,65 @@
 
 ---
 
+## 2026-11-14 · 生产机 43.138.178.174（MCP 受控写入：`e330b96`）
+
+**上的是什么**：MCP 从「只读」扩到「AI 只能提提案」，落库必须由本人在网页上双栏复核、再输当前密码确认。新增迁移 `0055_mcp_proposals`（只加提案表，不动业务表）。**功能开关默认关**，上线本身不改变任何人的现有行为。
+
+**版本**：`e330b967936f568496c4a234dcd220767d4eb6f2`（分支 `master`，从 `feat/mcp-reviewed-writes` 快进；父提交 `0bd4ef6`）
+**产物**：本地构建，`dist-artifacts/`；三个归档双端 SHA256 通过，产物洁净性检查通过（411 / 334 / 35 个成员，无 AppleDouble）。
+
+| 产物 | 字节 | SHA256 |
+|---|---|---|
+| `cwq-backend-e330b967936f.tar.gz` | 7,760,234 | `59c5efe58d1c21fbe81f45ee5dc83367feb7597ab9481e1fcb7a07033a633bbf` |
+| `cwq-frontend-e330b967936f.tar.gz` | 1,556,257 | `30c6e912a5ed4cddda0b7b831ba27d796db653e21f71139d2e737ddecbccb54c` |
+| `cwq-deploy-e330b967936f.tar.gz` | 273,480 | `368fbebfcbb0448ce0d82b049ef7145c5d4a1d2da7efb9f041814ca7739674eb` |
+
+### 闸门（本地，全部在 `e330b96` 上跑）
+
+| 闸门 | 结果 |
+|---|---|
+| 后端全量 pytest（`PLUGIN_ENABLED=false`，`-n 2`） | **4838 passed / 10 skipped**，exit 0（445.9s） |
+| 前端 `node --test tests/*.test.mjs` | **347 pass / 0 fail** |
+| 前端 `npm run build` | 通过（brotli 预压缩 162 个文件） |
+| 文档三闸（regroup / toc / refs） | 全部命中，段号契约成立 |
+| `deploy/tests/test_deploy.sh` 沙箱演练 | **368 通过 / 0 失败** |
+| `plugin-browser` | **未跑**：插件不在产物里（走管理页单独安装），本次发布与插件无关 |
+| `docker` | **未跑**：要联网装依赖，离线环境跑不了 |
+
+本地 pytest 用 `-n 2` 而不是 `pytest.ini` 的 `-n 6`：本机测试库锁表只有 6400 条，`-n 6` 会在建库阶段 out of shared memory。
+
+### 发布过程
+
+投放走「本地出产物 → scp → `ARTIFACT_DIR`」那条路（ARCHITECTURE §11.19.5）。目标机先复核 SHA256，再从产物里取发布脚本，`setsid` 脱离 SSH 会话跑，输出落盘 `/root/deploy-e330b967936f.log`。
+
+| 时刻 | 事件 |
+|---|---|
+| 18:00:15 | 开始，取产物并比对发布脚本 sha256 |
+| 18:00:18 | 备份数据库 → 迁移 `0054_subject_parent_index` → `0055_mcp_proposals`，18:00:21 完成 |
+| 18:00:22 | 切后端与前端产物（`dist -> releases/dist-e330b967936f-20261114-180015`） |
+| 18:00:23 | 重启服务，18:00:27 `/api/health` 应答 |
+| 18:00:30 | 发布完成，退出码 **0**（全程 **15 秒**） |
+
+**发版窗口 0 个 502**：`/var/log/nginx/access.log` 在 18:00:15–18:00:31 之间**一条请求都没有**（那段时间线上只有爬虫的 301），所以这一次没有可统计的用户影响面。
+
+### 上线后核对
+
+- `/api/health` **200**（公网与 127.0.0.1 各一次）；`cwq-api.service` **active**。
+- `alembic current` → **`0055_mcp_proposals (head)`**；`mcp_proposal` 表存在、**0 行**；`mcp_token.can_propose_changes` 列在。
+- 前端产物里 `McpReviewView-*.js` / `.css` 已在 `dist/assets`；线上 `index.html` 引的 `index-Iq_7SqMh.js` 与本地构建同一份。
+- `POST /api/mcp` 与 `GET /api/books/1/mcp-proposals` 未登录都回 **401**（路由在位、鉴权生效）。
+
+### 已知问题 / 留给下一步
+
+- **功能是暗发布**：生产 `.env` 没有设 `MCP_WRITE_PROPOSALS_ENABLED` 与 `MCP_REVIEW_BASE_URL`，两者都走默认（关 / 空）。要真给用户用，得先设开关、再配审核链接的站点根地址（`https://acct.xins.live`），否则创建提案会被明确拒绝、不生成链接。
+- 记账 / 反记账不在本次范围：确认保存的是**未记账**凭证。
+- 提案过期只在读取时判断（`PENDING` + `expires_at` 过期即按 `EXPIRED` 呈现），没有定时清理任务。
+- 附单据张数已从审核页移除，AI 侧同步拒绝该字段（新增记 0、修改沿用原值）。上线前已冻结、仍在有效期内的旧提案里仍带着 AI 选过的张数，执行时会照旧写入。
+
+---
+
+---
+
 ## 2026-11-13 · 生产机 43.138.178.174（消 502 的第 1 步：socket 迁移 + 发 `e683c2a`）
 
 **一次做两件事**：先把生产机迁到 systemd socket 激活（**这一步自己产生 1 个 502** —— 它就是「对照组」），再在 socket 形态下发 master（**0 个 502**）。
