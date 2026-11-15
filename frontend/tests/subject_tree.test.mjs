@@ -519,6 +519,26 @@ t('剪枝保留命中的整棵子树与祖先路径', () => {
   assert.equal(pruned[0].children[0].children[0].code, '10020101', '命中项的子树要留着')
 })
 
+t('命中项的**下级**不命中时也留着（不然这一支点不开）', () => {
+  // 搜「费用」命中「销售费用」，而下级「广告费」「交通费」不含「费用」——
+  // 剪掉它们，��售费用这一行连 ▸ 都不画，人看到的就是「搜到了却看不到下级」
+  // （用户 2026-11-15 报，同一个毛病）。
+  const f = treeFns()
+  const T = [
+    { id: 1, code: '5601', name: '销售费用', level: 1, children: [
+      { id: 2, code: '560101', name: '广告费', level: 2, children: [] },
+      { id: 3, code: '560102', name: '交通费', level: 2, children: [] },
+    ] },
+    { id: 4, code: '6601', name: '管理费用', level: 1, children: [
+      { id: 5, code: '660101', name: '办公费', level: 2, children: [] },
+    ] },
+  ]
+  const pruned = f.pruneTree(T, '费用')
+  assert.deepEqual(pruned.map((n) => n.code), ['5601', '6601'], '两个命中项都要留着')
+  assert.deepEqual(pruned[0].children.map((n) => n.code), ['560101', '560102'],
+    '命中项的下级要留着 —— 不然这一支点不开')
+})
+
 console.log('== 模板上的展开绑定 ==')
 
 t('科目搜索只在回车后生效', () => {

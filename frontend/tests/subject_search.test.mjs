@@ -47,12 +47,12 @@ const code = (kw) => TREE.filter((s) => searchHitIds(TREE, kw).has(s.id)).map((s
  * 摊多深跟组件一样：指名的那条是第几级就摊到第几+1 级，
  * 指不出名来才退回 SEARCH_AUTO_DEPTH（只摊到第二级）。
  */
-const shown = (kw, expanded = new Set()) => {
-  const h = searchHitIds(TREE, kw)
-  const named = searchNamed(TREE, kw)
+const shown = (kw, expanded = new Set(), tree = TREE) => {
+  const h = searchHitIds(tree, kw)
+  const named = searchNamed(tree, kw)
   const autoDepth = named?.level ?? SEARCH_AUTO_DEPTH
   const out = []
-  const kidsOf = (id) => TREE.filter((s) => s.parent_id === id)
+  const kidsOf = (id) => tree.filter((s) => s.parent_id === id)
   const walk = (list, depth) => {
     for (const n of list) {
       if (h && !h.has(n.id) && !named?.childIds.has(n.id)) continue
@@ -62,7 +62,7 @@ const shown = (kw, expanded = new Set()) => {
       }
     }
   }
-  walk(TREE.filter((s) => s.parent_id == null), 0)
+  walk(tree.filter((s) => s.parent_id == null), 0)
   return out
 }
 
@@ -149,8 +149,117 @@ t('搜不到就是空集，不是 null', () => {
   assert.equal(searchHitIds(TREE, 'zzz').size, 0)
 })
 
-console.log('== 输入第几级，就显示到第几+1级 ==')
+console.log('== 命中的是上级科目时，它的下级也得看得见 ==')
 
+t('搜「费用」命中「销售费用」：下级不含关键词也得列出来', () => {
+  // 用户 2026-11-15 报：关键词命中了某个**非末级科目**，但它的子科目
+  // 没有相应关键词 —— 人点开它想挑一个子科目来记账，底下却是空的。
+  const T2 = [
+    { id: 1, code: '5601', name: '销售费用', parent_id: null },
+    { id: 2, code: '560101', name: '商品维修费', parent_id: 1 },
+    { id: 3, code: '560102', name: '广告费', parent_id: 1 },
+    { id: 4, code: '6601', name: '管理费用', parent_id: null }
+  ]
+  assert.deepEqual(shown('费用', new Set(), T2), [
+    '5601',
+    '  560101',
+    '  560102',
+    '6601'
+  ])
+})
+
+t('命中项的下级：点开上级才看得见的那一层，也照样留着', () => {
+  // 上级科目自己命中了（「应交」），它的两个下级都不命中 ——
+  // 人点 ▸ 摊开它时，两个下级都得在（销项税额不含「应交」）。
+  const T3 = [
+    { id: 1, code: '2221', name: '应交税费', parent_id: null },
+    { id: 2, code: '222101', name: '应交增值税', parent_id: 1 },
+    { id: 3, code: '22210101', name: '进项税额', parent_id: 2 },
+    { id: 4, code: '22210106', name: '销项税额', parent_id: 2 }
+  ]
+  assert.deepEqual(shown('应交', new Set(), T3), ['2221', '  222101'])
+  assert.deepEqual(shown('应交', new Set([2]), T3), [
+    '2221',
+    '  222101',
+    '    22210101',
+    '    22210106'
+  ])
+})
+
+t('编码前缀命中（搜「5001」）不因此把整条链摊开', () => {
+  // 下级也命中时，那一层加不加都一样 —— 面板不能因此推出几十行。
+  assert.deepEqual(shown('5001'), ['5001', '  500101'])
+})
+
+t('摊多深仍是 rowOpen 的规矩：孙子要人点 ▸ 才进面板', () => {
+  // 「留整棵子树」只管**许不允许被画**，画几行还是 autoDepth / ▸ 说了算 ——
+  // 面板不能因此推出几十行。
+  const T4 = [
+    { id: 1, code: '1001', name: '库存现金', parent_id: null },
+    { id: 2, code: '100101', name: '基本户', parent_id: 1 },
+    { id: 3, code: '10010101', name: '工商银行', parent_id: 2 },
+    { id: 4, code: '1405', name: '库存商品', parent_id: null }
+  ]
+  assert.deepEqual(shown('库存', new Set(), T4), ['1001', '  100101', '1405'])
+})
+
+t('命中项的下级自己还有下级：点开它之后要能再往下走（▸ 不是死箭头）', () => {
+  // 只留一层的话，人点开命中项的下级（它自己还有下级）时，
+  // 再下一层不在命中集里 → 被 keep 滤掉 → ▸ 点了没反应。
+  const T6 = [
+    { id: 1, code: '1002', name: '银行存款', parent_id: null },
+    { id: 2, code: '100201', name: '工商银行', parent_id: 1 },
+    { id: 3, code: '10020101', name: '基本户', parent_id: 2 }
+  ]
+  // 搜「存款」只命中 1002（工商银行、基本户都不含「存款」）
+  assert.deepEqual(shown('存款', new Set(), T6), ['1002', '  100201'])
+  assert.deepEqual(shown('存款', new Set([2]), T6), [
+    '1002',
+    '  100201',
+    '    10020101'
+  ])
+})
+
+t('命中项的兄弟不进面板（不然搜一条三级科目会冒出一大片）', () => {
+  // 这条守住「按真命中算下级」：把 keep 改成「父 ∈ 命中集」的话，
+  // 应交增值税的另外两个儿子（销项税额…）会跟着冒出来。
+  const T5 = [
+    { id: 1, code: '2221', name: '应交税费', parent_id: null },
+    { id: 2, code: '222101', name: '应交增值税', parent_id: 1 },
+    { id: 3, code: '22210101', name: '进项税额', parent_id: 2 },
+    { id: 4, code: '22210106', name: '销项税额', parent_id: 2 },
+    { id: 5, code: '22210107', name: '进项税额转出', parent_id: 2 }
+  ]
+  // 「进项」命中 22210101 与 22210107 —— 兄弟 22210106 够不着
+  assert.deepEqual(shown('进项', new Set(), T5), ['2221', '  222101'])
+  assert.deepEqual(shown('进项', new Set([2]), T5), [
+    '2221',
+    '  222101',
+    '    22210101',
+    '    22210107'
+  ])
+})
+
+t('祖先那一支上的另一个命中项，底下没命中的兄弟也得进得来', () => {
+  // 搜「库存」命中 1001 与 10010101；100101 是 10010101 的祖先，
+  // 它自己没命中，底下的 10010102（备用金）也没命中。
+  // 判重若拿「命中集」当 seen，100101 会被当成「已经处理过」跳过 ——
+  // 那一支底下没命中的兄弟就再也进不来（点开是空的）。
+  const T7 = [
+    { id: 1, code: '1001', name: '库存现金', parent_id: null },
+    { id: 2, code: '100101', name: '基本户', parent_id: 1 },
+    { id: 3, code: '10010101', name: '库存基本户', parent_id: 2 },
+    { id: 4, code: '10010102', name: '备用金', parent_id: 2 }
+  ]
+  assert.deepEqual(shown('库存', new Set([2]), T7), [
+    '1001',
+    '  100101',
+    '    10010101',
+    '    10010102'
+  ])
+})
+
+console.log('== 输入第几级，就显示到第几+1级 ==')
 t('输入一级科目 → 显示到二级', () => {
   assert.equal(searchNamed(TREE, '5001').level, 1)
   assert.deepEqual(shown('5001'), ['5001', '  500101'])

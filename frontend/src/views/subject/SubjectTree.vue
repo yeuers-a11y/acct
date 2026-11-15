@@ -206,11 +206,27 @@ function isHit(node, kw) {
   return matchTree(node, kw)
 }
 
+/**
+ * 剪掉不相关的枝，**留下命中的那几支**。
+ *
+ * **命中项的整棵子树都留着**（下面这条就是为它写的）：下级的名字不含
+ * 关键字是常事（搜「费用」→ 销售费用 → 广告费、交通费），剪掉它们，
+ * 这一支就再也点不开 —— 行上连 ▸ 都不画（子节点被剪光了），
+ * 人看到的就是「搜到了却看不到下级」（用户 2026-11-15 报，同一个毛病）。
+ *
+ * 摊开几级仍然是另一件事（`expandKeys` / `autoDepth`）：树留全了，
+ * 画出来的行还是按级数来，不会一下子推出几十行。
+ */
 function pruneTree(nodes, kw) {
   const out = []
   for (const node of nodes) {
+    if (isHit(node, kw)) {
+      // 命中：整棵子树原样留着（不剪）
+      out.push({ ...node })
+      continue
+    }
     const children = pruneTree(node.children || [], kw)
-    if (isHit(node, kw) || children.length) out.push({ ...node, children })
+    if (children.length) out.push({ ...node, children })
   }
   return out
 }

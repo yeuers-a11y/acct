@@ -16,17 +16,24 @@ import { matchSubject } from './subjectCode'
 export const SEARCH_AUTO_DEPTH = 1
 
 /**
- * 打上关键字之后留下哪几条：**命中的**，加上**从一级到它的整条路**。
+ * 打上关键字之后留下哪几条：**命中的**，加上**从一级到它的整条路**，
+ * 再加上**命中项自己的整棵子树**。
  *
  *  路要留全，不能只看直接下级：搜「100202」命中的是三级，它的二级、一级
  *  都得留着，不然面板上凭空冒出一条没有上级的 100202，看着像孤儿科目。
  *  （留了整条路也**不等于**摊开整条路 —— 摊多深是 rowOpen 那边的规矩。）
+ *
+ *  命中项的子树要留着，是因为人搜的往往就是**一个上级科目的名字**
+ *  （搜「费用」→ 销售费用），而下级的名字不含这几个字，匹配不着 ——
+ *  滤掉它们，面板上那个命中项就「点不开」：人要点开它挑一个末级来记账，
+ *  底下却是空的（用户 2026-11-15 报）。
  */
 export function searchHitIds(options, kw) {
   if (!String(kw ?? '').trim()) return null
   const byId = new Map(options.map((s) => [s.id, s]))
   const hit = new Set()
-  for (const s of options) if (matchSubject(s, kw)) hit.add(s.id)
+  const matched = []
+  for (const s of options) if (matchSubject(s, kw)) { hit.add(s.id); matched.push(s) }
   // 命中项的整条路一起补齐。边加边往上走：父进了 hit 就停，
   // 免得同一个科目按深度反复爬（命中得多时是白跑）。
   for (const id of [...hit]) {
@@ -34,6 +41,42 @@ export function searchHitIds(options, kw) {
     while (cur && cur.parent_id != null && !hit.has(cur.parent_id)) {
       hit.add(cur.parent_id)
       cur = byId.get(cur.parent_id)
+    }
+  }
+  // **命中项的整棵子树也留下**（用户 2026-11-15 报的那条）。
+  //
+  // 搜「费用」命中「销售费用」这个**非末级科目**，而它的下级（广告费、
+  // 交通费…）不含「费用」两个字 —— 匹配不着。可人正是要点开这个命中项
+  // 挑一个下级来记账：那些下级被滤掉，面板上点开也是空的，
+  // 命中项看起来「点不开」。
+  //
+  // **要留整棵子树，不能只留一层**：面板的可见性判定（SubjectPicker 的
+  // keep）只认这个集合 —— 只留一层的话，命中项的下级**自己还有下级**时，
+  // 人点开它的 ▸，再下一层不在集合里，那个箭头就点了没反应
+  // （用户要的正是能一路点到末级）。
+  //
+  // **留整棵子树不会撑爆面板**：画几行是 rowOpen/autoDepth 说了算的
+  // （摊多深由人点），这个集合只决定「这一行许不允许被画」。
+  // 祖先那层（命中的那条路）的兄弟科目不跟着冒出来 ——
+  // 这里只从**真命中项**往下走，祖先自己不算命中。
+  const kids = new Map()
+  for (const s of options) {
+    const k = s.parent_id ?? null
+    if (!kids.has(k)) kids.set(k, [])
+    kids.get(k).push(s)
+  }
+  // **判重要用单独的 seen，不能拿 hit**：hit 里还躺着**祖先** ——
+  // 祖先可能同时是另一个命中项的后代，拿 hit 判重会把那一支整个跳过
+  // （连带它底下没被命中的兄弟都进不来）。
+  const stack = [...matched]
+  const seen = new Set(matched.map((s) => s.id))
+  while (stack.length) {
+    const n = stack.pop()
+    for (const c of kids.get(n.id) || []) {
+      if (seen.has(c.id)) continue
+      seen.add(c.id)
+      hit.add(c.id)
+      stack.push(c)
     }
   }
   return hit
