@@ -1255,7 +1255,10 @@ def _exec_carry_forward(db: Session, row: McpProposal,
                 "结转凭证与新分录和已确认的预览不一致，已整批撤销")
     return {"action": "carry_forward_profit", "period": after["period"],
             "vouchers": result.get("vouchers", []),
-            "removed": result.get("removed", [])}
+            "removed": result.get("removed", []),
+            # 空出来的号（结转张数变少时补不回来）：号段有洞的月份既不能
+            # 记账也不能结账 —— 得让人看见，不能只说一句「已重新结转」。
+            "leftover": result.get("leftover", [])}
 
 
 def _exec_close(db: Session, row: McpProposal, user: SysUser, op: dict) -> dict:

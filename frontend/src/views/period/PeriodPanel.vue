@@ -562,7 +562,18 @@ async function doCarry() {
     await store.loadPeriods()
     await loadCarryInfo()
     if (r.replaced) {
-      ElMessage.success(`已删除 ${r.removed.join('、')}，重新生成 ${r.vouchers.join('、')}`)
+      // 号沿用被删掉的那几个（后端把空出来的号接回去）——
+      // 这种时候要说清楚「号没动」，别让人以为结转把号顶下去了。
+      // 比**集合**不比顺序：删的是旧凭证、新的是新草稿，两边顺序未必一致。
+      const same = r.removed.length === r.vouchers.length
+        && r.removed.every((n) => r.vouchers.includes(n))
+      const leftover = r.leftover?.length
+        ? `空出了 ${r.leftover.join('、')} —— 这个月的号段会有一个洞，记账或结账前要点一次「整理凭证」`
+        : ''
+      ElMessage.success((same
+        ? `已重新生成 ${r.vouchers.join('、')}（凭证号沿用原来的）`
+        : `已删除 ${r.removed.join('、')}，重新生成 ${r.vouchers.join('、')}`)
+        + (leftover ? `；${leftover}` : ''))
     } else {
       ElMessage.success(`已生成 ${r.vouchers.join('、')}`)
     }

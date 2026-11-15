@@ -1576,6 +1576,47 @@ def preview_carry_forward(db: Session, book_id: int, period: Period) -> dict:
     return out
 
 
+def _recycled_numbers(existing: list[Voucher], period: Period) -> dict[str, str]:
+    """旧结转凭证的号，按**类型**配好，等着新结转凭证接着用。
+
+    **为什么不能只靠「本期最大号 + 1」。** 结转损益是「先删旧、再重算」，
+    删掉的号被释放了；而新凭证默认从**末尾**接着发（``next_voucher_no``）。
+    删掉的号若在期间**中间**（后面还录了手工凭证），末尾接着发就跳过了它 ——
+    那个号永远空着，而号段有洞的月份「整理就绪」体检判 blocking：
+    **既不能记账也不能结账**（用户 2026-11-15 报：结转之后凭证号出现空号）。
+
+    所以新凭证**沿用被删掉的那几个号**：号段连续，**别的手工凭证号一个都不动**
+    —— 整理凭证会把号重排，纸质凭证按号装订就对不上了。
+    （年度结转那条路早就踩过这个坑，它用的是 ``apply_organize`` 重排：
+    那边刚反结账、全部退回未记账，重排得动；这边不行，见 ``year_end_carry``。）
+
+    **按类型配对，不按位置。** 两张结转凭证（收入类 / 成本费用类）是先后建的，
+    期间被整理凭证重排过之后 id 顺序 ≠ 号顺序；按位置配会把「收入类」的号
+    发给「成本费用类」。认凭证靠 remark 不靠号，功能上没事，但「重新结转、
+    号没变」这个承诺就不成立了。
+
+    **凭证字照旧用旧凭证自己的那个。** 重做前后这个月的凭证字集合不该变 ——
+    旧的那张本来就带着这个字，把它捡回来不新增混用；反倒是不捡（改用当期
+    主流字）会把号丢掉、洞留着，而且那个洞**体检还看不见**
+    （``organize._analyze_rows`` 只算「序号最大的那个前缀」的断号）。
+
+    **只捡「本来就是规范形式」的号**（``记0002``，不是 ``记2`` / ``记-0002``）：
+    归一之后可能撞上库里已有的另一个号（导入的账套常带这种号），
+    撞了 ``create_voucher`` 当场报错 —— 重做结转做不成，比留个洞更糟。
+    那种号不捡：照旧从末尾发，洞留给「整理凭证」去补。
+    """
+    out: dict[str, str] = {}
+    for v in existing:
+        no = svc_organize.normalize_no(v.voucher_no)
+        if not no or no != (v.voucher_no or "").strip():
+            continue
+        for suffix in _MONTH_END_CARRY_FORWARD_SUFFIXES:
+            if _remark_matches(v.remark or "", f"{period.code} {suffix}"):
+                out[suffix] = no
+                break
+    return out
+
+
 def carry_forward_profit(db: Session, book_id: int, period: Period,
                          user: SysUser, commit: bool = True) -> dict:
     """月末结转损益：把损益类科目余额结转到「本年利润」。
@@ -1599,20 +1640,37 @@ def carry_forward_profit(db: Session, book_id: int, period: Period,
     plan = _carry_forward_plan(db, book_id, period, prev)
 
     removed: list[str] = []
+    recycled: dict[str, str] = {}
     if plan["existing"]:
+        # 旧号在删之前就取出来（删完就没了），按类型配好等着新凭证接着用
+        recycled = _recycled_numbers(plan["existing"], period)
         removed = _drop_carry_forward(db, period, plan["existing"], user)
         # 旧凭证已经 flush 掉，下面创建设置的余额以删完之后的为准；
         # ``_carry_forward_plan`` 已用加回口径算出了同一份金额。
         db.flush()
 
-    from app.accounting.vouchers import create_voucher, post_vouchers
+    from app.accounting.vouchers import create_voucher, next_voucher_no, post_vouchers
+
+    # **新凭证沿用旧结转凭证的号**（见 ``_recycled_numbers``）。
+    # 多出来的那一张（以前只有收入类、现在成本费用类也有了）沿用同一批号的
+    # **凭证字** —— 别在结转凭证里混进第二个字（混用凭证字体检直接判死）。
+    carry_prefix = ""
+    for _suffix, no in recycled.items():
+        carry_prefix = svc_organize.split_no(no)[0]
+        break
 
     created = []
     for draft in plan["drafts"]:
+        suffix = draft["remark"].removeprefix(f"{period.code} ")
+        no = recycled.get(suffix)
+        if no is None and carry_prefix:
+            # 没有旧号可接的那张：照旧从末尾发，但用同一批号的凭证字
+            no = next_voucher_no(db, period, prefix=carry_prefix)
         v = create_voucher(
             db, book_id=book_id, user=user,
             voucher_date=draft["voucher_date"], entries=draft["entries"],
             source="CARRY_FORWARD", remark=draft["remark"],
+            voucher_no=no,
             internal=True, commit=False)
         # remark 末尾补签名尾巴（不可猜测的那一段，见 ``_carry_forward_token``）。
         # 凭证 id 这时才拿到，所以签名只能落在 create_voucher 之后。
@@ -1620,6 +1678,11 @@ def carry_forward_profit(db: Session, book_id: int, period: Period,
         created.append(v)
 
     nos = [v.voucher_no for v in created]
+    # 旧号没被新凭证用完（结转张数变少：原来有成本费用类、现在没有了）
+    # → 空出来的号**补不回来**（重排别人的号比留个洞更糟），但要**报出来**：
+    # 号段有洞的月份既不能记账也不能结账，用户不能以为「重做完了就干净了」。
+    used = {d["remark"].removeprefix(f"{period.code} ") for d in plan["drafts"]}
+    leftover = [no for suffix, no in recycled.items() if suffix not in used]
     if created and plan["keep_posted"]:
         post_vouchers(db, book_id, [v.id for v in created], user, commit=False)
 
@@ -1630,6 +1693,7 @@ def carry_forward_profit(db: Session, book_id: int, period: Period,
         detail=(
             f"结转损益 {period.code}，生成凭证 {'、'.join(nos)}"
             + (f"，删除旧结转凭证 {'、'.join(removed)}" if removed else "")
+            + (f"，空出凭证号 {'、'.join(leftover)}" if leftover else "")
         ),
     )
     if commit:
@@ -1640,6 +1704,7 @@ def carry_forward_profit(db: Session, book_id: int, period: Period,
         "vouchers": nos,
         "removed": removed,
         "replaced": bool(removed),
+        "leftover": leftover,
         "income": [(s.code, s.name, str(amt)) for s, amt in plan["income"]],
         "expense": [(s.code, s.name, str(amt)) for s, amt in plan["expense"]],
     }
