@@ -163,3 +163,91 @@ def test_重做结转多一张时号段仍然连续(db, book, periods, subjects,
     assert out["leftover"] == [], out["leftover"]
     assert _nos(db, p) == ["记0001", "记0002", "记0003", "记0004"], (
         f"号段断了：{_nos(db, p)}")
+
+
+def test_重做结转变少时空号在顶端之上就不算洞(db, book, periods, subjects, admin_user,
+                                        make_voucher):
+    """空出来的号落在号段**顶端之上**时，它根本不是洞 —— 不许报成「空出了 记0004」。
+
+    断号的定义是「号段 1..最大序号里缺的那些号」。结转从 2 张变 1 张、空出来那个号
+    本来就是最大的，压完之后最大值跟着降到它下面 —— 号段是连续的。报成洞会让界面
+    说一句不成立的话（「这个月的号段有洞」）。
+    """
+    p = periods[1]
+    make_voucher("2026-01-10", dr=[("1002", 1000, "收款")], cr=[("5001", 1000, "收入")])
+    exp = make_voucher("2026-01-10", dr=[("560101", 1000, "费用")], cr=[("1002", 1000, "付款")])
+    first = carry_forward_profit(db, book.id, p, admin_user)
+    assert len(first["vouchers"]) == 2, first["vouchers"]
+
+    # 把成本费用侧清成 0：删掉那张费用凭证（只造状态，走界面的删除入口也一样）。
+    # 这样重做时只剩收入类一张，空出来的是记0004 —— 号段顶端那个。
+    db.delete(db.get(Voucher, exp.id))
+    db.flush()
+
+    out = carry_forward_profit(db, book.id, p, admin_user)
+
+    assert len(out["vouchers"]) == 1, out["vouchers"]
+    assert out["leftover"] == [], (
+        f"空出来的号在号段顶端之上、不是洞，不该报出来：{out['leftover']}")
+    # 顺带钉住：这个期间前面那个洞（删掉的手工凭证）不关重做的事，也不该算在它头上
+    db.expire_all()
+    rep = svc_organize.check_period(db, p)
+    assert "记0004" not in rep["gaps"], rep["gaps"]
+
+
+def test_旧结转凭证的号不规范时也要报出空号(db, book, periods, subjects, admin_user,
+                                        make_voucher):
+    """旧号是 ``记2`` 这种非规范形态（导入的账套常带）时，空出来的号仍要报出来。
+
+    这种号**不回收**（归一成 记0002 之后可能撞上库里已有的另一个号，重做会当场
+    报错）。但它空出来的**序号**照样是个洞 —— 断号清单里写的是 记0002，
+    拿旧号的原始串去比永远对不上，得按归一形式报。
+    """
+    from sqlalchemy import update
+    from app.models import Voucher as V
+
+    p = periods[1]
+    make_voucher("2026-01-10", dr=[("5001", 1000, "收入")], cr=[("1002", 1000, "收款")])
+    first = carry_forward_profit(db, book.id, p, admin_user)
+    cf_id = [v.id for v in db.scalars(select(Voucher).where(
+        Voucher.period_id == p.id, Voucher.source == "CARRY_FORWARD")).all()][0]
+    assert first["vouchers"] == ["记0002"]
+    # 把那张结转凭证的号改成导入账套常见的三位形态（只改号，库里允许）
+    db.execute(update(V).where(V.id == cf_id).values(voucher_no="记2"))
+    db.flush()
+    make_voucher("2026-01-31", dr=[("1002", 300, "收款")], cr=[("3001", 300, "来款")])
+
+    out = carry_forward_profit(db, book.id, p, admin_user)
+
+    assert out["vouchers"] == ["记0004"], out["vouchers"]
+    assert out["leftover"] == ["记0002"], (
+        f"非规范旧号空出来的序号也要报出来（按归一形式）：{out['leftover']}")
+
+
+def test_重做结转多一张时不会把要沿用的旧号发出去(db, book, periods, subjects, admin_user,
+                                            make_voucher):
+    """旧结转只有成本费用类、重做时要多出一张收入类 —— 先发号的那张别撞上旧号。
+
+    没旧号可接的那张走「本期最大号 + 1」，而等着沿用的旧号这时**还没落库**、
+    不算进「最大号」：先建它就可能正好发到旧号上，``create_voucher`` 当场报
+    「号已经有一张了」，整次重做被打回。所以有旧号可接的那几张要先建。
+    """
+    p = periods[1]
+    make_voucher("2026-01-05", dr=[("1002", 1000, "收款")], cr=[("5001", 1000, "收入")])
+    contra = make_voucher("2026-01-06", dr=[("5001", 1000, "冲回")], cr=[("1002", 1000, "付款")])
+    make_voucher("2026-01-07", dr=[("560101", 1000, "费用")], cr=[("1002", 1000, "付款")])
+
+    first = carry_forward_profit(db, book.id, p, admin_user)
+    assert first["vouchers"] == ["记0004"], (
+        f"前置：收入侧被冲成 0，第一次只该出一张成本费用类的：{first['vouchers']}")
+
+    # 删掉冲回那张 → 收入侧又有余额，重做时多出一张收入类（而且它排在草稿最前）
+    db.delete(db.get(Voucher, contra.id))
+    db.flush()
+
+    out = carry_forward_profit(db, book.id, p, admin_user)
+
+    assert len(out["vouchers"]) == 2, out["vouchers"]
+    assert _nos(db, p) == ["记0001", "记0003", "记0004", "记0005"], (
+        f"重做撞号或号段乱了：{_nos(db, p)}（记0002 是删掉冲回凭证留下的洞，与本次无关）")
+    assert out["leftover"] == [], out["leftover"]

@@ -567,8 +567,11 @@ async function doCarry() {
       // 比**集合**不比顺序：删的是旧凭证、新的是新草稿，两边顺序未必一致。
       const same = r.removed.length === r.vouchers.length
         && r.removed.every((n) => r.vouchers.includes(n))
+      // leftover 只报**真的成了断号**的号（后端拿系统那份体检筛过）。
+      // 不写「点一次整理凭证就能补上」：洞后面若有已记账的凭证，整理补不上 ——
+      // 那条路留给记账/结账时的闸门去说（它按「补得上 / 补不上」分开给路）。
       const leftover = r.leftover?.length
-        ? `空出了 ${r.leftover.join('、')} —— 这个月的号段会有一个洞，记账或结账前要点一次「整理凭证」`
+        ? `空出了 ${r.leftover.join('、')} —— 这个月的号段有洞，记账或结账前得先补上`
         : ''
       ElMessage.success((same
         ? `已重新生成 ${r.vouchers.join('、')}（凭证号沿用原来的）`

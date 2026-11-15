@@ -1576,7 +1576,8 @@ def preview_carry_forward(db: Session, book_id: int, period: Period) -> dict:
     return out
 
 
-def _recycled_numbers(existing: list[Voucher], period: Period) -> dict[str, str]:
+def _recycled_numbers(existing: list[Voucher],
+                      period: Period) -> tuple[dict[str, str], list[str]]:
     """旧结转凭证的号，按**类型**配好，等着新结转凭证接着用。
 
     **为什么不能只靠「本期最大号 + 1」。** 结转损益是「先删旧、再重算」，
@@ -1604,17 +1605,25 @@ def _recycled_numbers(existing: list[Voucher], period: Period) -> dict[str, str]
     归一之后可能撞上库里已有的另一个号（导入的账套常带这种号），
     撞了 ``create_voucher`` 当场报错 —— 重做结转做不成，比留个洞更糟。
     那种号不捡：照旧从末尾发，洞留给「整理凭证」去补。
+
+    第二个返回值 ``freed`` 是**全部旧号的归一形式**（不管捡没捡）——
+    「重做之后空出来的号」按它算：非规范号 ``记2`` 空出来的是序号 2，
+    断号清单里写的是 ``记0002``，拿原始串去比永远对不上。
     """
     out: dict[str, str] = {}
+    freed: list[str] = []
     for v in existing:
         no = svc_organize.normalize_no(v.voucher_no)
-        if not no or no != (v.voucher_no or "").strip():
+        if not no:
+            continue
+        freed.append(no)
+        if no != (v.voucher_no or "").strip():
             continue
         for suffix in _MONTH_END_CARRY_FORWARD_SUFFIXES:
             if _remark_matches(v.remark or "", f"{period.code} {suffix}"):
                 out[suffix] = no
                 break
-    return out
+    return out, freed
 
 
 def carry_forward_profit(db: Session, book_id: int, period: Period,
@@ -1641,9 +1650,10 @@ def carry_forward_profit(db: Session, book_id: int, period: Period,
 
     removed: list[str] = []
     recycled: dict[str, str] = {}
+    freed: list[str] = []
     if plan["existing"]:
         # 旧号在删之前就取出来（删完就没了），按类型配好等着新凭证接着用
-        recycled = _recycled_numbers(plan["existing"], period)
+        recycled, freed = _recycled_numbers(plan["existing"], period)
         removed = _drop_carry_forward(db, period, plan["existing"], user)
         # 旧凭证已经 flush 掉，下面创建设置的余额以删完之后的为准；
         # ``_carry_forward_plan`` 已用加回口径算出了同一份金额。
@@ -1660,7 +1670,14 @@ def carry_forward_profit(db: Session, book_id: int, period: Period,
         break
 
     created = []
-    for draft in plan["drafts"]:
+    # **先建「有旧号可接」的那几张**。没旧号可接的走 ``next_voucher_no``（本期最大号 + 1），
+    # 而等着沿用的旧号这时还没落库、不算进「最大号」—— 先建它就可能把后面那张要沿用的
+    # 号发出去，``create_voucher`` 当场报「号已经有一张了」，整次重做被打回。
+    # （sorted 是稳定的：两拨各自保持原来的顺序。）
+    for draft in sorted(
+            plan["drafts"],
+            key=lambda d: recycled.get(
+                d["remark"].removeprefix(f"{period.code} ")) is None):
         suffix = draft["remark"].removeprefix(f"{period.code} ")
         no = recycled.get(suffix)
         if no is None and carry_prefix:
@@ -1681,8 +1698,16 @@ def carry_forward_profit(db: Session, book_id: int, period: Period,
     # 旧号没被新凭证用完（结转张数变少：原来有成本费用类、现在没有了）
     # → 空出来的号**补不回来**（重排别人的号比留个洞更糟），但要**报出来**：
     # 号段有洞的月份既不能记账也不能结账，用户不能以为「重做完了就干净了」。
-    used = {d["remark"].removeprefix(f"{period.code} ") for d in plan["drafts"]}
-    leftover = [no for suffix, no in recycled.items() if suffix not in used]
+    #
+    # **只报真的成了断号的那些**：空出来的号若落在号段顶端之上，它根本不是洞
+    # （``_analyze_rows`` 只算 1..最大序号），报成「空出了 记0004」就把没有洞的
+    # 月份说成有洞了。判据用系统自己那份体检，不另算一套。
+    used_nos = {v.voucher_no for v in created}
+    pending = [no for no in freed if no not in used_nos]
+    leftover = []
+    if pending:
+        gaps = set(svc_organize.check_period(db, period)["gaps"])
+        leftover = [no for no in pending if no in gaps]
     if created and plan["keep_posted"]:
         post_vouchers(db, book_id, [v.id for v in created], user, commit=False)
 
