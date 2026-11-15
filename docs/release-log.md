@@ -75,13 +75,27 @@
 - 未登录 `POST /api/mcp` 与 `GET /api/books/1/mcp-proposals` 都回 **401**；已删除的 `PATCH /api/mcp-tokens/{id}/proposal-permission` 回 **404**。
 - `mcp_token`：**3 枚令牌，3 枚两个能力位都是 TRUE**（0059 回填生效）；`mcp_proposal` **0 行**。
 
+### 打开功能开关（09:44–09:45，**用户明确授权**）
+
+发布时是暗的，四十分钟后按用户指示打开：
+
+| 项 | 值 |
+|---|---|
+| `MCP_WRITE_PROPOSALS_ENABLED` | `true` |
+| `MCP_ACCOUNTING_PROPOSALS_ENABLED` | `true` |
+| `MCP_REVIEW_BASE_URL` | `https://acct.xins.live` |
+| `MCP_PROPOSALS_KILL_SWITCH` | 未设（`false`） |
+
+改的是 `/www/wwwroot/acct.xins.live/backend/.env`（属主 `cwq:cwq` 保持 `0600` 不变），先备份到 `/root/cwq-env.bak-20261115-094444`。09:44:59 `systemctl restart cwq-api.service`，09:45:00 服务 `active`、09:45:04 `/api/health` **200**（socket 由 `cwq-api.socket` 持有，重启期间没人监听的窗口不存在）。核对生效：读回 `settings` 得到 `True / True / 'https://acct.xins.live' / False`；该窗口 nginx 无请求、全日志 502 计数仍为 0。
+
 ### 已知问题 / 留给下一步
 
-- **功能是暗发布**：生产 `.env` 没设任何 MCP 提案开关 —— `MCP_WRITE_PROPOSALS_ENABLED` / `MCP_ACCOUNTING_PROPOSALS_ENABLED` 都是 **False**，`MCP_REVIEW_BASE_URL` 是空串。要真给用户用，得先设这两个开关、再配审核站点根地址（`https://acct.xins.live`），否则调提案工具会被明确拒绝。
+- **已经在用真实数据工作**：两档总闸已开、审核站点地址已配，任何一枚令牌都能通过 MCP 提案（免验证动作直接落库）。要收回，把上表三项改回去并重启，或置 `MCP_PROPOSALS_KILL_SWITCH=true`（它同时拒绝新提案与待审确认）。
 - **免验证的动作没有 Web 页面**（用户 2026-11-14 定的）：它们直接落库，审议页只对「要密码」的三类动作出现。想事后查只读 `mcp.read` 之外的执行痕迹，看提案行（`executed_directly`）与审计。
 - **提案能力没有界面开关了**：两个能力位默认全开、`PATCH …/proposal-permission` 已删。真要单独收回某枚令牌，目前只能改库或关服务端总闸 —— 这是刻意取舍，不是缺口。
 - **`0057` 回滚需要各账套都有期间**：降级会按提案自己的账套补期间；某个账套一个期间都没有时，回滚会带着明确文案失败（而不是抛一句对不上根因的 `NotNullViolation`）。
 - 附单据张数仍在首期范围之外，AI 侧继续拒绝该字段。
+- 打开开关后**没有再用真实令牌跑一次端到端提案**（生产令牌的明文不可得）；验证停在「配置读回正确 + 服务健康 + 鉴权在位」。
 
 **上的是什么**：MCP 从「只读」扩到「AI 只能提提案」，落库必须由本人在网页上双栏复核、再输当前密码确认。新增迁移 `0055_mcp_proposals`（只加提案表，不动业务表）。**功能开关默认关**，上线本身不改变任何人的现有行为。
 
