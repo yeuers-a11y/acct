@@ -1664,6 +1664,9 @@ def carry_forward_profit(db: Session, book_id: int, period: Period,
     # **新凭证沿用旧结转凭证的号**（见 ``_recycled_numbers``）。
     # 多出来的那一张（以前只有收入类、现在成本费用类也有了）沿用同一批号的
     # **凭证字** —— 别在结转凭证里混进第二个字（混用凭证字体检直接判死）。
+    # shortcut: 凭证字只用 ``split_no`` 认 1~4 个非数字字符（``NO_PATTERN``）；
+    # 更长的前缀拆不出来、这里会拿到整张号 —— 那种期间本来就被体检判死
+    # （「凭证号不是『凭证字+数字』」），轮不到发号这一步。
     carry_prefix = ""
     for _suffix, no in recycled.items():
         carry_prefix = svc_organize.split_no(no)[0]
