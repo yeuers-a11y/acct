@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import date, datetime, timezone
+from decimal import Decimal
 
 import pytest
 from pydantic import ValidationError
@@ -22,8 +23,8 @@ from app.core.config import settings
 from app.core.db import SessionLocal
 from app.mcp.auth import McpPrincipal, token_digest
 from app.mcp.errors import McpBadRequest, McpForbiddenError
-from app.models import (AuditLog, McpProposal, McpToken, Period, Subject,
-                        SysUser, Voucher)
+from app.models import (AuditLog, McpProposal, McpToken, Period, PeriodOpening,
+                        Subject, SysUser, Voucher)
 from app.models.mcp_proposal import STATUS_APPLIED
 
 PERIOD = "2026-09"
@@ -258,8 +259,8 @@ def test_改编码仅草稿允许_有已记账禁止且密码不能覆盖(db, bo
             "subject_id": posted_subject.id, "code": "1001B"}])
 
 
-def test_删除科目引用阻塞与干净删除(db, book, subjects, admin_user, auth, client,
-                            make_voucher):
+def test_删除科目引用阻塞与干净删除(db, book, subjects, periods, admin_user, auth,
+                            client, make_voucher):
     token = _token(db, admin_user)
     make_voucher(WHEN, dr=[("1001", "10.00", "借")],
                  cr=[("1002", "10.00", "贷")])
@@ -268,6 +269,19 @@ def test_删除科目引用阻塞与干净删除(db, book, subjects, admin_user,
     with pytest.raises(McpBadRequest):
         _create(db, token, admin_user, book, [{
             "action": "delete_subject", "year": 2026, "subject_id": used.id}])
+
+    # **只有期初余额、一条凭证都没有**的科目：余额本身就挡住删除（用户
+    # 2026-11-15 重申的规则）。它免密码，所以这里不是「要密码」而是直接拒绝。
+    opening = svc_subjects.create_subject(
+        db, book=book, year=2026, code="9903", name="有期初的科目",
+        category="ASSET", commit=True)
+    db.add(PeriodOpening(book_id=book.id, period_id=periods[1].id,
+                         subject_id=opening.id, amount=Decimal("100.00")))
+    db.commit()
+    with pytest.raises(McpBadRequest, match="仍有余额"):
+        _create(db, token, admin_user, book, [{
+            "action": "delete_subject", "year": 2026,
+            "subject_id": opening.id}])
 
     # 未被引用的自建科目：免密码删除 —— 直接执行。
     created = svc_subjects.create_subject(

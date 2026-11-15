@@ -186,6 +186,22 @@ def test_删除科目仍被未记账分录挡住(
     assert "凭证分录（含未记账）" in r.json()["detail"], r.json()
 
 
+def test_有余额的科目不能删除(client, auth, db, book, subjects, periods):
+    """**有余额就删不了**（用户 2026-11-15 重申的）。
+
+    只有期初、没有任何凭证的科目也照样挡住 —— 与改编码不同，删除这条**没有
+    密码可以覆盖**：它靠的是「还有真实引用」，不是身份验证。
+    """
+    _add_opening(db, book, periods[1], subjects["1001"].id, "100.00")
+
+    r = client.delete(f"/api/books/{book.id}/subjects/{subjects['1001'].id}",
+                      headers=auth)
+    assert r.status_code == 400, r.text
+    detail = r.json()["detail"]
+    assert "期初余额" in detail, detail
+    assert db.get(Subject, subjects["1001"].id) is not None
+
+
 def test_删除科目点名发票与流水配置引用(client, auth, db, book, subjects):
     subj_id = _create_root(client, auth, book, "9901", "被配置引用")
     db.add(InvoiceRule(book_id=book.id, match_type="SELLER", invoice_type="BOTH",
