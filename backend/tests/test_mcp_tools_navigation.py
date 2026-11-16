@@ -10,13 +10,15 @@ MCP 工具是同步函数，被 ``base.mcp_tool`` 包过一层：装饰器负责
 鉴权、写读取审计，并把异常翻成结构化错误。``tests/mcp_helpers.py`` 把
 「拼一个真的 Context + 挂上主体」这件事收成一处，测试只管调。
 """
+import json
 from datetime import date, datetime, timezone
 
 import pytest
 from sqlalchemy import select
 
 from app.models import Book, Subject, UserBook
-from tests.mcp_helpers import call_tool, call_tool_expect_error, make_principal
+from tests.mcp_helpers import (call_tool, call_tool_expect_error, make_ctx,
+                               make_principal)
 
 
 # --------------------------------------------------------------------- 夹具
@@ -241,6 +243,33 @@ def test_find_subjects_matches_code_as_well_as_name(principal, book):
     """关键词也要能命中**编码** —— agent 有时只知道「1002」。"""
     result = call_tool("find_subjects", principal, book_id=book.id, keyword="1002")
     assert [item["code"] for item in result["items"]] == ["1002"]
+
+
+@pytest.mark.parametrize("keyword", [1002, 1002.0, "1002"])
+def test_find_subjects_accepts_numeric_keyword_through_sdk(principal, book, keyword):
+    """客户端把「1002」这种编码**转成了数字** —— 服务端照样能按编码找到科目。
+
+    **同一个成因**（金额那次事故的根因）：客户端的参数编码层会把「能解析成
+    数字的字符串」自动转成 JSON 数字。若服务端只认字符串，agent 写「1002」
+    查科目就会被类型校验先一步拒掉 —— 而它写的本来就是编码。
+
+    **必须走 ``call_tool``。** 直接调工具函数绕过了 SDK 那一层类型校验与
+    归一（``LooseText`` 的 ``BeforeValidator``），证明不了任何事。
+
+    ``1002.0`` 是「浮点形态」那一格：归一成 ``"1002"`` 才查得到，留着
+    ``"1002.0"`` 就是静默 0 条。
+    """
+    import asyncio
+
+    from app.mcp.server import mcp_server, register_tools
+
+    register_tools(mcp_server)
+    result = asyncio.run(mcp_server.call_tool(
+        "find_subjects", {"book_id": book.id, "keyword": keyword},
+        context=make_ctx(principal)))
+    assert result.is_error is False, result.content[0].text
+    payload = json.loads(result.content[0].text)
+    assert [item["code"] for item in payload["items"]] == ["1002"]
 
 
 def test_find_subjects_keeps_years_apart(principal, book, db):

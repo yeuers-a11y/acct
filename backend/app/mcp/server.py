@@ -106,8 +106,14 @@ agent 能选的**：
 * 金额单位是**元**，两位小数，以**字符串**承载（避免浮点误差），并带
   `currency: "CNY"`。
 * 负数是**红字**（冲销），不是负数金额。
-* 默认只读**已记账**（`status="POSTED"`）的凭证；要包含未记账凭证必须
-  显式传 `include_unposted=true`。
+* 默认**已记账与未记账都读**（`status="POSTED"` 与 `status="UNPOSTED"`）。
+  当期通常还没结账，未记账凭证是常态 —— 一次调用就该拿到完整事实，
+  不必先拿一个缺一半的口径、发现不对再补传参数重来一次。要只看已记账
+  传 `include_unposted=false`。逐笔返回的凭证 / 记录（`search_vouchers` 的
+  `items[]`、两个付款工具的 `records[]` / `alternatives[]`）带
+  `status="UNPOSTED"`；余额、趋势、报表是聚合结果，不逐格标账状态 ——
+  那里看 `coverage`。回答用户时要说清「有凭证，但还没记账」。
+  已结账的期间没有未记账凭证（结账会先把它们记上），两种口径在那里无差别。
 * 损益类取数用**报表口径**（排除结转凭证），余额类用**账簿口径**（含结转）。
   两个口径的差额恰是结转凭证金额，返回体的 `notes[]` 会写明差多少。
 * 「今年」指**这个账套当前在记的那一个会计年度**，不是服务器日历年。
@@ -123,16 +129,19 @@ agent 能选的**：
 
 | 字段 | 含义 |
 |---|---|
-| `posting` | 本次取数的记账口径（`POSTED_ONLY` / `POSTED_AND_UNPOSTED`） |
-| `posted_vouchers` / `unposted_vouchers` | 区间内已记账 / 未记账的凭证张数 |
-| `excluded_unposted_vouchers` | **因口径被排除**的未记账凭证张数 |
+| `posting` | 本次取数的记账口径（`POSTED_ONLY` / `POSTED_AND_UNPOSTED`；默认 `POSTED_AND_UNPOSTED`） |
+| `posted_vouchers` / `unposted_vouchers` | 区间内已记账 / 未记账的凭证张数（**按期间统计**，不随科目 / 关键字过滤收窄：默认口径下 `unposted_vouchers > 0` 说明这个区间里有草稿，但不一定都在本次结果里） |
+| `excluded_unposted_vouchers` | **因口径被排除**的未记账凭证张数（默认口径下恒为 0；>0 说明这次显式要求了只看已记账） |
 | `excluded_posted_vouchers` | 只查未记账时，**因口径被排除**的已记账凭证张数 |
-| `completeness` | `FULL`（全算进来了）/ `PARTIAL`（有凭证但任一侧被记账状态口径排除）/ `NONE`（区间内**一张凭证都没有**） |
+| `completeness` | `FULL`（没有因记账状态排除任何一边 —— **默认口径下不等于这些凭证都已入账**）/ `PARTIAL`（有凭证但任一侧被记账状态口径排除）/ `NONE`（区间内**一张凭证都没有**） |
 
 **`completeness` 为 `NONE` 时的 0 是「这个区间没有业务」，不是「算错了」**；
-为 `PARTIAL` 时，那个 0 里缺的是**还没记账**的部分 —— 要看全量就传
-`include_unposted=true`。同比（`yoy`）在收入或费用某一侧为 0、且有未记账
-被排除时**只屏蔽该侧**，而不是给它一个由记账状态造出来的 `-100%`；另一侧仍按实际数计算。
+为 `PARTIAL` 时说明**有一边的凭证没算进来** —— 缺的是未记账还是已记账，看
+`excluded_unposted_vouchers` / `excluded_posted_vouchers` 哪一个是正的：
+显式只看已记账（`include_unposted=false` 或 `status=POSTED`）缺的是**还没记账**的
+那部分；显式只看未记账（`status=UNPOSTED`）缺的是**已记账**的那部分。
+同比（`yoy`）在收入或费用某一侧为 0、且**这一年还有未记账凭证**（或有被排除的
+一侧）时**只屏蔽该侧**，而不是给它一个由记账状态造出来的 `-100%`；另一侧仍按实际数计算。
 
 ## 回答用户时：口径要用大白话讲
 
@@ -141,6 +150,9 @@ agent 能选的**：
 
 * 有未记账凭证被排除：说「还有 N 张凭证没记账，下面的数暂时不完整」，不要只说
   `PARTIAL` 或 `excluded_unposted_vouchers`。
+* 数里含未记账凭证（默认口径就是这样）：说「这个区间里有 N 张凭证还没记账，
+  其中可能有一部分算在这几个数里」—— 别把没记账的数说成「已经入账」，也别
+  因为没记账就把它整个丢掉。
 * 区间没有凭证：说「这个期间没有查到凭证」，不要把它扩大成「从来没发生过」。
 * 没找到已记账的付款：说「没找到已经记账的付款记录」，不要断言「没付过」。
 * 只有计提、没有现金类对方科目：说「记了应付，还没有查到钱付出去」。
@@ -175,6 +187,9 @@ agent 能选的**：
   非法值会回 `bad_request` 并列出合法取值。**同比只比同月区间**（本年有数的
   那几个月 vs 上一年同样的那几个月），比较的两段区间在 `yoy_basis` 里；
   没有共同的月份就不给数字。
+* `search_vouchers` 的 `status` **不传**时按 `include_unposted` 决定
+  （默认两者都读）；**显式传了以你传的为准** —— `status=POSTED` 只看已记账，
+  `status=UNPOSTED` 只看未记账，`status=ALL` 全部。
 * `search_vouchers` 的 `group_by="summary"` 可以一次拿到「按摘要汇总」，
   `exclude_carry_forward=true` 可以把结转凭证剔掉（结转凭证会把损益余额
   重复计入）。它默认只返回凭证头和合计；需要逐条分录时传
@@ -193,8 +208,9 @@ agent 能选的**：
   `columns[]` 里声明一次（单元格里只有 `col_no` 与值），隐藏行不返回 ——
   要全部单元格传 `include_empty=true`，要隐藏行传 `include_hidden=true`，
   要公式传 `include_formula=true`。
-* `render_report` **有质量闸**：模板引用了本科目表里没有的科目、资产负债表不平
-  且差额不是未结转损益、利润表净利润与同口径收支趋势对不上 —— 这三种情况
+* `render_report` **有质量闸**：模板引用了本科目表里没有的科目、科目**类别**与
+  模板用法矛盾、资产负债表不平且差额不是未结转损益、利润表净利润与同口径收支
+  趋势对不上 —— 这四种情况
   **直接报错，不返回可能错的数字**（错误回执的 `error.detail` 里带
   `quality=DEGRADED`、`checks` 与原因）。确实要拿降级结果时传
   `allow_degraded=true`，返回体带 `quality=DEGRADED` 与 `checks`。
@@ -202,7 +218,7 @@ agent 能选的**：
   （`LEFT` 资产侧 / `RIGHT` 负债和所有者权益侧）。
   报表模板先从 `accounting_context.templates` 取：`builtin=false` 是用户模板，
   有自定义模板时优先传它的 `template_id`，同 code 时它已顶替内置模板。
-* `latest_payment` 的 `amount` 是**整张凭证**对方科目的合计
+* `latest_payment` 的 `amount` 是**这张凭证里该科目所有命中分录**的合计
   （`amount_basis="voucher_focus_side"`），不是最近那一条分录的金额 ——
   一张凭证上有好几条同科目分录时两者差很多。
 * `ledger_balance` 给区间（`from_period_code` + `period_code`）时，

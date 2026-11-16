@@ -100,7 +100,8 @@ TREND_DESCRIPTION = (
     "按月（或按季 / 按年）给出某个账套某一会计年度的收入、费用与净额"
     "（损益口径，已排除结转凭证）。"
     "金额单位为元、两位小数，以字符串承载。"
-    "默认只统计已记账凭证；include_unposted=true 才把未记账的也算进来。"
+    "默认已记账与未记账的都统计（当期通常还没结账，未记账凭证是常态）；"
+    "只看已记账请传 include_unposted=false。"
     "同比只比**同月区间**（本年有数的那几个月 vs 上一年同样的那几个月），"
     "比较的两段区间写在 yoy_basis 里；比不了就不给数字。"
 )
@@ -109,15 +110,16 @@ REPORT_DESCRIPTION = (
     "渲染某个账套的报表：内置基线（资产负债表 BALANCE_SHEET / 利润表 INCOME_SHEET）"
     "或该账套自己的模板副本。返回列定义（顶层 columns[]）、行与单元格、"
     "单元格级公式报错，以及口径标注。"
-    "默认只统计已记账凭证；include_unposted=true 才把未记账的也算进来。"
+    "默认已记账与未记账的都统计（当期通常还没结账，未记账凭证是常态）；"
+    "只看已记账请传 include_unposted=false。"
     "如果 accounting_context.templates 里有 builtin=false 的用户模板，优先传它的 "
     "template_id；不要继续使用同名的内置模板。"
     "默认紧凑返回：只给有值的单元格，列信息在 columns[] 里声明一次，不给隐藏行；"
     "include_empty=true 给全部单元格，include_hidden=true 给隐藏行，"
     "include_formula=true 给公式。"
-    "**质量校验**：模板引用了本科目表里没有的科目、资产负债表不平、"
-    "利润表净利润与同口径收支趋势对不上，这三种情况都会直接报错、"
-    "不返回可能错误的数字；确认要拿降级结果（quality=DEGRADED）再传 "
+    "**质量校验**：模板引用了本科目表里没有的科目、科目类别与模板用法矛盾、"
+    "资产负债表不平、利润表净利润与同口径收支趋势对不上，这四种情况都会直接"
+    "报错、不返回可能错误的数字；确认要拿降级结果（quality=DEGRADED）再传 "
     "allow_degraded=true。"
 )
 
@@ -239,8 +241,8 @@ def _last_data_month(db, book_id: int, year: int,
     比整年是「9 个月比 12 个月」—— 得到的百分比看着精确，比的却不是同一件事
     （评估报告 P1-5）。所以同比只比**同月区间**。
 
-    **口径跟着取数口径走**：默认只数**已记账**凭证（未记账的那几个月不算
-    「有数」，它们在这个口径下贡献的也是 0）。
+    **口径跟着取数口径走**：默认**已记账与未记账都数**（未记账的那几个月也算
+    「有数」）；只有 ``include_unposted=false`` 时才只数已记账凭证。
     """
     stmt = (
         select(func.max(Period.month))
@@ -294,7 +296,7 @@ def income_expense_trend(
         json_schema_extra={"enum": ["month", "quarter", "year"]})] = "month",
     categories: Annotated[Optional[list[str]], Field(
         description="只统计这些损益科目类别；可传英文码或中文名")] = None,
-    include_unposted: IncludeUnposted = False,
+    include_unposted: IncludeUnposted = True,
 ) -> IncomeExpenseTrendResult:
     """某一会计年度的收支趋势（按月 / 按季 / 按年）。
 
@@ -305,11 +307,13 @@ def income_expense_trend(
       年度显式指定。
     * ``granularity`` —— ``"month"``（默认）/ ``"quarter"`` / ``"year"``。
     * ``categories`` —— 可选的科目类别过滤（英文码或中文名）。
-    * ``include_unposted`` —— 默认 ``false``（只统计**已记账**凭证）。
+    * ``include_unposted`` —— 默认 ``true``（已记账与未记账都统计）。
       这一条以前没有，是「2026 年返回 12 期全 0、还给出同比 -100%」的
-      直接原因（那一年的凭证一张都没记账）。现在可以显式把未记账的也算
-      进来，而且无论开关如何，返回里都带 ``coverage`` 说明这次到底覆盖了
-      多少张凭证 —— 零值不再是一句没有来由的话。
+      直接原因（那一年的凭证一张都没记账）。现在**默认就把未记账的算进来**
+      —— 当期通常还没结账，未记账凭证是常态，一次调用就该拿到完整事实，
+      不必再补传参数重来一次；要退回只看已记账传 ``false``。无论开关如何，
+      返回里都带 ``coverage`` 说明这次到底覆盖了多少张凭证 —— 零值不再
+      是一句没有来由的话。
     """
     tc = current_tool_context(ctx)
     book = require_book(tc, book_id)
@@ -365,8 +369,8 @@ def income_expense_trend(
                 f"该账套 {year} 年的科目表里没有可参与损益汇总的末级科目，返回的数全为 0。")
     if coverage["completeness"] == "NONE":
         notes.insert(
-            1, f"{year} 年这个区间里一张已记账凭证都没有 —— 下面的 0 是「没有业务」，"
-               f"不是「算错了」。")
+            1, f"{year} 年这个区间里一张凭证都没有（连未记账的也没有）—— "
+               f"下面的 0 是「没有业务」，不是「算错了」。")
 
     series: list[dict[str, Any]] = []
 
@@ -435,35 +439,79 @@ def income_expense_trend(
             notes.append(f"上一年（{prev_year}）没有损益发生额，无法计算同比。")
         else:
             excluded = coverage["excluded_unposted_vouchers"]
+            # **「这一年还有未记账凭证」才是这条保护的判据**，不是「有被排除的
+            # 一侧」—— 默认口径下 excluded 恒为 0，只按它判的话整段保护失效，
+            # 「本年只录了一张未记账的资产负债表凭证、损益一张没录」就会裸给
+            # 一个 -100%（把「账还没记」说成「收入归零」）。
+            drafts = coverage["unposted_vouchers"]
+            shaky = bool(excluded or drafts)
+            # 上一年（同比的**分母**）也在同一个 include_unposted 口径下算。
+            # 不说一句，agent 会把「由上年草稿算出来的基数」当成定稿数。
+            prev_drafts = (voucher_coverage(
+                tc.db, book_id, prev_window,
+                include_unposted=include_unposted)["unposted_vouchers"] or 0)
+            if prev_drafts:
+                notes.append(
+                    f"同比的**上一年基数**里也有 {prev_drafts} 张未记账凭证"
+                    "（已计入基数）—— 分母同样不是定稿数。")
             suppressed = []
             income_pct = _change_pct(cur_income, prev_income)
             expense_pct = _change_pct(cur_expense, prev_expense)
-            # 同比按侧保护：收入或费用任一侧为 0 且还有未记账凭证被排除时，
-            # 这一侧的 -100% 是记账状态造成的假象；另一侧仍可正常给同比。
-            if excluded and cur_income == 0:
+            # **本年整个区间一张凭证都没有**（连未记账的也没有）：拿一个空
+            # 区间与上一年比出来的 -100%，是把「账还没记」说成「收入归零」。
+            # 期间是**整年预建**的，所以「今年刚开始记」与「今年真没业务」
+            # 在这里长得一模一样 —— 这时最诚实的答案是「不给数字」。
+            empty_year = coverage["completeness"] == "NONE"
+            if empty_year:
                 income_pct = None
-                suppressed.append("收入")
-            if excluded and cur_expense == 0:
                 expense_pct = None
-                suppressed.append("费用")
-            if suppressed:
-                side = "、".join(suppressed)
                 notes.append(
-                    f"本年（{year}）{side}为 0，且该年还有 {excluded} 张未记账凭证"
-                    f"没算进来 —— 此时的{side}「同比 -100%」是记账状态造成的假象，"
-                    f"不是业务事实，因此不返回{side}同比数字。"
-                    "要看含未记账的口径请传 include_unposted=true。")
+                    f"本年（{year}）整个区间里一张凭证都没有，与上一年比出来的"
+                    "「同比 -100%」是把「账还没记」说成「收入归零」，"
+                    "因此本年不返回同比数字。")
+            else:
+                # 按侧保护：某一侧在**同比区间内**为 0（上一年那一侧有数）、
+                # 而这一年还有未记账凭证时，那一侧的 -100% 是记账状态造成的
+                # 假象；另一侧仍可正常给同比。
+                if shaky and cur_income == 0 and prev_income != 0:
+                    income_pct = None
+                    suppressed.append("收入")
+                if shaky and cur_expense == 0 and prev_expense != 0:
+                    expense_pct = None
+                    suppressed.append("费用")
+                if suppressed:
+                    side = "、".join(suppressed)
+                    # 说「同比区间内」不说「本年」：这两个数只算两年公共月份的
+                    # 那一段，账套启用月不是 1 月时，series 里是可能有数的。
+                    if excluded:
+                        notes.append(
+                            f"{side}在同比区间内为 0，且该年还有 {excluded} 张未记账凭证"
+                            f"没算进来 —— 此时的{side}「同比 -100%」是记账状态造成的假象，"
+                            f"不是业务事实，因此不返回{side}同比数字。"
+                            "要看含未记账的口径请传 include_unposted=true。")
+                    else:
+                        notes.append(
+                            f"{side}在同比区间内为 0，而这一年还有 {drafts} 张凭证"
+                            f"没记账（不限于损益类）—— 账可能还没记完，"
+                            f"此时的{side}「同比 -100%」有可能是记账状态造成的假象"
+                            f"（损益还没录全），不一定是业务事实，"
+                            f"因此不返回{side}同比数字。")
             if income_pct is not None or expense_pct is not None:
                 yoy = {"income_change_pct": income_pct,
                        "expense_change_pct": expense_pct}
-            if income_pct is None and "收入" not in suppressed:
+            if income_pct is None and "收入" not in suppressed and not empty_year:
                 notes.append(f"上一年（{prev_year}）收入为 0，无法计算收入同比。")
-            if expense_pct is None and "费用" not in suppressed:
+            if expense_pct is None and "费用" not in suppressed and not empty_year:
                 notes.append(f"上一年（{prev_year}）费用为 0，无法计算费用同比。")
-    if yoy_basis:
+    if yoy_basis and yoy is not None:
         notes.append(
             f"同比只比**同月区间**：{yoy_basis} —— 不是拿有数的这几个月去比"
             "上一年整整一年。")
+    elif yoy_basis:
+        # **没给数字时别再说「同比只比同月区间」** —— 那句话读起来像是一次
+        # 已经发生的比较，而 yoy 是 null。区间仍然给出来（它是本应比较的那段）。
+        notes.append(
+            f"本次**没有**给同比数字（原因见上），本应比较的区间是 {yoy_basis}。")
 
     tc.count(len(series))
     return envelope(IncomeExpenseTrendResult,
@@ -859,7 +907,7 @@ def render_report(
     period_code: PeriodCode = None,
     period_id: Annotated[Optional[int], Field(
         description="期间 id；与 period_code 二选一，id 优先")] = None,
-    include_unposted: IncludeUnposted = False,
+    include_unposted: IncludeUnposted = True,
     include_formula: Annotated[bool, Field(
         description="是否返回报表公式；默认 false，只返回行标题、列名和金额")] = False,
     include_empty: Annotated[bool, Field(
@@ -880,19 +928,21 @@ def render_report(
       如果 ``accounting_context.templates`` 里有 ``builtin=false`` 的用户模板，
       优先传它的 ``template_id``；同 code 时用户模板已经顶替内置模板。
     * ``period_code`` / ``period_id`` —— 二选一；都不传时取「当前在记的那一期」。
-    * ``include_unposted`` —— 默认 ``false``（只含**已记账**凭证，与总账、
-      科目余额表的默认口径一致）。这一条以前没有，于是「账还没记账」这件事
+    * ``include_unposted`` —— 默认 ``true``（已记账与未记账都算，与总账、
+      界面科目余额表的默认口径一致 —— 三处都含未记账）。这一条以前没有，
+      于是「账还没记账」这件事
       在报表里看不出来：期初栏与期末栏会一起停在期初快照上、平衡校验照样
-      是 0.00 —— 看着一切正常，其实整个数是记账状态决定的。现在可以显式
-      切换口径，而且无论开关如何都带 ``coverage`` 说明覆盖度。
+      是 0.00 —— 看着一切正常，其实整个数是记账状态决定的。现在**默认就
+      含未记账**（当期还没结账，未记账凭证是常态），要退回只看已记账传
+      ``false``；无论开关如何都带 ``coverage`` 说明覆盖度。
     * ``include_formula`` —— 默认 ``false``，只返回数值；排查模板时才传 ``true``。
     * ``include_empty`` / ``include_hidden`` —— 默认 ``false``：只返回**有值的
       单元格**，隐藏行（平衡校验行）与隐藏列不返回。列信息在顶层
       ``columns[]`` 声明一次，行里的单元格只带列号与值。
     * ``allow_degraded`` —— 默认 ``false``。**质量校验没过就不给数字**
-      （直接报错）：模板引用了本科目表没有的科目、资产负债表不平、
-      利润表净利润与同口径收支趋势对不上 —— 这三种情况都会让返回体
-      「看起来完全正常、结论却是错的」。确认要拿降级结果（带
+      （直接报错）：模板引用了本科目表没有的科目、科目类别与模板用法矛盾、
+      资产负债表不平、利润表净利润与同口径收支趋势对不上 —— 这四种情况都会
+      让返回体「看起来完全正常、结论却是错的」。确认要拿降级结果（带
       ``quality=DEGRADED``）再传 ``true``。
     """
     tc = current_tool_context(ctx)
@@ -910,19 +960,56 @@ def render_report(
     cols_by_no = {int(c["col_no"]): c for c in cols}
     sides = _column_sides(cols)
 
+    # 口径标识按**这张表实际用了哪套取数口径**给：
+    # 有「本期金额 / 本年累计」这类损益列 ⇒ 报表口径（排除结转凭证）；
+    # 只有期末 / 年初余额列 ⇒ 账簿口径（含结转凭证，与总账逐分相同）。
+    caliber = "report" if any(c.get("excludes_carry_forward") for c in cols) else "ledger"
+
+    # 覆盖度**在质量闸之前就算好** —— 闸门拦下时回执里也要说得清「本次
+    # 纳入了几张未记账凭证」，否则 agent 只看到「这张表不可信」，不知道
+    # 差额是不是就来自那几张没记账的草稿。
+    all_book_periods = all_periods(tc.db, book_id)
+    if caliber == "report":
+        coverage_periods = [p for p in all_book_periods
+                            if p.year == period.year and p.ord <= period.ord]
+        scope = "本年 1 月至本期"
+    else:
+        coverage_periods = [p for p in all_book_periods if p.ord <= period.ord]
+        scope = "账套首期至本期"
+    coverage = voucher_coverage(tc.db, book_id, coverage_periods,
+                                include_unposted=include_unposted)
+
     # -- 质量校验：先判能不能给数，再整形 --
     checks, reasons = _report_checks(tc.db, book_id, template, result, period,
                                      include_unposted, sides)
     quality = QUALITY_OK if not reasons else QUALITY_DEGRADED
     if reasons and not allow_degraded:
+        unposted = (coverage.get("unposted_vouchers") or 0)
+        # **别把原因说死，也别给死路。** 差额常常来自「模板没覆盖的科目」
+        # （某个自建科目、1901、成本类 4xxx），与这些凭证记没记账无关 ——
+        # 同一张凭证记上账后报错一字不差。而「模板引用了不存在的科目 /
+        # 科目类别矛盾」这两种结构性失败，换口径得到的是一字不差的同一个
+        # 错误，那时再劝它传 include_unposted=false 就是空转。
+        structural = bool(checks.get("missing_subject_codes")
+                          or checks.get("incompatible_subject_codes"))
+        hints = []
+        if unposted:
+            hints.append(
+                f"本次含 {unposted} 张**未记账**凭证（还没入账，可能被改、被删）。")
+        if not structural:
+            hints.append("差额也可能来自**本模板没画到的科目**，与记账状态无关。")
+            if unposted:
+                hints.append("想先看已记账口径请传 include_unposted=false。")
+        draft_hint = "".join(hints) + ("\n" if hints else "")
         raise McpBadRequest(
             "这份报表的质量校验没过，已拒绝返回可能错误的数字：\n"
             + "\n".join(f"{i}. {r}" for i, r in enumerate(reasons, start=1))
-            + "\n确认要拿降级结果（会带 quality=DEGRADED 标记）请传 allow_degraded=true；"
+            + "\n" + draft_hint
+            + "确认要拿降级结果（会带 quality=DEGRADED 标记）请传 allow_degraded=true；"
               "或者先修科目表 / 报表模板再问一次。",
             code="constraint_violation",
             detail={"quality": QUALITY_DEGRADED, "checks": checks,
-                    "reasons": reasons},
+                    "reasons": reasons, "coverage": coverage},
         )
 
     rows = []
@@ -967,34 +1054,43 @@ def render_report(
         "side": sides.get(int(c["col_no"])),
     } for c in cols]
 
-    # 口径标识按**这张表实际用了哪套取数口径**给：
-    # 有「本期金额 / 本年累计」这类损益列 ⇒ 报表口径（排除结转凭证）；
-    # 只有期末 / 年初余额列 ⇒ 账簿口径（含结转凭证，与总账逐分相同）。
-    caliber = "report" if any(c.get("excludes_carry_forward") for c in cols) else "ledger"
-
-    all_book_periods = all_periods(tc.db, book_id)
-    if caliber == "report":
-        coverage_periods = [p for p in all_book_periods
-                            if p.year == period.year and p.ord <= period.ord]
-        scope = "本年 1 月至本期"
-    else:
-        coverage_periods = [p for p in all_book_periods if p.ord <= period.ord]
-        scope = "账套首期至本期"
-    coverage = voucher_coverage(tc.db, book_id, coverage_periods,
-                                include_unposted=include_unposted)
+    # 口径标识与覆盖度在**质量闸之前**已经算好了（见上）—— 这里不再重算。
     cov_note = coverage_note(coverage)
 
     notes = [
-        "本表由报表求值器渲染，数字与界面上的报表逐格一致。",
+        # **与界面比什么，取决于本次口径。** 写死成「差的就是未记账那部分」
+        # 在 include_unposted=false 时就是假的（两边完全一样）。
+        ("本表由报表求值器渲染，与界面上的报表**同一口径下**逐格一致 —— "
+         "界面上的报表页只给已记账口径，本次含未记账，差的就是未记账凭证那部分。"
+         if include_unposted else
+         "本表由报表求值器渲染，与界面报表页（同样只给已记账口径）逐格一致 —— "
+         "本次只含已记账凭证，两边数字应当完全相同。"),
         "金额单位为元、两位小数，以字符串承载；负数是红字（冲销），照原样保留符号。",
         "本次取数%s%s。"
         % ("包含" if include_unposted else "只含",
            "已记账与未记账凭证" if include_unposted else "已记账（POSTED）凭证"),
     ]
+    if include_unposted and (coverage.get("unposted_vouchers") or 0) > 0:
+        # **与 ledger_balance 的「预计余额」同一档定性。** 只写「包含未记账
+        # 凭证」而不说这意味着什么，agent 会把这张表当正式报表报出去。
+        # 但**不能说成整张表都是草稿**（只算有草稿的时候）：全已记账、已结账、
+        # 空区间也这么写，会跟同一返回体的 coverage 打架。
+        notes.append(
+            "以上未记账凭证还没入账 —— 这张表里**含它们的金额**，是「草稿口径的"
+            "预计报表」，不是已入账报表；它们记上账（或被改、被删）后这个数会变。"
+            "只看已记账请传 include_unposted=false。")
     if cov_note:
         # **放在最前面**：口径解释比数字本身更重要 ——
         # 「数字和科目余额表对不上」的根因往往就在这里。
         notes.insert(0, cov_note)
+    if not include_unposted and (coverage.get("excluded_unposted_vouchers") or 0):
+        # **只看已记账会让「模板没覆盖到某个科目」变得看不见。** 质量闸比的是
+        # 利润表与同口径趋势 —— 两边都只算已记账，草稿里的那个科目在两边都是
+        # 0，闸门照样判 OK。不说一句，agent 会把「模板缺科目」当成「没有业务」。
+        notes.append(
+            "本次只看已记账：差额若全在未记账凭证里（比如模板没覆盖到的科目只在"
+            "草稿上出现），这张表不会有任何信号 —— quality=OK 只说明按这个口径"
+            "对得上，不代表模板覆盖了全部科目。")
     if reasons:
         # 降级结果（allow_degraded=true）必须**先说清它不可信**。
         notes.insert(0, "这份报表的质量校验没过（quality=DEGRADED），"

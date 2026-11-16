@@ -176,6 +176,27 @@ def test_未知动作与混合动作族被拒绝(book):
 # --------------------------------------------------------------------- 科目
 
 
+def test_科目编码写成数字也能用(db, book, admin_user):
+    """客户端把「9901」这种编码**转成了数字** —— 科目照样建得起来。
+
+    **金额那次事故的同一个成因**：客户端的参数编码层会把「能解析成数字的
+    字符串」自动转成 JSON 数字。编码本身就是**合法的数字**，agent 改不掉
+    （它写的就是编码），服务端必须照收并归一成字符串。
+
+    代价说清楚：前导零在客户端那一步就丢了（``"0101"`` → ``101``），
+    这一条服务端补不回来。
+    """
+    token = _token(db, admin_user)
+    proposal = _create(db, token, admin_user, book, [{
+        "action": "create_subject", "year": 2026, "code": 9901,
+        "name": "AI 数字编码科目", "category": "ASSET"}])
+    _direct(proposal)
+
+    db.expire_all()
+    created = _subject(db, book, "9901")
+    assert created is not None and created.code == "9901"
+
+
 def test_创建科目免密码_直接执行不留待审提案(db, book, admin_user):
     token = _token(db, admin_user)
     proposal = _create(db, token, admin_user, book, [{

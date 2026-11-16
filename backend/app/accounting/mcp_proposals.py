@@ -39,7 +39,7 @@ from sqlalchemy.orm import Session, selectinload
 from app.accounting import archive
 from app.accounting import organize as svc_organize
 from app.accounting.audit_helper import log, voucher_snapshot
-from app.accounting.util import find_period, money
+from app.accounting.util import amount_text, find_period, money
 from app.accounting.vouchers import (assert_date_order, create_voucher,
                                      update_voucher, validate_new_voucher,
                                      version_token, _validate_entries)
@@ -73,8 +73,6 @@ SIMILAR_WINDOW_DAYS = 7
 
 #: ``YYYY-MM``。
 _PERIOD_CODE = re.compile(r"^(\d{4})-(\d{2})$")
-#: 金额：两位小数字符串。允许负号（红字冲销）。
-_AMOUNT_TEXT = re.compile(r"^-?\d{1,18}\.\d{2}$")
 
 
 # --------------------------------------------------------------------- 错误
@@ -138,18 +136,25 @@ class ProposalEntryIn(BaseModel):
 
     subject_id: int = Field(gt=0)
     direction: Literal["DEBIT", "CREDIT"]
-    #: 两位小数字符串（如 ``"1200.00"``）。负数 = 红字。
+    #: 两位小数的金额（如 ``"1200.00"``）。负数 = 红字。
+    #: **字符串或数字都行** —— 客户端会把数字样字符串转成 JSON 数字，
+    #: 只认字符串会让每一笔金额都被拒（见 ``util.amount_text``）。
     amount: str
     summary: str = ""
 
-    @field_validator("amount")
+    @field_validator("amount", mode="before")
     @classmethod
-    def _check_amount(cls, value: str) -> str:
-        if not _AMOUNT_TEXT.match(value or ""):
-            raise ValueError(
-                "金额必须是两位小数的字符串，例如 \"1200.00\"（负数表示红字）")
-        # 统一交给全系统唯一那份量化口径；非法/超量级会抛 ValueError。
-        return str(money(value))
+    def _normalize_amount(cls, value):
+        """把字符串与数字**归一成两位小数的字符串**（规矩见 ``util.amount_text``）。
+
+        **为什么要在这里拦。** 客户端会把「能解析成数字的字符串」自动转成
+        JSON 数字（写 ``"12.78"`` 到服务端就是 float ``12.78``）。若金额
+        只认字符串，每一笔金额都会被先一步拒掉；``None``、列表、字典这类
+        形态若交给 pydantic 的类型校验，agent 拿到的是一句英文的
+        「Input should be a valid string」—— 它不知道该改成什么。中文报错
+        才指得路。
+        """
+        return amount_text(value)
 
 
 class ProposalOperationIn(BaseModel):

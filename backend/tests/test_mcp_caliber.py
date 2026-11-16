@@ -87,9 +87,9 @@ def test_余额表口径与HTTP一致(db, book, admin_user, principal, periods,
         queries.subjects_for_periods(db, book.id, [period]),
         period, False)
 
-    # MCP 侧
+    # MCP 侧（**两端显式同一个口径** —— 否则测的是两个口径，恒等就成了一句废话）
     mcp = call_tool("ledger_balance", principal, book_id=book.id,
-                    period_code=period.code)
+                    period_code=period.code, include_unposted=False)
     mcp_rows = mcp["rows"]
 
     assert mcp_rows, "MCP 余额表返回了空表"
@@ -152,8 +152,8 @@ def test_损益口径与利润表一致(db, book, admin_user, principal, make_vo
     父级与末级一起加，就会翻倍 —— 所以这条用例同时钉住了「只加末级」
     这件事。
     """
-    # **必须 posted=True**：默认是 UNPOSTED，而所有口径默认只读已记账的
-    # 凭证（``status="POSTED"``）—— 未记账的凭证不进账。
+    # 凭证建成已记账：这条比的是「趋势 vs 利润表」两个工具的**同口径**数字
+    # （默认口径含未记账，两边一致），与记账状态无关。
     make_voucher("2026-05-08",
                  dr=[("1002", "5000.00", "收款")],
                  cr=[("5001", "5000.00", "营业收入")], posted=True)

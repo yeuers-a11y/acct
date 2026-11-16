@@ -40,7 +40,8 @@ from app.mcp.schemas import (
     SharedCardReconcileResult,
 )
 from app.mcp.tools.base import (
-    Page, PageSize, add_readonly_tool, current_tool_context, envelope, mcp_tool,
+    LooseText, Page, PageSize, add_readonly_tool, current_tool_context,
+    envelope, mcp_tool,
 )
 from app.plugins.call import call_plugin_route
 from app.plugins.errors import PluginError
@@ -256,7 +257,7 @@ def get_shared_card_ledger_line(
 def get_shared_card_candidates(
     ctx: Context,
     card_id: CardId,
-    tx_id: Annotated[Optional[str], Field(
+    tx_id: Annotated[LooseText, Field(
         description="只看某一笔银行交易；不传表示这个范围内的全部交易")] = None,
     book_id: Annotated[Optional[int], Field(
         description="只看某一本成员账套的候选；不传表示全部成员账套")] = None,
@@ -267,7 +268,8 @@ def get_shared_card_candidates(
     """读取一张共享卡的银行流水 ↔ 账面分录候选匹配。"""
     tc = current_tool_context(ctx)
     payload = _call(f"/cards/{int(card_id)}/candidates",
-                    {"tx_id": tx_id, "book_id": book_id, "month": month,
+                    {"tx_id": tx_id, "book_id": book_id,
+                     "month": month,
                      "page": page, "page_size": page_size or 50})
     rows = []
     for row in payload.get("rows") or []:

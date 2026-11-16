@@ -25,7 +25,12 @@ import uuid
 from decimal import Decimal
 
 import pytest
+from pydantic import ValidationError
 
+from app.mcp.tools.detail import (check_period_payments, latest_payment,
+                                 ledger_balance, search_vouchers)
+from app.mcp.tools.navigation import find_subjects
+from app.mcp.tools.sharedcard import get_shared_card_candidates
 from app.models import Book, UserBook
 from tests.conftest import build_voucher_factory
 from tests.mcp_helpers import (call_tool, call_tool_expect_error, make_ctx,
@@ -243,18 +248,22 @@ def test_认不出出参模型时错误回执也不退回旧形状():
 
 # ===================================================================== P0-3
 
-def test_收支趋势_能显式包含未记账凭证(db, book, make_voucher, principal):
-    """**P0-3**：以前没有 ``include_unposted``，未记账年份只能看到全 0。"""
+def test_收支趋势_默认含未记账凭证(db, book, make_voucher, principal):
+    """**默认就把未记账的算进来**：当期还没结账，未记账凭证是常态。
+
+    以前默认只读已记账，agent 第一次调用拿到的是「2026 年收入全 0」，
+    得再补传 ``include_unposted=true`` 重来一次 —— 白花一次调用。
+    """
     make_voucher("2026-03-08", dr=[("1002", "20000.00", "收租")],
                  cr=[("5001", "20000.00", "租金收入")], posted=False)
 
-    posted_only = call_tool("income_expense_trend", principal, book_id=book.id,
-                            year=2026)
-    assert posted_only["series"][2]["income"] == "0.00"
+    default = call_tool("income_expense_trend", principal, book_id=book.id,
+                        year=2026)
+    assert default["series"][2]["income"] == "20000.00"
 
-    with_unposted = call_tool("income_expense_trend", principal, book_id=book.id,
-                              year=2026, include_unposted=True)
-    assert with_unposted["series"][2]["income"] == "20000.00"
+    posted_only = call_tool("income_expense_trend", principal, book_id=book.id,
+                            year=2026, include_unposted=False)
+    assert posted_only["series"][2]["income"] == "0.00"
 
 
 def test_收支趋势_零值带覆盖度说明(db, book, make_voucher, principal):
@@ -262,13 +271,23 @@ def test_收支趋势_零值带覆盖度说明(db, book, make_voucher, principal
     make_voucher("2026-03-08", dr=[("1002", "20000.00", "收租")],
                  cr=[("5001", "20000.00", "租金收入")], posted=False)
 
-    out = call_tool("income_expense_trend", principal, book_id=book.id, year=2026)
+    # 只看已记账时：那笔未记账的没算进来，零值不能当业务事实
+    out = call_tool("income_expense_trend", principal, book_id=book.id,
+                    year=2026, include_unposted=False)
 
     coverage = out["coverage"]
     assert coverage["posting"] == "POSTED_ONLY"
     assert coverage["excluded_unposted_vouchers"] == 1
     assert coverage["completeness"] == "PARTIAL"
     assert any("没记账" in n or "未记账" in n for n in out["notes"]), out["notes"]
+
+    # 默认口径含未记账：同一笔数直接算进来了，覆盖度是完整的
+    default = call_tool("income_expense_trend", principal, book_id=book.id,
+                        year=2026)
+    assert default["coverage"]["posting"] == "POSTED_AND_UNPOSTED"
+    assert default["coverage"]["unposted_vouchers"] == 1
+    assert default["coverage"]["excluded_unposted_vouchers"] == 0
+    assert default["coverage"]["completeness"] == "FULL"
 
 
 def test_收支趋势_本年未记账时不给假的同比(db, two_year_book, admin_user,
@@ -277,6 +296,9 @@ def test_收支趋势_本年未记账时不给假的同比(db, two_year_book, ad
 
     它是整个 MCP 里最容易造成错误决策的单个返回值：读它的人会得出
     「今年收入归零」这个结论，而真相是「今年还没记账」。
+
+    这条只在**只看已记账**的口径下成立（默认口径含未记账，那个假同比
+    就不存在了），所以显式传 ``include_unposted=False``。
     """
     make = build_voucher_factory(db, two_year_book, admin_user)
     # 2025 有已记账的损益
@@ -287,10 +309,58 @@ def test_收支趋势_本年未记账时不给假的同比(db, two_year_book, ad
          cr=[("5001", "50000.00", "2026 租金收入")], posted=False)
 
     out = call_tool("income_expense_trend", principal,
-                    book_id=two_year_book.id, year=2026)
+                    book_id=two_year_book.id, year=2026,
+                    include_unposted=False)
 
     assert out["yoy"] is None, f"不该给同比：{out['yoy']}"
     assert any("同比" in n for n in out["notes"]), out["notes"]
+
+
+def test_收支趋势_默认口径下也不把还没记说成收入归零(
+        db, two_year_book, admin_user, principal):
+    """默认含未记账之后，这条保护不能跟着失效。
+
+    本年只录了一张**未记账的资产负债表凭证**（对账场景：先把对方给的单子
+    录进去），损益一张没录。这条保护以前挂在 ``excluded_unposted_vouchers``
+    上 —— 默认口径下它恒为 0，于是裸给一个 ``income_change_pct="-100.00"``，
+    ``completeness`` 还是 FULL，notes 一句解释都没有：正是「把『账还没记』
+    说成『收入归零』」那个事故换个方式回来。
+    """
+    make = build_voucher_factory(db, two_year_book, admin_user)
+    make("2025-03-08", dr=[("1002", "100000.00", "2025 收租")],
+         cr=[("5001", "100000.00", "2025 租金收入")], posted=True)
+    # 2026 只有一张未记账的、不碰损益的凭证
+    make("2026-03-08", dr=[("1601", "500.00", "赊购设备")],
+         cr=[("2202", "500.00", "应付设备款")], posted=False)
+
+    out = call_tool("income_expense_trend", principal,
+                    book_id=two_year_book.id, year=2026)
+
+    assert out["coverage"]["posting"] == "POSTED_AND_UNPOSTED"
+    assert out["coverage"]["unposted_vouchers"] == 1
+    assert out["yoy"] is None, f"默认口径下也不该给这个假同比：{out['yoy']}"
+    assert any("没记账" in n for n in out["notes"]), out["notes"]
+    # 覆盖度也要自己说话：默认口径下这句以前整段沉默
+    assert any("本次口径含未记账" in n for n in out["notes"]), out["notes"]
+
+
+def test_收支趋势_本年整年没凭证时不给假的同比(db, two_year_book, admin_user,
+                                            principal):
+    """本年整年一张凭证都没有时，「同比 -100%」是假象。
+
+    期间是**整年预建**的，所以「今年刚开始记」与「今年真没业务」在这时
+    长得一模一样 —— 拿空区间与上一年比出来的 -100%，会被直接写进汇报。
+    """
+    make = build_voucher_factory(db, two_year_book, admin_user)
+    make("2025-03-08", dr=[("1002", "100000.00", "2025 收租")],
+         cr=[("5001", "100000.00", "2025 租金收入")], posted=True)
+
+    out = call_tool("income_expense_trend", principal,
+                    book_id=two_year_book.id, year=2026)
+
+    assert out["coverage"]["completeness"] == "NONE"
+    assert out["yoy"] is None, f"不该给同比：{out['yoy']}"
+    assert any("账还没记" in n for n in out["notes"]), out["notes"]
 
 
 def test_收支趋势_非法粒度给可读的参数错误(db, book, principal):
@@ -423,11 +493,20 @@ def test_科目余额表_区间覆盖度包含中间期间的未记账凭证(db,
                  cr=[("1002", "50.00", "付款")], posted=False)
 
     out = call_tool("ledger_balance", principal, book_id=book.id,
-                    from_period_code="2026-01", period_code="2026-03")
+                    from_period_code="2026-01", period_code="2026-03",
+                    include_unposted=False)
 
     assert out["coverage"]["periods_total"] == 3
     assert out["coverage"]["excluded_unposted_vouchers"] == 1
     assert out["coverage"]["completeness"] == "PARTIAL"
+
+    # 默认口径含未记账：中间那期那张没记账的凭证也算进来了
+    default = call_tool("ledger_balance", principal, book_id=book.id,
+                        from_period_code="2026-01", period_code="2026-03")
+    assert default["coverage"]["periods_total"] == 3
+    assert default["coverage"]["unposted_vouchers"] == 1
+    assert default["coverage"]["excluded_unposted_vouchers"] == 0
+    assert default["coverage"]["completeness"] == "FULL"
 
 
 def test_科目余额表单期覆盖度包含此前期间的未记账凭证(db, book, make_voucher,
@@ -437,11 +516,21 @@ def test_科目余额表单期覆盖度包含此前期间的未记账凭证(db, 
                  cr=[("1002", "50.00", "付款")], posted=False)
 
     out = call_tool("ledger_balance", principal, book_id=book.id,
-                    period_code="2026-03")
+                    period_code="2026-03", include_unposted=False)
 
     assert out["coverage"]["periods_total"] == 3
     assert out["coverage"]["excluded_unposted_vouchers"] == 1
     assert out["coverage"]["completeness"] == "PARTIAL"
+
+    # 默认口径含未记账：此前期间那张没记账的凭证也算进来了
+    default = call_tool("ledger_balance", principal, book_id=book.id,
+                        period_code="2026-03")
+    assert default["coverage"]["unposted_vouchers"] == 1
+    assert default["coverage"]["excluded_unposted_vouchers"] == 0
+    assert default["coverage"]["completeness"] == "FULL"
+    # 含未记账的余额是「预计余额」，notes 必须说清楚，不能让 agent
+    # 把它当正式账上余额报出去。
+    assert any("预计余额" in n for n in default["notes"]), default["notes"]
 
 
 def test_科目余额表_跨年科目id不匹配时给结构化错误(db, book, principal):
@@ -1000,3 +1089,46 @@ def test_科目查询_查空时提示其它年度有同编码科目(db, book, pr
                       keyword="999999")
     assert empty["items"] == []
     assert empty["hint"] is None or "年度" in empty["hint"]
+
+
+# ------------------------- 客户端把文本转成数字（2026-11-16 金额那次的同一个成因）
+
+#: 「数字也是合法取值」的文本入参：(工具函数, 参数名)。
+#:
+#: 客户端会把「能解析成数字的字符串」自动转成 JSON 数字 —— ``"1002"`` 这种
+#: 科目编码到了服务端就是 int，纯 ``str`` 的公参先用 ``string_type`` 拒掉，
+#: 而 agent 改不掉（它写的本来就是编码）。
+_NUMERIC_TEXT_PARAMS = [
+    (find_subjects, "keyword"),
+    (search_vouchers, "keyword"),
+    (ledger_balance, "keyword"),
+    (latest_payment, "subject_keyword"),
+    (check_period_payments, "subject_keyword"),
+    (get_shared_card_candidates, "tx_id"),
+]
+
+
+@pytest.mark.parametrize("fn,param", _NUMERIC_TEXT_PARAMS)
+def test_数字形态的文本入参被归一成字符串(fn, param):
+    """``1002`` / ``1002.0`` / ``Decimal("1002.00")`` 一律归一成 ``"1002"``。
+
+    **为什么在 SDK 的 arg_model 上测。** 直接调工具函数绕过类型校验，证明不了
+    「客户端转过来的数字能进来」—— 而那一层正是事故现场。
+
+    ``1002.0`` 单列一格：归一若留着 ``".0"``，子串匹配会静默查不到（0 条比
+    报错糟）。文本本身照旧原样通过，**布尔不是文本** —— 只收数字，不收别的。
+    """
+    from mcp.server.mcpserver.utilities.func_metadata import func_metadata
+
+    arg_model = func_metadata(fn).arg_model
+
+    def _parse(raw):
+        return getattr(arg_model.model_validate(
+            {"ctx": make_ctx(), "book_id": 1, "card_id": 1, param: raw}), param)
+
+    for raw in (1002, 1002.0, Decimal("1002.00")):
+        assert _parse(raw) == "1002", raw
+    assert _parse("银行存款") == "银行存款"
+    assert _parse(None) is None
+    with pytest.raises(ValidationError):
+        _parse(True)

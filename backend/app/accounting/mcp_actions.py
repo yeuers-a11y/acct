@@ -30,7 +30,7 @@ from datetime import date, timedelta
 from types import SimpleNamespace
 from typing import Annotated, Literal, Optional, Union
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, model_validator
 from sqlalchemy import or_, select
 from sqlalchemy.orm import Session, selectinload
 
@@ -44,7 +44,7 @@ from app.accounting.mcp_proposals import (
     ProposalForbidden, ProposalInvalid, ProposalNotFound, ProposalStale,
     _as_mcp_error, _now, _review_base, serialize,
 )
-from app.accounting.util import find_period
+from app.accounting.util import find_period, input_text
 from app.core.config import settings
 from app.core.db import SessionLocal
 from app.core.deps import is_read_only
@@ -94,6 +94,16 @@ CATEGORIES = ("ASSET", "LIABILITY", "EQUITY", "COST", "PROFIT")
 # --------------------------------------------------------------------- 入参
 
 
+#: 科目编码入参。**类型是「字符串，或客户端转过来的数字」。**
+#:
+#: 客户端会把「能解析成数字的字符串」自动转成 JSON 数字 —— ``"1002"`` 这种
+#: 合法编码也会被转走，纯 ``str`` 会先用 ``string_type`` 拒掉一条写对了的调用。
+#: 归一交给 ``util.input_text``（与 MCP 文本入参同一份）；长度仍是 1~40。
+#: 代价：前导零在客户端那一步就丢了（``"0101"`` → ``101``），服务端补不回来。
+SubjectCode = Annotated[str, BeforeValidator(input_text),
+                        Field(min_length=1, max_length=40)]
+
+
 class _Op(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -108,7 +118,7 @@ class DeleteVoucherOp(_Op):
 class CreateSubjectOp(_Op):
     action: Literal["create_subject"]
     year: int = Field(ge=2000, le=2200)
-    code: str = Field(min_length=1, max_length=40)
+    code: SubjectCode
     name: str = Field(min_length=1, max_length=200)
     category: Literal["ASSET", "LIABILITY", "EQUITY", "COST", "PROFIT"]
     direction: Literal["DEBIT", "CREDIT"] = "DEBIT"
@@ -127,7 +137,7 @@ class RecodeSubjectOp(_Op):
     action: Literal["recode_subject"]
     year: int = Field(ge=2000, le=2200)
     subject_id: int = Field(gt=0)
-    code: str = Field(min_length=1, max_length=40)
+    code: SubjectCode
 
 
 class DeleteSubjectOp(_Op):

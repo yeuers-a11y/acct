@@ -226,6 +226,31 @@ def test_自定义模板不硬套内置表的平衡与利润校验(db, book, pri
 # --------------------------------------------------------------------- P1-2 双栏表
 
 
+def test_草稿定性只在真有未记账凭证时出现(db, book, make_voucher, principal):
+    """「这张表是草稿口径的预计报表」不能无条件加。
+
+    全已记账 / 已结账 / 空区间也这么写，会与同一返回体的 coverage 打架 ——
+    agent 会把一张定稿表说成「预计数」，反过来也会把「这次没给草稿定性」
+    当成漏了。同时钉住：只看已记账时，第一条 note 不能说「差的就是未记账那部分」
+    （那个口径下两边根本不该有差）。
+    """
+    make_voucher("2026-03-08", dr=[("1002", "20000.00", "收租")],
+                 cr=[("5001", "20000.00", "租金收入")], posted=True)
+
+    posted_only = render(principal, book, include_unposted=False)
+    assert not any("预计报表" in n for n in posted_only["notes"]), posted_only["notes"]
+    assert not any("差的就是未记账凭证那部分" in n for n in posted_only["notes"]), \
+        posted_only["notes"]
+    assert any("两边数字应当完全相同" in n for n in posted_only["notes"]), \
+        posted_only["notes"]
+
+    make_voucher("2026-03-09", dr=[("1002", "1000.00", "收租")],
+                 cr=[("5001", "1000.00", "租金收入")], posted=False)
+    default = render(principal, book)
+    assert default["coverage"]["unposted_vouchers"] == 1
+    assert any("预计报表" in n for n in default["notes"]), default["notes"]
+
+
 def test_双栏表左右两半都有行名_列标明左右(db, book, make_voucher, principal):
     """资产负债表的左右两半**同名**（「期末余额」有两列），光看列名分不出左右。
 

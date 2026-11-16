@@ -85,24 +85,36 @@ class Coverage(_Row):
     「真的没有这笔业务」/「有业务但没记账」/「口径把它排除了」。
     以前只能靠另一个工具去猜；现在看 ``coverage`` 就能知道：
 
-    * ``excluded_unposted_vouchers`` > 0 ⇒ **账没记账**，零值不可当业务事实；
+    * ``posting == "POSTED_AND_UNPOSTED"`` 且 ``unposted_vouchers`` > 0
+      ⇒ **这个区间里有未记账草稿**，数是「按当前记账进度」的，不是已入账的正式数
+      （张数按期间统计，查询被科目 / 关键字收窄时不一定都算在结果里）；
+    * ``excluded_unposted_vouchers`` > 0 ⇒ **你显式要求了单边口径**，零值不可当业务事实；
     * ``completeness == "NONE"`` ⇒ 这个区间确实一张凭证都没有；
-    * ``completeness == "FULL"`` ⇒ 覆盖完整，零值就是真的零值。
+    * ``completeness == "FULL"`` ⇒ 没有因记账状态排除任何一边 ——
+      **默认口径下这不等于这些凭证都已入账**。
     """
 
     posting: str = Field(
         description="记账状态口径：POSTED_ONLY 只含已记账 / "
-                    "POSTED_AND_UNPOSTED 两者都含 / UNPOSTED_ONLY 只含未记账")
+                    "POSTED_AND_UNPOSTED 两者都含（**默认口径**） / "
+                    "UNPOSTED_ONLY 只含未记账")
     posted_vouchers: int = Field(default=0, description="纳入统计的已记账凭证张数")
-    unposted_vouchers: int = Field(default=0, description="纳入统计的未记账凭证张数")
+    unposted_vouchers: int = Field(
+        default=0,
+        description="纳入统计的未记账凭证张数。**按期间统计**（不随科目 / 关键字"
+                    "过滤收窄）：>0 说明这个区间里有草稿，但不一定都在本次的结果里")
     excluded_unposted_vouchers: int = Field(
-        default=0, description="**因口径被排除**的未记账凭证张数（>0 时零值不可当业务事实）")
+        default=0,
+        description="**因口径被排除**的未记账凭证张数（默认口径下恒为 0；>0 说明你显式"
+                    "要求了只看已记账，零值不可当业务事实）")
     excluded_posted_vouchers: int = Field(
         default=0, description="**因口径被排除**的已记账凭证张数（只看未记账时 >0）")
     periods_with_data: int = Field(default=0, description="有凭证的期间数")
     periods_total: int = Field(default=0, description="期间总数")
     completeness: str = Field(
-        default="FULL", description="覆盖度：FULL 完整 / PARTIAL 有东西没算进来 / NONE 一张都没有")
+        default="FULL",
+        description="覆盖度：FULL 没有因记账状态排除任何一边（**默认口径下不等于都已入账**）"
+                    " / PARTIAL 有东西没算进来 / NONE 一张都没有")
 
 
 # --------------------------------------------------------------------- 导航类
@@ -130,8 +142,9 @@ class YearProgress(_Row):
         default=0, description="该年的**已记账**凭证数（vouchers − 这个数 = 未记账）")
     unposted_vouchers: int = Field(
         default=0,
-        description="该年的**未记账**凭证数。>0 ⇒ 这一年的账还没记完，"
-                    "看到的余额/报表只含已记账的那部分")
+        description="该年的**未记账**凭证数。>0 ⇒ 这一年的账还没记完；"
+                    "取数默认**已含**这些凭证，只有显式只看已记账时"
+                    "余额/报表才缺这一部分")
 
 
 class BookInit(_Row):
@@ -414,9 +427,13 @@ class PaymentRecord(_Row):
     subject: Optional[SubjectRef] = Field(default=None, description="目标科目")
     counterparty: Optional[SubjectRef] = Field(default=None, description="对方科目")
     kind: str = Field(
-        description="这条分录的性质：PAID 已付 / ACCRUED 仅计提未付 / "
-                    "RECEIVED 已收款 / OTHER 其它往来")
-    kind_name: str = Field(description="上述性质的中文名")
+        description="这条分录的**对方科目性质**：PAID（对方是现金类，钱出去了）/ "
+                    "ACCRUED（对方是负债类，只计提）/ RECEIVED（对方是现金类，"
+                    "钱进来了）/ OTHER（其它往来）。不代表已记账 —— 看 status")
+    kind_name: str = Field(
+        description="上述性质的中文名。**这是「对方科目性质」的判定，不代表已记账** ——"
+                    " 是否入账看 status：默认 records[] 会含 status=UNPOSTED 的记录，"
+                    "它的 kind 仍可能是 PAID，那只说明对方是现金类，钱还没记账")
     status: str = Field(description="凭证状态：POSTED 已记账 / UNPOSTED 未记账")
     period_code: Optional[str] = Field(default=None, description="所属期间（YYYY-MM）")
     summary: str = Field(description="摘要")
@@ -460,7 +477,9 @@ class LatestPaymentResult(McpResult):
         description="命中分录**按摘要**的分布（摘要 + 条数 + 金额）。"
                     "用来核对「这笔钱到底是记的什么」—— 关键词命中的是复合科目"
                     "（如「电费」命中「水电费」）时，金额里混着什么一目了然；"
-                    "服务端只报**实际记的摘要**，不替你拆分")
+                    "服务端只报**实际记的摘要**，不替你拆分。"
+                    "**已付时只含已记账**（与 amount 同一批分录）；没有已付时是本期的"
+                    "命中分录，默认口径下含未记账的候选")
     nearby_subjects: list[SubjectRef] = Field(
         default_factory=list,
         description="关键词**没命中任何科目**时给出的近似科目（按名字像的程度排序）")
@@ -491,7 +510,8 @@ class CheckPeriodPaymentsResult(McpResult):
     matched_summaries: list[SummaryAmount] = Field(
         default_factory=list,
         description="命中分录**按摘要**的分布（摘要 + 条数 + 金额）。"
-                    "已付时是构成已付金额的那些分录；没有已付时是本期命中的分录。"
+                    "已付时是**构成已付金额的那些分录（只含已记账）**；"
+                    "没有已付时是本期命中的分录（默认口径下含未记账的候选）。"
                     "只报**实际记的摘要**，不替你把复合科目拆成几项")
     nearby_subjects: list[SubjectRef] = Field(
         default_factory=list,
@@ -702,12 +722,18 @@ class IncomeExpenseTrendResult(McpResult):
 
     year: int = Field(description="会计年度")
     series: list[TrendPoint] = Field(default_factory=list, description="逐期收支")
-    yoy: Optional[TrendYoy] = Field(default=None, description="与上一年的同比")
+    yoy: Optional[TrendYoy] = Field(
+        default=None,
+        description="与上一年的同比。为 null 表示这次**有意不给数字**"
+                    "（基期没有损益、或本年还没记完账会让同比变成假的 -100%），"
+                    "原因写在 notes 里 —— 不要把 null 读成「没有变化」")
     yoy_basis: Optional[str] = Field(
         default=None,
         description="同比比较的两段区间，如「2026-01~2026-09 vs 2025-01~2025-09」。"
                     "**同比只比同月区间**（本年有数的那几个月 vs 上一年同样的几个月），"
-                    "不是拿 9 个月比 12 个月；算不出来时为 null。")
+                    "不是拿 9 个月比 12 个月；连区间都算不出来时为 null"
+                    "（此时 yoy 一定也是 null）；区间算得出来但本次没给数字时仍然给出，"
+                    "那是「本应比较」的区间")
     carry_forward_excluded: bool = Field(
         description="是否已排除结转凭证（报表口径恒为真）")
 
@@ -861,9 +887,9 @@ class RenderReportResult(McpResult):
     notices: list[ReportNotice] = Field(default_factory=list, description="提示")
     errors: list[str] = Field(default_factory=list, description="报表级报错")
     include_unposted: bool = Field(
-        default=False,
-        description="本次取数是否包含**未记账**凭证（false＝只含已记账，"
-                    "与总账、科目余额表的默认口径一致）")
+        default=True,
+        description="本次取数是否包含**未记账**凭证（默认含 —— 当期通常还没"
+                    "结账；false＝只含已记账）")
 
 
 # --------------------------------------------------------------------- 资金线

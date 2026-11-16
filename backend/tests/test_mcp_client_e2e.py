@@ -94,6 +94,25 @@ def test_真实客户端能握手并拿到完整工具清单(token, book):
     assert payload["book_id"] == book.id
 
 
+def test_真实客户端传数字金额也能用(token, book):
+    """金额入参传 **JSON 数字** 也要能用。
+
+    客户端会把「能解析成数字的字符串」自动转成 JSON 数字：说明里让人写
+    ``min_amount="500.00"``，到了服务端就是 ``500.0``。入参声明成字符串时，
+    SDK 那一步会以 ``string_type`` 把它拒掉 —— 于是金额筛选这条路整个是死的。
+
+    这条走的是真实客户端那条路：JSON 里就是数字，服务端不许在类型那一步拦它。
+    """
+    _init, _tools, call = _run_client(
+        "http://testserver/api/mcp", token,
+        {"book_id": book.id, "min_amount": 500.00},
+        tool_name="search_vouchers")
+    assert not call.is_error, call.content[0].text
+    payload = call.structured_content
+    assert payload["caliber"] == "voucher"
+    assert payload["book_id"] == book.id
+
+
 def test_真实客户端拿到的是结构化错误而不是异常(client, auth, token, book, db):
     """工具报错时，客户端拿到的是 ``is_error`` + 结构化 code/message。
 

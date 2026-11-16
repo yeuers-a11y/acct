@@ -37,10 +37,11 @@ from typing import Annotated, Any, Callable, Iterator, Optional, TypeVar
 
 from mcp.server.mcpserver import Context
 from mcp.types import ToolAnnotations
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, BeforeValidator, Field
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from app.accounting.util import input_text
 from app.core.config import settings
 from app.core.db import SessionLocal
 
@@ -63,7 +64,22 @@ ModelT = TypeVar("ModelT", bound=BaseModel)
 BookId = Annotated[int, Field(description="账套 id，从 list_books 获取")]
 SubjectId = Annotated[Optional[int], Field(
     description="科目 id；科目 id 按会计年度区分，跨年不能混用")]
-SubjectKeyword = Annotated[Optional[str], Field(
+
+#: 文本入参的类型：**字符串，或客户端转过来的数字**。
+#:
+#: **为什么连文本也收数字。** 客户端会把「能解析成数字的字符串」自动转成
+#: JSON 数字 —— 「1002」（银行存款的科目编码）这种**合法的数字**也会被转走，
+#: 于是类型校验先一步拒掉，而 agent 改不掉（它写的本来就是编码）。
+#:
+#: **归一收在这里**（``BeforeValidator``），不在每个工具函数里手写一遍：
+#: 逐处手写的话，以后新加的文本入参只要漏一处，就有一条工具退回
+#: ``string_type``。字段上拿到的永远是字符串，工具函数不必再 ``str()``。
+#:
+#: **只给「数字也是合法取值」的文本入参用**（关键字、交易号）。期间、日期、
+#: 枚举、说明文字那些地方数字不是合法取值，让类型校验照旧拒掉更清楚。
+LooseText = Annotated[Optional[str], BeforeValidator(input_text)]
+
+SubjectKeyword = Annotated[LooseText, Field(
     description="科目名称/编码关键字；命中多个时工具会合并或给出明确错误")]
 PeriodCode = Annotated[Optional[str], Field(
     description="会计期间，格式 YYYY-MM，如 2026-10")]
@@ -72,12 +88,16 @@ Year = Annotated[Optional[int], Field(
 RequiredYear = Annotated[int, Field(
     description="会计年度，必须显式指定")]
 IncludeUnposted = Annotated[bool, Field(
-    description="是否把未记账凭证也纳入统计；默认 false，只含已记账凭证")]
+    description="是否把**未记账**凭证也纳入统计；默认 true（含未记账）—— "
+                "当期通常还没结账，未记账凭证是常态，第一次调用就该拿到完整事实，"
+                "不必再补传参数重来一次。要只看已记账传 false。"
+                "返回体 coverage.posting 与 coverage.unposted_vouchers 始终标明"
+                "这次实际纳入了哪一边；已结账的期间没有未记账凭证（结账会先把"
+                "它们记上），开关在那里无差别")]
 Page = Annotated[int, Field(
     description="页码，从 1 开始；小于 1 会被夹到 1")]
 PageSize = Annotated[Optional[int], Field(
     description="每页条数；超过服务端上限会被夹住，不会报错")]
-
 
 #: 所有工具都是只读、幂等、无外网副作用。协议级注解比在 description 里写
 #: “只读”更可靠：客户端会据此决定是否弹写操作确认。

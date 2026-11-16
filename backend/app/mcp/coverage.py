@@ -69,7 +69,9 @@ COMPLETENESS_NONE = "NONE"
 
 def voucher_coverage(db: Session, book_id: int,
                      periods: Sequence[Period], *,
-                     include_unposted: bool = False,
+                     # 默认跟着工具的默认口径走（含未记账）—— 六个调用点都
+                     # 显式传参，这里只是防将来新增调用点漏传时默默退回旧口径。
+                     include_unposted: bool = True,
                      include_posted: bool = True,
                      date_from: Optional[date] = None,
                      date_to: Optional[date] = None,
@@ -166,17 +168,32 @@ def _posting_label(include_posted: bool, include_unposted: bool) -> str:
     return POSTING_POSTED_ONLY
 
 
-def coverage_note(coverage: dict) -> Optional[str]:
+def coverage_note(coverage: dict, *, revert_hint: Optional[str] = None,
+                  posted_only_conclusions: bool = False) -> Optional[str]:
     """把覆盖度写成人话（一句话）。
 
     **只在有问题的时候说话。** 覆盖度完整时多一句「一切正常」只会稀释
     真正需要注意的那几句。
+
+    ``revert_hint`` —— 「怎么回到全量口径」这句提示由**调用方**给。
+    只有「本次少看的那一侧是调用方自己要求的」时才给：显式传了
+    ``status`` 的路径上，去掉 ``include_unposted=false`` 什么都不会变
+    （那是坏建议）。
+
+    ``posted_only_conclusions`` —— 这个工具的**结论字段**（已付 / 仅计提未付
+    / paid_amount）只按已记账算。付款类工具要传：不然「金额已经算进去了」
+    这句就跟它自己的 ``paid_amount`` 打架。
     """
     excluded = coverage.get("excluded_unposted_vouchers") or 0
     if excluded:
-        return (f"本次取数只含已记账凭证，这个区间里还有 {excluded} 张未记账凭证"
-                f"没有算进来 —— 看到的「0」很可能是「还没记账」而不是「没有这笔业务」。"
-                f"需要看全量请传 include_unposted=true。")
+        hint = f"去掉 {revert_hint} 就是全量。" if revert_hint else ""
+        # 张数是**期间级**的：按科目 / 关键字收窄过的查询里，这 N 张不一定
+        # 都在结果里 —— 所以只敢说「这个区间里还有」，不敢说「你没看到的那 N 张」。
+        return (f"本次按你的要求只看已记账凭证（默认口径是含未记账的），"
+                f"这个区间（不随科目 / 关键字过滤收窄）里还有 {excluded} 张"
+                f"未记账凭证没有算进来 —— 看到的「0」可能是「还没记账」"
+                f"而不是「没有这笔业务」。"
+                + hint)
     excluded_posted = coverage.get("excluded_posted_vouchers") or 0
     if excluded_posted:
         return (f"本次取数只含未记账凭证，这个区间里还有 {excluded_posted} 张已记账凭证"
@@ -184,6 +201,21 @@ def coverage_note(coverage: dict) -> Optional[str]:
     if coverage.get("completeness") == COMPLETENESS_NONE:
         return ("本次统计的区间里一张凭证都没有（连未记账的也没有）—— 这里的 0 是"
                 "「没有业务」，不是「算错了」。")
+    # **默认口径含未记账时也要说一句。** 以前只在「被排除」时说话，于是
+    # 默认路径下「这个数里有 N 张还没记账的凭证」这件事只藏在 coverage
+    # 字段里 —— agent 读不到，而那正是读这个数时最该知道的事。
+    #
+    # 张数是**期间级**的（不随科目 / 关键字 / 日期过滤收窄），所以说的是
+    # 「这个区间里共有 N 张」，不是「本次结果里有 N 张」—— 后者会把别的
+    # 科目的未记账草稿算到这次结果头上。
+    unposted = coverage.get("unposted_vouchers") or 0
+    if unposted:
+        tail = ("「已付 / 仅计提未付」这类结论仍只按已记账凭证算。"
+                if posted_only_conclusions else "")
+        return (f"本次口径含未记账：这个区间（不随科目 / 关键字过滤收窄）里"
+                f"共有 {unposted} 张未记账凭证 —— 它们还没入账，记上账（或被改、"
+                f"被删）后相关的结果数可能变；本次按条件筛过的结果里不一定都含它们。"
+                f"{tail}")
     return None
 
 

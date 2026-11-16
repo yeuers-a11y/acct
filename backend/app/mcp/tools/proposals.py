@@ -26,7 +26,7 @@
 **本模块刻意不写 ``from __future__ import annotations``**：MCP SDK 解析工具
 注解时用的是装饰器所在模块的全局命名空间，注解一旦变成字符串就解析不到。
 """
-from typing import Annotated, Any
+from typing import Annotated, Any, Union
 
 from mcp.server.mcpserver import Context
 from pydantic import Field
@@ -42,6 +42,24 @@ from app.mcp.tools.base import (BookId, add_proposal_tool, current_tool_context,
 _ACTION_CREATE = "create_voucher"
 _ACTION_UPDATE = "update_voucher"
 
+#: 幂等键的入参注解。**类型是「字符串或数字」。**
+#:
+#: **为什么不是纯字符串。** 客户端会把「能解析成数字的字符串」自动转成 JSON
+#: 数字 —— 金额那次事故的**同一个成因**。纯数字的键（时间戳、计数）到了服务端
+#: 就是 int；若这里只认字符串，那把键一路拒掉，而 agent 改不掉（它写的本来
+#: 就是数字）。服务端把它归一成字符串（``1735689600`` 与 ``"1735689600"`` 是
+#: **同一把键**），查重按归一后的键命中同一行；摘要只覆盖载荷内容，与本键运算
+#: 无关（所以「同一把键 + 同一份载荷」必得同一张提案）。
+#:
+#: **长度为什么不在这里管。** 联合类型上挂不了 ``min_length`` —— pydantic 会拿
+#: ``len(int)`` 去比，直接抛 TypeError（不是 ValidationError，SDK 那层接不住）。
+#: 长度仍由领域层那份 ``ProposalIn`` 兜着（1~128 字符），校验并没有丢。
+IdempotencyKey = Annotated[Union[str, int], Field(
+    description="幂等键。**同一个请求重试要用同一个键** —— "
+                "换键会被当成另一批业务（会真的落两次）。"
+                "写成字符串（如 \"voucher-20260308-001\"）；"
+                "纯数字的键服务端照样收，归一成同一把键。")]
+
 _DESC_PROPOSE = (
     "提交一张**待人工审核**的凭证修改提案（新增未记账凭证 / 修改未记账凭证）。"
     "**提案只是提案**：返回时**尚未保存任何业务数据** —— 凭证、分录、"
@@ -51,8 +69,11 @@ _DESC_PROPOSE = (
     f"action 取「{_ACTION_CREATE}」（新增一张）或「{_ACTION_UPDATE}」（修改一张"
     "**未记账**凭证）；voucher_date 是凭证日期 YYYY-MM-DD，必须落在 period_code "
     "这一期里；entries 是分录数组，每条 {subject_id, direction, amount, summary}，"
-    "direction 取 DEBIT（借）或 CREDIT（贷），amount 是**两位小数的字符串**"
-    "（如 1200.00，不是数字）；summary 是这条分录的摘要；"
+    "direction 取 DEBIT（借）或 CREDIT（贷），amount 是**金额**"
+    "（如 1200.00；写成字符串或数字都行，服务端一律归一成两位小数的字符串；"
+    "最多两位小数，超过两位小数的写法会被拒，不会被静默改数；"
+    "不收千分位、货币符号与单位；单笔绝对值不超过 9999999999999.99 元）；"
+    "summary 是这条分录的摘要；"
     "**remark 不给就沿用原值**（修改时），要显式清空备注才传空串 —— "
     "只改金额的提案不该顺手抹掉原来的备注；"
     f"「{_ACTION_UPDATE}」另外必须带 voucher_id（要改的那张凭证 id）与 "
@@ -143,17 +164,15 @@ def propose_voucher_changes(
         description="会计期间，格式 YYYY-MM（如 2026-11）。"
                     "提案里所有凭证日期都必须落在这一期。",
         min_length=4, max_length=7)],
-    idempotency_key: Annotated[str, Field(
-        description="幂等键。**同一个请求重试要用同一个键** —— "
-                    "换键会被当成另一批业务（会真的落两次）。",
-        min_length=1, max_length=128)],
+    idempotency_key: IdempotencyKey,
     operations: Annotated[list[dict[str, Any]], Field(
         description=("动作列表（最多 20 个）。每个动作是一个对象："
                      f"action 取「{_ACTION_CREATE}」（新增一张）或"
                      f"「{_ACTION_UPDATE}」（修改一张未记账凭证）；"
                      "voucher_date 是 YYYY-MM-DD；"
                      "entries 是分录数组，每条 {subject_id, direction, amount, summary}"
-                     "（direction 取 DEBIT/CREDIT，amount 是两位小数字符串）；"
+                     "（direction 取 DEBIT/CREDIT，amount 是金额，字符串或数字"
+                     "都行，服务端归一成两位小数的字符串）；"
                      "**remark 不给就沿用原值**（修改时），"
                      "要显式清空备注才传空串 —— "
                      "只改金额的提案不该顺手抹掉原来的备注；"
@@ -179,7 +198,9 @@ def propose_voucher_changes(
     payload = api.ProposalIn(
         book_id=book_id,
         period_code=period_code,
-        idempotency_key=idempotency_key,
+        # 数字形态的键归一成字符串 —— 归一在查重之前，``1735689600`` 与
+        # ``"1735689600"`` 是同一把键（摘要只覆盖载荷，不看键）。
+        idempotency_key=str(idempotency_key),
         reason=reason,
         operations=operations,
     )
@@ -220,7 +241,7 @@ _DESC_ACCOUNTING = (
     "delete_voucher（voucher_ids）、"
     "create_subject（year, code, name, category, direction, parent_id, carry_forward）、"
     "rename_subject / recode_subject / delete_subject（year, subject_id，改名带 name，"
-    "改编码带 code）、"
+    "改编码带 code；**code 写成字符串或数字都行**，服务端一律归一成字符串）、"
     "post_vouchers / unpost_vouchers（voucher_ids）、"
     "organize_vouchers（period_code，单期；strategy 取 SORT_DATE 或 RENUM）、"
     "carry_forward_profit（period_code）、"
@@ -277,13 +298,12 @@ def _notes_for(proposal: dict) -> list[str]:
 def propose_accounting_changes(
     ctx: Context,
     book_id: BookId,
-    idempotency_key: Annotated[str, Field(
-        description="幂等键。同一个请求重试要用同一个键。",
-        min_length=1, max_length=128)],
+    idempotency_key: IdempotencyKey,
     operations: Annotated[list[dict[str, Any]], Field(
         description=("动作列表（最多 20 个，且只能同属一个动作族）。"
                      "每个动作的 action 见工具说明；科目动作显式给 year，"
-                     "整理/结转/结账/反结账显式给 period_code。"),
+                     "整理/结转/结账/反结账显式给 period_code。"
+                     "科目编码 code 写成字符串或数字都行，服务端归一成字符串。"),
         min_length=1, max_length=20)],
     reason: Annotated[str, Field(
         description="变更依据（你提供的说明，不是系统校验结论）。",
@@ -300,7 +320,8 @@ def propose_accounting_changes(
     api = _accounting_api()
     payload = api.AccountingProposalIn(
         book_id=book_id,
-        idempotency_key=idempotency_key,
+        # 数字形态的键归一成字符串（同一个客户端每次转法一样 ⇒ 同一把键）。
+        idempotency_key=str(idempotency_key),
         reason=reason,
         operations=operations,
     )

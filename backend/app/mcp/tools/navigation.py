@@ -52,6 +52,7 @@ from app.mcp.schemas import (
 )
 from app.mcp.tools.base import (
     BookId,
+    LooseText,
     Page,
     PageSize,
     Year,
@@ -361,7 +362,7 @@ def find_subjects(
     ctx: Context,
     book_id: BookId,
     year: Year = None,
-    keyword: Annotated[Optional[str], Field(
+    keyword: Annotated[LooseText, Field(
         description="同时模糊匹配科目编码与科目名，大小写不敏感")] = None,
     category: Annotated[Optional[str], Field(
         description="科目类别：ASSET/LIABILITY/EQUITY/COST/PROFIT；也收中文名",
@@ -536,8 +537,9 @@ def accounting_context(ctx: Context, book_id: BookId) -> AccountingContextResult
             "应优先使用；同 code 的账套副本已经顶替内置基线，列表里不会重复。"
             "调用 render_report 时优先传 template_id，不要只凭内置 template_code 猜。",
             "years[] 里 posted_vouchers / unposted_vouchers 给出**记账进度**："
-            "unposted_vouchers > 0 ⇒ 这一年的账还没记完，任何只读已记账的"
-            "工具在它上面看到的都是「已记账的那一部分」。",
+            "unposted_vouchers > 0 ⇒ 这一年的账还没记完。取数工具默认**已含**"
+            "未记账凭证（这些数就是它们带来的）；只有显式传 "
+            "include_unposted=false 时才只看已记账的那一部分。",
             "years[] 只列**有科目表**的年度；每行的年度进度（total 期间总数、"
             "closed 已结账期数、vouchers 凭证数、carried 是否已全部结完）与 "
             "list_books 的年度进度**同一口径**（同一份实现算出来的）；"

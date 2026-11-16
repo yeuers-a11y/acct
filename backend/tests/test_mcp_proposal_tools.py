@@ -27,7 +27,7 @@ from sqlalchemy import func, select
 
 from app.core.config import settings
 from app.core.db import SessionLocal
-from app.models import Entry, McpToken, Voucher
+from app.models import Entry, McpProposal, McpToken, Voucher
 
 from tests.test_mcp_auth import issue
 from tests.test_mcp_self_service import call_tool
@@ -211,6 +211,46 @@ def test_提交提案不改动任何业务数据(client, book, subjects, proposa
     assert any("尚未保存" in note for note in payload["notes"]), payload["notes"]
 
 
+def test_金额写成数字也能提交提案(client, book, subjects, proposal_token):
+    """客户端把「数字样字符串」转成 JSON 数字 —— 这条路不能因此全堵死。
+
+    写成 ``"12.78"`` 的金额到了服务端就是 float ``12.78``；归一成两位
+    小数字符串后照常提案，业务数据仍然一个数都不变。
+    """
+    body = _payload(book, subjects)
+    for entry in body["operations"][0]["entries"]:
+        entry["amount"] = 1200.00        # 客户端转过来的那个数字
+
+    before = _business_counts(book.id)
+    status, payload = call_tool(client, proposal_token,
+                                "propose_voucher_changes", body)
+    assert status == 200, status
+    assert "error" not in (payload or {}) or payload["error"] is None, payload
+
+    after = payload["proposal"]["operations"][0]["after"]
+    assert after["debit"] == "1200.00" and after["credit"] == "1200.00"
+    assert all(e["amount"] == "1200.00" for e in after["entries"])
+    assert _business_counts(book.id) == before, "提交提案改动了业务数据"
+
+
+def test_超过两位小数的金额被拒且不落提案(client, book, subjects, proposal_token):
+    """数字形态**不放松**精度：12.678 这类写法一律拒，不静默四舍五入。
+
+    悄悄改掉一分的账比报错糟得多 —— 拒了调用方能看见，能改。
+    """
+    body = _payload(book, subjects)
+    body["operations"][0]["entries"][0]["amount"] = 1200.005
+
+    before = _business_counts(book.id)
+    status, payload = call_tool(client, proposal_token,
+                                "propose_voucher_changes", body)
+    assert status == 200, status
+    error = _error(payload)
+    assert error["code"] == "bad_request", error
+    assert "两位小数" in error["message"], error["message"]
+    assert _business_counts(book.id) == before, "被拒绝的提案改动了业务数据"
+
+
 def test_同幂等键返回同一张提案(client, book, subjects, proposal_token):
     """同一幂等键 + 同一载荷 ⇒ **同一张**提案（不是第二张）。
 
@@ -220,6 +260,61 @@ def test_同幂等键返回同一张提案(client, book, subjects, proposal_toke
     _, first = call_tool(client, proposal_token, "propose_voucher_changes", body)
     _, second = call_tool(client, proposal_token, "propose_voucher_changes", body)
     assert first["proposal"]["id"] == second["proposal"]["id"]
+
+
+def test_同幂等键金额写成数字仍返回同一张提案(client, book, subjects, proposal_token):
+    """字符串写法与数字写法**算出同一个摘要** ⇒ 同一张提案，不是冲突。
+
+    摘要算在归一**之后**。要是算在之前，同一笔业务换个写法就会被判成
+    「同键不同载荷」而报冲突 —— agent 重试时反而拿到错误，账就少不掉了。
+    """
+    body = _payload(book, subjects)
+    _, first = call_tool(client, proposal_token, "propose_voucher_changes", body)
+
+    same_business = _payload(book, subjects)
+    same_business["idempotency_key"] = body["idempotency_key"]
+    for entry in same_business["operations"][0]["entries"]:
+        entry["amount"] = 1200.00        # 客户端转过来的那个数字
+
+    status, second = call_tool(client, proposal_token,
+                               "propose_voucher_changes", same_business)
+    assert status == 200, status
+    assert "error" not in (second or {}) or second["error"] is None, second
+    assert second["proposal"]["id"] == first["proposal"]["id"]
+
+
+def test_纯数字幂等键也能用(client, book, subjects, proposal_token):
+    """幂等键也会被客户端转成数字 —— **同一个成因，同一条路**。
+
+    纯数字的键（时间戳、计数）到了服务端就是 int。若只认字符串，那把键会
+    在类型校验那一步被拒，而 agent 改不掉（它写的本来就是数字）。
+
+    服务端把它归一成字符串，于是**同一把键的两种写法算出同一个摘要** ——
+    重试不会造出第二张提案，也不会报成「同键不同载荷」的冲突。
+    """
+    body = _payload(book, subjects)
+    body["idempotency_key"] = 1735689600        # 客户端转过来的那个数字
+
+    status, payload = call_tool(client, proposal_token,
+                                "propose_voucher_changes", body)
+    assert status == 200, status
+    assert "error" not in (payload or {}) or payload["error"] is None, payload
+    pid = payload["proposal"]["id"]
+
+    # 存下来的是字符串形态（归一在摘要之前）
+    with SessionLocal() as s:
+        row = s.get(McpProposal, pid)
+        assert row is not None
+        assert row.idempotency_key == "1735689600"
+
+    # 同一把键写成字符串重试 ⇒ 同一张提案
+    again = _payload(book, subjects)
+    again["idempotency_key"] = "1735689600"
+    status2, second = call_tool(client, proposal_token,
+                                "propose_voucher_changes", again)
+    assert status2 == 200, status2
+    assert "error" not in (second or {}) or second["error"] is None, second
+    assert second["proposal"]["id"] == pid
 
 
 def test_同幂等键不同载荷报冲突(client, book, subjects, proposal_token):

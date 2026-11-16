@@ -13,8 +13,9 @@ MCP 的工具是同步函数，靠 ``ctx``（``mcp.server.mcpserver.Context``）
    本期无记录）—— 这是 MCP 面最容易答错的一件事（计划 §8.2 R9）；
 2. 口径不漂：工具 7 的期末余额与 ``GET /api/books/{id}/ledger/balance``
    同一行数值一致（计划 §6.1 的核心）；
-3. 只读与越权：默认不混入未记账凭证，没有账套授权时是**结构化 403**，
-   不是异常、不是 500。
+3. 只读与越权：默认**含**未记账凭证（当期还没结账，一次调用就该拿全；
+   要只看已记账得显式传 ``include_unposted=false``），没有账套授权时是
+   **结构化 403**，不是异常、不是 500。
 """
 from __future__ import annotations
 
@@ -194,21 +195,102 @@ def test_search_vouchers_pagination_total_and_clamp(db, book, make_voucher, ctx)
     assert over["page_size"] == 200
 
 
-def test_search_vouchers_excludes_unposted_by_default(db, book, make_voucher, ctx):
+def test_search_vouchers_includes_unposted_by_default(db, book, make_voucher, ctx):
+    """默认**含未记账**：当期还没结账，agent 第一次调用就该拿到完整事实。
+
+    以前默认只读已记账，agent 得先拿一份「0 条」、发现不对，再补传
+    ``include_unposted=true`` 重来一次。
+    """
     make_voucher("2026-10-08", dr=[("560207", "12800.00", "10月租金")],
                  cr=[("1002", "12800.00", "付租金")], posted=False)
 
     default = _call(detail.search_vouchers, ctx=ctx, book_id=book.id)
-    assert default["total"] == 0
-    assert default["items"] == []
+    assert default["total"] == 1
+    assert default["items"][0]["status"] == "UNPOSTED"
 
-    with_unposted = _call(detail.search_vouchers, ctx=ctx, book_id=book.id,
-                                            include_unposted=True)
-    assert with_unposted["total"] == 1
+    # 只看已记账：显式传 false 才退回旧口径
+    posted_only = _call(detail.search_vouchers, ctx=ctx, book_id=book.id,
+                         include_unposted=False)
+    assert posted_only["total"] == 0
+    assert posted_only["items"] == []
 
     only_unposted = _call(detail.search_vouchers, ctx=ctx, book_id=book.id,
-                                            status="UNPOSTED")
+                            status="UNPOSTED")
     assert only_unposted["total"] == 1
+
+    # **显式传了 status 就以它为准**：status=POSTED 与 include_unposted=true
+    # 同时给，拿到的是已记账的那一批（不是全部）。
+    explicit_posted = _call(detail.search_vouchers, ctx=ctx, book_id=book.id,
+                             status="POSTED", include_unposted=True)
+    assert explicit_posted["total"] == 0
+
+
+def test_search_vouchers_notes_follow_the_effective_status(
+        db, book, make_voucher, ctx):
+    """口径说明要按**真正生效的过滤**写，不按 ``include_unposted`` 写。
+
+    显式传了 status 时它优先。照入参写就会出现同一份返回体里两句话打架 ——
+    甚至撒谎：``include_unposted=false`` + ``status=UNPOSTED`` 时实际查的是
+    未记账，而 notes 说「只读已记账凭证」。
+    """
+    make_voucher("2026-10-08", dr=[("560207", "12800.00", "10月租金")],
+                 cr=[("1002", "12800.00", "付租金")], posted=False)
+
+    posted = _call(detail.search_vouchers, ctx=ctx, book_id=book.id,
+                   status="POSTED")
+    assert posted["total"] == 0
+    assert not any("都读了" in n for n in posted["notes"]), posted["notes"]
+
+    unposted = _call(detail.search_vouchers, ctx=ctx, book_id=book.id,
+                     status="UNPOSTED", include_unposted=False)
+    assert unposted["total"] == 1
+    assert not any("只读已记账" in n for n in unposted["notes"]), unposted["notes"]
+    assert unposted["coverage"]["posting"] == "UNPOSTED_ONLY"
+
+    # **只传 include_unposted=false（没传 status）时，别编造「你传了 status」**：
+    # 那种情况下「去掉 status」是空操作，agent 会照着做一遍、白跑一次。
+    posted_by_flag = _call(detail.search_vouchers, ctx=ctx, book_id=book.id,
+                           include_unposted=False)
+    assert not any("你传了 status" in n for n in posted_by_flag["notes"]), \
+        posted_by_flag["notes"]
+    assert any("去掉 include_unposted=false" in n for n in posted_by_flag["notes"]), \
+        posted_by_flag["notes"]
+
+
+def test_search_vouchers_group_totals_say_they_include_unposted(
+        db, book, make_voucher, ctx):
+    """分组行没有 status 字段，合计含未记账时必须自己说一句。"""
+    make_voucher("2026-10-08", dr=[("560206", "1000.00", "10月电费")],
+                 cr=[("1002", "1000.00", "付电费")], posted=True)
+    make_voucher("2026-10-09", dr=[("560206", "3260.00", "10月电费")],
+                 cr=[("1002", "3260.00", "付电费")], posted=False)
+
+    out = _call(detail.search_vouchers, ctx=ctx, book_id=book.id,
+                group_by="summary")
+    assert out["total"] == 2
+    assert any("含未记账凭证" in n for n in out["notes"]), out["notes"]
+
+
+def test_search_vouchers_coverage_narrows_to_the_requested_dates(
+        db, book, make_voucher, ctx):
+    """传了 date_from/date_to，覆盖度也按日期收窄（期间只是兜底）。
+
+    以前 coverage 只按整年数：4 月一张凭证都没有（连草稿也没有），note 却
+    说「这个区间里还有未记账凭证没算进来，看到的 0 很可能是还没记账」——
+    把「4 月没有业务」答成「4 月可能还没记账」。
+    """
+    make_voucher("2026-03-05", dr=[("560207", "100.00", "3月租金")],
+                 cr=[("1002", "100.00", "付租金")], posted=False)
+    make_voucher("2026-04-05", dr=[("560207", "200.00", "4月租金")],
+                 cr=[("1002", "200.00", "付租金")], posted=True)
+
+    out = _call(detail.search_vouchers, ctx=ctx, book_id=book.id,
+                date_from="2026-04-01", date_to="2026-04-30",
+                include_unposted=False)
+    assert out["total"] == 1
+    assert out["coverage"]["excluded_unposted_vouchers"] == 0, out["coverage"]
+    assert out["coverage"]["completeness"] == "FULL", out["coverage"]
+    assert not any("没有算进来" in n for n in out["notes"]), out["notes"]
 
 
 def test_search_vouchers_cross_year_subject_id_is_a_readable_400(
@@ -338,6 +420,35 @@ def test_tool_callable_through_sdk(db, book, make_voucher, ctx):
     assert payload["items"][0]["period_code"] == "2026-10"
 
 
+def test_amount_filter_accepts_number_through_sdk(db, book, make_voucher, ctx):
+    """金额筛选**传数字也要能用** —— 客户端会把数字样字符串转成 JSON 数字。
+
+    入参声明成字符串时，SDK 那一步就会把数字拒掉（``string_type``），
+    于是「min_amount 写 \"500.00\"」这条路整个是死的：说明里让人写字符串，
+    客户端把字符串变成了数字，服务端说那不是字符串。
+    """
+    import asyncio
+
+    from app.mcp.server import mcp_server, register_tools
+
+    make_voucher("2026-10-08", dr=[("560207", "12800.00", "10月租金")],
+                 cr=[("1002", "12800.00", "付租金")], posted=True)
+    register_tools(mcp_server)
+
+    def _total(**filters):
+        result = asyncio.run(mcp_server.call_tool(
+            "search_vouchers", {"book_id": book.id, **filters}, context=ctx))
+        assert result.is_error is False, result.content[0].text
+        return json.loads(result.content[0].text)["total"]
+
+    # 门槛**夹住**这张 12800 的凭证：真筛了就是 0 条，筛子被忽略才会是 1。
+    assert _total(min_amount=20000.0) == 0
+    assert _total(max_amount=500.0) == 0
+    # 门槛在凭证金额之外时要收得到 —— 否则「一律 0 条」也能让上面两条变绿。
+    assert _total(min_amount=500.0) == 1
+    assert _total(max_amount=20000.0) == 1
+
+
 # --------------------------------------------------------------------- 工具 5
 
 
@@ -381,6 +492,85 @@ def test_latest_payment_unposted_only(db, book, make_voucher, ctx):
                                    subject_keyword="房屋租赁费")
     assert result["found"] is False
     assert "未记账" in result["note"]
+
+
+def test_latest_payment_unposted_payment_must_not_be_dropped(
+        db, book, make_voucher, ctx):
+    """已记账的计提 + **一张未记账的真付款** ⇒ 不能说「钱还没有付出去」。
+
+    结论（``found`` / 金额）仍只按已记账算 —— 那张草稿还没入账，不能算已付；
+    但它必须出现在 ``alternatives[]`` 里、并在 note 里点出来。以前它整段被
+    丢掉，而通用 notes 还写着「未记账的付款候选已一并列出」—— 于是 agent
+    只看到「仅计提未付」，把「钱付了、只是没记账」答成「钱没付」。
+    """
+    make_voucher("2026-09-30", dr=[("560207", "12800.00", "9月租金")],
+                 cr=[("2202", "12800.00", "计提租金")], posted=True)
+    make_voucher("2026-10-08", dr=[("560207", "12800.00", "10月租金")],
+                 cr=[("1002", "12800.00", "付租金")], posted=False)
+
+    result = _call(detail.latest_payment, ctx=ctx, book_id=book.id,
+                   subject_keyword="房屋租赁费")
+    assert result["found"] is False
+    assert "仅计提未付" in result["note"]
+    assert "未记账" in result["note"], result["note"]
+    statuses = [r["status"] for r in result["alternatives"]]
+    assert "UNPOSTED" in statuses, result["alternatives"]
+    # 摘要分布与 records[] 同口径：已记账的计提 + 未记账的付款，两笔都在
+    assert sum(float(s["amount"]) for s in result["matched_summaries"]) == 25600.0
+
+
+def test_latest_payment_posted_caliber_still_reports_unposted_state(
+        db, book, make_voucher, ctx):
+    """只看已记账时，未记账的凭证仍要报成「有凭证但未记账」。
+
+    它们不进 alternatives（调用方要求只看已记账），但**不能因此说「该科目
+    没有任何相关凭证」** —— 那是把「有凭证、还没记账」答成「没有这笔业务」。
+    """
+    make_voucher("2026-10-08", dr=[("560207", "12800.00", "10月租金")],
+                 cr=[("1002", "12800.00", "付租金")], posted=False)
+
+    result = _call(detail.latest_payment, ctx=ctx, book_id=book.id,
+                   subject_keyword="房屋租赁费", include_unposted=False)
+    assert "有凭证但未记账" in result["note"], result["note"]
+    assert "没有任何相关凭证" not in result["note"], result["note"]
+    assert result["alternatives"] == []
+
+
+def test_latest_payment_alternatives_never_drop_the_unposted_ones(
+        db, book, make_voucher, ctx):
+    """已记账候选很多时，未记账的那张也不能被挤出 alternatives。
+
+    note 里写着「已列在 alternatives 里」—— 挤掉了就是假话，而 agent 会因此
+    把「钱付了、只是没记账」答成「钱没付」。
+    """
+    for day in range(1, 13):
+        make_voucher(f"2026-09-{day:02d}", dr=[("560207", "100.00", f"9月租金{day}")],
+                     cr=[("2202", "100.00", "计提租金")], posted=True)
+    make_voucher("2026-09-20", dr=[("560207", "999.00", "9月租金付现")],
+                 cr=[("1002", "999.00", "付租金")], posted=False)
+
+    result = _call(detail.latest_payment, ctx=ctx, book_id=book.id,
+                   subject_keyword="房屋租赁费")
+    assert result["found"] is False
+    assert any(r["status"] == "UNPOSTED" for r in result["alternatives"]), \
+        [r["status"] for r in result["alternatives"]]
+
+
+def test_latest_payment_other_records_are_not_nothing(db, book, make_voucher, ctx):
+    """借费用 / 贷应收（其它往来）⇒ 不是「已付」，但也不是「没有任何相关凭证」。
+
+    这一支以前落进 ``else``：note 说「该科目没有任何相关凭证」，而同一返回体
+    的 coverage 是 ``posted_vouchers=1 / FULL`` —— 把「判断不了」说成「没有」。
+    """
+    make_voucher("2026-09-30", dr=[("560207", "12800.00", "9月租金")],
+                 cr=[("1122", "12800.00", "挂应收")], posted=True)
+
+    result = _call(detail.latest_payment, ctx=ctx, book_id=book.id,
+                   subject_keyword="房屋租赁费")
+    assert result["found"] is False
+    assert "没有任何相关凭证" not in result["note"], result["note"]
+    assert "判断不了" in result["note"], result["note"]
+    assert result["alternatives"], result["alternatives"]
 
 
 def test_latest_payment_no_record(db, book, make_voucher, ctx):
@@ -558,14 +748,52 @@ def test_check_period_payments_unposted_only(db, book, make_voucher, ctx):
     assert result["accrued_only"] is False
     assert result["unposted_only"] is True
     assert "未记账" in result["note"]
-    # 默认不把未记账凭证列进 records[]
-    assert result["records"] == []
+    # 默认把未记账凭证列进 records[]（结论仍只按已记账算）
+    assert len(result["records"]) == 1
+    assert result["records"][0]["status"] == "UNPOSTED"
 
-    with_unposted = _call(detail.check_period_payments, 
+    posted_only = _call(detail.check_period_payments,
         ctx=ctx, book_id=book.id, period_code="2026-10",
-        subject_keyword="水电费", include_unposted=True)
-    assert len(with_unposted["records"]) == 1
-    assert with_unposted["records"][0]["status"] == "UNPOSTED"
+        subject_keyword="水电费", include_unposted=False)
+    assert posted_only["records"] == []
+
+
+def test_check_period_payments_matched_summaries_cover_unposted(
+        db, book, make_voucher, ctx):
+    """``records[]`` 里看得见的分录，摘要分布里也得看得见。
+
+    以前 ``matched_summaries`` 只按已记账归并，默认口径下 records 里有一张
+    3260 的未记账分录、摘要合计却是 0 —— 同一个返回体里两个数对不上，
+    agent 只能猜是哪一个算错了。
+    """
+    make_voucher("2026-10-08", dr=[("560206", "3260.00", "10月电费")],
+                 cr=[("1002", "3260.00", "付电费")], posted=False)
+
+    result = _call(detail.check_period_payments, ctx=ctx, book_id=book.id,
+                   period_code="2026-10", subject_keyword="水电费")
+    assert result["records"][0]["amount"] == "3260.00"
+    assert sum(float(s["amount"]) for s in result["matched_summaries"]) == 3260.0
+
+
+def test_check_period_payments_names_the_unposted_paid_draft(
+        db, book, make_voucher, ctx):
+    """「已记账的计提 + 一张未记账的真付款」⇒ note 要点出那张草稿。
+
+    只数「另有 N 张未记账凭证」不够：结论句写着「钱还没有付出去」，而
+    records[] 里那张草稿的 kind 就是「已付」—— 两边并排，中间得有一句话接上。
+    """
+    make_voucher("2026-10-05", dr=[("560206", "1000.00", "10月电费")],
+                 cr=[("2202", "1000.00", "计提电费")], posted=True)
+    make_voucher("2026-10-20", dr=[("560206", "3260.00", "10月电费")],
+                 cr=[("1002", "3260.00", "付电费")], posted=False)
+
+    result = _call(detail.check_period_payments, ctx=ctx, book_id=book.id,
+                   period_code="2026-10", subject_keyword="水电费")
+    assert result["paid"] is False
+    assert "仅计提未付" in result["note"]
+    assert "显示钱已经付出去" in result["note"], result["note"]
+    assert any(r["kind"] == "PAID" and r["status"] == "UNPOSTED"
+               for r in result["records"]), result["records"]
 
 
 def test_check_period_payments_no_record(db, book, make_voucher, ctx):
@@ -580,6 +808,24 @@ def test_check_period_payments_no_record(db, book, make_voucher, ctx):
     assert result["unposted_only"] is False
     assert result["records"] == []
     assert "没有" in result["note"]
+
+
+def test_check_period_payments_other_records_are_not_nothing(
+        db, book, make_voucher, ctx):
+    """借费用 / 贷应收（其它往来）⇒ 不是「本期没有该科目的相关记录」。
+
+    与 ``latest_payment`` 的「判断不了」同一支：records[] 里明明有一条已记账
+    记录，note 却说本期没有 —— agent 会把「判断不了」答成「没这笔业务」。
+    """
+    make_voucher("2026-10-08", dr=[("560207", "12800.00", "10月租金")],
+                 cr=[("1122", "12800.00", "挂应收")], posted=True)
+
+    result = _call(detail.check_period_payments, ctx=ctx, book_id=book.id,
+                   period_code="2026-10", subject_keyword="房屋租赁费")
+    assert result["paid"] is False
+    assert "没有该科目的相关记录" not in result["note"], result["note"]
+    assert "判断不了" in result["note"], result["note"]
+    assert result["records"], result["records"]
 
 
 def test_check_period_payments_flags_are_mutually_exclusive(db, book, make_voucher,
@@ -637,6 +883,10 @@ def test_ledger_balance_matches_api_balance(db, book, make_voucher, ctx):
     这是计划 §6.1 里最关键的一条：两边都委托
     ``ledger/queries.balance_sheet_of_accounts``，所以数值必然一致 ——
     这条用例把「同源」钉住，将来谁在 MCP 侧自己算一遍就会红。
+
+    **两端显式传同一个 ``include_unposted``**：MCP 默认含未记账，界面接口
+    默认只看已记账 —— 不钉住口径的话，两边数字本来就可能不同，这条断言
+    也就成了一句恒真的废话。
     """
     from app.ledger import queries
     from app.models import Period
@@ -651,7 +901,7 @@ def test_ledger_balance_matches_api_balance(db, book, make_voucher, ctx):
     api_by_code = {r["code"]: r for r in api_rows}
 
     result = _call(detail.ledger_balance, ctx=ctx, book_id=book.id,
-                                   period_code="2026-10")
+                                   period_code="2026-10", include_unposted=False)
     mcp_by_code = {r["code"]: r for r in result["rows"]}
 
     assert mcp_by_code["560207"]["closing"] == f"{api_by_code['560207']['closing']:.2f}"

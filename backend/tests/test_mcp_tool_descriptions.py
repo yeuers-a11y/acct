@@ -281,3 +281,24 @@ def test_提案入参说明不能与实际语义相反(tools):
         assert wrong not in text, (
             f"提案入参说明里还留着「{wrong}」—— 与实际行为相反，"
             f"agent 照着做会把原值抹掉或传一个页面不展示的字段。当前说明：{text}")
+
+
+def test_金额入参说明不许再说不是数字(tools):
+    """金额入参现在**字符串与数字都收** —— 说明不许再劝 agent 别传数字。
+
+    **真错过一次**：说明写的是「amount 是两位小数的字符串（如 1200.00，
+    不是数字）」，而客户端会把数字样字符串自动转成 JSON 数字 —— agent
+    照说明写字符串，到服务端就是数字，被类型校验先一步拒掉，
+    **任何金额都提不了提案**。
+    """
+    spec = next(t for t in tools if t.name == "propose_voucher_changes")
+    props = (spec.input_schema or {}).get("properties", {})
+    field_text = props.get("operations", {}).get("description", "")
+    tool_text = spec.description or ""
+
+    for text, where in ((tool_text, "工具说明"), (field_text, "入参说明")):
+        assert "不是数字" not in text, (
+            f"{where}里还写着「不是数字」—— 与实际行为相反：客户端会把"
+            f"数字样字符串转成数字，只认字符串会让提案这条路全堵死。"
+            f"当前说明：{text}")
+        assert "两位小数" in text, f"{where}里没写「两位小数」：{text}"
