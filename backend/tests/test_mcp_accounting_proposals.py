@@ -280,6 +280,25 @@ def test_改编码仅草稿允许_有已记账禁止且密码不能覆盖(db, bo
             "subject_id": posted_subject.id, "code": "1001B"}])
 
 
+def test_改编码写成数字也能用(db, book, admin_user):
+    """``recode_subject`` 的新编码同样收数字形态（同一个客户端转法）。
+
+    ``create_subject`` 与 ``recode_subject`` 是**两个模型**，只测一个的话，
+    另一个被改回纯 ``str`` 也不会有人发现。
+    """
+    token = _token(db, admin_user)
+    subject = svc_subjects.create_subject(
+        db, book=book, year=2026, code="9902", name="待改编码科目",
+        category="ASSET", commit=True)
+    proposal = _create(db, token, admin_user, book, [{
+        "action": "recode_subject", "year": 2026,
+        "subject_id": subject.id, "code": 9903}])
+    _direct(proposal)
+
+    db.expire_all()
+    assert db.get(Subject, subject.id).code == "9903"
+
+
 def test_删除科目引用阻塞与干净删除(db, book, subjects, periods, admin_user, auth,
                             client, make_voucher):
     token = _token(db, admin_user)
