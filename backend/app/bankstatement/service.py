@@ -902,8 +902,15 @@ def _store_rows(db: Session, statement: BankStatement,
 
 
 def upload_statement(db: Session, book_id: int, user: SysUser, filename: str,
-                     data: bytes, account_subject_id: int) -> dict[str, Any]:
-    """上传一份对账单：落原件、解析、落库。"""
+                     data: bytes, account_subject_id: int,
+                     period_guard=None) -> dict[str, Any]:
+    """上传一份对账单：落原件、解析、落库。
+
+    ``period_guard(period_start, period_end)`` 在**落原件之前**被调一次：
+    科目属于共享卡、而那张卡已经有这一期的对账单时，由调用方在这里抛错 ——
+    同一份流水在两处各存一份，就是「传了两遍」，而这正是要挡掉的事。
+    放在解析之后，是因为期间只有解析完才知道。
+    """
     subject = cash_subject(db, book_id, account_subject_id)
     if not data:
         raise ValueError("上传的文件是空的")
@@ -926,6 +933,8 @@ def upload_statement(db: Session, book_id: int, user: SysUser, filename: str,
             "请确认传的是对账单而不是明细流水")
 
     period_start, period_end = effective_period(parsed)
+    if period_guard is not None:
+        period_guard(period_start, period_end)
     _guard_duplicate(db, book_id, account_subject_id, period_start, period_end)
 
     relative = storage.store(book_id, container, data)

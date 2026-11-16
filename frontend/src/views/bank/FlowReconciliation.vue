@@ -25,10 +25,10 @@
           <strong>
             资金线
             <template v-if="fundIssueCounts.broken && fundIssueCounts.unverifiable">
-              有 {{ fundIssueCounts.broken }} 处不连续，{{ fundIssueCounts.unverifiable }} 处无法校验
+              有 {{ fundIssueCounts.broken }} 处余额断点，{{ fundIssueCounts.unverifiable }} 处无法校验
             </template>
             <template v-else-if="fundIssueCounts.broken">
-              有 {{ fundIssueCounts.broken }} 处不连续
+              有 {{ fundIssueCounts.broken }} 处余额断点
             </template>
             <template v-else>
               有 {{ fundIssueCounts.unverifiable }} 处无法校验
@@ -152,8 +152,32 @@
               </span>
             </div>
           </template>
-          <el-table :data="visibleStatements" v-loading="loading">
-            <!-- **空态用插槽**：这个文案是**动态**的（「还没上传过」与
+          <!-- **共享卡上的对账单**：同一个银行账户在别的账套传过一次，
+               这一页直接引用，不再传第二遍（用户 2026-11-16 的口径）。
+               只读 —— 归属与核对在共享卡对账里做，这一页不替它制证。 -->
+          <div v-if="visibleSharedStatements.length" class="flow-shared-statements">
+            <div class="muted small">
+              这些对账单属于共享卡，已由别的账套上传，本账套直接引用（只读）：
+            </div>
+            <div
+              v-for="s in visibleSharedStatements"
+              :key="`${s.shared_card.id}-${s.filename}-${s.period_start}`"
+              class="flow-shared-statement"
+            >
+              <el-tag size="small" type="info" effect="plain">
+                共享卡 · {{ s.shared_card.name }}
+              </el-tag>
+              <span>{{ s.filename }}</span>
+              <span class="muted small">
+                {{ s.period_start || '?' }} ~ {{ s.period_end || '?' }} ·
+                {{ s.row_count }} 行 · 收 {{ money(s.income_total) }} / 付 {{ money(s.expense_total) }}
+              </span>
+              <el-button link type="primary" size="small" @click="openSharedCard">
+                去共享卡对账
+              </el-button>
+            </div>
+          </div>
+          <el-table :data="visibleStatements" v-loading="loading">            <!-- **空态用插槽**：这个文案是**动态**的（「还没上传过」与
                  「这个期间还没有」两句话），写死成字符串就说不了第二种。 -->
             <template #empty>
               <div class="flow-empty-period">
@@ -1089,6 +1113,9 @@ function rememberTab(name) {
 }
 
 const statements = ref([])
+//: 共享卡上已有的对账单（**只引用、只读**）。A 账套传过一次，B 账套这一页
+//: 就看得见，不需要再传第二遍 —— 清单由后端按「本账在用的卡」拼出来。
+const sharedStatements = ref([])
 const subjects = ref([])
 const fundIssues = ref({ accounts: [], total: 0, broken_total: 0 })
 const fundIssuesOpen = ref(true)
@@ -1113,6 +1140,13 @@ const activeStatementId = ref(null)
  */
 const visibleStatements = computed(() => statementsInPeriod(
   statements.value,
+  store.currentPeriod?.year,
+  store.currentPeriod?.month,
+))
+
+/** 共享卡上的对账单：同样只显示当前期间的那些。 */
+const visibleSharedStatements = computed(() => statementsInPeriod(
+  sharedStatements.value,
   store.currentPeriod?.year,
   store.currentPeriod?.month,
 ))
@@ -1392,7 +1426,7 @@ const FUND_ISSUE_LABELS = {
   BALANCE_GAP: '余额断点',
   OPENING_MISMATCH: '期初不符',
   CLOSING_MISMATCH: '期末不符',
-  BOUNDARY_GAP: '文件衔接',
+  BOUNDARY_GAP: '跨文件余额断点',
   MISSING_BALANCE: '缺余额',
   INCOMPLETE_ROW: '流水不完整',
   AMBIGUOUS_OVERLAP: '重复待判',
@@ -1499,6 +1533,9 @@ const parseType = (v) => ({ OK: 'success', PARTIAL: 'warning', FAILED: 'danger' 
 const stateText = voucherStateText
 const stateType = voucherStateType
 
+/** 跳到共享卡对账（插件页）—— 这一页只引用卡上的对账单，归属与核对在那边做。 */
+const openSharedCard = () => router.push('/plugin/com.cwq.sharedcard')
+
 const noteList = computed(() => {
   const notes = current.value?.diagnosis?.notes || []
   const msg = current.value?.parse_message
@@ -1529,7 +1566,11 @@ async function loadAll() {
       api.listProfiles(store.bookId),
       api.listFundLineIssues(store.bookId),
     ])
-    statements.value = list || []
+    // **共享卡上的对账单只引用、不并入本账套台账**：它没有宿主侧的 id，
+    // 也不能在这一页制证 / 删除。混进 statements 会让「选对账单」拿到
+    // 一个空 id，所以这里就分开存。
+    statements.value = (list || []).filter((s) => s.source !== 'shared_card')
+    sharedStatements.value = (list || []).filter((s) => s.source === 'shared_card')
     subjects.value = flat || []
     rules.value = ruleList || []
     profiles.value = profileList || []
@@ -1763,6 +1804,13 @@ async function doUpload() {
       await switchToStatementPeriod(current.value)
     }
     ElMessage.success(`已解析 ${created.row_count} 行`)
+    // **科目属于共享卡时把结果说出来**：用户要能确认「B 账套和卡都看得到
+    // 这份流水了」，而不是自己去别的页面翻。
+    if (created.shared_card) {
+      const card = created.shared_card
+      if (card.synced) ElMessage.success(card.message || `已登记到共享卡「${card.name}」`)
+      else ElMessage.warning(card.message || '这份对账单没有登记到共享卡')
+    }
     tab.value = 'statements'
   } catch (e) {
     ElMessage.error(e?.response?.data?.detail || '上传失败')
@@ -2617,4 +2665,19 @@ onMounted(async () => {
 .diff-ok { color: var(--el-color-success); }
 .diff-warn { color: var(--el-color-warning); }
 .diff-bad { color: var(--el-color-danger); }
+
+/* 共享卡上已有的对账单：只引用、只读，摆在台账上面一眼能看到。 */
+.flow-shared-statements {
+  margin-bottom: 12px;
+  padding: 8px 10px;
+  border-left: 3px solid var(--el-color-info);
+  background: var(--el-color-info-light-9);
+}
+.flow-shared-statement {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
+}
 </style>

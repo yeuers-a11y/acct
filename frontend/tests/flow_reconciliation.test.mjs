@@ -1281,10 +1281,15 @@ t('断点按账户摊平并保留文件名、行号和差额', () => {
   assert.equal(rows[0].difference, '-150.00')
 })
 
-t('断点计数把明确错误和无法校验分开', () => {
+t('断点计数按「余额断」这个口径数，不按 severity 数', () => {
+  // 2026-11-16 用户口径：日期断、不连贯不算风险项（一段时间没交易很正常），
+  // 但余额断点要提示。所以计数只认余额类的 kind；severity 只决定要不要红。
   assert.deepEqual(fundLineIssueCounts([
-    { severity: 'error' }, { severity: 'warning' }, { severity: 'warning' },
-  ]), { broken: 1, unverifiable: 2 })
+    { kind: 'BALANCE_GAP', severity: 'error' },
+    { kind: 'BOUNDARY_GAP', severity: 'error' },
+    { kind: 'OPENING_MISMATCH', severity: 'warning' },
+    { kind: 'UNVERIFIABLE_OPENING', severity: 'warning' },
+  ]), { broken: 3, unverifiable: 1 })
 })
 
 t('导出参数不带空日期', () => {

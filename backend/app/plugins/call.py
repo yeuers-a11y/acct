@@ -1,4 +1,4 @@
-"""宿主代用户调用插件的**只读**路由。
+"""宿主代用户调用插件的路由。
 
 为什么要有这一层
 ----------------
@@ -15,8 +15,11 @@ MCP 这条线上，agent 要读的东西有一部分是**插件算出来的**，
   一条，也不替插件多加一条。
 * **隔离档位不变**：进程内档直接跑本进程里的处理器，worker 档走 IPC 转发，
   两条路对调用方是同一个形状。宿主不需要知道插件跑在哪。
-* **只读**：只放行 GET。写操作留在插件自己的路由里、由浏览器那条路走 ——
-  MCP 那一侧是只读接口，不因为多了一个调用方就多出写能力。
+* **读走 GET**：MCP 那一侧是只读接口，不因为多了一个调用方就多出写能力。
+  :func:`call_plugin_route` 只放行 GET。
+* **写只有一条窄路**：:func:`call_plugin_write` 只给「共享卡对账单只传一次」
+  这件事用 —— 用户已经在流水对账页传完了，宿主把同一份原件登记到那张卡上。
+  它同样带**真实用户身份**并重做网关的准入判据，用的仍是插件自己的写路由。
 
 **为什么不经 HTTP 自调**：插件的路由挂在 ``/api/plugins/{id}/...``，而那道
 网关的鉴权读的是 **Authorization 头里的应用令牌**。MCP 令牌不是应用令牌，
@@ -72,20 +75,29 @@ def _runtime():
     return current_runtime()
 
 
-def _scope(path: str, params: Optional[dict]) -> dict:
-    """造一条最小的 ASGI scope —— **GET，没有请求体**。"""
+def _scope(path: str, params: Optional[dict], *, method: str = "GET",
+           content_type: str = "", content_length: int = 0) -> dict:
+    """造一条最小的 ASGI scope。
+
+    默认是**没有请求体的 GET**；带 ``content_type`` 时按写请求造
+    （``method`` 由调用方给，见 :func:`call_plugin_write`）。
+    """
     query = urlencode({k: v for k, v in (params or {}).items() if v is not None})
+    headers = [(b"host", b"localhost"), (b"accept", b"application/json")]
+    if content_type:
+        headers.append((b"content-type", content_type.encode("latin-1")))
+        headers.append((b"content-length", str(int(content_length)).encode("ascii")))
     return {
         "type": "http",
         "asgi": {"version": "3.0", "spec_version": "2.3"},
         "http_version": "1.1",
-        "method": "GET",
+        "method": method,
         "scheme": "http",
         "path": path,
         "raw_path": path.encode("utf-8"),
         "query_string": query.encode("utf-8"),
         "root_path": "",
-        "headers": [(b"host", b"localhost"), (b"accept", b"application/json")],
+        "headers": headers,
         "client": ("127.0.0.1", 0),
         "server": ("localhost", 80),
         "state": {},
@@ -105,7 +117,9 @@ def plugin_path(plugin_id: str, route: str) -> str:
 
 
 async def _invoke(plugin_id: str, path: str, *, user_id: int,
-                  params: Optional[dict], request_id: str) -> dict:
+                  params: Optional[dict], request_id: str,
+                  method: str = "GET", body: bytes = b"",
+                  content_type: str = "") -> dict:
     """在插件的处理器上跑一次 GET，把 JSON 收回来。
 
     **身份是这里唯一的关键**：`current_principal` 设成
@@ -120,18 +134,19 @@ async def _invoke(plugin_id: str, path: str, *, user_id: int,
     if handler is None:
         raise PluginError("PLUGIN_UNAVAILABLE", "插件尚未就绪，请联系管理员", 503)
 
-    scope = _scope(path, params)
-    body = bytearray()
+    scope = _scope(path, params, method=method, content_type=content_type,
+                   content_length=len(body))
+    out = bytearray()
     status = 500
     delivered = False
 
     async def receive():
-        # GET 没有请求体：第一次给一个空的消息，之后报断开。
-        # 处理器不会去读它，但 Starlette 的中间件可能会问「连接还在吗」。
+        # 请求体**一次给完**：插件的上传路由读一次 ``UploadFile`` 就够了，
+        # 分块反而要在这里多维护一个游标。
         nonlocal delivered
         if not delivered:
             delivered = True
-            return {"type": "http.request", "body": b"", "more_body": False}
+            return {"type": "http.request", "body": body, "more_body": False}
         return {"type": "http.disconnect"}
 
     async def send(message):
@@ -139,7 +154,7 @@ async def _invoke(plugin_id: str, path: str, *, user_id: int,
         if message["type"] == "http.response.start":
             status = int(message.get("status") or 500)
         elif message["type"] == "http.response.body":
-            body.extend(message.get("body") or b"")
+            out.extend(message.get("body") or b"")
 
     token = current_principal.set((plugin_id, int(user_id), runtime.generation))
     request_token = current_request_id.set(request_id)
@@ -158,18 +173,18 @@ async def _invoke(plugin_id: str, path: str, *, user_id: int,
             # 到了 agent 那里就成了「服务内部错误」之类的话，插件自己写的
             # 业务提示白写了。
             status = int(exc.status_code or 500)
-            body.extend(json.dumps({"detail": exc.detail},
-                                   ensure_ascii=False, default=str).encode("utf-8"))
+            out.extend(json.dumps({"detail": exc.detail},
+                                  ensure_ascii=False, default=str).encode("utf-8"))
         except RequestValidationError as exc:
             # 入参不合法（网关也是这么翻的，见 ``loader.PluginGateway``）。
             status = 422
-            body.extend(json.dumps({"detail": exc.errors()},
-                                   ensure_ascii=False, default=str).encode("utf-8"))
+            out.extend(json.dumps({"detail": exc.errors()},
+                                  ensure_ascii=False, default=str).encode("utf-8"))
     finally:
         current_principal.reset(token)
         current_request_id.reset(request_token)
 
-    text = bytes(body).decode("utf-8", "replace")
+    text = bytes(out).decode("utf-8", "replace")
     if status >= 400:
         raise _plugin_failure(status, text)
     if not text:
@@ -306,5 +321,58 @@ def call_plugin_route(plugin_id: str, route: str, *, user_id: int,
         raise PluginError("PLUGIN_TIMEOUT", "插件调用超时，请稍后重试", 504) from exc
 
 
-__all__ = ["DEFAULT_TIMEOUT", "call_plugin_route", "current_event_loop",
+def call_plugin_write(plugin_id: str, route: str, *, user_id: int,
+                      body: bytes, content_type: str,
+                      request_id: str = "-",
+                      timeout: float = DEFAULT_TIMEOUT,
+                      minimum_version: Optional[str] = None) -> dict:
+    """同步**提交**一条插件路由（POST，带请求体）。
+
+    **为什么读桥之外还要一条写桥**：共享卡的对账单只该上传一次。用户在
+    「流水对账」页传完之后，宿主得把同一份文件登记到那张卡上，否则
+    B 账套和共享卡都要再传一遍 —— 那正是这个功能要消掉的事。
+
+    **它不改变权限模型**：身份仍是**那个用户**（``current_principal``），
+    准入判据与网关逐字同一份（:func:`_require_access`），插件自己的
+    「这张卡是不是你的」「这本账你能不能写」照旧生效。宿主只是换一条路
+    进插件，没有替它放宽任何一条。
+
+    ``body`` / ``content_type`` 由调用方拼 —— 现在唯一的用法是 multipart
+    上传一份对账单原件。
+    """
+    _require_access(plugin_id, user_id, minimum_version=minimum_version)
+    path = plugin_path(plugin_id, route)
+
+    async def invoke_with_timeout():
+        try:
+            return await asyncio.wait_for(
+                _invoke(plugin_id, path, user_id=user_id, params=None,
+                        request_id=request_id, method="POST",
+                        body=body, content_type=content_type),
+                timeout,
+            )
+        except asyncio.TimeoutError as exc:
+            raise PluginError("PLUGIN_TIMEOUT", "插件调用超时，请稍后重试", 504) from exc
+
+    loop = current_event_loop()
+    if loop is None or not loop.is_running():
+        return asyncio.run(invoke_with_timeout())
+    try:
+        running = asyncio.get_running_loop()
+    except RuntimeError:
+        running = None
+    if running is loop:
+        raise PluginError("PLUGIN_CALL_CONTEXT_INVALID",
+                          "插件同步调用不能直接运行在宿主事件循环线程", 500)
+
+    future = asyncio.run_coroutine_threadsafe(invoke_with_timeout(), loop)
+    try:
+        return future.result(timeout + 0.1)
+    except FutureTimeoutError as exc:
+        future.cancel()
+        raise PluginError("PLUGIN_TIMEOUT", "插件调用超时，请稍后重试", 504) from exc
+
+
+__all__ = ["DEFAULT_TIMEOUT", "call_plugin_route", "call_plugin_write",
+           "current_event_loop",
            "plugin_path", "set_event_loop"]

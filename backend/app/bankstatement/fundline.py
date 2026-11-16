@@ -452,7 +452,7 @@ def _statement_checks(statements: list[BankStatement],
                 issues.append(_issue(
                     "BOUNDARY_GAP",
                     f"「{previous.filename}」期末 {previous.closing_balance} 与"
-                    f"「{current.filename}」期初 {current.opening_balance} 不衔接，"
+                    f"「{current.filename}」期初 {current.opening_balance} 余额不衔接，"
                     f"差额 {diff}。",
                     severity="error", statement=current,
                     previous=previous.closing_balance,

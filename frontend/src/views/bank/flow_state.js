@@ -723,9 +723,22 @@ export const fundLineIssueRows = (data) => (data?.accounts || []).flatMap(
   }))
 )
 
+/**
+ * **余额断点**的四类（与 ``backend/app/bankstatement/fundline.py`` 的
+ * ``_CHAIN_BREAK_KINDS`` 同一份口径）。
+ *
+ * 计数**按 kind**、不按 severity：severity 只说明「要不要红」，不是
+ * 「这是不是余额断点」。按 severity 数的话，将来任何一类提示只要被标成
+ * error，就会自动算进「余额断点」—— 而用户说的「日期断」，本来就不该是
+ * 风险项（2026-11-16 用户口径：一段时间没有交易很正常）。
+ */
+const CHAIN_BREAK_KINDS = new Set([
+  'BALANCE_GAP', 'OPENING_MISMATCH', 'CLOSING_MISMATCH', 'BOUNDARY_GAP',
+])
+
 export const fundLineIssueCounts = (rows) => (rows || []).reduce(
   (counts, issue) => {
-    if (issue.severity === 'error') counts.broken += 1
+    if (CHAIN_BREAK_KINDS.has(issue.kind)) counts.broken += 1
     else counts.unverifiable += 1
     return counts
   },
