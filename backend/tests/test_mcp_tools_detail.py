@@ -449,252 +449,6 @@ def test_amount_filter_accepts_number_through_sdk(db, book, make_voucher, ctx):
     assert _total(max_amount=20000.0) == 1
 
 
-# --------------------------------------------------------------------- 工具 5
-
-
-def test_latest_payment_paid(db, book, make_voucher, ctx):
-    make_voucher("2026-09-05", dr=[("560207", "12800.00", "9月租金")],
-                 cr=[("1002", "12800.00", "付租金")], posted=True)
-
-    result = _call(detail.latest_payment, ctx=ctx, book_id=book.id,
-                                   subject_keyword="房屋租赁费")
-    assert result["found"] is True
-    assert result["payment_date"] == "2026-09-05"
-    assert result["amount"] == "12800.00"
-    assert result["subject"]["code"] == "560207"
-    assert result["counterparty"]["code"] == "1002"
-    assert result["cash_flow_kind"] == "PAYMENT"
-    assert result["status"] == "POSTED"
-    assert result["period_code"] == "2026-09"
-    assert "已付" in result["note"]
-
-
-def test_latest_payment_accrued_only_is_not_paid(db, book, make_voucher, ctx):
-    """借 费用 / 贷 应付账款 ⇒ **仅计提未付**，不能报成已付。"""
-    make_voucher("2026-09-30", dr=[("560207", "12800.00", "9月租金")],
-                 cr=[("2202", "12800.00", "计提租金")], posted=True)
-
-    result = _call(detail.latest_payment, ctx=ctx, book_id=book.id,
-                                   subject_keyword="房屋租赁费")
-    assert result["found"] is False
-    assert result["payment_date"] is None
-    assert "仅计提未付" in result["note"]
-    assert result["alternatives"][0]["kind"] == "ACCRUED"
-    assert result["alternatives"][0]["counterparty"]["code"] == "2202"
-
-
-def test_latest_payment_unposted_only(db, book, make_voucher, ctx):
-    """有凭证但未记账 ⇒ 不是「已付」。"""
-    make_voucher("2026-09-30", dr=[("560207", "12800.00", "9月租金")],
-                 cr=[("1002", "12800.00", "付租金")], posted=False)
-
-    result = _call(detail.latest_payment, ctx=ctx, book_id=book.id,
-                                   subject_keyword="房屋租赁费")
-    assert result["found"] is False
-    assert "未记账" in result["note"]
-
-
-def test_latest_payment_unposted_payment_must_not_be_dropped(
-        db, book, make_voucher, ctx):
-    """已记账的计提 + **一张未记账的真付款** ⇒ 不能说「钱还没有付出去」。
-
-    结论（``found`` / 金额）仍只按已记账算 —— 那张草稿还没入账，不能算已付；
-    但它必须出现在 ``alternatives[]`` 里、并在 note 里点出来。以前它整段被
-    丢掉，而通用 notes 还写着「未记账的付款候选已一并列出」—— 于是 agent
-    只看到「仅计提未付」，把「钱付了、只是没记账」答成「钱没付」。
-    """
-    make_voucher("2026-09-30", dr=[("560207", "12800.00", "9月租金")],
-                 cr=[("2202", "12800.00", "计提租金")], posted=True)
-    make_voucher("2026-10-08", dr=[("560207", "12800.00", "10月租金")],
-                 cr=[("1002", "12800.00", "付租金")], posted=False)
-
-    result = _call(detail.latest_payment, ctx=ctx, book_id=book.id,
-                   subject_keyword="房屋租赁费")
-    assert result["found"] is False
-    assert "仅计提未付" in result["note"]
-    assert "未记账" in result["note"], result["note"]
-    statuses = [r["status"] for r in result["alternatives"]]
-    assert "UNPOSTED" in statuses, result["alternatives"]
-    # 摘要分布与 records[] 同口径：已记账的计提 + 未记账的付款，两笔都在
-    assert sum(float(s["amount"]) for s in result["matched_summaries"]) == 25600.0
-
-
-def test_latest_payment_posted_caliber_still_reports_unposted_state(
-        db, book, make_voucher, ctx):
-    """只看已记账时，未记账的凭证仍要报成「有凭证但未记账」。
-
-    它们不进 alternatives（调用方要求只看已记账），但**不能因此说「该科目
-    没有任何相关凭证」** —— 那是把「有凭证、还没记账」答成「没有这笔业务」。
-    """
-    make_voucher("2026-10-08", dr=[("560207", "12800.00", "10月租金")],
-                 cr=[("1002", "12800.00", "付租金")], posted=False)
-
-    result = _call(detail.latest_payment, ctx=ctx, book_id=book.id,
-                   subject_keyword="房屋租赁费", include_unposted=False)
-    assert "有凭证但未记账" in result["note"], result["note"]
-    assert "没有任何相关凭证" not in result["note"], result["note"]
-    assert result["alternatives"] == []
-
-
-def test_latest_payment_alternatives_never_drop_the_unposted_ones(
-        db, book, make_voucher, ctx):
-    """已记账候选很多时，未记账的那张也不能被挤出 alternatives。
-
-    note 里写着「已列在 alternatives 里」—— 挤掉了就是假话，而 agent 会因此
-    把「钱付了、只是没记账」答成「钱没付」。
-    """
-    for day in range(1, 13):
-        make_voucher(f"2026-09-{day:02d}", dr=[("560207", "100.00", f"9月租金{day}")],
-                     cr=[("2202", "100.00", "计提租金")], posted=True)
-    make_voucher("2026-09-20", dr=[("560207", "999.00", "9月租金付现")],
-                 cr=[("1002", "999.00", "付租金")], posted=False)
-
-    result = _call(detail.latest_payment, ctx=ctx, book_id=book.id,
-                   subject_keyword="房屋租赁费")
-    assert result["found"] is False
-    assert any(r["status"] == "UNPOSTED" for r in result["alternatives"]), \
-        [r["status"] for r in result["alternatives"]]
-
-
-def test_latest_payment_other_records_are_not_nothing(db, book, make_voucher, ctx):
-    """借费用 / 贷应收（其它往来）⇒ 不是「已付」，但也不是「没有任何相关凭证」。
-
-    这一支以前落进 ``else``：note 说「该科目没有任何相关凭证」，而同一返回体
-    的 coverage 是 ``posted_vouchers=1 / FULL`` —— 把「判断不了」说成「没有」。
-    """
-    make_voucher("2026-09-30", dr=[("560207", "12800.00", "9月租金")],
-                 cr=[("1122", "12800.00", "挂应收")], posted=True)
-
-    result = _call(detail.latest_payment, ctx=ctx, book_id=book.id,
-                   subject_keyword="房屋租赁费")
-    assert result["found"] is False
-    assert "没有任何相关凭证" not in result["note"], result["note"]
-    assert "判断不了" in result["note"], result["note"]
-    assert result["alternatives"], result["alternatives"]
-
-
-def test_latest_payment_no_record(db, book, make_voucher, ctx):
-    make_voucher("2026-09-05", dr=[("560206", "300.00", "电费")],
-                 cr=[("1002", "300.00", "付电费")], posted=True)
-
-    result = _call(detail.latest_payment, ctx=ctx, book_id=book.id,
-                                   subject_keyword="房屋租赁费")
-    assert result["found"] is False
-    assert result["alternatives"] == []
-    assert "没有付款记录" in result["note"]
-
-
-def test_latest_payment_distinguishes_paid_and_received(db, book, make_voucher, ctx):
-    """「房屋租赁费」（付出去）与「租金收入」（收到）要分得开。
-
-    内置科目表里没有「租金收入」，这里用 5001 主营业务收入收款来对照：
-    同一个关键字命中两个科目时，借方一侧与贷方一侧都要给出候选并分别标注。
-    """
-    make_voucher("2026-09-05", dr=[("560207", "12800.00", "付租金")],
-                 cr=[("1002", "12800.00", "付租金")], posted=True)
-    make_voucher("2026-09-20", dr=[("1002", "5000.00", "收租金")],
-                 cr=[("5001", "5000.00", "收租金")], posted=True)
-
-    subjects = {s.code: s for s in db.query(Subject).filter_by(
-        book_id=book.id, year=2026).all()}
-
-    result = _call(detail.latest_payment, ctx=ctx, book_id=book.id,
-                                   subject_id=subjects["560207"].id)
-    assert result["found"] is True
-    assert result["subject"]["code"] == "560207"
-    assert result["counterparty"]["code"] == "1002"
-
-    income = _call(detail.latest_payment, ctx=ctx, book_id=book.id,
-                                   subject_id=subjects["5001"].id)
-    assert income["found"] is False      # 收到钱不是「付出去」
-    assert income["alternatives"][0]["kind"] == "RECEIVED"
-    assert income["alternatives"][0]["counterparty"]["code"] == "1002"
-
-
-def test_latest_payment_subject_id_maps_code_across_years(db, book, make_voucher, ctx):
-    """跨年窗口传某年的 subject_id 时，要按科目编码补上其它年度的 id。"""
-    from app.accounting.periods import ensure_periods
-    from app.accounting.years import copy_chart
-
-    ensure_periods(db, book, 2027)
-    copy_chart(db, book.id, 2026, 2027)
-    db.commit()
-    make_voucher("2026-11-05", dr=[("560207", "12800.00", "11月租金")],
-                 cr=[("1002", "12800.00", "付租金")], posted=True)
-
-    subject_2027 = db.query(Subject).filter_by(
-        book_id=book.id, year=2027, code="560207").one()
-    result = _call(detail.latest_payment, ctx=ctx, book_id=book.id,
-                   subject_id=subject_2027.id, as_of="2027-03-31",
-                   lookback_months=12)
-
-    assert result["found"] is True
-    assert result["payment_date"] == "2026-11-05"
-    assert any("按科目编码 560207 映射" in note for note in result["notes"])
-
-
-def test_latest_payment_alternatives_hold_older_candidates(db, book, make_voucher,
-                                                           ctx):
-    make_voucher("2026-06-05", dr=[("560207", "12800.00", "6月租金")],
-                 cr=[("1002", "12800.00", "付租金")], posted=True)
-    make_voucher("2026-09-05", dr=[("560207", "12800.00", "9月租金")],
-                 cr=[("1002", "12800.00", "付租金")], posted=True)
-
-    result = _call(detail.latest_payment, ctx=ctx, book_id=book.id,
-                                   subject_keyword="房屋租赁费")
-    assert result["payment_date"] == "2026-09-05"
-    assert result["alternatives"][0]["date"] == "2026-06-05"
-
-
-def test_latest_payment_as_of_clamps_to_last_available_period(
-        db, book, make_voucher, ctx):
-    """as_of 晚于账套最后一期时，应回退到不晚于该日的最后一期。"""
-    make_voucher("2026-11-05", dr=[("560207", "12800.00", "11月租金")],
-                 cr=[("1002", "12800.00", "付租金")], posted=True)
-
-    result = _call(detail.latest_payment, ctx=ctx, book_id=book.id,
-                   subject_keyword="房屋租赁费", as_of="2027-03-31",
-                   lookback_months=12)
-
-    assert result["found"] is True
-    assert result["payment_date"] == "2026-11-05"
-
-
-def test_latest_payment_range_gate_rejects_huge_lookback(db, book, make_voucher,
-                                                         ctx):
-    """区间上限闸：跨太多个月 ⇒ 400 + 明确上限（不是让它把整本账拉走）。
-
-    这道闸只有账本本身超过 ``mcp_max_range_months``（60）个月时才够得着 ——
-    所以这里先把账套铺成 6 年（72 个期间），否则区间会被「账套起点」夹住，
-    闸门永远不触发，测试也就成了摆设。
-    """
-    from app.accounting.periods import ensure_periods
-    from app.accounting.years import copy_chart
-
-    for year in range(2027, 2032):
-        ensure_periods(db, book, year)
-        copy_chart(db, book.id, 2026, year)
-    db.commit()
-
-    make_voucher("2031-06-05", dr=[("560207", "12800.00", "租金")],
-                 cr=[("1002", "12800.00", "付租金")], posted=True)
-
-    result = _call(detail.latest_payment, ctx=ctx, book_id=book.id,
-                                   subject_keyword="房屋租赁费",
-                                   lookback_months=100)
-    assert result.is_error is True
-    error = error_of(result)
-    assert error["code"] == "bad_request"
-    assert "个月" in error["message"]
-
-    # 区间收窄到 12 个月就能查 —— 闸门是「拆成多次查」，不是「不许查」。
-    ok = _call(detail.latest_payment, ctx=ctx, book_id=book.id,
-                                subject_keyword="房屋租赁费",
-                                lookback_months=12)
-    assert ok["found"] is True
-    assert ok["payment_date"] == "2031-06-05"
-
-
 def test_search_vouchers_year_without_periods_is_empty(db, book, ctx):
     """问一个没有期间的年度 ⇒ 空结果 + 说明（不是 500，也不是串数据）。"""
     result = _call(detail.search_vouchers, ctx=ctx, book_id=book.id, year=2031)
@@ -703,178 +457,7 @@ def test_search_vouchers_year_without_periods_is_empty(db, book, ctx):
     assert any("2031" in n for n in result["notes"])
 
 
-# --------------------------------------------------------------------- 工具 6
-
-
-def test_check_period_payments_paid(db, book, make_voucher, ctx):
-    make_voucher("2026-10-08", dr=[("560206", "3260.00", "10月电费")],
-                 cr=[("1002", "3260.00", "付电费")], posted=True)
-
-    result = _call(detail.check_period_payments, ctx=ctx, book_id=book.id,
-                                           period_code="2026-10",
-                                           subject_keyword="水电费")
-    assert result["period"] == "2026-10"
-    assert result["paid"] is True
-    assert result["accrued_only"] is False
-    assert result["unposted_only"] is False
-    assert result["paid_amount"] == "3260.00"
-    assert result["paid_dates"] == ["2026-10-08"]
-    assert result["records"][0]["counterparty"]["code"] == "1002"
-    assert "已付" in result["note"]
-
-
-def test_check_period_payments_accrued_only(db, book, make_voucher, ctx):
-    make_voucher("2026-10-30", dr=[("560206", "3260.00", "10月电费")],
-                 cr=[("2202", "3260.00", "计提电费")], posted=True)
-
-    result = _call(detail.check_period_payments, ctx=ctx, book_id=book.id,
-                                           period_code="2026-10",
-                                           subject_keyword="水电费")
-    assert result["paid"] is False
-    assert result["accrued_only"] is True
-    assert result["unposted_only"] is False
-    assert result["paid_amount"] == "0.00"
-    assert "仅计提未付" in result["note"]
-
-
-def test_check_period_payments_unposted_only(db, book, make_voucher, ctx):
-    make_voucher("2026-10-08", dr=[("560206", "3260.00", "10月电费")],
-                 cr=[("1002", "3260.00", "付电费")], posted=False)
-
-    result = _call(detail.check_period_payments, ctx=ctx, book_id=book.id,
-                                           period_code="2026-10",
-                                           subject_keyword="水电费")
-    assert result["paid"] is False
-    assert result["accrued_only"] is False
-    assert result["unposted_only"] is True
-    assert "未记账" in result["note"]
-    # 默认把未记账凭证列进 records[]（结论仍只按已记账算）
-    assert len(result["records"]) == 1
-    assert result["records"][0]["status"] == "UNPOSTED"
-
-    posted_only = _call(detail.check_period_payments,
-        ctx=ctx, book_id=book.id, period_code="2026-10",
-        subject_keyword="水电费", include_unposted=False)
-    assert posted_only["records"] == []
-
-
-def test_check_period_payments_matched_summaries_cover_unposted(
-        db, book, make_voucher, ctx):
-    """``records[]`` 里看得见的分录，摘要分布里也得看得见。
-
-    以前 ``matched_summaries`` 只按已记账归并，默认口径下 records 里有一张
-    3260 的未记账分录、摘要合计却是 0 —— 同一个返回体里两个数对不上，
-    agent 只能猜是哪一个算错了。
-    """
-    make_voucher("2026-10-08", dr=[("560206", "3260.00", "10月电费")],
-                 cr=[("1002", "3260.00", "付电费")], posted=False)
-
-    result = _call(detail.check_period_payments, ctx=ctx, book_id=book.id,
-                   period_code="2026-10", subject_keyword="水电费")
-    assert result["records"][0]["amount"] == "3260.00"
-    assert sum(float(s["amount"]) for s in result["matched_summaries"]) == 3260.0
-
-
-def test_check_period_payments_names_the_unposted_paid_draft(
-        db, book, make_voucher, ctx):
-    """「已记账的计提 + 一张未记账的真付款」⇒ note 要点出那张草稿。
-
-    只数「另有 N 张未记账凭证」不够：结论句写着「钱还没有付出去」，而
-    records[] 里那张草稿的 kind 就是「已付」—— 两边并排，中间得有一句话接上。
-    """
-    make_voucher("2026-10-05", dr=[("560206", "1000.00", "10月电费")],
-                 cr=[("2202", "1000.00", "计提电费")], posted=True)
-    make_voucher("2026-10-20", dr=[("560206", "3260.00", "10月电费")],
-                 cr=[("1002", "3260.00", "付电费")], posted=False)
-
-    result = _call(detail.check_period_payments, ctx=ctx, book_id=book.id,
-                   period_code="2026-10", subject_keyword="水电费")
-    assert result["paid"] is False
-    assert "仅计提未付" in result["note"]
-    assert "显示钱已经付出去" in result["note"], result["note"]
-    assert any(r["kind"] == "PAID" and r["status"] == "UNPOSTED"
-               for r in result["records"]), result["records"]
-
-
-def test_check_period_payments_no_record(db, book, make_voucher, ctx):
-    make_voucher("2026-09-08", dr=[("560206", "3260.00", "9月电费")],
-                 cr=[("1002", "3260.00", "付电费")], posted=True)
-
-    result = _call(detail.check_period_payments, ctx=ctx, book_id=book.id,
-                                           period_code="2026-10",
-                                           subject_keyword="水电费")
-    assert result["paid"] is False
-    assert result["accrued_only"] is False
-    assert result["unposted_only"] is False
-    assert result["records"] == []
-    assert "没有" in result["note"]
-
-
-def test_check_period_payments_other_records_are_not_nothing(
-        db, book, make_voucher, ctx):
-    """借费用 / 贷应收（其它往来）⇒ 不是「本期没有该科目的相关记录」。
-
-    与 ``latest_payment`` 的「判断不了」同一支：records[] 里明明有一条已记账
-    记录，note 却说本期没有 —— agent 会把「判断不了」答成「没这笔业务」。
-    """
-    make_voucher("2026-10-08", dr=[("560207", "12800.00", "10月租金")],
-                 cr=[("1122", "12800.00", "挂应收")], posted=True)
-
-    result = _call(detail.check_period_payments, ctx=ctx, book_id=book.id,
-                   period_code="2026-10", subject_keyword="房屋租赁费")
-    assert result["paid"] is False
-    assert "没有该科目的相关记录" not in result["note"], result["note"]
-    assert "判断不了" in result["note"], result["note"]
-    assert result["records"], result["records"]
-
-
-def test_check_period_payments_flags_are_mutually_exclusive(db, book, make_voucher,
-                                                             ctx):
-    """三个标志**互斥**：任何一种情况下最多只有一个为真。"""
-    make_voucher("2026-10-08", dr=[("560207", "12800.00", "付租金")],
-                 cr=[("1002", "12800.00", "付租金")], posted=True)
-    make_voucher("2026-10-30", dr=[("560207", "6000.00", "计提租金")],
-                 cr=[("2202", "6000.00", "计提租金")], posted=True)
-
-    result = _call(detail.check_period_payments, ctx=ctx, book_id=book.id,
-                                           period_code="2026-10",
-                                           subject_keyword="房屋租赁费")
-    flags = [result["paid"], result["accrued_only"], result["unposted_only"]]
-    assert sum(1 for f in flags if f) <= 1
-    # 已付优先：本期确实付了 ⇒ paid 为真、accrued_only 为假
-    assert result["paid"] is True
-    assert result["accrued_only"] is False
-    assert result["unposted_only"] is False
-    assert result["paid_amount"] == "12800.00"
-
-
-def test_check_period_payments_by_year_and_month(db, book, make_voucher, ctx):
-    make_voucher("2026-10-08", dr=[("560206", "3260.00", "10月电费")],
-                 cr=[("1002", "3260.00", "付电费")], posted=True)
-
-    result = _call(detail.check_period_payments, ctx=ctx, book_id=book.id,
-                                           year=2026, month=10,
-                                           subject_keyword="水电费")
-    assert result["period"] == "2026-10"
-    assert result["paid"] is True
-
-
-def test_check_period_payments_locked_flag(db, book, make_voucher, ctx):
-    from app.models import Period
-
-    make_voucher("2026-10-08", dr=[("560206", "3260.00", "10月电费")],
-                 cr=[("1002", "3260.00", "付电费")], posted=True)
-    period = db.query(Period).filter_by(book_id=book.id, year=2026, month=10).one()
-    period.locked = True
-    db.commit()
-
-    result = _call(detail.check_period_payments, ctx=ctx, book_id=book.id,
-                                           period_code="2026-10",
-                                           subject_keyword="水电费")
-    assert result["locked"] is True
-
-
-# --------------------------------------------------------------------- 工具 7
+# --------------------------------------------------------------------- 科目余额表
 
 
 def test_ledger_balance_matches_api_balance(db, book, make_voucher, ctx):
@@ -1056,11 +639,6 @@ def test_tool_denies_book_without_grant(db, book, make_voucher, outsider_ctx):
 def test_every_tool_denies_book_without_grant(db, book, outsider_ctx):
     for call in (
         lambda: _call(detail.search_vouchers, ctx=outsider_ctx, book_id=book.id),
-        lambda: _call(detail.latest_payment, ctx=outsider_ctx, book_id=book.id,
-                                       subject_keyword="租金"),
-        lambda: _call(detail.check_period_payments, ctx=outsider_ctx, book_id=book.id,
-                                              period_code="2026-10",
-                                              subject_keyword="租金"),
         lambda: _call(detail.ledger_balance, ctx=outsider_ctx, book_id=book.id),
     ):
         result = call()
@@ -1070,9 +648,8 @@ def test_every_tool_denies_book_without_grant(db, book, outsider_ctx):
 
 def test_tool_reports_bad_period_as_readable_error(db, book, ctx):
     """期间不存在 ⇒ 400 + 可读文案（不是 500）。"""
-    result = _call(detail.check_period_payments, ctx=ctx, book_id=book.id,
-                                           period_code="2030-01",
-                                           subject_keyword="租金")
+    result = _call(detail.ledger_balance, ctx=ctx, book_id=book.id,
+                                  period_code="2030-01")
     assert result.is_error is True
     assert error_of(result)["code"] == "bad_request"
 
@@ -1108,22 +685,18 @@ def test_detail_tools_do_not_write_business_tables(db, book, make_voucher, ctx):
 
     before = counts()
     _call(detail.search_vouchers, ctx=ctx, book_id=book.id)
-    _call(detail.latest_payment, ctx=ctx, book_id=book.id, subject_keyword="房屋租赁费")
-    _call(detail.check_period_payments, ctx=ctx, book_id=book.id,
-                                  period_code="2026-10", subject_keyword="水电费")
     _call(detail.ledger_balance, ctx=ctx, book_id=book.id, period_code="2026-10")
     db.expire_all()
     assert counts() == before
 
 
 def test_tools_are_registered():
-    """四个工具都要能被 MCP 服务列出来。"""
+    """两个查询工具都要能被 MCP 服务列出来。"""
     import asyncio
 
     from app.mcp.server import mcp_server, register_tools
 
     register_tools(mcp_server)
     names = [t.name for t in asyncio.run(mcp_server.list_tools())]
-    for expected in ("search_vouchers", "latest_payment",
-                     "check_period_payments", "ledger_balance", "get_fund_line"):
+    for expected in ("search_vouchers", "ledger_balance", "get_fund_line"):
         assert expected in names

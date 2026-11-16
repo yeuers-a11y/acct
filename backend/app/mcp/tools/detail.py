@@ -1,18 +1,19 @@
-"""MCP 明细类工具：凭证检索、最近付款、期间支付核对、科目余额。
+"""MCP 明细类工具：凭证检索、科目余额、资金卡。
 
 **这一块为什么存在。**
-外部 agent 要回答的是「最近一笔租金是什么时候付出去的」「这个月电费付了
-没有」这类问题，而这三个答案都落在这四个工具上：
+外部 agent 要回答的是「这个账套里发生了什么」「这笔钱是什么时候付出去的」
+这类问题，答案落在两个查询工具上：
 
 * ``search_vouchers`` —— 兜底的凭证明细检索（「这个账套里发生了什么」）；
-* ``latest_payment`` —— 「最近一次**真的**付出去」是什么时候；
-* ``check_period_payments`` —— 「这个月付了没有」；
 * ``ledger_balance`` —— 科目余额（与界面同一份实现）。
 
-**最容易答错的一件事：「钱到底付出去没有」。**
+**「钱到底付出去没有」要靠调用方自己推导。**
 系统里**没有银行流水表、没有收付款单据表**（见计划 §2.2），所以「付出去」
-是**推导**出来的。推导的依据必须是**对方科目的编码前缀**，不是「这条分录
-落在借方还是贷方」—— 于是有四种状态必须分得开：
+不是任何一张表上的事实。推导的依据必须是**对方科目的编码前缀**，不是「这条
+分录落在借方还是贷方」。
+
+``search_vouchers`` 的每条分录都带 ``counterparty_cash``（对方是不是现金类
+科目），配上对方分录的科目编码，就能分出这几种状态：
 
 ======================  ====================================================
 状态                    判据
@@ -50,7 +51,6 @@ from sqlalchemy import and_, func, not_, or_, select
 
 from app.accounting.organize import carry_forward_clause, is_carry_forward
 from app.accounting.vouchers import query_vouchers, side_totals, version_token
-from app.accounting.years import subjects_of
 from app.bankstatement import fundline
 from app.bankstatement.caliber import CASH_SUBJECT_PREFIXES
 from app.core.config import settings
@@ -65,8 +65,6 @@ from app.models import BankStatement, Entry, Period, Subject, Voucher
 from app.mcp.caliber import (
     CATEGORY_CN,
     all_periods,
-    build_income_lookup,
-    cash_flow_kind_of,
     check_enum,
     check_range,
     clamp_page,
@@ -75,7 +73,6 @@ from app.mcp.caliber import (
     find_period_by_code,
     is_cash_code,
     iso,
-    match_keyword,
     money_str,
     money_value,
     parse_date,
@@ -85,10 +82,8 @@ from app.mcp.coverage import coverage_note, voucher_coverage
 from app.mcp.auth import accessible_books
 from app.mcp.errors import McpBadRequest, McpForbiddenError, McpInternalError, McpNotFoundError, McpNotSupportedError
 from app.mcp.schemas import (
-    CheckPeriodPaymentsResult,
     FundLineResult,
     FundSourceListResult,
-    LatestPaymentResult,
     LedgerBalanceResult,
     SearchVouchersResult,
 )
@@ -99,8 +94,6 @@ from app.mcp.tools.base import (
     Page,
     PageSize,
     PeriodCode,
-    SubjectId,
-    SubjectKeyword,
     Year,
     add_readonly_tool,
     current_tool_context,
@@ -149,29 +142,6 @@ def _max_merge_vouchers() -> int:
     """多科目合并集的总张数上限（配置为准）。"""
     return max(1, int(getattr(settings, "mcp_max_merge_vouchers", MERGE_FETCH_LIMIT)))
 
-#: ``alternatives[]`` 最多回多少条候选。
-MAX_ALTERNATIVES = 10
-
-#: 「计提未付」的对方科目类别：**负债类**（2202 应付账款、2203 预收账款…）。
-#:
-#: **按类别判，不按编码判。** 真实账套的编码可以是用友那套（完全不同的
-#: 编号体系），硬编码「2202」换个账套就失效（计划 §2.2 的结论）。负债类
-#: 才是「钱还欠着」这件事的本质。
-ACCRUAL_CATEGORY = "LIABILITY"
-
-#: 一条候选记录的状态。**这四个就是「钱到底付出去没有」的答案空间。**
-KIND_PAID = "PAID"            # 已付：费用借方 + 现金类对方
-KIND_ACCRUED = "ACCRUED"      # 仅计提未付：对方是负债类科目
-KIND_RECEIVED = "RECEIVED"    # 收到钱：收入贷方 + 现金类对方
-KIND_OTHER = "OTHER"          # 其它往来（对方既不碰现金也不是负债类）
-
-_KIND_CN = {
-    KIND_PAID: "已付",
-    KIND_ACCRUED: "仅计提未付",
-    KIND_RECEIVED: "已收款",
-    KIND_OTHER: "其它往来",
-}
-
 
 # --------------------------------------------------------------------- 描述
 
@@ -189,33 +159,12 @@ _DESC_SEARCH = (
     "报错（不会被悄悄夹窄），跨年请按 year 分段查。"
     "group_by 的分组**默认按 |净额| 降序取前 group_limit 组（默认 50）**，"
     "group_total 与 group_totals 仍是全部分组的数，翻页用 group_page。"
+    "每条分录带 `counterparty_cash`（对方是不是现金类科目）：对方是现金类"
+    "（1001/1002/1012）⇒ 钱付了；对方是负债类 ⇒ 只计提没付；付款金额按"
+    "**整张凭证**里该科目的分录合计，不要只取其中一条。"
     "每一张凭证都带 `version`（乐观锁令牌）与 `attachments`（附单据张数）："
     "要**修改**一张未记账凭证时，先用 status=UNPOSTED 配 include_entries=true "
     "把它查全，再把 `version` 原样带进提案的 expected_version。"
-)
-
-_DESC_LATEST_PAYMENT = (
-    "查「最近一次**真的**付出去」是什么时候：按科目（名称关键字或科目 id）"
-    "找最近的一笔与现金类科目对上的凭证，并区分「已付 / 仅计提未付 / 有凭证"
-    "但未记账 / 没有记录」四种状态。现金类科目按编码前缀判定（1001 库存现金、"
-    "1002 银行存款、1012 其他货币资金）。命中多个科目时借方与贷方两侧都会给出"
-    "候选，便于区分「付出去的租金」与「收到的租金」。"
-    "matched_summaries 给出命中分录**实际记的摘要**（复合科目里混了什么一目"
-    "了然，服务端不替你拆分）；关键字没命中任何科目时 nearby_subjects 给出"
-    "名字接近的科目。"
-    "默认未记账的付款候选也会列出来（带 status 标记），但「已付」的结论仍只按"
-    "**已记账**凭证算；只看已记账请传 include_unposted=false。"
-)
-
-_DESC_CHECK_PERIOD = (
-    "核对某个会计期间某个科目**付了没有**。返回 paid（已付）、"
-    "accrued_only（仅计提未付）、unposted_only（有凭证但未记账）三个互斥的"
-    "结论标志，并给出已付金额与已付日期。对方是现金类科目（1001/1002/1012）"
-    "才算真付出去；对方是应付账款等负债类科目只是计提，钱还没出去。"
-    "matched_summaries 给出命中分录**实际记的摘要**（服务端不替你拆分复合"
-    "科目）；关键字没命中任何科目时 nearby_subjects 给出名字接近的科目。"
-    "未记账的凭证默认也会列在 records[] 里（带 status 标记），但「已付」的"
-    "结论只按**已记账**凭证算；只看已记账请传 include_unposted=false。"
 )
 
 _DESC_BALANCE = (
@@ -434,110 +383,6 @@ def _counterparty_cash(entry: Entry, entries, subjects) -> bool:
         if subject is not None and is_cash_code(subject.code):
             return True
     return False
-
-
-def _classify_entry(entry: Entry, entries, subjects):
-    """这条分录与对方科目合起来算什么 → ``(kind, 对方科目)``。
-
-    **判据看对方的科目，不看分录落在哪一边。** 一张「借 560207 房屋租赁费
-    / 贷 1002 银行存款」的凭证里，费用那条分录的对方是现金 ⇒ **钱出去了**；
-    对方换成 2202 应付账款 ⇒ 费用确认了、**钱没出去**。两条分录各自的方向
-    跟这件事没关系。
-    """
-    cash_partner: Optional[Subject] = None
-    liability_partner: Optional[Subject] = None
-    for other in entries:
-        if other.direction == entry.direction:
-            continue
-        subject = subjects.get(other.subject_id)
-        if subject is None:
-            continue
-        if cash_partner is None and is_cash_code(subject.code):
-            cash_partner = subject
-        if liability_partner is None and subject.category == ACCRUAL_CATEGORY:
-            liability_partner = subject
-
-    if entry.direction == "DEBIT":
-        if cash_partner is not None:
-            return KIND_PAID, cash_partner
-        if liability_partner is not None:
-            return KIND_ACCRUED, liability_partner
-        return KIND_OTHER, None
-    # 贷方：对方是现金类 ⇒ 钱进来了。
-    if cash_partner is not None:
-        return KIND_RECEIVED, cash_partner
-    return KIND_OTHER, None
-
-
-def _candidate_records(db, vouchers, subject_ids, periods):
-    """把凭证拆成「一条条与目标科目相关的记录」，并逐条判定状态。
-
-    返回的每条记录都带 ``kind``（已付 / 仅计提未付 / 已收款 / 其它往来）、
-    对方科目与凭证号 —— agent 靠它区分「付出去的租金」与「收到的租金」。
-    """
-    # 科目表**一次**查完 —— 逐张凭证查就是「每张凭证一次查询」。
-    subjects = _subject_map(
-        db, [e.subject_id for v in vouchers for e in v.entries])
-    records = []
-    for voucher in vouchers:
-        entries = list(voucher.entries)
-        period = periods.get(voucher.period_id)
-        for entry in entries:
-            if entry.subject_id not in subject_ids:
-                continue
-            kind, partner = _classify_entry(entry, entries, subjects)
-            records.append({
-                "voucher_no": voucher.voucher_no,
-                "voucher_id": voucher.id,
-                "date": iso(voucher.voucher_date),
-                "amount": money_str(entry.amount),
-                "subject": _subject_ref(subjects.get(entry.subject_id)),
-                "counterparty": _subject_ref(partner),
-                "kind": kind,
-                "kind_name": _KIND_CN.get(kind, kind),
-                "status": voucher.status,
-                "period_code": period.code if period is not None else None,
-                "summary": entry.summary or "",
-                # **结转凭证的标记**（单一事实源：``accounting.organize``）。
-                # 结转凭证会把损益余额搬到「本年利润」，把它当成一笔
-                # 业务分录参与聚合就会**重复计数** —— 这是本次评估里
-                # 「2025 年水电费」算错 48 万的同一个坑。
-                "is_carry_forward": is_carry_forward(voucher),
-            })
-    return records
-
-
-def _paid_amount_by_voucher(records: list[dict]) -> dict[int, Decimal]:
-    """按凭证归集「已付」金额。
-
-    **为什么按凭证而不是按分录。** 一张付款凭证上可能有**好几条**同科目的
-    分录（电费 3 笔 + 水费 2 笔），对方的现金类分录只有一条。把「最近一条
-    命中分录的金额」当付款金额报出去，会差一个数量级 —— 实测 记0041 的真实
-    付款是 146,324.31，而「最近一条分录」只有 3,950.80。
-
-    **与 ``check_period_payments`` 的 ``paid_amount`` 同一个口径**：
-    命中科目那几条分录的带符号合计（红字冲销自然抵掉）。
-    """
-    out: dict[int, Decimal] = {}
-    for r in records:
-        if r["kind"] != KIND_PAID:
-            continue
-        sid = r["voucher_id"]
-        out[sid] = out.get(sid, Decimal("0")) + money_value(r["amount"])
-    return out
-
-
-def _voucher_cash_amount(voucher, subjects) -> Decimal:
-    """这张凭证**现金侧**的带符号合计（现金类科目那几条分录）。
-
-    付款时它在贷方、收款时它在借方；金额取原值（红字是负数，照原样保留）。
-    """
-    total = Decimal("0")
-    for e in voucher.entries:
-        subject = subjects.get(e.subject_id)
-        if subject is not None and is_cash_code(subject.code):
-            total += e.amount
-    return total
 
 
 def _fetch_all_matching(db, book_id, subject_ids, *, from_period, to_period,
@@ -762,16 +607,6 @@ def _matched_entry_count(
     return int(db.scalar(stmt) or 0)
 
 
-def _record_sort_key(record):
-    """候选记录的新旧排序（日期倒序，同日按凭证 id 倒序）。"""
-    return (record["date"] or "", record["voucher_id"])
-
-
-def _voucher_count(records) -> int:
-    """候选记录覆盖的凭证张数（同一张凭证可以有多条命中分录）。"""
-    return len({r["voucher_id"] for r in records})
-
-
 def _signed_balance(amount, side: Optional[str]) -> Decimal:
     """余额表的「方向 + 绝对金额」→ 带符号金额（借正贷负）。
 
@@ -784,77 +619,6 @@ def _signed_balance(amount, side: Optional[str]) -> Decimal:
     if side == "贷":
         return -amount
     return Decimal("0")
-
-
-def _summary_totals(records, limit: int = 20) -> list[dict]:
-    """命中分录**按摘要**归并（摘要 + 条数 + 金额合计）。
-
-    **它报的是「事实」，不是「拆分」。** 摘要写着「水电费」的一笔
-    11,233.60 元，这里就写着「水电费 / 1 条 / 11233.60」—— 服务端**不**
-    把它拆成「电费多少、水费多少」：凭证上根本没这么记，拆出来的数是
-    编的。调用方要按电费/水费分口径，只能让记账的人把摘要写清楚。
-    """
-    buckets: dict[str, dict[str, Any]] = {}
-    for record in records:
-        key = (record.get("summary") or "").strip() or "（空摘要）"
-        cell = buckets.setdefault(
-            key, {"summary": key, "entries": 0, "amount": Decimal("0")})
-        cell["entries"] += 1
-        cell["amount"] += money_value(record["amount"])
-    ordered = sorted(buckets.values(),
-                     key=lambda c: (-abs(c["amount"]), c["summary"]))
-    return [{"summary": c["summary"], "entries": c["entries"],
-             "amount": money_str(c["amount"])} for c in ordered[:limit]]
-
-
-def _nearby_subjects(subjects, keyword: Optional[str], limit: int = 5) -> list[dict]:
-    """关键词**没命中任何科目**时，给几个「差一点就命中」的科目。
-
-    **为什么不能只回一句「没有匹配的科目」。** 用户问「房租」而科目叫
-    「房屋租金」，只回「没有匹配的科目」就只能让人自己猜 —— 而库里明明
-    有一个几乎一样的科目在。
-
-    打分只看**名字像不像**：共同字越多越像，名字里出现关键词的连续两字
-    再加分。**不给「编辑距离」那种说不清的分数** —— 一个能讲出来的理由
-    （这几个字是共有的）比一个神秘分数有用。
-    """
-    kw = (keyword or "").strip()
-    if not kw:
-        return []
-    scored = []
-    for subject in subjects:
-        name = (subject.name or "").strip()
-        if not name:
-            continue
-        common = len(set(kw) & set(name))
-        if not common:
-            continue
-        bigram = any(kw[i:i + 2] in name for i in range(len(kw) - 1))
-        scored.append((common + (2 if bigram else 0), subject.code, subject))
-    scored.sort(key=lambda item: (-item[0], item[1]))
-    return [_subject_ref(s) for _score, _code, s in scored[:limit]]
-
-
-def _keyword_subject_note(keyword: Optional[str], subjects) -> Optional[str]:
-    """按关键字命中了「名字比关键字更长」的科目时，提醒一句。
-
-    「电费」命中「水电费」—— 金额里混着水费，而这**不是**服务端能拆的
-    （凭证上只写了「水电费」）。不提醒，人就会把 146,324.31 全当成电费
-    说出去。
-    """
-    kw = (keyword or "").strip()
-    if not kw:
-        return None
-    names = []
-    for subject in subjects:
-        name = (subject.name or "").strip()
-        if name and name != kw and kw in name:
-            names.append(f"{subject.code} {name}")
-    if not names:
-        return None
-    return (f"按关键字「{kw}」匹配到的科目是 {'、'.join(names)} —— "
-            "名字比关键字更长，这些科目的金额里可能混着别的费用；"
-            "matched_summaries 里是**实际记的摘要**，不要自行拆分。")
 
 
 def _sort_groups(groups: list[dict], mode: str) -> list[dict]:
@@ -875,7 +639,7 @@ def _sort_groups(groups: list[dict], mode: str) -> list[dict]:
     return ordered
 
 
-# --------------------------------------------------------------------- 工具 4
+# --------------------------------------------------------------------- 凭证检索
 
 
 @mcp_tool(name="search_vouchers", description=_DESC_SEARCH)
@@ -1320,535 +1084,7 @@ def search_vouchers(
         matched_entries=matched_entries, coverage=coverage)
 
 
-# --------------------------------------------------------------------- 工具 5
-
-
-def _resolve_window(db, book_id, *, year, as_of, lookback_months):
-    """算出「往回看」的期间区间 → ``(from_period, to_period, 年度列表, 是否空, date_to)``。
-
-    ``year`` 给了就整年看；没给就从 ``as_of`` 往回看 ``lookback_months`` 个
-    月。区间里涉及哪几个年度，取决于它跨没跨年界 —— 而**跨年时科目表要按
-    年度分别取**（同一编码在两个年度是两个 id）。
-
-    ``date_to`` 是 ``as_of`` 的**日**。期间只能圈到月，而 ``as_of`` 是
-    「不晚于这一天」——取凭证时必须再按这个日期收一道，否则截止日之后
-    同月的凭证会被当成「截至那天已经发生」报出去。
-    """
-    periods = all_periods(db, book_id)
-    if not periods:
-        raise McpBadRequest("该账套还没有任何会计期间")
-
-    if year is not None:
-        year = int(year)
-        picked = [p for p in periods if p.year == year]
-        if not picked:
-            raise McpBadRequest(f"该账套在 {year} 年没有会计期间")
-        from_period, to_period = picked[0], picked[-1]
-        date_to = parse_date(as_of) if as_of else None
-        if date_to is not None:
-            anchor = date_to.year * 100 + date_to.month
-            bounded = [p for p in picked if p.year * 100 + p.month <= anchor]
-            if not bounded:
-                # as_of 在这一年的第一期之前 —— 区间是空的。
-                return from_period, from_period, [year], True, date_to
-            to_period = bounded[-1]
-        return from_period, to_period, [year], False, date_to
-
-    lookback = max(1, int(lookback_months or 1))
-    date_to = parse_date(as_of) if as_of else None
-    if date_to is not None:
-        anchor = date_to
-    else:
-        current = current_period(db, book_id)
-        if current is None:
-            raise McpBadRequest("该账套还没有会计期间，无法定位「最近」")
-        anchor = date(current.year, current.month,
-                      monthrange(current.year, current.month)[1])
-    anchor_key = anchor.year * 100 + anchor.month
-    bounded = [p for p in periods
-               if p.year * 100 + p.month <= anchor_key]
-    if not bounded:
-        return periods[0], periods[0], [periods[0].year], True, None
-    # ``as_of`` 是「不晚于这一天」，不是要求当月恰好有会计期间。
-    # 月末之后（例如账套最后期间是 10 月，今天已是 11 月）应钳到最近一期。
-    to_period = bounded[-1]
-    target_ord = to_period.ord - lookback + 1
-    first_ord = periods[0].ord
-    from_period = next(
-        (p for p in periods if p.ord == max(target_ord, first_ord)), periods[0])
-    window = [p for p in periods if from_period.ord <= p.ord <= to_period.ord]
-    years = sorted({p.year for p in window})
-    return from_period, to_period, years, False, date_to
-
-
-@mcp_tool(name="latest_payment", description=_DESC_LATEST_PAYMENT)
-def latest_payment(
-    ctx: Context,
-    book_id: BookId,
-    subject_keyword: SubjectKeyword = None,
-    subject_id: SubjectId = None,
-    as_of: Annotated[Optional[str], Field(
-        description="回看截止日期，格式 YYYY-MM-DD；不传时取账套当前期间")] = None,
-    lookback_months: Annotated[int, Field(
-        description="从 as_of 往前回看多少个月；默认 12，过大区间会被服务端拒绝")] = 12,
-    year: Year = None,
-    include_unposted: IncludeUnposted = True,
-) -> LatestPaymentResult:
-    """查最近一次真付出去的记录，并区分四种状态。"""
-    tc = current_tool_context(ctx)
-    book = require_book(tc, book_id)
-    db = tc.db
-
-    if subject_keyword is None and subject_id is None:
-        raise McpBadRequest(
-            "请指定 subject_keyword（科目名关键字）或 subject_id（科目 id）")
-
-    notes: list[str] = []
-    resolved_year = resolve_year(db, book, year)
-    if year is None:
-        notes.append(
-            f"未指定年度，按账套当前在记的年度 {resolved_year} 取数"
-            "（不是服务器日历年）。")
-    notes.append(
-        "「真付出去」= 对方是现金类科目（1001/1002/1012，判据是编码前缀）；"
-        "对方是应付账款等负债类科目只算「仅计提未付」。")
-    notes.append(
-        "结论（已付 / 仅计提未付）只按已记账凭证算；未记账凭证仍会被检查，"
-        "用来报出「有凭证但未记账」。")
-    if include_unposted:
-        notes.append(
-            "未记账的凭证默认也进候选列表（alternatives[]，带 status 标记）—— "
-            "「已付 / 仅计提未付」的结论仍只按已记账凭证算；"
-            "只看已记账请传 include_unposted=false。")
-    else:
-        notes.append(
-            "未记账的付款候选没有列出（本次只看已记账）；"
-            "要看全量请传 include_unposted=true。")
-
-    from_period, to_period, years, empty, date_to = _resolve_window(
-        db, book_id, year=year, as_of=as_of, lookback_months=lookback_months)
-    if date_to is not None:
-        notes.append(
-            f"as_of 截止到 {date_to.isoformat()}（含当日）；"
-            f"该日之后的凭证不计入本次查询与覆盖度统计。")
-    if empty:
-        return envelope(LatestPaymentResult, 
-            caliber="payment", notes=notes, book_id=book_id,
-            year=resolved_year, found=False, payment_date=None, amount=None,
-            amount_basis="none", entry_amount=None, voucher_cash_amount=None,
-            voucher_no=None, voucher_id=None, subject=None, counterparty=None,
-            cash_flow_kind=None, status=None, period_code=None, alternatives=[],
-            note=f"查询区间为空（as_of 在 {to_period.code} 之前），没有记录。")
-    check_range(from_period, to_period)
-    coverage = voucher_coverage(
-        db, book_id, _window_periods(db, book_id, from_period, to_period),
-        include_unposted=include_unposted, date_to=date_to)
-    cov_note = coverage_note(coverage, posted_only_conclusions=True)
-    if cov_note:
-        notes.insert(0, cov_note)
-    if len(years) > 1:
-        notes.append(
-            "查询区间跨了 " + "、".join(str(y) for y in years)
-            + " 几个年度；科目表每个年度各有一份，跨年按编码分别匹配，"
-            "所以区间里两个年度的同名科目都会作为候选。")
-
-    # 科目定位：**按窗口涉及的每一张年度科目表**分别匹配。
-    #
-    # 跨年时同一编码在两个年度是两个 id，只取一张表就会漏掉另一年的那一半。
-    target_ids: list[int] = []
-    matched_subjects: list[Subject] = []
-    table_subjects: list[Subject] = []
-    for table_year in years:
-        table_subjects.extend(subjects_of(db, book_id, table_year))
-    if subject_id is not None:
-        subject = _subject_map(db, [int(subject_id)]).get(int(subject_id))
-        if subject is None or subject.book_id != book_id:
-            raise McpBadRequest(
-                f"科目 {subject_id} 不存在或不属于该账套")
-        if subject.year not in years:
-            raise _cross_year_subject_error(subject, years)
-        # 科目 id 年度专属，但默认窗口可能跨年。按**同一科目编码**映射到
-        # 窗口涉及的每一张年度科目表；否则 2026 年的 id 会静默漏掉 2025 年末
-        # 的付款，把“有”答成“没有”。
-        target_ids = [
-            row.id for row in table_subjects if row.code == subject.code
-        ]
-        if len(years) > 1:
-            notes.append(
-                f"本次窗口跨 {'、'.join(str(y) for y in years)} 年；"
-                f"subject_id 已按科目编码 {subject.code} 映射到各年度科目表。")
-    else:
-        for subject in table_subjects:
-            if match_keyword(subject, subject_keyword):
-                matched_subjects.append(subject)
-        target_ids = [s.id for s in matched_subjects]
-        if len(target_ids) > _max_subjects():
-            raise McpBadRequest(
-                f"关键字命中了 {len(target_ids)} 个科目，超过单次上限 "
-                f"{_max_subjects()} 个；请换一个更具体的关键字，或改用 subject_id。")
-        if not target_ids:
-            # **没命中时给几个「差一点就命中」的科目**：只回「没有找到」
-            # 等于让人自己猜，而库里可能有「房屋租金」这种几乎一样的名字。
-            nearby = _nearby_subjects(table_subjects, subject_keyword)
-            note = (f"没有找到名称里带「{subject_keyword}」的科目"
-                    f"（查的是 " + "、".join(str(y) for y in years)
-                    + " 年度的科目表）。")
-            if nearby:
-                note += ("nearby_subjects 里是名字接近的科目："
-                         + "、".join(f"{s['code']} {s['name']}" for s in nearby))
-            return envelope(LatestPaymentResult,
-                caliber="payment", notes=notes, book_id=book_id,
-                year=resolved_year, found=False, payment_date=None, amount=None,
-                voucher_no=None, voucher_id=None, subject=None,
-                counterparty=None, cash_flow_kind=None, status=None,
-                period_code=None, alternatives=[], nearby_subjects=nearby,
-                note=note)
-
-    keyword_note = _keyword_subject_note(subject_keyword, matched_subjects)
-    if keyword_note:
-        notes.append(keyword_note)
-
-    # 已记账与未记账的凭证**都要看**。
-    #
-    # 「有凭证但未记账」是四种状态里的一种，要报出它就必须看未记账的凭证；
-    # 但结论（found / 已付）只按**已记账**的算，未记账的只在
-    # ``include_unposted=true`` 时才进 alternatives。
-    vouchers = _query_by_subjects(
-        db, book_id, target_ids, from_period=from_period, to_period=to_period,
-        date_from=None, date_to=date_to, status=None, keyword=None,
-        min_amount=None, max_amount=None, sort="date_desc")
-    periods = _period_map(db, [v.period_id for v in vouchers])
-    records = _candidate_records(db, vouchers, set(target_ids), periods)
-    records.sort(key=_record_sort_key, reverse=True)
-
-    posted = [r for r in records if r["status"] == "POSTED"]
-    unposted = [r for r in records if r["status"] != "POSTED"]
-    # **可见的未记账记录**：默认口径下它们既进 alternatives[]，也进
-    # matched_summaries —— 少进一边，同一份返回体就会给出两个不同的数。
-    visible_unposted = [r for r in unposted if include_unposted]
-    # **结转凭证一律不算「付款」。** 结转凭证把损益余额搬到「本年利润」，
-    # 它不是一笔业务付款；把它当成付款会把金额算大（本次评估里
-    # 「头号金额取的是结转凭证里的单条分录」就是这一条）。
-    carry = [r for r in posted if r.get("is_carry_forward")]
-    business = [r for r in posted if not r.get("is_carry_forward")]
-    paid = [r for r in business if r["kind"] == KIND_PAID]
-    accrued = [r for r in business if r["kind"] == KIND_ACCRUED]
-    received = [r for r in business if r["kind"] == KIND_RECEIVED]
-    if carry:
-        notes.append(
-            f"这个区间里有 {len({r['voucher_id'] for r in carry})} 张损益结转凭证，"
-            f"它们不是业务付款，已排除在「已付 / 仅计提未付」的结论之外。")
-
-    def _visible(record):
-        return include_unposted or record["status"] == "POSTED"
-
-    if paid:
-        primary = paid[0]
-        voucher = db.get(Voucher, primary["voucher_id"])
-        income_of = build_income_lookup(db, book_id)
-        kind = cash_flow_kind_of(list(voucher.entries), income_of)
-        alternatives = [r for r in records
-                        if r is not primary and _visible(r)][:MAX_ALTERNATIVES]
-        subject_name = (primary["subject"] or {}).get("name") or ""
-        partner_name = (primary["counterparty"] or {}).get("name") or "现金类科目"
-        # **金额按整张凭证算，不是那一条分录。** 一张付款凭证上常常有
-        # 好几条同科目的分录（电费 3 笔 + 水费 2 笔），对方只有一条现金分录 ——
-        # 只报「最近那条分录」会把 146,324.31 说成 3,950.80（差 37 倍）。
-        # 口径与 ``check_period_payments`` 的 ``paid_amount`` 完全一致。
-        paid_by_voucher = _paid_amount_by_voucher(paid)
-        amount = paid_by_voucher.get(voucher.id, Decimal("0"))
-        entry_amount = money_value(primary["amount"])
-        voucher_subjects = _subject_map(db, [e.subject_id for e in voucher.entries])
-        cash_amount = _voucher_cash_amount(voucher, voucher_subjects)
-        note = (f"已付：{subject_name} 的对方是 {partner_name}，"
-                f"{money_str(amount)} 元（凭证 {primary['voucher_no']} 里该科目的"
-                f"合计，不是单条分录的 {money_str(entry_amount)}），"
-                f"{primary['date']}。")
-        if accrued:
-            note += f" 另有 {len(accrued)} 条仅计提未付的记录（钱还没出去）。"
-        if received:
-            note += f" 另有 {len(received)} 条收款记录（收到钱，与付出去是两回事）。"
-        if unposted:
-            note += f" 另有 {_voucher_count(unposted)} 张未记账凭证，未计入上述结论。"
-        visible_rest = len([r for r in records if r is not primary and _visible(r)])
-        if visible_rest > len(alternatives):
-            note += (f" 候选共 {visible_rest} 条，这里只列出最近的 "
-                     f"{len(alternatives)} 条。")
-        return envelope(LatestPaymentResult,
-            caliber="payment", notes=notes, book_id=book_id, year=resolved_year,
-            found=True, payment_date=primary["date"],
-            amount=money_str(amount),
-            amount_basis="voucher_focus_side",
-            entry_amount=money_str(entry_amount),
-            voucher_cash_amount=money_str(cash_amount),
-            voucher_no=primary["voucher_no"], voucher_id=primary["voucher_id"],
-            subject=primary["subject"], counterparty=primary["counterparty"],
-            cash_flow_kind=kind, status=primary["status"],
-            period_code=primary["period_code"], alternatives=alternatives,
-            note=note, coverage=coverage,
-            # **命中分录按摘要的分布**：复合科目（「电费」命中「水电费」）
-            # 里那笔钱到底记的什么，这里一眼看得见 —— 服务端**不替你拆分**。
-            matched_summaries=_summary_totals(paid))
-
-    # 没有「已付」。把四种状态里实际命中的那一种讲清楚。
-    if accrued:
-        note = (f"仅计提未付：找到 {len(accrued)} 条费用已确认、但对方是应付"
-                f"账款等负债类科目的记录（最近一条 {accrued[0]['date']}，"
-                f"{accrued[0]['amount']} 元），钱还没有付出去。")
-        if received:
-            note += f" 另有 {len(received)} 条收款记录（收到钱，不是付出去）。"
-    elif received:
-        note = (f"只找到收款记录：{len(received)} 条相关凭证是「收到钱」"
-                f"（收入方 + 现金类对方，最近一条 {received[0]['date']}，"
-                f"{received[0]['amount']} 元），没有付出去的记录。")
-    elif unposted:
-        # **用 unposted 而不是 visible_unposted**：「有凭证但未记账」是四种状态
-        # 之一，只看已记账的口径下也得报出来（只是不列进 alternatives）。
-        note = (f"有凭证但未记账：找到 {_voucher_count(unposted)} 张未记账凭证"
-                f"（最近一条 {unposted[0]['date']}，"
-                f"{unposted[0]['amount']} 元，状态 "
-                f"{unposted[0]['status']}），尚未记账，不能算已付。")
-        if not include_unposted:
-            note += "（本次只看已记账，没有把它们列进 alternatives。）"
-    elif business:
-        # 有已记账凭证，但对方既不碰现金、也不是负债类（比如挂应收）。
-        # 落进下面那句「没有任何相关凭证」会把「判断不了」说成「没有」。
-        note = (f"有 {len(business)} 条已记账记录，但对方科目既不显示钱付出去、"
-                f"也不是计提（对方既不是现金类，也不是应付账款这类负债科目）—— "
-                f"判断不了这笔钱付没付。")
-    else:
-        note = (f"没有付款记录：{from_period.code} 至 {to_period.code} 之间，"
-                f"该科目没有任何相关凭证。")
-    # **未记账的候选必须真的列出来，而且不能被已记账候选挤掉。** 上面那句
-    # 「未记账的凭证默认也进候选列表」是给 agent 的承诺 —— 少列一张，它就会
-    # 把「有凭证、只是还没记账的那笔付款」说成「钱没付出去」，而钱付没付
-    # 正是这个工具唯一要回答的问题。所以未记账的**先占位**，已记账的补空位。
-    alternatives = (visible_unposted
-                    + (accrued or received or business))[:MAX_ALTERNATIVES]
-    if visible_unposted and (accrued or received or business):
-        paid_drafts = [r for r in visible_unposted if r["kind"] == KIND_PAID]
-        if paid_drafts:
-            note = (f"**另有 {_voucher_count(paid_drafts)} 张未记账凭证显示钱"
-                    "已经付出去**（对方是现金类科目，但还没记账，不能算已付）。"
-                    + note)
-        shown = len([r for r in alternatives if r["status"] != "POSTED"])
-        how = ("已列在 alternatives 里" if shown == len(visible_unposted)
-               else f"其中最近的 {shown} 条列在 alternatives 里"
-                    f"（上限 {MAX_ALTERNATIVES}）")
-        note += (f" 另有 {_voucher_count(visible_unposted)} 张未记账凭证未计入"
-                 f"上述结论（带 status 标记，{how}）。")
-
-    return envelope(LatestPaymentResult,
-        caliber="payment", notes=notes, book_id=book_id, year=resolved_year,
-        found=False, payment_date=None, amount=None, amount_basis="none",
-        entry_amount=None, voucher_cash_amount=None, voucher_no=None,
-        voucher_id=None, subject=None, counterparty=None, cash_flow_kind=None,
-        status=None, period_code=None, alternatives=alternatives, note=note,
-        coverage=coverage,
-        matched_summaries=_summary_totals(business + visible_unposted))
-
-
-# --------------------------------------------------------------------- 工具 6
-
-
-@mcp_tool(name="check_period_payments", description=_DESC_CHECK_PERIOD)
-def check_period_payments(
-    ctx: Context,
-    book_id: BookId,
-    period_code: PeriodCode = None,
-    year: Year = None,
-    month: Annotated[Optional[int], Field(
-        description="月份 1-12；与 year 一起用于定位期间")] = None,
-    subject_keyword: SubjectKeyword = None,
-    subject_id: SubjectId = None,
-    include_unposted: IncludeUnposted = True,
-) -> CheckPeriodPaymentsResult:
-    """核对某个期间某个科目付了没有。"""
-    tc = current_tool_context(ctx)
-    # 这一行**本身就是闸门**：require_book 先查账套授权（没有 ⇒ 403），
-    # 再查账套存在（没有 ⇒ 404）。它不返回需要用的东西，所以不接返回值。
-    require_book(tc, book_id)
-    db = tc.db
-
-    if subject_keyword is None and subject_id is None:
-        raise McpBadRequest(
-            "请指定 subject_keyword（科目名关键字）或 subject_id（科目 id）")
-
-    notes: list[str] = []
-    # 期间解析：period_code 与 year+month 两种写法给一种就行。
-    if period_code:
-        period = find_period_by_code(db, book_id, period_code)
-    elif year is not None and month is not None:
-        period = find_period_by_code(
-            db, book_id, f"{int(year)}-{int(month):02d}")
-    else:
-        period = current_period(db, book_id)
-        if period is None:
-            raise McpBadRequest("该账套还没有会计期间")
-        notes.append(
-            f"未指定期间，取账套当前在记的那一期 {period.code}。")
-
-    notes.append(
-        f"结论基于 {period.code} 的已记账凭证；「真付出去」= 对方是现金类科目"
-        "（1001/1002/1012），对方是应付账款等负债类科目只算「仅计提未付」。")
-    if include_unposted:
-        notes.append(
-            "未记账凭证已一并列进 records[]（每条带 status 标记），"
-            "但「已付 / 仅计提未付」的结论仍只按已记账凭证算。")
-    else:
-        notes.append(
-            "未记账凭证没有列进 records[]（本次只看已记账），"
-            "但仍会检查其存在并用 unposted_only 标出。")
-
-    # 科目定位：**该期间所在年度**那张科目表。
-    #
-    # 科目表每个会计年度各有一份；用别的年度的科目 id 查这一期，
-    # 结果是空（而不是串数据）。
-    table_year = period.year
-    target_ids: list[int] = []
-    matched_subjects: list[Subject] = []
-    table_subjects = subjects_of(db, book_id, table_year)
-    if subject_id is not None:
-        subject = _subject_map(db, [int(subject_id)]).get(int(subject_id))
-        if subject is None or subject.book_id != book_id:
-            raise McpBadRequest(
-                f"科目 {subject_id} 不存在或不属于该账套")
-        if subject.year != table_year:
-            raise _cross_year_subject_error(subject, [table_year])
-        target_ids = [subject.id]
-    else:
-        for subject in table_subjects:
-            if match_keyword(subject, subject_keyword):
-                matched_subjects.append(subject)
-        target_ids = [s.id for s in matched_subjects]
-        if len(target_ids) > _max_subjects():
-            raise McpBadRequest(
-                f"关键字命中了 {len(target_ids)} 个科目，超过单次上限 "
-                f"{_max_subjects()} 个；请换一个更具体的关键字，或改用 subject_id。")
-
-    if not target_ids:
-        note = (f"没有找到匹配的科目（查的是 {table_year} 年度的科目表）。"
-                if subject_id is None else
-                f"该科目不属于 {table_year} 年度科目表，本期没有它的记录。")
-        # **没命中时给几个「差一点就命中」的科目** —— 只回一句「没有匹配
-        # 的科目」等于让人自己猜，而库里可能有「房屋租金」这种几乎一样
-        # 的名字在。
-        nearby = [] if subject_id is not None else _nearby_subjects(
-            table_subjects, subject_keyword)
-        if nearby:
-            note += ("nearby_subjects 里是名字接近的科目："
-                     + "、".join(f"{s['code']} {s['name']}" for s in nearby))
-        return envelope(CheckPeriodPaymentsResult,
-            caliber="payment", notes=notes, book_id=book_id,
-            year=table_year, period=period.code, locked=bool(period.locked),
-            paid=False, paid_amount="0.00", paid_dates=[],
-            accrued_only=False, unposted_only=False, records=[], note=note,
-            nearby_subjects=nearby,
-            coverage=voucher_coverage(db, book_id, [period],
-                                      include_unposted=include_unposted))
-
-    keyword_note = _keyword_subject_note(subject_keyword, matched_subjects)
-    if keyword_note:
-        notes.append(keyword_note)
-
-    # 状态过滤：**已记账与未记账都要看**。
-    #
-    # 「有凭证但未记账」是四种状态里的一种，要报出它就必须看未记账的凭证；
-    # 但结论（已付 / 仅计提未付）与 records[] 仍然只按已记账的算，
-    # 未记账的只在 include_unposted=true 时才进 records[]。
-    vouchers = _query_by_subjects(
-        db, book_id, target_ids, from_period=period, to_period=period,
-        date_from=None, date_to=None, status=None, keyword=None,
-        min_amount=None, max_amount=None, sort="date_desc")
-    periods = _period_map(db, [v.period_id for v in vouchers])
-    records = _candidate_records(db, vouchers, set(target_ids), periods)
-
-    posted = [r for r in records if r["status"] == "POSTED"]
-    unposted = [r for r in records if r["status"] != "POSTED"]
-    # 默认口径下未记账分录也进 records[]，摘要分布必须跟着进 —— 否则同一个
-    # 返回体里 records 合计 4260、matched_summaries 合计 1000。
-    visible_unposted = [r for r in unposted if include_unposted]
-    # **结转凭证不是业务付款。** 它的对方是「本年利润」（权益类），
-    # 天然不会被判成「已付」；这里再显式排除一道，免得哪天判据变了
-    # 把它算进来（本次评估的「2025 年水电费」就差点这么错）。
-    carry = [r for r in posted if r.get("is_carry_forward")]
-    business = [r for r in posted if not r.get("is_carry_forward")]
-
-    paid_records = [r for r in business if r["kind"] == KIND_PAID]
-    accrued_records = [r for r in business if r["kind"] == KIND_ACCRUED]
-    if carry:
-        notes.append(
-            f"本期有 {len({r['voucher_id'] for r in carry})} 张损益结转凭证，"
-            f"它们不是业务付款，未计入已付金额。")
-
-    # 三个标志**互斥**：先看已付，再看仅计提，最后看有没有未记账的。
-    paid = bool(paid_records)
-    accrued_only = (not paid) and bool(accrued_records)
-    unposted_only = (not paid) and (not accrued_only) and bool(unposted)
-
-    # 已付金额：各条**带符号**相加。
-    #
-    # 这里**不能用 side_totals** —— 它算的是「一张凭证两栏的合计」，而这里
-    # 要的是「多张凭证里支付金额的净额」。红字冲销的那笔是负数，相加自然
-    # 把之前的付款抵掉，这正是净额该有的行为。
-    paid_amount = money_str(sum(
-        (money_value(r["amount"]) for r in paid_records), Decimal("0")))
-    paid_dates = sorted({r["date"] for r in paid_records if r["date"]})
-
-    listed = posted + (unposted if include_unposted else [])
-    listed.sort(key=_record_sort_key, reverse=True)
-
-    coverage = voucher_coverage(db, book_id, [period],
-                                include_unposted=include_unposted)
-    cov_note = coverage_note(coverage, posted_only_conclusions=True)
-    if cov_note:
-        notes.insert(0, cov_note)
-
-    if paid:
-        note = (f"本期已付：共 {len(paid_records)} 笔，合计 {paid_amount} 元，"
-                f"支付日期 {'、'.join(paid_dates)}。")
-    elif accrued_only:
-        note = (f"本期仅计提未付：{len(accrued_records)} 笔费用已确认，"
-                f"对方是应付账款等负债类科目，钱还没有付出去。")
-    elif unposted_only:
-        note = (f"本期有凭证但未记账：{_voucher_count(unposted)} 张未记账凭证"
-                f"（最近一张 {unposted[0]['voucher_no']}，"
-                f"{unposted[0]['date']}），尚未记账，不能算已付。")
-    elif business:
-        # 与 latest_payment 同一支：有已记账记录，但对方既不碰现金也不是负债类
-        # （比如挂应收）—— 「本期没有该科目的相关记录」是假话。
-        note = (f"本期有 {len(business)} 条已记账记录，但对方科目既不显示钱付出去、"
-                f"也不是计提（对方既不是现金类，也不是应付账款这类负债科目）—— "
-                f"判断不了这笔钱付没付。")
-    else:
-        note = "本期没有该科目的相关记录。"
-    if unposted and not unposted_only:
-        note += f" 另有 {_voucher_count(unposted)} 张未记账凭证未计入上述结论。"
-        # **把「钱其实已经付出去、只是没记账」那张点出来。** 只数张数不够：
-        # 结论句写着「钱还没有付出去」，而 records[] 里那张草稿的 kind 就是
-        # 「已付」—— agent 两边都会看到，得有一句话把它接起来。
-        draft_paid = [r for r in visible_unposted if r["kind"] == KIND_PAID]
-        if draft_paid:
-            note += (f" 其中 {_voucher_count(draft_paid)} 张显示钱已经付出去"
-                     f"（对方是现金类科目，但还没记账，不能算已付）。")
-    if accrued_records and paid:
-        note += f" 另有 {len(accrued_records)} 笔仅计提未付的记录。"
-
-    return envelope(CheckPeriodPaymentsResult,
-        caliber="payment", notes=notes, book_id=book_id, year=table_year,
-        period=period.code, locked=bool(period.locked), paid=paid,
-        paid_amount=paid_amount, paid_dates=paid_dates,
-        accrued_only=accrued_only, unposted_only=unposted_only,
-        records=listed, note=note, coverage=coverage,
-        # **命中分录按摘要的分布**：已付时是构成已付金额的那些分录，
-        # 没有已付时是本期命中的分录（口径与 records[] 一致，含未记账）。
-        # 复合科目（「电费」命中「水电费」）里的钱到底记的什么，这里一眼
-        # 看得见 —— 而服务端**不替你拆分**。
-        matched_summaries=_summary_totals(
-            paid_records or (business + visible_unposted)))
-
-
-# --------------------------------------------------------------------- 工具 7
+# --------------------------------------------------------------------- 科目余额表
 
 
 @mcp_tool(name="ledger_balance", description=_DESC_BALANCE)
@@ -2250,7 +1486,7 @@ def _redirect_to_shared_card(ctx, card, *, month, page, page_size, order,
 
     返回体仍是 ``FundLineResult``，只是 ``source_kind`` 变成 ``SHARED_CARD``、
     ``source_id`` 变成 ``shared_card:<id>`` —— agent 后续要用卡的口径继续
-    核对（``reconcile_shared_card``）时，手上已经有那个 id 了。
+    核对时，手上已经有那个 id 了。
     """
     card_id = int(card["id"])
     # 走裸函数：装饰过的版本会把结果封成 CallToolResult 并再开一次 db 会话。
@@ -2260,7 +1496,7 @@ def _redirect_to_shared_card(ctx, card, *, month, page, page_size, order,
     note = (f"这个科目属于共享卡「{card.get('name') or card_id}」，下面给的是"
             "**整张卡**的银行资金线（共用这张卡的各账套看到的是同一份对账单），"
             "不是单账套单科目的口径。账面侧请用 get_shared_card_ledger_line，"
-            "两侧一起看用 reconcile_shared_card。")
+            "再拉银行侧（get_fund_line）自己逐笔比。")
     if dropped_dates:
         note += "共享卡按月份查询：你传的日期范围没有用上。"
     result.notes.insert(0, note)
@@ -2584,8 +1820,6 @@ def register(server) -> None:
     """
     for fn, title in (
         (search_vouchers, "检索凭证"),
-        (latest_payment, "查最近付款"),
-        (check_period_payments, "核对期间付款"),
         (ledger_balance, "查科目余额表"),
         (list_fund_sources, "列资金卡"),
         (get_fund_line, "查资金卡银行线"),

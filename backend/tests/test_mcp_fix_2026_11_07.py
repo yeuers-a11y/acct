@@ -232,25 +232,6 @@ def test_pure_shared_fund_line_uses_full_issue_count(monkeypatch):
     assert any("issue_count=120" in note for note in out["notes"])
 
 
-def test_pure_window_keeps_as_of_day(monkeypatch):
-    """F45：``_resolve_window`` 必须把 as_of 的「日」带出来。"""
-    periods = [SimpleNamespace(year=2026, month=month, ord=month,
-                               code=f"2026-{month:02d}")
-               for month in range(1, 13)]
-    monkeypatch.setattr(detail, "all_periods", lambda db, book_id: periods)
-
-    from_p, to_p, years, empty, date_to = detail._resolve_window(
-        None, 1, year=2026, as_of="2026-05-15", lookback_months=12)
-    assert (from_p.code, to_p.code) == ("2026-01", "2026-05")
-    assert date_to == date(2026, 5, 15)
-    assert empty is False
-
-    from_p, to_p, years, empty, date_to = detail._resolve_window(
-        None, 1, year=None, as_of="2026-05-15", lookback_months=3)
-    assert (from_p.code, to_p.code) == ("2026-03", "2026-05")
-    assert date_to == date(2026, 5, 15)
-
-
 def test_pure_tool_context_audits_on_independent_session(monkeypatch):
     """F46：工具查询失败后仍用独立会话写审计，且业务会话绝不提交。"""
     factory = _FakeSessionFactory()
@@ -332,48 +313,6 @@ def test_停用令牌轮换被拒不复活(client, auth, admin_user, db):
     fresh = db.get(McpToken, row.id)
     assert fresh.enabled is False
     assert fresh.grace_until is None
-
-
-def test_最近付款_as_of截止日之后的凭证不参与(client, auth, admin_user,
-                                            db, book, make_voucher):
-    """F45：as_of=2026-05-15 时，05-20 的付款不能被当成「最近一次」。"""
-    make_voucher("2026-05-10",
-                 dr=[("560207", "100.00", "房租")],
-                 cr=[("1002", "100.00", "付款")], posted=True)
-    make_voucher("2026-05-20",
-                 dr=[("560207", "200.00", "房租")],
-                 cr=[("1002", "200.00", "付款")], posted=True)
-
-    out = call_tool("latest_payment", make_principal(admin_user.id,
-                                                     admin_user.username),
-                    book_id=book.id, subject_keyword="房屋租赁费",
-                    as_of="2026-05-15", year=2026)
-
-    assert out["found"] is True
-    assert out["payment_date"] == "2026-05-10", out
-    assert out["amount"] == "100.00"
-    assert any("2026-05-15" in note for note in out["notes"]), out["notes"]
-
-
-def test_最近付款_as_of覆盖度只统计截止日前的凭证(client, auth, admin_user,
-                                              db, book, make_voucher):
-    """F45：覆盖度与真实日期范围一致，不把截止日后的未记账凭证算进来。"""
-    make_voucher("2026-05-10",
-                 dr=[("560207", "100.00", "房租")],
-                 cr=[("1002", "100.00", "付款")], posted=True)
-    make_voucher("2026-05-20",
-                 dr=[("560207", "200.00", "房租")],
-                 cr=[("1002", "200.00", "付款")], posted=False)
-
-    out = call_tool("latest_payment", make_principal(admin_user.id,
-                                                     admin_user.username),
-                    book_id=book.id, subject_keyword="房屋租赁费",
-                    as_of="2026-05-15", year=2026)
-
-    coverage = out["coverage"]
-    assert coverage["posted_vouchers"] == 1
-    assert coverage["excluded_unposted_vouchers"] == 0, coverage
-    assert coverage["completeness"] == "FULL", coverage
 
 
 def test_工具查询超时后独立会话仍写下读取审计(admin_user, db, book):

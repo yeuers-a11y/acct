@@ -98,27 +98,6 @@ def test_显式传入的科目个数超过上限时报400而不是把数据全�
     assert "关键字" in message or "科目" in message, message
 
 
-def test_科目个数闸与关键词路径是同一个口径(db, book, ctx, monkeypatch):
-    """配置改小之后，**两条路径**一起变 —— 不是只管其中一条。
-
-    关键词路径在 ``latest_payment`` 上（``search_vouchers`` 的 keyword 搜的是
-    凭证文本，不是科目名），它以前就受 ``MAX_SUBJECTS`` 限制；现在两条路径
-    读的是**同一个配置**。
-    """
-    ids = _leaf_ids(db, book.id)
-    monkeypatch.setattr(settings, "mcp_max_subjects", 1)
-
-    # 关键词路径：命中科目数超过同一个上限 ⇒ 同样是 400。
-    keyword_result = _call(detail.latest_payment, ctx=ctx, book_id=book.id,
-                            subject_keyword="费")
-    assert _expect_error(keyword_result)["code"] == "bad_request"
-
-    # 显式路径：同样的上限。
-    explicit = _call(detail.search_vouchers, ctx=ctx, book_id=book.id,
-                      subject_ids=ids[:2])
-    assert _expect_error(explicit)["code"] == "bad_request"
-
-
 def test_合并集是总量闸_合并起来超了与单个科目超了要能分清(db, book, make_voucher, ctx, monkeypatch):
     """合并上限是**总量**闸，错误信息要分清两种情形。
 

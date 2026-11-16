@@ -7885,8 +7885,6 @@ public_api.data_read → Table(name, metadata, autoload_with=engine)   # 每次�
 | `list_shared_cards` | 当前账号可见的卡（含成员账套、最近一份对账单的收支与期末余额） |
 | `get_shared_card_fund_line` | **银行侧**连续资金线（多份文件重叠的同一笔已合并成一笔） |
 | `get_shared_card_ledger_line` | **账面侧**资金线（各成员账套登记科目上的逐笔分录与余额） |
-| `get_shared_card_candidates` | 银行流水 ↔ 账面分录的**候选匹配**（金额相等 + 方向对应 + 日期窗口） |
-| `reconcile_shared_card` | 两侧放在一起看：各自收支、余额、断点、差额、没配上候选的笔数 |
 
 **口径只有一份**：MCP 这几个工具读的是**插件算出来**的那两条线（共享卡的工作台
 模型），宿主**不重算**。宿主这边只做三件事 —— 代用户调插件的只读路由、把插件的字段
@@ -8349,7 +8347,7 @@ MCP 层**不自写聚合**。本项目历史上栽过「导出与页面显示对
 - 跨年区间用 `range_movements`（`app/ledger/engine.py:595`）逐期累加，**不用**「本年累计相减」—— 本年累计每年 1 月归零，跨年相减会算错；
 - 「真付出去」由现金类科目白名单 `CASH_SUBJECT_PREFIXES = ("1001","1002","1012")`（`app/accounting/organize.py:191`）判定，不看分录落在哪一边。
 
-**「计提」与「实付」必须分开说**：对方科目是 `2202 应付账款` 那是确认了费用但没付钱。`latest_payment` / `check_period_payments` 强制区分四种状态（已付 / 仅计提未付 / 有凭证但未记账 / 本月无记录），否则 agent 会把「计提了」讲成「付了」——这是错误答案里最常见的一种。另有一种「判断不了」：已记账、但对方既不碰现金也不是负债类（比如挂 `1122 应收账款`）—— `latest_payment` 必须说「判断不了钱付没付」，不能落进「该科目没有任何相关凭证」（同一返回体的 `coverage` 会写着 `posted_vouchers=1`，两句话直接打架）。
+**「计提」与「实付」必须分开说**：对方科目是 `2202 应付账款` 那是确认了费用但没付钱。MCP 不再提供付款判定工具（2026-11-16 删除 `latest_payment` / `check_period_payments`）：`search_vouchers` 的每条分录带 `counterparty_cash`，agent 按「对方是现金类科目 ⇒ 已付；对方是负债类 ⇒ 仅计提未付；凭证 `status=UNPOSTED` ⇒ 有凭证未记账；一条都没有 ⇒ 期间无记录」自己判，这条规则写在 `server.INSTRUCTIONS` 里。**付款金额必须按凭证合计**（一张凭证上同科目可能有好几条分录，「最近一条分录」会差一个数量级），同一条规则也写在说明里。
 
 口径规则集中放在 `app/mcp/caliber.py`，它是全服务的**唯一**口径来源。出参强制带 `caliber` 与 `notes[]`，让 agent 知道自己在哪个口径下拿到的数，也知道「报表口径与总账口径的差额就是结转凭证金额」。
 
@@ -8469,10 +8467,9 @@ MCP 密钥是永不过期的永久读凭据，只凭一枚（可能被偷走的�
 
 ##### 默认口径含未记账凭证
 
-取凭证金额的六个工具（`search_vouchers` / `check_period_payments` /
-`latest_payment` / `ledger_balance` / `income_expense_trend` /
-`render_report`）默认**同时读已记账与未记账**凭证 —— `include_unposted`
-默认 `true`。
+取凭证金额的四个工具（`search_vouchers` / `ledger_balance` /
+`income_expense_trend` / `render_report`）默认**同时读已记账与未记账**凭证
+—— `include_unposted` 默认 `true`。
 
 **为什么。** 这些工具问的几乎都是**当期**：「这个月电费付了吗」「最近一笔
 租金是什么时候付出去的」「这个科目现在余额多少」。当期通常还没结账，
@@ -8487,10 +8484,8 @@ agent 第一次调用拿到的就是**缺一半的事实**：得先发现不对�
   （`accounting/periods.py`），那一段开关开不开结果一样；
 * **未记账凭证也借贷平衡**：数据库触发器 `fn_check_voucher_balance`
   兜着，所以含未记账的资产负债表不会因为「半张凭证」而算不平；
-* **「已付」这类结论仍然只按已记账算**：`latest_payment` /
-  `check_period_payments` 的结论（已付 / 仅计提未付）依旧只看已记账凭证，
-  未记账的作为候选一并列出（带 `status` 标记），由 agent 按「有凭证但还
-  没记账」的话术说给用户。
+* **未记账的凭证带着 `status` 标记返回**：agent 据它按「有凭证但还
+  没记账」的话术说给用户，不把草稿说成已经发生。
 
 要退回只看已记账，传 `include_unposted=false`。`search_vouchers` 的
 `status` **不传**时按 `include_unposted` 决定，**显式传了以显式值为准**
@@ -8527,9 +8522,7 @@ agent 第一次调用拿到的就是**缺一半的事实**：得先发现不对�
 
 **`completeness` 是「期间级」判据，不是「过滤后级」**：`NONE` = 区间内一张凭证都没有（不论记账状态）；`PARTIAL` = 有凭证但有任一侧被记账状态口径排除；`FULL` = 没有因记账状态排除任何一边 —— **默认口径下这不等于这些凭证都已入账**。`periods_with_data < periods_total` **不参与判定** —— 空月份不说明问题。
 
-`coverage_note` 把这件事说成一句人话，六个工具共用：默认口径下 `unposted_vouchers > 0` 时返回「本次口径含未记账：这个区间（不随科目 / 关键字过滤收窄）里共有 N 张未记账凭证 —— 它们还没入账，记上账（或被改、被删）后相关的结果数**可能**变；本次按条件筛过的结果里不一定都含它们」。**措辞必须留这个「可能」**：张数是期间级的，按科目 / 关键字筛过之后，这 N 张可能一张都不在结果里 —— 写成「结果里的数会变」就是假话。只按日期的收窄是另一回事：`search_vouchers` / `latest_payment` 把 `date_from` / `date_to` 交给 `voucher_coverage`，日期范围内的张数是真的。
-
-付款类工具（`latest_payment` / `check_period_payments`）传 `posted_only_conclusions=True`，默认分支末尾补一句「『已付 / 仅计提未付』这类结论仍只按已记账凭证算」—— 它们的结论字段只算已记账，不加这句，「金额已经算进去了」就跟自己的 `paid_amount` 打架。
+`coverage_note` 把这件事说成一句人话，四个工具共用：默认口径下 `unposted_vouchers > 0` 时返回「本次口径含未记账：这个区间（不随科目 / 关键字过滤收窄）里共有 N 张未记账凭证 —— 它们还没入账，记上账（或被改、被删）后相关的结果数**可能**变；本次按条件筛过的结果里不一定都含它们」。**措辞必须留这个「可能」**：张数是期间级的，按科目 / 关键字筛过之后，这 N 张可能一张都不在结果里 —— 写成「结果里的数会变」就是假话。只按日期的收窄是另一回事：`search_vouchers` 把 `date_from` / `date_to` 交给 `voucher_coverage`，日期范围内的张数是真的。
 
 `periods` 必须覆盖数字真正依赖的区间：`ledger_balance` 与资产负债表覆盖账套首期至本期；利润表覆盖本年 1 月至本期。只统计当前期会把早期未记账凭证藏掉，给出错误的 `FULL`。
 
@@ -8551,7 +8544,7 @@ agent 第一次调用拿到的就是**缺一半的事实**：得先发现不对�
 
 ##### 损益结转凭证不是业务付款
 
-结转凭证把损益余额搬到「本年利润」，它**不是一笔业务付款**。`latest_payment` / `check_period_payments` 一律排除它。识别只有一个事实源：`accounting.organize.is_carry_forward`（source 标记 + 摘要/备注里的结转短语）—— SQL 侧筛选用它的公开别名 `CARRY_FORWARD_MARKERS`。
+结转凭证把损益余额搬到「本年利润」，它**不是一笔业务付款**。识别只有一个事实源：`accounting.organize.is_carry_forward`（source 标记 + 摘要/备注里的结转短语）—— SQL 侧筛选用它的公开别名 `CARRY_FORWARD_MARKERS`。
 
 同理，`search_vouchers` 的 `exclude_carry_forward` 默认 `false`，但不剔除时**必须在 notes 里说清**「结转凭证会重复计入，统计费用/收入通常要加 `exclude_carry_forward=true`」。
 
@@ -8565,11 +8558,9 @@ agent 第一次调用拿到的就是**缺一半的事实**：得先发现不对�
 
 判据分家的症状是「静默少剔几张」：比完全不剔更难发现，因为没有任何报错。`tests/test_mcp_defect_remediation.py` 用一条**逐张对账**的用例守着：SQL 判据给出的结转凭证集合必须与 Python 判据**完全相同**。
 
-##### 「最近付款」的金额是整张凭证的，不是那条分录的
+##### 付款金额按凭证合计，不按单条分录
 
-一张付款凭证上常常有**好几条同科目**的分录（电费 3 笔 + 水费 2 笔），对方只有一条现金分录。只报「最近那条分录」会把 146,324.31 说成 3,950.80（差 37 倍）。
-
-所以 `latest_payment.amount` 取**这张凭证里该科目所有命中分录的带符号合计**（与 `check_period_payments.paid_amount` 同一口径，红字自然抵掉），并在 `amount_basis` 标出口径；单条分录的金额另给 `entry_amount`，现金侧合计给 `voucher_cash_amount`。
+一张付款凭证上常常有**好几条同科目**的分录（电费 3 笔 + 水费 2 笔），对方只有一条现金分录。只取「其中一条分录」会把 146,324.31 说成 3,950.80（差 37 倍）。付款判定工具已删除，这条规则现在写在 `server.INSTRUCTIONS` 里，由 agent 用 `search_vouchers` 自己加总 —— 同科目分属多张凭证时，**按凭证逐张合计再相加**。
 
 ##### 科目余额表的合计恒按末级科目算
 

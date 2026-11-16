@@ -64,138 +64,6 @@ def utility_voucher(make_voucher):
                         posted=True, remark="2026年10月电费")
 
 
-# --------------------------------------------------------------------- Q1
-
-def test_Q1_最近一笔租金是什么时候付出去的(db, book, admin_user, principal,
-                                            older_rent_voucher, rent_voucher):
-    """Q1：agent 先找科目，再问最近一次付款 —— 两步都能答。
-
-    **注意「租金」这个词。** 科目名是「房屋租赁费」，**「租金」不是它的
-    子串** —— 内置科目表里没有叫「租金」的科目。所以 agent 的真实路径是
-    先试「租金」（无命中）、再试「租赁」（命中）。这里把两步都钉住：
-    试错的那个要**明确返回没找到**（而不是静默返回空列表让 agent 以为
-    「这个月没付过租金」），试对的那个要给出完整答案。
-
-    **注意两个夹具的顺序。** 夹具 ``make_voucher(posted=True)`` 会把该凭证
-    **之前**的所有期间标成已结账（业务规矩：上一期结账了本期才能记账）。
-    所以「早的那笔」必须先建 —— 否则 9 月那笔一记账，6 月就被封了，
-    再想补一张 6 月的凭证就被守卫挡下，报的还是「已结账，不能新增凭证」。
-    """
-    # 第一步：试「租金」—— 内置科目表里没有这个名字
-    miss = call_tool("find_subjects", principal, book_id=book.id,
-                     keyword="租金", year=2026)
-    assert miss["total"] == 0, "内置科目表里不该有叫「租金」的科目"
-
-    # 第二步：试「租赁」—— 命中「房屋租赁费」
-    hit = call_tool("find_subjects", principal, book_id=book.id,
-                    keyword="租赁", year=2026)
-    assert hit["total"] >= 1
-    subject = hit["items"][0]
-    assert subject["code"] == "560207"
-    assert subject["name"] == "房屋租赁费"
-    assert subject["category"] == "PROFIT"
-
-    # 第三步：问最近一次付款
-    payment = call_tool("latest_payment", principal, book_id=book.id,
-                        subject_id=subject["id"], year=2026)
-    assert payment["found"] is True
-    assert payment["payment_date"] == "2026-09-05"
-    assert payment["amount"] == "12800.00"
-    assert payment["status"] == "POSTED"
-    assert payment["period_code"] == "2026-09"
-    assert payment["cash_flow_kind"] == "PAYMENT"
-    assert payment["counterparty"]["code"] == "1002"
-    # 更早那笔在 alternatives 里 —— agent 能看到「上一笔是什么时候」
-    assert any(a["date"] == "2026-06-05" for a in payment["alternatives"])
-
-
-def test_Q1_计提了但没付款要能分得开(db, book, admin_user, principal,
-                                     make_voucher):
-    """「计提了」与「付了」是两回事 —— 混起来会给出错误答案。
-
-    对方是应付账款（2202）⇒ 确认了费用但钱没出去。
-    """
-    make_voucher("2026-09-20",
-                 dr=[("560207", "5000.00", "9月租金计提")],
-                 cr=[("2202", "5000.00", "欠付租金")],
-                 posted=True, remark="计提未付")
-
-    subjects = call_tool("find_subjects", principal, book_id=book.id,
-                         keyword="租赁", year=2026)["items"]
-    subject_id = subjects[0]["id"]
-
-    payment = call_tool("latest_payment", principal, book_id=book.id,
-                        subject_id=subject_id, year=2026)
-    # 计提的那笔**不是**付款：对方不是现金类科目
-    assert payment["found"] is False, \
-        "计提未付的租金被当成了付出去的钱"
-    assert payment["payment_date"] is None
-    # 出参要**说清楚**是「仅计提未付」，而不是让 agent 自己猜
-    assert "仅计提未付" in payment["note"]
-    assert payment["note"].find("2026-09-20") >= 0, \
-        "要把最近一条计提记录指出来"
-
-
-# --------------------------------------------------------------------- Q2
-
-def test_Q2_有没有付过这个月的电费(db, book, admin_user, principal,
-                                   utility_voucher):
-    """Q2：agent 先问「现在到哪个月了」，再核对该月的电费付没付。"""
-    context = call_tool("accounting_context", principal, book_id=book.id)
-    assert context["current_accounting_year"] == 2026
-    assert context["current_period"]["code"] == "2026-10"
-
-    result = call_tool("check_period_payments", principal, book_id=book.id,
-                       period_code="2026-10", subject_keyword="电费")
-    assert result["paid"] is True
-    assert result["paid_amount"] == "3260.00"
-    assert result["paid_dates"] == ["2026-10-08"]
-    assert result["accrued_only"] is False
-    assert result["unposted_only"] is False
-    assert result["period"] == "2026-10"
-    assert result["records"], "已付就必须给出那张凭证"
-
-
-def test_Q2_本月没记录与仅计提未付要分得开(db, book, admin_user, principal,
-                                          make_voucher):
-    """四种状态必须分得开：**已付 / 仅计提未付 / 有凭证但未记账 / 本月无记录**。
-
-    这一条是整个 MCP 面最容易答错的地方（计划 §8.2 R9）：「计提了」与
-    「付了」混起来，agent 会告诉用户「电费付过了」—— 而钱根本没出去。
-    """
-    subjects = call_tool("find_subjects", principal, book_id=book.id,
-                         keyword="电费", year=2026)["items"]
-    subject_id = subjects[0]["id"]
-
-    # ① 本月无记录
-    empty = call_tool("check_period_payments", principal, book_id=book.id,
-                      period_code="2026-03", subject_id=subject_id)
-    assert empty["paid"] is False
-    assert empty["paid_amount"] == "0.00"
-    assert empty["records"] == []
-
-    # ② 仅计提未付：对方是应付账款
-    make_voucher("2026-04-10",
-                 dr=[("560206", "800.00", "4月电费计提")],
-                 cr=[("2202", "800.00", "欠付电费")],
-                 posted=True, remark="计提")
-    accrued = call_tool("check_period_payments", principal, book_id=book.id,
-                        period_code="2026-04", subject_id=subject_id)
-    assert accrued["paid"] is False, "计提不等于付款"
-    assert accrued["accrued_only"] is True
-    assert accrued["paid_amount"] == "0.00"
-
-    # ③ 有凭证但未记账
-    make_voucher("2026-05-10",
-                 dr=[("560206", "600.00", "5月电费")],
-                 cr=[("1002", "600.00", "付5月电费")],
-                 posted=False, remark="未记账")
-    unposted = call_tool("check_period_payments", principal, book_id=book.id,
-                         period_code="2026-05", subject_id=subject_id)
-    assert unposted["paid"] is False, "未记账的凭证不算已付"
-    assert unposted["unposted_only"] is True
-
-
 # --------------------------------------------------------------------- Q3
 
 def test_Q3_今年收入费用变化(db, book, admin_user, principal, make_voucher):
@@ -330,10 +198,9 @@ def test_agent能拿到完整的工具清单(client, auth, admin_user):
     names = {t["name"] for t in tools}
     assert names == {
         "list_books", "list_periods", "find_subjects", "search_vouchers",
-        "latest_payment", "check_period_payments", "ledger_balance",
+        "ledger_balance",
         "get_fund_line", "income_expense_trend", "render_report", "accounting_context",
         "list_fund_sources", "get_shared_card_ledger_line",
-        "get_shared_card_candidates", "reconcile_shared_card",
         "propose_voucher_changes", "propose_accounting_changes",
         "get_change_proposal",
     }

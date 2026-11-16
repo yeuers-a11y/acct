@@ -300,30 +300,6 @@ def test_旧插件不回bank_available时不说银行侧是空的(ctx, monkeypat
     assert not any("没有可读的对账单流水" in note for note in body["notes"]), body["notes"]
 
 
-def test_候选匹配用宿主那把尺子(shared, client, auth, ctx, books2, cash_subjects):
-    """候选：金额相等 + 方向对应 + 日期窗口（主窗口 7 天 / 复核窗口 30 天）。"""
-    card_id = _card_with_members(shared, client, auth, cash_subjects)
-    _upload(shared, client, auth, card_id)
-    body = _call(sharedcard.get_shared_card_candidates, ctx=ctx, card_id=card_id)
-    assert body["window"]["primary_days"] == 7, body["window"]
-    assert body["window"]["review_days"] == 30, body["window"]
-    assert body["total"] == 5, body
-    # 没有账上分录时，一笔都配不上 —— 这是事实，不是工具坏了。
-    assert all(row["candidate_count"] == 0 for row in body["rows"]), body["rows"]
-
-
-def test_两侧差异把不能相减这件事说清楚(shared, client, auth, ctx, books2, cash_subjects):
-    """``reconcile_shared_card`` 给的是**待查的线索**，不是账实差错的结论。"""
-    card_id = _card_with_members(shared, client, auth, cash_subjects)
-    _upload(shared, client, auth, card_id)
-    body = _call(sharedcard.reconcile_shared_card, ctx=ctx, card_id=card_id)
-    assert body["bank"]["transactions"] == 5, body["bank"]
-    assert body["book"]["entries"] == 0, body["book"]
-    assert "difference" in body and "match" in body, body
-    assert any("不能直接相减" in note for note in body["notes"]), body["notes"]
-    assert any("不等于漏记" in note for note in body["notes"]), body["notes"]
-
-
 def test_读别人的卡读不到(shared, client, auth, ctx, admin_user, plain_user,
                           books2, cash_subjects):
     """**共享卡归创建它的账号所有** —— 另一个用户的令牌读它，读到的应当是「不存在」。

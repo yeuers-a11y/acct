@@ -126,9 +126,7 @@ def test_shared_ownership_false_is_not_omitted():
     assert row.model_dump()["owner_book_id"] == 12
 
 
-@pytest.mark.parametrize("fn", [sharedcard.get_shared_card_ledger_line,
-                                 sharedcard.get_shared_card_candidates,
-                                 sharedcard.reconcile_shared_card])
+@pytest.mark.parametrize("fn", [sharedcard.get_shared_card_ledger_line])
 def test_missing_shared_capability_returns_not_supported(db, principal, monkeypatch, fn):
     def unavailable(*args, **kwargs):
         raise PluginError("PLUGIN_CAPABILITY_UNAVAILABLE", "请升级到 2.4.0", 503)

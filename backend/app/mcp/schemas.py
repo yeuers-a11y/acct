@@ -324,20 +324,6 @@ class VoucherEntryRow(_Row):
     counterparty_cash: bool = Field(description="对方是不是现金类科目（碰到钱）")
 
 
-class SummaryAmount(_Row):
-    """命中分录**按摘要**的分布。
-
-    **它是「事实」不是「拆分」。** 摘要写着「水电费」的一笔 11,233.60 元，
-    这里就写着「水电费 / 1 条 / 11233.60」—— 服务端**不**把它拆成
-    「电费多少、水费多少」，因为凭证上根本没这么记过。要按电费/水费分
-    口径，得让记账的人把摘要写清楚。
-    """
-
-    summary: str = Field(description="摘要原文（空摘要记作「（空摘要）」）")
-    entries: int = Field(default=0, description="该摘要下的分录条数")
-    amount: str = Field(default="0.00", description="该摘要下的金额合计（带符号）")
-
-
 class VoucherRow(_Row):
     """一张凭证。"""
 
@@ -415,108 +401,6 @@ class SearchVouchersResult(McpResult):
         description="**命中过滤条件的分录条数**。凭证是按分录筛的（金额区间、"
                     "关键字），所以命中的分录条数与返回的凭证张数不是一回事；"
                     "凭证号/备注命中时整张凭证的分录都计入，摘要命中只计命中行")
-
-
-class PaymentRecord(_Row):
-    """一条与目标科目相关的分录记录。"""
-
-    voucher_no: str = Field(description="凭证号")
-    voucher_id: int = Field(description="凭证 id")
-    date: str = Field(description="日期（YYYY-MM-DD）")
-    amount: str = Field(description="金额（两位小数的字符串；红字带负号）")
-    subject: Optional[SubjectRef] = Field(default=None, description="目标科目")
-    counterparty: Optional[SubjectRef] = Field(default=None, description="对方科目")
-    kind: str = Field(
-        description="这条分录的**对方科目性质**：PAID（对方是现金类，钱出去了）/ "
-                    "ACCRUED（对方是负债类，只计提）/ RECEIVED（对方是现金类，"
-                    "钱进来了）/ OTHER（其它往来）。不代表已记账 —— 看 status")
-    kind_name: str = Field(
-        description="上述性质的中文名。**这是「对方科目性质」的判定，不代表已记账** ——"
-                    " 是否入账看 status：默认 records[] 会含 status=UNPOSTED 的记录，"
-                    "它的 kind 仍可能是 PAID，那只说明对方是现金类，钱还没记账")
-    status: str = Field(description="凭证状态：POSTED 已记账 / UNPOSTED 未记账")
-    period_code: Optional[str] = Field(default=None, description="所属期间（YYYY-MM）")
-    summary: str = Field(description="摘要")
-
-
-class LatestPaymentResult(McpResult):
-    """``latest_payment`` 的出参：最近一次真付出去的钱。
-
-    **``found=false`` 时金额、日期、凭证号都是 null** —— 「没付过」不能
-    靠一个空的日期字段表达，agent 会把它当成「日期是空的但确实付过」。
-    候选记录在 ``alternatives[]`` 里，每条都带 ``kind``。
-    """
-
-    coverage: Optional[Coverage] = Field(
-        default=None, description="本次统计实际覆盖了多少凭证（解决「静默零值」）")
-
-    book_id: int = Field(description="账套 id")
-    year: int = Field(description="本次查的是哪一年度")
-    found: bool = Field(description="有没有找到「真付出去」的记录")
-    payment_date: Optional[str] = Field(default=None, description="付款日期（YYYY-MM-DD）")
-    amount: Optional[str] = Field(default=None, description="付款金额")
-    amount_basis: str = Field(
-        default="voucher_focus_side",
-        description="amount 的口径：voucher_focus_side 这张凭证里该科目所有命中分录的带符号合计（与 check_period_payments 的 paid_amount 同口径）/ none 没有付款记录")
-    entry_amount: Optional[str] = Field(
-        default=None, description="命中那一条分录自身的金额（旧的 amount 值，只代表单条分录，不代表整笔付款）")
-    voucher_cash_amount: Optional[str] = Field(
-        default=None, description="这张凭证现金侧的带符号合计（对方现金类科目的分录）")
-    voucher_no: Optional[str] = Field(default=None, description="凭证号")
-    voucher_id: Optional[int] = Field(default=None, description="凭证 id")
-    subject: Optional[SubjectRef] = Field(default=None, description="付出去的科目")
-    counterparty: Optional[SubjectRef] = Field(default=None, description="对方科目（现金类）")
-    cash_flow_kind: Optional[str] = Field(
-        default=None, description="现金流性质：RECEIPT 收 / PAYMENT 付 / TRANSFER 转账")
-    status: Optional[str] = Field(default=None, description="凭证状态")
-    period_code: Optional[str] = Field(default=None, description="所属期间（YYYY-MM）")
-    alternatives: list[PaymentRecord] = Field(
-        default_factory=list, description="其它候选记录（带 kind 标签）")
-    matched_summaries: list[SummaryAmount] = Field(
-        default_factory=list,
-        description="命中分录**按摘要**的分布（摘要 + 条数 + 金额）。"
-                    "用来核对「这笔钱到底是记的什么」—— 关键词命中的是复合科目"
-                    "（如「电费」命中「水电费」）时，金额里混着什么一目了然；"
-                    "服务端只报**实际记的摘要**，不替你拆分。"
-                    "**已付时只含已记账**（与 amount 同一批分录）；没有已付时是本期的"
-                    "命中分录，默认口径下含未记账的候选")
-    nearby_subjects: list[SubjectRef] = Field(
-        default_factory=list,
-        description="关键词**没命中任何科目**时给出的近似科目（按名字像的程度排序）")
-    note: str = Field(default="", description="一句话结论（人话）")
-
-
-class CheckPeriodPaymentsResult(McpResult):
-    """``check_period_payments`` 的出参：某期间某科目付了没有。
-
-    **三个标志互斥**：``paid`` / ``accrued_only`` / ``unposted_only`` 只会有
-    一个为真 —— 「已付」「仅计提未付」「有凭证但未记账」是三件不同的事，
-    混起来就会给出错误答案。
-    """
-
-    coverage: Optional[Coverage] = Field(
-        default=None, description="本次统计实际覆盖了多少凭证（解决「静默零值」）")
-
-    book_id: int = Field(description="账套 id")
-    year: int = Field(description="该期间所属年度")
-    period: str = Field(description="期间（YYYY-MM）")
-    locked: bool = Field(description="该期是否已结账")
-    paid: bool = Field(description="本期是否真的付出去过")
-    paid_amount: str = Field(description="已付金额合计（带符号；红字冲销自然抵掉）")
-    paid_dates: list[str] = Field(default_factory=list, description="付款日期清单")
-    accrued_only: bool = Field(description="仅计提未付（对方是应付账款等负债类科目）")
-    unposted_only: bool = Field(description="有凭证但未记账（未记账的不算已付）")
-    records: list[PaymentRecord] = Field(default_factory=list, description="相关记录明细")
-    matched_summaries: list[SummaryAmount] = Field(
-        default_factory=list,
-        description="命中分录**按摘要**的分布（摘要 + 条数 + 金额）。"
-                    "已付时是**构成已付金额的那些分录（只含已记账）**；"
-                    "没有已付时是本期命中的分录（默认口径下含未记账的候选）。"
-                    "只报**实际记的摘要**，不替你把复合科目拆成几项")
-    nearby_subjects: list[SubjectRef] = Field(
-        default_factory=list,
-        description="关键词**没命中任何科目**时给出的近似科目（按名字像的程度排序）")
-    note: str = Field(default="", description="一句话结论（人话）")
 
 
 class BalanceRow(_Row):
@@ -1100,80 +984,22 @@ class SharedCardLedgerLineResult(McpResult):
     total: int = Field(default=0, description="范围内总笔数")
 
 
-class SharedCardCandidate(_Row):
-    """一笔银行交易的一个候选账面分录。"""
-
-    book_id: Optional[int] = Field(default=None, description="账套 id")
-    book_name: str = Field(default="", description="账套名")
-    entry_id: Optional[int] = Field(default=None, description="分录 id")
-    voucher_no: str = Field(default="", description="凭证号")
-    voucher_date: str = Field(default="", description="凭证日期")
-    amount: Optional[str] = Field(default=None, description="金额（元）")
-    days_diff: int = Field(default=0, description="流水日与凭证日相差几天")
-    in_primary: bool = Field(default=False, description="日期差是否在主窗口内（同一笔的强候选）")
-
-
-class SharedCardCandidateRow(_Row):
-    """银行交易与它的候选。"""
-
-    id: str = Field(default="", description="交易 id")
-    tx_date: str = Field(default="", description="银行记账日")
-    direction: str = Field(default="", description="银行方向")
-    amount: Optional[str] = Field(default=None, description="金额（元）")
-    counterparty: str = Field(default="", description="对方户名")
-    summary: str = Field(default="", description="摘要")
-    ownership: str = Field(default="", description="归属状态")
-    ownership_label: str = Field(default="", description="归属状态的人话")
-    owner_book_id: Optional[int] = Field(default=None, description="归属的账套 id")
-    reconciled: bool = Field(default=False, description="是否已核销")
-    candidate_count: int = Field(default=0, description="候选个数")
-    candidates: list[SharedCardCandidate] = Field(default_factory=list, description="候选清单")
-
-
-class SharedCardCandidatesResult(McpResult):
-    """``get_shared_card_candidates`` 的出参：银行流水 ↔ 账面分录候选。"""
-
-    card: SharedCardBrief = Field(default_factory=SharedCardBrief, description="这张卡")
-    books: list[dict[str, Any]] = Field(default_factory=list, description="成员账套")
-    window: dict[str, Any] = Field(default_factory=dict, description="匹配窗口（主窗口/复核窗口天数）")
-    rows: list[SharedCardCandidateRow] = Field(default_factory=list, description="当前页交易与候选")
-    page: int = Field(default=1, description="当前页")
-    page_size: int = Field(default=0, description="每页条数")
-    total: int = Field(default=0, description="范围内总笔数")
-
-
-class SharedCardReconcileResult(McpResult):
-    """``reconcile_shared_card`` 的出参：两侧放在一起看。"""
-
-    card: SharedCardBrief = Field(default_factory=SharedCardBrief, description="这张卡")
-    scope: dict[str, Any] = Field(default_factory=dict, description="取数范围")
-    bank: dict[str, Any] = Field(default_factory=dict, description="银行侧：收入/支出/净额/期初/期末")
-    book: dict[str, Any] = Field(default_factory=dict, description="账面侧：借方/贷方/净额/期初/期末")
-    difference: dict[str, Any] = Field(default_factory=dict, description="两侧净额差与期末差")
-    match: dict[str, Any] = Field(default_factory=dict, description="候选配上的笔数、没配上的笔数与争用笔数")
-    issues: dict[str, Any] = Field(default_factory=dict, description="两侧的断点与缺锚点")
-
-
 __all__ = [
     "CURRENCY", "AccountingContextResult", "BalanceCheck", "BalanceRow",
-    "BookBrief", "BookInit", "BookSummary", "CashSubject", "CheckPeriodPaymentsResult",
-    "ClosedPeriod", "ContextPeriod", "ContextYear", "FindSubjectsResult",
+    "BookBrief", "BookInit", "BookSummary", "CashSubject",     "ClosedPeriod", "ContextPeriod", "ContextYear", "FindSubjectsResult",
     "FundLineIssue", "FundLineResult", "FundLineRow", "FundLineSource",
     "FundLineSummary",
     "FundSource", "FundSourceListResult",
     "IncomeExpenseTrendResult",
-    "LatestPaymentResult", "LedgerBalanceResult", "ListBooksResult",
-    "ListPeriodsResult", "McpResult", "PaymentRecord", "PeriodBalanceRow",
+    "LedgerBalanceResult", "ListBooksResult",
+    "ListPeriodsResult", "McpResult", "PeriodBalanceRow",
     "PeriodRow",
     "ProposalOperationRow", "ProposalResult", "ProposalView",
     "RenderReportResult", "ReportCell", "ReportChecks", "ReportColumn",
     "ReportPeriod", "ReportRow",
     "ReportTemplateRef", "SearchVouchersResult", "SharedCardBrief",
-    "SharedCardCandidate", "SharedCardCandidateRow", "SharedCardCandidatesResult",
-    "SharedCardLedgerLineResult", "SharedCardLedgerRow", "SharedCardMember",
-    "SharedCardReconcileResult",
-    "SubjectRef", "SubjectRow",
-    "SummaryAmount",
-    "TrendPoint", "TrendYoy", "VoucherEntryRow", "VoucherGroupRow",
+        "SharedCardLedgerLineResult", "SharedCardLedgerRow", "SharedCardMember",
+        "SubjectRef", "SubjectRow",
+        "TrendPoint", "TrendYoy", "VoucherEntryRow", "VoucherGroupRow",
     "VoucherGroupTotals", "VoucherRow", "YearProgress",
 ]

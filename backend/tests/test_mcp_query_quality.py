@@ -221,60 +221,6 @@ def test_分组排序可以改成按分组键(db, book, make_voucher, principal)
 # ===================================================================== P2 付款
 
 
-def test_复合科目的付款证据只报实际摘要不替人拆分(
-        db, book, make_voucher, principal):
-    """**P2**：「电费」命中的是「水电费」—— 金额里混着水费。
-
-    服务端**不**把它拆成「电费多少、水费多少」：凭证上写的是两个摘要，
-    按摘要报才是事实（``matched_summaries``）。拆分要靠记账的人把摘要写
-    清楚，不是靠查询的人替他们猜。
-    """
-    make_voucher("2026-03-15",
-                 dr=[("560206", "100.00", "电费"), ("560206", "20.00", "水费")],
-                 cr=[("1002", "120.00", "付款")], posted=True)
-
-    out = call_tool("check_period_payments", principal, book_id=book.id,
-                    period_code="2026-03", subject_keyword="电费")
-
-    assert out["paid"] is True, out
-    assert out["paid_amount"] == "120.00", out
-    # **摘要就是事实**：电费 100、水费 20，一分不差
-    summaries = {s["summary"]: s for s in out["matched_summaries"]}
-    assert summaries["电费"]["amount"] == "100.00", out["matched_summaries"]
-    assert summaries["水费"]["amount"] == "20.00", out["matched_summaries"]
-    assert summaries["电费"]["entries"] == 1, out["matched_summaries"]
-    # **并提醒一句**：关键字命中的是「水电费」，名字比关键字长
-    assert any("水电费" in n for n in out["notes"]), out["notes"]
-
-    latest = call_tool("latest_payment", principal, book_id=book.id,
-                       subject_keyword="电费")
-    assert latest["found"] is True, latest
-    assert {s["summary"] for s in latest["matched_summaries"]} == {"电费", "水费"}
-
-
-def test_关键字没命中时给名字接近的科目(db, book, make_voucher, principal):
-    """**P2**：「没有匹配的科目」等于让人自己猜，而库里有「房屋租赁费」。
-
-    「房租」不��字面命中「房屋租赁费」，但显然是用户想找的那个 ——
-    所以把名字接近的科目给出来。
-    """
-    make_voucher("2026-03-15", dr=[("560207", "1000.00", "房租")],
-                 cr=[("1002", "1000.00", "付款")], posted=True)
-
-    out = call_tool("check_period_payments", principal, book_id=book.id,
-                    period_code="2026-03", subject_keyword="房租")
-
-    # **近似匹配只给提示，不自动改查账科目** —— 所以「房租」没有命中
-    # 「房屋租赁费」，这一期仍然是「没有记录」，而不是替用户改查了科目。
-    assert out["paid"] is False, out
-    nearby = {s["code"] for s in out["nearby_subjects"]}
-    assert "560207" in nearby, out["nearby_subjects"]
-    assert "560207" in out["note"], out["note"]
-
-
-# ===================================================================== P2 逐期
-
-
 def test_逐期金额与单独查那一期逐字一致(db, book, make_voucher, principal):
     """**P2**：「这个科目每个月进出多少」不用再按 12 次单期查询拼。
 

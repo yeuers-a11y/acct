@@ -426,9 +426,9 @@ cd backend && .venv/bin/python scripts/data_health_check.py
 | 分组 | 工具 |
 | --- | --- |
 | 导航 | `list_books`、`list_periods`、`find_subjects`、`accounting_context` |
-| 明细 | `search_vouchers`、`latest_payment`、`check_period_payments`、`ledger_balance`、`list_fund_sources`、`get_fund_line` |
+| 明细 | `search_vouchers`、`ledger_balance`、`list_fund_sources`、`get_fund_line` |
 | 分析 | `income_expense_trend`、`render_report` |
-| 资金卡对账 | `get_shared_card_ledger_line`、`get_shared_card_candidates`、`reconcile_shared_card` |
+| 共享卡账面 | `get_shared_card_ledger_line`（银行侧用 `get_fund_line`，两侧由 agent 自己逐笔比） |
 | 提案与账务变更 | `propose_voucher_changes`、`propose_accounting_changes`、`get_change_proposal` |
 
 管理员可在 `/api/system/mcp-tokens` 签发、轮换和吊销令牌；本人在“外部拓展”管理自己的密钥。有调用频次上限、单次最大页数、最大查询月数、语句超时，并记录审计日志。
@@ -444,15 +444,14 @@ cd backend && .venv/bin/python scripts/data_health_check.py
 科目过滤和分页。`render_report` 默认紧凑：只给有值的单元格，列名与列口径在顶层
 `columns[]` 里声明一次（不再逐格重复），隐藏行不返回（要全部单元格传
 `include_empty=true`、要隐藏行传 `include_hidden=true`、要公式传 `include_formula=true`）。
-**默认口径含未记账凭证**：取凭证金额的六个工具（`search_vouchers`、
-`check_period_payments`、`latest_payment`、`ledger_balance`、
-`income_expense_trend`、`render_report`）默认**已记账与未记账都读** ——
+**默认口径含未记账凭证**：取凭证金额的四个工具（`search_vouchers`、
+`ledger_balance`、`income_expense_trend`、`render_report`）默认**已记账与未记账都读** ——
 当期通常还没结账，未记账凭证是常态，一次调用就该拿到完整事实，不必再补传参数
-重来一次；逐笔返回的凭证 / 记录（`search_vouchers` 的 `items[]`、两个付款工具的
-`records[]` / `alternatives[]`）带 `status="UNPOSTED"`，余额、趋势、报表是聚合结果，
-账状态看 `coverage` —— 回答用户时要说明「有凭证，但还没记账」。要只看已记账传
-`include_unposted=false`。
-「已付 / 仅计提未付」这类**结论**仍只按已记账凭证算。
+重来一次；逐笔返回的凭证（`search_vouchers` 的 `items[]`）带 `status="UNPOSTED"`，
+余额、趋势、报表是聚合结果，账状态看 `coverage` —— 回答用户时要说明「有凭证，但还没记账」。
+要只看已记账传 `include_unposted=false`。
+「钱到底付出去没有」由 agent 用 `search_vouchers` 的分录（带 `counterparty_cash`）
+自己判：对方是现金类科目才是付了，对方是负债类只是计提。
 **含未记账的余额与报表是「预计口径」** —— 那些凭证记上账（或被改、被删）后数会变，
 notes 里会写明「预计余额 / 草稿口径的预计报表」，别当定稿引用。
 **报表有质量闸**：模板引用了本科目表没有的科目、资产负债表不平且差额不是未结转损益、
@@ -466,9 +465,6 @@ notes 里会写明「预计余额 / 草稿口径的预计报表」，别当定�
 `group_limit`（默认 50）组、可用 `group_page` 翻页，而 `group_total` 与
 `group_totals` 始终是**全部分组**的合计。`ledger_balance` 传
 `group_by_period=true` 可一次拿到窗口内每一期的期初/借方/贷方/期末。
-`latest_payment` 与 `check_period_payments` 用 `matched_summaries` 给出命中分录
-**实际记的摘要**（不替记账的人拆分复合科目），关键字没命中科目时用
-`nearby_subjects` 给出名字接近的科目。
 `list_fund_sources` 完整列出启用中的普通账套 1002 末级银行科目与跨账套共享卡，
 无对账单的普通账户标记 `has_statement=false`，不再从账户清单消失；科目名与所属年度明确返回。
 `get_fund_line` 按资金卡返回跨对账单的连续资金线，可用 `order=desc` 查最近交易；

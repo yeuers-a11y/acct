@@ -19,7 +19,7 @@
 
 四种形态的断言仍然保留：
 
-1. **白名单**：工具清单**恰好**是当前定义的 17 个 —— 多一个少一个都红。
+1. **白名单**：工具清单**恰好**是当前定义的 14 个 —— 多一个少一个都红。
    「少一个」也是错：有人悄悄删掉一个工具，agent 的能力就无声地变了。
 2. **词汇**：工具名里不出现业务写入动词。
 3. **行为**：调用前后对业务表做计数快照，**一个数都不许变**。
@@ -40,15 +40,13 @@ from app.models import Entry, Period, Subject, Voucher
 
 #: 计划 §3.5 定死的查询工具清单。**白名单**。
 #:
-#: **15 个**：普通账套银行账户与跨账套共享卡共用资金卡发现和银行资金线入口；
-#: 共享卡只额外暴露账面线、候选匹配与整体对账。
+#: **11 个**：普通账套银行账户与跨账套共享卡共用资金卡发现和银行资金线入口；
+#: 共享卡只额外暴露账面线。
 QUERY_TOOLS = {
     "list_books",
     "list_periods",
     "find_subjects",
     "search_vouchers",
-    "latest_payment",
-    "check_period_payments",
     "ledger_balance",
     "get_fund_line",
     "income_expense_trend",
@@ -56,8 +54,6 @@ QUERY_TOOLS = {
     "accounting_context",
     "list_fund_sources",
     "get_shared_card_ledger_line",
-    "get_shared_card_candidates",
-    "reconcile_shared_card",
 }
 
 #: 提案工具（方案 §5.1）。写的是**提案元数据**，不是业务数据。
@@ -131,8 +127,8 @@ def _registered_tool_names() -> set[str]:
 
 # --------------------------------------------------------------------- ① 白名单
 
-def test_工具清单恰好是计划定的那十七个():
-    """工具清单**恰好**等于 15 个查询工具 + 2 个提案工具。
+def test_工具清单恰好是计划定的那十四个():
+    """工具清单**恰好**等于 11 个查询工具 + 3 个提案工具。
 
     多一个 = 有人加了能力（哪怕是只读的，也要走计划评审）；
     少一个 = 有人悄悄删了能力（agent 的能力就无声地变了）。
@@ -250,10 +246,6 @@ def test_MCP调用不产生任何业务表写入(client, auth, admin_user, book,
                         "arguments": {"book_id": book.id, "keyword": "费"}}),
         ("tools/call", {"name": "search_vouchers",
                         "arguments": {"book_id": book.id}}),
-        ("tools/call", {"name": "latest_payment",
-                        "arguments": {"book_id": book.id, "subject_keyword": "租金"}}),
-        ("tools/call", {"name": "check_period_payments",
-                        "arguments": {"book_id": book.id, "period_code": "2026-01"}}),
         ("tools/call", {"name": "ledger_balance",
                         "arguments": {"book_id": book.id, "period_code": "2026-01"}}),
         ("tools/call", {"name": "income_expense_trend",
@@ -312,11 +304,6 @@ def test_MCP调用不写凭证(client, auth, admin_user, book, db, make_voucher)
     for i, (method, params) in enumerate([
         ("tools/call", {"name": "search_vouchers",
                         "arguments": {"book_id": book.id, "keyword": "租金"}}),
-        ("tools/call", {"name": "latest_payment",
-                        "arguments": {"book_id": book.id, "subject_keyword": "租金"}}),
-        ("tools/call", {"name": "check_period_payments",
-                        "arguments": {"book_id": book.id, "period_code": "2026-03",
-                                      "subject_keyword": "租金"}}),
         ("tools/call", {"name": "ledger_balance",
                         "arguments": {"book_id": book.id, "period_code": "2026-03"}}),
     ]):

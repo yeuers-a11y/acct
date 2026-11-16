@@ -1,4 +1,4 @@
-"""资金卡对账的 MCP 工具：资金卡清单、银行资金线、账面资金线、候选匹配、两侧差异。
+"""共享卡对账的 MCP 工具：账面资金线（银行侧用 ``get_fund_line``）。
 
 **这一组工具解决的是什么问题**
 
@@ -11,6 +11,7 @@
   交易要合并成一笔），账面侧是好几本账各自的线（每一笔之后该科目在本账的
   余额）；
 * **差在哪** —— 银行有账上没有、账上有银行没有、归属到哪本账、金额是否相等；
+  这一步由调用方拿两条线自己比：宿主**不**给候选配对，也不给两侧差额。
 * **不能乱减** —— 两侧的区间与口径都不同，账面侧还是「各账套登记科目」的
   合计，不等于这张卡的应有余额。
 
@@ -35,12 +36,10 @@ from pydantic import Field
 
 from app.mcp.errors import McpBadRequest, McpForbiddenError, McpInternalError, McpNotFoundError, McpNotSupportedError, McpTimeoutError
 from app.mcp.schemas import (
-    SharedCardCandidatesResult,
     SharedCardLedgerLineResult,
-    SharedCardReconcileResult,
 )
 from app.mcp.tools.base import (
-    LooseText, Page, PageSize, add_readonly_tool, current_tool_context,
+    Page, PageSize, add_readonly_tool, current_tool_context,
     envelope, mcp_tool,
 )
 from app.plugins.call import call_plugin_route
@@ -106,28 +105,6 @@ def _money(value) -> Optional[str]:
         return None
 
 
-def _diff(left, right) -> Optional[str]:
-    """两个金额之差（左减右）。"""
-    if left is None or right is None:
-        return None
-    try:
-        return f"{(Decimal(str(left)) - Decimal(str(right))).quantize(Decimal('0.01')):.2f}"
-    except (InvalidOperation, TypeError, ValueError):
-        return None
-
-
-_OWNERSHIP_LABEL = {
-    "MANUAL": "人工指定",
-    "PRESCREENED": "按账上同额分录初筛",
-    "UNASSIGNED": "还没归属",
-    "CONFLICT": "几本账都像，需要人来定",
-}
-
-
-def _ownership_label(value: str) -> str:
-    return _OWNERSHIP_LABEL.get(value, value or "未知")
-
-
 # --------------------------------------------------------------------------- 工具
 
 _DESC_LEDGER = (
@@ -136,21 +113,6 @@ _DESC_LEDGER = (
     "期初来自宿主账簿引擎；某本账启用期间之前没有数据时，显示的是账套期初"
     "接入，不是银行支出。**不需要先上传对账单** —— 账面侧取的是账上那一本；"
     "没有对账单时 bank_available=false、银行侧为空。只读。"
-)
-
-_DESC_CANDIDATES = (
-    "读取一张共享卡的**候选匹配**：银行流水与账面分录里金额相等、方向对应、"
-    "日期差在窗口内的那些配对候选（与插件页面上「按金额初筛」同一把尺子："
-    "主窗口 7 天、复核窗口 30 天）。主窗口内的候选大体就是同一笔，出了窗口"
-    "的只是像。候选不是结论 —— 同一本账有多笔同额候选时都要人定。只读。"
-)
-
-_DESC_RECONCILE = (
-    "优先用这个工具查看一张跨账套资金卡的整体对账情况（**这张卡要已有对账单**；"
-    "没有对账单时用 get_shared_card_ledger_line 读账面侧）。它把银行侧与账面侧各自的收支、余额与"
-    "断点，以及差额、还没配上候选的笔数。只读，不落库。"
-    "它给的是差异的**位置**，不是账实差错的结论 —— 账面侧是各账套登记科目的"
-    "合计，不等于这张卡的应有余额。"
 )
 
 
@@ -253,138 +215,6 @@ def get_shared_card_ledger_line(
         page_size=int(payload.get("page_size") or 0), total=total)
 
 
-@mcp_tool(name="get_shared_card_candidates", description=_DESC_CANDIDATES)
-def get_shared_card_candidates(
-    ctx: Context,
-    card_id: CardId,
-    tx_id: Annotated[LooseText, Field(
-        description="只看某一笔银行交易；不传表示这个范围内的全部交易")] = None,
-    book_id: Annotated[Optional[int], Field(
-        description="只看某一本成员账套的候选；不传表示全部成员账套")] = None,
-    month: Month = None,
-    page: Page = 1,
-    page_size: PageSize = None,
-) -> "SharedCardCandidatesResult":
-    """读取一张共享卡的银行流水 ↔ 账面分录候选匹配。"""
-    tc = current_tool_context(ctx)
-    payload = _call(f"/cards/{int(card_id)}/candidates",
-                    {"tx_id": tx_id, "book_id": book_id,
-                     "month": month,
-                     "page": page, "page_size": page_size or 50})
-    rows = []
-    for row in payload.get("rows") or []:
-        candidates = []
-        for item in row.get("candidates") or []:
-            candidates.append({
-                "book_id": item.get("book_id"),
-                "book_name": item.get("book_name"),
-                "entry_id": item.get("entry_id"),
-                "voucher_no": item.get("voucher_no"),
-                "voucher_date": item.get("voucher_date"),
-                "amount": _money(item.get("amount")),
-                "days_diff": item.get("days_diff"),
-                "in_primary": bool(item.get("in_primary")),
-            })
-        rows.append({
-            "id": row.get("id"),
-            "tx_date": row.get("tx_date"),
-            "direction": row.get("direction"),
-            "amount": _money(row.get("amount")),
-            "counterparty": row.get("counterparty"),
-            "summary": row.get("summary"),
-            "ownership": row.get("ownership"),
-            "ownership_label": _ownership_label(row.get("ownership") or ""),
-            "owner_book_id": row.get("owner_book_id"),
-            "reconciled": bool(row.get("reconciled")),
-            "candidate_count": row.get("candidate_count") or 0,
-            "candidates": candidates,
-        })
-    total = int(payload.get("total") or 0)
-    tc.count(total)
-    notes = [
-        "候选是**证据**，不是结论：主窗口内（in_primary=true，日期差 ≤ 7 天）"
-        "大体就是同一笔；出了主窗口的只是金额对得上，得人判。",
-        "同一本账里有多笔同额候选、或同一笔分录被多笔银行交易争用时，"
-        "候选清单会把它们都列出来 —— 争用由人定。",
-        "只读：这个工具**不**落库，也不改归属。",
-    ]
-    if total:
-        notes.append(f"共 {total} 笔银行交易，本次返回第 {payload.get('page')} 页。")
-    else:
-        notes.append("这个范围里没有银行交易。")
-    return envelope(
-        SharedCardCandidatesResult, caliber="shared_card_candidates", notes=notes,
-        card=payload.get("card") or {},
-        books=payload.get("books") or [],
-        window=payload.get("window") or {},
-        rows=rows, page=int(payload.get("page") or 1),
-        page_size=int(payload.get("page_size") or 0), total=total)
-
-
-@mcp_tool(name="reconcile_shared_card", description=_DESC_RECONCILE)
-def reconcile_shared_card(
-    ctx: Context,
-    card_id: CardId,
-    month: Month = None,
-) -> "SharedCardReconcileResult":
-    """把一张共享卡的银行侧与账面侧放在一起看。"""
-    tc = current_tool_context(ctx)
-    fund = _call(f"/cards/{int(card_id)}/fund-line", {"month": month, "page": 1, "page_size": 1})
-    ledger = _call(f"/cards/{int(card_id)}/ledger-line", {"month": month, "page": 1, "page_size": 1})
-    cands = _call(f"/cards/{int(card_id)}/candidates", {"month": month, "page": 1, "page_size": 1})
-    counts = cands.get("counts") or {}
-
-    fund_totals = fund.get("totals") or {}
-    ledger_summary = ledger.get("summary") or {}
-    bank_net = _diff(fund_totals.get("income"), fund_totals.get("expense"))
-    book_net = _diff(ledger_summary.get("debit"), ledger_summary.get("credit"))
-    tc.count(int(fund.get("total") or 0))
-    notes = [
-        "两侧**不能直接相减**：银行侧是这张卡的流水，账面侧是各成员账套**登记科目**"
-        "的合计（登记科目里可能还有现金等不属于这张卡的业务），两边的区间与口径"
-        "都不同。这里的差额是**待查的线索**，不是账实差错的结论。",
-        "还没配上候选的银行交易**不等于漏记**：那笔钱可能记在这张卡登记范围之外的"
-        "科目上，也可能压根不是业务支出。",
-        "要逐笔看，用 get_fund_line / get_shared_card_ledger_line / "
-        "get_shared_card_candidates 三个工具钻进去。",
-    ]
-    if not (fund.get("chain") or {}).get("ok"):
-        notes.append("银行侧余额链有断点 —— 断点两侧的数不能直接比。")
-    if not ledger_summary.get("chain_ok"):
-        notes.append("账面侧有缺锚点或发生额不符 —— 那些期间的期末是未知，不补零。")
-    return envelope(
-        SharedCardReconcileResult, caliber="shared_card_reconcile", notes=notes,
-        card=fund.get("card") or {},
-        scope={"months": (fund.get("scope") or {}).get("months") or [],
-               "month": month or None},
-        bank={"income": _money(fund_totals.get("income")),
-              "expense": _money(fund_totals.get("expense")),
-              "net": bank_net,
-              "opening": _money(fund_totals.get("opening")),
-              "closing": _money(fund_totals.get("closing")),
-              "transactions": fund_totals.get("count") or 0,
-              "chain_ok": bool((fund.get("chain") or {}).get("ok")),
-              "chain_issue_count": (fund.get("chain") or {}).get("issue_count") or 0},
-        book={"debit": _money(ledger_summary.get("debit")),
-              "credit": _money(ledger_summary.get("credit")),
-              "net": book_net,
-              "opening": _money(ledger_summary.get("opening")),
-              "closing": _money(ledger_summary.get("closing")),
-              "scope_opening": _money(ledger_summary.get("scope_opening")),
-              "entries": ledger_summary.get("entry_count") or 0,
-              "chain_ok": bool(ledger_summary.get("chain_ok")),
-              "chain_issue_count": ledger_summary.get("issue_count") or 0},
-        difference={"net_gap": _diff(bank_net, book_net),
-                    "closing_gap": _diff(fund_totals.get("closing"),
-                                         ledger_summary.get("closing"))},
-        match={"transactions": counts.get("total") or 0,
-               "with_candidate": counts.get("with_candidate") or 0,
-               "without_candidate": counts.get("without_candidate") or 0,
-               "contested": counts.get("contested") or 0},
-        issues={"fund": (fund.get("chain") or {}).get("issues") or [],
-                "ledger": ledger.get("issues") or []})
-
-
 def register(server):
     """把这一组工具注册到 MCP 服务上。
 
@@ -394,11 +224,8 @@ def register(server):
     """
     for fn, title in (
         (get_shared_card_ledger_line, "查共享卡账面资金线"),
-        (get_shared_card_candidates, "查共享卡候选匹配"),
-        (reconcile_shared_card, "共享卡两侧对账"),
     ):
         add_readonly_tool(server, fn, name=fn.__name__, title=title)
 
 
-__all__ = ["SHARED_CARD_PLUGIN", "get_shared_card_candidates",
-           "get_shared_card_ledger_line", "reconcile_shared_card", "register"]
+__all__ = ["SHARED_CARD_PLUGIN", "get_shared_card_ledger_line", "register"]

@@ -82,7 +82,7 @@ def voucher_coverage(db: Session, book_id: int,
     覆盖度是 ``NONE``。
 
     ``date_from`` / ``date_to`` 是**比期间更细的真实取数范围**
-    （``latest_payment`` 的 ``as_of`` 会切在某个月中间）。给了就按凭证
+    （``search_vouchers`` 的日期区间可能切在某个月中间）。给了就按凭证
     日期再收一道，否则覆盖度会把「没进查询的期间内后半段凭证」也算进来，
     报出一个不真实的 ``FULL``。
 
@@ -168,8 +168,7 @@ def _posting_label(include_posted: bool, include_unposted: bool) -> str:
     return POSTING_POSTED_ONLY
 
 
-def coverage_note(coverage: dict, *, revert_hint: Optional[str] = None,
-                  posted_only_conclusions: bool = False) -> Optional[str]:
+def coverage_note(coverage: dict, *, revert_hint: Optional[str] = None) -> Optional[str]:
     """把覆盖度写成人话（一句话）。
 
     **只在有问题的时候说话。** 覆盖度完整时多一句「一切正常」只会稀释
@@ -180,9 +179,6 @@ def coverage_note(coverage: dict, *, revert_hint: Optional[str] = None,
     ``status`` 的路径上，去掉 ``include_unposted=false`` 什么都不会变
     （那是坏建议）。
 
-    ``posted_only_conclusions`` —— 这个工具的**结论字段**（已付 / 仅计提未付
-    / paid_amount）只按已记账算。付款类工具要传：不然「金额已经算进去了」
-    这句就跟它自己的 ``paid_amount`` 打架。
     """
     excluded = coverage.get("excluded_unposted_vouchers") or 0
     if excluded:
@@ -210,12 +206,9 @@ def coverage_note(coverage: dict, *, revert_hint: Optional[str] = None,
     # 科目的未记账草稿算到这次结果头上。
     unposted = coverage.get("unposted_vouchers") or 0
     if unposted:
-        tail = ("「已付 / 仅计提未付」这类结论仍只按已记账凭证算。"
-                if posted_only_conclusions else "")
         return (f"本次口径含未记账：这个区间（不随科目 / 关键字过滤收窄）里"
                 f"共有 {unposted} 张未记账凭证 —— 它们还没入账，记上账（或被改、"
-                f"被删）后相关的结果数可能变；本次按条件筛过的结果里不一定都含它们。"
-                f"{tail}")
+                f"被删）后相关的结果数可能变；本次按条件筛过的结果里不一定都含它们。")
     return None
 
 

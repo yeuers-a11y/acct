@@ -32,13 +32,12 @@ from app.mcp.tools import analysis, detail, navigation, proposals, sharedcard
 from app.mcp.tools.base import AGENT_ANSWER_GUIDE, add_readonly_tool
 
 
-#: 计划里的工具清单（15 个查询 + 2 个提案；与 ``test_mcp_guardrails.py`` 一致）。
+#: 计划里的工具清单（11 个查询 + 3 个提案；与 ``test_mcp_guardrails.py`` 一致）。
 EXPECTED_TOOLS = {
     "list_books", "list_periods", "find_subjects", "search_vouchers",
-    "latest_payment", "check_period_payments", "ledger_balance",
+    "ledger_balance",
     "get_fund_line", "income_expense_trend", "render_report",
     "accounting_context", "list_fund_sources", "get_shared_card_ledger_line",
-    "get_shared_card_candidates", "reconcile_shared_card",
     "propose_voucher_changes", "propose_accounting_changes",
     "get_change_proposal",
 }
@@ -189,15 +188,13 @@ def test_最容易说错话的口径写进了说明(tools):
     descriptions = {t.name: _effective(t.description or "") for t in tools}
 
     required = {
-        "search_vouchers": ["不搜科目名", "单条分录", "version"],
-        "latest_payment": ["计提", "1002"],
-        "check_period_payments": ["计提", "应付账款"],
+        "search_vouchers": ["不搜科目名", "单条分录", "version",
+                            "counterparty_cash", "整张凭证"],
         "ledger_balance": ["符号"],
         "find_subjects": ["两个 id", "分页"],
         "list_books": ["carried"],
         "list_fund_sources": ["1002", "get_fund_line"],
         "get_fund_line": ["BROKEN"],
-        "reconcile_shared_card": ["不是账实差错的结论"],
     }
     for tool_name, keywords in required.items():
         text = descriptions[tool_name]

@@ -52,12 +52,15 @@ INSTRUCTIONS = """\
 
 * 账套、期间、科目的导航信息；
 * 凭证明细与科目余额；
-* 「钱到底付出去没有」的判定（区分**已付** / **仅计提未付** / **有凭证但
-  未记账** / **本月无记录**四种状态）；
-* **资金卡**（普通账套银行账户按单成员卡处理，跨账套卡按共享卡处理）的银行资金线、
-  账面资金线、候选匹配与两侧差异（`list_fund_sources` / `get_fund_line` /
-  `get_shared_card_ledger_line` / `get_shared_card_candidates` /
-  `reconcile_shared_card`）；
+* **「钱到底付出去没有」要自己推**：`search_vouchers` 的每条分录带
+  `counterparty_cash`（对方是不是现金类科目，判据是编码前缀 1001/1002/1012）。
+  对方是现金类 ⇒ 钱付了；对方是负债类（2 类，如应付账款）⇒ 只计提没付；
+  凭证 `status=UNPOSTED` ⇒ 有凭证但没记账；一条都没有 ⇒ 这个期间没有记录。
+  **付款金额按凭证合计**：一张凭证上同科目可能有好几条分录（电费 3 笔 +
+  水费 2 笔），只取「其中一条」会差一个数量级；
+* **资金卡**（普通账套银行账户按单成员卡处理，跨账套卡按共享卡处理）的银行资金线
+  与账面资金线（`list_fund_sources` / `get_fund_line` /
+  `get_shared_card_ledger_line`）；
 * 收支趋势与内置报表（资产负债表 / 利润表）。
 
 ## 不读什么
@@ -109,9 +112,9 @@ agent 能选的**：
 * 默认**已记账与未记账都读**（`status="POSTED"` 与 `status="UNPOSTED"`）。
   当期通常还没结账，未记账凭证是常态 —— 一次调用就该拿到完整事实，
   不必先拿一个缺一半的口径、发现不对再补传参数重来一次。要只看已记账
-  传 `include_unposted=false`。逐笔返回的凭证 / 记录（`search_vouchers` 的
-  `items[]`、两个付款工具的 `records[]` / `alternatives[]`）带
-  `status="UNPOSTED"`；余额、趋势、报表是聚合结果，不逐格标账状态 ——
+  传 `include_unposted=false`。逐笔返回的凭证（`search_vouchers` 的
+  `items[]`）与共享卡账面行带 `status="UNPOSTED"` / `posted=false`；
+  余额、趋势、报表是聚合结果，不逐格标账状态 ——
   那里看 `coverage`。回答用户时要说清「有凭证，但还没记账」。
   已结账的期间没有未记账凭证（结账会先把它们记上），两种口径在那里无差别。
 * 损益类取数用**报表口径**（排除结转凭证），余额类用**账簿口径**（含结转）。
@@ -123,9 +126,9 @@ agent 能选的**：
 
 ## 看到 0 之前，先看 `coverage`
 
-凡**取凭证金额**的返回体（`search_vouchers` / `latest_payment` /
-`check_period_payments` / `ledger_balance` / `income_expense_trend` /
-`render_report`）都带一个 `coverage` 块，**读数之前先读它**：
+凡**取凭证金额**的返回体（`search_vouchers` / `ledger_balance` /
+`income_expense_trend` / `render_report`）都带一个 `coverage` 块，
+**读数之前先读它**：
 
 | 字段 | 含义 |
 |---|---|
@@ -218,19 +221,12 @@ agent 能选的**：
   （`LEFT` 资产侧 / `RIGHT` 负债和所有者权益侧）。
   报表模板先从 `accounting_context.templates` 取：`builtin=false` 是用户模板，
   有自定义模板时优先传它的 `template_id`，同 code 时它已顶替内置模板。
-* `latest_payment` 的 `amount` 是**这张凭证里该科目所有命中分录**的合计
-  （`amount_basis="voucher_focus_side"`），不是最近那一条分录的金额 ——
-  一张凭证上有好几条同科目分录时两者差很多。
 * `ledger_balance` 给区间（`from_period_code` + `period_code`）时，
   **期初 = 起始期自己的期初**（= 上一期期末），与单期查询同一口径；
   可按 `subject_ids` / `keyword` 过滤并用 `page` / `page_size` 翻页。
   传 `group_by_period=true` 可一次拿到窗口内**每一期**的期初/借方/贷方/期末
   （`period_rows`），数字与单独查那一期逐字一致；期数与科目数有上限，
   超出回 `bad_request`。
-* `latest_payment` / `check_period_payments` 的 `matched_summaries` 给的是
-  命中分录**实际记的摘要**（一条「水电费」就是一条「水电费」，服务端不替
-  记账的人拆成电费/水费）；关键字没命中任何科目时，`nearby_subjects` 给出
-  名字接近的科目，**只作提示，不自动改查别的科目**。
 
 ## 资金卡：一个普通账户或一张跨账套卡
 
@@ -241,18 +237,16 @@ agent 能选的**：
 * `get_fund_line` —— **银行侧**：普通账户与跨账套共享卡统一从这里查，多份对账单重叠的同一笔交易已经合并成一笔，按银行时间排列；查最近一笔传 `order="desc", page_size=1`，交易后余额仍按完整正序资金线算。`status=POSTED` 仅指流水已关联凭证，不代表凭证已记账；账号为空表示来源未提供。
 * `get_shared_card_ledger_line` —— **账面侧**：各成员账套登记科目上的逐笔
   分录，带每笔之后该科目在本账的余额与逐期的期初/借方/贷方/期末。
-* `get_shared_card_candidates` —— **候选匹配**：金额相等、方向对应、日期差在
-  窗口内的账面分录（主窗口 7 天、复核窗口 30 天）。
-* `reconcile_shared_card` —— 两侧的收支、余额、断点与差额放在一起看。
+对账就是拿这两条线自己逐笔比：银行有账上没有、账上有银行没有、归属到哪本账。
+宿主**不**提供候选配对，也不替你算两侧差额 —— 那些是结论，不是事实。
 
 **三条必须记住的口径**：
 
 1. **两侧不能直接相减**。银行侧是这张卡的流水；账面侧是各成员账套**登记
    科目**的合计 —— 登记科目里可能还有现金等不属于这张卡的业务，两边的区间
-   与口径都不同。`reconcile_shared_card` 给的差额是**待查的线索**，不是账实
-   差错的结论。
-2. **「没配上候选」不等于漏记**。那笔钱可能记在登记范围之外的科目上，也可能
-   压根不是业务支出。
+   与口径都不同。算出来的差只是**待查的线索**，不是账实差错的结论。
+2. **「银行有、账上没有」不等于漏记**。那笔钱可能记在登记范围之外的科目上，
+   也可能压根不是业务支出。
 3. **跨账套共享卡归创建它的账号所有**。看不到别人的卡；工具返回空列表就是真的
    没有这张卡。
 

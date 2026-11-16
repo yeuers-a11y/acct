@@ -27,10 +27,8 @@ from decimal import Decimal
 import pytest
 from pydantic import ValidationError
 
-from app.mcp.tools.detail import (check_period_payments, latest_payment,
-                                 ledger_balance, search_vouchers)
+from app.mcp.tools.detail import ledger_balance, search_vouchers
 from app.mcp.tools.navigation import find_subjects
-from app.mcp.tools.sharedcard import get_shared_card_candidates
 from app.models import Book, UserBook
 from tests.conftest import build_voucher_factory
 from tests.mcp_helpers import (call_tool, call_tool_expect_error, make_ctx,
@@ -588,58 +586,6 @@ def test_科目余额表_非法科目范围给可读错误(db, book, principal):
 
 # ===================================================================== P1-1
 
-def test_最近付款_金额按整张凭证而不是单条分录(db, book, make_voucher, principal):
-    """**P1-1**：一张付款凭证上有好几条同科目分录时，金额不能只取最近那条。
-
-    实测场景：记0041 上有 5 条费用分录、1 条现金分录，真实付款 146,324.31，
-    而「最近一条分录」只有 3,950.80 —— 差 37 倍。
-    """
-    make_voucher("2026-03-15",
-                 dr=[("560207", "3950.80", "水费"), ("560207", "258.40", "水费"),
-                     ("560207", "7024.40", "水费"), ("560207", "22834.90", "电费"),
-                     ("560207", "112255.81", "电费")],
-                 cr=[("1002", "146324.31", "付款")], posted=True)
-
-    out = call_tool("latest_payment", principal, book_id=book.id,
-                    subject_keyword="房屋租赁费", year=2026)
-
-    assert out["found"] is True
-    assert out["amount"] == "146324.31"
-    assert out["amount_basis"] == "voucher_focus_side"
-    # 单条分录的金额仍然留着，只是不再冒充整笔付款
-    assert out["entry_amount"] in ("3950.80", "258.40")
-    assert out["voucher_cash_amount"] == "146324.31"
-
-
-def test_最近付款_与本期付没付口径一致(db, book, make_voucher, principal):
-    """两个姊妹工具算同一笔付款，金额必须能互相印证。"""
-    make_voucher("2026-03-15",
-                 dr=[("560207", "3950.80", "水费"), ("560207", "112255.81", "电费")],
-                 cr=[("1002", "116206.61", "付款")], posted=True)
-
-    latest = call_tool("latest_payment", principal, book_id=book.id,
-                       subject_keyword="房屋租赁费", year=2026)
-    period = call_tool("check_period_payments", principal, book_id=book.id,
-                       period_code="2026-03", subject_keyword="房屋租赁费")
-
-    assert latest["amount"] == period["paid_amount"]
-
-
-def test_未记账凭证数量按凭证去重(db, book, make_voucher, principal):
-    """同一张未记账凭证有两条命中分录时，文案不能说成两张凭证。"""
-    make_voucher("2026-03-15",
-                 dr=[("560207", "100.00", "房租"), ("560207", "50.00", "房租")],
-                 cr=[("1002", "150.00", "付款")], posted=False)
-
-    latest = call_tool("latest_payment", principal, book_id=book.id,
-                       subject_keyword="房屋租赁费", year=2026)
-    period = call_tool("check_period_payments", principal, book_id=book.id,
-                       period_code="2026-03", subject_keyword="房屋租赁费")
-
-    assert "1 张未记账凭证" in latest["note"], latest["note"]
-    assert "1 张未记账凭证" in period["note"], period["note"]
-
-
 # ===================================================================== P1-2
 
 def test_凭证检索_能按摘要聚合(db, book, make_voucher, principal):
@@ -1102,9 +1048,6 @@ _NUMERIC_TEXT_PARAMS = [
     (find_subjects, "keyword"),
     (search_vouchers, "keyword"),
     (ledger_balance, "keyword"),
-    (latest_payment, "subject_keyword"),
-    (check_period_payments, "subject_keyword"),
-    (get_shared_card_candidates, "tx_id"),
 ]
 
 

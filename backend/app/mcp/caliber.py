@@ -245,8 +245,8 @@ def check_range(from_period: Period, to_period: Period) -> None:
 
     所以各工具的口径是：
 
-    * **跨期查询**（``latest_payment`` 那种可以跨年的窗口）→ 这条闸真的会
-      触发，超过 ``mcp_max_range_months`` 就报错；
+    * **跨期查询**（``ledger_balance`` 那种带 ``from_period_code`` 的区间）→
+      这条闸真的会触发，超过 ``mcp_max_range_months`` 就报错；
     * **按年查询**（``search_vouchers``）→ 窗口已被年度夹住，比这条闸更严；
       工具的 ``notes`` 里会说明这一点（免得 agent 以为这条闸没生效）。
     """
