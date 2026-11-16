@@ -388,7 +388,8 @@ def test_插件不再声明凭证权限(shared, client, auth, db):
     # 权限（显示卡的主人），多了三条只读路由（银行资金线 / 账面资金线 / 候选
     # 匹配）供宿主的 MCP 工具调用。
     # 版本号跟着走，别让它停在老版本上假装还是老插件。
-    assert registry.version == "2.8.0", registry.version
+    manifest = json.loads((REPO / "plugins/com.cwq.sharedcard/plugin.json").read_text(encoding="utf-8"))
+    assert registry.version == manifest["version"], registry.version
 
 
 def test_卡可以删(shared, client, auth, loaded, cash_subjects):
@@ -1275,6 +1276,52 @@ def test_连续资金线使用宿主余额及真实分录标识(continuous_case,
     assert workspace['ledger']['summary']['chain_ok'], workspace['ledger']
     assert entry['book_balance_cents'] == -entry['amount_cents']
     assert len(workspace['transactions']) == 5
+
+
+def test_同额重复分录各自拿到真实标识(shared, client, auth, db, admin_user, loaded, cash_subjects):
+    """民宿调账常在一张凭证里记两条一模一样的现金行来调平。
+
+    从前只要同额同向的候选多于一条，模型就一律退回合成负号（``reference_ok``
+    为假），这两条真实分录因此永远连不上。现在候选数与行数一致就逐条发 ID。
+    """
+    row = _seq_row(_rows(shared, client, auth, loaded["stmt_id"]), 4)
+    item = next((item for item in cash_subjects
+                 if item['book'].id == (row.get('alloc') or {}).get('book_id')), cash_subjects[0])
+    maker = build_voucher_factory(db, item["book"], admin_user)
+    value = Decimal(str(row["amount"]))
+    same = "同额重复"
+    if row["direction"] == "IN":
+        voucher = maker("2026-08-31", dr=[(item["cash"].code, value, same)] * 2,
+                        cr=[(item["counter"].code, value * 2, same)])
+    else:
+        voucher = maker("2026-08-31", dr=[(item["counter"].code, value * 2, same)],
+                        cr=[(item["cash"].code, value, same)] * 2)
+    workspace = _json(client.get(shared + f'/cards/{loaded["card_id"]}/workspace', headers=auth))
+    entries = [e for e in workspace['entries'] if e['voucher_id'] == voucher.id]
+    assert len(entries) == 2, entries
+    assert all(e['reference_ok'] for e in entries), entries
+    assert len({e['id'] for e in entries}) == 2, entries
+
+
+def test_同凭证同额分录摘要不同也各自拿到真实标识(shared, client, auth, db, admin_user, loaded, cash_subjects):
+    """民宿调账一张凭证记 4 条同额现金行，摘要按对方单位各不相同。
+
+    从前要求「摘要也必须全相同」，这种凭证整桶放弃，4 条调账行永远连不上。
+    同凭证同科目同额的行在核对里可互换，按行号顺序发 ID 就好。
+    """
+    row = _seq_row(_rows(shared, client, auth, loaded["stmt_id"]), 4)
+    item = next((item for item in cash_subjects
+                 if item['book'].id == (row.get('alloc') or {}).get('book_id')), cash_subjects[0])
+    maker = build_voucher_factory(db, item["book"], admin_user)
+    value = Decimal(str(row["amount"]))
+    summaries = [f"优{name}-保洁离职" for name in ("境", "尚", "雅", "漫")]
+    voucher = maker("2026-08-31", dr=[(item["cash"].code, value, s) for s in summaries],
+                    cr=[(item["counter"].code, value * 4, "离职结算")])
+    workspace = _json(client.get(shared + f'/cards/{loaded["card_id"]}/workspace', headers=auth))
+    entries = [e for e in workspace['entries'] if e['voucher_id'] == voucher.id]
+    assert len(entries) == 4, entries
+    assert all(e['reference_ok'] for e in entries), entries
+    assert len({e['id'] for e in entries}) == 4, entries
 
 
 def test_资金线自己就对得上_首笔前加收入减支出等于末笔后(shared, client, auth, loaded):
@@ -2734,13 +2781,239 @@ def test_跨账套等额可以确认并记下每本账的金额(cross_book_case,
     assert active['books'] == group['books']
 
 
-def test_跨账套金额不等仍然不能确认(cross_book_case, client, auth):
-    """跨账套只放开了「哪本账」，**没有放开等额**。"""
+def _net_offset_case(cross_book_case, client, auth, db, admin_user, cash_subjects):
+    """一条付款分录 + 一条反向调账分录，净额等于流水金额。"""
+    path, workspace, tx, entries, payload = cross_book_case
+    item = cash_subjects[0]
+    maker = build_voucher_factory(db, item["book"], admin_user)
+    value = (Decimal(tx["amount_cents"]) / 100).quantize(Decimal("0.01"))
+    extra = Decimal("120.40")
+    if tx["direction"] == "IN":
+        main = maker("2026-08-31", dr=[(item["cash"].code, value + extra, "付款")],
+                     cr=[(item["counter"].code, value + extra, "付款")])
+        adj = maker("2026-08-31", dr=[(item["counter"].code, extra, "调账")],
+                    cr=[(item["cash"].code, extra, "调账")])
+    else:
+        main = maker("2026-08-31", dr=[(item["counter"].code, value + extra, "付款")],
+                     cr=[(item["cash"].code, value + extra, "付款")])
+        adj = maker("2026-08-31", dr=[(item["cash"].code, extra, "调账")],
+                    cr=[(item["counter"].code, extra, "调账")])
+    fresh = _json(client.get(path + '/workspace', headers=auth))
+    picked = [next(e for e in fresh['entries'] if e['voucher_id'] == voucher.id)
+              for voucher in (main, adj)]
+    keys = ('id','book_id','voucher_id','voucher_no','voucher_date','period',
+            'subject_code','amount_cents','direction','summary','voucher_status')
+    return path, tx, {**payload, 'entries': [e['id'] for e in picked],
+                      'entry_snapshot': [{k: e.get(k) for k in keys} for e in picked]}
+
+
+def test_调账分录与付款分录净额相等就能同组确认(cross_book_case, client, auth, db, admin_user, cash_subjects):
+    """民宿调账与真实付款同组：298 的付款里银行只认领 177.60，剩余由调账抵。
+
+    分录侧按**净额**算 —— 一条 +298、一条 −120.40，净额才是银行认领的那笔。
+    """
+    path, tx, payload = _net_offset_case(cross_book_case, client, auth, db, admin_user, cash_subjects)
+    group = _json(client.post(path + '/reconciliations', headers=auth, json=payload))['group']
+    assert group['entry_amount_cents'] == tx['amount_cents'], group
+    assert group['diff_cents'] == 0, group
+    assert len(group['entries']) == 2
+
+
+def test_账面净额与收付方向相反不确认(cross_book_case, client, auth, db, admin_user, cash_subjects):
+    """净额算出来是反方向，说明分录选反了 —— 不许确认。"""
+    path, tx, payload = _net_offset_case(cross_book_case, client, auth, db, admin_user, cash_subjects)
+    fresh = _json(client.get(path + '/workspace', headers=auth))
+    entry = next(e for e in fresh['entries']
+                 if e['voucher_id'] == payload['entry_snapshot'][1]['voucher_id'])
+    payload = {**payload, 'entries': [entry['id']], 'entry_snapshot': payload['entry_snapshot'][1:]}
+    response = client.post(path + '/reconciliations', headers=auth, json=payload)
+    assert response.status_code == 422, response.text
+    assert '净额' in response.json()['detail'], response.text
+
+
+def test_金额不等的容缺对应必须写明原因(cross_book_case, client, auth):
+    """**2.9.0 起允许容缺**，但差额不许悄悄留：没有原因就不确认。"""
     path, workspace, tx, entries, payload = cross_book_case
     payload = {**payload, 'entries': [entries[0]['id']], 'entry_snapshot': payload['entry_snapshot'][:1]}
     response = client.post(path + '/reconciliations', headers=auth, json=payload)
     assert response.status_code == 422, response.text
-    assert '两侧金额不相等' in response.json()['detail'], response.text
+    assert '容缺原因' in response.json()['detail'], response.text
+
+
+def test_容缺对应对得上的一部分也记下差额与原因(cross_book_case, client, auth):
+    """提前记账时流水次月才到：先连一部分，差额与原因随组保存。"""
+    path, workspace, tx, entries, payload = cross_book_case
+    picked = entries[0]
+    payload = {**payload, 'entries': [picked['id']],
+               'entry_snapshot': payload['entry_snapshot'][:1], 'note': '美团款次月到账'}
+    group = _json(client.post(path + '/reconciliations', headers=auth, json=payload))['group']
+    assert group['amount_cents'] == tx['amount_cents']
+    assert group['entry_amount_cents'] == picked['amount_cents']
+    assert group['diff_cents'] == tx['amount_cents'] - picked['amount_cents']
+    assert group['note'] == '美团款次月到账'
+    fresh = _json(client.get(path + '/workspace', headers=auth))
+    active = fresh['groups'][0]
+    assert active['stale'] is False
+    assert active['diff_cents'] == group['diff_cents']
+
+
+def _partial_case(shared, client, auth, db, admin_user, loaded, cash_subjects):
+    """一笔**容缺组**：流水先到 9,780，账面提前记了 10,530，差额 −750。
+
+    补差的那笔流水是第 4 行（手续费 750，归属第三本账）—— 方向与归属
+    都对得上，才接得进原来那一组。
+    """
+    rows = _rows(shared, client, auth, loaded["stmt_id"])
+    main_row = _seq_row(rows, 1)
+    top_row = _seq_row(rows, 4)
+    item = next(entry for entry in cash_subjects
+                if entry["book"].id == (top_row.get("alloc") or {}).get("book_id"))
+    maker = build_voucher_factory(db, item["book"], admin_user)
+    value = Decimal(str(main_row["amount"])) + Decimal(str(top_row["amount"]))
+    voucher = maker("2026-08-31", dr=[(item["counter"].code, value, "提前记账")],
+                    cr=[(item["cash"].code, value, "提前记账")])
+    path = shared + f'/cards/{loaded["card_id"]}'
+    workspace = _json(client.get(path + '/workspace', headers=auth))
+    tx = next(t for t in workspace['transactions']
+              if any(s['row_id'] == main_row['id'] for s in t['sources']))
+    top = next(t for t in workspace['transactions']
+               if any(s['row_id'] == top_row['id'] for s in t['sources']))
+    entry = next(e for e in workspace['entries'] if e['voucher_id'] == voucher.id)
+    bank_keys = ('id','card_id','tx_date','tx_time','direction','amount_cents','balance_cents')
+    entry_keys = ('id','book_id','voucher_id','voucher_no','voucher_date','period','subject_code','amount_cents','direction','summary','voucher_status')
+    payload = {'bank': [tx['id']], 'entries': [entry['id']],
+               'bank_snapshot': [{k: tx.get(k) for k in bank_keys}],
+               'entry_snapshot': [{k: entry.get(k) for k in entry_keys}],
+               'note': '流水次月才到'}
+    return path, workspace, tx, top, entry, payload
+
+
+def test_容缺组可以补进后来到账的流水(shared, client, auth, db, admin_user, loaded, cash_subjects):
+    """**2.9.7 起**：补到的流水接回**原来那一组**，不撤销重建。
+
+    撤销重建会把已经对上的那几十笔流水也打回待核对，等于白做一遍；
+    补流水只动银行侧，分录、组号、原因都不变，差额随之缩小。
+    """
+    path, workspace, tx, top, entry, payload = _partial_case(
+        shared, client, auth, db, admin_user, loaded, cash_subjects)
+    group = _json(client.post(path + '/reconciliations', headers=auth, json=payload))['group']
+    assert group['diff_cents'] == -75000, group
+    body = {'group_id': group['id'], 'bank': [top['id']], 'entries': [entry['id']],
+            'bank_snapshot': [{k: top.get(k) for k in
+                               ('id','card_id','tx_date','tx_time','direction','amount_cents','balance_cents')}]}
+    topped = _json(client.post(path + '/reconciliations', headers=auth, json=body))['group']
+    assert topped['id'] == group['id'], topped
+    assert topped['entries'] == group['entries'], topped
+    assert topped['bank'] == [tx['id'], top['id']], topped
+    assert topped['amount_cents'] == tx['amount_cents'] + top['amount_cents']
+    assert topped['entry_amount_cents'] == group['entry_amount_cents']
+    assert topped['diff_cents'] == 0, topped
+    fresh = _json(client.get(path + '/workspace', headers=auth))
+    assert len(fresh['groups']) == 1, fresh['groups']
+    active = fresh['groups'][0]
+    assert active['stale'] is False
+    assert active['diff_cents'] == 0
+    assert sorted(active['bank']) == sorted([tx['id'], top['id']])
+
+
+def test_补流水只能补进原来那一组(shared, client, auth, db, admin_user, loaded, cash_subjects):
+    """补流水不是新建组：分录必须属于这一组，流水也不能已经被别的组占用。"""
+    path, workspace, tx, top, entry, payload = _partial_case(
+        shared, client, auth, db, admin_user, loaded, cash_subjects)
+    group = _json(client.post(path + '/reconciliations', headers=auth, json=payload))['group']
+    bank_keys = ('id','card_id','tx_date','tx_time','direction','amount_cents','balance_cents')
+    # 一：分录不属于这一组 —— 不许挂到别人的组上。
+    item = cash_subjects[0]
+    maker = build_voucher_factory(db, item["book"], admin_user)
+    other = maker("2026-08-31", dr=[(item["cash"].code, Decimal("88.00"), "别的分录")],
+                  cr=[(item["counter"].code, Decimal("88.00"), "别的分录")])
+    fresh = _json(client.get(path + '/workspace', headers=auth))
+    stray = next(e for e in fresh['entries'] if e['voucher_id'] == other.id)
+    body = {'group_id': group['id'], 'bank': [top['id']], 'entries': [stray['id']],
+            'bank_snapshot': [{k: top.get(k) for k in bank_keys}]}
+    response = client.post(path + '/reconciliations', headers=auth, json=body)
+    assert response.status_code == 422, response.text
+    assert '不属于这个容缺组' in response.json()['detail'], response.text
+    # 二：流水已经被这一组占用 —— 不许重复占用。
+    body = {'group_id': group['id'], 'bank': [tx['id']], 'entries': [entry['id']],
+            'bank_snapshot': [{k: tx.get(k) for k in bank_keys}]}
+    response = client.post(path + '/reconciliations', headers=auth, json=body)
+    assert response.status_code == 409, response.text
+    assert '已被另一核对组占用' in response.json()['detail'], response.text
+    # 三：方向不对 —— 收入不能补支出的容缺组。
+    income = next(t for t in workspace['transactions']
+                  if t['direction'] != tx['direction'] and t['ownership'] != 'CONFLICT'
+                  and not t.get('has_legacy_voucher'))
+    body = {'group_id': group['id'], 'bank': [income['id']], 'entries': [entry['id']],
+            'bank_snapshot': [{k: income.get(k) for k in bank_keys}]}
+    response = client.post(path + '/reconciliations', headers=auth, json=body)
+    assert response.status_code == 422, response.text
+    assert '收入和支出必须分开核对' in response.json()['detail'], response.text
+
+
+def test_容缺组的分录留在账面待核对里():
+    """**容缺只把流水标记成已对上**（2026-11-15，用户主张）。
+
+    账面还差一笔流水的分录没对上，它必须继续留在「账面待核对」里 ——
+    等补差的流水到了，还要接回原来那一组；从列表里消失就再也接不上了。
+    """
+    source = _template_source()
+    available = _js_func(source, 'availableEntries')
+    assert 'partialGroup(entryGroup(e.id))' in available, available
+    assert '!entryGroup(e.id)' in available, available
+    # 待核对的行上要标出「还差多少」，不然用户不知道该补哪一笔。
+    assert 'partialTag' in _js_func(source, 'ledgerTable')
+    assert '容缺' in _js_func(source, 'partialTag')
+    # 判定里要能走「补进容缺组」这条路。
+    verdict = _js_func(source, 'verdict')
+    assert 'topup' in verdict, verdict
+    assert '容缺组' in verdict, verdict
+    # 刷新后容缺组的分录留在选择里，补到的流水接着它确认。
+    build = (REPO / "tools" / "build_sharedcard_plugin.py").read_text(encoding="utf-8")
+    assert 'partialGroup(held)' in build, build
+
+
+def _offset_entries(shared, client, auth, db, admin_user, loaded, cash_subjects):
+    row = _seq_row(_rows(shared, client, auth, loaded["stmt_id"]), 4)
+    item = next((item for item in cash_subjects
+                 if item['book'].id == (row.get('alloc') or {}).get('book_id')), cash_subjects[0])
+    maker = build_voucher_factory(db, item["book"], admin_user)
+    debit = maker("2026-09-10", dr=[(item["cash"].code, Decimal("100"), "互抵借方")],
+                  cr=[(item["counter"].code, Decimal("100"), "互抵借方")])
+    credit = maker("2026-09-11", dr=[(item["counter"].code, Decimal("100"), "互抵贷方")],
+                   cr=[(item["cash"].code, Decimal("100"), "互抵贷方")])
+    path = shared + f'/cards/{loaded["card_id"]}'
+    workspace = _json(client.get(path + '/workspace', headers=auth))
+    entries = [next(e for e in workspace['entries'] if e['voucher_id'] == voucher.id)
+               for voucher in (debit, credit)]
+    keys = ('id','book_id','voucher_id','voucher_no','voucher_date','period',
+            'subject_code','amount_cents','direction','summary','voucher_status')
+    payload = {'bank': [], 'entries': [e['id'] for e in entries], 'bank_snapshot': [],
+               'entry_snapshot': [{k: e.get(k) for k in keys} for e in entries]}
+    return path, entries, payload
+
+
+def test_账面互抵_不选流水也能确认(shared, client, auth, db, admin_user, loaded, cash_subjects):
+    """一借一贷本来就不经过银行：不选流水，只要借贷合计相等就能互抵。"""
+    path, entries, payload = _offset_entries(shared, client, auth, db, admin_user, loaded, cash_subjects)
+    group = _json(client.post(path + '/reconciliations', headers=auth, json=payload))['group']
+    assert group['bank'] == [] and group['direction'] == 'OFFSET'
+    assert group['amount_cents'] == 0
+    assert group['entry_amount_cents'] == 20000
+    assert group['diff_cents'] == 0
+    assert group['note'].startswith('账面互抵')
+    active = _json(client.get(path + '/workspace', headers=auth))['groups'][0]
+    assert active['stale'] is False
+
+
+def test_账面互抵借贷不等不确认(shared, client, auth, db, admin_user, loaded, cash_subjects):
+    """不选流水时不允许留差额：只选一边必须拒绝。"""
+    path, entries, payload = _offset_entries(shared, client, auth, db, admin_user, loaded, cash_subjects)
+    payload = {**payload, 'entries': [entries[0]['id']],
+               'entry_snapshot': payload['entry_snapshot'][:1]}
+    response = client.post(path + '/reconciliations', headers=auth, json=payload)
+    assert response.status_code == 422, response.text
+    assert '账面互抵要求' in response.json()['detail'], response.text
 
 
 def test_跨账套组撤销后两侧都恢复(cross_book_case, client, auth):
@@ -2881,6 +3154,17 @@ def test_页面不再限制一组只能一本账():
     assert '一个核对组只能归到一本账' not in source
     assert 'books.some(b=>!D.can_write_books.includes(b))' in source
     assert 'function groupBooks(g)' in source
+
+
+def test_核对记录页的容缺差额只在模板里维护一份():
+    """2.9.0 首包生成器里手抄了一份旧 ``groupRow``，把容缺展示盖掉了。
+
+    模板是唯一来源；生成器只做替换，不得再带一份同名函数。
+    """
+    row = _js_func(_template_source(), 'groupRow')
+    assert 'diff_cents' in row and '容缺' in row and 'g.note' in row
+    build = (REPO / "tools" / "build_sharedcard_plugin.py").read_text(encoding="utf-8")
+    assert 'function groupRow(' not in build
 
 
 def test_老记录没有books字段时从分录快照反推(shared, client, auth, db, cross_book_case):

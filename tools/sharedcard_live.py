@@ -275,14 +275,29 @@ def _live_workspace(ctx, card_id, only_book=None, with_ledger=True, book_only=Fa
                 side = input_map.get(pair["row_id"], {}).get("direction")
                 key = (int(pair["voucher_id"]), str(pair["voucher_date"]), cents(pair["amount"]), side)
                 pools[key].append(int(pair["entry_id"]))
+            # 同额重复行（同一凭证、同一科目）在核对上没有区别，但**台账里是两条
+            # 独立分录**。摘要不必相同——民宿调账常按对方单位写摘要。只要候选 ID
+            # 数量与模型行数一致，就按行号顺序各发一个：一条都不许漏，否则整张凭证
+            # 会退化成「无可信分录 ID」，调账行就永远连不上。
+            buckets = defaultdict(list)
             for entry in batch:
-                key = (int(entry["voucher_id"]), str(entry["voucher_date"]), cents(entry["amount"]), entry["direction"])
-                same = [e for e in local if (int(e["voucher_id"]), str(e["voucher_date"]), cents(e["amount"]), e["direction"]) == key]
-                candidates = pools.get(key, [])
-                if len(same) == 1 and len(candidates) == 1 and candidates[0] not in used_entry_ids:
-                    entry["id"] = candidates[0]
+                buckets[(int(entry["voucher_id"]), str(entry["voucher_date"]),
+                         cents(entry["amount"]), entry["direction"])].append(entry)
+            for key, group in buckets.items():
+                same = [e for e in local
+                        if (int(e["voucher_id"]), str(e["voucher_date"]),
+                            cents(e["amount"]), e["direction"]) == key]
+                if len(same) != len(group) or not same:
+                    continue
+                if len({e["subject_code"] for e in same}) != 1:
+                    continue
+                candidates = sorted({c for c in pools.get(key, []) if c not in used_entry_ids})
+                if len(candidates) != len(group):
+                    continue
+                for entry, entry_id in zip(sorted(group, key=lambda e: e["line_no"]), candidates):
+                    entry["id"] = entry_id
                     entry["reference_ok"] = True
-                    used_entry_ids.add(candidates[0])
+                    used_entry_ids.add(entry_id)
     # Aggregate disjoint registered subject roots once per book. The view shows a
     # single book balance even when that card uses several leaf accounts there.
     combined, projection_members = [], []
@@ -943,23 +958,25 @@ def register_workspace(registrar, ctx):
         # 缩小明细账的读取范围；跨账套就按全部账套重算 —— 判定依据始终是
         # 服务器自己读回来的账，不是页面送来的快照。
         model = _live_workspace(ctx, card_id, only_book=_target_book_hint(payload))
+        if payload.get("group_id") is not None:
+            return _top_up(card_id, payload, model)
         tx_map = {t["id"]: t for t in model.get("transactions", [])}
         entry_map = {e["id"]: e for e in model.get("entries", [])}
         tx_ids, entry_ids = payload.get("bank"), payload.get("entries")
-        if not isinstance(tx_ids, list) or not isinstance(entry_ids, list) or not tx_ids or not entry_ids \
+        if not isinstance(tx_ids, list) or not isinstance(entry_ids, list) or not entry_ids \
                 or len(tx_ids) + len(entry_ids) > 5000 \
                 or any(not isinstance(k, str) for k in tx_ids) \
                 or any(type(k) is not int for k in entry_ids) \
                 or len(set(tx_ids)) != len(tx_ids) or len(set(entry_ids)) != len(entry_ids):
-            _fail("请选择不重复的银行交易与账面分录。")
+            _fail("请选择不重复的账面分录；银行交易可以留空做账面互抵。")
         bank = [tx_map.get(key) for key in tx_ids]
         entries = [entry_map.get(key) for key in entry_ids]
-        if not all(bank) or not all(entries) or any(not e.get("reference_ok") for e in entries):
+        if (tx_ids and not all(bank)) or not all(entries) or any(not e.get("reference_ok") for e in entries):
             _fail("来源已变化或无法取得唯一分录标识，请刷新后重选。", 409)
         shares = {}
         for entry in entries:
             book_id = entry["book_id"]
-            shares[book_id] = shares.get(book_id, 0) + entry["amount_cents"]
+            shares[book_id] = shares.get(book_id, 0) + abs(entry["amount_cents"])
         if any(book_id not in model["can_write_books"] for book_id in shares):
             _fail("没有这本账的写权限。", 403)
         # 组的**落点**仍是一本账（表按账套分范围、占用行按账套级联），
@@ -969,15 +986,40 @@ def register_workspace(registrar, ctx):
         if any(t["ownership"] == "CONFLICT" or t.get("has_legacy_voucher")
                or t.get("owner_book_id") not in (None, *shares) for t in bank):
             _fail("请先核实银行交易的归属冲突或既有凭证。", 409)
-        direction = bank[0]["direction"]
-        if direction not in ("IN", "OUT") or any(t["direction"] != direction for t in bank) \
-                or any(e["direction"] != ("DEBIT" if direction == "IN" else "CREDIT") for e in entries):
-            _fail("收入和支出必须分开核对，不能净额抵平。")
         if any(t["amount_cents"] is None or t["amount_cents"] <= 0 for t in bank + entries):
             _fail("核对金额必须明确且大于零。")
-        amount = sum(t["amount_cents"] for t in bank)
-        if amount != sum(e["amount_cents"] for e in entries):
-            _fail("两侧金额不相等，不能确认。")
+        if not tx_ids:
+            # **账面互抵**（2.9.4 起）：有些调账分录一借一贷、本来就不经过
+            # 银行（例如一本账少记、另一本多记，互相抵平）。不选流水的组
+            # 必须自己平：借贷都有、合计相等；差额不给写，避免把未平账目
+            # 混进来。
+            debit = sum(e["amount_cents"] for e in entries if e["direction"] == "DEBIT")
+            credit = sum(e["amount_cents"] for e in entries if e["direction"] == "CREDIT")
+            if not debit or not credit or debit != credit:
+                _fail("账面互抵要求借方合计等于贷方合计，且借贷两方都有分录。")
+            amount, entry_amount, diff, direction = 0, debit + credit, 0, "OFFSET"
+            note = _text(payload.get("note"))[:500] or "账面互抵：借方 %s，贷方 %s。" % (
+                money(debit), money(credit))
+        else:
+            direction = bank[0]["direction"]
+            if direction not in ("IN", "OUT") or any(t["direction"] != direction for t in bank):
+                _fail("收入和支出必须分开核对，不能净额抵平。")
+            # **分录侧按净额算**（2.9.6 起）：民宿调账常与真实付款同组 ——
+            # 一笔付款 298 里银行只认领 177.60，剩下 120.40 由调账分录
+            # （反向）抵掉。差额由净额算出，方向与收付相反就是选错了。
+            main = "DEBIT" if direction == "IN" else "CREDIT"
+            signed = sum(e["amount_cents"] * (1 if e["direction"] == main else -1) for e in entries)
+            if signed < 0:
+                _fail("所选分录净额与收付方向相反，请核对后再选。")
+            amount = sum(t["amount_cents"] for t in bank)
+            entry_amount = abs(signed)
+            # **容缺对应**（2.9.0 起）：两侧合计可以不相等 —— 提前记账时流水下月
+            # 才到、到账时凭证已按月度汇总记过，先把能对上的那一部分连起来，
+            # 差额留在这里等后续月份补平。差额照样不许悄悄写进去：必须写原因。
+            diff = amount - entry_amount
+            note = _text(payload.get("note"))[:500]
+            if diff and not note:
+                _fail("两侧金额有差额，请写明容缺原因（例如流水次月才到）再确认。")
         if payload.get("bank_snapshot") != [_bank_signature(t) for t in bank] \
                 or payload.get("entry_snapshot") != [_entry_signature(e) for e in entries]:
             _fail("所选数据在操作期间发生变化，请刷新核实后重选。", 409)
@@ -989,7 +1031,8 @@ def register_workspace(registrar, ctx):
             "books": [{"book_id": book_id, "amount_cents": shares[book_id]}
                       for book_id in sorted(shares, key=lambda item: (-shares[item], item))],
             "bank": tx_ids, "entries": entry_ids,
-            "amount_cents": amount, "direction": direction, "created_at": datetime.now(timezone.utc).isoformat(),
+            "amount_cents": amount, "entry_amount_cents": entry_amount, "diff_cents": diff,
+            "note": note, "direction": direction, "created_at": datetime.now(timezone.utc).isoformat(),
             "bank_snapshot": [_bank_signature(t) for t in bank], "entry_snapshot": [_entry_signature(e) for e in entries]}
         records = [{"id": root_id, "kind": "GROUP", "root_id": None, "bank_row_id": None, "entry_id": None, "payload": {}},
                    {"id": None, "kind": "HISTORY", "root_id": None, "bank_row_id": None, "entry_id": None, "payload": group}]
@@ -1011,6 +1054,88 @@ def register_workspace(registrar, ctx):
         # 把这一组原样交回页面：页面在确认之后**不再重拉整个工作台**
         # （那份 0.9 MB，一次往返一秒多），直接用这份打补丁。
         return {"id": root_id, "ok": True, "group": _group_view(group)}
+
+    def _top_up(card_id: int, payload: dict, model: dict):
+        """**容缺组补流水**（2.9.7 起）—— 把新到的流水并回**原来那一组**。
+
+        容缺是把**先到账的流水**暂时对上，账面那一头还差一截。等补差的
+        流水到了，要能接回原组：撤销重建会把已经对上的那几十笔流水也打回
+        待核对，等于白做一遍。
+
+        组还是原来那一组（分录不变），只把新流水加进银行侧，差额随之缩小；
+        差额归零，这一组才算真正对上。
+        """
+        try:
+            group_id = int(payload.get("group_id"))
+        except (TypeError, ValueError):
+            _fail("核对组编号不合法。")
+        group = next((g for g in model.get("groups") or []
+                      if int(g.get("id")) == group_id), None)
+        if not group:
+            _fail("这个核对组已撤销或不存在，请刷新后重选。", 409)
+        if group.get("stale"):
+            _fail("这个核对组的来源已变化，请先核实原组再补流水。", 409)
+        gap = group.get("diff_cents")
+        if not isinstance(gap, int) or gap == 0:
+            _fail("这个核对组没有待补的差额，不需要补流水。")
+        if group.get("direction") not in ("IN", "OUT"):
+            _fail("只有普通收付的容缺组可以补流水。")
+        entry_ids = payload.get("entries")
+        if isinstance(entry_ids, list) and entry_ids \
+                and not set(entry_ids) <= set(group.get("entries") or []):
+            _fail("所选分录不属于这个容缺组。")
+        tx_map = {t["id"]: t for t in model.get("transactions", [])}
+        tx_ids = payload.get("bank")
+        if not isinstance(tx_ids, list) or not tx_ids or len(set(tx_ids)) != len(tx_ids):
+            _fail("请选择要补进这个核对组的银行交易。")
+        bank = [tx_map.get(key) for key in tx_ids]
+        if not all(bank):
+            _fail("来源已变化或交易不存在，请刷新后重选。", 409)
+        claimed = {key for g in model.get("groups") or [] for key in g.get("bank") or []}
+        if any(t["id"] in claimed for t in bank):
+            _fail("所选银行交易已被另一核对组占用，请先撤销原核对。", 409)
+        if any(t["direction"] != group["direction"] for t in bank):
+            _fail("收入和支出必须分开核对，不能净额抵平。")
+        shares = [b.get("book_id") for b in group.get("books") or []]
+        if any(t["ownership"] == "CONFLICT" or t.get("has_legacy_voucher")
+               or t.get("owner_book_id") not in (None, *shares) for t in bank):
+            _fail("请先核实银行交易的归属冲突或既有凭证。", 409)
+        if any(t["amount_cents"] is None or t["amount_cents"] <= 0 for t in bank):
+            _fail("核对金额必须明确且大于零。")
+        if payload.get("bank_snapshot") != [_bank_signature(t) for t in bank]:
+            _fail("所选数据在操作期间发生变化，请刷新核实后重选。", 409)
+        amount = group["amount_cents"] + sum(t["amount_cents"] for t in bank)
+        entry_amount = group["entry_amount_cents"]
+        diff = amount - entry_amount
+        records = _recon_rows(ctx, card_id, _books(ctx))
+        header = next((r for r in records
+                       if r["kind"] == "GROUP" and int(r["id"]) == group_id), None)
+        history = next((r for r in records if r["kind"] == "HISTORY"
+                        and header and r.get("group_key") == header.get("group_key")), None)
+        if not header or not history:
+            _fail("这个核对组已撤销或不存在，请刷新后重选。", 409)
+        updated = {**history["payload"],
+                   "bank": list(group.get("bank") or []) + list(tx_ids),
+                   "bank_snapshot": list(group.get("bank_snapshot") or [])
+                   + [_bank_signature(t) for t in bank],
+                   "amount_cents": amount, "entry_amount_cents": entry_amount,
+                   "diff_cents": diff}
+        ctx.data.update(RECON_TABLE, history["id"], {"payload": updated},
+                        book_id=history["book_id"])
+        claims = []
+        for tx in bank:
+            for source in tx["sources"]:
+                claims.append({"id": -int(uuid4().hex[:13], 16), "kind": "CLAIM",
+                               "root_id": group_id, "bank_row_id": source["row_id"],
+                               "entry_id": None, "payload": {},
+                               "card_id": int(card_id), "group_key": header["group_key"],
+                               "book_id": header["book_id"]})
+        try:
+            ctx.data.insert_many(RECON_TABLE, claims, book_id=header["book_id"])
+        except HTTPException:
+            _fail("所选银行交易已被另一核对组占用；本次未写入，请刷新。", 409)
+        ctx.audit_write("sharedcard_group_topped_up")
+        return {"id": group_id, "ok": True, "group": _group_view(updated)}
 
     def revoke(card_id: int, group_id: int):
         # **卡是私有的**（2.4.0 起）：核对组表是账套表 —— 能访问那本账的人

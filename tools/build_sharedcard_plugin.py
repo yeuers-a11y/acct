@@ -129,7 +129,7 @@ def build():
     script = script.replace('查看7笔归属冲突', '查看归属冲突')
     script = script.replace('“待删除”仍登记在卡下，7 笔交易同时留有它与“优境”的归属。这里保留原记录，需核实范围及逐笔归属。', '历史归属证据完整保留；同一交易存在多本账认领时，先核实归属再确认核对。')
     script = script.replace('生产快照 ${D.captured_at.slice(0,10)} ${D.captured_at.slice(11,16)}（北京时间）', '实时读取 ${new Date(D.captured_at).toLocaleString(\'zh-CN\', {hour12:false})}')
-    begin = script.index('  function groupBankDate(g)')
+    begin = script.index('  function recordsPane() {')
     end = script.index('\n  function workPane()')
     script = script[:begin] + RECORDS_PANE + script[end:]
     html = html.replace('<span class="scv-preview-tag">流程预览</span>', '<span class="scv-preview-tag">2.0 连续资金线</span>')
@@ -278,12 +278,33 @@ def build():
     # 分列、标题说明、对方账号、余额断行标红全部同源。
     # **必须升版本** —— 宿主只接受「更高版本」的升级，同版本重装会被
     # DOWNGRADE_OR_REPLAY_REJECTED 挡掉。
-    manifest['version'] = '2.8.0'
+    # 2.9.0：**容缺对应**（2026-11-15，用户提的）—— 两侧合计可以不等：
+    # 提前记账、流水次月才到，先把能对上的部分连起来；差额与原因存在核对组里，
+    # 不按差额自动补凭证，也不允许悄悄留差额（写原因才让确认）。
+    # 2.9.1：核对记录页补上容缺差额与原因（2.9.0 首包只改了工作台，
+    # 已存组仍只显示「合计」）。
+    # 2.9.2：同额重复分录按行号逐条发真实 ID（民宿调账的调平行从前被当成
+    # 「无可信分录」整类跳过），并允许净额调账组（收支冲抵）。
+    # 2.9.3：净额调账组差额为 0 时也要显示「净额调账」和原因（2.9.2 只在
+    # 有差额时才显示原因，净额组看起来像一笔普通等额核对）。
+    # 2.9.4：**账面互抵**（2026-11-15，用户提的）—— 不选银行流水，只拿
+    # 一借一贷互相抵平（如一本账少记 100、另一本多记 100）。要求借贷都有
+    # 且合计相等，不留差额。
+    # 2.9.5：同凭证同额分录**不再要求摘要相同**（民宿调账一张凭证按对方单位
+    # 写摘要，4 条同额行从前整桶放弃，调账行连不上）。科目相同即可按行号发 ID。
+    # 2.9.6：**分录侧按净额算**（2026-11-15，用户主张「每一笔调账都有归属」）——
+    # 民宿调账分录与真实付款分录同组，反向抵掉一部分，差额才是银行认领额。
+    # 2.9.7：**容缺组的分录留在「账面待核对」里，并可补流水**（2026-11-15，
+    # 用户主张「容缺是暂时把流水标记成已对上，不是把凭证标记成已核对」）——
+    # 账面还差一笔流水的凭证不该从待核对里消失；补到的流水接回**原来那一组**，
+    # 差额随之缩小，不必撤销重建。
+    # **必须升版本** —— 宿主只接受「更高版本」的升级。
+    manifest['version'] = '2.9.7'
     # **2.1.0 起要用宿主 SDK 1.5.0**（跨账套一次读）。装到旧宿主上会被
     # 宿主在**安装时**按区间挡掉，并说清「请先更新宿主」—— 比装上了却
     # 一路报 TypeError 好。
     manifest['api_version'] = '>=1.5.0 <2.0.0'
-    manifest['description'] = '以银行卡为主线接续原始对账单，保留交叠来源；账面按宿主账簿引擎连接跨期余额与逐笔凭证。支持跨月、跨账套的多笔同向等额人工核对（一组可含多本账的凭证）、原子占用与撤销、归属冲突复核、限高可搜索月份选择，以及按期间导出账面明细账和整卡流水明细；没有对账单的卡也能直接按期间导出账面明细账，MCP 也读得到它的账面明细账。工作台两张表可一键导出当前筛选结果。核对记录单独成页；单账套核对只算那一本账；跨账套一次读，读的次数不再随账套数涨。共享卡归创建它的账号所有，只有本人能看见与改动。银行资金线、账面资金线与候选匹配可经 MCP 供 AI 对账。只对账，不制证。'
+    manifest['description'] = '以银行卡为主线接续原始对账单，保留交叠来源；账面按宿主账簿引擎连接跨期余额与逐笔凭证。支持跨月、跨账套的多笔同向人工核对（一组可含多本账的凭证），并允许容缺对应：两侧差额不等也能先连起来，差额与原因随核对组保存。支持原子占用与撤销、归属冲突复核、限高可搜索月份选择，以及按期间导出账面明细账和整卡流水明细；没有对账单的卡也能直接按期间导出账面明细账，MCP 也读得到它的账面明细账。工作台两张表可一键导出当前筛选结果。核对记录单独成页；单账套核对只算那一本账；跨账套一次读，读的次数不再随账套数涨。共享卡归创建它的账号所有，只有本人能看见与改动。银行资金线、账面资金线与候选匹配可经 MCP 供 AI 对账。只对账，不制证。'
     if not any(t['name'] == 'plugin_275b391c351a_recon' for t in manifest['tables']):
         manifest['tables'].append({'name': 'plugin_275b391c351a_recon', 'schema': 'public', 'scope': 'book'})
     manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + '\n')
@@ -301,10 +322,6 @@ function sharedCardWorkspace(host) {
 '''
 
 RECORDS_PANE = r'''
-  function groupBankDate(g){const snaps=(g.bank_snapshot||[]).map(t=>t.tx_date).filter(Boolean).sort();if(snaps.length)return snaps[0];return (g.bank||[]).map(id=>txMap.get(id)?.tx_date).filter(Boolean).sort()[0]||'';}
-  function groupPeriods(g){const snaps=[...new Set((g.entry_snapshot||[]).map(e=>e.period).filter(Boolean))];if(snaps.length)return snaps.join('、');return [...new Set((g.entries||[]).map(id=>entryMap.get(id)?.period).filter(Boolean))].join('、');}
-  function groupBooks(g){const list=(Array.isArray(g.books)?g.books:[]).filter(b=>b&&Number.isSafeInteger(b.book_id)).map(b=>({book_id:b.book_id,name:bookMap.get(b.book_id)?.name||String(b.book_id),amount_cents:Number.isSafeInteger(b.amount_cents)?b.amount_cents:null}));if(list.length)return list;return [{book_id:g.book_id,name:bookMap.get(g.book_id)?.name||String(g.book_id),amount_cents:Number.isSafeInteger(g.amount_cents)?g.amount_cents:null}];}
-  function groupRow(g,canRevoke){const can=Array.isArray(D.can_write_books),locked=can&&!D.can_write_books.includes(g.book_id),books=groupBooks(g);return `<div class="scv-group"><span>${books.map(b=>esc(b.name)).join(' + ')} · ${(g.bank||[]).length} 笔银行 ↔ ${(g.entries||[]).length} 笔账面 <span class="scv-tag ${g.stale?'scv-tag-red':'scv-tag-green'}">${g.stale?'来源已变化，待复核':'合计 '+cash(g.amount_cents)}</span><span class="scv-subline">${books.length>1?'分账 '+books.map(b=>esc(b.name)+' '+cash(b.amount_cents)).join(' · ')+' · ':''}${esc((g.created_at||'').slice(0,10))} · 银行 ${esc(groupBankDate(g))} · 账面 ${esc(groupPeriods(g))}</span></span>${canRevoke?button('撤销本组','revoke',`data-group="${g.id}"`,locked):''}</div>`;}
   function recordsPane() {const active=state.groups||[],revoked=(D.history||[]).filter(g=>!g.active);
     const bank=active.reduce((n,g)=>n+(g.bank||[]).length,0),entries=active.reduce((n,g)=>n+(g.entries||[]).length,0);
     return `<div class="scv-toolbar"><div><h2>已保存的核对记录</h2><p class="scv-subline">银行交易与账面分录的连接关系 · 跨月关联 · 刷新后保留</p></div><span class="scv-small scv-muted">${active.length} 组生效 · 覆盖 ${bank} 笔银行 / ${entries} 笔账面</span></div><section class="scv-panel" aria-label="生效中的核对组"><div class="scv-panel-head"><h2>生效中</h2><span class="scv-small scv-muted">撤销后两侧恢复待核对，原始资料与凭证保留</span></div>${active.length?active.map(g=>groupRow(g,true)).join(''):'<div class="scv-panel-body"><div class="scv-empty">还没有保存过核对记录。在「对账工作台」核实两侧对应关系后确认，这里会留下可追溯的记录。</div></div>'}</section>${revoked.length?`<section class="scv-panel" style="margin-top:12px" aria-label="已撤销的核对组"><div class="scv-panel-head"><h2>已撤销</h2><span class="scv-small scv-muted">原始资料与凭证保留</span></div>${revoked.map(g=>groupRow(g,false)).join('')}</section>`:''}`;}
@@ -323,7 +340,9 @@ LIVE_EVENTS = r'''
     months.splice(0,months.length,...D.months.map(m=>m.month));ledgerChoices.splice(0,ledgerChoices.length,...D.ledger.months.map(m=>m.month));latestMonth=months.at(-1);
     state.groups=D.groups||[];state.owners.clear();
     for(const id of state.selectedBank)if(!txMap.has(id)||txGroup(id))state.selectedBank.delete(id);
-    for(const id of state.selectedEntries)if(!entryMap.has(id)||entryGroup(id))state.selectedEntries.delete(id);
+    // 容缺组的分录**留在选择里**（2.9.7 起）：它是待补流水的账面，
+    // 补到的流水要接着它确认。
+    for(const id of state.selectedEntries){const held=entryGroup(id);if(!entryMap.has(id)||(held&&!partialGroup(held)))state.selectedEntries.delete(id);}
   }
   // 写完之后**不再重拉整个工作台** —— 那份要 0.9 MB、一次往返一秒多，
   // 而「确认核对」本来就已经在服务器上算过一次工作台了。服务器把这一组
@@ -391,8 +410,11 @@ LIVE_EVENTS = r'''
     if(action==='resolve-owner'){saveOwner(control.dataset.id,control.dataset.book);return;}
     if(action==='confirm'){
       const v=verdict();if(!v.ok){setMessage(v.text,true);render();return;}
-      liveWrite(()=>host.api.post(`/cards/${D.card.id}/reconciliations`,{bank:v.bank.map(t=>t.id),entries:v.entries.map(e=>e.id),bank_snapshot:v.bank.map(bankSnapshot),entry_snapshot:v.entries.map(entrySnapshot)}),'核对组已保存；银行交易与账面分录已连接。',
-        result=>{const group=result&&result.group;if(!group)return;patchGroups([...(D.groups||[]),group]);state.selectedBank.clear();state.selectedEntries.clear();});
+      const note=state.diffNote.trim();
+      const body={bank:v.bank.map(t=>t.id),entries:v.entries.map(e=>e.id),bank_snapshot:v.bank.map(bankSnapshot),entry_snapshot:v.entries.map(entrySnapshot),note};
+      if(v.topup)body.group_id=v.topup.id;
+      liveWrite(()=>host.api.post(`/cards/${D.card.id}/reconciliations`,body),v.topup?'流水已补进容缺组；差额随之缩小。':v.offset?'已保存账面互抵；借贷分录已互相抵平。':v.diff!==0?'已保存容缺对应；差额与原因留在核对记录里。':'核对组已保存；银行交易与账面分录已连接。',
+        result=>{const group=result&&result.group;if(!group)return;patchGroups([...(D.groups||[]).filter(g=>Number(g.id)!==Number(group.id)),group]);state.selectedBank.clear();state.selectedEntries.clear();state.diffNote='';});
     }else if(action==='revoke')liveWrite(()=>host.api.delete(`/cards/${D.card.id}/reconciliations/${control.dataset.group}`),'关联已撤销；两侧恢复待核对，原始资料和确认历史保留。',
         result=>{const id=Number(control.dataset.group);patchGroups((D.groups||[]).filter(g=>Number(g.id)!==id));patchHistory(result&&result.group);});
     else if(action==='export-open'||action==='flow-export-open'){

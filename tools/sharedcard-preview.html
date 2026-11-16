@@ -212,7 +212,7 @@
     direction:'ALL',bankOrder:'asc',lane:'all',query:'',ledgerQuery:'',ledgerBook:'ALL',page:0,entryPage:0,
     selectedBank:new Set(),selectedEntries:new Set(),groups:[],owners:new Map(),focus:null,
     importOpen:false,showPeriods:false,message:'',error:false,nextGroup:1,
-    exportOpen:false,exportKind:'ledger',exportFrom:'',exportTo:'',
+    exportOpen:false,exportKind:'ledger',exportFrom:'',exportTo:'',diffNote:'',
     lineMonth:previousMonth(latestMonth)};
   const design = {layout:'columns',density:'compact'};
   const PAGE = 8;
@@ -228,6 +228,12 @@
   const sum = rows => rows.reduce((total,row)=>total+(Number.isSafeInteger(row.amount_cents)?row.amount_cents:0),0);
   const txGroup = id => state.groups.find(g=>g.bank.includes(id));
   const entryGroup = id => state.groups.find(g=>g.entries.includes(id));
+  // **容缺组 = 流水先对上、账面还差一截**（2.9.7 起）。
+  //
+  // 容缺是把**先到账的流水**暂时标记成已对上，**账面那一头没对完** ——
+  // 凭证还差一笔流水时，它就得留在「账面待核对」里，不能算已核对。
+  // 组里有差额就是没对完；差额归零才算真对上。
+  const partialGroup = g => Number.isSafeInteger(g?.diff_cents)&&g.diff_cents!==0;
   const ownerOf = tx => txGroup(tx.id)?.book_id??(state.owners.has(tx.id)?state.owners.get(tx.id):tx.owner_book_id);
   const ownerConflict = tx => tx.ownership==='CONFLICT'&&!state.owners.has(tx.id);
   // **归属跟着核对组分账走**（2026-11-02，用户定口径）——
@@ -265,6 +271,11 @@
     if(target===signed)return' · <span class="scv-amber">与所选合计等额</span>';
     if(Math.abs(target)===Math.abs(signed))return' · <span class="scv-red">等额但方向相反</span>';
     return'';}
+  // 容缺组里的分录：**账面还差流水**，标出来等补差。
+  function partialTag(e){
+    const g=entryGroup(e.id);if(!partialGroup(g))return'';
+    return ` · <span class="scv-amber">容缺 · ${g.diff_cents<0?'待补流水':'待补凭证'} ${cash(Math.abs(g.diff_cents))}</span>`;
+  }
   const toCents = value => {if(value===null||value===undefined)return null;const match=String(value).match(/^(-?)(\d+)(?:\.(\d{1,2}))?$/);return match?(match[1]?-1:1)*(Number(match[2])*100+Number((match[3]||'').padEnd(2,'0'))):null;};
   function previousMonth(month) { const [y,m]=month.split('-').map(Number),i=y*12+m-2;return `${Math.floor(i/12)}-${String(i%12+1).padStart(2,'0')}`; }
   function inheritedScope() { const basis=state.bankMonth?[state.bankMonth]:months;return [...new Set(basis.flatMap(m=>state.policy==='same'?[m]:state.policy==='both'?[previousMonth(m),m]:[previousMonth(m)]))].sort(); }
@@ -379,7 +390,9 @@
   }
   function availableEntries() {
     const picked=pickedBank(),amount=sum(picked),amounts=new Set(picked.map(t=>t.amount_cents));const query=state.ledgerQuery.trim().toLowerCase();
-    return D.entries.filter(e=>inLedgerScope(e)&&!entryGroup(e.id)&&(state.ledgerBook==='ALL'||e.book_id===Number(state.ledgerBook))&&
+    // **容缺组的分录留在待核对里**（2.9.7 起）：账面还差一笔流水时，
+    // 它没对上 —— 等补差的流水到了，接回原组，差额随之缩小。
+    return D.entries.filter(e=>inLedgerScope(e)&&(!entryGroup(e.id)||partialGroup(entryGroup(e.id)))&&(state.ledgerBook==='ALL'||e.book_id===Number(state.ledgerBook))&&
       (!query||[e.book_name,e.summary,e.voucher_no,e.amount].join(' ').toLowerCase().includes(query)))
       .sort((a,b)=>Number(state.selectedEntries.has(b.id))-Number(state.selectedEntries.has(a.id))||
         Number(b.amount_cents===amount)-Number(a.amount_cents===amount)||Number(amounts.has(b.amount_cents))-Number(amounts.has(a.amount_cents))||
@@ -389,7 +402,7 @@
     const entries=availableEntries(),last=Math.max(0,Math.ceil(entries.length/PAGE)-1);state.entryPage=Math.min(state.entryPage,last);
     const picked=pickedBank(),target=picked.reduce((n,t)=>n+signedTx(t),0);const sourceCount=new Map();
     for(const tx of D.transactions.filter(t=>!state.bankMonth||t.tx_date?.startsWith(state.bankMonth)))if(!txGroup(tx.id))for(const e of exactCandidates(tx))sourceCount.set(e.id,(sourceCount.get(e.id)||0)+1);
-    return `<div class="scv-table-wrap"><table aria-label="账面待核对分录"><thead><tr><th class="scv-pick">选择</th><th>账套 / 凭证日期</th><th>摘要 / 凭证</th><th class="scv-td-number">金额</th></tr></thead><tbody>${entries.length?entries.slice(state.entryPage*PAGE,(state.entryPage+1)*PAGE).map(e=>`<tr data-entry="${e.id}" data-selected="${state.selectedEntries.has(e.id)}"><td class="scv-pick"><input type="checkbox" class="cursor-interaction" data-entry-pick="${e.id}" aria-label="选择账面 ${esc(e.book_name)} ${e.voucher_date} ${e.voucher_no} ${e.amount}"${state.selectedEntries.has(e.id)?' checked':''}></td><td class="scv-date-cell">${link(esc(e.book_name),'filter-book',`data-book="${e.book_id}"`)}<span class="scv-subline scv-number">${esc(e.voucher_date)}</span></td><td class="scv-summary-cell">${link(esc(e.summary),'entry-work',`data-entry-id="${e.id}"`)}<span class="scv-subline">${esc(e.voucher_no)} · ${esc(e.subject_code)}${e.voucher_status!=='POSTED'?' · <span class="scv-amber">未记账</span>':''}${entryTag(target,e)}${(sourceCount.get(e.id)||0)>1?' · <span class="scv-red">'+sourceCount.get(e.id)+' 笔流水有同额候选</span>':''}</span></td><td class="scv-td-number ${e.direction==='DEBIT'?'scv-green':''}">${e.direction==='DEBIT'?'+':'−'}${fmt(e.amount)}<span class="scv-subline">本账余额 ${cash(e.book_balance_cents??null)}</span></td></tr>`).join(''):'<tr><td colspan="4"><div class="scv-empty">当前账面范围内没有相应分录。<p>可调整期间或账套；没有关联不直接认定漏记。</p></div></td></tr>'}</tbody></table></div>${pagination(entries.length,state.entryPage,'entry','entry-export')}`;
+    return `<div class="scv-table-wrap"><table aria-label="账面待核对分录"><thead><tr><th class="scv-pick">选择</th><th>账套 / 凭证日期</th><th>摘要 / 凭证</th><th class="scv-td-number">金额</th></tr></thead><tbody>${entries.length?entries.slice(state.entryPage*PAGE,(state.entryPage+1)*PAGE).map(e=>`<tr data-entry="${e.id}" data-selected="${state.selectedEntries.has(e.id)}"><td class="scv-pick"><input type="checkbox" class="cursor-interaction" data-entry-pick="${e.id}" aria-label="选择账面 ${esc(e.book_name)} ${e.voucher_date} ${e.voucher_no} ${e.amount}"${state.selectedEntries.has(e.id)?' checked':''}></td><td class="scv-date-cell">${link(esc(e.book_name),'filter-book',`data-book="${e.book_id}"`)}<span class="scv-subline scv-number">${esc(e.voucher_date)}</span></td><td class="scv-summary-cell">${link(esc(e.summary),'entry-work',`data-entry-id="${e.id}"`)}<span class="scv-subline">${esc(e.voucher_no)} · ${esc(e.subject_code)}${e.voucher_status!=='POSTED'?' · <span class="scv-amber">未记账</span>':''}${partialTag(e)}${entryTag(target,e)}${(sourceCount.get(e.id)||0)>1?' · <span class="scv-red">'+sourceCount.get(e.id)+' 笔流水有同额候选</span>':''}</span></td><td class="scv-td-number ${e.direction==='DEBIT'?'scv-green':''}">${e.direction==='DEBIT'?'+':'−'}${fmt(e.amount)}<span class="scv-subline">本账余额 ${cash(e.book_balance_cents??null)}</span></td></tr>`).join(''):'<tr><td colspan="4"><div class="scv-empty">当前账面范围内没有相应分录。<p>可调整期间或账套；没有关联不直接认定漏记。</p></div></td></tr>'}</tbody></table></div>${pagination(entries.length,state.entryPage,'entry','entry-export')}`;
   }
   function verdict() {
     // 两侧的合计都按**带符号**算：银行 −5,000 与账面 +5,000 的差额是 −10,000，
@@ -398,30 +411,59 @@
     const bankTotal=bank.reduce((n,t)=>n+signedTx(t),0),entryTotal=entries.reduce((n,e)=>n+signedEntry(e),0);
     const diff=bankTotal-entryTotal;
     const base={bankTotal,entryTotal,diff,ok:false,bank,entries};
-    if(!bank.length||!entries.length)return {...base,text:'选择银行交易和账面分录；月度汇总可一次选择多笔到账。'};
+    if(!entries.length)return {...base,text:'选择账面分录；银行交易可以留空做账面互抵。'};
     if(bank.some(t=>!Number.isSafeInteger(t.amount_cents)||t.amount_cents<=0)||entries.some(e=>!Number.isSafeInteger(e.amount_cents)||e.amount_cents<=0))return {...base,text:'含金额不明或非正金额，请先核实原始数据。'};
-    if(bank.some(t=>txGroup(t.id))||entries.some(e=>entryGroup(e.id)))return {...base,text:'已有有效核对组占用了所选项目，请先撤销原核对。'};
+    // **容缺组补流水**（2.9.7 起）：账面还差流水的分录留在待核对里，
+    // 补到的流水接回**原来那一组**，差额随之缩小 —— 撤销重建会把
+    // 已经对上的那几十笔流水也打回待核对，等于白做一遍。
+    const held=entries.map(e=>entryGroup(e.id)).filter(Boolean);
+    if(bank.some(t=>txGroup(t.id))||held.some(g=>!partialGroup(g)))return {...base,text:'已有有效核对组占用了所选项目，请先撤销原核对。'};
+    if(held.length){
+      if(held.length>1)return {...base,text:'一次只能补一个容缺组，请分开处理。'};
+      if(entries.some(e=>!entryGroup(e.id)))return {...base,text:'容缺组补流水只能补流水；新凭证请另建核对组。'};
+      const target=held[0];
+      if(!bank.length)return {...base,text:'请选择补到的银行交易，再确认补进这个容缺组。'};
+      if(bank.some(t=>t.direction!==target.direction))return {...base,text:'收入和支出必须分开核对，不能净额抵平。'};
+      if(bank.some(t=>t.has_legacy_voucher))return {...base,text:'所选项目有历史制证状态，需要先核实既有凭证关联。'};
+      if(bank.some(ownerConflict))return {...base,text:'所选交易存在归属冲突，请先查看来源并选择归属。'};
+      const add=bank.reduce((n,t)=>n+Math.abs(t.amount_cents),0),after=target.diff_cents+add;
+      return {...base,topup:target,diff:after,ok:true,text:`补流水到容缺组 · 本次补 ${cash(add)} · 补后差额 ${cash(after)} · ${bank.length} 笔银行交易${after===0?'；差额归零，这一组就算真正对上了。':'。'}`};
+    }
+    const books=[...new Set(entries.map(e=>e.book_id))];
+    if(entries.some(e=>!e.reference_ok)||books.some(b=>!D.can_write_books.includes(b)))return {...base,text:'所选分录缺少唯一标识或没有账套写权限，不能确认。'};
+    if(entries.some(e=>!inLedgerScope(e)))return {...base,text:'有已选分录不在当前查找范围，请重新选择。'};
+    // **账面互抵**（2.9.4 起）：一借一贷本来就不经过银行（一本账少记、另一本
+    // 多记，互相抵平）。不选流水时只认「借贷都有且合计相等」，不允许留差额。
+    if(!bank.length){
+      const debit=entries.filter(e=>e.direction==='DEBIT').reduce((n,e)=>n+e.amount_cents,0);
+      const credit=entries.filter(e=>e.direction==='CREDIT').reduce((n,e)=>n+e.amount_cents,0);
+      if(!debit||!credit||debit!==credit)return {...base,text:'账面互抵要求借方合计等于贷方合计，且借贷两方都有分录。'};
+      const shares=books.map(id=>({book_id:id,name:bookMap.get(id)?.name||String(id),amount:entries.filter(e=>e.book_id===id).reduce((n,e)=>n+e.amount_cents,0)})).sort((a,b)=>b.amount-a.amount||a.book_id-b.book_id);
+      return {...base,books:shares,offset:true,ok:true,text:`账面互抵 · 借方 ${cash(debit)} = 贷方 ${cash(credit)} · ${entries.length} 笔分录 · ${shares.map(b=>b.name).join(' + ')}。确认前请核实两笔业务确实互相抵平。`};
+    }
     if(bank.some(t=>t.has_legacy_voucher))return {...base,text:'所选项目有历史制证状态，需要先核实既有凭证关联。'};
     if(bank.some(ownerConflict))return {...base,text:'所选交易存在归属冲突，请先查看来源并选择归属。'};
     const direction=bank[0].direction;
-    if(bank.some(t=>t.direction!==direction)||entries.some(e=>e.direction!==(direction==='IN'?'DEBIT':'CREDIT')))return {...base,text:'核对组须同收付方向，收入与支出不能净额抵平。'};
+    if(bank.some(t=>t.direction!==direction))return {...base,text:'核对组须同收付方向，收入与支出不能净额抵平。'};
+    // **分录侧按净额算**（2.9.6 起）：调账分录与真实付款常在同一组里反向
+    // 抵掉一部分（银行只认领差额），净额与收付方向相反就是选错了。
+    if(!entryTotal||Math.sign(entryTotal)!==Math.sign(bankTotal))return {...base,text:'所选账面净额与收付方向相反，请核对后再选。'};
     // **一组可以跨账套**（1.5.0 起）：一段银行到账可以同时对应几本账的凭证 ——
     // 共享卡被多个账套共用时，门店 A 的结算里可能含着门店 B 的刷单收入，
     // 两本账各自记各的那一部分。约束只剩两条：每条分录都要有唯一标识、
-    // 每本账都要有写权限；两侧合计必须相等（等额，不按金额硬拆）。
-    const books=[...new Set(entries.map(e=>e.book_id))];
-    if(entries.some(e=>!e.reference_ok)||books.some(b=>!D.can_write_books.includes(b)))return {...base,text:'所选分录缺少唯一标识或没有账套写权限，不能确认。'};
+    // 每本账都要有写权限。
+    // **2.9.0 起允许容缺**：两侧合计可以不等（提前记账、流水次月才到），
+    // 但差额必须写明原因 —— 不写原因就不许确认，免得差额悄悄留在库里。
     if(bank.some(t=>ownerOf(t)&&!books.includes(ownerOf(t))))return {...base,text:'账面账套与既有归属不一致，请先核实归属。'};
-    if(entries.some(e=>!inLedgerScope(e)))return {...base,text:'有已选分录不在当前查找范围，请重新选择。'};
-    if(diff!==0)return {...base,text:'两侧金额尚有差额，保留待核对；不按差额自动补凭证。'};
+    if(diff!==0&&!state.diffNote.trim())return {...base,text:'两侧金额有差额。可以容缺对应，但请先写明差额原因（例如流水次月才到）。'};
     const shares=books.map(id=>({book_id:id,name:bookMap.get(id)?.name||String(id),amount:Math.abs(entries.filter(e=>e.book_id===id).reduce((n,e)=>n+signedEntry(e),0))})).sort((a,b)=>b.amount-a.amount||a.book_id-b.book_id);
-    return {...base,books:shares,ok:true,text:`两侧合计一致 · ${bank.length} 笔银行交易 ↔ ${entries.length} 笔账面分录 · ${shares.map(b=>b.name).join(' + ')}。确认前请核实业务对应。`};
+    return {...base,books:shares,ok:true,text:`${diff===0?'两侧合计一致':'容缺对应 · 差额 '+cash(diff)} · ${bank.length} 笔银行交易 ↔ ${entries.length} 笔账面分录 · ${shares.map(b=>b.name).join(' + ')}。确认前请核实业务对应。`};
   }
-  function actionBar() {const v=verdict();return `<div class="scv-actionbar"><div class="scv-selection-sums"><div><span>银行侧 · ${v.bank.length} 笔</span><strong>${cash(v.bankTotal)}</strong></div><div><span>账面侧 · ${v.entries.length} 笔</span><strong>${cash(v.entryTotal)}</strong></div><div><span>差额</span><strong class="${v.bank.length&&v.entries.length?(v.diff===0?'scv-green':'scv-red'):''}">${cash(v.diff)}</strong></div></div>${v.books&&v.books.length>1?`<div class="scv-selection-sums">${v.books.map(b=>`<div><span>${esc(b.name)}</span><strong>${cash(b.amount)}</strong></div>`).join('')}</div>`:''}<div class="scv-row">${link('清除选择','clear-selection')}${button('确认核对（本页）','confirm','',!v.ok,true)}</div>${v.bank.length||v.entries.length?`<details style="width:100%"><summary class="scv-small cursor-interaction">查看全部已选明细（包含跨页 / 跨月项目）</summary><div class="scv-source-list">${v.bank.map(t=>`<div>银行 · ${t.tx_date} · ${t.direction==='IN'?'收入 +':'支出 −'}${fmt(t.amount)} · ${esc(ownershipLabel(t))}<span class="scv-subline">${esc(t.purpose||t.summary)} · ${t.sources.length} 份来源</span></div>`).join('')}${v.entries.map(e=>`<div>账面 · ${esc(e.book_name)} · ${e.voucher_date} ${esc(e.voucher_no)} · ${e.direction==='DEBIT'?'借方 +':'贷方 −'}${fmt(e.amount)}<span class="scv-subline">${esc(e.summary)} · 账面期间 ${e.period} · ${e.voucher_status==='POSTED'?'已记账':'未记账'}</span></div>`).join('')}</div></details>`:''}<div class="scv-validation" role="status" aria-live="polite">${esc(v.text)}</div></div>`;}
+  function actionBar() {const v=verdict(),gap=!v.topup&&v.bank.length&&v.entries.length&&v.diff!==0,add=v.topup?v.bank.reduce((n,t)=>n+Math.abs(t.amount_cents),0):0;return `<div class="scv-actionbar"><div class="scv-selection-sums"><div><span>银行侧 · ${v.bank.length} 笔</span><strong>${cash(v.bankTotal)}</strong></div><div><span>账面侧 · ${v.entries.length} 笔</span><strong>${cash(v.entryTotal)}</strong></div><div><span>差额</span><strong class="${v.bank.length&&v.entries.length?(v.diff===0?'scv-green':'scv-red'):''}">${cash(v.diff)}</strong></div></div>${v.topup?`<div class="scv-selection-sums"><div><span>容缺组待补</span><strong>${cash(Math.abs(v.topup.diff_cents))}</strong></div><div><span>本次补入</span><strong>${cash(add)}</strong></div><div><span>补后差额</span><strong class="${v.diff===0?'scv-green':'scv-red'}">${cash(v.diff)}</strong></div></div>`:''}${v.books&&v.books.length>1?`<div class="scv-selection-sums">${v.books.map(b=>`<div><span>${esc(b.name)}</span><strong>${cash(b.amount)}</strong></div>`).join('')}</div>`:''}${gap?`<label class="scv-search" style="max-width:none"><input type="search" aria-label="容缺原因" data-field="diffNote" placeholder="容缺原因：例如流水次月才到 / 凭证已按月度汇总记" value="${esc(state.diffNote)}"></label>`:''}<div class="scv-row">${link('清除选择','clear-selection')}${button(v.topup?'补进容缺组':'确认核对（本页）','confirm','',!v.ok,true)}</div>${v.bank.length||v.entries.length?`<details style="width:100%"><summary class="scv-small cursor-interaction">查看全部已选明细（包含跨页 / 跨月项目）</summary><div class="scv-source-list">${v.bank.map(t=>`<div>银行 · ${t.tx_date} · ${t.direction==='IN'?'收入 +':'支出 −'}${fmt(t.amount)} · ${esc(ownershipLabel(t))}<span class="scv-subline">${esc(t.purpose||t.summary)} · ${t.sources.length} 份来源</span></div>`).join('')}${v.entries.map(e=>`<div>账面 · ${esc(e.book_name)} · ${e.voucher_date} ${esc(e.voucher_no)} · ${e.direction==='DEBIT'?'借方 +':'贷方 −'}${fmt(e.amount)}<span class="scv-subline">${esc(e.summary)} · 账面期间 ${e.period} · ${e.voucher_status==='POSTED'?'已记账':'未记账'}</span></div>`).join('')}</div></details>`:''}<div class="scv-validation" role="status" aria-live="polite">${esc(v.text)}</div></div>`;}
   function groupBankDate(g){const snaps=(g.bank_snapshot||[]).map(t=>t.tx_date).filter(Boolean).sort();if(snaps.length)return snaps[0];return (g.bank||[]).map(id=>txMap.get(id)?.tx_date).filter(Boolean).sort()[0]||'';}
   function groupPeriods(g){const snaps=[...new Set((g.entry_snapshot||[]).map(e=>e.period).filter(Boolean))];if(snaps.length)return snaps.join('、');return [...new Set((g.entries||[]).map(id=>entryMap.get(id)?.period).filter(Boolean))].join('、');}
   function groupBooks(g){const list=(Array.isArray(g.books)?g.books:[]).filter(b=>b&&Number.isSafeInteger(b.book_id)).map(b=>({book_id:b.book_id,name:bookMap.get(b.book_id)?.name||String(b.book_id),amount_cents:Number.isSafeInteger(b.amount_cents)?b.amount_cents:null}));if(list.length)return list;return [{book_id:g.book_id,name:bookMap.get(g.book_id)?.name||String(g.book_id),amount_cents:Number.isSafeInteger(g.amount_cents)?g.amount_cents:null}];}
-  function groupRow(g,canRevoke){const can=Array.isArray(D.can_write_books),locked=can&&!D.can_write_books.includes(g.book_id),books=groupBooks(g);return `<div class="scv-group"><span>${books.map(b=>esc(b.name)).join(' + ')} · ${(g.bank||[]).length} 笔银行 ↔ ${(g.entries||[]).length} 笔账面 <span class="scv-tag ${g.stale?'scv-tag-red':'scv-tag-green'}">${g.stale?'来源已变化，待复核':'合计 '+cash(g.amount_cents)}</span><span class="scv-subline">${books.length>1?'分账 '+books.map(b=>esc(b.name)+' '+cash(b.amount_cents)).join(' · ')+' · ':''}${esc((g.created_at||'').slice(0,10))} · 银行 ${esc(groupBankDate(g))} · 账面 ${esc(groupPeriods(g))}</span></span>${canRevoke?button('撤销本组','revoke',`data-group="${g.id}"`,locked):''}</div>`;}
+  function groupRow(g,canRevoke){const can=Array.isArray(D.can_write_books),locked=can&&!D.can_write_books.includes(g.book_id),books=groupBooks(g),gap=Number.isSafeInteger(g.diff_cents)?g.diff_cents:0,net=g.direction==='MIXED',off=g.direction==='OFFSET';return `<div class="scv-group"><span>${books.map(b=>esc(b.name)).join(' + ')} · ${(g.bank||[]).length} 笔银行 ↔ ${(g.entries||[]).length} 笔账面 <span class="scv-tag ${g.stale?'scv-tag-red':gap||net||off?'scv-tag-amber':'scv-tag-green'}">${g.stale?'来源已变化，待复核':gap?'容缺 · 差额 '+cash(gap):off?'账面互抵':net?'净额调账 · '+cash(g.amount_cents):'合计 '+cash(g.amount_cents)}</span><span class="scv-subline">${books.length>1?'分账 '+books.map(b=>esc(b.name)+' '+cash(b.amount_cents)).join(' · ')+' · ':''}${gap||g.note?'银行 '+cash(g.amount_cents)+' / 账面 '+cash(g.entry_amount_cents)+' · ':''}${esc((g.created_at||'').slice(0,10))} · 银行 ${esc(groupBankDate(g))} · 账面 ${esc(groupPeriods(g))}${g.note?' · 原因 '+esc(g.note):''}</span></span>${canRevoke?button('撤销本组','revoke',`data-group="${g.id}"`,locked):''}</div>`;}
   function recordsPane() {const active=state.groups||[],revoked=(D.history||[]).filter(g=>!g.active);
     const bank=active.reduce((n,g)=>n+(g.bank||[]).length,0),entries=active.reduce((n,g)=>n+(g.entries||[]).length,0);
     return `<div class="scv-toolbar"><div><h2>已保存的核对记录</h2><p class="scv-subline">银行交易与账面分录的连接关系 · 跨月关联 · 刷新后保留</p></div><span class="scv-small scv-muted">${active.length} 组生效 · 覆盖 ${bank} 笔银行 / ${entries} 笔账面</span></div><section class="scv-panel" aria-label="生效中的核对组"><div class="scv-panel-head"><h2>生效中</h2><span class="scv-small scv-muted">撤销后两侧恢复待核对，原始资料与凭证保留</span></div>${active.length?active.map(g=>groupRow(g,true)).join(''):'<div class="scv-panel-body"><div class="scv-empty">还没有保存过核对记录。在「对账工作台」核实两侧对应关系后确认，这里会留下可追溯的记录。</div></div>'}</section>${revoked.length?`<section class="scv-panel" style="margin-top:12px" aria-label="已撤销的核对组"><div class="scv-panel-head"><h2>已撤销</h2><span class="scv-small scv-muted">原始资料与凭证保留</span></div>${revoked.map(g=>groupRow(g,false)).join('')}</section>`:''}`;}
@@ -602,7 +644,7 @@ function enhanceSharedCardSelects(root) {
     const field=target.dataset.field;if(!field||field==='query'||field==='ledgerQuery')return;state[field]=target.value;state.page=0;state.entryPage=0;if(field==='policy'||field==='bankMonth')applyScope();render();saveState();
   });
   root.addEventListener('input',event=>{
-    const input=event.target,field=input.dataset.field;if(field!=='query'&&field!=='ledgerQuery')return;
+    const input=event.target,field=input.dataset.field;if(field!=='query'&&field!=='ledgerQuery'&&field!=='diffNote')return;
     const position=input.selectionStart;state[field]=input.value;state.page=0;state.entryPage=0;render();const next=root.querySelector(`[data-field="${field}"]`);next.focus();if(position!==null)try{next.setSelectionRange(position,position);}catch{}
   });
   restore(window.openai?.widgetState?.privateContent);render();
