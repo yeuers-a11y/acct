@@ -14,6 +14,110 @@
 
 ---
 
+## 2026-11-16 · 生产机 43.138.178.174（MCP 取数默认含未记账、工具面 18→14；共享卡对账单只传一次：`a7a7a2b`）
+
+**上的是什么**：宿主后端 + 前端整包，从 `88b95b1` 起 10 个提交；
+**没有迁移、没有依赖变化**（schema 发布前后都是 `0059_mcp_propose_default_on`）。
+
+1. **MCP 取数默认含未记账**（`fa5733f`）：取凭证金额的四个工具
+   （`search_vouchers` / `ledger_balance` / `income_expense_trend` / `render_report`）
+   默认 `include_unposted=true` —— 当期通常还没结账，只读已记账会让 agent 第一次
+   调用就拿到缺一半的数。显式传 `status` 时以它为准；`coverage` 按真正生效的过滤写，
+   `completeness=FULL` 不再等于「都已入账」。**界面报表页、打印、Excel 导出与 REST
+   报表接口仍只看已记账**（用户 2026-11-16 拍板不动的那一半）。
+2. **MCP 入参认客户端转来的数字**（`fa5733f`）：金额、科目编码、纯数字幂等键与共享卡
+   交易号不再因为客户端把 `"12.78"` 转成 JSON 数字而被类型校验拒掉。金额归一拒绝
+   三位小数、NaN、千分位、货币符号等一切说不准的写法，上限 ±9999999999999.99 元。
+3. **资金线按整张卡**（`fa5733f`）：`get_fund_line` 收到登记在共享卡上的科目时自动改查
+   整张卡的流水线并在 `notes` 说明；`list_fund_sources` 由卡的 `members` 表达成员科目。
+4. **MCP 工具面 18 → 14**（`a7a7a2b`）：删掉 `latest_payment` / `check_period_payments` /
+   `get_shared_card_candidates` / `reconcile_shared_card` —— 它们都能由现有查询推出，
+   留着只是多一份要同步的口径。付款判据（对方是 1001/1002/1012 才算付了、负债类只是
+   计提、金额按整凭证合计）改写进 `INSTRUCTIONS` 与 `search_vouchers` 的工具描述。
+   **外部 agent 若还在调这四个工具，会收到「工具不存在」**。
+5. **共享卡对账单只传一次**（`b5f1f57`）：科目登记在共享卡上时，宿主落库后把同一份原件
+   登记到卡上（写桥 `call_plugin_write` 只给这一件事用，身份与准入跟网关同一套）；
+   解析前先问卡上有没有重叠期间，有就 400 挡下且本账套不落库；登记失败不回滚宿主那份，
+   在 `shared_card.synced=false` 里说明。台账把卡上那份以只读引用附在后面；断点计数
+   改按 `kind`（余额缺口 / 期初不衔接 / 期末不衔接 / 跨文件不衔接），文案「不连续」→
+   「余额断点」、「文件衔接」→「跨文件余额断点」。
+
+**版本**：`a7a7a2bb9d42603c306564f78c231dcfc2d64567`（分支 `master`，从 `88b95b1` 起
+10 个提交：`b5f1f57`、`ae9de06`（插件 2.9.7，已单独上线）、`d28ce99`、`e21ae79`、
+`fa5733f`、`dd6c750`、`275fdbb`、`a7a7a2b` 等）
+**产物**：本地构建，`dist-artifacts/release-a7a7a2bb9d42/`；三个归档双端 SHA256 通过，
+产物洁净性检查通过（418 / 332 / 35 个成员，无 AppleDouble）。
+
+| 产物 | 字节 | SHA256 |
+|---|---|---|
+| `cwq-backend-a7a7a2bb9d42.tar.gz` | 7,787,700 | `18df1a7fb3e79f023661fd304ba0d424346f85a12fa518e383384cdafe5c2d9d` |
+| `cwq-frontend-a7a7a2bb9d42.tar.gz` | 1,562,851 | `b3a5cdcdc9dba5e4d38d640fc738f44b68db1203bbf6edf4a698f1ebcf2ef319` |
+| `cwq-deploy-a7a7a2bb9d42.tar.gz` | 273,535 | `d5ff606845317d3bbfa410be6dfe091245152507667ce86d2e556da309935be9` |
+
+### 闸门（本地，全部在 `a7a7a2b` 上跑）
+
+| 闸门 | 结果 |
+|---|---|
+| 后端全量 pytest（`PLUGIN_ENABLED=false`，`-n 2`） | **4929 passed / 10 skipped**，exit 0（417.53s） |
+| 前端 `node --test tests/*.test.mjs` | **347 pass / 0 fail** |
+| 前端 `node tests/check_syntax.mjs` | 260 个文件通过 |
+| 前端 `npm run build` | 通过（brotli 预压缩 161 个文件） |
+| 文档三闸（regroup / toc / refs） | ✓ 44 章 / 目录全部命中 / 段号契约成立（重建后逐字未变） |
+| `deploy/tests/test_deploy.sh` 沙箱演练 | **368 通过 / 0 失败**，exit 0 |
+| `tools/check-artifact-clean.py` | 通过（manifest 与校验和自洽） |
+| `plugin-browser` | **未跑**：插件不在产物里（走管理页单独安装，生产已是 2.9.7） |
+| `docker` | **未跑**：要联网装依赖，离线环境跑不了 |
+| 发布前逐行比对生产与本地 `88b95b1` | ✅ 396 个同名文件 **0 处差异**（生产多 3 个 `.bak-*` 运维遗留，不在产物内），本地是生产的严格超集 |
+
+### 发布过程
+
+投放走「本地出产物 → scp → `ARTIFACT_DIR`」那条路（ARCHITECTURE §11.19.5）。
+目标机先复核 SHA256 与发布脚本（`dc235231…`，与现网逐字相同），再从产物里取发布脚本，
+`setsid` 脱离 SSH 会话跑，输出落盘 `/root/deploy-a7a7a2bb9d42.log`。
+
+| 时刻 | 事件 |
+|---|---|
+| 23:21:28 | 开始，取产物、校验和通过、脚本同版、回退辅助脚本就位 |
+| 23:21:28 | 备份当前版本 → `/www/wwwroot/acct.xins.live/.releases/20261116-232128` |
+| 23:21:32 | 锁文件与现网一致 —— **依赖没变**，venv 未改写 |
+| 23:21:34 | 备份数据库 → `…/20261116-232128/database-before-migration.sql`（58,989,704 字节） |
+| 23:21:36 | `schema 版本：0059_mcp_propose_default_on (head)`（与迁移前相同 ⇒ **迁移是空操作**） |
+| 23:21:37 | 启动预检通过；socket 由 `cwq-api.socket` 持有，重启期间 :8000 不断 |
+| 23:21:37 | 切后端与前端产物（`dist -> releases/dist-a7a7a2bb9d42-20261116-232128`） |
+| 23:21:43 | `/api/health` 应答 |
+| 23:21:44 | 前端在服务，且线上跑的就是这一版 |
+| 23:21:46 | 发布完成，**全程 18 秒** |
+
+### 上线后核对
+
+- `/api/health` **200**（公网与 127.0.0.1 各一次）；`cwq-api.service` 与 `cwq-api.socket` 都 **active**；
+  三个插件（periodic / reimburse / sharedcard）全 **READY**。
+- `runtime-config.js` version = **`a7a7a2bb9d42`**；入口从 `index-D-ExeC7l.js` 换成
+  **`index-ynutqbpW.js`**；`dist` 指向 `releases/dist-a7a7a2bb9d42-20261116-232128`。
+- `alembic` head 仍是 **`0059_mcp_propose_default_on`**（本次没有迁移）。
+- **MCP 工具面生产实测**：内省 `list_tools()` 恰为 **14** 个；四个取数工具的
+  `include_unposted` 默认值全为 **true**。
+- 账目平衡：分录借、贷合计各 **922,453,279.96**，**不平衡凭证 0**（20,558 张凭证 / 110,444 条分录）。
+- 发布窗口 nginx **0 条请求、0 个 502**；`journalctl -u cwq-api` 近 1 小时 **0 条 error / traceback / exception**。
+- 定时备份已启用（下次 2026-11-17 03:24）；最近一次备份 `db-2026-11-16.sql`（58,597,253 字节，非空 ✅）。
+
+### 已知问题 / 限制
+
+- **删掉的四个 MCP 工具对外是硬变化**：还在调 `latest_payment` / `check_period_payments` /
+  `get_shared_card_candidates` / `reconcile_shared_card` 的客户端会收到「工具不存在」，
+  需要按 `search_vouchers` 的 `counterparty_cash` + 两条资金线自己判。
+- **MCP 默认含未记账**只作用于 MCP；界面报表、打印、导出与 REST 报表仍只看已记账
+  （用户 2026-11-16 的决定，别顺手翻）。
+- **插件 2.9.7 已于 2026-11-15 单独上线**，本次产物里的 `plugins/com.cwq.sharedcard`
+  与生产已装的一致；本轮把配套的宿主侧（上传登记、只读引用、断点按 kind）一并带上去。
+- 金额归一上限按 JSON float 的 15 位有效数字定（±9999999999999.99 元），不是库里
+  `Numeric(20,2)` 的上界；超过它的金额会被拒（不是静默截断）。
+- 浏览器界面未做交互回归：本轮验证是纯函数单测 + 后端用例 + 生产数据核验。
+
+---
+
+---
+
 ## 2026-11-15 · 生产机 43.138.178.174（共享卡 2.9.7：容缺组分录留在待核对 + 可补流水；并修回被重复占用的 7 条分录）
 
 **上的是什么**：共享卡插件 `com.cwq.sharedcard` 2.9.6 → 2.9.7；
