@@ -14,6 +14,91 @@
 
 ---
 
+## 2026-11-17 · 生产机 43.138.178.174（去掉「这本账的数据已在别处发生变化」顶部提示条：`ea45d43`）
+
+**上的是什么**：宿主后端 + 前端整包，**2 个提交**（`c5f97c3` 删提示条、`ea45d43` 顺着改
+两处注释与一处方案要求）；**没有迁移、没有依赖变化**（schema 发布前后都是 `0059_mcp_propose_default_on`）。
+
+**这一版做了什么**（用户 2026-11-17：「帮我去掉这个提示……不要提示」）：
+
+- 删掉壳层 `<main>` 顶部那条 `el-alert`（模板）、`externalChangeNotice` 这个 ref、
+  MainLayout 里对 `EXTERNAL_CHANGE_EVENT` 的监听与 `onExternalChange`，以及随之变成死代码的
+  import 与 `.external-change-alert` 样式。
+- **只删提示，不删行为**。三件事都另有其主，逐条核过：只读页自动取新 —— 切回前台由
+  MainLayout 的 `refreshReadOnlyRoute` 派 `FOREGROUND_REFRESH_EVENT`（凭证/余额/总账/明细账/审计
+  五个页面订阅）；同浏览器其他标签页由 `main.js` 派两个事件并作废缓存；跨浏览器由
+  `useDataVersionWatch` 的版本轮询派同样两个事件。编辑页不被覆盖、保存时按服务端版本校验
+  —— 编辑路由不在「切回前台」白名单、不订阅这两个事件，保存自带乐观锁 `version`，409 走原有冲突提示。
+- 报表两页（`ReportList` / `ReportView`）仍订着 `EXTERNAL_CHANGE_EVENT` 自取数据，事件常量与派发点
+  一律保留。
+
+**代价（用户明确要的）**：编辑页在别处改了这本账时不再提前知道，要到保存撞 409、或回到只读页
+看到新数才知道。数据不丢、也不会被静默覆盖。
+
+**版本**：`ea45d43defb6762777fdadf09a09d9449fa40473`（分支 `master`）
+**产物**：本地构建，`dist-artifacts/release-ea45d43defb6/`；三个归档双端 SHA256 通过，
+产物洁净性检查通过（418 / 333 / 35 个成员）。
+
+| 产物 | 字节 | SHA256 |
+|---|---|---|
+| `cwq-backend-ea45d43defb6.tar.gz` | 7,802,171 | `a9eb273b288820abc1e64441b0f4fc153ff289dc82751e2243740abbe395009c` |
+| `cwq-frontend-ea45d43defb6.tar.gz` | 1,561,407 | `d77518079f952c0fe0ade13c794e27067393a354ccf495a705a1a489c063189b` |
+| `cwq-deploy-ea45d43defb6.tar.gz` | 273,535 | `924f035c01a8dcd6a666abb389c36a5f22e8a948558700b67c2494ee95fb52bb` |
+
+### 闸门（本地）
+
+| 闸门 | 结果 |
+|---|---|
+| 前端 `npm run test`（`node --test`） | **348 pass / 0 fail** |
+| 前端 `npm run build` | 通过（brotli 预压缩 162 个文件） |
+| 前端 `node tests/check_syntax.mjs` | 通过（261 个文件） |
+| 文档四闸（regroup / toc / refs / refs.test.mjs） | ✓ 重建后 `ARCHITECTURE.md` 逐字未变 / 目录 44 条全命中 / 段号契约成立 / `archdoc-refs.test.mjs` 7 pass |
+| `tools/check-artifact-clean.py` | 通过（manifest 与校验和自洽） |
+| 依赖图核对（谁还订 `EXTERNAL_CHANGE_EVENT`） | 3 路并行只读排查：壳层监听只用于显示提示，删掉不影响任何订阅者；报表两页、`main.js`、`useDataVersionWatch` 的派发/订阅全部保留 |
+| 后端全量 pytest | **未跑**：本轮**没有后端改动**（产物里的后端与 `d39742f` 逐字相同） |
+| `deploy/tests/test_deploy.sh` 沙箱演练 | **未跑**：发布脚本 `dc235231…` 与上一版逐字相同，上一版跑过 368 通过 |
+| `plugin-browser` / `docker` | **未跑**：插件不在产物里 / 离线装不了依赖 |
+
+### 发布过程
+
+投放走「本地出产物 → scp → `ARTIFACT_DIR`」那条路（ARCHITECTURE §11.19.5）。
+目标机先复核 SHA256 与发布脚本（`dc235231…`，与现网逐字相同），再从产物里取发布脚本，
+`setsid` 脱离 SSH 会话跑，输出落盘 `/root/deploy-ea45d43defb6.log`，退出码写
+`/root/deploy-ea45d43defb6.exit`（= **0**）。
+
+| 时刻 | 事件 |
+|---|---|
+| 17:16:20 | 开始，产物校验和通过、发布脚本与产物同版、回退辅助脚本就位 |
+| 17:16:20 | 备份当前版本 → `/www/wwwroot/acct.xins.live/.releases/20261117-171620` |
+| 17:16:28 | `schema 版本：0059_mcp_propose_default_on (head)`（与迁移前相同 ⇒ **迁移是空操作**） |
+| 17:16:35 | `/api/health` 应答 |
+| 17:16:36 | 前端在服务，且线上跑的就是这一版 |
+| 17:16:38 | 发布完成，**全程 18 秒** |
+
+### 上线后核对
+
+- `/api/health` **200**（公网 `acct.xins.live` 与 `127.0.0.1` 各一次）；`cwq-api.service` 与
+  `cwq-api.socket` 都 **active**；`runtime-config.js` version = **`ea45d43defb6`**。
+- **提示没了**：线上 `dist/` 全量搜「这本账的数据已在别处发生变化」与 `external-change-alert`
+  **0 命中**。
+- **事件还在**：`cwq:external-change` 仍出现在 `dist/assets/index-C9aUzRyb.js` 里 ——
+  只读页/报表页的自动取新不受影响。
+- 账目平衡：分录借、贷合计各 **1,110,572,651.89**，**不平衡凭证 0**（21,404 张凭证 /
+  112,751 条分录）。比 25 分钟前那次核对多 10 张凭证 / 25 条分录 / 73,347.00 元 ——
+  是用户这段时间自己在记账，本轮**没有后端改动**。
+- 发票三表：`invoice_batch` **26** / `invoice_record` **689**（与上一版一致）。
+- `journalctl -u cwq-api` 自 17:16 起 **0 条 error**；定时备份已启用（下次 2026-11-18 03:17），
+  最近一次备份 `db-2026-11-17.sql`（58,991,368 字节，非空 ✅）。
+
+### 已知问题 / 限制
+
+- **编辑页不再提前告知「别处改了这本账」**（用户明确要求）：到保存撞 409 冲突提示时才看见。
+- **后端全量 pytest、deploy 沙箱演练本轮未跑**（无后端改动、发布脚本与上一版逐字相同）。
+- **浏览器界面未做交互回归**：本机界面要登录、自动输入演示口令会被拦；本轮删的是模板里的一段
+  `el-alert`，构建产物已核对提示文字与样式类 0 命中，但**没人在浏览器里亲眼确认**它消失了。
+
+---
+
 ## 2026-11-17 · 生产机 43.138.178.174（发票导入：处理历史按**票的日期**归期，修正上一版的按上传时间：`d39742f`）
 
 **上的是什么**：宿主后端 + 前端整包，**1 个提交** `d39742f`；
