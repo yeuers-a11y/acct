@@ -54,7 +54,7 @@ onArchiveExpired(() => { session.exitArchivedMode({ toBooks: true }).catch(() =>
 onArchiveActivity((bookId) => session.touchArchiveActivity(bookId))
 
 // 别的标签页确认了一张 AI 提案（或改了这本账）：作废这本账的业务缓存，
-// 让**只读页**原地重取（不重挂），让**编辑页**只提示外部变化、不丢未保存的输入。
+// 让**只读页**原地重取（不重挂），**编辑页**不重挂、不丢未保存的输入。
 // 跨浏览器那条路走服务端版本轮询（见 composables/useDataVersionWatch.js）。
 onBookChanged((payload) => {
   const changedBookId = Number(payload?.bookId) || 0

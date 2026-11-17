@@ -16,7 +16,12 @@
 
 export const BOOK_CHANGE_CHANNEL = 'cwq:book-change'
 export const BOOK_CHANGE_STORAGE_KEY = 'cwq:book-change:last'
-/** 壳层收到外部变更后派发的事件：编辑页据此提示，不重挂、不丢稿。 */
+/**
+ * 外部变更事件：只读页 / 报表页据此**原地重取**，不重挂页面、不丢稿。
+ *
+ * 壳层曾把它显示成一条顶部提示条（用户 2026-11-17 要求去掉），事件本身保留 ——
+ * 报表页（ReportList / ReportView）订着它自取数据。
+ */
 export const EXTERNAL_CHANGE_EVENT = 'cwq:external-change'
 
 let outChannel = null
