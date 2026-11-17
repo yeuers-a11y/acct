@@ -984,7 +984,7 @@ class FundLineResult(McpResult):
     source_kind: str = Field(default="", description="资金卡类型：ACCOUNT=单账套账户 / SHARED_CARD=共享卡")
     source_id: str = Field(default="", description="资金卡稳定标识，来自 list_fund_sources")
     source_name: str = Field(default="", description="资金卡名称")
-    member_book_count: int = Field(default=0, description="组成这张资金卡的账套数")
+    member_book_count: int = Field(default=0, description="组成这张资金卡的**启用**成员账套数（停用成员不计）；单账套资金卡恒为 1")
     book_id: Optional[int] = Field(default=None, description="单账套资金卡所属账套 id")
     account_subject_id: Optional[int] = Field(default=None, description="单账套资金卡对应的科目 id")
     account_code: str = Field(default="", description="单账套资金卡对应的银行账户科目编码")
@@ -1020,14 +1020,14 @@ class FundSource(_Row):
     subject_year: Optional[int] = Field(default=None, description="单账套资金卡代表科目所属年度")
     has_statement: Optional[bool] = Field(default=None, description="普通账户是否导入过对账单；共享卡未统计时为 null")
     statement_note: str = Field(default="", description="普通账户：已导入对账单 / 未导入对账单")
-    member_book_count: int = Field(default=0, description="组成这张资金卡的账套数")
-    members: list[dict[str, Any]] = Field(default_factory=list, description="共享卡的成员账套与登记科目")
+    member_book_count: int = Field(default=0, description="组成这张资金卡的**启用**成员账套数（停用成员不计）；单账套资金卡恒为 1")
+    members: list[dict[str, Any]] = Field(default_factory=list, description="共享卡的**全部启用**成员账套与登记科目（停用成员不出现，也不按当前账套裁剪）")
 
 
 class FundSourceListResult(McpResult):
     """``list_fund_sources`` 的出参。"""
 
-    sources: list[FundSource] = Field(default_factory=list, description="当前账号可查询的资金卡")
+    sources: list[FundSource] = Field(default_factory=list, description="指定账套可查询的资金卡（普通账户 + 这本账是其启用成员的共享卡）")
     count: int = Field(default=0, description="资金卡数量")
 
 

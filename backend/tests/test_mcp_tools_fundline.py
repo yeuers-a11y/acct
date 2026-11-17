@@ -99,7 +99,7 @@ def _statement(db, book, account):
 def test_get_fund_line返回银行侧汇总断点和分页口径(db, book, ctx):
     account = _account(db, book)
     _statement(db, book, account)
-    sources = _call(detail.list_fund_sources, ctx=ctx)
+    sources = _call(detail.list_fund_sources, ctx=ctx, book_id=book.id)
     assert f"account:{book.id}:{account.id}" in [item["id"] for item in sources["sources"]]
     result = _call(detail.get_fund_line, ctx=ctx,
                    source_id=f"account:{book.id}:{account.id}", page=1, page_size=1)

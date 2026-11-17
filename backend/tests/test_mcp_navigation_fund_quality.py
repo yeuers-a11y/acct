@@ -39,7 +39,7 @@ def test_fund_sources_include_accounts_without_statements(db, book, principal, m
     account = _account(db, book)
     # 导航不能为了列账户把所有流水加载、去重和对账一遍。
     monkeypatch.setattr(detail.fundline, "account_line", lambda *a, **k: pytest.fail("扫描了资金线"))
-    result = call_tool("list_fund_sources", principal)
+    result = call_tool("list_fund_sources", principal, book_id=book.id)
     source = next(row for row in result["sources"] if row["subject_id"] == account.id)
     assert source["subject_name"] == "基本户"
     assert source["has_statement"] is False
@@ -47,7 +47,7 @@ def test_fund_sources_include_accounts_without_statements(db, book, principal, m
     assert source["account_no"] == ""
     account.active = False
     db.commit()
-    result = call_tool("list_fund_sources", principal)
+    result = call_tool("list_fund_sources", principal, book_id=book.id)
     assert all(row["subject_id"] != account.id for row in result["sources"])
 
 
@@ -65,7 +65,7 @@ def test_fund_sources_keep_statement_after_cross_year_rename(db, book, principal
                                                   Subject.year == 2027, Subject.code == account.code))
     new_account.code = "100299"
     db.commit()
-    sources = call_tool("list_fund_sources", principal)["sources"]
+    sources = call_tool("list_fund_sources", principal, book_id=book.id)["sources"]
     bank = [row for row in sources if row["kind"] == "ACCOUNT" and row["book_id"] == book.id]
     assert len(bank) == 1
     assert bank[0]["subject_id"] == new_account.id
@@ -74,14 +74,14 @@ def test_fund_sources_keep_statement_after_cross_year_rename(db, book, principal
     assert bank[0]["account_no"] == "62220001"
     new_account.active = False
     db.commit()
-    sources = call_tool("list_fund_sources", principal)["sources"]
+    sources = call_tool("list_fund_sources", principal, book_id=book.id)["sources"]
     assert not [row for row in sources if row["kind"] == "ACCOUNT" and row["book_id"] == book.id]
 
 
 def test_fund_sources_metadata_and_descending_page(db, book, principal):
     account = _account(db, book)
     _statement(db, book, account)
-    sources = call_tool("list_fund_sources", principal)["sources"]
+    sources = call_tool("list_fund_sources", principal, book_id=book.id)["sources"]
     source = next(row for row in sources if row["subject_id"] == account.id)
     assert source["has_statement"] is True
     assert source["subject_name"] == "基本户"

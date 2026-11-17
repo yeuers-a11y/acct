@@ -426,7 +426,7 @@ cd backend && .venv/bin/python scripts/data_health_check.py
 | 分组 | 工具 |
 | --- | --- |
 | 导航 | `list_books`、`list_periods`、`find_subjects`、`accounting_context` |
-| 明细 | `search_vouchers`、`ledger_balance`、`list_fund_sources`、`get_fund_line` |
+| 明细 | `search_vouchers`、`ledger_balance`、`list_fund_sources`（`book_id` 必填）、`get_fund_line` |
 | 分析 | `income_expense_trend`、`render_report` |
 | 共享卡账面 | `get_shared_card_ledger_line`（银行侧用 `get_fund_line`，两侧由 agent 自己逐笔比） |
 | 普通账户账面 | `get_account_ledger_line`（与共享卡账面侧同一套字段，余额带符号 `book_balance`） |
@@ -467,8 +467,12 @@ notes 里会写明「预计余额 / 草稿口径的预计报表」，别当定�
 `group_limit`（默认 50）组、可用 `group_page` 翻页，而 `group_total` 与
 `group_totals` 始终是**全部分组**的合计。`ledger_balance` 传
 `group_by_period=true` 可一次拿到窗口内每一期的期初/借方/贷方/期末。
-`list_fund_sources` 完整列出启用中的普通账套 1002 末级银行科目与跨账套共享卡，
-无对账单的普通账户标记 `has_statement=false`，不再从账户清单消失；科目名与所属年度明确返回。
+`list_fund_sources` 必须传 `book_id`：只列**这一本账**的资金卡 —— 启用中的 1002 末级
+银行科目（无对账单的标记 `has_statement=false`，不再从账户清单消失），以及「这本账是它的
+**启用**成员」的跨账套共享卡；命中后 `members` 完整列出全部启用成员（不裁剪），
+`member_book_count` 也按启用成员计，停用成员既不命中也不展示。`book_id` 没有访问权限时
+报 `forbidden`，**不返回空列表**（空列表会被读成「这本账没有资金卡」）。
+科目名与所属年度明确返回。
 `get_fund_line` 按资金卡返回跨对账单的连续资金线，可用 `order=desc` 查最近交易；
 分页或倒序不改变全范围余额链。资金线合并可证明的重复来源，并把余额断点与无法校验项
 定位到来源文件、原行号和差额。流水 `POSTED` 仅表示已关联凭证，不代表凭证已记账。

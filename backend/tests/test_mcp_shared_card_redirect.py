@@ -166,7 +166,7 @@ def test_插件不可用时退回单科目口径(ctx, db, book, account, monkeyp
 def test_资金源清单不再单列卡成员的科目(ctx, db, book, account, monkeypatch):
     monkeypatch.setattr(sharedcard, "_call", _fake_plugin(book.id))
 
-    out = _call(detail.list_fund_sources, ctx=ctx)
+    out = _call(detail.list_fund_sources, ctx=ctx, book_id=book.id)
     sources = out["sources"]
 
     ids = {item["id"] for item in sources}

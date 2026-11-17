@@ -373,6 +373,7 @@ def test_资金卡清单按活科目识别_改编码后账户不消失(db, book,
     db.commit()
 
     body = call_tool("list_fund_sources",
-                     make_principal(admin_user.id, admin_user.username))
+                     make_principal(admin_user.id, admin_user.username),
+                     book_id=book.id)
     ids = [source["id"] for source in body["sources"]]
     assert f"account:{book.id}:{account.id}" in ids, body

@@ -7883,7 +7883,7 @@ public_api.data_read → Table(name, metadata, autoload_with=engine)   # 每次�
 
 | MCP 工具 | 读什么 |
 |---|---|
-| `list_fund_sources` | 当前账号可见的卡（含成员账套） |
+| `list_fund_sources` | 指定账套可见的卡（`book_id` 必填；共享卡按**启用**成员命中，成员全列） |
 | `get_fund_line` | **银行侧**连续资金线（多份文件重叠的同一笔已合并成一笔） |
 | `get_shared_card_ledger_line` | **账面侧**资金线（各成员账套登记科目上的逐笔分录与余额） |
 

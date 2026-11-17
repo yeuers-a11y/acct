@@ -90,7 +90,6 @@ from app.mcp.caliber import (
     subject_dict,
 )
 from app.mcp.coverage import coverage_note, voucher_coverage
-from app.mcp.auth import accessible_books
 from app.mcp.errors import McpBadRequest, McpForbiddenError, McpInternalError, McpNotFoundError, McpNotSupportedError
 from app.mcp.schemas import (
     AccountLedgerLineResult,
@@ -1529,10 +1528,13 @@ def _redirect_to_shared_card(ctx, card, *, month, page, page_size, order,
 
 
 _DESC_FUND_SOURCES = (
-    "列出当前账号可查的完整银行账户清单：普通账套的启用中 1002 末级科目按单成员卡列出，"
-    "has_statement=false 表示未导入对账单，不表示没有账户或没有收支。"
-    "共享卡按跨账套资金卡列出，登记在共享卡上的科目只在卡条目的 members 里出现，"
-    "不再单独列成普通账户。将返回的 id 传给 get_fund_line。"
+    "列出**指定账套**（book_id 必填）可用的完整银行账户清单：这本账启用中的 1002 末级科目"
+    "按单成员卡列出，has_statement=false 表示未导入对账单，不表示没有账户或没有收支。"
+    "共享卡只列出「这本账是它的**启用**成员」的卡；卡条目的 members 完整列出**全部启用成员**"
+    "（不裁剪成本账那一条），member_book_count 也按启用成员计；停用成员既不参与命中也不展示。"
+    "登记在共享卡上的科目只在卡条目的 members 里出现，不再单独列成普通账户。"
+    "book_id 没有访问权限时直接报错，不会返回空列表（空列表会被读成「这本账没有资金卡」）。"
+    "将返回的 id 传给 get_fund_line。"
 )
 
 _DESC_FUND_LINE = (
@@ -1659,7 +1661,8 @@ def get_fund_line(
             source_kind="SHARED_CARD", source_id=source_id,
             source_name=card.get("name") or "",
             member_book_count=len({member.get("book_id") for member in members
-                                   if member.get("book_id") is not None}),
+                                   if member.get("book_id") is not None
+                                   and member.get("enabled", True)}),
             bank_name=card.get("bank_name") or "", bank_account_no=card.get("account_no") or "",
             from_date=(payload.get("scope") or {}).get("from_date") or "",
             to_date=(payload.get("scope") or {}).get("to_date") or "",
@@ -1980,34 +1983,33 @@ def get_account_ledger_line(
     name="list_fund_sources",
     description=_DESC_FUND_SOURCES,
 )
-def list_fund_sources(ctx: Context) -> FundSourceListResult:
-    """列出普通银行账户与跨账套共享卡组成的统一资金卡清单。"""
+def list_fund_sources(ctx: Context, book_id: BookId) -> FundSourceListResult:
+    """列出指定账套可用的普通银行账户与跨账套共享卡组成的统一资金卡清单。"""
     tc = current_tool_context(ctx)
-    books = accessible_books(tc.db, tc.principal)
-    book_ids = [book.id for book, _role in books]
-    subjects = []
-    statements = []
-    if book_ids:
-        subjects = list(tc.db.scalars(
-            select(Subject).where(
-                Subject.book_id.in_(book_ids),
-                or_(*[Subject.code.startswith(prefix) for prefix in CASH_SUBJECT_PREFIXES]),
-            ).order_by(Subject.book_id, Subject.code, Subject.year.desc(), Subject.id.desc())
-        ).all())
-        statements = tc.db.scalars(select(BankStatement).where(
-            BankStatement.book_id.in_(book_ids))).all()
+    book = require_book(tc, book_id)
+    subjects = list(tc.db.scalars(
+        select(Subject).where(
+            Subject.book_id == book_id,
+            or_(*[Subject.code.startswith(prefix) for prefix in CASH_SUBJECT_PREFIXES]),
+        ).order_by(Subject.code, Subject.year.desc(), Subject.id.desc())
+    ).all())
+    statements = tc.db.scalars(select(BankStatement).where(
+        BankStatement.book_id == book_id)).all()
 
-    latest: dict[tuple[int, str], Subject] = {}
+    latest: dict[str, Subject] = {}
     for subject in subjects:
-        latest.setdefault((subject.book_id, subject.code), subject)
+        latest.setdefault(subject.code, subject)
     sources = []
     handled: set[int] = set()
-    book_names = {book.id: book.name for book, _role in books}
     # **先问一次插件：哪些科目登记在共享卡上。**
     #
     # 这些科目不再单独列成 ACCOUNT —— 同一条流水会以两条 source 出现，
     # 而 ACCOUNT 那条排在前面，agent 十有八九就拿着它去查单账套口径了。
     # 卡那条里的 ``members`` 已经把这几个科目说全了。
+    #
+    # **命中与展示都只认启用成员**：停用的成员既不能把一张卡算进这本账，
+    # 也不能替这本账把科目藏起来（否则会出现「停用的成员照样消失」这种
+    # 两处不一致）。
     cards = []
     cards_unavailable = False
     try:
@@ -2016,17 +2018,24 @@ def list_fund_sources(ctx: Context) -> FundSourceListResult:
         cards = _call("/cards").get("cards") or []
     except (McpForbiddenError, McpInternalError, McpNotFoundError, McpNotSupportedError):
         cards_unavailable = True
-    member_of: dict[tuple[int, str], dict] = {}
-    for card in cards:
-        for member in card.get("members") or []:
-            if not member.get("enabled", True):
+
+    def enabled_members(card: dict) -> list[dict]:
+        return [member for member in card.get("members") or []
+                if member.get("enabled", True)]
+
+    hit_cards = [card for card in cards
+                 if any(int(member.get("book_id") or 0) == book_id
+                        for member in enabled_members(card))]
+    member_of: dict[str, dict] = {}
+    for card in hit_cards:
+        for member in enabled_members(card):
+            if int(member.get("book_id") or 0) != book_id:
                 continue
-            key = (int(member.get("book_id") or 0),
-                   (member.get("subject_code") or "").strip())
-            if key[1]:
-                member_of.setdefault(key, card)
-    for subject in sorted(latest.values(), key=lambda row: (row.book_id, -row.year, row.code)):
-        book_id = subject.book_id
+            code = (member.get("subject_code") or "").strip()
+            if code:
+                member_of.setdefault(code, card)
+
+    for subject in sorted(latest.values(), key=lambda row: (-row.year, row.code)):
         if not subject.is_leaf:
             continue
         aliases = {row.id for row in fundline._account_aliases(tc.db, book_id, subject)}
@@ -2035,17 +2044,17 @@ def list_fund_sources(ctx: Context) -> FundSourceListResult:
         handled.update(aliases)
         if not subject.active:
             continue
-        if (book_id, (subject.code or "").strip()) in member_of:
+        if (subject.code or "").strip() in member_of:
             continue
         account_statements = [row for row in statements
-                              if row.book_id == book_id and row.account_subject_id in aliases]
+                              if row.account_subject_id in aliases]
         bank_names = sorted({row.bank_name.strip() for row in account_statements if row.bank_name.strip()})
         account_nos = sorted({row.account_no.strip() for row in account_statements if row.account_no.strip()})
         sources.append({
             "id": f"account:{book_id}:{subject.id}", "kind": "ACCOUNT",
             "name": subject.name, "bank_name": "、".join(bank_names),
             "account_no": "、".join(account_nos), "book_id": book_id,
-            "book_name": book_names.get(book_id, ""), "subject_id": subject.id,
+            "book_name": book.name, "subject_id": subject.id,
             "subject_code": subject.code, "subject_name": subject.name,
             "subject_year": subject.year, "member_book_count": 1,
             "has_statement": bool(account_statements),
@@ -2053,15 +2062,19 @@ def list_fund_sources(ctx: Context) -> FundSourceListResult:
         })
 
     notes = [
-        "普通账套里的银行账户按单成员资金卡列出；共享卡可以由多个账套组成。",
-        "普通账户覆盖启用中的 1002 末级科目，同一账户跨年度只列一次；has_statement=false 表示未导入对账单。"
+        f"本次只列**{book.name}**（book_id={book_id}）这一本账的资金卡："
+        "普通账户是这本账启用中的 1002 末级科目，同一账户跨年度只列一次；"
+        "has_statement=false 表示未导入对账单。"
         "subject_name 是科目名，银行或账号为空表示没有可用的对账单字段，不猜测补全。",
-        "普通账户 id 格式为 account:账套 id:科目 id；共享卡 id 格式为 shared_card:卡 id。",
+        "共享卡只列「这本账是它的**启用**成员」的卡；命中后 members **完整列出全部启用成员**"
+        "（不裁剪成本账那一条）—— 这样才看得出这张卡还连着哪本账，查整卡资金线时不会"
+        "把另一本的流水当成串账。member_book_count 也按启用成员计，停用成员不出现。",
         "**登记在共享卡上的科目不再单独列出**：它们由那张卡的 members 表达。"
         "查这类科目的资金线等于查整张卡（get_fund_line 会自动改走卡的口径）。",
+        "普通账户 id 格式为 account:账套 id:科目 id；共享卡 id 格式为 shared_card:卡 id。",
     ]
-    for card in cards:
-        members = card.get("members") or []
+    for card in hit_cards:
+        members = enabled_members(card)
         sources.append({
             "id": f"shared_card:{card.get('id')}", "kind": "SHARED_CARD",
             "name": card.get("name") or "", "bank_name": card.get("bank_name") or "",
@@ -2073,7 +2086,7 @@ def list_fund_sources(ctx: Context) -> FundSourceListResult:
     if cards_unavailable:
         # **不是「名下没有卡」**：插件没启用/没授权时也走这条 —— 说成
         # 「没有卡」会让 agent 以为这个账套的银行账户就这么多。
-        notes.append("共享卡对账功能未启用或当前账号不可用；本次只列出了普通账套银行账户。")
+        notes.append("共享卡对账功能未启用或当前账号不可用；本次只列出了这本账的普通账户。")
 
     sources.sort(key=lambda item: (item["kind"], item["name"], item["id"]))
     tc.count(len(sources))

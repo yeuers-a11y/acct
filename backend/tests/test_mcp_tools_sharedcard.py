@@ -201,7 +201,7 @@ def _upload(shared, client, auth, card_id):
 def test_卡清单只列自己的卡(shared, client, auth, ctx, books2, cash_subjects):
     """MCP 令牌绑的是**用户** —— 它看到的共享卡就是那个用户自己的卡。"""
     card_id = _card_with_members(shared, client, auth, cash_subjects)
-    body = _call(detail.list_fund_sources, ctx=ctx)
+    body = _call(detail.list_fund_sources, ctx=ctx, book_id=books2[0].id)
     source_id = f"shared_card:{card_id}"
     source = next(item for item in body["sources"] if item["id"] == source_id)
     assert source["name"] == "MCP共享卡", source
@@ -300,7 +300,7 @@ def test_旧插件不回bank_available时不说银行侧是空的(ctx, monkeypat
     assert not any("没有可读的对账单流水" in note for note in body["notes"]), body["notes"]
 
 
-def test_读别人的卡读不到(shared, client, auth, ctx, admin_user, plain_user,
+def test_读别人的卡读不到(db, shared, client, auth, ctx, admin_user, plain_user,
                           books2, cash_subjects):
     """**共享卡归创建它的账号所有** —— 另一个用户的令牌读它，读到的应当是「不存在」。
 
@@ -317,9 +317,12 @@ def test_读别人的卡读不到(shared, client, auth, ctx, admin_user, plain_u
     other = McpPrincipal(user_id=plain_user.id, username=plain_user.username,
                           token_id=0, token_name="test")
     other_ctx = _ctx(other)
+    # 清单现在必须指定账套 —— 给他一本账的只读授权，才谈得上「有权查看的普通账户」。
+    db.add(UserBook(user_id=plain_user.id, book_id=books2[0].id, role="VIEWER"))
+    db.commit()
 
     # 1) 没有插件授权时，清单仍返回用户有权查看的普通账户，并注明共享卡不可用。
-    ungranted = _call(detail.list_fund_sources, ctx=other_ctx)
+    ungranted = _call(detail.list_fund_sources, ctx=other_ctx, book_id=books2[0].id)
     assert any("共享卡对账功能未启用或当前账号不可用" in note for note in ungranted["notes"]), ungranted
     assert f"shared_card:{card_id}" not in [item["id"] for item in ungranted["sources"]]
 
@@ -328,7 +331,7 @@ def test_读别人的卡读不到(shared, client, auth, ctx, admin_user, plain_u
                          json={"user_ids": [admin_user.id, plain_user.id]})
     assert granted.status_code == 200, granted.text
 
-    body = _call(detail.list_fund_sources, ctx=other_ctx)
+    body = _call(detail.list_fund_sources, ctx=other_ctx, book_id=books2[0].id)
     assert f"shared_card:{card_id}" not in [source["id"] for source in body["sources"]], body
     result = detail.get_fund_line(ctx=other_ctx, source_id=f"shared_card:{card_id}")
     error = error_of(result)
