@@ -1007,6 +1007,7 @@ def test_head_是本文件认识的那一版():
         "0057_mcp_accounting_proposals",       # MCP 第二阶段：提案格式 2 字段 + 令牌账务变更能力位
         "0058_mcp_direct_execution",          # 免身份验证的动作直接执行：提案行记 executed_directly
         "0059_mcp_propose_default_on",        # 提案能力不再按令牌开关：默认 TRUE 并补既有行
+        "0060_report_net_measures",           # 存量报表公式改净额口径：本期借/贷、借/贷累计 统一
     }, (
         f"head 变成了 {head_revision()!r} —— 迁移链是不是被改动了？"
         "（新增 revision 的话，把新 head 登记进上面那个集合）")
@@ -1323,8 +1324,10 @@ def test_跨年账套_次年只有期初没有凭证_迁移照样跑得完(scrat
         # 0055 新建 MCP 提案表并给 mcp_token 加了提案能力位，
         # 0056 把科目编码守卫改成「已记账余额 / 本年 POSTED 凭证」判据，
         # 0057 给 MCP 第二阶段加提案字段与令牌账务变更能力位，
-        # 0058 记下「这一份是 AI 直接执行的」。
-        assert ver == "0059_mcp_propose_default_on", f"schema 只到 {ver}"
+        # 0058 记下「这一份是 AI 直接执行的」，
+        # 0059 把提案能力改成默认全开，
+        # 0060 把存量报表公式统一成本期金额 / 累计金额。
+        assert ver == "0060_report_net_measures", f"schema 只到 {ver}"
 
         # 科目表按年度拆开
         rows = conn.execute(text(

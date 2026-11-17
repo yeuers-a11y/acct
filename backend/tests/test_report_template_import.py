@@ -109,8 +109,8 @@ def test_利润表跳过行次列并保留三列(monkeypatch):
     ]
     assert parsed["stats"]["formulas"] == 4
     assert parsed["cells"][:2] == [
-        {"row_no": 1, "col_no": 2, "formula": '科目("5001","本期贷方",{{本期}})'},
-        {"row_no": 1, "col_no": 3, "formula": '科目("5001","贷方累计",{{本期}})'},
+        {"row_no": 1, "col_no": 2, "formula": '科目("5001","本期金额",{{本期}})'},
+        {"row_no": 1, "col_no": 3, "formula": '科目("5001","本年累计",{{本期}})'},
     ]
     assert parsed["cells"][2]["formula"] == "B1+C1"
     assert parsed["cells"][3]["formula"] == "B1"
@@ -190,8 +190,8 @@ def test_尾部三列留白的利润表按四列导入(monkeypatch):
     assert [(c["col_no"], c["label"], c["kind"]) for c in parsed["cols"]] == [
         (1, "项     目", "STATIC"), (2, "本月金额", "FORMULA"), (3, "本年累计金额", "FORMULA"),
     ]
-    assert parsed["cells"][0]["formula"] == '科目("5001","本期贷方",{{本期}})'
-    assert parsed["cells"][1]["formula"] == '科目("5001","贷方累计",{{本期}})'
+    assert parsed["cells"][0]["formula"] == '科目("5001","本期金额",{{本期}})'
+    assert parsed["cells"][1]["formula"] == '科目("5001","本年累计",{{本期}})'
     assert parsed["issues"] == []
 
 
@@ -307,8 +307,8 @@ def test_末行大类行走中文行次时不被切掉(monkeypatch):
     assert parsed["rows"][-1]["bold"] is True
     # 末行两个金额格都得有公式，别只导进来一个空壳
     assert [cell["formula"] for cell in parsed["cells"] if cell["row_no"] == 5] == [
-        '科目("5001","本期贷方",{{本期}})-科目("5602","本期借方",{{本期}})',
-        '科目("5001","贷方累计",{{本期}})-科目("5602","借方累计",{{本期}})',
+        '科目("5001","本期金额",{{本期}})-科目("5602","本期金额",{{本期}})',
+        '科目("5001","本年累计",{{本期}})-科目("5602","本年累计",{{本期}})',
     ]
     assert parsed["issues"] == []
 
@@ -600,8 +600,8 @@ def test_行次列写在别的列时按表头重新映射(monkeypatch):
     assert [(c["col_no"], c["label"], c["kind"]) for c in parsed["cols"]] == [
         (1, "项     目", "STATIC"), (2, "本月金额", "FORMULA"), (3, "本年累计金额", "FORMULA")
     ]
-    assert parsed["cells"][0] == {"row_no": 1, "col_no": 2, "formula": '科目("500101","本期贷方",{{本期}})'}
-    assert parsed["cells"][1] == {"row_no": 1, "col_no": 3, "formula": '科目("500101","贷方累计",{{本期}})'}
+    assert parsed["cells"][0] == {"row_no": 1, "col_no": 2, "formula": '科目("500101","本期金额",{{本期}})'}
+    assert parsed["cells"][1] == {"row_no": 1, "col_no": 3, "formula": '科目("500101","本年累计",{{本期}})'}
     # 行次要挂在界面的行次列上，不能跟着金额列跑
     assert parsed["rows"][0]["style"]["line_left"] == "1"
 

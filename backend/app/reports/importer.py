@@ -227,8 +227,10 @@ def _translate_call(match: re.Match) -> str:
     if name in ("FS", "LFS"):
         if direction not in ("借", "贷") or period not in ("", "月"):
             raise TemplateImportError("发生额公式需要明确借贷方向和当前期间")
-        kind = (("本期借方" if direction == "借" else "本期贷方") if name == "FS"
-                else ("借方累计" if direction == "借" else "贷方累计"))
+        # 发生额一律取净额：单向取数会漏掉同期的反向发生（红字冲销、退回），
+        # 且「本期金额 / 本年累计」已排除结转损益凭证，损益科目不会被冲成 0。
+        # 方向仍照原模板校验（必须写明借/贷），但取数改由科目自身方向决定。
+        kind = "本期金额" if name == "FS" else "本年累计"
         return f'科目("{code}","{kind}",{{{{本期}}}})'
     if name == "QC":
         kind, placeholder = "期初余额", "{{年初}}" if period == "全年" else "{{本期}}"
@@ -480,5 +482,5 @@ def parse_ufo_report(raw: bytes, filename: str) -> dict[str, Any]:
             "source": {"filename": filename, "format": f"用友 {version}", "fingerprint": fingerprint},
             "stats": {"rows": len(rows), "cols": len(cols), "formulas": source_count,
                       "converted_formulas": len(cells), "unsupported_formulas": len(issues), "subject_codes": len(subject_codes(cells))},
-            "warnings": (["发生额已按原模板的借/贷方向转换为当前期间和本年累计口径；导入后按当前系统的报表规则重新计算。"] if col_count == 4 else []),
+            "warnings": (["发生额已统一转换为净额口径（本期金额 / 本年累计：按科目方向取正、排除结转损益凭证），不再区分原模板的借方 / 贷方；导入后按当前系统的报表规则重新计算。"] if col_count == 4 else []),
             "subject_codes": subject_codes(cells)}
