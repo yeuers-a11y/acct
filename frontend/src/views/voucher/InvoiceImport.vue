@@ -156,9 +156,11 @@
 
         <!--
           处理历史按**顶栏选中的会计期间**展示（用户 2026-11-17 批注：不再
-          全量展示）。口径是「这个批次是哪个月**上传**的」—— 页面问的是
-          「本期传过什么」，而一批票的入账日期可以跨月、也可以人工改，
-          按它归属反而会在两个月里各露一半。别的期间的历史到右上角切。
+          全量展示）。口径是「这批票是几月的票」—— 按**开票日期**归期，
+          不是按上传时间：10 月的票 11 月中才传是常事，按上传月算的话
+          10 月那一屏一屏都看不到它，用户会以为没传上来（2026-11-17 线上
+          实测就是这个毛病）。一张票都没有日期的批次才退回按上传时间归期。
+          别的期间的历史到右上角切。
         -->
         <el-card v-if="!batch" shadow="never" class="invoice-history-card">
           <template #header>
@@ -166,7 +168,7 @@
           </template>
           <el-empty v-if="!history.length"
                     :description="periodLabel
-                      ? '本会计期间没有上传记录；之前传过的，可在右上角切到对应会计期间查看'
+                      ? '本会计期间没有发票批次；别的期间的可在右上角切到对应会计期间查看'
                       : '还没有上传记录'" />
           <el-table v-else :data="history" size="small" border @row-click="loadBatch">
             <el-table-column prop="filename" label="文件" min-width="220" />
@@ -199,7 +201,7 @@
               <div class="section-head-actions">
                 <!--
                   「新建科目」（用户 2026-11-17 要的）：默认藏着，本会计期间
-                  上传的批次里**有匹配不上规则的发票**时才出现。它解决的是
+                  的批次里**有匹配不上规则的发票**时才出现。它解决的是
                   「先建科目、再回来配规则」那条要跑两趟的活：一个弹窗里
                   照着匹配不上的发票把科目和规则一起定下来。
                 -->
@@ -807,7 +809,10 @@ const ruleVisible = ref(false)
 const ruleForm = reactive({ match_type: 'SELLER', invoice_type: 'BOTH', keyword: '', subject_id: null, priority: 0, active: true })
 
 /**
- * 本会计期间上传的批次里**匹配不到规则**的发票（「新建科目」的数据源）。
+ * 本会计期间的批次里**匹配不到规则**的发票（「新建科目」的数据源）。
+ *
+ * 期间归属按票的开票日期（服务端口径）：10 月的票 11 月中才传，在 10 月
+ * 那一屏也要看见它。
  *
  * 按当前规则现算，不读上次预览的落库结论 —— 规则刚配好的发票不会再被
  * 列出来。空着就不显示那个按钮。
@@ -1090,7 +1095,7 @@ async function loadAll() {
     // **年度必带**：科目表每个年度各有一份（后端迁移 0032）
     subjectApi.subjectFlat(store.bookId, { year: subjectYear.value }),
     invoiceApi.listRules(store.bookId),
-    // 处理历史只给**本会计期间上传的**那批，别的期间到右上角切
+    // 处理历史只给**本会计期间相关**的那批，别的期间到右上角切
     invoiceApi.listBatches(store.bookId, params),
     invoiceApi.getLimits(store.bookId).catch(() => null),
     // 期间还没定下来时没有「本期」，也就谈不上「本期未匹配」。

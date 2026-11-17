@@ -2790,24 +2790,71 @@ def _period_bounds(year: int, month: int) -> tuple[datetime, datetime]:
 
 def list_batches(db: Session, book_id: int, *, year: int | None = None,
                  month: int | None = None, limit: int = 100) -> list[InvoiceBatch]:
-    """账套的批次，按上传时间倒序。
+    """账套的批次，按上传顺序倒序（新的在前）。
 
-    ``year``/``month`` 都给时只取**该会计期间上传的** —— 处理历史不再把
-    十几个月的批次摊在眼前。按**上传时间**而不是发票入账日期归属：
-    页面问的是「本期传过什么」，而一批票的入账日期可以跨月、也可以人工改。
+    ``year``/``month`` 都给时只取**该会计期间相关**的 —— 处理历史不再把
+    十几个月的批次摊在眼前。归属口径见 :func:`batches_in_period`。
     """
-    stmt = select(InvoiceBatch).where(InvoiceBatch.book_id == book_id)
     if year and month:
-        start, end = _period_bounds(year, month)
-        stmt = stmt.where(InvoiceBatch.created_at >= start, InvoiceBatch.created_at < end)
+        return batches_in_period(db, book_id, year, month, limit=limit)
+    stmt = select(InvoiceBatch).where(InvoiceBatch.book_id == book_id)
     return list(db.scalars(stmt.order_by(InvoiceBatch.id.desc()).limit(limit)).all())
 
 
+def batches_in_period(db: Session, book_id: int, year: int, month: int,
+                      limit: int = 100) -> list[InvoiceBatch]:
+    """**该会计期间相关**的批次。
+
+    口径：**批次归到它那些票的期间**，不是归到「哪个月上传的」。
+
+    为什么不是上传时间（2026-11-17 线上实测改的）：10 月的票常常是 11 月
+    中才传的 —— 生产实测就是「10 月的票 11-17 传，顶栏停在 10 月」，按
+    上传月过滤的话这条批次在 10 月一屏都不显示，用户会以为没传上来。
+    记账的人认的是「这几张票是几月的」，不是「我哪天按的上传」。
+
+    判据两条，取并集：
+
+    1. 批次里**有发票的开票日期**落在该期间 —— 这个批次就是这期的；
+    2. 批次里的发票**一张都没有日期**（解析失败、票面没有日期）—— 那它
+       本来就没法归期，退回「上传时间落在该期间」，至少还能找到它。
+
+    一张票都没有日期的批次**不**算进别的期间：它没有可归期的依据，硬按
+    上传月算就是猜。
+    """
+    start_date = date(year, month, 1)
+    end_date = date(year + month // 12, month % 12 + 1, 1)
+    dated = db.scalars(
+        select(InvoiceRecord.batch_id).where(
+            InvoiceRecord.book_id == book_id,
+            InvoiceRecord.issue_date >= start_date,
+            InvoiceRecord.issue_date < end_date,
+        ).distinct()).all()
+    start_ts, end_ts = _period_bounds(year, month)
+    undated = db.scalars(
+        select(InvoiceBatch.id).where(
+            InvoiceBatch.book_id == book_id,
+            InvoiceBatch.created_at >= start_ts,
+            InvoiceBatch.created_at < end_ts,
+            ~select(InvoiceRecord.id).where(
+                InvoiceRecord.batch_id == InvoiceBatch.id,
+                InvoiceRecord.issue_date.is_not(None),
+            ).exists(),
+        )).all()
+    ids = list(dict.fromkeys([*dated, *undated]))
+    if not ids:
+        return []
+    rows = db.scalars(select(InvoiceBatch).where(
+        InvoiceBatch.id.in_(ids)).order_by(InvoiceBatch.id.desc()).limit(limit)).all()
+    return list(rows)
+
+
 def unmatched_invoices(db: Session, book_id: int, year: int, month: int) -> list[dict[str, Any]]:
-    """本会计期间上传的批次里，**匹配不到科目规则**的发票。
+    """该会计期间**相关**的批次里，**匹配不到科目规则**的发票。
 
     「科目规则」页的「新建科目」按钮与弹窗都用它：按钮显不显示看它空不空，
     弹窗列什么也是它。
+
+    期间归属见 :func:`batches_in_period`（按票的日期，不是按上传时间）。
 
     **按当前规则现算，不读落库的 resolution。** 落库的结论停在上次预览
     那一刻；规则后来配好了，照旧数据列会把已经配得上的发票又摆出来，
@@ -2821,6 +2868,9 @@ def unmatched_invoices(db: Session, book_id: int, year: int, month: int) -> list
 
     粒度与规则的匹配对象一致：进项按发票项目（一行一条，一个关键词盖不住
     多个项目），销项按供应商/客户（一张票一条）。
+
+    期间范围也落到**票**上：同一批次可能跨月，清单只列本期的票；没有日期
+    的票不知道属于哪期，跟着批次走 —— 看得见总比看不见强。
     """
     batches = [b for b in list_batches(db, book_id, year=year, month=month)
                if b.status != "DISCARDED"]
@@ -2840,12 +2890,18 @@ def unmatched_invoices(db: Session, book_id: int, year: int, month: int) -> list
     subject_rows = db.scalars(select(Subject).where(
         Subject.book_id == book_id, Subject.id.in_(wanted))).all() if wanted else []
     fallback_subjects = {row.id: row for row in subject_rows}
+    start_date = date(year, month, 1)
+    end_date = date(year + month // 12, month % 12 + 1, 1)
     records = db.scalars(select(InvoiceRecord).where(
         InvoiceRecord.batch_id.in_(list(by_id)),
         InvoiceRecord.status.notin_(("IGNORED",)),
         # 已生成凭证的不算；状态还停在「已生成」但凭证已被删掉的孤儿记录要算 ——
         # 判据与 :func:`effective_status` 一致。
         or_(InvoiceRecord.status != "COMMITTED", InvoiceRecord.voucher_id.is_(None)),
+        # 批次可能跨月：只列本期的票。
+        or_(InvoiceRecord.issue_date.is_(None),
+            and_(InvoiceRecord.issue_date >= start_date,
+                 InvoiceRecord.issue_date < end_date)),
     ).order_by(InvoiceRecord.batch_id.desc(), InvoiceRecord.page_index)).all()
     saved_overrides = _saved_overrides_by_record(db, book_id, list(records))
 

@@ -1,9 +1,11 @@
 """处理历史按会计期间、以及「新建科目」用的未匹配发票清单。
 
-两件事都只谈**本会计期间上传的批次**：
+期间归属按**票的日期**，不是按上传时间 —— 2026-11-17 线上实测改的：
+「10 月的票 11-17 传，顶栏停在 10 月」，按上传月过滤的话这条批次在
+10 月一屏都不显示，用户会以为没传上来。
 
-* 处理历史按 ``created_at`` 的东八区月份归属 —— 页面问的是「本期传过
-  什么」，而一批票的入账日期可以跨月、也可以人工改；
+* 处理历史按批次里**发票的开票日期**归期；一张票都没有日期的批次才退回
+  按上传时间归期（它本来就没法归期）；
 * 未匹配清单按**当前**规则现算，不读上次预览落库的结论 —— 规则刚配好的
   发票不该又被列出来让用户再建一条。
 """
@@ -19,6 +21,10 @@ from app.invoice import service
 
 FIXTURES = pathlib.Path(__file__).resolve().parent / "fixtures" / "invoices"
 BUYER_TAX_ID = "91420100MA1234567X"
+
+#: 夹具里的两张票开票日期是 2026-10-08 / 2026-10-09（真实可解析的电子发票
+#: PDF），所以「它们属于哪一期」是固定的，不跟着跑测试的日子飘。
+INVOICE_PERIOD = (2026, 10)
 
 
 @pytest.fixture
@@ -39,46 +45,71 @@ def _pdf(name: str) -> bytes:
     return (FIXTURES / name).read_bytes()
 
 
-def _this_month() -> tuple[int, int]:
-    now = datetime.now(service.BUSINESS_TZ)
-    return now.year, now.month
+def _uploaded_at(db, batch, when: datetime) -> None:
+    """把批次的上传时间挪到指定时刻。"""
+    batch.created_at = when
+    db.commit()
 
 
 # ------------------------------------------------------------ 处理历史按期间
 
 
-def test_处理历史只给本期上传的批次(db, store, configured, admin_user):
-    recent = service.create_batch(db, configured.id, admin_user, [("本月.pdf", _pdf("inv_a.pdf"))])
-    old = service.create_batch(db, configured.id, admin_user, [("上月.pdf", _pdf("inv_b.pdf"))])
-    old.created_at = datetime.now(service.BUSINESS_TZ) - timedelta(days=40)
-    db.commit()
+def test_处理历史按票的日期归期_不是按上传时间(db, store, configured, admin_user):
+    """线上实测：10 月的票 11 月传 —— 10 月那一屏必须看得到这个批次。"""
+    batch = service.create_batch(db, configured.id, admin_user,
+                                 [("十月.pdf", _pdf("inv_a.pdf"))])
+    _uploaded_at(db, batch, datetime(2026, 11, 17, 16, 39, tzinfo=service.BUSINESS_TZ))
 
-    year, month = _this_month()
-    rows = service.list_batches(db, configured.id, year=year, month=month)
-    assert [row.id for row in rows] == [recent.id], "上个月传的批次不该出现在本期"
+    rows = service.list_batches(db, configured.id, year=2026, month=10)
+    assert [row.id for row in rows] == [batch.id], \
+        "票是 10 月的，就得在 10 月的历史里，不能按上传时间算"
+
+    # 上传时间落在 11 月，也不该把 10 月的票搬到 11 月去
+    assert service.list_batches(db, configured.id, year=2026, month=11) == []
 
     # 不带期间的老调用方（测试、内部）仍然拿全量，行为不变
-    assert {row.id for row in service.list_batches(db, configured.id)} == {recent.id, old.id}
+    assert [row.id for row in service.list_batches(db, configured.id)] == [batch.id]
+
+
+def test_一张票都没有日期的批次退回上传月(db, store, configured, admin_user):
+    """票面没日期的批次没法归期，只能退回上传时间。"""
+    batch = service.create_batch(db, configured.id, admin_user,
+                                 [("无日期.pdf", _pdf("inv_a.pdf"))])
+    for record in batch.invoices:
+        record.issue_date = None
+    _uploaded_at(db, batch, datetime(2026, 10, 15, 9, 0, tzinfo=service.BUSINESS_TZ))
+
+    assert [row.id for row in service.list_batches(db, configured.id, year=2026, month=10)] \
+        == [batch.id]
+    assert service.list_batches(db, configured.id, year=2026, month=11) == []
 
 
 def test_期间边界按东八区算(db, store, configured, admin_user):
     """月初 00:30（北京时间）传的票属于这个月 —— 按 UTC 算会落到上个月。"""
-    batch = service.create_batch(db, configured.id, admin_user, [("月初.pdf", _pdf("inv_a.pdf"))])
-    year, month = _this_month()
-    start, _ = service._period_bounds(year, month)
-    batch.created_at = start + timedelta(minutes=30)
-    db.commit()
+    batch = service.create_batch(db, configured.id, admin_user,
+                                 [("无日期.pdf", _pdf("inv_a.pdf"))])
+    for record in batch.invoices:
+        record.issue_date = None
+    start, _ = service._period_bounds(2026, 10)
+    _uploaded_at(db, batch, start + timedelta(minutes=30))
 
-    rows = service.list_batches(db, configured.id, year=year, month=month)
-    assert [row.id for row in rows] == [batch.id]
+    assert [row.id for row in service.list_batches(db, configured.id, year=2026, month=10)] \
+        == [batch.id]
+
+    # 上个月最后一刻传的归上个月
+    _uploaded_at(db, batch, start - timedelta(minutes=30))
+    assert service.list_batches(db, configured.id, year=2026, month=10) == []
+    assert [row.id for row in service.list_batches(db, configured.id, year=2026, month=9)] \
+        == [batch.id]
 
 
 # ------------------------------------------------------------ 未匹配发票清单
 
 
 def test_未匹配清单列出没命中规则的发票(db, store, configured, admin_user):
-    batch = service.create_batch(db, configured.id, admin_user, [("十月.pdf", _pdf("inv_a.pdf"))])
-    year, month = _this_month()
+    batch = service.create_batch(db, configured.id, admin_user,
+                                 [("十月.pdf", _pdf("inv_a.pdf"))])
+    year, month = INVOICE_PERIOD
     rows = service.unmatched_invoices(db, configured.id, year, month)
 
     assert rows, "一条规则都没配，发票项目都该算匹配不上"
@@ -89,8 +120,9 @@ def test_未匹配清单列出没命中规则的发票(db, store, configured, ad
 
 
 def test_配好规则后同一行不再算未匹配(db, store, configured, admin_user, subjects):
-    service.create_batch(db, configured.id, admin_user, [("十月.pdf", _pdf("inv_a.pdf"))])
-    year, month = _this_month()
+    service.create_batch(db, configured.id, admin_user,
+                         [("十月.pdf", _pdf("inv_a.pdf"))])
+    year, month = INVOICE_PERIOD
     before = service.unmatched_invoices(db, configured.id, year, month)
     target = before[0]
 
@@ -107,32 +139,32 @@ def test_配好规则后同一行不再算未匹配(db, store, configured, admin
 
 
 def test_已忽略的发票不进未匹配清单(db, store, configured, admin_user):
-    batch = service.create_batch(db, configured.id, admin_user, [("十月.pdf", _pdf("inv_a.pdf"))])
+    batch = service.create_batch(db, configured.id, admin_user,
+                                 [("十月.pdf", _pdf("inv_a.pdf"))])
     record = batch.invoices[0]
     record.status = "IGNORED"
     db.commit()
 
-    year, month = _this_month()
+    year, month = INVOICE_PERIOD
     rows = service.unmatched_invoices(db, configured.id, year, month)
     assert all(row["record_id"] != record.id for row in rows)
 
 
-def test_上个月传的批次不进本期未匹配清单(db, store, configured, admin_user):
-    batch = service.create_batch(db, configured.id, admin_user, [("上月.pdf", _pdf("inv_a.pdf"))])
-    batch.created_at = datetime.now(service.BUSINESS_TZ) - timedelta(days=40)
-    db.commit()
+def test_别的期间的发票不进本期未匹配清单(db, store, configured, admin_user):
+    """夹具的票是 10 月的 —— 11 月那一屏不该有它们。"""
+    service.create_batch(db, configured.id, admin_user,
+                         [("十月.pdf", _pdf("inv_a.pdf"))])
 
-    year, month = _this_month()
-    assert service.unmatched_invoices(db, configured.id, year, month) == []
+    assert service.unmatched_invoices(db, configured.id, 2026, 11) == []
 
 
 # ------------------------------------------------------------------ 接口层
 
 
 def test_接口_按期间取批次与未匹配清单(client, auth, db, configured, store, admin_user):
-    service.create_batch(db, configured.id, admin_user, [("十月.pdf", _pdf("inv_a.pdf"))])
-    year, month = _this_month()
-    params = {"year": year, "month": month}
+    service.create_batch(db, configured.id, admin_user,
+                         [("十月.pdf", _pdf("inv_a.pdf"))])
+    params = {"year": INVOICE_PERIOD[0], "month": INVOICE_PERIOD[1]}
 
     listed = client.get(f"/api/books/{configured.id}/invoices/batches", headers=auth, params=params)
     assert listed.status_code == 200, listed.text
@@ -144,3 +176,8 @@ def test_接口_按期间取批次与未匹配清单(client, auth, db, configure
 
     # 期间是必给参数：不给就是请求写错了，不能悄悄退回全量
     assert client.get(f"/api/books/{configured.id}/invoices/unmatched", headers=auth).status_code == 422
+
+
+def test_接口_只给年和月一个算写错了(client, auth, db, configured, store, admin_user):
+    assert client.get(f"/api/books/{configured.id}/invoices/unmatched", headers=auth,
+                      params={"year": 2026}).status_code == 422

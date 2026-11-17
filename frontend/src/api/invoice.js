@@ -23,13 +23,16 @@ export const uploadBatch = (bookId, files) => {
   return http.post(`/books/${bookId}/invoices/batches`, fd, { timeout: 660000 }).then(r => r.data)
 }
 /**
- * 批次列表。带 ``{ year, month }`` 时只给**该会计期间上传的**那批 ——
+ * 批次列表。带 ``{ year, month }`` 时只给**该会计期间相关**的那批 ——
  * 处理历史跟顶栏期间走，不再把十几个月的批次摊在眼前。
+ *
+ * 期间归属按票的**开票日期**：10 月的票 11 月中才传是常事，按上传月算的
+ * 话 10 月那一屏看不到它，用户会以为没传上来。
  */
 export const listBatches = (bookId, params) =>
   http.get(`/books/${bookId}/invoices/batches`, { params, skipCache: true }).then(r => r.data)
 /**
- * 本会计期间上传的批次里匹配不到科目规则的发票（「新建科目」按钮与弹窗）。
+ * 本会计期间相关的批次里匹配不到科目规则的发票（「新建科目」按钮与弹窗）。
  *
  * 服务端按**当前**规则现算，不读上次预览的落库结论 —— 规则刚配好的发票
  * 不会再被列出来。

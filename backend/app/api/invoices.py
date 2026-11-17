@@ -330,7 +330,10 @@ def get_invoice_original(record_id: int, request: Request, book: Book = Depends(
 def list_invoice_batches(year: Optional[int] = Query(None, ge=2000, le=2200),
                          month: Optional[int] = Query(None, ge=1, le=12),
                          book: Book = Depends(get_my_book), db: Session = Depends(get_db)):
-    """批次列表。带 ``year``+``month`` 时只给**该会计期间上传的**那批。
+    """批次列表。带 ``year``+``month`` 时只给**该会计期间相关**的那批。
+
+    期间归属按票的**开票日期**（不是上传时间）—— 10 月的票 11 月中才传
+    是常事，按上传月算的话 10 月那一屏看不到它，用户会以为没传上来。
 
     处理历史跟顶栏的会计期间走：不带参数的老调用方（测试、内部）仍拿最近
     100 条全量，行为不变。
@@ -349,7 +352,7 @@ def list_unmatched_invoices(year: int = Query(..., ge=2000, le=2200),
                             month: int = Query(..., ge=1, le=12),
                             book: Book = Depends(get_my_book),
                             db: Session = Depends(get_db)):
-    """本会计期间上传的批次里匹配不到科目规则的发票。
+    """本会计期间相关的批次里匹配不到科目规则的发票。
 
     「科目规则」页的「新建科目」按钮与弹窗都读它 —— 按当前规则现算，
     读的是发票的快照与规则表，**一个数都不改**。
