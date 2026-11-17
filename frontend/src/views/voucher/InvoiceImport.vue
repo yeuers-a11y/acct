@@ -19,7 +19,7 @@
           <template #header>
             <div class="section-head">
               <span>自动制证配置</span>
-              <span class="muted">本单位税号用于自动判断进项/销项；科目需自行选择，不预填。进项发票不单列税额，价税合计直接计入成本费用。兜底科目：没命中规则的项目落到它上面</span>
+              <span class="muted">税号判断进项/销项；兜底科目接住没命中规则的项目</span>
             </div>
           </template>
           <!--
@@ -93,7 +93,7 @@
           <template #header>
             <div class="section-head">
               <span>上传电子发票</span>
-              <span class="muted">支持多份 PDF、整个文件夹，或一份合并好的 PDF（每页一张发票）</span>
+              <span class="muted">合并好的 PDF 也行（每页一张发票）</span>
             </div>
           </template>
           <!--
@@ -123,7 +123,7 @@
               这里宁可全部捞进来，由页面按后端同一套规则挑出 PDF 并列出忽略项。
             -->
             <input ref="folderInput" type="file" webkitdirectory multiple class="hidden-input" @change="onFolderPicked" />
-            <span class="muted">最多 {{ uploadLimits.maxFiles }} 个文件，单次合计 {{ humanBytes(uploadLimits.maxTotalBytes) }}</span>
+            <span class="muted">最多 {{ uploadLimits.maxFiles }} 个 · 合计 ≤ {{ humanBytes(uploadLimits.maxTotalBytes) }}</span>
           </div>
           <div v-if="files.length" class="picked-list">
             <div class="picked-head">
@@ -214,9 +214,6 @@
               </div>
             </div>
           </template>
-          <el-alert type="info" :closable="false" show-icon class="rule-help">
-            同一优先级下取更长关键词；仍然冲突会在预览中标红，不会静默猜科目。没命中规则的项目落到「自动制证配置」里的兜底科目（进项/销项各一个），没配兜底时不能确认生成凭证。
-          </el-alert>
           <el-table :data="rules" size="small" border>
             <el-table-column label="匹配对象" width="110">
               <template #default="{ row }">{{ row.match_type === 'SELLER' ? '供应商/客户' : '项目名称' }}</template>
@@ -560,7 +557,7 @@
                   <el-icon><WarningFilled /></el-icon>
                   <div>
                     <div class="duplicate-warning-title">{{ duplicateWarningText(row) }}</div>
-                    <div class="muted">可能只是同月的另一笔同额的钱，也可能是同一笔已经手工记过账。系统不拦，请你核对后再确认生成。</div>
+                    <div class="muted">系统不拦，核对后再确认生成。</div>
                   </div>
                 </div>
                 <div v-if="row.errors?.length" class="invoice-errors">
@@ -700,66 +697,68 @@
       只该有一条规则，不是有几个项目就填几个下拉；按「项目名称」匹配时反过来，
       一个项目一条。两种都摆在同一行里，切一下就换过来，不用逐项再改一遍。
     -->
-    <el-dialog v-model="quickVisible" title="按未匹配的发票新建科目与规则" width="1100px" top="6vh">
-      <el-alert type="info" :closable="false" show-icon class="rule-help">
-        进项发票默认按「项目名称」匹配，销项发票默认按「供应商/客户」匹配，可手动切换。
-        入账科目先检索已有末级科目；检索不到就点「新建科目」，选一个上级科目快捷建出对应的末级科目。
-      </el-alert>
-      <el-table :data="quickRows" size="small" border max-height="55vh" row-key="record_id">
-        <el-table-column label="发票" width="210">
-          <template #default="{ row }">
-            <div>{{ row.invoice_no || '（无发票号）' }}</div>
-            <div class="muted">{{ row.invoice_type === 'INPUT' ? '进项' : '销项' }} · {{ row.party || '（对方未知）' }}</div>
-          </template>
-        </el-table-column>
-        <el-table-column label="匹配不上规则的项目与规则" min-width="620">
-          <template #default="{ row }">
-            <div class="quick-match">
-              <el-radio-group v-model="row.match_type" size="small" @change="switchMatchType(row)">
-                <el-radio value="ITEM">项目名称</el-radio>
-                <el-radio value="SELLER">供应商/客户</el-radio>
-              </el-radio-group>
-              <span class="muted quick-hint">
-                {{ row.match_type === 'SELLER'
-                  ? '一条规则按对方单位匹配，这张票的所有项目都走它'
-                  : '按项目名匹配，一个项目要一条规则' }}
-              </span>
+    <el-dialog v-model="quickVisible" width="min(960px, 94vw)" top="5vh" class="quick-dialog" :close-on-click-modal="false">
+      <template #header>
+        <div class="quick-head">
+          <span class="quick-title">新建科目与规则</span>
+          <span class="quick-sub">{{ quickRows.length }} 张发票未匹配到规则<template v-if="periodLabel"> · {{ periodLabel }}</template></span>
+        </div>
+      </template>
+      <div v-loading="quickSaving" class="quick-list">
+        <section v-for="row in quickRows" :key="row.record_id" class="quick-card">
+          <header class="quick-card-head">
+            <span class="quick-invoice-no">{{ row.invoice_no || '无发票号' }}</span>
+            <el-tag size="small" effect="plain" :type="row.invoice_type === 'INPUT' ? 'warning' : 'success'">
+              {{ row.invoice_type === 'INPUT' ? '进项' : '销项' }}
+            </el-tag>
+            <span class="quick-party" :title="row.party">{{ row.party || '对方未知' }}</span>
+            <span class="quick-badge">{{ row.items.length }} 项待配置</span>
+          </header>
+          <div class="quick-card-body">
+            <el-radio-group v-model="row.match_type" size="small" @change="switchMatchType(row)">
+              <el-radio-button value="ITEM">按项目名称</el-radio-button>
+              <el-radio-button value="SELLER">按供应商/客户</el-radio-button>
+            </el-radio-group>
+            <div v-if="row.match_type === 'SELLER'" class="quick-rule-row">
+              <!-- 与「项目名称」那一列同宽，两种模式的行才对得齐；覆盖了哪些项目看 title -->
+              <span class="quick-item-name quick-item-all" :title="row.items.map(i => i.name).join('、')">整票 {{ row.items.length }} 项</span>
+              <el-input v-model="row.keyword" size="small" placeholder="关键词" />
+              <el-select v-model="row.subject_id" size="small" filterable :persistent="false" placeholder="入账科目">
+                <el-option v-for="s in subjects" :key="s.id" :label="subjectLabel(s)" :value="s.id" />
+              </el-select>
+              <el-button link type="primary" size="small" @click="openQuickSubject(row)">
+                <el-icon><Plus /></el-icon>新建科目
+              </el-button>
             </div>
-            <template v-if="row.match_type === 'SELLER'">
-              <div class="quick-line">
-                <el-input v-model="row.keyword" size="small" class="quick-keyword" placeholder="关键词" />
-                <el-select v-model="row.subject_id" size="small" filterable :persistent="false" class="quick-subject-select">
-                  <el-option v-for="s in subjects" :key="s.id" :label="subjectLabel(s)" :value="s.id" />
-                </el-select>
-                <el-button link type="primary" size="small" @click="openQuickSubject(row)">新建科目</el-button>
-              </div>
-              <div class="muted quick-cover" :title="row.items.map(i => i.name).join('、')">
-                覆盖这张票的 {{ row.items.length }} 个项目：{{ row.items.map(i => i.name).join('、') }}
-              </div>
-            </template>
-            <div v-else class="quick-items">
-              <div v-for="(item, index) in row.items" :key="index" class="quick-line">
+            <div v-else class="quick-rule-list">
+              <div v-for="(item, index) in row.items" :key="index" class="quick-rule-row">
                 <span class="quick-item-name" :title="item.name">{{ item.name }}</span>
-                <el-input v-model="item.keyword" size="small" class="quick-keyword" />
-                <el-select v-model="item.subject_id" size="small" filterable :persistent="false" class="quick-subject-select">
+                <el-input v-model="item.keyword" size="small" placeholder="关键词" />
+                <el-select v-model="item.subject_id" size="small" filterable :persistent="false" placeholder="入账科目">
                   <el-option v-for="s in subjects" :key="s.id" :label="subjectLabel(s)" :value="s.id" />
                 </el-select>
-                <el-button link type="primary" size="small" @click="openQuickSubject(item)">新建科目</el-button>
+                <el-button link type="primary" size="small" @click="openQuickSubject(item)">
+                  <el-icon><Plus /></el-icon>新建科目
+                </el-button>
               </div>
             </div>
-          </template>
-        </el-table-column>
-      </el-table>
+          </div>
+        </section>
+      </div>
       <template #footer>
-        <span class="muted quick-note">共 {{ quickRows.length }} 张发票未匹配；没选科目的小项不会建规则，下次还会留在清单里</span>
-        <el-button @click="quickVisible = false">取消</el-button>
-        <el-button type="primary" :loading="quickSaving" @click="saveQuickRules">保存</el-button>
+        <div class="quick-foot">
+          <span class="quick-note">共 {{ quickRows.length }} 张发票未匹配</span>
+          <div class="quick-foot-actions">
+            <el-button @click="quickVisible = false">取消</el-button>
+            <el-button type="primary" :loading="quickSaving" @click="saveQuickRules">保存</el-button>
+          </div>
+        </div>
       </template>
     </el-dialog>
 
     <!-- 新建科目复用科目表页那个弹窗：选上级、编码按规则接号、类别方向跟上级走 -->
     <SubjectFormDialog v-model="quickSubjectVisible" :tree="subjectTree" :year="subjectYear"
-                       @saved="onQuickSubjectSaved" />
+                       :preset-name="quickSubjectPreset" @saved="onQuickSubjectSaved" />
   </div>
 </template>
 
@@ -836,6 +835,8 @@ const quickSaving = ref(false)
 // 正在为哪一行建科目（弹窗保存后要把新科目填回这一行）。
 const quickSubjectRow = ref(null)
 const quickSubjectVisible = ref(false)
+// 建科目时把这一行的关键词当名称预填好（项目名/供应商名），不用再抄一遍
+const quickSubjectPreset = ref('')
 // 科目树按需拉：只有点「新建科目」才需要它，平时那一下白拉。
 const subjectTree = ref([])
 const periodLabel = computed(() => {
@@ -1410,6 +1411,8 @@ function switchMatchType(row) {
 
 async function openQuickSubject(target) {
   quickSubjectRow.value = target
+  // 科目名照关键词预填：那串字本来就是这张票要入账的东西
+  quickSubjectPreset.value = String(target.keyword || '').trim()
   if (!subjectTree.value.length) {
     subjectTree.value = await subjectApi.subjectTree(store.bookId, { year: subjectYear.value })
   }
@@ -1563,20 +1566,36 @@ onBeforeUnmount(stopBatchPolling)
 .result-hint { font-size: 12px; white-space: nowrap; }
 .invoice-empty { color: var(--el-text-color-secondary); padding: 8px 0; }
 .mb { margin-bottom: 12px; }
-.rule-help { margin-bottom: 12px; }
 /* 规则卡片右上角两枚按钮：新建科目在左，新增规则在右 */
 .section-head-actions { display: flex; align-items: center; gap: 8px; }
-/* 新建科目弹窗：一张票一行，匹配对象在上、规则在下 */
-.quick-match { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-.quick-hint { font-size: 12px; }
-.quick-line { display: flex; align-items: center; gap: 8px; margin-top: 6px; }
-.quick-item-name { flex: none; width: 190px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; color: #303133; }
-.quick-keyword { flex: none; width: 190px; }
-/* 下拉吃掉剩下的宽度，但不挤没 */
-.quick-subject-select { flex: 1 1 180px; min-width: 0; }
-.quick-cover { margin-top: 4px; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.quick-items { margin-top: 2px; }
-.quick-note { float: left; font-size: 12px; line-height: 32px; }
+/* 新建科目弹窗：一张发票一张卡片，匹配方式在上、规则在下。
+   提示语一律不摆（用户 2026-11-17：「整个页面提示要少」）—— 控件自己说清楚。 */
+.quick-dialog { border-radius: 12px; box-shadow: 0 18px 48px rgba(15, 23, 42, 0.16); overflow: hidden; }
+.quick-dialog :deep(.el-dialog__header) { padding: 16px 20px 12px; border-bottom: 1px solid #edf0f4; margin-right: 0; }
+.quick-dialog :deep(.el-dialog__body) { padding: 14px 20px 4px; }
+.quick-dialog :deep(.el-dialog__footer) { padding: 10px 20px 16px; }
+.quick-head { display: flex; align-items: baseline; gap: 10px; }
+.quick-title { font-size: 16px; font-weight: 600; color: var(--cwq-chrome-strong); }
+.quick-sub { font-size: 12px; color: var(--cwq-muted); }
+.quick-list { display: flex; flex-direction: column; gap: 10px; max-height: 62vh; overflow-y: auto; padding-right: 4px; }
+.quick-card { border: 1px solid #e8ecf2; border-radius: 10px; background: #fff; }
+.quick-card-head { display: flex; align-items: center; gap: 8px; padding: 9px 14px; border-bottom: 1px solid #f1f3f6; }
+.quick-invoice-no { font-size: 13px; font-weight: 600; color: #1f2329; font-variant-numeric: tabular-nums; }
+.quick-party { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; color: #475467; }
+.quick-badge { flex: none; padding: 1px 9px; border-radius: 999px; background: #f4f6f8; color: #7a8494; font-size: 12px; }
+.quick-card-body { display: flex; flex-direction: column; gap: 10px; padding: 12px 14px 14px; }
+/* 规则行按列对齐：「项目名称 / 关键词 / 入账科目 / 新建科目」，两种匹配方式同一套列宽 */
+.quick-rule-row { display: grid; grid-template-columns: 210px 190px minmax(0, 1fr) auto; align-items: center; gap: 8px; }
+.quick-rule-list .quick-rule-row + .quick-rule-row { margin-top: 8px; }
+.quick-rule-row :deep(.el-select),
+.quick-rule-row :deep(.el-input) { width: 100%; }
+.quick-item-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; font-weight: 500; color: #344054; }
+/* 供应商/客户整票一条规则：这一列写「整票 N 项」，不摆项目名 */
+.quick-item-all { color: #667085; font-weight: 400; }
+/* 页脚：说明在左、按钮在右；不再用 float 跟按钮抢同一条基线 */
+.quick-foot { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+.quick-note { flex: 1 1 auto; min-width: 0; font-size: 12px; line-height: 1.6; color: var(--cwq-muted); }
+.quick-foot-actions { flex: none; display: flex; gap: 8px; }
 .invoice-detail { padding: 2px 10px 12px 44px; }
 /* 这一排**只占一行**（用户 2026-11-02 批注：「怎么搞到第二行去了」）。
 

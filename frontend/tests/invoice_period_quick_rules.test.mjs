@@ -71,7 +71,7 @@ console.log('== 新建科目弹窗 ==')
 
 t('弹窗**一张发票一行**（多项目也不摊成多条）', () => {
   assert.match(VIEW, /v-model="quickVisible"/)
-  assert.match(VIEW, /row-key="record_id"/)
+  assert.match(VIEW, /:key="row\.record_id"/)
   const open = VIEW.slice(VIEW.indexOf('function openQuickCreate'), VIEW.indexOf('function switchMatchType'))
   assert.match(open, /groups\.get\(row\.record_id\)/, '按发票归拢')
   assert.match(open, /group\.items\.push/, '同一张票的项目挂在它下面')
@@ -99,9 +99,19 @@ t('同一张票有多个未匹配项目时，弹窗里能分别看到', () => {
 
 t('入账科目可检索已有末级科目，也可快捷新建科目', () => {
   assert.match(VIEW, /filterable[^>]*>\s*<el-option v-for="s in subjects"/)
-  assert.match(VIEW, />新建科目</)
+  assert.match(VIEW, /新建科目/)
   assert.doesNotMatch(VIEW, /新建末级科目/, '按钮就叫「新建科目」')
   assert.match(VIEW, /<SubjectFormDialog[^>]*v-model="quickSubjectVisible"/)
+})
+
+t('建科目时科目名预填这一行的关键词', () => {
+  const open = VIEW.slice(VIEW.indexOf('async function openQuickSubject'))
+  assert.match(open.slice(0, 400), /quickSubjectPreset\.value = String\(target\.keyword/,
+    '关键词就是这张票要入账的东西，别再让人抄一遍')
+  assert.match(VIEW, /:preset-name="quickSubjectPreset"/, '走只填名称那条路，不当编码/指着已有科目')
+  // 科目建好后自动填进这一行的入账科目
+  const saved = VIEW.slice(VIEW.indexOf('function onQuickSubjectSaved'))
+  assert.match(saved.slice(0, 300), /quickSubjectRow\.value\.subject_id = created\.id/)
 })
 
 t('科目落当前会计年度', () => {
@@ -116,6 +126,19 @@ t('同一关键词只建一条规则（同一个供应商的几张票会撞上�
 
 t('规则建好后重算相关批次，兜底标记才会消失', () => {
   assert.match(VIEW, /invoiceApi\.previewBatch\(store\.bookId, id, local\)/)
+})
+
+t('科目弹窗：只给 presetName 时预填名称，不接管编码与上级', () => {
+  const DIALOG = fs.readFileSync(
+    new URL('../src/components/SubjectFormDialog.vue', import.meta.url), 'utf8')
+  assert.match(DIALOG, /presetName: \{ type: String/, '要有只填名称的入口')
+  assert.match(DIALOG, /const typedName = String\(props\.presetName/)
+  assert.match(DIALOG, /form\.name = asName \? typed : typedName/, '人敲的还是优先，其次才是预设名称')
+})
+
+t('本页不留常驻说明条（用户 2026-11-17：提示要少）', () => {
+  assert.doesNotMatch(VIEW, /同一优先级下取更长关键词/, '科目规则卡上的说明条已删')
+  assert.doesNotMatch(VIEW, /进项发票默认按「项目名称」匹配/, '弹窗顶部的说明条已删')
 })
 
 console.log(`\n${pass} passed, ${fail} failed`)

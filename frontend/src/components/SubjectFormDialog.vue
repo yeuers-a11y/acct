@@ -68,6 +68,14 @@ const props = defineProps({
   // 整份表单照它铺：编码留他敲的，上级按编码的最长前缀判，类别方向跟着上级走
   preset: { type: String, default: '' },
   /**
+   * 只预填**名称**（不当编码、也不当「指着的已有科目」）。
+   *
+   * 发票「新建科目」用：关键词（项目名/供应商名）已经预填好了，科目名照抄它，
+   * 上级科目由人选 —— 关键词万一正好跟某个已有科目同名，也不该被当成
+   * 「你要在它底下建」。
+   */
+  presetName: { type: String, default: '' },
+  /**
    * 人**指着**的那个已有科目（面板里点的那一行）。
    *
    * 跟 preset 正好反过来：preset 是「我要照这个**新**号建一个」，
@@ -210,6 +218,7 @@ function setAutoCode() {
 watch(() => props.modelValue, (open) => {
   if (!open) return
   const typed = String(props.preset || '').trim()
+  const typedName = String(props.presetName || '').trim()
   const ctx = String(props.contextCode || '').trim()
   // 人敲的是编码还是名字：带中文的一律当名字（「工商银行」），
   // 其余当编码（「100204」「b00104」）。落到哪个框，别让人自己再判断一遍。
@@ -227,7 +236,7 @@ watch(() => props.modelValue, (open) => {
     form.parent_id = target.id
     form.category = target.category
     form.direction = target.direction || dirOf(target.category)
-    form.name = asName ? typed : ''
+    form.name = asName ? typed : typedName
     autoCode.value = ''
     setAutoCode()          // 按新上级接下一个没用过的号
     return
@@ -237,7 +246,7 @@ watch(() => props.modelValue, (open) => {
   const guess = typed && !asName ? parentForCode(typed) : null
   const parent = parentOf(guess ? guess.id : props.parentId)
   form.parent_id = parent ? parent.id : null
-  form.name = asName ? typed : ''
+  form.name = asName ? typed : typedName
   if (parent) {
     form.category = parent.category
     form.direction = parent.direction || dirOf(parent.category)
