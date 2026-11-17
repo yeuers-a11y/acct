@@ -93,7 +93,7 @@
 | **邮件通知** | SMTP 事件通知，带发送频率限制 |
 | **计划任务** | 外部 cron 驱动，租约领取 + 咨询锁，支持插件注册自己的周期任务 |
 | **插件扩展** | 受信任插件：自带后端接口、前端页面、数据表、账套级配置、hook、定时任务 |
-| **MCP 服务** | 11 个查询工具 + 3 个提案工具；AI 不能替人确认，但免身份验证的账务动作它直接执行 |
+| **MCP 服务** | 12 个查询工具 + 3 个提案工具；AI 不能替人确认，但免身份验证的账务动作它直接执行 |
 
 ---
 
@@ -429,6 +429,7 @@ cd backend && .venv/bin/python scripts/data_health_check.py
 | 明细 | `search_vouchers`、`ledger_balance`、`list_fund_sources`、`get_fund_line` |
 | 分析 | `income_expense_trend`、`render_report` |
 | 共享卡账面 | `get_shared_card_ledger_line`（银行侧用 `get_fund_line`，两侧由 agent 自己逐笔比） |
+| 普通账户账面 | `get_account_ledger_line`（与共享卡账面侧同一套字段，余额带符号 `book_balance`） |
 | 提案与账务变更 | `propose_voucher_changes`、`propose_accounting_changes`、`get_change_proposal` |
 
 管理员可在 `/api/system/mcp-tokens` 签发、轮换和吊销令牌；本人在“外部拓展”管理自己的密钥。有调用频次上限、单次最大页数、最大查询月数、语句超时，并记录审计日志。
@@ -451,7 +452,8 @@ cd backend && .venv/bin/python scripts/data_health_check.py
 余额、趋势、报表是聚合结果，账状态看 `coverage` —— 回答用户时要说明「有凭证，但还没记账」。
 要只看已记账传 `include_unposted=false`。
 「钱到底付出去没有」由 agent 用 `search_vouchers` 的分录（带 `counterparty_cash`）
-自己判：对方是现金类科目才是付了，对方是负债类只是计提。
+自己判：对方是现金类科目才是付了，对方是负债类只是计提，**对方是损益类（内部抵消）
+或权益类（结转）则不是付款依据**，`counterparty_cash=false` 不等于没付。
 **含未记账的余额与报表是「预计口径」** —— 那些凭证记上账（或被改、被删）后数会变，
 notes 里会写明「预计余额 / 草稿口径的预计报表」，别当定稿引用。
 **报表有质量闸**：模板引用了本科目表没有的科目、资产负债表不平且差额不是未结转损益、
@@ -473,6 +475,18 @@ notes 里会写明「预计余额 / 草稿口径的预计报表」，别当定�
 `get_shared_card_ledger_line` 读共享卡的**账面侧**（各成员账套登记科目上的逐笔分录
 与逐期余额）—— 它**不必先上传对账单**：没有对账单时期间来自各账套自己的会计期间，
 返回体标 `bank_available=false`，`notes[]` 说明银行侧是空的。
+`get_account_ledger_line` 读**普通账户**的账面侧：与共享卡账面侧**同一套行字段**
+（逐笔 + 每笔之后的余额、逐期期初/借方/贷方/期末），余额带符号（借正贷负）。
+普通账户没有人工核对组，`reconciled` 恒为 `false` —— 它只说明此刻不在任何有效组里，
+与两侧余额是否相等、凭证是否记账都无关，也不等于从未核对过；`id` 同样恒为 `null`
+（宿主明细账不暴露分录主键）。银行侧继续用 `get_fund_line`。
+`income_expense_trend` 与 `render_report` 可传 `book_ids` 一次查多本账：
+`book_id` 仍是**锚点**，顶层就是锚点那本的数，附加账套逐个放在 `books[]` 里
+（各自 `status` / `coverage` / `error`）。**不提供跨账套合计** —— 没有抵消口径的
+汇总会把内部往来重复计数，需要集团口径请先在账上做抵消。
+报表跨账套要求 `period_code` 与内置 `template_code`（账套内的 `period_id` /
+`template_id` 各本各不相同，跨账套传它们会直接报错）；`book_ids` 只作用于它涉及的
+附加账套，列表去重后只剩锚点时就按单账套处理，返回体与不传完全一致。
 共享卡能力未部署或不支持时返回中文 `not_supported`，不暴露内部插件版本要求；
 业务错误同时以结构化回执和相同 JSON 文本返回，兼容只读文本的客户端。
 账套有自定义报表模板时，`accounting_context.templates` 会把它排在内置模板前面，

@@ -38,11 +38,13 @@ from pydantic import Field
 from sqlalchemy import func, or_, select
 
 from app.accounting.years import subjects_of
+from app.core.config import settings
 from app.core.money import money_str_or_text
 from app.ledger.engine import LedgerEngine
 from app.models import Period, ReportTemplate, Subject, Voucher
 from app.mcp.caliber import (
     CATEGORY_CN,
+    McpPeriodError,
     all_periods,
     current_period,
     find_period_by_code,
@@ -52,7 +54,7 @@ from app.mcp.caliber import (
     resolve_year,
 )
 from app.mcp.coverage import coverage_note, voucher_coverage
-from app.mcp.errors import McpBadRequest, McpNotFoundError
+from app.mcp.errors import McpBadRequest, McpError, McpNotFoundError
 from app.mcp.schemas import (
     IncomeExpenseTrendResult,
     RenderReportResult,
@@ -104,6 +106,10 @@ TREND_DESCRIPTION = (
     "只看已记账请传 include_unposted=false。"
     "同比只比**同月区间**（本年有数的那几个月 vs 上一年同样的那几个月），"
     "比较的两段区间写在 yoy_basis 里；比不了就不给数字。"
+    "book_ids 是**附加账套**（跨账套查询）：每本用同一个年度、同一套口径各算一遍，"
+    "结果在 books[]（含每本的 status / coverage / notes 与失败原因）；"
+    "顶层 series / yoy / coverage 仍只属于 book_id 那本。"
+    "**本工具不给跨账套合计** —— 各账套的覆盖与年度不同，不要把它们的数相加。"
 )
 
 REPORT_DESCRIPTION = (
@@ -121,6 +127,11 @@ REPORT_DESCRIPTION = (
     "资产负债表不平、利润表净利润与同口径收支趋势对不上，这四种情况都会直接"
     "报错、不返回可能错误的数字；确认要拿降级结果（quality=DEGRADED）再传 "
     "allow_degraded=true。"
+    "book_ids 是**附加账套**（跨账套查询）：必须同时传**共同的 period_code** 与**内置 "
+    "template_code**，附加账套只按账套自己那份内置基线渲染、逐本做质量校验，"
+    "结果在 books[]（含每本的 status / quality / checks / notes 与失败原因）；"
+    "顶层字段仍只属于 book_id 那本。跨账套**不合并报表行**，也拒绝模板、期间"
+    "靠账套内 id（template_id / period_id）。"
 )
 
 #: 趋势工具支持的粒度。
@@ -286,53 +297,83 @@ def _buckets(periods: list[Period], granularity: str) -> list[tuple[str, list[Pe
     return [(str(periods[0].year), list(periods))]
 
 
-@mcp_tool(name="income_expense_trend", description=TREND_DESCRIPTION)
-def income_expense_trend(
-    ctx: Context,
-    book_id: BookId,
-    year: RequiredYear,
-    granularity: Annotated[str, Field(
-        description="汇总粒度：month 按月 / quarter 按季 / year 按年",
-        json_schema_extra={"enum": ["month", "quarter", "year"]})] = "month",
-    categories: Annotated[Optional[list[str]], Field(
-        description="只统计这些损益科目类别；可传英文码或中文名")] = None,
-    include_unposted: IncludeUnposted = True,
-) -> IncomeExpenseTrendResult:
-    """某一会计年度的收支趋势（按月 / 按季 / 按年）。
+# --------------------------------------------------------------------- 跨账套
+#
+# **跨账套只做「逐本给结果」，不做合计。**
+# 合计要么是「未抵消汇总」，要么就是一个错数：各账套的期间覆盖、科目表
+# 年度、模板、记账进度都可能不同，把它们的数直接相加，得到的不是任何
+# 已定义的口径（方案 §P2-3 的合计前置条件、§0「不生成未经定义的集团合计」）。
+# 所以这两个工具只把 `book_ids` 的账套各算一遍、放在 `books[]` 里，
+# 顶层字段仍是锚点账套的含义 —— 旧调用一个字节都不变。
 
-    入参：
 
-    * ``book_id`` —— 账套 id（**必填**，可见性随令牌绑定用户的授权走）。
-    * ``year`` —— 会计年度（**必填**）。科目表每个年度各有一份，跨年请按
-      年度显式指定。
-    * ``granularity`` —— ``"month"``（默认）/ ``"quarter"`` / ``"year"``。
-    * ``categories`` —— 可选的科目类别过滤（英文码或中文名）。
-    * ``include_unposted`` —— 默认 ``true``（已记账与未记账都统计）。
-      这一条以前没有，是「2026 年返回 12 期全 0、还给出同比 -100%」的
-      直接原因（那一年的凭证一张都没记账）。现在**默认就把未记账的算进来**
-      —— 当期通常还没结账，未记账凭证是常态，一次调用就该拿到完整事实，
-      不必再补传参数重来一次；要退回只看已记账传 ``false``。无论开关如何，
-      返回里都带 ``coverage`` 说明这次到底覆盖了多少张凭证 —— 零值不再
-      是一句没有来由的话。
+def _cross_book_members(tc, anchor_book_id: int,
+                        book_ids: Optional[list[int]]) -> list[tuple[int, Any]]:
+    """``book_ids`` → 真正要查的**附加账套**：去重、去掉锚点、限数量、逐个先鉴权。
+
+    **为什么先全部鉴权**：任一账套没有权限时整次调用按既有授权错误返回，
+    不返回其他账套的数 —— 否则一次 403 里夹着半份结果，等于把「哪些账套
+    存在、查到了什么」漏给了没有权限的调用方（方案 §P2-3「权限与输入」）。
     """
-    tc = current_tool_context(ctx)
-    book = require_book(tc, book_id)
-
-    gran = (granularity or "").strip().lower()
-    if gran not in GRANULARITIES:
+    if book_ids is None:
+        return []
+    if not book_ids:
+        raise McpBadRequest("book_ids 不要传空数组；查单账套请省略这个参数")
+    ordered: list[int] = []
+    for raw in book_ids:
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            raise McpBadRequest(
+                f"book_ids 里只能是账套 id（整数），收到的是 {raw!r}") from None
+        if value <= 0:
+            raise McpBadRequest(f"book_ids 里的账套 id 必须为正整数，收到的是 {value}")
+        # 锚点已经在顶层算过一次；重复 id 不重复取数。
+        if value == int(anchor_book_id) or value in ordered:
+            continue
+        ordered.append(value)
+    limit = int(settings.mcp_max_cross_books)
+    if len(ordered) > limit:
         raise McpBadRequest(
-            f"暂不支持的粒度「{granularity}」；可用取值：{'、'.join(GRANULARITIES)}")
+            f"这次带了 {len(ordered)} 个附加账套，超过单次上限 {limit} 个；"
+            "请拆成多次查询")
+    return [(book_id, require_book(tc, book_id)) for book_id in ordered]
 
-    year = resolve_year(tc.db, book, year)
 
+def _trend_one_book(tc, book_id: int, year: int, gran: str,
+                    categories: Optional[list[str]], include_unposted: bool,
+                    *, member: bool = False) -> dict[str, Any]:
+    """**一本账**的收支趋势。单账套与跨账套共用这一份。
+
+    ``member=True``（附加账套）时：这个年度没有会计期间、或者有期间但
+    该年没有可参与损益汇总的科目，都**不抛错** —— 返回 ``status``
+    （``NO_PERIOD`` / ``NO_CHART``）与一条说明，让整次跨账套调用继续。
+    这两种情况都是**未知，不是 0**：把「这本账还没建科目表」报成「收支为 0」
+    是这张表最容易犯也最难发现的错。
+
+    锚点（``member=False``）保持原来的行为：没有期间直接报参数错误。
+    """
     periods = [p for p in all_periods(tc.db, book_id) if p.year == year]
     if not periods:
         every = all_periods(tc.db, book_id)
         span = (f"{every[0].code} ~ {every[-1].code}" if every else "（该账套还没有会计期间）")
-        raise McpBadRequest(
-            f"该账套没有 {year} 年的会计期间（现有期间：{span}）")
+        message = f"该账套没有 {year} 年的会计期间（现有期间：{span}）"
+        if not member:
+            raise McpBadRequest(message)
+        return {"status": "NO_PERIOD", "series": [], "yoy": None, "yoy_basis": None,
+                "coverage": None, "year": year,
+                "notes": [f"该账套没有 {year} 年的会计期间（现有期间：{span}）—— "
+                          "这一年的收支是**未知**，不是 0。"],
+                "error": {"code": "no_period", "message": message}}
 
     subjects = _pl_subjects(tc.db, book_id, year, categories)
+    if member and not subjects and not _pl_subjects(tc.db, book_id, year, None):
+        message = (f"该账套 {year} 年的科目表里没有可参与损益汇总的末级科目"
+                   "（年度初始化可能还没做完）")
+        return {"status": "NO_CHART", "series": [], "yoy": None, "yoy_basis": None,
+                "coverage": None, "year": year,
+                "notes": [f"{message} —— 这一年的收支是**未知**，不是 0。"],
+                "error": {"code": "no_chart", "message": message}}
 
     coverage = voucher_coverage(tc.db, book_id, periods,
                                  include_unposted=include_unposted)
@@ -513,16 +554,96 @@ def income_expense_trend(
         notes.append(
             f"本次**没有**给同比数字（原因见上），本应比较的区间是 {yoy_basis}。")
 
-    tc.count(len(series))
+    return {"status": "OK", "series": series, "yoy": yoy, "yoy_basis": yoy_basis,
+            "coverage": coverage, "notes": notes, "year": year, "error": None}
+
+
+@mcp_tool(name="income_expense_trend", description=TREND_DESCRIPTION)
+def income_expense_trend(
+    ctx: Context,
+    book_id: BookId,
+    year: RequiredYear,
+    granularity: Annotated[str, Field(
+        description="汇总粒度：month 按月 / quarter 按季 / year 按年",
+        json_schema_extra={"enum": ["month", "quarter", "year"]})] = "month",
+    categories: Annotated[Optional[list[str]], Field(
+        description="只统计这些损益科目类别；可传英文码或中文名")] = None,
+    include_unposted: IncludeUnposted = True,
+    book_ids: Annotated[Optional[list[int]], Field(
+        description="**附加账套**（跨账套查询）：book_id 仍是锚点且一起算。"
+                    "每本的结果在 books[]，顶层 series / yoy / coverage 仍只属于锚点。"
+                    "重复值去重、锚点可省；传空数组报参数错误。"
+                    f"最多 {settings.mcp_max_cross_books} 个。"
+                    "**本工具不给跨账套合计**，不要把各账套的数自行相加")] = None,
+) -> IncomeExpenseTrendResult:
+    """某一会计年度的收支趋势（按月 / 按季 / 按年）。
+
+    入参：
+
+    * ``book_id`` —— 账套 id（**必填**，可见性随令牌绑定用户的授权走）。
+    * ``year`` —— 会计年度（**必填**）。科目表每个年度各有一份，跨年请按
+      年度显式指定。
+    * ``granularity`` —— ``"month"``（默认）/ ``"quarter"`` / ``"year"``。
+    * ``categories`` —— 可选的科目类别过滤（英文码或中文名）。
+    * ``include_unposted`` —— 默认 ``true``（已记账与未记账都统计）。
+      这一条以前没有，是「2026 年返回 12 期全 0、还给出同比 -100%」的
+      直接原因（那一年的凭证一张都没记账）。现在**默认就把未记账的算进来**
+      —— 当期通常还没结账，未记账凭证是常态，一次调用就该拿到完整事实，
+      不必再补传参数重来一次；要退回只看已记账传 ``false``。无论开关如何，
+      返回里都带 ``coverage`` 说明这次到底覆盖了多少张凭证 —— 零值不再
+      是一句没有来由的话。
+    * ``book_ids`` —— 可选的**附加账套**（跨账套）。每本用同一个 ``year``、
+      同一套类别与记账口径各算一遍，放在 ``books[]``；顶层字段仍是锚点。
+    """
+    tc = current_tool_context(ctx)
+    book = require_book(tc, book_id)
+
+    gran = (granularity or "").strip().lower()
+    if gran not in GRANULARITIES:
+        raise McpBadRequest(
+            f"暂不支持的粒度「{granularity}」；可用取值：{'、'.join(GRANULARITIES)}")
+
+    year = resolve_year(tc.db, book, year)
+
+    anchor = _trend_one_book(tc, book_id, year, gran, categories, include_unposted)
+
+    books: list[dict[str, Any]] = []
+    for member_id, member_book in _cross_book_members(tc, book_id, book_ids):
+        item = _trend_one_book(tc, member_id, year, gran, categories,
+                               include_unposted, member=True)
+        books.append({
+            "book_id": member_id,
+            "book_name": member_book.name,
+            "status": item["status"],
+            "year": item["year"],
+            "coverage": item["coverage"],
+            "series": item["series"],
+            "yoy": item["yoy"],
+            "yoy_basis": item["yoy_basis"],
+            "notes": item["notes"],
+            "error": item["error"],
+        })
+
+    notes = list(anchor["notes"])
+    if books:
+        notes.insert(0, (
+            f"本次是**跨账套**查询：顶层 series / yoy / coverage 只属于锚点账套"
+            f"（book_id={book_id}）；附加的 {len(books)} 本在 books[] 里，"
+            "每本的口径说明只对那一本有效。本工具**不给跨账套合计** —— "
+            "各账套的期间覆盖与科目表年度不同，把它们的数相加不是任何已定义的"
+            "口径；不要把各账套的数自行相加当集团数报出去。"))
+
+    tc.count(len(anchor["series"]))
     return envelope(IncomeExpenseTrendResult,
         caliber=TREND_CALIBER,
         notes=notes,
         year=year,
-        series=series,
-        yoy=yoy,
-        yoy_basis=yoy_basis,
+        series=anchor["series"],
+        yoy=anchor["yoy"],
+        yoy_basis=anchor["yoy_basis"],
         carry_forward_excluded=True,
-        coverage=coverage,
+        coverage=anchor["coverage"],
+        books=books,
     )
 
 
@@ -802,7 +923,7 @@ def _report_checks(db, book_id: int, template: ReportTemplate, result: dict,
 
 
 def _find_template(db, book_id: int, template_code: Optional[str],
-                   template_id: Optional[int]) -> ReportTemplate:
+                   template_id: Optional[int], *, builtin_only: bool = False) -> ReportTemplate:
     """找报表模板：**内置基线（book_id IS NULL）与该账套自己的副本都算数**。
 
     账套 fork 过模板之后，它的副本与内置基线**同一个 code** 两行
@@ -811,6 +932,10 @@ def _find_template(db, book_id: int, template_code: Optional[str],
     两个方向都会让 agent 拿到「模板不存在」。
 
     ``template_code`` 与 ``template_id`` 都给了以 **id** 为准（id 更精确）。
+
+    ``builtin_only=True`` 只认内置基线 —— 跨账套查询的附加账套走这一支：
+    自定义模板是**账套内**的东西，同一个 code 换个账套未必还有，而追加账套
+    不该因为「它没 fork 过这张表」而失败。
     """
     if template_id is not None:
         tpl = db.get(ReportTemplate, template_id)
@@ -821,6 +946,15 @@ def _find_template(db, book_id: int, template_code: Optional[str],
     code = (template_code or "").strip()
     if not code:
         raise McpBadRequest("必须指定 template_code（如 INCOME_SHEET）或 template_id")
+    if builtin_only:
+        tpl = db.scalar(
+            select(ReportTemplate)
+            .where(ReportTemplate.code == code, ReportTemplate.book_id.is_(None))
+            .limit(1)
+        )
+        if tpl is None:
+            raise McpNotFoundError(f"内置报表模板不存在：{code}")
+        return tpl
     tpl = db.scalar(
         select(ReportTemplate)
         .where(
@@ -896,61 +1030,17 @@ def _cell_money(cell: dict) -> dict:
     return out
 
 
-@mcp_tool(name="render_report", description=REPORT_DESCRIPTION)
-def render_report(
-    ctx: Context,
-    book_id: BookId,
-    template_code: Annotated[Optional[str], Field(
-        description="报表模板编码；内置为 BALANCE_SHEET/INCOME_SHEET，自定义模板请优先传 accounting_context.templates 里的 template_id")] = None,
-    template_id: Annotated[Optional[int], Field(
-        description="报表模板 id；优先使用它，可精确命中账套自定义模板")] = None,
-    period_code: PeriodCode = None,
-    period_id: Annotated[Optional[int], Field(
-        description="期间 id；与 period_code 二选一，id 优先")] = None,
-    include_unposted: IncludeUnposted = True,
-    include_formula: Annotated[bool, Field(
-        description="是否返回报表公式；默认 false，只返回行标题、列名和金额")] = False,
-    include_empty: Annotated[bool, Field(
-        description="是否返回没有数值的单元格；默认 false（紧凑输出：只返回有值的单元格）")] = False,
-    include_hidden: Annotated[bool, Field(
-        description="是否返回隐藏的行（如平衡校验行）与隐藏列；默认 false")] = False,
-    allow_degraded: Annotated[bool, Field(
-        description="质量校验没过时是否仍返回这张表；默认 false —— 校验不过直接报错，"
-                    "不返回可能错误的数字。true 时返回的行带 quality=DEGRADED 标记")] = False,
-) -> RenderReportResult:
-    """渲染某个账套的报表。
+def _render_one_book(tc, book, template: ReportTemplate, period: Period, *,
+                     include_unposted: bool, include_formula: bool,
+                     include_empty: bool, include_hidden: bool,
+                     allow_degraded: bool) -> dict[str, Any]:
+    """**一本账**的一张报表（求值 → 质量闸 → 整形）。单账套与跨账套共用这一份。
 
-    入参：
-
-    * ``book_id`` —— 账套 id（**必填**）。
-    * ``template_code`` / ``template_id`` —— 二选一。内置基线的 code 是
-      ``BALANCE_SHEET``（资产负债表）与 ``INCOME_SHEET``（利润表）。
-      如果 ``accounting_context.templates`` 里有 ``builtin=false`` 的用户模板，
-      优先传它的 ``template_id``；同 code 时用户模板已经顶替内置模板。
-    * ``period_code`` / ``period_id`` —— 二选一；都不传时取「当前在记的那一期」。
-    * ``include_unposted`` —— 默认 ``true``（已记账与未记账都算，与总账、
-      界面科目余额表的默认口径一致 —— 三处都含未记账）。这一条以前没有，
-      于是「账还没记账」这件事
-      在报表里看不出来：期初栏与期末栏会一起停在期初快照上、平衡校验照样
-      是 0.00 —— 看着一切正常，其实整个数是记账状态决定的。现在**默认就
-      含未记账**（当期还没结账，未记账凭证是常态），要退回只看已记账传
-      ``false``；无论开关如何都带 ``coverage`` 说明覆盖度。
-    * ``include_formula`` —— 默认 ``false``，只返回数值；排查模板时才传 ``true``。
-    * ``include_empty`` / ``include_hidden`` —— 默认 ``false``：只返回**有值的
-      单元格**，隐藏行（平衡校验行）与隐藏列不返回。列信息在顶层
-      ``columns[]`` 声明一次，行里的单元格只带列号与值。
-    * ``allow_degraded`` —— 默认 ``false``。**质量校验没过就不给数字**
-      （直接报错）：模板引用了本科目表没有的科目、科目类别与模板用法矛盾、
-      资产负债表不平、利润表净利润与同口径收支趋势对不上 —— 这四种情况都会
-      让返回体「看起来完全正常、结论却是错的」。确认要拿降级结果（带
-      ``quality=DEGRADED``）再传 ``true``。
+    模板与期间由调用方先解析好：锚点照旧「账套副本优先」，附加账套只认
+    内置基线（见 ``_find_template``）。质量闸不过时**照旧抛错**（
+    ``constraint_violation``）—— 跨账套调用方接住它，把那本标成 DEGRADED。
     """
-    tc = current_tool_context(ctx)
-    book = require_book(tc, book_id)
-
-    template = _find_template(tc.db, book_id, template_code, template_id)
-    period = _find_period(tc.db, book_id, period_code, period_id)
-
+    book_id = book.id
     # **整张表都交给报表求值器** —— MCP 不自己算报表。
     # evaluate() 抛 HTTPException 时由 MCP 的错误层翻成结构化错误，
     # 这里**不要**自己 try/except 吞掉它。
@@ -1148,34 +1238,214 @@ def render_report(
     if period.locked:
         notes.append("该期间已结账（locked=true），报表照读不误。")
 
-    tc.count(len(rows))
+    return {
+        "caliber": caliber,
+        "notes": notes,
+        # DEGRADED 是「这张表本身不可信」，不是「调用失败」—— 调用方逐本报。
+        "status": QUALITY_DEGRADED if quality == QUALITY_DEGRADED else QUALITY_OK,
+        "fields": {
+            "template": {
+                "id": template.id,
+                "code": template.code,
+                "name": template.name,
+                "type": template.type,
+                "builtin": template.book_id is None,
+            },
+            "period": {
+                "id": period.id,
+                "code": period.code,
+                "year": period.year,
+                "month": period.month,
+                "locked": bool(period.locked),
+            },
+            "quality": quality,
+            "checks": checks,
+            "columns": columns,
+            "rows": rows,
+            "carry_forward_excluded": bool(result.get("carry_forward_excluded")),
+            "carry_forward_period_amount": carry,
+            "notices": result.get("notices") or [],
+            "errors": errors,
+            "include_unposted": include_unposted,
+            "coverage": coverage,
+        },
+    }
+
+
+def _failed_report_book(member_id: int, member_book, status: str,
+                        message: str, *, checks=None, coverage=None,
+                        reasons=None, code: str = "") -> dict[str, Any]:
+    """一个附加账套**没出表**时的 ``books[]`` 条目。
+
+    原因分五类，**互不冒充**：``NO_PERIOD``（这本账没有这个期间）、
+    ``NO_TEMPLATE``（没有这份内置模板）、``DEGRADED``（质量闸没过）、
+    ``ERROR``（其他取数失败）。没有数的账套在这里**就是没有数**，
+    不给 0 行、不给空表。
+    """
+    return {
+        "book_id": member_id,
+        "book_name": getattr(member_book, "name", "") or "",
+        "status": status,
+        "quality": QUALITY_DEGRADED if status == "DEGRADED" else None,
+        "checks": checks,
+        "coverage": coverage,
+        "notes": list(reasons or ([message] if message else [])),
+        "error": {"code": code or status.lower(), "message": message},
+    }
+
+
+@mcp_tool(name="render_report", description=REPORT_DESCRIPTION)
+def render_report(
+    ctx: Context,
+    book_id: BookId,
+    template_code: Annotated[Optional[str], Field(
+        description="报表模板编码；内置为 BALANCE_SHEET/INCOME_SHEET，自定义模板请优先传 accounting_context.templates 里的 template_id")] = None,
+    template_id: Annotated[Optional[int], Field(
+        description="报表模板 id；优先使用它，可精确命中账套自定义模板")] = None,
+    period_code: PeriodCode = None,
+    period_id: Annotated[Optional[int], Field(
+        description="期间 id；与 period_code 二选一，id 优先")] = None,
+    include_unposted: IncludeUnposted = True,
+    include_formula: Annotated[bool, Field(
+        description="是否返回报表公式；默认 false，只返回行标题、列名和金额")] = False,
+    include_empty: Annotated[bool, Field(
+        description="是否返回没有数值的单元格；默认 false（紧凑输出：只返回有值的单元格）")] = False,
+    include_hidden: Annotated[bool, Field(
+        description="是否返回隐藏的行（如平衡校验行）与隐藏列；默认 false")] = False,
+    allow_degraded: Annotated[bool, Field(
+        description="质量校验没过时是否仍返回这张表；默认 false —— 校验不过直接报错，"
+                    "不返回可能错误的数字。true 时返回的行带 quality=DEGRADED 标记")] = False,
+    book_ids: Annotated[Optional[list[int]], Field(
+        description="**附加账套**（跨账套查询）：book_id 仍是锚点且一起渲染。"
+                    "跨账套时必须同时传共同的 period_code 与**内置** template_code，"
+                    "并拒绝 template_id / period_id（那是账套内的 id）。"
+                    "每本的结果在 books[]（独立渲染、不合并行），顶层仍只属于锚点。"
+                    "重复值去重、锚点可省；传空数组报参数错误。"
+                    f"最多 {settings.mcp_max_cross_books} 个")] = None,
+) -> RenderReportResult:
+    """渲染某个账套的报表。
+
+    入参：
+
+    * ``book_id`` —— 账套 id（**必填**）。
+    * ``template_code`` / ``template_id`` —— 二选一。内置基线的 code 是
+      ``BALANCE_SHEET``（资产负债表）与 ``INCOME_SHEET``（利润表）。
+      如果 ``accounting_context.templates`` 里有 ``builtin=false`` 的用户模板，
+      优先传它的 ``template_id``；同 code 时用户模板已经顶替内置模板。
+    * ``period_code`` / ``period_id`` —— 二选一；都不传时取「当前在记的那一期」。
+    * ``include_unposted`` —— 默认 ``true``（已记账与未记账都算，与总账、
+      界面科目余额表的默认口径一致 —— 三处都含未记账）。这一条以前没有，
+      于是「账还没记账」这件事
+      在报表里看不出来：期初栏与期末栏会一起停在期初快照上、平衡校验照样
+      是 0.00 —— 看着一切正常，其实整个数是记账状态决定的。现在**默认就
+      含未记账**（当期还没结账，未记账凭证是常态），要退回只看已记账传
+      ``false``；无论开关如何都带 ``coverage`` 说明覆盖度。
+    * ``include_formula`` —— 默认 ``false``，只返回数值；排查模板时才传 ``true``。
+    * ``include_empty`` / ``include_hidden`` —— 默认 ``false``：只返回**有值的
+      单元格**，隐藏行（平衡校验行）与隐藏列不返回。列信息在顶层
+      ``columns[]`` 声明一次，行里的单元格只带列号与值。
+    * ``allow_degraded`` —— 默认 ``false``。**质量校验没过就不给数字**
+      （直接报错）：模板引用了本科目表没有的科目、科目类别与模板用法矛盾、
+      资产负债表不平、利润表净利润与同口径收支趋势对不上 —— 这四种情况都会
+      让返回体「看起来完全正常、结论却是错的」。确认要拿降级结果（带
+      ``quality=DEGRADED``）再传 ``true``。
+    * ``book_ids`` —— 可选的**附加账套**（跨账套）：同一期间、各自内置基线
+      独立渲染，放在 ``books[]``；顶层字段仍是锚点。
+    """
+    tc = current_tool_context(ctx)
+    book = require_book(tc, book_id)
+
+    members = _cross_book_members(tc, book_id, book_ids)
+    if members:
+        # **跨账套必须是「同一张表、同一个期间」**，而这两样在账套之间只能用
+        # 名字对齐：模板 id 与期间 id 都是账套内的序号（方案 §P2-4）。
+        if template_id is not None:
+            raise McpBadRequest(
+                "跨账套查询不能用 template_id（它是账套内的 id）；"
+                "请传内置 template_code")
+        if period_id is not None:
+            raise McpBadRequest(
+                "跨账套查询不能用 period_id（它是账套内的 id）；"
+                "请传共同的 period_code")
+        if not (template_code or "").strip():
+            raise McpBadRequest(
+                "跨账套查询必须传内置 template_code（如 INCOME_SHEET）；"
+                "自定义模板是账套自己的，不跨账套复用")
+        if not (period_code or "").strip():
+            raise McpBadRequest(
+                "跨账套查询必须显式指定 period_code —— 各账套的「当前期」不同，"
+                "不能用各自的当前期凑成同一个窗口")
+
+    # 锚点照旧：账套自己的模板副本优先，期间按 id / code / 当前期解析。
+    template = _find_template(tc.db, book_id, template_code, template_id)
+    period = _find_period(tc.db, book_id, period_code, period_id)
+
+    anchor = _render_one_book(
+        tc, book, template, period,
+        include_unposted=include_unposted, include_formula=include_formula,
+        include_empty=include_empty, include_hidden=include_hidden,
+        allow_degraded=allow_degraded)
+
+    books: list[dict[str, Any]] = []
+    for member_id, member_book in members:
+        try:
+            member_period = find_period_by_code(tc.db, member_id, period_code)
+        except McpPeriodError as exc:
+            books.append(_failed_report_book(
+                member_id, member_book, "NO_PERIOD", exc.message, code="no_period"))
+            continue
+        try:
+            # 附加账套**只认内置基线**：自定义模板与副本是账套自己的东西。
+            member_template = _find_template(
+                tc.db, member_id, template_code, None, builtin_only=True)
+        except McpNotFoundError as exc:
+            books.append(_failed_report_book(
+                member_id, member_book, "NO_TEMPLATE", exc.message, code="no_template"))
+            continue
+        try:
+            item = _render_one_book(
+                tc, member_book, member_template, member_period,
+                include_unposted=include_unposted, include_formula=include_formula,
+                include_empty=include_empty, include_hidden=include_hidden,
+                allow_degraded=allow_degraded)
+        except McpBadRequest as exc:
+            # 质量闸不过：这一本不给数字，但要把它自己的校验结论一起带出去 ——
+            # 「为什么这本不可信」正是调用方要的。
+            detail = exc.detail or {}
+            books.append(_failed_report_book(
+                member_id, member_book,
+                "DEGRADED" if exc.code == "constraint_violation" else "ERROR",
+                exc.message, checks=detail.get("checks"),
+                coverage=detail.get("coverage"), reasons=detail.get("reasons"),
+                code=exc.code))
+            continue
+        except McpError as exc:
+            books.append(_failed_report_book(
+                member_id, member_book, "ERROR", exc.message, code=exc.code))
+            continue
+        books.append({
+            "book_id": member_id,
+            "book_name": member_book.name,
+            "status": item["status"],
+            **item["fields"],
+            "notes": item["notes"],
+            "error": None,
+        })
+
+    notes = list(anchor["notes"])
+    if books:
+        notes.insert(0, (
+            f"本次是**跨账套**查询：顶层 template / period / quality / columns / rows "
+            f"只属于锚点账套（book_id={book_id}）；附加的 {len(books)} 本在 books[] 里，"
+            "每本独立渲染、**没有合并报表行**，每本的口径说明只对那一本有效。"
+            "**不要把各账套的行相加**当集团报表。"))
+
+    tc.count(len(anchor["fields"]["rows"]))
     return envelope(RenderReportResult,
-        caliber=caliber,
+        caliber=anchor["caliber"],
         notes=notes,
-        template={
-            "id": template.id,
-            "code": template.code,
-            "name": template.name,
-            "type": template.type,
-            "builtin": template.book_id is None,
-        },
-        period={
-            "id": period.id,
-            "code": period.code,
-            "year": period.year,
-            "month": period.month,
-            "locked": bool(period.locked),
-        },
-        quality=quality,
-        checks=checks,
-        columns=columns,
-        rows=rows,
-        carry_forward_excluded=bool(result.get("carry_forward_excluded")),
-        carry_forward_period_amount=carry,
-        notices=result.get("notices") or [],
-        errors=errors,
-        include_unposted=include_unposted,
-        coverage=coverage,
+        books=books,
+        **anchor["fields"],
     )
 
 

@@ -20,14 +20,23 @@
 ======================  ====================================================
 已付                    费用科目借方 + **现金类**对方（1001/1002/1012）
 仅计提未付              费用科目借方 + **负债类**对方（2202 应付账款等）
+不是付款                费用科目借方 + **损益类 / 权益类**对方（内部管理费、
+                        本年利润等）—— 内部抵消与结转，只动账面不动钱
 有凭证但未记账          ``voucher.status == "UNPOSTED"``
 本期无记录              该期间该科目一条相关凭证都没有
 ======================  ====================================================
 
-现金类科目的判据是**编码前缀**（``accounting/organize.CASH_SUBJECT_PREFIXES``），
-不是科目类别、也不是分录方向；「收入方」则按**顶层科目名白名单**
-（收入/收益/补偿）判定。这两套判据都在 ``app/mcp/caliber.py`` 里，本模块
-只调用、不重写。
+**内部抵消不是付款依据。** 损益类科目之间的内部抵消（内部管理费、内部租赁
+一类）在两本账上同时记一笔收入与一笔费用，两边合起来归零 —— 它证明的是
+「账上对冲过」，不是「钱付出去了」；同样，对方是权益类「本年利润」的是
+结转损益凭证，也跟付款无关。``counterparty_cash=false`` 只说明**对方不是
+现金类**，到底是计提、内部抵消还是结转，要看对方科目的类别 —— 不能把
+false 一律读成「没付」。
+
+现金类科目的判据是**编码前缀**（``accounting/organize.CASH_SUBJECT_PREFIXES``，
+经 ``app/mcp/caliber.py`` 转出），不是科目类别、也不是分录方向；「收入方」
+按**顶层科目名白名单**（收入/收益/补偿）判定。``_counterparty_cash`` 的
+实现就在本模块（它只回答「对方是不是现金类」），现金前缀不在这里另写一份。
 
 **口径不重写。**
 余额委托 ``ledger/queries.balance_sheet_of_accounts``（与界面同一份实现），
@@ -57,6 +66,7 @@ from app.core.config import settings
 from app.core.voucher_no import seq_of
 from app.ledger.queries import (
     balance_sheet_of_accounts,
+    detail_ledger,
     filter_balance_rows,
     subjects_for_periods,
 )
@@ -77,11 +87,13 @@ from app.mcp.caliber import (
     money_value,
     parse_date,
     resolve_year,
+    subject_dict,
 )
 from app.mcp.coverage import coverage_note, voucher_coverage
 from app.mcp.auth import accessible_books
 from app.mcp.errors import McpBadRequest, McpForbiddenError, McpInternalError, McpNotFoundError, McpNotSupportedError
 from app.mcp.schemas import (
+    AccountLedgerLineResult,
     FundLineResult,
     FundSourceListResult,
     LedgerBalanceResult,
@@ -160,8 +172,12 @@ _DESC_SEARCH = (
     "group_by 的分组**默认按 |净额| 降序取前 group_limit 组（默认 50）**，"
     "group_total 与 group_totals 仍是全部分组的数，翻页用 group_page。"
     "每条分录带 `counterparty_cash`（对方是不是现金类科目）：对方是现金类"
-    "（1001/1002/1012）⇒ 钱付了；对方是负债类 ⇒ 只计提没付；付款金额按"
-    "**整张凭证**里该科目的分录合计，不要只取其中一条。"
+    "（1001/1002/1012）⇒ 钱付了；对方是负债类 ⇒ 只计提没付。"
+    "**对方是损益类或权益类 ⇒ 这条不是付款依据**：损益类对方多半是内部抵消"
+    "（内部管理费、内部租赁一类：两边账上同时记收入与费用），权益类对方是"
+    "结转本年利润 —— 都只动账面、不动钱，既不能当成钱付出去了，也不能当成"
+    "计提了还没付。`counterparty_cash=false` **不等于没付**，看对方科目类别再判。"
+    "付款金额按**整张凭证**里该科目的分录合计，不要只取其中一条。"
     "每一张凭证都带 `version`（乐观锁令牌）与 `attachments`（附单据张数）："
     "要**修改**一张未记账凭证时，先用 status=UNPOSTED 配 include_entries=true "
     "把它查全，再把 `version` 原样带进提案的 expected_version。"
@@ -1054,6 +1070,15 @@ def search_vouchers(
         "**未剔除**损益结转凭证 —— 结转凭证把损益余额搬到本年利润，"
         "统计费用/收入时通常要加 exclude_carry_forward=true，否则会重复计入。")
 
+    # **counterparty_cash 是「对方是不是现金类」，不是「付没付」。**
+    # 只有带了分录（include_entries）的时候这句话才有用 —— 没有分录时
+    # 这个字段根本不在返回体里，说它只是噪音。
+    if include_entries and items:
+        notes.append(
+            "counterparty_cash 只回答「对方是不是现金类」：false 可能是负债类"
+            "（只计提没付）、损益类（内部抵消 —— **不是付款依据**）或权益类"
+            "（结转本年利润），不等于没付；按对方科目的类别判。")
+
     coverage = voucher_coverage(
         db, book_id, year_periods,
         # **标签要与真正用的状态过滤一致** —— ``status`` 可以是
@@ -1742,6 +1767,215 @@ def get_fund_line(
     )
 
 
+_DESC_ACCOUNT_LEDGER = (
+    "读取**普通账户的账面侧**资金线：本账这个科目上的逐笔分录，"
+    "带每一笔之后的余额，以及逐期的期初、借方、贷方、期末。"
+    "与 get_shared_card_ledger_line 的账面侧是**同一套字段、同一套口径**。"
+    "银行侧用 get_fund_line(source_id=\"account:账套 id:科目 id\") 另外读一次，"
+    "两侧要调用两次、自己逐笔比 —— 本工具不给候选配对，也不给两侧差额。"
+    "期初来自宿主账簿引擎（与界面明细账同一份实现），不是从零滚出来的。"
+    "只接受末级科目；不传期间时取账套当前在记的那一期。"
+    "book_balance 带符号（借正贷负）。行上的 reconciled 表示这一笔**是否在有效的"
+    "人工核对组里** —— 普通账户没有人工核对组，所以恒为 false，不能读成「从未核对」，"
+    "也与两侧余额是否相等、凭证是否记账无关。只读。"
+)
+
+
+def _row_signed_balance(row: Optional[dict]) -> Decimal:
+    """明细账行上的余额 → **带符号**的余额（借正贷负）。
+
+    宿主明细账给的是「绝对值 + 方向（借/贷/平）」（``display_side`` 按符号判
+    出来的），共享卡账面侧的 ``book_balance`` 是带符号的。同一个字段不能有
+    两种口径，这里按方向把符号还原回去 —— 不是另算一遍余额。判据复用
+    ``_signed_balance``（余额表逐期展开用的也是它）。
+    """
+    if not row:
+        return Decimal("0")
+    return _signed_balance(money_value(row.get("balance")), row.get("direction"))
+
+
+@mcp_tool(name="get_account_ledger_line", description=_DESC_ACCOUNT_LEDGER)
+def get_account_ledger_line(
+    ctx: Context,
+    book_id: BookId,
+    subject_id: Annotated[int, Field(
+        description="科目 id（账套内 id，从 find_subjects 获取）；必须是末级科目")],
+    period_code: PeriodCode = None,
+    from_period_code: Annotated[Optional[str], Field(
+        description="区间起始期间，格式 YYYY-MM；不传时只查 period_code 那一期")] = None,
+    include_unposted: IncludeUnposted = True,
+    page: Page = 1,
+    page_size: PageSize = None,
+) -> AccountLedgerLineResult:
+    """读取普通账户的账面侧逐笔资金线。"""
+    tc = current_tool_context(ctx)
+    book = require_book(tc, book_id)
+    db = tc.db
+
+    notes: list[str] = []
+    if period_code:
+        period = find_period_by_code(db, book_id, period_code)
+    else:
+        period = current_period(db, book_id)
+        if period is None:
+            raise McpBadRequest("该账套还没有会计期间")
+        notes.append(f"未指定期间，取账套当前在记的那一期 {period.code}。")
+    from_period = period
+    if from_period_code:
+        from_period = find_period_by_code(db, book_id, from_period_code)
+        check_range(from_period, period)
+
+    subject = db.get(Subject, int(subject_id))
+    if subject is None or subject.book_id != book_id:
+        raise McpNotFoundError("科目不存在或不属于该账套")
+    if subject.year != period.year:
+        # 科目表每个会计年度各有一份：拿 2025 年的 id 查 2026 年的账，
+        # 明细账那边会直接 404 —— 这里先说清楚该换哪一个。
+        raise McpBadRequest(
+            f"科目 {subject.code} 的这个 id 属于 {subject.year} 年的科目表；"
+            f"本次止于 {period.year} 年，请改用 {period.year} 年那一行的 id"
+            "（同一编码在不同年度是两个 id）")
+    if not subject.is_leaf:
+        raise McpBadRequest(
+            f"{subject.code} {subject.name} 不是末级科目：凭证只记在末级科目上，"
+            "这个科目的账面线请按它下面的末级科目分别查")
+
+    # **不写第二份滚余额**：逐笔 + 每一笔之后的余额 + 逐月合计，全部取
+    # ``queries.detail_ledger`` —— 屏幕明细账、整册导出与共享卡插件的锚点
+    # 用的都是这一份实现。
+    detail = detail_ledger(db, book_id, int(subject_id), from_period, period,
+                           include_unposted)
+
+    entries: list[dict[str, Any]] = []
+    counts: dict[str, int] = {}
+    for row in detail["rows"]:
+        if row.get("kind") != "ENTRY":
+            continue
+        debit = money_value(row.get("debit"))
+        credit = money_value(row.get("credit"))
+        signed = _row_signed_balance(row)
+        month = row.get("period") or ""
+        counts[month] = counts.get(month, 0) + 1
+        entries.append({
+            # 宿主的明细账不暴露分录主键 —— 空着比编一个 id 好（本仓没有
+            # 任何工具收分录 id，agent 也用不上它）。
+            "id": None,
+            "book_id": book_id,
+            "book_name": book.name,
+            "period": month,
+            "voucher_date": row.get("voucher_date") or "",
+            "voucher_no": row.get("voucher_no") or "",
+            "posted": (row.get("status") == "POSTED"),
+            "voucher_status": row.get("status") or "",
+            "subject_code": row.get("subject_code") or subject.code,
+            "subject_name": row.get("subject_name") or subject.name,
+            "summary": row.get("summary") or "",
+            # 红字分录也按它自己记的那一侧走（金额带负号），不按正负反推方向。
+            "direction": "DEBIT" if debit != 0 else "CREDIT",
+            "amount": money_str(debit if debit != 0 else credit),
+            "book_balance": money_str(signed),
+            # 普通账户只有一个成员账套：加总余额就是本账余额。
+            "aggregate_balance": money_str(signed),
+            "reconciled": False,
+        })
+
+    opening_row = next((r for r in detail["rows"] if r.get("kind") == "OPENING"), None)
+    opening = _row_signed_balance(opening_row)
+    month_opening = opening
+    periods_out: list[dict[str, Any]] = []
+    for row in detail["rows"]:
+        if row.get("kind") != "MONTH_TOTAL":
+            continue
+        month = row.get("period") or ""
+        closing = _row_signed_balance(row)
+        periods_out.append({
+            "month": month,
+            "opening": money_str(month_opening),
+            "debit": money_str(row.get("debit")),
+            "credit": money_str(row.get("credit")),
+            "closing": money_str(closing),
+            "count": counts.get(month, 0),
+        })
+        month_opening = closing
+    summary = {
+        "opening": money_str(opening),
+        "debit": money_str(sum((money_value(p["debit"]) for p in periods_out),
+                               Decimal("0"))),
+        "credit": money_str(sum((money_value(p["credit"]) for p in periods_out),
+                                Decimal("0"))),
+        "closing": periods_out[-1]["closing"] if periods_out else money_str(opening),
+        "entry_count": len(entries),
+    }
+
+    # 银行侧有没有可对的东西 —— 与共享卡的 bank_available 同一个含义。
+    aliases = {row.id for row in fundline._account_aliases(db, book_id, subject)}
+    bank_available = False
+    if aliases:
+        bank_available = db.scalar(
+            select(BankStatement.id).where(
+                BankStatement.book_id == book_id,
+                BankStatement.account_subject_id.in_(aliases)).limit(1)
+        ) is not None
+
+    notes.extend([
+        "这是**账面侧**：本账这个科目上的逐笔分录。direction 是会计方向"
+        "（DEBIT=借方、CREDIT=贷方），与银行方向相反（收钱=借方）。",
+        "银行侧用 get_fund_line(source_id=\"account:<账套 id>:<科目 id>\") 另外读一次 —— "
+        "两侧要调用两次，宿主不给候选配对、不给两侧差额，逐笔比由调用方自己来。",
+        "book_balance 是该笔之后**本账**该科目的余额，**带符号**（借正贷负）；"
+        "aggregate_balance 与它相同 —— 普通账户只有一个账套。",
+        ("未记账的分录也在这条线上（posted=false）—— 账面就是账面，只是它还没定稿。"
+         if include_unposted else
+         "本次只含已记账凭证（include_unposted=false）：未记账的草稿不在线上，"
+         "余额也会少掉它们。"),
+        "reconciled 是**是否在有效的人工核对组里**：普通账户没有人工核对组"
+        "（那是共享卡对账插件的模型），所以恒为 false —— 它只说明此刻不在任何"
+        "有效组里，与两侧余额是否相等、凭证是否记账都无关，也不等于从未核对过。",
+        "期初来自宿主账簿引擎（与界面明细账同一份实现），不是从零滚出来的。",
+        "行上的 id 恒为 null：宿主的明细账不暴露分录主键；要定位一笔分录，"
+        "用 voucher_no + voucher_date + 科目。",
+    ])
+    if not bank_available:
+        notes.append(
+            "这个账户**没有可读的对账单流水**（没导入过对账单，或导入的文件没有"
+            "解析出流水行）：上面读到的是**账上那一本**，银行侧是空的 —— "
+            "没有可对的对象，两侧差异无从谈起。")
+    card = _shared_card_of_subject(tc, book_id, int(subject_id))
+    if card is not None:
+        notes.append(
+            f"这个科目登记在共享卡「{card.get('name') or card.get('id')}」上："
+            "下面只是**本账**的账面线；共用这张卡的其他账套的线在 "
+            f"get_shared_card_ledger_line(card_id={int(card['id'])}) 里。")
+
+    total = len(entries)
+    current_page, size = clamp_page(page), clamp_page_size(page_size)
+    begin = (current_page - 1) * size
+    rows = entries[begin:begin + size]
+    tc.count(total)
+    if total:
+        notes.append(f"共 {total} 笔，本次返回第 {current_page} 页（每页最多 {size} 笔）。")
+    else:
+        notes.append("这个范围内没有账面分录。")
+
+    return envelope(
+        AccountLedgerLineResult,
+        caliber="account_ledger_line",
+        notes=notes,
+        book_id=book_id,
+        book_name=book.name,
+        subject=subject_dict(subject),
+        bank_available=bank_available,
+        from_period=detail["from_period"],
+        to_period=detail["to_period"],
+        periods=periods_out,
+        summary=summary,
+        rows=rows,
+        page=current_page,
+        page_size=size,
+        total=total,
+    )
+
+
 @mcp_tool(
     name="list_fund_sources",
     description=_DESC_FUND_SOURCES,
@@ -1862,6 +2096,7 @@ def register(server) -> None:
         (ledger_balance, "查科目余额表"),
         (list_fund_sources, "列资金卡"),
         (get_fund_line, "查资金卡银行线"),
+        (get_account_ledger_line, "查普通账户账面线"),
     ):
         add_readonly_tool(
             server, fn, name=fn.__name__, title=title)

@@ -31,7 +31,8 @@ from app.mcp.auth import McpPrincipal
 #: 允许记进审计的关键入参。**白名单**，不是黑名单 ——
 #: 白名单之外的键一律不记，将来给工具加参数时不会顺手把内容带进审计。
 AUDITABLE_ARGS = (
-    "book_id", "year", "period_code", "period_id", "from_period_code",
+    "book_id", "book_ids", "year", "period_code", "period_id",
+    "from_period_code",
     "to_period_code", "subject_id", "subject_ids", "keyword",
     "subject_keyword", "status", "row_status", "granularity", "categories",
     "template_code", "template_id", "page", "page_size", "as_of",

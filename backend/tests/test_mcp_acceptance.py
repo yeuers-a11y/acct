@@ -201,6 +201,7 @@ def test_agent能拿到完整的工具清单(client, auth, admin_user):
         "ledger_balance",
         "get_fund_line", "income_expense_trend", "render_report", "accounting_context",
         "list_fund_sources", "get_shared_card_ledger_line",
+        "get_account_ledger_line",
         "propose_voucher_changes", "propose_accounting_changes",
         "get_change_proposal",
     }

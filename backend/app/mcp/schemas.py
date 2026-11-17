@@ -321,7 +321,11 @@ class VoucherEntryRow(_Row):
     direction: str = Field(description="方向：DEBIT 借 / CREDIT 贷")
     amount: str = Field(description="金额（两位小数的字符串；红字带负号）")
     summary: str = Field(description="摘要")
-    counterparty_cash: bool = Field(description="对方是不是现金类科目（碰到钱）")
+    counterparty_cash: bool = Field(
+        description="对方是不是现金类科目（编码前缀 1001/1002/1012）：true＝碰到钱；"
+                    "false 只说明对方不是现金类 —— 可能是负债类（只计提）、"
+                    "损益类（内部抵消，**不是付款依据**）或权益类（结转），"
+                    "不能读成「没付」，也不能读成「计提了还没付」")
 
 
 class VoucherRow(_Row):
@@ -598,6 +602,37 @@ class TrendYoy(_Row):
     expense_change_pct: Optional[str] = Field(default=None, description="费用同比百分比")
 
 
+class TrendBook(_Row):
+    """跨账套查询里**一个附加账套**的收支趋势。
+
+    **为什么放在 ``books[]`` 而不是把各账套的数合起来**：各账套的期间覆盖、
+    科目表年度、未记账进度都可能不同，合起来要么是「未抵消汇总」（需要另一套
+    口径定义），要么是一个凭空的数。这里只给逐账套的原结果，和为 null 的
+    错误定位 —— 合计由调用方自己决定要不要做，本工具不给。
+    """
+
+    book_id: int = Field(description="账套 id")
+    book_name: str = Field(default="", description="账套名")
+    status: str = Field(
+        default="OK",
+        description="OK 取到了 / NO_PERIOD 该账套没有这个会计年度 / "
+                    "NO_CHART 有期间但该年没有可参与损益汇总的科目（**未知，不是 0**） / "
+                    "ERROR 取数失败")
+    year: int = Field(description="会计年度（所有账套同一个）")
+    coverage: Optional[Coverage] = Field(
+        default=None, description="**这本账**的记账覆盖度")
+    series: list[TrendPoint] = Field(
+        default_factory=list, description="这本账自己的逐期收支；status 不是 OK 时为空")
+    yoy: Optional[TrendYoy] = Field(
+        default=None, description="这本账自己的同比（判据与锚点账套完全一样）")
+    yoy_basis: Optional[str] = Field(
+        default=None, description="这本账同比比较的两段区间")
+    notes: list[str] = Field(
+        default_factory=list, description="**只对这本账有效**的口径说明")
+    error: Optional[dict[str, Any]] = Field(
+        default=None, description="status 不是 OK 时的 {code, message}")
+
+
 class IncomeExpenseTrendResult(McpResult):
     """``income_expense_trend`` 的出参：收支趋势（报表口径）。"""
 
@@ -620,6 +655,20 @@ class IncomeExpenseTrendResult(McpResult):
                     "那是「本应比较」的区间")
     carry_forward_excluded: bool = Field(
         description="是否已排除结转凭证（报表口径恒为真）")
+    books: list[TrendBook] = Field(
+        default_factory=list,
+        description="传了 book_ids 时的**附加账套**逐本结果（锚点账套就是上面这些"
+                    "顶层字段，不在这个数组里）。每本的口径说明只对那一本有效；"
+                    "本工具**不给跨账套合计**，不要自行相加当集团数。"
+                    "没传 book_ids（或去重后只剩锚点）时这个键不出现")
+
+    @model_serializer(mode="wrap")
+    def _omit_cross_book(self, handler):
+        """没传 ``book_ids`` 的旧调用，返回体的键集合与改动前**逐字相同**。"""
+        data = handler(self)
+        if not data.get("books"):
+            data.pop("books", None)
+        return data
 
 
 class ReportTemplateRef(_Row):
@@ -746,6 +795,46 @@ class ReportChecks(_Row):
                     "不相等说明这份利润表没有覆盖本账的全部损益科目")
 
 
+class ReportBook(_Row):
+    """跨账套查询里**一个附加账套**的报表（**独立渲染，不与别的账套合并**）。
+
+    **为什么不合并金额**：报表行不是可以按行名安全相加的东西 —— 各账套的
+    模板、科目映射、隐藏行、公式与 ``quality`` 都可能不同，同名行未必同义。
+    这里只给每本账自己那张表，质量校验也逐本做、逐本报。
+    """
+
+    book_id: int = Field(description="账套 id")
+    book_name: str = Field(default="", description="账套名")
+    status: str = Field(
+        default="OK",
+        description="OK 通过全部校验 / DEGRADED 质量校验没过（数字可能不对，"
+                    "仅在 allow_degraded=true 时才会有行）/ "
+                    "NO_PERIOD 该账套没有这个期间 / NO_TEMPLATE 该账套没有这个内置模板 / "
+                    "ERROR 渲染失败")
+    template: Optional[ReportTemplateRef] = Field(
+        default=None, description="这本账实际使用的模板（跨账套时是**内置基线**）")
+    period: Optional[ReportPeriod] = Field(default=None, description="这本账的期间")
+    quality: Optional[str] = Field(
+        default=None, description="这条报表自己的质量：OK / DEGRADED")
+    checks: Optional[ReportChecks] = Field(
+        default=None, description="这条报表自己的质量校验明细")
+    columns: list[ReportColumn] = Field(
+        default_factory=list, description="列定义（每本账自己声明一次）")
+    rows: list[ReportRow] = Field(default_factory=list, description="报表行")
+    coverage: Optional[Coverage] = Field(
+        default=None, description="这本账自己的记账覆盖度")
+    carry_forward_excluded: bool = Field(
+        default=True, description="是否已排除结转凭证")
+    carry_forward_period_amount: Optional[str] = Field(
+        default=None, description="本期结转凭证金额")
+    notices: list[ReportNotice] = Field(default_factory=list, description="求值器提示")
+    errors: list[str] = Field(default_factory=list, description="报表级报错")
+    notes: list[str] = Field(
+        default_factory=list, description="**只对这本账有效**的口径说明")
+    error: Optional[dict[str, Any]] = Field(
+        default=None, description="status 不是 OK 时的 {code, message}")
+
+
 class RenderReportResult(McpResult):
     """``render_report`` 的出参：渲染一张报表。"""
 
@@ -774,6 +863,20 @@ class RenderReportResult(McpResult):
         default=True,
         description="本次取数是否包含**未记账**凭证（默认含 —— 当期通常还没"
                     "结账；false＝只含已记账）")
+    books: list[ReportBook] = Field(
+        default_factory=list,
+        description="传了 book_ids 时**附加账套**逐本渲染的独立报表（锚点账套就是"
+                    "上面这些顶层字段，不在这个数组里）。各账套的表**没有合并**，"
+                    "行不能相加；每本的口径说明只对那一本有效。"
+                    "没传 book_ids（或去重后只剩锚点）时这个键不出现")
+
+    @model_serializer(mode="wrap")
+    def _omit_cross_book(self, handler):
+        """没传 ``book_ids`` 的旧调用，返回体的键集合与改动前**逐字相同**。"""
+        data = handler(self)
+        if not data.get("books"):
+            data.pop("books", None)
+        return data
 
 
 # --------------------------------------------------------------------- 资金线
@@ -993,8 +1096,62 @@ class SharedCardLedgerLineResult(McpResult):
     total: int = Field(default=0, description="范围内总笔数")
 
 
+class AccountLedgerRow(SharedCardLedgerRow):
+    """普通账户账面侧的一笔分录。**字段与共享卡账面侧同一套**。
+
+    同一个字段在两种资金卡上是同一个口径 —— 只有两处不同，而且都是「这个词
+    在普通账户上不适用」，不是另立一份：
+
+    * ``id``：宿主的明细账不暴露分录主键，恒为 ``null``；
+    * ``reconciled``：普通账户没有人工核对组（那是共享卡对账插件的模型），
+      恒为 ``false``。
+    """
+
+    id: Optional[int] = Field(
+        default=None,
+        description="分录 id；普通账户的账面线来自宿主明细账，那里不暴露分录主键，恒为 null")
+    book_balance: Optional[str] = Field(
+        default=None,
+        description="该笔之后本账该科目的余额（元，**带符号**：借正贷负）")
+    aggregate_balance: Optional[str] = Field(
+        default=None,
+        description="该笔之后各账套加总的余额；普通账户只有一个账套，与 book_balance 相同")
+    reconciled: bool = Field(
+        default=False,
+        description="这一笔**是否在有效的人工核对组里**。普通账户没有人工核对组"
+                    "（那是共享卡对账插件的模型），所以恒为 false —— 它只说明"
+                    "此刻不在任何有效组里，与两侧余额是否相等、凭证是否记账都无关，"
+                    "也不等于从未核对过。")
+
+
+class AccountLedgerLineResult(McpResult):
+    """``get_account_ledger_line`` 的出参：普通账户的账面侧资金线。"""
+
+    book_id: int = Field(description="账套 id")
+    book_name: str = Field(default="", description="账套名")
+    subject: SubjectRow = Field(description="这个账户对应的科目")
+    bank_available: bool = Field(
+        default=False,
+        description="银行侧有没有可读的流水（这个账户导入过、并解析出流水行的"
+                    "对账单）；false = 银行侧是空的，只有账面这一本")
+    from_period: str = Field(description="实际查询起始期间 YYYY-MM")
+    to_period: str = Field(description="实际查询结束期间 YYYY-MM")
+    periods: list[dict[str, Any]] = Field(
+        default_factory=list,
+        description="逐期的 {month, opening, debit, credit, closing, count}；"
+                    "金额**带符号**（借正贷负）")
+    summary: dict[str, Any] = Field(
+        default_factory=dict,
+        description="全范围合计 {opening, debit, credit, closing, entry_count}")
+    rows: list[AccountLedgerRow] = Field(default_factory=list, description="当前页账面分录")
+    page: int = Field(default=1, description="当前页")
+    page_size: int = Field(default=0, description="每页条数")
+    total: int = Field(default=0, description="范围内账面分录总笔数（不受分页影响）")
+
+
 __all__ = [
-    "CURRENCY", "AccountingContextResult", "BalanceCheck", "BalanceRow",
+    "CURRENCY", "AccountingContextResult", "AccountLedgerLineResult",
+    "AccountLedgerRow", "BalanceCheck", "BalanceRow",
     "BookBrief", "BookInit", "BookSummary", "CashSubject",     "ClosedPeriod", "ContextPeriod", "ContextYear", "FindSubjectsResult",
     "FundLineIssue", "FundLineResult", "FundLineRow", "FundLineSource",
     "FundLineSummary",
@@ -1009,6 +1166,6 @@ __all__ = [
     "ReportTemplateRef", "SearchVouchersResult", "SharedCardBrief",
         "SharedCardLedgerLineResult", "SharedCardLedgerRow", "SharedCardMember",
         "SubjectRef", "SubjectRow",
-        "TrendPoint", "TrendYoy", "VoucherEntryRow", "VoucherGroupRow",
-    "VoucherGroupTotals", "VoucherRow", "YearProgress",
+        "TrendBook", "TrendPoint", "TrendYoy", "VoucherEntryRow", "VoucherGroupRow",
+    "VoucherGroupTotals", "VoucherRow", "YearProgress", "ReportBook",
 ]
