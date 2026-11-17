@@ -14,6 +14,111 @@
 
 ---
 
+## 2026-11-17 · 生产机 43.138.178.174（MCP 资金线按流水处理状态筛选 + 核对标志口径写准：`83cc079`）
+
+**上的是什么**：宿主后端 + 前端整包，**1 个提交** `83cc079`（工具面改造方案的**首批**）；
+**没有迁移、没有依赖变化**（schema 发布前后都是 `0059_mcp_propose_default_on`）。
+
+**这一版只做首批，不做全量**：按 `docs/工具面改造方案_评估修订版.md` 的 §8 结论，
+先落 P1-1 / P2-1 / P2-5 三项；P2-2（普通账户逐笔账面侧）、P2-3 / P2-4（多账套趋势与报表）
+与内部损益抵消**留到下一批**。既有公开工具名、入参名、类型、默认值、必填标记**一律未动**。
+
+1. **资金线按流水处理状态筛选**（`get_fund_line` 新增 `row_status`）：
+   `OPEN` 待处理 / `POSTED` 已关联凭证（**不等于已记账**）/ `IGNORED` 已忽略 /
+   `REVIEW` 待复核；单值或非空数组，重复值去重，不传或传 `null` 不过滤。
+   筛选**只裁行**：日期范围、来源合并、余额链检查都在筛选**之前**算完，
+   `summary` / `issues` / 期初 / 期末 / 余额断点**永远是完整范围的口径**；
+   `total` 改为「符合状态筛选的交易数」，与 `summary.transaction_count`
+   （完整范围交易数，不随筛选与分页变化）在字段说明里分开写清。
+   **共享卡不支持这个筛选**：直接查共享卡、或查登记在共享卡上的科目（自动改道），
+   都在读流水**之前**报 `bad_request`，**不会静默忽略这个参数**。
+2. **工具描述与 INSTRUCTIONS 写准**（P2-1）：`get_fund_line` / `get_shared_card_ledger_line`
+   的描述点名真正的调用路径（`find_subjects` + `ledger_balance` / `search_vouchers`、
+   `get_shared_card_ledger_line(card_id=...)`），并说明两侧要分别调、**没有候选配对**。
+3. **核对标志口径写准**（P2-5）：`reconciled` 只表示「该笔**当前**在有效的人工核对组里」，
+   与余额相等、与凭证是否记账**都无关**；`false` **不等于从未核对过**。
+   工具描述、`INSTRUCTIONS` 与两个行模型（`FundLineRow` / `SharedCardLedgerRow`）都改了口。
+
+**版本**：`83cc07926a127e28f9853f9c71d745b7517b645d`（分支 `master`，单个提交）
+**产物**：本地构建，`dist-artifacts/`；三个归档双端 SHA256 通过，
+产物洁净性检查通过（418 / 332 / 35 个成员，无 AppleDouble / `.DS_Store` / 编译缓存）。
+
+| 产物 | 字节 | SHA256 |
+|---|---|---|
+| `cwq-backend-83cc07926a12.tar.gz` | 7,789,768 | `d858f73a291cbb5edf334a226f74dd32a54d29e6ac16b4bee6389eb54bb31e2a` |
+| `cwq-frontend-83cc07926a12.tar.gz` | 1,562,842 | `51dc384a97cc7676e492491f20967a17df311f589747957184262ea32e8cc1e4` |
+| `cwq-deploy-83cc07926a12.tar.gz` | 273,535 | `63a997aa65dec2b861a0e1292aa39dc46d9411c294263fb8cdaea42872065458` |
+
+### 闸门（本地，全部在 `83cc079` 上跑）
+
+| 闸门 | 结果 |
+|---|---|
+| 后端全量 pytest（`PLUGIN_ENABLED=false`，`-n 2`，`-o addopts=''`） | **4973 passed / 10 skipped**，exit 0（464.88s） |
+| 前端 `npm run test`（`node --test`） | **347 pass / 0 fail** |
+| 前端 `npm run build` | 通过（brotli 预压缩 161 个文件） |
+| 文档三闸（regroup / toc / refs） | ✓ 重建后逐字未变 / 目录全部命中 / 段号契约成立（`node --test tools/archdoc-refs.test.mjs` → fail 0） |
+| `deploy/tests/test_deploy.sh` 沙箱演练 | **368 通过 / 0 失败**，exit 0 |
+| `tools/check-artifact-clean.py` | 通过（manifest 与校验和自洽） |
+| 前端 `node tests/check_syntax.mjs` | **未跑**：本轮前端**没有改动**（改动全在后端与文档），`npm run build` 已覆盖语法与打包 |
+| `plugin-browser` | **未跑**：插件不在产物里（走管理页单独安装，生产仍是 2.9.7） |
+| `docker` | **未跑**：要联网装依赖，离线环境跑不了 |
+| 发布前逐行比对生产与本地 | **未跑**：本轮 diff 不含后端写路径（14 个文件全在 MCP 工具层、文档与测试），账务数据由发布后的借贷对账核验 |
+
+> 中间一次 `-k mcp` 的混合数据库运行出现过 75 errors / 8 failed。**没有当成噪音放过**：
+> 用 `git archive HEAD` 出了一份未改动的基线快照，同一条命令跑出 **396 passed**；
+> 再把最终代码放到**独立测试库**（`mcp_surface_ae9b1d54_test`）跑出 **440 passed / 0 failed**，
+> 再用 JUnit XML 逐个 id 比对：基线 396 条全在，新增 44 条，无 failure / error / skipped。
+> 原因是有并发运行在重建共用的 `cwq_test` schema。
+
+### 发布过程
+
+投放走「本地出产物 → scp → `ARTIFACT_DIR`」那条路（ARCHITECTURE §11.19.5）。
+目标机先复核 SHA256 与发布脚本（`dc235231…`，与现网逐字相同），再从产物里取发布脚本，
+`setsid` 脱离 SSH 会话跑，输出落盘 `/root/deploy-83cc07926a12.log`，退出码写 `/root/deploy-83cc07926a12.exit`（= **0**）。
+
+| 时刻 | 事件 |
+|---|---|
+| 14:02:51 | 开始，产物校验和通过、发布脚本与产物同版、回退辅助脚本就位 |
+| 14:02:51 | 备份当前版本 → `/www/wwwroot/acct.xins.live/.releases/20261117-140251` |
+| 14:02:57 | 锁文件与现网一致 —— **依赖没变**，venv 未改写 |
+| 14:02:58 | 备份数据库 → `…/20261117-140251/database-before-migration.sql`（59,020,875 字节，`db_backup.err` 为空） |
+| 14:03:01 | `schema 版本：0059_mcp_propose_default_on (head)`（与迁移前相同 ⇒ **迁移是空操作**） |
+| 14:03:02 | 启动预检通过；socket 由 `cwq-api.socket` 持有，重启期间 :8000 不断 |
+| 14:03:02 | 切后端与前端产物（`dist -> releases/dist-83cc07926a12-20261117-140251`） |
+| 14:03:07 | `/api/health` 应答 |
+| 14:03:08 | 前端在服务，且线上跑的就是这一版 |
+| 14:03:10 | 发布完成，**全程 19 秒** |
+
+### 上线后核对
+
+- `/api/health` **200**（公网与 127.0.0.1 各一次）；`cwq-api.service` 与 `cwq-api.socket` 都 **active**；
+  插件（periodic / reimburse / sharedcard）**READY**。
+- `runtime-config.js` version = **`83cc07926a12`**。
+- `alembic` head 仍是 **`0059_mcp_propose_default_on`**（本次没有迁移）。
+- **MCP 工具面生产实测**：内省 `list_tools()` 恰为 **14** 个；
+  `get_fund_line` 的 `required` 仍为 **`["source_id"]`**（既有必填标记未动），
+  新增的 `row_status` 在 schema 里，默认 `null`，枚举
+  `["OPEN","POSTED","IGNORED","REVIEW"]`。
+- 账目平衡：分录借、贷合计各 **922,453,279.96**，**不平衡凭证 0**（20,558 张凭证 / 110,444 条分录），
+  孤儿分录 0、无分录的凭证 0。
+- `journalctl -u cwq-api` 发布后 **0 条 error**；应用错误日志尾部是正常启动流水。
+- 定时备份已启用（下次 2026-11-18 03:17）；最近一次备份 `db-2026-11-17.sql`（58,991,368 字节，非空 ✅）。
+
+### 已知问题 / 限制
+
+- **这只是首批**：P2-2（普通账户的逐笔账面侧）、P2-3 / P2-4（多账套趋势与报表）
+  与内部损益抵消**没有做**，外部 agent 想看普通账户的逐笔账面分录仍要自己
+  `find_subjects` + `search_vouchers` 拼。
+- **`row_status` 只在普通账户上有意义**：共享卡（直接查，或经科目自动改道）会明确报错，
+  不是静默忽略 —— 共享卡那侧的处理状态在插件的表里，宿主这一层看不到。
+- **`POSTED` 不等于已记账**：它表示该行已关联一张凭证，那张凭证可能还没记账。
+  口径在工具描述里写明了。
+- **浏览器界面未做交互回归**：本轮验证是纯函数单测 + 后端用例 + 生产数据核验；
+  界面上没有新入口（`row_status` 只是 MCP 工具的参数）。
+- **`reconciled=false` 不代表从未核对**：只说明此刻不在任何**有效**的人工核对组里。
+
+---
+
 ## 2026-11-16 · 生产机 43.138.178.174（MCP 取数默认含未记账、工具面 18→14；共享卡对账单只传一次：`a7a7a2b`）
 
 **上的是什么**：宿主后端 + 前端整包，从 `88b95b1` 起 10 个提交；
