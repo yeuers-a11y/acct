@@ -69,22 +69,38 @@ t('手工建/删规则后也刷新清单，按钮不会停在旧状态', () => {
 
 console.log('== 新建科目弹窗 ==')
 
-t('弹窗一行一张票，带匹配对象、关键词、入账科目', () => {
+t('弹窗**一张发票一行**（多项目也不摊成多条）', () => {
   assert.match(VIEW, /v-model="quickVisible"/)
-  assert.match(VIEW, /v-model="row\.match_type"/)
-  assert.match(VIEW, /v-model="row\.keyword"/)
-  assert.match(VIEW, /v-model="row\.subject_id"/)
+  assert.match(VIEW, /row-key="record_id"/)
+  const open = VIEW.slice(VIEW.indexOf('function openQuickCreate'), VIEW.indexOf('function switchMatchType'))
+  assert.match(open, /groups\.get\(row\.record_id\)/, '按发票归拢')
+  assert.match(open, /group\.items\.push/, '同一张票的项目挂在它下面')
 })
 
-t('匹配对象可切换，关键词跟着换', () => {
+t('匹配对象可切换；切到供应商/客户时关键词是对方单位名', () => {
   assert.match(VIEW, /@change="switchMatchType\(row\)"/)
   const fn = VIEW.slice(VIEW.indexOf('function switchMatchType'))
-  assert.match(fn.slice(0, 400), /row\.keyword =/)
+  assert.match(fn.slice(0, 300), /row\.keyword = row\.party/)
 })
 
-t('入账科目可检索已有末级科目，也可快捷新建末级科目', () => {
+t('供应商/客户：整张票只配一条规则，不是每个项目一条', () => {
+  const save = VIEW.slice(VIEW.indexOf('async function saveQuickRules'))
+  // 这个分支里要先出现 SELLER 的单条规则，再出现按项目循环的 ITEM 分支
+  const seller = save.indexOf("group.match_type === 'SELLER'")
+  const itemPush = save.indexOf('for (const item of group.items)')
+  assert.ok(seller > 0 && itemPush > seller, 'SELLER 分支要单独出一条，ITEM 才逐项')
+  assert.match(save.slice(seller, itemPush), /match_type: 'SELLER'/)
+})
+
+t('同一张票有多个未匹配项目时，弹窗里能分别看到', () => {
+  assert.match(VIEW, /v-for="\(item, index\) in row\.items"/)
+  assert.match(VIEW, /v-model="item\.subject_id"/)
+})
+
+t('入账科目可检索已有末级科目，也可快捷新建科目', () => {
   assert.match(VIEW, /filterable[^>]*>\s*<el-option v-for="s in subjects"/)
-  assert.match(VIEW, /新建末级科目/)
+  assert.match(VIEW, />新建科目</)
+  assert.doesNotMatch(VIEW, /新建末级科目/, '按钮就叫「新建科目」')
   assert.match(VIEW, /<SubjectFormDialog[^>]*v-model="quickSubjectVisible"/)
 })
 
@@ -93,8 +109,8 @@ t('科目落当前会计年度', () => {
   assert.match(const_.slice(0, 200), /store\.currentPeriod\?\.year/)
 })
 
-t('同一关键词只建一条规则（进项一张票几个项目会撞上）', () => {
-  assert.match(VIEW, /const key = `\$\{row\.match_type\}\|\$\{row\.invoice_type\}\|\$\{keyword\}`/)
+t('同一关键词只建一条规则（同一个供应商的几张票会撞上）', () => {
+  assert.match(VIEW, /const key = `\$\{rule\.match_type\}\|\$\{rule\.invoice_type\}\|\$\{rule\.keyword\}`/)
   assert.match(VIEW, /seen\.has\(key\)/)
 })
 
