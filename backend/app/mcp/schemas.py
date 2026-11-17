@@ -812,7 +812,12 @@ class FundLineRow(_Row):
     ownership: str = Field(default="", description="共享卡归属状态：MANUAL/PRESCREENED/UNASSIGNED/CONFLICT")
     owner_book_id: Optional[int] = Field(default=None, description="共享卡归属账套 id")
     owner_name: str = Field(default="", description="共享卡归属账套名")
-    reconciled: Optional[bool] = Field(default=None, description="共享卡流水是否已核销")
+    reconciled: Optional[bool] = Field(
+        default=None,
+        description="共享卡专用：这一笔**是否在有效的人工核对组里**（按组里的"
+                    "银行交易 id 判定；撤销过的组不算有效）。与两侧余额是否相等、"
+                    "关联凭证是否记账都无关；false 只说明此刻不在任何有效组里，"
+                    "不等于从未核对过。普通账户不输出这个字段。")
     matched_voucher_id: Optional[int] = Field(
         default=None, description="已经关联的凭证 id；未关联为 null")
     source_row_ids: list[int] = Field(default_factory=list, description="合并前的全部流水行 id")
@@ -833,7 +838,7 @@ class FundLineRow(_Row):
 class FundLineSummary(_Row):
     """资金线全范围汇总；即使 rows 分页，这个块仍覆盖全范围。"""
 
-    transaction_count: int = Field(default=0, description="去重后的交易数")
+    transaction_count: int = Field(default=0, description="完整日期范围内去重后的交易数，不随 row_status 筛选或分页变化")
     raw_row_count: int = Field(default=0, description="去重前的原始流水行数")
     merged_source_count: int = Field(default=0, description="被合并掉的重复来源数")
     statement_count: int = Field(default=0, description="覆盖的对账单份数")
@@ -887,7 +892,7 @@ class FundLineResult(McpResult):
     bank_account_nos: list[str] = Field(default_factory=list, description="识别到的全部银行账号")
     from_date: str = Field(description="实际查询起始日期；未限定为空串")
     to_date: str = Field(description="实际查询结束日期；未限定为空串")
-    total: int = Field(description="去重后的资金线交易总数")
+    total: int = Field(description="去重后的行数：未传 row_status 时为全范围交易数；传了时为符合状态筛选的交易数（不受分页影响）")
     page: int = Field(description="当前页")
     page_size: int = Field(description="每页条数")
     order: str = Field(default="asc", description="rows 的交易顺序：asc 正序 / desc 倒序；不改变全范围余额链")
@@ -960,7 +965,11 @@ class SharedCardLedgerRow(_Row):
     amount: Optional[str] = Field(default=None, description="金额（元）")
     book_balance: Optional[str] = Field(default=None, description="该笔之后本账该科目的余额（元）")
     aggregate_balance: Optional[str] = Field(default=None, description="该笔之后各账套加总的余额（元）")
-    reconciled: bool = Field(default=False, description="是否已核销")
+    reconciled: bool = Field(
+        default=False,
+        description="这一笔**是否在有效的人工核对组里**（按组里的分录 id 判定；"
+                    "撤销过的组不算有效）。与两侧余额是否相等、凭证是否记账都无关；"
+                    "false 只说明此刻不在任何有效组里，不等于从未核对过。")
 
 
 class SharedCardLedgerLineResult(McpResult):

@@ -66,7 +66,7 @@ INSTRUCTIONS = """\
 ## 不读什么
 
 * **不提供任意 SQL 或原始表达式入口**。
-* 资金线工具只读银行侧；账面侧继续用 `find_subjects` + `search_vouchers` /
+* `get_fund_line` 只读银行侧；普通账户的账面侧继续用 `find_subjects` + `search_vouchers` /
   `ledger_balance`，AI 不修改匹配或凭证。
 * **共享卡的账面侧**用 `get_shared_card_ledger_line`：它读各成员账套登记科目上的
   逐笔分录，**不必先上传对账单** —— 没有对账单时 `notes[]` 会说明银行侧是空的，
@@ -235,8 +235,17 @@ agent 能选的**：
 
 * `list_fund_sources` —— 列出当前账号可查的资金卡；普通账套启用中的 1002 末级银行科目是单成员资金卡，即使未导入对账单也列出（`has_statement=false`）。
 * `get_fund_line` —— **银行侧**：普通账户与跨账套共享卡统一从这里查，多份对账单重叠的同一笔交易已经合并成一笔，按银行时间排列；查最近一笔传 `order="desc", page_size=1`，交易后余额仍按完整正序资金线算。`status=POSTED` 仅指流水已关联凭证，不代表凭证已记账；账号为空表示来源未提供。
-* `get_shared_card_ledger_line` —— **账面侧**：各成员账套登记科目上的逐笔
+  普通账户可传 `row_status="OPEN"` 或非空数组（OPEN / POSTED / IGNORED / REVIEW），
+  不传或 null 不筛选；重复值去重，非法值报错。先合并来源再筛选、最后分页：
+  `rows` 与分页 `total` 只含匹配交易，`summary`、`issues` 和余额仍为完整日期范围。
+  合并交易沿用首个非空来源状态，各来源状态保留在 `sources[]`；OPEN 或无关联
+  不能证明账上未从其他入口制证。共享卡及科目自动改道到共享卡时不支持该筛选，
+  指定便报错，不会静默忽略。
+* `get_shared_card_ledger_line` —— **账面侧**：仅共享卡，各成员账套登记科目上的逐笔
   分录，带每笔之后该科目在本账的余额与逐期的期初/借方/贷方/期末。
+  将 `shared_card:<id>` 中的卡 id 传给 `card_id`，不传普通账户 source_id。
+两种共享卡资金线的 `reconciled` 仅表示该笔当前进入有效人工核对组，
+不是余额相等或凭证已记账的标志；false 不证明历史上从未核对。
 对账就是拿这两条线自己逐笔比：银行有账上没有、账上有银行没有、归属到哪本账。
 宿主**不**提供候选配对，也不替你算两侧差额 —— 那些是结论，不是事实。
 
@@ -283,7 +292,7 @@ def transport_security() -> Optional[TransportSecuritySettings]:
 
 
 def register_tools(server: MCPServer) -> None:
-    """把三组工具注册到服务上。
+    """把五个工具模块注册到服务上。
 
     **幂等**：同一个 server 重复注册不会炸（``add_tool`` 对重名只告警，
     但告警是噪音）。用 server 上的一个标记记住「已经注册过」。

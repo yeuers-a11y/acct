@@ -109,7 +109,7 @@ def _proposal_api():
     """取提案领域层（``app.accounting.mcp_proposals``）。
 
     **延迟导入**：提案领域层与 MCP 是并行的两块。延迟导入让「领域层还没
-    落地」只影响这两个工具，而不是让整个 MCP 服务（连同那 15 个只读工具）
+    落地」只影响提案入口，而不是让整个 MCP 服务（连同那 11 个只读工具）
     一起起不来。
     """
     from app.accounting import mcp_proposals

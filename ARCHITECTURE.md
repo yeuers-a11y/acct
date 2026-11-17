@@ -7878,12 +7878,13 @@ public_api.data_read → Table(name, metadata, autoload_with=engine)   # 每次�
 **二、两条线与候选开放给 MCP。**
 
 插件新增三条只读路由（`/cards/{id}/fund-line`、`/ledger-line`、`/candidates`），
-宿主新增五个 MCP 工具：
+宿主当时新增五个 MCP 工具；当前统一资金卡来源并移除候选与两侧差异入口后，
+共享卡使用以下三个工具：
 
 | MCP 工具 | 读什么 |
 |---|---|
-| `list_shared_cards` | 当前账号可见的卡（含成员账套、最近一份对账单的收支与期末余额） |
-| `get_shared_card_fund_line` | **银行侧**连续资金线（多份文件重叠的同一笔已合并成一笔） |
+| `list_fund_sources` | 当前账号可见的卡（含成员账套） |
+| `get_fund_line` | **银行侧**连续资金线（多份文件重叠的同一笔已合并成一笔） |
 | `get_shared_card_ledger_line` | **账面侧**资金线（各成员账套登记科目上的逐笔分录与余额） |
 
 **口径只有一份**：MCP 这几个工具读的是**插件算出来**的那两条线（共享卡的工作台
@@ -8293,17 +8294,18 @@ app/mcp/
 ├── audit.py      mcp.read 读取审计
 └── tools/
     ├── base.py       公共骨架：会话、异常兜底、envelope()
-    ├── navigation.py 工具 1/2/3/10（账套、期间、科目、上下文）
-    ├── detail.py     工具 4/5/6/7/11（凭证、付款、余额、资金线）
-    ├── analysis.py   工具 8/9（趋势、报表）
-    └── sharedcard.py 工具 12–16（共享卡：清单 / 银行线 / 账面线 / 候选 / 两侧差异）
+    ├── navigation.py 4 个（list_books / list_periods / find_subjects / accounting_context）
+    ├── detail.py     4 个（search_vouchers / ledger_balance / list_fund_sources / get_fund_line）
+    ├── analysis.py   2 个（income_expense_trend / render_report）
+    ├── sharedcard.py 1 个（get_shared_card_ledger_line）
+    └── proposals.py  3 个（propose_voucher_changes / propose_accounting_changes / get_change_proposal）
 
 app/api/mcp_admin.py     管理员令牌接口（/api/system/mcp-tokens）
 app/models/mcp.py        McpToken 表模型
 migrations/versions/0034_mcp_token.py
 ```
 
-**为什么工具按语义拆模块，而不是一个 `tools.py`。** 十六个工具是四块独立的业务语义（导航 / 明细 / 分析 / 共享卡），合在一个文件里会超过一千行，而真正共用的那部分（会话、异常兜底、审计、账套授权）已经抽到 `tools/base.py` 了 —— 共用的抽走，剩下按语义分开，比按「文件大小」分开更耐改。
+**为什么工具按语义拆模块，而不是一个 `tools.py`。** 十四个工具是五块独立的业务语义（导航 / 明细 / 分析 / 共享卡 / 提案），合在一个文件里会超过一千行，而真正共用的那部分（会话、异常兜底、审计、账套授权）已经抽到 `tools/base.py` 了 —— 共用的抽走，剩下按语义分开，比按「文件大小」分开更耐改。
 
 #### 请求流
 
@@ -8387,7 +8389,7 @@ MCP 层**不自写聚合**。本项目历史上栽过「导出与页面显示对
 * `add_readonly_tool()` 的 `description` 参数改成**自检**用 —— 显式传了就必须与 `fn.__doc__` 逐字一致，不一致**直接抛错**。因为服务在导入期就构造工具清单，这类不一致是**启动即失败**，不会带着残缺说明上线；
 * `tests/test_mcp_tool_descriptions.py` 钉住三道闸门：有效说明不是占位句（长度下限）、对外说明与 docstring 同源、最容易说错话的那几个口径点确实在说明里。
 
-`AGENT_ANSWER_GUIDE`（回答风格兜底）挂在每个工具说明的尾巴上，**同一段话 15 遍** —— 它是给丢 `instructions` 的客户端留的兜底，所以保留，但压到 60 余字：冗余既占上下文，又稀释工具之间的区分度。完整版留在 `server.INSTRUCTIONS` 的「回答用户时：口径要用大白话讲」一节。
+`AGENT_ANSWER_GUIDE`（回答风格兜底）挂在每个工具说明的尾巴上，**同一段话 14 遍** —— 它是给丢 `instructions` 的客户端留的兜底，所以保留，但压到 60 余字：冗余既占上下文，又稀释工具之间的区分度。完整版留在 `server.INSTRUCTIONS` 的「回答用户时：口径要用大白话讲」一节。
 
 #### 失败模式：agent 拿到什么
 
@@ -8454,7 +8456,7 @@ MCP 密钥是永不过期的永久读凭据，只凭一枚（可能被偷走的�
 
 #### 生产启用状态
 
-生产端点 `https://acct.xins.live/api/mcp` 已开通并通过端到端验收：`initialize` → `notifications/initialized`（202）→ `tools/list`（十个工具）→ `list_books` / `list_periods` 真实取数。
+生产端点 `https://acct.xins.live/api/mcp` 首次开通时已通过端到端验收：`initialize` → `notifications/initialized`（202）→ `tools/list`（当时为十个工具）→ `list_books` / `list_periods` 真实取数。当前代码注册 14 个工具，不能把首次验收时的数量当成现行工具清单。
 
 - **后端不用配**：`MCP_ENABLED` 默认 true，迁移 `0034_mcp_token` 已应用，生产 `.env` **一条 `MCP_*` 都没有**，全走默认。`MCP_ALLOWED_HOSTS` 留空 = 传输层不校验 Host 头（令牌闸门仍在；开这层防护要设 `acct.xins.live,acct.xins.live:*` 并重启 `cwq-api`，配错的表现是请求被挡在传输层 400/421，**不是** 401）。
 - **nginx 块必须手工同步到宝塔 vhost**：生产站点是宝塔管理的 `/www/server/panel/vhost/nginx/acct.xins.live.conf`，**发布脚本不碰它** —— 仓库里 `deploy/nginx/cwq.conf` 那份是 `/opt/cwq` 布局用的，`deploy/nginx/acct.xins.live.conf` 才是生产形态的模板。同步时**不要照抄 `cwq.conf` 里的 `include /etc/nginx/cwq-include/cwq-rl-api*.conf;`**：那个目录只在 `/opt/cwq` 维护机布局下存在，生产没有，照抄过去 `nginx -t` 直接失败（§11.7.6 同一个坑的另一面）。生产当前生效的是手工插入的同名块，备份在 `acct.xins.live.conf.bak.20261022-093056-pre-mcp`。
@@ -8600,9 +8602,9 @@ agent 第一次调用拿到的就是**缺一半的事实**：得先发现不对�
 
 ##### 共享卡的两个 caliber：两侧不可相减
 
-共享卡那五个工具（2.4.0 起）用的是**另外两个 caliber**：`shared_card_fund_line`
-（银行侧）与 `shared_card_ledger_line`（账面侧），另加 `shared_card_candidates`
-（候选）与 `shared_card`（卡清单）。它们**不是** `ledger` / `report` 那一对 ——
+共享卡那三个工具（2.4.0 起）用的是**另外两个 caliber**：`bank_statement_line`
+（银行侧）与 `shared_card_ledger_line`（账面侧），另加 `fund_sources`
+（卡清单）。它们**不是** `ledger` / `report` 那一对 ——
 银行侧是「对账单原件解析出来的流水」，账面侧是「各账套登记科目上的分录」。
 
 **两侧的区间与口径都不同，不能直接相减**：账面侧还是「各账套登记科目」的合计，
@@ -8610,11 +8612,10 @@ agent 第一次调用拿到的就是**缺一半的事实**：得先发现不对�
 应有余额**。这一条必须写进 `notes[]` —— agent 拿到两个数就想减，减出来的差值会被
 当成「账实不符」报上去。
 
-另两条也要写进 `notes[]`：**没配候选 ≠ 漏记**（候选只是同额同向的初筛，账上没记
-就没有候选）；**候选是证据不是结论**（主窗口 7 天内大体是同一笔，出了窗口的只是
-金额对得上，同一本账多笔同额候选时都要人定）。
+另有一条也要写进 `notes[]`：**两侧要各调一次，宿主不给候选配对、也不给两侧差额**
+（逐笔比由调用方自己来 —— 2026-11-16 起 MCP 不再暴露候选工具）。
 
-这五个工具**只读不落库**：AI 看完给结论，核对结果由人在页面上确认。
+这三个工具**只读不落库**：AI 看完给结论，核对结果由人在页面上确认。
 
 ---
 

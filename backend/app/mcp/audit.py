@@ -33,7 +33,7 @@ from app.mcp.auth import McpPrincipal
 AUDITABLE_ARGS = (
     "book_id", "year", "period_code", "period_id", "from_period_code",
     "to_period_code", "subject_id", "subject_ids", "keyword",
-    "subject_keyword", "status", "granularity", "categories",
+    "subject_keyword", "status", "row_status", "granularity", "categories",
     "template_code", "template_id", "page", "page_size", "as_of",
     "lookback_months", "subject_scope",
 )

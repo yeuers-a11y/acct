@@ -43,7 +43,7 @@ MCP SDK 解析工具注解时用的是装饰器所在模块（``tools/base.py``�
 from calendar import monthrange
 from datetime import date
 from decimal import Decimal, InvalidOperation
-from typing import Annotated, Any, Iterable, Optional, Union
+from typing import Annotated, Any, Iterable, Literal, Optional, Union, get_args
 
 from mcp.server.mcpserver import Context
 from pydantic import Field
@@ -1518,9 +1518,18 @@ _DESC_FUND_LINE = (
     "资金线跨对账单、跨期间，"
     "按日/时间/余额链排序，可传 order=desc 从最近一笔开始，重复来源可合并但保留全部来源。返回链状态与具体断点；"
     "BROKEN 表示余额接不上，UNVERIFIABLE 表示缺余额或来源歧义。"
-    "共享卡的账面线、候选匹配与两侧汇总请使用共享卡对账工具。"
+    "普通账户账面侧请用 find_subjects + ledger_balance / search_vouchers；"
+    "共享卡账面侧请用 get_shared_card_ledger_line(card_id=...)，再与银行侧逐笔核对。"
+    "普通账户可传 row_status 筛选流水处理状态（单值或非空数组）；"
+    "POSTED 仅表示已关联凭证，不代表凭证已记账，OPEN 或无关联不证明账上没有凭证。"
+    "筛选只影响 rows 和分页 total，summary、issues 与余额仍覆盖完整日期范围。"
+    "共享卡（含自动改道）不支持 row_status，指定时返回参数错误。"
+    "共享卡 reconciled 仅表示进入有效人工核对组，与余额相等及凭证记账无关。"
     "本工具不修改任何数据。"
 )
+
+
+FundRowStatus = Literal["OPEN", "POSTED", "IGNORED", "REVIEW"]
 
 
 @mcp_tool(name="get_fund_line", description=_DESC_FUND_LINE)
@@ -1537,11 +1546,26 @@ def get_fund_line(
     page: Page = 1,
     page_size: PageSize = None,
     order: Annotated[str, Field(description="交易顺序：asc 正序（默认）/ desc 倒序；余额始终按完整正序资金线计算")] = "asc",
+    row_status: Annotated[Optional[Union[FundRowStatus,
+        Annotated[list[FundRowStatus], Field(min_length=1)]]], Field(
+        description="仅普通账户：OPEN 待处理 / POSTED 已关联凭证（不等于已记账）/ IGNORED 已忽略 / REVIEW 待复核；"
+                    "单值或非空数组，重复值去重；不传或 null 不过滤。共享卡含自动改道不支持；"
+                    "只筛选行与分页总数，不改变完整范围汇总、余额及异常")] = None,
 ) -> FundLineResult:
     """读取单成员或跨账套资金卡的连续银行资金线。"""
     order = check_enum(order, ("asc", "desc"), "order")
+    statuses = None
+    if row_status is not None:
+        values = [row_status] if isinstance(row_status, str) else row_status
+        if not isinstance(values, list) or not values or any(
+                not isinstance(value, str) or value not in get_args(FundRowStatus)
+                for value in values):
+            raise McpBadRequest("row_status 请传 OPEN / POSTED / IGNORED / REVIEW 单值或非空数组；不筛选请省略或传 null")
+        statuses = set(values)
     tc = current_tool_context(ctx)
     if source_id.startswith("shared_card:"):
+        if statuses is not None:
+            raise McpBadRequest("共享卡不支持 row_status 流水处理状态筛选；请省略该参数后查询整张卡")
         try:
             card_id = int(source_id.removeprefix("shared_card:"))
         except ValueError as exc:
@@ -1592,7 +1616,10 @@ def get_fund_line(
         chain_status = "BROKEN" if broken_count else ("OK" if chain.get("ok") else "UNVERIFIABLE")
         members = payload.get("members") or []
         notes = [
-            "这是跨账套共享资金卡的银行侧资金线；账面线、候选和整体汇总请使用共享卡对账工具。",
+            f"这是跨账套共享资金卡的银行侧资金线；账面侧请用 get_shared_card_ledger_line(card_id={card_id})，"
+            "再取两条线自行逐笔核对；本工具不提供候选配对。",
+            "reconciled 仅表示该笔进入有效人工核对组，不表示余额对平或凭证已记账；"
+            "false 表示当前未在有效组内，不能据此推断历史上从未核对。",
             "余额与去重在整条资金线上计算，分页只影响 rows；共享卡按 month 过滤。",
             "共享卡归创建者所有，插件授权和卡归属均由共享卡服务校验。",
         ]
@@ -1643,6 +1670,8 @@ def get_fund_line(
     # 对账单」这件事整个漏掉，AI 于是照着半本账下结论。
     card = _shared_card_of_subject(tc, book_id, subject_id)
     if card is not None:
+        if statuses is not None:
+            raise McpBadRequest("该科目属于共享卡，整张卡不支持 row_status 筛选；请省略该参数后查询")
         return _redirect_to_shared_card(
             ctx, card, month=month, page=page, page_size=page_size, order=order,
             dropped_dates=bool(from_date or to_date))
@@ -1653,29 +1682,39 @@ def get_fund_line(
         line = fundline.account_line(tc.db, book_id, subject_id, start, end)
     except ValueError as exc:
         raise McpBadRequest(str(exc)) from exc
-    total = len(line["transactions"])
+    # 完整线已合并来源并校验余额链；筛选不得改变这些事实。
+    transactions = line["transactions"]
+    if statuses is not None:
+        transactions = [row for row in transactions if row["status"] in statuses]
+    total = len(transactions)
     current_page = clamp_page(page)
     size = clamp_page_size(page_size)
     begin = (current_page - 1) * size
-    transactions = line["transactions"] if order == "asc" else list(reversed(line["transactions"]))
+    if order == "desc":
+        transactions = list(reversed(transactions))
     rows = [dict(row, id=str(row.get("id")))
             for row in transactions[begin:begin + size]]
     tc.count(total)
     notes = [
         "这是资金卡的银行侧资金线；普通账套账户可看作只有一个成员的资金卡。"
-        "它不含账面分录；共享卡的账面侧请使用共享卡对账工具。",
+        "它不含账面分录；普通账户账面侧请用 find_subjects 定位科目，再用 ledger_balance / search_vouchers 查询。",
         "金额是正数，方向 IN=账户余额增加（收入）/ OUT=账户余额减少（支出）。",
-        "summary 与 issues 覆盖完整查询范围；rows 只返回当前页。",
+        "summary 与 issues 覆盖完整查询范围；rows 只返回当前页。"
+        "指定 row_status 时仅 rows 和分页 total 随筛选变化，汇总与余额链仍为完整日期范围。",
         "status 是银行流水处理状态：OPEN 待处理、POSTED 已关联凭证、IGNORED 已忽略、REVIEW 待复核；"
-        "POSTED 不代表关联凭证已经记账。银行账号为空表示对账单未提供，不能据此推断账号。",
+        "POSTED 不代表关联凭证已经记账，OPEN 或无关联 id 不能证明账上没有从其他入口制成的凭证。"
+        "合并交易沿用首个非空来源状态，各来源状态仍保留在 sources；"
+        "银行账号为空表示对账单未提供，不能据此推断账号。",
         "chain_status=BROKEN 表示有明确余额断点；UNVERIFIABLE 表示缺少余额、"
         "来源歧义或解析不完整，不能据此断言连续。",
     ]
     if total:
         notes.append(
             f"共 {total} 笔，本次返回第 {current_page} 页（每页最多 {size} 笔）。")
-    else:
+    elif not line["transactions"]:
         notes.append("该账户在所选范围内没有已解析的银行流水。")
+    else:
+        notes.append("完整日期范围内有银行流水，但没有符合 row_status 状态条件的交易。")
     return envelope(
         FundLineResult,
         caliber="bank_statement_line",

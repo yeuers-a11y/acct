@@ -336,3 +336,149 @@ def test_读别人的卡读不到(shared, client, auth, ctx, admin_user, plain_u
     # 文案要说清是「不存在或不属于你」，而不是「权限不足」——
     # 后者会让人以为换个账号就能看。
     assert "不属于你" in error["message"], error
+
+
+# --------------------------------------------------------------------------- reconciled 的口径
+#
+# ``reconciled`` 是**核对组成员事实**：这笔在不在某个**有效的人工核对组**里
+# （插件按组里的交易 / 分录 id 判定）。它与两侧余额是否相等、凭证是否记账
+# **都无关** —— 说它是「已核销」会让人以为余额对平了；说 false 是「没核对过」
+# 也不对：撤销过的组不算有效，可它历史上核对过。
+
+
+def _stmt_rows(shared, client, auth, stmt_id):
+    """这份对账单里的流水行（插件视角：IN 收钱 / OUT 付钱）。"""
+    return _json(client.get(shared + f"/statements/{stmt_id}/rows", headers=auth,
+                            params={"limit": 50}))["rows"]
+
+
+@pytest.fixture
+def 核对组素材(shared, client, auth, db, admin_user, books2, cash_subjects):
+    """一张卡 + 一份对账单 + 账上两笔分录 —— 够拼一个**有效**的核对组。
+
+    **真的走插件**：核对组是插件里的东西，宿主只负责把它读回来。建组走插件
+    自己的接口（``/cards/{id}/reconciliations``），所以这条用例验的是「MCP
+    原样保留插件算出来的标志」，不是「MCP 自己会算核对」。
+
+    两笔**支出**流水 + 两张凭证（各一笔分录）进同一个组：组里多笔多凭证是
+    常态，标志得逐笔给对。
+    """
+    card_id = _card_with_members(shared, client, auth, cash_subjects)
+    uploaded = _upload(shared, client, auth, card_id)
+    rows = _stmt_rows(shared, client, auth, uploaded["statement_id"])
+    # 金额故意不同 —— 两笔同额会让配对出歧义，用例就测不到「按 id 逐笔对」。
+    outs = sorted((row for row in rows if row["direction"] == "OUT"),
+                  key=lambda row: Decimal(str(row["amount"])))[:2]
+    assert len(outs) == 2, rows
+    maker = build_voucher_factory(db, cash_subjects[0]["book"], admin_user)
+    for row in outs:
+        value = Decimal(str(row["amount"]))
+        maker("2026-08-31", dr=[("2202", value, "记卡上的支出")],
+              cr=[(cash_subjects[0]["cash"].code, value, "记卡上的支出")])
+    workspace = _json(client.get(shared + f"/cards/{card_id}/workspace", headers=auth))
+    bank_ids, entry_ids = [], []
+    for row in outs:
+        tx = next(tx for tx in workspace["transactions"]
+                  if any(src["row_id"] == row["id"] for src in tx["sources"]))
+        entry = next(e for e in workspace["entries"]
+                     if Decimal(e["amount"]) == Decimal(str(row["amount"])))
+        assert entry["reference_ok"] is True, entry
+        bank_ids.append(tx["id"])
+        entry_ids.append(entry["id"])
+    # 快照按插件自己的口径给（改了会被它挡下：这组已经变了）。
+    bank_keys = ("id", "card_id", "tx_date", "tx_time", "direction",
+                 "amount_cents", "balance_cents")
+    entry_keys = ("id", "book_id", "voucher_id", "voucher_no", "voucher_date", "period",
+                  "subject_code", "amount_cents", "direction", "summary", "voucher_status")
+    txs = {tx["id"]: tx for tx in workspace["transactions"]}
+    entries = {e["id"]: e for e in workspace["entries"]}
+    payload = {
+        "bank": bank_ids, "entries": entry_ids,
+        "bank_snapshot": [{k: txs[i].get(k) for k in bank_keys} for i in bank_ids],
+        "entry_snapshot": [{k: entries[e].get(k) for k in entry_keys} for e in entry_ids],
+    }
+    return {"card_id": card_id, "bank_ids": bank_ids, "entry_ids": entry_ids,
+            "payload": payload}
+
+
+def test_reconciled只认有效的核对组(核对组素材, shared, client, auth, ctx):
+    """``reconciled`` = **在不在有效的人工核对组里**，两侧都要给对。
+
+    三段走完：不在任何组 → 在有效组里 → **撤销之后又不在了**。
+    撤销过的组不算有效（插件只收 ``active`` 的组），所以标志跟着回落。
+
+    **false 必须留着** —— 键不能消失：键消失就成了「不知道」，与「不在组里」
+    混成一件说不清的事。
+    """
+    case = 核对组素材
+    card_id = case["card_id"]
+    source_id = f"shared_card:{card_id}"
+
+    # 1) 谁都不在任何核对组里：两侧都是 false，而且键都在。
+    bank = _call(detail.get_fund_line, ctx=ctx, source_id=source_id)
+    assert all(row["reconciled"] is False for row in bank["rows"]), bank["rows"]
+    ledger = _call(sharedcard.get_shared_card_ledger_line, ctx=ctx, card_id=card_id)
+    assert all(row["reconciled"] is False for row in ledger["rows"]), ledger["rows"]
+
+    # 2) 建一个**有效**的组：组里的两笔流水、两笔分录是 true，组外的仍是 false。
+    group = _json(client.post(shared + f"/cards/{card_id}/reconciliations", headers=auth,
+                              json=case["payload"]))
+    bank = _call(detail.get_fund_line, ctx=ctx, source_id=source_id)
+    flagged = {row["id"]: row["reconciled"] for row in bank["rows"]}
+    assert all(flagged[tx_id] is True for tx_id in case["bank_ids"]), flagged
+    assert sum(1 for value in flagged.values() if value is True) == 2, flagged
+    ledger = _call(sharedcard.get_shared_card_ledger_line, ctx=ctx, card_id=card_id)
+    flagged_entries = {row["id"]: row["reconciled"] for row in ledger["rows"]}
+    assert all(flagged_entries[entry_id] is True for entry_id in case["entry_ids"]), flagged_entries
+    assert sum(1 for value in flagged_entries.values() if value is True) == 2, flagged_entries
+    # **未记账的分录照样是 true** —— 核对与凭证记没记账是两件事。
+    assert all(row["posted"] is False for row in ledger["rows"]), ledger["rows"]
+
+    # 3) 撤销之后回到 false。
+    _json(client.delete(shared + f"/cards/{card_id}/reconciliations/{group['id']}", headers=auth))
+    bank = _call(detail.get_fund_line, ctx=ctx, source_id=source_id)
+    assert all(row["reconciled"] is False for row in bank["rows"]), bank["rows"]
+    ledger = _call(sharedcard.get_shared_card_ledger_line, ctx=ctx, card_id=card_id)
+    assert all(row["reconciled"] is False for row in ledger["rows"]), ledger["rows"]
+
+
+def test_账面侧的说明说清reconciled与银行侧用哪个工具(ctx, monkeypatch):
+    """**说明要点名实际的工具** —— 别写「共享卡对账工具」这种泛称。
+
+    账面侧的银行对家是 ``get_fund_line(source_id="shared_card:<卡 id>")``；
+    两边要调两次、自己逐笔比 —— 宿主不给候选，也不给两侧差额。
+    """
+    payload = {"card": {"id": 1}, "members": [], "periods": [], "bridges": [],
+               "summary": {"chain_ok": True}, "issues": [], "rows": [],
+               "page": 1, "page_size": 50, "total": 0}
+    monkeypatch.setattr(sharedcard, "_call", lambda *a, **k: payload)
+    body = _call(sharedcard.get_shared_card_ledger_line, ctx=ctx, card_id=1)
+    assert any("get_fund_line" in note for note in body["notes"]), body["notes"]
+    # reconciled 的口径写在说明里：核对组，不是余额对平。
+    assert any("核对组" in note for note in body["notes"]), body["notes"]
+    assert "get_fund_line" in sharedcard._DESC_LEDGER, sharedcard._DESC_LEDGER
+
+
+@pytest.mark.parametrize("bank_available, 说没有可读对账单", [
+    (False, True), (True, False), (None, False),
+])
+def test_没有可读对账单这句话只在银行侧为空时说(ctx, monkeypatch,
+                                              bank_available, 说没有可读对账单):
+    """**「没有可读的对账单」只在银行侧真的为空时说**。
+
+    旧版插件（2.4.x / 2.5.0）根本不回 ``bank_available`` 这个键 —— 缺键是
+    「不知道」，不是「空的」，不能当成后者说出去。
+
+    这条只钉**条件与措辞**，不改条件本身（条件是对的）。
+    """
+    payload = {"card": {"id": 1}, "members": [], "periods": [], "bridges": [],
+               "summary": {"chain_ok": True}, "issues": [], "rows": [],
+               "page": 1, "page_size": 50, "total": 0}
+    if bank_available is not None:
+        payload["bank_available"] = bank_available
+    monkeypatch.setattr(sharedcard, "_call", lambda *a, **k: payload)
+    body = _call(sharedcard.get_shared_card_ledger_line, ctx=ctx, card_id=1)
+    said = [note for note in body["notes"] if "没有可读的对账单流水" in note]
+    assert bool(said) is 说没有可读对账单, body["notes"]
+    # 缺键按「有」算 —— 对有对账单的卡说谎更糟。
+    assert body["bank_available"] is (bank_available is not False), body
