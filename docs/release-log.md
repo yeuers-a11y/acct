@@ -14,6 +14,108 @@
 
 ---
 
+## 2026-11-17 · 生产机 43.138.178.174（MCP 第二批：普通账户账面逐笔线、跨账套逐本结果、内部抵消口径：`ee9906f`）
+
+**上的是什么**：宿主后端 + 前端整包，**1 个提交** `ee9906f`（工具面改造方案的**第二批**）；
+**没有迁移、没有依赖变化**（schema 发布前后都是 `0059_mcp_propose_default_on`）。
+
+**这一版做了什么**（计划见 `docs/工具面改造方案_评估修订版.md` §8 的三条第二批决定，实施记录见 §10）：
+
+1. **新增 `get_account_ledger_line`**（工具面 14 → **15**）：普通账户的账面侧逐笔线，
+   与共享卡账面侧**同一套行字段**（含 `reconciled`）与同一套口径，余额带符号
+   （借正贷负），另给逐月期初/借方/贷方/期末与区间汇总。不写第二份滚余额：直接调
+   `ledger/queries.detail_ledger`；不伪造共享卡结构（不出 `bridges` / `members` /
+   `coverage`），`reconciled` 恒 `false` 并在 `notes[]` 说明「普通账户没有人工核对组」，
+   `id` 恒 `null`。
+2. **`income_expense_trend` 与 `render_report` 新增可选 `book_ids`**（跨账套）：
+   `book_id` 仍是必填锚点，顶层字段仍是锚点那本的含义，附加账套逐个放 `books[]`；
+   **不给跨账套合计**（未抵消的集团数会把内部往来重复计数），`notes[]` 明写不要把
+   各账套的数自行相加。附加账套缺期间 / 缺科目表 / 质量闸不过各自标
+   `NO_PERIOD` / `NO_CHART` / `DEGRADED`，不给一串 0；未授权或不存在则整次拒绝。
+   报表跨账套要求共同的 `period_code` 与内置 `template_code`，传账套内的
+   `template_id` / `period_id` 直接 400。`book_ids` 去重后只剩锚点时按单账套处理，
+   `books` 键整个不出现，返回体与不传逐字相同。
+3. **内部抵消口径**（纯文案）：`counterparty_cash=false` 覆盖负债类（只计提）、
+   **损益类（内部抵消，不是付款依据）**、权益类（结转）三支，并堵死
+   「`false` 就等于没付」的反向推断；与整理器按现金净额判收付分开。
+
+既有公开工具名、入参名、类型、默认值、必填标记**一处未改**（AST 比对过）；
+界面、打印、导出与 REST 报表的取数口径未动。
+
+**版本**：`ee9906f7868b4f4f857d8d302a0b10db03ac22b1`（分支 `master`，单个提交）
+**产物**：本地构建，`dist-artifacts/`；三个归档双端 SHA256 通过，
+产物洁净性检查通过（418 / 332 / 35 个成员，无 AppleDouble / `.DS_Store` / 编译缓存）。
+
+| 产物 | 字节 | SHA256 |
+|---|---|---|
+| `cwq-backend-ee9906f7868b.tar.gz` | 7,799,224 | `fac9d9547002e4e4872eee6beb7c915efd877b5f953b5cf26a05574967755a28` |
+| `cwq-frontend-ee9906f7868b.tar.gz` | 1,562,846 | `5b90127f5071398bdfd6b96ab2ab5e1ab518f667fbd6791ada1dcd6852e9a8c0` |
+| `cwq-deploy-ee9906f7868b.tar.gz` | 273,535 | `35c2723067eeecbba9bc9d0ceb08f0482f3b7d52ef77f3dc3ecfe2ac1a4f6917` |
+
+### 闸门（本地，全部在 `ee9906f` 上跑）
+
+| 闸门 | 结果 |
+|---|---|
+| 后端全量 pytest（`PLUGIN_ENABLED=false`，`-n 2`，`-o addopts=''`） | **4998 passed / 10 skipped**，exit 0（535.84s）；较首批 4973 恰多 25 条新增用例 |
+| 前端 `npm run test`（`node --test`） | **347 pass / 0 fail** |
+| 前端 `npm run build` | 通过（brotli 预压缩 161 个文件） |
+| 文档三闸（regroup / toc / refs） | ✓ 重建后逐字未变 / 目录全部命中 / 段号契约成立 |
+| `deploy/tests/test_deploy.sh` 沙箱演练 | **368 通过 / 0 失败**，exit 0 |
+| `tools/check-artifact-clean.py` | 通过（manifest 与校验和自洽） |
+| 签名 AST 比对（`HEAD`↔工作树） | 只多两处新增可选参数 `book_ids` 与一个新工具；既有参数名、类型、默认值、必填标记、返回类型逐字未变 |
+| 前端 `node tests/check_syntax.mjs` | **未跑**：本轮前端没有改动（只是重新构建），`npm run build` 已覆盖语法与打包 |
+| `plugin-browser` | **未跑**：插件不在产物里（生产仍是 2.9.7） |
+| `docker` | **未跑**：要联网装依赖，离线环境跑不了 |
+| 发布前逐行比对生产与本地 | **未跑**：本轮 diff 不含后端写路径（改动全在 MCP 工具层、文档与测试），账务数据由发布后的借贷对账核验 |
+
+### 发布过程
+
+投放走「本地出产物 → scp → `ARTIFACT_DIR`」那条路（ARCHITECTURE §11.19.5）。
+目标机先复核 SHA256 与发布脚本（`dc235231…`，与现网逐字相同），再从产物里取发布脚本，
+`setsid` 脱离 SSH 会话跑，输出落盘 `/root/deploy-ee9906f7868b.log`，退出码写 `/root/deploy-ee9906f7868b.exit`（= **0**）。
+
+| 时刻 | 事件 |
+|---|---|
+| 15:04:36 | 开始，产物校验和通过、发布脚本与产物同版、回退辅助脚本就位 |
+| 15:04:36 | 备份当前版本 → `/www/wwwroot/acct.xins.live/.releases/20261117-150436` |
+| 15:04:43 | 锁文件与现网一致 —— **依赖没变**，venv 未改写 |
+| 15:04:45 | 备份数据库 → `…/20261117-150436/database-before-migration.sql`（59,023,520 字节，`db_backup.err` 为空） |
+| 15:04:47 | `schema 版本：0059_mcp_propose_default_on (head)`（与迁移前相同 ⇒ **迁移是空操作**） |
+| 15:04:47 | 启动预检通过；socket 由 `cwq-api.socket` 持有，重启期间 :8000 不断 |
+| 15:04:48 | 切后端与前端产物（`dist -> releases/dist-ee9906f7868b-20261117-150436`） |
+| 15:04:53 | `/api/health` 应答 |
+| 15:04:54 | 前端在服务，且线上跑的就是这一版 |
+| 15:04:56 | 发布完成，**全程 20 秒** |
+
+### 上线后核对
+
+- `/api/health` **200**（公网与 127.0.0.1 各一次）；`cwq-api.service` 与 `cwq-api.socket` 都 **active**；
+  插件（periodic / reimburse / sharedcard）**READY**。
+- `runtime-config.js` version = **`ee9906f7868b`**。
+- `alembic` head 仍是 **`0059_mcp_propose_default_on`**（本次没有迁移）。
+- **MCP 工具面生产实测**：内省 `list_tools()` 恰为 **15** 个，含 `get_account_ledger_line`；
+  它的 `required` 只有 `["book_id", "subject_id"]`；`income_expense_trend` 的 `required`
+  仍是 `["book_id", "year"]`、`render_report` 仍是 `["book_id"]`（既有必填标记未动），
+  两者的 `book_ids` 都是可选、默认 `null`。
+- 账目平衡：分录借、贷合计各 **922,453,279.96**，**不平衡凭证 0**（20,558 张凭证 / 110,444 条分录），
+  孤儿分录 0 —— 与发布前完全一致，本轮没有动业务数据。
+- `journalctl -u cwq-api` 发布后 **0 条 error**。
+- 定时备份已启用（下次 2026-11-18 03:25）；最近一次备份 `db-2026-11-17.sql`（58,991,368 字节，非空 ✅）。
+
+### 已知问题 / 限制
+
+- **不给跨账套合计**：跨账套只给逐本结果（`books[]`），要集团数得先在账上做抵消；
+  工具在 `notes[]` 里明写不要把各账套的数自行相加。
+- **`get_account_ledger_line` 的分页只限返回体条数**：`detail_ledger` 先把区间内该科目的
+  分录整段取回再切片，区间跨得越大扫描越多（`check_range` 的 60 期上限兜底）。
+- **同一区间内同时改过编码和名称的账户**，工具可能认不出那一年的行（按编码归并），
+  需要时按年度分别查。
+- **`reconciled=false` 不代表从未核对**：只说明此刻不在任何**有效**的人工核对组里；
+  普通账户根本没有人工核对组，所以恒为 `false`。
+- **浏览器界面未做交互回归**：本轮不涉及界面。
+
+---
+
 ## 2026-11-17 · 生产机 43.138.178.174（MCP 资金线按流水处理状态筛选 + 核对标志口径写准：`83cc079`）
 
 **上的是什么**：宿主后端 + 前端整包，**1 个提交** `83cc079`（工具面改造方案的**首批**）；
