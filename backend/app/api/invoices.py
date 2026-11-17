@@ -327,11 +327,34 @@ def get_invoice_original(record_id: int, request: Request, book: Book = Depends(
 
 
 @router.get("/batches")
-def list_invoice_batches(book: Book = Depends(get_my_book), db: Session = Depends(get_db)):
-    rows = db.scalars(select(InvoiceBatch).where(InvoiceBatch.book_id == book.id).order_by(InvoiceBatch.id.desc()).limit(100)).all()
+def list_invoice_batches(year: Optional[int] = Query(None, ge=2000, le=2200),
+                         month: Optional[int] = Query(None, ge=1, le=12),
+                         book: Book = Depends(get_my_book), db: Session = Depends(get_db)):
+    """批次列表。带 ``year``+``month`` 时只给**该会计期间上传的**那批。
+
+    处理历史跟顶栏的会计期间走：不带参数的老调用方（测试、内部）仍拿最近
+    100 条全量，行为不变。
+    """
+    if (year is None) != (month is None):
+        # 只给一半就把过滤悄悄丢掉的接口最坑人：调用方以为筛过了。
+        raise HTTPException(422, "会计期间要把年和月一起给")
+    rows = service.list_batches(db, book.id, year=year, month=month)
     # 一次分组查询算完所有批次的「已忽略」张数，别按批次逐个查。
     counts = service.status_counts(db, [row.id for row in rows])
     return [service.batch_summary(row, counts.get(row.id, {})) for row in rows]
+
+
+@router.get("/unmatched")
+def list_unmatched_invoices(year: int = Query(..., ge=2000, le=2200),
+                            month: int = Query(..., ge=1, le=12),
+                            book: Book = Depends(get_my_book),
+                            db: Session = Depends(get_db)):
+    """本会计期间上传的批次里匹配不到科目规则的发票。
+
+    「科目规则」页的「新建科目」按钮与弹窗都读它 —— 按当前规则现算，
+    读的是发票的快照与规则表，**一个数都不改**。
+    """
+    return service.unmatched_invoices(db, book.id, year, month)
 
 
 @router.get("/batches/{batch_id}")

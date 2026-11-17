@@ -1,0 +1,103 @@
+/**
+ * 处理历史按会计期间、以及「新建科目」按钮与弹窗（**线上那份源码**）。
+ *
+ * 用户 2026-11-17 提了两件事，这里各钉一条：
+ *
+ *  ① 处理历史不再全量展示，只给**本会计期间上传的**；
+ *  ② 「科目规则」页在「+新增规则」左边多一个「新建科目」，默认隐藏，
+ *     本期有匹配不上规则的发票时才出现，一个弹窗把科目和规则一起定下来。
+ *
+ * 按钮显隐看的是**服务端现算的未匹配清单**（`unmatchedRows`），不是本地
+ * 猜的；切了顶栏期间清单也得跟着换，否则用户看到的是上个月的那一屏。
+ */
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+
+const VIEW = fs.readFileSync(
+  new URL('../src/views/voucher/InvoiceImport.vue', import.meta.url), 'utf8')
+
+let pass = 0, fail = 0
+const t = (name, fn) => {
+  try { fn(); console.log('  OK  ', name); pass++ }
+  catch (e) { console.log('  FAIL', name, '—', e.message); fail++ }
+}
+
+console.log('== 处理历史按会计期间 ==')
+
+t('历史卡片不再要求「有批次」才渲染，空态有交代', () => {
+  assert.match(VIEW, /<el-card v-if="!batch"[^>]*class="invoice-history-card"/)
+  assert.match(VIEW, /本会计期间没有上传记录/)
+})
+
+t('标题上写着当前会计期间', () => {
+  assert.match(VIEW, /periodLabel/)
+})
+
+t('批次列表带期间参数', () => {
+  assert.match(VIEW, /invoiceApi\.listBatches\(store\.bookId, params\)/)
+  assert.match(VIEW, /year: period\.year, month: period\.month/)
+})
+
+t('顶栏换期间时本页跟着重拉', () => {
+  assert.match(VIEW, /watch\(\(\) => \[store\.currentPeriod\?\.year, store\.currentPeriod\?\.month\]/)
+})
+
+console.log('== 新建科目按钮 ==')
+
+t('按钮默认隐藏：本期没有未匹配发票就不渲染', () => {
+  assert.match(VIEW, /<el-button v-if="unmatchedRows\.length"[^>]*@click="openQuickCreate"/)
+})
+
+t('按钮排在「+新增规则」左边', () => {
+  const quick = VIEW.indexOf('@click="openQuickCreate"')
+  const add = VIEW.indexOf('@click="openRule"')
+  assert.ok(quick > 0 && add > 0 && quick < add, '新建科目要在新增规则前面')
+})
+
+t('未匹配清单来自服务端，不是本地猜', () => {
+  assert.match(VIEW, /invoiceApi\.unmatchedInvoices\(store\.bookId, params\)/)
+  assert.match(VIEW, /async function refreshUnmatched/)
+})
+
+t('手工建/删规则后也刷新清单，按钮不会停在旧状态', () => {
+  const create = VIEW.slice(VIEW.indexOf('async function createRule'), VIEW.indexOf('async function removeRule'))
+  assert.match(create, /refreshUnmatched\(\)/)
+})
+
+console.log('== 新建科目弹窗 ==')
+
+t('弹窗一行一张票，带匹配对象、关键词、入账科目', () => {
+  assert.match(VIEW, /v-model="quickVisible"/)
+  assert.match(VIEW, /v-model="row\.match_type"/)
+  assert.match(VIEW, /v-model="row\.keyword"/)
+  assert.match(VIEW, /v-model="row\.subject_id"/)
+})
+
+t('匹配对象可切换，关键词跟着换', () => {
+  assert.match(VIEW, /@change="switchMatchType\(row\)"/)
+  const fn = VIEW.slice(VIEW.indexOf('function switchMatchType'))
+  assert.match(fn.slice(0, 400), /row\.keyword =/)
+})
+
+t('入账科目可检索已有末级科目，也可快捷新建末级科目', () => {
+  assert.match(VIEW, /filterable[^>]*>\s*<el-option v-for="s in subjects"/)
+  assert.match(VIEW, /新建末级科目/)
+  assert.match(VIEW, /<SubjectFormDialog[^>]*v-model="quickSubjectVisible"/)
+})
+
+t('科目落当前会计年度', () => {
+  const const_ = VIEW.slice(VIEW.indexOf('const subjectYear'))
+  assert.match(const_.slice(0, 200), /store\.currentPeriod\?\.year/)
+})
+
+t('同一关键词只建一条规则（进项一张票几个项目会撞上）', () => {
+  assert.match(VIEW, /const key = `\$\{row\.match_type\}\|\$\{row\.invoice_type\}\|\$\{keyword\}`/)
+  assert.match(VIEW, /seen\.has\(key\)/)
+})
+
+t('规则建好后重算相关批次，兜底标记才会消失', () => {
+  assert.match(VIEW, /invoiceApi\.previewBatch\(store\.bookId, id, local\)/)
+})
+
+console.log(`\n${pass} passed, ${fail} failed`)
+if (fail) process.exit(1)

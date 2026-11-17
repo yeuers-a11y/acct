@@ -8,6 +8,7 @@ from datetime import date, datetime, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Iterable
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import and_, case, delete, func, or_, select, update
 from sqlalchemy.engine import Connection
@@ -44,6 +45,11 @@ _ADMIN_CHARS = "省市区县"
 #: 去掉行政区划之后，关键词至少要剩这么多字才拿来比 —— 「市区」去掉「区」
 #: 只剩「区」，那不是关键词，是个通配符。
 _LOOSE_KEYWORD_MIN = 4
+
+#: 「这个批次是哪个月上传的」用的业务日历。与 ``backup/tier.py``、``scheduler``
+#: 同一个东八区常量：``created_at`` 存的是 UTC，按部署机 TZ 算会在月初/月末
+#: 那 8 小时里把批次归错月。
+BUSINESS_TZ = ZoneInfo("Asia/Shanghai")
 
 
 class BatchConflict(ValueError):
@@ -2773,3 +2779,124 @@ def batch_summary(batch: InvoiceBatch, counts: dict[str, int] | None = None) -> 
         "created_at": batch.created_at.isoformat() if batch.created_at else None,
         "message": batch.message,
     }
+
+
+def _period_bounds(year: int, month: int) -> tuple[datetime, datetime]:
+    """某个会计期间在东八区里的起止时刻（含头不含尾）。"""
+    start = datetime(year, month, 1, tzinfo=BUSINESS_TZ)
+    end = datetime(year + month // 12, month % 12 + 1, 1, tzinfo=BUSINESS_TZ)
+    return start, end
+
+
+def list_batches(db: Session, book_id: int, *, year: int | None = None,
+                 month: int | None = None, limit: int = 100) -> list[InvoiceBatch]:
+    """账套的批次，按上传时间倒序。
+
+    ``year``/``month`` 都给时只取**该会计期间上传的** —— 处理历史不再把
+    十几个月的批次摊在眼前。按**上传时间**而不是发票入账日期归属：
+    页面问的是「本期传过什么」，而一批票的入账日期可以跨月、也可以人工改。
+    """
+    stmt = select(InvoiceBatch).where(InvoiceBatch.book_id == book_id)
+    if year and month:
+        start, end = _period_bounds(year, month)
+        stmt = stmt.where(InvoiceBatch.created_at >= start, InvoiceBatch.created_at < end)
+    return list(db.scalars(stmt.order_by(InvoiceBatch.id.desc()).limit(limit)).all())
+
+
+def unmatched_invoices(db: Session, book_id: int, year: int, month: int) -> list[dict[str, Any]]:
+    """本会计期间上传的批次里，**匹配不到科目规则**的发票。
+
+    「科目规则」页的「新建科目」按钮与弹窗都用它：按钮显不显示看它空不空，
+    弹窗列什么也是它。
+
+    **按当前规则现算，不读落库的 resolution。** 落库的结论停在上次预览
+    那一刻；规则后来配好了，照旧数据列会把已经配得上的发票又摆出来，
+    用户建完规则保存后却看到它还在。
+
+    口径与 :func:`_build_preview` 的兜底分支逐字一致：命中规则的、被
+    「同名往来科目」接住的不算；人工指定过科目、人工排除、已忽略、
+    已生成凭证（或孤儿记录除外）、方向判不出（UNKNOWN）的也不算。
+    剩下的两种都算：配了兜底科目的落到兜底，没配的直接报错 ——
+    后者同样「匹配不上」，而且连兜底都没有，更该被看见。
+
+    粒度与规则的匹配对象一致：进项按发票项目（一行一条，一个关键词盖不住
+    多个项目），销项按供应商/客户（一张票一条）。
+    """
+    batches = [b for b in list_batches(db, book_id, year=year, month=month)
+               if b.status != "DISCARDED"]
+    if not batches:
+        return []
+    by_id = {batch.id: batch for batch in batches}
+    config = get_config(db, book_id)
+    rules = db.scalars(select(InvoiceRule).where(
+        InvoiceRule.book_id == book_id, InvoiceRule.active.is_(True))).all()
+    aliases = _counterparty_aliases(db, book_id)
+    accounts = _counterparty_accounts(db, book_id)
+    fallback_ids = {
+        "INPUT": config.get("input_fallback_subject_id"),
+        "OUTPUT": config.get("output_fallback_subject_id"),
+    }
+    wanted = [int(v) for v in fallback_ids.values() if v]
+    subject_rows = db.scalars(select(Subject).where(
+        Subject.book_id == book_id, Subject.id.in_(wanted))).all() if wanted else []
+    fallback_subjects = {row.id: row for row in subject_rows}
+    records = db.scalars(select(InvoiceRecord).where(
+        InvoiceRecord.batch_id.in_(list(by_id)),
+        InvoiceRecord.status.notin_(("IGNORED",)),
+        # 已生成凭证的不算；状态还停在「已生成」但凭证已被删掉的孤儿记录要算 ——
+        # 判据与 :func:`effective_status` 一致。
+        or_(InvoiceRecord.status != "COMMITTED", InvoiceRecord.voucher_id.is_(None)),
+    ).order_by(InvoiceRecord.batch_id.desc(), InvoiceRecord.page_index)).all()
+    saved_overrides = _saved_overrides_by_record(db, book_id, list(records))
+
+    rows: list[dict[str, Any]] = []
+    for record in records:
+        override = _override(record, {}, saved_overrides.get(record.id))
+        if _is_ignored(record, override):
+            continue
+        invoice_type = _text(override.get("invoice_type")) or record.invoice_type
+        if invoice_type not in ("INPUT", "OUTPUT"):
+            continue
+        meta = _meta(record)
+        party = counterparty(meta, invoice_type)
+        party_aliases = _party_aliases(aliases, meta, invoice_type, party)
+        if _account_by_counterparty(accounts, invoice_type, party, party_aliases) is not None:
+            # 同名往来科目已经接住 —— 不是「没配规则」（用户定的口径不含这一类）。
+            continue
+        manual = override.get("line_subjects") or {}
+        excluded = {int(i) for i in override.get("exclude_lines") or [] if str(i).isdigit()}
+        misses: list[tuple[int, str]] = []
+        for index, line in enumerate(_lines(record)):
+            if index in excluded or str(index) in manual:
+                continue
+            _, _, kind = _resolve_rule(rules, invoice_type, party,
+                                       _text(line.get("name")), party_aliases)
+            if kind != "unmatched":
+                continue
+            misses.append((index, _text(line.get("display_name"))
+                           or _text(line.get("name")) or "未命名项目"))
+        if not misses:
+            continue
+        fallback = fallback_subjects.get(int(fallback_ids[invoice_type])) if fallback_ids[invoice_type] else None
+        base = {
+            "batch_id": record.batch_id,
+            "batch_filename": by_id[record.batch_id].filename,
+            "record_id": record.id,
+            "invoice_no": record.invoice_no or _text(meta.get("invoice_no")),
+            "invoice_type": invoice_type,
+            "issue_date": record.issue_date.isoformat() if record.issue_date else _text(meta.get("issue_date")),
+            "party": party,
+            "fallback_subject_id": fallback.id if fallback else None,
+            "fallback_subject_code": fallback.code if fallback else "",
+            "fallback_subject_name": fallback.name if fallback else "",
+            "unmatched_count": len(misses),
+            "item_names": [name for _, name in misses],
+        }
+        if invoice_type == "OUTPUT":
+            rows.append({**base, "match_type": "SELLER", "keyword": party,
+                         "line_index": None, "item_name": ""})
+        else:
+            for index, name in misses:
+                rows.append({**base, "match_type": "ITEM", "keyword": name,
+                             "line_index": index, "item_name": name})
+    return rows

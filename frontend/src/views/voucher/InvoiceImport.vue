@@ -154,9 +154,21 @@
           </div>
         </el-card>
 
-        <el-card v-if="!batch && history.length" shadow="never" class="invoice-history-card">
-          <template #header><span>处理历史</span></template>
-          <el-table :data="history" size="small" border @row-click="loadBatch">
+        <!--
+          处理历史按**顶栏选中的会计期间**展示（用户 2026-11-17 批注：不再
+          全量展示）。口径是「这个批次是哪个月**上传**的」—— 页面问的是
+          「本期传过什么」，而一批票的入账日期可以跨月、也可以人工改，
+          按它归属反而会在两个月里各露一半。别的期间的历史到右上角切。
+        -->
+        <el-card v-if="!batch" shadow="never" class="invoice-history-card">
+          <template #header>
+            <span>处理历史<span v-if="periodLabel" class="muted"> · {{ periodLabel }}</span></span>
+          </template>
+          <el-empty v-if="!history.length"
+                    :description="periodLabel
+                      ? '本会计期间没有上传记录；之前传过的，可在右上角切到对应会计期间查看'
+                      : '还没有上传记录'" />
+          <el-table v-else :data="history" size="small" border @row-click="loadBatch">
             <el-table-column prop="filename" label="文件" min-width="220" />
             <el-table-column label="时间" width="180"><template #default="{ row }">{{ formatDateTime(row.created_at) }}</template></el-table-column>
             <el-table-column label="状态" width="110">
@@ -184,9 +196,20 @@
           <template #header>
             <div class="section-head">
               <span>供应商 / 项目科目规则</span>
-              <el-button type="primary" :disabled="!store.canWrite" @click="openRule">
-                <el-icon><Plus /></el-icon>新增规则
-              </el-button>
+              <div class="section-head-actions">
+                <!--
+                  「新建科目」（用户 2026-11-17 要的）：默认藏着，本会计期间
+                  上传的批次里**有匹配不上规则的发票**时才出现。它解决的是
+                  「先建科目、再回来配规则」那条要跑两趟的活：一个弹窗里
+                  照着匹配不上的发票把科目和规则一起定下来。
+                -->
+                <el-button v-if="unmatchedRows.length" :disabled="!store.canWrite" @click="openQuickCreate">
+                  <el-icon><Files /></el-icon>新建科目
+                </el-button>
+                <el-button type="primary" :disabled="!store.canWrite" @click="openRule">
+                  <el-icon><Plus /></el-icon>新增规则
+                </el-button>
+              </div>
             </div>
           </template>
           <el-alert type="info" :closable="false" show-icon class="rule-help">
@@ -667,15 +690,72 @@
       </el-form>
       <template #footer><el-button @click="ruleVisible = false">取消</el-button><el-button type="primary" :loading="savingRule" @click="createRule">保存</el-button></template>
     </el-dialog>
+
+    <!--
+      「新建科目」：一行一张匹配不上规则的发票，关键词预填、入账科目可检索
+      可新建，一次把本期没配上的都定下来。
+
+      粒度跟着规则的匹配对象走：进项默认按**项目名称**，一张票有几个项目
+      匹配不上就是几行（一个关键词盖不住多个项目）；销项默认按**供应商/客户**，
+      一张票一行。切换匹配对象时关键词跟着换，仍然可以手动改。
+    -->
+    <el-dialog v-model="quickVisible" title="按未匹配的发票新建科目与规则" width="1180px" top="6vh">
+      <el-alert type="info" :closable="false" show-icon class="rule-help">
+        进项发票默认按「项目名称」匹配，销项发票默认按「供应商/客户」匹配，可手动切换。
+        入账科目先检索已有末级科目；检索不到就点「新建末级科目」，选一个上级科目快捷建出对应的末级科目。
+      </el-alert>
+      <el-table :data="quickRows" size="small" border max-height="52vh">
+        <el-table-column label="发票" min-width="210">
+          <template #default="{ row }">
+            <div>{{ row.invoice_no || '（无发票号）' }}</div>
+            <div class="muted">{{ row.invoice_type === 'INPUT' ? '进项' : '销项' }} · {{ row.party || '（对方未知）' }}</div>
+          </template>
+        </el-table-column>
+        <el-table-column label="未匹配项目" min-width="150" show-overflow-tooltip>
+          <template #default="{ row }">{{ row.item_name || (row.item_names || []).join('、') }}</template>
+        </el-table-column>
+        <el-table-column label="匹配对象" width="215">
+          <template #default="{ row }">
+            <el-radio-group v-model="row.match_type" size="small" @change="switchMatchType(row)">
+              <el-radio value="ITEM">项目名称</el-radio>
+              <el-radio value="SELLER">供应商/客户</el-radio>
+            </el-radio-group>
+          </template>
+        </el-table-column>
+        <el-table-column label="关键词" min-width="190">
+          <template #default="{ row }"><el-input v-model="row.keyword" size="small" /></template>
+        </el-table-column>
+        <el-table-column label="入账科目" min-width="270">
+          <template #default="{ row }">
+            <div class="quick-subject">
+              <el-select v-model="row.subject_id" size="small" filterable :persistent="false" style="flex:1">
+                <el-option v-for="s in subjects" :key="s.id" :label="subjectLabel(s)" :value="s.id" />
+              </el-select>
+              <el-button link type="primary" size="small" @click="openQuickSubject(row)">新建末级科目</el-button>
+            </div>
+          </template>
+        </el-table-column>
+      </el-table>
+      <template #footer>
+        <span class="muted quick-note">共 {{ quickRows.length }} 条未匹配；同一关键词只会建一条规则</span>
+        <el-button @click="quickVisible = false">取消</el-button>
+        <el-button type="primary" :loading="quickSaving" @click="saveQuickRules">保存</el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 新建科目复用科目表页那个弹窗：选上级、编码按规则接号、类别方向跟上级走 -->
+    <SubjectFormDialog v-model="quickSubjectVisible" :tree="subjectTree" :year="subjectYear"
+                       @saved="onQuickSubjectSaved" />
   </div>
 </template>
 
 <script setup>
-import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { Check, FolderOpened, InfoFilled, Plus, Refresh, Upload, WarningFilled } from '@element-plus/icons-vue'
+import { Check, Files, FolderOpened, InfoFilled, Plus, Refresh, Upload, WarningFilled } from '@element-plus/icons-vue'
 import * as invoiceApi from '@/api/invoice'
 import * as subjectApi from '@/api/subject'
+import SubjectFormDialog from '@/components/SubjectFormDialog.vue'
 import {
   DEFAULT_UPLOAD_LIMITS, DUPLICATE_WARNING_LABEL, duplicateWarningCount, duplicateWarningMatches,
   duplicateWarningText, filesFromDataTransfer, humanBytes, invoiceStatusTag, invoiceStatusText,
@@ -725,6 +805,33 @@ const config = reactive({
 const overrides = reactive({})
 const ruleVisible = ref(false)
 const ruleForm = reactive({ match_type: 'SELLER', invoice_type: 'BOTH', keyword: '', subject_id: null, priority: 0, active: true })
+
+/**
+ * 本会计期间上传的批次里**匹配不到规则**的发票（「新建科目」的数据源）。
+ *
+ * 按当前规则现算，不读上次预览的落库结论 —— 规则刚配好的发票不会再被
+ * 列出来。空着就不显示那个按钮。
+ */
+const unmatchedRows = ref([])
+const quickVisible = ref(false)
+const quickRows = ref([])
+const quickSaving = ref(false)
+// 正在为哪一行建科目（弹窗保存后要把新科目填回这一行）。
+const quickSubjectRow = ref(null)
+const quickSubjectVisible = ref(false)
+// 科目树按需拉：只有点「新建末级科目」才需要它，平时那一下白拉。
+const subjectTree = ref([])
+const periodLabel = computed(() => {
+  const period = store.currentPeriod
+  return period ? `${period.year} 年 ${period.month} 月` : ''
+})
+const periodParams = computed(() => {
+  const period = store.currentPeriod
+  return period ? { year: period.year, month: period.month } : undefined
+})
+// 新科目落在**当前会计年度**的科目表上：规则按编码跨年搬，建在这一年
+// 与科目表页面的默认口径一致。
+const subjectYear = computed(() => store.currentPeriod?.year || store.currentYear || 0)
 
 const subjectLabel = (s) => `${s.code} ${s.name}`
 
@@ -977,18 +1084,27 @@ function lineAmount(row, index) {
 
 async function loadAll() {
   if (!store.bookId) return
-  const [cfg, flat, ruleRows, batches, limits] = await Promise.all([
+  const params = periodParams.value
+  const [cfg, flat, ruleRows, batches, limits, misses] = await Promise.all([
     invoiceApi.getConfig(store.bookId),
     // **年度必带**：科目表每个年度各有一份（后端迁移 0032）
-    subjectApi.subjectFlat(store.bookId, { year: store.currentYear }),
+    subjectApi.subjectFlat(store.bookId, { year: subjectYear.value }),
     invoiceApi.listRules(store.bookId),
-    invoiceApi.listBatches(store.bookId), invoiceApi.getLimits(store.bookId).catch(() => null),
+    // 处理历史只给**本会计期间上传的**那批，别的期间到右上角切
+    invoiceApi.listBatches(store.bookId, params),
+    invoiceApi.getLimits(store.bookId).catch(() => null),
+    // 期间还没定下来时没有「本期」，也就谈不上「本期未匹配」。
+    // 只在**科目规则**这一页要它：这份清单要把本期批次的发票逐行重算一遍，
+    // 进来就要看一眼上传页面的人不必付这份开销。
+    params && tab.value === 'rules'
+      ? invoiceApi.unmatchedInvoices(store.bookId, params) : [],
   ])
   if (limits) uploadLimits.value = { maxFiles: limits.max_files, maxTotalBytes: limits.max_total_bytes }
   Object.assign(config, cfg)
   subjects.value = flat
   rules.value = ruleRows
   history.value = batches
+  unmatchedRows.value = misses || []
 }
 async function saveConfig() {
   savingConfig.value = true
@@ -1203,12 +1319,127 @@ function openRule() { Object.assign(ruleForm, { match_type: 'SELLER', invoice_ty
 async function createRule() {
   if (!ruleForm.keyword.trim() || !ruleForm.subject_id) { ElMessage.warning('请填写关键词并选择科目'); return }
   savingRule.value = true
-  try { await invoiceApi.createRule(store.bookId, { ...ruleForm }); rules.value = await invoiceApi.listRules(store.bookId); ruleVisible.value = false; ElMessage.success('规则已保存') } finally { savingRule.value = false }
+  try {
+    await invoiceApi.createRule(store.bookId, { ...ruleForm })
+    rules.value = await invoiceApi.listRules(store.bookId)
+    // 手工建一条规则也会让「新建科目」的数据变旧 —— 按钮显不显示看的是它
+    await refreshUnmatched()
+    ruleVisible.value = false
+    ElMessage.success('规则已保存')
+  } finally { savingRule.value = false }
 }
 async function removeRule(row) {
   await ElMessageBox.confirm(`确认删除规则「${row.keyword}」吗？`, '删除规则', { type: 'warning' })
-  await invoiceApi.deleteRule(store.bookId, row.id); rules.value = await invoiceApi.listRules(store.bookId)
+  await invoiceApi.deleteRule(store.bookId, row.id)
+  rules.value = await invoiceApi.listRules(store.bookId)
+  await refreshUnmatched()
 }
+
+/** 本会计期间还没配上规则的发票，「新建科目」按钮与弹窗都看它。 */
+async function refreshUnmatched() {
+  if (!store.bookId) return
+  unmatchedRows.value = periodParams.value
+    ? await invoiceApi.unmatchedInvoices(store.bookId, periodParams.value)
+    : []
+}
+
+/**
+ * 「新建科目」弹窗：把本轮未匹配的发票摊成可编辑的行。
+ *
+ * 匹配对象与关键词按发票类型给默认值（进项=项目名称、销项=供应商/客户），
+ * 之后随用户改。入账科目**不预填**：兜底科目是「先记着、等人核对」的临时
+ * 落点，拿它当新规则的目标，等于把这条规则又建成了另一个兜底。
+ */
+function openQuickCreate() {
+  quickRows.value = unmatchedRows.value.map((row) => ({ ...row, subject_id: null }))
+  quickVisible.value = true
+}
+
+/** 切换匹配对象：关键词跟着换成对应的那个（对方单位名 / 项目名），仍可手改。 */
+function switchMatchType(row) {
+  row.keyword = row.match_type === 'SELLER'
+    ? (row.party || '')
+    : (row.item_name || (row.item_names || [])[0] || row.keyword)
+}
+
+async function openQuickSubject(row) {
+  quickSubjectRow.value = row
+  if (!subjectTree.value.length) {
+    subjectTree.value = await subjectApi.subjectTree(store.bookId, { year: subjectYear.value })
+  }
+  quickSubjectVisible.value = true
+}
+
+/** 科目弹窗保存后把新科目填回那一行 —— 不用再回头在下拉里找一遍。 */
+function onQuickSubjectSaved(created) {
+  if (!subjects.value.some((s) => s.id === created.id)) subjects.value.push({ ...created })
+  if (quickSubjectRow.value) quickSubjectRow.value.subject_id = created.id
+  quickSubjectVisible.value = false
+}
+
+/**
+ * 保存：逐行建规则，**同一关键词只建一条**（进项一张票有几个项目时，
+ * 两行可能是同一个关键词）。规则是一条条提交的，失败的那几条点名出来，
+ * 已经建好的不会跟着回滚。
+ */
+async function saveQuickRules() {
+  const rows = quickRows.value
+  if (!rows.length) return
+  const bad = rows.find((row) => !String(row.keyword || '').trim() || !row.subject_id)
+  if (bad) {
+    ElMessage.warning(`「${bad.party || bad.item_name || '这一行'}」还没填关键词或入账科目`)
+    return
+  }
+  quickSaving.value = true
+  const created = []
+  const failed = []
+  const seen = new Set()
+  try {
+    for (const row of rows) {
+      const keyword = String(row.keyword).trim()
+      const key = `${row.match_type}|${row.invoice_type}|${keyword}`
+      if (seen.has(key)) continue
+      seen.add(key)
+      try {
+        await invoiceApi.createRule(store.bookId, {
+          match_type: row.match_type, invoice_type: row.invoice_type,
+          keyword, subject_id: row.subject_id, priority: 0, active: true,
+        })
+        created.push(row)
+      } catch (error) {
+        failed.push(`${row.invoice_no || row.party || keyword}：${error.response?.data?.detail || '保存失败'}`)
+      }
+    }
+    if (created.length) {
+      rules.value = await invoiceApi.listRules(store.bookId)
+      // 新规则要**当场生效**：相关批次重算一遍，兜底标记才会消失、
+      // 「新建科目」按钮也才会跟着收起来。重算失败不影响规则已经建好。
+      for (const id of new Set(created.map((row) => row.batch_id))) {
+        // 正开着的那个批次带上本地还没落库的人工改动，别让一次重算把它们冲掉
+        const local = batch.value?.id === id ? { ...overrides } : {}
+        try { await invoiceApi.previewBatch(store.bookId, id, local) } catch { /* 规则已保存，重算可以再来一次 */ }
+      }
+      await refreshUnmatched()
+      history.value = await invoiceApi.listBatches(store.bookId, periodParams.value)
+    }
+  } finally {
+    quickSaving.value = false
+  }
+  quickVisible.value = false
+  if (failed.length) {
+    ElMessage.error(`有 ${failed.length} 条规则没建成：${failed.slice(0, 3).join('；')}`)
+    return
+  }
+  ElMessage.success(`已建 ${seen.size} 条规则`)
+}
+
+// 顶栏换会计期间 → 处理历史与未匹配清单都要跟着换。本页不随期间重挂，
+// 不监听的话，用户切了期间看到的还是上一个月的那一屏。
+watch(() => [store.currentPeriod?.year, store.currentPeriod?.month], () => { loadAll() })
+// 未匹配清单只在科目规则这一页拉；切过来的时候补一次，按钮才对得上现状。
+watch(tab, (value) => {
+  if (value === 'rules') refreshUnmatched().catch(() => {})
+})
 
 onMounted(loadAll)
 onBeforeUnmount(stopBatchPolling)
@@ -1259,6 +1490,11 @@ onBeforeUnmount(stopBatchPolling)
 .invoice-empty { color: var(--el-text-color-secondary); padding: 8px 0; }
 .mb { margin-bottom: 12px; }
 .rule-help { margin-bottom: 12px; }
+/* 规则卡片右上角两枚按钮：新建科目在左，新增规则在右 */
+.section-head-actions { display: flex; align-items: center; gap: 8px; }
+/* 「入账科目」格里下拉 + 新建链接同一行，下拉吃掉剩余宽度 */
+.quick-subject { display: flex; align-items: center; gap: 8px; }
+.quick-note { float: left; font-size: 12px; line-height: 32px; }
 .invoice-detail { padding: 2px 10px 12px 44px; }
 /* 这一排**只占一行**（用户 2026-11-02 批注：「怎么搞到第二行去了」）。
 
