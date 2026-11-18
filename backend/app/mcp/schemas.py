@@ -458,13 +458,17 @@ class BalanceRow(_Row):
     category: str = Field(description="科目类别")
     category_name: str = Field(description="类别的中文名")
     direction: Optional[str] = Field(default=None, description="科目的自然方向")
-    opening: Union[str, float] = Field(description="期初余额（带符号）")
+    opening_side: Optional[str] = Field(
+        default=None, description="期初余额所在的借贷方：借/贷/平（按符号判定）")
+    opening: Union[str, float] = Field(
+        description="期初余额（**绝对值**；方向看 opening_side）")
     period_debit: Union[str, float] = Field(description="本期借方发生额")
     period_credit: Union[str, float] = Field(description="本期贷方发生额")
     ytd_debit: Union[str, float] = Field(description="本年累计借方")
     ytd_credit: Union[str, float] = Field(description="本年累计贷方")
-    closing: Union[str, float] = Field(description="期末余额（带符号）")
-    side: str = Field(description="余额所在的借贷方：借/贷/平（**按符号**判定）")
+    closing: Union[str, float] = Field(
+        description="期末余额（**绝对值**；方向看 side）")
+    side: str = Field(description="期末余额所在的借贷方：借/贷/平（**按符号**判定）")
     included_in_totals: bool = Field(
         default=True,
         description="这一行**计入** check 合计吗（合计恒按末级科目算，父科目行不计入 —— 所以「显示行之和 ≠ 合计」）")
@@ -528,7 +532,9 @@ class LedgerBalanceResult(McpResult):
     period: str = Field(description="期末所在期间（YYYY-MM）")
     total: int = Field(default=0, description="过滤后的余额行总数（不是本页条数）")
     page: int = Field(default=1, description="当前页号")
-    page_size: int = Field(default=200, description="每页行数；超限会被夹住")
+    page_size: int = Field(
+        default=200,
+        description="每页行数；不传时尽量一次给完（最多 200 行），超限会被夹住")
     rows: list[BalanceRow] = Field(default_factory=list, description="余额行")
     check: BalanceCheck = Field(description="试算平衡结果")
     totals_scope: str = Field(
@@ -579,7 +585,8 @@ class MonthlyDetailResult(McpResult):
     subject_count: int = Field(default=0, description="本次覆盖的末级科目个数")
     total: int = Field(default=0, description="命中分录条数（不是本页条数）")
     page: int = Field(default=1, description="当前页号")
-    page_size: int = Field(default=200, description="每页条数")
+    page_size: int = Field(
+        default=50, description="每页条数（不传时 50）；超限会被夹住")
     rows: list[MonthlyDetailRow] = Field(default_factory=list, description="明细行")
 
 

@@ -8295,7 +8295,7 @@ app/mcp/
 └── tools/
     ├── base.py       公共骨架：会话、异常兜底、envelope()
     ├── navigation.py 4 个（list_books / list_periods / find_subjects / accounting_context）
-    ├── detail.py     5 个（search_vouchers / ledger_balance / list_fund_sources / get_fund_line / get_account_ledger_line）
+    ├── detail.py     6 个（search_vouchers / ledger_balance / monthly_detail / list_fund_sources / get_fund_line / get_account_ledger_line）
     ├── analysis.py   2 个（income_expense_trend / render_report）
     ├── sharedcard.py 1 个（get_shared_card_ledger_line）
     └── proposals.py  3 个（propose_voucher_changes / propose_accounting_changes / get_change_proposal）
@@ -8305,7 +8305,7 @@ app/models/mcp.py        McpToken 表模型
 migrations/versions/0034_mcp_token.py
 ```
 
-**为什么工具按语义拆模块，而不是一个 `tools.py`。** 十五个工具是五块独立的业务语义（导航 / 明细 / 分析 / 共享卡 / 提案），合在一个文件里会超过一千行，而真正共用的那部分（会话、异常兜底、审计、账套授权）已经抽到 `tools/base.py` 了 —— 共用的抽走，剩下按语义分开，比按「文件大小」分开更耐改。
+**为什么工具按语义拆模块，而不是一个 `tools.py`。** 十六个工具是五块独立的业务语义（导航 / 明细 / 分析 / 共享卡 / 提案），合在一个文件里会超过一千行，而真正共用的那部分（会话、异常兜底、审计、账套授权）已经抽到 `tools/base.py` 了 —— 共用的抽走，剩下按语义分开，比按「文件大小」分开更耐改。
 
 #### 请求流
 
@@ -8389,7 +8389,7 @@ MCP 层**不自写聚合**。本项目历史上栽过「导出与页面显示对
 * `add_readonly_tool()` 的 `description` 参数改成**自检**用 —— 显式传了就必须与 `fn.__doc__` 逐字一致，不一致**直接抛错**。因为服务在导入期就构造工具清单，这类不一致是**启动即失败**，不会带着残缺说明上线；
 * `tests/test_mcp_tool_descriptions.py` 钉住三道闸门：有效说明不是占位句（长度下限）、对外说明与 docstring 同源、最容易说错话的那几个口径点确实在说明里。
 
-`AGENT_ANSWER_GUIDE`（回答风格兜底）挂在每个工具说明的尾巴上，**同一段话 14 遍** —— 它是给丢 `instructions` 的客户端留的兜底，所以保留，但压到 60 余字：冗余既占上下文，又稀释工具之间的区分度。完整版留在 `server.INSTRUCTIONS` 的「回答用户时：口径要用大白话讲」一节。
+`AGENT_ANSWER_GUIDE`（回答风格兜底）挂在每个工具说明的尾巴上，**同一段话 16 遍** —— 它是给丢 `instructions` 的客户端留的兜底，所以保留，但压到 60 余字：冗余既占上下文，又稀释工具之间的区分度。完整版留在 `server.INSTRUCTIONS` 的「回答用户时：口径要用大白话讲」一节。
 
 #### 失败模式：agent 拿到什么
 
@@ -8456,7 +8456,7 @@ MCP 密钥是永不过期的永久读凭据，只凭一枚（可能被偷走的�
 
 #### 生产启用状态
 
-生产端点 `https://acct.xins.live/api/mcp` 首次开通时已通过端到端验收：`initialize` → `notifications/initialized`（202）→ `tools/list`（当时为十个工具）→ `list_books` / `list_periods` 真实取数。当前代码注册 15 个工具，不能把首次验收时的数量当成现行工具清单。
+生产端点 `https://acct.xins.live/api/mcp` 首次开通时已通过端到端验收：`initialize` → `notifications/initialized`（202）→ `tools/list`（当时为十个工具）→ `list_books` / `list_periods` 真实取数。当前代码注册 16 个工具，不能把首次验收时的数量当成现行工具清单。
 
 - **后端不用配**：`MCP_ENABLED` 默认 true，迁移 `0034_mcp_token` 已应用，生产 `.env` **一条 `MCP_*` 都没有**，全走默认。`MCP_ALLOWED_HOSTS` 留空 = 传输层不校验 Host 头（令牌闸门仍在；开这层防护要设 `acct.xins.live,acct.xins.live:*` 并重启 `cwq-api`，配错的表现是请求被挡在传输层 400/421，**不是** 401）。
 - **nginx 块必须手工同步到宝塔 vhost**：生产站点是宝塔管理的 `/www/server/panel/vhost/nginx/acct.xins.live.conf`，**发布脚本不碰它** —— 仓库里 `deploy/nginx/cwq.conf` 那份是 `/opt/cwq` 布局用的，`deploy/nginx/acct.xins.live.conf` 才是生产形态的模板。同步时**不要照抄 `cwq.conf` 里的 `include /etc/nginx/cwq-include/cwq-rl-api*.conf;`**：那个目录只在 `/opt/cwq` 维护机布局下存在，生产没有，照抄过去 `nginx -t` 直接失败（§11.7.6 同一个坑的另一面）。生产当前生效的是手工插入的同名块，备份在 `acct.xins.live.conf.bak.20261022-093056-pre-mcp`。

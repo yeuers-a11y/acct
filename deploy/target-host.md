@@ -241,12 +241,19 @@ MCP_ALLOWED_HOSTS=acct.xins.live,acct.xins.live:*,test.xins.live,test.xins.live:
 闸门没消失，只是从 CI 挪到了本地。**出产物前**先跑这几条（与 CI 的 job 一一对应）：
 
 ```bash
-cd backend && PLUGIN_ENABLED=false .venv/bin/python -m pytest tests/ -q   # 后端全量
+cd backend && PLUGIN_ENABLED=false .venv/bin/python -m pytest tests/ -q \
+  -o addopts="" -n 2 -p no:randomly                                       # 后端全量
 cd frontend && node --test tests/*.test.mjs && npm run build               # 前端测试 + 构建
 python3 tools/archdoc-regroup.py && node tools/archdoc-toc.mjs \
-  && node tools/archdoc-refs.mjs                                            # 文档三闸
+  && node tools/archdoc-refs.mjs \
+  && node --test tools/archdoc-refs.test.mjs                               # 文档四闸
 bash deploy/tests/test_deploy.sh                                            # 发布脚本沙箱演练
 ```
+
+> **本地跑后端全量的两个参数不能省**：`-o addopts=""`（否则看不到汇总，pytest.ini
+> 里的 `addopts` 会把输出改掉）与 `-n 2`（本机 PostgreSQL 的锁表只有 6400 条，
+> `-n 6` 会在建库阶段撞 `out of shared memory`）。`PLUGIN_ENABLED=false` 也是
+> 必须的 —— 本机 `.env` 里那个开关会让所有 client 夹具用例 ERROR。
 
 再按 CI 逐字相同的命令打包（`sha` = 提交 sha 前 12 位，见
 ARCHITECTURE §11.19.5），产出**五个文件**：三个 tarball + `manifest.txt` +
@@ -276,7 +283,9 @@ python3 tools/check-artifact-clean.py dist-artifacts
 ```bash
 # 1) 本地：把产物传上去（先在本地 sha256sum --check 过）
 SHA12=<12 位 sha>
-scp -i <私钥> dist-artifacts/* \
+# 产物在 dist-artifacts/release-<sha12>/ 里 —— **必须写全这一层**：
+# `dist-artifacts/*` 会把那个子目录一起传过去，scp 因为它是目录而失败。
+scp -i <私钥> dist-artifacts/release-$SHA12/* \
     root@43.138.178.174:/root/cwq-release-$SHA12/artifact/
 
 # 2) 目标机上：再校验一次（传输可能截断）

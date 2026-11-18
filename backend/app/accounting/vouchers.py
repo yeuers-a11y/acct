@@ -2005,7 +2005,14 @@ def query_vouchers(
                 ),
             )
         )
-    if subject_id:
+    if subject_id is not None and subject_ids:
+        # 两个参数同时给：取**并集**（单值那个不能被静默丢掉 —— 少一个
+        # 过滤条件，返回的凭证会比调用方要的宽）。
+        group = list(dict.fromkeys(
+            [int(subject_id)] + [int(s) for s in subject_ids]))
+        stmt = stmt.where(Voucher.id.in_(
+            select(Entry.voucher_id).where(Entry.subject_id.in_(group))))
+    elif subject_id:
         # **这里刻意只按 subject_id 过滤，不补 book_id。**
         #
         # 迁移 0011 的 docstring 建议补上 ``Entry.book_id == book_id``，
@@ -2026,10 +2033,7 @@ def query_vouchers(
         # 多科目（含父科目展开后的叶子集合）：一条 IN 查询。与单值那条**同一套
         # 语义**（凭证里至少有一条分录落在这些科目上），只是把「一名」换成
         # 「一组」—— 这里仍然只有一个过滤实现，MCP 侧不再按科目各查一遍再合并。
-        # 两个参数同时给时按**并集**处理，不静默丢掉单值那一个。
         group = [int(s) for s in subject_ids]
-        if subject_id is not None and int(subject_id) not in group:
-            group.append(int(subject_id))
         stmt = stmt.where(Voucher.id.in_(
             select(Entry.voucher_id).where(Entry.subject_id.in_(group))))
     if min_amount is not None or max_amount is not None:
@@ -2048,7 +2052,7 @@ def query_vouchers(
         # 一张大凭证里的一条，也可能是整张凭证——反查「1,627.50 是哪张凭证」
         # 要用这一对参数。按 HAVING 在库层筛，计数与分页仍然正确。
         total = (select(Entry.voucher_id)
-                 .where(Entry.direction == "DEBIT")
+                 .where(Entry.book_id == book_id, Entry.direction == "DEBIT")
                  .group_by(Entry.voucher_id))
         if voucher_total_min is not None:
             total = total.having(

@@ -32,7 +32,7 @@ def _subject_id(db, book, code: str, year: int = 2026) -> int:
         Subject.code == code))
 
 
-def _carry_forward(db, book, admin_user, code: str) -> None:
+def _carry_forward(db, book, admin_user, code: str, *, post: bool = True) -> None:
     from app.accounting.periods import carry_forward_profit
     from app.accounting.vouchers import post_vouchers
     from app.models import Voucher
@@ -41,6 +41,8 @@ def _carry_forward(db, book, admin_user, code: str) -> None:
         Period.book_id == book.id, Period.year == int(code[:4]),
         Period.month == int(code[5:])))
     carry_forward_profit(db, book.id, period, admin_user)
+    if not post:
+        return
     ids = list(db.scalars(select(Voucher.id).where(
         Voucher.book_id == book.id,
         Voucher.source == "CARRY_FORWARD")).all())
@@ -276,3 +278,144 @@ def test_find_subjects_exact_code只取那一个(db, book, principal):
     assert fuzzy["total"] > 1
     assert exact["total"] == 1
     assert exact["items"][0]["code"] == "5602"
+
+
+# ------------------------------------------------------------------ 复审回归
+#
+# 下面这几条钉的是**复审发现的口径错**：每一条都会让 agent 拿到一个
+# 「看起来自洽、其实错了」的数。
+
+
+def test_未记账的结转不能被剔除逻辑再扣一次(db, book, make_voucher,
+                                        admin_user, principal):
+    """结转凭证**还没记账**时，「只看已记账」的口径里根本没有它。
+
+    剔除逻辑若照样把结转减掉，本期借方会变成负数、期末余额凭空翻倍 ——
+    而这一行看上去仍然是自洽的。
+    """
+    make_voucher("2026-10-08", dr=[("1002", "1000.00", "收款")],
+                 cr=[("5001", "1000.00", "收入")], posted=True)
+    _carry_forward(db, book, admin_user, "2026-10", post=False)
+
+    row = next(r for r in call_tool(
+        "ledger_balance", principal, book_id=book.id,
+        period_code="2026-10", include_unposted=False,
+        exclude_carry_forward=True)["rows"] if r["code"] == "5001")
+    assert Decimal(row["period_debit"]) == 0, "未记账的结转不该出现在这里"
+    assert Decimal(row["period_credit"]) == Decimal("1000.00")
+    assert Decimal(row["closing"]) == Decimal("1000.00")
+    assert row["side"] == "贷"
+    assert row["contains_carry_forward"] is False
+
+
+def test_更早月份的结转在查后面的月份时要剔干净(db, book, make_voucher,
+                                               admin_user, principal):
+    """3 月结转过、5 月来查：本期是 0，但**本年累计**里仍带着 3 月那笔结转。
+
+    剔除要减的是本年度**全部**结转，期末才回到结转前的样子。
+    """
+    make_voucher("2026-03-08", dr=[("1002", "1000.00", "收款")],
+                 cr=[("5001", "1000.00", "收入")], posted=True)
+    _carry_forward(db, book, admin_user, "2026-03")
+
+    raw = next(r for r in call_tool(
+        "ledger_balance", principal, book_id=book.id,
+        period_code="2026-05", include_unposted=False)["rows"]
+        if r["code"] == "5001")
+    assert raw["contains_carry_forward"] is True, "本年累计里带着 3 月的结转"
+    assert Decimal(raw["ytd_debit"]) == Decimal("1000.00")
+
+    pure = next(r for r in call_tool(
+        "ledger_balance", principal, book_id=book.id,
+        period_code="2026-05", include_unposted=False,
+        exclude_carry_forward=True)["rows"] if r["code"] == "5001")
+    assert Decimal(pure["ytd_debit"]) == 0
+    assert Decimal(pure["ytd_credit"]) == Decimal("1000.00")
+    assert Decimal(pure["closing"]) == Decimal("1000.00")
+    assert pure["side"] == "贷"
+    assert pure["contains_carry_forward"] is False
+
+
+def test_挂在父科目上的历史分录仍查得到(db, book, admin_user, principal):
+    """库里可以存在挂在**非末级**科目上的历史分录。
+
+    父科目展开到末级时若把父科目自己丢掉，这条历史分录一条都匹配不到 ——
+    而返回的是「0 条」，与「这个月没有发生额」长得一模一样。
+    """
+    from datetime import date
+
+    from app.models import Entry, Voucher
+
+    parent = _subject_id(db, book, "1101")
+    cash = _subject_id(db, book, "1002")
+    period = db.scalar(select(Period).where(
+        Period.book_id == book.id, Period.year == 2026, Period.month == 1))
+    voucher = Voucher(
+        book_id=book.id, period_id=period.id, voucher_no="记0001",
+        voucher_date=date(2026, 1, 15), status="UNPOSTED", source="MANUAL",
+        remark="老凭证", attachments=1,
+        created_by=admin_user.username)
+    db.add(voucher)
+    db.flush()
+    # 对方科目挂在**另一个**父科目下 —— 这样这张凭证只能靠那条挂在
+    # 父科目上的分录命中，展开到末级时把它丢掉就再也找不到了。
+    db.add(Entry(voucher_id=voucher.id, line_no=1, subject_id=parent,
+                 direction="DEBIT", amount=Decimal("100.00"), summary="历史"))
+    db.add(Entry(voucher_id=voucher.id, line_no=2, subject_id=cash,
+                 direction="CREDIT", amount=Decimal("100.00"), summary="历史"))
+    db.commit()
+
+    out = call_tool("search_vouchers", principal, book_id=book.id,
+                    subject_ids=[parent])
+    assert out["total"] == 1, "挂在父科目上的历史分录不能被展开丢掉"
+
+
+def test_match_only按大小写不敏感匹配摘要(db, book, make_voucher, principal):
+    """SQL 侧是 ``ilike``（大小写不敏感），分录侧也得是 —— 否则
+    「凭证命中了、entries 却空着」。"""
+    make_voucher("2026-10-08", dr=[("560207", "100.00", "RENT")],
+                 cr=[("1002", "100.00", "pay")], summary="无关", posted=True)
+
+    out = call_tool("search_vouchers", principal, book_id=book.id,
+                    keyword="rent", include_entries=True,
+                    entries_filter="match_only")
+    assert out["total"] == 1
+    entries = out["items"][0]["entries"]
+    assert [e["summary"] for e in entries] == ["RENT"]
+
+    # 科目与关键字是「任一命中」，不是「同时命中」
+    sid = _subject_id(db, book, "560207")
+    both = call_tool("search_vouchers", principal, book_id=book.id,
+                     subject_ids=[sid], keyword="rent", include_entries=True,
+                     entries_filter="match_only")
+    assert [e["subject_id"] for e in both["items"][0]["entries"]] == [sid]
+
+
+def test_逐期行的科目id属于那一期自己的年度(db, book, make_voucher,
+                                          admin_user, principal):
+    """跨年区间里同一编码在两个年度是两行、两个 id。
+
+    逐期行必须给**那一期所属年度**的 id —— 拿止期那年的 id 去查早一期的
+    分录，会被「科目属于别的年度」挡下。
+    """
+    from app.accounting.periods import ensure_periods
+    from app.accounting.years import copy_chart
+
+    ensure_periods(db, book, 2027)
+    copy_chart(db, book.id, 2026, 2027)
+    db.commit()
+    sid_2026 = _subject_id(db, book, "1002", 2026)
+    sid_2027 = _subject_id(db, book, "1002", 2027)
+
+    make_voucher("2026-12-15", dr=[("1002", "1000.00", "收租")],
+                 cr=[("5001", "1000.00", "租金收入")], posted=True)
+    make_voucher("2027-03-15", dr=[("1002", "500.00", "收租")],
+                 cr=[("5001", "500.00", "租金收入")], posted=True)
+
+    out = call_tool("ledger_balance", principal, book_id=book.id,
+                    from_period_code="2026-12", period_code="2027-03",
+                    subject_ids=[sid_2026, sid_2027], group_by_period=True)
+    got = {(r["period_code"], r["code"]): r["subject_id"]
+           for r in out["period_rows"]}
+    assert got[("2026-12", "1002")] == sid_2026
+    assert got[("2027-03", "1002")] == sid_2027

@@ -399,11 +399,15 @@ def find_subjects(
     want_category = _normalize_category(category)
     want_direction = _normalize_direction(direction)
 
+    def _matches(row) -> bool:
+        """本次的命中判据（查空提示要按同一判据复查别的年度）。"""
+        if exact_code and (row.code or "").strip() != exact_code.strip():
+            return False
+        return match_keyword(row, keyword)
+
     matched = []
     for row in rows:
-        if exact_code and (row.code or "").strip() != exact_code.strip():
-            continue
-        if not match_keyword(row, keyword):
+        if not _matches(row):
             continue
         if want_category and row.category != want_category:
             continue
@@ -453,7 +457,7 @@ def find_subjects(
             if y == resolved_year:
                 continue
             for row in subjects_of(db, book_id, y, include_inactive=True):
-                if match_keyword(row, keyword):
+                if _matches(row):
                     other.append(y)
                     break
         if other:

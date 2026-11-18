@@ -197,9 +197,11 @@ _DESC_BALANCE = (
     "每一行都带 subject_id —— search_vouchers / get_account_ledger_line 要的是"
     "id，不用再拿 code 去 find_subjects 换一遍。"
     "**默认只返回有余额或发生额的行**（全 0 的科目不返回，免得 200 行里 80% 是 "
-    "0.00）；看全表请传 include_zero=true，total 与 check 合计始终覆盖全部科目。"
+    "0.00）；看全表请传 include_zero=true。total 是**本次过滤后**的行数，"
+    "check 合计恒按末级科目算（父科目行不计入）。"
     "损益类行的本期借贷方**含结转**（已结账月份的贷方与借方会被结转冲平）："
-    "contains_carry_forward 标出含结转的行，要剔除请传 exclude_carry_forward=true"
+    "contains_carry_forward 标出含结转的行（本期窗口或本年累计里含结转都算），"
+    "要剔除请传 exclude_carry_forward=true"
     "（只影响损益类科目的本期/本年发生额与期末）。"
     "group_by_period=true 时 period_rows 给出窗口内**每一期**的期初/借方/"
     "贷方/期末（余额带符号），回答「这个科目每个月进出多少」不用再按 12 次"
@@ -345,6 +347,25 @@ def _sort_key(voucher: Voucher, period_ord: int, sort: str):
     return (-voucher.voucher_date.toordinal(), -seq, -voucher.id)
 
 
+def _resolve_period(db, book_id: int, period_code: Optional[str],
+                    period_id: Optional[int]) -> Optional[Period]:
+    """找本次要查的期间（两个都没给时返回 None，由调用方取「当前那一期」）。
+
+    **两个都给了以 id 为准**（id 更精确，不会歧义）—— 与 ``analysis.py`` 的
+    ``_find_period`` 同一句规矩。以前这里是「先判 period_code」，而参数说明
+    写着「id 优先」：说明与实现各说各话，调用方按说明传两个参数会拿到
+    另一个期间。
+    """
+    if period_id is not None:
+        period = db.get(Period, int(period_id))
+        if period is None or period.book_id != book_id:
+            raise McpNotFoundError("会计期间不存在")
+        return period
+    if period_code:
+        return find_period_by_code(db, book_id, period_code)
+    return None
+
+
 def _leaf_ids(db, book_id: int, year: int,
               subject_ids: Iterable[int]) -> list[int]:
     """把传入的科目换成**末级科目** id 集合（父科目自动展开到它的叶子）。
@@ -352,17 +373,30 @@ def _leaf_ids(db, book_id: int, year: int,
     凭证只挂末级科目（见 ``accounting/vouchers.py`` 的录入校验），拿父科目 id
     查分录必然是 0 条 —— 而 ``total: 0`` 看起来与「这个月没有发生额」一模一样。
     所以父科目不报错、也不返回空，直接展开：这是调用方本来想问的那批分录。
+
+    **但父科目自己也要留着。** 库里可以存在**挂在非末级科目上的历史分录**
+    （``accounting/vouchers.py`` 的 ``legacy_non_leaf`` 豁免就是为它们留的：
+    「会计早于末级校验就在凭证上挂了非末级科目，后来那个科目被加了子节点」）。
+    只留叶子的话，那条历史分录一条都匹配不到 —— 与「这个月没有发生额」长得
+    一模一样的 0，而且还会附一句「凭证只挂末级科目」替它背书。
+
+    **遍历带 seen 集合**：导入数据里真的出现过父指针成环的科目
+    （``organize.py`` 的 ``_ROOT_WALK_GUARD`` 就是为它准备的），环了不死循环。
     """
     rows = subjects_of(db, book_id, year)
     children: dict[int, list[int]] = {}
     for subject in rows:
         if subject.parent_id is not None:
             children.setdefault(subject.parent_id, []).append(subject.id)
-    out: set[int] = set()
+    out: set[int] = {int(s) for s in subject_ids}
     for sid in subject_ids:
         stack = [int(sid)]
+        seen: set[int] = set()
         while stack:
             current = stack.pop()
+            if current in seen:
+                continue
+            seen.add(current)
             kids = children.get(current)
             if kids:
                 stack.extend(kids)
@@ -378,6 +412,8 @@ def _codes_with_descendants(subjects: Iterable[Subject],
     余额表按科目行返回：只认父科目自己的那一行时，``subject_scope=leaf``
     会把父科目行滤掉，于是「传了父科目却一行都没有」—— 与凭证查询里拿父
     科目 id 得到 0 条是同一个坑。这里把下级一并收进来。
+
+    **遍历带 seen 集合**：父指针成环的导入数据不会把这里变成死循环。
     """
     by_parent: dict[int, list[Subject]] = {}
     for subject in subjects:
@@ -386,8 +422,12 @@ def _codes_with_descendants(subjects: Iterable[Subject],
     out: set[str] = set()
     for root in roots:
         stack = [root]
+        seen: set[int] = set()
         while stack:
             current = stack.pop()
+            if current.id in seen:
+                continue
+            seen.add(current.id)
             out.add(current.code)
             stack.extend(by_parent.get(current.id, []))
     return out
@@ -607,7 +647,7 @@ def _matched_entry_count(
             select(Entry.voucher_id).where(*amount_clauses)))
     if voucher_total_min is not None or voucher_total_max is not None:
         total_q = (select(Entry.voucher_id)
-                   .where(Entry.direction == "DEBIT")
+                   .where(Entry.book_id == book_id, Entry.direction == "DEBIT")
                    .group_by(Entry.voucher_id))
         if voucher_total_min is not None:
             total_q = total_q.having(
@@ -667,7 +707,8 @@ _ZERO = Decimal("0")
 
 
 def _carry_forward_amounts(db, book_id: int, first_ord: int, last_ord: int,
-                           subjects: Iterable[Subject]
+                           subjects: Iterable[Subject],
+                           include_unposted: bool = True
                            ) -> dict[tuple[str, int], list[Decimal]]:
     """结转凭证在窗口内的发生额：``{(科目编码, 期间 ord): [借, 贷]}``。
 
@@ -679,8 +720,15 @@ def _carry_forward_amounts(db, book_id: int, first_ord: int, last_ord: int,
     **一次聚合查询**，调用方按区间自己折。判据与 ``search_vouchers`` 的
     ``exclude_carry_forward`` 同一条（``organize.carry_forward_clause``），
     不在这里另写一份「什么是结转凭证」。
+
+    **记账状态跟余额引擎一致（``include_unposted``）。** 余额行来自
+    ``balance_sheet_of_accounts``，它按 ``include_unposted`` 决定要不要
+    未记账凭证；这里若不看状态，就会把「引擎根本没算进来的那张未记账结转」
+    再减一次 —— 期末凭空翻倍、贷方出现负数，而行内仍然自洽（期初+借−贷=期末），
+    看不出来。首次结转生成的结转凭证**恒为未记账**（``periods.py`` 的
+    ``keep_posted``），所以这不是假想形态。
     """
-    rows = db.execute(
+    stmt = (
         select(Subject.code, Entry.direction, Period.ord,
                func.sum(Entry.amount))
         .join(Subject, Subject.id == Entry.subject_id)
@@ -689,7 +737,10 @@ def _carry_forward_amounts(db, book_id: int, first_ord: int, last_ord: int,
         .where(Voucher.book_id == book_id,
                and_(carry_forward_clause(),
                     Period.ord >= first_ord, Period.ord <= last_ord))
-        .group_by(Subject.code, Entry.direction, Period.ord)).all()
+        .group_by(Subject.code, Entry.direction, Period.ord))
+    if not include_unposted:
+        stmt = stmt.where(Voucher.status == "POSTED")
+    rows = db.execute(stmt).all()
     raw: dict[tuple[str, int], list[Decimal]] = {}
     for code, direction, ord_, amount in rows:
         slot = raw.setdefault((str(code), int(ord_)), [_ZERO, _ZERO])
@@ -732,9 +783,16 @@ def _without_carry_forward(row: dict, debit: Decimal, credit: Decimal,
     结转分录把损益余额搬到「本年利润」：一张收入科目上「贷 11,247.58 +
     借 11,247.58（结转）」，期末为 0。剔掉结转后，本期发生额与期末都回到
     结转前的账（贷方 11,247.58、期末 −11,247.58）—— 那才是「本月收入」。
+
+    **本期减窗口内的结转，本年累计与期末减本年度的结转。** 期末余额装的是
+    「到本期为止的一切」，所以减结转时必须减**本年度全部**结转 —— 只减窗口
+    里的那些，9 月结转过的科目在 11 月查出来仍是一张「被结转冲平的账」，
+    而返回的说明写着「期末不含结转」。
     """
+    # 期末回到「假如本年度没有结转」的余额：带符号余额减去本年度结转的
+    # 借方、加上结转的贷方。
     signed = (_signed_balance(row["closing"], row.get("direction"))
-              - debit + credit)
+              - ytd_debit + ytd_credit)
     side, amount = display_side(None, signed)
     out = dict(row)
     out["period_debit"] = row["period_debit"] - debit
@@ -932,9 +990,14 @@ def search_vouchers(
         "voucher_total_max 筛的是**整张凭证借方合计**；matched_entries 给出"
         "**命中过滤条件的分录条数**（与返回的凭证张数不是一回事：一张凭证里"
         "可能只有一条分录命中）。")
-    notes.append(
-        "本次返回了完整分录。" if include_entries else
-        "本次只返回凭证头和合计；需要逐条分录请传 include_entries=true。")
+    if include_entries and entries_filter == "match_only":
+        notes.append(
+            "本次返回的是**命中过滤条件的分录**（entries_filter=match_only），"
+            "不是整张凭证的全部分录。")
+    else:
+        notes.append(
+            "本次返回了完整分录。" if include_entries else
+            "本次只返回凭证头和合计；需要逐条分录请传 include_entries=true。")
     notes.append(
         "金额单位是元（两位小数字符串）；负数是红字，凭证合计按「红字算到"
         "对面」的口径。")
@@ -1139,22 +1202,33 @@ def search_vouchers(
     def _entry_matches(entry: Entry, voucher: Voucher) -> bool:
         """这条分录要不要在 match_only 下输出。
 
-        与 ``_matched_entry_count`` 同一套判据：科目、金额各自要满足；
-        关键字命中凭证号/备注时整张凭证都算，只有摘要命中才逐条筛。
+        与 ``_matched_entry_count`` 同一套判据：科目、金额、摘要**任一**命中
+        就算（凭证级筛选也是「至少一条分录满足」的口径，两处用「全部满足」
+        会出现「凭证命中了但一条分录都没给」）。
+
+        **关键字按大小写不敏感匹配**，与 SQL 侧的 ``ilike`` 一致 —— 否则
+        「凭证命中了、entries 却空着」。
+
+        凭证号/备注命中时整张凭证的分录都算（那是凭证级命中，不是分录级）。
         """
-        if ids and entry.subject_id not in id_set:
-            return False
-        if min_amt is not None and entry.amount < min_amt:
-            return False
-        if max_amt is not None and entry.amount > max_amt:
-            return False
         if keyword:
-            like = str(keyword)
-            if (like in (voucher.voucher_no or "")
-                    or like in (voucher.remark or "")):
+            like = str(keyword).casefold()
+            if (like in (voucher.voucher_no or "").casefold()
+                    or like in (voucher.remark or "").casefold()):
                 return True
-            return like in (entry.summary or "")
-        return True
+        hit = False
+        if ids and entry.subject_id in id_set:
+            hit = True
+        if min_amt is not None and entry.amount >= min_amt:
+            hit = True
+        if max_amt is not None and entry.amount <= max_amt:
+            hit = True
+        if keyword and like in (entry.summary or "").casefold():
+            hit = True
+        if not (ids or min_amt is not None or max_amt is not None or keyword):
+            # 一个条件都没有 ⇒ 没有「命中」可言，全给。
+            return True
+        return hit
 
     id_set = set(ids)
     for voucher in rows:
@@ -1363,13 +1437,8 @@ def ledger_balance(
     db = tc.db
 
     notes: list[str] = []
-    if period_code:
-        period = find_period_by_code(db, book_id, period_code)
-    elif period_id is not None:
-        period = db.get(Period, int(period_id))
-        if period is None or period.book_id != book_id:
-            raise McpNotFoundError("会计期间不存在")
-    else:
+    period = _resolve_period(db, book_id, period_code, period_id)
+    if period is None:
         period = current_period(db, book_id)
         if period is None:
             raise McpBadRequest("该账套还没有会计期间")
@@ -1472,20 +1541,28 @@ def ledger_balance(
     year_first_ord = min(period_ords) if period_ords else period.ord
     cf_amounts = _carry_forward_amounts(
         db, book_id, min(window_first_ord, year_first_ord), period.ord,
-        subjects)
+        subjects, include_unposted=include_unposted)
     cf_window = _fold_amounts(cf_amounts, window_first_ord, period.ord)
     cf_ytd = _fold_amounts(cf_amounts, year_first_ord, period.ord)
 
     adjusted: list[dict] = []
     for row in rows:
         debit, credit = cf_window.get(row["code"], (_ZERO, _ZERO))
+        ytd_debit, ytd_credit = cf_ytd.get(row["code"], (_ZERO, _ZERO))
         is_profit = row.get("category") == "PROFIT"
-        row["contains_carry_forward"] = bool(is_profit and (debit or credit))
-        if exclude_carry_forward and is_profit and (debit or credit):
-            ytd_debit, ytd_credit = cf_ytd.get(
-                row["code"], (_ZERO, _ZERO))
+        # **标记看「这一行的数里有没有结转」**：本期窗口有结转、或本年累计
+        # 里有更早月份的结转，都算（9 月结转、11 月查：本期是 0，但 ytd 里
+        # 仍带着 9 月那笔结转）。只判窗口会让 agent 把被污染的本年累计
+        # 当干净数用。
+        has_cf = bool(is_profit and (debit or credit or ytd_debit or ytd_credit))
+        if exclude_carry_forward and has_cf:
             row = _without_carry_forward(
                 row, debit, credit, ytd_debit, ytd_credit)
+            # 剔掉之后这一行的数里**已经没有结转**了 —— 标记跟着变成 false，
+            # 否则「这一行含结转」与「这一行已剔除结转」同时成立。
+            row["contains_carry_forward"] = False
+        else:
+            row["contains_carry_forward"] = has_cf
         adjusted.append(row)
     rows = adjusted
 
@@ -1521,9 +1598,9 @@ def ledger_balance(
             "（include_zero=true 可看全表）；check 合计仍覆盖全部末级科目。")
     if requested_codes or keyword or total > size:
         notes.append(
-            f"余额行共命中 {total} 行，本次返回第 {current_page} 页的 "
+            f"过滤后共 {total} 行余额，本次返回第 {current_page} 页的 "
             f"{len(rows)} 行（每页最多 {size} 行，"
-            f"另有 {total - len(rows)} 行未返回）；试算合计仍覆盖全部科目。")
+            f"另有 {total - len(rows)} 行未返回）；试算合计仍覆盖全部末级科目。")
 
     numeric_out = bool(numeric) and fmt == "json"
     natural = {s.id: s for s in subjects}
@@ -1538,6 +1615,10 @@ def ledger_balance(
             "category_name": CATEGORY_CN.get(row["category"] or "",
                                             row["category"]),
             "direction": (subject.direction if subject is not None else None),
+            # 期初/期末余额都是**绝对值**（引擎给的是绝对额 + 方向），
+            # 方向分别放在 opening_side / side 里 —— 只给绝对值看不出
+            # 「期初借方、期末贷方」这种翻转。
+            "opening_side": row.get("opening_direction"),
             "opening": _money_view(row["opening"], numeric_out),
             "period_debit": _money_view(row["period_debit"], numeric_out),
             "period_credit": _money_view(row["period_credit"], numeric_out),
@@ -1572,8 +1653,8 @@ def ledger_balance(
     if fmt == "tsv":
         columns = list(fields or ["code", "name", "closing"])
         allowed = {"subject_id", "code", "name", "category", "category_name",
-                   "direction", "opening", "period_debit", "period_credit",
-                   "ytd_debit", "ytd_credit", "closing", "side",
+                   "direction", "opening_side", "opening", "period_debit",
+                   "period_credit", "ytd_debit", "ytd_credit", "closing", "side",
                    "included_in_totals", "contains_carry_forward"}
         unknown = [name for name in columns if name not in allowed]
         if unknown:
@@ -1627,6 +1708,34 @@ def ledger_balance(
                 f"（{len(window_periods)} 期 × {total} 个科目），"
                 f"超过单次上限 {max_rows} 行；"
                 "请用 subject_ids 或 keyword 缩小到具体科目。")
+        # **逐期行的 subject_id 必须是那一期所属年度的科目 id。**
+        # 跨年区间里同一编码在两个年度是**两行、两套 id**；引擎按编码归并后
+        # 给的是其中一张（通常止期那年的），拿它去查止期以前的分录会被
+        # 「科目属于别的年度」挡下。逐期行按期自己的年度取。
+        subject_by_year_code = {
+            (s.year, s.code): s.id for s in subjects}
+        # 每年首期的 ord（本年累计的起点，逐期算结转要用）
+        first_ord_of_year: dict[int, int] = {}
+        for p in all_periods(db, book_id):
+            if p.year not in first_ord_of_year or p.ord < first_ord_of_year[p.year]:
+                first_ord_of_year[p.year] = p.ord
+        # 结转分录按科目归拢（逐期算「本年累计到这一期」的结转要用）
+        cf_by_code: dict[str, list[tuple[int, Decimal, Decimal]]] = {}
+        for (code, ord_), (d, c) in cf_amounts.items():
+            cf_by_code.setdefault(code, []).append((ord_, d, c))
+        for items in cf_by_code.values():
+            items.sort()
+
+        def _cf_ytd_upto(code: str, p: Period) -> tuple[Decimal, Decimal]:
+            """本年度到这一期为止的结转发生额（借, 贷）。"""
+            start = first_ord_of_year.get(p.year, p.ord)
+            debit = credit = _ZERO
+            for ord_, d, c in cf_by_code.get(code, ()):
+                if start <= ord_ <= p.ord:
+                    debit += d
+                    credit += c
+            return debit, credit
+
         for p in window_periods:
             prows, _ = balance_sheet_of_accounts(
                 db, book_id, subjects, p, include_unposted)
@@ -1635,18 +1744,22 @@ def ledger_balance(
                     continue
                 debit, credit = cf_amounts.get(
                     (row["code"], p.ord), (_ZERO, _ZERO))
+                ytd_debit, ytd_credit = _cf_ytd_upto(row["code"], p)
                 is_profit = row.get("category") == "PROFIT"
                 contains_cf = bool(is_profit and (debit or credit))
-                if exclude_carry_forward and contains_cf:
+                if exclude_carry_forward and is_profit and (
+                        debit or credit or ytd_debit or ytd_credit):
                     row = _without_carry_forward(
-                        row, debit, credit, _ZERO, _ZERO)
+                        row, debit, credit, ytd_debit, ytd_credit)
+                    contains_cf = False
                 if not include_zero and not _has_amount(
                         row, ("opening", "period_debit", "period_credit",
                               "closing")):
                     continue
                 period_rows.append({
                     "period_code": p.code,
-                    "subject_id": row["subject_id"],
+                    "subject_id": subject_by_year_code.get(
+                        (p.year, row["code"]), row["subject_id"]),
                     "code": row["code"],
                     "name": row["name"],
                     "category": row["category"],
@@ -1757,13 +1870,8 @@ def monthly_detail(
     db = tc.db
     notes: list[str] = []
 
-    if period_code:
-        period = find_period_by_code(db, book_id, period_code)
-    elif period_id is not None:
-        period = db.get(Period, int(period_id))
-        if period is None or period.book_id != book_id:
-            raise McpNotFoundError("会计期间不存在")
-    else:
+    period = _resolve_period(db, book_id, period_code, period_id)
+    if period is None:
         period = current_period(db, book_id)
         if period is None:
             raise McpBadRequest("该账套还没有会计期间")
@@ -1782,7 +1890,13 @@ def monthly_detail(
     if ids:
         known = {s.id: s for s in subjects}
         for subject_id in ids:
-            if subject_id not in known:
+            subject = known.get(subject_id)
+            if subject is None:
+                # **传了别的年度的科目 id**：直接说出它属于哪一年 ——
+                # 「空结果」会被读成「那一年没有这笔业务」，比报错危险。
+                other = db.get(Subject, subject_id)
+                if other is not None and other.book_id == book_id:
+                    raise _cross_year_subject_error(other, [period.year])
                 raise McpBadRequest(
                     f"科目 {subject_id} 不存在或不属于该账套 {period.year} 年度")
         roots = [known[subject_id] for subject_id in ids]
