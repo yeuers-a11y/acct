@@ -586,7 +586,7 @@ await t('驳回：只带预览摘要，不带密码', async () => {
   } finally { stub.restore(); review.stop() }
 })
 
-await t('结果不明（断网/超时）：只查不重发，并持续显示“正在核实”', async () => {
+await t('结果不明（断网/超时）：只查不重发，并说清「没核实到」', async () => {
   const stub = stubHttp({
     [`GET ${DETAIL}`]: () => proposal(),
     [`POST ${CONFIRM}`]: () => ({ __error: new Error('Network Error') }),
@@ -598,8 +598,143 @@ await t('结果不明（断网/超时）：只查不重发，并持续显示“�
     assert.equal(result.ok, false)
     assert.equal(result.reason, 'unknown')
     assert.equal(stub.count('POST', CONFIRM), 1, '结果不明时又发了一次确认')
-    assert.equal(review.verifying.value, true)
     assert.ok(stub.count('GET', DETAIL) >= 2, '没有去查权威状态')
+    // 短核实用完了还是没结论：**按钮要能再用**。
+    // 以前 verifying 一直为真 → 「不用改」「确认保存」两颗全灰，
+    // 页面看着像死了，用户除了刷新没别的办法。
+    assert.equal(review.verifying.value, false,
+      '短核实已经放弃了，页面还锁着 —— 两颗按钮全灰，用户看着像卡死了')
+    assert.equal(review.stateUnknown.value, true, '没把「没核实到」摆出来')
+    assert.equal(review.canConfirm.value, true, '确认按钮被锁死了')
+  } finally { stub.restore(); review.stop() }
+})
+
+await t('状态没核实到：摆出「重新加载」的路，页面不是死路', async () => {
+  // 页面加载得好好的，**确认前那次状态查询**才断网 —— 压根没走到确认那一步。
+  let calls = 0
+  const stub = stubHttp({
+    [`GET ${DETAIL}`]: () => {
+      calls += 1
+      return calls === 1 ? proposal() : { __error: new Error('Network Error') }
+    },
+    [`POST ${CONFIRM}`]: () => proposal({ status: 'APPLIED' }),
+  })
+  const review = freshReview({})
+  try {
+    await review.load()
+    const result = await review.confirm('pw')
+    assert.equal(result.ok, false)
+    assert.equal(result.reason, 'stale')
+    assert.equal(stub.count('POST', CONFIRM), 0, '状态都没核实到就把确认发出去了')
+    assert.equal(review.stateUnknown.value, true, '没说清「状态没核实到」')
+  } finally { stub.restore(); review.stop() }
+})
+
+await t('读到权威状态后，「没核实到」撤掉', async () => {
+  // 状态不明之后，下一次权威读取拿到答案 → 那句提示就不该一直挂着。
+  const stub = stubHttp({
+    [`GET ${DETAIL}`]: () => proposal(),
+    [`POST ${CONFIRM}`]: () => ({ __error: new Error('Network Error') }),
+  })
+  const review = freshReview({ recoverAttempts: 1, recoverWaitMs: 0 })
+  try {
+    await review.load()
+    await review.confirm('pw')
+    assert.equal(review.stateUnknown.value, true)
+    await review.load()
+    assert.equal(review.stateUnknown.value, false, '已经读到权威状态了，还挂着「没核实到」')
+  } finally { stub.restore(); review.stop() }
+})
+
+await t('前置查询撞 5xx：同样是**没核实到**（网关没给状态，不是权威答复）', async () => {
+  let calls = 0
+  const stub = stubHttp({
+    [`GET ${DETAIL}`]: () => {
+      calls += 1
+      if (calls === 1) return proposal()
+      return { __error: Object.assign(new Error('Bad Gateway'), {
+        response: { status: 502, data: { detail: '网关错误' } },
+      }) }
+    },
+    [`POST ${CONFIRM}`]: () => proposal({ status: 'APPLIED' }),
+  })
+  const review = freshReview({})
+  try {
+    await review.load()
+    const result = await review.confirm('pw')
+    assert.equal(result.reason, 'stale')
+    assert.equal(stub.count('POST', CONFIRM), 0)
+    // 502 有 response，但服务端**并没有给出提案状态** —— 按「有没有 response」
+    // 分流就会漏掉这一支，提示又指向一个不存在的按钮。
+    assert.equal(review.stateUnknown.value, true, '5xx 被当成了「服务端给了权威答复」')
+  } finally { stub.restore(); review.stop() }
+})
+
+await t('没核实到之后**再点一次确认**：只查不重发，查出来是已执行就按恢复算', async () => {
+  let applied = false
+  const stub = stubHttp({
+    [`GET ${DETAIL}`]: () => (applied
+      ? proposal({ status: 'APPLIED', can_confirm: false })
+      : proposal()),
+    [`POST ${CONFIRM}`]: () => ({ __error: new Error('Network Error') }),
+  })
+  const review = freshReview({ recoverAttempts: 1, recoverWaitMs: 0 })
+  try {
+    await review.load()
+    await review.confirm('pw')            // 回执丢了
+    assert.equal(review.stateUnknown.value, true)
+    applied = true                        // 服务端其实执行了
+    const again = await review.confirm('pw')   // 人再点一次
+    assert.equal(again.ok, true, '已经是已执行了，却没按恢复算')
+    assert.equal(again.recovered, true)
+    assert.equal(stub.count('POST', CONFIRM), 1, '第二次又发了一次确认请求')
+    assert.equal(review.stateUnknown.value, false, '读到权威状态了，「没核实到」还挂着')
+  } finally { stub.restore(); review.stop() }
+})
+
+await t('没核实到之后**驳回**仍然可用，成功后提示跟着撤掉', async () => {
+  const stub = stubHttp({
+    [`GET ${DETAIL}`]: () => proposal(),
+    [`POST ${CONFIRM}`]: () => ({ __error: new Error('Network Error') }),
+    [`POST ${REJECT}`]: () => proposal({ status: 'REJECTED', can_confirm: false }),
+  })
+  const review = freshReview({ recoverAttempts: 1, recoverWaitMs: 0 })
+  try {
+    await review.load()
+    await review.confirm('pw')
+    assert.equal(review.stateUnknown.value, true)
+    const result = await review.reject()
+    assert.equal(result.ok, true, '没核实到就把驳回也锁死了')
+    assert.equal(review.stateUnknown.value, false)
+  } finally { stub.restore(); review.stop() }
+})
+
+await t('权威答复「现在不能确认」时，「没核实到」也得撤掉（别盖住真正的原因）', async () => {
+  // 先撞一次 5xx（状态没核实到），接着服务端正常回话、只是说这张现在不能确认
+  // （比如受控写入被紧急关闭）。那是**有答案**的，「没核实到」不能继续挂着 ——
+  // 否则真正的阻塞原因被一条含糊的提示盖住。
+  let calls = 0
+  const stub = stubHttp({
+    [`GET ${DETAIL}`]: () => {
+      calls += 1
+      if (calls === 1) return proposal()
+      if (calls === 2) {
+        return { __error: Object.assign(new Error('Bad Gateway'), {
+          response: { status: 502, data: { detail: '网关错误' } },
+        }) }
+      }
+      return proposal({ status: 'PENDING', can_confirm: false })
+    },
+    [`POST ${CONFIRM}`]: () => proposal({ status: 'APPLIED' }),
+  })
+  const review = freshReview({})
+  try {
+    await review.load()
+    await review.confirm('pw')
+    assert.equal(review.stateUnknown.value, true)
+    await review.confirm('pw')
+    assert.equal(review.stateUnknown.value, false, '服务端已经答复了，还挂着「没核实到」')
+    assert.equal(stub.count('POST', CONFIRM), 0)
   } finally { stub.restore(); review.stop() }
 })
 

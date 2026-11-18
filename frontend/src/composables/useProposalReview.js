@@ -84,6 +84,16 @@ export function useProposalReview(bookId, proposalId, options = {}) {
    * 「原预览已失效」，保留旧快照供解释；要接着办必须显式重新加载、重新审核。
    */
   const staleDetected = ref(false)
+  /**
+   * **状态没核实到**：上一次提交没收到回执，短核实也没问出结论；或者连
+   * 状态都没能查（网络断了、服务端没应答）。
+   *
+   * 这跟 ``staleDetected`` 不是一回事：那条是「服务端的内容变了，人看过的那
+   * 份已经作废」—— 有确切答案；这条是**没有答案**。所以它不锁死确认按钮
+   * （锁死就是两颗灰按钮，页面看着像死了），而是摆一句实话 + 一个
+   * 「重新加载」的路。
+   */
+  const stateUnknown = ref(false)
   /** 每轮状态校验刷新的时钟（剩余有效期跟着走）。 */
   const now = ref(Date.now())
   let timer = null
@@ -130,6 +140,9 @@ export function useProposalReview(bookId, proposalId, options = {}) {
     if (!data || typeof data !== 'object') return null
     proposal.value = data
     if (terminal.value) verifying.value = false
+    // **拿到权威快照了，「没核实到」这句话就不成立** —— 状态是查到了的
+    // （哪怕查到的答案是「不能确认」，那也是有答案）。
+    stateUnknown.value = false
     return data
   }
 
@@ -192,7 +205,10 @@ export function useProposalReview(bookId, proposalId, options = {}) {
     const gen = generation
     loading.value = true
     loadError.value = ''
-    staleDetected.value = false
+    // **别在发请求之前就清失效标记**：请求失败时（网络断了、服务端没应答）
+    // 页面还留着那份**已经作废**的预览，而标记被清了就等于把确认键点亮 ——
+    // 人会拿着看过的那份去确认一个服务端已经不认的摘要。
+    // refresh() 成功时会自己清。
     try {
       await refresh({ silent: false })
     } catch (error) {
@@ -239,6 +255,11 @@ export function useProposalReview(bookId, proposalId, options = {}) {
         fresh = await api.getProposal(book, pid, { silent: true })
       } catch {
         if (gen !== generation) return { ok: false, reason: 'retargeted' }
+        // **没拿到快照 = 状态没核实到**。别按「有没有 response」分流：
+        // 404 / 403 / 5xx 都是**读不到**，不是「服务端给了权威答复」——
+        // 只有 200 且是提案本身才算答复。读不到就摆「重新加载」的路，
+        // 别让人去点一个根本没出现的按钮。
+        stateUnknown.value = true
         return { ok: false, reason: 'stale' }
       }
       if (gen !== generation) return { ok: false, reason: 'retargeted' }
@@ -352,6 +373,15 @@ export function useProposalReview(bookId, proposalId, options = {}) {
         if (gen !== generation) return { recovered: false, status: '', discarded: true }
       }
     }
+    // 短核实用完了，还是没结论：**放开按钮**。
+    //
+    // 硬撑着不放，两颗按钮就一直灰着 —— 页面看着像死了，用户除了刷新没别的
+    // 办法，而「结果不明」本来就不是「不能操作」。放开是安全的：服务端拿
+    // 提案行当幂等边界（``_execute`` 里 ``with_for_update`` +
+    // ``populate_existing``，已执行的直接返回**原回执**不再执行业务），
+    // 再点一次确认不会把同一张提案落两遍。
+    verifying.value = false
+    stateUnknown.value = true
     return { recovered: false, status: '' }
   }
 
@@ -398,6 +428,8 @@ export function useProposalReview(bookId, proposalId, options = {}) {
     staleDetected.value = false
     verifying.value = false
     busy.value = false
+    // 「没核实到」是**上一张**提案的事，别带到新目标上去。
+    stateUnknown.value = false
     // 脏路由/无效参数：只清页面，不发请求，轮询也会被 targetIsValid 拦住。
     if (!targetIsValid()) return null
     return load()
@@ -449,6 +481,7 @@ export function useProposalReview(bookId, proposalId, options = {}) {
     busy,
     verifying,
     staleDetected,
+    stateUnknown,
     now,
     status,
     terminal,

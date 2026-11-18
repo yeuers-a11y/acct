@@ -561,6 +561,25 @@ await t('页面不写死「要输密码」的说法（首期那套还在，但�
     '又出现了写死要密码的说法')
 })
 
+console.log('== 页面源码：「没核实到」得真的出现在屏幕上 ==')
+
+await t('告警容器的 v-if 含 stateUnknown（否则里面那条永远不渲染）', () => {
+  // 这条是**真出过一次**的：告警条写进了容器里，容器却只看
+  // unknownAction/staleDetected/expired/systemBlocked/verifying/errorText。
+  // 短核实耗尽时那几个全是假 → 整块不渲染，新提示一个字都不显示，
+  // 页面看着还是「什么都没说」。
+  const box = VIEW.match(/<div v-if="([^"]*)"\s*\n?\s*class="review-notices"/)
+  assert.ok(box, '找不到告警容器')
+  assert.match(box[1], /stateUnknown/, '告警容器的条件漏了 stateUnknown —— 里面的提示永远不会显示')
+})
+
+await t('「重新加载」在没核实到时也得出现，并且点了有反馈', () => {
+  assert.match(VIEW, /v-if="staleDetected \|\| stateUnknown"/,
+    '没核实到时没有「重新加载」这颗按钮 —— 提示让人点一个不存在的东西')
+  assert.match(VIEW, /v-if="loadError && proposal"/,
+    '页面已有提案时，重新加载失败是静默的 —— 点了跟没点一样')
+})
+
 console.log('== 确认之后的缓存作废与跨标签页 ==')
 
 const { default: queryCache } = await vite.ssrLoadModule('/src/data/queryCache.js')

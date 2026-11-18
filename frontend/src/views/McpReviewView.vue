@@ -42,10 +42,15 @@
            终态顶栏已经有状态、「系统核对」那一行也说了结局，再来一块横幅只是重复。 -->
       <section v-if="!terminal" class="review-hero is-wait">
         <p class="hero-title">这还只是一条建议</p>
-        <p class="hero-desc">AI 只是提了个建议，经过你确认后才会改动。</p>
+        <p class="hero-desc">
+          <!-- **状态没核实到时不能说「只是建议」**：刚才那一下可能已经落库了，
+               说「还没改动」是对一次高危写操作说假话。 -->
+          <template v-if="stateUnknown">刚才那一下的结果还没核实到，先弄清楚账上改没改。</template>
+          <template v-else>AI 只是提了个建议，经过你确认后才会改动。</template>
+        </p>
       </section>
 
-      <div v-if="unknownAction || staleDetected || expired || systemBlocked || verifying || errorText"
+      <div v-if="unknownAction || staleDetected || stateUnknown || expired || systemBlocked || verifying || errorText || loadError"
            class="review-notices">
         <el-alert v-if="unknownAction" type="error" :closable="false" show-icon
           title="这份提案里有本页不认识的改动"
@@ -53,6 +58,12 @@
         <el-alert v-else-if="staleDetected" type="error" :closable="false" show-icon
           title="这份预览已经过期"
           description="账上内容在这期间变了，你看到的已经不是将要保存的内容。点下面的「重新加载」重新看一遍。" />
+        <!-- **排在「过期」前面**：没核实到与确定作废是**相反**的结论。
+             先说「过期了，让 AI 重新提一次」会让人认定什么都没发生 ——
+             而刚才那一下可能已经落库了。 -->
+        <el-alert v-else-if="stateUnknown" type="warning" :closable="false" show-icon
+          title="刚才那一下的结果没核实到"
+          description="可能提交发出去了没收到回执，也可能只是没查到状态 —— 账上到底改没改，以服务端为准。页面会自己继续查；你也可以点「重新加载」重新看一遍再决定。再点一次确认不会把同一张提案执行两遍。" />
         <el-alert v-else-if="expired" type="warning" :closable="false" show-icon
           title="这张提案已经过期"
           description="超过 30 分钟没有确认就作废了。让 AI 重新提一次就行。" />
@@ -60,6 +71,9 @@
           :title="`现在不能确认：${systemBlocked}`" />
         <el-alert v-if="errorText" type="error" :closable="false" show-icon
           title="保存没有成功" :description="errorText" />
+        <!-- 页面已经有提案时，加载失败也要说一声：否则点「重新加载」像没反应。 -->
+        <el-alert v-if="loadError && proposal" type="error" :closable="false" show-icon
+          title="没能重新加载" :description="loadError" />
         <el-alert v-if="verifying" type="warning" :closable="false" show-icon
           title="正在核实有没有保存成功"
           description="先别重复点，页面会自己去查结果。" />
@@ -263,7 +277,7 @@
                      @click="askReject">
             不用改
           </el-button>
-          <el-button v-if="staleDetected" @click="load">重新加载</el-button>
+          <el-button v-if="staleDetected || stateUnknown" :loading="loading" @click="load">重新加载</el-button>
           <el-button type="primary" :disabled="!canConfirm" @click="openConfirm">
             {{ confirmButtonText }}
           </el-button>
@@ -324,7 +338,7 @@ const proposalId = ref((() => {
 
 const review = useProposalReview(bookId.value, proposalId.value)
 const {
-  proposal, loading, loadError, busy, verifying, staleDetected,
+  proposal, loading, loadError, busy, verifying, staleDetected, stateUnknown,
   terminal, expired, remainingMs, canConfirm, requiresPassword, unknownAction,
   load, confirm, reject, start, stop,
 } = review
@@ -422,6 +436,7 @@ const actionHint = computed(() => {
     return `这张提案已经结束（${statusText.value}），不能再确认或驳回。`
   }
   if (staleDetected.value) return '账上内容变了。请先点「重新加载」，重新看一遍再决定。'
+  if (stateUnknown.value) return '刚才那一下的结果还没核实到。可以点「重新加载」重新看一遍再决定。'
   if (accounting.value) return '确认后这次改动才会写进账里。选「不用改」你的账一个数都不会动。'
   return '确认后凭证才会存进去。选「不用改」你的账一个数都不会动。'
 })
@@ -549,9 +564,10 @@ async function doConfirm() {
     return
   }
   if (result.reason === 'unknown') {
-    // 结果不明：不重发，页面继续核实
+    // 结果不明：不重发，页面继续核实；**按钮不锁死** ——
+    // 锁死就是两颗灰按钮，页面看着像死了，而「不明」本来就不是「不能操作」。
     confirmVisible.value = false
-    ElMessage.warning('提交结果无法确认，正在核实执行结果，请勿重复提交')
+    ElMessage.warning('没能确认刚才那一下有没有保存成功。页面会自己继续查，也可以重新加载后再点一次确认（服务端不会重复执行）。')
     return
   }
   if (result.reason === 'not-applied') {
