@@ -212,7 +212,7 @@ export const canEditPlanSubject = (row) =>
   !!row && !row.matched_voucher_id && !row.matched_invoice_record_id
 
 /**
- * **默认展开**的行 id。
+ * **默认展开**的行 id —— **一次最多摊开这么多行**。
  *
  * **摊开的是「还有活要干的行」** —— 方向未定、对方科目待确认、还没入账。
  * **已入账的、被发票占用的默认收起**：那些行的对账信息看一眼就够，
@@ -221,11 +221,31 @@ export const canEditPlanSubject = (row) =>
  * **判据就是「对方科目还能不能改」**（{@link canEditPlanSubject}）——
  * 还能改 = 还有活；不能改 = 账上（或发票上）已经有定论了。
  *
+ * **为什么要封顶**（2026-11-18）：摊开的那一行不便宜 —— 展开块里有方向
+ * 下拉、对方科目、状态、按钮，一个行就是几十个 DOM 节点。**刚导入的对账单
+ * 几百上千行全都「还有活要干」，全都摊开 → 浏览器一次性渲染几十万个节点
+ * → 主线程被占死 → 整个窗口点不动**（2026-11-18 用户报：exe 端偶发卡住，
+ * 只有强制刷新能救）。
+ *
+ * 所以**默认只摊开前 {@link DEFAULT_EXPAND_LIMIT} 行**：其余的行还在表里，
+ * 用户点行首箭头自己摊开 —— 一次摊几行由用户定，不替他摊几千行。
+ *
+ * **这个数取成「默认每页行数」**（100）：表一次只摆一页，而这一页上
+ * 「还有活要干」的行本来就是**全摊开**的（改了上一次就会把待复核那种
+ * 必须人判的行收进箭头里，用户根本看不见）。封顶只在用户把每页行数
+ * 调到 200 / 500 时才会咬到。
+ *
  * @param {Array} rows 流水行
+ * @param {number} [limit] 最多摊开几行
  * @returns {number[]} 要展开的行 id
  */
-export const defaultExpandedRowIds = (rows) =>
-  (rows || []).filter((row) => canEditPlanSubject(row)).map((row) => row.id)
+export const DEFAULT_EXPAND_LIMIT = 100
+
+export const defaultExpandedRowIds = (rows, limit = DEFAULT_EXPAND_LIMIT) =>
+  (rows || [])
+    .filter((row) => canEditPlanSubject(row))
+    .slice(0, Math.max(0, limit))
+    .map((row) => row.id)
 
 /**
  * 余额差额的着色。

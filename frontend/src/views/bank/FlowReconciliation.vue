@@ -560,6 +560,11 @@
               可生成 {{ plan.candidate_count }} 条
               <template v-if="plan.pending_count">，待确认科目 {{ plan.pending_count }} 条</template>
               <template v-if="plan.unknown_count">，待确认方向 {{ plan.unknown_count }} 条</template>
+              <!-- **待复核要报个数**：那些行必须人来判（「是同一笔 / 不是同一笔」），
+                   不能混进「可生成」里顺手记两遍。它们的状态与两颗判定按钮都在
+                   展开块里 —— 表里行一多（或每页调到 200 行以上、默认只摊开
+                   前 100 行），不报个数就等于把活藏起来了。 -->
+              <template v-if="plan.review_count">，待复核 {{ plan.review_count }} 条</template>
             </span>
             <!-- **账上已有同一笔、只是记错了账户**：这几行要提醒用户，
                  否则用户根本不知道有笔钱记错了地方。
@@ -574,7 +579,7 @@
           </div>
 
           <el-table
-            :data="rows"
+            :data="pageRows"
             v-loading="loadingRows"
             size="small"
             class="flow-rows-table"
@@ -770,6 +775,19 @@
               <template #default="{ row }">{{ money(row.balance) }}</template>
             </el-table-column>
           </el-table>
+
+          <!-- **分页**（2026-11-18）：这张表没有虚拟滚动，一次渲染几千行会把
+               浏览器主线程占死（整窗点不动）。一次摆一页，「共 N 条」把
+               总量说清楚 —— 没有把行藏起来。 -->
+          <div class="flow-rows-pager no-print">
+            <el-pagination
+              layout="total, sizes, prev, pager, next"
+              :total="rows.length"
+              :page-sizes="ROW_PAGE_SIZES"
+              v-model:current-page="rowPage"
+              v-model:page-size="rowPageSize"
+            />
+          </div>
         </el-card>
       </el-tab-pane>
 
@@ -1128,6 +1146,38 @@ const current = ref(null)
 const activeStatementId = ref(null)
 
 /**
+ * 流水明细表**分页**。
+ *
+ * **为什么要分页**（2026-11-18 用户报：exe 端偶发卡住，整个窗口点不动，
+ * 只有 Ctrl+Shift+R 强制刷新才恢复）：这张表**没有虚拟滚动** ——
+ * el-table 会把每一行都渲染成真实的 DOM 节点。一份刚导入的对账单
+ * 可能几千行，而「还有活要干的行」默认是摊开的（每摊开一行就是几十个
+ * 节点：方向下拉、对方科目、状态、按钮）。全渲染出来就是几十万个节点，
+ * **浏览器主线程被占死** —— 表现就是整窗点不动。
+ *
+ * 所以表里**一次只摆一页**：默认 100 行，最多 500 行。
+ * **分页器上写着「共 N 条」** —— 没有把行藏起来，翻页就能看完。
+ *
+ * 是**前端分页**：数据本来就整份拉回来了（``api.listRows`` 一次给全），
+ * 这里只是不让浏览器一次渲染那么多。
+ */
+const rowPage = ref(1)
+const rowPageSize = ref(100)
+const ROW_PAGE_SIZES = [50, 100, 200, 500]
+
+/** 这一页要渲染的那些行。 */
+const pageRows = computed(() => {
+  const start = (rowPage.value - 1) * rowPageSize.value
+  return rows.value.slice(start, start + rowPageSize.value)
+})
+
+/** 行数变少时（生成凭证后）也别停在不存在的页码上。 */
+watch(() => rows.value.length, (n) => {
+  const maxPage = Math.max(1, Math.ceil(n / rowPageSize.value))
+  if (rowPage.value > maxPage) rowPage.value = maxPage
+})
+
+/**
  * **当前期间里的那些对账单**（2026-10-28 用户批注：「根据这里选中的期间，
  * 来显示对账单」）。
  *
@@ -1249,16 +1299,30 @@ const manualMapping = reactive({})
 const rowExpandOverrides = ref(new Map())
 
 /**
+ * 换了对账单就回到第一页（不然会停在一个不存在的页码上）。
+ *
+ * 连带清掉「用户手动开过/关过」的记录：上一份对账单的行 id 跟这一份的
+ * 不一样 —— 留着只是白占地方。
+ */
+watch(activeStatementId, () => {
+  rowPage.value = 1
+  rowExpandOverrides.value = new Map()
+})
+
+/**
  * 当前要展开的行 id —— 绑到 el-table 的 ``:expand-row-keys``。
  *
  * **判据与用户意愿都算进去**：默认摊开的是「还有活要干的行」，用户手动
  * 开过/关过的以用户为准。
+ *
+ * **只看当前这一页**（``pageRows``）：表里一次只摆一页，展开的也就只能是
+ * 这一页里的那些行。
  */
 const expandedRowIds = computed(() => {
-  const base = new Set(defaultExpandedRowIds(rows.value))
+  const base = new Set(defaultExpandedRowIds(pageRows.value))
   const overrides = rowExpandOverrides.value
   const out = []
-  for (const row of rows.value) {
+  for (const row of pageRows.value) {
     const override = overrides.get(row.id)
     const expanded = override !== undefined ? override : base.has(row.id)
     if (expanded) out.push(row.id)
@@ -1453,6 +1517,15 @@ async function openFundIssue(issue) {
   }
   highlightRowId.value = issue.row_id
   await openRows(statement)
+  // **翻到那一行所在的那一页**（2026-11-18 加了分页之后）：不然高亮的那行
+  // 在别的页上，用户点了看着像「没反应」。
+  //
+  // shortcut: 只解决「同一期间内」的这一跳。跨期间时 switchToStatementPeriod
+  // 会改期，而 MainLayout 的 viewKey 含 periodId —— 整页重挂，这一跳和高亮
+  // 都落在被丢弃的旧实例上（那个老毛病本来就有）。等要治它时，把「要定位
+  // 哪一行」存进路由或仓库里，跨重挂传过去。
+  const index = rows.value.findIndex((r) => r.id === issue.row_id)
+  if (index >= 0) rowPage.value = Math.floor(index / rowPageSize.value) + 1
   await nextTick()
 }
 
@@ -2406,6 +2479,8 @@ onMounted(async () => {
   flex-wrap: wrap;
   margin-bottom: 8px;
 }
+/* 分页器靠右（与台账那几页一致）。 */
+.flow-rows-pager { display: flex; justify-content: flex-end; margin-top: 12px; }
 .flow-select { width: 340px; }
 .flow-direction { width: 92px; }
 .flow-subject { width: 200px; }

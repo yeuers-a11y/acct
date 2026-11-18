@@ -26,6 +26,7 @@ const {
   isCrossPeriod, reclassifyCrossPeriodText, reclassifyCrossPeriodConfirm,
   renderSummary, summaryTemplateValuesText, SUMMARY_TEMPLATE_EXAMPLES,
   SUMMARY_TEMPLATE_FIELDS, planSubjectSummary, defaultExpandedRowIds,
+  DEFAULT_EXPAND_LIMIT,
   suspiciousRows, statementsInPeriod, statementsOtherPeriods,
   suspiciousCounts, suspiciousOtherPeriods, suspiciousNoCountText,
   reviewCandidateText, reviewDismissConfirm, reviewVoucherLabel,
@@ -238,6 +239,87 @@ t('默认摊开的是「还有活要干的行」；已入账、被发票占用�
   assert.deepEqual(defaultExpandedRowIds(rows), [1, 4])
   assert.deepEqual(defaultExpandedRowIds([]), [])
   assert.deepEqual(defaultExpandedRowIds(null), [])
+})
+
+t('默认摊开的行数有上限（摊开几千行会把浏览器主线程占死）', () => {
+  // 2026-11-18 用户报：exe 端偶发卡住，整个窗口点不动，只有强制刷新能救。
+  // 摊开的那一行不便宜（方向下拉、对方科目、状态、按钮）—— 一份刚导入的
+  // 对账单几千行全都「还有活要干」的话，全摊开就是几十万个 DOM 节点。
+  const rows = Array.from({ length: 500 }, (_, i) => ({
+    id: i + 1, matched_voucher_id: null, matched_invoice_record_id: null
+  }))
+  assert.equal(defaultExpandedRowIds(rows).length, DEFAULT_EXPAND_LIMIT,
+    '默认摊开的行数没有封顶 —— 几千行全摊开会把浏览器主线程占死')
+  // 封顶之后**摊开的仍然是前几行**：用户是从上往下做的。
+  assert.deepEqual(defaultExpandedRowIds(rows).slice(0, 3), [1, 2, 3])
+  // 显式给上限也认。
+  assert.equal(defaultExpandedRowIds(rows, 10).length, 10)
+  // 已入账的行照旧不摊开。
+  const mixed = [
+    { id: 1, matched_voucher_id: null, matched_invoice_record_id: null },
+    { id: 2, matched_voucher_id: 9, matched_invoice_record_id: null },
+  ]
+  assert.deepEqual(defaultExpandedRowIds(mixed), [1])
+})
+
+t('流水明细表一次只渲染一页（不能一次把几千行都摆上去）', () => {
+  // 没有虚拟滚动 ⇒ el-table 会把每一行都渲染成真实的 DOM 节点。
+  // 一次摆一页是唯一不用重写这张表的办法；分页器上写着「共 N 条」，
+  // 没有把行藏起来。
+  const tag = rowsTableTag()
+  assert.match(tag, /:data="pageRows"/, '表还是在渲染全部行 —— 一次几千行会把主线程占死')
+  assert.doesNotMatch(tag, /:data="rows"/, '表还是在渲染全部行')
+  const code = stripComments(VIEW)
+  assert.match(code, /<el-pagination/, '没有分页器')
+  assert.match(code, /:total="rows\.length"/, '分页器没报总行数 —— 用户看不出还剩多少行')
+  assert.match(code, /v-model:current-page="rowPage"/, '分页器没接当前页')
+  assert.match(code, /v-model:page-size="rowPageSize"/, '分页器没接每页行数')
+})
+
+t('展开的只算当前这一页', () => {
+  const code = stripComments(VIEW)
+  assert.match(code, /defaultExpandedRowIds\(pageRows\.value\)/,
+    '展开状态按全部行算 —— 摊开的可能根本不在这一页里')
+})
+
+t('pageRows 真的按页切片（不是把整份行原样交出去）', () => {
+  // 只钉绑定名不够：把 pageRows 改回 `computed(() => rows.value)`
+  // （也就是一次渲染全部行，正是要修的那个卡死）时，绑定名那条用例照样绿。
+  const code = stripComments(VIEW)
+  const m = code.match(/const pageRows = computed\(\(\) => \{[\s\S]*?\n\}\)/)
+    // 一行写完的形态也要抠得出来 —— 否则用例是因为「抠不出来」而红，
+    // 而不是因为「没切片」，下次看的人会被带偏。
+    || code.match(/const pageRows = computed\([^\n]*\)/)
+  assert.ok(m, '抠不出 pageRows 的实现')
+  const rows = { value: Array.from({ length: 250 }, (_, i) => ({ id: i + 1 })) }
+  const rowPage = { value: 2 }
+  const rowPageSize = { value: 100 }
+  const computed = (fn) => ({ get value() { return fn() } })
+  const factory = new Function('rows', 'rowPage', 'rowPageSize', 'computed',
+    `${m[0]}\nreturn pageRows`)
+  const pageRows = factory(rows, rowPage, rowPageSize, computed)
+  assert.equal(pageRows.value.length, 100, '第二页没按每页行数切片')
+  assert.equal(pageRows.value[0].id, 101, '第二页的头一行算错了')
+  rowPage.value = 3
+  assert.equal(pageRows.value.length, 50, '最后一页只剩 50 行，切片没算对')
+  assert.equal(pageRows.value.at(-1).id, 250)
+})
+
+t('切对账单回第一页；行数变少时把页码收回来', () => {
+  // 不收回来的话：停在第 5 页切到一份只有两页的对账单 —— pageRows 切出空数组，
+  // 表格一片空白、分页器还写着第 5 页，用户会以为「切了没反应」。
+  const code = stripComments(VIEW)
+  assert.match(code, /watch\(activeStatementId, \(\) => \{\s*rowPage\.value = 1/,
+    '切对账单没有回到第一页')
+  assert.match(code, /watch\(\(\) => rows\.value\.length, \(n\) => \{[\s\S]*?rowPage\.value = maxPage/,
+    '行数变少（生成凭证后）时没有把页码收回来')
+})
+
+t('点资金线异常要翻到那一行所在的那一页', () => {
+  // 不翻页的话，高亮的那行在别的页上，用户点了看着像「没反应」。
+  const code = stripComments(VIEW)
+  assert.match(code, /rowPage\.value = Math\.floor\(index \/ rowPageSize\.value\) \+ 1/,
+    '跳到出问题的那一行时没有翻页')
 })
 
 t('按行控制展开要用 row-key + expand-row-keys，不能用 default-expand-all', () => {
