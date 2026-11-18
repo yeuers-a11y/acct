@@ -122,9 +122,11 @@ def test_损益类结转可见且可剔除(db, book, make_voucher, admin_user, p
                  cr=[("1002", "500.00", "付款")], posted=True)
     _carry_forward(db, book, admin_user, "2026-10")
 
-    rows = {r["code"]: r for r in call_tool(
-        "ledger_balance", principal, book_id=book.id,
-        period_code="2026-10", include_unposted=False)["rows"]}
+    raw_out = call_tool("ledger_balance", principal, book_id=book.id,
+                        period_code="2026-10", include_unposted=False)
+    rows = {r["code"]: r for r in raw_out["rows"]}
+    # 口径回显：含结转/剔结转的数字都「看着正常」，光看数分不出用的是哪一份
+    assert raw_out["carry_forward_excluded"] is False
     raw = rows["5001"]
     # 账簿口径：结转把贷方冲平 —— 借=贷=1000，期末 0
     assert raw["contains_carry_forward"] is True
@@ -134,10 +136,11 @@ def test_损益类结转可见且可剔除(db, book, make_voucher, admin_user, p
     # 父科目行也要标出来（否则同一张表里父行含结转、子行不含）
     assert rows["5602"]["contains_carry_forward"] is True
 
-    pure = {r["code"]: r for r in call_tool(
-        "ledger_balance", principal, book_id=book.id,
-        period_code="2026-10", include_unposted=False,
-        exclude_carry_forward=True)["rows"]}
+    pure_out = call_tool("ledger_balance", principal, book_id=book.id,
+                         period_code="2026-10", include_unposted=False,
+                         exclude_carry_forward=True)
+    assert pure_out["carry_forward_excluded"] is True
+    pure = {r["code"]: r for r in pure_out["rows"]}
     assert Decimal(pure["5001"]["period_debit"]) == 0, "结转分录应被剔除"
     assert Decimal(pure["5001"]["period_credit"]) == Decimal("1000.00")
     # 期末回到结转前的账：贷方 1000（closing 是绝对值，方向在 side）

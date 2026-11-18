@@ -411,6 +411,10 @@ class SearchVouchersResult(McpResult):
 
     coverage: Optional[Coverage] = Field(
         default=None, description="本次统计实际覆盖了多少凭证（解决「静默零值」）")
+    carry_forward_excluded: bool = Field(
+        default=False,
+        description="本次是否剔除了损益结转凭证（= 参数 exclude_carry_forward）；"
+                    "false 表示结果**含结转**")
 
     book_id: int = Field(description="账套 id")
     year: int = Field(description="本次查的是哪一年度")
@@ -537,6 +541,10 @@ class LedgerBalanceResult(McpResult):
 
     coverage: Optional[Coverage] = Field(
         default=None, description="本次统计实际覆盖了多少凭证（解决「静默零值」）")
+    carry_forward_excluded: bool = Field(
+        default=False,
+        description="本次是否剔除了损益类科目的结转分录（= 参数 exclude_carry_forward）；"
+                    "false 表示是**含结转**的账簿口径")
 
     book_id: int = Field(description="账套 id")
     year: int = Field(description="该期间所属年度")

@@ -1084,6 +1084,7 @@ def search_vouchers(
             f"该账套在 {resolved_year} 年没有会计期间，返回空结果。")
         return envelope(SearchVouchersResult,
             caliber="voucher", notes=notes, book_id=book_id,
+            carry_forward_excluded=exclude_carry_forward,
             year=resolved_year, total=0, page=page, page_size=page_size,
             items=[], groups=[], group_totals=None, matched_entries=0,
             group_total=0, group_page=group_page, group_limit=group_limit)
@@ -1418,6 +1419,7 @@ def search_vouchers(
 
     return envelope(SearchVouchersResult,
         caliber="voucher", notes=notes, book_id=book_id, year=resolved_year,
+        carry_forward_excluded=exclude_carry_forward,
         total=total, page=page, page_size=page_size, items=items,
         groups=groups, group_totals=group_totals,
         group_total=group_total, group_page=group_page, group_limit=group_limit,
@@ -1866,6 +1868,7 @@ def ledger_balance(
 
     return envelope(LedgerBalanceResult,
         caliber="ledger", notes=notes, book_id=book_id, year=period.year,
+        carry_forward_excluded=exclude_carry_forward,
         period=period.code, total=total, page=current_page, page_size=size,
         rows=out_rows, check=out_check,
         totals_scope="leaf", coverage=coverage,

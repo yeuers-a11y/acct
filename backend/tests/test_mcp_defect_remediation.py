@@ -690,6 +690,9 @@ def test_凭证检索_能剔除结转凭证(db, book, make_voucher, admin_user, 
 
     assert with_cf["group_totals"]["debit"] != \
         without_cf["group_totals"]["debit"], "剔除结转凭证后合计应该变小"
+    # 口径回显：两颗合计都「看着正常」，光看数分不出剔没剔
+    assert with_cf["carry_forward_excluded"] is False
+    assert without_cf["carry_forward_excluded"] is True
     # 结转凭证是**收入类**结转：借收入 / 贷本年利润
     assert Decimal(without_cf["group_totals"]["debit"]) < \
         Decimal(with_cf["group_totals"]["debit"])
