@@ -296,33 +296,41 @@ def test_金额是字符串而不是浮点(principal, book):
         f"currency 应当是 CNY，实际是 {payload.get('currency')!r}")
 
 
-def test_每个工具的出参契约都带currency():
-    """**全部 MCP 工具**的出参 schema 都声明 ``currency`` 且默认 CNY。
+def test_工具清单不发布outputSchema且出参模型仍带currency():
+    """**工具清单整体不发 ``outputSchema``**（2026-11-18 决策）；出参契约留在模型上。
 
-    为什么单开一条：上面那条只验了一个工具的**运行时**出参，而 agent 真正
-    依赖的是 ``tools/list`` 里那份 **schema** —— 它决定 agent 在调用前
-    就知道「这个字段是人民币」。schema 少一个字段，agent 就会靠猜。
+    为什么：``tools/list`` 实测 208KB，其中 outputSchema 占 155KB（75%），
+    而多数客户端并不消费它（agent 看到的是 inputSchema 与 description）。
+    运行时校验与 ``structuredContent`` 仍按出参模型进行，回包不变（见
+    ``server.AcctMCPServer``）。
 
-    契约（计划 §3.7）在这里被钉死：``currency`` 在 ``properties`` 里、
-    类型是 string、默认值是 ``CNY``。少任何一样，agent 的行为都不确定。
+    契约本身没有放松：``currency`` 仍在每个出参模型里、类型 string、
+    默认 ``CNY`` —— 只是不再发布 schema 这份副本。
     """
     import asyncio
 
+    from app.mcp import schemas
     from app.mcp.server import mcp_server
 
     tools = asyncio.run(mcp_server.list_tools())
     assert tools, "工具清单是空的"
-
     for tool in tools:
-        schema = tool.output_schema or {}
-        props = schema.get("properties", {})
+        assert tool.output_schema is None, (
+            f"{tool.name} 仍在发布 outputSchema —— 工具清单整体不发它")
+
+    models = [getattr(schemas, name) for name in schemas.__all__
+              if isinstance(getattr(schemas, name, None), type)
+              and issubclass(getattr(schemas, name), schemas.McpResult)]
+    assert models, "一个出参模型都没找到"
+    for model in models:
+        props = model.model_json_schema().get("properties", {})
         assert "currency" in props, (
-            f"{tool.name} 的出参 schema 里没有 currency：{sorted(props)}")
+            f"{model.__name__} 的出参模型里没有 currency：{sorted(props)}")
         spec = props["currency"]
         assert spec.get("type") == "string", (
-            f"{tool.name}.currency 的类型应当是 string，实际 {spec.get('type')!r}")
+            f"{model.__name__}.currency 的类型应当是 string，实际 {spec.get('type')!r}")
         assert spec.get("default") == "CNY", (
-            f"{tool.name}.currency 的默认值应当是 CNY，实际 {spec.get('default')!r}")
+            f"{model.__name__}.currency 的默认值应当是 CNY，实际 {spec.get('default')!r}")
 
 
 def test_工具清单的字段说明与只读注解完整():

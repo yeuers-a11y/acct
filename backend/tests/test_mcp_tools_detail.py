@@ -457,6 +457,94 @@ def test_search_vouchers_year_without_periods_is_empty(db, book, ctx):
     assert any("2031" in n for n in result["notes"])
 
 
+def test_search_vouchers_direction_filters_hit_entries(db, book, make_voucher, ctx):
+    """**方向过滤落在命中分录上**：只留方向匹配的分录，凭证按它们命中。
+
+    没有它的话，「这个科目的借方发生额是多少」只能自己从整张凭证里挑 ——
+    而多腿凭证里挑错一条，金额就差一个数量级。
+    """
+    make_voucher("2026-10-08", dr=[("560207", "12800.00", "10月租金")],
+                 cr=[("1002", "12800.00", "付租金")], posted=True)
+
+    debit = _call(detail.search_vouchers, ctx=ctx, book_id=book.id,
+                  direction="DEBIT", include_entries=True)
+    assert debit["total"] == 1
+    assert [e["direction"] for e in debit["items"][0]["entries"]] == ["DEBIT"]
+    # 凭证合计仍按整张算
+    assert debit["items"][0]["total_credit"] == "12800.00"
+    assert debit["matched_entries"] == 1
+
+    credit = _call(detail.search_vouchers, ctx=ctx, book_id=book.id,
+                    direction="CREDIT", include_entries=True)
+    assert credit["total"] == 1
+    assert [e["direction"] for e in credit["items"][0]["entries"]] == ["CREDIT"]
+
+
+def test_search_vouchers_direction_combines_with_subject_filter(db, book,
+                                                                 make_voucher, ctx):
+    """方向与科目过滤**组合**：要的是「这个科目的贷方」，不是「这个科目或
+    别的科目的贷方」。"""
+    from app.models import Subject
+
+    make_voucher("2026-10-08", dr=[("560207", "12800.00", "10月租金")],
+                 cr=[("1002", "12800.00", "付租金")], posted=True)
+    rent = db.query(Subject).filter_by(
+        book_id=book.id, year=2026, code="560207").one()
+
+    # 租金那条是借方 ⇒ 要贷方的租金 ⇒ 0 张
+    assert _call(detail.search_vouchers, ctx=ctx, book_id=book.id,
+                  subject_ids=[rent.id], direction="CREDIT")["total"] == 0
+    # 要借方的租金 ⇒ 1 张
+    out = _call(detail.search_vouchers, ctx=ctx, book_id=book.id,
+                subject_ids=[rent.id], direction="DEBIT")
+    assert out["total"] == 1
+
+
+def test_search_vouchers_subject_keyword_hit_is_readable(db, book, make_voucher,
+                                                         ctx):
+    """按科目查不到时要说清**命中了哪几个科目**、以及下一步怎么找。
+
+    命中科目却 0 凭证，长得跟「今年没有这笔业务」一模一样 —— 没有指路的 0
+    会被直接读成「没有业务」。
+    """
+    make_voucher("2026-10-08", dr=[("560207", "12800.00", "10月租金")],
+                 cr=[("1002", "12800.00", "付租金")], posted=True)
+
+    out = _call(detail.search_vouchers, ctx=ctx, book_id=book.id,
+                subject_keyword="租赁")
+    notes = " ".join(out["notes"])
+    assert "560207" in notes, notes          # 命中的科目要说出来
+    assert out["total"] == 1
+
+    empty = _call(detail.search_vouchers, ctx=ctx, book_id=book.id,
+                   subject_keyword="折旧")
+    notes = " ".join(empty["notes"])
+    assert empty["total"] == 0
+    assert "560210" in notes, notes           # 命中的科目还是要说出来
+    assert "keyword" in notes, notes          # 指路：改用 keyword 搜凭证文字
+
+
+# --------------------------------------------------------------------- 月度明细
+
+
+def test_monthly_detail_gives_subject_totals_over_all_pages(db, book,
+                                                            make_voucher, ctx):
+    """**逐科目合计覆盖全部命中分录，不受分页影响** —— 明细表自带合计行，
+    调用方不用翻页自己加总。"""
+    for day in ("2026-10-01", "2026-10-02", "2026-10-03"):
+        make_voucher(day, dr=[("560207", "100.00", f"{day}租金")],
+                     cr=[("1002", "100.00", "付租金")], posted=True)
+
+    out = _call(detail.monthly_detail, ctx=ctx, book_id=book.id,
+                period_code="2026-10", code_prefix="5602", page_size=1)
+    assert out["total"] == 3
+    assert len(out["rows"]) == 1              # 本页只有一条
+    totals = {row["subject_code"]: row for row in out["subject_totals"]}
+    assert totals["560207"]["entries"] == 3
+    assert totals["560207"]["debit"] == "300.00"
+    assert totals["560207"]["credit"] == "0.00"
+
+
 # --------------------------------------------------------------------- 科目余额表
 
 

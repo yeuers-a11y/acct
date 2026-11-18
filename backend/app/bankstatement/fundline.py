@@ -30,7 +30,9 @@ CHAIN_OK = "OK"
 CHAIN_BROKEN = "BROKEN"
 CHAIN_UNVERIFIABLE = "UNVERIFIABLE"
 
-_ZERO = Decimal("0")
+# 零值写两位小数：汇总金额一律是**两位小数字符串**，空账户的
+# 「0」与「0.00」在下游不是同一个口径（``str(Decimal("0"))`` 是 "0"）。
+_ZERO = Decimal("0.00")
 _SERIAL_RE = re.compile(r"^[A-Za-z0-9-]{6,}$")
 _CHAIN_BREAK_KINDS = {
     "BALANCE_GAP", "OPENING_MISMATCH", "CLOSING_MISMATCH", "BOUNDARY_GAP",

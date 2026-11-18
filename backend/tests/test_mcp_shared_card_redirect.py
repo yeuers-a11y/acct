@@ -163,6 +163,38 @@ def test_插件不可用时退回单科目口径(ctx, db, book, account, monkeyp
     assert out["source_kind"] == "ACCOUNT"
 
 
+def test_共享卡的has_statement由插件给出(ctx, db, book, account, monkeypatch):
+    """共享卡的对账单状态**不是 null**：插件的 /cards 每张卡带 summary
+    （最近一份对账单），agent 不用逐卡补查。"""
+    def _plugin(route, params=None):
+        assert route == "/cards", route
+        card = dict(CARD, members=[dict(CARD["members"][0], book_id=book.id)])
+        card["summary"] = {"statement_id": 3, "period_start": "2026-07-01",
+                           "period_end": "2026-07-31", "row_count": 12,
+                           "assigned": 12, "pending": 0}
+        return {"cards": [card]}
+
+    monkeypatch.setattr(sharedcard, "_call", _plugin)
+    out = _call(detail.list_fund_sources, ctx=ctx, book_id=book.id)
+    card = next(item for item in out["sources"] if item["kind"] == "SHARED_CARD")
+    assert card["has_statement"] is True
+    assert card["statement_note"] == "已导入对账单"
+
+
+def test_共享卡没有对账单时说未导入(ctx, db, book, account, monkeypatch):
+    def _plugin(route, params=None):
+        assert route == "/cards", route
+        card = dict(CARD, members=[dict(CARD["members"][0], book_id=book.id)])
+        card["summary"] = {}
+        return {"cards": [card]}
+
+    monkeypatch.setattr(sharedcard, "_call", _plugin)
+    out = _call(detail.list_fund_sources, ctx=ctx, book_id=book.id)
+    card = next(item for item in out["sources"] if item["kind"] == "SHARED_CARD")
+    assert card["has_statement"] is False
+    assert card["statement_note"] == "未导入对账单"
+
+
 def test_资金源清单不再单列卡成员的科目(ctx, db, book, account, monkeypatch):
     monkeypatch.setattr(sharedcard, "_call", _fake_plugin(book.id))
 

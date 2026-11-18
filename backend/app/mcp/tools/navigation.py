@@ -163,20 +163,6 @@ def _carry_forward_period_ids(db, book_id: int) -> set[int]:
     return {row[0] for row in db.execute(stmt).all()}
 
 
-def _subject_counts_by_year(db, book_id: int) -> dict[int, int]:
-    """各年度的科目表科目数。"""
-    from sqlalchemy import func, select
-
-    from app.models import Subject
-
-    rows = db.execute(
-        select(Subject.year, func.count(Subject.id))
-        .where(Subject.book_id == book_id)
-        .group_by(Subject.year)
-    ).all()
-    return {int(year): int(count) for year, count in rows}
-
-
 def _available_templates(db, book_id: int) -> list[dict[str, Any]]:
     """这个账套实际可用的报表模板。
 
@@ -228,6 +214,24 @@ def _year_progress(db, book_ids: list[int]) -> dict[int, list[dict]]:
             row["posted_vouchers"] = posted
             row["unposted_vouchers"] = total - posted
     return progress
+
+
+def _init_brief(state: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
+    """初始化进度只留 MCP 要用的五项（2026-11-18 瘦身）。
+
+    HTTP 初始化向导的 UI 状态（两个时刻的时间戳、科目来源码、
+    can_import_subjects / can_keep_chart）与「初始化完没完」这个问题无关 ——
+    16 本账 × 4 个字段 ≈ 4,000 字，而 list_books 是几乎每次会话都要调的工具。
+    """
+    if not state:
+        return None
+    return {
+        "year": state.get("year"),
+        "subjects_ready": bool(state.get("subjects_ready")),
+        "openings_ready": bool(state.get("openings_ready")),
+        "opening_count": state.get("opening_count") or 0,
+        "subject_count": state.get("subject_count") or 0,
+    }
 
 
 # --------------------------------------------------------------------- 工具
@@ -300,7 +304,7 @@ def list_books(ctx: Context) -> ListBooksResult:
             "start_year": book.start_year,
             "latest_year": years[-1]["year"] if years else book.start_year,
             "years": years,
-            "init": inits.get(book.id),
+            "init": _init_brief(inits.get(book.id)),
         })
     tc.count(len(items))
     return envelope(ListBooksResult, 
@@ -308,10 +312,9 @@ def list_books(ctx: Context) -> ListBooksResult:
         notes=[
             "只列出当前令牌绑定用户被授权的账套；授权每次调用都重新查，"
             "用户那边撤授权后，下一次调用就看不到这本账了。",
-            "years[] 是按年度的结账进度：total 是该年的期间总数、closed 是已结账期数、"
-            "carried=true 表示该年已全部结完。",
-            "init 是该账套当前在记那一年的初始化进度（两步：定科目、录期初）。",
-            "latest_year 是账套最近一个有会计期间的年度；一本账还没有期间时退回启用年度。",
+            "years[] 是该账各年度的结账进度（total 期间总数 / closed 已结账期数 / "
+            "carried 是否已全部结完）；init 是当前在记那一年的初始化进度"
+            "（subjects_ready 定科目 / openings_ready 录期初）。",
         ],
         items=items,
         total=len(items),
@@ -330,13 +333,11 @@ def list_periods(ctx: Context, book_id: BookId) -> ListPeriodsResult:
     periods = all_periods(db, book_id)
     totals, posted = _voucher_counts(db, book_id, periods)
     carry_periods = _carry_forward_period_ids(db, book_id)
-    subject_counts = _subject_counts_by_year(db, book_id)
     items = []
     for period in periods:
         item = period_dict(period, vouchers=totals.get(period.id, 0),
                            posted=posted.get(period.id, 0))
         item["has_carry_forward"] = period.id in carry_periods
-        item["subject_count"] = subject_counts.get(period.year, 0)
         items.append(item)
     tc.count(len(items))
     return envelope(ListPeriodsResult, 
@@ -348,7 +349,6 @@ def list_periods(ctx: Context, book_id: BookId) -> ListPeriodsResult:
             "has_carry_forward=true 表示该期有损益结转凭证 —— 它把损益余额搬到"
             "「本年利润」，聚合收入/费用时通常要排除（多个工具的金额口径"
             "都受它影响）。",
-            "subject_count 是该期所属年度的科目表科目数。",
         ],
         book_id=book.id,
         items=items,
@@ -400,24 +400,32 @@ def find_subjects(
     want_direction = _normalize_direction(direction)
 
     def _matches(row) -> bool:
-        """本次的命中判据（查空提示要按同一判据复查别的年度）。"""
+        """命中判据（编码精确 + 关键字模糊匹配编码与科目名）。"""
         if exact_code and (row.code or "").strip() != exact_code.strip():
             return False
         return match_keyword(row, keyword)
 
-    matched = []
-    for row in rows:
+    def _passes(row) -> bool:
+        """命中 **+ 本次的其它过滤条件**。
+
+        **查空提示必须按同一套判据复查别的年度**：只按关键字复查，
+        会在只传 ``exact_code`` 时（keyword 为空，``match_keyword`` 恒真）
+        说出「别的年度有」而其实没有，也会把被 only_leaf 等条件滤掉的行
+        算成「存在」—— 提示反而把 agent 引向查不到的地方。
+        """
         if not _matches(row):
-            continue
+            return False
         if want_category and row.category != want_category:
-            continue
+            return False
         if want_direction and row.direction != want_direction:
-            continue
+            return False
         if only_leaf and not row.is_leaf:
-            continue
+            return False
         if active_only and not row.active:
-            continue
-        matched.append(row)
+            return False
+        return True
+
+    matched = [row for row in rows if _passes(row)]
 
     total = len(matched)
     current_page = clamp_page(page)
@@ -436,10 +444,6 @@ def find_subjects(
         f"科目表按 {resolved_year} 年度取"
         + ("（未指定年度，取的是该账套当前在记的那一年）" if year is None
            else "（按入参指定）"),
-        "同一编码在不同年度是两行、两个 id；跨年请显式指定 year，"
-        "拿错年度的 id 去查会被挡下（回 bad_request 并指出该 id 属于哪一年），"
-        "不会静默返回空。",
-        "keyword 同时匹配科目编码与科目名（大小写不敏感），一次可命中多个科目。",
         f"共命中 {total} 个科目，本次返回第 {current_page} 页（每页最多 {size} 个）。",
     ]
     if not rows:
@@ -457,12 +461,15 @@ def find_subjects(
             if y == resolved_year:
                 continue
             for row in subjects_of(db, book_id, y, include_inactive=True):
-                if _matches(row):
+                if _passes(row):
                     other.append(y)
                     break
         if other:
+            # 文案按实际入参说「编码」还是「关键字」—— 只查 exact_code 时
+            # 说「关键字」会让 agent 以为传错了参数。
+            what = "编码" if exact_code else "关键字"
             hint = (f"本次查的是 {resolved_year} 年度科目表，没有命中；"
-                    f"但同样的关键字在 {'、'.join(str(y) for y in other)} 年的"
+                    f"但同样的{what}在 {'、'.join(str(y) for y in other)} 年的"
                     f"科目表里存在 —— 科目表每个会计年度各有一份，请显式指定 year。")
 
     return envelope(FindSubjectsResult, 
@@ -498,7 +505,10 @@ def accounting_context(ctx: Context, book_id: BookId) -> AccountingContextResult
     progress = {row["year"]: row
                 for row in _year_progress(db, [book_id]).get(book_id, [])}
     year_rows: list[dict[str, Any]] = []
-    for year in years:
+    # **按年度升序** —— 与 list_books 的 years[] 同一顺序（同一份实现算的，
+    # 方向也要一样）：两个工具给同一组年度、方向相反，agent 对着看会以为
+    # 数据对不上。
+    for year in sorted(years):
         subjects = subjects_of(db, book_id, year)
         row = dict(progress.get(year) or {
             "year": year, "total": 0, "closed": 0, "vouchers": 0,
@@ -537,24 +547,15 @@ def accounting_context(ctx: Context, book_id: BookId) -> AccountingContextResult
     return envelope(AccountingContextResult, 
         caliber="context",
         notes=[
-            f"「今年」指这个账套当前在记的那一个会计年度（{current_year}），"
-            "不是服务器日历年 —— 账是账套的属性。",
-            "current_period 是当前在记的那一期；账上一张凭证都没有时取最后一个期间，"
-            "所以「还没有凭证」不等于「没有当前期」。",
-            "latest_closed_period 是最近一期已结账的期间；还没结过账时为 null。",
-            "cash_subjects 只含现金类科目（编码前缀 1001 库存现金 / 1002 银行存款 / "
-            "1012 其他货币资金），取的是当前年度的科目表。",
-            "templates 按“用户模板优先”排序：builtin=false 的是账套自定义模板，"
-            "应优先使用；同 code 的账套副本已经顶替内置基线，列表里不会重复。"
-            "调用 render_report 时优先传 template_id，不要只凭内置 template_code 猜。",
+            "current_period 是当前在记的那一期（账上一张凭证都没有时取最后一个期间 —— "
+            "「还没有凭证」不等于「没有当前期」）；latest_closed_period 是最近一期"
+            "已结账的期间，还没结过账时为 null。",
             "years[] 里 posted_vouchers / unposted_vouchers 给出**记账进度**："
-            "unposted_vouchers > 0 ⇒ 这一年的账还没记完。取数工具默认**已含**"
-            "未记账凭证（这些数就是它们带来的）；只有显式传 "
-            "include_unposted=false 时才只看已记账的那一部分。",
-            "years[] 只列**有科目表**的年度；每行的年度进度（total 期间总数、"
-            "closed 已结账期数、vouchers 凭证数、carried 是否已全部结完）与 "
-            "list_books 的年度进度**同一口径**（同一份实现算出来的）；"
-            "subject_count 是该年的科目数。",
+            "unposted_vouchers > 0 ⇒ 这一年的账还没记完；取数工具默认**已含**"
+            "未记账凭证（要只看已记账传 include_unposted=false）。",
+            "templates 按“用户模板优先”排序：builtin=false 的是账套自定义模板，"
+            "应优先使用；调用 render_report 时优先传 template_id，"
+            "不要只凭内置 template_code 猜。",
         ],
         book={
             "id": book.id,

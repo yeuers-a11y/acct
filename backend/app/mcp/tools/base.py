@@ -89,16 +89,13 @@ Year = Annotated[Optional[int], Field(
 RequiredYear = Annotated[int, Field(
     description="会计年度，必须显式指定")]
 IncludeUnposted = Annotated[bool, Field(
-    description="是否把**未记账**凭证也纳入统计；默认 true（含未记账）—— "
-                "当期通常还没结账，未记账凭证是常态，第一次调用就该拿到完整事实，"
-                "不必再补传参数重来一次。要只看已记账传 false。"
-                "返回体 coverage.posting 与 coverage.unposted_vouchers 始终标明"
-                "这次实际纳入了哪一边；已结账的期间没有未记账凭证（结账会先把"
-                "它们记上），开关在那里无差别")]
+    description="是否纳入**未记账**凭证；默认 true（含未记账）。本次实际纳入了"
+                "哪一边，看返回体的 coverage.posting 与 coverage.unposted_vouchers。"
+                "为什么默认含（当期未记账是常态），见服务端说明")]
 Page = Annotated[int, Field(
     description="页码，从 1 开始；小于 1 会被夹到 1")]
 PageSize = Annotated[Optional[int], Field(
-    description="每页条数；超过服务端上限会被夹住，不会报错")]
+    description="每页条数；不传时按 50，超过服务端上限会被夹住，不会报错")]
 
 #: 所有工具都是只读、幂等、无外网副作用。协议级注解比在 description 里写
 #: “只读”更可靠：客户端会据此决定是否弹写操作确认。
@@ -397,9 +394,10 @@ def _output_model_of(fn: Callable[..., Any]) -> Optional[type[BaseModel]]:
 
     **为什么工具模块不许写 ``from __future__ import annotations``** ——
     有了那条，返回标注会变成字符串，这里就认不出来（`isinstance(ann, type)`
-    为假）。认出来是**必须的**：出错时我们要按这个模型拼一个**符合
-    outputSchema** 的结构体回给客户端，否则严格的客户端会抛协议错
-    ``-32602``，把真正的异常吞掉（见 ``errors.McpError.to_result``）。
+    为假）。认出来是**必须的**：出错时我们要按这个模型拼一份**结构对得上**
+    的回执（统一信封；见 ``errors.McpError.to_result``）。outputSchema 自
+    2026-11-18 起不再随 ``tools/list`` 发布，但出参模型仍是运行时校验
+    与 ``structuredContent`` 的唯一契约。
 
     字符串标注仍然尽量还原（``get_type_hints``），但还原不了就返回
     ``None`` —— 那时错误回执退回**基类契约** ``McpResult`` 拼（仍是一份
@@ -431,8 +429,8 @@ def mcp_tool(*, name: str, description: str = ""):
     装饰器做四件事：
 
     * 兜住异常 ⇒ 翻成 ``CallToolResult(is_error=True)`` + 结构化 payload；
-    * **按出参模型拼错误回执**，让 ``structuredContent`` 仍然符合
-      ``outputSchema``（不然客户端只报 ``-32602``，真正的异常看不见）；
+    * **按出参模型拼错误回执**，让 ``structuredContent`` 仍是统一信封
+      （outputSchema 已不发布，但出参模型仍是运行时契约；见 ``errors``）；
     * 开/关数据库会话、写读取审计；
     * 保留原函数的签名与注解（``functools.wraps``），让 SDK 生成出正确的
       JSON Schema。

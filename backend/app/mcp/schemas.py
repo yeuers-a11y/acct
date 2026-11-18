@@ -85,12 +85,11 @@ class McpResult(BaseModel):
     #: 出错的结构化回执。**成功时恒为 null**。
     #:
     #: 为什么要把它**声明**在出参模型里（而不是只在出错时才塞进字典）：
-    #: MCP 客户端会拿工具声明的 ``outputSchema`` 去校验 ``structuredContent``。
-    #: 出错时服务端回的那个结构体（``code`` / ``message``）如果不满足这个
-    #: schema，严格的客户端会直接抛协议错 ``-32602``（"missing required
-    #: property 'caliber'"）—— **真正的错误原因被吞掉，agent 只看到一句
-    #: 「结构不匹配」**。所以出错时回的那个结构体也必须符合本 schema：
-    #: 必填字段补上类型对得上的占位值，错误本身放在 ``error`` 里。
+    #: 出参模型是运行时校验与 ``structuredContent`` 的唯一契约（outputSchema
+    #: 自 2026-11-18 起不再随 ``tools/list`` 发布，见 ``server.py`` 的
+    #: ``AcctMCPServer``）；出错时回的那个结构体也必须符合本模型 —— 必填
+    #: 字段补上类型对得上的占位值，错误本身放在 ``error`` 里。退回
+    #: ``{code, message}`` 会让按模型对账的客户端与测试直接判不合规。
     error: Optional[dict[str, Any]] = Field(
         default=None,
         description=("出错的结构化回执：{code, message, detail}；成功时为 null。"
@@ -184,19 +183,19 @@ class YearProgress(_Row):
 
 
 class BookInit(_Row):
-    """账套的初始化进度（两步：定科目、录期初）。"""
+    """账套的初始化进度（两步：定科目、录期初）。
 
-    book_id: int = Field(description="账套 id")
+    **只留 MCP 要用的五项**（2026-11-18 瘦身）：向导 UI 状态（两个时刻
+    时间戳、科目来源码、can_import_subjects / can_keep_chart）与「初始化
+    完没完」这个问题无关 —— 那四个字段 × 16 本账 ≈ 4,000 字，而
+    list_books 是几乎每次会话都要调的工具。
+    """
+
     year: int = Field(description="当前在记的那一年度")
     subjects_ready: bool = Field(description="科目是否已确定")
-    subjects_at: Optional[str] = Field(default=None, description="科目确定的时刻")
-    subjects_source: Optional[str] = Field(default=None, description="科目来源")
-    can_import_subjects: bool = Field(description="是否允许导入科目表")
-    can_keep_chart: bool = Field(description="是否允许保留现有科目表")
     openings_ready: bool = Field(description="期初是否已录完")
-    openings_at: Optional[str] = Field(default=None, description="期初录完的时刻")
-    openings_source: Optional[str] = Field(default=None, description="期初来源")
-    opening_count: int = Field(description="已录期初的科目数")
+    opening_count: int = Field(default=0, description="已录期初的科目数")
+    subject_count: int = Field(default=0, description="该年度的科目表科目数")
 
 
 class BookSummary(_Row):
@@ -235,8 +234,6 @@ class PeriodRow(_Row):
     unposted: int = Field(description="其中未记账的")
     has_carry_forward: bool = Field(
         default=False, description="该期有没有损益结转凭证（结转凭证会影响多个工具的取数口径，见 notes）")
-    subject_count: int = Field(
-        default=0, description="该期所属年度的科目表科目数")
 
 
 class ListPeriodsResult(McpResult):
@@ -442,6 +439,20 @@ class SearchVouchersResult(McpResult):
                     "关键字），所以命中的分录条数与返回的凭证张数不是一回事；"
                     "凭证号/备注命中时整张凭证的分录都计入，摘要命中只计命中行")
 
+    @model_serializer(mode="wrap")
+    def _omit_empty_groups(self, handler):
+        """没传 ``group_by`` 时不输出分组那一组键。
+
+        不传时它们恒为 groups:[] / group_totals:null / group_total:0 … ——
+        每次调用白带约 70 字，还让 agent 以为「分组了但没数据」。
+        """
+        data = handler(self)
+        if not data.get("groups"):
+            for key in ("groups", "group_totals", "group_total",
+                        "group_page", "group_limit"):
+                data.pop(key, None)
+        return data
+
 
 class BalanceRow(_Row):
     """科目余额表的一行。
@@ -554,6 +565,23 @@ class LedgerBalanceResult(McpResult):
         description="紧凑表（format=tsv 时才有）：制表符分隔，首行是列名，"
                     "列由 fields 指定；这时 rows 为空，total 仍是全部行数")
 
+    @model_serializer(mode="wrap")
+    def _omit_empty_period_rows(self, handler):
+        """没按期间展开时不输出逐期那一组键。
+
+        ``table`` 单独判（format=tsv 时它有内容，与逐期无关）；``totals_scope``
+        是本次口径的说明，保留。
+        """
+        data = handler(self)
+        if not data.get("period_rows"):
+            data.pop("period_rows", None)
+            data.pop("period_total", None)
+            if not data.get("group_by_period"):
+                data.pop("group_by_period", None)
+        if data.get("table") is None:
+            data.pop("table", None)
+        return data
+
 
 class MonthlyDetailRow(_Row):
     """月度明细表的一行：某月某张凭证在某个末级科目上的那一条分录。"""
@@ -571,6 +599,23 @@ class MonthlyDetailRow(_Row):
         description="贷方金额（借方分录为 0；红字为负数）")
 
 
+class MonthlySubjectTotal(_Row):
+    """一个末级科目在这个期间里的合计。
+
+    **覆盖全部命中分录，不受分页影响** —— 明细表自带合计行，调用方不用
+    翻页自己加总（122 条分录翻 3 页手加，错没人兜底）。
+    """
+
+    subject_id: int = Field(description="科目 id")
+    subject_code: str = Field(description="科目编码")
+    subject_name: str = Field(description="科目名")
+    entries: int = Field(default=0, description="该科目的命中分录条数")
+    debit: Union[str, float] = Field(
+        description="借方合计（贷方分录为 0；红字为负数）")
+    credit: Union[str, float] = Field(
+        description="贷方合计（借方分录为 0；红字为负数）")
+
+
 class MonthlyDetailResult(McpResult):
     """``monthly_detail`` 的出参：按科目分组的当月凭证明细。"""
 
@@ -583,6 +628,10 @@ class MonthlyDetailResult(McpResult):
     code_prefix: Optional[str] = Field(
         default=None, description="本次按编码前缀取的科目；用 subject_ids 时为 null")
     subject_count: int = Field(default=0, description="本次覆盖的末级科目个数")
+    subject_totals: list[MonthlySubjectTotal] = Field(
+        default_factory=list,
+        description="**逐科目合计**（覆盖全部命中分录，不受分页影响）。"
+                    "明细表自带合计行，不用自己翻页加总")
     total: int = Field(default=0, description="命中分录条数（不是本页条数）")
     page: int = Field(default=1, description="当前页号")
     page_size: int = Field(
@@ -686,17 +735,25 @@ class TrendPoint(_Row):
     income: str = Field(description="本期收入（两位小数的字符串）")
     expense: str = Field(description="本期费用（两位小数的字符串）")
     net: str = Field(description="本期净额 = 收入 − 费用")
-    income_by_category: dict[str, str] = Field(
-        default_factory=dict, description="收入按科目类别分桶")
-    expense_by_category: dict[str, str] = Field(
-        default_factory=dict, description="费用按科目类别分桶")
 
 
 class TrendYoy(_Row):
-    """同比。"""
+    """同比。
+
+    **百分比连着基数一起给**：只有百分比，agent 无法判断 -14.57% 是从 100
+    掉到 85 还是从 10000 掉到 8543 —— 转述给会计时这句话本身就有歧义。
+    """
 
     income_change_pct: Optional[str] = Field(default=None, description="收入同比百分比")
     expense_change_pct: Optional[str] = Field(default=None, description="费用同比百分比")
+    income_current: Optional[str] = Field(
+        default=None, description="本年收入基数（两位小数字符串）")
+    income_previous: Optional[str] = Field(
+        default=None, description="上年收入基数（两位小数字符串）")
+    expense_current: Optional[str] = Field(
+        default=None, description="本年费用基数（两位小数字符串）")
+    expense_previous: Optional[str] = Field(
+        default=None, description="上年费用基数（两位小数字符串）")
 
 
 class TrendBook(_Row):
@@ -814,6 +871,19 @@ class ReportCell(_Row):
         default=None, description="该格的公式；只有 include_formula=true 时返回")
     value: Optional[str] = Field(default=None, description="算出来的值（两位小数的字符串）")
     error: Optional[str] = Field(default=None, description="该格的报错（若有）")
+
+    @model_serializer(mode="wrap")
+    def _omit_empty_formula(self, handler):
+        """没有公式时**不输出这个键**。
+
+        ``include_formula=false`` 时每格都带 ``"formula": null``（33 行 × 8 列
+        = 264 个 null），而 notes 同时写着「本次不返回公式」—— 字段与口径句
+        互相打架，agent 还得逐格判断 null 是不是「公式为空」。
+        """
+        data = handler(self)
+        if data.get("formula") is None:
+            data.pop("formula", None)
+        return data
 
 
 class ReportRow(_Row):
@@ -944,7 +1014,9 @@ class RenderReportResult(McpResult):
         default=None,
         description="报表质量：OK 通过全部校验 / DEGRADED 有校验没过，"
                     "**数字可能不完整或不对**（默认不返回行数据）。"
-                    "出错时为 null —— 那张表压根没渲染出来")
+                    "质量闸拦下（constraint_violation）时顶层也是 DEGRADED、"
+                    "checks 里是原因，与 error.detail 一致；其他错误为 null —— "
+                    "那张表压根没渲染出来")
     checks: ReportChecks = Field(
         default_factory=ReportChecks, description="质量校验明细")
     columns: list[ReportColumn] = Field(
@@ -1007,8 +1079,14 @@ class FundLineRow(_Row):
     purpose: str = Field(default="", description="银行用途/附言")
     counterparty_name: str = Field(default="", description="对方户名")
     counterparty_account: str = Field(default="", description="对方账号")
-    status: str = Field(default="", description="银行流水处理状态：OPEN 待处理 / POSTED 已关联凭证（不代表凭证已记账）/ IGNORED 已忽略 / REVIEW 待复核")
-    before_balance: Optional[str] = Field(default=None, description="交易前余额；共享卡可用")
+    status: str = Field(
+        default="",
+        description="银行流水处理状态：OPEN 待处理 / POSTED 已关联凭证（不代表凭证已记账）/ "
+                    "IGNORED 已忽略 / REVIEW 待复核。**共享卡路径恒为空串**"
+                    "（共享卡银行侧不给这个状态）—— 空串不是「待处理」")
+    before_balance: Optional[str] = Field(
+        default=None,
+        description="交易前余额（**单位元**；共享卡可用，普通账户恒为 null）")
     ownership: str = Field(default="", description="共享卡归属状态：MANUAL/PRESCREENED/UNASSIGNED/CONFLICT")
     owner_book_id: Optional[int] = Field(default=None, description="共享卡归属账套 id")
     owner_name: str = Field(default="", description="共享卡归属账套名")
@@ -1224,6 +1302,11 @@ class AccountLedgerRow(SharedCardLedgerRow):
 class AccountLedgerLineResult(McpResult):
     """``get_account_ledger_line`` 的出参：普通账户的账面侧资金线。"""
 
+    coverage: Optional[Coverage] = Field(
+        default=None,
+        description="本次统计实际覆盖了多少凭证。**有它才分得清「没有账面分录」"
+                    "与「有草稿但被口径排除」**（传 include_unposted=false 时看它）")
+
     book_id: int = Field(description="账套 id")
     book_name: str = Field(default="", description="账套名")
     subject: SubjectRow = Field(description="这个账户对应的科目")
@@ -1255,7 +1338,8 @@ __all__ = [
     "FundSource", "FundSourceListResult",
     "IncomeExpenseTrendResult",
     "LedgerBalanceResult", "ListBooksResult",
-    "ListPeriodsResult", "McpResult", "PeriodBalanceRow",
+    "ListPeriodsResult", "McpResult", "MonthlyDetailResult", "MonthlyDetailRow",
+    "MonthlySubjectTotal", "PeriodBalanceRow",
     "PeriodRow",
     "ProposalOperationRow", "ProposalResult", "ProposalView",
     "RenderReportResult", "ReportCell", "ReportChecks", "ReportColumn",

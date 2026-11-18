@@ -62,9 +62,10 @@ def test_逐笔行带符号余额且与余额表期末逐分相同(db, book, sub
     assert second["aggregate_balance"] == second["book_balance"]
     # 宿主明细账不暴露分录主键 —— 空着，不编一个
     assert first["id"] is None
-    # 普通账户没有人工核对组：恒 false，且 notes 里说清它不表示「从未核对」
+    # 普通账户没有人工核对组：恒 false，且**字段说明**里说清它不表示「从未核对」
+    # （notes 不再复读这条 —— 它在工具描述与字段说明里，重复只会稀释真正的提醒）
     assert first["reconciled"] is False
-    assert any("没有人工核对组" in n for n in out["notes"])
+    assert "没有人工核对组" in AccountLedgerRow.model_fields["reconciled"].description
 
     assert out["periods"] == [{
         "month": "2026-03", "opening": "0.00", "debit": "1000.00",
@@ -128,6 +129,31 @@ def test_未记账分录默认在线上_只看已记账时不在(db, book, subje
     assert posted_only["total"] == 1
     assert posted_only["summary"]["closing"] == "500.00"
     assert any("只含已记账" in n for n in posted_only["notes"])
+
+
+def test_账面线带覆盖度_分得清没有分录与被口径排除(db, book, subjects,
+                                                  make_voucher, principal):
+    """**有草稿但被口径排除**与**真的没有分录**必须分得开。
+
+    窗口取「账套首期至本期」—— 期初/期末本来就依赖这之外的更早发生额，
+    只看本期会把早期草稿藏掉，报出一个错误的 FULL。
+    """
+    account = subjects["1002"]
+    make_voucher("2026-05-05", dr=[("1002", "100.00", "收款")],
+                 cr=[("5001", "100.00", "收入")], posted=False)
+
+    both = call_tool("get_account_ledger_line", principal, book_id=book.id,
+                     subject_id=account.id, period_code="2026-05")
+    assert both["total"] == 1
+    assert both["coverage"]["unposted_vouchers"] == 1
+
+    posted_only = call_tool("get_account_ledger_line", principal, book_id=book.id,
+                            subject_id=account.id, period_code="2026-05",
+                            include_unposted=False)
+    assert posted_only["total"] == 0
+    assert posted_only["coverage"]["excluded_unposted_vouchers"] == 1
+    assert posted_only["coverage"]["completeness"] == "PARTIAL"
+    assert any("没有算进来" in n for n in posted_only["notes"])
 
 
 def test_没有对账单时说清银行侧是空的(db, book, subjects, principal):

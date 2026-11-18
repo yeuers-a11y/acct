@@ -90,10 +90,12 @@ def test_模板引用的科目不存在时默认不出数(db, book, subjects, pr
     detail = error_detail(failure)
     assert detail["quality"] == "DEGRADED"
     assert detail["checks"]["missing_subject_codes"] == ["2232"]
-    # **出错时不能带行数据**，也不能出现 quality=OK 之类的成功默认值 ——
-    # 客户端会把占位值当成「这张表渲染成功了」。
+    # **顶层与 error.detail 说同一件事**（2026-11-18）：质量闸拦下时顶层
+    # quality 与 checks 就是 detail 里那一份，不再是一份空占位
+    # （以前顶层 checks 说「没发现问题」、detail 说「缺 2232」，互相矛盾）。
     payload = failure.result.structured_content
-    assert payload["quality"] is None
+    assert payload["quality"] == "DEGRADED"
+    assert payload["checks"]["missing_subject_codes"] == ["2232"]
     assert payload["rows"] == []
 
 

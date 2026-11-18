@@ -94,7 +94,9 @@ def test_fund_sources_metadata_and_descending_page(db, book, principal):
     assert desc["rows"][0]["balance"] == "900.00"
     assert desc["bank_account_no"] == "62220001"
     assert desc["summary"] == asc["summary"]
-    assert any("不代表" in note and "记账" in note for note in desc["notes"])
+    # 「POSTED 不代表凭证已记账」写在**字段说明**里（notes 不再复读它）
+    status_doc = FundLineRow.model_fields["status"].description
+    assert "不代表" in status_doc and "记账" in status_doc
     assert not {"ownership", "owner_name", "owner_book_id", "reconciled"} & desc["rows"][0].keys()
 
 

@@ -1005,7 +1005,8 @@ def test_期间清单_标出有结转凭证的期间(db, book, make_voucher, adm
     april = next(p for p in out["items"] if p["code"] == "2026-04")
     assert march["has_carry_forward"] is True
     assert april["has_carry_forward"] is False
-    assert march["subject_count"] > 0
+    # 每期行不再重复贴年度科目数（64 行只有 6 个值，accounting_context 已按年给过）
+    assert "subject_count" not in march
 
 
 def test_账套快照_给出每年的记账进度(db, book, make_voucher, principal):

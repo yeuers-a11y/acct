@@ -50,7 +50,10 @@ INSTRUCTIONS = """\
 
 ## 读什么
 
-* 账套、期间、科目的导航信息；
+* **先摸清在哪本账、哪一期、哪个科目**：`list_books`（有哪些账套、各自在记哪一年、
+  初始化到哪一步）→ `list_periods`（这本账有哪些期间、哪些已结账）→
+  `find_subjects`（按编码或名称找科目，**只要末级就传 `only_leaf=true`**）→
+  `accounting_context`（这本账的科目、期间与报表模板一览）；
 * 凭证明细与科目余额；
 * **「钱到底付出去没有」要自己推**：`search_vouchers` 的每条分录带
   `counterparty_cash`（对方是不是现金类科目，判据是编码前缀 1001/1002/1012）。
@@ -136,15 +139,29 @@ agent 能选的**：
   跨年请按 `year` 显式指定，不要把**上一年**的科目 id 传进来 —— 传了会被挡下
   （`bad_request`，错误里直接说明该 id 属于哪一年），不会静默返回空。
 
+## 期间与日期参数：几套写法，别互相串
+
+| 工具 | 期间参数 | 日期参数 |
+|---|---|---|
+| `ledger_balance` / `monthly_detail` / `get_account_ledger_line` | `period_code`（`YYYY-MM`）；区间另加 `from_period_code` | 无 |
+| `search_vouchers` | 无（一次只查一个会计年度） | `date_from` / `date_to`（`YYYY-MM-DD`） |
+| `get_fund_line` | 无 | `from_date` / `to_date`（`YYYY-MM-DD`，**词序与上面相反**） |
+| `get_shared_card_ledger_line` | `month`（`YYYY-MM`） | 无 |
+
+**传错的期间参数会被静默忽略**（多余参数不报错）：给共享卡传 `period_code`
+会变成「全部已导入的期间」；给共享卡传 `include_unposted=false` 也没有效果
+（那个工具恒含未记账，行上 `posted=false` 自己判断）。
+
 ## 看到 0 之前，先看 `coverage`
 
 凡**取凭证金额**的返回体（`search_vouchers` / `ledger_balance` /
-`income_expense_trend` / `render_report`）都带一个 `coverage` 块，
+`monthly_detail` / `income_expense_trend` / `render_report` /
+`get_account_ledger_line`）都带一个 `coverage` 块，
 **读数之前先读它**：
 
 | 字段 | 含义 |
 |---|---|
-| `posting` | 本次取数的记账口径（`POSTED_ONLY` / `POSTED_AND_UNPOSTED`；默认 `POSTED_AND_UNPOSTED`） |
+| `posting` | 本次取数的记账口径（`POSTED_ONLY` / `POSTED_AND_UNPOSTED` / `UNPOSTED_ONLY`；默认 `POSTED_AND_UNPOSTED`） |
 | `posted_vouchers` / `unposted_vouchers` | 区间内已记账 / 未记账的凭证张数（**按期间统计**，不随科目 / 关键字过滤收窄：默认口径下 `unposted_vouchers > 0` 说明这个区间里有草稿，但不一定都在本次结果里） |
 | `excluded_unposted_vouchers` | **因口径被排除**的未记账凭证张数（默认口径下恒为 0；>0 说明这次显式要求了只看已记账） |
 | `excluded_posted_vouchers` | 只查未记账时，**因口径被排除**的已记账凭证张数 |
@@ -200,7 +217,7 @@ agent 能选的**：
 
 ## 出错时怎么读
 
-出错返回的 `structuredContent` **是一份符合该工具 `outputSchema` 的结构体**
+出错返回的 `structuredContent` **是一份统一结构的回执**
 （所以它一定带 `caliber` 与 `notes[]`），错误本身在 `error` 里：
 
 ```json
@@ -240,6 +257,13 @@ agent 能选的**：
 * `search_vouchers` 的 `keyword` **只搜凭证文字**；按科目名找请用
   `subject_keyword`（命中父科目也会展开到末级）。`min_amount`/`max_amount`
   筛的是**单条分录**，按**整张凭证合计**反查请用 `voucher_total_min`/`voucher_total_max`。
+* `exclude_carry_forward` **同名不同默认**：`monthly_detail` 默认 **true**（剔结转），
+  `search_vouchers` / `ledger_balance` 默认 **false**（含结转）—— 同一件事两种口径，
+  统计损益时两者会差出一个结转金额。查损益科目请**显式**传
+  `exclude_carry_forward=true`。
+* **「POSTED」有两个意思**：凭证的 `status=POSTED` 是**已记账**；资金流水行上的
+  `status=POSTED`（`get_fund_line`）是**这条流水已关联到某张凭证**，
+  **与凭证记没记账无关**。两个词别混。
 * `render_report` **默认紧凑**：只返回有值的单元格，列名与列口径在顶层
   `columns[]` 里声明一次（单元格里只有 `col_no` 与值），隐藏行不返回 ——
   要全部单元格传 `include_empty=true`，要隐藏行传 `include_hidden=true`，
@@ -352,6 +376,27 @@ def register_tools(server: MCPServer) -> None:
         pass
 
 
+class AcctMCPServer(MCPServer):
+    """不对外发布 ``outputSchema`` 的 MCP 服务端。
+
+    ``tools/list`` 实测 208KB，其中每个工具的 ``outputSchema`` 合计 155KB
+    （75%）—— 那是 ``schemas.py`` 里字段级长描述在每次连接时的全量副本，
+    而多数客户端并不消费它（agent 看到的是 inputSchema 与 description）。
+    2026-11-18 决策：整体不发。
+
+    **只剥发布面。** ``outputSchema`` 由 SDK 从 ``fn_metadata`` 现算：
+    ``convert_result`` 用它校验回包、拼 ``structuredContent`` —— 那条路
+    不经过这里，回包一个字节不变（见 SDK ``utilities/func_metadata.py``：
+    ``output_schema is not None`` 才走结构化分支）。
+    """
+
+    async def list_tools(self):
+        tools = await super().list_tools()
+        for tool in tools:
+            tool.output_schema = None
+        return tools
+
+
 #: 一次服务实例的构造。**每次调用都新建一个。**
 #:
 #: 为什么不是全局单例：MCP 的 session manager
@@ -363,7 +408,7 @@ def register_tools(server: MCPServer) -> None:
 #: 导入一次模块、各自一份实例），但把这件事做成「每次建一套新的」，
 #: 测试与生产就是同一条路径 —— 而不是两条路径里只有一条被测过。
 def _new_server() -> MCPServer:
-    server = MCPServer(
+    server = AcctMCPServer(
         name="cwq-accounting",
         version="0.1.0",
         instructions=INSTRUCTIONS,

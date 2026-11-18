@@ -65,7 +65,7 @@ from app.accounting.years import subjects_of
 from app.bankstatement import fundline
 from app.bankstatement.caliber import CASH_SUBJECT_PREFIXES
 from app.core.config import settings
-from app.core.voucher_no import seq_of
+from app.core.voucher_no import seq_expr, seq_of
 from app.ledger.engine import display_side
 from app.ledger.queries import (
     balance_sheet_of_accounts,
@@ -187,6 +187,8 @@ _DESC_SEARCH = (
     "把它查全，再把 `version` 原样带进提案的 expected_version。"
     "传 entries_filter=match_only 时，分录只给命中过滤条件的那几条（同一张"
     "凭证的合计仍按整张算）。"
+    "**exclude_carry_forward 在本工具默认「含」结转**，与 monthly_detail 默认"
+    "「剔除」相反 —— 统计收入/费用要显式传 exclude_carry_forward=true。"
 )
 
 _DESC_BALANCE = (
@@ -460,8 +462,9 @@ def _fetch_all_matching(db, book_id, subject_ids, *, from_period, to_period,
                         date_from, date_to, status, keyword, min_amount,
                         max_amount, sort,
                         exclude_carry_forward=False,
-                        voucher_total_min=None, voucher_total_max=None) -> list[Voucher]:
-    """取**全部**命中的凭证（透视用），带上限闸门。
+                        voucher_total_min=None, voucher_total_max=None,
+                        limit_hint="透视") -> list[Voucher]:
+    """取**全部**命中的凭证（透视与方向过滤用），带上限闸门。
 
     **为什么不能只聚合当前这一页。** ``group_by`` 要回答的是
     「2025 年电费一共多少」——那是**整批**命中凭证的合计。拿当前页（默认
@@ -483,7 +486,7 @@ def _fetch_all_matching(db, book_id, subject_ids, *, from_period, to_period,
         page=1, page_size=limit, sort=sort)
     if total > len(rows):
         raise McpBadRequest(
-            f"这个区间里命中的凭证有 {total} 张，超过透视上限 "
+            f"这个区间里命中的凭证有 {total} 张，超过{limit_hint}上限 "
             f"{limit} 张；请缩小日期范围或加上科目过滤后重试")
     return rows
 
@@ -869,6 +872,13 @@ def search_vouchers(
                     "——同一金额常在多张凭证里重复，这是与单条分录金额不同的口径")] = None,
     voucher_total_max: Annotated[Optional[Union[str, Decimal]], Field(
         description="**整张凭证**借方合计的上界（元）")] = None,
+    direction: Annotated[Optional[str], Field(
+        description="只看**命中分录**的方向：DEBIT 借方 / CREDIT 贷方；不传＝不限方向。"
+                    "命中分录＝方向匹配**且**命中其它过滤（科目 / 金额 / 摘要）的"
+                    "分录；凭证按「有没有命中分录」来命中。与科目、金额过滤自由组合。"
+                    "传了它，include_entries 返回的分录**只给方向匹配的那些**"
+                    "（凭证合计仍按整张算）。",
+        json_schema_extra={"enum": ["DEBIT", "CREDIT", None]})] = None,
     sort: Annotated[str, Field(
         description="排序：date_desc 日期倒序 / date_asc 日期正序 / no_asc 凭证号正序 / no_desc 凭证号倒序",
         json_schema_extra={"enum": [
@@ -935,6 +945,7 @@ def search_vouchers(
       ``false``（默认），避免把整页分录塞进 agent 上下文。
     * ``entries_filter`` —— ``match_only`` 时只给命中科目/金额/摘要的那几条
       分录；默认 ``all`` 给整张凭证的全部分录。
+    * ``direction`` —— 只看**命中分录**的方向（``DEBIT`` / ``CREDIT``）。
     """
     tc = current_tool_context(ctx)
     book = require_book(tc, book_id)
@@ -975,21 +986,9 @@ def search_vouchers(
             "本次**只读未记账凭证**（你传了 status=UNPOSTED，它优先于 "
             "include_unposted）；这些凭证还没过账，金额是「记账后的预计数」，"
             "不是「已入账数」。要把已记账的也读进来：传 status=ALL 或去掉 status。")
-    # **把「按年查询」这件事说清楚**（审查 L-27）：``mcp_max_range_months``
-    # 那条闸只约束跨期查询；本工具的窗口已经被年度夹住（最多 12 个月），
-    # 天然比那条闸更严。不说清楚，agent 会以为那条闸没生效。
     notes.append(
-        f"本次查询按年度取数（窗口已夹在 {resolved_year} 年内，最多 12 个月）；"
-        "跨期查询的区间上限（mcp_max_range_months）只约束可跨年的工具，"
-        "按年查询天然比它更严。")
-    notes.append(
-        "keyword 只搜凭证号、备注与分录摘要，不搜科目名 —— 按科目名找请用 "
-        "subject_keyword。")
-    notes.append(
-        "min_amount/max_amount 筛的是单条分录的金额，voucher_total_min/"
-        "voucher_total_max 筛的是**整张凭证借方合计**；matched_entries 给出"
-        "**命中过滤条件的分录条数**（与返回的凭证张数不是一回事：一张凭证里"
-        "可能只有一条分录命中）。")
+        "matched_entries 是**命中过滤条件的分录条数**（与返回的凭证张数不是"
+        "一回事：一张凭证里可能只有一条分录命中）。")
     if include_entries and entries_filter == "match_only":
         notes.append(
             "本次返回的是**命中过滤条件的分录**（entries_filter=match_only），"
@@ -998,9 +997,6 @@ def search_vouchers(
         notes.append(
             "本次返回了完整分录。" if include_entries else
             "本次只返回凭证头和合计；需要逐条分录请传 include_entries=true。")
-    notes.append(
-        "金额单位是元（两位小数字符串）；负数是红字，凭证合计按「红字算到"
-        "对面」的口径。")
 
     sort = check_enum(sort, ("date_desc", "date_asc", "no_asc", "no_desc"), "sort")
     group_key = None
@@ -1035,6 +1031,16 @@ def search_vouchers(
         raise McpBadRequest("voucher_total_min 不能大于 voucher_total_max")
     entries_filter = check_enum(
         entries_filter, ("all", "match_only"), "entries_filter")
+    if direction is not None:
+        direction = str(direction).strip().upper()
+        if direction not in ("DEBIT", "CREDIT"):
+            raise McpBadRequest(
+                "direction 只能是 DEBIT（借方）/ CREDIT（贷方）；不传＝不限方向。")
+        notes.append(
+            f"direction={direction}：本次只保留方向匹配"
+            f"（{'借方' if direction == 'DEBIT' else '贷方'}）的**命中分录** —— "
+            "凭证按「有没有这样的命中分录」来命中；include_entries 时也只列方向"
+            "匹配的分录，凭证合计仍按整张算。")
 
     # **显式日期区间不许被年度窗口悄悄夹窄**（2026-11-07 评估 P0-2）。
     #
@@ -1141,9 +1147,13 @@ def search_vouchers(
                 "命中任何科目，本次只按 subject_ids 过滤。")
         else:
             ids = sorted(set(ids) | {s.id for s in matched})
+            # **命中的科目要说出来**：只给「命中 3 个科目」的话，agent 不知道
+            # 命中的是哪几个 —— 「按科目查不到」这件事要能被人核对。
+            listed = ("" if len(matched) > 10 else
+                      "：" + "、".join(f"{s.code} {s.name}" for s in matched))
             notes.append(
                 f"subject_keyword「{kw}」命中 {len(matched)} 个科目，"
-                "已并入科目过滤。")
+                f"已并入科目过滤{listed}。")
 
     # **父科目自动展开到末级。** 凭证只挂末级科目，拿父科目 id 直接查必然是
     # 0 条 —— 而 `total: 0` 与「这个月没有发生额」在返回体里长得一模一样。
@@ -1155,49 +1165,7 @@ def search_vouchers(
                 f"{len(leaves)} 个末级科目（凭证只挂末级科目）。")
         ids = leaves
 
-    rows, total = query_vouchers(
-        db, book_id, from_period=from_period, to_period=to_period,
-        date_from=d_from, date_to=d_to, status=status_filter,
-        keyword=keyword, min_amount=min_amt, max_amount=max_amt,
-        subject_ids=ids or None,
-        voucher_total_min=total_min, voucher_total_max=total_max,
-        subject_id=None, exclude_carry_forward=exclude_carry_forward,
-        page=page, page_size=page_size, sort=sort)
-
-    period_of = _period_map(db, [v.period_id for v in rows])
-    subject_of = _subject_map(
-        db, [e.subject_id for v in rows for e in v.entries])
-
-    # **透视用的全量集合**。group_by 要的是「这一整批命中凭证」的汇总，
-    # 不是当前这一页 —— 否则「2025 年电费一共多少」会被分页切成前 50 张。
-    #
-    # **结转凭证的剔除已经在 SQL 层做过了**（``exclude_carry_forward`` 传给了
-    # ``query_vouchers``），所以这里拿到的集合已经不含结转凭证，不再二次过滤。
-    group_vouchers = rows
-    if group_key is not None:
-        group_vouchers = _fetch_all_matching(
-            db, book_id, ids, from_period=from_period, to_period=to_period,
-            date_from=d_from, date_to=d_to, status=status_filter,
-            keyword=keyword, min_amount=min_amt, max_amount=max_amt, sort=sort,
-            exclude_carry_forward=exclude_carry_forward,
-            voucher_total_min=total_min, voucher_total_max=total_max)
-
-    # **命中过滤条件的分录条数**：跨全部分页统计，并复用与查询相同的
-    # 凭证级/分录级过滤。以前只数当前页、且只按金额过滤，会把关键字或科目
-    # 命中说成一个偏大的数。
-    matched_entries = _matched_entry_count(
-        db, book_id, ids, from_period=from_period, to_period=to_period,
-        date_from=d_from, date_to=d_to, status=status_filter,
-        keyword=keyword, min_amount=min_amt, max_amount=max_amt,
-        exclude_carry_forward=exclude_carry_forward,
-        voucher_total_min=total_min, voucher_total_max=total_max)
-
-    items = []
-    match_only = include_entries and entries_filter == "match_only"
-    if match_only:
-        notes.append(
-            "entries_filter=match_only：每张凭证只列出命中科目/金额/摘要过滤的"
-            "分录；total_debit/total_credit 与 counterparty_cash 仍按**整张凭证**算。")
+    id_set = set(ids)
 
     def _entry_matches(entry: Entry, voucher: Voucher) -> bool:
         """这条分录要不要在 match_only 下输出。
@@ -1210,7 +1178,12 @@ def search_vouchers(
         「凭证命中了、entries 却空着」。
 
         凭证号/备注命中时整张凭证的分录都算（那是凭证级命中，不是分录级）。
+
+        **方向是硬条件**：传了 direction 就只留方向匹配的分录 —— 凭证按
+        「有没有这样的分录」命中，返回的分录也只给这些，两处用同一个判据。
         """
+        if direction is not None and entry.direction != direction:
+            return False
         if keyword:
             like = str(keyword).casefold()
             if (like in (voucher.voucher_no or "").casefold()
@@ -1226,11 +1199,84 @@ def search_vouchers(
         if keyword and like in (entry.summary or "").casefold():
             hit = True
         if not (ids or min_amt is not None or max_amt is not None or keyword):
-            # 一个条件都没有 ⇒ 没有「命中」可言，全给。
+            # 别的条件都没有 ⇒ 方向匹配就算命中（方向是唯一条件时）。
             return True
         return hit
 
-    id_set = set(ids)
+    rows, total = query_vouchers(
+        db, book_id, from_period=from_period, to_period=to_period,
+        date_from=d_from, date_to=d_to, status=status_filter,
+        keyword=keyword, min_amount=min_amt, max_amount=max_amt,
+        subject_ids=ids or None,
+        voucher_total_min=total_min, voucher_total_max=total_max,
+        subject_id=None, exclude_carry_forward=exclude_carry_forward,
+        page=page, page_size=page_size, sort=sort)
+
+    # **整批命中凭证**：透视与方向过滤都要它（透视要的是全部命中的合计，
+    # 方向过滤要按方向数出准确的总张数）。
+    #
+    # **结转凭证的剔除已经在 SQL 层做过了**（``exclude_carry_forward`` 传给了
+    # ``query_vouchers``），所以这里拿到的集合已经不含结转凭证，不再二次过滤。
+    full_set: Optional[list[Voucher]] = None
+    if direction is not None or group_key is not None:
+        full_set = _fetch_all_matching(
+            db, book_id, ids, from_period=from_period, to_period=to_period,
+            date_from=d_from, date_to=d_to, status=status_filter,
+            keyword=keyword, min_amount=min_amt, max_amount=max_amt, sort=sort,
+            exclude_carry_forward=exclude_carry_forward,
+            voucher_total_min=total_min, voucher_total_max=total_max,
+            limit_hint="方向过滤" if direction is not None else "透视")
+
+    # **方向过滤**：只留方向匹配的命中分录所在的凭证，凭证按这些分录命中
+    # （与 ``_entry_matches`` 同一判据 —— 两处用不同判据会出现「凭证命中了
+    # 但一条分录都没给」）。
+    hit_set = full_set
+    if direction is not None:
+        hit_set = [voucher for voucher in full_set
+                   if any(_entry_matches(entry, voucher)
+                          for entry in voucher.entries)]
+        total = len(hit_set)
+        start = (page - 1) * page_size
+        rows = hit_set[start:start + page_size]
+
+    if total == 0 and ids:
+        # **「按科目查不到」要说清下一步**：科目上确实没有这笔业务，还是
+        # 找错了地方 —— 没有指路的 0 会被读成「今年没有这笔业务」。
+        notes.append(
+            "这些科目上在当前筛选条件下没有任何凭证；要按凭证摘要里的业务找，"
+            "请改用 keyword 搜凭证文字。")
+
+    period_of = _period_map(db, [v.period_id for v in rows])
+    subject_of = _subject_map(
+        db, [e.subject_id for v in rows for e in v.entries])
+
+    group_vouchers = rows
+    if group_key is not None:
+        group_vouchers = hit_set
+
+    # **命中过滤条件的分录条数**：跨全部分页统计，并复用与查询相同的
+    # 凭证级/分录级过滤。以前只数当前页、且只按金额过滤，会把关键字或科目
+    # 命中说成一个偏大的数。
+    if direction is not None:
+        # 方向过滤下整批命中凭证已经在手上了，直接数 —— 与返回的分录同一判据。
+        matched_entries = sum(
+            1 for voucher in hit_set for entry in voucher.entries
+            if _entry_matches(entry, voucher))
+    else:
+        matched_entries = _matched_entry_count(
+            db, book_id, ids, from_period=from_period, to_period=to_period,
+            date_from=d_from, date_to=d_to, status=status_filter,
+            keyword=keyword, min_amount=min_amt, max_amount=max_amt,
+            exclude_carry_forward=exclude_carry_forward,
+            voucher_total_min=total_min, voucher_total_max=total_max)
+
+    items = []
+    match_only = include_entries and entries_filter == "match_only"
+    if match_only:
+        notes.append(
+            "entries_filter=match_only：每张凭证只列出命中科目/金额/摘要过滤的"
+            "分录；total_debit/total_credit 与 counterparty_cash 仍按**整张凭证**算。")
+
     for voucher in rows:
         entries = list(voucher.entries)
         debit, credit = side_totals([
@@ -1239,6 +1285,11 @@ def search_vouchers(
         entry_items = []
         if include_entries:
             for entry in entries:
+                # **方向过滤只留方向匹配的分录**：调用方问的是「借方有哪些 /
+                # 贷方有哪些」，把对面那一侧也摆上来只会让人自己再滤一遍。
+                # 凭证合计仍按整张算（与 entries_filter=match_only 同一套）。
+                if direction is not None and entry.direction != direction:
+                    continue
                 if match_only and not _entry_matches(entry, voucher):
                     continue
                 subject = subject_of.get(entry.subject_id)
@@ -1339,7 +1390,10 @@ def search_vouchers(
         notes.append(
             "counterparty_cash 只回答「对方是不是现金类」：false 可能是负债类"
             "（只计提没付）、损益类（内部抵消 —— **不是付款依据**）或权益类"
-            "（结转本年利润），不等于没付；按对方科目的类别判。")
+            "（结转本年利润），不等于没付；按对方科目的类别判。"
+            "**多腿凭证里 counterparty_cash=true 只说明这张凭证碰到了钱，"
+            "金额不一定是本条的** —— 付款结论要看对面现金类分录的合计是否"
+            "覆盖本条金额。")
 
     coverage = voucher_coverage(
         db, book_id, year_periods,
@@ -1454,16 +1508,16 @@ def ledger_balance(
     subject_scope = check_enum(subject_scope, ("all", "top", "leaf"), "subject_scope")
     fmt = check_enum(format, ("json", "tsv"), "format")
 
-    notes.append(
-        "余额表走的是界面同一份实现（ledger/queries.balance_sheet_of_accounts），"
-        "同一口径下同一期间的同一行数字与界面必然一致。本次默认含未记账凭证 "
-        "—— 与界面余额表的默认开关一致；传 include_unposted=false 就是界面"
-        "切到「只看已记账」。")
-    notes.append(
-        "side 是期末余额所在的借贷方（借/贷/平），按符号判定，不是按科目自然"
-        "方向反推；direction 才是科目的自然方向。")
-    notes.append(
-        "试算合计（check）按明细级科目算，不随 subject_scope 档位变化。")
+    # **口径说明按真正生效的那个开关写** —— 照「默认含未记账」写死，会在
+    # include_unposted=false 时对本次调用说假话。
+    if include_unposted:
+        notes.append(
+            "本次**含未记账凭证**（与界面余额表的默认开关一致）；"
+            "只看已记账请传 include_unposted=false。")
+    else:
+        notes.append(
+            "本次**只读已记账凭证**（include_unposted=false）：未记账凭证未纳入，"
+            "coverage 里会写明这个区间里还有多少张没算进来。")
     notes.append(
         "check 里的合计**恒按末级科目（leaf）算**，与 subject_scope 无关 —— "
         "subject_scope 只决定 rows 里列不列父科目行。所以「all」档位下"
@@ -1824,10 +1878,12 @@ def ledger_balance(
 
 _DESC_MONTHLY = (
     "月度明细表：某一个月里按科目分组的逐笔凭证明细（科目、日期、凭证号、摘要、"
-    "借/贷金额）。用 code_prefix（如 5602）或 subject_ids 圈定科目，父科目会"
-    "自动展开到末级；一次调用就能拼出「其他业务收入明细」「管理费用明细」"
-    "「应收账款明细」「折旧表」这类账表，不必再按科目逐个查明细账、也不用"
-    "拿金额去猜凭证。"
+    "借/贷**发生额**），并给出**逐科目合计**。用 code_prefix（如 5602）或 "
+    "subject_ids 圈定科目，父科目会自动展开到末级；一次调用就能拼出「其他业务"
+    "收入明细」「管理费用明细」「折旧表」这类账表，不必再按科目逐个查明细账、"
+    "也不用拿金额去猜凭证。"
+    "**这里给的是本期发生额，不是余额**（行里没有余额列）—— 要期末余额用 "
+    "ledger_balance(period_code)。"
     "**默认剔除损益结转凭证**（结转会把损益科目的发生额冲平，统计收入/费用时"
     "算进去就重复了）；要含结转请传 exclude_carry_forward=false。"
     "金额默认是两位小数字符串，numeric=true 给 JSON 数字。"
@@ -1915,25 +1971,28 @@ def monthly_detail(
     current_page = clamp_page(page)
     size = clamp_page_size(page_size)
 
+    conditions = [Entry.book_id == book_id, Voucher.book_id == book_id,
+                Period.book_id == book_id, Period.id == period.id,
+                Entry.subject_id.in_(leaf_ids)]
+    status_filter = _status_filter(None, include_unposted)
+    if status_filter:
+        conditions.append(Voucher.status == status_filter)
+    if exclude_carry_forward:
+        conditions.append(not_(carry_forward_clause()))
     stmt = (
         select(Entry, Voucher, Subject)
         .join(Voucher, Voucher.id == Entry.voucher_id)
         .join(Period, Period.id == Voucher.period_id)
         .join(Subject, Subject.id == Entry.subject_id)
-        .where(Entry.book_id == book_id, Voucher.book_id == book_id,
-               Period.book_id == book_id, Period.id == period.id,
-               Entry.subject_id.in_(leaf_ids))
+        .where(*conditions)
     )
-    status_filter = _status_filter(None, include_unposted)
-    if status_filter:
-        stmt = stmt.where(Voucher.status == status_filter)
-    if exclude_carry_forward:
-        stmt = stmt.where(not_(carry_forward_clause()))
     total = int(db.scalar(
         select(func.count()).select_from(stmt.subquery())) or 0)
     selected = db.execute(
+        # **凭证号按号段数字排，不按字符串排**：凭证号是补零的，按字符串比会
+        # 把「记100」排在「记099」前面（判据见 ``core.voucher_no.seq_expr``）。
         stmt.order_by(Subject.code, Voucher.voucher_date,
-                      Voucher.voucher_no, Entry.id)
+                      seq_expr(Voucher.voucher_no), Entry.id)
         .offset((current_page - 1) * size)
         .limit(size)).all()
 
@@ -1954,14 +2013,37 @@ def monthly_detail(
                 amount if entry.direction == "CREDIT" else _ZERO, numeric),
         })
 
-    notes.append(
-        "每一行是**一条分录**：借/贷两列只有一侧有数（红字为负数）；"
-        "同一张凭证会在多个科目上各出一行。")
+    # **逐科目合计**：覆盖**全部**命中分录，不受分页影响 —— 明细表自带合计
+    # 行，调用方不用翻页自己加总（122 条分录翻 3 页手加，错没人兜底）。
+    totals_stmt = (
+        select(Subject.id, Subject.code, Subject.name,
+               func.count(Entry.id),
+               func.sum(Entry.amount).filter(Entry.direction == "DEBIT"),
+               func.sum(Entry.amount).filter(Entry.direction == "CREDIT"))
+        .join(Voucher, Voucher.id == Entry.voucher_id)
+        .join(Period, Period.id == Voucher.period_id)
+        .join(Subject, Subject.id == Entry.subject_id)
+        .where(*conditions)
+        .group_by(Subject.id, Subject.code, Subject.name)
+    )
+    subject_totals = [{
+        "subject_id": subject_id,
+        "subject_code": code,
+        "subject_name": name,
+        "entries": int(entries),
+        "debit": _money_view(debit or _ZERO, numeric),
+        "credit": _money_view(credit or _ZERO, numeric),
+    } for subject_id, code, name, entries, debit, credit in db.execute(
+        totals_stmt.order_by(Subject.code)).all()]
+
     notes.append(
         f"本次覆盖 {len(leaf_ids)} 个末级科目"
         + (f"（编码前缀 {str(code_prefix).strip()}）" if not ids else
            "（subject_ids）")
         + "；父科目已自动展开到末级。")
+    notes.append(
+        f"subject_totals 是**逐科目合计**（覆盖本次全部 {total} 条命中分录，"
+        "不受分页影响）；rows 是逐笔明细。")
     notes.append(
         "已剔除损益结转凭证。" if exclude_carry_forward else
         "**未剔除**损益结转凭证 —— 损益类科目的发生额会被结转冲平，"
@@ -1987,7 +2069,8 @@ def monthly_detail(
         caliber="voucher", notes=notes, book_id=book_id, year=period.year,
         period=period.code,
         code_prefix=(str(code_prefix).strip() if not ids else None),
-        subject_count=len(leaf_ids), total=total, page=current_page,
+        subject_count=len(leaf_ids), subject_totals=subject_totals,
+        total=total, page=current_page,
         page_size=size, rows=out_rows, coverage=coverage)
 
 
@@ -2143,6 +2226,7 @@ def _redirect_to_shared_card(ctx, card, *, month, page, page_size, order,
 _DESC_FUND_SOURCES = (
     "列出**指定账套**（book_id 必填）可用的完整银行账户清单：这本账启用中的 1002 末级科目"
     "按单成员卡列出，has_statement=false 表示未导入对账单，不表示没有账户或没有收支。"
+    "共享卡条目的 has_statement 是同一个意思（卡上有没有导入过对账单）。"
     "共享卡只列出「这本账是它的**启用**成员」的卡；卡条目的 members 完整列出**全部启用成员**"
     "（不裁剪成本账那一条），member_book_count 也按启用成员计；停用成员既不参与命中也不展示。"
     "登记在共享卡上的科目只在卡条目的 members 里出现，不再单独列成普通账户。"
@@ -2154,7 +2238,8 @@ _DESC_FUND_LINE = (
     "读取一个资金账户的连续银行资金线。普通账套里的 1002 末级银行科目是单成员资金卡；"
     "跨账套共享卡也是资金卡。先用 list_fund_sources 获取 source_id。"
     "**传的是 account: 但那个科目登记在共享卡上时，本工具会自动改走整张卡的口径**"
-    "（返回的 source_kind 为 SHARED_CARD），因为卡只有一份对账单、流水要跨账套看。"
+    "（返回的 source_kind 为 SHARED_CARD），因为卡只有一份对账单、流水要跨账套看；"
+    "**改道后按整张卡已导入的月份返回，你给的 from_date/to_date 不生效**。"
     "资金线跨对账单、跨期间，"
     "按日/时间/余额链排序，可传 order=desc 从最近一笔开始，重复来源可合并但保留全部来源。返回链状态与具体断点；"
     "BROKEN 表示余额接不上，UNVERIFIABLE 表示缺余额或来源歧义。"
@@ -2185,7 +2270,9 @@ def get_fund_line(
         description="共享卡可选月份 YYYY-MM；普通账户不要传，与日期参数互斥")] = None,
     page: Page = 1,
     page_size: PageSize = None,
-    order: Annotated[str, Field(description="交易顺序：asc 正序（默认）/ desc 倒序；余额始终按完整正序资金线计算")] = "asc",
+    order: Annotated[str, Field(
+        description="交易顺序：asc 正序（默认）/ desc 倒序；余额始终按完整正序资金线计算",
+        json_schema_extra={"enum": ["asc", "desc"]})] = "asc",
     row_status: Annotated[Optional[Union[FundRowStatus,
         Annotated[list[FundRowStatus], Field(min_length=1)]]], Field(
         description="仅普通账户：OPEN 待处理 / POSTED 已关联凭证（不等于已记账）/ IGNORED 已忽略 / REVIEW 待复核；"
@@ -2336,24 +2423,43 @@ def get_fund_line(
     rows = [dict(row, id=str(row.get("id")))
             for row in transactions[begin:begin + size]]
     tc.count(total)
-    notes = [
-        "这是资金卡的银行侧资金线；普通账套账户可看作只有一个成员的资金卡。"
-        "它不含账面分录；普通账户账面侧请用 find_subjects 定位科目，再用 ledger_balance / search_vouchers 查询。",
-        "金额是正数，方向 IN=账户余额增加（收入）/ OUT=账户余额减少（支出）。",
-        "summary 与 issues 覆盖完整查询范围；rows 只返回当前页。"
-        "指定 row_status 时仅 rows 和分页 total 随筛选变化，汇总与余额链仍为完整日期范围。",
-        "status 是银行流水处理状态：OPEN 待处理、POSTED 已关联凭证、IGNORED 已忽略、REVIEW 待复核；"
-        "POSTED 不代表关联凭证已经记账，OPEN 或无关联 id 不能证明账上没有从其他入口制成的凭证。"
-        "合并交易沿用首个非空来源状态，各来源状态仍保留在 sources；"
-        "银行账号为空表示对账单未提供，不能据此推断账号。",
-        "chain_status=BROKEN 表示有明确余额断点；UNVERIFIABLE 表示缺少余额、"
-        "来源歧义或解析不完整，不能据此断言连续。",
-    ]
+    notes = []
+    broken = int(line["summary"].get("broken_count") or 0)
+    unverifiable = int(line["summary"].get("unverifiable_count") or 0)
+    if broken or unverifiable:
+        notes.append(
+            f"这条资金线有 {broken} 处余额断点、{unverifiable} 处无法校验的提示"
+            "（issues 里是具体位置）。")
+    if line["transactions"] and not line["bank_account_no"]:
+        notes.append("银行账号为空表示对账单未提供，不能据此推断账号。")
     if total:
         notes.append(
             f"共 {total} 笔，本次返回第 {current_page} 页（每页最多 {size} 笔）。")
     elif not line["transactions"]:
-        notes.append("该账户在所选范围内没有已解析的银行流水。")
+        # **两种成因长得一模一样**：从没导入过对账单 vs 导入过但这个窗口里
+        # 没有流水 —— 前者会被读成「这个账户没有收支」。
+        #
+        # **判据不能受日期过滤影响**：窗口内的 statements 已被
+        # ``fundline._load_scope`` 按日期筛过，拿它判「有没有导入过」是错的
+        # —— 窗口外的对账单照样是导入过。所以另取一次**不带日期**的。
+        subject = tc.db.get(Subject, int(subject_id))
+        ever = 0
+        if subject is not None:
+            ever = len(fundline._load_scope(
+                tc.db, book_id, subject, None, None)[1])
+        in_window = int(line["summary"].get("statement_count") or 0)
+        if ever == 0:
+            notes.append(
+                "这个账户**从未导入过对账单**：银行侧没有任何数据 —— "
+                "这不是「这个账户没有收支」，而是「没有可对的对象」。")
+        elif in_window == 0:
+            notes.append(
+                f"这个账户导入过对账单（共 {ever} 份），但**本次日期窗口内没有"
+                "对账单** —— 换个日期区间再查，或不传日期看整条资金线。")
+        else:
+            notes.append(
+                "本次窗口内的对账单**没有解析出流水行**（导入的文件里没有可读的"
+                "流水行）。")
     else:
         notes.append("完整日期范围内有银行流水，但没有符合 row_status 状态条件的交易。")
     return envelope(
@@ -2533,35 +2639,36 @@ def get_account_ledger_line(
                 BankStatement.account_subject_id.in_(aliases)).limit(1)
         ) is not None
 
+    card = _shared_card_of_subject(tc, book_id, int(subject_id))
+    if card is not None:
+        # **共享卡的银行侧在卡上**：本账这个科目没有自己的对账单，但卡上有
+        # —— bank_available 说的是「银行侧有没有可读的流水」，那就按卡说。
+        summary = card.get("summary") or {}
+        if summary:
+            bank_available = int(summary.get("row_count") or 0) > 0
+
     notes.extend([
-        "这是**账面侧**：本账这个科目上的逐笔分录。direction 是会计方向"
-        "（DEBIT=借方、CREDIT=贷方），与银行方向相反（收钱=借方）。",
-        "银行侧用 get_fund_line(source_id=\"account:<账套 id>:<科目 id>\") 另外读一次 —— "
-        "两侧要调用两次，宿主不给候选配对、不给两侧差额，逐笔比由调用方自己来。",
-        "book_balance 是该笔之后**本账**该科目的余额，**带符号**（借正贷负）；"
-        "aggregate_balance 与它相同 —— 普通账户只有一个账套。",
+        "direction 是**会计方向**（DEBIT=借方、CREDIT=贷方），与银行方向相反"
+        "（收钱=借方）。",
         ("未记账的分录也在这条线上（posted=false）—— 账面就是账面，只是它还没定稿。"
          if include_unposted else
          "本次只含已记账凭证（include_unposted=false）：未记账的草稿不在线上，"
          "余额也会少掉它们。"),
-        "reconciled 是**是否在有效的人工核对组里**：普通账户没有人工核对组"
-        "（那是共享卡对账插件的模型），所以恒为 false —— 它只说明此刻不在任何"
-        "有效组里，与两侧余额是否相等、凭证是否记账都无关，也不等于从未核对过。",
-        "期初来自宿主账簿引擎（与界面明细账同一份实现），不是从零滚出来的。",
-        "行上的 id 恒为 null：宿主的明细账不暴露分录主键；要定位一笔分录，"
-        "用 voucher_no + voucher_date + 科目。",
     ])
-    if not bank_available:
+    if card is not None:
+        # **不能说「银行侧是空的」**：这张卡上有对账单、有流水 —— 只是它们
+        # 不在本账这个科目上，而在整张卡上。指路才是有用的答案。
+        notes.append(
+            f"这个科目登记在共享卡「{card.get('name') or card.get('id')}」上："
+            "**本账没有单独的对账单** —— 这张卡的银行流水与核对都在整张卡上，"
+            f"用 get_fund_line(source_id=\"shared_card:{int(card['id'])}\") 读；"
+            "共用这张卡的其他账套的账面线在 "
+            f"get_shared_card_ledger_line(card_id={int(card['id'])}) 里。")
+    elif not bank_available:
         notes.append(
             "这个账户**没有可读的对账单流水**（没导入过对账单，或导入的文件没有"
             "解析出流水行）：上面读到的是**账上那一本**，银行侧是空的 —— "
             "没有可对的对象，两侧差异无从谈起。")
-    card = _shared_card_of_subject(tc, book_id, int(subject_id))
-    if card is not None:
-        notes.append(
-            f"这个科目登记在共享卡「{card.get('name') or card.get('id')}」上："
-            "下面只是**本账**的账面线；共用这张卡的其他账套的线在 "
-            f"get_shared_card_ledger_line(card_id={int(card['id'])}) 里。")
 
     total = len(entries)
     current_page, size = clamp_page(page), clamp_page_size(page_size)
@@ -2572,6 +2679,23 @@ def get_account_ledger_line(
         notes.append(f"共 {total} 笔，本次返回第 {current_page} 页（每页最多 {size} 笔）。")
     else:
         notes.append("这个范围内没有账面分录。")
+
+    # **覆盖度**：期初/期末依赖账套首期以来的全部发生额，所以窗口取
+    # 「账套首期至本期」—— 只看本期会把更早期间的草稿藏掉，报出一个错误的
+    # FULL。有了它，include_unposted=false 时被排除的草稿有张数，agent 才
+    # 分得清「没有账面分录」与「有草稿但被口径排除」。
+    window = [p for p in all_periods(db, book_id) if p.ord <= period.ord]
+    coverage = voucher_coverage(
+        db, book_id, window, include_unposted=include_unposted)
+    if window:
+        notes.append(
+            f"coverage 覆盖 {window[0].code} ~ {window[-1].code}："
+            "期初/期末依赖自账套首期至本期的全部发生额，不只是本次区间。")
+    cov_note = coverage_note(
+        coverage,
+        revert_hint=("include_unposted=false" if not include_unposted else None))
+    if cov_note:
+        notes.insert(0, cov_note)
 
     return envelope(
         AccountLedgerLineResult,
@@ -2589,6 +2713,7 @@ def get_account_ledger_line(
         page=current_page,
         page_size=size,
         total=total,
+        coverage=coverage,
     )
 
 
@@ -2685,21 +2810,44 @@ def list_fund_sources(ctx: Context, book_id: BookId) -> FundSourceListResult:
         "**登记在共享卡上的科目不再单独列出**：它们由那张卡的 members 表达。"
         "查这类科目的资金线等于查整张卡（get_fund_line 会自动改走卡的口径）。",
         "普通账户 id 格式为 account:账套 id:科目 id；共享卡 id 格式为 shared_card:卡 id。",
+        "共享卡条目的 has_statement 与普通账户同一套含义（有没有导入过对账单）"
+        "—— 卡只有一份对账单，它不在本账的科目上，而是挂在整张卡上。",
     ]
     for card in hit_cards:
         members = enabled_members(card)
+        # **共享卡的对账单状态宿主侧拿得到**：插件的 ``/cards`` 每张卡带
+        # ``summary``（最近一份对账单的摘要），它为空就是这张卡一份对账单
+        # 都没有 —— 不用让 agent 逐卡补查。
+        summary = card.get("summary")
+        if summary is None:
+            # **旧插件不回这个字段**：这时不能判「未导入」（那是编造），
+            # 只能承认没统计，并在 notes 里说清去哪儿查。
+            has_statement = None
+            statement_note = "插件未提供对账单状态"
+        else:
+            has_statement = bool(summary.get("statement_id"))
+            statement_note = "已导入对账单" if has_statement else "未导入对账单"
         sources.append({
             "id": f"shared_card:{card.get('id')}", "kind": "SHARED_CARD",
             "name": card.get("name") or "", "bank_name": card.get("bank_name") or "",
             "account_no": card.get("account_no") or "",
             "member_book_count": len({member.get("book_id") for member in members
                                        if member.get("book_id") is not None}),
+            "has_statement": has_statement,
+            "statement_note": statement_note,
             "members": members,
         })
     if cards_unavailable:
         # **不是「名下没有卡」**：插件没启用/没授权时也走这条 —— 说成
         # 「没有卡」会让 agent 以为这个账套的银行账户就这么多。
         notes.append("共享卡对账功能未启用或当前账号不可用；本次只列出了这本账的普通账户。")
+    if any(source["kind"] == "SHARED_CARD" and source["has_statement"] is None
+           for source in sources):
+        # **别让 null 让人猜**：没统计就说没统计，并指路去哪查。
+        notes.append(
+            "共享卡条目的 has_statement 是 null：当前插件版本没有给出这张卡"
+            "的对账单状态（不代表没导入过）—— 用 get_fund_line(shared_card:卡 id) "
+            "查这张卡。")
 
     sources.sort(key=lambda item: (item["kind"], item["name"], item["id"]))
     tc.count(len(sources))

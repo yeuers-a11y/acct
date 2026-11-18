@@ -175,12 +175,15 @@ def test_区间上限只约束跨期查询_按年查询天然更严(db, book, ma
     """``search_vouchers`` 按年取数 ⇒ 那条闸不适用，但**要说清楚**。
 
     这不是「把上限放宽来让它生效」：按年查询的窗口最多 12 个月，本来就比
-    60 个月更严。工具的 ``notes`` 里必须写明这一点，免得 agent 以为闸没生效。
+    60 个月更严。**工具描述**里必须写明这一点，免得 agent 以为闸没生效。
+
+    （2026-11-18：这句话从 ``notes`` 挪到了工具描述 —— notes 只留随本次
+    调用变的信息，这条闸的内部实现不该每次调用复读一遍。）
     """
     make_voucher("2026-10-08", dr=[("560207", "10.00", "甲")], cr=[("1002", "10.00", "甲")], posted=True)
 
     result = _call(detail.search_vouchers, ctx=ctx, book_id=book.id, year=2026)
     assert not isinstance(result, CallToolResult), result
-    notes = " ".join(result["notes"])
-    assert "按年度取数" in notes or "按年查询" in notes, notes
-    assert "mcp_max_range_months" in notes or "跨期查询" in notes, notes
+    description = detail._DESC_SEARCH
+    assert "一次只查一个会计年度" in description, description
+    assert "按 year 分段" in description, description

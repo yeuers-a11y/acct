@@ -23,7 +23,9 @@
 
 **错误的形状。**
 工具出错时回 ``CallToolResult(is_error=True)``，``structured_content``
-是**一份符合该工具 ``outputSchema`` 的结构体**：
+是**一份按该工具出参模型拼装的统一结构体**（``caliber`` + ``notes[]`` +
+``error``；outputSchema 自 2026-11-18 起不再随 ``tools/list`` 发布，见
+``server.py`` 的 ``AcctMCPServer``，但模型仍是运行时契约）：
 
 * ``error.code``：机器可读的短标识（``forbidden`` / ``not_found`` / …），
   agent 可以据此分支；
@@ -34,9 +36,10 @@
   「机器读 ``error``」与「人读 ``notes``」。
 
 **为什么不能回 ``{"code","message"}``**（2026-10-22 评估报告 P0-2 的根因）：
-客户端会拿 ``tools/list`` 里声明的 ``outputSchema`` 去校验
+当时 ``outputSchema`` 随 ``tools/list`` 发布，客户端会拿它校验
 ``structuredContent``，少一个必填字段就直接抛协议错 ``-32602`` ——
-**真正的错误原因被整个吞掉**，调用方只看到「结构不匹配」。
+**真正的错误原因被整个吞掉**，调用方只看到「结构不匹配」。形状保持不变
+仍然有价值：客户端、测试与 ``structuredContent`` 都按出参模型对账。
 
 这样 agent 拿到的是一个**可自我修正**的结构化回执，而不是一段 500 或
 一句堆栈。
@@ -75,13 +78,15 @@ class McpError(Exception):
     def to_result(self, output_model: Optional[type[BaseModel]] = None) -> CallToolResult:
         """出错时的回执。
 
-        **``structured_content`` 必须符合这个工具声明的 ``outputSchema``。**
+        **``structured_content`` 按出参模型拼装**（统一信封，不是「另一个
+        形状」）。
 
-        客户端会拿 ``tools/list`` 里声明的 ``outputSchema`` 去校验
-        ``structuredContent``。出错时若回的是 ``{"code","message"}`` 这种
-        「另一个形状」，严格的客户端会直接抛协议错 ``-32602``
-        （"missing required property 'caliber'"）—— **真正的错误原因被
-        吞掉，调用方只看到「结构不匹配」**，排查无从下手。
+        outputSchema 已于 2026-11-18 起不再随 ``tools/list`` 发布（见
+        ``server.py`` 的 ``AcctMCPServer``），但形状不变：出参模型仍是
+        运行时校验与 ``structuredContent`` 的唯一契约；旧版客户端缓存过
+        schema 时，``{"code","message"}`` 这种形状会直接抛协议错
+        ``-32602``（"missing required property 'caliber'"）—— **真正的
+        错误原因被吞掉，调用方只看到「结构不匹配」**，排查无从下手。
 
         所以这里按工具的出参模型拼一个**形状对得上**的结构体：
         必填字段补上类型正确的占位值，错误本身放在 ``error`` 字段里。
@@ -238,6 +243,9 @@ def error_payload(model_cls: type[BaseModel], code: str, message: str,
     形状：``caliber="error"`` + ``notes=[message]`` + ``error={code,message,detail}``，
     外加必填字段的类型正确占位值。
 
+    ``detail`` 里与出参同名的键会**同时放到顶层** —— 顶层与 detail 说的
+    该是同一件事，不能一个说「没发现问题」、另一个说「缺科目」。
+
     兜底：模型将来加了本模块认不出的类型时，占位值可能填不上 ——
     那时退回「尽力而为」的字典，而不是把协议层搞坏（协议层一坏，
     调用方连这条错误都读不到）。
@@ -249,6 +257,16 @@ def error_payload(model_cls: type[BaseModel], code: str, message: str,
     base["caliber"] = ERROR_CALIBER
     base["notes"] = [message]
     base["error"] = payload
+    # detail 里与出参同名的键（render_report 的 quality/checks/coverage）也放到
+    # 顶层：否则顶层是空占位、detail 是真值，两处并存还互相矛盾
+    # （顶层 checks 说「没发现问题」、detail.checks 说「缺科目」）。
+    top = {**base,
+           **{k: v for k, v in (detail or {}).items()
+              if k in model_cls.model_fields}}
+    try:
+        return model_cls(**top).model_dump()
+    except Exception:  # pragma: no cover - detail 里的值与字段类型对不上
+        pass
     try:
         return model_cls(**base).model_dump()
     except Exception:  # pragma: no cover - 占位值填不上时的兜底

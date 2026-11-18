@@ -63,7 +63,6 @@ from app.mcp.tools.base import (
     BookId,
     IncludeUnposted,
     PeriodCode,
-    RequiredYear,
     add_readonly_tool,
     current_tool_context,
     envelope,
@@ -110,6 +109,11 @@ TREND_DESCRIPTION = (
     "结果在 books[]（含每本的 status / coverage / notes 与失败原因）；"
     "顶层 series / yoy / coverage 仍只属于 book_id 那本。"
     "**本工具不给跨账套合计** —— 各账套的覆盖与年度不同，不要把它们的数相加。"
+    "口径细节：只统计**损益类**科目（收入＝营业收入＋投资收益＋营业外收入；"
+    "费用＝营业成本＋税金及附加＋销售/管理/财务费用＋营业外支出＋所得税费用；"
+    "成本类科目不计入，与内置利润表一致），因此**收入 − 费用 == 利润表的净利润**；"
+    "已排除结转凭证，与总账『本期发生额』的差额即结转凭证金额；"
+    "年度合计按区间逐期累加（不是「本年累计相减」—— 本年累计每年 1 月归零）。"
 )
 
 REPORT_DESCRIPTION = (
@@ -199,8 +203,8 @@ def _pl_subjects(db, book_id: int, year: int,
 
 def _split_totals(subjects: list[Subject],
                   moves: dict[int, tuple[Decimal, Decimal]]
-                  ) -> tuple[Decimal, Decimal, dict[str, Decimal], dict[str, Decimal]]:
-    """把区间发生额拆成「收入 / 费用」两方，并按科目类别分桶。
+                  ) -> tuple[Decimal, Decimal]:
+    """把区间发生额拆成「收入 / 费用」两方。
 
     **方向判据照抄 ``reports/evaluate.py`` 的 ``_orient``**（:274-279）：
     ``subject.direction == "CREDIT"`` ⇒ 取 ``-signed``（收入类取正），
@@ -213,25 +217,22 @@ def _split_totals(subjects: list[Subject],
     **收入 / 费用的归属**：自然方向为贷的（PROFIT 类的收入科目）算收入，
     为借的（成本费用类）算费用。资产、负债、权益类不参与（见 ``PL_CATEGORIES``）。
 
-    返回：``(收入合计, 费用合计, 收入分类字典, 费用分类字典)``。
-    分类字典的键是 **``CATEGORY_CN`` 的中文类别名** —— agent 看中文更准，
-    界面上显示的也是中文。
+    返回：``(收入合计, 费用合计)``。
+
+    **为什么不再按科目类别分桶**（2026-11-18 瘦身）：参与汇总的科目**全是
+    损益类**（``PL_CATEGORIES``），分出来的桶恒为「损益」一个键，值与顶层
+    的 income / expense 逐字相同 —— 12 期各带一份，占整个响应的 32%，零信息。
     """
     income = ZERO
     expense = ZERO
-    income_by_category: dict[str, Decimal] = {}
-    expense_by_category: dict[str, Decimal] = {}
     for s in subjects:
         dr, cr = moves.get(s.id, (ZERO, ZERO))
         value = orient(dr - cr, credit_natural=(s.direction == "CREDIT"))
-        bucket = CATEGORY_CN.get(s.category or "", s.category or "")
         if s.direction == "CREDIT":
             income += value
-            income_by_category[bucket] = income_by_category.get(bucket, ZERO) + value
         else:
             expense += value
-            expense_by_category[bucket] = expense_by_category.get(bucket, ZERO) + value
-    return income, expense, income_by_category, expense_by_category
+    return income, expense
 
 
 def _change_pct(current: Decimal, base: Decimal) -> Optional[str]:
@@ -379,20 +380,12 @@ def _trend_one_book(tc, book_id: int, year: int, gran: str,
                                  include_unposted=include_unposted)
     cov_note = coverage_note(coverage)
 
+    # **口径定义放在工具描述里，不在这里复读** —— 这几条每次调用都一模一样，
+    # 而描述只在连接时进一次上下文（2026-11-18 瘦身）。
     notes = [
-        "损益取数已排除结转凭证；若与总账『本期发生额』不一致，差额即结转凭证金额",
-        "口径为报表口径：只统计%s凭证，金额单位为元、两位小数；"
-        "负数是红字（冲销），照原样保留符号。" % (
-            "已记账与未记账的" if include_unposted else "**已记账**（POSTED）的"),
-        "收入与费用按科目自然方向取正（与报表求值器同一套判据）：自然方向为贷的"
-        "损益类科目算收入，为借的算费用。",
-        "只统计**损益类**科目，与内置利润表口径一致：收入＝营业收入＋投资收益＋"
-        "营业外收入，费用＝营业成本＋税金及附加＋销售/管理/财务费用＋营业外支出＋"
-        "所得税费用。于是**收入 − 费用 == 利润表的净利润**。",
-        "成本类科目（4001 生产成本、4101 制造费用、4301 研发支出等）**不在内置"
-        "利润表的任何一行里**，所以不计入费用 —— 与老板在利润表上看到的数一致。",
-        "年度合计按区间逐期累加得出，不是「本年累计相减」—— 本年累计每年 1 月"
-        "归零，跨年相减会算错。",
+        "本次口径：%s；金额单位元、两位小数，负数是红字（冲销）。" % (
+            "已记账与未记账都统计" if include_unposted
+            else "只统计**已记账**（POSTED）凭证"),
     ]
     if cov_note:
         # **放在最前面**：零值的解释比零值本身更重要。
@@ -414,6 +407,7 @@ def _trend_one_book(tc, book_id: int, year: int, gran: str,
                f"下面的 0 是「没有业务」，不是「算错了」。")
 
     series: list[dict[str, Any]] = []
+    any_nonzero = False
 
     # **报表口径**：排除结转凭证。与 ``for_ledger`` 的差额恰是结转凭证金额。
     # 引擎是只读的（实例内记忆化），本模块一次调用只建一个。
@@ -429,15 +423,27 @@ def _trend_one_book(tc, book_id: int, year: int, gran: str,
         # 没有可汇总的科目时也要把这一段列出来（全 0）——
         # 空序列会让 agent 以为「这个月不存在」，而不是「这个月没有发生额」。
         moves = eng.range_movements(ids, bucket[0].ord, bucket[-1].ord) if ids else {}
-        income, expense, income_cat, expense_cat = _split_totals(subjects, moves)
+        income, expense = _split_totals(subjects, moves)
         series.append({
             "period": label,
             "income": money_str(income),
             "expense": money_str(expense),
             "net": money_str(income - expense),
-            "income_by_category": {k: money_str(v) for k, v in income_cat.items()},
-            "expense_by_category": {k: money_str(v) for k, v in expense_cat.items()},
         })
+        if income != ZERO or expense != ZERO:
+            any_nonzero = True
+
+    # **有凭证、收支却全 0**：只做余额类/往来类调整的账就是这样（实测：
+    # 一本 28 张调账凭证的账，series 12 期全 0）。没有这句，agent 会把
+    # 「收支全 0」读成「账没记」。
+    #
+    # **这段必须在 series 算完之后**：``any_nonzero`` 是上面那个循环里攒的。
+    if coverage["completeness"] != "NONE" and subjects and not any_nonzero:
+        notes.append(
+            f"{year} 年这个区间里有 {coverage['posted_vouchers']} 张已记账、"
+            f"{coverage['unposted_vouchers']} 张未记账凭证，但**没有一笔落在损益科目上**"
+            "（只做余额类/往来类调整的账就是这样）—— 收支全 0 是业务构成如此，"
+            "不是账没记。")
 
     # 同比：与**上一年同月区间**比。上一年用**它自己那一年的科目表** ——
     # 科目 id 跨年不通用，拿本年的 id 去查上年的分录只会静默返回 0。
@@ -456,8 +462,18 @@ def _trend_one_book(tc, book_id: int, year: int, gran: str,
     cur_months = {p.month for p in periods
                   if last_month is None or p.month <= last_month}
     common = sorted(cur_months & {p.month for p in prev_periods})
-    if not prev_periods or not prev_subjects:
-        notes.append(f"上一年（{prev_year}）在本账套没有会计期间或没有科目表，无法计算同比。")
+    if not prev_periods:
+        notes.append(f"上一年（{prev_year}）在本账套没有会计期间，无法计算同比。")
+    elif not prev_subjects:
+        # **类别过滤可能把上一年排空** —— 那是调用方自己传的选择，不是
+        # 「上一年没有科目表」（那句假事实会被 agent 直接念给会计）。
+        if categories and _pl_subjects(tc.db, book_id, prev_year, None):
+            labels = "、".join(str(c) for c in categories)
+            notes.append(
+                f"上一年（{prev_year}）的损益科目被你传的类别过滤（{labels}）"
+                "全部排除了，无法计算同比。")
+        else:
+            notes.append(f"上一年（{prev_year}）在本账套没有科目表，无法计算同比。")
     elif not common:
         notes.append(
             f"上一年（{prev_year}）与本年（{year}）没有共同的会计月份，"
@@ -470,12 +486,12 @@ def _trend_one_book(tc, book_id: int, year: int, gran: str,
         prev_ids = [s.id for s in prev_subjects]
         prev_moves = eng.range_movements(
             prev_ids, prev_window[0].ord, prev_window[-1].ord)
-        prev_income, prev_expense, _, _ = _split_totals(prev_subjects, prev_moves)
+        prev_income, prev_expense = _split_totals(prev_subjects, prev_moves)
         # 本年**同一区间**的数：窗口外的月份不参与比较。
         cur_ids = [s.id for s in subjects]
         cur_moves = eng.range_movements(
             cur_ids, cur_window[0].ord, cur_window[-1].ord)
-        cur_income, cur_expense, _, _ = _split_totals(subjects, cur_moves)
+        cur_income, cur_expense = _split_totals(subjects, cur_moves)
         if prev_income == 0 and prev_expense == 0:
             notes.append(f"上一年（{prev_year}）没有损益发生额，无法计算同比。")
         else:
@@ -538,8 +554,14 @@ def _trend_one_book(tc, book_id: int, year: int, gran: str,
                             f"（损益还没录全），不一定是业务事实，"
                             f"因此不返回{side}同比数字。")
             if income_pct is not None or expense_pct is not None:
+                # **百分比连基数一起给**：只有百分比，agent 无法判断
+                # -14.57% 是从 100 掉到 85，还是从 10000 掉到 8543。
                 yoy = {"income_change_pct": income_pct,
-                       "expense_change_pct": expense_pct}
+                       "expense_change_pct": expense_pct,
+                       "income_current": money_str(cur_income),
+                       "income_previous": money_str(prev_income),
+                       "expense_current": money_str(cur_expense),
+                       "expense_previous": money_str(prev_expense)}
             if income_pct is None and "收入" not in suppressed and not empty_year:
                 notes.append(f"上一年（{prev_year}）收入为 0，无法计算收入同比。")
             if expense_pct is None and "费用" not in suppressed and not empty_year:
@@ -562,7 +584,8 @@ def _trend_one_book(tc, book_id: int, year: int, gran: str,
 def income_expense_trend(
     ctx: Context,
     book_id: BookId,
-    year: RequiredYear,
+    year: Annotated[Optional[int], Field(
+        description="会计年度；不传时取该账套**当前在记的那一年**（不是服务器日历年）")] = None,
     granularity: Annotated[str, Field(
         description="汇总粒度：month 按月 / quarter 按季 / year 按年",
         json_schema_extra={"enum": ["month", "quarter", "year"]})] = "month",
@@ -581,8 +604,8 @@ def income_expense_trend(
     入参：
 
     * ``book_id`` —— 账套 id（**必填**，可见性随令牌绑定用户的授权走）。
-    * ``year`` —— 会计年度（**必填**）。科目表每个年度各有一份，跨年请按
-      年度显式指定。
+    * ``year`` —— 会计年度（不传时取该账套**当前在记的那一年**）。科目表每个
+      年度各有一份，跨年请按年度显式指定。
     * ``granularity`` —— ``"month"``（默认）/ ``"quarter"`` / ``"year"``。
     * ``categories`` —— 可选的科目类别过滤（英文码或中文名）。
     * ``include_unposted`` —— 默认 ``true``（已记账与未记账都统计）。
@@ -798,7 +821,7 @@ def _profit_mismatch(db, book_id: int, period: Period, result: dict,
     eng = LedgerEngine.for_report(db, book_id, include_unposted)
     ids = [s.id for s in subjects]
     moves = eng.range_movements(ids, year_periods[0].ord, period.ord)
-    income, expense, _, _ = _split_totals(subjects, moves)
+    income, expense = _split_totals(subjects, moves)
     # 两边都按「两位小数」比：报表值已经舍入过，趋势净额要先舍入再比，
     # 否则 0.005 的尾差会被当成「对不上」。
     trend_net = money_value(money_str(income - expense))

@@ -114,7 +114,28 @@ def test_get_fund_line返回银行侧汇总断点和分页口径(db, book, ctx):
     assert result["summary"]["closing_balance"] == "900.00"
     assert any(issue["kind"] == "BALANCE_GAP" for issue in result["issues"])
     assert result["caliber"] == "bank_statement_line"
-    assert any("账面侧" in note for note in result["notes"])
+    # 「这里是银行侧、账面侧去哪看」写在**工具描述**里（notes 不再复读它）
+    assert "账面侧" in detail._DESC_FUND_LINE
+
+
+def test_空结果分清从未导入与窗口内没有(db, book, ctx):
+    """**两种空长得一模一样**：从没导入过对账单 vs 导入过但这个窗口里没有。
+
+    前者被读成「这个账户没有收支」就错了 —— 它是「没有可对的对象」。
+    """
+    account = _account(db, book)
+    never = _call(detail.get_fund_line, ctx=ctx,
+                  source_id=f"account:{book.id}:{account.id}")
+    assert never["total"] == 0
+    assert any("从未导入过对账单" in note for note in never["notes"])
+
+    _statement(db, book, account)
+    window = _call(detail.get_fund_line, ctx=ctx,
+                   source_id=f"account:{book.id}:{account.id}",
+                   from_date="2026-01-01", to_date="2026-01-31")
+    assert window["total"] == 0
+    assert any("导入过对账单" in note and "窗口内没有" in note
+               for note in window["notes"])
 
 
 def test_get_fund_line拒绝非1002账户(db, book, ctx, subjects):

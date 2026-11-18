@@ -108,17 +108,20 @@ def test_收支趋势_按月给出收入费用与净额(db, book, make_voucher, 
     assert march["income"] == "20000.00"
     assert march["expense"] == "3200.00"
     assert march["net"] == "16800.00"
-    # 分类用中文类别名（agent 看中文更准）
-    assert march["income_by_category"] == {"损益": "20000.00"}
-    assert march["expense_by_category"]["损益"] == "3200.00"
+    # **类别分桶整块删了**（2026-11-18 瘦身）：参与汇总的科目全是损益类，
+    # 分出来的桶恒为「损益」一个键，值与顶层的 income / expense 逐字相同。
+    assert "income_by_category" not in march
+    assert "expense_by_category" not in march
 
     # 没有发生额的月份也要在序列里 —— agent 才知道「3 月之后没有收入」
     assert out["series"][0]["period"] == "2026-01"
     assert out["series"][0]["income"] == "0.00"
     assert out["series"][0]["net"] == "0.00"
 
-    # 口径说明必须在（这是「agent 说对话」与「说错话」的分界线）
-    assert any("排除结转凭证" in n for n in out["notes"]), out["notes"]
+    # 口径说明必须在（这是「agent 说对话」与「说错话」的分界线）。
+    # 2026-11-18 起这句在**工具描述**里（notes 只留随本次调用变的信息）。
+    from app.mcp.tools import analysis as analysis_tool
+    assert "排除结转凭证" in analysis_tool.TREND_DESCRIPTION
 
 
 def test_年度收入费用合计等于利润表本年累计(db, book, make_voucher, principal):
@@ -296,12 +299,12 @@ def test_类别过滤只统计指定类别(db, book, make_voucher, principal):
     every = call_tool("income_expense_trend", principal, book_id=book.id, year=2026)
     june = every["series"][5]
     assert june["expense"] == "0.00", "成本类科目被算进费用了"
-    assert "成本" not in june["expense_by_category"]
+    assert "expense_by_category" not in june
 
     only_profit = call_tool("income_expense_trend", principal, book_id=book.id,
                             year=2026, categories=["PROFIT"])
     june2 = only_profit["series"][5]
-    assert "成本" not in june2["expense_by_category"]
+    assert "expense_by_category" not in june2
     assert june2["expense"] == "0.00"
 
     # 中文名也认（agent 手里的类别词往往是中文）；成本类不参与 ⇒ 全 0
@@ -393,7 +396,9 @@ def test_报表覆盖度包含本年早期未记账凭证(db, book, make_voucher
 def test_报表默认不返回公式_可按需打开(db, book, principal):
     compact = call_tool("render_report", principal, book_id=book.id,
                         template_code="BALANCE_SHEET", period_code="2026-03")
-    assert all(cell["formula"] is None
+    # **没有公式时整个键都不给**（2026-11-18 瘦身）：逐格带一个 null 只是
+    # 让 agent 逐格判断「这个 null 是不是公式为空」。
+    assert all("formula" not in cell
                for row in compact["rows"] for cell in row["cells"])
     assert all("style" not in row for row in compact["rows"])
     assert any("include_formula=true" in note for note in compact["notes"])

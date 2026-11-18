@@ -3882,7 +3882,8 @@ def _fund_line_view(model, *, month=None, page=1, page_size=LINE_PAGE_DEFAULT):
             "direction": _text(tx.get("direction")),
             "amount": _money(tx.get("amount")),
             "balance": _money(tx.get("balance")),
-            "before_balance": _money(tx.get("before_cents")),
+            # before_cents 是**分**，要用 money() 换算成元 —— 直接 _money 会大 100 倍
+            "before_balance": money(tx.get("before_cents")),
             "counterparty": _text(tx.get("counterparty")),
             "summary": _text(tx.get("summary")),
             "purpose": _text(tx.get("purpose")),

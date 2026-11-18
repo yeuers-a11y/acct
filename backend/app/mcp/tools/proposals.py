@@ -69,6 +69,8 @@ _DESC_PROPOSE = (
     f"action 取「{_ACTION_CREATE}」（新增一张）或「{_ACTION_UPDATE}」（修改一张"
     "**未记账**凭证）；voucher_date 是凭证日期 YYYY-MM-DD，必须落在 period_code "
     "这一期里；entries 是分录数组，每条 {subject_id, direction, amount, summary}，"
+    "subject_id 用 find_subjects（**only_leaf=true**）查到的**末级科目** id —— "
+    "父科目 id 会在执行时被拒；"
     "direction 取 DEBIT（借）或 CREDIT（贷），amount 是**金额**"
     "（如 1200.00；写成字符串或数字都行，服务端一律归一成两位小数的字符串；"
     "最多两位小数，超过两位小数的写法会被拒，不会被静默改数；"
@@ -86,6 +88,9 @@ _DESC_PROPOSE = (
     "返回里 review_url 是给用户打开的审核链接（只定位，不授权），"
     "status 是提案状态，can_confirm 说明此刻能不能确认，"
     "operations[].before/after 是原值与拟保存值的对照快照。"
+    "提案**有效期 30 分钟**（从创建起算，过期时刻在 expires_at 里）："
+    "过期后确认会被拒，要重新提交就**换一把 idempotency_key** —— "
+    "同一把键拿回的是同一张已过期的提案（同一把键配不同内容会被直接拒）。"
     "**确认后保存的是未记账凭证 —— 那不等于已记账，也不会触发任何付款。**"
 )
 
@@ -127,29 +132,32 @@ def _accounting_api():
 def _notes(proposal: dict) -> list[str]:
     """出参里的话。**核心是三件不能被误读的事。**
 
-    1. 业务数据还没变（提案不是凭证）；
+    1. 这张提案**执行了没有**（PENDING 才是「业务数据还没变」）；
     2. 确认后保存的是**未记账**凭证，不等于已记账；
     3. 重试要用**同一个**幂等键。
     """
     status = str(proposal.get("status") or "")
-    notes = [
-        "这是一张**待人工审核的提案**：**尚未保存任何业务数据** —— "
-        "凭证、分录、凭证编号、占用与余额全都还是原样。",
-    ]
+    # notes[0] 按状态说：一张**已经执行**的提案再说「尚未保存任何业务数据」，
+    # 跟下一条「业务数据已保存」自相矛盾。
     if status == "PENDING":
-        notes.append(
+        notes = [
+            "这是一张**待人工审核的提案**：**尚未保存任何业务数据** —— "
+            "凭证、分录、凭证编号、占用与余额全都还是原样。",
             "请把 review_url 交给用户，由**令牌绑定的本人**登录后打开、"
             "左右对照原值与拟保存值、复核密码后确认；"
-            "确认后保存为**未记账**凭证（**不等于已记账**，也不会触发付款）。")
+            "确认后保存为**未记账**凭证（**不等于已记账**，也不会触发付款）。",
+        ]
     elif status == "APPLIED":
-        notes.append(
+        notes = [
             "这张提案**已经执行**：业务数据已保存为**未记账**凭证"
-            "（**仍未记账**），result 里是实际保存的凭证快照。")
+            "（**仍未记账**），result 里是实际保存的凭证快照。",
+        ]
     elif status == "REJECTED":
-        notes.append("这张提案**已被本人驳回**，业务数据未变。")
+        notes = ["这张提案**已被本人驳回**，业务数据未变。"]
     else:
-        notes.append(
-            f"这张提案当前状态是 {status or '未知'}，**不可执行**，业务数据未变。")
+        notes = [
+            f"这张提案当前状态是 {status or '未知'}，**不可执行**，业务数据未变。",
+        ]
     notes.append(
         "同一个请求重试请**用同一个 idempotency_key**：它会返回同一张提案；"
         "换键会被当成另一批业务（会真的落两次）。")
@@ -239,13 +247,16 @@ _DESC_ACCOUNTING = (
     "review_url，要令牌绑定的本人登录复核密码确认后才落库。"
     "operations 是动作列表，**一份只能包含一种动作族**，每个动作是一个对象："
     "delete_voucher（voucher_ids）、"
-    "create_subject（year, code, name, category, direction, parent_id, carry_forward）、"
+    "create_subject（year, code, name, category, direction, parent_id, carry_forward；"
+    "**category 五选一**：ASSET / LIABILITY / EQUITY / COST / PROFIT，"
+    "direction 取 DEBIT（借）或 CREDIT（贷））、"
     "rename_subject / recode_subject / delete_subject（year, subject_id，改名带 name，"
     "改编码带 code；**code 写成字符串或数字都行**，服务端一律归一成字符串）、"
     "post_vouchers / unpost_vouchers（voucher_ids）、"
     "organize_vouchers（period_code，单期；strategy 取 SORT_DATE 或 RENUM）、"
     "carry_forward_profit（period_code）、"
-    "close_period（period_code, auto_post）、unclose_period（period_code）。"
+    "close_period（period_code, auto_post；**auto_post=true 会把该期及其之前"
+    "所有未结账期间的未记账凭证先记上账再结账**）、unclose_period（period_code）。"
     "科目动作必须显式给科目所属年度；整理、结转、结账/反结账必须显式给目标期间。"
     "未知动作或多余字段一律拒绝。"
     "返回里 requires_password 与 password_reason 由**服务端**计算：删除凭证、"
@@ -265,20 +276,20 @@ def _notes_accounting(proposal: dict) -> list[str]:
             "同一个请求重试请用同一个 idempotency_key（拿到的是同一份回执，"
             "不会执行第二次）。",
         ]
-    notes = [
-        "这是一张**待人工审核的账务变更提案**：尚未保存任何业务数据。",
-    ]
+    # notes[0] 按状态说：已经执行的提案不能说「尚未保存任何业务数据」。
     if status == "PENDING":
         # PENDING 必然是要密码的：免身份验证的动作当场就执行了，不会留待审。
-        notes.append(
+        notes = [
+            "这是一张**待人工审核的账务变更提案**：尚未保存任何业务数据。",
             "请把 review_url 交给用户本人登录后审核、复核当前密码后确认；"
-            "确认后才会落库。")
+            "确认后才会落库。",
+        ]
     elif status == "APPLIED":
-        notes.append("这张提案已经执行，result 里是逐动作的实际回执。")
+        notes = ["这张提案已经执行，result 里是逐动作的实际回执。"]
     elif status == "REJECTED":
-        notes.append("这张提案已被本人驳回，业务数据未变。")
+        notes = ["这张提案已被本人驳回，业务数据未变。"]
     else:
-        notes.append(f"这张提案当前状态是 {status or '未知'}，不可执行，业务数据未变。")
+        notes = [f"这张提案当前状态是 {status or '未知'}，不可执行，业务数据未变。"]
     notes.append("同一个请求重试请用同一个 idempotency_key。")
     return notes
 

@@ -95,9 +95,11 @@ def test_Q3_今年收入费用变化(db, book, admin_user, principal, make_vouch
     assert total_income == 132000.0
     assert total_expense == 12000.0
 
-    # 口径说明必须在 —— agent 要知道这是「报表口径」（排除了结转凭证）
-    assert any("结转" in note for note in trend["notes"]), \
-        "趋势出参必须说明这是报表口径（已排除结转凭证）"
+    # 口径说明必须在 —— agent 要知道这是「报表口径」（排除了结转凭证）。
+    # 2026-11-18 起这句在**工具描述**里：notes 只留随本次调用变的信息，
+    # 固定口径每次调用复读一遍只是占上下文。
+    from app.mcp.tools import analysis as analysis_tool
+    assert "排除结转凭证" in analysis_tool.TREND_DESCRIPTION
 
 
 # --------------------------------------------------------------------- 可见性同步
