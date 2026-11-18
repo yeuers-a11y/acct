@@ -196,7 +196,7 @@ const routeDataLoading = ref(false)
 const showRouteSkeleton = computed(() => routeDataLoading.value || store.contextStatus === 'loading')
 const syncError = ref('')
 const syncErrorKey = ref('')
-const pendingInitialQueries = new Set()
+const pendingInitialQueries = new Map()
 let routeLoadGeneration = 0
 let routeLoadTimer = null
 
@@ -231,11 +231,23 @@ watch(() => store.contextStatus, (status) => {
 
 const stopQueryTracking = queryCache.subscribeAll((event) => {
   if (event.type === 'fetching' && !event.background && routeDataLoading.value) {
-    pendingInitialQueries.add(event.key)
+    // **按「趟数」记账，不按 key**：同一个 key 可以同时有两趟在路上
+    // （旧那趟被作废、页面又重取了一趟）。按 key 记的话，旧那趟晚到发来的
+    // 'settled' 会把新那趟的登记一起销掉 —— 骨架屏在数据到齐之前就撤下了。
+    pendingInitialQueries.set(event.key, (pendingInitialQueries.get(event.key) || 0) + 1)
     clearTimeout(routeLoadTimer)
-  } else if ((event.type === 'success' || event.type === 'error')
-      && pendingInitialQueries.delete(event.key)) {
-    settleRouteLoad(routeLoadGeneration, 100)
+  } else if ((event.type === 'success' || event.type === 'error' || event.type === 'settled')
+      && pendingInitialQueries.has(event.key)) {
+    // **'settled' 也算这一趟结束了**（结果被作废丢弃了，但请求确实回来了）。
+    // 漏掉它的话：请求在途时被作废 → 缓存层静默结算、不发终止事件 →
+    // 这个 key 永远留在 pendingInitialQueries 里 → 骨架屏永久停住、
+    // 那一页点不动（见 data/queryCache.js 里 'settled' 那段说明）。
+    const left = pendingInitialQueries.get(event.key) - 1
+    if (left > 0) pendingInitialQueries.set(event.key, left)
+    else {
+      pendingInitialQueries.delete(event.key)
+      settleRouteLoad(routeLoadGeneration, 100)
+    }
   }
 
   const currentBookTag = store.bookId ? `book:${store.bookId}` : ''

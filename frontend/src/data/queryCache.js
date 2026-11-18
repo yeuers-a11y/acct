@@ -69,7 +69,19 @@ function startFetch(serialized, key, query, options) {
   const background = Boolean(existingAtStart)
 
   const promise = Promise.resolve().then(query).then((data) => {
-    if (startedAtEpoch !== cacheEpoch || version !== (keyVersions.get(serialized) || 0)) return data
+    if (startedAtEpoch !== cacheEpoch || version !== (keyVersions.get(serialized) || 0)) {
+      // **这一趟被作废了**：结果不再写进缓存，也不能当成「最新值」通知出去。
+      //
+      // 但**必须通知「这一趟结束了」** —— 以前这里是静默 return，既不发
+      // success 也不发 error。等这一趟结束的监听方（换页骨架屏的
+      // ``pendingInitialQueries``）就永远等不到终止事件，骨架屏永久停住，
+      // 那一页点不动。
+      //
+      // 所以这里发一个**独立**的事件类型：不是 success（结果已经作废，
+      // 不能当作最新值用），也不是 error（这一趟没出错）。
+      notify(serialized, { type: 'settled', key: serialized, stale: true })
+      return data
+    }
     const previous = entries.get(serialized)
     const policy = optionsFor({ ...previous, ...options })
     const entry = {
@@ -88,7 +100,12 @@ function startFetch(serialized, key, query, options) {
     notify(serialized, { type: 'success', key: serialized, data, entry })
     return data
   }).catch((error) => {
-    if (startedAtEpoch !== cacheEpoch || version !== (keyVersions.get(serialized) || 0)) throw error
+    if (startedAtEpoch !== cacheEpoch || version !== (keyVersions.get(serialized) || 0)) {
+      // 同样：**这一趟结束了**（虽然结果被作废丢弃了）。不发终止事件的话，
+      // 等它结束的那一方会一直等下去（见上面那段说明）。
+      notify(serialized, { type: 'settled', key: serialized, stale: true })
+      throw error
+    }
     const entry = entries.get(serialized)
     notify(serialized, { type: 'error', key: serialized, error, entry, background })
     throw error
