@@ -243,6 +243,43 @@ await t('登出会**就地结束**正在等的重新验证（裁决 false，不�
   assert.equal(await p, false, '登出后那个请求还悬着（或者更糟：被判成通过）')
 })
 
+await t('已经取消之后，验证通过的那一趟不许再说「已通过、正在继续」', async () => {
+  // 管理员点「我已验证」→ 邮件链接其实已经点过 → 他改主意点「取消该操作」。
+  // 拦截器那边已经裁决成 false（原动作**不会**执行）；半秒后那趟在途的轮询
+  // 回来拿到 VERIFIED —— 这时界面要是弹「二次验证已通过，正在继续刚才的操作」，
+  // 就是在对一次高危写操作说假话。
+  const s = freshStore()
+  const p = s.requestMfaReauth()
+  s.cancelMfaReauth()
+  assert.equal(await p, false)
+  assert.equal(s.finishMfaReauth(), false,
+    '流程已经结束了，还在声称「验证通过、正在继续」—— 那个操作根本没执行')
+})
+
+await t('取消之后在途的那趟轮询回来，不许把状态写回去', async () => {
+  // ``{...null}`` 会凭空造出一个 ``{phase:'sent'}`` —— 对话框带着铺满窗口的
+  // 遮罩重新弹出来，里面却没有挑战：「我已验证」「重新发送」都不起作用，
+  // 只能再点一次「取消该操作」才出得来。
+  const s = freshStore()
+  s.mfaReauth = {
+    phase: 'sent',
+    challenge: { challengeId: 7, clientSecret: 'sec', expiresIn: 600 },
+    emailHint: ''
+  }
+  const realPost = http.post
+  http.post = (url) => Promise.resolve({
+    data: url === '/auth/mfa/poll' ? { status: 'PENDING' } : {}
+  })
+  try {
+    const polling = s.pollMfaReauth()     // 这一趟还在路上
+    s.cancelMfaReauth()                   // 管理员这时点了「取消该操作」
+    const r = await polling
+    assert.equal(r.status, 'IDLE', '这一趟已经作废了，不该再报状态')
+    assert.equal(s.mfaReauth, null,
+      '状态被写回来了 —— 对话框会带着铺满窗口的遮罩重新弹出')
+  } finally { http.post = realPost }
+})
+
 console.log('')
 console.log(`通过 ${pass} / 失败 ${fail}`)
 await vite.close()

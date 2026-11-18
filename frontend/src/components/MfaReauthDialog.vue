@@ -109,6 +109,20 @@ watch(() => store.mfaReauth, (v) => {
   if (v) {
     visible.value = true
     localError.value = ''
+  } else if (visible.value) {
+    // **流程已经结束，对话框必须跟着关。**
+    //
+    // el-dialog 自带的那层遮罩（el-overlay：position:fixed，铺满整个窗口）
+    // 是**跟着对话框一起被卸掉的** —— 对话框不关，遮罩就留在屏幕上，
+    // 把对话框以外的每一次点击都吃掉：**整个窗口看着像卡死了**，
+    // 而对话框里的按钮其实还能点。
+    //
+    // 什么时候会走到这里：10 分钟的超时兜底结算了（store 把状态清空，
+    // 对话框自己不会关）、管理员登出或被 401 清了。
+    // 「取消」和「验证通过」这两条路对话框已经自己关了（visible 已是 false），
+    // 所以这里不会再多弹一次提示。
+    visible.value = false
+    ElMessage.warning('二次验证已结束，该操作未执行')
   }
 }, { deep: true })
 
@@ -162,9 +176,12 @@ async function poll(manual) {
     const r = await store.pollMfaReauth()
     if (r.status === 'VERIFIED') {
       // 裁决交给 store：它会让拦截器去**自动重试**那个被拦下的动作。
-      store.finishMfaReauth()
+      // 但**这一把可能不是它裁的**：管理员刚点了「取消该操作」、或者超时
+      // 兜底已经结算过 —— 那时原动作**不会**被执行，界面也就不能再报
+      // 「已通过、正在继续」，那是对一次高危写操作说假话。
+      const adjudicated = store.finishMfaReauth()
       visible.value = false
-      ElMessage.success('二次验证已通过，正在继续刚才的操作')
+      if (adjudicated) ElMessage.success('二次验证已通过，正在继续刚才的操作')
     } else if (r.status === 'FAILED') {
       localError.value = r.error || '验证失败，请重新发送验证邮件'
     }

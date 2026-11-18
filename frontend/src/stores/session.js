@@ -645,12 +645,23 @@ const useSessionStoreBase = defineStore('session', {
       this.mfaReauth = { ...this.mfaReauth, phase: 'verifying' }
       try {
         const r = await this.pollChallenge(c)
+        // **这一趟回来时，流程可能已经结束了**（管理员点了「取消该操作」、
+        // 10 分钟超时兜底结算了、或者登出把它清了）。这时候**不许把状态
+        // 写回去**：``{...null}`` 会凭空造出一个 ``{phase:'sent'}``，
+        // 对话框带着铺满窗口的遮罩重新弹出来，而里面已经没有挑战 ——
+        // 「我已验证」「重新发送」都不起作用，只能再点一次「取消该操作」
+        // 才出得来（那正是本轮要修的「整窗点不动」）。
+        //
+        // 判据是「现在等的是不是还是同一封信」：流程一结束 mfaReauth 就没了；
+        // 重发会换新的 challenge_id，那一趟也作废。
+        if (!this.isCurrentMfaChallenge(c)) return { status: 'IDLE' }
         if (r.status !== 'VERIFIED') {
           // 还没点链接是**正常状态**，不是错误 —— 别把 phase 改成 failed。
           this.mfaReauth = { ...this.mfaReauth, phase: 'sent' }
         }
         return r
       } catch (e) {
+        if (!this.isCurrentMfaChallenge(c)) return { status: 'IDLE' }
         const status = e?.response?.status
         const fatal = status >= 400 && status < 500 && status !== 429
         this.mfaReauth = {
@@ -662,13 +673,26 @@ const useSessionStoreBase = defineStore('session', {
       }
     },
 
+    /** 这一趟轮询发出去时等的那封信，现在还是不是「流程当前那一封」。 */
+    isCurrentMfaChallenge(challenge) {
+      return Boolean(challenge)
+        && this.mfaReauth?.challenge?.challengeId === challenge.challengeId
+    },
+
     /**
      * 验证通过：把裁决交给调用方（拦截器会去重试原动作）。
+     *
+     * **返回这次是不是它裁的**。``false`` = 这一把已经被人裁过了 ——
+     * 管理员先点了「取消该操作」、或者超时兜底先结算了，那原动作
+     * **不会**被执行。这时候界面**不许**再说「已通过、正在继续」，
+     * 那是在对一次高危写操作说假话。
      */
     finishMfaReauth() {
       const s = mfaReauthSettle
       mfaReauthSettle = null
-      if (s) s(true)
+      if (!s) return false
+      s(true)
+      return true
     },
 
     /**
