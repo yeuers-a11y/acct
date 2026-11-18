@@ -12,7 +12,132 @@
 
 ---
 
-## 2026-11-18 · 生产机 43.138.178.174（MCP 查询口径修正：未记账的结转不再被重复扣、父科目上的历史分录不再被展开丢掉：`abaad02`）
+## 2026-11-18 · 生产机 43.138.178.174（MCP 工具体验三批整改 + 结转口径回显：`9cb9fb8`）
+
+**上的是什么**：宿主后端 + 前端整包，**2 个提交** `e42163a`（三批整改）+
+`bede44c`（结转口径回显）；**没有迁移**（仍是 `0060_report_net_measures`，
+空操作，库没动），**没有依赖变化**（锁文件与现网一致，venv 未改写）。前端源码
+与上一版 `abaad02` **逐字相同**，产物仍按流程重建。第三个提交 `9cb9fb8` 只动
+插件源目录的版本号（`plugins/` 不在产物里，见下文「插件 2.9.8」）。
+
+**这一版做了什么**（详细整改表在 `docs/MCP工具体验审查_20261118.md` 第七节）：
+以使用者（AI agent + 背后的会计）视角审查 16 个工具后，按第六节三批全改 ——
+11 条会答错话/报错数的、5 处 instructions 漂移、以及一轮瘦身（`trend` 删
+`by_category`、`list_books.init` 裁到 5 字段、六工具 notes 不再复读固定教学、
+空键整删）。同一份产物里还带着并行会话已落地的 **outputSchema 停发**
+（`tools/list` 208KB → 53KB）。本次再补一件小事：`search_vouchers`/
+`ledger_balance` 的返回体回显 `carry_forward_excluded` —— 含结转与剔结转的
+合计都「看着正常」，光看数分不出用的是哪一份口径。
+
+**版本**：`9cb9fb8d41a17e90f465407fa41cb19fba7bd041`（提交 `9cb9fb8`，分支 `master`，已推送远端）
+**产物**：本地构建，`dist-artifacts/release-9cb9fb8d41a1/`；三个归档双端 SHA256 通过，
+洁净性检查通过（421 / 332 / 35 个成员）。
+
+| 产物 | 字节 | SHA256 |
+|---|---|---|
+| `cwq-backend-9cb9fb8d41a1.tar.gz` | 7,828,071 | `8f37f0bbe1fd6d6ab4775816132d7878af904c328c6db3da8d721029245ccfc3` |
+| `cwq-frontend-9cb9fb8d41a1.tar.gz` | 1,567,086 | `a2a06d47874535cda6040a3b54c867bdbfca5381467663b50c229b0cd1443618` |
+| `cwq-deploy-9cb9fb8d41a1.tar.gz` | 273,839 | `2d59d5b1389ff6156eed7360df55d5c49a86350fae6daf3651e01d5cadf215b1` |
+
+### 闸门（本地）
+
+| 闸门 | 结果 |
+|---|---|
+| 后端全量 pytest（`PLUGIN_ENABLED=false`，`-o addopts=""`，`-n 2`） | **5049 passed / 10 skipped**，exit 0，447.18s |
+| 前端 `npm run test`（`node --test`） | **350 pass / 0 fail** |
+| 前端 `npm run check` | 通过（263 个文件） |
+| 前端 `npm run build` | 通过（brotli 预压缩 161 个文件，2375 KB → 712 KB） |
+| 文档四闸（regroup / toc / refs / refs.test.mjs） | ✓ 重建后 `ARCHITECTURE.md` 未被改动 / 目录全命中 / 段号契约成立 / refs 测试通过 |
+| `tools/check-artifact-clean.py` | 通过（421 / 332 / 35 个成员，manifest 与校验和自洽） |
+| `deploy/tests/test_deploy.sh` 沙箱演练 | **368 通过 / 0 失败**，exit 0 |
+| 插件包离线验签 | 通过（key_id `acct-prod-2026`，digest `364b56c1…`）；连打两次逐字节一致 |
+| `plugin-browser` / `docker` | **未跑**：插件不在产物里 / 离线装不了依赖 |
+
+### 发布过程
+
+投放走「本地出产物 → scp → `ARTIFACT_DIR`」那条路（ARCHITECTURE §11.19.5）。
+目标机先复核 SHA256（三个归档 OK），再从产物里取发布脚本（`dc235231dfca…`，
+与现网逐字相同），`setsid` 脱离 SSH 会话跑，输出落盘
+`/root/deploy-9cb9fb8d41a1.log`，退出码写 `…exit`（= **0**）。**一次过。**
+
+| 时刻 | 事件 |
+|---|---|
+| 18:32:10 | 开始，产物校验和通过、发布脚本与产物同版、回退辅助脚本就位 |
+| 18:32:10 | 备份当前版本 → `/www/wwwroot/acct.xins.live/.releases/20261118-183210` |
+| 18:32:16 | 数据库已备份（`database-before-migration.sql`） |
+| 18:32:18 | `schema 版本：0060_report_net_measures (head)`（与迁移前相同 ⇒ 库没动） |
+| 18:32:18 | 启动预检通过；socket 判定四项全过（重启期间 :8000 不空） |
+| 18:32:19 | 代码切到 `9cb9fb8d41a1`；前端 `dist -> releases/dist-9cb9fb8d41a1-20261118-183210` |
+| 18:32:24 | `/api/health` 应答 |
+| 18:32:25 | 前端在服务，且线上跑的就是这一版 |
+| 18:32:27 | 发布完成，**全程 17 秒** |
+
+### 上线后核对
+
+- `/api/health` **200**（公网与 `127.0.0.1` 各一次）；`cwq-api.service` 与
+  `cwq-api.socket` 都 **active**、`NRestarts=0`；`runtime-config.js` version =
+  **`9cb9fb8d41a1`**；`journalctl -u cwq-api -p err --since`：**0 条**。
+- **账一个数都没动**：借贷各 **1,156,321,901.12**、**122,017** 条分录、
+  **23,797** 张凭证、**28,006** 个科目 —— 与发布前逐字相同；schema 仍
+  `0060_report_net_measures`。
+- **工具清单 16 个、`outputSchema` 0 个、整份清单 35,569 字节**（整改前
+  52.8KB）。`/api/mcp` 无令牌 **401**（鉴权没松）。
+- 在生产库上真调了一批只读工具（见下「验收方式」），判据：
+
+  | 判据 | 线上结果 |
+  |---|---|
+  | `list_books.init` 键 | 恰好 5 个（`year`/`subjects_ready`/`openings_ready`/`opening_count`/`subject_count`） |
+  | `search_vouchers` 结转回显 | 默认 **false**；`exclude_carry_forward=true` → **true**；不带 `group_by` 时**没有** `groups` 键 |
+  | `ledger_balance` 结转回显 | 默认 **false**；剔结转 → **true**；`period_rows`/`table` 空键**都不出现** |
+  | `search_vouchers(direction=CREDIT)` | 账 30 命中 **683** 张，返回的凭证每条命中分录都是贷方 |
+  | `monthly_detail(2026-09, 5602)` | **31** 行 + `subject_totals` **18** 条；含结转 **49** 行（多出的 18 条是结转分录） |
+  | 趋势不传 `year` | 出 **12** 期；`by_category` 类键**为 0**；`carry_forward_excluded=true` |
+  | 资产负债表 | `quality=OK`，32 行；单元格里**没有**空的 `formula` 键 |
+  | 质量闸错误信封 | 利润表被拦下时**顶层** `quality=DEGRADED`、`checks.missing_subject_codes=["5601"]`，与 `error.detail` **逐字一致**（以前顶层是空占位） |
+  | `find_subjects(1122)` | **1** 条（exact_code 不再命中一串下级） |
+
+### 插件 2.9.8（**已出包，尚未上传生产**）
+
+`e42163a` 里有一行在**插件**侧：账面资金线 `before_balance` 数据源是**分**，
+却直接走了 `_money()`，MCP 出参里这个字段大 100 倍（其余金额都对，只有它错）。
+源码改了但版本号没动 —— 生产装的 2.9.7 与仓库里的 2.9.7 就不是同一份东西，
+所以另提 `9cb9fb8` 把版本号补成 **2.9.8** 并重新出包：
+
+- 包 `output/plugins/com.cwq.sharedcard-2.9.8.cwp`，sha256
+  `07f3e6a630976ea27bd4b083089ae081a318fca83b8024e2058a7c9f10f46817`，
+  digest `364b56c1273277f9116c77f6836aedd0240f7b97ad5a175f59c9674fabe6cdca`；
+- 连打两次逐字节一致；离线验签通过（key_id `acct-prod-2026`）。
+
+**生产仍是 2.9.7** —— 插件走管理页单独安装（不在三个 tarball 里）。在管理员
+上传 2.9.8 之前，`get_shared_card_ledger_line` 的 `before_balance` 仍是**分**，
+而本版后端字段说明已写「单位元」：这一步上传之后两者才对得上。
+
+### 验收方式（与上一版不同的一处）
+
+本机 `~/.cwq/mcp-client-config.json` 里那份 MCP 令牌在生产**已失效**
+（`/api/mcp` 回 401「MCP 令牌无效或已失效」，令牌表里也查不到它）。发布验收
+没有为了拿个令牌去动账号，改为**在服务端直接调同一批工具函数**（只读，
+用户 1 的主体；与 `abaad02` 那次的做法一致）—— 验的是同一份代码 + 同一个库，
+**不经过 HTTP 传输层**。传输层只验了两点：无令牌 401、`/api/health` 200。
+验收脚本用完即删（`/root/prod-*.py` 已清理）。
+
+### 已知问题 / 限制
+
+- **插件 2.9.8 未上传**（见上）：`before_balance` 仍是分，直到管理员在扩展
+  管理页上传。
+- **本机 MCP 客户端配置里的令牌失效**：要用 agent 走 HTTP 调生产，需要在界面
+  里重发一个令牌并换掉那份配置。
+- **线上没验到资金线**：用户 1 名下 16 本账都**没有**资金源（卡/账户），
+  `list_fund_sources` 的 `has_statement` 与 `get_account_ledger_line` 的
+  `coverage` 线上实测**缺失**，只有单测覆盖。
+- **利润表在账 30 上被质量闸拦下**：该账 2026 年科目表没有模板引用的 `5601`
+  —— 这是闸门按设计工作（拒绝出可能错的数），**不是本次引入的**。
+- **界面未做浏览器验收**：本轮改动全在后端，前端源码与上一版逐字相同；
+  部署后已打开的窗口需要刷新一次（`/assets/` 由 `frontend/dist` 符号链接提供）。
+- `docker` / `plugin-browser` 两个 job 未跑（离线 / 插件不在产物里）。
+
+---
+
 
 **上的是什么**：宿主后端 + 前端整包，**1 个提交** `abaad02`；**没有迁移**
 （仍是 `0060_report_net_measures`，空操作，库没动），**没有依赖变化**（锁文件与
