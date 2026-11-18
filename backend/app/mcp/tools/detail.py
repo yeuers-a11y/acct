@@ -329,7 +329,7 @@ def _no_seq(voucher_no: str) -> int:
 
 
 def _sort_key(voucher: Voucher, period_ord: int, sort: str):
-    """合并多科目结果时的排序键。
+    """透视前对整批命中凭证排序的键。
 
     **与 ``accounting/vouchers._apply_sort`` 同一套键。** 凭证号排序先按
     期间（``记001`` 与 ``记012`` 分属不同月，跨月比大小没意义），再按号段
