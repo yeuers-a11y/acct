@@ -280,6 +280,62 @@ await t('取消之后在途的那趟轮询回来，不许把状态写回去', as
   } finally { http.post = realPost }
 })
 
+await t('发信在途时取消 → 那封信回来也不许把状态写回去', async () => {
+  // 「发送验证邮件」期间 cancel 被 busy 挡着，但**超时兜底、登出、401**
+  // 随时可能先把流程结算掉。那之后发信响应回来照写，对话框会带着铺满窗口的
+  // 遮罩重新弹出 —— 而拦截器那边早就裁决过「未执行」了。
+  const s = freshStore()
+  let release
+  const realPost = http.post
+  http.post = () => new Promise((r) => { release = r })
+  try {
+    const waiting = s.requestMfaReauth()
+    const sending = s.startMfaReauth()
+    await new Promise((r) => setTimeout(r, 5))
+    s.cancelMfaReauth()
+    release({ data: { challenge_id: 7, client_secret: 'sec', expires_in: 600 } })
+    assert.equal(await sending, null, '这一趟已经作废了，却还当成了正常结果')
+    assert.equal(s.mfaReauth, null,
+      '状态被写回来了 —— 对话框会带着铺满窗口的遮罩重新弹出')
+    assert.equal(await waiting, false)
+  } finally { http.post = realPost }
+})
+
+await t('重发在途时取消 → 不许复活，也不许报「发送失败」', async () => {
+  // 重发**不置 busy**，「取消该操作」全程可点 —— 这个窗口是真走得到的。
+  const s = freshStore()
+  const waiting = s.requestMfaReauth()
+  s.mfaReauth = {
+    phase: 'sent',
+    challenge: { challengeId: 7, clientSecret: 'sec', expiresIn: 600, sentAt: Date.now() - 120000 },
+    emailHint: '', resendAfter: 60
+  }
+  let release
+  const realPost = http.post
+  http.post = () => new Promise((r) => { release = r })
+  try {
+    const resending = s.resendMfaReauth()
+    await new Promise((r) => setTimeout(r, 5))
+    s.cancelMfaReauth()
+    release({ data: { challenge_id: 8, client_secret: 'sec2', expires_in: 600 } })
+    const r = await resending
+    assert.equal(r.reason, 'cancelled', '这一趟已经作废了，不该按「发送失败」报')
+    assert.equal(s.mfaReauth, null)
+    await waiting
+  } finally { http.post = realPost }
+})
+
+await t('已经被别人裁过之后，「取消」不再声称「未执行」', async () => {
+  // 验证已通过、原动作正在继续，这时再点一下「取消该操作」（对话框还在关闭
+  // 动画里）—— 再说一句「已取消、未执行」就是假话。
+  const s = freshStore()
+  const p = s.requestMfaReauth()
+  s.finishMfaReauth()
+  assert.equal(await p, true)
+  assert.equal(s.cancelMfaReauth(), false,
+    '原动作正在继续，这里却声称「已取消、未执行」')
+})
+
 console.log('')
 console.log(`通过 ${pass} / 失败 ${fail}`)
 await vite.close()

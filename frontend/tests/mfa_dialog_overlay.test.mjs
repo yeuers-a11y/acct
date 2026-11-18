@@ -110,6 +110,18 @@ t('「已通过」的提示只在**真由它裁决**时才弹', () => {
     '不管是不是它裁的都弹「已通过」')
 })
 
+t('「未执行」只在**真由「取消」裁决**时才说', () => {
+  // 验证已通过、原动作正在继续时再点「取消该操作」，说「未执行」就是假话。
+  const code = DIALOG.replace(/\/\*[\s\S]*?\*\//g, '')
+  assert.match(code, /if \(store\.cancelMfaReauth\(\)\) ElMessage\.warning|if \(store\.cancelMfaReauth\(\)\) \{/,
+    '不管裁没裁到都弹「已取消、未执行」')
+})
+
+t('重发送取消（流程已结束）不报「发送失败」', () => {
+  const code = DIALOG.replace(/\/\*[\s\S]*?\*\//g, '')
+  assert.match(code, /r\.reason !== 'cancelled'/, '那趟已经收摊了，还按发送失败报')
+})
+
 console.log('')
 console.log(`通过 ${pass} / 失败 ${fail}`)
 process.exit(fail === 0 ? 0 : 1)

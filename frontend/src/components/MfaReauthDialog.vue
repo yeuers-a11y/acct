@@ -202,7 +202,9 @@ async function resend() {
     const r = await store.resendMfaReauth()
     if (!r.ok && r.reason === 'too_soon') {
       localError.value = `发送太频繁，请 ${r.wait} 秒后再试`
-    } else if (!r.ok) {
+    } else if (!r.ok && r.reason !== 'cancelled') {
+      // ``cancelled`` 是「这期间流程已经结束了」：那句「重新发送失败」
+      // 是假的 —— 没发失败，是整件事已经收摊了，而且屏幕上也已经关了。
       localError.value = '重新发送失败，请再试一次'
     }
   } catch (e) {
@@ -220,8 +222,12 @@ async function resend() {
  */
 function cancel() {
   visible.value = false
-  store.cancelMfaReauth()
-  ElMessage.warning('已取消该操作：它需要邮箱二次验证，未执行')
+  // **只有这一把真由这里裁的，才说「未执行」**：超时兜底或验证通过先结算过时
+  // 它返回 false，那时原动作可能正在继续 —— 再说一句「未执行」就是假话，
+  // 而且和刚弹的「已通过、正在继续」直接打架。
+  if (store.cancelMfaReauth()) {
+    ElMessage.warning('已取消该操作：它需要邮箱二次验证，未执行')
+  }
 }
 </script>
 

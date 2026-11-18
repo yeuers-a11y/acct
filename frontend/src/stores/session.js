@@ -583,7 +583,13 @@ const useSessionStoreBase = defineStore('session', {
      * 所以旧的那对立刻作废 —— 这里记的是返回值，不是发信前的那份。
      */
     async startMfaReauth() {
+      // **发信途中流程可能已经结束了**（取消 / 10 分钟超时 / 登出）。
+      // 那趟响应回来时要是照写不误，``{...(null || {})}`` 会凭空造出一个
+      // 待验证状态 —— 对话框带着铺满窗口的遮罩重新弹出，而那条流程已经
+      // 裁决过了。记下发信前的那份，回来一比对就知道这期间有没有人清过。
+      const before = this.mfaReauth
       const data = await authApi.mfaReauth()
+      if (before && this.mfaReauth !== before) return null
       const challenge = {
         challengeId: data.challenge_id,
         clientSecret: data.client_secret,
@@ -593,7 +599,7 @@ const useSessionStoreBase = defineStore('session', {
         sentAt: Date.now()
       }
       this.mfaReauth = {
-        ...(this.mfaReauth || {}),
+        ...(before || {}),
         phase: 'sent',
         challenge,
         emailHint: challenge.emailHint,
@@ -612,11 +618,15 @@ const useSessionStoreBase = defineStore('session', {
      * 收件箱就是通知通道本身，刷爆它等于把告警通道一起刷爆。
      */
     async resendMfaReauth() {
-      const c = this.mfaReauth?.challenge
+      const before = this.mfaReauth
+      const c = before?.challenge
       if (!c) return { ok: false, reason: 'no_challenge' }
       const wait = this.mfaReauthResendWait()
       if (wait > 0) return { ok: false, reason: 'too_soon', wait }
       const data = await authApi.mfaResend(c.challengeId, c.clientSecret)
+      // 同 startMfaReauth：重发不置 busy，往返窗口里管理员点得了「取消该操作」。
+      // 那一趟回来时流程已经结束，**不许把它复活**。
+      if (this.mfaReauth !== before) return { ok: false, reason: 'cancelled' }
       const challenge = {
         challengeId: data.challenge_id,
         clientSecret: data.client_secret,
@@ -625,7 +635,7 @@ const useSessionStoreBase = defineStore('session', {
         resendAfter: data.resend_after || 60,
         sentAt: Date.now()
       }
-      this.mfaReauth = { ...this.mfaReauth, phase: 'sent', challenge, emailHint: challenge.emailHint }
+      this.mfaReauth = { ...before, phase: 'sent', challenge, emailHint: challenge.emailHint }
       return { ok: true, data }
     },
 
@@ -701,12 +711,18 @@ const useSessionStoreBase = defineStore('session', {
      * 这里的 ``false`` 很重要 —— 调用方据此**不重试**原动作。
      * 把「取消」当成「通过」去重试，等于把一个管理员明确拒绝的动作
      * 又做了一遍。
+     *
+     * **返回这一把是不是它裁的**：超时兜底或验证通过先结算过时返回 false，
+     * 界面就不能再说「已取消、未执行」—— 那时候原动作可能正在继续，
+     * 两句提示直接打架，而对一次高危写操作说错结果比少说一句严重。
      */
     cancelMfaReauth() {
       this.mfaReauth = null
       const s = mfaReauthSettle
       mfaReauthSettle = null
-      if (s) s(false)
+      if (!s) return false
+      s(false)
+      return true
     },
     /** 重新拉一次登录态。
      *  localStorage 里的 user 是登录那一刻的快照：老版本缓存的 user 没有
