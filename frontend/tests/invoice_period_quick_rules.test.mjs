@@ -4,14 +4,15 @@
  * 用户 2026-11-17 提了两件事，这里各钉一条：
  *
  *  ① 处理历史不再全量展示，只给**本会计期间**的；
- *  ② 「科目规则」页在「+新增规则」左边多一个「新建科目」，默认隐藏，
- *     本期有匹配不上规则的发票时才出现，一个弹窗把科目和规则一起定下来。
+ *  ② 「科目规则」页一个「新增规则」按钮当入口：本期有匹配不上规则的发票
+ *     时开「新建科目与规则」那个弹窗，一张都不剩时开手工加一条规则那个
+ *     弹窗（用户 2026-11-18 改的，原来分开的「新建科目」按钮收掉了）。
  *
  * 期间归属按**票的开票日期**，不是上传时间 —— 线上实测「10 月的票 11-17
  * 传，顶栏停在 10 月」，按上传月算的话这批票在 10 月一屏都不显示。
  *
- * 按钮显隐看的是**服务端现算的未匹配清单**（`unmatchedRows`），不是本地
- * 猜的；切了顶栏期间清单也得跟着换，否则用户看到的是上个月的那一屏。
+ * 开哪个弹窗看的是**服务端现算的未匹配清单**（`unmatchedRows`），不是本
+ * 地猜的；切了顶栏期间清单也得跟着换，否则用户看到的是上个月的那一屏。
  */
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -45,16 +46,26 @@ t('顶栏换期间时本页跟着重拉', () => {
   assert.match(VIEW, /watch\(\(\) => \[store\.currentPeriod\?\.year, store\.currentPeriod\?\.month\]/)
 })
 
-console.log('== 新建科目按钮 ==')
+console.log('== 新增规则入口（一个按钮，两种弹窗） ==')
 
-t('按钮默认隐藏：本期没有未匹配发票就不渲染', () => {
-  assert.match(VIEW, /<el-button v-if="unmatchedRows\.length"[^>]*@click="openQuickCreate"/)
+t('入口只剩一个按钮：不再单摆「新建科目」', () => {
+  assert.doesNotMatch(VIEW, /<el-button[^>]*@click="openQuickCreate"/, '新建科目按钮收进新增规则里了')
+  assert.match(VIEW, /<el-button type="primary"[^>]*@click="openRuleEntry"/)
 })
 
-t('按钮排在「+新增规则」左边', () => {
-  const quick = VIEW.indexOf('@click="openQuickCreate"')
-  const add = VIEW.indexOf('@click="openRule"')
-  assert.ok(quick > 0 && add > 0 && quick < add, '新建科目要在新增规则前面')
+t('入口一直都在，不靠有没有未匹配发票决定显隐', () => {
+  assert.doesNotMatch(VIEW, /v-if="unmatchedRows\.length"/)
+})
+
+t('同一个入口按情况开两种弹窗：有未匹配发票走快速建科目', () => {
+  const fn = VIEW.slice(VIEW.indexOf('function openRuleEntry'), VIEW.indexOf('function openRule()'))
+  assert.match(fn, /unmatchedRows\.value\.length/)
+  assert.match(fn, /openQuickCreate\(\)/)
+  assert.match(fn, /openRule\(\)/)
+})
+
+t('快速弹窗里仍能手工加一条规则（预配将来那些票的路不能断）', () => {
+  assert.match(VIEW, /手工新增规则/)
 })
 
 t('未匹配清单来自服务端，不是本地猜', () => {

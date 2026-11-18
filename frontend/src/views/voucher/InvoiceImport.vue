@@ -200,15 +200,13 @@
               <span>供应商 / 项目科目规则</span>
               <div class="section-head-actions">
                 <!--
-                  「新建科目」（用户 2026-11-17 要的）：默认藏着，本会计期间
-                  的批次里**有匹配不上规则的发票**时才出现。它解决的是
-                  「先建科目、再回来配规则」那条要跑两趟的活：一个弹窗里
-                  照着匹配不上的发票把科目和规则一起定下来。
+                  入口只有一个按钮（用户 2026-11-18 要的）：原来分开的
+                  「新建科目」收进「新增规则」里。本会计期间的批次里**还有
+                  匹配不上规则的发票**时，它开「新建科目与规则」那个弹窗 ——
+                  照着票把科目和规则一起定下来，不用来回跑两趟；一张都
+                  不剩时，它开原来手工加一条规则那个弹窗。
                 -->
-                <el-button v-if="unmatchedRows.length" :disabled="!store.canWrite" @click="openQuickCreate">
-                  <el-icon><Files /></el-icon>新建科目
-                </el-button>
-                <el-button type="primary" :disabled="!store.canWrite" @click="openRule">
+                <el-button type="primary" :disabled="!store.canWrite" @click="openRuleEntry">
                   <el-icon><Plus /></el-icon>新增规则
                 </el-button>
               </div>
@@ -749,6 +747,11 @@
         <div class="quick-foot">
           <span class="quick-note">共 {{ quickRows.length }} 张发票未匹配</span>
           <div class="quick-foot-actions">
+            <!--
+              合并成同一个入口后，手工加一条规则的路不能断：未匹配的票只
+              是眼下这几张，用户也可能要给将来同类的票先配好规则。
+            -->
+            <el-button link type="primary" @click="openRule">手工新增规则</el-button>
             <el-button @click="quickVisible = false">取消</el-button>
             <el-button type="primary" :loading="quickSaving" @click="saveQuickRules">保存</el-button>
           </div>
@@ -765,7 +768,7 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { Check, Files, FolderOpened, InfoFilled, Plus, Refresh, Upload, WarningFilled } from '@element-plus/icons-vue'
+import { Check, FolderOpened, InfoFilled, Plus, Refresh, Upload, WarningFilled } from '@element-plus/icons-vue'
 import * as invoiceApi from '@/api/invoice'
 import * as subjectApi from '@/api/subject'
 import SubjectFormDialog from '@/components/SubjectFormDialog.vue'
@@ -820,13 +823,13 @@ const ruleVisible = ref(false)
 const ruleForm = reactive({ match_type: 'SELLER', invoice_type: 'BOTH', keyword: '', subject_id: null, priority: 0, active: true })
 
 /**
- * 本会计期间的批次里**匹配不到规则**的发票（「新建科目」的数据源）。
+ * 本会计期间的批次里**匹配不到规则**的发票（「新增规则」入口分流的数据源）。
  *
  * 期间归属按票的开票日期（服务端口径）：10 月的票 11 月中才传，在 10 月
  * 那一屏也要看见它。
  *
  * 按当前规则现算，不读上次预览的落库结论 —— 规则刚配好的发票不会再被
- * 列出来。空着就不显示那个按钮。
+ * 列出来。空着就走手工加一条规则那个弹窗。
  */
 const unmatchedRows = ref([])
 const quickVisible = ref(false)
@@ -1333,6 +1336,16 @@ async function discard() {
   await invoiceApi.discardBatch(store.bookId, batch.value.id)
   ElMessage.success('批次已作废'); newBatch(); await loadAll()
 }
+/**
+ * 「新增规则」的唯一入口（用户 2026-11-18 要的）。
+ *
+ * 本期还有匹配不上规则的发票 → 走「新建科目与规则」那个弹窗，照着票把
+ * 科目和规则一起定下来；一张都不剩 → 走手工加一条规则那个弹窗。
+ */
+function openRuleEntry() {
+  if (unmatchedRows.value.length) openQuickCreate()
+  else openRule()
+}
 function openRule() { Object.assign(ruleForm, { match_type: 'SELLER', invoice_type: 'BOTH', keyword: '', subject_id: null, priority: 0, active: true }); ruleVisible.value = true }
 async function createRule() {
   if (!ruleForm.keyword.trim() || !ruleForm.subject_id) { ElMessage.warning('请填写关键词并选择科目'); return }
@@ -1340,7 +1353,7 @@ async function createRule() {
   try {
     await invoiceApi.createRule(store.bookId, { ...ruleForm })
     rules.value = await invoiceApi.listRules(store.bookId)
-    // 手工建一条规则也会让「新建科目」的数据变旧 —— 按钮显不显示看的是它
+    // 手工建一条规则也会让未匹配清单变旧 —— 入口开哪个弹窗看的是它
     await refreshUnmatched()
     ruleVisible.value = false
     ElMessage.success('规则已保存')
@@ -1353,7 +1366,7 @@ async function removeRule(row) {
   await refreshUnmatched()
 }
 
-/** 本会计期间还没配上规则的发票，「新建科目」按钮与弹窗都看它。 */
+/** 本会计期间还没配上规则的发票，「新增规则」入口与快速弹窗都看它。 */
 async function refreshUnmatched() {
   if (!store.bookId) return
   unmatchedRows.value = periodParams.value
@@ -1489,7 +1502,7 @@ async function saveQuickRules() {
     if (created.length) {
       rules.value = await invoiceApi.listRules(store.bookId)
       // 新规则要**当场生效**：相关批次重算一遍，兜底标记才会消失、
-      // 「新建科目」按钮也才会跟着收起来。重算失败不影响规则已经建好。
+      // 未匹配清单也才会跟着收起来。重算失败不影响规则已经建好。
       for (const id of new Set(created.map((rule) => rule.batch_id))) {
         // 正开着的那个批次带上本地还没落库的人工改动，别让一次重算把它们冲掉
         const local = batch.value?.id === id ? { ...overrides } : {}
