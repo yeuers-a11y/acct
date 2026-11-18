@@ -46,6 +46,7 @@ from app.core.config import settings
 from app.core.db import SessionLocal
 
 from app.mcp.audit import Timer, log_read
+from app.mcp.artifacts import maybe_spill
 from app.mcp.auth import McpPrincipal, require_book_access
 from app.mcp.errors import McpAuthError, McpNotFoundError, to_mcp_error
 
@@ -134,7 +135,8 @@ PROPOSAL_ANNOTATIONS = ToolAnnotations(
 #: 客户端留的兜底，够用即可。
 AGENT_ANSWER_GUIDE = (
     "回答用户时：先说业务结论，再说范围与限制；金额、日期、凭证号照结果引用，"
-    "不要把字段名、状态值或 id 等内部参数念给用户。"
+    "不要把字段名、状态值或 id 等内部参数念给用户。结果带 artifact 时只内联了"
+    "每项前若干行，要说清「只显示了前 N 行，完整数据在链接里（短期有效）」。"
 )
 
 
@@ -455,6 +457,13 @@ def mcp_tool(*, name: str, description: str = ""):
                         _state.tc = None
                     if tc.result_count is None:
                         tc.result_count = _count_of(result)
+                    # 返回体过大 ⇒ 落文件、留预览（见 app/mcp/artifacts.py）。
+                    # 截断后的行数**不进审计**：审计记的是这次查到了多少行。
+                    try:
+                        result = maybe_spill(result, ctx=ctx)
+                    except Exception:  # 落盘失败不该把一次成功的查询变成错误
+                        log.warning("MCP 大结果落文件失败（保持内联返回）",
+                                    exc_info=True)
                     tc.elapsed_ms = timer.elapsed_ms
                     return result
             except Exception as exc:

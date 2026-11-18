@@ -35,6 +35,34 @@ from pydantic import BaseModel, ConfigDict, Field, model_serializer
 CURRENCY = "CNY"
 
 
+class ArtifactCut(BaseModel):
+    """哪一组被截成了预览。"""
+
+    model_config = ConfigDict(extra="allow")
+
+    field: str = Field(description="被截断的字段名，如 items")
+    returned: int = Field(description="内联给了几条")
+    total: int = Field(description="实际共有几条（其余的只在文件里）")
+
+
+class ArtifactFile(BaseModel):
+    """完整结果的文件链接。
+
+    **只在返回体过大时出现**（见 ``app/mcp/artifacts.py``）：此时若干列表被
+    截成预览，完整 JSON 在这条链接里。链接是短期有效的临时凭据。
+    """
+
+    model_config = ConfigDict(extra="allow")
+
+    url: str = Field(description="完整结果的下载链接（JSON，短期有效）")
+    expires_at: str = Field(description="链接失效时间（UTC，ISO 8601）")
+    bytes: int = Field(description="完整结果的大小（字节）")
+    format: str = Field(default="json", description="文件格式")
+    truncated: list[ArtifactCut] = Field(
+        default_factory=list,
+        description="被截成预览的字段：内联只有前 N 条，其余在文件里")
+
+
 class McpResult(BaseModel):
     """所有工具出参的公共外壳。
 
@@ -67,6 +95,14 @@ class McpResult(BaseModel):
         default=None,
         description=("出错的结构化回执：{code, message, detail}；成功时为 null。"
                      "detail 放原始异常的摘要，让「为什么出错」在回执里就看得见。"),
+    )
+    #: 完整结果的文件链接。**只在返回体过大时非 null** —— 那时列表字段只给了
+    #: 前若干条预览（见 ``truncated``），其余可以打开链接下载。
+    artifact: Optional["ArtifactFile"] = Field(
+        default=None,
+        description=("完整结果的文件链接：**只在返回体过大时出现**。出现时说明"
+                     "列表字段被截成了预览（见 truncated，内联只有前 N 条），"
+                     "完整数据在 url 里，链接短期有效。为 null 表示这次就是全量。"),
     )
 
 

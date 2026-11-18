@@ -79,6 +79,9 @@ dl.mjs
 # 同样是钉具体路径，不钉 ``backend/data/``（理由见上面那段）。
 /backend/data/backup-work/
 
+# MCP 大结果落下的临时文件（含账务数据明文，短期有效）。同上，只钉具体路径。
+/backend/data/mcp-artifacts/
+
 # 测试用的上传暂存目录（tests/test_perf_memory_2026_10.py 的守卫用例）。
 /backend/data/test-upload-guard/
 

@@ -722,6 +722,22 @@ class Settings(BaseSettings):
     # 15000 留给冷缓存下的慢查询。
     mcp_statement_timeout_ms: int = 15000
 
+    # 大结果的**短期文件链接**。单次出参超过 ``threshold_bytes`` 时，完整 JSON
+    # 落到 ``mcp_artifact_dir``，返回体只留每组前 ``preview_rows`` 行 + 一条链接。
+    #
+    # 为什么要有：一页 200 张凭证就有几百 KB JSON，这条响应要在一条 HTTP 流里
+    # 完整走完 —— 客户端超时、网关掐连接、agent 解析到一半崩，agent 手里就
+    # **什么都不剩**。把内联响应压到几十 KB，整条链路才稳；完整数据放在链接里。
+    #
+    # 链接里只有随机串与有效期，**不绑定登录**（它要能被浏览器直接打开），
+    # 所以等同一次性口令：过期即删，别转发、别贴到公开地方。
+    #
+    # ``threshold_bytes`` 设 0 = 关掉这个功能（一律内联返回）。
+    mcp_artifact_threshold_bytes: int = 65536
+    mcp_artifact_preview_rows: int = 20
+    mcp_artifact_ttl_seconds: int = 900
+    mcp_artifact_dir: str = "data/mcp-artifacts"
+
     # ------------------------------------------------ MCP 受控写入（提案）
     #
     # **总开关，默认关。** 打开之后 MCP 侧才多出「提交修改提案 / 查询提案」
