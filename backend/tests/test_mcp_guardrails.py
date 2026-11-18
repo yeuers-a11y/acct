@@ -38,7 +38,7 @@ from app.models import Entry, Period, Subject, Voucher
 
 #: 计划 §3.5 定死的查询工具清单。**白名单**。
 #:
-#: **12 个**：普通账套银行账户与跨账套共享卡共用资金卡发现和银行资金线入口；
+#: **13 个**：普通账套银行账户与跨账套共享卡共用资金卡发现和银行资金线入口；
 #: 两边各有一条账面线（普通账户走宿主明细账，共享卡走插件）。
 QUERY_TOOLS = {
     "list_books",
@@ -46,6 +46,7 @@ QUERY_TOOLS = {
     "find_subjects",
     "search_vouchers",
     "ledger_balance",
+    "monthly_detail",
     "get_fund_line",
     "income_expense_trend",
     "render_report",
@@ -126,8 +127,8 @@ def _registered_tool_names() -> set[str]:
 
 # --------------------------------------------------------------------- ① 白名单
 
-def test_工具清单恰好是计划定的那十五个():
-    """工具清单**恰好**等于 12 个查询工具 + 3 个提案工具。
+def test_工具清单恰好是计划定的那十六个():
+    """工具清单**恰好**等于 13 个查询工具 + 3 个提案工具。
 
     多一个 = 有人加了能力（哪怕是只读的，也要走计划评审）；
     少一个 = 有人悄悄删了能力（agent 的能力就无声地变了）。

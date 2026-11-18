@@ -88,8 +88,11 @@ def test_余额表口径与HTTP一致(db, book, admin_user, principal, periods,
         period, False)
 
     # MCP 侧（**两端显式同一个口径** —— 否则测的是两个口径，恒等就成了一句废话）
+    # include_zero=True：这条比的是「整张表逐行同源」，默认只返回非零行会
+    # 少给零余额科目 —— 那不是口径不同，是这一层的默认过滤。
     mcp = call_tool("ledger_balance", principal, book_id=book.id,
-                    period_code=period.code, include_unposted=False)
+                    period_code=period.code, include_unposted=False,
+                    include_zero=True)
     mcp_rows = mcp["rows"]
 
     assert mcp_rows, "MCP 余额表返回了空表"

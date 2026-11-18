@@ -1964,6 +1964,9 @@ def query_vouchers(
     min_amount: Decimal | None = None,
     max_amount: Decimal | None = None,
     subject_id: int | None = None,
+    subject_ids: list[int] | None = None,
+    voucher_total_min: Decimal | None = None,
+    voucher_total_max: Decimal | None = None,
     exclude_carry_forward: bool = False,
     page: int = 1,
     page_size: int = 50,
@@ -2019,6 +2022,16 @@ def query_vouchers(
         # 「能复用别的索引」不等于「用那个索引更快」—— 半连接探测次数
         # 才是这里的主导成本。
         stmt = stmt.where(Voucher.id.in_(select(Entry.voucher_id).where(Entry.subject_id == subject_id)))
+    elif subject_ids:
+        # 多科目（含父科目展开后的叶子集合）：一条 IN 查询。与单值那条**同一套
+        # 语义**（凭证里至少有一条分录落在这些科目上），只是把「一名」换成
+        # 「一组」—— 这里仍然只有一个过滤实现，MCP 侧不再按科目各查一遍再合并。
+        # 两个参数同时给时按**并集**处理，不静默丢掉单值那一个。
+        group = [int(s) for s in subject_ids]
+        if subject_id is not None and int(subject_id) not in group:
+            group.append(int(subject_id))
+        stmt = stmt.where(Voucher.id.in_(
+            select(Entry.voucher_id).where(Entry.subject_id.in_(group))))
     if min_amount is not None or max_amount is not None:
         # 「金额」筛的是**某一条分录**的金额，不是整张凭证的合计 ——
         # 只要有一行落在区间里，这张凭证就该被捞出来。
@@ -2029,6 +2042,21 @@ def query_vouchers(
         if max_amount is not None:
             amt = amt.where(Entry.amount <= money(max_amount))
         stmt = stmt.where(Voucher.id.in_(amt))
+    if voucher_total_min is not None or voucher_total_max is not None:
+        # 「凭证合计」按**借方合计**（借贷平衡的凭证两侧相等，见
+        # ``side_totals``）。与上面的单条分录金额是两件事：同一金额可能只是
+        # 一张大凭证里的一条，也可能是整张凭证——反查「1,627.50 是哪张凭证」
+        # 要用这一对参数。按 HAVING 在库层筛，计数与分页仍然正确。
+        total = (select(Entry.voucher_id)
+                 .where(Entry.direction == "DEBIT")
+                 .group_by(Entry.voucher_id))
+        if voucher_total_min is not None:
+            total = total.having(
+                func.sum(Entry.amount) >= money(voucher_total_min))
+        if voucher_total_max is not None:
+            total = total.having(
+                func.sum(Entry.amount) <= money(voucher_total_max))
+        stmt = stmt.where(Voucher.id.in_(total))
     if exclude_carry_forward:
         # **剔除必须落在计数与分页之前**（见 organize.carry_forward_clause
         # 的说明）：剔在页之后会让 ``total`` 与返回的 ``items`` 对不上，

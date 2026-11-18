@@ -255,7 +255,9 @@ _DESC_LIST_PERIODS = (
 
 _DESC_FIND_SUBJECTS = (
     "按年度查科目表。keyword 同时模糊匹配**科目编码与科目名**"
-    "（大小写不敏感），一次可命中多个（例：keyword='租赁' 命中「房屋租赁费」）。"
+    "（大小写不敏感），一次可命中多个（例：keyword='租赁' 命中「房屋租赁费」）；"
+    "要精确取某一个科目（例如编码 1122 本身而不是它以 1122 开头的两百多个下级）"
+    "请用 exact_code。"
     "不传 year 时取该账套**当前在记的那一年**（不是服务器日历年）。"
     "同一编码在不同年度是两个科目、两个 id，跨年请显式指定 year。"
     "结果强制分页，page_size 上限 200。"
@@ -364,6 +366,9 @@ def find_subjects(
     year: Year = None,
     keyword: Annotated[LooseText, Field(
         description="同时模糊匹配科目编码与科目名，大小写不敏感")] = None,
+    exact_code: Annotated[Optional[str], Field(
+        description="按科目编码**精确**匹配（不做前缀/模糊）；取某个具体科目时用它，"
+                    "避免 keyword='1122' 一下命中两百多个")] = None,
     category: Annotated[Optional[str], Field(
         description="科目类别：ASSET/LIABILITY/EQUITY/COST/PROFIT；也收中文名",
         json_schema_extra={"enum": [
@@ -396,6 +401,8 @@ def find_subjects(
 
     matched = []
     for row in rows:
+        if exact_code and (row.code or "").strip() != exact_code.strip():
+            continue
         if not match_keyword(row, keyword):
             continue
         if want_category and row.category != want_category:

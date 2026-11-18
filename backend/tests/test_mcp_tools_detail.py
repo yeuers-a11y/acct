@@ -520,12 +520,16 @@ def test_ledger_balance_subject_scope(db, book, make_voucher, ctx):
     make_voucher("2026-10-08", dr=[("560207", "12800.00", "10月租金")],
                  cr=[("1002", "12800.00", "付租金")], posted=True)
 
+    # include_zero=True：这条比的是**档位**（列不列父科目行），不能让
+    # 默认的「只给非零行」先把行数削平。
     every = _call(detail.ledger_balance, ctx=ctx, book_id=book.id,
-                                   period_code="2026-10")
+                                   period_code="2026-10", include_zero=True)
     leaf = _call(detail.ledger_balance, ctx=ctx, book_id=book.id,
-                                  period_code="2026-10", subject_scope="leaf")
+                                  period_code="2026-10", subject_scope="leaf",
+                                  include_zero=True)
     top = _call(detail.ledger_balance, ctx=ctx, book_id=book.id,
-                                 period_code="2026-10", subject_scope="top")
+                                 period_code="2026-10", subject_scope="top",
+                                 include_zero=True)
 
     assert len(leaf["rows"]) <= len(every["rows"])
     assert len(top["rows"]) <= len(every["rows"])

@@ -32,10 +32,10 @@ from app.mcp.tools import analysis, detail, navigation, proposals, sharedcard
 from app.mcp.tools.base import AGENT_ANSWER_GUIDE, add_readonly_tool
 
 
-#: 计划里的工具清单（12 个查询 + 3 个提案；与 ``test_mcp_guardrails.py`` 一致）。
+#: 计划里的工具清单（13 个查询 + 3 个提案；与 ``test_mcp_guardrails.py`` 一致）。
 EXPECTED_TOOLS = {
     "list_books", "list_periods", "find_subjects", "search_vouchers",
-    "ledger_balance",
+    "ledger_balance", "monthly_detail",
     "get_fund_line", "income_expense_trend", "render_report",
     "accounting_context", "list_fund_sources", "get_shared_card_ledger_line",
     "get_account_ledger_line",

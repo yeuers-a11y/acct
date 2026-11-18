@@ -26,7 +26,7 @@ MCP 客户端拿到工具清单时，会按 ``outputSchema`` 决定「这个工�
 """
 from __future__ import annotations
 
-from typing import Any, Optional
+from typing import Any, Optional, Union
 
 from pydantic import BaseModel, ConfigDict, Field, model_serializer
 
@@ -444,23 +444,35 @@ class SearchVouchersResult(McpResult):
 
 
 class BalanceRow(_Row):
-    """科目余额表的一行。"""
+    """科目余额表的一行。
 
+    金额字段默认是两位小数字符串；``ledger_balance(numeric=true)`` 时是
+    JSON 数字（要自己把几十行加总时用，注意浮点误差）。
+    """
+
+    subject_id: int = Field(
+        description="科目 id（search_vouchers / get_account_ledger_line 要的就是它；"
+                    "余额行的 code 不能直接传进那两个工具）")
     code: str = Field(description="科目编码")
     name: str = Field(description="科目名")
     category: str = Field(description="科目类别")
     category_name: str = Field(description="类别的中文名")
     direction: Optional[str] = Field(default=None, description="科目的自然方向")
-    opening: str = Field(description="期初余额（带符号）")
-    period_debit: str = Field(description="本期借方发生额")
-    period_credit: str = Field(description="本期贷方发生额")
-    ytd_debit: str = Field(description="本年累计借方")
-    ytd_credit: str = Field(description="本年累计贷方")
-    closing: str = Field(description="期末余额（带符号）")
+    opening: Union[str, float] = Field(description="期初余额（带符号）")
+    period_debit: Union[str, float] = Field(description="本期借方发生额")
+    period_credit: Union[str, float] = Field(description="本期贷方发生额")
+    ytd_debit: Union[str, float] = Field(description="本年累计借方")
+    ytd_credit: Union[str, float] = Field(description="本年累计贷方")
+    closing: Union[str, float] = Field(description="期末余额（带符号）")
     side: str = Field(description="余额所在的借贷方：借/贷/平（**按符号**判定）")
     included_in_totals: bool = Field(
         default=True,
         description="这一行**计入** check 合计吗（合计恒按末级科目算，父科目行不计入 —— 所以「显示行之和 ≠ 合计」）")
+    contains_carry_forward: bool = Field(
+        default=False,
+        description="这一行（损益类）的本期发生额里**含结转损益分录**。已结账月份的"
+                    "收入/费用借贷方会被结转冲平，不能直接当「本月收入/费用」；"
+                    "要剔除请传 exclude_carry_forward=true")
 
 
 class BalanceCheck(_Row):
@@ -469,14 +481,14 @@ class BalanceCheck(_Row):
     opening_balanced: bool = Field(description="期初是否平衡")
     period_balanced: bool = Field(description="本期发生额是否平衡")
     closing_balanced: bool = Field(description="期末是否平衡")
-    total_opening_debit: str = Field(description="期初借方合计")
-    total_opening_credit: str = Field(description="期初贷方合计")
-    total_debit: str = Field(description="本期借方合计")
-    total_credit: str = Field(description="本期贷方合计")
-    total_ytd_debit: str = Field(description="本年累计借方合计")
-    total_ytd_credit: str = Field(description="本年累计贷方合计")
-    total_closing_debit: str = Field(description="期末借方合计")
-    total_closing_credit: str = Field(description="期末贷方合计")
+    total_opening_debit: Union[str, float] = Field(description="期初借方合计")
+    total_opening_credit: Union[str, float] = Field(description="期初贷方合计")
+    total_debit: Union[str, float] = Field(description="本期借方合计")
+    total_credit: Union[str, float] = Field(description="本期贷方合计")
+    total_ytd_debit: Union[str, float] = Field(description="本年累计借方合计")
+    total_ytd_credit: Union[str, float] = Field(description="本年累计贷方合计")
+    total_closing_debit: Union[str, float] = Field(description="期末借方合计")
+    total_closing_credit: Union[str, float] = Field(description="期末贷方合计")
 
 
 class PeriodBalanceRow(_Row):
@@ -491,14 +503,18 @@ class PeriodBalanceRow(_Row):
     """
 
     period_code: str = Field(description="所属期间（YYYY-MM）")
+    subject_id: int = Field(description="科目 id")
     code: str = Field(description="科目编码")
     name: str = Field(description="科目名")
     category: str = Field(description="科目类别")
     category_name: str = Field(description="类别的中文名")
-    opening: str = Field(description="该期期初余额（带符号：借正贷负）")
-    debit: str = Field(description="该期借方发生额")
-    credit: str = Field(description="该期贷方发生额")
-    closing: str = Field(description="该期期末余额（带符号：借正贷负）")
+    opening: Union[str, float] = Field(description="该期期初余额（带符号：借正贷负）")
+    debit: Union[str, float] = Field(description="该期借方发生额")
+    credit: Union[str, float] = Field(description="该期贷方发生额")
+    closing: Union[str, float] = Field(description="该期期末余额（带符号：借正贷负）")
+    contains_carry_forward: bool = Field(
+        default=False,
+        description="这一期的发生额里含结转损益分录（损益类科目才会出现）")
 
 
 class LedgerBalanceResult(McpResult):
@@ -527,6 +543,44 @@ class LedgerBalanceResult(McpResult):
                     "回答「这个科目每个月进出多少」不用再按 12 次单期查询拼")
     period_total: int = Field(
         default=0, description="逐期行的总数（period_rows 的条数上限由服务端把住）")
+    table: Optional[str] = Field(
+        default=None,
+        description="紧凑表（format=tsv 时才有）：制表符分隔，首行是列名，"
+                    "列由 fields 指定；这时 rows 为空，total 仍是全部行数")
+
+
+class MonthlyDetailRow(_Row):
+    """月度明细表的一行：某月某张凭证在某个末级科目上的那一条分录。"""
+
+    subject_id: int = Field(description="科目 id")
+    subject_code: str = Field(description="科目编码")
+    subject_name: str = Field(description="科目名")
+    date: str = Field(description="凭证日期（YYYY-MM-DD）")
+    voucher_no: str = Field(description="凭证号")
+    status: str = Field(description="状态：POSTED 已记账 / UNPOSTED 未记账")
+    summary: str = Field(description="分录摘要")
+    debit: Union[str, float] = Field(
+        description="借方金额（贷方分录为 0；红字为负数）")
+    credit: Union[str, float] = Field(
+        description="贷方金额（借方分录为 0；红字为负数）")
+
+
+class MonthlyDetailResult(McpResult):
+    """``monthly_detail`` 的出参：按科目分组的当月凭证明细。"""
+
+    coverage: Optional[Coverage] = Field(
+        default=None, description="本次统计实际覆盖了多少凭证")
+
+    book_id: int = Field(description="账套 id")
+    year: int = Field(description="该期间所属年度")
+    period: str = Field(description="期间（YYYY-MM）")
+    code_prefix: Optional[str] = Field(
+        default=None, description="本次按编码前缀取的科目；用 subject_ids 时为 null")
+    subject_count: int = Field(default=0, description="本次覆盖的末级科目个数")
+    total: int = Field(default=0, description="命中分录条数（不是本页条数）")
+    page: int = Field(default=1, description="当前页号")
+    page_size: int = Field(default=200, description="每页条数")
+    rows: list[MonthlyDetailRow] = Field(default_factory=list, description="明细行")
 
 
 # --------------------------------------------------------------------- 提案类

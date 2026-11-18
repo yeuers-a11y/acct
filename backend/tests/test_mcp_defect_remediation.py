@@ -554,9 +554,11 @@ def test_科目余额表_跨年科目id不匹配时给结构化错误(db, book, 
     assert "属于 2026 年度科目表" in failure.message
     assert "2027" in failure.message
 
+    # include_zero=True：这条测的是跨年 id 校验，不是「默认隐藏全 0 行」。
     ok = call_tool("ledger_balance", principal, book_id=book.id,
                    from_period_code="2026-12", period_code="2027-03",
-                   subject_ids=[subject_2026.id, subject_2027.id])
+                   subject_ids=[subject_2026.id, subject_2027.id],
+                   include_zero=True)
     assert any(row["code"] == "1002" for row in ok["rows"])
 
 

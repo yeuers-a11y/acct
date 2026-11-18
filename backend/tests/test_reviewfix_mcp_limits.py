@@ -10,7 +10,8 @@
 这里钉住三件事：
 
 1. 显式传的 ``subject_ids`` 超过上限 ⇒ **结构化 400**（不是把数据全拉出来）；
-2. 合并集是**总量闸**：合并起来超了与单个科目就超了，错误信息要能分清；
+2. 普通检索已改成一条分页查询（不再有合并集）；**透视**要全量命中集，
+   仍受 ``mcp_max_merge_vouchers`` 约束；
 3. 限额**取自配置**（``mcp_max_subjects`` / ``mcp_max_merge_vouchers``），
    而不是模块里的常量 —— 配置才是唯一的口径来源。
 
@@ -98,40 +99,47 @@ def test_显式传入的科目个数超过上限时报400而不是把数据全�
     assert "关键字" in message or "科目" in message, message
 
 
-def test_合并集是总量闸_合并起来超了与单个科目超了要能分清(db, book, make_voucher, ctx, monkeypatch):
-    """合并上限是**总量**闸，错误信息要分清两种情形。
+def test_多科目改成一条查询_翻页不再受合并上限约束(db, book, make_voucher, ctx, monkeypatch):
+    """多科目检索是**一条分页查询**，不再按科目各查一遍再合并。
 
-    * **合并起来超了**：每个科目单独看都没超，是并集太大；
-    * **单个科目就超了**：与合并无关，缩小这个科目的区间才行。
+    以前多科目路径要把每个科目的命中整份拉进内存再求并集，所以必须有
+    「合并上限」。现在 ``query_vouchers`` 直接接科目集合，分页在库层完成 ——
+    翻一页只需要一页的数据，上限没有存在的理由。
+
+    **需要全量命中集的透视（group_by）仍然有那条闸**：它必须把整批拉回来
+    才能算对合计，超过 ``mcp_max_merge_vouchers`` 照旧报错。
     """
     monkeypatch.setattr(settings, "mcp_max_merge_vouchers", 1)
     monkeypatch.setattr(settings, "mcp_max_subjects", 60)
 
-    # 两个科目各有一张凭证：单个都没超，**合并起来**超了。
     make_voucher("2026-10-08", dr=[("560207", "10.00", "甲")], cr=[("1002", "10.00", "甲")], posted=True)
     make_voucher("2026-10-09", dr=[("560206", "20.00", "乙")], cr=[("1002", "20.00", "乙")], posted=True)
     subjects = {row.code: row.id for row in db.query(Subject).filter_by(book_id=book.id, year=2026).all()}
+    ids = [subjects["560207"], subjects["560206"]]
 
-    merged = _call(detail.search_vouchers, ctx=ctx, book_id=book.id,
-                    subject_ids=[subjects["560207"], subjects["560206"]])
-    message = _expect_error(merged)["message"]
-    assert "合并" in message, message
-    assert "减少科目" in message or "缩小日期范围" in message, message
+    page = _call(detail.search_vouchers, ctx=ctx, book_id=book.id,
+                 subject_ids=ids)
+    assert not isinstance(page, CallToolResult), page
+    assert page["total"] == 2 and len(page["items"]) == 2
+
+    grouped = _call(detail.search_vouchers, ctx=ctx, book_id=book.id,
+                    subject_ids=ids, group_by="subject")
+    message = _expect_error(grouped)["message"]
+    assert "透视上限" in message, message
 
 
-def test_单个科目就超了时报的是那个科目(db, book, make_voucher, ctx, monkeypatch):
-    """单个科目的凭证数就超过合并上限 ⇒ 错误里要点名那个科目。"""
+def test_透视超过上限时提示缩小范围(db, book, make_voucher, ctx, monkeypatch):
+    """group_by 要全量命中集 ⇒ 超过上限报错，并说清怎么缩。"""
     monkeypatch.setattr(settings, "mcp_max_merge_vouchers", 2)
     make_voucher("2026-10-08", dr=[("560207", "10.00", "甲")], cr=[("1002", "10.00", "甲")], posted=True)
     make_voucher("2026-10-09", dr=[("560207", "20.00", "乙")], cr=[("1002", "20.00", "乙")], posted=True)
     make_voucher("2026-10-10", dr=[("560207", "30.00", "丙")], cr=[("1002", "30.00", "丙")], posted=True)
     subjects = {row.code: row.id for row in db.query(Subject).filter_by(book_id=book.id, year=2026).all()}
 
-    # 至少两个科目才会走「分别查再合并」那条路。
     result = _call(detail.search_vouchers, ctx=ctx, book_id=book.id,
-                    subject_ids=[subjects["560207"], subjects["560206"]])
+                   subject_ids=[subjects["560207"]], group_by="summary")
     message = _expect_error(result)["message"]
-    assert str(subjects["560207"]) in message, message
+    assert "3" in message and "2" in message, message
     assert "缩小" in message, message
 
 

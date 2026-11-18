@@ -237,6 +237,9 @@ agent 能选的**：
   （或 `include_unposted=true`）配 `include_entries=true` 把整张凭证查全，
   再把它的 `version` 原样带进提案的 `expected_version` —— 带了旧值会被拒，
   **不会**按当前值重新解释。
+* `search_vouchers` 的 `keyword` **只搜凭证文字**；按科目名找请用
+  `subject_keyword`（命中父科目也会展开到末级）。`min_amount`/`max_amount`
+  筛的是**单条分录**，按**整张凭证合计**反查请用 `voucher_total_min`/`voucher_total_max`。
 * `render_report` **默认紧凑**：只返回有值的单元格，列名与列口径在顶层
   `columns[]` 里声明一次（单元格里只有 `col_no` 与值），隐藏行不返回 ——
   要全部单元格传 `include_empty=true`，要隐藏行传 `include_hidden=true`，
@@ -251,6 +254,14 @@ agent 能选的**：
   （`LEFT` 资产侧 / `RIGHT` 负债和所有者权益侧）。
   报表模板先从 `accounting_context.templates` 取：`builtin=false` 是用户模板，
   有自定义模板时优先传它的 `template_id`，同 code 时它已顶替内置模板。
+* `ledger_balance` **默认只返回有余额或发生额的科目行**（全 0 的科目不返回，
+  必要时传 `include_zero=true`）；每行带 `subject_id`，可以直接拿去
+  `search_vouchers` / `get_account_ledger_line`，不用再按科目编码换 id。
+  损益类行带 `contains_carry_forward`：已结账月份的借贷方**含结转**，
+  统计收入/费用时传 `exclude_carry_forward=true` 把它剔掉。
+  要「某月某科目前缀下的逐笔明细表」用 `monthly_detail`
+  （`code_prefix="5602"` + `period_code`），一次就能拿到科目、日期、凭证号、
+  摘要与借贷金额，不必按科目逐个查明细账。
 * `ledger_balance` 给区间（`from_period_code` + `period_code`）时，
   **期初 = 起始期自己的期初**（= 上一期期末），与单期查询同一口径；
   可按 `subject_ids` / `keyword` 过滤并用 `page` / `page_size` 翻页。

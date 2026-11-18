@@ -274,9 +274,11 @@ def test_逐期展开的区间有界(db, book, make_voucher, principal):
     make_voucher("2026-03-10", dr=[("1002", "200.00", "存入")],
                  cr=[("560207", "200.00", "收入")], posted=True)
 
+    # include_zero=True：这条测的是「整本科目表 × 12 期」的上限；
+    # 默认只给非零行会先把行数削到上限以下，测不到闸门。
     failure = call_tool_expect_error(
         "ledger_balance", principal, book_id=book.id, period_code="2026-03",
-        group_by_period=True)
+        group_by_period=True, include_zero=True)
 
     assert failure.code == "bad_request", failure.message
     assert "subject_ids" in failure.message, failure.message
