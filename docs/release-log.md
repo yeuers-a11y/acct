@@ -12,6 +12,113 @@
 
 ---
 
+## 2026-11-18 · 生产机 43.138.178.174（MCP 大结果转短期文件链接：`0a982d9`）
+
+**上的是什么**：宿主后端 + 前端整包，**1 个提交** `0a982d9`；**没有迁移**
+（schema 迁移前后都是 `0060_report_net_measures`，本次是空操作，库没动），
+**没有依赖变化**（锁文件与现网一致，venv 未改写）。前端源码与上一版 `08fa6a8`
+逐字相同（本轮改动全在后端与测试），产物仍按流程重建。
+
+**这一版做了什么**（用户 2026-11-18：MCP 工具反馈的查询结果有时太大，
+能不能改成短期有效的文件链接，防止传输中途出错）：
+
+- **返回体过大时落文件**：出参超过 64KB（`MCP_ARTIFACT_THRESHOLD_BYTES`）时，
+  完整 JSON 写到 `backend/data/mcp-artifacts/`，内联只留每组前 20 行
+  （`MCP_ARTIFACT_PREVIEW_ROWS`），另给一个 `artifact` 块
+  （`url` / `expires_at` / `bytes` / `truncated`）。链接 15 分钟有效
+  （`MCP_ARTIFACT_TTL_SECONDS`），到期即删。
+- **下载口** `GET /api/mcp/artifacts/<32 位随机串>`：不绑登录（浏览器要能直接
+  打开），所以**链接本身是凭据** —— 随机串 192 位比特猜不中，过期即删，
+  回 `no-store` + `nosniff`。非法 id 与不存在的 id 都回 404。
+- **只截模型行组成的列表**：`notes`、id 列表这类不动 —— 截一行数据是「少了行」，
+  截一句话是「说错话」。截断后的行数**不进审计**（审计记的是查到了多少行）。
+- **拿不准就原样返回**：没有可信站点基址、阈值设 0、落盘失败时，一律保持内联
+  返回（数据优先，不把一次成功的查询换成一句错误）。
+- 工具说明尾巴与 MCP 的 `INSTRUCTIONS` 都加了「结果太大时怎么跟用户说」，
+  避免 agent 拿 20 条预览当全量去下结论。
+
+**版本**：`0a982d97d6a89ab117497c116c06e373bd5080ef`（分支 `master`，已推送远端）
+**产物**：本地构建，`dist-artifacts/`；三个归档双端 SHA256 通过，
+洁净性检查通过（421 / 332 / 35 个成员）。
+
+| 产物 | 字节 | SHA256 |
+|---|---|---|
+| `cwq-backend-0a982d97d6a8.tar.gz` | 7,810,345 | `9b860be90b657081f65c1af0212b1b325da223b2fc4faa60df3fdf78c77c1126` |
+| `cwq-frontend-0a982d97d6a8.tar.gz` | 1,568,087 | `1868e45c8eb9868cb9957b4cc6a61e417628950be6d2f1ed328b80d2f69b09c5` |
+| `cwq-deploy-0a982d97d6a8.tar.gz` | 273,535 | `d63eee83b1e6ce2c191b33298be44dbd5109271949f0f1d947e09d66c4a1c491` |
+
+### 闸门（本地）
+
+| 闸门 | 结果 |
+|---|---|
+| 后端全量 pytest（`PLUGIN_ENABLED=false`，`-o addopts=""`，`-n 2`） | **5023 passed / 10 skipped**，exit 0，433.31s |
+| 前端 `npm run test`（`node --test`） | **348 pass / 0 fail** |
+| 前端 `npm run check` | 通过（261 个文件） |
+| 前端 `npm run build` | 通过（brotli 预压缩 161 个文件） |
+| 文档四闸（regroup / toc / refs / refs.test.mjs） | ✓ 重建后 `ARCHITECTURE.md` 逐字未变 / 目录全命中 / 段号契约成立 / `archdoc-refs.test.mjs` 7 pass |
+| `tools/audit_roadmap_check.py`（roadmap 终审） | **51 / 0 失败** |
+| `tools/check-artifact-clean.py` | 通过（manifest 与校验和自洽） |
+| `deploy/tests/test_deploy.sh` 沙箱演练 | **368 通过 / 0 失败**，exit 0 |
+| `plugin-browser` / `docker` | **未跑**：插件不在产物里 / 离线装不了依赖 |
+
+### 发布过程
+
+投放走「本地出产物 → scp → `ARTIFACT_DIR`」那条路（ARCHITECTURE §11.19.5）。
+目标机先复核 SHA256 与发布脚本（`dc235231dfca…`，与现网逐字相同 —— 本次
+**没改 `deploy.sh`**），再从产物里取发布脚本，`setsid` 脱离 SSH 会话跑，
+输出落盘 `/root/deploy-0a982d97d6a8.log`，退出码写
+`/root/deploy-0a982d97d6a8.exit`（= **0**）。
+
+| 时刻 | 事件 |
+|---|---|
+| 08:09:32 | 开始，产物校验和通过、发布脚本与产物同版 |
+| 08:09:33 | 备份当前版本 → `/www/wwwroot/acct.xins.live/.releases/20261118-080932` |
+| 08:09:34 | 锁文件与现网一致，依赖不变，venv 未改写 |
+| 08:09:34 | 数据库已备份（`database-before-migration.sql`，225,474 行） |
+| 08:09:43 | `schema 版本：0060_report_net_measures (head)`（与迁移前相同 ⇒ 空操作，库没动） |
+| 08:09:44 | 启动预检通过（这一版代码 + 迁移后的库） |
+| 08:09:44 | 代码切到 `0a982d97d6a8`；前端 `dist -> releases/dist-0a982d97d6a8-20261118-080932` |
+| 08:09:49 | `/api/health` 应答 |
+| 08:09:50 | 前端在服务，且线上跑的就是这一版 |
+| 08:09:52 | 发布完成，**全程 20 秒** |
+
+### 上线后核对
+
+- `/api/health` **200**（公网 `acct.xins.live` 与 `127.0.0.1` 各一次）；`cwq-api.service`
+  与 `cwq-api.socket` 都 **active**、`NRestarts=0`；`runtime-config.js` version =
+  **`0a982d97d6a8`**；`journalctl -u cwq-api -p err --since today`：**0 条**。
+- **新功能在生产实测**（用现网代码 + 现网库跑一次真的 `search_vouchers`）：
+
+  | 项 | 实测 |
+  |---|---|
+  | 完整结果大小 | **202,506 字节**（一页 200 张凭证、带分录） |
+  | 内联给了几条 | **20 条**（`truncated: items returned=20 total=200`） |
+  | 链接 | `https://acct.xins.live/api/mcp/artifacts/<32 位随机串>` |
+  | 下载 | **200**，完整 **200 条**，`Content-Disposition: attachment`、`Cache-Control: no-store` |
+  | 不存在 / 非法 id | **404 / 404** |
+
+- 链接基址取自生产 `.env` 里**早就配好的** `MCP_REVIEW_BASE_URL=https://acct.xins.live`
+  （11-15 那次就配了），本次没有改生产配置；新的 `MCP_ARTIFACT_*` 走默认值
+  （阈值 64KB / 预览 20 条 / 15 分钟 / `backend/data/mcp-artifacts`）。
+- 临时文件落在 `backend/data/mcp-artifacts/`（属主 `cwq`），核对用的那一个已手工删除。
+- 账目平衡：分录借、贷合计各 **1,121,312,633.09**，两侧相等（114,979 条分录）。
+
+### 已知问题 / 限制
+
+- **下载口没有登录校验**：链接要能被浏览器直接打开，所以凭据就是 URL 里那串
+  随机串（192 位比特）+ 15 分钟有效期。拿到链接的人在这段时间内能下到那份数据
+  —— **别把链接转发到公开地方**。
+- 应用层发的 `Referrer-Policy: no-referrer` 被 nginx 的 `add_header
+  Referrer-Policy sameorigin` **覆盖**（nginx 的 `add_header` 是替换不是合并）。
+  实际影响为零：`same-origin` 语义下**跨源跳转不带 Referer**，令牌不会外泄给
+  第三方站点；要更严就得在 nginx 里给 artifacts 单开一段。
+- 文件只有 **JSON** 一种格式：凭证带嵌套分录，转 CSV 会丢结构。
+- **真实浏览器未点**（本机界面登录受限）：验收到 API 层（下载响应、404 分支、
+  临时文件落盘与清理）与数据库层；未在浏览器里点开过那条链接。
+- 本次没跑 `plugin-browser` 与 `docker` 两轮（插件不在产物里 / 离线装不了依赖）。
+
+---
+
 ## 2026-11-17 · 生产机 43.138.178.174（报表发生额改净额口径：`08fa6a8`）
 
 **上的是什么**：宿主后端 + 前端整包，**1 个提交** `08fa6a8`；**有迁移**
