@@ -407,6 +407,58 @@ reload → 验证线上供出的序列号。任一步失败自动装回备份。
 - 旧机：nginx 站点配置 + systemd unit 文件 + `cwq-cert-apply.conf`
 - 110.42：nginx 站点配置 + systemd unit 文件
 
+---
+
+## 六、环境自动更新（每天凌晨 1 点）
+
+**这台机的安全更新是自动装的**，不再靠人想起来。机制：
+
+| 环节 | 在哪 |
+|---|---|
+| 调度 | **Claude 的定时任务** `prod-env-upgrade`（每天 01:08，北京时间；调度器给固定 cron 加了几分钟偏移） |
+| 执行 | 服务器上的确定性脚本 `/usr/local/sbin/cwq-env-upgrade --allow-reboot`（root，0755） |
+| 判定规则 | 仓库 `deploy/env-upgrade/cwq_env_upgrade.py` + `README.md`，36 个单元测试钉住 |
+| 报告 | `/var/lib/cwq-env-upgrade/last-run.txt`（另有 `last-run.json`）、`/var/log/cwq-env-upgrade.log` |
+| 通知 | 应用内置 SMTP 通道（收件人在应用里配好），**只在有事发生时发信** |
+
+**自动装**：安全源、Debian 点版本（`+deb13uN` —— glibc/systemd/openssh 的安全
+修复走的是这条，落在主源里）、同 `major.minor` 补丁级、PG 同大版本小版本。
+**只报不改**：跨大版本的功能升级（PG 16→17、nginx 1.31→1.32）—— **除非**它修的是
+重大漏洞（Debian 标 `urgency=high|critical|emergency`，或 CVE 的 CVSS ≥ 7.0），
+那种按用户授权直接装。
+
+**凌晨会自动重启**（2026-11-19 用户授权「可以重启，因为时间段在凌晨」）：
+有待重启的内核更新、健康检查全过、且本地时间在 **0–4 点**，脚本用
+`systemd-run --on-active=240` 排定重启（先发邮件；发不出去就不重启）。重启后定时任务
+再跑一次 `--verify-only`，核验三个服务、对外接口和**运行内核是否换成了新的**；
+不过就发邮件告警。白天手动跑（不带 `--allow-reboot`）永不重启。
+
+重启的兜底：`nginx` / `postgresql` / `cwq-api` 都是 enabled，fstab 只有
+root + `/boot/efi` + swapfile，备份定时器在 03:18。**万一新内核起不来**，
+只能从控制台在 GRUB 里选旧内核 —— 远程兜不住，报告里如实写。
+
+### 这台机的 nginx 是 apt 管的（2026-11-19 起）
+
+之前 nginx 是用本机下载的 deb 装的（当时机器上没有 nginx.org 的源），
+**apt 看不见 nginx** —— 它不会自动老，也不会有任何提示。现在源加上了：
+
+```
+/etc/apt/sources.list.d/nginx.list
+deb [signed-by=/usr/share/keyrings/nginx-archive-keyring.gpg] https://nginx.org/packages/mainline/debian trixie nginx
+```
+
+签名 key 的三把指纹按 `.github/workflows/ci.yml` 里**同一份允许清单**核对
+（不匹配就中止、不写源）。**trixie 的路径与 CI 用的 ubuntu 不同** ——
+别照抄 CI 那条。
+
+### 停掉 / 改
+
+- 停：Claude 侧删掉定时任务 `prod-env-upgrade`（服务器上的脚本留着无害，
+  它不会自己跑 —— 没有 systemd timer）。
+- 改判定规则：改仓库 `deploy/env-upgrade/cwq_env_upgrade.py`，
+  跑 `python3 -m unittest discover -s deploy/env-upgrade -p 'test_*.py'`，
+  再 `install -m 0755` 覆盖服务器上那份。
+
 **确认稳定后可以删。** 里面的 nginx 配置是宝塔形态的老写法，
 新机用的是 `deploy/nginx/acct.xins.live.conf`（Debian 形态），
 两者不能直接互换。
