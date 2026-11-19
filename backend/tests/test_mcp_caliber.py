@@ -349,7 +349,7 @@ def test_工具清单的字段说明与只读注解完整():
 
     proposal_tools = {"propose_voucher_changes", "propose_accounting_changes",
                       "get_change_proposal"}
-    write_tools = {"modify_report"}
+    write_tools = {"modify_report", "link_shared_card_vouchers"}
     tools = asyncio.run(mcp_server.list_tools())
     for tool in tools:
         assert tool.title, f"{tool.name} 没有 title"

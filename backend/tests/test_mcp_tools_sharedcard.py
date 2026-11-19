@@ -26,6 +26,7 @@ from mcp.types import CallToolResult
 from pydantic import BaseModel
 from sqlalchemy import select
 
+from app.core.config import settings
 from app.models.accounting import Subject
 from app.models.book import Book
 from app.models.system import UserBook
@@ -575,3 +576,100 @@ def test_旧插件没有关联路由时返回not_supported(ctx, monkeypatch):
     monkeypatch.setattr(sharedcard, "call_plugin_route", unavailable)
     error = error_of(sharedcard.get_shared_card_voucher_links(ctx=ctx, card_id=1))
     assert error["code"] == "not_supported", error
+
+
+# --------------------------------------------------------------------------- 建立关联
+#
+# 写路径：默认关；打开后写的是**插件的核对组**，校验走页面那一条确认路径。
+
+@pytest.fixture
+def 写令牌(db, admin_user):
+    """一枚**当前有效**的令牌。
+
+    直接写业务数据要求「令牌是本人现在在用的那枚」—— token_id=0 的测试主体
+    过不了这道闸，所以这里真造一行。
+    """
+    from app.models.mcp import McpToken
+
+    row = McpToken(user_id=admin_user.id, name="MCP 写测试",
+                   token_hash=uuid.uuid4().hex + uuid.uuid4().hex)
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    return _ctx(McpPrincipal(user_id=admin_user.id, username=admin_user.username,
+                             token_id=row.id, token_name=row.name))
+
+def test_建关联默认关着(ctx, monkeypatch):
+    """默认关：工具在清单里，但调用被拒 —— 与 modify_report 同一套灰度。"""
+    monkeypatch.setattr(settings, "mcp_sharedcard_writes_enabled", False)
+    monkeypatch.setattr(settings, "mcp_proposals_kill_switch", False)
+    error = error_of(sharedcard.link_shared_card_vouchers(
+        ctx=ctx, card_id=1, tx_ids=[], entry_ids=[1]))
+    assert error["code"] == "forbidden", error
+    assert "MCP_SHAREDCARD_WRITES_ENABLED" in error["message"], error
+
+
+def test_总开关停掉建关联(ctx, monkeypatch):
+    """``mcp_proposals_kill_switch`` 是「停掉 MCP 全部写入」的总开关。"""
+    monkeypatch.setattr(settings, "mcp_sharedcard_writes_enabled", True)
+    monkeypatch.setattr(settings, "mcp_proposals_kill_switch", True)
+    error = error_of(sharedcard.link_shared_card_vouchers(
+        ctx=ctx, card_id=1, tx_ids=[], entry_ids=[1]))
+    assert error["code"] == "forbidden", error
+    assert "紧急关闭" in error["message"], error
+
+
+def test_没有分录不成一组(写令牌, monkeypatch):
+    """纯流水没有「配对」这回事 —— 核对组必须有凭证那一侧。"""
+    monkeypatch.setattr(settings, "mcp_sharedcard_writes_enabled", True)
+    error = error_of(sharedcard.link_shared_card_vouchers(
+        ctx=写令牌, card_id=1, tx_ids=["tx-1"], entry_ids=[]))
+    assert error["code"] == "bad_request", error
+
+
+def test_建出来的就是一条真核对组且双向都查得到(
+        核对组素材, shared, client, auth, 写令牌, monkeypatch):
+    """写进去的是插件的核对组本身：撤销之后回查为 0，不是只回一张回执。"""
+    monkeypatch.setattr(settings, "mcp_sharedcard_writes_enabled", True)
+    case = 核对组素材
+    card_id = case["card_id"]
+    body = _call(sharedcard.link_shared_card_vouchers, ctx=写令牌, card_id=card_id,
+                 tx_ids=case["bank_ids"], entry_ids=case["entry_ids"])
+    assert body["ok"] is True, body
+    assert body["group_id"], body
+
+    links = _call(sharedcard.get_shared_card_voucher_links,
+                  ctx=写令牌, card_id=card_id, tx_id=case["bank_ids"][0])
+    assert links["total"] == 1, links
+    link = links["links"][0]
+    assert {row["id"] for row in link["bank"]} == set(case["bank_ids"])
+    assert {row["entry_id"] for row in link["vouchers"]} == set(case["entry_ids"])
+
+    _json(client.delete(
+        shared + f"/cards/{card_id}/reconciliations/{body['group_id']}",
+        headers=auth))
+    assert _call(sharedcard.get_shared_card_voucher_links,
+                 ctx=写令牌, card_id=card_id,
+                 tx_id=case["bank_ids"][0])["total"] == 0
+
+
+def test_两侧不等没写原因整组被拒(核对组素材, 写令牌, monkeypatch):
+    """差额容许存在，但不许悄悄存在 —— 校验是插件那一份，MCP 原样转达。"""
+    monkeypatch.setattr(settings, "mcp_sharedcard_writes_enabled", True)
+    case = 核对组素材
+    error = error_of(sharedcard.link_shared_card_vouchers(
+        ctx=写令牌, card_id=case["card_id"],
+        tx_ids=case["bank_ids"], entry_ids=case["entry_ids"][:1]))
+    assert error["code"] == "bad_request", error
+    assert "容缺原因" in error["message"], error
+
+
+def test_流水不存在时整组不写入(核对组素材, 写令牌, monkeypatch):
+    """来源变了就整组不写 —— 不会有「半组」。"""
+    monkeypatch.setattr(settings, "mcp_sharedcard_writes_enabled", True)
+    case = 核对组素材
+    error = error_of(sharedcard.link_shared_card_vouchers(
+        ctx=写令牌, card_id=case["card_id"],
+        tx_ids=["tx-不存在"], entry_ids=case["entry_ids"]))
+    assert error["code"] == "bad_request", error
+    assert "不存在" in error["message"], error

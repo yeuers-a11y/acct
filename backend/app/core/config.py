@@ -779,6 +779,16 @@ class Settings(BaseSettings):
     # 「停掉 MCP 全部写入」的开关，只停提案不停报表改动，就不是总开关了。
     mcp_report_writes_enabled: bool = False
 
+    # 共享卡「流水 ↔ 凭证」建立关联的功能开关（``link_shared_card_vouchers``）。
+    # **默认关**，与报表开关分开：打开它只代表「能建关联」，不会顺带打开
+    # 改报表或改账的入口。
+    #
+    # 建关联写的是**核对记录**（插件自己的表），不是凭证、不是账上的数；
+    # 连错了在「流水对账」页上撤销即可。但它是 MCP 上第三条直接写业务数据、
+    # 且不需要二次审批的路径，沿用「新写路径默认关闭、显式灰度」。
+    # 紧急总开关 ``mcp_proposals_kill_switch`` 同样管这里。
+    mcp_sharedcard_writes_enabled: bool = False
+
     # 审核链接的**可信站点根地址**（如 ``https://cwq.example.com``）。
     #
     # 链接只由它 + ``/#/mcp-review/{id}?book_id={book_id}`` 拼出来，

@@ -12,9 +12,11 @@
 都重新查 ``UserBook`` 与 ``sys_user``，**不做跨请求缓存**（与
 ``core/deps.py`` 的 ``_link_or_403`` 同一个原则）。
 
-**默认只读。** 写入只有两条路：待审提案（``can_propose_*``），或被显式
-放开的**报表模板改动**（``require_write_capability`` —— 全局开关 + 令牌是
-本人当前那枚 + 账套 OWNER，见 ``app/mcp/tools/reports.py``）。
+**默认只读。** 写入只有三条路：待审提案（``can_propose_*``）；被显式放开的
+**报表模板改动**（``require_write_capability`` —— 全局开关 + 令牌是本人当前
+那枚 + 账套 OWNER，见 ``app/mcp/tools/reports.py``）；以及被显式放开的
+**共享卡核对关联**（同一道 ``require_write_capability``，见
+``app/mcp/tools/sharedcard.py``）。
 
 **凭据形态。**
 明文 ``mcp_<token_urlsafe(32)>``，库里只存 ``sha256(明文)``。前缀只用于

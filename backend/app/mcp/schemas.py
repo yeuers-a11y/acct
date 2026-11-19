@@ -1364,6 +1364,14 @@ class SharedCardVoucherLinksResult(McpResult):
     total: int = Field(default=0, description="范围内关联总条数（不受分页影响）")
 
 
+class SharedCardVoucherLinkCreatedResult(McpResult):
+    """``link_shared_card_vouchers`` 的出参：新建的那条关联的回执。"""
+
+    ok: bool = Field(default=False, description="已经写入（不是提案，也不需要二次确认）")
+    card_id: int = Field(default=0, description="共享卡 id")
+    group_id: int = Field(default=0, description="新建的核对组 id（撤销或后续核对时用）")
+
+
 class AccountLedgerRow(SharedCardLedgerRow):
     """普通账户账面侧的一笔分录。**字段与共享卡账面侧同一套**。
 
@@ -1528,7 +1536,7 @@ __all__ = [
         "SharedCardLedgerLineResult", "SharedCardLedgerRow", "SharedCardMember",
         "SharedCardVoucherLink", "SharedCardVoucherLinkBank",
         "SharedCardVoucherLinkBook", "SharedCardVoucherLinkVoucher",
-        "SharedCardVoucherLinksResult",
+        "SharedCardVoucherLinksResult", "SharedCardVoucherLinkCreatedResult",
         "SubjectRef", "SubjectRow",
         "TrendBook", "TrendPoint", "TrendYoy", "VoucherEntryRow", "VoucherGroupRow",
     "VoucherGroupTotals", "VoucherRow", "YearProgress", "ReportBook",

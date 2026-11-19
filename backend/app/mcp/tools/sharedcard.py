@@ -25,25 +25,30 @@
 代调插件路由则只有一份算式，且插件自己的权限判断（账套授权、卡的归属）
 一条不少地生效 —— 调用者始终是**那个用户**。
 
-**只读**：这几个工具只查不改。AI 看完可以给出结论，但**不落库** —— 核对结果
-由人在页面上确认（插件那边本来也只对账、不制证）。
+**写只开一条窄路**：``link_shared_card_vouchers`` 能把流水与凭证**关联**
+起来（写的是插件的核对记录，不是凭证、不是账上的数）。它默认关着
+（``MCP_SHAREDCARD_WRITES_ENABLED``），且校验全部沿用页面那条确认路径。
 """
+import json
 from decimal import Decimal, InvalidOperation
 from typing import Annotated, Optional
 
 from mcp.server.mcpserver import Context
 from pydantic import Field
 
+from app.core.config import settings
+from app.mcp.auth import require_write_capability
 from app.mcp.errors import McpBadRequest, McpForbiddenError, McpInternalError, McpNotFoundError, McpNotSupportedError, McpTimeoutError
 from app.mcp.schemas import (
     SharedCardLedgerLineResult,
+    SharedCardVoucherLinkCreatedResult,
     SharedCardVoucherLinksResult,
 )
 from app.mcp.tools.base import (
-    LooseText, Page, PageSize, add_readonly_tool, current_tool_context,
-    envelope, mcp_tool,
+    LooseText, Page, PageSize, add_readonly_tool, add_write_tool,
+    current_tool_context, envelope, mcp_tool,
 )
-from app.plugins.call import call_plugin_route
+from app.plugins.call import call_plugin_route, call_plugin_write
 from app.plugins.errors import PluginError
 
 #: 共享卡对账插件的 id。
@@ -59,6 +64,8 @@ SHARED_CARD_MIN_VERSION = "2.4.0"
 #: **只抬这一条路由的门槛，不动组级的**：旧插件上的资金线、账面线照样能用，
 #: 不能因为这一个新工具把它们的门槛也一起抬高。
 SHARED_CARD_VOUCHER_LINKS_MIN_VERSION = "2.9.9"
+#: 建立关联（``POST /voucher-links``）是 2.9.10 才有的路由。
+SHARED_CARD_VOUCHER_LINKS_WRITE_MIN_VERSION = "2.9.10"
 
 
 # --------------------------------------------------------------------------- 参数契约
@@ -104,6 +111,38 @@ def _call(route: str, params: Optional[dict] = None, *,
                                  minimum_version=minimum_version or SHARED_CARD_MIN_VERSION)
     except PluginError as exc:
         raise _plugin_error(exc) from exc
+
+
+def _write_call(route: str, payload: dict, *, minimum_version: str):
+    """以**当前 MCP 主体**的身份提交插件的一条写路由。
+
+    身份仍是那个用户 —— 插件自己的「这张卡是不是你的」「这本账你能不能写」
+    照旧生效，宿主没有替它放宽任何一条（与 :func:`call_plugin_write` 同一套）。
+    """
+    tc = current_tool_context()
+    try:
+        return call_plugin_write(
+            SHARED_CARD_PLUGIN, route, user_id=tc.principal.user_id,
+            body=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            content_type="application/json", request_id=tc.request_id,
+            minimum_version=minimum_version)
+    except PluginError as exc:
+        raise _plugin_error(exc) from exc
+
+
+def _require_writes_enabled() -> None:
+    """全局开关。**默认关** —— 与 ``modify_report`` 同一套灰度。
+
+    紧急总开关 ``mcp_proposals_kill_switch`` 是「停掉 MCP 全部写入」的那一个，
+    只停提案不停这里，它就不是总开关了。
+    """
+    if settings.mcp_proposals_kill_switch:
+        raise McpForbiddenError(
+            "MCP 写入已被紧急关闭（总开关已打开），现在不能建立核对关联")
+    if not settings.mcp_sharedcard_writes_enabled:
+        raise McpForbiddenError(
+            "MCP 建立共享卡核对关联当前未开启"
+            "（需要 MCP_SHAREDCARD_WRITES_ENABLED=true）")
 
 
 def _money(value) -> Optional[str]:
@@ -382,6 +421,68 @@ def get_shared_card_voucher_links(
         page_size=int(payload.get("page_size") or 0), total=total)
 
 
+_DESC_LINK = (
+    "把共享卡上的一笔或多笔**银行流水**与一笔或多笔**账面凭证分录**建立"
+    "一条核对关联 —— 就是人在「流水对账」页上点「确认核对」做的同一件事，"
+    "**当场写入、不是提案、不需要二次确认**。"
+    "一组可以含多笔流水、多笔分录（跨月容缺、跨账套核对都是常态），"
+    "所以一对多、多对多都这么建，不会退化成一对一。"
+    "id 从读工具来：流水 id 是 get_fund_line 的 rows[].id，"
+    "分录 id 是 get_shared_card_ledger_line 的 rows[].id；"
+    "先读再连，宿主不替你挑，也不给候选。"
+    "**两侧合计不相等时必须在 note 里写容缺原因**（例如流水次月才到），"
+    "不写会被服务端拒绝 —— 差额容许存在，但不许悄悄存在。"
+    "tx_ids 留空、只给分录是**账面互抵**：不经过银行，要求借方合计等于贷方"
+    "合计且借贷两方都有分录。"
+    "服务端的校验与页面完全同一套：收付方向、归属冲突、既有凭证、"
+    "分录是否已被别的组占用、来源是否在操作期间变化，任何一条不过就整组"
+    "不写入。连错了到「流水对账」页撤销即可。"
+    "建完用 get_shared_card_voucher_links 回查确认。"
+    "需要共享卡插件 2.9.10 或更高版本；开关没打开时会被拒（不是在清单外）。"
+)
+
+
+@mcp_tool(name="link_shared_card_vouchers", description=_DESC_LINK)
+def link_shared_card_vouchers(
+    ctx: Context,
+    card_id: CardId,
+    tx_ids: Annotated[list[LooseText], Field(
+        description="要连进来的银行流水 id（get_fund_line 的 rows[].id）；"
+                    "账面互抵时传空列表")],
+    entry_ids: Annotated[list[int], Field(
+        description="要连进来的账面分录 id（get_shared_card_ledger_line 的 rows[].id）；"
+                    "至少一笔 —— 没有凭证分录就不成一组")],
+    note: Annotated[Optional[LooseText], Field(
+        description="备注；两侧金额有差额时**必填**，写清容缺原因")] = None,
+) -> "SharedCardVoucherLinkCreatedResult":
+    """把共享卡的流水与凭证关联成一条核对记录。"""
+    tc = current_tool_context(ctx)
+    # 三道闸：全局开关 → 令牌是本人现在在用的那枚 → 插件侧账套写权限。
+    _require_writes_enabled()
+    require_write_capability(tc.db, tc.principal,
+                             subject="建立共享卡核对关联")
+    if not entry_ids:
+        raise McpBadRequest(
+            "至少选一笔账面分录：一条核对关联必须有凭证那一侧。")
+    result = _write_call(
+        f"/cards/{int(card_id)}/voucher-links",
+        {"bank": list(tx_ids or []), "entries": list(entry_ids), "note": note},
+        minimum_version=SHARED_CARD_VOUCHER_LINKS_WRITE_MIN_VERSION)
+    notes = [
+        "**已经写入**：这是核对记录（插件的核对组），不是提案、不需要二次"
+        "确认；它不是凭证，也不会动账上的数。",
+        "连错了到「流水对账」页撤销那一组即可 —— 撤销会把组里的流水与分录"
+        "放回待核对，不改任何凭证。",
+        "回查用 get_shared_card_voucher_links（传 tx_ids 里任意一笔的 tx_id，"
+        "或凭证的 voucher_id）。",
+    ]
+    tc.count(1)
+    return envelope(
+        SharedCardVoucherLinkCreatedResult, caliber="shared_card_voucher_links",
+        notes=notes, ok=bool(result.get("ok")), card_id=int(card_id),
+        group_id=int(result.get("id") or 0))
+
+
 def register(server):
     """把这一组工具注册到 MCP 服务上。
 
@@ -394,7 +495,11 @@ def register(server):
         (get_shared_card_voucher_links, "查共享卡流水与凭证的关联"),
     ):
         add_readonly_tool(server, fn, name=fn.__name__, title=title)
+    add_write_tool(server, link_shared_card_vouchers,
+                   name=link_shared_card_vouchers.__name__,
+                   title="建共享卡流水与凭证的关联")
 
 
 __all__ = ["SHARED_CARD_PLUGIN", "get_shared_card_ledger_line",
-           "get_shared_card_voucher_links", "register"]
+           "get_shared_card_voucher_links", "link_shared_card_vouchers",
+           "register"]

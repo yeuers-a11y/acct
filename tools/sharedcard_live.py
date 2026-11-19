@@ -1222,6 +1222,35 @@ def register_workspace(registrar, ctx):
         # （那份 0.9 MB，一次往返一秒多），直接用这份打补丁。
         return {"id": root_id, "ok": True, "group": _group_view(group)}
 
+    def link(card_id: int, payload: dict):
+        """MCP 建立关联：**快照由服务器自己取**，再走页面那条确认路径。
+
+        页面送快照是为了防「页面上的旧数据」；MCP 没有那份旧数据 ——
+        调用方给的就是当下的 id，服务器读回来就是当下的账。所以这里先读
+        一次工作台，把两侧签名按读到的内容填好，剩下的校验（金额、方向、
+        容缺原因、归属冲突、占用）一条不少地交给 ``confirm``。
+        """
+        _require_caps()
+        model = _live_workspace(ctx, card_id)
+        tx_ids = payload.get("bank") or []
+        entry_ids = payload.get("entries") or []
+        if not isinstance(tx_ids, list) or not isinstance(entry_ids, list):
+            _fail("bank 与 entries 都要是列表。")
+        tx_map = {t["id"]: t for t in model.get("transactions") or []}
+        entry_map = {e["id"]: e for e in model.get("entries") or []}
+        bank = [tx_map.get(key) for key in tx_ids]
+        entries = [entry_map.get(key) for key in entry_ids]
+        if any(item is None for item in bank):
+            _fail("所选银行交易不存在或来源已变化，请重新查询后再连。", 409)
+        if any(item is None for item in entries):
+            _fail("所选账面分录不存在或来源已变化，请重新查询后再连。", 409)
+        return confirm(card_id, {
+            "bank": tx_ids, "entries": entry_ids,
+            "note": payload.get("note"),
+            "bank_snapshot": [_bank_signature(t) for t in bank],
+            "entry_snapshot": [_entry_signature(e) for e in entries],
+        })
+
     def _top_up(card_id: int, payload: dict, model: dict):
         """**容缺组补流水**（2.9.7 起）—— 把新到的流水并回**原来那一组**。
 
@@ -1490,6 +1519,8 @@ def register_workspace(registrar, ctx):
     registrar.get("/cards/{card_id}/ledger-line", ledger_line)
     # 2.9.9：流水 ↔ 凭证的关联（有效核对组；一对多、多对多都按组给）。
     registrar.get("/cards/{card_id}/voucher-links", voucher_links)
+    # 2.9.10：MCP 建立关联（快照由服务器自己取，校验与页面同一条路径）。
+    registrar.post("/cards/{card_id}/voucher-links", link)
     registrar.get("/cards/{card_id}/candidates", candidates)
     registrar.post("/cards/{card_id}/ownership", set_owner)
     registrar.post("/cards/{card_id}/reconciliations", confirm)

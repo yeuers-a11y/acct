@@ -7905,7 +7905,7 @@ public_api.data_read → Table(name, metadata, autoload_with=engine)   # 每次�
 
 插件新增三条只读路由（`/cards/{id}/fund-line`、`/ledger-line`、`/candidates`），
 宿主当时新增五个 MCP 工具；当前统一资金卡来源并移除候选与两侧差异入口后，
-共享卡使用以下四个工具：
+共享卡使用以下五个工具：
 
 | MCP 工具 | 读什么 |
 |---|---|
@@ -7913,6 +7913,7 @@ public_api.data_read → Table(name, metadata, autoload_with=engine)   # 每次�
 | `get_fund_line` | **银行侧**连续资金线（多份文件重叠的同一笔已合并成一笔） |
 | `get_shared_card_ledger_line` | **账面侧**资金线（各成员账套登记科目上的逐笔分录与余额） |
 | `get_shared_card_voucher_links` | **流水 ↔ 凭证的关联**：已记录的人工核对组（一条可含多笔流水、多张凭证） |
+| `link_shared_card_vouchers` | **建立**一条这样的关联（写核对记录，不是凭证）；默认关，需 `MCP_SHAREDCARD_WRITES_ENABLED=true` |
 
 **口径只有一份**：MCP 这几个工具读的是**插件算出来**的那两条线（共享卡的工作台
 模型），宿主**不重算**。宿主这边只做三件事 —— 代用户调插件的只读路由、把插件的字段
@@ -8339,7 +8340,7 @@ app/mcp/
     ├── navigation.py 4 个（list_books / list_periods / find_subjects / accounting_context）
     ├── detail.py     6 个（search_vouchers / ledger_balance / monthly_detail / list_fund_sources / get_fund_line / get_account_ledger_line）
     ├── analysis.py   2 个（income_expense_trend / render_report）
-    ├── sharedcard.py 2 个（get_shared_card_ledger_line / get_shared_card_voucher_links）
+    ├── sharedcard.py 3 个（get_shared_card_ledger_line / get_shared_card_voucher_links / link_shared_card_vouchers）
     ├── proposals.py  3 个（propose_voucher_changes / propose_accounting_changes / get_change_proposal）
     └── reports.py     2 个（get_report_design / modify_report）
 
@@ -8349,7 +8350,7 @@ app/models/mcp.py        McpToken 表模型
 migrations/versions/0034_mcp_token.py
 ```
 
-**为什么工具按语义拆模块，而不是一个 `tools.py`。** 十九个工具是六块独立的业务语义（导航 / 明细 / 分析 / 共享卡 / 提案 / 报表），合在一个文件里会超过一千行，而真正共用的那部分（会话、异常兜底、审计、账套授权）已经抽到 `tools/base.py` 了 —— 共用的抽走，剩下按语义分开，比按「文件大小」分开更耐改。
+**为什么工具按语义拆模块，而不是一个 `tools.py`。** 二十个工具是六块独立的业务语义（导航 / 明细 / 分析 / 共享卡 / 提案 / 报表），合在一个文件里会超过一千行，而真正共用的那部分（会话、异常兜底、审计、账套授权）已经抽到 `tools/base.py` 了 —— 共用的抽走，剩下按语义分开，比按「文件大小」分开更耐改。
 
 #### 请求流
 
@@ -8500,7 +8501,7 @@ MCP 密钥是永不过期的永久读凭据，只凭一枚（可能被偷走的�
 
 #### 生产启用状态
 
-生产端点 `https://acct.xins.live/api/mcp` 首次开通时已通过端到端验收：`initialize` → `notifications/initialized`（202）→ `tools/list`（当时为十个工具）→ `list_books` / `list_periods` 真实取数。当前代码注册 19 个工具，不能把首次验收时的数量当成现行工具清单。
+生产端点 `https://acct.xins.live/api/mcp` 首次开通时已通过端到端验收：`initialize` → `notifications/initialized`（202）→ `tools/list`（当时为十个工具）→ `list_books` / `list_periods` 真实取数。当前代码注册 20 个工具，不能把首次验收时的数量当成现行工具清单。
 
 - **后端不用配**：`MCP_ENABLED` 默认 true，迁移 `0034_mcp_token` 已应用，生产 `.env` **一条 `MCP_*` 都没有**，全走默认。`MCP_ALLOWED_HOSTS` 留空 = 传输层不校验 Host 头（令牌闸门仍在；开这层防护要设 `acct.xins.live,acct.xins.live:*` 并重启 `cwq-api`，配错的表现是请求被挡在传输层 400/421，**不是** 401）。**报表模板的写路径默认也是关的**（`MCP_REPORT_WRITES_ENABLED` 默认 false）—— 要在生产放开，得在 `.env` 里显式写 `MCP_REPORT_WRITES_ENABLED=true` 并重启 `cwq-api`；不写就是只读（工具在清单里，调用会被回一条结构化的 forbidden，一个字都不改）。
 - **nginx 块必须手工同步到宝塔 vhost**：生产站点是宝塔管理的 `/www/server/panel/vhost/nginx/acct.xins.live.conf`，**发布脚本不碰它** —— 仓库里 `deploy/nginx/cwq.conf` 那份是 `/opt/cwq` 布局用的，`deploy/nginx/acct.xins.live.conf` 才是生产形态的模板。同步时**不要照抄 `cwq.conf` 里的 `include /etc/nginx/cwq-include/cwq-rl-api*.conf;`**：那个目录只在 `/opt/cwq` 维护机布局下存在，生产没有，照抄过去 `nginx -t` 直接失败（§11.7.6 同一个坑的另一面）。生产当前生效的是手工插入的同名块，备份在 `acct.xins.live.conf.bak.20261022-093056-pre-mcp`。
@@ -8646,7 +8647,7 @@ agent 第一次调用拿到的就是**缺一半的事实**：得先发现不对�
 
 ##### 共享卡的 caliber：两侧不可相减
 
-共享卡那四个工具（2.4.0 起）用的是**另外两个 caliber**：`bank_statement_line`
+共享卡那组工具（前三个 2.4.0 起）用的是**另外两个 caliber**：`bank_statement_line`
 （银行侧）与 `shared_card_ledger_line`（账面侧），另加 `fund_sources`
 （卡清单）；关联查询是第四个 caliber `shared_card_voucher_links`
 （人已确认的核对组，一组可含多笔流水、多张凭证）。
@@ -8661,7 +8662,8 @@ agent 第一次调用拿到的就是**缺一半的事实**：得先发现不对�
 另有一条也要写进 `notes[]`：**两侧要各调一次，宿主不给候选配对、也不给两侧差额**
 （逐笔比由调用方自己来 —— 2026-11-16 起 MCP 不再暴露候选工具）。
 
-这四个工具**只读不落库**：AI 看完给结论，核对结果由人在页面上确认。
+前四个工具**只读不落库**；第五个 `link_shared_card_vouchers`（2.9.10 起）
+**直接写核对记录**（不是凭证、不动账上的数），默认关、需显式打开。
 
 ---
 
