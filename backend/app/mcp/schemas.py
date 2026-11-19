@@ -1337,10 +1337,96 @@ class AccountLedgerLineResult(McpResult):
     total: int = Field(default=0, description="范围内账面分录总笔数（不受分页影响）")
 
 
+# --------------------------------------------------------------------- 报表设计
+#
+# 「渲染态」（上面那批 ReportXxx）与「**设计态**」（下面这批 DesignXxx）是两回事：
+# 渲染态给的是**算出来的数**（报表页看到的），设计态给的是**这张表怎么算**
+# （行、列、公式）。MCP 要改的是后者。
+
+
+class DesignTemplate(_Row):
+    """报表模板（设计态）。"""
+
+    id: int = Field(description="模板 id（**账套内**编号，跨账套无意义）")
+    code: str = Field(description="模板编码（稳定标识：内置表是 BALANCE_SHEET / "
+                                   "INCOME_SHEET，自建表是 CUSTOM_xxxxxxxxxx）")
+    name: str = Field(description="模板名（报表清单、打印抬头、导出文件名都用它）")
+    type: str = Field(description="模板类型：BALANCE_SHEET / INCOME_SHEET / CUSTOM"
+                                   "（是不是内置原版看 is_builtin，不看这里）")
+    remark: str = Field(default="", description="备注")
+    is_builtin: bool = Field(description="是不是系统内置的**原版**"
+                                    "（所有账套共看的那一份）")
+    book_id: Optional[int] = Field(default=None, description="归属账套；"
+                                                     "内置原版为 null")
+
+
+class DesignRow(_Row):
+    """设计态的一行。"""
+
+    row_no: int = Field(description="行号（公式里引用的就是这个号）")
+    label: str = Field(description="项目名（**印在报表上给人看的**）")
+    indent: int = Field(default=0, description="缩进层级")
+    bold: bool = Field(default=False, description="是否加粗")
+    hidden: bool = Field(default=False, description="是否隐藏（不打印）")
+    style: dict[str, Any] = Field(
+        default_factory=dict,
+        description="行的样式。**双栏表（资产负债表）的右栏项目名、行次、缩进"
+                    "就存在这里**（label_right / kind_left / kind_right / "
+                    "indent_right / bold_right / line_left / line_right / "
+                    "source_row_no）—— 只看 label 会以为右栏是空的")
+
+
+class DesignCol(_Row):
+    """设计态的一列。"""
+
+    col_no: int = Field(description="列号（从 2 起；第 1 列是固定的「项目」列）")
+    letter: str = Field(description="列字母（B、C…），公式里用它引用")
+    label: str = Field(description="列标题")
+    kind: str = Field(description="这一列算的是什么数：FORMULA（按单元格公式）/ "
+                                  "BALANCE_CLOSING（期末余额）/ BALANCE_OPENING（期初余额）/ "
+                                  "PERIOD_AMOUNT（本期发生额）/ YTD_AMOUNT（本年累计）/ "
+                                  "PERIOD_DEBIT（本期借方）/ PERIOD_CREDIT（本期贷方）")
+    hidden: bool = Field(default=False, description="是否隐藏")
+    width: Optional[int] = Field(default=None, description="列宽")
+
+
+class DesignCell(_Row):
+    """设计态的一个单元格（只有公式，没有数）。"""
+
+    row_no: int = Field(description="行号")
+    col_no: int = Field(description="列号")
+    formula: str = Field(description="公式；空串表示这一格不取数")
+
+
+class ReportDesignResult(McpResult):
+    """``get_report_design`` 的出参：一张报表模板的**结构**。"""
+
+    template: DesignTemplate = Field(description="模板信息")
+    rows: list[DesignRow] = Field(default_factory=list, description="行（按行号排）")
+    cols: list[DesignCol] = Field(default_factory=list, description="列（按列号排）")
+    cells: list[DesignCell] = Field(
+        default_factory=list, description="单元格公式（按行号、列号排）")
+    structure_digest: str = Field(
+        description="结构指纹（sha256）。**改表时带上它**：服务端会比对，"
+                    "对不上说明你读完之后有人改过这张表，整批拒绝，不会盖掉人家的改动")
+    writable: bool = Field(description="当前身份能不能改这张表（账套 OWNER 或管理员）")
+
+
+class ReportModifyResult(McpResult):
+    """``modify_report`` 的出参：一批改动**已经落库**。"""
+
+    applied: list[dict[str, Any]] = Field(
+        default_factory=list,
+        description="逐个动作的回执：{action, ok, ...}。action 是动作名；"
+                    "create_template / copy_template 的回执里带新模板的 code 与 id；"
+                    "插删行列的回执里带 formulas_shifted（公式引用被改写的条数）")
+
+
 __all__ = [
     "CURRENCY", "AccountingContextResult", "AccountLedgerLineResult",
     "AccountLedgerRow", "BalanceCheck", "BalanceRow",
     "BookBrief", "BookInit", "BookSummary", "CashSubject",     "ClosedPeriod", "ContextPeriod", "ContextYear", "FindSubjectsResult",
+    "DesignCell", "DesignCol", "DesignRow", "DesignTemplate",
     "FundLineIssue", "FundLineResult", "FundLineRow", "FundLineSource",
     "FundLineSummary",
     "FundSource", "FundSourceListResult",
@@ -1351,6 +1437,7 @@ __all__ = [
     "PeriodRow",
     "ProposalOperationRow", "ProposalResult", "ProposalView",
     "RenderReportResult", "ReportCell", "ReportChecks", "ReportColumn",
+    "ReportDesignResult", "ReportModifyResult",
     "ReportPeriod", "ReportRow",
     "ReportTemplateRef", "SearchVouchersResult", "SharedCardBrief",
         "SharedCardLedgerLineResult", "SharedCardLedgerRow", "SharedCardMember",

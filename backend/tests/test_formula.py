@@ -221,3 +221,32 @@ def test_科目不存在按0继续计算():
 def test_列名与列号互转():
     assert col_to_no("A") == 1 and col_to_no("Z") == 26 and col_to_no("AA") == 27
     assert no_to_col(1) == "A" and no_to_col(27) == "AA"
+
+
+# ------------------------------------------------------------- 地址改写
+#
+# 插删行列时公式引用要跟着走。**改写结果必须还是合法公式** —— 改出
+# 「B2: 0」这种半截区域，那一格会永远报错、合计金额静默丢失。
+
+
+@pytest.mark.parametrize("src, expect", [
+    ("合计(B2:B8)", "合计(B2:B7)"),
+    ("合计(B2: B8)", "合计(B2:B7)"),
+    ("合计( B2 : B8 )", "合计( B2:B7 )"),
+])
+def test_删行时带空白的区域照常收缩(src, expect):
+    """冒号前后有没有空格都是能存进库的公式，改写都得认出来。
+
+    认不出区域就会把左端点当单地址替成「0」，产出 ``合计(B2: 0)`` ——
+    语法非法，那一格此后每次渲染都报错。
+    """
+    from app.reports.formula import rewrite_refs
+
+    new = rewrite_refs(src, row_shift=(9, -1), drop_row=8)
+    assert new == expect, new
+
+
+def test_删行时单地址命中被删行按0():
+    from app.reports.formula import rewrite_refs
+
+    assert rewrite_refs("C5+C6", row_shift=(6, -1), drop_row=5) == "0+C5"

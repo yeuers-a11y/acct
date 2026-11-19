@@ -1,9 +1,9 @@
 """MCP 服务本体：工具注册表、子应用工厂。
 
 **这一层只做三件事**：建 ``MCPServer``、把工具注册进去、把子应用包成父应用
-能挂的一条路由。工具的实现分散在 ``app/mcp/tools/`` 下五个模块里
-（导航 / 明细 / 分析 / 资金卡 / 提案），各自导出 ``register(server)`` ——
-分开是因为它们是五块独立的业务语义，合在一个文件里会有六百行以上的单文件。
+能挂的一条路由。工具的实现分散在 ``app/mcp/tools/`` 下六个模块里
+（导航 / 明细 / 分析 / 资金卡 / 提案 / 报表），各自导出 ``register(server)`` ——
+分开是因为它们是六块独立的业务语义，合在一个文件里会有六百行以上的单文件。
 
 **传输方式：Streamable HTTP + stateless。**
 生产是 4 worker 多进程（``scripts/start_server.py``）。有状态的 MCP session
@@ -35,7 +35,7 @@ from starlette.applications import Starlette
 from app.core.config import mcp_allowed_host_list, settings
 
 from app.mcp.asgi import MCP_INNER_PATH, MCP_PATH, build_mcp_asgi
-from app.mcp.tools import analysis, detail, navigation, proposals, sharedcard
+from app.mcp.tools import analysis, detail, navigation, proposals, reports, sharedcard
 
 log = logging.getLogger("cwq")
 
@@ -45,8 +45,8 @@ log = logging.getLogger("cwq")
 INSTRUCTIONS = """\
 本服务是「财务记账系统」的账套数据接口。外部 AI agent 通过它查询账套，
 回答「最近一笔租金是什么时候付出去的」「这个月电费付了吗」「今年收入
-费用怎么变」这类会计问题；另外有一个**受控写入**入口（见「改账」一节），
-改动账务数据时必须走它。
+费用怎么变」这类会计问题；另外有两个**写入**入口：改**账务数据**走「改账」
+一节（受控写入），改**报表模板**走「改报表」一节。
 
 ## 读什么
 
@@ -118,6 +118,23 @@ agent 能选的**：
 
 提案超时时用**同一个** `idempotency_key` 重试（拿到的是同一张提案／同一份
 回执）；**不要换键重造一批** —— 换键会被当成另一批业务，真的会落两次。
+
+## 改报表：直接做，不需要二次审批
+
+报表模板就是「这本账怎么算账」的定义 —— 哪些行、哪些列、每一格取什么数。
+`get_report_design` 读它的结构，`modify_report` 改它。
+
+* **改完直接落库，不需要二次审批**（报表改动本来就不需要身份验证）——
+  业务数据已经变了，**没有审核链接**，也不需要用户确认。照回执说「已经改好」。
+* **改之前先读一次 `get_report_design`**：行号与列号要以读到的为准，
+  公式里的引用用的就是它们。
+* **内置报表的原版改之前会自动复制一份到本账套**（写时复制）—— 改的是
+  副本，别的账套看到的还是原版；回执里 `forked=true` 就是这个意思。
+* **一批动作在同一个事务里**：有一条不过，整批都不生效。
+* **`expected_digests` 是乐观锁**：把你读到的 `structure_digest` 带过去，
+  服务端会比对 —— 你读完之后有人改过这张表，就整批拒绝，不会盖掉人家的改动。
+* 插删行列时**公式里的引用会自动跟着改**；被删行/列的引用按 0 处理，
+  不会静默指向相邻的行。回执里 `formulas_shifted` 是被改写的公式条数。
 
 ## 口径（每个返回体都带 `caliber` 与 `notes[]`，请一并读）
 
@@ -357,7 +374,7 @@ def transport_security() -> Optional[TransportSecuritySettings]:
 
 
 def register_tools(server: MCPServer) -> None:
-    """把五个工具模块注册到服务上。
+    """把六个工具模块注册到服务上。
 
     **幂等**：同一个 server 重复注册不会炸（``add_tool`` 对重名只告警，
     但告警是噪音）。用 server 上的一个标记记住「已经注册过」。
@@ -370,6 +387,8 @@ def register_tools(server: MCPServer) -> None:
     sharedcard.register(server)
     # 提案类工具（写的是提案元数据，不是业务数据；见 ``tools/proposals.py``）。
     proposals.register(server)
+    # 报表模板工具（**直接改业务数据**、不需要二次审批；见 ``tools/reports.py``）。
+    reports.register(server)
     try:
         server._cwq_tools_registered = True
     except AttributeError:  # pragma: no cover - 防御

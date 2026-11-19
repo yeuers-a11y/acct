@@ -7,10 +7,14 @@
    来自 ``sys_user_book``。
 2. **令牌永不过期。** 没有到期时间，不会因为时间自动失效。
 
-合起来的效果是：**令牌 = 绑定用户权限的只读镜像**。用户侧的任何权限变化
+合起来的效果是：**令牌 = 绑定用户权限的镜像**。用户侧的任何权限变化
 （改角色、撤账套授权、停用账号），agent 侧**立刻同步** —— 因为每次调用
 都重新查 ``UserBook`` 与 ``sys_user``，**不做跨请求缓存**（与
 ``core/deps.py`` 的 ``_link_or_403`` 同一个原则）。
+
+**默认只读。** 写入只有两条路：待审提案（``can_propose_*``），或被显式
+放开的**报表模板改动**（``require_write_capability`` —— 全局开关 + 令牌是
+本人当前那枚 + 账套 OWNER，见 ``app/mcp/tools/reports.py``）。
 
 **凭据形态。**
 明文 ``mcp_<token_urlsafe(32)>``，库里只存 ``sha256(明文)``。前缀只用于
@@ -450,6 +454,30 @@ def rotate_token(db: Session, row: McpToken, *,
     return new_row, plain
 
 
+def _token_is_current(db: Session, token_id: Optional[int],
+                      owner_user_id: int) -> Optional[McpToken]:
+    """这枚令牌是不是**本人现在在用的那枚**。
+
+    存在、归属本人、未停用、**未被吊销**、**不在轮换宽限期内**，
+    且本人仍是有效账号。
+
+    **宽限期只保留查询能力**这条判据只有这一份实现 —— 提案能力
+    （:func:`token_can_propose`）与直接写入能力（:func:`token_can_write`）
+    都从它这儿派生，不各写一遍；写两遍的话，改口的人只会改一份。
+    """
+    if token_id is None:
+        return None
+    row = db.get(McpToken, token_id)
+    if row is None or row.user_id != owner_user_id:
+        return None
+    if not row.enabled or row.revoked_at is not None or row.grace_until is not None:
+        return None
+    user = db.get(SysUser, row.user_id)
+    if user is None or not user.active:
+        return None
+    return row
+
+
 def token_can_propose(db: Session, token_id: Optional[int],
                       owner_user_id: int) -> bool:
     """这枚令牌**现在**能不能提修改提案 —— **判据只有这一份**（方案 §6.1）。
@@ -464,17 +492,23 @@ def token_can_propose(db: Session, token_id: Optional[int],
     令牌易主（换人绑定）或者本人已被停用，都不该再能提、能执行。
     领域层（``accounting/mcp_proposals``）与 MCP 前置筛调的是**同一个**函数。
     """
-    if token_id is None:
-        return False
-    row = db.get(McpToken, token_id)
-    if row is None or row.user_id != owner_user_id:
-        return False
-    if not row.enabled or row.revoked_at is not None or row.grace_until is not None:
-        return False
-    if not getattr(row, "can_propose_changes", False):
-        return False
-    user = db.get(SysUser, row.user_id)
-    return user is not None and bool(user.active)
+    row = _token_is_current(db, token_id, owner_user_id)
+    return row is not None and bool(getattr(row, "can_propose_changes", False))
+
+
+def token_can_write(db: Session, token_id: Optional[int],
+                    owner_user_id: int) -> bool:
+    """这枚令牌**现在**能不能**直接写**业务数据（不走提案、不等审批）。
+
+    与 :func:`token_can_propose` 同一套强谓词（本人当前那枚密钥、没停用、
+    没吊销、**不在轮换宽限期内**、本人账号有效），**只少一条能力位**。
+
+    **为什么不看 ``can_propose_changes``。** 那个能力位管的是「能不能提交
+    待审提案」；而报表改动**不需要二次审批**（用户 2026-11-19 定的）——
+    它不是提案，不该被提案的开关管着。真正拦住它的是另外三道：全局功能
+    开关、账套 OWNER 角色、以及这里这一条（**轮换宽限期的旧密钥不写**）。
+    """
+    return _token_is_current(db, token_id, owner_user_id) is not None
 
 
 def token_can_propose_accounting(db: Session, token_id: Optional[int],
@@ -550,6 +584,28 @@ def require_accounting_propose_capability(db: Session,
                 "（请本人在「外部拓展」页为这枚密钥开启）")
     if not token_can_propose_accounting(db, principal.token_id, principal.user_id):
         raise McpForbiddenError("该 MCP 密钥当前不能提出账务变更提案")
+    return row
+
+
+def require_write_capability(db: Session, principal: McpPrincipal, *,
+                             subject: str = "直接写入业务数据") -> McpToken:
+    """MCP 侧对**直接写入**（不走提案、不等二次审批）的 fail-closed 前置筛。
+
+    权威判据是 :func:`token_can_write`；这里只是在链路最前面给出**可读的
+    原因** —— 「该密钥已被吊销」与「你没开这个功能」对用户是两回事。
+
+    ``subject`` 是「要做什么」的说法，进文案（「该 MCP 密钥当前不能改动
+    报表」）。
+    """
+    row = db.get(McpToken, principal.token_id)
+    if row is not None and row.user_id == principal.user_id:
+        if not row.enabled:
+            raise McpForbiddenError(f"该 MCP 密钥当前不能{subject}")
+        if row.revoked_at is not None or row.grace_until is not None:
+            raise McpForbiddenError(
+                f"该 MCP 密钥已被吊销或处于轮换宽限期内，不能{subject}")
+    if not token_can_write(db, principal.token_id, principal.user_id):
+        raise McpForbiddenError(f"该 MCP 密钥当前不能{subject}")
     return row
 
 
@@ -641,7 +697,8 @@ __all__ = [
     "active_token_count", "books_of_user", "check_rate_limit", "delete_token",
     "delete_user_tokens", "digest_matches", "extract_bearer", "generate_token",
     "issue_token", "now_utc", "require_book", "require_book_access",
-    "require_propose_capability",
+    "require_propose_capability", "require_write_capability",
     "reset_rate_limits", "revoke_token", "revoke_user_tokens", "rotate_token",
-    "token_digest", "token_state", "unused_days", "verify_token",
+    "token_can_propose", "token_can_write", "token_digest", "token_state",
+    "unused_days", "verify_token",
 ]

@@ -25,12 +25,12 @@ from sqlalchemy import and_, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
-from app.api.reports import _visible_template
 from app.api.vouchers import _book_subjects, _serialize
 from app.core.db import get_db
 from app.core.deps import (get_book_link, get_current_user, get_my_book, normalize_role,
                             require_book_write)
 from app.models import Book, Period, PrintTemplate, ReportTemplate, Subject, SysUser, UserBook, Voucher
+from app.reports.design import ReportDesignError, visible_template
 # ``preview`` 是轻量的（只依赖 sqlalchemy），留在模块级。
 #
 # ``excel`` 则是**故意延迟导入**的：它在模块级 import openpyxl，而 openpyxl
@@ -192,14 +192,22 @@ def _scoped_report_template(db: Session, book: Book, template_id: int) -> Report
 
     看得见的口径与打印版式模板**不一样**，所以不能直接用 ``_scoped_template``：
     报表模板的官方基线是 ``book_id IS NULL``（所有账套共看的那一份），可见
-    范围是「基线 + 本账套」，判定在 ``app.api.reports._visible_template``。
+    范围是「基线 + 本账套」，判定在 ``app.reports.design.visible_template``。
 
     这里**导入**它而不是把判定重抄一遍：可见口径一旦分成两份实现，迟早有一处
     先改、另一处没改，于是「列表里看不见、却能按 id 打印出来」这种更糟的状态
     又回来了 —— 眼前这三处就是这么漏的。同理，不存在与不是你的必须落在同一句
     404 上，那句接口才不是跨账套的存在性探测器。
+
+    **判定在服务层**（``app/reports/design.py``），不在这层也不在
+    ``app/api/reports.py``：可见口径是**报表模板**的事实，REST 与 MCP 两边
+    都调它，而 api→api 的横向依赖是这个仓库明确不做的（见 ARCHITECTURE
+    「依赖方向单向」）。
     """
-    return _visible_template(db, template_id, book)
+    try:
+        return visible_template(db, template_id, book)
+    except ReportDesignError as exc:
+        raise HTTPException(exc.status, exc.message) from None
 
 
 def _template(db: Session, book: Book, scope: str, template_id: int | None,

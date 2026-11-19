@@ -1,25 +1,31 @@
 """MCP 的**只读护栏**测试。
 
-这一组盯的是「查询工具只读；提案入口只能按服务端策略执行，不能绕过领域层」这两件事。为什么值得单独一组：
+这一组盯的是「查询工具只读；提案入口只能按服务端策略执行，不能绕过领域层；
+报表改动只能按服务端那一套规则落库」这三件事。为什么值得单独一组：
 
 * MCP 的令牌**永不过期** —— 一旦它能写，泄漏的后果从「读了不该读的账」升级
   成「改了账」，而改账会牵动结账、结转、审计快照这一整条链；
 * 现有 HTTP 写接口全都有 ``require_book_write`` 这道门，MCP **不经过它**
   （MCP 走自己的鉴权链）—— 查询工具必须保持只读；账务提案工具则必须只走
-  经过授权、参数校验和幂等保护的专用领域层。
+  经过授权、参数校验和幂等保护的专用领域层；
+* **报表模板改动**是 MCP 上第一条**直接改业务数据、且不需要二次审批**的
+  写路径（用户 2026-11-19 定的）。它必须走服务层那一份实现（校验、审计
+  快照、公式引用改写都只一份），不许自己另写一遍。
 
-**MCP 工具分类（共 15 个）**：
+**MCP 工具分类（共 18 个）**：
 
-* **查询工具（12 个）**：只读、幂等；
+* **查询工具（13 个）**：只读、幂等；
 * **提案与回执工具（3 个）**：凭证提案写待审元数据；账务动作按服务端密码策略，
   可能直接执行，也可能生成待审提案；提案回执工具只查状态。它们统一使用
-  ``read_only_hint=False`` 注解，不能据此推断每次调用都会改业务数据。
+  ``read_only_hint=False`` 注解，不能据此推断每次调用都会改业务数据；
+* **报表模板工具（2 个）**：``get_report_design`` 只读结构；``modify_report``
+  **直接改业务数据**，注解标成「非只读 + 破坏性 + 不幂等」。
 
 四种形态的断言仍然保留：
 
-1. **白名单**：工具清单**恰好**是当前定义的 15 个 —— 多一个少一个都红。
+1. **白名单**：工具清单**恰好**是当前定义的 18 个 —— 多一个少一个都红。
    「少一个」也是错：有人悄悄删掉一个工具，agent 的能力就无声地变了。
-2. **词汇**：工具名里不出现业务写入动词。
+2. **词汇**：**除写工具白名单外**，工具名里不出现业务写入动词。
 3. **行为**：调用前后对业务表做计数快照，**一个数都不许变**。
 4. **结构**：MCP 包的**代码**（去掉字符串与注释）里不引用任何业务写路径。
 """
@@ -34,7 +40,8 @@ import pytest
 from sqlalchemy import func, select
 
 from app.core.db import SessionLocal
-from app.models import Entry, Period, Subject, Voucher
+from app.models import (Entry, Period, ReportCell, ReportCol, ReportRow,
+                        ReportTemplate, Subject, Voucher)
 
 #: 计划 §3.5 定死的查询工具清单。**白名单**。
 #:
@@ -63,7 +70,24 @@ PROPOSAL_TOOLS = {
     "get_change_proposal",
 }
 
-EXPECTED_TOOLS = QUERY_TOOLS | PROPOSAL_TOOLS
+#: 报表模板工具。``modify_report`` 是**唯一一条直接改业务数据的 MCP 写路径**
+#: （不需要二次审批，用户 2026-11-19 定的）。
+REPORT_TOOLS = {
+    "get_report_design",
+    "modify_report",
+}
+
+#: **只读**的工具：查询工具，加上 ``get_report_design``（它只读结构，不改）。
+#:
+#: 分开列是因为 ``REPORT_TOOLS`` 是一组「报表相关」的工具，里面既有只读的
+#: 也有会落库的；注解断言问的是「这个调用会不会改业务数据」。
+READ_ONLY_TOOLS = QUERY_TOOLS | {"get_report_design"}
+
+EXPECTED_TOOLS = QUERY_TOOLS | PROPOSAL_TOOLS | REPORT_TOOLS
+
+#: **直接写业务数据**的工具。工具名里带写入动词是**故意的** ——
+#: 客户端据此决定要不要弹写操作确认，名字里看不出来就弹错了。
+WRITE_TOOLS = {"modify_report"}
 
 #: 业务写入动词。出现在**工具名**里就是写工具。
 #:
@@ -127,8 +151,8 @@ def _registered_tool_names() -> set[str]:
 
 # --------------------------------------------------------------------- ① 白名单
 
-def test_工具清单恰好是计划定的那十六个():
-    """工具清单**恰好**等于 13 个查询工具 + 3 个提案工具。
+def test_工具清单恰好是计划定的那十八个():
+    """工具清单**恰好**等于 13 个查询工具 + 3 个提案工具 + 2 个报表工具。
 
     多一个 = 有人加了能力（哪怕是只读的，也要走计划评审）；
     少一个 = 有人悄悄删了能力（agent 的能力就无声地变了）。
@@ -136,25 +160,34 @@ def test_工具清单恰好是计划定的那十六个():
     assert _registered_tool_names() == EXPECTED_TOOLS
 
 
-def test_提案工具按分类标注只读():
-    """**只读的标只读，落库的别谎标只读。**
+def test_工具按分类标注读写属性():
+    """**只读的标只读，落库的别谎标只读，破坏性的别瞒着。**
 
-    ``propose_voucher_changes`` 写一行提案记录 —— 它标 ``read_only_hint=True``
-    的话，客户端不会弹写操作确认，那是**骗客户端**。反过来，把查询工具标成
-    非只读也是错的（会让每一次查询都多一次确认）。
+    * ``propose_voucher_changes`` 写一行提案记录 —— 它标 ``read_only_hint=True``
+      的话，客户端不会弹写操作确认，那是**骗客户端**。反过来，把查询工具标成
+      非只读也是错的（会让每一次查询都多一次确认）；
+    * ``modify_report`` **直接改业务数据**（报表模板），而且能删行、删列、
+      删整张模板 —— ``destructive_hint`` 必须是 True，客户端据此提示用户；
+    * 它**不幂等**：同一份动作提交两遍，删行就是删两行。
     """
     import asyncio
 
     from app.mcp.server import mcp_server
 
     for tool in asyncio.run(mcp_server.list_tools()):
-        expected = tool.name not in PROPOSAL_TOOLS
-        assert tool.annotations is not None, f"{tool.name} 没有 annotations"
-        assert tool.annotations.read_only_hint is expected, (
-            f"{tool.name} 的 read_only_hint 应当是 {expected}"
-            f"（提案工具落库、查询工具只读）")
-        assert tool.annotations.destructive_hint is False
-        assert tool.annotations.idempotent_hint is True
+        name = tool.name
+        assert tool.annotations is not None, f"{name} 没有 annotations"
+        read_only = name in READ_ONLY_TOOLS
+        assert tool.annotations.read_only_hint is read_only, (
+            f"{name} 的 read_only_hint 应当是 {read_only}"
+            f"（查询工具只读，写工具落库）")
+        destructive = name in WRITE_TOOLS
+        assert tool.annotations.destructive_hint is destructive, (
+            f"{name} 的 destructive_hint 应当是 {destructive}")
+        idempotent = name not in WRITE_TOOLS
+        assert tool.annotations.idempotent_hint is idempotent, (
+            f"{name} 的 idempotent_hint 应当是 {idempotent}"
+            f"（modify_report 同一份动作提交两遍就是改两遍）")
 
 
 def test_MCP端点真的挂上了():
@@ -193,13 +226,15 @@ def test_启动期自检会在没挂上时拒绝启动():
         _assert_mcp_mounted(_Fake(["/api/mcp"], None))
 
 
-def test_没有写工具():
-    """工具名里不出现**业务写入**动词。
+def test_除白名单外没有写工具():
+    """工具名里不出现**业务写入**动词 —— **写工具白名单除外**。
 
-    提案工具也在这条之下 —— ``propose_voucher_changes`` 说的是「提交提案」，
-    不是「建凭证」。
+    白名单里只有一个：``modify_report``。它**故意**把写入动词放在名字里 ——
+    客户端据此决定要不要弹写操作确认，看不出来就弹错了。
     """
     for name in _registered_tool_names():
+        if name in WRITE_TOOLS:
+            continue
         lowered = name.lower()
         for verb in WRITE_VERBS:
             assert verb not in lowered, f"工具 {name!r} 看起来像写工具（{verb}）"
@@ -222,6 +257,8 @@ def test_MCP调用不产生任何业务表写入(client, auth, admin_user, book,
 
     def counts() -> dict:
         with SessionLocal() as s:
+            tpl_ids = select(ReportTemplate.id).where(
+                ReportTemplate.book_id == book.id)
             return {
                 "voucher": s.scalar(select(func.count()).select_from(Voucher)
                                     .where(Voucher.book_id == book.id)) or 0,
@@ -231,6 +268,21 @@ def test_MCP调用不产生任何业务表写入(client, auth, admin_user, book,
                                     .where(Subject.book_id == book.id)) or 0,
                 "period": s.scalar(select(func.count()).select_from(Period)
                                    .where(Period.book_id == book.id)) or 0,
+                # **报表模板也在业务数据里**：modify_report 是第一条直接改
+                # 业务数据的 MCP 写路径，快照不数它，这条护栏就对新工具
+                # 什么也证明不了。
+                "report_template": s.scalar(
+                    select(func.count()).select_from(ReportTemplate)
+                    .where(ReportTemplate.book_id == book.id)) or 0,
+                "report_row": s.scalar(
+                    select(func.count()).select_from(ReportRow)
+                    .where(ReportRow.template_id.in_(tpl_ids))) or 0,
+                "report_col": s.scalar(
+                    select(func.count()).select_from(ReportCol)
+                    .where(ReportCol.template_id.in_(tpl_ids))) or 0,
+                "report_cell": s.scalar(
+                    select(func.count()).select_from(ReportCell)
+                    .where(ReportCell.template_id.in_(tpl_ids))) or 0,
             }
 
     before = counts()
@@ -266,6 +318,19 @@ def test_MCP调用不产生任何业务表写入(client, auth, admin_user, book,
                                       "operations": [], "reason": "护栏用例"}}),
         ("tools/call", {"name": "get_change_proposal",
                         "arguments": {"proposal_id": "not-a-real-proposal"}}),
+        # 报表工具也在这一遍里：全局开关默认关（且这枚令牌没有写能力），
+        # 所以这些调用会被挡下 —— 要证明的正是「无论成功还是被拒，
+        # 业务表一个数都不变」。
+        ("tools/call", {"name": "get_report_design",
+                        "arguments": {"book_id": book.id,
+                                      "template_code": "BALANCE_SHEET"}}),
+        ("tools/call", {"name": "modify_report",
+                        "arguments": {"book_id": book.id,
+                                      "operations": [{"action": "update_row",
+                                                      "template_code": "BALANCE_SHEET",
+                                                      "row_no": 1,
+                                                      "label": "护栏用例"}],
+                                      "reason": "护栏用例"}}),
     ]
     for i, (method, params) in enumerate(calls):
         mcp_post(client, token, method, params, request_id=i + 1)
@@ -344,6 +409,28 @@ def test_提案工具只走提案领域层():
     assert "mcp_proposals" in code, "提案工具没有走提案领域层"
     assert "create_proposal" in code and "read_proposal" in code, (
         "提案工具应当只调用提案领域层的 create_proposal / read_proposal")
+
+
+def test_报表改动只走服务层():
+    """报表改动的规则**只有一份实现**（``app/reports/design.py``）。
+
+    校验、审计快照、公式引用改写、列口径与公式口径的一致性 —— 这些规则在
+    服务层有一份（REST 与 MCP 共用）。MCP 这一侧若自己写一遍，迟早有一份
+    先漂走，而漂走的那份**不报错**，只会让报表算出一个「看起来正常」的数字。
+    """
+    from app.mcp.tools import reports
+
+    code = _code_only(Path(reports.__file__).read_text(encoding="utf-8"))
+    assert "design_service" in code, "报表改动没有走服务层"
+    for symbol in ("create_template", "copy_template", "fork_template",
+                   "update_template", "delete_template", "add_row",
+                   "update_row", "delete_row", "add_col", "update_col",
+                   "delete_col", "set_cells"):
+        # ``_code_only`` 把源码拆成记号再空格拼起来，所以「方法调用」长这样：
+        # ``service . create_template`` —— 判据是**方法调用**（前面有 ``.``），
+        # 不是「文件里出现过这个词」。
+        assert re.search(rf"\.\s*{symbol}\b", code), (
+            f"报表改动没有走服务层的 {symbol} —— 规则只该有一份实现")
 
 
 def test_MCP包不写业务表():

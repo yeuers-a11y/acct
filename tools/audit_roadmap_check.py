@@ -314,8 +314,9 @@ check(1, "books.py 的 limit 参数改成 Query(100, ge=1, le=1000)（§3.11）"
 check(2, "reports.py 改用带类型的入参模型（§3.10）",
       ev(f"{BE}/reports.py", r"class \w+\(BaseModel\)"))
 
-check(3, "reports.py / printing.py 改用 normalize_role（§3.12）—— 两个文件都要改",
-      ev_all((f"{BE}/reports.py", r"normalize_role\("),
+check(3, "reports / printing 两侧改用 normalize_role（§3.12）—— 报表那一侧已下沉到"
+      " reports/design.py（REST 与 MCP 共用），判据跟着落到新家",
+      ev_all((f"{B}/reports/design.py", r"normalize_role\("),
              (f"{BE}/printing.py", r"normalize_role\(")))
 
 # 8 条 CheckConstraint，分布在多张表

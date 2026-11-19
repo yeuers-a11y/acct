@@ -45,8 +45,13 @@ from app.models.base import Base, TimestampMixin
 class McpToken(Base, TimestampMixin):
     """外部 AI agent 接入用的服务令牌（默认只读）。
 
-    ``can_propose_changes`` 打开后，它仍然**写不了业务数据** —— 只能提交
+    ``can_propose_changes`` 打开后，它**写不了凭证与科目** —— 只能提交
     ``mcp_proposal`` 待审提案，执行权只属于用户本人的 Web 会话。
+
+    **例外是报表模板**（2026-11-19 用户定的「报表的改动不需要做二次审批」）：
+    全局开关 ``mcp_report_writes_enabled`` 打开、且令牌是本人**当前**这一枚、
+    且持有人在目标账套是 OWNER / 管理员时，``modify_report`` **直接落库**。
+    没有按令牌的开关（2026-11-14 定的：不按密钥开关，只留全局档位）。
     """
 
     __tablename__ = "mcp_token"

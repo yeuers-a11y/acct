@@ -996,7 +996,15 @@ def rewrite_refs(src: str, row_shift: tuple[int, int] | None = None,
             k = m.end()
             while k < n and src[k].isspace():
                 k += 1
-            m2 = ADDR_RE.match(src, k + 1) if k < n and src[k] == ":" else None
+            m2 = None
+            if k < n and src[k] == ":":
+                # 冒号**后**的空白也要跳过：``B2: B8`` 是能存进库的合法公式
+                # （分词器整体略过空白），认不出区域就会把左端点当单地址
+                # 替成「0」，产出 ``B2: 0`` 这种非法公式。
+                k += 1
+                while k < n and src[k].isspace():
+                    k += 1
+                m2 = ADDR_RE.match(src, k)
             if m2:
                 c2, r2, c2_abs, r2_abs = addr(m2)
                 span_r = span(min(r1, r2), max(r1, r2), drop_row)

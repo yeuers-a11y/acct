@@ -109,7 +109,7 @@ def test_复制模板要留审计(client, auth, db, book, tpl):
 
 def test_改名要留改前改后(client, auth, db, book, tpl):
     """报表名会印在表头、打印抬头、导出文件名上 —— 改了就是改了。"""
-    old = _design(client, auth, book, tpl)["name"]
+    old = _design(client, auth, book, tpl)["template"]["name"]
     r = client.patch(f"/api/reports/templates/{tpl}?book_id={book.id}", headers=auth,
                      json={"name": "改过名的资产负债表"})
     assert r.status_code == 200, r.text
@@ -128,6 +128,9 @@ def test_删模板要留快照(client, auth, db, book, tpl):
     entry = _last(db, book, "DELETE_REPORT_TEMPLATE")
     assert entry.before, "删除审计没有留 before 快照"
     assert str(tpl) in str(entry.before), f"快照里没有模板 id：{entry.before}"
+    # 只留 id 等于留下「删过一张表」，拍不回原样 —— 整份骨架都要在。
+    for part in ("rows", "cols", "cells"):
+        assert entry.before.get(part), f"快照里没有 {part}：{entry.before}"
 
 
 # --------------------------------------------------------------------- 行
@@ -163,10 +166,11 @@ def test_改行标签要留改前改后(client, auth, db, book, tpl):
 
 
 def test_删行要留快照(client, auth, db, book, tpl):
-    """删掉的项目名与那一行上的公式都没法还原了。"""
+    """删掉的项目名、行样式与那一行上的公式都没法还原了。"""
     design = _design(client, auth, book, tpl)
-    row_no = design["rows"][1]["row_no"]
-    label = design["rows"][1]["label"]
+    cell = next(c for c in design["cells"] if c["formula"])
+    row_no = cell["row_no"]
+    label = next(r["label"] for r in design["rows"] if r["row_no"] == row_no)
 
     r = client.delete(f"/api/reports/templates/{tpl}/rows/{row_no}?book_id={book.id}",
                       headers=auth)
@@ -175,6 +179,11 @@ def test_删行要留快照(client, auth, db, book, tpl):
     entry = _last(db, book, ACTION_STRUCTURE)
     assert entry.before, "删行的审计没有 before 快照"
     assert label in str(entry.before), f"被删的项目名没进审计：{entry.before}"
+    # 这一行自己的公式删完就取不回来了（P3-09），必须进快照。
+    assert cell["formula"] in str(entry.before), \
+        f"被删行上的公式没进审计：{entry.before}"
+    # 双栏表右栏的项目名只存在 style 里 —— 快照漏了它就是半张表。
+    assert "style" in entry.before, f"行样式没进审计：{entry.before}"
 
 
 # --------------------------------------------------------------------- 列
@@ -234,6 +243,11 @@ def test_删列要留口径与列名(client, auth, db, book, tpl):
                     json={"col_no": at, "label": "待删列", "kind": "PERIOD_AMOUNT"})
     assert r.status_code == 201, r.text
 
+    # 先在这一列写一格公式：删列会连它一起删掉，快照必须留着（P3-09）。
+    r = client.put(f"/api/reports/{tpl}/cells?book_id={book.id}",
+                   headers=auth, json=[{"row_no": 2, "col_no": at, "formula": "0"}])
+    assert r.status_code == 200, r.text
+
     r = client.delete(f"/api/reports/templates/{tpl}/cols/{at}?book_id={book.id}",
                       headers=auth)
     assert r.status_code == 200, r.text
@@ -243,6 +257,8 @@ def test_删列要留口径与列名(client, auth, db, book, tpl):
     assert entry.before.get("kind") == "PERIOD_AMOUNT", (
         f"被删列的取数口径没进审计：{entry.before}")
     assert "待删列" in str(entry.before), f"被删列的列名没进审计：{entry.before}"
+    assert {"row_no": 2, "formula": "0"} in entry.before.get("cells", []), (
+        f"被删列上的公式没进审计：{entry.before}")
 
 
 # --------------------------------------------------------------------- 总账

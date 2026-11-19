@@ -765,6 +765,20 @@ class Settings(BaseSettings):
     # （包括首期凭证提案），不是只把工具藏起来。
     mcp_proposals_kill_switch: bool = False
 
+    # 报表模板改动的功能开关（``modify_report``）。**默认关**，与提案开关
+    # 分开：打开它只代表「能改报表模板」，不会顺带打开改账的提案入口。
+    #
+    # **为什么默认关**：这是 MCP 上第二条**直接改业务数据**、且**不需要二次
+    # 审批**的写路径（第一条是免验证的账务动作；本条按用户 2026-11-19 定的
+    # 口径：报表改动不需要二次审批）。
+    # 报表模板就是「这张账怎么算账」的定义 —— 改错了，资产负债表会照常渲染，
+    # 只是数字错了。新写路径默认关闭、显式灰度，是本仓一贯的分寸
+    # （对照 ``plugin_enabled`` / ``mcp_write_proposals_enabled``）。
+    #
+    # **紧急总开关 ``mcp_proposals_kill_switch`` 也管这里**：那是一个
+    # 「停掉 MCP 全部写入」的开关，只停提案不停报表改动，就不是总开关了。
+    mcp_report_writes_enabled: bool = False
+
     # 审核链接的**可信站点根地址**（如 ``https://cwq.example.com``）。
     #
     # 链接只由它 + ``/#/mcp-review/{id}?book_id={book_id}`` 拼出来，

@@ -2,7 +2,7 @@
 
 > 面向中小企业财务人员的在线会计系统。
 >
-> 一套账从期初建账、凭证记账、月末结转损益、期末结账，一路走到总账、明细账、资产负债表与利润表，全链路在同一个系统里闭环；在此之上提供受信任插件扩展，以及给外部 AI 用的 MCP 财务数据服务（查询只读，修改须网页人工确认）。
+> 一套账从期初建账、凭证记账、月末结转损益、期末结账，一路走到总账、明细账、资产负债表与利润表，全链路在同一个系统里闭环；在此之上提供受信任插件扩展，以及给外部 AI 用的 MCP 财务数据服务（查询只读；改账走待审提案，免验证的账务动作直接执行；报表模板可直接改）。
 
 ---
 
@@ -93,7 +93,7 @@
 | **邮件通知** | SMTP 事件通知，带发送频率限制 |
 | **计划任务** | 外部 cron 驱动，租约领取 + 咨询锁，支持插件注册自己的周期任务 |
 | **插件扩展** | 受信任插件：自带后端接口、前端页面、数据表、账套级配置、hook、定时任务 |
-| **MCP 服务** | 13 个查询工具 + 3 个提案工具；AI 不能替人确认，但免身份验证的账务动作它直接执行 |
+| **MCP 服务** | 13 个查询工具 + 3 个提案工具 + 2 个报表工具（共 18 个）；要身份验证的动作 AI 不能替人确认，免身份验证的账务动作由它直接执行；报表模板改动直接落库（不生成提案） |
 
 ---
 
@@ -334,7 +334,7 @@ cd backend && .venv/bin/python scripts/data_health_check.py
 
 ## 七、配置
 
-配置来自环境变量与 `backend/.env`，完整清单见 `.env.example`（103 个键）。按类别摘录：
+配置来自环境变量与 `backend/.env`，完整清单见 `.env.example`（125 个键）。按类别摘录：
 
 | 类别 | 关键变量 |
 | --- | --- |
@@ -345,7 +345,7 @@ cd backend && .venv/bin/python scripts/data_health_check.py
 | 导入与发票 | `IMPORT_MAX_BYTES`、`IMPORT_MAX_VOUCHERS`、`INVOICE_STORAGE_DIR`、`INVOICE_OCR_*` |
 | 通知与 MFA | `SMTP_*`、`NOTIFY_*`、`ADMIN_MFA_*` |
 | 备份 | `OSS_*`、`BACKUP_ENABLED`、`BACKUP_KEEP_DAILY_DAYS`、`BACKUP_KEEP_WEEKLY_DAYS` |
-| MCP | `MCP_ENABLED`、`MCP_MAX_PAGE_SIZE`、`MCP_MAX_RANGE_MONTHS`、`MCP_MAX_CALLS_PER_HOUR`、`MCP_WRITE_PROPOSALS_ENABLED`、`MCP_ACCOUNTING_PROPOSALS_ENABLED`、`MCP_REVIEW_BASE_URL` |
+| MCP | `MCP_ENABLED`、`MCP_MAX_PAGE_SIZE`、`MCP_MAX_RANGE_MONTHS`、`MCP_MAX_CALLS_PER_HOUR`、`MCP_WRITE_PROPOSALS_ENABLED`、`MCP_ACCOUNTING_PROPOSALS_ENABLED`、`MCP_REPORT_WRITES_ENABLED`、`MCP_REVIEW_BASE_URL` |
 | 跨源（动静分离） | `CORS_ALLOW_ORIGINS`（**默认空 = 不开 CORS**；只有前端与 API 不同源时才配） |
 
 生产环境的配置校验是 **fail-closed**：缺关键项或仍在用默认密钥就拒绝启动。开发环境用 `APP_ENV=dev` 跳过。
@@ -421,7 +421,7 @@ cd backend && .venv/bin/python scripts/data_health_check.py
 
 挂载在 `/api/mcp`，Streamable HTTP（stateless），供外部 AI agent 查账及提出待审修改。
 
-**原查询保持只读，新增/修改凭证只能提交提案，不能由 AI 执行。** 用户必须打开本站审核链接，以本人 Web 身份核对双栏预览并重新输入当前密码，确认后才保存为未记账凭证。**提案能力默认全开**：不再按密钥开关，界面上也没有这两个开关；真正拦住提案的是服务端总开关与轮换宽限期。
+**原查询保持只读。要身份验证的修改只能提交提案，不能由 AI 执行**：用户必须打开本站审核链接，以本人 Web 身份核对双栏预览并重新输入当前密码，确认后才保存为未记账凭证。**免身份验证的账务动作（记账/反记账、结转损益、结账/反结账等）由 AI 直接执行并落库**，回执带 `executed_directly=true`，没有审核链接。**提案能力默认全开**：不再按密钥开关，界面上也没有这两个开关；真正拦住提案的是服务端总开关与轮换宽限期。
 
 | 分组 | 工具 |
 | --- | --- |
@@ -431,10 +431,11 @@ cd backend && .venv/bin/python scripts/data_health_check.py
 | 共享卡账面 | `get_shared_card_ledger_line`（银行侧用 `get_fund_line`，两侧由 agent 自己逐笔比） |
 | 普通账户账面 | `get_account_ledger_line`（与共享卡账面侧同一套字段，余额带符号 `book_balance`） |
 | 提案与账务变更 | `propose_voucher_changes`、`propose_accounting_changes`、`get_change_proposal` |
+| 报表模板 | `get_report_design`（读结构：行、列、取数口径、每格公式、结构指纹）、`modify_report`（改属性/行列/公式、增删复制模板） |
 
 管理员可在 `/api/system/mcp-tokens` 签发、轮换和吊销令牌；本人在“外部拓展”管理自己的密钥。有调用频次上限、单次最大页数、最大查询月数、语句超时，并记录审计日志。
 
-受控写入的启用条件：配置 `MCP_WRITE_PROPOSALS_ENABLED=true` 与可信的 `MCP_REVIEW_BASE_URL`（生产使用 HTTPS）。首期每张提案只属于一个账套、一个期间，最多 20 个动作、200 条分录，30 分钟有效；整批保存或整批回滚。链接可以重复查看，但确认、驳回或到期后不能再执行；链接不代替登录授权。来源令牌停用、吊销、轮换或权限撤回会阻止旧待审提案执行。关闭全局开关同时停止新提案与待审确认，不反向撤销已确认的业务。
+受控写入的启用条件：配置 `MCP_WRITE_PROPOSALS_ENABLED=true` 与可信的 `MCP_REVIEW_BASE_URL`（生产使用 HTTPS）。**报表模板是另一条独立的写路径**：它不走提案、不需要二次审批，由 `MCP_REPORT_WRITES_ENABLED=true` 单独放开（默认关），另要令牌是本人当前那枚、且持有人在目标账套是 OWNER 或管理员；账套已收起时一律拒绝。首期每张提案只属于一个账套、一个期间，最多 20 个动作、200 条分录，30 分钟有效；整批保存或整批回滚。链接可以重复查看，但确认、驳回或到期后不能再执行；链接不代替登录授权。来源令牌停用、吊销、轮换或权限撤回会阻止旧待审提案执行。关闭全局开关同时停止新提案与待审确认，不反向撤销已确认的业务。
 
 修改前用 `search_vouchers` 查那批未记账凭证（默认已含未记账；用 `status=UNPOSTED` 确认它仍未记账）并带上完整分录（`include_entries=true`），携带返回的 `version` 提案；超时必须使用原 `idempotency_key` 恢复，不换键重做。`get_change_proposal` 用于查询状态和正式回执，不是继续执行入口。任意 SQL 与跨期搬迁不在开放范围。设计及验收契约见 [MCP 受控写入方案](docs/MCP受控写入方案_20261114.md)。
 

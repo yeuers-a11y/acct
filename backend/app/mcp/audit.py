@@ -43,11 +43,25 @@ AUDITABLE_ARGS = (
 #: 不设上限就等于给审计表开了一个「往里塞大字符串」的口子。
 MAX_VALUE_LEN = 120
 
-#: 会**改账**的工具（提议，或免验证时直接执行）。审计里它们不能自称「读取」——
+#: 会**改数据**的工具（提议，或直接执行）。审计里它们不能自称「读取」——
 #: 审计员按「谁让 AI 动过账」筛写类 action 时，靠的就是这一条
 #: （业务动作本身另有 ``MCP_PROPOSE`` / ``MCP_EXECUTE`` 两条，
 #: 与提案行同一个事务）。
-PROPOSE_TOOLS = frozenset({"propose_voucher_changes", "propose_accounting_changes"})
+WRITE_TOOLS = frozenset({
+    "propose_voucher_changes", "propose_accounting_changes",
+    "modify_report",
+})
+
+#: 写类工具的审计 action。
+#:
+#: **不都叫 ``mcp.propose``。** 报表改动是**当场改完了**（直接落库、不需要
+#: 二次审批），把它记成「propose」就是说它只是个提议 —— 与事实不符，
+#: 而这条审计正是事后查「谁让 AI 动过账」时唯一的线索。
+_WRITE_ACTION = {
+    "propose_voucher_changes": "mcp.propose",
+    "propose_accounting_changes": "mcp.propose",
+    "modify_report": "mcp.write",
+}
 
 
 def _safe_args(args: Optional[dict]) -> dict:
@@ -92,14 +106,14 @@ def log_read(db: Session, *, principal: McpPrincipal, tool: str,
     }
     audit_log(
         db,
-        action="mcp.propose" if tool in PROPOSE_TOOLS else "mcp.read",
+        action=_WRITE_ACTION.get(tool, "mcp.read"),
         entity="mcp_token",
         entity_id=principal.token_id,
         user=user,
         book_id=book_id,
-        # 说「改账调用」而不是「提议改账」：免身份验证的动作**当场就改了账**，
+        # 说「写入调用」而不是「提议写入」：免身份验证的动作**当场就改了账**，
         # 这一条审计若写成「提议」，就等于把一次落库记成了没落库。
-        detail=(f"MCP 改账调用：{tool}" if tool in PROPOSE_TOOLS
+        detail=(f"MCP 写入调用：{tool}" if tool in WRITE_TOOLS
                 else f"MCP 读取：{tool}"),
         after=after,
     )

@@ -338,7 +338,9 @@ def test_工具清单的字段说明与只读注解完整():
 
     **分类别一刀切**：查询工具是只读的（``read_only_hint=True``）；提案工具
     （``propose_voucher_changes`` / ``get_change_proposal``）会写一行提案记录，
-    必须标 ``False`` —— 谎标只读会让客户端不弹写操作确认。
+    必须标 ``False`` —— 谎标只读会让客户端不弹写操作确认。报表改动工具
+    （``modify_report``）直接改业务数据，同样标 ``False``，而且它是
+    **破坏性**的、**不幂等**的 —— 那两条也要如实标。
     """
     import asyncio
 
@@ -347,6 +349,7 @@ def test_工具清单的字段说明与只读注解完整():
 
     proposal_tools = {"propose_voucher_changes", "propose_accounting_changes",
                       "get_change_proposal"}
+    write_tools = {"modify_report"}
     tools = asyncio.run(mcp_server.list_tools())
     for tool in tools:
         assert tool.title, f"{tool.name} 没有 title"
@@ -354,10 +357,13 @@ def test_工具清单的字段说明与只读注解完整():
             f"{tool.name} 的工具描述没有回答方式引导；"
             "忽略 initialize.instructions 的客户端会看不到这条要求")
         assert tool.annotations is not None, f"{tool.name} 没有 annotations"
-        assert tool.annotations.read_only_hint is (tool.name not in proposal_tools), (
-            f"{tool.name} 的 read_only_hint 标错了（提案工具落库、查询工具只读）")
-        assert tool.annotations.destructive_hint is False
-        assert tool.annotations.idempotent_hint is True
+        assert tool.annotations.read_only_hint is (
+            tool.name not in proposal_tools | write_tools), (
+            f"{tool.name} 的 read_only_hint 标错了（提案与报表工具落库、查询工具只读）")
+        assert tool.annotations.destructive_hint is (tool.name in write_tools), (
+            f"{tool.name} 的 destructive_hint 标错了（modify_report 能删行删列删模板）")
+        assert tool.annotations.idempotent_hint is (tool.name not in write_tools), (
+            f"{tool.name} 的 idempotent_hint 标错了（modify_report 同一份动作提交两遍就是改两遍）")
         props = (tool.input_schema or {}).get("properties", {})
         missing = [name for name, spec in props.items()
                    if not spec.get("description")]

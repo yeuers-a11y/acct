@@ -121,6 +121,21 @@ PROPOSAL_ANNOTATIONS = ToolAnnotations(
     open_world_hint=False,
 )
 
+#: **直接写业务数据**的工具的注解（报表模板改动，2026-11-19）。
+#:
+#: * ``read_only_hint=False`` —— 它确实写库，标只读是骗客户端；
+#: * ``destructive_hint=True`` —— 它能删行、删列、删整张模板、删公式；
+#: * ``idempotent_hint=False`` —— **同一份动作提交两遍，第二遍不是「再来一次」**：
+#:   删行是位移，两遍就是删两行；插行两遍就是插两行。标成幂等是骗客户端。
+#:
+#: ``open_world_hint=False`` —— 它只动自家账套的模板，不碰外部系统。
+WRITE_ANNOTATIONS = ToolAnnotations(
+    read_only_hint=False,
+    destructive_hint=True,
+    idempotent_hint=False,
+    open_world_hint=False,
+)
+
 #: 有些客户端（当前已知 Hermes）会丢掉 initialize 的 instructions，但工具
 #: 描述会随 tools/list 一起进入模型上下文。把回答方式挂在这里，才不依赖客户
 #: 端是否实现 optional 的 instructions 字段。
@@ -168,6 +183,19 @@ def add_proposal_tool(server, fn, *, name: str, title: str,
     """
     _register_tool(server, fn, name=name, title=title, description=description,
                    annotations=PROPOSAL_ANNOTATIONS)
+
+
+def add_write_tool(server, fn, *, name: str, title: str,
+                   description: Optional[str] = None) -> None:
+    """注册一个**直接写业务数据**的工具（如报表模板改动）。
+
+    与 :func:`add_readonly_tool` 的差别在**注解**：不是只读、可能是破坏性的
+    （它能删东西）、**不幂等**（同一份动作提交两遍就是改两遍）。
+
+    说明的同源校验是同一套（见 :func:`add_readonly_tool` 的说明）。
+    """
+    _register_tool(server, fn, name=name, title=title, description=description,
+                   annotations=WRITE_ANNOTATIONS)
 
 
 def _register_tool(server, fn, *, name: str, title: str,
@@ -498,7 +526,8 @@ __all__ = [
     "BookId", "IncludeUnposted", "ModelT", "PROPOSAL_ANNOTATIONS", "Page",
     "PageSize", "PeriodCode",
     "READ_ONLY_ANNOTATIONS", "RequiredYear", "SubjectId", "SubjectKeyword",
-    "ToolContext", "Year", "add_proposal_tool", "add_readonly_tool",
+    "ToolContext", "WRITE_ANNOTATIONS", "Year", "add_proposal_tool",
+    "add_readonly_tool", "add_write_tool",
     "current_tool_context",
     "envelope", "mcp_tool", "principal_of", "request_id_of", "require_book",
     "tool_context",
