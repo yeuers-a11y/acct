@@ -134,8 +134,9 @@
 - **界面未做浏览器验收**：前端源码一个字没改，插件前端资源随包更新，已打开的窗口
   需刷新一次（旧 chunk 会 404）。
 - `docker` / `plugin-browser` 两个 job 未跑（离线 / 插件不在产物里）。
-- **没有 push 到 GitHub**：本机代理不通，与 10-31 起的那条老问题同因；产物已在
-  `dist-artifacts/release-b3d0f9b1e42e/`，GitHub 只作存档。
+- **GitHub 这次推上去了**：`git push origin master` 成功（`0b4aa1f..c43c4b5`），
+  10-31 起断断续续的代理问题这一晚没有出现。产物在
+  `dist-artifacts/release-b3d0f9b1e42e/`，GitHub 仍只作存档。
 
 ## 2026-11-19 · 生产机 43.138.178.174（MCP 可改报表模板：读结构 + 增删改行列公式样式 `e49df17`）
 
