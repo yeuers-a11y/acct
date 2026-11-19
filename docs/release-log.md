@@ -91,13 +91,38 @@
 
 ### 已知限制 / 本次未做
 
-- **生产上 `MCP_REPORT_WRITES_ENABLED` 没开**（默认 `false`）：`get_report_design`
-  能用，`modify_report` 会被拒。要让 AI 真能改报表，得在 `.env` 里显式开这个开关
-  并重启服务 —— 这是有意留的人闸，不是漏配。
+- **这一版上线时生产上 `MCP_REPORT_WRITES_ENABLED` 是关的**（默认 `false`）：
+  `get_report_design` 能用，`modify_report` 会被拒。**21:16 已按本人要求打开**，
+  见下面的追加记录。
 - **没有在生产做真实改表验收**：发布授权不含往账套写数据、而改报表就是写账套。
   验收边界 = 本地端到端单测（31 条，含默认关、空单元格、跨账套 404、删表必须最后、
   区域收缩、审核记为 `mcp.write`）+ 上线后代码逐字一致 + 健康与 schema 基线。
 - 前端 `dist` 重建了但源码没改；已打开的窗口仍要刷新一次（旧 chunk 会 404）。
+
+### 追加 21:16 · 打开 MCP 报表写入开关（配置变更，不是发版）
+
+**改了什么**：生产 `backend/.env` 加一行 `MCP_REPORT_WRITES_ENABLED=true`
+（插在 `MCP_REVIEW_BASE_URL` 之后，带一行注释说明关掉它就立刻拒绝 `modify_report`）。
+代码、产物、迁移、依赖都没动。改前 `.env` 已备份到
+`.releases/20261119-211332/env-before-report-writes`。
+
+**为什么现在开**：用户明确要求（「打开开关」）。留成默认关，是因为这一面是
+**AI 直接改业务配置**，没有二次审批这道人工复核。
+
+**怎么生效**：重启 `cwq-api.service`（21:16:41 起新进程），socket 持有 `:8000`
+所以重启期间端口不空。
+
+**核验**：
+
+- `cwq-api.service` / `cwq-api.socket` 都 active，`NRestarts=0`；
+  内网与公网 `/api/health` 各 **200**；`journalctl -p err --since 21:16` 无条目。
+- 主进程与 4 个 worker 的 `/proc/<pid>/environ` 里都有 `MCP_REPORT_WRITES_ENABLED=true`。
+- 用服务同款 venv + 同目录 `.env` 解析：`report_writes=True`、
+  `kill_switch=False`（紧急总开关没触发）、`proposals=True`。
+
+**没有验到的**：没有真调一次 `modify_report`。再往下就要求「本人当前 token」，
+而真调到落库就是往账套写数据 —— 不在这次授权里。所以线上证据到「开关已在所有
+worker 里生效」为止；第一次真实改表的验收仍在本地单测那一侧。
 
 ## 2026-11-19 · 生产机 43.138.178.174（UFO 报表模板导入兼容 `1944c3d`）
 
