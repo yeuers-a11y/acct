@@ -1900,7 +1900,7 @@ def monthly_detail(
     period_code: PeriodCode = None,
     period_id: Annotated[Optional[int], Field(
         description="期间 id；与 period_code 二选一，id 优先")] = None,
-    code_prefix: Annotated[Optional[str], Field(
+    code_prefix: Annotated[LooseText, Field(
         description="科目编码前缀（如 5602）：圈定这个前缀下的全部末级科目")] = None,
     subject_ids: Annotated[Optional[list[int]], Field(
         max_length=settings.mcp_max_subjects,

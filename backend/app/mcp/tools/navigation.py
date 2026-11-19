@@ -366,7 +366,7 @@ def find_subjects(
     year: Year = None,
     keyword: Annotated[LooseText, Field(
         description="同时模糊匹配科目编码与科目名，大小写不敏感")] = None,
-    exact_code: Annotated[Optional[str], Field(
+    exact_code: Annotated[LooseText, Field(
         description="按科目编码**精确**匹配（不做前缀/模糊）；取某个具体科目时用它，"
                     "避免 keyword='1122' 一下命中两百多个")] = None,
     category: Annotated[Optional[str], Field(

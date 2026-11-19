@@ -49,6 +49,7 @@ from app.core.config import settings
 from app.core.db import SessionLocal
 from app.core.deps import is_read_only
 from app.core.idempotency import request_hash
+from app.mcp.params import unwrap_item_list
 from app.models import Book, McpProposal, Period, Subject, SysUser, UserBook, Voucher
 from app.models.bankstatement import BankStatementRow
 from app.models.invoice import InvoiceRecord
@@ -110,9 +111,16 @@ class _Op(BaseModel):
     action: str
 
 
+#: 凭证 id 数组。**通道层兼容**：有的客户端会把嵌套数组包成
+#: ``{"item": [...]}``，单元素还会先压成标量（如 ``{"item": 999999}``）。
+#: 见 ``app/mcp/params.py``。
+VoucherIds = Annotated[list[int], BeforeValidator(unwrap_item_list),
+                       Field(min_length=1, max_length=200)]
+
+
 class DeleteVoucherOp(_Op):
     action: Literal["delete_voucher"]
-    voucher_ids: list[int] = Field(min_length=1, max_length=200)
+    voucher_ids: VoucherIds
 
 
 class CreateSubjectOp(_Op):
@@ -148,12 +156,12 @@ class DeleteSubjectOp(_Op):
 
 class PostVouchersOp(_Op):
     action: Literal["post_vouchers"]
-    voucher_ids: list[int] = Field(min_length=1, max_length=200)
+    voucher_ids: VoucherIds
 
 
 class UnpostVouchersOp(_Op):
     action: Literal["unpost_vouchers"]
-    voucher_ids: list[int] = Field(min_length=1, max_length=200)
+    voucher_ids: VoucherIds
 
 
 class OrganizeVouchersOp(_Op):

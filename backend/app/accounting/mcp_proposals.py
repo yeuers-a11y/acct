@@ -28,10 +28,11 @@ import secrets
 from collections import Counter
 from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
-from typing import Literal, Optional
+from typing import Annotated, Literal, Optional
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (BaseModel, BeforeValidator, ConfigDict, Field,
+                      field_validator, model_validator)
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
@@ -51,6 +52,7 @@ from app.core.text_clean import scrub_control_chars
 from app.mcp import auth as mcp_auth
 from app.mcp.errors import (McpBadRequest, McpForbiddenError, McpNotFoundError,
                             McpError)
+from app.mcp.params import unwrap_item_list
 from app.models import (Book, McpProposal, McpToken, Period, Subject, SysUser,
                         UserBook, Voucher)
 from app.models.mcp_proposal import (PROPOSAL_FORMAT_VERSION, STATUS_APPLIED,
@@ -166,7 +168,10 @@ class ProposalOperationIn(BaseModel):
     #: 修改时的乐观锁令牌（``accounting.vouchers.version_token``）。
     expected_version: Optional[str] = Field(default=None, max_length=64)
     voucher_date: date
-    entries: list[ProposalEntryIn] = Field(min_length=1, max_length=500)
+    #: 通道层兼容：有的客户端会把嵌套数组包成 ``{"item": [...]}``（单元素
+    #: 还会先压成标量）。见 ``app/mcp/params.py``。
+    entries: Annotated[list[ProposalEntryIn], BeforeValidator(unwrap_item_list),
+                       Field(min_length=1, max_length=500)]
     #: **不给就沿用原值**（修改时）——「只改金额」不该顺手把备注清空。
     #: 要显式清空备注就传空串。
     remark: Optional[str] = None
