@@ -205,12 +205,16 @@ def test_最容易说错话的口径写进了说明(tools):
 
     required = {
         "search_vouchers": ["不搜科目名", "单条分录", "version",
-                            "counterparty_cash", "整张凭证"],
-        "ledger_balance": ["符号"],
+                            "counterparty_cash", "整张凭证",
+                            # C1/C2（2026-11-19 外部反馈）：outputSchema 已不发布，
+                            # 字段名与数组路径只能写在说明里。
+                            "items[]", "voucher_no", "paging"],
+        "ledger_balance": ["符号", "monthly_detail", "相反"],
+        "monthly_detail": ["search_vouchers", "相反", "paging"],
         "find_subjects": ["两个 id", "分页"],
         "list_books": ["carried"],
         "list_fund_sources": ["1002", "get_fund_line"],
-        "get_fund_line": ["BROKEN"],
+        "get_fund_line": ["BROKEN", "ignored_params"],
     }
     for tool_name, keywords in required.items():
         text = descriptions[tool_name]

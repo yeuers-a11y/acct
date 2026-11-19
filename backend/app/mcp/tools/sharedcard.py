@@ -41,7 +41,7 @@ from app.mcp.schemas import (
 )
 from app.mcp.tools.base import (
     LooseText, Page, PageSize, add_readonly_tool, current_tool_context,
-    envelope, mcp_tool,
+    envelope, mcp_tool, paging_block,
 )
 from app.plugins.call import call_plugin_route
 from app.plugins.errors import PluginError
@@ -235,7 +235,11 @@ def get_shared_card_ledger_line(
                  "from_month": summary.get("from_month"), "to_month": summary.get("to_month")},
         issues=payload.get("issues") or [],
         rows=rows, page=int(payload.get("page") or 1),
-        page_size=int(payload.get("page_size") or 0), total=total)
+        page_size=int(payload.get("page_size") or 0), total=total,
+        paging=paging_block(page=int(payload.get("page") or 1),
+                            requested=page_size,
+                            effective=int(payload.get("page_size") or 0) or (page_size or 50),
+                            returned=len(rows), total=total))
 
 
 _DESC_LINKS = (
@@ -379,7 +383,11 @@ def get_shared_card_voucher_links(
         bank_available=payload.get("bank_available") is not False,
         counts=counts,
         links=links, page=int(payload.get("page") or 1),
-        page_size=int(payload.get("page_size") or 0), total=total)
+        page_size=int(payload.get("page_size") or 0), total=total,
+        paging=paging_block(page=int(payload.get("page") or 1),
+                            requested=page_size,
+                            effective=int(payload.get("page_size") or 0) or (page_size or 50),
+                            returned=len(links), total=total))
 
 
 def register(server):

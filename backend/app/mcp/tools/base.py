@@ -95,7 +95,9 @@ IncludeUnposted = Annotated[bool, Field(
 Page = Annotated[int, Field(
     description="页码，从 1 开始；小于 1 会被夹到 1")]
 PageSize = Annotated[Optional[int], Field(
-    description="每页条数；不传时按 50，超过服务端上限会被夹住，不会报错")]
+    description=f"每页条数；不传时按 50，最多 {settings.mcp_max_page_size}"
+                "（超了会被静默夹住，不报错）。实际页长与内联条数看返回体的 "
+                "paging.page_size_effective / paging.returned")]
 
 #: 所有工具都是只读、幂等、无外网副作用。协议级注解比在 description 里写
 #: “只读”更可靠：客户端会据此决定是否弹写操作确认。
@@ -374,6 +376,34 @@ def _apply_statement_timeout(db: Session) -> None:
                     exc_info=True)
 
 
+def paging_block(*, page: int, requested: Optional[int], effective: int,
+                 returned: int, total: int,
+                 capped_by: Optional[str] = None) -> dict[str, Any]:
+    """分页自描述（``schemas.Paging``）的一块。
+
+    **为什么不让调用方自己从 page_size 推。** ``page_size`` 是「本页本来装
+    多少」，返回体过大时内联列表会被截成前 N 条预览（``artifacts.maybe_spill``）
+    —— 只给一个页长，agent 会把「内联 20 条」当成「页长 20」，翻页次数
+    多算好几倍，还可能以为后面有一堆页没取。``returned`` 由 spill 那一步
+    改成**真正内联的条数**。
+
+    ``requested`` 是调用方给的值；没给时按服务端默认 50 记。
+    """
+    try:
+        wanted = int(requested) if requested is not None else 50
+    except (TypeError, ValueError):
+        wanted = 50
+    return {
+        "page": int(page),
+        "page_size_requested": wanted,
+        "page_size_effective": int(effective),
+        "returned": int(returned),
+        "total": int(total),
+        "has_more": int(page) * int(effective) < int(total),
+        "capped_by": capped_by,
+    }
+
+
 def envelope(model: type[ModelT], *, caliber: str,
              notes: Optional[list[str]] = None, **fields) -> ModelT:
     """统一的出参外壳，**并按模型校验形状**。
@@ -529,6 +559,7 @@ __all__ = [
     "ToolContext", "WRITE_ANNOTATIONS", "Year", "add_proposal_tool",
     "add_readonly_tool", "add_write_tool",
     "current_tool_context",
-    "envelope", "mcp_tool", "principal_of", "request_id_of", "require_book",
+    "envelope", "mcp_tool", "paging_block", "principal_of", "request_id_of",
+    "require_book",
     "tool_context",
 ]

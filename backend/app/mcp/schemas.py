@@ -63,6 +63,35 @@ class ArtifactFile(BaseModel):
         description="被截成预览的字段：内联只有前 N 条，其余在文件里")
 
 
+class Paging(BaseModel):
+    """一次分页调用的**自描述**：这一页本来装多少、实际内联了多少、后面还有没有。
+
+    **为什么要有它。** ``page_size`` 是「本页本来能装多少」，不是「这次给了
+    几条」：返回体过大时内联列表会被截成前 N 条预览（见 ``artifact``）。
+    只给一个页长时，调用方会把「内联 20 条」当成「页长 20」，按它算翻页
+    次数就会多算好几倍，甚至以为还有十几页没取。
+    """
+
+    model_config = ConfigDict(extra="allow")
+
+    page: int = Field(description="当前页号（从 1 起）")
+    page_size_requested: int = Field(
+        description="调用方请求的每页条数（没传时为服务端默认，通常是 50）")
+    page_size_effective: int = Field(
+        description="服务端**实际采用**的页长（超过上限会被夹住，见 capped_by）。"
+                    "**翻页请按它算**，不要按 returned")
+    returned: int = Field(
+        description="**本次内联返回了几条**。返回体过大被截成预览时会小于页长 —— "
+                    "那说明完整数据在 artifact 里，不说明后面没有数据")
+    total: int = Field(description="过滤后的总条数（不是本页条数）")
+    has_more: bool = Field(
+        description="按 page_size_effective 翻页，后面还有没有下一页")
+    capped_by: Optional[str] = Field(
+        default=None,
+        description="页长被夹住的原因；null = 没被夹。max_page_size = 超过服务端上限"
+                    "（page_size_effective 就是上限）")
+
+
 class McpResult(BaseModel):
     """所有工具出参的公共外壳。
 
@@ -270,6 +299,8 @@ class FindSubjectsResult(McpResult):
     total: int = Field(description="命中总数（不是本页条数）")
     page: int = Field(description="当前页号")
     page_size: int = Field(description="每页条数（超限会被夹住）")
+    paging: Optional[Paging] = Field(
+        default=None, description="分页自描述：请求的页长、实际页长、内联条数、还有没有下一页")
     hint: Optional[str] = Field(
         default=None, description="查空时的提示（例如「该编码在 2025 年也存在，请显式指定 year」）")
 
@@ -422,6 +453,11 @@ class SearchVouchersResult(McpResult):
     total: int = Field(description="命中总数（不是本页条数）")
     page: int = Field(description="当前页号")
     page_size: int = Field(description="每页条数（超限会被夹住）")
+    paging: Optional[Paging] = Field(
+        default=None,
+        description="分页自描述：请求的页长、实际页长、**本次内联条数**、还有没有下一页。"
+                    "翻页按 page_size_effective 算，不要按 returned（返回体过大时"
+                    "内联只给前 N 条预览）")
     groups: list[VoucherGroupRow] = Field(
         default_factory=list, description="按 group_by 聚合出来的透视结果（未传 group_by 时为空）")
     group_totals: Optional[VoucherGroupTotals] = Field(
@@ -554,6 +590,10 @@ class LedgerBalanceResult(McpResult):
     page_size: int = Field(
         default=200,
         description="每页行数；不传时尽量一次给完（最多 200 行），超限会被夹住")
+    paging: Optional[Paging] = Field(
+        default=None,
+        description="分页自描述：请求的页长、实际页长、**本次内联行数**、还有没有下一页。"
+                    "翻页按 page_size_effective 算，不要按 returned")
     rows: list[BalanceRow] = Field(default_factory=list, description="余额行")
     check: BalanceCheck = Field(description="试算平衡结果")
     totals_scope: str = Field(
@@ -644,6 +684,10 @@ class MonthlyDetailResult(McpResult):
     page: int = Field(default=1, description="当前页号")
     page_size: int = Field(
         default=50, description="每页条数（不传时 50）；超限会被夹住")
+    paging: Optional[Paging] = Field(
+        default=None,
+        description="分页自描述：请求的页长、实际页长、**本次内联行数**、还有没有下一页。"
+                    "翻页按 page_size_effective 算，不要按 returned")
     rows: list[MonthlyDetailRow] = Field(default_factory=list, description="明细行")
 
 
@@ -1181,10 +1225,26 @@ class FundLineResult(McpResult):
     total: int = Field(description="去重后的行数：未传 row_status 时为全范围交易数；传了时为符合状态筛选的交易数（不受分页影响）")
     page: int = Field(description="当前页")
     page_size: int = Field(description="每页条数")
+    paging: Optional[Paging] = Field(
+        default=None,
+        description="分页自描述：请求的页长、实际页长、**本次内联行数**、还有没有下一页。"
+                    "翻页按 page_size_effective 算，不要按 returned")
+    ignored_params: list[str] = Field(
+        default_factory=list,
+        description="本次**没有生效**的参数名。只有自动改道到共享卡时会出现："
+                    "共享卡按 month 取数，from_date / to_date 不生效（names 会列在这里）")
     order: str = Field(default="asc", description="rows 的交易顺序：asc 正序 / desc 倒序；不改变全范围余额链")
     rows: list[FundLineRow] = Field(default_factory=list, description="当前页银行流水")
     summary: FundLineSummary = Field(description="全范围资金线汇总")
     issues: list[FundLineIssue] = Field(default_factory=list, description="资金线异常与无法校验项")
+
+    @model_serializer(mode="wrap")
+    def _omit_empty_ignored(self, handler):
+        """没有参数被忽略时**不输出这个键** —— 每次调用白带一个空数组是噪音。"""
+        data = handler(self)
+        if not data.get("ignored_params"):
+            data.pop("ignored_params", None)
+        return data
 
 
 class FundSource(_Row):
@@ -1276,6 +1336,10 @@ class SharedCardLedgerLineResult(McpResult):
     rows: list[SharedCardLedgerRow] = Field(default_factory=list, description="当前页账面分录")
     page: int = Field(default=1, description="当前页")
     page_size: int = Field(default=0, description="每页条数")
+    paging: Optional[Paging] = Field(
+        default=None,
+        description="分页自描述：请求的页长、实际页长（由插件决定）、**本次内联行数**、"
+                    "还有没有下一页。翻页按 page_size_effective 算，不要按 returned")
     total: int = Field(default=0, description="范围内总笔数")
 
 
@@ -1361,6 +1425,10 @@ class SharedCardVoucherLinksResult(McpResult):
     links: list[SharedCardVoucherLink] = Field(default_factory=list, description="当前页关联")
     page: int = Field(default=1, description="当前页")
     page_size: int = Field(default=0, description="每页条数")
+    paging: Optional[Paging] = Field(
+        default=None,
+        description="分页自描述：请求的页长、实际页长（由插件决定）、**本次内联条数**、"
+                    "还有没有下一页。翻页按 page_size_effective 算，不要按 returned")
     total: int = Field(default=0, description="范围内关联总条数（不受分页影响）")
 
 
@@ -1419,6 +1487,10 @@ class AccountLedgerLineResult(McpResult):
     rows: list[AccountLedgerRow] = Field(default_factory=list, description="当前页账面分录")
     page: int = Field(default=1, description="当前页")
     page_size: int = Field(default=0, description="每页条数")
+    paging: Optional[Paging] = Field(
+        default=None,
+        description="分页自描述：请求的页长、实际页长、**本次内联行数**、还有没有下一页。"
+                    "翻页按 page_size_effective 算，不要按 returned")
     total: int = Field(default=0, description="范围内账面分录总笔数（不受分页影响）")
 
 
@@ -1518,7 +1590,7 @@ __all__ = [
     "IncomeExpenseTrendResult",
     "LedgerBalanceResult", "ListBooksResult",
     "ListPeriodsResult", "McpResult", "MonthlyDetailResult", "MonthlyDetailRow",
-    "MonthlySubjectTotal", "PeriodBalanceRow",
+    "MonthlySubjectTotal", "Paging", "PeriodBalanceRow",
     "PeriodRow",
     "ProposalOperationRow", "ProposalResult", "ProposalView",
     "RenderReportResult", "ReportCell", "ReportChecks", "ReportColumn",

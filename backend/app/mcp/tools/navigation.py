@@ -60,6 +60,7 @@ from app.mcp.tools.base import (
     current_tool_context,
     envelope,
     mcp_tool,
+    paging_block,
     require_book,
 )
 from app.models import Period, ReportTemplate, Voucher
@@ -480,6 +481,8 @@ def find_subjects(
         total=total,
         page=current_page,
         page_size=size,
+        paging=paging_block(page=current_page, requested=page_size,
+                            effective=size, returned=len(items), total=total),
         items=items,
         hint=hint,
     )
