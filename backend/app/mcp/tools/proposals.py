@@ -92,6 +92,9 @@ _DESC_PROPOSE = (
     "过期后确认会被拒，要重新提交就**换一把 idempotency_key** —— "
     "同一把键拿回的是同一张已过期的提案（同一把键配不同内容会被直接拒）。"
     "**确认后保存的是未记账凭证 —— 那不等于已记账，也不会触发任何付款。**"
+    "**已记账（POSTED）的凭证不能修改**：提交时服务端就会用 bad_request 挡下并"
+    "指明是哪一张。要改它，先走 propose_accounting_changes 的 unpost_vouchers "
+    "反记账，再按重新查到的 version 提交修改 —— 别指望传一个旧 version 就能改。"
 )
 
 _DESC_GET = (

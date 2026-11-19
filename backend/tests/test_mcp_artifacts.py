@@ -142,3 +142,8 @@ def test_工具调用会真的落文件(db, book, make_voucher, admin_user,
     assert result.artifact.truncated[0].total == 3
     assert len(result.items) == 1
     assert result.total == 3, "分页总数照旧是全量 —— 预览不改口径"
+    # **预览不改页长**：paging.returned 说「这次内联了 1 条」，页长仍是 50 ——
+    # 按 returned 估翻页次数会把一整年的账算成几十页（B1）。
+    assert result.paging.returned == 1
+    assert result.paging.page_size_effective == 50
+    assert result.paging.has_more is False

@@ -128,7 +128,31 @@ def test_改道时传的日期范围要说没用上(ctx, db, book, account, monk
                 source_id=f"account:{book.id}:{account.id}",
                 from_date="2026-07-01", to_date="2026-07-31")
 
-    assert "日期范围没有用上" in out["notes"][0]
+    assert "没有用上" in out["notes"][0]
+    # 只写在 notes 里人读得到、脚本读不到 —— B3：静默失效最危险。
+    assert out["ignored_params"] == ["from_date", "to_date"]
+
+
+def test_只传一个日期时ignored_params只列那一个(ctx, db, book, account,
+                                              monkeypatch):
+    monkeypatch.setattr(sharedcard, "_call", _fake_plugin(book.id))
+
+    out = _call(detail.get_fund_line, ctx=ctx,
+                source_id=f"account:{book.id}:{account.id}",
+                from_date="2026-07-01")
+
+    assert out["ignored_params"] == ["from_date"]
+
+
+def test_没传日期时返回体里没有ignored_params键(ctx, db, book, account,
+                                          monkeypatch):
+    """没参数被忽略时不出这个键 —— 每次调用白带一个空数组是噪音。"""
+    monkeypatch.setattr(sharedcard, "_call", _fake_plugin(book.id))
+
+    out = _call(detail.get_fund_line, ctx=ctx,
+                source_id=f"account:{book.id}:{account.id}")
+
+    assert "ignored_params" not in out
 
 
 def test_科目不在卡上时照旧查单科目(ctx, db, book, account, monkeypatch):

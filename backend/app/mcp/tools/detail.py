@@ -115,6 +115,7 @@ from app.mcp.tools.base import (
     current_tool_context,
     envelope,
     mcp_tool,
+    paging_block,
     require_book,
 )
 
@@ -189,6 +190,18 @@ _DESC_SEARCH = (
     "凭证的合计仍按整张算）。"
     "**exclude_carry_forward 在本工具默认「含」结转**，与 monthly_detail 默认"
     "「剔除」相反 —— 统计收入/费用要显式传 exclude_carry_forward=true。"
+    "**返回体形状（键名以这里为准，别再自己探）**：凭证数组在顶层的 `items[]`；"
+    "每张凭证的键是 voucher_id / voucher_no / voucher_date / status / source / "
+    "remark / attachments / version / period_code / total_debit / total_credit / "
+    "is_carry_forward，传 include_entries 时另有 entries[]（每条 subject_id / "
+    "subject_code / subject_name / direction / amount / summary / "
+    "counterparty_cash）。顶层另有 total / page / page_size / paging / "
+    "matched_entries / coverage / requested_range / actual_range。"
+    "分页看 paging：page_size_effective 是**实际页长**（超上限会被夹住，"
+    "capped_by=max_page_size），returned 是**本次内联了几张** —— 带 "
+    "include_entries 的页超过返回体阈值时会被截成前若干张预览（完整数据在 "
+    "artifact），此时 returned < page_size_effective，**那不是页长变小了**，"
+    "翻页仍按 page_size_effective 算。"
 )
 
 _DESC_BALANCE = (
@@ -212,6 +225,10 @@ _DESC_BALANCE = (
     "include_unposted=false。"
     "输出体积：numeric=true 让金额变成 JSON 数字（便于加总）；format=tsv 配 "
     "fields=code,name,closing 给一张制表符分隔的紧凑表（这时 rows 为空）。"
+    "**exclude_carry_forward 在本工具默认 false（含结转）**，与 monthly_detail "
+    "默认 true（剔除）相反 —— 统计收入/费用要显式传 true。"
+    "返回体形状：rows[] 是余额行（顶层），试算合计在 check，逐期行在 period_rows"
+    "（group_by_period=true 时）；分页看 paging.page_size_effective / returned。"
 )
 
 
@@ -906,7 +923,9 @@ def search_vouchers(
         json_schema_extra={"enum": ["all", "match_only"]})] = "all",
     page: Page = 1,
     page_size: Annotated[int, Field(
-        description="每页凭证数；默认 50，超过服务端上限会被夹住")] = 50,
+        description=f"每页凭证数；默认 50，最多 {settings.mcp_max_page_size}"
+                    "（超了静默夹住，不报错）。实际页长与本次内联张数看返回体的 "
+                    "paging.page_size_effective / paging.returned")] = 50,
 ) -> SearchVouchersResult:
     """检索凭证（强制分页）。
 
@@ -1018,6 +1037,7 @@ def search_vouchers(
                 "「（无对方分录）」。所以这个维度给的是**对方视角**的分布。")
 
     page = clamp_page(page)
+    requested_size = page_size
     page_size = clamp_page_size(page_size)
     group_page = clamp_page(group_page)
     group_limit = clamp_page_size(group_limit)
@@ -1086,6 +1106,10 @@ def search_vouchers(
             caliber="voucher", notes=notes, book_id=book_id,
             carry_forward_excluded=exclude_carry_forward,
             year=resolved_year, total=0, page=page, page_size=page_size,
+            paging=paging_block(page=page, requested=requested_size,
+                                effective=page_size, returned=0, total=0,
+                                capped_by=("max_page_size"
+                                           if requested_size > page_size else None)),
             items=[], groups=[], group_totals=None, matched_entries=0,
             group_total=0, group_page=group_page, group_limit=group_limit)
     from_period = year_periods[0]
@@ -1421,6 +1445,11 @@ def search_vouchers(
         caliber="voucher", notes=notes, book_id=book_id, year=resolved_year,
         carry_forward_excluded=exclude_carry_forward,
         total=total, page=page, page_size=page_size, items=items,
+        paging=paging_block(page=page, requested=requested_size,
+                            effective=page_size, returned=len(items),
+                            total=total,
+                            capped_by=("max_page_size"
+                                       if requested_size > page_size else None)),
         groups=groups, group_totals=group_totals,
         group_total=group_total, group_page=group_page, group_limit=group_limit,
         requested_range=requested_range, actual_range=actual_range,
@@ -1870,6 +1899,12 @@ def ledger_balance(
         caliber="ledger", notes=notes, book_id=book_id, year=period.year,
         carry_forward_excluded=exclude_carry_forward,
         period=period.code, total=total, page=current_page, page_size=size,
+        # 不传 page_size 时本工具发的是「一次给完（最多 200 行）」，不是 50 ——
+        # 直接报 50 会让「请求 50 却回来 200 行」看着像夹反了。
+        paging=paging_block(
+            page=current_page,
+            requested=(page_size if page_size is not None else size),
+            effective=size, returned=len(out_rows), total=total),
         rows=out_rows, check=out_check,
         totals_scope="leaf", coverage=coverage,
         group_by_period=group_by_period, period_rows=period_rows,
@@ -1889,7 +1924,11 @@ _DESC_MONTHLY = (
     "ledger_balance(period_code)。"
     "**默认剔除损益结转凭证**（结转会把损益科目的发生额冲平，统计收入/费用时"
     "算进去就重复了）；要含结转请传 exclude_carry_forward=false。"
+    "**注意本工具默认 true，与 search_vouchers / ledger_balance 默认 false（含结转）"
+    "相反** —— 同一笔收入在两边数不一样时，先看是不是这个默认值之差。"
     "金额默认是两位小数字符串，numeric=true 给 JSON 数字。"
+    "返回体形状：rows[] 是明细行（顶层），逐科目合计在 subject_totals[]，"
+    "分页看 paging.page_size_effective / returned。"
 )
 
 
@@ -2074,6 +2113,8 @@ def monthly_detail(
         code_prefix=(str(code_prefix).strip() if not ids else None),
         subject_count=len(leaf_ids), subject_totals=subject_totals,
         total=total, page=current_page,
+        paging=paging_block(page=current_page, requested=page_size,
+                            effective=size, returned=len(out_rows), total=total),
         page_size=size, rows=out_rows, coverage=coverage)
 
 
@@ -2204,12 +2245,17 @@ def _shared_card_of_subject(tc, book_id: int, subject_id: int):
 
 
 def _redirect_to_shared_card(ctx, card, *, month, page, page_size, order,
-                             dropped_dates: bool):
+                             ignored_params: list[str]):
     """把「查这个科目的资金线」翻成「查这张卡的资金线」，并把原因说清楚。
 
     返回体仍是 ``FundLineResult``，只是 ``source_kind`` 变成 ``SHARED_CARD``、
     ``source_id`` 变成 ``shared_card:<id>`` —— agent 后续要用卡的口径继续
     核对时，手上已经有那个 id 了。
+
+    **被丢掉的参数要能程序化看见**：共享卡按 month 取数，``from_date`` /
+    ``to_date`` 到这里就失效了。只写在 ``notes`` 里人读得到、脚本读不到，
+    所以同时放进 ``ignored_params``（B3：静默失效最危险 —— 拿到的是全量，
+    看着还挺合理）。
     """
     card_id = int(card["id"])
     # 走裸函数：装饰过的版本会把结果封成 CallToolResult 并再开一次 db 会话。
@@ -2220,9 +2266,11 @@ def _redirect_to_shared_card(ctx, card, *, month, page, page_size, order,
             "**整张卡**的银行资金线（共用这张卡的各账套看到的是同一份对账单），"
             "不是单账套单科目的口径。账面侧请用 get_shared_card_ledger_line，"
             "再拉银行侧（get_fund_line）自己逐笔比。")
-    if dropped_dates:
-        note += "共享卡按月份查询：你传的日期范围没有用上。"
+    if ignored_params:
+        note += (f"共享卡按月份查询：你传的 {'、'.join(ignored_params)} 没有用上"
+                 "（已列在 ignored_params 里），本次返回的是整张卡已导入的月份。")
     result.notes.insert(0, note)
+    result.ignored_params = list(ignored_params)
     return result
 
 
@@ -2242,7 +2290,9 @@ _DESC_FUND_LINE = (
     "跨账套共享卡也是资金卡。先用 list_fund_sources 获取 source_id。"
     "**传的是 account: 但那个科目登记在共享卡上时，本工具会自动改走整张卡的口径**"
     "（返回的 source_kind 为 SHARED_CARD），因为卡只有一份对账单、流水要跨账套看；"
-    "**改道后按整张卡已导入的月份返回，你给的 from_date/to_date 不生效**。"
+    "**改道后按整张卡已导入的月份返回，你给的 from_date/to_date 不生效** —— "
+    "没生效的参数会**逐个列在返回体的 ignored_params 里**（不是只写在 notes 里），"
+    "要按区间取请在改道后用 month 逐月查。"
     "资金线跨对账单、跨期间，"
     "按日/时间/余额链排序，可传 order=desc 从最近一笔开始，重复来源可合并但保留全部来源。返回链状态与具体断点；"
     "BROKEN 表示余额接不上，UNVERIFIABLE 表示缺余额或来源歧义。"
@@ -2370,7 +2420,11 @@ def get_fund_line(
             from_date=(payload.get("scope") or {}).get("from_date") or "",
             to_date=(payload.get("scope") or {}).get("to_date") or "",
             total=total, page=int(payload.get("page") or 1),
-            page_size=int(payload.get("page_size") or 0), rows=rows,
+            page_size=int(payload.get("page_size") or 0),
+            paging=paging_block(page=int(payload.get("page") or 1),
+                                requested=page_size, effective=size,
+                                returned=len(rows), total=total),
+            rows=rows,
             summary={
                 "transaction_count": int(totals.get("count") or total),
                 "raw_row_count": int(totals.get("raw_row_count") or total),
@@ -2405,7 +2459,9 @@ def get_fund_line(
             raise McpBadRequest("该科目属于共享卡，整张卡不支持 row_status 筛选；请省略该参数后查询")
         return _redirect_to_shared_card(
             ctx, card, month=month, page=page, page_size=page_size, order=order,
-            dropped_dates=bool(from_date or to_date))
+            ignored_params=[name for name, given in
+                            (("from_date", from_date), ("to_date", to_date))
+                            if given])
     if month is not None:
         raise McpBadRequest("普通账套账户请使用 from_date / to_date，不要传 month")
     try:
@@ -2486,6 +2542,8 @@ def get_fund_line(
         total=total,
         page=current_page,
         page_size=size,
+        paging=paging_block(page=current_page, requested=page_size,
+                            effective=size, returned=len(rows), total=total),
         rows=rows,
         summary=line["summary"],
         issues=line["issues"],
@@ -2715,6 +2773,8 @@ def get_account_ledger_line(
         rows=rows,
         page=current_page,
         page_size=size,
+        paging=paging_block(page=current_page, requested=page_size,
+                            effective=size, returned=len(rows), total=total),
         total=total,
         coverage=coverage,
     )

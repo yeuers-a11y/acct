@@ -149,6 +149,13 @@ def maybe_spill(result, *, ctx=None):
         cuts.append(ArtifactCut(field=name, returned=keep, total=len(rows)))
         setattr(result, name, rows[:keep])
 
+    # **``paging.returned`` 要说「这次内联了几条」**，不是页长：截成预览之后
+    # 两者不再相等，按页长念会让 agent 以为后面还有好几页没取（见 schemas.Paging）。
+    paging = getattr(result, "paging", None)
+    if paging is not None and any(c.field in ("items", "rows", "links")
+                                  for c in cuts):
+        paging.returned = keep
+
     expires_at = time.strftime(
         "%Y-%m-%dT%H:%M:%SZ", time.gmtime(path.stat().st_mtime + _ttl()))
     result.artifact = ArtifactFile(
