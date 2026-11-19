@@ -12,6 +12,131 @@
 
 ---
 
+## 2026-11-19 · 生产机 43.138.178.174（共享卡流水↔凭证的查询与关联 + MCP 分页自描述 `b3d0f9b`；共享卡插件 2.9.8 → 2.9.10）
+
+**上的是什么**：宿主后端整包，`e49df17` 之后**4 个提交**（`aaa93c5` 分页自描述与
+外部反馈 triage、`a534144` 建关联、`f799261` 双向查询，以及合并提交 `b3d0f9b`；
+同批还带着 `10d7a65` 的 `deploy/env-upgrade/` 文件与 `0b4aa1f` 的流水补记）；
+**没有迁移**（仍是 `0060_report_net_measures`，空操作，库没动），**没有依赖变化**
+（锁文件与现网一致，venv 未改写）。前端源码与上一版**逐字相同**，`dist` 按流程重建。
+**共享卡插件 `com.cwq.sharedcard` 2.9.8 → 2.9.10 同批上线**（插件不在三个 tarball
+里，走升级流程，见下文）。
+
+**这一版做了什么**
+
+- **新增两个 MCP 工具**：`get_shared_card_voucher_links`（流水↔凭证的关联关系双向
+  查：按流水查连着哪些凭证，按凭证/凭证号查连着哪些流水）与
+  `link_shared_card_vouchers`（**建立**一条核对关联）。只描述与建立**已记录的人工
+  核对关系**，不给候选推荐；一对多、多对多，没有一对一。
+- **建关联走「直接写」，不再要二次审批**：没有给核对关联做审核页，所以它照
+  `modify_report` 那条路 —— 写的是**插件自己的核对记录**，不是凭证、不动账上的数，
+  连错在「流水对账」页撤销即可。三道闸：全局开关
+  `MCP_SHAREDCARD_WRITES_ENABLED`（**默认关**）→ `mcp_proposals_kill_switch` →
+  必须是本人**当前**那一枚 token → 插件侧账套写权限。审核里记 `mcp.write`。
+- **分页自描述**：8 个分页工具的出参统一带
+  `paging{page, page_size_requested, page_size_effective, returned, total, has_more,
+  capped_by}`；返回体过大被截成预览时 `returned` 是**真正内联的条数**。外部用户
+  反馈里「页长悄悄变成 20」就是这么来的 —— 页长一直是 50/上限 200，是预览截断。
+- `get_fund_line` 改道到共享卡时，失效的 `from_date/to_date` 除写进 notes，还进
+  结构化字段 `ignored_params`（脚本读得到，不再静默失效）。
+- `docs/MCP外部反馈_triage_20261119.md`：13 条外部反馈逐条判定（2 条归因错了、
+  4 条已修过、4 条成立但不建议动、2 条落地）；结构性建议只成文不实施。
+
+**版本**：`b3d0f9b1e42e3928b02fa133d4f95459cfd3203e`（提交 `b3d0f9b`，分支 `master`）
+**产物**：本地构建，`dist-artifacts/release-b3d0f9b1e42e/`；三个归档双端 SHA256 通过，
+洁净性检查通过（424 / 39 / 332 个成员）。
+
+| 产物 | 字节 | SHA256 |
+|---|---|---|
+| `cwq-backend-b3d0f9b1e42e.tar.gz` | 7,864,773 | `149d2b63c1fb88fc5310289565293c7663c6b0ab7d7972647cf03a21eb8907cf` |
+| `cwq-frontend-b3d0f9b1e42e.tar.gz` | 1,567,082 | `9d84ca222104ea5e1c2eb6d31838931408cf65d5e6614fa741752a24e53fdb61` |
+| `cwq-deploy-b3d0f9b1e42e.tar.gz` | 303,763 | `6f4eedde7722ec5c90ac63f19bbe6a186869121531d36b3a904297d6598cdb75` |
+
+### 闸门（本地）
+
+| 闸门 | 结果 |
+|---|---|
+| 后端全量 pytest（`PLUGIN_ENABLED=false`，`-o addopts=""`，`-n 2`） | **5113 passed / 10 skipped / 0 failed**，exit 0，442.84s |
+| MCP 单套 `tests/test_mcp_*.py` | **526 passed**（新增分页自描述 5 条 + 建关联 6 条） |
+| 共享卡插件三套（`test_plugin_sharedcard*` + `test_shared_card_statement_reuse`） | **132 passed** |
+| 前端 `node --test tests/*.test.mjs` | **350 pass / 0 fail** |
+| 前端 `npm run build` | 通过（资源名与上一版相同：源码没改） |
+| 文档四闸（regroup / toc / refs / refs.test.mjs） | ✓ 重建后未被改动 / 目录全命中 / 段号契约成立 |
+| `tools/check-artifact-clean.py` | 通过（424 / 39 / 332 个成员，manifest 与校验和自洽） |
+| `deploy/tests/test_deploy.sh` 沙箱演练 | **368 通过 / 0 失败**，exit 0 |
+| 插件构建幂等（`build_sharedcard_plugin.py` 连跑两次） | `main.py` md5 `fb60d6979b3f2186d967c6f0a92e71e4` 两次相同 |
+| 插件包离线验签 | 连打两次 sha256 逐字节一致（`2424bad5…`）；key_id `acct-prod-2026`，digest `3d16b9d7…`，8 个文件 |
+| 空库 `alembic upgrade head` | **未单跑** —— 本版没有迁移（head 未变），发布时目标机核对「与迁移前相同」 |
+| `plugin-browser` / `docker` | **未跑**：插件不在产物里 / 离线环境装不了依赖 |
+
+### 发布过程（宿主）
+
+投放走「本地出产物 → scp → `ARTIFACT_DIR`」那条路（ARCHITECTURE §11.19.5）。
+目标机复核三个 SHA256 后，从产物里取发布脚本（`dc235231dfca`，与现网逐字相同），
+`setsid` 脱离 SSH 会话跑，输出落盘 `/root/deploy-b3d0f9b1e42e.log`，退出码写
+`…exit`（= **0**）。**一次过。**
+
+| 时刻 | 事件 |
+|---|---|
+| 23:36:21 | 开始，产物校验和通过、发布脚本与产物同版 |
+| 23:36:21 | 备份当前版本 → `.releases/20261119-233621` |
+| 23:36:30 | 数据库已备份（`database-before-migration.sql`，245,592 行） |
+| 23:36:32 | `schema 版本：0060_report_net_measures (head)`（与迁移前相同 ⇒ 库没动） |
+| 23:36:33 | 启动预检通过 |
+| 23:36:34 | 代码切到 `b3d0f9b1e42e`；前端 `dist -> releases/dist-b3d0f9b1e42e-20261119-233621` |
+| 23:36:40 | `/api/health` 应答 |
+| 23:36:43 | 发布完成，**全程 22 秒** |
+
+### 插件 2.9.10（同批升级，**已上线**）
+
+- 包 `output/plugins/com.cwq.sharedcard-2.9.10.cwp`，sha256
+  `2424bad51ec9e2897ac1742b264105989c9b403a2dce19c8369c26827741fa21`，
+  digest `3d16b9d7f0fe776d6663095b66e5231ea3f1afb4e926b88addde0c67f5048a2b`；
+  传到目标机后再比一次 sha256，与本地逐字相同。
+- 走「停用 → 重启 → 升级 → 启用 → 重启」：`set_enabled(false)` → 重启 → `install(…,
+  upgrade_id="com.cwq.sharedcard")`（attempt `804e7d5cd87649de83097cbc502347cf`，
+  返回 `disabled`）→ `set_enabled(true)` → 再重启。两次重启各约 2 秒，socket 一直
+  持有 `:8000`。
+- **第一次安装失败了一次**（`PermissionError: /tmp/sc2910.cwp`）：升级脚本用
+  `su … cwq` 调安装，包被 `chmod 600 root` 了。改成 644 后重跑，一次过。
+- 插件新增 `GET /cards/{id}/voucher-links` 与 `POST /cards/{id}/voucher-links`：
+  MCP 建关联时**快照由服务器自己读工作台填**，其余校验（方向、金额、容缺原因、
+  归属冲突、占用）一条不少地交给页面那条 `confirm`。
+- 升级后：注册表 2.9.10 / digest `3d16b9d7…`，计算状态 `READY`，当前世代
+  （`51c4f49b…`）4 个 worker `LOADED`；业务数据逐项不变
+  （card 10 / member 29 / stmt 21 / row 2529 / alloc 138 / recon 6400）。
+
+### 上线后核对
+
+- `/api/health` **200**（`127.0.0.1:8000` 与公网 `acct.xins.live` 各一次）；
+  `cwq-api.service` 与 `cwq-api.socket` 都 **active**、`NRestarts=0`；
+  `journalctl -u cwq-api -p err --since 23:36`：**无条目**。
+- `runtime-config.js` version = **`b3d0f9b1e42e`**。
+- 现网 `app/mcp/tools/base.py`（`af8d4f6b…`）、`app/mcp/artifacts.py`（`9b05a22e…`）、
+  `app/mcp/schemas.py`（`c5ccc913…`）的 sha256 与本地产物**逐字相同**。
+- schema 仍 `0060_report_net_measures`；发布时的库备份 245,592 行非空。
+- **走真实 agent 路验收**（临时建了一张 MCP 令牌「发布验收 20261119」，用户 1，
+  用完即删 —— 令牌表前后都是 4 张：查账 / 18059990099 / Office / mac）：
+  - `get_shared_card_voucher_links(card_id=3, page_size=3)` → 返回
+    **630 条关联 / 2114 笔流水 / 863 张凭证**，卡与成员账信息齐全；
+  - `link_shared_card_vouchers(card_id=3, …)` → `forbidden`：
+    「MCP 建立共享卡核对关联当前未开启（需要 MCP_SHAREDCARD_WRITES_ENABLED=true）」
+    —— **开关默认关在生产上确实拦得住**，写入路径没有真的执行。
+
+### 已知限制 / 本次未做
+
+- **生产 `MCP_SHAREDCARD_WRITES_ENABLED` 仍是关的**（默认 `false`）：查询工具能用，
+  建关联会被拒。要打开是在 `backend/.env` 加一行并重启 `cwq-api` —— 本次授权只到
+  「部署代码」，没动它。改前记得先备份 `.env`。
+- **没有在生产做真实建关联的验收**（那要开关打开 + 往账套写数据）。验收边界 =
+  本地 6 条建关联单测（含默认关、kill switch、空 entries、差额必填 note、
+  未知 tx id）+ 插件 132 条 + 上线后代码逐字一致 + 上面那条「开关拦得住」。
+- **界面未做浏览器验收**：前端源码一个字没改，插件前端资源随包更新，已打开的窗口
+  需刷新一次（旧 chunk 会 404）。
+- `docker` / `plugin-browser` 两个 job 未跑（离线 / 插件不在产物里）。
+- **没有 push 到 GitHub**：本机代理不通，与 10-31 起的那条老问题同因；产物已在
+  `dist-artifacts/release-b3d0f9b1e42e/`，GitHub 只作存档。
+
 ## 2026-11-19 · 生产机 43.138.178.174（MCP 可改报表模板：读结构 + 增删改行列公式样式 `e49df17`）
 
 **上的是什么**：宿主后端整包，**1 个提交** `e49df17`；**没有迁移**（仍是
