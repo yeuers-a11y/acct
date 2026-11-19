@@ -34,6 +34,12 @@ MAX_COLS = 32
 _FONT_SLOTS = 12
 _ALLOWED_FUNCTIONS = {"科目", "合计", "SUM", "上期", "单元格", "IF", "四舍五入", "ROUND", "ABS", "MAX", "MIN", "绝对值"}
 _UFO_CALL = re.compile(r"(?<![A-Za-z0-9_])(QC|QM|FS|LFS)\(([^()]*)\)", re.I)
+#: UFO 的区域合计函数。参数是单元格区域而不是取数参数，所以不进 ``_UFO_CALL``
+#: （那里第一个参数会被当成科目编码）；换成系统的 ``合计(...)`` 后，区域两端
+#: 照常走下面同一套地址迁移。
+_UFO_TOTAL = re.compile(r"(?<![A-Za-z0-9_])ptotal\s*\(", re.I)
+#: 区域引用 ``C6:C16``，用来收掉越界的终点列（见 ``_clip_ranges``）。
+_RANGE_REF = re.compile(r"([A-Z]{1,3})([0-9]+)\s*:\s*([A-Z]{1,3})([0-9]+)")
 # 行次列里的行号标记。明细行用阿拉伯数字，**大类行用中文数字**（「一、二、三、四」），
 # 所以两种写法都得认 —— 只认阿拉伯数字会把最后一行大类（通常是「四、利润总额」）
 # 连同它后面的行一起切掉，导进来只剩半张表。
@@ -236,18 +242,46 @@ def _translate_call(match: re.Match) -> str:
         kind, placeholder = "期初余额", "{{年初}}" if period == "全年" else "{{本期}}"
         signed_kind = "期初"
     else:
-        if period == "全年":
-            raise TemplateImportError("全年期末余额需要人工配置")
-        kind, placeholder, signed_kind = "期末余额", "{{本期}}", "期末"
+        # QM 的期间写「全年」= 本年第 12 期的期末（年末余额）。这不是猜：
+        # UFO 的期间参数本身就是「月 / 年」二选一，系统里对应 {{年末}}。
+        kind, signed_kind = "期末余额", "期末"
+        placeholder = "{{年末}}" if period == "全年" else "{{本期}}"
     if direction:
         signed = f'科目("{code}","{signed_kind}",{placeholder})'
         return f'MAX({"-" if direction == "贷" else ""}{signed},0)'
     return f'科目("{code}","{kind}",{placeholder})'
 
 
-def _translate(source: str, row_start: int, row_end: int, col_count: int, source_to_target: dict[int, int] | None = None) -> str:
+def _clip_ranges(source: str, col_count: int, notes: list[str]) -> str:
+    """把终点列超出模板网格的区域收回成起点列的那一整列。
+
+    真实来源：《2025金龙店+资产负债表格式》第 27 行的 ``ptotal(G20:GE26)`` ——
+    公式被往右拖过，终点列跑到 GE（第 163 列），而模板只有 8 列。网格外的格子
+    在 UFO 里就是空的，起点列才是这一行的合计列；不收回来，这一格只会报
+    「超出报表范围」然后留空，整行合计跟着少一块。
+
+    **不能悄悄收。** 改了用户写的区域就必须在预览里说出来，否则没人知道
+    这一格算的和原模板不一样了。
+    """
+    def clip(match: re.Match) -> str:
+        start_col, start_row, end_col, end_row = match.groups()
+        if col_to_no(end_col) <= col_count:
+            return match.group(0)
+        clipped = f"{start_col}{start_row}:{start_col}{end_row}"
+        notes.append(
+            f"区域 {match.group(0)} 的终点列超出模板的 {col_count} 列（原模板拖拽留下的越界引用），"
+            f"已按 {clipped} 导入，请核对这一格的合计范围")
+        return clipped
+    return _RANGE_REF.sub(clip, source)
+
+
+def _translate(source: str, row_start: int, row_end: int, col_count: int,
+               source_to_target: dict[int, int] | None = None,
+               notes: list[str] | None = None) -> str:
     if "?" in source or re.search(r"\bselect\s*\(", source, re.I):
         raise TemplateImportError("包含 UFO 跨表页 select() 逻辑，需要人工配置")
+    source = _clip_ranges(source, col_count, notes if notes is not None else [])
+    source = _UFO_TOTAL.sub("合计(", source)
     formula = _UFO_CALL.sub(_translate_call, source)
     column_map = source_to_target or {column: column for column in range(1, col_count + 1)}
     target_col_count = max(column_map.values())
@@ -323,6 +357,21 @@ def _cols_text(cols) -> str:
     return "、".join(str(c) for c in sorted(cols))
 
 
+def _balance_kind(label: str, closing_by_position: bool) -> str:
+    """资产负债表金额列的取数口径，按表头文字认。
+
+    **列序不是固定的。** 常见版式是「期末余额 / 年初余额」，但也有把年初放左边、
+    期末放右边的（《2025金龙店+资产负债表格式》就是）。照位置写死时数字仍对
+    （每格都有显式公式），但两列的口径与列头互换 —— 之后在设计器里改任何一格的
+    公式，都会被「与这一列的取数口径不一致」挡下来。表头认不出来才回落位置。
+    """
+    if "期末" in label:
+        return "BALANCE_CLOSING"
+    if "年初" in label or "期初" in label:
+        return "BALANCE_OPENING"
+    return "BALANCE_CLOSING" if closing_by_position else "BALANCE_OPENING"
+
+
 def parse_ufo_report(raw: bytes, filename: str) -> dict[str, Any]:
     filename = (filename or "").replace("\\", "/").split("/")[-1]
     if Path(filename).suffix.lower() not in (".rep", ".rbk"):
@@ -349,8 +398,9 @@ def parse_ufo_report(raw: bytes, filename: str) -> dict[str, Any]:
     header_line_cols = {column for column, label in header_labels.items()
                         if column != 1 and any(word in label for word in _LINE_HEADER_WORDS)}
     if col_count == 8:
-        # 资产负债表是固定的双栏版式：左栏 1..4（资产/行次/期末/年初）、
-        # 右栏 5..8（负债/行次/期末/年初），位置不随模板变。
+        # 资产负债表是双栏版式：左栏 1..4（资产/行次/金额/金额）、
+        # 右栏 5..8（负债/行次/金额/金额）。行次列的位置固定，两个金额列谁是哪一列
+        # 按表头认 —— 年初在前、期末在后的模板确实存在（见 _balance_kind）。
         line_source_cols = {2, 6}
         amount_source_cols = {3, 4, 7, 8}
         # 两处取并集 —— 只认表头的话，右边栏表头写成「行号」就会连右边的行次一起丢掉。
@@ -358,8 +408,8 @@ def parse_ufo_report(raw: bytes, filename: str) -> dict[str, Any]:
         source_to_target = {column: column for column in range(1, 9)}
         cols = []
         for index, cell in enumerate(grid[header_index], 1):
-            kind = "STATIC" if index in (1, 5) else "LINE_NO" if index in (2, 6) else (
-                "BALANCE_CLOSING" if index in (3, 7) else "BALANCE_OPENING")
+            kind = ("STATIC" if index in (1, 5) else "LINE_NO" if index in (2, 6)
+                    else _balance_kind(header_labels[index], index in (3, 7)))
             cols.append({"col_no": index, "label": cell["text"].strip() or no_to_col(index), "kind": kind,
                          "width": 250 if kind == "STATIC" else 56 if kind == "LINE_NO" else 140, "hidden": False})
     else:
@@ -443,6 +493,7 @@ def parse_ufo_report(raw: bytes, filename: str) -> dict[str, Any]:
         raise TemplateImportError("没有找到报表内容行：行次列、金额公式和金额数值都是空的")
     row_end = max(numbered + with_amount)
     rows, cells, issues = [], [], []
+    warnings: list[str] = []
     source_count = 0
     for source_row in range(row_start, row_end + 1):
         row_no = source_row - row_start + 1
@@ -467,7 +518,7 @@ def parse_ufo_report(raw: bytes, filename: str) -> dict[str, Any]:
             if source:
                 source_count += 1
                 try:
-                    formula = _translate(source, row_start, row_end, col_count, source_to_target)
+                    formula = _translate(source, row_start, row_end, col_count, source_to_target, warnings)
                 except (TemplateImportError, FormulaError) as exc:
                     issues.append({"row_no": row_no, "col_no": target_col_no, "source_address": f'{no_to_col(source_col_no)}{source_row}',
                                    "source_formula": source, "reason": str(exc), "label": label})
@@ -482,5 +533,5 @@ def parse_ufo_report(raw: bytes, filename: str) -> dict[str, Any]:
             "source": {"filename": filename, "format": f"用友 {version}", "fingerprint": fingerprint},
             "stats": {"rows": len(rows), "cols": len(cols), "formulas": source_count,
                       "converted_formulas": len(cells), "unsupported_formulas": len(issues), "subject_codes": len(subject_codes(cells))},
-            "warnings": (["发生额已统一转换为净额口径（本期金额 / 本年累计：按科目方向取正、排除结转损益凭证），不再区分原模板的借方 / 贷方；导入后按当前系统的报表规则重新计算。"] if col_count == 4 else []),
+            "warnings": warnings + (["发生额已统一转换为净额口径（本期金额 / 本年累计：按科目方向取正、排除结转损益凭证），不再区分原模板的借方 / 贷方；导入后按当前系统的报表规则重新计算。"] if col_count == 4 else []),
             "subject_codes": subject_codes(cells)}

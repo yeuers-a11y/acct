@@ -309,6 +309,14 @@ class ReportContext:
             return self._synthetic(self.period.ord - 1)
         if expr == "{{年初}}":
             return self._synthetic(self.start_ord)
+        if expr == "{{年末}}":
+            # 年末 = 本年第 12 期期末（UFO 的 QM(编码,全年) 就是这个口径）。
+            # 12 月还没建/还没记账时引擎按「截至该期」汇总，拿到的是最后一笔
+            # 已记凭证的余额 —— 和 12 月没发生业务时的实际余额是同一个数。
+            #
+            # **不能写 start_ord + 11**：账套第一年从启用月开始，7 月启用时
+            # start_ord 本身就是 7 月，+11 会跨到下一年的 6 月。
+            return self._synthetic((self.period.year - self.book.start_year) * 12 + 12)
         text = str(expr).strip()
         # 只认 ASCII 数字：``str.isdigit()`` 对 "２０２６"（全角）也返回 True，
         # 而 ``int("²")`` 直接抛 ValueError —— 那条异常不是 FormulaError，

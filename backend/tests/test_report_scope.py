@@ -325,6 +325,33 @@ def test_非首期的上期照常取上一期(db, book, periods, subjects, make_
     assert (first.year, first.month) == (2026, 1), (first.year, first.month)
 
 
+def test_年末指向本年第12期(db, book, periods):
+    """``{{年末}}`` = 本年第 12 期 —— UFO 的 ``QM(编码,全年)`` 迁过来就是这个口径。"""
+    from app.reports.evaluate import EvalContext
+
+    ctx = EvalContext(db, book, periods[2], {})
+    end = ctx.resolve_period("{{年末}}")
+    assert (end.year, end.month) == (2026, 12), (end.year, end.month)
+    assert end.ord == ctx.start_ord + 11
+
+
+def test_年中启用的账套年末仍是当年12月(db):
+    """账套第一年从**启用月**算起，``start_ord + 11`` 于是会跨到下一年的 6 月。
+
+    7 月启用时年初是 7 月，年末仍是当年 12 月 —— 这个数会印在资产负债表上。
+    """
+    from app.models import Book, Period
+    from app.reports.evaluate import EvalContext
+
+    b = Book(company_name="年中启用", name="年中启用账套", start_year=2026, start_month=7)
+    db.add(b)
+    db.flush()
+    ctx = EvalContext(db, b, Period(book_id=b.id, year=2026, month=9, ord=9), {})
+
+    end = ctx.resolve_period("{{年末}}")
+    assert (end.year, end.month) == (2026, 12), (end.year, end.month)
+
+
 # ----------------------------------------------------------------- P3-3 字段名
 
 

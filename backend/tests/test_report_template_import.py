@@ -625,3 +625,88 @@ def test_行次列里有公式时拒收而不是丢一列(monkeypatch):
 
     with pytest.raises(TemplateImportError, match="列的含义认不准"):
         parse_ufo_report(b"fixture", "行次列有公式的利润表.rep")
+
+
+# ---------------------------------------------------- UFO 函数与期间参数
+
+
+def _swapped_balance_cells() -> dict:
+    """《2025金龙店+资产负债表格式》的形状：**年初余额在左、期末余额在右**。
+
+    那份真实模板的三处缺口照原样搬过来：合计格用 UFO 的 ``ptotal(区域)``；
+    库存商品的期末余额写的是 ``QM(...,全年)``（= 年末余额）；还有一条拖拽留下的
+    越界区域 ``D2:GE3``（模板只有 8 列）。
+    """
+    return {
+        (1, 1): ("资    产", ""), (1, 2): ("行次", ""),
+        (1, 3): ("年初余额", ""), (1, 4): ("期末余额", ""),
+        (1, 5): ("负债和所有者权益", ""), (1, 6): ("行次", ""),
+        (1, 7): ("年初余额", ""), (1, 8): ("期末余额", ""),
+        (2, 1): ("货币资金", ""), (2, 2): ("1", ""),
+        (2, 3): ("", 'QC("1001",全年,,,年,,)'), (2, 4): ("", 'QM("1001",月,,,年,,)'),
+        (2, 5): ("短期借款", ""), (2, 6): ("31", ""),
+        (2, 7): ("", 'QC("2001",全年,,,年,,)'), (2, 8): ("", 'QM("2001",月,,,年,,)'),
+        (3, 1): ("库存商品", ""), (3, 2): ("2", ""),
+        (3, 3): ("", 'QC("1405",全年,,,年,,)'), (3, 4): ("", 'QM("1405",全年,,,年,,)'),
+        (3, 5): ("应付股利", ""), (3, 6): ("32", ""),
+        (3, 7): ("", 'QC("2232",全年,,,年,,)'), (3, 8): ("", 'QM("2232",全年,,,年,,)'),
+        (4, 1): ("流动资产合计", ""), (4, 2): ("3", ""),
+        (4, 3): ("", "ptotal(C2:C3)"), (4, 4): ("", "ptotal(D2:GE3)"),
+        (4, 5): ("流动负债合计", ""), (4, 6): ("33", ""),
+        (4, 7): ("", "ptotal(G2:G3)"), (4, 8): ("", "ptotal(H2:H3)"),
+    }
+
+
+def test_ptotal与全年期末余额按区域合计迁移(monkeypatch):
+    """UFO 的 ``ptotal`` 是区域合计，``QM(...,全年)`` 是年末余额 —— 两条都要迁。"""
+    import app.reports.importer as importer
+
+    monkeypatch.setattr(importer, "_stream", lambda raw: _ufo_stream(_swapped_balance_cells(), rows=4, cols=8))
+
+    parsed = parse_ufo_report(b"fixture", "2025金龙店+资产负债表格式.rep")
+
+    got = {(c["row_no"], c["col_no"]): c["formula"] for c in parsed["cells"]}
+    assert parsed["issues"] == []
+    assert got[(1, 3)] == '科目("1001","期初余额",{{年初}})'
+    # 「全年」的期末余额 = 年末余额，落到系统的 {{年末}}
+    assert got[(2, 4)] == '科目("1405","期末余额",{{年末}})'
+    # ptotal -> 合计，区域两端跟着重编号（表头下方第一行是 1）
+    assert got[(3, 3)] == "合计(C1:C2)"
+    assert got[(3, 7)] == "合计(G1:G2)"
+
+
+def test_越界区域终点列收回本列并给出提示(monkeypatch):
+    """``ptotal(D2:GE3)`` 的终点列在 8 列网格之外，那是往右拖公式留下的痕迹。
+
+    不收回来这一格只能报「超出报表范围」然后留空，整行合计跟着少一块；
+    收回来必须让人看得见 —— 它会改掉原模板写的区域。
+    """
+    import app.reports.importer as importer
+
+    monkeypatch.setattr(importer, "_stream", lambda raw: _ufo_stream(_swapped_balance_cells(), rows=4, cols=8))
+
+    parsed = parse_ufo_report(b"fixture", "2025金龙店+资产负债表格式.rep")
+
+    got = {(c["row_no"], c["col_no"]): c["formula"] for c in parsed["cells"]}
+    assert got[(3, 4)] == "合计(D1:D2)"
+    assert any("D2:GE3" in warning for warning in parsed["warnings"]), parsed["warnings"]
+
+
+def test_资产负债表金额列口径按表头认而不是按位置(monkeypatch):
+    """年初余额在左、期末余额在右的模板确实存在。
+
+    照位置写死会把两列的口径互换：数字仍对（每格都有显式公式），但在设计器里
+    改任何一格的公式都会被「与这一列的取数口径不一致」挡下来。
+    """
+    import app.reports.importer as importer
+
+    monkeypatch.setattr(importer, "_stream", lambda raw: _ufo_stream(_swapped_balance_cells(), rows=4, cols=8))
+
+    parsed = parse_ufo_report(b"fixture", "2025金龙店+资产负债表格式.rep")
+
+    assert [(c["label"], c["kind"]) for c in parsed["cols"]] == [
+        ("资    产", "STATIC"), ("行次", "LINE_NO"),
+        ("年初余额", "BALANCE_OPENING"), ("期末余额", "BALANCE_CLOSING"),
+        ("负债和所有者权益", "STATIC"), ("行次", "LINE_NO"),
+        ("年初余额", "BALANCE_OPENING"), ("期末余额", "BALANCE_CLOSING"),
+    ]
