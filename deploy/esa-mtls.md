@@ -9,7 +9,7 @@
 >                          源站验它的签发链 —— 对不上就 400
 > ```
 
-适用站点：`acct.xins.live`（源站 `43.138.178.174`，Debian 13 / nginx 1.26.3）。
+适用站点：`acct.xins.live`（源站 `43.138.178.174`，Debian 13 / nginx 1.31.9）。
 
 ---
 
@@ -30,7 +30,7 @@
 
 | 项 | 值 |
 | --- | --- |
-| 源站 | `43.138.178.174`，nginx `1.26.3`（`--with-http_ssl_module --with-http_v2_module`） |
+| 源站 | `43.138.178.174`，nginx `1.31.9`（`--with-http_ssl_module --with-http_v2_module --with-http_v3_module`） |
 | 源站配置 | `/etc/nginx/conf.d/acct.xins.live.conf`（= 仓库 `deploy/nginx/acct.xins.live.conf` 的新机形态） |
 | 前置 CDN | **阿里云 ESA**（响应头 `server: ESA`、`via: ens-cache20.*`、`x-site-cache-status`；回源节点 `112.48.144.x`） |
 | 回源协议 | HTTPS → 源站 443（握手实测 `TLS_AES_256_GCM_SHA384` / `TLS_CHACHA20_POLY1305_SHA256`） |

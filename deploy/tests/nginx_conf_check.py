@@ -851,7 +851,7 @@ def find_nginx() -> str | None:
 #: **为什么这条闸必须存在。** 2026-10-21 的 CI 就是被它绊倒的：CI runner
 #: 装的是 Ubuntu 24.04 的 apt nginx（**1.24.0**），它不认 ``http2 on;`` →
 #: ``nginx -t`` 报 ``unknown directive "http2"`` → 5 条断言全红。
-#: 那 5 条红**与配置本身无关** —— 同一份配置在生产机（nginx 1.31.3）上
+#: 那 5 条红**与配置本身无关** —— 同一份配置在生产机（nginx 1.31.9）上
 #: 加载得好好的。用一把版本不对的尺子量东西，量出来的结论当然是假的。
 #:
 #: 所以这里不是「跳过就完事」，而是**版本不够就明确报错**：报错的人
@@ -917,7 +917,7 @@ def check_real_nginx(root: Path, *, require_nginx: bool = False) -> None:
         no(f"装着的 nginx 是 {_fmt_ver(ver)}，低于 {need} —— "
            "这份配置里的 `http2 on;` 是 1.25.1 才引入的独立指令，"
            "旧版 nginx 报的是 unknown directive \"http2\"，"
-           "**与配置本身无关**（同一份配置在生产机的 nginx 1.31.3 上加载正常）。"
+           "**与配置本身无关**（同一份配置在生产机的 nginx 1.31.9 上加载正常）。"
            f"装一个 >= {need} 的 nginx 再验。")
         print("     （版本不够时 nginx -t 的结果说明不了配置对错，因此不跑）")
         return

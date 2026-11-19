@@ -14,8 +14,8 @@
 | 操作系统 | Debian 13 |
 | **规格** | **4 核 / 4 GB**（AMD EPYC 7K62，4 vCPU 无 SMT；`Mem total 3729 MiB` + 1 GiB swap，**已用 0**）—— 2026-11-12 从 2 核 2G 升级 |
 | **独占性** | **只跑 acct.xins.live 一个站点**（`docker ps` 为空，除腾讯云的几个 agent 外无别的业务进程）—— 这一点在 2026-11-12 之前不成立 |
-| nginx | 1.26.3（源码编译，`/usr/sbin/nginx`） |
-| PostgreSQL | 16.15（宿主机，`/usr/lib/postgresql/16/bin/`） |
+| nginx | 1.31.9（nginx.org mainline 的 dpkg 包，`/usr/sbin/nginx`）—— 2026-11-19 从 Debian 源的 1.26.3 换过来，主配置仍是手工那份 |
+| PostgreSQL | 16.16（宿主机，`/usr/lib/postgresql/16/bin/`） |
 | 应用根 | `/www/wwwroot/acct.xins.live` |
 | 域名 | `acct.xins.live`（经阿里云 ESA CDN 回源）、`test.xins.live`（直连） |
 | 目标机授权标记 | `/etc/cwq-deploy-target`（内容：`43.138.178.174`） |

@@ -10425,7 +10425,7 @@ brotli 639 KB，**比 gzip 再省 14%**；入口 JS 一个文件从 gzip 111 KB
 
 #### 11.17.10 源站的 HTTP/3（QUIC）
 
-生产机的 nginx 是 **1.26.3 + OpenSSL 3.5.7**，两条前提都满足：编译参数里有
+生产机的 nginx 是 **1.31.9（nginx.org mainline 包）+ OpenSSL 3.5.7**，两条前提都满足：官方包的编译参数里有
 `--with-http_v3_module`，而 OpenSSL 3.5 起带了原生 QUIC API（3.5 之前
 OpenSSL 的 QUIC API 反复变更，nginx 1.26 那条线认不了）。实测起实例后
 `curl --http3-only` 拿到 `HTTP/3 200`。

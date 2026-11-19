@@ -12,6 +12,98 @@
 
 ---
 
+## 2026-11-19 · 生产机 43.138.178.174 环境版本升级（nginx 1.31.9 / PG 16.16 / 系统包 111 个 / 内核 6.12.117 待生效）
+
+**上的是什么**：**不是应用发布** —— 应用代码、产物、迁移、依赖一个都没动
+（仍是 `9cb9fb8`，schema `0060_report_net_measures`，venv 未重建）。这次只把
+服务器上的基础环境升上去：Debian 系统包 111 个、PostgreSQL 补丁版、nginx 换源
+到 nginx.org mainline、新内核（装了但**未重启生效**）、uv 工具。
+
+**为什么升 nginx 要换源**：nginx.org 对 trixie **没有 stable 线**（`/packages/stable/debian/`
+是 404），只有 mainline。同时 Debian 源停在了 1.26.3，而 2026-11-12 那批 nginx CVE
+（HTTP/2 流控内存破坏、TLS 1.3 请求体死循环、HTTP/3 UAF、带客户端证书的 SNI 绕过、
+alias+try_files 溢出）修在 1.30.7+/1.31.9+ —— Debian 13 那条线拿不到。换源后
+**CI 装的就是同一条版本线**（`.github/workflows/ci.yml` 里「与生产同一条版本线」那句
+在 2026-10-24 换机后就失效了，这次才真的成立）。
+
+### 版本对照（升级前 → 升级后，全部为机器上实测）
+
+| 项 | 升级前 | 升级后 | 备注 |
+|---|---|---|---|
+| nginx | `1.26.3-3+deb13u10`（Debian apt 包） | **`1.31.9-1~trixie`**（nginx.org mainline 包） | 主配置手改过，用 `--force-confold` 保留；`--with-http_ssl/v2/v3_module` 齐 |
+| nginx-common | `1.26.3-3+deb13u10` | `deinstall ok config-files`（rc） | nginx.org 包声明 `Conflicts: nginx-common`，符合预期 |
+| PostgreSQL | `16.15-1.pgdg13+2` | **`16.16-1.pgdg13+1`** | 同大版本补丁，无需 `pg_upgrade`，目录版本未变 |
+| 系统包 | — | **111 个升级**（其中 29 个当前版本来自 `trixie-security`，其余为主线/点版本） | `apt-get upgrade` 一次过，exit 0 |
+| glibc / libssl | — | `libc6 2.41-12+deb13u4` / `libssl3t64 3.5.7-1~deb13u3` | |
+| systemd | `257.9-1~deb13u1` | `257.13-1~deb13u1` | |
+| OpenSSH | `10.0p2 Debian-7+deb13u2` | `10.0p2 Debian-7+deb13u4` | 升级中 sshd 重启，现有会话未断 |
+| 系统 Python | 3.13.5 | `3.13.5-2+deb13u5` | 只是补丁版 |
+| 应用 Python | 3.11.17 | 3.11.17 | 已是 3.11 线最新，**venv 未重建** |
+| uv | 0.13.5 | **0.13.9** | `uv self update` |
+| 内核 | 运行 `6.12.107+deb13-amd64` | 已装 **`6.12.117-1`**，**仍运行 107** | 用户明确要求**不重启**，下次自然重启才切 |
+
+### 闸门（在机器上实测，不是推断）
+
+| 闸门 | 结果 |
+|---|---|
+| `nginx -t` | 通过（`/etc/nginx/nginx.conf` syntax is ok） |
+| `dpkg --audit` / `apt-get check` | 干净（前者只有 `/root/.bashrc` 引 acme.sh 的既有噪音） |
+| 剩余可升级包 | **0** |
+| `nginx -v` / `nginx -V` | `1.31.9`；`--with-http_v3_module` 在 |
+| 站点（本地回环，带域名解析） | `/` 200、`/api/health` 200、`/index.html` 200、`/runtime-config.js` 200、`/downloads/` **403**（符合预期），全部 `proto=2` |
+| HTTP/3 | `curl --http3-only` → **200** |
+| TLS | TLS 1.3 握手 OK（`TLS_AES_256_GCM_SHA384`），TLS 1.2 仍可用（`ECDHE-ECDSA-AES256-GCM-SHA384`） |
+| 响应头 | `server: nginx`、`alt-svc: h3=":443"; ma=86400`、HSTS 都在 |
+| mTLS 配置 | `/etc/nginx/conf.d/acct.xins.live.conf` 里 `ssl_client_certificate` + `ssl_verify_client optional` 仍在位（过渡态，未改） |
+| 公网/CDN 路径 | 从我这边走 `https://acct.xins.live` 复核：`/` 200、`/api/health` 200 且 `{"ok":true,...}` |
+| PG | `psql` 连上返回 16.16；`pg_index` 无效索引 **0**；重连后连接数从 9 起正常爬升 |
+| 服务 | nginx / postgresql / cwq-api / ssh 全部 `active`；`journalctl -u cwq-api -p warning` 自重启起**无条目** |
+| 调度器 | `cwq-scheduler-tick` 13:09:01 `status=0/SUCCESS`；watchdog「没有逾期的计划任务」 |
+| 备份 | `cwq-backup.timer` 本日 03:19 正常出 `db-2026-11-19.sql`（66 MB）；OSS 侧仍由应用 `system:oss_backup` 负责（systemd timer 停用是既定设计） |
+| **没跑的** | 后端 pytest / 前端 test、build、`test_deploy.sh` —— 应用代码零改动，重跑这些不产生新信息 |
+
+### 过程（全部在 SSH 会话内，无重启）
+
+| 时刻 | 事件 |
+|---|---|
+| 12:43:39 | 备份落 `/root/env-upgrade-20261119-124339/`（nginx 二进制 + Debian unit + logrotate + `etc-nginx.tgz` + `cwq-pre-upgrade.dump` 7.5 MB + `pg-globals.sql` + `dpkg-selections.txt` + 本地下载的 deb），并写 `env-upgrade-CURRENT` 指针 |
+| 13:01:57 | PostgreSQL 16.16（apt 源太慢 → 本机下载 9.4 MB/s、scp 上来、`dpkg --no-act` 预演后 `dpkg -i`） |
+| 13:03:50 | nginx 1.31.9（同样走本地 deb；前两次 `apt-get install ./x.deb` 分别因「路径必须绝对」「nginx-common 依赖」失败，均未改动运行中的 nginx） |
+| 13:05:20 – 13:06:13 | `apt-get upgrade` 111 个包，`--force-confdef --force-confold`，**exit 0** |
+| 13:06:38 – 13:06:57 | 内核 `6.12.117-1` + headers 安装（grub 已加条目，**未重启**） |
+| 13:07:49 – 13:07:53 | 重启 nginx / postgresql / cwq-api（让它们套上新 glibc），三个都 active |
+| 13:09:01 | 调度 tick 正常 |
+
+### 已知问题 / 遗留
+
+- **新内核未生效**：`/boot/vmlinuz-6.12.117+deb13-amd64` 已装、grub 已更新，但机器
+  按用户要求不重启，`uname -r` 仍是 `6.12.107`。下次自然重启 / 计划内重启才切过去。
+  老内核保留在 grub 里，起不来可以选回去。
+- **`nginx-common` 处于 `rc` 状态**（配置残留，文件如 `sites-available/default`、
+  `snippets/`、`koi-utf` 还在）。apt 已不认为它已安装，nginx.org 包声明的
+  `Conflicts: nginx-common` 满足。没做 `--purge`：目录里没有 `sites-enabled`、
+  `conf.d/default.conf` 是空文件，实际不影响任何行为。
+- **logrotate 换成了 nginx.org 那份**：`rotate 52`（原 Debian 是 14）、
+  `create 640 nginx adm`（实际日志仍 `www-data:adm`）。nginx master 以 root 打开
+  日志、`postrotate` 发 `USR1` 给 `/run/nginx.pid`（路径与现配置一致），所以轮转本身
+  没问题；只是新文件的属主会变成 `nginx:adm`，与历史文件不同。
+- **OSS 备份仍未加密**（`BACKUP_ENCRYPTION_KEY` 未配）—— 升级前就有的问题，本次没碰。
+- `deploy/target-host.md`、`README.md`、`ARCHITECTURE.md`、`deploy/esa-*.md`、
+  两份 nginx 配置里的注释、`nginx_conf_check.py`、ci.yml 注释里那批过期版本号
+  （1.26.3 / 1.31.3）**已在本条记录同批改正** —— 1.31.3 是已下线的 `8.155.171.57`
+  那台机的版本，「源码编译」也是错的（一直就是 dpkg 包）。
+
+### 回滚
+
+- 系统包：`/root/env-upgrade-20261119-124339/dpkg-selections.txt` + `debs/` 里
+  的旧 deb；nginx 单回退可用同目录的 `nginx-1.26.3-bin`、`nginx.service.debian`、
+  `logrotate-nginx.debian`、`etc-nginx.tgz`。
+- PostgreSQL：同版本线内只会向前，回退需卸包降级；数据侧有 `cwq-pre-upgrade.dump`
+  与 `pg-globals.sql`。
+- 内核回滚 = 重启时在 grub 里选 `6.12.107`。
+
+---
+
 ## 2026-11-18 · 生产机 43.138.178.174（MCP 工具体验三批整改 + 结转口径回显 `9cb9fb8`；共享卡插件 2.9.8 同批升级）
 
 **上的是什么**：宿主后端 + 前端整包，**2 个提交** `e42163a`（三批整改）+

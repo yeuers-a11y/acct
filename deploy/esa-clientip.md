@@ -11,7 +11,7 @@
 >                          X-CWQ-Origin-Token = 只有 ESA 知道的令牌
 > ```
 >
-> 适用站点：`acct.xins.live`（源站 `43.138.178.174`，nginx 1.26.3）。
+> 适用站点：`acct.xins.live`（源站 `43.138.178.174`，nginx 1.31.9）。
 
 ---
 
