@@ -4096,6 +4096,148 @@ def _ledger_line_view(model, *, book_id=None, month=None,
     }
 
 
+def _voucher_links_view(model, *, month=None, book_id=None, tx_id=None,
+                        voucher_id=None, voucher_no=None, page=1,
+                        page_size=LINE_PAGE_DEFAULT):
+    """流水 ↔ 凭证的**关联**（只读）—— 一条有效的核对组就是一条关联。
+
+    **一条关联可以连着好几笔流水、好几张凭证**（跨月容缺、跨账套核对都是
+    常态）：所以这里按**组**给，不拆成「一笔配一张」—— 组里哪笔流水配哪张
+    凭证本来就没有单说过，拆开就等于替人编一个一对一。
+
+    **只给已经记下来的关联**（有效的人工核对组）：不给候选、不给推断 ——
+    候选是结论，不是事实。
+
+    两侧都以**组里存下的快照**为准：源文件重新解析之后交易可能已经不在
+    资金线上了，但「当初连的是哪几笔」不能因此消失；还在的那一笔顺带补上
+    摘要、对方户名、归属这些实时字段。``stale`` 是「这条关联的**来源**在
+    建立之后变了」，不是「关联失效」。
+
+    按**流水**查传 ``tx_id``，按**凭证**查传 ``voucher_id``（或 ``book_id`` +
+    ``voucher_no``）；``month`` 按**流水月份**筛，``book_id`` 按**凭证在
+    哪本账**筛。
+    """
+    names = _book_names(model.get("books") or [])
+    tx_map = {_text(tx.get("id")): tx for tx in model.get("transactions") or []}
+
+    def bank_rows(group):
+        rows = []
+        for item in group.get("bank_snapshot") or []:
+            if not isinstance(item, dict):
+                continue
+            key = _text(item.get("id"))
+            live = tx_map.get(key) or {}
+            rows.append({
+                "id": key,
+                "tx_date": _text(item.get("tx_date")),
+                "tx_time": _text(item.get("tx_time")),
+                "direction": _text(item.get("direction")),
+                "amount": money(item.get("amount_cents")),
+                "balance": money(item.get("balance_cents")),
+                "counterparty": _text(live.get("counterparty")),
+                "summary": _text(live.get("summary")),
+                "purpose": _text(live.get("purpose")),
+                "ownership": _text(live.get("ownership")),
+                "owner_book_id": live.get("owner_book_id"),
+                "owner_name": _text(live.get("owner_name")),
+            })
+        return rows
+
+    def voucher_rows(group):
+        rows = []
+        for item in group.get("entry_snapshot") or []:
+            if not isinstance(item, dict):
+                continue
+            bid = item.get("book_id")
+            rows.append({
+                "entry_id": item.get("id"),
+                "book_id": bid,
+                "book_name": _text(names.get(bid, {}).get("name")),
+                "voucher_id": item.get("voucher_id"),
+                "voucher_no": _text(item.get("voucher_no")),
+                "voucher_date": _text(item.get("voucher_date")),
+                "period": _text(item.get("period")),
+                "subject_code": _text(item.get("subject_code")),
+                "summary": _text(item.get("summary")),
+                "direction": _text(item.get("direction")),
+                "amount": money(item.get("amount_cents")),
+                "voucher_status": _text(item.get("voucher_status")),
+            })
+        return rows
+
+    wanted_month = _text(month)
+    wanted_book = int(book_id) if book_id is not None else None
+    wanted_tx = _text(tx_id)
+    wanted_voucher = int(voucher_id) if voucher_id is not None else None
+    wanted_no = _text(voucher_no)
+
+    picked = []
+    for group in model.get("groups") or []:
+        bank, vouchers = bank_rows(group), voucher_rows(group)
+        if wanted_tx and not any(row["id"] == wanted_tx for row in bank):
+            continue
+        if wanted_month and not any(row["tx_date"][:7] == wanted_month for row in bank):
+            continue
+        if wanted_book is not None and not any(row["book_id"] == wanted_book
+                                               for row in vouchers):
+            continue
+        if wanted_voucher is not None and not any(row["voucher_id"] == wanted_voucher
+                                                  for row in vouchers):
+            continue
+        if wanted_no and not any(row["voucher_no"] == wanted_no for row in vouchers):
+            continue
+        picked.append((group, bank, vouchers))
+
+    window, index, size, total = _page_slice(picked, page, page_size)
+    links = []
+    for group, bank, vouchers in window:
+        links.append({
+            "id": group.get("root_id"),
+            "stale": bool(group.get("stale")),
+            "direction": _text(group.get("direction")),
+            "amount": money(group.get("amount_cents")),
+            "voucher_amount": money(group.get("entry_amount_cents")),
+            "difference": money(group.get("diff_cents")),
+            "note": _text(group.get("note")),
+            "created_at": _text(group.get("created_at")),
+            "books": [{"book_id": item.get("book_id"),
+                       "book_name": _text(names.get(item.get("book_id"), {}).get("name")),
+                       "amount": money(item.get("amount_cents"))}
+                      for item in group.get("books") or [] if isinstance(item, dict)],
+            "bank": bank,
+            "vouchers": vouchers,
+        })
+
+    def _voucher_key(vouchers):
+        return {(_text(row["book_id"]), row["voucher_id"] if row["voucher_id"] is not None
+                 else row["voucher_no"]) for row in vouchers}
+
+    all_vouchers = set()
+    for _group, _bank, vouchers in picked:
+        all_vouchers |= _voucher_key(vouchers)
+    return {
+        "card": {"id": (model.get("card") or {}).get("id"),
+                 "name": _text((model.get("card") or {}).get("name")),
+                 "currency": _text((model.get("card") or {}).get("currency")) or "CNY"},
+        # **银行侧有没有东西** —— 这张卡还没上传对账单时它是 False：
+        # 那时没有任何流水可关联，AI 才分得清「没有关联」与「没有流水」。
+        "bank_available": bool((model.get("summary") or {}).get("transactions")),
+        "members": [{"book_id": m.get("book_id"), "book_name": _text(m.get("book_name")),
+                     "subject_code": _text(m.get("subject_code")),
+                     "subject_name": _text(m.get("subject_name"))}
+                    for m in (model.get("members") or [])],
+        # 计数是**全范围**的（不是这一页）：分页里的几个数回答不了
+        # 「这张卡一共有多少条关联」。
+        "counts": {"links": len(picked),
+                   "bank_rows": sum(len(bank) for _g, bank, _v in picked),
+                   "vouchers": len(all_vouchers),
+                   "stale_links": sum(1 for group, _b, _v in picked if group.get("stale")),
+                   "offset_links": sum(1 for _g, bank, _v in picked if not bank)},
+        "links": links,
+        "page": index, "page_size": size, "total": total,
+    }
+
+
 def register_workspace(registrar, ctx):
     def workspace(card_id: int):
         _require_caps()
@@ -4144,6 +4286,30 @@ def register_workspace(registrar, ctx):
             _fail("这张卡还没有可读的账面明细 —— 先在「成员账套」里登记账套与科目。")
         return _ledger_line_view(model, book_id=book_id, month=month,
                                  page=page, page_size=page_size)
+
+    def voucher_links(card_id: int, month: str = None, book_id: int = None,
+                      tx_id: str = None, voucher_id: int = None,
+                      voucher_no: str = None, page: int = 1,
+                      page_size: int = LINE_PAGE_DEFAULT):
+        """流水 ↔ 凭证的关联（只读）。
+
+        **只给已经记下来的人工核对关系**（有效核对组）—— 不给候选、不给
+        推断。一条关联可以连着好几笔流水与好几张凭证（一对多、多对多都
+        是常态），所以按**组**给，不拆成一对一。
+
+        两个方向都查得到：按流水传 ``tx_id``（从 ``/fund-line`` 的
+        ``rows[].id`` 取），按凭证传 ``voucher_id`` 或 ``book_id`` +
+        ``voucher_no``。``month`` 按**流水月份**筛，``book_id`` 按**凭证在
+        哪本账**筛。
+
+        **不改任何东西**：不落核对、不改归属、不制证。
+        """
+        _require_caps()
+        model = _live_workspace(ctx, card_id)
+        return _voucher_links_view(model, month=month, book_id=book_id,
+                                   tx_id=tx_id, voucher_id=voucher_id,
+                                   voucher_no=voucher_no, page=page,
+                                   page_size=page_size)
 
     def candidates(card_id: int, tx_id: str = None, book_id: int = None,
                    month: str = None, page: int = 1,
@@ -4654,6 +4820,8 @@ def register_workspace(registrar, ctx):
     # 2.4.0：两条线与候选匹配的**只读**入口（给 AI 对账用）。
     registrar.get("/cards/{card_id}/fund-line", fund_line)
     registrar.get("/cards/{card_id}/ledger-line", ledger_line)
+    # 2.9.9：流水 ↔ 凭证的关联（有效核对组；一对多、多对多都按组给）。
+    registrar.get("/cards/{card_id}/voucher-links", voucher_links)
     registrar.get("/cards/{card_id}/candidates", candidates)
     registrar.post("/cards/{card_id}/ownership", set_owner)
     registrar.post("/cards/{card_id}/reconciliations", confirm)

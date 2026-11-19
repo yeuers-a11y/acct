@@ -37,9 +37,10 @@ from pydantic import Field
 from app.mcp.errors import McpBadRequest, McpForbiddenError, McpInternalError, McpNotFoundError, McpNotSupportedError, McpTimeoutError
 from app.mcp.schemas import (
     SharedCardLedgerLineResult,
+    SharedCardVoucherLinksResult,
 )
 from app.mcp.tools.base import (
-    Page, PageSize, add_readonly_tool, current_tool_context,
+    LooseText, Page, PageSize, add_readonly_tool, current_tool_context,
     envelope, mcp_tool,
 )
 from app.plugins.call import call_plugin_route
@@ -53,6 +54,11 @@ from app.plugins.errors import PluginError
 #: 空的列表会被 agent 读成「没有共享卡」。
 SHARED_CARD_PLUGIN = "com.cwq.sharedcard"
 SHARED_CARD_MIN_VERSION = "2.4.0"
+#: 流水↔凭证关联（``/voucher-links``）是 2.9.9 才有的路由。
+#:
+#: **只抬这一条路由的门槛，不动组级的**：旧插件上的资金线、账面线照样能用，
+#: 不能因为这一个新工具把它们的门槛也一起抬高。
+SHARED_CARD_VOUCHER_LINKS_MIN_VERSION = "2.9.9"
 
 
 # --------------------------------------------------------------------------- 参数契约
@@ -83,14 +89,19 @@ def _plugin_error(exc: PluginError) -> Exception:
     return McpInternalError(message)
 
 
-def _call(route: str, params: Optional[dict] = None):
-    """以**当前 MCP 主体**的身份调插件的只读路由。"""
+def _call(route: str, params: Optional[dict] = None, *,
+          minimum_version: Optional[str] = None):
+    """以**当前 MCP 主体**的身份调插件的只读路由。
+
+    ``minimum_version`` 只给**某一条路由是后来才有的**那种情况用；不传就用
+    组级门槛 ``SHARED_CARD_MIN_VERSION``。旧插件上老工具照常能用。
+    """
     tc = current_tool_context()
     try:
         return call_plugin_route(SHARED_CARD_PLUGIN, route,
                                  user_id=tc.principal.user_id,
                                  params=params or {}, request_id=tc.request_id,
-                                 minimum_version=SHARED_CARD_MIN_VERSION)
+                                 minimum_version=minimum_version or SHARED_CARD_MIN_VERSION)
     except PluginError as exc:
         raise _plugin_error(exc) from exc
 
@@ -227,6 +238,150 @@ def get_shared_card_ledger_line(
         page_size=int(payload.get("page_size") or 0), total=total)
 
 
+_DESC_LINKS = (
+    "读取一张共享卡上**流水与凭证的关联关系**。一条关联就是一个人在页面上"
+    "确认过的人工核对组：它可以连着**好几笔流水**与**好几张凭证**（一对多、"
+    "多对多都是常态，不是一笔配一张）。"
+    "**只给已经记下来的关联**，不给候选、不给推断 —— 候选是结论，不是事实。"
+    "两个方向都查：按**流水**查传 tx_id（取自 get_fund_line 的 rows[].id），"
+    "按**凭证**查传 voucher_id（取自 search_vouchers 的 items[].voucher_id），"
+    "或按账面习惯传 book_id + voucher_no（凭证号在同一本账的不同期间可能重复，"
+    "所以必须带 book_id）。"
+    "month 按**流水月份**筛（YYYY-MM）；book_id 单独传时按**凭证在哪本账**筛。"
+    "每条关联两侧都给全：bank[] 是流水（银行方向 IN=收钱 / OUT=付钱），"
+    "vouchers[] 是凭证分录（会计方向 DEBIT=借方 / CREDIT=贷方，与银行方向相反；"
+    "带凭证号、日期、科目、voucher_status 与 posted）。"
+    "direction=OFFSET 的关联是**账面互抵**：两侧都是账面分录、没有银行流水，"
+    "它不回答「哪笔钱付的」。"
+    "amount 是流水侧合计、voucher_amount 是凭证侧净额、difference 是容缺差额"
+    "（差额非零时 note 里是人写的容缺原因）。"
+    "stale=true 表示这条关联的**来源**在建立之后变了（对账单重新解析或凭证"
+    "改动过），关联本身仍在，要重新判断得回工作台核实。"
+    "凭证的 posted / voucher_status 是**凭证记没记账**，与这条关联成不成立"
+    "无关：未记账的凭证一样可以有核对关系。"
+    "**没有关联不等于账上没有凭证** —— 账上有什么用 get_shared_card_ledger_line。"
+    "普通账户（单成员资金卡）不用这个工具：get_fund_line 的行上带 "
+    "matched_voucher_id。需要共享卡插件 2.9.9 或更高版本。只读。"
+)
+
+
+@mcp_tool(name="get_shared_card_voucher_links", description=_DESC_LINKS)
+def get_shared_card_voucher_links(
+    ctx: Context,
+    card_id: CardId,
+    tx_id: Annotated[LooseText, Field(
+        description="银行流水 id（get_fund_line 的 rows[].id，形如 tx-2258）；"
+                    "传了就只返回连着这笔流水的关联")] = None,
+    voucher_id: Annotated[Optional[int], Field(
+        description="凭证 id（search_vouchers 的 items[].voucher_id）；"
+                    "传了就只返回连着这张凭证的关联")] = None,
+    voucher_no: Annotated[LooseText, Field(
+        description="凭证号（如 记-0002）；**必须与 book_id 一起传** —— "
+                    "同一本账的不同期间可能有同一个凭证号")] = None,
+    book_id: Annotated[Optional[int], Field(
+        description="账套 id：只看**凭证属于这本账**的关联；"
+                    "与 voucher_no 一起用时，就是那张凭证所在的账套")] = None,
+    month: Month = None,
+    page: Page = 1,
+    page_size: PageSize = None,
+) -> "SharedCardVoucherLinksResult":
+    """读取共享卡上流水与凭证的关联（人工核对组）。"""
+    if voucher_no and book_id is None:
+        raise McpBadRequest("按凭证号查要同时传 book_id："
+                            "凭证号在同一本账的不同期间可能重复。")
+    tc = current_tool_context(ctx)
+    payload = _call(f"/cards/{int(card_id)}/voucher-links",
+                    {"month": month, "book_id": book_id, "tx_id": tx_id,
+                     "voucher_id": voucher_id, "voucher_no": voucher_no,
+                     "page": page, "page_size": page_size or 50},
+                    minimum_version=SHARED_CARD_VOUCHER_LINKS_MIN_VERSION)
+    links = []
+    for item in payload.get("links") or []:
+        links.append({
+            "id": item.get("id"),
+            "stale": bool(item.get("stale")),
+            "direction": item.get("direction") or "",
+            "amount": _money(item.get("amount")),
+            "voucher_amount": _money(item.get("voucher_amount")),
+            "difference": _money(item.get("difference")),
+            "note": item.get("note") or "",
+            "created_at": item.get("created_at") or "",
+            "books": [{
+                "book_id": book.get("book_id"),
+                "book_name": book.get("book_name") or "",
+                "amount": _money(book.get("amount")),
+            } for book in item.get("books") or []],
+            "bank": [{
+                "id": row.get("id") or "",
+                "tx_date": row.get("tx_date") or "",
+                "tx_time": row.get("tx_time") or "",
+                "direction": row.get("direction") or "",
+                "amount": _money(row.get("amount")),
+                "balance": _money(row.get("balance")),
+                "counterparty": row.get("counterparty") or "",
+                "summary": row.get("summary") or "",
+                "purpose": row.get("purpose") or "",
+                "ownership": row.get("ownership") or "",
+                "owner_book_id": row.get("owner_book_id"),
+                "owner_name": row.get("owner_name") or "",
+            } for row in item.get("bank") or []],
+            "vouchers": [{
+                "entry_id": row.get("entry_id"),
+                "book_id": row.get("book_id"),
+                "book_name": row.get("book_name") or "",
+                "voucher_id": row.get("voucher_id"),
+                "voucher_no": row.get("voucher_no") or "",
+                "voucher_date": row.get("voucher_date") or "",
+                "period": row.get("period") or "",
+                "subject_code": row.get("subject_code") or "",
+                "summary": row.get("summary") or "",
+                "direction": row.get("direction") or "",
+                "amount": _money(row.get("amount")),
+                "voucher_status": row.get("voucher_status") or "",
+                "posted": row.get("voucher_status") == "POSTED",
+            } for row in item.get("vouchers") or []],
+        })
+    counts = payload.get("counts") or {}
+    total = int(payload.get("total") or 0)
+    tc.count(total)
+    notes = [
+        "这是**已经记下来的人工核对关系**（有效核对组），不是候选匹配、不是推断："
+        "一条关联可以连着好几笔流水与好几张凭证（一对多、多对多），不是一笔配一张。",
+        "两侧都给全：bank[] 是流水（银行方向 IN=收钱 / OUT=付钱），vouchers[] 是"
+        "凭证分录（会计方向 DEBIT=借方 / CREDIT=贷方，与银行方向相反）。",
+        "amount 是流水侧合计，voucher_amount 是凭证侧净额（同组里的反向调账分录"
+        "按净额抵掉），difference 是容缺差额 —— 差额非零时 note 里是人写的容缺原因。",
+        "direction=OFFSET 的关联是**账面互抵**：两侧都是账面分录、没有银行流水，"
+        "它不回答「哪笔钱付的」。",
+        "stale=true 表示这条关联的**来源**在建立之后变了（对账单重新解析或凭证改动），"
+        "关联本身仍在，要重新判断请回工作台核实。",
+        "posted / voucher_status 是**凭证记没记账**，与这条关联成不成立无关："
+        "未记账的凭证一样可以有核对关系。",
+    ]
+    if payload.get("bank_available") is False:
+        notes.append("这张卡**没有可读的银行流水**（还没上传对账单，或上传的文件"
+                     "没有解析出流水行）：没有流水可关联，返回空是事实，不是权限问题。")
+    if total:
+        stale = int(counts.get("stale_links") or 0)
+        notes.append(
+            f"共 {total} 条关联，本次返回第 {payload.get('page')} 页；"
+            f"涉及 {int(counts.get('bank_rows') or 0)} 笔流水、"
+            f"{int(counts.get('vouchers') or 0)} 张凭证"
+            + (f"，其中 {stale} 条来源已变化。" if stale else "。"))
+    else:
+        notes.append("这个范围里没有已记录的流水↔凭证关联 —— 这**不等于**账上没有"
+                     "凭证，只说明没有人工核对过的关联；账上有什么请用 "
+                     "get_shared_card_ledger_line 看。")
+    return envelope(
+        SharedCardVoucherLinksResult, caliber="shared_card_voucher_links", notes=notes,
+        card=payload.get("card") or {},
+        members=payload.get("members") or [],
+        bank_available=payload.get("bank_available") is not False,
+        counts=counts,
+        links=links, page=int(payload.get("page") or 1),
+        page_size=int(payload.get("page_size") or 0), total=total)
+
+
 def register(server):
     """把这一组工具注册到 MCP 服务上。
 
@@ -236,8 +391,10 @@ def register(server):
     """
     for fn, title in (
         (get_shared_card_ledger_line, "查共享卡账面资金线"),
+        (get_shared_card_voucher_links, "查共享卡流水与凭证的关联"),
     ):
         add_readonly_tool(server, fn, name=fn.__name__, title=title)
 
 
-__all__ = ["SHARED_CARD_PLUGIN", "get_shared_card_ledger_line", "register"]
+__all__ = ["SHARED_CARD_PLUGIN", "get_shared_card_ledger_line",
+           "get_shared_card_voucher_links", "register"]

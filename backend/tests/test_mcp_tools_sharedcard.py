@@ -32,6 +32,7 @@ from app.models.system import UserBook
 from app.mcp.asgi import PRINCIPAL_KEY
 from app.mcp.auth import McpPrincipal
 from app.mcp.tools import detail, sharedcard
+from app.plugins.errors import PluginError
 from tests.conftest import build_voucher_factory
 from tests.mcp_helpers import error_of
 from tests.plugin_fixtures import plugin_env
@@ -485,3 +486,92 @@ def test_没有可读对账单这句话只在银行侧为空时说(ctx, monkeypa
     assert bool(said) is 说没有可读对账单, body["notes"]
     # 缺键按「有」算 —— 对有对账单的卡说谎更糟。
     assert body["bank_available"] is (bank_available is not False), body
+
+
+# --------------------------------------------------------------------------- 流水 ↔ 凭证的关联
+#
+# 关联就是**有效的人工核对组**：一条可以连着好几笔流水与好几张凭证
+# （跨月容缺、跨账套核对都是这样）。两个方向都要查得到 —— 按流水查给回这一组
+# 的全部凭证，按凭证查给回这一组的全部流水。做成一对一，就会把组里另一半
+# 说成「没有」，而那是**说少**，比报错更难发现。
+
+
+def test_流水与凭证的关联按任一方向查都给回整组(核对组素材, shared, client, auth, ctx):
+    """**多对多**：一笔流水对着两张凭证，一张凭证对着两笔流水。"""
+    case = 核对组素材
+    card_id = case["card_id"]
+    _json(client.post(shared + f"/cards/{card_id}/reconciliations", headers=auth,
+                      json=case["payload"]))
+    entries = case["payload"]["entry_snapshot"]
+    voucher_ids = {item["voucher_id"] for item in entries}
+    assert len(voucher_ids) == 2, entries
+
+    body = _call(sharedcard.get_shared_card_voucher_links, ctx=ctx, card_id=card_id)
+    assert body["total"] == 1, body
+    link = body["links"][0]
+    # 一组两笔流水、两张凭证 —— 两侧都给全。
+    assert {row["id"] for row in link["bank"]} == set(case["bank_ids"]), link["bank"]
+    assert {row["voucher_id"] for row in link["vouchers"]} == voucher_ids, link["vouchers"]
+    # 计数是整组的，不是「一对一」拆出来的。
+    assert body["counts"]["links"] == 1, body["counts"]
+    assert body["counts"]["bank_rows"] == 2, body["counts"]
+    assert body["counts"]["vouchers"] == 2, body["counts"]
+    assert body["counts"]["offset_links"] == 0, body["counts"]
+    # 金额是字符串；凭证没记账也得照样在关联里。
+    assert all(isinstance(row["amount"], str) for row in link["vouchers"]), link["vouchers"]
+    assert all(row["posted"] is False and row["voucher_status"] == "UNPOSTED"
+               for row in link["vouchers"]), link["vouchers"]
+
+    # 按**一笔流水**查：整组都给回来，不只那一条。
+    one = _call(sharedcard.get_shared_card_voucher_links, ctx=ctx,
+                card_id=card_id, tx_id=case["bank_ids"][0])
+    assert one["total"] == 1, one
+    assert len(one["links"][0]["vouchers"]) == 2, one["links"][0]
+    assert {row["id"] for row in one["links"][0]["bank"]} == set(case["bank_ids"]), one
+
+    # 按**一张凭证**查：同样给回整组，两笔流水都在。
+    target = entries[0]
+    by_voucher = _call(sharedcard.get_shared_card_voucher_links, ctx=ctx,
+                       card_id=card_id, voucher_id=target["voucher_id"])
+    assert by_voucher["total"] == 1, by_voucher
+    assert {row["id"] for row in by_voucher["links"][0]["bank"]} == set(case["bank_ids"])
+
+    # 按账面习惯（账套 + 凭证号）也查得到。
+    by_no = _call(sharedcard.get_shared_card_voucher_links, ctx=ctx, card_id=card_id,
+                  book_id=target["book_id"], voucher_no=target["voucher_no"])
+    assert by_no["total"] == 1, by_no
+
+    # 关联只认**已经记下来的**：撤销之后就不再是关联。
+    _json(client.delete(shared + f"/cards/{card_id}/reconciliations/{link['id']}",
+                        headers=auth))
+    assert _call(sharedcard.get_shared_card_voucher_links, ctx=ctx,
+                 card_id=card_id)["total"] == 0
+
+
+def test_没有关联不等于账上没有凭证(核对组素材, ctx):
+    """没有核对关系 ≠ 账上没有凭证 —— 这句话丢了，agent 会说「这张卡没有凭证」。"""
+    body = _call(sharedcard.get_shared_card_voucher_links, ctx=ctx,
+                 card_id=核对组素材["card_id"])
+    assert body["total"] == 0, body
+    assert any("不等于" in note and "凭证" in note for note in body["notes"]), body["notes"]
+    # 这张卡有对账单：空的是「关联」，不是「流水」。
+    assert body["bank_available"] is True, body
+
+
+def test_按凭证号查必须给账套(核对组素材, ctx):
+    """凭证号在同一本账的不同期间可能重复 —— 不带账套就成了撞运气的查询。"""
+    result = sharedcard.get_shared_card_voucher_links(
+        ctx=ctx, card_id=核对组素材["card_id"], voucher_no="记-0002")
+    error = error_of(result)
+    assert error["code"] == "bad_request", error
+
+
+def test_旧插件没有关联路由时返回not_supported(ctx, monkeypatch):
+    """关联路由是 2.9.9 才有的 —— 旧插件上只说「not_supported」，别装成空结果。"""
+
+    def unavailable(*args, **kwargs):
+        raise PluginError("PLUGIN_CAPABILITY_UNAVAILABLE", "请升级到 2.9.9", 503)
+
+    monkeypatch.setattr(sharedcard, "call_plugin_route", unavailable)
+    error = error_of(sharedcard.get_shared_card_voucher_links(ctx=ctx, card_id=1))
+    assert error["code"] == "not_supported", error

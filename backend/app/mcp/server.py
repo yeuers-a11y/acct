@@ -68,7 +68,8 @@ INSTRUCTIONS = """\
   水费 2 笔），只取「其中一条」会差一个数量级；
 * **资金卡**（普通账套银行账户按单成员卡处理，跨账套卡按共享卡处理）的银行资金线
   与账面资金线（`list_fund_sources` / `get_fund_line` /
-  `get_shared_card_ledger_line` / `get_account_ledger_line`）；
+  `get_shared_card_ledger_line` / `get_account_ledger_line`），以及共享卡上
+  **流水与凭证的关联**（`get_shared_card_voucher_links`）；
 * 收支趋势与内置报表（资产负债表 / 利润表）。传 `book_ids` 可以一次看**多本账**
   （`book_id` 仍是锚点）：结果是**逐账套**的，在 `books[]` 里；顶层字段仍只属于
   锚点那本。**这两个工具都不给跨账套合计** —— 各账套的期间覆盖与科目表年度不同，
@@ -164,6 +165,7 @@ agent 能选的**：
 | `search_vouchers` | 无（一次只查一个会计年度） | `date_from` / `date_to`（`YYYY-MM-DD`） |
 | `get_fund_line` | 无 | `from_date` / `to_date`（`YYYY-MM-DD`，**词序与上面相反**） |
 | `get_shared_card_ledger_line` | `month`（`YYYY-MM`） | 无 |
+| `get_shared_card_voucher_links` | `month`（`YYYY-MM`，按**流水**月份筛） | 无 |
 
 **传错的期间参数会被静默忽略**（多余参数不报错）：给共享卡传 `period_code`
 会变成「全部已导入的期间」；给共享卡传 `include_unposted=false` 也没有效果
@@ -326,10 +328,18 @@ agent 能选的**：
 * `get_shared_card_ledger_line` —— **账面侧**：仅共享卡，各成员账套登记科目上的逐笔
   分录，带每笔之后该科目在本账的余额与逐期的期初/借方/贷方/期末。
   将 `shared_card:<id>` 中的卡 id 传给 `card_id`，不传普通账户 source_id。
+* `get_shared_card_voucher_links` —— **流水 ↔ 凭证的关联**：**已经记下来的**
+  人工核对组，一条关联可以连着好几笔流水与好几张凭证（一对多、多对多，
+  不是一笔配一张）。按流水查传 `tx_id`（`get_fund_line` 的 rows[].id），
+  按凭证查传 `voucher_id`（`search_vouchers` 的 items[].voucher_id）或
+  `book_id` + `voucher_no`。**不给候选**：没有关联不等于账上没有凭证，
+  账上有什么用账面侧看。普通账户不经这个工具 —— `get_fund_line` 的行上带
+  `matched_voucher_id`。
 两种共享卡资金线的 `reconciled` 仅表示该笔当前进入有效人工核对组，
 不是余额相等或凭证已记账的标志；false 不证明历史上从未核对。
 对账就是拿这两条线自己逐笔比：银行有账上没有、账上有银行没有、归属到哪本账。
-宿主**不**提供候选配对，也不替你算两侧差额 —— 那些是结论，不是事实。
+宿主**不**提供候选配对，也不替你算两侧差额 —— 那些是结论，不是事实；
+**人已经确认并记下来的关联**（`get_shared_card_voucher_links`）是事实，可以直接引用。
 
 **三条必须记住的口径**：
 

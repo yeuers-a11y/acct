@@ -1279,6 +1279,91 @@ class SharedCardLedgerLineResult(McpResult):
     total: int = Field(default=0, description="范围内总笔数")
 
 
+class SharedCardVoucherLinkBank(_Row):
+    """一条流水↔凭证关联里的一笔**银行流水**。"""
+
+    id: str = Field(default="", description="流水 id，与 get_fund_line 的 rows[].id 是同一个")
+    tx_date: str = Field(default="", description="银行日期 YYYY-MM-DD")
+    tx_time: str = Field(default="", description="银行时间")
+    direction: str = Field(default="", description="银行方向：IN=收钱 / OUT=付钱")
+    amount: Optional[str] = Field(default=None, description="金额（元）")
+    balance: Optional[str] = Field(default=None, description="交易后余额（元）")
+    counterparty: str = Field(default="", description="对方户名")
+    summary: str = Field(default="", description="摘要")
+    purpose: str = Field(default="", description="用途")
+    ownership: str = Field(default="", description="归属方式：MANUAL 人工指定 / PRESCREENED 按账上同额分录初筛 / UNASSIGNED 未归属 / CONFLICT 归属冲突")
+    owner_book_id: Optional[int] = Field(default=None, description="归属账套 id")
+    owner_name: str = Field(default="", description="归属账套名")
+
+
+class SharedCardVoucherLinkVoucher(_Row):
+    """一条关联里的一笔**凭证分录**。"""
+
+    entry_id: Optional[int] = Field(default=None, description="分录 id，与 get_shared_card_ledger_line 的 rows[].id 是同一个")
+    book_id: Optional[int] = Field(default=None, description="账套 id")
+    book_name: str = Field(default="", description="账套名")
+    voucher_id: Optional[int] = Field(default=None, description="凭证 id，与 search_vouchers 的 items[].voucher_id 是同一个")
+    voucher_no: str = Field(default="", description="凭证号")
+    voucher_date: str = Field(default="", description="凭证日期")
+    period: str = Field(default="", description="会计期间 YYYY-MM")
+    subject_code: str = Field(default="", description="科目编码")
+    summary: str = Field(default="", description="摘要")
+    direction: str = Field(default="", description="会计方向：DEBIT=借方 / CREDIT=贷方（与银行方向相反）")
+    amount: Optional[str] = Field(default=None, description="金额（元）")
+    voucher_status: str = Field(default="", description="凭证状态：POSTED=已记账 / UNPOSTED=未记账")
+    posted: bool = Field(default=False, description="凭证是否已记账；与这条关联成不成立无关")
+
+
+class SharedCardVoucherLinkBook(_Row):
+    """这条关联在一本成员账套里认领了多少。"""
+
+    book_id: Optional[int] = Field(default=None, description="账套 id")
+    book_name: str = Field(default="", description="账套名")
+    amount: Optional[str] = Field(default=None, description="这本账认领的金额（元）")
+
+
+class SharedCardVoucherLink(_Row):
+    """**一条关联**：一次人工核对确认下来的「这几笔流水 ↔ 这几张凭证」。
+
+    一条关联可以连着好几笔流水与好几张凭证 —— 一对多、多对多都是常态，
+    它不是一笔配一张。
+    """
+
+    id: Optional[int] = Field(default=None, description="关联（核对组）id")
+    stale: bool = Field(
+        default=False,
+        description="这条关联的**来源**在建立之后变了（对账单重新解析或凭证改动过）。"
+                    "关联本身仍然记着，要重新判断得回工作台核实")
+    direction: str = Field(default="", description="流水方向：IN / OUT；OFFSET=账面互抵（两侧都是账面分录，没有银行流水）")
+    amount: Optional[str] = Field(default=None, description="流水侧合计（元）")
+    voucher_amount: Optional[str] = Field(default=None, description="凭证侧净额（元）——同组里的反向调账分录按净额抵掉")
+    difference: Optional[str] = Field(default=None, description="容缺差额（元）：流水侧合计 − 凭证侧净额")
+    note: str = Field(default="", description="容缺原因（差额非零时由人写明）")
+    created_at: str = Field(default="", description="这条关联建立的时间")
+    books: list[SharedCardVoucherLinkBook] = Field(default_factory=list, description="各成员账套分别认领多少")
+    bank: list[SharedCardVoucherLinkBank] = Field(default_factory=list, description="这条关联连着的银行流水（可能为空：账面互抵）")
+    vouchers: list[SharedCardVoucherLinkVoucher] = Field(default_factory=list, description="这条关联连着的凭证分录")
+
+
+class SharedCardVoucherLinksResult(McpResult):
+    """``get_shared_card_voucher_links`` 的出参：流水 ↔ 凭证的关联。"""
+
+    card: SharedCardBrief = Field(default_factory=SharedCardBrief, description="这张卡")
+    members: list[SharedCardMember] = Field(default_factory=list, description="成员账套与登记科目")
+    bank_available: bool = Field(
+        default=False,
+        description="银行侧有没有可读的流水；false = 这张卡没有对账单（或没解析出流水行），"
+                    "没有流水可关联")
+    counts: dict[str, Any] = Field(
+        default_factory=dict,
+        description="**全范围**计数（不受分页影响）：{links 关联条数, bank_rows 流水笔数, "
+                    "vouchers 凭证张数, stale_links 来源已变化的条数, offset_links 账面互抵的条数}")
+    links: list[SharedCardVoucherLink] = Field(default_factory=list, description="当前页关联")
+    page: int = Field(default=1, description="当前页")
+    page_size: int = Field(default=0, description="每页条数")
+    total: int = Field(default=0, description="范围内关联总条数（不受分页影响）")
+
+
 class AccountLedgerRow(SharedCardLedgerRow):
     """普通账户账面侧的一笔分录。**字段与共享卡账面侧同一套**。
 
@@ -1441,6 +1526,9 @@ __all__ = [
     "ReportPeriod", "ReportRow",
     "ReportTemplateRef", "SearchVouchersResult", "SharedCardBrief",
         "SharedCardLedgerLineResult", "SharedCardLedgerRow", "SharedCardMember",
+        "SharedCardVoucherLink", "SharedCardVoucherLinkBank",
+        "SharedCardVoucherLinkBook", "SharedCardVoucherLinkVoucher",
+        "SharedCardVoucherLinksResult",
         "SubjectRef", "SubjectRow",
         "TrendBook", "TrendPoint", "TrendYoy", "VoucherEntryRow", "VoucherGroupRow",
     "VoucherGroupTotals", "VoucherRow", "YearProgress", "ReportBook",

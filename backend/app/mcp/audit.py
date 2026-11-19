@@ -37,6 +37,7 @@ AUDITABLE_ARGS = (
     "subject_keyword", "status", "row_status", "granularity", "categories",
     "template_code", "template_id", "page", "page_size", "as_of",
     "lookback_months", "subject_scope",
+    "card_id", "month", "tx_id", "voucher_id", "voucher_no",
 )
 
 #: 入参值的最大长度。超长的一律截断 —— 入参是外部 agent 给的，
