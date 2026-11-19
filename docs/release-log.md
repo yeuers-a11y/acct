@@ -125,18 +125,58 @@
 
 ### 已知限制 / 本次未做
 
-- **生产 `MCP_SHAREDCARD_WRITES_ENABLED` 仍是关的**（默认 `false`）：查询工具能用，
-  建关联会被拒。要打开是在 `backend/.env` 加一行并重启 `cwq-api` —— 本次授权只到
-  「部署代码」，没动它。改前记得先备份 `.env`。
-- **没有在生产做真实建关联的验收**（那要开关打开 + 往账套写数据）。验收边界 =
+- **发布这一版时生产 `MCP_SHAREDCARD_WRITES_ENABLED` 是关的**（默认 `false`），
+  **2026-11-20 07:46 已按本人要求打开** —— 见下面的追加记录。
+- **没有在生产做真实建关联的验收**（那要往账套写数据）。验收边界 =
   本地 6 条建关联单测（含默认关、kill switch、空 entries、差额必填 note、
-  未知 tx id）+ 插件 132 条 + 上线后代码逐字一致 + 上面那条「开关拦得住」。
+  未知 tx id）+ 插件 132 条 + 上线后代码逐字一致 + 打开开关后那次
+  「用不存在的 id 撞插件校验层」的实调（证明闸门确实放行、且没落数据）。
 - **界面未做浏览器验收**：前端源码一个字没改，插件前端资源随包更新，已打开的窗口
   需刷新一次（旧 chunk 会 404）。
 - `docker` / `plugin-browser` 两个 job 未跑（离线 / 插件不在产物里）。
 - **GitHub 这次推上去了**：`git push origin master` 成功（`0b4aa1f..c43c4b5`），
   10-31 起断断续续的代理问题这一晚没有出现。产物在
   `dist-artifacts/release-b3d0f9b1e42e/`，GitHub 仍只作存档。
+
+### 追加 2026-11-20 07:46 · 打开 MCP 共享卡写入开关（配置变更，不是发版）
+
+**改了什么**：生产 `backend/.env` 加一行 `MCP_SHAREDCARD_WRITES_ENABLED=true`
+（接在 `MCP_REPORT_WRITES_ENABLED` 后面，带三行注释：写的是核对记录、连错了
+在「流水对账」页撤销、关掉它 `link_shared_card_vouchers` 立刻被拒而查询不受影响）。
+**代码、产物、迁移、依赖都没动。** 改前 `.env` 已备份到
+`.releases/env-before-sharedcard-writes-20261120-074609`（0600 cwq:cwq）；
+改后 `.env` 仍是 **0600 cwq:cwq**。
+
+**为什么现在开**：本人明确要求（「打开MCP_SHAREDCARD_WRITES_ENABLED」）。
+
+**怎么生效**：重启 `cwq-api.service`（07:46:14 起新进程），socket 持有 `:8000`
+所以重启期间端口不空。
+
+**核验**：
+
+- `cwq-api.service` / `cwq-api.socket` 都 active，`NRestarts=0`；内网与公网
+  `/api/health` 各 **200**；`journalctl -p err --since 07:46` 无条目。
+- 主进程与 **4 个 worker** 的 `/proc/<pid>/environ` 里都有
+  `MCP_SHAREDCARD_WRITES_ENABLED=true`。
+- 用服务同款 venv + 同目录 `.env` 解析：`sharedcard_writes=True`、
+  `kill_switch=False`（紧急总开关没触发）、`report_writes=True`。
+- **走真实 agent 路**（临时令牌「开关验收 20261120」，用户 1，用完即删 ——
+  令牌表前后都是 4 张）：
+  - `tools/list` → **20 个工具**，`link_shared_card_vouchers` 在清单里；
+  - `link_shared_card_vouchers(card_id=3, tx_ids=["tx-99999999"], entry_ids=[1])`
+    → 报「**所选银行交易不存在或来源已变化，请重新查询后再连。**」—— 这是
+    **插件自己的**文案，说明 MCP 侧三道闸（开关 → 本人当前令牌 → 插件账套写
+    权限）全部放行、请求真的到了插件的校验层；
+  - `link_shared_card_vouchers(card_id=3, tx_ids=[], entry_ids=[999999999])`
+    → 报「所选账面分录不存在或来源已变化」，同一层；
+  - 两次都用**不存在的 id**，插件在找不到流水/分录这一步就返回，**没有建核对组**：
+    `recon` 表行数 **6400 → 6400**，业务数据一个数没动；
+  - `get_shared_card_voucher_links(card_id=3)` 仍正常（630 条关联 / 2114 笔流水 /
+    863 张凭证）。
+
+**没有验到的**：没有真建一条关联（那会在生产账套里留下核对记录，不在本次授权里）。
+第一次真实建关联的验收仍要靠人来做 —— 在「流水对账」页上挑一笔流水与一张凭证，
+确认 MCP 建出来的组与页面上手建的是同一类东西。
 
 ## 2026-11-19 · 生产机 43.138.178.174（MCP 可改报表模板：读结构 + 增删改行列公式样式 `e49df17`）
 
