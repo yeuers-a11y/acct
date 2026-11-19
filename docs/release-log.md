@@ -12,6 +12,93 @@
 
 ---
 
+## 2026-11-19 · 生产机 43.138.178.174（MCP 可改报表模板：读结构 + 增删改行列公式样式 `e49df17`）
+
+**上的是什么**：宿主后端整包，**1 个提交** `e49df17`；**没有迁移**（仍是
+`0060_report_net_measures`，迁移是空操作，库没动），**没有依赖变化**。前端源码
+一个字没改，`dist` 仍按流程重建（新资源名 `index-BtVOStWC.js` / `index-B1LOxGjN.css`）。
+
+**这一版做了什么**：MCP 新增两个工具 —— `get_report_design`（读模板结构 +
+`structure_digest`）与 `modify_report`（一次批量：增删行列、改单元格公式与样式、
+改行列属性、改模板属性、复制模板、删模板）。改完**直接落库，没有二次审批**。
+
+几处要点：
+
+- 报表改动的业务逻辑抽到共享服务层 `app/reports/design.py`，REST 与 MCP 走同一条
+  路径 —— 口径只写一份，不出现「界面改是这样、AI 改是那样」。
+- 插删行列时公式引用自动改写：单地址指向被删的行列 ⇒ 按 `0`，区域 ⇒ 区间收缩。
+  顺手修了一处真会改坏数据的老问题：`B2: B8`（冒号后有空格）以前认不出区域，
+  会把左端点当单地址替成 `0`，产出 `B2: 0` 这种非法公式。
+- 门禁依次是：全局开关 `MCP_REPORT_WRITES_ENABLED`（**默认关**）→ kill switch →
+  必须是本人**当前** token（宽限期 token 不算）→ 账套 OWNER/admin → 账套已收起则
+  拒绝。写操作在审核表里记为 `mcp.write`。
+
+**版本**：`e49df1751d98a8edba26784046733056fe1f4329`（提交 `e49df17`，分支 `master`，已推送远端）
+**产物**：本地构建，`dist-artifacts/release-e49df1751d98/`；三个归档双端 SHA256 通过，
+洁净性检查通过（424 / 39 / 332 个成员）。
+
+| 产物 | 字节 | SHA256 |
+|---|---|---|
+| `cwq-backend-e49df1751d98.tar.gz` | 7,855,047 | `54e54293159ca802250d0e48bce77dfd9ae65b59fca958583a4c79aaa7bb7e05` |
+| `cwq-frontend-e49df1751d98.tar.gz` | 1,567,124 | `322f3119f51e982b4a493a772f635bbb828e0d4de82234e9e6be0b3ff20ab2eb` |
+| `cwq-deploy-e49df1751d98.tar.gz` | 288,736 | `b8b59e145a1ad105612f6328e33f923eb80e0c61e48f2392d6d1709cd1a68898` |
+
+### 闸门（本地）
+
+| 闸门 | 结果 |
+|---|---|
+| 后端全量 pytest（`PLUGIN_ENABLED=false`，`-o addopts=""`，`-n 2`） | **5096 passed / 10 skipped / 0 failed**，exit 0 |
+| 前端 `node --test tests/*.test.mjs` | **350 pass / 0 fail** |
+| 前端 `npm run build` | 通过 |
+| 文档四闸（regroup / toc / refs / refs.test.mjs） | ✓ 全绿 |
+| `tools/check-artifact-clean.py` | 通过（424 / 39 / 332 个成员，manifest 与校验和自洽） |
+| `deploy/tests/test_deploy.sh` 沙箱演练 | **368 通过 / 0 失败**，exit 0 |
+| 空库 `alembic upgrade head` | **未单跑** —— 本版没有迁移（head 未变）；「迁移前后 schema 版本相同 ⇒ 空操作」已在目标机上核对 |
+| `plugin-browser` / `docker` | **未跑**：插件不在产物里 / 离线环境装不了依赖 |
+
+### 发布过程
+
+投放走「本地出产物 → scp → `ARTIFACT_DIR`」那条路（ARCHITECTURE §11.19.5）。
+目标机先复核 SHA256（三个归档 OK），再从产物里取发布脚本，`setsid` 脱离 SSH
+会话跑，输出落盘 `/root/deploy-e49df1751d98.log`，退出码写 `…exit`（= **0**）。
+
+**第一次启动空转了一次**：没给 `APP_DIR`，脚本在 `cd "$APP"` 处退出
+（`cd: /opt/cwq: No such file or directory`），**未改动任何东西**；补齐
+`APP_DIR` / `BACKUP_DIR` / `CWQ_DEPLOY_ALLOW_NONSTANDARD_APP_DIR=1` 后重跑，
+**一次过**。这与 2026-11-18 那条记的是同一处坑。
+
+| 时刻 | 事件 |
+|---|---|
+| 21:13:32 | 开始，产物校验和通过、发布脚本与产物同版、回退辅助脚本就位 |
+| 21:13:32 | 备份当前版本 → `.releases/20261119-211332` |
+| 21:13:37 | 数据库已备份（`database-before-migration.sql`，**242,672 行**） |
+| 21:13:40 | `schema 版本：0060_report_net_measures (head)`（与迁移前相同 ⇒ 库没动） |
+| 21:13:40 | 启动预检通过；socket 判定四项全过 |
+| 21:13:41 | 代码切到 `e49df1751d98`；前端 `dist -> releases/dist-e49df1751d98-20261119-211332` |
+| 21:13:47 | `/api/health` 应答 |
+| 21:13:48 | 前端在服务，且线上跑的就是这一版 |
+| 21:13:50 | 发布完成，**全程 18 秒** |
+
+### 上线后核对
+
+- `/api/health` **200**（`127.0.0.1:8000` 与公网 `acct.xins.live` 各一次）；
+  `cwq-api.service` 与 `cwq-api.socket` 都 **active**、`NRestarts=0`；
+  `journalctl -u cwq-api -p err --since`：**无条目**。
+- `runtime-config.js` version = **`e49df1751d98`**。
+- 现网 `app/reports/design.py`（`7383a643…`）与 `app/mcp/tools/reports.py`
+  （`bdf37933…`）的 sha256 与本地产物**逐字相同**。
+- schema 仍 `0060_report_net_measures`；发布时的库备份 242,672 行非空。
+
+### 已知限制 / 本次未做
+
+- **生产上 `MCP_REPORT_WRITES_ENABLED` 没开**（默认 `false`）：`get_report_design`
+  能用，`modify_report` 会被拒。要让 AI 真能改报表，得在 `.env` 里显式开这个开关
+  并重启服务 —— 这是有意留的人闸，不是漏配。
+- **没有在生产做真实改表验收**：发布授权不含往账套写数据、而改报表就是写账套。
+  验收边界 = 本地端到端单测（31 条，含默认关、空单元格、跨账套 404、删表必须最后、
+  区域收缩、审核记为 `mcp.write`）+ 上线后代码逐字一致 + 健康与 schema 基线。
+- 前端 `dist` 重建了但源码没改；已打开的窗口仍要刷新一次（旧 chunk 会 404）。
+
 ## 2026-11-19 · 生产机 43.138.178.174（UFO 报表模板导入兼容 `1944c3d`）
 
 **上的是什么**：宿主后端整包，**1 个提交** `1944c3d`；**没有迁移**（仍是
