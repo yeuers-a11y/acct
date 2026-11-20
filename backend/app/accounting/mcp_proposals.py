@@ -41,7 +41,7 @@ from app.accounting import archive
 from app.accounting import organize as svc_organize
 from app.accounting.audit_helper import log, voucher_snapshot
 from app.accounting.util import amount_text, find_period, money
-from app.accounting.vouchers import (assert_date_order, create_voucher,
+from app.accounting.vouchers import (create_voucher,
                                      update_voucher, validate_new_voucher,
                                      version_token, _validate_entries)
 from app.core.config import settings
@@ -62,10 +62,15 @@ from app.models.mcp_proposal import (PROPOSAL_FORMAT_VERSION, STATUS_APPLIED,
 
 log_ = logging.getLogger("cwq.mcp_proposals")
 
-#: 一份提案的硬上限。数字是**初始建议**，不是容量结论（方案 §3.1）。
+#: 一份提案的硬上限（方案 §3.1）。凭证提案按**一个会计年度**成批提交：
+#: 上限要能装下一年里分散在各个月的凭证，否则 agent 只能按月份拆成几十张。
+#: ``MAX_OPERATIONS`` 仍是第二阶段账务变更提案（``mcp_actions``）的上限。
 MAX_OPERATIONS = 20
-MAX_ENTRIES = 200
-MAX_PAYLOAD_BYTES = 256 * 1024
+MAX_VOUCHER_OPERATIONS = 500
+MAX_ENTRIES = 5000
+MAX_PAYLOAD_BYTES = 8 * 1024 * 1024
+#: MCP 出参里最多内联多少个动作/回执。审核页走 Web 出参，不受此限。
+MAX_INLINE_OPERATIONS = 50
 
 #: 提案有效期（分钟）。是否过期由每次读/确认现场判断，不落库、不靠定时任务。
 PROPOSAL_TTL_MINUTES = 30
@@ -195,12 +200,56 @@ class ProposalIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     book_id: int = Field(gt=0)
-    #: ``YYYY-MM``。整份提案只能落在这一个期间。
-    period_code: str = Field(max_length=16)
+    #: 提案范围**二选一**：给 ``year`` 表示覆盖这一会计年度的任意月份；
+    #: 给 ``period_code``（``YYYY-MM``）表示只覆盖这一个月。两个都给时，
+    #: 该月必须属于该年度。凭证日期决定每张凭证落在哪一期。
+    year: Optional[int] = Field(default=None, ge=1900, le=9999)
+    period_code: Optional[str] = Field(default=None, max_length=16)
     idempotency_key: str = Field(min_length=1, max_length=128)
     reason: str = ""
     operations: list[ProposalOperationIn] = Field(
-        min_length=1, max_length=MAX_OPERATIONS)
+        min_length=1, max_length=MAX_VOUCHER_OPERATIONS)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _check_raw_size(cls, data):
+        """在把 JSON 逐条构造成模型**之前**先看条数。
+
+        ``_freeze`` 里的 ``MAX_ENTRIES`` 检查发生在每一条分录都已经变成
+        Pydantic 对象、整包又算过一次摘要之后：500 个动作 × 每个 500 条的
+        请求能先把内存撑起来再被拒。这里只看原始 dict，代价是 O(动作数)。
+        """
+        if not isinstance(data, dict):
+            return data
+        operations = data.get("operations")
+        if isinstance(operations, list):
+            if len(operations) > MAX_VOUCHER_OPERATIONS:
+                raise ValueError(
+                    f"一份提案最多 {MAX_VOUCHER_OPERATIONS} 个动作"
+                    f"（当前 {len(operations)} 个）")
+            entries = sum(
+                len(op.get("entries"))
+                for op in operations
+                if isinstance(op, dict) and isinstance(op.get("entries"), list)
+            )
+            if entries > MAX_ENTRIES:
+                raise ValueError(
+                    f"一份提案合计最多 {MAX_ENTRIES} 条分录（当前 {entries} 条）")
+        return data
+
+    @model_validator(mode="after")
+    def _check_scope(self):
+        if not self.period_code and self.year is None:
+            raise ValueError(
+                "必须给出 year（这一会计年度的所有月份）或 period_code（单个月）")
+        if self.period_code:
+            matched = _PERIOD_CODE.match(self.period_code)
+            if not matched:
+                raise ValueError("period_code 必须是 YYYY-MM")
+            if self.year is not None and int(matched.group(1)) != self.year:
+                raise ValueError(
+                    f"period_code {self.period_code} 不在会计年度 {self.year} 里")
+        return self
 
 
 # --------------------------------------------------------------------- 工具
@@ -231,7 +280,7 @@ def _request_digest(payload: ProposalIn) -> str:
     摘要口径与 ``app/core/idempotency.py::request_hash`` 同一份 ——
     两处各算一遍，早晚会在「加一个字段」上分叉。
     """
-    return request_hash({
+    body = {
         "format_version": PROPOSAL_FORMAT_VERSION,
         "book_id": payload.book_id,
         "period_code": payload.period_code,
@@ -247,7 +296,12 @@ def _request_digest(payload: ProposalIn) -> str:
             }
             for op in payload.operations
         ],
-    })
+    }
+    # 只有年度提案才加这个键：单月提案的摘要与加 year 之前**逐字节相同**，
+    # 30 分钟内用同一把幂等键重试的旧提案不会因为升级而误报冲突。
+    if payload.year is not None:
+        body["year"] = payload.year
+    return request_hash(body)
 
 
 def _entry_payload(entry: ProposalEntryIn) -> dict:
@@ -367,58 +421,91 @@ def _review_url(proposal_id: str, book_id: int) -> str:
 # --------------------------------------------------------------------- 冻结
 
 
-def _assert_period_order(db: Session, period: Period, *,
-                         updates: dict[int, tuple[str, date]],
-                         creates: list[date]) -> None:
-    """改完之后，本期「号越大、日期也要越大」必须仍然成立。
+def _assert_period_order(db: Session, timeline: list[dict]) -> None:
+    """改完之后，每个受影响期间「号越大、日期也要越大」必须仍然成立。
 
     判据与 ``accounting/organize.py::_time_order_issues`` 同一条：号大的那张
     日期反而更早 → 期末结账的「时序不对」体检会把这个月拦死（既不能记账
     也不能结账）。**预览期就要算一次** —— 否则就是「预览通过、确认之后
     把期间搞坏」。
 
-    ``updates``：凭证 id → (凭证号, 改后的日期)；``creates``：本提案新增的
-    日期（按提案里的顺序，号依次往后排 —— 新凭证拿的是本期最大的号）。
+    ``timeline`` 按提案里的**执行顺序**排，每项
+    ``{period_id, source_period_id, voucher_no, date}``：新增的 source 为
+    ``None``；修改的 source 是原凭证所在期间（改日期跨月时与目标期不同，
+    执行侧会给它重发目标期的号，于是算作目标期的**追加**一张）。
     """
-    rows = db.execute(
-        select(Voucher.voucher_no, Voucher.voucher_date)
-        .where(Voucher.period_id == period.id)).all()
-    seq_rows: list[list] = []            # [序号, 称呼, 日期]
-    for no, vdate in rows:
-        _prefix, seq = svc_organize.split_no(no)
-        if seq <= 0:                      # 解析不出序号的号不参与时序体检
-            continue
-        seq_rows.append([seq, no, vdate])
-    for _vid, (no, new_date) in updates.items():
+    by_period: dict[int, list[dict]] = {}
+    for entry in timeline:
+        by_period.setdefault(int(entry["period_id"]), []).append(entry)
+        source = entry.get("source_period_id")
+        if source is not None and int(source) != int(entry["period_id"]):
+            by_period.setdefault(int(source), [])
+    if not by_period:
+        return
+    periods = {
+        p.id: p for p in db.scalars(
+            select(Period).where(Period.id.in_(by_period))).all()
+    }
+
+    for period_id, events in by_period.items():
+        period = periods[period_id]
+        rows = db.execute(
+            select(Voucher.voucher_no, Voucher.voucher_date)
+            .where(Voucher.period_id == period_id)).all()
+        same_period_dates: dict[str, date] = {}
+        moved_out: set[str] = set()
+        appended: list[tuple[str, date]] = []
+        for event in events:
+            source = event.get("source_period_id")
+            if source is None:
+                appended.append(("本提案新增的凭证", event["date"]))
+            elif int(source) == period_id:
+                same_period_dates[event["voucher_no"]] = event["date"]
+            else:
+                appended.append((f"从别期移入的 {event['voucher_no']}", event["date"]))
+        for event in timeline:
+            if (event.get("source_period_id") is not None
+                    and int(event["source_period_id"]) == period_id
+                    and int(event["period_id"]) != period_id):
+                moved_out.add(event["voucher_no"])
+
+        seq_rows: list[list] = []            # [序号, 称呼, 日期]
+        for no, vdate in rows:
+            if no in moved_out:
+                continue
+            _prefix, seq = svc_organize.split_no(no)
+            if seq <= 0:                      # 解析不出序号的号不参与时序体检
+                continue
+            seq_rows.append([seq, no, same_period_dates.get(no, vdate)])
+        top = max((row[0] for row in seq_rows), default=0)
+        for i, (label, new_date) in enumerate(appended, start=1):
+            seq_rows.append([top + i, label, new_date])
+        seq_rows.sort(key=lambda row: row[0])
+        prev = None
         for row in seq_rows:
-            if row[1] == no:
-                row[2] = new_date
-                break
-    top = max((row[0] for row in seq_rows), default=0)
-    for i, new_date in enumerate(creates, start=1):
-        seq_rows.append([top + i, f"本提案新增的第 {i} 张", new_date])
-    seq_rows.sort(key=lambda row: row[0])
-    prev = None
-    for row in seq_rows:
-        if prev is not None and row[2] < prev[2]:
-            raise ProposalInvalid(
-                f"这份提案改完之后，{period.code} 期的凭证号与日期就对不上了："
-                f"{prev[1]}（{prev[2]}）之后的那张日期反而更早（{row[2]}）——"
-                "期末结账的「时序不对」体检会把这个月拦死"
-                "（既不能记账也不能结账）。"
-                f"请把 {row[1]} 的日期改到 {prev[2]} 或之后。")
-        prev = row
+            if prev is not None and row[2] < prev[2]:
+                raise ProposalInvalid(
+                    f"这份提案改完之后，{period.code} 期的凭证号与日期就对不上了："
+                    f"{prev[1]}（{prev[2]}）之后的那张日期反而更早（{row[2]}）——"
+                    "期末结账的「时序不对」体检会把这个月拦死"
+                    "（既不能记账也不能结账）。"
+                    f"请把 {row[1]} 的日期改到 {prev[2]} 或之后。")
+            prev = row
 
 
-def _freeze(db: Session, *, book_id: int, period: Period,
-            payload: ProposalIn) -> tuple[list[dict], dict, str, str]:
+def _freeze(db: Session, *, book_id: int, payload: ProposalIn) \
+        -> tuple[list[dict], dict, str, dict]:
     """把入参变成**服务端规范化后的冻结载荷**。
 
-    返回 ``(operations, dependencies, preview_digest)``。
+    返回 ``(operations, dependencies, preview_digest, scope)``。
     这里只读业务数据，一个字节都不写。
+
+    **一个提案可以覆盖一个会计年度的多个月份**：每张凭证落在自己日期所属
+    的期间（``period_code`` 给出时仍限定单月）。期间的结账状态、凭证号与
+    日期顺序都按**各自那一期**判 —— 不是拿一个期间套所有月份。
     """
-    if period.locked:
-        raise ProposalInvalid(f"{period.code} 已结账，不能提交修改提案")
+    single = _period_of(db, book_id, payload.period_code) if payload.period_code else None
+    year = payload.year if payload.year is not None else single.year
 
     total_entries = sum(len(op.entries) for op in payload.operations)
     if total_entries > MAX_ENTRIES:
@@ -426,40 +513,52 @@ def _freeze(db: Session, *, book_id: int, period: Period,
             f"一份提案合计最多 {MAX_ENTRIES} 条分录（当前 {total_entries} 条）")
     if len(_canonical(payload.model_dump()).encode("utf-8")) > MAX_PAYLOAD_BYTES:
         raise ProposalInvalid(
-            f"提案请求体超过 {MAX_PAYLOAD_BYTES // 1024} KiB 上限")
+            f"提案请求体超过 {MAX_PAYLOAD_BYTES // (1024 * 1024)} MiB 上限")
 
     operations: list[dict] = []
     subject_ids: set[int] = set()
     seen_updates: set[int] = set()
-    last_create_date: Optional[date] = None
+    periods: dict[int, Period] = {}
+    timeline: list[dict] = []
+
+    def touch(period: Period) -> None:
+        """记下要改的期间；已结账的一律拒（预览与执行同一把尺）。"""
+        if period.locked:
+            raise ProposalInvalid(f"{period.code} 已结账，不能提交修改提案")
+        periods.setdefault(period.id, period)
 
     for op in payload.operations:
-        if (op.voucher_date.year, op.voucher_date.month) != (period.year, period.month):
+        try:
+            target = find_period(db, book_id, op.voucher_date)
+        except ValueError as exc:
+            raise ProposalInvalid(str(exc)) from exc
+        if single is not None and target.id != single.id:
             raise ProposalInvalid(
-                f"凭证日期 {op.voucher_date} 不在提案声明的期间 {period.code}")
+                f"凭证日期 {op.voucher_date} 不在提案声明的期间 {single.code}")
+        if target.year != year:
+            raise ProposalInvalid(
+                f"凭证日期 {op.voucher_date} 不在提案声明的会计年度 {year}")
+        touch(target)
 
         entries = [_entry_payload(e) for e in op.entries]
         subject_ids.update(e["subject_id"] for e in entries)
         loaded_voucher: Optional[Voucher] = None
+        source: Optional[Period] = None
         remark = op.remark
         # 附单据张数 AI 不能改（审核页不展示它）：新增记 0，修改沿用原值。
         attachments = 0
 
         if op.action == "create_voucher":
-            # 同一份提案内按列出顺序建多张：后一张拿的号更大，日期不能倒回去
-            # （执行时第二张就会被 assert_date_order 拒掉）。
-            if last_create_date is not None and op.voucher_date < last_create_date:
-                raise ProposalInvalid(
-                    "同一份提案里的新增凭证必须按凭证日期先后排列")
-            last_create_date = op.voucher_date
             remark = remark or ""
             try:
+                # 期间由日期决定；传 period_id 会让「日期与期间对不上」被
+                # 静默按传入的那一期处理。
                 _period, normalized, _anchor = validate_new_voucher(
                     db, book_id=book_id, voucher_date=op.voucher_date,
-                    entries=entries, period_id=period.id)
-                # 预览必须预演执行时同一条日期顺序规则，否则会出现「预览通过、
-                # 确认时被拒」。
-                assert_date_order(db, period, op.voucher_date)
+                    entries=entries)
+                # 日期顺序**不在这里**逐张判：同一份提案可能先把源期最后一张
+                # 挪走、再在这一期新增更早的一张，逐张对着「移出前」的库判会
+                # 误拒。终态统一由 ``_assert_period_order`` 判。
             except ValueError as exc:
                 raise ProposalInvalid(str(exc)) from exc
         else:
@@ -474,9 +573,17 @@ def _freeze(db: Session, *, book_id: int, period: Period,
                 raise ProposalInvalid(
                     f"凭证 id={op.voucher_id} 不存在或不属于本账套")
             voucher = loaded_voucher
-            if voucher.period_id != period.id:
+            source = db.get(Period, voucher.period_id)
+            if source is None:
+                raise ProposalInvalid(f"凭证 {voucher.voucher_no} 的会计期间已不存在")
+            if single is not None and source.id != single.id:
                 raise ProposalInvalid(
-                    f"凭证 {voucher.voucher_no} 不在提案声明的期间 {period.code}")
+                    f"凭证 {voucher.voucher_no} 不在提案声明的期间 {single.code}")
+            if source.year != year:
+                raise ProposalInvalid(
+                    f"凭证 {voucher.voucher_no} 记在 {source.year} 年度，"
+                    f"不在提案声明的 {year} 年度")
+            touch(source)
             if voucher.status != "UNPOSTED":
                 raise ProposalInvalid(
                     f"凭证 {voucher.voucher_no} 已记账，不能修改")
@@ -501,7 +608,8 @@ def _freeze(db: Session, *, book_id: int, period: Period,
                 (e.subject_id, e.direction, money(e.amount))
                 for e in voucher.entries)
             try:
-                _validate_entries(db, book_id, entries, period.year,
+                # 科目表按**目标期间**的年度校验（改日期跨年度时跟着新日期走）。
+                _validate_entries(db, book_id, entries, target.year,
                                   legacy_non_leaf=legacy)
             except ValueError as exc:
                 raise ProposalInvalid(str(exc)) from exc
@@ -514,8 +622,17 @@ def _freeze(db: Session, *, book_id: int, period: Period,
             "_voucher": loaded_voucher,
             "_normalized": normalized,
             "_date": op.voucher_date,
+            "_period_id": target.id,
+            "_period_code": target.code,
+            "_source_period_id": source.id if source is not None else None,
             "_remark": scrub_control_chars(remark or ""),
             "_attachments": int(attachments or 0),
+        })
+        timeline.append({
+            "period_id": target.id,
+            "source_period_id": source.id if source is not None else None,
+            "voucher_no": loaded_voucher.voucher_no if loaded_voucher is not None else None,
+            "date": op.voucher_date,
         })
 
     subjects = _subject_map(db, subject_ids)
@@ -523,13 +640,14 @@ def _freeze(db: Session, *, book_id: int, period: Period,
     if missing:
         raise ProposalInvalid(f"科目不存在：{missing}")
 
+    # **冻结、复验、执行三处用同一个顺序**：先移出/修改，后新增（``sorted``
+    # 稳定，同类之间保持提案原顺序）。新增拿的是「本期此刻最大号 + 1」，
+    # 若排在「把本期最后一张移走」之前，执行时会与 ``create_voucher`` 的
+    # 日期顺序判据打架 —— 而这份提案的终态其实完全合法。
+    timeline.sort(key=lambda event: event["source_period_id"] is None)
+
     # 改完之后的号序/日期必须仍然同向（见 ``_assert_period_order``）。
-    _assert_period_order(
-        db, period,
-        updates={op["voucher_id"]: (op["_voucher"].voucher_no, op["_date"])
-                 for op in operations if op["action"] == "update_voucher"},
-        creates=[op["_date"] for op in operations
-                 if op["action"] == "create_voucher"])
+    _assert_period_order(db, timeline)
 
     frozen: list[dict] = []
     dependency_vouchers = []
@@ -538,7 +656,7 @@ def _freeze(db: Session, *, book_id: int, period: Period,
         if op["action"] == "create_voucher":
             before = None
             draft = _draft_voucher(
-                book_id, period.id, None, op["_date"],
+                book_id, op["_period_id"], None, op["_date"],
                 op["_remark"], op["_attachments"])
             after = _snapshot(
                 draft,
@@ -548,8 +666,13 @@ def _freeze(db: Session, *, book_id: int, period: Period,
             voucher = op["_voucher"]
             dependency_vouchers.append(voucher)
             before = _snapshot(voucher, voucher.entries, subjects)
+            # 改到别的期间时执行侧会**重发号**，冻结时不知道会是哪个号 ——
+            # 留空（与新增凭证同一个显示口径），别把源期间的旧号当成结果。
+            cross_period = (op["_source_period_id"] is not None
+                            and op["_source_period_id"] != op["_period_id"])
             draft = _draft_voucher(
-                book_id, period.id, voucher.voucher_no, op["_date"],
+                book_id, op["_period_id"],
+                None if cross_period else voucher.voucher_no, op["_date"],
                 op["_remark"], op["_attachments"])
             after = _snapshot(
                 draft,
@@ -561,10 +684,19 @@ def _freeze(db: Session, *, book_id: int, period: Period,
             "expected_version": op["expected_version"],
             "before": before,
             "after": after,
+            # 执行时校验「新增的凭证确实落在这张操作声明的期间」；
+            # 跨期修改要知道源期间才能判断执行侧会不会重发号。
+            "period_id": op["_period_id"],
+            "period_code": op["_period_code"],
+            "source_period_id": op["_source_period_id"],
         })
 
+    scope_periods = [{"id": p.id, "code": p.code, "ord": p.ord}
+                     for p in sorted(periods.values(), key=lambda p: p.ord)]
     dependencies = {
-        "period": {"id": period.id, "code": period.code},
+        # 旧读法保留：单期提案（以及旧版部署）仍按 period 走。
+        "period": {"id": scope_periods[0]["id"], "code": scope_periods[0]["code"]},
+        "scope": {"year": year, "periods": scope_periods},
         "subjects": {
             str(sid): {
                 "code": subject.code,
@@ -588,11 +720,13 @@ def _freeze(db: Session, *, book_id: int, period: Period,
     preview_digest = request_hash({
         "format_version": PROPOSAL_FORMAT_VERSION,
         "book_id": book_id,
-        "period_code": period.code,
+        "scope": {"year": year,
+                  "periods": [{"id": p["id"], "code": p["code"]}
+                              for p in scope_periods]},
         "operations": frozen,
         "dependencies": dependencies,
     })
-    return frozen, dependencies, preview_digest
+    return frozen, dependencies, preview_digest, {"single": single, "year": year}
 
 
 # --------------------------------------------------------------------- 序列化
@@ -629,7 +763,66 @@ def _similar_proposals(db: Session, row: McpProposal, now: datetime) -> list[dic
     } for item in rows]
 
 
-def serialize(db: Session, row: McpProposal, *, validate: bool = False) -> dict:
+def _proposal_periods(row: McpProposal) -> list[dict]:
+    """提案实际覆盖的期间（按账套内的先后排）。
+
+    新格式在 ``dependencies.scope.periods``；旧格式只有 ``dependencies.period``
+    或行上的 ``period_id`` —— 三种都要能读，旧提案 30 分钟内仍可能被确认。
+    """
+    deps = row.dependencies or {}
+    periods = (deps.get("scope") or {}).get("periods") or []
+    if periods:
+        return [dict(p) for p in periods]
+    # 格式 2（账务变更提案）的依赖里 periods 是 id → 依赖 的 dict
+    # （见 ``mcp_actions._freeze``），形状与本文件的列表不同。
+    raw = deps.get("periods")
+    if isinstance(raw, dict) and raw:
+        return [dict(v) for v in sorted(raw.values(),
+                                        key=lambda p: p.get("ord", 0))]
+    period = deps.get("period") or {}
+    if period:
+        return [dict(period)]
+    if row.period_id is not None:
+        return [{"id": int(row.period_id), "code": row.period_code}]
+    return []
+
+
+def _frozen_timeline(row: McpProposal) -> list[dict]:
+    """从冻结载荷还原「执行顺序」，供确认时按**当前库**重跑时序体检。
+
+    旧提案没有 ``period_id`` / ``source_period_id``，回落到行上的期间 ——
+    单期提案里修改的源期间就是目标期间。
+    """
+    timeline: list[dict] = []
+    for op in row.operations or []:
+        after = op.get("after") or {}
+        target = op.get("period_id") or row.period_id
+        if target is None or not after.get("voucher_date"):
+            continue
+        source = None
+        if op.get("action") == "update_voucher":
+            source = op.get("source_period_id") or target
+        timeline.append({
+            "period_id": int(target),
+            "source_period_id": int(source) if source is not None else None,
+            "voucher_no": (op.get("before") or {}).get("voucher_no"),
+            "date": date.fromisoformat(after["voucher_date"]),
+        })
+    # 与冻结、执行同一个顺序（见 ``_freeze`` 里的说明）。
+    timeline.sort(key=lambda event: event["source_period_id"] is None)
+    return timeline
+
+
+def _period_order_problem(db: Session, row: McpProposal) -> Optional[str]:
+    try:
+        _assert_period_order(db, _frozen_timeline(row))
+    except ProposalInvalid as exc:
+        return exc.message
+    return None
+
+
+def serialize(db: Session, row: McpProposal, *, validate: bool = False,
+              operations_limit: Optional[int] = None) -> dict:
     """单张提案的出参。**金额一律字符串，不经过浮点。**
 
     ``validate=True``（详情/读接口）会按当前库再核一遍依赖；列表用
@@ -689,12 +882,22 @@ def serialize(db: Session, row: McpProposal, *, validate: bool = False) -> dict:
         password_reason = "凭证内容一改，账上的数就跟着变"
         action_family = "VOUCHER_EDIT"
 
+    total_operations = len(operations)
+    if operations_limit is not None and total_operations > operations_limit:
+        operations = operations[:operations_limit]
+    total_results = len(row.result or [])
+    result_rows = (row.result or [])[:operations_limit] \
+        if operations_limit is not None else (row.result or [])
+
     return {
         "id": row.id,
         "book_id": row.book_id,
         "book_name": book.name if book else "",
         "company_name": book.company_name if book else "",
         "period_code": row.period_code,
+        # 实际覆盖的期间（``YYYY-MM``，按先后排）。单月提案只有一个；
+        # 年度提案可能只涉及其中几个月 —— 审核页与 agent 都按它看范围。
+        "periods": [p.get("code") for p in _proposal_periods(row) if p.get("code")],
         # 提案格式：**1 = 首期凭证提案，2 = 第二阶段账务变更**。
         # 「已执行」在两种格式下含义不同（未记账凭证 vs 已记账/已结转/已结账），
         # 说错就是假话 —— 出参自带这个标记，调用方才分得清该怎么说。
@@ -716,9 +919,13 @@ def serialize(db: Session, row: McpProposal, *, validate: bool = False) -> dict:
         "expires_at": _iso(row.expires_at),
         "reason": row.reason,
         "operations": operations,
+        # 被省略的动作/回执条数。MCP 出参只内联前若干条（审核页不限），
+        # 500 个动作的 before/after 不该整包塞进 agent 的上下文。
+        "operations_truncated": total_operations - len(operations),
         # 未执行时是空列表而不是 null：出参 schema 承诺「回执是一个列表」，
         # 用 null 会让 MCP 的 outputSchema 校验直接失败。
-        "result": row.result or [],
+        "result": result_rows,
+        "result_truncated": total_results - len(result_rows),
         "error": row.error,
         "similar_proposals": _similar_proposals(db, row, now),
     }
@@ -771,8 +978,6 @@ def _create_proposal(principal: mcp_auth.McpPrincipal, payload: ProposalIn) -> d
         if db.get(Book, payload.book_id) is None:
             raise ProposalNotFound("账套不存在")
 
-        period = _period_of(db, payload.book_id, payload.period_code)
-
         # **幂等先查**：同一把键重试要回**原来那张**提案。
         # 冻结读的是当下的库 —— 两次之间账变了（多了一张凭证、期间被结账），
         # 冻结就会 400，而幂等键的承诺是「同一把键 → 同一张提案」。
@@ -784,19 +989,22 @@ def _create_proposal(principal: mcp_auth.McpPrincipal, payload: ProposalIn) -> d
             if existing.request_digest != request_digest:
                 raise ProposalConflict(
                     "该幂等键已用于另一份内容不同的提案，请换一个键")
-            return serialize(db, existing)
+            return serialize(db, existing, operations_limit=MAX_INLINE_OPERATIONS)
 
-        operations, dependencies, preview_digest = _freeze(
-            db, book_id=payload.book_id, period=period, payload=payload)
+        operations, dependencies, preview_digest, scope = _freeze(
+            db, book_id=payload.book_id, payload=payload)
 
+        # 单月提案仍挂那一期的 period_id（旧读法、旧版部署都按它走）；
+        # 年度提案横跨多期，没有一个「所属期间」，两列都留给范围本身。
+        single = scope["single"]
         row = McpProposal(
             id=secrets.token_urlsafe(24),
             book_id=payload.book_id,
             owner_user_id=principal.user_id,
             source_token_id=principal.token_id,
             source_token_name=principal.token_name,
-            period_id=period.id,
-            period_code=period.code,
+            period_id=single.id if single is not None else None,
+            period_code=single.code if single is not None else str(scope["year"]),
             idempotency_key=payload.idempotency_key,
             request_digest=request_digest,
             format_version=PROPOSAL_FORMAT_VERSION,
@@ -820,7 +1028,7 @@ def _create_proposal(principal: mcp_auth.McpPrincipal, payload: ProposalIn) -> d
             after={
                 "proposal_id": row.id,
                 "source_token_id": principal.token_id,
-                "period_code": period.code,
+                "period_code": row.period_code,
                 "actions": [op["action"] for op in operations],
             },
         )
@@ -837,9 +1045,9 @@ def _create_proposal(principal: mcp_auth.McpPrincipal, payload: ProposalIn) -> d
             if existing.request_digest != request_digest:
                 raise ProposalConflict(
                     "该幂等键已用于另一份内容不同的提案，请换一个键")
-            return serialize(db, existing)
+            return serialize(db, existing, operations_limit=MAX_INLINE_OPERATIONS)
         db.refresh(row)
-        return serialize(db, row)
+        return serialize(db, row, operations_limit=MAX_INLINE_OPERATIONS)
     finally:
         db.close()
 
@@ -856,7 +1064,8 @@ def read_proposal(principal: mcp_auth.McpPrincipal, proposal_id: str) -> dict:
         except McpError:
             # 失去账套授权的人也不该知道这份提案还在不在。
             raise McpNotFoundError("提案不存在")
-        return serialize(db, row, validate=True)
+        return serialize(db, row, validate=True,
+                         operations_limit=MAX_INLINE_OPERATIONS)
     finally:
         db.close()
 
@@ -871,8 +1080,17 @@ def _lock_dependencies(db: Session, row: McpProposal) -> None:
 
         mcp_actions.lock_dependencies(db, row)
         return
-    db.execute(select(Period.id).where(Period.id == row.period_id)
-               .with_for_update()).all()
+    # 年度提案横跨多期：按账套内先后锁住**每一个**涉及的期间。
+    period_ids = sorted({int(p["id"]) for p in _proposal_periods(row)
+                         if p.get("id") is not None})
+    if period_ids:
+        db.execute(select(Period.id).where(Period.id.in_(period_ids))
+                   .order_by(Period.ord).with_for_update()).all()
+        # 锁完把期间刷成库里的现状：只加锁不刷新时，随后的复验读到的
+        # 还是 identity map 里的旧 ``locked``（与 ``mcp_actions`` 同一处理）。
+        list(db.scalars(
+            select(Period).where(Period.id.in_(period_ids)).order_by(Period.ord)
+            .execution_options(populate_existing=True)).all())
     voucher_ids = sorted({
         int(op["voucher_id"]) for op in (row.operations or [])
         if op.get("voucher_id") is not None})
@@ -889,11 +1107,20 @@ def _freshness_problem(db: Session, row: McpProposal) -> Optional[str]:
         from app.accounting import mcp_actions
 
         return mcp_actions.freshness_problem(db, row)
-    period = db.get(Period, row.period_id)
-    if period is None:
-        return "会计期间已不存在"
-    if period.locked:
-        return f"{period.code} 已结账，不能按原预览保存"
+    for frozen_period in _proposal_periods(row):
+        pid = frozen_period.get("id")
+        period = db.get(Period, int(pid)) if pid is not None else None
+        if period is None:
+            return "会计期间已不存在"
+        if period.locked:
+            return f"{period.code} 已结账，不能按原预览保存"
+
+    # 「预览通过、确认之后把期间搞坏」的窗口在这里收口：冻结之后别的写入
+    # 可能在目标期间多落一张日期更晚的凭证（跨期移入的那张会排在最后，
+    # 号大日期早）。执行前必须按**当前库**重跑一次时序体检。
+    problem = _period_order_problem(db, row)
+    if problem:
+        return problem
 
     dependencies = row.dependencies or {}
     frozen_subjects = dependencies.get("subjects") or {}
@@ -1047,9 +1274,17 @@ def _execute(db: Session, *, proposal_id: str, book_id: int,
             "results": results,
         }
     else:
-        saved: list[tuple[dict, Voucher]] = []
+        ops = row.operations or []
+        saved: list[tuple[int, dict, Voucher]] = []
         try:
-            for op in row.operations or []:
+            # **先移出、后新增**：顺序与冻结时的终态模拟（``_assert_period_order``）
+            # 对齐。新增拿的是「本期此刻最大号 + 1」，若照 AI 给的动作顺序先新增、
+            # 稍后才把本期最后一张移去别的月，新建那张日期更早却排在最大号后面，
+            # 会被 ``create_voucher`` 的日期顺序判据当场拒掉 —— 而这份提案的
+            # 终态完全合法。回执仍按提案原顺序（``saved`` 记下原下标再排回）。
+            for index in sorted(range(len(ops)),
+                                key=lambda i: ops[i]["action"] == "create_voucher"):
+                op = ops[index]
                 after = op["after"]
                 entries = [{
                     "subject_id": int(entry["subject_id"]),
@@ -1066,7 +1301,8 @@ def _execute(db: Session, *, proposal_id: str, book_id: int,
                         entries=entries, remark=after.get("remark") or "",
                         attachments=int(after.get("attachments") or 0),
                         source="MANUAL", commit=False, enforce_date_order=True)
-                    if voucher.period_id != row.period_id:
+                    expected_period = op.get("period_id") or row.period_id
+                    if voucher.period_id != expected_period:
                         raise ProposalStale("新增凭证落到了别的会计期间，已整批撤销")
                 else:
                     voucher = db.get(Voucher, int(op["voucher_id"]))
@@ -1078,7 +1314,8 @@ def _execute(db: Session, *, proposal_id: str, book_id: int,
                          "remark": after.get("remark") or "",
                          "attachments": int(after.get("attachments") or 0)},
                         expected_version=op.get("expected_version"), commit=False)
-                saved.append((op, voucher))
+                saved.append((index, op, voucher))
+            saved.sort(key=lambda item: item[0])   # 回执按提案原顺序，不是执行顺序
 
             # **flush 后从库回读**，与冻结的右栏逐字段比 —— 只排除自动分配的凭证号。
             db.flush()
@@ -1095,13 +1332,17 @@ def _execute(db: Session, *, proposal_id: str, book_id: int,
         subjects = _subject_map(db, subject_ids)
 
         results = []
-        for op, voucher in saved:
+        for _, op, voucher in saved:
             db.expire(voucher, ["entries"])
             real = _snapshot(voucher, voucher.entries, subjects)
             actual = real
             expected = op["after"]
-            if op["action"] == "create_voucher":
+            if op["action"] == "create_voucher" or (
+                    op.get("source_period_id") is not None
+                    and op.get("period_id") is not None
+                    and int(op["source_period_id"]) != int(op["period_id"])):
                 # 凭证号是「确认时按正常规则自动分配」的生成型字段，不算审批内容。
+                # 改日期跨月时执行侧会给这张凭证重发目标期的号，同理不比。
                 actual = {k: v for k, v in actual.items() if k != "voucher_no"}
                 expected = {k: v for k, v in expected.items() if k != "voucher_no"}
             if actual != expected:
@@ -1112,7 +1353,7 @@ def _execute(db: Session, *, proposal_id: str, book_id: int,
             "source_token_id": row.source_token_id,
             "source_token_name": row.source_token_name,
             "vouchers": [{"id": v.id, "voucher_no": v.voucher_no}
-                         for _op, v in saved],
+                         for _, _, v in saved],
         }
 
     row.status = STATUS_APPLIED

@@ -735,7 +735,11 @@ class ProposalView(_Row):
     id: str = Field(default="", description="提案号（高熵随机串，只用于定位，不是授权凭证）")
     book_id: int = Field(default=0, description="账套 id")
     book_name: str = Field(default="", description="账套名")
-    period_code: str = Field(default="", description="所属会计期间（YYYY-MM）；纯科目提案为空")
+    period_code: str = Field(
+        default="", description="提案范围：单月为 YYYY-MM；年度提案为 YYYY；纯科目提案为空")
+    periods: list[str] = Field(
+        default_factory=list,
+        description="实际覆盖的期间（YYYY-MM，按先后排）。年度提案只列真正有动作的月份")
     format_version: int = Field(
         default=1, description="提案格式：1 = 首期凭证提案（确认后保存的是未记账凭证）；"
                                 "2 = 第二阶段账务变更（记账/结转/结账等，可能已直接执行）")
@@ -765,8 +769,13 @@ class ProposalView(_Row):
     reason: str = Field(default="", description="AI 提供的变更依据（**非系统校验结论**）")
     operations: list[ProposalOperationRow] = Field(
         default_factory=list, description="这张提案包含的动作")
+    operations_truncated: int = Field(
+        default=0, description="动作列表被省略的条数（大提案只内联前若干条，"
+                               "完整对照请打开 review_url）")
     result: list[dict[str, Any]] = Field(
         default_factory=list, description="执行回执里的凭证快照（未执行时为空）")
+    result_truncated: int = Field(
+        default=0, description="执行回执被省略的条数（大提案只内联前若干条）")
     error: Optional[dict[str, Any]] = Field(
         default=None, description="提案自身的结构化错误（未出错时为 null）")
     similar_proposals: list[dict[str, Any]] = Field(

@@ -347,6 +347,9 @@ def test_删除凭证需要密码(db, book, subjects, admin_user, auth, client,
         "action": "delete_voucher", "voucher_ids": [voucher.id]}])
     _pending(proposal)
     assert proposal["requires_password"] is True
+    # 格式 2 的依赖里 periods 是 id → 依赖 的 dict；出参仍要给出期间代码，
+    # 它同时是 _lock_dependencies 的输入。
+    assert proposal["periods"] == ["2026-01"]
     vid = voucher.id
 
     r = _confirm(client, auth, book, proposal)

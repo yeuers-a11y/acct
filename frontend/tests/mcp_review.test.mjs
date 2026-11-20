@@ -248,6 +248,21 @@ await t('改成大白话：科目名 + 借方/贷方 + 金额，差额由系统�
   assert.equal(plain.changedCount, 3, '改了几处没算对')
 })
 
+await t('跨月改日期：确认时才生成的凭证号不算「改了」', () => {
+  // 跨月改日期时后端不给新号（确认时按目标期间重发），after.voucher_no 是空的。
+  // 那一行页面上根本不展示，不能把它算成一处改动。
+  const plain = plainVoucher({
+    action: 'update_voucher',
+    voucher_id: 88,
+    before: snapshot(),
+    after: snapshot({ voucher_no: null, voucher_date: '2026-12-02' }),
+  })
+  assert.equal(plain.voucherNo, '')
+  assert.equal(plain.dateChanged, true)
+  assert.equal(plain.changedCount, 1, '空凭证号被多算成一处改动了')
+})
+
+
 await t('换了科目：金额没动也要标出来（只靠颜色用户读不出来）', () => {
   const plain = plainVoucher({
     action: 'update_voucher',

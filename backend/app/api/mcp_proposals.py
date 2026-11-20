@@ -88,7 +88,9 @@ def list_proposals(response: Response,
         .order_by(McpProposal.created_at.desc(), McpProposal.id.desc())
         .limit(LIST_LIMIT)
     ).all())
-    return {"items": [svc.serialize(db, row) for row in rows]}
+    # 列表只为「找回审核链接」：动作明细一条都不内联（最多 50 张 × 500 个动作，
+    # 全量塞进一次响应要几百 MB）。要看对照请打开详情。
+    return {"items": [svc.serialize(db, row, operations_limit=0) for row in rows]}
 
 
 @router.get("/{proposal_id}")

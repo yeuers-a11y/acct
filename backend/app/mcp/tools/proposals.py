@@ -26,7 +26,7 @@
 **本模块刻意不写 ``from __future__ import annotations``**：MCP SDK 解析工具
 注解时用的是装饰器所在模块的全局命名空间，注解一旦变成字符串就解析不到。
 """
-from typing import Annotated, Any, Union
+from typing import Annotated, Any, Optional, Union
 
 from mcp.server.mcpserver import Context
 from pydantic import Field
@@ -62,13 +62,17 @@ IdempotencyKey = Annotated[Union[str, int], Field(
 
 _DESC_PROPOSE = (
     "提交一张**待人工审核**的凭证修改提案（新增未记账凭证 / 修改未记账凭证）。"
+    "**一份提案覆盖一个账套的一个会计年度**：给 year 就把这一年度里各个月的凭证"
+    "放进同一张提案（每张凭证按自己的 voucher_date 落期间）；只给 period_code "
+    "就是单个月。这样几十个月的历史批量改动不必拆成几十个审核链接。"
     "**提案只是提案**：返回时**尚未保存任何业务数据** —— 凭证、分录、"
     "凭证编号、发票与流水占用、科目余额**一个都没有变**，要到用户本人打开"
     "审核链接、复核密码确认之后才会落库。"
-    "operations 是动作列表（最多 20 个），每个动作是一个对象："
+    "operations 是动作列表（最多 500 个，全部分录合计最多 5000 条），每个动作是一个对象："
     f"action 取「{_ACTION_CREATE}」（新增一张）或「{_ACTION_UPDATE}」（修改一张"
-    "**未记账**凭证）；voucher_date 是凭证日期 YYYY-MM-DD，必须落在 period_code "
-    "这一期里；entries 是分录数组，每条 {subject_id, direction, amount, summary}，"
+    "**未记账**凭证）；voucher_date 是凭证日期 YYYY-MM-DD，必须落在 year "
+    "（或 period_code）声明的范围内；entries 是分录数组，每条 "
+    "{subject_id, direction, amount, summary}，"
     "subject_id 用 find_subjects（**only_leaf=true**）查到的**末级科目** id —— "
     "父科目 id 会在执行时被拒；"
     "direction 取 DEBIT（借）或 CREDIT（贷），amount 是**金额**"
@@ -87,7 +91,12 @@ _DESC_PROPOSE = (
     "返回的是同一张提案；换键会被当成另一批业务（那就会真的落两次）。"
     "返回里 review_url 是给用户打开的审核链接（只定位，不授权），"
     "status 是提案状态，can_confirm 说明此刻能不能确认，"
-    "operations[].before/after 是原值与拟保存值的对照快照。"
+    "periods 是这张提案实际涉及的期间，"
+    "operations[].before/after 是原值与拟保存值的对照快照"
+    "（动作多时这里只内联前 50 条，operations_truncated 写明省掉几条，"
+    "完整对照在审核页里）。"
+    "修改动作把日期改到另一个月时，凭证号由系统按**目标期间**重新发号，"
+    "所以 after 里这张的 voucher_no 是 null —— 那不是「号被清空」。"
     "提案**有效期 30 分钟**（从创建起算，过期时刻在 expires_at 里）："
     "过期后确认会被拒，要重新提交就**换一把 idempotency_key** —— "
     "同一把键拿回的是同一张已过期的提案（同一把键配不同内容会被直接拒）。"
@@ -164,6 +173,17 @@ def _notes(proposal: dict) -> list[str]:
     notes.append(
         "同一个请求重试请**用同一个 idempotency_key**：它会返回同一张提案；"
         "换键会被当成另一批业务（会真的落两次）。")
+    omitted = int(proposal.get("operations_truncated") or 0)
+    if omitted:
+        shown = len(proposal.get("operations") or [])
+        notes.append(
+            f"这份提案共 {shown + omitted} 个动作，这里只内联前 {shown} 条；"
+            "完整的逐条对照在审核页里（review_url），不需要自己重算。")
+    omitted_rows = int(proposal.get("result_truncated") or 0)
+    if omitted_rows:
+        notes.append(
+            f"执行回执共 {len(proposal.get('result') or []) + omitted_rows} 条，"
+            f"这里只内联前 {len(proposal.get('result') or [])} 条。")
     return notes
 
 
@@ -171,13 +191,9 @@ def _notes(proposal: dict) -> list[str]:
 def propose_voucher_changes(
     ctx: Context,
     book_id: BookId,
-    period_code: Annotated[str, Field(
-        description="会计期间，格式 YYYY-MM（如 2026-11）。"
-                    "提案里所有凭证日期都必须落在这一期。",
-        min_length=4, max_length=7)],
     idempotency_key: IdempotencyKey,
     operations: Annotated[list[dict[str, Any]], Field(
-        description=("动作列表（最多 20 个）。每个动作是一个对象："
+        description=("动作列表（最多 500 个）。每个动作是一个对象："
                      f"action 取「{_ACTION_CREATE}」（新增一张）或"
                      f"「{_ACTION_UPDATE}」（修改一张未记账凭证）；"
                      "voucher_date 是 YYYY-MM-DD；"
@@ -188,10 +204,20 @@ def propose_voucher_changes(
                      "要显式清空备注才传空串 —— "
                      "只改金额的提案不该顺手抹掉原来的备注；"
                      f"「{_ACTION_UPDATE}」另需 voucher_id 与 expected_version。"),
-        max_length=20)],
+        max_length=500)],
     reason: Annotated[str, Field(
         description="变更依据（**你提供的说明，不是系统校验结论**）。",
         min_length=1, max_length=500)],
+    year: Annotated[Optional[int], Field(
+        description="会计年度（如 2026）。给出它时，一份提案可以包含这一年度"
+                    "任何一个月的凭证 —— 每张凭证按 voucher_date 落各自的期间。"
+                    "与 period_code 至少给一个。",
+        ge=1900, le=9999)] = None,
+    period_code: Annotated[Optional[str], Field(
+        description="单个月，格式 YYYY-MM（如 2026-11）。只用它时提案只包含"
+                    "这一期；同时给 year 时这一期必须属于该年度。"
+                    "与 year 至少给一个（给 year 才能跨月批量）。",
+        min_length=4, max_length=7)] = None,
 ) -> ProposalResult:
     """提交一张待人工审核的凭证修改提案。
 
@@ -208,6 +234,7 @@ def propose_voucher_changes(
     api = _proposal_api()
     payload = api.ProposalIn(
         book_id=book_id,
+        year=year,
         period_code=period_code,
         # 数字形态的键归一成字符串 —— 归一在查重之前，``1735689600`` 与
         # ``"1735689600"`` 是同一把键（摘要只覆盖载荷，不看键）。

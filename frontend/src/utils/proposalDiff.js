@@ -147,7 +147,10 @@ export function compareVoucher(op) {
     label,
     before: headerValue(before, key),
     after: headerValue(after, key),
-    changed: Boolean(before && after) && headerValue(before, key) !== headerValue(after, key),
+    // 确认后才生成的字段（跨月改日期时的 voucher_no）在 after 里是空的：
+    // 那不算「改了」，页面上也不展示这一行，别让它多算成一处改动。
+    changed: Boolean(before && after && after[key] !== null && after[key] !== undefined)
+      && headerValue(before, key) !== headerValue(after, key),
   }))
 
   const beforeTotals = voucherTotals(before)

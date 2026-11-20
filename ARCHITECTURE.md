@@ -8276,7 +8276,7 @@ tick 不来，任务不被领取，**所有定时任务静默停摆**——而�
 
 #### 2026-11-14：受控写入提案
 
-完整契约见 [MCP 受控写入方案](docs/MCP受控写入方案_20261114.md)。首期只支持新增/修改未记账凭证，单账套单期间、20 个动作/200 条分录、30 分钟有效。新增 `propose_voucher_changes`、`get_change_proposal`（第二阶段再加 `propose_accounting_changes`）；原查询工具保持只读事务，查询明细附带共享 `version_token`，修改提案必须提交所读版本。
+完整契约见 [MCP 受控写入方案](docs/MCP受控写入方案_20261114.md)。首期只支持新增/修改未记账凭证，单账套一个会计年度（可跨月；给单月则只覆盖那一期）、500 个动作/5000 条分录、30 分钟有效。新增 `propose_voucher_changes`、`get_change_proposal`（第二阶段再加 `propose_accounting_changes`）；原查询工具保持只读事务，查询明细附带共享 `version_token`，修改提案必须提交所读版本。
 
 - `McpToken.can_propose_changes` 与 `can_propose_accounting_changes` **默认 true**（2026-11-14 定的：不再按密钥开关，界面上也没有这两个开关；迁移 0059 把既有行一并补成全开）。全局 `MCP_WRITE_PROPOSALS_ENABLED`（首期）与 `MCP_ACCOUNTING_PROPOSALS_ENABLED`（第二阶段）各自控制一档，可信站点 `MCP_REVIEW_BASE_URL` 控制回跳地址；账套授权仍唯一来自 `sys_user_book`，没有令牌自己的账套范围。提案权限不等于执行业务修改权限。
 - 提案在独立会话中保存规范化操作、后端读取的前值/拟保存值、依赖版本、摘要及审计；绝不先创建业务草稿。一次性链接只定位提案，不能代替登录和授权；确认前可反复查看，终态不能再次执行。

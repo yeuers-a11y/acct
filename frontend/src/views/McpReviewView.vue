@@ -422,7 +422,13 @@ const briefTitle = computed(() => {
 
 const bookLabel = computed(() => proposal.value?.book_name || '未知账套')
 const periodLabel = computed(() => {
-  const text = cnPeriod(proposal.value?.period_code)
+  const code = String(proposal.value?.period_code || '')
+  // 年度提案：period_code 是四位年份，实际覆盖的月份在 periods 里。
+  if (/^\d{4}$/.test(code)) {
+    const months = (proposal.value?.periods || []).length
+    return `${code} 年度${months ? `（${months} 个月）` : ''}的账`
+  }
+  const text = cnPeriod(code)
   return text ? `${text}的账` : ''
 })
 
@@ -511,7 +517,9 @@ const resultRows = computed(() => {
 /** 一句话交代这张凭证是什么：日期 · 凭证号。 */
 function opSubtitle(op) {
   const date = cnDate(op.date)
-  const no = op.create ? '保存时按正常规则自动排号' : op.voucherNo
+  // 跨月改日期时后端不冻结新凭证号（要等目标期间重排），此时没有号可显示。
+  const no = op.create ? '保存时按正常规则自动排号'
+    : (op.voucherNo || '改到目标月份后按该期间重新排号')
   return [date, no].filter(Boolean).join(' · ')
 }
 
