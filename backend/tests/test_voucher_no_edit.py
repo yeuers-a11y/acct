@@ -144,6 +144,38 @@ def test_只改日期跨期会自动换号(client, auth, book, book_id, make_vou
     assert got["voucher_no"] == "记0001", got["voucher_no"]
 
 
+def test_跨月换号不能先写成新号加旧期间(client, auth, book, book_id, make_voucher):
+    """源期间里已经占着目标期要发的那个号时，跨月改日期照样要成。
+
+    跨月改日期会按**目标期间**重新发号（见上一条）。号算出来之后若先写进
+    ``voucher.voucher_no``、期间还留在原处，紧跟着「清空旧分录」的 flush 就会把
+    「新号 + 旧期间」写出去 —— 而旧期间里可能**正好有**那个号，撞
+    ``uq_voucher_period_no``，一条正常的改日期就失败了。
+
+    复现条件是「旧期间有 记0001、要挪走的是 记0002、目标期间是空的」：目标期发号
+    记0001，而旧期间已经有 记0001。换号必须与换期间落在同一次 flush 里。
+    """
+    first = make_voucher("2026-01-05", dr=[("1002", 10, "x")], cr=[("5001", 10, "x")])
+    second = make_voucher("2026-01-06", dr=[("1002", 20, "x")], cr=[("5001", 20, "x")])
+    assert (first.voucher_no, second.voucher_no) == ("记0001", "记0002")
+
+    r = _put(client, auth, book_id, second.id, {
+        "voucher_date": "2026-03-06",     # 3 月是空的 → 目标期发号 记0001
+        "entries": [
+            {"subject_id": second.entries[0].subject_id, "direction": "DEBIT",
+             "amount": "20", "summary": "x"},
+            {"subject_id": second.entries[1].subject_id, "direction": "CREDIT",
+             "amount": "20", "summary": "x"},
+        ],
+        "remark": "",
+    })
+    assert r.status_code == 200, r.text
+    assert r.json()["voucher_no"] == "记0001", r.json()["voucher_no"]
+    # 1 月那张的号一个字都不许动
+    got = client.get(f"/api/books/{book_id}/vouchers/{first.id}", headers=auth).json()
+    assert got["voucher_no"] == "记0001", got["voucher_no"]
+
+
 def test_回传旧号加跨期改期不被误判成改号(client, auth, book, book_id, make_voucher):
     """客户端回传**原来的号** + 改日期跨期 → 正常换号，不报「不能手工修改」。
 

@@ -974,7 +974,12 @@ def update_voucher(
                 db, new_period,
                 prefix=svc_organize.period_prefix(db, new_period, fallback=own_prefix))
             renumbered = (voucher.voucher_no, new_no)
-            voucher.voucher_no = new_no
+            # **号先算好，但不能在这里赋值。** 改号与改期间必须是**同一次**
+            # 落库：下面清空旧分录后的 ``db.flush()`` 会把所有挂起的改动一起
+            # 写出去，若此时 voucher_no 已改成目标期的号、period_id 还留在
+            # 源期间，就会与源期间的旧凭证撞 ``uq_voucher_period_no``
+            # （5 月的 记0002 改到空的 4 月 → 先写成「记0001 + 仍在 5 月」，
+            # 而 5 月已有 记0001）。赋值挪到换期那一步（见下方两处）。
         else:
             voucher.voucher_date = new_date
             voucher.period_id = new_period.id
@@ -1070,6 +1075,8 @@ def update_voucher(
         if new_period is not None and new_period.id != voucher.period_id:
             voucher.voucher_date = payload["voucher_date"]
             voucher.period_id = new_period.id
+            if renumbered is not None:
+                voucher.voucher_no = renumbered[1]
             db.flush()
         for i, e in enumerate(entries, start=1):
             voucher.entries.append(Entry(voucher_id=voucher.id, line_no=i, **e))
@@ -1085,6 +1092,8 @@ def update_voucher(
         if new_period is not None and new_period.id != voucher.period_id:
             voucher.voucher_date = payload["voucher_date"]
             voucher.period_id = new_period.id
+            if renumbered is not None:
+                voucher.voucher_no = renumbered[1]
 
     if "remark" in payload:
         voucher.remark = payload["remark"] or ""
