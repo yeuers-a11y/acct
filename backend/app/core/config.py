@@ -736,6 +736,9 @@ class Settings(BaseSettings):
     # 所以等同一次性口令：过期即删，别转发、别贴到公开地方。
     #
     # ``threshold_bytes`` 设 0 = 关掉这个功能（一律内联返回）。
+    #
+    # ``preview_rows`` 设 **0 = 一条都不内联，只给链接**（2026-11-20 定的）：
+    # 明细一条不留，调用方只能打开 artifact.url 取数。设正整数才是「留前 N 条」。
     mcp_artifact_threshold_bytes: int = 65536
     mcp_artifact_preview_rows: int = 20
     mcp_artifact_ttl_seconds: int = 900

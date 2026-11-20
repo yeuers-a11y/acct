@@ -92,6 +92,27 @@ def test_阈值设0等于关闭(artifact_env, monkeypatch):
     assert len(out.items) == 40
 
 
+def test_预览条数为0时只给链接(artifact_env, monkeypatch):
+    """``preview_rows=0`` ⇒ **一条明细都不内联**，只有 artifact 链接。
+
+    2026-11-20 用户定的：大结果不摆预览，要看数据就打开链接。守的是
+    「确实一条没给」「文件里一条不少」「note 不能再说『前 0 条』」。
+    """
+    monkeypatch.setattr(settings, "mcp_artifact_preview_rows", 0)
+    out = artifacts.maybe_spill(_big(40), ctx=make_ctx())
+
+    assert out.artifact is not None
+    assert out.artifact.truncated[0].returned == 0
+    assert out.artifact.truncated[0].total == 40
+    assert out.items == []
+    note = [n for n in out.notes if "返回体较大" in n][0]
+    assert "没有内联" in note
+    assert "前 0 条" not in note
+
+    path = artifacts.resolve(out.artifact.url.rsplit("/", 1)[-1])
+    assert len(json.loads(path.read_text(encoding="utf-8"))["items"]) == 40
+
+
 def test_过期与非法id都取不到(artifact_env):
     out = artifacts.maybe_spill(_big(40), ctx=make_ctx())
     artifact_id = out.artifact.url.rsplit("/", 1)[-1]

@@ -125,7 +125,10 @@ def maybe_spill(result, *, ctx=None):
     if size <= threshold:
         return result
 
-    keep = max(1, int(settings.mcp_artifact_preview_rows or 20))
+    # ``preview_rows`` 设 0 = **一条都不内联，只给链接**。仍然走同一套截断与
+    # 记账（``truncated`` 里 returned=0），调用方看 ``artifact.truncated`` 就
+    # 知道「这条结果一点明细都没给」。
+    keep = max(0, int(settings.mcp_artifact_preview_rows or 0))
     names = _cuttable(result, keep)
     if not names:
         # 截不动（没有长列表）—— 落文件也救不了这次响应，别白写。
@@ -161,13 +164,19 @@ def maybe_spill(result, *, ctx=None):
     result.artifact = ArtifactFile(
         url=f"{base}{ARTIFACT_URL_PATH}/{artifact_id}",
         expires_at=expires_at, bytes=size, truncated=cuts)
+    cut_text = "、".join(
+        (f"{c.field} 共 {c.total} 条、没有内联" if c.returned == 0
+         else f"{c.field} 共 {c.total} 条、只内联了前 {c.returned} 条")
+        for c in cuts)
     result.notes.append(
-        "返回体较大："
-        + "、".join(f"{c.field} 共 {c.total} 条、只内联了前 {c.returned} 条"
-                    for c in cuts)
+        "返回体较大：" + cut_text
         + f"。完整结果在 artifact.url（{max(1, _ttl() // 60)} 分钟内有效的临时"
-          "链接，JSON）。**不要把预览当全量**；需要全部数据时请让用户打开该"
-          "链接下载，别把链接转发到公开地方。")
+          "链接，JSON）。"
+        + ("**本次没有内联任何明细** —— 要看数据就打开链接；"
+           "别把链接转发到公开地方。"
+           if keep == 0 else
+           "**不要把预览当全量**；需要全部数据时请让用户打开该链接下载，"
+           "别把链接转发到公开地方。"))
     log.info("MCP 返回体 %d 字节超阈值，已落文件：%s", size, artifact_id)
     return result
 

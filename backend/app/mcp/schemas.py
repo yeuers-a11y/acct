@@ -41,7 +41,8 @@ class ArtifactCut(BaseModel):
     model_config = ConfigDict(extra="allow")
 
     field: str = Field(description="被截断的字段名，如 items")
-    returned: int = Field(description="内联给了几条")
+    returned: int = Field(
+        description="内联给了几条；**0 = 一条都没内联**（服务端设成只给链接）")
     total: int = Field(description="实际共有几条（其余的只在文件里）")
 
 
@@ -60,7 +61,8 @@ class ArtifactFile(BaseModel):
     format: str = Field(default="json", description="文件格式")
     truncated: list[ArtifactCut] = Field(
         default_factory=list,
-        description="被截成预览的字段：内联只有前 N 条，其余在文件里")
+        description="被截掉的字段：内联只有前 N 条（returned=0 表示一条都没内联），"
+                    "其余全在文件里")
 
 
 class Paging(BaseModel):
@@ -129,7 +131,7 @@ class McpResult(BaseModel):
     artifact: Optional["ArtifactFile"] = Field(
         default=None,
         description=("完整结果的文件链接：**只在返回体过大时出现**。出现时说明"
-                     "列表字段被截成了预览（见 truncated，内联只有前 N 条），"
+                     "列表字段被截（见 truncated：前 N 条，或一条都不内联），"
                      "完整数据在 url 里，链接短期有效。为 null 表示这次就是全量。"),
     )
 
