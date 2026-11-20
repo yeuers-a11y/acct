@@ -12,6 +12,80 @@
 
 ---
 
+## 2026-11-20 · 生产机 43.138.178.174（分页块加 `truncated`：本页被截 ≠ 没有下一页 `8fec59c`）
+
+**上的是什么**：宿主后端整包，**1 个提交** `8fec59c`；**没有迁移**（仍是
+`0060_report_net_measures`，空操作，库没动），**没有依赖变化**。前端源码与上一版
+`2928186` 逐字相同（`dist` 内容不变，本次**未重建**）。
+
+**这一版做了什么**：上一版把大结果改成「只给链接、一条不内联」之后，剩下一个
+读法上的坑 —— `has_more=false` 与 `returned=0` 并排时，agent 容易读成「没有更多
+数据」。其实 `has_more` 说的是**还有没有下一页**，而「这一页本身被截了」是另一件事。
+
+- `schemas.Paging` 加 `truncated: bool`（默认 false）：true = 本页明细被截，
+  完整数据在 `artifact.url` 里；字段说明里写明「`has_more=false` 不代表这一页拿全了」；
+- `artifacts.maybe_spill`：**只要截了任何字段**就置 `paging.truncated = True`
+  （`items` / `rows` / `links` 另有 `paging.returned` 跟着改）；
+- `server.py` 的服务端说明补这一条。
+
+**版本**：`8fec59c547ab`（提交 `8fec59c`，分支 `master`）
+**产物**：本地构建，`dist-artifacts/release-8fec59c547ab/`；三个归档双端 SHA256 通过，
+洁净性检查通过。
+
+| 产物 | 字节 | SHA256 |
+|---|---|---|
+| `cwq-backend-8fec59c547ab.tar.gz` | 7,865,523 | `698863968e125833fa5c3ecf42abf4610ecff9f3ab1f681c0a602f898c46aa43` |
+| `cwq-frontend-8fec59c547ab.tar.gz` | 1,567,082 | `a8661f649ee73e70ca9b5a6d6646619dc101cc7f0b4ae7d002f2b1ae4a1346d4` |
+| `cwq-deploy-8fec59c547ab.tar.gz` | 303,763 | `d862ac4839c2cf27c9f65fd9a79b947dc84580d47052467e9c4ea2c959e6d27f` |
+
+### 闸门
+
+| 闸门 | 结果 |
+|---|---|
+| 后端全量 pytest（`PLUGIN_ENABLED=false`，`-o addopts=""`，`-n 2`） | **5115 passed / 10 skipped / 0 failed**，exit 0，462.04s |
+| MCP 单套 `tests/test_mcp_*.py` | **528 passed**（新增 1 条：没截断时 `truncated` 必须是 false；另 1 条钉住截断时必须是 true） |
+| 文档四闸（regroup / toc / refs / refs.test.mjs） | ✓ 全绿 |
+| `tools/check-artifact-clean.py` | 通过（manifest 与校验和自洽） |
+| `deploy/tests/test_deploy.sh` 沙箱演练 | **368 通过 / 0 失败**，exit 0 |
+| 前端 `node --test` / `npm run build` | **本次未跑** —— 前端源码无差异，`dist` 沿用上一版 |
+| 插件包 | **不涉及** —— 插件源码与版本号都没动 |
+
+> 全量第一次跑到 70% 时被叫停：随后发现「截了非 items/rows/links 的字段时
+> `truncated` 不会置位」这个漏（`groups` / `subject_totals` 这类也会被截），
+> 改了 3 行后**重跑整轮** —— 上面的 5115 是最终那棵树的结果。
+
+### 发布过程
+
+投放走「本地出产物 → scp → `ARTIFACT_DIR`」，`setsid` 脱离 SSH 会话跑，输出落盘
+`/root/deploy-8fec59c547ab.log`，退出码 `…exit` = **0**，一次过。
+
+| 时刻 | 事件 |
+|---|---|
+| 08:45:30 | 开始，产物校验和通过；备份 → `.releases/20261120-084530` |
+| 08:45:33 | 数据库已备份（`database-before-migration.sql`，245,665 行） |
+| 08:45:35 | `schema 版本：0060_report_net_measures (head)`（与迁移前相同 ⇒ 库没动） |
+| 08:45:42 | 前端在服务，且线上跑的就是这一版 |
+| 08:45:45 | 发布完成，**全程 15 秒** |
+
+### 上线后核对
+
+生产上跑同一次查询（`book_id=13, year=2026, page_size=200, include_entries=true`，
+完整结果 104,097 字节 / 45 张凭证），临时令牌用完即删（令牌表前后都是 4 张）：
+
+| 判据 | 结果 |
+|---|---|
+| `paging` | `{"page":1, "page_size_requested":200, "page_size_effective":200, "returned":0, "total":45, "has_more":false, "truncated":true, "capped_by":null}` |
+| `items` | **0 条**；内联返回体 **2,577 字节** |
+| `artifact` | `truncated: [{field:"items", returned:0, total:45}]`，链接 15 分钟有效，打开 **200** / 104,097 字节 |
+| 三个改动文件的 sha256 | 与本地产物**逐字相同**（`artifacts.py` `b1c9bf92…`、`schemas.py` `81dee6cc…`、`server.py` `dbeb9317…`） |
+| 服务 | 两个 unit active、`NRestarts=0`、内外网 `/api/health` 200、journal 无 err |
+
+### 已知限制 / 本次未做
+
+- `.env` 未动（`MCP_ARTIFACT_PREVIEW_ROWS=0` 仍是上一版设的，本版依赖它）。
+- 前端未重建、未做浏览器验收（源码无差异）。
+- `docker` / `plugin-browser` 未跑（离线 / 与本次无关）。
+
 ## 2026-11-20 · 生产机 43.138.178.174（大结果不再内联预览，只给链接 `2928186`）
 
 **上的是什么**：宿主后端整包，**1 个提交** `2928186`；**没有迁移**（仍是
