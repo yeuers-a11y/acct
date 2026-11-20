@@ -12,6 +12,93 @@
 
 ---
 
+## 2026-11-20 · 生产机 43.138.178.174（大结果不再内联预览，只给链接 `2928186`）
+
+**上的是什么**：宿主后端整包，**1 个提交** `2928186`；**没有迁移**（仍是
+`0060_report_net_measures`，空操作，库没动），**没有依赖变化**。前端源码与
+上一版 `b3d0f9b` 逐字相同（`dist` 内容不变，本次**未重建**，理由见下）。
+
+**这一版做了什么**：用户提「体积大能不能就不给预览了，只给文件链接」。以前
+`mcp_artifact_preview_rows` 被 `max(1, …)` 抬到至少 1 条，配置写 0 也只能拿到
+1 行 —— 想「只给链接」根本没有开关。
+
+- `artifacts.maybe_spill`：`keep = max(0, …)`；0 表示该字段整列不内联，
+  `artifact.truncated[].returned = 0`、`paging.returned = 0`；
+- 文案改成「共 N 条、**没有内联** …… 本次没有内联任何明细 —— 要看数据就打开链接」，
+  不再出现「只内联了前 0 条」；
+- `config` 注释、`schemas` 三处字段说明、`server.py` 服务端说明同步「`returned`
+  可能是 0」；
+- 阈值（64KB）、15 分钟有效期、落盘与下载口、`THRESHOLD_BYTES=0` 的「整个功能关掉」
+  一律不变。
+
+**版本**：`292818695af4`（提交 `2928186`，分支 `master`）
+**产物**：本地构建，`dist-artifacts/release-292818695af4/`；三个归档双端 SHA256 通过，
+洁净性检查通过。
+
+| 产物 | 字节 | SHA256 |
+|---|---|---|
+| `cwq-backend-292818695af4.tar.gz` | 7,865,230 | `8ab8918d2a99efb8abe316e3df5dfc4ee8ab8f216f6f806b0731d1bd3afe6083` |
+| `cwq-frontend-292818695af4.tar.gz` | 1,567,082 | `5861368c38d8016ca476d80669fd23cf93400b3515e0b47aa2f72f2f84fee295` |
+| `cwq-deploy-292818695af4.tar.gz` | 303,763 | `89a3569b09b06728eb388054e7ec3b7a57d4b99403a9dfb1e59266e63a7d9d8d` |
+
+### 闸门
+
+| 闸门 | 结果 |
+|---|---|
+| 后端全量 pytest（`PLUGIN_ENABLED=false`，`-o addopts=""`，`-n 2`） | **5114 passed / 10 skipped / 0 failed**，exit 0，464.88s |
+| MCP 单套 `tests/test_mcp_*.py` | **527 passed**（新增 1 条：0 条内联 + 文件里一条不少 + 文案不说「前 0 条」） |
+| 文档四闸（regroup / toc / refs / refs.test.mjs） | ✓ 全绿，`ARCHITECTURE.md` 未被改动 |
+| `tools/check-artifact-clean.py` | 通过（manifest 与校验和自洽） |
+| `deploy/tests/test_deploy.sh` 沙箱演练 | **368 通过 / 0 失败**，exit 0 |
+| 前端 `node --test` / `npm run build` | **本次未跑** —— 前端源码一个字没改（`frontend/` 无差异），`dist` 沿用上一版（昨晚 23:35 按同一份源码重建过、工作树无差异） |
+| 插件包 | **不涉及** —— 插件源码与版本号都没动 |
+
+### 发布过程
+
+投放走「本地出产物 → scp → `ARTIFACT_DIR`」那条路，`setsid` 脱离 SSH 会话跑，
+输出落盘 `/root/deploy-292818695af4.log`，退出码 `…exit` = **0**，一次过。
+
+| 时刻 | 事件 |
+|---|---|
+| 08:11:56 | 开始，产物校验和通过 |
+| 08:11:56 | 备份当前版本 → `.releases/20261120-081156` |
+| 08:12:07 | 数据库已备份（`database-before-migration.sql`，245,652 行） |
+| 08:12:09 | `schema 版本：0060_report_net_measures (head)`（与迁移前相同 ⇒ 库没动） |
+| 08:12:15 | 前端在服务，且线上跑的就是这一版 |
+| 08:12:18 | 发布完成，**全程 22 秒** |
+
+### 追加 08:12 · 把预览条数设成 0（配置变更）
+
+生产 `backend/.env` 加 `MCP_ARTIFACT_PREVIEW_ROWS=0`（带两行注释说明怎么改回去）。
+改前 `.env` 已备份到 `.releases/env-before-artifact-preview0-20261120-081226`；
+改后仍是 **0600 cwq:cwq**。重启 `cwq-api`（08:12:27）。
+
+**核验**（同一台生产、真实 agent 路，临时令牌用完即删 —— 令牌表前后都是 4 张）：
+
+| 判据 | 结果 |
+|---|---|
+| 同一次查询（`book_id=13, year=2026, page_size=200, include_entries=true`） | 完整结果 **103,889 字节 / 45 张凭证** |
+| 内联返回体 | **2,554 字节**（同一查询上一版是 70,916 字节 —— 截到 20 条仍超阈值） |
+| `items` | **0 条** |
+| `artifact` | `truncated: [{field: "items", returned: 0, total: 45}]`，链接 15 分钟有效 |
+| `paging` | `returned: 0, total: 45, page_size_effective: 200, has_more: false` |
+| note | 「items 共 45 条、**没有内联** …… 本次没有内联任何明细 —— 要看数据就打开链接」 |
+| 打开链接 | **200**，103,889 字节，`Cache-Control: no-store`、`Referrer-Policy: no-referrer` |
+| 四个改动文件的 sha256 | 与本地产物**逐字相同**（`artifacts.py` `ca3557e8…`、`config.py` `c5c580a8…`、`schemas.py` `1e1631a2…`、`server.py` `a91872cc…`） |
+| 服务 | 两个 unit active、`NRestarts=0`、内外网 `/api/health` 200、journal 无 err |
+
+### 已知限制 / 本次未做
+
+- **agent 从此读不到大结果的明细**：超阈值时内联只剩 `total` / `paging` / `coverage` /
+  `notes` 与链接。能联网取链接的 agent 还能自己下载；只给文本的客户端只能让用户
+  打开链接。这是用户明确要的效果，代价要在回答「最近一笔租金」这类明细问题时心里有数。
+- **本页被截不等同「没有下一页」**：这次 `has_more=false`（45 < 200，确实没有下一页），
+  而本页 45 条一条都没内联 —— 两者看的是不同的事，读 `paging` 时要连 `truncated` 一起看。
+  要不要在分页块上再加一个 `truncated` 标记，留给用户决定。
+- 过期文件只在**下一次落文件时**顺带清理；长时间没有大结果时旧文件会留在
+  `backend/data/mcp-artifacts/`（访问不到，只是占盘）。
+- `docker` / `plugin-browser` 未跑（离线 / 与本次无关）。
+
 ## 2026-11-19 · 生产机 43.138.178.174（共享卡流水↔凭证的查询与关联 + MCP 分页自描述 `b3d0f9b`；共享卡插件 2.9.8 → 2.9.10）
 
 **上的是什么**：宿主后端整包，`e49df17` 之后**4 个提交**（`aaa93c5` 分页自描述与
