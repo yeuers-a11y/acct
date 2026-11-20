@@ -673,3 +673,73 @@ def test_流水不存在时整组不写入(核对组素材, 写令牌, monkeypat
         tx_ids=["tx-不存在"], entry_ids=case["entry_ids"]))
     assert error["code"] == "bad_request", error
     assert "不存在" in error["message"], error
+
+
+# --------------------------------------------------------------------------- 撤销关联
+#
+# **要改动关联关系，做法是「先撤后建」**：撤销是**整组**的 —— 组里的流水与
+# 分录一起回到「待核对」，凭证一个都不动。撤销过的组再撤一次要被拒，不能
+# 静默成功（agent 会以为撤掉的是另一组）。
+
+def test_撤销关联默认关着(ctx, monkeypatch):
+    """撤销与建立共用同一个开关 —— 默认关，调用被拒。"""
+    monkeypatch.setattr(settings, "mcp_sharedcard_writes_enabled", False)
+    monkeypatch.setattr(settings, "mcp_proposals_kill_switch", False)
+    error = error_of(sharedcard.unlink_shared_card_vouchers(
+        ctx=ctx, card_id=1, group_id=1))
+    assert error["code"] == "forbidden", error
+    assert "MCP_SHAREDCARD_WRITES_ENABLED" in error["message"], error
+
+
+def test_撤销整组后回到待核对且能按新关系重建(
+        核对组素材, shared, client, auth, 写令牌, monkeypatch):
+    """撤掉的是**整组核对记录**：关联没了、凭证还在，之后能按新组合重建。"""
+    monkeypatch.setattr(settings, "mcp_sharedcard_writes_enabled", True)
+    case = 核对组素材
+    card_id = case["card_id"]
+    group = _json(client.post(shared + f"/cards/{card_id}/reconciliations",
+                              headers=auth, json=case["payload"]))
+
+    body = _call(sharedcard.unlink_shared_card_vouchers,
+                 ctx=写令牌, card_id=card_id, group_id=group["id"])
+    assert body["ok"] is True, body
+    assert body["group_id"] == group["id"], body
+    # 组已经没了，之后回查不到它 —— 回执必须把撤掉的内容带回来。
+    assert set(body["bank_ids"]) == set(case["bank_ids"]), body
+    assert set(body["entry_ids"]) == set(case["entry_ids"]), body
+    assert body["difference"] == "0.00", body
+
+    # 关联没了，两边都回到「待核对」。
+    assert _call(sharedcard.get_shared_card_voucher_links,
+                 ctx=写令牌, card_id=card_id)["total"] == 0
+    ledger = _call(sharedcard.get_shared_card_ledger_line,
+                   ctx=写令牌, card_id=card_id)
+    assert all(row["reconciled"] is False for row in ledger["rows"]), ledger["rows"]
+    # **凭证一个都没动**：分录还在账上，只是不再属于任何组。
+    assert {row["id"] for row in ledger["rows"]} >= set(case["entry_ids"]), ledger["rows"]
+
+    # 按新关系重建：只连第一对（素材里按金额一一配对，差额为 0）。
+    rebuilt = _call(sharedcard.link_shared_card_vouchers,
+                    ctx=写令牌, card_id=card_id,
+                    tx_ids=case["bank_ids"][:1], entry_ids=case["entry_ids"][:1])
+    assert rebuilt["ok"] is True, rebuilt
+    assert rebuilt["group_id"] != group["id"], rebuilt
+    links = _call(sharedcard.get_shared_card_voucher_links,
+                  ctx=写令牌, card_id=card_id)
+    assert links["total"] == 1, links
+    assert {row["id"] for row in links["links"][0]["bank"]} == set(case["bank_ids"][:1])
+    assert {row["entry_id"] for row in links["links"][0]["vouchers"]} == set(case["entry_ids"][:1])
+
+
+def test_撤销已撤销的组会被拒(核对组素材, shared, client, auth, 写令牌, monkeypatch):
+    """撤两次不能静默成功 —— 第二次也许指的是另一组。"""
+    monkeypatch.setattr(settings, "mcp_sharedcard_writes_enabled", True)
+    card_id = 核对组素材["card_id"]
+    group = _json(client.post(shared + f"/cards/{card_id}/reconciliations",
+                              headers=auth, json=核对组素材["payload"]))
+    _call(sharedcard.unlink_shared_card_vouchers,
+          ctx=写令牌, card_id=card_id, group_id=group["id"])
+    error = error_of(sharedcard.unlink_shared_card_vouchers(
+        ctx=写令牌, card_id=card_id, group_id=group["id"]))
+    assert error["code"] == "bad_request", error
+    assert "已撤销" in error["message"], error

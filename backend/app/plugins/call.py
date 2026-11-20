@@ -325,8 +325,13 @@ def call_plugin_write(plugin_id: str, route: str, *, user_id: int,
                       body: bytes, content_type: str,
                       request_id: str = "-",
                       timeout: float = DEFAULT_TIMEOUT,
-                      minimum_version: Optional[str] = None) -> dict:
-    """同步**提交**一条插件路由（POST，带请求体）。
+                      minimum_version: Optional[str] = None,
+                      method: str = "POST") -> dict:
+    """同步**提交**一条插件路由（默认 POST，带请求体）。
+
+    ``method`` 只为 DELETE 这一种用法留的（撤销一条核对关联，无请求体）；
+    其余写路由都是 POST。撤销与建立走同一道准入判据，不因为它换了方法就
+    少判一条。
 
     **为什么读桥之外还要一条写桥**：共享卡的对账单只该上传一次。用户在
     「流水对账」页传完之后，宿主得把同一份文件登记到那张卡上，否则
@@ -347,7 +352,7 @@ def call_plugin_write(plugin_id: str, route: str, *, user_id: int,
         try:
             return await asyncio.wait_for(
                 _invoke(plugin_id, path, user_id=user_id, params=None,
-                        request_id=request_id, method="POST",
+                        request_id=request_id, method=method,
                         body=body, content_type=content_type),
                 timeout,
             )

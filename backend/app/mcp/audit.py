@@ -38,7 +38,7 @@ AUDITABLE_ARGS = (
     "template_code", "template_id", "page", "page_size", "as_of",
     "lookback_months", "subject_scope",
     "card_id", "month", "tx_id", "tx_ids", "voucher_id", "voucher_no",
-    "entry_ids",
+    "entry_ids", "group_id",
 )
 
 #: 入参值的最大长度。超长的一律截断 —— 入参是外部 agent 给的，
@@ -51,7 +51,7 @@ MAX_VALUE_LEN = 120
 #: 与提案行同一个事务）。
 WRITE_TOOLS = frozenset({
     "propose_voucher_changes", "propose_accounting_changes",
-    "modify_report", "link_shared_card_vouchers",
+    "modify_report", "link_shared_card_vouchers", "unlink_shared_card_vouchers",
 })
 
 #: 写类工具的审计 action。
@@ -64,6 +64,7 @@ _WRITE_ACTION = {
     "propose_accounting_changes": "mcp.propose",
     "modify_report": "mcp.write",
     "link_shared_card_vouchers": "mcp.write",
+    "unlink_shared_card_vouchers": "mcp.write",
 }
 
 

@@ -53,7 +53,8 @@ class McpToken(Base, TimestampMixin):
     且持有人在目标账套是 OWNER / 管理员时，``modify_report`` **直接落库**。
     没有按令牌的开关（2026-11-14 定的：不按密钥开关，只留全局档位）。
 
-    **共享卡核对关联同理**（``link_shared_card_vouchers``）：开关
+    **共享卡核对关联同理**（``link_shared_card_vouchers`` /
+    ``unlink_shared_card_vouchers``）：开关
     ``mcp_sharedcard_writes_enabled``、同一道 ``require_write_capability``；
     它写的是插件的核对记录，不是凭证、不动账上的数。
     """

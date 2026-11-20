@@ -1456,6 +1456,27 @@ class SharedCardVoucherLinkCreatedResult(McpResult):
     group_id: int = Field(default=0, description="新建的核对组 id（撤销或后续核对时用）")
 
 
+class SharedCardVoucherLinkRevokedResult(McpResult):
+    """``unlink_shared_card_vouchers`` 的出参：撤销掉的那条关联的回执。
+
+    回执把**撤销掉的整组内容**带回来 —— 组已经没了，之后回查不到它；
+    不复述一遍，用户就没法确认「撤掉的正是那一组」。
+    """
+
+    ok: bool = Field(default=False, description="已经撤销（当场生效，不需要二次确认）")
+    card_id: int = Field(default=0, description="共享卡 id")
+    group_id: int = Field(default=0, description="被撤销的核对组 id")
+    direction: str = Field(default="", description="这组原来的流水方向：IN / OUT / OFFSET=账面互抵")
+    amount: Optional[str] = Field(default=None, description="这组原来的流水侧合计（元）")
+    voucher_amount: Optional[str] = Field(default=None, description="这组原来的凭证侧净额（元）")
+    difference: Optional[str] = Field(default=None, description="这组原来的容缺差额（元）")
+    note: str = Field(default="", description="这组原来的备注（容缺原因）")
+    bank_ids: list[str] = Field(default_factory=list,
+                                description="这组原来连着的银行流水 id（已回到待核对）")
+    entry_ids: list[int] = Field(default_factory=list,
+                                 description="这组原来连着的账面分录 id（已回到待核对）")
+
+
 class AccountLedgerRow(SharedCardLedgerRow):
     """普通账户账面侧的一笔分录。**字段与共享卡账面侧同一套**。
 

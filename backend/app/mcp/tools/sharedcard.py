@@ -26,8 +26,9 @@
 一条不少地生效 —— 调用者始终是**那个用户**。
 
 **写只开一条窄路**：``link_shared_card_vouchers`` 能把流水与凭证**关联**
-起来（写的是插件的核对记录，不是凭证、不是账上的数）。它默认关着
-（``MCP_SHAREDCARD_WRITES_ENABLED``），且校验全部沿用页面那条确认路径。
+起来、``unlink_shared_card_vouchers`` 能把一条关联**撤销**（写的都是插件的
+核对记录，不是凭证、不是账上的数）。两者默认关着
+（``MCP_SHAREDCARD_WRITES_ENABLED``），且校验全部沿用页面那条路径。
 """
 import json
 from decimal import Decimal, InvalidOperation
@@ -42,6 +43,7 @@ from app.mcp.errors import McpBadRequest, McpForbiddenError, McpInternalError, M
 from app.mcp.schemas import (
     SharedCardLedgerLineResult,
     SharedCardVoucherLinkCreatedResult,
+    SharedCardVoucherLinkRevokedResult,
     SharedCardVoucherLinksResult,
 )
 from app.mcp.tools.base import (
@@ -113,19 +115,24 @@ def _call(route: str, params: Optional[dict] = None, *,
         raise _plugin_error(exc) from exc
 
 
-def _write_call(route: str, payload: dict, *, minimum_version: str):
+def _write_call(route: str, payload: Optional[dict], *, minimum_version: str,
+                method: str = "POST"):
     """以**当前 MCP 主体**的身份提交插件的一条写路由。
 
     身份仍是那个用户 —— 插件自己的「这张卡是不是你的」「这本账你能不能写」
     照旧生效，宿主没有替它放宽任何一条（与 :func:`call_plugin_write` 同一套）。
+
+    ``payload=None`` 是撤销那条路（DELETE、无请求体）。
     """
     tc = current_tool_context()
     try:
         return call_plugin_write(
             SHARED_CARD_PLUGIN, route, user_id=tc.principal.user_id,
-            body=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-            content_type="application/json", request_id=tc.request_id,
-            minimum_version=minimum_version)
+            body=(b"" if payload is None else
+                  json.dumps(payload, ensure_ascii=False).encode("utf-8")),
+            content_type="" if payload is None else "application/json",
+            request_id=tc.request_id,
+            minimum_version=minimum_version, method=method)
     except PluginError as exc:
         raise _plugin_error(exc) from exc
 
@@ -138,11 +145,18 @@ def _require_writes_enabled() -> None:
     """
     if settings.mcp_proposals_kill_switch:
         raise McpForbiddenError(
-            "MCP 写入已被紧急关闭（总开关已打开），现在不能建立核对关联")
+            "MCP 写入已被紧急关闭（总开关已打开），现在不能改动共享卡核对关联")
     if not settings.mcp_sharedcard_writes_enabled:
         raise McpForbiddenError(
-            "MCP 建立共享卡核对关联当前未开启"
+            "MCP 改动共享卡核对关联当前未开启"
             "（需要 MCP_SHAREDCARD_WRITES_ENABLED=true）")
+
+
+def _cents(value) -> Optional[str]:
+    """分 → 元的两位小数字符串；空值仍是空值。"""
+    if type(value) is not int:
+        return None
+    return f"{Decimal(value) / 100:.2f}"
 
 
 def _money(value) -> Optional[str]:
@@ -444,7 +458,7 @@ _DESC_LINK = (
     "合计且借贷两方都有分录。"
     "服务端的校验与页面完全同一套：收付方向、归属冲突、既有凭证、"
     "分录是否已被别的组占用、来源是否在操作期间变化，任何一条不过就整组"
-    "不写入。连错了到「流水对账」页撤销即可。"
+    "不写入。连错了用 unlink_shared_card_vouchers 撤销那一组（不是删凭证）。"
     "建完用 get_shared_card_voucher_links 回查确认。"
     "需要共享卡插件 2.9.10 或更高版本；开关没打开时会被拒（不是在清单外）。"
 )
@@ -479,8 +493,8 @@ def link_shared_card_vouchers(
     notes = [
         "**已经写入**：这是核对记录（插件的核对组），不是提案、不需要二次"
         "确认；它不是凭证，也不会动账上的数。",
-        "连错了到「流水对账」页撤销那一组即可 —— 撤销会把组里的流水与分录"
-        "放回待核对，不改任何凭证。",
+        "连错了用 unlink_shared_card_vouchers 撤销那一组 —— 撤销会把组里的"
+        "流水与分录放回待核对，不改任何凭证。",
         "回查用 get_shared_card_voucher_links（传 tx_ids 里任意一笔的 tx_id，"
         "或凭证的 voucher_id）。",
     ]
@@ -489,6 +503,62 @@ def link_shared_card_vouchers(
         SharedCardVoucherLinkCreatedResult, caliber="shared_card_voucher_links",
         notes=notes, ok=bool(result.get("ok")), card_id=int(card_id),
         group_id=int(result.get("id") or 0))
+
+
+_DESC_UNLINK = (
+    "**撤销**共享卡上一条已建立的流水↔凭证关联（人工核对组）—— 就是人在"
+    "「流水对账」页上撤销那一组的同一件事，**当场生效、不需要二次确认**。"
+    "要**改动关联关系**就这么办：先撤掉旧组，再用 link_shared_card_vouchers "
+    "按新的组合重建。"
+    "撤销的是**整组**：组里的流水与分录全部回到「待核对」，凭证一个都不动、"
+    "账上的数一个都不改（它删的是核对记录，不是凭证）。"
+    "group_id 从读工具来：get_shared_card_voucher_links 的 links[].id，"
+    "或 link_shared_card_vouchers 回执里的 group_id。"
+    "已经撤销过的组再撤一次会被拒（不是静默成功），回执说「已撤销或不存在」"
+    "—— 这时用 get_shared_card_voucher_links 回查当下还剩什么。"
+    "回执里带回了被撤销那一组的内容（流水 id、分录 id、金额、备注），"
+    "照它向用户复述撤掉的是哪一组。"
+    "与建立关联同一个开关（MCP_SHAREDCARD_WRITES_ENABLED）；"
+    "需要共享卡插件 2.9.10 或更高版本。"
+)
+
+
+@mcp_tool(name="unlink_shared_card_vouchers", description=_DESC_UNLINK)
+def unlink_shared_card_vouchers(
+    ctx: Context,
+    card_id: CardId,
+    group_id: Annotated[int, Field(
+        description="要撤销的关联（核对组）id：get_shared_card_voucher_links 的 "
+                    "links[].id，或 link_shared_card_vouchers 回执里的 group_id")],
+) -> "SharedCardVoucherLinkRevokedResult":
+    """撤销共享卡上的一条流水与凭证关联（整组）。"""
+    tc = current_tool_context(ctx)
+    # 与建立关联同一组闸：全局开关 → 令牌是本人现在在用的那枚 → 插件侧归属。
+    _require_writes_enabled()
+    require_write_capability(tc.db, tc.principal, subject="撤销共享卡核对关联")
+    result = _write_call(
+        f"/cards/{int(card_id)}/reconciliations/{int(group_id)}", None,
+        minimum_version=SHARED_CARD_VOUCHER_LINKS_WRITE_MIN_VERSION, method="DELETE")
+    group = result.get("group") or {}
+    notes = [
+        "**已经撤销**：这一组里的流水与分录都回到了「待核对」；凭证一个都没"
+        "动、账上的数一个都没改。",
+        "要换个组合核对，用 link_shared_card_vouchers 重建；回查用 "
+        "get_shared_card_voucher_links。",
+        "回执里的 bank_ids / entry_ids 就是刚回到待核对的那几笔。",
+    ]
+    tc.count(1)
+    return envelope(
+        SharedCardVoucherLinkRevokedResult, caliber="shared_card_voucher_links",
+        notes=notes, ok=bool(result.get("ok")), card_id=int(card_id),
+        group_id=int(group_id),
+        direction=group.get("direction") or "",
+        amount=_cents(group.get("amount_cents")),
+        voucher_amount=_cents(group.get("entry_amount_cents")),
+        difference=_cents(group.get("diff_cents")),
+        note=group.get("note") or "",
+        bank_ids=[str(key) for key in group.get("bank") or []],
+        entry_ids=[int(key) for key in group.get("entries") or []])
 
 
 def register(server):
@@ -506,8 +576,11 @@ def register(server):
     add_write_tool(server, link_shared_card_vouchers,
                    name=link_shared_card_vouchers.__name__,
                    title="建共享卡流水与凭证的关联")
+    add_write_tool(server, unlink_shared_card_vouchers,
+                   name=unlink_shared_card_vouchers.__name__,
+                   title="撤共享卡流水与凭证的关联")
 
 
 __all__ = ["SHARED_CARD_PLUGIN", "get_shared_card_ledger_line",
            "get_shared_card_voucher_links", "link_shared_card_vouchers",
-           "register"]
+           "unlink_shared_card_vouchers", "register"]

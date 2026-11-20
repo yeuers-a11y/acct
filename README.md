@@ -93,7 +93,7 @@
 | **邮件通知** | SMTP 事件通知，带发送频率限制 |
 | **计划任务** | 外部 cron 驱动，租约领取 + 咨询锁，支持插件注册自己的周期任务 |
 | **插件扩展** | 受信任插件：自带后端接口、前端页面、数据表、账套级配置、hook、定时任务 |
-| **MCP 服务** | 14 个查询工具 + 3 个提案工具 + 2 个报表工具 + 1 个对账关联工具（共 20 个）；要身份验证的动作 AI 不能替人确认，免身份验证的账务动作由它直接执行；报表模板改动直接落库（不生成提案） |
+| **MCP 服务** | 14 个查询工具 + 3 个提案工具 + 2 个报表工具 + 2 个对账关联工具（共 21 个）；要身份验证的动作 AI 不能替人确认，免身份验证的账务动作由它直接执行；报表模板改动直接落库（不生成提案） |
 
 ---
 
@@ -429,7 +429,7 @@ cd backend && .venv/bin/python scripts/data_health_check.py
 | 明细 | `search_vouchers`、`ledger_balance`、`list_fund_sources`（`book_id` 必填）、`get_fund_line` |
 | 分析 | `income_expense_trend`、`render_report` |
 | 共享卡账面 | `get_shared_card_ledger_line`（银行侧用 `get_fund_line`，两侧由 agent 自己逐笔比） |
-| 共享卡关联 | `get_shared_card_voucher_links`（已记录的人工核对组：一条关联可含多笔流水、多张凭证）、`link_shared_card_vouchers`（建立关联；默认关，`MCP_SHAREDCARD_WRITES_ENABLED` 打开） |
+| 共享卡关联 | `get_shared_card_voucher_links`（已记录的人工核对组：一条关联可含多笔流水、多张凭证）、`link_shared_card_vouchers`（建立关联）、`unlink_shared_card_vouchers`（撤销整组关联，改关系就先撤后建）；两者默认关，`MCP_SHAREDCARD_WRITES_ENABLED` 打开 |
 | 普通账户账面 | `get_account_ledger_line`（与共享卡账面侧同一套字段，余额带符号 `book_balance`） |
 | 提案与账务变更 | `propose_voucher_changes`、`propose_accounting_changes`、`get_change_proposal` |
 | 报表模板 | `get_report_design`（读结构：行、列、取数口径、每格公式、结构指纹）、`modify_report`（改属性/行列/公式、增删复制模板） |
