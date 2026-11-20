@@ -844,13 +844,26 @@ def update_voucher(
     #
     # （``Period.code`` 是**属性**不是列 —— 它由 year/month 拼出来，
     # 所以这里取不到它，期号从 ORM 对象上读。）
-    period_row = db.execute(
+    # **改日期跨月时，目标期间要在同一把锁里、按 ord 升序一起锁。**
+    # 只锁源期间的话，「网页把 3 月的凭证改到 1 月」与「MCP 提案按 ord 先锁
+    # 1 月、再锁 3 月」会各持一把、各等一把 —— PostgreSQL 只能回滚其中一方，
+    # 用户看到的是一次莫名其妙的失败。两个期间按 ord 排序后加锁，与提案、
+    # 结账、整理这几条路同一个顺序。日期到期间的换算只读、不加锁，先算出来
+    # 才知道要锁哪两行。
+    target_period = None
+    if payload.get("voucher_date"):
+        target_period = find_period(db, voucher.book_id, payload["voucher_date"])
+    lock_ids = {voucher.period_id}
+    if target_period is not None:
+        lock_ids.add(target_period.id)
+    period_locked = dict(db.execute(
         select(Period.id, Period.locked)
-        .where(Period.id == voucher.period_id)
+        .where(Period.id.in_(lock_ids))
+        .order_by(Period.ord)
         .with_for_update()
-    ).one()
-    period = db.get(Period, period_row[0])
-    if period_row[1]:
+    ).all())
+    period = db.get(Period, voucher.period_id)
+    if period_locked.get(period.id):
         raise ValueError(f"{period.code} 已结账，不能修改凭证")
 
     # 这张凭证行也要锁：它挡的是**并发改这一张**。
@@ -946,7 +959,7 @@ def update_voucher(
     new_period: Period | None = None
     if "voucher_date" in payload and payload["voucher_date"]:
         new_date = payload["voucher_date"]
-        new_period = find_period(db, voucher.book_id, new_date)
+        new_period = target_period          # 加锁前就算好了（见上面的锁序说明）
         if new_period.id != voucher.period_id:
             # **换了期间 = 换了号段**。
             #

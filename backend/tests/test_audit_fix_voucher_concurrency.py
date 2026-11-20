@@ -45,7 +45,7 @@ from datetime import date, datetime, timezone
 from decimal import Decimal
 
 import pytest
-from sqlalchemy import func, select, text, update
+from sqlalchemy import event, func, select, text, update
 from sqlalchemy.exc import IntegrityError
 
 from app.accounting.vouchers import update_voucher
@@ -173,6 +173,46 @@ def test_审计快照取的是锁后的真实内容(db, book, subjects, make_vou
     assert row is not None, "修改凭证必须留审计"
     assert row.before["remark"] == "别人改过的备注", (
         f"审计快照的 before 取自陈旧对象：{row.before['remark']!r}")
+
+
+def test_跨月改日期把两个期间按_ord_一起锁住(db, book, subjects, make_voucher,
+                                     admin_user):
+    """跨月改日期必须**同时**锁源期间与目标期间，且按 ord 升序。
+
+    只锁源期间时，「网页把 3 月的凭证改到 1 月」（源 → 目标）与 MCP 提案
+    「按 ord 先锁 1 月、再锁 3 月」会反向持锁，PostgreSQL 只能回滚其中一方 ——
+    用户看到的是一次莫名其妙的失败。
+
+    这里断言的是**发出去的加锁语句**：锁序不是结果能看出来的东西（两种实现
+    最终都会锁到那两行、都能改成功），只有「一次锁两行、按 ord 排」才是那个
+    不变量。所以这条用例读 SQL 文本，不读业务结果。
+    """
+    jan = make_voucher(date(2026, 1, 15),
+                       dr=[("1001", 10, "一月")], cr=[("5001", 10, "一月")])
+    statements: list[str] = []
+
+    def capture(conn, cursor, statement, params, context, executemany):
+        statements.append(" ".join(statement.split()))
+
+    bind = db.get_bind()
+    event.listen(bind, "before_cursor_execute", capture)
+    try:
+        update_voucher(db, jan, admin_user,
+                       {"voucher_date": date(2026, 3, 10)}, commit=False)
+        db.rollback()
+    finally:
+        event.remove(bind, "before_cursor_execute", capture)
+
+    period_locks = [i for i, s in enumerate(statements)
+                    if "FROM period" in s and "FOR UPDATE" in s]
+    assert period_locks, "期间行根本没被锁 —— 并发闸门整段失效"
+    lock_stmt = statements[period_locks[0]]
+    assert "ORDER BY period.ord" in lock_stmt, "期间不是按 ord 顺序锁的"
+    assert lock_stmt.count("%(id_") == 2, (
+        "只锁了一个期间：跨月改日期必须把源期间与目标期间一次锁下来")
+    voucher_locks = [i for i, s in enumerate(statements)
+                     if "FROM voucher" in s and "FOR UPDATE" in s]
+    assert voucher_locks and period_locks[0] < voucher_locks[0], "锁序必须是期间 → 凭证"
 
 
 # ------------------------------------------------- 库层两道护栏（绕过应用层也拦得住）
