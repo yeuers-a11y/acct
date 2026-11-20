@@ -168,3 +168,26 @@ def test_工具调用会真的落文件(db, book, make_voucher, admin_user,
     assert result.paging.returned == 1
     assert result.paging.page_size_effective == 50
     assert result.paging.has_more is False
+    # **本页被截了**要写在分页块里：`has_more=false` 只说没有下一页，
+    # 这一页本身少了行 —— 只看 has_more 会把「截过」读成「拿全了」。
+    assert result.paging.truncated is True
+
+
+def test_没截断时分页块说没截(db, book, make_voucher, admin_user,
+                       artifact_env, monkeypatch):
+    """反过来也要钉住：没落文件时 ``truncated`` 必须是 false。"""
+    from app.mcp.tools import detail
+    from tests.mcp_helpers import make_principal
+
+    monkeypatch.setattr(settings, "mcp_artifact_threshold_bytes", 10 * 1024 * 1024)
+    make_voucher("2026-10-08", dr=[("560207", "12800.00", "租金")],
+                 cr=[("1002", "12800.00", "付租金")], posted=True)
+
+    result = detail.search_vouchers(
+        ctx=make_ctx(make_principal(user_id=admin_user.id,
+                                    username=admin_user.username)),
+        book_id=book.id)
+
+    assert result.artifact is None
+    assert result.paging.truncated is False
+    assert result.paging.returned == len(result.items)

@@ -65,6 +65,7 @@ def test_分页块能自己算出还有没有下一页(db, book, make_voucher, p
     assert first["paging"] == {
         "page": 1, "page_size_requested": 2, "page_size_effective": 2,
         "returned": 2, "total": 3, "has_more": True, "capped_by": None,
+        "truncated": False,
     }
 
     second = call_tool("search_vouchers", principal, book_id=book.id, year=2026,

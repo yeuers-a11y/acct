@@ -88,6 +88,11 @@ class Paging(BaseModel):
     total: int = Field(description="过滤后的总条数（不是本页条数）")
     has_more: bool = Field(
         description="按 page_size_effective 翻页，后面还有没有下一页")
+    truncated: bool = Field(
+        default=False,
+        description="**本页的明细被截了**：完整数据在 artifact.url 里（可能一条"
+                    "都没内联，returned 就是 0）。为 false 表示这一页是全量。"
+                    "**has_more=false 不代表这一页拿全了** —— 那是说没有下一页")
     capped_by: Optional[str] = Field(
         default=None,
         description="页长被夹住的原因；null = 没被夹。max_page_size = 超过服务端上限"

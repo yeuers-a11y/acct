@@ -155,9 +155,13 @@ def maybe_spill(result, *, ctx=None):
     # **``paging.returned`` 要说「这次内联了几条」**，不是页长：截成预览之后
     # 两者不再相等，按页长念会让 agent 以为后面还有好几页没取（见 schemas.Paging）。
     paging = getattr(result, "paging", None)
-    if paging is not None and any(c.field in ("items", "rows", "links")
-                                  for c in cuts):
-        paging.returned = keep
+    if paging is not None and cuts:
+        # **本页被截了** —— 与「有没有下一页」是两件事：`has_more=false` 只说
+        # 没有下一页，这一页本身仍可能少了行。agent 只看 has_more 会把「截过」
+        # 读成「拿全了」。截了哪个字段都算（不只 items/rows/links）。
+        paging.truncated = True
+        if any(c.field in ("items", "rows", "links") for c in cuts):
+            paging.returned = keep
 
     expires_at = time.strftime(
         "%Y-%m-%dT%H:%M:%SZ", time.gmtime(path.stat().st_mtime + _ttl()))
