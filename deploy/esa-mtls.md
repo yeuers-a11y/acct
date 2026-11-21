@@ -43,6 +43,16 @@
 > 理由仍然成立 —— **任何不带客户端证书的 CDN 回源在 `on` 模式下都会被拒**，
 > 与是哪一家无关。
 
+> **2026-11-21 起的形态变化**：页面与 API 改成**直连源站**（`acct.xins.live`
+> 的 DNS 不再指向 ESA），**只有 `cdn.xins.live` 还挂在 ESA 后面**发静态产物。
+> 起因是实测经 ESA 回源的 **POST** 有 ~5–8% 回源连接超时（522），而 ESA 只
+> 重试 GET —— MCP 的工具调用全是 POST。推导见 README「形态二之生产实例」。
+>
+> 因此本文这套 mTLS **现在只对 `cdn.xins.live` 有意义**；
+> `acct.xins.live` 直连，`ssl_verify_client` 保持 `optional` 即可
+> （直连客户端没有 ESA 客户端证书，`on` 会把整站挡成 400）。
+> 源站 nginx 里 `cdn.xins.live` 的 vhost 是 `deploy/nginx/cdn.xins.live.conf`。
+
 
 ---
 

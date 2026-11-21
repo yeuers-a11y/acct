@@ -297,3 +297,58 @@ def _port80_block(text: str) -> str:
         line for line in m.group(0).splitlines()
         if not line.lstrip().startswith("#")
     )
+
+
+# --------------------------------------------------------------- 动静分离（cdn.xins.live）
+#
+# 2026-11-21：acct.xins.live 改为**直连源站**，带内容哈希的静态产物改由
+# cdn.xins.live 分发。原因是经 ESA 回源的 **POST** 有 ~5–8% 回源连接超时
+# （522），而 ESA 只重试 GET —— 页面与 API 直连、只让 GET 类资源走 CDN，
+# 这条不稳定路径就从业务请求上摘掉了。推导见 deploy/nginx/cdn.xins.live.conf。
+#
+# 这一组钉住的是 CDN 那个 vhost 的**边界**：它只发静态产物。CDN 域名是公开的，
+# 多一个入口就是多一次暴露，而这类漂移不会报任何错。
+
+
+CDN_CONF = CONF.parent / "cdn.xins.live.conf"
+
+
+def _cdn_conf() -> str:
+    assert CDN_CONF.exists(), f"找不到 CDN 的 vhost：{CDN_CONF}"
+    return CDN_CONF.read_text(encoding="utf-8")
+
+
+def _without_comments(text: str) -> str:
+    return "\n".join(line for line in text.splitlines()
+                     if not line.lstrip().startswith("#"))
+
+
+def test_CDN_vhost只服务静态产物():
+    body = _without_comments(_cdn_conf())
+    assert "server_name cdn.xins.live;" in body
+    assert "location /assets/" in body, "CDN vhost 没有 /assets/ —— 它就没东西可发"
+    assert "proxy_pass" not in body, (
+        "CDN vhost 里出现了 proxy_pass —— /api/ 会被放到公开且可缓存的域名上")
+    assert "/index.html" not in body, (
+        "CDN vhost 出现了 index.html 兜底 —— cdn 域名会开始返回 SPA 页面")
+
+
+def test_CDN_vhost的静态资源带跨域头():
+    """acct 与 cdn 不同源：ES module 跨域加载必须带 ACAO，否则页面白屏。"""
+    seen = set()
+    for kind, pattern, block in _blocks(_cdn_conf()):
+        if kind == "" and pattern in ("/assets/", "@cwq_assets_plain"):
+            seen.add(pattern)
+            assert "Access-Control-Allow-Origin" in block, (
+                f"{pattern} 没有 Access-Control-Allow-Origin")
+    assert seen == {"/assets/", "@cwq_assets_plain"}, (
+        f"CDN vhost 少了静态资源分支：{sorted(seen)}")
+
+
+def test_源站CSP放行了CDN域名():
+    """CSP 按**源**算：漏掉 cdn.xins.live，对应那类资源会被浏览器静默拦掉。"""
+    csp = _csp_value(_conf())
+    for directive in ("script-src", "style-src", "font-src", "img-src"):
+        part = csp.split(directive + " ")[1].split(";")[0]
+        assert "https://cdn.xins.live" in part, (
+            f"{directive} 没有放行 https://cdn.xins.live：{part}")

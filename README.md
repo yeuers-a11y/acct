@@ -788,6 +788,39 @@ ESA 比上面那套多两件事：
 实在加不了响应头的 CDN，可以用 `VITE_FORMAT=iife` 构建成普通脚本
 （普通脚本默认不走 CORS 校验，代价是不能代码分割，首屏多下一些代码）。
 
+#### 形态二之生产实例：acct 直连、cdn.xins.live 发静态（2026-11-21 起）
+
+生产现在的形态是这个变体的**具体落地**：
+
+| 域名 | 走什么 | 发什么 |
+| --- | --- | --- |
+| `acct.xins.live` | **直连源站**（DNS 的 A 记录，不过 CDN） | 页面、`/api/*`、`/downloads/` |
+| `cdn.xins.live` | 阿里云 ESA | **只有** `/assets/`（带内容哈希的 JS/CSS/字体/图片） |
+
+发布时传：
+
+```bash
+CWQ_ASSET_BASE=https://cdn.xins.live/
+# CWQ_ORIGIN 不用传：页面本身就在源站，/runtime-config.js 走同源即可。
+```
+
+源站 nginx 多一份 vhost：`deploy/nginx/cdn.xins.live.conf`（只发静态产物，
+其余一律 404）。CSP 里要放行 `https://cdn.xins.live`（`script/style/font/img-src`），
+否则资源会被浏览器**静默**拦掉。
+
+**为什么要把 acct 摘出 CDN**：2026-11-21 实测，经 ESA 回源的 **POST** 有
+~5–8% 直接 522（`proxy-status: esa; error=connection_timeout`），而 GET 会被
+ESA 自动重试，所以看起来「只有 MCP 偶尔挂」—— MCP 的工具调用全是 POST。
+直连源站 40/40 全部到达。静态资源是 GET，正是 CDN 能安全承担的那一类。
+
+**切换顺序**（顺序错了页面会白屏）：
+
+1. 先把 `cdn.xins.live` 在 ESA 里接好、源站装好这份 vhost 并 `nginx -t` 通过；
+2. 用 `CWQ_ASSET_BASE=https://cdn.xins.live/` 发布一次前端，确认页面与资源都正常；
+3. **最后**再把 `acct.xins.live` 的 DNS 从 CDN 改成直连源站的 A 记录。
+
+回退：第 2 步用 `CWQ_ASSET_BASE=/` 重发一次即可，vhost 留着无害。
+
 #### 静态资源托管在 OSS（源站一个字节都不出）
 
 ```bash
