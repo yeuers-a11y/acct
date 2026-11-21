@@ -187,6 +187,7 @@ import * as subjectApi from '@/api/subject'
 import { voucherPeriodCheck } from '@/api/voucher'
 import { useSessionStore } from '@/stores/session'
 import { failureText } from '@/utils/errorText'
+import { fmt } from '@/utils/format'
 import ConfirmDialog from '@/components/ConfirmDialog.vue'
 import SubjectChangeDialog from '@/components/SubjectChangeDialog.vue'
 import { Calendar, CircleCheck, Lock, Switch, Unlock, Warning } from '@element-plus/icons-vue'
@@ -800,7 +801,12 @@ async function doYearEnd() {
     await store.loadBooks()
     await store.loadPeriods()
     store.setYear(r.new_year)
-    ElMessage.success(`已追加 ${r.new_year} 年度（${r.first_period} 起 12 期），结转 ${r.carried_subjects} 个科目期初余额`)
+    // 利润没结转完时后端会**先补做结转损益、再重新生成结转本年利润** ——
+    // 多出来的那张凭证必须说出来，否则用户只看到「账上凭空多了两张凭证」。
+    const fixed = (r.uncarried_profit || []).length
+      ? `；利润没结转完（${r.uncarried_profit.map(x => `${x.code} ${x.name} ${fmt(x.amount)}`).join('、')}），已补做结转损益并重新生成结转本年利润凭证`
+      : ''
+    ElMessage.success(`已追加 ${r.new_year} 年度（${r.first_period} 起 12 期），结转 ${r.carried_subjects} 个科目期初余额${fixed}`)
   } catch (e) {
     // **统一走 failureText**：后端的 detail 有三种形态（纯字符串 / 结构化 /
     // 数组），取值逻辑收在一处（§4.5）—— 各地各写一遍就各会写错一遍。

@@ -446,6 +446,34 @@ def profit_leaf_subjects(db: Session, book_id: int, year: int) -> list[Subject]:
     return list(db.scalars(stmt.order_by(Subject.code)).all())
 
 
+def uncarried_profit_subjects(db: Session, book_id: int, year: int,
+                              period: Period) -> list[tuple[Subject, Decimal]]:
+    """年末还挂在损益科目上的余额 —— **利润没结转完的那部分**。
+
+    口径与结转损益是**同一个 helper**（``carry_forward_subjects``）：
+    只看**用户要结转**的末级损益科目。``carry_forward=False`` 的那些是
+    用户**故意关掉结转**的，余额挂着是设计如此，不算「没结转完」。
+
+    余额取**年末那一期**：损益科目的余额是**累计**的，任何一个月挂着的账
+    都会体现在年末余额上 —— 而年末余额非零就意味着那部分利润压根没进
+    本年利润，「结转本年利润」的金额也就少了这一块。
+
+    **含未记账**：结账前的口径要与执行时看到的一致（``batch_unclose`` 会把
+    凭证退回未记账）。
+    """
+    subjects = carry_forward_subjects(db, book_id, year)
+    if not subjects:
+        return []
+    eng = LedgerEngine.for_ledger(db, book_id)
+    fmap = eng.compute([s.id for s in subjects], period.ord)
+    out: list[tuple[Subject, Decimal]] = []
+    for s in subjects:
+        bal = fmap[s.id].closing
+        if abs(bal) > ZERO:
+            out.append((s, bal))
+    return out
+
+
 def current_accounting_year(db: Session, book: Book) -> int:
     """这个账套**当前在记的那一个会计年度**（审计 P2-5）。
 
@@ -2103,6 +2131,9 @@ def year_end_carry(db: Session, book: Book, user: SysUser,
     #    这张凭证必须落在本年最后一个月，若该期已结账则先解锁再补做 ——
     #    年度结转是一键动作，不该要求用户手动反结账一次。
     unlocked_for_carry = False
+    # 利润没结转完的部分（科目 + 余额）。没有「本年利润」科目时永远是空的
+    # —— 没有本年利润可结，补结转损益也就没有意义。
+    uncarried: list[tuple[Subject, Decimal]] = []
     # 本年利润认手工设定（``resolve_profit_subject``），与结转损益同一份口径 ——
     # 两处各认各的就会出现「结转用 A、年度结转冲平用 B」，本年利润永远冲不平。
     profit, _ = resolve_profit_subject(db, book.id, current_year)
@@ -2166,14 +2197,37 @@ def year_end_carry(db: Session, book: Book, user: SysUser,
         # 旧凭证那一笔 —— 本年利润冲不平、未分配利润错位，而借贷仍然平衡。
         stale = [v for v in _carry_forward_vouchers(db, last)
                  if _remark_matches(v.remark, f"{current_year}年 结转本年利润")]
+        # **利润没结转完**：年末还有损益挂在损益科目上，没进本年利润。
+        #
+        # 「结转本年利润」的金额是按**本年利润科目的余额**算的，而那笔余额
+        # 只包含**已经结转过来**的损益。没结转完的那部分压根没进本年利润，
+        # 于是这张凭证会**少结这一块** —— 留存收益反映不出真实累计利润
+        # （2026-11-21 生产核查：年末「结转本年利润」的金额与实际损益对不上）。
+        #
+        # 所以：**先补一次结转损益**，把它结进本年利润，再重新生成
+        # 「结转本年利润」。不补的话，这张凭证即使重新生成，金额照样是错的。
+        uncarried = uncarried_profit_subjects(db, book.id, current_year, last)
         # 没有旧凭证时，才需要用「当前余额是否为 0」决定要不要动手
         # （零余额年度不生成结转凭证）。有旧凭证则一定要删掉重做。
         bal = LedgerEngine.for_ledger(db, book.id).figures(profit.id, last.ord).closing
-        if bal != ZERO or stale:
+        if bal != ZERO or stale or uncarried:
             if last.locked:
                 batch_unclose(db, book.id, last, user, revert_posting=True, commit=False)
                 last = db.get(Period, last.id)
                 unlocked_for_carry = True
+            if uncarried:
+                # 补结转损益：按**期末累计余额**把年末还挂着的损益冲进本年利润。
+                # 损益科目的余额是累计的，所以 12 月这一张就能把全年挂着的
+                # 都带走 —— 不必逐月重做。
+                #
+                # 12 月此刻已解锁（上面 ``batch_unclose``），而
+                # ``carry_forward_profit`` 要的是「未结账的期间」，正好对上。
+                carry_forward_profit(db, book.id, last, user, commit=False)
+                # **必须换一个新引擎重算**：LedgerEngine 实例内记忆化，
+                # 补结转之前构造的实例拿到的仍是旧数。
+                bal = LedgerEngine.for_ledger(
+                    db, book.id, include_unposted=True).figures(
+                    profit.id, last.ord).closing
             # 重新结转是常规操作（改了 2026 的数再点一次年度结转），
             # 不删就会叠出第二张结转凭证，未分配利润凭空翻倍。
             if stale:
@@ -2365,21 +2419,37 @@ def year_end_carry(db: Session, book: Book, user: SysUser,
     mark_openings_ready(db, ensure_book_year(db, book, target_year),
                         OPENINGS_SOURCE_CARRY)
 
+    # **要留痕的两件事各自独立**：科目改名与「利润没结转完」可以同时发生，
+    # 用一个三元表达式就会丢掉其中一件。
+    after: dict = {}
+    if changes:
+        # **改名结转要留痕**：结完之后事后再看，「这笔钱为什么挂在
+        # 一个改过名字的科目上」只有这里说得清。清单本身也存一份，
+        # 免得只剩编码、看不出搬的是哪两个名字。
+        after["subject_changes"] = changes
+    if uncarried:
+        after["uncarried_profit"] = [{"code": s.code, "name": s.name,
+                                      "amount": str(amt)} for s, amt in uncarried]
     log(db, action="YEAR_END", entity="book", entity_id=book.id, user=user,
         book_id=book.id,
         detail=f"年度结转：{current_year} → {target_year}，"
                f"复制科目表 {copied} 条，结转 {count} 条期初余额"
+               + (f"；利润没结转完，补结转损益 "
+                  f"{'、'.join(s.code for s, _ in uncarried)}，"
+                  f"并重新生成结转本年利润凭证" if uncarried else "")
                + (f"；用户确认了 {len(changes)} 个改名科目的余额结转"
                   f"（{'、'.join(c['code'] for c in changes)}）" if changes else ""),
-        # **改名结转要留痕**：结完之后事后再看，「这笔钱为什么挂在
-        # 一个改过名字的科目上」只有这里说得清。清单本身也存一份，
-        # 免得只剩编码、看不出搬的是哪两个名字。
-        after={"subject_changes": changes} if changes else None)
+        after=after or None)
     if commit:
         db.commit()
     return {"book_id": book.id, "new_year": target_year, "carried_subjects": count,
             "copied_subjects": copied,
-            "first_period": first.code, "unlocked_for_carry": unlocked_for_carry}
+            "first_period": first.code, "unlocked_for_carry": unlocked_for_carry,
+            # **利润没结转完**：补了结转损益并重新生成了「结转本年利润」。
+            # 界面上要把这件事说出来 —— 用户看到的是「多了一张结转损益凭证」，
+            # 不说清楚就成了「系统偷偷改了我的账」。
+            "uncarried_profit": [{"code": s.code, "name": s.name,
+                                  "amount": str(amt)} for s, amt in uncarried]}
 
 
 def ensure_periods(db: Session, book: Book, year: int) -> list[Period]:
