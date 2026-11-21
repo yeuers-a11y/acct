@@ -110,6 +110,25 @@ def test_补结转只补一次_再次年度结转不重复(
     assert _retained_opening_2027(db, book) == Decimal("-1500")
 
 
+def test_未记账的损益也算没结转完(
+        db, book, periods, subjects, admin_user, make_voucher):
+    """**含未记账**：结转损益本来就按含未记账的口径取余额，判定要跟它一致。
+
+    只看已记账的话，一张还没记账的损益会被判成「年末是平的」→ 不补结转，
+    而结转损益自己却会把那笔结进去 —— 两边口径一分叉，判定和执行就各说各话。
+    """
+    make_voucher("2026-12-10", dr=[("1002", 500, "x")],
+                 cr=[("5001", 500, "x")], posted=False)
+    _close_year_raw(db, book)
+
+    result = year_end_carry(db, book, admin_user)
+
+    assert [row["code"] for row in result["uncarried_profit"]] == ["5001"]
+    dec = _ord(db, book, 2026, 12)
+    assert _closing(db, book, _sid(subjects, "5001"), dec) == Decimal("0")
+    assert _retained_opening_2027(db, book) == Decimal("-500")
+
+
 def test_正常年份不做多余动作(
         db, book, periods, subjects, admin_user, make_voucher):
     """每月都结转过损益的年份：年末损益是平的，年度结转不补任何东西。"""

@@ -464,7 +464,7 @@ def uncarried_profit_subjects(db: Session, book_id: int, year: int,
     subjects = carry_forward_subjects(db, book_id, year)
     if not subjects:
         return []
-    eng = LedgerEngine.for_ledger(db, book_id)
+    eng = LedgerEngine.for_ledger(db, book_id, include_unposted=True)
     fmap = eng.compute([s.id for s in subjects], period.ord)
     out: list[tuple[Subject, Decimal]] = []
     for s in subjects:
