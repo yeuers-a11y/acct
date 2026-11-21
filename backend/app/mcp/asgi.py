@@ -162,7 +162,7 @@ class McpAuthMiddleware:
             # 限流：**令牌永不过期 ⇒ 泄漏窗口是无限的** ⇒ 吊销是唯一的事后
             # 手段，限流是唯一能压住「被拿去批量导出」的**事前**手段。
             # 放在令牌校验之后 —— 先确认这个令牌是真的，再去数它用了几次。
-            check_rate_limit(principal.token_id)
+            check_rate_limit(principal.user_id)
             # ``last_used_at`` 让管理员能看出哪些令牌是僵尸、哪些还在被用。
             # 每次调用都更新它 —— 这是「永不过期」这条产品决定的主要观测手段。
             db.commit()

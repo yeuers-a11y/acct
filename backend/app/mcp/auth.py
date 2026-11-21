@@ -108,28 +108,15 @@ _RATE_STATE: dict[tuple[str, int], tuple[datetime, int]] = {}
 _RATE_LOCK = threading.Lock()
 
 
-def _token_owner_id(token_id: int) -> Optional[int]:
-    """令牌 → 所属用户。计数按用户走，所以这里要把令牌换成用户。
-
-    **一次主键查询**（限流本来就要每次调用前判一次，多这一次索引查找
-    不改变量级）。查不到时返回 None —— 调用方退回按令牌计数，不因为
-    「查不到归属」就放行。
-    """
-    from app.core.db import SessionLocal
-    from sqlalchemy.exc import SQLAlchemyError
-
-    try:
-        with SessionLocal() as db:
-            return db.scalar(select(McpToken.user_id).where(McpToken.id == token_id))
-    except SQLAlchemyError:
-        return None
-
-
-def check_rate_limit(token_id: int, limit: Optional[int] = None) -> None:
+def check_rate_limit(user_id: int, limit: Optional[int] = None) -> None:
     """每小时调用次数上限。超了抛 ``McpRateLimited``。
 
     **计数键是用户**（同一个用户的所有令牌共用一个桶），见 ``_RATE_STATE``
-    上面的说明。拿不到令牌的归属时退回按令牌计数（更保守，不会误杀）。
+    上面的说明。传进来的是**已经解析好的** user_id（``McpPrincipal.user_id``，
+    就是 ``verify_token`` 查出来的 ``mcp_token.user_id``），所以这里不再
+    回查令牌归属 —— 以前那次回查要另开一个会话、另借一条 PG 连接，而鉴权
+    本身已经开着一条；池里只剩一条空闲时，新请求就必然卡满 ``pool_timeout``
+    或被判成 401（2026-11-21 审查，见 ``asgi._verify``）。
 
     窗口按**自然小时**对齐（``now`` 截断到整点）。固定窗口比滑动窗口便宜
     得多，而这里要的只是「一小时里别超过 N 次」这个量级的判断。
@@ -139,8 +126,7 @@ def check_rate_limit(token_id: int, limit: Optional[int] = None) -> None:
         return
     now = now_utc()
     window = now.replace(minute=0, second=0, microsecond=0)
-    owner = _token_owner_id(token_id)
-    key = ("user", owner) if owner is not None else ("token", token_id)
+    key = ("user", user_id)
     with _RATE_LOCK:
         start, count = _RATE_STATE.get(key, (window, 0))
         if start != window:
@@ -154,11 +140,9 @@ def check_rate_limit(token_id: int, limit: Optional[int] = None) -> None:
         for stale_key in stale:
             _RATE_STATE.pop(stale_key, None)
     if count > limit:
-        # 文案必须跟着**实际的桶键**走：键是用户时换令牌不换桶，说成
-        # 「该令牌」会把人引向「换一枚令牌就好了」这个无效处置。
-        who = "该用户" if key[0] == "user" else "该令牌"
+        # 桶键恒为用户：换一枚令牌不换桶，所以文案只能是「该用户」。
         raise McpRateLimited(
-            f"{who}本小时的调用次数已超过上限（{limit} 次），请稍后再试")
+            f"该用户本小时的调用次数已超过上限（{limit} 次），请稍后再试")
 
 
 def reset_rate_limits() -> None:

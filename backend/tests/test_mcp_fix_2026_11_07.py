@@ -107,22 +107,17 @@ def test_pure_rotate_rejects_revoked_and_disabled_token():
         assert row.grace_until is None
 
 
-def test_pure_rate_limit_message_matches_bucket(monkeypatch):
-    """F49：文案跟实际桶键走 —— 按用户计数时不能说「该令牌」。"""
-    monkeypatch.setattr(mcp_auth, "_token_owner_id", lambda token_id: 42)
-    mcp_auth.reset_rate_limits()
-    mcp_auth.check_rate_limit(1, limit=1)
-    with pytest.raises(mcp_auth.McpRateLimited) as user_exc:
-        mcp_auth.check_rate_limit(1, limit=1)
-    assert "该用户" in user_exc.value.message
+def test_pure_rate_limit_message_matches_bucket():
+    """F49：文案跟实际桶键走 —— 按用户计数时不能说「该令牌」。
 
-    # 查不到归属时退回按令牌计数，文案也要跟着变。
-    monkeypatch.setattr(mcp_auth, "_token_owner_id", lambda token_id: None)
+    2026-11-21 起桶键恒为用户（限流不再回查令牌归属，见
+    ``check_rate_limit`` 的说明），所以只有「该用户」这一种文案。
+    """
     mcp_auth.reset_rate_limits()
-    mcp_auth.check_rate_limit(2, limit=1)
-    with pytest.raises(mcp_auth.McpRateLimited) as token_exc:
-        mcp_auth.check_rate_limit(2, limit=1)
-    assert "该令牌" in token_exc.value.message
+    mcp_auth.check_rate_limit(42, limit=1)
+    with pytest.raises(mcp_auth.McpRateLimited) as user_exc:
+        mcp_auth.check_rate_limit(42, limit=1)
+    assert "该用户" in user_exc.value.message
     mcp_auth.reset_rate_limits()
 
 
