@@ -254,6 +254,10 @@ def test_pure_tool_context_audits_on_independent_session(monkeypatch):
     assert audit.commits == 1 and audit.closed
     assert len(audited) == 1 and audited[0][0] is audit
     assert audited[0][1]["tool"] == "search_vouchers"
+    # 失败那次也要有痕迹：错误码 + 耗时。没有错误码时，「失败」与
+    # 「本来就不返回条数」在审计里长得一样。
+    assert audited[0][1]["error_code"] == "internal_error"
+    assert audited[0][1]["elapsed_ms"] is not None
 
 
 # ===================================================================== 数据库
@@ -335,6 +339,9 @@ def test_工具查询超时后独立会话仍写下读取审计(admin_user, db, 
                                AuditLog.user_id == admin_user.id))
     assert row is not None, "工具失败后审计被吞掉了"
     assert row.after["tool"] == "search_vouchers"
+    assert row.after["ok"] is False
+    assert row.after["error_code"] == "query_timeout"
+    assert row.after["elapsed_ms"] is not None
 
 
 def _bank_account(db, book) -> Subject:

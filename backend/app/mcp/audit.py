@@ -10,7 +10,7 @@
 
 **只记标识与结果，不记数据本体。**
 形态参照 ``app/plugins/audit.py``：记 token / 用户 / 账套 / 工具名 / 关键
-入参 / 结果行数 / 耗时。**不记返回的金额、科目名、凭证内容** ——
+入参 / 结果行数 / 耗时 / 成功与否与错误码。**不记返回的金额、科目名、凭证内容** ——
 审计表会被备份、被运维看，而 MCP 拉回来的正是账套数据本身。
 
 写审计用独立提交（``app/plugins/audit.py`` 的 ``failure`` 同样如此），
@@ -90,10 +90,16 @@ def _safe_args(args: Optional[dict]) -> dict:
 def log_read(db: Session, *, principal: McpPrincipal, tool: str,
              book_id: Optional[int] = None, args: Optional[dict] = None,
              result_count: Optional[int] = None,
-             elapsed_ms: Optional[int] = None) -> None:
+             elapsed_ms: Optional[int] = None,
+             error_code: Optional[str] = None) -> None:
     """记一条 MCP 读取审计。
 
     ``mcp_audit_reads`` 关掉时**什么都不做**（连事务都不开）。
+
+    ``error_code`` 是失败那次调用回给 agent 的 ``error.code``；``None``
+    表示这次成功了。审计里落成 ``ok`` + ``error_code`` 两个字段 ——
+    「哪个工具在什么错误上反复失败」是改工具面时最硬的依据，而此前
+    失败与否在审计里看不出来（``result_count`` 缺省也可能是一次正常的结果）。
     """
     if not settings.mcp_audit_reads:
         return
@@ -104,10 +110,13 @@ def log_read(db: Session, *, principal: McpPrincipal, tool: str,
     after = {
         "tool": tool,
         "book_id": book_id,
+        "ok": error_code is None,
         "result_count": result_count,
         "elapsed_ms": elapsed_ms,
         "args": _safe_args(args),
     }
+    if error_code is not None:
+        after["error_code"] = error_code
     audit_log(
         db,
         action=_WRITE_ACTION.get(tool, "mcp.read"),

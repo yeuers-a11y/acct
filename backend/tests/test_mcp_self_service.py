@@ -508,6 +508,8 @@ def test_删掉之后读取审计仍然查得到(client, plain_user, plain_auth,
         AuditLog.action == "mcp.read",
         AuditLog.user_id == plain_user.id)).all()
     assert reads, "读取审计随令牌行一起没了 —— 那才是真正丢掉的取证线索"
+    assert all(r.after.get("ok") is True for r in reads), \
+        "成功那次的审计没记 ok —— 失败与成功在审计里就分不开了"
     assert any(str(body["id"]) in (r.entity_id or "") for r in reads), \
         "读取审计里没有 token_id —— 删掉之后就对不上是哪一枚密钥了"
 

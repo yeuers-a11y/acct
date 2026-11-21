@@ -48,7 +48,7 @@ from app.core.db import SessionLocal
 from app.mcp.audit import Timer, log_read
 from app.mcp.artifacts import maybe_spill
 from app.mcp.auth import McpPrincipal, require_book_access
-from app.mcp.errors import McpAuthError, McpNotFoundError, to_mcp_error
+from app.mcp.errors import McpAuthError, McpError, McpNotFoundError, to_mcp_error
 
 log = logging.getLogger("cwq")
 
@@ -234,6 +234,14 @@ class ToolContext:
     args: dict = field(default_factory=dict)
     result_count: Optional[int] = None
     elapsed_ms: Optional[int] = None
+    #: 这次调用没成功时的错误码（与回给 agent 的 ``error.code`` 同一个）。
+    #: 审计靠它回答「哪个工具在什么错误上反复失败」—— 没有它，失败与
+    #: 「本来就不返回条数」在审计里长得一样。
+    error_code: Optional[str] = None
+    #: 失败那次**已经转换好**的错误。``mcp_tool`` 直接复用它回给 agent，
+    #: 不再转换第二遍 —— ``to_mcp_error`` 对内部错误会 ``log.exception``
+    #: 打一次完整栈，转两遍就是同一次失败打两遍。
+    mcp_error: Optional[McpError] = None
 
     def count(self, n: Optional[int]) -> None:
         """记下这次调用返回了多少行（写进审计）。"""
@@ -305,10 +313,23 @@ def tool_context(ctx: Optional[Context], *, tool_name: str,
     db = SessionLocal()
     tc = ToolContext(db=db, principal=principal, request_id=request_id,
                      tool_name=tool_name, args=dict(args or {}))
+    timer = Timer()
     try:
         _apply_statement_timeout(db)
         yield tc
+    except BaseException as exc:
+        # 失败也必须在审计里看得出来。只记**错误码**，不记异常原文：
+        # 原文里会夹带 PG 的表名、约束名与重复键的值（见 app/mcp/errors.py）。
+        # 非 Exception（客户端中途断开带来的取消异常）没有错误码可言，
+        # 单独记 cancelled —— 否则它会被当成一次成功。
+        if isinstance(exc, Exception):
+            tc.mcp_error = to_mcp_error(exc, request_id=request_id)
+            tc.error_code = tc.mcp_error.code
+        else:
+            tc.error_code = "cancelled"
+        raise
     finally:
+        tc.elapsed_ms = timer.elapsed_ms
         # 工具只读，什么都不该提交；**先回滚再关闭业务会话**。查询在库层
         # 失败时（例如语句超时）PG 已把事务置为 aborted，回滚把连接恢复
         # 干净，也保证审计拿不到一个可提交的业务事务。
@@ -335,6 +356,7 @@ def tool_context(ctx: Optional[Context], *, tool_name: str,
                         args=tc.args,
                         result_count=tc.result_count,
                         elapsed_ms=tc.elapsed_ms,
+                        error_code=tc.error_code,
                     )
             except Exception:  # pragma: no cover - 审计不该拖垮业务
                 log.exception("MCP 读取审计写入失败 rid=%s tool=%s",
@@ -503,7 +525,7 @@ def mcp_tool(*, name: str, description: str = ""):
         def wrapper(*args, **kwargs):
             ctx = _pick_context(args, kwargs)
             request_id = request_id_of(ctx)
-            timer = Timer()
+            tc = None
             try:
                 with tool_context(ctx, tool_name=name, args=_call_args(kwargs)) as tc:
                     _state.tc = tc
@@ -520,10 +542,12 @@ def mcp_tool(*, name: str, description: str = ""):
                     except Exception:  # 落盘失败不该把一次成功的查询变成错误
                         log.warning("MCP 大结果落文件失败（保持内联返回）",
                                     exc_info=True)
-                    tc.elapsed_ms = timer.elapsed_ms
                     return result
             except Exception as exc:
-                error = to_mcp_error(exc, request_id=request_id)
+                # ``tool_context`` 为了把错误码写进审计已经转换过一次，这里
+                # 直接复用：再转一遍会让一次内部错误在日志里打两遍完整栈。
+                error = ((tc.mcp_error if tc is not None else None)
+                         or to_mcp_error(exc, request_id=request_id))
                 log.info("MCP 工具失败 rid=%s tool=%s code=%s",
                          request_id, name, error.code)
                 return error.to_result(output_model)
