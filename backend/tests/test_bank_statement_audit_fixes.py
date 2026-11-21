@@ -404,11 +404,12 @@ def test_F30_重解析同日同额同向两行不再整次拒绝(db, book, admin
     assert fresh.matched_voucher_id == voucher.id
 
 
-def test_F31_跨年度同一账户重复上传被拒(db, book, admin_user, store):
+def test_F31_跨年度同一账户重复上传只忽略重复流水(db, book, admin_user, store):
+    """科目编码跨年对得上 —— 第二年再传同一份，不建第二份、不再收一遍。"""
     from app.accounting.years import copy_chart, ensure_book_year
 
     cash26 = _add_cash(db, book)
-    _upload(db, book, admin_user, cash26)
+    first = _upload(db, book, admin_user, cash26)
     db.commit()
     ensure_book_year(db, book, 2027)
     copy_chart(db, book.id, book.start_year, 2027)
@@ -418,9 +419,11 @@ def test_F31_跨年度同一账户重复上传被拒(db, book, admin_user, store
         Subject.code == "100201"))
     assert cash27 is not None
 
-    with pytest.raises(ValueError) as excinfo:
-        _upload(db, book, admin_user, cash27, name="招商9月-再传.xlsx")
-    assert "已经有一份对账单" in str(excinfo.value)
+    again = _upload(db, book, admin_user, cash27, name="招商9月-再传.xlsx")
+    assert again["id"] == first["id"]
+    assert again["duplicates_ignored"] == first["row_count"]
+    assert len(db.scalars(select(BankStatement).where(
+        BankStatement.book_id == book.id)).all()) == 1
 
 
 def test_F35_并发撞唯一约束给人话且不留孤儿原件(db, book, admin_user, store, monkeypatch):
@@ -429,9 +432,11 @@ def test_F35_并发撞唯一约束给人话且不留孤儿原件(db, book, admin
     db.commit()
     before = {p for p in pathlib.Path(store).rglob("*") if p.is_file()}
 
-    # 模拟「两个请求同时过了 _guard_duplicate 的普通查询」：守卫这一次放行，
-    # 让后一个 INSERT 真的去撞 uq_bank_statement_book_subject_period。
-    monkeypatch.setattr(service, "_guard_duplicate", lambda *a, **k: None)
+    # 模拟「两个请求同时过了普通查询」：前缀查询全部放行，让后一个
+    # INSERT 真的去撞 uq_bank_statement_book_subject_period。
+    monkeypatch.setattr(service, "_existing_statement", lambda *a, **k: None)
+    monkeypatch.setattr(service, "_drop_known_rows",
+                        lambda db_, book_id, subject_id, rows: (list(rows), None))
     with pytest.raises(ValueError) as excinfo:
         _upload(db, book, admin_user, cash, name="招商9月-并发.xlsx")
     message = str(excinfo.value)

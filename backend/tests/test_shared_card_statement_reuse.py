@@ -63,7 +63,6 @@ def _upload(client, auth, book, cash, name="cmb_csv.xlsx"):
 def test_科目属于共享卡时上传同时登记到卡(client, auth, db, book, cash, store, monkeypatch):
     card = _card(book, cash.code)
     monkeypatch.setattr(api.shared_cards, "card_for_subject", lambda *a, **k: card)
-    monkeypatch.setattr(api.shared_cards, "overlapping_statement", lambda *a, **k: None)
     seen = {}
 
     def _register(user_id, card_id, **kwargs):
@@ -82,26 +81,28 @@ def test_科目属于共享卡时上传同时登记到卡(client, auth, db, book
     assert seen["data"] == (FIXTURES / "cmb_csv.xlsx").read_bytes()
 
 
-def test_卡上已有这一期时挡下再次上传(client, auth, db, book, cash, store, monkeypatch):
+def test_卡上已有这一期时照常上传_卡那边按重复忽略(client, auth, db, book, cash, store,
+                                             monkeypatch):
+    """卡上已有这一期不再挡住宿主上传 —— 重复的那一份由卡自己忽略。"""
     card = _card(book, cash.code)
     monkeypatch.setattr(api.shared_cards, "card_for_subject", lambda *a, **k: card)
-    monkeypatch.setattr(api.shared_cards, "overlapping_statement", lambda *a, **k: {
-        "filename": "9月.xlsx", "period_start": "2026-09-01", "period_end": "2026-09-30",
-    })
+    seen = {}
 
-    def _should_not_run(*a, **k):
-        raise AssertionError("卡上已经有这一期，不该再登记一次")
+    def _register(user_id, card_id, **kwargs):
+        seen.update(kwargs, card_id=card_id)
+        return {"duplicate": True}
 
-    monkeypatch.setattr(api.shared_cards, "register_statement", _should_not_run)
+    monkeypatch.setattr(api.shared_cards, "register_statement", _register)
 
     r = _upload(client, auth, book, cash)
 
-    assert r.status_code == 400
-    assert "不要传两遍" in r.json()["detail"]
-    # **本账套那一份也没有落库** —— 挡在解析之后、落库之前。
+    assert r.status_code == 201, r.text
+    assert r.json()["shared_card"]["synced"] is True
+    assert seen["card_id"] == card["id"]
+    # 本账套这一份照常落库：页面不再被卡上那一份挡住。
     from app.models import BankStatement
-    assert db.scalars(select(BankStatement).where(
-        BankStatement.book_id == book.id)).all() == []
+    assert len(db.scalars(select(BankStatement).where(
+        BankStatement.book_id == book.id)).all()) == 1
 
 
 def test_登记失败不回滚宿主那一份(client, auth, db, book, cash, store, monkeypatch):
@@ -109,7 +110,6 @@ def test_登记失败不回滚宿主那一份(client, auth, db, book, cash, stor
 
     card = _card(book, cash.code)
     monkeypatch.setattr(api.shared_cards, "card_for_subject", lambda *a, **k: card)
-    monkeypatch.setattr(api.shared_cards, "overlapping_statement", lambda *a, **k: None)
 
     def _boom(*a, **k):
         raise PluginError("PLUGIN_ERROR", "插件写不进去", 500)
@@ -165,7 +165,6 @@ def test_查不到卡上有什么时也放行上传(client, auth, db, book, cash
     def _boom(*a, **k):
         raise PluginError("PLUGIN_TIMEOUT", "共享卡服务超时", 504)
 
-    monkeypatch.setattr(api.shared_cards, "overlapping_statement", _boom)
     monkeypatch.setattr(api.shared_cards, "register_statement", _boom)
 
     r = _upload(client, auth, book, cash)

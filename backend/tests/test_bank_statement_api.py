@@ -130,11 +130,15 @@ def test_上传时要选现金科目(client, auth, book, cash, store):
     assert r.status_code == 422, r.text
 
 
-def test_重复上传被拒(client, auth, book, cash, store):
-    assert _upload(client, auth, book, cash).status_code == 201
+def test_重复上传只忽略重复流水(client, auth, book, cash, store):
+    """同一份对账单传第二遍：**不报错**，重复的流水忽略。"""
+    first = _upload(client, auth, book, cash).json()
     r = _upload(client, auth, book, cash)
-    assert r.status_code == 400
-    assert "已经有一份对账单" in r.json()["detail"]
+    assert r.status_code == 201, r.text
+    body = r.json()
+    assert body["id"] == first["id"]
+    assert body["duplicates_ignored"] == first["row_count"]
+    assert body["rows_received"] == first["row_count"]
 
 
 def test_只读账号不能上传(client, db, book, cash, store, plain_auth):

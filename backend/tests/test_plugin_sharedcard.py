@@ -672,14 +672,21 @@ def test_存储落在成员账套_不是碰巧排第一的那本(shared, client,
     assert uploaded["book_id"] in member_ids
 
 
-def test_同卡同期重复上传被拒(shared, client, auth, loaded, cash_subjects):
-    """同一份流水传两遍就是记两遍账 —— 这道拦截是硬拦。"""
+def test_同卡同期重复上传按重复忽略(shared, client, auth, loaded, cash_subjects):
+    """同一份流水传第二遍不再报错：返回卡上那一份，流水不再收一遍。"""
     data = (FIXTURES / SAMPLE).read_bytes()
     again = client.post(shared + f"/cards/{loaded['card_id']}/statements", headers=auth,
                         params={"book_id": cash_subjects[0]["book"].id},
                         files={"files": (SAMPLE, data, "application/octet-stream")})
-    assert again.status_code == 422
-    assert "已经有一份对账单" in again.json()["detail"]
+    assert again.status_code == 200, again.text
+    body = again.json()
+    assert body["duplicate"] is True
+    assert body["statement_id"] == loaded["stmt_id"]
+    assert body["rows"] == 5
+    assert body["rows_received"] == 5
+    listed = _json(client.get(
+        shared + f"/cards/{loaded['card_id']}/statements", headers=auth))["statements"]
+    assert len(listed) == 1, "卡上还是只有那一份对账单"
 
 
 def test_未归属的行进复核队列(shared, client, auth, loaded):

@@ -78,12 +78,13 @@ def _register_with_card(user: SysUser, request: Request, card: dict,
     """
     rid = getattr(request.state, "request_id", "-")
     try:
-        shared_cards.register_statement(
+        registered = shared_cards.register_statement(
             user.id, int(card["id"]), book_id=book_id,
             filename=filename, data=data, request_id=rid)
     except PluginError as exc:
         if "已经有一份对账单" in (exc.message or ""):
-            # 卡里已经有这一期了 —— 正是想要的结果（并发上传同一期）。
+            # 卡里已经有这一期了 —— 正是想要的结果（并发上传同一期，
+            # 或插件还是 2.9.10 那种「重复就报错」的老口径）。
             return {"id": card.get("id"), "name": card.get("name") or "",
                     "synced": True, "message": "这张卡已经有这一期的对账单"}
         log.warning("共享卡登记失败 card=%s rid=%s: %s", card.get("id"), rid, exc)
@@ -91,6 +92,10 @@ def _register_with_card(user: SysUser, request: Request, card: dict,
                 "synced": False,
                 "message": f"已上传到本账套，但没有登记到共享卡（{exc.message}）；"
                            "可以到共享卡对账里重新上传一次"}
+    if (registered or {}).get("duplicate"):
+        # 2.9.11 起插件把重复上传当成功返回：卡上那一份原样留着。
+        return {"id": card.get("id"), "name": card.get("name") or "",
+                "synced": True, "message": "这张卡已经有这一期的对账单"}
     return {"id": card.get("id"), "name": card.get("name") or "",
             "synced": True, "message": "已同时登记到这张共享卡"}
 
@@ -197,8 +202,8 @@ def upload_statement(
     1002 下面有好几个子科目时，选哪个就是这份流水记到哪个账户上。
 
     **科目登记在共享卡上时，这份原件同时登记到那张卡**：卡只有一份对账单，
-    B 账套那一页和共享卡都不该再传第二遍。卡里已经有这一期时**直接挡下**，
-    因为「同一份流水传两遍」正是要消掉的那件事。
+    已经有一期时插件那边会把它当重复、不再收第二份（``shared_card.synced``
+    仍然为真）。宿主这一边重复的流水也按行忽略，不挡上传。
     """
     try:
         data = read_upload(file, label="对账单文件")
@@ -208,8 +213,7 @@ def upload_statement(
     card = _card_for(db, user, book.id, account_subject_id)
     try:
         result = service.upload_statement(
-            db, book.id, user, filename, data, account_subject_id,
-            period_guard=_card_period_guard(user, book, card))
+            db, book.id, user, filename, data, account_subject_id)
         db.commit()
     except service.StatementParseError as exc:
         # 解析失败时 service 已经把原件与 FAILED 台账记录放进当前事务；
@@ -231,30 +235,6 @@ def upload_statement(
         result["shared_card"] = _register_with_card(
             user, request, card, book.id, filename, data)
     return result
-
-
-def _card_period_guard(user: SysUser, book: Book, card: Optional[dict]):
-    """上传前的闸：这张卡这一期已经有对账单了就不再收。"""
-    if card is None:
-        return None
-
-    def guard(period_start, period_end):
-        try:
-            hit = shared_cards.overlapping_statement(
-                user.id, int(card["id"]), period_start, period_end)
-        except PluginError:
-            # 查不到卡上有什么，就「放行」——这是宿主自己的上传，卡那边
-            # 登记失败会在返回体里说（synced=false），不该因为它 500。
-            return
-        if hit:
-            raise ValueError(
-                f"这张共享卡（{card.get('name') or card.get('id')}）在 "
-                f"{hit.get('period_start') or '?'} ~ {hit.get('period_end') or '?'} "
-                f"已经有对账单了（{hit.get('filename') or ''}）—— 同一份流水不要传两遍，"
-                f"「{book.name}」这一页会直接引用卡上的那一份。")
-
-    return guard
-
 
 @router.get("/suspicious-vouchers")
 def get_suspicious_vouchers(request: Request, book: Book = Depends(get_my_book),

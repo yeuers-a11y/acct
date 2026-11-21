@@ -357,11 +357,13 @@ export default function createSharedCard(host) {
         await loadStatements()
         await openCard(card.value.id)
         const notes = []
+        if (body.duplicate) notes.push(`这份对账单已经传过了（${body.rows_received} 行都在卡上），重复的流水已忽略`)
         if (body.via_ocr) notes.push('这份是 OCR 认出来的（正文离开过本机），OCR 是识别、会认错字')
         if (body.via_merge) notes.push('这份由文字层与 OCR 合并而成，两路认得不一样的地方已列出')
         if ((body.diagnosis || []).length) notes.push('解析诊断：' + body.diagnosis.join('；'))
+        say(body.duplicate ? notes[0] : '对账单已上传并解析', 'ok')
         return body
-      }, '对账单已上传并解析')
+      })
 
 
 

@@ -23,6 +23,7 @@ import logging
 import os
 import re
 import tempfile
+from collections import Counter
 from datetime import date, timedelta
 from decimal import Decimal
 from typing import Any, Iterable, Optional
@@ -33,7 +34,14 @@ from sqlalchemy.orm import Session
 
 from app.accounting import vouchers as voucher_service
 from app.accounting.util import find_period, money
-from app.bankstatement import allocate, formats, matching, semantics, storage
+from app.bankstatement import (
+    allocate,
+    formats,
+    fundline,
+    matching,
+    semantics,
+    storage,
+)
 from app.models import (
     BankStatement,
     BankStatementConfig,
@@ -835,81 +843,181 @@ def _store_rows(db: Session, statement: BankStatement,
         BankStatementRow.statement_id == statement.id))
     pending: list[tuple[BankStatementRow, list[BankStatementRowSubject]]] = []
     for row in parsed.rows:
-        subject_id, plan_status = _rule_subject(rules, row)
-        status = STATUS_OPEN
-        if row.problems and any("方向未知" in p for p in row.problems):
-            # 方向都认不出来，这一行既不能制证也不能被发票匹配 ——
-            # 但它**必须在库里**：用户看到「有 1 行认不出方向」才知道
-            # 有笔钱没对上。标成 NONE（不是 PENDING）是为了让界面把它
-            # 归到「先定方向」而不是「先定科目」那两类里。
-            plan_status = PLAN_NONE
         old = (carry or {}).get(row.seq)
-        children: list[BankStatementRowSubject] = []
-        if old is not None:
-            # 搬回去：凭证、发票占用、忽略状态、对方科目（连金额一起搬）。
-            status = old.status
-            plan_status = old.plan_status
-            children = list(old_children.get(old.id) or [])
-        elif subject_id and row.amount is not None and row.amount > 0:
-            # 规则命中的行：一条子表行，金额就是这一行的流水金额。
-            #
-            # **金额为 0 / 未知的行不给建子表行** —— 子表有 ``amount > 0``
-            # 的 CHECK，而 0 金额的行压根进不了制证（库层
-            # ``ck_entry_amount_nonzero`` 也会挡）。这种行标成 NONE：
-            # 它等的是「金额」，不是「对方科目」。
-            children = [BankStatementRowSubject(
-                subject_id=subject_id, amount=row.amount,
-                source=PLAN_RULE, sort_no=1)]
-        elif subject_id:
-            plan_status = PLAN_NONE
-        new_row = BankStatementRow(
-            statement_id=statement.id,
-            book_id=statement.book_id,
-            seq=row.seq,
-            tx_date=row.tx_date,
-            tx_time=row.tx_time,
-            direction=row.direction,
-            amount=row.amount,
-            balance=row.balance,
-            summary=row.summary,
-            purpose=row.purpose,
-            counterparty_name=row.counterparty_name,
-            counterparty_account=row.counterparty_account,
-            extra=dict(row.extra or {}),
-            status=status,
-            matched_voucher_id=(old.matched_voucher_id if old is not None else None),
-            matched_invoice_record_id=(
-                old.matched_invoice_record_id if old is not None else None),
-            # 人工判过的「待复核候选」与「不是同一笔」也要跟着走 ——
-            # 否则重解析会把用户刚做出的判断抹掉，那张被否过的凭证
-            # 下次重算又冒出来（F26）。
-            review_voucher_id=(old.review_voucher_id if old is not None else None),
-            rejected_voucher_ids=(
-                list(old.rejected_voucher_ids or []) if old is not None else []),
-            plan_status=plan_status,
-            problems=list(row.problems or []),
-        )
+        new_row, children = _build_row(
+            statement, row, rules, row.seq, old,
+            old_children.get(old.id) if old is not None else None)
         db.add(new_row)
         pending.append((new_row, children))
     db.flush()
-    # 子表行要等父行拿到 id 才建得出来。
+    _attach_children(pending)
+
+
+def _build_row(statement: BankStatement, row: semantics.StatementRow,
+               rules: list[BankStatementRule], seq: int,
+               old: Optional[BankStatementRow] = None,
+               children: Optional[list[BankStatementRowSubject]] = None
+               ) -> tuple[BankStatementRow, list[BankStatementRowSubject]]:
+    """一条解析行 → 库里的行（连同它的对方科目）。
+
+    ``old`` 是重新解析时要对回去的那一行：凭证、发票占用、用户点过的状态
+    与对方科目都跟着旧行走。
+    """
+    subject_id, plan_status = _rule_subject(rules, row)
+    status = STATUS_OPEN
+    if row.problems and any("方向未知" in p for p in row.problems):
+        # 方向都认不出来，这一行既不能制证也不能被发票匹配 ——
+        # 但它**必须在库里**：用户看到「有 1 行认不出方向」才知道
+        # 有笔钱没对上。标成 NONE（不是 PENDING）是为了让界面把它
+        # 归到「先定方向」而不是「先定科目」那两类里。
+        plan_status = PLAN_NONE
+    children = list(children or [])
+    if old is not None:
+        # 搬回去：凭证、发票占用、忽略状态、对方科目（连金额一起搬）。
+        status = old.status
+        plan_status = old.plan_status
+    elif subject_id and row.amount is not None and row.amount > 0:
+        # 规则命中的行：一条子表行，金额就是这一行的流水金额。
+        #
+        # **金额为 0 / 未知的行不给建子表行** —— 子表有 ``amount > 0``
+        # 的 CHECK，而 0 金额的行压根进不了制证（库层
+        # ``ck_entry_amount_nonzero`` 也会挡）。这种行标成 NONE：
+        # 它等的是「金额」，不是「对方科目」。
+        children = [BankStatementRowSubject(
+            subject_id=subject_id, amount=row.amount,
+            source=PLAN_RULE, sort_no=1)]
+    elif subject_id:
+        plan_status = PLAN_NONE
+    new_row = BankStatementRow(
+        statement_id=statement.id,
+        book_id=statement.book_id,
+        seq=seq,
+        tx_date=row.tx_date,
+        tx_time=row.tx_time,
+        direction=row.direction,
+        amount=row.amount,
+        balance=row.balance,
+        summary=row.summary,
+        purpose=row.purpose,
+        counterparty_name=row.counterparty_name,
+        counterparty_account=row.counterparty_account,
+        extra=dict(row.extra or {}),
+        status=status,
+        matched_voucher_id=(old.matched_voucher_id if old is not None else None),
+        matched_invoice_record_id=(
+            old.matched_invoice_record_id if old is not None else None),
+        # 人工判过的「待复核候选」与「不是同一笔」也要跟着走 ——
+        # 否则重解析会把用户刚做出的判断抹掉，那张被否过的凭证
+        # 下次重算又冒出来（F26）。
+        review_voucher_id=(old.review_voucher_id if old is not None else None),
+        rejected_voucher_ids=(
+            list(old.rejected_voucher_ids or []) if old is not None else []),
+        plan_status=plan_status,
+        problems=list(row.problems or []),
+    )
+    return new_row, children
+
+
+def _attach_children(pending: list[tuple[BankStatementRow,
+                                         list[BankStatementRowSubject]]]) -> None:
+    """子表行要等父行拿到 id 才建得出来。"""
     for new_row, children in pending:
         for index, child in enumerate(children, start=1):
             new_row.plan_subjects.append(BankStatementRowSubject(
                 subject_id=child.subject_id, amount=child.amount,
                 source=child.source, sort_no=index))
+
+
+def _append_rows(db: Session, statement: BankStatement,
+                 rows: list[semantics.StatementRow], rules: list[BankStatementRule],
+                 ) -> None:
+    """把新解析出来的、账上还没有的流水接在这份对账单后面。"""
+    start = db.scalar(select(func.max(BankStatementRow.seq)).where(
+        BankStatementRow.statement_id == statement.id)) or 0
+    pending: list[tuple[BankStatementRow, list[BankStatementRowSubject]]] = []
+    for offset, row in enumerate(rows, start=1):
+        new_row, children = _build_row(statement, row, rules, start + offset)
+        db.add(new_row)
+        pending.append((new_row, children))
     db.flush()
+    _attach_children(pending)
+    statement.row_count = int(statement.row_count or 0) + len(rows)
+
+
+def _row_identity(row) -> tuple:
+    """同一笔流水在两次上传里认得出来的那把钥匙。
+
+    **与资金线合并同一套口径**（见 :func:`fundline._merge_sources`）：有
+    像流水号一样的附加编号就按它认；没有时要求日期、时间、方向、金额、
+    余额齐全。再缺就只能比整行内容 —— 宁可认不出（多收一行让人看见），
+    也不把两笔不同的钱合成一笔。
+    """
+    serial = fundline._serial_of(row)
+    if serial:
+        return ("SERIAL", serial, row.tx_date, row.direction,
+                row.amount, row.balance)
+    if (row.tx_date is not None and row.tx_time and row.balance is not None
+            and row.amount is not None and row.direction in (DIRECTION_IN,
+                                                             DIRECTION_OUT)):
+        return ("STRONG", row.tx_date, row.tx_time, row.direction,
+                row.amount, row.balance)
+    return ("CONTENT", row.tx_date, row.tx_time, row.direction, row.amount,
+            row.balance, row.summary, row.purpose, row.counterparty_name,
+            row.counterparty_account)
+
+
+def _account_rows(db: Session, book_id: int,
+                  account_subject_id: int) -> list[BankStatementRow]:
+    """这个账户在库里已经有的全部流水（按**科目编码**跨年度查）。"""
+    subject = db.get(Subject, account_subject_id)
+    if subject is None:
+        account_filter = BankStatement.account_subject_id == account_subject_id
+    else:
+        same_code_ids = select(Subject.id).where(
+            Subject.book_id == book_id, Subject.code == subject.code)
+        account_filter = or_(
+            BankStatement.account_subject_id.in_(same_code_ids),
+            BankStatement.account_subject_code == subject.code,
+        )
+    statement_ids = select(BankStatement.id).where(
+        BankStatement.book_id == book_id, account_filter)
+    return list(db.scalars(select(BankStatementRow).where(
+        BankStatementRow.statement_id.in_(statement_ids))))
+
+
+def _drop_known_rows(db: Session, book_id: int, account_subject_id: int,
+                     rows: list[semantics.StatementRow]
+                     ) -> tuple[list[semantics.StatementRow], Optional[int]]:
+    """去掉账上已经有的流水（同一笔出现几次就只抵几次）。
+
+    返回 ``(全新的行, 装着重叠流水的那份对账单 id)``。后者用来在「整份
+    都是重复」时不建一张空台账，而是把已有的那一份还给页面。
+    """
+    known: Counter = Counter()
+    holders: dict[tuple, int] = {}
+    for row in _account_rows(db, book_id, account_subject_id):
+        key = _row_identity(row)
+        known[key] += 1
+        holders.setdefault(key, row.statement_id)
+    fresh: list[semantics.StatementRow] = []
+    holder_id: Optional[int] = None
+    for row in rows:
+        key = _row_identity(row)
+        if known[key] > 0:
+            known[key] -= 1
+            holder_id = holder_id or holders.get(key)
+            continue
+        fresh.append(row)
+    return fresh, holder_id
 
 
 def upload_statement(db: Session, book_id: int, user: SysUser, filename: str,
-                     data: bytes, account_subject_id: int,
-                     period_guard=None) -> dict[str, Any]:
+                     data: bytes, account_subject_id: int) -> dict[str, Any]:
     """上传一份对账单：落原件、解析、落库。
 
-    ``period_guard(period_start, period_end)`` 在**落原件之前**被调一次：
-    科目属于共享卡、而那张卡已经有这一期的对账单时，由调用方在这里抛错 ——
-    同一份流水在两处各存一份，就是「传了两遍」，而这正是要挡掉的事。
-    放在解析之后，是因为期间只有解析完才知道。
+    **同一份对账单传第二次不报错**：账上已经有的流水按
+    :func:`_row_identity` 认出来、直接忽略；同一期的那一份则把库里没有的
+    行接在后面，不建第二份台账（唯一约束仍是最后一道闸）。
     """
     subject = cash_subject(db, book_id, account_subject_id)
     if not data:
@@ -933,9 +1041,40 @@ def upload_statement(db: Session, book_id: int, user: SysUser, filename: str,
             "请确认传的是对账单而不是明细流水")
 
     period_start, period_end = effective_period(parsed)
-    if period_guard is not None:
-        period_guard(period_start, period_end)
-    _guard_duplicate(db, book_id, account_subject_id, period_start, period_end)
+    received = len(parsed.rows)
+    # **同一份流水传两遍不拦，只忽略重复的行。** 账上已经有的流水
+    # （同一账户、任何一份对账单里）不再收第二次 —— 钥匙见 ``_row_identity``。
+    fresh, holder_id = _drop_known_rows(
+        db, book_id, account_subject_id, parsed.rows)
+    ignored = received - len(fresh)
+    existing = _existing_statement(db, book_id, account_subject_id,
+                                   period_start, period_end)
+    if existing is not None:
+        # 同一期再传：重复的行丢掉，库里没有的行接在后面。
+        if fresh:
+            # 原件换成这一份：后面重新解析时，读到的行才与库里对得上。
+            # 旧原件留在磁盘上，不删（它是先前那些行的出处）。
+            existing.file_path = storage.store(book_id, container, data)
+            existing.filename = filename or existing.filename
+            # 表头跟着这一份刷新（期间没变）：期末余额、收支合计与自检结论
+            # 都是「这一期」的属性，用最新的那一份才与它自己的流水对得上。
+            existing.opening_balance = _opening_balance(parsed)
+            existing.closing_balance = _dec(parsed.meta.closing_balance)
+            existing.income_total = parsed.income_total
+            existing.expense_total = parsed.expense_total
+            existing.parse_status = (PARSE_PARTIAL if parsed.diagnosis
+                                     else PARSE_OK)
+            existing.parse_message = _parse_message(parsed)
+            existing.diagnosis = _diagnosis_of(parsed)
+            _append_rows(db, existing, fresh, list_rules(db, book_id))
+        return _repeat_upload(db, existing, ignored, received)
+    if not fresh:
+        # 期间不完全相同、但流水全都在别的对账单里了 —— 不建一张空台账。
+        holder = db.get(BankStatement, holder_id) if holder_id else None
+        if holder is None:
+            raise ValueError("这份对账单里的流水都已经在账上了")
+        return _repeat_upload(db, holder, ignored, received)
+    parsed.rows = fresh
 
     relative = storage.store(book_id, container, data)
     statement = BankStatement(
@@ -962,21 +1101,37 @@ def upload_statement(db: Session, book_id: int, user: SysUser, filename: str,
     )
     db.add(statement)
     try:
-        db.flush()
+        # SAVEPOINT：两个并发上传可以同时通过上面那次普通查询，后一个在
+        # 唯一约束上撞库。撞上了就回到「已有那一份」的重复上传口径，
+        # 而不是把用户挡回去（F35 的孤儿原件问题也一并保住）。
+        with db.begin_nested():
+            db.flush()
     except IntegrityError as exc:
-        # 两个并发上传可以同时通过 ``_guard_duplicate`` 的普通查询，
-        # 后一个在唯一约束上撞库。**接住它，翻成同一句人话**，并把
-        # 刚落盘、还没人引用的原件删掉（F35）。
         storage.delete(relative)
-        if "uq_bank_statement_book_subject_period" in str(getattr(exc, "orig", exc)):
+        if "uq_bank_statement_book_subject_period" not in str(
+                getattr(exc, "orig", exc)):
+            raise
+        existing = _existing_statement(db, book_id, account_subject_id,
+                                       period_start, period_end)
+        if existing is None:
             raise ValueError(
-                f"这个账户在 {period_start} ~ {period_end} 期间已经有一份对账单了 —— "
-                "同一份流水不能传两遍，会记两遍账。") from exc
-        raise
+                f"这个账户在 {period_start} ~ {period_end} 期间已经有一份"
+                "对账单了（另一个请求正在写入）—— 请刷新后再看。") from exc
+        return _repeat_upload(db, existing, ignored, received)
     rules = list_rules(db, book_id)
     _store_rows(db, statement, parsed, rules)
     db.flush()
-    return serialize_statement(db, statement)
+    result = serialize_statement(db, statement)
+    result.update(duplicates_ignored=ignored, rows_received=received)
+    return result
+
+
+def _repeat_upload(db: Session, statement: BankStatement, ignored: int,
+                   received: int) -> dict[str, Any]:
+    """重复上传的回复：把已有那一份还给页面，并说清有几行没再收。"""
+    result = serialize_statement(db, statement)
+    result.update(duplicates_ignored=ignored, rows_received=received)
+    return result
 
 
 def _record_failed_statement(db: Session, book_id: int, subject: Subject,
@@ -1005,24 +1160,22 @@ def _record_failed_statement(db: Session, book_id: int, subject: Subject,
     db.flush()
 
 
-def _guard_duplicate(db: Session, book_id: int, account_subject_id: int,
-                     period_start: Optional[date], period_end: Optional[date],
-                     *, exclude_id: Optional[int] = None) -> None:
-    """同一账户 + 同一期间，只能有一份对账单。
-
-    这道拦截是**硬拦**：同一份流水传两遍会生成两遍凭证，钱在账上多记一次，
-    而用户界面上看着「我明明只传了一次」。
+def _existing_statement(db: Session, book_id: int, account_subject_id: int,
+                        period_start: Optional[date], period_end: Optional[date],
+                        *, exclude_id: Optional[int] = None
+                        ) -> Optional[BankStatement]:
+    """同一账户 + 同一期间已有的那份对账单（没有就是 ``None``）。
 
     库里有唯一约束（``uq_bank_statement_book_subject_period``），但
-    PostgreSQL 把 NULL 视作互不相等 —— 解析不出期间时约束不拦。
-    所以这里再显式查一次，并且**给出人话**：告诉用户是哪一份重复了。
+    PostgreSQL 把 NULL 视作互不相等 —— 解析不出期间时约束不拦。所以这里
+    再显式查一次。**查到不是报错**：上传走「重复的行忽略」，重新解析才把
+    它当成真冲突（重解析不该把两份并成一份）。
 
     ``exclude_id`` 是**它自己**（重新解析时）：重解析的那一份当然「已经
     有一份」—— 不排掉它的话，重新解析永远会被自己挡住。
     """
     if period_start is None or period_end is None:
-        # 没有期间就对不了「同一份」：这时至少拦住「同一个文件再来一次」。
-        return
+        return None
     # **按「科目编码 + 期间」查，不按科目 id**：科目表每年一份，同一账户在
     # 两个年度是两行不同 id。只按 id 查，切到另一年后能把同一份流水再传一遍，
     # 第二份还会按编码配到第一份的凭证上、变成删不掉的僵尸（F31）。
@@ -1044,12 +1197,7 @@ def _guard_duplicate(db: Session, book_id: int, account_subject_id: int,
     )
     if exclude_id is not None:
         stmt = stmt.where(BankStatement.id != int(exclude_id))
-    existing = db.scalar(stmt)
-    if existing is not None:
-        raise ValueError(
-            f"这个账户在 {period_start} ~ {period_end} 期间已经有一份对账单了"
-            f"（{existing.filename}，{existing.row_count} 行）。"
-            "同一份流水不能传两遍 —— 会记两遍账。")
+    return db.scalar(stmt)
 
 
 def reparse_statement(db: Session, book_id: int, statement_id: int, *,
@@ -1107,8 +1255,15 @@ def reparse_statement(db: Session, book_id: int, statement_id: int, *,
             "或者先把对应的凭证删掉。")
     period_start, period_end = effective_period(parsed)
     # 排掉它自己：重解析的那一份当然「已经有一份」。
-    _guard_duplicate(db, book_id, statement.account_subject_id,
-                     period_start, period_end, exclude_id=statement.id)
+    clash = _existing_statement(db, book_id, statement.account_subject_id,
+                                period_start, period_end,
+                                exclude_id=statement.id)
+    if clash is not None:
+        # 重解析不让两份并成一份 —— 那是把另一份的账悄悄吞掉。
+        raise ValueError(
+            f"这个账户在 {period_start} ~ {period_end} 期间已经有一份对账单了"
+            f"（{clash.filename}，{clash.row_count} 行）。"
+            "请先删掉其中一份，再重新解析。")
 
     statement.container_format = parsed.container
     statement.bank_name = parsed.meta.bank_name or statement.bank_name

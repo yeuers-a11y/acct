@@ -657,25 +657,21 @@ def _owner_book(books, wanted=None, prefer_ids=None):
     return None
 
 
-def _existing_stmt(ctx, card_id: int, books, period_start, period_end):
-    """同一张卡同一期只能有一份对账单。
+def _find_stmt(ctx, card_id: int, books, period_start, period_end):
+    """同一张卡同一期已有的那份对账单（没有就是 ``None``）。
 
-    库里的唯一约束在期间为 NULL 时不拦（PostgreSQL 把 NULL 视作互不相等），
-    所以这里显式再查一次，并且**给出人话**。
+    **重复上传不再挡**：传第二遍时，这份原件按重复忽略，卡上仍旧只有那
+    一份、那一套流水。
 
     **要查所有账套**：同一张卡的对账单可能挂在另一本账下（用户换了一本账
-    再上传），只查当前这本会漏掉 —— 而漏掉的后果是同一份流水记两遍账。
+    再上传），只查当前这本会漏掉。
     """
-    names = _book_names(books)
     for row in _read_across(ctx, STMT_TABLE, books=books, where={"card_id": int(card_id)}):
         same = (row.get("period_start") == period_start
                 and row.get("period_end") == period_end)
         if same or (period_start is None and row.get("period_start") is None):
-            book_id = int(row.get("book_id") or 0)
-            _fail("这张卡在 %s ~ %s 期间已经有一份对账单了（%s，%s 行，账套「%s」）。"
-                  "同一份流水不能传两遍 —— 会记两遍账。"
-                  % (period_start or "?", period_end or "?", row.get("filename") or "对账单",
-                     row.get("row_count") or 0, names.get(book_id, {}).get("name") or book_id))
+            return row
+    return None
 
 
 def _row_payload(row):
@@ -1476,7 +1472,34 @@ def register(registrar, ctx):
         try:
             period_start = _iso_date(result.get("period_start"))
             period_end = _iso_date(result.get("period_end"))
-            _existing_stmt(ctx, card_id, books, period_start, period_end)
+            existing = _find_stmt(ctx, card_id, books, period_start, period_end)
+            if existing is not None:
+                # **同一份对账单传第二遍：不报错，也不再收一遍。**
+                # 卡上那一份、那一套流水原样返回；刚解析出来的原件收回。
+                _delete_original(ctx, new_path, owner["id"])
+                return {
+                    "statement_id": existing["id"],
+                    "book_id": int(existing.get("book_id") or owner["id"]),
+                    "rows": int(existing.get("row_count") or 0),
+                    "container": _text(existing.get("container")),
+                    "fingerprint": _text(existing.get("fingerprint")),
+                    "header_cells": [],
+                    "header_row": -1,
+                    "column_mapping": existing.get("column_mapping") or {},
+                    "diagnosis": existing.get("diagnosis") or [],
+                    # 重复上传的响应用不到这两样，给空值让老前端照常渲染。
+                    "via_ocr": bool(existing.get("via_ocr")),
+                    "via_merge": bool(existing.get("via_merge")),
+                    "merge_conflicts": [],
+                    "period_start": _text(existing.get("period_start"))[:10],
+                    "period_end": _text(existing.get("period_end"))[:10],
+                    "income_total": _money(existing.get("income_total")),
+                    "expense_total": _money(existing.get("expense_total")),
+                    "closing_balance": _money(existing.get("closing_balance")),
+                    "file_path": _text(existing.get("file_path")),
+                    "duplicate": True,
+                    "rows_received": len(result.get("rows") or []),
+                }
             meta = result.get("meta") or {}
             stmt = ctx.data.insert(STMT_TABLE, {
                 "card_id": int(card_id),

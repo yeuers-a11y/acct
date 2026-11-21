@@ -107,13 +107,50 @@ def test_原件留存在磁盘上(uploaded, store):
         "原件没落盘 —— 解析器改了之后就没有重来的余地了")
 
 
-def test_同一账户同一期间重复上传被拒(db, book, admin_user, cash, store, uploaded):
-    """同一份流水传两遍会生成两遍凭证 —— 钱在账上多记一次。"""
+def test_同一账户同一期间重复上传只忽略重复流水(db, book, admin_user, cash, store, uploaded):
+    """同一份流水传两遍会生成两遍凭证 —— 所以第二遍**不报错，只收新的**。"""
     data = (FIXTURES / "cmb_csv.xlsx").read_bytes()
-    with pytest.raises(ValueError) as excinfo:
-        service.upload_statement(db, book.id, admin_user, "招商9月(2).xlsx",
-                                 data, cash.id)
-    assert "已经有一份对账单" in str(excinfo.value)
+    again = service.upload_statement(db, book.id, admin_user, "招商9月(2).xlsx",
+                                     data, cash.id)
+    assert again["id"] == uploaded["id"], "第二次上传不该建第二份对账单"
+    assert again["duplicates_ignored"] == 5
+    assert again["rows_received"] == 5
+    assert again["row_count"] == 5, "重复的行没有再入库"
+    assert db.scalars(select(BankStatement)).all() == [db.get(
+        BankStatement, uploaded["id"])]
+
+
+def test_同一期补传只接进库里没有的新行(db, book, admin_user, cash, store, uploaded):
+    """同一份对账单多了一行再传：重复的忽略，新的接在后面。"""
+    data = (FIXTURES / "cmb_csv.xlsx").read_bytes()
+    marker = "交易日期,交易时间,收入,支出,余额,交易类型,交易备注".encode()
+    data = data.replace(
+        marker,
+        marker + "\r\n20260920,09:00:00,500.00,,37000000.00,汇入汇款,新增一笔".encode())
+
+    again = service.upload_statement(db, book.id, admin_user, "招商9月-补.xlsx",
+                                     data, cash.id)
+
+    assert again["id"] == uploaded["id"]
+    assert again["duplicates_ignored"] == 5
+    assert again["rows_received"] == 6
+    assert again["row_count"] == 6
+    rows = db.scalars(select(BankStatementRow).where(
+        BankStatementRow.statement_id == uploaded["id"])).all()
+    assert len(rows) == 6
+
+
+def test_期间不同但流水全都重复时不建第二份(db, book, admin_user, cash, store, uploaded):
+    """期间对不上、但每一笔都在账上了 —— 不再建一张空台账。"""
+    data = (FIXTURES / "cmb_csv.xlsx").read_bytes().replace(
+        b"20260901]", b"20260801]")
+
+    again = service.upload_statement(db, book.id, admin_user, "招商8-9月.xlsx",
+                                     data, cash.id)
+
+    assert again["id"] == uploaded["id"]
+    assert again["duplicates_ignored"] == 5
+    assert len(db.scalars(select(BankStatement)).all()) == 1
 
 
 def test_不同账户同一期间可以各传一份(db, book, admin_user, cash, store):

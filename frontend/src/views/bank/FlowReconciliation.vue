@@ -1877,7 +1877,16 @@ async function doUpload() {
     if (current.value && !visibleStatements.value.some((s) => s.id === current.value.id)) {
       await switchToStatementPeriod(current.value)
     }
-    ElMessage.success(`已解析 ${created.row_count} 行`)
+    // **重复上传不再报错**：同一份对账单再传一次，账上已有的行直接忽略。
+    if (created.duplicates_ignored) {
+      const fresh = created.rows_received - created.duplicates_ignored
+      ElMessage.info(
+        fresh
+          ? `忽略 ${created.duplicates_ignored} 行重复流水，补入 ${fresh} 行`
+          : `这份对账单已经传过了（${created.rows_received} 行都在账上），重复的流水已忽略`)
+    } else {
+      ElMessage.success(`已解析 ${created.row_count} 行`)
+    }
     // **科目属于共享卡时把结果说出来**：用户要能确认「B 账套和卡都看得到
     // 这份流水了」，而不是自己去别的页面翻。
     if (created.shared_card) {

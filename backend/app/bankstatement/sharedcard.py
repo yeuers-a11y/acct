@@ -66,33 +66,6 @@ def card_statements(user_id: int, card_id: int) -> list[dict[str, Any]]:
     return list(payload.get("statements") or [])
 
 
-def overlapping_statement(user_id: int, card_id: int,
-                          period_start, period_end) -> Optional[dict[str, Any]]:
-    """这张卡在这一期（或与之重叠的期间）已有的那份对账单。"""
-    if period_start is None or period_end is None:
-        return None
-    for item in card_statements(user_id, card_id):
-        try:
-            start = _as_date(item.get("period_start"))
-            end = _as_date(item.get("period_end"))
-        except ValueError:
-            continue
-        if start is None or end is None:
-            continue
-        if start <= period_end and period_start <= end:
-            return item
-    return None
-
-
-def _as_date(value):
-    from datetime import date
-
-    text = (value or "").strip()[:10]
-    if not text:
-        return None
-    return date.fromisoformat(text)
-
-
 def register_statement(user_id: int, card_id: int, *, book_id: int,
                        filename: str, data: bytes,
                        request_id: str = "-") -> dict[str, Any]:
@@ -120,4 +93,4 @@ def _quote(filename: str) -> str:
 
 
 __all__ = ["PLUGIN_ID", "card_for_subject", "card_statements", "cards_of_book",
-           "overlapping_statement", "register_statement"]
+           "register_statement"]
