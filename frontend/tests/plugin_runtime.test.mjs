@@ -14,7 +14,7 @@ function setup() {
   const router = createRouter({ history: createMemoryHistory(), routes: [{ name: 'workspace', path: '/', component,
     children: [{ name: 'books', path: 'books', component }, { name: 'placeholder', path: 'plugin/:id', component }] }] })
   const entries = { value: [] }, tabs = { setPluginEntries: value => removed.push(value) }
-  const document = { createElement: () => ({ remove() { this.removed = true } }), head: { appendChild: link => links.push(link) } }
+  const document = { baseURI: 'https://acct.example/', createElement: () => ({ remove() { this.removed = true } }), head: { appendChild: link => links.push(link) } }
   const runtime = createPluginRuntime({ router, session, tabs, entries, document,
     fetch: async () => { if (payload instanceof Error) throw payload; return payload },
     importer: async url => {
@@ -48,6 +48,12 @@ test('host.isAdmin 跟着当前身份走', async () => {
   assert.equal(s.hosts[0].isAdmin(), true)
   s.session.user = { id: 1, is_admin: false }
   assert.equal(s.hosts[0].isAdmin(), false)
+})
+test('主包来自 CDN 时，插件入口仍按文档基址（源站）加载', async () => {
+  const s = setup(); await s.runtime.refresh()
+  const route = s.router.getRoutes().find(r => r.name === 'plugin:com.test.demo:main')
+  await route.components.default.__asyncLoader()
+  assert.equal(s.loads[0], `https://acct.example/api/plugins/assets/com.test.demo/${'a'.repeat(64)}/frontend/index.js`)
 })
 test('manifest 失败和重复 id 均关闭入口，静态宿主路由仍存在', async () => {
   const s = setup(); s.setPayload({ plugins: [metadata(), metadata()] }); await s.runtime.refresh(); assert.equal(s.entries.value.length, 0)

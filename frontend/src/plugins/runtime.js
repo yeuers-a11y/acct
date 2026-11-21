@@ -80,7 +80,9 @@ export function createPluginRuntime({ router, session, tabs, fetch = fetchManife
         const styles = []
         const component = Vue.defineAsyncComponent({
           loader: async () => {
-            const module = await importer(plugin.entry)
+            // 主包可能从 CDN 域加载：相对地址的动态 import 会按**模块**域名解析，
+            // 而插件资产是源站的 API 路径。按文档基址解析回源站。
+            const module = await importer(document?.baseURI ? new URL(plugin.entry, document.baseURI).href : plugin.entry)
             if (ticket !== epoch || !installed.has(id) || currentIdentity() !== key) throw new Error('插件授权已变化')
             for (const href of plugin.styles) {
               const link = document?.createElement('link')
