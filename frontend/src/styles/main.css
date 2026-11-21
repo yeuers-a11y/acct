@@ -199,7 +199,7 @@ body {
 .module {
   position: relative;
   display: flex; align-items: center; gap: 6px; height: 100%;
-  padding: 0 15px; border: 0; background: transparent;
+  padding: 0 12px; border: 0; background: transparent;
   color: var(--cwq-chrome-text); font-size: 14px;
   white-space: nowrap; cursor: pointer; transition: color .15s;
 }
@@ -207,8 +207,15 @@ body {
 .module.active { color: var(--cwq-chrome-active); font-weight: 600; }
 /* 选中项下方那道细蓝线。比整块换色安静得多，也不会让顶栏被切成一段一段。 */
 .module.active::after {
-  content: ''; position: absolute; left: 12px; right: 12px; bottom: 0;
+  content: ''; position: absolute; left: 10px; right: 10px; bottom: 0;
   height: 2px; border-radius: 2px 2px 0 0; background: var(--cwq-chrome-active);
+}
+/* 分类之间那根竖线：顶栏那排模块按钮按分类断开。
+   顶栏横向就那么宽，分类名写不下（要塞进去就得把「账套/年份/月份」那几个下拉挤掉），
+   所以分类名在侧栏的分段标题上写，顶栏这边只留一根线。 */
+.module-sep {
+  flex: 0 0 auto; width: 1px; height: 18px;
+  margin: 0 6px; background: var(--cwq-hairline);
 }
 
 /* 顶栏里的下拉：白底上要靠描边立住，不然和文字糊成一片 */
@@ -288,11 +295,35 @@ body {
   color: var(--cwq-chrome-strong); letter-spacing: .4px;
   border-bottom: 1px solid var(--cwq-hairline);
 }
-.sb-list { list-style: none; margin: 0; padding: 6px 0; }
+
+/* 侧栏是一棵**完整的树**：分类 → 模块 → 菜单项，全部分类都摆在这儿。
+   原来只列当前模块的那几项，一屏里空掉大半（用户 2026-11-21：
+   「太空旷了」「完全可以加内容」）。 */
+.sb-tree { padding: 2px 0 18px; }
+.sb-group + .sb-group { margin-top: 2px; }
+.sb-group-title {
+  padding: 13px 16px 5px;
+  font-size: 11px; font-weight: 600; letter-spacing: .8px;
+  color: #a4acb9;
+}
+/* 模块行：点它落到该模块的落地页（跟顶栏那个模块按钮同一件事）。 */
+.sb-mod-btn {
+  display: flex; align-items: center; gap: 9px; width: 100%;
+  padding: 7px 16px 7px 14px; border: 0; background: transparent;
+  font-size: 13.5px; font-weight: 600; text-align: left;
+  color: var(--cwq-chrome-strong); cursor: pointer;
+  transition: background .15s, color .15s;
+}
+.sb-mod-btn:hover { background: #eef1f6; }
+.sb-mod-btn:focus-visible { outline: 2px solid var(--cwq-chrome-active); outline-offset: -2px; }
+.sb-mod-btn.active { color: var(--cwq-chrome-active); background: #eff4fd; }
+
+.sb-list { list-style: none; margin: 0; padding: 0 0 4px; }
 .sb-list li {
   position: relative;
   display: flex; align-items: center; gap: 9px;
-  padding: 9px 16px 9px 19px; font-size: 13px; cursor: pointer;
+  /* 菜单项缩在它所属模块下面一级 */
+  padding: 7px 16px 7px 40px; font-size: 13px; cursor: pointer;
   white-space: nowrap; color: var(--cwq-chrome-text); transition: background .15s, color .15s;
 }
 .sb-list li:hover { background: #eef1f6; color: var(--cwq-chrome-strong); }
@@ -304,19 +335,33 @@ body {
   background: #e7efff; color: var(--cwq-chrome-active); font-weight: 600;
 }
 .sb-list li.active::before {
-  content: ''; position: absolute; left: 0; top: 4px; bottom: 4px;
+  /* 竖条跟着文字的缩进走，别贴在侧栏最左边 —— 那里离字太远，指不出是哪一个 */
+  content: ''; position: absolute; left: 27px; top: 4px; bottom: 4px;
   width: 3px; border-radius: 0 3px 3px 0; background: var(--cwq-chrome-active);
 }
 
 /* 收起态：只留图标，居中。文字藏掉但图标留着 —— 这是「收窄」不是「删掉」。 */
 .sb-off .sb-label { display: none; }
 .sb-off .sb-head { justify-content: center; padding-left: 0; padding-right: 0; }
+.sb-off .sb-mod-btn { justify-content: center; padding-left: 0; padding-right: 0; }
 .sb-off .sb-list li { justify-content: center; padding: 10px 0; }
+/* 收成 60px 的一条图标带之后，整棵树塞不下也不该塞：
+   只留各模块的图标，当前模块那一组的菜单项还留着（跟从前一样够得着）。 */
+.sb-off .sb-mod:not(.is-active) .sb-list { display: none; }
+/* 展开态那道竖条是贴着文字缩进摆的；收成图标带之后菜单项是**居中**的，
+   竖条会正好压在图标上（用户 2026-11-21 指出）。图标带里靠淡蓝底 + 蓝字
+   表示选中就够，竖条直接不要。 */
+.sb-off .sb-list li.active::before { display: none; }
 /* 图标带太窄，图标本身要撑得住，才不像一排小点 */
 .sb-off .sb-list .el-icon { font-size: 18px; }
+.sb-off .sb-mod-btn .el-icon { font-size: 18px; }
 .sb-off .sb-head .el-icon { font-size: 18px; }
+/* 收成图标带之后，表头那个图标跟下面模块行的图标是同一个 —— 摆两遍像画错了。
+   表头留着（那条跟顶栏对齐的下边线靠它），只把图标藏掉。 */
+.sb-off .sb-head .el-icon { display: none; }
 /* 悬停时给一点点反馈，不然一条光溜溜的灰带看不出能不能点 */
 .sb-off .sb-list li:hover { background: #e3e8f0; }
+.sb-off .sb-mod-btn:hover { background: #e3e8f0; }
 
 .content { flex: 1; min-height: 0; overflow: auto; position: relative; }
 

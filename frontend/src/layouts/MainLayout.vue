@@ -3,27 +3,48 @@
        顶栏/标签栏/内容统统从它右边开始，所以这个宽度就是左边那条留白。 -->
   <div class="shell" :class="{ 'sb-off': tabs.sidebarCollapsed }">
     <!-- 收起时不是整条消失，而是收成一条图标带（220px ⇄ 60px）。
-         菜单项还在、位置也不跳，只是没了文字；靠 title 提示是什么。 -->
+         菜单项还在、位置也不跳，只是没了文字；靠 title 提示是什么。
+
+         侧栏摆的是**整棵树**：分类 → 模块 → 菜单项，全部分类都在这儿。
+         原来只列当前模块的那几项，一屏里空掉大半（用户 2026-11-21：
+         「太空旷了」「完全可以加内容」），而顶栏那排模块按钮在侧栏里
+         偏偏没有对应的位置 —— 现在两边用同一份分类（NAV_GROUPS）。 -->
     <aside class="sidebar no-print">
       <div class="sb-head" :title="shownModule?.title">
         <el-icon><component :is="shownModule?.icon" /></el-icon>
         <span class="sb-label">{{ shownModule?.title }}</span>
       </div>
-      <ul class="sb-list">
-        <!-- role + tabindex + title 三样都要：收起后只剩图标，
-             没有可访问名的话读屏用户会听到一串「图像」，完全不知道是哪个菜单。
-             tabindex 则是让它能靠键盘走到 —— 鼠标能点的，键盘也得能到。 -->
-        <li v-for="it in shownModule?.items || []" :key="it.name"
-            role="button" tabindex="0" :aria-label="it.title" :title="it.title"
-            :aria-current="it.name === activeKey ? 'page' : null"
-            :class="{ active: it.name === activeKey }"
-            @click="router.push({ name: it.name })"
-            @keydown.enter="router.push({ name: it.name })"
-            @mouseenter="prefetch(it.name)"
-            @focus="prefetch(it.name)">
-          <el-icon><component :is="it.icon" /></el-icon><span class="sb-label">{{ it.title }}</span>
-        </li>
-      </ul>
+      <nav class="sb-tree" aria-label="功能导航">
+        <section v-for="g in navGroups" :key="g.key" class="sb-group">
+          <div class="sb-group-title sb-label">{{ g.title }}</div>
+          <div v-for="m in g.modules" :key="m.key" class="sb-mod" :class="{ 'is-active': m.key === activeModule }">
+            <button class="sb-mod-btn" type="button"
+                    :class="{ active: m.key === activeModule }"
+                    :aria-current="m.key === activeModule ? 'true' : null"
+                    :title="m.title"
+                    @click="onModuleClick(m)"
+                    @mouseenter="prefetch(landingOf(m))"
+                    @focus="prefetch(landingOf(m))">
+              <el-icon><component :is="m.icon" /></el-icon><span class="sb-label">{{ m.title }}</span>
+            </button>
+            <ul class="sb-list">
+              <!-- role + tabindex + title 三样都要：收起后只剩图标，
+                   没有可访问名的话读屏用户会听到一串「图像」，完全不知道是哪个菜单。
+                   tabindex 则是让它能靠键盘走到 —— 鼠标能点的，键盘也得能到。 -->
+              <li v-for="it in m.items" :key="it.name"
+                  role="button" tabindex="0" :aria-label="it.title" :title="it.title"
+                  :aria-current="it.name === activeKey ? 'page' : null"
+                  :class="{ active: it.name === activeKey }"
+                  @click="router.push({ name: it.name })"
+                  @keydown.enter="router.push({ name: it.name })"
+                  @mouseenter="prefetch(it.name)"
+                  @focus="prefetch(it.name)">
+                <el-icon><component :is="it.icon" /></el-icon><span class="sb-label">{{ it.title }}</span>
+              </li>
+            </ul>
+          </div>
+        </section>
+      </nav>
     </aside>
 
     <div class="main">
@@ -33,18 +54,22 @@
         <el-icon><Fold v-if="!tabs.sidebarCollapsed" /><Expand v-else /></el-icon>
       </button>
 
+      <!-- 模块按钮按**分类**断开（分隔线来自 NAV_GROUPS 那一份，
+           侧栏的分段用的是同一个数组）：一排平铺的按钮看不出哪几个是一类事。 -->
       <nav class="modules">
-        <button
-          v-for="m in nav"
-          :key="m.key"
-          class="module"
-          :class="{ active: m.key === activeModule }"
-          @click="onModuleClick(m)"
-          @mouseenter="prefetch(landingOf(m))"
-          @focus="prefetch(landingOf(m))"
-        >
-          <el-icon><component :is="m.icon" /></el-icon>{{ m.title }}
-        </button>
+        <template v-for="m in topModules" :key="m.key">
+          <span v-if="m.sep" class="module-sep" aria-hidden="true"></span>
+          <button
+            v-else
+            class="module"
+            :class="{ active: m.key === activeModule }"
+            @click="onModuleClick(m)"
+            @mouseenter="prefetch(landingOf(m))"
+            @focus="prefetch(landingOf(m))"
+          >
+            <el-icon><component :is="m.icon" /></el-icon>{{ m.title }}
+          </button>
+        </template>
       </nav>
 
       <div class="spacer" />
@@ -171,7 +196,7 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useSessionStore } from '@/stores/session'
 import { useTabsStore } from '@/stores/tabs'
-import { landingOf, menuKeyOf, visibleNav } from '@/router/nav'
+import { landingOf, menuKeyOf, navTree, visibleNav } from '@/router/nav'
 import { prefetchRouteChunk } from '@/utils/routePrefetch'
 import { bookSelectOptions, pushTap, resetTaps } from '@/utils/bookListSlot'
 import { FOREGROUND_REFRESH_EVENT } from '@/composables/useForegroundRefresh'
@@ -267,6 +292,20 @@ const stopQueryTracking = queryCache.subscribeAll((event) => {
 })
 
 const nav = computed(() => visibleNav(store.isAdmin, pluginEntries.value))
+
+/** 侧栏那棵树的分类层：分类 → 模块（模块里再挂它自己的菜单项）。 */
+const navGroups = computed(() => navTree(nav.value))
+
+/** 顶栏：模块按分类排成一条，分类之间插一根分隔线。
+ *  顺序跟着 navGroups 走 —— 顶栏与侧栏用的是同一份分类与顺序。 */
+const topModules = computed(() => {
+  const out = []
+  navGroups.value.forEach((g, i) => {
+    if (i) out.push({ key: `sep-${g.key}`, sep: true })
+    g.modules.forEach((m) => out.push(m))
+  })
+  return out
+})
 
 // 宿主页面按账套/期间重新取数；插件保留自己选择的目标账套和未保存预览。
 //

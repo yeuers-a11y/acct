@@ -11,11 +11,23 @@ import {
   CircleCheck, Lock, Calendar, Tools, Bell,
 } from '@element-plus/icons-vue'
 
+/**
+ * 模块的**分类**。顶栏那排模块按钮按它分段，侧栏也按它分段 ——
+ * 两边共用这一份，分类名各写各的就会漂（「日常账务」在一处叫「日常」，
+ * 另一处叫「记账」，人还以为是两个模块）。
+ */
+export const NAV_GROUPS = [
+  { key: 'daily', title: '日常账务' },
+  { key: 'setup', title: '基础设置' },
+  { key: 'admin', title: '管理与扩展' },
+]
+
 export const NAV = [
   {
     key: 'voucher',
     title: '凭证处理',
     icon: Tickets,
+    group: 'daily',
     // 点顶部模块就落到这一页：凭证处理 → 凭证，账簿报表 → 明细账，
     // 基础资料 → 账套管理。没写 landing 的取第一项。
     landing: 'vouchers',
@@ -43,6 +55,7 @@ export const NAV = [
     key: 'ledger',
     title: '账簿报表',
     icon: DataAnalysis,
+    group: 'daily',
     landing: 'detail-ledger',
     items: [
       { name: 'balance', title: '科目余额表', icon: Grid },
@@ -55,6 +68,7 @@ export const NAV = [
     key: 'master',
     title: '基础资料',
     icon: Files,
+    group: 'setup',
     landing: 'books',
     items: [
       { name: 'subjects', title: '科目表', icon: Collection },
@@ -67,6 +81,7 @@ export const NAV = [
     key: 'system',
     title: '系统管理',
     icon: Setting,
+    group: 'admin',
     items: [
       { name: 'audit', title: '操作日志', icon: Document, adminOnly: true },
       { name: 'users', title: '用户与授权', icon: User, adminOnly: true },
@@ -113,11 +128,29 @@ export function visibleNav(isAdmin, plugins = []) {
   const source = [...NAV]
   const icons = { Calendar, Grid, Document, DataAnalysis, Tools, Coin, Folder }
   if (plugins.length) source.push({ key: 'extensions', title: '扩展', icon: Tools,
+    group: 'admin',
     items: [...plugins].sort((a, b) => (a.menu.order || 0) - (b.menu.order || 0) || a.id.localeCompare(b.id)).map(p => ({ name: p.menu.name, title: p.menu.title, icon: icons[p.menu.icon] || Grid })) })
   return source
     .map((m) => liftLanding({ ...m, items: m.items.filter((it) => (!it.adminOnly || isAdmin) && !it.hidden) }))
     // 整个模块被过滤空了（理论上只有非管理员才会发生）就不占顶部位置
     .filter((m) => m.items.length)
+}
+
+/**
+ * 把模块按分类分段 —— 侧栏那棵「分类 → 模块 → 菜单项」的树用它。
+ *
+ * **没写 `group` 的模块不许凭空消失**：归到末尾的「其他」段里。
+ * 新加模块忘了写 group 时，它得**出现在侧栏里**、只是位置不对；
+ * 悄悄不见了才是最难查的那种坏。
+ */
+export function navTree(modules) {
+  const known = new Set(NAV_GROUPS.map((g) => g.key))
+  const groups = NAV_GROUPS
+    .map((g) => ({ ...g, modules: modules.filter((m) => m.group === g.key) }))
+    .filter((g) => g.modules.length)
+  const rest = modules.filter((m) => !known.has(m.group))
+  if (rest.length) groups.push({ key: 'other', title: '其他', modules: rest })
+  return groups
 }
 
 /**
