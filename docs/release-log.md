@@ -12,6 +12,106 @@
 
 ---
 
+## 2026-11-21 · 生产机 43.138.178.174（同一份对账单可再传、重复流水按行忽略 `3be5c1c`；导航去标签栏；共享卡插件 2.9.10 → 2.9.11）
+
+**上的是什么**：宿主整包，**3 个提交** —— `815e32f`（导航去掉标签栏、刷新/首页
+挪到顶栏左侧、菜单改叫「余额表」）、`0d96aa4`（同一份对账单再传不再拦，重复流水
+按行忽略）、`3be5c1c`（两份文档）。**没有迁移**（仍是 `0060_report_net_measures`，
+空操作，库没动），**没有依赖变化**（锁文件与现网一致，venv 未被改写）。
+前端有改动（导航外壳与流水分页的上传提示），`dist` 已重建。
+**共享卡插件 2.9.10 → 2.9.11 同批上线**（插件不在三个 tarball 里，走升级流程）。
+
+> **补记**：上一版 `5fbd8fc`（含 `92989dd` MCP 审计）已于当日 **13:29** 上生产，
+> 但当时没写流水。那次完成了发布（`/root/deploy-5fbd8fc281c7.log`，退出码 0），
+> 闸门结果没有留档 —— 本流水只如实记下「有这次发布、缺一份门记录」。
+
+**这一版做了什么**
+
+- **同一份对账单可以再传，重复流水按行忽略**（用户 2026-11-21：「不应该阻止，
+  但要做去重，忽略掉重复的流水」）。判重钥匙与资金线合并同一套（流水号 /
+  日期+时间+方向+金额+余额 / 整行内容，多重集计数），跨年度查同一账户已有的行：
+  同一期已有那份就把库里没有的新行接在后面、刷新表头与原件；期间不同但流水全
+  重复时不建空台账，直接返回已有那份；并发撞上唯一约束用 SAVEPOINT 兜住。
+  库层 `uq_bank_statement_book_subject_period` 仍是并发兜底。
+- **共享卡插件 2.9.11**：上传路由遇到卡上已有的这一期，删掉新拖进来的原件、
+  返回卡上那一份（`duplicate: true`），页面提示「这份对账单已经传过了」。
+  宿主对旧插件（报「已经有一份对账单」）也按同步成功处理，所以插件升级前后
+  行为一致。
+- **导航去标签栏**：整条标签栏连样式一起移除，刷新与首页按钮挪到顶栏左侧；
+  菜单「科目余额表」改为「余额表」（页内标题、打印与导出文件名不变）。
+
+**版本**：`3be5c1c49756`（提交 `3be5c1c`，分支 `master`）
+**产物**：本地构建，`dist-artifacts/release-3be5c1c49756/`；三个归档双端 SHA256
+通过，洁净性检查通过（424 / 39 / 333 个成员）。
+
+| 产物 | 字节 | SHA256 |
+|---|---|---|
+| `cwq-backend-3be5c1c49756.tar.gz` | 7,875,300 | `3e90ea7be84eb835cc00860d599b6b1ce6c2c65499667d703b3f62e07f3be3b7` |
+| `cwq-frontend-3be5c1c49756.tar.gz` | 1,566,167 | `8c10046a9cd8c311416783c5711c1581c473cad7baa6a5aee9eb99b898329322` |
+| `cwq-deploy-3be5c1c49756.tar.gz` | 303,763 | `8c9818c159e0eee1f85d5d471ab89ebd3d4b042d13b2c242dd3ff373d8ebc75c` |
+
+### 闸门
+
+| 闸门 | 结果 |
+|---|---|
+| 后端全量 pytest（`PLUGIN_ENABLED=false`，`-o addopts=""`，`-n 2`） | **5137 passed / 10 skipped / 0 failed**，exit 0，499.80s |
+| 前端 `node --test tests/*.test.mjs` | **357 passed / 0 failed** |
+| 前端 `npm run build` | ✓ `dist` 已重建（brotli 预压缩 162 个文件） |
+| 文档四闸（regroup / toc / refs / refs.test.mjs） | ✓ 全绿，`ARCHITECTURE.md` 重建后逐字未变 |
+| `deploy/tests/test_deploy.sh` 沙箱演练 | **bash 5：368 通过 / 0 失败**。macOS 自带 bash 3.2 下会红 3 条，原因是 `esa-realip-update.sh` 的空数组在 `set -u` 下展开（`INSTALL_OWNER[@]: unbound variable`）—— 生产机是 Debian 的 bash 5，与本版无关，`deploy/` 逐字未改 |
+| `tools/check-artifact-clean.py` | 通过（424 / 39 / 333 个成员，manifest 与校验和自洽） |
+| 插件包离线验签 | `output/plugins/com.cwq.sharedcard-2.9.11.cwp`，8 个文件，key_id `acct-prod-2026`，digest `acf49177…` |
+| `docker` / `plugin-browser` | **本次未跑**（离线环境跑不了 docker；插件升级走真实生产安装，未另跑浏览器演练） |
+
+### 发布过程
+
+投放走「本地出产物 → scp → `ARTIFACT_DIR`」，`setsid` 脱离 SSH 会话跑，输出落盘
+`/root/deploy-3be5c1c49756.log`，退出码 `/root/deploy-3be5c1c49756.exit`（= **0**）。
+一次过。
+
+| 时刻 | 事件 |
+|---|---|
+| 14:25:49 | 目标机起跑，产物校验和通过、发布脚本与产物同版（`dc235231dfca`） |
+| 14:25:49 | 备份当前版本 → `.releases/20261121-142548` |
+| 14:25:54 | 锁文件与现网一致 —— 依赖不变，venv 未改写 |
+| 14:25:56 | 数据库已备份；`schema 版本：0060_report_net_measures (head)`（与迁移前相同 ⇒ 库没动） |
+| 14:25:59 | 启动预检通过 |
+| 14:26:00 | 代码切到 `3be5c1c49756`；前端 `dist -> releases/dist-3be5c1c49756-20261121-142548` |
+| 14:26:05 | `/api/health` 应答 |
+| 14:26:09 | 发布完成，**全程约 20 秒** |
+
+### 插件 2.9.11（同批升级，**已上线**）
+
+- 包 `output/plugins/com.cwq.sharedcard-2.9.11.cwp`，139,516 字节，sha256
+  `78bea47b12614d0f0b03b8c13cf4fe5231a0a6a8c78004ecb561e3ec97b80b2a`；
+  传到目标机后再比一次 sha256，与本地逐字相同。
+- 走「停用 → 重启 → 升级 → 启用 → 重启」：`set_enabled(false)` → 重启 →
+  `install(…, upgrade_id="com.cwq.sharedcard")`（attempt `8b6f937d027e…`，
+  返回 `disabled`）→ `set_enabled(true)` → 再重启；两次重启各约 2 秒。
+- 升级后：注册表 2.9.11 / digest `acf49177…`，计算状态 `READY`。
+
+### 上线后核对
+
+| 判据 | 结果 |
+|---|---|
+| 站点 / 接口 | `https://acct.xins.live/` **200**、`/api/health` **200**（`env=prod`） |
+| 服务 | `cwq-api` **active**、`NRestarts=0`；`journalctl -u cwq-api -p err --since "10 min ago"` **无条目** |
+| 前端 | `runtime-config.js` 含 `3be5c1c49756`；`dist` → `releases/dist-3be5c1c49756-20261121-142548` |
+| 线上文件与本地 | `bankstatement/service.py` `030b6cd7…`、`api/bank_statements.py` `979adad0…`、`bankstatement/sharedcard.py` `5de06f14…` —— **逐字相同** |
+| 插件 | `periodic` 1.6.0 / `reimburse` 1.4.0 / `sharedcard` **2.9.11**，三个都 **READY** |
+| 数据库 | schema 仍是 `0060_report_net_measures (head)` —— 本版没有迁移 |
+
+### 已知限制 / 本次未做
+
+- **没有在生产上真的传一份重复对账单**：要真实文件与登录账号，属于业务数据动作。
+  这次验到的是「线上代码与产物逐字相同、全量用例覆盖了同期补传 / 全重传 /
+  跨期全重传 / 并发撞约束四条路径」；真上传留给第一次实际使用。
+- **界面没有自动验收**：本机自动登录被安全策略挡住，导航去标签栏与上传提示的
+  界面表现要用户打开页面确认；已打开的旧窗口需要刷新一次（旧 chunk 会 404）。
+- `5fbd8fc` 那次发布缺一份闸门记录（见开头补记）。
+
+---
+
 ## 2026-11-20 · 生产机 43.138.178.174（共享卡核对关联可经 MCP 撤销 `7e93287`）
 
 **上的是什么**：宿主后端整包，**1 个提交** —— `7e93287`（MCP 新增
