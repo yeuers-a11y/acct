@@ -1,6 +1,6 @@
 <template>
   <!-- --sb-w 跟着折叠状态变：侧栏是一整条通栏的固定列，
-       顶栏/标签栏/内容统统从它右边开始，所以这个宽度就是左边那条留白。 -->
+       顶栏/内容统统从它右边开始，所以这个宽度就是左边那条留白。 -->
   <div class="shell" :class="{ 'sb-off': tabs.sidebarCollapsed }">
     <!-- 收起时不是整条消失，而是收成一条图标带（220px ⇄ 60px）。
          菜单项还在、位置也不跳，只是没了文字；靠 title 提示是什么。
@@ -53,6 +53,19 @@
       <button class="icon-btn" :title="tabs.sidebarCollapsed ? '展开菜单' : '收起菜单'" @click="tabs.toggleSidebar()">
         <el-icon><Fold v-if="!tabs.sidebarCollapsed" /><Expand v-else /></el-icon>
       </button>
+      <!-- 刷新与回首页跟折叠按钮并排放在**顶栏左侧**（用户 2026-11-21：
+           「去掉标签栏后，刷新按钮得留下来，找个合适位置」→「按钮挪到左边，
+           和收起按钮一起」）。它们原来住在标签栏左端，干了同样一件事：
+           与「当前页」有关、又和具体页面无关。 -->
+      <div class="topbar-actions">
+        <button class="icon-btn" :disabled="refreshing"
+                :title="refreshing ? '正在刷新' : '刷新当前页'" @click="refreshView">
+          <el-icon><Refresh /></el-icon>
+        </button>
+        <button class="icon-btn" title="回到首页" @click="onHomeClick">
+          <el-icon><HomeFilled /></el-icon>
+        </button>
+      </div>
 
       <!-- 模块按钮按**分类**断开（分隔线来自 NAV_GROUPS 那一份，
            侧栏的分段用的是同一个数组）：一排平铺的按钮看不出哪几个是一类事。 -->
@@ -118,48 +131,6 @@
       </el-dropdown>
     </header>
 
-    <!-- ── 标签栏：打开过的页面，可关闭、可刷新 ─────────────────────── -->
-    <div class="tabbar no-print">
-      <!-- 刷新：把当前页重新拉一遍。
-           原来的两个「关闭上一页 / 关闭下一页」按钮去掉了 ——
-           关标签这件事右侧的「标签操作」下拉已经能做（关闭其他 / 关闭全部），
-           而「翻到相邻那一页再把它关掉」这个动作本身很容易误伤：
-           标签排到一屏开不下时，这两支按钮点下去关掉的是**人没打算关的那一条**。 -->
-      <button class="tb-btn" :disabled="refreshing"
-              :title="refreshing ? '正在刷新' : '刷新当前页'" @click="refreshView">
-        <el-icon><Refresh /></el-icon>
-      </button>
-      <button class="tb-btn" title="回到首页" @click="onHomeClick">
-        <el-icon><HomeFilled /></el-icon>
-      </button>
-
-      <div class="tb-scroll">
-        <!-- 标签本身要能聚焦、关闭按钮要是真 button：
-             一律用 div + 图标的话，关闭按钮在无障碍树里根本不存在，
-             读屏用户跳不到，纯图标按钮也点不中（只有 8×8 的 svg 命中区）。 -->
-        <div v-for="t in tabs.opened" :key="t.key" class="tb-tab" :class="{ active: t.key === activeKey }"
-             role="tab" :aria-selected="t.key === activeKey" tabindex="0"
-             @click="router.push(t.full || t.path)"
-             @keydown.enter="router.push(t.full || t.path)">
-          <span>{{ t.title }}</span>
-          <button v-if="tabs.opened.length > 1" type="button" class="tb-close"
-                  :aria-label="`关闭 ${t.title}`" title="关闭" @click.stop="closeTab(t.key)">
-            <el-icon><Close /></el-icon>
-          </button>
-        </div>
-      </div>
-
-      <el-dropdown class="tb-more" @command="onTabCommand">
-        <button class="tb-btn" title="标签操作"><el-icon><DArrowRight /></el-icon></button>
-        <template #dropdown>
-          <el-dropdown-menu>
-            <el-dropdown-item command="others" :disabled="!tabs.canClosePrev">关闭其他</el-dropdown-item>
-            <el-dropdown-item command="all" :disabled="!tabs.canClosePrev">关闭全部</el-dropdown-item>
-          </el-dropdown-menu>
-        </template>
-      </el-dropdown>
-    </div>
-
     <main class="content">
       <!-- 别的标签页 / 别的浏览器改了这本账：**不重挂页面**（编辑中的稿子不能丢）。
            以前这里挂一条提示条，用户 2026-11-17 说「不要提示」——删了。
@@ -206,7 +177,7 @@ import MfaReauthDialog from '@/components/MfaReauthDialog.vue'
 import PageSkeleton from '@/components/PageSkeleton.vue'
 import queryCache from '@/data/queryCache'
 import {
-  ArrowDown, Close, DArrowRight, Expand, Fold, HomeFilled, Refresh,
+  ArrowDown, Expand, Fold, HomeFilled, Refresh,
 } from '@element-plus/icons-vue'
 
 const store = useSessionStore()
@@ -548,9 +519,10 @@ function onCommand(cmd) {
   }
 }
 
-/* ── 标签栏 ─────────────────────────────────────────────────────── */
+/* ── 打开过的页面 ───────────────────────────────────────────────── */
 /**
- * 路由一变就把当前页登记进标签栏。
+ * 路由一变就把当前页登记下来（标签栏已去掉，这份记录还在给会话到期、
+ * 切账套回收报表页用）。
  *
  * **path 也要 watch，不能只看 name。** 凭证页的「上一张 / 下一张」走的是
  * **同一个 route name、不同 path**（/vouchers/12 → /vouchers/13）——
@@ -587,20 +559,6 @@ watch(() => `${route.name} ${route.fullPath || route.path}`, () => {
   // 会话到期了就退回公开的那一批。
   store.checkArchiveSession?.()
 }, { immediate: true })
-
-function closeTab(key) {
-  const { next } = tabs.close(key, activeKey.value)
-  if (next) router.push(next)
-}
-
-function onTabCommand(cmd) {
-  if (cmd === 'others') {
-    tabs.closeOthers(activeKey.value)
-  } else if (cmd === 'all') {
-    tabs.closeAll()
-    router.push('/books')
-  }
-}
 
 // 登出把标签清掉：下一个登录的人不该看见上一个用户开着的页面
 watch(() => store.token, (t, old) => { if (old && !t) tabs.reset() })

@@ -1,8 +1,9 @@
 /**
- * 标签栏左端的「刷新当前页」按钮（**线上那份源码**）。
+ * 顶栏左侧的「刷新当前页」按钮（**线上那份源码**）。
  *
  * 用户 2026-10-23 点名：原来那两支「关闭上一页 / 关闭下一页」按钮去掉，
- * 换成一个刷新按钮。
+ * 换成一个刷新按钮。2026-11-21 又点名「去掉标签栏」——
+ * 标签栏整条没了，刷新按钮搬到顶栏右侧，必须还在。
  *
  * 只看源码就下断言：它说的都是「界面上有没有这个东西」，
  * 真跑起来点一遍只能证明点得动，证明不了它没被换成一个别的控件。
@@ -17,6 +18,10 @@ const LAYOUT = fs.readFileSync(
  *  注释里提到那两支按钮的名字是正常的（解释为什么去掉），不该被当成还在。 */
 const LAYOUT_TPL = LAYOUT.slice(
   LAYOUT.indexOf('<template>'), LAYOUT.indexOf('</template>'))
+/** 顶栏那一段。上面的 LAYOUT_TPL 在第一个 </template> 就被截断了（顶栏里
+ *  还有账号菜单的 #dropdown 模板），定位顶栏得从整份源码上切。 */
+const TOPBAR = LAYOUT.slice(
+  LAYOUT.indexOf('<header class="topbar'), LAYOUT.indexOf('</header>'))
 
 let pass = 0, fail = 0
 const t = (name, fn) => {
@@ -24,21 +29,31 @@ const t = (name, fn) => {
   catch (e) { console.log('  FAIL', name, '—', e.message); fail++ }
 }
 
-console.log('== 标签栏：左端是刷新 ==')
+console.log('== 顶栏右侧：刷新当前页 ==')
 
-t('有一支「刷新当前页」按钮', () => {
+t('有一支「刷新当前页」按钮，且在顶栏左侧、挨着折叠按钮', () => {
   assert.match(LAYOUT, /:title="refreshing \? '正在刷新' : '刷新当前页'"/)
   assert.match(LAYOUT, /@click="refreshView"/)
+  // 住在顶栏，而且排在模块菜单之前（用户 2026-11-21：「按钮挪到左边，
+  // 和收起按钮一起」）—— 挂到右边去就会和账套/期间那几个下拉抢位置
+  assert.match(TOPBAR, /@click="refreshView"/)
+  assert.match(TOPBAR, /@click="onHomeClick"/)
+  assert.ok(TOPBAR.indexOf('@click="refreshView"') < TOPBAR.indexOf('<nav class="modules"'),
+    '刷新按钮跑到了模块菜单右边')
 })
 
-t('「关闭上一页 / 关闭下一页」两支按钮去掉了', () => {
+t('标签栏与「关闭上一页 / 关闭下一页」按钮都不在了', () => {
+  // 用户 2026-11-21：「去掉这个」。整条标签栏连样式一起拿走，
+  // 不然模板删了、CSS 还留着，下次有人照着样式又摆回来。
+  assert.doesNotMatch(LAYOUT_TPL, /class="tabbar/)
+  assert.doesNotMatch(LAYOUT_TPL, /tb-tab/)
   assert.doesNotMatch(LAYOUT_TPL, /关闭上一页/)
   assert.doesNotMatch(LAYOUT_TPL, /关闭下一页/)
   // 连着处理它们的两个函数一起走 —— 留着没人调的死函数更难查
   assert.doesNotMatch(LAYOUT, /function closePrev\(/)
   assert.doesNotMatch(LAYOUT, /function closeNext\(/)
-  // 标签栏右端的「标签操作」下拉还在 —— 关标签的路子没被一起砍掉
-  assert.match(LAYOUT, /关闭其他/)
+  assert.doesNotMatch(LAYOUT, /function closeTab\(/)
+  assert.doesNotMatch(LAYOUT, /function onTabCommand\(/)
 })
 
 t('刷新是真的重挂当前页：viewKey 带上刷新计数', () => {

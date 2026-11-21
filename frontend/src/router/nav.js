@@ -58,7 +58,9 @@ export const NAV = [
     group: 'daily',
     landing: 'detail-ledger',
     items: [
-      { name: 'balance', title: '科目余额表', icon: Grid },
+      // 菜单里只叫「余额表」（用户 2026-11-21：「去掉科目」）——
+      // 页内标题、打印与导出文件名仍是「科目余额表」，那是报表的正式名字。
+      { name: 'balance', title: '余额表', icon: Grid },
       { name: 'general-ledger', title: '总账', icon: Notebook },
       { name: 'detail-ledger', title: '明细账', icon: List },
       { name: 'reports', title: '报表', icon: TrendCharts },

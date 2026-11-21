@@ -135,7 +135,7 @@ body {
   @page { size: A4 portrait; margin: 12mm; }
 }
 
-/* ── 外壳：顶部模块条 + 标签栏 + 左侧二级菜单 ────────────────────────
+/* ── 外壳：顶部模块条 + 左侧分类菜单 ──────────────────────────────────
    壳是浅色的。深色只适合做「一点点强调」—— 顶栏一条深蓝的 logo 块、
    选中项左侧一道竖条。整片铺深色会把旁边表格里的红绿数字一起压暗，
    数字是这软件里唯一真正要看的东西，不该跟导航抢亮度。 */
@@ -154,7 +154,7 @@ body {
 }
 
 /* 侧栏是外壳左侧的全高列：y=0 到屏幕底，宽度 --sb-w。
-   顶栏、标签栏、内容统统从它右边开始（.main 的 margin-left）——
+   顶栏、内容统统从它右边开始（.main 的 margin-left）——
    标签栏横穿侧栏顶上那一段是最难看的地方：深色被浅色切断，
    左边那条竖带看着像只剩了半截。侧栏与顶栏、内容一并随外壳居中。 */
 .shell {
@@ -191,6 +191,10 @@ body {
   cursor: pointer; font-size: 17px; transition: background .15s, color .15s;
 }
 .topbar .icon-btn:hover { background: #f1f4f9; color: var(--cwq-chrome-strong); }
+.topbar .icon-btn:disabled { color: #c3c9d4; cursor: not-allowed; }
+/* 刷新 / 回首页紧挨着折叠按钮，属于同一组「我现在这一页」的动作；
+   后面那排模块按钮靠自己的 margin-left 跟它们隔开。 */
+.topbar-actions { display: flex; align-items: center; gap: 2px; margin-left: 2px; }
 
 /* 品牌徽标拿掉后，折叠按钮和模块菜单之间得自己留出呼吸位：
    原来这 16px 是 .brand 的 padding 顺带给的，删了就会 4px 硬贴。 */
@@ -238,45 +242,6 @@ body {
   color: var(--cwq-chrome-strong); white-space: nowrap; transition: background .15s;
 }
 .topbar .user:hover { background: #f1f4f9; }
-
-/* ── 标签栏 ────────────────────────────────────────────────────── */
-.tabbar {
-  display: flex; align-items: stretch; gap: 5px; flex: 0 0 auto;
-  height: 38px; padding: 5px 8px;
-  background: var(--cwq-tabbar); border-bottom: 1px solid var(--cwq-hairline);
-}
-.tb-btn {
-  display: flex; align-items: center; justify-content: center;
-  width: 28px; border: 1px solid transparent; border-radius: 6px;
-  background: transparent; color: var(--cwq-chrome-text); cursor: pointer;
-  transition: background .15s, color .15s;
-}
-.tb-btn:hover:not(:disabled) { background: #fff; color: var(--cwq-chrome-active); }
-.tb-btn:disabled { color: #c3c9d4; cursor: not-allowed; }
-
-.tb-scroll { display: flex; align-items: stretch; gap: 5px; flex: 1; min-width: 0; overflow-x: auto; }
-.tb-scroll::-webkit-scrollbar { height: 0; }
-.tb-tab {
-  display: flex; align-items: center; gap: 6px; padding: 0 8px 0 13px;
-  border: 1px solid transparent; border-radius: 7px;
-  background: transparent; color: var(--cwq-chrome-text); font-size: 13px;
-  white-space: nowrap; cursor: pointer; user-select: none; transition: background .15s, color .15s;
-}
-.tb-tab:hover { background: rgba(255, 255, 255, .8); color: var(--cwq-chrome-strong); }
-.tb-tab.active {
-  background: #fff; color: var(--cwq-chrome-active); font-weight: 600;
-  border-color: var(--cwq-hairline);
-  box-shadow: 0 1px 3px rgba(20, 28, 40, .07);
-}
-.tb-close {
-  display: flex; align-items: center; justify-content: center;
-  width: 16px; height: 16px; padding: 0; font-size: 12px;
-  border: 0; border-radius: 50%; background: transparent;
-  color: #a9b0bd; cursor: pointer; transition: background .15s, color .15s;
-}
-.tb-close:hover { background: #dfe4ec; color: var(--cwq-chrome-strong); }
-.tb-tab:focus-visible { outline: 2px solid var(--cwq-chrome-active); outline-offset: 1px; }
-.tb-more { display: flex; align-items: center; }
 
 /* ── 主体 ─────────────────────────────────────────────────────── */
 .sidebar {

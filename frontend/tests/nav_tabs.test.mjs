@@ -185,7 +185,7 @@ t('切页面会开一条新标签', () => {
 t('标题取自菜单，不是路由 path', () => {
   const s = fresh()
   s.open(R('balance', '/balance'))
-  assert.equal(s.opened[0].title, '科目余额表')
+  assert.equal(s.opened[0].title, '余额表')
 })
 t('重复切同一个页面只激活，不新增', () => {
   const s = fresh()
@@ -403,7 +403,7 @@ console.log('== P3-10b MainLayout 的 watcher：同 name 换 path 也要通知�
  * name 一个字没变，watcher 根本不触发，标签记的 path 就停在第一张 ——
  * 关掉标签再点回来会跳到**另一张凭证**，看着像丢数据。
  *
- * 照旧不写等价物：从**真实组件源码**里把「标签栏」那一节下面的那条 watch(...)
+ * 照旧不写等价物：从**真实组件源码**里把那条通知标签的 watch(...)
  * 连括号配平一起原样抠出来，配真实的 vue watch 和真实的 tabs store 跑。
  * 被测的就是源码里那条通知本身，所以这条用例红了只可能是真出问题了。
  */
@@ -413,7 +413,7 @@ const LAYOUT_SRC = fs.readFileSync(
 /**
  * 抠出 MainLayout 里那条「切路由就通知标签」的 watch(...)，并自检。
  *
- * 故意**不靠章节注释定位**：文件里「标签栏」这三个字出现了三次（模板、脚本、样式），
+ * 故意**不靠章节注释定位**：文件里「标签」这两个字出现在好几处（模板、脚本、样式），
  * 按注释抠很容易抠到别处去，而抠错了下面那些断言照样会过 —— 空转比红更坏。
  * 所以这里扫出所有 watch(...)，挑那条真的在调 tabs.open 的，
  * 并且要求**有且只有一条**，多出来一条就说明通知的口子不止一处。
@@ -566,21 +566,6 @@ t('从存储读回来的标签：完整地址就是那个裸路径（存储里�
   s.open(R('balance', '/balance'))
   const again = reload()
   assert.equal(again.opened[0].full, '/balance')
-})
-
-/**
- * 标签栏那个 @click 到底是往哪儿跳 —— 从**真实模板源码**里抠出来跑，
- * 不写等价物：抠错地方断言照样会过，空转比红更坏。
- */
-t('标签栏点开的是完整地址（带 query 的那个），不是裸路径', () => {
-  const clicks = [...LAYOUT_SRC.matchAll(/@click="(router\.push\([^"]+\))"/g)].map((m) => m[1])
-  const tabClick = clicks.find((c) => /t\.(full|path)/.test(c))
-  assert.ok(tabClick, '标签栏那个 @click 找不到了')
-  const pushed = []
-  const router = { push: (to) => pushed.push(to) }
-  new Function('router', 't', tabClick)(router, { full: '/vouchers?kw=%E8%AE%B00', path: '/vouchers' })
-  assert.equal(pushed[0], '/vouchers?kw=%E8%AE%B00',
-    '标签栏点开的是裸路径 —— 切回这一页时查询条件会被重置')
 })
 
 process.exit(fail ? 1 : 0)
