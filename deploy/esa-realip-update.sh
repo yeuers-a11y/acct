@@ -290,7 +290,9 @@ if [ "$(id -u)" = "0" ]; then
 else
   INSTALL_OWNER=()
 fi
-if ! install -m 0644 "${INSTALL_OWNER[@]}" "$TMP" "$TARGET"; then
+# 写成 `${A[@]+"${A[@]}"}` 是给 bash 3.2（macOS 自带）的：`set -u` 下直接展开
+# 空数组会报 unbound variable，而沙箱演练就是在本机的 3.2 上跑的。
+if ! install -m 0644 ${INSTALL_OWNER[@]+"${INSTALL_OWNER[@]}"} "$TMP" "$TARGET"; then
   rm -f "$TMP"
   echo "✗ 写不进 ${TARGET} —— 不改任何东西（要 root 身份，或换一个可写的路径）" >&2
   exit 1
