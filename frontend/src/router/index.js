@@ -47,6 +47,7 @@ const routes = [
       { path: 'reports', name: 'reports', component: () => import('@/views/report/ReportList.vue'), meta: { title: '报表', requiresBook: true } },
       { path: 'reports/:templateId', name: 'report-view', component: () => import('@/views/report/ReportView.vue'), meta: { title: '报表', requiresBook: true } },
       { path: 'periods', name: 'periods', component: () => import('@/views/period/PeriodPanel.vue'), meta: { title: '期末结账', requiresBook: true } },
+      { path: 'batch-print', name: 'batch-print', component: () => import('@/views/print/BatchPrint.vue'), meta: { title: '批量打印', requiresBook: true } },
       { path: 'subjects', name: 'subjects', component: () => import('@/views/subject/SubjectTree.vue'), meta: { title: '科目表', requiresBook: true } },
       { path: 'audit', name: 'audit', component: () => import('@/views/system/AuditLog.vue'), meta: { title: '操作日志', adminOnly: true, requiresBook: true } },
       { path: 'vouchers/organize', name: 'voucher-organize', component: () => import('@/views/voucher/VoucherOrganize.vue'), meta: { title: '整理凭证', requiresBook: true } },

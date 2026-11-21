@@ -8,6 +8,7 @@
 import {
   Collection, Connection, DataAnalysis, Document, Files, Folder, Grid, List,
   Notebook, Printer, Setting, Sort, Tickets, TrendCharts, Upload, User, Coin,
+  CopyDocument,
   CircleCheck, Lock, Calendar, Tools, Bell,
 } from '@element-plus/icons-vue'
 
@@ -49,6 +50,10 @@ export const NAV = [
       // 结账是录完凭证之后的下一步，跟着「凭证」这一条线走最顺；
       // 原来它跟打印模板混在一个「期末与输出」模块里，两件事互不相干。
       { name: 'periods', title: '期末结账', icon: CircleCheck },
+      // 批量打印：结完账之后要把一整年的凭证印出来，按一个月一个月点
+      // 「打印」太慢（用户 2026-11-21 批注）。它跟「打印模板」是平级的两件事，
+      // 所以图标用 CopyDocument，不用那边已经在用的 Printer。
+      { name: 'batch-print', title: '批量打印', icon: CopyDocument },
     ],
   },
   {

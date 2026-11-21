@@ -762,6 +762,7 @@ def _attach_subject_paths(voucher: dict, paths: dict[int, str]) -> dict:
 def _voucher_html(db: Session, book: Book, period: Period, tpl: dict,
                   status: Optional[str] = None, max_pages: Optional[int] = None,
                   note: str = "", voucher_ids: Optional[list[int]] = None,
+                  period_ids: Optional[list[int]] = None,
                   print_order: str = PRINT_ORDER_NORMAL,
                   reverse: bool = False,
                   print_invoices: bool = False) -> str:
@@ -780,10 +781,23 @@ def _voucher_html(db: Session, book: Book, period: Period, tpl: dict,
 
     ``print_invoices`` 把标准发票接在凭证末片之后，合并成半页队列再拼版；
     非标准票独占整页，集中放在队列前面。
+
+    ``period_ids`` 是**一次印多个期间**（用户 2026-11-21「批量打印」）：
+    给了它就按这批期间的凭证取数，与 ``voucher_ids``（点名要哪几张）互不冲突。
     """
     from app.accounting.vouchers import query_vouchers
 
-    if voucher_ids is None:
+    if voucher_ids is None and period_ids:
+        # **一次印多个期间**（用户 2026-11-21「批量打印」）：按期间 id 的**集合**
+        # 取，不是按区间 —— 勾了哪几个月就印哪几个月，中间没勾的不许顺带印出来。
+        ids = list(dict.fromkeys(period_ids))
+        stmt = select(Voucher).where(
+            Voucher.book_id == book.id, Voucher.period_id.in_(ids)
+        ).options(selectinload(Voucher.entries))
+        if status:
+            stmt = stmt.where(Voucher.status == status)
+        vouchers = list(db.scalars(stmt).unique().all())
+    elif voucher_ids is None:
         vouchers, _ = query_vouchers(db, book.id, from_period=period, to_period=period,
                                      status=status, page_size=5000)
     else:
@@ -818,7 +832,7 @@ def _voucher_html(db: Session, book: Book, period: Period, tpl: dict,
     _check_print_line_count(sum(len(v.entries) for v in shown), "记账凭证")
 
     period_codes = {}
-    if voucher_ids is not None and shown:
+    if (voucher_ids is not None or period_ids) and shown:
         periods = db.scalars(select(Period).where(
                 Period.book_id == book.id,
                 Period.id.in_({v.period_id for v in shown}),
@@ -1333,6 +1347,7 @@ def _render_scope(
     subject_scope: str = "all",
     status: Optional[str] = None,
     voucher_ids: Optional[list[int]] = None,
+    period_ids: Optional[list[int]] = None,
     max_pages: Optional[int] = None,
     note: str = "",
     user: Optional[SysUser] = None,
@@ -1368,6 +1383,7 @@ def _render_scope(
     if scope == "VOUCHER":
         return _voucher_html(db, book, period, tpl, status=status,
                              max_pages=max_pages, note=note, voucher_ids=voucher_ids,
+                             period_ids=period_ids,
                              print_order=print_order, reverse=reverse,
                              print_invoices=print_invoices)
 
@@ -1487,6 +1503,7 @@ def _print_order_arg(raw: Optional[str]) -> str:
 def print_vouchers(book_id: int, period_id: Optional[int] = None,
                    template_id: Optional[int] = None, status: Optional[str] = None,
                    voucher_ids: Optional[str] = None,
+                   period_ids: Optional[str] = None,
                    orientation: Optional[str] = None,
                    print_order: Optional[str] = Query(None),
                    reverse: bool = Query(False),
@@ -1502,6 +1519,10 @@ def print_vouchers(book_id: int, period_id: Optional[int] = None,
 
     ``print_invoices`` 是**「发票打印」开关**：每张纸印完之后，把它那几张凭证
     各自的发票原件接在后面印（发票原件就是凭证的附件）。
+
+    ``period_ids`` 是**一次印多个期间**（用户 2026-11-21：「批量打印」页面）：
+    逗号分隔的期间 id —— 与 ``period_id`` / ``voucher_ids`` 一样，
+    它是「这一次打印的范围」，不进模板。
     """
     selected_ids = None
     if voucher_ids is not None:
@@ -1513,6 +1534,23 @@ def print_vouchers(book_id: int, period_id: Optional[int] = None,
             raise HTTPException(422, "所选凭证编号格式无效") from exc
         if not selected_ids or any(voucher_id <= 0 for voucher_id in selected_ids):
             raise HTTPException(422, "至少选择一张有效凭证")
+    selected_period_ids = None
+    if period_ids is not None:
+        try:
+            selected_period_ids = list(dict.fromkeys(
+                int(value.strip()) for value in period_ids.split(',') if value.strip()
+            ))
+        except ValueError as exc:
+            raise HTTPException(422, "会计期间编号格式无效") from exc
+        if not selected_period_ids or any(pid <= 0 for pid in selected_period_ids):
+            raise HTTPException(422, "至少选择一个有效会计期间")
+        # **归属校验与 `_period` 同一句**：不属于本账套的期间一律 404。
+        # 期间 id 是前端传来的任意整数，不是授权凭据 —— 别家账套的期间拿过来
+        # 会连着别家的凭证一起印出来（HTTP 200 + 错数据）。
+        owned = set(db.scalars(select(Period.id).where(
+            Period.book_id == book.id, Period.id.in_(selected_period_ids))).all())
+        if len(owned) != len(selected_period_ids):
+            raise HTTPException(404, "会计期间不存在")
     tpl = _tpl_dict(_template(db, book, "VOUCHER", template_id, user.id))
     # 「一页几张」只由模板的 slots_per_page 决定，不跟着这次的打印参数变 ——
     # 用户在模板里定的密度就是这本的账密度，不该被一次性的打印悄悄改掉。
@@ -1520,6 +1558,7 @@ def print_vouchers(book_id: int, period_id: Optional[int] = None,
     return _html_response(_render_scope(db, book, "VOUCHER", tpl,
                                         period_id=period_id, status=status,
                                         voucher_ids=selected_ids,
+                                        period_ids=selected_period_ids,
                                         print_order=_print_order_arg(print_order),
                                         reverse=reverse,
                                         print_invoices=print_invoices))

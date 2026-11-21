@@ -82,13 +82,14 @@ t('非管理员看不到「操作日志 / 用户与授权」', () => {
   // 「数据安全」也是管理员页：它管的是 AccessKey，普通会计不该看见。
   assert.ok(!names.includes('data-security'), '非管理员看到了数据安全')
 })
-t('管理员侧栏是 20 项（整理凭证 / 凭证导入 标了 hidden 不进侧栏）', () => {
+t('管理员侧栏是 21 项（整理凭证 / 凭证导入 标了 hidden 不进侧栏）', () => {
   const names = visibleNav(true).flatMap(m => m.items.map(i => i.name))
   // 这条是**钉子**：加一项菜单就要回来改这个数。少改说明菜单没进侧栏，
   // 多改说明它进了不该进的地方（hidden 失效、adminOnly 失效）。
   // 19 = 18 + 「二次验证」（管理员邮箱二次验证设置页，2026-10-20 新增）。
   // 20 = 19 + 「流水对账」（2026-10-27，与发票导入同级的独立功能）。
-  assert.equal(names.length, 20, `实际 ${names.length}`)
+  // 21 = 20 + 「批量打印」（2026-11-21，期末结账之后）。
+  assert.equal(names.length, 21, `实际 ${names.length}`)
   assert.ok(names.includes('mfa-settings'), '二次验证设置页没进侧栏')
   assert.ok(!names.includes('voucher-organize'), '整理凭证又冒进侧栏了')
   assert.ok(!names.includes('voucher-import'), '凭证导入又冒进侧栏了')
@@ -117,6 +118,20 @@ t('hidden 的项仍留在 NAV 里，标签页标题才认得出', () => {
   const hidden = NAV.flatMap(m => m.items).filter(i => i.hidden)
   assert.deepEqual(hidden.map(i => i.name).sort(), ['voucher-import', 'voucher-organize'])
   for (const i of hidden) assert.ok(i.title, `${i.name} 缺标题`)
+})
+
+t('「批量打印」紧跟在「期末结账」后面，路由里也得有这一项', () => {
+  const items = NAV.find(m => m.key === 'voucher').items
+  const names = items.map(i => i.name)
+  assert.ok(names.includes('batch-print'), '批量打印没进菜单')
+  assert.equal(names.indexOf('batch-print'), names.indexOf('periods') + 1,
+    '批量打印不在期末结账后面')
+  assert.equal(items.find(i => i.name === 'batch-print').title, '批量打印')
+  // **菜单与路由两边都要有**（nav.js 顶上的规矩）：漏了路由，菜单点开是白页，
+  // 而路由仍能直接敲地址进得去 —— 那种漏网最难在测试里发现。
+  const router = fs.readFileSync(new URL('../src/router/index.js', import.meta.url), 'utf8')
+  assert.match(router, /name: 'batch-print'/, 'router/index.js 里没有 batch-print 路由')
+  assert.match(router, /title: '批量打印'/, '路由标题与菜单对不上')
 })
 
 // ---- 模块落地页 ----
