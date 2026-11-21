@@ -7546,3 +7546,91 @@ element-plus 就把表格按 948 摆（`table-layout` 里 `bodyWidth = bodyMinWi
   它真的接住了。
 - 打印预览每次切开关仍会**重拉整份 HTML**（打印预览本来就是整页结构，这是已知取舍）。
 - GitHub 推送因代理未监听**仍未完成**，待网络恢复后补 `git push origin master`（纯存档，不影响生产）。
+
+---
+
+## 2026-11-21 · 生产机 43.138.178.174（年末补结转损益 + 动静分离试过又退回 + MCP 鉴权少借一条连接：`283ad0f`）
+
+### 上了什么（5 个提交）
+
+| 提交 | 内容 |
+| --- | --- |
+| `5767e87` | 年末结转前**补做未结转损益**，再重新生成「结转本年利润」（`periods.py` / `PeriodPanel.vue` / 新测试） |
+| `283ad0f` | 未结转损益的判定改成**含未记账**，与结转损益同一口径；补一条能咬住的用例 |
+| `ec0b372` | MCP 限流不再回查令牌归属 —— 鉴权从「每请求借 2 条 PG 连接」降到 1 条 |
+| `b2a47fe` | 动静分离：`cdn.xins.live` vhost、源站 CSP 放行、`deploy.sh` 读站点级 `.deploy.env` |
+| `a8eefb3` | `esa-realip-update.sh` 兼容 bash 3.2 的空数组展开 |
+
+### 闸门
+
+| 闸门 | 结果 |
+| --- | --- |
+| 后端全量 `pytest`（`-n 2`，`PLUGIN_ENABLED=false`） | **5147 passed / 10 skipped** |
+| 期末结转相关 8 个文件（补口径后） | 115 → 73 passed（含新增 4 条） |
+| MCP 鉴权 / 限流 | 30 passed |
+| nginx 网关测试 | 18 passed |
+| 前端 `node --test` | 361 passed |
+| 前端 `npm run build` | 通过（含 brotli 预压缩 165 个文件） |
+| 文档四闸（regroup / toc / refs / refs 用例） | 全绿，`ARCHITECTURE.md` 重建后逐字未变 |
+| `deploy/tests/test_deploy.sh` | **368 通过 / 0 失败**（本轮修掉 bash 3.2 那 3 条后） |
+| `tools/check-artifact-clean.py` | 通过（424 / 40 / 339 个成员） |
+| `docker` / `plugin-browser` | **未跑**：离线环境装不了依赖 / 插件不在产物里 |
+
+产物在本地出（`COPYFILE_DISABLE=1`），投放后在目标机 `sha256sum --check` 三个归档全 OK，
+`manifest.txt` 的 `sha=` 与文件名一致。
+
+### 发布过程
+
+`setsid` 脱离 SSH 会话，输出 `/root/deploy-283ad0fc12d8.log`，退出码 `0`。
+22:17:26 开始 → 22:17:49「✅ 发布完成」，**23 秒**。
+
+| 时刻 | 事件 |
+| --- | --- |
+| 22:17:32 | 备份当前版本；库备份完成 |
+| 22:17:39 | schema `0060_report_net_measures`（与迁移前相同 ⇒ 本次迁移是空操作） |
+| 22:17:39 | 启动预检通过；socket 判定四项全过 |
+| 22:17:40 | 代码切到 `283ad0fc12d8`；前端 `dist -> releases/dist-283ad0fc12d8-20261121-221726` |
+| 22:17:40 | 装配运行时配置：`apiBase=/api` `assetBase=https://cdn.xins.live/`（**这是当次的值，随后回退，见下**） |
+| 22:17:46 | `/api/health` 应答，三个插件 READY |
+| 22:17:49 | 发布后体检全过（备份、看门狗、日志轮转、journald 上限、TRUSTED_PROXIES） |
+
+上线后核对：`NRestarts=0`、`ActiveState=active`；线上 `periods.py` / `auth.py` /
+`asgi.py` 的 sha256 与本地**逐字相同**；`index.html` 引用的是本版哈希资源。
+
+### 当晚的教训：静态走 CDN 这一半**不成立**，已回退
+
+发布完成后的外部验收发现页面白屏。查下来的链路：
+
+1. 源站按 `Accept-Encoding` 发预压缩的 br 变体，所以静态响应带 `Vary: Accept-Encoding`；
+2. ESA 对这个组合返回 **`x-site-cache-status: BYPASS`** —— 不缓存、每次回源；
+3. 浏览器发的 `Accept-Encoding` 正是 `gzip, deflate, br, zstd`，所以**每个 chunk
+   都在走「边缘 → 源站」那一跳**；
+4. 那一跳本身有失败率：强制回源 20 次里 **5 次 522**（25%），入口 chunk 挂一次就白屏。
+
+同一份资源只改请求头就分裂成两种结果：
+
+| 请求的 Accept-Encoding | 结果 |
+| --- | --- |
+| `identity` | 200 + ACAO，之后 `MISS → HIT`（缓存住了） |
+| `gzip, deflate, br, zstd`（浏览器） | 522，`BYPASS` |
+
+所以**「ESA 会重试 GET」这条救不了静态**：它压根没进缓存。处理：
+
+- `.deploy.env` 改回 `CWQ_ASSET_BASE=/`，`index.html` 里的
+  `https://cdn.xins.live/assets/` 换回 `/assets/`（`emit_frontend_runtime.py`
+  只加前缀、不剥前缀，这一点已写进 README）；
+- `cdn.xins.live` 的 vhost 留着、CSP 放行留着 —— 等把它的源站改成 OSS 再启用；
+- 回退后真实浏览器加载：页面完整渲染，资源全部同源。
+
+**MCP 那一半是成的**：`acct` 直连后 `POST /api/mcp` 40/40 到达源站（401，说明
+路由与鉴权都正常），零 522；发布前经 ESA 是 5–8% 522。
+
+### 已知问题 / 限制
+
+- **`cdn.xins.live` 目前空转**。要用起来必须把 ESA 里它的源站改成 OSS
+  （发布带 `CWQ_CDN_UPLOAD=1`），否则会重复今晚这个白屏。
+- **acct 直连后源站 IP 是公开的**，ESA 的 WAF / DDoS 不再挡在前面。
+- 年末补结转损益**只在单测里验过**，没有在生产上真跑一次年度结转（那是写操作）。
+- 后端全量跑在口径修正那一行**落盘之前**开始；该行由期末 8 个文件与新增 4 条用例
+  单独覆盖。
+- 真实浏览器里**只验了页面加载**，没有登录后逐页点。

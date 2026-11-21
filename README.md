@@ -788,38 +788,51 @@ ESA 比上面那套多两件事：
 实在加不了响应头的 CDN，可以用 `VITE_FORMAT=iife` 构建成普通脚本
 （普通脚本默认不走 CORS 校验，代价是不能代码分割，首屏多下一些代码）。
 
-#### 形态二之生产实例：acct 直连、cdn.xins.live 发静态（2026-11-21 起）
+#### 形态二之生产实例：acct 直连（2026-11-21 起）
 
-生产现在的形态是这个变体的**具体落地**：
-
-| 域名 | 走什么 | 发什么 |
-| --- | --- | --- |
-| `acct.xins.live` | **直连源站**（DNS 的 A 记录，不过 CDN） | 页面、`/api/*`、`/downloads/` |
-| `cdn.xins.live` | 阿里云 ESA | **只有** `/assets/`（带内容哈希的 JS/CSS/字体/图片） |
-
-发布时传：
-
-```bash
-CWQ_ASSET_BASE=https://cdn.xins.live/
-# CWQ_ORIGIN 不用传：页面本身就在源站，/runtime-config.js 走同源即可。
-```
-
-源站 nginx 多一份 vhost：`deploy/nginx/cdn.xins.live.conf`（只发静态产物，
-其余一律 404）。CSP 里要放行 `https://cdn.xins.live`（`script/style/font/img-src`），
-否则资源会被浏览器**静默**拦掉。
+生产现在的形态是：**`acct.xins.live` 直连源站**（DNS 的 A 记录，不过 CDN），
+页面、`/api/*`、`/downloads/` 与静态资源全部同源。`cdn.xins.live` 的 vhost
+（`deploy/nginx/cdn.xins.live.conf`）已经就位、只发 `/assets/`，但**当前没有
+启用**（`.deploy.env` 里是 `CWQ_ASSET_BASE=/`）。
 
 **为什么要把 acct 摘出 CDN**：2026-11-21 实测，经 ESA 回源的 **POST** 有
 ~5–8% 直接 522（`proxy-status: esa; error=connection_timeout`），而 GET 会被
 ESA 自动重试，所以看起来「只有 MCP 偶尔挂」—— MCP 的工具调用全是 POST。
-直连源站 40/40 全部到达。静态资源是 GET，正是 CDN 能安全承担的那一类。
+直连源站 60/60 全部到达、最慢 0.23 秒。
+
+**为什么静态也没留在 CDN 上**（同一天晚上试过、已回退）：源站按
+`Accept-Encoding` 发预压缩的 br 变体，所以响应带 `Vary: Accept-Encoding`。
+ESA 对这个组合的处理是 **`x-site-cache-status: BYPASS`** —— 不缓存、每次都回源。
+实测（同一份资源、只改请求头）：
+
+| 请求的 Accept-Encoding | 结果 |
+| --- | --- |
+| `identity` | 200 + `Access-Control-Allow-Origin: *`，之后 `MISS → HIT`（缓存住了） |
+| `gzip, deflate, br, zstd`（**浏览器都这么发**） | 522，`BYPASS` |
+
+也就是说浏览器打过来的每一个 chunk 都在走「边缘 → 源站」那一跳，实测
+25%（5/20 强制回源）拿 522；入口 chunk 挂一次就是白屏。所以静态也回到同源：
+`CWQ_ASSET_BASE=/`，`acct.xins.live/assets/*` 直接由源站 nginx 发。
+
+**要让 cdn.xins.live 真正可用**，得让它不再回源到这台机器：
+把 ESA 里 `cdn.xins.live` 的源站改成 OSS bucket，发布时带 `CWQ_CDN_UPLOAD=1`
+（见下一节）。ESA → OSS 是同云内网，不存在跨境那一跳；OSS 也不回
+`Vary: Accept-Encoding`。改完再把 `.deploy.env` 的 `CWQ_ASSET_BASE` 换回
+`https://cdn.xins.live/` 重发一次即可，vhost 与 CSP 都已经备好了。
 
 **切换顺序**（顺序错了页面会白屏）：
 
 1. 先把 `cdn.xins.live` 在 ESA 里接好、源站装好这份 vhost 并 `nginx -t` 通过；
-2. 用 `CWQ_ASSET_BASE=https://cdn.xins.live/` 发布一次前端，确认页面与资源都正常；
+2. 用 `CWQ_ASSET_BASE=https://cdn.xins.live/` 发布一次前端，**用真实浏览器**
+   确认页面与资源都正常（`curl` 正常不代表浏览器正常 —— 见上面那张表）；
 3. **最后**再把 `acct.xins.live` 的 DNS 从 CDN 改成直连源站的 A 记录。
 
 回退：第 2 步用 `CWQ_ASSET_BASE=/` 重发一次即可，vhost 留着无害。
+注意入口页里的资源地址是**绝对前缀**：从 CDN 换回同源时，
+`emit_frontend_runtime.py` 只会给 `/assets/...` 加前缀、不会剥前缀，
+所以要把 `index.html` 里的 `https://cdn.xins.live/assets/` 换回 `/assets/`
+（或干脆重发一次产物）。
+
 
 #### 静态资源托管在 OSS（源站一个字节都不出）
 
