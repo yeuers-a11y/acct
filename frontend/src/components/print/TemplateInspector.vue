@@ -688,14 +688,18 @@ const FIELD_DOC = [
       { key: 'code', desc: '科目编码' },
       { key: 'name', desc: '科目名称' },
       { key: 'level', desc: '科目级次' },
+      { key: 'opening_direction', desc: '期初方向' },
+      { key: 'opening', desc: '期初余额' },
       { key: 'opening_debit', desc: '期初借方' },
       { key: 'opening_credit', desc: '期初贷方' },
       { key: 'period_debit', desc: '本期借方发生额' },
       { key: 'period_credit', desc: '本期贷方发生额' },
+      { key: 'ytd_debit', desc: '本年借方累计' },
+      { key: 'ytd_credit', desc: '本年贷方累计' },
+      { key: 'closing_direction', desc: '期末方向' },
+      { key: 'closing', desc: '期末余额' },
       { key: 'closing_debit', desc: '期末借方' },
       { key: 'closing_credit', desc: '期末贷方' },
-      { key: 'opening', desc: '期初余额' },
-      { key: 'closing', desc: '期末余额' },
     ],
   },
 ]
@@ -704,8 +708,10 @@ const COLUMN_KEYS_BY_SCOPE = {
   VOUCHER: ['line_no', 'summary', 'subject', 'debit', 'credit'],
   LEDGER: ['month', 'day', 'voucher_no', 'summary', 'debit', 'credit', 'direction', 'balance'],
   DETAIL_LEDGER: ['month', 'day', 'voucher_no', 'summary', 'debit', 'credit', 'direction', 'balance'],
-  BALANCE: ['code', 'name', 'level', 'opening', 'opening_debit', 'opening_credit',
-    'period_debit', 'period_credit', 'closing', 'closing_debit', 'closing_credit'],
+  BALANCE: ['code', 'name', 'level', 'opening_direction', 'opening',
+    'opening_debit', 'opening_credit', 'period_debit', 'period_credit',
+    'ytd_debit', 'ytd_credit', 'closing_direction', 'closing',
+    'closing_debit', 'closing_credit'],
 }
 
 const PALETTE = [

@@ -165,6 +165,18 @@ t('科目范围必须一路带到打印和导出', () => {
   // 否则同一个问题会以「屏幕上对、纸上错」的形式出现，最难查。
   assert.match(BALANCE, /subject_scope: scope\.value/, '打印/导出没带科目范围')
 })
+t('十列都用最小宽度自适应，且合计能在同一页放下', () => {
+  // 原来九列写死宽度合计 1308px，比桌面账页宽出三百多，期末余额被挤出屏幕 ——
+  // 用户得左右滑才看得到这一列，而余额表最要紧的就是它。
+  // 桌面账页：外壳 1280 − 侧栏 220 − 页内边距 32 − 卡片内边距 30 ≈ 998px。
+  const start = BALANCE.indexOf('<el-table :data="visibleRows"')
+  const end = BALANCE.indexOf('</el-table>', start)
+  const table = BALANCE.slice(start, end)
+  const widths = [...table.matchAll(/min-width="(\d+)"/g)].map((m) => Number(m[1]))
+  assert.equal(widths.length, 10, '余额表应有十列最小宽度')
+  assert.ok(widths.reduce((a, b) => a + b, 0) <= 998, '列宽合计超过桌面账页')
+  assert.doesNotMatch(table, /\swidth="\d+"/, '还有固定宽度列，不会随账页伸缩')
+})
 
 console.log('')
 console.log(`通过 ${pass} / 失败 ${fail}`)

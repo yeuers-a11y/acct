@@ -36,9 +36,9 @@
            复选框就会勾出一个两边都不是的结果，还得让人猜现在是哪个口径。
            三档互斥就用单选，用户永远只需要回答一个问题。 -->
       <el-radio-group v-model="scope" size="default">
-        <el-radio-button value="top">仅一级科目</el-radio-button>
-        <el-radio-button value="leaf">仅明细科目</el-radio-button>
-        <el-radio-button value="all">全部科目</el-radio-button>
+        <el-radio-button value="top">仅一级</el-radio-button>
+        <el-radio-button value="leaf">仅明细</el-radio-button>
+        <el-radio-button value="all">全部</el-radio-button>
       </el-radio-group>
       <span class="spacer" />
       <!-- 三颗动作按钮**整体**换行。工具栏宽度不够时 flex-wrap 会把最后一颗
@@ -76,9 +76,13 @@
         <span class="muted">{{ moveLabel }} {{ reportNumber(data.check?.total_debit) }} / {{ reportNumber(data.check?.total_credit) }}</span>
       </div>
 
+      <!-- 十列都按最小宽度给：固定宽度加起来 1308px，比桌面账页（侧栏展开时约
+           998px）宽出三百多，期末余额那一列直接被挤出可视区，非得左右滑才看得见 ——
+           而余额表最要紧的就是期末余额。全部改成 min-width 后由 Element Plus
+           按比例分剩余空间，列宽合计 980px，一页放得下。 -->
       <el-table :data="visibleRows" border size="small" class="ledger" v-loading="loading">
-        <el-table-column label="编码" width="90" prop="code" />
-        <el-table-column label="科目名称" min-width="220">
+        <el-table-column label="编码" min-width="72" prop="code" />
+        <el-table-column label="科目名称" min-width="140" show-overflow-tooltip>
           <template #default="{ row }">
             <span :style="{ paddingLeft: `${(row.level - 1) * 14}px` }">
               <b v-if="!row.is_leaf">{{ row.name }}</b>
@@ -86,28 +90,28 @@
             </span>
           </template>
         </el-table-column>
-        <el-table-column label="期初方向" width="72" align="center" prop="opening_direction" />
-        <el-table-column label="期初余额" width="120" align="right">
+        <el-table-column label="期初方向" min-width="68" align="center" prop="opening_direction" />
+        <el-table-column label="期初余额" min-width="104" align="right">
           <template #default="{ row }">{{ reportNumber(row.opening) }}</template>
         </el-table-column>
-        <el-table-column :label="moveDebitLabel" width="120" align="right">
+        <el-table-column :label="moveDebitLabel" min-width="104" align="right">
           <template #default="{ row }">{{ reportNumber(row.period_debit) }}</template>
         </el-table-column>
-        <el-table-column :label="moveCreditLabel" width="120" align="right">
+        <el-table-column :label="moveCreditLabel" min-width="104" align="right">
           <template #default="{ row }">{{ reportNumber(row.period_credit) }}</template>
         </el-table-column>
         <!-- 本年两列在区间模式下**不显示**：
              区间跨年（2026-11 ~ 2027-02）时「本年」是哪个年都不成立 ——
              2027-02 的本年累计只含 2027 年，摆在「区间」表里会被当成整段的数。
              与其给一个语义不对的数，不如不给这一列。 -->
-        <el-table-column v-if="!isRange" label="本年借方" width="120" align="right">
+        <el-table-column v-if="!isRange" label="本年借方" min-width="104" align="right">
           <template #default="{ row }">{{ reportNumber(row.ytd_debit) }}</template>
         </el-table-column>
-        <el-table-column v-if="!isRange" label="本年贷方" width="120" align="right">
+        <el-table-column v-if="!isRange" label="本年贷方" min-width="104" align="right">
           <template #default="{ row }">{{ reportNumber(row.ytd_credit) }}</template>
         </el-table-column>
-        <el-table-column label="期末方向" width="76" align="center" prop="direction" />
-        <el-table-column label="期末余额" width="130" align="right">
+        <el-table-column label="期末方向" min-width="68" align="center" prop="direction" />
+        <el-table-column label="期末余额" min-width="112" align="right">
           <template #default="{ row }"><b>{{ reportNumber(row.closing) }}</b></template>
         </el-table-column>
       </el-table>

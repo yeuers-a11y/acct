@@ -248,12 +248,12 @@ def test_科目列没有路径时退回科目名而不是空():
 def test_表格页含表头与行():
     tpl = validate_template("BALANCE", {})
     rows = [{"code": "1002", "name": "银行存款", "level": 1,
-             "opening_debit": "200000", "period_credit": "97000"}]
+             "opening_direction": "借", "opening": "200000", "period_credit": "97000"}]
     html = render_table_page(tpl, {"company": "X", "period": "2026-12"}, rows, 1, 1)
     assert "科目余额表" in html
     assert "银行存款" in html and "200,000.00" in html
-    # 级次是居中列，不能被当成金额格式化成 "1.00"
-    assert ">1<" in html and "1.00" not in html
+    # 「期初方向」是居中列，不能被当成金额格式化成 "1.00"
+    assert ">借<" in html and "1.00" not in html
 
 
 def test_表格页空数据显示占位():

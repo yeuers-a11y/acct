@@ -221,20 +221,53 @@ def test_HTML打印的余额表也有合计行与试算行(client, auth, seeded_
 
     cells = _html_row(html.text, "合计")
     assert cells, "HTML 打印的余额表没有合计行"
-    assert len(cells) == 9, cells
-    # 列：科目编码 / 科目名称 / 级次 / 期初借方 / 期初贷方 / 本期借方 /
-    #     本期贷方 / 期末借方 / 期末贷方
+    assert len(cells) == 10, cells
+    # 列与屏幕一致：编码 / 科目名称 / 期初方向 / 期初余额 / 本期借方 /
+    #     本期贷方 / 本年借方 / 本年贷方 / 期末方向 / 期末余额
     assert cells[3] == "500.00", cells
-    assert cells[4] == "500.00", cells
+    assert cells[4] == "777.00", cells
     assert cells[5] == "777.00", cells
     assert cells[6] == "777.00", cells
-    assert cells[7] == "1,277.00", cells
-    assert cells[8] == "1,277.00", cells
+    assert cells[7] == "777.00", cells
+    assert cells[9] == "1,277.00", cells
 
     # 试算两行：平衡与否都写在纸上
     assert "试算平衡" in html.text
     assert "平衡 ✓" in html.text, html.text[-800:]
     assert re.search(r'<tr class="check">', html.text), "HTML 打印没有试算行"
+
+
+def test_余额表打印的列头与屏幕逐列一致():
+    """所见即所得（用户 2026-11-22）：纸上那十列就是屏幕上那十列。
+
+    以前默认模板是「级次 + 期初借/贷 + 期末借/贷」的用友式分栏，屏幕上是
+    「方向 + 余额」十列 —— 同一张表两处各长一个样，而余额表正是交给客户和
+    审计的纸面数。屏幕列见 ``views/ledger/BalanceSheet.vue``。
+    """
+    from app.printing.template import DEFAULT_TEMPLATES
+
+    cols = DEFAULT_TEMPLATES["BALANCE"]["columns"]
+    assert [c["label"] for c in cols] == [
+        "编码", "科目名称", "期初方向", "期初余额", "本期借方",
+        "本期贷方", "本年借方", "本年贷方", "期末方向", "期末余额"]
+    assert sum(c["width"] for c in cols) == 100, "列宽合计不是 100%，纸面会留白或溢出"
+
+
+def test_区间模式下纸面改叫区间且不印本年两列(client, auth, seeded_book, periods):
+    """区间口径的列头跟着屏幕走：发生额改「区间」，本年两列不印。
+
+    跨年区间里「本年」指哪一年都不成立，摆在区间表里会被当成整段的数 ——
+    屏幕早就藏了这两列，纸面不能还印着。
+    """
+    html = client.get(f"/api/books/{seeded_book.id}/print/balance.html", headers=auth,
+                      params={"period_id": periods[2].id,
+                              "from_period_id": periods[1].id}).text
+    assert "区间借方" in html and "区间贷方" in html
+    assert "本期借方" not in html and "本期贷方" not in html
+    assert "本年借方" not in html and "本年贷方" not in html
+    # 少两列之后剩下的列要摊回满宽，否则纸面右边空出一块
+    widths = [float(w) for w in re.findall(r'<col style="width:([\d.]+)%"', html)]
+    assert len(widths) == 8 and abs(sum(widths) - 100) < 0.1, widths
 
 
 def test_HTML与Excel的合计行逐列相等(client, auth, seeded_book, periods):
@@ -245,11 +278,14 @@ def test_HTML与Excel的合计行逐列相等(client, auth, seeded_book, periods
     ws = _export(client, auth, seeded_book, period, "top")
 
     cells = _html_row(html, "合计")
-    html_numbers = [Decimal(c.replace(",", "")) for c in cells[3:]]
-    assert html_numbers[0] == _total(ws, COL_OPENING)
-    assert html_numbers[2] == _total(ws, COL_PDR)
-    assert html_numbers[3] == _total(ws, COL_PCR)
-    assert html_numbers[4] == _total(ws, COL_CLOSING)
+    # 列序见上一条：3 期初 / 4 本期借 / 5 本期贷 / 6 本年借 / 7 本年贷 / 9 期末
+    num = lambda i: Decimal(cells[i].replace(",", ""))  # noqa: E731
+    assert num(3) == _total(ws, COL_OPENING)
+    assert num(4) == _total(ws, COL_PDR)
+    assert num(5) == _total(ws, COL_PCR)
+    assert num(6) == _total(ws, COL_YDR)
+    assert num(7) == _total(ws, COL_YCR)
+    assert num(9) == _total(ws, COL_CLOSING)
 
 
 # --------------------------------------------------------------------- P2-1 跨账套

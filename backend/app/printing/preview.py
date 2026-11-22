@@ -189,6 +189,10 @@ def balance_rows(rows: list[dict], check: dict | None = None) -> list[dict]:
                 "opening_credit": r["opening"] if r["opening_direction"] == "贷" else "",
                 "period_debit": r["period_debit"],
                 "period_credit": r["period_credit"],
+                # 与屏幕「本年借方/本年贷方」两列同源。默认模板换成屏幕那十列
+                # 之后，这两列没有值就会整列空白 —— 而屏幕上有数。
+                "ytd_debit": r["ytd_debit"],
+                "ytd_credit": r["ytd_credit"],
                 "closing_direction": r["direction"],
                 "closing": r["closing"],
                 "closing_debit": r["closing"] if r["direction"] == "借" else "",
@@ -199,12 +203,17 @@ def balance_rows(rows: list[dict], check: dict | None = None) -> list[dict]:
     totals = balance_totals(rows, check)
     out.append({
         "code": "", "name": "合计", "level": "",
-        "opening_direction": "", "opening": "",
+        # 单栏的「期初余额 / 期末余额」在合计行只放得下一边，与 Excel 导出
+        # 同一口径取**借方合计**：试算平衡时借贷相等，两边同值；真不平衡时
+        # 差额由下面两行试算行明写出来，不会被这一格藏掉。
+        "opening_direction": "", "opening": totals["opening_debit"],
         "opening_debit": totals["opening_debit"],
         "opening_credit": totals["opening_credit"],
         "period_debit": totals["period_debit"],
         "period_credit": totals["period_credit"],
-        "closing_direction": "", "closing": "",
+        "ytd_debit": totals["ytd_debit"],
+        "ytd_credit": totals["ytd_credit"],
+        "closing_direction": "", "closing": totals["closing_debit"],
         "closing_debit": totals["closing_debit"],
         "closing_credit": totals["closing_credit"],
         "__kind": "TOTAL",

@@ -276,6 +276,27 @@ def _with_orientation(tpl: dict, orientation: str | None) -> dict:
     return {**tpl, "orientation": orientation}
 
 
+def _balance_range_columns(tpl: dict) -> dict:
+    """区间口径下的余额表列头 —— 与屏幕上看到的**同一套规则**。
+
+    屏幕在区间模式下会把「本期借方/本期贷方」改叫「区间借方/区间贷方」，
+    并且**不显示本年两列**（跨年区间里「本年」指哪一年都不成立，2027-02 的
+    本年累计只含 2027 年，摆在区间表里会被当成整段的数）。
+
+    只改这一次渲染用的那份字典，模板表里存的那份不动。少了两列之后按原
+    比例放大剩下的列，否则纸面右侧会空出 22% 的白。
+    """
+    labels = {"period_debit": "区间借方", "period_credit": "区间贷方"}
+    drop = {"ytd_debit", "ytd_credit"}
+    cols = [{**c, "label": labels[c["key"]]} if c.get("key") in labels else dict(c)
+            for c in (tpl.get("columns") or []) if c.get("key") not in drop]
+    total = sum(float(c.get("width") or 0) for c in cols)
+    if total:
+        for c in cols:
+            c["width"] = round(float(c.get("width") or 0) * 100 / total, 2)
+    return {**tpl, "columns": cols}
+
+
 # ===================================================================== 打印模板 CRUD
 
 
@@ -1417,6 +1438,11 @@ def _render_scope(
             db, book.id, subjects, period, include_unposted, from_period=bal_from)
         # 范围跟屏幕上的三档单选一致，别让纸上多出一千多行明细
         rows = queries.filter_balance_rows(rows, subject_scope)
+        # 区间口径下列头也跟着屏幕走（「区间借方」、不印本年两列）。
+        # 判据是「带了起点」而不是「起点≠止点」：屏幕上只要切到区间档就
+        # 这么显示，哪怕起止是同一期。
+        if bal_from is not None:
+            tpl = _balance_range_columns(tpl)
         # **check 一起传下去**：合计行与试算行按它算（叶子级、与档位无关），
         # 与 Excel 导出同一份实现 —— 打印件与导出件必须是同一张纸。
         doc = render_table_page(tpl, pv.context(db, book, period),

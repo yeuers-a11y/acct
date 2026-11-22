@@ -321,16 +321,22 @@ DEFAULT_TEMPLATES: dict[str, dict] = {
         "font": {"family": "宋体", "size": 9,
                  "embed": True, "embed_font": "cwq-serif"},
         "show": {"period": True, "page_no": True},
+        # 列与**屏幕上的科目余额表**逐列对应（用户 2026-11-22：所见即所得）。
+        # 原来这里是「级次 + 期初借/贷 + 期末借/贷」九个格子的用友式分栏，
+        # 屏幕上却是「方向 + 余额」十列，同一张表纸面与屏幕各长一个样。
+        # 分录的「期初借方/期初贷方」这些 key 仍然留在数据里 —— 存量的自定义
+        # 模板还引用它们，删掉就会把别人调好的版式打空。
         "columns": [
-            {"key": "code", "label": "科目编码", "width": 10, "align": "center"},
-            {"key": "name", "label": "科目名称", "width": 20, "align": "left"},
-            {"key": "level", "label": "级次", "width": 6, "align": "center"},
-            {"key": "opening_debit", "label": "期初借方", "width": 11, "align": "right"},
-            {"key": "opening_credit", "label": "期初贷方", "width": 11, "align": "right"},
+            {"key": "code", "label": "编码", "width": 6, "align": "center"},
+            {"key": "name", "label": "科目名称", "width": 16, "align": "left"},
+            {"key": "opening_direction", "label": "期初方向", "width": 6, "align": "center"},
+            {"key": "opening", "label": "期初余额", "width": 11, "align": "right"},
             {"key": "period_debit", "label": "本期借方", "width": 11, "align": "right"},
             {"key": "period_credit", "label": "本期贷方", "width": 11, "align": "right"},
-            {"key": "closing_debit", "label": "期末借方", "width": 11, "align": "right"},
-            {"key": "closing_credit", "label": "期末贷方", "width": 11, "align": "right"},
+            {"key": "ytd_debit", "label": "本年借方", "width": 11, "align": "right"},
+            {"key": "ytd_credit", "label": "本年贷方", "width": 11, "align": "right"},
+            {"key": "closing_direction", "label": "期末方向", "width": 6, "align": "center"},
+            {"key": "closing", "label": "期末余额", "width": 11, "align": "right"},
         ],
         "meta": {"company": True, "book": True, "period": True},
         "footer": {"text": "", "show_page_no": True,
