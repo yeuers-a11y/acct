@@ -36,6 +36,8 @@ import re
 from functools import lru_cache
 from pathlib import Path
 
+from app.core.config import settings
+
 #: 字体资源目录（随应用一起打包进镜像；Dockerfile 里 COPY app）。
 FONT_DIR = Path(__file__).resolve().parent.parent / "assets" / "fonts"
 
@@ -82,9 +84,14 @@ def embedded_family(tpl: dict | None) -> str:
     return EMBEDDED_FONTS[key]["family"] if key else ""
 
 
-#: 字体资源在站点上的路径前缀。**根相对**：页面在哪儿，字体就从哪儿取 ——
-#: 预览 iframe（srcdoc）、打印窗口（about:blank）、直接打开打印页链接，
-#: 三种情形都落在同一个源上。
+#: 字体资源在站点上的路径前缀。页面在哪儿，字体就从哪儿取 ——
+#: 实际前缀由 :attr:`settings.print_asset_base` 决定：留空是同源（预览 iframe、
+#: 打印窗口、直接打开打印页链接，三种情形都落在同一个源上）；生产配成
+#: ``https://cdn.xins.live`` 则走 CDN。
+#:
+#: **CSS 文件里的 ``url()`` 是根相对的**，所以只要 ``<link>`` 指向 CDN，
+#: 浏览器就会把那些分片也解析到 CDN 根 —— cdn vhost 因此必须同时转发
+#: ``/api/print/fonts/``，否则每个分片都 404（页面回退系统字体，不报错）。
 FONT_URL_PREFIX = "/api/print/fonts"
 
 #: URL 里的版本段。完整形如 ``/api/print/fonts/v/<版本>/nsc-000.woff2``。
@@ -150,4 +157,5 @@ def font_stylesheet_link(tpl: dict | None) -> str:
         # 发一条指向空版本的 link 只会多一个 404。
         return ""
     return (f'<link rel="stylesheet" href="'
+            f'{settings.print_asset_base}'
             f'{FONT_URL_PREFIX}/{FONT_VERSION_DIR}/{version}/{name}">')

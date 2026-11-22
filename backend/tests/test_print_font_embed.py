@@ -197,6 +197,41 @@ def test_没开锁定字体时CSP一点没松():
     assert "base-uri 'none'" in csp
 
 
+def test_配了CDN基址时CSP只放行用到的那一类(monkeypatch):
+    """打印页的 CSP 是 ``default-src 'none'`` —— 换了绝对 URL 就得逐条放行。
+
+    放行的**只有** CDN 那个 origin，而不是整个 ``https:``；而且只放
+    这一页真的会取的那一类：没开发票打印就不松 ``img-src``，没锁字体
+    就不松 ``font-src``。
+    """
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "print_asset_base", "https://cdn.xins.live")
+
+    both = print_csp_meta({"font": {"embed": True}}, invoice_images=True)
+    assert "img-src 'self' https://cdn.xins.live" in both
+    assert "font-src 'self' https://cdn.xins.live" in both
+    assert "style-src 'unsafe-inline' 'self' https://cdn.xins.live" in both
+
+    plain = print_csp_meta({"font": {"embed": False}})
+    assert "font-src 'none'" in plain
+    assert "img-src 'none'" in plain
+    assert "cdn.xins.live" not in plain
+
+
+def test_配了CDN基址时字体链接是绝对的(monkeypatch):
+    """``<link>`` 指向 CDN；CSS 里的 ``url()`` 是根相对的，会跟着解析过去。
+
+    所以 cdn vhost 必须**同时**转发 ``/api/print/fonts/`` —— 那条由
+    ``test_nginx_gateway`` 盯着。
+    """
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "print_asset_base", "https://cdn.xins.live")
+    link = pf.font_stylesheet_link({"font": {"embed": True, "embed_font": "cwq-serif"}})
+    assert 'href="https://cdn.xins.live/api/print/fonts/v/' in link, link
+
+
 # --------------------------------------------------------------------- 字体路由
 
 

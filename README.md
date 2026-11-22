@@ -710,9 +710,12 @@ ESA 比上面那套多两件事：
 #### 形态二之生产实例：acct 直连（2026-11-21 起）
 
 生产现在的形态是：**`acct.xins.live` 直连源站**（DNS 的 A 记录，不过 CDN），
-页面、`/api/*`、`/downloads/` 与静态资源全部同源。`cdn.xins.live` 的 vhost
-（`deploy/nginx/cdn.xins.live.conf`）已经就位、只发 `/assets/`，但**当前没有
-启用**（`.deploy.env` 里是 `CWQ_ASSET_BASE=/`）。
+页面、`/api/*`、`/downloads/` 与前端静态资源全部同源。`cdn.xins.live` 的 vhost
+（`deploy/nginx/cdn.xins.live.conf`）已经就位，只放行三类：
+`/assets/`、`/api/print/invoices/`、`/api/print/fonts/`（后两条透传，其余一律
+404）。前端主包**当前没有**走它（`.deploy.env` 里是 `CWQ_ASSET_BASE=/`）；
+打印资源走不走由后端的 `PRINT_ASSET_BASE`（`backend/.env`）单独决定，
+留空 = 同源。
 
 **为什么要把 acct 摘出 CDN**：2026-11-21 实测，经 ESA 回源的 **POST** 有
 ~5–8% 直接 522（`proxy-status: esa; error=connection_timeout`），而 GET 会被
@@ -733,11 +736,14 @@ ESA 对这个组合的处理是 **`x-site-cache-status: BYPASS`** —— 不缓�
 25%（5/20 强制回源）拿 522；入口 chunk 挂一次就是白屏。所以静态也回到同源：
 `CWQ_ASSET_BASE=/`，`acct.xins.live/assets/*` 直接由源站 nginx 发。
 
-**要让 cdn.xins.live 真正可用**，得让它不再回源到这台机器：
+**要让 `/assets/` 也走 cdn.xins.live**，得让它不再回源到这台机器：
 把 ESA 里 `cdn.xins.live` 的源站改成 OSS bucket，发布时带 `CWQ_CDN_UPLOAD=1`
 （见下一节）。ESA → OSS 是同云内网，不存在跨境那一跳；OSS 也不回
 `Vary: Accept-Encoding`。改完再把 `.deploy.env` 的 `CWQ_ASSET_BASE` 换回
 `https://cdn.xins.live/` 重发一次即可，vhost 与 CSP 都已经备好了。
+
+（打印那两类不用等这一步：它们的响应不带 `Vary`，源站 vhost 直接转发，
+配 `PRINT_ASSET_BASE` 就生效 —— 见 `deploy/nginx/cdn.xins.live.conf` 文件头。）
 
 **切换顺序**（顺序错了页面会白屏）：
 

@@ -765,6 +765,21 @@ class Settings(BaseSettings):
     # 而不是回一个空链接让人点。
     mcp_review_base_url: str = ""
 
+    # 打印页里那些**可缓存静态资源**（发票原件图、打印字体）的对外基址。
+    #
+    # 留空 = 根相对路径（与页面同源）。生产设为 ``https://cdn.xins.live``，
+    # 让这些内容走 CDN 边缘缓存 —— 它们都是**内容寻址**的（URL 里带内容摘要
+    # 或资源版本号），同一个 URL 的字节永远不变，才敢 immutable 缓存一年。
+    #
+    # **为什么不复用前端的 ``CWQ_ASSET_BASE``**：那个管的是带哈希的 JS/CSS
+    # （cdn vhost 的 ``/assets/`` 分支）；发票图与字体是后端自己拼的 URL，
+    # 走另一组 nginx location。两者可以分别调整 —— 事实上现在就不同：
+    # ``/assets/`` 因为 ESA 对 ``Vary: Accept-Encoding`` 的 BYPASS 仍留在同源。
+    #
+    # 只接受 origin（``http(s)://host[:port]``），**不带路径、不带结尾斜杠**。
+    # 配成带路径的值会让拼出来的 URL 全部 404，而页面上只是少几张图，不报错。
+    print_asset_base: str = ""
+
     # 发票原件与解析结果的本地留存目录。数据库只保存相对文件名，便于迁移部署。
     invoice_storage_dir: str = "data/invoices"
     # 银行对账单原件的本地留存目录。**与发票原件分开存** ——
@@ -1027,6 +1042,22 @@ class Settings(BaseSettings):
         if v not in LOG_LEVELS:
             raise ValueError(
                 f"LOG_LEVEL={v!r} 不是合法日志级别，可选：{'、'.join(LOG_LEVELS)}")
+        return v
+
+    @field_validator("print_asset_base")
+    @classmethod
+    def _check_print_asset_base(cls, v: str) -> str:
+        """只接受 origin，且抹掉结尾斜杠 —— 路径由代码拼。
+
+        带路径的值（``https://cdn.xins.live/static``）拼出来的图片 URL
+        全部 404，而症状只是打印页上少几张图、日志里什么都没有。
+        与其让人对着裂图猜，不如启动时就拒掉。
+        """
+        v = (v or "").strip().rstrip("/")
+        if v and not re.fullmatch(r"https?://[^/]+", v):
+            raise ValueError(
+                f"PRINT_ASSET_BASE={v!r} 不是合法的 origin，"
+                "要形如 https://cdn.xins.live（不带路径、不带结尾斜杠）")
         return v
 
 

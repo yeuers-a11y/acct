@@ -369,3 +369,38 @@ def test_路径被清空不算命中_原件补上后还能取到(client, db, boo
     db.commit()
     r = client.get(url)
     assert r.status_code == 200, "空路径被当成缓存命中，原件补上了还是 404"
+
+
+def test_配了CDN基址时图片URL是绝对的(client, db, book, store, monkeypatch):
+    """``PRINT_ASSET_BASE`` 一配，``<img src>`` 就是完整 URL（2026-11-22）。
+
+    根相对路径在生产上等于「每张图都回源站」——一次 162 页的打印是 21 MB
+    走 5 Mbps 出网。改成绝对 URL 之后走 CDN 边缘缓存；端点本身不变，
+    网关按**路径**转发，Host 不参与路由。
+    """
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "print_asset_base", "https://cdn.xins.live")
+    batch = _batch(db, book, store)
+    url = _url_for(batch, 0)
+
+    assert url.startswith("https://cdn.xins.live/api/print/invoices/"), url
+    # 同一份内容在源站上仍然取得到（网关只按路径转发）。
+    assert client.get(url[len("https://cdn.xins.live"):]).status_code == 200
+
+
+def test_基址只接受origin():
+    """带路径的 ``PRINT_ASSET_BASE`` 直接拒绝启动。
+
+    拼出来的 URL 会变成 ``https://cdn.xins.live/static/api/print/...`` ——
+    全部 404，而页面上只是少几张图，日志里什么都没有。
+    """
+    from pydantic import ValidationError
+
+    from app.core.config import Settings
+
+    assert Settings(print_asset_base="https://cdn.xins.live/").print_asset_base == \
+        "https://cdn.xins.live"
+    assert Settings(print_asset_base=" ").print_asset_base == ""
+    with pytest.raises(ValidationError):
+        Settings(print_asset_base="https://cdn.xins.live/static")

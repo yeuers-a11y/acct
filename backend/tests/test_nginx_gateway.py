@@ -327,10 +327,41 @@ def test_CDN_vhost只服务静态产物():
     body = _without_comments(_cdn_conf())
     assert "server_name cdn.xins.live;" in body
     assert "location /assets/" in body, "CDN vhost 没有 /assets/ —— 它就没东西可发"
-    assert "proxy_pass" not in body, (
-        "CDN vhost 里出现了 proxy_pass —— /api/ 会被放到公开且可缓存的域名上")
     assert "/index.html" not in body, (
         "CDN vhost 出现了 index.html 兜底 —— cdn 域名会开始返回 SPA 页面")
+    # 转发只允许给两类**公开、可缓存、内容寻址**的静态资源（2026-11-22）。
+    # 别的任何 location 都不许 proxy_pass —— 那等于把业务接口放到公开域名上。
+    proxied = {pattern for _kind, pattern, block in _blocks(_cdn_conf())
+               if "proxy_pass" in _without_comments(block)}
+    assert proxied == {"/api/print/invoices/", "/api/print/fonts/"}, (
+        f"CDN vhost 转发了不该转发的路径：{sorted(proxied)}")
+
+
+def test_CDN_vhost的打印资源可缓存且不碰缓存头():
+    """打印资源那两条 location：**透传**缓存头，并且关掉 gzip/Vary。
+
+    两件事分开看：
+      * 写 ``add_header Cache-Control`` 会把应用层的语义顶掉 —— 而应用层
+        分「200 可缓存一年」与「404 不可缓存」两种，这里分不出来；
+      * ``Vary: Accept-Encoding`` 会让 ESA 直接 BYPASS（文件头那次白屏的
+        根因），PNG/woff2 本来也压不动。
+    """
+    for kind, pattern, block in _blocks(_cdn_conf()):
+        if pattern not in ("/api/print/invoices/", "/api/print/fonts/"):
+            continue
+        bare = _without_comments(block)
+        assert kind == "^~", f"{pattern} 必须是 ^~ 前缀（漏了会掉到正则匹配）"
+        assert "Cache-Control" not in bare, (
+            f"{pattern} 自己写了 Cache-Control —— 应用层的 200/404 语义被顶掉")
+        assert "Vary" not in bare, (
+            f"{pattern} 写了 Vary —— ESA 会对带 Vary 的响应 BYPASS")
+        assert "gzip off" in bare, f"{pattern} 没关 gzip"
+        # add_header 逐层替换不继承：本层写了一条，server 层那几条就全没了。
+        for header in ("Alt-Svc", "Strict-Transport-Security",
+                       "X-Content-Type-Options", "Access-Control-Allow-Origin",
+                       "Cross-Origin-Resource-Policy"):
+            assert header in bare, (
+                f"{pattern} 少了 {header} —— 它不会从 server 层继承，而且不报错")
 
 
 def test_CDN_vhost的静态资源带跨域头():

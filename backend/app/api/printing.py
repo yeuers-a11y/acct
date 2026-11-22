@@ -689,6 +689,12 @@ def _require_global_template_write(link: UserBook, user: SysUser) -> None:
 #: **这一条必须与 meta 那条一起改**：直接导航打开打印页时**两条都生效**，
 #: 而 CSP 取**更严**的那条 —— 只改 meta 会让直接打开的路径上图片全被挡掉
 #: （症状是「预览里有发票，直接打开没有」）。
+#:
+#: **配了 ``PRINT_ASSET_BASE`` 时这里刻意不跟着放开**（2026-11-22）。这条
+#: 响应头只对「直接导航」生效，而那条路径要带 Authorization、浏览器导航
+#: 带不上（401），今天到不了渲染；正常的两条路（``iframe.srcdoc`` /
+#: ``document.write``）用的是父页 CSP 与页面里的 meta，两者都已放行那个
+#: origin。这里保持最严，是给将来「打印页可以导航打开」留的提醒。
 PRINT_CSP = (
     "default-src 'none'; "
     "style-src 'unsafe-inline'; "

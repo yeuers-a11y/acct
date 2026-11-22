@@ -33,6 +33,8 @@ from typing import Any
 
 from decimal import ROUND_HALF_UP, Decimal
 
+from app.core.config import settings
+
 from .fonts import (DEFAULT_EMBEDDED, EMBEDDED_FONTS, embedded_family,
                     embedded_key, font_stylesheet_link)
 
@@ -815,11 +817,16 @@ def print_csp_meta(tpl: dict | None = None, *, invoice_images: bool = False) -> 
     付任何代价。
 
     ``invoice_images`` 是给「发票打印」用的：那一页要把发票原件渲染成图片贴进
-    打印页，图片是**同源的独立 URL**（``/api/print/invoices/…``），
+    打印页，图片是**内容寻址的独立 URL**（``/api/print/invoices/…``），
     所以 ``img-src`` 得放开 ``'self'``。
     **只放开 ``'self'``，不放开 ``http(s):``** —— 那张图是我们自己渲染的
     发票原件，路径写死在模板里，不是用户填的地址；脚本仍然全禁
     （``script-src 'none'``）。
+
+    **配了 ``PRINT_ASSET_BASE`` 时**（生产 = ``https://cdn.xins.live``），
+    发票图与字体都换成绝对 URL 指向 CDN —— 那一侧必须逐条放行同一个
+    origin，而**不是**放开整个 ``https:``：CDN 域名是固定的，写死的那一个
+    比通配安全得多，也不会漏掉已经关掉的 ``data:`` 口子。
 
     **2026-11-01 的两处变更**：
     1. ``img-src`` 从 ``data:`` 改成 ``'self'`` —— 发票图不再 base64 内联，
@@ -832,6 +839,17 @@ def print_csp_meta(tpl: dict | None = None, *, invoice_images: bool = False) -> 
     style_src = "'unsafe-inline' 'self'" if embed else "'unsafe-inline'"
     font_src = "'self'" if embed else "'none'"
     img_src = "'self'" if invoice_images else "'none'"
+    # 生产把这两类资源挂在 CDN 上（``PRINT_ASSET_BASE``），而本页的 CSP 是
+    # ``default-src 'none'`` —— 不放行就是一片裂图 / 回退系统字体，页面上
+    # 不报错，只有控制台一行。只给**真正用到**的那一类放行：没开发票打印
+    # 就不松 ``img-src``。
+    base = settings.print_asset_base
+    if base:
+        if invoice_images:
+            img_src += f" {base}"
+        if embed:
+            style_src += f" {base}"
+            font_src += f" {base}"
     return (
         '<meta http-equiv="Content-Security-Policy" content="'
         f"default-src 'none'; style-src {style_src}; script-src 'none'; "

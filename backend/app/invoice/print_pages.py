@@ -17,7 +17,8 @@
 就是 3.6 MB 的 HTML 字符串，源站只有 5 Mbps 出网，切一次「顺序优化 /
 倒序打印 / 发票打印」开关就要重拉整份（实测约 5.8 秒）。
 现在发票页渲染成**内容寻址的独立 URL**（``/api/print/invoices/…``），
-图片流量交给浏览器缓存与阿里云 ESA 边缘缓存接管，源站只在**第一次**回源。
+图片流量交给浏览器缓存与 CDN 边缘缓存（配了 ``PRINT_ASSET_BASE`` 时）接管，
+源站只在**第一次**回源。
 详见 :func:`page_url` 与 ``app/api/print_invoice_assets.py``。
 """
 from __future__ import annotations
@@ -38,6 +39,7 @@ import pypdfium2 as pdfium
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.core.config import settings
 from app.invoice import storage
 from app.models import InvoiceBatch, InvoiceRecord
 
@@ -115,6 +117,9 @@ _RENDER_SEED = f"{PAGE_DPI}:{RENDER_VERSION}:{pdfium.PDFIUM_INFO.version}:{zlib.
 #: ``location ^~ /api/print/invoices/``（可缓存），而 ``/api/`` 那条是
 #: ``no-store``（防「按登录用户区分的接口响应被缓存住、串给别的用户」）。
 #: 发票页图片不是那种响应 —— 它是**内容寻址**的，同一个 URL 的字节永远不变。
+#:
+#: 前面还可以挂 :attr:`settings.print_asset_base`（生产 = ``https://cdn.xins.live``），
+#: 让这上百张图走 CDN 边缘缓存而不是每个新浏览器都回源站那 5 Mbps 出网。
 INVOICE_IMAGE_URL_PREFIX = "/api/print/invoices"
 
 #: URL 里那个内容摘要的十六进制长度。
@@ -252,11 +257,17 @@ def page_url(batch_id: int, page_index: int, digest: str) -> str:
     ``digest`` 是 :func:`file_digest` 的结果（原件 PDF 的摘要）。生成与核对
     都走那一个函数 —— 两处各写一套口径，症状是图片 404，日志里什么都查不到。
 
-    **根相对路径**：打印页是塞进 ``iframe.srcdoc`` / ``document.write``
-    的（token 在 localStorage，``iframe.src`` 带不上 Authorization），
-    那两种文档的 base URL 都继承父页 —— 根相对路径正好落在同一个源上。
+    **前缀来自 :attr:`settings.print_asset_base`**：留空是根相对路径（与页面
+    同源）；生产配成 ``https://cdn.xins.live`` 则直接指向 CDN，让这上百张图
+    从边缘取、不进源站那 5 Mbps 的出网。打印页是塞进 ``iframe.srcdoc`` /
+    ``document.write`` 的（token 在 localStorage，``iframe.src`` 带不上
+    Authorization），绝对 URL 在这两种文档里同样能用 —— 不依赖 base URL。
+
+    改成绝对 URL 时 CSP 必须跟着松（``template.print_csp_meta`` 的
+    ``img-src``）：打印页的 CSP 是 ``default-src 'none'``，漏了就是一片裂图。
     """
-    return f"{INVOICE_IMAGE_URL_PREFIX}/{int(batch_id)}/{int(page_index)}.{digest}.png"
+    return (f"{settings.print_asset_base}"
+            f"{INVOICE_IMAGE_URL_PREFIX}/{int(batch_id)}/{int(page_index)}.{digest}.png")
 
 
 def _cache_key(path: Path, page_index: int) -> tuple:

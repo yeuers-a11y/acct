@@ -3596,8 +3596,19 @@ GET /api/print/invoices/{批次主键}/{页码}.{内容摘要}.png
 **为什么拆**。以前一张票的 PNG 是 `data:image/png;base64,…` 内联在打印页里 ——
 17 张票就是 **3.6 MB 的 HTML 字符串**，源站只有 5 Mbps 出网，**切一次
 「顺序优化 / 倒序打印 / 发票打印」开关就要重拉整份**（实测约 5.8 秒）。
-拆开后图片流量交给**浏览器缓存**与**阿里云 ESA 边缘缓存**接管，
-源站只在**第一次**回源。
+拆开后图片流量交给**浏览器缓存**与**CDN 边缘缓存**（配了 `PRINT_ASSET_BASE`
+时）接管，源站只在**第一次**回源。
+
+**URL 前缀可配**（2026-11-22）：`settings.print_asset_base`（环境变量
+`PRINT_ASSET_BASE`）留空时是根相对路径 —— 与页面同源，本机开发与回退都是这个
+形态；生产配成 `https://cdn.xins.live` 后 `page_url()` 拼出完整 URL，图片直接
+从边缘取，不必进源站那 5 Mbps 出网（一次 162 页的打印约 21 MB）。
+同一份配置也管打印字体的 `<link>`（`fonts.font_stylesheet_link`），所以
+`print_csp_meta` 必须逐条放行那个 origin：打印页的 CSP 是
+`default-src 'none'`，漏了就是一片裂图 / 回退系统字体，页面上只报控制台一行。
+cdn vhost 因此多了 `/api/print/invoices/` 与 `/api/print/fonts/` 两条**透传**
+location —— 它们仍是公开、可缓存、内容寻址的静态内容，不是业务接口
+（`test_nginx_gateway` 钉住「只允许这两条有 `proxy_pass`」）。
 
 **为什么 URL 是内容寻址的**。要让边缘敢把这份图片留一年（`immutable`），
 前提是「同一个 URL 的字节永远不变」。而发票原件**会被替换**（重新导入、
@@ -3638,8 +3649,9 @@ Cache-Control`、也不 `proxy_hide_header` —— 写了就等于把上游那�
 同一个 URL），只是 URL 不可枚举，而且**不需要动 CDN 规则**。
 
 **边缘侧的规则不在仓库里**（阿里云 ESA 控制台）。仓库侧记在
-`deploy/cloudflare.md` 与 `deploy/esa-mtls.md`；源站语义与 nginx 配置都在
-仓库里、可被 `nginx_conf_check.py` 验证。
+`deploy/cloudflare.md` 与 `deploy/esa-mtls.md`；**源站的**出口在
+`deploy/nginx/cdn.xins.live.conf`（那两条打印资源 location），与应用侧的
+`PRINT_ASSET_BASE` 必须成对出现 —— 只配一半的症状是裂图，不报错。
 
 #### 打印模板的信任边界（存储型 XSS）
 打印页只挂了 `get_my_book`，没传 `template_id` 时取的是该 `scope` 下的默认
