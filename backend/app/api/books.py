@@ -7,7 +7,7 @@ from typing import Optional
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
 from fastapi.responses import JSONResponse, Response
-from sqlalchemy import func, select
+from sqlalchemy import case, func, select
 from sqlalchemy.orm import Session
 
 from app.accounting import periods as svc
@@ -592,8 +592,8 @@ def update_book(book_id: int, payload: BookEditIn, book: Book = Depends(get_my_b
 
 @router.get("/{book_id}/periods")
 def list_periods(book: Book = Depends(get_my_book), db: Session = Depends(get_db)):
-    from sqlalchemy import func
-    from app.models import Voucher
+    from sqlalchemy import Integer
+    from app.models import InvoiceRecord, Voucher
 
     periods = db.scalars(select(Period).where(Period.book_id == book.id).order_by(Period.ord)).all()
     counts = dict(
@@ -608,6 +608,26 @@ def list_periods(book: Book = Depends(get_my_book), db: Session = Depends(get_db
             .group_by(Voucher.period_id)
         ).all()
     )
+    # 每一期**带出来的发票页数**（批量打印页要在打开预览之前拦上限）。
+    #
+    # 口径与 ``print.pages_by_voucher`` 逐字一致：一张发票占
+    # ``payload.page_span`` 页（默认 1），只算已经挂到凭证上的（``voucher_id``
+    # 非空）—— 没生成凭证的发票不会跟着凭证印出来。
+    span_raw = InvoiceRecord.payload.op("->>")("page_span")
+    # **不能直接 `::int`**：``/periods`` 是 bootstrap 与切账套的必经之路，
+    # payload 里一个非数字的历史脏值就会让 DataError 冒到接口上，整个界面起不来。
+    # 与 Python 侧 ``max(1, int(payload.get("page_span") or 1))`` 同一口径：
+    # 不是数字、是 0、是负数都按 1 页算。
+    span = func.greatest(
+        case((span_raw.op("~")("^[0-9]{1,6}$"), span_raw.cast(Integer)), else_=1), 1)
+    invoice_pages = dict(
+        db.execute(
+            select(Voucher.period_id, func.sum(span))
+            .join(InvoiceRecord, InvoiceRecord.voucher_id == Voucher.id)
+            .where(Voucher.book_id == book.id, InvoiceRecord.book_id == book.id)
+            .group_by(Voucher.period_id)
+        ).all()
+    )
     return [
         {
             "id": p.id, "code": p.code, "year": p.year, "month": p.month, "ord": p.ord,
@@ -617,6 +637,7 @@ def list_periods(book: Book = Depends(get_my_book), db: Session = Depends(get_db
             "version": p.version,
             "closed_at": p.closed_at.isoformat() if p.closed_at else None,
             "vouchers": counts.get(p.id, 0),
+            "invoice_pages": int(invoice_pages.get(p.id) or 0),
             "posted": posted.get(p.id, 0),
             "unposted": counts.get(p.id, 0) - posted.get(p.id, 0),
         }

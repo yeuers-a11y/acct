@@ -18,7 +18,6 @@
 """
 from __future__ import annotations
 
-import hashlib
 import pathlib
 
 import pytest
@@ -168,19 +167,26 @@ def test_同一页的URL稳定而内容变则URL变(client, db, book, store):
     assert first.rsplit(".", 2)[-2] != second.rsplit(".", 2)[-2]
 
 
-def test_摘要就是PNG字节的sha256前16位(client, db, book, store):
-    """**摘要取的是 PNG 字节，不是 PDF 字节**。
+def test_摘要取原件PDF字节(client, db, book, store):
+    """**摘要取的是原件 PDF 的字节**（2026-11-22 起）。
 
-    对 PDF 取摘要的话，PDF 里任何无关改动（时间戳、元数据）都会让 URL 变，
-    而图像一模一样 —— 缓存白白分裂成两份。
+    改之前摘要取渲染出来的 PNG —— 为了让打印页拿到摘要，每一页都得先按
+    300 DPI 栅格化；星悦荟 2026-06 的 162 张发票页光这一步就 7.1 秒。
+    现在打印页只读原件、算摘要，渲染推迟到图片被真正请求时。
+
+    代价是 PDF 里与图像无关的改动也会换 URL（缓存分裂），但「内容变则
+    URL 变」这条不能丢：否则边缘会把旧图按 immutable 钉一年，而且不报错。
     """
+    from app.invoice import print_pages
+    from app.invoice import storage
+
     batch = _batch(db, book, store)
     url = _url_for(batch, 0)
+    path = storage.path_for(batch.file_path)
+    assert f".{print_pages.file_digest(path)}.png" in url
 
     r = client.get(url)
     assert r.status_code == 200
-    digest = hashlib.sha256(r.content).hexdigest()[:16]
-    assert f".{digest}.png" in url
 
 
 def test_渲染期间不占着数据库连接(client, db, book, store, monkeypatch):
@@ -254,3 +260,63 @@ def test_打印页里的图片URL就是这个端点(client, auth, book, periods,
         image = client.get(src)
         assert image.status_code == 200, (src, image.text)
         assert image.headers["content-type"] == "image/png"
+
+
+def test_同一批次的上百张图只查一次库(client, db, book, store, monkeypatch):
+    """**图片请求不再逐张查库**（2026-11-22）。
+
+    生产上 162 张发票页同时被浏览器请求时，每张都 ``db.get(InvoiceBatch)``，
+    把 4 个 worker 各 7 条连接池占满，日志里真的出现过
+    ``remaining connection slots are reserved for roles with the SUPERUSER attribute``
+    —— 别的接口跟着排队、打印预览直接失败。
+
+    批次主键不复用、``file_path`` 落库后不改，所以进程内按批次记忆是安全的。
+    """
+    from sqlalchemy import event
+
+    from app.api import print_invoice_assets
+    from app.core.db import engine
+
+    monkeypatch.setattr(print_invoice_assets, "_BATCH_PATHS", {})
+    batch = _batch(db, book, store, sizes=((210, 140), (210, 140)))
+    first_url = _url_for(batch, 0)
+    second_url = _url_for(batch, 1)
+    assert first_url != second_url
+
+    statements = []
+
+    def before(conn, cursor, statement, params, context, executemany):
+        statements.append(statement)
+
+    event.listen(engine, "before_cursor_execute", before)
+    try:
+        assert client.get(first_url).status_code == 200
+        after_first = len(statements)
+        assert client.get(second_url).status_code == 200
+        after_second = len(statements)
+    finally:
+        event.remove(engine, "before_cursor_execute", before)
+    assert after_second == after_first, "同一批次的第二张图还去查了数据库"
+
+
+def test_换渲染版本就换URL(client, db, book, store, monkeypatch):
+    """**渲染口径变了，URL 必须跟着变**（2026-11-22）。
+
+    摘要现在取原件 PDF 字节，PNG 是怎么渲出来的只由 ``_RENDER_SEED`` 承担：
+    DPI、版本号、PDFium 与 zlib 的版本。它一变而 URL 不变，边缘就会把旧参数
+    渲染的图按 ``immutable`` 钉一年，而且不报错。
+    """
+    from collections import OrderedDict
+
+    from app.invoice import print_pages
+
+    batch = _batch(db, book, store)
+    path = print_pages.storage.path_for(batch.file_path)
+    before = print_pages.file_digest(path)
+
+    monkeypatch.setattr(print_pages, "_RENDER_SEED", "600:2:other:other")
+    monkeypatch.setattr(print_pages, "_digests", OrderedDict())
+    after = print_pages.file_digest(path)
+
+    assert after != before, "换了渲染版本 URL 却没变 —— 边缘会一年发旧图"
+    assert f".{after}.png" in _url_for(batch, 0)

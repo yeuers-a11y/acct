@@ -44,23 +44,39 @@ const fetchPrintHtml = (path, params = {}, options = {}) =>
   http.get(path, { ...options, params, responseType: 'text' }).then((r) => r.data)
 
 /**
- * 取回打印页的 HTML，出错时把服务端的话原样弹出来，返回 null。
+ * 取回打印页的 HTML。**成功与失败都用同一个形状返回**：``{ html, error }``。
  *
- * 「预览」和「打印」共用这一份 HTML 字符串，所以屏幕上看到的版式和纸上印出来的
- * 一定是同一份渲染 —— 这也正是打印前要给预览的意义。
+ * **为什么不在这里弹 toast。** 预览失败时，服务端那句话（「这次打印要带
+ * N 张发票，超过单次上限 200 张…」「发票原件无法打印…」）正是用户能照着
+ * 改的那句话；弹一下就消失的 toast 留不住它，而弹窗里那条常驻提示如果只写
+ * 「生成失败」，用户只能去猜是模板、范围还是网络。所以这里把话交回调用方，
+ * 由弹窗**常驻**显示。
+ *
+ * 请求带 ``silent``：全局拦截器不再额外弹一条 —— 否则同一个错误弹两次，
+ * 而且 toast 与弹窗说的不是同一件事。
+ *
+ * 取消（用户改了设置、旧请求被 abort）不是错误，返回空 ``error``。
  */
 export async function loadPrintHtml(path, params = {}, options = {}) {
   try {
-    return await fetchPrintHtml(path, params, options)
+    return { html: await fetchPrintHtml(path, params, { silent: true, ...options }), error: '' }
   } catch (e) {
-    if (isCanceled(e)) return null
-    let data = e?.response?.data
-    // HTML 请求使用 responseType=text，失败时的 JSON 也会作为字符串返回。
-    if (typeof data === 'string') {
-      try { data = JSON.parse(data) } catch { data = null }
+    if (isCanceled(e)) return { html: '', error: '' }
+    if (e?.response) {
+      let data = e.response.data
+      // HTML 请求使用 responseType=text，失败时的 JSON 也会作为字符串返回。
+      if (typeof data === 'string') {
+        try { data = JSON.parse(data) } catch { data = null }
+      }
+      return { html: '', error: errorText({ response: { data } }, '打印内容生成失败') }
     }
-    ElMessage.error(errorText({ response: { data } }, '打印内容生成失败'))
-    return null
+    if (e?.code === 'ECONNABORTED') {
+      return {
+        html: '',
+        error: '生成预览超时（30 秒）：请少选几个月，或关闭「发票打印」后重试',
+      }
+    }
+    return { html: '', error: errorText(e, '打印内容生成失败') }
   }
 }
 
@@ -82,9 +98,33 @@ export function openPrintWindow(html) {
   return w
 }
 
-/** 对已打开的打印窗口唤起打印。等字体与布局稳定再打，否则 Chrome 偶尔会打出空白页。 */
+/** 一次解码几张发票图。**不能一次全解**：200 张 300 DPI 的图同时解码，
+ * 浏览器内存峰值能顶到 GB 级，而打印窗口本身还开着。 */
+const DECODE_BATCH = 6
+/** 等图片与字体的总上限。200 张票在 5 Mbps 出网上首次取回就可能要几十秒，
+ * 但**不能无限等** —— 挂住时既不报错也不出纸，用户只看到「点了没反应」。 */
+const PRINT_READY_TIMEOUT_MS = 120000
+
+async function decodeImages(doc) {
+  const images = Array.from(doc.images || [])
+  let next = 0
+  const worker = async () => {
+    while (next < images.length) {
+      const img = images[next++]
+      await img.decode()
+    }
+  }
+  await Promise.all(
+    Array.from({ length: Math.min(DECODE_BATCH, images.length) }, worker))
+}
+
+/** 对已打开的打印窗口唤起打印。等字体与布局稳定再打，否则 Chrome 偶尔会打出空白页。
+ *
+ * 返回 **true 才真的唤起了打印**：超时或发票图解码失败时返回 false 并说明原因 ——
+ * 调用方据此决定收不收弹窗。一律 resolve 的话，弹窗一关用户就以为打完了。
+ */
 export function printWindow(w) {
-  if (!w) return
+  if (!w) return Promise.resolve(false)
   // **先等字体加载完，再唤起打印。**
   //
   // 打印页可以内嵌一份随应用发布的字体（模板里的「锁定字体」）。字体没到位时
@@ -92,16 +132,24 @@ export function printWindow(w) {
   // 与用户看到的预览不是同一份版式，正是「所见即所得」要消灭的东西。
   //
   // 字体加载失败时不能卡住打印：fontsReady 内部有上限，超时就放行。
-  Promise.all([
-    fontsReady(w.document),
-    ...Array.from(w.document.images, img => img.decode()),
-  ]).then(() => {
-    // 等字体与布局稳定再唤起打印，否则 Chrome 偶尔会打出空白页
-    setTimeout(() => {
-      w.focus()
-      w.print()
-    }, 600)
-  }).catch(() => ElMessage.error('发票图片加载失败，请重新生成预览后打印'))
+  const ready = Promise.all([fontsReady(w.document), decodeImages(w.document)])
+  const timeout = new Promise((_, reject) =>
+    setTimeout(() => reject(new Error('print-ready-timeout')), PRINT_READY_TIMEOUT_MS))
+  // **返回这条 Promise**：调用方要等真正唤起打印再收起弹窗 /
+  // 复位「打印中」—— 否则用户看到按钮不转了，纸上却半天没动静。
+  return Promise.race([ready, timeout])
+    .then(() => new Promise((resolve) => {
+      // 等字体与布局稳定再唤起打印，否则 Chrome 偶尔会打出空白页
+      setTimeout(() => {
+        w.focus()
+        w.print()
+        resolve()
+      }, 600)
+    }).then(() => true))
+    .catch(() => {
+      ElMessage.error('发票原件还没加载完，请稍后再打印；若一直这样，请关闭「发票打印」后重试')
+      return false
+    })
 }
 
 /**

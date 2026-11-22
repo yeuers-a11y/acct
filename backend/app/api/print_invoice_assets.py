@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import logging
 import re
+from threading import Lock
 
 import pypdfium2 as pdfium
 from fastapi import APIRouter, Depends
@@ -38,12 +39,40 @@ from sqlalchemy.orm import Session
 
 from app.core.db import get_db
 from app.invoice import storage
-from app.invoice.print_pages import DIGEST_LEN, page_bytes, page_digest
+from app.invoice.print_pages import DIGEST_LEN, file_digest, page_bytes
 from app.models import InvoiceBatch
 
 log = logging.getLogger("cwq.print.invoice_assets")
 
 router = APIRouter(prefix="/api/print", tags=["打印资源"])
+
+#: 批次主键 → 原件相对路径。**一次打印会上百个图片请求同时打进来**
+#: （2026-11-22 实测星悦荟一个月 162 个），每个都查一次库就把每进程
+#: 7 条连接池占满 —— 生产上真的撞出过「remaining connection slots are
+#: reserved…」，别的接口跟着排队。
+#:
+#: 记错的风险有上限：这里只在批次**创建后**被读到，而 ``file_path`` 即使
+#: 后来被清空或换掉，拿旧路径去开文件也会被摘要校验拦下（URL 里的摘要来自
+#: 当时的原件），最坏是 404，不会把别的批次的图发出去 —— 图片 URL 本来就
+#: 按批次 immutable。
+_BATCH_PATHS: dict[int, str] = {}
+_batch_paths_lock = Lock()
+_BATCH_PATHS_LIMIT = 4096
+
+
+def _batch_file_path(db: Session, batch_id: int) -> str:
+    """这一批的原件相对路径（空串 = 没有原件）。**命中缓存就不碰数据库。**"""
+    with _batch_paths_lock:
+        hit = _BATCH_PATHS.get(batch_id)
+    if hit is not None:
+        return hit
+    batch = db.get(InvoiceBatch, batch_id)
+    value = batch.file_path if batch is not None and batch.file_path else ""
+    with _batch_paths_lock:
+        if len(_BATCH_PATHS) >= _BATCH_PATHS_LIMIT:
+            _BATCH_PATHS.clear()
+        _BATCH_PATHS[batch_id] = value
+    return value
 
 #: 文件名段的唯一合法形状：``{页码}.{内容摘要}.png``。
 #:
@@ -81,10 +110,13 @@ def _not_found():
 def print_invoice_page(batch_id: int, name: str, db: Session = Depends(get_db)):
     """取一页发票原件的 PNG。
 
-    **URL 里的摘要要核对**：请求里的摘要与实际渲染出来的内容对不上 → 404。
+    **URL 里的摘要要核对**：请求里的摘要与原件 PDF 现在的内容对不上 → 404。
     照抄打印字体那条的思路（``_version_ok``）：不发「摘要随便给、
     内容永远是当前这份」的响应 —— 那会让「同一个 URL 的字节永远不变」
     这个前提失效，而混起来的图比取不到图更难查。
+
+    **摘要取原件 PDF，不取渲染出来的 PNG**（2026-11-22）：打印页不再为了
+    拼 URL 把每一页都栅格化，图片在本函数里**按需**渲染。
 
     **错误一律 ``no-store``**（见 :func:`_not_found`）。
 
@@ -100,10 +132,7 @@ def print_invoice_page(batch_id: int, name: str, db: Session = Depends(get_db)):
     page_index = int(matched.group(1))
     digest = matched.group(2)
 
-    batch = db.get(InvoiceBatch, batch_id)
-    if batch is None or not batch.file_path:
-        return _not_found()
-    file_path = batch.file_path
+    file_path = _batch_file_path(db, batch_id)
     # **渲染之前就把连接还回去**（2026-11-12）。
     #
     # 渲染是 300 DPI 栅格化 + PNG 编码，**几十毫秒起步**，而且
@@ -114,11 +143,18 @@ def print_invoice_page(batch_id: int, name: str, db: Session = Depends(get_db)):
     # 那一分钟 74 个）。连接被渲染期攥着的话，它们会把这个进程的连接池
     # （4 + 3 = 7 条）占满，**别的正常接口**（记账、查账）就排队超时。
     #
-    # ``Session.close()`` 只归还连接、不清掉已加载的列属性，所以
-    # ``file_path`` 在关闭之后照样读得到（上面已经取成了局部变量）。
+    # 现在连查批次都走进程内缓存（:func:`_batch_file_path`）：同一批的上百张图
+    # 只有第一张会碰数据库。``db.close()`` 仍留在渲染之前 —— 缓存未命中时
+    # 这一条就是唯一的连接。
     db.close()
+    if not file_path:
+        return _not_found()
     try:
         path = storage.path_for(file_path)
+        if file_digest(path) != digest:
+            # 内容与 URL 对不上：要么原件在这期间被换了（那是好事 ——
+            # 新内容会有新 URL），要么 URL 写错了。一律 404。
+            return _not_found()
         data, _width, _height = page_bytes(path, page_index)
     except (OSError, ValueError, IndexError, pdfium.PdfiumError) as exc:
         log.warning("发票页图片读取失败（批次 %s 第 %s 页）：%s", batch_id, page_index, exc)
@@ -127,10 +163,5 @@ def print_invoice_page(batch_id: int, name: str, db: Session = Depends(get_db)):
         log.exception("发票页图片读取异常（批次 %s 第 %s 页）：%s", batch_id, page_index, exc)
         return JSONResponse(status_code=500, content={"detail": "发票页无法读取"},
                             headers=dict(_NO_STORE))
-
-    if page_digest(data) != digest:
-        # 内容与 URL 对不上：要么原件在这期间被换了（那是好事 ——
-        # 新内容会有新 URL），要么 URL 写错了。一律 404。
-        return _not_found()
 
     return Response(content=data, media_type="image/png", headers=dict(_CACHE))

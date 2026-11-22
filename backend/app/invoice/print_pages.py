@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import math
 import struct
 import zlib
 from collections import OrderedDict
@@ -88,30 +89,25 @@ _cache_bytes = 0
 # 本打印路径串行调用 PDFium，同时保护有容量上限的缓存。
 _render_lock = RLock()
 
+#: 原件 PDF 的内容摘要（进图片 URL）。按「路径 + mtime + size」记忆 ——
+#: 同一份原件在一次打印里要被问上百次（每页一次），不记忆就是反复读 10 MB。
+_digests: OrderedDict[tuple, str] = OrderedDict()
+_DIGEST_CACHE_LIMIT = 256
+_digest_lock = RLock()
 
-#: 单次打印的发票页**字节**预算（PNG 原始字节）。
+
+#: 渲染口径的版本号。**换渲染参数（DPI、灰度、编码）时必须 +1。**
 #:
-#: **为什么按张数的那道闸不够用了**：``MAX_INVOICE_PAGES`` 按张数算，
-#: 而一张票的字节随 DPI 涨 —— 150 DPI 时 200 张约 23 MB，300 DPI 时约 50 MB。
-#: 50 MB 的 HTML 字符串在一台 1.9 GB 的机器上（``cwq-api`` 的
-#: ``MemoryMax=512M``）会把 API 那一组顶到 OOM —— 症状是「打印一下服务就没了」，
-#: 比明说「这次太大」糟得多。
-#:
-#: 所以预算定在**原来 150 DPI 的最坏情况**附近（200 张 × 115 KB ≈ 23 MB）：
-#: **体积上限没变**，只是同样体积能印的发票页从 200 张变成约 90 张。
-#: 超了明说，不静默截断出缺页的账（与张数那道闸同一条规矩）。
-#:
-#: **灰度之后（2026-11-01）这个预算反而宽松了**：300 DPI 灰度一页约 164 KB，
-#: 24 MB 能装约 **150 张**发票页（真彩那一版只有约 90 张）。
-#: 预算值本身没动 —— 它守的是「别把 API 那一组顶到 OOM」，不是「印多少张」。
-#:
-#: **2026-11-01 语义变更：从 base64 字符数改成 PNG 原始字节。**
-#: 以前图片是内联进 HTML 的，闸量的是「一次打印的 HTML 字符串有多大」；
-#: 现在图片走独立 URL，HTML 恒定只有几 KB —— 那个量法已经不成立。
-#: 闸现在量的是**一次打印要传的发票图总量**，这才是它该守的东西
-#: （源站出网 + 浏览器内存 + 边缘首次回源）。预算值 24 MiB 没动，
-#: 同一预算下能装更多页（base64 是 4/3 倍）。
-MAX_INVOICE_BYTES = 24 * 1024 * 1024
+#: 图片 URL 的摘要从「PNG 字节」改成「原件 PDF 字节 + 本版本号」（2026-11-22）：
+#: 打印页不再为了算摘要把每一页都栅格化，URL 却仍要满足「内容变则 URL 变」。
+#: 把渲染参数拌进摘要，是为了让「改了 DPI 或编码方式」也能换掉 URL ——
+#: 否则边缘会把旧参数渲染的图按 immutable 缓存一年，**而且不报错**。
+RENDER_VERSION = 1
+
+#: 摘要里拌进去的「渲染口径」：DPI、版本号，以及**渲染库与压缩库自己的版本**。
+#: 后两项不能省：升级 PDFium 或 zlib 会改变 PNG 字节，而编码本身没动过，
+#: 没人会想起来去 +1 —— URL 不变，边缘就把旧图按 immutable 钉一年。
+_RENDER_SEED = f"{PAGE_DPI}:{RENDER_VERSION}:{pdfium.PDFIUM_INFO.version}:{zlib.ZLIB_VERSION}"
 
 #: 发票页图片的 URL 前缀。
 #:
@@ -127,16 +123,6 @@ INVOICE_IMAGE_URL_PREFIX = "/api/print/invoices"
 #: 碰撞的后果只是「两张不同的票碰巧同一个 URL」—— 概率是 2⁻⁶⁴，
 #: 而且真撞上了也只是取到另一张的图，不会串数据。
 DIGEST_LEN = 16
-
-
-class InvoicePrintTooLarge(Exception):
-    """这次打印的发票页体积超了预算。
-
-    **刻意不继承 ``ValueError``**：``invoice_pages_html`` 里渲染单页的那段
-    ``except (OSError, ValueError, ...)`` 会把 ``ValueError`` 一律翻译成
-    「发票原件无法打印」—— 体积超限混进那个分支，就会变成一句误导人的提示。
-    接口层把它翻译成 413（与 Excel 通道那道行数闸同一种呈现）。
-    """
 
 
 @dataclass(frozen=True)
@@ -229,42 +215,58 @@ def _cached_page(path: Path, page_index: int, document: pdfium.PdfDocument) -> t
     return rendered
 
 
-def page_digest(data: bytes) -> str:
-    """这一页发票 PNG 的内容摘要（URL 里那 16 位十六进制）。
+def file_digest(path: Path) -> str:
+    """原件 PDF 的内容摘要（URL 里那 16 位十六进制）。
 
-    **规则只在这里定义一次**：拼 URL 的地方与核对 URL 的地方
-    （``app/api/print_invoice_assets.py``）必须用同一个函数，
-    否则「生成与核对」两边的口径会悄悄分叉 —— 症状是图片 404，
-    而日志里什么都查不到。
+    **2026-11-22：摘要从「PNG 字节」改成「PDF 字节 + 渲染口径」。**
+    打印页原本为了算摘要，把每一页都按 300 DPI 栅格化一遍 —— 实测
+    星悦荟 2026-06 的 193 张凭证带 162 张发票页，光这一件事就 **7.1 秒**，
+    而那 162 张图浏览器随后还会各自再请求一次。现在打印页只开原件读页大小，
+    渲染推迟到 ``/api/print/invoices/…`` 那张图被真正请求时。
+
+    代价是 PDF 里与图像无关的改动（时间戳、元数据）也会换 URL ——
+    同一份原件只有一份缓存，分裂几乎不会发生；而「内容变则 URL 变」这条
+    不能丢：原件被换掉时若 URL 不变，边缘会一直发旧图，**而且不报错**。
+
+    ``PAGE_DPI`` 与 :data:`RENDER_VERSION`（连同渲染库版本，见 ``_RENDER_SEED``）
+    拌进摘要：渲染口径变了（改 DPI、改编码、PDFium 升级），URL 必须跟着变，
+    否则 immutable 会把旧图钉在边缘。
     """
-    return hashlib.sha256(data).hexdigest()[:DIGEST_LEN]
+    stat = path.stat()
+    key = (str(path.resolve()), stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size)
+    with _digest_lock:
+        hit = _digests.get(key)
+        if hit is not None:
+            _digests.move_to_end(key)
+            return hit
+    digest = hashlib.sha256(_RENDER_SEED.encode())
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    value = digest.hexdigest()[:DIGEST_LEN]
+    with _digest_lock:
+        _digests[key] = value
+        while len(_digests) > _DIGEST_CACHE_LIMIT:
+            _digests.popitem(last=False)
+    return value
 
 
-def page_url(batch_id: int, page_index: int, data: bytes) -> str:
+def page_url(batch_id: int, page_index: int, digest: str) -> str:
     """这一页发票的图片 URL（**内容寻址**）。
 
-    **为什么 URL 里要带内容摘要。** 要让边缘缓存敢把这份图片留一年
-    （``immutable``），前提是「同一个 URL 的字节永远不变」。而发票原件
-    是会被替换的（重新导入、PDF 被换掉）—— 只用 ``batch_id/page_index``
-    的话 URL 不变、边缘却一直发旧图，**而且不报错**。
-    把 ``sha256(png)[:16]`` 放进 URL，内容变则 URL 变，旧缓存自动作废。
-
-    **摘要取的是 PNG 字节，不是 PDF 字节。** PNG 才是最终发出去的东西；
-    对 PDF 取摘要的话，PDF 里任何无关的改动（时间戳、元数据）都会让
-    URL 变，而图像一模一样 —— 缓存白白分裂成两份。
-
-    **为什么摘要稳定。** PNG 编码是确定性的（filter 0 + zlib 默认级别），
-    同一台机器上同一页反复渲染得到同一串字节 —— 于是 URL 不变，
-    切开关时浏览器与边缘都命中。
-    跨机器 / 跨 zlib 版本可能得到不同摘要：那只会让边缘缓存**分裂成两份**
-    （多占空间），**不会串数据** —— URL 里的摘要与内容一一对应。
+    ``digest`` 是 :func:`file_digest` 的结果（原件 PDF 的摘要）。生成与核对
+    都走那一个函数 —— 两处各写一套口径，症状是图片 404，日志里什么都查不到。
 
     **根相对路径**：打印页是塞进 ``iframe.srcdoc`` / ``document.write``
     的（token 在 localStorage，``iframe.src`` 带不上 Authorization），
     那两种文档的 base URL 都继承父页 —— 根相对路径正好落在同一个源上。
     """
-    digest = page_digest(data)
     return f"{INVOICE_IMAGE_URL_PREFIX}/{int(batch_id)}/{int(page_index)}.{digest}.png"
+
+
+def _cache_key(path: Path, page_index: int) -> tuple:
+    stat = path.stat()
+    return (str(path.resolve()), stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size, page_index)
 
 
 def page_bytes(path: Path, page_index: int) -> tuple[bytes, int, int]:
@@ -272,15 +274,35 @@ def page_bytes(path: Path, page_index: int) -> tuple[bytes, int, int]:
 
     走的是与打印那条**同一套**渲染与缓存（``PAGE_DPI``、灰度、进程内 LRU）——
     两处各渲染一遍，同一张票在屏幕上和在纸上就不是同一副样子了。
+
+    **先查缓存再开 PDF**：一次多页打印会让上百个图片请求几乎同时进来，
+    每次都给缓存命中的一页新开一个 ``PdfDocument``，那是白扔几十毫秒。
     """
-    with _render_lock, pdfium.PdfDocument(str(path)) as document:
-        return _cached_page(path, page_index, document)
+    key = _cache_key(path, page_index)
+    with _render_lock:
+        hit = _cache.get(key)
+        if hit is not None:
+            _cache.move_to_end(key)
+            return hit
+        with pdfium.PdfDocument(str(path)) as document:
+            return _cached_page(path, page_index, document)
+
+
+def page_pixels(document: pdfium.PdfDocument, page_index: int) -> tuple[int, int]:
+    """这一页在 ``PAGE_DPI`` 下的像素尺寸（PDFium 是向上取整的）。
+
+    与 ``page.render(scale=…)`` 出来的位图宽高逐页核对过（2026-11-22，生产上
+    28 个批次的首页），差的只是要不要栅格化。
+    """
+    width, height = document.get_page_size(page_index)
+    return math.ceil(width * _PAGE_SCALE), math.ceil(height * _PAGE_SCALE)
 
 
 def page_image(batch_id: int, path: Path, page_index: int) -> tuple[str, int, int]:
-    """一页发票的**图片 URL**与它的像素尺寸。"""
-    data, width, height = page_bytes(path, page_index)
-    return page_url(batch_id, page_index, data), width, height
+    """一页发票的**图片 URL**与它的像素尺寸（不栅格化）。"""
+    with _render_lock, pdfium.PdfDocument(str(path)) as document:
+        width, height = page_pixels(document, page_index)
+    return page_url(batch_id, page_index, file_digest(path)), width, height
 
 
 def original_pages(db: Session, book_id: int, record_id: int) -> list[dict]:
@@ -334,37 +356,43 @@ def pages_by_voucher(db: Session, book_id: int,
     out: dict[int, list[InvoicePage]] = {}
     for record, batch in rows:
         payload = record.payload or {}
+        # 与 ``/periods`` 里那条聚合同一个口径：不是数字、0、负数都按 1 页算。
+        # 这里不这么写，一行脏数据就能让整个打印接口 500。
+        try:
+            span = int(payload.get("page_span") or 1)
+        except (TypeError, ValueError):
+            span = 1
         out.setdefault(record.voucher_id, []).append(InvoicePage(
             voucher_id=record.voucher_id,
             batch_id=batch.id,
             file_path=batch.file_path,
             page_index=max(0, int(record.page_index or 0)),
-            page_span=max(1, int(payload.get("page_span") or 1)),
+            page_span=max(1, span),
         ))
     return out
 
 
 def invoice_pages_html(refs: dict[int, list[InvoicePage]],
-                       max_bytes: int = MAX_INVOICE_BYTES,
                        ) -> dict[int, list[InvoicePrintPage]]:
     """读取原票；标准 210×140 mm 票占半页，其余票整张前置。
 
     打开发票打印后，原件缺失或页码错误必须报错，不能静默漏印附件。
 
-    ``refs`` 是 :func:`pages_by_voucher` 的结果 —— **查**与**渲染**分开，
-    是为了让接口层能在渲染之前先量一量这次要印多少张（量闸在那儿）。
+    ``refs`` 是 :func:`pages_by_voucher` 的结果 —— 查与拼分开，接口层好先
+    量一量这次要印多少张（张数闸在那儿）。
 
-    **体积闸也在这儿**：``max_bytes`` 是这一次允许的发票页**原始字节**总量，
-    累计到就抛 :class:`InvoicePrintTooLarge` —— 与「张数超限」同一条规矩：
-    超了明说，不静默截断出缺页的账。**它必须在渲染时累计**：
-    只按张数算闸，页一大（300 DPI）那张闸就形同虚设（见 ``MAX_INVOICE_BYTES``）。
+    **这里只读原件、读页大小，不栅格化**（2026-11-22）：URL 的摘要取自
+    原件 PDF（:func:`file_digest`），渲染推迟到图片被真正请求时。实测
+    星悦荟 2026-06 的 162 张发票页，这一步从 **7.1 秒** 降到 **0.09 秒**。
+
+    原件缺失 / 页码越界仍在这里报错：如果只等图片请求才失败，用户会先看到
+    一份缺图的预览，直到打印前才发现漏印附件。
 
     **2026-11-01：HTML 里放的是图片 URL，不是 base64 内联。**
     打印页因此恒定只有几 KB；图片走浏览器与边缘缓存（见 :func:`page_url`）。
     """
     out: dict[int, list[InvoicePrintPage]] = {}
-    total_bytes = 0
-    # 每个批次只打开一次，关闭后仅缓存 PNG 字节，不保留 PDFium 对象。
+    # 每个批次只打开一次，读完页大小就关。
     with _render_lock, ExitStack() as stack:
         documents = {}
         for voucher_id, items in refs.items():
@@ -376,36 +404,20 @@ def invoice_pages_html(refs: dict[int, list[InvoicePage]],
                     if path not in documents:
                         documents[path] = stack.enter_context(pdfium.PdfDocument(str(path)))
                     document = documents[path]
+                    digest = file_digest(path)
                     indices = range(item.page_index, item.page_index + item.page_span)
-                    sizes = []
-                    for page_index in indices:
-                        sizes.append(document.get_page_size(page_index))
+                    sizes = [document.get_page_size(index) for index in indices]
                     # 多页原票中任何一页为长票，整张票都放在前面，续页不拆散。
                     full_page = any(abs(w * 25.4 / 72 - 210) > 2 or
                                     abs(h * 25.4 / 72 - 140) > 2 for w, h in sizes)
-                    for page_index in indices:
-                        data, width, height = _cached_page(path, page_index, document)
-                        url = page_url(item.batch_id, page_index, data)
+                    for index in indices:
+                        width, height = page_pixels(document, index)
+                        url = page_url(item.batch_id, index, digest)
                         snippet = (
                             f'<img src="{url}" width="{width}" height="{height}" alt="发票原件">')
-                        # **预算检查放在 try 外面**：里面那个 except 会把 ValueError
-                        # 一律当成「原件坏了」，体积超限混进去就成了误导人的提示。
-                        #
-                        # **量的是 PNG 原始字节**（2026-11-01 语义变更）：
-                        # 图片不再内联进 HTML，闸守的是「这一次要传的发票图总量」。
-                        total_bytes += len(data)
-                        if total_bytes > max_bytes:
-                            # 上限不到 1 MB 时（测试里的小预算）要显示小数 ——
-                            # 整除成「0 MB」等于没告诉人上限到底是多少。
-                            mib = max_bytes / (1024 * 1024)
-                            limit = (f"{mib:.0f} MB" if mib >= 1
-                                     else f"{mib * 1024:.0f} KB")
-                            raise InvoicePrintTooLarge(
-                                f"这次打印的发票页体积超过单次上限 {limit}。"
-                                "请缩小打印范围（按期间分段打印）后重试。")
                         pages.append(InvoicePrintPage(snippet, full_page))
                 except (OSError, ValueError, IndexError, pdfium.PdfiumError) as exc:
-                    log.warning("发票页渲染失败（批次 %s 第 %s 页）：%s",
+                    log.warning("发票页读取失败（批次 %s 第 %s 页）：%s",
                                 item.batch_id, page_index, exc)
                     raise ValueError(
                         f"发票原件无法打印（批次 {item.batch_id}，第 {page_index + 1} 页），"

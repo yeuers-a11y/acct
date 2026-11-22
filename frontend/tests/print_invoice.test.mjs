@@ -90,7 +90,7 @@ const { errorText } = await import('data:text/javascript;base64,' +
 const makeLoader = new Function('http', 'ElMessage', 'fontsReady', 'errorText', 'isCanceled',
   read('../src/api/print.js').replace(/^import .*$/gm, '').replace(/\bexport /g, '') +
   '\nreturn loadPrintHtml')
-const detail = '发票原件无法打印（批次 1，第 1 页），请检查原件'
+const detail = '这次打印要带 409 张发票，超过单次上限 200 张。请缩小打印范围（按期间分段打印）后重试。'
 for (const [data, expected] of [
   [JSON.stringify({ detail }), detail],
   [{ detail }, detail],
@@ -100,37 +100,45 @@ for (const [data, expected] of [
   const load = makeLoader({ get: async () => { throw { response: { data } } } },
     { error: message => messages.push(message) }, null, errorText, () => false)
   const result = await load('/print/vouchers.html', { print_invoices: true })
-  t('原件读取失败的原因能显示给用户', () => {
-    assert.equal(result, null)
-    assert.deepEqual(messages, [expected])
+  t('服务端那句「要带多少张发票」原样带回弹窗（且不再额外弹 toast）', () => {
+    assert.equal(result.html, '')
+    assert.equal(result.error, expected)
+    assert.deepEqual(messages, [])
   })
 }
 
 const canceledMessages = []
 const canceledLoad = makeLoader({ get: async () => { throw { code: 'ERR_CANCELED' } } },
   { error: message => canceledMessages.push(message) }, null, errorText, e => e.code === 'ERR_CANCELED')
-assert.equal(await canceledLoad('/print/vouchers.html'), null)
-t('取消过期预览不报错', () => assert.deepEqual(canceledMessages, []))
+const canceled = await canceledLoad('/print/vouchers.html')
+t('取消过期预览不报错', () => {
+  assert.equal(canceled.html, '')
+  assert.equal(canceled.error, '')
+  assert.deepEqual(canceledMessages, [])
+})
 
 const controllerSource = DIALOG_CODE.slice(DIALOG_CODE.indexOf('let token = 0'),
   DIALOG_CODE.indexOf('watch(() => props.modelValue'))
 const makeController = new Function('props', 'loading', 'printing', 'html', 'error', 'visible',
   'buildParams', 'loadPrintHtml', 'openPrintWindow', 'printWindow',
+  'isVoucher', 'isTwoUp', 'invoiceOn', 'invoicePageLimit',
   controllerSource + '\nreturn { refreshPreview, doPrint, stopPreview }')
 const loading = { value: false }, printing = { value: false }, html = { value: '' }
 const error = { value: '' }, visible = { value: true }, requests = [], printed = []
 const controller = makeController({ path: '/print/vouchers.html' }, loading, printing, html,
   error, visible, () => ({ print_invoices: true }),
-  (path, params, options) => new Promise(resolve => requests.push({ options, resolve })),
-  doc => ({ doc }), w => printed.push(w.doc))
+  (path, params, options) => new Promise((resolve) => requests.push({ options, resolve })),
+  doc => ({ doc }), w => { printed.push(w.doc); return Promise.resolve(true) },
+  { value: true }, { value: true }, { value: true }, { value: 200 })
 const oldRequest = controller.refreshPreview()
 const newRequest = controller.refreshPreview()
 t('换设置时取消旧预览请求', () => assert.equal(requests[0].options.signal.aborted, true))
-requests[1].resolve('<html>new preview</html>')
+requests[1].resolve({ html: '<html>new preview</html>', error: '' })
 await newRequest
-requests[0].resolve('<html>old preview</html>')
+requests[0].resolve({ html: '<html>old preview</html>', error: '' })
 await oldRequest
 controller.doPrint()
+await Promise.resolve()
 t('打印复用最新预览而不再次下载', () => {
   assert.equal(requests.length, 2)
   assert.deepEqual(printed, ['<html>new preview</html>'])
@@ -140,7 +148,7 @@ visible.value = true
 const pendingRequest = controller.refreshPreview()
 controller.doPrint()
 controller.stopPreview()
-requests[2].resolve(null)
+requests[2].resolve({ html: '', error: '' })
 await pendingRequest
 t('预览未完成不能打印旧结果，关闭后取消加载', () => {
   assert.equal(printed.length, 1)
@@ -148,28 +156,60 @@ t('预览未完成不能打印旧结果，关闭后取消加载', () => {
   assert.equal(loading.value, false)
 })
 
+// ---- 打印没唤起成功时，弹窗必须留着（用户 2026-11-22）----
+const failedVisible = { value: true }
+const failedController = makeController({ path: '/print/vouchers.html' },
+  { value: false }, { value: false }, { value: '' }, { value: '' }, failedVisible,
+  () => ({ print_invoices: true }),
+  async () => ({ html: '<html>preview</html>', error: '' }),
+  doc => ({ doc }), () => Promise.resolve(false),
+  { value: true }, { value: true }, { value: true }, { value: 200 })
+await failedController.refreshPreview()
+await failedController.doPrint()
+t('图片没加载完 / 超时时不收弹窗（否则看起来像打完了）', () => {
+  assert.equal(failedVisible.value, true)
+})
+
+// ---- 发票页超限：**发请求之前**就拦下（用户 2026-11-22）----
+visible.value = true
+const overRequests = [], overError = { value: '' }, overHtml = { value: 'stale' }
+const overController = makeController({ path: '/print/vouchers.html', invoicePages: 409 },
+  { value: false }, { value: false }, overHtml, overError, { value: true },
+  () => ({ print_invoices: true }),
+  (path, params, options) => { overRequests.push(options); return Promise.resolve({ html: '', error: '' }) },
+  doc => ({ doc }), w => { printed.push(w.doc); return Promise.resolve(true) },
+  { value: true }, { value: true }, { value: true }, { value: 200 })
+await overController.refreshPreview()
+t('发票页超限时不发请求，并把上限写给用户看', () => {
+  assert.equal(overRequests.length, 0, '超限还在发预览请求')
+  assert.equal(overHtml.value, '', '超限时还留着上一版预览')
+  assert.match(overError.value, /409/)
+  assert.match(overError.value, /200/)
+})
+
 const makePrintWindow = new Function('http', 'ElMessage', 'fontsReady', 'errorText', 'isCanceled', 'setTimeout',
   read('../src/api/print.js').replace(/^import .*$/gm, '').replace(/\bexport /g, '') + '\nreturn printWindow')
+// 只让「等版面稳定」那 600ms 立刻跑；120 秒的总超时定时器不触发。
+const timersNow = (fn, ms) => (ms >= 100000 ? 0 : fn())
+// printWindow 里几层 await 串起来，跑到 print() 要好几轮微任务；只会数
+// Promise.resolve() 的个数，改一次实现就假失败。直接把微任务队列跑空。
+const settle = () => new Promise(resolve => setImmediate(resolve))
 let decodeImage, printCount = 0
 const imageReady = new Promise(resolve => { decodeImage = resolve })
 const printLoaded = makePrintWindow(null, { error: () => assert.fail('图片加载应成功') },
-  () => Promise.resolve(), errorText, () => false, fn => fn())
+  () => Promise.resolve(), errorText, () => false, timersNow)
 printLoaded({ document: { images: [{ decode: () => imageReady }] }, focus() {}, print() { printCount++ } })
-await Promise.resolve()
+await settle()
 t('图片尚未解码时不唤起打印', () => assert.equal(printCount, 0))
 decodeImage()
-await imageReady
-await Promise.resolve()
-await Promise.resolve()
+await settle()
 t('图片解码完成后才打印', () => assert.equal(printCount, 1))
 const imageErrors = []
 const printBroken = makePrintWindow(null, { error: message => imageErrors.push(message) },
-  () => Promise.resolve(), errorText, () => false, fn => fn())
+  () => Promise.resolve(), errorText, () => false, timersNow)
 printBroken({ document: { images: [{ decode: () => Promise.reject(new Error('broken image')) }] },
   focus() {}, print() { printCount++ } })
-await Promise.resolve()
-await Promise.resolve()
-await Promise.resolve()
+await settle()
 t('图片加载失败时阻止打印并说明原因', () => {
   assert.equal(printCount, 1)
   assert.equal(imageErrors.length, 1)

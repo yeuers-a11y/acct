@@ -207,6 +207,16 @@ def test_发票太多时明说而不是硬打(client, auth, book, periods, make_
     second = _voucher(make_voucher, day="2026-01-06")
     _invoice_for(db, book, first, store, "inv_a.pdf", "1")
     _invoice_for(db, book, second, store, "inv_b.pdf", "2")
+
+    # **闸在序列化之前**（用户 2026-11-22：「不应该等加载一段时间才提示」）：
+    # 超限时一张凭证都不该被序列化 —— 让 _serialize 一被调用就炸，接口
+    # 仍然必须回 413，否则就是又走了一遍「先加载再报错」的老路。
+    from app.api import printing
+
+    def boom(*_args, **_kwargs):
+        raise AssertionError("超限了还在序列化凭证")
+
+    monkeypatch.setattr(printing, "_serialize", boom)
     r = client.get(f"/api/books/{book.id}/print/vouchers.html",
                    params={"period_id": periods[1].id, "print_invoices": "true",
                            "template_id": _template(client, auth, book)},
@@ -215,29 +225,31 @@ def test_发票太多时明说而不是硬打(client, auth, book, periods, make_
     assert "发票" in r.json()["detail"]
 
 
-def test_发票页太大时明说而不是硬打(client, auth, book, periods, make_voucher, db,
-                                store, monkeypatch):
-    """**张数闸兜不住体积** —— 一张票的字节随 DPI 涨（300 DPI 是 150 的 2.3 倍），
-    所以另有一道**字节闸**：超了明说，不静默截断出缺页的账。
+def test_生成打印页不栅格化发票图(client, auth, book, periods, make_voucher, db, store,
+                                monkeypatch):
+    """**打印页只拼图片 URL，不渲染**（2026-11-22 性能改造）。
 
-    **没有这道闸的后果**：印满 200 张发票 = 50 MB 的 HTML 字符串，
-    在 1.9 GB 的机器上（``cwq-api`` 的 ``MemoryMax=512M``）把 API 那一组
-    顶到 OOM —— 症状是「打印一下服务就没了」，比报错糟得多。
+    改之前：为了给每张图算内容摘要，``invoice_pages_html`` 把每一页按 300 DPI
+    栅格化一遍。星悦荟 2026-06 的 162 张发票页实测 **7.1 秒**，而浏览器随后
+    还会逐张再请求一次。现在摘要取自原件 PDF（``file_digest``），渲染只在
+    图片真的被请求时发生 —— 同一个请求降到 **0.09 秒**。
+
+    这条用例把「不许偷偷回到渲染」钉住：把渲染函数换成必炸的实现，
+    生成打印页仍要成功，并且图 URL 照旧在。
     """
     import app.invoice.print_pages as print_pages
 
-    monkeypatch.setattr(print_pages, "MAX_INVOICE_BYTES", 1024)
-    first = _voucher(make_voucher, day="2026-01-05")
-    _invoice_for(db, book, first, store, "inv_a.pdf", "1")
-    r = client.get(f"/api/books/{book.id}/print/vouchers.html",
-                   params={"period_id": periods[1].id, "print_invoices": "true",
-                           "template_id": _template(client, auth, book)},
-                   headers=auth)
-    assert r.status_code == 413, r.text
-    assert "发票" in r.json()["detail"]
-    assert "缩小打印范围" in r.json()["detail"]
-    # 上限不到 1 MB 时不能显示成「0 MB」—— 那等于没告诉人上限到底是多少。
-    assert "0 MB" not in r.json()["detail"]
+    voucher = _voucher(make_voucher, day="2026-01-05")
+    _invoice_for(db, book, voucher, store)
+
+    def boom(*args, **kwargs):
+        raise AssertionError("生成打印页时栅格化了发票图 —— 预览又要几秒钟")
+
+    monkeypatch.setattr(print_pages, "_render_page_png", boom)
+    html = _print(client, auth, book, periods[1].id,
+                  template_id=_template(client, auth, book), print_invoices="true")
+    assert "/api/print/invoices/" in html
+    assert "<img src=" in html
 
 
 def test_体积闸不影响正常打印(client, auth, book, periods, make_voucher, db, store):
@@ -379,14 +391,13 @@ def test_仅标准尺寸票加入半页队列(tmp_path, monkeypatch):
     assert [pages[n + 1][0].full_page for n in range(len(sizes))] == [False, False, True, True, True, True, True]
 
 
-def test_同批次只打开一次且复用缓存并随原件更新失效(tmp_path, monkeypatch):
+def test_同一批次只打开一次原件且不栅格化(tmp_path, monkeypatch):
+    """生成打印页：每批原件只开一次、**一页都不渲染**、原件换了 URL 要变。"""
     from app.invoice import print_pages as p
 
     path = tmp_path / "batch.pdf"
     _test_pdf(path, ((210, 140), (210, 160)))
     monkeypatch.setattr(settings, "invoice_storage_dir", str(tmp_path))
-    monkeypatch.setattr(p, "_cache", OrderedDict())
-    monkeypatch.setattr(p, "_cache_bytes", 0)
     opens, renders = [], []
     real_open, real_render = p.pdfium.PdfDocument, p._render_page_png
 
@@ -403,18 +414,41 @@ def test_同批次只打开一次且复用缓存并随原件更新失效(tmp_pat
     refs = {n + 1: [p.InvoicePage(n + 1, 1, path.name, n, 1)] for n in range(2)}
     first = p.invoice_pages_html(refs)
     assert len(opens) == 1
-    assert renders == [0, 1]
+    assert renders == [], "生成打印页不该渲染发票图 —— 那是预览慢 7 秒的根源"
     assert not first[1][0].full_page and first[2][0].full_page
     assert p.invoice_pages_html(refs) == first
-    assert len(opens) == 2 and renders == [0, 1]
+    assert len(opens) == 2 and renders == []
     _test_pdf(path, ((210, 140), (210, 160)), "changed-original")
-    assert p.invoice_pages_html(refs) != first
-    assert renders == [0, 1, 0, 1]
+    assert p.invoice_pages_html(refs) != first, "原件换了但图片 URL 没变"
+    assert renders == []
+
+
+def test_图片缓存命中时不再打开原件(tmp_path, monkeypatch):
+    """缓存命中的那页**不新开 PdfDocument** —— 上百个图片请求同时进来时，
+    每张都开一次原件是白扔几十毫秒。"""
+    from app.invoice import print_pages as p
+
+    path = tmp_path / "batch.pdf"
+    _test_pdf(path, ((210, 140),))
+    monkeypatch.setattr(p, "_cache", OrderedDict())
+    monkeypatch.setattr(p, "_cache_bytes", 0)
+    opens = []
+    real_open = p.pdfium.PdfDocument
+
+    def opened(*args, **kwargs):
+        opens.append(args[0])
+        return real_open(*args, **kwargs)
+
+    monkeypatch.setattr(p.pdfium, "PdfDocument", opened)
+    first = p.page_bytes(path, 0)
+    assert p.page_bytes(path, 0) == first
+    assert len(opens) == 1, "缓存命中还去开原件"
     assert p._cache_bytes <= p._CACHE_LIMIT
+    # 放不下就整页都不留（与从前一样），不是留个残缺的
     monkeypatch.setattr(p, "_CACHE_LIMIT", 1)
     monkeypatch.setattr(p, "_cache", OrderedDict())
     monkeypatch.setattr(p, "_cache_bytes", 0)
-    p.invoice_pages_html(refs)
+    p.page_bytes(path, 0)
     assert p._cache_bytes == 0 and not p._cache
 
 

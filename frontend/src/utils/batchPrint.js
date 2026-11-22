@@ -22,3 +22,17 @@ export function voucherTotal(periods, ids) {
     .filter((p) => picked.has(p.id))
     .reduce((sum, p) => sum + (p.vouchers || 0), 0)
 }
+
+/**
+ * 勾中的那几个期间一共带出多少张**发票页**。
+ *
+ * 口径与后端 ``print.pages_by_voucher`` 一致（一张发票 ``page_span`` 页），
+ * 由 ``list_periods`` 算好随期间下发 —— 打印页要在**打开预览之前**拦
+ * 「超过 200 张」那道闸（用户 2026-11-22：不该等加载完才说超限）。
+ */
+export function invoiceTotal(periods, ids) {
+  const picked = new Set(ids)
+  return periods
+    .filter((p) => picked.has(p.id))
+    .reduce((sum, p) => sum + (p.invoice_pages || 0), 0)
+}

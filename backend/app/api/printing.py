@@ -322,11 +322,17 @@ def template_meta(book: Book = Depends(get_my_book)):
     ``get_my_book`` 读的是同一个 Path 参数（见 ``app/core/deps.py``），
     两边对得上。
     """
+    from app.invoice.print_pages import MAX_INVOICE_PAGES
+
     return {
         "scopes": list(SCOPES),
         "papers": [{"key": k, **PAPERS[k], "landscape": k.endswith("_LANDSCAPE")}
                    for k in SELECTABLE_PAPERS],
         "defaults": DEFAULT_TEMPLATES,
+        # 一次打印最多带多少张发票页。前端要在**打开预览之前**拦这道闸
+        # （用户 2026-11-22：不该等预览加载完才说超限），所以上限必须由
+        # 后端下发 —— 前端再写一份 200，两边迟早会漂。
+        "invoice_page_limit": MAX_INVOICE_PAGES,
     }
 
 
@@ -842,6 +848,25 @@ def _voucher_html(db: Session, book: Book, period: Period, tpl: dict,
     rows_per_page = voucher_rows_per_page(tpl)
     slots = voucher_slots_per_page(tpl)
 
+    # **发票页张数闸放在序列化之前**（用户 2026-11-22：选多了不该「加载一会」
+    # 才说超限）。以前这道闸在 `_with_invoice_pieces` 里，排在每张凭证
+    # `_serialize` + 分片之后 —— 选出 409 张发票的账要先序列化上千张凭证才回 413。
+    # 张数只看发票记录，一张凭证都不用序列化；顺手把这批 refs 留给下面复用。
+    # 批量打印页还有一道前端闸，但凭证列表 / 打印模板 / 凭证编辑也直接开这个
+    # 地址，它们手里没有发票页数，只有这里这道闸管得住。
+    invoice_refs: dict = {}
+    if print_invoices and slots == 2 and shown:
+        from app.invoice.print_pages import MAX_INVOICE_PAGES, pages_by_voucher
+        from app.printing import excel as xl
+
+        invoice_refs = pages_by_voucher(db, book.id, [v.id for v in shown])
+        invoice_total = sum(item.page_span for items in invoice_refs.values()
+                            for item in items)
+        if invoice_total > MAX_INVOICE_PAGES:
+            raise xl.ExportTooLarge(
+                f"这次打印要带 {invoice_total} 张发票，超过单次上限 "
+                f"{MAX_INVOICE_PAGES} 张。请缩小打印范围（按期间分段打印）后重试。")
+
     # 先分片再排版：一张 12 行的凭证会变成 记001 - 001/003 / 002/003 / 003/003，
     # 它们占三个槽位，可能跨物理页。分页编号的写法由模板的 split_format 决定。
     split_format = (tpl.get("voucher") or {}).get("split_format")
@@ -865,7 +890,7 @@ def _voucher_html(db: Session, book: Book, period: Period, tpl: dict,
 
     prefix: list[str] = []
     if print_invoices and slots == 2:
-        pieces, prefix = _with_invoice_pieces(db, book, tpl, pieces)
+        pieces, prefix = _with_invoice_pieces(tpl, pieces, invoice_refs)
 
     # **打印顺序**（用户 2026-10-30 批注）：这一步必须在**分片之后** ——
     # 超行凭证被拆成好几格，按格排完，裁开合并回去仍是原顺序（见
@@ -891,36 +916,19 @@ def _voucher_html(db: Session, book: Book, period: Period, tpl: dict,
     return _with_note(wrap_pages(docs), note)
 
 
-def _with_invoice_pieces(db: Session, book: Book, tpl: dict,
-                         pieces: list[dict]) -> tuple[list[dict], list[str]]:
-    """半页队列不留占位：凭证末片后接原票，长票整张前置供人工回插。"""
-    from app.invoice.print_pages import (
-        MAX_INVOICE_BYTES, MAX_INVOICE_PAGES, InvoicePrintTooLarge,
-        invoice_pages_html, pages_by_voucher,
-    )
+def _with_invoice_pieces(tpl: dict, pieces: list[dict],
+                         refs: dict) -> tuple[list[dict], list[str]]:
+    """半页队列不留占位：凭证末片后接原票，长票整张前置供人工回插。
 
-    ids = list(dict.fromkeys(piece["id"] for piece in pieces if piece.get("id")))
-    if not ids:
+    ``refs`` 由调用方在**序列化之前**查好并先过一遍张数闸 —— 超限时那里就
+    已经把 413 抛出去了，走到这里的一定在 200 张以内。
+    """
+    from app.invoice.print_pages import invoice_pages_html
+
+    if not refs:
         return pieces, []
-    refs = pages_by_voucher(db, book.id, ids)
-    # **发票页也有量闸**：每张原票页生成一份 PNG，走 base64 进 HTML
-    # 还要再涨三分之一 —— 一次几百张就是几十 MB 的字符串（与 Excel 通道
-    # 那道行数闸同一件事：超了明说，不静默截断出缺页的账）。
-    total = sum(item.page_span for items in refs.values() for item in items)
-    if total > MAX_INVOICE_PAGES:
-        from app.printing import excel as xl
-        raise xl.ExportTooLarge(
-            f"这次打印要带 {total} 张发票，超过单次上限 {MAX_INVOICE_PAGES} 张。"
-            "请缩小打印范围（按期间分段打印）后重试。")
     try:
-        # **体积闸按字节算**（张数闸兜不住：一张票的字节随 DPI 涨，
-        # 300 DPI 时 200 张是 50 MB）。**显式传进去**而不是吃默认值 ——
-        # 默认值在函数定义时就绑定了，测试里 monkeypatch 不到它。
-        pages = invoice_pages_html(refs, max_bytes=MAX_INVOICE_BYTES)
-    except InvoicePrintTooLarge as exc:
-        # 翻译成 413 + 可操作提示（与 Excel 通道那道行数闸同一种呈现）。
-        from app.printing import excel as xl
-        raise xl.ExportTooLarge(str(exc)) from exc
+        pages = invoice_pages_html(refs)
     except ValueError as exc:
         raise HTTPException(409, str(exc)) from exc
     out: list[dict] = []

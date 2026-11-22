@@ -73,3 +73,50 @@ def test_编号写坏_422(client, auth, book):
     assert _print(client, auth, book, period_ids="abc").status_code == 422
     assert _print(client, auth, book, period_ids="").status_code == 422
     assert _print(client, auth, book, period_ids="0").status_code == 422
+
+
+def test_期间列表带上发票页数_供打印页提前拦上限(client, auth, db, book, make_voucher,
+                                              periods, tmp_path, monkeypatch):
+    """**+「超过 200 张发票」要在打开预览之前就能算出来**（用户 2026-11-22）。
+
+    批量打印页拿的是 ``/periods`` 里的张数；发票页数也随期间下发，口径与
+    ``print.pages_by_voucher`` 一致：只算已经挂到凭证上的（``voucher_id``
+    非空），一张票占 ``payload.page_span`` 页（默认 1）。
+    """
+    from sqlalchemy import select
+
+    from app.core.config import settings
+    from app.models import InvoiceBatch, InvoiceRecord
+
+    monkeypatch.setattr(settings, "invoice_storage_dir", str(tmp_path / "invoices"))
+    voucher = make_voucher("2026-01-05", dr=[("1001", 100, "一笔")],
+                           cr=[("5001", 100, "一笔")], posted=True)
+    batch = InvoiceBatch(book_id=book.id, filename="a.pdf", file_path="batch_9.pdf",
+                         status="COMMITTED", total=1, committed_count=1,
+                         created_by="tester")
+    db.add(batch)
+    db.flush()
+    db.add(InvoiceRecord(batch_id=batch.id, book_id=book.id, page_index=0,
+                         invoice_no="2441700000003333333999", invoice_type="INPUT",
+                         status="COMMITTED", voucher_id=voucher.id,
+                         payload={"page_span": 3}))
+    # 没挂凭证的发票不跟着凭证印，不该算进来
+    db.add(InvoiceRecord(batch_id=batch.id, book_id=book.id, page_index=1,
+                         invoice_no="2441700000003333333998", invoice_type="INPUT",
+                         status="PENDING", payload={"page_span": 5}))
+    # 脏值（0 / 非数字）按 1 页算 —— `/periods` 是 bootstrap 的必经之路，
+    # 一个 `::int` 炸掉，整个界面就起不来。
+    db.add(InvoiceRecord(batch_id=batch.id, book_id=book.id, page_index=2,
+                         invoice_no="2441700000003333333997", invoice_type="INPUT",
+                         status="COMMITTED", voucher_id=voucher.id,
+                         payload={"page_span": 0}))
+    db.add(InvoiceRecord(batch_id=batch.id, book_id=book.id, page_index=3,
+                         invoice_no="2441700000003333333996", invoice_type="INPUT",
+                         status="COMMITTED", voucher_id=voucher.id,
+                         payload={"page_span": "abc"}))
+    db.commit()
+
+    rows = client.get(f"/api/books/{book.id}/periods", headers=auth).json()
+    jan = next(r for r in rows if r["id"] == periods[1].id)
+    assert jan["invoice_pages"] == 5
+    assert all(r["invoice_pages"] == 0 for r in rows if r["id"] != periods[1].id)

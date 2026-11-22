@@ -116,6 +116,7 @@
     <template #footer>
       <span class="status">
         <el-tag v-if="loading" size="small" type="info" effect="plain">生成预览中…</el-tag>
+        <el-tag v-else-if="printing" size="small" type="info" effect="plain">正在准备打印…</el-tag>
       </span>
       <el-button @click="visible = false">取消</el-button>
       <el-button type="primary" :loading="printing" :disabled="loading || !!error || !html" @click="doPrint">
@@ -171,6 +172,14 @@ const props = defineProps({
   range: { type: String, default: '' },
   /** 「不打印无发生额科目」（``v-model:skip-empty``），默认打开。 */
   skipEmpty: { type: Boolean, default: true },
+  /**
+   * 这次打印范围会带出多少张**发票页**（批量打印页按所选期间合计）。
+   *
+   * 不传（别的入口不知道这个数）就退回服务端那道闸 —— 现在预览不再
+   * 栅格化发票图，服务端回话也只要一百多毫秒，等得起。
+   * 传了就**在发请求之前**拦（用户 2026-11-22：不该等加载完才说超限）。
+   */
+  invoicePages: { type: Number, default: null },
   title: { type: String, default: '打印' },
 })
 const emit = defineEmits(['update:modelValue', 'update:range', 'update:skipEmpty'])
@@ -184,6 +193,8 @@ const templateId = ref(null)
 /** 生效的默认模板 id —— 标签上「· 默认」标的就是它，不是 is_default 直接取。 */
 const defId = ref(null)
 const defaultTemplates = ref({})
+/** 一次打印最多带多少张发票页（后端下发；拿不到时按后端的同一个默认值兜底）。 */
+const invoicePageLimit = ref(200)
 /** 纸张恒为 A4（见 utils/paper.js），预览和请求都要一个具体的值。 */
 const PAPER = 'A4'
 const orientation = ref('portrait')
@@ -292,6 +303,7 @@ async function init() {
       // 后端 PAPERS 仍保留老纸型（渲染层要认它们），这里只留对外提供的那一种。
       papers.value = pickPapers(meta?.papers || [])
       defaultTemplates.value = meta?.defaults || {}
+      if (Number(meta?.invoice_page_limit) > 0) invoicePageLimit.value = Number(meta.invoice_page_limit)
     }
     tplList.value = (await loadTemplates(props.bookId)) || []
   } catch (e) {
@@ -336,32 +348,62 @@ function stopPreview() {
   previewController?.abort()
   loading.value = false
 }
+
+/**
+ * 这次范围会带出的发票页数是否已经超限。
+ *
+ * 只在「一页两张 + 发票打印打开」时才算 —— 一页一张的模板根本不拼发票页
+ * （后端 ``_with_invoice_pieces`` 也只在 ``slots == 2`` 时才走），
+ * 拿一个用不上的数拦人，用户只会觉得这功能坏了。
+ */
+function invoiceOverLimit() {
+  return isVoucher.value && isTwoUp.value && invoiceOn.value
+    && Number.isFinite(props.invoicePages)
+    && props.invoicePages > invoicePageLimit.value
+}
+
 async function refreshPreview() {
   if (!props.path || !visible.value) return
+  // **先掐掉旧请求再判闸**：闸门若在 abort 之前 return，token 不前进，
+  // 旧请求回来时会被当成「最新结果」写入预览 —— 界面上的开关开着，
+  // 屏幕上却是关掉发票的那一版。
   previewController?.abort()
   previewController = new AbortController()
   const mine = ++token
+  if (invoiceOverLimit()) {
+    html.value = ''
+    error.value = `所选期间带 ${props.invoicePages} 张发票，超过单次上限 `
+      + `${invoicePageLimit.value} 张：请少选几个月，或关闭「发票打印」后重试。`
+    loading.value = false
+    return
+  }
   loading.value = true
-  const doc = await loadPrintHtml(props.path, buildParams(), { signal: previewController.signal })
+  const { html: doc, error: message } = await loadPrintHtml(
+    props.path, buildParams(), { signal: previewController.signal })
   if (mine !== token) return                 // 过期响应直接丢弃，避免旧结果盖掉新的
   if (doc) {
     html.value = doc
     error.value = ''
   } else {
-    error.value = '打印内容生成失败，请调整范围或模板后重试'
+    // **服务端那句话原样留下**：413 / 409 说的是「要带多少张发票」「哪份原件
+    // 打不开」，那才是用户能照着改的；笼统的「生成失败」只会让他换模板试。
+    html.value = ''
+    error.value = message || '打印内容生成失败，请调整范围或模板后重试'
   }
   loading.value = false
 }
 
-function doPrint() {
+async function doPrint() {
   if (loading.value || error.value || !html.value) return
   printing.value = true
   try {
     // 直接打印已确认的预览，避免同一批原票再次下载、解码。
     const w = openPrintWindow(html.value)
     if (!w) return
-    printWindow(w)
-    visible.value = false
+    // **等图片真正解码、打印窗口唤起之后再收起弹窗**：发票页是逐张取的，
+    // 一点就关会让用户以为打完了，其实纸还没出来。失败（超时/裂图）时
+    // 弹窗留着 —— 预览还在，用户能重试，而不是对着空桌面找那张纸。
+    if (await printWindow(w)) visible.value = false
   } finally {
     printing.value = false
   }

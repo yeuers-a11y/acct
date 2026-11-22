@@ -13,8 +13,20 @@
     <div class="card">
       <div class="card-head">
         <span class="title">会计期间</span>
-        <span class="hint">已选 {{ selected.length }} 个月 · {{ voucherCount }} 张凭证</span>
+        <span class="hint" :class="{ bad: overInvoiceLimit }">
+          已选 {{ selected.length }} 个月 · {{ voucherCount }} 张凭证
+          <template v-if="invoiceCount"> · {{ invoiceCount }} 张发票</template>
+        </span>
       </div>
+
+      <!-- 超限提示前置到**点打印之前**：以前要等预览加载完、服务端把整批
+           凭证都过了一遍才回一句「超过 200 张」。这里直接按期间列表算。
+           仍允许打开弹窗 —— 关掉「发票打印」就能继续印凭证，那条出口得留着。 -->
+      <p v-if="overInvoiceLimit" class="limit-warn">
+        所选期间带 {{ invoiceCount }} 张发票：用一页两张模板并打开「发票打印」时
+        会超过单次上限 {{ invoiceLimit }} 张，请少选几个月，或在打印弹窗里
+        关闭「发票打印」后重试。
+      </p>
 
       <!-- 年度切换做成几枚按钮：一年就一两次的事，少一次下拉框的点击 -->
       <div class="years">
@@ -41,6 +53,7 @@
           </span>
           <span class="m-stat" :class="{ empty: !p.vouchers }">
             {{ p.vouchers ? `${p.vouchers} 张凭证` : '无凭证' }}
+            <template v-if="p.invoice_pages">· {{ p.invoice_pages }} 张发票</template>
           </span>
           <span class="m-state" :class="p.locked ? 'ok' : 'idle'">
             <el-icon><component :is="p.locked ? Lock : Clock" /></el-icon>
@@ -64,16 +77,18 @@
       :path="printPath"
       scope="VOUCHER"
       :params="printParams"
+      :invoice-pages="printInvoicePages"
       title="批量打印记账凭证"
     />
   </div>
 </template>
 
 <script setup>
-import { computed, defineAsyncComponent, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, onMounted, ref, watch } from 'vue'
 import { Check, Clock, Lock } from '@element-plus/icons-vue'
 import { useSessionStore } from '@/stores/session'
-import { periodsOfYear, voucherTotal, yearsOfPeriods } from '@/utils/batchPrint'
+import { invoiceTotal, periodsOfYear, voucherTotal, yearsOfPeriods } from '@/utils/batchPrint'
+import { templateMeta } from '@/api/print'
 
 const store = useSessionStore()
 const PrintDialog = defineAsyncComponent(() => import('@/components/PrintDialog.vue'))
@@ -92,6 +107,28 @@ const yearPeriods = computed(() => periodsOfYear(store.periods, year.value))
 /** 勾选的期间 id。跨年度累加 —— 数量摆在页首，勾了什么一目了然。 */
 const selected = ref([])
 const voucherCount = computed(() => voucherTotal(store.periods, selected.value))
+const invoiceCount = computed(() => invoiceTotal(store.periods, selected.value))
+
+/** 单次最多带多少张发票页（后端下发；拿不到时按后端的同一个默认值兜底）。 */
+const invoiceLimit = ref(200)
+const overInvoiceLimit = computed(() =>
+  invoiceCount.value > 0 && invoiceCount.value > invoiceLimit.value)
+
+/**
+ * 期间列表是 bootstrap 快照；发票导入、删凭证都不会刷新它。
+ * 这一步没做，页首那个「会带 N 张发票」就可能是旧的 —— 拿旧数拦人比不拦更糟
+ * （用户被挡住，却找不到是哪个月超的）。打开页面与真的去打印时各刷一次。
+ */
+async function refreshPeriods() {
+  try { await store.loadPeriods() } catch { /* 拉不到就按手上这份算，打印时服务端还有一道闸 */ }
+}
+onMounted(async () => {
+  refreshPeriods()
+  try {
+    const meta = await templateMeta(store.bookId)
+    if (Number(meta?.invoice_page_limit) > 0) invoiceLimit.value = Number(meta.invoice_page_limit)
+  } catch { /* 拿不到就按 200 兜底 */ }
+})
 
 function toggle(id) {
   const at = selected.value.indexOf(id)
@@ -112,10 +149,15 @@ const printPath = computed(() => `/books/${store.bookId}/print/vouchers.html`)
  * 屏幕上预览的那几页与最后印出来的那叠就不是同一批了。
  */
 const printScope = ref([])
+/** 这次打印会带出的发票页数 —— 与范围一起在点按钮那一刻定格。 */
+const printInvoicePages = ref(0)
 const printParams = computed(() => ({ period_ids: printScope.value.join(',') }))
 
-function openPrint() {
+async function openPrint() {
+  // 先拉一次最新期间：发票数与凭证数都从这里来，拿旧的数拦人或放行都不对。
+  await refreshPeriods()
   printScope.value = [...selected.value]
+  printInvoicePages.value = invoiceTotal(store.periods, printScope.value)
   printVisible.value = true
 }
 </script>
@@ -129,6 +171,16 @@ function openPrint() {
 }
 
 /* ---- 年度切换 ---- */
+.hint.bad { color: #d03050; font-weight: 600; }
+.limit-warn {
+  margin: 10px 0 0;
+  padding: 8px 12px;
+  border-radius: 6px;
+  background: #fef0f0;
+  color: #d03050;
+  font-size: 13px;
+  line-height: 1.6;
+}
 .years {
   display: flex;
   align-items: center;
