@@ -198,21 +198,16 @@ def _render_page_png(document: pdfium.PdfDocument, page_index: int) -> tuple[byt
     return _png_bytes(width, height, rows), width, height
 
 
-def _cached_page(path: Path, page_index: int, document: pdfium.PdfDocument) -> tuple[bytes, int, int]:
+def _store_page(key: tuple, rendered: tuple[bytes, int, int]) -> None:
+    """把一页 PNG 记进 LRU（单页超过上限就不缓存）。调用方持 ``_render_lock``。"""
     global _cache_bytes
-    stat = path.stat()
-    key = (str(path.resolve()), stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size, page_index)
-    if key in _cache:
-        _cache.move_to_end(key)
-        return _cache[key]
-    rendered = _render_page_png(document, page_index)
     size = len(rendered[0])
-    if size <= _CACHE_LIMIT:
-        while _cache and _cache_bytes + size > _CACHE_LIMIT:
-            _cache_bytes -= len(_cache.popitem(last=False)[1][0])
-        _cache[key] = rendered
-        _cache_bytes += size
-    return rendered
+    if size > _CACHE_LIMIT:
+        return
+    while _cache and _cache_bytes + size > _CACHE_LIMIT:
+        _cache_bytes -= len(_cache.popitem(last=False)[1][0])
+    _cache[key] = rendered
+    _cache_bytes += size
 
 
 def file_digest(path: Path) -> str:
@@ -285,7 +280,15 @@ def page_bytes(path: Path, page_index: int) -> tuple[bytes, int, int]:
             _cache.move_to_end(key)
             return hit
         with pdfium.PdfDocument(str(path)) as document:
-            return _cached_page(path, page_index, document)
+            rendered = _render_page_png(document, page_index)
+        # **缓存键一律用打开之前那次 stat，渲染完再看一眼原件。**
+        # 批次原件是原地换的（重新导入 / 重新解析都写同一个 ``batch_{id}.pdf``）：
+        # 打开了一个被换掉的旧文件、再按新文件的 stat 记账，就会把**旧票**记到
+        # **新内容的键**下 —— 那张图随后带着 immutable 缓存一年，还发错票。
+        # 前后不一致就干脆不缓存，下次请求重渲。
+        if _cache_key(path, page_index) == key:
+            _store_page(key, rendered)
+        return rendered
 
 
 def page_pixels(document: pdfium.PdfDocument, page_index: int) -> tuple[int, int]:

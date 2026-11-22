@@ -252,10 +252,10 @@ def test_生成打印页不栅格化发票图(client, auth, book, periods, make_
     assert "<img src=" in html
 
 
-def test_体积闸不影响正常打印(client, auth, book, periods, make_voucher, db, store):
-    """字节闸是**兜底**，不是常态 —— 正常的一两张票不该撞上它。
+def test_打印页放图片URL而不是内联base64(client, auth, book, periods, make_voucher, db, store):
+    """打印页里放的是**图片 URL**，不再有 base64 内联（2026-11-01）。
 
-    **2026-11-01**：打印页里放的是**图片 URL**，不再有 base64 内联。
+    （按字节的那道闸 2026-11-22 已取消；这条盯的是「图片没被内联回去」。）
     """
     first = _voucher(make_voucher, day="2026-01-05")
     _invoice_for(db, book, first, store, "inv_a.pdf", "1")
@@ -450,6 +450,32 @@ def test_图片缓存命中时不再打开原件(tmp_path, monkeypatch):
     monkeypatch.setattr(p, "_cache_bytes", 0)
     p.page_bytes(path, 0)
     assert p._cache_bytes == 0 and not p._cache
+
+
+def test_渲染期间原件被换掉时不把旧图记进缓存(tmp_path, monkeypatch):
+    """**缓存键必须是「打开原件之前」那份原件的身份**（2026-11-22 评审）。
+
+    批次原件是**原地换**的（重新导入 / 重新解析都写同一个 ``batch_{id}.pdf``）。
+    若打开的是旧文件、却按**换过之后**的 stat 记账，旧票图就被登记在新内容的
+    键下 —— 那张图随后带着 ``immutable`` 缓存一年，发的是错票，而且不报错。
+    """
+    from app.invoice import print_pages as p
+
+    path = tmp_path / "batch.pdf"
+    _test_pdf(path, ((210, 140),), "before")
+    monkeypatch.setattr(p, "_cache", OrderedDict())
+    monkeypatch.setattr(p, "_cache_bytes", 0)
+    real = p._render_page_png
+
+    def render_then_replace(document, page_index):
+        rendered = real(document, page_index)
+        _test_pdf(path, ((210, 140),), "after")   # 渲染完、记账前把原件换掉
+        return rendered
+
+    monkeypatch.setattr(p, "_render_page_png", render_then_replace)
+    data, _width, _height = p.page_bytes(path, 0)
+    assert data[:8] == b"\x89PNG\r\n\x1a\n"
+    assert not p._cache, "原件换了，还把这一份记进了新文件的缓存键"
 
 
 @pytest.mark.skipif(not os.environ.get("CWQ_INVOICE_PRINT_SAMPLE"), reason="需提供真实原票路径")

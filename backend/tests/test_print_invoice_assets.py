@@ -320,3 +320,52 @@ def test_换渲染版本就换URL(client, db, book, store, monkeypatch):
 
     assert after != before, "换了渲染版本 URL 却没变 —— 边缘会一年发旧图"
     assert f".{after}.png" in _url_for(batch, 0)
+
+
+def test_渲染期间原件被换掉就404_不发旧图(client, db, book, store, monkeypatch):
+    """核完摘要、渲染完那一刻原件被换掉 → **404（no-store）**，不发这一份。
+
+    不发的话，响应就是「旧内容的图 + 旧摘要的 URL」，浏览器与边缘按
+    ``immutable`` 缓存一年；今后那个 URL 会 404，但错的这一份已经缓存出去了。
+    下次请求自然取到新图、新 URL。
+    """
+    from app.api import print_invoice_assets
+
+    monkeypatch.setattr(print_invoice_assets, "_BATCH_PATHS", {})
+    batch = _batch(db, book, store)
+    url = _url_for(batch, 0)
+    real = print_invoice_assets.page_bytes
+
+    def render_then_replace(path, page_index):
+        data = real(path, page_index)
+        _test_pdf(path, ((210, 140),), "replaced")   # 渲染完、返回前换掉原件
+        return data
+
+    monkeypatch.setattr(print_invoice_assets, "page_bytes", render_then_replace)
+    r = client.get(url)
+    assert r.status_code == 404, r.text
+    assert r.headers["cache-control"] == "no-store"
+
+
+def test_路径被清空不算命中_原件补上后还能取到(client, db, book, store, monkeypatch):
+    """``file_path`` 被清成空串时**不能记成命中**（2026-11-22 评审）。
+
+    解析失败 / 服务重启中断时后端会把它清空，原件补上之后这一批又是好的；
+    把空串当缓存命中，那个 worker 会一直 404 到重启。
+    """
+    from app.api import print_invoice_assets
+
+    monkeypatch.setattr(print_invoice_assets, "_BATCH_PATHS", {})
+    batch = _batch(db, book, store)
+    url = _url_for(batch, 0)
+    original = batch.file_path
+
+    batch.file_path = ""
+    db.commit()
+    assert client.get(url).status_code == 404
+    assert client.get(url).status_code == 404      # 第二次：空串也不该被记住
+
+    batch.file_path = original
+    db.commit()
+    r = client.get(url)
+    assert r.status_code == 200, "空路径被当成缓存命中，原件补上了还是 404"

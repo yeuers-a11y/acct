@@ -61,18 +61,36 @@ _BATCH_PATHS_LIMIT = 4096
 
 
 def _batch_file_path(db: Session, batch_id: int) -> str:
-    """这一批的原件相对路径（空串 = 没有原件）。**命中缓存就不碰数据库。**"""
+    """这一批的原件相对路径（空串 = 没有原件）。**命中缓存就不碰数据库。**
+
+    空串**不记**：解析失败时后端会把 ``file_path`` 清成空串，原件补上之后
+    这一批就又是好的 —— 把空串当命中，那个 worker 会一直 404 到重启。
+    """
     with _batch_paths_lock:
         hit = _BATCH_PATHS.get(batch_id)
-    if hit is not None:
+    if hit:
         return hit
     batch = db.get(InvoiceBatch, batch_id)
     value = batch.file_path if batch is not None and batch.file_path else ""
-    with _batch_paths_lock:
-        if len(_BATCH_PATHS) >= _BATCH_PATHS_LIMIT:
-            _BATCH_PATHS.clear()
-        _BATCH_PATHS[batch_id] = value
+    if value:
+        with _batch_paths_lock:
+            if len(_BATCH_PATHS) >= _BATCH_PATHS_LIMIT:
+                _BATCH_PATHS.clear()
+            _BATCH_PATHS[batch_id] = value
     return value
+
+
+def _stamp(path):
+    """原件的身份四元组（路径 + 修改/变更时间 + 大小）。不存在 → None。
+
+    **拿它括住「核摘要 → 渲染」这一段**：原地换文件（重新导入 / 重新解析）
+    必然换掉其中一项，前后不一致时那张图就不该发出去。
+    """
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    return (str(path.resolve()), stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size)
 
 #: 文件名段的唯一合法形状：``{页码}.{内容摘要}.png``。
 #:
@@ -151,11 +169,18 @@ def print_invoice_page(batch_id: int, name: str, db: Session = Depends(get_db)):
         return _not_found()
     try:
         path = storage.path_for(file_path)
-        if file_digest(path) != digest:
+        stamp = _stamp(path)
+        if stamp is None or file_digest(path) != digest:
             # 内容与 URL 对不上：要么原件在这期间被换了（那是好事 ——
             # 新内容会有新 URL），要么 URL 写错了。一律 404。
             return _not_found()
         data, _width, _height = page_bytes(path, page_index)
+        # **渲染期间原件被整体换掉，这一份就作废**：它是旧内容的图，配上
+        # 旧摘要的 URL 会被浏览器/边缘按 immutable 缓存一年，而且不报错。
+        # 此刻 404（no-store）最安全 —— 下一次请求自然取到新图、新 URL。
+        if _stamp(path) != stamp:
+            log.info("发票页渲染期间原件被替换（批次 %s 第 %s 页）", batch_id, page_index)
+            return _not_found()
     except (OSError, ValueError, IndexError, pdfium.PdfiumError) as exc:
         log.warning("发票页图片读取失败（批次 %s 第 %s 页）：%s", batch_id, page_index, exc)
         return _not_found()
