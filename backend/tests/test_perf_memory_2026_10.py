@@ -91,6 +91,9 @@ def test_明细账的取数列与用到的字段一一对应():
     expected = {
         "subject_id", "period_ord", "amount", "direction", "summary",
         "id", "voucher_no", "voucher_date", "status",
+        # 分录自己的 id（``Entry.id``，显式起名 ``entry_id``）——
+        # 共享卡对账要靠它把流水连到具体哪一条分录。
+        "entry_id",
     }
     assert got == expected, (
         "取分录的列集合变了。"

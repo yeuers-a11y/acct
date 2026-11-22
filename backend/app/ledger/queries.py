@@ -36,6 +36,11 @@ class EntryRow(NamedTuple):
     （出行用）加 subject_id/period_ord（归位用）；``Voucher`` 侧要
     id/no/date/status（出行用）。``Entry.line_no`` 只参与 ORDER BY，
     不必取出来 —— SQL 里的 ORDER BY 不要求那一列出现在 SELECT 列表中。
+
+    **``entry_id`` 是分录自己的 id**（不是 ``voucher_id``）：共享卡对账要
+    把「银行流水」与「哪一条分录」连起来，拿到的是分录 id。以前出行不带它，
+    那边只能把整批分录再喂回宿主反查一遍才能补上（每次工作台 10 轮、
+    30 条 SQL）—— 出行时带上，那一整轮绕路就没有了。
     """
     subject_id: int
     period_ord: int
@@ -46,6 +51,7 @@ class EntryRow(NamedTuple):
     voucher_no: str
     voucher_date: date
     voucher_status: str
+    entry_id: int
 
 
 def _entry_stmt(book_id: int, include_unposted: bool) -> Select:
@@ -61,6 +67,10 @@ def _entry_stmt(book_id: int, include_unposted: bool) -> Select:
             Entry.subject_id, Entry.period_ord, Entry.amount,
             Entry.direction, Entry.summary,
             Voucher.id, Voucher.voucher_no, Voucher.voucher_date, Voucher.status,
+            # 分录自己的 id —— 必须**显式起名**：``Voucher.id`` 已经占了 ``id``
+            # 这个列名，不起名的话 SQLAlchemy 会自动改成 ``id_1``，取值处
+            # 就得靠猜。
+            Entry.id.label("entry_id"),
         )
         .join(Voucher, Voucher.id == Entry.voucher_id)
         .where(Entry.book_id == book_id)
@@ -304,6 +314,7 @@ def _detail_account_rows(
                 rows.append(account_row(
                     "ENTRY", period,
                     voucher_id=row.voucher_id,
+                    entry_id=row.entry_id,
                     voucher_no=row.voucher_no,
                     voucher_date=row.voucher_date.isoformat(),
                     summary=row.summary,
@@ -502,7 +513,7 @@ def detail_ledger(
         )
         parent_by_id = {s.id: s.parent_id for s in all_subjects}
         for row in db.execute(stmt).tuples().all():
-            sid, p_ord, amount, direction, summary, vid, vno, vdate, vstatus = row
+            sid, p_ord, amount, direction, summary, vid, vno, vdate, vstatus, eid = row
             debit = amount if direction == "DEBIT" else ZERO
             credit = amount if direction == "CREDIT" else ZERO
             # **折算到止期那一行的 id**（跨年区间）：分录挂的是各自年度的
@@ -520,7 +531,7 @@ def detail_ledger(
             if p_ord >= from_period.ord:
                 entries_by_leaf_period[(entry_id, p_ord)].append(
                     EntryRow(sid, p_ord, amount, direction, summary,
-                             vid, vno, vdate, vstatus))
+                             vid, vno, vdate, vstatus, eid))
 
     ytd_moves: dict[tuple[int, int], tuple[Decimal, Decimal]] = {}
     ytd_by_node = {node_id: [ZERO, ZERO] for node_id in included_nodes}
@@ -767,7 +778,7 @@ def detail_ledger_book(
             .where(Entry.period_ord >= earliest_ytd_ord, Entry.period_ord <= to_period.ord)
             .order_by(Entry.period_ord, Voucher.voucher_date, Voucher.voucher_no, Entry.line_no)
         )
-        for sid, p_ord, amount, direction, summary, vid, vno, vdate, vstatus in (
+        for sid, p_ord, amount, direction, summary, vid, vno, vdate, vstatus, eid in (
                 db.execute(stmt).tuples().all()):
             debit = amount if direction == "DEBIT" else ZERO
             credit = amount if direction == "CREDIT" else ZERO
@@ -778,7 +789,7 @@ def detail_ledger_book(
             if p_ord >= from_period.ord:
                 entries_by_leaf_period[(entry_id, p_ord)].append(
                     EntryRow(sid, p_ord, amount, direction, summary,
-                             vid, vno, vdate, vstatus))
+                             vid, vno, vdate, vstatus, eid))
 
     # ---- 累计：每年 1 月归零，逐月累加 -------------------------------
     ytd_moves: dict[tuple[int, int], tuple[Decimal, Decimal]] = {}
