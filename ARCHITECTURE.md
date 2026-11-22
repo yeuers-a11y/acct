@@ -3809,8 +3809,7 @@ token 在 localStorage 由 axios 拦截器注入，所以 `iframe.src` / `window
 | 基线 | 范围 | 出厂内容住在哪 | 已有的库怎么同步 |
 |---|---|---|---|
 | 「基础模板」 | `VOUCHER` | 迁移 `0022` 内嵌的那段 JSON | `backend/scripts/set_voucher_baseline.py --sync-content` |
-| 「总账用友式」「明细账用友式」 | `LEDGER` / `DETAIL_LEDGER` | 代码里的 `DEFAULT_TEMPLATES` | `backend/scripts/set_ledger_baseline.py --apply` |
-| 科目余额表 | `BALANCE` | 代码里的 `DEFAULT_TEMPLATES`（**至今没有基线行** —— 内置兜底就是它的基线） | 无行可同步，改代码即生效 |
+| 「总账用友式」「明细账用友式」「科目余额表用友式」 | `LEDGER` / `DETAIL_LEDGER` / `BALANCE` | 代码里的 `DEFAULT_TEMPLATES` | `backend/scripts/set_ledger_baseline.py --apply`（带范围名时只动那一个范围） |
 
 **总账 / 明细账 / 科目余额表：锁定字体默认打开**（用户 2026-10-31：「把
 『总账』『明细账』『科目余额表』的基线模板的『锁定字体』开关设置成打开」）。
