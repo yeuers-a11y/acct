@@ -12,6 +12,98 @@
 
 ---
 
+## 2026-11-22 · 生产机 43.138.178.174（撤掉插件平台：共享卡与周期记账内化进宿主 `c898dd7`，迁移 0061–0063）
+
+**上的是什么**：宿主整包，**1 个提交** —— `c898dd7`（插件平台整体撤除：共享卡、
+周期记账搬成宿主模块 `/api/sharedcard`、`/api/periodic`；插件安装/签名/worker/
+导入批次等平台表与代码删除；文档按「没有插件平台」重写）。**有迁移，三版一次跑完**：
+`0060 → 0061_sharedcard_native → 0062_periodic_native → 0063_plugin_platform_removal`。
+**没有依赖变化**（锁文件与现网一致，venv 未被改写）。前端删除插件相关页面，
+`dist` 已重建。
+
+**这一版做了什么**
+
+- **共享卡的七张表**从 `plugin_sharedcard_*` 改名为 `sharedcard_*`（数据随表搬），
+  逐功能授权表复制自 `plugin_user_access`：没有授权的用户一律 **404**。
+- **周期记账的四张表**从插件表空间改名为 `periodic_*`，每日扫描从插件任务变成
+  系统任务 `system:periodic_monthly_posting`（`17 7 * * *`，按授权用户逐个扇出）。
+- **插件平台删除**：24 张 `plugin%` 表/类型全清（迁完复核 **0**），`/api/plugins/*`
+  全部 **404**；`plugin_user_access` 里还留着的插件任务行随 `owner_type <> 'SYSTEM'`
+  一起删掉。
+- 口径未变：金额、报表、MCP 读的是同一批宿主表，业务数字不动。
+
+**版本**：`c898dd7019ba`（提交 `c898dd7`，分支 `master`）
+**产物**：本地构建，`dist-artifacts/`；三个归档双端 SHA256 通过，洁净性检查通过
+（397 / 339 / 40 个成员）。
+
+| 产物 | 字节 | SHA256 |
+|---|---|---|
+| `cwq-backend-c898dd7019ba.tar.gz` | 7,844,383 | `5ae1276fb4ce51b472fce59b46e4cace8f5b3bf0c2ec0a696cc3fdadf3ecedf1` |
+| `cwq-frontend-c898dd7019ba.tar.gz` | 1,461,528 | `3826c8140d3877f3f92974267fbb12237896abed7f62de4b591b1f3ff1f9dd40` |
+| `cwq-deploy-c898dd7019ba.tar.gz` | 305,099 | `886c785d012bee2af69757f7e053987aac403bd32fcd853563943d1d5c8ae331` |
+
+### 闸门
+
+| 闸门 | 结果 |
+|---|---|
+| 后端全量 pytest（`PLUGIN_ENABLED=false`，`-o addopts=""`，`-n 2`） | **4549 passed / 24 skipped / 0 failed**（插件用例随平台一起删除，总数比上一版少） |
+| 前端 `node --test tests/*.test.mjs` | **314 passed / 0 failed** |
+| 前端 `npm run build` | ✓ `dist` 已重建（brotli 预压缩 165 个文件） |
+| 文档四闸（regroup / toc / refs / refs.test.mjs） | ✓ 全绿，regroup 二次跑逐字不变 |
+| `python3 tools/audit_roadmap_check.py` | ✓ 51/51 |
+| `deploy/tests/test_deploy.sh` 沙箱演练 | **365 通过 / 0 失败** |
+| `deploy/tests/test_dev_sh.sh` | **19 通过 / 0 失败** |
+| `tools/check-artifact-clean.py` | 通过（397 / 339 / 40 个成员，manifest 与校验和自洽） |
+
+### 发布过程
+
+投放走「本地出产物 → scp → `ARTIFACT_DIR`」，`setsid` 脱离 SSH 会话跑，输出落盘
+`/root/deploy-c898dd7019ba.log`，退出码 `/root/deploy-c898dd7019ba.exit`（= **0**）。
+
+> **第一次起跑在第一步就被拦下**（`13:30:12` → `13:30:13`）：上传的 `SHA256SUMS`
+> 是本地那份**累积的**清单，里面还列着上一版 `ab9d07c` 的三个归档 —— 目标机上
+> 没有那些文件，`sha256sum -c` 判失败，脚本退出码 1，**没有改动任何东西**。
+> 把清单换成只含本版三行后重跑。后续发布应在本地就把清单裁到本版。
+
+| 时刻 | 事件 |
+|---|---|
+| 13:30:43 | 第二次起跑；产物校验和通过、发布脚本与产物同版（`b19b27ee49c3`） |
+| 13:30:44 | 备份当前版本 → `.releases/20261122-133044` |
+| 13:30:49 | 锁文件与现网一致 —— 依赖不变，venv 未改写 |
+| 13:30:50 | 数据库已备份；迁移 `0060 → 0061 → 0062 → 0063` 全部执行 |
+| 13:30:53 | `schema 版本：0063_plugin_platform_removal (head)`（迁移前 `0060_report_net_measures`） |
+| 13:30:54 | 启动预检通过（这一版的代码 + 迁移后的库） |
+| 13:30:55 | 代码切到 `c898dd7019ba`；前端 `dist -> releases/dist-c898dd7019ba-20261122-133044` |
+| 13:30:59 | `/api/health` 应答，线上前端就是这一版 |
+| 13:31:02 | 发布完成 |
+
+### 上线后核对
+
+| 判据 | 结果 |
+|---|---|
+| 站点 / 接口 | `https://acct.xins.live/` **200**（`index-BPWL5Jye.js`，本地构建同哈希）、`/api/health`、`/api/ready` **200** |
+| 服务 | `cwq-api`、`nginx` 均 **active** |
+| 路由 | `/api/sharedcard/*`、`/api/periodic/*` **401**（路由在、要登录）；`/api/plugins/x`、`/api/plugin-install` **404** |
+| 数据库 | `alembic_version = 0063_plugin_platform_removal`；`plugin%` 表/类型 **0** 个；`sharedcard_recon=6658`、`sharedcard_row=2529`、`sharedcard_card=10`、`sharedcard_member=29`、`sharedcard_stmt=21`、`sharedcard_alloc=138`、`sharedcard_access=3`、`periodic_rule=15`、`periodic_run=55`、`periodic_access=4` |
+| 调度 | `system:oss_backup`、`system:periodic_monthly_posting` 均启用，后者下次 `2026-11-23 07:17 CST` |
+| 日志 | 重启后 `journalctl -u cwq-api` 无 traceback / ERROR / 503 |
+
+### 已知限制 / 本次未做
+
+- **顺手清了一行孤儿调度任务**：`system:plugin_import_cleanup`（插件时代的 SYSTEM
+  任务，迁移只删了 `owner_type <> 'SYSTEM'` 的行）。它下一次到期会被判成「未知系统
+  任务」并每小时发一封失败告警 —— 本机先停用、核对代码里确无引用后**直接删了
+  任务行**，830 条历史 run 记录保留（无外键，不挡任何东西）。没有为此改代码。
+- **v2 备份归档不可恢复**：归档里若含插件包，新版本不再认它；0061–0063 必须一次
+  跑完，单跑 0063 之后再回退旧代码是**不可用**的（旧代码仍指向 `plugin_*` 表）。
+- **`data/plugins/` 目录可以删**（不再被读取），本次没有动它。
+- 迁移窗口内旧进程仍在服务；本版是单实例，未出现 503。
+- **没在真实浏览器里登录走一遍**：界面验证沿用单测与构建产物（自动模式分类器挡着
+  生产登录演示），登录后的共享卡/周期记账页面请在实际使用时看一眼。
+- 本地还有 `data/plugins` 已装副本，未清理。
+
+---
+
 ## 2026-11-21 · 生产机 43.138.178.174（批量打印：一次印多个月的凭证 `495ab01`；顺带回退上一轮那套「资源版本化」改动）
 
 **上的是什么**：宿主整包，**1 个提交** —— `495ab01`（侧栏新增「批量打印」，
