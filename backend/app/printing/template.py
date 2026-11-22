@@ -338,24 +338,34 @@ DEFAULT_TEMPLATES: dict[str, dict] = {
         "body": {"repeat_header": True, "border": True},
     },
     "REPORT": {
-        "paper": "A4", "orientation": "portrait",
-        "margins": {"top": 15, "right": 12, "bottom": 15, "left": 12},
-        "title": {"text": "财务报表", "size": 16, "bold": True, "align": "center"},
-        "subtitle": {"text": "", "size": 11, "align": "center"},
+        # 2026-11-22：这份内容与迁移 0064 内置的系统基线**必须一模一样**
+        # （``tests/test_print_report_baseline.py`` 钉着这一条）。用户在本地
+        # 设计器里调出来的那份报表版式就是它：横向 A4、上边距 10、标题 21pt、
+        # 不重复表头、页眉只印「单位名称 / 期末日期 / 单位」。
+        # 库里还没有基线行时（全新库、或基线被删）打印出来的就是这一份，
+        # 两边各说各话的话，同一张报表换台机器就变了样。
+        "paper": "A4", "orientation": "landscape",
+        "margins": {"top": 10, "right": 12, "bottom": 15, "left": 12},
+        "title": {"text": "财务报表", "size": 21, "bold": True, "align": "center"},
+        "subtitle": {"text": " ", "size": 11, "align": "center"},
         "font": {"family": "宋体", "size": 10},
         "show": {"period": True, "page_no": True},
-        "columns": [{"key": "label", "label": "项　目", "width": 34, "align": "left"}],
+        "columns": [{"key": "label", "label": "项　目", "width": 100, "align": "left"}],
         # 法定报表的页眉行：左「单位名称」、中「期末日期」（按期间自动算）、
-        # 右「表号 + 单位」。**可整块删掉**：没有这个键时页眉行不渲染。
+        # 右「单位」。**可整块删掉**：没有这个键时页眉行不渲染。
         #
-        # form_no 写在共用默认值里是有代价的 —— REPORT 是所有报表共用的一套
-        # 模板，利润表不该挂「会小企01表」。因此由 ``api/printing.py`` 的 REPORT
-        # 分支按报表类型把它清成空串（空串不是 None，_deep_merge 里会赢过默认值）。
-        "header": {"form_no": "会小企01表", "unit_label": "单位名称", "unit": "单位：元"},
-        "meta": {"company": True, "book": True, "period": True},
+        # 以前这里还有一个 form_no（「会小企01表」）。用户 2026-11-22 要求去掉，
+        # 现在**渲染器不再读它**（见 ``_form_header_html``）—— 只删这里的默认值
+        # 不够，存量模板保存时把它一起存进去了。
+        "header": {"unit_label": "单位名称", "unit": "单位：元"},
+        # 单位 / 账套 / 期间这一行不印：页眉那一行已经印了单位名称与日期，
+        # 再排一行同样的信息只是把表往下挤。
+        "meta": {"company": False, "book": False, "period": False, "remark": False,
+                 "cashier": False, "checker": False, "date": False,
+                 "accountant": False, "voucher_no": False, "attachments": False},
         "footer": {"text": "", "show_page_no": True,
                    "format": "第 {page} 页　共 {total} 页"},
-        "body": {"repeat_header": True, "border": True},
+        "body": {"repeat_header": False, "border": True},
     },
 }
 
@@ -1110,10 +1120,14 @@ def _period_end_date(ctx: dict) -> str:
 
 
 def _form_header_html(tpl: dict, ctx: dict) -> str:
-    """报表页眉那一行：左「单位名称」、中「期末日期」、右「表号 + 单位」。
+    """报表页眉那一行：左「单位名称」、中「期末日期」、右「单位」。
 
     **完全可选**：模板里没有 ``header`` 键就返回空串，页面与从前逐字节一致
     —— 其余四种打印范围（总账/明细账/余额表/凭证）本来就没有这个键。
+
+    **不印表号**（用户 2026-11-22 要求去掉纸上的「会小企01表」）。存量模板的
+    ``header.form_no`` 里还存着这四个字（保存时把默认值一起存了进去），
+    所以这里不再读那个键 —— 只删默认值的话，老模板会照样印出来。
 
     拼的是纯字符串并逐个值 ``_esc``：模板 content 是用户可 PATCH 的自由文本，
     与 ``_meta_html`` 同一套理由（见 ``PRINT_CSP_META``）。这里不用 style 属性，
@@ -1124,7 +1138,7 @@ def _form_header_html(tpl: dict, ctx: dict) -> str:
         return ""
     unit_label = str(h.get("unit_label") or "")
     left = f"{_esc(unit_label)}：{_esc(ctx.get('company'))}" if unit_label else _esc(ctx.get("company"))
-    right = "<br>".join(_esc(x) for x in (h.get("form_no"), h.get("unit")) if x)
+    right = _esc(h.get("unit") or "")
     cells = [f'<span class="fh-left">{left}</span>',
              f'<span class="fh-mid">{_esc(_period_end_date(ctx))}</span>',
              f'<span class="fh-right">{right}</span>']

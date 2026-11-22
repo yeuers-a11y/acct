@@ -148,6 +148,9 @@ t('凭证范围一份保存模板都没有时才保留', () => {
 
 t('其它范围保留（那里它可能是唯一选项）', () => {
   assert.equal(U.showBuiltinTemplate('LEDGER', []), true)
+  // 报表 2026-11-22 起有基线（迁移 0064），与账簿同一个道理：有基线就不摆内置。
+  assert.equal(U.showBuiltinTemplate('REPORT', []), true)
+  assert.equal(U.showBuiltinTemplate('REPORT', [BASELINE]), false)
 })
 
 console.log('== 新建即私有：canCreatePrivateTemplate ==')

@@ -284,6 +284,26 @@ def test_关掉重复表头后表头不再跨页重复():
     assert "<tbody><tr><th" in off
 
 
+def test_报表页眉不印表号():
+    """用户 2026-11-22：纸上不要「会小企01表」。
+
+    表号没有界面可设，但**存量模板把它存进了 content**（保存时连默认值一起
+    存），所以光删默认值不够 —— 渲染器不再读 ``header.form_no``。
+    （只看页眉那一行：CSS 注释里也有这四个字，不能整页搜。）"""
+    def 页眉(html):
+        start = html.index('doc-form-head')
+        return html[start:html.index('</div>', start)]
+
+    assert "会小企01表" not in 页眉(render_table_page(
+        validate_template("REPORT", {}), {}, [], 1, 1))
+    assert "单位：元" in 页眉(render_table_page(
+        validate_template("REPORT", {}), {}, [], 1, 1))
+    # 老模板里存着的那一份也不再印
+    tpl = validate_template("REPORT", {"header": {"form_no": "会小企01表"}})
+    head = 页眉(render_table_page(tpl, {}, [], 1, 1))
+    assert "会小企01表" not in head and "单位：元" in head
+
+
 def test_纸型映射表完整():
     for key in ("A4", "A3", "A5", "B5"):
         assert PAPERS[key]["w"] > 0 and PAPERS[key]["h"] > 0

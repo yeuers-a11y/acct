@@ -1011,6 +1011,7 @@ def test_head_是本文件认识的那一版():
         "0061_sharedcard_native",             # 共享卡内化：7 张表从插件前缀改名为宿主表
         "0062_periodic_native",               # 周期记账内化：4 张业务表改名 + periodic_access
         "0063_plugin_platform_removal",       # 撤掉插件平台：删平台表与调度表插件列
+        "0064_report_baseline_template",      # 数据：报表版式内置为系统基线（print_template 全局行）
     }, (
         f"head 变成了 {head_revision()!r} —— 迁移链是不是被改动了？"
         "（新增 revision 的话，把新 head 登记进上面那个集合）")
@@ -1333,7 +1334,8 @@ def test_跨年账套_次年只有期初没有凭证_迁移照样跑得完(scrat
         # 0061 把共享卡的 7 张插件表改名成宿主表，
         # 0062 把周期记账的 4 张插件表改名成宿主表并建 periodic_access。
         # 0063 撤掉插件平台本人（平台表、插件前缀残留表、调度表的插件列）。
-        assert ver == "0063_plugin_platform_removal", f"schema 只到 {ver}"
+        # 0064 只写数据：报表版式内置成系统基线（print_template 里一条全局行）。
+        assert ver == "0064_report_baseline_template", f"schema 只到 {ver}"
 
         # 科目表按年度拆开
         rows = conn.execute(text(

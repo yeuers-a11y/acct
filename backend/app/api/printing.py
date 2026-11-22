@@ -1468,11 +1468,8 @@ def _render_scope(
 
         tpl = dict(tpl)
         tpl["title"] = {**tpl.get("title", {}), "text": rtpl.name}
-        # 表号只对法定双栏表有意义：DEFAULT_TEMPLATES["REPORT"] 是所有报表共用的
-        # 默认模板，资产负债表要印「会小企01表」，利润表挂上去就成了「会小企01表
-        # 利润表」。因此按报表类型清空 —— 空串不是 None，_deep_merge 里赢过默认值。
-        if getattr(rtpl, "type", "") != "BALANCE_SHEET":
-            tpl["header"] = {**(tpl.get("header") or {}), "form_no": ""}
+        # 表号（「会小企01表」）已经不再印了，渲染器也不读 header.form_no ——
+        # 所以这里不必再按报表类型清它（用户 2026-11-22 要求去掉）。
 
         # 打印列**直接来自报表模板的列**，一个报表列对一个打印列。
         # 以前是硬拼「项　目」列 + 每个 payload 列一个 value 列：会小企01表有
