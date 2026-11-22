@@ -177,7 +177,8 @@ class PeriodicAccess(Base):
     """谁能用周期记账 —— 与共享卡同一个口径：**保留显式授权**。
 
     插件时代这里是 ``plugin_user_access``；平台撤掉之后由宿主自己守。授权名单
-    由迁移 0062 照搬（含已撤销的），管理员在扩展管理页仍能逐个点名。
+    由迁移 0062 照搬（含已撤销的），管理员在「系统管理 → 用户与授权」里仍能
+    逐个点名（``PUT /api/system/users/{id}/extensions``）。
     """
 
     __tablename__ = "periodic_access"

@@ -41,7 +41,11 @@ from app.notify import config as notify_config
 from app.notify import events as notify_events
 from app.notify import mailer as notify_mailer
 from app.notify import mfa as mfa_service
+from app.periodic.access import (grant_periodic_access, list_periodic_access,
+                                 revoke_periodic_access)
 from app.scheduler import service as scheduler_service
+from app.sharedcard.access import (grant_sharedcard_access, list_sharedcard_access,
+                                   revoke_sharedcard_access)
 
 router = APIRouter(
     prefix="/api/system", tags=["系统管理"],
@@ -103,6 +107,20 @@ def _links_by_user(db: Session) -> dict[int, dict[int, str]]:
     out: dict[int, dict[int, str]] = {}
     for link in db.scalars(select(UserBook)).all():
         out.setdefault(link.user_id, {})[link.book_id] = link.role
+    return out
+
+
+def _extensions_by_user(db: Session) -> dict[int, dict[str, bool]]:
+    """每个用户「拓展功能」的授权状态 —— 用户列表那一列用它。
+
+    两张小表各扫一遍，不按人逐次查：这个页面是管理员常开的，
+    几十个人就是上百次往返。没出现的用户就是两项都没授权。
+    """
+    out: dict[int, dict[str, bool]] = {}
+    for uid in list_sharedcard_access(db):
+        out.setdefault(uid, {"sharedcard": False, "periodic": False})["sharedcard"] = True
+    for uid in list_periodic_access(db):
+        out.setdefault(uid, {"sharedcard": False, "periodic": False})["periodic"] = True
     return out
 
 
@@ -206,6 +224,16 @@ class UserIn(BaseModel):
         return v
 
 
+class ExtensionAccessIn(BaseModel):
+    """「拓展功能」的可见性。两项都是**全量设置**（不是补丁）。
+
+    用 ``StrictBool``：``"false"`` 这类字符串在 ``bool`` 下是 True ——
+    一个拼错的请求不该悄悄把权限**打开**。
+    """
+    sharedcard: StrictBool = False
+    periodic: StrictBool = False
+
+
 class UserPatch(BaseModel):
     real_name: Optional[str] = Field(default=None, max_length=REAL_NAME_MAX_LENGTH)
     password: Optional[str] = Field(default=None, min_length=PASSWORD_MIN_LENGTH,
@@ -258,8 +286,11 @@ def list_users(user: SysUser = Depends(get_current_user), db: Session = Depends(
     # 这里能看到所有人的密码状态和账套授权，必须限管理员
     _require_admin(user)
     links = _links_by_user(db)
+    extensions = _extensions_by_user(db)
     rows = db.scalars(select(SysUser).order_by(SysUser.id)).all()
-    return [_serialize(u, links.get(u.id, {})) for u in rows]
+    return [{**_serialize(u, links.get(u.id, {})),
+             "extensions": extensions.get(u.id, {"sharedcard": False, "periodic": False})}
+            for u in rows]
 
 
 @router.post("/users", status_code=201)
@@ -447,6 +478,49 @@ def set_books(user_id: int, books: list[BookLinkIn], user: SysUser = Depends(get
                          trigger=TRIGGER_REVOKE)
     db.commit()
     return _serialize(target, {b.book_id: b.role for b in books})
+
+
+@router.put("/users/{user_id}/extensions")
+def set_extensions(user_id: int, payload: ExtensionAccessIn,
+                   user: SysUser = Depends(get_current_user),
+                   db: Session = Depends(get_db),
+                   _mfa: SysUser = Depends(require_recent_admin_mfa)):
+    """逐个点名「拓展功能」谁看得见。**高危动作**，与账套授权同一条门禁。
+
+    判据仍是模块自己那份授权表（``sharedcard_access`` / ``periodic_access``）：
+    插件时代是管理员逐个授权，平台撤掉之后这条产品口径不变。这里只做管理
+    入口 —— 没授权的用户那边侧栏不摆这一项，接口一律 404。
+    """
+    _require_admin(user)
+    target = db.get(SysUser, user_id)
+    if target is None:
+        raise HTTPException(404, "用户不存在")
+    before = {"sharedcard": user_id in set(list_sharedcard_access(db)),
+              "periodic": user_id in set(list_periodic_access(db))}
+    after = {"sharedcard": bool(payload.sharedcard), "periodic": bool(payload.periodic)}
+    for key, label, grant, revoke in (
+        ("sharedcard", "共享卡对账", grant_sharedcard_access, revoke_sharedcard_access),
+        ("periodic", "周期记账", grant_periodic_access, revoke_periodic_access),
+    ):
+        if after[key] == before[key]:
+            continue
+        # **两项与它们的审计同一个事务**：半应用（一项改了、另一项失败）会让
+        # 响应说不清到底哪一半生效，而重试时 before==after 又会把缺的那条审计
+        # 永远跳过。所以授权函数只 flush，最后一次性提交。
+        if after[key]:
+            grant(db, user_id, granted_by=user.id, commit=False)
+            what = f"授予 {target.username}「{label}」的使用权"
+        else:
+            revoke(db, user_id, commit=False)
+            what = f"收回 {target.username}「{label}」的使用权"
+        # 与账套授权同一个理由：出「谁看到了不该看的数据」时，第一条要查的
+        # 就是授权什么时候被谁动了。
+        log(db, action="UPDATE_EXTENSION_ACCESS", entity="user_extension",
+            entity_id=f"{user_id}:{key}", user=user, detail=what,
+            before={"user": target.username, "feature": key, "granted": before[key]},
+            after={"user": target.username, "feature": key, "granted": after[key]})
+    db.commit()
+    return after
 
 
 @router.delete("/users/{user_id}")

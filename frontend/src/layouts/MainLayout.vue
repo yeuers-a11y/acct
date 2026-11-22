@@ -168,6 +168,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { useSessionStore } from '@/stores/session'
 import { useTabsStore } from '@/stores/tabs'
 import { landingOf, menuKeyOf, navTree, visibleNav } from '@/router/nav'
+import { GRANTS_CHANGED_EVENT } from '@/utils/grantsEvent'
 import { prefetchRouteChunk } from '@/utils/routePrefetch'
 import { bookSelectOptions, pushTap, resetTaps } from '@/utils/bookListSlot'
 import { FOREGROUND_REFRESH_EVENT } from '@/composables/useForegroundRefresh'
@@ -267,6 +268,20 @@ const stopQueryTracking = queryCache.subscribeAll((event) => {
 // 插件 manifest 按用户下发的副作用，内化之后由宿主自己问一句。
 // 问不到就当没有（拿不到授权就不摆菜单），页面本身另有后端那道 404。
 const grants = ref({ sharedcard: false, periodic: false })
+
+/** 切回前台：授权与只读页一起对齐（编辑页不在只读白名单里，输入不受影响）。 */
+function onWindowFocus() {
+  loadGrants()
+  refreshReadOnlyRoute()
+}
+
+/** 问一次两项授权。**挂载时问，授权改完（`cwq:grants-changed`）再问** ——
+ *  只问一次的话，管理员给自己/正在用这台机器的人改完授权，侧栏要整页刷新
+ *  才跟上，看着像没保存。 */
+function loadGrants() {
+  void sharedcardAccess().then((r) => { grants.value = { ...grants.value, sharedcard: !!r?.granted } }).catch(() => {})
+  void periodicAccess().then((r) => { grants.value = { ...grants.value, periodic: !!r?.granted } }).catch(() => {})
+}
 
 const nav = computed(() => visibleNav(store.isAdmin, grants.value))
 
@@ -583,11 +598,12 @@ watch(
 onMounted(() => {
   // 上下文快照已经能让壳层立即渲染；权威 bootstrap 在后台完成。
   void store.bootstrap().catch(() => {})
-  // 共享卡 / 周期记账的授权各问一次就好 —— 它们是**管理员逐个给**的，
-  // 不随账套/期间变化。
-  void sharedcardAccess().then((r) => { grants.value = { ...grants.value, sharedcard: !!r?.granted } }).catch(() => {})
-  void periodicAccess().then((r) => { grants.value = { ...grants.value, periodic: !!r?.granted } }).catch(() => {})
-  window.addEventListener('focus', refreshReadOnlyRoute)
+  // 共享卡 / 周期记账的授权不随账套/期间变化，但**会随管理员授权变化** ——
+  // 「用户与授权」页改完会发这个窗口事件，回来再问一次。
+  loadGrants()
+  window.addEventListener(GRANTS_CHANGED_EVENT, loadGrants)
+  // 切回本窗口也问一次：授权可能是在别的机器/浏览器上改的（事件传不过去）。
+  window.addEventListener('focus', onWindowFocus)
   document.addEventListener('visibilitychange', onVisibilityChange)
 })
 
@@ -606,7 +622,7 @@ function onVisibilityChange() {
 }
 
 onUnmounted(() => {
-  window.removeEventListener('focus', refreshReadOnlyRoute)
+  window.removeEventListener('focus', onWindowFocus)
   document.removeEventListener('visibilitychange', onVisibilityChange)
   clearTimeout(routeLoadTimer)
   stopQueryTracking()

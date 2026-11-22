@@ -80,6 +80,23 @@
             <span v-else class="muted">未授权任何账套</span>
           </template>
         </el-table-column>
+        <!-- 拓展功能：管理员逐个点名谁看得见。判据在模块自己那张授权表上
+             （sharedcard_access / periodic_access）—— 没授权的人侧栏里不摆
+             那一项，接口也一律 404。
+             改完即存、以服务端回值为准：多一个「保存」按钮就多一次
+             「以为改了其实没保存」，与上面的自助注册开关同一个道理。 -->
+        <el-table-column label="拓展功能" width="150">
+          <template #default="{ row }">
+            <el-checkbox :model-value="!!row.extensions?.sharedcard"
+                         :disabled="!isAdmin || extBusy.has(row.id)"
+                         @change="(v) => saveExtension(row, 'sharedcard', v)">共享卡对账</el-checkbox>
+            <br />
+            <el-checkbox :model-value="!!row.extensions?.periodic"
+                         :disabled="!isAdmin || extBusy.has(row.id)"
+                         title="取消后该用户打不开周期记账，他配的规则也不会再被每日任务自动补记"
+                         @change="(v) => saveExtension(row, 'periodic', v)">周期记账</el-checkbox>
+          </template>
+        </el-table-column>
         <el-table-column label="操作" width="290" align="center">
           <template #default="{ row }">
             <el-button link type="primary" :disabled="!isAdmin" @click="openBooks(row)">授权</el-button>
@@ -187,12 +204,17 @@ import { Plus } from '@element-plus/icons-vue'
 import * as sysApi from '@/api/system'
 import { useSessionStore } from '@/stores/session'
 import { errorText } from '@/utils/errorText'
+import { notifyGrantsChanged } from '@/utils/grantsEvent'
 
 const store = useSessionStore()
 const router = useRouter()
 const users = ref([])
 const books = ref([])
 const busy = ref(false)
+
+// 正在保存「拓展功能」的用户 id。两个勾共用一个排队位：不串行的话，
+// 连点两下就是两个请求赛跑，先发后到的那次会把另一次的结果盖掉。
+const extBusy = reactive(new Set())
 
 // 自助注册开关。开关拨动即保存，没有「保存」按钮 —— 一个开关多一次提交就多
 // 一次「我以为改了其实没保存」的机会。失败时回滚到后端的真实值。
@@ -458,6 +480,27 @@ async function unlock(row) {
   await sysApi.unlockUser(row.id)
   ElMessage.success(`已解除「${row.username}」的锁定`)
   await load()
+}
+
+/** 改一项拓展功能的可见性。
+ *
+ *  **以服务端回值为准**：本地不回拨、不猜，成功后把整份 ``extensions``
+ *  换成后端返回的那两个布尔值 —— 界面显示的永远是库里那一份。
+ */
+async function saveExtension(row, key, value) {
+  if (extBusy.has(row.id)) return
+  extBusy.add(row.id)
+  try {
+    row.extensions = await sysApi.setUserExtensions(row.id, { ...row.extensions, [key]: !!value })
+    // 改的是自己：侧栏得立刻跟上（否则看起来像没保存）。
+    if (String(row.id) === String(store.user?.id)) notifyGrantsChanged()
+  } catch (e) {
+    // 失败时勾选框仍停在原来的位置（model-value 没有本地翻转），
+    // 只把后端那句话（可能是「需要近期二次验证」）原样说出来。
+    ElMessage.error(errorText(e, '拓展功能授权没有保存'))
+  } finally {
+    extBusy.delete(row.id)
+  }
 }
 
 onMounted(load)

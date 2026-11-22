@@ -4,6 +4,8 @@ export const users = () => http.get('/system/users').then(r => r.data)
 export const createUser = (payload) => http.post('/system/users', payload).then(r => r.data)
 export const updateUser = (id, payload) => http.patch(`/system/users/${id}`, payload).then(r => r.data)
 export const setUserBooks = (id, books) => http.put(`/system/users/${id}/books`, books).then(r => r.data)
+// 「拓展功能」的可见性（共享卡对账 / 周期记账）：全量设置，返回落库后的真实状态。
+export const setUserExtensions = (id, payload) => http.put(`/system/users/${id}/extensions`, payload).then(r => r.data)
 export const deleteUser = (id) => http.delete(`/system/users/${id}`).then(r => r.data)
 
 // 提前解除锁定。管理员在「用户与授权」页上点一下就能把被锁的账号放出来，

@@ -75,9 +75,11 @@ t('切回前台只重取只读页：编辑页里没保存的输入不能被扔�
   assert.ok(allow, '找不到切回前台的重取白名单')
   const names = [...allow[1].matchAll(/'([^']+)'/g)].map((m) => m[1]).sort()
   assert.deepEqual(names, ['audit', 'balance', 'detail-ledger', 'general-ledger', 'vouchers'])
-  assert.match(LAYOUT, /addEventListener\('focus', refreshReadOnlyRoute\)/)
+  assert.match(LAYOUT, /addEventListener\('focus', onWindowFocus\)/)
+  // 这个入口仍然只重取只读页（授权重取是附带的，不重挂任何页面）。
+  assert.match(LAYOUT, /function onWindowFocus\(\) \{[\s\S]*?refreshReadOnlyRoute\(\)/)
   assert.match(LAYOUT, /addEventListener\('visibilitychange', onVisibilityChange\)/)
-  assert.match(LAYOUT, /removeEventListener\('focus', refreshReadOnlyRoute\)/)
+  assert.match(LAYOUT, /removeEventListener\('focus', onWindowFocus\)/)
   // 切页签回来 focus 与 visibilitychange 都会来一次：去重，别重取两遍
   assert.match(LAYOUT, /now - lastReturnRefresh < 1000/)
 })

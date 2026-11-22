@@ -16,7 +16,7 @@
 from __future__ import annotations
 
 from fastapi import HTTPException
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.models.periodic import PeriodicAccess
@@ -50,21 +50,31 @@ def list_periodic_access(db: Session) -> list[int]:
     return [int(item) for item in rows]
 
 
-def grant_periodic_access(db: Session, user_id: int, *, granted_by: int | None = None) -> None:
-    """给一个用户周期记账授权（幂等）。"""
+def grant_periodic_access(db: Session, user_id: int, *, granted_by: int | None = None,
+                       commit: bool = True) -> None:
+    """给一个用户周期记账授权（幂等）。
+
+    ``commit=False`` 时只 flush —— 让「一次改两项」落在同一个事务里。"""
     row = db.get(PeriodicAccess, int(user_id))
     if row is None:
         db.add(PeriodicAccess(user_id=int(user_id), granted_by=granted_by))
     else:
         row.revoked_at = None
         row.granted_by = granted_by
-        row.granted_at = db.func.now()
-    db.commit()
+        row.granted_at = func.now()
+    if commit:
+        db.commit()
+    else:
+        db.flush()
 
 
-def revoke_periodic_access(db: Session, user_id: int) -> None:
-    """撤销授权（幂等）。**不删行** —— 撤销过这件事本身要留痕。"""
+def revoke_periodic_access(db: Session, user_id: int, *, commit: bool = True) -> None:
+    """撤销授权（幂等）。**不删行** —— 撤销过这件事本身要留痕。
+    ``commit=False`` 同上。"""
     row = db.get(PeriodicAccess, int(user_id))
     if row is not None and row.revoked_at is None:
-        row.revoked_at = db.func.now()
-        db.commit()
+        row.revoked_at = func.now()
+        if commit:
+            db.commit()
+        else:
+            db.flush()

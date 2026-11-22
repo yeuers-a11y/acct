@@ -9,7 +9,7 @@ import {
   Collection, Connection, DataAnalysis, Document, Files, Folder, Grid, List,
   Notebook, Printer, Setting, Sort, Tickets, TrendCharts, Upload, User, Coin,
   CopyDocument,
-  CircleCheck, Lock, Calendar, Bell,
+  CircleCheck, Lock, Calendar, Bell, Tools,
 } from '@element-plus/icons-vue'
 
 /**
@@ -47,19 +47,6 @@ export const NAV = [
       // 结算科目自动跟到那个账户上）。放在发票导入与期末结账之间 ——
       // 它的产出（凭证）也归到「填制凭证」那一条线上。
       { name: 'flow-reconciliation', title: '流水对账', icon: Coin },
-      // 共享卡对账：**同一个银行账户在两本账里记成两个科目**时，
-      // 靠这一页把它们接成一张卡（卡只有一份对账单）。
-      //
-      // **它从前是插件页**，挂在「扩展」模块里；内化进宿主之后挪到
-      // 「凭证处理」—— 它跟流水对账是同一条线上的事（都是跟银行流水对账）。
-      //
-      // `requires` 是**授权**：共享卡是逐个授权的，没授权的人侧栏里不该
-      // 看见这一项 —— 那时它点进去只会得到一句「共享卡对账不可用」。
-      { name: 'sharedcard', title: '共享卡对账', icon: DataAnalysis, requires: 'sharedcard' },
-      // 周期记账：每月固定支出与跨期摊销。它从前也是插件页（挂在「扩展」里），
-      // 内化之后跟凭证这一条线走 —— 它的产出就是凭证。
-      // `requires` 同上：授权是逐个点名的，没授权的人侧栏里不摆这一项。
-      { name: 'periodic', title: '周期记账', icon: Calendar, requires: 'periodic' },
       // 结账是录完凭证之后的下一步，跟着「凭证」这一条线走最顺；
       // 原来它跟打印模板混在一个「期末与输出」模块里，两件事互不相干。
       { name: 'periods', title: '期末结账', icon: CircleCheck },
@@ -95,6 +82,31 @@ export const NAV = [
       { name: 'books', title: '账套管理', icon: Folder },
       { name: 'openings', title: '期初余额', icon: Coin },
       { name: 'print-templates', title: '打印模板', icon: Printer },
+    ],
+  },
+  {
+    // 拓展功能：**管理员逐个授权**才看得见的那些能力。它们不是记账流程的
+    // 一环（所以不放在「凭证处理」里 —— 用户 2026-11-22 明确要求挪出来），
+    // 也不只有管理员能用（所以不并进「系统管理」）。
+    //
+    // 整个模块在没授权的人那里会被 ``visibleNav`` 过滤掉 —— 一个空模块不会
+    // 在侧栏里留一段孤零零的标题。
+    key: 'extensions',
+    title: '拓展功能',
+    icon: Tools,
+    group: 'admin',
+    landing: 'sharedcard',
+    items: [
+      // 共享卡对账：**同一个银行账户在两本账里记成两个科目**时，
+      // 靠这一页把它们接成一张卡（卡只有一份对账单）。
+      //
+      // `requires` 是**逐功能授权**（授权名单在「系统管理 → 用户与授权」里
+      // 逐个点名）：没授权的人侧栏里不摆这一项 —— 那时它点进去也只会得到
+      // 一句「共享卡对账不可用」。
+      { name: 'sharedcard', title: '共享卡对账', icon: DataAnalysis, requires: 'sharedcard' },
+      // 周期记账：每月固定支出与跨期摊销。同样逐个授权：没点名的人看不见，
+      // 接口也一律 404。
+      { name: 'periodic', title: '周期记账', icon: Calendar, requires: 'periodic' },
     ],
   },
   {

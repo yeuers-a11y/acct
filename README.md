@@ -294,7 +294,7 @@ cd backend && .venv/bin/python scripts/data_health_check.py
 | 前缀 | 业务域 |
 | --- | --- |
 | `/api/auth` | 登录、注册、`/me`、改密码、MFA（verify / poll / resend / reauth） |
-| `/api/system` | 用户与账套授权、审计日志、MFA、登录防护、注册开关、OCR、邮件通知、备份、计划任务 |
+| `/api/system` | 用户与账套授权、拓展功能（共享卡 / 周期记账）逐用户授权、审计日志、MFA、登录防护、注册开关、OCR、邮件通知、备份、计划任务 |
 | `/api/system/mcp-tokens` | MCP 令牌签发 / 轮换 / 吊销 |
 | `/api/books` | 账套、初始化、期初余额、期间、结转损益、结账 / 反结账、年度结转 |
 | `/api/books/{book_id}/subjects` | 科目树、扁平列表、常用科目、增改删、科目导入 |

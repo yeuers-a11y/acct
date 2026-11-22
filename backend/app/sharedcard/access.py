@@ -18,7 +18,7 @@ user 9 有全部 12 本账的账套权限，他会**突然看到全部 10 张卡
 from __future__ import annotations
 
 from fastapi import HTTPException
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.models.sharedcard import SharedCardAccess
@@ -54,22 +54,32 @@ def list_sharedcard_access(db: Session) -> list[int]:
     return [int(item) for item in rows]
 
 
-def grant_sharedcard_access(db: Session, user_id: int, *, granted_by: int | None = None) -> None:
-    """给一个用户共享卡授权（幂等）。"""
+def grant_sharedcard_access(db: Session, user_id: int, *, granted_by: int | None = None,
+                       commit: bool = True) -> None:
+    """给一个用户共享卡授权（幂等）。
+
+    ``commit=False`` 时只 flush —— 让「一次改两项」落在同一个事务里
+    （管理员授权接口就是这么调的）。"""
     row = db.get(SharedCardAccess, int(user_id))
     if row is None:
         db.add(SharedCardAccess(user_id=int(user_id), granted_by=granted_by))
     else:
         row.revoked_at = None
         row.granted_by = granted_by
-        row.granted_at = db.func.now()
-    db.commit()
+        row.granted_at = func.now()
+    if commit:
+        db.commit()
+    else:
+        db.flush()
 
 
-def revoke_sharedcard_access(db: Session, user_id: int) -> None:
+def revoke_sharedcard_access(db: Session, user_id: int, *, commit: bool = True) -> None:
     """撤销一个用户的共享卡授权（幂等）。**不删行** —— 撤销过一次这件事本身
-    是要留痕的。"""
+    是要留痕的。``commit=False`` 同上。"""
     row = db.get(SharedCardAccess, int(user_id))
     if row is not None and row.revoked_at is None:
-        row.revoked_at = db.func.now()
-        db.commit()
+        row.revoked_at = func.now()
+        if commit:
+            db.commit()
+        else:
+            db.flush()
