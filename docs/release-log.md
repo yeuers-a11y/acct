@@ -87,6 +87,7 @@
 | 数据库 | `alembic_version = 0063_plugin_platform_removal`；`plugin%` 表/类型 **0** 个；`sharedcard_recon=6658`、`sharedcard_row=2529`、`sharedcard_card=10`、`sharedcard_member=29`、`sharedcard_stmt=21`、`sharedcard_alloc=138`、`sharedcard_access=3`、`periodic_rule=15`、`periodic_run=55`、`periodic_access=4` |
 | 调度 | `system:oss_backup`、`system:periodic_monthly_posting` 均启用，后者下次 `2026-11-23 07:17 CST` |
 | 日志 | 重启后 `journalctl -u cwq-api` 无 traceback / ERROR / 503 |
+| **真实浏览器**（生产站点） | 账套管理正常渲染；`#/sharedcard` 卡片带真实数据（POS机/平安银行、周宇翔/兴业银行…），`#/periodic` 规则与六个分页在位，接口 `/api/sharedcard/{access,catalog,cards}`、`/api/periodic/{variables,books,rules,chart,plans}` 全 **200**，控制台 **0 条 error**（只做了只读浏览，没有点任何提交） |
 
 ### 已知限制 / 本次未做
 
@@ -98,8 +99,9 @@
   跑完，单跑 0063 之后再回退旧代码是**不可用**的（旧代码仍指向 `plugin_*` 表）。
 - **`data/plugins/` 目录可以删**（不再被读取），本次没有动它。
 - 迁移窗口内旧进程仍在服务；本版是单实例，未出现 503。
-- **没在真实浏览器里登录走一遍**：界面验证沿用单测与构建产物（自动模式分类器挡着
-  生产登录演示），登录后的共享卡/周期记账页面请在实际使用时看一眼。
+- **没在生产上做任何写操作**：界面只读浏览了账套管理、共享卡、周期记账三页，
+  没有点提交/记账/上传。共享卡的写路径（配对、上传对账单）与周期记账的实际
+  出凭证留给日常使用时验证。
 - 本地还有 `data/plugins` 已装副本，未清理。
 
 ---
