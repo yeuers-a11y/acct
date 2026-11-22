@@ -1,32 +1,60 @@
-"""流水对账与「共享卡对账」插件之间的那一座桥。
+"""流水对账页与共享卡之间的那一座桥。
 
-**为什么要有**：同一个银行账户在两本账里记成两个科目（A 账 100201、
-B 账 100203），它们其实是**同一张卡**。卡只有一份对账单 —— 在流水对账页
-传过一次之后，B 账套那一页和那张卡都不该再传第二遍。
+**同一个银行账户在两本账里记成两个科目**（A 账 100201、B 账 100203），它们
+其实是**同一张卡**。卡只有一份对账单 —— 在流水对账页传过一次之后，B 账套
+那一页和那张卡都不该再传第二遍。
 
-所以这里只做三件事，全部交给插件自己判权限：
+所以这里只做三件事，全部交给共享卡自己判权限：
 
 * 查「这个科目登记在哪张卡上」（``/cards`` 里的 ``members``）；
 * 把已解析过的对账单原件**登记到那张卡**（``/cards/{id}/statements``）；
 * 列出某本账在用的卡对账单，供流水对账页引用（``/cards/{id}/statements``）。
 
-**插件没装 / 没启用 / 没授权都不算错**：这个功能是插件提供的，缺了就退回
-「一本账一条线」的老行为 —— 查卡返回 ``None``，登记返回 ``None``。
+**共享卡不可用也不算错**：这个功能是共享卡提供的，缺了就退回「一本账一条
+线」的老行为 —— 查卡返回 ``None``，登记返回 ``None``。
+
+**它从前是「宿主代调插件」**（``app.plugins.call.call_plugin_route``）：宿主
+在进程内调插件的路由，插件在**插件 ctx** 下算一遍，答案再序列化回来。共享卡
+内化进宿主之后那条路没有了 —— 这里直接调 ``app.sharedcard.service`` 里的
+函数，**同一份口径、同一套权限判据**，少一遍准入、少一遍序列化。
 """
 from __future__ import annotations
 
-from typing import Any, Optional
-from uuid import uuid4
+import io
+from contextlib import contextmanager
+from typing import Any, Iterator, Optional
 
-from app.plugins.call import call_plugin_route, call_plugin_write
+from fastapi import HTTPException
+from starlette.datastructures import Headers, UploadFile
 
-#: 共享卡对账插件的 id。与 MCP 那一组工具同一个常量值 —— 插件 id 由插件
-#: 自己声明，两边各写一份会漂，所以这里也照抄 MCP 的那一个。
-PLUGIN_ID = "com.cwq.sharedcard"
+from app.core.db import SessionLocal
+from app.models.system import SysUser
+from app.sharedcard import service
+from app.sharedcard.access import require_sharedcard_access
+from app.sharedcard.ctx import Ctx
+
+
+@contextmanager
+def _ctx(user_id: int) -> Iterator[Ctx]:
+    """给一个用户造一份上下文。
+
+    **会话自己开**：这个桥被流水对账页调用，而那里的请求会话正忙着别的事 ——
+    这里读的是**卡自己的表**，与那次请求的事务无关。
+    """
+    db = SessionLocal()
+    try:
+        user = db.get(SysUser, int(user_id))
+        if user is None or not user.active:
+            raise HTTPException(404, "共享卡对账不可用")
+        require_sharedcard_access(db, user)
+        yield Ctx(db, user)
+    finally:
+        db.close()
 
 
 def _cards(user_id: int) -> list[dict[str, Any]]:
-    payload = call_plugin_route(PLUGIN_ID, "/cards", user_id=user_id)
+    with _ctx(user_id) as ctx:
+        payload = service.list_cards(ctx)
     return list(payload.get("cards") or [])
 
 
@@ -60,37 +88,24 @@ def card_for_subject(user_id: int, book_id: int,
 
 
 def card_statements(user_id: int, card_id: int) -> list[dict[str, Any]]:
-    """这张卡已有的对账单清单（跨账套，插件按用户可访问的账套过滤）。"""
-    payload = call_plugin_route(PLUGIN_ID, f"/cards/{int(card_id)}/statements",
-                               user_id=user_id)
+    """这张卡已有的对账单清单（跨账套，按用户可访问的账套过滤）。"""
+    with _ctx(user_id) as ctx:
+        payload = service.list_statements(card_id, ctx)
     return list(payload.get("statements") or [])
 
 
 def register_statement(user_id: int, card_id: int, *, book_id: int,
                        filename: str, data: bytes,
                        request_id: str = "-") -> dict[str, Any]:
-    """把一份原件登记到这张卡上（解析与落库都交给插件，口径仍是宿主那一份）。"""
-    boundary = uuid4().hex
-    chunk = [f"--{boundary}\r\n".encode()]
-    chunk.append(
-        f'Content-Disposition: form-data; name="book_id"\r\n\r\n{int(book_id)}\r\n'.encode())
-    chunk.append(f"--{boundary}\r\n".encode())
-    chunk.append(
-        (f'Content-Disposition: form-data; name="files"; filename="{_quote(filename)}"\r\n'
-         "Content-Type: application/octet-stream\r\n\r\n").encode("utf-8"))
-    chunk.append(data)
-    chunk.append(f"\r\n--{boundary}--\r\n".encode())
-    return call_plugin_write(
-        PLUGIN_ID, f"/cards/{int(card_id)}/statements", user_id=user_id,
-        body=b"".join(chunk),
-        content_type=f"multipart/form-data; boundary={boundary}",
-        request_id=request_id)
+    """把一份原件登记到这张卡上（解析与落库都走共享卡那一条路，口径仍是
+    宿主那一份）。"""
+    upload = UploadFile(
+        io.BytesIO(data), filename=filename, size=len(data),
+        headers=Headers({"content-type": "application/octet-stream"}))
+    with _ctx(user_id) as ctx:
+        return service.upload_statement(card_id, files=[upload],
+                                        book_id=book_id, ctx=ctx)
 
 
-def _quote(filename: str) -> str:
-    """multipart 的 filename 只用 ASCII 安全字符 —— 中文名由插件自己的库再处理。"""
-    return (filename or "statement").replace('"', "").replace("\r", "").replace("\n", "")
-
-
-__all__ = ["PLUGIN_ID", "card_for_subject", "card_statements", "cards_of_book",
+__all__ = ["card_for_subject", "card_statements", "cards_of_book",
            "register_statement"]

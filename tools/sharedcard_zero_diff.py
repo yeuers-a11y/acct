@@ -27,7 +27,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 
 CARD_ID = 3
-RECON = "plugin_275b391c351a_recon"
+RECON = "sharedcard_recon"
 BACKUP_DIR = "/root/sharedcard_backup"
 CUTOFF = "2024-12-31"
 

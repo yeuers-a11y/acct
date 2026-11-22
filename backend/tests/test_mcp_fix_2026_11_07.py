@@ -193,7 +193,7 @@ def test_pure_shared_chain_issue_kinds_match_host_vocabulary():
 
 
 def test_pure_shared_fund_line_uses_full_issue_count(monkeypatch):
-    """F47：``issue_count`` 用插件给的完整数，不用被截断的 issues 长度。"""
+    """F47：``issue_count`` 用链上给的完整数，不用被截断的 issues 长度。"""
     factory = _FakeSessionFactory()
     monkeypatch.setattr(base_mod, "SessionLocal", factory)
     monkeypatch.setattr(base_mod, "log_read", lambda *a, **k: None)
@@ -214,7 +214,8 @@ def test_pure_shared_fund_line_uses_full_issue_count(monkeypatch):
                   "ownership": "", "owner_name": ""}],
         "page": 1, "page_size": 50, "total": 1,
     }
-    monkeypatch.setattr(sharedcard, "_call", lambda path, params: payload)
+    monkeypatch.setattr(sharedcard, "fund_line_of",
+                    lambda tc, card_id, **kwargs: payload)
 
     out = detail.get_fund_line(ctx=make_ctx(make_principal()),
                                source_id="shared_card:5").model_dump()

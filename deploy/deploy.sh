@@ -585,7 +585,7 @@ rollback_code() {
   # 从本次快照里把后端代码换回上一版。
   #
   # **只换产物里有的那几样**（app/scripts/migrations/alembic.ini/
-  # requirements.lock/pytest.ini）：.env、.venv、logs/、data/plugins
+  # requirements.lock/pytest.ini）：.env、.venv、logs/、data/
   # 是运行时状态，产物里根本没有，也不该被一次回退抹掉。
   local snap="${RELEASES:-}/${STAMP:-}/backend"
   [[ -n "${STAMP:-}" && -d "$snap" ]] || return 0
@@ -1061,7 +1061,7 @@ echo "  已备份到 ${RELEASES}/${STAMP}"
 #
 #     ModuleNotFoundError: No module named 'rfc8785'
 #     SchemaVersionError: 数据库停在 0021_youyou_chart_of_accounts，
-#                         代码要求 0027_plugin_imports
+#                         代码要求 0027_plugin_imports（当时的插件导入迁移）
 #
 # **凡是一次发布同时带来新依赖和新迁移，这个缺陷必然触发**，不是偶发。
 #
@@ -2003,9 +2003,9 @@ log "5/7 切换代码与前端产物"
 #
 # 这里仍然把后端 tar 直接解到目标目录，而不是拿暂存目录换名顶上：
 # 产物里只有 app/scripts/migrations/alembic.ini/requirements.lock/pytest.ini，
-# **不含** .env、.venv、logs/ 和 data/plugins（build-artifacts 显式 --exclude，
+# **不含** .env、.venv、logs/ 和 data/（build-artifacts 显式 --exclude，
 # .env 与 .venv 本来就不在仓库里）。整目录换名会把这些运行时状态一起换掉 ——
-# 密钥、虚拟环境、插件运行目录，正是最不该被一次发布顺手抹掉的东西。
+# 密钥、虚拟环境、备份工作区与发票原件，正是最不该被一次发布顺手抹掉的东西。
 # 解包覆盖则天然只写产物里有的那几个路径。
 
 # ---------------------------------------------------------------------------
@@ -2065,9 +2065,9 @@ fi
 #
 # 为什么第 2 步要「覆盖铺开」而不是「整个目录换名」：
 # 产物里只有 app/scripts/migrations/alembic.ini/requirements.lock/pytest.ini，
-# **不含** .env、.venv、logs/ 和 data/plugins（build-artifacts 显式 --exclude，
+# **不含** .env、.venv、logs/ 和 data/（build-artifacts 显式 --exclude，
 # .env 与 .venv 本来就不在仓库里）。整目录换名会把这些运行时状态一起换掉 ——
-# 密钥、虚拟环境、插件运行目录，正是最不该被一次发布顺手抹掉的东西。
+# 密钥、虚拟环境、备份工作区与发票原件，正是最不该被一次发布顺手抹掉的东西。
 #
 # 为什么这里要**再解一次包**（第 3 步已经解到 $INCOMING 了）：
 #   * $INCOMING 里有一根指向现网 .env 的软链（给 alembic 读），不能直接铺过去；
@@ -2366,15 +2366,6 @@ fi
 
 log "  /api/health 应答"
 
-# 主探活成功不代表插件 worker barrier 已完成；单独核验后才报告发布成功。
-# 失败时新版本已经启动，保留现场、日志与备份，不能盲目反向迁移。
-if ! (cd "$APP/backend" && .venv/bin/python scripts/plugin_status.py --wait 30); then
-  ROLLBACK_SCOPE=none
-  log "❌ 主服务存活，但插件 worker barrier 未通过；请检查插件状态与 api.err.log。"
-  log "   新版本已启动；可关闭 PLUGIN_ENABLED 并重启以恢复核心服务，保留插件目录和表。"
-  exit 1
-fi
-
 # 到这里新版本已经确认可用：**自动回退就此关闭**。此后脚本里的任何失败
 # 都不该把已经在跑的版本换掉 —— 那是「发布后体检」那一段的语义。
 ROLLBACK_SCOPE=none
@@ -2604,7 +2595,7 @@ enable_oss_backup_timer() {
   # 两条路径干的是**同一件事**。同时启用就是每天备份两次：OSS 上同一份数据
   # 传两遍、``sys_backup_run`` 每天多出 10 行记录（每轮 5 个目标）、备份时间
   # 多占一倍，而页面上看着「备份成功」—— 没人看得出多跑了一轮。
-  # ARCHITECTURE §11.13 与 docs/plugin-roadmap.md 都写着它们不能同时启用。
+  # ARCHITECTURE §11.13 写着它们不能同时启用。
   #
   # **判据是「最近有没有真的成功跑过」，不是「触发密钥配了没有」。**
   # 密钥配了只说明运维打算用应用调度器，不说明外部调度服务真的在调 tick ——

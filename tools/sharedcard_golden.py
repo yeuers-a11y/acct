@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""共享卡的 **golden 基线**：把插件形态与内化后原生形态的返回体逐字比��。
+"""共享卡的 **golden 基线**：内化后的原生形态必须与冻结下来的那份逐字相同。
 
 **为什么要有**：阶段 1 是「把 4,932 行插件代码搬进宿主」。搬的过程中最容易
 出的错不是崩，是**算错钱但看着像对的** —— 少一个过滤条件、期间范围差一格、
 余额滚错一期。这类错在单测里看不出来，在真实规模上才显形。
 
-所以这里冻结一份**逐字可比**的基线：同一份数据、同一组固定参数，两种实现
-各算一遍，返回体必须**逐字相同**。
+所以基线是**插件时代抓的那一份**：同一份数据、同一组固定参数，插件算过一遍，
+原生形态算出来必须与它**逐字相同**。基线抓完、比对通过之后，插件本体就删了
+—— 这份冻结的返回体是「搬对了」唯一还留着的证据。
 
 **怎么比**：
 * 每个目标路由抓一份返回体，剔掉「取数时刻」这类必然变的字段；
@@ -15,7 +16,7 @@
 
 **用法**::
 
-    # 抓基线（插件形态）
+    # 抓基线（只在「还有第二份实现可以对照」时做）
     cd backend && CWQ_BACKEND_ROOT="$PWD" ../backend/.venv/bin/python \\
         ../tools/sharedcard_golden.py capture --out tests/golden/sharedcard
 
@@ -28,7 +29,6 @@ from __future__ import annotations
 import argparse
 import gzip
 import hashlib
-import importlib.util
 import json
 import os
 import sys
@@ -40,8 +40,6 @@ if not BACKEND_ROOT:
     BACKEND_ROOT = os.path.join(os.path.dirname(_here), "backend")
 os.chdir(BACKEND_ROOT)
 sys.path.insert(0, BACKEND_ROOT)
-
-PLUGIN_DIR = os.path.join(os.path.dirname(BACKEND_ROOT), "plugins", "com.cwq.sharedcard")
 
 #: 抓取时会变的字段 —— 取数时刻、耗时之类。它们不同不代表算错。
 VOLATILE_KEYS = {"captured_at"}
@@ -108,39 +106,35 @@ class _StubRegistrar:
         pass
 
 
-def load_plugin(directory: str):
-    manifest = json.load(open(os.path.join(directory, "plugin.json"), encoding="utf-8"))
-    entry = os.path.join(directory, manifest["contributes"]["backend_entry"])
-    spec = importlib.util.spec_from_file_location("cwq_golden_plugin_main", entry)
-    module = importlib.util.module_from_spec(spec)
-    sys.modules["cwq_golden_plugin_main"] = module
-    previous = sys.dont_write_bytecode
-    sys.dont_write_bytecode = True
-    try:
-        spec.loader.exec_module(module)
-    finally:
-        sys.dont_write_bytecode = previous
-    return manifest, module
+def native_runner(user_id: int):
+    """**宿主原生形态**的取数器 —— 共享卡内化之后的那一份。
 
+    与插件形态的差别只有一处：上下文。插件形态用「插件 ctx」（表名前缀是
+    插件自己的、每次调用各开一次会话），原生形态用宿主自己的
+    :class:`app.sharedcard.ctx.Ctx`（一张请求会话、宿主自己的表）。
+    **算式一个字没改** —— 这正是要逐字比对的那件事。
+    """
+    from app.core.db import SessionLocal
+    from app.models.system import SysUser
+    from app.sharedcard import service
+    from app.sharedcard.ctx import Ctx
 
-def collect(plugin_dir: str, user_id: int):
-    """装插件、造能力上下文、把只读路由收齐。"""
-    from app.plugins import public_api
-
-    manifest, plugin = load_plugin(plugin_dir)
-    public_api.current_principal.set((manifest["id"], user_id, None))
-    ctx = public_api.context_for(manifest, plugin=True)
+    db = SessionLocal()
+    user = db.get(SysUser, int(user_id))
+    if user is None:
+        raise SystemExit(f"用户 {user_id} 不存在")
+    ctx = Ctx(db, user)
     registrar = _StubRegistrar()
-    plugin.register(registrar, ctx)
-    return public_api, registrar.routes
+    # ``register`` 顺手清掉「宿主能力缺失」的标记（内化之后恒为「都有」）。
+    service.register(registrar)
 
+    def run(route_key: str, params: dict) -> dict:
+        endpoint = registrar.routes.get(route_key)
+        if endpoint is None:
+            raise SystemExit(f"这份实现没有路由 {route_key}")
+        return _strip(endpoint(**params, ctx=ctx))
 
-def run_target(public_api, routes, route_key: str, params: dict):
-    if route_key not in routes:
-        raise SystemExit(f"这份实现没有路由 {route_key}")
-    with public_api.principal_scope():
-        payload = routes[route_key](**params)
-    return _strip(payload)
+    return run
 
 
 def _strip(value):
@@ -208,12 +202,11 @@ def _read_manifest(out_dir: Path) -> dict:
     return json.loads(path.read_text(encoding="utf-8")).get("targets") or {}
 
 
-def capture(out_dir: Path, plugin_dir: str, user_id: int) -> int:
-    public_api, routes = collect(plugin_dir, user_id)
+def capture(out_dir: Path, run) -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
     entries: dict[str, dict] = {}
     for route_key, name, params in TARGETS:
-        payload = run_target(public_api, routes, route_key, params)
+        payload = run(route_key, params)
         _write(out_dir, name, payload)
         text = _text(payload)
         entries[name] = {"sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
@@ -224,8 +217,7 @@ def capture(out_dir: Path, plugin_dir: str, user_id: int) -> int:
     return 0
 
 
-def check(out_dir: Path, plugin_dir: str, user_id: int) -> int:
-    public_api, routes = collect(plugin_dir, user_id)
+def check(out_dir: Path, run) -> int:
     manifest = _read_manifest(out_dir)
     bad = 0
     for route_key, name, params in TARGETS:
@@ -240,7 +232,7 @@ def check(out_dir: Path, plugin_dir: str, user_id: int) -> int:
             print(f"  {name:32s} ✗ 基线文件被改过（与清单里的 sha256 对不上）")
             bad += 1
             continue
-        payload = run_target(public_api, routes, route_key, params)
+        payload = run(route_key, params)
         if _text(payload) == _text(baseline):
             print(f"  {name:32s} ✓ 逐字相同")
             continue
@@ -263,13 +255,13 @@ def main() -> int:
     for name in ("capture", "check"):
         p = sub.add_parser(name)
         p.add_argument("--out", required=True, help="基线目录")
-        p.add_argument("--plugin-dir", default=PLUGIN_DIR)
         p.add_argument("--user-id", type=int, default=1)
     args = parser.parse_args()
     out_dir = Path(args.out)
+    run = native_runner(args.user_id)
     if args.command == "capture":
-        return capture(out_dir, args.plugin_dir, args.user_id)
-    return check(out_dir, args.plugin_dir, args.user_id)
+        return capture(out_dir, run)
+    return check(out_dir, run)
 
 
 if __name__ == "__main__":

@@ -241,7 +241,7 @@ MCP_ALLOWED_HOSTS=acct.xins.live,acct.xins.live:*,test.xins.live,test.xins.live:
 闸门没消失，只是从 CI 挪到了本地。**出产物前**先跑这几条（与 CI 的 job 一一对应）：
 
 ```bash
-cd backend && PLUGIN_ENABLED=false .venv/bin/python -m pytest tests/ -q \
+cd backend && .venv/bin/python -m pytest tests/ -q \
   -o addopts="" -n 2 -p no:randomly                                       # 后端全量
 cd frontend && node --test tests/*.test.mjs && npm run build               # 前端测试 + 构建
 python3 tools/archdoc-regroup.py && node tools/archdoc-toc.mjs \
@@ -252,8 +252,7 @@ bash deploy/tests/test_deploy.sh                                            # �
 
 > **本地跑后端全量的两个参数不能省**：`-o addopts=""`（否则看不到汇总，pytest.ini
 > 里的 `addopts` 会把输出改掉）与 `-n 2`（本机 PostgreSQL 的锁表只有 6400 条，
-> `-n 6` 会在建库阶段撞 `out of shared memory`）。`PLUGIN_ENABLED=false` 也是
-> 必须的 —— 本机 `.env` 里那个开关会让所有 client 夹具用例 ERROR。
+> `-n 6` 会在建库阶段撞 `out of shared memory`）。
 
 再按 CI 逐字相同的命令打包（`sha` = 提交 sha 前 12 位，见
 ARCHITECTURE §11.19.5），产出**五个文件**：三个 tarball + `manifest.txt` +
@@ -271,9 +270,8 @@ python3 tools/check-artifact-clean.py dist-artifacts
 报 `source code string cannot contain null bytes`。
 2026-11-01 第一次本地出产物就是这么死在第 4 步的。
 
-`plugin-browser` 那一轮验的是插件的构建与授权闭环，**插件不在产物里**
-（插件走管理页单独安装），与本次发布无关；`docker` 那一轮要联网装依赖，
-离线环境跑不了 —— 这两条要在发布记录里写清「本次未跑」。
+`docker` 那一轮要联网装依赖，离线环境跑不了 —— 这条要在发布记录里写清
+「本次未跑」。
 
 > **别在这趟发布里改 `deploy.sh`**：它会比对「我正在跑的」与「产物里那份」的
 > sha256，不一致就中止。要改就单独一次，先把新脚本同步到机器上。

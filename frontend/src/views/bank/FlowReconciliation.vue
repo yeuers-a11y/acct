@@ -1607,8 +1607,8 @@ const parseType = (v) => ({ OK: 'success', PARTIAL: 'warning', FAILED: 'danger' 
 const stateText = voucherStateText
 const stateType = voucherStateType
 
-/** 跳到共享卡对账（插件页）—— 这一页只引用卡上的对账单，归属与核对在那边做。 */
-const openSharedCard = () => router.push('/plugin/com.cwq.sharedcard')
+/** 跳到共享卡对账 —— 这一页只引用卡上的对账单，归属与核对在那边做。 */
+const openSharedCard = () => router.push('/sharedcard')
 
 const noteList = computed(() => {
   const notes = current.value?.diagnosis?.notes || []

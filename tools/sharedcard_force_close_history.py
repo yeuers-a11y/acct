@@ -31,7 +31,7 @@ from decimal import Decimal
 CARD_ID = 3
 # 落点账套：卡上流水行归属的那本账（对账单是替优境上传的，银行流水行都在它名下）。
 BOOK_ID = 24
-RECON = "plugin_275b391c351a_recon"
+RECON = "sharedcard_recon"
 BACKUP_DIR = "/root/sharedcard_backup"
 
 

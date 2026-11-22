@@ -45,8 +45,6 @@ let clearSession = () => {
   localStorage.removeItem('cwq_token')
 }
 export function onUnauthorized(fn) { clearSession = fn || clearSession }
-let pluginRejected = () => {}
-export function onPluginRejected(fn) { pluginRejected = fn }
 
 /**
  * 会话到期时后端回的**机器可读**错误码。
@@ -193,10 +191,6 @@ http.interceptors.response.use(
       }
       return Promise.reject(error)
     }
-    if (status === 404 && detail?.code === 'PLUGIN_NOT_FOUND_OR_UNAVAILABLE') {
-      const match = error.config?.url?.match(/^\/plugins\/([a-z0-9.-]+)\//)
-      if (match) pluginRejected(match[1])
-    }
     // **取消不是错误**：被 abort 掉的请求同样没有 response。
     // 它是「用户自己放弃的那一趟」（切期间时掐掉上一趟，见 getLatest），
     // 弹一条红字是纯噪音，还会盖住同期真正需要报的错误。
@@ -270,19 +264,19 @@ function userNamespace() {
 function canCacheGet(path, config = {}) {
   if (config.cache === false || config.skipCache) return false
   if (config.responseType && config.responseType !== 'json') return false
-  if (/(?:^|\/)api\/(?:auth|plugins)(?:\/|$)/.test(path)
-      || /^(?:\/)?(?:auth|plugins)(?:\/|$)/.test(path)) return false
+  if (/(?:^|\/)api\/auth(?:\/|$)/.test(path)
+      || /^(?:\/)?auth(?:\/|$)/.test(path)) return false
   // 管理端（/system/*）一律不进应用级缓存。
   //
   // **为什么**：管理端每个接口都是「写完立刻读」—— 装完扩展看列表、存完配置看回值、
   // 建完用户看名单。而作废缓存的 ``invalidationFor()`` 只认业务标签
-  // （vouchers/ledger/…），**不认 /system 这个命名空间**：写到 /system/plugins/install
-  // 只会作废 'audit' 标签的条目，而扩展列表这条的标签是 'resource:plugins'，
-  // 两边对不上 → 写完之后读到的还是写之前的值，要等缓存过期才恢复
+  // （vouchers/ledger/…），**不认 /system 这个命名空间**：写到 /system 下的
+  // 某一项只会作废它自己那个标签，别的列表对不上 → 写完之后读到的还是
+  // 写之前的值，要等缓存过期才恢复
   // （当时各档 staleTime 是 15s～2 分钟，现在统一为 0，不进缓存更干脆）。
   //
   // 管理页本来就不是热点路径，缓存对它没有收益，风险却是实打实的
-  // （2026-10-28：装完扩展列表不刷新，CI 的签名插件演练直接超时）。
+  // （2026-10-28：改完配置，列表那一页不刷新）。
   if (/(?:^|\/)api\/system(?:\/|$)/.test(path)
       || /^(?:\/)?system(?:\/|$)/.test(path)) return false
   // MCP 密钥（个人资料页那一块）同理：生成一枚、删掉一枚之后要立刻看到
@@ -447,13 +441,13 @@ function invalidationFor(path) {
   // 上面 `canCacheGet` 已经把这一路排除在缓存之外了，这里是**第二道** ——
   // 万一将来那条排除被去掉，写完读到的仍然是写之前的那一屏。
   if (/\/mcp-tokens(?:\/|$)/.test(path)) return ['mcp-tokens', 'audit']
-  // 插件：扩展会写**宿主**的数据 —— `com.cwq.periodic` 与 `com.cwq.reimburse`
-  // 都是直接请宿主建凭证的（`ctx.voucher_batch_create`）。
+  // 周期记账会写**宿主**的数据：`/api/periodic/run` 就是直接请宿主建凭证
+  // （`ctx.voucher_batch_create`）。
   //
-  // 而插件的读**不进**应用级缓存（`canCacheGet` 把 /api/plugins 排除了），
-  // 于是「插件那页永远是新的，宿主的业务页是旧的」—— 插件跑完回到凭证列表，
-  // 看到的还是插件跑之前的那一份。插件动作很少发生，作废宽一点没有代价。
-  if (/\/plugins?(?:\/|$)/.test(path)) {
+  // 而它的读**不进**应用级缓存，于是「那一页永远是新的，宿主的业务页是旧的」
+  // —— 跑完回到凭证列表，看到的还是跑之前的那一份。这类动作很少发生，
+  // 作废宽一点没有代价。
+  if (/\/periodic(?:\/|$)/.test(path)) {
     return ['vouchers', 'ledger', 'reports', 'subjects', 'periods', 'books', 'audit']
   }
   return ['audit']

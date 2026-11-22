@@ -9,19 +9,13 @@
  * 传的是哪几个月」—— 用一个够用的 host 替身（h / ref / onMounted / api）
  * 把渲染树走一遍就够，跑得快，也不给 CI 加浏览器依赖。
  *
- * 跑的是**构建产物**（plugins/com.cwq.sharedcard/frontend/index.js）：
- * 那才是宿主真正加载的文件。
+ * 跑的是**宿主自己的那份页面**（src/sharedcard/page.js）：
+ * 共享卡内化进宿主之后，它不再是插件的构建产物，就是宿主源码的一部分。
  */
-import { existsSync } from 'node:fs'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
-const PLUGIN_ENTRY = new URL('../../plugins/com.cwq.sharedcard/frontend/index.js', import.meta.url)
-if (!existsSync(PLUGIN_ENTRY)) {
-  throw new Error('共享卡插件源码不在仓库里：plugins/com.cwq.sharedcard 受 git 追踪，'
-    + '缺失说明 .gitignore 或工作区出了问题')
-}
-const plugin = await import(PLUGIN_ENTRY.href)
+const page = await import('../src/sharedcard/page.js')
 
 /** 树里一个节点的全文（把子节点里的字符串都收上来）。 */
 function textOf(node) {
@@ -135,7 +129,7 @@ test('没有对账单的卡：成员账套页能直接导出账面明细账', as
   }
 
   const host = fakeHost(api)
-  const component = plugin.default(host)
+  const component = page.default(host)
   const render = component.setup()
   await host.mounted[0]()
 

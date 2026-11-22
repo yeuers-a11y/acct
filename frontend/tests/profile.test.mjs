@@ -24,7 +24,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import { createPinia, setActivePinia } from 'pinia'
-import { source, storage } from './plugin_test_support.mjs'
+import { source, storage } from './src_support.mjs'
 
 storage()
 const TABS_KEY = 'cwq_tabs'

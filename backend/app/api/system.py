@@ -42,8 +42,6 @@ from app.notify import events as notify_events
 from app.notify import mailer as notify_mailer
 from app.notify import mfa as mfa_service
 from app.scheduler import service as scheduler_service
-from app.plugins.workers import status as plugin_status
-from app.models.plugin import PluginRegistry
 
 router = APIRouter(
     prefix="/api/system", tags=["系统管理"],
@@ -228,10 +226,6 @@ class UserPatch(BaseModel):
         if problem:
             raise ValueError(problem)
         return v
-
-
-class SchedulerTaskPatch(BaseModel):
-    enabled: StrictBool
 
 
 def _apply_links(db: Session, user: SysUser, books: list[BookLinkIn]) -> None:
@@ -1304,119 +1298,25 @@ def list_backup_runs(limit: int = 50, user: SysUser = Depends(get_current_user),
     return [_run_view(r) for r in backup_service.recent_runs(db, limit)]
 
 
-_SCHEDULER_BLOCK_REASONS = {
-    "PLATFORM_DISABLED": "扩展平台未开启",
-    "STALE_GENERATION": "服务正在切换插件代次，请稍后刷新",
-    "OLD_WORKERS_ACTIVE": "仍有旧进程持有插件，请稍后刷新",
-    "WORKER_BARRIER_PENDING": "插件尚未就绪，请稍后刷新",
-    "RESTART_REQUIRED": "插件安装包已变更，需重启服务后重新启用",
-    "PACKAGE_MISSING": "插件安装包缺失",
-    "LOAD_FAILED": "插件加载失败",
-}
-
-
-def _task_switchable(db, row, runtime):
-    """这个任务的开关现在能不能点，以及不能点的**原因**。
-
-    提前算好是给界面用的：让人在按钮上直接看到「为什么灰着」，
-    而不是点下去吃一个 409 再去猜哪里不对。真正的准入判断仍在
-    ``set_scheduler_plugin_task`` 里按当刻状态重做一遍 —— 这里只是把
-    结论提前告诉前端，不构成放行。
-    """
-    if row.owner_type != "PLUGIN":
-        return False, "系统任务，不能在此开关"
-    plugin = db.get(PluginRegistry, row.plugin_id)
-    if plugin is None or plugin.deleted_at is not None:
-        return False, "插件已卸载"
-    if not plugin.desired_enabled:
-        return False, "插件本身未启用，请先在扩展管理里启用"
-    if runtime is None:
-        return False, "等待服务加载插件"
-    current, code = plugin_status(db, plugin, runtime.generation)
-    if current != "READY":
-        return False, _SCHEDULER_BLOCK_REASONS.get(code, "插件当前不可用（%s）" % (code or current))
-    return True, ""
-
-
 @router.get("/scheduler/tasks")
-def list_scheduler_tasks(request: Request, user: SysUser = Depends(get_current_user), db: Session = Depends(get_db)):
+def list_scheduler_tasks(user: SysUser = Depends(get_current_user), db: Session = Depends(get_db)):
+    """系统任务一览（备份、周期记账的每日扫描…）。
+
+    **不再是开关页**：能在这里开关的只有插件任务，插件平台 2026-11-22 撤掉
+    之后这一类任务不存在了。系统任务的启用与否由它自己的前置条件决定
+    （比如 OSS 备份没配就不跑），不给管理员一个可以关掉它的开关。
+    """
     _require_admin(user)
-    now = scheduler_service.utcnow()
-    runtime = getattr(request.app.state, "plugin_runtime", None)
-    scheduler_service.sync_tasks(db, runtime, now)
+    scheduler_service.sync_tasks(db, scheduler_service.utcnow())
     db.commit()
     result = []
     for row in db.scalars(select(ScheduledTask).order_by(ScheduledTask.task_key)):
-        available, reason = _task_switchable(db, row, runtime)
-        result.append({"task_key": row.task_key, "owner_type": row.owner_type, "plugin_id": row.plugin_id,
-                       "task_name": row.task_name, "schedule": row.schedule, "enabled": row.enabled,
+        result.append({"task_key": row.task_key, "owner_type": row.owner_type,
+                       "task_name": row.task_name, "schedule": row.schedule,
+                       "enabled": row.enabled,
                        "next_run_at": row.next_run_at.isoformat(),
-                       "last_run_at": row.last_run_at.isoformat() if row.last_run_at else None,
-                       "available": available, "unavailable_reason": reason})
+                       "last_run_at": row.last_run_at.isoformat() if row.last_run_at else None})
     return result
-
-
-@router.put("/scheduler/tasks/{plugin_id}/{task_name}")
-def set_scheduler_plugin_task(plugin_id: str, task_name: str, payload: SchedulerTaskPatch,
-                              request: Request, user: SysUser = Depends(get_current_user),
-                              db: Session = Depends(get_db),
-                              _mfa: SysUser = Depends(require_recent_admin_mfa)):
-    """开关一个**插件**的定时任务。**高危动作**，要求「近期重新认证」。
-
-    **为什么挂这道闸**：插件任务跑在**宿主进程里**（除非开了插件隔离，
-    见 ``PLUGIN_ISOLATION``），所以「让某个插件任务开始/停止跑」=「让一段
-    外部代码在宿主里开始/停止执行」。它改的是**执行面**，与「铸造凭据」
-    同属一类需要与「令牌刚被偷」解耦的动作。
-
-    对比 ``POST /api/system/scheduler/secret/rotate``（轮换外部调度触发
-    密钥）—— 那条早挂着这道依赖；这里是同一条判据的补齐。
-
-    **只开关插件自己的任务**：系统任务（``owner_type != "PLUGIN"``）在这一条
-    路由上根本改不动（404），所以这里不会变成「关掉全站备份计划」的后门。
-    """
-    _require_admin(user)
-    now = scheduler_service.utcnow()
-    scheduler_service.sync_tasks(db, getattr(request.app.state, "plugin_runtime", None), now)
-    row = db.get(ScheduledTask, scheduler_service.task_key(plugin_id, task_name))
-    if not row or row.owner_type != "PLUGIN":
-        raise HTTPException(404, "插件定时任务不存在或 worker 尚未加载最新版本")
-    was_enabled = row.enabled
-    if payload.enabled:
-        plugin = db.get(PluginRegistry, plugin_id)
-        runtime = getattr(request.app.state, "plugin_runtime", None)
-        if not plugin or not plugin.desired_enabled or runtime is None:
-            raise HTTPException(409, "插件当前未启用")
-        current, code = plugin_status(db, plugin, runtime.generation)
-        if current != "READY":
-            raise HTTPException(409, {"code": code or current, "message": "插件 worker 尚未就绪"})
-        task = runtime.tasks.get(plugin_id, {}).get(task_name)
-        if task is None or task[2] != row.plugin_digest:
-            raise HTTPException(409, "当前插件版本没有注册该定时任务")
-        if not row.enabled:
-            row.next_run_at = scheduler_service._next(row.schedule, now, include_current_minute=True)
-    row.enabled = payload.enabled
-    # **entity_id 必须收敛长度**（审查 §3.21）。
-    #
-    # ``audit_log.entity_id`` 是 ``String(64)``，而 ``row.task_key`` 最长可达
-    # **152 字符**（``scheduler/service.py`` 里是 ``f"plugin:{plugin_id}:{name}"``，
-    # plugin_id 上限 96、任务名上限 48）。原来把 task_key 整个塞进去 →
-    # 库层 sqlstate **22001** → **整个事务回滚**：开关的修改被撤销，
-    # 审计行也一并消失（连「有人试图改过」都没留下），而全局异常处理器
-    # 把它翻成 400「提交的内容超出了字段允许的长度」—— 与真正的病因
-    # 毫无关系。
-    #
-    # 口径与全仓其余写入点一致（``scheduler/service.py`` 的 ``_marker_id``、
-    # ``plugins/audit.py`` 的 ``plugin_id[:64]``、``api/auth.py`` 的
-    # ``username[:64]``）：**散列到 32 位**。完整的 task_key 放进
-    # ``detail`` 与 ``after`` —— 一个字都不丢，只是换了个字段放。
-    entity_id = hashlib.sha256(row.task_key.encode()).hexdigest()[:32]
-    log(db, action="SCHEDULER_TASK_UPDATE", entity="scheduled_task", entity_id=entity_id,
-        user=user, detail=f"更新插件定时任务开关：{row.task_key}",
-        before={"enabled": was_enabled, "task_key": row.task_key},
-        after={"enabled": row.enabled, "task_key": row.task_key})
-    db.commit()
-    return {"task_key": row.task_key, "enabled": row.enabled,
-            "next_run_at": row.next_run_at.isoformat()}
 
 
 @router.get("/scheduler/runs")
@@ -1426,7 +1326,7 @@ def list_scheduler_runs(limit: int = 50, user: SysUser = Depends(get_current_use
     return [{"run_id": row.run_id, "task_key": row.task_key, "status": row.status,
              "scheduled_for": row.scheduled_for.isoformat(), "started_at": row.started_at.isoformat(),
              "finished_at": row.finished_at.isoformat() if row.finished_at else None,
-             "error_code": row.error_code, "message": row.message, "user_results": row.user_results}
+             "error_code": row.error_code, "message": row.message}
             for row in db.scalars(select(ScheduledTaskRun).order_by(ScheduledTaskRun.started_at.desc()).limit(limit))]
 
 

@@ -29,7 +29,7 @@ function deferred() {
  * 配平括号，跳过字符串、注释与正则字面量。
  *
  * 照抄 tests/test_recheck_load_failure.test.mjs 里那份 —— .vue 的函数体里
- * 有 `` `模板 ${x}` ``、有 ``/^\/plugins\//`` 这种正则，按字符数数括号会腰斩。
+ * 有 `` `模板 ${x}` ``、有正则字面量，按字符数数括号会腰斩。
  */
 function isRegexStart(src, k) {
   let j = k - 1
@@ -139,16 +139,12 @@ test('F51 三处角色判据都走同一个 helper，没有第二份归一化', 
 
   const session = read('src/stores/session.js')
   const print = read('src/utils/printTemplate.js')
-  const runtime = read('src/plugins/runtime.js')
   assert.match(session, /import \{ isWritableRole \} from '@\/utils\/roles'/,
     'session.js 没有从 utils/roles 引入判据')
   assert.match(print, /import \{ isWritableRole, normalizeRole \} from '\.\/roles\.js'/,
     'printTemplate.js 没有从 utils/roles 引入判据')
-  assert.match(runtime, /import \{ isWritableRole \} from '@\/utils\/roles'/,
-    'runtime.js 没有从 utils/roles 引入判据')
   assert.match(session, /canWrite: \(s\) => !!s\.currentBook && isWritableRole\(s\.currentBook\.role\)/)
   assert.match(print, /normalizeRole\(ctx\.role\) === 'OWNER'/)
-  assert.match(runtime, /canWrite: isWritableRole\(book\.role\)/)
 })
 
 // ---------------------------------------------------------------- F60

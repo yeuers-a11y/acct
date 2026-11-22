@@ -54,11 +54,10 @@ def _new_book(db, admin_user, name="第二本账"):
 
 
 def _fake_cards(*cards):
-    """只答 ``/cards``：这个工具不读资金线。"""
+    """只答卡列表：这个工具不读资金线。"""
 
-    def fake(route, params=None):
-        assert route == "/cards", route
-        return {"cards": list(cards)}
+    def fake(tc):
+        return list(cards)
 
     return fake
 
@@ -98,7 +97,7 @@ def test_没有权限的账套报forbidden不是空列表(db, plain_user, book):
 
 
 def test_普通账户只列指定账套(db, book, admin_user, subjects, principal, monkeypatch):
-    monkeypatch.setattr(sharedcard, "_call", _fake_cards())
+    monkeypatch.setattr(sharedcard, "cards_of", _fake_cards())
     other = _new_book(db, admin_user)
 
     out = call_tool("list_fund_sources", principal, book_id=book.id)
@@ -117,7 +116,7 @@ def test_停用成员不命中也不出现在members(db, book, admin_user, subje
                                    monkeypatch):
     """这张卡在本账的成员是停用的：本账看不到这张卡，科目照常当普通账户列出。"""
     other = _new_book(db, admin_user)
-    monkeypatch.setattr(sharedcard, "_call", _fake_cards(
+    monkeypatch.setattr(sharedcard, "cards_of", _fake_cards(
         _card(9, _member(book.id, enabled=False), _member(other.id, enabled=True))))
 
     out = call_tool("list_fund_sources", principal, book_id=book.id)
@@ -137,7 +136,7 @@ def test_跨账套卡命中后members全列不裁剪(db, book, admin_user, subje
                                    monkeypatch):
     """用户明确选了全列：看得出这张卡还连着哪本账。"""
     other = _new_book(db, admin_user)
-    monkeypatch.setattr(sharedcard, "_call", _fake_cards(
+    monkeypatch.setattr(sharedcard, "cards_of", _fake_cards(
         _card(7, _member(book.id), _member(other.id))))
 
     out = call_tool("list_fund_sources", principal, book_id=book.id)

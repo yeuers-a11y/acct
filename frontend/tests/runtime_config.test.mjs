@@ -72,13 +72,14 @@ test('空值回落默认值，不产生空基址', async () => {
 test('后端的 /api 前缀换成配置的 apiBase', async () => {
   const { config } = await load({ apiBase: 'https://api.example.com/api' })
   assert.equal(config.toApiUrl('/api/books'), 'https://api.example.com/api/books')
-  assert.equal(config.toApiUrl('/api/plugins/assets/x/y'), 'https://api.example.com/api/plugins/assets/x/y')
+  assert.equal(config.toApiUrl('/api/mcp'), 'https://api.example.com/api/mcp')
 })
 
 test('同源部署下 toApiUrl 逐字不变', async () => {
   const { config } = await load({})
   assert.equal(config.toApiUrl('/api/books'), '/api/books')
-  assert.equal(config.toApiUrl('/api/plugins/assets/x/y'), '/api/plugins/assets/x/y')
+  assert.equal(config.toApiUrl('/api/mcp'), '/api/mcp')
+  assert.equal(config.toApiUrl('/api/mcp?x=1'), '/api/mcp?x=1')
 })
 
 test('API 挂在别的路径前缀下时同样正确', async () => {
@@ -89,61 +90,4 @@ test('API 挂在别的路径前缀下时同样正确', async () => {
 test('已经是绝对地址的原样返回（不二次拼接）', async () => {
   const { config } = await load({ apiBase: 'https://api.example.com/api' })
   assert.equal(config.toApiUrl('https://other.example.com/x'), 'https://other.example.com/x')
-})
-
-test('stripApiRoot 只认本系统的 /api 前缀', async () => {
-  const { config } = await load({})
-  assert.equal(config.stripApiRoot('/api/plugins/assets/x'), '/plugins/assets/x')
-  assert.equal(config.stripApiRoot('https://api.example.com/api/plugins/assets/x'), '/plugins/assets/x')
-  assert.equal(config.stripApiRoot('https://evil.example/index.js'), null)
-  assert.equal(config.stripApiRoot('/other/plugins/assets/x'), null)
-})
-
-test('pathOf 剥掉 origin 与查询串', async () => {
-  const { config } = await load({})
-  assert.equal(config.pathOf('https://api.example.com/api/x?y=1'), '/api/x')
-  assert.equal(config.pathOf('/api/x'), '/api/x')
-})
-
-// ---------------------------------------------------------------------------
-// 插件资产：跨域形态下 URL 要跟着 apiBase 走，但**校验不放宽**
-// ---------------------------------------------------------------------------
-
-const DIGEST = 'a'.repeat(64)
-
-function meta() {
-  return {
-    id: 'com.test.demo', name: 'T', version: '1.0.0', digest: DIGEST,
-    menu: { module: 'extensions', title: '扩展', icon: 'Grid', route: '/plugin/com.test.demo' },
-    entry: `/api/plugins/assets/com.test.demo/${DIGEST}/frontend/index.js`,
-    styles: [`/api/plugins/assets/com.test.demo/${DIGEST}/frontend/style.css`],
-  }
-}
-
-test('跨域形态：插件资产 URL 跟着 apiBase 走', async () => {
-  const { extra } = await load({ apiBase: 'https://api.example.com/api' }, '/src/plugins/manifest.js')
-  const p = extra.validatePlugin(meta())
-  assert.equal(p.entry, `https://api.example.com/api/plugins/assets/com.test.demo/${DIGEST}/frontend/index.js`)
-  assert.equal(p.styles[0], `https://api.example.com/api/plugins/assets/com.test.demo/${DIGEST}/frontend/style.css`)
-})
-
-test('同源形态：插件资产 URL 与从前逐字一致', async () => {
-  const { extra } = await load({}, '/src/plugins/manifest.js')
-  const p = extra.validatePlugin(meta())
-  assert.equal(p.entry, `/api/plugins/assets/com.test.demo/${DIGEST}/frontend/index.js`)
-})
-
-test('跨域形态下，别的源、带查询串、路径穿越**仍然被拒**', async () => {
-  const { extra } = await load({ apiBase: 'https://api.example.com/api' }, '/src/plugins/manifest.js')
-  for (const [name, mutate] of [
-    ['remote', p => { p.entry = 'https://evil.example/index.js' }],
-    ['query', p => { p.entry += '?token=leak' }],
-    ['escape', p => { p.entry = p.entry.replace('index.js', '../backend/main.py') }],
-    ['other_api', p => { p.entry = p.entry.replace('/api/plugins', '/other/plugins') }],
-    ['styles', p => { p.styles = ['https://evil.example/style.css'] }],
-  ]) {
-    const p = meta()
-    mutate(p)
-    assert.throws(() => extra.validatePlugin(p), undefined, `不安全 ${name} 在跨域形态下竟然被放过了`)
-  }
 })

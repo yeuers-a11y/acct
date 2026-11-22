@@ -12,13 +12,11 @@
  *   根因有两条，两条都在这个文件里钉住：
  *
  *   ① **管理端（/system/*）被缓存了，而写操作作废不到它**。
- *      ``canCacheGet()`` 本来就排除了 /api/plugins、/api/auth 这些「必须新鲜」的接口，
- *      但漏了 ``/api/system/plugins`` —— 管理端整个命名空间都落进了缓存。
- *      而 ``invalidationFor()`` 只认业务标签（vouchers/ledger/…），
- *      写到 ``/system/plugins/install`` 只会作废 'audit' 标签的条目，
- *      扩展列表这条的标签是 'resource:plugins' —— **两边对不上**。
- *      于是写完之后读到的还是写之前的值，要等 staleTime（15s）过期才恢复，
- *      而扩展管理页 15 秒轮询一次 → 演练脚本那 30 秒里它根本没机会刷新。
+ *      ``canCacheGet()`` 只排除少数「必须新鲜」的接口，管理端整个命名空间
+ *      一度落进了缓存；而 ``invalidationFor()`` 只认业务标签
+ *      （vouchers/ledger/…），写到管理端的写操作作废不到它 ——
+ *      于是写完之后读到的还是写之前的值，要等 staleTime（15s）过期才恢复。
+ *      当年红的就是这一条：装完扩展，扩展管理页的列表还是空的。
  *
  *   ② **作废（invalidated）和过期（stale）被当成同一件事**。
  *      写操作会把相关条目标记成 invalidated，但读的时候只看了 stale，
@@ -92,17 +90,17 @@ function freshContext() {
 
 console.log('== 管理端（/system/*）：写完立刻读 ==')
 
-await t('装完扩展，扩展列表立刻能读到（当年 CI 红的就是这一条）', async () => {
+await t('建完用户，用户列表立刻能读到', async () => {
   freshContext()
   const be = stubBackend()
   try {
-    await http.get('/system/plugins')
-    await http.post('/system/plugins/install', { name: 'x.cwp' })
-    const after = await http.get('/system/plugins')
+    await http.get('/system/users')
+    await http.post('/system/users', { username: 'u1' })
+    const after = await http.get('/system/users')
     assert.notEqual(after.data.version, 1,
-      '装完扩展读到的还是装之前的列表 —— 界面上仍然是「尚未安装扩展」')
-    assert.ok(be.countGets('/system/plugins') >= 2,
-      '装完之后压根没有重新发请求，读的是缓存里的旧值')
+      '建完用户读到的还是建之前的列表 —— 界面上看不到刚建的那个')
+    assert.ok(be.countGets('/system/users') >= 2,
+      '建完之后压根没有重新发请求，读的是缓存里的旧值')
   } finally { be.restore() }
 })
 
@@ -110,9 +108,9 @@ await t('管理端**不进**应用级缓存（写完不用等 15s 过期才恢�
   freshContext()
   const be = stubBackend()
   try {
-    await http.get('/system/plugins')
-    await http.get('/system/plugins')
-    assert.equal(be.countGets('/system/plugins'), 2,
+    await http.get('/system/users')
+    await http.get('/system/users')
+    assert.equal(be.countGets('/system/users'), 2,
       '/system/* 被缓存了 —— 写操作作废不到它，要等 staleTime 过期才恢复')
   } finally { be.restore() }
 })

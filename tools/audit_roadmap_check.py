@@ -359,8 +359,13 @@ check(6, "备份加密改为 OSS 服务端加密（2026-10-26）—— 客户端
                                 (f"{BB}/service.py", r"server_side_encryption")),
                  flags=re.M))
 
-check(7, "system.py 的 entity_id 改用 sha256 截断到 32 位（§3.21）",
-      ev(f"{BE}/system.py", r"sha256"))
+# 第 7 项原本钉的是「任务开关写审计时 entity_id 用 sha256 截断」。
+# 那个开关路由（``PUT /scheduler/tasks/{plugin_id}/{name}``）随插件平台一起删了
+# （迁移 0063），判据换成**反向**：这条写路径不在了，也就没有超长 entity_id 可写。
+check(7, "system.py 不再有按插件开关任务的写路径（§3.21 的那条 entity_id 无处可写）",
+      ev_removed((f"{BE}/system.py", r"plugin_id"),
+                 present_specs=(("backend/migrations/versions/0063_plugin_platform_removal.py",
+                                 r"ck_scheduled_task_owner"),)))
 
 check(8, "vouchers.py 按约束名区分 IntegrityError（§3.20）",
       ev(f"{BE}/vouchers.py", r"except IntegrityError as"))
@@ -421,8 +426,11 @@ check(17, "前端 VoucherEdit.vue 抽出 payableEntries()，显示与提交同�
 # ============================================================ 第 2 步
 print("\n--- 第 2 步：把「说明白」变成「挡住」 ---")
 
-check(18, "plugins/api.py 写路径挂 require_recent_admin_mfa（§3.2）",
-      ev(f"{BP}/api.py", r"require_recent_admin_mfa"))
+# 第 18 项原本钉插件写接口都挂二次验证。插件写接口整片没了（平台撤掉），
+# 判据换成**反向**：``app/plugins/`` 里不再有写路由要挂这道闸。
+check(18, "插件写接口已随平台撤掉（§3.2 的闸门在 system.py 一侧继续生效）",
+      ev_removed((f"{BP}/api.py", r"require_recent_admin_mfa"),
+                 present_specs=((f"{BE}/system.py", r"require_recent_admin_mfa"),)))
 
 check(19, "api/system.py create_user 挂 require_recent_admin_mfa（§3.2）",
       ev(f"{BE}/system.py", r"require_recent_admin_mfa"))
@@ -612,20 +620,26 @@ check(47, "切账套后的凭证页不再误报上一本账（§3.33）—— �
 # ============================================================ 第 6 步
 print("\n--- 第 6 步：插件隔离模型改造 ---")
 
-check(48, "插件后端代码移到独立进程执行，只经 IPC（§3.1）—— 进程句柄与隔离加载都要在",
-      ev_all((f"{BP}/ipc/host.py", r"class WorkerHandle"),
-             (f"{BP}/loader.py", r"plugin_isolation|_load_isolated")))
+# 第 48/49 项（插件进程隔离、沙箱白名单）在第 3 阶段随整个平台撤掉：
+# 不再有外部代码在宿主里跑，所以这两条护栏的**交付物**就是不存在的插件运行时。
+check(48, "插件 IPC 进程隔离已随平台撤掉（§3.1）—— 不再有 WorkerHandle / 隔离加载",
+      ev_removed((f"{BP}/ipc/host.py", r"class WorkerHandle"),
+                 (f"{BP}/loader.py", r"plugin_isolation|_load_isolated"),
+                 present_specs=(("backend/migrations/versions/0063_plugin_platform_removal.py",
+                                 r"plugin_worker_runtime"),)))
 
-check(49, "（次选）裁剪过的 __builtins__ + 禁止包内非 .py 文件参与 exec —— "
-      "即便走了首选（独立进程），沙箱里这两道也补上了 —— 三处都要在",
-      ev_all((f"{BP}/sandbox.py", r"def _build_restricted_builtins"),
-             (f"{BP}/sandbox.py", r'if target\.suffix != "\.py"'),
-             (f"{BP}/sandbox.py", r'module\.__dict__\["__builtins__"\]')))
+check(49, "（次选）插件沙箱已随平台撤掉 —— __builtins__ 裁剪与非 .py 拦截都不在了",
+      ev_removed((f"{BP}/sandbox.py", r"def _build_restricted_builtins"),
+                 (f"{BP}/sandbox.py", r'if target\.suffix != "\.py"'),
+                 (f"{BP}/sandbox.py", r'module\.__dict__\["__builtins__"\]'),
+                 present_specs=(("backend/migrations/versions/0063_plugin_platform_removal.py",
+                                 r"plugin_registry"),)))
 
-check(50, "scan_policy.py 的模块说明不再声称已闭环那起事故",
-      # 这一项的交付物**就是模块说明本身**（「不再声称闭环」），所以它是
-      # 唯一允许把 docstring 当证据的判据；别的项一律只认可执行代码。
-      ev(f"{BP}/scan_policy.py", r"不要再|不再声称|事故", docstring=True))
+check(50, "0063 的模块说明写明了「降级不恢复数据」（撤平台是单向的）",
+      # 这一项的交付物**就是模块说明本身**，所以它是唯一允许把 docstring
+      # 当证据的判据；别的项一律只认可执行代码。
+      ev("backend/migrations/versions/0063_plugin_platform_removal.py",
+         r"降级不恢复数据", docstring=True))
 
 # ============================================================ 第 7 步
 print("\n--- 第 7 步：把「同一个量只允许有一个权威实现」变成 CI 规则 ---")

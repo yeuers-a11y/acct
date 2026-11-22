@@ -44,16 +44,12 @@ NOW = datetime(2026, 10, 17, 3, 17, tzinfo=timezone.utc)   # 东八区 11:17，�
 
 
 def test_excluded_tables_are_only_operational_state():
-    """排除备份自引用和不可移植的插件运行状态；授权仍然进入 SYSTEM 备份。
+    """排除备份自己的运行记录（自引用）—— 平台表随插件一起没了，别处不排除。
 
-    registry 的 digest、head、表元数据写入 v2 header 并与已安装代码核对，
-    禁止把旧 worker lease、路径、未完成安装事务灌进另一台宿主。
+    插件时代这里还排除了 registry / 安装尝试 / worker 运行状态；这几张表
+    在迁移 0063 里已经删掉，排除清单不该再留一个不存在的表名。
     """
-    assert export_mod.EXCLUDED_TABLES == frozenset({
-        "sys_backup_run", "plugin_registry", "plugin_install_attempt",
-        "plugin_worker_runtime", "plugin_cohort",
-    })
-    assert "plugin_user_access" not in export_mod.EXCLUDED_TABLES
+    assert export_mod.EXCLUDED_TABLES == frozenset({"sys_backup_run"})
 
 
 def test_backup_run_never_appears_in_any_backup():
@@ -1243,6 +1239,18 @@ def become_future(monkeypatch):
     export_mod.VERSION = before_version
 
 
+def _write_v1_archive(monkeypatch, db, book, path):
+    """用 **v1** 写出一份归档。
+
+    程序现在写 v3，不临时把 ``VERSION`` 降回去就没有 v1 归档可验 —— 而这一组
+    用例验的正是「新程序读旧归档」。写完立刻还原，后面的恢复仍按当前版本走。
+    """
+    real = export_mod.VERSION
+    monkeypatch.setattr(export_mod, "VERSION", 1)
+    export_mod.export_book(db, book, path)
+    monkeypatch.setattr(export_mod, "VERSION", real)
+
+
 def _assert_archive_is_v1(path):
     """确认这份归档**真的是 v1**。
 
@@ -1268,7 +1276,7 @@ def test_v1的reader必须永久存在():
 
 
 def test_升到下一个版本之后v1归档仍然可以恢复(db, book, make_voucher, tmp_path,
-                                       become_future):
+                                       become_future, monkeypatch):
     """核心断言：程序往前走一步，历史归档必须原地不受影响。
 
     这条在旧实现下**必然是红的** —— ``!= VERSION`` 会直接拒绝 v1。
@@ -1277,7 +1285,7 @@ def test_升到下一个版本之后v1归档仍然可以恢复(db, book, make_vo
                  cr=[("5001", "8888.88", "收入")])
     db.commit()
     out = tmp_path / "v1.json.gz"
-    export_mod.export_book(db, book, out)          # 先用 v1 写出来
+    _write_v1_archive(monkeypatch, db, book, out)  # 先用 v1 写出来
     _assert_archive_is_v1(out)
     future_version = become_future()               # 写完历史格式后再模拟升级
     assert export_mod.VERSION == future_version
@@ -1288,7 +1296,7 @@ def test_升到下一个版本之后v1归档仍然可以恢复(db, book, make_vo
 
 
 def test_升版本后v1归档能真正灌回数据库(db, book, make_voucher, tmp_path,
-                                         become_future):
+                                         become_future, monkeypatch):
     """不只是 dry_run 通过，是真的灌回去。
 
     dry_run 只走到 :func:`read_snapshot` 之后的列校验；真正灌回还要经过
@@ -1299,7 +1307,7 @@ def test_升版本后v1归档能真正灌回数据库(db, book, make_voucher, tm
                  cr=[("5001", "8888.88", "收入")])
     db.commit()
     out = tmp_path / "v1.json.gz"
-    export_mod.export_book(db, book, out)
+    _write_v1_archive(monkeypatch, db, book, out)
     _assert_archive_is_v1(out)
     become_future()                                # VERSION 从此刻起是 2
     book_id = book.id

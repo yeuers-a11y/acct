@@ -4,10 +4,8 @@ from __future__ import annotations
 
 import argparse
 import os
-import secrets
 import socket
 import sys
-import time
 
 
 def _env_int(name: str, default: int) -> int:
@@ -174,14 +172,6 @@ def launch_command(mode, *, host, port, workers, fd=None):
             '--graceful-timeout', str(graceful_timeout)]
 
 
-def restart_environment(workers):
-    env = os.environ.copy()
-    # Always replace inherited values; generation represents this supervisor lifetime.
-    env.update(CWQ_PLUGIN_GENERATION=secrets.token_hex(32),
-               CWQ_PLUGIN_STARTED_AT=str(time.time_ns()), CWQ_PLUGIN_EXPECTED_WORKERS=str(workers))
-    return env
-
-
 def _enable_tcp_nodelay(fd: int) -> None:
     """在继承来的监听套接字上打开 TCP_NODELAY（socket 激活那条路）。
 
@@ -234,7 +224,7 @@ def main():
                                  workers=workers, fd=args.fd)
     except ValueError as exc:
         parser.error(str(exc))
-    os.execvpe(command[0], command, restart_environment(workers))
+    os.execvpe(command[0], command, os.environ.copy())
 
 
 if __name__ == '__main__':

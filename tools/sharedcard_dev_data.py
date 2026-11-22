@@ -121,14 +121,14 @@ SHIFT_FOREIGN_KEYS = {
     "entry": {"subject_id": "subject"},
 }
 
-PLUGIN_TABLES = [
-    "plugin_275b391c351a_card",
-    "plugin_275b391c351a_member",
-    "plugin_275b391c351a_rule",
-    "plugin_275b391c351a_stmt",
-    "plugin_275b391c351a_row",
-    "plugin_275b391c351a_alloc",
-    "plugin_275b391c351a_recon",
+SHAREDCARD_TABLES = [
+    "sharedcard_card",
+    "sharedcard_member",
+    "sharedcard_rule",
+    "sharedcard_stmt",
+    "sharedcard_row",
+    "sharedcard_alloc",
+    "sharedcard_recon",
 ]
 
 HOST_TABLES = ["book", "book_year", "subject", "period", "period_opening", "voucher", "entry"]
@@ -144,7 +144,7 @@ GRANT_TABLES = ["sys_user_book"]
 SKIP_COLUMNS = {"sys_user_book": ("id",)}
 
 #: 顺序有讲究：先父后子，外键才不会在导入中途找不到人。
-IMPORT_ORDER = HOST_TABLES + PLUGIN_TABLES + GRANT_TABLES
+IMPORT_ORDER = HOST_TABLES + SHAREDCARD_TABLES + GRANT_TABLES
 
 #: 各表在生产侧要搬哪些行。
 def where_clause(table: str) -> str:
@@ -156,13 +156,13 @@ def where_clause(table: str) -> str:
     if table == "sys_user_book":
         # 只搬管理员（user_id=1）对这些账套的授权 —— 本机调试用的就是管理员。
         return f"user_id = 1 AND book_id IN ({books})"
-    if table in ("plugin_275b391c351a_card", "plugin_275b391c351a_rule"):
+    if table in ("sharedcard_card", "sharedcard_rule"):
         return "TRUE"
-    if table == "plugin_275b391c351a_row":
+    if table == "sharedcard_row":
         # 流水行表**没有 card_id**（只有 stmt_id）—— 它靠对账单挂到卡上。
-        return ("stmt_id IN (SELECT id FROM plugin_275b391c351a_stmt "
-                "WHERE card_id IN (SELECT id FROM plugin_275b391c351a_card))")
-    return "card_id IN (SELECT id FROM plugin_275b391c351a_card)"
+        return ("stmt_id IN (SELECT id FROM sharedcard_stmt "
+                "WHERE card_id IN (SELECT id FROM sharedcard_card))")
+    return "card_id IN (SELECT id FROM sharedcard_card)"
 
 
 def shifted(column: str) -> str:
@@ -250,16 +250,16 @@ def clear_imported_scope(local) -> list[str]:
             cur.execute(sql)
             done.append(f"删{label} {cur.rowcount} 行")
         # 插件自有表**先删**：它们的外键指着账套（book_id），账套还在时删不掉。
-        card_scope = "card_id IN (SELECT id FROM plugin_275b391c351a_card)"
+        card_scope = "card_id IN (SELECT id FROM sharedcard_card)"
         for table in ("alloc", "row", "stmt", "member", "rule", "recon"):
             if table == "row":
-                cur.execute("DELETE FROM plugin_275b391c351a_row WHERE "
-                            "stmt_id IN (SELECT id FROM plugin_275b391c351a_stmt WHERE "
+                cur.execute("DELETE FROM sharedcard_row WHERE "
+                            "stmt_id IN (SELECT id FROM sharedcard_stmt WHERE "
                             + card_scope + ")")
             else:
-                cur.execute(f"DELETE FROM plugin_275b391c351a_{table} WHERE " + card_scope)
+                cur.execute(f"DELETE FROM sharedcard_{table} WHERE " + card_scope)
             done.append(f"删插件表 {table} {cur.rowcount} 行")
-        cur.execute("DELETE FROM plugin_275b391c351a_card")
+        cur.execute("DELETE FROM sharedcard_card")
         done.append(f"删插件表 card {cur.rowcount} 行")
         cur.execute(f"DELETE FROM book WHERE id IN ({books})")
         done.append(f"删账套 {cur.rowcount} 本")
@@ -275,10 +275,10 @@ def cmd_import(args) -> int:
     with psycopg.connect(database_url) as local:
         missing = missing_tables(local)
         if missing:
-            print("本机 dev 库还没有插件的表（插件没装上去）：")
+            print("本机 dev 库还没有共享卡的表（迁移没跑到 0061）：")
             for name in missing:
                 print(f"  - {name}")
-            print("先装插件（tools/install_plugin_local.py），再来搬数据。")
+            print("先跑 alembic upgrade head，再来搬数据。")
             return 3
         if args.replace:
             print("== 清掉上一次搬进来的那一批")
@@ -317,9 +317,9 @@ def missing_tables(local) -> list[str]:
     with local.cursor() as cur:
         cur.execute(
             "SELECT table_name FROM information_schema.tables "
-            "WHERE table_schema='public' AND table_name = ANY(%s)", (PLUGIN_TABLES,))
+            "WHERE table_schema='public' AND table_name = ANY(%s)", (SHAREDCARD_TABLES,))
         present = {row[0] for row in cur.fetchall()}
-    return [t for t in PLUGIN_TABLES if t not in present]
+    return [t for t in SHAREDCARD_TABLES if t not in present]
 
 
 def order_parents_first(table: str, columns: list[str], rows: list[list[str]]) -> list[list[str]]:

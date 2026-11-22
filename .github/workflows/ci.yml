@@ -18,14 +18,13 @@
 #      以后谁想用 -k 悄悄把范围收窄，这一步会先红。
 # 想改这三处，请连带在 PR 描述里说清楚理由。
 #
-# 七条 job：
+# 六条 job：
 #   docs             —— 架构文档：目录锚点（真 github-slugger）+ 段号引用契约
 #   backend          —— 全量 pytest（PostgreSQL 服务 + 真实 pg_dump/psql）
 #   frontend         —— node --test 与 vite build
 #   docker           —— 镜像必须真的构建得出来，且 alembic.ini / migrations/ 在镜像里
 #   deploy           —— 发布脚本沙箱演练（deploy/tests/test_deploy.sh）
-#   plugin-browser   —— 生产构建/CSP、签名安装、两 worker 重启、用户授权闭环
-#   build-artifacts  —— 出部署产物；依赖 backend、frontend、plugin-browser 全部成功
+#   build-artifacts  —— 出部署产物；依赖 backend、frontend 全部成功
 
 name: CI
 
@@ -566,82 +565,6 @@ jobs:
         working-directory: frontend
         run: npm run build
 
-  # 独立数据库、临时签名密钥、生产构建/CSP，实际重启两 worker。
-  plugin-browser:
-    name: 签名插件安装与授权浏览器演练
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    services:
-      postgres:
-        image: postgres:16
-        env:
-          POSTGRES_USER: cwq
-          POSTGRES_PASSWORD: cwq123
-          POSTGRES_DB: cwq_plugin_browser_test
-        ports:
-          - '5432:5432'
-        options: >-
-          --health-cmd "pg_isready -U cwq"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
-    env:
-      CWQ_PLUGIN_E2E_DATABASE_URL: postgresql+psycopg://cwq:cwq123@127.0.0.1:5432/cwq_plugin_browser_test
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
-        with:
-          python-version: '3.11'
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        with:
-          node-version: '22'
-      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
-        with:
-          version: '10'
-      - name: 安装锁定依赖与 Chromium
-        run: |
-          python -m pip install --require-hashes -r backend/requirements-dev.lock
-          npm ci
-          pnpm --dir frontend install --frozen-lockfile
-          npx playwright install --with-deps chromium
-      # 共享卡的 backend/main.py 与 frontend/index.js 是**构建产物**，连同生成物
-      # 一起入了库。这道闸门保证它们**没有漂移** —— 也就是「入库的那份」与
-      # 「tools/ 里那些源现在组装出来的那份」逐字相同。
-      #
-      # **为什么连跑两次**：一次只证明「构建出来的等于入库的」；两次才连**幂等**
-      # 一起证明（第二次若又改了字节，第一次的产物就不是稳定的）。
-      #
-      # **为什么放在这场演练之前**：这场演练装的是**真的那个 .cwp**，而它是从
-      # ``plugins/com.cwq.sharedcard`` 打包出来的 —— 生成物漂了，演练验的就是
-      # 一份与源不一致的构件，验了等于没验。
-      - name: 插件源码已入库，且构建产物没有漂移
-        run: |
-          # 源码必须真的**受追踪**。只查 working tree 是不够的：被 gitignore
-          # 的目录在干净 checkout 里是空的，那道「逐字一致」会平凡地通过。
-          test -n "$(git ls-files plugins/com.cwq.periodic plugins/com.cwq.sharedcard)" \
-            || { echo "::error::插件源码没有被 git 追踪"; exit 1; }
-          python3 tools/build_sharedcard_plugin.py
-          python3 tools/build_sharedcard_plugin.py
-          # --porcelain 把「被改了」与「多出来的新文件」都算上：
-          # 只看 git diff 会漏掉构建新写出来的文件。
-          status=$(git status --porcelain -- plugins/com.cwq.sharedcard)
-          if [ -n "$status" ]; then
-            echo "::error::共享卡插件的构建产物与入库版本不一致："
-            echo "$status"
-            exit 1
-          fi
-      - name: 构建并执行真实浏览器演练
-        run: |
-          pnpm --dir frontend build
-          python backend/scripts/plugin_e2e.py
-      - name: 保留浏览器截图
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: plugin-browser-screenshots
-          path: output/playwright/
-          if-no-files-found: warn
-
   # ------------------------------------------------------------------ 镜像
   docker:
     name: 镜像能构建且迁移文件在镜像里
@@ -665,7 +588,7 @@ jobs:
           # 闸门本身也要能算出 head
           docker run --rm --entrypoint alembic cwq-api:ci heads \
             || { echo "❌ 镜像里 alembic 算不出 head"; exit 1; }
-          docker run --rm --entrypoint python cwq-api:ci -c "import os; from pathlib import Path; from app.core.config import settings; assert os.geteuid() != 0; assert os.access('/app/data/plugins', os.W_OK); assert Path('/app/scripts/start_server.py').is_file(); assert not settings.plugin_enabled"
+          docker run --rm --entrypoint python cwq-api:ci -c "import os; from pathlib import Path; assert os.geteuid() != 0; assert os.access('/app/data', os.W_OK); assert Path('/app/scripts/start_server.py').is_file()"
           docker image inspect cwq-api:ci --format '{{json .Config}}' | python -c "import json, sys; c=json.load(sys.stdin); assert '/app/data' in c['Volumes']; assert 'scripts/start_server.py' in ' '.join(c['Cmd'])"
           echo "✅ 迁移、非 root 运行目录、持久化卷与 supervisor 入口均有效"
 
@@ -767,7 +690,7 @@ jobs:
   #
   # **「测试闸门」没有被削弱，只是换了位置。** deploy.sh 原来的第一条铁律是
   # 「先跑测试再切流量」。现在这个闸门由 `needs:` 承担：本 job 必须等
-  # backend、frontend 与 plugin-browser 都成功才会跑，所以**产物存在即代表后端全量
+  # backend 与 frontend 都成功才会跑，所以**产物存在即代表后端全量
   # pytest、前端测试/构建和真实插件浏览器演练都过了**。生产机「能不能取到产物」就是新的闸门 ——
   # 取不到就不会重启服务。
   #
@@ -777,7 +700,7 @@ jobs:
   build-artifacts:
     name: 构建可部署产物
     runs-on: ubuntu-latest
-    needs: [backend, frontend, plugin-browser]
+    needs: [backend, frontend]
 
     # **产物目录是 job 级的。**
     #

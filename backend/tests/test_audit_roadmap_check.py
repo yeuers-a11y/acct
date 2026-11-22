@@ -243,8 +243,8 @@ def test_字符串里的井号不算注释(tmp_path):
     允许 docstring 作证据的项）就会平白变红。
     """
     root = _fake_audit_repo(tmp_path, {
-        "backend/app/plugins/scan_policy.py":
-            'NOTE = "# 不要再把它当闭环"\n',
+        "backend/migrations/versions/0063_plugin_platform_removal.py":
+            'NOTE = "# 降级不恢复数据"\n',
     })
     code, out = _run(root)
     line = _item_line(out, "50")
@@ -256,8 +256,8 @@ def test_字符串里的井号不算注释(tmp_path):
 def test_纯注释仍然不算证据(tmp_path):
     """给第 50 项开了 docstring 口子，但**注释**依旧不算证据 —— 全注释 ⇒ FAIL。"""
     root = _fake_audit_repo(tmp_path, {
-        "backend/app/plugins/scan_policy.py":
-            "# 不要再把它当闭环（这句只是注释，不是交付物）\n",
+        "backend/migrations/versions/0063_plugin_platform_removal.py":
+            "# 降级不恢复数据（这句只是注释，不是交付物）\n",
     })
     code, out = _run(root)
     line = _item_line(out, "50")

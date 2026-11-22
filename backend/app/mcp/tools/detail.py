@@ -2242,9 +2242,9 @@ def _shared_card_of_subject(tc, book_id: int, subject_id: int):
     if not code:
         return None
     try:
-        from app.mcp.tools.sharedcard import _call
+        from app.mcp.tools.sharedcard import cards_of
 
-        cards = _call("/cards").get("cards") or []
+        cards = cards_of(tc)
     except (McpForbiddenError, McpInternalError, McpNotFoundError, McpNotSupportedError):
         return None
     for card in cards:
@@ -2363,22 +2363,22 @@ def get_fund_line(
             raise McpBadRequest("资金卡 id 无效；请从 list_fund_sources 获取") from exc
         if from_date or to_date:
             raise McpBadRequest("共享卡查询请使用 month；from_date / to_date 仅用于普通账套账户")
-        from app.mcp.tools.sharedcard import _call
+        from app.mcp.tools.sharedcard import fund_line_of
 
         current_page, size = clamp_page(page), clamp_page_size(page_size)
-        route = f"/cards/{int(card_id)}/fund-line"
-        payload = _call(route, {"month": month, "page": current_page, "page_size": size})
+        payload = fund_line_of(tc, int(card_id), month=month,
+                               page=current_page, page_size=size)
         size = int(payload.get("page_size") or size)
         if order == "desc":
-            # 插件按正序分页；取倒序页对应的至多两页，再反转，不重算余额。
+            # 按正序分页；取倒序页对应的至多两页，再反转，不重算余额。
             total = int(payload.get("total") or 0)
             start, stop = max(0, total - current_page * size), max(0, total - (current_page - 1) * size)
             descending_rows = []
             if stop > start:
                 first_page, last_page = start // size + 1, (stop - 1) // size + 1
                 for ascending_page in range(first_page, last_page + 1):
-                    segment = payload if ascending_page == current_page else _call(
-                        route, {"month": month, "page": ascending_page, "page_size": size})
+                    segment = payload if ascending_page == current_page else fund_line_of(
+                        tc, int(card_id), month=month, page=ascending_page, page_size=size)
                     descending_rows.extend(segment.get("rows") or [])
                 descending_rows = descending_rows[start % size:start % size + stop - start][::-1]
             payload = dict(payload, rows=descending_rows, page=current_page, page_size=size)
@@ -2401,8 +2401,8 @@ def get_fund_line(
         chain_issues = list(chain.get("issues") or [])
         issue_views, broken_count, unverifiable_count = _shared_chain_issues(
             chain_issues, rows)
-        # 插件可能把 issues 截断成前 50 条；**完整条数**以它给的
-        # issue_count 为准，不能用截断后的长度冒充。
+        # issues 可能被截断成前 50 条；**完整条数**以 issue_count 为准，
+        # 不能用截断后的长度冒充。
         issue_total = int(chain.get("issue_count") or len(chain_issues))
         chain_status = "BROKEN" if broken_count else ("OK" if chain.get("ok") else "UNVERIFIABLE")
         members = payload.get("members") or []
@@ -2412,11 +2412,11 @@ def get_fund_line(
             "reconciled 仅表示该笔进入有效人工核对组，不表示余额对平或凭证已记账；"
             "false 表示当前未在有效组内，不能据此推断历史上从未核对。",
             "余额与去重在整条资金线上计算，分页只影响 rows；共享卡按 month 过滤。",
-            "共享卡归创建者所有，插件授权和卡归属均由共享卡服务校验。",
+            "共享卡归创建者所有，授权与卡归属均由共享卡服务校验。",
         ]
         if issue_total > len(chain_issues):
             notes.append(
-                f"插件只回传前 {len(chain_issues)} 条链异常，"
+                f"只回传了前 {len(chain_issues)} 条链异常，"
                 f"issue_count={issue_total} 是完整条数；"
                 f"broken_count / unverifiable_count 只按已回传的异常统计。")
         return envelope(
@@ -2825,9 +2825,9 @@ def list_fund_sources(ctx: Context, book_id: BookId) -> FundSourceListResult:
     cards = []
     cards_unavailable = False
     try:
-        from app.mcp.tools.sharedcard import _call
+        from app.mcp.tools.sharedcard import cards_of
 
-        cards = _call("/cards").get("cards") or []
+        cards = cards_of(tc)
     except (McpForbiddenError, McpInternalError, McpNotFoundError, McpNotSupportedError):
         cards_unavailable = True
 
@@ -2889,18 +2889,12 @@ def list_fund_sources(ctx: Context, book_id: BookId) -> FundSourceListResult:
     ]
     for card in hit_cards:
         members = enabled_members(card)
-        # **共享卡的对账单状态宿主侧拿得到**：插件的 ``/cards`` 每张卡带
-        # ``summary``（最近一份对账单的摘要），它为空就是这张卡一份对账单
-        # 都没有 —— 不用让 agent 逐卡补查。
-        summary = card.get("summary")
-        if summary is None:
-            # **旧插件不回这个字段**：这时不能判「未导入」（那是编造），
-            # 只能承认没统计，并在 notes 里说清去哪儿查。
-            has_statement = None
-            statement_note = "插件未提供对账单状态"
-        else:
-            has_statement = bool(summary.get("statement_id"))
-            statement_note = "已导入对账单" if has_statement else "未导入对账单"
+        # 共享卡的对账单状态宿主侧拿得到：卡列表里每张卡带 ``summary``
+        # （最近一份对账单的摘要），它为空就是这张卡一份对账单都没有 ——
+        # 不用让 agent 逐卡补查。
+        summary = card.get("summary") or {}
+        has_statement = bool(summary.get("statement_id"))
+        statement_note = "已导入对账单" if has_statement else "未导入对账单"
         sources.append({
             "id": f"shared_card:{card.get('id')}", "kind": "SHARED_CARD",
             "name": card.get("name") or "", "bank_name": card.get("bank_name") or "",
@@ -2912,16 +2906,9 @@ def list_fund_sources(ctx: Context, book_id: BookId) -> FundSourceListResult:
             "members": members,
         })
     if cards_unavailable:
-        # **不是「名下没有卡」**：插件没启用/没授权时也走这条 —— 说成
+        # **不是「名下没有卡」**：没授权或共享卡取数失败时也走这条 —— 说成
         # 「没有卡」会让 agent 以为这个账套的银行账户就这么多。
         notes.append("共享卡对账功能未启用或当前账号不可用；本次只列出了这本账的普通账户。")
-    if any(source["kind"] == "SHARED_CARD" and source["has_statement"] is None
-           for source in sources):
-        # **别让 null 让人猜**：没统计就说没统计，并指路去哪查。
-        notes.append(
-            "共享卡条目的 has_statement 是 null：当前插件版本没有给出这张卡"
-            "的对账单状态（不代表没导入过）—— 用 get_fund_line(shared_card:卡 id) "
-            "查这张卡。")
 
     sources.sort(key=lambda item: (item["kind"], item["name"], item["id"]))
     tc.count(len(sources))

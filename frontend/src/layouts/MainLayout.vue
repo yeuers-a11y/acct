@@ -172,7 +172,8 @@ import { prefetchRouteChunk } from '@/utils/routePrefetch'
 import { bookSelectOptions, pushTap, resetTaps } from '@/utils/bookListSlot'
 import { FOREGROUND_REFRESH_EVENT } from '@/composables/useForegroundRefresh'
 import { useDataVersionWatch } from '@/composables/useDataVersionWatch'
-import { pluginEntries } from '@/plugins/runtime'
+import { periodicAccess } from '@/periodic/api'
+import { sharedcardAccess } from '@/sharedcard/api'
 import MfaReauthDialog from '@/components/MfaReauthDialog.vue'
 import PageSkeleton from '@/components/PageSkeleton.vue'
 import queryCache from '@/data/queryCache'
@@ -262,7 +263,12 @@ const stopQueryTracking = queryCache.subscribeAll((event) => {
   }
 })
 
-const nav = computed(() => visibleNav(store.isAdmin, pluginEntries.value))
+// **共享卡 / 周期记账的授权**：侧栏里那两项只给被授权的人看 —— 从前那是
+// 插件 manifest 按用户下发的副作用，内化之后由宿主自己问一句。
+// 问不到就当没有（拿不到授权就不摆菜单），页面本身另有后端那道 404。
+const grants = ref({ sharedcard: false, periodic: false })
+
+const nav = computed(() => visibleNav(store.isAdmin, grants.value))
 
 /** 侧栏那棵树的分类层：分类 → 模块（模块里再挂它自己的菜单项）。 */
 const navGroups = computed(() => navTree(nav.value))
@@ -278,7 +284,7 @@ const topModules = computed(() => {
   return out
 })
 
-// 宿主页面按账套/期间重新取数；插件保留自己选择的目标账套和未保存预览。
+// 宿主页面按账套/期间重新取数。
 //
 // **期初余额页例外**：它的口径是**年度**，跟月份无关。所以它的 key 用年度
 // 而不是期间 —— 否则顶栏切一下月份就重挂整页，用户刚录了一半的数直接没了，
@@ -288,7 +294,6 @@ const topModules = computed(() => {
 // 页面自己按当前账套/期间重新取数。这是「刷新」在本应用里的实现方式，
 // 不是整页 reload（理由见 refreshView 的注释）。
 const viewKey = computed(() => {
-  if (route.meta.pluginId) return `plugin-${route.meta.pluginId}`
   const scope = route.name === 'openings' ? store.currentYear : store.periodId
   return `${route.name}-${store.bookId}-${scope}-${refreshKey.value}`
 })
@@ -578,6 +583,10 @@ watch(
 onMounted(() => {
   // 上下文快照已经能让壳层立即渲染；权威 bootstrap 在后台完成。
   void store.bootstrap().catch(() => {})
+  // 共享卡 / 周期记账的授权各问一次就好 —— 它们是**管理员逐个给**的，
+  // 不随账套/期间变化。
+  void sharedcardAccess().then((r) => { grants.value = { ...grants.value, sharedcard: !!r?.granted } }).catch(() => {})
+  void periodicAccess().then((r) => { grants.value = { ...grants.value, periodic: !!r?.granted } }).catch(() => {})
   window.addEventListener('focus', refreshReadOnlyRoute)
   document.addEventListener('visibilitychange', onVisibilityChange)
 })

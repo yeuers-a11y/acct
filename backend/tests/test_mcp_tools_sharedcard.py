@@ -2,14 +2,16 @@
 
 **这一组用例盯的是三件事**
 
-1. **AI 真的能拿到那两条线** —— 不是拿一份快照凑数，而是**从插件那里读回来**的
+1. **AI 真的能拿到那两条线** —— 不是拿一份快照凑数，而是从共享卡那里读回来的
    真数据（银行侧按银行时间、账面侧带每笔之后的余额）。
 2. **口径没走样** —— 金额是字符串、余额在整条线上算、账面侧未记账的分录也在
    线上、两侧的「不能直接相减」写进了 ``notes[]``。
 3. **看不见别人的卡** —— MCP 令牌绑的是**用户**，共享卡归创建它的账号所有；
    另一个用户的令牌读这张卡，读到的应当是「不存在」，而不是别人的流水。
 
-插件包是从**磁盘上的真实目录**打包的 —— 测的必须是将要装到用户机器上的那一份。
+**共享卡已经内化进宿主**（从前是插件）：这组用例不再安装任何插件包 ——
+MCP 工具直接读宿主自己的 :mod:`app.sharedcard.service`，授权落在
+``sharedcard_access`` 那张表上。
 """
 from __future__ import annotations
 
@@ -33,42 +35,15 @@ from app.models.system import UserBook
 from app.mcp.asgi import PRINCIPAL_KEY
 from app.mcp.auth import McpPrincipal
 from app.mcp.tools import detail, sharedcard
-from app.plugins.errors import PluginError
+from app.sharedcard import service
 from tests.conftest import build_voucher_factory
 from tests.mcp_helpers import error_of
-from tests.plugin_fixtures import plugin_env
-from tests.plugin_helpers import package
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
-PLUGIN_DIR = REPO / "plugins" / "com.cwq.sharedcard"
 FIXTURES = REPO / "backend" / "tests" / "fixtures" / "statements"
 
 #: 用哪份真实银行样例：5 行，收入支出都有，不是 PDF（不依赖 OCR 夹具）。
 SAMPLE = "cmbc_xlsx.xlsx"
-
-# **源码入库了**（2026-11-05 起 ``plugins/com.cwq.sharedcard/`` 受 git 追踪）。
-# 于是「源码不在」不再是「本机环境差异」，而是**仓库坏了** —— 所以这里**硬失败**，
-# 不再跳过。
-#:
-#: **为什么不再跳过**：这组用例是 MCP 那一侧唯一能证明「AI 真的读得到那两条线」
-#: 的地方。源码缺失时整份跳过，等于 CI 里这块能力**零覆盖**，而 CI 依然全绿。
-if not PLUGIN_DIR.is_dir():
-    pytest.fail(
-        "共享卡插件源码不在仓库里：plugins/com.cwq.sharedcard 受 git 追踪，"
-        "缺失说明 .gitignore 或工作区出了问题 —— 硬失败，不跳过。",
-        pytrace=False, allow_module_level=True)
-
-
-def _plugin_files():
-    files = {}
-    for path in sorted(PLUGIN_DIR.rglob("*")):
-        if not path.is_file() or "__pycache__" in path.parts:
-            continue
-        relative = str(path.relative_to(PLUGIN_DIR))
-        if relative == "plugin.json":
-            continue
-        files[relative] = path.read_bytes()
-    return files
 
 
 def _json(response):
@@ -77,25 +52,16 @@ def _json(response):
 
 
 @pytest.fixture
-def shared(plugin_env, client, auth, admin_user):
-    """把**磁盘上那份**共享卡插件装上并加载。"""
-    build, restart = plugin_env
-    real = json.loads((PLUGIN_DIR / "plugin.json").read_text(encoding="utf-8"))
+def shared(db, admin_user):
+    """共享卡的路由前缀，并给这个账号开通共享卡授权。
 
-    def edit(manifest):
-        for key in ("format_version", "id", "name", "version", "api_version", "description",
-                    "permissions", "access", "contributes", "hooks", "tasks", "tables"):
-            if key in real:
-                manifest[key] = real[key]
+    从前这一步是「把磁盘上那份插件装上、按插件 id 授权、重启运行时」；
+    内化之后授权就是 ``sharedcard_access`` 里的一行。
+    """
+    from app.sharedcard.access import grant_sharedcard_access
 
-    raw, manifest, _keys, _private = build(plugin_id=real["id"], files=_plugin_files(), edit=edit)
-    response = client.post("/api/system/plugins/install",
-                           files={"file": ("sharedcard.cwp", raw)}, headers=auth)
-    assert response.status_code == 200, response.text
-    assert client.put(f"/api/system/plugins/{real['id']}/users", headers=auth,
-                      json={"user_ids": [admin_user.id]}).status_code == 200
-    restart()
-    return f"/api/plugins/{real['id']}"
+    grant_sharedcard_access(db, admin_user.id, granted_by=admin_user.id)
+    return "/api/sharedcard"
 
 
 @pytest.fixture
@@ -286,33 +252,19 @@ def test_没有对账单的卡也能读账面明细账(shared, client, auth, ctx
     assert any("没有可读的对账单流水" in note for note in body["notes"]), body["notes"]
 
 
-def test_旧插件不回bank_available时不说银行侧是空的(ctx, monkeypatch):
-    """2.4.x / 2.5.0 插件不返回 ``bank_available`` —— 缺键不等于银行侧为空。
-
-    宿主允许的最低插件版本仍是 2.4.0，那些插件照样能回这条路由、只是不带
-    这个字段。用 ``not payload.get(...)`` 判会把「没这个字段」当成「空的」，
-    对本来有对账单的卡说假话。
-    """
-    payload = {"card": {"id": 1}, "members": [], "periods": [], "bridges": [],
-               "summary": {"chain_ok": True}, "issues": [], "rows": [],
-               "page": 1, "page_size": 50, "total": 0}
-    monkeypatch.setattr(sharedcard, "_call", lambda *a, **k: payload)
-    body = _call(sharedcard.get_shared_card_ledger_line, ctx=ctx, card_id=1)
-    assert body["bank_available"] is True, body
-    assert not any("没有可读的对账单流水" in note for note in body["notes"]), body["notes"]
-
-
 def test_读别人的卡读不到(db, shared, client, auth, ctx, admin_user, plain_user,
                           books2, cash_subjects):
     """**共享卡归创建它的账号所有** —— 另一个用户的令牌读它，读到的应当是「不存在」。
 
     两种「读不到」要分开验：
 
-    1. **没有插件授权** ⇒ 插件本身不可用（宿主那道闸）；
-    2. **有插件授权、但卡不是他的** ⇒ 卡不存在（归属那道闸）。
+    1. **没有共享卡授权** ⇒ 共享卡本身不可用（宿主那道闸）；
+    2. **有共享卡授权、但卡不是他的** ⇒ 卡不存在（归属那道闸）。
 
     第 2 条才是「共享卡私有」这件事本身 —— 第 1 条与它无关。
     """
+    from app.sharedcard.access import grant_sharedcard_access
+
     card_id = _card_with_members(shared, client, auth, cash_subjects)
     _upload(shared, client, auth, card_id)
 
@@ -323,15 +275,13 @@ def test_读别人的卡读不到(db, shared, client, auth, ctx, admin_user, pla
     db.add(UserBook(user_id=plain_user.id, book_id=books2[0].id, role="VIEWER"))
     db.commit()
 
-    # 1) 没有插件授权时，清单仍返回用户有权查看的普通账户，并注明共享卡不可用。
+    # 1) 没有共享卡授权时，清单仍返回用户有权查看的普通账户，并注明共享卡不可用。
     ungranted = _call(detail.list_fund_sources, ctx=other_ctx, book_id=books2[0].id)
     assert any("共享卡对账功能未启用或当前账号不可用" in note for note in ungranted["notes"]), ungranted
     assert f"shared_card:{card_id}" not in [item["id"] for item in ungranted["sources"]]
 
-    # 2) 给了插件授权之后，他能进插件了 —— 但**这张卡不是他的**。
-    granted = client.put("/api/system/plugins/com.cwq.sharedcard/users", headers=auth,
-                         json={"user_ids": [admin_user.id, plain_user.id]})
-    assert granted.status_code == 200, granted.text
+    # 2) 给了共享卡授权之后，他能用了 —— 但**这张卡不是他的**。
+    grant_sharedcard_access(db, plain_user.id, granted_by=admin_user.id)
 
     body = _call(detail.list_fund_sources, ctx=other_ctx, book_id=books2[0].id)
     assert f"shared_card:{card_id}" not in [source["id"] for source in body["sources"]], body
@@ -447,7 +397,7 @@ def test_reconciled只认有效的核对组(核对组素材, shared, client, aut
     assert all(row["reconciled"] is False for row in ledger["rows"]), ledger["rows"]
 
 
-def test_账面侧的说明说清reconciled与银行侧用哪个工具(ctx, monkeypatch):
+def test_账面侧的说明说清reconciled与银行侧用哪个工具(shared, ctx, monkeypatch):
     """**说明要点名实际的工具** —— 别写「共享卡对账工具」这种泛称。
 
     账面侧的银行对家是 ``get_fund_line(source_id="shared_card:<卡 id>")``；
@@ -456,7 +406,7 @@ def test_账面侧的说明说清reconciled与银行侧用哪个工具(ctx, monk
     payload = {"card": {"id": 1}, "members": [], "periods": [], "bridges": [],
                "summary": {"chain_ok": True}, "issues": [], "rows": [],
                "page": 1, "page_size": 50, "total": 0}
-    monkeypatch.setattr(sharedcard, "_call", lambda *a, **k: payload)
+    monkeypatch.setattr(service, "ledger_line", lambda *a, **k: payload)
     body = _call(sharedcard.get_shared_card_ledger_line, ctx=ctx, card_id=1)
     assert any("get_fund_line" in note for note in body["notes"]), body["notes"]
     # reconciled 的口径写在说明里：核对组，不是余额对平。
@@ -467,12 +417,11 @@ def test_账面侧的说明说清reconciled与银行侧用哪个工具(ctx, monk
 @pytest.mark.parametrize("bank_available, 说没有可读对账单", [
     (False, True), (True, False), (None, False),
 ])
-def test_没有可读对账单这句话只在银行侧为空时说(ctx, monkeypatch,
+def test_没有可读对账单这句话只在银行侧为空时说(shared, ctx, monkeypatch,
                                               bank_available, 说没有可读对账单):
     """**「没有可读的对账单」只在银行侧真的为空时说**。
 
-    旧版插件（2.4.x / 2.5.0）根本不回 ``bank_available`` 这个键 —— 缺键是
-    「不知道」，不是「空的」，不能当成后者说出去。
+    缺键是「不知道」，不是「空的」—— 不能当成后者说出去。
 
     这条只钉**条件与措辞**，不改条件本身（条件是对的）。
     """
@@ -481,7 +430,7 @@ def test_没有可读对账单这句话只在银行侧为空时说(ctx, monkeypa
                "page": 1, "page_size": 50, "total": 0}
     if bank_available is not None:
         payload["bank_available"] = bank_available
-    monkeypatch.setattr(sharedcard, "_call", lambda *a, **k: payload)
+    monkeypatch.setattr(service, "ledger_line", lambda *a, **k: payload)
     body = _call(sharedcard.get_shared_card_ledger_line, ctx=ctx, card_id=1)
     said = [note for note in body["notes"] if "没有可读的对账单流水" in note]
     assert bool(said) is 说没有可读对账单, body["notes"]
@@ -565,17 +514,6 @@ def test_按凭证号查必须给账套(核对组素材, ctx):
         ctx=ctx, card_id=核对组素材["card_id"], voucher_no="记-0002")
     error = error_of(result)
     assert error["code"] == "bad_request", error
-
-
-def test_旧插件没有关联路由时返回not_supported(ctx, monkeypatch):
-    """关联路由是 2.9.9 才有的 —— 旧插件上只说「not_supported」，别装成空结果。"""
-
-    def unavailable(*args, **kwargs):
-        raise PluginError("PLUGIN_CAPABILITY_UNAVAILABLE", "请升级到 2.9.9", 503)
-
-    monkeypatch.setattr(sharedcard, "call_plugin_route", unavailable)
-    error = error_of(sharedcard.get_shared_card_voucher_links(ctx=ctx, card_id=1))
-    assert error["code"] == "not_supported", error
 
 
 # --------------------------------------------------------------------------- 建立关联

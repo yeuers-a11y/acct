@@ -72,7 +72,7 @@ COPY migrations ./migrations
 RUN groupadd --gid 10001 cwq \
  && useradd --uid 10001 --gid cwq --no-create-home \
             --home-dir /nonexistent --shell /usr/sbin/nologin cwq \
- && mkdir -p /app/data/plugins /app/logs \
+ && mkdir -p /app/data /app/logs \
  && chown -R cwq:cwq /app/data /app/logs
 VOLUME ["/app/data"]
 USER cwq

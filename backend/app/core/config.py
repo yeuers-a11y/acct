@@ -18,7 +18,7 @@ import re
 from functools import lru_cache
 from pathlib import Path
 
-from pydantic import field_validator, model_validator
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from app.core.escape_hatches import APP_SIDE_ESCAPE_HATCHES, APP_SIDE_ESCAPE_HATCH_FIXES
@@ -51,11 +51,6 @@ PROD_FORBIDDEN_LOG_LEVELS = ("DEBUG",)
 #
 # 这份清单只有一处 —— 配置校验、加载器分流、文档都从这里取值，
 # 免得「配置里写了一个开关，加载器只认其中两个值」这种分叉。
-ISOLATION_OFF = "off"       # 进程内执行（现状）
-ISOLATION_SHADOW = "shadow" # 进程内执行 + worker 比对声明（只报告差异）
-ISOLATION_ON = "on"         # 只在 worker 进程里执行，宿主经 IPC 派活
-PLUGIN_ISOLATION_MODES = (ISOLATION_OFF, ISOLATION_SHADOW, ISOLATION_ON)
-
 # JWT 签名算法白名单（审计 P2-11）。
 #
 # ``jwt_algorithm`` 是 ``.env`` 里能改的项，而 ``validate_production_settings``
@@ -179,12 +174,13 @@ class Settings(BaseSettings):
     # 每进程 7 条是**数出来的**，不是拍的：
     #   · 4 条 —— 调度 tick 的 4 路 claim（``MAX_PARALLEL_CLAIMS``），
     #     跑在同一个 worker 里（``api/scheduler.py`` 的 BackgroundTask）；
-    #   · 1 条 —— 插件心跳线程（``app/plugins/loader.py`` → ``workers.py``
-    #     的 ``_heartbeat``），它跑在 worker 进程里，**共用这一个池**；
     #   · 1~2 条 —— 用户请求。uvicorn 的同步 endpoint 走线程池，
     #     所以一个 worker 里可以有多个请求同时在飞（实测生产流量
     #     中位数 1 请求/分钟、峰值 653 请求/分钟，并发极低）。
-    # 4 + 1 + 2 = 7，余量留给偶发的租约续期线程。
+    # 4 + 2 = 6，余量留给偶发的后台任务。
+    #
+    # （2026-11-22 插件平台撤掉之后少了一条：从前还有一个插件心跳线程
+    # 共用这个池，它随平台一起没了。）
     #
     # 预算：4 × (4 + 3) = 28，加其它进程预留 4 = 32 ≤ 37
     # （PG 侧 40 − 3 个超级用户预留），余 5 槽。
@@ -564,48 +560,14 @@ class Settings(BaseSettings):
     # 但人上传完忘了点确认的批次会一直在）。见 importer.purge_stale_batches。
     import_batch_ttl_days: int = 7
 
-    # 插件是管理员信任的进程内代码；默认关闭。密钥为 key_id -> raw Ed25519 公钥的 base64 JSON。
-    # 插件业务导入资源（与插件代码包容量分开）。一批所有文件合计仍受 import_max_bytes 限制。
-    plugin_import_max_files: int = 20
-    plugin_import_max_pending: int = 50
-    plugin_import_storage_max_bytes: int = 1024 * 1024 * 1024  # 每账套原文件留存总量
-    plugin_import_retention_days: int = 30  # 已提交文件和完整预览；保留摘要和结果
-
-    plugin_enabled: bool = False
-    plugin_root: str = "data/plugins"
-    plugin_trusted_keys: str = "{}"
-    plugin_revoked_keys: str = ""
-    plugin_historical_keys: str = ""
-    plugin_max_bytes: int = 20 * 1024 * 1024
-    plugin_max_unzipped_bytes: int = 100 * 1024 * 1024
-    plugin_max_file_bytes: int = 10 * 1024 * 1024
-    plugin_max_files: int = 512
-    plugin_disk_quota_bytes: int = 1024 * 1024 * 1024
-    plugin_lease_seconds: int = 30
-    plugin_heartbeat_seconds: int = 5
-
-    # 插件后端代码的**隔离模型**（§7 第 6 步第 48 项）。
-    #
-    # off    —— 现状：插件代码在宿主进程里跑（进程内加固那一层，见第 49 项）。
-    # shadow —— 插件代码**仍然**在宿主进程里跑，但额外起一个 worker 进程
-    #           把同一份代码再跑一遍，逐条比对两边的声明；差异只报告，
-    #           不改变任何对外行为。这是切到 on 之前的观测期。
-    # on     —— 插件代码**只在 worker 进程里跑**；宿主按 worker 报上来的声明
-    #           重建 FastAPI 路由，业务请求经 Unix socket 派到 worker。
-    #
-    # 默认 off：切过去会改变插件的执行位置（多一次 IPC、并发被串行化），
-    # 这类变更不该由一次升级悄悄带上线。
-    plugin_isolation: str = "off"
-
     # ------------------------------------------------ MCP 只读数据服务
     #
     # 给外部 AI agent（Claude Desktop / Cherry Studio / Dify / 自研 client）
     # 一个查询账套数据的入口。**只读**：工具集里不存在写工具，令牌自身也只有
     # 读语义（见 app/mcp/auth.py 与 app/mcp/tools/）。
     #
-    # 默认**开**。与 ``plugin_enabled`` 默认关相反，理由是二者的信任模型
-    # 不同：插件是「管理员信任的进程内代码」，装上就跑在系统里；MCP 服务
-    # 在主应用内、只有只读工具、要令牌才能进 —— 它的暴露面是「谁能拿到
+    # 默认**开**。MCP 服务在主应用内、只有只读工具、要令牌才能进 ——
+    # 它的暴露面是「谁能拿到
     # 令牌」，而那件事由令牌生命周期与审计管着，不靠一个总开关兜底。
     # 要彻底关掉外部接入，把 MCP_ENABLED=false 配上，并把已签发的令牌吊销。
     mcp_enabled: bool = True
@@ -752,7 +714,7 @@ class Settings(BaseSettings):
     #
     # 为什么默认关而不是像 ``mcp_enabled`` 那样默认开：这一面会让 AI 起草
     # **账务变更**。哪怕最终要人点确认，它也是一个全新的写路径 —— 新写路径
-    # 默认关闭、显式灰度，是本仓一贯的分寸（对照 ``plugin_enabled``）。
+    # 默认关闭、显式灰度，是本仓一贯的分寸。
     mcp_write_proposals_enabled: bool = False
 
     # 第二阶段（账务变更动作）的功能开关。**默认关**，与首期开关分开：
@@ -776,7 +738,7 @@ class Settings(BaseSettings):
     # 口径：报表改动不需要二次审批）。
     # 报表模板就是「这张账怎么算账」的定义 —— 改错了，资产负债表会照常渲染，
     # 只是数字错了。新写路径默认关闭、显式灰度，是本仓一贯的分寸
-    # （对照 ``plugin_enabled`` / ``mcp_write_proposals_enabled``）。
+    # （对照 ``mcp_write_proposals_enabled``）。
     #
     # **紧急总开关 ``mcp_proposals_kill_switch`` 也管这里**：那是一个
     # 「停掉 MCP 全部写入」的开关，只停提案不停报表改动，就不是总开关了。
@@ -1051,24 +1013,6 @@ class Settings(BaseSettings):
     # 聚合实测 51.5ms）。**这不是全量访问日志** —— 全量会让日志平时没人看。
     # 设成 0 等于全量（不推荐）；设得很大等于关掉。
     slow_request_ms: int = 500
-
-    @model_validator(mode="after")
-    def _check_plugin_limits(self):
-        limits = (self.plugin_max_bytes, self.plugin_max_unzipped_bytes,
-                  self.plugin_max_file_bytes, self.plugin_max_files, self.plugin_disk_quota_bytes,
-                  self.plugin_import_max_files, self.plugin_import_max_pending,
-                  self.plugin_import_storage_max_bytes, self.plugin_import_retention_days)
-        if any(value <= 0 for value in limits):
-            raise ValueError("PLUGIN 配额和文件数量必须大于 0")
-        if self.plugin_max_file_bytes > self.plugin_max_unzipped_bytes:
-            raise ValueError("PLUGIN_MAX_FILE_BYTES 不能超过解压总上限")
-        if not 1 <= self.plugin_heartbeat_seconds * 3 <= self.plugin_lease_seconds <= 3600:
-            raise ValueError("插件 lease 必须至少为 heartbeat 的三倍，且不超过 3600 秒")
-        if not self.plugin_root.strip():
-            raise ValueError("PLUGIN_ROOT 不能为空")
-        if self.plugin_isolation not in PLUGIN_ISOLATION_MODES:
-            raise ValueError("PLUGIN_ISOLATION 只能是 off / shadow / on 之一")
-        return self
 
     @field_validator("log_level")
     @classmethod

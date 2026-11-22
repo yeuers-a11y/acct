@@ -2,7 +2,7 @@
 
 > 面向中小企业财务人员的在线会计系统。
 >
-> 一套账从期初建账、凭证记账、月末结转损益、期末结账，一路走到总账、明细账、资产负债表与利润表，全链路在同一个系统里闭环；在此之上提供受信任插件扩展，以及给外部 AI 用的 MCP 财务数据服务（查询只读；改账走待审提案，免验证的账务动作直接执行；报表模板可直接改）。
+> 一套账从期初建账、凭证记账、月末结转损益、期末结账，一路走到总账、明细账、资产负债表与利润表，全链路在同一个系统里闭环；在此之上提供共享卡对账与周期记账两个横向能力，以及给外部 AI 用的 MCP 财务数据服务（查询只读；改账走待审提案，免验证的账务动作直接执行；报表模板可直接改）。
 
 ---
 
@@ -15,14 +15,13 @@
 - [仓库结构](#五仓库结构)
 - [HTTP API](#六http-api)
 - [配置](#七配置)
-- [插件系统](#八插件系统)
-- [MCP 财务数据服务](#九mcp-财务数据服务)
-- [计划任务](#十计划任务)
-- [测试](#十一测试)
-- [CI](#十二ci)
-- [部署](#十三部署)
-- [桌面客户端](#十四桌面客户端)
-- [文档索引](#十五文档索引)
+- [MCP 财务数据服务](#八mcp-财务数据服务)
+- [计划任务](#九计划任务)
+- [测试](#十测试)
+- [CI](#十一ci)
+- [部署](#十二部署)
+- [桌面客户端](#十三桌面客户端)
+- [文档索引](#十四文档索引)
 
 ---
 
@@ -60,7 +59,6 @@
 | 报表模板 | 用友 UFO 5.10 / 8.00 的 `.rep` / `.rbk` 模板迁移 |
 | 发票 | PDF 批量上传 → 文本层提取（可选 OCR）→ 字段解析 → 生成凭证草稿 |
 | 银行对账单 | Excel / 网页版 / CSV / PDF 上传 → 流水行 → 一张流水一张凭证；命中流水的发票自动切到对应银行账户 |
-| 插件 | 插件自己的导入通道，走宿主统一的上传与审批流程 |
 
 ### 流水对账
 
@@ -91,8 +89,9 @@
 | **二次验证** | 管理员邮箱 MFA：验证、轮询、重发、重新认证 |
 | **数据安全** | 账套数据导出 → gzip → SHA256 → 阿里云 OSS，按日/周档位保留。制品的**静态加密由 OSS 服务端加密（SSE）承担**（桶上的默认加密规则，2026-10-26 起本项目不再在客户端加密）；SHA256 只是**校验和**，不提供机密性。**发票 PDF 与对账单原件也进备份**：它们按内容寻址存在一个原件池里（`{prefix}/blobs/{sha256}`），同一份原件一辈子只占一份空间 —— 备份跑多少次都不涨 OSS 额度 |
 | **邮件通知** | SMTP 事件通知，带发送频率限制 |
-| **计划任务** | 外部 cron 驱动，租约领取 + 咨询锁，支持插件注册自己的周期任务 |
-| **插件扩展** | 受信任插件：自带后端接口、前端页面、数据表、账套级配置、hook、定时任务 |
+| **计划任务** | 外部 cron 驱动，租约领取 + 咨询锁；系统任务含 OSS 备份与周期记账每日扫描 |
+| **共享卡对账** | 一个银行账户被多本账共用：银行侧连续资金线 × 各成员账套的账面明细，人工确认后成组核对，允许容缺 |
+| **周期记账** | 每个账套的每月固定支出规则与跨期摊销计划，按月生成凭证；结账时补记漏月 |
 | **MCP 服务** | 14 个查询工具 + 3 个提案工具 + 2 个报表工具 + 2 个对账关联工具（共 21 个）；要身份验证的动作 AI 不能替人确认，免身份验证的账务动作由它直接执行；报表模板改动直接落库（不生成提案） |
 
 ---
@@ -105,7 +104,6 @@
 | 后端 | FastAPI + SQLAlchemy 2.0 声明式（`Mapped[]`）+ Pydantic Settings |
 | 数据库 | PostgreSQL 16 + Alembic（35 个迁移版本） |
 | 认证 | JWT Bearer + `pbkdf2_sha256` 口令散列 + 可选管理员 MFA |
-| 插件 | 自研 SDK（`API_VERSION = 1.2.0`），Ed25519 全包签名 |
 | AI 集成 | MCP 2.3（Streamable HTTP，查询 + 待审提案） |
 | 桌面端 | PyInstaller 打包的 Windows 壳，零第三方运行时依赖 |
 
@@ -177,7 +175,6 @@ cd backend && .venv/bin/python scripts/seed_demo.py
 - **预检在进程起来之前。** schema 版本对不上、数据库连不上，直接报错退出，不留一个「端口在监听但没人应答」的僵尸进程。
 - **启动成功以探到应答为准。** 探不到就清理、返回非零，绝不打印「好了」。
 - **停是 TERM → 等 → KILL 整个进程组。** uvicorn `--reload` 的 reloader 父进程阻塞在 `os_waitpid` 时，单发 SIGTERM 杀不掉。
-- **开了插件就不热重载。** `PLUGIN_ENABLED` 为真时改走 `scripts/start_server.py`（supervisor），因为插件的 worker 屏障依赖启动代号，`--reload` 每次重载都换 worker，屏障永远凑不齐。改后端代码就 `./dev.sh stop && ./dev.sh`。
 
 ---
 
@@ -218,9 +215,6 @@ npm test         # node --test tests/*.test.mjs
 ### 其他
 
 ```bash
-# 插件状态检查（等待 worker 屏障）
-cd backend && .venv/bin/python scripts/plugin_status.py --wait 30
-
 # 计划任务看门狗
 cd backend && .venv/bin/python scripts/scheduler_watchdog.py
 
@@ -243,11 +237,7 @@ cd backend && .venv/bin/python scripts/backup_to_oss.py --restore-files /tmp/boo
 #    退出码：0 全过 / 1 有项目 FAIL（这一条已经接进 CI 的 backend job）
 python3 tools/audit_roadmap_check.py
 
-# ② 插件沙箱的四条复核主张：不成立 = 0；--mutate 加跑变异证明
-#    （把防线改回旧行为，确认对应用例会红）
-python3 tools/audit_plugin_sandbox_recheck.py --mutate
-
-# ③ 上线前的存量数据体检（**只读**，读 .env 里那个库）
+# ② 上线前的存量数据体检（**只读**，读 .env 里那个库）
 #    退出码：0 通过 / 2 阻断（重复分录行号，不能上线）/ 3 提示 / 1 体检自己没跑成
 cd backend && .venv/bin/python scripts/data_health_check.py
 ```
@@ -267,7 +257,6 @@ cd backend && .venv/bin/python scripts/data_health_check.py
 │   │   ├── printing/         打印模板、Excel 生成、预览适配
 │   │   ├── invoice/          发票解析、OCR、存储
 │   │   ├── bankstatement/    银行对账单解析（容器 / 网格 / 语义三层）、台账、流水制证
-│   │   ├── plugins/          插件加载、安装、签名、权限、hook、worker
 │   │   ├── mcp/              MCP 查询与待审提案工具
 │   │   ├── scheduler/        计划任务调度
 │   │   ├── backup/           备份、保留策略、OSS 客户端
@@ -275,8 +264,8 @@ cd backend && .venv/bin/python scripts/data_health_check.py
 │   │   ├── seed/             内置报表、用友 422 科目表、凭证号
 │   │   ├── models/           SQLAlchemy 模型
 │   │   └── core/             配置、数据库、鉴权、锁定、schema 版本、审计
-│   ├── migrations/           Alembic 迁移（41 版）
-│   ├── scripts/              初始化、播种、备份、预检、supervisor、插件工具
+│   ├── migrations/           Alembic 迁移（63 版）
+│   ├── scripts/              初始化、播种、备份、预检、supervisor
 │   └── tests/                pytest 用例
 ├── frontend/                 Vue 3 前端
 │   └── src/
@@ -286,16 +275,12 @@ cd backend && .venv/bin/python scripts/data_health_check.py
 │       ├── stores/           Pinia（session / tabs）
 │       ├── composables/      组合式逻辑
 │       ├── api/              接口封装
-│       ├── utils/            金额、纸张、打印模板、拼音搜索等
-│       └── plugins/          插件前端运行时
-├── plugins/                  内置插件源码（民宿报销的源码仍在库外）
-│   ├── com.cwq.periodic/     周期记账
-│   └── com.cwq.sharedcard/   共享卡对账
+│       └── utils/            金额、纸张、打印模板、拼音搜索等
 ├── deploy/                   发布脚本、systemd 单元、nginx 配置、CDN 部署指南
 ├── tools/
 │   ├── uitest/               Playwright 一次性 UI 探测脚本（不是回归测试）
 │   └── desktop-shell/        Windows 桌面壳
-├── docs/                     插件文档、模板导入样例
+├── docs/                     设计文档与整改记录
 ├── dev.sh                    开发环境一键脚本
 └── ARCHITECTURE.md           架构说明（细节级，长文档）
 ```
@@ -311,7 +296,6 @@ cd backend && .venv/bin/python scripts/data_health_check.py
 | `/api/auth` | 登录、注册、`/me`、改密码、MFA（verify / poll / resend / reauth） |
 | `/api/system` | 用户与账套授权、审计日志、MFA、登录防护、注册开关、OCR、邮件通知、备份、计划任务 |
 | `/api/system/mcp-tokens` | MCP 令牌签发 / 轮换 / 吊销 |
-| `/api/system/plugins`、`/api/plugins/*` | 插件安装、启用、升级、卸载、用户授权、清单与资产 |
 | `/api/books` | 账套、初始化、期初余额、期间、结转损益、结账 / 反结账、年度结转 |
 | `/api/books/{book_id}/subjects` | 科目树、扁平列表、常用科目、增改删、科目导入 |
 | `/api/books/{book_id}/vouchers` | 凭证增删改查、记账 / 反记账、批量删除、整理、导入、拆分、期间检查 |
@@ -324,6 +308,7 @@ cd backend && .venv/bin/python scripts/data_health_check.py
 | `/api/scheduler/tick` | 外部 cron 触发入口（HMAC 密钥校验） |
 | `/api/mcp` | MCP 查询与提案服务（Streamable HTTP，stateless；无确认工具） |
 | `/api/books/{id}/mcp-proposals` | 本人提案列表、双栏详情、Web 密码确认及驳回 |
+| `/api/sharedcard`、`/api/periodic` | 共享卡对账、周期记账：逐功能授权，未授权的用户一律 404 |
 | `/api/health`、`/api/ready` | 存活 / 就绪探针 |
 
 **接口文档在生产环境默认关闭** —— `/openapi.json` 不是一张无害的静态图，它是一份完整的路由表加每个字段的约束，等于主动告诉未授权方「这个系统有哪些入口、各自要什么」。开发环境可用 `/docs` 查看。
@@ -334,14 +319,13 @@ cd backend && .venv/bin/python scripts/data_health_check.py
 
 ## 七、配置
 
-配置来自环境变量与 `backend/.env`，完整清单见 `.env.example`（125 个键）。按类别摘录：
+配置来自环境变量与 `backend/.env`，完整清单见 `.env.example`（108 个键）。按类别摘录：
 
 | 类别 | 关键变量 |
 | --- | --- |
 | 运行环境 | `APP_ENV`（dev / prod）、`LOG_LEVEL`、`DATABASE_URL`、`DB_POOL_*` |
 | 认证 | `JWT_SECRET`、`JWT_ALGORITHM`、`ACCESS_TOKEN_MINUTES`（0 = 登录状态不限时）、`ADMIN_TOKEN_MINUTES` |
 | 登录防护 | `LOGIN_MAX_FAILURES`、`LOGIN_LOCK_MINUTES`、`LOGIN_LOCK_MAX_MINUTES`、`LOGIN_IP_*`、`TRUSTED_PROXIES` |
-| 插件 | `PLUGIN_ENABLED`、`PLUGIN_ROOT`、`PLUGIN_TRUSTED_KEYS`、`PLUGIN_REVOKED_KEYS`、`PLUGIN_MAX_*`、`PLUGIN_LEASE_SECONDS`、`PLUGIN_ISOLATION` |
 | 导入与发票 | `IMPORT_MAX_BYTES`、`IMPORT_MAX_VOUCHERS`、`INVOICE_STORAGE_DIR`、`INVOICE_OCR_*` |
 | 通知与 MFA | `SMTP_*`、`NOTIFY_*`、`ADMIN_MFA_*` |
 | 备份 | `OSS_*`、`BACKUP_ENABLED`、`BACKUP_KEEP_DAILY_DAYS`、`BACKUP_KEEP_WEEKLY_DAYS` |
@@ -354,70 +338,7 @@ cd backend && .venv/bin/python scripts/data_health_check.py
 
 ---
 
-## 八、插件系统
-
-### 契约
-
-当前公开契约为 **SDK 1.2.0 / CWP 1**。
-
-| 部件 | 必需 | 用途 |
-| --- | --- | --- |
-| `plugin.json` | 是 | 声明身份、兼容的 SDK 版本、权限、入口、菜单、数据表 |
-| `backend/main.py` | 是 | 导出 `register(registrar, ctx)`，注册自己的接口与 hook |
-| `frontend/index.js` | 否 | 导出接收 `host` 的组件工厂 |
-| `migrations/versions/*.py` | 按需 | 创建或升级自己的数据表 |
-| `frontend/style.css` 等 | 按需 | 前端静态资源，必须随包签名 |
-
-源码目录用于开发，`.cwp` 是上传格式。签名工具根据源目录生成文件清单与签名字段，**源目录里的 `plugin.json` 不要手工填 `files` 和 `signature`**。
-
-### 权限
-
-10 项白名单：`ledger:read`、`book:read`、`book:write`、`subject:read`、`voucher:write`、`plugin_data:rw`、`audit:write`、`settings:rw`、`upload:read`、`import:rw`。
-
-插件不复制宿主的登录逻辑，也不直接操作宿主数据库 —— 它拿到的 `ctx` 是一个窄 SDK：只返回已序列化的结果，复用宿主的账套、角色与凭证护栏。过滤 DSL 不允许拼 SQL。
-
-数据表名强制 `plugin_<hash>_` 前缀，`scope` 分 `book`（账套级）与 `global`。
-
-### 安装与信任
-
-`.cwp` 包必须通过 Ed25519 签名，签名密钥在 `PLUGIN_TRUSTED_KEYS` 里。安装时**与加载时**各做一次静态扫描（import 白名单 + 能力面判定），**插件不能引入 `mcp` / `fastmcp`** —— MCP 是主应用内建模块，不是插件形态。
-
-> **信任边界要说清楚（别把签名当成了"代码无害"的证明）。**
->
-> 签名只证明「这个包来自持有 trusted key 的一方」，**不证明包内代码无害** —— 所以静态扫描是独立的第二道闸，它拒掉的是「拿到宿主能力」的写法：非白名单模块、内建能力名（`eval` / `exec` / `open` / `__import__`，**换别名同样拒**）、双下划线名字（`__builtins__` / `__loader__` / `__spec__` / `__dict__` 等，它们能把内建能力重新拿回来）。
->
-> 但扫描**不是沙箱**：插件代码在宿主 worker 进程内执行，没有进程隔离。**插件被攻陷或供应链投毒时，它能读到的就是宿主能读到的一切**（含 `.env` 里的凭据）。因此「只安装管理员信任的插件」是这套机制的前提，静态扫描是**防手滑**的那一层，不是**防投毒**的那一层。
-
-多 worker 部署下插件有 **worker 屏障**：所有 worker 必须携带同一个启动代号就绪，缺一个就 fail-closed（503）。主服务活着不代表插件可用。
-
-### Hook 与任务
-
-- **Hook**：目前只有 `on_period_close`（期间结账后触发）。
-- **任务**：`plugin.json` 的 `tasks` 支持 `interval` 与 `cron` 两种调度。
-
-### 内置插件
-
-| 插件 | 版本 | 源码入库 | 做什么 |
-| --- | --- | --- | --- |
-| `com.cwq.periodic` 周期记账 | 1.6.0 | 是 | 为每个账套维护每月固定支出的规则（日期、分录、科目、摘要、金额），按月生成凭证。可手动执行；宿主每日扫描当月自动生成，结账时补记漏掉的月份。**另含跨期摊销计划**：一笔总额分 N 期，每期一张摊销凭证，期数与尾差自动算清，已摊金额从台账现算 |
-| `com.cwq.sharedcard` 共享卡对账 | 2.9.11 | 是 | 一张卡被多个账套共用时的对账：接续多份对账单得到银行侧连续资金线，按各成员账套登记科目连出账面侧逐笔余额，候选匹配后由人确认归属；**允许容缺对应**，两侧差额不等也能先连，差额原因随组保存并在核对记录里显示；**容缺只标记流水侧已对上，账面那头的凭证继续留在待核对列表**，补到的流水接回原来那一组、差额随之缩小；同额重复分录逐条保留真实 ID（摘要不同也按行号各发一个），净额调账组单独标注；**支持不选流水的账面互抵**（一借一贷、借贷合计相等）；**分录侧按净额算**——民宿调账分录可与真实付款同组、反向抵掉一部分，银行只认领差额。**卡归创建它的账号所有**；两条线与候选经 MCP 开放给 AI 查（只读）；**没有对账单的卡也能按期间直接导出账面明细账，MCP 也读得到它的账面明细账**；导出流水明细与流水对账页共用同一份资金线工作簿；流水与凭证的关联（已记录的人工核对组，一对多、多对多）可经 MCP 双向查询；同一份对账单可以再传，重复流水按行忽略，卡上已有这一期就只留一份 |
-| `com.cwq.reimburse` 民宿报销 | 1.4.0 | 否（只在开发机工作区） | 上传门店报销明细工作簿，按表页名关联账套、关键词映射科目，整批生成凭证。科目规则全账套共用一份，少数账套科目不一样时可单独覆盖；贷方摘要与凭证备注取规则页的「摘要模板」 |
-
-**交付方式对三个插件都一样**：「本机源码 → 私有密钥签名 → `.cwp` 上传生产」。
-签名私钥不在仓库里，仓库里那份源码**不能**替代签名构件去发布。
-
-**为什么两个插件的源码进了仓库**：原先整目录被 gitignore 排除，理由是「宿主构建、
-测试、CI、部署与文档都不引用该目录」—— 这句话后来不成立了：后端与前端的插件
-用例、以及 CI 里那场浏览器演练，都在**真实插件源码**上跑，而源码缺失时它们是
-**整段跳过**的（干净 checkout 也就是 CI 里等于零覆盖）。入库把这片覆盖补回来。
-
-共享卡的 `backend/main.py` 与 `frontend/index.js` 是**构建产物**（由
-`tools/build_sharedcard_plugin.py` 组装），连同生成物一起入库；漂移由 CI 那道
-「构建产物与入库版本逐字一致」的闸门挡住。
-
----
-
-## 九、MCP 财务数据服务
+## 八、MCP 财务数据服务
 
 挂载在 `/api/mcp`，Streamable HTTP（stateless），供外部 AI agent 查账及提出待审修改。
 
@@ -493,7 +414,7 @@ notes 里会写明「预计余额 / 草稿口径的预计报表」，别当定�
 报表跨账套要求 `period_code` 与内置 `template_code`（账套内的 `period_id` /
 `template_id` 各本各不相同，跨账套传它们会直接报错）；`book_ids` 只作用于它涉及的
 附加账套，列表去重后只剩锚点时就按单账套处理，返回体与不传完全一致。
-共享卡能力未部署或不支持时返回中文 `not_supported`，不暴露内部插件版本要求；
+共享卡数据缺失时返回中文 `not_supported`，不暴露内部实现细节；
 业务错误同时以结构化回执和相同 JSON 文本返回，兼容只读文本的客户端。
 账套有自定义报表模板时，`accounting_context.templates` 会把它排在内置模板前面，
 并优先返回自定义模板的 `template_id`。
@@ -516,7 +437,7 @@ MCP 服务连接时会直接提供工具选择、参数契约、数据口径和�
 
 ---
 
-## 十、计划任务
+## 九、计划任务
 
 由外部 cron 每分钟调 `/api/scheduler/tick` 驱动（HMAC 触发密钥校验，成功返回 202）。
 
@@ -527,15 +448,13 @@ MCP 服务连接时会直接提供工具选择、参数契约、数据口径和�
 | 任务 | 调度 | 做什么 |
 | --- | --- | --- |
 | `oss_backup` | `47 3 * * *` | 逐账套导出 → gzip → SHA256 → 传 OSS → 按档位清理。单账套失败不阻断，全灭则非零退出 |
-| `plugin_import_cleanup` | 每 60 分钟 | 清理过期的插件导入批次 |
-
-插件任务由各自的 `plugin.json` 声明，宿主按当前有效授权逐用户执行。
+| `periodic_monthly_posting` | `17 7 * * *` | 周期记账每日扫描：按规则与摊销计划补生成当月凭证（结账时的漏月由结账流程补记） |
 
 看门狗 `scripts/scheduler_watchdog.py` 每 15 分钟检查任务是否漏跑，异常时告警邮件。
 
 ---
 
-## 十一、测试
+## 十、测试
 
 ### 后端
 
@@ -555,15 +474,15 @@ cd backend
 cd frontend && npm test
 ```
 
-用 Node 内置 test runner（`node --test`），没有 vitest / jest。覆盖金额格、账簿、插件、路由、标签页、打印等。
+用 Node 内置 test runner（`node --test`），没有 vitest / jest。覆盖金额格、账簿、路由、标签页、打印等。
 
 ### UI 探测
 
-`tools/uitest/` 下约 40 个 Playwright 脚本（`ui_voucher.mjs`、`ui_print_tpl.mjs`、`plugin_e2e.mjs` 等）用于看真实界面状态。**它们是一次性探针，不是回归测试，不进 CI。** 正式前端回归测试在 `frontend/tests/`。
+`tools/uitest/` 下约 50 个 Playwright 脚本（`ui_voucher.mjs`、`ui_print_tpl.mjs` 等）用于看真实界面状态。**它们是一次性探针，不是回归测试，不进 CI。** 正式前端回归测试在 `frontend/tests/`。
 
 ---
 
-## 十二、CI
+## 十一、CI
 
 `.github/workflows/ci.yml` 六条 job：
 
@@ -573,7 +492,7 @@ cd frontend && npm test
 | `frontend` | `node --test` 与 `vite build` |
 | `docker` | 镜像必须真的构建得出来，且 `alembic.ini` / `migrations/` 在镜像里 |
 | `deploy` | 发布脚本沙箱演练 |
-| `plugin-browser` | 生产构建 / CSP、签名安装、两个 worker 重启、用户授权闭环 |
+| `docs` | 架构文档必须与重建脚本输出一致，目录锚点与段号引用契约成立 |
 | `build-artifacts` | 出部署产物，依赖上面全部成功 |
 
 `pg_dump` 必须与 `postgres:16` 同主版本，否则转储会带版本特有参数 —— CI 里显式装了 `postgresql-client-16` 并校验 `pg_dump` / `psql` 的实际版本。
@@ -582,7 +501,7 @@ cd frontend && npm test
 
 ---
 
-## 十三、部署
+## 十二、部署
 
 ### 架构
 
@@ -709,7 +628,7 @@ cd frontend && npm test
 4. **配 Cache Rule**（Caching → Cache Rules；多条命中时**靠后的一条赢**，
    这几条互斥，顺序随意）：
    - `/api/*` → **Bypass cache**（缓存住业务响应 = 把一个人的数据发给另一个人；
-     这一条同时挡住了插件资产被缓存一年，以及 `.xlsx` 导出被缓存 120 分钟）；
+     这一条同时挡住了 `.xlsx` 导出被缓存 120 分钟）；
    - `/runtime-config.js` → **Bypass cache**（它决定「API 在哪」，
      缓存住了就是「改了配置不生效」）；
    - `/assets/*` → **Eligible for cache**，Edge TTL 选「有 cache-control 就按它来，
@@ -849,7 +768,7 @@ CWQ_CDN_UPLOAD=1   # 发布时把 dist/assets/ 传到 OSS
 节点只回源一次，带宽已经省下来了。
 
 ---
-## 十四、桌面客户端
+## 十三、桌面客户端
 
 `tools/desktop-shell/` 把线上站点包成一个独立窗口的 Windows 程序（`CWQ.exe`）。
 
@@ -864,20 +783,12 @@ CWQ_CDN_UPLOAD=1   # 发布时把 dist/assets/ 传到 OSS
 
 ---
 
-## 十五、文档索引
+## 十四、文档索引
 
 | 文档 | 内容 |
 | --- | --- |
 | [`ARCHITECTURE.md`](ARCHITECTURE.md) | 架构细节（很长，按模块逐层展开） |
 | [`deploy/cloudflare.md`](deploy/cloudflare.md) | **部署到 CDN（Cloudflare 形态）**：缓存规则、必关开关、真实 IP 还原、已知限制 |
 | [`deploy/esa-mtls.md`](deploy/esa-mtls.md) | **阿里云 ESA 回源双向校验（mTLS）**：源站侧配置、控制台步骤、切换与回滚、真实 IP 还原、实测结论 |
-| [`docs/plugin-overview.md`](docs/plugin-overview.md) | 插件开发总览与快速开始 |
-| [`docs/plugin-spec.md`](docs/plugin-spec.md) | 插件清单、权限、运行时参考 |
-| [`docs/plugin-guide.md`](docs/plugin-guide.md) | 插件开发指南 |
-| [`docs/plugin-data.md`](docs/plugin-data.md) | 插件数据与表约定 |
-| [`docs/plugin-risk.md`](docs/plugin-risk.md) | 插件安全模型与风险 |
-| [`docs/plugin-verification.md`](docs/plugin-verification.md) | 签名与验证 |
-| [`docs/plugin-troubleshooting.md`](docs/plugin-troubleshooting.md) | 插件排障 |
-| [`docs/plugin-roadmap.md`](docs/plugin-roadmap.md) | 插件路线图 |
 | [`tools/desktop-shell/README.md`](tools/desktop-shell/README.md) | 桌面壳说明 |
 | [`tools/uitest/README.md`](tools/uitest/README.md) | UI 探测脚本说明 |

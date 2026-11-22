@@ -531,8 +531,6 @@ def test_会计护栏触发器确实装上了(db):
         "trg_opening_guard",
         # 触发器改写行时也刷新 updated_at（P2-09）
         "trg_updated_at",
-        # SDK 1.1 宿主导入批次的更新时间戳（迁移 0027）
-        "trg_plugin_import_touch",
         # 应用级计划任务的更新时间戳（迁移 0028）
         "trg_scheduled_task_touch",
         # 管理员二次验证挑战的更新时间戳（迁移 0030）

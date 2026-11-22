@@ -27,7 +27,7 @@
 
 用法（生产机上跑，先备份）::
 
-    pg_dump -d cwq -t plugin_275b391c351a_recon > /root/recon_before.sql
+    pg_dump -d cwq -t sharedcard_recon > /root/recon_before.sql
     python tools/sharedcard_fix_split_entries.py          # dry-run
     python tools/sharedcard_fix_split_entries.py --apply
 
@@ -40,7 +40,7 @@ import argparse
 import json
 import os
 
-RECON = "plugin_275b391c351a_recon"
+RECON = "sharedcard_recon"
 CARD_ID = 3
 
 # 旧 id → 真实 id（上一轮 SQL 换过的那批）

@@ -3,9 +3,9 @@
  *
  * 后端 `app/core/deps.py::normalize_role` 早就把 `role` 归一成
  * `strip().upper()` 再比；前端原来在 `stores/session.js`、
- * `utils/printTemplate.js`、`plugins/runtime.js` 各写了一份字面量比较，
- * 其中两份不归一。库里存在 `'owner'` / `'OWNER '` 这类历史行时，
- * 同一个合法 OWNER 在界面上被挡、直接调接口却被放行 —— 见审查 F51。
+ * `utils/printTemplate.js` 各写了一份字面量比较，且都没有归一。库里存在
+ * `'owner'` / `'OWNER '` 这类历史行时，同一个合法 OWNER 在界面上被挡、
+ * 直接调接口却被放行 —— 见审查 F51。
  *
  * 只保留这一份比较口径：其余地方一律 `normalizeRole` / `isWritableRole`。
  * 归一规则必须与后端逐字一致，否则前后端又会在脏数据上分叉。

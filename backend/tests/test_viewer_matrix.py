@@ -70,6 +70,13 @@ _EXEMPT_EXACT = {
     "/api/books/{book_id}/mcp-proposals/{proposal_id}/reject",
 }
 _EXEMPT_PREFIXES = ("/api/auth/", "/api/system/")
+# 共享卡与周期记账是**内化进宿主的整块功能**：路由由 ``registrar`` 批量装配，
+# 账套 id 在**请求体**里（路径上没有），所以挂不了「按路径取账套」的
+# ``require_book_write``。它们的写权限判在统一的那道门上：
+# ``ctx_dep``（当前用户 + 功能授权）之后，处理函数里再问 ``book_write``
+# （周期记账，403）或 ``can_write``（共享卡，400）。**豁免的是"依赖挂载方式"，
+# 不是"写权限本身"** —— 见下面 ``test_内化功能的写接口都过了它自己那道门``。
+_INTERNAL_FEATURE_PREFIXES = ("/api/sharedcard/", "/api/periodic/")
 # MCP 密钥的自助面（/api/mcp-tokens）：写的是**本人名下的凭据行**
 # （mcp_token），**不碰任何一本账的数据** —— 与 /api/auth/me（改自己的
 # 姓名与口令）是同一类：个人资源，不动别的账。
@@ -141,12 +148,39 @@ def test_每个账套写接口都挂了写依赖():
             continue
         path = r.path
         if path in _EXEMPT_EXACT or path.startswith(_EXEMPT_PREFIXES) \
-                or path.startswith(_REPORTS_PREFIX):
+                or path.startswith(_REPORTS_PREFIX) \
+                or path.startswith(_INTERNAL_FEATURE_PREFIXES):
             continue
         if require_book_write not in _dep_calls(r):
             missing.append(f"{sorted(set(r.methods))[0]:6} {path}")
     assert not missing, (
         "这些写接口没挂 require_book_write，VIEWER 能直接调用：\n" + "\n".join(missing))
+
+
+def test_内化功能的写接口都过了它自己那道门():
+    """共享卡 / 周期记账的每条路由都必须挂 ``ctx_dep``。
+
+    那一道依赖同时给出「当前用户」与「这个功能对这个人开没开」（没开是 404）；
+    写权限在它之后由处理函数判。**少了 ``ctx_dep``，请求连身份都没有** ——
+    所以这里盯的就是「别忘了加」，与上面那条矩阵守同一个性质。
+    """
+    from app.sharedcard.ctx import ctx_dep as sharedcard_ctx_dep
+    from app.periodic.ctx import ctx_dep as periodic_ctx_dep
+
+    missing = []
+    for r in _all_routes():
+        if not r.path.startswith(_INTERNAL_FEATURE_PREFIXES):
+            continue
+        # ``/access`` 就是要回答「这个人有没有授权」，它自己只用当前用户：
+        # 挂上 ctx_dep 会变成「没授权就 404」，前端永远看不到那一项。
+        if r.path.endswith("/access"):
+            continue
+        calls = _dep_calls(r)
+        if not ({sharedcard_ctx_dep, periodic_ctx_dep} & calls):
+            missing.append(f"{sorted(set(r.methods))[0]:6} {r.path}")
+    assert not missing, (
+        "这些内化功能的路由没挂 ctx_dep —— 请求连身份与功能授权都不过：\n"
+        + "\n".join(missing))
 
 
 def _gate_calls(route) -> set:

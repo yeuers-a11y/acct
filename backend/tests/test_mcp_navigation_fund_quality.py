@@ -2,11 +2,11 @@
 import json
 
 import pytest
+from fastapi import HTTPException
 from mcp.types import CallToolResult
 
 from app.mcp.schemas import FundLineRow
 from app.mcp.tools import detail, sharedcard
-from app.plugins.errors import PluginError
 from tests.mcp_helpers import call_tool, make_ctx, make_principal
 from tests.test_mcp_tools_fundline import _account, _statement
 from tests.test_mcp_client_e2e import _run_client, token  # noqa: F401
@@ -107,14 +107,14 @@ def test_shared_bank_line_descending_pages(book, principal, monkeypatch, page, e
              "amount": "1.00", "balance": str(i), "summary": "", "purpose": "",
              "counterparty": "", "ownership": "", "owner_name": ""} for i in range(1, 6)]
 
-    def plugin_call(route, params):
-        size = min(params["page_size"], 2)
-        start = (params["page"] - 1) * size
+    def fund_line(tc, card_id, *, month=None, page=1, page_size=50):
+        size = min(page_size, 2)
+        start = (page - 1) * size
         return {"rows": rows[start:start + size], "total": 5,
-                "page": params["page"], "page_size": size,
+                "page": page, "page_size": size,
                 "chain": {"ok": True}, "totals": {"income": "5.00"}}
 
-    monkeypatch.setattr(sharedcard, "_call", plugin_call)
+    monkeypatch.setattr(sharedcard, "fund_line_of", fund_line)
     result = call_tool("get_fund_line", principal, source_id="shared_card:1",
                        order="desc", page=page, page_size=requested_size)
     assert [int(row["id"]) for row in result["rows"]] == expected
@@ -128,12 +128,17 @@ def test_shared_ownership_false_is_not_omitted():
     assert row.model_dump()["owner_book_id"] == 12
 
 
-@pytest.mark.parametrize("fn", [sharedcard.get_shared_card_ledger_line])
-def test_missing_shared_capability_returns_not_supported(db, principal, monkeypatch, fn):
+def test_missing_shared_capability_returns_not_supported(db, principal, monkeypatch):
+    from app.sharedcard.access import grant_sharedcard_access
+
+    # 先过授权这道门，才轮得到「能力不可用」那条 —— 没授权是 404，不是这里。
+    grant_sharedcard_access(db, principal.user_id, granted_by=principal.user_id)
+
     def unavailable(*args, **kwargs):
-        raise PluginError("PLUGIN_CAPABILITY_UNAVAILABLE", "请升级到 2.4.0", 503)
-    monkeypatch.setattr(sharedcard, "call_plugin_route", unavailable)
-    result = fn(ctx=make_ctx(principal), card_id=1)
+        raise HTTPException(503, "请升级到 2.4.0")
+    # 503 由 ``_host_error`` 翻成 not_supported，并换成宿主自己的话。
+    monkeypatch.setattr(sharedcard.service, "ledger_line", unavailable)
+    result = sharedcard.get_shared_card_ledger_line(ctx=make_ctx(principal), card_id=1)
     assert isinstance(result, CallToolResult) and result.is_error
     payload = result.structured_content
     assert payload["error"]["code"] == "not_supported"
@@ -161,8 +166,8 @@ def test_sdk_client_cross_year_subject_id_gets_structured_error(token, book, db,
 
 
 def test_shared_permission_and_card_not_found_stay_distinct():
-    denied = sharedcard._plugin_error(PluginError("PLUGIN_NOT_FOUND_OR_UNAVAILABLE", "无权限", 403))
-    private = sharedcard._plugin_error(PluginError("PLUGIN_CALL_FAILED", "不存在或不属于你", 404))
+    denied = sharedcard._host_error(HTTPException(403, "无权限"))
+    private = sharedcard._host_error(HTTPException(404, "不存在或不属于你"))
     assert denied.code == "forbidden"
     assert private.code == "not_found"
 

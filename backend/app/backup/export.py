@@ -60,7 +60,7 @@ from app.models.mcp_proposal import STATUS_PENDING, STATUS_REVOKED
 FORMAT = "cwq-book-backup"
 
 #: 程序**当前写出**的格式版本。改它之前先读下面那段。
-VERSION = 2
+VERSION = 3
 
 # ---------------------------------------------------------------------------
 # 版本 → reader 注册表
@@ -151,10 +151,22 @@ def _read_v1(data: dict, path: "Path") -> dict:
 
 @register_reader(2, "插件 metadata、scope 与存量库结构校验")
 def _read_v2(data: dict, path: "Path") -> dict:
+    """平台时代的归档：header 里带一份 ``plugins`` 清单。
+
+    **还能读，但平台撤掉之后这类归档只对得上旧库**：里面的
+    ``plugin_*_card`` 一类表在 0061/0062 迁移之后已经改名成宿主表，
+    恢复时会以「归档里有表、当前数据库没有」被拒 —— 那句拒绝比静默
+    塞进去更安全。
+    """
     _read_v1(data, path)
     if not isinstance(data["header"].get("plugins"), list):
         raise ExportRefused("v2 归档缺少 plugins 段")
     return data
+
+
+@register_reader(3, "去掉插件 metadata 段（平台撤掉之后）")
+def _read_v3(data: dict, path: "Path") -> dict:
+    return _read_v1(data, path)
 
 
 # 程序当前能读的全部版本，按版本升序。用于「这份是哪一版 / 我能读哪几版」。
@@ -191,13 +203,11 @@ def _version_refusal(path: "Path", got: object) -> ExportRefused:
 # 不进备份的表。
 #
 # ``sys_backup_run`` 排除，避免备份运行日志递归膨胀。
-# 插件 registry 在 v2 header 表示；安装 journal、cohort、worker lease 属于本机运行状态，
-# 恢复时保留现场事实，不允许用旧归档覆盖。plugin_user_access 仍按 SYSTEM 表备份。
 # 它自己带 book_id，所以「所有带 book_id 的表」这条规则会把它一并捞进来 ——
 # 于是这一期的备份里装着上一期的备份记录，上上期的还装着…，体积每一期都比上一期
 # 大，而且没有任何东西会报错。这正是「递归的日志表」这类陷阱：它只会慢慢胀，
 # 不会坏，你要在两年之后才发现 OSS 账单不对。
-EXCLUDED_TABLES = frozenset({"sys_backup_run", "plugin_registry", "plugin_install_attempt", "plugin_worker_runtime", "plugin_cohort"})
+EXCLUDED_TABLES = frozenset({"sys_backup_run"})
 
 #: 备份制品里**不带走**的凭据型配置键（``sys_setting.value`` 写空）。
 #:
@@ -599,30 +609,6 @@ def export_scope(db: Session, *, scope: str, book_id: Optional[int],
             # 「can't change 'autocommit' now」。SET TRANSACTION 只要是事务里的
             # 第一条语句就合法，而这里它确实是。
             conn.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"))
-            from app.plugins.backup import catalog
-            from app.plugins.errors import PluginError
-            try:
-                plugin_metadata, plugin_tables = catalog(conn)
-            except PluginError as exc:
-                raise ExportRefused(f"插件 metadata 核验失败：{exc.code}") from exc
-            plugin_scopes = {t["name"]: t["scope"] for p in plugin_metadata for t in p["tables"]}
-            # **账套归档排除 user 作用域的插件表，保留 book 与 global。**
-            #
-            # ``user`` 作用域是「某个用户跨账套的私有数据」（例如共享卡）：
-            # 它不属于任何一本账，整表塞进账套归档就是把这个用户以及其他
-            # 用户、其他账套的数据越界带进每一份账套备份（审计 F58）。
-            # 恢复侧对此也会拒绝 —— 导出侧先不写，恢复侧再兜底。
-            #
-            # ``global`` 是系统级参考配置（manifest 只允许 configuration /
-            # reference 用途），**必须留在账套归档里**：账套表的插件外键可能
-            # 指向它，拿掉会让单账套归档恢复时 FK 闭包不完整，恢复侧也会
-            # 因为 metadata 里登记了 global 表、归档里却没有而拒绝
-            # （tests/test_plugin_backup.py::test_global_reference_...）。
-            if scope == SCOPE_BOOK:
-                plugin_tables = [t for t in plugin_tables
-                                 if plugin_scopes[t.name] != "user"]
-            tables = list(tables) + [TableScope(t, "direct" if plugin_scopes[t.name] == "book" else "global")
-                for t in plugin_tables]
             with open(out_path, "wb") as raw_fh:
                 digest = hashlib.sha256()
                 # 校验和对的是**压缩后**写进文件的那串字节 —— 那才是 OSS 上存着的
@@ -633,12 +619,10 @@ def export_scope(db: Session, *, scope: str, book_id: Optional[int],
                     # 两个不同文件、SHA256 也就不一样 —— 于是这个校验和没法用来
                     # 判断两份备份内容是否相同。固定 0 之后它是内容寻址的。
                     header = {
-                        "format": FORMAT, "version": VERSION if plugin_metadata else 1, "scope": scope,
+                        "format": FORMAT, "version": VERSION, "scope": scope,
                         "book_id": book_id, "book_label": book_label,
                         "exported_at": (now or datetime.now()).isoformat(),
                     }
-                    if plugin_metadata:
-                        header["plugins"] = plugin_metadata
                     if files_manifest is not None:
                         # 原件清单（相对路径 → sha256）。**原件本身不在这个文件里**，
                         # 它们在内容寻址的池子（app/backup/files.py）里；这里只记
@@ -921,16 +905,9 @@ def restore(db: Session, path: Path, *, dry_run: bool = False,
     tables = data["tables"]
     counts: dict[str, int] = {}
 
-    plugin_tables = []
-    if data["header"]["version"] == 2:
-        from app.plugins.backup import validate_restore
-        plugin_tables = validate_restore(db.connection(), data, data["header"].get("scope"),
-                                         require_installed=not _retained_backup_validation)
-
     # 预检：列对不上就先说清楚，别插到一半才发现。
     known = {t.name: t for t in Base.metadata.tables.values()
              if t.name not in EXCLUDED_TABLES}
-    known.update({t.name: t for t in plugin_tables})
     for name, payload in tables.items():
         table = known.get(name)
         if table is None:
@@ -955,7 +932,7 @@ def restore(db: Session, path: Path, *, dry_run: bool = False,
         return counts
 
     with _guard_triggers_suspended(db):
-        for table in list(Base.metadata.sorted_tables) + plugin_tables:
+        for table in Base.metadata.sorted_tables:
             payload = tables.get(table.name)
             if payload is None:
                 continue

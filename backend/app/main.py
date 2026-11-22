@@ -25,6 +25,8 @@ from app.core.config import detect_env, settings
 from app.core.cors import cors_middleware_options
 from app.core.db import get_db
 from app.core.schema_version import assert_schema_ready
+from app.periodic import api as periodic_api
+from app.sharedcard import api as sharedcard_api
 
 log = logging.getLogger("cwq")
 
@@ -123,10 +125,6 @@ async def _lifespan(application: FastAPI):
     except Exception:                       # noqa: BLE001 - 清理失败不挡启动
         log.warning("启动时清理过期日志记录失败（已忽略，不影响启动）", exc_info=True)
 
-    from app.plugins.loader import startup as plugin_startup
-
-    application.state.plugin_runtime = plugin_startup()
-
     stack = AsyncExitStack()
     try:
         endpoint = getattr(application.state, "mcp_endpoint", None)
@@ -147,18 +145,11 @@ async def _lifespan(application: FastAPI):
             _assert_mcp_mounted(application)
         yield
     finally:
-        # 逆序关闭：先停 MCP，再停插件运行时。
+        # 逆序关闭：先停 MCP 端点。
         endpoint = getattr(application.state, "mcp_endpoint", None)
         if endpoint is not None:
             endpoint.clear()
         await stack.aclose()
-        from app.plugins.hooks import set_runtime
-
-        set_runtime(None)
-        runtime = getattr(application.state, "plugin_runtime", None)
-        if runtime:
-            runtime.close()
-            application.state.plugin_runtime = None
 
 
 def _assert_mcp_mounted(application: FastAPI) -> None:
@@ -231,11 +222,7 @@ def _request_id(request: Request) -> str:
     return uuid.uuid4().hex[:16]
 
 
-from app.plugins.loader import PluginGateway
-from app.plugins.api import router as plugins_router
 from app.api import bootstrap as bootstrap_api
-app.add_middleware(PluginGateway)
-app.include_router(plugins_router)
 
 
 @app.middleware("http")
@@ -287,6 +274,7 @@ for r in (auth.router, system.router, scheduler.router, books.router, subjects.r
           mcp_tokens.router, mcp_proposals.router, mcp_artifacts.router,
           bank_statements.router, bank_statements.rules_router,
           bank_statements.profiles_router, bank_statements.config_router,
+          sharedcard_api.router, periodic_api.router,
           bootstrap_api.router):
     app.include_router(r)
 

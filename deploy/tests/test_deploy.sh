@@ -46,7 +46,6 @@ make_artifacts(){
   echo "NEW backend code $sha" > "$be/app/main.py"
   echo "# new" > "$be/app/__init__.py"
   echo "print('backup')" > "$be/scripts/db_backup.py"
-  echo "print('plugin status')" > "$be/scripts/plugin_status.py"
   # socket 激活的入口：这一版的 start_server.py 认不认 --fd。
   # deploy.sh 会检查「unit 用 --fd 时这一版的代码认不认」——
   # 沙箱里必须像真的，否则那道闸在沙箱里恒不触发（等于没测）。
@@ -404,7 +403,7 @@ STUB
   # 而「调用被记录了」这个断言照样是绿的（恒绿测试）。
   # 桩子同时记下 **cwd 与脚本路径**：这两样正是「预检跑的是哪份代码、
   # 在哪个目录下解析 .env」的判据，光记「调用过」什么也证明不了。
-  printf '#!/bin/sh\nif [ "$(basename "$1")" = "emit_frontend_runtime.py" ]; then echo "python $*" >> "$DEPDIR/calls"; exec python3 "$@"; fi\nif [ "$1" = "scripts/db_backup.py" ]; then\n  echo "python $*" >> "$DEPDIR/calls"\n  out=""; next=0\n  for a in "$@"; do\n    if [ "$next" = "1" ]; then out="$a"; next=0; continue; fi\n    if [ "$a" = "--out" ]; then next=1; fi\n  done\n  if [ -n "$out" ]; then\n    if [ "${STUB_BACKUP_RC:-0}" != "0" ]; then echo "backup failed (simulated)" >&2; exit "${STUB_BACKUP_RC}"; fi\n    printf "SELECT 1;\\n" > "$out.part"\n    mv "$out.part" "$out"\n  else\n    echo "SELECT 1;"\n  fi\n  exit ${STUB_BACKUP_RC:-0}\nfi\necho "python $*" >> "$DEPDIR/calls"\nif [ "$1" = "scripts/plugin_status.py" ]; then exit ${STUB_PLUGIN_STATUS_RC:-0}; fi\nif [ "$1" = "scripts/scheduler_state.py" ]; then exit ${STUB_SCHEDULER_OWNS_RC:-1}; fi\nif [ "$(basename "$1")" = "preflight.py" ]; then echo "preflight [cwd=$PWD] [path=$1]" >> "$DEPDIR/calls"; n=$(cat "$DEPDIR/preflight-n" 2>/dev/null || echo 0); n=$((n+1)); echo "$n" > "$DEPDIR/preflight-n"; if [ "$n" -eq 1 ]; then exit ${STUB_PREFLIGHT_RC_FIRST:-${STUB_PREFLIGHT_RC:-0}}; fi; exit ${STUB_PREFLIGHT_RC:-0}; fi\nexit 0\n' \
+  printf '#!/bin/sh\nif [ "$(basename "$1")" = "emit_frontend_runtime.py" ]; then echo "python $*" >> "$DEPDIR/calls"; exec python3 "$@"; fi\nif [ "$1" = "scripts/db_backup.py" ]; then\n  echo "python $*" >> "$DEPDIR/calls"\n  out=""; next=0\n  for a in "$@"; do\n    if [ "$next" = "1" ]; then out="$a"; next=0; continue; fi\n    if [ "$a" = "--out" ]; then next=1; fi\n  done\n  if [ -n "$out" ]; then\n    if [ "${STUB_BACKUP_RC:-0}" != "0" ]; then echo "backup failed (simulated)" >&2; exit "${STUB_BACKUP_RC}"; fi\n    printf "SELECT 1;\\n" > "$out.part"\n    mv "$out.part" "$out"\n  else\n    echo "SELECT 1;"\n  fi\n  exit ${STUB_BACKUP_RC:-0}\nfi\necho "python $*" >> "$DEPDIR/calls"\nif [ "$1" = "scripts/scheduler_state.py" ]; then exit ${STUB_SCHEDULER_OWNS_RC:-1}; fi\nif [ "$(basename "$1")" = "preflight.py" ]; then echo "preflight [cwd=$PWD] [path=$1]" >> "$DEPDIR/calls"; n=$(cat "$DEPDIR/preflight-n" 2>/dev/null || echo 0); n=$((n+1)); echo "$n" > "$DEPDIR/preflight-n"; if [ "$n" -eq 1 ]; then exit ${STUB_PREFLIGHT_RC_FIRST:-${STUB_PREFLIGHT_RC:-0}}; fi; exit ${STUB_PREFLIGHT_RC:-0}; fi\nexit 0\n' \
     > "$APP/backend/.venv/bin/python"
   # rm 桩：**透明转发**给真的 rm。
   #
@@ -1055,42 +1054,23 @@ else
 fi
 
 echo
-echo "== 12. 插件屏障检查与持久运行目录 =="
+echo "== 12. 持久运行目录不被发布产物覆盖 =="
+# 插件平台撤掉之后（2026-11-22）这里不再有 worker 屏障要等；留下的是同一条
+# 更基本的不变式：产物覆盖现网代码时，**运行时数据目录一个字节都不能动**。
 setup_sandbox
-mkdir -p "$APP/backend/data/plugins/com.test.retained/digest"
-echo "retained plugin code" > "$APP/backend/data/plugins/com.test.retained/digest/marker"
+mkdir -p "$APP/backend/data/invoices"
+echo "retained invoice" > "$APP/backend/data/invoices/marker.pdf"
 OUT=$(run_script); RC=$?
-assert_ran "带插件运行目录的发布" || exit 1
-if [[ "$RC" == "0" ]] && calls_has "python scripts/plugin_status.py --wait 30"; then
-  ok "主服务启动后核验插件屏障才报告成功"
+assert_ran "带持久数据目录的发布" || exit 1
+if [[ "$RC" == "0" ]]; then
+  ok "发布成功返回 0"
 else
-  no "没有执行插件屏障或成功发布返回非零"
+  no "发布失败（rc=${RC}）"
 fi
-if [[ "$(cat "$APP/backend/data/plugins/com.test.retained/digest/marker" 2>/dev/null)" == "retained plugin code" ]]; then
-  ok "发布产物没有覆盖持久插件运行目录"
+if [[ "$(cat "$APP/backend/data/invoices/marker.pdf" 2>/dev/null)" == "retained invoice" ]]; then
+  ok "发布产物没有覆盖持久数据目录"
 else
-  no "发布产物覆盖或删除了插件运行目录"
-fi
-
-setup_sandbox
-export STUB_PLUGIN_STATUS_RC=1
-OUT=$(run_script); RC=$?
-unset STUB_PLUGIN_STATUS_RC
-assert_ran "插件屏障失败的发布" || exit 1
-if calls_has "python scripts/plugin_status.py --wait 30" && [[ "$RC" != "0" ]]; then
-  ok "插件屏障失败时发布返回非零"
-else
-  no "插件屏障失败却仍然报告发布成功"
-fi
-if grep -q "插件 worker barrier 未通过" <<<"$OUT" && grep -q "新版本已启动" <<<"$OUT"; then
-  ok "屏障失败明确说明运行现场及处置方式"
-else
-  no "屏障失败没有准确报告已启动的现场"
-fi
-if calls_has "systemctl enable --now cwq-backup.timer"; then
-  no "屏障失败仍执行成功后的发布步骤"
-else
-  ok "屏障失败停止后续发布步骤"
+  no "发布产物覆盖或删除了持久数据目录"
 fi
 
 echo

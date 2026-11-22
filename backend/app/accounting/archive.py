@@ -52,32 +52,33 @@ TAP_MIN_GAP_MS = 120
 
 #: 插件作用域里置位：**归档闸门不拦**。
 #:
-#: **为什么归档不是插件的边界**：归档是**界面上的隐藏** —— 收起来的账套
+#: **为什么归档不是数据边界**：归档是**界面上的隐藏** —— 收起来的账套
 #: 不出现在默认账套列表里，看它得先做那个手势、开会话。它挡的是「随手
 #: 一点就翻到不想让人看见的那本账」，不是「系统内部不许碰这本账」。
 #:
 #: 而且收起来是**自动**发生的：账套排序攒够几次就收（``ARCHIVE_HIT_LIMIT``），
-#: 用户自己未必察觉。插件因此被挡在门外的话，用户没做错任何事，共享卡
-#: 对账这类插件却整个打不开了 —— 那是「界面上的隐藏」变成了「数据边界」。
-_plugin_scope: ContextVar[bool] = ContextVar("cwq_archive_plugin_scope", default=False)
+#: 用户自己未必察觉。跨账套的能力因此被挡在门外的话，用户没做错任何事，
+#: 共享卡对账这类横跨好几本账的功能却整个打不开了 —— 那是「界面上的隐藏」
+#: 变成了「数据边界」。
+_cross_book_scope: ContextVar[bool] = ContextVar("cwq_archive_cross_book_scope", default=False)
 
 
 @contextmanager
-def plugin_scope():
-    """进入「插件作用域」：这一段里归档会话闸门不拦。
+def cross_book_scope():
+    """进入「跨账套作用域」：这一段里归档会话闸门不拦。
 
-    **谁该开这个区间**：插件子系统代替用户读写账套的每一条路径 ——
-    HTTP 网关（``plugins/loader.py``）、插件钩子、插件定时任务。
-    宿主自己的业务接口不在其中（那条路的闸门原样保留）。
+    **谁该开这个区间**：代替用户横跨账套读写的每一条路径 —— 眼下是共享卡
+    （``app/accounting/capabilities.py``）。宿主自己按账套走的业务接口不在
+    其中（那条路的闸门原样保留）。
 
     **授权不因此放松**：账套授权（``UserBook``）照查，没有授权照样 403。
     这里放行的只是「收着的账要不要先开会话」这一条。
     """
-    token = _plugin_scope.set(True)
+    token = _cross_book_scope.set(True)
     try:
         yield
     finally:
-        _plugin_scope.reset(token)
+        _cross_book_scope.reset(token)
 
 
 def utcnow() -> datetime:
@@ -284,7 +285,7 @@ def can_access(db: Session, user_id: int, link: UserBook,
     """
     if not getattr(link, "archived", False):
         return True
-    if _plugin_scope.get():
+    if _cross_book_scope.get():
         return True
     moment = now or utcnow()
     until = session_until(db, user_id)
@@ -313,12 +314,12 @@ def gate(db: Session, user_id: int, link: UserBook,
     拒绝时回的是**机器可读**的错误码：前端要靠它认出「会话到期，
     退回公开列表」，而不是弹一条红色的「没有该账套的访问权限」。
 
-    **插件作用域里不拦**（见 :func:`plugin_scope`）：归档是界面上的隐藏，
-    不是数据边界 —— 插件照常读写用户自己的账套，包括收起来的那几本。
+    **跨账套作用域里不拦**（见 :func:`cross_book_scope`）：归档是界面上的隐藏，
+    不是数据边界 —— 用户自己的后台流程照常读写这些账套，包括收起来的那几本。
     """
     if not getattr(link, "archived", False):
         return
-    if _plugin_scope.get():
+    if _cross_book_scope.get():
         return
     now = utcnow()
     # 判据只有一份（``can_access``）；这里只管拒绝与续期两件事。
@@ -335,6 +336,6 @@ __all__ = [
     "ARCHIVE_EXPIRED_CODE", "ARCHIVE_HIT_LIMIT", "ARCHIVE_SESSION_SECONDS",
     "ARCHIVE_WINDOW_SECONDS", "TAP_COUNT", "TAP_MIN_GAP_MS", "TAP_WINDOW_MS",
     "attribute_move", "can_access", "clear_archive", "close_session", "gate",
-    "gate_readonly", "note_change", "open_session", "plugin_scope",
+    "gate_readonly", "note_change", "open_session", "cross_book_scope",
     "session_active", "session_until", "tap_limits", "touch_session", "utcnow",
 ]

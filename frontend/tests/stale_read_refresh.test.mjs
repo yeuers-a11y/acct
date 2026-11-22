@@ -281,16 +281,16 @@ await t('改了本年利润科目，利润表立刻读到新值', async () => {
   } finally { be.restore() }
 })
 
-await t('插件请宿主建了凭证，宿主的凭证列表立刻读到新值', async () => {
+await t('周期记账请宿主建了凭证，宿主的凭证列表立刻读到新值', async () => {
   freshContext()
   const be = stubBackend()
   try {
     const before = await http.get('/books/11/vouchers')
-    // 扩展直接请宿主制证（ctx.voucher_batch_create），走的是同一个 axios 实例。
-    await http.post('/plugins/com.cwq.periodic/run', { book_id: 11 })
+    // 周期记账直接请宿主制证（ctx.voucher_batch_create），走的是同一个 axios 实例。
+    await http.post('/periodic/run', { book_id: 11 })
     const after = await http.get('/books/11/vouchers')
     assert.notEqual(after.data.version, before.data.version,
-      '插件建了凭证，宿主的凭证列表还是旧的 —— /plugins 这条路没进作废范围')
+      '周期记账建了凭证，宿主的凭证列表还是旧的 —— /periodic 这条路没进作废范围')
   } finally { be.restore() }
 })
 

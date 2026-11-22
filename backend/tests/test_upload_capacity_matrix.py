@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import ast
 import inspect
+import textwrap
 
 from fastapi.routing import APIRoute
 
@@ -80,12 +81,18 @@ def test_每个上传入口都调了共享容量闸():
         src = inspect.getsource(r.endpoint)
         # 认「调用了哪个函数」，不认源码里有没有出现过某个名字 ——
         # 注释里提一句不算数。
+        # 用 dedent 而不是 cleandoc：这些处理函数有的**嵌套在 register() 里**，
+        # cleandoc 只按「首行」定基准，会把 def 行与函数体对不齐，ast 直接语法错。
         calls = {
-            node.func.id for node in ast.walk(ast.parse(inspect.cleandoc(src)))
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+            node.func.id if isinstance(node.func, ast.Name)
+            else getattr(node.func, "attr", "")
+            for node in ast.walk(ast.parse(textwrap.dedent(src)))
+            if isinstance(node, ast.Call)
         }
+        # ``upload_read`` 是内化功能的入口（``ctx.upload_read`` → capabilities →
+        # ``app.core.uploads.read_upload_payload``），同一道闸的另一个调用形状。
         gated = {"read_upload", "read_upload_sync", "check_archive_size", "RowBudget",
-                 "save_upload_to_temp"} & calls
+                 "save_upload_to_temp", "upload_read"} & calls
         if not gated:
             missing.append(f"{sorted(set(r.methods))[0]:6} {r.path}")
     assert not missing, (
@@ -101,9 +108,6 @@ def test_每个上传入口都调了共享容量闸():
 def test_期初解析与凭证导入共用同一套闸():
     """两处是**同一个函数对象**，不是两份长得一样的代码。"""
     from app.accounting import importer
-    from app.plugins import api as plugin_api
-
-    assert plugin_api.read_upload_sync is uploads.read_upload_sync
 
     # 1) 字节数 / 解压体积 / 行数 走的是同一个模块
     assert importer.check_archive_size is uploads.check_archive_size

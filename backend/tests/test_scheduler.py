@@ -19,7 +19,6 @@ from app.core import system_settings
 from app.main import request_id_middleware
 from app.models import AuditLog, ScheduledTask, ScheduledTaskRun, SysUser, SystemSetting
 from app.scheduler import service
-from tests.plugin_fixtures import plugin_env
 
 
 @pytest.fixture
@@ -39,23 +38,6 @@ def scheduler_db(db):
         db.commit()
 
 
-@pytest.mark.parametrize("metadata,name,expected", [
-    (None, "nightly", False),
-    ({}, "nightly", False),
-    ({"tasks": []}, "nightly", False),
-    ({"tasks": [{"name": "nightly"}]}, "nightly", False),
-    ({"tasks": [{"name": "nightly", "enabled_default": False}]}, "nightly", False),
-    ({"tasks": [{"name": "nightly", "enabled_default": True}]}, "nightly", True),
-    # 别的任务声明了默认启用，不代表这个任务也启用。
-    ({"tasks": [{"name": "other", "enabled_default": True}]}, "nightly", False),
-    ({"tasks": [{"name": "other", "enabled_default": True}, {"name": "nightly"}]}, "nightly", False),
-    # 清单里没有任务声明这一节（老插件）时按未声明处理。
-    ({"version": "1.0.0"}, "nightly", False),
-])
-def test_task_default_enabled_reads_only_the_named_declaration(metadata, name, expected):
-    assert service.task_default_enabled(SimpleNamespace(manifest_metadata=metadata), name) is expected
-
-
 def test_schedule_next_occurrence_and_coalesces_missed_intervals():
     now = datetime(2026, 10, 17, 19, 46, tzinfo=timezone.utc)
     assert service._next({"type": "cron", "expression": "47 3 * * *"}, now) == datetime(
@@ -70,13 +52,13 @@ def test_tick_auth_and_background_dispatch(client, monkeypatch):
     token = "scheduler-test-token"
     digest = service.secret_digest(token)
     monkeypatch.setattr(service, "trigger_secret_digests", lambda _db: (digest, ""))
-    monkeypatch.setattr(service, "claim_due", lambda _runtime: [
+    monkeypatch.setattr(service, "claim_due", lambda **kwargs: [
         {"run_id": "a" * 32}, {"run_id": "b" * 32}
     ])
     calls = []
 
-    async def execute(claims, runtime):
-        calls.append((claims, runtime))
+    async def execute(claims):
+        calls.append(claims)
 
     monkeypatch.setattr(service, "execute_claims", execute)
     assert client.get("/api/scheduler/tick").status_code == 401
@@ -84,7 +66,7 @@ def test_tick_auth_and_background_dispatch(client, monkeypatch):
     response = client.get(f"/api/scheduler/tick?key={token}")
     assert response.status_code == 202, response.text
     assert response.json() == {"ok": True, "accepted": 2, "run_ids": ["a" * 32, "b" * 32]}
-    assert len(calls) == 1 and len(calls[0][0]) == 2
+    assert len(calls) == 1 and len(calls[0]) == 2
 
 
 def test_tick_reports_unconfigured_secret(client, monkeypatch):
@@ -152,246 +134,6 @@ def test_claim_lease_retry_reuses_same_occurrence(scheduler_db):
         db.commit()
 
 
-def test_plugin_task_fans_out_to_current_authorized_users_and_records_outcomes(
-    plugin_env, client, auth, admin_user, plain_user, book, scheduler_db, monkeypatch
-):
-    db = scheduler_db
-    build, restart = plugin_env
-    pid = f"com.test.sched{uuid.uuid4().hex[:8]}"
-    source = (
-        "def register(registrar, ctx):\n"
-        "    def nightly(task):\n"
-        f"        ctx.book_write({book.id})\n"
-        "        ctx.audit_write('scheduled_run')\n"
-        "    registrar.task('nightly', nightly)\n"
-    ).encode()
-    edit = lambda manifest: manifest.update(
-        api_version=">=1.2.0 <2.0.0", permissions=["audit:write", "book:write"],
-        tasks=[{"name": "nightly", "schedule": {"type": "interval", "minutes": 60}}],
-    )
-    raw, _, _, _ = build(plugin_id=pid, tables=False, files={
-        "backend/main.py": source,
-        "frontend/index.js": b"export default host => ({render: () => host.h('div')});\n",
-    }, edit=edit)
-    try:
-        installed = client.post("/api/system/plugins/install", files={"file": ("scheduled.cwp", raw)}, headers=auth)
-        assert installed.status_code == 200, installed.text
-        runtime = restart()
-        granted = client.put(f"/api/system/plugins/{pid}/users", headers=auth,
-                             json={"user_ids": [admin_user.id, plain_user.id]})
-        assert granted.status_code == 200, granted.text
-
-        from app.models.system import UserBook
-        db.add(UserBook(user_id=plain_user.id, book_id=book.id, role="VIEWER"))
-        db.commit()
-        # Enabling works before the task list was ever requested (autoflush is off).
-        enabled = client.put(f"/api/system/scheduler/tasks/{pid}/nightly", headers=auth,
-                             json={"enabled": True})
-        assert enabled.status_code == 200, enabled.text
-        tasks = client.get("/api/system/scheduler/tasks", headers=auth)
-        task = next(row for row in tasks.json() if row["task_key"] == f"plugin:{pid}:nightly")
-        assert task["enabled"] is True
-        # A temporary worker barrier defers execution without disabling the task.
-        with SessionLocal.begin() as session:
-            session.get(ScheduledTask, task["task_key"]).next_run_at = service.utcnow() - timedelta(minutes=1)
-        original_status = service.plugin_status
-        with monkeypatch.context() as temporary:
-            temporary.setattr(service, "plugin_status", lambda *args: ("UNAVAILABLE", "WORKER_BARRIER_PENDING"))
-            with SessionLocal.begin() as session:
-                assert service.sync_tasks(session, runtime, service.utcnow()) == set()
-                assert session.get(ScheduledTask, task["task_key"]).enabled is True
-            assert not any(item["plugin_id"] == pid for item in service.claim_due(runtime))
-        assert service.plugin_status is original_status
-
-        schedule, handler, digest = runtime.tasks[pid]["nightly"]
-        observed = []
-
-        def recording_handler(context):
-            observed.append((context.user_id, context.idempotency_key, context.attempt))
-            handler(context)
-
-        runtime.tasks[pid]["nightly"] = (schedule, recording_handler, digest)
-        now = service.utcnow()
-        with SessionLocal.begin() as session:
-            session.get(ScheduledTask, task["task_key"]).next_run_at = now - timedelta(minutes=1)
-        claim = next(item for item in service.claim_due(runtime, now=now) if item["plugin_id"] == pid)
-        run_id = claim["run_id"]
-        service.execute_claim(claim, runtime)
-        db.expire_all()
-        run = db.get(ScheduledTaskRun, run_id)
-        outcome = {"status": run.status, "user_results": run.user_results}
-        assert outcome["status"] == "FAILED"
-        assert {result["user_id"] for result in outcome["user_results"]} == {admin_user.id, plain_user.id}
-        assert sum(result["status"] == "FAILED" for result in outcome["user_results"]) == 1
-        assert {uid: key for uid, key, _attempt in observed} == {
-            admin_user.id: f"{run_id}:{admin_user.id}",
-            plain_user.id: f"{run_id}:{plain_user.id}",
-        }
-        assert set(db.scalars(select(AuditLog.user_id).where(
-            AuditLog.action == "plugin.event", AuditLog.entity_id == pid
-        ))) == {admin_user.id}
-
-        claim["claim_count"] = 2
-        service._run_plugin(runtime, pid, "nightly", recording_handler, claim)
-        assert {(uid, key) for uid, key, _attempt in observed[2:]} == {
-            (admin_user.id, f"{run_id}:{admin_user.id}"),
-            (plain_user.id, f"{run_id}:{plain_user.id}"),
-        }
-
-        plain = db.get(SysUser, plain_user.id)
-        plain.active = False
-        db.commit()
-        inactive = service._run_plugin(runtime, pid, "nightly", recording_handler, claim)
-        assert [result["user_id"] for result in inactive["user_results"]] == [admin_user.id]
-
-        plain.active = True
-        db.commit()
-        revoked = client.delete(f"/api/system/plugins/{pid}/users/{plain_user.id}", headers=auth)
-        assert revoked.status_code == 200, revoked.text
-        after_revoke = service._run_plugin(runtime, pid, "nightly", recording_handler, claim)
-        assert [result["user_id"] for result in after_revoke["user_results"]] == [admin_user.id]
-
-        client.delete(f"/api/system/plugins/{pid}/users/{admin_user.id}", headers=auth)
-        no_users = service._run_plugin(runtime, pid, "nightly", recording_handler, claim)
-        assert no_users["status"] == "SKIPPED"
-        assert no_users["error_code"] == "NO_AUTHORIZED_USERS"
-        assert no_users["user_results"] == []
-
-        # New grants participate without enabling the task again.
-        assert client.put(f"/api/system/plugins/{pid}/users", headers=auth,
-                          json={"user_ids": [admin_user.id]}).status_code == 200
-        added = service._run_plugin(runtime, pid, "nightly", recording_handler, claim)
-        assert added["status"] == "SUCCESS"
-        assert [item["user_id"] for item in added["user_results"]] == [admin_user.id]
-
-        # An abandoned run from a different package is never replayed after upgrade.
-        from app.models.plugin import PluginRegistry
-        with SessionLocal.begin() as session:
-            session.get(ScheduledTask, task["task_key"]).next_run_at = now
-        abandoned = next(item for item in service.claim_due(runtime, now=now) if item["plugin_id"] == pid)
-        with SessionLocal.begin() as session:
-            session.get(PluginRegistry, pid).plugin_digest = "f" * 64
-        assert not any(item["plugin_id"] == pid for item in service.claim_due(
-            runtime, now=now + timedelta(seconds=service.LEASE_SECONDS + 1)))
-        db.expire_all()
-        assert db.get(ScheduledTask, task["task_key"]).enabled is False
-        assert db.get(ScheduledTaskRun, abandoned["run_id"]).status == "SKIPPED"
-
-    finally:
-        with SessionLocal.begin() as cleanup:
-            cleanup.execute(delete(ScheduledTaskRun).where(ScheduledTaskRun.plugin_id == pid))
-            cleanup.execute(delete(ScheduledTask).where(ScheduledTask.plugin_id == pid))
-
-
-def test_declared_default_enabled_starts_the_task_but_never_survives_an_upgrade(
-    plugin_env, client, auth, book, scheduler_db
-):
-    """插件声明 ``enabled_default: true`` 时，装好就是开的。
-
-    但**升级**后必须重新变成关闭的：换包等于换了代码，上一次的开启动作
-    是针对旧包做的决定，不能悄悄延续到新包上 —— 否则管理员装新版时，
-    一个自己都没看过的新包会立刻开始自动跑。
-    """
-    db = scheduler_db
-    build, restart = plugin_env
-    pid = f"com.test.deflt{uuid.uuid4().hex[:8]}"
-    source = (
-        "def register(registrar, ctx):\n"
-        "    def nightly(task):\n"
-        f"        ctx.book_write({book.id})\n"
-        "        ctx.audit_write('scheduled_run')\n"
-        "    registrar.task('nightly', nightly)\n"
-    ).encode()
-    edit = lambda manifest: manifest.update(
-        api_version=">=1.2.0 <2.0.0", permissions=["audit:write", "book:write"],
-        tasks=[{"name": "nightly", "schedule": {"type": "interval", "minutes": 60},
-                "enabled_default": True}],
-    )
-    raw, _, _, _ = build(plugin_id=pid, tables=False, files={
-        "backend/main.py": source,
-        "frontend/index.js": b"export default host => ({render: () => host.h('div')});\n",
-    }, edit=edit)
-    try:
-        assert client.post("/api/system/plugins/install", files={"file": ("scheduled.cwp", raw)},
-                           headers=auth).status_code == 200
-        runtime = restart()
-        # Never touched the switch: the declaration alone has to do it.
-        task = next(row for row in client.get("/api/system/scheduler/tasks", headers=auth).json()
-                    if row["task_key"] == f"plugin:{pid}:nightly")
-        assert task["enabled"] is True
-        assert task["available"] is True
-        assert task["unavailable_reason"] == ""
-
-        # Switching it off, then syncing again, must not re-open it behind the admin's back.
-        assert client.put(f"/api/system/scheduler/tasks/{pid}/nightly", headers=auth,
-                          json={"enabled": False}).status_code == 200
-        task = next(row for row in client.get("/api/system/scheduler/tasks", headers=auth).json()
-                    if row["task_key"] == f"plugin:{pid}:nightly")
-        assert task["enabled"] is False
-
-        from app.models.plugin import PluginRegistry
-        with SessionLocal.begin() as session:
-            session.get(ScheduledTask, task["task_key"]).enabled = True
-            session.get(PluginRegistry, pid).plugin_digest = "a" * 64
-        # A package change (upgrade or rollback) forces a fresh enable decision.
-        with SessionLocal.begin() as session:
-            service.sync_tasks(session, runtime, service.utcnow())
-        db.expire_all()
-        assert db.get(ScheduledTask, task["task_key"]).enabled is False
-    finally:
-        with SessionLocal.begin() as cleanup:
-            cleanup.execute(delete(ScheduledTaskRun).where(ScheduledTaskRun.plugin_id == pid))
-            cleanup.execute(delete(ScheduledTask).where(ScheduledTask.plugin_id == pid))
-
-
-def test_task_list_explains_why_a_switch_is_unavailable(plugin_env, client, auth, book, scheduler_db):
-    """开关点不动时要能在列表里看到原因，而不是让人猜。"""
-    db = scheduler_db
-    build, restart = plugin_env
-    pid = f"com.test.block{uuid.uuid4().hex[:8]}"
-    source = (
-        "def register(registrar, ctx):\n"
-        "    def nightly(task):\n"
-        f"        ctx.book_write({book.id})\n"
-        "        ctx.audit_write('scheduled_run')\n"
-        "    registrar.task('nightly', nightly)\n"
-    ).encode()
-    edit = lambda manifest: manifest.update(
-        api_version=">=1.2.0 <2.0.0", permissions=["audit:write", "book:write"],
-        tasks=[{"name": "nightly", "schedule": {"type": "interval", "minutes": 60}}],
-    )
-    raw, _, _, _ = build(plugin_id=pid, tables=False, files={
-        "backend/main.py": source,
-        "frontend/index.js": b"export default host => ({render: () => host.h('div')});\n",
-    }, edit=edit)
-    try:
-        assert client.post("/api/system/plugins/install", files={"file": ("scheduled.cwp", raw)},
-                           headers=auth).status_code == 200
-        restart()
-        tasks = client.get("/api/system/scheduler/tasks", headers=auth).json()
-        task = next(row for row in tasks if row["task_key"] == f"plugin:{pid}:nightly")
-        # No declaration: the task still starts closed.
-        assert task["enabled"] is False
-        assert task["available"] is True
-        # System tasks are never switchable here.
-        system = next(row for row in tasks if row["owner_type"] == "SYSTEM")
-        assert system["available"] is False
-        assert "系统任务" in system["unavailable_reason"]
-
-        # Disabling the plugin itself is reported instead of a bare 409.
-        from app.models.plugin import PluginRegistry
-        with SessionLocal.begin() as session:
-            session.get(PluginRegistry, pid).desired_enabled = False
-        blocked = next(row for row in client.get("/api/system/scheduler/tasks", headers=auth).json()
-                       if row["task_key"] == f"plugin:{pid}:nightly")
-        assert blocked["available"] is False
-        assert "扩展管理" in blocked["unavailable_reason"]
-    finally:
-        with SessionLocal.begin() as cleanup:
-            cleanup.execute(delete(ScheduledTaskRun).where(ScheduledTaskRun.plugin_id == pid))
-            cleanup.execute(delete(ScheduledTask).where(ScheduledTask.plugin_id == pid))
-
-
 def test_nginx_disables_access_logging_for_secret_bearing_tick():
     root = Path(__file__).resolve().parents[2]
     for config in (root / "deploy/nginx/cwq.conf", root / "deploy/nginx/acct.xins.live.conf"):
@@ -402,11 +144,10 @@ def test_nginx_disables_access_logging_for_secret_bearing_tick():
 
 
 def test_secret_rotation_admin_boundary_and_redaction(client, auth, plain_auth, scheduler_db, monkeypatch, caplog):
-    monkeypatch.setattr(service, "claim_due", lambda _runtime: [])
+    monkeypatch.setattr(service, "claim_due", lambda **kwargs: [])
     endpoints = [
         ("get", "/api/system/scheduler/tasks", {}),
         ("get", "/api/system/scheduler/runs", {}),
-        ("put", "/api/system/scheduler/tasks/com.example.any/task", {"json": {"enabled": True}}),
         ("post", "/api/system/scheduler/secret/rotate", {}),
         ("delete", "/api/system/scheduler/secret/previous", {}),
     ]
@@ -488,9 +229,6 @@ def test_system_tasks_use_existing_services_and_report_failures(scheduler_db, mo
     ))
     service._run_system("oss_backup")
     assert calls == ["scheduler"]
-    monkeypatch.setattr(service, "purge_expired", lambda db: calls.append("cleanup"))
-    service._run_system("plugin_import_cleanup")
-    assert calls == ["scheduler", "cleanup"]
     monkeypatch.setattr(service.backup_service, "run_backup", lambda *args, **kwargs: SimpleNamespace(
         failed=[1], prune_error=None))
     with pytest.raises(RuntimeError, match="备份失败 1 项"):

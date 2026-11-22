@@ -70,12 +70,9 @@ from app.core import system_settings
 from app.core.security import create_access_token
 from app.models import AdminMfaChallenge, AuditLog, McpToken, SysUser
 from app.models.mfa import STATUS_EXPIRED, STATUS_PENDING, STATUS_VERIFIED
-from app.models.plugin import PluginRegistry
-from app.models.scheduler import ScheduledTask
 from app.notify import config as notify_config
 from app.notify import mailer
 from app.notify import mfa as mfa_service
-from app.scheduler import service as scheduler_service
 
 
 # --------------------------------------------------------------------- 夹具
@@ -134,26 +131,6 @@ def sent_mails(monkeypatch):
 
     monkeypatch.setattr(mailer, "send_mail", fake_send_mail)
     return sent
-
-
-@pytest.fixture
-def plugin_task(db):
-    """一条**插件**的定时任务（开关那条路由只认插件自己的任务）。"""
-    plugin_id = "probe-plugin"
-    task_name = "nightly"
-    digest = "d" * 64
-    db.add(PluginRegistry(
-        plugin_id=plugin_id, version="1.0.0", plugin_digest=digest,
-        manifest_version=1, desired_enabled=True, desired_revision="rev-1",
-        access_default="none", runtime_status="PENDING_RESTART",
-        tables=[], manifest_metadata={"id": plugin_id}))
-    db.add(ScheduledTask(
-        task_key=scheduler_service.task_key(plugin_id, task_name),
-        owner_type="PLUGIN", plugin_id=plugin_id, task_name=task_name,
-        plugin_digest=digest, schedule={"type": "interval", "minutes": 30},
-        enabled=True, next_run_at=scheduler_service.utcnow()))
-    db.commit()
-    return plugin_id, task_name
 
 
 # --------------------------------------------------------------------- 助手
@@ -490,20 +467,6 @@ def test_改写凭据类与放松限制类的写路由都要近期二次验证(c
     assert "二次验证" in r.text, (path, r.text)
 
 
-def test_插件定时任务的开关要近期二次验证(client, db, plugin_task,
-                                        stolen_admin_token):
-    """**插件任务跑在宿主进程里** —— 开关它 = 让一段外部代码开始/停止执行。"""
-    plugin_id, task_name = plugin_task
-    r = client.put(f"/api/system/scheduler/tasks/{plugin_id}/{task_name}",
-                   json={"enabled": False}, headers=stolen_admin_token)
-    assert r.status_code == 403, r.text
-    assert "二次验证" in r.text, r.text
-
-    db.expire_all()
-    row = db.get(ScheduledTask, scheduler_service.task_key(plugin_id, task_name))
-    assert row.enabled is True, "被拒的请求居然把插件任务的开关动了"
-
-
 def test_带近期二次验证可以改OCR配置(client, db, fresh_admin_token):
     """**放行的那一半也要钉。**"""
     r = client.put("/api/system/ocr",
@@ -530,18 +493,6 @@ def test_带近期二次验证可以解锁用户(client, db, admin_user, fresh_a
     assert r.status_code == 200, r.text
     db.expire_all()
     assert db.get(SysUser, admin_user.id).failed_logins == 0
-
-
-def test_带近期二次验证可以开关插件定时任务(client, db, plugin_task,
-                                           fresh_admin_token):
-    """**放行的那一半也要钉。**"""
-    plugin_id, task_name = plugin_task
-    r = client.put(f"/api/system/scheduler/tasks/{plugin_id}/{task_name}",
-                   json={"enabled": False}, headers=fresh_admin_token)
-    assert r.status_code == 200, r.text
-    db.expire_all()
-    row = db.get(ScheduledTask, scheduler_service.task_key(plugin_id, task_name))
-    assert row.enabled is False
 
 
 @pytest.mark.parametrize("method,path,kwargs", [

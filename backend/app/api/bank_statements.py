@@ -28,7 +28,6 @@ from app.bankstatement import fundline, service, suspicious
 from app.bankstatement import sharedcard as shared_cards
 from app.models import Book, SysUser, UserBook
 from app.models.accounting import Subject
-from app.plugins.errors import PluginError
 
 router = APIRouter(prefix="/api/books/{book_id}/bank-statements", tags=["流水对账"])
 
@@ -58,13 +57,13 @@ def _card_for(db: Session, user: SysUser, book_id: int,
               subject_id: int) -> Optional[dict]:
     """这个科目登记在哪张共享卡上。
 
-    **插件没装 / 没启用 / 没授权都不算错**：这个功能本来就是插件提供的，
-    没有它，这本账的流水对账照旧按「一本账一条线」跑。
+    **共享卡不可用 / 没授权都不算错**：这个功能是共享卡提供的，没有它，
+    这本账的流水对账照旧按「一本账一条线」跑。
     """
     try:
         return shared_cards.card_for_subject(
             user.id, book_id, _subject_code(db, book_id, subject_id))
-    except PluginError:
+    except HTTPException:
         return None
 
 
@@ -81,19 +80,14 @@ def _register_with_card(user: SysUser, request: Request, card: dict,
         registered = shared_cards.register_statement(
             user.id, int(card["id"]), book_id=book_id,
             filename=filename, data=data, request_id=rid)
-    except PluginError as exc:
-        if "已经有一份对账单" in (exc.message or ""):
-            # 卡里已经有这一期了 —— 正是想要的结果（并发上传同一期，
-            # 或插件还是 2.9.10 那种「重复就报错」的老口径）。
-            return {"id": card.get("id"), "name": card.get("name") or "",
-                    "synced": True, "message": "这张卡已经有这一期的对账单"}
+    except HTTPException as exc:
         log.warning("共享卡登记失败 card=%s rid=%s: %s", card.get("id"), rid, exc)
         return {"id": card.get("id"), "name": card.get("name") or "",
                 "synced": False,
-                "message": f"已上传到本账套，但没有登记到共享卡（{exc.message}）；"
+                "message": f"已上传到本账套，但没有登记到共享卡（{exc.detail}）；"
                            "可以到共享卡对账里重新上传一次"}
     if (registered or {}).get("duplicate"):
-        # 2.9.11 起插件把重复上传当成功返回：卡上那一份原样留着。
+        # 卡上已经有一期了 —— 原样返回，不收第二遍。
         return {"id": card.get("id"), "name": card.get("name") or "",
                 "synced": True, "message": "这张卡已经有这一期的对账单"}
     return {"id": card.get("id"), "name": card.get("name") or "",
@@ -108,14 +102,14 @@ def _card_statement_items(user: SysUser, book: Book,
     """
     try:
         cards = shared_cards.cards_of_book(user.id, book.id)
-    except PluginError:
+    except HTTPException:
         return []
     out: list[dict] = []
     for card in cards:
         codes = {str(m.get("subject_code") or "") for m in card.get("members") or []}
         try:
             rows = shared_cards.card_statements(user.id, int(card["id"]))
-        except PluginError:
+        except HTTPException:
             continue
         for row in rows:
             if _period_taken(items, row.get("period_start"), row.get("period_end")):

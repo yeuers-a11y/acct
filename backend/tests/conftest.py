@@ -324,13 +324,8 @@ def _cached_hash(password: str) -> str:
 #
 #     book=166  subject=23106  period=1977  sys_user=254
 #
-# 累积本身不致命，但它是**最慢那几条用例**的元凶：
-# ``app.plugins.installer.make_backup`` 会**给库里每一个账套各导一份备份**
-# （``scopes = [SYSTEM] + [BOOK for each Book.id]``），再逐份做恢复校验。
-# 账套越多越慢，实测：0 个账套 0.11s → 50 个 1.19s → 150 个 3.42s。
-# 插件升级/卸载/清表三个接口各调一次 ``make_backup``，于是
-# ``test_plugin_lifecycle`` 那条用例在全量并行下要 **57 秒**
-# —— 它自己一个用例吃掉了整轮的四分之一。
+# 累积本身不致命，但它是**最慢那几条用例**的元凶：账套一多，每个用例
+# 建账套（12 个期间 + 140 个科目）与按账套扫表的查询都跟着变慢。
 #
 # **清库怎么做（为什么不 TRUNCATE）。**
 #   · ``TRUNCATE ... CASCADE`` 每张表都要建一个新的物理文件，实测 36 张表
@@ -349,9 +344,7 @@ def _cached_hash(password: str) -> str:
 # 累积，症状又是「某条用例突然变慢」—— 那种问题最难查。
 #
 # **为什么只清 ``public``。** ``test_migration_guardrails`` 的 ``migrated_scratch``
-# 夹具另开一个 schema 跑迁移，那边的表不在 ``public`` 里，不受影响；
-# 插件运行时建出来的 ``plugin_*`` 表也在 ``public`` 里，会被一起清掉
-# （插件夹具自己也会 drop 它们，不冲突）。
+# 夹具另开一个 schema 跑迁移，那边的表不在 ``public`` 里，不受影响。
 #
 # **为什么放在用例「开始前」而不是「结束后」。** 开始前清，顺序上更稳：
 # 上一个用例的夹具（``db`` 的 Session、``client`` 的 TestClient）一定已经
@@ -483,41 +476,6 @@ def _clean_slate():
     if os.environ.get("CWQ_TEST_KEEP_DATA") != "1":
         _clean_public_tables()
     yield
-
-
-@pytest.fixture(scope="session", autouse=True)
-def _isolate_plugin_root(tmp_path_factory):
-    """把插件根目录从**仓库的运行时目录**挪到临时目录。
-
-    为什么必须隔离：插件的**签名密钥封禁名单**（``.revoked-keys``）就写在
-    插件根目录里，而插件根目录默认是 ``data/plugins`` —— 也就是**仓库里的
-    运行时目录**（相对 cwd）。
-
-    一条用例调了「封禁签名密钥」，名单就留在那儿了；下一次跑这套件，
-    用同一把测试密钥（``key_id="test"``，见 ``tests/plugin_helpers.package``）
-    签名的用例全部被判「密钥已撤销」。
-
-    这不是偶发抖动，是**顺序依赖**：第一次跑绿、第二次跑红。
-    实测踩过：仓库里残留一个 ``data/plugins/.revoked-keys``（内容 ``test``），
-    ``test_plugin_security.py::test_signed_package_roundtrip`` 直接红，
-    而且红得毫无道理 —— 它跟封禁没有任何关系。
-
-    更糟的是那是一次**跨进程的污染**：测试跑在开发机上，污染留在工作区里，
-    下一个人 clone 下来第一次跑就是红的。
-
-    所以这里在会话级把插件根目录指到临时目录 —— 测试再怎么写都写不进仓库，
-    也不会流到下一轮。``tests/plugin_fixtures.py`` 的 ``plugin_env`` 夹具
-    会再按用例细分到自己的 ``tmp_path``，那是更细的一层，两边不冲突。
-    """
-    from app.core.config import settings
-
-    root = tmp_path_factory.mktemp("plugin-root")
-    original = settings.plugin_root
-    settings.plugin_root = str(root)
-    try:
-        yield str(root)
-    finally:
-        settings.plugin_root = original
 
 
 # --------------------------------------------------------------------- 基础夹具

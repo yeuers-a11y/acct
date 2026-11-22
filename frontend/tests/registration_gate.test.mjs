@@ -16,7 +16,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
-import { source } from './plugin_test_support.mjs'
+import { source } from './src_support.mjs'
 
 const { registrationView } = await source('/src/utils/registration.js')
 const LOGIN = fs.readFileSync(new URL('../src/views/LoginView.vue', import.meta.url), 'utf8')

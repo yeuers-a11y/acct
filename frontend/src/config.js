@@ -24,7 +24,7 @@
  * 地址会让整站白屏，而默认同源永远是能跑的那个。
  */
 
-/** 后端路由的字面前缀。插件资产路径、API 路径都以它开头。 */
+/** 后端路由的字面前缀。API 路径都以它开头。 */
 export const API_ROOT = '/api'
 
 /** 回落值：源站同源部署。 */
@@ -117,9 +117,9 @@ export const assetBase = normalizeAssetBase(
  *
  * 后端返回的路径一律以 `/api` 开头（那是后端路由的字面前缀，与部署无关），
  * 但浏览器要用它去请求的地方可能是：
- *   · 源站同源：`/api/plugins/assets/...` —— 原样；
- *   · API 在别的域名/别的路径前缀：`https://api.example.com/api/plugins/...`
- *     或 `/backend/api/plugins/...`。
+ *   · 源站同源：`/api/mcp` —— 原样；
+ *   · API 在别的域名/别的路径前缀：`https://api.example.com/api/mcp`
+ *     或 `/backend/api/mcp`。
  *
  * 所以规则是：**剥掉后端那个字面 `/api`，接上配置的 `apiBase`**。
  * 同源时 `apiBase` 就是 `/api`，接回去等于原样 —— 这条规则在两种形态下
@@ -133,44 +133,6 @@ export function toApiUrl(path) {
   if (path === API_ROOT) return apiBase
   if (path.startsWith(API_ROOT + '/')) return apiBase + path.slice(API_ROOT.length)
   return apiBase + (path.startsWith('/') ? path : '/' + path)
-}
-
-/**
- * 取出一个 URL 的**路径部分**（去掉 origin 与查询串）。
- *
- * 插件资产的校验要在「路径」上做（不许有 `..`、不许有 `//`），而后端可能
- * 吐相对路径，也可能吐绝对地址 —— 统一先剥成路径再校验，校验规则就只有
- * 一份，不会因为形态不同而松掉一半。
- */
-export function pathOf(url) {
-  if (typeof url !== 'string' || !url) return null
-  if (/^https?:\/\//i.test(url)) {
-    try {
-      return new URL(url).pathname
-    } catch {
-      return null
-    }
-  }
-  const q = url.indexOf('?')
-  const h = url.indexOf('#')
-  let end = url.length
-  if (q >= 0 && q < end) end = q
-  if (h >= 0 && h < end) end = h
-  return url.slice(0, end)
-}
-
-/**
- * 把后端给的插件资产路径剥成「去掉 `/api` 前缀」的相对路径。
- *
- * 返回 null 表示「不是一条本系统该发的插件资产路径」—— 调用方据此拒掉。
- * 剥掉 `/api` 之后，剩下的部分要能被严格校验（见 plugins/manifest.js）。
- */
-export function stripApiRoot(url) {
-  const p = pathOf(url)
-  if (typeof p !== 'string') return null
-  if (p === API_ROOT) return ''
-  if (p.startsWith(API_ROOT + '/')) return p.slice(API_ROOT.length)
-  return null
 }
 
 /** 调试用：把当前生效的配置摊开给控制台看。 */

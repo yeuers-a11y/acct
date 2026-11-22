@@ -1008,6 +1008,9 @@ def test_head_是本文件认识的那一版():
         "0058_mcp_direct_execution",          # 免身份验证的动作直接执行：提案行记 executed_directly
         "0059_mcp_propose_default_on",        # 提案能力不再按令牌开关：默认 TRUE 并补既有行
         "0060_report_net_measures",           # 存量报表公式改净额口径：本期借/贷、借/贷累计 统一
+        "0061_sharedcard_native",             # 共享卡内化：7 张表从插件前缀改名为宿主表
+        "0062_periodic_native",               # 周期记账内化：4 张业务表改名 + periodic_access
+        "0063_plugin_platform_removal",       # 撤掉插件平台：删平台表与调度表插件列
     }, (
         f"head 变成了 {head_revision()!r} —— 迁移链是不是被改动了？"
         "（新增 revision 的话，把新 head 登记进上面那个集合）")
@@ -1326,8 +1329,11 @@ def test_跨年账套_次年只有期初没有凭证_迁移照样跑得完(scrat
         # 0057 给 MCP 第二阶段加提案字段与令牌账务变更能力位，
         # 0058 记下「这一份是 AI 直接执行的」，
         # 0059 把提案能力改成默认全开，
-        # 0060 把存量报表公式统一成本期金额 / 累计金额。
-        assert ver == "0060_report_net_measures", f"schema 只到 {ver}"
+        # 0060 把存量报表公式统一成本期金额 / 累计金额，
+        # 0061 把共享卡的 7 张插件表改名成宿主表，
+        # 0062 把周期记账的 4 张插件表改名成宿主表并建 periodic_access。
+        # 0063 撤掉插件平台本人（平台表、插件前缀残留表、调度表的插件列）。
+        assert ver == "0063_plugin_platform_removal", f"schema 只到 {ver}"
 
         # 科目表按年度拆开
         rows = conn.execute(text(

@@ -387,7 +387,6 @@ ssh -i ~/.ssh/<你的私钥> root@43.138.178.174 \
 | `/api/print/fonts/v/x/y.woff2` | `public, max-age=31536000, immutable` | 第一次 `MISS`，第二次 **`HIT`** | ✅ 进边缘缓存 |
 | `/api/print/nonexistent` | `no-store` | **`BYPASS`** | ⛔ 被规则明确挡掉 |
 | `/api/print/invoices/1/0.xxx.png` | `no-store` | **`BYPASS`** | ⛔ **新路径当前也是被挡掉的** |
-| `/api/plugins/assets/…` | `no-store` | **`BYPASS`** | ⛔ 被规则明确挡掉 |
 | `/api/books/1/openings.xlsx` | `no-store` | `DYNAMIC` | ✅ 不缓存（源站给了 no-store） |
 | `/api/health` | `no-store` | `DYNAMIC` | ✅ 不缓存 |
 | `/downloads/nonexistent.exe` | **（没有）** | `DYNAMIC` | ⚠️ 源站没给头 → 行为取决于 ESA 默认规则 |
@@ -448,9 +447,6 @@ curl -sI 'https://acct.xins.live/api/print/invoices/<批次>/<页码>.<摘要>.p
 - `/api/print/fonts/**`、`/api/print/invoices/**`：**透传**应用层给的
   `Cache-Control`（200 → `public…immutable`；错误 → `no-store`）。
   发票图片那条 nginx **不藏也不加** `Cache-Control` —— 语义只在应用层一处。
-- `/api/plugins/assets/**`：源站给 `private, no-store`（URL 里带着**有过期
-  时间的票据**，不能给一年 `immutable`）；nginx 的 `/api/` 那条本来就把它
-  统一成 `no-store`。
 - `/api/books/**.xlsx`（导出）：源站显式 `no-store`（**导出的是按登录用户
   区分的账目数据**）。
 - `/downloads/**`：桌面端安装包，路径带 32 位随机串（能力 URL、每次换产物

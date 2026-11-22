@@ -34,9 +34,9 @@ from decimal import Decimal
 
 import openpyxl
 
-RECON = "plugin_275b391c351a_recon"
-ROW = "plugin_275b391c351a_row"
-ALLOC = "plugin_275b391c351a_alloc"
+RECON = "sharedcard_recon"
+ROW = "sharedcard_row"
+ALLOC = "sharedcard_alloc"
 CARD_ID = 3
 
 

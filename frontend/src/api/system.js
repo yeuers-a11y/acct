@@ -39,8 +39,6 @@ export const getBackupRuns = (limit = 50) => http.get('/system/backup/runs', { p
 // `sys_scheduled_task`；这里只是把它摊开给管理员看，并开关**扩展**的任务。
 // 系统任务（如每日备份）归后端管，只读，没有对应的 PUT。
 export const schedulerTasks = () => http.get('/system/scheduler/tasks').then(r => r.data)
-export const setSchedulerTask = (pluginId, taskName, enabled) =>
-  http.put(`/system/scheduler/tasks/${pluginId}/${taskName}`, { enabled }).then(r => r.data)
 export const schedulerRuns = (limit = 50) => http.get('/system/scheduler/runs', { params: { limit } }).then(r => r.data)
 
 // 邮件通知（SMTP）。口令与 OCR token / OSS AccessKey 一样 **只写不读**：

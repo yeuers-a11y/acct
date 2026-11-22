@@ -10,7 +10,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
-import { source } from './plugin_test_support.mjs'
+import { source } from './src_support.mjs'
 
 const { NAV, NAV_GROUPS, navTree, visibleNav } = await source('/src/router/nav.js')
 const LAYOUT = fs.readFileSync(new URL('../src/layouts/MainLayout.vue', import.meta.url), 'utf8')

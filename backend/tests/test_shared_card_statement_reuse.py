@@ -106,13 +106,13 @@ def test_卡上已有这一期时照常上传_卡那边按重复忽略(client, a
 
 
 def test_登记失败不回滚宿主那一份(client, auth, db, book, cash, store, monkeypatch):
-    from app.plugins.errors import PluginError
+    from fastapi import HTTPException
 
     card = _card(book, cash.code)
     monkeypatch.setattr(api.shared_cards, "card_for_subject", lambda *a, **k: card)
 
     def _boom(*a, **k):
-        raise PluginError("PLUGIN_ERROR", "插件写不进去", 500)
+        raise HTTPException(500, "共享卡写不进去")
 
     monkeypatch.setattr(api.shared_cards, "register_statement", _boom)
 
@@ -143,11 +143,11 @@ def test_本账套台账里列出卡上的对账单(client, auth, db, book, cash
     assert shared[0]["id"] is None
 
 
-def test_插件不可用时台账照常(client, auth, db, book, cash, store, monkeypatch):
-    from app.plugins.errors import PluginError
+def test_共享卡不可用时台账照常(client, auth, db, book, cash, store, monkeypatch):
+    from fastapi import HTTPException
 
     def _unavailable(*a, **k):
-        raise PluginError("PLUGIN_UNAVAILABLE", "插件未启用", 503)
+        raise HTTPException(503, "共享卡对账未启用")
 
     monkeypatch.setattr(api.shared_cards, "cards_of_book", _unavailable)
     monkeypatch.setattr(api.shared_cards, "card_for_subject", _unavailable)
@@ -157,13 +157,13 @@ def test_插件不可用时台账照常(client, auth, db, book, cash, store, mon
 
 
 def test_查不到卡上有什么时也放行上传(client, auth, db, book, cash, store, monkeypatch):
-    from app.plugins.errors import PluginError
+    from fastapi import HTTPException
 
     card = _card(book, cash.code)
     monkeypatch.setattr(api.shared_cards, "card_for_subject", lambda *a, **k: card)
 
     def _boom(*a, **k):
-        raise PluginError("PLUGIN_TIMEOUT", "共享卡服务超时", 504)
+        raise HTTPException(504, "共享卡服务超时")
 
     monkeypatch.setattr(api.shared_cards, "register_statement", _boom)
 

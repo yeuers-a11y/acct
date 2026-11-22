@@ -135,18 +135,20 @@ def test_共享卡直接查询与自动改道都拒绝过滤(db, book, principal
     calls = []
     account = _account(db, book)
 
-    def plugin(route, params=None):
-        calls.append(route)
-        assert route == "/cards", "不支持的筛选不应读取共享卡流水"
-        return {"cards": [{"id": 7, "name": "共享卡", "members": [
-            {"book_id": book.id, "subject_code": account.code}]}]}
+    def cards(tc):
+        calls.append("cards")
+        return [{"id": 7, "name": "共享卡", "summary": {}, "members": [
+            {"book_id": book.id, "subject_code": account.code}]}]
 
-    monkeypatch.setattr(sharedcard, "_call", plugin)
+    # 不支持的筛选不应读取共享卡流水：真去读就打到 ``fund_line_of`` 上。
+    monkeypatch.setattr(sharedcard, "cards_of", cards)
+    monkeypatch.setattr(sharedcard, "fund_line_of",
+                        lambda *a, **k: (_ for _ in ()).throw(AssertionError("不该读卡流水")))
     source_id = f"account:{book.id}:{account.id}" if redirect else "shared_card:7"
     error = call_tool_expect_error("get_fund_line", principal, source_id=source_id, row_status="OPEN")
     assert error.code == "bad_request"
     assert "row_status" in error.message and "共享卡" in error.message
-    assert calls == (["/cards"] if redirect else [])
+    assert calls == (["cards"] if redirect else [])
 
 
 def test_状态筛选仍校验账套授权(db, book, plain_user):

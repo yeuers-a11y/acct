@@ -21,10 +21,9 @@ def tick(request: Request, background: BackgroundTasks):
     if not service.valid_trigger(token, expected):
         raise HTTPException(401, "调度触发密钥无效")
 
-    runtime = getattr(request.app.state, "plugin_runtime", None)
-    claims = service.claim_due(runtime)
+    claims = service.claim_due()
     if claims:
-        background.add_task(service.execute_claims, claims, runtime)
+        background.add_task(service.execute_claims, claims)
     return JSONResponse(
         status_code=202,
         content={"ok": True, "accepted": len(claims), "run_ids": [item["run_id"] for item in claims]},

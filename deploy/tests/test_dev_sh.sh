@@ -11,19 +11,11 @@
 # 父进程此刻阻塞在 os_waitpid，于是事件永远轮不到被看一眼。实测连发两次
 # SIGTERM 纹丝不动，kill -9 之后端口才释放。
 #
-# 钉住七件事：
+# 钉住四件事：
 #   1. 楔住时 ./dev.sh **必须返回非零**，且**不许**打印「好了」；
 #   2. 它必须把楔住的那个进程组真的清掉 —— 否则下一次 ./dev.sh 照样起不来；
 #   3. 预检不过时**不许**把 uvicorn 拉起来（闸门必须在进程起来之前）；
 #   4. stop 必须 TERM → 等待 → KILL 升级，而不是 kill 一次就放弃。
-#
-# 第 5–7 条是 2026-10-18 接入受信任插件后加的。它们防的是**反向回归**：
-# 为了让本地能调试插件，把默认的热重载路径一起改掉 —— 那样默认体验被牺牲，
-# 而且没人会发现（因为插件默认关着，平时根本看不出来）。所以插件的判据是
-# 「关着时一个字节都不能变」，不是「开着时能跑」。
-#   5. 插件关着时仍然走 uvicorn --reload，且不碰 supervisor、不问屏障；
-#   6. 插件开着时改走 scripts/start_server.py，显式带 --workers，且不含 --reload；
-#   7. 插件路径下屏障真的被调用过，且结果被报出来。
 #
 # 运行：bash deploy/tests/test_dev_sh.sh
 set -uo pipefail
@@ -81,22 +73,18 @@ make_sandbox() {
   cp "$REPO/dev.sh" "$SB/dev.sh"
   chmod +x "$SB/dev.sh"
 
-  # 假 python 按 argv 区分三件事：
-  #   * 探插件开关（-c ... plugin_enabled ...）→ 答 FAKE_PLUGIN_ENABLED，默认 0；
+  # 假 python 按 argv 区分两件事：
   #   * 跑 preflight → 按替身变量答；
-  #   * 其余一切调用（含被 start_server.py 拉起的那次）→ 记下 argv 后立刻退出。
+  #   * 其余一切调用 → 记下 argv 后立刻退出。
   #
   # **记 argv 是「这次选了哪条启动命令」的唯一可观察证据。** 沙箱里没有真的
-  # uvicorn，插件路径那个假进程一退出后端就死，所以后面两条用例断言的是
-  # 命令与文案，**不是 rc** —— 断言 rc 就是在断言「起不来」。
+  # uvicorn，假进程一退出后端就死，所以后面断言的是命令与文案，**不是 rc**
+  # —— 断言 rc 就是在断言「起不来」。
   export PY_CALLS_LOG="$SB/spawn-calls.log"
   : > "$PY_CALLS_LOG"
   cat > "$SB/backend/.venv/bin/python" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "${PY_CALLS_LOG:-/dev/null}"
-case "$*" in
-  *plugin_enabled*) printf '%s' "${FAKE_PLUGIN_ENABLED:-0}"; exit 0 ;;
-esac
 echo "${FAKE_PREFLIGHT_MSG:-  ✓ schema 就绪（数据库 revision 0025_backup_run）}"
 exit "${FAKE_PREFLIGHT_RC:-0}"
 EOF
@@ -254,7 +242,7 @@ else
 fi
 
 echo
-echo "== 5. 默认路径仍然是 uvicorn --reload（插件是 opt-in，不能反客为主）=="
+echo "== 5. 后端走 uvicorn --reload =="
 # ==========================================================================
 # 这里**故意不**预起应答服务：预起了 dev.sh 会认为 backend 已在跑、直接跳过
 # 启动分支，那样就什么命令都没被发起，等于什么都没测。
@@ -264,50 +252,9 @@ echo "$out" | sed 's/^/    | /'
 calls=$(cat "$PY_CALLS_LOG" 2>/dev/null)
 [ "$rc" -ne 0 ]; chk $? "沙箱里没有真的 uvicorn，起不来是对的（实际 rc=${rc}）"
 printf '%s' "$calls" | grep -q -- '--reload'
-chk $? "默认仍走热重载（改后端代码立刻生效这件事不能被插件改掉）"
+chk $? "走热重载（改后端代码立刻生效）"
 printf '%s' "$calls" | grep -q 'app.main:app'
-chk $? "默认仍直接拉起 uvicorn app.main:app"
-! printf '%s' "$calls" | grep -q 'start_server.py'
-chk $? "插件关着时不碰 supervisor 入口"
-! printf '%s' "$calls" | grep -q 'plugin_status.py'
-chk $? "插件关着时不问屏障（没有插件就没有代次要等）"
-
-# ==========================================================================
-echo "== 6. 本地开了插件：改走 supervisor 入口，并交出热重载 =="
-# ==========================================================================
-make_sandbox
-out=$(FAKE_PLUGIN_ENABLED=1 "$SB/dev.sh" 2>&1); rc=$?
-echo "$out" | sed 's/^/    | /'
-calls=$(cat "$PY_CALLS_LOG" 2>/dev/null)
-printf '%s' "$calls" | grep -q 'scripts/start_server.py'
-chk $? "探测到插件开启后改走 supervisor（否则 worker 没有 generation，一律 503）"
-printf '%s' "$calls" | grep -q -- '--workers 2'
-chk $? "显式传了 worker 数（CWQ_PLUGIN_EXPECTED_WORKERS 要等于实际 worker 数）"
-! printf '%s' "$calls" | grep -q -- '--reload'
-chk $? "插件路径不含 --reload（重载会换 worker，cohort 永远凑不齐）"
-printf '%s' "$out" | grep -q '放弃热重载'
-chk $? "明说放弃了热重载（否则开发者改完代码还在等它生效）"
-! printf '%s' "$out" | grep -q '好了：'
-chk $? "没真起来就不打印「好了」"
-
-# ==========================================================================
-echo "== 7. 插件路径下屏障真的被问了（不是写在那儿没人调）=="
-# ==========================================================================
-# 这一条要 RC=0 才会走到屏障，所以这里预起应答服务，让就绪探测通过。
-# 代价是启动分支被跳过（见上一条的说明）—— 两条各测一半，合起来才完整。
-make_sandbox
-if start_serve 8000 "$SB/.run/backend.pid" && start_serve 5173 "$SB/.run/frontend.pid"; then
-  out=$(FAKE_PLUGIN_ENABLED=1 "$SB/dev.sh" 2>&1); rc=$?
-  echo "$out" | sed 's/^/    | /'
-  calls=$(cat "$PY_CALLS_LOG" 2>/dev/null)
-  [ "$rc" -eq 0 ]; chk $? "核心服务正常时仍返回 0（实际 rc=${rc}）"
-  printf '%s' "$calls" | grep -q 'plugin_status.py'
-  chk $? "探测通过后真的调了 scripts/plugin_status.py"
-  printf '%s' "$out" | grep -q '插件 worker 屏障已通过'
-  chk $? "屏障结果被报出来了（主服务活着不等于插件可用）"
-else
-  no "应答服务没起来 —— 本用例全部结论无效"
-fi
+chk $? "直接拉起 uvicorn app.main:app"
 
 echo
 echo "---- dev.sh 沙箱演练：$PASS 通过，$FAIL 失败 ----"

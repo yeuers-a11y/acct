@@ -10,16 +10,6 @@ const routes = [
   // **改这一处就要改那一处**：以前两边各写一份，改了一处忘了另一处，
   // 令牌一失效就跳到一个不存在的地址，页面上只剩一片白。
   { path: '/login', name: 'login', component: () => import('@/views/LoginView.vue'), meta: { public: true } },
-  // 插件开发文档：全站**唯一**免登录的页面，也是全站**唯一没有入口**的页面。
-  //
-  // 「没有入口」不是靠自觉，而是靠它不在 nav.js 的 NAV 里 —— 不在 NAV
-  // 就不会出现在侧栏和顶部模块，tabs.js 的 KNOWN_KEYS（由 NAV 派生）也
-  // 自动不含它，于是标签页和 localStorage 同样不会记它。任何页面、README、
-  // ARCHITECTURE 都不放它的链接；tests/docs_page.test.mjs 会把这条钉死。
-  //
-  // 放成顶层路由而不是 '/' 的 children，正是为了不经过 MainLayout：
-  // 不创建标签页，也不用它的账套/期间选择器。
-  { path: '/docs', name: 'docs', component: () => import('@/views/docs/DocsView.vue'), meta: { public: true, title: '插件开发文档' } },
   // AI 修改提案的审核页。
   //
   // **顶层、受登录保护、不经过 MainLayout**：审核页不依赖全局账套选择器，
@@ -33,8 +23,11 @@ const routes = [
     component: () => import('@/layouts/MainLayout.vue'),
     redirect: '/books',
     children: [
-      { path: 'plugin/:pluginId/:rest(.*)*', name: 'plugin-entry', component: () => import('@/plugins/unavailable').then(m => m.PluginUnavailable) },
-      { path: 'plugins', name: 'plugins', component: () => import('@/views/system/PluginManager.vue'), meta: { title: '扩展管理', adminOnly: true } },
+      // 共享卡对账从前是插件页（`/plugin/com.cwq.sharedcard`）。它内化进宿主
+      // 之后，老书签、老链接要落到新页面上去 —— 落到「扩展暂不可用」那一屏
+      // 等于告诉用户「你那个功能没了」，其实只是搬家了。
+      { path: 'plugin/com.cwq.sharedcard/:rest(.*)*', redirect: '/sharedcard' },
+      { path: 'plugin/com.cwq.periodic/:rest(.*)*', redirect: '/periodic' },
       { path: 'scheduler-tasks', name: 'scheduler-tasks', component: () => import('@/views/system/SchedulerTasks.vue'), meta: { title: '计划任务', adminOnly: true } },
       { path: 'books', name: 'books', component: () => import('@/views/book/BookManager.vue'), meta: { title: '账套管理' } },
       { path: 'openings', name: 'openings', component: () => import('@/views/book/OpeningBalance.vue'), meta: { title: '期初余额', requiresBook: true } },
@@ -55,6 +48,13 @@ const routes = [
       { path: 'vouchers/invoices', name: 'invoice-import', component: () => import('@/views/voucher/InvoiceImport.vue'), meta: { title: '发票导入', requiresBook: true } },
       // 流水对账：与「发票导入」**同级**的独立功能（不是发票导入的附属）。
       { path: 'vouchers/reconciliation', name: 'flow-reconciliation', component: () => import('@/views/bank/FlowReconciliation.vue'), meta: { title: '流水对账', requiresBook: true } },
+      // 共享卡对账：**从前是插件页**（`/plugin/com.cwq.sharedcard`），
+      // 内化进宿主之后是宿主自己的路由。子路径与页面代码都没变 ——
+      // 变的只有前缀（`/api/sharedcard`）与这条路由本身。
+      { path: 'sharedcard', name: 'sharedcard', component: () => import('@/sharedcard'), meta: { title: '共享卡对账' } },
+      // 周期记账：**从前是插件页**（`/plugin/com.cwq.periodic`），内化之后是
+      // 宿主自己的路由。子路径与页面代码都没变，变的只有前缀（`/api/periodic`）。
+      { path: 'periodic', name: 'periodic', component: () => import('@/periodic'), meta: { title: '周期记账' } },
       { path: 'print-templates', name: 'print-templates', component: () => import('@/views/print/PrintTemplate.vue'), meta: { title: '打印模板', requiresBook: true } },
       { path: 'users', name: 'users', component: () => import('@/views/system/UserAdmin.vue'), meta: { title: '用户与授权', adminOnly: true } },
       // 个人资料：**不占侧栏**，入口在右上角的账号菜单里。

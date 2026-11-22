@@ -7,7 +7,7 @@
   · ``get_fund_line(source_id="account:A:科目")`` 在这个科目登记于共享卡时
     **自动改道**成整张卡，并在 notes 里说明改了道；
   · ``list_fund_sources`` **不再单列**卡成员的科目（否则 agent 会挑那个 id）；
-  · 插件不可用时**退回单科目口径**，不能因此查不到东西。
+  · 共享卡不可用时**退回单科目口径**，不能因此查不到东西。
 """
 from __future__ import annotations
 
@@ -81,34 +81,51 @@ def account(db, book):
     return row
 
 
-def _fake_plugin(book_id, *, cards_calls=None):
-    """按路由名分派插件回包；``/cards`` 里的成员指向 ``book_id`` 的 100201。"""
+def _card(book_id, **extra):
+    """成员指向 ``book_id`` 的 100201 的那张卡。"""
+    card = dict(CARD, members=[dict(CARD["members"][0], book_id=book_id)],
+                summary={})
+    card.update(extra)
+    return card
 
-    def _plugin(route, params=None):
-        if cards_calls is not None:
-            cards_calls.append(route)
-        if route == "/cards":
-            return {"cards": [dict(CARD, members=[dict(CARD["members"][0], book_id=book_id)])]}
-        assert route == "/cards/7/fund-line", route
-        return {
-            "card": {"id": 7, "name": "工行卡", "bank_name": "工行", "account_no": "6222"},
-            "members": [{"book_id": book_id, "book_name": "甲账套"}],
-            "scope": {"from_date": "2026-07-01", "to_date": "2026-07-31"},
-            "rows": [{"id": "1", "tx_date": "2026-07-03", "tx_time": "",
-                      "direction": "IN", "amount": "100.00", "balance": "1100.00",
-                      "summary": "货款", "purpose": "", "counterparty": "",
-                      "ownership": "", "owner_name": ""}],
-            "total": 1, "page": params.get("page") if params else 1, "page_size": 50,
-            "totals": {"count": 1, "income": "100.00", "expense": "0.00",
-                       "opening": "1000.00", "closing": "1100.00", "statement_count": 1},
-            "chain": {"ok": True, "issues": []},
-        }
 
-    return _plugin
+LINE = {
+    "card": {"id": 7, "name": "工行卡", "bank_name": "工行", "account_no": "6222"},
+    "members": [],
+    "scope": {"from_date": "2026-07-01", "to_date": "2026-07-31"},
+    "rows": [{"id": "1", "tx_date": "2026-07-03", "tx_time": "",
+              "direction": "IN", "amount": "100.00", "balance": "1100.00",
+              "summary": "货款", "purpose": "", "counterparty": "",
+              "ownership": "", "owner_name": ""}],
+    "total": 1, "page": 1, "page_size": 50,
+    "totals": {"count": 1, "income": "100.00", "expense": "0.00",
+               "opening": "1000.00", "closing": "1100.00", "statement_count": 1},
+    "chain": {"ok": True, "issues": []},
+}
+
+
+def _patch(monkeypatch, book_id, *, cards=None, line=LINE):
+    """换掉宿主那两个入口：``cards_of`` 回卡列表，``fund_line_of`` 回银行线。
+
+    ``line=None`` 表示这组用例不该去读资金线 —— 真读了就当场失败。
+    """
+    cards = [_card(book_id)] if cards is None else cards
+    bank_line = None if line is None else dict(
+        line, members=[{"book_id": book_id, "book_name": "甲账套"}])
+
+    def _cards(tc):
+        return list(cards)
+
+    def _line(tc, card_id, *, month=None, page=1, page_size=50):
+        assert bank_line is not None, f"不该查卡 {card_id}"
+        return dict(bank_line, page=page)
+
+    monkeypatch.setattr(sharedcard, "cards_of", _cards)
+    monkeypatch.setattr(sharedcard, "fund_line_of", _line)
 
 
 def test_科目在共享卡上时资金线改成整张卡(ctx, db, book, account, monkeypatch):
-    monkeypatch.setattr(sharedcard, "_call", _fake_plugin(book.id))
+    _patch(monkeypatch, book.id)
 
     out = _call(detail.get_fund_line, ctx=ctx,
                 source_id=f"account:{book.id}:{account.id}")
@@ -122,7 +139,7 @@ def test_科目在共享卡上时资金线改成整张卡(ctx, db, book, account
 
 
 def test_改道时传的日期范围要说没用上(ctx, db, book, account, monkeypatch):
-    monkeypatch.setattr(sharedcard, "_call", _fake_plugin(book.id))
+    _patch(monkeypatch, book.id)
 
     out = _call(detail.get_fund_line, ctx=ctx,
                 source_id=f"account:{book.id}:{account.id}",
@@ -135,7 +152,7 @@ def test_改道时传的日期范围要说没用上(ctx, db, book, account, monk
 
 def test_只传一个日期时ignored_params只列那一个(ctx, db, book, account,
                                               monkeypatch):
-    monkeypatch.setattr(sharedcard, "_call", _fake_plugin(book.id))
+    _patch(monkeypatch, book.id)
 
     out = _call(detail.get_fund_line, ctx=ctx,
                 source_id=f"account:{book.id}:{account.id}",
@@ -147,7 +164,7 @@ def test_只传一个日期时ignored_params只列那一个(ctx, db, book, accou
 def test_没传日期时返回体里没有ignored_params键(ctx, db, book, account,
                                           monkeypatch):
     """没参数被忽略时不出这个键 —— 每次调用白带一个空数组是噪音。"""
-    monkeypatch.setattr(sharedcard, "_call", _fake_plugin(book.id))
+    _patch(monkeypatch, book.id)
 
     out = _call(detail.get_fund_line, ctx=ctx,
                 source_id=f"account:{book.id}:{account.id}")
@@ -156,14 +173,10 @@ def test_没传日期时返回体里没有ignored_params键(ctx, db, book, accou
 
 
 def test_科目不在卡上时照旧查单科目(ctx, db, book, account, monkeypatch):
-    def _no_cards(route, params=None):
-        if route == "/cards":
-            return {"cards": [dict(CARD, members=[{"book_id": book.id,
-                                                   "subject_code": "100299",
-                                                   "enabled": True}])]}
-        raise AssertionError(f"不该调 {route}")
-
-    monkeypatch.setattr(sharedcard, "_call", _no_cards)
+    other_code = dict(CARD, summary={}, members=[{"book_id": book.id,
+                                                  "subject_code": "100299",
+                                                  "enabled": True}])
+    _patch(monkeypatch, book.id, cards=[other_code], line=None)
 
     out = _call(detail.get_fund_line, ctx=ctx,
                 source_id=f"account:{book.id}:{account.id}")
@@ -172,14 +185,13 @@ def test_科目不在卡上时照旧查单科目(ctx, db, book, account, monkeyp
     assert out["source_id"] == f"account:{book.id}:{account.id}"
 
 
-def test_插件不可用时退回单科目口径(ctx, db, book, account, monkeypatch):
+def test_共享卡不可用时退回单科目口径(ctx, db, book, account, monkeypatch):
     from app.mcp.errors import McpNotSupportedError
 
-    def _unavailable(route, params=None):
-        # ``_call`` 会把插件异常翻成 MCP 错误，这里直接抛翻好的那一种。
+    def _unavailable(tc):
         raise McpNotSupportedError("共享卡对账功能尚未在当前部署中启用")
 
-    monkeypatch.setattr(sharedcard, "_call", _unavailable)
+    monkeypatch.setattr(sharedcard, "cards_of", _unavailable)
 
     out = _call(detail.get_fund_line, ctx=ctx,
                 source_id=f"account:{book.id}:{account.id}")
@@ -187,18 +199,14 @@ def test_插件不可用时退回单科目口径(ctx, db, book, account, monkeyp
     assert out["source_kind"] == "ACCOUNT"
 
 
-def test_共享卡的has_statement由插件给出(ctx, db, book, account, monkeypatch):
-    """共享卡的对账单状态**不是 null**：插件的 /cards 每张卡带 summary
+def test_共享卡的has_statement由卡列表给出(ctx, db, book, account, monkeypatch):
+    """共享卡的对账单状态**不是 null**：卡列表每张卡带 summary
     （最近一份对账单），agent 不用逐卡补查。"""
-    def _plugin(route, params=None):
-        assert route == "/cards", route
-        card = dict(CARD, members=[dict(CARD["members"][0], book_id=book.id)])
-        card["summary"] = {"statement_id": 3, "period_start": "2026-07-01",
-                           "period_end": "2026-07-31", "row_count": 12,
-                           "assigned": 12, "pending": 0}
-        return {"cards": [card]}
+    summary = {"statement_id": 3, "period_start": "2026-07-01",
+               "period_end": "2026-07-31", "row_count": 12,
+               "assigned": 12, "pending": 0}
+    _patch(monkeypatch, book.id, cards=[_card(book.id, summary=summary)])
 
-    monkeypatch.setattr(sharedcard, "_call", _plugin)
     out = _call(detail.list_fund_sources, ctx=ctx, book_id=book.id)
     card = next(item for item in out["sources"] if item["kind"] == "SHARED_CARD")
     assert card["has_statement"] is True
@@ -206,13 +214,8 @@ def test_共享卡的has_statement由插件给出(ctx, db, book, account, monkey
 
 
 def test_共享卡没有对账单时说未导入(ctx, db, book, account, monkeypatch):
-    def _plugin(route, params=None):
-        assert route == "/cards", route
-        card = dict(CARD, members=[dict(CARD["members"][0], book_id=book.id)])
-        card["summary"] = {}
-        return {"cards": [card]}
+    _patch(monkeypatch, book.id, cards=[_card(book.id)])
 
-    monkeypatch.setattr(sharedcard, "_call", _plugin)
     out = _call(detail.list_fund_sources, ctx=ctx, book_id=book.id)
     card = next(item for item in out["sources"] if item["kind"] == "SHARED_CARD")
     assert card["has_statement"] is False
@@ -220,7 +223,7 @@ def test_共享卡没有对账单时说未导入(ctx, db, book, account, monkeyp
 
 
 def test_资金源清单不再单列卡成员的科目(ctx, db, book, account, monkeypatch):
-    monkeypatch.setattr(sharedcard, "_call", _fake_plugin(book.id))
+    _patch(monkeypatch, book.id)
 
     out = _call(detail.list_fund_sources, ctx=ctx, book_id=book.id)
     sources = out["sources"]

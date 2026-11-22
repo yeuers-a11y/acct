@@ -247,3 +247,41 @@ class RowBudget:
             out.append(row)
             self.tick()
         return out
+
+
+def read_upload_payload(file, *, limit: int | None = None,
+                        label: str = "文件") -> dict:
+    """把一个上传文件读成「名字 + 内容 + 摘要」的形状。
+
+    **这是插件 SDK 时代 ``app/plugins/uploads.py`` 的真身**：那份只做了两件事
+    —— 套上宿主的容量闸、把文件读成一个 dict。插件平台撤掉后，共享卡内化进
+    宿主，这条路继续用，只是搬进了宿主自己的工具模块。
+
+    * 容量闸：读取字节数与解压体积都按宿主上限；调用方可以给**更小**的上限，
+      但不能放宽。
+    * 文件名：只取最后一段、去掉控制字符、长度封顶 —— 落盘时要用。
+    * 内容：只在这一次调用里返回，调用方自己决定存不存。
+    """
+    import hashlib
+
+    from fastapi import HTTPException
+
+    if not hasattr(file, "file") or not hasattr(file, "filename"):
+        raise HTTPException(400, "上传对象无效")
+    if limit is not None and (type(limit) is not int or limit <= 0):
+        raise HTTPException(400, "文件读取上限无效")
+    cap = upload_limit() if limit is None else min(upload_limit(), limit)
+    try:
+        raw = read_upload_sync(file, limit=cap, label=label)
+        check_archive_size(raw, label=label)
+    except UploadTooLarge as exc:
+        raise HTTPException(413, str(exc)) from exc
+    if not raw:
+        raise HTTPException(400, f"{label}不能为空")
+    name = str(file.filename or "").replace("\\", "/").rsplit("/", 1)[-1]
+    name = "".join(char for char in name if ord(char) >= 32 and ord(char) != 127)[:256]
+    if not name or name in {".", ".."}:
+        raise HTTPException(400, f"{label}名无效")
+    content_type = str(getattr(file, "content_type", "") or "")[:128]
+    return {"filename": name, "content_type": content_type, "size": len(raw),
+            "sha256": hashlib.sha256(raw).hexdigest(), "content": raw}

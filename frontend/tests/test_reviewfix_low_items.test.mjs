@@ -8,7 +8,6 @@
  *
  * 逐条：
  *   L-30 凭证页同屏两种金额写法（合计格逐位落格 / 页脚是文本）—— 写清，别强行统一；
- *   L-31 插件与宿主同页同权限 —— 信任边界要写在代码里（架构选择，不改架构）；
  *   L-32 登录地址两处各写一份 —— 抽一个常量，并让两边对得上；
  *   L-33 前端 displayBalance 与后端 display_side 约定相反 —— 文件顶上要有一句警告；
  *   L-34 仓库无 lint —— 加一条**零依赖**的语法自检（不加新依赖）。
@@ -23,7 +22,6 @@ const ROOT = fileURLToPath(new URL('../', import.meta.url))
 const read = (rel) => fs.readFileSync(new URL(rel, import.meta.url), 'utf8')
 
 const VOUCHER = read('../src/views/voucher/VoucherEdit.vue')
-const PLUGIN = read('../src/plugins/runtime.js')
 const CLIENT = read('../src/api/client.js')
 const ROUTER = read('../src/router/index.js')
 const BALANCE = read('../src/utils/balanceSign.js')
@@ -47,22 +45,6 @@ test('页脚金额走整数分的那一份（moneyText），不是浮点的 fmt'
   assert.ok(m, '源码里找不到 diffTag')
   assert.match(m[0], /moneyText\(/, '页脚差额没有走 moneyText')
   assert.doesNotMatch(m[0], /fmt\(/, '页脚差额又走回浮点的 fmt 了')
-})
-
-console.log('')
-console.log('== L-31 插件与宿主同页同权限：信任边界写在代码里 ==')
-
-test('runtime.js 的文件头写明了「插件与宿主同权限、令牌对插件可见」', () => {
-  const head = PLUGIN.slice(0, 2000)
-  assert.match(head, /信任边界/, 'runtime.js 顶上没有写信任边界')
-  assert.match(head, /同页、同权限|同页同权限/, '没有写明插件与宿主同页同权限')
-  assert.match(head, /cwq_token/, '没有写明令牌对插件可见')
-  assert.match(head, /只安装可信插件|可信插件/, '没有写明信任前提')
-})
-
-test('没有改成别的架构（host 仍然是冻结的、插件仍然是同页执行）', () => {
-  assert.match(PLUGIN, /Object\.freeze\(\{ h: Vue\.h/, 'host 不再是冻结的了 —— 架构被改动了')
-  assert.match(PLUGIN, /module\.default\(host\)/, '插件不再拿到 host —— 架构被改动了')
 })
 
 console.log('')

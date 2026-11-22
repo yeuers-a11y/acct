@@ -15,25 +15,27 @@
 * **不能乱减** —— 两侧的区间与口径都不同，账面侧还是「各账套登记科目」的
   合计，不等于这张卡的应有余额。
 
-**口径只有一份**：这几段读的是**插件**算出来的那两条线（共享卡对账插件的
-工作台模型），不是宿主另算一遍。宿主这边只做三件事 —— 代用户调插件的只读
-路由、把插件的字段翻成 agent 看得懂的话、把「这两边不能直接相减」这件事
-写进 ``notes[]``。
+**口径只有一份**：这几段读的是**共享卡自己**算出来的那两条线（共享卡对账的
+工作台模型），不是宿主另算一遍。宿主这边只做三件事 —— 以那个用户的身份读
+共享卡、把字段翻成 agent 看得懂的话、把「这两边不能直接相减」这件事写进
+``notes[]``。
 
-**为什么是代用户调用而不是宿主直读插件表**：插件的表在同一个库里，宿主技术上
-读得到，但那样就成了**第二份口径**（插件算一遍、宿主再算一遍），两边迟早漂。
-代调插件路由则只有一份算式，且插件自己的权限判断（账套授权、卡的归属）
-一条不少地生效 —— 调用者始终是**那个用户**。
+**共享卡已经内化进宿主**（从前是插件）：表是宿主自己的表，算式也只有一份 ——
+宿主、页面与 MCP 走的是**同一个** :mod:`app.sharedcard.service`，不存在
+「插件算一遍、宿主再算一遍」的第二份口径。权限判断一条不少地生效：卡归
+建它的人所有、账套按授权过滤、共享卡整体**逐个授权** —— 调用者始终是
+**那个用户**。
 
 **写只开一条窄路**：``link_shared_card_vouchers`` 能把流水与凭证**关联**
-起来、``unlink_shared_card_vouchers`` 能把一条关联**撤销**（写的都是插件的
-核对记录，不是凭证、不是账上的数）。两者默认关着
+起来、``unlink_shared_card_vouchers`` 能把一条关联**撤销**（写的都是核对
+记录，不是凭证、不是账上的数）。两者默认关着
 （``MCP_SHAREDCARD_WRITES_ENABLED``），且校验全部沿用页面那条路径。
 """
-import json
+from contextlib import contextmanager
 from decimal import Decimal, InvalidOperation
 from typing import Annotated, Optional
 
+from fastapi import HTTPException
 from mcp.server.mcpserver import Context
 from pydantic import Field
 
@@ -50,24 +52,10 @@ from app.mcp.tools.base import (
     LooseText, Page, PageSize, add_readonly_tool, add_write_tool,
     current_tool_context, envelope, mcp_tool, paging_block,
 )
-from app.plugins.call import call_plugin_route, call_plugin_write
-from app.plugins.errors import PluginError
-
-#: 共享卡对账插件的 id。
-#:
-#: **为什么宿主知道这个 id**：这一组工具是**为这个插件**写的（它服务的是这个
-#: 产品的一个具体功能），不是一个通用插件桥。插件没装、没启用或没给这个用户
-#: 授权时，工具会明确说「共享卡对账插件不可用」，而不是回一个空列表 ——
-#: 空的列表会被 agent 读成「没有共享卡」。
-SHARED_CARD_PLUGIN = "com.cwq.sharedcard"
-SHARED_CARD_MIN_VERSION = "2.4.0"
-#: 流水↔凭证关联（``/voucher-links``）是 2.9.9 才有的路由。
-#:
-#: **只抬这一条路由的门槛，不动组级的**：旧插件上的资金线、账面线照样能用，
-#: 不能因为这一个新工具把它们的门槛也一起抬高。
-SHARED_CARD_VOUCHER_LINKS_MIN_VERSION = "2.9.9"
-#: 建立关联（``POST /voucher-links``）是 2.9.10 才有的路由。
-SHARED_CARD_VOUCHER_LINKS_WRITE_MIN_VERSION = "2.9.10"
+from app.models.system import SysUser
+from app.sharedcard import service
+from app.sharedcard.access import require_sharedcard_access
+from app.sharedcard.ctx import Ctx
 
 
 # --------------------------------------------------------------------------- 参数契约
@@ -77,64 +65,64 @@ Month = Annotated[Optional[str], Field(
     description="会计月份 YYYY-MM，如 2026-08；不传表示全部已导入的期间")]
 
 
-def _plugin_error(exc: PluginError) -> Exception:
-    """插件的错误翻成 MCP 的错误 —— **保留它自己的话**。
+def _host_error(exc: HTTPException) -> Exception:
+    """共享卡的报错翻成 MCP 的错误 —— **保留它自己的话**。
 
-    插件抛的 ``HTTPException`` 里那句话是写给用户看的业务提示（「这张卡没有
+    共享卡抛的 ``HTTPException`` 里那句话是写给用户看的业务提示（「这张卡没有
     2026-08 的银行流水」），换掉它就等于把「为什么不行」这条信息丢了。
     """
-    if exc.status == 403:
-        return McpForbiddenError(exc.message or "当前账号没有共享卡对账权限")
-    if exc.code in {"PLUGIN_CAPABILITY_UNAVAILABLE", "PLUGIN_NOT_FOUND_OR_UNAVAILABLE",
-                    "PLUGIN_UNAVAILABLE", "PLUGIN_NOT_RUNNING"}:
-        return McpNotSupportedError("共享卡对账功能尚未在当前部署中启用，请联系管理员。")
-    message = exc.message or "共享卡对账调用失败"
-    if exc.status == 404:
+    message = exc.detail if isinstance(exc.detail, str) else "共享卡对账调用失败"
+    status = int(exc.status_code or 500)
+    if status == 403:
+        return McpForbiddenError(message)
+    if status == 404:
         return McpNotFoundError(message)
-    if exc.status == 504 or exc.code == "PLUGIN_TIMEOUT":
+    if status == 503:
+        return McpNotSupportedError("共享卡对账功能尚未在当前部署中启用，请联系管理员。")
+    if status == 504:
         return McpTimeoutError(message)
-    if exc.status in (400, 409, 422):
+    if status in (400, 409, 422):
         return McpBadRequest(message)
     return McpInternalError(message)
 
 
-def _call(route: str, params: Optional[dict] = None, *,
-          minimum_version: Optional[str] = None):
-    """以**当前 MCP 主体**的身份调插件的只读路由。
-
-    ``minimum_version`` 只给**某一条路由是后来才有的**那种情况用；不传就用
-    组级门槛 ``SHARED_CARD_MIN_VERSION``。旧插件上老工具照常能用。
-    """
-    tc = current_tool_context()
+@contextmanager
+def _host_errors():
+    """把共享卡抛的 ``HTTPException`` 翻成 MCP 的错误。"""
     try:
-        return call_plugin_route(SHARED_CARD_PLUGIN, route,
-                                 user_id=tc.principal.user_id,
-                                 params=params or {}, request_id=tc.request_id,
-                                 minimum_version=minimum_version or SHARED_CARD_MIN_VERSION)
-    except PluginError as exc:
-        raise _plugin_error(exc) from exc
+        yield
+    except HTTPException as exc:
+        raise _host_error(exc) from exc
 
 
-def _write_call(route: str, payload: Optional[dict], *, minimum_version: str,
-                method: str = "POST"):
-    """以**当前 MCP 主体**的身份提交插件的一条写路由。
+def _ctx(tc) -> Ctx:
+    """以**当前 MCP 主体**的身份造一份宿主原生的共享卡上下文。
 
-    身份仍是那个用户 —— 插件自己的「这张卡是不是你的」「这本账你能不能写」
-    照旧生效，宿主没有替它放宽任何一条（与 :func:`call_plugin_write` 同一套）。
-
-    ``payload=None`` 是撤销那条路（DELETE、无请求体）。
+    **授权照旧**：共享卡是逐个授权的 —— 没授权的人拿到的是「共享卡不存在」
+    （404），不是「你没权限」。这里不做第二步判断：共享卡自己判。
     """
-    tc = current_tool_context()
-    try:
-        return call_plugin_write(
-            SHARED_CARD_PLUGIN, route, user_id=tc.principal.user_id,
-            body=(b"" if payload is None else
-                  json.dumps(payload, ensure_ascii=False).encode("utf-8")),
-            content_type="" if payload is None else "application/json",
-            request_id=tc.request_id,
-            minimum_version=minimum_version, method=method)
-    except PluginError as exc:
-        raise _plugin_error(exc) from exc
+    user = tc.db.get(SysUser, int(tc.principal.user_id))
+    if user is None:
+        raise McpNotFoundError("当前账号不存在")
+    require_sharedcard_access(tc.db, user)
+    return Ctx(tc.db, user)
+
+
+def cards_of(tc) -> list[dict]:
+    """共享卡的卡列表（连成员）。
+
+    **不可用就报错，不回空列表** —— 空的列表会被 agent 读成「没有共享卡」。
+    """
+    with _host_errors():
+        return list(service.list_cards(_ctx(tc)).get("cards") or [])
+
+
+def fund_line_of(tc, card_id: int, *, month: str | None = None,
+                 page: int = 1, page_size: int = 50) -> dict:
+    """这张卡的**银行侧**连续资金线（工作台模型）。"""
+    with _host_errors():
+        return service.fund_line(card_id, month=month, page=page,
+                                 page_size=page_size, ctx=_ctx(tc))
 
 
 def _require_writes_enabled() -> None:
@@ -199,9 +187,10 @@ def get_shared_card_ledger_line(
 ) -> "SharedCardLedgerLineResult":
     """读取一张共享卡的账面侧资金线。"""
     tc = current_tool_context(ctx)
-    payload = _call(f"/cards/{int(card_id)}/ledger-line",
-                    {"book_id": book_id, "month": month, "page": page,
-                     "page_size": page_size or 50})
+    with _host_errors():
+        payload = service.ledger_line(
+            int(card_id), book_id=book_id, month=month, page=page,
+            page_size=page_size or 50, ctx=_ctx(tc))
     rows = []
     for row in payload.get("rows") or []:
         rows.append({
@@ -257,10 +246,8 @@ def get_shared_card_ledger_line(
     if not summary.get("chain_ok"):
         notes.append(f"账面这条线有 {summary.get('issue_count') or 0} 处断点或缺锚点"
                      "（issues 里是具体位置）—— 缺锚点的期间期末显示为未知，不补零。")
-    # **只认这个插件版本给的标志**：旧版插件（2.4.x / 2.5.0）根本不回这个字段，
-    # 用 `not ...` 判会把「没这个字段」当成「银行侧是空的」—— 对有对账单的卡
-    # 说谎。标志是「有没有可读流水」，不是「上传没上传」：上传了但解析出 0 行
-    # 也是空的，话要两种成因都说得对。
+    # **只认这个标志本身**：它是「有没有可读流水」，不是「上传没上传」——
+    # 上传了但解析出 0 行也是空的，话要两种成因都说得对。
     if payload.get("bank_available") is False:
         notes.append("这张卡**没有可读的对账单流水**（还没上传，或上传的文件"
                      "没有解析出流水行）：上面读到的只是**账上那一本**（账面侧），"
@@ -273,7 +260,7 @@ def get_shared_card_ledger_line(
         SharedCardLedgerLineResult, caliber="shared_card_ledger_line", notes=notes,
         card=payload.get("card") or {},
         members=payload.get("members") or [],
-        # 缺键（旧版插件）按「有」算 —— 见上面注释。
+        # 缺键按「有」算 —— 见上面注释。
         bank_available=payload.get("bank_available") is not False,
         periods=periods,
         bridges=payload.get("bridges") or [],
@@ -318,7 +305,7 @@ _DESC_LINKS = (
     "无关：未记账的凭证一样可以有核对关系。"
     "**没有关联不等于账上没有凭证** —— 账上有什么用 get_shared_card_ledger_line。"
     "普通账户（单成员资金卡）不用这个工具：get_fund_line 的行上带 "
-    "matched_voucher_id。需要共享卡插件 2.9.9 或更高版本。只读。"
+    "matched_voucher_id。需要共享卡对账对这张卡有授权。只读。"
 )
 
 
@@ -347,11 +334,11 @@ def get_shared_card_voucher_links(
         raise McpBadRequest("按凭证号查要同时传 book_id："
                             "凭证号在同一本账的不同期间可能重复。")
     tc = current_tool_context(ctx)
-    payload = _call(f"/cards/{int(card_id)}/voucher-links",
-                    {"month": month, "book_id": book_id, "tx_id": tx_id,
-                     "voucher_id": voucher_id, "voucher_no": voucher_no,
-                     "page": page, "page_size": page_size or 50},
-                    minimum_version=SHARED_CARD_VOUCHER_LINKS_MIN_VERSION)
+    with _host_errors():
+        payload = service.voucher_links(
+            int(card_id), month=month, book_id=book_id, tx_id=tx_id,
+            voucher_id=voucher_id, voucher_no=voucher_no, page=page,
+            page_size=page_size or 50, ctx=_ctx(tc))
     links = []
     for item in payload.get("links") or []:
         links.append({
@@ -460,7 +447,7 @@ _DESC_LINK = (
     "分录是否已被别的组占用、来源是否在操作期间变化，任何一条不过就整组"
     "不写入。连错了用 unlink_shared_card_vouchers 撤销那一组（不是删凭证）。"
     "建完用 get_shared_card_voucher_links 回查确认。"
-    "需要共享卡插件 2.9.10 或更高版本；开关没打开时会被拒（不是在清单外）。"
+    "写开关没打开时会被拒（不是在清单外）。"
 )
 
 
@@ -479,19 +466,20 @@ def link_shared_card_vouchers(
 ) -> "SharedCardVoucherLinkCreatedResult":
     """把共享卡的流水与凭证关联成一条核对记录。"""
     tc = current_tool_context(ctx)
-    # 三道闸：全局开关 → 令牌是本人现在在用的那枚 → 插件侧账套写权限。
+    # 三道闸：全局开关 → 令牌是本人现在在用的那枚 → 共享卡侧账套写权限。
     _require_writes_enabled()
     require_write_capability(tc.db, tc.principal,
                              subject="建立共享卡核对关联")
     if not entry_ids:
         raise McpBadRequest(
             "至少选一笔账面分录：一条核对关联必须有凭证那一侧。")
-    result = _write_call(
-        f"/cards/{int(card_id)}/voucher-links",
-        {"bank": list(tx_ids or []), "entries": list(entry_ids), "note": note},
-        minimum_version=SHARED_CARD_VOUCHER_LINKS_WRITE_MIN_VERSION)
+    with _host_errors():
+        result = service.link(
+            int(card_id),
+            {"bank": list(tx_ids or []), "entries": list(entry_ids), "note": note},
+            _ctx(tc))
     notes = [
-        "**已经写入**：这是核对记录（插件的核对组），不是提案、不需要二次"
+        "**已经写入**：这是核对记录（共享卡的核对组），不是提案、不需要二次"
         "确认；它不是凭证，也不会动账上的数。",
         "连错了用 unlink_shared_card_vouchers 撤销那一组 —— 撤销会把组里的"
         "流水与分录放回待核对，不改任何凭证。",
@@ -518,8 +506,7 @@ _DESC_UNLINK = (
     "—— 这时用 get_shared_card_voucher_links 回查当下还剩什么。"
     "回执里带回了被撤销那一组的内容（流水 id、分录 id、金额、备注），"
     "照它向用户复述撤掉的是哪一组。"
-    "与建立关联同一个开关（MCP_SHAREDCARD_WRITES_ENABLED）；"
-    "需要共享卡插件 2.9.10 或更高版本。"
+    "与建立关联同一个开关（MCP_SHAREDCARD_WRITES_ENABLED）。"
 )
 
 
@@ -533,12 +520,11 @@ def unlink_shared_card_vouchers(
 ) -> "SharedCardVoucherLinkRevokedResult":
     """撤销共享卡上的一条流水与凭证关联（整组）。"""
     tc = current_tool_context(ctx)
-    # 与建立关联同一组闸：全局开关 → 令牌是本人现在在用的那枚 → 插件侧归属。
+    # 与建立关联同一组闸：全局开关 → 令牌是本人现在在用的那枚 → 共享卡侧归属。
     _require_writes_enabled()
     require_write_capability(tc.db, tc.principal, subject="撤销共享卡核对关联")
-    result = _write_call(
-        f"/cards/{int(card_id)}/reconciliations/{int(group_id)}", None,
-        minimum_version=SHARED_CARD_VOUCHER_LINKS_WRITE_MIN_VERSION, method="DELETE")
+    with _host_errors():
+        result = service.revoke(int(card_id), int(group_id), _ctx(tc))
     group = result.get("group") or {}
     notes = [
         "**已经撤销**：这一组里的流水与分录都回到了「待核对」；凭证一个都没"
@@ -581,6 +567,6 @@ def register(server):
                    title="撤共享卡流水与凭证的关联")
 
 
-__all__ = ["SHARED_CARD_PLUGIN", "get_shared_card_ledger_line",
+__all__ = ["cards_of", "fund_line_of", "get_shared_card_ledger_line",
            "get_shared_card_voucher_links", "link_shared_card_vouchers",
            "unlink_shared_card_vouchers", "register"]

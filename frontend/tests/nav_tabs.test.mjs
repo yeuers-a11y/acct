@@ -82,14 +82,15 @@ t('非管理员看不到「操作日志 / 用户与授权」', () => {
   // 「数据安全」也是管理员页：它管的是 AccessKey，普通会计不该看见。
   assert.ok(!names.includes('data-security'), '非管理员看到了数据安全')
 })
-t('管理员侧栏是 21 项（整理凭证 / 凭证导入 标了 hidden 不进侧栏）', () => {
+t('管理员侧栏是 20 项（整理凭证 / 凭证导入 标了 hidden 不进侧栏）', () => {
   const names = visibleNav(true).flatMap(m => m.items.map(i => i.name))
   // 这条是**钉子**：加一项菜单就要回来改这个数。少改说明菜单没进侧栏，
   // 多改说明它进了不该进的地方（hidden 失效、adminOnly 失效）。
   // 19 = 18 + 「二次验证」（管理员邮箱二次验证设置页，2026-10-20 新增）。
   // 20 = 19 + 「流水对账」（2026-10-27，与发票导入同级的独立功能）。
   // 21 = 20 + 「批量打印」（2026-11-21，期末结账之后）。
-  assert.equal(names.length, 21, `实际 ${names.length}`)
+  // 20 = 21 − 「插件管理」（2026-11-22 撤掉插件平台，菜单项一并没了）。
+  assert.equal(names.length, 20, `实际 ${names.length}`)
   assert.ok(names.includes('mfa-settings'), '二次验证设置页没进侧栏')
   assert.ok(!names.includes('voucher-organize'), '整理凭证又冒进侧栏了')
   assert.ok(!names.includes('voucher-import'), '凭证导入又冒进侧栏了')

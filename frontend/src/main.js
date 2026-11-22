@@ -1,4 +1,4 @@
-import { createApp, watch } from 'vue'
+import { createApp } from 'vue'
 import { createPinia } from 'pinia'
 // Element Plus 改成按需引入之后（见 vite.config.js 的 ElementPlusResolver），
 // 全局 CSS 不再整包 import。ElMessage / ElMessageBox 这些是**命令式**调用，
@@ -10,12 +10,10 @@ import 'element-plus/es/components/message-box/style/css'
 import App from './App.vue'
 import router from './router'
 import './styles/main.css'
-import { onUnauthorized, onPluginRejected, onMfaReauth, onArchiveExpired, onArchiveActivity } from './api/client'
+import { onUnauthorized, onMfaReauth, onArchiveExpired, onArchiveActivity } from './api/client'
 import { onBookChanged, EXTERNAL_CHANGE_EVENT } from './utils/bookChangeBroadcast'
 import { FOREGROUND_REFRESH_EVENT } from './composables/useForegroundRefresh'
 import queryCache from './data/queryCache'
-import { createPluginRuntime } from './plugins/runtime'
-import { useTabsStore } from './stores/tabs'
 import { useSessionStore } from './stores/session'
 
 const pinia = createPinia()
@@ -27,19 +25,12 @@ const app = createApp(App)
 // app.use(ElementPlus, { locale: zhCn }) 一致。
 app.use(pinia)
 const session = useSessionStore(pinia)
-const plugins = createPluginRuntime({ router, session, tabs: useTabsStore(pinia) })
-router.beforeEach(plugins.routeGuard)
-// 更新当前用户资料不会改变身份；仅 token 或用户 ID 改变时重建插件运行时。
-watch([() => session.token, () => session.user?.id], () => { plugins.clear(); void plugins.refreshAndLeave() }, { flush: 'sync' })
-window.addEventListener('focus', () => void plugins.refreshAndLeave())
-onPluginRejected(plugins.rejectPlugin)
-void plugins.refresh()
 app.use(router)
 
 // 401 的善后交给 store 在这里装配，而不是让 client.js 直接 import session
 // —— 那是 client → session → api/auth → client 的环，ESM 下不报错，
 // 只是静默拿到 undefined。见 api/client.js 里 onUnauthorized 的注释。
-onUnauthorized(() => { plugins.clear(); session.logout() })
+onUnauthorized(() => session.logout())
 
 // 高危动作撞到「近期二次验证」闸门时：引导管理员走一遍重新验证，
 // 通过之后由拦截器**自动重试**那个被拦下的动作。

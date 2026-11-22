@@ -1,0 +1,314 @@
+"""周期记账的变量引擎与凭证构造（原生形态）。
+
+**它从前是一个插件**（``plugins/com.cwq.periodic``），2026-11-22 内化进宿主 ——
+这些用例跟着搬到 ``app.periodic.service`` 上：**纯函数没改一行**，改的只有
+「从哪儿导入」。
+"""
+from decimal import Decimal
+
+import pytest
+
+from app.periodic import service as plugin
+
+
+def _values(year, month, rule=None, voucher_date=None):
+    return {item["name"]: item["value"]
+            for item in plugin._variable_catalog(year, month, rule, voucher_date)}
+
+
+def _rule(entries=None, **extra):
+    row = {
+        "id": 1,
+        "name": "养老保险",
+        "day_of_month": 25,
+        "entries": entries or [],
+        "remark": "",
+        "attachments": 1,
+    }
+    row.update(extra)
+    return row
+
+
+# ---------------------------------------------------------------------------
+# 变量表
+# ---------------------------------------------------------------------------
+
+def test_catalog_covers_month_year_and_context():
+    values = _values(2026, 3)
+    assert values["本月"] == "202603"
+    assert values["本月起"] == "20260301"
+    assert values["本月止"] == "20260331"
+    assert values["本月区间"] == "20260301-20260331"
+    assert values["上月"] == "202602"
+    assert values["上月区间"] == "20260201-20260228"
+    assert values["下月"] == "202604"
+    assert values["上上月"] == "202601"
+    assert values["本年"] == "2026"
+    assert values["本年区间"] == "20260101-20261231"
+    assert values["去年"] == "2025"
+    assert values["期间"] == "2026年3月"
+
+
+def test_catalog_crosses_year_boundary():
+    values = _values(2026, 1)
+    assert values["上月"] == "202512"
+    assert values["上月区间"] == "20251201-20251231"
+    assert values["去年"] == "2025"
+
+
+def test_catalog_handles_leap_february():
+    assert _values(2028, 3)["上月区间"] == "20280201-20280229"
+    assert _values(2026, 3)["上月区间"] == "20260201-20260228"
+
+
+def test_catalog_adds_voucher_and_rule_context():
+    when = plugin._resolve_day(2026, 3, 31)
+    values = _values(2026, 3, {"name": "办公室租金"}, when)
+    assert values["规则名"] == "办公室租金"
+    assert values["凭证日期"] == "2026-03-31"
+    assert values["凭证年月日"] == "20260331"
+
+
+def test_catalog_every_entry_has_name_value_and_description():
+    for item in plugin._variable_catalog(2026, 3):
+        assert item["name"]
+        assert "value" in item
+        assert item["desc"]
+
+
+# ---------------------------------------------------------------------------
+# 模板解析
+# ---------------------------------------------------------------------------
+
+def test_resolve_replaces_known_variables():
+    values = _values(2026, 3)
+    text, unknown = plugin._resolve_template("养老保险费{本月区间}", values)
+    assert text == "养老保险费20260301-20260331"
+    assert unknown == []
+
+
+def test_resolve_handles_previous_month_range():
+    """用户提的场景：3 月交上个月的个税。"""
+    values = _values(2026, 3)
+    text, _ = plugin._resolve_template("个人所得税{上月区间}", values)
+    assert text == "个人所得税20260201-20260228"
+
+
+def test_resolve_keeps_unknown_variables_and_reports_them():
+    values = _values(2026, 3)
+    text, unknown = plugin._resolve_template("摘要{上月区間}", values)
+    assert text == "摘要{上月区間}"
+    assert unknown == ["上月区間"]
+
+
+def test_resolve_tolerates_literal_braces():
+    values = _values(2026, 3)
+    text, unknown = plugin._resolve_template("金额 {} 元", values)
+    assert text == "金额 {} 元"
+    assert unknown == []
+
+
+# ---------------------------------------------------------------------------
+# 凭证构造：变量真的进凭证
+# ---------------------------------------------------------------------------
+
+def _draft(row, year, month):
+    resolved = {"1001": 11, "1002": 12}
+    draft, problem, warnings = plugin._build_draft(None, row, resolved, year, month)
+    assert problem == ""
+    return draft, warnings
+
+
+def test_build_draft_expands_variables_into_entry_summary():
+    row = _rule(entries=[
+        {"code": "1001", "direction": "DEBIT", "amount": "100.00",
+         "summary": "养老保险费{本月区间}"},
+        {"code": "1002", "direction": "CREDIT", "amount": "100.00",
+         "summary": "养老保险费{本月区间}"},
+    ])
+    draft, warnings = _draft(row, 2026, 3)
+    assert draft["entries"][0]["summary"] == "养老保险费20260301-20260331"
+    assert draft["entries"][1]["summary"] == "养老保险费20260301-20260331"
+    assert warnings == []
+
+
+def test_build_draft_expands_variables_into_remark():
+    row = _rule(entries=[
+        {"code": "1001", "direction": "DEBIT", "amount": "100.00", "summary": ""},
+        {"code": "1002", "direction": "CREDIT", "amount": "100.00", "summary": ""},
+    ], remark="缴{上月区间}社保")
+    draft, warnings = _draft(row, 2026, 3)
+    assert draft["remark"] == "缴20260201-20260228社保"
+    assert warnings == []
+
+
+def test_build_draft_keeps_auto_summary_when_summary_is_blank():
+    row = _rule(entries=[
+        {"code": "1001", "direction": "DEBIT", "amount": "100.00", "summary": ""},
+        {"code": "1002", "direction": "CREDIT", "amount": "100.00", "summary": ""},
+    ])
+    draft, _ = _draft(row, 2026, 3)
+    assert draft["entries"][0]["summary"] == "2026年3月 养老保险"
+
+
+def test_build_draft_warns_about_unknown_variable_but_still_builds():
+    row = _rule(entries=[
+        {"code": "1001", "direction": "DEBIT", "amount": "100.00", "summary": "社保{上月区間}"},
+        {"code": "1002", "direction": "CREDIT", "amount": "100.00", "summary": ""},
+    ])
+    draft, warnings = _draft(row, 2026, 3)
+    assert draft["entries"][0]["summary"] == "社保{上月区間}"
+    assert len(warnings) == 1
+    assert "上月区間" in warnings[0]
+
+
+def test_build_draft_variables_follow_the_posted_month_not_today():
+    """补记 2 月时，{上月区间} 指 1 月 —— 跟着要记的那个月走，不跟着今天走。
+
+    否则 4 月补记 2 月的凭证，摘要会和当初 2 月自动生成的那张对不上。
+    """
+    row = _rule(entries=[
+        {"code": "1001", "direction": "DEBIT", "amount": "100.00", "summary": "{本月区间}"},
+        {"code": "1002", "direction": "CREDIT", "amount": "100.00", "summary": "{上月区间}"},
+    ])
+    february, _ = _draft(row, 2026, 2)
+    assert february["entries"][0]["summary"] == "20260201-20260228"
+    assert february["entries"][1]["summary"] == "20260101-20260131"
+
+
+def test_build_draft_truncates_expanded_summary():
+    row = _rule(entries=[
+        {"code": "1001", "direction": "DEBIT", "amount": "100.00", "summary": "{本月区间}"},
+        {"code": "1002", "direction": "CREDIT", "amount": "100.00", "summary": ""},
+    ])
+    row["entries"][0]["summary"] = "x" * 250 + "{本月区间}"
+    draft, _ = _draft(row, 2026, 3)
+    assert len(draft["entries"][0]["summary"]) <= plugin.ENTRY_SUMMARY_MAX
+
+
+# ---------------------------------------------------------------------------
+# /variables 接口
+# ---------------------------------------------------------------------------
+
+class _FakeRegistrar:
+    def __init__(self):
+        self.routes = {}
+        self.hooks = {}
+        self.tasks = {}
+
+    def get(self, path, endpoint):
+        self.routes[("GET", path)] = endpoint
+
+    def post(self, path, endpoint):
+        self.routes[("POST", path)] = endpoint
+
+    def hook(self, name, handler):
+        self.hooks[name] = handler
+
+    def task(self, name, handler):
+        self.tasks[name] = handler
+
+
+class _FakeCtx:
+    pass
+
+
+def _variables_endpoint():
+    registrar = _FakeRegistrar()
+    plugin.register(registrar)
+    assert ("POST", "/variables") in registrar.routes
+    endpoint = registrar.routes[("POST", "/variables")]
+    return lambda payload: endpoint(payload, ctx=_FakeCtx())
+
+
+def test_variables_endpoint_returns_catalog_and_resolution():
+    endpoint = _variables_endpoint()
+    data = endpoint({"year": 2026, "month": 3, "template": "费{上月区间}"})
+    assert data["year"] == 2026
+    assert data["month"] == 3
+    assert data["resolved"] == "费20260201-20260228"
+    assert data["unknown"] == []
+    names = {item["name"] for item in data["variables"]}
+    assert "本月区间" in names
+    assert "上月区间" in names
+
+
+def test_variables_endpoint_reports_unknown_variable():
+    endpoint = _variables_endpoint()
+    data = endpoint({"year": 2026, "month": 3, "template": "{不存在}"})
+    assert data["resolved"] == "{不存在}"
+    assert data["unknown"] == ["不存在"]
+
+
+def test_variables_endpoint_defaults_to_current_month():
+    endpoint = _variables_endpoint()
+    data = endpoint({"template": "{本月}"})
+    today = plugin._today()
+    assert data["year"] == today.year
+    assert data["month"] == today.month
+
+
+def test_variables_endpoint_includes_rule_context():
+    endpoint = _variables_endpoint()
+    data = endpoint({"year": 2026, "month": 3, "day_of_month": 25,
+                     "rule_name": "办公室租金", "template": "{凭证日期}"})
+    assert data["resolved"] == "2026-03-25"
+    values = {item["name"]: item["value"] for item in data["variables"]}
+    assert values["规则名"] == "办公室租金"
+
+
+def test_variables_endpoint_rejects_bad_day():
+    endpoint = _variables_endpoint()
+    with pytest.raises(Exception):
+        endpoint({"year": 2026, "month": 3, "day_of_month": 40})
+
+
+# ---------------------------------------------------------------------------
+# 端到端：走宿主自己的 HTTP 路由
+#
+# 上面那些用例直接调业务函数，绕过了路由装配、body 分发与授权那道门。这一段走
+# 真实的路：``POST /api/periodic/variables``，**带着宿主自己的授权**。
+# ---------------------------------------------------------------------------
+
+@pytest.fixture
+def periodic(db, admin_user):
+    """宿主自己的周期记账前缀，并给这个账号开通授权。"""
+    from app.periodic.access import grant_periodic_access
+
+    grant_periodic_access(db, admin_user.id, granted_by=admin_user.id)
+    return "/api/periodic"
+
+
+def test_variables_over_http(periodic, client, auth):
+    response = client.post(periodic + "/variables", headers=auth,
+                           json={"year": 2026, "month": 3, "template": "养老保险费{本月区间}"})
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert data["resolved"] == "养老保险费20260301-20260331"
+    assert data["unknown"] == []
+    names = {item["name"] for item in data["variables"]}
+    assert {"本月区间", "上月区间"} <= names
+    # 凭证日期、规则名是**规则上下文**里的变量：不带规则来问，就不该出现在清单里。
+    assert "凭证日期" not in names
+
+    with_rule = client.post(periodic + "/variables", headers=auth,
+                            json={"year": 2026, "month": 3, "day_of_month": 25,
+                                  "rule_name": "养老保险", "template": "{凭证日期}"})
+    assert with_rule.status_code == 200, with_rule.text
+    assert with_rule.json()["resolved"] == "2026-03-25"
+
+
+def test_unknown_variable_over_http(periodic, client, auth):
+    response = client.post(periodic + "/variables", headers=auth,
+                           json={"year": 2026, "month": 3, "template": "社保{上月区間}"})
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert data["resolved"] == "社保{上月区間}"
+    assert data["unknown"] == ["上月区間"]
+
+
+def test_without_grant_the_route_is_not_there(client, auth):
+    """没授权 = 这个功能不存在（404），不是 403 —— 与共享卡同一个口径。"""
+    response = client.post("/api/periodic/variables", headers=auth,
+                           json={"year": 2026, "month": 3, "template": "x"})
+    assert response.status_code == 404, response.text

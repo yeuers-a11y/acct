@@ -9,7 +9,7 @@ import {
   Collection, Connection, DataAnalysis, Document, Files, Folder, Grid, List,
   Notebook, Printer, Setting, Sort, Tickets, TrendCharts, Upload, User, Coin,
   CopyDocument,
-  CircleCheck, Lock, Calendar, Tools, Bell,
+  CircleCheck, Lock, Calendar, Bell,
 } from '@element-plus/icons-vue'
 
 /**
@@ -47,6 +47,19 @@ export const NAV = [
       // 结算科目自动跟到那个账户上）。放在发票导入与期末结账之间 ——
       // 它的产出（凭证）也归到「填制凭证」那一条线上。
       { name: 'flow-reconciliation', title: '流水对账', icon: Coin },
+      // 共享卡对账：**同一个银行账户在两本账里记成两个科目**时，
+      // 靠这一页把它们接成一张卡（卡只有一份对账单）。
+      //
+      // **它从前是插件页**，挂在「扩展」模块里；内化进宿主之后挪到
+      // 「凭证处理」—— 它跟流水对账是同一条线上的事（都是跟银行流水对账）。
+      //
+      // `requires` 是**授权**：共享卡是逐个授权的，没授权的人侧栏里不该
+      // 看见这一项 —— 那时它点进去只会得到一句「共享卡对账不可用」。
+      { name: 'sharedcard', title: '共享卡对账', icon: DataAnalysis, requires: 'sharedcard' },
+      // 周期记账：每月固定支出与跨期摊销。它从前也是插件页（挂在「扩展」里），
+      // 内化之后跟凭证这一条线走 —— 它的产出就是凭证。
+      // `requires` 同上：授权是逐个点名的，没授权的人侧栏里不摆这一项。
+      { name: 'periodic', title: '周期记账', icon: Calendar, requires: 'periodic' },
       // 结账是录完凭证之后的下一步，跟着「凭证」这一条线走最顺；
       // 原来它跟打印模板混在一个「期末与输出」模块里，两件事互不相干。
       { name: 'periods', title: '期末结账', icon: CircleCheck },
@@ -98,7 +111,6 @@ export const NAV = [
       { name: 'notify-settings', title: '邮件通知', icon: Bell, adminOnly: true },
       { name: 'data-security', title: '数据安全', icon: Lock, adminOnly: true },
       { name: 'mfa-settings', title: '二次验证', icon: Lock, adminOnly: true },
-      { name: 'plugins', title: '扩展管理', icon: Grid, adminOnly: true },
       { name: 'scheduler-tasks', title: '计划任务', icon: Calendar, adminOnly: true },
     ],
   },
@@ -130,15 +142,16 @@ function liftLanding(module) {
     : module
 }
 
-/** 菜单按当前身份过滤：非管理员看不到系统管理里那两项，hidden 的也不进菜单。 */
-export function visibleNav(isAdmin, plugins = []) {
+/** 菜单按当前身份过滤：非管理员看不到系统管理里那两项，hidden 的也不进菜单。
+ *
+ * `grants` 是**逐功能授权**（如共享卡对账）：从前这类菜单靠插件 manifest
+ * 逐用户下发，没授权的人压根看不见那一项；内化之后菜单是宿主自己的，
+ * 这一层过滤得由宿主自己做。
+ */
+export function visibleNav(isAdmin, grants = {}) {
   const source = [...NAV]
-  const icons = { Calendar, Grid, Document, DataAnalysis, Tools, Coin, Folder }
-  if (plugins.length) source.push({ key: 'extensions', title: '扩展', icon: Tools,
-    group: 'admin',
-    items: [...plugins].sort((a, b) => (a.menu.order || 0) - (b.menu.order || 0) || a.id.localeCompare(b.id)).map(p => ({ name: p.menu.name, title: p.menu.title, icon: icons[p.menu.icon] || Grid })) })
   return source
-    .map((m) => liftLanding({ ...m, items: m.items.filter((it) => (!it.adminOnly || isAdmin) && !it.hidden) }))
+    .map((m) => liftLanding({ ...m, items: m.items.filter((it) => (!it.adminOnly || isAdmin) && !it.hidden && (!it.requires || grants[it.requires])) }))
     // 整个模块被过滤空了（理论上只有非管理员才会发生）就不占顶部位置
     .filter((m) => m.items.length)
 }

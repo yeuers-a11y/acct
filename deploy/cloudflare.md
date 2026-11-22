@@ -151,12 +151,10 @@ Cloudflare 的默认缓存行为（官方文档
 > ⚠️ **2026-11-01 更正：这张表原先只写了「应用层发的头」，漏了 nginx 那一层。**
 > **边缘看到的是 nginx 改写之后的响应头** —— 而 nginx 的 `location /api/`
 > 有一条 `proxy_hide_header Cache-Control` + `add_header Cache-Control
-> "no-store" always`，**把 `/api/` 下所有响应（包括应用层自己发
-> `public, max-age=31536000, immutable` 的插件资产）统一改成 `no-store`**。
+> "no-store" always`，**把 `/api/` 下所有响应统一改成 `no-store`**。
 > 所以下面「源站头」那一列写的是**边缘真正看到的那一条**。
 > 生产实测（2026-11-01，`curl -sI` 看 `cache-control` 与 `x-site-cache-status`）：
-> `/api/books/1/openings.xlsx` → `no-store` + `DYNAMIC`；
-> `/api/plugins/assets/…` → `no-store` + `BYPASS`。
+> `/api/books/1/openings.xlsx` → `no-store` + `DYNAMIC`。
 > **两个 ⚠️ 里的问题在部署形态下其实并不存在** —— 它们是「文档写的口径」错了，
 > 不是「线上真的在缓存用户数据」。
 
@@ -168,7 +166,6 @@ Cloudflare 的默认缓存行为（官方文档
 | `/api/**`（JSON） | **`no-store`**（nginx 那条统一改写） | 不缓存 | ✅ |
 | `/api/print/fonts/**` | `public, max-age=31536000, immutable` | 缓存一年 | ✅ 静态资源，URL 带版本号 |
 | `/api/print/invoices/**` | `public, max-age=31536000, immutable`（200）/ `no-store`（错误） | 缓存一年 | ✅ **2026-11-01 新增**，见 `deploy/esa-mtls.md` §8 |
-| `/api/plugins/assets/**` | **`no-store`**（nginx 改写；应用层现在也发 `private, no-store`） | 不缓存 | ✅ 原先记的 ⚠️ 已消 |
 | `/api/books/**.xlsx`（导出） | **`no-store`**（应用层显式 + nginx 改写） | 不缓存 | ✅ 原先记的 ⚠️ 已消 |
 | `/downloads/*.exe` | `public, max-age=3600`（**2026-11-01 显式写死**） | 缓存一小时 | ✅ TTL 不再取决于 CDN 默认规则 |
 
@@ -230,11 +227,10 @@ Cloudflare 的默认缓存行为（官方文档
   `matches` operator requires a Cloudflare Business or Enterprise plan」——
   免费版 / Pro 版**用不了** `matches`，只能 `wildcard` 或 `starts_with()`。
 - **`matches` 是部分匹配，`wildcard` 是全匹配** —— 所以正则**必须自带 `^`**。
-  这条在本项目**不是形式要求，是要命的**：插件资产的路径是
-  `/api/plugins/assets/{id}/{digest}/frontend/t/{token}/…`，**里面就含
-  `/assets/`**！不写 `^` 的话它会**同时**命中 ③（`/assets/` → Eligible for
-  cache），而多条规则都命中时**靠后的一条赢** —— ③ 排在 ① 后面，于是插件
-  资产被缓存一年，① 的 bypass 白配了。写上 `^` 之后它只命中 ①，正确。
+  这条在本项目**不是形式要求，是要命的**：路径里任何一段出现 `/assets/`
+  都会被 ③ 命中。不写 `^` 的话，`/foo/assets/bar.js` 这种路径会**同时**命中
+  ③（`/assets/` → Eligible for cache），而多条规则都命中时**靠后的一条赢**
+  —— ③ 排在 ① 后面，于是它绕过了 ① 的 bypass。写上 `^` 之后它谁也不命中。
 - **正则用 `r"..."` 原始字符串写。** 原始字符串里没有转义序列，内容原样交给
   正则引擎，所以 `.` 直接写成 `\.` 就行（官方文档也推荐这么做：「the quoted
   string syntax has complex escaping rules and can lead to unexpected
@@ -261,14 +257,14 @@ Cloudflare 的默认缓存行为（官方文档
 本节这四条**互斥或结论一致**（③④ 互斥，①② 与 ④ 都是 Bypass），
 所以**顺序怎么排都不影响结果**；但按 ①→④ 排更符合读法。
 
-⚠️ 这个「互斥」是**靠 `^` 撑着的** —— 插件资产路径里含 `/assets/`，
+⚠️ 这个「互斥」是**靠 `^` 撑着的** —— 路径里任何一段含 `/assets/`，
 ③ 一旦漏了 `^`，它就会跟 ① 同时命中（见上面那条）。所以 `^` **不是可选的**。
 
 **配完自己验一遍**（本地就能跑，不用等 CDN 生效）：
 
 ```bash
-printf '%s\n' /api/books/1/vouchers /api/plugins/assets/p/abc/frontend/t/tok/main.js \
-  /api/books/1/vouchers.xlsx /assets/index-CUpwOnfx.js /runtime-config.js \
+printf '%s\n' /api/books/1/vouchers /api/books/1/vouchers.xlsx \
+  /assets/index-CUpwOnfx.js /runtime-config.js \
   /downloads/setup.exe /foo/assets/bar.js \
   | rg -e '^/api/' -e '^/assets/' -e '^/runtime-config\.js$'
 ```
@@ -288,26 +284,12 @@ CDN 上会发生的。期望结果：命中 `/api/` 三条 + `/assets/` 一条 +
 
 **①为什么必须加**：
 
-- **插件资产**（`/api/plugins/assets/{plugin_id}/{digest}/frontend/t/{token}/…`，
-  见 `backend/app/plugins/api.py`）的 URL 里带着一张**有过期时间的票据**
-  （`verify_asset_token` 校验）。一旦被共享缓存存下，「短期凭据」这个语义
-  就被抹掉了 —— 票据过期后同一条 URL 仍然打得开，边缘直接命中，压根不回源
-  做票据校验。它也躲不过 OCC 那条兜底：浏览器是用 `import()` 动态加载插件
-  资产的（`frontend/src/plugins/runtime.js`），**模块脚本不带 `Authorization`
-  头**，OCC 的「带 Authorization 的响应必须同时有 `public` / `s-maxage` /
-  `must-revalidate` 才缓存」对它不适用。
-  **2026-11-01 起源站自己就发 `private, no-store`**（原先是
-  `public, max-age=31536000, immutable` —— 那与「票据会过期」直接矛盾）。
-  nginx 的 `location /api/` 本来也把它统一成 `no-store`；两边都写死，
-  才不依赖「反代那一层没被改过」。
 - **导出接口**（`/api/books/{id}/vouchers.xlsx`、`balance.xlsx`、
   `general-ledger.xlsx`、`report.xlsx`、`detail-ledger.xlsx`、`openings.xlsx`）
   导的是**按登录用户区分的账目数据**。`.xlsx` 在默认缓存扩展名列表里 →
   一旦被缓存就是「把 A 账套的账目发给 B」。
   **2026-11-01 起源站显式发 `no-store`**（原先一个 `Cache-Control` 都没设，
   只设了 `Content-Disposition`），nginx 的 `location /api/` 也统一成 `no-store`。
-- 代价：插件资源每次都回源。插件包不大，源站只吃插件那一部分流量，
-  **可以接受**，而且是刻意的。
 
 **②为什么必须加**：`runtime-config.js` 就是 `.js`，在默认缓存扩展名列表里。
 源站已经给了 `no-cache, must-revalidate`，所以它**不会**发陈旧内容（改了配置
@@ -431,7 +413,6 @@ bash deploy/verify_cdn.sh https://acct.example.com
 | 页面能开，**JS 不生效**（控制台有 CORS 错误） | CDN 剥掉了 `Access-Control-Allow-Origin` | `curl -sI <资源> \| grep -i access-control`；CDN 控制台看响应头改写规则 |
 | **发布后界面没变**（还是上一版） | 入口 HTML 被 CDN 缓存了 | `curl -sI / \| grep -i cf-cache-status`；若是 HIT，说明兜底规则（4.3 的 ④）没配 |
 | **改了 runtime-config 不生效** | `/runtime-config.js` 被缓存 | 同上；4.3 的规则 ② 没配 |
-| 插件票据过期后资源**还能打开** | 插件资产被边缘缓存了一年 | `curl -sI <插件资产> \| grep -i cf-cache-status`；4.3 的规则 ① 没配 |
 | 某台机器登不进去、别人正常 | IP 维度的节流误伤（CDN 边缘 IP 分桶） | 装 `cwq-cloudflare-realip.conf`；查后端「登录防护」页面 |
 | 偶发 **524** | 接口耗时超 125 秒 | 看 Cloudflare 的 524 报表与源站慢日志 |
 | MCP 连一会儿就断 | SSE 静默 125 秒被边缘掐断 | MCP 走 DNS-only 子域 |

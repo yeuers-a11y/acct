@@ -9,21 +9,20 @@
 **两条路都看不见**。于是「以模型为准的心智模型、静态检查、基于模型的
 测试工具」对漏掉的那几条约束完全失明。
 
-**这次补的是哪几条。** 库里（public schema）有 **19** 条 CHECK 约束，模型
-元数据只声明了 **11** 条 —— 库有模型无的有 8 条，其中 7 条在这一份的
-分工内（``ck_voucher_source`` 归 ``models/accounting.py``）：
+**这次补的是哪几条。** 库里（public schema）当时有 **19** 条 CHECK 约束，
+模型元数据只声明了 11 条 —— 库有模型无的有 8 条，其中 7 条在本文件的
+分工内（``ck_voucher_source`` 归 ``models/accounting.py``）。其中挂在
+插件平台两张表上的 3 条已随平台撤掉（迁移 0063 删表），剩下 4 条：
 
     admin_mfa_challenge  ck_admin_mfa_challenge_status
     sys_backup_run       ck_sys_backup_run_scope / _tier / _status
-    plugin_cohort        plugin_cohort_id_check / plugin_cohort_expected_workers_check
-    plugin_registry      plugin_registry_access_default_check
 
 **注意数量。** 审计报告 §3.22 写的是「库里 21 条 CHECK」，那个数字把
 ``information_schema`` 里两个**域**（domain）上的约束算进去了
 （``cardinal_number_domain_check`` / ``yes_or_no_check``）—— 它们不是
-业务表上的约束，也不在 public schema 里。实际业务约束是 **19** 条
-（迁移从零建起的库与活库 ``cwq`` 都是 19 条，集合完全相同）。下面这条
-回归守卫是**拿活库比**，不是拿一个写死的数字比 —— 数字会变，集合不会。
+业务表上的约束，也不在 public schema 里。下面这条回归守卫是**拿活库比**，
+不是拿一个写死的数字比 —— 数字会变（插件平台撤掉后就少了 3 条），集合
+才是判据。
 
 **「同名同义」怎么验。** PostgreSQL 会把 ``IN (...)`` 归一化成
 ``= ANY(ARRAY[...])``，所以两边的**字面文本**不会一致。这里比的是
@@ -40,10 +39,10 @@ import pytest
 from sqlalchemy import CheckConstraint, text
 from sqlalchemy.exc import IntegrityError
 
-from app.models import AdminMfaChallenge, BackupRun, PluginCohort, PluginRegistry
+from app.models import AdminMfaChallenge, BackupRun
 from app.models.base import Base
 
-#: 这一份补上的 7 条：约束名 → 它挂在哪张表上。
+#: 这一份补上的 4 条：约束名 → 它挂在哪张表上。
 _EXPECTED = {
     "admin_mfa_challenge": [
         "ck_admin_mfa_challenge_status",
@@ -52,13 +51,6 @@ _EXPECTED = {
         "ck_sys_backup_run_scope",
         "ck_sys_backup_run_status",
         "ck_sys_backup_run_tier",
-    ],
-    "plugin_cohort": [
-        "plugin_cohort_expected_workers_check",
-        "plugin_cohort_id_check",
-    ],
-    "plugin_registry": [
-        "plugin_registry_access_default_check",
     ],
 }
 
@@ -156,32 +148,6 @@ def test_补上的约束与库里的语义一致(db, table_name, names):
             f"  字面量差异：只在库里的 {sorted(want - got)}，只在模型里的 {sorted(got - want)}")
 
 
-def test_插件的单行守卫与容量上限在模型里(db):
-    """``plugin_cohort`` 的两条护栏要连**含义**一起钉住。
-
-    * ``id = 1``：这张表全局只允许有一行（当前这一代 worker 的租约世代）。
-      应用层万一插了第二行，租约就分裂成两代，worker 的排他租约随之失效。
-    * ``expected_workers BETWEEN 1 AND 64``：预计 worker 数是小整数，
-      0 与 1000 都是配置事故。
-    """
-    orm = _orm_checks()
-    assert _literals(orm["plugin_cohort_id_check"][1]) == {"1"}, (
-        f"单行守卫的语义不对：{orm['plugin_cohort_id_check'][1]}")
-    assert _literals(orm["plugin_cohort_expected_workers_check"][1]) == {"1", "64"}, (
-        f"容量上限的语义不对：{orm['plugin_cohort_expected_workers_check'][1]}")
-
-
-def test_插件的默认访问权限守卫在模型里(db):
-    """``plugin_registry.access_default = 'none'`` 是**安全护栏**。
-
-    插件默认拿不到任何用户数据，只有显式授权之后才能碰到。这条约束
-    一旦在模型侧消失，「以模型为准」的心智模型就看不见它了。
-    """
-    orm = _orm_checks()
-    assert _literals(orm["plugin_registry_access_default_check"][1]) == {"none"}, (
-        f"安全护栏的语义不对：{orm['plugin_registry_access_default_check'][1]}")
-
-
 # --------------------------------------------------------------------- 库层还活着
 
 
@@ -240,23 +206,3 @@ def test_库层的二次验证状态护栏还活着(db, admin_user):
     _expect_check_violation(db, bad, "status='VERIFIEDD'")
 
 
-def test_库层的插件单行守卫还活着(db):
-    def bad():
-        db.add(PluginCohort(id=2, generation="g", started_at=0, expected_workers=1))
-        db.flush()
-    _expect_check_violation(db, bad, "plugin_cohort.id=2")
-
-
-def test_库层的插件容量上限还活着(db):
-    def bad():
-        db.add(PluginCohort(id=1, generation="g", started_at=0, expected_workers=100))
-        db.flush()
-    _expect_check_violation(db, bad, "plugin_cohort.expected_workers=100")
-
-
-def test_库层的插件默认访问权限护栏还活着(db):
-    def bad():
-        db.add(PluginRegistry(plugin_id="p", version="1", plugin_digest="d",
-                              desired_revision="r", access_default="all"))
-        db.flush()
-    _expect_check_violation(db, bad, "plugin_registry.access_default='all'")

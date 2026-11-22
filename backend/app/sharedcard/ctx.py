@@ -1,0 +1,422 @@
+"""共享卡的**宿主原生能力上下文** —— 插件 SDK 壳的替代品。
+
+**它是什么**：共享卡的业务代码从前跑在插件的 ``ctx`` 上 —— 一个由插件平台
+造的窄 SDK：读宿主数据要问它，写插件自己的表也要问它，每次调用各开一次数据
+库会话（一次工作台要借还 96 次，见
+``docs/共享卡内化与插件平台取舍_20261122.md`` 3.1）。插件平台撤掉后，同一份
+业务代码改挂在这个上下文上。
+
+**接口刻意与从前一模一样**：``ctx.data.read(...)``、``ctx.book_list()``、
+``ctx.statement.parse(...)`` …… 业务代码那一行都不用改。变的是**实现**：
+
+* 宿主自己的表用 **ORM 模型**直接读写，不再靠「反射插件表 + 拼 SQL」；
+* 账务能力直接调 ``app.accounting.capabilities``（宿主自己的函数），不再
+  经过 SDK 的准入门；
+* **一个请求一个会话** —— 从前每次能力调用各开一次，现在整条请求共用
+  请求作用域的那一个会话。
+
+**范围判据一条不少**：账套表按 ``UserBook`` 收窄（跨账套读是「该用户有授权
+的全部账套」的子查询，调用方指定不了集合），卡表按 ``owner_user_id``
+（归属用户）收窄。写账套表要 ``book_id`` 并当场校验写权限。
+"""
+from __future__ import annotations
+
+from decimal import Decimal
+
+from fastapi import Depends, HTTPException
+from sqlalchemy import delete, func, insert, select, update
+from sqlalchemy.orm import Session
+
+from app.accounting import capabilities as caps
+from app.core.deps import get_current_user, get_my_book, require_book_write
+from app.core.db import get_db
+from app.models.sharedcard import (SharedCardAlloc, SharedCardCard,
+                                  SharedCardMember, SharedCardRecon,
+                                  SharedCardRow, SharedCardRule,
+                                  SharedCardStmt)
+from app.models.system import SysUser, UserBook
+
+__all__ = ["Ctx", "ctx_dep", "TABLES"]
+
+#: 共享卡自己的七张表：**表名 → (ORM 模型, 作用域)**。
+#:
+#: 作用域只有两种，与插件 manifest 里的声明一一对应：
+#:
+#: * ``user`` —— 卡表。读按 ``owner_user_id == 当前用户``，写由宿主盖上归属。
+#: * ``book`` —— 其余六张。一行落在某本账里，读按账套收窄。
+TABLES: dict[str, tuple[type, str]] = {
+    "sharedcard_card": (SharedCardCard, "user"),
+    "sharedcard_member": (SharedCardMember, "book"),
+    "sharedcard_rule": (SharedCardRule, "book"),
+    "sharedcard_stmt": (SharedCardStmt, "book"),
+    "sharedcard_row": (SharedCardRow, "book"),
+    "sharedcard_alloc": (SharedCardAlloc, "book"),
+    "sharedcard_recon": (SharedCardRecon, "book"),
+}
+
+#: 受限过滤 DSL 支持的操作符。刻意没有「原始表达式」这一类入口。
+FILTER_OPERATORS = ("eq", "ne", "lt", "lte", "gt", "gte", "in", "like", "is_null")
+#: 过滤值允许的标量类型：只能按值过滤，不能拼 SQL。
+FILTER_SCALARS = (str, int, float, bool, Decimal)
+
+
+def _filter_scalar(value):
+    if value is None or isinstance(value, FILTER_SCALARS):
+        return value
+    raise HTTPException(400, "过滤值只能是标量")
+
+
+def _filter_clauses(model, where):
+    """把 ``where`` 翻译成 SQLAlchemy 条件。
+
+    字段必须是本表真实列，值只能是标量 —— 没有任何拼 SQL 的入口。
+    """
+    if where is None:
+        return []
+    if not isinstance(where, dict):
+        raise HTTPException(400, "过滤条件必须是对象")
+    clauses = []
+    for field, condition in where.items():
+        if not isinstance(field, str) or field not in model.__table__.c:
+            raise HTTPException(400, "过滤字段不存在")
+        column = getattr(model, field)
+        if isinstance(condition, dict):
+            if not condition:
+                raise HTTPException(400, "过滤条件不能为空")
+            for operator, operand in condition.items():
+                if operator not in FILTER_OPERATORS:
+                    raise HTTPException(400, "过滤操作符不受支持")
+                if operator == "in":
+                    if not isinstance(operand, (list, tuple)) or not operand or len(operand) > 200:
+                        raise HTTPException(400, "过滤集合无效")
+                    clauses.append(column.in_([_filter_scalar(item) for item in operand]))
+                elif operator == "like":
+                    if not isinstance(operand, str) or len(operand) > 200:
+                        raise HTTPException(400, "模糊匹配条件无效")
+                    clauses.append(column.like(operand))
+                elif operator == "is_null":
+                    if not isinstance(operand, bool):
+                        raise HTTPException(400, "空值判断条件无效")
+                    clauses.append(column.is_(None) if operand else column.isnot(None))
+                elif operator == "ne":
+                    clauses.append(column != _filter_scalar(operand))
+                elif operator == "lt":
+                    clauses.append(column < _filter_scalar(operand))
+                elif operator == "lte":
+                    clauses.append(column <= _filter_scalar(operand))
+                elif operator == "gt":
+                    clauses.append(column > _filter_scalar(operand))
+                elif operator == "gte":
+                    clauses.append(column >= _filter_scalar(operand))
+                else:
+                    clauses.append(column == _filter_scalar(operand))
+        else:
+            clauses.append(column == _filter_scalar(condition))
+    return clauses
+
+
+def _order_clauses(model, order_by):
+    """排序：给的是字段名或「字段 desc」，默认按主键。"""
+    if order_by is None:
+        return list(model.__table__.primary_key.columns)
+    if isinstance(order_by, str):
+        order_by = [order_by]
+    if not isinstance(order_by, (list, tuple)) or not order_by:
+        raise HTTPException(400, "排序字段无效")
+    columns = []
+    for item in order_by:
+        if not isinstance(item, str):
+            raise HTTPException(400, "排序字段无效")
+        field, _, direction = item.strip().partition(" ")
+        if field not in model.__table__.c:
+            raise HTTPException(400, "排序字段不存在")
+        direction = (direction or "asc").strip().lower()
+        if direction not in ("asc", "desc"):
+            raise HTTPException(400, "排序方向无效")
+        column = getattr(model, field)
+        columns.append(column.desc() if direction == "desc" else column.asc())
+    return columns
+
+
+def _row_dict(model, obj) -> dict:
+    """一行 → 字典（键是列名，与从前插件 SDK 返回的形状一致）。"""
+    return {c.name: getattr(obj, c.name) for c in model.__table__.columns}
+
+
+class _Data:
+    """``ctx.data`` —— 共享卡自己那七张表的读写。
+
+    **范围永远由宿主定**：过滤条件只能在宿主给的范围内**再收窄**，收不宽。
+    """
+
+    def __init__(self, ctx: "Ctx"):
+        self._ctx = ctx
+
+    def _table(self, name: str):
+        entry = TABLES.get(name)
+        if entry is None:
+            raise HTTPException(403, "只能访问共享卡自己的表")
+        return entry
+
+    def _scope(self, model, scope, book_id, across_books: bool):
+        """账套表的范围条件 —— **范围永远由宿主定**。
+
+        单账套：``book_id == ?``；跨账套：``book_id IN (该用户有授权的账套)``。
+
+        **为什么跨账套用子查询而不是把 id 列表传进来**：调用方要是能指定
+        「要读哪几本账」，那它就能指定「要读哪几本账」—— 范围就成了调用方的
+        选择，授权检查也就没了。子查询把集合锁死在 ``UserBook`` 上。
+        """
+        db = self._ctx.db
+        user = self._ctx.user
+        if scope == "book":
+            if across_books:
+                return model.book_id.in_(
+                    select(UserBook.book_id).where(UserBook.user_id == user.id))
+            if type(book_id) is not int:
+                raise HTTPException(400, "账套表需要 book_id")
+            get_my_book(book_id, db, user)
+            return model.book_id == book_id
+        if across_books:
+            raise HTTPException(400, "用户作用域表没有账套范围，不能跨账套读取")
+        if book_id is not None:
+            raise HTTPException(400, "用户作用域表不能指定 book_id")
+        return model.owner_user_id == user.id
+
+    def read(self, name: str, *, book_id=None, limit=100, offset=0, where=None,
+             order_by=None, across_books=False) -> list[dict]:
+        """读共享卡自己的一张表的一页。
+
+        ``limit`` 夹在 1..500；``where`` 只支持受限过滤；``order_by`` 默认按主键。
+        """
+        model, scope = self._table(name)
+        db = self._ctx.db
+        stmt = select(model)
+        stmt = stmt.where(self._scope(model, scope, book_id, across_books))
+        stmt = stmt.where(*_filter_clauses(model, where))
+        stmt = stmt.order_by(*_order_clauses(model, order_by))
+        stmt = stmt.offset(max(0, int(offset))).limit(max(1, min(int(limit), 500)))
+        return [_row_dict(model, obj) for obj in db.scalars(stmt).all()]
+
+    def count(self, name: str, *, book_id=None, where=None, across_books=False) -> int:
+        """符合条件的行数。与 :meth:`read` 用同一套受限过滤条件。"""
+        model, scope = self._table(name)
+        db = self._ctx.db
+        stmt = select(func.count()).select_from(model)
+        stmt = stmt.where(self._scope(model, scope, book_id, across_books))
+        stmt = stmt.where(*_filter_clauses(model, where))
+        return int(db.scalar(stmt) or 0)
+
+    def insert(self, name: str, values: dict, *, book_id=None) -> dict:
+        """插入一行。**账套表必须点名 book_id**，归属用户由宿主盖上。"""
+        model, scope = self._table(name)
+        db = self._ctx.db
+        user = self._ctx.user
+        if scope == "book":
+            if type(book_id) is not int:
+                raise HTTPException(400, "账套表需要 book_id")
+            get_my_book(book_id, db, user)
+            require_book_write(book_id, db, user)
+        if not isinstance(values, dict) or set(values) - set(model.__table__.c.keys()) \
+                or ("book_id" in values and values["book_id"] != book_id):
+            raise HTTPException(400, "数据字段或账套不合法")
+        record = dict(values)
+        if scope == "book":
+            record["book_id"] = book_id
+        else:
+            record["owner_user_id"] = self._stamp_owner(record, user)
+        result = db.execute(
+            insert(model).values(**record).returning(*model.__table__.columns)).mappings().one()
+        db.commit()
+        return dict(result)
+
+    def insert_many(self, name: str, values_list: list, *, book_id=None) -> list[dict]:
+        """批量插入 —— **整批同一个事务**。
+
+        一份对账单动辄上千行流水，逐行插入既慢，又留下半批脏数据 —— 用户看到
+        的是「插了一半」，而他以为这是一次操作。错误信息要指到**第几行**。
+        """
+        model, scope = self._table(name)
+        db = self._ctx.db
+        user = self._ctx.user
+        if scope == "book":
+            if type(book_id) is not int:
+                raise HTTPException(400, "账套表需要 book_id")
+            get_my_book(book_id, db, user)
+            require_book_write(book_id, db, user)
+        if not isinstance(values_list, list) or not values_list:
+            raise HTTPException(400, "批量插入至少需要一行")
+        if len(values_list) > 20000:
+            raise HTTPException(400, "一次最多插入 20000 行")
+        columns = set(model.__table__.c.keys())
+        records = []
+        for index, values in enumerate(values_list, 1):
+            if not isinstance(values, dict) or not values \
+                    or set(values) - columns \
+                    or ("book_id" in values and values["book_id"] != book_id):
+                raise HTTPException(400, f"第 {index} 行的数据字段或账套不合法")
+            record = dict(values)
+            if scope == "book":
+                record["book_id"] = book_id
+            else:
+                record["owner_user_id"] = self._stamp_owner(record, user)
+            records.append(record)
+        try:
+            inserted = db.execute(
+                insert(model).values(records).returning(*model.__table__.columns)).mappings().all()
+            db.commit()
+        except Exception as exc:  # noqa: BLE001 —— 整批已回滚，转成 400
+            db.rollback()
+            raise HTTPException(400, f"批量插入失败，整批已回滚：{exc}") from exc
+        return [dict(row) for row in inserted]
+
+    def update(self, name: str, ident: int, values: dict, *, book_id=None) -> dict:
+        """更新一行。不能改主键、账套或归属用户。"""
+        model, scope = self._table(name)
+        db = self._ctx.db
+        user = self._ctx.user
+        if scope == "book":
+            if type(book_id) is not int:
+                raise HTTPException(400, "账套表需要 book_id")
+            get_my_book(book_id, db, user)
+            require_book_write(book_id, db, user)
+        if "id" not in model.__table__.c or not isinstance(values, dict) or not values \
+                or set(values) - set(model.__table__.c.keys()) \
+                or set(values) & {"id", "book_id", "owner_user_id"}:
+            raise HTTPException(400, "更新字段不合法，不能修改主键、账套或归属用户")
+        stmt = update(model).where(model.id == ident)
+        stmt = stmt.where(self._scope(model, scope, book_id, False))
+        result = db.execute(stmt.values(**values))
+        db.commit()
+        return {"updated": result.rowcount}
+
+    def delete(self, name: str, ident: int, *, book_id=None) -> dict:
+        """删一行。"""
+        model, scope = self._table(name)
+        db = self._ctx.db
+        user = self._ctx.user
+        if scope == "book":
+            if type(book_id) is not int:
+                raise HTTPException(400, "账套表需要 book_id")
+            get_my_book(book_id, db, user)
+            require_book_write(book_id, db, user)
+        if "id" not in model.__table__.c:
+            raise HTTPException(400, "此表要求 id 主键")
+        stmt = delete(model).where(model.id == ident)
+        stmt = stmt.where(self._scope(model, scope, book_id, False))
+        result = db.execute(stmt)
+        db.commit()
+        return {"deleted": result.rowcount}
+
+    @staticmethod
+    def _stamp_owner(record: dict, user) -> int:
+        """用户作用域表的归属列 —— **宿主说了算**。
+
+        调用方给的值一律不作数：写进去的行归**当前用户**。给别人的 id 那是
+        算错了或者想越权 —— 直接拒掉，不静默改写（静默改写会让调用方以为它
+        写成功了）。
+        """
+        given = record.get("owner_user_id")
+        if given is not None:
+            if type(given) is not int or given != int(user.id):
+                raise HTTPException(400, "不能指定行的归属用户")
+        return int(user.id)
+
+
+class _Statement:
+    """``ctx.statement`` —— 对账单原件：解析、清单、删除。"""
+
+    def __init__(self, ctx: "Ctx"):
+        self._ctx = ctx
+
+    def parse(self, data: bytes, *, book_id=None, column_mapping=None):
+        return caps.statement_parse(self._ctx.db, self._ctx.user, data,
+                                    book_id=book_id, column_mapping=column_mapping)
+
+    def read(self, book_id: int):
+        return caps.statement_read(self._ctx.db, self._ctx.user, book_id)
+
+    def delete(self, relative_path: str, *, book_id=None):
+        return caps.statement_delete(self._ctx.db, self._ctx.user, relative_path,
+                                     book_id=book_id)
+
+
+class Ctx:
+    """一次请求里的共享卡能力上下文。"""
+
+    def __init__(self, db: Session, user: SysUser):
+        self.db = db
+        self.user = user
+        self.data = _Data(self)
+        self.statement = _Statement(self)
+
+    # -- 账套与用户 --------------------------------------------------------
+    def user_read(self) -> dict:
+        return caps.user_read(self.db, self.user)
+
+    def book_read(self, book_id: int) -> dict:
+        return caps.book_read(self.db, self.user, book_id)
+
+    def book_list(self) -> list[dict]:
+        return caps.book_list(self.db, self.user)
+
+    def book_write(self, book_id: int) -> dict:
+        return caps.book_write(self.db, self.user, book_id)
+
+    # -- 账簿 --------------------------------------------------------------
+    def ledger_read(self, book_id: int, period_id: int, *, include_unposted: bool = False):
+        return caps.ledger_read(self.db, self.user, book_id, period_id,
+                                include_unposted=include_unposted)
+
+    def detail_ledger_read(self, book_id: int, subject_codes: list[str],
+                           from_period_id: int, to_period_id: int, *,
+                           include_unposted: bool = True):
+        return caps.detail_ledger_read(self.db, self.user, book_id, subject_codes,
+                                       from_period_id, to_period_id,
+                                       include_unposted=include_unposted)
+
+    def period_list(self, book_id: int):
+        return caps.period_list(self.db, self.user, book_id)
+
+    def subject_read(self, book_id: int, year: int | None = None):
+        return caps.subject_read(self.db, self.user, book_id, year)
+
+    def entry_match(self, book_id: int, subject_codes: list[str], rows: list[dict], *,
+                    date_from: str | None = None, date_to: str | None = None,
+                    primary_days: int | None = None, review_days: int | None = None):
+        return caps.entry_match(self.db, self.user, book_id, subject_codes, rows,
+                                date_from=date_from, date_to=date_to,
+                                primary_days=primary_days, review_days=review_days)
+
+    # -- 其它 --------------------------------------------------------------
+    def upload_read(self, file, *, limit=None):
+        return caps.upload_read(self.db, self.user, file, limit=limit)
+
+    def export_xlsx(self, filename: str, columns: list[dict] | None = None,
+                    rows: list[dict] | None = None,
+                    sheet_name: str = "Sheet1", fund_line: dict | None = None):
+        return caps.export_xlsx(filename, columns=columns, rows=rows,
+                                sheet_name=sheet_name, fund_line=fund_line)
+
+    def audit_write(self, action: str):
+        """写一条审计。**只含标识与结果**，不含源码、凭据或整份名单。"""
+        from app.accounting.audit_helper import log
+
+        if not isinstance(action, str) or not action or len(action) > 32:
+            raise HTTPException(400, "审计事件标识无效")
+        log(self.db, action="sharedcard." + action, entity="sharedcard",
+            entity_id=action[:64], user=self.user)
+
+
+def ctx_dep(db: Session = Depends(get_db),
+            user: SysUser = Depends(get_current_user)) -> Ctx:
+    """请求作用域的上下文。
+
+    **顺带做授权**：共享卡是「管理员逐个授权」的（插件时代 ``access_default``
+    是 ``none``）。插件平台撤掉后，这道门由宿主自己守 —— 没授权的人拿到
+    404，不是 403：让他知道「共享卡这个功能存在」没有意义。
+    """
+    from app.sharedcard.access import require_sharedcard_access
+
+    require_sharedcard_access(db, user)
+    return Ctx(db, user)

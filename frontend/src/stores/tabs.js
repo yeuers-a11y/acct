@@ -37,14 +37,27 @@ const KNOWN_KEYS = new Set(NAV.flatMap((m) => m.items).map((it) => menuKeyOf(it.
 const EXTRA_KEYS = new Set(['profile', 'external-extensions'])
 
 /**
- * 这个 key 认不认得。
+ * 旧插件页的标签 → 宿主页面。
  *
- * 三处都认：菜单里的（KNOWN_KEYS）、有页面没菜单的（EXTRA_KEYS）、
- * 插件页（``plugin:`` 前缀，且要当前用户的 manifest 里确实有它）。
+ * 共享卡对账从前是插件页（`/plugin/com.cwq.sharedcard`，标签 key 是
+ * `plugin:com.cwq.sharedcard:main`）。它内化进宿主之后变成宿主自己的路由
+ * —— **旧标签要迁过去**：不迁的话，用户刷新一次那条标签就没了（key 认不
+ * 出来会被丢掉），等于把他手头开着的那一页悄悄关掉。
+ *
+ * 认不出的 key 本来就会丢，所以这张表只写**确实搬了家的**那几条。
  */
-const isKnownKey = (key, plugins = false) =>
-  KNOWN_KEYS.has(key) || EXTRA_KEYS.has(key)
-  || (plugins && String(key).startsWith('plugin:'))
+const MIGRATED_TABS = {
+  'plugin:com.cwq.sharedcard:main': { key: 'sharedcard', path: '/sharedcard' },
+  'plugin:com.cwq.periodic:main': { key: 'periodic', path: '/periodic' },
+}
+
+/**
+ * 这个 key 认不认得：菜单里的（KNOWN_KEYS）与有页面没菜单的（EXTRA_KEYS）。
+ *
+ * 插件页那一类（``plugin:`` 前缀）随平台一起没了 —— 其中搬了家的两条
+ * 由 ``MIGRATED_TABS`` 先换成宿主 key，再走到这里。
+ */
+const isKnownKey = (key) => KNOWN_KEYS.has(key) || EXTRA_KEYS.has(key)
 
 /**
  * 一条 tab **只允许有这三个字段**，多一个都不写进 localStorage。
@@ -84,7 +97,7 @@ function savedUserId() {
  * localStorage 可能整个不可用（隐私模式 / 测试环境 / 被禁），那就只存不读 ——
  * 标签页照常能用，关掉浏览器就没了。存储失败绝不能带崩界面。
  */
-function readTabs(plugins = false) {
+function readTabs() {
   try {
     const raw = globalThis.localStorage?.getItem(TABS_KEY)
     if (!raw) return []
@@ -99,11 +112,14 @@ function readTabs(plugins = false) {
         // 从存储里读回来的标签没有 query（存储里就不许有），
         // 完整地址就是那个裸路径 —— 点它等于回到这一页的默认条件。
         o.full = o.path
+        // 搬了家的插件页：key 与路径一起换成宿主自己的。
+        const moved = MIGRATED_TABS[o.key]
+        if (moved) { o.key = moved.key; o.path = moved.path; o.full = moved.path }
         return o
       })
       // 认不出的 key（菜单改名 / 下线了）直接丢：标签栏里摆一条点进去 404 的标签，
       // 比少摆一条难看得多
-      .filter((t) => isKnownKey(t.key, plugins))
+      .filter((t) => isKnownKey(t.key))
   } catch {
     return []      // 存了坏数据 / 存不下：当作没有，重新开
   }
@@ -134,32 +150,20 @@ function fullPathOf(route) {
 
 export const useTabsStore = defineStore('tabs', {
   state: () => ({
-    pluginItems: [],
-    pendingPluginTabs: readTabs(true).filter(t => t.key.startsWith("plugin:")),
     opened: readTabs(), // [{ key, title, path }]
     sidebarCollapsed: false,
   }),
   getters: {
     /** 菜单项 -> 标签页 key 的反查表，用来把标题从 nav 那边借过来 */
-    titles: (s) => {
+    titles: () => {
       const m = {}
       for (const mod of NAV) for (const it of mod.items) m[it.name] = it.title
-      for (const p of s.pluginItems) m[p.menu.name] = p.menu.title
       return m
     },
     /** 标签栏里除当前这一条之外还有没有别的标签（关标签的下拉用） */
     canClosePrev: (s) => s.opened.length > 1,
   },
   actions: {
-    setPluginEntries(entries) {
-      this.pluginItems = entries
-      const allowed = new Map(entries.map(p => [p.menu.name, p.menu.route]))
-      this.opened = this.opened.filter(t => isKnownKey(t.key) || allowed.get(t.key) === t.path)
-      // 只在当前用户 manifest 校验后恢复保存的插件标签。
-      for (const t of this.pendingPluginTabs) if (allowed.get(t.key) === t.path && !this.opened.some(x => x.key === t.key)) this.opened.push({ ...t, title: entries.find(p => p.menu.name === t.key).menu.title })
-      this.pendingPluginTabs = []
-      saveTabs(this.opened)
-    },
     /**
      * 切路由时调用：开着就只激活，没开就补一个。
      *
@@ -180,7 +184,6 @@ export const useTabsStore = defineStore('tabs', {
     open(route) {
       const key = menuKeyOf(route?.name)
       if (!key || typeof route?.path !== 'string' || !route.path.startsWith('/')) return
-      if (String(key).startsWith('plugin:') && !this.pluginItems.some(p => p.menu.name === key && p.menu.route === route.path)) return
       const full = fullPathOf(route)
       const hit = this.opened.find((t) => t.key === key)
       if (hit) {
@@ -244,8 +247,6 @@ export const useTabsStore = defineStore('tabs', {
      */
     reset() {
       this.opened = []
-      this.pluginItems = []
-      this.pendingPluginTabs = []
       saveTabs(this.opened)
     },
   },

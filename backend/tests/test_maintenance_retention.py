@@ -71,7 +71,7 @@ def test_每张策略表都真的被清(db):
                      finished_at=NOW - timedelta(days=400),
                      created_at=NOW - timedelta(days=400)))
     db.add(ScheduledTaskRun(run_id="r-old", task_key="system:oss_backup", owner_type="SYSTEM",
-                            task_name="oss_backup", plugin_digest="", status="SUCCESS",
+                            task_name="oss_backup", status="SUCCESS",
                             scheduled_for=NOW - timedelta(days=400),
                             started_at=NOW - timedelta(days=400),
                             finished_at=NOW - timedelta(days=400)))

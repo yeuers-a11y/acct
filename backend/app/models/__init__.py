@@ -31,6 +31,12 @@ from app.models.backup import (BackupRun, KEEP_DAYS, SCOPE_BOOK, SCOPE_SYSTEM, S
 from app.models.mfa import (MFA_STATUSES, STATUS_CONSUMED, STATUS_EXPIRED,
                             STATUS_PENDING, STATUS_VERIFIED, AdminMfaChallenge)
 from app.models.idempotency import VoucherIdempotency
+from app.models.sharedcard import (SharedCardAccess, SharedCardAlloc,
+                                  SharedCardCard, SharedCardMember,
+                                  SharedCardRecon, SharedCardRow,
+                                  SharedCardRule, SharedCardStmt)
+from app.models.periodic import (PeriodicAccess, PeriodicAmortPlan, PeriodicAmortRun,
+                                 PeriodicRule, PeriodicRun)
 
 # **模型层文本守卫**（必须在这里 import，不能等到用得到的时候才 import）：
 # 它靠 ``@event.listens_for`` 挂上 before_insert / before_update 钩子，
@@ -59,12 +65,12 @@ __all__ = [
     "AdminMfaChallenge", "MFA_STATUSES",
     "STATUS_PENDING", "STATUS_VERIFIED", "STATUS_CONSUMED", "STATUS_EXPIRED",
     "VoucherIdempotency",
+    "SharedCardCard", "SharedCardMember", "SharedCardRule", "SharedCardStmt",
+    "SharedCardRow", "SharedCardAlloc", "SharedCardRecon", "SharedCardAccess",
+    "PeriodicRule", "PeriodicRun", "PeriodicAmortPlan", "PeriodicAmortRun",
+    "PeriodicAccess",
 ]
 
-# Import for schema discovery; runtime packages never join Base.metadata.
-from app.models.plugin import PluginRegistry, PluginInstallAttempt, PluginUserAccess, PluginCohort, PluginWorkerRuntime
-
-from app.models.plugin_import import PluginImportBatch, PluginImportFile, PluginVoucherOrigin
 from app.models.scheduler import ScheduledTask, ScheduledTaskRun
 
 __all__ += ["ScheduledTask", "ScheduledTaskRun"]

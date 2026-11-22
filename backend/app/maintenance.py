@@ -7,8 +7,7 @@
 * ``audit_log`` —— 每一次改凭证、开期、授权、备份都留一行（**一天能几千行**）；
 * ``sys_backup_run`` —— 每轮备份每个目标留一行；
 * ``sys_scheduled_task_run`` —— 每次计划任务触发留一行；
-* ``admin_mfa_challenge`` —— 每次管理员登录留一行；
-* ``plugin_install_attempt`` —— 每次插件安装留一行。
+* ``admin_mfa_challenge`` —— 每次管理员登录留一行。
 
 它们的**增长速度差三个数量级**（审计一天几千行，MFA 一天几行），但有一个
 共同点：**都是只增不减的**。
@@ -40,9 +39,6 @@
 * **``admin_mfa_challenge`` 30 天** —— MFA 挑战的有效期是分钟级的
   （``AdminMfaChallenge.ttl_seconds``），留 30 天已经是「够查一次谁在什么时候
   触发过二次验证」的量级。再长只是白长。
-* **``plugin_install_attempt`` 90 天** —— 安装现场（staging/active 路径、
-  新旧摘要）用于排查「装到一半中断」。90 天足够覆盖一次完整的上线周期。
-
 # 怎么执行
 
 ``prune_log_tables()`` 由**应用内调度器的 tick** 驱动（外部每分钟调一次
@@ -74,8 +70,7 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy import delete
 from sqlalchemy.orm import Session
 
-from app.models import (AdminMfaChallenge, AuditLog, BackupRun, PluginInstallAttempt,
-                        ScheduledTaskRun)
+from app.models import AdminMfaChallenge, AuditLog, BackupRun, ScheduledTaskRun
 
 logger = logging.getLogger(__name__)
 
@@ -130,11 +125,6 @@ POLICIES: tuple[Policy, ...] = (
     Policy(
         "admin_mfa_challenge", AdminMfaChallenge, "created_at", 30,
         "MFA 挑战的有效期是分钟级的，留 30 天已足够回溯一次二次验证的触发时间。",
-    ),
-    Policy(
-        "plugin_install_attempt", PluginInstallAttempt, "created_at", 90,
-        "安装现场（新旧摘要、staging/active 路径）用于排查「装到一半中断」，"
-        "90 天足够覆盖一次完整上线周期。",
     ),
 )
 
