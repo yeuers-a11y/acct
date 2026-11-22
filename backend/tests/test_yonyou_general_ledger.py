@@ -359,7 +359,7 @@ def test_默认版式是横向七毫米行高():
     assert tpl["ledger_book"]["footer_center"] == ""
 
 
-def test_基线脚本把账套模板提为基线(db, book):
+def test_基线脚本把账套模板提为基线(db, book, monkeypatch, tmp_path):
     """**把用户调出来的那份模板提为内置默认基线**（用户 2026-10-22）。
 
     基线是模板三层归属里最外面那一层（``book_id IS NULL AND user_id IS NULL``），
@@ -368,6 +368,9 @@ def test_基线脚本把账套模板提为基线(db, book):
     基线行的内容取自代码里的 ``DEFAULT_TEMPLATES`` —— 代码默认值与库里的
     基线行是同一份内容，两边不会各说各话（改版式只改一处，另一处由脚本同步）。
     """
+    # 脚本改基线前会留底 JSON：不指走的话会写进仓库的 .run/（CI 上则是
+    # 生产那台机器的 root 目录，写不进去）。
+    monkeypatch.setenv("CWQ_BASELINE_BACKUP_DIR", str(tmp_path / "baseline-backups"))
     from app.models.printing import PrintTemplate
     from app.printing.template import DEFAULT_TEMPLATES, validate_template
     from sqlalchemy import select
