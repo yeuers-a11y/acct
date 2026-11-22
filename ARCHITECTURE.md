@@ -3809,7 +3809,13 @@ token 在 localStorage 由 axios 拦截器注入，所以 `iframe.src` / `window
 | 基线 | 范围 | 出厂内容住在哪 | 已有的库怎么同步 |
 |---|---|---|---|
 | 「基础模板」 | `VOUCHER` | 迁移 `0022` 内嵌的那段 JSON | `backend/scripts/set_voucher_baseline.py --sync-content` |
-| 「总账用友式」「明细账用友式」「科目余额表用友式」 | `LEDGER` / `DETAIL_LEDGER` / `BALANCE` | 代码里的 `DEFAULT_TEMPLATES` | `backend/scripts/set_ledger_baseline.py --apply`（带范围名时只动那一个范围） |
+| 「总账用友式」「明细账用友式」「默认模板」 | `LEDGER` / `DETAIL_LEDGER` / `BALANCE` | 代码里的 `DEFAULT_TEMPLATES` | `backend/scripts/set_ledger_baseline.py --apply`（带范围名时只动那一个范围） |
+
+**基线的名字是给人看的，不是版式的出处**（用户 2026-11-22：「这个模版名不要叫用友，
+就叫默认模版就可以」）。科目余额表那行基线因此叫**「默认模板」** —— 纸面像谁的样张
+是实现细节，下拉里摆给用户看的是「这一范围的默认那一份」。它与报表范围那份基线同名
+不碍事：两边各在自己的 `scope` 里取，模板列表也各按 `scope` 过滤，不会并排出现。
+（总账 / 明细账那两份仍叫「用友式」——那是 2026-10-22 用户自己定的版式名，本轮没动。）
 
 **总账 / 明细账 / 科目余额表：锁定字体默认打开**（用户 2026-10-31：「把
 『总账』『明细账』『科目余额表』的基线模板的『锁定字体』开关设置成打开」）。
