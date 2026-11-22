@@ -335,6 +335,9 @@ watch([periodId, fromId], load)
 .report-title { margin: 0 0 4px; font-size: 19px; letter-spacing: 4px; }
 .report-sub { font-size: 13px; color: var(--cwq-muted); }
 .ledger :deep(.cell) { padding: 4px 8px; }
+/* 总账 / 明细账是多级表头，Element Plus 对 thead.is-group 自带浅灰底；
+   余额表是单级表头，默认白底，并排看差一层灰。补成同一种灰。 */
+.ledger :deep(th.el-table__cell) { background: var(--el-fill-color-light); }
 .balance-check { margin-bottom: 10px; }
 .balance-period-select { width: 104px; }
 .toolbar-actions { display: flex; gap: 8px; }
