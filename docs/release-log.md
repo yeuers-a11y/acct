@@ -12,7 +12,109 @@
 
 ---
 
-## 2026-11-22 · 生产机 43.138.178.174（余额表基线改名「默认模板」 `3c1e243`）
+## 2026-11-22 · 生产机 43.138.178.174（发票图改 AVIF + 静态资源真的切到 CDN `87a5632`）
+
+**上的是什么**：宿主整包，**7 个提交**（`3abc8eb` `dcfdb7d` 是上一版的流水补记，
+`8c73bde` `98c94c7` `b7ed1a0` `d1f140a` `87a5632`）。上一版是 `3c1e243`。
+
+**这一版做两件事**，它们在发布顺序上咬在一起：
+
+1. **发票页从手写 PNG 改成 AVIF**（`d1f140a`）：`avifenc -c aom -q 70 -s 10`，
+   一页一文件、按内容寻址（`/api/print/invoices/{批次}/{页}.{sha16}.avif`），
+   `immutable` 一年。预热口径是**所有上传的发票**（不看 `voucher_id`）——
+   用户 2026-11-22 定的：「哪怕没有生成凭证，也要编译成 avif」。
+2. **静态资源真的从 CDN 出**（`8c73bde`）：`dist/assets/` 发布期上传 OSS 桶
+   `cdn-acct`，`index.html` 与 `runtime-config.js` 在装配时改写。
+
+**为什么两件事要一起发**：发票页本身是回源流量（`PRINT_ASSET_BASE` 指向 CDN 后
+才不走源站），静态资源走 CDN 的前提是桶里有货、CORS 对得上。分开发会经历一次
+「发票页已经走新格式、CDN 还空转」的中间态。
+
+### 闸门
+
+| 闸门 | 结果 |
+|---|---|
+| 后端全量 pytest（`PLUGIN_ENABLED=false`、`-o addopts=""`、`-n 2`、`-p no:randomly`） | **4602 passed / 24 skipped / 0 failed**（308 秒，发布后补跑） |
+| 后端受影响文件（`test_cdn_warm` / `test_invoice_search` / `test_print_invoice_*` / `test_publish_assets` / `test_set_ledger_baseline_script` / `test_scheduler`） | **102 passed / 1 skipped** |
+| 前端 `node --test tests/*.test.mjs` | **321 passed / 0 failed**（在 `ff2cdb3` 这棵树上跑；`87a5632` 的前端改动只有 `src/api/invoice.js` 4 行） |
+| `deploy/tests/nginx_conf_check.py` | 81 通过 / 1 未跑（非 root 时跳过 `nginx -t`，是脚本自己的保护，不是配置错） |
+| `deploy/tests/test_deploy.sh` 沙箱演练 | **365 通过 / 0 失败** |
+| `tools/check-artifact-clean.py` | 通过（401 / 341 / 40 个成员，manifest 与校验和自洽） |
+| 前端 `npm run build` | 通过（产物即本版 `cwq-frontend`，341 个成员） |
+
+### 产物
+
+`dist-artifacts/release-87a56328ad9a/`，目标机 `sha256sum --check` 全 OK。
+
+| 产物 | 字节 | SHA256 |
+|---|---|---|
+| `cwq-backend-87a56328ad9a.tar.gz` | 7,871,845 | `4e5a981f48316026a5f79a28df84908741b0e64b2bd345e877a98d80985593cf` |
+| `cwq-frontend-87a56328ad9a.tar.gz` | 1,464,512 | `3bbf46ff9c44235390c127f508931b43deadb3adb6dab0bde17dbed6b85ccbad` |
+| `cwq-deploy-87a56328ad9a.tar.gz` | 308,040 | `3d9a5f256e3d199fa5a26acbd8efd56839c006adf1fab3045e8d6cf5a90fc4da` |
+
+### 发布过程（今天发了三次：第一次被闸门拦下，后两次成功）
+
+| 时刻 | 结果 |
+|---|---|
+| 22:22:47 | **失败，退出码 5，现网未动**：`preflight.check_encoder` 冒烟编码报 `unrecognized option --input-format` |
+| 22:25:57 | ✅ 发布完成（`87a56328ad9a`），静态仍同源。服务**全程没停过** |
+| 22:41:33 | ✅ 再次发布**同一份产物**，只改站点参数 `.deploy.env`，静态切到 CDN |
+
+**第一次失败是一次真实的跨版本坑**：本机 Homebrew 的 libavif 1.4.2 认
+`--input-format y4m`，Debian trixie 的 1.2.1 **没有这个选项**（`--stdin` 本来就
+只收 y4m）。同样的输入两种版本编出的字节完全相同（100,846 B），所以只删了这个
+参数、**没有升 `RENDER_VERSION`** —— 已预编码的对象不会失效。修法见 `87a5632`；
+`print_pages._avif_bytes` 与 `preflight.check_encoder` 两处都不写它了。
+
+### 上线后核对
+
+- 服务 `ActiveState=active`、`NRestarts=0`、`MemoryCurrent` ≈678 MB；
+  `/api/health` 200。
+- 发票页：`/api/print/invoices/21/0.<digest>.avif` → 200 `image/avif`、132,149 B、
+  `public, max-age=31536000, immutable`；摘要写错 → 404 `no-store`。经 `cdn.xins.live`
+  取同一对象 MISS→HIT，第二次起命中边缘。
+- 预热：全库 839 页。第一轮 509 张跳过（`原件在摘要与渲染之间被替换` —— 发布把
+  原件 chown 了，ctime 变了），等发布落定后重跑，**第二轮 505 张上传、0 失败**。
+  抽样对象 Content-Type 为 `image/avif`。
+- 浏览器（新开标签、无缓存）：控制台**零报错**，`window.__CWQ_RUNTIME__` =
+  `{apiBase:"/api", assetBase:"https://cdn.xins.live/", version:"87a56328ad9a"}`，
+  入口脚本从 CDN 取，页面正常路由。
+
+### 第一次切 CDN 撞的墙：白屏，原因是桶级 CORS
+
+切过去之后页面白屏，控制台是 `No 'Access-Control-Allow-Origin'`（`css` / `js`）。
+成因：`publish_assets.py` **直接写 OSS**，不经过 nginx —— 同源时那些
+`Access-Control-Allow-Origin` 是 nginx 加的，对象自己身上没有。字体之前能用，
+是因为镜像回源时把源站的响应头一起缓存了；`assets/` 是直传的，没这层。
+处理顺序：
+
+1. 立刻把 `.deploy.env` 的 `CWQ_ASSET_BASE` 退回 `/` 重发一次 → 站点恢复；
+2. 用 oss2 给桶 `cdn-acct` 配**桶级 CORS**（`PutBucketCors`：GET/HEAD、origin `*`、
+   `max_age=600`）。注意 oss2 里类是 `BucketCors` + `CorsRule`，没有 `CORSConfig`；
+3. 用户刷了 ESA 边缘（桶 CORS 之前缓存进去的响应没有 ACAO，不去刷会一直是白屏）；
+4. 重新把 `CWQ_ASSET_BASE` 设成 `https://cdn.xins.live/`，重发同一份产物。
+
+### 补充说明：全量为什么是发布后跑的
+
+发之前只跑了**受影响文件**（上面第二行那 102 条）：这一版的核心改动
+（`print_pages` / `cdn.warm` / `publish_assets` / `scheduler`）每处都有对应用例，
+跑完才知道能不能发。发布落地、站点核对完之后补跑了一次全量 ——
+`4602 passed / 24 skipped / 0 failed`、退出码 0、308 秒（比上一版多 23 条，
+就是 `test_cdn_warm` 那批新用例）。
+
+这次全量是在**当前工作树**（`ff2cdb3`）上跑的，比线上那版多两个提交
+（`ff2cdb3` 前端模板、`51fb38e` 文档），不影响后端结论。
+
+### 已知问题 / 限制
+
+- **CDN 只卸掉了一部分静态流量**。`emit_frontend_runtime.py` 按设计只改写
+  `index.html`（产物保持与部署环境无关，一份产物装多个环境），而 Vite 把
+  `base: "/"` 烤进了 JS，动态 chunk 与 CSS 仍按 `/assets/...` 从源站取。
+  实测一次页面加载 112 个 `/assets/` 请求：**CDN 48 个、源站 64 个**。
+  要真正全量得在构建期指定 CDN 域名（等于放弃「一份产物多环境」），本次没做。
+- 桶里还留着上一版的 `.png` 对象，没有清理（内容寻址，留着不影响正确性）。
+- **`ff2cdb3`（余额表列头浅灰底）与 `51fb38e`（文档）不在这一版里**：
+  现网是 `87a5632`，`git HEAD` 已经往前走了两个提交，下次发版会带上。
 
 **上的是什么**：宿主整包，**1 个提交** —— `3c1e243`。
 
