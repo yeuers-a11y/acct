@@ -165,6 +165,23 @@ t('科目范围必须一路带到打印和导出', () => {
   // 否则同一个问题会以「屏幕上对、纸上错」的形式出现，最难查。
   assert.match(BALANCE, /subject_scope: scope\.value/, '打印/导出没带科目范围')
 })
+t('试算平衡时不出提示条，只有不平才提示', () => {
+  // 用户 2026-11-22：平衡是常态，常驻一条绿条只是噪音。
+  // 判据必须是 === false：数没回来 / 加载失败时 check 里没有这个键，
+  // `!undefined` 会先闪一条「试算不平 ✗ 借 / 贷」—— 那是空表，不是不平。
+  assert.match(BALANCE, /v-if="data\.check\?\.closing_balanced === false"/,
+    '判据挡不住空状态（数没回来时会误报不平），或平衡时仍然渲染提示条')
+  assert.match(BALANCE, /const data = ref\(\{ rows: \[\], check: null \}\)/,
+    'data 初值的 check 得是 null —— 空对象会让「不平」判据在取数前就成立')
+  assert.ok(!/试算平衡 ✓/.test(BALANCE), '还在渲染「试算平衡 ✓」那条常驻提示')
+  assert.match(BALANCE, /试算不平 ✗/, '不平衡时的提示被一起删掉了')
+})
+t('区间起点默认是当年一月', () => {
+  // 用户 2026-11-22：切到区间看的是年初到现在，不是与止期相同的那一期
+  assert.match(BALANCE, /function firstPeriodOfYear\(\)/, '没有按年度取首期的默认起点')
+  assert.match(BALANCE, /if \(isRange\.value\) fromId\.value = firstPeriodOfYear\(\)/,
+    '切到区间时起点没有回到当年一月')
+})
 t('十列都用最小宽度自适应，且合计能在同一页放下', () => {
   // 原来九列写死宽度合计 1308px，比桌面账页宽出三百多，期末余额被挤出屏幕 ——
   // 用户得左右滑才看得到这一列，而余额表最要紧的就是它。

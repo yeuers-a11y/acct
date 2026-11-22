@@ -226,9 +226,9 @@ const printing = ref(false)
 const templateKey = computed(() => (props.scope === 'REPORT' ? 'print_template_id' : 'template_id'))
 
 const isVoucher = computed(() => props.scope === 'VOUCHER')
-/** 账簿（总账 / 明细账）：页脚里有「打印日期」那一格。 */
+/** 账簿（总账 / 明细账 / 科目余额表）：页脚里有「打印日期」那一格。 */
 const isLedgerBook = computed(() =>
-  props.scope === 'LEDGER' || props.scope === 'DETAIL_LEDGER')
+  props.scope === 'LEDGER' || props.scope === 'DETAIL_LEDGER' || props.scope === 'BALANCE')
 /** 打印日期。留空 = 用当天（后端兜底）；填了 = 就按填的印。 */
 const printDate = ref('')
 

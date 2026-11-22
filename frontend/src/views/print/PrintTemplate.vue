@@ -384,17 +384,19 @@ const tplLabel = (t) => {
   return tags.length ? `${t.name}（${tags.join(' · ')}）` : t.name
 }
 const isVoucher = computed(() => scope.value === 'VOUCHER')
-/** 账簿（总账 / 明细账）：走的是账簿渲染器，纸面上没有可点的热点区块。 */
-const isLedgerBook = computed(() => scope.value === 'LEDGER' || scope.value === 'DETAIL_LEDGER')
+/** 账簿（总账 / 明细账 / 科目余额表）：走的是账簿渲染器，纸面上没有可点的热点区块。 */
+const isLedgerBook = computed(() =>
+  scope.value === 'LEDGER' || scope.value === 'DETAIL_LEDGER' || scope.value === 'BALANCE')
 /**
  * 设计器里正文字号的下限（pt）。
  *
- * **总账 / 明细账是 12pt**（用户 2026-10-23）：那两张纸上的字不得低于
- * 12pt，10pt 在 A4 上看不清。后端 `template.py` 的 `LEDGER_MIN_FONT_SIZE`
+ * **总账 / 明细账 / 科目余额表是 12pt**（用户 2026-10-23 定前两者，
+ * 2026-11-22 把科目余额表并进来）：那几张纸上的字不得低于 12pt，
+ * 10pt 在 A4 上看不清。后端 `template.py` 的 `LEDGER_MIN_FONT_SIZE`
  * 是同一条线 —— 设计器填出的值后端会原样收下，填 9pt 存下去，加载时
  * 又被抬成 12pt，用户只会以为界面在骗人。**两边必须一样。**
  *
- * 别的范围（凭证 / 余额表 / 报表）仍是 6pt —— 各自的版式另有约定。
+ * 别的范围（凭证 / 报表）仍是 6pt —— 各自的版式另有约定。
  *
  * **规则本身住在 utils/paper.js 的 minFontSize()** —— 那是「打印的口径」
  * 该待的地方，也让它**能被直接测**：以前这行只是页面里的三元表达式，
@@ -539,15 +541,15 @@ async function loadTemplate(id) {
 }
 
 /**
- * 账簿范围（总账 / 明细账）一定要有 ``ledger_book`` 那一块 —— 左栏的
- * 「账簿版式」区靠它存在。
+ * 账簿范围（总账 / 明细账 / 科目余额表）一定要有 ``ledger_book`` 那一块 ——
+ * 左栏的「账簿版式」区靠它存在。
  *
  * 后端返回的已保存模板是 merge_defaults 之后的，理论上都有；但万一某份
  * 模板是别处写进去的（或者默认值那一版还没有这块），左栏就会整片空着，
  * 用户连「本币名称」「制表」都改不了。补一份兜底。
  */
 function ensureLedgerBook() {
-  if (scope.value !== 'LEDGER' && scope.value !== 'DETAIL_LEDGER') return
+  if (!['LEDGER', 'DETAIL_LEDGER', 'BALANCE'].includes(scope.value)) return
   if (!tpl.value.ledger_book) {
     tpl.value.ledger_book = clone(meta.value.defaults?.[scope.value]?.ledger_book || {})
   }

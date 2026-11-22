@@ -114,7 +114,7 @@ body {
   border-radius: 4px;
   font-size: 13px;
 }
-.balance-check.ok { background: #f0fdf4; color: #15803d; }
+/* 只有不平衡时才渲染这一条（用户 2026-11-22），所以只有「不平」这一种配色。 */
 .balance-check.bad { background: #fef2f2; color: #b91c1c; }
 
 .el-table .cell { font-variant-numeric: tabular-nums; }

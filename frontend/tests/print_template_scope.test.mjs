@@ -151,6 +151,9 @@ t('其它范围保留（那里它可能是唯一选项）', () => {
   // 报表 2026-11-22 起有基线（迁移 0064），与账簿同一个道理：有基线就不摆内置。
   assert.equal(U.showBuiltinTemplate('REPORT', []), true)
   assert.equal(U.showBuiltinTemplate('REPORT', [BASELINE]), false)
+  // 科目余额表 2026-11-22 起也有基线（用户自己调的那份提为系统基线）。
+  assert.equal(U.showBuiltinTemplate('BALANCE', []), true)
+  assert.equal(U.showBuiltinTemplate('BALANCE', [BASELINE]), false)
 })
 
 console.log('== 新建即私有：canCreatePrivateTemplate ==')

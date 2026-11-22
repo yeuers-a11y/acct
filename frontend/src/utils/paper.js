@@ -62,8 +62,9 @@ export function slotsPerPage(tpl) {
  * 正文字号的**下限**（pt）。
  *
  * 总账与明细账是拿给外部看的正式账簿，10pt 的正文在 A4 上看不清 ——
- * 用户 2026-10-23 定的：这两个范围的下限是 **12pt**，别的范围（凭证 / 余额表 /
- * 报表）仍是 6pt。
+ * 用户 2026-10-23 定的：这两个范围的下限是 **12pt**，别的范围（凭证 /
+ * 报表）仍是 6pt。科目余额表 2026-11-22 起也并进这条线（后端
+ * ``LEDGER_SCOPES`` 里加了 BALANCE）。
  *
  * **两边必须一样**：前端的下限与后端的下限是同一条线 ——
  * 后端是 ``app/printing/template.py`` 的 ``LEDGER_MIN_FONT_SIZE``（也是 12），
@@ -77,8 +78,9 @@ export function slotsPerPage(tpl) {
  * 只守得住「那行字面量还在不在」。规则要有一个**能被直接调用**的地方。
  *
  * @param {string} scope 模板范围：``'LEDGER'`` 总账 / ``'DETAIL_LEDGER'`` 明细账
+ *   / ``'BALANCE'`` 科目余额表（三个都是「用友账簿版式」，同一条线）
  * @returns {number} 正文字号下限（pt）
  */
 export function minFontSize(scope) {
-  return (scope === 'LEDGER' || scope === 'DETAIL_LEDGER') ? 12 : 6
+  return (scope === 'LEDGER' || scope === 'DETAIL_LEDGER' || scope === 'BALANCE') ? 12 : 6
 }

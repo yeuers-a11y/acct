@@ -161,13 +161,12 @@ export function canCreatePrivateTemplate(ctx = {}) {
  */
 export function showBuiltinTemplate(scope, templates = []) {
   if (scope === 'VOUCHER') return templates.length === 0
-  // 账簿（总账 / 明细账）：2026-10-22 起各有一份**基线模板**（用户自己在
-  // 设计器里调出来的那份，已定为内置默认基线）。基线已经承担了「这一范围
-  // 的默认版式」这个角色，再摆一个「内置默认」就是同一件事两种说法 ——
+  // 账簿（总账 / 明细账 / 科目余额表）与报表：各有一份**基线模板**
+  // （用户自己在设计器里调出来的那份，已定为内置默认基线）。基线已经承担了
+  // 「这一范围的默认版式」这个角色，再摆一个「内置默认」就是同一件事两种说法 ——
   // 用户得先分清这两者是什么关系、打印时默认用哪一份。
-  if (scope === 'LEDGER' || scope === 'DETAIL_LEDGER') return templates.length === 0
-  // 报表：2026-11-22 起也有基线模板（迁移 0064，全局可见），与账簿同一个道理。
-  if (scope === 'REPORT') return templates.length === 0
-  // 科目余额表：还没有基线模板，那一项是它**唯一**的选项。
+  if (scope === 'LEDGER' || scope === 'DETAIL_LEDGER' || scope === 'BALANCE' || scope === 'REPORT') {
+    return templates.length === 0
+  }
   return true
 }

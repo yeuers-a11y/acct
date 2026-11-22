@@ -68,9 +68,12 @@
         </div>
       </div>
 
-      <div class="balance-check" :class="data.check?.closing_balanced ? 'ok' : 'bad'">
-        <span v-if="data.check?.closing_balanced">试算平衡 ✓</span>
-        <span v-else>试算不平 ✗ 借 {{ reportNumber(data.check?.total_closing_debit) }} / 贷 {{ reportNumber(data.check?.total_closing_credit) }}</span>
+      <!-- 试算平衡是常态，平衡时这一条不占位置（用户 2026-11-22：只有不平才提示）。
+           **判据必须写成 === false**：数还没回来、首次加载失败、账套没有期间时
+           `check` 里没有这个键，`!undefined` 会先闪一条「试算不平 ✗ 借 / 贷」——
+           那不是「不平」，是一张还没取到数的表。 -->
+      <div v-if="data.check?.closing_balanced === false" class="balance-check bad">
+        <span>试算不平 ✗ 借 {{ reportNumber(data.check?.total_closing_debit) }} / 贷 {{ reportNumber(data.check?.total_closing_credit) }}</span>
         <!-- 口径跟着模式走：区间模式下这个数是**整段**的发生额，
              还叫「本期」的话，用户会拿它跟隔壁月份对，对不上就以为表错了 -->
         <span class="muted">{{ moveLabel }} {{ reportNumber(data.check?.total_debit) }} / {{ reportNumber(data.check?.total_credit) }}</span>
@@ -134,7 +137,7 @@ import { useSessionStore } from '@/stores/session'
 import { reportNumber } from '@/utils/format'
 
 const store = useSessionStore()
-const data = ref({ rows: [], check: {} })
+const data = ref({ rows: [], check: null })
 const includeUnposted = ref(true)
 /** 看哪些科目：三档互斥，默认只看一级。
  *
@@ -147,10 +150,14 @@ const scope = ref('top')
  *  余额表既有单期（默认）也有区间，所以「止期」两种模式共用同一个 ref。 */
 const periodId = ref(store.periodId)
 const mode = ref('single')
-/** 区间起点。默认与止期同一期，切到区间时不会立刻给出一段空区间 */
-const fromId = ref(store.periodId)
+/** 区间起点。默认落在当年一月（用户 2026-11-22：切到区间看的是年初到现在，
+ *  而不是与止期相同的那一期）。真正的取值在 alignPeriod / onModeChange 里给。 */
+const fromId = ref(null)
 const yearPeriods = computed(() => store.periodsOfYear(store.currentYear))
 const isRange = computed(() => mode.value === 'range')
+/** 区间默认起点：当年最早的一期。账套年中才建账时它不是一月，那时以它为准 ——
+ *  给一个不存在的 2026-01 只会换来一段空表。 */
+function firstPeriodOfYear() { return yearPeriods.value[0]?.id ?? null }
 
 /** 期间编码 ↔ id（编码是「2027-01」这种）。 */
 function periodIdOf(code) { return yearPeriods.value.find((p) => p.code === code)?.id ?? null }
@@ -200,14 +207,13 @@ function alignPeriod() {
   if (!pool.some((p) => p.id === periodId.value)) {
     periodId.value = pool.some((p) => p.id === store.periodId) ? store.periodId : pool[0].id
   }
-  if (!pool.some((p) => p.id === fromId.value)) fromId.value = periodId.value
+  if (!pool.some((p) => p.id === fromId.value)) fromId.value = firstPeriodOfYear()
 }
 
-/** 切模式：区间模式下起点默认落在止期上，免得刚切过去就是一段空区间 */
+/** 切模式：区间起点回到当年一月。上一次留在 single 模式里的起点已经不在了
+ *  （single 模式不带 from，地址栏与内存都不留），这里不能靠它。 */
 function onModeChange() {
-  if (isRange.value && !yearPeriods.value.some((p) => p.id === fromId.value)) {
-    fromId.value = periodId.value
-  }
+  if (isRange.value) fromId.value = firstPeriodOfYear()
   load()
 }
 
@@ -290,10 +296,12 @@ const printParams = computed(() => ({
 }))
 
 function exportXlsx() {
+  // 兜底名与后端 Content-Disposition 同形：账套名打头（用户 2026-11-22）。
+  const book = store.currentBook?.name ? `${store.currentBook.name}_` : ''
   downloadFile(`/books/${store.bookId}/print/balance.xlsx`, { ...printParams.value },
     isRange.value
-      ? `科目余额表_${fromCode.value}_${periodCode.value}.xlsx`
-      : `科目余额表_${periodCode.value}.xlsx`)
+      ? `${book}科目余额表_${fromCode.value}_${periodCode.value}.xlsx`
+      : `${book}科目余额表_${periodCode.value}.xlsx`)
 }
 
 onMounted(async () => {
@@ -328,7 +336,7 @@ watch([periodId, fromId], load)
 .report-sub { font-size: 13px; color: var(--cwq-muted); }
 .ledger :deep(.cell) { padding: 4px 8px; }
 .balance-check { margin-bottom: 10px; }
-.balance-period-select { width: 130px; }
+.balance-period-select { width: 104px; }
 .toolbar-actions { display: flex; gap: 8px; }
 /* 已结账那一期仍然可选 —— 结了账的月照样要能查，只是标出来 */
 .period-opt { display: flex; align-items: center; }

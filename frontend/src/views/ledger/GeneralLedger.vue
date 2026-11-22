@@ -335,8 +335,10 @@ function exportXlsx() {
   // 导出与打印共用同一份参数：屏幕上是「起始月 ~ 结束月」这一段，
   // 导出也得是这一段 —— 审计第 7.3 节把「总账导出：区间与页面显示一致」
   // 列为验收项。
+  // 兜底名与后端 Content-Disposition 同形：账套名打头（用户 2026-11-22）。
+  const book = store.currentBook?.name ? `${store.currentBook.name}_` : ''
   downloadFile(`/books/${store.bookId}/print/general-ledger.xlsx`,
-    { ...printParams.value }, '总账.xlsx')
+    { ...printParams.value }, `${book}总账.xlsx`)
 }
 
 onMounted(() => {

@@ -782,20 +782,20 @@ const elements = computed(() => props.tpl.elements || [])
 const cur = computed(() => elements.value.find((e) => e.id === props.selectedId) || null)
 
 /**
- * 账簿版式（总账 / 明细账）的那一组配置。
+ * 账簿版式（总账 / 明细账 / 科目余额表）的那一组配置。
  *
  * 模板里有没有 ``ledger_book`` 就是「这是不是账簿范围」的唯一判据 ——
- * 后端给总账与明细账的默认模板都带它，凭证/余额表/报表都不带，
+ * 后端给这三个范围的默认模板都带它，凭证/报表都不带，
  * 而已保存的老模板载入时也会被后端 merge_defaults 补上。
  */
 const hasLedgerBook = computed(() => !!props.tpl.ledger_book)
 /**
- * 走通用表格渲染器的那两个范围：科目余额表 / 报表。
+ * 走通用表格渲染器的那个范围：报表。
  *
- * 页眉页脚（meta / footer）与「重复表头」只对它们有意义 ——
+ * 页眉页脚（meta / footer）与「重复表头」只对它有意义 ——
  * 后端 `template.py` 里只有 `render_table_page` 调 `_meta_html` / `_footer_html`，
- * 总账明细账走的是 `render_ledger_book_page`（页眉页脚由 `ledger_book.*` 管），
- * 凭证走的是元素层（显隐由元素的 visible 管）。
+ * 总账明细账与科目余额表走的是 `render_ledger_book_page`（页眉页脚由
+ * `ledger_book.*` 管），凭证走的是元素层（显隐由元素的 visible 管）。
  */
 const isTableScope = computed(() => !props.isVoucher && !hasLedgerBook.value)
 /** 账簿版式的那块配置本身（就地 mutate，不整体替换 tpl）。 */

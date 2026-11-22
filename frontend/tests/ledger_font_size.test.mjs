@@ -41,17 +41,20 @@ const t = (name, fn) => {
   catch (e) { console.log('  FAIL ' + name + '\n       ' + String(e.message).split('\n')[0]); fail++ }
 }
 
-console.log('== 总账 / 明细账的下限是 12pt ==')
+console.log('== 总账 / 明细账 / 科目余额表的下限是 12pt ==')
 
 t('**行为**：账簿类页面的字号下限是 12（直接调用线上那份规则）', () => {
   // 总账
   assert.equal(U.minFontSize('LEDGER'), 12, '总账的正文字号下限不是 12')
   // 明细账
   assert.equal(U.minFontSize('DETAIL_LEDGER'), 12, '明细账的正文字号下限不是 12')
+  // 科目余额表（2026-11-22 起与两本账簿同一条线；后端 LEDGER_SCOPES 也加了 BALANCE，
+  // 两边不一起改就会出现「设计器能填 9pt、后端存下去变成 12pt」的分家）
+  assert.equal(U.minFontSize('BALANCE'), 12, '科目余额表的正文字号下限不是 12')
 })
 
 t('别的范围仍是 6（各自的版式另有约定）', () => {
-  for (const scope of ['VOUCHER', 'BALANCE', 'REPORT', '', undefined, null, 'OTHER']) {
+  for (const scope of ['VOUCHER', 'REPORT', '', undefined, null, 'OTHER']) {
     assert.equal(U.minFontSize(scope), 6, `${scope} 的下限不该被抬到 12`)
   }
 })
