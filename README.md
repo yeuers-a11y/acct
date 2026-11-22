@@ -746,6 +746,17 @@ ESA 对这个组合的处理是 **`x-site-cache-status: BYPASS`** —— 不缓�
 （打印那两类不用等这一步：它们的响应不带 `Vary`，源站 vhost 直接转发，
 配 `PRINT_ASSET_BASE` 就生效 —— 见 `deploy/nginx/cdn.xins.live.conf` 文件头。）
 
+**2026-11-22 第一次真切：被 CORS 挡了，已退回同源。** 源站换成 OSS、
+`CWQ_CDN_UPLOAD=1` 上传都正常，页面也能打开，但**白屏** —— 控制台两条
+`No 'Access-Control-Allow-Origin'`：ES module 与跨源 CSS 都要 CORS 校验。
+根因是「**上传到 OSS 的对象不带源站 nginx 的 CORS 头**」：字体那两类之所以
+一直好使，是因为镜像回源把源站的 `Access-Control-Allow-Origin: *` 一起抓进了
+对象；而 `publish_assets.py` 直传的对象只带 `Content-Type`/`Cache-Control`，
+CORS 只能配在**桶**上（`PutBucketCors`：GET/HEAD、来源 `*`，已配好）。
+配完之后新取的对象就有 ACAO 了，但**在配之前被边缘缓存过的那个入口
+chunk 仍然是 HIT 且没有 ACAO** ⇒ 切之前要在 ESA 控制台刷新一次
+`/assets/*`（目录刷新），刷新完再切。
+
 **切换顺序**（顺序错了页面会白屏）：
 
 1. 先把 `cdn.xins.live` 在 ESA 里接好、源站装好这份 vhost 并 `nginx -t` 通过；
