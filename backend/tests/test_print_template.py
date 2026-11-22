@@ -269,6 +269,21 @@ def test_渲染会转义HTML():
     assert "&lt;script&gt;" in html
 
 
+def test_关掉重复表头后表头不再跨页重复():
+    """``thead`` 的跨页重复是浏览器按 ``table-header-group`` 自己做的，改
+    ``display`` 在有的引擎里不生效（用户实测：关掉后第 2 页仍印表头）。
+    关掉时干脆不输出 ``thead``，表头行当成 ``tbody`` 的第一行 ——
+    没有 ``thead``，就没有可重复的东西。"""
+    rows = [{"code": "1002", "name": "银行存款"}]
+    on = render_table_page(validate_template("BALANCE", {}), {}, rows, 1, 1)
+    off = render_table_page(
+        validate_template("BALANCE", {"body": {"repeat_header": False}}), {}, rows, 1, 1)
+    assert "<thead>" in on
+    assert "<thead>" not in off
+    # 表头还在，只是从 thead 挪到了 tbody 第一行（第 1 页照样有列头）
+    assert "<tbody><tr><th" in off
+
+
 def test_纸型映射表完整():
     for key in ("A4", "A3", "A5", "B5"):
         assert PAPERS[key]["w"] > 0 and PAPERS[key]["h"] > 0

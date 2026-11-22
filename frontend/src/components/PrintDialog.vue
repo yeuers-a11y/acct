@@ -11,23 +11,23 @@
           <el-form-item label="打印模板">
             <el-select v-model="templateId" style="width: 100%" placeholder="使用默认模板"
                        @change="onTemplateChange">
-              <!-- 模板名带上纸型：模板表里可能存了好几份版式，光看名字分不出
-                   哪份是给这台打印机准备的。这里不用自定义插槽 —— el-option 一旦
-                   给了插槽，收起时显示的也是插槽内容，两处排版就得各写一遍，
-                   改一处忘一处就出现「下拉里带纸型、收起后不带」。 -->
+              <!-- 模板名带上标记：模板表里可能存了好几份版式，光看名字分不出
+                   哪份是默认的。纸型恒为 A4，不必在名字后面再标一遍。 -->
               <!-- 标记与设计器同一份口径（utils/printTemplate.js::templateTags）：
                    只标「默认」= 不指定模板直接打印真正会用的那一份；私有副本不标。
                    两处各写一份就会出现「弹窗里说默认是 A、设计器里说默认是 B」。 -->
               <el-option
                 v-for="t in tplList" :key="t.id" :value="t.id"
-                :label="`${t.name}（${templateTags(t, defId).join(' · ') || 'A4'}）`"
+                :label="templateLabel(t)"
               />
             </el-select>
           </el-form-item>
 
-          <el-form-item label="方向">
+          <el-form-item label="本次打印方向">
             <!-- 两个按钮平分整列：窄栏里并排的两个小按钮看着像没对齐，
-                 等宽铺满才和上面的下拉框左右边界一致。 -->
+                 等宽铺满才和上面的下拉框左右边界一致。
+                 **这里是这一次打印的方向**，不落库；模板里那个方向在
+                 「打印模板」页签里存着（label="模板方向"）。 -->
             <el-radio-group v-model="orientation" class="dir-group" @change="refreshPreview">
               <el-radio-button value="portrait">纵向</el-radio-button>
               <el-radio-button value="landscape">横向</el-radio-button>
@@ -73,7 +73,16 @@
           <!-- 打印日期只有账簿（总账 / 明细账）页脚里那一格要它。
                以前它是后端自动取当天 —— 补记账、归档重打时纸上要写的是
                补账那天，不是出纸那天，所以这里必须能改（用户 2026-10-22 批注 3）。 -->
-          <el-form-item v-if="isLedgerBook" label="打印日期">
+          <el-form-item v-if="isLedgerBook">
+            <template #label>
+              <!-- 只有模板页脚右段里带 {print_date} 时，这个日期才印到纸上
+                   （后端 _ledger_book_text 只替换认识的键）。说明挂在**标签**上，
+                   不包输入框 —— 免得抢焦点、或点「清空 ×」时弹提示。 -->
+              <el-tooltip placement="top" :trigger="['hover', 'focus']"
+                          content="只有模板页脚里带 {print_date} 时，这个日期才印到纸上。">
+                <span class="hint-label" tabindex="0">打印日期</span>
+              </el-tooltip>
+            </template>
             <el-input v-model="printDate" placeholder="留空则用当天日期" clearable
                       @change="refreshPreview" />
           </el-form-item>
@@ -192,6 +201,11 @@ const visible = computed({
 const templateId = ref(null)
 /** 生效的默认模板 id —— 标签上「· 默认」标的就是它，不是 is_default 直接取。 */
 const defId = ref(null)
+/** 模板下拉的写法：有标记就缀在名字后面，没有就只写名字（纸型恒为 A4）。 */
+const templateLabel = (t) => {
+  const tags = templateTags(t, defId.value)
+  return tags.length ? `${t.name}（${tags.join(' · ')}）` : t.name
+}
 const defaultTemplates = ref({})
 /** 一次打印最多带多少张发票页（后端下发；拿不到时按后端的同一个默认值兜底）。 */
 const invoicePageLimit = ref(200)
@@ -435,6 +449,8 @@ watch(() => props.params, () => { if (visible.value) refreshPreview() }, { deep:
 .note p { margin: 0; font-size: 12px; line-height: 1.7; }
 .note-sub { color: #c0c4cc; }
 .note-warn { color: #e6a23c; }
+/* 带 hover 说明的标签：给个「这里有解释」的光标，键盘也能 Tab 到。 */
+.hint-label { cursor: help; }
 
 .dir-group { display: flex; width: 100%; }
 .dir-group :deep(.el-radio-button) { flex: 1; }

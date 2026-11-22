@@ -176,7 +176,9 @@ console.log('== 打印弹窗里的控件顺序 ==')
 // 「不打印无发生额科目」开关。顺序错了用户还是得找。
 
 t('打印范围排在打印日期下面', () => {
-  const iDate = DIALOG.indexOf('label="打印日期"')
+  // 「打印日期」的标签走了 el-form-item 的 #label 插槽（一句 hover 说明挂在
+  // 标签上，不包输入框），所以按标签文字找；另外两项仍是 label 属性。
+  const iDate = DIALOG.indexOf('>打印日期<')
   const iRange = DIALOG.indexOf('label="打印范围"')
   const iSkip = DIALOG.indexOf('label="不打印无发生额科目"')
   assert.ok(iDate > 0 && iRange > 0 && iSkip > 0, '三个控件少了一个')

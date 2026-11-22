@@ -19,13 +19,16 @@
           <el-button :disabled="scale <= 0.1" @click="zoomBy(-0.1)" title="缩小">
             <el-icon><ZoomOut /></el-icon>
           </el-button>
-          <el-button class="zoom-label" :title="fitMode ? '自动适应窗口' : '按窗口宽度上限自适应'" @click="fitToWindow">
-            {{ Math.round(scale * 100) }}%
-          </el-button>
           <el-button :disabled="scale >= 2.5" @click="zoomBy(0.1)" title="放大">
             <el-icon><ZoomIn /></el-icon>
           </el-button>
         </el-button-group>
+        <!-- 缩放比例是**读数**，不是按钮：点它与点右边的「适应」是同一个
+             动作（fitToWindow），两个入口摆在一起，用户得先想「该点哪个」。
+             提示语说的是**当前处于哪种模式**，不是一个点下去的动作。 -->
+        <span class="zoom-label" :title="fitMode ? '当前：自动适应窗口' : '当前：按窗口宽度上限自适应'">
+          {{ Math.round(scale * 100) }}%
+        </span>
         <el-tooltip content="整页适应窗口" placement="bottom">
           <el-button size="small" :type="fitMode ? 'primary' : ''" @click="fitToWindow">
             <el-icon><FullScreen /></el-icon>&nbsp;适应
@@ -583,8 +586,21 @@ defineExpose({ go, fit: fitToWindow, resetScroll, getScale: () => scale.value })
 }
 .tool-group { display: flex; gap: 6px; align-items: center; }
 .stage-tools :deep(.el-button-group .el-button) { padding: 6px 9px; }
-.page-no { font-variant-numeric: tabular-nums; pointer-events: none; }
-.zoom-label { min-width: 62px; font-variant-numeric: tabular-nums; }
+/* 页码格是**读数**：DOM 形状留着 button（自动化按按钮序号点上一页/下一页），
+   但看着不该像个按钮。 */
+.stage-tools .page-no.el-button {
+  background: transparent; border-color: transparent;
+  color: var(--el-text-color-regular);
+  pointer-events: none; cursor: default;
+  font-variant-numeric: tabular-nums;   /* 翻页时页码宽度不变，两侧箭头别跟着抖 */
+}
+.zoom-label {
+  min-width: 62px; height: 24px; padding: 0 6px;
+  display: inline-flex; align-items: center; justify-content: center;
+  font-size: 12px;                    /* 与 el-button--small 同号，别比两侧按钮大一圈 */
+  font-variant-numeric: tabular-nums;
+  color: var(--el-text-color-regular);
+}
 
 .stage-note {
   flex: none; margin: 2px 20px 0; text-align: center;

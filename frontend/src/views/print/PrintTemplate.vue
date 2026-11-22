@@ -44,7 +44,6 @@
 
       <div class="bar-r">
         <el-tag v-if="previewing" size="small" type="info" effect="plain">渲染中…</el-tag>
-        <el-tag v-else-if="dirty" size="small" type="warning" effect="plain">未保存</el-tag>
 
         <el-tooltip
           :content="guideMode
@@ -61,6 +60,9 @@
           <el-button @click="refreshPreview"><el-icon><Refresh /></el-icon></el-button>
         </el-tooltip>
         <el-button @click="doPrint"><el-icon><Printer /></el-icon>&nbsp;打印</el-button>
+        <!-- 顶栏这个「保存」不能删：它是工具栏上唯一的保存入口，底部那条
+             save-bar 带的是「放弃改动 + 未保存提示」。自动化回归也按
+             「工具栏上有一个保存按钮」定位它（tools/uitest/pt_new.mjs）。 -->
         <el-button type="primary" :loading="saving" :disabled="!canEditSelected || !templateId" @click="save">
           保存
         </el-button>
@@ -82,6 +84,7 @@
         <TemplateInspector
           v-model:active-tab="tab"
           :tpl="tpl"
+          :scope="scope"
           :is-voucher="isVoucher"
           :min-font-size="minFontSize"
           :selected-id="selectedId"
@@ -134,7 +137,11 @@
               直接在纸上拖动控件即可改版式 · 双击文字就地编辑
             </template>
             <template v-else-if="isVoucher">当前模板预览</template>
-            <template v-else>
+            <!-- 只有余额表 / 报表那种通用表格页才有可点的区块（热点是照着
+                 .doc-title / .doc-meta 这些元素量出来的）。总账明细账的页面
+                 结构完全不同（.lb-title 那一套），纸上没有热点可点 ——
+                 这句提示摆在账簿页上就是骗人。 -->
+            <template v-else-if="!isLedgerBook">
               点纸上的标题、页眉、表、页脚可直接定位到对应设置
             </template>
           </span>
@@ -377,6 +384,8 @@ const tplLabel = (t) => {
   return tags.length ? `${t.name}（${tags.join(' · ')}）` : t.name
 }
 const isVoucher = computed(() => scope.value === 'VOUCHER')
+/** 账簿（总账 / 明细账）：走的是账簿渲染器，纸面上没有可点的热点区块。 */
+const isLedgerBook = computed(() => scope.value === 'LEDGER' || scope.value === 'DETAIL_LEDGER')
 /**
  * 设计器里正文字号的下限（pt）。
  *
@@ -419,7 +428,7 @@ const saveHint = computed(() => {
   // 「我现在能不能存、存了会怎样」，而答案对两种模板都是一样的 —— 能存。
   // 原来这里对基线另说一句「保存后会变成只有你可见的个人版式」，
   // 每次改内置模板都要先被提醒一遍，用户并没有因此多做任何事。
-  if (dirty.value) return '有未保存的改动'
+  if (dirty.value) return '有未保存的改动 · 打印用的是已保存的版本'
   return '已是最新'
 })
 

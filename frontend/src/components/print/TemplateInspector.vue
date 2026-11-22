@@ -18,14 +18,7 @@
             <h4 class="sec-t">纸张</h4>
             <div class="f1">
               <div class="fl">
-                <span class="lb">纸型</span>
-                <!-- 只读而不是 select：全局只剩 A4（见 utils/paper.js）。留着一个
-                     只有一个选项的下拉框，用户会以为还能换，得点开才发现不能 ——
-                     而「原来能选、现在不能」这件事该写在标签上，不该让人去点。 -->
-                <span class="lb-v">{{ paperLabel(tpl.paper) }}</span>
-              </div>
-              <div class="fl">
-                <span class="lb">方向</span>
+                <span class="lb">模板方向</span>
                 <el-radio-group v-model="tpl.orientation" class="orient" size="small" :disabled="ro" @change="commit">
                   <el-radio-button value="portrait">纵向</el-radio-button>
                   <el-radio-button value="landscape">横向</el-radio-button>
@@ -52,7 +45,8 @@
                                  size="small" :controls="false" :disabled="ro" @change="commit" />
               </div>
             </div>
-            <p class="tip">也可以直接在右边预览的纸边上拖动，效果一样。</p>
+            <!-- 「可以直接在预览的纸边上拖」这句话不在这里再摆一遍：页面工具栏
+                 的「边距」按钮上已经写着怎么拖，两处说同一件事只是多占一行。 -->
           </section>
 
           <!-- 凭证的字号跟着每个元素走（元素属性里有 font_size），
@@ -62,8 +56,21 @@
             <div class="f1">
               <div class="fl">
                 <span class="lb">字体</span>
-                <el-input v-model="tpl.font.family" size="small" :disabled="ro"
-                          @input="touch" @change="commit" />
+                <!-- 锁定字体打开时，纸上用的是内嵌的那一份（后端把内嵌字体排在
+                     字体栈最前面，见 template.py::_font_stack），模板里的字体名
+                     只在内嵌字体没加载上时才兜底。
+                     原来这里摆的是一个**禁用掉的下拉**：总账 / 明细账 / 科目余额表
+                     的基线模板默认开着锁定，进设计器第一眼就是个灰框，
+                     界面上还没说为什么 —— 摆着改不动的框不如不摆。
+                     改成只报真正生效的那一份：字锁着，要换字先解锁。 -->
+                <el-tooltip v-if="embedOn" placement="top" :trigger="['hover', 'focus']"
+                            :content="`锁定时纸上用的是内嵌的思源宋体；模板里存的「${tpl.font.family}」只在内嵌字体没加载上时兜底。要换字体，先关掉「锁定字体」。`">
+                  <span class="lb-v" tabindex="0">思源宋体（锁定）</span>
+                </el-tooltip>
+                <el-select v-else v-model="tpl.font.family" size="small" :disabled="ro"
+                           @change="commit">
+                  <el-option v-for="f in fontOptions" :key="f" :label="f" :value="f" />
+                </el-select>
               </div>
               <div v-if="!isVoucher" class="fl">
                 <span class="lb">字号（pt）</span>
@@ -89,11 +96,13 @@
                  开关能进也能退：这一项关掉就回到系统字体。 -->
             <div class="f">
               <div class="fl">
-                <span class="lb">锁定字体</span>
+                <el-tooltip placement="top" :trigger="['hover', 'focus']"
+                            content="锁定后所有设备都用同一份字体（思源宋体），不再跟随系统字体 —— 换台机器印出来一模一样。">
+                  <span class="lb" tabindex="0">锁定字体</span>
+                </el-tooltip>
                 <el-switch v-model="embedOn" :disabled="ro" @change="commit" />
               </div>
             </div>
-            <p class="tip">锁定后所有设备都用同一份字体（思源宋体），不再跟随系统字体 —— 换台机器印出来一模一样。</p>
           </section>
 
           <template v-if="!isVoucher">
@@ -102,7 +111,12 @@
             <section class="sec" data-field="title">
               <h4 class="sec-t">标题</h4>
               <div class="f1">
-                <div class="fl">
+                <!-- 报表的主标题**不由模板说了算**：打印与预览都会把标题换成
+                     报表模板自己的名字（后端 api/printing.py 的 REPORT 分支
+                     `tpl["title"] = {..., "text": rtpl.name}`）。这里摆一个
+                     填了也不生效的输入框，用户只会以为界面坏了 —— 报表范围
+                     直接不摆这一项。字号与字形仍然归模板管。 -->
+                <div v-if="!isReport" class="fl">
                   <span class="lb">主标题</span>
                   <el-input v-model="tpl.title.text" size="small" :disabled="ro"
                             @input="touch" @change="commit" />
@@ -114,8 +128,8 @@
                                      size="small" :disabled="ro" @change="commit" />
                   </div>
                   <div class="fl">
-                    <span class="lb">字形</span>
-                    <el-checkbox v-model="tpl.title.bold" :disabled="ro" @change="commit">加粗</el-checkbox>
+                    <span class="lb">加粗</span>
+                    <el-switch v-model="tpl.title.bold" size="small" :disabled="ro" @change="commit" />
                   </div>
                 </div>
                 <div class="fl" data-field="subtitle">
@@ -126,16 +140,28 @@
               </div>
             </section>
 
-            <section class="sec" data-field="meta">
+            <!-- 页眉页脚这一组**只对走通用表格渲染器的那两个范围有意义**
+                 （科目余额表 / 报表 —— 后端 template.py 里只有 render_table_page
+                 调 _meta_html / _footer_html）：
+                   · 总账 / 明细账走的是账簿渲染器，页眉页脚由「账簿版式」那一节
+                     管（那是另一套字段：ledger_book.*），摆在这里的是一组
+                     **改了没任何效果**的框；
+                   · 凭证的页眉页脚是画布上的元素（visible 开关管），这里那套
+                     meta/footer 同样不参与。
+                 同样是「同一件事两处能改、纸上出来还是旧的」那类毛病，
+                 所以按范围只留一处。 -->
+            <section v-if="isTableScope" class="sec" data-field="meta">
               <h4 class="sec-t">页眉页脚</h4>
               <div class="f1">
-                <!-- meta 是 10 个显示项的开关。tpl.meta 存的是 true/false，
-                     这里用 computed 在「对象」和「勾中的 key 数组」之间来回翻译，
-                     免得每次勾选都手写一遍 for 循环。 -->
+                <!-- 页眉显示项只摆**真能印出东西**的那几个：后端 _meta_html
+                     只在 ctx 里有值时才输出，而这两种纸的 ctx 只有
+                     company / book / period 三个键（pv.context(db, book, period)）——
+                     制单/审核/出纳/凭证字号/日期/附单据/备注在这两张纸上永远
+                     是空的，勾了也不会印出任何东西。 -->
                 <div class="fl">
                   <span class="lb">页眉显示项</span>
                   <el-checkbox-group v-model="metaOn" :disabled="ro" @change="commit">
-                    <el-checkbox v-for="(label, key) in META_CN" :key="key" :value="key">{{ label }}</el-checkbox>
+                    <el-checkbox v-for="key in META_SHOWN" :key="key" :value="key">{{ META_CN[key] }}</el-checkbox>
                   </el-checkbox-group>
                 </div>
                 <div class="fl" data-field="footer">
@@ -144,14 +170,15 @@
                             :disabled="ro" @input="touch" @change="commit" />
                 </div>
                 <div class="fl">
-                  <span class="lb">页码</span>
-                  <div class="ops">
-                    <el-checkbox v-model="tpl.footer.show_page_no" :disabled="ro" @change="commit">显示页码</el-checkbox>
-                  </div>
+                  <span class="lb">显示页码</span>
+                  <el-switch v-model="tpl.footer.show_page_no" size="small" :disabled="ro" @change="commit" />
                 </div>
                 <div class="fl">
                   <span class="lb">页码格式</span>
-                  <el-input v-model="tpl.footer.format" size="small" :disabled="ro"
+                  <!-- 不显示页码时格式串不参与渲染（后端 _footer_html 只在
+                       show_page_no 为真时才用它），跟着置灰，别让人对着一个
+                       不生效的输入框琢磨格式。 -->
+                  <el-input v-model="tpl.footer.format" size="small" :disabled="ro || !tpl.footer.show_page_no"
                             @input="touch" @change="commit" />
                 </div>
               </div>
@@ -203,12 +230,15 @@
               </div>
               <div class="f">
                 <div class="fl">
-                  <span class="lb">每页行数</span>
+                  <el-tooltip placement="top" :trigger="['hover', 'focus']"
+                              content="纸面按字号与边距放不下这么多行时，实际每页会少几行。">
+                    <span class="lb" tabindex="0">每页账簿行数（上限）</span>
+                  </el-tooltip>
                   <el-input-number v-model="lb.rows_per_page" :min="1" :max="100" :step="1"
                                    size="small" :controls="false" :disabled="ro" @change="commit" />
                 </div>
                 <div class="fl">
-                  <span class="lb">行高（mm）</span>
+                  <span class="lb">每行行高（mm）</span>
                   <el-input-number v-model="lb.row_height_mm" :min="3" :max="20" :step="0.5"
                                    size="small" :controls="false" :disabled="ro" @change="commit" />
                 </div>
@@ -219,21 +249,37 @@
                    另一处不动，纸上出来的是旧值。后端 validate_template
                    也会把老模板里存的那份 skip_empty 清掉。 -->
             </div>
-            <p class="tip">
-              占位符：<code>{company}</code> 单位、<code>{preparer}</code> 制表人、
-              <code>{print_date}</code> 打印日期、<code>{subject}</code> 科目名、
-              <code>{subject_code}</code> 科目编码、<code>{page}</code>/<code>{pages}</code> 页码。
-            </p>
+            <!-- 占位符清单原来是常驻的三行灰字，占掉半屏。收进折叠里：要查
+                 语法的人点开看得到，不用查的人看不见。内容一个字没删 ——
+                 这是页眉页脚里 {print_date} 之类占位符的唯一参照。 -->
+            <el-collapse v-model="openPhGroup">
+              <el-collapse-item name="ph">
+                <template #title>
+                  <span class="gt">占位符</span>
+                </template>
+                <p class="tip">
+                  占位符：<code>{company}</code> 单位、<code>{preparer}</code> 制表人、
+                  <code>{print_date}</code> 打印日期、<code>{subject}</code> 科目名、
+                  <code>{subject_code}</code> 科目编码、<code>{page}</code>/<code>{pages}</code> 页码。
+                </p>
+              </el-collapse-item>
+            </el-collapse>
           </section>
 
-          <section class="sec" data-field="table">
+          <section v-if="!isVoucher" class="sec" data-field="table">
             <h4 class="sec-t">表格</h4>
             <div class="f">
-              <div v-if="!isVoucher" class="fl">
+              <!-- 凭证的表格框线是**元素自己的**开关（元素属性里的「框线」），
+                   这里是账簿与余额表/报表的整表框线。 -->
+              <div class="fl">
                 <span class="lb">边框</span>
                 <el-switch v-model="tpl.body.border" size="small" :disabled="ro" @change="commit" />
               </div>
-              <div class="fl">
+              <!-- 「重复表头」只对**会跨页的长表格**有意义：余额表/报表是一张
+                   连续的长表，翻页时靠 table-header-group 重复表头。凭证的表
+                   固定装在槽位里、账簿每页都是一张独立的表（自带两行表头），
+                   两者都不会跨页续排 —— 摆出来就是一个改了没反应的开关。 -->
+              <div v-if="isTableScope" class="fl">
                 <span class="lb">重复表头</span>
                 <el-switch v-model="tpl.body.repeat_header" size="small" :disabled="ro" @change="commit" />
               </div>
@@ -242,6 +288,14 @@
 
           <section v-if="isVoucher" class="sec">
             <h4 class="sec-t">分页编号</h4>
+            <!-- 每页分录行数是**整份模板**的分页口径（voucher.rows_per_page），
+                 不是某个表格元素的属性 —— 放在元素属性里，没选中表格时就找不到，
+                 选中了也像是只管那一张表。 -->
+            <div class="fl">
+              <span class="lb">每页分录行数</span>
+              <el-input-number :model-value="rowCount" :min="1" :max="5" :step="1"
+                               size="small" :controls="false" :disabled="ro" @change="setRows" />
+            </div>
             <div class="fl">
               <span class="lb">凭证字号格式</span>
               <el-input v-model="tpl.voucher.split_format" size="small" :disabled="ro"
@@ -282,9 +336,9 @@
                 <span class="eops">
                   <el-button link :icon="isVisible(el) ? View : Hide" :title="isVisible(el) ? '隐藏' : '显示'"
                              :disabled="ro" @click.stop="toggleVisible(el)" />
-                  <el-button link :icon="Top" title="上移" :disabled="ro || i === 0"
+                  <el-button link :icon="Top" title="上移（叠放次序）" :disabled="ro || i === 0"
                              @click.stop="moveElement(i, -1)" />
-                  <el-button link :icon="Bottom" title="下移" :disabled="ro || i === elements.length - 1"
+                  <el-button link :icon="Bottom" title="下移（叠放次序）" :disabled="ro || i === elements.length - 1"
                              @click.stop="moveElement(i, 1)" />
                   <el-button link type="danger" :icon="Delete" title="删除"
                              :disabled="ro" @click.stop="removeElement(i)" />
@@ -338,18 +392,11 @@
               </template>
 
               <template v-if="cur.type === 'table'">
-                <div class="f">
-                  <div class="fl">
-                    <span class="lb">行高（mm）</span>
-                    <el-input-number :model-value="Math.round(rowMm * 10) / 10" :min="3" :max="60" :step="0.5"
-                                     size="small" :controls="false" :disabled="ro"
-                                     @change="setRowMm" />
-                  </div>
-                  <div class="fl">
-                    <span class="lb">分录行数</span>
-                    <el-input-number :model-value="rowCount" :min="1" :max="5" :step="1"
-                                     size="small" :controls="false" :disabled="ro" @change="setRows" />
-                  </div>
+                <div class="fl">
+                  <span class="lb">分录行高（mm）</span>
+                  <el-input-number :model-value="Math.round(rowMm * 10) / 10" :min="3" :max="60" :step="0.5"
+                                   size="small" :controls="false" :disabled="ro"
+                                   @change="setRowMm" />
                 </div>
                 <p class="tip">分录行与合计行等高，改行高等于改表格高度（最多 5 行）。</p>
 
@@ -374,15 +421,10 @@
                             @input="touch" @change="commit" />
                 </div>
 
-                <div class="colw">
-                  <div v-for="(c, i) in tpl.columns" :key="i" class="fl cw">
-                    <span class="lb">{{ c.label || (c.key === 'line_no' ? '序号' : c.key) }}</span>
-                    <el-input-number :model-value="c.width" :min="MIN_COL_PCT" :max="80" :step="0.5"
-                                     size="small" :controls="false" :disabled="ro"
-                                     @change="(v) => setColWidth(i, v)" />
-                  </div>
-                </div>
-                <p class="tip">列宽是百分比，改完自动摊回 100%；也可以直接在预览上左右拖列分隔线。</p>
+                <!-- 列宽**不在这里设**：它归「列」页签（那张表管全部列的字段、
+                     表头、宽度、对齐与顺序），改完还会直接在预览纸上拖列分隔线。
+                     这里再摆一份，两处改的是同一个字段，迟早对不上。 -->
+                <p class="tip">列宽在「列」页签里改，也可以直接在预览上左右拖列分隔线。</p>
               </template>
 
               <template v-if="cur.type === 'line' || cur.type === 'rectangle'">
@@ -437,22 +479,15 @@
               </div>
 
               <!-- 表格的这个开关管的是框线，不是显不显示：表格要是能被整个藏掉，
-                   「显示/隐藏」就得挪到元素列表去，那儿已经有了。 -->
+                   「显示/隐藏」就得挪到元素列表去，那儿已经有了。
+                   **元素自己的显隐也只在列表里做**（那只眼睛）—— 属性区再摆
+                   一个同样的开关，两处改的是同一个字段，用户得先想「该改哪边」。
+                   删除同理：列表里每个元素后面都有删除按钮，属性区不必再摆一份。 -->
               <div v-if="cur.type === 'table'" class="fl">
                 <span class="lb">框线</span>
                 <el-switch :model-value="cur.border !== false" size="small" :disabled="ro"
                            @change="setBorder" />
               </div>
-              <div v-else class="fl">
-                <span class="lb">显示</span>
-                <el-switch :model-value="cur.visible !== false" size="small" :disabled="ro"
-                           @change="setVisible" />
-              </div>
-
-              <el-button class="del-btn" size="small" type="danger" plain :disabled="ro"
-                         :icon="Delete" @click="removeElement(curIndex)">
-                删除该控件
-              </el-button>
             </template>
             <p v-else class="tip">在上面的元素列表里选一个控件，这里调它的属性。</p>
           </section>
@@ -460,14 +495,17 @@
       </el-tab-pane>
 
       <!-- ══════════════════════════════ 列 ══════════════════════════════ -->
-      <el-tab-pane label="列" name="columns">
+      <!-- 报表的列**不由模板说了算**：打印/预览时后端按报表模板自己的列重新生成
+           并整份覆盖（api/printing.py 的 REPORT 分支 `tpl["columns"] = [...]`）。
+           在这里改列，存下去也印不出来 —— 报表范围不摆这个页签。 -->
+      <el-tab-pane v-if="!isReport" label="列" name="columns">
         <div class="ti-columns">
           <el-table :data="tpl.columns" size="small" border class="cols">
             <el-table-column label="字段" width="96">
               <template #default="{ row }">
                 <el-select v-model="row.key" size="small" filterable :disabled="ro"
                            @change="commit">
-                  <el-option v-for="k in COLUMN_KEYS" :key="k" :label="k" :value="k" />
+                  <el-option v-for="k in columnKeys" :key="k" :label="k" :value="k" />
                 </el-select>
               </template>
             </el-table-column>
@@ -512,7 +550,7 @@
           <section class="sec">
             <h4 class="sec-t">可用字段</h4>
             <el-collapse v-model="openFieldGroup">
-              <el-collapse-item v-for="g in FIELD_DOC" :key="g.title" :name="g.title">
+              <el-collapse-item v-for="g in fieldGroups" :key="g.title" :name="g.title">
                 <template #title>
                   <span class="gt">{{ g.title }}</span>
                   <span class="cnt">{{ g.items.length }}</span>
@@ -535,12 +573,14 @@
 <script setup>
 import { computed, ref, watch } from 'vue'
 import { Delete, Document, Hide, Minus, Plus, Top, Bottom, Tickets, View, Crop } from '@element-plus/icons-vue'
-import { SLOTS_OPTIONS, paperLabel as labelPaper, slotsPerPage } from '@/utils/paper'
+import { SLOTS_OPTIONS, slotsPerPage } from '@/utils/paper'
 
 const props = defineProps({
   activeTab: { type: String, default: 'page' },
   /** 草稿模板，就地 mutate。父组件保证永远是完整骨架，所以模板里可以放心写 tpl.margins.top。 */
   tpl: { type: Object, required: true },
+  /** 打印范围。同一份检查器要按范围收起那些「这一档根本没有效果」的控件。 */
+  scope: { type: String, default: 'VOUCHER' },
   isVoucher: { type: Boolean, default: false },
   /** 正文字号下限（pt）。总账 / 明细账是 12（用户 2026-10-23），
    *  别的范围留 6 —— 与后端 template.py 的区间一一对应。 */
@@ -555,6 +595,19 @@ const emit = defineEmits(['update:activeTab', 'change', 'select', 'add-element']
 
 /** 标题字号的下限：不得低于正文的下限，但也不低于通用的 8pt。 */
 const minTitleSize = computed(() => Math.max(8, props.minFontSize))
+/** 报表：主标题与列都由后端按报表模板说话，模板里这两项改不出效果。 */
+const isReport = computed(() => props.scope === 'REPORT')
+/** 这一档能选的列字段（按范围给，理由见 COLUMN_KEYS_BY_SCOPE 的说明）。
+ *  **已有列里那些不在本档清单内的键照样列出来** —— 老模板可能存着从别的范围
+ *  留下来的键，不列出来下拉框就会显示成空值，用户以为列坏了。 */
+const columnKeys = computed(() => {
+  const base = COLUMN_KEYS_BY_SCOPE[props.scope] || []
+  const extra = (props.tpl.columns || []).map((c) => c.key)
+    .filter((k) => k && !base.includes(k))
+  return [...base, ...new Set(extra)]
+})
+/** 「可用字段」只列这一档真有的那几组。 */
+const fieldGroups = computed(() => FIELD_DOC.filter((g) => g.scopes.includes(props.scope)))
 
 /**
  * 「锁定字体」开关。
@@ -582,10 +635,30 @@ const META_CN = {
   checker: '审核', cashier: '出纳', voucher_no: '凭证号', date: '日期',
   attachments: '附单据', remark: '备注',
 }
-/** 字段说明：key 必须和 COLUMN_KEYS / 后端渲染器认识的字段一致。 */
+/**
+ * 页眉显示项里**只有这三个能印出东西**。
+ *
+ * 后端 `_meta_html` 只在上下文里有值时才输出，而余额表 / 报表的上下文只有
+ * company / book / period 三个键（`pv.context(db, book, period)`，见
+ * `api/printing.py`）—— 制单 / 审核 / 出纳 / 凭证字号 / 日期 / 附单据 / 备注
+ * 在这两张纸上永远是空的，勾了也不会印出来。
+ * 摆出来就是七个「勾了没反应」的框。
+ *
+ * （`META_CN` 仍留着完整的一份：`ensure()` 按它补齐老模板缺的键。）
+ */
+const META_SHOWN = ['company', 'book', 'period']
+
+/**
+ * 字段说明与可选列：**按范围给**。
+ *
+ * 每一档的行数据里只有那几个键（凭证分录是 5 个、账簿是 8 个、余额表是
+ * 科目那几列），把别的范围的键也摆进下拉框，选中之后那一列永远是空的 ——
+ * 用户得自己试出来「这个键这里没用」。按范围给，下拉框里每一项都印得出东西。
+ */
 const FIELD_DOC = [
   {
     title: '凭证分录',
+    scopes: ['VOUCHER'],
     items: [
       { key: 'line_no', desc: '分录行号' },
       { key: 'summary', desc: '摘要' },
@@ -596,17 +669,21 @@ const FIELD_DOC = [
   },
   {
     title: '账簿通用',
+    scopes: ['LEDGER', 'DETAIL_LEDGER'],
     items: [
-      { key: 'date', desc: '凭证日期' },
       { key: 'month', desc: '月份' },
       { key: 'day', desc: '日期' },
       { key: 'voucher_no', desc: '凭证字号' },
+      { key: 'summary', desc: '摘要' },
+      { key: 'debit', desc: '借方金额' },
+      { key: 'credit', desc: '贷方金额' },
       { key: 'direction', desc: '借贷方向' },
       { key: 'balance', desc: '该科目余额' },
     ],
   },
   {
     title: '科目余额表',
+    scopes: ['BALANCE'],
     items: [
       { key: 'code', desc: '科目编码' },
       { key: 'name', desc: '科目名称' },
@@ -621,24 +698,15 @@ const FIELD_DOC = [
       { key: 'closing', desc: '期末余额' },
     ],
   },
-  {
-    title: '报表',
-    items: [
-      { key: 'label', desc: '项目名称' },
-      { key: 'value0', desc: '本期金额（第 1 列）' },
-      { key: 'value1', desc: '本期金额（第 2 列）' },
-      { key: 'value2', desc: '本期金额（第 3 列）' },
-    ],
-  },
 ]
-const COLUMN_KEYS = [
-  'line_no', 'summary', 'subject', 'debit', 'credit',
-  'date', 'month', 'day', 'voucher_no', 'direction', 'balance',
-  'code', 'name', 'level',
-  'opening_debit', 'opening_credit', 'period_debit', 'period_credit',
-  'closing_debit', 'closing_credit', 'opening', 'closing',
-  'label', 'value0', 'value1', 'value2',
-]
+/** 这一档能选的列字段。报表不在其中 —— 它的列由后端按报表模板生成。 */
+const COLUMN_KEYS_BY_SCOPE = {
+  VOUCHER: ['line_no', 'summary', 'subject', 'debit', 'credit'],
+  LEDGER: ['month', 'day', 'voucher_no', 'summary', 'debit', 'credit', 'direction', 'balance'],
+  DETAIL_LEDGER: ['month', 'day', 'voucher_no', 'summary', 'debit', 'credit', 'direction', 'balance'],
+  BALANCE: ['code', 'name', 'level', 'opening', 'opening_debit', 'opening_credit',
+    'period_debit', 'period_credit', 'closing', 'closing_debit', 'closing_credit'],
+}
 
 const PALETTE = [
   { key: 'text', label: '文本', icon: Document },
@@ -647,25 +715,50 @@ const PALETTE = [
   { key: 'rectangle', label: '矩形', icon: Crop },
 ]
 const TYPE_CN = { text: '文本', table: '表格', line: '线条', rectangle: '矩形' }
+/**
+ * 文本控件能绑的字段 —— **与后端 `template.py::ELEMENT_BINDS` 是同一份**。
+ *
+ * 后端不认的绑定会在载入时被归一成 ``custom``：所以这里多摆的
+ * ``page`` / ``total`` 其实永远绑不上（页码走页脚元素文字里的
+ * ``{page}`` / ``{total}`` 占位符，不需要、也不能作为绑定）；
+ * 而标题 / 副标题 / 页脚三个默认元素本来就绑着这三个值，漏了它们
+ * 下拉框对这三个元素显示空白。
+ */
 const FIELDS = [
+  { value: 'title', label: '标题' }, { value: 'subtitle', label: '副标题' },
   { value: 'company', label: '单位' }, { value: 'book', label: '账套' },
   { value: 'period', label: '期间' }, { value: 'voucher_no', label: '凭证字号' },
   { value: 'date', label: '日期' }, { value: 'attachments', label: '附单据' },
   { value: 'accountant', label: '制单' }, { value: 'checker', label: '审核' },
   { value: 'cashier', label: '出纳' }, { value: 'remark', label: '备注' },
-  { value: 'capital', label: '合计大写' }, { value: 'page', label: '页码' },
-  { value: 'total', label: '总页数' }, { value: 'custom', label: '自定义' },
+  { value: 'capital', label: '合计大写' }, { value: 'footer', label: '页脚' },
+  { value: 'custom', label: '自定义' },
 ]
 const FIELD_CN = Object.fromEntries(FIELDS.map((f) => [f.value, f.label]))
+
+/**
+ * 字体只能从白名单里选 —— **后端 `template.py::FONT_FAMILIES` 的子集**：
+ * 白名单外的名字在载入时会被**静默**换成宋体，自由输入就成了「填了 A、
+ * 纸上出来 B」。这里只摆给人看的语种名；SimSun / SimHei 这类与中文名
+ * 同体的别名不单列（后端拼字体栈时本来就把 SimSun 接在后面），
+ * 模板里已经存着别名的话会补进选项，不会显示成空值。
+ */
+const FONT_FAMILIES = ['宋体', '黑体', '楷体', '仿宋', '微软雅黑',
+  'Arial', 'Times New Roman', 'serif', 'sans-serif', 'monospace']
+const fontOptions = computed(() => {
+  const cur = props.tpl?.font?.family
+  return cur && !FONT_FAMILIES.includes(cur) ? [...FONT_FAMILIES, cur] : FONT_FAMILIES
+})
 
 /** 表头占表格高度的比例，与后端 VOUCHER_HEAD_PCT 保持一致；
  *  不一致的话这里算出的行高和打印出来的对不上。 */
 const HEAD_PCT = 14
-const MIN_COL_PCT = 4
 /** 两张凭证同页时中间留的缝（mm），与后端 render_voucher_sheet 一致 */
 const SLOT_GAP = 3
 
 const openFieldGroup = ref(['凭证分录'])
+/** 账簿版式那节里的「占位符」折叠，默认收起。 */
+const openPhGroup = ref([])
 /** 只读态：所有写控件禁用，但仍照常显示 —— 用户得看得见自己这份版式长什么样 */
 const ro = computed(() => !props.canWrite)
 
@@ -676,10 +769,11 @@ const tab = computed({
 // 切到非凭证范围时「元素」页签不存在（元素是凭证专属结构），
 // 停在一个不存在的页签上会显示一片空白，悄悄退回收面板页。
 watch(() => props.isVoucher, (v) => { if (!v && props.activeTab === 'elements') tab.value = 'page' })
+// 报表范围没有「列」页签（列由后端按报表模板生成），同理退回收面板页。
+watch(() => props.scope, (v) => { if (v === 'REPORT' && props.activeTab === 'columns') tab.value = 'page' })
 
 const elements = computed(() => props.tpl.elements || [])
 const cur = computed(() => elements.value.find((e) => e.id === props.selectedId) || null)
-const curIndex = computed(() => elements.value.findIndex((e) => e.id === props.selectedId))
 
 /**
  * 账簿版式（总账 / 明细账）的那一组配置。
@@ -689,6 +783,15 @@ const curIndex = computed(() => elements.value.findIndex((e) => e.id === props.s
  * 而已保存的老模板载入时也会被后端 merge_defaults 补上。
  */
 const hasLedgerBook = computed(() => !!props.tpl.ledger_book)
+/**
+ * 走通用表格渲染器的那两个范围：科目余额表 / 报表。
+ *
+ * 页眉页脚（meta / footer）与「重复表头」只对它们有意义 ——
+ * 后端 `template.py` 里只有 `render_table_page` 调 `_meta_html` / `_footer_html`，
+ * 总账明细账走的是 `render_ledger_book_page`（页眉页脚由 `ledger_book.*` 管），
+ * 凭证走的是元素层（显隐由元素的 visible 管）。
+ */
+const isTableScope = computed(() => !props.isVoucher && !hasLedgerBook.value)
 /** 账簿版式的那块配置本身（就地 mutate，不整体替换 tpl）。 */
 const lb = computed(() => props.tpl.ledger_book || {})
 const rowCount = computed(() => {
@@ -697,10 +800,6 @@ const rowCount = computed(() => {
 })
 const rowCountTip = computed(() => rowCount.value)
 const pages = computed(() => Math.ceil(12 / (rowCount.value || 5)))
-
-function paperLabel(key) {
-  return labelPaper(key, props.isVoucher)
-}
 
 /** 用一张 12 行的凭证当例子，把分页编号格式串渲染成看得懂的样子。 */
 const splitExample = computed(() => {
@@ -798,7 +897,6 @@ function elementName(el) {
 }
 /** 老数据没有 visible 字段，后端也是按「有就看得见」处理，这里保持一致。 */
 function isVisible(el) { return el.visible !== false }
-function setVisible(v) { if (cur.value) { cur.value.visible = !!v; commit() } }
 function toggleVisible(el) { el.visible = !isVisible(el); commit() }
 function moveElement(i, d) {
   const arr = elements.value
@@ -822,9 +920,11 @@ function removeElement(i) {
 // ------------------------------------------------------------------ 元素属性
 function onBindChange(bind) {
   // 换字段时把占位符一起换掉，否则文字里会留着上一个字段的 {…}。
-  const def = { voucher_no: '凭证字号：{voucher_no}', date: '日期：{date}', remark: '备注：{remark}',
-                company: '单位：{company}', period: '期间：{period}', attachments: '附单据：{attachments}',
-                capital: '合计大写：{capital}', page: '第 {page} 页', total: '共 {total} 页' }[bind]
+  const def = { title: '记 账 凭 证', subtitle: '{subtitle}',
+                voucher_no: '凭证字号：{voucher_no}', date: '日期：{date}', remark: '备注：{remark}',
+                company: '单位：{company}', book: '账套：{book}', period: '期间：{period}',
+                attachments: '附单据：{attachments}', capital: '合计大写：{capital}',
+                footer: '第 {page} 页　共 {total} 页' }[bind]
   if (def) cur.value.text = def
   else if (bind === 'custom') cur.value.text = '自定义文字'
   commit()
@@ -937,13 +1037,6 @@ function setRows(v) {
   props.tpl.voucher.rows_per_page = clamp(n, 1, 5)
   commit()
 }
-function setColWidth(i, v) {
-  const cols = props.tpl.columns
-  const n = Number(v)
-  if (!cols[i] || !(n > 0)) return
-  cols[i].width = clamp(n, MIN_COL_PCT, 80)
-  commit()
-}
 </script>
 
 <style scoped>
@@ -1032,6 +1125,9 @@ function setColWidth(i, v) {
 .f1 { display: grid; gap: 8px; }
 .fl { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 .lb { font-size: 12px; color: var(--cwq-muted); }
+/* 带 hover 说明的标签：给个「这里有解释」的光标，键盘也能 Tab 到（tabindex=0）。
+   没有这个提示，就只能靠人正好把鼠标停在字上才看得见说明。 */
+.lb[tabindex], .lb-v[tabindex] { cursor: help; }
 /* 纸型只有一个值，按可编辑控件的尺寸摆出来，标签和控件左边缘才对得齐。 */
 .lb-v { font-size: 13px; line-height: 24px; color: var(--cwq-text); }
 .w-full { width: 100%; }
@@ -1092,8 +1188,6 @@ function setColWidth(i, v) {
 .ename { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .eops { display: flex; flex: 0 0 auto; align-items: center; }
 .eops :deep(.el-button) { margin-left: 0; padding: 2px 4px; }
-.colw { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 10px; margin-top: 8px; }
-.del-btn { width: 100%; margin-top: 12px; }
 
 /* 列页：表格自带横向滚动，这里只把它压紧一点 */
 .cols { width: 100%; }

@@ -953,7 +953,9 @@ body {{
 table.grid {{ width:100%; border-collapse:collapse; table-layout:fixed; }}
 table.grid th, table.grid td {{ border:{border}; padding:3px 5px;
   vertical-align:top; word-break:break-word; }}
-table.grid thead {{ display:{'table-header-group' if tpl.get('body',{}).get('repeat_header',True) else 'table-row-group'}; }}
+/* 表头跨页重复是浏览器按 thead 自己做的；「重复表头」关掉时
+   ``render_table_page`` 根本不输出 thead，所以这里不再按模板字段分支。 */
+table.grid thead {{ display:table-header-group; }}
 table.grid td.num {{ text-align:right; white-space:nowrap; }}
 table.grid td.ctr {{ text-align:center; }}
 /* 会小企01表：官方模板里那 7 个灰格压一层浅灰。**不加粗** ——
@@ -1196,6 +1198,16 @@ def render_table_page(tpl: dict, ctx: dict, rows: list[dict], page: int, total: 
     head = "".join(
         f'<th style="text-align:{c["align"]}">{_esc(c["label"])}</th>' for c in cols
     )
+    # 「重复表头」= 第 2 页起还印不印列头。跨页重复是**浏览器**按 thead 的
+    # ``display:table-header-group`` 自己做的，分页位置由打印引擎决定，我们
+    # 控制不了；关掉时改用 ``table-row-group`` 在有的引擎/版本里不生效
+    # （用户实测：关掉后第 2 页仍印表头）。所以关掉时干脆**不摆 thead**，
+    # 把表头行当成 tbody 的第一行 —— 没有 thead，就没有可重复的东西。
+    body_cfg = tpl.get("body")
+    repeat_header = (body_cfg if isinstance(body_cfg, dict) else {}).get(
+        "repeat_header", True) is not False
+    head_html = f"<thead><tr>{head}</tr></thead>" if repeat_header else ""
+    head_in_body = "" if repeat_header else f"<tr>{head}</tr>"
     body_rows: list[str] = []
     for r in rows:
         tds = []
@@ -1275,8 +1287,8 @@ def render_table_page(tpl: dict, ctx: dict, rows: list[dict], page: int, total: 
   {_meta_html(tpl, ctx)}
   {_form_header_html(tpl, ctx)}
   <table class="grid"><colgroup>{colgroup}</colgroup>
-    <thead><tr>{head}</tr></thead>
-    <tbody>{''.join(body_rows)}</tbody>
+    {head_html}
+    <tbody>{head_in_body}{''.join(body_rows)}</tbody>
   </table>
   {_notices_html(notices)}
   {_footer_html(tpl, page, total)}
