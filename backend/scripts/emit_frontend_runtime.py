@@ -21,15 +21,26 @@
    指向源站。
 
 --------------------------------------------------------------------------------
-为什么改写的是 index.html，而不是「构建时就知道 CDN 域名」
+为什么部署期还要改写 index.html（构建期已经定了基址）
 --------------------------------------------------------------------------------
-CI 每个 commit 只构建**一份**产物，而产物要能装到不同环境（生产 / 预发 /
-本地）。把 CDN 域名烤进构建产物，等于「换环境要重新构建」—— 而发布流程的
-约定是「取产物 → 装上去」，不重新构建。
+（2026-11-22 的结论变了，两段都留着，因为它们说的是两件不同的事。）
 
-所以：**构建产物保持中立（资源地址是 ``/assets/...``），发布时改写**。改写
-只动一个文件（index.html），且是**幂等**的 —— 已经改过的文件再改一次不会
-变成 ``https://cdn.x/https://cdn.x/assets/...``（见下面 rewrite_index_html）。
+**原本的理由**：CI 每个 commit 只构建一份产物，产物要能装到不同环境。把 CDN
+域名烤进构建产物等于「换环境要重新构建」。所以构建产物中立（``/assets/...``），
+发布时改写 index.html —— 幂等，且只动一个文件。
+
+**为什么这条不够了**：改写只覆盖 index.html。而 Vite 把 ``base`` 当**编译期
+常量**写进了 JS（``function(e){return"/"+e}`` 这种预加载助手），动态 import 的
+chunk 因此仍按 ``/assets/...`` 解析到**页面所在的源**。2026-11-22 实测：一次
+页面加载 112 个 ``/assets/`` 请求，48 个走 CDN、64 个回源站 —— 静态分离只做了
+一半，而源站正是带宽紧张的那台机。
+
+所以生产改走 ``VITE_BASE=https://cdn.xins.live/`` 在**构建期**定死基址（见
+frontend/vite.config.js），代价是产物不再与部署环境无关。下面的部署期改写
+**保留**：同源构建的产物仍然靠它工作，而它负责的那件事（配置脚本指回源站）
+在两种形态下都必须做 —— 构建期基址是绝对的，Vite 连
+``<script src="/runtime-config.js">`` 都会改成 CDN 域名，那正是**最不该**跟着
+页面走的东西。
 
 --------------------------------------------------------------------------------
 为什么配置脚本的地址要指向**源站**而不是跟着页面走
@@ -50,13 +61,23 @@ import re
 import sys
 from pathlib import Path
 
-# dist 里由 Vite 产出的资源引用。**只认绝对路径形式**（构建产物就是这样），
+# dist 里由 Vite 产出的资源引用。改写只认 ``/assets/...``（相对形式），
 # 相对路径（./assets/...）不匹配 —— 那说明产物不是本流程生成的，跳过即可。
 _ASSET_REF = re.compile(r'((?:src|href)=")(/assets/[^"]*)(")')
 
+# 校验用的资源引用：**相对与绝对两种形式都认**。构建期定了基址之后，
+# 产物里的地址是 ``https://cdn.example.com/assets/...``，仍然要能比对。
+_ANY_ASSET_REF = re.compile(
+    r'((?:src|href)=")((?:https?://[^"/]+)?/assets/[^"]*)(")')
+
 # 运行时配置脚本的引用。它在 index.html 里是普通脚本（同步执行），
 # 必须排在主模块之前。
-_CONFIG_REF = re.compile(r'(<script[^>]*\ssrc=")(/runtime-config\.js)(")')
+#
+# **不认前缀，只认文件名**：构建期基址是绝对地址时（``VITE_BASE=https://…/``），
+# Vite 会把这条引用也改成绝对地址；它必须被改回**源站**的相对地址（见上面
+# 「配置的唯一真源」）。所以这里的匹配要么是 ``/runtime-config.js``，要么是
+# 任何打着别的前缀的同名脚本。
+_CONFIG_REF = re.compile(r'(<script[^>]*\ssrc=")[^"]*runtime-config\.js(")')
 
 
 def normalize_base(value: str, fallback: str) -> str:
@@ -111,14 +132,19 @@ def rewrite_index_html(html: str, asset_base: str, origin: str) -> tuple[str, li
 
     new = _ASSET_REF.sub(_asset, html)
 
-    if origin:
-        origin = origin.rstrip("/")
+    # 配置脚本**无条件**改回源站（``--origin`` 没给就是同源相对地址）：构建期
+    # 基址是绝对地址时，Vite 已经把它改成了 CDN 域名，而配置脚本跟着页面走
+    # 就等于「改了配置不生效」—— 那正是这个脚本存在的第一理由。
+    origin = origin.rstrip("/")
 
-        def _config(m: re.Match) -> str:
-            notes.append("/runtime-config.js → " + origin + "/runtime-config.js")
-            return "%s%s/runtime-config.js%s" % (m.group(1), origin, m.group(3))
+    def _config(m: re.Match) -> str:
+        target = origin + "/runtime-config.js"
+        replaced = "%s%s%s" % (m.group(1), target, m.group(2))
+        if replaced != m.group(0):
+            notes.append("/runtime-config.js → " + target)
+        return replaced
 
-        new = _CONFIG_REF.sub(_config, new)
+    new = _CONFIG_REF.sub(_config, new)
 
     return new, notes
 
@@ -138,10 +164,15 @@ def find_leftover(html: str, asset_base: str) -> list[str]:
     页面从 CDN 取 JS，CSS 却从源站取 —— 而源站正是带宽紧张的那台机。
     这个错误不报任何错，只是流量悄悄走了老路。
 
+    **2026-11-22 起多一种形态**：构建期基址（``VITE_BASE``）也是绝对地址，
+    于是 ref 直接就是 ``https://cdn.example.com/assets/...``。这时要比对的是
+    「域名对不对」—— 拿旧域名构建的产物装到新域名上，页面照样能开，但所有
+    资源都从旧域名取。两种形态用同一个判据：ref 必须以 ``asset_base`` 开头。
+
     **同源部署（基址 ``/``）不会误报**：那正是「资源地址本来就长这样」。
     """
     leftover = []
-    for m in _ASSET_REF.finditer(html):
+    for m in _ANY_ASSET_REF.finditer(html):
         ref = m.group(2)
         if not ref.startswith(asset_base):
             leftover.append(ref)
@@ -159,11 +190,11 @@ def missing_assets(dist: Path, html: str, asset_base: str) -> list[str]:
     那种情况下本地当然找不到。所以它是「看一眼」的信号，不是闸门。
     """
     missing: list[str] = []
-    for m in _ASSET_REF.finditer(html):
+    for m in _ANY_ASSET_REF.finditer(html):
         ref = m.group(2)
-        if ref.startswith(asset_base):
-            ref = ref[len(asset_base):]
-        rel = ref.lstrip("/")
+        if not ref.startswith(asset_base):
+            continue  # 不归这个基址管，find_leftover 会报它
+        rel = ref[len(asset_base):].lstrip("/")
         if not rel:
             continue
         if not (dist / rel).exists():
@@ -200,7 +231,8 @@ def emit(dist: Path, api_base: str, asset_base: str, origin: str, version: str,
         if len(notes) > 12:
             print(f"    · …… 另有 {len(notes) - 12} 处")
     else:
-        print("  index.html 里没有需要改写的资源地址（产物可能不是本流程生成的）")
+        print("  index.html 里没有需要改写的资源地址"
+              "（构建期基址已经是绝对地址，或产物不是本流程生成的）")
 
     if leftover:
         print(f"❌ index.html 里还有 {len(leftover)} 处资源地址没指向静态基址："

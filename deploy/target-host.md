@@ -243,7 +243,8 @@ MCP_ALLOWED_HOSTS=acct.xins.live,acct.xins.live:*,test.xins.live,test.xins.live:
 ```bash
 cd backend && .venv/bin/python -m pytest tests/ -q \
   -o addopts="" -n 2 -p no:randomly                                       # 后端全量
-cd frontend && node --test tests/*.test.mjs && npm run build               # 前端测试 + 构建
+cd frontend && node --test tests/*.test.mjs \
+  && VITE_BASE=https://cdn.xins.live/ npm run build                      # 前端测试 + 构建
 python3 tools/archdoc-regroup.py && node tools/archdoc-toc.mjs \
   && node tools/archdoc-refs.mjs \
   && node --test tools/archdoc-refs.test.mjs                               # 文档四闸

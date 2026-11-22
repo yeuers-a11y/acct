@@ -208,7 +208,8 @@ cd backend
 cd frontend
 
 npm run dev      # 开发服务器 :5173（/api 代理到 :8000）
-npm run build    # 构建到 dist/
+npm run build    # 构建到 dist/（同源基址）
+VITE_BASE=https://cdn.xins.live/ npm run build   # 出生产的产物：静态走 CDN
 npm run preview  # 预览构建产物
 npm test         # node --test tests/*.test.mjs
 ```
@@ -711,12 +712,17 @@ ESA 比上面那套多两件事：
 #### 形态二之生产实例：acct 直连（2026-11-21 起）
 
 生产现在的形态是：**`acct.xins.live` 直连源站**（DNS 的 A 记录，不过 CDN），
-页面、`/api/*`、`/downloads/` 与前端静态资源全部同源。`cdn.xins.live` 的 vhost
-（`deploy/nginx/cdn.xins.live.conf`）已经就位，只放行三类：
-`/assets/`、`/api/print/invoices/`、`/api/print/fonts/`（后两条透传，其余一律
-404）。前端主包**当前没有**走它（`.deploy.env` 里是 `CWQ_ASSET_BASE=/`）；
-打印资源走不走由后端的 `PRINT_ASSET_BASE`（`backend/.env`）单独决定，
-留空 = 同源。
+页面、`/api/*`、`/downloads/` 全部同源；**静态资源自 2026-11-22 起走
+`cdn.xins.live`**（ESA，源站是 OSS 桶 `cdn-acct`）。`cdn.xins.live` 的 vhost
+（`deploy/nginx/cdn.xins.live.conf`）只放行三类：`/assets/`、
+`/api/print/invoices/`、`/api/print/fonts/`（后两条透传，其余一律 404）。
+`.deploy.env` 里 `CWQ_ASSET_BASE=https://cdn.xins.live/`、`CWQ_CDN_UPLOAD=1`；
+打印资源走不走由后端的 `PRINT_ASSET_BASE`（`backend/.env`）单独决定。
+
+**静态基址要在构建期定死**：`VITE_BASE=https://cdn.xins.live/ npm run build`。
+不这么做的话，`index.html` 会指向 CDN，而 Vite 写进 JS 的 `base` 常量仍是 `/`
+—— 动态 chunk 一个个回源站，静态分离只做了一半（2026-11-22 实测 112 个
+`/assets/` 请求里 64 个回源）。代价是产物与部署环境绑定：换域名要重新构建。
 
 **为什么要把 acct 摘出 CDN**：2026-11-21 实测，经 ESA 回源的 **POST** 有
 ~5–8% 直接 522（`proxy-status: esa; error=connection_timeout`），而 GET 会被
@@ -740,8 +746,7 @@ ESA 对这个组合的处理是 **`x-site-cache-status: BYPASS`** —— 不缓�
 **要让 `/assets/` 也走 cdn.xins.live**，得让它不再回源到这台机器：
 把 ESA 里 `cdn.xins.live` 的源站改成 OSS bucket，发布时带 `CWQ_CDN_UPLOAD=1`
 （见下一节）。ESA → OSS 是同云内网，不存在跨境那一跳；OSS 也不回
-`Vary: Accept-Encoding`。改完再把 `.deploy.env` 的 `CWQ_ASSET_BASE` 换回
-`https://cdn.xins.live/` 重发一次即可，vhost 与 CSP 都已经备好了。
+`Vary: Accept-Encoding`。**这一步 2026-11-22 已经做了**（见下）。
 
 （打印那两类不用等这一步：它们的响应不带 `Vary`，源站 vhost 直接转发，
 配 `PRINT_ASSET_BASE` 就生效 —— 见 `deploy/nginx/cdn.xins.live.conf` 文件头。）
@@ -757,18 +762,20 @@ CORS 只能配在**桶**上（`PutBucketCors`：GET/HEAD、来源 `*`，已配�
 chunk 仍然是 HIT 且没有 ACAO** ⇒ 切之前要在 ESA 控制台刷新一次
 `/assets/*`（目录刷新），刷新完再切。
 
-**切换顺序**（顺序错了页面会白屏）：
+**结果（2026-11-22 22:41）**：桶级 CORS 配好、ESA 刷新 `/assets/*` 之后切成功
+—— 新标签页控制台零报错，入口与静态资源都从 CDN 取。剩下的那一半（动态 chunk
+仍回源）就是构建期基址要解决的问题，见上。
 
+**切换顺序**（顺序错了页面会白屏）：
 1. 先把 `cdn.xins.live` 在 ESA 里接好、源站装好这份 vhost 并 `nginx -t` 通过；
 2. 用 `CWQ_ASSET_BASE=https://cdn.xins.live/` 发布一次前端，**用真实浏览器**
    确认页面与资源都正常（`curl` 正常不代表浏览器正常 —— 见上面那张表）；
 3. **最后**再把 `acct.xins.live` 的 DNS 从 CDN 改成直连源站的 A 记录。
 
-回退：第 2 步用 `CWQ_ASSET_BASE=/` 重发一次即可，vhost 留着无害。
-注意入口页里的资源地址是**绝对前缀**：从 CDN 换回同源时，
-`emit_frontend_runtime.py` 只会给 `/assets/...` 加前缀、不会剥前缀，
-所以要把 `index.html` 里的 `https://cdn.xins.live/assets/` 换回 `/assets/`
-（或干脆重发一次产物）。
+回退：`CWQ_ASSET_BASE=/` 重发一次即可，vhost 留着无害。**但产物是构建期定址的**：
+`index.html` 里的 `https://cdn.xins.live/assets/...` 是烤进去的，`CWQ_ASSET_BASE=/`
+改不动它 —— 要么重新构建（不传 `VITE_BASE`），要么手工把 `index.html` 里的
+CDN 前缀换回 `/`。`emit_frontend_runtime.py` 从不给绝对地址剥前缀。
 
 
 #### 静态资源托管在 OSS（源站一个字节都不出）

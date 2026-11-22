@@ -799,6 +799,12 @@ jobs:
 
       - name: 构建前端
         working-directory: frontend
+        env:
+          # 静态资源在 CDN 上，基址必须**在构建期**定死：发布期改写只动
+          # index.html，而 Vite 把 base 常量写进了 JS（动态 chunk 因此回源站）。
+          # 只在这一步设 —— 上面的 frontend job 是「能不能编译」的闸门，
+          # 不产出可部署的东西，保持默认的同源基址。
+          VITE_BASE: https://cdn.xins.live/
         run: |
           set -euo pipefail
           pnpm install --frozen-lockfile --silent

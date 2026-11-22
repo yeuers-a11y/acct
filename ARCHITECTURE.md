@@ -9732,7 +9732,7 @@ AttributeError: 'int' object has no attribute 'tzinfo'
 
 | 层 | 管什么 | 在哪 |
 |---|---|---|
-| **构建期** | 产物里的资源路径是 `/assets/xxx-<hash>.js`（带内容哈希） | `frontend/vite.config.js` |
+| **构建期** | 产物里的资源路径是 `/assets/xxx-<hash>.js`（带内容哈希；生产构建带 CDN 前缀） | `frontend/vite.config.js`（`VITE_BASE`） |
 | **发布期** | 把「API 在哪」「资源在哪」写进产物；改写 `index.html` 里的资源地址 | `backend/scripts/emit_frontend_runtime.py`（由 `deploy/deploy.sh` 调用） |
 | **运行时** | 前端读配置，决定往哪发请求 | `frontend/src/config.js` + `dist/runtime-config.js` |
 
@@ -9740,6 +9740,23 @@ AttributeError: 'int' object has no attribute 'tzinfo'
 产物要能装到不同环境（生产 / 预发 / 本地）。把「CDN 域名」烤进构建产物，
 等于「换环境要重新构建」—— 而发布流程的约定是「取产物 → 装上去」。
 所以产物保持中立（资源地址一律 `/assets/...`），**发布时才参数化**。
+
+**（2026-11-22 修订）生产改成构建期定基址，上面的中立原则让给了完整性。**
+发布期改写只动 `index.html`，而 Vite 把 `base` 当**编译期常量**写进了 JS 的
+预加载助手（`function(e){return"/"+e}`）—— 动态 import 的 chunk 依旧按
+`/assets/...` 解析到**页面所在的源**。实测一次页面加载 112 个 `/assets/`
+请求，CDN 48、源站 64：静态分离只做了一半，而源站正是带宽紧张的那台机。
+
+所以生产用 `VITE_BASE=https://cdn.xins.live/ npm run build`（见
+`deploy/target-host.md` 的构建段与 CI 的 `build-artifacts` job）。
+**代价**：产物与部署环境绑定，换域名要重新构建；回退到同源也不能只改
+`CWQ_ASSET_BASE`。
+
+发布期改写**仍然保留**，它现在负责的是另一件事：构建期基址是绝对的，Vite 连
+`<script src="/runtime-config.js">` 都会改成 CDN 域名 —— 而配置脚本绝不能跟着
+页面走（见 11.17.3），所以 `emit_frontend_runtime.py` 无论是 `/runtime-config.js`
+还是 `https://cdn…/runtime-config.js`，都改回源站。同源构建的产物也照旧靠它
+工作（两条路并存，互不干扰）。
 
 **为什么构建期要带内容哈希**：CDN 缓存一年不会出错的前提是「同一个 URL
 的内容永远不变」。带哈希之后，内容变了文件名就变了 → 新 HTML 指向的是
