@@ -317,7 +317,8 @@ class RemoteObject:
     last_modified: datetime | None
 
 
-def put_bytes(bucket, key: str, data: bytes) -> str:
+def put_bytes(bucket, key: str, data: bytes,
+              headers: dict[str, str] | None = None) -> str:
     """上传一个对象，返回它的 ETag。
 
     **传的是内存里的字节而不是文件名。** 上传成功后 ETag 若是 ``"D8E..."``
@@ -325,10 +326,14 @@ def put_bytes(bucket, key: str, data: bytes) -> str:
     分片上传 —— 分片对象的 ETag 由分片校验值拼成，形状本来就不同。
     把它当成校验失败去报警，会让每一次大备份都变成一次假警。真正的完整性
     校验走我们自己算的 SHA256（记在 ``sys_backup_run.checksum``）。
+
+    ``headers`` 是**对象元数据**（Content-Type / Cache-Control 之类）。
+    备份用不上，但静态资源必须带：CDN 直接把对象发出去，元数据不对就是
+    「浏览器按 application/octet-stream 收 ES module」。
     """
     oss2 = _import_oss2()
     try:
-        return bucket.put_object(key, data).etag
+        return bucket.put_object(key, data, headers=headers).etag
     except oss2.exceptions.OssError as exc:
         raise OssError(f"上传失败：{key} → {exc}{_note_for(bucket)}") from exc
 

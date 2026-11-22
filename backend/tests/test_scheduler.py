@@ -235,6 +235,38 @@ def test_system_tasks_use_existing_services_and_report_failures(scheduler_db, mo
         service._run_system("oss_backup")
 
 
+def test_打印资源预热没在用CDN或没配OSS时跳过(scheduler_db, monkeypatch):
+    """两条「跳过」都是**必须**的，不是可选优化。
+
+    * 没配 ``PRINT_ASSET_BASE`` ⇒ 打印页拼的是同源 URL，桶里那些字节没有
+      任何人会来取（首次约 70 MB 的渲染与上传，纯浪费）；
+    * OSS 没配全 ⇒ 判失败的话，新装机与测试环境**每小时一封告警**。
+    """
+    from app.backup.config import ConfigIncomplete
+    from app.cdn import warm as warm_mod
+    from app.core.config import settings
+
+    预热 = []
+    monkeypatch.setattr(warm_mod, "warm",
+                        lambda db: 预热.append(1) or {"failed": 0, "uploaded": 0})
+
+    monkeypatch.setattr(settings, "print_asset_base", "")
+    assert service._run_system("print_asset_warm")["error_code"] == "CDN_NOT_IN_USE"
+
+    monkeypatch.setattr(settings, "print_asset_base", "https://cdn.xins.live")
+
+    def _缺配置(db):
+        raise ConfigIncomplete("OSS 参数不全，缺：Bucket")
+
+    monkeypatch.setattr("app.backup.config.require_ready", _缺配置)
+    assert service._run_system("print_asset_warm")["error_code"] == "OSS_NOT_READY"
+    assert 预热 == [], "该跳过的时候仍然渲染上传了"
+
+    monkeypatch.setattr("app.backup.config.require_ready", lambda db: {})
+    assert service._run_system("print_asset_warm")["status"] == "SUCCESS"
+    assert 预热 == [1]
+
+
 def test_reenabling_cron_in_same_minute_keeps_completed_occurrence(scheduler_db, monkeypatch):
     monkeypatch.setattr(service, "SYSTEM_TASKS", {
         "test_reenable": {"schedule": {"type": "cron", "expression": "* * * * *"}},

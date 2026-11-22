@@ -2222,13 +2222,17 @@ fi
 # 代价是静态资源从此由 OSS 托管，发布必须同时传 OSS（否则 CDN 回源取到的是
 # 上一版资源 —— 表现为「界面看着没变」，因为 HTML 指向的旧哈希文件还在）。
 if [[ "$CWQ_CDN_UPLOAD" == "1" ]]; then
-  UPLOAD_SCRIPT="$INCOMING/scripts/publish_assets.py"
+  # **跑现网那份脚本**（$APP/backend/scripts/），不是产物里那份 ——
+  # 脚本要 import app.*（读库里的 OSS 配置、走 oss_client 的 https 收口），
+  # 只有放在 backend 目录下、且 cwd 在 backend 根（.env 是相对 cwd 读的）
+  # 才跑得起来。
+  UPLOAD_SCRIPT="$APP/backend/scripts/publish_assets.py"
   if [[ ! -f "$UPLOAD_SCRIPT" ]]; then
-    die "CWQ_CDN_UPLOAD=1 但产物里缺 scripts/publish_assets.py。
+    die "CWQ_CDN_UPLOAD=1 但 $UPLOAD_SCRIPT 不存在。
    **前端产物没切、代码没重启**。"
   fi
   log "  上传静态资源到 OSS（CDN 源站）"
-  if ! "$VENV/bin/python" "$UPLOAD_SCRIPT" --dist "$FRONT_IN/dist"; then
+  if ! ( cd "$APP/backend" && "$VENV/bin/python" "$UPLOAD_SCRIPT" --dist "$FRONT_IN/dist" ); then
     die "静态资源上传到 OSS 失败。
    **前端产物没切** —— 现网仍在跑上一版的前端，CDN 里的资源也还是上一版。
    修好后重新发布即可（上传是幂等的：文件名带哈希，重传同一个文件覆盖即可）。"

@@ -43,6 +43,10 @@ SYSTEM_TASKS = {
     # 周期记账的每日扫描（从前是插件任务 ``monthly_posting``，07:17 北京时间）。
     # **按用户扇出**在 ``_run_system`` 里做 —— 见那里为什么不是一个系统身份。
     "periodic_monthly_posting": {"schedule": {"type": "cron", "expression": "17 7 * * *"}},
+    # 打印资源预热（每小时一次）：把「参与打印」的发票页与字体传进 OSS。
+    # **为什么小时级而不是每天**：传的是「这一小时里新出现的票」，等一天就
+    # 意味着新票的第一天随时可能打印失败（上百张冷回源挤在 10 秒超时里）。
+    "print_asset_warm": {"schedule": {"type": "cron", "expression": "23 * * * *"}},
 }
 
 #: 系统任务幂等标记的审计动作名。
@@ -327,6 +331,30 @@ def _run_system(name, *, idempotency_key="", lease=None):
                     "本次由接管者接手；未备份的目标等下一个周期）")
         elif name == "periodic_monthly_posting":
             _run_periodic_posting()
+        elif name == "print_asset_warm":
+            from app.backup.config import ConfigIncomplete, require_ready
+            from app.cdn.warm import warm
+            from app.core.config import settings
+
+            # **没在用 CDN 就别传。** ``print_asset_base`` 为空 = 打印页拼的是
+            # 同源 URL，桶里那些字节没有任何人会来取 —— 那是一次纯浪费的
+            # 渲染与上传（首次约 70 MB）。
+            if not settings.print_asset_base:
+                return {"status": "SKIPPED", "error_code": "CDN_NOT_IN_USE",
+                        "message": "PRINT_ASSET_BASE 未配置，打印资源不走 CDN，跳过预热"}
+            try:
+                require_ready(db)
+            except ConfigIncomplete as exc:
+                # **没配 OSS 不算故障。** 判失败的话，新装机与测试环境会每小时
+                # 收一封告警邮件，而它们本来就没打算传。
+                return {"status": "SKIPPED", "error_code": "OSS_NOT_READY",
+                        "message": f"OSS 配置不完整，跳过打印资源预热：{exc}"}
+            stats = warm(db)
+            if stats["failed"]:
+                # **单页失败不判整轮失败**：一张永远坏掉的票（页码越界、原件
+                # 半损）会让这一项永远缺，判失败就是每小时一封告警。
+                log.warning("打印资源预热有 %s 项失败（本次已传 %s 项）",
+                            stats["failed"], stats["uploaded"])
         else:
             raise RuntimeError("未知系统任务")
         return {"status": "SUCCESS"}
