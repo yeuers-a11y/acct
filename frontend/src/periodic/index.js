@@ -26,6 +26,7 @@ const host = Object.freeze({
   watch: Vue.watch,
   api: periodicClient(),
   bookId: () => useSessionStore().bookId,
+  year: () => useSessionStore().currentYear,
 })
 
 export default createPeriodic(host)

@@ -47,12 +47,14 @@ def test_catalog_covers_month_year_and_context():
     assert values["本年区间"] == "20260101-20261231"
     assert values["去年"] == "2025"
     assert values["期间"] == "2026年3月"
+    assert values["上月期间"] == "2026年2月"
 
 
 def test_catalog_crosses_year_boundary():
     values = _values(2026, 1)
     assert values["上月"] == "202512"
     assert values["上月区间"] == "20251201-20251231"
+    assert values["上月期间"] == "2025年12月"
     assert values["去年"] == "2025"
 
 
@@ -184,6 +186,30 @@ def test_build_draft_truncates_expanded_summary():
     row["entries"][0]["summary"] = "x" * 250 + "{本月区间}"
     draft, _ = _draft(row, 2026, 3)
     assert len(draft["entries"][0]["summary"]) <= plugin.ENTRY_SUMMARY_MAX
+
+
+@pytest.mark.parametrize("entries, reason", [
+    # 科目在目标账套里解析不出来（停用、删掉、或本来就是别的账套的编码）——
+    # 这是最常撞上的一条：规则能存下来，试算时就该说「跳过了」，
+    # 而不是让 /preview 整个 500。
+    ([{"code": "9999", "direction": "DEBIT", "amount": "100.00"},
+      {"code": "9998", "direction": "CREDIT", "amount": "100.00"}],
+     "分录的科目都没有解析成功"),
+    # 有一条解析不出来，剩下的就不平了：同样得回一句能看懂的跳过原因。
+    ([{"code": "9999", "direction": "DEBIT", "amount": "100.00"},
+      {"code": "1002", "direction": "CREDIT", "amount": "100.00"}],
+     "不相等"),
+    ([{"code": "1001", "direction": "DEBIT", "amount": "abc"},
+      {"code": "1002", "direction": "CREDIT", "amount": "100.00"}],
+     "没有有效金额"),
+])
+def test_build_draft_reports_bad_rule_as_a_three_tuple(entries, reason):
+    """草稿建不出来时也要回三元组：调用方按下标解包，少一个就是 500。"""
+    draft, problem, warnings = plugin._build_draft(None, _rule(entries=entries),
+                                                   {"1001": 11, "1002": 12}, 2026, 3)
+    assert draft is None
+    assert reason in problem
+    assert warnings == []
 
 
 # ---------------------------------------------------------------------------

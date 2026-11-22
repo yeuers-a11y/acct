@@ -10,22 +10,32 @@
  * 它要的 ``host`` 有八样东西：``h``、``ref``、``computed``、``watch``、
  * ``onMounted``、``onUnmounted``、``api``、``bookId``。
  */
+// 前三个是周期规则，后三个是摊销 —— 两组之间拉一道竖线，六个页签才不像是
+// 一条平铺的清单。
 const TABS = [
   { key: 'rules', label: '周期规则' },
   { key: 'execute', label: '试算与记账' },
   { key: 'runs', label: '执行记录' },
-  { key: 'amort', label: '摊销计划' },
+  { key: 'amort', label: '摊销计划', groupStart: true },
   { key: 'amort-execute', label: '摊销记账' },
   { key: 'amort-runs', label: '摊销记录' },
 ]
+
+// 起始年月默认「上个月」：周期记账记的都是已经发生（或正在过）的月份，
+// 从上个月起算，打开表单就能直接记，不用先翻日历找一个值。
+const previousMonthLabel = () => {
+  const today = new Date()
+  const prev = new Date(today.getFullYear(), today.getMonth() - 1, 1)
+  return prev.getFullYear() + '-' + String(prev.getMonth() + 1).padStart(2, '0')
+}
 
 const blankPlan = () => ({
   id: null,
   name: '',
   total_amount: '',
   period_count: 12,
-  start_label: '',
-  day_of_month: 1,
+  start_label: previousMonthLabel(),
+  day_of_month: 31,
   debit_code: '',
   credit_code: '',
   summary: '',
@@ -38,7 +48,7 @@ const blankPlan = () => ({
 const blankRule = () => ({
   id: null,
   name: '',
-  day_of_month: 1,
+  day_of_month: 31,
   entries: [
     { code: '', direction: 'DEBIT', summary: '', amount: '' },
     { code: '', direction: 'CREDIT', summary: '', amount: '' },
@@ -46,7 +56,7 @@ const blankRule = () => ({
   remark: '',
   attachments: 1,
   enabled: true,
-  start_label: '',
+  start_label: previousMonthLabel(),
   end_label: '',
   note: '',
 })
@@ -139,8 +149,8 @@ export function planDraftFrom(plan) {
     name: row.name ?? '',
     total_amount: row.total_amount ?? '',
     period_count: Number.isInteger(periods) && periods > 0 ? periods : 12,
-    start_label: row.start_label ?? '',
-    day_of_month: Number.isInteger(day) && day >= 1 ? day : 1,
+    start_label: row.start_label ?? previousMonthLabel(),
+    day_of_month: Number.isInteger(day) && day >= 1 ? day : 31,
     debit_code: row.debit_code ?? '',
     credit_code: row.credit_code ?? '',
     summary: row.summary ?? '',
@@ -215,9 +225,14 @@ export default function createPeriodic(host) {
     setup() {
       const tab = host.ref('rules')
       const books = host.ref([])
-      // 账套由用户自己选：插件是用户级授权而不是绑定某本账，顶部切换不重挂载
-      // 插件页面，所以这里保存自己的选择。
-      const bookId = host.ref(null)
+      // 账套就是**顶栏正在看的那一本**，这一页不再自己摆一个下拉 ——
+      // 两个下拉意味着「现在在哪本账」有两种答案，而顶栏那个切换按钮
+      // 本来就把整页的数据都换掉了。books 仍然要读：写权限（can_write）
+      // 与只读标记都在这份清单里。
+      const bookId = host.computed(() => Number(host.bookId()) || 0)
+      // 执行记录只列**顶栏正在看的这一年**：记录按年攒，翻到别的年度时
+      // 上面那一堆往年的月份不该还挂着。
+      const currentYear = host.computed(() => Number(host.year?.() ?? 0) || 0)
       const rules = host.ref([])
       const runs = host.ref([])
       const subjects = host.ref([])
@@ -242,6 +257,9 @@ export default function createPeriodic(host) {
       const askConfirm = (key, text) => { confirmText.value = { key, text } }
       const busy = host.ref(false)
       const message = host.ref('')
+      // 同一条提示位既要报成功也要报错：报错时换成红色，不然「保存失败」和
+      // 「已保存」长得一模一样。
+      const messageBad = host.ref(false)
 
       const current = () => books.value.find(book => book.id === bookId.value) || null
       const writable = () => Boolean(current()?.can_write)
@@ -260,10 +278,12 @@ export default function createPeriodic(host) {
         if (busy.value) return
         busy.value = true
         message.value = ''
+        messageBad.value = false
         try {
           await work()
         } catch (error) {
           message.value = errorText(error)
+          messageBad.value = true
         } finally {
           busy.value = false
         }
@@ -293,22 +313,30 @@ export default function createPeriodic(host) {
       }
       async function loadBooks() {
         books.value = await host.api.get('/books')
-        // 默认落在顶部正在看的那本账；没有就选第一本可写的。
-        const preferred = books.value.find(book => book.id === host.bookId())
-          || books.value.find(book => book.can_write)
-          || books.value[0]
-        if (preferred && !bookId.value) {
-          bookId.value = preferred.id
-          await loadBook()
-        }
       }
-      async function switchBook(next) {
-        bookId.value = next
+      // 顶栏换了账套：这一页上所有属于「那本账」的东西都得换掉 ——
+      // 规则、计划、台账、科目、编辑到一半的表单。留着旧账的草稿比空白更危险：
+      // 看着像新账的规则，一保存就记到新账上去了。
+      async function resetForBook() {
         subjects.value = []
         draft.value = blankRule()
         editingId.value = null
         planDraft.value = blankPlan()
         editingPlanId.value = null
+        preview.value = null
+        result.value = null
+        amortPreview.value = null
+        amortResult.value = null
+        picked.value = {}
+        amortPicked.value = {}
+        rules.value = []
+        runs.value = []
+        plans.value = []
+        amortRuns.value = []
+      }
+      async function switchBook() {
+        await resetForBook()
+        await loadBooks()
         await loadBook()
       }
 
@@ -459,12 +487,25 @@ export default function createPeriodic(host) {
         await loadBook()
       }
 
-      host.onMounted(() => act(loadBooks))
+      host.onMounted(() => act(async () => {
+        await loadBooks()
+        await loadBook()
+      }))
+      // 顶栏换账套（含从「没选账」变成选了一本）：整页按新账重来。
+      host.watch(bookId, () => { act(switchBook) })
 
       // ------------------------------------------------------------- 控件
-      const button = (label, handler, disabled) => h('button', {
+      // primary 是这块里真正要点的那个动作；其余一律描边。
+      const button = (label, handler, disabled, primary) => h('button', {
         type: 'button',
-        class: 'pd-btn',
+        class: 'pd-btn' + (primary ? ' pd-primary' : ''),
+        disabled: busy.value || Boolean(disabled),
+        onClick: () => act(handler),
+      }, label)
+      // 表格里的行内动作：无边框的小字按钮。一列方框按钮会把表格压得比数字还重。
+      const linkButton = (label, handler, disabled, danger) => h('button', {
+        type: 'button',
+        class: 'pd-btn pd-link' + (danger ? ' pd-danger' : ''),
         disabled: busy.value || Boolean(disabled),
         onClick: () => act(handler),
       }, label)
@@ -723,31 +764,27 @@ export default function createPeriodic(host) {
         ])
       }
 
-      const bookBar = () => h('div', { class: 'pd-books' }, [
-        h('span', { class: 'pd-books-label' }, '账套'),
-        select('选择账套', bookId.value || '', value => switchBook(Number(value)), {
-          options: [h('option', { value: '' }, '请选择账套'),
-            // 只显示账套名。同一家公司可能开多本账（租金/管理费），带上公司名
-            // 反而让选项更长更难分辨；账套名本身就是唯一的。
-            ...books.value.map(book => h('option', {
-              key: book.id,
-              value: book.id,
-              disabled: !book.can_write,
-            }, book.name + (book.can_write ? '' : ' — 只读')))],
-        }),
-        current() && !writable()
-          ? h('span', { class: 'pd-warn-inline' }, '这个账套是只读的，只能查看规则和记录，不能记账')
-          : null,
-      ])
+      // 顶栏那本账是只读的：只说明「能看不能改」，账套名不用再写一遍 ——
+      // 顶栏和页首各写一次，读的人还得自己确认两处说的是不是同一本。
+      const readOnlyTag = () => (current() && !writable()
+        ? h('span', { class: 'pd-tag pd-tag-warning' }, '只读账套')
+        : null)
 
-      const tabBar = h('nav', { class: 'pd-tabs', 'data-testid': 'pd-tabs' }, TABS.map(item =>
+      // 页签是**每次渲染都重新造**的：写成建好的 VNode 常量，Vue 会把它当成
+      // 同一个节点复用，`on` 那个高亮就永远停在第一次渲染的那一项上
+      // （内容切了、页签还亮着旧的）。
+      const tabBar = () => h('nav', { class: 'pd-tabs', role: 'tablist', 'data-testid': 'pd-tabs' }, TABS.map(item => [
+        item.groupStart ? h('span', { key: 'sep-' + item.key, class: 'pd-tab-sep', 'aria-hidden': 'true' }) : null,
         h('button', {
           key: item.key,
           type: 'button',
+          role: 'tab',
+          'aria-selected': tab.value === item.key ? 'true' : 'false',
           class: 'pd-tab' + (tab.value === item.key ? ' on' : ''),
           disabled: busy.value,
           onClick: () => { tab.value = item.key },
-        }, item.label)))
+        }, item.label),
+      ]))
 
       // ------------------------------------------------------------- 规则页
       const ruleTable = () => {
@@ -759,7 +796,7 @@ export default function createPeriodic(host) {
         }
         return h('div', { class: 'pd-table-wrap' }, h('table', { class: 'pd-table' }, [
           h('thead', {}, h('tr', {}, ['规则', '每月', '金额', '分录', '起止年月', '状态', '操作']
-            .map(title => h('th', { scope: 'col' }, title)))),
+            .map(title => h('th', { scope: 'col', class: title === '金额' ? 'pd-num' : undefined }, title)))),
           h('tbody', {}, rules.value.map(rule => {
             const entries = rule.entries || []
             return h('tr', { key: rule.id, class: rule.enabled ? '' : 'pd-off' }, [
@@ -780,16 +817,10 @@ export default function createPeriodic(host) {
               h('td', {}, rule.enabled
                 ? h('span', { class: 'pd-tag pd-tag-success' }, '启用')
                 : h('span', { class: 'pd-tag pd-tag-info' }, '停用')),
-              h('td', {}, [
-                h('button', {
-                  type: 'button', class: 'pd-btn pd-mini', disabled: busy.value,
-                  onClick: () => editRule(rule),
-                }, '编辑'),
-                ' ',
-                h('button', {
-                  type: 'button', class: 'pd-btn pd-mini pd-danger', disabled: busy.value || !writable(),
-                  onClick: () => askConfirm('rule:' + rule.id, '删除规则「' + rule.name + '」？已记过账的规则要先撤销执行记录。'),
-                }, '删除'),
+              h('td', { class: 'pd-actions' }, [
+                linkButton('编辑', () => editRule(rule)),
+                linkButton('删除', () => askConfirm('rule:' + rule.id,
+                  '删除规则「' + rule.name + '」？已记过账的规则要先撤销执行记录。'), !writable(), true),
               ]),
             ])
           })),
@@ -811,11 +842,20 @@ export default function createPeriodic(host) {
         return { debit, credit, ok: debit > 0 && cents(debit) === cents(credit) }
       }
 
+      // 借贷合计直接算给用户看。分录各自带金额之后，「平不平」不再一眼看得出来，
+      // 而等到下月自动记账跑完才在执行记录里看到失败就太晚了 —— 保存前就说清楚。
+      // 差额摆成一个数，而不是一句话：平不平看颜色和「差 12.00」就够了。
       const balanceLine = () => {
         const { debit, credit, ok } = balanceOf()
-        return h('p', { class: ok ? 'pd-hint' : 'pd-hint pd-warn-inline' },
-          '借方合计 ' + debit.toFixed(2) + ' 元，贷方合计 ' + credit.toFixed(2) + ' 元。'
-          + (ok ? '两边相等，可以保存。' : '两边还不相等，请调整金额后再保存。'))
+        // 一分钱都还没填时不摆这块：新表单一进来就挂一条琥珀色的「还差 0.00」，
+        // 像是哪里错了。
+        if (!debit && !credit) return null
+        const gap = Math.abs(debit - credit)
+        return h('div', { class: 'pd-balance ' + (ok ? 'ok' : 'bad') }, [
+          h('span', {}, '借方 ', h('b', {}, debit.toFixed(2))),
+          h('span', {}, '贷方 ', h('b', {}, credit.toFixed(2))),
+          h('span', {}, ok ? '借贷平衡' : '还差 ' + gap.toFixed(2)),
+        ])
       }
 
       // 摘要框下方的实时提示：这条摘要最后会写成什么。
@@ -830,34 +870,31 @@ export default function createPeriodic(host) {
         return h('span', { class: 'pd-var-preview' }, '→ ' + preview.text)
       }
 
-      // 变量清单：**整块放在卡片头部下面**，默认收起，点标题才展开。
+      // 变量清单：按钮跟着卡片标题走（「新增规则」同一行、贴右边），清单本身
+      // 展开在标题下面。之前按钮自己占一行，卡片顶上多出一条空横条。
       //
-      // 之前它挂在分录行里当浮层，而分录表有 overflow:hidden（为了表头圆角），
-      // 于是面板被裁掉一大截 —— 用户只看得见表头那几行，变量列表根本显示不全。
-      // 挂在卡片层级就没有这层裁剪：整块展开，列表自带滚动。
+      // 清单整块放在卡片层级，不做分录行里的浮层：分录表有 overflow:hidden
+      // （给表头圆角用），浮层会被裁掉一大截，列表根本显示不全。
       //
       // 默认收起：清单有三十多行，常驻展开会把整个表单压得很长，而多数时候
       // 用户只是写摘要、不用变量。
+      const varToggle = () => h('button', {
+        type: 'button',
+        class: 'pd-var-toggle',
+        'aria-expanded': varOpen.value ? 'true' : 'false',
+        'aria-label': varOpen.value ? '收起变量清单' : '展开变量清单',
+        disabled: busy.value,
+        onClick: () => { varOpen.value = !varOpen.value },
+      }, [
+        h('span', {}, '变量清单'),
+        h('span', { class: 'pd-var-caret' }, varOpen.value ? '▾' : '▸'),
+      ])
+
       const variablePanel = () => {
+        if (!varOpen.value) return null
         const entries = draft.value.entries
-        const toggle = h('button', {
-          type: 'button',
-          class: 'pd-var-toggle',
-          'aria-expanded': varOpen.value ? 'true' : 'false',
-          'aria-label': varOpen.value ? '收起变量清单' : '展开变量清单',
-          disabled: busy.value,
-          onClick: () => { varOpen.value = !varOpen.value },
-        }, [
-          h('span', {}, '变量清单'),
-          h('span', { class: 'pd-var-caret' }, varOpen.value ? '▾' : '▸'),
-        ])
-        // 收起时只留一个标题按钮：空壳子似的框比没有框还占地方。
-        if (!varOpen.value) {
-          return h('div', { class: 'pd-var-bar', 'data-testid': 'pd-var-bar' }, [toggle])
-        }
         return h('div', { class: 'pd-var-panel', 'data-testid': 'pd-var-panel' }, [
           h('div', { class: 'pd-var-head' }, [
-            toggle,
             // 清单只有一处，「插到哪条分录」就得由清单自己说清楚：下拉框列出
             // 全部分录，用户点一行变量，就插到选中的那条摘要里。
             h('label', { class: 'pd-var-field' }, [
@@ -945,18 +982,16 @@ export default function createPeriodic(host) {
         h('div', { class: 'pd-cell pd-cell-amount' }, input('分录 ' + (index + 1) + ' 金额', entry.amount,
           value => patchEntry(index, { amount: value }),
           { attrs: { placeholder: '金额', inputmode: 'decimal', class: 'pd-amount' } })),
-        h('div', { class: 'pd-cell pd-cell-action' }, h('button', {
-          type: 'button', class: 'pd-btn pd-mini', disabled: busy.value,
-          onClick: () => dropEntry(index),
-        }, '删除')),
+        h('div', { class: 'pd-cell pd-cell-action' }, linkButton('删除', () => dropEntry(index), false, true)),
       ]))
 
       const ruleForm = () => h('section', { class: 'pd-card' }, [
         h('header', { class: 'pd-card-head' }, [
           h('h2', {}, editingId.value ? '编辑规则' : '新增规则'),
           editingId.value ? h('span', { class: 'pd-tag pd-tag-info' }, '编辑中') : null,
+          h('div', { class: 'pd-var-bar', 'data-testid': 'pd-var-bar' }, [varToggle()]),
         ]),
-        // 变量清单紧跟在卡片头部下面：整块展开，列表自带滚动，不会被裁。
+        // 展开的清单接在卡片头部下面：整块展开，列表自带滚动，不会被裁。
         variablePanel(),
         h('div', { class: 'pd-section' }, [
           h('h3', { class: 'pd-section-title' }, '基本信息'),
@@ -968,17 +1003,17 @@ export default function createPeriodic(host) {
               type: 'number', min: 1, max: 31, value: draft.value.day_of_month,
               'aria-label': '凭证日期', disabled: busy.value,
               onInput: event => { draft.value = { ...draft.value, day_of_month: Number(event.target.value) || 1 } },
-            }), '每月第几天记账；当月没有这一天就落在当月最后一天。'),
+            }), '当月没有这一天就落在最后一天。'),
             formItem('起始年月', h('input', {
-              type: 'month', value: draft.value.start_label,
+              type: 'month', value: draft.value.start_label, required: true,
               'aria-label': '起始年月', disabled: busy.value,
               onInput: event => { draft.value = { ...draft.value, start_label: event.target.value } },
-            }), '留空表示长期有效。'),
+            })),
             formItem('结束年月', h('input', {
               type: 'month', value: draft.value.end_label,
               'aria-label': '结束年月', disabled: busy.value,
               onInput: event => { draft.value = { ...draft.value, end_label: event.target.value } },
-            }), '留空表示长期有效。'),
+            }), '留空长期有效。'),
           ]),
         ]),
         h('div', { class: 'pd-section' }, [
@@ -995,9 +1030,6 @@ export default function createPeriodic(host) {
             button('加一条贷方', () => addEntry('CREDIT')),
           ]),
           balanceLine(),
-          h('p', { class: 'pd-hint' },
-            '摘要留空时自动写「月份 + 规则名」。可以用 {本月区间}、{上月区间} 这样的变量，'
-            + '按记账月份算 —— 在上面的变量清单里点一行就插进来。'),
         ]),
         h('footer', { class: 'pd-card-foot' }, [
           h('label', { class: 'pd-check' }, [
@@ -1010,7 +1042,7 @@ export default function createPeriodic(host) {
           ]),
           h('div', { class: 'pd-card-actions' }, [
             editingId.value ? button('取消编辑', resetDraft) : null,
-            button(editingId.value ? '保存修改' : '添加规则', saveRule, !writable()),
+            button(editingId.value ? '保存修改' : '添加规则', saveRule, !writable(), true),
           ]),
         ]),
       ])
@@ -1033,41 +1065,46 @@ export default function createPeriodic(host) {
         }, Array.from({ length: 12 }, (_item, i) => h('option', { key: i + 1, value: i + 1 }, (i + 1) + ' 月')))),
       ])
 
-      const pickPane = () => h('fieldset', { class: 'pd-box' }, [
-        h('legend', {}, '选择要记账的月份和规则'),
-        monthPicker(),
-        h('div', { class: 'pd-table-wrap' }, h('table', { class: 'pd-table' }, [
-          h('thead', {}, h('tr', {}, ['选', '规则', '每月', '凭证日期', '状态']
-            .map(title => h('th', { scope: 'col' }, title)))),
-          h('tbody', {}, rules.value.length ? rules.value.map(rule => {
-            const done = runs.value.some(row => row.rule_id === rule.id
-              && row.period_label === year.value + '年' + month.value + '月')
-            return h('tr', { key: rule.id, class: done ? 'pd-off' : '' }, [
-              h('td', {}, h('input', {
-                type: 'checkbox', checked: Boolean(picked.value[rule.id]),
-                disabled: busy.value || done,
-                'aria-label': '选择 ' + rule.name,
-                onChange: event => { picked.value = { ...picked.value, [rule.id]: event.target.checked } },
-              })),
-              h('td', {}, h('span', { class: 'pd-strong' }, rule.name)),
-              h('td', {}, '第 ' + rule.day_of_month + ' 天'),
-              h('td', {}, rule.day_of_month > 28
-                ? year.value + '-' + String(month.value).padStart(2, '0') + '（当月最后一天）'
-                : year.value + '-' + String(month.value).padStart(2, '0') + '-' + String(rule.day_of_month).padStart(2, '0')),
-              h('td', {}, done
-                ? h('span', { class: 'pd-tag pd-tag-info' }, '本月已记账')
-                : (rule.enabled
-                  ? h('span', { class: 'pd-tag pd-tag-success' }, '待记账')
-                  : h('span', { class: 'pd-tag pd-tag-info' }, '规则已停用'))),
-            ])
-          }) : [h('tr', { key: 'empty' }, h('td', { colspan: 5 }, '这个账套还没有规则，先到「周期规则」添加。'))]),
-        ])),
-        h('p', { class: 'pd-row' }, [
-          button('试算', doPreview, !bookId.value),
-          button('按选中规则记账', doRun, !writable() || !bookId.value),
+      const pickPane = () => h('section', { class: 'pd-card' }, [
+        h('header', { class: 'pd-card-head' }, [
+          h('h2', {}, '选择月份与规则'),
+          h('div', { class: 'pd-toolbar' }, [
+            monthPicker(),
+            h('span', { class: 'pd-grow' }),
+            button('试算', doPreview, !bookId.value),
+            button('按选中规则记账', doRun, !writable() || !bookId.value, true),
+          ]),
         ]),
-        h('p', { class: 'pd-hint' },
-          '不勾选任何规则时，点「记账」会把当月所有到期的规则都记一遍。同一规则同一月份只会记一次，重复点不会多记。'),
+        h('div', { class: 'pd-section' }, [
+          h('div', { class: 'pd-table-wrap' }, h('table', { class: 'pd-table' }, [
+            h('thead', {}, h('tr', {}, ['选', '规则', '每月', '凭证日期', '状态']
+              .map(title => h('th', { scope: 'col' }, title)))),
+            h('tbody', {}, rules.value.length ? rules.value.map(rule => {
+              const done = runs.value.some(row => row.rule_id === rule.id
+                && row.period_label === year.value + '年' + month.value + '月')
+              return h('tr', { key: rule.id, class: done ? 'pd-off' : '' }, [
+                h('td', {}, h('input', {
+                  type: 'checkbox', checked: Boolean(picked.value[rule.id]),
+                  disabled: busy.value || done,
+                  'aria-label': '选择 ' + rule.name,
+                  onChange: event => { picked.value = { ...picked.value, [rule.id]: event.target.checked } },
+                })),
+                h('td', {}, h('span', { class: 'pd-strong' }, rule.name)),
+                h('td', {}, '第 ' + rule.day_of_month + ' 天'),
+                h('td', {}, rule.day_of_month > 28
+                  ? year.value + '-' + String(month.value).padStart(2, '0') + '（当月最后一天）'
+                  : year.value + '-' + String(month.value).padStart(2, '0') + '-' + String(rule.day_of_month).padStart(2, '0')),
+                h('td', {}, done
+                  ? h('span', { class: 'pd-tag pd-tag-info' }, '本月已记账')
+                  : (rule.enabled
+                    ? h('span', { class: 'pd-tag pd-tag-success' }, '待记账')
+                    : h('span', { class: 'pd-tag pd-tag-info' }, '规则已停用'))),
+              ])
+            }) : [h('tr', { key: 'empty' }, h('td', { colspan: 5 }, '这个账套还没有规则，先到「周期规则」添加。'))]),
+          ])),
+          h('p', { class: 'pd-hint' },
+            '不勾选时，按当月全部到期的规则记账。同一规则每月只记一次，重复点不会多记。'),
+        ]),
       ])
 
       const previewPane = () => {
@@ -1084,7 +1121,7 @@ export default function createPeriodic(host) {
             warnings.map((item, i) => h('li', { key: i }, item))) : null,
           rows.length ? h('div', { class: 'pd-table-wrap' }, h('table', { class: 'pd-table' }, [
             h('thead', {}, h('tr', {}, ['规则', '凭证日期', '借方合计', '凭证摘要', '分录摘要']
-              .map(title => h('th', { scope: 'col' }, title)))),
+              .map(title => h('th', { scope: 'col', class: title === '借方合计' ? 'pd-num' : undefined }, title)))),
             h('tbody', {}, rows.map(row => h('tr', { key: row.rule_id }, [
               h('td', {}, h('span', { class: 'pd-strong' }, row.name)),
               h('td', {}, row.voucher_date),
@@ -1118,7 +1155,7 @@ export default function createPeriodic(host) {
           h('h3', {}, '记账结果'),
           data.created?.length ? h('div', { class: 'pd-table-wrap' }, h('table', { class: 'pd-table' }, [
             h('thead', {}, h('tr', {}, ['规则', '凭证号', '凭证日期', '金额']
-              .map(title => h('th', { scope: 'col' }, title)))),
+              .map(title => h('th', { scope: 'col', class: title === '金额' ? 'pd-num' : undefined }, title)))),
             h('tbody', {}, data.created.map(item => h('tr', { key: item.voucher_id || item.name }, [
               h('td', {}, h('span', { class: 'pd-strong' }, item.name)),
               h('td', {}, item.voucher_no || '—'),
@@ -1147,29 +1184,28 @@ export default function createPeriodic(host) {
       ])
 
       // ------------------------------------------------------------- 记录页
+      const runsOfYear = list => list.filter(row =>
+        !currentYear.value || Number(row.period_year) === currentYear.value)
+      const visibleRuns = host.computed(() => runsOfYear(runs.value))
+      const visibleAmortRuns = host.computed(() => runsOfYear(amortRuns.value))
       const runsPane = () => h('section', { class: 'pd-pane', 'data-testid': 'pd-runs' }, [
-        h('p', { class: 'pd-hint' },
-          '这里记录每条规则每个月是否记过账。每条规则每个自然月最多生成一张凭证：'
-          + '手动执行和定时任务同时开着也不会记两遍。撤销只删除这条记录，凭证本身仍在，需要请到凭证页自行处理。'),
-        runs.value.length ? h('div', { class: 'pd-table-wrap' }, h('table', { class: 'pd-table' }, [
+        visibleRuns.value.length ? h('div', { class: 'pd-table-wrap' }, h('table', { class: 'pd-table' }, [
           h('thead', {}, h('tr', {}, ['月份', '规则', '凭证号', '凭证日期', '金额', '触发方式', '操作']
-            .map(title => h('th', { scope: 'col' }, title)))),
-          h('tbody', {}, runs.value.map(row => h('tr', { key: row.id }, [
+            .map(title => h('th', { scope: 'col', class: title === '金额' ? 'pd-num' : undefined }, title)))),
+          h('tbody', {}, visibleRuns.value.map(row => h('tr', { key: row.id }, [
             h('td', {}, row.period_label),
             h('td', {}, h('span', { class: 'pd-strong' }, ruleName(row.rule_id))),
             h('td', {}, row.voucher_no || '—'),
             h('td', {}, row.voucher_date),
             h('td', { class: 'pd-num' }, Number(row.amount || 0).toFixed(2)),
             h('td', {}, ({ catchup: '结账补记', scheduled: '定时任务', manual: '手动执行' })[row.trigger] || row.trigger),
-            h('td', {}, h('button', {
-              type: 'button', class: 'pd-btn pd-mini', disabled: busy.value || !writable(),
-              onClick: () => askConfirm('run:' + row.id,
-                '撤销「' + row.period_label + ' ' + ruleName(row.rule_id) + '」的记账记录？凭证 ' + (row.voucher_no || '') + ' 不会被删除。'),
-            }, '撤销记录')),
+            h('td', { class: 'pd-actions' }, linkButton('撤销记录', () => askConfirm('run:' + row.id,
+              '撤销「' + row.period_label + ' ' + ruleName(row.rule_id) + '」的记账记录？凭证 ' + (row.voucher_no || '') + ' 不会被删除。'), !writable())),
           ]))),
         ])) : h('div', { class: 'pd-empty' }, [
-          h('p', { class: 'pd-empty-title' }, '还没有执行记录'),
-          h('p', { class: 'pd-hint' }, '记账之后，这里会列出每条规则每个月是否记过账。'),
+          h('p', { class: 'pd-empty-title' },
+            currentYear.value ? currentYear.value + ' 年还没有执行记录' : '还没有执行记录'),
+          h('p', { class: 'pd-hint' }, '记账之后，这里会列出每条规则每个月是否记过账。撤销只删除这条记录，凭证本身仍在，需要请到凭证页自行处理。'),
         ]),
       ])
 
@@ -1184,7 +1220,10 @@ export default function createPeriodic(host) {
         }
         return h('div', { class: 'pd-table-wrap' }, h('table', { class: 'pd-table' }, [
           h('thead', {}, h('tr', {}, ['计划', '总额', '期数', '已摊', '剩余', '状态', '操作']
-            .map(title => h('th', { scope: 'col' }, title)))),
+            .map(title => h('th', {
+              scope: 'col',
+              class: ['总额', '期数', '已摊', '剩余'].includes(title) ? 'pd-num' : undefined,
+            }, title)))),
           h('tbody', {}, plans.value.map(plan => h('tr', { key: plan.id, class: plan.enabled ? '' : 'pd-off' }, [
             h('td', {}, [
               h('span', { class: 'pd-strong' }, plan.name),
@@ -1195,16 +1234,9 @@ export default function createPeriodic(host) {
             h('td', { class: 'pd-num' }, Number(plan.amortized || 0).toFixed(2)),
             h('td', { class: 'pd-num' }, Number(plan.remaining || 0).toFixed(2)),
             h('td', {}, h('span', { class: amortStatusTag(plan.status) }, plan.status)),
-            h('td', {}, [
-              h('button', {
-                type: 'button', class: 'pd-btn pd-mini', disabled: busy.value,
-                onClick: () => editPlan(plan),
-              }, '编辑'),
-              ' ',
-              h('button', {
-                type: 'button', class: 'pd-btn pd-mini pd-danger', disabled: busy.value || !writable(),
-                onClick: () => askConfirm('plan:' + plan.id, '删除摊销计划「' + plan.name + '」？已摊过的计划要先撤销摊销记录。'),
-              }, '删除'),
+            h('td', { class: 'pd-actions' }, [
+              linkButton('编辑', () => editPlan(plan)),
+              linkButton('删除', () => askConfirm('plan:' + plan.id, '删除摊销计划「' + plan.name + '」？已摊过的计划要先撤销摊销记录。'), !writable(), true),
             ]),
           ]))),
         ]))
@@ -1217,34 +1249,33 @@ export default function createPeriodic(host) {
         ]),
         h('div', { class: 'pd-section' }, [
           h('h3', { class: 'pd-section-title' }, '基本信息'),
-          h('div', { class: 'pd-form-grid' }, [
+          h('div', { class: 'pd-form-grid pd-form-grid-5' }, [
             formItem('计划名称', input('摊销计划名称', planDraft.value.name,
               value => patchPlan({ name: value }), { attrs: { placeholder: '如 软件使用费' } })),
             formItem('摊销总额', input('摊销总额', planDraft.value.total_amount,
               value => patchPlan({ total_amount: value }),
-              { attrs: { placeholder: '如 3600', inputmode: 'decimal' } }),
-            '这一笔要摊掉的总金额。'),
+              { attrs: { placeholder: '如 3600', inputmode: 'decimal' } })),
             formItem('摊销期数', input('摊销期数', planDraft.value.period_count,
               // 存原文不转数字：转成 Number 之后清空输入框会弹回 1，
               // 想改期数就得先删再打，反而别扭。校验在后端做。
               value => patchPlan({ period_count: value }),
               { attrs: { type: 'number', min: 1, max: 120, inputmode: 'numeric' } }),
-            '分几期摊完。尾差自动补到最后一期，所以各期加起来正好等于总额。'),
+            '尾差补到最后一期。'),
             formItem('起始年月', h('input', {
               type: 'month', value: planDraft.value.start_label,
               'aria-label': '摊销起始年月', disabled: busy.value,
               onInput: event => patchPlan({ start_label: event.target.value }),
-            }), '第一期摊在哪个月；第 k 期就是它往后 k-1 个月。'),
+            }), '首期在起始月，每月一期。'),
             formItem('凭证日期', h('input', {
               type: 'number', min: 1, max: 31, value: planDraft.value.day_of_month,
               'aria-label': '摊销凭证日期', disabled: busy.value,
               onInput: event => patchPlan({ day_of_month: Number(event.target.value) || 1 }),
-            }), '每期凭证写在每月第几天；当月没有这一天就落在当月最后一天。'),
+            }), '没有这一天就记月末。'),
           ]),
         ]),
         h('div', { class: 'pd-section' }, [
           h('h3', { class: 'pd-section-title' }, '分录'),
-          h('div', { class: 'pd-form-grid' }, [
+          h('div', { class: 'pd-form-grid pd-form-grid-3' }, [
             formItem('借方科目', subjectPicker('amort:debit', planDraft.value.debit_code,
               code => patchPlan({ debit_code: code }), '摊销借方科目'),
             '当期摊销计入的费用科目，如 5602 管理费用。'),
@@ -1255,12 +1286,7 @@ export default function createPeriodic(host) {
               value => patchPlan({ summary: value }),
               { attrs: { placeholder: '留空自动写「月份 + 计划名」' } }),
             '可以用 {本月区间}、{上月区间} 这样的变量，按摊销月份算。'),
-            formItem('附言', input('摊销附言', planDraft.value.remark,
-              value => patchPlan({ remark: value }))),
           ]),
-          h('p', { class: 'pd-hint' },
-            '每期生成一张凭证：借方记当期摊销额，贷方把待摊的资产转销掉。'
-            + '两条金额相同，所以借贷必然平。'),
         ]),
         h('footer', { class: 'pd-card-foot' }, [
           h('label', { class: 'pd-check' }, [
@@ -1273,46 +1299,50 @@ export default function createPeriodic(host) {
           ]),
           h('div', { class: 'pd-card-actions' }, [
             editingPlanId.value ? button('取消编辑', resetPlan) : null,
-            button(editingPlanId.value ? '保存修改' : '添加计划', savePlan, !writable()),
+            button(editingPlanId.value ? '保存修改' : '添加计划', savePlan, !writable(), true),
           ]),
         ]),
       ])
 
-      const amortPickPane = () => h('fieldset', { class: 'pd-box' }, [
-        h('legend', {}, '选择要摊销的月份和计划'),
-        monthPicker(),
-        h('div', { class: 'pd-table-wrap' }, h('table', { class: 'pd-table' }, [
-          h('thead', {}, h('tr', {}, ['选', '计划', '期数', '本期金额', '凭证日期', '状态']
-            .map(title => h('th', { scope: 'col' }, title)))),
-          h('tbody', {}, plans.value.length ? plans.value.map(plan => {
-            const hit = amortPeriodAmount(plan, year.value, month.value)
-            const state = amortMonthState(plan, amortRuns.value, year.value, month.value)
-            return h('tr', { key: plan.id, class: state === '待摊销' ? '' : 'pd-off' }, [
-              h('td', {}, h('input', {
-                type: 'checkbox', checked: Boolean(amortPicked.value[plan.id]),
-                // 只有「这个月该摊这一期」才能勾：已摊过的重复勾了也摊不动，
-                // 结账封住的月份写不进凭证。
-                disabled: busy.value || state !== '待摊销',
-                'aria-label': '选择 ' + plan.name,
-                onChange: event => { amortPicked.value = { ...amortPicked.value, [plan.id]: event.target.checked } },
-              })),
-              h('td', {}, h('span', { class: 'pd-strong' }, plan.name)),
-              h('td', {}, plan.period_count + ' 期'),
-              h('td', { class: 'pd-num' }, hit ? Number(hit.amount || 0).toFixed(2) : '—'),
-              h('td', {}, plan.day_of_month + ' 号'),
-              h('td', {}, h('span', {
-                class: state === '待摊销' ? 'pd-tag pd-tag-success' : 'pd-tag pd-tag-info',
-              }, state)),
-            ])
-          }) : [h('tr', { key: 'empty' }, h('td', { colspan: 6 }, '这个账套还没有摊销计划，先到「摊销计划」添加。'))]),
-        ])),
-        h('p', { class: 'pd-row' }, [
-          button('试算', doAmortPreview, !bookId.value),
-          button('按选中计划摊销', doAmortRun, !writable() || !bookId.value),
+      const amortPickPane = () => h('section', { class: 'pd-card' }, [
+        h('header', { class: 'pd-card-head' }, [
+          h('h2', {}, '选择月份与计划'),
+          h('div', { class: 'pd-toolbar' }, [
+            monthPicker(),
+            h('span', { class: 'pd-grow' }),
+            button('试算', doAmortPreview, !bookId.value),
+            button('按选中计划摊销', doAmortRun, !writable() || !bookId.value, true),
+          ]),
         ]),
-        h('p', { class: 'pd-hint' },
-          '不勾选任何计划时，点「摊销」会把这个月到期的计划都摊一遍。同一条计划同一期只会摊一次：'
-          + '重复点不会多摊，手动执行与结账补记撞在一起也只会摊一次。'),
+        h('div', { class: 'pd-section' }, [
+          h('div', { class: 'pd-table-wrap' }, h('table', { class: 'pd-table' }, [
+            h('thead', {}, h('tr', {}, ['选', '计划', '期数', '本期金额', '凭证日期', '状态']
+              .map(title => h('th', { scope: 'col', class: title === '本期金额' ? 'pd-num' : undefined }, title)))),
+            h('tbody', {}, plans.value.length ? plans.value.map(plan => {
+              const hit = amortPeriodAmount(plan, year.value, month.value)
+              const state = amortMonthState(plan, amortRuns.value, year.value, month.value)
+              return h('tr', { key: plan.id, class: state === '待摊销' ? '' : 'pd-off' }, [
+                h('td', {}, h('input', {
+                  type: 'checkbox', checked: Boolean(amortPicked.value[plan.id]),
+                  // 只有「这个月该摊这一期」才能勾：已摊过的重复勾了也摊不动，
+                  // 结账封住的月份写不进凭证。
+                  disabled: busy.value || state !== '待摊销',
+                  'aria-label': '选择 ' + plan.name,
+                  onChange: event => { amortPicked.value = { ...amortPicked.value, [plan.id]: event.target.checked } },
+                })),
+                h('td', {}, h('span', { class: 'pd-strong' }, plan.name)),
+                h('td', {}, plan.period_count + ' 期'),
+                h('td', { class: 'pd-num' }, hit ? Number(hit.amount || 0).toFixed(2) : '—'),
+                h('td', {}, plan.day_of_month + ' 号'),
+                h('td', {}, h('span', {
+                  class: state === '待摊销' ? 'pd-tag pd-tag-success' : 'pd-tag pd-tag-info',
+                }, state)),
+              ])
+            }) : [h('tr', { key: 'empty' }, h('td', { colspan: 6 }, '这个账套还没有摊销计划，先到「摊销计划」添加。'))]),
+          ])),
+          h('p', { class: 'pd-hint' },
+            '不勾选时，把这个月到期的计划都摊一遍。同一条计划同一期只摊一次，重复点不会多摊。'),
+        ]),
       ])
 
       const amortPreviewPane = () => {
@@ -1327,7 +1357,7 @@ export default function createPeriodic(host) {
             warnings.map((item, i) => h('li', { key: i }, item))) : null,
           rows.length ? h('div', { class: 'pd-table-wrap' }, h('table', { class: 'pd-table' }, [
             h('thead', {}, h('tr', {}, ['计划', '期次', '凭证日期', '摊销金额', '分录']
-              .map(title => h('th', { scope: 'col' }, title)))),
+              .map(title => h('th', { scope: 'col', class: title === '摊销金额' ? 'pd-num' : undefined }, title)))),
             h('tbody', {}, rows.map(row => h('tr', { key: row.plan_id }, [
               h('td', {}, h('span', { class: 'pd-strong' }, row.name)),
               h('td', {}, '第 ' + row.index + ' 期'),
@@ -1361,7 +1391,7 @@ export default function createPeriodic(host) {
           h('h3', {}, '摊销结果'),
           data.created?.length ? h('div', { class: 'pd-table-wrap' }, h('table', { class: 'pd-table' }, [
             h('thead', {}, h('tr', {}, ['计划', '凭证号', '凭证日期', '金额']
-              .map(title => h('th', { scope: 'col' }, title)))),
+              .map(title => h('th', { scope: 'col', class: title === '金额' ? 'pd-num' : undefined }, title)))),
             h('tbody', {}, data.created.map(item => h('tr', { key: item.voucher_id || item.name }, [
               h('td', {}, h('span', { class: 'pd-strong' }, item.name)),
               h('td', {}, item.voucher_no || '—'),
@@ -1384,29 +1414,23 @@ export default function createPeriodic(host) {
       }
 
       const amortRunsPane = () => h('section', { class: 'pd-pane', 'data-testid': 'pd-amort-runs' }, [
-        h('p', { class: 'pd-hint' },
-          '这里记录每条摊销计划每一期是否摊过。每条计划每个自然月最多生成一张凭证：'
-          + '手动执行、定时任务与结账补记撞在一起也只会摊一次。撤销只删除这条记录，'
-          + '凭证本身仍在，需要请到凭证页自行处理。'),
-        amortRuns.value.length ? h('div', { class: 'pd-table-wrap' }, h('table', { class: 'pd-table' }, [
+        visibleAmortRuns.value.length ? h('div', { class: 'pd-table-wrap' }, h('table', { class: 'pd-table' }, [
           h('thead', {}, h('tr', {}, ['月份', '计划', '凭证号', '凭证日期', '金额', '触发方式', '操作']
-            .map(title => h('th', { scope: 'col' }, title)))),
-          h('tbody', {}, amortRuns.value.map(row => h('tr', { key: row.id }, [
+            .map(title => h('th', { scope: 'col', class: title === '金额' ? 'pd-num' : undefined }, title)))),
+          h('tbody', {}, visibleAmortRuns.value.map(row => h('tr', { key: row.id }, [
             h('td', {}, row.period_label),
             h('td', {}, h('span', { class: 'pd-strong' }, planName(row.plan_id))),
             h('td', {}, row.voucher_no || '—'),
             h('td', {}, row.voucher_date),
             h('td', { class: 'pd-num' }, Number(row.amount || 0).toFixed(2)),
             h('td', {}, ({ catchup: '结账补记', scheduled: '定时任务', manual: '手动执行' })[row.trigger] || row.trigger),
-            h('td', {}, h('button', {
-              type: 'button', class: 'pd-btn pd-mini', disabled: busy.value || !writable(),
-              onClick: () => askConfirm('amortrun:' + row.id,
-                '撤销「' + row.period_label + ' ' + planName(row.plan_id) + '」的摊销记录？凭证 ' + (row.voucher_no || '') + ' 不会被删除。'),
-            }, '撤销记录')),
+            h('td', { class: 'pd-actions' }, linkButton('撤销记录', () => askConfirm('amortrun:' + row.id,
+              '撤销「' + row.period_label + ' ' + planName(row.plan_id) + '」的摊销记录？凭证 ' + (row.voucher_no || '') + ' 不会被删除。'), !writable())),
           ]))),
         ])) : h('div', { class: 'pd-empty' }, [
-          h('p', { class: 'pd-empty-title' }, '还没有摊销记录'),
-          h('p', { class: 'pd-hint' }, '摊销之后，这里会列出每条计划每一期是否摊过。'),
+          h('p', { class: 'pd-empty-title' },
+            currentYear.value ? currentYear.value + ' 年还没有摊销记录' : '还没有摊销记录'),
+          h('p', { class: 'pd-hint' }, '摊销之后，这里会列出每条计划每一期是否摊过。撤销只删除这条记录，凭证本身仍在，需要请到凭证页自行处理。'),
         ]),
       ])
 
@@ -1422,17 +1446,26 @@ export default function createPeriodic(host) {
       ])
 
       return () => h('section', { class: 'pd-root', 'data-testid': 'periodic' }, [
-        h('h1', {}, '周期记账'),
-        bookBar(),
-        tabBar,
-        message.value ? h('p', { role: 'alert', class: 'pd-msg' }, message.value) : null,
+        // 页首不再重复「周期记账」四个字：侧栏和顶栏的模块条已经把页面名说清楚了。
+        // 只读账套的标记跟着页签那一行，不单独占一行。
+        h('div', { class: 'pd-topbar' }, [tabBar(), readOnlyTag()]),
+        message.value
+          ? h('p', { role: 'alert', class: 'pd-msg' + (messageBad.value ? ' pd-msg-bad' : '') }, message.value)
+          : null,
         confirmBar(),
-        tab.value === 'rules' ? rulesPane()
-          : tab.value === 'execute' ? executePane()
-          : tab.value === 'amort' ? amortPane()
-          : tab.value === 'amort-execute' ? amortExecutePane()
-          : tab.value === 'amort-runs' ? amortRunsPane()
-          : runsPane(),
+        !bookId.value
+          // 顶栏还没选账（账套全被归档、或者刚登录）：这时候铺一张空规则表
+          // 会让人以为「这本账没有规则」，而不是「还没有账」。
+          ? h('div', { class: 'pd-empty' }, [
+            h('p', { class: 'pd-empty-title' }, '先在顶栏选择一本账'),
+            h('p', { class: 'pd-hint' }, '周期规则与摊销计划都是按账套配的。'),
+          ])
+          : tab.value === 'rules' ? rulesPane()
+            : tab.value === 'execute' ? executePane()
+            : tab.value === 'amort' ? amortPane()
+            : tab.value === 'amort-execute' ? amortExecutePane()
+            : tab.value === 'amort-runs' ? amortRunsPane()
+            : runsPane(),
       ])
     },
   }

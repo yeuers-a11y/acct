@@ -234,6 +234,9 @@ def _variable_catalog(year, month, rule=None, voucher_date=None, name_label="规
         items.append({"name": base + "区间", "value": "%04d0101-%04d1231" % (base_year, base_year),
                       "desc": desc + "完整区间"})
     items.append({"name": "期间", "value": _period_label(year, month), "desc": "记账月份的文字写法"})
+    prev_year, prev_month = _shift_month(year, month, -1)
+    items.append({"name": "上月期间", "value": _period_label(prev_year, prev_month),
+                  "desc": "记账月份上个月的文字写法"})
     if voucher_date is not None:
         items.append({"name": "凭证日期", "value": voucher_date.isoformat(), "desc": "这张凭证的日期"})
         items.append({"name": "凭证年月日", "value": _ymd(voucher_date), "desc": "凭证日期的紧凑写法"})
@@ -345,8 +348,12 @@ def _clean_rule(payload, existing=None):
     enabled = payload.get("enabled") is not False
 
     start_label = _label(payload.get("start_label"), "起始年月")
+    if not start_label:
+        # 必填：没有起始年月的规则「从什么时候开始记」永远是猜的 ——
+        # 补记时既不敢往前推、也没法说清这条规则到底覆盖到哪一段。
+        _fail("请填写起始年月（这条规则从哪个月开始记）")
     end_label = _label(payload.get("end_label"), "结束年月")
-    if start_label and end_label and end_label < start_label:
+    if end_label and end_label < start_label:
         _fail("结束年月不能早于起始年月")
     return {
         "name": name,
@@ -490,7 +497,7 @@ def _build_draft(ctx, row, resolved, year, month):
         try:
             amount = _decimal(entry.get("amount"))
         except HTTPException:
-            return None, "分录「%s」没有有效金额，请重新编辑这条规则" % (code or "未命名")
+            return None, "分录「%s」没有有效金额，请重新编辑这条规则" % (code or "未命名"), []
         summary, unknown = _resolve_template(entry.get("summary"), values)
         if unknown:
             warnings.append("分录「%s」的摘要里 {%s} 不是已知变量，会原样写进凭证"
@@ -505,13 +512,13 @@ def _build_draft(ctx, row, resolved, year, month):
             "aux_ref": {MARK: {"rule": _text(row.get("name")), "period": _period_label(year, month)}},
         })
     if not entries:
-        return None, "分录的科目都没有解析成功"
+        return None, "分录的科目都没有解析成功", []
     debit = sum(Decimal(item["amount"]) for item in entries if item["direction"] == "DEBIT")
     credit = sum(Decimal(item["amount"]) for item in entries if item["direction"] == "CREDIT")
     if debit != credit:
         # 保存时已经验过一次平衡，走到这里说明有分录的科目在别的账套解析不出来，
         # 被 _resolve_subjects 丢掉了 —— 少一条分录余额就对不上了。
-        return None, "借方合计 %s 与贷方合计 %s 不相等" % (_money(debit), _money(credit))
+        return None, "借方合计 %s 与贷方合计 %s 不相等" % (_money(debit), _money(credit)), []
     remark, unknown = _resolve_template(row.get("remark"), values)
     if unknown:
         warnings.append("附言里 {%s} 不是已知变量，会原样写进凭证" % unknown[0])
@@ -1443,6 +1450,7 @@ def _present_run(row):
     return {
         "id": row.get("id"),
         "rule_id": row.get("rule_id"),
+        "period_year": int(row.get("period_year") or 0),
         "period_label": _period_label(int(row.get("period_year") or 0), int(row.get("period_month") or 0)),
         "voucher_id": row.get("voucher_id"),
         "voucher_no": _text(row.get("voucher_no")),
@@ -1553,6 +1561,7 @@ def _present_amort_run(row):
     return {
         "id": row.get("id"),
         "plan_id": row.get("plan_id"),
+        "period_year": int(row.get("period_year") or 0),
         "period_label": _period_label(int(row.get("period_year") or 0),
                                       int(row.get("period_month") or 0)),
         "voucher_id": row.get("voucher_id"),

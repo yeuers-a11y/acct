@@ -157,7 +157,8 @@ test('摊销表单初值：服务端缺的字段补齐，不渲染出 undefined'
   assert.equal(blank.name, '')
   assert.equal(blank.total_amount, '')
   assert.equal(blank.period_count, 12)
-  assert.equal(blank.day_of_month, 1)
+  // 新建的摊销计划默认记在月末：短月自动落到当月最后一天。
+  assert.equal(blank.day_of_month, 31)
   assert.equal(blank.enabled, true)
 })
 

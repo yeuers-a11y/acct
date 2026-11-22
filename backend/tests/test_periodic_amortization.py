@@ -416,7 +416,7 @@ def test_规则记账走的是同一套幂等引擎(db, client, auth, admin_user
             {"code": "1002", "direction": "CREDIT", "summary": "", "amount": "1000"},
         ],
         "remark": "", "attachments": 0, "enabled": True,
-        "start_label": "", "end_label": "", "note": ""})
+        "start_label": "2026-01", "end_label": "", "note": ""})
     assert saved.status_code == 200, saved.text
 
     first = client.post(f"{base}/run", headers=auth,
