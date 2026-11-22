@@ -230,7 +230,11 @@ def _avif_bytes(width: int, height: int, rows: list[bytes]) -> bytes:
         with _encode_slot():
             try:
                 proc = subprocess.run(
-                    [_AVIFENC, "--stdin", "--input-format", "y4m", "-c", "aom",
+                    # **不写 ``--input-format y4m``**：Debian trixie 的
+                    # libavif 1.2.1（aom 3.12）没有这个选项，写了直接
+                    # ``unrecognized option`` 退出 1；``--stdin`` 本身就只收
+                    # y4m，两版都认。
+                    [_AVIFENC, "--stdin", "-c", "aom",
                      "-q", str(AVIF_QUALITY), "-s", str(AVIF_SPEED),
                      "-j", str(AVIF_JOBS), out_path],
                     input=y4m, capture_output=True, timeout=ENCODE_TIMEOUT)

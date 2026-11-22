@@ -3528,7 +3528,10 @@ libaom 崩了也只死一个子进程，主进程照旧回 500。**编码名额�
 worker 一起编码。
 
 **数据怎么喂**：PDFium 出来的灰度行直接拼成 y4m（`Cmono`，即 YUV400）从
-stdin 交给 `avifenc --stdin --input-format y4m`。**`XCOLORRANGE=FULL` 不能省**：
+stdin 交给 `avifenc --stdin`。**不写 `--input-format y4m`**：Debian trixie 的
+libavif 1.2.1（aom 3.12.1）没有这个选项，写了直接 `unrecognized option`
+退出 1 —— 2026-11-22 第一次发布就是这么被预检的退出码 5 拦在启动前的；
+`--stdin` 本身就只收 y4m。**`XCOLORRANGE=FULL` 不能省**：
 源像素是 0–255 全范围，不写就被当成 Limited 打标，解码端会拉伸对比度，
 白底会发灰。输出必须落到真文件（`mkstemp`），stdout 不能当图片收；拿到
 字节先验 `[4:12] == b"ftypavif"` 再返回，编码失败一律抛 `EncoderUnavailable`

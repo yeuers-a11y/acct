@@ -101,8 +101,9 @@ def check_encoder() -> str | None:
         out = os.path.join(tmp, "probe.avif")
         try:
             proc = subprocess.run(
-                [exe, "--stdin", "--input-format", "y4m", "-c", "aom",
-                 "-q", "70", "-s", "10", out],
+                # ``--stdin`` 只收 y4m，**不加 ``--input-format``**：Debian
+                # libavif 1.2.1 没有那个选项（见 print_pages._avif_bytes）。
+                [exe, "--stdin", "-c", "aom", "-q", "70", "-s", "10", out],
                 input=probe, capture_output=True, timeout=30)
         except (OSError, subprocess.TimeoutExpired) as exc:
             return f"avifenc 冒烟编码失败：{exc}"
