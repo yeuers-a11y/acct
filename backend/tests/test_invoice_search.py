@@ -381,7 +381,7 @@ def test_查看给出这张票的原件(client, db, book, auth, tmp_path, monkey
     # 那个 URL 要真的能取到图（否则界面上就是一张裂图）。
     image = client.get(page["url"])
     assert image.status_code == 200, image.text
-    assert image.headers["content-type"] == "image/png"
+    assert image.headers["content-type"] == "image/avif"
 
 
 def test_分页票的几页都给(db, book, tmp_path, monkeypatch):

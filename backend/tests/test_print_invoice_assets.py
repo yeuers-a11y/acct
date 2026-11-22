@@ -1,14 +1,14 @@
 """发票原件图片端点（``/api/print/invoices/…``）。
 
 **为什么要有这个端点。** 2026-11-01 之前，发票原件图是
-``data:image/png;base64,…`` 内联在打印页的 HTML 里 —— 17 张票就是
+``data:image/png;base64,…`` 内联在打印页的 HTML 里（历史）—— 17 张票就是
 3.6 MB 的 HTML 字符串，源站只有 5 Mbps 出网，切一次打印开关就要重拉
 整份（实测约 5.8 秒）。现在打印页里放的是一个**内容寻址的独立 URL**，
 图片流量交给浏览器缓存与阿里云 ESA 边缘缓存接管。
 
 盯的是四件事：
 
-1. **拿到图**：URL 对得上 → 200 + ``image/png`` + 可缓存的头；
+1. **拿到图**：URL 对得上 → 200 + ``image/avif`` + 可缓存的头；
 2. **URL 对不上就 404**：不发「摘要随便给、内容永远是当前这份」的响应 ——
    那样「同一个 URL 的字节永远不变」的前提就失效了；
 3. **错误不可缓存**：404 被边缘缓存住 = 那张图补上来之前一直取不到，
@@ -84,7 +84,7 @@ def _url_for(batch, page_index: int) -> str:
 
 
 def test_能取到图片且带可缓存的头(client, db, book, store):
-    """200 + ``image/png`` + ``public, max-age=31536000, immutable``。
+    """200 + ``image/avif`` + ``public, max-age=31536000, immutable``。
 
     **必须有可缓存的头**：边缘缓存靠它决定「这条要不要存」。
     没有它 = 图片流量每次都回源 = 这次改造白做（而且不报错）。
@@ -94,9 +94,9 @@ def test_能取到图片且带可缓存的头(client, db, book, store):
 
     r = client.get(url)
     assert r.status_code == 200, r.text
-    assert r.headers["content-type"] == "image/png"
+    assert r.headers["content-type"] == "image/avif"
     assert r.headers["cache-control"] == "public, max-age=31536000, immutable"
-    assert r.content[:8] == b"\x89PNG\r\n\x1a\n"
+    assert r.content[4:12] == b"ftypavif"
 
 
 def test_不需要鉴权(client, db, book, store):
@@ -119,7 +119,7 @@ def test_摘要对不上就404且不可缓存(client, db, book, store):
     """
     batch = _batch(db, book, store)
     url = _url_for(batch, 0)
-    wrong = url[:-len(".png")] + "0" * 16 + ".png"
+    wrong = url[:-len(".avif")] + "0" * 16 + ".avif"
     if wrong == url:                       # 极小概率撞上同一个摘要
         pytest.skip("摘要碰巧相同")
 
@@ -132,12 +132,12 @@ def test_摘要对不上就404且不可缓存(client, db, book, store):
 def test_批次不存在或页码越界都404且不可缓存(client, db, book, store):
     batch = _batch(db, book, store)
 
-    missing = client.get("/api/print/invoices/999999/0.0123456789abcdef.png")
+    missing = client.get("/api/print/invoices/999999/0.0123456789abcdef.avif")
     assert missing.status_code == 404
     assert missing.headers["cache-control"] == "no-store"
 
     out_of_range = client.get(
-        f"/api/print/invoices/{batch.id}/99.0123456789abcdef.png")
+        f"/api/print/invoices/{batch.id}/99.0123456789abcdef.avif")
     assert out_of_range.status_code == 404
     assert out_of_range.headers["cache-control"] == "no-store"
 
@@ -145,7 +145,8 @@ def test_批次不存在或页码越界都404且不可缓存(client, db, book, s
 def test_文件名形状不对就404(client, db, book, store):
     """**白名单而不是「过滤非法字符」**：形状不对的根本进不来。"""
     batch = _batch(db, book, store)
-    for name in ("0.png", "0.abc.png", "0.0123456789abcdef.svg", "..%2Fetc.png"):
+    for name in ("0.avif", "0.abc.avif", "0.0123456789abcdef.png",
+                 "0.0123456789abcdef.svg", "..%2Fetc.png"):
         r = client.get(f"/api/print/invoices/{batch.id}/{name}")
         assert r.status_code == 404, (name, r.text)
         assert r.headers["cache-control"] == "no-store"
@@ -170,7 +171,7 @@ def test_同一页的URL稳定而内容变则URL变(client, db, book, store):
 def test_摘要取原件PDF字节(client, db, book, store):
     """**摘要取的是原件 PDF 的字节**（2026-11-22 起）。
 
-    改之前摘要取渲染出来的 PNG —— 为了让打印页拿到摘要，每一页都得先按
+    改之前摘要取渲染出来的图片字节 —— 为了让打印页拿到摘要，每一页都得先按
     300 DPI 栅格化；星悦荟 2026-06 的 162 张发票页光这一步就 7.1 秒。
     现在打印页只读原件、算摘要，渲染推迟到图片被真正请求时。
 
@@ -183,7 +184,7 @@ def test_摘要取原件PDF字节(client, db, book, store):
     batch = _batch(db, book, store)
     url = _url_for(batch, 0)
     path = storage.path_for(batch.file_path)
-    assert f".{print_pages.file_digest(path)}.png" in url
+    assert f".{print_pages.file_digest(path)}.avif" in url
 
     r = client.get(url)
     assert r.status_code == 200
@@ -192,11 +193,11 @@ def test_摘要取原件PDF字节(client, db, book, store):
 def test_渲染期间不占着数据库连接(client, db, book, store, monkeypatch):
     """**渲染之前必须把连接还回去**（2026-11-12）。
 
-    渲染是 300 DPI 栅格化 + PNG 编码，几十毫秒起步；而且
+    渲染是 300 DPI 栅格化 + AVIF 编码，几百毫秒起步（跨进程还限 1 路）；而且
     ``print_pages._render_lock`` 是**进程级**的 —— 一个进程同时只渲染一页，
     排队的请求**攥着连接干等**。
 
-    一次多页打印会让几十上百个 PNG 请求同时在飞，它们占着每进程只有
+    一次多页打印会让几十上百个图片请求同时在飞，它们占着每进程只有
     ``DB_POOL_SIZE + DB_POOL_MAX_OVERFLOW``（4 + 3 = 7）条的连接池，
     **别的正常接口**（记账、查账）就排队超时 —— 症状是「打印一下，
     别的页面转圈」。
@@ -254,12 +255,12 @@ def test_打印页里的图片URL就是这个端点(client, auth, book, periods,
     assert r.status_code == 200, r.text
     srcs = re.findall(r'<img src="([^"]+)"', r.text)
     assert srcs, "打印页里没有图片"
-    assert "data:image/png;base64," not in r.text
+    assert "data:image/" not in r.text
     for src in srcs:
         assert src.startswith("/api/print/invoices/")
         image = client.get(src)
         assert image.status_code == 200, (src, image.text)
-        assert image.headers["content-type"] == "image/png"
+        assert image.headers["content-type"] == "image/avif"
 
 
 def test_同一批次的上百张图只查一次库(client, db, book, store, monkeypatch):
@@ -302,7 +303,7 @@ def test_同一批次的上百张图只查一次库(client, db, book, store, mon
 def test_换渲染版本就换URL(client, db, book, store, monkeypatch):
     """**渲染口径变了，URL 必须跟着变**（2026-11-22）。
 
-    摘要现在取原件 PDF 字节，PNG 是怎么渲出来的只由 ``_RENDER_SEED`` 承担：
+    摘要现在取原件 PDF 字节，图是怎么渲出来的只由 ``_RENDER_SEED`` 承担：
     DPI、版本号、PDFium 与 zlib 的版本。它一变而 URL 不变，边缘就会把旧参数
     渲染的图按 ``immutable`` 钉一年，而且不报错。
     """
@@ -319,7 +320,7 @@ def test_换渲染版本就换URL(client, db, book, store, monkeypatch):
     after = print_pages.file_digest(path)
 
     assert after != before, "换了渲染版本 URL 却没变 —— 边缘会一年发旧图"
-    assert f".{after}.png" in _url_for(batch, 0)
+    assert f".{after}.avif" in _url_for(batch, 0)
 
 
 def test_渲染期间原件被换掉就404_不发旧图(client, db, book, store, monkeypatch):

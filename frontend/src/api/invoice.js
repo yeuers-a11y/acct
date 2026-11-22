@@ -94,8 +94,8 @@ export const searchRecords = (bookId, params) =>
 /**
  * 这张发票的**原件**（它在那份批次 PDF 里的那几页，渲染成图片）。
  *
- * **不进查询缓存**：一份原件是上百 KB 的 PNG data URI，缓存它占的是内存，
- * 换来的却只是「同一张票再看一次不用重新渲染」—— 而那个渲染只要几百毫秒。
+ * **不进查询缓存**：返回的是一组图片 URL（AVIF，2026-11-22 前是 PNG data URI），
+ * 缓存 JSON 换来的只是「同一张票再看一次不用重新要一遍」—— 而那个请求很轻。
  */
 export const getOriginal = (bookId, recordId) =>
   http.get(`/books/${bookId}/invoices/records/${recordId}/original`, { skipCache: true }).then(r => r.data)

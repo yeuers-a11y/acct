@@ -30,9 +30,10 @@ startup 里，意味着每次闸门拦人，生产出来的都是「一个端口
 
 **退出码**（systemd 只关心非零，但分开是为了让人一眼看出是哪一类）::
 
-    0  schema 与数据库都没问题，可以起
+    0  schema、数据库与编码器都没问题，可以起
     3  schema 版本对不上 —— 要跑 alembic upgrade head（或 stamp，见报错文案）
     4  数据库连不上 —— 查数据库进程/网络/连接串，不是代码的问题
+    5  发票页编码器（avifenc）不可用 —— 装 libavif-bin
     1  其它（预检本身坏了，比如 migrations 目录没跟着代码走）
 
 **它不执行任何 DDL。** 理由与 ``schema_version.py`` 的模块注释一致：建表改表
@@ -41,7 +42,11 @@ startup 里，意味着每次闸门拦人，生产出来的都是「一个端口
 """
 from __future__ import annotations
 
+import os
+import shutil
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -50,6 +55,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 EXIT_OK = 0
 EXIT_SCHEMA = 3
 EXIT_DB = 4
+EXIT_ENCODER = 5
 EXIT_OTHER = 1
 
 
@@ -67,9 +73,62 @@ def _safe_url(raw: str) -> str:
         return "（连接串无法解析）"
 
 
+def check_encoder() -> str | None:
+    """发票页编码器可用吗？可以返回 None，否则返回一行给运维看的原因。
+
+    **为什么也要在启动前拦**：缺 avifenc 时服务照常起来，图片端点把
+    ``EncoderUnavailable`` 记成 500，预热每小时只留一条 warning ——
+    用户看到的是「发票原件加载不出来」。闸门放在这里（systemd 的
+    ``ExecStartPre`` 与 ``deploy.sh`` 调的是同一个入口），缺包就是一条
+    看得懂的启动失败，现网那份旧代码一秒都不用停。
+
+    顺带做一次 2×2 的冒烟编码：``--stdin``、Cmono y4m、aom 编码器这三样
+    缺任何一个，Debian 包装对了但功能不对的情况也能在这里就露出来。
+    """
+    exe = shutil.which("avifenc")
+    if exe is None:
+        return "找不到 avifenc —— 装 libavif-bin（apt-get install -y libavif-bin）"
+    try:
+        version = subprocess.run([exe, "--version"], capture_output=True,
+                                 text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return f"avifenc 跑不起来：{exc}"
+    if version.returncode != 0:
+        return f"avifenc --version 退出码 {version.returncode}"
+    probe = (b"YUV4MPEG2 W2 H2 F25:1 Ip A1:1 Cmono XCOLORRANGE=FULL\nFRAME\n"
+             + bytes([0, 128, 255, 64]))
+    with tempfile.TemporaryDirectory() as tmp:
+        out = os.path.join(tmp, "probe.avif")
+        try:
+            proc = subprocess.run(
+                [exe, "--stdin", "--input-format", "y4m", "-c", "aom",
+                 "-q", "70", "-s", "10", out],
+                input=probe, capture_output=True, timeout=30)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return f"avifenc 冒烟编码失败：{exc}"
+        if proc.returncode != 0:
+            return ("avifenc 冒烟编码失败（退出码 "
+                    f"{proc.returncode}）：{proc.stderr.decode('utf-8', 'replace')[:200]}")
+        with open(out, "rb") as handle:
+            head = handle.read(12)
+    if head[4:12] != b"ftypavif":
+        return "avifenc 的输出不是 AVIF —— 这个 libavif 可能没编进 aom"
+    return None
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     quiet = "--quiet" in argv
+
+    encoder_error = check_encoder()
+    if encoder_error is not None:
+        print("✗ 发票页编码器不可用，服务**不能起**：", file=sys.stderr)
+        print(f"  {encoder_error}", file=sys.stderr)
+        print("  发票页要靠它编 AVIF；缺了它，打印与原件预览都会是一张裂图。",
+              file=sys.stderr)
+        return EXIT_ENCODER
+    if not quiet:
+        print("  ✓ avifenc 就绪")
 
     from app.core.config import settings
     from app.core.schema_version import SchemaVersionError, assert_schema_ready

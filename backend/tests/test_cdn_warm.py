@@ -45,19 +45,20 @@ def _voucher(make_voucher):
                         cr=[("5001", 100, "第一笔")], posted=True)
 
 
-def test_只预热参与打印的发票页(periods, make_voucher, db, book, store):
-    """口径是 ``voucher_id IS NOT NULL`` —— 没配凭证的票不进预热集。"""
+def test_所有上传的发票页都预热(periods, make_voucher, db, book, store):
+    """口径是「上传过就是资源」—— 没配凭证的票也要传（用户 2026-11-22）。"""
     voucher = _voucher(make_voucher)
     linked = _batch(db, book, store, [(0, 2, voucher), (5, 1, None)])
 
     keys = [asset.key for asset in warm_mod.image_assets(db)]
 
-    # page_span=2 ⇒ 第 0、1 两页；page_index=5 那张没配凭证，不进集合。
-    assert len(keys) == 2
+    # page_span=2 ⇒ 第 0、1 两页；page_index=5 那张没配凭证，**照样进集合**。
+    assert len(keys) == 3
     assert keys[0].startswith(f"{warm_mod.INVOICE_PREFIX}/{linked.id}/0.")
     assert keys[1].startswith(f"{warm_mod.INVOICE_PREFIX}/{linked.id}/1.")
+    assert keys[2].startswith(f"{warm_mod.INVOICE_PREFIX}/{linked.id}/5.")
     # **键就是 URL 路径**（去掉开头的 /）—— CDN 拿路径当对象键取。
-    assert keys[0].endswith(".png")
+    assert keys[0].endswith(".avif")
     assert "//" not in keys[0]
 
 
@@ -94,14 +95,14 @@ def test_只传桶里没有的那些(monkeypatch, periods, make_voucher, db, boo
                         lambda bucket, key, data, headers=None:
                         uploaded.append((key, data, headers or {})) or "etag")
     monkeypatch.setattr(warm_mod, "page_bytes",
-                        lambda path, index: (b"PNG-" + str(index).encode(), 1, 1))
+                        lambda path, index: (b"AVIF-" + str(index).encode(), 1, 1))
 
     stats = warm_mod.warm(db)
 
     assert stats["missing"] == 1 and stats["uploaded"] == 1
     assert [key for key, _data, _h in uploaded] == [assets[1].key]
     headers = uploaded[0][2]
-    assert headers["Content-Type"] == "image/png"
+    assert headers["Content-Type"] == "image/avif"
     # 内容寻址 ⇒ 真不可变，跟 nginx 那边同一套口径。
     assert headers["Cache-Control"] == warm_mod.IMMUTABLE_HEADERS["Cache-Control"]
 
@@ -148,10 +149,77 @@ def test_原件在摘要与渲染之间被替换就不传(monkeypatch, tmp_path)
     """
     path = tmp_path / "batch_1.pdf"
     path.write_bytes(b"old")
-    asset = warm_mod.PrintAsset(key="api/print/invoices/1/0.abc.png",
+    asset = warm_mod.PrintAsset(key="api/print/invoices/1/0.abc.avif",
                                 page=(path, 0), stamp=warm_mod._stamp(path))
 
     path.write_bytes(b"new content")          # 重导入：同一路径换内容
-    monkeypatch.setattr(warm_mod, "page_bytes", lambda p, i: (b"png", 1, 1))
+    monkeypatch.setattr(warm_mod, "page_bytes", lambda p, i: (b"avif", 1, 1))
 
     assert asset.read() is None
+
+
+def test_发票页的ContentType是avif而不是png():
+    """键本身以 ``.avif`` 结尾，Content-Type 必须照键走。
+
+    照 ``path`` 拼扩展名的那一版会得到 ``image/avif.png`` ⇒ mimetypes 猜成
+    ``image/png``；nginx 给这个前缀加了 ``nosniff``，浏览器拿到声明为 PNG 的
+    AVIF **不显示也不报错**，页面只是少张图。发票页没有 ``path``，正是这条。
+    """
+    asset = warm_mod.PrintAsset(key=f"{warm_mod.INVOICE_PREFIX}/1/0.0123456789abcdef.avif")
+    assert asset.content_type() == "image/avif"
+
+
+def test_按批次预编码只取这一批(periods, make_voucher, db, book, store):
+    """导入后预编码只做刚进来的那一批 —— 别把别的批次的页也重算一遍。
+
+    那一批的 ``voucher_id`` 还全是 None，所以这条同时钉住「不挑有没有凭证」。
+    """
+    _batch(db, book, store, [(0, 2, None)])
+    other = _batch(db, book, store, [(9, 1, None)])
+
+    keys = [asset.key for asset in warm_mod.image_assets(db, other.id)]
+    assert [key.rsplit("/", 1)[-1].split(".")[0] for key in keys] == ["9"]
+    assert all(f"/{other.id}/" in key for key in keys)
+
+
+def _ready_oss(monkeypatch, put):
+    """把「OSS 就绪 + 桶能开 + 能写」换成一个假的，只留上传逻辑本身。"""
+    from app.backup import config as backup_config
+
+    monkeypatch.setattr(settings, "print_asset_base", "https://cdn.xins.live")
+    monkeypatch.setattr(backup_config, "require_ready", lambda db: None)
+    monkeypatch.setattr(warm_mod, "oss_config", lambda db: object())
+    monkeypatch.setattr(oss_mod, "oss_bucket", lambda cfg, **kw: _ctx(object()))
+    monkeypatch.setattr(oss_mod, "put_bytes", put)
+
+
+def test_导入后整批编码上传不看凭证(monkeypatch, periods, db, book, store):
+    """上传的发票**哪怕一张凭证都没生成**，也要编成 AVIF 进 OSS。
+
+    用户 2026-11-22 的硬要求；那一批的 ``voucher_id`` 此刻全是 None。
+    """
+    batch = _batch(db, book, store, [(0, 2, None), (5, 1, None)])
+    uploaded: list[tuple[str, bytes, dict]] = []
+    _ready_oss(monkeypatch, lambda bucket, key, data, headers=None:
+               uploaded.append((key, data, headers or {})) or "etag")
+    monkeypatch.setattr(warm_mod, "page_bytes", lambda p, i: (b"AVIF-x", 1, 1))
+
+    warm_mod.preencode_batch(batch.id)
+
+    assert [key.rsplit("/", 1)[-1].split(".")[0] for key, _d, _h in uploaded] == [
+        "0", "1", "5"]
+    assert all(key.endswith(".avif") for key, _d, _h in uploaded)
+    assert all(headers["Content-Type"] == "image/avif"
+               for _k, _d, headers in uploaded)
+
+
+def test_预编码失败不动导入状态(monkeypatch, periods, db, book, store):
+    """上传炸了只记日志 —— 批次状态、异常都不该漏给导入那条路。"""
+    batch = _batch(db, book, store, [(0, 1, None)])
+    _ready_oss(monkeypatch, lambda *a, **kw: (_ for _ in ()).throw(OSError("桶没了")))
+    monkeypatch.setattr(warm_mod, "page_bytes", lambda p, i: (b"AVIF-x", 1, 1))
+
+    warm_mod.preencode_batch(batch.id)          # 不抛
+
+    db.refresh(batch)
+    assert batch.status == "COMMITTED"

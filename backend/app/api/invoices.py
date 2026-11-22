@@ -256,6 +256,11 @@ def upload_invoice_batch(request: Request, background: BackgroundTasks,
         # 响应先返回，合并 + 解析都在本进程的后台任务里跑。前端只轮询批次状态；
         # 耗时的合并 PDF / OCR / 文字提取都不再占着这个请求。
         background.add_task(service.process_batch, batch.id)
+        # **解析完顺手把这一批的发票页编码并传进 OSS**：首次打印走 CDN 命中，
+        # 不用等每小时 :23 的预热。两个后台任务顺序执行；预编码只读库、自己
+        # 开会话，失败只记日志（见 ``app.cdn.warm.preencode_batch``）。
+        from app.cdn.warm import preencode_batch
+        background.add_task(preencode_batch, batch.id)
     except UploadTooLarge as exc:
         db.rollback()
         raise HTTPException(413, str(exc)) from exc

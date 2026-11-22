@@ -129,7 +129,7 @@ def test_没开开关时不添发票页(client, auth, book, periods, make_vouche
     voucher = _voucher(make_voucher)
     _invoice_for(db, book, voucher, store)
     html = _print(client, auth, book, periods[1].id)
-    assert "data:image/png;base64," not in html
+    assert "data:image/" not in html
     assert "/api/print/invoices/" not in html
     assert '<div class="invoice-page">' not in html
 
@@ -158,7 +158,7 @@ def test_没有发票的凭证不添页(client, auth, book, periods, make_vouche
     """手工记的凭证没有发票，一张页都不该多。"""
     _voucher(make_voucher)
     html = _print(client, auth, book, periods[1].id, print_invoices="true")
-    assert "data:image/png;base64," not in html
+    assert "data:image/" not in html
     assert "/api/print/invoices/" not in html
 
 
@@ -245,7 +245,7 @@ def test_生成打印页不栅格化发票图(client, auth, book, periods, make_
     def boom(*args, **kwargs):
         raise AssertionError("生成打印页时栅格化了发票图 —— 预览又要几秒钟")
 
-    monkeypatch.setattr(print_pages, "_render_page_png", boom)
+    monkeypatch.setattr(print_pages, "_render_page_avif", boom)
     html = _print(client, auth, book, periods[1].id,
                   template_id=_template(client, auth, book), print_invoices="true")
     assert "/api/print/invoices/" in html
@@ -262,40 +262,56 @@ def test_打印页放图片URL而不是内联base64(client, auth, book, periods,
     html = _print(client, auth, book, periods[1].id,
                   template_id=_template(client, auth, book), print_invoices="true")
     assert "/api/print/invoices/" in html
-    assert "data:image/png;base64," not in html
+    assert "data:image/" not in html
 
 
-def test_发票页是灰度但分辨率一点没降(db, book, store):
-    """**灰度渲染**（2026-11-01，用户：「打印发票不需要颜色，可以灰度渲染，
-    只要能节省渲染时间」）。
+def test_发票页是单通道灰度且保持300DPI(db, book, store, monkeypatch):
+    """**灰度 + 300 DPI**（2026-11-01 的决定，2026-11-22 换成 AVIF 后不变）。
 
     盯两件事，缺一不可：
 
-    1. **省的是颜色，不是清晰度** —— PNG 头里的颜色类型必须是 0（8 位灰度），
-       而宽高仍要按 300 DPI 算（210 mm 宽的票 ≈ 2480 px）。
+    1. **省的是颜色，不是清晰度** —— 喂给编码器的必须是**单通道**像素
+       （每行恰好 ``width`` 字节），宽高仍按 300 DPI 算（210 mm 宽的票 ≈ 2480 px）。
        只盯着「变小了」会漏掉「小到看不清了」这种更糟的改法。
-    2. **不许悄悄回到真彩** —— 真彩那一版是 24 位（颜色类型 2），
-       数据量 3 倍、编码慢一截；改回去等于把这次优化白做。
-    """
-    import struct
+    2. **不许悄悄回到真彩** —— 真彩每行是 3 倍字节，编码也慢一截。
 
+    AVIF 没有 PNG 的 IHDR 可查，所以这条拦在编码入口上；产物本身是不是
+    AVIF 由 ``test_发票页编码出来是AVIF`` 盯。
+    """
+    import math
+
+    import app.invoice.print_pages as print_pages
     from app.invoice.print_pages import PAGE_DPI, page_bytes
 
+    seen = {}
+
+    def record(width, height, rows):
+        seen.update(width=width, height=height, row_len=len(rows[0]))
+        return b"\x00\x00\x00\x18ftypavif" + b"\x00" * 16
+
+    monkeypatch.setattr(print_pages, "_avif_bytes", record)
     path = store / "batch_1.pdf"
     store.mkdir(parents=True, exist_ok=True)
     _test_pdf(path, [(210, 140)])
     raw, width, height = page_bytes(path, 0)
-    assert raw[:8] == b"\x89PNG\r\n\x1a\n", "原件要给的是 PNG"
-    # IHDR：宽(4) 高(4) 位深(1) 颜色类型(1)
-    png_w, png_h, depth, color_type = struct.unpack(">IIBB", raw[16:26])
-    assert color_type == 0, f"发票页应当是 8 位灰度（颜色类型 0），现在是 {color_type}"
-    assert depth == 8, f"位深应当是 8，现在是 {depth}"
-    assert (png_w, png_h) == (width, height)
+    assert raw[4:12] == b"ftypavif", "原件要给的是 AVIF"
+    assert seen["row_len"] == seen["width"], "每行应当是紧凑的单通道（灰度）像素"
+    assert (seen["width"], seen["height"]) == (width, height)
     # 210 mm 宽的票，300 DPI 下应当是 210/25.4*300 ≈ 2480 px
     # （PDFium 是**向上取整**的：595.28 pt × 300/72 = 2480.3 → 2481 px）
-    import math
-    assert png_w == math.ceil(210 / 25.4 * 72 * PAGE_DPI / 72), (png_w, PAGE_DPI)
-    assert png_h == math.ceil(140 / 25.4 * 72 * PAGE_DPI / 72), (png_h, PAGE_DPI)
+    assert seen["width"] == math.ceil(210 / 25.4 * 72 * PAGE_DPI / 72), (seen["width"], PAGE_DPI)
+    assert seen["height"] == math.ceil(140 / 25.4 * 72 * PAGE_DPI / 72), (seen["height"], PAGE_DPI)
+
+
+def test_发票页编码出来是AVIF(store):
+    """真的调一次 avifenc：产物必须是 AVIF 容器。"""
+    from app.invoice.print_pages import page_bytes
+
+    path = store / "batch_avif.pdf"
+    store.mkdir(parents=True, exist_ok=True)
+    _test_pdf(path, [(210, 140)])
+    raw, _width, _height = page_bytes(path, 0)
+    assert raw[4:12] == b"ftypavif"
 
 
 def test_凭证与发票统一配对而不预留空格(client, auth, book, periods,
@@ -399,7 +415,7 @@ def test_同一批次只打开一次原件且不栅格化(tmp_path, monkeypatch)
     _test_pdf(path, ((210, 140), (210, 160)))
     monkeypatch.setattr(settings, "invoice_storage_dir", str(tmp_path))
     opens, renders = [], []
-    real_open, real_render = p.pdfium.PdfDocument, p._render_page_png
+    real_open, real_render = p.pdfium.PdfDocument, p._render_page_avif
 
     def opened(*args, **kwargs):
         opens.append(args[0])
@@ -410,7 +426,7 @@ def test_同一批次只打开一次原件且不栅格化(tmp_path, monkeypatch)
         return real_render(*args)
 
     monkeypatch.setattr(p.pdfium, "PdfDocument", opened)
-    monkeypatch.setattr(p, "_render_page_png", rendered)
+    monkeypatch.setattr(p, "_render_page_avif", rendered)
     refs = {n + 1: [p.InvoicePage(n + 1, 1, path.name, n, 1)] for n in range(2)}
     first = p.invoice_pages_html(refs)
     assert len(opens) == 1
@@ -465,16 +481,16 @@ def test_渲染期间原件被换掉时不把旧图记进缓存(tmp_path, monkey
     _test_pdf(path, ((210, 140),), "before")
     monkeypatch.setattr(p, "_cache", OrderedDict())
     monkeypatch.setattr(p, "_cache_bytes", 0)
-    real = p._render_page_png
+    real = p._render_page_avif
 
     def render_then_replace(document, page_index):
         rendered = real(document, page_index)
         _test_pdf(path, ((210, 140),), "after")   # 渲染完、记账前把原件换掉
         return rendered
 
-    monkeypatch.setattr(p, "_render_page_png", render_then_replace)
+    monkeypatch.setattr(p, "_render_page_avif", render_then_replace)
     data, _width, _height = p.page_bytes(path, 0)
-    assert data[:8] == b"\x89PNG\r\n\x1a\n"
+    assert data[4:12] == b"ftypavif"
     assert not p._cache, "原件换了，还把这一份记进了新文件的缓存键"
 
 

@@ -428,9 +428,9 @@ ssh -i ~/.ssh/<你的私钥> root@43.138.178.174 \
 
 ```bash
 # 第一次应当是 MISS，第二次应当是 HIT
-curl -sI 'https://acct.xins.live/api/print/invoices/<批次>/<页码>.<摘要>.png' \
+curl -sI 'https://acct.xins.live/api/print/invoices/<批次>/<页码>.<摘要>.avif' \
   | grep -i 'x-site-cache-status\|cache-control'
-curl -sI 'https://acct.xins.live/api/print/invoices/<批次>/<页码>.<摘要>.png' \
+curl -sI 'https://acct.xins.live/api/print/invoices/<批次>/<页码>.<摘要>.avif' \
   | grep -i 'x-site-cache-status\|cache-control'
 ```
 
@@ -447,6 +447,9 @@ curl -sI 'https://acct.xins.live/api/print/invoices/<批次>/<页码>.<摘要>.p
 - `/api/print/fonts/**`、`/api/print/invoices/**`：**透传**应用层给的
   `Cache-Control`（200 → `public…immutable`；错误 → `no-store`）。
   发票图片那条 nginx **不藏也不加** `Cache-Control` —— 语义只在应用层一处。
+- 发票页是 **AVIF**（2026-11-22 起，`Content-Type: image/avif`）。对象键带
+  `.avif` 后缀、OSS 上的 `Content-Type` 也是 `image/avif` —— 两处都别写成
+  `image/png`：浏览器拿到声明错格式的字节，在 `nosniff` 下**不显示也不报错**。
 - `/api/books/**.xlsx`（导出）：源站显式 `no-store`（**导出的是按登录用户
   区分的账目数据**）。
 - `/downloads/**`：桌面端安装包，路径带 32 位随机串（能力 URL、每次换产物

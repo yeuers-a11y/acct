@@ -473,7 +473,7 @@ def check_structure(conf: Path) -> None:
     # ``/api/print/fonts/`` 与 ``/api/print/invoices/`` 下面发的是
     # **静态资源** —— 全站一份，跟登录用户无关；而且 URL 里带着
     # **版本号/内容摘要**（``/api/print/fonts/v/<版本>/…``、
-    # ``/api/print/invoices/<批次>/<页码>.<摘要>.png``），
+    # ``/api/print/invoices/<批次>/<页码>.<摘要>.avif``），
     # 同一个 URL 的字节永远不变，所以可以 immutable 缓存一年。
     # 「/api/* 一律 no-store」那条规矩防的是「按登录用户区分的接口响应被
     # CDN/浏览器缓存住、串给别的用户」—— 这两个不是那种响应。
