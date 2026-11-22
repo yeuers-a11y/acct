@@ -211,6 +211,44 @@ def test_提交后写入凭证(db, book, admin_user):
     assert all(v.status == "UNPOSTED" for v in rows)
 
 
+def test_同一期间的凭证只查一次会计期间(db, book, admin_user):
+    """一张凭证一次期间查询，导入几百张就是几百次多余的 SELECT。
+
+    期间是按 (年, 月) 定位的 —— 同一批导入里的凭证号满月不变，
+    所以期间按月缓存一次就够（生产实测 293 张的导入里，这一项占 0.3~0.4s）。
+
+    **这条钉住的是查询次数，不是实现**：将来有人把缓存去掉、改成每张一查，
+    这里的次数会跟着涨。
+    """
+    import sqlalchemy
+
+    rows = []
+    for day in range(1, 13):
+        rows.append([f"2026-03-{day:02d}", f"记-{day}", "收租金", "1001", 1000, 0])
+        rows.append([None, None, "收租金", "5001", 0, 1000])
+    data = _xlsx(["日期", "凭证号", "摘要", "科目编码", "借方", "贷方"], rows)
+    batch = stage(db, book.id, admin_user, "导入.xlsx", data)
+    db.refresh(batch)
+
+    seen: list[str] = []
+
+    def _watch(conn, cursor, statement, parameters, context, executemany):
+        if "FROM period" in statement:
+            seen.append(statement)
+
+    engine = db.get_bind()
+    sqlalchemy.event.listen(engine, "before_cursor_execute", _watch)
+    try:
+        r = commit(db, batch, admin_user)
+    finally:
+        sqlalchemy.event.remove(engine, "before_cursor_execute", _watch)
+
+    assert r["ok"] is True and r["created"] == 12
+    # 12 张凭证只发出个位数的期间查询（导入循环按月缓存 + 提交后的体检各一次）。
+    # 去掉缓存就会变成 24 次。
+    assert len(seen) <= 4, seen
+
+
 def test_重复提交被拒(db, book, admin_user):
     data = _xlsx(["日期", "凭证号", "摘要", "科目编码", "借方", "贷方"], _good_rows())
     batch = stage(db, book.id, admin_user, "导入.xlsx", data)

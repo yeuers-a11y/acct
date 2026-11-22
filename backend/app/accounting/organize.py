@@ -27,7 +27,7 @@ import re
 from dataclasses import dataclass, field
 from datetime import date
 from decimal import Decimal
-from typing import NamedTuple
+from typing import NamedTuple, Optional
 
 from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
@@ -403,8 +403,32 @@ def is_carry_forward(voucher: Voucher) -> bool:
                for m in _CARRY_FORWARD_MARKERS)
 
 
-def carry_forward_clause():
+def carry_forward_clause(book_id: Optional[int] = None, *,
+                         from_ord: Optional[int] = None,
+                         to_ord: Optional[int] = None):
     """SQL 侧的结转凭证判据 —— 与 :func:`is_carry_forward` 同一套。
+
+    ``book_id`` 只作用于**分录摘要那条子查询**：不传时退回旧行为（全表扫
+    ``entry``）。调用方本来就知道自己在查哪本账，传进来让规划器把
+    ``LIKE '%结转%'`` 限制在本账套的分录上 —— 生产实测热账套 45→26ms、
+    小账套 43→3.5ms。``entry.book_id`` 恒等于所属凭证的 ``book_id``
+    （由 ``fn_entry_sync`` 触发器维护，生产实测 0 行不一致），所以
+    **传错账套会静默少剔或多剔结转凭证**，调用点必须逐一对准。
+
+    ``from_ord`` / ``to_ord`` 再把子查询收窄到**会计期间区间**
+    （``entry.period_ord``，含两端，与外层 ``Period.ord`` 同一套编号）。
+    调用方查的是哪几个月，子查询就只需要看那几个月的分录。
+
+    **凭什么敢按期间收窄。** 一张凭证的所有分录同属一个期间：
+    ``entry.period_ord`` 由 ``fn_entry_sync`` 触发器按凭证的期间回填，
+    凭证换期时另有回填（``db_init.sql`` 的「凭证换期后回填分录冗余列」）。
+    所以外层筛出来的凭证，它的每一条分录都在同一个期间里 —— 子查询按
+    期间收窄不会漏掉它的结转标记。
+
+    **前提是外层确实被期间限住了。** 外层的凭证集合必须是外层期间条件
+    的**子集**（多个过滤条件之间是 AND，日期过滤只会再砍一刀，不会
+    放进新凭证），这时按外层同一套期间编号收窄才等价。查询全账的调用点
+    （``list_periods`` 的标志位）不传这两个参数，行为与从前一致。
 
     **为什么要有 SQL 版。** ``is_carry_forward`` 是 Python 口径，要逐张
     凭证走一遍 ``voucher.entries``。而「把结转凭证从查询里剔掉」这件事
@@ -429,14 +453,16 @@ def carry_forward_clause():
     clauses = [Voucher.source == "CARRY_FORWARD"]
     for marker in CARRY_FORWARD_MARKERS:
         clauses.append(Voucher.remark.like(f"%{marker}%"))
-    clauses.append(
-        Voucher.id.in_(
-            select(Entry.voucher_id).where(
-                or_(*[Entry.summary.like(f"%{marker}%")
-                      for marker in CARRY_FORWARD_MARKERS])
-            )
-        )
-    )
+    summary_match = or_(*[Entry.summary.like(f"%{marker}%")
+                          for marker in CARRY_FORWARD_MARKERS])
+    sub = select(Entry.voucher_id).where(summary_match)
+    if book_id is not None:
+        sub = sub.where(Entry.book_id == book_id)
+    if from_ord is not None:
+        sub = sub.where(Entry.period_ord >= from_ord)
+    if to_ord is not None:
+        sub = sub.where(Entry.period_ord <= to_ord)
+    clauses.append(Voucher.id.in_(sub))
     return or_(*clauses)
 
 

@@ -259,6 +259,13 @@ def _live_workspace(ctx, card_id, only_book=None, with_ledger=True, book_only=Fa
         # Resolve actual Entry IDs through the host's existing read capability.
         # Buckets with indistinguishable voucher-side lines remain non-confirmable.
         local = [e for e in entries if e["book_id"] == bid and cents(e["amount"]) is not None and cents(e["amount"]) > 0]
+        # 按 (凭证, 日期, 金额, 方向) 建一次索引：原来每个桶都要把整个 local
+        # 重扫一遍（桶数 × 本账套分录数），大账套上是平方级 —— 本地实测
+        # 5,000 条分录时这段就要 1.56s，改成查表后 0.002s。
+        local_by_key = defaultdict(list)
+        for e in local:
+            local_by_key[(int(e["voucher_id"]), str(e["voucher_date"]),
+                          cents(e["amount"]), e["direction"])].append(e)
         used_entry_ids = set()
         for start in range(0, len(local), 4000):
             batch = local[start:start + 4000]
@@ -284,9 +291,7 @@ def _live_workspace(ctx, card_id, only_book=None, with_ledger=True, book_only=Fa
                 buckets[(int(entry["voucher_id"]), str(entry["voucher_date"]),
                          cents(entry["amount"]), entry["direction"])].append(entry)
             for key, group in buckets.items():
-                same = [e for e in local
-                        if (int(e["voucher_id"]), str(e["voucher_date"]),
-                            cents(e["amount"]), e["direction"]) == key]
+                same = local_by_key.get(key, [])
                 if len(same) != len(group) or not same:
                     continue
                 if len({e["subject_code"] for e in same}) != 1:
@@ -301,13 +306,17 @@ def _live_workspace(ctx, card_id, only_book=None, with_ledger=True, book_only=Fa
     # Aggregate disjoint registered subject roots once per book. The view shows a
     # single book balance even when that card uses several leaf accounts there.
     combined, projection_members = [], []
+    # 锚点按 (账套, 月份) 建索引：原来每个月 × 每本账都把整份锚点清单扫一遍。
+    anchors_by_book_month = defaultdict(list)
+    for anchor in anchors:
+        anchors_by_book_month[(anchor["book_id"], anchor["month"])].append(anchor)
     for book in visible_books:
         bid = book["id"]
         roots = sorted({m["subject_code"] for m in members if m["book_id"] == bid})
         roots = [code for code in roots if not any(code != other and code.startswith(other) for other in roots)]
         projection_members.append({"book_id": bid, "card_id": int(card_id), "subject_code": "", "enabled": True})
         for month in labels:
-            parts = [a for a in anchors if a["book_id"] == bid and a["month"] == month]
+            parts = anchors_by_book_month.get((bid, month), [])
             row = {"book_id": bid, "subject_code": "", "month": month, "status": "NO_PERIOD"}
             if len(parts) == len(roots) and parts:
                 row.update(status="OK", **{k: money(sum(cents(a[k]) for a in parts)) for k in ("opening", "debit", "credit", "closing")})
@@ -1117,14 +1126,29 @@ def register_workspace(registrar, ctx):
         ctx.audit_write("sharedcard_owner_confirmed")
         return {"ok": True}
 
-    def confirm(card_id: int, payload: dict):
+    def _confirm(card_id: int, payload: dict, model=None):
+        """确认一条核对组。``model`` 已经读好就**复用它**，不再重建一遍工作台。
+
+        **谁会复用**：``link``（MCP 建关联）先读一份工作台来取签名，再调这里 ——
+        原来这里又重建一份，等于同一件事读两遍（那一条路由 2.4s 里有一半在
+        重复读）。复用之后只读一遍。
+
+        **复用之后「来源已变化」还灵不灵**：页面那条路（页面送自己的快照来）
+        **完全没动** —— 仍然是服务器重读一遍、拿页面那份快照逐字段比。变的是
+        MCP 那条路：它的快照本来就是服务器自己刚读出来的（MCP 只送 id），
+        所以那份「两个时点比对」防的是**读与写之间那一秒里**数据变了 ——
+        复用之后这个窗口没有了，代价是：如果真的在那一秒里有人改了凭证，
+        这一组会照当时读到的那份写下去（写进去的快照与校验用的是同一份，
+        所以组内自洽；之后它会被「来源已变化」那条标出来）。
+        """
         # **一组可以跨账套**（1.5.0 起）：一段银行到账对应几本账的凭证时
         # （共享卡被多个账套共用），只要两侧合计相等就成立。
         #
         # 分录快照只当提示用（见 _target_book_hint）：只有单账套时才能拿它
         # 缩小明细账的读取范围；跨账套就按全部账套重算 —— 判定依据始终是
         # 服务器自己读回来的账，不是页面送来的快照。
-        model = _live_workspace(ctx, card_id, only_book=_target_book_hint(payload))
+        if model is None:
+            model = _live_workspace(ctx, card_id, only_book=_target_book_hint(payload))
         if payload.get("group_id") is not None:
             return _top_up(card_id, payload, model)
         tx_map = {t["id"]: t for t in model.get("transactions", [])}
@@ -1222,13 +1246,25 @@ def register_workspace(registrar, ctx):
         # （那份 0.9 MB，一次往返一秒多），直接用这份打补丁。
         return {"id": root_id, "ok": True, "group": _group_view(group)}
 
+    def confirm(card_id: int, payload: dict):
+        """页面那条确认路径：页面送自己的快照来，服务器重读一遍再逐字段比。
+
+        **签名不许改**（宿主按签名重建路由）：要复用工作台模型的是
+        ``link``，走的是内部那个 ``_confirm``。
+        """
+        return _confirm(card_id, payload)
+
     def link(card_id: int, payload: dict):
         """MCP 建立关联：**快照由服务器自己取**，再走页面那条确认路径。
 
         页面送快照是为了防「页面上的旧数据」；MCP 没有那份旧数据 ——
         调用方给的就是当下的 id，服务器读回来就是当下的账。所以这里先读
         一次工作台，把两侧签名按读到的内容填好，剩下的校验（金额、方向、
-        容缺原因、归属冲突、占用）一条不少地交给 ``confirm``。
+        容缺原因、归属冲突、占用）一条不少地交给 ``_confirm``。
+
+        **这一份工作台直接交给 ``_confirm``，不再重建一遍** —— 原来这里
+        读完签名，紧接着确认那条路又把整个工作台重建一次（单账套也是
+        读两遍）。复用之后那条路由少读一遍。
         """
         _require_caps()
         model = _live_workspace(ctx, card_id)
@@ -1244,12 +1280,12 @@ def register_workspace(registrar, ctx):
             _fail("所选银行交易不存在或来源已变化，请重新查询后再连。", 409)
         if any(item is None for item in entries):
             _fail("所选账面分录不存在或来源已变化，请重新查询后再连。", 409)
-        return confirm(card_id, {
+        return _confirm(card_id, {
             "bank": tx_ids, "entries": entry_ids,
             "note": payload.get("note"),
             "bank_snapshot": [_bank_signature(t) for t in bank],
             "entry_snapshot": [_entry_signature(e) for e in entries],
-        })
+        }, model)
 
     def _top_up(card_id: int, payload: dict, model: dict):
         """**容缺组补流水**（2.9.7 起）—— 把新到的流水并回**原来那一组**。

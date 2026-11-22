@@ -216,6 +216,7 @@ class LedgerEngine:
     _book_cache: Book | None = None
     _period_map_cache: dict[int, Period] | None = None
     _ancestor_cache: dict[int, list[int]] | None = None
+    _children_cache: dict[int, list[int]] | None = None
     # 发生额：按「科目范围」分桶缓存，每桶记已算过的最大上界 + 那个上界下的
     # 完整结果 + 各上界下的过滤视图。
     #
@@ -497,6 +498,21 @@ class LedgerEngine:
         self._moves_views[key] = view
         return view
 
+    def _children_map(self) -> dict[int, list[int]]:
+        """科目 id -> 直接下级 id 列表，从 :meth:`_ancestor_map` 的链一次构建。
+
+        ``_expand_scope`` 以前对每个请求科目遍历**全部**科目的祖先链；一张
+        报表要展开 90~150 次，每次都是 O(科目数)。这里把「父 -> 子」建一次
+        （实例级，与 ``_ancestor_cache`` 同一边界），展开就只走子树。
+        """
+        if self._children_cache is None:
+            children: dict[int, list[int]] = {}
+            for sid, chain in (self._ancestor_map() or {}).items():
+                if len(chain) > 1:
+                    children.setdefault(chain[1], []).append(sid)
+            self._children_cache = children
+        return self._children_cache
+
     def _expand_scope(self, subject_ids: list[int]) -> list[int]:
         """把请求的科目集合展开成「它自己和它的所有后代」。
 
@@ -511,9 +527,13 @@ class LedgerEngine:
         """
         want = set(subject_ids)
         out = set(want)
-        for sid, chain in (self._ancestor_map() or {}).items():
-            if sid in want or any(a in want for a in chain):
-                out.add(sid)
+        children = self._children_map()
+        stack = list(want)
+        while stack:
+            for child in children.get(stack.pop(), ()):
+                if child not in out:
+                    out.add(child)
+                    stack.append(child)
         return sorted(out)
 
     def _pick_donor(self, scope: Any, up_to_ord: int
@@ -657,7 +677,14 @@ class LedgerEngine:
         if not self.include_unposted:
             stmt = stmt.where(Voucher.status == "POSTED")
         if self.exclude_carry_forward:
-            stmt = stmt.where(not_(carry_forward_clause()))
+            # 结转判据的子查询按**同一批期间**收窄 —— 外层已经限定
+            # ``period_ord IN ords``，一张凭证的分录又同属一个期间，
+            # 所以按 ``min(ords)..max(ords)`` 看子查询与看全账等价，
+            # 但 LIKE 少扫掉绝大部分分录（见 organize.carry_forward_clause）。
+            stmt = stmt.where(not_(carry_forward_clause(
+                self.book_id,
+                from_ord=min(ords) if ords else None,
+                to_ord=max(ords) if ords else None)))
         if self.exclude_voucher_id:
             stmt = stmt.where(Voucher.id != self.exclude_voucher_id)
 
@@ -711,7 +738,8 @@ class LedgerEngine:
         if not self.include_unposted:
             stmt = stmt.where(Voucher.status == "POSTED")
         if self.exclude_carry_forward:
-            stmt = stmt.where(not_(carry_forward_clause()))
+            stmt = stmt.where(not_(carry_forward_clause(
+                self.book_id, from_ord=period_ord, to_ord=period_ord)))
         stmt = stmt.where(
             tuple_(seq_expr(Voucher.voucher_no), Voucher.id)
             >= tuple_(literal(seq), literal(voucher_id))

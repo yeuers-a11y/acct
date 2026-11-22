@@ -381,6 +381,37 @@ def test_配对能力用宿主那把尺子_并按权限露脸(plugin_env, client
                            json={'codes': ['1002'], 'rows': [rows[0]]}, headers=plain_auth)
     assert response.status_code in (403, 404), response.text
 
+    # **父科目登记、明细记账**（共享卡登记的就是父科目 1002）：
+    # 登记「1002」也要能配到记在「100203」上的分录 —— 前缀口径不是
+    # 「精确等于」，查询改写（先解析成科目 id 再过滤）不能把它丢掉。
+    parent = db.scalar(select(Subject).where(
+        Subject.book_id == book.id, Subject.code == '1002',
+        Subject.year == book.start_year))
+    assert parent is not None
+    parent.is_leaf = False
+    db.flush()
+    child = Subject(book_id=book.id, year=book.start_year, code='100203',
+                    name='银行存款-基本户', parent_id=parent.id,
+                    level=parent.level + 1, category=parent.category,
+                    direction=parent.direction, is_leaf=True,
+                    carry_forward=False, sort_no=1, active=True)
+    db.add(child)
+    db.commit()
+    db.refresh(child)
+    child_voucher = make_voucher('2026-09-20',
+                                 dr=[('100203', '555.00', '子科目上的收款')],
+                                 cr=[('2202', '555.00', '子科目上的挂账')])
+    assert child_voucher is not None
+    response = client.post(path, params={'book_id': book.id},
+                           json={'codes': ['1002'],
+                                 'rows': [{'id': 9, 'tx_date': '2026-09-20',
+                                           'amount': '555.00', 'direction': 'IN'}]},
+                           headers=plain_auth)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert [p['row_id'] for p in body['pairs']] == [9], body
+    assert body['pairs'][0]['voucher_no'] == child_voucher.voucher_no, body
+
 
 def test_导出能力在宿主生成真xlsx_并按权限露脸(plugin_env, client, auth, plain_auth,
                                              plain_user, book, db):

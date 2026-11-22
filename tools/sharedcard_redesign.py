@@ -110,6 +110,11 @@ def build_ledger_line(snapshot, entries, members, books):
     requested = {(m["book_id"], m["subject_code"]) for m in members}
     anchors = [dict(a) for a in anchors if (a["book_id"], a["subject_code"]) in requested]
     issues, bridges, periods, previous_by_book = [], [], [], {}
+    # 分录按 (账套, 期间) 建索引：原来每个月 × 每本账都把整份分录清单
+    # 扫一遍（期间数 × 账套数 × 分录数）。
+    entries_by_book_period = defaultdict(list)
+    for entry in entries:
+        entries_by_book_period[(entry["book_id"], entry["period"])].append(entry)
     for month in sorted({a["month"] for a in anchors}):
         current = [a for a in anchors if a["month"] == month]
         covered, absent, unopened = [], [], []
@@ -132,8 +137,8 @@ def build_ledger_line(snapshot, entries, members, books):
                 issues.append({"kind": "ledger_anchor_invalid", "book_id": book_id, "month": month})
                 previous_by_book[book_id] = {"month": month, "status": "MISSING"}
                 continue
-            items = sorted([e for e in entries if e["book_id"] == book_id
-                            and e["period"] == month and str(e["subject_code"]).startswith(code)],
+            items = sorted([e for e in entries_by_book_period.get((book_id, month), [])
+                            if str(e["subject_code"]).startswith(code)],
                            key=lambda e: (e["voucher_date"], e["voucher_no"], e["line_no"], e["id"]))
             dr = sum(e["amount_cents"] for e in items if e["direction"] == "DEBIT" and e["amount_cents"] is not None)
             cr = sum(e["amount_cents"] for e in items if e["direction"] == "CREDIT" and e["amount_cents"] is not None)
@@ -332,14 +337,22 @@ def build_model(snapshot, card_id=None, allow_empty_bank=False):
                      "amount_cents": cents(entry["amount"]), "amount": money(cents(entry["amount"]))})
         entries.append(item)
     entry_to_transactions = defaultdict(list)
+    # **候选分录按 (期间, 金额, 方向) 建索引**：原来每笔流水都把整份分录
+    # 清单扫一遍（流水数 × 分录数）—— 生产卡 3 是 2,000 × 1,148 ≈ 230 万次，
+    # 单这一段就是工作台 1/7 的时间。索引后与原来逐字等价：命中集合相同，
+    # **顺序也相同**（都按 ``entries`` 的原序）。
+    candidate_index = defaultdict(list)
+    for entry in entries:
+        value = entry["amount_cents"]
+        if value is not None and value > 0:
+            candidate_index[(entry["period"], value, entry["direction"])].append(entry["id"])
     for tx in transactions:
         month = previous_month(tx["tx_date"][:7]) if tx["tx_date"] else ""
         tx["suggested_ledger_month"] = month
-        tx["candidate_entry_ids"] = [e["id"] for e in entries
-            if e["period"] == month and e["amount_cents"] == tx["amount_cents"]
-            and e["amount_cents"] is not None and e["amount_cents"] > 0
-            and ((tx["direction"] == "IN" and e["direction"] == "DEBIT")
-                 or (tx["direction"] == "OUT" and e["direction"] == "CREDIT"))]
+        wanted = ("DEBIT" if tx["direction"] == "IN"
+                  else "CREDIT" if tx["direction"] == "OUT" else None)
+        tx["candidate_entry_ids"] = (candidate_index.get((month, tx["amount_cents"], wanted), [])
+                                     if wanted else [])
         for entry_id in tx["candidate_entry_ids"]:
             entry_to_transactions[entry_id].append(tx["id"])
     for tx in transactions:

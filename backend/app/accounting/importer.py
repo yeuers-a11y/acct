@@ -79,7 +79,7 @@ from sqlalchemy.orm import Session
 
 from app.accounting import amounts, subject_importer
 from app.accounting.audit_helper import log
-from app.accounting.util import is_summary_label, money
+from app.accounting.util import find_period, is_summary_label, money
 from app.core.config import settings
 from app.core.uploads import (RowBudget, UploadTooLarge, check_archive_size,
                               read_upload)
@@ -856,6 +856,28 @@ def _resolve_entries(db: Session, book_id: int, voucher: dict,
     return entries
 
 
+def _period_of(db: Session, book_id: int, day: date, cache: dict):
+    """按 (年, 月) 缓存着查会计期间。
+
+    一次导入几百张凭证，凭证号满月不变 —— 每张都重查一次期间就是几百次
+    多余的 SELECT（生产实测 293 张的导入里，这一项占 0.3~0.4s）。
+
+    **报错一字不变**：查不到期间时 :func:`find_period` 抛的还是原来那句
+    「X 不在本账套的会计期间范围内」，调用方按同一条失败分支处理 ——
+    改缓存不该改出人看得到的字。
+
+    缓存住的是**期间对象**（不是 id）：``validate_new_voucher`` 里的
+    ``db.get(Period, period_id)`` 会命中同一个 session 的 identity map，
+    不再发第二条 SELECT，而 ``locked`` 标志与原来读到的也是同一个对象。
+    """
+    key = (day.year, day.month)
+    period = cache.get(key)
+    if period is None:
+        period = find_period(db, book_id, day)
+        cache[key] = period
+    return period
+
+
 def _tidy_warnings(db: Session, book_id: int, vouchers: list[dict]) -> list[str]:
     """导入后对涉及的期间跑一次「整理就绪」体检，把断号/混用凭证字当场说清（F16）。
 
@@ -864,16 +886,16 @@ def _tidy_warnings(db: Session, book_id: int, vouchers: list[dict]) -> list[str]
     月底结账才炸出来，用户还得自己再点一次「整理凭证」才解得开。
     """
     from app.accounting import organize
-    from app.accounting.util import find_period
 
     periods: dict[int, object] = {}
+    cache: dict[tuple[int, int], object] = {}
     for v in vouchers:
         try:
             day = date.fromisoformat(str(v["voucher_date"])[:10])
         except (TypeError, ValueError):
             continue
         try:
-            period = find_period(db, book_id, day)
+            period = _period_of(db, book_id, day, cache)
         except ValueError:
             continue
         periods[period.id] = period
@@ -901,6 +923,7 @@ def commit(db: Session, batch: ImportBatch, user: SysUser) -> dict:
     created, failed = 0, []
     imported: list[dict] = []
     subjects_by_year: dict[int, dict[str, Subject]] = {}
+    period_cache: dict[tuple[int, int], object] = {}
     for v in batch.payload.get("vouchers", []):
         if not v.get("ok"):
             continue
@@ -910,16 +933,21 @@ def commit(db: Session, batch: ImportBatch, user: SysUser) -> dict:
             failed.append({"line": v["line"], "voucher_no": v.get("voucher_no"), "error": str(exc)})
             continue
         try:
+            day = date.fromisoformat(v["voucher_date"])
+            # 期间**按 (年, 月) 查一次就够**（见 _period_of）：整批凭证里
+            # 同一个月的凭证共用一个期间，没必要一张一查。
+            period = _period_of(db, batch.book_id, day, period_cache)
             svc.create_voucher(
                 db,
                 book_id=batch.book_id,
                 user=user,
-                voucher_date=date.fromisoformat(v["voucher_date"]),
+                voucher_date=day,
                 entries=entries,
                 remark=v.get("remark", ""),
                 attachments=int(v.get("attachments") or 0),
                 source="IMPORT",
                 voucher_no=v.get("voucher_no"),
+                period_id=period.id,
                 commit=False,
             )
             created += 1

@@ -870,7 +870,7 @@ def _filtered_scope(db: Session, book_id: int, *, keyword: Optional[str] = None,
         conds.append(or_(
             Voucher.voucher_no.ilike(like),
             Voucher.remark.ilike(like),
-            Voucher.id.in_(select(Entry.voucher_id).where(Entry.summary.ilike(like))),
+            svc.keyword_entry_exists(book_id, keyword),
         ))
     if min_amount is not None or max_amount is not None:
         # 「金额」筛的是**某一条分录**的金额，不是整张凭证的合计（与列表一致）。

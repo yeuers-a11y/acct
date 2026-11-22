@@ -405,6 +405,66 @@ def test_整理后编号连续无断号(db, book, periods, subjects, admin_user)
     assert sorted(n for _i, n in _nos(db, book)) == ["记0001", "记0002"]
 
 
+# --------------------------------------------------------------------- 结转判据
+
+
+def test_结转判据按期间收窄后集合不变(db, book, periods, subjects, admin_user):
+    """子查询按会计期间收窄，剔出来的结转凭证必须与不收窄时**完全一样**。
+
+    收窄的依据是一条库级不变量：**一张凭证的所有分录同属一个期间**
+    （``entry.period_ord`` 由 ``fn_entry_sync`` 触发器按凭证的期间回填，
+    凭证换期时另有回填）。所以「只看某几个期间的分录」与「看全账再按
+    凭证归期」等价 —— 这条用例把那个不变量钉住：哪天它不成立了，
+    按期间收窄就会漏剔结转凭证，这里会红。
+
+    对每个期间都比一次：收窄后的命中集合 == 不收窄但限定在该期间的命中集合。
+    """
+    from app.accounting.organize import carry_forward_clause
+    from app.models import Voucher
+
+    cf = _mk(db, book, admin_user, subjects, "2026-01-20", no="记0001")
+    cf.source = "IMPORT"          # 导入进来的结转凭证（生产上全是这种）
+    cf.entries[0].summary = "期间损益结转"
+    # 另一条命中分支：靠 source 认出来的结转凭证，摘要里没有那个短语。
+    # 不收窄的判据里这条分支不问期间，收窄之后它也必须还在。
+    cf2 = _mk(db, book, admin_user, subjects, "2026-01-21", no="记0002")
+    cf2.source = "CARRY_FORWARD"
+    db.commit()
+
+    def _hit(clause):
+        return {v.id for v in db.scalars(select(Voucher).where(clause)).all()}
+
+    whole = _hit(carry_forward_clause(book.id))
+    assert {cf.id, cf2.id} <= whole, "前提：这两张凭证本来就是结转凭证"
+
+    # 两边都先用外层期间切一刀：收窄只在「外层已经限定在某个期间」时成立
+    # （调用点都这么用）。直接拿 narrowed 与 in_period 比是错的 —— source /
+    # remark 两条分支不受期间约束，narrowed 会带出别的期间的结转凭证。
+    for period in periods.values():
+        in_period = _hit(carry_forward_clause(book.id)
+                         & (Voucher.period_id == period.id))
+        narrowed = _hit(carry_forward_clause(
+            book.id, from_ord=period.ord, to_ord=period.ord)
+            & (Voucher.period_id == period.id))
+        assert narrowed == in_period, (
+            f"{period.code} 期间：收窄后剔出来的集合与不收窄时不一样")
+
+
+def test_结转判据不收窄时与从前一样(db, book, periods, subjects, admin_user):
+    """不传期间参数 → 行为与从前一致（查全账的调用点靠这条）。"""
+    from app.accounting.organize import carry_forward_clause
+    from app.models import Voucher
+
+    cf = _mk(db, book, admin_user, subjects, "2026-01-20", no="记0001")
+    cf.source = "IMPORT"
+    cf.entries[0].summary = "期间损益结转"
+    db.commit()
+
+    hits = {v.id for v in db.scalars(
+        select(Voucher).where(carry_forward_clause(book.id))).all()}
+    assert cf.id in hits
+
+
 # --------------------------------------------------------------------- 收 / 付 / 转账
 #
 # 下面这组钉的是「从分录自动判定 + 只用于同日排序」这条口径（用户 2026-10-13 定的）。

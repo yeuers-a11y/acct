@@ -1053,7 +1053,8 @@ def carry_forward_status(db: Session, period: Period) -> dict:
         db.scalars(
             select(Voucher).where(
                 Voucher.period_id == period.id,
-                svc_organize.carry_forward_clause(),
+                svc_organize.carry_forward_clause(
+                    period.book_id, from_ord=period.ord, to_ord=period.ord),
             ).order_by(Voucher.id)
         ).all()
     )

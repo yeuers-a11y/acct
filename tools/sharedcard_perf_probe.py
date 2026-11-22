@@ -264,6 +264,14 @@ def main() -> int:
             _measure(f"GET /statements/{statement_id}/rows",
                      lambda: registrar.routes["GET /statements/{statement_id}/rows"](statement_id, 0, 500), results)
 
+        # **MCP 的两条最慢的路**（生产审计：``get_shared_card_voucher_links``
+        # 平均 1.66s、``get_shared_card_ledger_line`` 平均 1.19s）——
+        # 它们走的是同一份工作台模型，所以要一起量。
+        for key, args in (("GET /cards/{card_id}/ledger-line", (card_id,)),
+                          ("GET /cards/{card_id}/voucher-links", (card_id,))):
+            if key in registrar.routes:
+                _measure(key, lambda k=key, a=args: registrar.routes[k](*a), results)
+
         # 工作台：全量取数 + 建模，是最重的一条。
         # **路由表里的 key 是路径模板**（``/cards/{card_id}/workspace``），
         # 不是替换过的具体路径 —— 用后者去查会「没测到」而不报错，最容易骗过自己。

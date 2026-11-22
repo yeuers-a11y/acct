@@ -161,12 +161,6 @@ class ReportContext:
         # 一次性建好 id -> Subject 的索引：以前每格都 db.get() 一次，
         # 一张几十行的报表就是几十次多余的往返。
         self._subjects_by_id = {s.id: s for s in self.subjects.values()}
-        # 父 -> 子。用来判断「这个科目是不是上级科目」—— 上级科目的取数口径
-        # 由账簿引擎上卷（见 measure），报表层不再自己加一遍子树。
-        self._subject_children: dict[int, list[int]] = {}
-        for s in self.subjects.values():
-            if s.parent_id is not None:
-                self._subject_children.setdefault(s.parent_id, []).append(s.id)
         self.formulas: dict[tuple[int, int], str] = {}
         self._cells: dict[tuple[int, int], Decimal] = {}
         self._visiting: set[tuple[int, int]] = set()
@@ -180,9 +174,6 @@ class ReportContext:
         self._load_formulas()
 
     # -- 科目范围（末级 / 整棵子树）--
-
-    #: 这些口径走 ``eng_pf``（for_report，排除结转凭证）。
-    _PF_KINDS = frozenset({"period_amount", "period_amt", "ytd_amount", "ytd_amt"})
 
     def measure(self, sid: int, kind_key: str, period) -> Decimal:
         """按某个口径取数。
@@ -204,14 +195,7 @@ class ReportContext:
         建立在一个**已经不成立**的前提上 —— 「凭证只记到末级，上级科目身上
         永远是 0」。
         """
-        fn = getattr(self, kind_key)
-        if sid in self._subject_children:
-            # 上级科目：先把整棵子树在引擎里算出来（一次聚合，与末级逐个取
-            # 同一量级），再取它自己的上卷值。
-            self.eng.compute([sid], period.ord)
-            if kind_key in self._PF_KINDS:
-                self.eng_pf.compute([sid], period.ord)
-        return fn(sid, period)
+        return getattr(self, kind_key)(sid, period)
 
     # -- 模板 --
     def _load_formulas(self) -> None:
@@ -432,7 +416,8 @@ class ReportContext:
             .where(
                 Entry.book_id == self.book.id,
                 Entry.period_ord == self.period.ord,
-                carry_forward_clause(),
+                carry_forward_clause(self.book.id, from_ord=self.period.ord,
+                                     to_ord=self.period.ord),
             )
         )
         if not self.include_unposted:

@@ -60,7 +60,7 @@ from pydantic import Field
 from sqlalchemy import and_, func, not_, or_, select
 
 from app.accounting.organize import carry_forward_clause, is_carry_forward
-from app.accounting.vouchers import query_vouchers, side_totals, version_token
+from app.accounting.vouchers import keyword_entry_exists, query_vouchers, side_totals, version_token
 from app.accounting.years import subjects_of
 from app.bankstatement import fundline
 from app.bankstatement.caliber import CASH_SUBJECT_PREFIXES
@@ -681,11 +681,12 @@ def _matched_entry_count(
         selected = selected.where(or_(
             Voucher.voucher_no.ilike(like),
             Voucher.remark.ilike(like),
-            Voucher.id.in_(select(Entry.voucher_id).where(
-                Entry.summary.ilike(like))),
+            keyword_entry_exists(book_id, keyword),
         ))
     if exclude_carry_forward:
-        selected = selected.where(not_(carry_forward_clause()))
+        # 子查询按外层同一段期间收窄（外层凭证集合本来就在这段期间里）。
+        selected = selected.where(not_(carry_forward_clause(
+            book_id, from_ord=from_period.ord, to_ord=to_period.ord)))
 
     entry_filters = []
     if subject_ids:
@@ -694,6 +695,11 @@ def _matched_entry_count(
         entry_filters.append(and_(*amount_clauses))
     if keyword:
         # 凭证号/备注命中时整张凭证的分录都算；只有摘要命中才逐条算。
+        #
+        # 这里是**分录级**判据（「这一条分录的摘要命中」），与上面那个
+        # **凭证级**判据（「这张凭证里有一条分录摘要命中」）不是一回事：
+        # 一张凭证可能只有一条分录命中，另一条没命中 —— 凭证级判据会把
+        # 没命中的那条也算进来。所以这里只能老老实实写行谓词。
         entry_filters.append(or_(
             Voucher.voucher_no.ilike(like),
             Voucher.remark.ilike(like),
@@ -755,7 +761,8 @@ def _carry_forward_amounts(db, book_id: int, first_ord: int, last_ord: int,
         .join(Voucher, Voucher.id == Entry.voucher_id)
         .join(Period, Period.id == Voucher.period_id)
         .where(Voucher.book_id == book_id,
-               and_(carry_forward_clause(),
+               and_(carry_forward_clause(book_id, from_ord=first_ord,
+                                         to_ord=last_ord),
                     Period.ord >= first_ord, Period.ord <= last_ord))
         .group_by(Subject.code, Entry.direction, Period.ord))
     if not include_unposted:
@@ -2020,7 +2027,9 @@ def monthly_detail(
     if status_filter:
         conditions.append(Voucher.status == status_filter)
     if exclude_carry_forward:
-        conditions.append(not_(carry_forward_clause()))
+        # 外层已经限定 ``Period.id == period.id``，子查询按同一个期间收窄。
+        conditions.append(not_(carry_forward_clause(
+            book_id, from_ord=period.ord, to_ord=period.ord)))
     stmt = (
         select(Entry, Voucher, Subject)
         .join(Voucher, Voucher.id == Entry.voucher_id)
@@ -2028,8 +2037,6 @@ def monthly_detail(
         .join(Subject, Subject.id == Entry.subject_id)
         .where(*conditions)
     )
-    total = int(db.scalar(
-        select(func.count()).select_from(stmt.subquery())) or 0)
     selected = db.execute(
         # **凭证号按号段数字排，不按字符串排**：凭证号是补零的，按字符串比会
         # 把「记100」排在「记099」前面（判据见 ``core.voucher_no.seq_expr``）。
@@ -2077,6 +2084,10 @@ def monthly_detail(
         "credit": _money_view(credit or _ZERO, numeric),
     } for subject_id, code, name, entries, debit, credit in db.execute(
         totals_stmt.order_by(Subject.code)).all()]
+    # **总数不再单独查一遍**：逐科目合计里的 ``entries`` 逐条数的就是
+    # 命中分录，加起来与 ``count(*)`` 同一个数（同一条语句的同一批行），
+    # 省掉一次整扫。合计行本来就要算，顺手拿总数。
+    total = sum(row["entries"] for row in subject_totals)
 
     notes.append(
         f"本次覆盖 {len(leaf_ids)} 个末级科目"

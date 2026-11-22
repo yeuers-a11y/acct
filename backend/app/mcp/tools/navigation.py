@@ -158,7 +158,7 @@ def _carry_forward_period_ids(db, book_id: int) -> set[int]:
 
     stmt = (
         select(Voucher.period_id)
-        .where(Voucher.book_id == book_id, carry_forward_clause())
+        .where(Voucher.book_id == book_id, carry_forward_clause(book_id))
         .distinct()
     )
     return {row[0] for row in db.execute(stmt).all()}
