@@ -305,7 +305,35 @@ function buildParams() {
   return p
 }
 
+/**
+ * 初始化进行中。
+ *
+ * 打开弹窗时 ``modelValue`` 与 ``params`` 两个 watch 在同一次 flush 里被调度，
+ * 而 ``init()`` 一进 await 就让出了执行权 —— 于是 ``params`` 的 watch 先跑
+ * 一趟 ``refreshPreview()``：那时 ``templateId`` 刚被清成 null，发出去的是一次
+ * **按默认模板**渲染的请求，紧接着 ``init()`` 拿到模板再渲染一次，前一次被
+ * abort（服务端日志里就是那条 499）。带发票时白算一整叠凭证要好几秒。
+ *
+ * 挡住这一次不会漏刷新：``init()`` 末尾那次 ``refreshPreview()`` 读的是最新的
+ * ``props.params``。
+ */
+let initializing = false
+
 async function init() {
+  initializing = true
+  let loaded = false
+  try {
+    loaded = await initTemplates()
+  } finally {
+    initializing = false
+  }
+  // **复位之后才刷新预览**。模板这一段里 params 变过也读得到最新的
+  // ``props.params``；刷新自己不能被 initializing 挡着 —— 预览在飞的
+  // 时候用户再改范围，得能照常打断重来。
+  if (loaded) await refreshPreview()
+}
+
+async function initTemplates() {
   error.value = ''
   html.value = ''
   templateId.value = null
@@ -322,7 +350,7 @@ async function init() {
     tplList.value = (await loadTemplates(props.bookId)) || []
   } catch (e) {
     error.value = e?.response?.data?.detail || '打印模板加载失败'
-    return
+    return false
   }
   const list = tplList.value.filter((t) => t.scope === props.scope)
   defId.value = sharedEffectiveDefault(list)
@@ -345,7 +373,7 @@ async function init() {
     templateId.value = def.id
     orientation.value = orientationOf(def)
   }
-  await refreshPreview()
+  return true
 }
 
 function onTemplateChange() {
@@ -430,7 +458,10 @@ onBeforeUnmount(stopPreview)
 // 预览与打印必须是同一份内容：用户看到的范围就是印出来的范围。
 // 范围这两个控件的状态在父页面（导出 Excel 也要用），所以这里等
 // props.params 变回来再刷新，而不是自己再算一遍参数。
-watch(() => props.params, () => { if (visible.value) refreshPreview() }, { deep: true })
+watch(() => props.params, () => {
+  // 初始化途中不用管：那次刷新会在 ``init()`` 末尾按最新的 params 做一次。
+  if (visible.value && !initializing) refreshPreview()
+}, { deep: true })
 </script>
 
 <style scoped>
