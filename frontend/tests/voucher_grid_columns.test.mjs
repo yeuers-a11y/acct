@@ -48,8 +48,12 @@ const block = (text, selector) => {
 
 /* ── 容器实得宽度：从外往里一层层扣 ────────────────────────────── */
 
-// 外壳最窄时的宽度：.shell { width: max(1280px, 74vw) } 里那个下限
-const shellMin = px(MAIN, /width:\s*max\(\s*(\d+(?:\.\d+)?)px/, '外壳宽度')
+// 外壳最窄时的宽度：``.shell`` 主规则里的 ``width``。
+// 2026-11-22 起外壳固定 1280px（以前是 ``max(1280px, 74vw)``，所以正则两种都认）；
+// 打印样式里那条 ``.shell { width: 100% }`` 有缩进，``^`` 锚点把它排除在外。
+const shellRule = MAIN.match(/^\.shell\s*\{([^}]*)\}/m)
+assert.ok(shellRule, '源码里没找到 .shell 主样式')
+const shellMin = px(shellRule[1], /width:\s*(?:max\(\s*)?(\d+(?:\.\d+)?)px/, '外壳宽度')
 // 侧栏占掉的宽度：取所有 --sb-w 里最大的那条（收起态 60px 更窄，
 // 打印样式里那条是 0px !important，都不是最宽的形态）
 const sidebar = Math.max(...[...MAIN.matchAll(/--sb-w:\s*(\d+(?:\.\d+)?)px/g)].map(m => parseFloat(m[1])))
