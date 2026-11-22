@@ -12,6 +12,85 @@
 
 ---
 
+## 2026-11-22 · 生产机 43.138.178.174（静态基址改在构建期定死 `a7c6868`）
+
+**上的是什么**：宿主整包，**1 个提交**（`a7c6868`）。上一版是 `87a5632`。
+
+**为什么**：上一条记录里 `87a5632` 的已知问题 —— 112 个 `/assets/` 请求里只有
+48 个走 CDN，64 个回源站。根因是 Vite 把 `base` 当**编译期常量**写进了 JS 的
+预加载助手（`function(e){return"/"+e}`），发布期改写只动 `index.html`，动不了
+它。用户的决定是「那就在构建期指定域名」。
+
+**改了什么**：
+
+| 改动 | 位置 |
+|---|---|
+| 生产构建带 `VITE_BASE=https://cdn.xins.live/`（`base` 本来就读这个环境变量，只是从没设过） | `README.md` 构建段、`deploy/target-host.md`、CI 的 `build-artifacts` job |
+| 配置脚本一律改回源站：构建期基址是绝对的时，Vite 连 `<script src="/runtime-config.js">` 也改成 CDN 域名，而配置文件必须留在源站 | `backend/scripts/emit_frontend_runtime.py` |
+| `find_leftover` 也比对**绝对形式**的资源地址：拿旧域名构建的产物会被报出来 | 同上 |
+| 四条用例钉住上面两件事 | `backend/tests/test_emit_frontend_runtime.py`（新） |
+
+**代价（写下来）**：产物与部署环境绑定，换 CDN 域名要重新构建；回退到同源
+也不能只改 `CWQ_ASSET_BASE`（`index.html` 里是烤进去的绝对地址）。
+
+### 闸门
+
+| 闸门 | 结果 |
+|---|---|
+| 后端全量 pytest（`PLUGIN_ENABLED=false`、`-o addopts=""`、`-n 2`、`-p no:randomly`） | **4605 passed / 24 skipped / 1 failed**（324 秒）。那一条是 `test_scheduler.py::test_claim_lease_retry_reuses_same_occurrence`，**单跑 3/3 通过**，失败形态是 `claim_due(now=+601s, max_tasks=1)` 抢到的是并行 worker 留下的别的到期任务（共用一个测试库）。与本版改动无关 |
+| 前端 `node --test tests/*.test.mjs` | **321 passed / 0 failed** |
+| 前端 `npm run build`（带 `VITE_BASE`） | 通过，brotli 预压缩 166 个文件（2279 KB → 668 KB） |
+| 文档四闸 | ✓ 全绿 |
+| `deploy/tests/test_deploy.sh` 沙箱演练 | **365 通过 / 0 失败** |
+| `tools/check-artifact-clean.py` | 通过（401 / 341 / 40 个成员） |
+
+### 产物
+
+`dist-artifacts/release-a7c686871e32/`，目标机 `sha256sum --check` 全 OK。
+
+| 产物 | 字节 |
+|---|---|
+| `cwq-backend-a7c686871e32.tar.gz` | 7,871,915 |
+| `cwq-frontend-a7c686871e32.tar.gz` | 1,464,657 |
+| `cwq-deploy-a7c686871e32.tar.gz` | 308,040 |
+
+### 发布过程
+
+23:26:29 开始 → 23:26:48「✅ 发布完成」，退出码 0，**19 秒**。
+装配输出：`apiBase=/api assetBase=https://cdn.xins.live/`，改写 1 处
+（`runtime-config.js` 从 CDN 绝对地址改回 `/runtime-config.js`）。
+静态上传 169 个文件 / 2279 KiB，其中 98 个是新对象、71 个已存在被跳过。
+
+### 上线后核对
+
+- `/api/health` 200；`dist -> releases/dist-a7c686871e32-20261122-232629`；
+  `runtime-config.js` 里 `version=a7c686871e32`；
+  线上 `index.html` 是 `src="/runtime-config.js"` +
+  `src="https://cdn.xins.live/assets/index-P5rCN7mT.js"` —— 入口在源站、
+  资源在 CDN，正是想要的形态。
+- CDN 抽样：`index-P5rCN7mT.js` 329,794 B、`text/javascript`、`ACAO: *`、
+  MISS→HIT；`index-DCmQK-Em.css` 同样带 `ACAO: *`。
+- **没做真实浏览器验证**：这一轮会话里浏览器工具不可用。下面的「已知问题」
+  第一条就是因此才没有当场发现。
+
+### 已知问题 / 限制
+
+- **`assets/BatchPrint-BWaWLXxs.js` 此刻是「没有 ACAO 的缓存」**。成因是我
+  自己：核对缓存状态时用 `curl`（不带 `Origin` 头）请求了它，边缘 MISS 回源
+  拿到的响应没有 ACAO，按 `max-age=31536000` 存了一年 —— 之后浏览器带
+  `Origin` 来取，命中的就是这份没有 ACAO 的。**需要去 ESA 控制台刷一次这个
+  对象**（或整个 `/assets/*`）。教训写进 README 了：**不要用不带 `Origin`
+  的 `curl` 去打 CDN 上的静态资源**，那等于给所有浏览器下毒。
+- 上面这条也说明「桶级 CORS + 边缘缓存」还有一个口子没堵：任何不带 `Origin`
+  的抓取（监控、爬虫、我自己）都会把无 ACAO 的响应固化一年。彻底的修法是在
+  ESA 上给 `cdn.xins.live` 配一条**响应头规则**，无条件加
+  `Access-Control-Allow-Origin: *` —— 这次没做（要控制台）。
+- 现网这一版已经带上了 `51fb38e`（文档）与 `ff2cdb3`（余额表列头浅灰底）——
+  它们是 `a7c6868` 的祖先。
+- 桶里上一版的 `.png` 对象仍未清理（内容寻址，不影响正确性）。
+
+---
+
 ## 2026-11-22 · 生产机 43.138.178.174（发票图改 AVIF + 静态资源真的切到 CDN `87a5632`）
 
 **上的是什么**：宿主整包，**7 个提交**（`3abc8eb` `dcfdb7d` 是上一版的流水补记，
@@ -111,7 +190,8 @@
   `index.html`（产物保持与部署环境无关，一份产物装多个环境），而 Vite 把
   `base: "/"` 烤进了 JS，动态 chunk 与 CSS 仍按 `/assets/...` 从源站取。
   实测一次页面加载 112 个 `/assets/` 请求：**CDN 48 个、源站 64 个**。
-  要真正全量得在构建期指定 CDN 域名（等于放弃「一份产物多环境」），本次没做。
+  要真正全量得在构建期指定 CDN 域名（等于放弃「一份产物多环境」），本次没做
+  —— **下一条记录做了**。
 - 桶里还留着上一版的 `.png` 对象，没有清理（内容寻址，留着不影响正确性）。
 - **`ff2cdb3`（余额表列头浅灰底）与 `51fb38e`（文档）不在这一版里**：
   现网是 `87a5632`，`git HEAD` 已经往前走了两个提交，下次发版会带上。

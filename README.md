@@ -762,6 +762,15 @@ CORS 只能配在**桶**上（`PutBucketCors`：GET/HEAD、来源 `*`，已配�
 chunk 仍然是 HIT 且没有 ACAO** ⇒ 切之前要在 ESA 控制台刷新一次
 `/assets/*`（目录刷新），刷新完再切。
 
+**别用不带 `Origin` 的 `curl` 去打 CDN 上的静态资源。** OSS 的 CORS 只在请求
+带 `Origin` 时才回 `Access-Control-Allow-Origin`；边缘 MISS 时拿到的就是一份
+**没有 ACAO** 的响应，然后按 `max-age=31536000` 存一年 —— 之后所有浏览器带
+`Origin` 来取，命中这份，ES module 直接被 CORS 拦掉。2026-11-22 就因为这个
+把 `BatchPrint-*.js` 弄坏了一次（见发布流水）。核对缓存状态请带上
+`-H "Origin: https://acct.xins.live"`。**彻底的修法**是在 ESA 上给
+`cdn.xins.live` 配一条响应头规则，无条件加 `Access-Control-Allow-Origin: *`
+—— 那样谁来抓都不会下毒；这次没做（要控制台）。
+
 **结果（2026-11-22 22:41）**：桶级 CORS 配好、ESA 刷新 `/assets/*` 之后切成功
 —— 新标签页控制台零报错，入口与静态资源都从 CDN 取。剩下的那一半（动态 chunk
 仍回源）就是构建期基址要解决的问题，见上。
