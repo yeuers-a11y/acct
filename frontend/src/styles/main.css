@@ -160,7 +160,7 @@ body {
 .shell {
   --sb-w: 220px;
   position: relative;
-  width: max(1280px, 74vw);
+  width: 1280px;
   margin-inline: auto;
   height: 100vh; overflow: hidden;
 }
@@ -265,12 +265,9 @@ body {
    原来只列当前模块的那几项，一屏里空掉大半（用户 2026-11-21：
    「太空旷了」「完全可以加内容」）。 */
 .sb-tree { padding: 2px 0 18px; }
-.sb-group + .sb-group { margin-top: 2px; }
-.sb-group-title {
-  padding: 13px 16px 5px;
-  font-size: 11px; font-weight: 600; letter-spacing: .8px;
-  color: #a4acb9;
-}
+/* 分类标题已去掉（用户 2026-11-22），分类之间靠一条细线分段，
+   否则相邻两组的模块直接贴在一起，看不出组界。 */
+.sb-group + .sb-group { margin-top: 8px; border-top: 1px solid var(--cwq-hairline); }
 /* 模块行：点它落到该模块的落地页（跟顶栏那个模块按钮同一件事）。 */
 .sb-mod-btn {
   display: flex; align-items: center; gap: 9px; width: 100%;

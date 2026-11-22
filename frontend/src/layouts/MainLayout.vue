@@ -16,7 +16,6 @@
       </div>
       <nav class="sb-tree" aria-label="功能导航">
         <section v-for="g in navGroups" :key="g.key" class="sb-group">
-          <div class="sb-group-title sb-label">{{ g.title }}</div>
           <div v-for="m in g.modules" :key="m.key" class="sb-mod" :class="{ 'is-active': m.key === activeModule }">
             <button class="sb-mod-btn" type="button"
                     :class="{ active: m.key === activeModule }"

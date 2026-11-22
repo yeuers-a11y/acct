@@ -580,7 +580,7 @@ onMounted(() => {
 .book-grid {
   display: grid;
   /* 三列一行是硬指标，不能靠 "宽了就三列、窄了就两列" 蒙混：
-     外壳最窄 1280px（main.css 里 .shell 的 min-width）
+     外壳固定 1280px（main.css 里 .shell 的 width）
      → 减去侧栏 220px 得 1060px 内容区
      → 再减去 .page 左右各 24px 页边距，网格实得 1012px
      → 扣掉两道 12px 的缝，一列最多 329px。
