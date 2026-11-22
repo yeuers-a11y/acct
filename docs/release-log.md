@@ -12,6 +12,102 @@
 
 ---
 
+## 2026-11-22 · 生产机 43.138.178.174（拓展功能独立成模块 + 管理员逐用户授权 `ade84cb`）
+
+**上的是什么**：宿主整包，**1 个提交** —— `ade84cb`（共享卡对账与周期记账从
+「凭证处理」挪到侧栏独立的「拓展功能」；「系统管理 → 用户与授权」新增一列，
+管理员逐用户勾选这两项）。**没有迁移**（仍是 `0063_plugin_platform_removal`，
+空操作，库没动），**没有依赖变化**（锁文件与现网一致，venv 未被改写）。
+前端有改动（侧栏分组、用户表多一列、授权变更事件），`dist` 已重建。
+
+**这一版做了什么**
+
+- **侧栏归类**：`nav.js` 新增模块 `extensions`（标题「拓展功能」，
+  `landing: sharedcard`），放在「管理与扩展」组里、`system` 之前；
+  `voucher` 里原来那两项删掉。没有授权时整格不显示（`visibleNav` 按
+  `requires` 过滤），侧栏顶部的模块条也只会摆出这一格。
+- **授权判据不改**：直接读写 `sharedcard_access` / `periodic_access` 两张表，
+  不改 schema。没有授权照样是 **404**，不是 403。
+- **管理入口**：`PUT /api/system/users/{id}/extensions`（管理员 +
+  近 2 分钟二次验证），一次改两项、**两项与它们的审计同一个事务**
+  （`grant`/`revoke` 新增 `commit=False`，最后统一 commit），
+  审计动作 `UPDATE_EXTENSION_ACCESS`，`entity_id` 为 `{user_id}:{feature}`。
+  不存在的用户 404；非管理员 403；`{"sharedcard": "false"}` 这类字符串 422
+  且不改库。
+- **改完立刻生效**：管理员改的是自己时发窗口事件 `cwq:grants-changed`，
+  `MainLayout` 收到就重取两个 `/access`，不用整页刷新；另外窗口重新聚焦时
+  也会重取（管理员在别的标签页改完，回来就能看见）。
+
+**版本**：`ade84cb5125d`（提交 `ade84cb`，分支 `master`）
+**产物**：本地构建（从 `git archive HEAD` 得出的干净树，避免工作区里并发会话的
+未提交改动混进产物），`dist-artifacts/release-ade84cb5125d/`；三个归档双端
+SHA256 通过，洁净性检查通过（397 / 342 / 40 个成员）。
+
+| 产物 | 字节 | SHA256 |
+|---|---|---|
+| `cwq-backend-ade84cb5125d.tar.gz` | 7,843,398 | `e95dc93e9bc375aaf4ddce1458b10e1d6dd4e6dea4a2152d21b8e47b9198a1a9` |
+| `cwq-frontend-ade84cb5125d.tar.gz` | 1,459,758 | `7b42a81ecf7f65a5d74eef10f59780b9a76236e2cef239ec05a71cdfdc2d1427` |
+| `cwq-deploy-ade84cb5125d.tar.gz` | 304,846 | `bd5fa4756fa5d01a56c9c386367a9197f4817db024706424cc8309e56ed3f299` |
+
+### 闸门
+
+| 闸门 | 结果 |
+|---|---|
+| 后端全量 pytest（`PLUGIN_ENABLED=false`，`-o addopts=""`，`-n 2`） | **4555 passed / 24 skipped / 0 failed** —— 但这一跑是在**与另一个会话共用的工作区**里跑的，工作区当时还带着那个会话未提交的打印/发票改动与用例，所以这个数**包含它的用例**；本提交自身新增后端用例 4 条。**最后一次改动（两项授权合并成单事务）之后只重跑了相关的 288 条，全量没有再跑一遍** |
+| 前端 `node --test tests/*.test.mjs` | **318 passed / 0 failed**（新增 `nav_extensions` 4 条；`tab_refresh` 的聚焦监听断言同步改成 `onWindowFocus`） |
+| 前端 `npm run check`（语法自检） | ✓ 260 个文件 |
+| 前端 `npm run build` | ✓ `dist` 已重建（brotli 预压缩 167 个文件） |
+| 文档四闸（regroup / toc / refs / refs.test.mjs） | ✓ 全绿，regroup 二次跑逐字不变 |
+| `python3 tools/audit_roadmap_check.py` | ✓ 51/51 |
+| `deploy/tests/test_deploy.sh` 沙箱演练 | **本次未跑**（发布脚本本身没改） |
+| `tools/check-artifact-clean.py` | 通过（397 / 342 / 40 个成员，manifest 与校验和自洽） |
+
+### 发布过程
+
+投放走「本地出产物 → scp → `ARTIFACT_DIR`」，`setsid` 脱离 SSH 会话跑，输出落盘
+`/root/deploy-ade84cb5125d.log`，退出码 `/root/deploy-ade84cb5125d.exit`（= **0**）。
+`SHA256SUMS` 这次在本地就裁成本版三行（上一版第一跑栽在累积清单上）。一次过。
+
+| 时刻 | 事件 |
+|---|---|
+| 14:22:25 | 产物校验和通过、发布脚本与产物同版（`b19b27ee49c3`）；回退辅助脚本就位 |
+| 14:22:25 | 备份当前版本 → `.releases/20261122-142225` |
+| 14:22:28 | 锁文件与现网一致 —— 依赖不变，venv 未改写 |
+| 14:22:31 | 数据库已备份（249,421 行）；`schema 版本：0063_plugin_platform_removal (head)`（与迁移前相同 ⇒ 库没动） |
+| 14:22:33 | 启动预检通过；socket 判定 `cwq-api.socket` 持有 `127.0.0.1:8000` |
+| 14:22:34 | 代码切到 `ade84cb5125d`；前端 `dist -> releases/dist-ade84cb5125d-20261122-142225`；运行时配置改写 2 处（`index-BZonbaeP.js`、`index-CCF3l1kG.css`） |
+| 14:22:39 | `/api/health` 应答，线上前端就是这一版 |
+| 14:22:42 | 发布完成（7/7 步） |
+
+### 上线后核对
+
+| 判据 | 结果 |
+|---|---|
+| 站点 / 接口 | `/` **200**（`index-BZonbaeP.js`，与本地构建同名）、`/api/health`、`/api/ready` **200** |
+| 服务 | `cwq-api`、`nginx` 均 **active**；重启后 journald 无 Traceback / ERROR / 500 / 503 |
+| 路由 | `/api/sharedcard/cards`、`/api/periodic/books`、`/api/system/users` 未登录一律 **401**（路由在） |
+| 线上代码 | `backend/app/api/system.py` 里有 `_extensions_by_user`、`PUT /users/{user_id}/extensions`；前端 chunk 里有「拓展功能」与 `grantsEvent` |
+| 数据库（只读探针） | `alembic_version = 0063_plugin_platform_removal`；`sharedcard_access` **2 有效 / 3 行**（有一行是撤销后保留的历史行），`periodic_access` **4 / 4** |
+| **真实浏览器**（生产站点，管理员已登录） | 侧栏「管理与扩展」组下出现 **「拓展功能」**（共享卡对账、周期记账），顶部模块条同步多了这一格；`#/users` 出现 **「拓展功能」列**，两个复选框按库里授权显示，周期记账那条带「取消后……不会再被每日任务自动补记」的提示；页面资源 **0 个 404**，**没有点任何复选框** |
+
+### 已知限制 / 本次未做
+
+- **拓展功能的审计不在「操作日志」页里看得见**：这类授权的 `book_id` 是 NULL
+  （授权本身与账套无关），操作日志页按账套过滤，所以要在
+  `/api/system/audit-logs` 或库里查 `UPDATE_EXTENSION_ACCESS`。
+- **收回「周期记账」不只是藏菜单**：该用户会从每日扇出里消失，他配的规则
+  从此不再自动补记（规则与历史 run 都还在）。这是既有的授权语义，本版把提示
+  写在复选框上、文档里也写清了。
+- **生产上没做任何写操作**：没有勾选/取消任何复选框，所以**授权的写入路径
+  只在本地用例里验证过**（授予→收回→再授予→收回、6 条审计、非管理员 403、
+  字符串 false 422）；生产上只确认了接口在位且未登录 401。
+- **旧标签页会 404**：发布前打开着的页面还拿着旧 chunk 名（观察到了
+  `UserAdmin-CD9KLHnE.js` 404、动态 import 失败导致空白页），刷新一次即恢复，
+  刷新后全部资源 200。这是投放造成的现象，不是新 bug。
+- 后端全量 pytest 没在最后一次改动后重跑（见闸门一栏），只跑了 288 条相关用例。
+
+---
+
 ## 2026-11-22 · 生产机 43.138.178.174（撤掉插件平台：共享卡与周期记账内化进宿主 `c898dd7`，迁移 0061–0063）
 
 **上的是什么**：宿主整包，**1 个提交** —— `c898dd7`（插件平台整体撤除：共享卡、
