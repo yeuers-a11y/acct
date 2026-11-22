@@ -4,14 +4,14 @@
 这里负责把各查询结果翻译成这些 key。以后新增账簿，只要在这里补一个
 ``to_rows_xxx``，模板引擎和前端设计器都不用改。
 
-**科目余额表的合计行也在这里算**（``balance_totals`` / ``balance_verdict``）：
+**科目余额表的合计行也在这里算**（``balance_totals``）：
 Excel 导出与 HTML 打印是两条通道，但它们印的是**同一张纸** ——
-合计与试算必须一份实现、一套数字。以前 Excel 通道自己算、HTML 通道压根
+合计必须一份实现、一套数字。以前 Excel 通道自己算、HTML 通道压根
 没有合计行，于是「打出来的表」与「导出来的表」对不上。
 """
 from __future__ import annotations
 
-from decimal import ROUND_HALF_UP, Decimal
+from decimal import Decimal
 from typing import Any
 
 from sqlalchemy.orm import Session
@@ -23,7 +23,6 @@ _CATEGORY_CN = {"ASSET": "资产", "LIABILITY": "负债", "EQUITY": "所有者�
                 "COST": "成本", "PROFIT": "损益"}
 
 ZERO = Decimal("0")
-CENT = Decimal("0.01")
 
 #: 合计行用到的八个「按方向归过边」的数。键名与 ``queries.balance_sheet_of_accounts``
 #: 的 ``check`` 一一对应（``check`` 里的键多一个 ``total_`` 前缀），别再另立一套叫法。
@@ -154,27 +153,19 @@ def balance_totals(rows: list[dict], check: dict | None = None) -> dict[str, Dec
     return totals
 
 
-def balance_verdict(check: dict, key: str, label: str,
-                    debit: Decimal, credit: Decimal) -> str:
-    """试算行：「平衡 ✓ / 不平衡 ✗」+ 两边的数。
+def balance_rows(rows: list[dict], check: dict | None = None, *,
+                 mark_subtotals: bool = True) -> list[dict]:
+    """科目余额表 -> 打印行。
 
-    只打 ✓ 不打数，等于让读纸面的人自己回头把几百行加一遍 —— 而这份表
-    的用途正是**免去**加法（交给审计方逐格核对）。不平衡时两边的差额一眼可见。
-    """
-    def money(v: Decimal) -> str:
-        return f"{v.quantize(CENT, rounding=ROUND_HALF_UP):,.2f}"
-
-    mark = "平衡 ✓" if (check or {}).get(key) else "不平衡 ✗"
-    return f"{label}{mark}（借 {money(debit)} / 贷 {money(credit)}）"
-
-
-def balance_rows(rows: list[dict], check: dict | None = None) -> list[dict]:
-    """科目余额表 -> 打印行。带「上期末」「本期发生」两类分栏。
-
-    **末尾带合计行与两行试算**（口径与 Excel 导出同一份实现，见
-    ``balance_totals``）。以前 HTML 打印通道只有明细行、没有合计 —— 于是
+    **末尾只带合计行**（口径见 ``balance_totals``），不带试算两行（用户
+    2026-11-22）：平衡与否留在屏幕上，「平衡 ✓」那类结论不进纸面，也与
+    Excel 导出同一张纸。以前 HTML 打印通道只有明细行、没有合计 —— 于是
     「打出来的那张」与「导出来的那张」对不上，而余额表正是交给客户和审计的
     纸面数（审计 P3-3）。
+
+    ``mark_subtotals``：「仅一级」档位下传 False —— 那一档里带下级的一级
+    科目是**表体里的普通一行**，不是为了汇总下级而排的父级行，加粗会让它
+    看着像合计（用户 2026-11-22）。
     """
     out = []
     for r in rows:
@@ -197,15 +188,14 @@ def balance_rows(rows: list[dict], check: dict | None = None) -> list[dict]:
                 "closing": r["closing"],
                 "closing_debit": r["closing"] if r["direction"] == "借" else "",
                 "closing_credit": r["closing"] if r["direction"] == "贷" else "",
-                "__kind": "SUBTOTAL" if not r["is_leaf"] else "",
+                "__kind": "SUBTOTAL" if (mark_subtotals and not r["is_leaf"]) else "",
             }
         )
     totals = balance_totals(rows, check)
     out.append({
         "code": "", "name": "合计", "level": "",
         # 单栏的「期初余额 / 期末余额」在合计行只放得下一边，与 Excel 导出
-        # 同一口径取**借方合计**：试算平衡时借贷相等，两边同值；真不平衡时
-        # 差额由下面两行试算行明写出来，不会被这一格藏掉。
+        # 同一口径取**借方合计**：试算平衡时借贷相等，两边同值。
         "opening_direction": "", "opening": totals["opening_debit"],
         "opening_debit": totals["opening_debit"],
         "opening_credit": totals["opening_credit"],
@@ -217,27 +207,6 @@ def balance_rows(rows: list[dict], check: dict | None = None) -> list[dict]:
         "closing_debit": totals["closing_debit"],
         "closing_credit": totals["closing_credit"],
         "__kind": "TOTAL",
-    })
-    # 试算两行。文案放在**名称列**（左对齐、可折行）而不是金额列 ——
-    # 金额列是右对齐且不折行（``td.num`` 的 white-space:nowrap），长句会横着
-    # 压到旁边的格子上。
-    out.append({
-        "code": "", "name": "试算平衡：" + balance_verdict(
-            check or {}, "period_balanced", "本期发生额",
-            totals["period_debit"], totals["period_credit"]),
-        "level": "", "opening_debit": "", "opening_credit": "",
-        "period_debit": "", "period_credit": "",
-        "closing_debit": "", "closing_credit": "",
-        "__kind": "CHECK",
-    })
-    out.append({
-        "code": "", "name": "试算平衡：" + balance_verdict(
-            check or {}, "closing_balanced", "期末余额",
-            totals["closing_debit"], totals["closing_credit"]),
-        "level": "", "opening_debit": "", "opening_credit": "",
-        "period_debit": "", "period_credit": "",
-        "closing_debit": "", "closing_credit": "",
-        "__kind": "CHECK",
     })
     return out
 

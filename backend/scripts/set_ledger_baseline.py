@@ -1,7 +1,7 @@
-"""把总账 / 明细账的**内置默认基线**写进库里（2026-10-22）。
+"""把总账 / 明细账 / 科目余额表的**内置默认基线**写进库里（2026-10-22）。
 
-用户自己在模板设计器里调出了两份「新默认模板」（总账、明细账各一份），
-要求把它们**设定成内置默认基线**。
+用户自己在模板设计器里调出了几份「默认模板」（总账、明细账、科目余额表各一份），
+要求把它们**设定成内置默认基线**（余额表是 2026-11-22 补上的一份）。
 
 基线是模板三层归属里最外面那一层（``book_id IS NULL AND user_id IS NULL``），
 与凭证范围那两份（「凭证纸专用」「基础模板」）同一层 —— 口径见
@@ -26,6 +26,13 @@
 ----
     python scripts/set_ledger_baseline.py            # 只看会做什么（默认）
     python scripts/set_ledger_baseline.py --apply    # 真的执行
+    python scripts/set_ledger_baseline.py --apply BALANCE   # 只动指定范围
+
+**不带范围名 = 三个范围全动，而且会覆盖**
+--------------------------------------------------
+``--apply`` 不带范围名时会把总账 / 明细账 / 科目余额表**都**刷成
+``DEFAULT_TEMPLATES`` 的内容 —— 基线行里用户后来调过的版式会被**覆盖**，
+且没有提示。只想动一个范围时务必带上范围名（``--apply BALANCE``）。
 """
 from __future__ import annotations
 
@@ -49,6 +56,7 @@ from app.printing.template import DEFAULT_TEMPLATES, validate_template  # noqa: 
 BASELINE_NAMES = {
     "LEDGER": "总账用友式",
     "DETAIL_LEDGER": "明细账用友式",
+    "BALANCE": "科目余额表用友式",
 }
 
 
@@ -131,12 +139,15 @@ def apply_scope(db, scope: str, apply: bool) -> None:
 
 def main() -> int:
     apply = "--apply" in sys.argv
-    print("=== 总账 / 明细账：内置默认基线 ===")
+    # 不带范围名时三个范围都同步；带名字时只动那一个（其余范围不碰，
+    # 免得「只想提余额表」却顺手给总账建出一条从没有过的基线行）。
+    scopes = [a for a in sys.argv[1:] if not a.startswith("-")] or list(BASELINE_NAMES)
+    print("=== 总账 / 明细账 / 科目余额表：内置默认基线 ===")
     print("模式：", "执行" if apply else "dry-run（加 --apply 才写库）")
     assert_schema_ready()
     db = SessionLocal()
     try:
-        for scope in BASELINE_NAMES:
+        for scope in scopes:
             apply_scope(db, scope, apply)
         if apply:
             db.commit()

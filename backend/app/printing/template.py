@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import calendar
 import html
+import math
 import re
 from copy import deepcopy
 from datetime import datetime
@@ -102,8 +103,9 @@ TITLE_SIZE_RANGE = (8, 48)
 #: 加载时就被抬到 12pt，不靠谁记得去改库。前端设计器的输入框下限
 #: （``TemplateInspector`` 的 ``minFontSize``）跟着同一条线走。
 LEDGER_MIN_FONT_SIZE = 12
-#: 走「用友账簿版式」的两个范围：总账 / 明细账。
-LEDGER_SCOPES = ("LEDGER", "DETAIL_LEDGER")
+#: 走「用友账簿版式」的三个范围：总账 / 明细账 / 科目余额表。
+#: 余额表自 2026-11-22 起与两本账簿同一字号（用户要求），也套用 12pt 下限。
+LEDGER_SCOPES = ("LEDGER", "DETAIL_LEDGER", "BALANCE")
 #: 页边距区间（mm）。负数在 CSS 里会被浏览器丢弃、过大则整页空白，这里夹住。
 MARGIN_RANGE = (0, 100)
 ELEMENT_BINDS = {
@@ -312,13 +314,14 @@ DEFAULT_TEMPLATES: dict[str, dict] = {
     "BALANCE": {
         "paper": "A4", "orientation": "landscape",
         "margins": {"top": 12, "right": 8, "bottom": 12, "left": 8},
-        "title": {"text": "科目余额表", "size": 16, "bold": True, "align": "center"},
-        "subtitle": {"text": "", "size": 10, "align": "center"},
-        # 正文 9pt —— 法定报表那套字号，不受账簿 12pt 下限管（见 LEDGER_MIN_FONT_SIZE）。
+        "title": {"text": "科目余额表", "size": 20, "bold": True, "align": "center"},
+        "subtitle": {"text": "", "size": 12, "align": "center"},
+        # 正文 12pt —— **与总账 / 明细账同一字号**（用户 2026-11-22：
+        # 余额表打印要和两本账簿保持同样的字号；此前是法定报表那套 9pt）。
         #
         # **锁定字体默认打开**（用户 2026-10-31，与总账 / 明细账同一批）：
         # 科目余额表是要拿给外部看的正式表，字形必须换台机器一模一样。
-        "font": {"family": "宋体", "size": 9,
+        "font": {"family": "宋体", "size": 12,
                  "embed": True, "embed_font": "cwq-serif"},
         "show": {"period": True, "page_no": True},
         # 列与**屏幕上的科目余额表**逐列对应（用户 2026-11-22：所见即所得）。
@@ -342,6 +345,21 @@ DEFAULT_TEMPLATES: dict[str, dict] = {
         "footer": {"text": "", "show_page_no": True,
                    "format": "第 {page} 页　共 {total} 页"},
         "body": {"repeat_header": True, "border": True},
+        # 用友账簿式的页眉页脚（用户 2026-11-22：余额表也要像总账这样）：
+        # 右上角「页号 / 本币名称」，页脚「核算单位 / 打印日期」。
+        # 余额表是全账一张表，没有「科目: xxx」那一行，`subject_caption` 留空
+        # 时渲染器整个不输出。
+        "ledger_book": {
+            "rows_per_page": 40,
+            "row_height_mm": 6.0,
+            "currency_name": "人民币",
+            "book_label": "",
+            "subject_caption": "",
+            "page_label": "页号:  {page}-{pages}",
+            "footer_left": "核算单位: {company}",
+            "footer_center": "",
+            "footer_right": "打印日期: {print_date}",
+        },
     },
     "REPORT": {
         # 2026-11-22：这份内容与迁移 0064 内置的系统基线**必须一模一样**
@@ -672,8 +690,9 @@ def validate_template(scope: str, content: dict | None) -> dict:
             )
         merged["elements"] = clean_elements
 
-    # 总账与明细账共用同一套「账簿版式」配置，字段名与渲染路径完全一致。
-    if scope in ("LEDGER", "DETAIL_LEDGER"):
+    # 总账、明细账与科目余额表共用同一套「账簿版式」配置，字段名与渲染路径
+    # 完全一致（余额表自 2026-11-22 起也走这套版式）。
+    if scope in LEDGER_SCOPES:
         lb = merged.setdefault("ledger_book", {})
         if not isinstance(lb, dict):
             # 写回 merged —— 只把局部变量换掉的话，merged 里那个不是 dict 的
@@ -1395,6 +1414,12 @@ LEDGER_BOOK_SUBTITLE_MARGIN_MM = 1.0
 LEDGER_BOOK_SUBJECT_MARGIN_MM = 1.0
 #: 页脚的上边距（mm），与 CSS 的 ``.lb-foot`` margin-top 一致。
 LEDGER_BOOK_FOOTER_MARGIN_MM = 1.5
+#: 表格里正文一行的行高倍数。**CSS 里写死 line-height:1.35** 就是为了它 ——
+#: 浏览器默认的 ``normal`` 跟着字体走（中文字体的行框比拉丁字体高，
+#: 各台机器还不一样），服务端就再也算不准一行到底多高，算不准就分不准页。
+LEDGER_CELL_LINE = 1.35
+#: 每行多出来的那条边框线（mm）。
+LEDGER_CELL_BORDER_MM = 0.35
 #: 留给边框线与浏览器排版误差的余量（mm）。
 LEDGER_BOOK_SAFETY_MM = 2.0
 
@@ -1512,9 +1537,148 @@ def ledger_book_rows_per_page(tpl: dict) -> int:
     return max(1, min(want, fit))
 
 
+def balance_page_plan(tpl: dict, rows: list[dict]) -> list[list[dict]]:
+    """把余额表的行按**纸面高度**切成页。
+
+    **为什么不能「每页固定 N 行」**：行高不是常数。
+    表头「期初方向」在 6% 宽的列里要折成两行（12.4mm），科目名一长也折行
+    （12.4mm），短行只有 6.35mm。按常数切页，多出来的那一两毫米就把页脚
+    挤到第二张纸上 —— 而页眉上仍写着「1-1」：纸上两张，第一张自称第一页。
+
+    所以这里按**内容**算高度：每行几行字 → 几行高 → 累加到放不下为止。
+    算式与 ``render_ledger_book_page`` 的 CSS 一一对应：行高 1.35em、每行
+    一条边框 0.35mm、标题 1.2em、副标题与页脚 1.35em。
+
+    浏览器实测（Chromium，12pt，A4 横向、上下边距 12mm）：
+    单行表头 6.35mm、两行表头 12.44mm、短行 6.35mm、长名行 12.44mm。
+    """
+    lb = tpl.get("ledger_book") or {}
+    if not isinstance(lb, dict):
+        lb = {}
+    paper = str(tpl.get("paper", "A4"))
+    spec = PAPERS.get(paper, PAPERS["A4"])
+    landscape = tpl.get("orientation") == "landscape"
+    w, h = (spec["h"], spec["w"]) if landscape else (spec["w"], spec["h"])
+
+    m = tpl.get("margins")
+    if not isinstance(m, dict):
+        m = {}
+    mt = _num(m.get("top"), 10.0, *MARGIN_RANGE)
+    mb = _num(m.get("bottom"), 10.0, *MARGIN_RANGE)
+    ml = _num(m.get("left"), 10.0, *MARGIN_RANGE)
+    mr = _num(m.get("right"), 10.0, *MARGIN_RANGE)
+
+    fsize, title_size, subtitle_size = _ledger_sizes(tpl)
+    row_h = _num(lb.get("row_height_mm"), 6.0, 3.0, 20.0)
+    line_h = fsize * LEDGER_CELL_LINE * PT_TO_MM
+    usable_w = max(0.0, w - ml - mr)
+    cols = [c for c in (tpl.get("columns") or []) if isinstance(c, dict)]
+
+    # 表头占几行：取所有表头格里最多的那个（余额表是单行表头，但「期初方向」
+    # 在 6% 宽的列里会折成两字一行 → 两行高）。
+    head_lines = max((_head_lines(c, usable_w, fsize) for c in cols), default=1)
+    head_h = max(LEDGER_BOOK_HEAD_ROW_MM, head_lines * line_h) + LEDGER_CELL_BORDER_MM
+
+    fixed = (
+        title_size * LEDGER_BOOK_TITLE_LINE * PT_TO_MM + LEDGER_BOOK_TITLE_MARGIN_MM
+        + subtitle_size * LEDGER_BOOK_TEXT_LINE * PT_TO_MM + LEDGER_BOOK_SUBTITLE_MARGIN_MM
+        + head_h
+        + LEDGER_BOOK_FOOTER_MARGIN_MM
+        + fsize * 0.9 * LEDGER_BOOK_TEXT_LINE * PT_TO_MM
+    )
+    room = h - mt - mb - fixed - LEDGER_BOOK_SAFETY_MM
+
+    # 能折行的只有左对齐的格（金额列是 nowrap，方向列只有两个字）。
+    left_cols = [c for c in cols if c.get("align") == "left"]
+
+    def row_height(r: dict) -> float:
+        lines = 1
+        for c in left_cols:
+            room_mm = usable_w * float(c.get("width", 0) or 0) / 100.0 - 2.0
+            lines = max(lines, _ledger_text_lines(
+                str(r.get(c.get("key"), "") or ""), room_mm, fsize))
+        return max(row_h, lines * line_h) + LEDGER_CELL_BORDER_MM
+
+    try:
+        want = int(lb.get("rows_per_page") or 40)
+    except (TypeError, ValueError):
+        want = 40
+    want = max(1, min(200, want))
+
+    pages: list[list[dict]] = []
+    cur: list[dict] = []
+    cur_h = 0.0
+    for r in rows:
+        rh = row_height(r)
+        if cur and (cur_h + rh > room or len(cur) >= want):
+            pages.append(cur)
+            cur, cur_h = [], 0.0
+        cur.append(r)
+        cur_h += rh
+    if cur:
+        pages.append(cur)
+    if not pages:
+        pages = [[]]
+    # 末页只剩一行时，从上一页挪一行下来 —— 一张纸上孤零零一行看着像打印坏了。
+    if len(pages) > 1 and len(pages[-1]) == 1:
+        pages[-1].insert(0, pages[-2].pop())
+    return pages
+
+
+def _ledger_text_lines(text: str, room_mm: float, fsize: float) -> int:
+    """这段文字在这么宽的格子里要占几行。
+
+    **中文按 1em 宽算**（12pt 的汉字正好 4.23mm，与思源宋体的 advance 一致），
+    英文与数字按半宽折算 —— 混排的科目名（``应交税费——应交增值税``）也就估得准。
+    """
+    if not text:
+        return 1
+    if room_mm <= 0:
+        return 1
+    width = 0.0
+    for ch in text:
+        width += (1.0 if ord(ch) > 0x2E80 else 0.5) * fsize * PT_TO_MM
+    return max(1, math.ceil(width / room_mm))
+
+
+def _head_lines(col: dict, usable_mm: float, fsize: float) -> int:
+    """表头这一格占几行（与 ``_ledger_head_label`` 同一判据）。"""
+    text = str(col.get("label", ""))
+    if not text:
+        return 1
+    if col.get("vertical"):
+        return len(text)          # 竖排：一字一行
+    room = usable_mm * float(col.get("width", 0) or 0) / 100.0 - 2.0
+    if len(text) > 2 and len(text) * fsize * PT_TO_MM > room:
+        return math.ceil(len(text) / 2)   # 每行两个字
+    return 1
+
+
+def _ledger_head_label(col: dict, usable_mm: float, fsize: float) -> str:
+    """表头文字：窄列按**两字一行**折，别让浏览器折成 3+1。
+
+    「期初方向」四字放进 6% 宽（约 17mm）的列，浏览器在「方」后面断，
+    纸上就是「期初方 / 向」（用户 2026-11-22）。两个字一行才对得上
+    「期初 / 方向」。量一下放不放得下：放得下就不动，放不下才折。
+
+    `vertical` 列仍逐字竖排 —— 用友总账的「方向」就是一字一行。
+    """
+    text = str(col.get("label", ""))
+    if col.get("vertical"):
+        return "<br>".join(_esc(ch) for ch in text)
+    if _head_lines(col, usable_mm, fsize) > 1:
+        return "<br>".join(_esc(text[i:i + 2]) for i in range(0, len(text), 2))
+    return _esc(text)
+
+
 def render_ledger_book_page(tpl: dict, ctx: dict, rows: list[dict], *,
-                            page: int, pages: int, year: str) -> str:
-    """用友式总账的**一页**。
+                            page: int, pages: int, year: str,
+                            single_head: bool = False) -> str:
+    """用友式账簿的**一页**。
+
+    ``single_head`` 是给**科目余额表**留的：它借用同一个页眉页脚外框，
+    但表头是单行十列（没有「年份压着月日」那层子格）。总账与明细账不传
+    这个参数，版式与从前逐字节一致。
 
     版式逐格照着用友导出的样张复刻（规格与实测值见
     ``DEFAULT_TEMPLATES["LEDGER"]``）：
@@ -1560,6 +1724,7 @@ def render_ledger_book_page(tpl: dict, ctx: dict, rows: list[dict], *,
     family_stack = _font_stack(family, tpl)
     # 三个字号都不得低于 12pt（见 _ledger_sizes）。
     fsize, title_size, subtitle_size = _ledger_sizes(tpl)
+    footer_size = max(LEDGER_MIN_FONT_SIZE, _num(fsize * 0.9, 12, 6, 40))
     title = tpl.get("title") or {}
     title_bold = "700" if title.get("bold", True) else "400"
     # 副标题：模板里填了就印填的，**没填就印期间**。
@@ -1592,21 +1757,23 @@ def render_ledger_book_page(tpl: dict, ctx: dict, rows: list[dict], *,
     subject_caption = _ledger_book_text(str(lb.get("subject_caption") or ""), ctx)
 
     # ---- 表头 ----
-    # 「月」「日」是日期的两半，年份压在它们正上方；其余列跨两行居中。
-    date_cols = {"month", "day"}
+    usable_mm = max(0.0, w - ml - mr)
     head1: list[str] = []
     head2: list[str] = []
-    spanned = 0
-    for c in cols:
-        if c["key"] in date_cols:
-            continue
-        label = _esc(c["label"])
-        if c.get("vertical"):
-            label = "<br>".join(label)
-        head1.append(f'<th rowspan="2">{label}</th>')
-        spanned += 1
-    head1.insert(0, f'<th colspan="2" class="lb-year">{_esc(year)}</th>')
-    head2.append("<th>月</th><th>日</th>")
+    if single_head:
+        # 余额表：单行十列，没有「年份压着月日」这层子格。
+        for c in cols:
+            head1.append(f"<th>{_ledger_head_label(c, usable_mm, fsize)}</th>")
+    else:
+        # 「月」「日」是日期的两半，年份压在它们正上方；其余列跨两行居中。
+        date_cols = {"month", "day"}
+        for c in cols:
+            if c["key"] in date_cols:
+                continue
+            label = _ledger_head_label(c, usable_mm, fsize)
+            head1.append(f'<th rowspan="2">{label}</th>')
+        head1.insert(0, f'<th colspan="2" class="lb-year">{_esc(year)}</th>')
+        head2.append("<th>月</th><th>日</th>")
 
     colgroup = "".join(f'<col style="width:{c["width"]}%" />' for c in cols)
 
@@ -1623,7 +1790,10 @@ def render_ledger_book_page(tpl: dict, ctx: dict, rows: list[dict], *,
             else:
                 cls, text = "lb-left", str(raw if raw is not None else "")
             tds.append(f'<td class="{cls}">{_esc(text)}</td>')
-        body.append(f"<tr>{''.join(tds)}</tr>")
+        # 合计 / 一级科目行加粗（余额表演示层一直这么印；总账的行没有 __kind）。
+        row_cls = (' class="lb-total"'
+                   if str(r.get("__kind") or "") in ("TOTAL", "SUBTOTAL") else "")
+        body.append(f"<tr{row_cls}>{''.join(tds)}</tr>")
     if not body:
         body.append(f'<tr><td colspan="{len(cols)}" class="lb-ctr">（无数据）</td></tr>')
 
@@ -1657,7 +1827,7 @@ body {{
 .lb-subject {{ font-size:{fsize}pt; margin:0 0 1mm; }}
 table.lb-grid {{ width:100%; border-collapse:collapse; table-layout:fixed; }}
 table.lb-grid th, table.lb-grid td {{ border:{border}; padding:0 1mm;
-  vertical-align:middle; }}
+  vertical-align:middle; line-height:{LEDGER_CELL_LINE}; }}
 table.lb-grid thead th {{ font-weight:700; text-align:center; }}
 /* 两行表头：第 1 行（年份那半）5.5mm，第 2 行（半月日那半）5.5mm。
    合计 11mm，与用友样张里 45px 的表头等比例。 */
@@ -1666,6 +1836,7 @@ table.lb-grid thead tr:last-child th {{ height:5.5mm; }}
 /* 年份比正文大一号（用友样张里 18px vs 13px），且加粗。 */
 table.lb-grid th.lb-year {{ font-size:{max(LEDGER_MIN_FONT_SIZE, _num(fsize * 1.25, 15, 6, 40))}pt; }}
 table.lb-grid tbody td {{ height:{row_h}mm; }}
+table.lb-grid tbody tr.lb-total td {{ font-weight:700; }}
 table.lb-grid td.lb-num {{ text-align:right; white-space:nowrap; }}
 table.lb-grid td.lb-ctr {{ text-align:center; }}
 table.lb-grid td.lb-left {{ text-align:left; }}
@@ -1674,7 +1845,7 @@ table.lb-grid td.lb-left {{ text-align:left; }}
    10.8pt，比下限还小 —— 那一行是「核算单位 / 制表 / 打印日期」，
    印小了这一行就没人核了）。 */
 .lb-foot {{ display:grid; grid-template-columns:1fr 1fr 1fr; margin-top:1.5mm;
-  font-size:{max(LEDGER_MIN_FONT_SIZE, _num(fsize * 0.9, 12, 6, 40))}pt; }}
+  font-size:{footer_size}pt; line-height:{LEDGER_BOOK_TEXT_LINE}; }}
 .lb-foot span:nth-child(2) {{ text-align:center; }}
 .lb-foot span:nth-child(3) {{ text-align:right; }}
 @media screen {{
@@ -1694,6 +1865,11 @@ table.lb-grid td.lb-left {{ text-align:left; }}
   .page:last-child {{ break-after:auto; page-break-after:auto; }}
 }}
 """
+    # 科目行只在模板给了文案时输出：余额表是全账一张表，没有「科目: xxx」这一行。
+    subject_html = (f'<div class="lb-subject">{_esc(subject_caption)}</div>'
+                    if subject_caption else "")
+    thead = (f"<thead><tr>{''.join(head1)}</tr></thead>" if single_head
+             else f"<thead><tr>{''.join(head1)}</tr><tr>{''.join(head2)}</tr></thead>")
     return f"""<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
 {print_csp_meta(tpl)}
 <title>{_esc(title_text or "总账")}</title>
@@ -1706,9 +1882,9 @@ table.lb-grid td.lb-left {{ text-align:left; }}
     {book_html}
     <div class="lb-info"><div>{_esc(page_label)}</div><div>本币名称: {_esc(currency)}</div></div>
   </div>
-  <div class="lb-subject">{_esc(subject_caption)}</div>
+  {subject_html}
   <table class="lb-grid"><colgroup>{colgroup}</colgroup>
-    <thead><tr>{''.join(head1)}</tr><tr>{''.join(head2)}</tr></thead>
+    {thead}
     <tbody>{''.join(body)}</tbody>
   </table>
   <div class="lb-foot">

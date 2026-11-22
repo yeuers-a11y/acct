@@ -89,12 +89,12 @@ def test_库里存着的旧模板加载时就被抬上来():
 
 
 def test_别的范围不受这条线影响():
-    """凭证纸 / 余额表 / 报表各有各的版式约定，不能跟着抬。
+    """凭证纸 / 报表各有各的版式约定，不能跟着抬。
 
     凭证纸要塞五行分录，报表要放得下几十行 —— 一起抬会把那些纸撑破。
+    科目余额表自 2026-11-22 起与两本账簿同一字号，已移出这一条。
     """
     assert validate_template("VOUCHER", {"font": {"size": 6}})["font"]["size"] == 6
-    assert validate_template("BALANCE", {"font": {"size": 9}})["font"]["size"] == 9
     assert validate_template("REPORT", {"font": {"size": 8}})["font"]["size"] == 8
 
 

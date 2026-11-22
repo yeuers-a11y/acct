@@ -49,6 +49,7 @@ from app.printing.template import (
     PRINT_ORDER_OPTIMIZED,
     PRINT_ORDERS,
     SCOPES,
+    balance_page_plan,
     ledger_book_detail_row,
     ledger_book_period_label,
     ledger_book_rows_per_page,
@@ -1443,12 +1444,28 @@ def _render_scope(
         # 这么显示，哪怕起止是同一期。
         if bal_from is not None:
             tpl = _balance_range_columns(tpl)
-        # **check 一起传下去**：合计行与试算行按它算（叶子级、与档位无关），
+        # **check 一起传下去**：合计行按它算（叶子级、与档位无关），
         # 与 Excel 导出同一份实现 —— 打印件与导出件必须是同一张纸。
-        doc = render_table_page(tpl, pv.context(db, book, period),
-                                _check_print_rows(pv.balance_rows(rows, check),
-                                                  "科目余额表"), 1, 1)
-        return _with_note(doc, note)
+        pv_rows = _check_print_rows(
+            pv.balance_rows(rows, check, mark_subtotals=subject_scope != "top"),
+            "科目余额表")
+        # 用友账簿式的页眉页脚（用户 2026-11-22）：右上角「页号 / 本币名称」，
+        # 页脚「核算单位 / 打印日期」。分页在服务端做，页号才与纸上对得上。
+        ctx = pv.context(
+            db, book, period,
+            period=ledger_book_period_label(bal_from.code if bal_from else None,
+                                            period.code))
+        ctx["print_date"] = print_date or date.today().strftime("%Y.%m.%d")
+        # 分页按**纸面高度**算（表头折行、科目名折行都会让行变高）：
+        # 固定行数切页会把页脚挤到第二张纸上，而页眉还印着「1-1」。
+        chunks = balance_page_plan(tpl, pv_rows)
+        docs = [
+            render_ledger_book_page(
+                tpl, ctx, chunk, page=index, pages=len(chunks), year="",
+                single_head=True)
+            for index, chunk in enumerate(chunks, start=1)
+        ]
+        return _with_note(wrap_pages(docs), note)
 
     to_period = period
     from_period = _period(db, book.id, from_period_id) if from_period_id else to_period
@@ -1840,8 +1857,10 @@ def export_balance(book_id: int, period_id: Optional[int] = None,
     label = f"{from_period.code}~{period.code}" if is_range else period.code
     data = xl.balance_excel({"rows": rows, "check": check, "period": label},
                             book_name=book.name)
+    # 文件名以**账套名**开头（用户 2026-11-22）：下载目录里几本账的同一张表
+    # 挨在一起，光看期间分不出是哪一本。
     return Response(content=data, media_type=XLSX_MIME,
-                    headers={"Content-Disposition": _filename(f"科目余额表_{label}.xlsx")})
+                    headers={"Content-Disposition": _filename(f"{book.name}_科目余额表_{label}.xlsx")})
 
 
 @router.get("/general-ledger.xlsx")
@@ -1913,8 +1932,9 @@ def export_general(book_id: int, period_id: Optional[int] = None,
         preparer=(user.real_name or user.username or ""),
         print_date=_print_date_arg(print_date))
     span = from_period.code if from_period.id == to_period.id else f"{from_period.code}-{to_period.code}"
+    # 与余额表同一套命名：账套名打头（用户 2026-11-22）。
     return Response(content=data, media_type=XLSX_MIME,
-                    headers={"Content-Disposition": _filename(f"总账_{span}.xlsx")})
+                    headers={"Content-Disposition": _filename(f"{book.name}_总账_{span}.xlsx")})
 
 
 @router.get("/report.xlsx")

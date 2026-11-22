@@ -97,11 +97,11 @@ def test_合计不是借贷两侧绝对值之和():
     assert _total(ws, COL_PCR) == Decimal("500.00")
 
 
-def test_不平衡时试算行把两边和差额都写出来():
-    """合计行只放得下一边（借方合计），贷方合计必须在别处现身。
+def test_不平衡时导出件也到合计行为止():
+    """不平衡的结论留在屏幕上；导出件不带试算行（用户 2026-11-22）。
 
-    单栏版式在合计行取了借方合计，试算成立时它等于贷方合计；真不平衡时差额
-    只有写在纸上才看得见 —— 只打一个 ✗ 等于让读纸面的人自己回头加几百行。
+    少了试算行，合计行仍然取 ``check`` 给的**借方合计**，不退回「表体逐行
+    相加」—— 那个算法既吃方向又重复计数（本文件前两条用例）。
     """
     rows = [_row("1001", opening=1000, pdr=500, ydr=500, closing=1500),
             _row("2202", opening=900, opening_side="贷", pcr=400, ycr=400,
@@ -112,9 +112,9 @@ def test_不平衡时试算行把两边和差额都写出来():
         book_name="乙"))
 
     text = "\n".join(str(c.value) for row in ws.iter_rows() for c in row)
-    assert "本期发生额不平衡" in text and "期末余额不平衡" in text, text
-    assert "1,400.00" in text, f"贷方合计没有出现在纸面上：{text}"
-    assert "1,500.00" in text, text
+    assert "试算" not in text, f"导出件里还有试算行：{text}"
+    assert _total_row(ws) == ws.max_row, "合计行下面还有内容"
+    assert _total(ws, COL_CLOSING) == Decimal("1500.00")
 
 
 # ------------------------------------------------------- ② 叶子级，不重复计数

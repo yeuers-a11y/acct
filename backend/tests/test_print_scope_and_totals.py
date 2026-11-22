@@ -206,13 +206,40 @@ def test_合计行内部不矛盾(client, auth, seeded_book, periods):
             f"{scope}：合计行内部不自洽：期初 {opening} + 本期借 {dr} ≠ 期末 {closing}")
 
 
+def test_余额表导出到合计行为止不带试算行(client, auth, seeded_book, periods):
+    """导出件到合计行为止；试算结论留在屏幕与打印预览（用户 2026-11-22）。"""
+    ws = _export(client, auth, seeded_book, periods[1], "all")
+    assert _total_row(ws) == ws.max_row, "合计行下面还有内容"
+    texts = {str(c.value) for row in ws.iter_rows() for c in row if isinstance(c.value, str)}
+    assert not any("试算" in t for t in texts), texts
+
+
+def test_仅一级档位不给带下级的一级科目加粗(client, auth, seeded_book, periods):
+    """「仅一级」档里带下级的一级科目是表体里的普通一行，不是汇总行。
+
+    加粗会让它看着像合计（用户 2026-11-22）；「全部」档里父子同表，父级
+    行确实是下级的上卷，仍然加粗。
+    """
+    def bold_rows(scope):
+        html = client.get(f"/api/books/{seeded_book.id}/print/balance.html",
+                          headers=auth,
+                          params={"period_id": periods[1].id,
+                                  "subject_scope": scope}).text
+        return re.findall(r'<tr class="lb-total">([\s\S]*?)</tr>', html)
+
+    top = bold_rows("top")
+    assert top and all("合计" in row for row in top), top
+    full = bold_rows("all")
+    assert any("5602" in row for row in full), "全部档位下父级行应当加粗"
+
+
 # --------------------------------------------------------------------- P3-3 HTML 合计
 
 
-def test_HTML打印的余额表也有合计行与试算行(client, auth, seeded_book, periods):
-    """Excel 有合计与试算、HTML 没有 —— 两份纸面对不上。
+def test_HTML打印的余额表也有合计行(client, auth, seeded_book, periods):
+    """HTML 打印与 Excel 导出是同一张纸：两边的合计行逐列相等。
 
-    断言的是**两边的数一样**：HTML 的合计行与 Excel 的合计行逐列相等。
+    试算结论不印在纸上（用户 2026-11-22），合计行是表的最后一行。
     """
     period = periods[1]
     html = client.get(f"/api/books/{seeded_book.id}/print/balance.html", headers=auth,
@@ -231,10 +258,17 @@ def test_HTML打印的余额表也有合计行与试算行(client, auth, seeded_
     assert cells[7] == "777.00", cells
     assert cells[9] == "1,277.00", cells
 
-    # 试算两行：平衡与否都写在纸上
-    assert "试算平衡" in html.text
-    assert "平衡 ✓" in html.text, html.text[-800:]
-    assert re.search(r'<tr class="check">', html.text), "HTML 打印没有试算行"
+    # 试算不印在纸上：屏幕上有「试算平衡 ✓」，纸面与导出件都到合计行为止。
+    assert "试算" not in html.text, html.text[-800:]
+    assert not re.search(r'<tr class="check">', html.text), "HTML 打印还有试算行"
+
+    # 用友账簿式的页眉页脚（用户 2026-11-22：余额表也要像总账这样）
+    assert "页号:" in html.text, html.text[:800]
+    assert "本币名称: 人民币" in html.text
+    assert "核算单位:" in html.text and "打印日期:" in html.text
+
+    # 四字表头放进 6% 的窄列时按两字一行折，不是浏览器折出来的 3+1
+    assert "期初<br>方向" in html.text and "期末<br>方向" in html.text
 
 
 def test_余额表打印的列头与屏幕逐列一致():
@@ -265,9 +299,13 @@ def test_区间模式下纸面改叫区间且不印本年两列(client, auth, se
     assert "区间借方" in html and "区间贷方" in html
     assert "本期借方" not in html and "本期贷方" not in html
     assert "本年借方" not in html and "本年贷方" not in html
-    # 少两列之后剩下的列要摊回满宽，否则纸面右边空出一块
-    widths = [float(w) for w in re.findall(r'<col style="width:([\d.]+)%"', html)]
-    assert len(widths) == 8 and abs(sum(widths) - 100) < 0.1, widths
+    # 少两列之后剩下的列要摊回满宽，否则纸面右边空出一块。
+    # 服务端分页后每页各有一份 colgroup —— 逐页都要是 8 列、各满 100%。
+    groups = re.findall(r"<colgroup>(.*?)</colgroup>", html, re.S)
+    assert groups, "纸面上没有列宽定义"
+    for group in groups:
+        widths = [float(w) for w in re.findall(r'<col style="width:([\d.]+)%"', group)]
+        assert len(widths) == 8 and abs(sum(widths) - 100) < 0.1, widths
 
 
 def test_HTML与Excel的合计行逐列相等(client, auth, seeded_book, periods):

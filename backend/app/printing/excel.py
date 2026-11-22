@@ -398,14 +398,11 @@ def vouchers_excel(rows: list[dict], *, title: str = "记账凭证", period: str
 
 # --------------------------------------------------------------------- 科目余额表
 
-#: 合计行用到的八个「按方向归过边」的数，以及试算行的文案 —— **都在
-#: ``app.printing.preview`` 里**（``balance_totals`` / ``balance_verdict``）。
-#:
-#: 合计与试算是**纸面口径**，Excel 导出与 HTML 打印印的是同一张纸：一份
-#: 实现、一个数字。以前 Excel 通道自己算、HTML 通道压根没有合计行 ——
+#: 合计行用到的八个「按方向归过边」的数**在 ``app.printing.preview`` 里**
+#: （``balance_totals``）。合计是**纸面口径**，Excel 导出与 HTML 打印用同一份
+#: 实现、同一个数字。以前 Excel 通道自己算、HTML 通道压根没有合计行 ——
 #: 「打出来的那张」与「导出来的那张」对不上（审计 P1-4 / P3-3）。
 from app.printing.preview import balance_totals as _balance_totals  # noqa: F401
-from app.printing.preview import balance_verdict as _verdict  # noqa: F401
 from app.printing.template import REPORT_LINE_NO, REPORT_STATIC, report_column_sides
 
 
@@ -464,9 +461,12 @@ def balance_excel(payload: dict, *, book_name: str) -> bytes:
 
     r += 1
     ws.cell(row=r, column=2, value="合计").font = Font(bold=True)
-    # 单栏的「期初 / 期末」在合计行只放得下一边，取**借方合计**。试算平衡成立
-    # 时借方合计 == 贷方合计，两边同值，所以这一格就是试算合计本身；真不平衡
-    # （不该发生，但账确实会错）时差额由下面两行试算行明写出来，不会藏起来。
+    # 单栏的「期初 / 期末」在合计行只放得下一边，取**借方合计**：试算平衡
+    # 成立时借方合计 == 贷方合计，两边同值。
+    #
+    # 导出件到合计行为止，**不带试算两行**（用户 2026-11-22）：导出的余额表是
+    # 给客户和审计逐格核对的底稿，「平衡 ✓」这类结论只留在屏幕上 ——
+    # 而且屏幕上也只在**不平**时才提示（见 frontend BalanceSheet.vue）。
     #
     # 第 9 列是「方向」，合计行没有方向可言 —— 以前把期末合计写在了那一列，
     # 于是一格方向列里躺着一个金额，而真正的「期末」列空着。
@@ -477,16 +477,6 @@ def balance_excel(payload: dict, *, book_name: str) -> bytes:
     for c in range(1, 11):
         ws.cell(row=r, column=c).border = HEADER_BOX
     _money_style(ws, r, range(4, 11))
-
-    check = payload["check"]
-    r += 2
-    ws.cell(row=r, column=2, value="试算平衡：").font = Font(bold=True)
-    # 试算行把**两边**的数一起写出来，不只是 ✓/✗：单栏版式在合计行只留了
-    # 借方合计，贷方合计在这里现身，收到纸面上的人不必自己回头加一遍。
-    ws.cell(row=r, column=4, value=_verdict(
-        check, "period_balanced", "本期发生额", totals["period_debit"], totals["period_credit"]))
-    ws.cell(row=r + 1, column=4, value=_verdict(
-        check, "closing_balanced", "期末余额", totals["closing_debit"], totals["closing_credit"]))
 
     return _to_bytes(wb)
 

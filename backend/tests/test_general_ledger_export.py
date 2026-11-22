@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import io
+from urllib.parse import unquote
 
 from openpyxl import load_workbook
 
@@ -115,6 +116,8 @@ def test_文件名写明的区间与传入的一致(client, auth, db, book, peri
     assert multi.status_code == 200, multi.text
     assert "2026-03-2026-05.xlsx" in multi.headers["content-disposition"], \
         multi.headers["content-disposition"]
+    # 账套名打头（用户 2026-11-22）：下载目录里几本账的同一张表靠它区分。
+    assert f"{book.name}_总账_" in unquote(multi.headers["content-disposition"])
 
 
 def test_区间外的凭证不计入本期发生额(db, client, auth, book, periods, subjects, make_voucher):

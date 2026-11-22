@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from datetime import date
 from decimal import Decimal
+from urllib.parse import unquote
 
 import pytest
 
@@ -260,6 +261,8 @@ def test_导出与页面是同一段区间(client, auth, db, book, make_voucher)
     # 文件名里要说清是跨段的，避免一个月一份的命名习惯盖住这件事
     assert f"{periods[1].code}" in r.headers["Content-Disposition"]
     assert f"{periods[2].code}" in r.headers["Content-Disposition"]
+    # 账套名打头：几本账的同一张表放在一个下载目录里靠它区分（用户 2026-11-22）
+    assert f"{book.name}_科目余额表_" in unquote(r.headers["Content-Disposition"])
 
 
 def test_打印预览也吃区间(client, auth, db, book, make_voucher):

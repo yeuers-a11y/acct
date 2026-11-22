@@ -12,11 +12,11 @@
 它们**必须是同一份内容**：
 
 * **代码里的出厂默认**（``DEFAULT_TEMPLATES``）—— 某一范围一份存下来的模板
-  都没有时，它就是唯一的兜底。科目余额表（``BALANCE``）至今没有基线行，
-  它的基线就是这一份。
+  都没有时，它就是唯一的兜底。
 * **库里的基线行**（``print_template`` 里 ``book_id IS NULL AND user_id IS
-  NULL`` 那份）—— 总账 / 明细账各有一行（2026-10-22 由用户自己调出来的那份
-  定为基线），由 ``scripts/set_ledger_baseline.py`` 从代码默认值同步。
+  NULL`` 那份）—— 三个范围各有一行（由用户自己调出来的那份定为基线：
+  总账 / 明细账 2026-10-22，科目余额表 2026-11-22），由
+  ``scripts/set_ledger_baseline.py`` 从代码默认值同步。
 
 所以改代码一处，再用那个脚本把库里的拉齐 —— 两边不会各说各话
 （这正是 ``set_ledger_baseline.py`` 文档里那句「改版式只改一处」的由来）。
@@ -166,7 +166,7 @@ def test_基线脚本同步后库里的那份也是锁定的(db, book):
     from app.models.printing import PrintTemplate
 
     script = _load_ledger_baseline()
-    for scope in ("LEDGER", "DETAIL_LEDGER"):
+    for scope in LOCKED_SCOPES:
         script.apply_scope(db, scope, apply=True)
         db.flush()
         base = db.scalar(select(PrintTemplate).where(
