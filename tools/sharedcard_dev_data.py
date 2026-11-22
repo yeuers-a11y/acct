@@ -47,7 +47,7 @@ id 怎么处理
 ``entry``               （不撞）                   ``subject_id``
 ======================  ==========================  ======================
 
-**账套 id 不平移**：生产的账套 id（12..17、24）与本机的（18）不重叠，
+**账套 id 不平移**：生产的账套 id（13..17、24、26..31）与本机的（18）不重叠，
 原样搬过来 —— 插件表里那些 ``book_id`` 也就跟着对上了。
 
 **分录 id 不平移**：生产的分录 id 最大 39307，本机最小 63904，不重叠。
@@ -58,14 +58,22 @@ from __future__ import annotations
 
 import argparse
 import csv
+import datetime
+import decimal
+import json
 import os
 import sys
 from pathlib import Path
 
 import psycopg
 
-#: 插件**用到的**账套：成员表里那 7 本（13..17、24 加上存原件的 12）。
-BOOKS = [12, 13, 14, 15, 16, 17, 24]
+#: 插件**用到的**账套：成员表里那 12 本（13..17、24、26..31）。
+#:
+#: **2026-11-22 按生产实测重算**：原来写的是 ``[12..17, 24]``，那是七本。
+#: 现在共享卡的成员分布在 10 张卡上 —— 卡 3 占 13/14/15/16/17/24/26/27/28/29，
+#: 其余 9 张都挂在 30（物业）、31（租金）上。账套 12 **生产上已经不存在了**
+#: （早就删了），留着它会白导一份空账套。
+BOOKS = [13, 14, 15, 16, 17, 24, 26, 27, 28, 29, 30, 31]
 
 #: 冲突时整体平移的偏移。取一个「本机现有 id 永远够不到」的数：
 #: 本机最大的 id 是 64729，一百万足够远，又不会溢出 int32。
@@ -370,11 +378,16 @@ def load_csv(local, table: str, path: Path, columns: list[str],
     with path.open("r", encoding="utf-8", newline="") as handle:
         reader = csv.reader(handle)
         header = next(reader)
-        if header != columns:
+        if set(header) != set(columns):
             raise SystemExit(
-                f"{path.name} 的列与本机不一致 —— 导出与导入的列顺序必须一致。\n"
+                f"{path.name} 的列与本机不一致 —— 导出与导入的列**集合**必须一致。\n"
                 f"  文件：{header}\n  本机：{columns}")
-        rows = [row for row in reader]
+        # **列顺序可以不同** —— COPY 语句里列名是写明的，数据按那个顺序发。
+        # 生产的表是历史上一列一列加出来的，列顺序与本机（alembic 建的）未必
+        # 一样（``sys_user_book`` 的 ``sort_order`` 就是后来插到中间的）。
+        # 按 header 把每行重排成本机顺序，集合对得上就行。
+        order = [header.index(name) for name in columns]
+        rows = [[row[i] for i in order] for row in reader]
     rows = order_parents_first(table, columns, rows)
     if table == "period":
         rows, locks = unlock_periods(columns, rows)
@@ -420,7 +433,12 @@ def restore_voucher_status(local, statuses: list[tuple]) -> int:
 
 
 def unlock_periods(columns: list[str], rows: list[list[str]]) -> tuple[list[list[str]], list[tuple]]:
-    """期间按**未结账**插进去；把生产的结账状态收下来，凭证装完再恢复。"""
+    """期间按**未结账**插进去；把生产的结账状态收下来，凭证装完再恢复。
+
+    ``locked`` 的文本认 ``t`` 与 ``true`` 两种 —— PG 的 ``COPY TO`` 输出
+    ``t``/``f``，别处的导出器可能给 ``true``/``false``。认错一种的后果是
+    **已结账的期间没被解锁**，接着插凭证就被 ``fn_voucher_guard`` 挡下。
+    """
     id_index = columns.index("id")
     lock_index = columns.index("locked")
     closed_at_index = columns.index("closed_at")
@@ -429,8 +447,9 @@ def unlock_periods(columns: list[str], rows: list[list[str]]) -> tuple[list[list
     out = []
     for row in rows:
         locked, closed_at, closed_by = row[lock_index], row[closed_at_index], row[closed_by_index]
-        if locked == "t":
-            locks.append((row[id_index], locked, closed_at, closed_by))
+        if locked.strip().lower() in ("t", "true"):
+            locks.append((row[id_index], "t" if locked.strip().lower() == "t" else "true",
+                          closed_at, closed_by))
             row = list(row)
             row[lock_index] = "f"
             row[closed_at_index] = NULL_MARKER
@@ -471,6 +490,77 @@ def reset_sequences(local) -> list[str]:
     return done
 
 
+def cmd_probe(args) -> int:
+    """在**生产机**上跑：只读地把这些表导成 CSV（阶段 0 冻结 golden 用）。
+
+    与 ``sql`` 子命令的关系：``sql`` 在本机跑，生成「在生产机上执行的
+    COPY TO」脚本；``probe`` 直接在生产机上跑，逐表 SELECT 出来写成 CSV。
+    两者用**同一套**列顺序与 id 平移（``table_columns`` / ``select_columns``
+    / ``where_clause``），所以导出与导入不会两处漂移。
+
+    **只读**：全程只有 SELECT（连接上先 ``SET TRANSACTION READ ONLY``），
+    写出去的是 CSV 文件，不碰生产的任何写路径。
+
+    连接串取宿主自己的配置（``app.core.config.settings``）—— 生产库只认
+    本机连接，配置在 ``.env`` 里，而 ``.env`` 是**相对 cwd** 读的：
+    必须在后端根目录下跑。
+    """
+    backend_root = os.environ.get("CWQ_BACKEND_ROOT")
+    if backend_root:
+        os.chdir(backend_root)
+        sys.path.insert(0, backend_root)
+    from app.core.config import settings  # noqa: PLC0415
+
+    out_dir = Path(args.out)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    url = settings.database_url.replace("+psycopg", "")
+    total = 0
+    with psycopg.connect(url) as prod:
+        prod.execute("SET TRANSACTION READ ONLY")
+        for table in IMPORT_ORDER:
+            columns = table_columns(prod, table)
+            exprs = ", ".join(select_columns(table, columns))
+            with prod.cursor() as cur:
+                cur.execute(f"SELECT {exprs} FROM {table} WHERE {where_clause(table)}")
+                rows = cur.fetchall()
+            path = out_dir / f"{table}.csv"
+            with path.open("w", encoding="utf-8", newline="") as handle:
+                writer = csv.writer(handle, lineterminator="\n")
+                writer.writerow(columns)
+                for row in rows:
+                    writer.writerow([_pg_text(value) for value in row])
+            total += len(rows)
+            print(f"  {table:34s} {len(rows):>7d} 行 → {path.name}", flush=True)
+    print(f"== 合计 {total} 行")
+    return 0
+
+
+def _pg_text(value) -> str:
+    """一个值 → PostgreSQL 的文本表示（与 COPY TO 的输出同形）。
+
+    JSONB 用 JSON 文本、时间戳用 ISO、布尔用 ``t``/``f`` —— 导入端走的是
+    **文本格式 COPY**，PG 自己按列类型做输入转换，所以这样写就能直接吃。
+
+    **布尔必须写 ``t``/``f``**：导入侧认的是这一对（``unlock_periods`` 看
+    ``locked == "t"``）。写成 ``true``/``false`` 的话，那些已结账的期间
+    不会被解锁，接着插凭证就被 ``fn_voucher_guard`` 挡下 ——
+    「会计期间已结账，禁止新增凭证」。
+    """
+    if value is None:
+        return NULL_MARKER
+    if isinstance(value, bool):
+        return "t" if value else "f"
+    if isinstance(value, (dict, list)):
+        return json.dumps(value, ensure_ascii=False)
+    if isinstance(value, (datetime.datetime, datetime.date, datetime.time)):
+        return value.isoformat()
+    if isinstance(value, decimal.Decimal):
+        return str(value)
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return "\\x" + bytes(value).hex()
+    return str(value)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -478,6 +568,9 @@ def main() -> int:
     sql.add_argument("--out", default="/tmp/sc_export", help="CSV 输出目录")
     sql.add_argument("--database-url", default=None, help="本机 dev 库连接串（读列顺序用）")
     sql.set_defaults(func=cmd_sql)
+    probe = sub.add_parser("probe", help="在生产机上跑：只读导出成 CSV")
+    probe.add_argument("--out", default="/tmp/sc_export", help="CSV 输出目录")
+    probe.set_defaults(func=cmd_probe)
     imp = sub.add_parser("import", help="把 CSV 导进本机 dev 库")
     imp.add_argument("--from", dest="source", required=True, help="CSV 目录")
     imp.add_argument("--database-url", default=None)
