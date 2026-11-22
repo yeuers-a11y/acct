@@ -94,8 +94,8 @@ await step('科目余额表查到 66,000', async () => {
   await page.waitForTimeout(700)
   const body = await page.locator('.ledger').innerText()
   if (!body.includes('66,000.00')) throw new Error('余额表未出现 66,000.00')
-  const okFlag = await page.locator('.balance-check.ok').count()
-  if (!okFlag) throw new Error('试算未显示平衡')
+  const badFlag = await page.locator('.balance-check.bad').count()
+  if (badFlag) throw new Error('试算提示条出现了（平衡时不该出现）')
 })
 await page.screenshot({ path: `${out}/23-balance-2027.png` })
 

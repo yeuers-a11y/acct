@@ -61,8 +61,10 @@ await step('打开科目余额表', async () => {
   await page.click('.el-menu-item:has-text("科目余额表")')
   await page.waitForSelector('.ledger .el-table__row', { timeout: 10000 })
   await page.waitForTimeout(500)
-  const ok = await page.locator('.balance-check.ok').count()
-  if (!ok) throw new Error('试算未显示为平衡')
+  const bad = await page.locator('.balance-check.bad').count()
+  // 试算提示条只在**不平**时出现（用户 2026-11-22）；平衡时没有提示条可看，
+  // 所以这里查的是「不该出现的那条在不在」。
+  if (bad) throw new Error('试算提示条出现了（平衡时不该出现）')
 })
 await page.screenshot({ path: `${out}/03-balance.png` })
 
