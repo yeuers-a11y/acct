@@ -85,14 +85,14 @@ ES module 一起白屏，只能去控制台刷目录。用户 2026-11-23 在 ESA
 | --- | --- |
 | 边缘取入口 `index-BzZpSX7a.js`（带 `Origin`） | `200`、`content-type: text/javascript`、`ACAO: *` |
 | 同一条再不带到 `Origin` 取 | `200`、`ACAO: *` —— **不带 Origin 也不缺** |
-| `curl https://cdn.xins.live/api/print/fonts/v/d215a37faf3b/nsc-000.woff2` | `200 font/woff2`，**一个 `access-control-*` 都没有** |
+| `curl https://cdn.xins.live/api/print/fonts/v/d215a37faf3b/nsc-000.woff2` | 发布当时 `200 font/woff2`，**一个 `access-control-*` 都没有**；当天晚些用户扩了规则路径条件后复查，四种取法都带（见下方遗留第 1 条） |
 
 ### 遗留（要人动手的）
 
-1. **`/api/print/fonts/**` 仍无 ACAO** —— 规则的路径条件只覆盖含 `assets` 的
-   路径。跨源 `@font-face` **强制**走 CORS，缺了就是「锁定字体静默回退成系统
-   字体」，界面上**不报错**，只能看出打印的字形不对。要扩路径条件到
-   `/api/print/fonts/*`（可选再加 `/api/print/invoices/*`），扩完**不用清缓存**。
+1. ~~**`/api/print/fonts/**` 仍无 ACAO**~~ —— **当天晚些用户已经扩了路径条件，
+   已核验**：字体分片在 HIT（带/不带 `Origin`）与 MISS（带/不带 `Origin`）
+   四种取法下**都带、且只有一条** ACAO（回源那次 OSS 也加一条，没有重复头）。
+   旧缓存条目同样不用清。
 2. **仓库里的 nginx 模板改了，但没生效** —— 发布脚本不安装 nginx 配置，线上
    用的仍是手工装的那份。这与上一条互补：模板管镜像回源那条路，控制台规则管
    边缘；两条都不做，字体就一直是系统字体。

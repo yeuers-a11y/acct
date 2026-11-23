@@ -776,14 +776,13 @@ chunk 仍然是 HIT 且没有 ACAO** ⇒ 切之前要在 ESA 控制台刷新一�
 现在也带上了 ⇒ **不用清缓存**。核对缓存状态时**仍然建议带**
 `-H "Origin: https://acct.xins.live"` —— 要看到与浏览器一致的响应。
 
-> ⚠ **规则的作用范围只有含 `assets` 的路径**（且大小写敏感）。**打印字体**
-> （`/api/print/fonts/v/<版本>/*.woff2`）**不在里面** —— 而跨源字体取回
+> **规则的作用范围**（2026-11-23）：`/assets/*` 与**打印字体**
+> （`/api/print/fonts/*`）都在里面 —— 字体那条是当天补的，因为跨源字体取回
 > **强制**走 CORS 校验，缺 ACAO 就是「锁定字体静默回退系统字体」（页面不报错，
-> 只有控制台一行）。2026-11-23 实测：那条 woff2 的边缘响应**没有任何
-> `access-control-*` 头**，真浏览器报 `Access to font at … has been blocked by
-> CORS policy`。**要把规则的路径条件扩到 `/api/print/fonts/*`**（建议连
-> `/api/print/invoices/*` 一起）—— 这是控制台上的动作，扩完不用清缓存
-> （规则对已缓存条目也生效）。
+> 只有控制台一行）。补完实测四种取法**都带、且只有一条** ACAO：HIT 带/不带
+> `Origin`、MISS 带/不带 `Origin`（回源那次 OSS 也会加一条，没有变成重复头）。
+> **发票图**（`/api/print/invoices/*`）还是 `<img>` 引的，`<img>` 不受 CORS
+> 约束，加不加都不影响显示。
 
 **发布时会自动「校正」边缘缓存**（`deploy/scripts/cdn_prewarm.sh`）：上传完
 OSS 之后，带 `Origin` 把每个资源在边缘上打一遍，确认它在边缘上**取得到、
