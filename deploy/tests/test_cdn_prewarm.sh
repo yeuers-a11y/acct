@@ -84,7 +84,7 @@ stop_edge
 if [[ "$rc" -eq 0 ]]; then
   ok "边缘带 ACAO 时退出码 0"
 else
-  no "边缘带 ACAO 时应退出 0，实际 $rc：$out"
+  no "边缘带 ACAO 时应退出 0，实际 ${rc}：$out"
 fi
 # **核心断言**：每一个请求都必须带 Origin —— 不带就把一份「没有 ACAO」的
 # 响应填进边缘缓存，那正是白屏的成因。
@@ -105,7 +105,7 @@ stop_edge
 if [[ "$rc" -eq 1 ]]; then
   ok "JS 缺 ACAO 时退出码 1（挡住发布）"
 else
-  no "JS 缺 ACAO 时应退出 1，实际 $rc：$out"
+  no "JS 缺 ACAO 时应退出 1，实际 ${rc}：$out"
 fi
 if grep -q "index-abc.js" <<<"$out"; then
   ok "输出点名了缺 ACAO 的 JS 文件"
@@ -120,7 +120,7 @@ out="$(bash "$SCRIPT" "http://127.0.0.1:18899/" "$DIST" 2>&1)"; rc=$?
 if [[ "$rc" -eq 0 ]]; then
   ok "边缘不可达时退出码 0（只警告，不挡发布）"
 else
-  no "边缘不可达时应退出 0，实际 $rc：$out"
+  no "边缘不可达时应退出 0，实际 ${rc}：$out"
 fi
 if grep -q "不可达" <<<"$out"; then
   ok "输出说明了「边缘不可达」"
