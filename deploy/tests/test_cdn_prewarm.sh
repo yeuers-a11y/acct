@@ -38,6 +38,18 @@ class H(http.server.BaseHTTPRequestHandler):
         origin = self.headers.get("Origin")
         with open(LOG, "a", encoding="utf-8") as fh:
             fh.write(json.dumps({"path": self.path, "origin": origin}) + "\n")
+        # **OSS 的错误响应同样带 ACAO**（实测 404 的头里就有
+        # ``access-control-allow-origin: *``）—— 只看 ACAO 的话，「资源在 CDN 上
+        # 根本不存在」会被判成「一切正常」。这一档就是钉这个形态的。
+        if MODE == "notfound" and self.path.endswith(".js"):
+            body = b"<Error>NoSuchKey</Error>"
+            self.send_response(404)
+            self.send_header("Content-Type", "application/xml")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            self.wfile.write(body)
+            return
         body = b"/* x */"
         self.send_response(200)
         self.send_header("Content-Type", "application/javascript")
@@ -111,6 +123,26 @@ if grep -q "index-abc.js" <<<"$out"; then
   ok "输出点名了缺 ACAO 的 JS 文件"
 else
   no "输出没点名缺 ACAO 的文件：$out"
+fi
+
+# ---------------------------------------------------------------------------
+# 2b) 边缘对 .js 回 404（**错误响应也带 ACAO**）→ 一样要挡住发布
+# ---------------------------------------------------------------------------
+# 这是那道护栏最该拦、却差点放行的形态：只看 ACAO 的话，「资源在 CDN 上根本
+# 不存在」会被判成「一切正常」，浏览器取入口 chunk 拿到 404 → 白屏。
+PORT=18803
+start_edge notfound "$PORT" || exit 1
+out="$(bash "$SCRIPT" "http://127.0.0.1:$PORT/" "$DIST" 2>&1)"; rc=$?
+stop_edge
+if [[ "$rc" -eq 1 ]]; then
+  ok "JS 取不到（404）时退出码 1（挡住发布）"
+else
+  no "JS 取不到（404）时应退出 1，实际 ${rc}：$out"
+fi
+if grep -q "404" <<<"$out"; then
+  ok "输出点名了 404"
+else
+  no "输出没提 404：$out"
 fi
 
 # ---------------------------------------------------------------------------

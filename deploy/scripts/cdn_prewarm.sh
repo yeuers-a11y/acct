@@ -32,10 +32,14 @@
 # 连**上一版已经被污染**的条目也一起修掉（强制回源重填）。
 #
 # ---------------------------------------------------------------------------
-# 为什么 .js 缺 ACAO 是「致命」，别的只是警告
+# 为什么 .js 「缺 ACAO」与「取不到」是「致命」，别的只是警告
 # ---------------------------------------------------------------------------
 # * `.js` —— 跨源加载的 **ES module 一律走 CORS 校验**（浏览器没有「不校验」
 #   的选项）。缺 ACAO = 脚本不执行 = 白屏。挡住发布。
+# * `.js` 取不到（404/403）—— 源站没有这个键（上传的桶与 CDN 的源站桶不是同一
+#   个，或上传没生效）。**错误响应同样带 ACAO**（OSS 实测 404 的头里就有
+#   `access-control-allow-origin: *`），所以只看 ACAO 会把它放过去 ——
+#   而浏览器拿到 404 的入口 chunk，一样是白屏。同样挡住发布。
 # * `.css` —— `<link rel=stylesheet>` 默认**不**走 CORS 校验，缺 ACAO 不影响
 #   样式生效（但它内部引用的字体要）。只警告。
 #
@@ -87,13 +91,44 @@ for f in "$ASSETS_DIR"/*; do
   fi
   name="$(basename "$f")"
   url="${BASE}assets/${name}"
-  # -D - 把响应头写到 stdout；-o /dev/null 丢掉 body。
+  # -D - 把响应头写到 stdout；-o /dev/null 丢掉 body；-w 把状态码也带出来。
   # **必须带 Origin**：不带就会把一份「没有 ACAO」的响应填进边缘缓存。
-  headers="$(curl -sS -o /dev/null -D - -m 20 \
+  headers="$(curl -sS -o /dev/null -D - -m 20 -w '\n__HTTP_STATUS__%{http_code}' \
       -H "Origin: $ORIGIN" -H "Cache-Control: no-cache" \
       "$url" 2>/dev/null | tr -d '\r')"
   if [[ -z "$headers" ]]; then
     failed=$((failed + 1))
+    continue
+  fi
+  # **状态码也要看** —— 只看 ACAO 是不够的。
+  #
+  # OSS 的**错误响应同样带 ACAO**（实测 404 的响应头里就有
+  # ``access-control-allow-origin: *``）。于是「这个资源在 CDN 上根本不存在」
+  # 会被判成「带 ACAO，一切正常」，发布照过，浏览器取入口 chunk 拿到 404
+  # → ES module 不执行 → **白屏**。这道护栏最该拦的形态恰恰是它放行的形态。
+  status="$(sed -n 's/^__HTTP_STATUS__//p' <<<"$headers" | tail -1)"
+  if [[ -z "$status" || "$status" == "000" ]]; then
+    # 连不上 / 边缘没回话 —— 网络问题，不该把一次发布判死（理由见文件头）。
+    failed=$((failed + 1))
+    continue
+  fi
+  if [[ "$status" == "404" || "$status" == "403" || "$status" == "410" ]]; then
+    # **资源在边缘上取不到**：源站没有这个键（上传的桶与 CDN 的源站桶不是同一个，
+    # 或上传其实没生效），或者被边缘拒了。浏览器拿到 404 的入口 chunk 就是白屏。
+    if [[ "$name" == *.js ]]; then
+      bad_js=$((bad_js + 1))
+      echo "  ✗ $name —— 边缘回 ${status}（这个资源在 CDN 上取不到，浏览器会拿到 404）"
+      echo "      ES module 取不到就等于白屏，挡住发布。"
+    else
+      bad_other=$((bad_other + 1))
+      echo "  ⚠ $name —— 边缘回 $status"
+    fi
+    continue
+  fi
+  if [[ "$status" != "200" && "$status" != "206" && "$status" != "304" ]]; then
+    # 5xx 之类：边缘自己在报错。跟「连不上」归一类 —— 只警告，不挡发布。
+    failed=$((failed + 1))
+    echo "  ⚠ $name —— 边缘回 ${status}（边缘自己在报错）"
     continue
   fi
   if grep -qi "^access-control-allow-origin:" <<<"$headers"; then
@@ -108,7 +143,7 @@ for f in "$ASSETS_DIR"/*; do
   fi
 done
 
-echo "边缘校正：$ok 个带 ACAO，$bad_js 个 JS 缺 ACAO，$bad_other 个其它资源缺 ACAO，$failed 个没拿到响应"
+echo "边缘校正：$ok 个带 ACAO，$bad_js 个 JS 缺 ACAO 或取不到，$bad_other 个其它资源缺 ACAO 或取不到，$failed 个没拿到响应"
 if [[ "$failed" -gt 0 ]]; then
   echo "  ⚠ 有 $failed 个请求没拿到响应（边缘不可达？）—— 没能校正，上线前请人工确认"
 fi
