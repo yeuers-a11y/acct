@@ -2244,6 +2244,34 @@ if [[ "$CWQ_CDN_UPLOAD" == "1" ]]; then
    **前端产物没切** —— 现网仍在跑上一版的前端，CDN 里的资源也还是上一版。
    修好后重新发布即可（上传是幂等的：文件名带哈希，重传同一个文件覆盖即可）。"
   fi
+
+  # -----------------------------------------------------------------------
+  # 边缘缓存校正：带 Origin 把每个资源在边缘上重填一遍
+  # -----------------------------------------------------------------------
+  # **为什么必须做这一步**：OSS 的 CORS 只在请求带 Origin 时才回 ACAO，而
+  # 边缘的缓存**只按 URL 分键** —— 谁先填的那份就长期是那份（按年算的
+  # max-age）。不带 Origin 的抓取（监控、爬虫、我们自己拿 curl 核对缓存
+  # 状态）会把一份「没有 ACAO」的响应填进边缘缓存，之后浏览器带 Origin
+  # 来取，命中它，跨源的 ES module 直接被 CORS 拒掉 —— **白屏**。
+  # 2026-11-22 就因此坏过两次（见 docs/release-log.md）。
+  #
+  # 只在「静态基址是绝对地址」时做（= 静态真的在 CDN 上）。同源部署不需要。
+  # 缺脚本就跳过并提醒 —— 别为了这一步把发布卡死。
+  if [[ "$CWQ_ASSET_BASE" == http://* || "$CWQ_ASSET_BASE" == https://* ]]; then
+    PREWARM_SCRIPT="$SCRIPT_DIR/scripts/cdn_prewarm.sh"
+    if [[ -f "$PREWARM_SCRIPT" ]]; then
+      log "  校正边缘缓存（带 Origin 重填一遍）"
+      if ! bash "$PREWARM_SCRIPT" "$CWQ_ASSET_BASE" "$FRONT_IN/dist" "${CWQ_ORIGIN:-}"; then
+        die "边缘缓存里有 **.js** 资源缺少 Access-Control-Allow-Origin。
+   这批资源上线后浏览器会拒绝执行（白屏）—— **前端产物没切**，现网仍在跑上一版。
+   修法：去 ESA 控制台给 cdn.xins.live 刷一次 /assets/*（或给 /assets/* 配一条
+   无条件加 ACAO 的响应头规则），再重新发布。"
+      fi
+    else
+      log "  ⚠ 找不到 $PREWARM_SCRIPT —— 跳过边缘缓存校正"
+      log "     （边缘里若缓存了不带 ACAO 的响应，上线后会白屏；请手动带 Origin 刷一遍）"
+    fi
+  fi
 fi
 # 理由同后端那一步：--no-same-owner 挡住 CI runner 的 uid，chown 把属主
 # 显式交给服务账号。nginx 以 root 读它，两种属主都读得到，但只有后者是对的。

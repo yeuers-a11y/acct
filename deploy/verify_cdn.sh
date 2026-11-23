@@ -65,7 +65,14 @@ ok(){ echo "  OK   $1"; PASS=$((PASS+1)); }
 no(){ echo "  FAIL $1"; FAIL=$((FAIL+1)); }
 
 # 取某个 URL 的响应头（小写键名，便于 grep）
-head_of(){ curl -sS -I -m 20 "$1" 2>/dev/null | tr -d '\r' | tr 'A-Z' 'a-z'; }
+#
+# **必须带 Origin**：CDN 上的静态资源被跨源加载时（ES module 一律走 CORS
+# 校验），OSS 只在请求带 Origin 时才回 Access-Control-Allow-Origin；而边缘
+# 的缓存**只按 URL 分键**，谁先填的那份就长期是那份。不带 Origin 去核对
+# 缓存状态，等于往边缘缓存里填一份「没有 ACAO」的响应 —— 之后浏览器带
+# Origin 来取，命中它，脚本直接被 CORS 拒掉（白屏）。
+# 2026-11-22 就因此坏过两次（见 docs/release-log.md）。
+head_of(){ curl -sS -I -m 20 -H "Origin: $BASE" "$1" 2>/dev/null | tr -d '\r' | tr 'A-Z' 'a-z'; }
 
 # 取某个头的值（第一个）
 value_of(){ grep -m1 "^$1:" <<<"$2" | cut -d: -f2- | sed 's/^ *//'; }
@@ -79,6 +86,10 @@ value_of(){ grep -m1 "^$1:" <<<"$2" | cut -d: -f2- | sed 's/^ *//'; }
 # 认不出来时报「没上 CDN」，别报成「缓存没生效」，方向不能错。
 # ---------------------------------------------------------------------------
 CDN_PROVIDER=""
+# 站点**本身**是不是在 CDN 后面。生产有另一种形态（2026-11-21 起）：
+# 页面与 API 直连源站，**只有静态资源**在 CDN 上。那种形态下「站点路径上
+# 没有 CDN 缓存状态头」是**预期**，不是故障 —— 报成 FAIL 只会让人去追幻影。
+SITE_DIRECT=0
 detect_cdn(){
   local h="$1"
   if [[ -n "$(value_of "cf-cache-status" "$h")" ]]; then
@@ -91,6 +102,7 @@ detect_cdn(){
     CDN_PROVIDER="通用 X-Cache"
   else
     CDN_PROVIDER="（未识别：响应里没有任何 CDN 缓存状态头）"
+    SITE_DIRECT=1
   fi
 }
 
@@ -123,10 +135,24 @@ cache_status(){
 unreachable(){ [[ -z "$1" ]]; }
 
 # 从入口 HTML 里抠出第一个静态资源（带哈希的那个）
+#
+# **两种形态都要认**：
+#   src="/assets/index-xxx.js"                        —— 同源部署
+#   src="https://cdn.xins.live/assets/index-xxx.js"   —— 静态基址在构建期
+#                                                      定死（2026-11-22 起的生产形态）
+# 只认第一种的话，生产形态下这个脚本会误报「入口页里没找到资源」。
 entry_asset(){
   curl -sS -m 20 "$BASE/" 2>/dev/null \
-    | grep -oE '(src|href)="/assets/[^"]+\.(js|css)"' \
+    | grep -oE '(src|href)="[^"]*/assets/[^"]+\.(js|css)"' \
     | head -1 | sed -E 's/.*"(.*)"/\1/'
+}
+
+# 入口 HTML 里抠出来的可能是相对路径，也可能是 CDN 的绝对地址
+asset_url(){
+  case "$1" in
+    http://*|https://*) echo "$1" ;;
+    *) echo "$BASE$1" ;;
+  esac
 }
 
 echo "== CDN 自检：$BASE =="
@@ -150,7 +176,11 @@ fi
 ST=$(cache_status "$H")
 CC=$(value_of "cache-control" "$H")
 if [[ -z "$ST" ]]; then
-  no "响应里没有任何 CDN 缓存状态头 —— 这条路径前面**没有 CDN**（或者被跳过了加速）"
+  if [[ "$SITE_DIRECT" == "1" ]]; then
+    ok "站点直连源站（不在 CDN 后面）—— 这条不适用"
+  else
+    no "响应里没有任何 CDN 缓存状态头 —— 这条路径前面**没有 CDN**（或者被跳过了加速）"
+  fi
 elif [[ "$ST" == "hit" ]]; then
   no "入口页被 CDN 缓存了（${CDN_PROVIDER}：hit）—— 发布之后用户会一直拿到旧版本"
   no "  修法：缓存规则里让 / 不缓存（且源站的 Cache-Control: no-cache 要保留）"
@@ -171,7 +201,11 @@ H=$(head_of "$BASE/runtime-config.js")
 ST=$(cache_status "$H")
 CC=$(value_of "cache-control" "$H")
 if [[ -z "$ST" ]]; then
-  no "没有 CDN 缓存状态头（前面没有 CDN？）"
+  if [[ "$SITE_DIRECT" == "1" ]]; then
+    ok "站点直连源站（不在 CDN 后面）—— 这条不适用"
+  else
+    no "没有 CDN 缓存状态头（前面没有 CDN？）"
+  fi
 elif [[ "$ST" == "hit" ]]; then
   no "运行时配置被 CDN 缓存了（${CDN_PROVIDER}：hit）—— 改了 API/CDN 地址不会生效"
   no "  修法：缓存规则里让 /runtime-config.js 不缓存（源站的 no-cache 也要保留）"
@@ -198,8 +232,9 @@ if [[ -z "$ASSET" ]]; then
 else
   # 取两次：第一次通常 MISS（回源并缓存），第二次应 HIT。
   # **连着两次都 MISS 就是缓存没生效** —— 那才是要报的故障。
-  head_of "$BASE$ASSET" > /dev/null
-  H=$(head_of "$BASE$ASSET")
+  ASSET_URL="$(asset_url "$ASSET")"
+  head_of "$ASSET_URL" > /dev/null
+  H=$(head_of "$ASSET_URL")
   ST=$(cache_status "$H")
   CC=$(value_of "cache-control" "$H")
   if [[ "$ST" == "hit" ]]; then
@@ -212,10 +247,15 @@ else
   else
     no "静态资源的缓存状态是 ${ST}（${CDN_PROVIDER}）—— 期望 hit（没缓存 = 源站照样吃满带宽）"
   fi
+  # **要的是「长缓存」**，immutable 只是给浏览器的提示。有些 CDN 会改写源站的
+  # 头（ESA 把「public, max-age=31536000, immutable」收成「max-age=31536000」），
+  # 按 immutable 判会一直误报 —— 按 max-age 判。
   if [[ "$CC" == *immutable* ]]; then
     ok "静态资源的 Cache-Control 带 immutable（${CC}）"
+  elif [[ "$CC" == *max-age=31536000* ]]; then
+    ok "静态资源的 Cache-Control 是一年长缓存（${CC}；CDN 改写掉了 immutable，不影响）"
   else
-    no "静态资源对外的 Cache-Control 是「${CC:-（没有）}」 —— 缺 immutable，长缓存拿不到"
+    no "静态资源对外的 Cache-Control 是「${CC:-（没有）}」 —— 没有长缓存，源站照样吃满带宽"
     no "  （注意 CDN 可能改写源站的头；要确认源站本身对不对，另行直连源站核）"
   fi
   ACAO=$(value_of "access-control-allow-origin" "$H")
@@ -223,6 +263,8 @@ else
     ok "静态资源带 Access-Control-Allow-Origin（换 CDN 域名时跨域加载 ES module 需要它）"
   else
     no "静态资源没有 Access-Control-Allow-Origin —— 若资源跨域加载，浏览器会拒绝执行"
+    no "  修法：去 ESA 控制台给 /assets/* 刷一次缓存（或配一条无条件加 ACAO 的响应头规则）"
+    no "  注意：**这个请求本身带 Origin 才不会把「没有 ACAO」的响应填进边缘缓存**"
   fi
 fi
 

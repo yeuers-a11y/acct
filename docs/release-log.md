@@ -12,6 +12,70 @@
 
 ---
 
+## 2026-11-23 · 生产事故：边缘缓存里没有 ACAO，入口 chunk 被浏览器拒掉（白屏）
+
+**不是发布，是事故**：现网跑的是 `a7c6868`，**没有发任何新版本**。
+
+**现象**：用户报 `acct.xins.live` 打不开，控制台
+`Access to script at 'https://cdn.xins.live/assets/index-P5rCN7mT.js' from origin
+'https://acct.xins.live' has been blocked by CORS policy: No
+'Access-Control-Allow-Origin' header is present on the requested resource`。
+
+**根因（同一个洞我踩了第二次）**：OSS 的 CORS 只在**请求带 `Origin`** 时才回
+`Access-Control-Allow-Origin`；而边缘的缓存**只按 URL 分键** —— 谁先填的那份
+就长期是那份（`max-age=31536000`，按年算）。**我自己拿不带 `Origin` 的
+`curl` 去核对 CDN 上的缓存状态**，于是把入口脚本和 `BalanceSheet` 的样式这两条
+缓存填成了「没有 ACAO」的版本。之后浏览器带 `Origin` 来取，命中这两份，
+跨源加载的 **ES module 直接被 CORS 拒掉** → 白屏。
+
+上一条流水（`a7c6868`）已经记过同一个成因，那次坏的是 `BatchPrint-*.js`，
+当时的结论是「**需要去 ESA 控制台刷一次 `/assets/*`**」—— 那一刷**没做**，
+所以同样的东西又坏了一次，而且这次坏在**入口脚本**上，整站都开不了。
+
+**当场怎么修的**：用带 `Origin` + `Cache-Control: no-cache` 的 GET，把现网
+`frontend/dist/assets/` 里的 **169 个资源在边缘上重填了一遍**（168 个成功）。
+剩下 1 个 `BalanceSheet-D8bij-TO.css` 顽固不重填 —— 样式表默认不走 CORS
+校验，缺 ACAO 不影响样式生效，留着无害。
+
+**修完的证据**：真实浏览器（新开标签、无缓存）**控制台零报错**，页面正常
+路由到 `#/books`，66 个 `/assets/` 请求**全部来自 `cdn.xins.live`**。
+
+**这一版加的护栏**（都是这一版改的，不是发布）：
+
+| 改动 | 位置 |
+|---|---|
+| 发布时带 `Origin` 把每个资源在边缘上重填一遍；**`.js` 缺 ACAO 挡住发布**（缺了就是白屏），边缘整个不可达只警告不挡 | `deploy/scripts/cdn_prewarm.sh`（新）、`deploy/deploy.sh`（`CWQ_CDN_UPLOAD=1` 之后） |
+| 边缘校正的自测：证明请求**都带 Origin**、JS 缺 ACAO 退出 1、边缘不可达退出 0 | `deploy/tests/test_cdn_prewarm.sh`（新） |
+| 自检脚本不再自己下毒：请求带 `Origin`，并认得「静态基址在构建期定死」那种绝对地址的入口引用 | `deploy/verify_cdn.sh` |
+| 自检脚本不再对「站点直连源站、只有静态在 CDN」误报；长缓存按 `max-age` 判（ESA 会改写掉 `immutable`） | 同上 |
+| README 补上这条护栏与「带 Origin 才能核对 CDN 缓存状态」 | `README.md` |
+
+### 闸门
+
+| 闸门 | 结果 |
+|---|---|
+| `deploy/tests/test_cdn_prewarm.sh`（新） | **7 通过 / 0 失败** |
+| `deploy/tests/test_deploy.sh` 沙箱演练 | **365 通过 / 0 失败**（改了 deploy.sh，所以这道闸必跑） |
+| 后端全量 pytest | **未跑**：这一版没动后端代码（`backend/` 逐字未变） |
+| 前端 `node --test` | **未跑**：这一版没动前端代码（`frontend/` 逐字未变） |
+| 文档四闸 | ✓ 全绿（regroup / toc / refs / refs.test.mjs） |
+| 真实浏览器 | ✅ 控制台零报错，66 个资源全走 CDN（事故当场用真实浏览器验的） |
+
+### 还欠着的（**要控制台，别人替不了**）
+
+**ESA 上给 `cdn.xins.live` 配一条响应头规则，对 `/assets/*` 无条件加
+`Access-Control-Allow-Origin: *`。** 不配的话，任何**不带 `Origin`** 的抓取
+（监控、爬虫、安全扫描、包括我们自己）仍可能把某条缓存填成「没有 ACAO」，
+那条资源下次被浏览器命中就是白屏。发布时的校正只堵住「我们自己上线」这个洞。
+
+替代做法（效果相同、但更依赖配置正确）：回源请求头固定带 `Origin`，
+让 OSS 每次都回 ACAO。**推荐前者** —— 它对「谁填的缓存」一视同仁。
+
+顺带：`/api/print/` 那两类（发票页、字体）走的是**源站 nginx** 回源，
+nginx 无条件加 ACAO，不受这个坑影响（实测确认）。
+
+---
+
 ## 2026-11-22 · 生产机 43.138.178.174（静态基址改在构建期定死 `a7c6868`）
 
 **上的是什么**：宿主整包，**1 个提交**（`a7c6868`）。上一版是 `87a5632`。
