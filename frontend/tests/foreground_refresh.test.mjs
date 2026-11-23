@@ -165,7 +165,6 @@ const PAGES = [
   ['../src/views/voucher/VoucherList.vue', '凭证列表'],
   ['../src/views/ledger/BalanceSheet.vue', '资产负债表'],
   ['../src/views/ledger/GeneralLedger.vue', '总账'],
-  ['../src/views/ledger/DetailLedger.vue', '明细账'],
   ['../src/views/system/AuditLog.vue', '审计日志'],
 ]
 for (const [p, label] of PAGES) {
@@ -179,6 +178,26 @@ for (const [p, label] of PAGES) {
     assert.ok(/load\(\{\s*silent:\s*true\s*\}\)/.test(call), '这一刀不是静默的（遮罩会吃掉用户的点击）')
   })
 }
+
+// ---- 明细账：不订这一刀（用户 2026-11-23）----
+//
+// 「明细账页面是高频使用页面，现在每一次进入都要刷新……我要求，这个页面不自动刷新，
+//   单次查询的数据信息缓存到本地，只有变更筛选条件、或手动点击……刷新按钮时，
+//   才向后端请求最新的数据」。
+//
+// 「切回前台就重取」对那一页就是「每次进页面都刷一遍」—— 正是要改掉的毛病。
+// 它要最新数据就点顶栏那个刷新按钮（见 tests/detail_ledger_cache.test.mjs）。
+t('明细账：不订「切回前台重取」', () => {
+  const src = read('../src/views/ledger/DetailLedger.vue')
+  assert.ok(!src.includes('useForegroundRefresh('), '明细账又订上切回前台重取了')
+})
+
+t('明细账：不在「切回前台重取」的白名单里', () => {
+  const allow = MAIN_LAYOUT.match(/REFRESH_ON_RETURN_ROUTES = new Set\(\[([\s\S]*?)\]\)/)
+  const names = [...allow[1].matchAll(/'([^']+)'/g)].map((m) => m[1])
+  assert.ok(!names.includes('detail-ledger'),
+    '明细账还在白名单里 —— 壳层会派事件，而它不该收')
+})
 
 // ---- 白名单与订阅不许漂 ----
 //

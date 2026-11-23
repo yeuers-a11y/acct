@@ -74,7 +74,10 @@ t('切回前台只重取只读页：编辑页里没保存的输入不能被扔�
   const allow = LAYOUT.match(/REFRESH_ON_RETURN_ROUTES = new Set\(\[([\s\S]*?)\]\)/)
   assert.ok(allow, '找不到切回前台的重取白名单')
   const names = [...allow[1].matchAll(/'([^']+)'/g)].map((m) => m[1]).sort()
-  assert.deepEqual(names, ['audit', 'balance', 'detail-ledger', 'general-ledger', 'vouchers'])
+  // **明细账不在名单里**（用户 2026-11-23）：那一页进页面用本地副本、
+  // 不发请求，「切回前台就重取」等于把它变回每次进页面都刷一遍 ——
+  // 正是用户点名要改掉的毛病。要最新数据就点顶栏那个刷新按钮。
+  assert.deepEqual(names, ['audit', 'balance', 'general-ledger', 'vouchers'])
   assert.match(LAYOUT, /addEventListener\('focus', onWindowFocus\)/)
   // 这个入口仍然只重取只读页（授权重取是附带的，不重挂任何页面）。
   assert.match(LAYOUT, /function onWindowFocus\(\) \{[\s\S]*?refreshReadOnlyRoute\(\)/)

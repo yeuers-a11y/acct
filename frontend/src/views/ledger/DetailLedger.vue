@@ -56,6 +56,9 @@
             · {{ data.subject_range.from.code }} 至 {{ data.subject_range.to.code }}
           </template>
           <template v-if="periodLabel"> · {{ periodLabel }}</template>
+          <!-- 这一屏是**本地副本**时标出来：数据可能是几分钟/几天前的，
+               用户得知道手上这份不是刚拉的，才知道该不该点顶栏那个刷新。 -->
+          <template v-if="cachedAt"> · 缓存于 {{ cachedAtText }}</template>
         </div>
       </div>
       <!-- 明细账是唯一逐笔列凭证的账簿，所以只有它的凭证行能点。
@@ -110,7 +113,7 @@
 </template>
 
 <script setup>
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import * as api from '@/api/ledger'
 import * as subjectApi from '@/api/subject'
@@ -118,10 +121,12 @@ import { downloadFile } from '@/api/print'
 import PrintDialog from '@/components/PrintDialog.vue'
 import SubjectPicker from '@/components/SubjectPicker.vue'
 import { useLatestLoad } from '@/composables/useLatestLoad'
-import { useForegroundRefresh } from '@/composables/useForegroundRefresh'
 import { useUrlConditions } from '@/composables/useUrlConditions'
+import { ledgerCache } from '@/data/ledgerCache'
 import { useSessionStore } from '@/stores/session'
+import { formatDateTime } from '@/utils/datetime'
 import { reportNumber } from '@/utils/format'
+import { MANUAL_REFRESH_EVENT } from '@/utils/manualRefreshEvent'
 import {
   LEDGER_PRINT_RANGES, PRINT_RANGE_CURRENT, SKIP_EMPTY_DEFAULT, ledgerPrintParams,
 } from '@/utils/ledgerPrint'
@@ -245,6 +250,122 @@ const { restore, sync: syncUrlConditions } = useUrlConditions({
   unposted: { ref: includeUnposted, type: 'bool', def: true },
 })
 
+// ---------------------------------------------------------------------------
+// 本地副本：条件、科目树、查询结果（data/ledgerCache.js）
+//
+// 这一页是高频页，用户 2026-11-23 定的规矩：**进页面不发请求**，
+// 数据用本地那份；只有改筛选条件、或者点了顶栏那个刷新按钮，才回后端。
+// 「网页刷新也不能破坏本地缓存」—— 所以副本落的是 localStorage，不是内存。
+// ---------------------------------------------------------------------------
+
+/** 当前这一组条件（**编码**，跟地址栏上的一致）。 */
+function currentConditions() {
+  return {
+    subject: subjectCodeOf(subjectId.value),
+    // 子科目范围只有选了父科目才有意义，末级科目上不带它
+    subFrom: isComprehensive.value ? subjectCodeOf(fromSubjectId.value) : '',
+    subTo: isComprehensive.value ? subjectCodeOf(toSubjectId.value) : '',
+    from: periodCodeOf(fromId.value),
+    to: periodCodeOf(toId.value),
+    unposted: includeUnposted.value,
+    pageSize: pageSize.value,
+    page: page.value,
+  }
+}
+
+/**
+ * 缓存键：账套 + 这一组条件。
+ *
+ * **用编码不用 id**：科目表每个年度各有一份，id 每年都换（后端迁移 0032），
+ * 编码跨年度不变 —— 用 id 分键的话，换个年度回来就一定落空（取不到也存不进）。
+ */
+function cacheKey() {
+  const c = currentConditions()
+  return JSON.stringify([store.bookId, c.subject, c.subFrom, c.subTo, c.from, c.to,
+    c.unposted ? '1' : '0'])
+}
+
+/** 这一屏的数据是不是本地副本（0 = 刚拉的）。 */
+const cachedAt = ref(0)
+const cachedAtText = computed(() => (cachedAt.value
+  ? formatDateTime(new Date(cachedAt.value).toISOString(), { seconds: false }).slice(5)
+  : ''))
+
+/** 条件写进本地。 */
+function writeConditions() {
+  // **年份要一起存**：期间是跨年不通用的（2026-10 在 2027 的期间表里不存在），
+  // 换年后能不能接着用那组期间，看的就是这个年份。
+  ledgerCache.writeConditions(store.bookId, store.currentYear,
+    { ...currentConditions(), year: store.currentYear })
+}
+
+/**
+ * 地址栏上**没有**的条件，从本地那份补上。
+ *
+ * **地址栏优先**：地址栏里带着的是用户（或标签）明确要的那一组；
+ * 本地那份只是「上次用过什么」的备忘。用户从侧栏直接进来时地址栏是空的，
+ * 这时本地那份才顶上（用户 2026-11-23：「离开了这个页面再进来又是恢复到了初始状态」）。
+ *
+ * @param {Object} got 地址栏上已经复原出来的那些键
+ */
+function applySavedConditions(got) {
+  const saved = ledgerCache.readConditions(store.bookId, store.currentYear)
+  if (!saved) return
+  // 期间是**跨年不通用**的：本地那份是另一年留下的，起止期间取不了
+  // （2026-10 在 2027 的期间表里根本不存在），就别硬套。
+  const sameYear = saved.year === undefined || saved.year === store.currentYear
+  if (got.subject === undefined && saved.subject) {
+    const id = subjectIdOf(saved.subject)
+    if (id) subjectId.value = id
+  }
+  if (got.subFrom === undefined && saved.subFrom) {
+    const id = subjectIdOf(saved.subFrom)
+    if (id) fromSubjectId.value = id
+  }
+  if (got.subTo === undefined && saved.subTo) {
+    const id = subjectIdOf(saved.subTo)
+    if (id) toSubjectId.value = id
+  }
+  if (sameYear && got.from === undefined && saved.from) {
+    const id = periodIdOf(saved.from)
+    if (id) fromId.value = id
+  }
+  if (sameYear && got.to === undefined && saved.to) {
+    const id = periodIdOf(saved.to)
+    if (id) toId.value = id
+  }
+  if (got.unposted === undefined && saved.unposted !== undefined) {
+    includeUnposted.value = !!saved.unposted
+  }
+  // 每页多少行、翻到第几页：也是「上次那一眼的样子」
+  if (saved.pageSize) pageSize.value = saved.pageSize
+  if (saved.page) page.value = saved.page
+}
+
+/**
+ * 条件存进本地：下次从侧栏进来（地址栏上没有条件）能接着用。
+ *
+ * **复原完成之前不写**（与 useUrlConditions 的 armed 一个道理）：
+ * 页面初始化时先给科目塞默认值（1001），那一刻要是照着默认值写下去，
+ * 用户上次填的那组条件就被默认值顶掉了 —— 正好把要修的毛病又造一遍。
+ */
+const conditionsArmed = ref(false)
+watch(() => JSON.stringify(currentConditions()), () => {
+  if (!conditionsArmed.value) return
+  writeConditions()
+})
+
+/**
+ * 顶栏那个「刷新当前页」按钮（挨着「收起菜单」那个）：本地副本要作废。
+ *
+ * 壳层只发信号（utils/manualRefreshEvent.js），作废哪一份由这一页自己决定 ——
+ * 别的页有别的本地副本，壳层不该知道。作废的是**数据与科目树**；
+ * **条件留着** —— 刷的是数据，不是人填的筛选条件。
+ */
+function onManualRefresh() {
+  ledgerCache.invalidateBook(store.bookId)
+}
+
 /** 起止必须落在顶栏那个年份里；落空了就回到顶栏当前那一期。
  *
  *  顶栏换年份时原来那个期间 id 不在新列表里，el-select 会显示成空白或裸 id，
@@ -286,29 +407,43 @@ async function load(opts) {
   }
   // 过期的那一趟：条件早就被改掉了，写进去就是「表里的数对不上顶栏的期间」。
   if (isStale(d)) return
+  applyData(d)
+  // 这一份是刚拉回来的，不是缓存 —— 页头上那个「缓存于」标记要收掉。
+  cachedAt.value = 0
+  // 落一份到本地：下次进这一页（或者按 F5）直接从本地上屏，不发请求。
+  ledgerCache.writeData(store.bookId, cacheKey(), d)
+}
+
+/** 把一份数据摆到页面上（取回来的与本地副本走同一条路）。 */
+function applyData(d) {
   data.value = d
   // 换到行数更少的区间时，原来那页可能已经不存在了 —— 停在越界的页码上
   // 就是一张空表，看着像「这个期间一笔都没有」。
   const maxPage = Math.max(1, Math.ceil(d.rows.length / pageSize.value))
   if (page.value > maxPage) page.value = maxPage
 }
+
 /**
- * 切回前台重取一次（原地重取，不整页重挂 —— 理由见 composables/useForegroundRefresh.js）。
+ * 这一屏的数据：**本地有就用本地的，没有才问后端**。
  *
- * 科目树也一起重取（有人新加了科目，这一页要看得见），但**保留用户选的科目**：
- * 整页重挂那会儿是把它悄悄拨回 1001 的 —— 用户白选一趟，还以为是自己点错了。
+ *  走这条路的只有两处：页面刚挂上、以及「账套/年份/期间到位」之后。
+ *  条件没变就别再问后端 —— 用户 2026-11-23 的规矩是「只有变更筛选条件、
+ *  或手动点刷新按钮时，才向后端请求最新的数据」。
+ *
+ *  改筛选条件走的还是 load()（一定要拿最新的那一份）。
  */
-useForegroundRefresh(async () => {
-  try {
-    await loadSubjects({ keepSelection: true })
-    // 科目树变了（别人改了科目表），起止子科目可能已经不在这一支里 ——
-    // 不对齐，后端直接 400（见 alignSubjectRange 的说明）。
-    alignSubjectRange()
-  } catch {
-    // 科目树拉不到就还用原来那份，下面照样取数
+async function ensureData() {
+  // 期间还没灌完就别查（理由见 load 里那段）：这时候算出来的键是错的，
+  // 拿它去本地找也是白找 —— 等下面的 watch 再来一趟。
+  if (!yearPeriods.value.length) return
+  const hit = ledgerCache.readData(cacheKey())
+  if (hit) {
+    applyData(hit.payload)
+    cachedAt.value = hit.savedAt
+    return
   }
-  load({ silent: true })
-})
+  await load()
+}
 
 /** 条件变了就回第一页：停在原来那页会看着像「明细少了」。 */
 function onFilterChange() { page.value = 1; load() }
@@ -382,23 +517,41 @@ function onToSubjectChange() {
   page.value = 1; load()
 }
 
-async function loadSubjects({ keepSelection = false } = {}) {
+/**
+ * 科目树：先看本地那份，没有才问后端。
+ *
+ * 摊平时**把 children 扔掉** —— 页面要的是「一张带 parent_id 的平表」，
+ * 子树留着只是白占地方（本地那份要落盘）。扔掉之后本地那份与现拉的那份
+ * 形状完全一样，页面分不出差别。
+ */
+async function loadSubjects() {
+  const cached = ledgerCache.readTree(store.bookId, store.currentYear)
+  if (cached) {
+    subjects.value = cached
+    pickDefaultSubject()
+    return
+  }
   // **年度必带**：科目表每个年度各有一份（后端迁移 0032）
   const tree = await subjectApi.subjectTree(
     store.bookId, { include_inactive: true, year: store.currentYear })
   const flatten = (nodes, parentId = null) => nodes.flatMap((node) => {
-    const item = { ...node, parent_id: parentId }
-    return [item, ...flatten(node.children || [], node.id)]
+    const { children, ...rest } = node
+    const item = { ...rest, parent_id: parentId }
+    return [item, ...flatten(children || [], node.id)]
   })
   subjects.value = flatten(tree)
-  // 用户选的科目还在树上就留着它（切回前台重取科目树时走这条）。
-  // 不在了才落回默认 —— 落回默认是「原来那个 id 已经查不出数了」的兜底。
-  if (keepSelection && subjects.value.some((s) => s.id === subjectId.value)) return
-  /** 默认落在 **1001 库存现金**。
-   *
-   *  翻明细账十有八九是先看「钱搁在哪儿」，1001 是这张表的头一条。
-   *  以前取的是「第一个启用末级」—— 那取决于科目表怎么排，翻开就看到一个
-   *  莫名其妙的末级科目（截图里是 1007），还得先换一趟才看得到账。 */
+  ledgerCache.writeTree(store.bookId, store.currentYear, subjects.value)
+  pickDefaultSubject()
+}
+
+/**
+ * 默认落在 **1001 库存现金**。
+ *
+ * 翻明细账十有八九是先看「钱搁在哪儿」，1001 是这张表的头一条。
+ * 以前取的是「第一个启用末级」—— 那取决于科目表怎么排，翻开就看到一个
+ * 莫名其妙的末级科目（截图里是 1007），还得先换一趟才看得到账。
+ */
+function pickDefaultSubject() {
   const preferred = subjects.value.find((s) => s.code === '1001' && s.active)
     ?? subjects.value.find((s) => s.is_leaf && s.active)
     ?? subjects.value[0]
@@ -417,13 +570,23 @@ onMounted(async () => {
   await loadSubjects()
   // 条件从 URL 捡回来：标签栏切走再切回来时，标签记的完整地址带着它。
   // 科目 id 要等科目树到位才认得出来，所以这一步排在 loadSubjects 之后。
-  restore()
+  const got = restore()
+  // 地址栏上没有的那些，从本地那份补上（从侧栏直接进来时地址栏是空的）
+  applySavedConditions(got)
   // 期间必须落在顶栏那个年份里（URL 里那份可能是上一年留下的）
   anchorPeriods()
   // 子科目范围跟着复原后的科目走；用户自己拉过的那一段保留
   alignSubjectRange()
-  load()
+  // 条件开始记进本地（复原之前写下去的就是默认值，见 conditionsArmed）
+  conditionsArmed.value = true
+  writeConditions()
+  // 数据：先看本地那份。命中就直接上屏，**一个请求都不发** ——
+  // 这一页是高频页，用户 2026-11-23 定的规矩：进页面不刷新。
+  await ensureData()
+  // 顶栏那个刷新按钮：本地副本要作废（条件留着）
+  window.addEventListener(MANUAL_REFRESH_EVENT, onManualRefresh)
 })
+onUnmounted(() => window.removeEventListener(MANUAL_REFRESH_EVENT, onManualRefresh))
 // **单一数据源**：账套 + 顶栏年份 + 该年份的期间数。
 //
 //  以前是两个 watch：bookId 一个（里面还 await loadSubjects()）、
@@ -439,11 +602,15 @@ watch(() => [store.bookId, store.currentYear, store.periods.length], async () =>
     subjectsBookId = store.bookId
     await loadSubjects()
     // 换账套时期间多半还在路上（setBook 是先改 bookId 再灌 periods）。
-    // 这时 load() 会因为 yearPeriods 还是空的自己返回，等下面那条 watch
+    // 这时 ensureData() 会因为 yearPeriods 还是空的自己返回，等下面那条 watch
     // 到位再发真正的那一趟 —— 别在这里把同一份查询发两遍。
     if (!yearPeriods.value.length) return
   }
-  load()
+  // **走 ensureData 而不是 load**：条件没变就别再问后端。
+  // 这一条 watch 在「浏览器刷新之后」也会响一次（bootstrap 把快照里的期间
+  // 换成权威的那份），无条件 load 的话，F5 之后照样发一趟请求 ——
+  // 那正是用户 2026-11-23 点名要改掉的「每次进页面都要刷新」。
+  await ensureData()
 })
 
 /** 顶栏换了月份，页内起止一起落到那一期，表格随之重查。

@@ -168,6 +168,7 @@ import { useSessionStore } from '@/stores/session'
 import { useTabsStore } from '@/stores/tabs'
 import { landingOf, menuKeyOf, navTree, visibleNav } from '@/router/nav'
 import { GRANTS_CHANGED_EVENT } from '@/utils/grantsEvent'
+import { notifyManualRefresh } from '@/utils/manualRefreshEvent'
 import { prefetchRouteChunk } from '@/utils/routePrefetch'
 import { bookSelectOptions, pushTap, resetTaps } from '@/utils/bookListSlot'
 import { FOREGROUND_REFRESH_EVENT } from '@/composables/useForegroundRefresh'
@@ -335,8 +336,12 @@ const refreshing = ref(false)
 // 页面就一直停在离开前那一屏。这里只对只读列表页补这一刀：编辑页（凭证、
 // 期初余额、报表设置）重挂会把没保存的输入丢掉，一律不动。
 // 切页签回来时 focus 与 visibilitychange 会各来一次，按时间窗去重。
+//
+// **明细账不在名单里**（用户 2026-11-23）：那一页进页面不发请求，数据用
+// 本地副本；「切回前台就重取」等于把它变回每次进页面都刷一遍 —— 那正是
+// 用户点名要改掉的毛病。要最新数据就点顶栏那个刷新按钮。
 const REFRESH_ON_RETURN_ROUTES = new Set([
-  'vouchers', 'balance', 'general-ledger', 'detail-ledger', 'audit',
+  'vouchers', 'balance', 'general-ledger', 'audit',
 ])
 let lastReturnRefresh = 0
 
@@ -368,6 +373,10 @@ async function refreshView() {
     // 拉不到也让页面重挂：它自己取数时会再报一次错。
     // 在这里吞掉、页面却还是旧数据，才是最坏的那种「点了没反应」。
   } finally {
+    // **本地副本也要作废**：有一类页面进页面不发请求（明细账用本地那份，
+    // 用户 2026-11-23 定的规矩）。用户点了刷新就是要最新的 —— 信号先发出去，
+    // 页面自己把本地那份扔掉；壳层不认得哪一页有副本，也不该认得。
+    notifyManualRefresh()
     refreshKey.value += 1
     refreshing.value = false
   }
