@@ -10252,9 +10252,9 @@ ARTIFACT_DIR=/root/cwq-release-<sha>/artifact \
 | CI 的 job | 本地等价物 | 判据 |
 |---|---|---|
 | `backend` | `.venv/bin/python -m pytest tests/ -q` | 全量通过（不许 `-k` / `-m` 收窄） |
-| `frontend` | `node --test tests/*.test.mjs` + `npm run build` | 全绿，且 `dist/` 真的生成了 |
+| `frontend` | `node --test tests/*.test.mjs` + `VITE_BASE=https://cdn.xins.live/ npm run build` | 全绿，且 `dist/` 真的生成了（**基址必须带**：静态在 CDN 上，忘了带就构建出同源的产物 —— CI 那边的 build-artifacts job 固定设着这个变量，照抄就够） |
 | `docs` | `python3 tools/archdoc-regroup.py` + `archdoc-toc.mjs` + `archdoc-refs.mjs` | 重建后逐字未变；目录与段号引用全解 |
-| `deploy` | `bash deploy/tests/test_deploy.sh` | 沙箱演练全过（242 条断言） |
+| `deploy` | `bash deploy/tests/test_deploy.sh` | 沙箱演练全过（断言数会随用例增减，以输出里的「通过 N / 失败 0」为准） |
 | `release` | `python3 tools/check-artifact-clean.py dist-artifacts` | 归档里没有 AppleDouble / `.DS_Store` / 编译缓存；manifest 与校验和自洽 |
 | `docker` | `docker build -t cwq-api:ci backend` | 离线环境跑不了（要装依赖）—— 记为「本次未跑」 |
 
