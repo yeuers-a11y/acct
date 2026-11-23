@@ -10009,41 +10009,54 @@ brotli 639 KB，**比 gzip 再省 14%**；入口 JS 一个文件从 gzip 111 KB
 
 #### 11.17.10 源站的 HTTP/3（QUIC）
 
-生产机的 nginx 是 **1.31.9（nginx.org mainline 包）+ OpenSSL 3.5.7**，两条前提都满足：官方包的编译参数里有
-`--with-http_v3_module`，而 OpenSSL 3.5 起带了原生 QUIC API（3.5 之前
-OpenSSL 的 QUIC API 反复变更，nginx 1.26 那条线认不了）。实测起实例后
-`curl --http3-only` 拿到 `HTTP/3 200`。
+**当前状态：已关闭（2026-11-23）**，源站只跑 TCP 上的 HTTP/2。这一段记的是
+「开过、为什么关、将来怎么重开」。
 
-**为什么源站也要开 h3**：客户端与 ESA 之间**已经是** HTTP/3 了（ESA 自己在发
-`alt-svc: h3=":443"`），源站开 h3 服务的是**绕过 CDN 直连源站的那部分流量**。
-DNS 是按线路解析的 —— 有一条线走 ESA，另一条仍直连源站，那条线的用户
-拿不到任何 CDN 收益，只能靠源站自己的协议能力。
+**为什么关**：排查「接口耗时 30 秒而报错」时发现，浏览器与源站之间走的是
+HTTP/3，而打印预览一次要拉上百张发票图 + 十来个字体，全挤在**同一条**连接上：
+上游 10 毫秒就答了，nginx 花 60 秒才把 64 KB 交出去（`rt=60.0` / `urt=0.010`），
+同连接上的普通接口跟着挂到前端 axios 的 `timeout: 30000`。另有一次 30 秒请求在
+源站日志里**完全没有痕迹**（没有 499、没有 5xx、连请求行都没有）—— 只有
+「浏览器在一条被中间网络静默丢弃的 QUIC 连接上干等」能解释。QUIC 走 UDP，
+这种「连接悄悄没了、两边都不知道」是它独有的失败形态。
 
-**三条指令，缺一条都不行**：
+**关掉 = 三样一起没有**（`listen 443 quic`、`http3 on;`、所有
+`add_header Alt-Svc`）。只关一半比全开更糟：
 
-    listen 443 quic reuseport;   # 同一端口号、不同协议：TCP 是 TLS，UDP 是 QUIC
+* 只关监听、继续宣告 Alt-Svc —— 浏览器每次先去试一条不存在的 QUIC 服务，
+  握手白等一轮再回落 TCP；
+* 只撤 Alt-Svc、监听还开着 —— 老客户端缓存的 Alt-Svc（最长 24 小时）照样连
+  过来，而 acct 与 cdn 两本证书都是通配 `*.xins.live`，握手**不会失败**，
+  于是 acct 域名的 h3 请求会被 cdn 那个 server 块接走。
+
+`deploy/tests/nginx_conf_check.py` 的护栏现在断言的是**三样都没有**（方向与
+从前相反）；要重开，护栏得一起翻回去。浏览器侧还有 ≤24 小时的残留缓存，
+这期间它会先试一次 h3、握手立刻失败、随即回落 TCP —— 只白费一次握手。
+
+`cdn.xins.live` 不在此列：浏览器访问它时连的是 ESA，`alt-svc` 由 ESA 发，
+改源站 nginx 不会变；要 CDN 侧也只用 h2，得去 ESA 控制台关。
+
+### 当初为什么开（历史）
+
+生产机 nginx 是 **1.31.9（nginx.org mainline）+ OpenSSL 3.5.7**，两条前提都满足：
+官方包带 `--with-http_v3_module`，OpenSSL 3.5 起有原生 QUIC API。客户端与 ESA
+之间本来就是 HTTP/3，源站开 h3 服务的是**绕过 CDN 直连源站的那部分流量**
+（DNS 按线路解析，有一条线不走 ESA）。
+
+三条指令缺一不可，而且 `listen` 必须**另起一条**（TCP 与 UDP 是两套协议，
+同一端口号可以同时监听）：
+
+    listen 443 quic reuseport;   # TCP 是 TLS，UDP 是 QUIC
     http3 on;
     add_header Alt-Svc 'h3=":443"; ma=86400' always;
 
-**为什么 `listen` 要另起一条而不是改原来那条**：TCP 与 UDP 是两套协议，
-同一个端口号可以同时监听，但要**两条 `listen`**。
+**Alt-Svc 为什么要逐个 location 写**：`add_header` 是**逐层替换不是合并** ——
+某一层只要写了任何一条 `add_header`，上一层那几条就全部不继承。所以只在
+server 层写一条是不够的：凡是自带 `add_header` 的 location（`/assets/`、
+`/api/` …）都会把它顶掉。
 
-**Alt-Svc 必须逐个 location 写，这是 nginx 的一个坑**：`add_header` 是
-**逐层替换不是合并** —— 某一层只要写了任何一条 `add_header`，上一层那几条
-就**全部不继承**。所以只在 server 层写一条 Alt-Svc 是不够的：凡是自带
-`add_header` 的 location（`/assets/`、`/api/` …）都会把它顶掉，于是那些
-路径上的响应**没有** Alt-Svc，浏览器压根不知道可以用 h3。
-护栏断言盯的是这条**不变量**（凡是自带 `add_header` 的 location 都得宣告
-Alt-Svc），而不是「某个地方有一行」—— 后者挡不住将来新增一个 location
-忘了写。
-
-**UDP 443 还要在云厂商安全组里放行**，那不是 nginx 管得到的事。没放行的话
-TCP 一切照常，只是 HTTP/3 从外面连不上 —— **静默降级**，不报错。
-
-**版本要求比 `http2 on;` 更严**：`http2 on;` 只要 nginx >= 1.25.1，
-而 `http3 on;` 还要**编译了 v3 模块**。CI 装的是 nginx.org 官方包
-（1.25.5），实测能解析 `http3 on;`（`syntax is ok`）—— 但**版本号高不等于
-带模块**，所以这条要单独验过，不能靠版本推断。
+**版本要求比 `http2 on;` 更严**：`http2 on;` 只要 nginx >= 1.25.1，`http3 on;`
+还要**编译了 v3 模块** —— 版本号高不等于带模块，得单独验。
 
 #### 11.17.11 API 响应一律不可缓存
 

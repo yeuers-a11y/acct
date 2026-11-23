@@ -357,7 +357,9 @@ def test_CDN_vhost的打印资源可缓存且不碰缓存头():
             f"{pattern} 写了 Vary —— ESA 会对带 Vary 的响应 BYPASS")
         assert "gzip off" in bare, f"{pattern} 没关 gzip"
         # add_header 逐层替换不继承：本层写了一条，server 层那几条就全没了。
-        for header in ("Alt-Svc", "Strict-Transport-Security",
+        # Alt-Svc 不在这份清单里：HTTP/3 已于 2026-11-23 整体关掉
+        # （见 deploy/nginx/acct.xins.live.conf 开头「2026-11-23 又关掉了」）。
+        for header in ("Strict-Transport-Security",
                        "X-Content-Type-Options", "Access-Control-Allow-Origin",
                        "Cross-Origin-Resource-Policy"):
             assert header in bare, (

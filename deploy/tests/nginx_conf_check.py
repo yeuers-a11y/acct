@@ -399,60 +399,43 @@ def check_structure(conf: Path) -> None:
     else:
         no("没有挡掉 /br/ 的直接访问")
 
-    # --- HTTP/3（QUIC）与 Alt-Svc 宣告 ---
+    # --- HTTP/3（QUIC）**必须保持关闭**（2026-11-23 起）---
     #
-    # **为什么源站要开 HTTP/3**：走 ESA 的客户端与 ESA 之间已经是 HTTP/3
-    # （ESA 已经在发 alt-svc: h3=":443"），源站开 h3 服务的是**绕过 CDN
-    # 直连源站的那部分流量** —— 也就是按线路解析里没走 ESA 的那条线。
+    # 开过一阵（2026-10-26 ~ 2026-11-23），关掉的原因写在
+    # ``deploy/nginx/acct.xins.live.conf`` 开头「2026-11-23 又关掉了」那段。
+    # 一句话：打印预览一次拉上百张发票图 + 十来个字体，全挤在浏览器到源站的
+    # **同一条** HTTP/3 连接上；上游 10 毫秒就答了，nginx 要 60 秒才把 64 KB
+    # 交出去（rt=60.0 / urt=0.010），同连接上的普通接口跟着挂到前端 axios 的
+    # 30 秒。QUIC 走 UDP，「连接被运营商/NAT 静默丢弃」是它独有的失败形态 ——
+    # TCP 上不存在「请求发出去了、源站一行日志都没有」这种中间态。
     #
-    # **Alt-Svc 为什么必须逐个 location 写**：nginx 的 add_header 是
-    # **逐层替换不是合并** —— 某一层只要写了任何一条 add_header，
-    # 上一层那几条就**全部不继承**。所以只在 server 层写一条 Alt-Svc
-    # 是不够的：凡是自带 add_header 的 location（/assets/、/api/ …）
-    # 都会把它顶掉，于是那些路径上的响应**没有** Alt-Svc ——
-    # 浏览器压根不知道可以用 h3。
-    #
-    # 这条断言盯的是**不变量**（凡是自带 add_header 的 location 都得
-    # 宣告 Alt-Svc），而不是「某个地方有一行」—— 后者挡不住将来新增
-    # 一个 location 忘了写。
+    # 这条断言盯的是**三样必须一起没有**，而且盯的是「整份配置里都没有」：
+    #   * 只关监听而继续宣告 Alt-Svc 是最坏的组合 —— 浏览器每次先去试一条
+    #     不存在的 QUIC 服务，握手白等一轮再回落 TCP；
+    #   * 只撤 Alt-Svc 而监听还开着更危险 —— 老客户端缓存的 Alt-Svc（最长 24
+    #     小时）仍会连过来，而 acct 与 cdn 两本证书都是通配 ``*.xins.live``，
+    #     握手**不会失败**，于是 acct 域名的 h3 请求会被 cdn 那个 server 块接走。
     srv = server_block_with(lines, "listen 443 ssl;")
     if srv is None:
         no("找不到含 listen 443 ssl 的 server 块")
     else:
-        if any(l.strip() == "listen 443 quic reuseport;" for l in srv):
-            ok("HTTPS 段开了 QUIC 监听（同一端口号、不同协议：TCP 是 TLS，UDP 是 QUIC）")
-        else:
-            no("HTTPS 段没有 listen 443 quic reuseport —— HTTP/3 不会生效")
+        leftover = []
+        if any("listen 443 quic" in l for l in srv):
+            leftover.append("listen 443 quic")
         if any(l.strip() == "http3 on;" for l in srv):
-            ok("HTTPS 段开了 http3 on;")
-        else:
-            no("HTTPS 段没有 http3 on;")
-        # **必须按缩进区分层级**：srv 是整个 server 块的行，**包含**
-        # 里面每一个 location 的行。只判「块里有没有 Alt-Svc」的话，
-        # location 里那份会把 server 层那份顶掉 —— 断言看着在盯
-        # server 层，实际盯的是「整块里随便哪一处有」。
-        # server 层自己的指令缩进是 4 空格，location 里的是 8 空格。
+            leftover.append("http3 on")
         if any(_indent_of(l) == 4 and "Alt-Svc" in l for l in srv):
-            ok("HTTPS 段宣告了 Alt-Svc")
-        else:
-            no("HTTPS 段（server 层）没有 Alt-Svc —— 浏览器不知道可以用 h3")
-
-        missing_alt = []
+            leftover.append("Alt-Svc（server 层）")
         for head, blk in all_location_blocks(lines):
-            if not any(l.strip().startswith("add_header") for l in blk):
-                continue
-            # 同理：location 自己的 Alt-Svc 是 8 空格缩进，
-            # 不能拿「块里任意深度出现 Alt-Svc」当数。
-            if not any(_indent_of(l) == 8 and "Alt-Svc" in l for l in blk):
-                missing_alt.append(head)
-        if missing_alt:
+            if any(l.strip().startswith("add_header Alt-Svc") for l in blk):
+                leftover.append(f"Alt-Svc（{head[:36]}）")
+        if leftover:
             no(
-                f"{len(missing_alt)} 个自带 add_header 的 location 没有 Alt-Svc："
-                + "；".join(missing_alt)
-                + "（add_header 逐层替换不继承 —— 这些路径上浏览器拿不到 h3 宣告）"
+                "HTTP/3 已经关掉，配置里却还有：" + "；".join(leftover)
+                + "（三样必须一起开或一起关，见文件头「2026-11-23 又关掉了」）"
             )
         else:
-            ok("凡是自带 add_header 的 location 都宣告了 Alt-Svc")
+            ok("HTTP/3 保持关闭：没有 quic 监听、没有 http3 on、没有任何 Alt-Svc 宣告")
 
     # --- API 响应一律不可缓存 ---
     #
@@ -556,8 +539,7 @@ def check_structure(conf: Path) -> None:
             else:
                 ok(f"{head} 透传应用层的 Cache-Control（不藏也不加）")
             missing = [name for name, token in (
-                ("Alt-Svc", "Alt-Svc"), ("Strict-Transport-Security",
-                                        "Strict-Transport-Security"),
+                ("Strict-Transport-Security", "Strict-Transport-Security"),
                 ("Content-Security-Policy", "Content-Security-Policy"),
                 ("X-Content-Type-Options", "X-Content-Type-Options"),
                 ("Referrer-Policy", "Referrer-Policy"),
@@ -567,7 +549,7 @@ def check_structure(conf: Path) -> None:
                 no(f"{head} 少了安全头：{'、'.join(missing)}"
                    "（add_header 逐层替换不继承 —— 这些路径上安全头会静默失效）")
             else:
-                ok(f"{head} 的安全头写全了（6 条）")
+                ok(f"{head} 的安全头写全了（5 条；Alt-Svc 已随 HTTP/3 一起撤）")
 
     # --- /downloads/ 的缓存语义必须写死在源站 ---
     #
