@@ -28,11 +28,22 @@
 # 两次（见 docs/release-log.md）。
 #
 # 这一步把「谁先填」从不确定变成确定：**发布完主动带 Origin 打一遍**，
-# 让边缘上缓存的就是带 ACAO 的那份。带 `Cache-Control: no-cache` 是为了
-# 连**上一版已经被污染**的条目也一起修掉（强制回源重填）。
+# 让边缘上缓存的就是带 ACAO 的那份。
+#
+# **2026-11-23 起，边缘上多了一层更靠得住的保障**：ESA 控制台给 `/assets/*`
+# 配了一条「**无条件**加 Access-Control-Allow-Origin」的响应头规则（实测：
+# 边缘新生成的与缓存命中的都带，**命中缓存时也带** ⇒ 上一版被污染过的条目
+# 不用清缓存就一并修好了）。但**那条规则是控制台上的配置，代码管不了** ——
+# 规则没配、路径条件写错、或者以后被人删掉，护栏得自己看得见问题。
+#
+# **关于 `Cache-Control: no-cache`**：它**不能**强制边缘回源重填（2026-11-23
+# 实测：`age` 不变、还是 HIT、条目没换 —— 它只是让边缘别直接拿旧缓存凑合）。
+# 真正能修掉「上一版被污染的条目」的是**控制台刷目录**或那条无条件 ACAO
+# 规则，**不是这个头**。以前这里写的是「带 no-cache 就能连上一版被污染的
+# 条目一起修掉」—— 那是错的，趁这次一并改掉（实测记录见 docs/release-log.md）。
 #
 # ---------------------------------------------------------------------------
-# 为什么 .js 「缺 ACAO」与「取不到」是「致命」，别的只是警告
+# 为什么 .js 「缺 ACAO」「取不到」「内容类型不对」是「致命」，别的只是警告
 # ---------------------------------------------------------------------------
 # * `.js` —— 跨源加载的 **ES module 一律走 CORS 校验**（浏览器没有「不校验」
 #   的选项）。缺 ACAO = 脚本不执行 = 白屏。挡住发布。
@@ -40,6 +51,10 @@
 #   个，或上传没生效）。**错误响应同样带 ACAO**（OSS 实测 404 的头里就有
 #   `access-control-allow-origin: *`），所以只看 ACAO 会把它放过去 ——
 #   而浏览器拿到 404 的入口 chunk，一样是白屏。同样挡住发布。
+# * `.js` 的**内容类型不对**（`text/html` 之类）—— 边缘上放的根本不是这段 JS，
+#   而是镜像回源时兜到的 SPA 首页（路径写错的时候）。那是「200 + 带 ACAO」，
+#   只看状态码与 ACAO 会放行；而浏览器按严格 MIME 校验拒收 ES module →
+#   **白屏**。同样挡住发布。
 # * `.css` —— `<link rel=stylesheet>` 默认**不**走 CORS 校验，缺 ACAO 不影响
 #   样式生效（但它内部引用的字体要）。只警告。
 #
@@ -131,6 +146,21 @@ for f in "$ASSETS_DIR"/*; do
     echo "  ⚠ $name —— 边缘回 ${status}（边缘自己在报错）"
     continue
   fi
+  # **内容类型也要看** —— 镜像回源会把 SPA 的 index.html 写成 200 text/html
+  # 存进桶（路径写错的时候）。那是「200 + 带 ACAO」，只看状态码与 ACAO 会
+  # 放行，而浏览器按严格 MIME 校验拒收 ES module → **白屏**。
+  # 没带 content-type 就不判（判不了），只判明确不对的。
+  ctype="$(grep -i "^content-type:" <<<"$headers" | head -1 | cut -d' ' -f2- | tr -d '\r')"
+  if [[ -n "$ctype" && "$name" == *.js && "$ctype" != *javascript* ]]; then
+    bad_js=$((bad_js + 1))
+    echo "  ✗ $name —— 边缘回 ${status}，但内容类型是「${ctype}」，不是 JS"
+    echo "      浏览器按严格 MIME 校验拒收 ES module（白屏）—— 多半是镜像回源把 index.html 写进了桶"
+    continue
+  fi
+  if [[ -n "$ctype" && "$name" == *.css && "$ctype" != *"text/css"* ]]; then
+    bad_other=$((bad_other + 1))
+    echo "  ⚠ $name —— 边缘回 ${status}，但内容类型是「${ctype}」，不是 CSS"
+  fi
   if grep -qi "^access-control-allow-origin:" <<<"$headers"; then
     ok=$((ok + 1))
   elif [[ "$name" == *.js ]]; then
@@ -143,7 +173,7 @@ for f in "$ASSETS_DIR"/*; do
   fi
 done
 
-echo "边缘校正：$ok 个带 ACAO，$bad_js 个 JS 缺 ACAO 或取不到，$bad_other 个其它资源缺 ACAO 或取不到，$failed 个没拿到响应"
+echo "边缘校正：$ok 个带 ACAO，$bad_js 个 JS 缺 ACAO、取不到或内容类型不对，$bad_other 个其它资源缺 ACAO、取不到或内容类型不对，$failed 个没拿到响应"
 if [[ "$failed" -gt 0 ]]; then
   echo "  ⚠ 有 $failed 个请求没拿到响应（边缘不可达？）—— 没能校正，上线前请人工确认"
 fi

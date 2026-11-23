@@ -762,22 +762,47 @@ CORS 只能配在**桶**上（`PutBucketCors`：GET/HEAD、来源 `*`，已配�
 chunk 仍然是 HIT 且没有 ACAO** ⇒ 切之前要在 ESA 控制台刷新一次
 `/assets/*`（目录刷新），刷新完再切。
 
-**别用不带 `Origin` 的 `curl` 去打 CDN 上的静态资源。** OSS 的 CORS 只在请求
-带 `Origin` 时才回 `Access-Control-Allow-Origin`；边缘 MISS 时拿到的就是一份
-**没有 ACAO** 的响应，然后按 `max-age=31536000` 存一年 —— 之后所有浏览器带
-`Origin` 来取，命中这份，ES module 直接被 CORS 拦掉。2026-11-22 就因为这个
-把 `BatchPrint-*.js` 弄坏了一次（见发布流水）。核对缓存状态请带上
-`-H "Origin: https://acct.xins.live"`。**彻底的修法**是在 ESA 上给
-`cdn.xins.live` 配一条响应头规则，无条件加 `Access-Control-Allow-Origin: *`
-—— 那样谁来抓都不会下毒；这次没做（要控制台）。
+**不带 `Origin` 的 `curl` 曾经会把边缘缓存下毒**（2026-11-22、2026-11-23 两次
+白屏的根因）：OSS 的 CORS 只在请求带 `Origin` 时才回
+`Access-Control-Allow-Origin`；边缘 MISS 时拿到的就是一份**没有 ACAO** 的
+响应，然后按 `max-age=31536000` 存一年 —— 之后所有浏览器带 `Origin` 来取，
+命中这份，ES module 直接被 CORS 拦掉。
+
+**2026-11-23 已根治**：ESA 上给 `cdn.xins.live` 配了一条响应头规则，对
+`/assets/*` **无条件**加 `Access-Control-Allow-Origin: *` —— 谁来抓都不会下毒。
+实测（全部**不带** `Origin`）：边缘**新生成**的（`x-site-cache-status: MISS`）
+与**缓存命中**的（`HIT`）响应**都带** ACAO ⇒ **命中缓存时规则也生效**，
+2026-11-23 被污染过的那两条（`index-P5rCN7mT.js`、`BalanceSheet-D8bij-TO.css`）
+现在也带上了 ⇒ **不用清缓存**。核对缓存状态时**仍然建议带**
+`-H "Origin: https://acct.xins.live"` —— 要看到与浏览器一致的响应。
+
+> ⚠ **规则的作用范围只有含 `assets` 的路径**（且大小写敏感）。**打印字体**
+> （`/api/print/fonts/v/<版本>/*.woff2`）**不在里面** —— 而跨源字体取回
+> **强制**走 CORS 校验，缺 ACAO 就是「锁定字体静默回退系统字体」（页面不报错，
+> 只有控制台一行）。2026-11-23 实测：那条 woff2 的边缘响应**没有任何
+> `access-control-*` 头**，真浏览器报 `Access to font at … has been blocked by
+> CORS policy`。**要把规则的路径条件扩到 `/api/print/fonts/*`**（建议连
+> `/api/print/invoices/*` 一起）—— 这是控制台上的动作，扩完不用清缓存
+> （规则对已缓存条目也生效）。
 
 **发布时会自动「校正」边缘缓存**（`deploy/scripts/cdn_prewarm.sh`）：上传完
-OSS 之后，带 `Origin` 把每个资源在边缘上重填一遍（`Cache-Control: no-cache`
-强制回源，连上一版被污染的条目也一起修掉）。**`.js` 缺 ACAO 会挡住这次发布**
-—— 缺了就是白屏，不能带着它上线。边缘整个不可达时只警告、不挡（那是网络
-问题，不是「缓存不对」）。这条只堵住「我们自己上线时」的洞；别的抓取
-（监控、爬虫、扫描器）仍可能把某条缓存填坏，所以**ESA 上那条响应头规则
-还是要配**。`deploy/verify_cdn.sh` 现在也带 `Origin` 请求，并且认得
+OSS 之后，带 `Origin` 把每个资源在边缘上打一遍，确认它在边缘上**取得到、
+ACAO 在、而且真的是那段 JS**。**`.js` 缺 ACAO、取不到、或内容类型不对
+（回的是 `text/html` —— 镜像回源把 SPA 首页写进了桶）都会挡住这次发布**
+—— 那三种都会白屏，不能带着它上线。边缘整个不可达时只警告、不挡（那是网络
+问题，不是「缓存不对」）。
+
+> `Cache-Control: no-cache` **不能**强制边缘回源重填（2026-11-23 实测：
+> `age` 不变、还是 HIT、条目没换）。它只是让边缘别直接拿旧缓存凑合。真正能
+> 修掉「上一版被污染的条目」的是**控制台刷目录**或那条无条件 ACAO 规则。
+> 这一层现在只是**兜底** —— 规则是控制台上的配置，代码管不了，护栏得自己
+> 看得见问题。
+>
+> 这一层也**只管 `/assets/`**（前端产物里的那 170 个文件）。打印字体与发票图
+> 是另一条上传路径（`backend/app/cdn/warm.py` 直传进桶），**不在预热范围里**
+> —— 它们缺 ACAO 时，只有边缘规则能救。
+
+`deploy/verify_cdn.sh` 现在也带 `Origin` 请求，并且认得
 「静态基址在构建期定死」那种绝对地址的入口引用。
 
 **结果（2026-11-22 22:41）**：桶级 CORS 配好、ESA 刷新 `/assets/*` 之后切成功

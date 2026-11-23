@@ -50,6 +50,18 @@ class H(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
+        # **镜像回源兜底**：路径写错时边缘上放的是 SPA 的 index.html ——
+        # 那是「200 + 带 ACAO」，只看状态码与 ACAO 会放行，而浏览器按严格
+        # MIME 校验拒收 ES module → 白屏。这一档钉的就是那个形态。
+        if MODE == "htmljs" and self.path.endswith(".js"):
+            body = b"<!doctype html><html><body>SPA</body></html>"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            self.wfile.write(body)
+            return
         body = b"/* x */"
         self.send_response(200)
         self.send_header("Content-Type", "application/javascript")
@@ -143,6 +155,26 @@ if grep -q "404" <<<"$out"; then
   ok "输出点名了 404"
 else
   no "输出没提 404：$out"
+fi
+
+# ---------------------------------------------------------------------------
+# 2c) 边缘回 200，但 .js 的内容类型是 text/html（镜像回源兜到了 SPA 首页）
+# ---------------------------------------------------------------------------
+# 这是「200 + 带 ACAO」的形态：状态码对、ACAO 也在，但**放的根本不是 JS**。
+# 浏览器按严格 MIME 校验拒收 ES module → 白屏。挡发布。
+PORT=18804
+start_edge htmljs "$PORT" || exit 1
+out="$(bash "$SCRIPT" "http://127.0.0.1:$PORT/" "$DIST" 2>&1)"; rc=$?
+stop_edge
+if [[ "$rc" -eq 1 ]]; then
+  ok "JS 内容类型不对（text/html）时退出码 1（挡住发布）"
+else
+  no "JS 内容类型不对时应退出 1，实际 ${rc}：$out"
+fi
+if grep -q "text/html" <<<"$out"; then
+  ok "输出点名了内容类型"
+else
+  no "输出没提内容类型：$out"
 fi
 
 # ---------------------------------------------------------------------------

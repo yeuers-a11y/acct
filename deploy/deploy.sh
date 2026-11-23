@@ -2262,10 +2262,16 @@ if [[ "$CWQ_CDN_UPLOAD" == "1" ]]; then
     if [[ -f "$PREWARM_SCRIPT" ]]; then
       log "  校正边缘缓存（带 Origin 重填一遍）"
       if ! bash "$PREWARM_SCRIPT" "$CWQ_ASSET_BASE" "$FRONT_IN/dist" "${CWQ_ORIGIN:-}"; then
-        die "边缘缓存里有 **.js** 资源缺少 Access-Control-Allow-Origin。
+        die "边缘校正没过（有 **.js** 资源缺 ACAO、取不到，或内容类型不对）。
    这批资源上线后浏览器会拒绝执行（白屏）—— **前端产物没切**，现网仍在跑上一版。
-   修法：去 ESA 控制台给 cdn.xins.live 刷一次 /assets/*（或给 /assets/* 配一条
-   无条件加 ACAO 的响应头规则），再重新发布。"
+   查法（按这个顺序）：
+     1. ESA 上给 /assets/* 的那条「无条件加 ACAO」响应头规则**还在不在**、
+        **路径条件对不对**（2026-11-23 已配；规则被删或条件写错的话，
+        不带 Origin 的请求就拿不到 ACAO）；
+     2. 这批资源**是不是根本没上传**（看边缘回的是不是 404/403）；
+     3. 边缘上这份**是不是 JS**（回的是 text/html 的话，是镜像回源把 SPA 的
+        index.html 写进了桶，把那个键从桶里删掉重传）。
+   修好再重新发布。"
       fi
     else
       log "  ⚠ 找不到 $PREWARM_SCRIPT —— 跳过边缘缓存校正"
