@@ -194,6 +194,21 @@ export const ledgerCache = {
     }
     writeState(state)
   },
+
+  /**
+   * 登出：整份清掉。
+   *
+   * **这一份是「这个人的账」**：条件、科目树、查询结果都是上一个用户留下的。
+   * 下一个在同一台机器登录的人不该接着看它 —— 与令牌、账套、期间
+   * 那一批一个道理（见 stores/session.js::clearLocal）。
+   */
+  clearAll() {
+    const s = storage()
+    if (!s) return
+    try {
+      s.removeItem(STORAGE_KEY)
+    } catch { /* 清不掉就算了：读的时候存坏了当没有 */ }
+  },
 }
 
 export default ledgerCache

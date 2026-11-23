@@ -4,6 +4,7 @@ import * as authApi from '@/api/auth'
 import * as bookApi from '@/api/book'
 import { errorText } from '@/utils/errorText'
 import queryCache from '@/data/queryCache'
+import ledgerCache from '@/data/ledgerCache'
 import { useTabsStore } from '@/stores/tabs'
 import { isWritableRole } from '@/utils/roles'
 
@@ -943,6 +944,9 @@ const useSessionStoreBase = defineStore('session', {
       this.lastCreatedBookId = 0
       localStorage.removeItem(CONTEXT_SNAPSHOT_KEY)
       queryCache.clear()
+      // 明细账那一页的本地副本也是**这个人的账**：上一个用户查过哪一组条件、
+      // 那一屏的数还留在盘上 —— 下一个登录的人不该接着看它。
+      ledgerCache.clearAll()
     },
     /** 拉账套列表，并保证当前账套/期间一定能落到一个有效值上。
      *

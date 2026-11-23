@@ -389,6 +389,10 @@ async function load(opts) {
   // 请求里压根没有 from/to，回来的数是另一段区间，页面上看着还像那么回事。
   // 与其先显示一个错的再纠正，不如等 store.periods 到位（下面的 watch 会再触发一次）。
   if (!yearPeriods.value.length) return
+  // **键在发请求时就算好**：这一趟回来的时候条件可能已经变了（顶栏换了期间、
+  // 科目换了），那时候再算就等于把**旧条件**的数写进**新条件**的键下 ——
+  // 下次进这一页，筛选条件与表里的数对不上，界面上却看不出哪里不对。
+  const key = cacheKey()
   let d
   try {
     d = await run(() => api.detail(store.bookId, {
@@ -407,11 +411,14 @@ async function load(opts) {
   }
   // 过期的那一趟：条件早就被改掉了，写进去就是「表里的数对不上顶栏的期间」。
   if (isStale(d)) return
+  // 条件在途中变了（这一趟是**另一组条件**的数）：不上屏，也不落本地 ——
+  // 落下去就等于把旧条件的数存进了新条件的键下。
+  if (key !== cacheKey()) return
   applyData(d)
   // 这一份是刚拉回来的，不是缓存 —— 页头上那个「缓存于」标记要收掉。
   cachedAt.value = 0
   // 落一份到本地：下次进这一页（或者按 F5）直接从本地上屏，不发请求。
-  ledgerCache.writeData(store.bookId, cacheKey(), d)
+  ledgerCache.writeData(store.bookId, key, d)
 }
 
 /** 把一份数据摆到页面上（取回来的与本地副本走同一条路）。 */

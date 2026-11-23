@@ -121,6 +121,25 @@ t('科目树也作废（有人新加了科目，这一页要看得见）', () =>
 })
 
 console.log('')
+console.log('== 登出：整份清掉（那是「这个人的账」）==')
+
+t('登出后条件、数据、科目树都读不到', () => {
+  ledgerCache.writeConditions(7, 2026, CONDITIONS)
+  ledgerCache.writeData(7, 'k9', { rows: [] })
+  ledgerCache.writeTree(7, 2026, [{ id: 1, code: '1001' }])
+  ledgerCache.clearAll()
+  assert.equal(ledgerCache.readConditions(7, 2026), null)
+  assert.equal(ledgerCache.readData('k9'), null)
+  assert.equal(ledgerCache.readTree(7, 2026), null)
+})
+
+t('别册的也不留 —— 登出清的是整份，不是「当前那一册」', () => {
+  ledgerCache.writeConditions(8, 2026, CONDITIONS)
+  ledgerCache.clearAll()
+  assert.equal(ledgerCache.readConditions(8, 2026), null)
+})
+
+console.log('')
 console.log('== 存不下的时候怎么办 ==')
 
 t('太大的那一条不落盘（不能把 localStorage 撑爆）', () => {
@@ -150,6 +169,8 @@ const DETAIL = fs.readFileSync(
   new URL('../src/views/ledger/DetailLedger.vue', import.meta.url), 'utf8')
 const MAIN_LAYOUT = fs.readFileSync(
   new URL('../src/layouts/MainLayout.vue', import.meta.url), 'utf8')
+const SESSION = fs.readFileSync(
+  new URL('../src/stores/session.js', import.meta.url), 'utf8')
 const MOUNT = DETAIL.slice(
   DETAIL.indexOf('onMounted(async () => {'), DETAIL.indexOf('onUnmounted('))
 const ENSURE_START = DETAIL.indexOf('async function ensureData(')
@@ -207,6 +228,26 @@ t('顶栏那个刷新按钮：壳层发信号，页面自己作废本地副本',
 
 t('这一页不再订「切回前台重取」（那等于每次进页面都刷一遍）', () => {
   assert.ok(!DETAIL.includes('useForegroundRefresh('), '又订上切回前台重取了')
+})
+
+t('键在发请求时就算好（不是响应回来之后才算）', () => {
+  // **为什么**：这一趟在路上的工夫，顶栏可能换了期间、科目可能换了。
+  // 回来之后再算键，等于把**旧条件**的数写进**新条件**的键下 —— 下次进这一页，
+  // 筛选条件与表里的数对不上，界面上却看不出哪里不对。
+  const LOAD = DETAIL.slice(
+    DETAIL.indexOf('async function load('), DETAIL.indexOf('async function ensureData('))
+  const keyAt = LOAD.indexOf('const key = cacheKey()')
+  const reqAt = LOAD.indexOf('await run(')
+  const guardAt = LOAD.indexOf('if (key !== cacheKey()) return')
+  const writeAt = LOAD.indexOf('ledgerCache.writeData(store.bookId, key, d)')
+  assert.ok(keyAt >= 0, '请求前没算键')
+  assert.ok(keyAt < reqAt, '键是响应回来之后才算的 —— 条件在途中变了就写错键')
+  assert.ok(guardAt > reqAt, '条件在途中变了也没挡住')
+  assert.ok(writeAt > guardAt, '落盘用的不是请求时那个键')
+})
+
+t('登出把这份副本清掉（那是「这个人的账」）', () => {
+  assert.match(SESSION, /ledgerCache\.clearAll\(\)/)
 })
 
 await vite.close()
