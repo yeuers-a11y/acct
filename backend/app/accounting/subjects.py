@@ -23,8 +23,8 @@ from sqlalchemy.orm import Session
 from app.accounting.audit_helper import log
 from app.ledger.engine import LedgerEngine
 from app.models import (
-    BankStatement, BankStatementRowSubject, BankStatementRule, Book, Entry,
-    InvoiceConfig, InvoiceRule, Period, PeriodOpening, Subject, Voucher,
+    BankStatement, BankStatementRowSubject, BankStatementRule, Book, BookYear,
+    Entry, InvoiceConfig, InvoiceRule, Period, PeriodOpening, Subject, Voucher,
 )
 
 _CATEGORY_LABELS = {
@@ -59,6 +59,129 @@ def normalize_code(code: str) -> str:
     if re.search(r"\s", normalized):
         raise SubjectWriteError("科目编码不能包含空白")
     return normalized
+
+
+#: 编码规则写坏时的兜底：4 位一级、2 位二级、2 位三级、2 位四级。
+DEFAULT_CODE_RULE = [4, 2, 2, 2]
+
+
+def parse_code_rule(rule: Optional[str]) -> list[int]:
+    """``'4-2-2-4'`` → ``[4, 2, 2, 4]``；写坏了退回默认规则。
+
+    规则只是**新增科目怎么接号**的模板，段长必须是正整数；
+    实在不成样子就按默认的来 —— 守卫生效的前提是规则本身可读。
+    """
+    parts: list[int] = []
+    for chunk in str(rule or "").split("-"):
+        chunk = chunk.strip()
+        if chunk.isdigit() and int(chunk) > 0:
+            parts.append(int(chunk))
+    return parts or list(DEFAULT_CODE_RULE)
+
+
+def code_rule_of(db: Session, book: Book, year: int) -> list[int]:
+    """这一张**年度**科目表的编码规则。
+
+    年度上的优先，账套上的兜底：账套级的是默认值，年度账套才有自己的
+    （见 ``BookYear.subject_code_rule`` —— 2027 年可以换一张结构完全不同的表）。
+    """
+    row = db.scalar(
+        select(BookYear).where(BookYear.book_id == book.id, BookYear.year == year)
+    )
+    return parse_code_rule(row.subject_code_rule if row is not None else book.subject_code_rule)
+
+
+def level_of_code_length(length: int, rule: list[int]) -> Optional[int]:
+    """按**编码长度**推它是第几级（1 起）；长度跟规则对不上就返回 ``None``。
+
+    **不看库里那个 ``level`` 字段**：那字段是写的时候顺手记下的，
+    改挂父级后要等重算才准（用户 2026-11-23 报的那条错挂，
+    ``220205010012`` 的 level 就记成了 3，而它的编码是 12 位、第 4 级）。
+    编码长度是**编码自己的形状**，不会骗人 —— 父级的编码该怎么排，
+    子级的编码就该怎么排在它后面。
+    """
+    total = 0
+    for index, segment in enumerate(rule, start=1):
+        total += segment
+        if length == total:
+            return index
+    return None
+
+
+def implied_parent_code(code: str, rule: list[int]) -> Optional[str]:
+    """按规则猜「这个编码说它该挂在谁下面」：父级编码 = 子编码去掉最后一段。
+
+    ``220205010012`` 在 4-2-2-4 的规则下是第 4 级，去掉最后 4 位 → ``22020501``：
+    编码自己就说明了「我是 1 层底下的第 12 号」。这句话是给人看的 ——
+    挂错了父级时，用户要知道自己本该挂在谁下面。
+    """
+    level = level_of_code_length(len(code), rule)
+    if not level or level < 2:
+        return None
+    segment = rule[level - 1]
+    if len(code) <= segment:
+        return None
+    return code[:-segment]
+
+
+def assert_code_matches_parent(code: str, parent: Optional[Subject],
+                               rule: list[int]) -> None:
+    """子科目编码必须与**父级的编码、层级**对得上。
+
+    **为什么要有这条**：编码里带着层级（4-2-2-4 的规则下，``22020501`` 的
+    第 9、10 位说的是「它挂在 220205 下面」）。父级选错、编码照抄别的分支，
+    账面上看不出来 —— 科目表页显示的就是一棵正常的树，可它的编码在说另一件事：
+    母子公司汇总按 ``parent_id`` 走，编码却按前缀走，两边对不上，
+    「下级合计 = 上级余额」这条等式当场不成立。
+
+    用户 2026-11-23 报的就是这个：线上「租金」账套的 ``220205010012``
+    （商铺216-17）挂在 ``220205`` 底下，而不是 ``22020501``（1层）底下 ——
+    编码说的是「1层的第 12 号」，父子关系说的是「紫欣研发楼的第 12 号」。
+
+    **只拦一种形状**：父级编码是子科目编码的**祖先** ——
+    把 ``220205010012`` 挂到 ``220205`` 底下（它明明是 ``22020501``
+    的第 12 号）。这是「父级选成了祖父」的典型症状，人一眼能看出不对。
+
+    **为什么不拦得更宽**：老账里编码与父级本来就不是一一对应的
+    （把一个科目挪到别的分支、编码不动，是正当的业务动作）。
+    全库体检（16 个账套、全部年度）也只有线上那一处是这个形状 ——
+    所以这一条拦得住真实世界里的那一类错挂，又不挡正当事。
+    """
+    rule_text = "-".join(str(n) for n in rule)
+    if parent is None:
+        # 一级科目：没有父级可对。老账里一级编码的长度未必等于规则的第一段
+        # （改过号、导入过别的表），这里不拦 —— 拦了只会挡住正当事。
+        return
+    if code.startswith(parent.code):
+        # 前缀关系成立 —— 这是绝大多数科目表的样子。往下核一层长度：
+        # 父级那一级下面只该挂**再深一级**的号，编码比那还长，
+        # 说明父级选浅了（选成了祖父）。
+        parent_level = level_of_code_length(len(parent.code), rule)
+        if parent_level is None or parent_level >= len(rule):
+            # 父级编码的长度跟规则对不上（老账、规则改过）：核不了，放行。
+            return
+        want_len = len(parent.code) + rule[parent_level]
+        if len(code) <= want_len:
+            return
+        # 编码比「父级下面那一级」还长 —— 父级选浅了，选成了祖父。
+        # 编码自己说了它该挂在谁下面（``220205010012`` → ``22020501``），
+        # 把这句话原样说给用户，比只说「对不上」有用得多。
+        should = implied_parent_code(code, rule)
+        hint = (
+            f"按这个编码，它应当挂在 {should} 下面"
+            if should and should != parent.code
+            else "请把它挂到与它对应的那一级下面"
+        )
+        raise SubjectWriteError(
+            f"子科目编码 {code} 与上级科目 {parent.code} {parent.name} 对不上："
+            f"{code} 是 {parent.code} 下面更深一级的号（编码是这么说的），"
+            f"按本账套的编码规则（{rule_text}），挂在 {parent.code} 下面的子科目编码"
+            f"应当是 {want_len} 位 —— {hint}。"
+        )
+    if parent.code.startswith(code):
+        # 编码比父级还浅 —— 这不是「挂错了一层」，是编码与父级根本不是一路。
+        # 老账里确实有（改过号的），不拦。
+        return
 
 
 def subject_snapshot(s: Subject) -> dict:
@@ -483,6 +606,8 @@ def create_subject(
     parent = check_parent(db, book, parent_id, self_id=None, year=year)
     if parent is not None:
         assert_no_own_balance(db, parent, action=f"在它下面新建子科目 {code}")
+    # 编码必须与父级/层级对得上（用户 2026-11-23 报的错挂就是从这儿漏过去的）
+    assert_code_matches_parent(code, parent, code_rule_of(db, book, year))
 
     if carry_forward and category != "PROFIT":
         _reject_carry_forward(code, name, category)
@@ -566,6 +691,19 @@ def update_subject(
             Subject.id != subject_id).limit(1))
         if duplicate is not None:
             raise SubjectWriteError(f"科目编码已存在: {changes['code']}")
+
+    # 编码与父级必须对得上。**「改编码」与「改父级」是同一件事的两面**：
+    # 改父级不改编码，编码说的就是另一个父级；改编码不改父级，编码就跟父级
+    # 对不上；两者一起改，也得彼此对得上。
+    #
+    # 放在改父级那段**之前**：校验不过就整笔拒绝，账上不留改了一半的样子。
+    final_code = changes.get("code", s.code)
+    final_parent_id = changes.get("parent_id", s.parent_id)
+    if final_code != s.code or final_parent_id != s.parent_id:
+        final_parent = check_parent(db, book, final_parent_id, self_id=subject_id,
+                                    year=s.year)
+        assert_code_matches_parent(final_code, final_parent,
+                                   code_rule_of(db, book, s.year))
 
     if "parent_id" in changed:
         parent = check_parent(db, book, changes["parent_id"], self_id=subject_id,

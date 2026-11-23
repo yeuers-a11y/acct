@@ -28,6 +28,8 @@
  * 作废哪一份由页面自己决定。
  */
 
+import { localVersion } from './localVersion'
+
 /** 存盘的那一把钥匙。版本号变了就整份作废（格式改了就别读旧的）。 */
 const STORAGE_KEY = 'cwq_ledger_v1'
 const VERSION = 1
@@ -137,15 +139,28 @@ export const ledgerCache = {
     writeState(state)
   },
 
-  /** 科目树：摊平的一张表（每行带 parent_id）。 */
+  /**
+   * 科目树：摊平的一张表（每行带 parent_id）。
+   *
+   * **存法换过了**：老版本存的是光秃秃的数组，现在存 `{ rows, savedAt }`。
+   * 老形状一律**当作没有**（返回 null）—— 宁可多发一趟请求，也不能拿一份
+   * 「结构已经变了」的树去渲染。
+   *
+   * 为什么非得换：科目表是会变的（新建科目、改挂父级），而这一份是**快照**。
+   * 快照与现表对不上时，用户看到的筛选栏就是一份旧账 —— 在明细账里填一个
+   * 刚建出来的科目编码，搜不到；展开一个上级，下级是旧的（用户 2026-11-23 报）。
+   * 换形状 = 老快照一次性作废；往后靠「科目表改了就作废」那条路保持新鲜
+   * （见 views/subject/SubjectTree.vue 与 views/ledger/DetailLedger.vue）。
+   */
   readTree(bookId, year) {
     const t = readState().trees[`${bookId}:${year}`]
-    return Array.isArray(t) ? t : null
+    if (!t || !Array.isArray(t.rows)) return null
+    return t.rows
   },
 
   writeTree(bookId, year, rows) {
     const state = readState()
-    state.trees[`${bookId}:${year}`] = rows
+    state.trees[`${bookId}:${year}`] = { rows, savedAt: Date.now() }
     writeState(state)
   },
 
@@ -155,7 +170,15 @@ export const ledgerCache = {
    */
   readData(key) {
     const e = readState().data[key]
-    return e && e.payload ? { savedAt: e.savedAt, payload: e.payload } : null
+    if (!e || !e.payload) return null
+    // **版本对不上就当没有**：账动过了（记了凭证、改了期初、改了科目），
+    // 这一份数就是改之前的 —— 拿着它上屏，用户看到的还是改之前的账，
+    // 却以为凭证没记上（用户 2026-11-23：明细账该因凭证变动而自动刷新）。
+    //
+    // 版本是**本地计数器**（data/localVersion.js）：同一个浏览器里任何一处
+    // 写操作都会把它顶上去，零请求。
+    if (e.version !== localVersion()) return null
+    return { savedAt: e.savedAt, payload: e.payload }
   },
 
   /**
@@ -173,7 +196,8 @@ export const ledgerCache = {
     }
     if (!text || text.length > MAX_ENTRY_CHARS) return false
     const state = readState()
-    state.data[key] = { bookId, savedAt: Date.now(), payload }
+    // 记下这份数是**第几版**时取的 —— 读的时候要对得上（见 readData）。
+    state.data[key] = { bookId, savedAt: Date.now(), version: localVersion(), payload }
     prune(state, bookId)
     return writeState(state)
   },

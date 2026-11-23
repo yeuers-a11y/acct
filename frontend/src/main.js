@@ -11,9 +11,12 @@ import App from './App.vue'
 import router from './router'
 import './styles/main.css'
 import { onUnauthorized, onMfaReauth, onArchiveExpired, onArchiveActivity } from './api/client'
-import { onBookChanged, EXTERNAL_CHANGE_EVENT } from './utils/bookChangeBroadcast'
+import {
+  onBookChanged, EXTERNAL_CHANGE_EVENT, SUBJECT_CHANGED_EVENT,
+} from './utils/bookChangeBroadcast'
 import { FOREGROUND_REFRESH_EVENT } from './composables/useForegroundRefresh'
 import queryCache from './data/queryCache'
+import ledgerCache from './data/ledgerCache'
 import { useSessionStore } from './stores/session'
 
 const pinia = createPinia()
@@ -51,6 +54,16 @@ onBookChanged((payload) => {
   const changedBookId = Number(payload?.bookId) || 0
   if (!changedBookId) return
   queryCache.invalidate({ scope: 'book', bookId: changedBookId })
+  // **只有科目表变了**才动那份科目树副本。明细账那一页把科目树存在本地
+  // （用户 2026-11-23 定的规矩：进页面不刷新）—— 记一张凭证不该把它作废，
+  // 那等于每次记账都让这一页下次进页面重新拉一遍。
+  const reason = String(payload?.reason || '')
+  if (reason === 'subject-changed' || reason === 'mcp-proposal') {
+    ledgerCache.invalidateBook(changedBookId)
+    window.dispatchEvent(new CustomEvent(SUBJECT_CHANGED_EVENT, {
+      detail: { bookId: changedBookId },
+    }))
+  }
   if (Number(session.bookId) !== changedBookId) return
   window.dispatchEvent(new CustomEvent(FOREGROUND_REFRESH_EVENT))
   window.dispatchEvent(new CustomEvent(EXTERNAL_CHANGE_EVENT, { detail: { bookId: changedBookId } }))

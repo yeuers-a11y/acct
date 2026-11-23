@@ -125,12 +125,14 @@ import { downloadFile } from '@/api/print'
 import PrintDialog from '@/components/PrintDialog.vue'
 import SubjectPicker from '@/components/SubjectPicker.vue'
 import { useLatestLoad } from '@/composables/useLatestLoad'
+import { FOREGROUND_REFRESH_EVENT } from '@/composables/useForegroundRefresh'
 import { useUrlConditions } from '@/composables/useUrlConditions'
 import { ledgerCache } from '@/data/ledgerCache'
 import { useSessionStore } from '@/stores/session'
 import { formatDateTime } from '@/utils/datetime'
 import { reportNumber } from '@/utils/format'
 import { MANUAL_REFRESH_EVENT } from '@/utils/manualRefreshEvent'
+import { SUBJECT_CHANGED_EVENT } from '@/utils/bookChangeBroadcast'
 import {
   LEDGER_PRINT_RANGES, PRINT_RANGE_CURRENT, SKIP_EMPTY_DEFAULT, ledgerPrintParams,
 } from '@/utils/ledgerPrint'
@@ -469,11 +471,21 @@ function applyData(d) {
  *
  *  改筛选条件走的还是 load()（一定要拿最新的那一份）。
  */
-async function ensureData() {
+/**
+ * 取数：**先看本地那份**，没有才问后端。
+ *
+ * 本地那份是**带版本**的（data/ledgerCache.js + data/localVersion.js）：
+ * 账动过了（记了凭证、改了期初、改了科目），版本对不上，这份缓存就不作数 ——
+ * 于是「进页面不刷新」与「数据是新的」两件事同时成立。
+ *
+ * @param {{force?: boolean}} opts force：不顾本地那份，直接问后端
+ *   （账在别处变了、这一页已经开着，得把屏上的旧数换掉）。
+ */
+async function ensureData(opts = {}) {
   // 期间还没灌完就别查（理由见 load 里那段）：这时候算出来的键是错的，
   // 拿它去本地找也是白找 —— 等下面的 watch 再来一趟。
   if (!yearPeriods.value.length) return
-  const hit = ledgerCache.readData(cacheKey())
+  const hit = opts.force ? null : ledgerCache.readData(cacheKey())
   if (hit) {
     applyData(hit.payload)
     cachedAt.value = hit.savedAt
@@ -568,25 +580,87 @@ function onToSubjectChange() {
  * 摊平时**把 children 扔掉** —— 页面要的是「一张带 parent_id 的平表」，
  * 子树留着只是白占地方（本地那份要落盘）。扔掉之后本地那份与现拉的那份
  * 形状完全一样，页面分不出差别。
+ *
+ * **换账套时的那一趟要防一手**：拉树要等网络，这中间顶栏可能已经换了账套。
+ * 那份树是**旧账套**的 —— 写进当前账套的缓存，就是给后来的自己埋雷
+ * （用户 2026-11-23 报的那条：筛选栏里搜不到刚建出来的科目，
+ * 展开一个上级，下级也是旧的）。所以请求期间换了账套，这份结果直接扔掉。
+ *
+ * @param {{keepSelection?: boolean}} opts keepSelection：重拉时**不重置**
+ *   当前选中的科目 —— 外部变更（别的标签页改了科目表）触发的重拉，
+ *   不能把用户刚选好的筛选条件踢掉。
  */
-async function loadSubjects() {
-  const cached = ledgerCache.readTree(store.bookId, store.currentYear)
+async function loadSubjects(opts = {}) {
+  const keepSelection = opts.keepSelection === true
+  const bookId = store.bookId
+  const year = store.currentYear
+  const cached = ledgerCache.readTree(bookId, year)
   if (cached) {
     subjects.value = cached
-    pickDefaultSubject()
+    if (!keepSelection) pickDefaultSubject()
     return
   }
   // **年度必带**：科目表每个年度各有一份（后端迁移 0032）
   const tree = await subjectApi.subjectTree(
-    store.bookId, { include_inactive: true, year: store.currentYear })
+    bookId, { include_inactive: true, year })
+  // 拉树这段时间里换了账套：这份树是别的账套的，扔掉（下面的 watch 会重来一次）
+  if (store.bookId !== bookId || store.currentYear !== year) return
   const flatten = (nodes, parentId = null) => nodes.flatMap((node) => {
     const { children, ...rest } = node
     const item = { ...rest, parent_id: parentId }
     return [item, ...flatten(children || [], node.id)]
   })
   subjects.value = flatten(tree)
-  ledgerCache.writeTree(store.bookId, store.currentYear, subjects.value)
-  pickDefaultSubject()
+  ledgerCache.writeTree(bookId, year, subjects.value)
+  if (!keepSelection) pickDefaultSubject()
+}
+
+/**
+ * 科目表变了（别的标签页改了、别的设备改了）：这一页手里的科目树是旧的。
+ *
+ * 不换的话，筛选栏里搜不到刚建出来的科目，展开一个上级，下级也是旧的 ——
+ * 用户 2026-11-23 报的就是这个：「填了具体科目编码，展开不出它的下级」。
+ *
+ * 换树之后**连数据一起重取**：科目结构变了，父级的汇总口径跟着变
+ * （把一条分录挪到另一个分支，上级余额就变了）。
+ *
+ * 事件来自两处：同一浏览器别的标签页改了科目表（utils/bookChangeBroadcast.js），
+ * 以及别的设备改了（composables/useDataVersionWatch.js 的版本轮询）。
+ *
+ * **订的是「科目表变了」那一条**（SUBJECT_CHANGED_EVENT），不是「账上的数变了」
+ * 那一条 —— 记一张凭证就把这一页叫醒，等于违背用户 2026-11-23 定的规矩
+ * （这页不自动刷新）。
+ */
+async function onExternalChange(e) {
+  const bookId = Number(e?.detail?.bookId) || 0
+  if (bookId && bookId !== store.bookId) return
+  ledgerCache.invalidateBook(store.bookId)
+  await loadSubjects({ keepSelection: true })
+  // 当前那个科目要是没了（被人删了），回到默认 —— 别拿着一个空 id 去查
+  if (!subjects.value.some((s) => s.id === subjectId.value)) pickDefaultSubject()
+  await ensureData()
+}
+
+/**
+ * 账上的数变了（别的标签页改了、别的设备改了）：屏上这一份是旧的，换一份。
+ *
+ * 用户 2026-11-23：「明细账该因凭证变动而自动刷新」——
+ * 记完凭证再回来看明细账，看到的还是改之前的数，人会以为凭证没记上。
+ *
+ * 这一条与「科目表变了」那条是**两件事**：
+ * · 科目表变了 → 换的是**科目树**（筛选栏里那棵树）；
+ * · 账上的数变了 → 换的是**查询结果**。
+ * 两条各走各的，不混。
+ *
+ * 事件来自：同浏览器别的标签页改了账（utils/bookChangeBroadcast.js）、
+ * 别的设备改了（composables/useDataVersionWatch.js 的版本轮询）。
+ * 「切回前台就重取」那条不在这儿 —— 明细账不在那个白名单里
+ * （切回前台不等于账变了）。
+ */
+async function onDataChanged(e) {
+  const bookId = Number(e?.detail?.bookId) || 0
+  if (bookId && bookId !== store.bookId) return
+  await ensureData({ force: true })
 }
 
 /**
@@ -630,8 +704,16 @@ onMounted(async () => {
   await ensureData()
   // 顶栏那个刷新按钮：本地副本要作废（条件留着）
   window.addEventListener(MANUAL_REFRESH_EVENT, onManualRefresh)
+  // 科目表在别处变了：换一份新的树（见 onExternalChange 的说明）
+  window.addEventListener(SUBJECT_CHANGED_EVENT, onExternalChange)
+  // 账上的数在别处变了：换一份新的数（见 onDataChanged 的说明）
+  window.addEventListener(FOREGROUND_REFRESH_EVENT, onDataChanged)
 })
-onUnmounted(() => window.removeEventListener(MANUAL_REFRESH_EVENT, onManualRefresh))
+onUnmounted(() => {
+  window.removeEventListener(MANUAL_REFRESH_EVENT, onManualRefresh)
+  window.removeEventListener(SUBJECT_CHANGED_EVENT, onExternalChange)
+  window.removeEventListener(FOREGROUND_REFRESH_EVENT, onDataChanged)
+})
 // **单一数据源**：账套 + 顶栏年份 + 该年份的期间数。
 //
 //  以前是两个 watch：bookId 一个（里面还 await loadSubjects()）、

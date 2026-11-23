@@ -2,6 +2,7 @@ import axios from 'axios'
 import { ElMessage } from 'element-plus'
 import { apiBase } from '@/config'
 import queryCache, { CACHE_DEFAULTS } from '@/data/queryCache'
+import { bumpLocalVersion } from '@/data/localVersion'
 import { QUERY_CACHE_VERSION } from '@/data/queryKeys'
 import { NETWORK_ERROR_TEXT, TIMEOUT_ERROR_TEXT } from '@/utils/errorText'
 import { rememberReviewRedirect } from '@/utils/reviewRedirect'
@@ -458,6 +459,17 @@ function invalidateAfterMutation(config = {}) {
   if (method === 'get' || config.__cwqBackground) return
   const path = requestPath(config.url)
   const tags = invalidationFor(path)
+  // **账变了**：本地那一版的号顶上去。
+  //
+  // 明细账那一页把查询结果存在本地（用户 2026-11-23 定的规矩：进页面不刷新）。
+  // 记了凭证、改了期初、改了科目 —— 那些数就都是改之前的了；版本对不上，
+  // 那一页读缓存时会自己认出这份是旧的并重取
+  // （用户 2026-11-23：明细账该因凭证变动而自动刷新）。
+  //
+  // 放在这里（而不是各个页面里）是因為**写操作只有这一条出口**：
+  // 凭证页、科目表页、期初页、周期记账…… 少写一处，就有一处不顶版本，
+  // 那一处的改动在别的页面就看不见。
+  bumpLocalVersion()
   if (!tags.length) return
   const bookId = requestBookId(path, config.params)
   const globalMutation = /^\/books(?:\/\d+)?\/?$/.test(path)

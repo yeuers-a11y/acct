@@ -24,6 +24,19 @@ export const BOOK_CHANGE_STORAGE_KEY = 'cwq:book-change:last'
  */
 export const EXTERNAL_CHANGE_EVENT = 'cwq:external-change'
 
+/**
+ * 「科目表变了」专用事件。
+ *
+ * **为什么不用 ``EXTERNAL_CHANGE_EVENT``**：那一条是「账上的数变了」，
+ * 凭证一写就响。明细账那一页订它，就等于每记一张凭证都去重拉一次 ——
+ * 违背用户 2026-11-23 定的规矩（这页不自动刷新）。
+ *
+ * 科目表是另一回事：它变了，这一页手里的**科目树**就是旧账 ——
+ * 筛选栏里搜不到刚建出来的科目，展开一个上级，下级也是旧的。
+ * 所以单独一条路，只在科目表真的动了的时候响。
+ */
+export const SUBJECT_CHANGED_EVENT = 'cwq:subject-changed'
+
 let outChannel = null
 function broadcastChannel() {
   if (outChannel) return outChannel

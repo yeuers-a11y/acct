@@ -397,6 +397,11 @@ def get_data_version(book: Book = Depends(get_my_book),
         "book_id": book.id,
         "data_version": int(book.data_version or 0)
         + int(book.openings_version or 0) + int(period_sum),
+        # **科目表自己那一份**：只有科目/期间的写会顶它（凭证写不顶）。
+        # 前端拿它判断「科目表动没动」—— 明细账那一页据此换一份新的科目树
+        # （用户 2026-11-23：筛选栏里填了具体编码，展开不出下级）。
+        # 混在 data_version 里就分不出来了：记一张凭证也会把这一页叫醒。
+        "subject_version": int(book.data_version or 0),
     }
 
 

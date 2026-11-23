@@ -74,8 +74,8 @@
          @saved="load" 把树重载一遍 —— 新科目要立刻出现在表里，
          下一个号也才接得上（接号看的是树里同级最大的那个号）。 -->
     <SubjectFormDialog v-model="visible" :tree="tree" :parent-id="parentId" :year="year"
-                       continuous @saved="load" />
-    <SubjectEditDialog v-model="editVisible" :subject="editingSubject" @saved="load" />
+                       continuous @saved="onSubjectsChanged" />
+    <SubjectEditDialog v-model="editVisible" :subject="editingSubject" @saved="onSubjectsChanged" />
     <SubjectImportDialog v-model="importVisible" :year="year" @imported="onImported" />
   </div>
 </template>
@@ -85,9 +85,11 @@ import { computed, onMounted, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { ArrowRight, Upload } from '@element-plus/icons-vue'
 import * as api from '@/api/subject'
+import { ledgerCache } from '@/data/ledgerCache'
 import SubjectFormDialog from '@/components/SubjectFormDialog.vue'
 import SubjectEditDialog from '@/components/SubjectEditDialog.vue'
 import SubjectImportDialog from '@/components/SubjectImportDialog.vue'
+import { notifyBookChanged } from '@/utils/bookChangeBroadcast'
 import { useUrlConditions } from '@/composables/useUrlConditions'
 import { useLatestLoad } from '@/composables/useLatestLoad'
 import { useSessionStore } from '@/stores/session'
@@ -377,6 +379,25 @@ async function load() {
   tree.value = d
 }
 
+/**
+ * 科目表改了：这一册的**本地副本**要作废，还要把别的页面叫醒。
+ *
+ * 明细账那一页把科目树存在本地（用户 2026-11-23 定的规矩：进页面不刷新）。
+ * 科目表改了而副本不换，那份副本就是一份旧账 —— 在明细账的筛选栏里
+ * 填一个刚建出来的科目编码，搜不到；展开一个上级，下级也是旧的
+ * （用户 2026-11-23 报的就是这条）。
+ *
+ * 两件事各管一头：
+ * · ``invalidateBook`` —— 作废**这一本**的本地副本（条件留着，刷的是数据）；
+ * · ``notifyBookChanged`` —— 告诉同浏览器别的标签页，以及别的设备
+ *   （靠版本轮询那条路）。
+ */
+async function onSubjectsChanged() {
+  ledgerCache.invalidateBook(store.bookId)
+  notifyBookChanged(store.bookId, 'subject-changed')
+  await load()
+}
+
 function openCreate(parent = null) {
   parentId.value = parent?.id || null
   visible.value = true
@@ -389,7 +410,7 @@ function openEdit(subject) {
 
 async function onImported() {
   await store.loadBooks()
-  await load()
+  await onSubjectsChanged()
   ElMessage.success('科目表已覆盖导入')
 }
 
@@ -427,7 +448,7 @@ async function remove(row) {
       return
     }
     ElMessage.success('已删除')
-    await load()
+    await onSubjectsChanged()
   })
 }
 

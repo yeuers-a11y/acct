@@ -144,6 +144,9 @@ function makeEnv() {
     },
     store: { bookId: 7 },
     load: async () => { calls.load++ },
+    // 写动作之后走这个口子：作废本地副本 + 通知别的页面 + 重载树
+    // （它内部会调 load()，这里用同一个计数，断言不用改）。
+    onSubjectsChanged: async () => { calls.load++ },
   }
   const src = `${grabFn('withBusy')}\n${grabFn('remove')}`
   const factory = new Function('deps', `
@@ -154,6 +157,7 @@ function makeEnv() {
     const ElMessageBox = deps.ElMessageBox
     const store = deps.store
     const load = deps.load
+    const onSubjectsChanged = deps.onSubjectsChanged
     ${src}
     return { remove, withBusy }
   `)
