@@ -226,6 +226,17 @@ t('顶栏那个刷新按钮：壳层发信号，页面自己作废本地副本',
   assert.match(DETAIL, /ledgerCache\.invalidateBook\(/)
 })
 
+t('点刷新时把在途那一趟也作废（旧数不许写回本地副本）', () => {
+  // 在途那一趟取的是「点刷新之前」的数。它要是比新那一趟回来得晚，
+  // 就会把旧数写回副本 —— 用户点了刷新，下次进页面看到的还是旧的。
+  const handler = DETAIL.slice(
+    DETAIL.indexOf('function onManualRefresh('),
+    DETAIL.indexOf('/** 起止必须落在顶栏那个年份里'))
+  assert.match(handler, /invalidate\(\)/, '在途那一趟没作废')
+  assert.ok(handler.indexOf('invalidate()') < handler.indexOf('ledgerCache.invalidateBook('),
+    '先作废副本、后作废在途那一趟 —— 中间它就把旧数写回去了')
+})
+
 t('这一页不再订「切回前台重取」（那等于每次进页面都刷一遍）', () => {
   assert.ok(!DETAIL.includes('useForegroundRefresh('), '又订上切回前台重取了')
 })

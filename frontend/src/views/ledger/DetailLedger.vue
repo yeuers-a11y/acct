@@ -363,6 +363,9 @@ watch(() => JSON.stringify(currentConditions()), () => {
  * **条件留着** —— 刷的是数据，不是人填的筛选条件。
  */
 function onManualRefresh() {
+  // **在途的那一趟先作废**：它取的是「点刷新之前」的数，回来要是比新那一趟晚，
+  // 就会把旧数写回本地副本 —— 用户点了刷新，下次进页面看到的还是旧的。
+  invalidate()
   ledgerCache.invalidateBook(store.bookId)
 }
 
@@ -379,7 +382,8 @@ function anchorPeriods() {
 }
 
 /** 只认最新一趟：期间/科目下拉连点时，旧响应不许覆盖新数据。 */
-const { loading, error: loadError, run, isStale } = useLatestLoad('ledger/detail')
+const { loading, error: loadError, run, isStale, invalidate } =
+  useLatestLoad('ledger/detail')
 
 async function load(opts) {
   // **opts 可能是模板传进来的事件对象**（@change="load"），所以按 === true 判。
