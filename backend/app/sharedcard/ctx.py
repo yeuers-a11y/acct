@@ -28,7 +28,7 @@ from sqlalchemy import delete, func, insert, select, update
 from sqlalchemy.orm import Session
 
 from app.accounting import capabilities as caps
-from app.core.deps import get_current_user, get_my_book, require_book_write
+from app.core.deps import get_current_user
 from app.core.db import get_db
 from app.models.sharedcard import (SharedCardAlloc, SharedCardCard,
                                   SharedCardMember, SharedCardRecon,
@@ -175,7 +175,11 @@ class _Data:
                     select(UserBook.book_id).where(UserBook.user_id == user.id))
             if type(book_id) is not int:
                 raise HTTPException(400, "账套表需要 book_id")
-            get_my_book(book_id, db, user)
+            # **走宿主的账套能力，别直接碰 ``get_my_book``**：能力那边开着
+            # 「跨账套作用域」—— 归档（账套被收起来）只是**界面上的隐藏**，
+            # 不是数据边界。共享卡天生横跨好几本账，其中一本被收着不该让
+            # 整张卡打不开；直接调 ``get_my_book`` 会撞上会话闸门。
+            caps.book_read(db, user, book_id)
             return model.book_id == book_id
         if across_books:
             raise HTTPException(400, "用户作用域表没有账套范围，不能跨账套读取")
@@ -215,8 +219,7 @@ class _Data:
         if scope == "book":
             if type(book_id) is not int:
                 raise HTTPException(400, "账套表需要 book_id")
-            get_my_book(book_id, db, user)
-            require_book_write(book_id, db, user)
+            caps.book_write(db, user, book_id)
         if not isinstance(values, dict) or set(values) - set(model.__table__.c.keys()) \
                 or ("book_id" in values and values["book_id"] != book_id):
             raise HTTPException(400, "数据字段或账套不合法")
@@ -242,8 +245,7 @@ class _Data:
         if scope == "book":
             if type(book_id) is not int:
                 raise HTTPException(400, "账套表需要 book_id")
-            get_my_book(book_id, db, user)
-            require_book_write(book_id, db, user)
+            caps.book_write(db, user, book_id)
         if not isinstance(values_list, list) or not values_list:
             raise HTTPException(400, "批量插入至少需要一行")
         if len(values_list) > 20000:
@@ -278,8 +280,7 @@ class _Data:
         if scope == "book":
             if type(book_id) is not int:
                 raise HTTPException(400, "账套表需要 book_id")
-            get_my_book(book_id, db, user)
-            require_book_write(book_id, db, user)
+            caps.book_write(db, user, book_id)
         if "id" not in model.__table__.c or not isinstance(values, dict) or not values \
                 or set(values) - set(model.__table__.c.keys()) \
                 or set(values) & {"id", "book_id", "owner_user_id"}:
@@ -298,8 +299,7 @@ class _Data:
         if scope == "book":
             if type(book_id) is not int:
                 raise HTTPException(400, "账套表需要 book_id")
-            get_my_book(book_id, db, user)
-            require_book_write(book_id, db, user)
+            caps.book_write(db, user, book_id)
         if "id" not in model.__table__.c:
             raise HTTPException(400, "此表要求 id 主键")
         stmt = delete(model).where(model.id == ident)

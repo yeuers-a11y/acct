@@ -25,7 +25,7 @@ from sqlalchemy.orm import Session
 
 from app.accounting import capabilities as caps
 from app.core.db import get_db
-from app.core.deps import get_current_user, get_my_book, require_book_write
+from app.core.deps import get_current_user
 from app.models.periodic import (PeriodicAmortPlan, PeriodicAmortRun, PeriodicRule,
                                  PeriodicRun)
 from app.models.system import SysUser
@@ -60,10 +60,17 @@ class _Data:
             raise HTTPException(403, "只能访问周期记账自己的表")
         return entry
 
-    def _scope(self, model, book_id):
+    def _scope(self, model, book_id, *, write=False):
         if type(book_id) is not int:
             raise HTTPException(400, "账套表需要 book_id")
-        get_my_book(book_id, self._ctx.db, self._ctx.user)
+        # **走宿主的账套能力，别直接碰 ``get_my_book``**：能力那边开着
+        # 「跨账套作用域」—— 归档（账套被收起来）只是**界面上的隐藏**，
+        # 不是数据边界。定时任务替用户记账时，收着的那本账照样要记；
+        # 直接调 ``get_my_book`` 会撞上会话闸门，整轮任务被一笔账拖垮。
+        if write:
+            caps.book_write(self._ctx.db, self._ctx.user, book_id)
+        else:
+            caps.book_read(self._ctx.db, self._ctx.user, book_id)
         return model.book_id == book_id
 
     def read(self, name: str, *, book_id=None, limit=100, offset=0, where=None,
@@ -79,8 +86,7 @@ class _Data:
     def insert(self, name: str, values: dict, *, book_id=None) -> dict:
         """插入一行。**账套表必须点名 book_id**。"""
         model, _ = self._table(name)
-        self._scope(model, book_id)
-        require_book_write(book_id, self._ctx.db, self._ctx.user)
+        self._scope(model, book_id, write=True)
         if not isinstance(values, dict) or set(values) - set(model.__table__.c.keys()) \
                 or ("book_id" in values and values["book_id"] != book_id):
             raise HTTPException(400, "数据字段或账套不合法")
@@ -101,8 +107,7 @@ class _Data:
     def update(self, name: str, ident: int, values: dict, *, book_id=None) -> dict:
         """更新一行。不能改主键或账套。"""
         model, _ = self._table(name)
-        self._scope(model, book_id)
-        require_book_write(book_id, self._ctx.db, self._ctx.user)
+        self._scope(model, book_id, write=True)
         if not isinstance(values, dict) or not values \
                 or set(values) - set(model.__table__.c.keys()) \
                 or set(values) & {"id", "book_id"}:
@@ -116,8 +121,7 @@ class _Data:
     def delete(self, name: str, ident: int, *, book_id=None) -> dict:
         """删一行。"""
         model, _ = self._table(name)
-        self._scope(model, book_id)
-        require_book_write(book_id, self._ctx.db, self._ctx.user)
+        self._scope(model, book_id, write=True)
         db = self._ctx.db
         result = db.execute(delete(model).where(model.id == ident, model.book_id == book_id))
         db.commit()
