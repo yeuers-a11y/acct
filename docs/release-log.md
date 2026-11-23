@@ -12,6 +12,96 @@
 
 ---
 
+## 2026-11-23 · 生产机 43.138.178.174（核验 ESA 无条件 ACAO 规则 + 护栏补内容类型 `6e051d8`）
+
+**上的是什么**：宿主整包，HEAD `6e051d8`（本次实际是 `0df7068` + `6e051d8`
+两个提交；上一版发的是 `8e123df`）。只动了 `deploy/`、`README.md`、
+`ARCHITECTURE.md` 与这份流水 —— `frontend/` 与 `backend/` **逐字未变**，
+前端产物沿用上一版那份 `dist`（入口散列仍是 `index-BzZpSX7a.js`，桶里 170 个
+对象全部「已存在，跳过」）。
+
+**这一趟要解决的事**：上一版发布之后留着一个口子 —— 边缘上「谁先填缓存」
+不确定，没带 `Origin` 的请求会把**不带 ACAO** 的那份填进去，之后所有跨源
+ES module 一起白屏，只能去控制台刷目录。用户 2026-11-23 在 ESA 控制台给
+`cdn.xins.live` 配了一条「`/assets/*` **无条件**加 `Access-Control-Allow-Origin`」
+的响应头规则。这一趟是**核验这条规则真的管用**，并把护栏改成与事实一致。
+
+### 上了什么
+
+| 提交 | 内容 |
+| --- | --- |
+| `0df7068` | 上一次发布（`8e123df`）的流水 |
+| `6e051d8` | 护栏三处：`no-cache` **不能**强制边缘重填（原文写错了）；`.js` 的 **content-type** 不含 javascript 就挡住发布；发布失败提示改成按顺序查三件事 |
+| `6e051d8` | 源站 nginx 模板给 `/api/print/fonts/`、`/api/print/invoices/` 补 ACAO（**只管镜像回源那条路**） |
+| `6e051d8` | `README.md` 与 `ARCHITECTURE §11.17.7` 补「ACAO 由三层提供」与两个边界 |
+
+### 规则核验：凭什么说「生效了」，又凭什么说「命中缓存也生效」
+
+| 观测 | 结果 | 为什么它能说明问题 |
+| --- | --- | --- |
+| 不带 `Origin`、带随机 `?probe=` 的 GET（强制 MISS，边缘自己生成响应） | `200` + `access-control-allow-origin: *` | 没有 `Origin` 就不会去问 OSS 的 CORS —— 这个 ACAO **只能**来自边缘规则 |
+| 同一 URL **带** `Origin` 再取 | ACAO 之外**多出** OSS 那三个 CORS 头（`allow-methods` / `expose-headers` / `max-age`） | 证明不带 Origin 那次确实没走 OSS CORS，前一条的结论成立 |
+| 7 个此前从未被取过的旧资源：先不带 `Origin` 各取一次（MISS），21 秒后同一批再取 | 全部 HIT，`x-swift-savetime` 未变，**都带 ACAO** | 缓存里存的还是原来那份（没回源重填），ACAO 是边缘**每次响应现加的** |
+| `index-P5rCN7mT.js`、`BalanceSheet-D8bij-TO.css`（此前被污染的那两条） | 现在带 ACAO | **不用清缓存** —— 规则把旧条目一并盖住了 |
+
+反证也做了：`Cache-Control: no-cache` 打过去，`age` 不变、仍是 HIT、条目没换 ——
+所以「靠请求头把边缘重新填一遍」这条路**不成立**，原文里那句是错的，这一趟改掉了。
+
+### 闸门
+
+| 闸门 | 结果 | 说明 |
+| --- | --- | --- |
+| `deploy/tests/test_cdn_prewarm.sh` | **11 通过 / 0 失败** | 新增一档：假边缘给 `.js` 回 `200 text/html`，必须挡住 |
+| `deploy/tests/test_deploy.sh` 沙箱演练 | **365 通过 / 0 失败** | 发布**前**完整跑了一次 |
+| `backend/tests/test_preflight.py` | **13 passed** | 这一版改了仓库里的 `*.sh`，这道闸门必须跑 |
+| nginx 网关用例 | **19 passed** | 改了 `deploy/nginx/acct.xins.live.conf` |
+| 文档四闸（regroup / toc / refs / refs 用例） | 全绿 | |
+| `tools/check-artifact-clean.py` | 通过（401 / 42 / 343 个成员） | |
+| 后端全量 pytest | **未跑** | `backend/` 逐字未变。上一轮跑过 4606 passed / 24 skipped / 0 failed |
+| 前端 `node --test` / `npm run build` | **未跑** | `frontend/` 逐字未变，产物沿用上一版 |
+| `docker` / `plugin-browser` | **未跑** | 离线环境装不了依赖 / 插件不在产物里 |
+
+**一条已知红，与本版无关**：`tests/test_scheduler.py::test_claim_lease_retry_reuses_same_occurrence`
+（`assert 0 == 1`）。在干净的 `git worktree`（HEAD 本体）里跑同样失败 ⇒ 既有问题。
+
+### 投放与发布
+
+本地出产物 → `scp` → 目标机复核 SHA256 → 发布脚本**从产物里取** →
+`setsid` 脱离 SSH 会话跑，输出落盘 `/root/deploy-6e051d8a271a.log`，退出码写
+`/root/deploy-6e051d8a271a.exit`。
+
+| 时刻（CST） | 步骤 |
+| --- | --- |
+| 11:27:48 | 读取 `/www/wwwroot/acct.xins.live/.deploy.env`，1/7 取产物 |
+| 11:27:49 | 产物校验和通过；版本 `6e051d8a271a`；发布脚本与产物同版（`2bd107299862`） |
+| 11:27:57 | 边缘校正：**170 个带 ACAO，0 个有问题，0 个没拿到响应**；OSS 上传跳过 170 个已存在 |
+| 11:28:13 | 前端产物切到 `dist-6e051d8a271a-20261123-112749` |
+| 11:28:18 | `/api/health` 应答；线上跑的就是这一版；7/7 体检 |
+| 11:28:20 | **退出码 0，发布完成** |
+
+### 发布后核验（生产，只读）
+
+| 检查 | 结果 |
+| --- | --- |
+| 边缘取入口 `index-BzZpSX7a.js`（带 `Origin`） | `200`、`content-type: text/javascript`、`ACAO: *` |
+| 同一条再不带到 `Origin` 取 | `200`、`ACAO: *` —— **不带 Origin 也不缺** |
+| `curl https://cdn.xins.live/api/print/fonts/v/d215a37faf3b/nsc-000.woff2` | `200 font/woff2`，**一个 `access-control-*` 都没有** |
+
+### 遗留（要人动手的）
+
+1. **`/api/print/fonts/**` 仍无 ACAO** —— 规则的路径条件只覆盖含 `assets` 的
+   路径。跨源 `@font-face` **强制**走 CORS，缺了就是「锁定字体静默回退成系统
+   字体」，界面上**不报错**，只能看出打印的字形不对。要扩路径条件到
+   `/api/print/fonts/*`（可选再加 `/api/print/invoices/*`），扩完**不用清缓存**。
+2. **仓库里的 nginx 模板改了，但没生效** —— 发布脚本不安装 nginx 配置，线上
+   用的仍是手工装的那份。这与上一条互补：模板管镜像回源那条路，控制台规则管
+   边缘；两条都不做，字体就一直是系统字体。
+3. **探针在桶里留下的垃圾键**（`xx/assets/foo.js` 之类，内容是 SPA 的
+   index.html，镜像回源写回去的）与约 40 个一次性 `?probe` 缓存键。都无引用，
+   可随时删。
+
+---
+
 ## 2026-11-23 · 生产机 43.138.178.174（明细账改手动刷新制 + 边缘校正补状态码 `8e123df`）
 
 **上的是什么**：宿主整包，**7 个提交**（`8f9a424` `78add6a` `54e5a33` `9451ece`
