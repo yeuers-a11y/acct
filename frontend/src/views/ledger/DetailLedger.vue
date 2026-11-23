@@ -35,6 +35,10 @@
           </el-select>
         </div>
         <el-checkbox v-model="includeUnposted" label="包含未记账凭证" @change="onFilterChange" />
+        <!-- 综合明细账跨月时才有意义（用户 2026-11-23 批注）：没动过的子科目整块收起。
+             **只收屏幕**，导出与打印不受它影响 —— 所以它不进请求、不进本地副本的键。 -->
+        <el-checkbox v-if="showOnlyMoved" v-model="onlyMoved" label="只显示有发生额"
+                     @change="onOnlyMovedChange" />
         <div class="ledger-toolbar__actions">
           <el-button @click="previewHtml">打印预览</el-button>
               <el-button type="primary" @click="exportXlsx">导出 Excel</el-button>
@@ -91,7 +95,7 @@
         <el-table-column label="余额" min-width="104" align="right">
           <template #default="{ row }"><b>{{ row.balanceText }}</b></template>
         </el-table-column>
-        <template #empty><span class="muted">请先选择科目</span></template>
+        <template #empty><span class="muted">{{ emptyText }}</span></template>
       </el-table>
 
       <div class="ledger-pager no-print">
@@ -131,6 +135,7 @@ import {
   LEDGER_PRINT_RANGES, PRINT_RANGE_CURRENT, SKIP_EMPTY_DEFAULT, ledgerPrintParams,
 } from '@/utils/ledgerPrint'
 import { alignRangeEnds, buildRangeGroups } from '@/utils/subjectRange'
+import { onlyRowsWithMovement } from '@/utils/ledgerRows'
 
 const store = useSessionStore()
 const route = useRoute()
@@ -155,11 +160,15 @@ function rowClass({ row }) {
  */
 const page = ref(1)
 const pageSize = ref(50)
-const totalRows = computed(() => data.value.rows.length)
+/** 屏幕上真正要排的行：「只显示有发生额」打开时先取景（规则见 utils/ledgerRows.js）。 */
+const rowsToShow = computed(() => (showOnlyMoved.value && onlyMoved.value
+  ? onlyRowsWithMovement(data.value.rows)
+  : data.value.rows))
+const totalRows = computed(() => rowsToShow.value.length)
 const viewRows = computed(() => {
   const base = data.value.subject?.level || 1
   const start = (page.value - 1) * pageSize.value
-  return data.value.rows.slice(start, start + pageSize.value).map((row) => ({
+  return rowsToShow.value.slice(start, start + pageSize.value).map((row) => ({
     ...row,
     month: String(row.voucher_date || row.period || '').slice(5, 7),
     day: row.voucher_date ? String(row.voucher_date).slice(8, 10) : '',
@@ -216,6 +225,17 @@ const periodLabel = computed(() => {
  *  真要核已入账的数据时再把这个勾去掉。 */
 const includeUnposted = ref(true)
 
+/**
+ * 「只显示有发生额」：只在**综合明细账 + 起止跨月**时出现（用户 2026-11-23 批注）。
+ *
+ *  这种查询一个父科目下面几十个子科目、每人七个月的期初/合计/累计，
+ *  其中大半整段一笔没动 —— 一屏里成百行零，真正有数的科目被埋掉。
+ *  **纯屏幕取景**：不改变取数、不改变本地副本、不改变导出与打印。
+ *  默认打开（用户要求），取消勾选就恢复完整明细。
+ */
+const showOnlyMoved = computed(() => isComprehensive.value && fromId.value !== toId.value)
+const onlyMoved = ref(true)
+
 /** 起止只列**顶栏那个年份**的期间。
  *
  *  列全部年份时，顶栏停在 2027、这个下拉里却能翻出 2026-06 ——
@@ -248,6 +268,8 @@ const { restore, sync: syncUrlConditions } = useUrlConditions({
   from: { type: 'str', get: () => periodCodeOf(fromId.value), set: (c) => { const id = periodIdOf(c); if (id) fromId.value = id } },
   to: { type: 'str', get: () => periodCodeOf(toId.value), set: (c) => { const id = periodIdOf(c); if (id) toId.value = id } },
   unposted: { ref: includeUnposted, type: 'bool', def: true },
+  // 取景开关也记在地址栏：它决定"看到多少"，跟条件一样得能带回来
+  moved: { ref: onlyMoved, type: 'bool', def: true },
 })
 
 // ---------------------------------------------------------------------------
@@ -268,6 +290,7 @@ function currentConditions() {
     from: periodCodeOf(fromId.value),
     to: periodCodeOf(toId.value),
     unposted: includeUnposted.value,
+    moved: onlyMoved.value,
     pageSize: pageSize.value,
     page: page.value,
   }
@@ -336,6 +359,9 @@ function applySavedConditions(got) {
   }
   if (got.unposted === undefined && saved.unposted !== undefined) {
     includeUnposted.value = !!saved.unposted
+  }
+  if (got.moved === undefined && saved.moved !== undefined) {
+    onlyMoved.value = !!saved.moved
   }
   // 每页多少行、翻到第几页：也是「上次那一眼的样子」
   if (saved.pageSize) pageSize.value = saved.pageSize
@@ -429,8 +455,8 @@ async function load(opts) {
 function applyData(d) {
   data.value = d
   // 换到行数更少的区间时，原来那页可能已经不存在了 —— 停在越界的页码上
-  // 就是一张空表，看着像「这个期间一笔都没有」。
-  const maxPage = Math.max(1, Math.ceil(d.rows.length / pageSize.value))
+  // 就是一张空表，看着像「这个期间一笔都没有」。按**屏幕上排出来的行**算。
+  const maxPage = Math.max(1, Math.ceil(totalRows.value / pageSize.value))
   if (page.value > maxPage) page.value = maxPage
 }
 
@@ -458,6 +484,14 @@ async function ensureData() {
 
 /** 条件变了就回第一页：停在原来那页会看着像「明细少了」。 */
 function onFilterChange() { page.value = 1; load() }
+
+/** 取景开关只动屏幕，不重新取数；页码回到第一页（行数可能少了很多）。 */
+function onOnlyMovedChange() { page.value = 1 }
+
+/** 空表时说的话要分得清「没选科目」和「选中的区间确实一笔没有」。 */
+const emptyText = computed(() => (showOnlyMoved.value && onlyMoved.value && data.value.rows.length
+  ? '所选期间内没有发生额'
+  : '请先选择科目'))
 
 /**
  * 起止倒置时把另一头一起带过去。
