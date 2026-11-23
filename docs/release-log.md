@@ -12,6 +12,85 @@
 
 ---
 
+## 2026-11-23 · 生产机 43.138.178.174（明细账「只显示有发生额」`c4d1586`）
+
+**上的是什么**：宿主整包，HEAD `c4d1586`（上一版 `70fe8ed`）。只动了
+`frontend/` 三个文件：`views/ledger/DetailLedger.vue`、新增
+`utils/ledgerRows.js` 与 `tests/detail_ledger_only_moved.test.mjs`。
+`backend/`、`deploy/` 逐字未变。入口散列 `index-BithIC3R.js`。
+
+**这一趟要解决的事**：综合明细账查父科目、起止跨月时，几十个子科目每个都排满
+期初 + 每月合计 + 累计，其中一大半整段没动 —— 生产上这一组条件
+（管理费用 5602 / 560201–560220 / 2026-04~10）1552 行里有 14 个空科目块、
+210 行纯零。用户 2026-11-23 批注：在「包含未记账凭证」旁边加一个**默认打开**
+的「只显示有发生额」，导出的 Excel 不受它影响。
+
+两级收起，判据与打印「不打印无发生额科目」同一口径（`_ledger_book_is_empty`）：
+
+1. 一个子科目整段没有借贷发生额、余额也全为零 ⇒ 整块收起；
+2. 留下来的科目里，没动过的月份，本月合计与累计两行一起收起。
+
+累计行按**同一期间的本月合计**判「动没动」，不看它自己的累计数 —— 本地预览
+时第一版漏了这条，动过一次之后每个月都会剩一行孤零零的累计。
+
+### 闸门
+
+| 闸门 | 结果 | 说明 |
+| --- | --- | --- |
+| 前端 `node --test` | **323 passed** | 含新增 11 条（取景规则 7 条 + 页面接线 4 条） |
+| 前端 `npm run build`（`VITE_BASE=https://cdn.xins.live/`） | 通过 | brotli 预压缩 167 个文件（2284 KB → 669 KB） |
+| `tools/check-artifact-clean.py` | 通过（401 / 42 / 343 个成员） | |
+| `sha256sum --check` | 本地 3 个 OK；目标机再校验 3 个 OK | |
+| 后端全量 pytest | **未跑** | `backend/` 逐字未变 |
+| 文档四闸 | **未跑** | `README.md` / `ARCHITECTURE.md` 未变 |
+| `deploy/tests/test_deploy.sh` 沙箱演练 | **未跑** | `deploy/` 逐字未变 |
+| `docker` / `plugin-browser` | **未跑** | 离线环境装不了依赖 / 插件不在产物里 |
+
+### 投放与发布
+
+产物在本地出（`COPYFILE_DISABLE=1`），五个文件投放
+`/root/cwq-release-c4d1586f8dae/artifact/`，目标机 `sha256sum --check` 全 OK。
+
+| 时刻（CST） | 步骤 |
+| --- | --- |
+| 12:57:59 | **第一次启动失败**：没给 `APP_DIR`，默认 `/opt/cwq` 不存在 → 退出码 1 |
+| 12:58:45 | 带 `APP_DIR=/www/wwwroot/acct.xins.live` + `CWQ_DEPLOY_ALLOW_NONSTANDARD_APP_DIR=1` 重跑 |
+| 12:58:54 | schema `0064_report_baseline_template`（与迁移前相同 ⇒ 迁移是空操作） |
+| 12:58:55 | 启动预检通过；socket 判定四项全过 |
+| 12:58:56 | 代码切到 `c4d1586f8dae`；静态上传 OSS **98 个**（跳过 72 个已存在） |
+| 12:58:59 | 边缘校正：170 个带 ACAO，0 个异常 |
+| 12:59:17 | 前端 `dist -> releases/dist-c4d1586f8dae-20261123-125845` |
+| 12:59:21 | `/api/health` 应答；线上跑的就是这一版 |
+| 12:59:24 | 7/7 发布后体检，**退出码 0，发布完成** |
+
+**第一次为什么失败**：照着 `ARCHITECTURE §11.19.4` 那段最短命令跑，那里没有
+`APP_DIR`。本机应用根是 `/www/wwwroot/acct.xins.live`，完整参数在
+`deploy/target-host.md`「投放与发布（参数一个都不能少）」。失败那次
+`set -e` 停在 `cd "$APP"`，没动代码、没动库、没切产物。
+
+### 发布后核验（只读）
+
+| 检查 | 结果 |
+| --- | --- |
+| `/api/health` | `{"ok":true,"service":"cwq-accounting","env":"prod"}` |
+| 入口 HTML | `src="https://cdn.xins.live/assets/index-BithIC3R.js"` |
+| 该 JS 从 CDN 取 | 200、`text/javascript`、`ACAO: *` |
+| 线上明细账分块 | `DetailLedger-DeaWhLPl.js` 里含「只显示有发生额」 |
+| 真实浏览器（生产数据） | 管理费用 5602 / 560201–560220 / 2026-04~10：开关默认勾选 **共 1154 条**；取消勾选 **共 1552 条** |
+
+### 已知问题 / 限制
+
+1. **只验了这一组科目**。其它账套（每本账的空科目分布不同）没逐个点。
+2. **打印预览窗口没打开验**。导出通道只核了两件事：源码级用例钉住「导出参数
+   里不许出现这个开关」，本地实测导出请求仍是
+   `period_id/from_period_id/include_unposted/subject_id/skip_empty`。本次没有
+   重新导出文件、逐行比对内容。
+3. CI 照跑但按本项目约定不阻塞发布，本次未等 CI 结果。
+4. **空表文案**从「请先选择科目」变成按情况二选一（「所选期间内没有发生额」），
+   这一条没有用例覆盖（只在源码里）。
+
+---
+
 ## 2026-11-23 · 生产机 43.138.178.174（核验 ESA 无条件 ACAO 规则 + 护栏补内容类型 `6e051d8`）
 
 **上的是什么**：宿主整包，HEAD `6e051d8`（本次实际是 `0df7068` + `6e051d8`
