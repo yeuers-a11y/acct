@@ -136,6 +136,18 @@ t('「批量打印」紧跟在「期末结账」后面，路由里也得有这�
   assert.match(router, /title: '批量打印'/, '路由标题与菜单对不上')
 })
 
+t('「账簿报表」里的顺序：工作台 → 明细账 → 余额表 → 总账 → 报表', () => {
+  // 用户 2026-11-24 圈了侧栏定的顺序。**工作台在落地页上，落地页永远是第一项**，
+  // 所以这条实际钉的是「明细账排第二」—— 总览之后紧跟逐笔。
+  const items = NAV.find(m => m.key === 'ledger').items
+  assert.deepEqual(items.map(i => i.name),
+    ['dashboard', 'detail-ledger', 'balance', 'general-ledger', 'reports'],
+    '账簿报表的菜单顺序变了')
+  assert.deepEqual(items.map(i => i.title),
+    ['工作台', '明细账', '余额表', '总账', '报表'],
+    '账簿报表的菜单名字变了')
+})
+
 // ---- 模块落地页 ----
 t('每个模块的落地页都在自己的可见菜单里', () => {
   for (const m of visibleNav(true)) {

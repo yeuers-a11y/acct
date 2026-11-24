@@ -70,11 +70,13 @@ export const NAV = [
       // 工作台：一屏看完这本账的收入、费用、构成与同比。
       // 排在最前是因为它是这一模块的入口；明细账之类是往深里看。
       { name: 'dashboard', title: '工作台', icon: DataBoard },
+      // 明细账排第二（用户 2026-11-24）：这一模块最常看的是「一笔一笔的明细」，
+      // 紧跟在总览后面 —— 工作台先给形状，明细账再给逐笔。
+      { name: 'detail-ledger', title: '明细账', icon: List },
       // 菜单里只叫「余额表」（用户 2026-11-21：「去掉科目」）——
       // 页内标题、打印与导出文件名仍是「科目余额表」，那是报表的正式名字。
       { name: 'balance', title: '余额表', icon: Grid },
       { name: 'general-ledger', title: '总账', icon: Notebook },
-      { name: 'detail-ledger', title: '明细账', icon: List },
       { name: 'reports', title: '报表', icon: TrendCharts },
     ],
   },
