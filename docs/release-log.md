@@ -145,6 +145,11 @@
      **macOS 与 Linux 容器都全过**；同一套检查跑**旧实现**，Linux 容器里
      3/3 轮全挂，报 `SMTPServerDisconnected('Connection unexpectedly closed:
      timed out')` —— 与线上症状逐字一致。
+   * **验证**（最终代码，提交后跑的）：
+     `cd backend && PLUGIN_ENABLED=false .venv/bin/python -m pytest tests/ -q -o addopts="" -n 2`
+     —— **两趟各 exit=0，各 4675 passed / 24 skipped**（363 秒、329 秒）；
+     那个文件**单独连跑 30 轮全绿**。
+     （对比：修之前同一命令是两趟各挂 1–2 条 / 4672–4673 passed。）
    * **顺带把「诊断」补上**：原来只有一句「服务端没有收到任何邮件」，而
      「锁定压根没触发」与「信发不出去」长得一模一样。现在用例先把触发那一段
      **验实**（账号确实进了硬锁，`ACCOUNT_LOCKED` 事件才可能发出去），
