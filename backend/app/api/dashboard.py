@@ -366,13 +366,13 @@ def overview(book_id: int,
     expense_top = svc.breakdown(db, book, y, side="expense", level=level, top=6,
                                 through_month=end_month)
 
-    # 近五年的净额（Hero 卡里的迷你柱）：看「这几年什么时候开始转盈的」。
+    # 近六年的净额（Hero 卡里的迷你柱）：看「这几年什么时候开始转盈的」。
     # 只统计到所选年度为止 —— 未来的年份没有数据，画出来是一排 0。
     # **每一年都截到同一个月**（实际有数的那个月）：本年只有前几个月、
     # 往年是整年的话，那排柱子比的是「3 个月 vs 12 个月」，看着像今年垮了。
-    years_net = svc.yearly_net(db, book, list(range(y - 4, y + 1)),
-                               through_month=end_month)
-    years_rows = years_net["rows"]
+    # 开头一律按 1 月算：首年从启用月起，前面缺的月份利润是 0，图注照说 1 月。
+    years_rows = svc.yearly_net(db, book, list(range(y - 5, y + 1)),
+                                through_month=end_month)
 
     # 期末资产负债：取**本期实际记到的那个月**的期末，与余额表同一口径。
     #
@@ -417,9 +417,6 @@ def overview(book_id: int,
         # 时它是前面那个有数的月 —— 图注照它写，才不会说「1-11 月」而实际
         # 只算到 10 月。
         "years_net_through": end_month,
-        # **各年都从哪个月开始算**：账套首年从启用月起，图注要照它写，
-        # 不能一律写「1-N 月」。
-        "years_net_from": years_net["from_month"],
         # 收入/费用构成算的是哪一段：与累计同一个区间（年初到有数的那个月）。
         # 两个字幕不写区间的话，读者只能猜它是本月还是全年。
         "breakdown_period": _span_label(y, all_months[0]["month"], end_month),

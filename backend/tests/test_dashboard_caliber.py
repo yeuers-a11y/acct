@@ -342,8 +342,8 @@ def test_区间跳号时逐个月列出来():
     assert span_label(2026, [3, 5]) == "2026年3月、5月"
 
 
-def _book_since(db, admin_user, year=2025, month=1):
-    """从某个年月起的账套，**下一年也备好**。
+def _book_since(db, admin_user, year=2025, month=1, until=None):
+    """从某个年月起的账套，**下一年也备好**（``until`` 指定就一直备到那年）。
 
     ``book`` 夹具只有 2026 一年、且 1 月起，测不了跨年同比与「首年从启用月
     开始」这两件事。
@@ -367,9 +367,10 @@ def _book_since(db, admin_user, year=2025, month=1):
     by.init_subjects_at = datetime.now(timezone.utc)
     by.init_subjects_source = "CHART"
     db.add(UserBook(user_id=admin_user.id, book_id=b.id, role="OWNER"))
-    ensure_book_year(db, b, year + 1)
-    ensure_periods(db, b, year + 1)
-    copy_chart(db, b.id, year, year + 1)
+    for y in range(year + 1, (until or year + 1) + 1):
+        ensure_book_year(db, b, y)
+        ensure_periods(db, b, y)
+        copy_chart(db, b.id, year, y)
     db.commit()
     db.refresh(b)
     return b
@@ -430,11 +431,11 @@ def test_两年月份齐时累计同比照常给(db, client, auth, admin_user):
     assert ytd_yoy["income"] == "25.00"    # 2000 对 1600
 
 
-def test_迷你柱各年从同一个开始月算(db, admin_user):
+def test_迷你柱各年从自己的一月起算(db, admin_user):
     """账套 2025-03 起账：2025 年只有 3–12 月，2026 年有 1–12 月。
 
-    只截末尾的话，2025 那根柱是 8 个月、2026 是 10 个月 —— 一排柱子比的是
-    不等长的两段，正是这张小图要避免的。开头也要对齐到共同的启用月。
+    开头不能跨年对齐到共同的启用月 —— 那样 2026 年的 1、2 月会被**永久**剔掉，
+    越往后每年都比人家少两个月。首年缺的月份利润按 0 计就好，图注一律说 1 月起。
     """
     from tests.conftest import build_voucher_factory
     from app.accounting.dashboard import yearly_net
@@ -446,11 +447,19 @@ def test_迷你柱各年从同一个开始月算(db, admin_user):
         mk(day, dr=[("1001", amount, "收租")], cr=[("5001", amount, "收租")], posted=True)
 
     inc("2025-03-05", 1000)
-    inc("2026-01-05", 500)     # 首年没有 1 月，这一年这根柱子不该含它
+    inc("2026-01-05", 500)     # 首年没有 1 月，但这一年有，得算进来
     inc("2026-04-05", 200)
 
-    r = yearly_net(db, book, [2025, 2026], through_month=10)
-    assert r["from_month"] == 3
-    rows = {x["year"]: x for x in r["rows"]}
+    rows = {x["year"]: x for x in yearly_net(db, book, [2025, 2026], through_month=10)}
     assert rows[2025]["income"] == D("1000.00")
-    assert rows[2026]["income"] == D("200.00")
+    assert rows[2026]["income"] == D("700.00")
+
+
+def test_迷你柱最多六年(db, client, auth, admin_user):
+    """账套 2020 年起账、顶栏停在 2026 年：柱子只取最近六年（2021–2026）。
+
+    六年是这个图能看清楚的宽度上限，再往前堆只会把柱子压细。
+    """
+    book = _book_since(db, admin_user, 2020, 1, until=2026)
+    d = _get(client, auth, book, period="2026-01")
+    assert [r["year"] for r in d["years_net"]] == [2021, 2022, 2023, 2024, 2025, 2026]

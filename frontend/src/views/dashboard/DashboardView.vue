@@ -159,13 +159,11 @@ const yearsSpark = computed(() => (data.value?.years_net || []).map((r) => ({
  * 就是把没参与计算的月份说成算进去了。 */
 const sparkCaption = computed(() => {
   const ys = data.value?.years_net || []
-  if (ys.length < 2) return ''
-  // 起月不一定是一月：账套首年从启用月起（2024-03 起的账套，2024 年没有 1、2 月）。
-  // 图注照实际的窗口写，否则它说的是「各年 1-10 月」，而首年只算了 3-10 月。
-  const from = data.value?.years_net_from
   const to = data.value?.years_net_through
-  const span = from && to ? `各年 ${from}-${to} 月` : '各年年度'
-  return `${ys[0].year} – ${ys[ys.length - 1].year} 年${span}利润（红为盈、绿为亏）`
+  if (ys.length < 2 || !to) return ''
+  // 一律按「1 月起」说：账套首年从启用月起，前面缺的月份利润按 0 计，
+  // 所以这个说法对各年都成立。
+  return `${ys[0].year} – ${ys[ys.length - 1].year} 年各年 1-${to} 月利润（红为盈、绿为亏）`
 })
 
 /**
@@ -212,10 +210,10 @@ const unpostedPl = computed(() => {
           <!-- 同比必须用**累计对上年同期累计**（ytd.yoy），不能用单月的
                （kpi.yoy）—— 大数字是「本年累计利润」，副行若是本月同比，
                就会出现「盈利 19,452 / 亏损收窄」这种自相矛盾的一行。 -->
+          <span v-if="kpi?.ytd?.yoy" class="delta-note">{{ kpi.ytd.yoy.basis }}</span>
           <span v-if="kpi?.ytd?.yoy" class="delta" :class="`d${delta(kpi.ytd.yoy.net).dir ?? 0}`">
             {{ delta(kpi.ytd.yoy.net).text }}
           </span>
-          <span v-if="kpi?.ytd?.yoy" class="delta-note">{{ kpi.ytd.yoy.basis }}</span>
         </div>
         <div v-if="margin !== null" class="hero-margin">
           净利率 <strong :class="margin.cls">{{ margin.text }}%</strong>
@@ -241,7 +239,7 @@ const unpostedPl = computed(() => {
               v-if="kpi?.ytd?.yoy" class="delta sm"
               :class="`d${delta(kpi.ytd.yoy.income).dir ?? 0}`"
               :title="kpi.ytd.yoy.basis"
-            >{{ delta(kpi.ytd.yoy.income).text }} 同比</span>
+            >同比 {{ delta(kpi.ytd.yoy.income).text }}</span>
             <span v-else-if="kpi?.ytd?.yoy_gap" class="muted">{{ kpi.ytd.yoy_gap }}</span>
           </div>
         </div>
@@ -256,7 +254,7 @@ const unpostedPl = computed(() => {
               v-if="kpi?.ytd?.yoy" class="delta sm"
               :class="`d${delta(kpi.ytd.yoy.expense).dir ?? 0}`"
               :title="kpi.ytd.yoy.basis"
-            >{{ delta(kpi.ytd.yoy.expense).text }} 同比</span>
+            >同比 {{ delta(kpi.ytd.yoy.expense).text }}</span>
             <span v-else-if="kpi?.ytd?.yoy_gap" class="muted">{{ kpi.ytd.yoy_gap }}</span>
           </div>
         </div>

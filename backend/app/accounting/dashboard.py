@@ -357,7 +357,7 @@ def balance_summary(db: Session, book: Book, year: int,
 
 
 def yearly_net(db: Session, book: Book, years: list[int],
-               through_month: Optional[int] = None) -> dict:
+               through_month: Optional[int] = None) -> list[dict]:
     """各年的**年度净额**（收入 − 费用）。
 
     跨年看形状用（比如「这五年什么时候开始转盈的」）。每年用**自己那一年的
@@ -368,32 +368,21 @@ def yearly_net(db: Session, book: Book, years: list[int],
     而真相只是今年还没过完。这与 ``year_over_year`` 里「只比两年都有数的
     月份」是同一条道理：不等长的两段不放在一起比。
 
-    **开头也要对齐**：账套首年从**启用月**开始铺期间（2024-03 起账的账套，
-    2024 年只有 3–12 月），往后各年都是 1 月起。只截末尾的话，首年那根
-    柱子是 8 个月、其余是 10 个月 —— 一样是「不等长的两段」。
-
-    返回 ``{"from_month": 起月, "rows": [...]}``：起月要跟着图注一起说，
-    否则图注写「各年 1-10 月」，而首年其实只算了 3-10 月。
+    **开头一律按 1 月起算**，不跨年对齐起月：账套首年从启用月铺期间
+    （2024-03 起账的账套，2024 年只有 3–12 月），缺的那两个月利润按 0 计 ——
+    那两个月本来没有账。要是拿首年的启用月去对齐，后面各年的 1、2 月会被
+    永久剔掉，越往后越比人家少两个月。
 
     **一个引擎跑多年**：引擎的缓存键里带着科目范围与期间上界，
     不同年份的 scope 不同，不会互相串；而引擎本身按账套缓存，跨年复用
     反而比每年重建一个快。
     """
-    spans: dict[int, list[Period]] = {}
+    eng = LedgerEngine.for_report(db, book.id, False)
+    out: list[dict] = []
     for y in years:
         periods = _periods_of_year(db, book.id, y)
         if through_month is not None:
             periods = [p for p in periods if p.month <= through_month]
-        if periods:
-            spans[y] = periods
-    if not spans:
-        return {"from_month": None, "rows": []}
-    from_month = max(p[0].month for p in spans.values())
-
-    eng = LedgerEngine.for_report(db, book.id, False)
-    out: list[dict] = []
-    for y, periods in spans.items():
-        periods = [p for p in periods if p.month >= from_month]
         if not periods:
             continue
         subjects = _leaf_subjects(db, book.id, y)
@@ -406,7 +395,7 @@ def yearly_net(db: Session, book: Book, years: list[int],
             "expense": expense,
             "net": income - expense,
         })
-    return {"from_month": from_month, "rows": out}
+    return out
 
 
 def period_of(db: Session, book: Book, year: int, month: int) -> Optional[dict]:
