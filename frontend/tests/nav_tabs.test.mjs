@@ -90,7 +90,7 @@ t('管理员侧栏是 20 项（整理凭证 / 凭证导入 标了 hidden 不进�
   // 20 = 19 + 「流水对账」（2026-10-27，与发票导入同级的独立功能）。
   // 21 = 20 + 「批量打印」（2026-11-21，期末结账之后）。
   // 20 = 21 − 「插件管理」（2026-11-22 撤掉插件平台，菜单项一并没了）。
-  // 21 = 20 + 「工作台」（2026-11-24，账簿报表模块的落地页）。
+  // 21 = 20 + 「数据看板」（2026-11-24，账簿报表模块的落地页）。
   assert.equal(names.length, 21, `实际 ${names.length}`)
   assert.ok(names.includes('mfa-settings'), '二次验证设置页没进侧栏')
   assert.ok(!names.includes('voucher-organize'), '整理凭证又冒进侧栏了')
@@ -136,15 +136,15 @@ t('「批量打印」紧跟在「期末结账」后面，路由里也得有这�
   assert.match(router, /title: '批量打印'/, '路由标题与菜单对不上')
 })
 
-t('「账簿报表」里的顺序：工作台 → 明细账 → 余额表 → 总账 → 报表', () => {
-  // 用户 2026-11-24 圈了侧栏定的顺序。**工作台在落地页上，落地页永远是第一项**，
+t('「账簿报表」里的顺序：数据看板 → 明细账 → 余额表 → 总账 → 报表', () => {
+  // 用户 2026-11-24 圈了侧栏定的顺序。**数据看板在落地页上，落地页永远是第一项**，
   // 所以这条实际钉的是「明细账排第二」—— 总览之后紧跟逐笔。
   const items = NAV.find(m => m.key === 'ledger').items
   assert.deepEqual(items.map(i => i.name),
     ['dashboard', 'detail-ledger', 'balance', 'general-ledger', 'reports'],
     '账簿报表的菜单顺序变了')
   assert.deepEqual(items.map(i => i.title),
-    ['工作台', '明细账', '余额表', '总账', '报表'],
+    ['数据看板', '明细账', '余额表', '总账', '报表'],
     '账簿报表的菜单名字变了')
 })
 
@@ -155,17 +155,26 @@ t('每个模块的落地页都在自己的可见菜单里', () => {
     assert.ok(m.items.some(i => i.name === land), `${m.key} 的落地页 ${land} 不在菜单里`)
   }
 })
-t('点顶部模块落到指定页：凭证→凭证、账簿报表→工作台、基础资料→账套管理', () => {
+t('点顶部模块落到指定页：凭证→凭证、账簿报表→数据看板、基础资料→账套管理', () => {
   const find = (key) => visibleNav(true).find(m => m.key === key)
   assert.equal(landingOf(find('voucher')), 'vouchers')
-  // 账簿报表模块的落地页是**工作台**（2026-11-24）：那一模块是「看数」，
-  // 工作台是看数的那一屏总览，明细账、总账、报表是它的展开。
+  // 账簿报表模块的落地页是**数据看板**（2026-11-24）：那一模块是「看数」，
+  // 数据看板是看数的那一屏总览，明细账、总账、报表是它的展开。
   assert.equal(landingOf(find('ledger')), 'dashboard')
   assert.equal(landingOf(find('master')), 'books')
 })
 t('没写 landing 的模块取第一项（系统管理 → 操作日志）', () => {
   const sys = visibleNav(true).find(m => m.key === 'system')
   assert.equal(landingOf(sys), 'audit')
+})
+t('已经在模块里点顶部模块名，也回落地页', () => {
+  // 用户 2026-11-24：在明细账上点「账簿报表」，期待回到这一块的入口。
+  // 原来是「同一个模块就直接 return」——按钮看着像坏了。
+  const src = fs.readFileSync(
+    fileURLToPath(new URL('../src/layouts/MainLayout.vue', import.meta.url)), 'utf8')
+  assert.doesNotMatch(src, /if \(activeModuleObj\.value\?\.key === m\.key\) return/,
+    '在模块里点顶部模块名又变成什么都不做了')
+  assert.match(src, /router\.push\(\{ name: target \}\)/, '点了应当跳到落地页')
 })
 
 // ---- 落地页在侧栏里的位置 ----
@@ -182,7 +191,7 @@ t('顶到前面只动落地页，其余项的相对顺序不变', () => {
   const raw = NAV.find(m => m.key === 'ledger')
   const shown = visibleNav(true).find(m => m.key === 'ledger')
   const rest = shown.items.slice(1).map(i => i.name)
-  assert.equal(shown.items[0].name, 'dashboard', '工作台是账簿报表的落地页')
+  assert.equal(shown.items[0].name, 'dashboard', '数据看板是账簿报表的落地页')
   assert.deepEqual(rest, raw.items.filter(i => i.name !== 'dashboard').map(i => i.name),
     '科目余额表 / 总账 / 报表 的先后不该被顶栏调整打乱')
 })

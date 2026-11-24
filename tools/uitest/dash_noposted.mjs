@@ -1,5 +1,5 @@
 /**
- * 验证「无凭证」的期间行：金额给「—」，旁边标出「无凭证」。
+ * 验证「无已记账凭证」的期间行：金额给「—」，旁边标出「无已记账凭证」。
  *
  * 本机这批账套没有「中间某月没凭证」的实例（只有末尾未录的，被后端截掉），
  * 所以用请求拦截把第三个月的 posted 改成 false，渲染出那一行来验收。
@@ -41,10 +41,10 @@ const rows = await page.evaluate(() => [...document.querySelectorAll('.table-car
 console.log('表格行:')
 for (const r of rows) console.log('  ', JSON.stringify(r))
 
-const bad = rows.filter((r) => r.period.includes('无凭证'))
+const bad = rows.filter((r) => r.period.includes('无已记账凭证'))
 const ok = bad.length === 1
   && bad[0].income === '—' && bad[0].expense === '—' && bad[0].net === '—'
-console.log(ok ? '✓ 无凭证行：金额是「—」，旁边有标记' : '✗ 无凭证行不对')
+console.log(ok ? '✓ 无已记账凭证行：金额是「—」，旁边有标记' : '✗ 无已记账凭证行不对')
 console.log('列数:', await page.locator('.table-card .el-table__header th').count(), '（应为 4：期间/收入/费用/利润）')
 
 await page.locator('.table-card').scrollIntoViewIfNeeded()

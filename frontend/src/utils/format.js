@@ -71,3 +71,14 @@ export function moneyText(cents) {
 // 而且零引用。更关键的是：**拼出来的裸 URL 在浏览器里没有 Authorization**，
 // 拿它去下载一律 401。要下载文件请用 `@/api/print` 的 `downloadFile()`。
 // 已删 —— 留着只会让人挑了不能用的那个。
+
+/**
+ * `2026-11` → `2026年11月`；已经是「2026年11月」的原样透出。
+ *
+ * 页面上凡是给**人看**的期间都走它：同一屏里数据表写「2026年10月」、
+ * 图表浮层写「2026-10」，读起来像两个东西。
+ */
+export function cnPeriod(text) {
+  const m = /^(\d{4})-(\d{2})$/.exec(String(text ?? ''))
+  return m ? `${m[1]}年${Number(m[2])}月` : String(text ?? '')
+}

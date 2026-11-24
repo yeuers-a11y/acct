@@ -39,8 +39,8 @@ await sleep(3000)
 ok((await page.locator('.page-head').count()) === 0, '页头整行已去掉')
 ok((await page.locator('.kpi').count()) === 4, 'KPI 四张卡')
 const kpiVals = await page.locator('.kpi-value').allInnerTexts()
-ok(kpiVals.every((v) => /^\d{1,3}(,\d{3})*\.\d{2}$/.test(v.trim())),
-  'KPI 主值是完整金额（不用「万」）', kpiVals.join(' / '))
+ok(kpiVals.every((v) => /^\d{1,3}(,\d{3})*\.\d{2}$/.test(v.trim()) || v.trim() === '—'),
+  'KPI 主值是完整金额（不用「万」）；没有凭证的期间是「—」', kpiVals.join(' / '))
 const subs = await page.locator('.kpi-sub').allInnerTexts()
 ok(subs.slice(0, 2).every((s) => s.includes('同比')), '两张累计卡都带同比',
   subs.slice(0, 2).map((s) => s.replace(/\n/g, ' ')).join(' / '))
@@ -144,14 +144,18 @@ ok(/20\d\d 年/.test(sparkTip) && /,/.test(sparkTip), '迷你柱悬停立刻出�
 await page.mouse.move(0, 0)
 await sleep(200)
 ok((await page.locator('.hero-spark .tip').count()) === 0, '移开浮层消失')
-ok((await page.locator('.spark-caption').innerText()).includes('年度利润'), '迷你柱有说明行')
+// 说明行要**写出比的是哪几个月**：各年截到同一个有数的月份，
+// 光写「年度利润」会让人以为本年也是整年。
+ok(/各年 \d+-\d+ 月利润/.test(await page.locator('.spark-caption').innerText()),
+  '迷你柱有说明行（含月份区间）')
 
 // ---- 悬停 ----
 const bb = await page.locator('.trend svg.plot').boundingBox()
 await page.mouse.move(bb.x + bb.width * 0.7, bb.y + bb.height * 0.55)
 await sleep(400)
 const tip = await page.locator('.trend .tip').innerText()
-ok(/20\d\d-\d\d/.test(tip) && tip.includes('收入'), '趋势悬停浮层', tip.replace(/\n/g, ' '))
+// 浮层顶头按年月汉字写（与数据表一致），不再给 ISO 期间号。
+ok(/20\d\d年\d{1,2}月/.test(tip) && tip.includes('收入'), '趋势悬停浮层', tip.replace(/\n/g, ' '))
 ok((await page.locator('.trend .crosshair').count()) === 1, '十字线')
 await page.screenshot({ path: OUT + '/dash-hover.png' })
 

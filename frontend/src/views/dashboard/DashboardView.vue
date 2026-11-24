@@ -16,7 +16,7 @@ import { useLatestLoad } from '@/composables/useLatestLoad'
 import { useForegroundRefresh } from '@/composables/useForegroundRefresh'
 import { useExternalChange } from '@/composables/useExternalChange'
 import * as api from '@/api/dashboard'
-import { reportNumber } from '@/utils/format'
+import { cnPeriod, reportNumber } from '@/utils/format'
 import TrendChart from '@/components/dashboard/TrendChart.vue'
 import NetBars from '@/components/dashboard/NetBars.vue'
 import CompositionList from '@/components/dashboard/CompositionList.vue'
@@ -29,6 +29,19 @@ const data = ref(null)
 
 const { loading, error: loadError, run, isStale } = useLatestLoad('dashboard/overview')
 
+/**
+ * 顶栏选中的月份（`YYYY-MM`）。整屏的「本期」由它决定 ——
+ * 累计、构成、期末都截到它，环比与同比比的是它。
+ *
+ * 逐月趋势、利润柱与数据表**不受**它影响：那是整年的形状。
+ *
+ * 账套刚切、期间还没到位时给空（`periodsReady` 是判据）——
+ * 拿上一个账套的期间号去查新账套，后端会说「会计期间不存在」。
+ */
+const periodCode = computed(
+  () => (store.periodsReady ? store.currentPeriod?.code : '') || ''
+)
+
 async function load(opts) {
   if (!store.bookId) return
   const silent = opts?.silent === true
@@ -37,6 +50,9 @@ async function load(opts) {
     d = await run(() => api.overview(store.bookId, {
       // 跟随顶栏的会计年度；不传时后端取「账套当前在记的那一年」
       ...(store.currentYear ? { year: store.currentYear } : {}),
+      // 顶栏选中的月份。后端以它为准（年度也由它定），没选时退回
+      // 「本年最后一个有凭证的期间」。
+      ...(periodCode.value ? { period: periodCode.value } : {}),
     }), { silent })
   } catch {
     // 加载失败**不是**「没有数据」：两者在页面上长得一模一样。
@@ -48,8 +64,9 @@ async function load(opts) {
 }
 
 onMounted(() => { load() })
-// 顶栏换年/换账套时重取（viewKey 不一定会重挂这一页）
+// 顶栏换年/换月/换账套时重取（viewKey 不一定会重挂这一页）
 watch(() => store.currentYear, () => load())
+watch(() => store.periodId, () => load())
 watch(() => store.bookId, () => load())
 
 // 切回前台原地重取：只读页，数据不旧比「少打一个接口」重要。
@@ -135,11 +152,20 @@ const yearsSpark = computed(() => (data.value?.years_net || []).map((r) => ({
   text: amt(Number(r.net).toFixed(2)),
 })))
 
-/** 迷你柱下方那一行：只说明这排柱是哪几年，不再按柱位标年份。 */
+/** 迷你柱下方那一行：说明这排柱是哪几年、比的是哪几个月。
+ *
+ * 区间用后端给的 **实际有数的那个月**（`years_net_through`），不是顶栏选中的
+ * 月份 —— 选了 11 月但 11 月还没录凭证时，柱子只算到 10 月，写「1–11 月」
+ * 就是把没参与计算的月份说成算进去了。 */
 const sparkCaption = computed(() => {
   const ys = data.value?.years_net || []
   if (ys.length < 2) return ''
-  return `${ys[0].year} – ${ys[ys.length - 1].year} 年度利润（红为盈、绿为亏）`
+  // 起月不一定是一月：账套首年从启用月起（2024-03 起的账套，2024 年没有 1、2 月）。
+  // 图注照实际的窗口写，否则它说的是「各年 1-10 月」，而首年只算了 3-10 月。
+  const from = data.value?.years_net_from
+  const to = data.value?.years_net_through
+  const span = from && to ? `各年 ${from}-${to} 月` : '各年年度'
+  return `${ys[0].year} – ${ys[ys.length - 1].year} 年${span}利润（红为盈、绿为亏）`
 })
 
 /**
@@ -208,44 +234,60 @@ const unpostedPl = computed(() => {
           <div class="kpi-label">本年累计收入</div>
           <div class="kpi-value">{{ amt(kpi?.ytd?.income) }}</div>
           <div class="kpi-sub">
-            截至 {{ kpi?.period || '—' }}
+            截至 {{ cnPeriod(kpi?.ytd?.through || kpi?.period) || "—" }}
+            <!-- 有数、但凑不出「同月数」的上年对照时不给百分比，原因直接写在
+                 卡片上 —— notes 那一份只在接口里，页面不显示。 -->
             <span
               v-if="kpi?.ytd?.yoy" class="delta sm"
               :class="`d${delta(kpi.ytd.yoy.income).dir ?? 0}`"
               :title="kpi.ytd.yoy.basis"
             >{{ delta(kpi.ytd.yoy.income).text }} 同比</span>
+            <span v-else-if="kpi?.ytd?.yoy_gap" class="muted">{{ kpi.ytd.yoy_gap }}</span>
           </div>
         </div>
         <div class="card kpi">
           <div class="kpi-label">本年累计费用</div>
           <div class="kpi-value">{{ amt(kpi?.ytd?.expense) }}</div>
           <div class="kpi-sub">
-            截至 {{ kpi?.period || '—' }}
+            截至 {{ cnPeriod(kpi?.ytd?.through || kpi?.period) || "—" }}
+            <!-- 有数、但凑不出「同月数」的上年对照时不给百分比，原因直接写在
+                 卡片上 —— notes 那一份只在接口里，页面不显示。 -->
             <span
               v-if="kpi?.ytd?.yoy" class="delta sm"
               :class="`d${delta(kpi.ytd.yoy.expense).dir ?? 0}`"
               :title="kpi.ytd.yoy.basis"
             >{{ delta(kpi.ytd.yoy.expense).text }} 同比</span>
+            <span v-else-if="kpi?.ytd?.yoy_gap" class="muted">{{ kpi.ytd.yoy_gap }}</span>
           </div>
         </div>
         <div class="card kpi">
-          <div class="kpi-label">最近期间收入</div>
-          <div class="kpi-value">{{ amt(kpi?.income) }}</div>
+          <div class="kpi-label">本期收入</div>
+          <div class="kpi-value">{{ kpi?.has_vouchers ? amt(kpi?.income) : '—' }}</div>
           <div class="kpi-sub">
-            {{ kpi?.period }}
-            <span v-if="kpi?.mom" class="delta sm" :class="`d${delta(kpi.mom.income).dir ?? 0}`">
-              {{ delta(kpi.mom.income).text }} 环比
-            </span>
+            {{ cnPeriod(kpi?.period) }}
+            <!-- 环比要说清**跟哪个月比**：没有凭证的月份会被跳过，
+                 基数不一定是「上一个月」。1 月的基期在上一年 12 月。 -->
+            <template v-if="kpi?.mom">
+              <span>环比 {{ cnPeriod(kpi.mom.prev_period) }}</span>
+              <span class="delta sm" :class="`d${delta(kpi.mom.income).dir ?? 0}`">
+                {{ delta(kpi.mom.income).text }}
+              </span>
+            </template>
+            <span v-else-if="kpi && !kpi.has_vouchers" class="no-posted">无已记账凭证</span>
           </div>
         </div>
         <div class="card kpi">
-          <div class="kpi-label">最近期间费用</div>
-          <div class="kpi-value">{{ amt(kpi?.expense) }}</div>
+          <div class="kpi-label">本期费用</div>
+          <div class="kpi-value">{{ kpi?.has_vouchers ? amt(kpi?.expense) : '—' }}</div>
           <div class="kpi-sub">
-            {{ kpi?.period }}
-            <span v-if="kpi?.mom" class="delta sm" :class="`d${delta(kpi.mom.expense).dir ?? 0}`">
-              {{ delta(kpi.mom.expense).text }} 环比
-            </span>
+            {{ cnPeriod(kpi?.period) }}
+            <template v-if="kpi?.mom">
+              <span>环比 {{ cnPeriod(kpi.mom.prev_period) }}</span>
+              <span class="delta sm" :class="`d${delta(kpi.mom.expense).dir ?? 0}`">
+                {{ delta(kpi.mom.expense).text }}
+              </span>
+            </template>
+            <span v-else-if="kpi && !kpi.has_vouchers" class="no-posted">无已记账凭证</span>
           </div>
         </div>
       </section>
@@ -276,19 +318,22 @@ const unpostedPl = computed(() => {
       <section class="card span4">
         <div class="card-head">
           <span class="title">收入构成</span>
+          <!-- 区间写出来：不写的话读者只能猜这两个字幕是本月还是全年 -->
+          <span v-if="data.breakdown_period" class="hint">{{ data.breakdown_period }}</span>
         </div>
-        <CompositionList :data="data.income_breakdown" :color="INCOME" empty="本期没有收入发生额" />
+        <CompositionList :data="data.income_breakdown" :color="INCOME" empty="这段时间没有收入发生额" />
       </section>
       <section class="card span4">
         <div class="card-head">
           <span class="title">费用构成</span>
+          <span v-if="data.breakdown_period" class="hint">{{ data.breakdown_period }}</span>
         </div>
-        <CompositionList :data="data.expense_breakdown" :color="EXPENSE" empty="本期没有费用发生额" />
+        <CompositionList :data="data.expense_breakdown" :color="EXPENSE" empty="这段时间没有费用发生额" />
       </section>
       <section class="card span4 fill-v">
         <div class="card-head">
           <span class="title">资产负债</span>
-          <span class="hint" v-if="data.balance">{{ data.balance.period }} 期末</span>
+          <span class="hint" v-if="data.balance">{{ cnPeriod(data.balance.period) }} 期末</span>
         </div>
         <template v-if="data.balance">
           <ul class="bal">
@@ -323,11 +368,11 @@ const unpostedPl = computed(() => {
         <el-table :data="data.months" size="small" border style="width:100%">
           <el-table-column label="期间" width="150">
             <template #default="{ row }">
-              {{ row.period }}
+              {{ cnPeriod(row.period) }}
               <!-- 「这一期没凭证」是**数据状态**，不是零：金额列给的是「—」。
                    原来单独一列「凭证」，整列都是「已记」；压进期间这一行，
                    有事的时候才出现，不占版面。 -->
-              <span v-if="!row.has_vouchers" class="no-posted">无凭证</span>
+              <span v-if="!row.has_vouchers" class="no-posted">无已记账凭证</span>
             </template>
           </el-table-column>
           <el-table-column label="收入" align="right">

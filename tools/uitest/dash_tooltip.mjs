@@ -27,7 +27,10 @@ const table = await page.evaluate(() => {
   return rows.map((tr) => {
     const tds = [...tr.querySelectorAll('td')].map((td) => td.innerText.trim())
     // 列序：期间 / 收入 / 费用 / 利润
-    return { period: tds[0], income: tds[1], expense: tds[2], profit: tds[3] }
+    // 期间列写成「2026年2月」，浮层里是「2026-02」——同一个期间两种写法，
+    // 比的时候统一成 ISO，别让格式差异看起来像数值对不上。
+    const period = tds[0].replace(/^(\d{4})年(\d{1,2})月.*$/, (_, y, m) => `${y}-${String(m).padStart(2, '0')}`)
+    return { period, income: tds[1], expense: tds[2], profit: tds[3] }
   })
 })
 
@@ -50,7 +53,9 @@ for (const frac of [0.2, 0.35, 0.5, 0.62, 0.7, 0.85, 0.95]) {
     }
   })
   if (!tip) { console.log(`${frac}  无浮层`); continue }
-  const period = tip.head.split(' ')[0]
+  // 浮层顶头是「2026年9月」（年月汉字），数据表那侧已归成 ISO ——
+  // 两边都归到 ISO 再比，别让格式差异看起来像数值对不上。
+  const period = tip.head.replace(/^(\d{4})年(\d{1,2})月.*$/, (_, y, m) => `${y}-${String(m).padStart(2, '0')}`)
   const row = table.find((r) => r.period === period)
   const want = row
     ? [row.income.replace(/[,¥]/g, ''), row.expense.replace(/[,¥]/g, ''), row.profit.replace(/[,¥]/g, '')]

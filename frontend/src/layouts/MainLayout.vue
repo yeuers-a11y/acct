@@ -460,8 +460,15 @@ function onHomeClick() {
  */
 function onModuleClick(m) {
   activeModule.value = m.key
-  if (activeModuleObj.value?.key === m.key) return
-  router.push({ name: landingOf(m) })
+  // **已经在模块里也回落地页。** 用户点顶上那个模块名，意思是「回到这一块
+  // 的入口」，不是「什么都不做」—— 在明细账上点「账簿报表」没反应，
+  // 看着像按钮坏了。
+  //
+  // 只有「已经站在落地页上」才跳过：再 push 一次同名路由会多一条历史，
+  // 后退键要多按一下。
+  const target = landingOf(m)
+  if (activeModuleObj.value?.key === m.key && route.name === target) return
+  router.push({ name: target })
 }
 
 // 只在**路由本身**变了的时候，把顶部模块拉回当前页所属的模块。

@@ -12,7 +12,7 @@ import { computed, ref } from 'vue'
 import { niceScale, axisAmount, columnPath, toNumber, nearestIndex } from '@/utils/chartScale'
 import { usePlotWidth } from '@/composables/usePlotWidth'
 import { INCOME, EXPENSE } from './colors'
-import { reportNumber } from '@/utils/format'
+import { cnPeriod, reportNumber } from '@/utils/format'
 
 const props = defineProps({
   months: { type: Array, required: true },
@@ -142,7 +142,7 @@ const money = (v) => reportNumber(v)
       </svg>
 
       <div v-if="hover" class="tip" :style="tipStyle">
-        <div class="tip-head">{{ hover.period }}</div>
+        <div class="tip-head">{{ cnPeriod(hover.period) }}</div>
         <!-- 只给数：这张图整张就是「月度利润」，浮层里再写一遍「利润」是废话 -->
         <div class="tip-row">
           <strong :class="hover.net > 0 ? 'gain' : hover.net < 0 ? 'loss' : ''">{{ money(hover.netText) }}</strong>

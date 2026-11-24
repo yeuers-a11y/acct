@@ -21,7 +21,7 @@ import {
 } from '@/utils/chartScale'
 import { usePlotWidth } from '@/composables/usePlotWidth'
 import { INCOME, EXPENSE, PROFIT, TREND_SERIES } from './colors'
-import { reportNumber } from '@/utils/format'
+import { cnPeriod, reportNumber } from '@/utils/format'
 
 const props = defineProps({
   /** [{ period, month, income, expense, net, has_vouchers }]，金额是字符串 */
@@ -239,7 +239,7 @@ const money = (v) => reportNumber(v)
 
       <!-- 提示框：值在前、系列名在后（读者手里已经有系列，要的是数） -->
       <div v-if="hover" class="tip" :style="tipStyle">
-        <div class="tip-head">{{ hover.period }}<span v-if="!hover.has_vouchers" class="tip-muted"> · 无凭证</span></div>
+        <div class="tip-head">{{ cnPeriod(hover.period) }}<span v-if="!hover.has_vouchers" class="tip-muted"> · 无已记账凭证</span></div>
         <div class="tip-row">
           <i class="line-key" :style="{ '--k': INCOME }" />
           <span class="tip-label">收入</span>

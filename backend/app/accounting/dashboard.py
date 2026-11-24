@@ -43,6 +43,20 @@ ZERO = Decimal("0")
 PL_CATEGORIES = ("PROFIT",)
 
 
+def span_label(year: int, months: list[int]) -> str:
+    """这些月份怎么写成人话：连续写区间，跳号逐个列出来。
+
+    同期的月份可能**中间跳号**（上年那个月没凭证就不比），写成「1-5 月」
+    会让人以为 5 个月都比了，实际只比了 3 个。
+    """
+    if not months:
+        return f"{year}年"
+    first, last = months[0], months[-1]
+    if len(months) == last - first + 1:
+        return f"{year}年{first}月" if first == last else f"{year}年{first}-{last}月"
+    return f"{year}年" + "、".join(f"{m}月" for m in months)
+
+
 def _periods_of_year(db: Session, book_id: int, year: int) -> list[Period]:
     """某一会计年度实际存在的期间，按顺序排。"""
     return list(db.scalars(
@@ -150,10 +164,14 @@ def _periods_with_vouchers(db: Session, book: Book,
 
 
 def breakdown(db: Session, book: Book, year: int, *,
-              side: str, level: int = 1, top: int = 6) -> dict:
+              side: str, level: int = 1, top: int = 6,
+              through_month: Optional[int] = None) -> dict:
     """收入或费用**按科目**的构成（年度累计）。
 
     ``side='income'`` 取自然方向为贷的科目，``'expense'`` 取借的。
+
+    ``through_month`` 把累计截到某个月末 —— 看的是「1 月到 X 月」的构成，
+    与同一屏上的累计 KPI 是同一段区间。不传时取整年。
 
     **取哪一级由 ``level`` 决定**：一级是「管理费用 / 主营业务收入」这种
     粗口径；二级能拆到「物业成本 / 职工薪酬 / 折旧」甚至「星创空间 /
@@ -181,7 +199,13 @@ def breakdown(db: Session, book: Book, year: int, *,
     if not wanted:
         return {"items": [], "count": 0, "total": ZERO}
     eng = LedgerEngine.for_report(db, book.id, False)
-    moves = eng.range_movements([s.id for s in wanted], periods[0].ord, periods[-1].ord)
+    end = periods[-1]
+    if through_month is not None:
+        # 选中月不是这一年的期间时（不该发生：顶栏的月份来自期间列表）
+        # 退回整年，而不是把累计截到空 —— 空区间的构成是「什么都没有」，
+        # 那会被读成「这个月一笔支出都没有」。
+        end = next((p for p in periods if p.month == through_month), end)
+    moves = eng.range_movements([s.id for s in wanted], periods[0].ord, end.ord)
     rows = []
     for s in wanted:
         dr, cr = moves.get(s.id, (ZERO, ZERO))
@@ -202,7 +226,7 @@ def breakdown(db: Session, book: Book, year: int, *,
 
 
 def year_over_year(db: Session, book: Book, year: int) -> dict:
-    """与**上一年同月**的对照。
+    """与**上一年同期**的对照。
 
     **只比两年都有数、且本年确实有数的月份。** 上一年 12 个月都有数、
     本年只记到 9 月时，拿整年比整年得到的是「9 个月比 12 个月」——
@@ -245,11 +269,9 @@ def year_over_year(db: Session, book: Book, year: int) -> dict:
     if not previous:
         basis = f"{year - 1} 年在本账套没有会计期间，无法计算同比"
     elif not months:
-        basis = f"{year} 年与 {year - 1} 年没有共同的会计月份，无法按同月区间比较"
+        basis = f"{year} 年与 {year - 1} 年没有共同的会计月份，无法按同期区间比较"
     else:
-        first, last = months[0]["month"], months[-1]["month"]
-        basis = (f"{year} 年 {first}~{last} 月 对 {year - 1} 年同月"
-                 if first != last else f"{year} 年 {first} 月 对 {year - 1} 年同月")
+        basis = f"{span_label(year, [m['month'] for m in months])} 对 {year - 1}年同期"
     return {"months": months, "basis": basis}
 
 
@@ -334,20 +356,44 @@ def balance_summary(db: Session, book: Book, year: int,
     }
 
 
-def yearly_net(db: Session, book: Book, years: list[int]) -> list[dict]:
+def yearly_net(db: Session, book: Book, years: list[int],
+               through_month: Optional[int] = None) -> dict:
     """各年的**年度净额**（收入 − 费用）。
 
     跨年看形状用（比如「这五年什么时候开始转盈的」）。每年用**自己那一年的
     科目表** —— 科目 id 跨年不通用，拿一年的 id 去查另一年只会静默返回 0。
 
+    ``through_month`` 让**每一年都截到同一个月**。不截的话，本年只有前几个月、
+    往年是整年，那排柱子比的是「3 个月 vs 12 个月」—— 看着像今年垮了，
+    而真相只是今年还没过完。这与 ``year_over_year`` 里「只比两年都有数的
+    月份」是同一条道理：不等长的两段不放在一起比。
+
+    **开头也要对齐**：账套首年从**启用月**开始铺期间（2024-03 起账的账套，
+    2024 年只有 3–12 月），往后各年都是 1 月起。只截末尾的话，首年那根
+    柱子是 8 个月、其余是 10 个月 —— 一样是「不等长的两段」。
+
+    返回 ``{"from_month": 起月, "rows": [...]}``：起月要跟着图注一起说，
+    否则图注写「各年 1-10 月」，而首年其实只算了 3-10 月。
+
     **一个引擎跑多年**：引擎的缓存键里带着科目范围与期间上界，
     不同年份的 scope 不同，不会互相串；而引擎本身按账套缓存，跨年复用
     反而比每年重建一个快。
     """
-    eng = LedgerEngine.for_report(db, book.id, False)
-    out: list[dict] = []
+    spans: dict[int, list[Period]] = {}
     for y in years:
         periods = _periods_of_year(db, book.id, y)
+        if through_month is not None:
+            periods = [p for p in periods if p.month <= through_month]
+        if periods:
+            spans[y] = periods
+    if not spans:
+        return {"from_month": None, "rows": []}
+    from_month = max(p[0].month for p in spans.values())
+
+    eng = LedgerEngine.for_report(db, book.id, False)
+    out: list[dict] = []
+    for y, periods in spans.items():
+        periods = [p for p in periods if p.month >= from_month]
         if not periods:
             continue
         subjects = _leaf_subjects(db, book.id, y)
@@ -360,20 +406,37 @@ def yearly_net(db: Session, book: Book, years: list[int]) -> list[dict]:
             "expense": expense,
             "net": income - expense,
         })
-    return out
+    return {"from_month": from_month, "rows": out}
+
+
+def period_of(db: Session, book: Book, year: int, month: int) -> Optional[dict]:
+    """某一年的某个月份（存在才返回），形状与 ``latest_with_data`` 一致。
+
+    调用方按「顶栏选中的月份」取本期时用它。**按账套查**，与
+    ``latest_with_data`` 同一条路 —— 期间 id 不跨账套通用。
+    """
+    periods = _periods_of_year(db, book.id, year)
+    if not periods:
+        return None
+    wanted = next((p for p in periods if p.month == month), None)
+    if wanted is None:
+        return None
+    with_vouchers = _periods_with_vouchers(db, book, [p.id for p in periods])
+    return {"period": wanted.code, "month": wanted.month, "period_id": wanted.id,
+            "period_obj": wanted, "has_vouchers": wanted.id in with_vouchers}
 
 
 def latest_with_data(db: Session, book: Book, year: int) -> Optional[dict]:
     """本年**最后一个有数**的月份。
 
-    「有数」= 这一期有凭证（已记账或未记账都算）。末期一张凭证都没有时，
+    「有数」= 这一期有**已记账**凭证（全模块同一口径，未记账不算）。末期一张都没有时，
     拿它当「本期」展示，KPI 卡上会是一排 0，看着像这门生意垮了。
     """
     periods = _periods_of_year(db, book.id, year)
     if not periods:
         return None
-    # 「有数」= 这一期有凭证（已记账或未记账都算）。末期一张凭证都没有时，
-    # 拿它当「本期」展示，KPI 卡上是一排 0，看着像这门生意垮了。
+    # 「有数」= 这一期有**已记账**凭证。末期一张都没有时，拿它当「本期」
+    # 展示，KPI 卡上会是一排 0，看着像这门生意垮了。
     with_vouchers = _periods_with_vouchers(db, book, [p.id for p in periods])
     for p in reversed(periods):
         if p.id in with_vouchers:
