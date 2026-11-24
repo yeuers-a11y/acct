@@ -12,6 +12,67 @@
 
 ---
 
+## 2026-11-24 · 生产机 43.138.178.174（侧栏：账簿报表里明细账排到第二位）`67c0ceb`
+
+**上的是什么**：宿主整包，HEAD `67c0ceb`（线上被替换的那一版是 `ef48bcf`）。
+只动了两个前端文件：`frontend/src/router/nav.js`（菜单数组重排）与
+`frontend/tests/nav_tabs.test.mjs`（补一条钉子）。`backend/`、`deploy/`
+**逐字未变**。入口散列 `index-4SUDXXX4.js`（上一版是 `index-DFEZtdwc.js`）。
+
+**这一趟要解决的事**：用户 2026-11-24 在侧栏上圈了「账簿报表」这一组，
+定了顺序 —— 工作台 → 明细账 → 余额表 → 总账 → 报表。原先是
+工作台 → 余额表 → 总账 → **明细账** → 报表。
+
+工作台是这一模块的落地页（`landing: 'dashboard'`，`liftLanding` 恒把它顶到
+第一项），所以实际动的是「明细账」从第四位提到第二位：总览之后紧跟逐笔。
+
+**只改了顺序，别的没动**：路由表、`REFRESH_ON_RETURN_ROUTES` /
+`READ_ONLY_VERSION_ROUTES` 两个白名单都是**按名字**认的（Set，不吃顺序），
+落地页机制也不吃顺序。补的那条用例把整个数组钉住（`names` 与 `titles`
+各断一次），以后再往这一组里插项就得回来改它。
+
+### 闸门
+
+| 闸门 | 结果 | 说明 |
+| --- | --- | --- |
+| 前端 `node --test tests/*.test.mjs` | **325 passed / 0 failed** | 含新增 1 条（`账簿报表` 的数组顺序与名字）；`nav_tabs` 里原有那条「顶到前面只动落地页」照旧绿 |
+| 前端 `npm run check`（零依赖语法自检） | **278 个文件通过** | |
+| 前端 `VITE_BASE=https://cdn.xins.live/ npm run build` | **通过** | brotli 预压缩 172 个文件，2320 KB → 679 KB |
+| 后端全量 pytest | **未跑** | `backend/` 逐字未变（`git show --name-only` 只有两个前端文件）；同一台机器上 20 分钟前刚跑过 4649 passed / 24 skipped / 0 failed |
+| 文档四闸 | **未跑** | 未动 `ARCHITECTURE.md`（除本条流水） |
+| `deploy/tests/test_deploy.sh` 沙箱演练 | **未跑** | `deploy/` 逐字未变 |
+| `tools/check-artifact-clean.py` | **通过**（后端 403 / deploy 42 / 前端 352 个成员） | |
+| `sha256sum --check` | 本地 3 个 OK；目标机再校验 3 个 OK | |
+| `docker` | **未跑** | 离线环境装不了依赖 |
+
+### 投放与发布
+
+产物在本地出（`COPYFILE_DISABLE=1`），五个文件投放
+`/root/cwq-release-67c0cebe4cf5/artifact/`。12:56:01 起发布，
+**12:56:32 发布完成**（退出码 0），日志 `/root/deploy-67c0cebe4cf5.log`。
+
+迁移仍是空操作（`0064_report_baseline_template` 是 head，库没动）；
+静态资源 174 个里只新传了变了的那几个，其余按哈希跳过。
+
+### 发布后核验（生产，只读）
+
+| 检查 | 结果 |
+| --- | --- |
+| `runtime-config.js` 的 `version` | `67c0cebe4cf5` |
+| 线上首页引用的入口 | `index-4SUDXXX4.js` —— 与本地产物一致 |
+| 边缘取这个入口 | `200`、`content-type: text/javascript`、`access-control-allow-origin: *` |
+| `systemctl is-active cwq-api` / `/api/health` | `active` / `{"ok":true,...,"env":"prod"}` |
+| **侧栏顺序（生产 DOM 实测，按纵坐标）** | 工作台 → 明细账 → 余额表 → 总账 → 报表 ✔ |
+
+### 已知问题 / 待办
+
+1. **已打开着的浏览器窗口要刷新一次** —— 旧 chunk 会 404。
+2. **`docker` 闸门本次未跑**（离线环境装不了依赖），后端与部署演练两道也按「逐字未变」豁免。
+3. 上一版（`ef48bcf`）留的那条待办仍未做：**工作台这一页的架构说明还没进
+   `ARCHITECTURE.md`** —— 它现在只活在代码注释与本流水里。
+
+---
+
 ## 2026-11-24 · 生产机 43.138.178.174（工作台：账套经营数据的一屏汇总）`ef48bcf`
 
 **上的是什么**：宿主整包，HEAD `ef48bcf`（线上被替换的那一版是 `15e8728`）。
