@@ -69,9 +69,16 @@ class _SMTP服务器:
         self.auth: tuple[str, str] | None = None
         self.data = b""
         self.收到 = threading.Event()
+        #: 一共接过几条连接。**失败时要报它** —— 「一个连接都没接到」
+        #: 与「接到了但没收到 DATA」指向的方向完全不同。
+        self.接入数 = 0
 
         self._停 = threading.Event()
-        self._连接: socket.socket | None = None
+        self._连接们: set[socket.socket] = set()
+        self._锁 = threading.Lock()
+        #: 服务端看到的东西（接到谁、说了什么）。**只在失败时用** ——
+        #: 但正因为平时不打印，它才能一直开着。
+        self._轨迹: list[str] = []
         self._线程 = threading.Thread(target=self._跑, daemon=True)
         self._线程.start()
 
@@ -90,8 +97,10 @@ class _SMTP服务器:
             self.sock.close()
         except OSError:
             pass
-        连接 = self._连接
-        if 连接 is not None:
+        with self._锁:
+            连接们 = list(self._连接们)
+            self._连接们.clear()
+        for 连接 in 连接们:
             try:
                 连接.shutdown(socket.SHUT_RDWR)
             except OSError:
@@ -123,18 +132,43 @@ class _SMTP服务器:
 
     # ------------------------------------------------------------- 协议
     def _跑(self):
-        conn = None
+        """**一直 accept 到关停为止，每条连接各开一个线程服务。**
+
+        为什么不能「accept 一条就 break」—— 那样这个假服务器就是**一次性的**：
+        第一条连接 served 完，线程就退出了，而监听 socket 还在 LISTEN。
+        于是**后到的客户端照样连得上（内核把它放进 accept 队列），
+        却没有人服务它**：它连欢迎语都收不到，一直等到自己的 socket 超时。
+
+        这在真实邮件服务器上不存在（一个 MTA 同时服务很多条连接），
+        所以它纯粹是**测试脚手架自己的缺陷**：只要有第二个客户端连上来
+        （残留的通知线程、别的用例的二次验证邮件线程、端口被系统回收后
+        复用……），真正要验的那封通知就会被悄悄吃掉，用例最后只能报一句
+        「服务端没有收到任何邮件」—— 症状与根因隔着十万八千里。
+
+        为什么每条连接要单独一个线程：一条连接卡住（对端连上却迟迟不说话）
+        不能把整个服务器拖住 —— 真 MTA 也是这样。
+        """
         while not self._停.is_set():
             try:
-                conn, _ = self.sock.accept()
-                break
+                conn, addr = self.sock.accept()
             except socket.timeout:
                 continue
-            except OSError:
-                return
-        if conn is None:
-            return
-        self._连接 = conn
+            except OSError as exc:
+                # 监听 socket 真关了才退出。**别的 OSError 不能把服务器打死** ——
+                # 比如对端连上又立刻断开，内核可能让 accept 报 ECONNABORTED。
+                # 一旦在这里 return，服务器就成了「还在 LISTEN 但没人服务」的
+                # 僵尸：后来的客户端连得上、收不到任何东西。
+                if self._停.is_set():
+                    return
+                self._轨迹.append("accept 出错（继续服务）：%r" % (exc,))
+                continue
+            self._轨迹.append("接到一条连接 %r" % (addr,))
+            self.接入数 += 1
+            with self._锁:
+                self._连接们.add(conn)
+            threading.Thread(target=self._服务一条, args=(conn,), daemon=True).start()
+
+    def _服务一条(self, conn):
         with conn:
             try:
                 self._会话(conn)
@@ -145,11 +179,18 @@ class _SMTP服务器:
                 # 而哪天有人给 pytest 加了 -W error，它就变成一条与被测逻辑毫无
                 # 关系的红灯。
                 return
+            finally:
+                with self._锁:
+                    self._连接们.discard(conn)
 
     def _会话(self, conn):
         conn.settimeout(30)
         f = conn.makefile("rb")
         w = conn.makefile("wb")
+        # 这一次会话自己的状态：**只有真的收到 DATA 的那次会话**才写进
+        # self.* —— 否则一个只是连上来又走开的客户端会把断言要看的
+        # 收件人列表、认证账号改掉。
+        会话 = {"mail_from": "", "rcpts": [], "auth": None, "data": b""}
         w.write(b"220 cwq-test ESMTP\r\n")
         w.flush()
         while True:
@@ -158,6 +199,7 @@ class _SMTP服务器:
                 return
             命令 = line.decode("utf-8", "replace").rstrip("\r\n")
             大写 = 命令.upper()
+            self._轨迹.append("收到命令 %r" % (命令,))
             if 大写.startswith("EHLO") or 大写.startswith("HELO"):
                 # **不** advertise SIZE：smtplib 看到它就会在 MAIL FROM
                 # 上带 size= 参数，那与本文件要验的东西无关。
@@ -174,7 +216,12 @@ class _SMTP服务器:
                 片段 = 命令.split(" ", 2)
                 负载 = 片段[2] if len(片段) > 2 else ""
                 if not 负载:
+                    # 客户端要挑战式认证：先回 334 再读它的载荷。
+                    # **必须 flush** —— 不 flush 的话这个 334 卡在写缓冲里，
+                    # 对端永远收不到，而我们在下面阻塞着读它的下一行：两边
+                    # 互等，30 秒读超时之后才收场。
                     w.write(b"334 \r\n")
+                    w.flush()
                     负载 = f.readline().decode("ascii", "replace").strip()
                 try:
                     解 = base64.b64decode(负载).decode("utf-8", "replace")
@@ -184,13 +231,13 @@ class _SMTP服务器:
                     continue
                 # PLAIN 的载荷是 \0user\0password
                 段 = 解.split("\x00")
-                self.auth = (段[1] if len(段) > 1 else "", 段[2] if len(段) > 2 else "")
+                会话["auth"] = (段[1] if len(段) > 1 else "", 段[2] if len(段) > 2 else "")
                 w.write(b"235 2.7.0 Authentication successful\r\n")
             elif 大写.startswith("MAIL FROM"):
-                self.mail_from = 命令.split(":", 1)[-1].strip().strip("<>")
+                会话["mail_from"] = 命令.split(":", 1)[-1].strip().strip("<>")
                 w.write(b"250 2.1.0 Ok\r\n")
             elif 大写.startswith("RCPT TO"):
-                self.rcpts.append(命令.split(":", 1)[-1].strip().strip("<>"))
+                会话["rcpts"].append(命令.split(":", 1)[-1].strip().strip("<>"))
                 w.write(b"250 2.1.5 Ok\r\n")
             elif 大写.startswith("DATA"):
                 w.write(b"354 End data with <CR><LF>.<CR><LF>\r\n")
@@ -205,8 +252,14 @@ class _SMTP服务器:
                     if 数据行.startswith(b".."):
                         数据行 = 数据行[1:]
                     块.append(数据行)
-                self.data = b"".join(块)
+                会话["data"] = b"".join(块)
                 w.write(b"250 2.0.0 Ok: queued\r\n")
+                # **这一次的会话才是用例要断言的那一次** —— 现在才写进 self.*。
+                # 只连上来又走开的客户端不该改掉断言要看的东西。
+                self.mail_from = 会话["mail_from"]
+                self.rcpts = list(会话["rcpts"])
+                self.auth = 会话["auth"]
+                self.data = 会话["data"]
                 self.收到.set()
             elif 大写.startswith("RSET") or 大写.startswith("NOOP"):
                 w.write(b"250 2.0.0 Ok\r\n")
@@ -218,8 +271,26 @@ class _SMTP服务器:
                 w.write(b"502 5.5.1 Command not implemented\r\n")
             w.flush()
 
-    def 等一封(self, 超时=15.0) -> bytes:
-        assert self.收到.wait(超时), "超时：服务端没有收到任何邮件"
+    def 等一封(self, 超时=30.0) -> bytes:
+        """等到服务端收到一封邮件。
+
+        **失败时要说清「服务端到底收到什么」。** 这条断言过去只写一句
+        「超时：服务端没有收到任何邮件」，于是「客户端根本没连上」与
+        「连上了但没说完」这两件事长得一模一样，排查时只能靠猜。现在
+        把接过的连接数与服务端看到的命令一并报出来 —— 方向立刻就分开了。
+
+        **为什么等 30 秒而不是 15。** 应用那边 socket 超时是 10 秒
+        （见 ``_配好通知`` 里配的 ``timeout_seconds``），而通知是**异步
+        发**的：登录请求返回之后，守护线程才去开连接、走 SMTP 会话。
+        15 秒只比那 10 秒多留 5 秒的余量 —— 机器满载时线程起步慢一点
+        （等连接池、等查询），这 5 秒就没了，于是**明明会发出去的信被
+        判成「没收到」**。当初那两趟偶发失败里，应用侧那条
+        `通知发送失败（已忽略…）` 的警告一次都没出现，正是这个形状：
+        信不是发失败了，是压根还没轮到它发。
+        """
+        assert self.收到.wait(超时), (
+            "超时：服务端没有收到任何邮件"
+            f"（这期间接过 {self.接入数} 条连接；服务端看到的：{self._轨迹 or '无'}）")
         return self.data
 
     def 解析(self) -> "email.message.Message":
@@ -262,6 +333,27 @@ def _配好通知(client, auth, 端口: int, 收件人="ops@x.com,boss@x.com"):
     assert r.status_code == 200, r.text
 
 
+def _打到硬锁并验明(client, db, user):
+    """把账号打到硬锁，并**验明它真的锁上了**。
+
+    **为什么不能只等邮件。** 这个文件过去的失败信息只有一句
+    「超时：服务端没有收到任何邮件」—— 而「锁定压根没触发」（登录被节流、
+    账号已锁着、请求本身出了错）与「信发不出去」长得一模一样，
+    排查时只能靠猜。这两件事的修法完全不同，混在一起就没法收敛。
+
+    所以这里把触发这一段**先验实**：硬锁发生了，`ACCOUNT_LOCKED` 事件
+    才可能发出去（见 ``api/auth.py``：只有硬锁才发通知）。事件没触发时
+    直接把原因摆出来，别让用例替 SMTP 服务器背锅。
+    """
+    from tests.auth_helpers import 打到硬锁
+
+    打到硬锁(client, db, user.username, password="错三次")
+    db.refresh(user)
+    assert user.locked_until is not None, (
+        "账号没有进入硬锁 —— 通知事件压根没触发，"
+        "别去怪 SMTP 服务器（这次登录多半被节流、账号已锁着，或请求本身出了错）")
+
+
 def test_真的把信发出去而且服务端收到的是合规报文(smtp服务器, client, admin_user, auth, db):
     """**整条链路**：登录失败 → 触发锁定 → 真的 SMTP 会话 → 服务端收到字节。
 
@@ -270,11 +362,9 @@ def test_真的把信发出去而且服务端收到的是合规报文(smtp服务
     """
     _配好通知(client, auth, smtp服务器.port)
 
-    from tests.auth_helpers import 打到硬锁
-
     # **只有硬锁才发通知**（审查报告安全域 P2-4）：递增延迟只有几秒，
     # 每次撞库口令都发一封的话，收件箱会被刷爆 —— 而收件箱是**通知通道本身**。
-    打到硬锁(client, db, admin_user.username, password="错三次")
+    _打到硬锁并验明(client, db, admin_user)
 
     原始 = smtp服务器.等一封()
     assert 原始, "服务端一字节都没收到"
@@ -301,6 +391,44 @@ def test_真的把信发出去而且服务端收到的是合规报文(smtp服务
     assert "smtp-secret" not in 正文
 
 
+def test_别的客户端先连上来时通知照样发得出去(smtp服务器, client, admin_user, auth, db):
+    """**这个假 SMTP 服务器不能是「一次性的」。**
+
+    真实邮件服务器同时服务很多条连接；可这个假服务器以前是 accept 一条就
+    退出（服务完那一条，线程就没了，监听 socket 却还在 LISTEN）。于是
+    **任何一个先连上来的客户端都会把真正要验的那封通知吃掉** ——
+    后到的客户端照样连得上（内核把它放进 accept 队列），却没人服务它，
+    它连欢迎语都收不到。
+
+    谁会先连上来？残留的通知线程、别的用例留下的二次验证邮件线程、端口
+    被系统回收后复用……在整套件里跑的时候这类客户端是**会出现**的，
+    而症状只表现为一句「超时：服务端没有收到任何邮件」—— 与根因隔着
+    十万八千里（本文件偶发失败查了很久才落到这里）。
+
+    这里把那个抢先的客户端摆出来：一个连上之后**什么都不说**的连接。
+    它足以让单线程的服务器卡在自己的读超时里，真通知只能干等到自己的
+    socket 超时（10 秒），而服务端一个 DATA 都没收到。
+    """
+    _配好通知(client, auth, smtp服务器.port)
+
+    # 抢在通知之前连上来，并且什么都不说。
+    抢位的 = socket.create_connection(("127.0.0.1", smtp服务器.port), timeout=5)
+    time.sleep(0.3)          # 让服务器先把这条连接 accept 掉
+
+    try:
+        _打到硬锁并验明(client, db, admin_user)
+
+        原始 = smtp服务器.等一封()
+        assert 原始, "服务端一字节都没收到"
+        信 = smtp服务器.解析()
+        assert 信["Subject"].startswith("账号锁定"), f"主题不对：{信['Subject']!r}"
+    finally:
+        try:
+            抢位的.close()
+        except OSError:
+            pass
+
+
 def test_整封信必须是7位的(smtp服务器, client, admin_user, auth, db):
     """**整封报文不能含裸的非 ASCII 字节。**
 
@@ -314,11 +442,9 @@ def test_整封信必须是7位的(smtp服务器, client, admin_user, auth, db):
     """
     _配好通知(client, auth, smtp服务器.port)
 
-    from tests.auth_helpers import 打到硬锁
-
     # **只有硬锁才发通知**（审查报告安全域 P2-4）：递增延迟只有几秒，
     # 每次撞库口令都发一封的话，收件箱会被刷爆 —— 而收件箱是**通知通道本身**。
-    打到硬锁(client, db, admin_user.username, password="错三次")
+    _打到硬锁并验明(client, db, admin_user)
 
     原始 = smtp服务器.等一封()
     非ASCII = [b for b in 原始 if b >= 128]
@@ -336,11 +462,9 @@ def test_多个收件人时信封有全部地址而报文里没有别人的地�
     """
     _配好通知(client, auth, smtp服务器.port, 收件人="ops@x.com,boss@x.com")
 
-    from tests.auth_helpers import 打到硬锁
-
     # **只有硬锁才发通知**（审查报告安全域 P2-4）：递增延迟只有几秒，
     # 每次撞库口令都发一封的话，收件箱会被刷爆 —— 而收件箱是**通知通道本身**。
-    打到硬锁(client, db, admin_user.username, password="错三次")
+    _打到硬锁并验明(client, db, admin_user)
 
     原始 = smtp服务器.等一封()
     信 = smtp服务器.解析()
