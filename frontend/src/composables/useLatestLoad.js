@@ -17,6 +17,9 @@ export const STALE = Symbol('stale-response')
  *   · views/voucher/VoucherList.vue    'voucher/list'
  *   · views/system/AuditLog.vue        'system/audit'
  *   · views/subject/SubjectTree.vue    'subject/tree'
+ *   · views/dashboard/DashboardView.vue 'dashboard/overview'
+ *       （页内的「年份 / 科目层级」两个过滤也属于上面说的「页内动作」：
+ *        换年不换路由，整页不重挂，所以这一页必须自己接守卫）
  *
  * **依赖 MainLayout 的 viewKey 整页重挂兜底（没接这份守卫）**：
  *   账套 / 期间一变，viewKey（`${route.name}-${store.bookId}-${scope}-${refreshKey}`）

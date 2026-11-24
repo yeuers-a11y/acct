@@ -77,7 +77,12 @@ t('切回前台只重取只读页：编辑页里没保存的输入不能被扔�
   // **明细账不在名单里**（用户 2026-11-23）：那一页进页面用本地副本、
   // 不发请求，「切回前台就重取」等于把它变回每次进页面都刷一遍 ——
   // 正是用户点名要改掉的毛病。要最新数据就点顶栏那个刷新按钮。
-  assert.deepEqual(names, ['audit', 'balance', 'general-ledger', 'vouchers'])
+  //
+  // **工作台在名单里**（2026-11-24）：那一屏是收支与利润的业务数，
+  // 进页面就发请求，切回前台没道理让它留着旧数 —— 与「业务数据不许
+  // 显示过期内容」那条一致。
+  assert.deepEqual(names,
+    ['audit', 'balance', 'dashboard', 'general-ledger', 'vouchers'])
   assert.match(LAYOUT, /addEventListener\('focus', onWindowFocus\)/)
   // 这个入口仍然只重取只读页（授权重取是附带的，不重挂任何页面）。
   assert.match(LAYOUT, /function onWindowFocus\(\) \{[\s\S]*?refreshReadOnlyRoute\(\)/)

@@ -34,6 +34,7 @@ from sqlalchemy.orm import Session
 from app.accounting.organize import CASH_SUBJECT_PREFIXES, cash_flow_kind
 from app.core.config import settings
 from app.core.money import money_str as _money_str
+from app.ledger.engine import orient as _orient
 from app.models import Book, Period, Subject, Voucher
 
 #: 科目类别的中文映射。**以 ``api/subjects.py`` 为准** —— 那是界面上显示的
@@ -355,6 +356,10 @@ def build_income_lookup(db: Session, book_id: int):
 def orient(signed: Decimal, *, credit_natural: bool) -> Decimal:
     """按科目自然方向取正数：收入类（自然方向贷）取正。
 
+    **规则本身住在 ``app/ledger/engine.py::orient``** —— 报表求值器、
+    MCP 与界面侧共用同一份。判错一次，收入和费用就**互换**了，
+    而数字看着仍然合理，所以这一条不能各写一份。
+
     与 ``reports/evaluate.py`` 的 ``_orient`` **同一个规则**：
     ``subject.direction == "CREDIT"`` ⇒ ``-signed``。
 
@@ -362,7 +367,7 @@ def orient(signed: Decimal, *, credit_natural: bool) -> Decimal:
     按**符号**判定（早期版本按科目自然方向判，导致「短期借款 −1000 显示成
     借 1000」）。本模块不复刻那个缺陷。
     """
-    return -signed if credit_natural else signed
+    return _orient(signed, credit_natural=credit_natural)
 
 
 # --------------------------------------------------------------------- 日期

@@ -90,7 +90,8 @@ t('管理员侧栏是 20 项（整理凭证 / 凭证导入 标了 hidden 不进�
   // 20 = 19 + 「流水对账」（2026-10-27，与发票导入同级的独立功能）。
   // 21 = 20 + 「批量打印」（2026-11-21，期末结账之后）。
   // 20 = 21 − 「插件管理」（2026-11-22 撤掉插件平台，菜单项一并没了）。
-  assert.equal(names.length, 20, `实际 ${names.length}`)
+  // 21 = 20 + 「工作台」（2026-11-24，账簿报表模块的落地页）。
+  assert.equal(names.length, 21, `实际 ${names.length}`)
   assert.ok(names.includes('mfa-settings'), '二次验证设置页没进侧栏')
   assert.ok(!names.includes('voucher-organize'), '整理凭证又冒进侧栏了')
   assert.ok(!names.includes('voucher-import'), '凭证导入又冒进侧栏了')
@@ -142,10 +143,12 @@ t('每个模块的落地页都在自己的可见菜单里', () => {
     assert.ok(m.items.some(i => i.name === land), `${m.key} 的落地页 ${land} 不在菜单里`)
   }
 })
-t('点顶部模块落到指定页：凭证→凭证、账簿报表→明细账、基础资料→账套管理', () => {
+t('点顶部模块落到指定页：凭证→凭证、账簿报表→工作台、基础资料→账套管理', () => {
   const find = (key) => visibleNav(true).find(m => m.key === key)
   assert.equal(landingOf(find('voucher')), 'vouchers')
-  assert.equal(landingOf(find('ledger')), 'detail-ledger')
+  // 账簿报表模块的落地页是**工作台**（2026-11-24）：那一模块是「看数」，
+  // 工作台是看数的那一屏总览，明细账、总账、报表是它的展开。
+  assert.equal(landingOf(find('ledger')), 'dashboard')
   assert.equal(landingOf(find('master')), 'books')
 })
 t('没写 landing 的模块取第一项（系统管理 → 操作日志）', () => {
@@ -167,8 +170,8 @@ t('顶到前面只动落地页，其余项的相对顺序不变', () => {
   const raw = NAV.find(m => m.key === 'ledger')
   const shown = visibleNav(true).find(m => m.key === 'ledger')
   const rest = shown.items.slice(1).map(i => i.name)
-  assert.equal(shown.items[0].name, 'detail-ledger', '明细账是账簿报表的落地页')
-  assert.deepEqual(rest, raw.items.filter(i => i.name !== 'detail-ledger').map(i => i.name),
+  assert.equal(shown.items[0].name, 'dashboard', '工作台是账簿报表的落地页')
+  assert.deepEqual(rest, raw.items.filter(i => i.name !== 'dashboard').map(i => i.name),
     '科目余额表 / 总账 / 报表 的先后不该被顶栏调整打乱')
 })
 t('落地页被过滤掉时退到第一项，且那一项就在第一位', () => {

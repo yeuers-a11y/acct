@@ -341,7 +341,7 @@ const refreshing = ref(false)
 // 本地副本；「切回前台就重取」等于把它变回每次进页面都刷一遍 —— 那正是
 // 用户点名要改掉的毛病。要最新数据就点顶栏那个刷新按钮。
 const REFRESH_ON_RETURN_ROUTES = new Set([
-  'vouchers', 'balance', 'general-ledger', 'audit',
+  'vouchers', 'balance', 'general-ledger', 'audit', 'dashboard',
 ])
 let lastReturnRefresh = 0
 
@@ -620,6 +620,7 @@ onMounted(() => {
 //  它可能是正在编辑公式的设计模式）。端点还没上时轮询自己停掉，不刷错误。
 const READ_ONLY_VERSION_ROUTES = new Set([
   'vouchers', 'balance', 'general-ledger', 'detail-ledger', 'audit', 'reports', 'report-view',
+  'dashboard',
 ])
 useDataVersionWatch(() => store.bookId, {
   enabled: () => READ_ONLY_VERSION_ROUTES.has(route.name),
