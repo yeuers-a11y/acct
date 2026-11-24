@@ -10,7 +10,7 @@
  * 口径是**只看已记账**（与余额表、打印、导出一致），损益排除结转。
  * 构成固定按**二级科目** —— 一级往往只有一项占九成，看不出构成。
  */
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useSessionStore } from '@/stores/session'
 import { useLatestLoad } from '@/composables/useLatestLoad'
 import { useForegroundRefresh } from '@/composables/useForegroundRefresh'
@@ -126,6 +126,39 @@ const heroProfit = computed(() => {
   return { sign: n < 0 ? '-' : '', text: amt(Math.abs(n).toFixed(2)) }
 })
 
+/**
+ * 大数字必须**一行**装下。位数一多（-1,342,392.67 就已经占满近 280px 的卡片），
+ * 折行后「-」孤零零留在上一行，读起来像另一个数。放不下就缩字号，不折行 ——
+ * 这是金额，宁可字小一点，也不能换行或者截掉一位。
+ */
+const heroEl = ref(null)
+const HERO_FONT = 44 // 与 .hero-value 的 font-size 一致
+let heroRO = null
+
+function fitHero() {
+  const el = heroEl.value
+  if (!el) return
+  el.style.fontSize = '' // 先回到样式表里的 44px 再量
+  const need = el.scrollWidth
+  if (!el.clientWidth || need <= el.clientWidth) return
+  // 宽度与字号近似成正比，按比例缩一次就到位
+  el.style.fontSize = `${Math.floor(HERO_FONT * el.clientWidth / need)}px`
+}
+
+// 模板 ref 到位时量一次；卡片宽度会随窗口缩放、侧栏折叠变
+watch(heroEl, (el) => {
+  if (heroRO) { heroRO.disconnect(); heroRO = null }
+  if (!el) return
+  fitHero()
+  if (typeof ResizeObserver === 'undefined') return
+  heroRO = new ResizeObserver(fitHero)
+  heroRO.observe(el)
+}, { flush: 'post' })
+
+// 换账套/换月份换数，宽度不变但字长了
+watch(heroProfit, fitHero, { flush: 'post' })
+onBeforeUnmount(() => { if (heroRO) heroRO.disconnect() })
+
 /** 净利率：利润 ÷ 收入。后端没给就现算一次（只为了一个展示用的比值）。
  *
  *  **比值带符号**：-8.72% 与 8.72% 是两个数，去了负号就分不出盈亏。
@@ -203,7 +236,7 @@ const unpostedPl = computed(() => {
       <!-- Hero：这一屏的结论 -->
       <section class="card hero">
         <div class="eyebrow">本年累计利润</div>
-        <div class="hero-value" :class="profitClass(kpi?.ytd?.net)">
+        <div ref="heroEl" class="hero-value" :class="profitClass(kpi?.ytd?.net)">
           <span class="hero-sign">{{ heroProfit.sign }}</span>{{ heroProfit.text }}
         </div>
         <div class="hero-row">
@@ -439,7 +472,8 @@ const unpostedPl = computed(() => {
   letter-spacing: -.01em; color: var(--ink);
   /* 大数字用**比例数字**：tabular 会让 121 显得松 */
   font-variant-numeric: proportional-nums;
-  word-break: break-all;
+  /* 金额不折行：放不下时由 fitHero() 缩字号（见 script） */
+  white-space: nowrap;
 }
 /* 负号跟数字同色：亏的钱一眼要看出来，不能是灰的 */
 .hero-sign { font-weight: 600; }
