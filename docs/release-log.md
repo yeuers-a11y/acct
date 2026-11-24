@@ -12,6 +12,119 @@
 
 ---
 
+## 2026-11-24 · 生产机 43.138.178.174（用户看得见的每条提示都留一行日志）`1a3539c` + `50ea5fd`
+
+**上的是什么**：宿主整包，**分两趟**。线上被替换的那一版是 `51dc3a5`。
+
+| 趟 | 版本 | 时刻 | 内容 |
+| --- | --- | --- | --- |
+| 一 | `1a3539c` | 18:25 | 提示留痕本体：12 个文件、+1013/−6 |
+| 二 | `50ea5fd` | 18:41 | 时间戳补丁：3 个文件、+56/−0（外带并发会话的 `9ff1262`） |
+
+**第一趟要解决的事**：用户反馈「使用过程中莫名其妙弹警告：会计期间不存在、
+科目不存在之类的警告，但完全没影响使用」。查下来这两句走的是同一条路 ——
+后端按规矩 4xx 拒绝 → 前端拦截器弹成一条红字 → 页面保住旧数据、下一次
+自动重取即恢复。而**这条路以前一条痕迹都不留**：不在审计表（审计表答的是
+「谁改了什么」），也不在应用日志里 —— 下次再遇到只能靠回忆「上次好像也弹过
+一句什么」。
+
+现在每一条用户看得见的提示都记一行固定格式的 `用户提示 …`，行里有**用户
+当时看到的那句话**与**请求号**（与响应头 `X-Request-ID` 同一个串，用户截图里
+那串字符能直接对上）。后端在三个异常处理器（HTTPException / Starlette 4xx /
+422）收口，一处覆盖全部业务拒绝，响应体一个字节没改；前端在 `main.js`
+挂载前包一层 `ElMessage.warning/error/info`，一处覆盖 130 多个调用点，
+本地生成的那句话经 `POST /api/warnings` 送上来（只写日志、不碰数据库，
+所以只读账号也能报；写入前洗掉换行与控制字符，防在日志里伪造整行记录）。
+
+**第二趟要解决的事**：第一趟部署上去之后才发现 —— **整份 `api.err.log`
+一行都没有时间戳**（`grep -c '^2026-'` 是 0）。留痕行的价值恰恰在「什么时候
+发生的」，没有时间戳，下次复现了只能猜。
+
+根因不在本项目：`logging.basicConfig` 只在「root 一个 handler 都没有」时
+才按 `format` 建 handler；root 上已经有 handler 时它是**空操作**（只应用
+level）。而 root 上那个 handler 是**别人装的** —— MCP SDK 的
+`configure_logging()`（`mcp/server/mcpserver/utilities/logging.py`）调了
+`basicConfig(format="%(message)s", handlers=[...])`，它发生在 `app.main` 的
+import 链里、**早于** `configure_logging()`。于是我们写的 format 从来没
+生效过（`main.py` 那段 docstring 早就写下了这个坑，但当时的补救只补了
+level，没补 format）。现在把格式**钉到 root 已有的每一个 handler** 上。
+
+影响面：生产上**所有**应用日志行都多了「时间 级别 [logger]」前缀。日志落点
+与轮转策略不变（仍是 stderr → `api.err.log`，按天轮转留 7 份），也没有任何
+脚本按行首解析这个文件（grep 过：只有人工 tail 与 grep）。
+
+**顺带上线的**：`9ff1262`（另一个会话提交的数据看板 Hero 大数字一行显示，
+前端 2 个文件）—— 它在 `50ea5fd` 的父提交上，本趟一并带上了。
+
+### 闸门
+
+| 闸门 | 结果 | 说明 |
+| --- | --- | --- |
+| 后端全量 pytest | **4674 passed / 24 skipped / 0 failed** | 338.62 秒，退出码 0（`PLUGIN_ENABLED=false -n 2 -o addopts=""`）。含新增 `test_warn_log.py` 8 条 |
+| 前端 `node --test tests/*.test.mjs` | **328 passed / 0 failed** | 含并发会话新增的 `dashboard_hero_fit.test.mjs` |
+| 前端 `npm run check` | **283 个文件通过** | |
+| 前端 `VITE_BASE=https://cdn.xins.live/ npm run build` | **通过** | brotli 预压缩 172 个文件，2324 KB → 681 KB |
+| 文档四闸 | **通过** | `ARCHITECTURE.md` 逐字未变；目录与段号引用全解，`archdoc-refs.test.mjs` 7 passed |
+| `deploy/tests/test_deploy.sh` 沙箱演练 | **通过**（365 / 0） | `deploy/` 逐字未变，`deploy.sh` 自校验仍是 `2bd107299862` |
+| `tools/check-artifact-clean.py` | **通过**（后端 405 / deploy 42 / 前端 352 个成员） | |
+| `sha256sum --check` | 本地 3 个 OK；目标机再校验 3 个 OK（两趟各一次） | |
+| **GitHub Actions** | **没跑成** | 账户付费/额度问题，所有 job 未启动（`The job was not started because recent account payments have failed`）。所以走「本地出产物 → scp 投放」那条路 |
+| `docker` | **未跑** | 离线环境装不了依赖 |
+
+### 投放与发布
+
+产物在**已提交的树**上出（`git archive <sha>`，不是工作树）—— 这一趟工作树
+里同时有另一个会话的未提交改动，直接打包会把它带进生产。
+
+两趟都是：五个文件投放 `/root/cwq-release-<sha12>/artifact/`，发布脚本从
+产物里取（`tar -xzf cwq-deploy-<sha12>.tar.gz`），四个参数一次给全
+（`APP_DIR` / `BACKUP_DIR` / `ARTIFACT_DIR` /
+`CWQ_DEPLOY_ALLOW_NONSTANDARD_APP_DIR=1`），`setsid` 脱离 SSH 会话，
+**两趟都是一次过**（退出码 0）。
+
+| 时刻 | 事件（第一趟 `1a3539c`） |
+| --- | --- |
+| 18:25:27 | 产物校验和通过、版本 `1a3539c246e8`、发布脚本与产物同版（`2bd107299862`） |
+| 18:25:33 | 锁文件与现网一致 —— 依赖不变，venv 未改写 |
+| 18:25:34 | 数据库已备份（251,219 行） |
+| 18:25:37 | `schema 版本：0064_report_baseline_template (head)`（与迁移前相同 ⇒ 迁移是空操作，库没动）；启动预检通过；socket 判定四项全过 |
+| 18:25:38 | 代码已切到 `1a3539c246e8`；运行时配置装配（API 基址=/api 静态基址=https://cdn.xins.live/） |
+| 18:25:42 | 静态资源上传 OSS `oss://cdn-acct/`（174 个文件，上传 99 个、跳过 75 个已存在）；边缘缓存带 Origin 校正：174 个带 ACAO，0 个缺 |
+| 18:25:57 | 前端产物切到 `dist-1a3539c246e8-20261124-182527` |
+| 18:26:02 | `/api/health` 应答；前端可达性检查通过（线上跑的就是这一版） |
+| 18:26:04 | 发布后体检：定时备份已启用、备份产物非空、看门狗已启用、logrotate 已装、journald 上限已装、`TRUSTED_PROXIES` 已配置 |
+
+### 发布后核验
+
+| 检查 | 结果 |
+| --- | --- |
+| `systemctl is-active cwq-api` / `/api/health` | `active`（18:41:14 重启）/ `{"ok":true,"service":"cwq-accounting","env":"prod"}` |
+| `runtime-config.js` 的 `version` | `50ea5fd7cbd8` |
+| 入口 `index-DVur_Hj8.js`（CDN） | **sha256 与本地构建逐字节一致**（`827b77b5…`），`200`、335,924 字节 |
+| `frontend/dist` 指向 | `releases/dist-50ea5fd7cbd8-20261124-184048` |
+| **提示留痕真的在写** | 触发一次 404 与一次前端上报，`api.err.log` 里各多一行：<br>`2026-11-24 18:41:28,679 WARNING [cwq] 用户提示 类型=接口拒绝 来源=后端 请求号=6a0e3e59de06485d 场景="GET /api/nope-nope" 说明="Not Found" 触发="HTTP 404"`<br>`2026-11-24 18:41:28,882 WARNING [cwq] 用户提示 类型=前端提示 来源=前端 来源地址=223.104.53.80 页面=#/ledger 账套=1 说明=发布后自检：科目不存在` |
+| 日志里带时间戳的行数 | **46**（修之前是 **0**） |
+| 发版后新 Traceback | **0**（最后 400 行里 0 条） |
+| 线上代码 | `app/api/warnings.py` 在位；`warnlog.py` 里 `用户提示` 4 处 |
+
+### 已知问题 / 待办
+
+1. **已打开着的浏览器窗口要刷新一次** —— 旧 chunk 会 404。
+2. **页面内联渲染的提示不留痕**（发票解析/重复提示、对账单的 `notes[]`、
+   科目停用原因）—— 它们不是「弹出来的」，分散在各组件里，没有统一出口。
+   清单写在 `deploy/tuning.md` 第十二节末尾。
+3. **MCP 通道的工具错误回执不进这个日志** —— 它显示在 AI 对话里，对话本身
+   即留痕。
+4. **旧日志行没有时间戳** —— 时间戳补丁之前写下的行（`api.err.log` 里
+   18:41 之前那些）仍是老格式，按文件顺序能定位，但按时间排要靠日志轮转
+   的日界。
+5. **`docker` 闸门本次未跑**（离线环境装不了依赖）。
+6. **GitHub Actions 这条备份链路暂时不可用**（账户付费/额度）—— 产物只能
+   本地出。本地出产物的闸门在 `deploy/target-host.md` 第三节，写得比 CI 那条
+   细，但 CI 的 `build-artifacts` job 仍是「产物唯一来源」的原始设计。
+
+---
+
 ## 2026-11-24 · 生产机 43.138.178.174（迷你柱各年从 1 月起算、最多六年）`51dc3a5`
 
 **上的是什么**：宿主整包，HEAD `51dc3a5`（线上被替换的那一版是 `93aec0e`）。
