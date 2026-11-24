@@ -1063,6 +1063,17 @@ findmnt --verify --verbose | grep -A1 swapfile   # 要看到 "FS type is swap"
 | 为什么是 err.log 而不是 api.log | `main.py::configure_logging` 把 `cwq` 这个 logger 的输出接到 **stderr**；unit 里 `StandardError=append:…/api.err.log` |
 | 保留 | logrotate `daily` + `size 50M` + `rotate 7` → **留 7 天**（`deploy/logrotate/cwq-api`） |
 | 标记 | 每行都含固定标记 `用户提示` —— grep 它就能把所有提示捞出来 |
+| 时间 | 行首的 `%(asctime)s`（**本地时区**）—— 2026-11-24 之前生产日志**一行都没有时间戳**（见下面那条注） |
+
+> **为什么以前没有时间戳**（2026-11-24 实测）：`logging.basicConfig` 只在
+> 「root 一个 handler 都没有」时才按 `format` 建 handler；root 上已经有
+> handler 时它是空操作（只应用 level）。而 root 上那个 handler 是
+> **MCP SDK 装的** —— `mcp/server/mcpserver/utilities/logging.py` 调了
+> `basicConfig(format="%(message)s", handlers=[...])`，它发生在 `app.main`
+> 的 import 链里、早于 `configure_logging()`。于是我们写的 format 从来
+> 没生效过，`api.err.log` 里 `grep -c '^2026-'` 是 **0**。
+> 已修：`configure_logging()` 现在把格式**钉到 root 已有的每一个 handler**
+> 上（`backend/app/main.py`），并有一个用例守着这件事。
 
 > `journalctl -u cwq-api` **看不到这些行**：应用不写 journal，
 > 写的是自己的文件（见 `deploy/target-host.md` 第十一节那段实测）。

@@ -56,6 +56,24 @@ def configure_logging() -> None:
     )
     logging.getLogger().setLevel(settings.log_level)
 
+    # **再把格式钉到 root 已有的每一个 handler 上。**
+    #
+    # ``basicConfig`` 只在「root 一个 handler 都没有」时才按 ``format`` 建
+    # handler；root 上已经有 handler 时它是**空操作**（只应用 level）。
+    # 而本项目里 root 的那个 handler 是**别人装的**：MCP SDK 的
+    # ``configure_logging()`` 调 ``basicConfig(format="%(message)s",
+    # handlers=[...])``（``mcp/server/mcpserver/utilities/logging.py``），
+    # 它发生在 ``app.main`` 的 import 链里、**早于本函数** ——
+    # 于是这里的 format 从来没生效过。
+    #
+    # **后果（实测于 2026-11-24 的生产机）**：``api.err.log`` 里
+    # **一行都没有时间戳**（``grep -c '^2026-'`` 是 0），整份日志没法按
+    # 时间排。而「用户提示」这类留痕行的价值恰恰在于「什么时候发生的」——
+    # 没有时间戳，下次复现了只能猜。
+    fmt = logging.Formatter("%(asctime)s %(levelname)s [%(name)s] %(message)s")
+    for handler in logging.getLogger().handlers:
+        handler.setFormatter(fmt)
+
 
 configure_logging()
 

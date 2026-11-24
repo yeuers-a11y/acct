@@ -148,3 +148,30 @@ def test_一分钟超过上限只记一条汇总(client, caplog, monkeypatch):
     lines = _notice_lines(caplog)
     assert any("限流汇总" in l for l in lines), (
         "被限流挡下的条数没人知道 —— 那就是「提示不见了也不知道去哪了」")
+
+
+def test_每行日志都带时间戳_不然留痕行没有用():
+    """**回归**：生产上整份 api.err.log 一行都没有时间戳。
+
+    根因不在本项目：``logging.basicConfig`` 只在「root 一个 handler 都
+    没有」时才按 ``format`` 建 handler；而 MCP SDK 的
+    ``configure_logging()`` 早一步给 root 装了一个 ``%(message)s`` 的
+    handler，于是我们的 format 从来没生效 —— 实测生产日志
+    ``grep -c '^2026-'`` 是 0。
+
+    留痕行的价值恰恰在「什么时候发生的」，所以这里钉住：root 上**每一个**
+    handler 都得带时间戳。
+    """
+    from app.main import configure_logging
+
+    root = logging.getLogger()
+    # 造一个「别人装的」handler，模拟 MCP SDK 抢先装的情况
+    intruder = logging.StreamHandler()
+    intruder.setFormatter(logging.Formatter("%(message)s"))
+    root.addHandler(intruder)
+    try:
+        configure_logging()
+        fmt = getattr(intruder.formatter, "_fmt", "") or ""
+        assert "asctime" in fmt, f"日志格式没钉住，这一行不带时间戳：{fmt!r}"
+    finally:
+        root.removeHandler(intruder)
