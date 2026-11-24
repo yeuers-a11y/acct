@@ -12,6 +12,105 @@
 
 ---
 
+## 2026-11-24 · 生产机 43.138.178.174（数据看板：整屏跟顶栏月份走）`93aec0e`
+
+**上的是什么**：宿主整包，HEAD `93aec0e`（线上被替换的那一版是 `a2095a4`）。
+16 个文件、+777/−113：后端 `accounting/dashboard.py`（新增 `span_label`、
+`period_of`，`breakdown` / `yearly_net` 加 `through_month`，`yearly_net` 改
+返回 `{from_month, rows}`）、`api/dashboard.py`（新增 `period` 参数），前端
+`views/dashboard/DashboardView.vue`、两张图（`TrendChart` / `NetBars`）、
+`utils/format.js`（`cnPeriod`）、`MainLayout.vue`、`router/nav.js`、
+`router/index.js`，外加测试与三条探针。**`deploy/` 逐字未变**
+（`deploy.sh` 自校验仍是 `2bd107299862`）。入口散列 `index-Jp-7hUDP.js`
+（上一版是 `index-DsqCFcdj.js`），看板 chunk `DashboardView-B8D7lIhY.js`。
+
+**这一趟要解决的事**：用户 2026-11-24 连着提了十来条，都围绕一件事 ——
+**选了哪个月，这一屏就该是那个月的数；写出来的区间必须是真参与计算的那一段**。
+改完后：Hero 累计利润、四张 KPI 卡、收入/费用构成、资产负债跟顶栏月份走；
+逐月趋势、月度利润、数据表**保持整年**（用户圈出来说这两块别动）。
+
+口径上同时收的六处（都是「数看着对、话是错的」）：选中月没记账时「截至/期末/
+构成字幕」写实际有数的那个月；累计同比必须与累计金额同一批月份（上年缺一个月
+就不给百分比，卡片上写「同比缺 2025年5月」）；区间按实际比过的月份写（跳号
+写成「2026年3月、5月」）；环比写出基期月份、1 月跨年；五年迷你柱各年从同一
+个开始月算（本机 2024-03 起账的那本，图注从「各年 1-10 月」改成「各年 3-10
+月」）；期间号在页面上统一成年月汉字（图表浮层原来还是 `2026-10`）。
+
+顺带两件（同一天提的）：「工作台」改名「数据看板」；点顶部「账簿报表」模块
+**已经在模块里也回落地页**（在明细账上点它原先毫无反应）。
+
+### 闸门
+
+| 闸门 | 结果 | 说明 |
+| --- | --- | --- |
+| 前端 `node --test tests/*.test.mjs` | **326 passed / 0 failed** | 含新增 `dashboard_period.test.mjs`（8 条源码级断言）；`nav_tabs` 补一条「已经在模块里点顶部模块名也回落地页」 |
+| 前端 `npm run check` | **280 个文件通过** | |
+| 前端 `VITE_BASE=https://cdn.xins.live/ npm run build` | **通过** | brotli 预压缩 172 个文件，2322 KB → 680 KB |
+| 三条浏览器探针（`dash_verify` / `dash_tooltip` / `dash_noposted`） | **全过** | 控制台无错误；浮层、数据表、图注逐期一致 |
+| 后端全量 pytest | **4663 passed / 24 skipped / 1 failed** | 失败的是 `test_scheduler.py::test_claim_lease_retry_reuses_same_occurrence`，**与本次改动无关**：在 HEAD 的干净 worktree 上同样失败，隔几分钟重跑又通过（间歇失败）。工作台的用例 `test_dashboard_caliber.py` **30 passed** |
+| 文档四闸 | **未跑** | 未动 `ARCHITECTURE.md`（除本条流水） |
+| `deploy/tests/test_deploy.sh` 沙箱演练 | **未跑** | `deploy/` 逐字未变 |
+| `tools/check-artifact-clean.py` | **通过**（后端 403 / deploy 42 / 前端 352 个成员） | |
+| `sha256sum --check` | 本地 3 个 OK；目标机再校验 3 个 OK | |
+| `docker` | **未跑** | 离线环境装不了依赖 |
+
+### 投放与发布
+
+本地出产物（`COPYFILE_DISABLE=1`），五个文件投放
+`/root/cwq-release-93aec0e70c88/artifact/`，发布脚本从产物里取
+（`tar -xzf cwq-deploy-93aec0e70c88.tar.gz -C /root/cwq-release-93aec0e70c88/`）。
+
+**第一次起跑空转了一次**：只给了 `ARTIFACT_DIR`，没给 `APP_DIR` —— 脚本在
+第 1 步就 `cd: /opt/cwq: No such file or directory`（退出码 1），
+**没动代码、没动库、没切产物**。按 `deploy/target-host.md`「参数一个都不能少」
+补齐 `APP_DIR` / `BACKUP_DIR` / `CWQ_DEPLOY_ALLOW_NONSTANDARD_APP_DIR=1`
+后重跑，一次过。
+
+| 时刻 | 事件 |
+| --- | --- |
+| 14:29:31 | 第一次起跑，缺 `APP_DIR` → 退出码 1，现网未受影响 |
+| 14:30:16 | 正式起跑；目标机复核三个归档 OK、产物版本 `93aec0e70c88`、发布脚本与产物同版 |
+| 14:30:20 | 运行时依赖按 `requirements.lock` 装完；数据库已备份（250,794 行） |
+| 14:30:24 | `schema 版本：0064_report_baseline_template (head)`（与迁移前相同 ⇒ 迁移是空操作，库没动）；启动预检通过；socket 判定四项全过 |
+| 14:30:25 | 代码切到 `93aec0e70c88`；静态资源按哈希增量上传 OSS、边缘缓存按 Origin 重填 |
+| 14:30:43 | 前端 `dist -> releases/dist-93aec0e70c88-20261124-143016` |
+| 14:30:48 | `/api/health` 应答；前端在服务且版本对账通过 |
+| 14:30:51 | 7/7 发布后体检通过，**退出码 0，发布完成**（全程约 36 秒） |
+
+日志 `/root/deploy-93aec0e70c88.log`，退出码 `/root/deploy-93aec0e70c88.exit`（= **0**）。
+
+### 发布后核验（生产，只读）
+
+| 检查 | 结果 |
+| --- | --- |
+| `runtime-config.js` 的 `version` | `93aec0e70c88` |
+| 看板 chunk `DashboardView-B8D7lIhY.js`（CDN） | **sha256 与本地构建一致**（`a03ed2d2…`），`200`、24,304 字节 |
+| 入口 `index-Jp-7hUDP.js` | **sha256 与本地构建一致**（`a587f640…`），`200`、334,729 字节 |
+| `systemctl is-active cwq-api` / `/api/health` | `active` / `{"ok":true,"service":"cwq-accounting","env":"prod"}` |
+| `frontend/dist` 指向 | `releases/dist-93aec0e70c88-20261124-143016` |
+
+**没做的核验**：没有在生产页面上用浏览器登录点一遍（自动模式的登录分类器挡着，
+见 memory `browser-demo-login-blocked`）。替代证据是**字节一致性** ——
+线上 chunk 与本地跑过三条探针的那份构建逐字节相同。
+
+### 已知问题 / 待办
+
+1. **已打开着的浏览器窗口要刷新一次** —— 旧 chunk 会 404。
+2. **`SHA256SUMS` 现在只覆盖本次三个归档**：`sha256sum ./*.tar.gz` 会把
+   `dist-artifacts/` 里的历史归档一起写进去，目标机 `--check` 就会报
+   「12 个文件读不到」。本次把旧的三套挪到 `dist-artifacts/_old/` 之后重生成。
+   以后要么每次清干净、要么就地只对本次三个文件算。
+3. **既有的间歇失败**：`test_scheduler.py::test_claim_lease_retry_reuses_same_occurrence`
+   （与本次无关，已证）。它让「全量绿」目前拿不到，值得单独查一次。
+4. **没有一张已记账凭证的月份**（整年到选中月都没数据）仍把选中月写进
+   「截至 / 期末」。金额等于期初、不算错数，但那句话没提醒「这里没有数据」——
+   要改得动资产负债卡的显隐，本次没做。
+5. 从 `ef48bcf` 起留的待办仍在：**数据看板这一页的架构说明还没进
+   `ARCHITECTURE.md`**。
+6. **`docker` 闸门本次未跑**（离线环境装不了依赖）。
+
+---
+
 ## 2026-11-24 · 生产机 43.138.178.174（工作台图表：1 用户单位 = 1 CSS 像素）`a2095a4`
 
 **上的是什么**：宿主整包，HEAD `a2095a4`（线上被替换的那一版是 `67c0ceb`）。
