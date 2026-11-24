@@ -46,7 +46,14 @@ class _SMTP服务器:
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.sock.bind(("127.0.0.1", 0))
-        self.sock.listen(4)
+        # **backlog 要给够。** 这个服务器是「并发常驻」的：前一条用例残留的
+        # 通知线程、别的用例里的二次验证邮件，都可能**同时**连上来。backlog
+        # 就是内核的待接队列长度 —— 排不下的连接会被**直接 RST 掉**（客户端
+        # 报 Connection reset by peer，连欢迎语都收不到）。
+        # 实测（macOS，10 个客户端同时发起）：backlog=4 时只接住 5 个、
+        # 5 个被拒；backlog=128 时 20 个同时来一个不丢。
+        # 队列长度只是个上限值，不要在这里省。
+        self.sock.listen(128)
         # **accept 必须带超时。**
         #
         # 理由是"把这个服务器掐掉"这件事在两个平台上的行为不一样：
