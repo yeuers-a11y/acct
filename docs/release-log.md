@@ -12,6 +12,100 @@
 
 ---
 
+## 2026-11-24 · 生产机 43.138.178.174（迷你柱各年从 1 月起算、最多六年）`51dc3a5`
+
+**上的是什么**：宿主整包，HEAD `51dc3a5`（线上被替换的那一版是 `93aec0e`）。
+5 个文件、+48/−48：`accounting/dashboard.py`（`yearly_net` 去掉跨年起月对齐、
+直接返回行列表）、`api/dashboard.py`（起月改 1 月、迷你柱五年→六年、删
+`years_net_from`）、`views/dashboard/DashboardView.vue`（图注改口、同比行语序）、
+外加上面两个的测试。**`deploy/` 逐字未变**（`deploy.sh` 自校验仍是
+`2bd107299862`）。入口散列 `index-rWY2D0EG.js`（上一版 `index-Jp-7hUDP.js`），
+看板 chunk `DashboardView-CqVGYquE.js`（上一版 `DashboardView-B8D7lIhY.js`）。
+
+**这一趟要解决的事**：上一版把迷你柱的**起月跨年对齐**到账套的启用月 ——
+本机那本 2024-03 起账的账，2025、2026 年都被拖到 3 月才算，**1、2 月被永久
+剔掉**，而且越早起的账越往后每年少两个月，图上完全看不出来。现在各年从
+自己的 1 月起算，首年从启用月起、缺的月份按 0 计。同一本账实测：2025 年净额
+44,453.29 → **108,365.57**，2026 年 33,777.77 → **99,991.14**。
+
+顺带三处（用户同一天提的）：迷你柱**最多六年**（原五年，六年是这张小图还能
+看清的宽度上限）；Hero 同比行改成「2026年1-10月 对 2025年同期 **-7.73%**」、
+两张累计卡改成「截至 2026年10月 **同比 -7.03%**」，先说跟谁比、再说差多少，
+与本期卡「环比 2026年9月 …」一个语序。
+
+### 闸门
+
+| 闸门 | 结果 | 说明 |
+| --- | --- | --- |
+| 后端全量 pytest | **4665 passed / 24 skipped / 0 failed** | 356.69 秒，退出码 0。上一版偶发的 `test_scheduler.py::test_claim_lease_retry_reuses_same_occurrence` 这一轮**没有复现** |
+| 后端 `test_dashboard_caliber.py` | **31 passed** | 新增「最多六年」；「迷你柱」那条改成「各年从自己的 1 月起算」，并把夹具 `_book_since` 扩成能铺到任意年份 |
+| 前端 `node --test tests/*.test.mjs` | **326 passed / 0 failed** | `dashboard_period.test.mjs` 9 条（新增：图注一律说 1 月起、不许再用各年共同的起月） |
+| 前端 `npm run check` | **280 个文件通过** | |
+| 前端 `VITE_BASE=https://cdn.xins.live/ npm run build` | **通过** | brotli 预压缩 173 个文件，2322 KB → 680 KB |
+| 三条浏览器探针（`dash_verify` / `dash_tooltip` / `dash_noposted`） | **全过** | 控制台无错误；浮层与数据表逐期一致；没凭证的月份仍是「—」+标记 |
+| 文档四闸 | **通过** | `ARCHITECTURE.md` 逐字未变（`regroup` 后无 diff）；目录与段号引用全解，`archdoc-refs.test.mjs` 7 passed |
+| `deploy/tests/test_deploy.sh` 沙箱演练 | **通过**（365 / 0） | `deploy/` 逐字未变，演练照样跑了一遍 |
+| `tools/check-artifact-clean.py` | **通过**（后端 403 / deploy 42 / 前端 353 个成员） | |
+| `sha256sum --check` | 本地 3 个 OK；目标机再校验 3 个 OK | |
+| `docker` | **未跑** | 离线环境装不了依赖 |
+
+### 投放与发布
+
+产物这次放在 `dist-artifacts/release-51dc3a593ff5/`（上一版是把五个文件平铺在
+`dist-artifacts/` 里，`SHA256SUMS` 的 glob 会把历史归档一起卷进来 —— 上一版
+就是栽在这上面，见该条已知问题 2）。改成按版本建目录之后，`sha256sum ./*.tar.gz`
+天然只覆盖本次三个文件。
+
+五个文件投放 `/root/cwq-release-51dc3a593ff5/artifact/`，发布脚本从产物里取
+（`tar -xzf cwq-deploy-51dc3a593ff5.tar.gz -C /root/cwq-release-51dc3a593ff5/`）。
+四个参数一次给全（`APP_DIR` / `BACKUP_DIR` / `ARTIFACT_DIR` /
+`CWQ_DEPLOY_ALLOW_NONSTANDARD_APP_DIR=1`），`setsid` 脱离 SSH 会话，
+**一次过**。
+
+| 时刻 | 事件 |
+| --- | --- |
+| 14:57:59 | 目标机复核三个归档 OK、产物版本 `51dc3a593ff5`、发布脚本与产物同版（`2bd107299862`） |
+| 14:58:05 | 锁文件与现网一致 —— 依赖不变，venv 未改写 |
+| 14:58:06 | 数据库已备份（250,794 行） |
+| 14:58:09 | `schema 版本：0064_report_baseline_template (head)`（与迁移前相同 ⇒ 迁移是空操作，库没动）；启动预检通过；socket 判定四项全过 |
+| 14:58:10 | 代码切到 `51dc3a593ff5`；174 个静态资源按哈希增量上传 OSS（跳过 74 个已存在的），边缘缓存按 Origin 重填 174 个全带 ACAO |
+| 14:58:26 | 前端 `dist -> releases/dist-51dc3a593ff5-20261124-145759` |
+| 14:58:31 | `/api/health` 应答；前端在服务且版本对账通过 |
+| 14:58:33 | 7/7 发布后体检通过，**退出码 0，发布完成**（全程约 36 秒） |
+
+日志 `/root/deploy-51dc3a593ff5.log`，退出码 `/root/deploy-51dc3a593ff5.exit`（= **0**）。
+
+### 发布后核验（生产，只读）
+
+| 检查 | 结果 |
+| --- | --- |
+| `runtime-config.js` 的 `version` | `51dc3a593ff5` |
+| 看板 chunk `DashboardView-CqVGYquE.js`（CDN） | **sha256 与本地构建一致**（`f4d55767…`），`200`、24,217 字节 |
+| 入口 `index-rWY2D0EG.js`（CDN） | **sha256 与本地构建一致**（`1f82eb93…`），`200`、334,729 字节 |
+| `systemctl is-active cwq-api` / `/api/health` | `active` / `{"ok":true,"service":"cwq-accounting","env":"prod"}` |
+| `frontend/dist` 指向 | `releases/dist-51dc3a593ff5-20261124-145759` |
+| 线上代码里的新逻辑 | `range(y - 5, y + 1)` 在 `api/dashboard.py:374`；`years_net_from` 全仓 0 处 |
+| 重启后日志 | `journalctl -p warning` 无条目；500/502/503 计 0 |
+
+**没做的核验**：没有在生产页面上用浏览器登录点一遍（自动模式的登录分类器挡着，
+见 memory `browser-demo-login-blocked`）。替代证据仍是**字节一致性** ——
+线上 chunk 与本地跑过探针的那份构建逐字节相同。
+
+### 已知问题 / 待办
+
+1. **已打开着的浏览器窗口要刷新一次** —— 旧 chunk 会 404。
+2. **迷你柱「六年」这条只有测试能证**：本机真实账套最多五年（租金/物业
+   2022–2026），页面上看不到第六根柱子。
+3. **既有的间歇失败**：`test_scheduler.py::test_claim_lease_retry_reuses_same_occurrence`
+   （与本次无关，上一版已证）。这一轮**没有复现**，全量是全绿的；但它随时会
+   回来，值得单独查一次。
+4. **没有一张已记账凭证的月份**（整年到选中月都没数据）仍把选中月写进
+   「截至 / 期末」—— 上一版留的，本次没动。
+5. **数据看板这一页的架构说明还没进 `ARCHITECTURE.md`** —— 从 `ef48bcf` 留到现在。
+6. **`docker` 闸门本次未跑**（离线环境装不了依赖）。
+
+---
+
 ## 2026-11-24 · 生产机 43.138.178.174（数据看板：整屏跟顶栏月份走）`93aec0e`
 
 **上的是什么**：宿主整包，HEAD `93aec0e`（线上被替换的那一版是 `a2095a4`）。
