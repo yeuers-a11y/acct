@@ -177,7 +177,7 @@ const rows = ref([])
 const total = ref(0)
 const query = reactive({
   invoice_no: '', counterparty: '', item: '', voucher_no: '', amount: null,
-  page: 1, page_size: 50,
+  page: 1, page_size: 20,   // 默认 20 条/页（用户 2026-11-24）：一屏看不完 50 行
 })
 
 const typeText = (v) => ({ INPUT: '进项', OUTPUT: '销项' }[v] || '未判断')

@@ -15,145 +15,160 @@
 
     <el-tabs v-model="tab" class="invoice-tabs">
       <el-tab-pane label="发票批次" name="batches">
-        <el-card shadow="never" class="invoice-config-card">
-          <template #header>
-            <div class="section-head">
-              <span>自动制证配置</span>
-              <span class="muted">税号判断进项/销项；兜底科目接住没命中规则的项目</span>
-            </div>
-          </template>
-          <!--
-            两列栅格，不是 inline 表单。inline 下标签宽度跟着文字走 ——
-            「本单位税号」五个字、「销项税额」四个字，两行的输入框起点就对不齐；
-            换行之后按钮又落在第二行飘着，整块看着是散的。固定 label-width 加
-            两列，输入框自然成一条线。
-          -->
-          <!--
-            标签一律四个字（单位税号 / 销项税额 / 进项贷方 / 销项借方 /
-            进项兜底 / 销项兜底），label-width 92 刚好装下 —— 六个字的
-            「进项兜底科目」会被挤成两行，标签和输入框的起点就错开了。
-          -->
-          <el-form :model="config" label-width="92px" class="invoice-config-form">
-            <el-row :gutter="'0 28'">
-              <el-col :xs="24" :sm="12">
-                <el-form-item label="单位税号">
-                  <el-input v-model="config.taxpayer_id" :disabled="!store.canWrite" placeholder="用于判断发票类型，多个用逗号隔开" />
-                </el-form-item>
-              </el-col>
-              <el-col :xs="24" :sm="12">
-                <el-form-item label="销项税额">
-                  <el-select v-model="config.output_tax_subject_id" :disabled="!store.canWrite" filterable clearable :persistent="false">
-                    <el-option v-for="s in subjects" :key="s.id" :label="subjectLabel(s)" :value="s.id" />
-                  </el-select>
-                </el-form-item>
-              </el-col>
-              <el-col :xs="24" :sm="12">
-                <el-form-item label="进项贷方">
-                  <el-select v-model="config.input_credit_subject_id" :disabled="!store.canWrite" filterable clearable :persistent="false">
-                    <el-option v-for="s in subjects" :key="s.id" :label="subjectLabel(s)" :value="s.id" />
-                  </el-select>
-                </el-form-item>
-              </el-col>
-              <el-col :xs="24" :sm="12">
-                <el-form-item label="销项借方">
-                  <el-select v-model="config.output_debit_subject_id" :disabled="!store.canWrite" filterable clearable :persistent="false">
-                    <el-option v-for="s in subjects" :key="s.id" :label="subjectLabel(s)" :value="s.id" />
-                  </el-select>
-                </el-form-item>
-              </el-col>
+        <!--
+          配置与上传并成一行两列（用户 2026-11-24）：上传那块只有「拖放 +
+          选文件夹 + 上传」三件事，占满整屏宽度看着空。左边宽一点：配置卡
+          里是 2 列 × 3 行表单，等宽会把输入框压得太窄。批次打开时上传卡
+          不在，配置卡独占整行。
+        -->
+        <el-row :gutter="14" class="invoice-top-row">
+          <el-col :xs="24" :md="batch ? 24 : 14">
+            <el-card shadow="never" class="invoice-config-card">
+              <template #header>
+                <div class="section-head">
+                  <span>自动制证配置</span>
+                  <span class="config-head-side">
+                    <!-- 自动保存的状态（用户 2026-11-24：去掉「保存配置」按钮，改成填完就存） -->
+                    <span v-if="configState.text" class="config-state" :class="configState.cls">{{ configState.text }}</span>
+                    <span class="muted">税号判断进项/销项；没命中规则的项目按进项借方、销项贷方兜底</span>
+                  </span>
+                </div>
+              </template>
               <!--
-                兜底科目：没命中任何科目规则的发票项目落到这里。
-                分进项/销项两个 —— 进项兜底记成本费用、销项兜底记收入，
-                混用必有一边记错。留空 = 不兜底（配不出来的项目仍然报错）。
+                两列栅格，不是 inline 表单。inline 下标签宽度跟着文字走 ——
+                「本单位税号」五个字、「销项税额」四个字，两行的输入框起点就对不齐；
+                换行之后按钮又落在第二行飘着，整块看着是散的。固定 label-width 加
+                两列，输入框自然成一条线。
               -->
-              <el-col :xs="24" :sm="12">
-                <el-form-item label="进项兜底">
-                  <el-select v-model="config.input_fallback_subject_id" :disabled="!store.canWrite" filterable clearable :persistent="false" placeholder="未配置则报错">
-                    <el-option v-for="s in subjects" :key="s.id" :label="subjectLabel(s)" :value="s.id" />
-                  </el-select>
-                </el-form-item>
-              </el-col>
-              <el-col :xs="24" :sm="12">
-                <el-form-item label="销项兜底">
-                  <el-select v-model="config.output_fallback_subject_id" :disabled="!store.canWrite" filterable clearable :persistent="false" placeholder="未配置则报错">
-                    <el-option v-for="s in subjects" :key="s.id" :label="subjectLabel(s)" :value="s.id" />
-                  </el-select>
-                </el-form-item>
-              </el-col>
-            </el-row>
-            <el-form-item>
-              <el-button type="primary" :disabled="!store.canWrite" :loading="savingConfig" @click="saveConfig">
-                <el-icon><Check /></el-icon>保存配置
-              </el-button>
-            </el-form-item>
-          </el-form>
-        </el-card>
+              <!--
+                标签一律四个字（单位税号 / 销项税额 / 进项贷方 / 销项借方 /
+                进项借方 / 销项贷方），label-width 92 刚好装下 —— 六个字的
+                「进项借方科目」会被挤成两行，标签和输入框的起点就错开了。
+              -->
+              <el-form :model="config" label-width="92px" class="invoice-config-form">
+                <el-row :gutter="'0 28'">
+                  <el-col :xs="24" :sm="12">
+                    <el-form-item label="单位税号">
+                      <el-input v-model="config.taxpayer_id" :disabled="!store.canWrite" placeholder="请填写" />
+                    </el-form-item>
+                  </el-col>
+                  <el-col :xs="24" :sm="12">
+                    <el-form-item label="销项税额">
+                      <el-select v-model="config.output_tax_subject_id" :disabled="!store.canWrite" filterable clearable :persistent="false">
+                        <el-option v-for="s in subjects" :key="s.id" :label="subjectLabel(s)" :value="s.id" />
+                      </el-select>
+                    </el-form-item>
+                  </el-col>
+                  <el-col :xs="24" :sm="12">
+                    <el-form-item label="进项贷方">
+                      <el-select v-model="config.input_credit_subject_id" :disabled="!store.canWrite" filterable clearable :persistent="false">
+                        <el-option v-for="s in subjects" :key="s.id" :label="subjectLabel(s)" :value="s.id" />
+                      </el-select>
+                    </el-form-item>
+                  </el-col>
+                  <el-col :xs="24" :sm="12">
+                    <el-form-item label="销项借方">
+                      <el-select v-model="config.output_debit_subject_id" :disabled="!store.canWrite" filterable clearable :persistent="false">
+                        <el-option v-for="s in subjects" :key="s.id" :label="subjectLabel(s)" :value="s.id" />
+                      </el-select>
+                    </el-form-item>
+                  </el-col>
+                  <!--
+                    兜底科目：没命中任何科目规则的发票项目落到这里。
+                    分进项/销项两个 —— 进项票的借方（成本费用）、销项票的贷方（收入），
+                    混用必有一边记错。留空 = 不兜底（配不出来的项目仍然报错）。
 
-        <el-card v-if="!batch" shadow="never" class="invoice-upload-card">
-          <template #header>
-            <div class="section-head">
-              <span>上传电子发票</span>
-              <span class="muted">合并好的 PDF 也行（每页一张发票）</span>
-            </div>
-          </template>
-          <!--
-            拖放自己接，不用 el-upload 的。
-            `dataTransfer.files` 在拖进来的是**文件夹**时是空的，只有
-            `webkitGetAsEntry` 能递归出里面的文件（见 invoice_upload.js）。
-            capture + stop 是为了在事件到达拖拽框之前截住它 —— 否则同一批文件
-            会被这里和 el-upload 各收一遍，列表里出现重复行。
-            dragover 不拦：让 el-upload 继续负责那个高亮反馈。
-          -->
-          <div @drop.capture.stop.prevent="onDrop">
-            <el-upload
-              drag multiple :auto-upload="false" :show-file-list="false" accept=".pdf"
-              :disabled="!store.canWrite" :on-change="onFile"
-            >
-              <el-icon class="el-icon--upload"><Upload /></el-icon>
-              <div class="el-upload__text">把 PDF（或整个文件夹）拖到此处，或<em>点击选择文件</em></div>
-            </el-upload>
-          </div>
-          <div class="upload-actions">
-            <el-button :disabled="!store.canWrite" @click="folderInput?.click()">
-              <el-icon><FolderOpened /></el-icon>选择文件夹
-            </el-button>
-            <!--
-              不给目录选择器加 accept：加了浏览器的目录对话框会把非 PDF 直接
-              藏起来，用户就看不到「这个文件夹里到底有哪些文件被跳过了」。
-              这里宁可全部捞进来，由页面按后端同一套规则挑出 PDF 并列出忽略项。
-            -->
-            <input ref="folderInput" type="file" webkitdirectory multiple class="hidden-input" @change="onFolderPicked" />
-            <span class="muted">最多 {{ uploadLimits.maxFiles }} 个 · 合计 ≤ {{ humanBytes(uploadLimits.maxTotalBytes) }}</span>
-          </div>
-          <div v-if="files.length" class="picked-list">
-            <div class="picked-head">
-              <span>已选 {{ files.length }} 个 PDF，合计 {{ humanBytes(totalBytes) }}</span>
-              <el-button link type="primary" :disabled="!store.canWrite" @click="clearFiles">清空</el-button>
-            </div>
-            <div class="picked-scroll">
-              <div v-for="(item, index) in files" :key="itemKey(item, index)" class="picked-row">
-                <span class="picked-name" :title="item.webkitRelativePath || item.name">{{ item.name }}</span>
-                <span class="muted">{{ humanBytes(item.size) }}</span>
-                <el-button link :disabled="!store.canWrite" @click="removeFile(index)">移除</el-button>
+                    标签叫**进项借方 / 销项贷方**（用户 2026-11-24）而不是「兜底」：
+                    跟上面那两栏「进项贷方 / 销项借方」凑成一张 进项·销项 × 借·贷 的
+                    四格表 —— 四个科目各管票的一侧，一眼看得出填哪个。
+                  -->
+                  <el-col :xs="24" :sm="12">
+                    <el-form-item label="进项借方">
+                      <el-select v-model="config.input_fallback_subject_id" :disabled="!store.canWrite" filterable clearable :persistent="false">
+                        <el-option v-for="s in subjects" :key="s.id" :label="subjectLabel(s)" :value="s.id" />
+                      </el-select>
+                    </el-form-item>
+                  </el-col>
+                  <el-col :xs="24" :sm="12">
+                    <el-form-item label="销项贷方">
+                      <el-select v-model="config.output_fallback_subject_id" :disabled="!store.canWrite" filterable clearable :persistent="false">
+                        <el-option v-for="s in subjects" :key="s.id" :label="subjectLabel(s)" :value="s.id" />
+                      </el-select>
+                    </el-form-item>
+                  </el-col>
+                </el-row>
+                <!--
+                  「保存配置」按钮去掉（用户 2026-11-24）：改成填完自动存。
+                  状态写在卡头右侧（保存中…/已保存/保存失败）。
+                -->
+              </el-form>
+
+            </el-card>
+          </el-col>
+
+          <el-col v-if="!batch" :xs="24" :md="10">
+            <el-card shadow="never" class="invoice-upload-card">
+              <template #header>
+                <div class="section-head">
+                  <span>上传电子发票</span>
+                  <span class="muted">合并好的 PDF 也行（每页一张发票）</span>
+                </div>
+              </template>
+              <!--
+                拖放自己接，不用 el-upload 的。
+                `dataTransfer.files` 在拖进来的是**文件夹**时是空的，只有
+                `webkitGetAsEntry` 能递归出里面的文件（见 invoice_upload.js）。
+                capture + stop 是为了在事件到达拖拽框之前截住它 —— 否则同一批文件
+                会被这里和 el-upload 各收一遍，列表里出现重复行。
+                dragover 不拦：让 el-upload 继续负责那个高亮反馈。
+              -->
+              <div class="upload-drop" @drop.capture.stop.prevent="onDrop">
+                <el-upload
+                  drag multiple :auto-upload="false" :show-file-list="false" accept=".pdf"
+                  :disabled="!store.canWrite" :on-change="onFile"
+                >
+                  <el-icon class="el-icon--upload"><Upload /></el-icon>
+                  <div class="el-upload__text">把 PDF（或整个文件夹）拖到此处，或<em>点击选择文件</em></div>
+                </el-upload>
               </div>
-            </div>
-            <div v-if="skipped.length" class="skipped-note">
-              {{ skipNote(skipped) }}
-            </div>
-          </div>
-          <div class="upload-footer">
-            <span class="muted">{{ files.length ? '' : '尚未选择文件' }}</span>
-            <!--
-              按钮**不转圈**：用户 2026-11-03 批注 —— 一直转圈会让人以为还得
-              等。解析在后台跑，上传请求一回来就报成功，忙碌状态只用一句
-              「上传中…」表示，按钮不会看起来卡住。
-            -->
-            <el-button type="primary" :disabled="!files.length || !store.canWrite || uploading" @click="upload">
-              <el-icon><Upload /></el-icon>{{ uploading ? '上传中…' : '上传' }}{{ files.length > 1 ? `（${files.length} 个文件）` : '' }}
-            </el-button>
-          </div>
-        </el-card>
+              <!--
+                「选择文件夹」那一行去掉（用户 2026-11-24）：整行去掉的是
+                按钮、隐藏的目录 input 与常驻的上限提示。文件夹照样能选 ——
+                拖放区自己接 `webkitGetAsEntry`，「把 PDF（或整个文件夹）
+                拖到此处」那句话已经说了；上限超了当场有提示（见 addFiles），
+                不必一直摆在那儿。
+              -->
+              <div v-if="files.length" class="picked-list">
+                <div class="picked-head">
+                  <span>已选 {{ files.length }} 个 PDF，合计 {{ humanBytes(totalBytes) }}</span>
+                  <el-button link type="primary" :disabled="!store.canWrite" @click="clearFiles">清空</el-button>
+                </div>
+                <div class="picked-scroll">
+                  <div v-for="(item, index) in files" :key="itemKey(item, index)" class="picked-row">
+                    <span class="picked-name" :title="item.webkitRelativePath || item.name">{{ item.name }}</span>
+                    <span class="muted">{{ humanBytes(item.size) }}</span>
+                    <el-button link :disabled="!store.canWrite" @click="removeFile(index)">移除</el-button>
+                  </div>
+                </div>
+                <div v-if="skipped.length" class="skipped-note">
+                  {{ skipNote(skipped) }}
+                </div>
+              </div>
+              <div class="upload-footer">
+                <span class="muted">{{ files.length ? '' : '尚未选择文件' }}</span>
+                <!--
+                  按钮**不转圈**：用户 2026-11-03 批注 —— 一直转圈会让人以为还得
+                  等。解析在后台跑，上传请求一回来就报成功，忙碌状态只用一句
+                  「上传中…」表示，按钮不会看起来卡住。
+                -->
+                <el-button type="primary" :disabled="!files.length || !store.canWrite || uploading" @click="upload">
+                  <el-icon><Upload /></el-icon>{{ uploading ? '上传中…' : '上传' }}{{ files.length > 1 ? `（${files.length} 个文件）` : '' }}
+                </el-button>
+              </div>
 
+            </el-card>
+          </el-col>
+        </el-row>
         <!--
           处理历史按**顶栏选中的会计期间**展示（用户 2026-11-17 批注：不再
           全量展示）。口径是「这批票是几月的票」—— 按**开票日期**归期，
@@ -768,7 +783,7 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { Check, FolderOpened, InfoFilled, Plus, Refresh, Upload, WarningFilled } from '@element-plus/icons-vue'
+import { InfoFilled, Plus, Refresh, Upload, WarningFilled } from '@element-plus/icons-vue'
 import * as invoiceApi from '@/api/invoice'
 import * as subjectApi from '@/api/subject'
 import SubjectFormDialog from '@/components/SubjectFormDialog.vue'
@@ -789,7 +804,6 @@ const history = ref([])
 const batch = ref(null)
 const files = ref([])
 const skipped = ref([])
-const folderInput = ref(null)
 // 上限由后端给（/invoices/limits）。兜底值只是让接口没回来之前界面也有个数，
 // 不能当成契约 —— 真超了后端会拒，兜底值偏小的话只是提前少选几个文件。
 const uploadLimits = ref({ ...DEFAULT_UPLOAD_LIMITS })
@@ -807,7 +821,6 @@ const reparsingId = ref(null)
 const ignoringId = ref(null)
 // 正在保存「入账时间」的那一行。用来挡重复点击（一行只让改一次）。
 const savingDateId = ref(null)
-const savingConfig = ref(false)
 const savingRule = ref(false)
 // 兜底科目也在这里：saveConfig 整个 config 提交，少一个字段就等于把那一项清空。
 const config = reactive({
@@ -818,6 +831,91 @@ const config = reactive({
   input_fallback_subject_id: null,
   output_fallback_subject_id: null,
 })
+
+// ---- 自动制证配置：填完就存（用户 2026-11-24，页面上不留「保存配置」按钮） ----
+//
+// 六个字段共用一个保存口：改了就存，文本输入防抖 400ms（打字过程中不发请求），
+// 下拉选中也跟着走同一条路（多等 0.4 秒而已，换来一套代码）。
+//
+// 四件容易写错的事：
+// 1. **回填不是改动**：loadAll 把后端的数据填回表单 —— 这会触发 watch，照着
+//    就存等于凭空写一遍。判据是「表单现在的值 == 已知与服务端一致的值」
+//    （knownConfig 快照），不是标志位：watch 是异步的，标志位等不到它。
+//    **反过来也成立**：表单与基线不同 = 有待存的改动，回填时不能拿服务端的
+//    旧值盖掉它（用户会以为刚敲的字被吃了）。
+// 2. **请求会乱序**：改完 A 立刻改 B，A 的响应后到会把 B 的新值盖回去。
+//    所以响应**一律不回填表单** —— 基线只认「刚发出去的那份」；表单与基线
+//    还不同就说明期间又改了，落地后接着存一次。
+// 3. **换账套**：请求要打给**改动发生时**那本账。定时器晚到 0.4 秒时
+//    store.bookId 可能已经换成别的账了，所以账套在调度那一刻就记下。
+// 4. **读不到配置就不许存**：表单里是空默认值，存回去等于清空用户配好的科目。
+const CONFIG_KEYS = [
+  'taxpayer_id', 'output_tax_subject_id', 'input_credit_subject_id',
+  'output_debit_subject_id', 'input_fallback_subject_id', 'output_fallback_subject_id',
+]
+// 表单刚回填完之前不许触发保存
+const configReady = ref(false)
+const configState = reactive({ text: '', cls: '' })
+// 已知与服务端一致的那份值（快照字符串）。表单与它不同 = 用户改了。
+let knownConfig = ''
+let configTimer = null
+let configSaving = false
+// 改动发生时的那本账。定时器晚到时 store.bookId 可能已经换成别的账了。
+let pendingBookId = null
+
+function configSnapshot(src = config) {
+  return JSON.stringify(CONFIG_KEYS.map((k) => src[k] ?? null))
+}
+
+/** 有没有还没落库的改动：表单与基线不同就是。 */
+function configHasPending() {
+  return configSnapshot() !== knownConfig
+}
+
+function scheduleConfigSave() {
+  if (!configReady.value || !store.canWrite) return
+  if (!configHasPending()) return       // 回填/回写，不是用户改的
+  pendingBookId = store.bookId
+  clearTimeout(configTimer)
+  configTimer = setTimeout(flushConfigSave, 400)
+}
+
+async function flushConfigSave() {
+  clearTimeout(configTimer)
+  configTimer = null
+  if (!configReady.value || !store.canWrite) return
+  if (configSaving) return              // 在飞：它落地后会再看一眼（见 finally）
+  const bookId = pendingBookId || store.bookId
+  const sent = configSnapshot()         // 这一次发出去的是哪一份
+  if (sent === knownConfig) return      // 没有待存的
+  const payload = Object.fromEntries(CONFIG_KEYS.map((k) => [k, config[k] ?? null]))
+  configSaving = true
+  configState.text = '保存中…'
+  configState.cls = 'saving'
+  let ok = false
+  try {
+    await invoiceApi.saveConfig(bookId, payload)
+    ok = true
+    // 基线认「刚发出去的那份」：后端会 trim 税号，拿响应回填会把用户正在
+    // 输入的内容改掉（所以响应一律不回填表单）。
+    knownConfig = sent
+    configState.text = '已保存'
+    configState.cls = 'saved'
+  } catch {
+    // **红字只弹一次**：http 拦截器（api/client.js）已经按后端给的 detail
+    // 弹过了，这里再弹就是两条一模一样的消息。存失败**不回滚表单**：
+    // 用户填的东西还在，改一下再存即可。
+    configState.text = '保存失败'
+    configState.cls = 'error'
+  } finally {
+    configSaving = false
+    // 成功之后再看一眼：期间又改了（表单与基线仍不同）就接着存。
+    // 失败**不自动重试**：同样的内容再发一次还是同样的错，等用户再改。
+    if (ok && configHasPending()) flushConfigSave()
+  }
+}
+
+watch(config, scheduleConfigSave, { deep: true })
 const overrides = reactive({})
 const ruleVisible = ref(false)
 const ruleForm = reactive({ match_type: 'SELLER', invoice_type: 'BOTH', keyword: '', subject_id: null, priority: 0, active: true })
@@ -977,11 +1075,6 @@ function addFiles(list) {
   return files.value.length
 }
 function onFile(_value, list) { addFiles(list.map((item) => item.raw || item)) }
-function onFolderPicked(event) {
-  addFiles(Array.from(event.target.files || []))
-  // 清空 value：同一个文件夹连选两次时，否则 change 不会再触发。
-  event.target.value = ''
-}
 async function onDrop(event) {
   const picked = await filesFromDataTransfer(event.dataTransfer)
   if (picked.length) addFiles(picked)
@@ -1105,31 +1198,51 @@ function lineAmount(row, index) {
 
 async function loadAll() {
   if (!store.bookId) return
+  // **表单里有还没落库的改动时，回填会把它盖掉**（用户会以为刚敲的字被
+  // 吃了）。首次回填之前 configReady 还是 false，那时谈不上「改动」。
+  const keepEdits = configReady.value && configHasPending()
+  // 回填期间不许触发自动保存（表单里的值还没跟服务端对齐）
+  configReady.value = false
   const params = periodParams.value
-  const [cfg, flat, ruleRows, batches, limits, misses] = await Promise.all([
-    invoiceApi.getConfig(store.bookId),
-    // **年度必带**：科目表每个年度各有一份（后端迁移 0032）
-    subjectApi.subjectFlat(store.bookId, { year: subjectYear.value }),
-    invoiceApi.listRules(store.bookId),
-    // 处理历史只给**本会计期间相关**的那批，别的期间到右上角切
-    invoiceApi.listBatches(store.bookId, params),
-    invoiceApi.getLimits(store.bookId).catch(() => null),
-    // 期间还没定下来时没有「本期」，也就谈不上「本期未匹配」。
-    // 只在**科目规则**这一页要它：这份清单要把本期批次的发票逐行重算一遍，
-    // 进来就要看一眼上传页面的人不必付这份开销。
-    params && tab.value === 'rules'
-      ? invoiceApi.unmatchedInvoices(store.bookId, params) : [],
-  ])
+  let cfg, flat, ruleRows, batches, limits, misses
+  try {
+    ;[cfg, flat, ruleRows, batches, limits, misses] = await Promise.all([
+      invoiceApi.getConfig(store.bookId),
+      // **年度必带**：科目表每个年度各有一份（后端迁移 0032）
+      subjectApi.subjectFlat(store.bookId, { year: subjectYear.value }),
+      invoiceApi.listRules(store.bookId),
+      // 处理历史只给**本会计期间相关**的那批，别的期间到右上角切
+      invoiceApi.listBatches(store.bookId, params),
+      invoiceApi.getLimits(store.bookId).catch(() => null),
+      // 期间还没定下来时没有「本期」，也就谈不上「本期未匹配」。
+      // 只在**科目规则**这一页要它：这份清单要把本期批次的发票逐行重算一遍，
+      // 进来就要看一眼上传页面的人不必付这份开销。
+      params && tab.value === 'rules'
+        ? invoiceApi.unmatchedInvoices(store.bookId, params) : [],
+    ])
+  } catch (err) {
+    // **读不到服务端那份配置就不许自动保存**：表单里是空默认值，存回去
+    // 等于清空用户配好的科目。也不能一声不吭 —— 卡头那行字写下来，
+    // 不然用户改什么都没反应，只当是已经存好了。
+    configState.text = '配置没读到，改动暂不保存'
+    configState.cls = 'error'
+    throw err
+  }
   if (limits) uploadLimits.value = { maxFiles: limits.max_files, maxTotalBytes: limits.max_total_bytes }
-  Object.assign(config, cfg)
+  if (!keepEdits) {
+    Object.assign(config, cfg)
+    // 基线 = 现在这份（与后端一致）。之后表单与它不同，才是用户改了。
+    knownConfig = configSnapshot()
+  }
+  configReady.value = true
+  // 刚才那趟没把用户的改动盖掉的话，改动还欠着一趟 —— 补上。
+  if (configHasPending()) scheduleConfigSave()
+  // 读回来了，之前那句「没读到」就不该再挂着。
+  if (configState.cls === 'error') { configState.text = ''; configState.cls = '' }
   subjects.value = flat
   rules.value = ruleRows
   history.value = batches
   unmatchedRows.value = misses || []
-}
-async function saveConfig() {
-  savingConfig.value = true
-  try { Object.assign(config, await invoiceApi.saveConfig(store.bookId, { ...config })); ElMessage.success('发票制证配置已保存') } finally { savingConfig.value = false }
 }
 let batchPollTimer = null
 let pollingBatchId = null
@@ -1532,7 +1645,17 @@ watch(tab, (value) => {
 })
 
 onMounted(loadAll)
-onBeforeUnmount(stopBatchPolling)
+onBeforeUnmount(() => {
+  stopBatchPolling()
+  // 最后 0.4 秒的输入还没发出去：补一趟 —— 但要打给**改动发生时**那本账
+  // （换账套时整页重挂，那时 store.bookId 已经是新的了；发错账会把旧账套的
+  // 税号写进新账套）。pendingBookId 就是为这件事记的。
+  clearTimeout(configTimer)
+  configTimer = null
+  flushConfigSave()
+  // 卸载之后回来的响应一律不写。
+  configReady.value = false
+})
 </script>
 
 <style scoped>
@@ -1549,19 +1672,65 @@ onBeforeUnmount(stopBatchPolling)
 .alert-summary :deep(.el-alert__content) { flex: 1; }
 .alert-summary :deep(.el-alert__title) { width: 100%; }
 .alert-summary-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
-.invoice-config-card, .invoice-upload-card, .invoice-history-card, .invoice-result-card { margin-bottom: 14px; }
+.invoice-history-card, .invoice-result-card { margin-bottom: 14px; }
+/* 两张卡在栅格行里：底边距交给**行**。卡是 height:100%（跟左边等高），
+   边距留在卡上就会被行高吃光 —— 行与「处理历史」之间一点缝都没有。 */
+.invoice-top-row { margin-bottom: 14px; }
+/* 配置与上传并成一行两列：两张卡**一样高**。行高由较高的那张定，另一张被拉齐，
+   多出来的高度给它的弹性区 —— 拖放区本来就可长可短，比在卡里留一块空白强。
+   这样以后任一边的内容变了（提示换行、多一个字段），两边仍自动等高。 */
+.invoice-top-row :deep(.el-card) { height: 100%; display: flex; flex-direction: column; }
+.invoice-top-row :deep(.el-card__body) { flex: 1; display: flex; flex-direction: column; }
+.upload-drop { flex: 1; display: flex; flex-direction: column; }
+.upload-drop > div,
+.upload-drop :deep(.el-upload),
+.upload-drop :deep(.el-upload-dragger) { flex: 1; display: flex; flex-direction: column; }
+.upload-drop :deep(.el-upload-dragger) { justify-content: center; }
+/* .el-upload 自带 align-items: center —— 拖放框就不撑满卡宽，右侧空一截 */
+.upload-drop :deep(.el-upload) { align-items: stretch; }
 .section-head { justify-content: space-between; gap: 14px; font-weight: 600; }
 .section-head .muted { font-size: 12px; font-weight: 400; }
+/* 自动保存的状态：写在卡头右侧（保存中… / 已保存 / 保存失败）。
+   失败用红字，其余灰字 —— 平时不抢注意力，出事了才一眼看见。 */
+.config-head-side { display: flex; align-items: center; gap: 12px; }
+.config-state { font-size: 12px; font-weight: 400; color: var(--cwq-muted); white-space: nowrap; }
+.config-state.error { color: #d93025; }
 /* 控件铺满各自列宽，两列的输入框左边缘才对得齐。inline + 固定 width 是靠像素
    凑的，改一处宽度就散；交给栅格之后不再依赖字面标签有几个字。 */
-.invoice-config-form { max-width: 900px; margin-bottom: 0; }
-.invoice-config-form :deep(.el-form-item) { margin-bottom: 16px; }
+.invoice-config-form { max-width: 900px; margin-bottom: 0; display: flex; flex-direction: column; flex: 1; }
+/*
+  卡片被拉成与上传卡等高之后，多出来的高度**均分到行与行之间**：
+  不分的话全堆在最后一行下面 —— 上留白 20px、下留白 53px，看着像表单
+  没写完（用户 2026-11-24：「重新分配一下上下左右留白区域」）。
+  现在四边都是卡片自带的 20px，行距在 16px 之上均分多余高度。
+*/
+.invoice-config-form :deep(.el-row) { flex: 1; align-content: space-between; row-gap: 16px; }
+.invoice-config-form :deep(.el-form-item) { margin-bottom: 0; }
 .invoice-config-form :deep(.el-select),
 .invoice-config-form :deep(.el-input) { width: 100%; }
-.invoice-upload-card :deep(.el-upload-dragger) { padding: 26px 0; }
-.upload-actions { display: flex; align-items: center; gap: 12px; margin-top: 12px; }
-.upload-actions .muted { font-size: 12px; }
-.hidden-input { display: none; }
+/* 拖放区收矮：卡挤到右半列之后，67px 的上传箭头 + 上下 40px 的外边距把
+   「拖放」撑成一个空旷的大盒子。箭头缩到 34px、外边距归零。 */
+.invoice-upload-card :deep(.el-upload-dragger) {
+  padding: 14px 0;
+  /* 收拾一下：图标与文字居中、图标装进淡色圆底、整块一点点底色 ——
+     之前图标与文字都靠左，右侧空一大块，看着像没排完。 */
+  align-items: center;
+  gap: 12px;
+  text-align: center;
+  border-radius: 10px;
+  background: #fafbfc;
+  border-color: #e4e7ed;
+}
+.invoice-upload-card :deep(.el-upload-dragger:hover) { border-color: var(--el-color-primary); background: #f4f8ff; }
+.invoice-upload-card :deep(.el-upload-dragger .el-icon--upload) {
+  font-size: 22px;
+  width: 52px; height: 52px;
+  margin: 0;
+  border-radius: 50%;
+  background: #eef2f7;
+  color: #98a2b3;
+}
+.invoice-upload-card :deep(.el-upload__text) { color: #606266; }
 /* 选中的文件多到几十份时不给它无限长高：内部滚动，标题与上传按钮留在原位。 */
 .picked-list { margin-top: 10px; border: 1px solid #e4e7ed; background: #fafbfc; }
 .picked-head { display: flex; align-items: center; justify-content: space-between; padding: 6px 10px; border-bottom: 1px solid #e4e7ed; font-size: 12px; color: #475467; }

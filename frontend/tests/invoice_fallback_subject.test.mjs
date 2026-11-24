@@ -30,9 +30,11 @@ console.log('== 兜底科目：进项、销项各一个 ==')
 t('配置卡片里有进项、销项两个兜底科目下拉', () => {
   assert.match(VIEW, /<el-select[^>]*v-model="config\.input_fallback_subject_id"/)
   assert.match(VIEW, /<el-select[^>]*v-model="config\.output_fallback_subject_id"/)
-  // 标签一律四个字，和「销项税额 / 进项贷方 / 销项借方」一致
-  assert.match(VIEW, /label="进项兜底"/)
-  assert.match(VIEW, /label="销项兜底"/)
+  // 标签一律四个字，和「销项税额 / 进项贷方 / 销项借方」一致。
+  // 兜底这两个叫**进项借方 / 销项贷方**（用户 2026-11-24）：跟上面那两栏凑成
+  // 进项·销项 × 借·贷 的四格表，四个科目各管票的一侧。字段名仍是 fallback。
+  assert.match(VIEW, /label="进项借方"/)
+  assert.match(VIEW, /label="销项贷方"/)
 })
 
 t('自动制证配置里的标签都是四个字', () => {
