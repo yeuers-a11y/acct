@@ -12,6 +12,79 @@
 
 ---
 
+## 2026-11-24 · 生产机 43.138.178.174（工作台图表：1 用户单位 = 1 CSS 像素）`a2095a4`
+
+**上的是什么**：宿主整包，HEAD `a2095a4`（线上被替换的那一版是 `67c0ceb`）。
+五个前端文件、+126/−22：`utils/chartScale.js`（新增纯函数 `plotWidth`）、
+`composables/usePlotWidth.js`（新文件，量容器宽度）、`dashboard/NetBars.vue`、
+`dashboard/TrendChart.vue`、`tests/chart_scale.test.mjs`。`backend/`、`deploy/`
+**逐字未变**。入口散列 `index-DsqCFcdj.js`（上一版是 `index-4SUDXXX4.js`），
+工作台那块单独一个 chunk：`DashboardView-09QcFXMj.js` / `-BsuzREvu.css`。
+
+**这一趟要解决的事**：用户 2026-11-24 带着截图来 ——「这个图，在我其他电脑上
+看起来非常糊」。根子不是渐变或动画，是**坐标系与显示尺寸对不上**：
+`NetBars` 写死 `viewBox="0 0 360 262"`、`TrendChart` 写死 `720×262`，
+再靠 `.plot { width: 100% }` 拉到卡片宽度（实测 295.3px / 642.7px）。
+整张图被缩到 0.82 / 0.89 倍 —— 2× 屏上只是略虚，**1× 屏（1080p 笔记本）
+上 11px 的刻度字被画成 9px、1px 的网格线被画成 0.82px**，糊成一片。
+
+改法是把画布宽度改成**量出来的 CSS 像素**（`ResizeObserver` + 取整），
+高度仍按原比例走，所以铺满卡片的样子与改动前一致。同目录的 `SparkBars`
+本来就是这么画的（`:width="W"` 配同尺寸 viewBox），这次是把它拉齐。
+
+线上实测（改后）：`NetBars` viewBox `0 0 295 215` / 渲染 295.34×215.24 →
+比值 **1.0011**；`TrendChart` viewBox `0 0 643 234` / 渲染 642.66×233.88 →
+比值 **0.9995**。两张图的高度与改动前相差不到 0.3px。
+
+### 闸门
+
+| 闸门 | 结果 | 说明 |
+| --- | --- | --- |
+| 前端 `node --test tests/*.test.mjs` | **325 passed / 0 failed** | 总数不变是因为 `chart_scale.test.mjs` 自带 harness、不向 `node --test` 注册子测试；这个文件自己报 **17 passed**（改动前 14，新增 3 条钉子） |
+| 前端 `npm run check`（零依赖语法自检） | **279 个文件通过** | |
+| 前端 `VITE_BASE=https://cdn.xins.live/ npm run build` | **通过** | brotli 预压缩 173 个文件，2321 KB → 680 KB |
+| 三条浏览器探针（`dash_verify` / `dash_tooltip` / `dash_noposted`） | **全过** | 本地 dev server 上跑，控制台无报错（没有 `ResizeObserver loop` 警告） |
+| 后端全量 pytest | **未跑** | `backend/` 逐字未变（`git show --name-only` 只有五个前端文件） |
+| 文档四闸 | **未跑** | 未动 `ARCHITECTURE.md`（除本条流水） |
+| `deploy/tests/test_deploy.sh` 沙箱演练 | **未跑** | `deploy/` 逐字未变 |
+| `tools/check-artifact-clean.py` | **通过**（后端 403 / deploy 42 / 前端 353 个成员） | |
+| `sha256sum --check` | 本地 3 个 OK；目标机再校验 3 个 OK | |
+| `docker` | **未跑** | 离线环境装不了依赖 |
+
+### 投放与发布
+
+产物在本地出（`COPYFILE_DISABLE=1`），五个文件投放
+`/root/cwq-release-a2095a4c6b0c/artifact/`。13:12:44 起发布，
+**13:13:20 发布完成**（退出码 0），日志 `/root/deploy-a2095a4c6b0c.log`。
+
+`deploy.sh` 自校验保持 `2bd107299862` —— 本次没动它。迁移仍是空操作；
+静态资源按哈希增量上传。
+
+### 发布后核验（生产，只读）
+
+| 检查 | 结果 |
+| --- | --- |
+| `runtime-config.js` 的 `version` | `a2095a4c6b0c` |
+| 线上入口 `index-DsqCFcdj.js` 与本地构建 | **sha256 一致**（`c39c77b2…54857f`），`200`、334723 字节、`access-control-allow-origin: *` |
+| 工作台 chunk `DashboardView-09QcFXMj.js` / `.css` | **两个都与本地构建 sha256 一致** —— 线上跑的就是实测过比值≈1.0 的那份字节 |
+| `systemctl is-active cwq-api` / `/api/health` | `active` / `{"ok":true,...,"env":"prod"}` |
+
+**没做的核验**：生产页面上没有真的用浏览器登进去量 `viewBox` 对渲染宽度
+（自动模式的登录分类器挡着，见 memory `browser-demo-login-blocked`）。
+改用**字节一致性**代替：线上 chunk 与本地已实测过的构建逐字节相同。
+
+### 已知问题 / 待办
+
+1. **已打开着的浏览器窗口要刷新一次** —— 旧 chunk 会 404。
+2. **散点/其他按百分比铺满的有坐标系的 SVG 没排查全**：这次只改了工作台的
+   两张（`NetBars`、`TrendChart`）。`SparkBars` 本来就对；其余页面的图表
+   若也写死了 viewBox 再拉伸，会是同一个毛病 —— 本次没逐个查。
+3. **`docker` 闸门本次未跑**，后端与部署演练两道按「逐字未变」豁免。
+4. 从 `ef48bcf` 起留的待办仍未做：**工作台这一页的架构说明还没进
+   `ARCHITECTURE.md`**。
+
+---
+
 ## 2026-11-24 · 生产机 43.138.178.174（侧栏：账簿报表里明细账排到第二位）`67c0ceb`
 
 **上的是什么**：宿主整包，HEAD `67c0ceb`（线上被替换的那一版是 `ef48bcf`）。
