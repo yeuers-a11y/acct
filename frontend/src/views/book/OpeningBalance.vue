@@ -1,23 +1,7 @@
 <template>
   <div class="page">
     <div class="page-head">
-      <div>
-        <h2 class="page-title">期初余额</h2>
-        <div class="muted">
-          {{ store.currentBook?.name }} · {{ data.year }} 年度期初余额
-          <template v-if="!data.editable">（{{ data.reason }}）</template>
-        </div>
-      </div>
-      <div class="head-actions">
-        <el-button @click="downloadTpl">下载空白模板</el-button>
-        <el-button @click="exportXlsx">导出当前</el-button>
-        <el-button :disabled="initBlocking" @click="importVisible = true">
-          从 Excel 导入
-        </el-button>
-        <el-button type="primary" :loading="saving"
-                   :disabled="!data.editable || !dirty || !balanced || initBlocking"
-                   @click="save">保存期初余额</el-button>
-      </div>
+      <h2 class="page-title">年度期初余额</h2>
     </div>
 
     <!-- 第 1 步没做完时，期初根本无处可挂：导入进来的余额找不到科目可落，
@@ -56,7 +40,19 @@
       </div>
     </div>
 
-    <el-input v-model="keyword" placeholder="按编码或名称筛选" clearable style="width:240px" class="mb" />
+    <div class="filter-row mb">
+      <el-input v-model="keyword" placeholder="按编码或名称筛选" clearable style="width:240px" />
+      <div class="head-actions">
+        <el-button @click="downloadTpl">下载空白模板</el-button>
+        <el-button @click="exportXlsx">导出当前</el-button>
+        <el-button :disabled="initBlocking" @click="importVisible = true">
+          从 Excel 导入
+        </el-button>
+        <el-button type="primary" :loading="saving"
+                   :disabled="!data.editable || !dirty || !balanced || initBlocking"
+                   @click="save">保存期初余额</el-button>
+      </div>
+    </div>
 
     <div v-for="cat in CATEGORIES" :key="cat.key" class="card mb" v-show="rowsOf(cat.key).length">
       <div class="cat-title">{{ cat.label }}</div>
@@ -732,6 +728,7 @@ onMounted(async () => {
 
 <style scoped>
 .page-title { margin: 0 0 2px; font-size: 18px; }
+.filter-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .head-actions { display: flex; gap: 8px; align-items: center; }
 .mb { margin-bottom: 12px; }
 .mt { margin-top: 8px; }
