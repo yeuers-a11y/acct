@@ -230,9 +230,28 @@ def test_system_tasks_use_existing_services_and_report_failures(scheduler_db, mo
     service._run_system("oss_backup")
     assert calls == ["scheduler"]
     monkeypatch.setattr(service.backup_service, "run_backup", lambda *args, **kwargs: SimpleNamespace(
-        failed=[1], prune_error=None))
+        failed=[SimpleNamespace(book_label="泉州星悦荟商业管理有限公司 / 星悦荟")],
+        prune_error=None))
     with pytest.raises(RuntimeError, match="备份失败 1 项"):
         service._run_system("oss_backup")
+
+
+def test_备份失败的告警要指名道姓(scheduler_db, monkeypatch):
+    """**「备份失败 1 项」没有可操作性。**
+
+    收件人得自己去翻 26 条运行记录才知道是哪本账；而失败的往往就是**一本**
+    （一个账套的原件没传上去）。告警邮件里要带上账套名 ——
+    2026-11-24 那封邮件就只写了「备份失败 1 项；清理异常：无」。
+    """
+    monkeypatch.setattr(service.backup_service, "run_backup", lambda *args, **kwargs: SimpleNamespace(
+        failed=[SimpleNamespace(book_label="泉州星悦荟商业管理有限公司 / 星悦荟")],
+        prune_error=None))
+
+    with pytest.raises(RuntimeError) as excinfo:
+        service._run_system("oss_backup")
+
+    assert "星悦荟" in str(excinfo.value), \
+        f"告警消息里没有账套名：{excinfo.value}"
 
 
 def test_打印资源预热没在用CDN或没配OSS时跳过(scheduler_db, monkeypatch):

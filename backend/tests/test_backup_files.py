@@ -144,6 +144,33 @@ def test_没有原件时不列池子(db, book, 存储目录, monkeypatch):
     assert 清单 == {} and 统计.uploaded == 0
 
 
+def test_原件上传失败要说清是哪个文件(db, book, 存储目录, monkeypatch):
+    """**报错要能直接定位到文件。**
+
+    内容寻址的键是一串 sha256 —— 拿着它只能回去反查，而原件池里几十个内容
+    摆在一起时，「哪个文件没传上去」才是要回答的第一个问题
+    （2026-11-24 账套 7 的三个发票 PDF 就是这么被找到的）。
+    """
+    _放原件(存储目录, "invoices/batch_1.pdf", b"%PDF-1.4 one")
+    db.add(InvoiceBatch(book_id=book.id, filename="a.pdf", file_path="batch_1.pdf"))
+    db.commit()
+
+    bucket = _FakeBucket()
+    monkeypatch.setattr(files_mod.oss_client, "iter_objects", lambda b, prefix: [])
+
+    def _炸(b, key, path):
+        raise files_mod.oss_client.OssError("上传失败：写超时")
+
+    monkeypatch.setattr(files_mod.oss_client, "put_file", _炸)
+    sources = files_mod.collect(db, SCOPE_BOOK, book.id)
+
+    with pytest.raises(files_mod.oss_client.OssError) as excinfo:
+        files_mod.upload_pool(bucket, "acct-backup", sources)
+
+    assert "batch_1.pdf" in str(excinfo.value), \
+        f"报错里没有文件名：{excinfo.value}"
+
+
 def test_same_content_two_paths_shares_one_blob(db, book, 存储目录, monkeypatch):
     """两份路径不同、内容相同的文件只占一份空间，恢复时各写一份。"""
     _放原件(存储目录, "invoices/batch_1.pdf", b"same bytes")

@@ -1055,6 +1055,150 @@ def test_本地文件不存在时报的是人话():
     assert "本地文件不存在" in str(excinfo.value)
 
 
+def _瞬时错误():
+    """造一个 oss2 的 ``RequestError`` —— 写超时就是它（status = -2）。"""
+    import oss2
+
+    return oss2.exceptions.RequestError(
+        ("Connection aborted.", TimeoutError("The write operation timed out")))
+
+
+class _分片桶:
+    """记下分片上传全过程假桶。"""
+
+    def __init__(self) -> None:
+        self.parts: list[tuple[int, int]] = []      # (片号, 字节数)
+        self.init_keys: list[str] = []
+        self.completed: list[str] = []
+        self.aborted: list[str] = []
+        self.single_puts: list[str] = []
+        self.fail_part: dict[int, int] = {}         # 片号 → 还要失败几次
+
+    def put_object_from_file(self, key, filename):
+        self.single_puts.append(key)
+        return SimpleNamespace(etag="etag-single")
+
+    def init_multipart_upload(self, key, headers=None, params=None):
+        self.init_keys.append(key)
+        return SimpleNamespace(upload_id="upload-1")
+
+    def upload_part(self, key, upload_id, part_number, data, **kwargs):
+        if self.fail_part.get(part_number):
+            self.fail_part[part_number] -= 1
+            raise _瞬时错误()
+        self.parts.append((part_number, len(data)))
+        return SimpleNamespace(etag=f"etag-{part_number}")
+
+    def complete_multipart_upload(self, key, upload_id, parts, headers=None):
+        self.completed.append(key)
+        return SimpleNamespace(etag="etag-multipart")
+
+    def abort_multipart_upload(self, key, upload_id, headers=None):
+        self.aborted.append(key)
+        return SimpleNamespace(status=204)
+
+
+def test_大文件走分片上传而不是一次PUT(tmp_path):
+    """**一次 PUT 送完 14 MiB 就是那次生产失败的形状。**
+
+    生产机出网 5 Mbps，一次 PUT 送 15 MiB 要占着 socket 二十几秒；再叠上
+    并发传别的文件，就会撞上 60 秒的读写超时（2026-11-23 / 11-24 连续两晚，
+    账套 7 的三个发票 PDF）。分片之后单次写只有 4 MiB。
+    """
+    target = tmp_path / "big.pdf"
+    target.write_bytes(b"x" * (9 * 1024 * 1024))
+    bucket = _分片桶()
+
+    etag = oss_mod.put_file(bucket, "backup/blobs/aa/" + "a" * 64, str(target))
+
+    assert etag == "etag-multipart", "大文件必须走分片"
+    assert bucket.single_puts == [], "大文件不该再走单次 PUT"
+    assert bucket.init_keys == ["backup/blobs/aa/" + "a" * 64]
+    assert [number for number, _ in bucket.parts] == [1, 2, 3], "9 MiB 分 3 片"
+    assert all(size <= oss_mod.MULTIPART_PART_SIZE for _, size in bucket.parts), \
+        "单片不能超过分片大小"
+    assert bucket.completed == ["backup/blobs/aa/" + "a" * 64]
+    assert bucket.aborted == [], "成功之后不该再中止"
+
+
+def test_分片上传失败会中止并报人话(tmp_path):
+    """中途失败要 abort —— 否则 OSS 上留着一个未完成的分片上传。"""
+    import pytest as _pytest
+
+    target = tmp_path / "big.pdf"
+    target.write_bytes(b"x" * (9 * 1024 * 1024))
+    bucket = _分片桶()
+    bucket.fail_part[2] = 99          # 第二片一直失败
+
+    with _pytest.raises(oss_mod.OssError) as excinfo:
+        oss_mod.put_file(bucket, "backup/blobs/aa/" + "b" * 64, str(target))
+
+    assert "上传失败" in str(excinfo.value)
+    assert bucket.aborted == ["backup/blobs/aa/" + "b" * 64], "失败必须中止"
+    assert bucket.completed == [], "失败不该完成"
+
+
+def test_某一片写超时只重试那一片(tmp_path, monkeypatch):
+    """**分片的意义就在这里**：一片没传上去，重来的是那一片，不是整个文件。"""
+    target = tmp_path / "big.pdf"
+    target.write_bytes(b"x" * (9 * 1024 * 1024))
+    bucket = _分片桶()
+    bucket.fail_part[2] = 1          # 第二片只失败一次
+
+    monkeypatch.setattr(oss_mod.time, "sleep", lambda _seconds: None)
+    etag = oss_mod.put_file(bucket, "backup/blobs/ee/" + "e" * 64, str(target))
+
+    assert etag == "etag-multipart"
+    assert [number for number, _ in bucket.parts] == [1, 2, 3], "三片都该传上去"
+    assert bucket.aborted == [], "重试成功之后不该中止"
+
+
+def test_瞬时网络故障会重试(tmp_path, monkeypatch):
+    """**网络抖一下不该毁掉一轮备份。**
+
+    oss2 2.19.1 自己**没有任何重试**（见 ``oss_client.py`` 文件头），所以
+    这一层必须自己补：写超时、连接被重置都是重试一次就成了的那种故障。
+    """
+    target = tmp_path / "small.pdf"
+    target.write_bytes(b"y" * 1024)
+
+    attempts = {"n": 0}
+
+    class 抖两次的桶:
+        def put_object_from_file(self, key, filename):
+            attempts["n"] += 1
+            if attempts["n"] < 3:
+                raise _瞬时错误()
+            return SimpleNamespace(etag="etag-ok")
+
+    monkeypatch.setattr(oss_mod.time, "sleep", lambda _seconds: None)
+    etag = oss_mod.put_file(抖两次的桶(), "backup/blobs/cc/" + "c" * 64, str(target))
+
+    assert etag == "etag-ok"
+    assert attempts["n"] == 3, "应该重试到第三次"
+
+
+def test_权限错误不重试(tmp_path, monkeypatch):
+    """AccessDenied 这类 4xx 重试没有意义 —— 重试只是把一轮备份拖长。"""
+    import pytest as _pytest
+
+    target = tmp_path / "small.pdf"
+    target.write_bytes(b"z" * 1024)
+    attempts = {"n": 0}
+
+    class 没权限的桶:
+        def put_object_from_file(self, key, filename):
+            attempts["n"] += 1
+            import oss2
+            raise oss2.exceptions.ClientError("AccessDenied")
+
+    monkeypatch.setattr(oss_mod.time, "sleep", lambda _seconds: None)
+    with _pytest.raises(oss_mod.OssError):
+        oss_mod.put_file(没权限的桶(), "backup/blobs/dd/" + "d" * 64, str(target))
+
+    assert attempts["n"] == 1, "4xx 不该重试"
+
+
 def test_make_bucket显式传超时_不用SDK默认的60秒(monkeypatch):
     """不传 ``connect_timeout`` 时 oss2 用的是 ``defaults.connect_timeout = 60``。
 

@@ -59,9 +59,18 @@ FILES_HEADER_KEY = "files"
 #: 清单格式版本。清单是纯数据（路径 → sha256），加字段时升版本。
 MANIFEST_VERSION = 1
 
-#: 上传/下载原件的并发数。oss2 自己内部也用线程做并行分片下载
-#: （``oss2.task_queue``），同一个 Bucket 上并发发请求是它认可的用法。
-_WORKERS = 8
+#: 上传/下载原件的并发数。
+#:
+#: **从 8 降到 2，因为出网带宽是硬约束。** 生产机到 OSS 是 5 Mbps
+#: （实测 0.57 MiB/s）。并发并不会让总吞吐变大 —— 它只是把同一条管子分给
+#: 更多的 socket，于是**每个 socket 的单次写被拉长**：8 个线程各传一个大
+#: 文件时，14 MiB 的那一个要占着 socket 二十几秒，而读写超时是 60 秒 ——
+#: 2026-11-23 / 11-24 连续两晚的生产失败（账套 7 的三个发票 PDF）就是这么
+#: 撞上 ``TimeoutError: The write operation timed out`` 的。
+#:
+#: 2 是「不把管子切碎」与「别让一份文件独占整轮」的折中：每个文件独占时
+#: 一片 4 MiB 约 7 秒，两个同时传也只有 13 秒，离超时还差着一个数量级。
+_WORKERS = 2
 
 #: 相对路径第一段 → 恢复时落到哪个根目录。
 _HEADS = ("invoices", "statements")
@@ -283,7 +292,15 @@ def upload_pool(bucket, prefix: str, files: list[SourceFile]
 
     def _one(item: tuple[str, SourceFile]) -> int:
         sha, f = item
-        oss_client.put_file(bucket, blob_key(prefix, sha), str(f.path))
+        try:
+            oss_client.put_file(bucket, blob_key(prefix, sha), str(f.path))
+        except oss_client.OssError as exc:
+            # **报错要指出是哪个文件。** 内容寻址的键是一串 sha256，
+            # 排障的人拿着它只能回去反查 —— 而原件池里几十个内容摆在一起时，
+            # 「哪个文件没传上去」才是要回答的第一个问题。
+            size_mb = f.path.stat().st_size / 1024 / 1024
+            raise oss_client.OssError(
+                f"原件 {f.rel}（{size_mb:.1f} MiB）上传失败：{exc}") from exc
         return f.path.stat().st_size
 
     with ThreadPoolExecutor(max_workers=_WORKERS) as pool:

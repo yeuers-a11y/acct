@@ -321,7 +321,17 @@ def _run_system(name, *, idempotency_key="", lease=None):
                 raise
             failures = len(result.failed)
             if failures or result.prune_error:
-                raise RuntimeError(f"备份失败 {failures} 项；清理异常：{result.prune_error or '无'}")
+                # **告警邮件里要指名道姓。** 「备份失败 1 项」这句话没有可操作性：
+                # 收件人得自己去翻 26 条运行记录才知道是哪本账。而失败的往往
+                # 就是**一本**（一个账套的原件没传上去），把它写进消息里，
+                # 排障从「打开工单」变成「看一眼邮件」。
+                failed_labels = "、".join(r.book_label for r in result.failed[:3])
+                if failures > 3:
+                    failed_labels += " 等"
+                raise RuntimeError(
+                    f"备份失败 {failures} 项"
+                    + (f"（{failed_labels}）" if failed_labels else "")
+                    + f"；清理异常：{result.prune_error or '无'}")
             stopped = getattr(result, "stopped", 0)
             if stopped:
                 # **提前停止不是成功**：还有目标没备份。记成失败，让运行记录

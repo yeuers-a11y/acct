@@ -12,10 +12,15 @@
 from __future__ import annotations
 
 import contextlib
+import logging
+import os
+import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Iterator, Optional
+
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # 超时：不显式写，就用 SDK 默认的 60 秒（oss2.defaults.connect_timeout）
@@ -48,6 +53,56 @@ OSS_TIMEOUT = (OSS_CONNECT_TIMEOUT, OSS_IO_TIMEOUT)
 # 「测试连接」是**给人点的按钮**，等一分钟才报错是不能接受的。
 # 它只写一个 17 字节的探针对象再删掉，正常链路是毫秒级。
 OSS_PROBE_TIMEOUT = (5, 15)
+
+# ---------------------------------------------------------------------------
+# 大文件：分片上传
+# ---------------------------------------------------------------------------
+#
+# **为什么不能一个 PUT 把整个文件送出去。**
+#
+# 生产机到 OSS 的出网带宽是 **5 Mbps**（实测：15 MiB 单次 PUT 用了 26.3 秒，
+# ≈ 0.57 MiB/s；8 MiB 用 14.1 秒，1 MiB 用 1.5 秒）。于是一个 15 MiB 的发票
+# PDF 用**一次** PUT 送，写操作要占着 socket 二十几秒；再叠上「8 个上传线程
+# 抢同一条 5 Mbps 的管子」，每个 socket 分到的只剩八分之一 —— 于是**写超时**
+# （``TimeoutError: The write operation timed out``）先于 60 秒的读写超时到。
+#
+# 这不是理论。2026-11-23 与 11-24 连续两晚的生产失败就是这么来的：账套 7 的
+# 三个发票 PDF（合计 22.2 MiB）在原件池里被清掉过（不是本项目删的，见
+# ``app/backup/files.py`` 的说明），于是每天要重传；重传时**单次 PUT 的写
+# 时长超过了读写超时**，而 oss2 2.19.1 **没有任何重试**（文件头那段说过），
+# 于是一个账套判失败、整轮判失败、告警邮件发出去只写「备份失败 1 项」。
+#
+# 分片上传解决的是**单次写的时长**：4 MiB 一片，每片一个独立请求，一次网络
+# 停顿最多毁掉一片，而不是整个文件。片与片之间还要能重试 —— 见 :func:`_retry`。
+MULTIPART_THRESHOLD = 8 * 1024 * 1024
+
+#: 分片大小。4 MiB 在 5 Mbps 的管子上约 7 秒（独占）或 13 秒（两个文件同时传），
+#: 离 60 秒的读写超时还差着一个数量级 —— 这正是要的余量。
+MULTIPART_PART_SIZE = 4 * 1024 * 1024
+
+# ---------------------------------------------------------------------------
+# 重试：oss2 没有，本项目自己补
+# ---------------------------------------------------------------------------
+#
+# **为什么必须自己补。** 备份的失败模式里，「网络抖了一下」占绝大多数 ——
+# 连接被重置、读写超时、OSS 侧限流。对这些失败，重试一次通常就成了；
+# 不重试则是一整轮备份白跑，还附赠一封告警邮件。
+#
+# **但 4xx 一律不重试。** AccessDenied / NoSuchBucket / FileImmutable 是
+# 配置与权限问题，重试多少次都是同一个结果，只是把一轮备份拖长。
+RETRY_ATTEMPTS = 3
+
+#: 退避（秒）：第一次失败等 2 秒，第二次等 4 秒，封顶 8 秒。
+RETRY_BACKOFF = (2, 8)
+
+#: 这些 HTTP 状态码算「瞬时」：请求超时、限流、服务端与网关错误。
+_TRANSIENT_STATUS = frozenset({408, 429, 500, 502, 503, 504})
+
+#: 这些 OSS 错误码也算「瞬时」。
+_TRANSIENT_CODES = frozenset({
+    "SlowDown", "RequestTimeout", "InternalError", "ServiceUnavailable",
+    "TooManyRequests",
+})
 
 
 class OssError(Exception):
@@ -358,6 +413,54 @@ def get_bytes(bucket, key: str) -> bytes:
         raise OssError(f"下载失败：{key} → {exc}{_note_for(bucket)}") from exc
 
 
+def _is_transient(exc: Exception) -> bool:
+    """这个失败值得重试吗。
+
+    **网络层**（``RequestError``）一律算瞬时：连接被重置、读写超时、DNS
+    抖动 —— 这些重试一次通常就成了，而它们的形态（``status = -2``）看不出
+    任何「服务端说了什么」。
+
+    **服务端 5xx 与限流**（408/429/500/502/503/504，以及 ``SlowDown``
+    这类错误码）也算瞬时。
+
+    **4xx 一律不算**：权限、桶不存在、对象受保护 —— 那是配置问题，
+    重试只是把一轮备份拖长。
+    """
+    oss2 = _import_oss2()
+    if isinstance(exc, oss2.exceptions.RequestError):
+        return True
+    if isinstance(exc, oss2.exceptions.OssError):
+        status = getattr(exc, "status", 0)
+        if isinstance(status, int) and status in _TRANSIENT_STATUS:
+            return True
+        if str(getattr(exc, "code", "") or "") in _TRANSIENT_CODES:
+            return True
+    return False
+
+
+def _retry(operation, *, what: str, attempts: int = RETRY_ATTEMPTS):
+    """对瞬时故障做退避重试；非瞬时故障原样抛出。
+
+    **为什么重试放在这一层而不是调用方。** 重试的对象是「一次 HTTP 请求」，
+    而调用方看到的是「一份文件没传上去」。放在这一层，重试对分片、单次 PUT
+    与 CDN 预热一视同仁，也不用每个调用点各写一遍退避。
+
+    **重试不是「失败了就再来一次」的同义词。** 非瞬时故障立刻抛出 ——
+    否则 AccessDenied 会等满三档退避才报错，白白多花十几秒。
+    """
+    delay = RETRY_BACKOFF[0]
+    for attempt in range(1, attempts + 1):
+        try:
+            return operation()
+        except Exception as exc:
+            if attempt >= attempts or not _is_transient(exc):
+                raise
+            logger.warning("OSS %s 失败（第 %d/%d 次，可重试）：%s",
+                           what, attempt, attempts, exc)
+            time.sleep(delay)
+            delay = min(delay * 2, RETRY_BACKOFF[1])
+
+
 def put_file(bucket, key: str, path: str) -> str:
     """**从文件**上传一个对象，返回它的 ETag。
 
@@ -383,14 +486,72 @@ def put_file(bucket, key: str, path: str) -> str:
 
     ETag 的形状与 ``put_bytes`` 一样可能是非 MD5 的十六进制串（分片上传），
     真正的完整性校验仍然走我们自己算的 SHA256（``sys_backup_run.checksum``）。
+
+    **大文件走分片上传。** 见 :data:`MULTIPART_THRESHOLD` 那段：一次 PUT
+    把 15 MiB 送完要占着 socket 二十几秒，在 5 Mbps 的出网上叠上并发就会
+    撞上写超时，于是「一份原件没传上去」变成「一个账套没备份」。分片之后
+    单次写只有 4 MiB，停顿一次最多重来一片。
+
+    **两种路径都带重试。** 见 :func:`_retry`：网络抖一下不该毁掉一轮备份。
     """
     oss2 = _import_oss2()
     try:
-        return bucket.put_object_from_file(key, path).etag
+        size = os.path.getsize(path)
+    except OSError as exc:
+        raise OssError(f"上传失败：本地文件不存在或读不出 {path}（{exc}）") from exc
+    if size >= MULTIPART_THRESHOLD:
+        return _put_file_multipart(bucket, key, path)
+    try:
+        return _retry(lambda: bucket.put_object_from_file(key, path).etag,
+                      what=f"上传 {key}")
     except FileNotFoundError as exc:
         raise OssError(f"上传失败：本地文件不存在 {path}") from exc
     except oss2.exceptions.OssError as exc:
         raise OssError(f"上传失败：{key} → {exc}{_note_for(bucket)}") from exc
+
+
+def _put_file_multipart(bucket, key: str, path: str) -> str:
+    """分片上传一个大文件。
+
+    **片是顺序传的，不并行。** 出网带宽是 5 Mbps 的硬约束 —— 并行传片不会
+    更快，只会把每个 socket 分到的带宽摊薄，让每一次写的时长更长（而写超时
+    正是这次要消灭的东西）。顺序传时每片独占整条管子，4 MiB 约 7 秒。
+
+    **失败要中止。** 不 ``abort_multipart_upload`` 的话，OSS 上会留着一个
+    未完成的分片上传（占着存储，还要等生命周期规则来收）；下一次传同一个
+    key 时它还在那儿。
+    """
+    oss2 = _import_oss2()
+    from oss2.models import PartInfo
+
+    upload_id = ""
+    parts: list[PartInfo] = []
+    try:
+        upload_id = bucket.init_multipart_upload(key).upload_id
+        with open(path, "rb") as handle:
+            part_number = 0
+            while True:
+                chunk = handle.read(MULTIPART_PART_SIZE)
+                if not chunk:
+                    break
+                part_number += 1
+                result = _retry(
+                    lambda c=chunk, n=part_number: bucket.upload_part(
+                        key, upload_id, n, c),
+                    what=f"上传分片 {part_number}（{key}）")
+                parts.append(PartInfo(part_number, result.etag))
+        done = bucket.complete_multipart_upload(key, upload_id, parts)
+        upload_id = ""           # 已经完成，别再 abort
+        return done.etag
+    except oss2.exceptions.OssError as exc:
+        raise OssError(f"上传失败：{key} → {exc}{_note_for(bucket)}") from exc
+    finally:
+        if upload_id:
+            try:
+                bucket.abort_multipart_upload(key, upload_id)
+            except Exception as exc:                # noqa: BLE001
+                logger.warning("中止分片上传失败（key=%s upload_id=%s）：%s",
+                               key, upload_id, exc)
 
 
 def iter_objects(bucket, prefix: str) -> Iterator[RemoteObject]:
