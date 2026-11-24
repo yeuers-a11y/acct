@@ -19,6 +19,7 @@ import { computed, ref } from 'vue'
 import {
   niceScale, axisAmount, polylinePath, nearestIndex, toNumber,
 } from '@/utils/chartScale'
+import { usePlotWidth } from '@/composables/usePlotWidth'
 import { INCOME, EXPENSE, PROFIT, TREND_SERIES } from './colors'
 import { reportNumber } from '@/utils/format'
 
@@ -27,13 +28,16 @@ const props = defineProps({
   months: { type: Array, required: true },
 })
 
-// 坐标系：viewBox 缩放，不量 DOM —— 页面在数据没到齐时是 visibility:hidden，
-// 那时量出来的宽高全是 0（见 styles/main.css 的 .route-page.is-pending）。
-const W = 720
-const H = 262
+// **画布就是量出来的那几百个 CSS 像素**（1 用户单位 = 1 像素，见 usePlotWidth）。
+// 以前写死 720 再靠 `width: 100%` 拉到卡片宽度（约 643px），整张图被缩到
+// 0.89 倍 —— 1× 屏上刻度字不到 10px、细线不到 1px，看着发糊。
+// 高度仍按 720:262 的比例走，铺满卡片的样子与改动前一致。
+const wrapRef = ref(null)
+const W = usePlotWidth(wrapRef, 720)
+const H = computed(() => Math.round((W.value * 262) / 720))
 const PAD = { top: 18, right: 20, bottom: 34, left: 60 }
-const plotW = W - PAD.left - PAD.right
-const plotH = H - PAD.top - PAD.bottom
+const plotW = computed(() => W.value - PAD.left - PAD.right)
+const plotH = computed(() => H.value - PAD.top - PAD.bottom)
 
 // 系列（顺序、名称、颜色）由 colors.js 统一给 —— 图例在卡片标题行，
 // 那边的父组件用的是同一份，改一处就够。
@@ -52,13 +56,13 @@ const scale = computed(() => {
 })
 
 const xAt = (i) => n.value <= 1
-  ? PAD.left + plotW / 2
-  : PAD.left + (i * plotW) / (n.value - 1)
+  ? PAD.left + plotW.value / 2
+  : PAD.left + (i * plotW.value) / (n.value - 1)
 
 const yAt = (v) => {
   const { min, max } = scale.value
   const span = max - min || 1
-  return PAD.top + plotH * (1 - (v - min) / span)
+  return PAD.top + plotH.value * (1 - (v - min) / span)
 }
 
 /** 每个月份的数据点（含未记账的，用于 tooltip 说明）。 */
@@ -128,11 +132,11 @@ function onMove(e) {
   if (!el || !props.months.length) return
   const rect = el.getBoundingClientRect()
   // 指针的 x 换算回 viewBox 坐标：rect 宽对应 W。
-  const x = ((e.clientX - rect.left) / rect.width) * W
+  const x = ((e.clientX - rect.left) / rect.width) * W.value
   const withVouchers = points.value.filter((p) => p.has_vouchers)
   const idx = nearestIndex(withVouchers, x)
   if (idx === null) { hover.value = null; return }
-  hover.value = { ...withVouchers[idx], cx: rect.left + (withVouchers[idx].x / W) * rect.width,
+  hover.value = { ...withVouchers[idx], cx: rect.left + (withVouchers[idx].x / W.value) * rect.width,
     top: rect.top }
 }
 
@@ -167,7 +171,7 @@ const money = (v) => reportNumber(v)
 
 <template>
   <div class="trend">
-    <div class="plot-wrap">
+    <div ref="wrapRef" class="plot-wrap">
       <svg
         ref="svgRef"
         :viewBox="`0 0 ${W} ${H}`"

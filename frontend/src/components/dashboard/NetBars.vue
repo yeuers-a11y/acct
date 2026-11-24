@@ -10,6 +10,7 @@
  */
 import { computed, ref } from 'vue'
 import { niceScale, axisAmount, columnPath, toNumber, nearestIndex } from '@/utils/chartScale'
+import { usePlotWidth } from '@/composables/usePlotWidth'
 import { INCOME, EXPENSE } from './colors'
 import { reportNumber } from '@/utils/format'
 
@@ -17,11 +18,15 @@ const props = defineProps({
   months: { type: Array, required: true },
 })
 
-const W = 360
-const H = 262
+// **画布就是量出来的那几百个 CSS 像素**（1 用户单位 = 1 像素，见 usePlotWidth）：
+// 写死 360 再拉伸的话，1× 屏上刻度字只有 9px、网格线不到 1px，整张图发糊。
+// 高度仍按 360:262 的比例走，铺满卡片的样子与改动前一致。
+const wrapRef = ref(null)
+const W = usePlotWidth(wrapRef, 360)
+const H = computed(() => Math.round((W.value * 262) / 360))
 const PAD = { top: 18, right: 12, bottom: 34, left: 52 }
-const plotW = W - PAD.left - PAD.right
-const plotH = H - PAD.top - PAD.bottom
+const plotW = computed(() => W.value - PAD.left - PAD.right)
+const plotH = computed(() => H.value - PAD.top - PAD.bottom)
 
 const scale = computed(() => {
   const values = props.months.filter((m) => m.has_vouchers).map((m) => toNumber(m.net))
@@ -31,14 +36,14 @@ const scale = computed(() => {
 const yAt = (v) => {
   const { min, max } = scale.value
   const span = max - min || 1
-  return PAD.top + plotH * (1 - (v - min) / span)
+  return PAD.top + plotH.value * (1 - (v - min) / span)
 }
 
 const zeroY = computed(() => yAt(0))
 
 const bars = computed(() => {
   const n = props.months.length
-  const band = plotW / Math.max(1, n)
+  const band = plotW.value / Math.max(1, n)
   // 柱宽封顶 24px，余下的留白 —— 柱子撑满格子会连成一片看不清间隙。
   const w = Math.min(24, Math.max(6, band - 10))
   return props.months.map((m, i) => {
@@ -74,12 +79,12 @@ function onMove(e) {
   const el = svgRef.value
   if (!el) return
   const rect = el.getBoundingClientRect()
-  const x = ((e.clientX - rect.left) / rect.width) * W
+  const x = ((e.clientX - rect.left) / rect.width) * W.value
   const withVouchers = bars.value.filter((b) => b.has_vouchers)
   const idx = nearestIndex(withVouchers.map((b) => ({ x: b.cx })), x)
   if (idx === null) { hover.value = null; return }
   const b = withVouchers[idx]
-  hover.value = { ...b, left: (b.cx / W) * rect.width }
+  hover.value = { ...b, left: (b.cx / W.value) * rect.width }
 }
 
 function onLeave() { hover.value = null }
@@ -105,7 +110,7 @@ const money = (v) => reportNumber(v)
 
 <template>
   <div class="nets">
-    <div class="plot-wrap">
+    <div ref="wrapRef" class="plot-wrap">
       <svg
         ref="svgRef" :viewBox="`0 0 ${W} ${H}`" class="plot"
         role="img" aria-label="月度净利润"

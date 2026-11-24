@@ -196,3 +196,20 @@ export function nearestIndex(points, px) {
   }
   return best
 }
+
+/**
+ * 图表画布的宽度：**取整后的 CSS 像素**。
+ *
+ * 图表的 `viewBox` 必须用这个数，1 个用户单位才等于 1 个 CSS 像素。
+ * 写死一个 viewBox（比如 360）再靠 `width: 100%` 拉伸，SVG 就被整体缩放了：
+ * 在 2× 屏上只是略微发虚，在 1× 屏上 11px 的字被画成 9px、1px 的网格线
+ * 被画成 0.82px —— 整张图糊成一片。用户 2026-11-24 在另一台电脑上看到的
+ * 就是这个。
+ *
+ * @param {number} cssWidth 量出来的容器宽度
+ * @returns {number} 至少 1（0 会让坐标全变成 NaN）
+ */
+export function plotWidth(cssWidth) {
+  const n = Math.round(Number(cssWidth) || 0)
+  return n > 0 ? n : 1
+}
