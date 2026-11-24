@@ -68,6 +68,18 @@ _EXEMPT_EXACT = {
     #
     # **同段的 confirm 不在豁免里**：它要落账，必须挂 require_book_write。
     "/api/books/{book_id}/mcp-proposals/{proposal_id}/reject",
+    # 提示留痕上报（/api/warnings）：写的是**一行应用日志**，不是库里的任何一行。
+    # 业务数据一个字节都不动 —— 它连数据库都不碰。
+    #
+    # **为什么只读账号也要能报**：只读用户看到的提示（科目不存在、期间不存在
+    # 那一类）恰恰是最需要被记下来的 —— 而只读账号**没有提案、不能记账**，
+    # 那些提示全是它自己遇上的。挂 require_book_write 的话，只读用户的提示
+    # 就永远查不到（用户 2026-11-24 的要求是「所有警告提示都留下日志」）。
+    #
+    # 真正的门禁在**别处**：它只往日志文件里追加一行，写进去的每一段文字
+    # 都做了清洗（去换行、限长），且每分钟有上限 —— 详见
+    # backend/app/api/warnings.py 的说明。
+    "/api/warnings",
 }
 _EXEMPT_PREFIXES = ("/api/auth/", "/api/system/")
 # 共享卡与周期记账是**内化进宿主的整块功能**：路由由 ``registrar`` 批量装配，

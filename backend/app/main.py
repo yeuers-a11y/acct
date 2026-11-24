@@ -9,18 +9,24 @@ import uuid
 from contextlib import AsyncExitStack, asynccontextmanager
 
 from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.exception_handlers import http_exception_handler as fastapi_http_exception_handler
+from fastapi.exception_handlers import (
+    request_validation_exception_handler as fastapi_request_validation_handler)
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.orm import Session
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.routing import Route
 
 from app.api import (auth, bank_statements, books, dashboard, invoices, ledger,
                      mcp_admin, mcp_artifacts, mcp_proposals, mcp_tokens,
                      print_assets, print_invoice_assets, printing, reports,
-                     scheduler, subjects, system, vouchers)
+                     scheduler, subjects, system, vouchers, warnings)
+from app.core import warnlog
 from app.core.config import detect_env, settings
 from app.core.cors import cors_middleware_options
 from app.core.db import get_db
@@ -275,7 +281,7 @@ for r in (auth.router, system.router, scheduler.router, books.router, subjects.r
           bank_statements.router, bank_statements.rules_router,
           bank_statements.profiles_router, bank_statements.config_router,
           sharedcard_api.router, periodic_api.router,
-          bootstrap_api.router):
+          bootstrap_api.router, warnings.router):
     app.include_router(r)
 
 
@@ -376,6 +382,72 @@ def _generic_constraint_detail(sqlstate: str | None) -> str:
     }.get(sqlstate or "", "数据不满足数据库层的约束，请检查输入内容。")
 
 
+@app.exception_handler(HTTPException)
+async def logged_http_exception_handler(request, exc: HTTPException):
+    """**每一条后端产生的提示都在这里留痕**（用户 2026-11-24 的要求）。
+
+    用户反馈：「使用过程中莫名其妙弹警告：会计期间不存在、科目不存在
+    之类的警告，但完全没影响使用」。这类提示的前身就是这里的
+    ``HTTPException(400, "会计期间不存在")`` —— 前端把它弹成一条红字，
+    页面上其它一切照常，于是它既不在审计表里，也不在日志里。
+
+    **为什么挂在这个位置**：所有「接口拒绝」都从这里出去 ——
+    业务层抛的 ``ValueError``、``SubjectWriteError``、``ProposalInvalid``
+    最终都在各 API 里被转成 ``HTTPException``。挂在这里，一处覆盖全部，
+    而且拿得到**完整的业务上下文**：请求号、接口路径、是谁触发的。
+    （这比让前端把文案报上来强：前端只知道「屏幕上出现了这句话」。）
+
+    **响应体一个字节都没改**：记完日志就交还给 FastAPI 自己的处理器
+    （``fastapi_http_exception_handler``），语义与从前完全一致。
+    """
+    warnlog.log_notice_safe(
+        kind="接口拒绝",
+        detail=exc.detail,
+        source="后端",
+        request=request,
+        trigger=f"HTTP {exc.status_code}",
+    )
+    return await fastapi_http_exception_handler(request, exc)
+
+
+@app.exception_handler(StarletteHTTPException)
+async def logged_starlette_http_exception_handler(request, exc: StarletteHTTPException):
+    """同上，但管的是 **Starlette 抛的** 4xx（典型的是「路径没这个接口」）。
+
+    **两条都要挂**：FastAPI 的 ``HTTPException`` 是 Starlette 那个的子类，
+    查找处理器时按继承链从近到远找 —— 只挂 FastAPI 的那条，
+    「访问了一个不存在的地址」这种 404 就漏了。
+
+    交给 FastAPI 自己的处理器收尾（它注册在 Starlette 那个键上），
+    所以响应体与从前逐字一致。
+    """
+    warnlog.log_notice_safe(
+        kind="接口拒绝",
+        detail=exc.detail,
+        source="后端",
+        request=request,
+        trigger=f"HTTP {exc.status_code}",
+    )
+    return await fastapi_http_exception_handler(request, exc)
+
+
+@app.exception_handler(RequestValidationError)
+async def logged_request_validation_handler(request, exc: RequestValidationError):
+    """请求体/查询参数不合规（422）—— 前端会把第一条 msg 弹成红字。
+
+    它在界面上和别的提示长得一模一样，所以也要留痕；
+    否则「弹了个红字但查不到」的那一类就永远查不到。
+    """
+    warnlog.log_notice_safe(
+        kind="参数不合规",
+        detail=exc.errors(),
+        source="后端",
+        request=request,
+        trigger="HTTP 422",
+    )
+    return await fastapi_request_validation_handler(request, exc)
+
+
 @app.exception_handler(DBAPIError)
 async def dbapi_error_handler(request, exc: DBAPIError):
     """把数据库护栏抛出的错误翻译成用户能看懂的中文提示。
@@ -443,11 +515,27 @@ async def dbapi_error_handler(request, exc: DBAPIError):
         # **只有我们自己写的中文文案才回给客户端**（见 docstring）。
         # PG 自带的英文违例文案里带着表名与约束名 —— 那是库结构，不是提示。
         detail = message[:500] if own_guardrail_text else _generic_constraint_detail(sqlstate)
+        # 这条拒绝**用户看得见**（400 + detail 被前端弹成红字），
+        # 所以也按统一格式留一行「用户提示」，好让它能和其它提示一起 grep。
+        warnlog.log_notice_safe(
+            kind="库护栏拒绝",
+            detail=detail,
+            source="后端",
+            request=request,
+            trigger=f"数据库约束 sqlstate={sqlstate}",
+        )
         return JSONResponse(status_code=400,
                             content={"detail": detail},
                             headers={"X-Request-ID": rid})
 
     log.exception("数据库异常 %s sqlstate=%s：%s", where, sqlstate, str(orig)[:500])
+    warnlog.log_notice_safe(
+        kind="服务端错误",
+        detail=f"数据库内部错误（请求号 {rid}）",
+        source="后端",
+        request=request,
+        trigger=f"数据库异常 sqlstate={sqlstate}",
+    )
     return JSONResponse(
         status_code=500,
         content={"detail": f"数据库内部错误（请求号 {rid}），请联系管理员并提供该请求号"},
@@ -470,6 +558,13 @@ async def pool_timeout_handler(request, exc: PoolTimeoutError):
     """
     rid = getattr(request.state, "request_id", "-")
     log.warning("连接池超时 %s %s rid=%s", request.method, request.url.path, rid)
+    warnlog.log_notice_safe(
+        kind="系统繁忙",
+        detail=f"系统繁忙，请稍后重试（请求号 {rid}）",
+        source="后端",
+        request=request,
+        trigger="数据库连接池排空（503）",
+    )
     return JSONResponse(
         status_code=503,
         content={"detail": f"系统繁忙，请稍后重试（请求号 {rid}）"},

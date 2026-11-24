@@ -43,6 +43,7 @@ from decimal import Decimal, InvalidOperation
 
 from fastapi import Depends, HTTPException
 
+from app.core import warnlog
 from app.periodic.ctx import Ctx, ctx_dep
 
 RULE_TABLE = "periodic_rule"
@@ -615,6 +616,17 @@ def _plan(ctx, book_id, year, month, only=None, include_done=False):
                             "done": True, "run_id": record.get("id")})
             continue
         plan.append({"rule": row, "draft": draft, "run": record, "warnings": warnings})
+        # 这一条规则的告警**用户看得见**（页面上一行黄字），也要留痕 ——
+        # 它不影响生成结果（变量原样写进凭证），所以属于「莫名其妙但没影响」
+        # 的那一类。
+        for warning in warnings:
+            warnlog.log_notice_safe(
+                kind="周期记账告警",
+                detail=warning,
+                source="后端",
+                book=book_id,
+                trigger=f"周期规则「{_text(row.get('name'))}」{year}-{month} 试算",
+            )
     return plan, skipped, problems
 
 

@@ -5,7 +5,7 @@ import io
 from decimal import Decimal
 from typing import Optional
 
-from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile
 from fastapi.responses import JSONResponse, Response
 from sqlalchemy import case, func, select
 from sqlalchemy.orm import Session
@@ -21,6 +21,7 @@ from app.accounting.util import money
 from app.api.schemas import (BookEditIn, BookIn, BookOrderIn, CarryForwardIn, CloseIn,
                            OpeningListIn, ProfitSubjectIn, RetainedSubjectIn,
                            UncloseIn, YearEndIn)
+from app.core import warnlog
 from app.core.config import settings
 from app.core.db import get_db
 from app.core.deps import (get_book_link, get_current_user, get_my_book, normalize_role,
@@ -1354,7 +1355,8 @@ def unclose_period(book_id: int, period_id: int, payload: UncloseIn, book: Book 
 
 
 @router.post("/{book_id}/year-end")
-def year_end(book_id: int, payload: YearEndIn, book: Book = Depends(get_my_book),
+def year_end(book_id: int, payload: YearEndIn, request: Request,
+             book: Book = Depends(get_my_book),
              db: Session = Depends(get_db), user: SysUser = Depends(get_current_user),
              _link: UserBook = Depends(require_book_write)):
     try:
@@ -1372,6 +1374,15 @@ def year_end(book_id: int, payload: YearEndIn, book: Book = Depends(get_my_book)
         # （``subject_changes``），而不是塞进 ``detail`` 里 —— 前端读
         # ``detail`` 是为了显示一句话，多一个数组挂在旁边更省事。
         db.rollback()
+        # 这一步要人先看一眼（跨年改期要二次确认），所以它是**用户看得见的提示**，
+        # 统一留一行「用户提示」，好让它能和其它提示一起 grep。
+        warnlog.log_notice_safe(
+            kind="需要确认",
+            detail=str(e),
+            source="后端",
+            request=request,
+            trigger="跨年改期涉及科目改名/搬钱（HTTP 409）",
+        )
         return JSONResponse(
             status_code=409,
             content={

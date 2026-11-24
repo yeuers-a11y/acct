@@ -13,7 +13,7 @@ from __future__ import annotations
 import re
 from typing import Annotated, Optional
 
-from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -21,6 +21,7 @@ from sqlalchemy.orm import Session
 from app.accounting import archive
 from app.accounting.audit_helper import log
 from app.api.schemas import CellIn
+from app.core import warnlog
 from app.core.db import get_db
 from app.core.deps import (get_current_user, get_my_book, require_book_write)
 from app.core.uploads import UploadTooLarge, read_upload_sync as read_upload
@@ -234,7 +235,8 @@ def design(template_id: int, db: Session = Depends(get_db), book_id: Optional[in
 
 
 @router.get("/{template_id}/render")
-def render(template_id: int, book_id: int, period_id: int, db: Session = Depends(get_db),
+def render(template_id: int, book_id: int, period_id: int, request: Request,
+           db: Session = Depends(get_db),
            book: Book = Depends(get_my_book), include_unposted: bool = Query(False)):
     from app.reports.evaluate import evaluate
 
@@ -252,6 +254,21 @@ def render(template_id: int, book_id: int, period_id: int, db: Session = Depends
         ReportResult.template_id == template_id, ReportResult.book_id == book.id,
         ReportResult.period_id == period.id)).all()
     data["cached_at"] = max((r.created_at for r in saved), default=None)
+    # **报表页的常驻黄条也要留痕**（用户 2026-11-24 的要求）：
+    # 「模板引用的编码在本科目表里不存在，公式按 0 计算」这一条是
+    # 接口正常返回 200、带一条 notice —— 不走异常处理器，所以要在这里自己记。
+    # 它是用户**看得见**的告警（页面顶上那条黄条），却完全不影响数字，
+    # 正是「莫名其妙但没影响」的那一类。
+    for notice in data.get("notices") or []:
+        if notice.get("level") == "warning":
+            warnlog.log_notice_safe(
+                kind="报表告警",
+                detail=notice.get("text") or notice.get("code"),
+                source="后端",
+                request=request,
+                book=book.id,
+                trigger=f"报表模板 {template_id} 求值（期间 {period_id}）",
+            )
     return data
 
 

@@ -18,6 +18,7 @@ import { FOREGROUND_REFRESH_EVENT } from './composables/useForegroundRefresh'
 import queryCache from './data/queryCache'
 import ledgerCache from './data/ledgerCache'
 import { useSessionStore } from './stores/session'
+import { installWarnLog } from '@/utils/warnLog'
 
 const pinia = createPinia()
 const app = createApp(App)
@@ -68,5 +69,9 @@ onBookChanged((payload) => {
   window.dispatchEvent(new CustomEvent(FOREGROUND_REFRESH_EVENT))
   window.dispatchEvent(new CustomEvent(EXTERNAL_CHANGE_EVENT, { detail: { bookId: changedBookId } }))
 })
+
+// **提示留痕**：装在挂载之前，这样第一屏弹出的提示也记得到。
+// 包的是 ElMessage.warning/error/info —— 界面上弹出来的提示全走这三个口。
+installWarnLog()
 
 app.mount('#app')
