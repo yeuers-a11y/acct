@@ -23,21 +23,28 @@
                          :value-on-clear="null" placeholder="含税金额" @keyup.enter="search" />
         <el-button @click="reset">重置</el-button>
       </div>
-      <!--
-        口径要写在界面上：**号码是「包含」，金额是「完全相同」**。
-        用户照着纸发票敲「1234」，票上印的是「1234.00」—— 要能对上；
-        但 1234 绝不该把 12345.67 也带出来。这条不写出来，
-        用户只会以为「这功能不准」。
-      -->
-      <p class="muted search-hint">
-        发票号、对方单位、项目、凭证号按「包含」匹配；含税金额要完全相同（1234 就是 1234.00，1234 查不到 12345.67）。几个条件同时填是「并且」。
-      </p>
+      <!-- 口径说明（「号码是包含、金额是完全相同」）原本常驻在条件栏下面，
+           用户 2026-11-25 要求去掉 —— 一屏里少一块灰字，注意力留给结果本身。 -->
 
       <!-- 加载失败不能与「没有数据」同形：断网时表格空着，用户会以为真没有发票。 -->
       <el-alert v-if="loadError" type="error" :closable="false" show-icon class="mb"
                 :title="`加载失败：${loadError}。请检查网络后重试。`" />
 
-      <el-table v-loading="loading" :data="rows" size="small" border stripe row-key="id">
+      <!--
+        明细**默认展开还是默认收起，取决于有没有填检索条件**（用户 2026-11-25）：
+
+        * **没填条件**：默认收起 —— 一页 20 张票全摊开，页面被明细撑得很长，
+          反而看不清「有哪些票」；
+        * **填了条件**：默认展开 —— 检索出来就是来核对内容的，收起来等于把
+          最该看的东西藏起来，每张都要点一次箭头。
+
+        用 ``:expand-row-keys`` 而不是 ``default-expand-all``：后者只有「全展 /
+        全不展」两档，说不了「没条件时收起、有条件时展开」。
+        **用户手动收起某一行仍然有效** —— ``expand-row-keys`` 只在数据换新
+        （重新检索、翻页）时才重新摊开。
+      -->
+      <el-table v-loading="loading" :data="rows" size="small" border stripe row-key="id"
+                :expand-row-keys="expandedRowIds">
         <el-table-column type="expand">
           <template #default="{ row }">
             <!--
@@ -180,6 +187,25 @@ const query = reactive({
   page: 1, page_size: 20,   // 默认 20 条/页（用户 2026-11-24）：一屏看不完 50 行
 })
 
+/**
+ * 有没有填检索条件 —— 决定明细默认展开还是默认收起（用户 2026-11-25）。
+ *
+ * 金额是数字，填 0 也是条件，所以用 `!= null` 判，不能用真值判断。
+ */
+const hasCriteria = computed(() => Boolean(
+  query.invoice_no || query.counterparty || query.item || query.voucher_no
+  || query.amount != null))
+
+/**
+ * 展开哪些行（绑到 el-table 的 ``:expand-row-keys``）：
+ * **有条件就全展开**（检索出来就是来核对内容的），**没条件就全收起**
+ * （一屏 20 张票全摊开，页面被明细撑长，反而看不清有哪些票）。
+ *
+ * 数据换新（重新检索、翻页）时这个数组会重算 → 重新摊开；
+ * 用户手动收起某一行不受影响（el-table 只在数组本身变了时才重设展开状态）。
+ */
+const expandedRowIds = computed(() => (hasCriteria.value ? rows.value.map(r => r.id) : []))
+
 const typeText = (v) => ({ INPUT: '进项', OUTPUT: '销项' }[v] || '未判断')
 const statusText = invoiceStatusText
 const statusTag = invoiceStatusTag
@@ -284,7 +310,6 @@ load()
 .search-bar :deep(.el-input) { flex: 1 1 150px; width: auto; min-width: 120px; }
 .search-bar :deep(.el-input-number) { flex: 1 1 130px; width: auto; }
 .search-bar :deep(.el-button) { flex: 0 0 auto; }
-.search-hint { margin: 8px 0 12px; font-size: 12px; line-height: 1.7; }
 /*
   摊开的票面明细**贴着**上一行、**顶到两边**：element-plus 默认给展开单元格
   20px 50px 的内边距 —— 上面那一圈空白看着像表格里多了一行空行，左右那两片

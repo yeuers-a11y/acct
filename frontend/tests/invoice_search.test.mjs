@@ -5,11 +5,11 @@
  * 批次的「处理历史」，翻不到就以为系统里没有这张票。所以加了一页**跨批次**
  * 的检索，按发票号、项目、凭证号、含税金额找票。
  *
- * 这一组盯三件事：
+ * 这一组盯四件事：
  *  ① 四个条件都在（少一个就是用户提的需求没实现）；
- *  ② 条件之间的口径写在界面上（号码是「包含」、金额是「完全相同」——
- *     不写出来，用户只会以为这功能不准）；
- *  ③ 分页与改条件只认最新一趟（连点时旧响应会把表格换成旧条件的结果）。
+ *  ② 明细默认展开还是收起跟着「有没有填条件」走（用户 2026-11-25）；
+ *  ③ 条件栏下面不摆常驻说明条（用户 2026-11-25：「去掉这个」）；
+ *  ④ 分页与改条件只认最新一趟（连点时旧响应会把表格换成旧条件的结果）。
  */
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -69,11 +69,12 @@ t('五个条件一起发给后端', () => {
   }
 })
 
-console.log('== 口径写在界面上 ==')
+console.log('== 口径说明不在界面上 ==')
 
-t('明说号码是「包含」、金额是「完全相同」', () => {
-  assert.match(SEARCH, /包含/)
-  assert.match(SEARCH, /完全相同/)
+t('条件栏下面不摆常驻说明条（用户 2026-11-25：「去掉这个」）', () => {
+  assert.doesNotMatch(SEARCH, /class="muted search-hint"/)
+  assert.doesNotMatch(SEARCH, /\.search-hint \{/)
+  assert.doesNotMatch(SEARCH, /1234 查不到 12345\.67/)
 })
 
 t('「重置」把对方单位也一起清掉', () => {
@@ -101,6 +102,30 @@ t('「对方单位」比「凭证号」宽（用户 2026-11-01：对方单位加
 
 t('「来源批次」用 min-width：它当弹性列，表格才铺满容器（右边不留白带）', () => {
   assert.match(SEARCH, /label="来源批次" min-width="\d+"/)
+})
+
+console.log('== 明细默认展开还是收起，取决于有没有填条件 ==')
+
+t('展开状态用 :expand-row-keys 控制（default-expand-all 只有「全展/全不展」两档）', () => {
+  const tag = SEARCH.match(/<el-table[^>]*>/)
+  assert.ok(tag, '找不到 el-table')
+  assert.match(tag[0], /:expand-row-keys="expandedRowIds"/)
+  assert.doesNotMatch(tag[0], /default-expand-all/)
+})
+
+t('有条件就全展开，没条件就全收起', () => {
+  const m = SEARCH.match(/const expandedRowIds = computed\(\(\) => \((.*)\)\)/)
+  assert.ok(m, '找不到 expandedRowIds')
+  assert.match(m[1], /hasCriteria\.value \? rows\.value\.map\(r => r\.id\) : \[\]/)
+})
+
+t('条件判据是五个条件里的任意一个（金额填 0 也算条件）', () => {
+  const m = SEARCH.match(/const hasCriteria = computed\(\(\) => Boolean\(([\s\S]*?)\)\)/)
+  assert.ok(m, '找不到 hasCriteria')
+  for (const key of ['invoice_no', 'counterparty', 'item', 'voucher_no', 'amount']) {
+    assert.ok(m[1].includes(`query.${key}`), `条件判据里没有 ${key}`)
+  }
+  assert.match(m[1], /query\.amount != null/)
 })
 
 console.log('== 展开行上方没有空白 ==')
