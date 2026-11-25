@@ -89,6 +89,28 @@ class _SMTP服务器:
         self._线程 = threading.Thread(target=self._跑, daemon=True)
         self._线程.start()
 
+    # ------------------------------------------------------------- 轨迹
+    def _记(self, 条: str) -> None:
+        """记一条「服务端看到的东西」。
+
+        **只留最后 40 条。** 轨迹是给失败时看的，而失败时进程可能已经
+        跑了几百条 —— 不限量的话，报错信息会变成一堵墙，真正有用的那
+        一行（最后收到什么）被埋在下面。
+
+        **AUTH 的载荷必须打码。** ``AUTH PLAIN <base64>`` 的载荷解出来就是
+        ``\\0user\\0password`` —— 原样打进 pytest 的输出，等于把**口令**
+        写进 CI 日志。轨迹只用来定位，所以这里只留方法名。
+        """
+        条 = 条.replace("\r", " ").replace("\n", " ")
+        if 条.startswith("收到命令 "):
+            命令 = 条[len("收到命令 "):].strip("'\"")
+            if 命令.upper().startswith("AUTH"):
+                方法 = 命令.split(" ")[1] if " " in 命令 else "?"
+                条 = "收到命令 'AUTH %s <载荷已打码>'" % 方法
+        self._轨迹.append(条)
+        if len(self._轨迹) > 40:
+            del self._轨迹[:-40]
+
     # ------------------------------------------------------------- 关停
     def 关闭(self) -> None:
         """真把这个服务器关掉：端口不再接受连接。
@@ -96,10 +118,15 @@ class _SMTP服务器:
         **不能只 close(fd)。** 见 ``__init__`` 里关于 accept 超时的说明 ——
         Linux 上 close 一个正被 accept 阻塞的 listening socket 并不会让那个
         accept 返回，socket 还在 LISTEN，"关了"是假的。所以这里先把停止
-        标志立起来（accept 循环下一轮就退出），再关 fd，顺手把已建立的
-        连接也关掉，让服务线程不必等它的 30 秒读超时。
+        标志立起来，**再等 accept 线程自己退出**，最后才关 fd。
+
+        顺序不能反：先 close 再等，accept 线程会先撞上 fd 已关的 OSError，
+        而 Linux 上那把「关掉但还持有引用」的锁会让端口在 join 之后仍然
+        LISTEN 一小会儿 —— 于是「服务器已经关了」又是假的。
         """
         self._停.set()
+        if self._线程.is_alive():
+            self._线程.join(timeout=3.0)
         try:
             self.sock.close()
         except OSError:
@@ -167,9 +194,12 @@ class _SMTP服务器:
                 # 僵尸：后来的客户端连得上、收不到任何东西。
                 if self._停.is_set():
                     return
-                self._轨迹.append("accept 出错（继续服务）：%r" % (exc,))
+                self._记("accept 出错（继续服务）：%r" % (exc,))
+                # 别在这儿空转：accept 连续报错时这会变成一个烧 CPU 的忙循环，
+                # 而且会把测试进程拖慢 —— 慢了就更容易撞上那些超时型偶发。
+                time.sleep(0.01)
                 continue
-            self._轨迹.append("接到一条连接 %r" % (addr,))
+            self._记("接到一条连接 %r" % (addr,))
             self.接入数 += 1
             with self._锁:
                 self._连接们.add(conn)
@@ -206,7 +236,7 @@ class _SMTP服务器:
                 return
             命令 = line.decode("utf-8", "replace").rstrip("\r\n")
             大写 = 命令.upper()
-            self._轨迹.append("收到命令 %r" % (命令,))
+            self._记("收到命令 %r" % (命令,))
             if 大写.startswith("EHLO") or 大写.startswith("HELO"):
                 # **不** advertise SIZE：smtplib 看到它就会在 MAIL FROM
                 # 上带 size= 参数，那与本文件要验的东西无关。
@@ -263,11 +293,18 @@ class _SMTP服务器:
                 w.write(b"250 2.0.0 Ok: queued\r\n")
                 # **这一次的会话才是用例要断言的那一次** —— 现在才写进 self.*。
                 # 只连上来又走开的客户端不该改掉断言要看的东西。
-                self.mail_from = 会话["mail_from"]
-                self.rcpts = list(会话["rcpts"])
-                self.auth = 会话["auth"]
-                self.data = 会话["data"]
-                self.收到.set()
+                #
+                # **先到先得**：只认**第一封**收到的信。第二封（别的客户端、
+                # 残留的通知线程……）不能覆盖它 —— 否则 ``等一封`` 醒来时读到的
+                # 字节与 ``解析`` 解析的字节可能不是同一封，断言就成了在比
+                # 两封不同的信。这里把「发布」放在锁里一次性做完。
+                with self._锁:
+                    if not self.收到.is_set():
+                        self.mail_from = 会话["mail_from"]
+                        self.rcpts = list(会话["rcpts"])
+                        self.auth = 会话["auth"]
+                        self.data = 会话["data"]
+                        self.收到.set()
             elif 大写.startswith("RSET") or 大写.startswith("NOOP"):
                 w.write(b"250 2.0.0 Ok\r\n")
             elif 大写.startswith("QUIT"):
@@ -352,11 +389,17 @@ def _打到硬锁并验明(client, db, user):
     才可能发出去（见 ``api/auth.py``：只有硬锁才发通知）。事件没触发时
     直接把原因摆出来，别让用例替 SMTP 服务器背锅。
     """
+    from app.core import lockout
     from tests.auth_helpers import 打到硬锁
 
     打到硬锁(client, db, user.username, password="错三次")
     db.refresh(user)
-    assert user.locked_until is not None, (
+    # **要验的是「硬锁」，不是「锁上了」。** 递增延迟那一轮**也**会写
+    # ``locked_until``（只是写的是几秒而不是几分钟）—— 所以单看
+    # ``locked_until is not None`` 分不出硬锁与延迟轮，而**只有硬锁才发
+    # 通知**（见 ``api/auth.py``）。锁的是延迟轮的话，压根不会有邮件，
+    # 用例却会把账算到 SMTP 服务器头上。
+    assert lockout.delay_state(user)["hard_locked"], (
         "账号没有进入硬锁 —— 通知事件压根没触发，"
         "别去怪 SMTP 服务器（这次登录多半被节流、账号已锁着，或请求本身出了错）")
 
