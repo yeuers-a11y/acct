@@ -314,14 +314,14 @@ onMounted(() => { loadConfig(); loadRuns() })
 <style scoped>
 .ds-form { max-width: 760px; }
 .keep-form { margin-top: 12px; }
-.form-hint { margin-left: 12px; font-size: 12px; }
-.unit { margin-left: 6px; font-size: 13px; color: #64748b; }
-.card-title { margin: 0 0 6px; font-size: 15px; }
+.form-hint { margin-left: 12px; font-size: var(--cwq-font-sm); }
+.unit { margin-left: 6px; font-size: var(--cwq-font-base); color: var(--cwq-text-secondary); }
+.card-title { margin: 0 0 6px; font-size: var(--cwq-font-md); }
 .card-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }
 .card-head .card-title { margin: 0; }
 .card-actions { display: flex; gap: 10px; align-items: center; }
-.oss-key { font-size: 12px; color: #475569; word-break: break-all; }
-.err { color: #dc2626; font-size: 12px; }
-.footnote { margin-top: 10px; font-size: 12px; }
+.oss-key { font-size: var(--cwq-font-sm); color: var(--cwq-text-secondary); word-break: break-all; }
+.err { color: var(--cwq-danger); font-size: var(--cwq-font-sm); }
+.footnote { margin-top: 10px; font-size: var(--cwq-font-sm); }
 .hash-table { margin-top: 8px; }
 </style>

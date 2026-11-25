@@ -104,18 +104,18 @@ function onCancel() {
 .scd__head { display: flex; align-items: flex-start; gap: 11px; }
 .scd__icon {
   width: 26px; height: 26px; border-radius: 6px; flex: none;
-  display: grid; place-items: center; font-size: 15px;
-  background: #fff7ed; color: #b45309;
+  display: grid; place-items: center; font-size: var(--cwq-font-md);
+  background: var(--cwq-warn-soft); color: var(--cwq-p-amber-600);
 }
 .scd__text { min-width: 0; padding-top: 1px; }
-.scd__title { font-size: 15px; font-weight: 650; letter-spacing: -0.01em; color: var(--cwq-text); }
+.scd__title { font-size: var(--cwq-font-md); font-weight: 650; letter-spacing: -0.01em; color: var(--cwq-text); }
 .scd__lead {
-  margin: 5px 0 0; font-size: 12px; line-height: 1.75; color: var(--cwq-muted);
+  margin: 5px 0 0; font-size: var(--cwq-font-sm); line-height: 1.75; color: var(--cwq-muted);
 }
 .scd__lead b { color: var(--cwq-text); font-weight: 650; }
 
 .scd__tbl {
-  width: 100%; margin-top: 14px; border-collapse: collapse; font-size: 12px;
+  width: 100%; margin-top: 14px; border-collapse: collapse; font-size: var(--cwq-font-sm);
 }
 .scd__tbl th {
   text-align: left; font-weight: 600; color: var(--cwq-muted);
@@ -134,6 +134,6 @@ function onCancel() {
 }
 
 .scd__note {
-  margin: 12px 0 0; font-size: 12px; line-height: 1.75; color: var(--cwq-muted);
+  margin: 12px 0 0; font-size: var(--cwq-font-sm); line-height: 1.75; color: var(--cwq-muted);
 }
 </style>

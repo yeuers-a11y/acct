@@ -61,15 +61,15 @@ const pct = (k) => `${(k / 11) * 100}%`
   display: flex;
   align-items: center;
   justify-content: center;
-  font-size: 15px;
+  font-size: var(--cwq-font-md);
   color: var(--cwq-text);
   font-variant-numeric: tabular-nums;
 }
 /* 红字冲销：老规矩负数用红笔写。颜色压过落格线的灰，一眼分得出正负，
    复核时不用把数倒过来再算一遍符号。 */
-.is-red .amt-cell { color: #d93025; font-weight: 600; }
-.is-red .amt-caret { background: #d93025; }
-.is-red .amt-over { color: #d93025; font-weight: 600; }
+.is-red .amt-cell { color: var(--cwq-data-negative); font-weight: 600; }
+.is-red .amt-caret { background: var(--cwq-data-negative); }
+.is-red .amt-over { color: var(--cwq-data-negative); font-weight: 600; }
 
 /* 放不进 11 格时显示的原值：贴右摆，跟金额列的读法一致。
    一格放不下就换一种摆法 —— 但摆的必须是**原值**，
@@ -80,16 +80,16 @@ const pct = (k) => `${(k / 11) * 100}%`
   justify-content: flex-end;
   width: 100%;
   padding: 0 10px;
-  font-size: 15px;
+  font-size: var(--cwq-font-md);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
-.plain { border-left: 1px solid #ededed; }
-.blue { border-left: 1px solid #bde3f7; }
-.red { border-left: 1px solid #f2cbca; }
+.plain { border-left: 1px solid var(--cwq-border-subtle); }
+.blue { border-left: 1px solid var(--cwq-p-blue-200); }
+.red { border-left: 1px solid var(--cwq-p-red-100); }
 
 /* 选中：半透明的一层蓝，数字压在它上头照常读得清，底下的竖线也还透得出来。
    不用浏览器自带那块选中底色 —— 那是给有字的文本框准备的，在这里字是透明的，

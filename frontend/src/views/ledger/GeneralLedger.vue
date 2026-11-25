@@ -376,7 +376,7 @@ watch(() => [store.bookId, store.currentYear, store.periods.length], () => {
   flex-direction: column;
   margin-bottom: 12px;
   padding: 0 16px;
-  background: #fff;
+  background: var(--cwq-surface);
   border: 1px solid var(--cwq-border);
   border-radius: 6px;
 }
@@ -401,12 +401,12 @@ watch(() => [store.bookId, store.currentYear, store.periods.length], () => {
 .ledger-toolbar__label {
   flex: 0 0 auto;
   color: var(--cwq-muted);
-  font-size: 12px;
+  font-size: var(--cwq-font-sm);
   white-space: nowrap;
 }
 .ledger-toolbar__separator {
   color: var(--cwq-muted);
-  font-size: 12px;
+  font-size: var(--cwq-font-sm);
 }
 .ledger-toolbar__actions {
   display: flex;
@@ -426,11 +426,11 @@ watch(() => [store.bookId, store.currentYear, store.periods.length], () => {
 }
 
 .report-head { text-align: center; margin-bottom: 12px; }
-.report-title { margin: 0 0 4px; font-size: 19px; }
+.report-title { margin: 0 0 4px; font-size: var(--cwq-font-xl); }
 /* 没选科目时是页面自己的名字「总 账」，那两个字要撑开；选了就变成
    「库存现金总账」这样的账簿名，逐字排开反而松散。 */
 .report-title--plain { letter-spacing: 6px; }
-.report-sub { font-size: 13px; color: var(--cwq-muted); }
+.report-sub { font-size: var(--cwq-font-base); color: var(--cwq-muted); }
 /* 分页靠右，与 VoucherList 一致；no-print 让它不进纸面。 */
 .ledger-pager { display: flex; justify-content: flex-end; margin-top: 12px; }
 
@@ -438,8 +438,8 @@ watch(() => [store.bookId, store.currentYear, store.periods.length], () => {
 :deep(.el-table__row.row-opening > td.el-table__cell),
 :deep(.el-table__row.row-month-total > td.el-table__cell),
 :deep(.el-table__row.row-ytd-total > td.el-table__cell) {
-  font-size: 13px;
+  font-size: var(--cwq-font-base);
   font-weight: 600;
 }
-:deep(.el-table__row.row-month-total > td.el-table__cell) { background: #f7f9fb; }
+:deep(.el-table__row.row-month-total > td.el-table__cell) { background: var(--cwq-surface-sunken); }
 </style>

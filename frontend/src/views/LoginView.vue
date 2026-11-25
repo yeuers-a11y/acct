@@ -318,19 +318,19 @@ onMounted(async () => {
 <style scoped>
 .login-page {
   height: 100vh; display: flex; align-items: center; justify-content: center;
-  background: linear-gradient(135deg, #eef2ff, #f8fafc 60%, #ecfdf5);
+  background: linear-gradient(135deg, var(--cwq-surface-brand), var(--cwq-surface-sunken) 60%, var(--cwq-ok-soft));
 }
 .login-box {
   width: 380px;
   /* 窄屏（375/360 的手机）上固定 380px 会横向溢出，页面被推出可视区。
      宽度上限跟着视口走，宽屏下仍然就是 380px。 */
   max-width: calc(100vw - 32px);
-  background: #fff; padding: 32px; border-radius: 10px;
+  background: var(--cwq-surface); padding: 32px; border-radius: 10px;
   box-shadow: 0 12px 40px rgba(15, 23, 42, .08);
 }
-h1 { font-size: 22px; margin: 0 0 4px; }
-p { margin: 0 0 12px; font-size: 13px; }
-.hint { text-align: center; font-size: 12px; margin: 12px 0 0; line-height: 1.6; }
+h1 { font-size: var(--cwq-font-xl); margin: 0 0 4px; }
+p { margin: 0 0 12px; font-size: var(--cwq-font-base); }
+.hint { text-align: center; font-size: var(--cwq-font-sm); margin: 12px 0 0; line-height: 1.6; }
 
 /* ---- 二次验证：等邮件那一屏 ------------------------------------------------
    三件事，一件一件说清楚：
@@ -362,42 +362,42 @@ p { margin: 0 0 12px; font-size: 13px; }
 .mfa-box :deep(.el-button + .el-button) { margin-left: 0; }
 
 .mfa-title { display: flex; align-items: center; gap: 10px; }
-.mfa-title h2 { font-size: 16px; font-weight: 600; margin: 0; }
+.mfa-title h2 { font-size: var(--cwq-font-lg); font-weight: 600; margin: 0; }
 .mfa-badge {
   flex: none;
   width: 32px; height: 32px;
   display: inline-flex; align-items: center; justify-content: center;
   border-radius: 8px;
-  background: #eff6ff;
+  background: var(--cwq-surface-brand);
   color: var(--el-color-primary);
-  font-size: 17px;
+  font-size: var(--cwq-font-lg);
 }
 
 /* 收件地址：标签在上、地址在下，与全局 .card 同一套 6px 圆角与 1px 边。 */
 .mfa-mail {
   display: flex; flex-direction: column; gap: 2px;
   padding: 10px 12px;
-  background: #f8fafc;
+  background: var(--cwq-surface-sunken);
   border: 1px solid var(--cwq-border);
   border-radius: 6px;
 }
-.mfa-mail-label { font-size: 12px; color: var(--cwq-muted); }
-.mfa-mail-addr { font-size: 14px; font-weight: 600; color: var(--cwq-text); }
+.mfa-mail-label { font-size: var(--cwq-font-sm); color: var(--cwq-muted); }
+.mfa-mail-addr { font-size: var(--cwq-font-md); font-weight: 600; color: var(--cwq-text); }
 
 .mfa-steps { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 8px; }
-.mfa-steps li { display: flex; align-items: flex-start; gap: 8px; font-size: 13px; line-height: 1.7; color: #606266; }
+.mfa-steps li { display: flex; align-items: flex-start; gap: 8px; font-size: var(--cwq-font-base); line-height: 1.7; color: var(--cwq-text); }
 .mfa-step-n {
   flex: none;
   width: 16px; height: 16px; margin-top: 3px;
   border-radius: 50%;
-  background: #eff6ff; color: var(--el-color-primary);
-  font-size: 11px; font-weight: 600; line-height: 16px; text-align: center;
+  background: var(--cwq-surface-brand); color: var(--el-color-primary);
+  font-size: var(--cwq-font-xs); font-weight: 600; line-height: 16px; text-align: center;
 }
 .mfa-step-text { flex: 1; }
 
 .mfa-expire {
   display: flex; align-items: center; gap: 6px;
-  margin: 0; font-size: 12px; color: var(--cwq-muted);
+  margin: 0; font-size: var(--cwq-font-sm); color: var(--cwq-muted);
 }
 /* 快到期时提个醒 —— 用提醒色，不用错误色：这不是失败，是还剩不多时间。 */
 .mfa-expire.warn { color: var(--cwq-warn); }

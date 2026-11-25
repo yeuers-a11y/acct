@@ -114,6 +114,6 @@ onMounted(load)
 
 <style scoped>
 .ocr-form { max-width: 720px; }
-.form-hint { margin-left: 12px; font-size: 12px; }
-.unit { margin-left: 6px; font-size: 13px; color: #64748b; }
+.form-hint { margin-left: 12px; font-size: var(--cwq-font-sm); }
+.unit { margin-left: 6px; font-size: var(--cwq-font-base); color: var(--cwq-text-secondary); }
 </style>

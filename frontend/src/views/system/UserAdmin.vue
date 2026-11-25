@@ -512,5 +512,5 @@ onMounted(load)
 .mb { margin-bottom: 14px; }
 .mt { margin-top: 14px; }
 .mr { margin-right: 6px; }
-.muted { color: #999; }
+.muted { color: var(--cwq-text-muted); }
 </style>

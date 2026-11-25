@@ -104,20 +104,20 @@ const hoverBar = computed(() => (hover.value === null ? null : bars.value[hover.
 <style scoped>
 .spark-wrap { position: relative; display: inline-block; }
 .spark { display: block; overflow: visible; }
-.zero { stroke: #dce3ec; stroke-width: 1; }
+.zero { stroke: var(--cwq-border); stroke-width: 1; }
 .bar { opacity: .92; }
 .bar.on { opacity: 1; }
-.hit { fill: #000; fill-opacity: 0; }
+.hit { fill: var(--cwq-text); fill-opacity: 0; }
 .tip {
   /* 浮层贴在柱区**右边**：迷你柱在 Hero 卡片最下面，上面就是大数字与
      净利率，往上冒会盖住那些字；右边本来就是空白。 */
   position: absolute; left: calc(100% + 10px); top: 0;
   white-space: nowrap; padding: 6px 9px;
-  background: #fff; border: 1px solid #e8edf3; border-radius: 7px;
+  background: var(--cwq-surface); border: 1px solid var(--cwq-border-subtle); border-radius: 7px;
   box-shadow: 0 8px 24px rgba(27, 44, 72, .12);
-  pointer-events: none; font-size: 11.5px; z-index: 3;
+  pointer-events: none; font-size: var(--cwq-font-xs); z-index: 3;
 }
-.tip-head { font-size: 11px; color: #728094; margin-bottom: 2px; }
+.tip-head { font-size: var(--cwq-font-xs); color: var(--cwq-text-secondary); margin-bottom: 2px; }
 .tip-row { display: flex; align-items: center; gap: 6px; }
 /* 利润：红是盈、绿是亏（与柱子的分色一致） */
 .tip-row strong { font-weight: 600; font-variant-numeric: tabular-nums; }

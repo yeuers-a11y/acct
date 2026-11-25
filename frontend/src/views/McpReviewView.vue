@@ -637,31 +637,31 @@ onUnmounted(stop)
   flex-wrap: wrap;
   margin-bottom: 16px;
 }
-.review-heading h1 { margin: 0; font-size: 22px; line-height: 1.4; letter-spacing: -0.01em; }
-.review-sub { margin: 5px 0 0; color: var(--cwq-muted); font-size: 13px; }
+.review-heading h1 { margin: 0; font-size: var(--cwq-font-xl); line-height: 1.4; letter-spacing: -0.01em; }
+.review-sub { margin: 5px 0 0; color: var(--cwq-muted); font-size: var(--cwq-font-base); }
 .review-side { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .review-badge {
-  font-size: 12px;
+  font-size: var(--cwq-font-sm);
   line-height: 1;
   padding: 6px 10px;
   border-radius: 999px;
   font-weight: 600;
 }
-.review-badge.is-wait { background: #fef3c7; color: #92400e; }
-.review-badge.is-applied { background: #dcfce7; color: #15803d; }
-.review-badge.is-off { background: #f1f5f9; color: #64748b; }
-.review-remain { font-size: 12px; color: var(--cwq-muted); white-space: nowrap; }
+.review-badge.is-wait { background: var(--cwq-warn-soft); color: var(--cwq-p-amber-700); }
+.review-badge.is-applied { background: var(--cwq-p-green-100); color: var(--cwq-p-green-600); }
+.review-badge.is-off { background: var(--cwq-surface-sunken); color: var(--cwq-text-secondary); }
+.review-remain { font-size: var(--cwq-font-sm); color: var(--cwq-muted); white-space: nowrap; }
 .review-remain.warn { color: var(--cwq-warn); font-weight: 600; }
 .review-back {
   padding: 7px 11px;
   border: 1px solid var(--cwq-border);
   border-radius: 6px;
-  color: #4567aa;
-  background: #fff;
-  font-size: 13px;
+  color: var(--cwq-text-secondary);
+  background: var(--cwq-surface);
+  font-size: var(--cwq-font-base);
   text-decoration: none;
 }
-.review-back:hover { border-color: #9db4e5; }
+.review-back:hover { border-color: var(--cwq-p-blue-200); }
 
 /* ---------------- 「会发生什么」 ---------------- */
 .review-hero {
@@ -671,10 +671,10 @@ onUnmounted(stop)
   border: 1px solid transparent;
   border-left: 3px solid var(--cwq-primary);
 }
-.review-hero.is-wait { background: #f5f8ff; border-color: #dbe7ff; border-left-color: var(--cwq-primary); }
-.hero-title { margin: 0; font-size: 16px; font-weight: 700; }
-.review-hero.is-wait .hero-title { color: #1d4ed8; }
-.hero-desc { margin: 6px 0 0; font-size: 13px; line-height: 1.7; color: #475569; }
+.review-hero.is-wait { background: var(--cwq-surface-brand); border-color: var(--cwq-surface-brand); border-left-color: var(--cwq-primary); }
+.hero-title { margin: 0; font-size: var(--cwq-font-lg); font-weight: 700; }
+.review-hero.is-wait .hero-title { color: var(--cwq-primary-hover); }
+.hero-desc { margin: 6px 0 0; font-size: var(--cwq-font-base); line-height: 1.7; color: var(--cwq-text-secondary); }
 
 .review-notices { display: flex; flex-direction: column; gap: 8px; margin-bottom: 12px; }
 .review-loading, .review-error { margin-bottom: 12px; }
@@ -682,7 +682,7 @@ onUnmounted(stop)
 
 /* ---------------- 一张连续的纸面 ---------------- */
 .review-paper {
-  background: #fff;
+  background: var(--cwq-surface);
   border: 1px solid var(--cwq-border);
   border-radius: 10px;
   overflow: hidden;
@@ -690,21 +690,21 @@ onUnmounted(stop)
 .paper-block { padding: 18px 20px; }
 /* 从第二块起，标题上下各留一样的白：上面那道分隔线到标题 11px，
    标题到对照表也是 11px（用户 2026-11-14 指出的）。 */
-.paper-block + .paper-block { border-top: 1px solid #f1f5f9; padding-top: 10px; }
+.paper-block + .paper-block { border-top: 1px solid var(--cwq-border-subtle); padding-top: 10px; }
 
 /* ---------------- 摘要 ---------------- */
-.brief-title { margin: 0; font-size: 16px; }
-.brief-count { margin: 4px 0 0; font-size: 13px; color: var(--cwq-muted); }
-.brief-block { margin-top: 14px; padding-top: 12px; border-top: 1px solid #f1f5f9; }
-.brief-label { font-size: 13px; color: var(--cwq-muted); }
+.brief-title { margin: 0; font-size: var(--cwq-font-lg); }
+.brief-count { margin: 4px 0 0; font-size: var(--cwq-font-base); color: var(--cwq-muted); }
+.brief-block { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--cwq-border-subtle); }
+.brief-label { font-size: var(--cwq-font-base); color: var(--cwq-muted); }
 .brief-reason {
   margin: 4px 0 0;
   padding-left: 10px;
   border-left: 2px solid var(--cwq-border);
-  font-size: 14px;
+  font-size: var(--cwq-font-md);
   line-height: 1.8;
 }
-.brief-check { margin: 12px 0 0; font-size: 13px; }
+.brief-check { margin: 12px 0 0; font-size: var(--cwq-font-base); }
 .brief-check.ok { color: var(--cwq-ok); }
 .brief-check.bad { color: var(--cwq-danger); }
 
@@ -718,33 +718,33 @@ onUnmounted(stop)
   flex-wrap: wrap;
   margin-bottom: 11px;
 }
-.op-head h2 { margin: 0; font-size: 15px; }
+.op-head h2 { margin: 0; font-size: var(--cwq-font-md); }
 .op-changed {
-  font-size: 11px;
+  font-size: var(--cwq-font-xs);
   font-weight: 600;
-  color: #92400e;
-  background: #fef3c7;
+  color: var(--cwq-p-amber-700);
+  background: var(--cwq-warn-soft);
   border-radius: 4px;
   padding: 2px 7px;
 }
-.op-sub { font-size: 12px; color: var(--cwq-muted); }
-.op-remark { margin: 0 0 10px; font-size: 13px; color: var(--cwq-muted); }
+.op-sub { font-size: var(--cwq-font-sm); color: var(--cwq-muted); }
+.op-remark { margin: 0 0 10px; font-size: var(--cwq-font-base); color: var(--cwq-muted); }
 
 .compare { border: 1px solid var(--cwq-border); border-radius: 8px; overflow: hidden; }
 .compare-head,
 .compare-row { display: grid; grid-template-columns: 1fr 1fr; }
 .compare-head .cell {
-  background: #f8fafc;
+  background: var(--cwq-surface-sunken);
   font-weight: 600;
-  font-size: 12px;
-  color: #64748b;
+  font-size: var(--cwq-font-sm);
+  color: var(--cwq-text-secondary);
   letter-spacing: 0.02em;
 }
-.compare-row { border-top: 1px solid #f1f5f9; }
-.compare-row.quiet .subject { color: #64748b; }
-.compare-row.is-changed .cell.after { box-shadow: inset 3px 0 0 #f59e0b; }
-.compare-row.is-added .cell.after { box-shadow: inset 3px 0 0 #16a34a; background: #f0fdf4; }
-.compare-row.is-removed .cell.before { box-shadow: inset 3px 0 0 #dc2626; background: #fef2f2; }
+.compare-row { border-top: 1px solid var(--cwq-border-subtle); }
+.compare-row.quiet .subject { color: var(--cwq-text-secondary); }
+.compare-row.is-changed .cell.after { box-shadow: inset 3px 0 0 var(--cwq-data-profit); }
+.compare-row.is-added .cell.after { box-shadow: inset 3px 0 0 var(--cwq-ok); background: var(--cwq-ok-soft); }
+.compare-row.is-removed .cell.before { box-shadow: inset 3px 0 0 var(--cwq-danger); background: var(--cwq-danger-soft); }
 .cell {
   padding: 10px 12px;
   min-width: 0;
@@ -755,42 +755,42 @@ onUnmounted(stop)
   justify-content: center;
   gap: 3px;
 }
-.cell.after { border-left: 1px solid #f1f5f9; }
-.line-label { font-size: 12px; color: var(--cwq-muted); }
+.cell.after { border-left: 1px solid var(--cwq-border-subtle); }
+.line-label { font-size: var(--cwq-font-sm); color: var(--cwq-muted); }
 /* 凭证号·日期一行，合计靠这行的右边（用户 2026-11-14 定的）。 */
 .line-head { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; }
-.line-total { font-size: 13px; }
+.line-total { font-size: var(--cwq-font-base); }
 /* 合计一行：标签与金额同一行、上下居中，标签不再是灰色小字（用户 2026-11-14 定的）。 */
 .total-line { align-items: center; }
-.total-label { font-size: 14px; }
-.line-text { font-size: 13px; line-height: 1.7; white-space: pre-wrap; word-break: break-word; }
+.total-label { font-size: var(--cwq-font-md); }
+.line-text { font-size: var(--cwq-font-base); line-height: 1.7; white-space: pre-wrap; word-break: break-word; }
 .line-main { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
-.subject { font-size: 14px; }
+.subject { font-size: var(--cwq-font-md); }
 .dir {
-  font-size: 11px;
+  font-size: var(--cwq-font-xs);
   padding: 1px 6px;
   border-radius: 4px;
-  background: #f1f5f9;
-  color: #475569;
+  background: var(--cwq-surface-sunken);
+  color: var(--cwq-text-secondary);
 }
 .amount {
   margin-left: auto;
   font-variant-numeric: tabular-nums;
-  font-size: 14px;
+  font-size: var(--cwq-font-md);
   white-space: nowrap;
 }
-.amount.strong { font-weight: 700; font-size: 15px; }
+.amount.strong { font-weight: 700; font-size: var(--cwq-font-md); }
 .amount.red { color: var(--cwq-danger); }
 .delta {
-  font-size: 12px;
+  font-size: var(--cwq-font-sm);
   font-weight: 600;
-  color: #b45309;
-  background: #fef3c7;
+  color: var(--cwq-p-amber-600);
+  background: var(--cwq-warn-soft);
   border-radius: 4px;
   padding: 1px 6px;
   white-space: nowrap;
 }
-.line-sub { font-size: 12px; color: #64748b; line-height: 1.6; white-space: pre-wrap; word-break: break-word; }
+.line-sub { font-size: var(--cwq-font-sm); color: var(--cwq-text-secondary); line-height: 1.6; white-space: pre-wrap; word-break: break-word; }
 /* 账务提案的一条分录（版式按用户 2026-11-14 的批注）：
    最左边方向徽章，右边科目名 + 紧贴它下面的摘要，最右金额整块上下居中。 */
 .mini-lines .line-main {
@@ -817,21 +817,21 @@ onUnmounted(stop)
 }
 .chip {
   font-style: normal;
-  font-size: 11px;
+  font-size: var(--cwq-font-xs);
   padding: 0 5px;
   border-radius: 3px;
-  background: #fef3c7;
-  color: #92400e;
+  background: var(--cwq-warn-soft);
+  color: var(--cwq-p-amber-700);
   margin-left: 4px;
   /* 「变了」只有两个字，摘要一长就被折成「变/了」两行（用户 2026-11-14 指出的）。 */
   white-space: nowrap;
   display: inline-block;
 }
-.compare-total { background: #fafbfc; }
+.compare-total { background: var(--cwq-surface-sunken); }
 .compare-total .amount { font-weight: 600; }
-.compare-total.is-changed .cell.after { box-shadow: inset 3px 0 0 #f59e0b; }
+.compare-total.is-changed .cell.after { box-shadow: inset 3px 0 0 var(--cwq-data-profit); }
 /* 已经挪进标题那一行：margin-left:auto 推到最右，上下由 op-head 的 align-items 居中。 */
-.balance-note { margin: 0 0 0 auto; font-size: 12px; color: var(--cwq-ok); }
+.balance-note { margin: 0 0 0 auto; font-size: var(--cwq-font-sm); color: var(--cwq-ok); }
 .balance-note.bad { color: var(--cwq-danger); font-weight: 600; }
 
 /* 第二阶段的动作清单：凭证清单、科目清单、期间链 */
@@ -843,14 +843,14 @@ onUnmounted(stop)
   flex-direction: column;
   gap: 4px;
 }
-.mini-list { font-size: 13px; }
+.mini-list { font-size: var(--cwq-font-base); }
 .mini-list li { display: flex; flex-direction: column; gap: 1px; }
-.mini-lines { margin: 4px 0 0; display: flex; flex-direction: column; gap: 4px; font-size: 13px; }
+.mini-lines { margin: 4px 0 0; display: flex; flex-direction: column; gap: 4px; font-size: var(--cwq-font-base); }
 /* 首期那一栏里也用它画一条分录：格子里已经有 3px 间距，别再叠 4px。 */
 .cell > .mini-lines { margin: 0; }
 /* 空清单的兜底文案：与说明文字同一档，不要跟着页面 16px 基准放大。 */
-.cell .muted { font-size: 12px; }
-.op-note { margin: 8px 0 0; font-size: 12px; color: var(--cwq-muted); line-height: 1.7; }
+.cell .muted { font-size: var(--cwq-font-sm); }
+.op-note { margin: 8px 0 0; font-size: var(--cwq-font-sm); color: var(--cwq-muted); line-height: 1.7; }
 
 /* ---------------- 执行结果 ---------------- */
 .result-row {
@@ -859,8 +859,8 @@ onUnmounted(stop)
   flex-wrap: wrap;
   align-items: baseline;
   padding: 7px 0;
-  border-top: 1px solid #f1f5f9;
-  font-size: 13px;
+  border-top: 1px solid var(--cwq-border-subtle);
+  font-size: var(--cwq-font-base);
 }
 .result-no { font-weight: 600; min-width: 70px; }
 .result-total { font-variant-numeric: tabular-nums; }
@@ -874,19 +874,19 @@ onUnmounted(stop)
   flex-wrap: wrap;
   margin-top: 12px;
   padding: 14px 16px;
-  background: #fff;
+  background: var(--cwq-surface);
   border: 1px solid var(--cwq-border);
   border-radius: 10px;
   position: sticky;
   bottom: 0;
   box-shadow: 0 -2px 12px rgba(15, 23, 42, 0.06);
 }
-.action-hint { margin: 0; font-size: 12px; line-height: 1.7; color: var(--cwq-muted); flex: 1 1 320px; }
+.action-hint { margin: 0; font-size: var(--cwq-font-sm); line-height: 1.7; color: var(--cwq-muted); flex: 1 1 320px; }
 .action-buttons { display: flex; gap: 8px; flex-wrap: wrap; }
 .action-buttons :deep(.el-button + .el-button) { margin-left: 0; }
 
-.confirm-list { margin: 0 0 10px; padding-left: 18px; font-size: 13px; line-height: 1.9; color: #475569; }
-.confirm-password { margin: 0 0 8px; font-size: 13px; color: var(--cwq-muted); }
+.confirm-list { margin: 0 0 10px; padding-left: 18px; font-size: var(--cwq-font-base); line-height: 1.9; color: var(--cwq-text-secondary); }
+.confirm-password { margin: 0 0 8px; font-size: var(--cwq-font-base); color: var(--cwq-muted); }
 
 @media (max-width: 720px) {
   .review-page { padding: 16px 10px 88px; }

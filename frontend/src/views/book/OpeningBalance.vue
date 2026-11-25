@@ -727,24 +727,24 @@ onMounted(async () => {
 </script>
 
 <style scoped>
-.page-title { margin: 0 0 2px; font-size: 18px; }
+.page-title { margin: 0 0 2px; font-size: var(--cwq-font-lg); }
 .filter-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .head-actions { display: flex; gap: 8px; align-items: center; }
 .mb { margin-bottom: 12px; }
 .mt { margin-top: 8px; }
 .check { display: flex; gap: 20px; align-items: center; flex-wrap: wrap; }
 .check .tag { font-weight: 700; }
-.check b { font-size: 15px; }
+.check b { font-size: var(--cwq-font-md); }
 .diff, .bad b { color: var(--cwq-danger); }
 .ok .tag { color: var(--cwq-ok); }
 .cat-title { font-weight: 700; margin-bottom: 8px; }
-.grid { width: 100%; border-collapse: collapse; font-size: 13px; }
+.grid { width: 100%; border-collapse: collapse; font-size: var(--cwq-font-base); }
 .grid th, .grid td { border-bottom: 1px solid var(--cwq-border); padding: 5px 8px; }
-.grid th { background: #f7f8fa; font-weight: 600; text-align: left; }
+.grid th { background: var(--cwq-surface-sunken); font-weight: 600; text-align: left; }
 .grid .code { width: 130px; color: var(--cwq-muted); }
 .grid .dir { width: 88px; text-align: center; }
 .grid .dir .flip { cursor: pointer; user-select: none; }
-.grid .dir .rev { margin-left: 4px; font-size: 11px; color: var(--cwq-danger); }
+.grid .dir .rev { margin-left: 4px; font-size: var(--cwq-font-xs); color: var(--cwq-danger); }
 .grid .amt { width: 220px; }
 /* 上级科目的小计跟别的格子长得一模一样，只把字加粗一点 ——
    「这是下级加出来的」靠粗体说，不靠换个盒子说 */

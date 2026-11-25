@@ -9,7 +9,7 @@
 .pd-root {
   padding: 16px 20px 40px;
   color: var(--cwq-text, #303133);
-  font-size: 14px;
+  font-size: var(--cwq-font-md);
   line-height: 1.5;
 }
 
@@ -25,14 +25,14 @@
 
 .pd-root h3 {
   margin: 0;
-  font-size: 14px;
+  font-size: var(--cwq-font-md);
   font-weight: 600;
 }
 
 .pd-hint {
   margin: 4px 0 0;
   color: var(--cwq-muted, #909399);
-  font-size: 12px;
+  font-size: var(--cwq-font-sm);
   line-height: 1.7;
 }
 
@@ -59,7 +59,7 @@
   border-radius: 8px;
   background: transparent;
   cursor: pointer;
-  font-size: 13.5px;
+  font-size: var(--cwq-font-base);
   color: var(--cwq-chrome-text, #5b6472);
   transition: color .15s, background .15s;
 }
@@ -69,16 +69,12 @@
 }
 
 .pd-tab.on {
-  background: #fff;
+  background: var(--cwq-surface);
   color: var(--cwq-primary, #2563eb);
   font-weight: 600;
   box-shadow: 0 1px 2px rgba(20, 28, 40, .1);
 }
 
-.pd-tab:focus-visible {
-  outline: 2px solid var(--cwq-primary, #2563eb);
-  outline-offset: -2px;
-}
 
 /* 两组页签之间的竖线：前三个是每月固定支出的规则，后三个是摊销。 */
 .pd-tab-sep {
@@ -86,7 +82,7 @@
   width: 1px;
   height: 18px;
   margin: 0 8px;
-  background: #d3d9e2;
+  background: var(--cwq-border-strong);
 }
 
 /* ------------------------------------------------------------------ 控件 */
@@ -100,9 +96,9 @@
   margin: 0 8px 0 0;
   border: 1px solid var(--cwq-border, #dcdfe6);
   border-radius: 6px;
-  background: #fff;
+  background: var(--cwq-surface);
   cursor: pointer;
-  font-size: 14px;
+  font-size: var(--cwq-font-md);
   color: var(--cwq-text, #303133);
   transition: color .15s, border-color .15s, background .15s;
 }
@@ -116,14 +112,14 @@
 .pd-btn.pd-primary {
   border-color: var(--cwq-primary, #2563eb);
   background: var(--cwq-primary, #2563eb);
-  color: #fff;
+  color: var(--cwq-text-inverse);
   font-weight: 500;
 }
 
 .pd-btn.pd-primary:hover:not(:disabled) {
-  background: #1d4ed8;
-  border-color: #1d4ed8;
-  color: #fff;
+  background: var(--cwq-primary-hover);
+  border-color: var(--cwq-primary-hover);
+  color: var(--cwq-text-inverse);
 }
 
 .pd-btn:disabled {
@@ -138,12 +134,12 @@
   margin: 0;
   border: 0;
   background: transparent;
-  font-size: 13px;
+  font-size: var(--cwq-font-base);
   color: var(--cwq-primary, #2563eb);
 }
 
 .pd-btn.pd-link:hover:not(:disabled) {
-  background: #eff4fd;
+  background: var(--cwq-surface-brand);
 }
 
 .pd-btn.pd-link.pd-danger {
@@ -151,14 +147,14 @@
 }
 
 .pd-btn.pd-link.pd-danger:hover:not(:disabled) {
-  background: #fef2f2;
+  background: var(--cwq-danger-soft);
 }
 
 .pd-mini {
   height: 26px;
   padding: 0 10px;
   margin: 0;
-  font-size: 12px;
+  font-size: var(--cwq-font-sm);
 }
 
 .pd-danger {
@@ -179,31 +175,31 @@
   padding: 0 10px;
   border: 1px solid var(--cwq-border, #dcdfe6);
   border-radius: 6px;
-  background: #fff;
-  font-size: 14px;
+  background: var(--cwq-surface);
+  font-size: var(--cwq-font-md);
   font-family: inherit;
   color: var(--cwq-text, #303133);
   transition: border-color .15s, box-shadow .15s;
 }
 
+/* 聚焦：边框变主色，不画环（全局要求，见 styles/main.css）。 */
 .pd-root input:focus,
 .pd-root select:focus {
   outline: none;
   border-color: var(--cwq-primary, #2563eb);
-  box-shadow: 0 0 0 2px rgba(37, 99, 235, .12);
 }
 
 .pd-root input:disabled,
 .pd-root select:disabled {
-  background: #f5f7fa;
-  color: #a8abb2;
+  background: var(--cwq-surface-sunken);
+  color: var(--cwq-text-muted);
 }
 
 .pd-field {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  font-size: 13px;
+  font-size: var(--cwq-font-base);
   color: var(--cwq-muted, #909399);
 }
 
@@ -235,7 +231,7 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  font-size: 13px;
+  font-size: var(--cwq-font-base);
   color: var(--cwq-text, #303133);
   cursor: pointer;
 }
@@ -250,7 +246,7 @@
   margin: 0 0 16px;
   border: 1px solid var(--cwq-border, #e4e7ed);
   border-radius: 8px;
-  background: #fff;
+  background: var(--cwq-surface);
 }
 
 .pd-card-head {
@@ -263,7 +259,7 @@
 
 .pd-card-head h2 {
   margin: 0;
-  font-size: 15px;
+  font-size: var(--cwq-font-md);
   font-weight: 600;
 }
 
@@ -275,7 +271,7 @@
   flex-wrap: wrap;
   padding: 12px 18px;
   border-top: 1px solid var(--cwq-hairline, #e8ebf0);
-  background: #fafbfc;
+  background: var(--cwq-surface-sunken);
   border-radius: 0 0 8px 8px;
 }
 
@@ -301,7 +297,7 @@
   align-items: center;
   gap: 8px;
   margin: 0 0 20px;
-  font-size: 13px;
+  font-size: var(--cwq-font-base);
   font-weight: 600;
   color: var(--cwq-chrome-strong, #1f2733);
 }
@@ -342,7 +338,7 @@
 }
 
 .pd-form-label {
-  font-size: 12.5px;
+  font-size: var(--cwq-font-base);
   font-weight: 500;
   letter-spacing: .02em;
   color: var(--cwq-chrome-text, #5b6472);
@@ -365,9 +361,9 @@
 
 .pd-form-hint {
   margin: 0;
-  font-size: 12px;
+  font-size: var(--cwq-font-sm);
   line-height: 1.55;
-  color: #98a2b1;
+  color: var(--cwq-text-muted);
 }
 
 /* ------------------------------------------------------------------ 分录表 */
@@ -393,9 +389,9 @@
 
 .pd-entry-head {
   padding: 9px 12px;
-  background: #f7f8fa;
+  background: var(--cwq-surface-sunken);
   border-bottom: 1px solid var(--cwq-border, #e4e7ed);
-  font-size: 12px;
+  font-size: var(--cwq-font-sm);
   font-weight: 600;
   color: var(--cwq-muted, #909399);
 }
@@ -415,7 +411,7 @@
 }
 
 .pd-entry:hover {
-  background: #fafbfc;
+  background: var(--cwq-surface-sunken);
 }
 
 .pd-cell {
@@ -459,7 +455,7 @@
   margin-top: 12px;
   padding: 6px 14px;
   border-radius: 6px;
-  font-size: 13px;
+  font-size: var(--cwq-font-base);
 }
 
 .pd-balance b {
@@ -467,8 +463,8 @@
   font-weight: 600;
 }
 
-.pd-balance.ok { background: #f0fdf4; color: #15803d; }
-.pd-balance.bad { background: #fffbeb; color: #b45309; }
+.pd-balance.ok { background: var(--cwq-ok-soft); color: var(--cwq-p-green-600); }
+.pd-balance.bad { background: var(--cwq-warn-soft); color: var(--cwq-p-amber-600); }
 
 /* 摘要这一列：输入框 + 「变量」按钮一行，下面跟着实时解析结果。 */
 .pd-summary {
@@ -493,14 +489,14 @@
 }
 
 .pd-var-preview {
-  font-size: 11px;
-  color: #529b2e;
+  font-size: var(--cwq-font-xs);
+  color: var(--cwq-ok);
   word-break: break-all;
 }
 
 .pd-var-warn {
-  font-size: 11px;
-  color: #b88230;
+  font-size: var(--cwq-font-xs);
+  color: var(--cwq-p-amber-600);
 }
 
 .pd-warn-list {
@@ -515,13 +511,13 @@
   overflow-x: auto;
   border: 1px solid var(--cwq-border, #e4e7ed);
   border-radius: 8px;
-  background: #fff;
+  background: var(--cwq-surface);
 }
 
 .pd-table {
   width: 100%;
   border-collapse: collapse;
-  font-size: 13px;
+  font-size: var(--cwq-font-base);
 }
 
 /* 分行分录会把行撑成三行高，其余列跟着居中 —— 靠顶会让「每月 / 金额 / 状态」
@@ -535,7 +531,7 @@
 }
 
 .pd-table th {
-  background: #f7f8fa;
+  background: var(--cwq-surface-sunken);
   font-weight: 600;
   color: var(--cwq-muted, #909399);
   white-space: nowrap;
@@ -546,7 +542,7 @@
 }
 
 .pd-table tbody tr:hover td {
-  background: #fafbfc;
+  background: var(--cwq-surface-sunken);
 }
 
 /* 数字右对齐。注意要写成 `.pd-table td.pd-num`：单写 `.pd-num` 会被上面
@@ -602,7 +598,7 @@
 }
 
 .pd-sub {
-  font-size: 12px;
+  font-size: var(--cwq-font-sm);
   color: var(--el-text-color-secondary, #909399);
 }
 
@@ -614,24 +610,24 @@
   height: 22px;
   line-height: 22px;
   border-radius: 11px;
-  font-size: 12px;
+  font-size: var(--cwq-font-sm);
   white-space: nowrap;
 }
 
 .pd-tag-success {
-  background: #f0f9eb;
-  color: #529b2e;
+  background: var(--cwq-ok-soft);
+  color: var(--cwq-ok);
 }
 
 .pd-tag-info {
-  background: #f4f4f5;
-  color: #73767a;
+  background: var(--cwq-surface-hover);
+  color: var(--cwq-text-secondary);
 }
 
 /* 进行中：摊销计划的状态之一（其余两种是「已摊完」与「停用/未开始」）。 */
 .pd-tag-warning {
-  background: #fdf6ec;
-  color: #b88230;
+  background: var(--cwq-warn-soft);
+  color: var(--cwq-p-amber-600);
 }
 
 /* ------------------------------------------------------------------ 空状态 */
@@ -641,13 +637,13 @@
   padding: 32px 20px;
   border: 1px dashed var(--cwq-border, #dcdfe6);
   border-radius: 8px;
-  background: #fff;
+  background: var(--cwq-surface);
   text-align: center;
 }
 
 .pd-empty-title {
   margin: 0 0 4px;
-  font-size: 14px;
+  font-size: var(--cwq-font-md);
   font-weight: 500;
   color: var(--cwq-text, #303133);
 }
@@ -657,29 +653,29 @@
 .pd-msg {
   margin: 0 0 12px;
   padding: 9px 14px;
-  border: 1px solid #d9ecff;
+  border: 1px solid var(--cwq-p-blue-200);
   border-radius: 6px;
-  background: #ecf5ff;
+  background: var(--cwq-surface-brand);
   color: var(--cwq-primary, #2563eb);
-  font-size: 13px;
+  font-size: var(--cwq-font-base);
   line-height: 1.6;
 }
 
 /* 失败：同一个位置换成红底。蓝底的「保存失败」看着像喜报。 */
 .pd-msg.pd-msg-bad {
-  border-color: #fde2e2;
-  background: #fef0f0;
+  border-color: var(--cwq-p-red-100);
+  background: var(--cwq-danger-soft);
   color: var(--cwq-danger, #dc2626);
 }
 
 .pd-confirm {
   margin: 0 0 12px;
   padding: 9px 14px;
-  border: 1px solid #faecd8;
+  border: 1px solid var(--cwq-p-amber-100);
   border-radius: 6px;
-  background: #fdf6ec;
-  color: #b88230;
-  font-size: 13px;
+  background: var(--cwq-warn-soft);
+  color: var(--cwq-p-amber-600);
+  font-size: var(--cwq-font-base);
 }
 
 /* 试算 / 记账 / 摊销的结果：也做成一张卡片，不然它像浮在页面上的几行字。 */
@@ -688,7 +684,7 @@
   padding: 16px 18px;
   border: 1px solid var(--cwq-border, #e4e7ed);
   border-radius: 8px;
-  background: #fff;
+  background: var(--cwq-surface);
 }
 
 .pd-result h3 {
@@ -698,11 +694,11 @@
 .pd-err {
   margin: 8px 0;
   padding: 9px 14px;
-  border: 1px solid #fde2e2;
+  border: 1px solid var(--cwq-p-red-100);
   border-radius: 6px;
-  background: #fef0f0;
+  background: var(--cwq-danger-soft);
   color: var(--cwq-danger, #dc2626);
-  font-size: 13px;
+  font-size: var(--cwq-font-base);
   line-height: 1.6;
 }
 
@@ -713,7 +709,7 @@
 
 .pd-skip {
   margin: 8px 0;
-  font-size: 12px;
+  font-size: var(--cwq-font-sm);
   color: var(--el-text-color-secondary, #909399);
 }
 
@@ -767,7 +763,7 @@
   background: transparent;
   cursor: pointer;
   text-align: left;
-  font-size: 13px;
+  font-size: var(--cwq-font-base);
   color: var(--el-text-color-primary, #303133);
 }
 
@@ -777,7 +773,7 @@
 
 /* 键盘高亮的那一条：回车选的就是它，不高亮用户看不出回车会选中什么。 */
 .pd-subject-opt.on {
-  background: #eff4fd;
+  background: var(--cwq-surface-brand);
   color: var(--cwq-primary, #2563eb);
   font-weight: 600;
 }
@@ -808,7 +804,7 @@
 }
 
 .pd-var-head {
-  font-size: 12px;
+  font-size: var(--cwq-font-sm);
   color: var(--el-text-color-regular, #606266);
   margin-bottom: 4px;
   line-height: 1.9;
@@ -823,9 +819,9 @@
   height: 22px;
   border: none;
   border-radius: 3px;
-  background: #eff4fd;
+  background: var(--cwq-surface-brand);
   color: var(--cwq-primary, #2563eb);
-  font-size: 12px;
+  font-size: var(--cwq-font-sm);
   font-weight: 600;
   cursor: pointer;
 }
@@ -836,7 +832,9 @@
 }
 
 .pd-var-caret {
-  font-size: 10px;
+  /* 11px 而不是 10px：10px 低于 WCAG 的最小可读字号。
+     这是下拉箭头，不是正文，视觉上差不了多少。 */
+  font-size: var(--cwq-font-xs);
   line-height: 1;
 }
 
@@ -851,7 +849,7 @@
 .pd-var-target-select {
   height: 26px;
   padding: 0 6px;
-  font-size: 12px;
+  font-size: var(--cwq-font-sm);
   border: 1px solid var(--el-border-color, #dcdfe6);
   border-radius: 4px;
   background: var(--el-fill-color-blank, #fff);
@@ -860,7 +858,7 @@
 
 .pd-var-head strong {
   color: var(--el-text-color-primary, #303133);
-  font-size: 13px;
+  font-size: var(--cwq-font-base);
 }
 
 /* 变量有二十来条：列表自己滚，表头吸顶。 */
@@ -875,7 +873,7 @@
 .pd-var-table {
   width: 100%;
   border-collapse: collapse;
-  font-size: 12px;
+  font-size: var(--cwq-font-sm);
 }
 
 .pd-var-table th,
@@ -899,7 +897,7 @@
 }
 
 .pd-var-row:hover {
-  background: #eff4fd;
+  background: var(--cwq-surface-brand);
 }
 
 .pd-var-row td:first-child {

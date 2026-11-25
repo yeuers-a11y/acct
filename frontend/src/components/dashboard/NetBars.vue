@@ -153,14 +153,14 @@ const money = (v) => reportNumber(v)
 </template>
 
 <style scoped>
-.nets { --muted: #728094; --grid: #eef1f6; --axis: #dce3ec; }
+.nets { --muted: var(--cwq-text-secondary); --grid: var(--cwq-border-subtle); --axis: var(--cwq-border); }
 .plot-wrap { position: relative; }
 .plot { width: 100%; height: auto; display: block; overflow: visible; }
 .grid line { stroke: var(--grid); stroke-width: 1; }
 .baseline { stroke: var(--axis); stroke-width: 1; }
-.tick { fill: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+.tick { fill: var(--muted); font-size: var(--cwq-font-xs); font-variant-numeric: tabular-nums; }
 .bar {
-  stroke: #fff;
+  stroke: var(--cwq-surface);
   stroke-width: 2;
   opacity: 0;
   animation: rise 600ms cubic-bezier(.22,.61,.36,1) forwards;
@@ -172,11 +172,11 @@ const money = (v) => reportNumber(v)
   position: absolute; transform: translateX(-50%);
   padding: 7px 10px;
   white-space: nowrap;   /* 不许折行 */
-  background: #fff; border: 1px solid #e8edf3; border-radius: 8px;
+  background: var(--cwq-surface); border: 1px solid var(--cwq-border-subtle); border-radius: 8px;
   box-shadow: 0 8px 24px rgba(27, 44, 72, .1);
-  pointer-events: none; font-size: 12px;
+  pointer-events: none; font-size: var(--cwq-font-sm);
 }
-.tip-head { font-size: 11px; color: var(--muted); margin-bottom: 2px; }
+.tip-head { font-size: var(--cwq-font-xs); color: var(--muted); margin-bottom: 2px; }
 .tip-row { display: flex; align-items: center; gap: 8px; }
 /* 数字靠左：这张浮层只有一行，没必要撑出一列对齐 */
 .tip-row strong {

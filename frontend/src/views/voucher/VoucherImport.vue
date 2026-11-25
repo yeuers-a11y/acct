@@ -272,12 +272,12 @@ onMounted(loadHistory)
 .mt { margin-top: 14px; }
 .mb { margin-bottom: 14px; }
 .mt-xs { margin-top: 6px; }
-.entry { display: flex; gap: 10px; font-size: 12px; line-height: 1.7; }
+.entry { display: flex; gap: 10px; font-size: var(--cwq-font-sm); line-height: 1.7; }
 .entry .sub { width: 190px; }
-.entry .sum { flex: 1; color: #666; }
+.entry .sum { flex: 1; color: var(--cwq-text-secondary); }
 .entry .amt { width: 130px; text-align: right; font-family: ui-monospace, monospace; }
-.entry .dr { color: #c0392b; }
-.entry .cr { color: #1e8449; }
-:deep(.row-bad) { background: #fdf0ef; }
-.drop-list { margin: 6px 0 0; padding-left: 20px; font-size: 12px; line-height: 1.8; }
+.entry .dr { color: var(--cwq-danger); }
+.entry .cr { color: var(--cwq-ok); }
+:deep(.row-bad) { background: var(--cwq-danger-soft); }
+.drop-list { margin: 6px 0 0; padding-left: 20px; font-size: var(--cwq-font-sm); line-height: 1.8; }
 </style>

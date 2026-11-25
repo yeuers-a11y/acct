@@ -64,5 +64,5 @@ async function submit() {
 </script>
 
 <style scoped>
-.field-note { margin-top: 6px; color: var(--el-text-color-secondary); font-size: 12px; line-height: 1.4; }
+.field-note { margin-top: 6px; color: var(--el-text-color-secondary); font-size: var(--cwq-font-sm); line-height: 1.4; }
 </style>

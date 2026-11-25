@@ -286,10 +286,10 @@ async function apply() {
 .period-block { margin-bottom: 18px; }
 .period-head { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; }
 .pcode { font-weight: 600; font-family: ui-monospace, monospace; }
-.muted { color: #999; }
+.muted { color: var(--cwq-text-muted); }
 .new-no { color: var(--cwq-primary); font-weight: 600; }
 /* 结转损益那几张：它们会被排到号段末尾，标出来才看得出「为什么它排在最后」 */
-.carry { color: #b88230; font-weight: 600; }
+.carry { color: var(--cwq-p-amber-600); font-weight: 600; }
 .mono { font-family: ui-monospace, monospace; }
-:deep(.row-changed) { background: #fdf6ec; }
+:deep(.row-changed) { background: var(--cwq-warn-soft); }
 </style>

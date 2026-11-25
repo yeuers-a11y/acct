@@ -9,6 +9,10 @@ import 'element-plus/es/components/message-box/style/css'
 
 import App from './App.vue'
 import router from './router'
+// 令牌层**先于** main.css 载入：main.css 里用到的 --cwq-* 都由 tokens.css
+// 定义（语义名 + 旧名兼容桥）。顺序反了的话，main.css 里那句 `:root`
+// 会把兼容桥覆盖掉。
+import './styles/tokens.css'
 import './styles/main.css'
 import { onUnauthorized, onMfaReauth, onArchiveExpired, onArchiveActivity } from './api/client'
 import {

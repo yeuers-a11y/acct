@@ -261,24 +261,30 @@ const money = (v) => reportNumber(v)
 </template>
 
 <style scoped>
-.trend { --ink: #182230; --muted: #728094; --grid: #eef1f6; --axis: #dce3ec; }
-/* 颜色走 CSS 变量：同一条线在图例、浮层、画布里必须是同一个色 */
-.line-key { display: inline-block; width: 14px; height: 2px; border-radius: 2px; background: var(--k); }
+.trend { --ink: var(--cwq-text); --muted: var(--cwq-text-secondary); --grid: var(--cwq-border-subtle); --axis: var(--cwq-border); }
+/* 颜色走 CSS 变量：同一条线在图例、浮层、画布里必须是同一个色。
+   高度 3px 与画布里的线宽 2.5px 配平（图例粗一线更清楚）。 */
+.line-key { display: inline-block; width: 14px; height: 3px; border-radius: 2px; background: var(--k); }
 .plot-wrap { position: relative; }
 .plot { width: 100%; height: auto; display: block; overflow: visible; }
 .grid line { stroke: var(--grid); stroke-width: 1; }
 .baseline { stroke: var(--axis); stroke-width: 1; }
-.tick { fill: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+.tick { fill: var(--muted); font-size: var(--cwq-font-xs); font-variant-numeric: tabular-nums; }
 .line {
   fill: none;
-  stroke-width: 2;
+  /* 2.5px 而不是 2px：趋势线本来就细，1px 在高分屏上只剩一个像素点，
+     2.5px 才读得出「这是一条线」。色值那边已经过了 1.4.11 的 3:1
+     （橙 --cwq-data-profit 对白底 3.56:1），不用再靠加粗补对比度 ——
+     改色会作废 colors.js 里那份 ΔE 校验，加宽不会。图例色块同宽，
+     图例与线的粗细得一致。 */
+  stroke-width: 2.5;
   stroke-linejoin: round;
   stroke-linecap: round;
   stroke-dasharray: 1;
   stroke-dashoffset: 1;
   animation: draw 900ms cubic-bezier(.22,.61,.36,1) forwards;
 }
-.dot { stroke: #fff; stroke-width: 2; }
+.dot { stroke: var(--cwq-surface); stroke-width: 2; }
 .crosshair { stroke: var(--axis); stroke-width: 1; }
 @keyframes draw { to { stroke-dashoffset: 0; } }
 @media (prefers-reduced-motion: reduce) {
@@ -291,15 +297,15 @@ const money = (v) => reportNumber(v)
   /* 整块不许折行：折行会把「收入」压成竖排（见 tipStyle 的边界对齐） */
   white-space: nowrap;
   padding: 8px 10px;
-  background: #fff;
-  border: 1px solid #e8edf3;
+  background: var(--cwq-surface);
+  border: 1px solid var(--cwq-border-subtle);
   border-radius: 8px;
   box-shadow: 0 8px 24px rgba(27, 44, 72, .1);
   pointer-events: none;
-  font-size: 12px;
+  font-size: var(--cwq-font-sm);
 }
-.tip-head { font-size: 11px; color: var(--muted); margin-bottom: 4px; }
-.tip-muted { color: #b4451b; }
+.tip-head { font-size: var(--cwq-font-xs); color: var(--muted); margin-bottom: 4px; }
+.tip-muted { color: var(--cwq-p-amber-600); }
 .tip-row { display: flex; align-items: center; gap: 6px; line-height: 1.7; }
 /* 数字右对齐：读者比的是数，标签在左、数在右边缘齐。
    给一个最小宽度是让三行的**小数点也对齐**（tabular-nums 等宽数字，

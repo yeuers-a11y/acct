@@ -427,10 +427,10 @@ const unpostedPl = computed(() => {
 
 <style scoped>
 .dash {
-  --ink: #182230;
-  --muted: #728094;
-  --faint: #9aa5b4;
-  --line: #e8edf3;
+  --ink: var(--cwq-text);
+  --muted: var(--cwq-text-secondary);
+  --faint: var(--cwq-text-muted);
+  --line: var(--cwq-border);
 }
 
 .board {
@@ -444,7 +444,7 @@ const unpostedPl = computed(() => {
 .board.refreshing { opacity: .55; }
 
 .card {
-  background: #fff;
+  background: var(--cwq-surface);
   border: 1px solid var(--line);
   border-radius: 8px;
   padding: 18px;
@@ -464,11 +464,11 @@ const unpostedPl = computed(() => {
   display: flex; flex-direction: column;
 }
 .eyebrow {
-  font-size: 11px; font-weight: 700; letter-spacing: .1em;
+  font-size: var(--cwq-font-xs); font-weight: 700; letter-spacing: .1em;
   color: var(--muted); text-transform: none; margin-bottom: 10px;
 }
 .hero-value {
-  font-size: 44px; font-weight: 600; line-height: 1.05;
+  font-size: var(--cwq-font-3xl); font-weight: 600; line-height: 1.05;
   letter-spacing: -.01em; color: var(--ink);
   /* 大数字用**比例数字**：tabular 会让 121 显得松 */
   font-variant-numeric: proportional-nums;
@@ -478,14 +478,14 @@ const unpostedPl = computed(() => {
 /* 负号跟数字同色：亏的钱一眼要看出来，不能是灰的 */
 .hero-sign { font-weight: 600; }
 .hero-row { display: flex; align-items: baseline; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
-.delta-note { font-size: 12px; color: var(--muted); }
-.hero-margin { margin-top: 10px; font-size: 13px; color: #5b6472; }
-.hero-margin strong { color: var(--ink); font-size: 15px; font-weight: 600; }
+.delta-note { font-size: var(--cwq-font-sm); color: var(--muted); }
+.hero-margin { margin-top: 10px; font-size: var(--cwq-font-base); color: var(--cwq-text-secondary); }
+.hero-margin strong { color: var(--ink); font-size: var(--cwq-font-md); font-weight: 600; }
 /* 盈亏色要压过上面的墨色 —— 净利率是亏的，得一眼看出是亏 */
 .hero-margin strong.gain { color: v-bind(INCOME); }
 .hero-margin strong.loss { color: v-bind(EXPENSE); }
 .hero-spark { margin-top: auto; padding-top: 16px; }
-.spark-caption { margin-top: 6px; font-size: 10.5px; color: var(--faint); }
+.spark-caption { margin-top: 6px; font-size: var(--cwq-font-xs); color: var(--faint); }
 
 /* ---- KPI ---- */
 .kpis {
@@ -500,14 +500,14 @@ const unpostedPl = computed(() => {
 }
 .card.fill-v { display: flex; flex-direction: column; }
 .card.fill-v .nets { flex: 1; display: flex; flex-direction: column; justify-content: center; }
-.kpi-label { font-size: 12px; color: var(--muted); margin-bottom: 8px; }
+.kpi-label { font-size: var(--cwq-font-sm); color: var(--muted); margin-bottom: 8px; }
 .kpi-value {
-  font-size: 24px; font-weight: 600; color: var(--ink); line-height: 1.1;
+  font-size: var(--cwq-font-2xl); font-weight: 600; color: var(--ink); line-height: 1.1;
   font-variant-numeric: tabular-nums; letter-spacing: -.01em;
   white-space: nowrap;
 }
 .kpi-sub {
-  margin-top: 7px; font-size: 11.5px; color: var(--faint);
+  margin-top: 7px; font-size: var(--cwq-font-xs); color: var(--faint);
   display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
 }
 .money { font-variant-numeric: tabular-nums; }
@@ -520,34 +520,36 @@ const unpostedPl = computed(() => {
 .d1 { color: v-bind(INCOME); }
 .d-1 { color: v-bind(EXPENSE); }
 .d0 { color: var(--muted); }
-.delta { font-weight: 600; font-size: 12.5px; }
-.delta.sm { font-size: 11px; }
+.delta { font-weight: 600; font-size: var(--cwq-font-base); }
+.delta.sm { font-size: var(--cwq-font-xs); }
 
 /* ---- 卡片头 ---- */
 .card-head { display: flex; align-items: baseline; gap: 10px; margin-bottom: 12px; }
 .legend { display: flex; gap: 16px; margin-left: auto; }
-.key { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); }
-.line-key { display: inline-block; width: 14px; height: 2px; border-radius: 2px; background: var(--k); }
-.card-head .title { font-size: 14px; font-weight: 600; color: var(--ink); }
-.card-head .hint { font-size: 11.5px; color: var(--faint); }
+.key { display: inline-flex; align-items: center; gap: 6px; font-size: var(--cwq-font-sm); color: var(--muted); }
+/* 图例色块与图里的线同粗（线 2.5px，色块 3px）：图例与线对不上，
+   读者要靠「这块颜色像哪条线」去认，认错了整张图就读错了。 */
+.line-key { display: inline-block; width: 14px; height: 3px; border-radius: 2px; background: var(--k); }
+.card-head .title { font-size: var(--cwq-font-md); font-weight: 600; color: var(--ink); }
+.card-head .hint { font-size: var(--cwq-font-xs); color: var(--faint); }
 
 /* ---- 资产负债 ---- */
 .bal { list-style: none; margin: 0; padding: 0; }
 .bal-row + .bal-row { margin-top: 12px; }
 .bal-head { display: flex; align-items: baseline; gap: 8px; }
-.bal-name { flex: 1; font-size: 12.5px; color: var(--ink); }
-.bal-amt { font-size: 12.5px; font-weight: 600; color: var(--ink); white-space: nowrap; }
+.bal-name { flex: 1; font-size: var(--cwq-font-base); color: var(--ink); }
+.bal-amt { font-size: var(--cwq-font-base); font-weight: 600; color: var(--ink); white-space: nowrap; }
 .bal-amt.neg { color: v-bind(INCOME); }
-.bal-track { display: block; height: 6px; margin-top: 4px; border-radius: 3px; background: #f1f4f8; overflow: hidden; }
+.bal-track { display: block; height: 6px; margin-top: 4px; border-radius: 3px; background: var(--cwq-surface-hover); overflow: hidden; }
 .bal-fill { display: block; height: 100%; border-radius: 3px; transition: width .5s cubic-bezier(.22,.61,.36,1); }
 /* 平衡提示用墨色：它不是「好消息」也不是「坏消息」，只是一句陈述；
    染成绿色会让它看着像另一个指标。不平时才转红。 */
-.bal-check { margin-top: 14px; font-size: 12px; color: var(--ink); }
+.bal-check { margin-top: 14px; font-size: var(--cwq-font-sm); color: var(--ink); }
 .bal-check.bad { color: v-bind(INCOME); font-weight: 600; }
-.bal-pl { margin-top: 8px; font-size: 11.5px; color: var(--faint); }
-.empty { font-size: 12px; color: var(--faint); padding: 18px 0; text-align: center; }
+.bal-pl { margin-top: 8px; font-size: var(--cwq-font-xs); color: var(--faint); }
+.empty { font-size: var(--cwq-font-sm); color: var(--faint); padding: 18px 0; text-align: center; }
 .table-card { grid-column: span 12; }
-.no-posted { margin-left: 6px; font-size: 11px; color: #b4451b; }
+.no-posted { margin-left: 6px; font-size: var(--cwq-font-xs); color: var(--cwq-p-amber-600); }
 
 /* 窄屏：8+4 → 全部单列；4+4+4 → 6+6 */
 @media (max-width: 1180px) {

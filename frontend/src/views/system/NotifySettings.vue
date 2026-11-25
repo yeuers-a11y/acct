@@ -213,9 +213,9 @@ onMounted(load)
 .notify-form { max-width: 760px; }
 /* .mb 不在全局样式里（别的页面都是各自 scoped 定义），这里补一个。 */
 .mb { margin-bottom: 14px; }
-.form-hint { margin-left: 12px; font-size: 12px; }
-.unit { margin-left: 6px; font-size: 13px; color: #64748b; }
+.form-hint { margin-left: 12px; font-size: var(--cwq-font-sm); }
+.unit { margin-left: 6px; font-size: var(--cwq-font-base); color: var(--cwq-text-secondary); }
 .card-title { font-weight: 600; margin-bottom: 8px; }
-.event-list { margin: 0; padding-left: 20px; line-height: 1.9; color: #475569; }
-.note { margin-top: 10px; font-size: 12px; }
+.event-list { margin: 0; padding-left: 20px; line-height: 1.9; color: var(--cwq-text-secondary); }
+.note { margin-top: 10px; font-size: var(--cwq-font-sm); }
 </style>

@@ -560,12 +560,15 @@ t('表格只接可见行，不再递归渲染隐藏科目', () => {
   assert.doesNotMatch(SRC, /:expand-row-keys=|:tree-props=|default-expand-all/)
 })
 
-t('展开箭头无常驻边框，支持键盘与开合状态', () => {
+t('展开箭头无常驻边框，是真按钮且带开合状态', () => {
   assert.match(SRC, /<button v-if="row\._hasKids" type="button" class="subject-toggle"/)
   assert.match(SRC, /:aria-expanded="row\._expanded"/)
   assert.match(SRC, /@click\.stop="onExpandChange\(row, !row\._expanded\)"/)
   assert.match(SRC, /\.subject-toggle \{[^}]*border: 0;[^}]*background: transparent;/)
-  assert.match(SRC, /\.subject-toggle:focus-visible/)
+  // 焦点环整个项目都不画（2026-11-25 用户要求，见 tests/no_focus_ring.test.mjs）。
+  // 键盘可用性靠「它是真的 <button>」保证 —— Tab 能到、回车能触发，
+  // 不靠画一圈蓝环。
+  assert.doesNotMatch(SRC, /\.subject-toggle:focus-visible/)
 })
 
 t('默认只生成一、二级可见行，隐藏后代不交给表格', () => {

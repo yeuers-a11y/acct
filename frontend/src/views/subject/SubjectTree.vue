@@ -491,12 +491,8 @@ watch(() => [store.bookId, year.value], load)
   background: var(--el-fill-color);
   color: var(--el-color-primary);
 }
-.subject-toggle:focus-visible {
-  outline: 2px solid var(--el-color-primary);
-  outline-offset: 1px;
-}
 .subject-toggle .el-icon {
-  font-size: 12px;
+  font-size: var(--cwq-font-sm);
   transition: transform 0.15s ease;
 }
 .subject-toggle .is-expanded {

@@ -64,7 +64,7 @@ const money = (v) => reportNumber(v)
         <span class="track">
           <span
             class="fill"
-            :style="{ width: r.pct + '%', background: r.muted ? '#c9d2de' : color }"
+            :style="{ width: r.pct + '%', background: r.muted ? 'var(--cwq-border-strong)' : color }"
           />
         </span>
         <span v-if="r.share !== null" class="share">{{ r.share }}%</span>
@@ -78,20 +78,20 @@ const money = (v) => reportNumber(v)
 .row + .row { margin-top: 10px; }
 .head { display: flex; align-items: baseline; gap: 8px; }
 .name {
-  flex: 1; min-width: 0; font-size: 12.5px; color: #182230;
+  flex: 1; min-width: 0; font-size: var(--cwq-font-base); color: var(--cwq-text);
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
-.muted .name { color: #728094; }
-.amount { font-size: 12.5px; font-weight: 600; color: #182230; white-space: nowrap; }
-.muted .amount { color: #728094; font-weight: 500; }
+.muted .name { color: var(--cwq-text-secondary); }
+.amount { font-size: var(--cwq-font-base); font-weight: 600; color: var(--cwq-text); white-space: nowrap; }
+.muted .amount { color: var(--cwq-text-secondary); font-weight: 500; }
 .foot { display: flex; align-items: center; gap: 8px; margin-top: 3px; }
-.track { flex: 1; height: 6px; border-radius: 3px; background: #f1f4f8; overflow: hidden; }
+.track { flex: 1; height: 6px; border-radius: 3px; background: var(--cwq-surface-hover); overflow: hidden; }
 .fill {
   display: block; height: 100%; border-radius: 3px;
   transition: width .5s cubic-bezier(.22,.61,.36,1);
 }
-.share { font-size: 11px; color: #9aa5b4; font-variant-numeric: tabular-nums; min-width: 42px; text-align: right; }
+.share { font-size: var(--cwq-font-xs); color: var(--cwq-text-muted); font-variant-numeric: tabular-nums; min-width: 42px; text-align: right; }
 .money { font-variant-numeric: tabular-nums; }
-.empty { font-size: 12px; color: #9aa5b4; padding: 18px 0; text-align: center; }
+.empty { font-size: var(--cwq-font-sm); color: var(--cwq-text-muted); padding: 18px 0; text-align: center; }
 @media (prefers-reduced-motion: reduce) { .fill { transition: none; } }
 </style>

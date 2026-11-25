@@ -306,7 +306,7 @@ defineExpose({ normalizeWidths })
 .slot { position: absolute; }
 .slot-label {
   position: absolute; top: -20px; left: 0;
-  font-size: 11px; color: #94a3b8; pointer-events: none;
+  font-size: 11px; color: var(--cwq-text-muted); pointer-events: none;
 }
 
 /* 元素框：平时完全不挡视线，悬停/选中才显形 */
@@ -327,14 +327,14 @@ defineExpose({ normalizeWidths })
 .tag {
   position: absolute; top: -17px; left: -1px; display: none;
   padding: 1px 6px; border-radius: 4px 4px 0 0;
-  background: var(--cwq-chrome-active, #2563eb); color: #fff;
+  background: var(--cwq-chrome-active, #2563eb); color: var(--cwq-text-inverse);
   font-size: 10px; line-height: 14px; white-space: nowrap; pointer-events: none;
 }
 .el.sel .tag { display: block; }
 
 /* 角把手：只比边框宽一点点，鼠标好抓，又不至于盖住内容 */
 .grip {
-  position: absolute; width: 9px; height: 9px; background: #fff;
+  position: absolute; width: 9px; height: 9px; background: var(--cwq-surface);
   border: 1.5px solid var(--cwq-chrome-active, #2563eb); border-radius: 2px;
 }
 .grip.nw { left: -5px; top: -5px; cursor: nwse-resize; }
@@ -355,26 +355,26 @@ defineExpose({ normalizeWidths })
 
 .slot-empty {
   position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
-  color: #94a3b8; font-size: 12px; pointer-events: none; text-align: center; padding: 0 20px;
+  color: var(--cwq-text-muted); font-size: 12px; pointer-events: none; text-align: center; padding: 0 20px;
 }
 
 /* 就地编辑 */
 .inline-edit {
   position: absolute; z-index: 5; box-sizing: border-box;
-  background: #fff; border: 1.5px solid var(--cwq-chrome-active, #2563eb);
+  background: var(--cwq-surface); border: 1.5px solid var(--cwq-chrome-active, #2563eb);
   border-radius: 3px; box-shadow: 0 6px 20px rgba(15, 23, 42, .18);
   padding: 4px; min-width: 140px;
 }
 .inline-edit textarea {
   width: 100%; height: 100%; min-height: 34px; resize: vertical;
-  border: 0; outline: none; font: inherit; line-height: 1.4; color: #1f2733;
+  border: 0; outline: none; font: inherit; line-height: 1.4; color: var(--cwq-text);
 }
 .inline-tip {
   display: flex; align-items: center; justify-content: space-between; gap: 8px;
-  font-size: 10px; color: #94a3b8; padding-top: 2px;
+  font-size: 10px; color: var(--cwq-text-muted); padding-top: 2px;
 }
 .inline-tip button {
-  border: 0; background: var(--cwq-chrome-active, #2563eb); color: #fff;
+  border: 0; background: var(--cwq-chrome-active, #2563eb); color: var(--cwq-text-inverse);
   font-size: 10px; border-radius: 3px; padding: 2px 8px; cursor: pointer;
 }
 </style>

@@ -147,7 +147,7 @@ async function savePassword() {
 .profile-page { max-width: 760px; margin: 0 auto; }
 .settings-card {
   overflow: hidden;
-  background: #fff;
+  background: var(--cwq-surface);
   border: 1px solid var(--cwq-border);
   border-radius: 10px;
   box-shadow: 0 2px 10px rgba(30, 48, 80, .04);
@@ -159,8 +159,8 @@ async function savePassword() {
   padding: 22px 24px;
   align-items: start;
 }
-.settings-row + .settings-row { border-top: 1px solid #eef1f5; }
-.row-intro h3 { margin: 9px 0 0; color: #2f3b4d; font-size: 15px; font-weight: 600; }
+.settings-row + .settings-row { border-top: 1px solid var(--cwq-border-subtle); }
+.row-intro h3 { margin: 9px 0 0; color: var(--cwq-text); font-size: var(--cwq-font-md); font-weight: 600; }
 .field-grid { display: grid; gap: 0 16px; }
 .basic-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .password-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }

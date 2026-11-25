@@ -828,9 +828,9 @@ async function doYearEnd() {
   margin-bottom: 16px;
 }
 .headline-main { display: flex; align-items: baseline; gap: 10px; }
-.eyebrow { font-size: 12px; color: var(--cwq-muted); }
+.eyebrow { font-size: var(--cwq-font-sm); color: var(--cwq-muted); }
 .headline-code {
-  font-size: 26px;
+  font-size: var(--cwq-font-2xl);
   font-weight: 650;
   letter-spacing: -0.01em;
   font-variant-numeric: tabular-nums;
@@ -849,7 +849,7 @@ async function doYearEnd() {
 .tile {
   display: flex;
   flex-direction: column;
-  background: #fff;
+  background: var(--cwq-surface);
   border: 1px solid var(--cwq-border);
   border-radius: 8px;
   padding: 14px;
@@ -861,33 +861,33 @@ async function doYearEnd() {
   border-radius: 6px;
   display: grid;
   place-items: center;
-  font-size: 15px;
+  font-size: var(--cwq-font-md);
   flex: none;
 }
-.tile-icon.blue   { background: #eff5ff; color: #2563eb; }
-.tile-icon.green  { background: #f0fdf4; color: #16a34a; }
-.tile-icon.red    { background: #fef2f2; color: #dc2626; }
-.tile-icon.purple { background: #f5f3ff; color: #7c3aed; }
-.tile-title { font-weight: 600; font-size: 14px; }
+.tile-icon.blue   { background: var(--cwq-surface-brand); color: var(--cwq-primary); }
+.tile-icon.green  { background: var(--cwq-ok-soft); color: var(--cwq-ok); }
+.tile-icon.red    { background: var(--cwq-danger-soft); color: var(--cwq-danger); }
+.tile-icon.purple { background: var(--cwq-surface-brand); color: var(--cwq-primary); }
+.tile-title { font-weight: 600; font-size: var(--cwq-font-md); }
 
 /* 状态行是这一块的重点：颜色 + 图标，不用读文字就知道能不能点 */
 .tile-status {
   display: flex;
   align-items: center;
   gap: 5px;
-  font-size: 12px;
+  font-size: var(--cwq-font-sm);
   line-height: 1.5;
   margin-bottom: 8px;
   min-height: 18px;
 }
-.tile-status.ok   { color: #15803d; }
-.tile-status.warn { color: #b45309; }
+.tile-status.ok   { color: var(--cwq-p-green-600); }
+.tile-status.warn { color: var(--cwq-p-amber-600); }
 .tile-status.idle { color: var(--cwq-muted); }
 .tile-status .el-icon { flex: none; }
 
 .tile-desc {
   margin: 0 0 12px;
-  font-size: 12px;
+  font-size: var(--cwq-font-sm);
   line-height: 1.6;
   color: var(--cwq-muted);
   flex: 1;
@@ -903,17 +903,17 @@ async function doYearEnd() {
   align-items: center;
   gap: 8px;
   margin: -4px 0 12px;
-  font-size: 12px;
+  font-size: var(--cwq-font-sm);
 }
 .tile-profit-label {
   flex: 0 0 auto;
   color: var(--cwq-muted);
-  font-size: 12px;
+  font-size: var(--cwq-font-sm);
   white-space: nowrap;
 }
 .tile-profit :deep(.tile-profit-select) { flex: 1 1 auto; min-width: 0; }
 .tile-profit.warn :deep(.el-select__selected-item),
-.tile-profit.warn :deep(.el-select__placeholder) { color: #b45309; font-weight: 600; }
+.tile-profit.warn :deep(.el-select__placeholder) { color: var(--cwq-p-amber-600); font-weight: 600; }
 
 /* ---- 整年月度宫格 ---- */
 .year-card { padding: 16px; }
@@ -936,37 +936,36 @@ async function doYearEnd() {
   min-height: 104px;
   border-radius: 8px;
   border: 1px solid var(--cwq-border);
-  background: #fff;
+  background: var(--cwq-surface);
   display: flex;
   flex-direction: column;
   gap: 8px;
   justify-content: space-between;
   transition: border-color .15s, box-shadow .15s, background-color .15s;
 }
-.month:hover { border-color: #c3cad6; }
-.month:focus-visible { outline: 2px solid var(--cwq-primary); outline-offset: 1px; }
+.month:hover { border-color: var(--cwq-border-strong); }
 
-.m-code { font-size: 16px; font-weight: 650; letter-spacing: -0.01em; font-variant-numeric: tabular-nums; }
-.m-stat { font-size: 13px; color: var(--cwq-muted); font-variant-numeric: tabular-nums; }
+.m-code { font-size: var(--cwq-font-lg); font-weight: 650; letter-spacing: -0.01em; font-variant-numeric: tabular-nums; }
+.m-stat { font-size: var(--cwq-font-base); color: var(--cwq-muted); font-variant-numeric: tabular-nums; }
 
 .m-bar {
   display: block;
   height: 4px;
   border-radius: 2px;
-  background: #eef1f5;
+  background: var(--cwq-border-subtle);
   overflow: hidden;
 }
 .m-bar-fill { display: block; height: 100%; border-radius: 2px; }
 
-.month.locked { background: #f6fbf7; border-color: #cfe9d6; }
-.month.locked .m-code { color: #15803d; }
+.month.locked { background: var(--cwq-ok-soft); border-color: var(--cwq-p-green-100); }
+.month.locked .m-code { color: var(--cwq-p-green-600); }
 .month.locked .m-bar-fill { background: var(--cwq-ok); }
 
-.month.pending { background: #fffdf6; border-color: #f0dcb0; }
-.month.pending .m-code { color: #b45309; }
+.month.pending { background: var(--cwq-warn-soft); border-color: var(--cwq-p-amber-100); }
+.month.pending .m-code { color: var(--cwq-p-amber-600); }
 .month.pending .m-bar-fill { background: var(--cwq-warn); }
 
-.month.idle .m-code { color: #a8abb2; }
+.month.idle .m-code { color: var(--cwq-text-muted); }
 
 .month.current {
   border-color: var(--cwq-primary);
@@ -977,7 +976,7 @@ async function doYearEnd() {
   display: flex;
   gap: 18px;
   flex-wrap: wrap;
-  font-size: 12px;
+  font-size: var(--cwq-font-sm);
   padding-top: 12px;
   border-top: 1px solid var(--cwq-border);
 }
@@ -991,6 +990,6 @@ async function doYearEnd() {
 }
 .dot.ok   { background: var(--cwq-ok); }
 .dot.warn { background: var(--cwq-warn); }
-.dot.idle { background: #d5d8dd; }
+.dot.idle { background: var(--cwq-border-strong); }
 .dot.cur  { background: var(--cwq-primary); }
 </style>

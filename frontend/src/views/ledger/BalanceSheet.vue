@@ -332,8 +332,8 @@ watch([periodId, fromId], load)
 /* 加载失败横幅与工具条之间的距离（el-alert 默认贴着上面那一块）。 */
 .mb { margin-bottom: 12px; }
 .report-head { text-align: center; margin-bottom: 10px; }
-.report-title { margin: 0 0 4px; font-size: 19px; letter-spacing: 4px; }
-.report-sub { font-size: 13px; color: var(--cwq-muted); }
+.report-title { margin: 0 0 4px; font-size: var(--cwq-font-xl); letter-spacing: 4px; }
+.report-sub { font-size: var(--cwq-font-base); color: var(--cwq-muted); }
 .ledger :deep(.cell) { padding: 4px 8px; }
 /* 总账 / 明细账是多级表头，Element Plus 对 thead.is-group 自带浅灰底；
    余额表是单级表头，默认白底，并排看差一层灰。补成同一种灰。 */

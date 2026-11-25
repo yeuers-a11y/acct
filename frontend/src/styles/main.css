@@ -1,13 +1,12 @@
-:root {
-  --cwq-bg: #f4f6f9;
-  --cwq-border: #e4e7ed;
-  --cwq-text: #303133;
-  --cwq-muted: #909399;
-  --cwq-primary: #2563eb;
-  --cwq-ok: #16a34a;
-  --cwq-warn: #d97706;
-  --cwq-danger: #dc2626;
-}
+/* 全局底子。
+ *
+ * 颜色、字号、间距的**来源**在 tokens.css —— 这里只放「版式」：
+ * 页面骨架、通用块、外壳、打印样式。
+ *
+ * 本文件里不写具体色值：所有颜色都走 var(--cwq-*)，
+ * 那些变量由 tokens.css 定义（语义名 + 旧名兼容桥）。
+ * 往这里加裸十六进制 = 把新颜色又塞回散落状态。
+ */
 
 * { box-sizing: border-box; }
 
@@ -15,9 +14,10 @@ html, body, #app { height: 100%; margin: 0; }
 
 body {
   font-family: -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif;
-  font-size: 14px;
+  font-size: var(--cwq-font-base);
+  line-height: var(--cwq-leading);
   color: var(--cwq-text);
-  background: var(--cwq-bg);
+  background: var(--cwq-surface-page);
   -webkit-font-smoothing: antialiased;
 }
 
@@ -39,8 +39,8 @@ body {
 }
 
 .page-title {
-  font-size: 17px;
-  font-weight: 600;
+  font-size: var(--cwq-font-lg);
+  font-weight: var(--cwq-weight-bold);
   margin: 0;
 }
 
@@ -51,9 +51,9 @@ body {
   flex-wrap: wrap;
   margin-bottom: 12px;
   padding: 10px 12px;
-  background: #fff;
+  background: var(--cwq-surface);
   border: 1px solid var(--cwq-border);
-  border-radius: 6px;
+  border-radius: var(--cwq-radius-md);
 }
 
 .toolbar .spacer { flex: 1; }
@@ -67,17 +67,22 @@ body {
 }
 
 .card-head .title {
-  font-weight: 600;
+  font-weight: var(--cwq-weight-bold);
 }
 
 .card-head .hint {
-  font-size: 12px;
-  color: var(--cwq-muted);
+  font-size: var(--cwq-font-sm);
+  color: var(--cwq-text-muted);
 }
 
-.card { background: #fff; border: 1px solid var(--cwq-border); border-radius: 6px; padding: 14px; }
+.card {
+  background: var(--cwq-surface);
+  border: 1px solid var(--cwq-border);
+  border-radius: var(--cwq-radius-md);
+  padding: 14px;
+}
 
-.muted { color: var(--cwq-muted); }
+.muted { color: var(--cwq-text-muted); }
 
 /* 路由代码块尚未到达时使用的页面级骨架。使用不改变布局的中性块，
    数据回来后直接替换，不盖住已经可用的旧内容。 */
@@ -86,38 +91,66 @@ body {
 .cwq-skeleton-toolbar,
 .cwq-skeleton-row { display: flex; align-items: center; gap: 10px; }
 .cwq-skeleton-head { justify-content: space-between; margin-bottom: 14px; }
-.cwq-skeleton-toolbar { padding: 10px 12px; margin-bottom: 12px; border: 1px solid var(--cwq-border); background: #fff; border-radius: 6px; }
+.cwq-skeleton-toolbar { padding: 10px 12px; margin-bottom: 12px; border: 1px solid var(--cwq-border); background: var(--cwq-surface); border-radius: var(--cwq-radius-md); }
 .cwq-skeleton-line,
 .cwq-skeleton-block,
-.cwq-skeleton-cell { display: block; background: #e9edf3; border-radius: 4px; animation: cwq-skeleton-pulse 1.25s ease-in-out infinite; }
+.cwq-skeleton-cell { display: block; background: var(--cwq-p-gray-150); border-radius: var(--cwq-radius-sm); animation: cwq-skeleton-pulse 1.25s ease-in-out infinite; }
 .cwq-skeleton-title { width: 180px; height: 22px; }
 .cwq-skeleton-action { width: 84px; height: 30px; }
 .cwq-skeleton-block { width: 96px; height: 30px; }
-.cwq-skeleton-table { overflow: hidden; border: 1px solid var(--cwq-border); background: #fff; border-radius: 6px; }
-.cwq-skeleton-row { min-height: 42px; padding: 8px 12px; border-bottom: 1px solid #f0f2f5; }
+.cwq-skeleton-table { overflow: hidden; border: 1px solid var(--cwq-border); background: var(--cwq-surface); border-radius: var(--cwq-radius-md); }
+.cwq-skeleton-row { min-height: 42px; padding: 8px 12px; border-bottom: 1px solid var(--cwq-border-subtle); }
 .cwq-skeleton-row:last-child { border-bottom: 0; }
 .cwq-skeleton-cell { height: 16px; flex: 1; }
 .cwq-skeleton-cell:first-child { flex: 1.6; }
-.context-sync { color: var(--cwq-muted); font-size: 12px; white-space: nowrap; }
+.context-sync { color: var(--cwq-text-muted); font-size: var(--cwq-font-sm); white-space: nowrap; }
 .context-error { color: var(--cwq-danger); }
 @keyframes cwq-skeleton-pulse { 0%, 100% { opacity: .58; } 50% { opacity: 1; } }
 @media (prefers-reduced-motion: reduce) { .cwq-skeleton-line, .cwq-skeleton-block, .cwq-skeleton-cell { animation: none; } }
 
-.tag-ok { color: var(--cwq-ok); font-weight: 600; }
-.tag-bad { color: var(--cwq-danger); font-weight: 600; }
+.tag-ok { color: var(--cwq-ok); font-weight: var(--cwq-weight-bold); }
+.tag-bad { color: var(--cwq-danger); font-weight: var(--cwq-weight-bold); }
 
 .balance-check {
   display: flex;
   gap: 20px;
   align-items: center;
   padding: 8px 12px;
-  border-radius: 4px;
-  font-size: 13px;
+  border-radius: var(--cwq-radius-sm);
+  font-size: var(--cwq-font-base);
 }
 /* 只有不平衡时才渲染这一条（用户 2026-11-22），所以只有「不平」这一种配色。 */
-.balance-check.bad { background: #fef2f2; color: #b91c1c; }
+.balance-check.bad { background: var(--cwq-danger-soft); color: var(--cwq-p-red-600); }
 
 .el-table .cell { font-variant-numeric: tabular-nums; }
+
+/* ── 焦点：整个项目不画环 ─────────────────────────────────────
+
+   2026-11-25 用户明确要求：**不要焦点环**。
+
+   原来这里给 :focus-visible 套了一层「内白外蓝」的双层环。它落在
+   Element 的**内层 <input>** 上，而外壳 wrapper 自己还有一圈聚焦
+   边框 —— 两者圆角还不一样（4px vs 6px），叠出来就是登录页那个
+   密码框的样子：两个对不上的蓝框套在一起，像渲染坏了。现在整条撤掉。
+
+   聚焦不靠环表达，靠控件自己的状态：输入框聚焦时边框由灰变主色
+   （Element 原生行为，`is-focus`），按钮按下变深。浏览器默认那圈
+   outline 也一并关掉，否则它会自己冒出来。
+
+   **代价**：键盘用户看不到自己在哪儿（违反 WCAG 2.4.7）。
+   这是有意取舍，不是漏做。 */
+:focus-visible { outline: none; }
+
+/* 尊重系统的「减弱动态效果」设置：所有过渡/动画归零。
+   前庭功能障碍的人看滚动视差会难受。 */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: .01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: .01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
 
 /* 打印区域 */
 @media print {
@@ -126,7 +159,7 @@ body {
      多页内容会被裁在一屏里，第二页往后的行根本进不了打印队列。
      所以藏完导航还得把外壳的定高与滚动一并放开，让内容自己撑开。 */
   .no-print { display: none !important; }
-  html, body, #app { height: auto; overflow: visible; background: #fff; }
+  html, body, #app { height: auto; overflow: visible; background: var(--cwq-surface); }
   .shell { width: 100%; min-width: 0; margin: 0; height: auto; overflow: visible; --sb-w: 0px !important; }
   .main { width: 100%; margin-left: 0; height: auto; display: block; }
   .content { overflow: visible; }
@@ -138,18 +171,16 @@ body {
 /* ── 外壳：顶部模块条 + 左侧分类菜单 ──────────────────────────────────
    壳是浅色的。深色只适合做「一点点强调」—— 顶栏一条深蓝的 logo 块、
    选中项左侧一道竖条。整片铺深色会把旁边表格里的红绿数字一起压暗，
-   数字是这软件里唯一真正要看的东西，不该跟导航抢亮度。 */
+   数字是这软件里唯一真正要看的东西，不该跟导航抢亮度。
+
+   （暗色主题另开一套：见 tokens.css 的 prefers-color-scheme 段。
+   那里整体切深色，且把财务色提亮过——不切浅色壳、
+   只压暗表格数字那一套，这里刻意不做。） */
+
+/* 顶部一行的总高（顶栏 + 它的下边线）。侧栏表头必须跟它**一模一样高** ——
+   侧栏和顶栏并排，两条本该连成一条的下边线差了几像素，
+   就会在左上角露出一道错位的横线，看着像没对齐。 */
 :root {
-  --cwq-chrome-bg: #ffffff;
-  --cwq-chrome-2: #f7f8fa;      /* 侧栏 */
-  --cwq-chrome-text: #5b6472;
-  --cwq-chrome-strong: #1f2733; /* 标题级文字 */
-  --cwq-chrome-active: #2563eb;
-  --cwq-tabbar: #f2f4f7;
-  --cwq-hairline: #e8ebf0;
-  /* 顶部一行的总高（顶栏 + 它的下边线）。侧栏表头必须跟它**一模一样高** ——
-     侧栏和顶栏并排，两条本该连成一条的下边线差了几像素，
-     就会在左上角露出一道错位的横线，看着像没对齐。 */
   --cwq-chrome-top: 52px;
 }
 
@@ -178,20 +209,21 @@ body {
 .topbar {
   display: flex; align-items: center; gap: 4px; flex: 0 0 auto;
   height: var(--cwq-chrome-top); padding: 0 12px 0 8px;
-  background: var(--cwq-chrome-bg); color: var(--cwq-chrome-text);
-  border-bottom: 1px solid var(--cwq-hairline);
-  box-shadow: 0 1px 2px rgba(20, 28, 40, .04);
+  background: var(--cwq-surface);
+  color: var(--cwq-text-secondary);
+  border-bottom: 1px solid var(--cwq-border-subtle);
+  box-shadow: var(--cwq-shadow-sm);
 }
 .topbar .spacer { flex: 1; }
 
 .topbar .icon-btn {
   display: flex; align-items: center; justify-content: center;
-  width: 34px; height: 34px; border: 0; border-radius: 8px;
-  background: transparent; color: var(--cwq-chrome-text);
-  cursor: pointer; font-size: 17px; transition: background .15s, color .15s;
+  width: 34px; height: 34px; border: 0; border-radius: var(--cwq-radius-md);
+  background: transparent; color: var(--cwq-text-secondary);
+  cursor: pointer; font-size: var(--cwq-font-lg); transition: background var(--cwq-duration-fast), color var(--cwq-duration-fast);
 }
-.topbar .icon-btn:hover { background: #f1f4f9; color: var(--cwq-chrome-strong); }
-.topbar .icon-btn:disabled { color: #c3c9d4; cursor: not-allowed; }
+.topbar .icon-btn:hover { background: var(--cwq-surface-hover); color: var(--cwq-text); }
+.topbar .icon-btn:disabled { color: var(--cwq-p-gray-500); cursor: not-allowed; }
 /* 刷新 / 回首页紧挨着折叠按钮，属于同一组「我现在这一页」的动作；
    后面那排模块按钮靠自己的 margin-left 跟它们隔开。 */
 .topbar-actions { display: flex; align-items: center; gap: 2px; margin-left: 2px; }
@@ -204,51 +236,53 @@ body {
   position: relative;
   display: flex; align-items: center; gap: 6px; height: 100%;
   padding: 0 12px; border: 0; background: transparent;
-  color: var(--cwq-chrome-text); font-size: 14px;
-  white-space: nowrap; cursor: pointer; transition: color .15s;
+  color: var(--cwq-text-secondary); font-size: var(--cwq-font-md);
+  white-space: nowrap; cursor: pointer; transition: color var(--cwq-duration-fast);
 }
-.module:hover { color: var(--cwq-chrome-strong); }
-.module.active { color: var(--cwq-chrome-active); font-weight: 600; }
+.module:hover { color: var(--cwq-text); }
+.module.active { color: var(--cwq-text-brand); font-weight: var(--cwq-weight-bold); }
 /* 选中项下方那道细蓝线。比整块换色安静得多，也不会让顶栏被切成一段一段。 */
 .module.active::after {
   content: ''; position: absolute; left: 10px; right: 10px; bottom: 0;
-  height: 2px; border-radius: 2px 2px 0 0; background: var(--cwq-chrome-active);
+  height: 2px; border-radius: 2px 2px 0 0; background: var(--cwq-primary);
 }
 /* 分类之间那根竖线：顶栏那排模块按钮按分类断开。
    顶栏横向就那么宽，分类名写不下（要塞进去就得把「账套/年份/月份」那几个下拉挤掉），
    所以分类名在侧栏的分段标题上写，顶栏这边只留一根线。 */
 .module-sep {
   flex: 0 0 auto; width: 1px; height: 18px;
-  margin: 0 6px; background: var(--cwq-hairline);
+  margin: 0 6px; background: var(--cwq-border-subtle);
 }
 
 /* 顶栏里的下拉：白底上要靠描边立住，不然和文字糊成一片 */
 .topbar .ctx-select { width: 150px; margin-left: 8px; }
 .topbar .ctx-year { width: 104px; }
 .topbar .ctx-select .el-select__wrapper {
-  background: #f7f8fa; box-shadow: inset 0 0 0 1px var(--cwq-hairline); border-radius: 8px;
-  transition: background .15s, box-shadow .15s;
+  background: var(--cwq-surface-sunken);
+  box-shadow: inset 0 0 0 1px var(--cwq-border-subtle);
+  border-radius: var(--cwq-radius-md);
+  transition: background var(--cwq-duration-fast), box-shadow var(--cwq-duration-fast);
 }
-.topbar .ctx-select .el-select__wrapper:hover { background: #eef1f6; }
+.topbar .ctx-select .el-select__wrapper:hover { background: var(--cwq-surface-hover); }
 .topbar .ctx-select .el-select__wrapper.is-focused {
-  background: #fff; box-shadow: inset 0 0 0 1px var(--cwq-chrome-active);
+  background: var(--cwq-surface); box-shadow: inset 0 0 0 1px var(--cwq-primary);
 }
 .topbar .ctx-select .el-select__placeholder,
-.topbar .ctx-select .el-select__selected-item { color: var(--cwq-chrome-strong); }
+.topbar .ctx-select .el-select__selected-item { color: var(--cwq-text); }
 .topbar .ctx-tag { margin: 0 6px; }
 .topbar .user {
   display: flex; align-items: center; gap: 4px;
-  padding: 6px 10px; border-radius: 8px; cursor: pointer;
-  color: var(--cwq-chrome-strong); white-space: nowrap; transition: background .15s;
+  padding: 6px 10px; border-radius: var(--cwq-radius-md); cursor: pointer;
+  color: var(--cwq-text); white-space: nowrap; transition: background var(--cwq-duration-fast);
 }
-.topbar .user:hover { background: #f1f4f9; }
+.topbar .user:hover { background: var(--cwq-surface-hover); }
 
 /* ── 主体 ─────────────────────────────────────────────────────── */
 .sidebar {
   position: absolute; left: 0; top: 0; bottom: 0; z-index: 20;
   width: var(--sb-w); overflow-y: auto; overflow-x: hidden;
-  background: var(--cwq-chrome-2); color: var(--cwq-chrome-text);
-  border-right: 1px solid var(--cwq-hairline);
+  background: var(--cwq-surface-sunken); color: var(--cwq-text-secondary);
+  border-right: 1px solid var(--cwq-border-subtle);
   /* 宽度跟着 .main 的 margin-left 一起动；不然侧栏先到位、内容区还在滑 */
   transition: width .2s ease;
 }
@@ -256,9 +290,9 @@ body {
   display: flex; align-items: center; gap: 8px;
   /* 高度取顶栏那个变量，别自己写死：两行不等高，下面那条横线就错开了 */
   height: var(--cwq-chrome-top); padding: 0 16px;
-  font-size: 12px; font-weight: 600;
-  color: var(--cwq-chrome-strong); letter-spacing: .4px;
-  border-bottom: 1px solid var(--cwq-hairline);
+  font-size: var(--cwq-font-sm); font-weight: var(--cwq-weight-bold);
+  color: var(--cwq-text); letter-spacing: .4px;
+  border-bottom: 1px solid var(--cwq-border-subtle);
 }
 
 /* 侧栏是一棵**完整的树**：分类 → 模块 → 菜单项，全部分类都摆在这儿。
@@ -267,39 +301,38 @@ body {
 .sb-tree { padding: 2px 0 18px; }
 /* 分类标题已去掉（用户 2026-11-22），分类之间靠一条细线分段，
    否则相邻两组的模块直接贴在一起，看不出组界。 */
-.sb-group + .sb-group { margin-top: 8px; border-top: 1px solid var(--cwq-hairline); }
+.sb-group + .sb-group { margin-top: 8px; border-top: 1px solid var(--cwq-border-subtle); }
 /* 模块行：点它落到该模块的落地页（跟顶栏那个模块按钮同一件事）。 */
 .sb-mod-btn {
   display: flex; align-items: center; gap: 9px; width: 100%;
   padding: 7px 16px 7px 14px; border: 0; background: transparent;
-  font-size: 13.5px; font-weight: 600; text-align: left;
-  color: var(--cwq-chrome-strong); cursor: pointer;
-  transition: background .15s, color .15s;
+  font-size: var(--cwq-font-base); font-weight: var(--cwq-weight-bold); text-align: left;
+  color: var(--cwq-text); cursor: pointer;
+  transition: background var(--cwq-duration-fast), color var(--cwq-duration-fast);
 }
-.sb-mod-btn:hover { background: #eef1f6; }
-.sb-mod-btn:focus-visible { outline: 2px solid var(--cwq-chrome-active); outline-offset: -2px; }
-.sb-mod-btn.active { color: var(--cwq-chrome-active); background: #eff4fd; }
+.sb-mod-btn:hover { background: var(--cwq-surface-hover); }
+.sb-mod-btn.active { color: var(--cwq-text-brand); background: var(--cwq-surface-active); }
 
 .sb-list { list-style: none; margin: 0; padding: 0 0 4px; }
 .sb-list li {
   position: relative;
   display: flex; align-items: center; gap: 9px;
   /* 菜单项缩在它所属模块下面一级 */
-  padding: 7px 16px 7px 40px; font-size: 13px; cursor: pointer;
-  white-space: nowrap; color: var(--cwq-chrome-text); transition: background .15s, color .15s;
+  padding: 7px 16px 7px 40px; font-size: var(--cwq-font-base); cursor: pointer;
+  white-space: nowrap; color: var(--cwq-text-secondary);
+  transition: background var(--cwq-duration-fast), color var(--cwq-duration-fast);
 }
-.sb-list li:hover { background: #eef1f6; color: var(--cwq-chrome-strong); }
-.sb-list li:focus-visible { outline: 2px solid var(--cwq-chrome-active); outline-offset: -2px; }
+.sb-list li:hover { background: var(--cwq-surface-hover); color: var(--cwq-text); }
 /* 选中项：淡蓝底 + 左侧竖条 + 蓝字。
    不用整块饱和蓝实心 —— 一列 4 个菜单全用重底色，整条侧栏会往下沉，
    比深色版还闷。 */
 .sb-list li.active {
-  background: #e7efff; color: var(--cwq-chrome-active); font-weight: 600;
+  background: var(--cwq-surface-active); color: var(--cwq-text-brand); font-weight: var(--cwq-weight-bold);
 }
 .sb-list li.active::before {
   /* 竖条跟着文字的缩进走，别贴在侧栏最左边 —— 那里离字太远，指不出是哪一个 */
   content: ''; position: absolute; left: 27px; top: 4px; bottom: 4px;
-  width: 3px; border-radius: 0 3px 3px 0; background: var(--cwq-chrome-active);
+  width: 3px; border-radius: 0 3px 3px 0; background: var(--cwq-primary);
 }
 
 /* 收起态：只留图标，居中。文字藏掉但图标留着 —— 这是「收窄」不是「删掉」。 */
@@ -315,15 +348,15 @@ body {
    表示选中就够，竖条直接不要。 */
 .sb-off .sb-list li.active::before { display: none; }
 /* 图标带太窄，图标本身要撑得住，才不像一排小点 */
-.sb-off .sb-list .el-icon { font-size: 18px; }
-.sb-off .sb-mod-btn .el-icon { font-size: 18px; }
-.sb-off .sb-head .el-icon { font-size: 18px; }
+.sb-off .sb-list .el-icon { font-size: var(--cwq-font-lg); }
+.sb-off .sb-mod-btn .el-icon { font-size: var(--cwq-font-lg); }
+.sb-off .sb-head .el-icon { font-size: var(--cwq-font-lg); }
 /* 收成图标带之后，表头那个图标跟下面模块行的图标是同一个 —— 摆两遍像画错了。
    表头留着（那条跟顶栏对齐的下边线靠它），只把图标藏掉。 */
 .sb-off .sb-head .el-icon { display: none; }
 /* 悬停时给一点点反馈，不然一条光溜溜的灰带看不出能不能点 */
-.sb-off .sb-list li:hover { background: #e3e8f0; }
-.sb-off .sb-mod-btn:hover { background: #e3e8f0; }
+.sb-off .sb-list li:hover { background: var(--cwq-p-gray-300); }
+.sb-off .sb-mod-btn:hover { background: var(--cwq-p-gray-300); }
 
 .content { flex: 1; min-height: 0; overflow: auto; position: relative; }
 
@@ -368,7 +401,7 @@ body {
    选项行左右各 20px 内边距 —— 92px 的框里扣掉 40px 根本放不下「1 月 + 已结账」。 */
 .period-popper.el-popper { min-width: 104px !important; width: 104px; }
 .period-popper .el-select-dropdown__item { padding: 0 8px; }
-.period-popper .el-tag { height: 18px; padding: 0 5px; font-size: 11px; }
+.period-popper .el-tag { height: 18px; padding: 0 5px; font-size: var(--cwq-font-xs); }
 
 /* 本年利润科目的下拉：选项是「编码 名称」，窄框里放不下 —— 跟着那个
    四分之一页宽的框走会折成两行，而折行的那一格正是最要紧的信息。
@@ -398,8 +431,8 @@ table input, table textarea, table [contenteditable="true"] {
 /* 选中态用内阴影而不是外描边：外描边会被相邻格子的边框盖掉，看上去像
    「有些格子描了边、有些没有」，而内阴影四边都在，选中范围一眼到底。 */
 .cwq-cell-picked {
-  background: #e7f0ff !important;
-  box-shadow: inset 0 0 0 1px #93bdf0;
+  background: var(--cwq-p-blue-100) !important;
+  box-shadow: inset 0 0 0 1px var(--cwq-p-blue-200);
 }
 
 /* 所有消息提示只展示、不吃鼠标：悬停不会暂停倒计时，也不会挡住下面的按钮。 */

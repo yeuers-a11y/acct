@@ -932,25 +932,25 @@ onBeforeUnmount(() => {
   /* 撑满 .content（父级是 flex:1 + min-height:0，有确定高度，100% 才成立）。
      这个页面不再随文档滚动：预览台自己滚，滚动条留在纸的四周。 */
   height: 100%; min-height: 0;
-  background: #fff; overflow: hidden;
+  background: var(--cwq-surface); overflow: hidden;
 }
 
 /* ── 顶部工具条 ───────────────────────────────────────────── */
 .pt-bar {
   display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px;
   padding: 10px 16px; border-bottom: 1px solid var(--cwq-hairline, #e8ebf0);
-  background: #fff; flex: none;
+  background: var(--cwq-surface); flex: none;
 }
 .bar-l, .bar-r { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .bar-r { margin-left: auto; }
-.pt-title { font-size: 15px; font-weight: 600; color: var(--cwq-chrome-strong, #1f2733); }
+.pt-title { font-size: var(--cwq-font-md); font-weight: 600; color: var(--cwq-chrome-strong, #1f2733); }
 .sel { width: 132px; }
 .sel-tpl { width: 190px; }
 
 .ro-note {
   display: flex; align-items: center; gap: 6px;
-  padding: 7px 16px; font-size: 13px; color: #92400e;
-  background: #fffbeb; border-bottom: 1px solid #fde68a; flex: none;
+  padding: 7px 16px; font-size: var(--cwq-font-base); color: var(--cwq-p-amber-700);
+  background: var(--cwq-warn-soft); border-bottom: 1px solid var(--cwq-p-amber-100); flex: none;
 }
 
 /* ── 主体两栏 ─────────────────────────────────────────────── */
@@ -959,7 +959,7 @@ onBeforeUnmount(() => {
 .rail {
   width: var(--rail-w); flex: none; min-width: 0;
   border-right: 1px solid var(--cwq-hairline, #e8ebf0);
-  background: #fbfcfe; overflow: hidden;
+  background: var(--cwq-surface); overflow: hidden;
 }
 
 .rail-toggle {
@@ -968,7 +968,7 @@ onBeforeUnmount(() => {
   width: 18px; height: 52px; padding: 0;
   display: flex; align-items: center; justify-content: center;
   border: 1px solid var(--cwq-hairline, #e8ebf0); border-left: none;
-  border-radius: 0 8px 8px 0; background: #fff; color: var(--cwq-chrome-text, #5b6472);
+  border-radius: 0 8px 8px 0; background: var(--cwq-surface); color: var(--cwq-chrome-text, #5b6472);
   cursor: pointer; box-shadow: 2px 0 8px rgba(15, 23, 42, .06);
 }
 .rail-toggle.closed { left: 0; }
@@ -980,13 +980,13 @@ onBeforeUnmount(() => {
 .stage-opts {
   display: flex; flex-wrap: wrap; align-items: center; gap: 8px; flex: none;
   padding: 8px 16px; border-bottom: 1px solid var(--cwq-hairline, #e8ebf0);
-  background: #fff;
+  background: var(--cwq-surface);
 }
-.stage-opts label { font-size: 13px; color: var(--cwq-chrome-text, #5b6472); }
+.stage-opts label { font-size: var(--cwq-font-base); color: var(--cwq-chrome-text, #5b6472); }
 .stage-opts .spacer, .save-bar .spacer { flex: 1; }
 .opt { width: 170px; }
 .opt-w { width: 190px; }
-.hint { font-size: 12px; color: var(--cwq-muted, #909399); }
+.hint { font-size: var(--cwq-font-sm); color: var(--cwq-muted, #909399); }
 
 .stage-host-wrap { flex: 1; min-height: 0; }
 .stage-err { padding: 12px 16px 0; }
@@ -995,19 +995,19 @@ onBeforeUnmount(() => {
 .save-bar {
   display: flex; align-items: center; gap: 12px; flex: none;
   padding: 9px 16px; border-top: 1px solid var(--cwq-hairline, #e8ebf0);
-  background: #fff;
+  background: var(--cwq-surface);
 }
-.save-tip { font-size: 12px; color: var(--cwq-muted, #909399); }
+.save-tip { font-size: var(--cwq-font-sm); color: var(--cwq-muted, #909399); }
 .save-bar.dirty .save-tip { color: var(--cwq-warn, #d97706); font-weight: 500; }
 
 /* ── 画布上的零碎控件（VoucherCanvasLayer / PaperGuides 的兄弟样式） ── */
 .slot-switch { display: flex; gap: 4px; }
 .slot-switch button {
   border: 1px solid var(--cwq-hairline, #e8ebf0); background: rgba(255, 255, 255, .95);
-  border-radius: 4px; padding: 2px 9px; font-size: 11px; cursor: pointer;
+  border-radius: 4px; padding: 2px 9px; font-size: var(--cwq-font-xs); cursor: pointer;
   color: var(--cwq-chrome-text, #5b6472);
 }
-.slot-switch button.on { background: var(--cwq-chrome-active, #2563eb); color: #fff; border-color: transparent; }
+.slot-switch button.on { background: var(--cwq-chrome-active, #2563eb); color: var(--cwq-text-inverse); border-color: transparent; }
 
 /* 预览上量出来的可点区块：平时隐形，悬停才浮出虚线 */
 .hotspot {

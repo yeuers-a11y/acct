@@ -214,16 +214,16 @@ onMounted(() => {
 <style scoped>
 .external-page { max-width: 840px; margin: 0 auto; }
 .page-head { align-items: flex-start; margin-bottom: 16px; }
-.page-subtitle { margin: 5px 0 0; color: var(--cwq-muted); font-size: 13px; }
+.page-subtitle { margin: 5px 0 0; color: var(--cwq-muted); font-size: var(--cwq-font-base); }
 .actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .actions :deep(.el-button + .el-button) { margin-left: 0; }
 .key-card { padding: 4px 22px; border-radius: 8px; box-shadow: 0 1px 4px rgba(30, 48, 80, .04); }
 .token-table :deep(.el-table__cell) { padding: 12px 0; }
 .time-cell { white-space: nowrap; }
 .plain-input { margin-bottom: 10px; }
-.plain-note { margin: 0; font-size: 13px; color: #64748b; line-height: 1.6; }
+.plain-note { margin: 0; font-size: var(--cwq-font-base); color: var(--cwq-text-secondary); line-height: 1.6; }
 .prompt-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 16px 0 8px; }
-.prompt-title { font-size: 14px; font-weight: 600; }
+.prompt-title { font-size: var(--cwq-font-md); font-weight: 600; }
 .prompt-input { margin-bottom: 8px; }
 @media (max-width: 720px) {
   .page-head { flex-direction: column; }

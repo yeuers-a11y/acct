@@ -821,7 +821,7 @@ function exportXlsx() {
   flex-direction: column;
   margin-bottom: 12px;
   padding: 0 16px;
-  background: #fff;
+  background: var(--cwq-surface);
   border: 1px solid var(--cwq-border);
   border-radius: 6px;
 }
@@ -847,12 +847,12 @@ function exportXlsx() {
 .ledger-toolbar__label {
   flex: 0 0 auto;
   color: var(--cwq-muted);
-  font-size: 12px;
+  font-size: var(--cwq-font-sm);
   white-space: nowrap;
 }
 .ledger-toolbar__separator {
   color: var(--cwq-muted);
-  font-size: 12px;
+  font-size: var(--cwq-font-sm);
 }
 .ledger-toolbar__actions {
   display: flex;
@@ -886,8 +886,8 @@ function exportXlsx() {
 }
 
 .report-head { text-align: center; margin-bottom: 12px; }
-.report-title { margin: 0 0 4px; font-size: 19px; letter-spacing: 6px; }
-.report-sub { font-size: 13px; color: var(--cwq-muted); }
+.report-title { margin: 0 0 4px; font-size: var(--cwq-font-xl); letter-spacing: 6px; }
+.report-sub { font-size: var(--cwq-font-base); color: var(--cwq-muted); }
 /* 分页靠右，与 VoucherList 一致；no-print 让它不进纸面。 */
 .ledger-pager { display: flex; justify-content: flex-end; margin-top: 12px; }
 
@@ -898,20 +898,19 @@ function exportXlsx() {
   font: inherit; color: var(--cwq-primary); text-align: left;
 }
 .vno-link:hover { text-decoration: underline; }
-.vno-link:focus-visible { outline: 2px solid var(--cwq-primary); outline-offset: 1px; border-radius: 2px; }
 
 /* 汇总行靠字重区分凭证行，不引入新的颜色编码。 */
 :deep(.el-table__row.row-opening > td.el-table__cell),
 :deep(.el-table__row.row-month-total > td.el-table__cell),
 :deep(.el-table__row.row-ytd-total > td.el-table__cell) {
-  font-size: 13px;
+  font-size: var(--cwq-font-base);
   font-weight: 600;
 }
-:deep(.el-table__row.row-month-total > td.el-table__cell) { background: #f7f9fb; }
+:deep(.el-table__row.row-month-total > td.el-table__cell) { background: var(--cwq-surface-sunken); }
 
 /* 整行可点：悬停给一点反馈，不然只有凭证号变蓝，看不出整行都认。 */
 :deep(.el-table__row.row-voucher) { cursor: pointer; }
-:deep(.el-table__row.row-voucher:hover > td.el-table__cell) { background: #f2f7ff !important; }
+:deep(.el-table__row.row-voucher:hover > td.el-table__cell) { background: var(--cwq-surface-brand) !important; }
 
 /* 印到纸上就没有「能点」这回事了，蓝字只剩浪费墨水和看不清。
    明细账是要归档的账簿，凭证号该是黑字。 */

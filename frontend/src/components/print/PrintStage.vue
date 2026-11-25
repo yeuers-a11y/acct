@@ -572,7 +572,7 @@ defineExpose({ go, fit: fitToWindow, resetScroll, getScale: () => scale.value })
 <style scoped>
 .stage-wrap {
   display: flex; flex-direction: column;
-  height: 100%; min-height: 0; position: relative; background: #f2f4f7;
+  height: 100%; min-height: 0; position: relative; background: var(--cwq-surface-sunken);
 }
 
 .stage-tools {
@@ -613,26 +613,26 @@ defineExpose({ go, fit: fitToWindow, resetScroll, getScale: () => scale.value })
   display: flex; flex-direction: column; padding: 16px 24px 24px;
   background:
     radial-gradient(circle at 1px 1px, rgba(148, 163, 184, .28) 1px, transparent 0) 0 0 / 22px 22px,
-    #f2f4f7;
+    var(--cwq-surface-sunken);
 }
 .stage { flex: none; margin: auto; position: relative; }
 
 .paper {
   position: relative; overflow: hidden; transform-origin: top left;
-  background: #fff;
+  background: var(--cwq-surface);
   box-shadow: 0 2px 6px rgba(15, 23, 42, .10), 0 12px 32px rgba(15, 23, 42, .10);
 }
 .frame {
   position: absolute; left: 0; top: 0;
   border: 0; display: block;
-  background: #fff;
+  background: var(--cwq-surface);
 }
 /* 编辑层铺满整张纸，坐标就是纸坐标；透明、不拦截事件的地方留给上层按需打开 */
 .layer { position: absolute; left: 0; }
 
 .stage-empty {
   position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
-  color: #94a3b8; font-size: 14px; pointer-events: none;
+  color: var(--cwq-text-muted); font-size: 14px; pointer-events: none;
 }
 .stage-empty.err { color: var(--cwq-danger, #dc2626); padding: 0 40px; text-align: center; }
 </style>

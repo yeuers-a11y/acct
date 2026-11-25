@@ -84,9 +84,24 @@ t('少量分录按内容收缩，长凭证最多显示五个完整行', () => {
   assert.match(wrap, /flex:\s*0\s+1\s+auto/)
   assert.match(scroll, /flex:\s*0\s+1\s+auto/)
   assert.match(scroll, /max-height:\s*calc\(\(var\(--vg-row-h\)\s*\+\s*1px\)\s*\*\s*5\)/)
-  assert.match(wrap, /background:\s*#fff/)
-  assert.match(scroll, /background:\s*#fff/)
-  // 卡片按内容收口：页脚底下不该拖出一片白底
+  // **这两层必须有不透明背景**，且必须是**同一个**底色。
+  //
+  // 事故（2026-10-31）：贷方金额格不透明，它那块白底正好盖住 .vgrid
+  // 的 1px 右边框线 —— 差 8px，grid 把多出来的部分放到格子外面。
+  // 修法是给这两层一个不透明底色，把那条线挡在自己后面。
+  //
+  // 断的是「不透明 + 同一个令牌」，不是「#fff 这个字面量」：
+  // 底色已经改成令牌（--cwq-surface），断字面量会挡住换主题。
+  // 但**两层必须是同一个令牌** —— 一白一灰的话，
+  // 卡片与分录区之间会多出一道接缝，比没修还难看。
+  const bg = (block) => {
+    // 取**最后一个** background 声明（规则块里可能有好几处），
+    // 分号可有可无 —— 块末尾那一条常常不写分号。
+    const all = [...block.matchAll(/background:\s*([^;}]+)/g)]
+    return all.length ? all[all.length - 1][1].trim() : ''
+  }
+  assert.equal(bg(wrap), 'var(--cwq-surface)', '分录区底色不是 --cwq-surface')
+  assert.equal(bg(scroll), 'var(--cwq-surface)', '滚动区底色不是 --cwq-surface')
   assert.match(card, /flex:\s*0\s+1\s+auto/)
   // 旧的两样一起收走：撑高的「空尾巴」和按行数切换的 is-short
   assert.doesNotMatch(TEMPLATE, /entry-tail|entryTail/)

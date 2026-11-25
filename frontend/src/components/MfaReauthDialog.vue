@@ -233,28 +233,28 @@ function cancel() {
 
 <style scoped>
 .mra { display: flex; flex-direction: column; gap: 12px; }
-.mra-lead { margin: 0; font-size: 13px; line-height: 1.8; color: #606266; }
-.mra-hint { margin: 0; font-size: 13px; color: var(--cwq-muted); }
+.mra-lead { margin: 0; font-size: var(--cwq-font-base); line-height: 1.8; color: var(--cwq-text); }
+.mra-hint { margin: 0; font-size: var(--cwq-font-base); color: var(--cwq-muted); }
 
 .mra-mail { display: flex; align-items: baseline; gap: 8px; }
-.mra-mail-label { font-size: 12px; color: var(--cwq-muted); }
-.mra-mail-addr { font-size: 14px; font-weight: 600; color: var(--cwq-text); }
+.mra-mail-label { font-size: var(--cwq-font-sm); color: var(--cwq-muted); }
+.mra-mail-addr { font-size: var(--cwq-font-md); font-weight: 600; color: var(--cwq-text); }
 
 .mra-steps { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 8px; }
-.mra-steps li { display: flex; align-items: flex-start; gap: 8px; font-size: 13px; line-height: 1.7; color: #606266; }
+.mra-steps li { display: flex; align-items: flex-start; gap: 8px; font-size: var(--cwq-font-base); line-height: 1.7; color: var(--cwq-text); }
 .mra-step-n {
   flex: 0 0 auto;
   width: 18px; height: 18px;
   border-radius: 50%;
   background: var(--cwq-primary, #409eff);
-  color: #fff;
-  font-size: 12px;
+  color: var(--cwq-text-inverse);
+  font-size: var(--cwq-font-sm);
   line-height: 18px;
   text-align: center;
 }
 .mra-step-text { flex: 1; }
 
-.mra-expire { display: flex; align-items: center; gap: 6px; margin: 0; font-size: 12px; color: var(--cwq-muted); }
+.mra-expire { display: flex; align-items: center; gap: 6px; margin: 0; font-size: var(--cwq-font-sm); color: var(--cwq-muted); }
 .mra-expire.warn { color: var(--cwq-warn); }
 
 .mra-error {
@@ -263,7 +263,7 @@ function cancel() {
   border-radius: 4px;
   background: var(--el-color-danger-light-9, #fef0f0);
   color: var(--el-color-danger, #f56c6c);
-  font-size: 13px;
+  font-size: var(--cwq-font-base);
   line-height: 1.7;
   /* 失败原因**常驻**：默认 3 秒的 toast 根本来不及读。 */
 }

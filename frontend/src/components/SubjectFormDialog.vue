@@ -326,6 +326,6 @@ async function submit() {
 <style scoped>
 .sf :deep(.el-form-item) { margin-bottom: 18px; }
 /* 贴着弹窗左下角，不跟着 label 缩进 —— 原来往右顶了 110px，看着像表单的一部分 */
-.sf-note { margin: 4px 0 0; font-size: 13px; color: #606266; }
-.sf-note em { color: #f56c6c; font-style: normal; }
+.sf-note { margin: 4px 0 0; font-size: var(--cwq-font-base); color: var(--cwq-text); }
+.sf-note em { color: var(--cwq-danger); font-style: normal; }
 </style>

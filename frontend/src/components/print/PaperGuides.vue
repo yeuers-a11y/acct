@@ -126,7 +126,7 @@ onBeforeUnmount(() => {
   outline-offset: -1px;
 }
 .clabel {
-  position: absolute; right: 0; top: -17px; font-size: 10px; color: #2563eb;
+  position: absolute; right: 0; top: -17px; font-size: 10px; color: var(--cwq-primary);
   background: rgba(255, 255, 255, .9); padding: 0 4px; border-radius: 3px;
 }
 
@@ -138,7 +138,7 @@ onBeforeUnmount(() => {
 .edge.left, .edge.right { width: 13px; cursor: ew-resize; }
 .edge em {
   position: absolute; font-style: normal; font-size: 11px; line-height: 18px;
-  background: var(--cwq-chrome-active, #2563eb); color: #fff;
+  background: var(--cwq-chrome-active, #2563eb); color: var(--cwq-text-inverse);
   padding: 0 7px; border-radius: 3px; white-space: nowrap;
 }
 .edge.top em { left: 50%; top: -22px; transform: translateX(-50%); }

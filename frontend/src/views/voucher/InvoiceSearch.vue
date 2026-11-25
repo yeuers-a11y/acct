@@ -301,7 +301,7 @@ load()
 <style scoped>
 .invoice-search { padding-bottom: 4px; }
 .section-head { display: flex; align-items: center; justify-content: space-between; gap: 14px; font-weight: 600; }
-.section-head .muted { font-size: 12px; font-weight: 400; }
+.section-head .muted { font-size: var(--cwq-font-sm); font-weight: 400; }
 /*
   条件栏：控件高度一致、间距一致，一眼看过去是一排。
   宽度**占满整行** —— 右边空一大块，看着像这块没做完。
@@ -318,9 +318,9 @@ load()
 */
 .invoice-search :deep(.el-table__expanded-cell) { padding: 0; }
 /* 摊开的票面明细：原生表格，样式照批次页那张「已忽略明细表」。 */
-.detail-table { width: 100%; border-collapse: collapse; font-size: 12px; }
-.detail-table th, .detail-table td { border: 1px solid #ebeef5; padding: 5px 8px; text-align: left; }
-.detail-table th { background: #f5f7fa; font-weight: 600; color: #606266; }
+.detail-table { width: 100%; border-collapse: collapse; font-size: var(--cwq-font-sm); }
+.detail-table th, .detail-table td { border: 1px solid var(--cwq-border-subtle); padding: 5px 8px; text-align: left; }
+.detail-table th { background: var(--cwq-surface-sunken); font-weight: 600; color: var(--cwq-text); }
 .detail-table .idx { width: 48px; }
 .detail-table .num { text-align: right; }
 .pager { display: flex; justify-content: flex-end; margin-top: 12px; }
@@ -332,7 +332,7 @@ load()
   —— 票的下半截被**裁掉**，而且滚动条也救不回来（被裁掉的是盒子，不是页面）。
   不许压扁，滚动条才滚得到整张票。
 */
-.original-page { flex: 0 0 auto; width: 100%; background: #f5f7fa; }
-.original-error { padding: 32px 16px; color: #909399; font-size: 13px; text-align: center; }
+.original-page { flex: 0 0 auto; width: 100%; background: var(--cwq-surface-sunken); }
+.original-error { padding: 32px 16px; color: var(--cwq-text-muted); font-size: var(--cwq-font-base); text-align: center; }
 .mb { margin-bottom: 12px; }
 </style>

@@ -2507,7 +2507,7 @@ watch(() => [store.bookId, store.periodId, store.currentYear, pageTarget.value],
 </script>
 
 <style scoped>
-.voucher-head { display: flex; gap: 24px; align-items: center; margin-bottom: 12px; font-size: 13px; }
+.voucher-head { display: flex; gap: 24px; align-items: center; margin-bottom: 12px; font-size: var(--cwq-font-base); }
 
 
 /* 这一页自己占满内容区：工具条、凭证卡片、卡片里的页脚各占自己那份，
@@ -2531,9 +2531,9 @@ watch(() => [store.bookId, store.periodId, store.currentYear, pageTarget.value],
    留白（48 / 52）挂在 .entry-scroll 的 padding 上；带子绝对定位在每行外侧，
    属于滚动内容，随分录行一起移动。 */
 .entry-wrap {
-  --vg-line: #c0c4cc;
-  --vg-active: #f2faf2;
-  --vg-total: #fffbf7;
+  --vg-line: var(--cwq-border-strong);
+  --vg-active: var(--cwq-ok-soft);
+  --vg-total: var(--cwq-warn-soft);
   /* 列宽：序号固定，两列金额各 210px（11 个数位槽），剩下的全给摘要与科目。
 
      **两列文本列的下限是 0，不是 170 / 230**（2026-10-31 改）。
@@ -2546,7 +2546,7 @@ watch(() => [store.bookId, store.periodId, store.currentYear, pageTarget.value],
 
        列下限合计 876 + 4px 缝 = 880px  >  行宽 894 - 22px 滚动条 = 872px
 
-     多出来的 8px 全跑到**贷方金额格**上 —— 那一格是不透明的（`background: #fff`），
+     多出来的 8px 全跑到**贷方金额格**上 —— 那一格是不透明的（`background: var(--cwq-surface)`），
      它正好盖住 `.vgrid` 那条 1px 的右边框线。结果是**贷方金额格右框线整条消失**，
      而表头与合计两段（不在滚动区里，宽度不受滚动条影响）照旧有线 ——
      一张表上，同一条框线时有时无。
@@ -2570,7 +2570,7 @@ watch(() => [store.bookId, store.periodId, store.currentYear, pageTarget.value],
   display: flex;
   flex-direction: column;
   min-width: 0;
-  background: #fff;
+  background: var(--cwq-surface);
   border: 1px solid var(--vg-line);
   border-radius: 2px;
 }
@@ -2591,10 +2591,10 @@ watch(() => [store.bookId, store.periodId, store.currentYear, pageTarget.value],
 .vg-act > * { visibility: hidden; }   /* 没变绿的行，这一对按钮不占地方 */
 .vg-row.is-on .vg-act > * { visibility: visible; }
 .vg-act .el-button + .el-button { margin-left: 0; }
-.g-ins { color: #fff; background: #67c23a; border-color: #67c23a; font-weight: 700; }
-.g-ins:hover { background: #85ce61; border-color: #85ce61; color: #fff; }
-.g-add { color: #fff; background: #409eff; border-color: #409eff; font-weight: 700; }
-.g-add:hover { background: #66b1ff; border-color: #66b1ff; color: #fff; }
+.g-ins { color: var(--cwq-text-inverse); background: var(--cwq-ok); border-color: var(--cwq-ok); font-weight: 700; }
+.g-ins:hover { background: var(--cwq-ok); border-color: var(--cwq-ok); color: var(--cwq-text-inverse); }
+.g-add { color: var(--cwq-text-inverse); background: var(--cwq-primary); border-color: var(--cwq-primary); font-weight: 700; }
+.g-add:hover { background: var(--cwq-primary); border-color: var(--cwq-primary); color: var(--cwq-text-inverse); }
 
 /* 分录区优先按内容高度排布，最多显示五个完整分录行；更多行只在这里滚动。
    五行视窗使最后一行自然停在锚点处，不需要在表格里塞一大块空白尾垫。 */
@@ -2606,7 +2606,7 @@ watch(() => [store.bookId, store.periodId, store.currentYear, pageTarget.value],
   overflow-x: hidden;
   max-height: calc((var(--vg-row-h) + 1px) * 5);
   padding: 0 52px 0 48px;
-  background: #fff;
+  background: var(--cwq-surface);
   /* 这里**故意不写** overscroll-behavior。
      写了（contain / none 都算）Chromium 就把这一盒里的 Home / End 弄坏：
      格子里的 textarea 选中一段文字后按 End，选区不收、光标也不动 ——
@@ -2666,10 +2666,10 @@ watch(() => [store.bookId, store.periodId, store.currentYear, pageTarget.value],
 /* 行间距收成 0 了，表头里那两行之间得自己补一条，不然「借方金额」和
    「亿千百十万」会贴在一起 */
 .th-amt { border-bottom: 1px solid var(--vg-line); }
-.vg-cell { background: #fff; min-width: 0; min-height: 0; display: flex; align-items: center; }
+.vg-cell { background: var(--cwq-surface); min-width: 0; min-height: 0; display: flex; align-items: center; }
 
 /* 表头：序号/摘要/会计科目竖跨两行，借贷金额上排方向、下排亿…分 */
-.th { justify-content: center; font-weight: 600; font-size: 14px; }
+.th { justify-content: center; font-weight: 600; font-size: var(--cwq-font-md); }
 .th-idx, .th-sum, .th-subj { grid-row: 1 / 3; }
 .th-amt { grid-row: 1; }
 .th-units { grid-row: 2; }
@@ -2690,7 +2690,7 @@ watch(() => [store.bookId, store.periodId, store.currentYear, pageTarget.value],
   position: absolute;
   left: 12px;
   bottom: 8px;
-  font-size: 12px;
+  font-size: var(--cwq-font-sm);
   line-height: 1;
   font-variant-numeric: tabular-nums;
   color: var(--cwq-muted);
@@ -2703,8 +2703,8 @@ watch(() => [store.bookId, store.periodId, store.currentYear, pageTarget.value],
 .td-amt { display: block; }
 .is-blocked { cursor: not-allowed; }
 /* 挂到了上级科目：红框 + 红字。这一格不改掉，整张凭证都存不下去 */
-.is-bad { box-shadow: inset 0 0 0 2px #f56c6c; }
-.is-bad :deep(.sp-input) { color: #d93025; font-weight: 600; }
+.is-bad { box-shadow: inset 0 0 0 2px var(--cwq-danger); }
+.is-bad :deep(.sp-input) { color: var(--cwq-data-negative); font-weight: 600; }
 /* 开不开张只决定「能不能写」，不决定「长什么样」：
    前面还有没写完的分录时，后面几行不开张，可它们跟别的格子长得一模一样。
    褪色看着像「这几格的数据丢了/坏了」，其实只是还没轮到你写 ——
@@ -2728,7 +2728,7 @@ watch(() => [store.bookId, store.periodId, store.currentYear, pageTarget.value],
   grid-column: 1 / 4;
   padding: 0 16px;
   font-weight: 600;
-  font-size: 14px;
+  font-size: var(--cwq-font-md);
   justify-content: flex-end;  /* 格子是 flex 容器（见 .vg-cell），摆位置的是它，不是 text-align */
 }
 .vg-total .td-total { display: block; }
@@ -2764,23 +2764,23 @@ watch(() => [store.bookId, store.periodId, store.currentYear, pageTarget.value],
   background: transparent;
   padding: 0 12px;
   font: inherit;
-  font-size: 14px;
+  font-size: var(--cwq-font-md);
   line-height: 22px;
   color: var(--cwq-text);
   resize: none;
   overflow-y: hidden;
   display: block;
 }
-.cell-input::placeholder { color: #c0c4cc; }
+.cell-input::placeholder { color: var(--cwq-p-gray-500); }
 
 /* 自动保存的报平安：绿，但比「借贷平衡」淡一点 —— 平衡是状态，保存是动作 */
 /* 自动保存的「准信」：页脚里最该被一眼扫到的一句，字号抬到 13px 并加粗。
    12px 的小绿字混在页脚一排灰字里，录凭证的人根本不会注意到它，
    那这条准信等于没有 —— 存没存进去、存的哪一刻，全靠它说。 */
-.saved-tag { color: #529b2e; font-size: 13px; font-weight: 700; }
+.saved-tag { color: var(--cwq-ok); font-size: var(--cwq-font-base); font-weight: 700; }
 
-.row-del { font-size: 17px; color: #d93025; cursor: pointer; }
-.row-del.is-off { color: #dcdfe6; cursor: not-allowed; }
+.row-del { font-size: var(--cwq-font-lg); color: var(--cwq-data-negative); cursor: pointer; }
+.row-del.is-off { color: var(--cwq-border-strong); cursor: not-allowed; }
 
 .vfoot {
   flex: 0 0 auto;                /* 页脚不参与压缩：分录再多也得留住借贷差额 */
@@ -2789,7 +2789,7 @@ watch(() => [store.bookId, store.periodId, store.currentYear, pageTarget.value],
   align-items: center;
   gap: 16px;
   margin-top: 14px;
-  font-size: 13px;
+  font-size: var(--cwq-font-base);
 }
 .foot-right { display: inline-flex; align-items: baseline; gap: 22px; }
 .foot-right b { font-variant-numeric: tabular-nums; color: var(--cwq-text); }

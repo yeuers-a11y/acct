@@ -1669,8 +1669,8 @@ onBeforeUnmount(() => {
 .invoice-page { padding: 22px 24px 36px; }
 .invoice-head, .section-head, .upload-footer, .result-actions, .result-title { display: flex; align-items: center; }
 .invoice-head { justify-content: space-between; gap: 18px; margin-bottom: 14px; }
-.invoice-head h2 { margin: 0; color: var(--cwq-chrome-strong); font-size: 22px; font-weight: 600; }
-.invoice-head p { margin: 6px 0 0; color: var(--cwq-muted); font-size: 13px; }
+.invoice-head h2 { margin: 0; color: var(--cwq-chrome-strong); font-size: var(--cwq-font-xl); font-weight: 600; }
+.invoice-head p { margin: 6px 0 0; color: var(--cwq-muted); font-size: var(--cwq-font-base); }
 .invoice-head-actions, .result-actions { gap: 8px; }
 .invoice-tabs :deep(.el-tabs__content) { overflow: visible; }
 /* 概要条右边的「导出异常明细」按钮。
@@ -1696,12 +1696,12 @@ onBeforeUnmount(() => {
 /* .el-upload 自带 align-items: center —— 拖放框就不撑满卡宽，右侧空一截 */
 .upload-drop :deep(.el-upload) { align-items: stretch; }
 .section-head { justify-content: space-between; gap: 14px; font-weight: 600; }
-.section-head .muted { font-size: 12px; font-weight: 400; }
+.section-head .muted { font-size: var(--cwq-font-sm); font-weight: 400; }
 /* 自动保存的状态：写在卡头右侧（保存中… / 已保存 / 保存失败）。
    失败用红字，其余灰字 —— 平时不抢注意力，出事了才一眼看见。 */
 .config-head-side { display: flex; align-items: center; gap: 12px; }
-.config-state { font-size: 12px; font-weight: 400; color: var(--cwq-muted); white-space: nowrap; }
-.config-state.error { color: #d93025; }
+.config-state { font-size: var(--cwq-font-sm); font-weight: 400; color: var(--cwq-muted); white-space: nowrap; }
+.config-state.error { color: var(--cwq-data-negative); }
 /* 控件铺满各自列宽，两列的输入框左边缘才对得齐。inline + 固定 width 是靠像素
    凑的，改一处宽度就散；交给栅格之后不再依赖字面标签有几个字。 */
 .invoice-config-form { max-width: 900px; margin-bottom: 0; display: flex; flex-direction: column; flex: 1; }
@@ -1735,34 +1735,34 @@ onBeforeUnmount(() => {
   gap: 12px;
   text-align: center;
   border-radius: 10px;
-  background: #fafbfc;
-  border-color: #e4e7ed;
+  background: var(--cwq-surface-sunken);
+  border-color: var(--cwq-border);
 }
-.invoice-upload-card :deep(.el-upload-dragger:hover) { border-color: var(--el-color-primary); background: #f4f8ff; }
+.invoice-upload-card :deep(.el-upload-dragger:hover) { border-color: var(--el-color-primary); background: var(--cwq-surface-brand); }
 .invoice-upload-card :deep(.el-upload-dragger .el-icon--upload) {
-  font-size: 22px;
+  font-size: var(--cwq-font-xl);
   width: 52px; height: 52px;
   margin: 0;
   border-radius: 50%;
-  background: #eef2f7;
-  color: #98a2b3;
+  background: var(--cwq-surface-sunken);
+  color: var(--cwq-text-muted);
 }
-.invoice-upload-card :deep(.el-upload__text) { color: #606266; }
+.invoice-upload-card :deep(.el-upload__text) { color: var(--cwq-text); }
 /* 选中的文件多到几十份时不给它无限长高：内部滚动，标题与上传按钮留在原位。 */
-.picked-list { margin-top: 10px; border: 1px solid #e4e7ed; background: #fafbfc; }
-.picked-head { display: flex; align-items: center; justify-content: space-between; padding: 6px 10px; border-bottom: 1px solid #e4e7ed; font-size: 12px; color: #475467; }
+.picked-list { margin-top: 10px; border: 1px solid var(--cwq-border); background: var(--cwq-surface-sunken); }
+.picked-head { display: flex; align-items: center; justify-content: space-between; padding: 6px 10px; border-bottom: 1px solid var(--cwq-border); font-size: var(--cwq-font-sm); color: var(--cwq-text-secondary); }
 .picked-scroll { max-height: 180px; overflow-y: auto; }
-.picked-row { display: flex; align-items: center; gap: 10px; padding: 4px 10px; font-size: 12px; }
-.picked-row .muted { font-size: 12px; }
+.picked-row { display: flex; align-items: center; gap: 10px; padding: 4px 10px; font-size: var(--cwq-font-sm); }
+.picked-row .muted { font-size: var(--cwq-font-sm); }
 .picked-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.skipped-note { padding: 6px 10px; border-top: 1px dashed #e4e7ed; color: #8a6d1f; font-size: 12px; }
+.skipped-note { padding: 6px 10px; border-top: 1px dashed var(--cwq-border); color: var(--cwq-p-amber-600); font-size: var(--cwq-font-sm); }
 .upload-footer { justify-content: space-between; margin-top: 14px; }
 /* 已入账的行里，「入账科目」是只读文字，不是下拉框 */
-.subject-text { color: #303133; font-size: 12px; }
-.ignored-note { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 10px; background: #f4f5f7; color: #475467; font-size: 12px; }
+.subject-text { color: var(--cwq-text); font-size: var(--cwq-font-sm); }
+.ignored-note { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 10px; background: var(--cwq-surface-hover); color: var(--cwq-text-secondary); font-size: var(--cwq-font-sm); }
 .result-title { gap: 10px; }
 /* 筛选提示：紧挨着开关，小字灰 —— 别跟按钮抢注意力。 */
-.result-hint { font-size: 12px; white-space: nowrap; }
+.result-hint { font-size: var(--cwq-font-sm); white-space: nowrap; }
 .invoice-empty { color: var(--el-text-color-secondary); padding: 8px 0; }
 .mb { margin-bottom: 12px; }
 /* 规则卡片右上角两枚按钮：新建科目在左，新增规则在右 */
@@ -1770,30 +1770,30 @@ onBeforeUnmount(() => {
 /* 新建科目弹窗：一张发票一张卡片，匹配方式在上、规则在下。
    提示语一律不摆（用户 2026-11-17：「整个页面提示要少」）—— 控件自己说清楚。 */
 .quick-dialog { border-radius: 12px; box-shadow: 0 18px 48px rgba(15, 23, 42, 0.16); overflow: hidden; }
-.quick-dialog :deep(.el-dialog__header) { padding: 16px 20px 12px; border-bottom: 1px solid #edf0f4; margin-right: 0; }
+.quick-dialog :deep(.el-dialog__header) { padding: 16px 20px 12px; border-bottom: 1px solid var(--cwq-border-subtle); margin-right: 0; }
 .quick-dialog :deep(.el-dialog__body) { padding: 14px 20px 4px; }
 .quick-dialog :deep(.el-dialog__footer) { padding: 10px 20px 16px; }
 .quick-head { display: flex; align-items: baseline; gap: 10px; }
-.quick-title { font-size: 16px; font-weight: 600; color: var(--cwq-chrome-strong); }
-.quick-sub { font-size: 12px; color: var(--cwq-muted); }
+.quick-title { font-size: var(--cwq-font-lg); font-weight: 600; color: var(--cwq-chrome-strong); }
+.quick-sub { font-size: var(--cwq-font-sm); color: var(--cwq-muted); }
 .quick-list { display: flex; flex-direction: column; gap: 10px; max-height: 62vh; overflow-y: auto; padding-right: 4px; }
-.quick-card { border: 1px solid #e8ecf2; border-radius: 10px; background: #fff; }
-.quick-card-head { display: flex; align-items: center; gap: 8px; padding: 9px 14px; border-bottom: 1px solid #f1f3f6; }
-.quick-invoice-no { font-size: 13px; font-weight: 600; color: #1f2329; font-variant-numeric: tabular-nums; }
-.quick-party { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; color: #475467; }
-.quick-badge { flex: none; padding: 1px 9px; border-radius: 999px; background: #f4f6f8; color: #7a8494; font-size: 12px; }
+.quick-card { border: 1px solid var(--cwq-border); border-radius: 10px; background: var(--cwq-surface); }
+.quick-card-head { display: flex; align-items: center; gap: 8px; padding: 9px 14px; border-bottom: 1px solid var(--cwq-border-subtle); }
+.quick-invoice-no { font-size: var(--cwq-font-base); font-weight: 600; color: var(--cwq-text); font-variant-numeric: tabular-nums; }
+.quick-party { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; color: var(--cwq-text-secondary); }
+.quick-badge { flex: none; padding: 1px 9px; border-radius: 999px; background: var(--cwq-surface-page); color: var(--cwq-text-secondary); font-size: var(--cwq-font-sm); }
 .quick-card-body { display: flex; flex-direction: column; gap: 10px; padding: 12px 14px 14px; }
 /* 规则行按列对齐：「项目名称 / 关键词 / 入账科目 / 新建科目」，两种匹配方式同一套列宽 */
 .quick-rule-row { display: grid; grid-template-columns: 210px 190px minmax(0, 1fr) auto; align-items: center; gap: 8px; }
 .quick-rule-list .quick-rule-row + .quick-rule-row { margin-top: 8px; }
 .quick-rule-row :deep(.el-select),
 .quick-rule-row :deep(.el-input) { width: 100%; }
-.quick-item-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; font-weight: 500; color: #344054; }
+.quick-item-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--cwq-font-base); font-weight: 500; color: var(--cwq-text); }
 /* 供应商/客户整票一条规则：这一列写「整票 N 项」，不摆项目名 */
-.quick-item-all { color: #667085; font-weight: 400; }
+.quick-item-all { color: var(--cwq-text-secondary); font-weight: 400; }
 /* 页脚：说明在左、按钮在右；不再用 float 跟按钮抢同一条基线 */
 .quick-foot { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
-.quick-note { flex: 1 1 auto; min-width: 0; font-size: 12px; line-height: 1.6; color: var(--cwq-muted); }
+.quick-note { flex: 1 1 auto; min-width: 0; font-size: var(--cwq-font-sm); line-height: 1.6; color: var(--cwq-muted); }
 .quick-foot-actions { flex: none; display: flex; gap: 8px; }
 .invoice-detail { padding: 2px 10px 12px 44px; }
 /* 这一排**只占一行**（用户 2026-11-02 批注：「怎么搞到第二行去了」）。
@@ -1802,7 +1802,7 @@ onBeforeUnmount(() => {
  * 挤到第二行去。宁可把这一排的内容压紧一点（见「税额」那一格的说明、
  * 「入账时间」用下拉而不是两个控件并排），也要让按钮**一行里看全**。
  */
-.detail-toolbar { overflow-x: auto; padding: 4px 0 8px; border-bottom: 1px solid #edf0f4; }
+.detail-toolbar { overflow-x: auto; padding: 4px 0 8px; border-bottom: 1px solid var(--cwq-border-subtle); }
 .detail-toolbar :deep(.detail-toolbar-form) { display: flex; flex-wrap: nowrap; align-items: center; width: max-content; min-width: 100%; gap: 4px; }
 .detail-toolbar :deep(.el-form-item) { flex: 0 0 auto; margin: 0; }
 .detail-toolbar :deep(.el-form-item__label) { width: 52px; padding-right: 4px; white-space: nowrap; }
@@ -1811,27 +1811,27 @@ onBeforeUnmount(() => {
    发票的操作，不是跟「发票类型 / 税额 / 结算科目」并列的一项。 */
 .detail-toolbar :deep(.el-form-item.row-actions) { margin-left: auto; margin-right: 0; }
 .detail-toolbar :deep(.el-form-item.row-actions .el-form-item__content) { gap: 8px; }
-.invoice-errors { margin: 10px 0; padding: 8px 10px; border-left: 3px solid #d93025; background: #fff5f4; color: #b42318; font-size: 12px; line-height: 1.8; }
+.invoice-errors { margin: 10px 0; padding: 8px 10px; border-left: 3px solid var(--cwq-data-negative); background: var(--cwq-danger-soft); color: var(--cwq-p-red-600); font-size: var(--cwq-font-sm); line-height: 1.8; }
 .line-table { margin-top: 8px; }
 /* 被忽略的发票摊出来的票面明细。见上面的说明：为什么不用 el-table。 */
-.ignored-line-table { margin-top: 8px; width: 100%; border-collapse: collapse; font-size: 12px; }
-.ignored-line-table th, .ignored-line-table td { border: 1px solid #ebeef5; padding: 5px 8px; text-align: left; }
-.ignored-line-table th { background: #f5f7fa; font-weight: 600; color: #606266; }
+.ignored-line-table { margin-top: 8px; width: 100%; border-collapse: collapse; font-size: var(--cwq-font-sm); }
+.ignored-line-table th, .ignored-line-table td { border: 1px solid var(--cwq-border-subtle); padding: 5px 8px; text-align: left; }
+.ignored-line-table th { background: var(--cwq-surface-sunken); font-weight: 600; color: var(--cwq-text); }
 .ignored-line-table .idx { width: 48px; }
 .ignored-line-table .num { text-align: right; }
 .ignored-line-table .mid { text-align: center; }
-.entry-preview { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; align-items: center; font-size: 12px; }
-.entry-summary { color: #667085; }
-.rounding-note { margin-top: 8px; font-size: 12px; color: #b45309; }
-.zero-note { margin-top: 6px; font-size: 12px; color: #667085; }
+.entry-preview { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; align-items: center; font-size: var(--cwq-font-sm); }
+.entry-summary { color: var(--cwq-text-secondary); }
+.rounding-note { margin-top: 8px; font-size: var(--cwq-font-sm); color: var(--cwq-p-amber-600); }
+.zero-note { margin-top: 6px; font-size: var(--cwq-font-sm); color: var(--cwq-text-secondary); }
 /* 「入账科目」这一格：下拉填满整格，「兜底」标记跟在右边（同一行）。 */
 .subject-cell { display: flex; align-items: center; gap: 6px; width: 100%; }
 .subject-cell .el-select { flex: 1 1 0; min-width: 0; }
 .subject-cell .subject-text { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* 「兜底」标记不许被压扁 —— 挤的是下拉，不是它。 */
 .subject-cell .fallback-tag { flex: 0 0 auto; }
-.entry-chip { padding: 4px 7px; border: 1px solid #dfe6ef; background: #f8fafc; color: #344054; }
-:deep(.invoice-row-bad) { background: #fff5f4; }
+.entry-chip { padding: 4px 7px; border: 1px solid var(--cwq-border-subtle); background: var(--cwq-surface-sunken); color: var(--cwq-text); }
+:deep(.invoice-row-bad) { background: var(--cwq-danger-soft); }
 @media (max-width: 900px) {
   .invoice-head { align-items: flex-start; flex-direction: column; }
   .section-head { align-items: flex-start; flex-direction: column; }
@@ -1843,7 +1843,7 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   gap: 6px;
-  font-size: 12px;
+  font-size: var(--cwq-font-sm);
   color: var(--el-text-color-secondary);
   padding: 2px 0 8px;
 }
@@ -1858,12 +1858,12 @@ onBeforeUnmount(() => {
   gap: 6px;
   margin: 4px 0 10px;
   padding: 8px 10px;
-  border-left: 3px solid #e6a23c;
-  background: #fdf6ec;
-  color: #b45309;
-  font-size: 12px;
+  border-left: 3px solid var(--cwq-warn);
+  background: var(--cwq-warn-soft);
+  color: var(--cwq-p-amber-600);
+  font-size: var(--cwq-font-sm);
   line-height: 1.8;
 }
 .duplicate-warning-title { font-weight: 600; }
-.duplicate-warning .muted { color: #b45309; opacity: 0.85; }
+.duplicate-warning .muted { color: var(--cwq-p-amber-600); opacity: 0.85; }
 </style>

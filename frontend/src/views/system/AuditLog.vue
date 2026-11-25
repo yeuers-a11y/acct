@@ -97,5 +97,5 @@ watch(() => store.bookId, load)
 
 <style scoped>
 .mb { margin-bottom: 12px; }
-.snap { max-height: 460px; overflow: auto; font-size: 12px; background: #f8fafc; padding: 12px; border-radius: 4px; }
+.snap { max-height: 460px; overflow: auto; font-size: var(--cwq-font-sm); background: var(--cwq-surface-sunken); padding: 12px; border-radius: 4px; }
 </style>

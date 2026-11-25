@@ -836,24 +836,24 @@ defineExpose({
   background: transparent;
   padding: 0 12px;
   font: inherit;
-  font-size: 14px;
+  font-size: var(--cwq-font-md);
   line-height: 22px;
   color: var(--cwq-text);
   cursor: text;
   resize: none;
   overflow-y: hidden;
 }
-.sp-input::placeholder { color: #c0c4cc; }
+.sp-input::placeholder { color: var(--cwq-p-gray-500); }
 /* 只读就是只读：跟摘要列、金额列一样是白底。铺一块灰只会让这一列看着像坏了 */
 .sp-input:disabled { cursor: not-allowed; }
 /* 挂的不是末级科目：字标红，一眼能看出这一行不能就这么存 */
-.is-nonleaf .sp-input { color: #d93025; font-weight: 600; }
+.is-nonleaf .sp-input { color: var(--cwq-data-negative); font-weight: 600; }
 
 .sp-panel {
   position: fixed;
   z-index: 2200;
-  background: #fff;
-  border: 1px solid #dcdfe6;
+  background: var(--cwq-surface);
+  border: 1px solid var(--cwq-border-strong);
   border-radius: 4px;
   box-shadow: 0 6px 20px rgba(0, 0, 0, .14);
   display: flex;
@@ -863,7 +863,7 @@ defineExpose({
 
 /* 页签等分：面板宽度跟着「会计科目」那一列走，六个页签挤一挤正好铺满，
    不换行也不溢出（换行的话面板高度会跟着跳） */
-.sp-tabs { display: flex; gap: 2px; padding: 0 6px; border-bottom: 1px solid #ebeef5; }
+.sp-tabs { display: flex; gap: 2px; padding: 0 6px; border-bottom: 1px solid var(--cwq-border-subtle); }
 .sp-tab {
   flex: 1 1 0;
   min-width: 0;
@@ -871,14 +871,14 @@ defineExpose({
   background: none;
   padding: 9px 2px 10px;
   font: inherit;
-  font-size: 13px;
+  font-size: var(--cwq-font-base);
   white-space: nowrap;
-  color: #606266;
+  color: var(--cwq-text);
   cursor: pointer;
   border-bottom: 2px solid transparent;
 }
-.sp-tab:hover { color: #67c23a; }
-.sp-tab.is-on { color: #67c23a; border-bottom-color: #67c23a; font-weight: 600; }
+.sp-tab:hover { color: var(--cwq-ok); }
+.sp-tab.is-on { color: var(--cwq-ok); border-bottom-color: var(--cwq-ok); font-weight: 600; }
 
 
 .sp-list { max-height: 300px; overflow: auto; padding: 4px 0; }
@@ -891,7 +891,7 @@ defineExpose({
   background: none;
   padding: 7px 12px;
   font: inherit;
-  font-size: 13px;
+  font-size: var(--cwq-font-base);
   color: var(--cwq-text);
   cursor: pointer;
   text-align: left;
@@ -913,8 +913,8 @@ defineExpose({
   height: 20px;
   margin: -2px 0 -2px -8px;
   border-radius: 3px;
-  color: #a8abb2;
-  font-size: 11px;
+  color: var(--cwq-text-muted);
+  font-size: var(--cwq-font-xs);
   line-height: 1;
   user-select: none;
   transition: background-color .12s, color .12s;
@@ -923,38 +923,38 @@ defineExpose({
    不靠 :empty —— 末级那格里 Vue 仍会插一个空文本节点，
    浏览器认不认它是 :empty 各家不一样）。 */
 .sp-item.is-parent .sp-caret { cursor: pointer; }
-.sp-item.is-parent:hover .sp-caret { background: #ebeef5; color: #409eff; }
+.sp-item.is-parent:hover .sp-caret { background: var(--cwq-border-subtle); color: var(--cwq-primary); }
 .sp-item.is-parent { cursor: pointer; }
-.sp-item.is-parent .sp-name { color: #303133; font-weight: 600; }
-.sp-item.is-cursor { background: #f5f7fa; }
-.sp-item.is-on { background: #f0f9eb; color: #529b2e; font-weight: 600; }
+.sp-item.is-parent .sp-name { color: var(--cwq-text); font-weight: 600; }
+.sp-item.is-cursor { background: var(--cwq-surface-sunken); }
+.sp-item.is-on { background: var(--cwq-ok-soft); color: var(--cwq-ok); font-weight: 600; }
 /* 停用科目：照样列出来（它是这张表的一部分，藏起来反而看不懂树），
    但压暗 + 一个「停用」标签，人一眼就知道它不能新挂 */
-.sp-item.is-off { color: #a8abb2; cursor: not-allowed; }
-.sp-item.is-off .sp-code { color: #c0c4cc; }
+.sp-item.is-off { color: var(--cwq-text-muted); cursor: not-allowed; }
+.sp-item.is-off .sp-code { color: var(--cwq-p-gray-500); }
 .sp-off {
   flex: none;
   margin-left: auto;
   padding: 0 5px;
-  border: 1px solid #dcdfe6;
+  border: 1px solid var(--cwq-border-strong);
   border-radius: 3px;
-  font-size: 11px;
-  color: #909399;
+  font-size: var(--cwq-font-xs);
+  color: var(--cwq-text-muted);
 }
-.sp-code { color: #909399; font-variant-numeric: tabular-nums; flex: none; }
-.sp-item.is-on .sp-code { color: #67c23a; }
+.sp-code { color: var(--cwq-text-muted); font-variant-numeric: tabular-nums; flex: none; }
+.sp-item.is-on .sp-code { color: var(--cwq-ok); }
 .sp-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.sp-empty { padding: 24px 12px; text-align: center; color: #c0c4cc; font-size: 13px; }
+.sp-empty { padding: 24px 12px; text-align: center; color: var(--cwq-p-gray-500); font-size: var(--cwq-font-base); }
 
 .sp-add {
   border: 0;
-  border-top: 1px solid #ebeef5;
-  background: #fff;
-  color: #409eff;
+  border-top: 1px solid var(--cwq-border-subtle);
+  background: var(--cwq-surface);
+  color: var(--cwq-primary);
   font: inherit;
-  font-size: 13px;
+  font-size: var(--cwq-font-base);
   padding: 10px 0;
   cursor: pointer;
 }
-.sp-add:hover { background: #f5f7fa; }
+.sp-add:hover { background: var(--cwq-surface-sunken); }
 </style>

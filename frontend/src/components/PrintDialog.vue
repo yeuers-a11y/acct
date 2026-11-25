@@ -476,10 +476,10 @@ watch(() => props.params, () => {
 }
 .side :deep(.el-form-item) { margin-bottom: 14px; }
 /* 说明沉底，填掉设置项与预览区之间那片空白 */
-.note { margin-top: auto; padding-top: 12px; border-top: 1px dashed #e4e7ed; }
-.note p { margin: 0; font-size: 12px; line-height: 1.7; }
-.note-sub { color: #c0c4cc; }
-.note-warn { color: #e6a23c; }
+.note { margin-top: auto; padding-top: 12px; border-top: 1px dashed var(--cwq-border); }
+.note p { margin: 0; font-size: var(--cwq-font-sm); line-height: 1.7; }
+.note-sub { color: var(--cwq-p-gray-500); }
+.note-warn { color: var(--cwq-warn); }
 /* 带 hover 说明的标签：给个「这里有解释」的光标，键盘也能 Tab 到。 */
 .hint-label { cursor: help; }
 
@@ -512,7 +512,7 @@ watch(() => props.params, () => {
 
 .stage-wrap {
   flex: 1; min-width: 0; display: flex; flex-direction: column;
-  border: 1px solid #e4e7ed; border-radius: 4px; overflow: hidden;
+  border: 1px solid var(--cwq-border); border-radius: 4px; overflow: hidden;
 }
 .status { float: left; margin-right: 12px; }
 </style>

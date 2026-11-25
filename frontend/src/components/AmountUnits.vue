@@ -19,11 +19,11 @@ import { AMOUNT_SEPS, AMOUNT_UNITS } from '@/utils/amountGrid'
   display: flex;
   align-items: center;
   justify-content: center;
-  font-size: 12px;
-  color: #606266;
+  font-size: var(--cwq-font-sm);
+  color: var(--cwq-text);
 }
 
-.plain { border-left: 1px solid #ededed; }
-.blue { border-left: 1px solid #bde3f7; }
-.red { border-left: 1px solid #f2cbca; }
+.plain { border-left: 1px solid var(--cwq-border-subtle); }
+.blue { border-left: 1px solid var(--cwq-p-blue-200); }
+.red { border-left: 1px solid var(--cwq-p-red-100); }
 </style>

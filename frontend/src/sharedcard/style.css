@@ -17,8 +17,8 @@
 }
 
 .sc-head { margin-bottom: 14px; }
-.sc-title { margin: 0 0 4px; font-size: 20px; font-weight: 600; color: var(--cwq-chrome-strong, #1f2733); }
-.sc-sub { margin: 0; color: var(--cwq-muted, #909399); font-size: 13px; line-height: 1.6; max-width: 880px; }
+.sc-title { margin: 0 0 4px; font-size: var(--cwq-font-xl); font-weight: 600; color: var(--cwq-chrome-strong, #1f2733); }
+.sc-sub { margin: 0; color: var(--cwq-muted, #909399); font-size: var(--cwq-font-base); line-height: 1.6; max-width: 880px; }
 
 .sc-pane { display: flex; flex-direction: column; gap: 12px; }
 
@@ -48,7 +48,7 @@
   padding: 6px 12px;
   border-radius: 6px;
   cursor: pointer;
-  font-size: 13px;
+  font-size: var(--cwq-font-base);
 }
 
 .sc-tab:hover { background: var(--cwq-tabbar, #f2f4f7); }
@@ -63,17 +63,17 @@
   padding: 7px 14px;
   border-radius: 6px;
   cursor: pointer;
-  font-size: 13px;
+  font-size: var(--cwq-font-base);
   min-height: 32px;
 }
 
 .sc-btn:hover:not(:disabled) { border-color: var(--cwq-primary, #2563eb); color: var(--cwq-primary, #2563eb); }
 .sc-btn:disabled { opacity: .5; cursor: not-allowed; }
-.sc-btn-primary { background: var(--cwq-primary, #2563eb); border-color: var(--cwq-primary, #2563eb); color: #fff; }
-.sc-btn-primary:hover:not(:disabled) { opacity: .9; color: #fff; }
+.sc-btn-primary { background: var(--cwq-primary, #2563eb); border-color: var(--cwq-primary, #2563eb); color: var(--cwq-text-inverse); }
+.sc-btn-primary:hover:not(:disabled) { opacity: .9; color: var(--cwq-text-inverse); }
 .sc-btn-link { border-color: transparent; background: transparent; color: var(--cwq-primary, #2563eb); padding: 4px 8px; }
-.sc-btn-danger { background: var(--cwq-danger, #dc2626); border-color: var(--cwq-danger, #dc2626); color: #fff; }
-.sc-btn-danger:hover:not(:disabled) { opacity: .9; color: #fff; }
+.sc-btn-danger { background: var(--cwq-danger, #dc2626); border-color: var(--cwq-danger, #dc2626); color: var(--cwq-text-inverse); }
+.sc-btn-danger:hover:not(:disabled) { opacity: .9; color: var(--cwq-text-inverse); }
 
 /* 删卡确认：按钮旁边那行提示别把卡片标题挤走。 */
 .sc-del-wrap { display: inline-flex; align-items: center; gap: 8px; }
@@ -99,7 +99,7 @@
   align-items: center;
   gap: 10px;
   flex-wrap: wrap;
-  font-size: 13px;
+  font-size: var(--cwq-font-base);
 }
 
 .sc-monthbar-chips { display: flex; flex-wrap: wrap; gap: 8px; }
@@ -111,14 +111,14 @@
   border-radius: 999px;
   padding: 4px 12px;
   min-height: 26px;
-  font-size: 12px;
+  font-size: var(--cwq-font-sm);
   font-variant-numeric: tabular-nums;
   cursor: pointer;
 }
 
 .sc-monthchip:hover { border-color: var(--cwq-primary, #2563eb); color: var(--cwq-primary, #2563eb); }
-.sc-monthchip-on { background: var(--cwq-primary, #2563eb); border-color: var(--cwq-primary, #2563eb); color: #fff; font-weight: 600; }
-.sc-monthchip-on:hover { color: #fff; opacity: .9; }
+.sc-monthchip-on { background: var(--cwq-primary, #2563eb); border-color: var(--cwq-primary, #2563eb); color: var(--cwq-text-inverse); font-weight: 600; }
+.sc-monthchip-on:hover { color: var(--cwq-text-inverse); opacity: .9; }
 
 /* ── 归属条 ───────────────────────────────────────────────────── */
 
@@ -152,8 +152,8 @@
 .sc-assignbar .sc-input,
 .sc-assignbar .sc-btn { height: 32px; }
 
-.sc-assignbar-label { font-size: 13px; color: var(--cwq-chrome-text, #5b6472); white-space: nowrap; }
-.sc-assignbar-count { font-size: 13px; color: var(--cwq-muted, #909399); font-variant-numeric: tabular-nums; }
+.sc-assignbar-label { font-size: var(--cwq-font-base); color: var(--cwq-chrome-text, #5b6472); white-space: nowrap; }
+.sc-assignbar-count { font-size: var(--cwq-font-base); color: var(--cwq-muted, #909399); font-variant-numeric: tabular-nums; }
 
 /* 下拉给个下限：账套名长（「泉州星悦荟商业管理有限公司」），太窄只剩两个字。 */
 .sc-assignbar .sc-select { width: auto; min-width: 190px; max-width: 280px; }
@@ -169,7 +169,6 @@
 
 .sc-card-click { cursor: pointer; }
 .sc-card-click:hover { border-color: var(--cwq-primary, #2563eb); }
-.sc-card-click:focus-visible { outline: 2px solid var(--cwq-primary, #2563eb); outline-offset: 2px; }
 
 .sc-card-head {
   display: flex;
@@ -181,8 +180,8 @@
   background: var(--cwq-tabbar, #f2f4f7);
 }
 
-.sc-card-title { font-weight: 600; font-size: 14px; }
-.sc-card-hint { color: var(--cwq-muted, #909399); font-size: 12px; }
+.sc-card-title { font-weight: 600; font-size: var(--cwq-font-md); }
+.sc-card-hint { color: var(--cwq-muted, #909399); font-size: var(--cwq-font-sm); }
 .sc-card-body { padding: 14px; }
 
 .sc-cards {
@@ -197,7 +196,7 @@
   gap: 12px;
   padding: 5px 0;
   border-bottom: 1px dashed var(--cwq-hairline, #e8ebf0);
-  font-size: 13px;
+  font-size: var(--cwq-font-base);
 }
 /* **标签不许被挤扁**：它折行以后，「对账单该记的」会变成两行，读起来像两件事。 */
 .sc-kv > span { flex: 0 0 auto; color: var(--cwq-muted, #909399); }
@@ -213,20 +212,21 @@
   align-items: end;
 }
 
-.sc-field { display: flex; flex-direction: column; gap: 5px; font-size: 13px; color: var(--cwq-chrome-text, #5b6472); }
+.sc-field { display: flex; flex-direction: column; gap: 5px; font-size: var(--cwq-font-base); color: var(--cwq-chrome-text, #5b6472); }
 
 .sc-input {
   border: 1px solid var(--cwq-border, #e4e7ed);
   border-radius: 6px;
   padding: 7px 10px;
-  font-size: 13px;
+  font-size: var(--cwq-font-base);
   min-height: 32px;
   background: var(--cwq-chrome-bg, #fff);
   color: var(--cwq-text, #303133);
   width: 100%;
 }
 
-.sc-input:focus { outline: 2px solid var(--cwq-primary, #2563eb); outline-offset: -1px; border-color: var(--cwq-primary, #2563eb); }
+/* 聚焦：边框变主色（状态），不画环（全局要求，见 styles/main.css）。 */
+.sc-input:focus { border-color: var(--cwq-primary, #2563eb); }
 
 /* 下拉给一个上限：账套名可以很长（「泉州星悦荟商业管理有限公司」），
  * 不封顶的话它会把整条工具条撑开。 */
@@ -242,10 +242,9 @@
   display: inline-flex;
   align-items: center;
   cursor: pointer;
-  font-size: 13px;
+  font-size: var(--cwq-font-base);
 }
 .sc-file:hover span { border-color: var(--cwq-primary, #2563eb); color: var(--cwq-primary, #2563eb); }
-.sc-file-input:focus-visible + span { outline: 2px solid var(--cwq-primary, #2563eb); outline-offset: 2px; }
 
 /* ── 表格 ─────────────────────────────────────────────────────── */
 
@@ -299,7 +298,7 @@
   align-content: center;
   min-width: 0;
   padding: 9px 12px;
-  font-size: 13px;
+  font-size: var(--cwq-font-base);
   line-height: 1.55;
   overflow-wrap: anywhere;
 }
@@ -320,7 +319,7 @@
   border-radius: 999px;
   background: var(--cwq-tabbar, #f2f4f7);
   color: var(--cwq-chrome-text, #5b6472);
-  font-size: 11px;
+  font-size: var(--cwq-font-xs);
   font-weight: 600;
   vertical-align: 1px;
 }
@@ -339,22 +338,22 @@
   border-radius: 8px;
   padding: 9px 14px;
 }
-.sc-metric span { display: block; color: var(--cwq-muted, #909399); font-size: 12px; }
-.sc-metric b { display: block; font-size: 17px; font-variant-numeric: tabular-nums; margin-top: 2px; }
+.sc-metric span { display: block; color: var(--cwq-muted, #909399); font-size: var(--cwq-font-sm); }
+.sc-metric b { display: block; font-size: var(--cwq-font-lg); font-variant-numeric: tabular-nums; margin-top: 2px; }
 
 .sc-chips { display: flex; flex-wrap: wrap; gap: 8px; }
 .sc-chip {
   background: var(--cwq-tabbar, #f2f4f7);
   border-radius: 999px;
   padding: 4px 12px;
-  font-size: 12px;
+  font-size: var(--cwq-font-sm);
   color: var(--cwq-chrome-text, #5b6472);
 }
 
 .sc-notice {
   border-radius: 8px;
   padding: 10px 14px;
-  font-size: 13px;
+  font-size: var(--cwq-font-base);
   line-height: 1.6;
   border: 1px solid var(--cwq-border, #e4e7ed);
   background: var(--cwq-chrome-bg, #fff);
@@ -368,16 +367,16 @@
   padding: 28px 16px;
   text-align: center;
   color: var(--cwq-muted, #909399);
-  font-size: 13px;
+  font-size: var(--cwq-font-base);
   background: var(--cwq-chrome-bg, #fff);
   border: 1px dashed var(--cwq-border, #e4e7ed);
   border-radius: 8px;
 }
 
-.sc-hint { margin: 10px 0 0; color: var(--cwq-muted, #909399); font-size: 12px; line-height: 1.7; }
+.sc-hint { margin: 10px 0 0; color: var(--cwq-muted, #909399); font-size: var(--cwq-font-sm); line-height: 1.7; }
 .sc-muted { color: var(--cwq-muted, #909399); }
 .sc-strong { font-weight: 600; }
-.sc-small { font-size: 12px; }
+.sc-small { font-size: var(--cwq-font-sm); }
 .sc-ok { color: var(--cwq-ok, #16a34a); }
 .sc-warn { color: var(--cwq-warn, #d97706); }
 .sc-danger { color: var(--cwq-danger, #dc2626); }
@@ -385,30 +384,47 @@
 /* === Shared-card continuity bundle === */
 
 #shared-card-v2 {
-  --scv-bg: light-dark(#f4f6f9, #151b25); --scv-surface: light-dark(#ffffff, #202836);
-  --scv-soft: light-dark(#f7f8fa, #263142); --scv-text: light-dark(#303744, #e1e6ef);
-  --scv-strong: light-dark(#1f2733, #f0f4fb); --scv-muted: light-dark(#637083, #a8b5c9);
-  --scv-line: light-dark(#e1e6ed, #3a4659); --scv-blue: light-dark(#2563eb, #88adff);
-  --scv-blue-soft: light-dark(#edf4ff, #253c5a); --scv-green: light-dark(#14754b, #80d8ae);
-  --scv-green-soft: light-dark(#edf7f1, #203f34); --scv-red: light-dark(#b63d36, #ffaba5);
-  --scv-red-soft: light-dark(#fff2f0, #472c30); --scv-amber: light-dark(#956015, #eaca8d);
-  --scv-amber-soft: light-dark(#fff8e8, #413823); --scv-on-blue: light-dark(#ffffff, #142340);
+  /* 这一段原来自己定义了一整套 light-dark() 配色（--scv-bg / --scv-text /
+     --scv-line / --scv-blue …），跟宿主的 --cwq-* 是**两套并行的主题**：
+     同一个「次要文字」，这里叫 --scv-muted（--cwq-text-secondary），
+     宿主叫 --cwq-muted（--cwq-text-muted）—— 颜色不一样。
+     插件页与宿主页并排时，同一档文字深浅不一，看着像两个系统。
+
+     现在把它们**重定向到全局令牌层**（src/styles/tokens.css）：
+     变量名留着（这一套 CSS 里引用了几十处），值统一从全局取。
+     令牌层里已经有暗色的一套（沿用本文件原来验证过的那组暗色值），
+     所以这里不用再写一遍 light-dark()。 */
+  --scv-bg: var(--cwq-surface-page);
+  --scv-surface: var(--cwq-surface);
+  --scv-soft: var(--cwq-surface-sunken);
+  --scv-text: var(--cwq-text);
+  --scv-strong: var(--cwq-text);
+  --scv-muted: var(--cwq-text-secondary);
+  --scv-line: var(--cwq-border);
+  --scv-blue: var(--cwq-primary);
+  --scv-blue-soft: var(--cwq-surface-brand);
+  --scv-green: var(--cwq-ok);
+  --scv-green-soft: var(--cwq-ok-soft);
+  --scv-red: var(--cwq-danger);
+  --scv-red-soft: var(--cwq-danger-soft);
+  --scv-amber: var(--cwq-warn);
+  --scv-amber-soft: var(--cwq-warn-soft);
+  --scv-on-blue: var(--cwq-text-inverse);
   color:var(--scv-text); background:var(--scv-bg); font:13px/1.5 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif; color-scheme:inherit;
   width:100%; min-width:0; border:1px solid var(--scv-line); border-radius:9px; overflow:clip;
 }
 #shared-card-v2 *,#shared-card-v2 *::before,#shared-card-v2 *::after {box-sizing:border-box}
 #shared-card-v2 h1,#shared-card-v2 h2,#shared-card-v2 h3,#shared-card-v2 p {margin:0}
-#shared-card-v2 h1 {font-size:19px; font-weight:600; color:var(--scv-strong)}
-#shared-card-v2 h2 {font-size:15px; font-weight:600; color:var(--scv-strong)}
-#shared-card-v2 h3 {font-size:13px; font-weight:600}
+#shared-card-v2 h1 {font-size: var(--cwq-font-xl); font-weight:600; color:var(--scv-strong)}
+#shared-card-v2 h2 {font-size: var(--cwq-font-md); font-weight:600; color:var(--scv-strong)}
+#shared-card-v2 h3 {font-size: var(--cwq-font-base); font-weight:600}
 #shared-card-v2 button,#shared-card-v2 input,#shared-card-v2 select {font:inherit; color:inherit}
 #shared-card-v2 button {touch-action:manipulation}
 #shared-card-v2 button:disabled {opacity:.48; cursor:not-allowed}
-#shared-card-v2 button:focus-visible,#shared-card-v2 input:focus-visible,#shared-card-v2 select:focus-visible {outline:2px solid var(--scv-blue);outline-offset:2px}
 #shared-card-v2 .scv-appbar {display:flex;align-items:center;gap:22px;padding:12px 110px 12px 20px;border-bottom:1px solid var(--scv-line);background:var(--scv-surface);min-height:49px;flex-wrap:wrap}
 #shared-card-v2 .scv-brand {font-weight:600;display:inline-flex;align-items:center;gap:6px;color:var(--scv-strong)}
 #shared-card-v2 .scv-breadcrumb {display:flex;gap:9px;align-items:center;color:var(--scv-muted)}
-#shared-card-v2 .scv-preview-tag {color:var(--scv-blue);background:var(--scv-blue-soft);border-radius:4px;padding:2px 7px;font-size:11px}
+#shared-card-v2 .scv-preview-tag {color:var(--scv-blue);background:var(--scv-blue-soft);border-radius:4px;padding:2px 7px;font-size: var(--cwq-font-xs)}
 #shared-card-v2 .scv-header {display:flex;align-items:center;justify-content:flex-start;gap:14px;padding:20px 22px 16px;flex-wrap:wrap}
 /* 「返回」在标题左边：它是**离开这张卡**的导航，不该跟「导入对账单」挤在右端
    —— 两个按钮并排时人分不清哪个是退出、哪个是操作。 */
@@ -416,7 +432,7 @@
 #shared-card-v2 .scv-back {display:inline-flex;align-items:center;gap:5px;flex:0 0 auto}
 #shared-card-v2 .scv-head-title {min-width:0}
 #shared-card-v2 .scv-muted {color:var(--scv-muted)}
-#shared-card-v2 .scv-small {font-size:11px}
+#shared-card-v2 .scv-small {font-size: var(--cwq-font-xs)}
 #shared-card-v2 .scv-number {font-variant-numeric:tabular-nums;white-space:nowrap}
 #shared-card-v2 .scv-green {color:var(--scv-green)}
 #shared-card-v2 .scv-red {color:var(--scv-red)}
@@ -429,9 +445,9 @@
 #shared-card-v2 .scv-primary:hover:not(:disabled) {color:var(--scv-on-blue);filter:brightness(.95)}
 #shared-card-v2 .scv-link {border:0;background:transparent;color:var(--scv-blue);padding:2px 0;text-align:left;display:inline-flex;gap:4px;align-items:center;white-space:normal}
 #shared-card-v2 .scv-equation {display:grid;grid-template-columns:1fr 20px 1fr 20px 1fr 20px 1.1fr;align-items:center;gap:12px}
-#shared-card-v2 .scv-equation-label {color:var(--scv-muted);font-size:11px;margin-bottom:3px}
-#shared-card-v2 .scv-equation-value {font-size:19px;font-weight:500;letter-spacing:.1px;color:var(--scv-strong)}
-#shared-card-v2 .scv-equation-op {font-size:16px;color:var(--scv-muted);text-align:center}
+#shared-card-v2 .scv-equation-label {color:var(--scv-muted);font-size: var(--cwq-font-xs);margin-bottom:3px}
+#shared-card-v2 .scv-equation-value {font-size: var(--cwq-font-xl);font-weight:500;letter-spacing:.1px;color:var(--scv-strong)}
+#shared-card-v2 .scv-equation-op {font-size: var(--cwq-font-lg);color:var(--scv-muted);text-align:center}
 #shared-card-v2 .scv-navigation {padding:0 22px;display:flex;gap:25px;border-bottom:1px solid var(--scv-line);background:var(--scv-surface);flex-wrap:wrap}
 #shared-card-v2 .scv-navigation button {border:0;border-bottom:2px solid transparent;background:transparent;padding:10px 0;color:var(--scv-muted)}
 #shared-card-v2 .scv-navigation button[aria-current="page"] {color:var(--scv-blue);border-color:var(--scv-blue);font-weight:500}
@@ -446,9 +462,9 @@
 #shared-card-v2 .scv-lanes {display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:0 0 11px}
 #shared-card-v2 .scv-lane {border:0;background:transparent;padding:4px 8px;border-radius:4px;color:var(--scv-muted);white-space:nowrap}
 #shared-card-v2 .scv-lane[aria-pressed="true"] {background:var(--scv-blue-soft);color:var(--scv-blue)}
-#shared-card-v2 .scv-lane-count {font-size:11px;margin-left:5px;opacity:.9}
+#shared-card-v2 .scv-lane-count {font-size: var(--cwq-font-xs);margin-left:5px;opacity:.9}
 #shared-card-v2 .scv-table-wrap {overflow-x:auto;max-width:100%}
-#shared-card-v2 table {border-collapse:collapse;width:100%;text-align:left;font-size:12px}
+#shared-card-v2 table {border-collapse:collapse;width:100%;text-align:left;font-size: var(--cwq-font-sm)}
 #shared-card-v2 th {font-weight:400;color:var(--scv-muted);background:var(--scv-soft);white-space:nowrap}
 #shared-card-v2 td,#shared-card-v2 th {padding:8px 10px;border-bottom:1px solid var(--scv-line);vertical-align:middle}
 #shared-card-v2 tbody tr:last-child td {border-bottom:0}
@@ -458,25 +474,25 @@
 #shared-card-v2 input[type="checkbox"] {width:14px;height:14px;accent-color:var(--scv-blue);vertical-align:middle}
 #shared-card-v2 .scv-summary-cell {min-width:135px;max-width:245px;overflow-wrap:anywhere}
 #shared-card-v2 .scv-date-cell {min-width:88px;white-space:nowrap}
-#shared-card-v2 .scv-subline {display:block;color:var(--scv-muted);font-size:11px;margin-top:2px;overflow-wrap:anywhere;white-space:normal}
-#shared-card-v2 .scv-tag {display:inline-flex;align-items:center;gap:4px;border-radius:4px;padding:1px 6px;background:var(--scv-soft);color:var(--scv-muted);font-size:11px;white-space:nowrap}
+#shared-card-v2 .scv-subline {display:block;color:var(--scv-muted);font-size: var(--cwq-font-xs);margin-top:2px;overflow-wrap:anywhere;white-space:normal}
+#shared-card-v2 .scv-tag {display:inline-flex;align-items:center;gap:4px;border-radius:4px;padding:1px 6px;background:var(--scv-soft);color:var(--scv-muted);font-size: var(--cwq-font-xs);white-space:nowrap}
 #shared-card-v2 .scv-tag-green {background:var(--scv-green-soft);color:var(--scv-green)}
 #shared-card-v2 .scv-tag-amber {background:var(--scv-amber-soft);color:var(--scv-amber)}
 #shared-card-v2 .scv-tag-red {background:var(--scv-red-soft);color:var(--scv-red)}
-#shared-card-v2 .scv-page {display:flex;justify-content:space-between;align-items:center;gap:8px;padding:9px 12px;border-top:1px solid var(--scv-line);color:var(--scv-muted);font-size:11px;flex-wrap:wrap}
-#shared-card-v2 .scv-page .scv-button {min-height:27px;padding:3px 8px;font-size:11px}
+#shared-card-v2 .scv-page {display:flex;justify-content:space-between;align-items:center;gap:8px;padding:9px 12px;border-top:1px solid var(--scv-line);color:var(--scv-muted);font-size: var(--cwq-font-xs);flex-wrap:wrap}
+#shared-card-v2 .scv-page .scv-button {min-height:27px;padding:3px 8px;font-size: var(--cwq-font-xs)}
 #shared-card-v2 .scv-scope {padding:12px 13px;margin-bottom:12px;border:1px solid var(--scv-line);border-radius:6px;background:var(--scv-surface)}
 #shared-card-v2 .scv-scope-controls {gap:14px;flex-wrap:wrap;align-items:center}
-#shared-card-v2 .scv-scope-field {display:inline-flex;align-items:center;gap:6px;white-space:nowrap;color:var(--scv-muted);font-size:12px}
+#shared-card-v2 .scv-scope-field {display:inline-flex;align-items:center;gap:6px;white-space:nowrap;color:var(--scv-muted);font-size: var(--cwq-font-sm)}
 /* 左右切换按钮相对**可见的两行区域**上下居中（2026-11-01，用户批注）。
    chips 容器高 53px（两行 × 24px + 5px 间距），按钮高 24px ——
    用 align-items:center 让按钮落在可见区域的正中，而不是吊在第一行上沿。 */
 #shared-card-v2 .scv-scope-periods {display:flex;align-items:center;gap:6px;margin-top:9px}
-#shared-card-v2 .scv-scope-shift {flex:0 0 auto;width:22px;height:24px;padding:0;border:1px solid var(--scv-line);border-radius:4px;background:transparent;color:var(--scv-muted);font-size:13px;line-height:1;cursor:pointer;display:inline-flex;align-items:center;justify-content:center}
+#shared-card-v2 .scv-scope-shift {flex:0 0 auto;width:22px;height:24px;padding:0;border:1px solid var(--scv-line);border-radius:4px;background:transparent;color:var(--scv-muted);font-size: var(--cwq-font-base);line-height:1;cursor:pointer;display:inline-flex;align-items:center;justify-content:center}
 #shared-card-v2 .scv-scope-shift:disabled {opacity:.35;cursor:default}
 #shared-card-v2 .scv-scope-chips {flex:1 1 auto;display:flex;gap:5px;flex-wrap:wrap;margin-top:0;max-height:53px;overflow-y:auto;scrollbar-width:none}
 #shared-card-v2 .scv-scope-chips::-webkit-scrollbar {display:none}
-#shared-card-v2 .scv-scope-chip {height:24px;display:inline-flex;align-items:center;background:transparent;border:1px solid var(--scv-line);border-radius:4px;padding:0 7px;color:var(--scv-muted);font-size:11px}
+#shared-card-v2 .scv-scope-chip {height:24px;display:inline-flex;align-items:center;background:transparent;border:1px solid var(--scv-line);border-radius:4px;padding:0 7px;color:var(--scv-muted);font-size: var(--cwq-font-xs)}
 #shared-card-v2 .scv-scope-chip[aria-pressed="true"] {background:var(--scv-blue-soft);border-color:var(--scv-blue);color:var(--scv-blue)}
 #shared-card-v2 .scv-work-grid {display:grid;grid-template-columns:minmax(0,1.1fr) minmax(0,1fr);gap:12px;align-items:stretch}
 #shared-card-v2[data-work-layout="stack"] .scv-work-grid {grid-template-columns:minmax(0,1fr)}
@@ -497,8 +513,8 @@
 #shared-card-v2 .scv-dual-summary {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin:0 0 12px}
 #shared-card-v2 .scv-fund-summary {padding:12px 13px;background:var(--scv-surface);border:1px solid var(--scv-line);border-radius:6px;min-width:0}
 #shared-card-v2 .scv-fund-values {display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin-top:10px}
-#shared-card-v2 .scv-fund-values span {display:block;color:var(--scv-muted);font-size:11px}
-#shared-card-v2 .scv-fund-values strong {display:block;font-weight:500;font-size:15px;font-variant-numeric:tabular-nums;white-space:nowrap}
+#shared-card-v2 .scv-fund-values span {display:block;color:var(--scv-muted);font-size: var(--cwq-font-xs)}
+#shared-card-v2 .scv-fund-values strong {display:block;font-weight:500;font-size: var(--cwq-font-md);font-variant-numeric:tabular-nums;white-space:nowrap}
 #shared-card-v2 .scv-path-status {display:flex;align-items:center;gap:7px;flex-wrap:wrap}
 #shared-card-v2 .scv-path-status>span {display:inline-flex;align-items:center;gap:4px;flex-wrap:wrap}
 #shared-card-v2 .scv-inspect {margin-bottom:12px;background:var(--scv-surface);border:1px solid var(--scv-blue);border-radius:6px}
@@ -510,25 +526,25 @@
 #shared-card-v2 .scv-owner-evidence>div+div {margin-top:6px}
 #shared-card-v2 .scv-actionbar {margin-top:12px;display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 13px;background:var(--scv-surface);border:1px solid var(--scv-line);border-radius:6px;flex-wrap:wrap}
 #shared-card-v2 .scv-selection-sums {display:flex;align-items:center;gap:20px;flex-wrap:wrap}
-#shared-card-v2 .scv-selection-sums strong {font-size:17px;font-weight:500;display:block;font-variant-numeric:tabular-nums}
-#shared-card-v2 .scv-selection-sums span {font-size:11px;color:var(--scv-muted)}
-#shared-card-v2 .scv-validation {width:100%;font-size:11px;color:var(--scv-muted)}
-#shared-card-v2 .scv-selection-summary {display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px;font-size:12px}
-#shared-card-v2 .scv-notice {padding:10px 12px;border-radius:5px;background:var(--scv-blue-soft);color:var(--scv-text);font-size:12px;line-height:1.65;margin-bottom:11px}
+#shared-card-v2 .scv-selection-sums strong {font-size: var(--cwq-font-lg);font-weight:500;display:block;font-variant-numeric:tabular-nums}
+#shared-card-v2 .scv-selection-sums span {font-size: var(--cwq-font-xs);color:var(--scv-muted)}
+#shared-card-v2 .scv-validation {width:100%;font-size: var(--cwq-font-xs);color:var(--scv-muted)}
+#shared-card-v2 .scv-selection-summary {display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px;font-size: var(--cwq-font-sm)}
+#shared-card-v2 .scv-notice {padding:10px 12px;border-radius:5px;background:var(--scv-blue-soft);color:var(--scv-text);font-size: var(--cwq-font-sm);line-height:1.65;margin-bottom:11px}
 #shared-card-v2 .scv-notice-warn {background:var(--scv-amber-soft)}
 #shared-card-v2 .scv-notice-danger {background:var(--scv-red-soft)}
 #shared-card-v2 .scv-chain-gaps {display:flex;flex-direction:column;gap:4px;margin:7px 0}
-#shared-card-v2 .scv-chain-gap {display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;font-size:11px}
+#shared-card-v2 .scv-chain-gap {display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;font-size: var(--cwq-font-xs)}
 #shared-card-v2 .scv-chain-gap .scv-number {font-variant-numeric:tabular-nums;white-space:nowrap}
 #shared-card-v2 .scv-empty {padding:25px 15px;text-align:center;color:var(--scv-muted)}
-#shared-card-v2 .scv-empty p {margin-top:5px;font-size:11px}
+#shared-card-v2 .scv-empty p {margin-top:5px;font-size: var(--cwq-font-xs)}
 #shared-card-v2 #scv-message:not(:empty) {padding:9px 22px;background:var(--scv-green-soft);color:var(--scv-green);border-top:1px solid var(--scv-line)}
 #shared-card-v2 #scv-message[data-error="true"] {background:var(--scv-red-soft);color:var(--scv-red)}
-#shared-card-v2 .scv-footer {padding:9px 22px;display:flex;gap:12px;justify-content:space-between;flex-wrap:wrap;border-top:1px solid var(--scv-line);color:var(--scv-muted);font-size:11px;background:var(--scv-surface)}
+#shared-card-v2 .scv-footer {padding:9px 22px;display:flex;gap:12px;justify-content:space-between;flex-wrap:wrap;border-top:1px solid var(--scv-line);color:var(--scv-muted);font-size: var(--cwq-font-xs);background:var(--scv-surface)}
 #shared-card-v2 .scv-import-panel {margin:15px 22px 0;border-color:var(--scv-blue)}
 #shared-card-v2 .scv-import-numbers {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin:14px 0}
-#shared-card-v2 .scv-import-numbers strong {display:block;font-size:23px;font-weight:500;font-variant-numeric:tabular-nums}
-#shared-card-v2 .scv-import-numbers span {color:var(--scv-muted);font-size:12px}
+#shared-card-v2 .scv-import-numbers strong {display:block;font-size: var(--cwq-font-2xl);font-weight:500;font-variant-numeric:tabular-nums}
+#shared-card-v2 .scv-import-numbers span {color:var(--scv-muted);font-size: var(--cwq-font-sm)}
 #shared-card-v2 .scv-file-title {max-width:350px;overflow-wrap:anywhere;white-space:normal}
 #shared-card-v2 .scv-group {display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 12px;border-bottom:1px solid var(--scv-line);flex-wrap:wrap}
 #shared-card-v2 .scv-group:last-child {border-bottom:0}
@@ -538,16 +554,16 @@
   #shared-card-v2 .scv-work-grid {grid-template-columns:minmax(0,1fr)}
   #shared-card-v2 .scv-dual-summary {grid-template-columns:minmax(0,1fr)}
   #shared-card-v2 .scv-equation {gap:6px}
-  #shared-card-v2 .scv-equation-value {font-size:16px}
+  #shared-card-v2 .scv-equation-value {font-size: var(--cwq-font-lg)}
 }
 @media(max-width:520px) {
   #shared-card-v2 .scv-header {padding:16px 12px 12px;gap:10px}
   #shared-card-v2 .scv-appbar {padding-left:12px;gap:10px}
-  #shared-card-v2 .scv-breadcrumb {font-size:11px}
+  #shared-card-v2 .scv-breadcrumb {font-size: var(--cwq-font-xs)}
   #shared-card-v2 .scv-fund-values {grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
   #shared-card-v2 .scv-equation {grid-template-columns:1fr 1fr;gap:12px}
   #shared-card-v2 .scv-equation-op {display:none}
-  #shared-card-v2 .scv-equation-value {font-size:18px}
+  #shared-card-v2 .scv-equation-value {font-size: var(--cwq-font-lg)}
   #shared-card-v2 .scv-navigation {padding:0 12px;gap:18px}
   #shared-card-v2 #scv-content {padding:12px}
   #shared-card-v2 .scv-import-panel {margin:12px 12px 0}
@@ -558,17 +574,17 @@
 }
 @media(pointer:coarse) {
   #shared-card-v2 button,#shared-card-v2 .scv-select,#shared-card-v2 .scv-search input {min-height:44px}
-  #shared-card-v2 .scv-search input {font-size:16px}
+  #shared-card-v2 .scv-search input {font-size: var(--cwq-font-lg)}
   #shared-card-v2 input[type="checkbox"] {width:22px;height:22px}
 }
 
-#shared-card-v2 .scv-combobox{position:relative;display:inline-block;min-width:125px;max-width:100%}#shared-card-v2 .scv-combobox-input{width:100%;padding-right:24px;background-image:linear-gradient(45deg,transparent 50%,currentColor 50%),linear-gradient(135deg,currentColor 50%,transparent 50%);background-position:calc(100% - 14px) 50%,calc(100% - 10px) 50%;background-size:4px 4px;background-repeat:no-repeat}#shared-card-v2 .scv-combobox-options{position:absolute;top:calc(100% + 4px);left:0;z-index:50;min-width:100%;width:max-content;max-width:min(340px,80vw);max-height:240px;overflow-y:auto;overscroll-behavior:contain;background:var(--scv-surface,#fff);color:var(--scv-text,#222);border:1px solid var(--scv-line,#d8dde5);border-radius:8px;box-shadow:0 8px 28px #0002;padding:4px}#shared-card-v2 .scv-combobox-options[hidden]{display:none}#shared-card-v2 .scv-combobox-option{padding:8px 12px;cursor:pointer;white-space:nowrap;border-radius:4px}#shared-card-v2 .scv-combobox-option:hover,#shared-card-v2 .scv-combobox-option.is-active{background:var(--scv-blue-soft,#e9f2ff)}#shared-card-v2 .scv-combobox-option[aria-selected=true]{font-weight:600}#shared-card-v2 .scv-combobox-empty{padding:10px;color:var(--scv-muted,#778)}
+#shared-card-v2 .scv-combobox{position:relative;display:inline-block;min-width:125px;max-width:100%}#shared-card-v2 .scv-combobox-input{width:100%;padding-right:24px;background-image:linear-gradient(45deg,transparent 50%,currentColor 50%),linear-gradient(135deg,currentColor 50%,transparent 50%);background-position:calc(100% - 14px) 50%,calc(100% - 10px) 50%;background-size:4px 4px;background-repeat:no-repeat}#shared-card-v2 .scv-combobox-options{position:absolute;top:calc(100% + 4px);left:0;z-index:50;min-width:100%;width:max-content;max-width:min(340px,80vw);max-height:240px;overflow-y:auto;overscroll-behavior:contain;background:var(--scv-surface,#fff);color:var(--scv-text,#222);border:1px solid var(--scv-line,#d8dde5);border-radius:8px;box-shadow:var(--cwq-shadow);padding:4px}#shared-card-v2 .scv-combobox-options[hidden]{display:none}#shared-card-v2 .scv-combobox-option{padding:8px 12px;cursor:pointer;white-space:nowrap;border-radius:4px}#shared-card-v2 .scv-combobox-option:hover,#shared-card-v2 .scv-combobox-option.is-active{background:var(--scv-blue-soft,#e9f2ff)}#shared-card-v2 .scv-combobox-option[aria-selected=true]{font-weight:600}#shared-card-v2 .scv-combobox-empty{padding:10px;color:var(--scv-muted,#778)}
 /* 导出期间的弹窗（2026-11-01，用户批注）：期间在弹窗里设，导完再说。 */
-#shared-card-v2 .scv-modal-backdrop {position:fixed;inset:0;z-index:80;display:flex;align-items:center;justify-content:center;padding:16px;background:light-dark(#1f273355,#0b0f16a6)}
-#shared-card-v2 .scv-modal-panel {width:min(430px,100%);background:var(--scv-surface);border:1px solid var(--scv-line);border-radius:10px;box-shadow:0 16px 44px #0004;padding:16px}
+#shared-card-v2 .scv-modal-backdrop {position:fixed;inset:0;z-index:80;display:flex;align-items:center;justify-content:center;padding:16px;background:light-dark(var(--cwq-text),var(--cwq-text))}
+#shared-card-v2 .scv-modal-panel {width:min(430px,100%);background:var(--scv-surface);border:1px solid var(--scv-line);border-radius:10px;box-shadow:0 16px 44px var(--cwq-shadow);padding:16px}
 #shared-card-v2 .scv-modal-head {margin-bottom:10px}
 #shared-card-v2 .scv-modal-body {display:flex;flex-direction:column;gap:10px}
-#shared-card-v2 .scv-modal-field {display:inline-flex;align-items:center;gap:8px;color:var(--scv-muted);font-size:12px}
+#shared-card-v2 .scv-modal-field {display:inline-flex;align-items:center;gap:8px;color:var(--scv-muted);font-size: var(--cwq-font-sm)}
 #shared-card-v2 .scv-modal-field .scv-select {min-width:120px}
 #shared-card-v2 .scv-modal-foot {display:flex;align-items:center;justify-content:flex-end;gap:8px;margin-top:14px}
 

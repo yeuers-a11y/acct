@@ -161,8 +161,8 @@ onMounted(load)
 /* .mb / .page-head / .card 这些是全局样式里的，别的页面也是这么用的；
    这里只补本页面特有的。 */
 .mb { margin-bottom: 14px; }
-.form-hint { margin-left: 12px; font-size: 12px; }
+.form-hint { margin-left: 12px; font-size: var(--cwq-font-sm); }
 .card-title { font-weight: 600; margin-bottom: 8px; }
-.reason-list { margin: 0; padding-left: 20px; line-height: 1.9; color: #475569; }
-.note { margin-top: 10px; font-size: 12px; }
+.reason-list { margin: 0; padding-left: 20px; line-height: 1.9; color: var(--cwq-text-secondary); }
+.note { margin-top: 10px; font-size: var(--cwq-font-sm); }
 </style>

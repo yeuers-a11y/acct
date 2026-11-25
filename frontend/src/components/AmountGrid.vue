@@ -524,13 +524,13 @@ defineExpose({ focus: () => el.value?.focus() })
 
 /* 聚焦：绿框套住整格，但**不铺白底**。铺了就把这一行的淡绿底和落格线盖掉，
    而这一格在纸面上本来就不是一块白板 —— 它是 11 个数位挨着排的一格。 */
-.amt.is-focus { box-shadow: inset 0 0 0 2px #44b44a; }
+.amt.is-focus { box-shadow: inset 0 0 0 2px var(--cwq-ok); }
 /* 超位/超容量：框上再套一道琥珀色，角上挂一个小三角。
    三角压在**最左**（亿位那一格）—— 绝大多数金额右对齐，左边是空的，
    摆在这儿不会盖住任何一个已经落好的数位。
    完整的话在 title 和那条提示里，三角只负责说「是这一格」。 */
-.amt.is-warn { box-shadow: inset 0 0 0 2px #e6a23c; }
-.amt.is-warn.is-focus { box-shadow: inset 0 0 0 2px #e6a23c; }
+.amt.is-warn { box-shadow: inset 0 0 0 2px var(--cwq-warn); }
+.amt.is-warn.is-focus { box-shadow: inset 0 0 0 2px var(--cwq-warn); }
 
 .amt-clip {
   position: absolute;
@@ -539,7 +539,7 @@ defineExpose({ focus: () => el.value?.focus() })
   width: 0;
   height: 0;
   border-left: 6px solid transparent;
-  border-top: 6px solid #e6a23c;
+  border-top: 6px solid var(--cwq-warn);
   pointer-events: auto;
 }
 
@@ -557,7 +557,7 @@ defineExpose({ focus: () => el.value?.focus() })
   color: transparent;
   caret-color: transparent;
   font: inherit;
-  font-size: 15px;
+  font-size: var(--cwq-font-md);
   text-align: left;
   padding: 0 10px;
 }

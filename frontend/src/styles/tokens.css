@@ -1,0 +1,504 @@
+/**
+ * 设计令牌 —— 全站唯一的「颜色/尺寸/字重」来源。
+ *
+ * ## 为什么有这一层
+ *
+ * 这个项目原来把颜色写在各处：`--cwq-*` 一小撮，剩下 600 多处裸十六进制
+ * 散在 60 多个文件里。同一个意思的灰有七八种（边框有 #e4e7ed / #dcdfe6 /
+ * #e8ebf0 / #e8edf4 四种），同一个意思的红有五种（#ef4444 看板收入 /
+ * #d93025 金额格红字 / #dc2626 危险 / #b91c1c 危险深 / #d03050 打印红）。
+ * 结果是：换主题要改 60 个文件，也没法保证两个页面的「次要文字」看着一样。
+ *
+ * 这一层把那些值收拢成**按角色命名**的令牌。角色名说的是「这个颜色在
+ * 干什么」，不是「它长什么样」——所以换色板时只改这一处，
+ * 语义不会错位。
+ *
+ * ## 三层结构
+ *
+ *   1. 原始色阶（--cwq-p-*）      —— 具体色值，只在这一层出现
+ *   2. 语义令牌（--cwq-*）        —— 按用途命名，组件只许用这一层
+ *   3. Element Plus 覆写（--el-*）—— 把 Element 的默认主题拉进同一套色板
+ *
+ * ## 亮/暗两套
+ *
+ * 用 CSS 的 `light-dark()`：一个变量同时带亮色与暗色两个值，
+ * 浏览器按 `color-scheme` 自动挑。不用写两套覆盖规则，
+ * 也不会漏掉某个变量（漏一个就是「暗色下这块还是白底」）。
+ *
+ * 暗色值沿用共享卡 v2 里已经验证过的一套（`--scv-*` 那些），
+ * 不是新编的 —— 那套是本仓唯一被验证过在暗色下可读的颜色。
+ *
+ * ## 财务色与状态色是**两族**，不能混
+ *
+ *   状态色（success / warning / danger）—— 界面状态：余额平不平、导入成没成
+ *   财务色（--cwq-data-*）        —— 账务口径：收入、费用、利润、红字冲销
+ *
+ * 看板里「收入=红、费用=绿」是**中式口径**（红涨绿跌），
+ * 所以「亏损」显示成绿色。看着像「危险色」其实是「费用色」——
+ * 这不是 bug，是口径，但前提是它跟状态绿**不是同一个值**。
+ * 两族分开命名，谁也不会拿错。
+ *
+ * 看板那三色（收入/费用/利润）**按机器校验挑的，不按眼睛挑**：
+ * 既要过对比度（WCAG 1.4.3 文字 4.5:1、1.4.11 图形 3:1），
+ * 又要在色觉障碍下两两分得开（CIEDE2000 色差 + Machado 2009 模拟）。
+ *
+ * 校验脚本在 `frontend/tools/palette_check.mjs`，**换色必须重跑它**，
+ * 门槛与实测值都写在下面的账务色注释里。
+ */
+
+:root {
+  color-scheme: light;
+
+  /* ══════════════════════════════════════════════════════════════
+     一、原始色阶 —— 只有这一层允许出现具体色值
+     ══════════════════════════════════════════════════════════════ */
+
+  /* 蓝：主色（选中、链接、主按钮、焦点环） */
+  --cwq-p-blue-50:  #eff4fd;
+  --cwq-p-blue-100: #e7efff;
+  --cwq-p-blue-200: #c7dbff;
+  --cwq-p-blue-500: #2563eb;
+  --cwq-p-blue-600: #1d4ed8;
+  --cwq-p-blue-700: #1e40af;
+
+  /* 中性：灰阶，从页面底色到最深文字 */
+  --cwq-p-gray-0:   #ffffff;
+  --cwq-p-gray-25:  #fafbfc;
+  --cwq-p-gray-50:  #f7f8fa;
+  --cwq-p-gray-100: #f2f4f7;
+  --cwq-p-gray-150: #eef1f6;
+  --cwq-p-gray-200: #e8ebf0;
+  --cwq-p-gray-300: #e4e7ed;
+  --cwq-p-gray-400: #dcdfe6;
+  --cwq-p-gray-500: #c0c4cc;
+  --cwq-p-gray-600: #909399;
+  --cwq-p-gray-700: #64748b;
+  --cwq-p-gray-800: #475569;
+  --cwq-p-gray-900: #1f2733;
+  --cwq-p-gray-950: #151b25;
+
+  /* 红：危险 / 错误 */
+  --cwq-p-red-50:   #fef2f2;
+  --cwq-p-red-100:  #fee2e2;
+  --cwq-p-red-500:  #dc2626;
+  --cwq-p-red-600:  #b91c1c;
+  --cwq-p-red-700:  #991b1b;
+
+  /* 琥珀：警告 */
+  --cwq-p-amber-50:  #fef3c7;
+  --cwq-p-amber-100: #fdf6ec;
+  --cwq-p-amber-500: #d97706;
+  --cwq-p-amber-600: #b45309;
+  --cwq-p-amber-700: #92400e;
+
+  /* 绿：成功 / 通过 */
+  --cwq-p-green-50:  #f0fdf4;
+  --cwq-p-green-100: #dcfce7;
+  --cwq-p-green-500: #16a34a;
+  --cwq-p-green-600: #15803d;
+  --cwq-p-green-700: #14754b;
+
+  /* ── 账务色：收入 / 费用 / 利润 / 红字冲销 ──────────────────
+   *
+   * **不与状态色共用，也不借用状态色的色阶。** 危险色是
+   * --cwq-p-red-500，账务收入红是 --cwq-p-finance-red —— 两个红
+   * 看上去接近（ΔE 5.9），但一个是「出错了」，一个是「收入」。
+   * 看上去接近不要紧，**值必须不同**：共用一个原始色值的话，
+   * 改危险色会顺手把收入色改了，两族就再也分不开了。
+   *
+   * 这四个值**不是按好看挑的**，是按两道硬指标挑的
+   * （校验脚本 frontend/tools/palette_check.mjs，门槛写在里面）：
+   *
+   *   1. 对比度（WCAG）
+   *      收入 5.94:1、费用 5.20:1 —— 都在**文字**的 4.5:1 之上。
+   *      看板上的涨跌数字、净利率只有 12–14px，红绿各 3.7:1 那档
+   *      看着清楚、读起来费劲，所以这两个必须够文字档。
+   *      利润 3.56:1 —— 利润只当图形用（折线、图例色块、圆点），
+   *      过 1.4.11 的 3:1 即可，不做文字。
+   *
+   *   2. 色觉障碍下两两分得开（CIEDE2000 + Machado 2009 模拟）
+   *      收入↔费用 / 收入↔利润 / 费用↔利润 三对：
+   *      普通视觉最差 ΔE 17.3，三种色觉障碍下最差 ΔE 9.2，
+   *      都高于门槛（15 / 8）。
+   *
+   * **换色必须重跑校验**，别凭眼睛：
+   *     node frontend/tools/palette_check.mjs
+   *     node frontend/tools/palette_check.mjs '#xxx' '#xxx' '#xxx'
+   */
+  --cwq-p-finance-red:    #c0261c;  /* 收入、上涨、盈利 */
+  --cwq-p-finance-red-n:  #d93025;  /* 红字冲销：负数金额 */
+  --cwq-p-finance-teal:   #0d7a70;  /* 费用、下跌、亏损 */
+  --cwq-p-finance-orange: #ea580c;  /* 利润（派生量） */
+
+  /* ══════════════════════════════════════════════════════════════
+     二、语义令牌 —— 组件只许用这一层
+     ══════════════════════════════════════════════════════════════ */
+
+  /* ── 表面 ──────────────────────────────────────────────────
+     层次由「浮起来」的程度排：page < sunken < surface < raised。
+     表格里的表头比卡片**低**一级（sunken），这是表格的通用惯例：
+     表头是「这一段的标签」，不该比内容更抢眼。 */
+  --cwq-surface-page:    var(--cwq-p-gray-100);  /* 页面底 */
+  --cwq-surface-sunken:  var(--cwq-p-gray-150);  /* 表头、下沉区块 */
+  --cwq-surface:         var(--cwq-p-gray-0);    /* 卡片、面板 */
+  --cwq-surface-raised:  var(--cwq-p-gray-0);    /* 浮层：下拉、弹窗 */
+  --cwq-surface-hover:   var(--cwq-p-gray-150);  /* 悬停底 */
+  --cwq-surface-active:  var(--cwq-p-blue-100);  /* 选中底（侧栏当前项） */
+  --cwq-surface-brand:   var(--cwq-p-blue-50);   /* 品牌浅底 */
+
+  /* ── 文字 ──────────────────────────────────────────────────
+     四档就够：正文 / 次要 / 弱化 / 反白。
+     第五档（「更弱」）在表格里根本看不清，不做。 */
+  --cwq-text:          var(--cwq-p-gray-900);  /* 正文 */
+  --cwq-text-secondary:var(--cwq-p-gray-700);  /* 次要：说明、标签 */
+  --cwq-text-muted:    var(--cwq-p-gray-600);  /* 弱化：占位、辅助数字 */
+  --cwq-text-inverse:  var(--cwq-p-gray-0);    /* 反白：主色底上的字 */
+  --cwq-text-brand:    var(--cwq-p-blue-500);  /* 链接、选中项 */
+
+  /* ── 边框 ──────────────────────────────────────────────────
+     三档：细线（表格内部分隔）→ 常规（卡片边）→ 强调（输入框聚焦）。 */
+  --cwq-border:        var(--cwq-p-gray-300);  /* 常规边框 */
+  --cwq-border-subtle: var(--cwq-p-gray-200);  /* 细分隔线 */
+  --cwq-border-strong: var(--cwq-p-gray-400);  /* 强调边框 */
+  --cwq-border-brand:  var(--cwq-p-blue-500);  /* 聚焦环、选中边 */
+
+  /* ── 主色 ────────────────────────────────────────────────── */
+  --cwq-primary:        var(--cwq-p-blue-500);
+  --cwq-primary-hover:  var(--cwq-p-blue-600);
+  --cwq-primary-active: var(--cwq-p-blue-700);
+  --cwq-primary-soft:   var(--cwq-p-blue-50);   /* 浅底：选中项、标签底 */
+
+  /* ── 状态色 ──────────────────────────────────────────────── */
+  --cwq-ok:      var(--cwq-p-green-500);
+  --cwq-ok-soft: var(--cwq-p-green-50);
+  --cwq-warn:      var(--cwq-p-amber-500);
+  --cwq-warn-soft: var(--cwq-p-amber-50);
+  --cwq-danger:      var(--cwq-p-red-500);
+  --cwq-danger-soft: var(--cwq-p-red-50);
+
+  /* ── 财务色（中式口径：红=收入/涨，绿=费用/跌）────────────────
+     **不要**跟状态色混用。这四个值有自己一套原始色阶，
+     因为它们按对比度与色觉障碍双指标挑过（见原始色阶里的说明）。 */
+  --cwq-data-income:  var(--cwq-p-finance-red);    /* 收入、上涨、盈利 */
+  --cwq-data-expense: var(--cwq-p-finance-teal);   /* 费用、下跌、亏损 */
+  --cwq-data-profit:  var(--cwq-p-finance-orange); /* 利润（派生量） */
+  --cwq-data-negative:var(--cwq-p-finance-red-n);  /* 红字冲销：负数金额 */
+
+  /* 焦点环令牌已撤（2026-11-25 用户要求「整个项目不要出现焦点环」）。
+     聚焦状态改由控件自己表达：输入框边框变主色、按钮按下变深。 */
+
+  /* ══════════════════════════════════════════════════════════════
+     三、尺寸与排版令牌
+     ══════════════════════════════════════════════════════════════ */
+
+  /* 间距刻度：4 的倍数。密集型数据界面用小刻度（8/12/16/20），
+     大留白（32/48）只用在页面级的分块上。 */
+  --cwq-space-1: 4px;
+  --cwq-space-2: 8px;
+  --cwq-space-3: 12px;
+  --cwq-space-4: 16px;
+  --cwq-space-5: 20px;
+  --cwq-space-6: 24px;
+  --cwq-space-8: 32px;
+
+  /* 圆角：控件 6px（Element 默认 4px 偏方，密集表格里显硬）、
+     卡片 8px、药丸 999px。 */
+  --cwq-radius-sm: 4px;
+  --cwq-radius: 6px;
+  --cwq-radius-md: 8px;
+  --cwq-radius-lg: 12px;
+  --cwq-radius-pill: 999px;
+
+  /* 字号刻度：11 / 12 / 13 / 14 / 16 / 20 / 24 / 32。
+     基准 13px —— 比默认的 14 小，因为这个界面一屏要放几百个数字，
+     14px 在 1280px 宽度里少放两列。 */
+  --cwq-font-xs:  11px;
+  --cwq-font-sm:  12px;
+  --cwq-font-base: 13px;
+  --cwq-font-md:  14px;
+  --cwq-font-lg:  16px;
+  --cwq-font-xl:  20px;
+  --cwq-font-2xl: 24px;
+  --cwq-font-3xl: 32px;
+
+  /* 行高：正文 1.5，密集表格 1.4（省一行就是省一屏） */
+  --cwq-leading:    1.5;
+  --cwq-leading-tight: 1.4;
+
+  /* 字重：只用三档。400 / 500（次强调）/ 600（标题）。
+     700 及以上在 13px 下会糊成一团。 */
+  --cwq-weight-normal: 400;
+  --cwq-weight-medium: 500;
+  --cwq-weight-bold:   600;
+
+  /* 阴影：只给真正浮起来的东西用（浮层、下拉）。
+     卡片靠边框立住，不靠阴影 —— 满屏阴影会让人觉得界面在晃。 */
+  --cwq-shadow-sm: 0 1px 2px rgba(21, 27, 37, .06);
+  --cwq-shadow:    0 2px 8px rgba(21, 27, 37, .10);
+  --cwq-shadow-lg: 0 8px 24px rgba(21, 27, 37, .12);
+
+  /* 动效：只给「状态变化」用，不给「位移」用。
+     时长分两档：快（120ms，悬停这类即时反馈）/ 慢（200ms，出入场）。 */
+  --cwq-duration-fast: 120ms;
+  --cwq-duration: 200ms;
+  --cwq-ease: cubic-bezier(.4, 0, .2, 1);
+
+  /* 控件最小高度：32px。密集桌面应用不必守 44px 的触屏标准 ——
+     这个软件是坐在电脑前记账的，不是拿着手机点。
+     但**图标按钮**仍给到 32px 见方，见 main.css 的 .icon-btn。 */
+  --cwq-control-height: 32px;
+
+  /* 表格行高：表格是这个界面的主角，行高决定一屏能看到多少行。 */
+  --cwq-row-height: 34px;
+}
+
+/* ══════════════════════════════════════════════════════════════
+   一之二、旧名兼容桥
+   ══════════════════════════════════════════════════════════════
+
+   项目里已有 120 多处 ``var(--cwq-border, #e4e7ed)`` 这样的写法，
+   还有共享卡 / 周期记账两个插件页的整套 ``--cwq-*``。
+
+   这些名字**继续可用** —— 它们现在指向新的语义层。
+   这样不必为了换配色把 68 个文件一次性改完（改不完就会半途而废，
+   留下一半新一半旧，比全旧还难看）。
+
+   注意几个旧名当时**同名不同值**：
+     --cwq-border 回退值有 #e4e7ed(17) / #dcdfe6(4) / #e2e7ed(1) 三种
+     --cwq-primary 回退值有 #2563eb(31) / #409eff(1) 两种
+   回退值只在变量「没定义」时才生效；现在它在 :root 有定义了，
+   那些不一致的回退值就都不再生效 —— 同一个名字从此只有一个值。
+
+   新写的代码用下面的语义名，别再新增 --cwq-* 旧名。 */
+:root {
+  --cwq-bg:      var(--cwq-surface-page);
+  --cwq-chrome-bg:     var(--cwq-surface);
+  --cwq-chrome-2:      var(--cwq-surface-sunken);
+  --cwq-tabbar:        var(--cwq-surface-sunken);
+  --cwq-chrome-text:   var(--cwq-text-secondary);
+  --cwq-chrome-strong: var(--cwq-text);
+  --cwq-chrome-active: var(--cwq-primary);
+  --cwq-hairline:      var(--cwq-border-subtle);
+  --cwq-muted:         var(--cwq-text-muted);
+}
+
+/* ══════════════════════════════════════════════════════════════
+   四、暗色主题
+   ══════════════════════════════════════════════════════════════
+
+   值取自共享卡 v2 已经验证过的一套（--scv-* 那组），
+   不新编 —— 那是本仓唯一被验证过在暗色下可读的颜色。
+
+   暗色下**财务色要提亮**：#ef4444 这种中红在深底上对比度不够，
+   数字会糊。提亮到能在深底上读清为止。 */
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+
+    --cwq-surface-page:    #151b25;
+    --cwq-surface-sunken:  #202836;
+    --cwq-surface:         #202836;
+    --cwq-surface-raised:  #263142;
+    --cwq-surface-hover:   #263142;
+    --cwq-surface-active:  #253c5a;
+    --cwq-surface-brand:   #253c5a;
+
+    --cwq-text:          #f0f4fb;
+    --cwq-text-secondary:#c3cad6;
+    --cwq-text-muted:    #a8b5c9;
+    --cwq-text-inverse:  #142340;
+    --cwq-text-brand:    #88adff;
+
+    --cwq-border:        #3a4659;
+    --cwq-border-subtle: #303744;
+    --cwq-border-strong: #4b5c72;
+    --cwq-border-brand:  #88adff;
+
+    --cwq-primary:        #88adff;
+    --cwq-primary-hover:  #a8c4ff;
+    --cwq-primary-active: #c7dbff;
+    --cwq-primary-soft:   #253c5a;
+
+    --cwq-ok:      #80d8ae;
+    --cwq-ok-soft: #203f34;
+    --cwq-warn:      #eaca8d;
+    --cwq-warn-soft: #413823;
+    --cwq-danger:      #ffaba5;
+    --cwq-danger-soft: #472c30;
+
+    /* 暗色下这三个必须提亮，否则数字读不清。
+       提亮后的三色**重做过校验**（node frontend/tools/palette_check.mjs）：
+       对底色 #202836 的对比度 5.83 / 7.86 / 8.87，两两最差 ΔE
+       普通视觉 38、色觉障碍 9.8 —— 全部过。改这里也要重跑校验。 */
+    --cwq-data-income:  #ff7a70;
+    --cwq-data-expense: #4fd1b8;
+    --cwq-data-profit:  #fbbf24;
+    --cwq-data-negative:#ff8f86;
+
+    --cwq-shadow-sm: 0 1px 2px rgba(0, 0, 0, .40);
+    --cwq-shadow:    0 2px 8px rgba(0, 0, 0, .48);
+    --cwq-shadow-lg: 0 8px 24px rgba(0, 0, 0, .56);
+  }
+}
+
+/* ══════════════════════════════════════════════════════════════
+   五、Element Plus 主题覆写
+   ══════════════════════════════════════════════════════════════
+
+   **这一段是本文件最有价值的部分。**
+
+   Element Plus 自带一套默认主题：主色是 #409eff（青蓝），
+   边框 #dcdfe6，文字 #303133/#606266/#909399。
+   项目自己的外壳用的是 #2563eb（正蓝）。
+
+   两者并排时最刺眼的地方是**按钮**：页面里自绘的选中项是深蓝，
+   旁边一个 el-button type="primary" 却是青蓝 —— 一眼就能看出
+   「这块不是同一个系统做的」。
+
+   所以把 Element 的变量全部拉进同一套色板。
+   Element 的色阶是机械地「跟白色混」算出来的：
+   light-3 = 混 30% 白，light-5 = 50%，light-7 = 70%，light-8 = 80%，
+   light-9 = 90%。这里的值按同样规则算过。 */
+:root {
+  --el-color-primary: var(--cwq-primary);
+  --el-color-primary-light-3: #6692f1;
+  --el-color-primary-light-5: #92b1f5;
+  --el-color-primary-light-7: #bed0f9;
+  --el-color-primary-light-8: #d3e0fb;
+  --el-color-primary-light-9: #e9effd;
+  --el-color-primary-dark-2: var(--cwq-primary-hover);
+
+  --el-color-success: var(--cwq-ok);
+  --el-color-success-light-3: #5cbf80;
+  --el-color-success-light-5: #8ad1a4;
+  --el-color-success-light-7: #b9e3c9;
+  --el-color-success-light-8: #d0eddb;
+  --el-color-success-light-9: #e8f6ed;
+  --el-color-success-dark-2: #12823b;
+
+  --el-color-warning: var(--cwq-warn);
+  --el-color-warning-light-3: #e4a051;
+  --el-color-warning-light-5: #ecbb82;
+  --el-color-warning-light-7: #f4d6b4;
+  --el-color-warning-light-8: #f7e4cd;
+  --el-color-warning-light-9: #fbf1e6;
+  --el-color-warning-dark-2: #ae5f05;
+
+  --el-color-danger: var(--cwq-danger);
+  --el-color-danger-light-3: #e66767;
+  --el-color-danger-light-5: #ee9292;
+  --el-color-danger-light-7: #f4bebe;
+  --el-color-danger-light-8: #f8d4d4;
+  --el-color-danger-light-9: #fce9e9;
+  --el-color-danger-dark-2: #b01e1e;
+
+  --el-color-error: var(--el-color-danger);
+  --el-color-error-light-3: var(--el-color-danger-light-3);
+  --el-color-error-light-5: var(--el-color-danger-light-5);
+  --el-color-error-light-7: var(--el-color-danger-light-7);
+  --el-color-error-light-8: var(--el-color-danger-light-8);
+  --el-color-error-light-9: var(--el-color-danger-light-9);
+  --el-color-error-dark-2: var(--el-color-danger-dark-2);
+
+  --el-color-info: var(--cwq-p-gray-600);
+  --el-color-info-light-3: #929eae;
+  --el-color-info-light-5: #b2bac5;
+  --el-color-info-light-7: #d0d5dc;
+  --el-color-info-light-8: #e0e3e8;
+  --el-color-info-light-9: #f0f1f3;
+  --el-color-info-dark-2: #505d6f;
+
+  /* 文字 */
+  --el-text-color-primary:   var(--cwq-text);
+  --el-text-color-regular:   var(--cwq-text);
+  --el-text-color-secondary: var(--cwq-text-secondary);
+  --el-text-color-placeholder:var(--cwq-text-muted);
+  --el-text-color-disabled:  var(--cwq-p-gray-500);
+
+  /* 边框 */
+  --el-border-color:         var(--cwq-border);
+  --el-border-color-light:   var(--cwq-border);
+  --el-border-color-lighter: var(--cwq-border-subtle);
+  --el-border-color-extra-light: var(--cwq-border-subtle);
+  --el-border-color-dark:    var(--cwq-border-strong);
+  --el-border-color-darker:  var(--cwq-border-strong);
+  --el-border-color-hover:   var(--cwq-primary);
+
+  /* 填充 */
+  --el-fill-color:        var(--cwq-p-gray-100);
+  --el-fill-color-light:  var(--cwq-p-gray-50);
+  --el-fill-color-lighter:var(--cwq-p-gray-25);
+  --el-fill-color-blank:  var(--cwq-surface);
+  --el-fill-color-dark:   var(--cwq-p-gray-300);
+
+  /* 背景 */
+  --el-bg-color:        var(--cwq-surface);
+  --el-bg-color-page:   var(--cwq-surface-page);
+  --el-bg-color-overlay:var(--cwq-surface-raised);
+
+  /* 圆角与阴影：跟自有控件用同一套。 */
+  --el-border-radius-base: var(--cwq-radius);
+  --el-border-radius-small: var(--cwq-radius-sm);
+  --el-border-radius-round: var(--cwq-radius-pill);
+  --el-box-shadow-light:  var(--cwq-shadow-sm);
+  --el-box-shadow:        var(--cwq-shadow);
+  --el-box-shadow-lighter:var(--cwq-shadow-sm);
+  --el-box-shadow-dark:   var(--cwq-shadow-lg);
+
+  /* 字号基准：跟自有文字同一档。 */
+  --el-font-size-base:    var(--cwq-font-base);
+  --el-font-size-small:   var(--cwq-font-sm);
+  --el-font-size-extra-small: var(--cwq-font-xs);
+  --el-font-size-medium:  var(--cwq-font-md);
+  --el-font-size-large:   var(--cwq-font-lg);
+  --el-font-size-extra-large: var(--cwq-font-xl);
+}
+
+/* 暗色下 Element 的浅色阶要重算：light-9 在深底上要是「深一点的深」，
+   不是「浅色」—— 否则下拉项的悬停底会比面板还亮。 */
+@media (prefers-color-scheme: dark) {
+  :root {
+    --el-color-primary-light-3: #6f95c9;
+    --el-color-primary-light-5: #4f739f;
+    --el-color-primary-light-7: #3a5578;
+    --el-color-primary-light-8: #2f4763;
+    --el-color-primary-light-9: #253c5a;
+
+    --el-color-success-light-3: #6dbd97;
+    --el-color-success-light-5: #4c8f73;
+    --el-color-success-light-7: #3a6b58;
+    --el-color-success-light-8: #2f5648;
+    --el-color-success-light-9: #203f34;
+
+    --el-color-warning-light-3: #c9a06a;
+    --el-color-warning-light-5: #9c7a50;
+    --el-color-warning-light-7: #765c3e;
+    --el-color-warning-light-8: #5d4932;
+    --el-color-warning-light-9: #413823;
+
+    --el-color-danger-light-3: #c98a86;
+    --el-color-danger-light-5: #9d6562;
+    --el-color-danger-light-7: #774c4a;
+    --el-color-danger-light-8: #5f3d3b;
+    --el-color-danger-light-9: #472c30;
+
+    --el-color-info-light-3: #7b8697;
+    --el-color-info-light-5: #5c6674;
+    --el-color-info-light-7: #464e5a;
+    --el-color-info-light-8: #3a414b;
+    --el-color-info-light-9: #303744;
+
+    --el-fill-color:        #263142;
+    --el-fill-color-light:  #202836;
+    --el-fill-color-lighter:#1b2230;
+    --el-fill-color-dark:   #3a4659;
+    --el-bg-color:          #202836;
+    --el-bg-color-page:     #151b25;
+    --el-bg-color-overlay:  #263142;
+    --el-border-color:      #3a4659;
+    --el-border-color-lighter: #303744;
+    --el-border-color-extra-light: #2a3342;
+    --el-border-color-dark: #4b5c72;
+    --el-text-color-disabled: #6b7688;
+  }
+}

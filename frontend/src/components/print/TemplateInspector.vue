@@ -1100,7 +1100,7 @@ function setRows(v) {
 .f { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 10px; }
 /* ── 方向：整行分段控件 ──────────────────────────────────────
    两个 46px 的小块缩在左边缘、右边空一大片，本身就像没画完。
-   更要紧的是 Element 默认边框 #dcdfe6 太浅，紧贴白底时左边那截线几乎看不见，
+   更要紧的是 Element 默认边框 var(--cwq-border-strong) 太浅，紧贴白底时左边那截线几乎看不见，
    读起来就是「框线显示不全」。这里换成一个看得见外框的轨道：两格等分填满整行，
    左边那道线由轨道自身的边框画出来，不再依赖那一格自己的 1px 边框。 */
 .orient {
@@ -1108,8 +1108,8 @@ function setRows(v) {
   width: 100%;
   gap: 2px;
   padding: 2px;
-  background: #f2f4f7;
-  border: 1px solid #d3d9e2;
+  background: var(--cwq-surface-sunken);
+  border: 1px solid var(--cwq-border-strong);
   border-radius: 7px;
 }
 .orient :deep(.el-radio-button) { flex: 1 1 0; min-width: 0; }
@@ -1122,7 +1122,7 @@ function setRows(v) {
   transition: background .15s, color .15s;
 }
 .orient :deep(.el-radio-button.is-active .el-radio-button__inner) {
-  background: #fff;
+  background: var(--cwq-surface);
   color: var(--cwq-chrome-active, #2563eb);
   box-shadow: 0 1px 2px rgba(15, 23, 42, .10);
 }
@@ -1165,13 +1165,13 @@ function setRows(v) {
   padding: 0 4px;
   border: 1px solid var(--cwq-border);
   border-radius: 6px;
-  background: #fff;
+  background: var(--cwq-surface);
   font-size: 12px;
   color: var(--cwq-text);
   cursor: pointer;
   transition: border-color .15s, color .15s, background .15s;
 }
-.pal-btn:hover:not(:disabled) { border-color: var(--cwq-primary); color: var(--cwq-primary); background: #f5f8ff; }
+.pal-btn:hover:not(:disabled) { border-color: var(--cwq-primary); color: var(--cwq-primary); background: var(--cwq-surface-brand); }
 .pal-btn:disabled { opacity: .5; cursor: not-allowed; }
 
 /* 元素列表 */
@@ -1187,8 +1187,8 @@ function setRows(v) {
 }
 .elist li:last-child { border-bottom: 0; }
 .elist li:hover { background: var(--cwq-chrome-2, #f7f8fa); }
-.elist li.on { background: #e7efff; }
-.elist li.on:hover { background: #e7efff; }
+.elist li.on { background: var(--cwq-surface-brand); }
+.elist li.on:hover { background: var(--cwq-surface-brand); }
 /* 隐藏掉的元素：名字划掉，一眼看出「这块版式上有，但它不印」 */
 .elist li.off .ename { color: var(--cwq-muted); text-decoration: line-through; }
 .ename { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

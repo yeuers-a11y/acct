@@ -197,14 +197,14 @@ onBeforeUnmount(() => {
 /* 唯一的滚动容器：预览区再长也只有这一条滚动条。 */
 .pbox {
   flex: 1; min-height: 0; overflow: auto; padding: 12px;
-  background: #f0f2f5; text-align: center;
+  background: var(--cwq-border-subtle); text-align: center;
 }
 /* transform 缩放不改变布局尺寸，所以外层要一个同尺寸的盒子把缩放后的版面接住，
    否则 iframe 缩到 0.5 倍会在右边和底下留出等量的空白。 */
 .stage { margin: 0 auto; }
 .frame {
   border: 0; display: block; transform-origin: top left;
-  background: #fff; box-shadow: 0 1px 6px rgba(0, 0, 0, .16);
+  background: var(--cwq-surface); box-shadow: 0 1px 6px rgba(0, 0, 0, .16);
 }
-.empty { color: #909399; font-size: 13px; margin: 24px 0; }
+.empty { color: var(--cwq-text-muted); font-size: var(--cwq-font-base); margin: 24px 0; }
 </style>

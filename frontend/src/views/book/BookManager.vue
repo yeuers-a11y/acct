@@ -549,8 +549,8 @@ onMounted(() => {
 .rule-row { display: flex; align-items: center; gap: 5px; margin-bottom: 8px; flex-wrap: wrap; }
 .rule-label { width: 70px; text-align: right; color: var(--cwq-text); }
 .rule-dash { color: var(--cwq-muted); }
-.rule-note { margin-left: 10px; color: var(--cwq-danger); font-size: 12px; white-space: nowrap; }
-.rule-sample { color: var(--cwq-ok); font-size: 14px; letter-spacing: 1px; margin-left: 75px; }
+.rule-note { margin-left: 10px; color: var(--cwq-danger); font-size: var(--cwq-font-sm); white-space: nowrap; }
+.rule-sample { color: var(--cwq-ok); font-size: var(--cwq-font-md); letter-spacing: 1px; margin-left: 75px; }
 <style scoped>
 .book-page { padding: 24px; }
 .book-page-head {
@@ -564,15 +564,15 @@ onMounted(() => {
 .book-page-title {
   margin: 0;
   color: var(--cwq-chrome-strong);
-  font-size: 22px;
+  font-size: var(--cwq-font-xl);
   font-weight: 600;
   line-height: 1.35;
 }
 .book-count {
   padding-left: 12px;
-  border-left: 1px solid #d9dfe7;
-  color: #778292;
-  font-size: 13px;
+  border-left: 1px solid var(--cwq-border-subtle);
+  color: var(--cwq-text-secondary);
+  font-size: var(--cwq-font-base);
   font-variant-numeric: tabular-nums;
 }
 .create-book-button { min-height: 38px; padding: 0 16px; }
@@ -596,18 +596,18 @@ onMounted(() => {
   min-height: 170px;
   flex-direction: column;
   padding: 14px 16px 12px;
-  background: #fff;
-  border: 1px solid #e2e7ed;
+  background: var(--cwq-surface);
+  border: 1px solid var(--cwq-border);
   border-radius: 8px;
   transition: border-color 140ms ease, box-shadow 140ms ease;
 }
 .book-tile:hover {
-  border-color: #cbd6e2;
+  border-color: var(--cwq-border-strong);
   box-shadow: 0 5px 16px rgb(31 39 51 / 6%);
 }
 .book-tile.is-current {
-  background: #f9fbff;
-  border-color: #c5d8f0;
+  background: var(--cwq-surface-sunken);
+  border-color: var(--cwq-p-blue-200);
   box-shadow: inset 3px 0 0 var(--cwq-primary);
 }
 .book-tile-head { display: flex; min-height: 42px; align-items: flex-start; justify-content: space-between; gap: 10px; }
@@ -619,12 +619,12 @@ onMounted(() => {
   height: 30px;
   flex: 0 0 30px;
   place-items: center;
-  color: #68788b;
-  background: #f1f4f7;
+  color: var(--cwq-text-secondary);
+  background: var(--cwq-surface-hover);
   border-radius: 7px;
-  font-size: 15px;
+  font-size: var(--cwq-font-md);
 }
-.book-tile.is-current .book-tile-icon { color: #2864a8; background: #eaf2fc; }
+.book-tile.is-current .book-tile-icon { color: var(--cwq-text-brand); background: var(--cwq-surface-brand); }
 .book-tile-title {
   display: flex;
   min-width: 0;
@@ -635,8 +635,8 @@ onMounted(() => {
 }
 .book-name-link {
   min-width: 0;
-  color: #2c3848;
-  font-size: 15px;
+  color: var(--cwq-text);
+  font-size: var(--cwq-font-md);
   font-weight: 600;
   line-height: 1.4;
   text-align: left;
@@ -650,13 +650,13 @@ onMounted(() => {
   grid-template-columns: minmax(0, auto) minmax(0, 1fr);
   margin-top: 8px;
   padding: 9px 0;
-  border-top: 1px solid #edf0f3;
-  border-bottom: 1px solid #edf0f3;
+  border-top: 1px solid var(--cwq-border-subtle);
+  border-bottom: 1px solid var(--cwq-border-subtle);
 }
 .book-fact { display: flex; min-width: 0; align-items: center; gap: 7px; }
-.book-fact + .book-fact { padding-left: 18px; border-left: 1px solid #edf0f3; }
-.book-fact-label { flex: 0 0 auto; color: #8993a1; font-size: 12px; line-height: 1.4; }
-.book-fact strong { color: #3a4655; font-size: 14px; font-weight: 600; white-space: nowrap; }
+.book-fact + .book-fact { padding-left: 18px; border-left: 1px solid var(--cwq-border-subtle); }
+.book-fact-label { flex: 0 0 auto; color: var(--cwq-text-muted); font-size: var(--cwq-font-sm); line-height: 1.4; }
+.book-fact strong { color: var(--cwq-text); font-size: var(--cwq-font-md); font-weight: 600; white-space: nowrap; }
 /* 下拉框不许被 flex 压瘦：宽 100px 是内容区（"2026 年" + 箭头）刚好放得下的尺寸 */
 .book-year-select { width: 100px; flex: none; }
 .book-tile-actions { display: flex; align-items: center; justify-content: flex-end; gap: 6px; padding-top: 8px; }
@@ -666,11 +666,10 @@ onMounted(() => {
 .book-tile { cursor: grab; }
 .book-grid.is-locked .book-tile { cursor: default; }
 .book-tile.is-dragging { opacity: .45; cursor: grabbing; }
-.book-tile:focus-visible { outline: 2px solid var(--el-color-primary); outline-offset: 2px; }
-.book-order-hint { color: var(--cwq-muted, #8993a1); font-size: 12px; }
+.book-order-hint { color: var(--cwq-muted, #8993a1); font-size: var(--cwq-font-sm); }
 /* 卡片底部这一排的唯一尺寸来源：三颗控件的高度、字号、圆角都在这里定，
    以后加第四颗只要挂 .tile-action，不用再量一遍前面那几颗 */
-.tile-action { height: 30px; padding: 0 12px; font-size: 12px; }
+.tile-action { height: 30px; padding: 0 12px; font-size: var(--cwq-font-sm); }
 .enter-book-button { min-width: 92px; }
 .enter-book-button :deep(.el-icon) { margin-left: 6px; }
 .edit-book-button { width: 30px; padding: 0; }
@@ -684,7 +683,7 @@ onMounted(() => {
 @media (max-width: 700px) {
   .book-page { padding: 16px; }
   .book-page-head { margin-bottom: 18px; }
-  .book-page-title { font-size: 20px; }
+  .book-page-title { font-size: var(--cwq-font-xl); }
   .book-grid { grid-template-columns: 1fr; gap: 10px; }
   .book-tile { min-height: 166px; padding: 14px; }
 }

@@ -2383,7 +2383,7 @@ onMounted(async () => {
   gap: 16px;
   margin-bottom: 12px;
 }
-.flow-head h2 { margin: 0 0 4px; font-size: 20px; }
+.flow-head h2 { margin: 0 0 4px; font-size: var(--cwq-font-xl); }
 .flow-head p { margin: 0; color: var(--el-text-color-secondary); max-width: 760px; line-height: 1.6; }
  .flow-head-actions { display: flex; gap: 8px; flex-wrap: wrap; }
 .flow-head-actions .el-button + .el-button { margin-left: 0; }
@@ -2415,7 +2415,7 @@ onMounted(async () => {
   padding: 9px 10px;
   border: 1px solid var(--el-border-color-lighter);
   border-radius: 5px;
-  background: #fff;
+  background: var(--cwq-surface);
   color: inherit;
   font: inherit;
   cursor: pointer;
@@ -2434,14 +2434,14 @@ onMounted(async () => {
   border-radius: 3px;
   background: var(--el-color-warning-light-8);
   color: var(--el-color-warning-dark-2);
-  font-size: 12px;
+  font-size: var(--cwq-font-sm);
 }
 .is-broken .flow-fund-issue__kind {
   background: var(--el-color-danger-light-8);
   color: var(--el-color-danger-dark-2);
 }
 .flow-fund-issue__diff { margin-left: auto; color: var(--el-color-danger); font-weight: 600; }
-.flow-fund-issue__message { margin-top: 4px; font-size: 12px; line-height: 1.6; }
+.flow-fund-issue__message { margin-top: 4px; font-size: var(--cwq-font-sm); line-height: 1.6; }
 :deep(.el-table__row.fund-line-issue-row > td) {
   background: var(--el-color-danger-light-9) !important;
 }
@@ -2452,16 +2452,16 @@ onMounted(async () => {
   gap: 12px;
   flex-wrap: wrap;
 }
-.section-head .muted { color: var(--el-text-color-secondary); font-size: 12px; }
+.section-head .muted { color: var(--el-text-color-secondary); font-size: var(--cwq-font-sm); }
 .muted { color: var(--el-text-color-secondary); }
-.small { font-size: 12px; }
+.small { font-size: var(--cwq-font-sm); }
 /* 已选文件名：显示在「上传并解析」旁边。
    **宁可换行，也不缩成半个字** —— flex 子项默认会缩（缩到只剩几个像素），
    所以这里显式 ``flex: none``：名字放得下就跟在按钮后面，
    放不下就换到按钮下面一行（左边跟「选择文件」对齐，见下面的 gap）。
    换行后仍然**不许把卡片撑宽**：超出容器就截断（省略号 + title 提示）。 */
 .picked {
-  font-size: 12px;
+  font-size: var(--cwq-font-sm);
   flex: none;
   max-width: 100%;
   overflow: hidden;
@@ -2529,12 +2529,12 @@ onMounted(async () => {
   gap: 4px 10px;
   padding-bottom: 5px;
   border-bottom: 1px dashed var(--el-border-color-lighter);
-  font-size: 12px;
+  font-size: var(--cwq-font-sm);
   color: var(--el-text-color-secondary);
 }
 .flow-extra-seq {
   font-weight: 600;
-  font-size: 13px;
+  font-size: var(--cwq-font-base);
   color: var(--el-text-color-primary);
 }
 .flow-extra-amt {
@@ -2565,7 +2565,7 @@ onMounted(async () => {
 }
 .flow-extra-label {
   color: var(--el-text-color-secondary);
-  font-size: 12px;
+  font-size: var(--cwq-font-sm);
   flex: 0 0 auto;
 }
 /* 展开块与**上一行**之间也要有一道线** —— 不然「这一块是谁的」还是悬着。 */
@@ -2578,7 +2578,7 @@ onMounted(async () => {
 
 /* 对方科目：一行可以有好几个，用标签平铺。 */
 .flow-plan { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 2px; }
-.flow-plan-tag { font-size: 12px; }
+.flow-plan-tag { font-size: var(--cwq-font-sm); }
 
 /* 摘要模板：占位符 / 示例 / 预览
    ------------------------------------------------------------------
@@ -2589,7 +2589,7 @@ onMounted(async () => {
    一行小字，但少了它就看不出「这张表单现在是在改哪一条」。 */
 .flow-rule-editing {
   margin: 0 0 8px;
-  font-size: 12px;
+  font-size: var(--cwq-font-sm);
   color: var(--el-color-warning-dark-2);
 }
 .flow-template-help {
@@ -2616,7 +2616,7 @@ onMounted(async () => {
   min-height: 28px;
 }
 .flow-template-preview-text {
-  font-size: 13px;
+  font-size: var(--cwq-font-base);
   color: var(--el-text-color-primary);
   word-break: break-all;
 }
@@ -2656,7 +2656,7 @@ onMounted(async () => {
   display: flex;
   align-items: center;
   gap: 6px;
-  font-size: 13px;
+  font-size: var(--cwq-font-base);
   line-height: 1.8;
 }
 .flow-plan-summary-subject {
@@ -2668,7 +2668,7 @@ onMounted(async () => {
   margin-top: 10px;
   padding-top: 8px;
   border-top: 1px solid var(--el-border-color-lighter);
-  font-size: 13px;
+  font-size: var(--cwq-font-base);
 }
 .flow-plan-total.is-ok { color: var(--el-color-success); }
 .flow-plan-total.is-bad { color: var(--el-color-danger); }
@@ -2720,11 +2720,11 @@ onMounted(async () => {
   gap: 24px;
   flex-wrap: wrap;
   margin-bottom: 10px;
-  font-size: 13px;
+  font-size: var(--cwq-font-base);
 }
 .diag-notes { margin: 8px 0; }
 .diag-note {
-  font-size: 13px;
+  font-size: var(--cwq-font-base);
   color: var(--el-color-warning-dark-2);
   line-height: 1.7;
 }
@@ -2732,7 +2732,7 @@ onMounted(async () => {
 .mapping-tag { margin-right: 4px; }
 .diag-collapse { margin-top: 8px; }
 .grid-cell {
-  font-size: 12px;
+  font-size: var(--cwq-font-sm);
   color: var(--el-text-color-regular);
   max-width: 220px;
   overflow: hidden;

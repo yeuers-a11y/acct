@@ -252,7 +252,7 @@ async function goOpenings() {
 
 <style scoped>
 .mb { margin-bottom: 12px; }
-.muted { color: var(--cwq-muted); font-size: 13px; }
+.muted { color: var(--cwq-muted); font-size: var(--cwq-font-base); }
 /* 两个步骤面板在小屏上会高过一屏。不封顶的话底部「稍后再说 / 下一步」被顶出屏幕，
    而第 1 步没做完时那个按钮本来就是灰的 —— 用户会以为是没渲染出来 */
 :deep(.el-dialog__body) { max-height: calc(100vh - 200px); overflow-y: auto; }
@@ -263,9 +263,9 @@ async function goOpenings() {
 }
 .panel + .panel { margin-top: 12px; }
 .panel-title { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; font-weight: 700; }
-.panel-desc { color: var(--cwq-muted); font-size: 13px; line-height: 1.7; }
+.panel-desc { color: var(--cwq-muted); font-size: var(--cwq-font-base); line-height: 1.7; }
 .entry-row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
-.entry-note { margin-top: 8px; color: var(--cwq-muted); font-size: 12px; line-height: 1.6; }
+.entry-note { margin-top: 8px; color: var(--cwq-muted); font-size: var(--cwq-font-sm); line-height: 1.6; }
 .done-box {
   display: flex;
   align-items: center;
@@ -273,28 +273,28 @@ async function goOpenings() {
   margin-top: 12px;
   padding: 10px 12px;
   color: var(--cwq-ok);
-  background: #f2f9f3;
-  border: 1px solid #cfe6d2;
+  background: var(--cwq-ok-soft);
+  border: 1px solid var(--cwq-p-green-100);
   border-radius: 6px;
-  font-size: 13px;
+  font-size: var(--cwq-font-base);
 }
-.done-icon { font-size: 16px; }
+.done-icon { font-size: var(--cwq-font-lg); }
 /* 锁态靠**三样东西一起**说：整块置灰、挂锁图标、说一句该做什么。
    只把按钮置灰的话，用户看到的是一个灰按钮，说不出它为什么灰 */
 .panel.is-locked {
-  background: #f7f8fa;
-  border-color: #e3e7ec;
+  background: var(--cwq-surface-sunken);
+  border-color: var(--cwq-border-subtle);
   border-style: dashed;
 }
-.panel.is-locked .panel-title { color: #8993a1; }
-.panel.is-locked :deep(.panel-desc) { color: #8993a1; }
-.lock-desc { color: #8993a1; }
+.panel.is-locked .panel-title { color: var(--cwq-text-muted); }
+.panel.is-locked :deep(.panel-desc) { color: var(--cwq-text-muted); }
+.lock-desc { color: var(--cwq-text-muted); }
 .lock-mark {
   display: inline-flex;
   align-items: center;
   gap: 3px;
-  color: #8993a1;
-  font-size: 12px;
+  color: var(--cwq-text-muted);
+  font-size: var(--cwq-font-sm);
   font-weight: 400;
 }
 </style>

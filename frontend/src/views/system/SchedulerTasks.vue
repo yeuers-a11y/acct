@@ -176,9 +176,9 @@ onUnmounted(() => clearInterval(timer))
 .heading { display: flex; justify-content: space-between; align-items: center; gap: 20px; margin-bottom: 18px; flex-wrap: wrap; }
 h2 { margin: 0 0 8px; } p { color: var(--el-text-color-secondary); line-height: 1.7; }
 .tools { display: flex; gap: 8px; flex-wrap: wrap; }
-.section { margin: 24px 0 10px; font-size: 15px; } .lead { margin: 0 0 12px; }
+.section { margin: 24px 0 10px; font-size: var(--cwq-font-md); } .lead { margin: 0 0 12px; }
 .task-table { margin-bottom: 4px; }
-.muted, .task-key { color: var(--el-text-color-secondary); font-size: 12px; margin-top: 5px; }
+.muted, .task-key { color: var(--el-text-color-secondary); font-size: var(--cwq-font-sm); margin-top: 5px; }
 .task-key, .error-code { font-family: ui-monospace, monospace; }
-.error-code { color: var(--el-color-danger); font-size: 12px; margin-top: 5px; }
+.error-code { color: var(--el-color-danger); font-size: var(--cwq-font-sm); margin-top: 5px; }
 </style>

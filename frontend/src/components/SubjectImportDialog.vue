@@ -244,14 +244,14 @@ function reset() {
    弹窗收窄之后这块空白更扎眼 —— 收到 26px、图标缩到 44px，
    够放一句「拖到这里」就行，不必摆一个可以站人的广场。 */
 .upload-box :deep(.el-upload-dragger) { padding: 26px 16px; border-radius: 8px; }
-.upload-box :deep(.el-upload-dragger .el-icon--upload) { margin-bottom: 10px; font-size: 44px; line-height: 40px; }
-.selected-file { display: flex; align-items: center; gap: 8px; padding: 10px 12px; color: #334155; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; }
+.upload-box :deep(.el-upload-dragger .el-icon--upload) { margin-bottom: 10px; font-size: var(--cwq-font-3xl); line-height: 40px; }
+.selected-file { display: flex; align-items: center; gap: 8px; padding: 10px 12px; color: var(--cwq-text); background: var(--cwq-surface-sunken); border: 1px solid var(--cwq-border); border-radius: 8px; }
 .summary-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin-bottom: 14px; }
-.summary-grid > div { display: flex; flex-direction: column; gap: 4px; min-width: 0; padding: 10px 12px; border: 1px solid #e5e7eb; background: #fff; }
+.summary-grid > div { display: flex; flex-direction: column; gap: 4px; min-width: 0; padding: 10px 12px; border: 1px solid var(--cwq-border); background: var(--cwq-surface); }
 .summary-grid b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .error-list { max-height: 150px; overflow: auto; margin: 4px 0 0; padding-left: 20px; line-height: 1.7; }
 .preview-table { margin-top: 8px; }
-.table-note { padding-top: 8px; font-size: 12px; }
+.table-note { padding-top: 8px; font-size: var(--cwq-font-sm); }
 .success-state { padding: 16px 0 4px; }
 @media (max-width: 720px) {
   .summary-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }

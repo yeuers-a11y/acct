@@ -312,30 +312,30 @@ function reset() {
 /* 拖拽框：Element Plus 默认上下各留 40px、图标 67px，一块空地就有近 200px 高。
    弹窗收窄之后这块空白更扎眼 —— 收到 26px、图标缩到 44px，够放一句「拖到这里」就行 */
 .upload-box :deep(.el-upload-dragger) { padding: 26px 16px; border-radius: 8px; }
-.upload-box :deep(.el-upload-dragger .el-icon--upload) { margin-bottom: 10px; font-size: 44px; line-height: 40px; }
-.selected-file { display: flex; align-items: center; gap: 8px; margin-top: 12px; padding: 10px 12px; color: #334155; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; }
+.upload-box :deep(.el-upload-dragger .el-icon--upload) { margin-bottom: 10px; font-size: var(--cwq-font-3xl); line-height: 40px; }
+.selected-file { display: flex; align-items: center; gap: 8px; margin-top: 12px; padding: 10px 12px; color: var(--cwq-text); background: var(--cwq-surface-sunken); border: 1px solid var(--cwq-border); border-radius: 8px; }
 /* 三项并排一行：文件 / 来源 / 期间。原本按两列排，第三格「期间」会自己掉到第二行，
    右边空一大块，看着像少了一项 —— 三列各自 ellipsis 才不挤 */
 .summary-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin-bottom: 12px; }
-.summary-grid > div { display: flex; flex-direction: column; gap: 4px; min-width: 0; padding: 9px 12px; border: 1px solid #e5e7eb; background: #fff; }
+.summary-grid > div { display: flex; flex-direction: column; gap: 4px; min-width: 0; padding: 9px 12px; border: 1px solid var(--cwq-border); background: var(--cwq-surface); }
 .summary-grid b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ellipsis { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .basis-row { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 12px; }
-.basis-label { color: var(--cwq-muted); font-size: 13px; }
+.basis-label { color: var(--cwq-muted); font-size: var(--cwq-font-base); }
 /* 三个计数并排：读入 / 没匹配上 / 跳过。没匹配上的那格要黄，
    因为它是「你文件里有、这个账里没有」—— 少了它就等于漏了一笔余额 */
 .stat-row { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin-bottom: 14px; }
-.stat { display: flex; align-items: baseline; justify-content: center; gap: 6px; padding: 10px; background: #f8fafc; border: 1px solid #e5e7eb; border-radius: 6px; }
-.stat b { font-size: 20px; font-variant-numeric: tabular-nums; }
-.stat span { color: var(--cwq-muted); font-size: 12px; }
+.stat { display: flex; align-items: baseline; justify-content: center; gap: 6px; padding: 10px; background: var(--cwq-surface-sunken); border: 1px solid var(--cwq-border); border-radius: 6px; }
+.stat b { font-size: var(--cwq-font-xl); font-variant-numeric: tabular-nums; }
+.stat span { color: var(--cwq-muted); font-size: var(--cwq-font-sm); }
 .stat.is-ok b { color: var(--cwq-ok); }
-.stat.is-warn { background: #fdf6ec; border-color: #f5dab1; }
-.stat.is-warn b { color: #e6a23c; }
+.stat.is-warn { background: var(--cwq-warn-soft); border-color: var(--cwq-p-amber-100); }
+.stat.is-warn b { color: var(--cwq-warn); }
 .error-list { max-height: 150px; overflow: auto; margin: 4px 0 0; padding-left: 20px; line-height: 1.7; }
 .more-btn { margin-top: 4px; }
 .preview-table { margin-top: 8px; }
 .row-error { color: var(--cwq-danger); }
-.table-note { padding-top: 8px; font-size: 12px; }
+.table-note { padding-top: 8px; font-size: var(--cwq-font-sm); }
 .success-state { padding: 16px 0 4px; }
 /* 窄屏三列会把「月份：2026.10-2026.10」挤成两行，退回两列 */
 @media (max-width: 640px) {
