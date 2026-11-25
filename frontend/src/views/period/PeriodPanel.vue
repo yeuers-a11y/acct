@@ -547,7 +547,7 @@ async function doCarry() {
     ? await ask({
         tone: 'warning', icon: Switch, title: '重新结转损益',
         chips: carryInfo.value.vouchers,
-        lead: '先删除旧结转凭证，再按最新余额重新生成。',
+        lead: '先删除旧结转凭证，再按当前顺序整理凭证号，最后重新生成（结转凭证排在本月最后）。',
         confirmText: '删除并重新结转'
       })
     : await ask({
@@ -563,21 +563,15 @@ async function doCarry() {
     await store.loadPeriods()
     await loadCarryInfo()
     if (r.replaced) {
-      // 号沿用被删掉的那几个（后端把空出来的号接回去）——
-      // 这种时候要说清楚「号没动」，别让人以为结转把号顶下去了。
-      // 比**集合**不比顺序：删的是旧凭证、新的是新草稿，两边顺序未必一致。
-      const same = r.removed.length === r.vouchers.length
-        && r.removed.every((n) => r.vouchers.includes(n))
-      // leftover 只报**真的成了断号**的号（后端拿系统那份体检筛过）。
-      // 不写「点一次整理凭证就能补上」：洞后面若有已记账的凭证，整理补不上 ——
-      // 那条路留给记账/结账时的闸门去说（它按「补得上 / 补不上」分开给路）。
-      const leftover = r.leftover?.length
-        ? `空出了 ${r.leftover.join('、')} —— 这个月的号段有洞，记账或结账前得先补上`
+      // 重做结转 = 删旧结转凭证 → 按当前顺序整理凭证号 → 新结转凭证排在最后。
+      // 所以「别人的凭证号往前挪了」是这套流程的正常结果，要说清楚 ——
+      // 别让人以为结转把号顶下去了。
+      const renumbered = r.renumbered?.length
+        ? `；凭证号已整理：${r.renumbered.map((x) => `${x.old_no} → ${x.new_no}`).join('、')}`
         : ''
-      ElMessage.success((same
-        ? `已重新生成 ${r.vouchers.join('、')}（凭证号沿用原来的）`
-        : `已删除 ${r.removed.join('、')}，重新生成 ${r.vouchers.join('、')}`)
-        + (leftover ? `；${leftover}` : ''))
+      ElMessage.success(
+        `已删除 ${r.removed.join('、')}，重新生成 ${r.vouchers.join('、')}（已排在本月最后）`
+        + renumbered)
     } else {
       ElMessage.success(`已生成 ${r.vouchers.join('、')}`)
     }
@@ -806,7 +800,12 @@ async function doYearEnd() {
     const fixed = (r.uncarried_profit || []).length
       ? `；利润没结转完（${r.uncarried_profit.map(x => `${x.code} ${x.name} ${fmt(x.amount)}`).join('、')}），已补做结转损益并重新生成结转本年利润凭证`
       : ''
-    ElMessage.success(`已追加 ${r.new_year} 年度（${r.first_period} 起 12 期），结转 ${r.carried_subjects} 个科目期初余额${fixed}`)
+    // 删旧「结转本年利润」之后会按当前顺序压紧号段 —— 别人的号会挪，
+    // 要说出来，别让人以为年度结转把号顶下去了。
+    const renumbered = (r.renumbered || []).length
+      ? `；凭证号已整理：${r.renumbered.map(x => `${x.old_no} → ${x.new_no}`).join('、')}`
+      : ''
+    ElMessage.success(`已追加 ${r.new_year} 年度（${r.first_period} 起 12 期），结转 ${r.carried_subjects} 个科目期初余额${fixed}${renumbered}`)
   } catch (e) {
     // **统一走 failureText**：后端的 detail 有三种形态（纯字符串 / 结构化 /
     // 数组），取值逻辑收在一处（§4.5）—— 各地各写一遍就各会写错一遍。

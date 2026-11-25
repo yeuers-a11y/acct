@@ -635,6 +635,7 @@ def _freeze(db: Session, *, book_id: int, payload: "AccountingProposalIn") -> Fr
                 "existing_ids": existing_ids,
                 "existing_vouchers": preview["existing_vouchers"],
                 "removed": preview["removed"],
+                "renumbered": preview.get("renumbered", []),
                 "keep_posted": preview["keep_posted"],
             }
             after = {
@@ -642,6 +643,9 @@ def _freeze(db: Session, *, book_id: int, payload: "AccountingProposalIn") -> Fr
                 "profit_subject": preview["profit_subject"],
                 "income": preview["income"], "expense": preview["expense"],
                 "vouchers": preview["vouchers"], "removed": preview["removed"],
+                # 重做结转会压紧号段：这几张的号会往前挪。列出来，
+                # 审核页上才看得见「谁的号要变」。
+                "renumbered": preview.get("renumbered", []),
                 "keep_posted": preview["keep_posted"],
             }
             operations.append({
@@ -1274,9 +1278,10 @@ def _exec_carry_forward(db: Session, row: McpProposal,
     return {"action": "carry_forward_profit", "period": after["period"],
             "vouchers": result.get("vouchers", []),
             "removed": result.get("removed", []),
-            # 空出来的号（结转张数变少时补不回来）：号段有洞的月份既不能
-            # 记账也不能结账 —— 得让人看见，不能只说一句「已重新结转」。
-            "leftover": result.get("leftover", [])}
+            # 压紧号段时被改掉号的那几张（老号 → 新号）：重做结转会把
+            # 旧结转凭证之后的那几张往前挪一格，好让结转凭证落在最后 ——
+            # 别人的凭证号变了，得让人看见，不能只说一句「已重新结转」。
+            "renumbered": result.get("renumbered", [])}
 
 
 def _exec_close(db: Session, row: McpProposal, user: SysUser, op: dict) -> dict:

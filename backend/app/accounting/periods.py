@@ -1571,6 +1571,9 @@ def preview_carry_forward(db: Session, book_id: int, period: Period) -> dict:
         "period": period.code,
         "existing_vouchers": existing_rows,
         "removed": [v.voucher_no for v in existing],
+        # 重做结转会把旧结转凭证之后的那几张**往前挪一格**（压紧号段）。
+        # 预览要把它列出来 —— 别人的凭证号要变，得让人先看见。
+        "renumbered": [],
         "keep_posted": bool(existing) and all(
             v.status == "POSTED" for v in existing),
         "profit_subject": None,
@@ -1588,9 +1591,24 @@ def preview_carry_forward(db: Session, book_id: int, period: Period) -> dict:
     }
     out["income"] = [[s.code, s.name, str(amt)] for s, amt in plan["income"]]
     out["expense"] = [[s.code, s.name, str(amt)] for s, amt in plan["expense"]]
+    # **新凭证的号**：删掉旧结转凭证、压紧号段之后，发在结转组**之前**
+    # （12 月的「结转本年利润」永远留在最后一张）。
+    # （预览是快照 —— 执行时若期间里多了凭证，号会跟着往后挪。）
+    if existing:
+        compaction = svc_organize.compact_period_numbers(
+            db, period, dry_run=True, exclude_ids={v.id for v in existing},
+            tail_reserve=len(plan["drafts"]))
+        out["renumbered"] = compaction["changes"]
+        carry_prefix = compaction["prefix"]
+        slots = compaction["reserved_slots"]
+    else:
+        carry_prefix = svc_organize.period_prefix(db, period, fallback="记")
+        seq = _period_max_seq(db, period)
+        slots = [seq + i + 1 for i in range(len(plan["drafts"]))]
     status = "POSTED" if plan["keep_posted"] else "UNPOSTED"
     out["vouchers"] = [{
         "remark": draft["remark"],
+        "voucher_no": f"{carry_prefix}{slot:0{svc_organize.NO_WIDTH}d}",
         "voucher_date": draft["voucher_date"].isoformat(),
         "status": status,
         "entries": [
@@ -1601,58 +1619,22 @@ def preview_carry_forward(db: Session, book_id: int, period: Period) -> dict:
              if e["subject_id"] in subjects else None}
             for e in draft["entries"]
         ],
-    } for draft in plan["drafts"]]
+    } for draft, slot in zip(plan["drafts"], slots)]
     return out
 
 
-def _recycled_numbers(existing: list[Voucher],
-                      period: Period) -> tuple[dict[str, str], list[str]]:
-    """旧结转凭证的号，按**类型**配好，等着新结转凭证接着用。
+def _period_max_seq(db: Session, period: Period) -> int:
+    """本期凭证号里的**最大序号**（跨凭证字），0 表示本期一张凭证都没有。
 
-    **为什么不能只靠「本期最大号 + 1」。** 结转损益是「先删旧、再重算」，
-    删掉的号被释放了；而新凭证默认从**末尾**接着发（``next_voucher_no``）。
-    删掉的号若在期间**中间**（后面还录了手工凭证），末尾接着发就跳过了它 ——
-    那个号永远空着，而号段有洞的月份「整理就绪」体检判 blocking：
-    **既不能记账也不能结账**（用户 2026-11-15 报：结转之后凭证号出现空号）。
-
-    所以新凭证**沿用被删掉的那几个号**：号段连续，**别的手工凭证号一个都不动**
-    —— 整理凭证会把号重排，纸质凭证按号装订就对不上了。
-    （年度结转那条路早就踩过这个坑，它用的是 ``apply_organize`` 重排：
-    那边刚反结账、全部退回未记账，重排得动；这边不行，见 ``year_end_carry``。）
-
-    **按类型配对，不按位置。** 两张结转凭证（收入类 / 成本费用类）是先后建的，
-    期间被整理凭证重排过之后 id 顺序 ≠ 号顺序；按位置配会把「收入类」的号
-    发给「成本费用类」。认凭证靠 remark 不靠号，功能上没事，但「重新结转、
-    号没变」这个承诺就不成立了。
-
-    **凭证字照旧用旧凭证自己的那个。** 重做前后这个月的凭证字集合不该变 ——
-    旧的那张本来就带着这个字，把它捡回来不新增混用；反倒是不捡（改用当期
-    主流字）会把号丢掉、洞留着，而且那个洞**体检还看不见**
-    （``organize._analyze_rows`` 只算「序号最大的那个前缀」的断号）。
-
-    **只捡「本来就是规范形式」的号**（``记0002``，不是 ``记2`` / ``记-0002``）：
-    归一之后可能撞上库里已有的另一个号（导入的账套常带这种号），
-    撞了 ``create_voucher`` 当场报错 —— 重做结转做不成，比留个洞更糟。
-    那种号不捡：照旧从末尾发，洞留给「整理凭证」去补。
-
-    第二个返回值 ``freed`` 是**全部旧号的归一形式**（不管捡没捡）——
-    「重做之后空出来的号」按它算：非规范号 ``记2`` 空出来的是序号 2，
-    断号清单里写的是 ``记0002``，拿原始串去比永远对不上。
+    「新结转凭证要排在最后」这件事问的是「本期最大的号是多少」，
+    而不是「某个凭证字下面最大的号是多少」—— 本期混用了两个凭证字时
+    （导入的账套常带「银0001」），按单个字算出来的号会落在别人的号中间，
+    结转凭证就不是最后一张了。
     """
-    out: dict[str, str] = {}
-    freed: list[str] = []
-    for v in existing:
-        no = svc_organize.normalize_no(v.voucher_no)
-        if not no:
-            continue
-        freed.append(no)
-        if no != (v.voucher_no or "").strip():
-            continue
-        for suffix in _MONTH_END_CARRY_FORWARD_SUFFIXES:
-            if _remark_matches(v.remark or "", f"{period.code} {suffix}"):
-                out[suffix] = no
-                break
-    return out, freed
+    nos = db.scalars(
+        select(Voucher.voucher_no).where(Voucher.period_id == period.id)
+    ).all()
+    return max((svc_organize.split_no(no)[1] for no in nos), default=0)
 
 
 def carry_forward_profit(db: Session, book_id: int, period: Period,
@@ -1662,6 +1644,19 @@ def carry_forward_profit(db: Session, book_id: int, period: Period,
     永远「先删旧、再重算」：本期只要已经有结转凭证，就删掉重新生成。
     财务最常见的动作就是「结完发现金额不对，改完再结一次」，
     让人自己去凭证列表里找出来删，既啰嗦又容易漏。
+
+    **重做时的三步是固定的**（用户 2026-11-25 定的）：
+
+    1. 删掉旧的月末结转凭证；
+    2. 按「当前顺序」把本期凭证号**压紧**（整理凭证号）；
+    3. 生成新的结转凭证，发在**本期末尾**。
+
+    第 2 步是第 1 步的必然结果：旧结转凭证占的号若不在号段末尾，删掉它
+    之后那个号就空在中间 —— 新凭证从末尾接着发，结转凭证又不在最后；
+    而那个洞还让这个月既不能记账也不能结账（``organize.assert_tidy``）。
+    压紧号段两头都解决：**号段连续、结转凭证落在末尾**。
+    代价是别的凭证号会往前挪一格（这是用户明确要的口径，与「整理凭证」
+    按钮同源），改号清单在返回值与日志里都留着。
 
     ``commit=False`` 让调用方把结转并入外层事务（年度结转、MCP 提案执行）；
     默认 ``True``，历史调用方一字不改。
@@ -1678,43 +1673,44 @@ def carry_forward_profit(db: Session, book_id: int, period: Period,
     plan = _carry_forward_plan(db, book_id, period, prev)
 
     removed: list[str] = []
-    recycled: dict[str, str] = {}
-    freed: list[str] = []
+    renumbered: list[dict] = []
     if plan["existing"]:
-        # 旧号在删之前就取出来（删完就没了），按类型配好等着新凭证接着用
-        recycled, freed = _recycled_numbers(plan["existing"], period)
         removed = _drop_carry_forward(db, period, plan["existing"], user)
         # 旧凭证已经 flush 掉，下面创建设置的余额以删完之后的为准；
         # ``_carry_forward_plan`` 已用加回口径算出了同一份金额。
         db.flush()
+        # **整理凭证号**：把剩下的凭证按「当前顺序」压紧成 1..N。
+        #
+        # 为什么这一步不能省（用户 2026-11-25 定的流程）：删掉的旧结转凭证
+        # 若不在号段末尾，它占的那个号就空在中间 —— 新凭证从末尾接着发，
+        # 结转凭证就又不在最后了；而那个洞还让这个月既不能记账也不能结账。
+        # 压紧号段两头都解决：号段连续、结转凭证落在末尾。
+        #
+        # **压紧会动到别的凭证的号**（旧结转凭证之后的那几张往前挪一格）。
+        # 这是用户明确要的口径 ——「结转凭证应该在每个月的最后」—— 与
+        # 「整理凭证」按钮同源（同一套顺序口径，见 ``organize`` 的
+        # ``compact_period_numbers``）；只是这里连**已记账**的凭证一起动：
+        # 洞不补上，记账/结账两道闸门就过不去。
+        #
+        # ``tail_reserve`` = 这次要生成几张新结转凭证：在已有的结转凭证
+        # （12 月的「结转本年利润」）**前面**给它们留出号来 ——
+        # 年度结转那张必须还是 12 月的最后一张（用户 2026-11-25 的要求）。
+        compaction = svc_organize.compact_period_numbers(
+            db, period, tail_reserve=len(plan["drafts"]))
+        renumbered = compaction["changes"]
+        carry_prefix = compaction["prefix"]
+        slots = compaction["reserved_slots"]
+    else:
+        # 首次结转（没有旧凭证要删）：号段一个都不动，新凭证从末尾接着发。
+        carry_prefix = svc_organize.period_prefix(db, period, fallback="记")
+        seq = _period_max_seq(db, period)
+        slots = [seq + i + 1 for i in range(len(plan["drafts"]))]
 
-    from app.accounting.vouchers import create_voucher, next_voucher_no, post_vouchers
-
-    # **新凭证沿用旧结转凭证的号**（见 ``_recycled_numbers``）。
-    # 多出来的那一张（以前只有收入类、现在成本费用类也有了）沿用同一批号的
-    # **凭证字** —— 别在结转凭证里混进第二个字（混用凭证字体检直接判死）。
-    # shortcut: 凭证字只用 ``split_no`` 认 1~4 个非数字字符（``NO_PATTERN``）；
-    # 更长的前缀拆不出来、这里会拿到整张号 —— 那种期间本来就被体检判死
-    # （「凭证号不是『凭证字+数字』」），轮不到发号这一步。
-    carry_prefix = ""
-    for _suffix, no in recycled.items():
-        carry_prefix = svc_organize.split_no(no)[0]
-        break
+    from app.accounting.vouchers import create_voucher, post_vouchers
 
     created = []
-    # **先建「有旧号可接」的那几张**。没旧号可接的走 ``next_voucher_no``（本期最大号 + 1），
-    # 而等着沿用的旧号这时还没落库、不算进「最大号」—— 先建它就可能把后面那张要沿用的
-    # 号发出去，``create_voucher`` 当场报「号已经有一张了」，整次重做被打回。
-    # （sorted 是稳定的：两拨各自保持原来的顺序。）
-    for draft in sorted(
-            plan["drafts"],
-            key=lambda d: recycled.get(
-                d["remark"].removeprefix(f"{period.code} ")) is None):
-        suffix = draft["remark"].removeprefix(f"{period.code} ")
-        no = recycled.get(suffix)
-        if no is None and carry_prefix:
-            # 没有旧号可接的那张：照旧从末尾发，但用同一批号的凭证字
-            no = next_voucher_no(db, period, prefix=carry_prefix)
+    for draft, slot in zip(plan["drafts"], slots):
+        no = f"{carry_prefix}{slot:0{svc_organize.NO_WIDTH}d}"
         v = create_voucher(
             db, book_id=book_id, user=user,
             voucher_date=draft["voucher_date"], entries=draft["entries"],
@@ -1727,19 +1723,6 @@ def carry_forward_profit(db: Session, book_id: int, period: Period,
         created.append(v)
 
     nos = [v.voucher_no for v in created]
-    # 旧号没被新凭证用完（结转张数变少：原来有成本费用类、现在没有了）
-    # → 空出来的号**补不回来**（重排别人的号比留个洞更糟），但要**报出来**：
-    # 号段有洞的月份既不能记账也不能结账，用户不能以为「重做完了就干净了」。
-    #
-    # **只报真的成了断号的那些**：空出来的号若落在号段顶端之上，它根本不是洞
-    # （``_analyze_rows`` 只算 1..最大序号），报成「空出了 记0004」就把没有洞的
-    # 月份说成有洞了。判据用系统自己那份体检，不另算一套。
-    used_nos = {v.voucher_no for v in created}
-    pending = [no for no in freed if no not in used_nos]
-    leftover = []
-    if pending:
-        gaps = set(svc_organize.check_period(db, period)["gaps"])
-        leftover = [no for no in pending if no in gaps]
     if created and plan["keep_posted"]:
         post_vouchers(db, book_id, [v.id for v in created], user, commit=False)
 
@@ -1750,7 +1733,7 @@ def carry_forward_profit(db: Session, book_id: int, period: Period,
         detail=(
             f"结转损益 {period.code}，生成凭证 {'、'.join(nos)}"
             + (f"，删除旧结转凭证 {'、'.join(removed)}" if removed else "")
-            + (f"，空出凭证号 {'、'.join(leftover)}" if leftover else "")
+            + (f"，整理凭证号 {len(renumbered)} 张" if renumbered else "")
         ),
     )
     if commit:
@@ -1761,7 +1744,9 @@ def carry_forward_profit(db: Session, book_id: int, period: Period,
         "vouchers": nos,
         "removed": removed,
         "replaced": bool(removed),
-        "leftover": leftover,
+        # 压紧号段时被改掉号的那几张（老号 → 新号）。前端要把它说给用户听：
+        # 别人的凭证号变了，不是「结转把号顶下去了」。
+        "renumbered": renumbered,
         "income": [(s.code, s.name, str(amt)) for s, amt in plan["income"]],
         "expense": [(s.code, s.name, str(amt)) for s, amt in plan["expense"]],
     }
@@ -2132,6 +2117,9 @@ def year_end_carry(db: Session, book: Book, user: SysUser,
     #    这张凭证必须落在本年最后一个月，若该期已结账则先解锁再补做 ——
     #    年度结转是一键动作，不该要求用户手动反结账一次。
     unlocked_for_carry = False
+    # 删旧「结转本年利润」之后压紧号段时被改号的那几张（老号 → 新号）。
+    # 与月末结转同一套机制（用户 2026-11-25 定的口径），改号要留痕。
+    renumbered: list[dict] = []
     # 利润没结转完的部分（科目 + 余额）。没有「本年利润」科目时永远是空的
     # —— 没有本年利润可结，补结转损益也就没有意义。
     uncarried: list[tuple[Subject, Decimal]] = []
@@ -2233,14 +2221,7 @@ def year_end_carry(db: Session, book: Book, user: SysUser,
             # 不删就会叠出第二张结转凭证，未分配利润凭空翻倍。
             if stale:
                 _drop_carry_forward(db, last, stale, user)
-                # 删旧年度结转凭证会在 12 月号段里留下一个洞；紧接着的
-                # ``post_vouchers`` 要求「整理干净」才肯记账，不补洞的话
-                # 第二次年度结转永远停在「凭证还没整理干净」。
-                # 此时期间刚被 batch_unclose 退回未结账，整理只动未记账凭证，
-                # 正好把这批（含用户刚补的调整）重新发成连续号。
-                svc_organize.apply_organize(
-                    db, book_id=book.id, user=user, period_id=last.id,
-                    commit=False)
+                db.flush()
                 # **必须换一个新引擎重算**：LedgerEngine 实例内记忆化，
                 # 删除之前构造的实例拿到的仍是旧数（审查 F03）。
                 #
@@ -2252,6 +2233,21 @@ def year_end_carry(db: Session, book: Book, user: SysUser,
                 bal = LedgerEngine.for_ledger(
                     db, book.id, include_unposted=True).figures(
                     profit.id, last.ord).closing
+
+            # **删旧之后压紧号段**（用户 2026-11-25 定的口径，与月末结转
+            # 同一个机制）：删旧年度结转凭证会在 12 月号段里留下一个洞，
+            # 而紧接着的 ``post_vouchers`` 要求「整理干净」才肯记账 ——
+            # 不补洞的话，第二次年度结转永远停在「凭证还没整理干净」。
+            #
+            # 压紧还有个更要紧的作用：把**月末结转**重新排到号段末尾，
+            # 紧接着生成的那张「结转本年利润」才是 12 月的**最后一张**
+            # （``tail_reserve=0``：新的年度结转自己就是末尾）。
+            #
+            # 用压紧而不是 ``apply_organize``（按日期重排）：12 月已经结过账，
+            # 记账前那道「整理就绪」体检保证了号序与日期同向 ——
+            # 按当前顺序压紧就够了，不必把用户的号按日期再排一遍。
+            renumbered = svc_organize.compact_period_numbers(
+                db, last)["changes"]
 
             if bal != ZERO:
                 # 借贷方向必须**按 bal 的正负分两套**。系统内部口径是「借正贷负」
@@ -2285,6 +2281,11 @@ def year_end_carry(db: Session, book: Book, user: SysUser,
                      "direction": "CREDIT" if bal < 0 else "DEBIT", "amount": amt,
                      "summary": "结转本年利润"},
                 ]
+                # **这张必须是 12 月的最后一张**（用户 2026-11-25 定）。
+                # 不传凭证号 = 走 ``next_voucher_no``（本期最大号 + 1），而本期
+                # 其余凭证刚刚压紧过 —— 所以它自然落在号段末尾；号段里那一层
+                # 「年度结转排在月末结转之后」由 ``organize.carry_forward_rank``
+                # 保证（用户点「整理凭证」重排时也不会把它排到月末结转前面）。
                 v = create_voucher(db, book_id=book.id, user=user,
                                    voucher_date=date(current_year, 12, 31), entries=entries,
                                    source="CARRY_FORWARD", remark=f"{current_year}年 结转本年利润",
@@ -2431,6 +2432,10 @@ def year_end_carry(db: Session, book: Book, user: SysUser,
     if uncarried:
         after["uncarried_profit"] = [{"code": s.code, "name": s.name,
                                       "amount": str(amt)} for s, amt in uncarried]
+    if renumbered:
+        # 压紧号段改掉了谁的号 —— 事后有人问「记0005 怎么变成这笔了」，
+        # 这条能一句话说清（与月末结转同一套留痕口径）。
+        after["renumbered"] = renumbered
     log(db, action="YEAR_END", entity="book", entity_id=book.id, user=user,
         book_id=book.id,
         detail=f"年度结转：{current_year} → {target_year}，"
@@ -2438,6 +2443,7 @@ def year_end_carry(db: Session, book: Book, user: SysUser,
                + (f"；利润没结转完，补结转损益 "
                   f"{'、'.join(s.code for s, _ in uncarried)}，"
                   f"并重新生成结转本年利润凭证" if uncarried else "")
+               + (f"；整理凭证号 {len(renumbered)} 张" if renumbered else "")
                + (f"；用户确认了 {len(changes)} 个改名科目的余额结转"
                   f"（{'、'.join(c['code'] for c in changes)}）" if changes else ""),
         after=after or None)
@@ -2450,7 +2456,9 @@ def year_end_carry(db: Session, book: Book, user: SysUser,
             # 界面上要把这件事说出来 —— 用户看到的是「多了一张结转损益凭证」，
             # 不说清楚就成了「系统偷偷改了我的账」。
             "uncarried_profit": [{"code": s.code, "name": s.name,
-                                  "amount": str(amt)} for s, amt in uncarried]}
+                                  "amount": str(amt)} for s, amt in uncarried],
+            # 压紧号段时被改号的那几张（老号 → 新号），与月末结转同一个字段名。
+            "renumbered": renumbered}
 
 
 def ensure_periods(db: Session, book: Book, year: int) -> list[Period]:

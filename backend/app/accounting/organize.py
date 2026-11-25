@@ -382,6 +382,10 @@ _CARRY_FORWARD_MARKERS = ("期间损益结转", "结转损益")
 #: 那里读不到本模块的私有常量。单一事实源：改这里，两边一起改。
 CARRY_FORWARD_MARKERS = _CARRY_FORWARD_MARKERS
 
+#: 年度结转那张「结转本年利润」的**分录摘要**（``periods._CARRY_FORWARD_SIGNATURES``
+#: 里的那一档）。它和月末结转的「期间损益结转」是两张不同的系统凭证。
+YEAR_END_CARRY_SUMMARY = "结转本年利润"
+
 
 def is_carry_forward(voucher: Voucher) -> bool:
     """这张是不是期末结转损益的凭证。
@@ -401,6 +405,34 @@ def is_carry_forward(voucher: Voucher) -> bool:
         return True
     return any(m in (e.summary or "") for e in voucher.entries
                for m in _CARRY_FORWARD_MARKERS)
+
+
+def carry_forward_rank(voucher: Voucher) -> int:
+    """结转凭证在号段里的**分层**：手工 0 / 月末结转 1 / 年度结转 2。
+
+    排序键的最高一位原来是「是不是结转凭证」的二值。现在还是「结转凭证垫底」，
+    只是多分了一层：**年度结转那张（「结转本年利润」）要垫在月末结转之后**。
+
+    12 月里两张都在时的号段末尾应当是：
+
+        ……、月末结转（收入类）、月末结转（成本费用类）、结转本年利润
+
+    理由有两条：
+    * 读账顺序。年末最后一笔是「结转本年利润」（把本年利润冲进未分配利润），
+      从号段末尾往前翻，先看到的就是这一年的收尾凭证。
+    * 用户 2026-11-25 定的口径：**年度利润结转凭证必须是 12 月的最后一张**。
+      重做月末结转时要压紧号段，只有把两张分层，压紧之后年度结转才还在最后。
+
+    判据是**分录摘要**（``all(...)``）：年度结转那张的每条分录都写「结转本年利润」，
+    月末结转的每条都写「期间损益结转」—— 这是 ``periods`` 里那张签名表的同一份口径，
+    两处字面量必须一起改。
+    """
+    if not is_carry_forward(voucher):
+        return 0
+    if voucher.entries and all(
+            (e.summary or "") == YEAR_END_CARRY_SUMMARY for e in voucher.entries):
+        return 2
+    return 1
 
 
 def carry_forward_clause(book_id: Optional[int] = None, *,
@@ -467,13 +499,14 @@ def carry_forward_clause(book_id: Optional[int] = None, *,
 
 
 def _sort_key(voucher: Voucher, strategy: str, income_of=None):
-    """排序键。最高一位永远是「是不是结转损益」：1 排最后。
+    """排序键。最高一位永远是**结转凭证的分层**：月末结转 1、年度结转 2，排最后。
 
     月末的结转凭证是系统生成的，收入类、成本费用类各一张，落在最后两个号上，
     一眼就能在号段末尾认出期末那几张，不必去翻摘要。导入进来的结转凭证同样
-    适用（见 ``is_carry_forward``）。
+    适用（见 ``is_carry_forward``）。年度结转那张再往后一层（见
+    ``carry_forward_rank``）—— 12 月最后一张永远是「结转本年利润」。
     """
-    tail = 1 if is_carry_forward(voucher) else 0
+    tail = carry_forward_rank(voucher)
     if strategy == "SORT_DATE":
         # 同一天内按「先收后付再转账」排（用户 2026-10-13 定的口径）：
         # 这一天钱先怎么进来、再怎么出去、最后才是内部划转 —— 这正是
@@ -1249,6 +1282,91 @@ def apply_organize(
         db.commit()
 
     return {"strategy": strategy, "total_changed": total_changed, "periods": result}
+
+
+def compact_period_numbers(db: Session, period: Period, *,
+                            dry_run: bool = False,
+                            exclude_ids: set[int] | None = None,
+                            tail_reserve: int = 0) -> dict:
+    """把某一期的凭证号按「当前顺序」压紧成 1..N（补断号、收敛凭证字）。
+
+    与 ``plan_organize`` 的 RENUM 是同一套顺序口径（``_sort_key``：
+    结转凭证垫底，其余按**当前号**排），但有**两处**不同，都是有意为之：
+
+    * **已记账的凭证也重编号。** 「整理凭证」只给未记账的凭证发号，
+      已记账的号原样留着 —— 那是**用户自己点整理**时的规矩：已记账的凭证
+      号可能已经印在纸上装订进账簿，动不得。
+      而「重新结转损益」这条路**必须**动它：旧结转凭证被删掉之后号段里
+      空出一个洞，洞不补上，这个月就既不能记账也不能结账
+      （``assert_tidy`` 正是这两道闸门）。数据库允许改已记账凭证的号
+      （触发器 ``fn_posted_voucher_guard`` 专门给「整理凭证在重编号」留了
+      口子），账内数字一个都不动。
+
+    * **只处理这一期，不碰别期。** 整理凭证可以整账套地做，而这里是
+      「重新结转损益」的中间步骤：动的是**本期**的号段，别期一个都不碰。
+
+    返回 ``{"prefix": 凭证字, "count": 本期凭证张数,
+    "reserved_slots": 留给新结转凭证的序号, "changes": 改号清单}``；
+    ``changes`` 里只列**真改了**的那些（``old_no`` → ``new_no``）。
+
+    ``exclude_ids`` 是「**假设**这些凭证已经被删掉了」的排除集 ——
+    预览用：旧的月末结转凭证要先删、再压紧，删掉的那几张不参与压紧。
+
+    ``tail_reserve`` 是**在结转组之前留几个空号**，给**马上要生成的新结转凭证**
+    用（调用方知道要生成几张，见 ``periods.carry_forward_profit``）：
+
+        手工凭证 1..M ┃ 空出 M+1..M+K（新结转凭证）┃ 已有的结转凭证 M+K+1..
+
+    为什么要有这道「留空」：12 月里「结转本年利润」必须留在**最后一张**，
+    而重做月末结转时要先把旧的月末结转凭证删掉、再生成新的 —— 新凭证必须
+    插在年度结转**前面**。不留空的话，新凭证只能接在末尾，年度结转那张就
+    被顶到倒数第二去了（用户 2026-11-25 的要求）。
+
+    **调用方必须已经锁住这一期**（``Period ... FOR UPDATE``）：本函数要改
+    本期所有凭证的号，与别的改号路径并发时靠那把期间锁串行化
+    （``apply_organize`` 也是同一把锁、同一套期间行锁顺序）。
+    """
+    rows = list(db.scalars(
+        select(Voucher).where(Voucher.period_id == period.id)
+        .options(selectinload(Voucher.entries))
+    ).all())
+    if exclude_ids:
+        rows = [v for v in rows if v.id not in exclude_ids]
+    if not rows:
+        return {"prefix": "记", "count": 0,
+                "reserved_slots": list(range(1, tail_reserve + 1)),
+                "changes": []}
+
+    ordered = sorted(rows, key=lambda v: _sort_key(v, "RENUM"))
+    prefix = _dominant_prefix(rows)
+    # 手工凭证占 1..M；结转组从 M+tail_reserve+1 开始（中间那段留给新凭证）。
+    ranks = [carry_forward_rank(v) for v in ordered]
+    manual = sum(1 for r in ranks if r == 0)
+    plan = PeriodPlan(period_id=period.id,
+                      label=period_label(period.year, period.month))
+    seq = 0
+    tail_seen = 0
+    for v, rank in zip(ordered, ranks):
+        if rank == 0:
+            seq += 1
+        else:
+            tail_seen += 1
+            seq = manual + tail_reserve + tail_seen
+        plan.changes.append(Change(
+            voucher_id=v.id, old_no=v.voucher_no,
+            new_no=f"{prefix}{seq:0{NO_WIDTH}d}",
+            voucher_date=v.voucher_date.isoformat(), status=v.status,
+            source=v.source, tail=is_carry_forward(v)))
+    changes = [
+        {"voucher_id": c.voucher_id, "old_no": c.old_no, "new_no": c.new_no}
+        for c in plan.changes if c.changed
+    ]
+    if not dry_run and changes:
+        _renumber(db, plan)
+        db.flush()
+    return {"prefix": prefix, "count": len(rows),
+            "reserved_slots": list(range(manual + 1, manual + tail_reserve + 1)),
+            "changes": changes}
 
 
 def _renumber(db: Session, plan: PeriodPlan) -> None:
