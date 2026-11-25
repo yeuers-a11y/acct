@@ -1715,6 +1715,16 @@ onBeforeUnmount(() => {
 .invoice-config-form :deep(.el-form-item) { margin-bottom: 0; }
 .invoice-config-form :deep(.el-select),
 .invoice-config-form :deep(.el-input) { width: 100%; }
+/*
+  框里的**字区**要放得下整串税号：18 位统一社会信用代码在 14px Arial 下约
+  156px，element 默认左右各 11px 内边距——183px 的框只剩 161px 字区，
+  光标停在末尾时最后一个字符就被切掉一点（用户 2026-11-25：「正好把一个
+  字符遮住了」）。两边收到 8px，字区 167px，还剩 11px 余量；下拉框同理，
+  文字区从 134px 变成 147px。
+  shortcut: 再长的值（超过 18 位）仍会被切，那时该改框宽而不是继续收内边距。
+*/
+.invoice-config-form :deep(.el-input__wrapper),
+.invoice-config-form :deep(.el-select__wrapper) { padding-left: 8px; padding-right: 8px; }
 /* 拖放区收矮：卡挤到右半列之后，67px 的上传箭头 + 上下 40px 的外边距把
    「拖放」撑成一个空旷的大盒子。箭头缩到 34px、外边距归零。 */
 .invoice-upload-card :deep(.el-upload-dragger) {

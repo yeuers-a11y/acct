@@ -69,6 +69,14 @@ t('label-width 88px：输入框正好 183px（用户 2026-11-25 实测要的宽�
   assert.match(CODE, /<el-form[^>]*:model="config"[^>]*label-width="88px"/, 'label-width 不是 88px')
 })
 
+t('框内左右内边距收到 8px：18 位税号才放得下（默认 11px 会切掉最后一字）', () => {
+  assert.match(
+    CODE,
+    /\.invoice-config-form :deep\(\.el-input__wrapper\),\s*\n\.invoice-config-form :deep\(\.el-select__wrapper\) \{[^}]*padding-left:\s*8px[^}]*padding-right:\s*8px/,
+    '内边距没收成 8px',
+  )
+})
+
 console.log('== 去掉「选择文件夹」那一行 ==')
 t('文件夹入口没了', () => {
   assert.doesNotMatch(CODE, /选择文件夹/, '还有「选择文件夹」')
