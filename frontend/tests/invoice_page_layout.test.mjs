@@ -61,6 +61,14 @@ t('卡片多出来的高度分给行与行之间，不堆在下面', () => {
                '最后一行还挂着下边距')
 })
 
+console.log('== 配置卡的标签列宽度 ==')
+
+t('label-width 88px：输入框正好 183px（用户 2026-11-25 实测要的宽度）', () => {
+  // 两列各 271px（配置卡 584px − 卡内边距 40px），标签列 88px → 输入框 183px。
+  // 92px 时左边那一长条（标签列）比卡片右边缘的 20px 留白宽太多，看着不协调。
+  assert.match(CODE, /<el-form[^>]*:model="config"[^>]*label-width="88px"/, 'label-width 不是 88px')
+})
+
 console.log('== 去掉「选择文件夹」那一行 ==')
 t('文件夹入口没了', () => {
   assert.doesNotMatch(CODE, /选择文件夹/, '还有「选择文件夹」')

@@ -42,10 +42,17 @@
               -->
               <!--
                 标签一律四个字（单位税号 / 销项税额 / 进项贷方 / 销项借方 /
-                进项借方 / 销项贷方），label-width 92 刚好装下 —— 六个字的
-                「进项借方科目」会被挤成两行，标签和输入框的起点就错开了。
+                进项借方 / 销项贷方）。
+
+                label-width 88px：四个字 56px + 标签自身右边距 12px = 68px，
+                剩下的 20px 正好抵掉卡片右边缘的 20px 内边距 —— 左边那一长条
+                （标签列）跟右边那条留白看着一样宽，不至于「左边空一大片」
+                （用户 2026-11-25）。
+
+                88 而不是 68：68 是「标签刚好贴住输入框」，看着挤；88 留了
+                20px 余量，输入框正好 183px（用户 2026-11-25 实测要的宽度）。
               -->
-              <el-form :model="config" label-width="92px" class="invoice-config-form">
+              <el-form :model="config" label-width="88px" class="invoice-config-form">
                 <el-row :gutter="'0 28'">
                   <el-col :xs="24" :sm="12">
                     <el-form-item label="单位税号">
