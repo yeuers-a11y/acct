@@ -12,6 +12,110 @@
 
 ---
 
+## 2026-11-26 · 生产机 43.138.178.174（数据库调优：连接级护栏统一、索引调优、N+1 与事务边界收敛）`31d6754`
+
+**上的是什么**：宿主整包，**一整趟**。线上被替换的那一版是 `333748c`。
+
+| 提交 | 内容 |
+| --- | --- |
+| `fdb4fbd` | perf(数据库)：连接级护栏统一、索引调优、N+1 与事务边界收敛 |
+| `b4f8bf7` | fix(用户管理)：被顺带删掉的账套只写账套名，不拼单位名 |
+| `31d6754` | merge(数据库)：并入本轮数据库调优与账套标签口径修正 |
+
+后端**有改动**（`backend/app/` 下 12 个文件、`migrations/` 2 个 + 新迁移 `0065`），
+前端两个 `.vue`；`deploy/` **逐字未变**（发布脚本自校验仍是 `2bd107299862`）。
+
+### 这一趟解决什么
+
+用户要求「针对数据库进行调优，增强相关代码健壮性、安全性、性能」。走的是两趟
+对抗式复核（代码正确性 / 真实影响两个独立视角），确认下来的都落在这里：
+
+* **连接级护栏收成一处**（`app/core/db.py`）：`lock_timeout` / `TimeZone` /
+  `application_name` / 新增的 `statement_timeout` 统一由
+  `bind_session_defaults()` 挂上。**迁移引擎此前两样都没有** —— 而迁移恰恰是
+  最需要锁上限的一方（它要拿 ACCESS EXCLUSIVE，而 PostgreSQL 的锁队列是 FIFO
+  的，迁移在队首等多久，后面所有查询就排多久；迁移跑在重启服务**之前**，
+  旧进程还在服务线上请求）。
+* **索引**（迁移 `0065`，只动索引不动数据）：调度器幂等标记的局部索引
+  （此前每小时一次全表扫 `audit_log`）；删 4 条纯前缀冗余索引；补
+  `bank_statement_row` 三条 `ON DELETE SET NULL` 外键索引。
+* **N+1**：共享卡工作台、科目改父级的子树重算、MCP `accounting_context`。
+* **事务边界**：OCR 与备份上传两处 `idle in transaction` 清除。
+* **安全与诚实性**：备份恢复的原件清单路径逃逸（`..` 与绝对路径都能写到存储根
+  之外）；「收回授权/删账号会顺带硬删整本账」这件事以前只回一句成功。
+
+### 闸门
+
+| 闸门 | 结果 | 说明 |
+| --- | --- | --- |
+| 后端全量 pytest | **通过**（退出码 0） | `4684 passed / 24 skipped`，0 失败 |
+| 空库跑完整迁移链（CI 同款） | **通过** | `0064 → 0065_db_tuning_indexes (head)` |
+| 前端 `node --test tests/*.test.mjs` | **330 passed / 0 failed** | **第一次跑逮到我自己的回归**：那两条「连带删掉的账套」提示拼了单位名，与用户 2026-10-22「不显示单位名」的口径冲突，被 `system_user_limits.test.mjs` 拦下 → 改成只写账套名，复跑 330/0 |
+| 前端 `npm run check` | **285 个文件通过** | |
+| 前端 `VITE_BASE=https://cdn.xins.live/ npm run build` | **通过** | brotli 预压缩 172 个文件，2325 KB → 681 KB |
+| 文档四闸 | **通过** | `ARCHITECTURE.md` 重建后逐字未变；目录全部命中；段号契约成立；`archdoc-refs.test.mjs` 7 条通过 |
+| `deploy/tests/test_deploy.sh` 沙箱演练 | **通过**（365 / 0） | |
+| `tools/check-artifact-clean.py` | **通过**（后端 406 / deploy 42 / 前端 352 个成员） | |
+| `sha256sum --check` | 本地 3 个 OK；目标机再校验 3 个 OK | |
+| **GitHub Actions** | **没跑成** | 推送后 5 个 job 全部 2–4 秒失败、没有产生日志；annotation 写明 *"recent account payments have failed or your spending limit needs to be increased"* —— 与 2026-11-24 / 11-25 前两趟同一症状。CI 本来就不是生产发布的闸门，这趟走「本地出产物 → scp 投放」 |
+| `docker` | **未跑** | 离线环境装不了依赖 |
+
+### 投放与发布
+
+产物在**已提交的树**上出（后端与 `deploy/` 取自 `git archive 31d6754`，
+前端取自工作区刚构建出的 `dist/`，工作树与 HEAD 逐字一致）。scp 到
+`/root/cwq-release-31d67543e2d2/artifact/`，目标机再校验三个 OK；发布脚本从
+产物里取（`tar -xzf cwq-deploy-31d67543e2d2.tar.gz`），四个参数一次给全，
+`setsid` 脱离 SSH 会话，日志落 `/root/deploy-31d67543e2d2.log`，退出码落
+`.exit` 文件。
+
+| 时刻 | 事件 |
+| --- | --- |
+| 21:47:33 | 产物校验和通过、版本 `31d67543e2d2`；发布脚本与产物同版 |
+| 21:47:41 | 备份数据库（74 MB，`database-before-migration.sql`），`db_backup.err` 为空 |
+| 21:47:43 | **schema 版本 `0065_db_tuning_indexes`（head）**（迁移前 `0064`） |
+| 21:47:44 | 启动预检通过（这一版的代码 + 迁移后的库）；socket 判定通过 |
+| 21:47:45 | 代码切到 `31d67543e2d2`；静态资源上传 OSS：174 个文件，101 新上传、73 已存在跳过 |
+| 21:47:48 | 边缘缓存校正：174 个带 ACAO，0 缺 |
+| 21:48:04 | 前端产物切到 `releases/dist-31d67543e2d2-20261126-214733` |
+| 21:48:05 | 重启服务（MainPID 1168980） |
+| 21:48:09 | `/api/health` 应答；**线上跑的就是这一版** |
+| 21:48:11 | 发布后体检全过；**✅ 发布完成**（退出码 0，全程约 38 秒） |
+
+### 发布后核验
+
+| 检查 | 结果 |
+| --- | --- |
+| `systemctl is-active cwq-api` / `/api/health` | `active` / `{"ok":true,…}` |
+| `runtime-config.js` 的 `version` | `31d67543e2d2` |
+| `frontend/dist` 指向 | `releases/dist-31d67543e2d2-20261126-214733` |
+| 线上 `UserAdmin-D7-rxq9j.js` 的 sha256 | **与本地构建逐字节一致**（`04166a5d…`） |
+| 数据库 revision | `0065_db_tuning_indexes`（head） |
+| **新会话参数（应用自己的连接）** | `statement_timeout=30000`、`lock_timeout=15000`、`TimeZone=UTC`、`application_name=cwq-api[PID]` —— 全部在生产上实测生效 |
+| **新索引** | `ix_audit_task_marker` 与三条 `bank_statement_row` 外键索引**在**；`ix_entry_voucher`、`ix_bank_statement_book_subject` **已删** |
+| **数据保全**（迁移前 dump vs 现网逐表对账） | `book` 25 / `voucher` 24152 / `entry` 124435 / `subject` 28393 / `sys_user` 4 / `audit_log` 47265 / `bank_statement` 50 / `bank_statement_row` 1068 / `period` 1104 —— **逐项一致** |
+| 发版后新 Traceback / ERROR | **0**（`api.err.log` 里 21:47 之后 0 条） |
+
+### 已知问题 / 待办
+
+1. **生产上插件时代改过名的两条冗余索引没删掉** ——
+   `ix_plugin_769c8e79a72c_rule_book` 与 `..._amort_plan_book`（表是 0062 改名成
+   `periodic_rule` / `periodic_amort_plan` 的，索引名没跟着改）。迁移 `0065` 按
+   **新名字**删（`ix_periodic_rule_book` 等），生产上是旧名字，名字对不上就
+   跳过了（`DROP INDEX IF EXISTS`）。它们被同表上 `(book_id, id)` 的唯一索引
+   覆盖，仍是冗余 —— 但这两张表很小，没有实际开销；要删得单独补一条按旧名字
+   删的迁移。
+2. **`statement_timeout = 30 秒`是连接级的默认值** —— 正常路径碰不到（实测
+   最慢的用户请求 p50 2.14s、最慢的 MCP 工具 6.1s、年度结转 0.3s）。真有一条
+   正常业务查询超过 30 秒时，它会**失败**而不是慢慢跑完 —— 那时应在**使用点**
+   豁免（备份导出已经这么做了），不要把全库上限调大。
+3. **迁移连接现在也有 15 秒的锁上限**（此前没有）：一条 DDL 在生产上排队等锁
+   时会**快速失败**、让发布中止并可重试，而不是挂住全表。真的撞上时重发一次
+   通常就好。
+4. **已打开着的浏览器窗口要刷新一次** —— 旧 chunk 会 404。
+
+---
+
 ## 2026-11-25 · 生产机 43.138.178.174（结转损益：结转凭证按「删旧 → 整理凭证号 → 生成在末尾」重做，年度结转凭证固定 12 月最后一张）`333748c`
 
 **上的是什么**：宿主整包，**一整趟**。线上被替换的那一版是 `535f199`。
