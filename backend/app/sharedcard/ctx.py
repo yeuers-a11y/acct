@@ -25,6 +25,7 @@ from decimal import Decimal
 
 from fastapi import Depends, HTTPException
 from sqlalchemy import delete, func, insert, select, update
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
 from app.accounting import capabilities as caps
@@ -143,6 +144,27 @@ def _row_dict(model, obj) -> dict:
     return {c.name: getattr(obj, c.name) for c in model.__table__.columns}
 
 
+def _write(db: Session, run):
+    """执行一条写语句并提交；**失败先回滚，再原样抛**。
+
+    为什么不是「回滚 + 拼一句中文 400」：旧写法把 ``str(exc)`` 拼进提示，
+    而 SQLAlchemy 的异常文本里带着 ``[SQL: ...]`` 与 ``[parameters: {...}]``
+    —— 调用方的输入与库的结构一起回显出去。更要紧的是**回滚这一步本身**：
+    事务一旦被数据库判为 aborted，后面任何清理动作都会再撞一次 25P02，
+    于是真正的错误被一个 500 盖掉（原件还会留在磁盘上）。
+
+    现在只管回滚；错误交给 ``app/main.py`` 的 ``DBAPIError`` 处理器 ——
+    它按 sqlstate 出中文提示并且已经脱敏。
+    """
+    try:
+        result = run()
+        db.commit()
+        return result
+    except Exception:
+        db.rollback()
+        raise
+
+
 class _Data:
     """``ctx.data`` —— 共享卡自己那七张表的读写。
 
@@ -228,9 +250,9 @@ class _Data:
             record["book_id"] = book_id
         else:
             record["owner_user_id"] = self._stamp_owner(record, user)
-        result = db.execute(
-            insert(model).values(**record).returning(*model.__table__.columns)).mappings().one()
-        db.commit()
+        result = _write(db, lambda: db.execute(
+            insert(model).values(**record).returning(*model.__table__.columns)
+        ).mappings().one())
         return dict(result)
 
     def insert_many(self, name: str, values_list: list, *, book_id=None) -> list[dict]:
@@ -267,9 +289,13 @@ class _Data:
             inserted = db.execute(
                 insert(model).values(records).returning(*model.__table__.columns)).mappings().all()
             db.commit()
-        except Exception as exc:  # noqa: BLE001 —— 整批已回滚，转成 400
+        except DBAPIError:
+            # **不要把 ``str(exc)`` 拼进提示。** SQLAlchemy 的异常文本里带着
+            # ``[SQL: ...]`` 与 ``[parameters: {...}]`` —— 用户的输入、库的
+            # 结构一起回显给调用方。回滚后原样抛出，交给 ``app/main.py`` 的
+            # ``DBAPIError`` 处理器按 sqlstate 出中文提示（那条路已经脱敏）。
             db.rollback()
-            raise HTTPException(400, f"批量插入失败，整批已回滚：{exc}") from exc
+            raise
         return [dict(row) for row in inserted]
 
     def update(self, name: str, ident: int, values: dict, *, book_id=None) -> dict:
@@ -287,8 +313,7 @@ class _Data:
             raise HTTPException(400, "更新字段不合法，不能修改主键、账套或归属用户")
         stmt = update(model).where(model.id == ident)
         stmt = stmt.where(self._scope(model, scope, book_id, False))
-        result = db.execute(stmt.values(**values))
-        db.commit()
+        result = _write(db, lambda: db.execute(stmt.values(**values)))
         return {"updated": result.rowcount}
 
     def delete(self, name: str, ident: int, *, book_id=None) -> dict:
@@ -304,8 +329,7 @@ class _Data:
             raise HTTPException(400, "此表要求 id 主键")
         stmt = delete(model).where(model.id == ident)
         stmt = stmt.where(self._scope(model, scope, book_id, False))
-        result = db.execute(stmt)
-        db.commit()
+        result = _write(db, lambda: db.execute(stmt))
         return {"deleted": result.rowcount}
 
     @staticmethod
@@ -349,6 +373,31 @@ class Ctx:
         self.user = user
         self.data = _Data(self)
         self.statement = _Statement(self)
+        # 请求作用域的备忘。**不是跨请求缓存** —— 用户可见的数字必须实时
+        # （见「业务数据不允许显示过期内容」那条口径）。这里只解决同一个
+        # 请求里「同一张表被不同层各要一遍」的重复读。
+        self._subject_memo: dict[tuple[int, int], list] = {}
+        self._period_memo: dict[int, list] = {}
+
+    def _subject_rows(self, book_id: int, year: int | None = None):
+        """本请求内的年度科目表（ORM 行），按 (账套, 年度) 只查一次。
+
+        为什么要有它：共享卡工作台按「账套 × 年度」循环，同一张 1,400 行的
+        科目表会被 ``subject_read`` 与 ``detail_ledger_read`` 各要一遍 ——
+        实测每个组合被加载 3 遍（``detail_ledger_read`` 内部的
+        ``detail_ledger`` 还会再来一遍）。答案其实是同一张表。
+        """
+        from app.accounting.years import resolve_year
+        from app.ledger.queries import subject_tree
+
+        book = caps._book(self.db, self.user, book_id)
+        resolved = int(resolve_year(self.db, book, year))
+        key = (int(book.id), resolved)
+        rows = self._subject_memo.get(key)
+        if rows is None:
+            rows = subject_tree(self.db, book.id, resolved)
+            self._subject_memo[key] = rows
+        return int(book.id), rows
 
     # -- 账套与用户 --------------------------------------------------------
     def user_read(self) -> dict:
@@ -371,15 +420,30 @@ class Ctx:
     def detail_ledger_read(self, book_id: int, subject_codes: list[str],
                            from_period_id: int, to_period_id: int, *,
                            include_unposted: bool = True):
+        from app.models.book import Period
+
+        # 明细账按**止期那一年的**科目表解析编码 —— 把备忘里那份传下去，
+        # 别让它在里层再整表读一遍。
+        to_period = self.db.get(Period, to_period_id)
+        subjects = (self._subject_rows(book_id, to_period.year)[1]
+                    if to_period is not None else None)
         return caps.detail_ledger_read(self.db, self.user, book_id, subject_codes,
                                        from_period_id, to_period_id,
-                                       include_unposted=include_unposted)
+                                       include_unposted=include_unposted,
+                                       subjects=subjects)
 
     def period_list(self, book_id: int):
-        return caps.period_list(self.db, self.user, book_id)
+        # 同一张卡里 ``period_list(bid)`` 每个账套会被要两遍（算月份标签一次、
+        # 取期间 id 一次）。期间表在一次请求里不会变。
+        rows = self._period_memo.get(book_id)
+        if rows is None:
+            rows = caps.period_list(self.db, self.user, book_id)
+            self._period_memo[book_id] = rows
+        return rows
 
     def subject_read(self, book_id: int, year: int | None = None):
-        return caps.subject_read(self.db, self.user, book_id, year)
+        bid, rows = self._subject_rows(book_id, year)
+        return caps.subject_read(self.db, self.user, bid, year, rows=rows)
 
     def entry_match(self, book_id: int, subject_codes: list[str], rows: list[dict], *,
                     date_from: str | None = None, date_to: str | None = None,

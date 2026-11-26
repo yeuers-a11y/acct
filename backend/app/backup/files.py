@@ -76,6 +76,32 @@ _WORKERS = 2
 _HEADS = ("invoices", "statements")
 
 
+def _restore_target(rel: str) -> Path:
+    """清单里的相对路径 → 落盘目标。**必须落在那个存储根目录之内。**
+
+    清单来自归档 header，而归档是可以被篡改的文件。以前只校验了第一段
+    （``invoices`` / ``statements``），``rest`` 原样拼进去 —— 于是：
+
+    * ``invoices/../../x`` 直接写到存储根**之外**；
+    * ``rest`` 以 ``/`` 开头时（``invoices//etc/x``），``Path`` 拼接会把
+      左边整个丢掉 —— 这是同一处的第二个入口。
+
+    两种都实测能落盘（写到执行恢复的那个账号有权限的任何位置），而
+    sha256 校验挡不住：清单里的路径、blob 键、指纹都来自同一份被篡改的归档。
+
+    规范化之后再做包含性判断，一次挡住 ``..``、绝对路径注入，以及父目录是
+    指向根外的符号链接。
+    """
+    head, _, rest = rel.partition("/")
+    if head not in _HEADS or not rest:
+        raise ValueError(f"原件清单里的路径不合法：{rel!r}")
+    root = dest_root(head).resolve()
+    target = (root / rest).resolve()
+    if target == root or not target.is_relative_to(root):
+        raise ValueError(f"原件清单里的路径不合法：{rel!r}")
+    return target
+
+
 @dataclass(frozen=True)
 class SourceFile:
     """一个待备份的原件：``rel`` 是归档内的相对路径，``path`` 是磁盘位置。"""
@@ -321,12 +347,13 @@ def restore_pool(bucket, prefix: str, items: dict[str, str]) -> tuple[int, int]:
     if not items:
         return 0, 0
 
+    # **先把每一条路径都校验完，再落第一个文件。** 清单里混进一条坏路径时，
+    # 恢复必须整批失败，而不是「写进去一半、剩下的没有」。
+    targets = {rel: _restore_target(rel) for rel in items}
+
     def _one(item: tuple[str, str]) -> int:
         rel, sha = item
-        head, _, rest = rel.partition("/")
-        if head not in _HEADS or not rest:
-            raise ValueError(f"原件清单里的路径不合法：{rel!r}")
-        target = dest_root(head) / rest
+        target = targets[rel]
         target.parent.mkdir(parents=True, exist_ok=True)
         data = oss_client.get_bytes(bucket, blob_key(prefix, sha))
         if hashlib.sha256(data).hexdigest() != sha:

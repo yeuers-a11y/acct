@@ -103,6 +103,22 @@ def _serialize(u: SysUser, links: dict[int, str]) -> dict:
     }
 
 
+def _purged_brief(purged: list[dict]) -> list[dict]:
+    """被「顺带」永久删掉的账套 —— 挂进响应里，别让调用方只看到一句成功。
+
+    收回某人最后一份授权、或删掉只有一个成员有权的账号，都会**硬删**整本账
+    （凭证、科目、期初，没有回收站）。这是产品口径本身（零成员的账套谁也
+    打不开、谁也删不了），但操作者必须当场知道它发生了 —— 否则他以为自己
+    只是改了个权限。每本书另有 ``DELETE_BOOK`` 审计日志，那是事后才查得到的。
+    """
+    return [
+        {"id": row.get("id"), "company_name": row.get("company_name", ""),
+         "name": row.get("name", ""), "vouchers": row.get("vouchers", 0),
+         "subjects": row.get("subjects", 0)}
+        for row in purged
+    ]
+
+
 def _links_by_user(db: Session) -> dict[int, dict[int, str]]:
     out: dict[int, dict[int, str]] = {}
     for link in db.scalars(select(UserBook)).all():
@@ -474,10 +490,17 @@ def set_books(user_id: int, books: list[BookLinkIn], user: SysUser = Depends(get
     #
     # 与授权变更在**同一个事务**里：删不掉就整体回滚，
     # 不会出现「授权已经收了、账套还在」的中间态。
-    purge_unowned_books(db, user, [int(b) for b in set(before) - set(after)],
-                         trigger=TRIGGER_REVOKE)
+    #
+    # **返回值必须回给调用方。** 这条路径是「永久删掉整本账（凭证 + 科目 +
+    # 期初，硬删，没有回收站）」，而它一直只回一句成功 —— 管理员以为只是改
+    # 了个授权，实际把一本账删了，而且界面上没有任何提示。审计每本书另有
+    # 一条 ``DELETE_BOOK`` 日志，但那是**事后**才查得到的。
+    purged = purge_unowned_books(db, user, [int(b) for b in set(before) - set(after)],
+                                 trigger=TRIGGER_REVOKE)
     db.commit()
-    return _serialize(target, {b.book_id: b.role for b in books})
+    out = _serialize(target, {b.book_id: b.role for b in books})
+    out["deleted_books"] = _purged_brief(purged)
+    return out
 
 
 @router.put("/users/{user_id}/extensions")
@@ -561,10 +584,12 @@ def delete_user(user_id: int, user: SysUser = Depends(get_current_user),
     # 「这个账套一个授权用户都没有了」这个事实要到这时候才成立 ——
     # 所以清理必须排在 delete 之后、commit 之前，与删用户在同一事务里。
     db.flush()
-    purge_unowned_books(db, user, [int(b) for b in before["books"]],
-                        trigger=TRIGGER_REVOKE)
+    purged = purge_unowned_books(db, user, [int(b) for b in before["books"]],
+                                 trigger=TRIGGER_REVOKE)
     db.commit()
-    return {"ok": True}
+    # 删掉一个账号，连带**永久删掉**只有他一人有权的整本账（凭证 + 科目 +
+    # 期初）。这句以前不告诉调用方，见 ``set_books`` 里同一处的注释。
+    return {"ok": True, "deleted_books": _purged_brief(purged)}
 
 
 @router.post("/users/{user_id}/unlock")

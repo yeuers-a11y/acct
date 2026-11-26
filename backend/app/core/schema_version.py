@@ -190,10 +190,19 @@ def upgrade_to_head(engine: Engine | None = None) -> str:
     """把库迁到 head。**只给脚本和部署用**，应用启动路径不调它。"""
     from alembic import command
 
+    from app.core.config import settings
+
     eng = engine if engine is not None else default_engine
     cfg = _config()
     with eng.connect() as conn:
+        # **这条连接来自应用 engine，语句上限是业务那一档（30 秒）。**
+        # 迁移的 DDL 比业务语句慢一个量级（ALTER TABLE 要校验全表），
+        # 发布时被 30 秒掐断等于「迁移做到一半失败」。迁移自己有一档上限，
+        # 见 ``config.db_migration_statement_timeout_ms``；用事务级
+        # （``set_config(..., true)``）设，提交即失效 —— 不留在池里的连接上。
         cfg.attributes["connection"] = conn
         with conn.begin():
+            conn.execute(text("SELECT set_config('statement_timeout', :v, true)"),
+                         {"v": str(settings.db_migration_statement_timeout_ms)})
             command.upgrade(cfg, "head")
     return head_revision() or ""

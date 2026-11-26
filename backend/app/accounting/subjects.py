@@ -352,29 +352,34 @@ def assert_no_own_balance(db: Session, subject: Subject, action: str) -> None:
     )
 
 
-def _children_map(db: Session, book_id: int, year: int) -> dict[int, list[int]]:
-    rows = db.execute(
-        select(Subject.parent_id, Subject.id).where(
-            Subject.book_id == book_id, Subject.year == year)
-    ).all()
-    out: dict[int, list[int]] = {}
-    for parent_id, child_id in rows:
-        if parent_id is not None:
-            out.setdefault(parent_id, []).append(child_id)
-    return out
-
-
 def _recompute_subtree(db: Session, book_id: int, root_id: int, year: int) -> None:
-    """从 root_id 起递归重算整棵子树的 level 与 is_leaf（审计 P3-01 / P1-01）。"""
-    children = _children_map(db, book_id, year)
-    root = db.get(Subject, root_id)
+    """从 root_id 起递归重算整棵子树的 level 与 is_leaf（审计 P3-01 / P1-01）。
+
+    **整年科目一次取齐，不在 BFS 里逐个 ``db.get``。** 一棵三百节点的子树
+    就是三百次主键往返，而父子关系本来就要把这一年的科目表整份读一遍才算得
+    出来。
+
+    等价性：调用点传进来的 ``root_id`` 正好是刚改过父级的那个科目，
+    遍历的又是**它自己的下级** —— 它自己挂在谁下面不参与这一趟计算，
+    所以「父子表按会话里的新值建还是按库里的旧值建」结果相同
+    （``db.scalars`` 返回的是 identity map 里的同一个对象，读到的是新值）。
+    """
+    rows = db.scalars(select(Subject).where(
+        Subject.book_id == book_id, Subject.year == year)).all()
+    by_id = {subject.id: subject for subject in rows}
+    children: dict[int, list[int]] = {}
+    for subject in rows:
+        if subject.parent_id is not None:
+            children.setdefault(subject.parent_id, []).append(subject.id)
+
+    root = by_id.get(root_id)
     if root is None:
         return
     queue: list[tuple[int, int]] = [(root_id, root.level)]
     while queue:
         subject_id, level = queue.pop(0)
         kids = children.get(subject_id, [])
-        subject = db.get(Subject, subject_id)
+        subject = by_id.get(subject_id)
         if subject is None:
             continue
         if subject.level != level:

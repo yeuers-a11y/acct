@@ -278,6 +278,13 @@ def _ocr_grid(db: Session, data: bytes) -> Optional[Any]:
     if not (config.get("api_url") and config.get("token")):
         return None
 
+    # **发 HTTP 之前把读事务收干净。** ``ocr_config`` 那条 SELECT 已经开了
+    # 一个事务，而 OCR 是「上传 → 轮询」，最长等 ``timeout_seconds``（默认
+    # 600 秒）。这期间这条连接在库里是 ``idle in transaction``：占着该 worker
+    # 7 条池名额里的 1 条，还持着快照 xmin，让 VACUUM 清不掉它之后的死行。
+    # 这里没有任何未提交的写入（解析是只读路径），提交只是把事务结束掉。
+    db.commit()
+
     handle = tempfile.NamedTemporaryFile(suffix=".pdf", delete=False)
     try:
         handle.write(data)

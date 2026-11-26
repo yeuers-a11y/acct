@@ -392,7 +392,14 @@ def download_original(statement_id: int, book: Book = Depends(get_my_book),
     if not storage.exists(statement.file_path):
         raise HTTPException(404, "原件已不在磁盘上")
     path = storage.path_for(statement.file_path)
-    return FileResponse(path, filename=statement.filename or path.name)
+    filename = statement.filename or path.name
+    # **别让池连接陪着下载。** 原件是 MB 级的银行导出文件，慢链路上要传
+    # 几十秒到几分钟；这期间那条连接一直被攥着，同 worker 里其它请求就少
+    # 一条可用连接（多页发票打印那条路实测过：26 并发能把 7 条池占满，
+    # 别的接口开始排队超时）。属性先取成局部变量，再放手。
+    # ``Session.close()`` 幂等，``get_db`` 的 finally 还会再关一次。
+    db.close()
+    return FileResponse(path, filename=filename)
 
 
 @router.patch("/rows/{row_id}")

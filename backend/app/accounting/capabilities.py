@@ -175,7 +175,8 @@ def ledger_read(db, user, book_id: int, period_id: int, *,
 
 def detail_ledger_read(db, user, book_id: int, subject_codes: list[str],
                        from_period_id: int, to_period_id: int, *,
-                       include_unposted: bool = True):
+                       include_unposted: bool = True,
+                       subjects=None):
     """某账套某段期间的**明细账**（逐笔 + 期初 + 本月合计 + 累计）。
 
     **为什么「余额怎么滚」只能有一份**：期初余额来自**引擎**（含结转、含跨年
@@ -217,11 +218,14 @@ def detail_ledger_read(db, user, book_id: int, subject_codes: list[str],
         raise HTTPException(400, "起始期间不能晚于结束期间")
     # 科目表每个年度各有一份 —— 按**止期那一年的**科目表解析编码。
     year = to_period.year
-    subjects = db.scalars(
-        select(Subject)
-        .where(Subject.book_id == book.id, Subject.year == year)
-        .order_by(Subject.code)
-    ).all()
+    # ``subjects`` 由调用方给：它在同一个请求里刚刚读过这张表（共享卡按
+    # 账套 × 年度循环，每个年度一次）。不给就自己查一遍。
+    if subjects is None:
+        subjects = db.scalars(
+            select(Subject)
+            .where(Subject.book_id == book.id, Subject.year == year)
+            .order_by(Subject.code)
+        ).all()
     by_code = {item.code: item for item in subjects}
     # **一个引擎算到底**：逐个科目重建引擎，期初聚合就白算 N 遍。
     eng = LedgerEngine.for_ledger(db, book.id, bool(include_unposted))
@@ -240,7 +244,7 @@ def detail_ledger_read(db, user, book_id: int, subject_codes: list[str],
         try:
             payload = queries.detail_ledger(
                 db, book.id, target.id, from_period, to_period,
-                bool(include_unposted), eng=eng)
+                bool(include_unposted), eng=eng, subjects=subjects)
         except HTTPException as exc:
             out.append({"code": code, "ok": False, "error": str(exc.detail)})
             continue
@@ -272,7 +276,7 @@ def period_list(db, user, book_id: int) -> list[dict]:
             for row in rows]
 
 
-def subject_read(db, user, book_id: int, year: int | None = None) -> list[dict]:
+def subject_read(db, user, book_id: int, year: int | None = None, *, rows=None) -> list[dict]:
     """当前账套**某个年度**的科目表。
 
     返回**全部**科目（末级与非末级、启用与停用都给）：共享卡要区分「这个编码
@@ -281,17 +285,22 @@ def subject_read(db, user, book_id: int, year: int | None = None) -> list[dict]:
 
     **科目表每个年度各有一份**（迁移 0032）：不指定年度就用**账套当前在记的
     那一年**。
+
+    ``rows`` 给**同一请求里已经读过这张表**的调用方（共享卡的 ``Ctx`` 按
+    「账套 × 年度」备忘一份，工作台在同一个请求里要它三遍）。授权照查 ——
+    ``rows`` 只省掉那次整表查询，不省掉「这本账你能不能看」。
     """
     from app.accounting.years import resolve_year
     from app.models.accounting import Subject
 
     book = _book(db, user, book_id)
-    resolved = resolve_year(db, book, year)
-    rows = db.scalars(
-        select(Subject)
-        .where(Subject.book_id == book.id, Subject.year == resolved)
-        .order_by(Subject.code)
-    ).all()
+    if rows is None:
+        resolved = resolve_year(db, book, year)
+        rows = db.scalars(
+            select(Subject)
+            .where(Subject.book_id == book.id, Subject.year == resolved)
+            .order_by(Subject.code)
+        ).all()
     return [{"id": s.id, "code": s.code, "name": s.name, "level": s.level,
              "category": s.category, "direction": s.direction,
              "is_leaf": s.is_leaf, "active": s.active, "year": s.year}

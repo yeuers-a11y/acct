@@ -389,12 +389,23 @@ function openBooks(row) {
 async function saveBooks() {
   busy.value = true
   try {
-    await sysApi.setUserBooks(target.value.id, Object.entries(grant.books)
+    const saved = await sysApi.setUserBooks(target.value.id, Object.entries(grant.books)
       .filter(([, v]) => v.on)
       .map(([bookId, v]) => ({ book_id: Number(bookId), role: v.role })))
-    ElMessage.success('授权已保存')
     dlgBooks.value = false
     await load()
+    // 收回某人**最后一份**授权时，后台会把那本零成员的账套连带全部凭证一并
+    // 删掉（产品口径：没人有权的账谁也打不开、也删不了）。这句话必须说出来
+    // —— 否则操作者以为自己只是改了个权限。
+    const gone = saved?.deleted_books || []
+    if (gone.length) {
+      ElMessage.warning({
+        message: `授权已保存；${gone.map((b) => `「${b.company_name} / ${b.name}」(${b.vouchers} 张凭证)`).join('、')} 已零成员，连同全部凭证一并删除。`,
+        duration: 8000,
+      })
+    } else {
+      ElMessage.success('授权已保存')
+    }
   } finally {
     busy.value = false
   }
@@ -442,12 +453,16 @@ async function savePassword() {
 
 async function remove(row) {
   try {
-    await ElMessageBox.confirm(`确定删除用户「${row.username}」吗？其授权会一并删除。`, '删除用户', { type: 'warning' })
+    await ElMessageBox.confirm(
+      `确定删除用户「${row.username}」吗？其授权会一并删除。` +
+      '其中只有他一人有权限的账套会连同全部凭证与科目一起永久删除，没有回收站。',
+      '删除用户', { type: 'warning' })
   } catch {
     return
   }
+  let result
   try {
-    await sysApi.deleteUser(row.id)
+    result = await sysApi.deleteUser(row.id)
   } catch (e) {
     // **把后端的话原样透出来**：删不掉时最常见的原因是「这是最后一个系统
     // 管理员」—— 那句话自带处置动作（先建一个管理员），比一句「删除失败」
@@ -455,7 +470,16 @@ async function remove(row) {
     ElMessage.error(errorText(e, '删除失败'))
     return
   }
-  ElMessage.success('已删除')
+  // 同上：顺带被删掉的账套要显式说出来。
+  const gone = result?.deleted_books || []
+  if (gone.length) {
+    ElMessage.warning({
+      message: `已删除该账号；${gone.map((b) => `「${b.company_name} / ${b.name}」(${b.vouchers} 张凭证)`).join('、')} 随之失去最后一个授权人，已一并删除。`,
+      duration: 8000,
+    })
+  } else {
+    ElMessage.success('已删除')
+  }
   await load()
 }
 

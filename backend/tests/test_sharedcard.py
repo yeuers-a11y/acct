@@ -3486,3 +3486,27 @@ def test_收起来的账套插件照样读得到(shared, client, auth, db, admin
     # 插件读它：放行。归档不是数据边界。
     catalog = _json(client.get(shared + "/catalog", headers=auth))
     assert target in [b["id"] for b in catalog["books"]]
+
+
+def test_占用冲突只认唯一违例():
+    """「已被另一核对组占用」只对应库里那一条唯一约束（23505）。
+
+    批插入把**所有**数据库错误原样抛给调用方，于是判据必须收窄：语句超时、
+    连接中断若也报成「已被占用」，用户会去刷新重试，而真实原因一个字都没
+    留下 —— 那是比 500 更坏的形态。
+    """
+    from fastapi import HTTPException
+    from sqlalchemy.exc import DBAPIError
+
+    from app.sharedcard.service import _claim_conflict
+
+    with pytest.raises(DBAPIError):
+        _claim_conflict(DBAPIError("insert", {}, RuntimeError("statement timeout")),
+                        "已被占用")
+
+    class _UniqueViolation(Exception):
+        sqlstate = "23505"
+
+    with pytest.raises(HTTPException) as caught:
+        _claim_conflict(DBAPIError("insert", {}, _UniqueViolation()), "已被占用")
+    assert caught.value.status_code == 409

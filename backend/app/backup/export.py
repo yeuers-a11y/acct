@@ -609,6 +609,13 @@ def export_scope(db: Session, *, scope: str, book_id: Optional[int],
             # 「can't change 'autocommit' now」。SET TRANSACTION 只要是事务里的
             # 第一条语句就合法，而这里它确实是。
             conn.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"))
+            # **这条长读是全库唯一合法的豁免。** 连接级默认的
+            # ``statement_timeout`` 是 30 秒（见 ``app.core.db``），而这里要
+            # 在同一个 REPEATABLE READ 快照里把整本账读完再压出来，大账套
+            # 远超 30 秒。豁免写在**使用点上**，而不是把全库的上限调大 ——
+            # 前者只放过这一条，后者是让所有人都陪着等。
+            # 必须排在 SET TRANSACTION 之后：那条语句要求是事务里的第一条。
+            conn.execute(text("SET LOCAL statement_timeout = 0"))
             with open(out_path, "wb") as raw_fh:
                 digest = hashlib.sha256()
                 # 校验和对的是**压缩后**写进文件的那串字节 —— 那才是 OSS 上存着的
@@ -671,7 +678,7 @@ def export_book(db: Session, book, out_path: Path,
 def export_system(db: Session, out_path: Path,
                   now: Optional[datetime] = None) -> ExportStats:
     return export_scope(db, scope=SCOPE_SYSTEM, book_id=None,
-                        book_label="系统数据（用户、授权、参数、全局基线）",
+                        book_label="系统数据（用户、系统参数、全局基线）",
                         out_path=out_path, now=now)
 
 
