@@ -400,7 +400,7 @@ async function saveBooks() {
     const gone = saved?.deleted_books || []
     if (gone.length) {
       ElMessage.warning({
-        message: `授权已保存；${gone.map((b) => `「${b.company_name} / ${b.name}」(${b.vouchers} 张凭证)`).join('、')} 已零成员，连同全部凭证一并删除。`,
+        message: `授权已保存；${gone.map((b) => `「${b.name}」(${b.vouchers} 张凭证)`).join('、')} 已零成员，连同全部凭证一并删除。`,
         duration: 8000,
       })
     } else {
@@ -474,7 +474,7 @@ async function remove(row) {
   const gone = result?.deleted_books || []
   if (gone.length) {
     ElMessage.warning({
-      message: `已删除该账号；${gone.map((b) => `「${b.company_name} / ${b.name}」(${b.vouchers} 张凭证)`).join('、')} 随之失去最后一个授权人，已一并删除。`,
+      message: `已删除该账号；${gone.map((b) => `「${b.name}」(${b.vouchers} 张凭证)`).join('、')} 随之失去最后一个授权人，已一并删除。`,
       duration: 8000,
     })
   } else {
