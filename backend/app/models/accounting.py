@@ -214,7 +214,10 @@ class Entry(Base, TimestampMixin):
         # autogenerate 认得它，别让它再生成一条 DROP INDEX。
         Index("ix_entry_book_period", "book_id", "period_ord",
               postgresql_include=["subject_id", "direction", "amount"]),
-        Index("ix_entry_voucher", "voucher_id"),
+        # 原来的 ``ix_entry_voucher (voucher_id)`` 在迁移 0065 删掉了：
+        # 它是上面 ``uq_entry_voucher_line_no`` 的**最左列**，纯 ``voucher_id``
+        # 的查询走唯一索引的等值前缀就够了。留着等于每插一条分录多维护一棵
+        # 只含一列的 btree —— 而 entry 是全库最大的表，写放大与 WAL 都不白付。
         # **以 subject_id 打头**的索引（0011）。下面两条都打不成：
         #   ix_entry_subject_ord 的首列是 book_id —— 没有 book_id 约束就用不上；
         #   ix_entry_book_period 是账簿聚合的覆盖索引（0006），拿来做

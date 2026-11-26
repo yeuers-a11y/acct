@@ -12,7 +12,7 @@ from alembic import context
 from sqlalchemy import engine_from_config, pool
 
 from app.core.config import settings
-from app.core.db import Base
+from app.core.db import Base, bind_session_defaults
 
 # 必须先 import app.models，模型的元数据才会注册到 Base 上，
 # 否则 autogenerate 会认为「所有表都是多余的」。
@@ -89,6 +89,18 @@ def run_migrations_online() -> None:
             config.get_section(config.config_ini_section, {}),
             prefix="sqlalchemy.",
             poolclass=pool.NullPool,
+        )
+        # **迁移引擎要自己挂一遍会话参数。** 它是这里新建的，挂不到
+        # ``app.core.db.engine`` 上的监听器，于是此前既没有 ``lock_timeout``
+        # 也没钉时区（详见 ``app.core.db.bind_session_defaults`` 的注释）。
+        # 没有锁上限的 DDL 会排进 PostgreSQL 的 FIFO 锁队列，把后面所有对
+        # 那张表的查询一起堵住 —— 而发布的迁移跑在重启服务之前，旧进程还在
+        # 服务线上请求。statement_timeout 给 10 分钟：DDL 比业务语句慢一个
+        # 量级，但仍然必须有顶。
+        bind_session_defaults(
+            connectable,
+            statement_timeout_ms=settings.db_migration_statement_timeout_ms,
+            application_name="cwq-migrate",
         )
         with connectable.connect() as connection:
             _run(connection)

@@ -294,3 +294,29 @@ def test_restore_refuses_content_that_does_not_match_its_key(存储目录, monke
     with pytest.raises(ValueError):
         files_mod.restore_pool(bucket, "acct-backup",
                                {"invoices/batch_1.pdf": "a" * 64})
+
+
+def test_restore_拒绝逃出存储根的路径(存储目录, monkeypatch):
+    """清单里的路径必须落在存储根之内（2026-11-26）。
+
+    清单来自归档 header，而归档是可以被篡改的文件 —— 里面若写着
+    ``invoices/../../x`` 或 ``invoices//etc/x``，恢复就会往**存储根之外**
+    写文件（后者是 ``Path`` 拼接遇到绝对路径把左边丢掉）。实测两种都能落盘，
+    而以执行恢复的账号身份能写到哪，就是它能写到哪。
+
+    整批失败是对的：半份恢复比没有恢复更容易让人以为「已经好了」。
+    """
+    bucket = _FakeBucket()
+    _fake_oss(monkeypatch, bucket)
+    payload = b"pwned"
+    import hashlib
+    sha = hashlib.sha256(payload).hexdigest()
+    bucket.objects[files_mod.blob_key("acct-backup", sha)] = payload
+
+    for rel in ("invoices/../../escape.txt", "invoices//tmp/escape.txt",
+                "invoices", "docs/x.txt"):
+        with pytest.raises(ValueError):
+            files_mod.restore_pool(bucket, "acct-backup", {rel: sha})
+
+    # 一条都没写出去
+    assert not (存储目录.parent / "escape.txt").exists()

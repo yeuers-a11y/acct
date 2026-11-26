@@ -48,6 +48,7 @@ from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation
 
 from fastapi import Depends, File, HTTPException, UploadFile
+from sqlalchemy.exc import DBAPIError
 
 from app.sharedcard.ctx import Ctx, ctx_dep
 
@@ -163,6 +164,19 @@ def _decimal(value):
 
 def _fail(message, status=422):
     raise HTTPException(status, message)
+
+
+def _claim_conflict(exc: DBAPIError, message: str) -> None:
+    """占用冲突是库里的一条唯一约束（23505），把它翻成 409。
+
+    **只认这一种 sqlstate。** 批插入里任何一条数据库错误都会走到调用方的
+    ``except DBAPIError``：把语句超时、连不上库也报成「已被另一核对组占用」，
+    用户会去刷新重试，而真实原因一个字都没留下 —— 那是比 500 更坏的形态。
+    其它错误原样上抛，交给 ``app/main.py`` 的 DBAPIError 处理器。
+    """
+    if getattr(exc.orig, "sqlstate", None) != "23505":
+        raise exc
+    _fail(message, 409)
 
 
 def _detail(exc) -> str:
@@ -4640,6 +4654,8 @@ def _confirm(ctx: Ctx, card_id: int, payload: dict, model=None):
         ctx.data.insert_many(RECON_TABLE, records, book_id=bid)
     except HTTPException:
         _fail("所选银行交易或分录已被另一核对组占用；本次整组未写入，请刷新。", 409)
+    except DBAPIError as exc:
+        _claim_conflict(exc, "所选银行交易或分录已被另一核对组占用；本次整组未写入，请刷新。")
     ctx.audit_write("sharedcard_group_confirmed")
     # 把这一组原样交回页面：页面在确认之后**不再重拉整个工作台**
     # （那份 0.9 MB，一次往返一秒多），直接用这份打补丁。
@@ -4765,6 +4781,8 @@ def _top_up(ctx: Ctx, card_id: int, payload: dict, model: dict):
         ctx.data.insert_many(RECON_TABLE, claims, book_id=header["book_id"])
     except HTTPException:
         _fail("所选银行交易已被另一核对组占用；本次未写入，请刷新。", 409)
+    except DBAPIError as exc:
+        _claim_conflict(exc, "所选银行交易已被另一核对组占用；本次未写入，请刷新。")
     ctx.audit_write("sharedcard_group_topped_up")
     return {"id": group_id, "ok": True, "group": _group_view(updated)}
 

@@ -6,11 +6,69 @@ QueuePool 的默认值 —— 只有 ``pool_recycle`` 是新给的 300s，理由
 config.py 对应字段的注释里。
 """
 from collections.abc import Iterator
+import os
 
 from sqlalchemy import create_engine, event
+from sqlalchemy.engine import Engine
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
 from app.core.config import settings
+
+#: 连接上固定的会话参数。
+#:
+#: **为什么收成一个函数，而不是两条 ``@event.listens_for(engine, ...)``。**
+#: 迁移**不走应用的 engine** —— ``migrations/env.py`` 用
+#: ``engine_from_config`` 另建一个（``poolclass=NullPool``），模块级的监听器
+#: 挂不到它身上。于是迁移连接此前既没有 ``lock_timeout``，也没把会话时区钉成
+#: UTC。而迁移恰恰是最需要锁上限的那一方：``db_init.sql`` 每次重放都要
+#: ``ALTER TABLE entry`` 拿 ACCESS EXCLUSIVE，PostgreSQL 的锁队列又是 FIFO 的
+#: —— 迁移在队首等多久，后面所有对 entry 的查询（连 SELECT 也要
+#: AccessShareLock）就排多久。而发布的迁移跑在重启服务**之前**，旧进程还在
+#: 服务线上请求。
+#:
+#: 参数含义分三条：
+#:
+#: * ``TimeZone`` —— ``timestamptz`` 取回来带什么 tzinfo 完全由会话时区决定，
+#:   不钉的话生产机（``Asia/Shanghai``）读回的时间戳比库里存的晚 8 小时，
+#:   任何「拿时间戳和 ``utcnow()`` 比」的地方都会静默算错（TTL 清理、逾期、
+#:   是否已结账）。钉死之后账务口径与部署环境解耦。
+#: * ``lock_timeout`` —— 没有上限的话，一次行锁冲突就能把请求挂到天荒地老：
+#:   客户端早断了，服务端那个事务还占着连接与线程（2026-10-26 生产年度结转
+#:   挂死就是这么来的，最后 ``systemctl stop`` 都停不下来）。
+#:   15 秒：应用事务都在亚秒级，几十倍余量，又比回源的 30 秒短 —— 宁可快速
+#:   失败也不留挂死请求。
+#: * ``statement_timeout`` —— ``lock_timeout`` 只管「等锁」，一条自己不撞锁的
+#:   慢查询此前没有任何上限。见 ``config.db_statement_timeout_ms`` 的注释。
+#:
+#: ``application_name`` 让 ``pg_stat_activity`` 能按进程归因 —— 连接槽打满时
+#: 第一个要回答的问题是「这些连接是谁的」，没有它只能看到一堆空名字。
+#:
+#: **必须 commit。** PostgreSQL 的 ``SET`` 是**事务性**的：连接池归还连接时
+#: 做的正是 ``rollback()``，不提交的话这三条设置会随第一次归还一起消失，
+#: 表现为「每条连接只有第一次用是对的」、测试里时好时坏。
+def bind_session_defaults(
+    target: Engine,
+    *,
+    statement_timeout_ms: int,
+    application_name: str,
+) -> None:
+    pragmas = (
+        # set_config 而不是 ``SET``：``SET`` 是工具语句，不接受绑定参数，
+        # application_name 里一旦有引号或分号就得拼字符串（注入面）。
+        ("TimeZone", "UTC"),
+        ("lock_timeout", "15s"),
+        ("statement_timeout", str(int(statement_timeout_ms))),
+        ("application_name", application_name),
+    )
+
+    @event.listens_for(target, "connect")
+    def _apply(dbapi_conn, _record) -> None:  # noqa: ANN001
+        with dbapi_conn.cursor() as cur:
+            for name, value in pragmas:
+                cur.execute("SELECT set_config(%s, %s, false)", (name, value))
+        # 关键：SET 是事务性的，不提交就会随连接归还池时的 rollback 一起消失。
+        dbapi_conn.commit()
+
 
 engine = create_engine(
     settings.database_url,
@@ -26,75 +84,11 @@ engine = create_engine(
     future=True,
 )
 
-
-@event.listens_for(engine, "connect")
-def _pin_session_timezone(dbapi_conn, _record) -> None:
-    """把每条连接的会话时区钉死成 UTC。
-
-    PostgreSQL 的 ``TimeZone`` GUC 决定 ``timestamptz`` 取回来时带什么
-    tzinfo：**同一个时刻，写进去的时候不带偏置，读回来带什么完全由会话时区
-    决定**。默认取自服务器配置，而服务器之间并不一致 ——
-
-      · 生产机 110.42.44.53 实测是 ``Asia/Shanghai``
-      · GitHub 的 ``postgres:16`` 服务容器是 ``Etc/UTC``
-      · 字面量恰好是 ``UTC`` 时 psycopg 交出 ``datetime.timezone.utc``
-
-    于是不钉的话，应用读回的每个时间戳都可能带 +08:00，而库里存的是同一瞬间。
-    任何「拿库里时间戳和 ``utcnow()`` 比」的地方都会差 8 小时 —— TTL 清理、
-    「是否逾期」「是否已结账」这类判断都会算错，而且是静默算错。
-
-    钉死之后无论服务器怎么配都返回 UTC，账务口径与部署环境解耦。
-
-    这里只挂应用引擎：``ALTER ROLE`` / ``ALTER DATABASE`` 那条路要写进部署步骤，
-    换个连接串或者换个 PG 实例就失效了；而「应用自己保证读回来的时间戳是 UTC」
-    是这条不变量本来就该成立的地方。
-
-    **必须 commit，否则这条 SET 活不过第一次归还连接池。**
-    PostgreSQL 里 ``SET`` 是**事务性**的：它在事务里执行、随那个事务一起
-    提交或**回滚**。而连接池归还连接时做的正是 ``rollback()`` ——
-    于是连接上那句 ``SET TIME ZONE 'UTC'`` 被撤销，时区打回服务器默认
-    （本机是 ``Etc/UTC``，生产机实测是 ``Asia/Shanghai``）。
-
-    后果不是「时区不准」这么轻：**每条连接只有第一次用是对的**，
-    之后复用的时间戳全带服务器本地时区 —— 正好是这段注释想防的那件事，
-    而且它只在连接被复用之后才发作，测试里表现为**时好时坏**
-    （2026-10-22 在清理测试库时暴露：同一条用例，连接是新的就绿、
-    复用的就红，报 ``Etc/UTC != timezone.utc``）。
-
-    ``commit()`` 之后这条 SET 落到了「会话级已提交」的状态，
-    后续任何 ``rollback()`` 都撤销不了它 —— 这才是「钉死」。
-    """
-    with dbapi_conn.cursor() as cur:
-        cur.execute("SET TIME ZONE 'UTC'")
-    # 关键：SET 是事务性的，不提交就会随连接归还池时的 rollback 一起消失。
-    dbapi_conn.commit()
-
-
-@event.listens_for(engine, "connect")
-def _bound_lock_wait(dbapi_conn, _record) -> None:
-    """给每条连接设一把「等锁上限」。
-
-    **没有上限，一次锁冲突就能把请求挂到天荒地老。**
-
-    PostgreSQL 的 ``lock_timeout`` 默认是 0（无限等），本项目也从没改过它。
-    于是只要两个事务撞上同一行锁，后来的那个就在 ``SELECT ... FOR UPDATE``
-    上一直等下去 —— 客户端早就超时断开了（回源 30 秒 → 499），
-    **服务端那个请求还留在原地**：连接占着、worker 线程占着、事务不结束。
-
-    2026-10-26 生产上就是这么挂的（紫欣工贸账套 11，2025 → 2026 年度结转）：
-    每重试一次就叠一个挂死的请求，后一个把前一个堵死，
-    最后连 ``systemctl stop`` 都停不下来（uvicorn 要等在途请求，
-    90 秒后 SIGKILL 才把那一堆事务连锅端）。
-
-    15 秒：应用自己的事务都在亚秒级（实测一次年度结转 0.3 秒），
-    15 秒是几十倍余量；它又比回源的 30 秒短 —— 宁可让请求**快速失败**
-    （用户看到一句报错），也不要留一个挂死的请求在生产上耗连接、耗线程。
-    """
-    with dbapi_conn.cursor() as cur:
-        cur.execute("SET lock_timeout = '15s'")
-    # 与上面 SET TIME ZONE 同一个道理：SET 是**事务性**的，
-    # 不提交就随连接归还池时的 rollback 一起消失。
-    dbapi_conn.commit()
+bind_session_defaults(
+    engine,
+    statement_timeout_ms=settings.db_statement_timeout_ms,
+    application_name=f"cwq-api[{os.getpid()}]",
+)
 
 
 SessionLocal = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False, class_=Session)

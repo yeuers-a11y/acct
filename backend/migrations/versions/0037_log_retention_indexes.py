@@ -35,6 +35,19 @@ Create Date: 2026-10-25
 **为什么不用「先删后建」**：``CREATE INDEX`` 在 PostgreSQL 里不阻塞并发写
 （读会等一会儿），而这套表上可能有正在进行的备份与审计写入。加索引是安全的那一侧。
 
+> **2026-11-26 更正：上面这句写反了。** 普通 ``CREATE INDEX`` 取的是
+> ``SHARE`` 锁 —— **挡写、不挡读**（不阻塞 ``SELECT``，阻塞
+> ``INSERT/UPDATE/DELETE``）。而 ``audit_log`` 每一笔业务写都会落一行，
+> 所以「建索引期间所有写被挡住」= 整个应用的写路径一起停。当时据此定的
+> 「全链都用阻塞式建索引」是个错误前提。
+>
+> 真正不阻塞并发写的写法是 ``CREATE INDEX CONCURRENTLY``，但它不能在事务里
+> 跑，而本仓有两条迁移入口：``deploy.sh`` 走 ``alembic upgrade head``
+> （可以用 ``autocommit_block()``），``schema_version.upgrade_to_head`` 把
+> 连接包在外部事务里（用不了）。所以**迁移里一律写普通 ``CREATE INDEX``**，
+> 靠 ``migrations/env.py`` 给它挂上 ``lock_timeout`` 来保证「拿不到锁就快速
+> 失败」，而不是「挂住全表」。今后在大表上建索引之前，先按维护窗口排期。
+
 **降级**：删掉索引。数据一行不动 —— 少了索引只是清理变慢（全表扫），
 不会让任何记录凭空消失。
 """

@@ -61,7 +61,8 @@ class PeriodicRule(Base, TimestampMixin):
         # 台账要用 (book_id, rule_id) 复合外键指向规则，所以先有同形状的唯一键：
         # 账套表之间的外键必须同时含 book_id，否则 A 账套的台账能引用 B 账套的规则。
         UniqueConstraint("book_id", "id", name="uq_periodic_rule_book_id"),
-        Index("ix_periodic_rule_book", "book_id"),
+        # 原来的 ``ix_periodic_rule_book (book_id)`` 在迁移 0065 删掉了：
+        # 它是上面两条唯一键的最左列，单列查询走唯一索引的等值前缀即可。
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
@@ -124,7 +125,8 @@ class PeriodicAmortPlan(Base, TimestampMixin):
     __table_args__ = (
         UniqueConstraint("book_id", "name", name="uq_periodic_amort_plan_book_name"),
         UniqueConstraint("book_id", "id", name="uq_periodic_amort_plan_book_id"),
-        Index("ix_periodic_amort_plan_book", "book_id"),
+        # 原来的 ``ix_periodic_amort_plan_book (book_id)`` 在迁移 0065 删掉了
+        # （同上：唯一键的最左列已经覆盖）。
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)

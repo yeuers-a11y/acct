@@ -357,6 +357,7 @@ def detail_ledger(
     to_subject_id: int | None = None,
     *,
     eng: LedgerEngine | None = None,
+    subjects: list[Subject] | None = None,
 ) -> dict:
     """明细账：末级逐笔展示；父级按科目树汇总并展开所选子科目范围。
 
@@ -366,6 +367,11 @@ def detail_ledger(
     ``eng`` 是给**整册导出**用的：一册几十个一级科目，逐个科目重建引擎
     就把期初聚合白算 N 遍 —— 传同一个实例进来，算过的不再算
     （引擎是单次请求内的只读计算器，理由见 ``app.ledger.engine``）。
+
+    ``subjects`` 是给**同一请求里已经读过这张科目表**的调用方用的
+    （共享卡的 ``detail_ledger_read`` 按科目编码循环调用，每个编码都要
+    整张科目表；不传就是每个编码多读一遍 1,400 行的表）。传进来的必须是
+    **同账套、止期所在年度**的那张表 —— 与这里默认查的是同一张。
     """
     # 科目表每个年度各有一份 —— 明细账看的是**区间所在年度**的那张表。
     year = to_period.year
@@ -386,7 +392,7 @@ def detail_ledger(
     for period in periods:
         first_period_by_year.setdefault(period.year, period)
 
-    all_subjects = subject_tree(db, book_id, year)
+    all_subjects = subjects if subjects is not None else subject_tree(db, book_id, year)
     children: dict[int, list[Subject]] = defaultdict(list)
     by_id = {s.id: s for s in all_subjects}
     for child in all_subjects:

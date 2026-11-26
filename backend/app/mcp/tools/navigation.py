@@ -63,7 +63,7 @@ from app.mcp.tools.base import (
     paging_block,
     require_book,
 )
-from app.models import Period, ReportTemplate, Voucher
+from app.models import Period, ReportTemplate, Subject, Voucher
 
 #: 方向的中文别名。agent 有时给「借方」「贷方」，收下它们比回一句
 #: 「参数不合法」有用 —— 它要的只是把那一边筛出来。
@@ -507,19 +507,30 @@ def accounting_context(ctx: Context, book_id: BookId) -> AccountingContextResult
     # locked_periods），agent 对着看会以为它们是两回事。
     progress = {row["year"]: row
                 for row in _year_progress(db, [book_id]).get(book_id, [])}
+    # 各年度的科目数：**一次分组计数**，口径与 ``subjects_of`` 一致
+    # （含停用科目 —— 它默认就不过滤 active）。
+    counts: dict[int, int] = dict(db.execute(
+        select(Subject.year, func.count(Subject.id))
+        .where(Subject.book_id == book_id, Subject.year.in_(years))
+        .group_by(Subject.year)
+    ).all()) if years else {}
     year_rows: list[dict[str, Any]] = []
     # **按年度升序** —— 与 list_books 的 years[] 同一顺序（同一份实现算的，
     # 方向也要一样）：两个工具给同一组年度、方向相反，agent 对着看会以为
     # 数据对不上。
     for year in sorted(years):
-        subjects = subjects_of(db, book_id, year)
         row = dict(progress.get(year) or {
             "year": year, "total": 0, "closed": 0, "vouchers": 0,
             "carried": False,
         })
         # 本工具额外多给一个科目数 —— agent 判断「这一年的账能不能查」
         # 需要知道这一年的科目表里有多少个科目。
-        row["subject_count"] = len(subjects)
+        #
+        # **一次分组计数，不是每年整表加载。** 原来每一年都
+        # ``subjects_of`` 一遍，只为取长度：一本 5 个年度的账要实例化
+        # ≈ 5,800 个 ORM 对象来数几个整数。口径不变 —— 同样含停用科目
+        # （``subjects_of`` 默认 ``include_inactive=True``）。
+        row["subject_count"] = counts.get(year, 0)
         year_rows.append(row)
 
     current_year = current_accounting_year(db, book)

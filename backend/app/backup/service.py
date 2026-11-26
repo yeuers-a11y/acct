@@ -78,7 +78,12 @@ class RunResult:
 
 def _book_label(book: Optional[Book]) -> str:
     if book is None:
-        return "系统数据（用户、授权、参数、全局基线）"
+        # **标签必须与制品里的东西一致。** 这一份里有用户、系统参数、全局
+        # 打印/报表基线，但**没有** ``sys_user_book``：那张表的 ``book_id``
+        # 是 NOT NULL，系统级按 ``book_id IS NULL`` 取，恒为 0 行 —— 账套
+        # 授权是随各账套的归档一起备份的。从前这里写着「授权」，于是单独恢复
+        # 系统级制品会得到「账套都在、没人有权限」的库，而且不报任何错。
+        return "系统数据（用户、系统参数、全局基线）"
     return f"{book.company_name} / {book.name}"
 
 
@@ -286,6 +291,12 @@ def _run_backup_with_bucket(db: Session, cfg: dict, bucket, *, actor=None,
             # 而它看上去跟好的一样。原件传失败（网络、权限、桶不通）时，
             # 这一整个目标判失败，不产出快照。
             sources = files_mod.collect(db, scope, book_id)
+            # **收完清单就把只读事务结束掉。** 下一步是往 OSS 传原件 ——
+            # 首次大备份按分钟计，这期间连接会一直 idle in transaction：
+            # 占着该 worker 的池名额，还持着快照 xmin，让 VACUUM 清不掉
+            # 这之后删掉的死行（审计清理、凭证删除都在删行）。
+            # 快照导出走的是另开的 REPEATABLE READ 连接，不依赖这个事务。
+            db.commit()
             manifest, file_stats = files_mod.upload_pool(bucket, cfg["prefix"], sources)
             stats = export_mod.export_scope(
                 db, scope=scope, book_id=book_id, book_label=label,

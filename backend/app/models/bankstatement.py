@@ -118,7 +118,9 @@ class BankStatement(Base, TimestampMixin):
             "book_id", "account_subject_id", "period_start", "period_end",
             name="uq_bank_statement_book_subject_period",
         ),
-        Index("ix_bank_statement_book_subject", "book_id", "account_subject_id"),
+        # 原来的 ``ix_bank_statement_book_subject (book_id, account_subject_id)``
+        # 在迁移 0065 删掉了：它是上面那条唯一约束的**最左两列**，规划器用
+        # 唯一索引就够了，留着只是多维护一棵 btree。
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -165,6 +167,13 @@ class BankStatementRow(Base, TimestampMixin):
         # 制证候选走这条：同账套 + 状态。
         Index("ix_bank_statement_row_status", "book_id", "status"),
         Index("ix_bank_statement_row_statement", "statement_id", "seq"),
+        # **三个外键列各一条索引**（迁移 0065）。它们都是 ``ON DELETE SET
+        # NULL``：删一张凭证 / 一张发票记录时，PostgreSQL 要反过来找「谁引用
+        # 了我」—— 没有索引就是全表扫。对账单行现在是千行量级，但每张凭证
+        # 删除都扫一遍，而凭证删除是日常操作。
+        Index("ix_bank_statement_row_matched_voucher", "matched_voucher_id"),
+        Index("ix_bank_statement_row_matched_invoice", "matched_invoice_record_id"),
+        Index("ix_bank_statement_row_review_voucher", "review_voucher_id"),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
