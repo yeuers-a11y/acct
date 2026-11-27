@@ -162,8 +162,9 @@
 
 .sc-card {
   background: var(--cwq-chrome-bg, #fff);
-  border: 1px solid var(--cwq-border, #e4e7ed);
-  border-radius: 8px;
+  border: 1px solid var(--cwq-border, #dfe4ee);
+  border-radius: var(--cwq-radius-md, 10px);
+  box-shadow: var(--cwq-shadow-sm);
   overflow: hidden;
 }
 

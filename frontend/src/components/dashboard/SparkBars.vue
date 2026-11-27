@@ -112,12 +112,14 @@ const hoverBar = computed(() => (hover.value === null ? null : bars.value[hover.
   /* 浮层贴在柱区**右边**：迷你柱在 Hero 卡片最下面，上面就是大数字与
      净利率，往上冒会盖住那些字；右边本来就是空白。 */
   position: absolute; left: calc(100% + 10px); top: 0;
-  white-space: nowrap; padding: 6px 9px;
-  background: #fff; border: 1px solid #e8edf3; border-radius: 7px;
+  white-space: nowrap; padding: 7px 10px;
+  background: #fff;
+  border: 1px solid #e8edf3;
+  border-radius: 9px;
   box-shadow: 0 8px 24px rgba(27, 44, 72, .12);
   pointer-events: none; font-size: 11.5px; z-index: 3;
 }
-.tip-head { font-size: 11px; color: #728094; margin-bottom: 2px; }
+.tip-head { font-size: 11px; font-weight: 600; color: #728094; margin-bottom: 2px; }
 .tip-row { display: flex; align-items: center; gap: 6px; }
 /* 利润：红是盈、绿是亏（与柱子的分色一致） */
 .tip-row strong { font-weight: 600; font-variant-numeric: tabular-nums; }

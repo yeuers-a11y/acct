@@ -1,118 +1,157 @@
 <template>
   <div class="login-page">
-    <div class="login-box">
-      <h1>财务记账系统</h1>
-      <p class="muted">多账套 · 凭证 · 账簿 · 报表</p>
-
-      <!-- ------------------------------------------------ 二次验证：等邮件 -->
-      <!-- v-if 而不是 v-else 的一层：二次验证进行中时，登录表单整个收起 ——
-           留着它等于让人在「等邮件」的半路上又点一次登录（那会再造一个
-           挑战、把上一封邮件作废）。
-
-           这一屏整个是左对齐的：**卡片上方的标题与副标题本来就是左对齐的**，
-           原来这一屏却是整段居中（.mfa-box{text-align:center}）——
-           同一张卡片里两套对齐，看起来就是散的。标题、邮箱、步骤、过期提示、
-           两个按钮、退出链接现在共用同一条左边缘。 -->
-      <div v-if="store.mfa" class="mfa-box">
-        <div class="mfa-title">
-          <span class="mfa-badge"><el-icon><Message /></el-icon></span>
-          <h2>请查收验证邮件</h2>
+    <div class="login-shell">
+      <aside class="login-brand" aria-hidden="true">
+        <div class="brand-grid-bg" />
+        <div class="brand-top">
+          <div class="brand-mark">
+            <svg viewBox="0 0 32 32" fill="none" xmlns="http://www.w3.org/2000/svg">
+              <rect x="4" y="4" width="24" height="24" rx="6" stroke="currentColor" stroke-width="2" stroke-opacity="0.9" />
+              <path d="M10 12H22M10 17H18M10 22H15" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+              <circle cx="21" cy="20" r="2.5" fill="#2563EB" />
+            </svg>
+          </div>
+          <span class="brand-pill">多账套财务平台</span>
         </div>
 
-        <!-- 收件地址单独占一行：它是这一屏最该被一眼看到的东西，
-             埋在句子中间既扫不出来，也读不成一个地址。 -->
-        <div class="mfa-mail">
-          <span class="mfa-mail-label">验证链接已发送到</span>
-          <span class="mfa-mail-addr">{{ store.mfa.emailHint || '通知邮箱' }}</span>
+        <div class="brand-hero">
+          <h1>财务记账系统</h1>
+          <p class="brand-sub">多账套 · 凭证 · 账簿 · 报表</p>
         </div>
 
-        <!-- 编号是**顺序**不是并列：先收信、再回本页，两件事有先后，
-             所以这里编号是对的（并列的操作才不该编号）。 -->
-        <ol class="mfa-steps">
-          <li v-for="(step, i) in MFA_STEPS" :key="step">
-            <span class="mfa-step-n">{{ i + 1 }}</span>
-            <span class="mfa-step-text">{{ step }}</span>
+        <ul class="brand-points">
+          <li>
+            <span class="point-dot" />
+            <div>
+              <strong>多账套独立核算</strong>
+              <span>启用期间、科目体系与期末结账隔离清晰</span>
+            </div>
           </li>
-        </ol>
+          <li>
+            <span class="point-dot" />
+            <div>
+              <strong>凭证账表实时联动</strong>
+              <span>填制、明细账、科目余额与报表同源一致</span>
+            </div>
+          </li>
+          <li>
+            <span class="point-dot" />
+            <div>
+              <strong>严谨试算与审计留痕</strong>
+              <span>金额逐位落格校验，关键操作全程可追溯</span>
+            </div>
+          </li>
+        </ul>
 
-        <p class="mfa-expire" :class="{ warn: mfaLeft <= 60 }">
-          <el-icon><Clock /></el-icon>
-          <span>验证链接 {{ mfaLeft }} 秒后过期</span>
-        </p>
+        <div class="brand-foot">财务记账系统</div>
+      </aside>
 
-        <div class="mfa-actions">
-          <el-button type="primary" size="large"
-                     :loading="polling" @click="submitPoll">
-            我已验证
-          </el-button>
-          <el-button size="large"
-                     :disabled="resendWait > 0" :loading="resending" @click="submitResend">
-            {{ resendWait > 0 ? `重新发送（${resendWait} 秒后可用）` : '重新发送' }}
+      <div class="login-box">
+        <div class="login-mobile-brand">
+          <span class="mobile-mark">账</span>
+          <div>
+            <div class="mobile-title">财务记账系统</div>
+            <div class="mobile-sub">多账套 · 凭证 · 账簿 · 报表</div>
+          </div>
+        </div>
+
+        <!-- ------------------------------------------------ 二次验证：等邮件 -->
+        <!-- v-if 而不是 v-else 的一层：二次验证进行中时，登录表单整个收起 -->
+        <div v-if="store.mfa" class="mfa-box">
+          <div class="mfa-title">
+            <span class="mfa-badge"><el-icon><Message /></el-icon></span>
+            <div>
+              <h2>请查收验证邮件</h2>
+              <p class="mfa-sub">完成邮箱确认后即可进入工作台</p>
+            </div>
+          </div>
+
+          <div class="mfa-mail">
+            <span class="mfa-mail-label">验证链接已发送到</span>
+            <span class="mfa-mail-addr">{{ store.mfa.emailHint || '通知邮箱' }}</span>
+          </div>
+
+          <ol class="mfa-steps">
+            <li v-for="(step, i) in MFA_STEPS" :key="step">
+              <span class="mfa-step-n">{{ i + 1 }}</span>
+              <span class="mfa-step-text">{{ step }}</span>
+            </li>
+          </ol>
+
+          <p class="mfa-expire" :class="{ warn: mfaLeft <= 60 }">
+            <el-icon><Clock /></el-icon>
+            <span>验证链接 {{ mfaLeft }} 秒后过期</span>
+          </p>
+
+          <div class="mfa-actions">
+            <el-button type="primary" size="large"
+                       :loading="polling" @click="submitPoll">
+              我已验证
+            </el-button>
+            <el-button size="large"
+                       :disabled="resendWait > 0" :loading="resending" @click="submitResend">
+              {{ resendWait > 0 ? `重新发送（${resendWait} 秒后可用）` : '重新发送' }}
+            </el-button>
+          </div>
+
+          <el-button link type="info" class="exit-btn" @click="backToLogin">
+            退出，重新登录
           </el-button>
         </div>
 
-        <el-button link type="info" class="exit-btn" @click="backToLogin">
-          退出，重新登录
-        </el-button>
+        <template v-else>
+          <div class="auth-header">
+            <h2>{{ tab === 'register' ? '注册工作台账号' : '欢迎回来' }}</h2>
+            <p class="auth-desc">{{ tab === 'register' ? '提交手机号与密码后请联系管理员分配账套' : '请登录您的财务账号继续处理账务' }}</p>
+          </div>
+
+          <el-tabs v-model="tab" stretch :class="{ 'tabs-single': !gate.showTabs }">
+            <!-- ------------------------------------------------ 登录 -->
+            <el-tab-pane label="登录" name="login">
+              <el-form class="auth-form" @submit.prevent="submitLogin">
+                <el-form-item>
+                  <label class="field-label">账号</label>
+                  <el-input v-model="username" placeholder="请输入账号" size="large" @keyup.enter="submitLogin" />
+                </el-form-item>
+                <el-form-item>
+                  <label class="field-label">密码</label>
+                  <el-input v-model="password" type="password" placeholder="请输入密码" size="large"
+                            show-password @keyup.enter="submitLogin" />
+                </el-form-item>
+                <el-button type="primary" size="large" class="submit-btn" :loading="busy" @click="submitLogin">
+                  登录系统
+                </el-button>
+              </el-form>
+              <p v-if="isDev" class="hint muted">演示账号 admin / 123456</p>
+            </el-tab-pane>
+
+            <!-- ------------------------------------------------ 注册 -->
+            <!-- v-if 而不是只藏页签：管理员关掉自助注册后，页签栏里那个「注册」必须整个消失 -->
+            <el-tab-pane v-if="gate.showRegister" label="注册" name="register">
+              <el-form class="auth-form" @submit.prevent="submitRegister">
+                <el-form-item>
+                  <label class="field-label">手机号</label>
+                  <el-input v-model="reg.username" placeholder="手机号（11 位）"
+                            size="large" @keyup.enter="submitRegister" />
+                </el-form-item>
+                <el-form-item>
+                  <label class="field-label">设置密码</label>
+                  <el-input v-model="reg.password" type="password" placeholder="密码"
+                            size="large" show-password @keyup.enter="submitRegister" />
+                </el-form-item>
+                <el-form-item>
+                  <label class="field-label">确认密码</label>
+                  <el-input v-model="reg.confirm" type="password" placeholder="再输一次密码"
+                            size="large" show-password @keyup.enter="submitRegister" />
+                </el-form-item>
+                <el-button type="primary" size="large" class="submit-btn" :loading="busy" @click="submitRegister">
+                  提交注册
+                </el-button>
+              </el-form>
+            </el-tab-pane>
+          </el-tabs>
+        </template>
       </div>
-
-      <el-tabs v-else v-model="tab" stretch :class="{ 'tabs-single': !gate.showTabs }">
-        <!-- ------------------------------------------------ 登录 -->
-        <el-tab-pane label="登录" name="login">
-          <el-form @submit.prevent="submitLogin">
-            <el-form-item>
-              <el-input v-model="username" placeholder="账号" size="large" @keyup.enter="submitLogin" />
-            </el-form-item>
-            <el-form-item>
-              <el-input v-model="password" type="password" placeholder="密码" size="large"
-                        show-password @keyup.enter="submitLogin" />
-            </el-form-item>
-            <el-button type="primary" size="large" style="width: 100%" :loading="busy" @click="submitLogin">
-              登录
-            </el-button>
-          </el-form>
-          <!-- 演示账号提示**只在开发构建里出现**。
-               它原先是无条件渲染的，于是生产站点 acct.xins.live 的登录页
-               公开写着「演示账号 admin / 123456」——等于替攻击者
-               念出管理员用户名，还顺带告诉他们这个站点的口令强度
-               就是六个数字。import.meta.env.DEV 由 vite 在
-               `vite build`（生产构建）时置为 false。
-
-               实测（构建后查 dist）：`isDev` 这个标识符被完全折掉，
-               产物里是 `username:""`，即预填也没有了；而那段提示文字
-               **仍然留在 chunk 里** —— vue 的模板编译把 `v-if` 编成
-               条件表达式，terser 不会把这个常量假分支删掉。
-               它不会被渲染（运行时恒为 false），但「产物里搜不到
-               演示口令」这句话是不成立的，别据它下结论。要连字面量
-               一起消失，得把提示文字挪出组件（例如放进 .env.local
-               之类的构建期变量），那是另一件事。 -->
-          <p v-if="isDev" class="hint muted">演示账号 admin / 123456</p>
-        </el-tab-pane>
-
-        <!-- ------------------------------------------------ 注册 -->
-        <!-- v-if 而不是只藏页签：管理员关掉自助注册后，页签栏里那个「注册」
-             必须整个消失，而不是留在那儿让人点了撞 403。判定见
-             utils/registration.js，后端闸门在 /api/auth/register。 -->
-        <el-tab-pane v-if="gate.showRegister" label="注册" name="register">
-          <el-form @submit.prevent="submitRegister">
-            <el-form-item>
-              <el-input v-model="reg.username" placeholder="手机号（11 位）"
-                        size="large" @keyup.enter="submitRegister" />
-            </el-form-item>
-            <el-form-item>
-              <el-input v-model="reg.password" type="password" placeholder="密码"
-                        size="large" show-password @keyup.enter="submitRegister" />
-            </el-form-item>
-            <el-form-item>
-              <el-input v-model="reg.confirm" type="password" placeholder="再输一次密码"
-                        size="large" show-password @keyup.enter="submitRegister" />
-            </el-form-item>
-            <el-button type="primary" size="large" style="width: 100%" :loading="busy" @click="submitRegister">
-              注册
-            </el-button>
-          </el-form>
-        </el-tab-pane>
-      </el-tabs>
     </div>
   </div>
 </template>
@@ -317,99 +356,291 @@ onMounted(async () => {
 
 <style scoped>
 .login-page {
-  height: 100vh; display: flex; align-items: center; justify-content: center;
+  min-height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px 16px;
   background: linear-gradient(135deg, #eef2ff, #f8fafc 60%, #ecfdf5);
 }
-.login-box {
-  width: 380px;
-  /* 窄屏（375/360 的手机）上固定 380px 会横向溢出，页面被推出可视区。
-     宽度上限跟着视口走，宽屏下仍然就是 380px。 */
+
+.login-shell {
+  display: flex;
+  width: 860px;
   max-width: calc(100vw - 32px);
-  background: #fff; padding: 32px; border-radius: 10px;
-  box-shadow: 0 12px 40px rgba(15, 23, 42, .08);
+  min-height: 500px;
+  background: #fff;
+  border: 1px solid var(--cwq-border, #e4e7ed);
+  border-radius: 18px;
+  overflow: hidden;
+  box-shadow: 0 20px 52px -14px rgba(15, 23, 42, .12),
+    0 4px 14px -4px rgba(15, 23, 42, .05);
 }
-h1 { font-size: 22px; margin: 0 0 4px; }
-p { margin: 0 0 12px; font-size: 13px; }
-.hint { text-align: center; font-size: 12px; margin: 12px 0 0; line-height: 1.6; }
 
-/* ---- 二次验证：等邮件那一屏 ------------------------------------------------
-   三件事，一件一件说清楚：
+/* ── 左侧浅色品牌区（原版配色） ────────────────────────────────────────── */
+.login-brand {
+  position: relative;
+  flex: 0 0 360px;
+  display: flex;
+  flex-direction: column;
+  padding: 36px 32px 28px;
+  color: var(--cwq-chrome-strong, #1f2733);
+  background: linear-gradient(160deg, #eff4ff 0%, #f8fafc 60%, #ecfdf5 100%);
+  border-right: 1px solid var(--cwq-border, #e4e7ed);
+  overflow: hidden;
+}
 
-   1. **左对齐**。原来这一屏整段居中（text-align:center），而卡片上方的
-      标题与副标题是左对齐的 —— 同一张卡片里两套对齐，看着就是散的。
-      现在整屏共用同一条左边缘。
+.brand-grid-bg {
+  position: absolute;
+  inset: 0;
+  background-image:
+    linear-gradient(rgba(37, 99, 235, 0.04) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(37, 99, 235, 0.04) 1px, transparent 1px);
+  background-size: 32px 32px;
+  mask-image: linear-gradient(180deg, rgba(0, 0, 0, 0.7), transparent 92%);
+  pointer-events: none;
+}
 
-   2. **两个按钮等宽**。Element Plus 有 `.el-button + .el-button{margin-left:12px}`，
-      而原来两个按钮都写死 `style="width:100%"`：第二个因此被整体右推 12px，
-      左边缘对不齐（生产实测 452 vs 464，就是差这 12px）。现在改成 flex 列 +
-      stretch，宽度由容器决定，并把那条 margin 归零 —— 内联样式也一并撤掉，
-      免得下次改样式又忘了这条规则。
+.brand-top {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
 
-   3. **间隔用同一条节奏**。标题、邮箱、步骤、过期提示、按钮组之间统一
-      14px，按钮之间 10px，不再是 10/14/18 随手写的。 */
+.brand-mark {
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  border-radius: 10px;
+  background: #fff;
+  border: 1px solid #dbe6fe;
+  color: #2563eb;
+  box-shadow: 0 2px 6px rgba(37, 99, 235, .08);
+}
+.brand-mark svg { width: 22px; height: 22px; }
+
+.brand-pill {
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: #fff;
+  border: 1px solid #dbe6fe;
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.03em;
+  color: #2563eb;
+}
+
+.brand-hero {
+  position: relative;
+  margin-top: 34px;
+}
+
+.brand-hero h1 {
+  margin: 0;
+  font-size: 26px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: var(--cwq-chrome-strong, #1f2733);
+}
+
+.brand-sub {
+  margin: 8px 0 0;
+  font-size: 13px;
+  letter-spacing: 0.06em;
+  color: var(--cwq-chrome-text, #5b6472);
+}
+
+.brand-points {
+  position: relative;
+  margin: auto 0 0;
+  padding: 28px 0 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.brand-points li {
+  display: flex;
+  align-items: flex-start;
+  gap: 11px;
+}
+
+.point-dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  margin-top: 6px;
+  border-radius: 50%;
+  background: #2563eb;
+  box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.14);
+}
+
+.brand-points strong {
+  display: block;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--cwq-chrome-strong, #1f2733);
+}
+
+.brand-points span {
+  display: block;
+  margin-top: 2px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--cwq-chrome-text, #5b6472);
+}
+
+.brand-foot {
+  position: relative;
+  margin-top: 28px;
+  padding-top: 16px;
+  border-top: 1px solid var(--cwq-border, #e4e7ed);
+  font-size: 11px;
+  letter-spacing: 0.06em;
+  color: var(--cwq-muted, #909399);
+}
+
+/* ── 右侧表单区 ──────────────────────────────────────────────────────────── */
+.login-box {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  padding: 40px 44px;
+  background: #fff;
+}
+
+.login-mobile-brand {
+  display: none;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 22px;
+}
+
+.mobile-mark {
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+  background: #eff4fd;
+  color: #2563eb;
+  font-weight: 700;
+  font-size: 15px;
+}
+
+.mobile-title { font-size: 17px; font-weight: 700; color: var(--cwq-chrome-strong, #1f2733); }
+.mobile-sub { font-size: 12px; color: var(--cwq-muted, #909399); }
+
+.auth-header { margin-bottom: 22px; }
+.auth-header h2 {
+  margin: 0;
+  font-size: 21px;
+  font-weight: 700;
+  letter-spacing: -0.015em;
+  color: var(--cwq-chrome-strong, #1f2733);
+}
+.auth-desc {
+  margin: 6px 0 0;
+  font-size: 13px;
+  color: var(--cwq-muted, #909399);
+}
+
+.auth-form :deep(.el-form-item) { margin-bottom: 16px; }
+.auth-form :deep(.el-form-item__content) { display: block; }
+.field-label {
+  display: block;
+  margin-bottom: 6px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--cwq-chrome-text, #5b6472);
+}
+
+.submit-btn {
+  width: 100%;
+  height: 42px;
+  margin-top: 6px;
+  font-size: 14.5px;
+  font-weight: 600;
+  border-radius: 9px;
+}
+
+.hint {
+  text-align: center;
+  font-size: 12px;
+  margin: 14px 0 0;
+  line-height: 1.6;
+}
+
+/* ---- 二次验证：等邮件那一屏 ------------------------------------------------ */
 .mfa-box {
   display: flex;
   flex-direction: column;
   align-items: stretch;
   gap: 14px;
-  margin-top: 18px;
-  padding-top: 18px;
-  border-top: 1px solid var(--cwq-border);
   text-align: left;
 }
-/* 比 Element Plus 的 `.el-button + .el-button`（0,2,0）更specific，
-   所以不用赌样式的注入顺序。 */
 .mfa-box :deep(.el-button + .el-button) { margin-left: 0; }
 
-.mfa-title { display: flex; align-items: center; gap: 10px; }
-.mfa-title h2 { font-size: 16px; font-weight: 600; margin: 0; }
+.mfa-title { display: flex; align-items: center; gap: 12px; }
+.mfa-title h2 { font-size: 18px; font-weight: 650; margin: 0; color: var(--cwq-chrome-strong, #1f2733); }
+.mfa-sub { margin: 2px 0 0; font-size: 12.5px; color: var(--cwq-muted, #909399); }
 .mfa-badge {
   flex: none;
-  width: 32px; height: 32px;
+  width: 38px; height: 38px;
   display: inline-flex; align-items: center; justify-content: center;
-  border-radius: 8px;
+  border-radius: 10px;
   background: #eff6ff;
   color: var(--el-color-primary);
-  font-size: 17px;
+  font-size: 18px;
 }
 
-/* 收件地址：标签在上、地址在下，与全局 .card 同一套 6px 圆角与 1px 边。 */
 .mfa-mail {
-  display: flex; flex-direction: column; gap: 2px;
-  padding: 10px 12px;
+  display: flex; flex-direction: column; gap: 3px;
+  padding: 12px 14px;
   background: #f8fafc;
-  border: 1px solid var(--cwq-border);
-  border-radius: 6px;
+  border: 1px solid var(--cwq-border, #e4e7ed);
+  border-radius: 9px;
 }
-.mfa-mail-label { font-size: 12px; color: var(--cwq-muted); }
-.mfa-mail-addr { font-size: 14px; font-weight: 600; color: var(--cwq-text); }
+.mfa-mail-label { font-size: 12px; color: var(--cwq-muted, #909399); }
+.mfa-mail-addr { font-size: 14px; font-weight: 600; color: var(--cwq-text, #303133); }
 
-.mfa-steps { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 8px; }
-.mfa-steps li { display: flex; align-items: flex-start; gap: 8px; font-size: 13px; line-height: 1.7; color: #606266; }
+.mfa-steps { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 9px; }
+.mfa-steps li { display: flex; align-items: flex-start; gap: 9px; font-size: 13px; line-height: 1.65; color: #606266; }
 .mfa-step-n {
   flex: none;
-  width: 16px; height: 16px; margin-top: 3px;
+  width: 18px; height: 18px; margin-top: 2px;
   border-radius: 50%;
-  background: #eff6ff; color: var(--el-color-primary);
-  font-size: 11px; font-weight: 600; line-height: 16px; text-align: center;
+  background: #eff6ff;
+  color: var(--el-color-primary);
+  font-size: 11px; font-weight: 700; line-height: 18px; text-align: center;
 }
 .mfa-step-text { flex: 1; }
 
 .mfa-expire {
   display: flex; align-items: center; gap: 6px;
-  margin: 0; font-size: 12px; color: var(--cwq-muted);
+  margin: 0; font-size: 12px; color: var(--cwq-muted, #909399);
 }
-/* 快到期时提个醒 —— 用提醒色，不用错误色：这不是失败，是还剩不多时间。 */
-.mfa-expire.warn { color: var(--cwq-warn); }
+.mfa-expire.warn { color: var(--cwq-warn, #d97706); font-weight: 500; }
 
-.mfa-actions { display: flex; flex-direction: column; gap: 10px; }
-.mfa-actions :deep(.el-button) { width: 100%; margin-left: 0; }
+.mfa-actions { display: flex; flex-direction: column; gap: 10px; margin-top: 2px; }
+.mfa-actions :deep(.el-button) { width: 100%; margin-left: 0; height: 40px; border-radius: 9px; }
 
-/* 退出链接是第三档操作：贴着左边缘、内容宽度，不要占满一行。 */
-.exit-btn { align-self: flex-start; margin-top: 0; }
+.exit-btn { align-self: flex-start; margin-top: 2px; }
 
 :deep(.el-tabs__header) { margin-bottom: 18px; }
-/* 关掉自助注册后只剩「登录」一个页签，那一行页签栏没有信息量，
-   去掉它，登录表单直接顶上来（见 utils/registration.js 的 showTabs）。 */
+/* 关掉自助注册后只剩「登录」一个页签，去掉它，登录表单直接顶上来 */
 .tabs-single :deep(.el-tabs__header) { display: none; }
+
+@media (max-width: 860px) {
+  .login-shell { width: 420px; min-height: auto; flex-direction: column; }
+  .login-brand { display: none; }
+  .login-mobile-brand { display: flex; }
+  .login-box { padding: 30px 26px; }
+}
 </style>

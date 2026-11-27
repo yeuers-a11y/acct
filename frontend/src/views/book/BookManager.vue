@@ -545,86 +545,88 @@ onMounted(() => {
 </script>
 
 
+<style scoped>
 .rule-block { width: 100%; }
 .rule-row { display: flex; align-items: center; gap: 5px; margin-bottom: 8px; flex-wrap: wrap; }
 .rule-label { width: 70px; text-align: right; color: var(--cwq-text); }
 .rule-dash { color: var(--cwq-muted); }
 .rule-note { margin-left: 10px; color: var(--cwq-danger); font-size: 12px; white-space: nowrap; }
 .rule-sample { color: var(--cwq-ok); font-size: 14px; letter-spacing: 1px; margin-left: 75px; }
-<style scoped>
+
 .book-page { padding: 24px; }
 .book-page-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 16px;
-  margin-bottom: 16px;
+  margin-bottom: 18px;
 }
 .book-page-heading { display: flex; align-items: center; gap: 12px; }
 .book-page-title {
   margin: 0;
   color: var(--cwq-chrome-strong);
   font-size: 22px;
-  font-weight: 600;
-  line-height: 1.35;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  line-height: 1.3;
 }
 .book-count {
   padding-left: 12px;
   border-left: 1px solid #d9dfe7;
   color: #778292;
   font-size: 13px;
+  font-weight: 500;
   font-variant-numeric: tabular-nums;
 }
-.create-book-button { min-height: 38px; padding: 0 16px; }
+.create-book-button { min-height: 38px; padding: 0 18px; border-radius: 9px; }
 .create-book-button :deep(.el-icon) { margin-right: 5px; }
 .book-grid {
   display: grid;
-  /* 三列一行是硬指标，不能靠 "宽了就三列、窄了就两列" 蒙混：
-     外壳固定 1280px（main.css 里 .shell 的 width）
-     → 减去侧栏 220px 得 1060px 内容区
-     → 再减去 .page 左右各 24px 页边距，网格实得 1012px
-     → 扣掉两道 12px 的缝，一列最多 329px。
-     minmax 的下限必须 ≤ 329px：写成 330px 就多出 2px（1014 > 1012），
-     auto-fit 会悄悄退回两列。取 320px 留余量，窄卡片里也不顶边。 */
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr));
   align-items: stretch;
   gap: 12px;
 }
 .book-tile {
+  position: relative;
   display: flex;
   min-width: 0;
-  min-height: 170px;
+  min-height: 174px;
   flex-direction: column;
-  padding: 14px 16px 12px;
+  padding: 16px 16px 13px;
   background: #fff;
   border: 1px solid #e2e7ed;
-  border-radius: 8px;
-  transition: border-color 140ms ease, box-shadow 140ms ease;
+  border-radius: 12px;
+  box-shadow: var(--cwq-shadow-sm);
+  transition: border-color 160ms ease, box-shadow 160ms ease, transform 160ms ease;
 }
 .book-tile:hover {
   border-color: #cbd6e2;
-  box-shadow: 0 5px 16px rgb(31 39 51 / 6%);
+  box-shadow: var(--cwq-shadow-md);
+  transform: translateY(-1px);
 }
 .book-tile.is-current {
   background: #f9fbff;
   border-color: #c5d8f0;
-  box-shadow: inset 3px 0 0 var(--cwq-primary);
+  box-shadow: inset 3px 0 0 var(--cwq-primary), var(--cwq-shadow-md);
 }
 .book-tile-head { display: flex; min-height: 42px; align-items: flex-start; justify-content: space-between; gap: 10px; }
 .book-tile-side { display: flex; flex: none; align-items: center; gap: 8px; }
-.book-tile-ident { display: flex; min-width: 0; align-items: flex-start; gap: 9px; }
+.book-tile-ident { display: flex; min-width: 0; align-items: flex-start; gap: 10px; }
 .book-tile-icon {
   display: grid;
-  width: 30px;
-  height: 30px;
-  flex: 0 0 30px;
+  width: 34px;
+  height: 34px;
+  flex: 0 0 34px;
   place-items: center;
   color: #68788b;
   background: #f1f4f7;
-  border-radius: 7px;
-  font-size: 15px;
+  border-radius: 9px;
+  font-size: 16px;
 }
-.book-tile.is-current .book-tile-icon { color: #2864a8; background: #eaf2fc; }
+.book-tile.is-current .book-tile-icon {
+  color: #2864a8;
+  background: #eaf2fc;
+}
 .book-tile-title {
   display: flex;
   min-width: 0;
@@ -637,7 +639,7 @@ onMounted(() => {
   min-width: 0;
   color: #2c3848;
   font-size: 15px;
-  font-weight: 600;
+  font-weight: 650;
   line-height: 1.4;
   text-align: left;
   white-space: normal;
@@ -645,36 +647,27 @@ onMounted(() => {
 .book-name-link :deep(.el-link__inner) { text-align: left; white-space: normal; overflow-wrap: anywhere; }
 .book-tile-meta {
   display: grid;
-  /* 两格不再各占一半：年度那格要塞一个 100px 宽的下拉框，宽度按内容给足，
-     「已结账」那格拿剩下的。均分的话窄卡片里下拉框先被挤扁。 */
   grid-template-columns: minmax(0, auto) minmax(0, 1fr);
-  margin-top: 8px;
-  padding: 9px 0;
+  margin-top: 10px;
+  padding: 10px 0;
   border-top: 1px solid #edf0f3;
   border-bottom: 1px solid #edf0f3;
 }
 .book-fact { display: flex; min-width: 0; align-items: center; gap: 7px; }
 .book-fact + .book-fact { padding-left: 18px; border-left: 1px solid #edf0f3; }
 .book-fact-label { flex: 0 0 auto; color: #8993a1; font-size: 12px; line-height: 1.4; }
-.book-fact strong { color: #3a4655; font-size: 14px; font-weight: 600; white-space: nowrap; }
-/* 下拉框不许被 flex 压瘦：宽 100px 是内容区（"2026 年" + 箭头）刚好放得下的尺寸 */
+.book-fact strong { color: #3a4655; font-size: 13.5px; font-weight: 650; white-space: nowrap; }
 .book-year-select { width: 100px; flex: none; }
-.book-tile-actions { display: flex; align-items: center; justify-content: flex-end; gap: 6px; padding-top: 8px; }
-/* 拖拽的两个态：被拖的那张压暗、整块网格给一个「可以放」的鼠标形状。
-   落点靠磁贴在拖动中**让位**来表达 —— 比在两卡之间画一条线省事，
-   也不用额外维护一个插入指示器元素。 */
+.book-tile-actions { display: flex; align-items: center; justify-content: flex-end; gap: 6px; padding-top: 10px; margin-top: auto; }
 .book-tile { cursor: grab; }
 .book-grid.is-locked .book-tile { cursor: default; }
 .book-tile.is-dragging { opacity: .45; cursor: grabbing; }
 .book-tile:focus-visible { outline: 2px solid var(--el-color-primary); outline-offset: 2px; }
 .book-order-hint { color: var(--cwq-muted, #8993a1); font-size: 12px; }
-/* 卡片底部这一排的唯一尺寸来源：三颗控件的高度、字号、圆角都在这里定，
-   以后加第四颗只要挂 .tile-action，不用再量一遍前面那几颗 */
-.tile-action { height: 30px; padding: 0 12px; font-size: 12px; }
+.tile-action { height: 30px; padding: 0 12px; font-size: 12px; border-radius: 7px; }
 .enter-book-button { min-width: 92px; }
 .enter-book-button :deep(.el-icon) { margin-left: 6px; }
-.edit-book-button { width: 30px; padding: 0; }
-/* 年度下拉选项：文字在左、「已结完」贴右且垂直居中 */
+.edit-book-button { width: 30px; padding: 0; border-radius: 50%; }
 .year-opt { display: flex; align-items: center; }
 .year-opt .el-tag { margin-left: auto; }
 .mt { margin-top: 8px; }
@@ -697,5 +690,8 @@ onMounted(() => {
   .book-fact { align-items: flex-start; flex-direction: column; gap: 4px; }
   .book-fact + .book-fact { padding-left: 12px; }
   .book-year-select { width: 110px; flex: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .book-tile { transition: none; transform: none; }
 }
 </style>

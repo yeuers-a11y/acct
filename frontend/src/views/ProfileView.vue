@@ -147,20 +147,20 @@ async function savePassword() {
 .profile-page { max-width: 760px; margin: 0 auto; }
 .settings-card {
   overflow: hidden;
-  background: #fff;
+  background: var(--cwq-surface, #fff);
   border: 1px solid var(--cwq-border);
-  border-radius: 10px;
-  box-shadow: 0 2px 10px rgba(30, 48, 80, .04);
+  border-radius: 12px;
+  box-shadow: var(--cwq-shadow-sm);
 }
 .settings-row {
   display: grid;
   grid-template-columns: 112px minmax(0, 1fr);
   gap: 24px;
-  padding: 22px 24px;
+  padding: 24px 26px;
   align-items: start;
 }
 .settings-row + .settings-row { border-top: 1px solid #eef1f5; }
-.row-intro h3 { margin: 9px 0 0; color: #2f3b4d; font-size: 15px; font-weight: 600; }
+.row-intro h3 { margin: 9px 0 0; color: #2f3b4d; font-size: 15px; font-weight: 650; }
 .field-grid { display: grid; gap: 0 16px; }
 .basic-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .password-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }

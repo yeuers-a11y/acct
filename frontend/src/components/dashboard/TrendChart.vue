@@ -271,7 +271,7 @@ const money = (v) => reportNumber(v)
 .tick { fill: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
 .line {
   fill: none;
-  stroke-width: 2;
+  stroke-width: 2.2;
   stroke-linejoin: round;
   stroke-linecap: round;
   stroke-dasharray: 1;
@@ -279,7 +279,7 @@ const money = (v) => reportNumber(v)
   animation: draw 900ms cubic-bezier(.22,.61,.36,1) forwards;
 }
 .dot { stroke: #fff; stroke-width: 2; }
-.crosshair { stroke: var(--axis); stroke-width: 1; }
+.crosshair { stroke: var(--axis); stroke-width: 1; stroke-dasharray: 3 3; }
 @keyframes draw { to { stroke-dashoffset: 0; } }
 @media (prefers-reduced-motion: reduce) {
   .line { animation: none; stroke-dashoffset: 0; }
@@ -287,31 +287,24 @@ const money = (v) => reportNumber(v)
 .tip {
   position: absolute;
   transform: translateX(-50%);
-  min-width: 132px;
-  /* 整块不许折行：折行会把「收入」压成竖排（见 tipStyle 的边界对齐） */
+  min-width: 140px;
   white-space: nowrap;
-  padding: 8px 10px;
+  padding: 10px 12px;
   background: #fff;
   border: 1px solid #e8edf3;
-  border-radius: 8px;
+  border-radius: 10px;
   box-shadow: 0 8px 24px rgba(27, 44, 72, .1);
   pointer-events: none;
   font-size: 12px;
 }
-.tip-head { font-size: 11px; color: var(--muted); margin-bottom: 4px; }
+.tip-head { font-size: 11px; font-weight: 600; color: var(--muted); margin-bottom: 5px; }
 .tip-muted { color: #b4451b; }
-.tip-row { display: flex; align-items: center; gap: 6px; line-height: 1.7; }
-/* 数字右对齐：读者比的是数，标签在左、数在右边缘齐。
-   给一个最小宽度是让三行的**小数点也对齐**（tabular-nums 等宽数字，
-   宽度一样小数点才在一条竖线上）。 */
+.tip-row { display: flex; align-items: center; gap: 6px; line-height: 1.75; }
 .tip-row strong {
   color: var(--ink); font-weight: 600; font-variant-numeric: tabular-nums;
   margin-left: auto; min-width: 84px; text-align: right;
 }
-/* 利润：红是赚、绿是亏。**数字带真实符号**（亏损是负数）——
-   符号说的是「这个数是多少」，颜色说的是「这数是好是坏」，两件事。 */
 .tip-row strong.gain { color: v-bind(INCOME); }
 .tip-row strong.loss { color: v-bind(EXPENSE); }
-/* 标签不参与压缩：金额长了也不能把「收入」挤成竖排 */
 .tip-label { color: var(--muted); flex: 0 0 auto; white-space: nowrap; }
 </style>

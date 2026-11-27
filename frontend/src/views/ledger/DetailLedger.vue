@@ -821,19 +821,20 @@ function exportXlsx() {
   flex-direction: column;
   margin-bottom: 12px;
   padding: 0 16px;
-  background: #fff;
+  background: var(--cwq-surface, #fff);
   border: 1px solid var(--cwq-border);
-  border-radius: 6px;
+  border-radius: var(--cwq-radius-md, 10px);
+  box-shadow: var(--cwq-shadow-xs);
 }
 .ledger-toolbar__row {
   display: flex;
-  min-height: 56px;
+  min-height: 54px;
   align-items: center;
   flex-wrap: wrap;
   gap: 12px 18px;
 }
 .ledger-toolbar__row + .ledger-toolbar__row {
-  border-top: 1px solid var(--cwq-border);
+  border-top: 1px solid var(--cwq-hairline);
 }
 .ledger-toolbar__group {
   display: flex;
@@ -885,17 +886,29 @@ function exportXlsx() {
   .ledger-toolbar__actions { margin-left: auto; }
 }
 
-.report-head { text-align: center; margin-bottom: 12px; }
-.report-title { margin: 0 0 4px; font-size: 19px; letter-spacing: 6px; }
-.report-sub { font-size: 13px; color: var(--cwq-muted); }
+.report-head {
+  text-align: center;
+  margin-bottom: 14px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--cwq-hairline);
+}
+.report-title {
+  margin: 0 0 6px;
+  font-size: 20px;
+  font-weight: 700;
+  color: var(--cwq-text);
+  letter-spacing: 6px;
+}
+.report-sub { font-size: 12.5px; color: var(--cwq-muted); }
 /* 分页靠右，与 VoucherList 一致；no-print 让它不进纸面。 */
-.ledger-pager { display: flex; justify-content: flex-end; margin-top: 12px; }
+.ledger-pager { display: flex; justify-content: flex-end; margin-top: 14px; }
 
 /* 凭证号做成按钮但长得像字 —— 用户要的是「一列凭证号」，
    不是「一列按钮」。 */
 .vno-link {
   padding: 0; border: 0; background: none; cursor: pointer;
-  font: inherit; color: var(--cwq-primary); text-align: left;
+  font: inherit; font-weight: 500; color: var(--cwq-primary); text-align: left;
+  font-variant-numeric: tabular-nums;
 }
 .vno-link:hover { text-decoration: underline; }
 .vno-link:focus-visible { outline: 2px solid var(--cwq-primary); outline-offset: 1px; border-radius: 2px; }

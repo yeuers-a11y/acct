@@ -170,20 +170,20 @@ const money = (v) => reportNumber(v)
 @media (prefers-reduced-motion: reduce) { .bar { animation: none; opacity: 1; } }
 .tip {
   position: absolute; transform: translateX(-50%);
-  padding: 7px 10px;
-  white-space: nowrap;   /* 不许折行 */
-  background: #fff; border: 1px solid #e8edf3; border-radius: 8px;
+  padding: 8px 11px;
+  white-space: nowrap;
+  background: #fff;
+  border: 1px solid #e8edf3;
+  border-radius: 10px;
   box-shadow: 0 8px 24px rgba(27, 44, 72, .1);
   pointer-events: none; font-size: 12px;
 }
-.tip-head { font-size: 11px; color: var(--muted); margin-bottom: 2px; }
+.tip-head { font-size: 11px; font-weight: 600; color: var(--muted); margin-bottom: 2px; }
 .tip-row { display: flex; align-items: center; gap: 8px; }
-/* 数字靠左：这张浮层只有一行，没必要撑出一列对齐 */
 .tip-row strong {
-  color: var(--ink); font-weight: 600; font-variant-numeric: tabular-nums;
+  color: #182230; font-weight: 600; font-variant-numeric: tabular-nums;
   text-align: left;
 }
-/* 利润：红是赚、绿是亏。数字带真实符号（亏损是负数）。 */
 .tip-row strong.gain { color: v-bind(INCOME); }
 .tip-row strong.loss { color: v-bind(EXPENSE); }
 </style>

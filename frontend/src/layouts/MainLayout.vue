@@ -11,7 +11,9 @@
          偏偏没有对应的位置 —— 现在两边用同一份分类（NAV_GROUPS）。 -->
     <aside class="sidebar no-print">
       <div class="sb-head" :title="shownModule?.title">
-        <el-icon><component :is="shownModule?.icon" /></el-icon>
+        <span class="sb-head-badge" aria-hidden="true">
+          <el-icon><component :is="shownModule?.icon" /></el-icon>
+        </span>
         <span class="sb-label">{{ shownModule?.title }}</span>
       </div>
       <nav class="sb-tree" aria-label="功能导航">
@@ -115,7 +117,9 @@
       <el-tag v-if="store.currentBook?.role === 'VIEWER'" type="info" class="ctx-tag">只读</el-tag>
       <el-dropdown @command="onCommand">
         <span class="user">
-          {{ store.user?.real_name || store.user?.username }}<el-icon><ArrowDown /></el-icon>
+          <span class="user-avatar" aria-hidden="true">{{ userInitial }}</span>
+          <span class="user-name">{{ store.user?.real_name || store.user?.username }}</span>
+          <el-icon><ArrowDown /></el-icon>
         </span>
         <template #dropdown>
           <el-dropdown-menu>
@@ -189,6 +193,10 @@ const router = useRouter()
 
 // 收起账套不在公开 store.books 里，顶栏仍要把当前这一本的名称显示出来。
 const topBookOptions = computed(() => bookSelectOptions(store.books, store.currentBook))
+const userInitial = computed(() => {
+  const name = String(store.user?.real_name || store.user?.username || '会').trim()
+  return (name[0] || '会').toUpperCase()
+})
 
 const routeDataLoading = ref(false)
 const showRouteSkeleton = computed(() => routeDataLoading.value || store.contextStatus === 'loading')

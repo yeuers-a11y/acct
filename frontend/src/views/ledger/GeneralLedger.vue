@@ -376,19 +376,20 @@ watch(() => [store.bookId, store.currentYear, store.periods.length], () => {
   flex-direction: column;
   margin-bottom: 12px;
   padding: 0 16px;
-  background: #fff;
+  background: var(--cwq-surface, #fff);
   border: 1px solid var(--cwq-border);
-  border-radius: 6px;
+  border-radius: var(--cwq-radius-md, 10px);
+  box-shadow: var(--cwq-shadow-xs);
 }
 .ledger-toolbar__row {
   display: flex;
-  min-height: 56px;
+  min-height: 54px;
   align-items: center;
   flex-wrap: wrap;
   gap: 12px 18px;
 }
 .ledger-toolbar__row + .ledger-toolbar__row {
-  border-top: 1px solid var(--cwq-border);
+  border-top: 1px solid var(--cwq-hairline);
 }
 .ledger-toolbar__group {
   display: flex;
@@ -425,14 +426,24 @@ watch(() => [store.bookId, store.currentYear, store.periods.length], () => {
   .ledger-toolbar__actions { margin-left: auto; }
 }
 
-.report-head { text-align: center; margin-bottom: 12px; }
-.report-title { margin: 0 0 4px; font-size: 19px; }
+.report-head {
+  text-align: center;
+  margin-bottom: 14px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--cwq-hairline);
+}
+.report-title {
+  margin: 0 0 6px;
+  font-size: 20px;
+  font-weight: 700;
+  color: var(--cwq-text);
+}
 /* 没选科目时是页面自己的名字「总 账」，那两个字要撑开；选了就变成
    「库存现金总账」这样的账簿名，逐字排开反而松散。 */
 .report-title--plain { letter-spacing: 6px; }
-.report-sub { font-size: 13px; color: var(--cwq-muted); }
+.report-sub { font-size: 12.5px; color: var(--cwq-muted); }
 /* 分页靠右，与 VoucherList 一致；no-print 让它不进纸面。 */
-.ledger-pager { display: flex; justify-content: flex-end; margin-top: 12px; }
+.ledger-pager { display: flex; justify-content: flex-end; margin-top: 14px; }
 
 /* 汇总行靠字重区分，不引入新的颜色编码（与明细账同一口径）。 */
 :deep(.el-table__row.row-opening > td.el-table__cell),

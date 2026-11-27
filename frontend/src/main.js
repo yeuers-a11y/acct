@@ -9,7 +9,9 @@ import 'element-plus/es/components/message-box/style/css'
 
 import App from './App.vue'
 import router from './router'
+import './styles/tokens.css'
 import './styles/main.css'
+import './styles/element-theme.css'
 import { onUnauthorized, onMfaReauth, onArchiveExpired, onArchiveActivity } from './api/client'
 import {
   onBookChanged, EXTERNAL_CHANGE_EVENT, SUBJECT_CHANGED_EVENT,

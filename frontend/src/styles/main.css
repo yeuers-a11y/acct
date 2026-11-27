@@ -1,24 +1,14 @@
-:root {
-  --cwq-bg: #f4f6f9;
-  --cwq-border: #e4e7ed;
-  --cwq-text: #303133;
-  --cwq-muted: #909399;
-  --cwq-primary: #2563eb;
-  --cwq-ok: #16a34a;
-  --cwq-warn: #d97706;
-  --cwq-danger: #dc2626;
-}
-
 * { box-sizing: border-box; }
 
 html, body, #app { height: 100%; margin: 0; }
 
 body {
-  font-family: -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif;
+  font-family: var(--el-font-family);
   font-size: 14px;
   color: var(--cwq-text);
   background: var(--cwq-bg);
   -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
 }
 
 /* 金额一律等宽对齐，便于竖向比对 */
@@ -34,13 +24,15 @@ body {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  margin-bottom: 12px;
+  margin-bottom: 14px;
   flex-wrap: wrap;
 }
 
 .page-title {
-  font-size: 17px;
-  font-weight: 600;
+  font-size: 19px;
+  font-weight: 650;
+  letter-spacing: -0.015em;
+  color: var(--cwq-chrome-strong);
   margin: 0;
 }
 
@@ -50,10 +42,11 @@ body {
   align-items: center;
   flex-wrap: wrap;
   margin-bottom: 12px;
-  padding: 10px 12px;
+  padding: 10px 14px;
   background: #fff;
   border: 1px solid var(--cwq-border);
-  border-radius: 6px;
+  border-radius: var(--cwq-radius-md);
+  box-shadow: var(--cwq-shadow-xs);
 }
 
 .toolbar .spacer { flex: 1; }
@@ -67,7 +60,9 @@ body {
 }
 
 .card-head .title {
-  font-weight: 600;
+  font-weight: 650;
+  color: var(--cwq-chrome-strong);
+  letter-spacing: -0.01em;
 }
 
 .card-head .hint {
@@ -75,7 +70,13 @@ body {
   color: var(--cwq-muted);
 }
 
-.card { background: #fff; border: 1px solid var(--cwq-border); border-radius: 6px; padding: 14px; }
+.card {
+  background: #fff;
+  border: 1px solid var(--cwq-border);
+  border-radius: var(--cwq-radius-md);
+  padding: 14px;
+  box-shadow: var(--cwq-shadow-sm);
+}
 
 .muted { color: var(--cwq-muted); }
 
@@ -86,22 +87,46 @@ body {
 .cwq-skeleton-toolbar,
 .cwq-skeleton-row { display: flex; align-items: center; gap: 10px; }
 .cwq-skeleton-head { justify-content: space-between; margin-bottom: 14px; }
-.cwq-skeleton-toolbar { padding: 10px 12px; margin-bottom: 12px; border: 1px solid var(--cwq-border); background: #fff; border-radius: 6px; }
+.cwq-skeleton-toolbar {
+  padding: 10px 14px;
+  margin-bottom: 12px;
+  border: 1px solid var(--cwq-border);
+  background: #fff;
+  border-radius: var(--cwq-radius-md);
+  box-shadow: var(--cwq-shadow-xs);
+}
 .cwq-skeleton-line,
 .cwq-skeleton-block,
-.cwq-skeleton-cell { display: block; background: #e9edf3; border-radius: 4px; animation: cwq-skeleton-pulse 1.25s ease-in-out infinite; }
+.cwq-skeleton-cell {
+  display: block;
+  background: linear-gradient(90deg, #e9edf3 25%, #eef1f6 50%, #e9edf3 75%);
+  background-size: 200% 100%;
+  border-radius: 6px;
+  animation: cwq-skeleton-shimmer 1.4s ease-in-out infinite;
+}
 .cwq-skeleton-title { width: 180px; height: 22px; }
 .cwq-skeleton-action { width: 84px; height: 30px; }
 .cwq-skeleton-block { width: 96px; height: 30px; }
-.cwq-skeleton-table { overflow: hidden; border: 1px solid var(--cwq-border); background: #fff; border-radius: 6px; }
-.cwq-skeleton-row { min-height: 42px; padding: 8px 12px; border-bottom: 1px solid #f0f2f5; }
+.cwq-skeleton-table {
+  overflow: hidden;
+  border: 1px solid var(--cwq-border);
+  background: #fff;
+  border-radius: var(--cwq-radius-md);
+  box-shadow: var(--cwq-shadow-sm);
+}
+.cwq-skeleton-row { min-height: 44px; padding: 8px 14px; border-bottom: 1px solid #f0f2f5; }
 .cwq-skeleton-row:last-child { border-bottom: 0; }
-.cwq-skeleton-cell { height: 16px; flex: 1; }
+.cwq-skeleton-cell { height: 15px; flex: 1; }
 .cwq-skeleton-cell:first-child { flex: 1.6; }
 .context-sync { color: var(--cwq-muted); font-size: 12px; white-space: nowrap; }
 .context-error { color: var(--cwq-danger); }
-@keyframes cwq-skeleton-pulse { 0%, 100% { opacity: .58; } 50% { opacity: 1; } }
-@media (prefers-reduced-motion: reduce) { .cwq-skeleton-line, .cwq-skeleton-block, .cwq-skeleton-cell { animation: none; } }
+@keyframes cwq-skeleton-shimmer {
+  0% { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .cwq-skeleton-line, .cwq-skeleton-block, .cwq-skeleton-cell { animation: none; }
+}
 
 .tag-ok { color: var(--cwq-ok); font-weight: 600; }
 .tag-bad { color: var(--cwq-danger); font-weight: 600; }
@@ -110,8 +135,8 @@ body {
   display: flex;
   gap: 20px;
   align-items: center;
-  padding: 8px 12px;
-  border-radius: 4px;
+  padding: 9px 14px;
+  border-radius: 8px;
   font-size: 13px;
 }
 /* 只有不平衡时才渲染这一条（用户 2026-11-22），所以只有「不平」这一种配色。 */
@@ -127,57 +152,41 @@ body {
      所以藏完导航还得把外壳的定高与滚动一并放开，让内容自己撑开。 */
   .no-print { display: none !important; }
   html, body, #app { height: auto; overflow: visible; background: #fff; }
-  .shell { width: 100%; min-width: 0; margin: 0; height: auto; overflow: visible; --sb-w: 0px !important; }
-  .main { width: 100%; margin-left: 0; height: auto; display: block; }
+  .shell {
+    width: 100%; min-width: 0; margin: 0; height: auto; overflow: visible;
+    --sb-w: 0px !important; box-shadow: none !important; border: none !important;
+  }
+  .main { width: 100%; margin-left: 0; height: auto; display: block; background: #fff; }
   .content { overflow: visible; }
   .page { padding: 0 !important; }
-  .card { border: none; padding: 0; }
+  .card { border: none; padding: 0; box-shadow: none; }
   @page { size: A4 portrait; margin: 12mm; }
 }
 
-/* ── 外壳：顶部模块条 + 左侧分类菜单 ──────────────────────────────────
-   壳是浅色的。深色只适合做「一点点强调」—— 顶栏一条深蓝的 logo 块、
-   选中项左侧一道竖条。整片铺深色会把旁边表格里的红绿数字一起压暗，
-   数字是这软件里唯一真正要看的东西，不该跟导航抢亮度。 */
-:root {
-  --cwq-chrome-bg: #ffffff;
-  --cwq-chrome-2: #f7f8fa;      /* 侧栏 */
-  --cwq-chrome-text: #5b6472;
-  --cwq-chrome-strong: #1f2733; /* 标题级文字 */
-  --cwq-chrome-active: #2563eb;
-  --cwq-tabbar: #f2f4f7;
-  --cwq-hairline: #e8ebf0;
-  /* 顶部一行的总高（顶栏 + 它的下边线）。侧栏表头必须跟它**一模一样高** ——
-     侧栏和顶栏并排，两条本该连成一条的下边线差了几像素，
-     就会在左上角露出一道错位的横线，看着像没对齐。 */
-  --cwq-chrome-top: 52px;
-}
-
-/* 侧栏是外壳左侧的全高列：y=0 到屏幕底，宽度 --sb-w。
-   顶栏、内容统统从它右边开始（.main 的 margin-left）——
-   标签栏横穿侧栏顶上那一段是最难看的地方：深色被浅色切断，
-   左边那条竖带看着像只剩了半截。侧栏与顶栏、内容一并随外壳居中。 */
+/* ── 外壳：顶部模块条 + 左侧分类菜单（原版配色 + 精致布局/圆角/阴影） ──── */
 .shell {
   --sb-w: 220px;
   position: relative;
   width: 1280px;
   margin-inline: auto;
   height: 100vh; overflow: hidden;
+  background: var(--cwq-bg);
+  box-shadow: var(--cwq-shadow-shell);
 }
-/* 收起到 60px 图标带，不是 0。
-   整条收走的话，菜单项全没了，想看别的模块得先展开再点、再收起 —— 两次点击。
-   留一条图标带，常用的几项一直点得到，位置也不跳。 */
+/* 收起到 60px 图标带，不是 0。 */
 .shell.sb-off { --sb-w: 60px; }
 
 .main {
   width: auto; margin-left: var(--sb-w); height: 100vh;
   display: flex; flex-direction: column; min-width: 0;
-  transition: margin-left .2s ease;
+  background: var(--cwq-bg);
+  transition: margin-left .2s cubic-bezier(.22, .61, .36, 1);
 }
 
 .topbar {
-  display: flex; align-items: center; gap: 4px; flex: 0 0 auto;
-  height: var(--cwq-chrome-top); padding: 0 12px 0 8px;
+  position: relative; z-index: 10;
+  display: flex; align-items: center; gap: 2px; flex: 0 0 auto;
+  height: var(--cwq-chrome-top); padding: 0 10px 0 8px;
   background: var(--cwq-chrome-bg); color: var(--cwq-chrome-text);
   border-bottom: 1px solid var(--cwq-hairline);
   box-shadow: 0 1px 2px rgba(20, 28, 40, .04);
@@ -186,93 +195,110 @@ body {
 
 .topbar .icon-btn {
   display: flex; align-items: center; justify-content: center;
-  width: 34px; height: 34px; border: 0; border-radius: 8px;
+  width: 28px; height: 28px; border: 0; border-radius: 7px;
   background: transparent; color: var(--cwq-chrome-text);
-  cursor: pointer; font-size: 17px; transition: background .15s, color .15s;
+  cursor: pointer; font-size: 15px;
+  transition: background .15s, color .15s, transform .12s;
 }
 .topbar .icon-btn:hover { background: #f1f4f9; color: var(--cwq-chrome-strong); }
+.topbar .icon-btn:active:not(:disabled) { transform: scale(.96); }
 .topbar .icon-btn:disabled { color: #c3c9d4; cursor: not-allowed; }
-/* 刷新 / 回首页紧挨着折叠按钮，属于同一组「我现在这一页」的动作；
-   后面那排模块按钮靠自己的 margin-left 跟它们隔开。 */
-.topbar-actions { display: flex; align-items: center; gap: 2px; margin-left: 2px; }
+.topbar-actions { display: flex; align-items: center; gap: 1px; margin-left: 1px; }
 
-/* 品牌徽标拿掉后，折叠按钮和模块菜单之间得自己留出呼吸位：
-   原来这 16px 是 .brand 的 padding 顺带给的，删了就会 4px 硬贴。 */
-.modules { display: flex; align-items: center; height: 100%; overflow-x: auto; margin-left: 12px; }
+.modules { display: flex; align-items: center; height: 100%; overflow-x: auto; margin-left: 4px; }
 .modules::-webkit-scrollbar { display: none; }
 .module {
   position: relative;
-  display: flex; align-items: center; gap: 6px; height: 100%;
-  padding: 0 12px; border: 0; background: transparent;
-  color: var(--cwq-chrome-text); font-size: 14px;
+  display: flex; align-items: center; gap: 4px; height: 100%;
+  padding: 0 7px; border: 0; background: transparent;
+  color: var(--cwq-chrome-text); font-size: 13px; font-weight: 500;
   white-space: nowrap; cursor: pointer; transition: color .15s;
 }
 .module:hover { color: var(--cwq-chrome-strong); }
 .module.active { color: var(--cwq-chrome-active); font-weight: 600; }
-/* 选中项下方那道细蓝线。比整块换色安静得多，也不会让顶栏被切成一段一段。 */
 .module.active::after {
-  content: ''; position: absolute; left: 10px; right: 10px; bottom: 0;
-  height: 2px; border-radius: 2px 2px 0 0; background: var(--cwq-chrome-active);
+  content: ''; position: absolute; left: 7px; right: 7px; bottom: 0;
+  height: 2.5px; border-radius: 3px 3px 0 0; background: var(--cwq-chrome-active);
 }
-/* 分类之间那根竖线：顶栏那排模块按钮按分类断开。
-   顶栏横向就那么宽，分类名写不下（要塞进去就得把「账套/年份/月份」那几个下拉挤掉），
-   所以分类名在侧栏的分段标题上写，顶栏这边只留一根线。 */
 .module-sep {
-  flex: 0 0 auto; width: 1px; height: 18px;
-  margin: 0 6px; background: var(--cwq-hairline);
+  flex: 0 0 auto; width: 1px; height: 15px;
+  margin: 0 3px; background: var(--cwq-hairline);
 }
 
-/* 顶栏里的下拉：白底上要靠描边立住，不然和文字糊成一片 */
-.topbar .ctx-select { width: 150px; margin-left: 8px; }
-.topbar .ctx-year { width: 104px; }
+/* 顶栏里的下拉：保持紧凑内边距，保证五个模块与「2026 年」完整显示 */
+.topbar .ctx-select { width: 136px; margin-left: 5px; }
+.topbar .ctx-year { width: 92px; }
 .topbar .ctx-select .el-select__wrapper {
-  background: #f7f8fa; box-shadow: inset 0 0 0 1px var(--cwq-hairline); border-radius: 8px;
+  padding: 2px 8px;
+  background: #f7f8fa;
+  box-shadow: inset 0 0 0 1px var(--cwq-hairline);
+  border-radius: 8px;
   transition: background .15s, box-shadow .15s;
 }
 .topbar .ctx-select .el-select__wrapper:hover { background: #eef1f6; }
 .topbar .ctx-select .el-select__wrapper.is-focused {
-  background: #fff; box-shadow: inset 0 0 0 1px var(--cwq-chrome-active);
+  background: #fff;
+  box-shadow: inset 0 0 0 1px var(--cwq-chrome-active);
 }
 .topbar .ctx-select .el-select__placeholder,
-.topbar .ctx-select .el-select__selected-item { color: var(--cwq-chrome-strong); }
-.topbar .ctx-tag { margin: 0 6px; }
-.topbar .user {
-  display: flex; align-items: center; gap: 4px;
-  padding: 6px 10px; border-radius: 8px; cursor: pointer;
-  color: var(--cwq-chrome-strong); white-space: nowrap; transition: background .15s;
+.topbar .ctx-select .el-select__selected-item {
+  color: var(--cwq-chrome-strong);
+  font-weight: 500;
+  font-size: 12.5px;
 }
-.topbar .user:hover { background: #f1f4f9; }
+.topbar .ctx-tag { margin: 0 4px; }
+.topbar .user {
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 3px 8px 3px 4px; margin-left: 4px;
+  border-radius: 999px; cursor: pointer;
+  border: 1px solid var(--cwq-hairline);
+  background: #f7f8fa;
+  color: var(--cwq-chrome-strong); font-size: 12.5px; font-weight: 500;
+  white-space: nowrap; transition: background .15s, border-color .15s;
+}
+.topbar .user:hover { background: #f1f4f9; border-color: var(--cwq-border); }
+.topbar .user-avatar {
+  display: inline-grid; place-items: center;
+  width: 21px; height: 21px; border-radius: 50%;
+  background: var(--cwq-primary);
+  color: #fff; font-size: 11px; font-weight: 600;
+  line-height: 1;
+}
+.topbar .user-name { max-width: 72px; overflow: hidden; text-overflow: ellipsis; }
 
-/* ── 主体 ─────────────────────────────────────────────────────── */
+/* ── 主体与侧栏 ─────────────────────────────────────────────────────── */
 .sidebar {
   position: absolute; left: 0; top: 0; bottom: 0; z-index: 20;
   width: var(--sb-w); overflow-y: auto; overflow-x: hidden;
   background: var(--cwq-chrome-2); color: var(--cwq-chrome-text);
   border-right: 1px solid var(--cwq-hairline);
-  /* 宽度跟着 .main 的 margin-left 一起动；不然侧栏先到位、内容区还在滑 */
-  transition: width .2s ease;
+  transition: width .2s cubic-bezier(.22, .61, .36, 1);
 }
 .sb-head {
-  display: flex; align-items: center; gap: 8px;
-  /* 高度取顶栏那个变量，别自己写死：两行不等高，下面那条横线就错开了 */
-  height: var(--cwq-chrome-top); padding: 0 16px;
-  font-size: 12px; font-weight: 600;
-  color: var(--cwq-chrome-strong); letter-spacing: .4px;
+  display: flex; align-items: center; gap: 9px;
+  height: var(--cwq-chrome-top); padding: 0 14px;
+  font-size: 13px; font-weight: 650;
+  color: var(--cwq-chrome-strong); letter-spacing: -0.01em;
   border-bottom: 1px solid var(--cwq-hairline);
 }
+.sb-head-badge {
+  display: inline-grid; place-items: center;
+  width: 24px; height: 24px; flex: none;
+  border-radius: 7px;
+  background: #eff4fd;
+  color: var(--cwq-primary); font-size: 13px;
+}
 
-/* 侧栏是一棵**完整的树**：分类 → 模块 → 菜单项，全部分类都摆在这儿。
-   原来只列当前模块的那几项，一屏里空掉大半（用户 2026-11-21：
-   「太空旷了」「完全可以加内容」）。 */
-.sb-tree { padding: 2px 0 18px; }
-/* 分类标题已去掉（用户 2026-11-22），分类之间靠一条细线分段，
-   否则相邻两组的模块直接贴在一起，看不出组界。 */
-.sb-group + .sb-group { margin-top: 8px; border-top: 1px solid var(--cwq-hairline); }
-/* 模块行：点它落到该模块的落地页（跟顶栏那个模块按钮同一件事）。 */
+.sb-tree { padding: 8px 8px 20px; }
+.sb-group + .sb-group {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--cwq-hairline);
+}
 .sb-mod-btn {
-  display: flex; align-items: center; gap: 9px; width: 100%;
-  padding: 7px 16px 7px 14px; border: 0; background: transparent;
-  font-size: 13.5px; font-weight: 600; text-align: left;
+  display: flex; align-items: center; gap: 8px; width: 100%;
+  padding: 7px 10px; border: 0; border-radius: 8px; background: transparent;
+  font-size: 13px; font-weight: 650; text-align: left;
   color: var(--cwq-chrome-strong); cursor: pointer;
   transition: background .15s, color .15s;
 }
@@ -280,75 +306,47 @@ body {
 .sb-mod-btn:focus-visible { outline: 2px solid var(--cwq-chrome-active); outline-offset: -2px; }
 .sb-mod-btn.active { color: var(--cwq-chrome-active); background: #eff4fd; }
 
-.sb-list { list-style: none; margin: 0; padding: 0 0 4px; }
+.sb-list { list-style: none; margin: 2px 0 4px; padding: 0; }
 .sb-list li {
   position: relative;
-  display: flex; align-items: center; gap: 9px;
-  /* 菜单项缩在它所属模块下面一级 */
-  padding: 7px 16px 7px 40px; font-size: 13px; cursor: pointer;
-  white-space: nowrap; color: var(--cwq-chrome-text); transition: background .15s, color .15s;
+  display: flex; align-items: center; gap: 8px;
+  margin: 1px 0;
+  padding: 6.5px 10px 6.5px 30px;
+  border-radius: 8px;
+  font-size: 13px; font-weight: 450; cursor: pointer;
+  white-space: nowrap; color: var(--cwq-chrome-text);
+  transition: background .14s, color .14s;
 }
 .sb-list li:hover { background: #eef1f6; color: var(--cwq-chrome-strong); }
 .sb-list li:focus-visible { outline: 2px solid var(--cwq-chrome-active); outline-offset: -2px; }
-/* 选中项：淡蓝底 + 左侧竖条 + 蓝字。
-   不用整块饱和蓝实心 —— 一列 4 个菜单全用重底色，整条侧栏会往下沉，
-   比深色版还闷。 */
 .sb-list li.active {
-  background: #e7efff; color: var(--cwq-chrome-active); font-weight: 600;
+  background: #e7efff;
+  color: var(--cwq-chrome-active);
+  font-weight: 600;
 }
 .sb-list li.active::before {
-  /* 竖条跟着文字的缩进走，别贴在侧栏最左边 —— 那里离字太远，指不出是哪一个 */
-  content: ''; position: absolute; left: 27px; top: 4px; bottom: 4px;
-  width: 3px; border-radius: 0 3px 3px 0; background: var(--cwq-chrome-active);
+  content: ''; position: absolute; left: 16px; top: 6px; bottom: 6px;
+  width: 3px; border-radius: 3px; background: var(--cwq-chrome-active);
 }
 
-/* 收起态：只留图标，居中。文字藏掉但图标留着 —— 这是「收窄」不是「删掉」。 */
+/* 收起态：只留图标，居中。 */
 .sb-off .sb-label { display: none; }
+.sb-off .sb-tree { padding: 8px 6px 18px; }
 .sb-off .sb-head { justify-content: center; padding-left: 0; padding-right: 0; }
-.sb-off .sb-mod-btn { justify-content: center; padding-left: 0; padding-right: 0; }
-.sb-off .sb-list li { justify-content: center; padding: 10px 0; }
-/* 收成 60px 的一条图标带之后，整棵树塞不下也不该塞：
-   只留各模块的图标，当前模块那一组的菜单项还留着（跟从前一样够得着）。 */
+.sb-off .sb-head-badge { display: none; }
+.sb-off .sb-mod-btn { justify-content: center; padding: 8px 0; }
+.sb-off .sb-list li { justify-content: center; padding: 9px 0; }
 .sb-off .sb-mod:not(.is-active) .sb-list { display: none; }
-/* 展开态那道竖条是贴着文字缩进摆的；收成图标带之后菜单项是**居中**的，
-   竖条会正好压在图标上（用户 2026-11-21 指出）。图标带里靠淡蓝底 + 蓝字
-   表示选中就够，竖条直接不要。 */
 .sb-off .sb-list li.active::before { display: none; }
-/* 图标带太窄，图标本身要撑得住，才不像一排小点 */
-.sb-off .sb-list .el-icon { font-size: 18px; }
-.sb-off .sb-mod-btn .el-icon { font-size: 18px; }
-.sb-off .sb-head .el-icon { font-size: 18px; }
-/* 收成图标带之后，表头那个图标跟下面模块行的图标是同一个 —— 摆两遍像画错了。
-   表头留着（那条跟顶栏对齐的下边线靠它），只把图标藏掉。 */
+.sb-off .sb-list .el-icon { font-size: 17px; }
+.sb-off .sb-mod-btn .el-icon { font-size: 17px; }
 .sb-off .sb-head .el-icon { display: none; }
-/* 悬停时给一点点反馈，不然一条光溜溜的灰带看不出能不能点 */
 .sb-off .sb-list li:hover { background: #e3e8f0; }
 .sb-off .sb-mod-btn:hover { background: #e3e8f0; }
 
 .content { flex: 1; min-height: 0; overflow: auto; position: relative; }
 
-/* 「这本账已在别处发生变化」提示条已删（用户 2026-11-17：不要提示）。
-   只读页自动取新、编辑页按服务端版本校验的**行为**都还在。 */
-
-/* ── 路由页：数据还在路上时**不能 display:none** ──────────────────────
-   壳层在数据没到齐的时候摆一个骨架（PageSkeleton），路由页要暂时让位。
-   原来让位用的是 v-show —— 那就是 display:none：整棵子树**没有布局盒**。
-
-   后果不是「看不见」，是「量错」：页面里凡是量自己尺寸的地方，
-   量到的全是 0 ——
-     · 凭证表的 syncGridWidth() 量出 clientWidth = 0 →
-       --vg-grid-width 写成 0px → 表头与合计行塌成 0 宽，
-       列宽退回各列的最小值，竖线跟分录行再也对不齐（金额数字对不上格）；
-     · 摘要格与科目格的 autosize 量出 scrollHeight = 0 →
-       height 写成 0px → **那一格的字永远看不见**（用户 2026-10-28 报
-       「会计科目不显示」「摘要空的」「表格错位」——三件事同一个原因）。
-
-   所以这里改成：**绝对定位 + visibility:hidden**。
-     · absolute 让它离开正常流，骨架才有地方摆（不把页面顶下去）；
-     · visibility:hidden 只藏不删 —— **盒子还在，宽高照旧量得到**；
-     · 顺带把 height 补回 100%：.voucher-page / .print-page 那两页
-       是 height:100% 的整页，高度链是 .content → 路由页 → 页面，
-       中间少了一层，百分比高度就落到了 auto 上，整页不再占满内容区。 */
+/* ── 路由页：数据还在路上时**不能 display:none** ────────────────────── */
 .route-page { height: 100%; }
 .route-page.is-pending {
   position: absolute;
@@ -357,46 +355,22 @@ body {
   pointer-events: none;
 }
 
-/* ── 期间下拉：月份在左、「已结账」贴右，且上下居中 ──────────────────
-   选项行是 .el-select-dropdown__item，display 是 list-item 不是 flex，
-   所以对齐不能靠 float 或 margin-left:auto —— float 会把标签提出行内流、
-   跟月份文字上下错开一小截。套一层 flex 才能既贴右又上下居中。 */
+/* ── 期间下拉：月份在左、「已结账」贴右，且上下居中 ────────────────── */
 .period-opt { display: flex; align-items: center; gap: 8px; }
 .period-opt .el-tag { margin-left: auto; }
-/* 面板跟触发器一样宽：比触发器宽出来的每一像素，都让它在顶栏上显得比
-   旁边那个「年份」宽一圈。两边一致才是对齐。代价是要收掉 Element 默认的
-   选项行左右各 20px 内边距 —— 92px 的框里扣掉 40px 根本放不下「1 月 + 已结账」。 */
 .period-popper.el-popper { min-width: 104px !important; width: 104px; }
 .period-popper .el-select-dropdown__item { padding: 0 8px; }
 .period-popper .el-tag { height: 18px; padding: 0 5px; font-size: 11px; }
 
-/* 本年利润科目的下拉：选项是「编码 名称」，窄框里放不下 —— 跟着那个
-   四分之一页宽的框走会折成两行，而折行的那一格正是最要紧的信息。
-   下拉单独给一个宽度（选项行是 12px，两行才不至于挤成一团）。 */
 .profit-subject-popper.el-popper { min-width: 240px !important; }
 
-/* ── 表格里的矩形选区（composables/useCellSelection.js）────────────────────
-   浏览器的原生选区在表格里是**按文档顺序线性**扩的：从 C3 拖到 C9 会把中间
-   几整行连同左右各列一起框进去，而人在这类数字表格里的意图永远是「这一列
-   从这行到那行」。选区形状不是 CSS 能改的（user-select 只能开关），所以
-   这里先把原生选区关掉，形状交给脚本算，脚本把选中的格子打上这个 class。 */
+/* ── 表格里的矩形选区（composables/useCellSelection.js）──────────────────── */
 table { user-select: none; -webkit-user-select: none; }
-
-/* 极少数地方要的就是「挑着复制文字」而不是矩形选区（打印台预览的纸面）。
-   放在这里单独放行，而不是给表格逐个加例外开关 —— 例外越少越不容易忘。 */
 .cwq-select-text { user-select: text; -webkit-user-select: text; }
-
-/* 表格里的**输入框**必须把原生文本选区还回来。上面那条 user-select: none
-   会一路继承进 input，于是框里的字选不中、Ctrl+A 也选不全 —— 而「全选后
-   重打」恰恰是改报表名字最顺手的动作，等于把最常用的改法堵死了。
-   el-input 自己没声明 user-select（Element Plus 的 input 样式里没有这条），
-   所以必须在这里显式放行。 */
 table input, table textarea, table [contenteditable="true"] {
   user-select: text; -webkit-user-select: text;
 }
 
-/* 选中态用内阴影而不是外描边：外描边会被相邻格子的边框盖掉，看上去像
-   「有些格子描了边、有些没有」，而内阴影四边都在，选中范围一眼到底。 */
 .cwq-cell-picked {
   background: #e7f0ff !important;
   box-shadow: inset 0 0 0 1px #93bdf0;
