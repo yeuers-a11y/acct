@@ -24,21 +24,21 @@
             <span class="point-dot" />
             <div>
               <strong>多账套独立核算</strong>
-              <span>启用期间、科目体系与期末结账隔离清晰</span>
+              <span>独立维护科目体系、期初余额与会计期间</span>
             </div>
           </li>
           <li>
             <span class="point-dot" />
             <div>
               <strong>凭证账表实时联动</strong>
-              <span>填制、明细账、科目余额与报表同源一致</span>
+              <span>录入凭证即同步明细账、余额表与财务报表</span>
             </div>
           </li>
           <li>
             <span class="point-dot" />
             <div>
-              <strong>严谨试算与审计留痕</strong>
-              <span>金额逐位落格校验，关键操作全程可追溯</span>
+              <strong>借贷试算与期末结转</strong>
+              <span>借贷平衡自动校验，损益结转与关账一步完成</span>
             </div>
           </li>
         </ul>
