@@ -1,0 +1,47 @@
+/* ── 设计令牌：保留原版配色，仅沉淀间距、圆角与层次阴影 ─────────────────
+   颜色值与 master 原版完全一致（不覆盖 Element Plus 默认配色），
+   让各页面在保持原汁原味配色的同时，获得统一的圆角、阴影与版式质感。 */
+:root {
+  /* 原版画布与文本色 */
+  --cwq-bg: #f4f6f9;
+  --cwq-border: #e4e7ed;
+  --cwq-border-strong: #cbd6e2;
+  --cwq-text: #303133;
+  --cwq-muted: #909399;
+  --cwq-faint: #9aa5b4;
+  --cwq-primary: #2563eb;
+  --cwq-ok: #16a34a;
+  --cwq-warn: #d97706;
+  --cwq-danger: #dc2626;
+
+  /* 原版外壳与表面色 */
+  --cwq-chrome-bg: #ffffff;
+  --cwq-chrome-2: #f7f8fa;
+  --cwq-chrome-text: #5b6472;
+  --cwq-chrome-strong: #1f2733;
+  --cwq-chrome-active: #2563eb;
+  --cwq-tabbar: #f2f4f7;
+  --cwq-hairline: #e8ebf0;
+  --cwq-chrome-top: 52px;
+
+  --cwq-surface: #ffffff;
+  --cwq-surface-subtle: #f7f8fa;
+  --cwq-surface-hover: #eef1f6;
+  --cwq-surface-tint: #f2f7ff;
+
+  /* 中性微阴影阶梯 */
+  --cwq-shadow-xs: 0 1px 2px rgba(20, 28, 40, 0.04);
+  --cwq-shadow-sm: 0 1px 2px rgba(20, 28, 40, 0.04), 0 6px 16px -4px rgba(20, 28, 40, 0.05);
+  --cwq-shadow-md: 0 2px 6px rgba(20, 28, 40, 0.05), 0 12px 26px -6px rgba(20, 28, 40, 0.08);
+  --cwq-shadow-lg: 0 12px 32px -6px rgba(20, 28, 40, 0.14), 0 4px 10px -2px rgba(20, 28, 40, 0.06);
+  --cwq-shadow-shell: 0 0 0 1px rgba(20, 28, 40, 0.05), 0 20px 50px -12px rgba(20, 28, 40, 0.1);
+
+  /* 圆角与字体（非配色） */
+  --cwq-radius-sm: 6px;
+  --cwq-radius-md: 10px;
+  --cwq-radius-lg: 14px;
+
+  --el-font-family: -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif;
+  --el-border-radius-base: 8px;
+  --el-border-radius-small: 6px;
+}

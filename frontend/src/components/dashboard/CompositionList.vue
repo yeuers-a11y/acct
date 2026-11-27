@@ -75,19 +75,19 @@ const money = (v) => reportNumber(v)
 
 <style scoped>
 .list { list-style: none; margin: 0; padding: 0; }
-.row + .row { margin-top: 10px; }
+.row + .row { margin-top: 11px; }
 .head { display: flex; align-items: baseline; gap: 8px; }
 .name {
-  flex: 1; min-width: 0; font-size: 12.5px; color: #182230;
+  flex: 1; min-width: 0; font-size: 12.5px; font-weight: 500; color: #182230;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .muted .name { color: #728094; }
 .amount { font-size: 12.5px; font-weight: 600; color: #182230; white-space: nowrap; }
 .muted .amount { color: #728094; font-weight: 500; }
-.foot { display: flex; align-items: center; gap: 8px; margin-top: 3px; }
-.track { flex: 1; height: 6px; border-radius: 3px; background: #f1f4f8; overflow: hidden; }
+.foot { display: flex; align-items: center; gap: 8px; margin-top: 4px; }
+.track { flex: 1; height: 7px; border-radius: 999px; background: #f1f4f8; overflow: hidden; }
 .fill {
-  display: block; height: 100%; border-radius: 3px;
+  display: block; height: 100%; border-radius: 999px;
   transition: width .5s cubic-bezier(.22,.61,.36,1);
 }
 .share { font-size: 11px; color: #9aa5b4; font-variant-numeric: tabular-nums; min-width: 42px; text-align: right; }

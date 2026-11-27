@@ -1,0 +1,173 @@
+/* ── Element Plus 非配色质感精修 ────────────────────────────────────────
+   仅保留圆角、阴影、过渡动画、内边距节奏、弹窗毛玻璃遮罩与细滚动条；
+   不覆盖 Element Plus 的任何颜色、背景色或边框色，完整保留原版配色。 */
+
+/* ── 按钮字重与按压手感 ─────────────────────────────────────────────────── */
+body .el-button {
+  font-weight: 500;
+  letter-spacing: 0.005em;
+  transition: background-color 0.16s ease, border-color 0.16s ease,
+    color 0.16s ease, box-shadow 0.16s ease, transform 0.12s ease;
+}
+
+body .el-button:active:not(.is-disabled):not(.is-link) {
+  transform: translateY(0.5px);
+}
+
+/* ── 输入框 / 下拉选择器过渡与圆角 ──────────────────────────────────────── */
+body .el-input__wrapper,
+body .el-select__wrapper,
+body .el-textarea__inner {
+  border-radius: var(--el-border-radius-base);
+  transition: box-shadow 0.16s ease, background-color 0.16s ease;
+}
+
+/* ── 浮层与下拉面板圆角、阴影与选项边距 ─────────────────────────────────── */
+body .el-popper.is-light,
+body .el-select-dropdown,
+body .el-dropdown-menu {
+  border-radius: var(--cwq-radius-md);
+  box-shadow: var(--cwq-shadow-lg);
+}
+
+body .el-select-dropdown__list {
+  padding: 4px 0;
+}
+
+body .el-select-dropdown__item {
+  border-radius: 6px;
+  margin: 1px 6px;
+  padding: 0 12px;
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+/* 顶栏 104px 窄期间下拉保持紧凑边距，防止「12 月 + 已结账」被挤掉 */
+body .period-popper .el-select-dropdown__item {
+  margin: 1px 2px;
+  padding: 0 8px;
+}
+
+body .el-dropdown-menu__item {
+  border-radius: 6px;
+  margin: 2px 6px;
+  padding: 6px 12px;
+  font-size: 13px;
+}
+
+/* ── 表格与分页圆角与字重 ───────────────────────────────────────────────── */
+body .el-table {
+  border-radius: 8px;
+}
+
+body .el-table--border {
+  overflow: hidden;
+}
+
+body .el-table th.el-table__cell {
+  font-weight: 600;
+  font-size: 12.5px;
+  letter-spacing: 0.01em;
+}
+
+body .el-pagination.is-background .el-pager li,
+body .el-pagination .el-pager li {
+  border-radius: 6px;
+  font-variant-numeric: tabular-nums;
+  transition: background-color 0.14s ease, color 0.14s ease;
+}
+
+/* ── 卡片、弹窗与提示框圆角、阴影与间距 ─────────────────────────────────── */
+body .el-card {
+  border-radius: var(--cwq-radius-md);
+  box-shadow: var(--cwq-shadow-sm);
+}
+
+body .el-card__header {
+  padding: 13px 18px;
+}
+
+body .el-overlay {
+  backdrop-filter: blur(3px);
+}
+
+body .el-dialog,
+body .el-message-box {
+  border-radius: var(--cwq-radius-lg);
+  box-shadow: var(--cwq-shadow-lg);
+  overflow: hidden;
+}
+
+body .el-dialog__header {
+  padding: 18px 22px 14px;
+  margin-right: 0;
+}
+
+body .el-dialog__title {
+  font-size: 16px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+}
+
+body .el-dialog__body {
+  padding: 20px 22px;
+}
+
+body .el-dialog__footer {
+  padding: 12px 22px 18px;
+}
+
+/* ── 标签、页签与警告条圆角/字重 ────────────────────────────────────────── */
+body .el-tag {
+  border-radius: 6px;
+  font-weight: 500;
+}
+
+body .el-tabs__item {
+  font-weight: 500;
+  transition: color 0.16s ease;
+}
+
+body .el-tabs__item.is-active {
+  font-weight: 600;
+}
+
+body .el-tabs__active-bar {
+  height: 2.5px;
+  border-radius: 2px;
+}
+
+body .el-alert {
+  border-radius: 8px;
+}
+
+body .el-message {
+  border-radius: 10px;
+  box-shadow: var(--cwq-shadow-lg);
+}
+
+/* ── 精细滚动条（仅尺寸与圆角，中性半透明灰） ───────────────────────────── */
+.sidebar::-webkit-scrollbar,
+.content::-webkit-scrollbar,
+.el-table__body-wrapper::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.sidebar::-webkit-scrollbar-thumb,
+.content::-webkit-scrollbar-thumb,
+.el-table__body-wrapper::-webkit-scrollbar-thumb {
+  background: rgba(144, 147, 153, 0.28);
+  border-radius: 999px;
+}
+
+.sidebar::-webkit-scrollbar-thumb:hover,
+.content::-webkit-scrollbar-thumb:hover,
+.el-table__body-wrapper::-webkit-scrollbar-thumb:hover {
+  background: rgba(144, 147, 153, 0.45);
+}
+
+.sidebar::-webkit-scrollbar-track,
+.content::-webkit-scrollbar-track,
+.el-table__body-wrapper::-webkit-scrollbar-track {
+  background: transparent;
+}

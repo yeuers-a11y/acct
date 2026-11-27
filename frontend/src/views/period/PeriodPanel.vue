@@ -26,11 +26,13 @@
           </template>
           <template v-else-if="carryInfo.has">
             <el-icon><CircleCheck /></el-icon>
-            <span>已结转 · {{ carryInfo.vouchers.join('、') || '—' }}</span>
-            <!-- 导入的结转凭证不算「系统生成」：重新结转不会动它们，
-                 得让人一眼看见它们的存在（审查 F05）。 -->
-            <span v-if="(carryInfo.imported_vouchers || []).length"
-                  class="plain">另有导入的 {{ carryInfo.imported_vouchers.join('、') }}，需手工处理</span>
+            <span class="tile-status-copy">
+              <span>已结转 · {{ carryInfo.vouchers.join('、') || '—' }}</span>
+              <!-- 导入的结转凭证不算「系统生成」：重新结转不会动它们，
+                   得让人一眼看见它们的存在（审查 F05）。 -->
+              <span v-if="(carryInfo.imported_vouchers || []).length"
+                    class="plain">（另有导入的 {{ carryInfo.imported_vouchers.join('、') }}，需手工处理）</span>
+            </span>
           </template>
           <template v-else>
             <span class="plain">本期尚未结转</span>
@@ -822,17 +824,27 @@ async function doYearEnd() {
 /* ---- 页首 ---- */
 .headline {
   display: flex;
-  align-items: baseline;
-  gap: 10px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
   flex-wrap: wrap;
   margin-bottom: 16px;
+  padding: 14px 18px;
+  background: var(--cwq-surface, #fff);
+  border: 1px solid var(--cwq-border);
+  border-radius: 12px;
+  box-shadow: var(--cwq-shadow-xs);
 }
-.headline-main { display: flex; align-items: baseline; gap: 10px; }
-.eyebrow { font-size: 12px; color: var(--cwq-muted); }
+.headline-main { display: flex; align-items: center; gap: 12px; }
+.eyebrow {
+  font-size: 12px; font-weight: 500; color: var(--cwq-muted);
+  padding: 3px 9px; border-radius: 999px; background: #f2f4f7;
+}
 .headline-code {
-  font-size: 26px;
-  font-weight: 650;
-  letter-spacing: -0.01em;
+  font-size: 24px;
+  font-weight: 700;
+  color: var(--cwq-chrome-strong, #0f172a);
+  letter-spacing: -0.02em;
   font-variant-numeric: tabular-nums;
 }
 
@@ -849,16 +861,22 @@ async function doYearEnd() {
 .tile {
   display: flex;
   flex-direction: column;
-  background: #fff;
+  background: var(--cwq-surface, #fff);
   border: 1px solid var(--cwq-border);
-  border-radius: 8px;
-  padding: 14px;
+  border-radius: 12px;
+  padding: 16px;
+  box-shadow: var(--cwq-shadow-sm);
+  transition: border-color .16s ease, box-shadow .16s ease;
 }
-.tile-head { display: flex; align-items: center; gap: 9px; margin-bottom: 10px; }
+.tile:hover {
+  border-color: var(--cwq-border-strong, #cbd3e1);
+  box-shadow: var(--cwq-shadow-md);
+}
+.tile-head { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; }
 .tile-icon {
-  width: 26px;
-  height: 26px;
-  border-radius: 6px;
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
   display: grid;
   place-items: center;
   font-size: 15px;
@@ -868,14 +886,14 @@ async function doYearEnd() {
 .tile-icon.green  { background: #f0fdf4; color: #16a34a; }
 .tile-icon.red    { background: #fef2f2; color: #dc2626; }
 .tile-icon.purple { background: #f5f3ff; color: #7c3aed; }
-.tile-title { font-weight: 600; font-size: 14px; }
+.tile-title { font-weight: 650; font-size: 14.5px; color: var(--cwq-text); }
 
-/* 状态行是这一块的重点：颜色 + 图标，不用读文字就知道能不能点 */
 .tile-status {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 5px;
   font-size: 12px;
+  font-weight: 500;
   line-height: 1.5;
   margin-bottom: 8px;
   min-height: 18px;
@@ -883,7 +901,9 @@ async function doYearEnd() {
 .tile-status.ok   { color: #15803d; }
 .tile-status.warn { color: #b45309; }
 .tile-status.idle { color: var(--cwq-muted); }
-.tile-status .el-icon { flex: none; }
+.tile-status .el-icon { flex: none; margin-top: 3px; }
+.tile-status-copy { min-width: 0; }
+.tile-status-copy .plain { color: var(--cwq-muted); font-weight: 400; }
 
 .tile-desc {
   margin: 0 0 12px;
@@ -892,12 +912,8 @@ async function doYearEnd() {
   color: var(--cwq-muted);
   flex: 1;
 }
-.tile-btn { width: 100%; margin: 0; }
+.tile-btn { width: 100%; margin: 0; border-radius: 8px; }
 
-/* ---- 本年利润科目这一行 ----
-   它**就是一个字段**：值本身就是控件，选中即生效，所以没有「设置」按钮。
-   找不到时整行转成琥珀色 —— 这一格动不了的原因是「没有本年利润科目」，
-   得让人一眼看见，而不是点下去才知道。 */
 .tile-profit {
   display: flex;
   align-items: center;
@@ -913,16 +929,16 @@ async function doYearEnd() {
 }
 .tile-profit :deep(.tile-profit-select) { flex: 1 1 auto; min-width: 0; }
 .tile-profit.warn :deep(.el-select__selected-item),
-.tile-profit.warn :deep(.el-select__placeholder) { color: #b45309; font-weight: 600; }
+.tile-profit.warn :deep(.el-select__placeholder) { color: var(--cwq-warn, #b45309); font-weight: 600; }
 
 /* ---- 整年月度宫格 ---- */
-.year-card { padding: 16px; }
+.year-card { padding: 18px 20px; border-radius: 12px; }
 
 .months {
   display: grid;
   grid-template-columns: repeat(4, 1fr);
-  gap: 14px;
-  margin: 18px 0 16px;
+  gap: 12px;
+  margin: 16px 0;
 }
 @media (max-width: 1280px) { .months { grid-template-columns: repeat(3, 1fr); } }
 @media (max-width: 720px)  { .months { grid-template-columns: repeat(2, 1fr); } }
@@ -932,31 +948,35 @@ async function doYearEnd() {
   font: inherit;
   text-align: left;
   cursor: pointer;
-  padding: 18px 18px 16px;
+  padding: 16px 18px;
   min-height: 104px;
-  border-radius: 8px;
+  border-radius: 10px;
   border: 1px solid var(--cwq-border);
-  background: #fff;
+  background: var(--cwq-surface, #fff);
   display: flex;
   flex-direction: column;
   gap: 8px;
   justify-content: space-between;
-  transition: border-color .15s, box-shadow .15s, background-color .15s;
+  transition: border-color .16s, box-shadow .16s, background-color .16s, transform .14s;
 }
-.month:hover { border-color: #c3cad6; }
+.month:hover {
+  border-color: var(--cwq-border-strong, #cbd3e1);
+  box-shadow: var(--cwq-shadow-sm);
+  transform: translateY(-1px);
+}
 .month:focus-visible { outline: 2px solid var(--cwq-primary); outline-offset: 1px; }
 
 .m-code { font-size: 16px; font-weight: 650; letter-spacing: -0.01em; font-variant-numeric: tabular-nums; }
-.m-stat { font-size: 13px; color: var(--cwq-muted); font-variant-numeric: tabular-nums; }
+.m-stat { font-size: 12.5px; color: var(--cwq-muted); font-variant-numeric: tabular-nums; }
 
 .m-bar {
   display: block;
-  height: 4px;
-  border-radius: 2px;
+  height: 5px;
+  border-radius: 999px;
   background: #eef1f5;
   overflow: hidden;
 }
-.m-bar-fill { display: block; height: 100%; border-radius: 2px; }
+.m-bar-fill { display: block; height: 100%; border-radius: 999px; transition: width .3s ease; }
 
 .month.locked { background: #f6fbf7; border-color: #cfe9d6; }
 .month.locked .m-code { color: #15803d; }
@@ -970,7 +990,7 @@ async function doYearEnd() {
 
 .month.current {
   border-color: var(--cwq-primary);
-  box-shadow: 0 0 0 2px rgba(37, 99, 235, .18);
+  box-shadow: 0 0 0 2px rgba(37, 99, 235, .18), var(--cwq-shadow-sm);
 }
 
 .legend {
@@ -986,11 +1006,14 @@ async function doYearEnd() {
   width: 8px;
   height: 8px;
   border-radius: 50%;
-  margin-right: 5px;
+  margin-right: 6px;
   vertical-align: middle;
 }
 .dot.ok   { background: var(--cwq-ok); }
 .dot.warn { background: var(--cwq-warn); }
 .dot.idle { background: #d5d8dd; }
 .dot.cur  { background: var(--cwq-primary); }
+@media (prefers-reduced-motion: reduce) {
+  .month, .tile { transition: none; transform: none; }
+}
 </style>

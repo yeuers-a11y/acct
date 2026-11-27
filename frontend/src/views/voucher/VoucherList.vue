@@ -570,10 +570,11 @@ watch(() => [store.bookId, store.periodId, store.periods.length], () => {
   user-select: none;
   display: inline-flex;
   align-items: center;
-  gap: 3px;
-  padding: 1px 4px;
-  margin: -1px -4px;
-  border-radius: 3px;
+  gap: 4px;
+  padding: 2px 6px;
+  margin: -2px -6px;
+  border-radius: 5px;
+  transition: background-color 0.14s ease, color 0.14s ease;
 }
 .sort-head:hover { background: var(--el-fill-color-light); }
 .sort-head.on { color: var(--el-color-primary); font-weight: 600; }

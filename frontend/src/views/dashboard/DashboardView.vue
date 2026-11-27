@@ -434,9 +434,7 @@ const unpostedPl = computed(() => {
 }
 
 .board {
-  /* `1fr` 是 `minmax(auto, 1fr)` 的简写 —— auto 那一侧取**内容最小宽**，
-     于是窄屏下网格撑不出栏宽、只能整体横向溢出（卡片被推到屏幕外，
-     右侧金额看不见）。must 写成 minmax(0, 1fr) 才允许收缩。 */
+  /* `1fr` 是 `minmax(auto, 1fr)` 的简写 —— 必须写成 minmax(0, 1fr) 才允许收缩。 */
   display: grid; grid-template-columns: repeat(12, minmax(0, 1fr));
   gap: 14px; transition: opacity .18s ease;
 }
@@ -446,10 +444,11 @@ const unpostedPl = computed(() => {
 .card {
   background: #fff;
   border: 1px solid var(--line);
-  border-radius: 8px;
-  padding: 18px;
+  border-radius: 12px;
+  padding: 18px 20px;
   box-shadow: 0 1px 2px rgba(27, 44, 72, .04), 0 8px 24px rgba(27, 44, 72, .05);
   min-width: 0;
+  transition: border-color .16s ease, box-shadow .16s ease;
 }
 
 .span12 { grid-column: span 12; }
@@ -458,92 +457,114 @@ const unpostedPl = computed(() => {
 
 /* ---- Hero ---- */
 .hero {
+  position: relative;
+  overflow: hidden;
   grid-column: span 4;
   padding: 24px;
+  background: #fff;
   box-shadow: 0 1px 2px rgba(27, 44, 72, .04), 0 12px 32px rgba(27, 44, 72, .07);
   display: flex; flex-direction: column;
 }
 .eyebrow {
-  font-size: 11px; font-weight: 700; letter-spacing: .1em;
+  font-size: 11.5px; font-weight: 650; letter-spacing: .08em;
   color: var(--muted); text-transform: none; margin-bottom: 10px;
 }
 .hero-value {
-  font-size: 44px; font-weight: 600; line-height: 1.05;
-  letter-spacing: -.01em; color: var(--ink);
-  /* 大数字用**比例数字**：tabular 会让 121 显得松 */
+  font-size: 44px; font-weight: 650; line-height: 1.05;
+  letter-spacing: -.02em; color: var(--ink);
+  /* 大数字用比例数字 */
   font-variant-numeric: proportional-nums;
   /* 金额不折行：放不下时由 fitHero() 缩字号（见 script） */
   white-space: nowrap;
 }
 /* 负号跟数字同色：亏的钱一眼要看出来，不能是灰的 */
-.hero-sign { font-weight: 600; }
-.hero-row { display: flex; align-items: baseline; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
+.hero-sign { font-weight: 650; }
+.hero-row { display: flex; align-items: center; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
 .delta-note { font-size: 12px; color: var(--muted); }
 .hero-margin { margin-top: 10px; font-size: 13px; color: #5b6472; }
-.hero-margin strong { color: var(--ink); font-size: 15px; font-weight: 600; }
+.hero-margin strong { color: var(--ink); font-size: 15px; font-weight: 650; }
 /* 盈亏色要压过上面的墨色 —— 净利率是亏的，得一眼看出是亏 */
 .hero-margin strong.gain { color: v-bind(INCOME); }
 .hero-margin strong.loss { color: v-bind(EXPENSE); }
 .hero-spark { margin-top: auto; padding-top: 16px; }
-.spark-caption { margin-top: 6px; font-size: 10.5px; color: var(--faint); }
+.spark-caption { margin-top: 6px; font-size: 11px; color: var(--faint); }
 
 /* ---- KPI ---- */
 .kpis {
   grid-column: span 8;
   display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px;
 }
-/* 同行卡片被拉齐高度时，多出来的空间**上下分**，而不是全堆在下面 ——
-   空白压在底部看着像卡片没画完。 */
 .kpi {
-  padding: 16px 18px;
+  padding: 18px 20px;
   display: flex; flex-direction: column; justify-content: center;
+}
+.kpi:hover {
+  border-color: #d5dde8;
+  box-shadow: 0 4px 16px -4px rgba(27, 44, 72, 0.08);
 }
 .card.fill-v { display: flex; flex-direction: column; }
 .card.fill-v .nets { flex: 1; display: flex; flex-direction: column; justify-content: center; }
-.kpi-label { font-size: 12px; color: var(--muted); margin-bottom: 8px; }
+.kpi-label { font-size: 12.5px; font-weight: 500; color: var(--muted); margin-bottom: 8px; }
 .kpi-value {
-  font-size: 24px; font-weight: 600; color: var(--ink); line-height: 1.1;
-  font-variant-numeric: tabular-nums; letter-spacing: -.01em;
+  font-size: 25px; font-weight: 650; color: var(--ink); line-height: 1.15;
+  font-variant-numeric: tabular-nums; letter-spacing: -.015em;
   white-space: nowrap;
 }
 .kpi-sub {
-  margin-top: 7px; font-size: 11.5px; color: var(--faint);
+  margin-top: 8px; font-size: 11.5px; color: var(--faint);
   display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
 }
 .money { font-variant-numeric: tabular-nums; }
 /* 利润：红是赚、绿是亏，数字不带负号 */
 .gain { color: v-bind(INCOME); }
 .loss { color: v-bind(EXPENSE); }
-/* 负数是**红字** —— 记账系统里红字就是负，这是全局约定，不随本卡口径变。 */
+/* 负数是红字 */
 .neg { color: v-bind(INCOME); }
-/* 涨跌配色按**国内惯例：红涨绿跌**（与国际市场相反）。 */
-.d1 { color: v-bind(INCOME); }
-.d-1 { color: v-bind(EXPENSE); }
-.d0 { color: var(--muted); }
-.delta { font-weight: 600; font-size: 12.5px; }
-.delta.sm { font-size: 11px; }
+/* 涨跌配色按国内惯例：红涨绿跌 */
+.d1 {
+  color: v-bind(INCOME);
+  background: rgba(239, 68, 68, 0.09);
+  padding: 2px 7px; border-radius: 999px;
+}
+.d-1 {
+  color: v-bind(EXPENSE);
+  background: rgba(13, 148, 136, 0.09);
+  padding: 2px 7px; border-radius: 999px;
+}
+.d0 {
+  color: var(--muted);
+  background: var(--cwq-surface-hover, #f1f5f9);
+  padding: 2px 7px; border-radius: 999px;
+}
+.delta { font-weight: 600; font-size: 12px; display: inline-flex; align-items: center; }
+.delta.sm { font-size: 11px; padding: 1px 6px; }
 
 /* ---- 卡片头 ---- */
-.card-head { display: flex; align-items: baseline; gap: 10px; margin-bottom: 12px; }
+.card-head { display: flex; align-items: baseline; gap: 10px; margin-bottom: 14px; }
 .legend { display: flex; gap: 16px; margin-left: auto; }
 .key { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); }
-.line-key { display: inline-block; width: 14px; height: 2px; border-radius: 2px; background: var(--k); }
-.card-head .title { font-size: 14px; font-weight: 600; color: var(--ink); }
+.line-key { display: inline-block; width: 14px; height: 2.5px; border-radius: 2px; background: var(--k); }
+.card-head .title { font-size: 14.5px; font-weight: 650; color: var(--ink); letter-spacing: -.01em; }
 .card-head .hint { font-size: 11.5px; color: var(--faint); }
 
 /* ---- 资产负债 ---- */
 .bal { list-style: none; margin: 0; padding: 0; }
-.bal-row + .bal-row { margin-top: 12px; }
+.bal-row + .bal-row { margin-top: 13px; }
 .bal-head { display: flex; align-items: baseline; gap: 8px; }
-.bal-name { flex: 1; font-size: 12.5px; color: var(--ink); }
+.bal-name { flex: 1; font-size: 12.5px; font-weight: 500; color: var(--ink); }
 .bal-amt { font-size: 12.5px; font-weight: 600; color: var(--ink); white-space: nowrap; }
 .bal-amt.neg { color: v-bind(INCOME); }
-.bal-track { display: block; height: 6px; margin-top: 4px; border-radius: 3px; background: #f1f4f8; overflow: hidden; }
-.bal-fill { display: block; height: 100%; border-radius: 3px; transition: width .5s cubic-bezier(.22,.61,.36,1); }
-/* 平衡提示用墨色：它不是「好消息」也不是「坏消息」，只是一句陈述；
-   染成绿色会让它看着像另一个指标。不平时才转红。 */
-.bal-check { margin-top: 14px; font-size: 12px; color: var(--ink); }
-.bal-check.bad { color: v-bind(INCOME); font-weight: 600; }
+.bal-track { display: block; height: 7px; margin-top: 5px; border-radius: 999px; background: #f1f4f8; overflow: hidden; }
+.bal-fill { display: block; height: 100%; border-radius: 999px; transition: width .5s cubic-bezier(.22,.61,.36,1); }
+.bal-check {
+  margin-top: 14px;
+  font-size: 12px;
+  color: var(--ink);
+}
+.bal-check.bad {
+  color: v-bind(INCOME);
+  font-weight: 600;
+}
 .bal-pl { margin-top: 8px; font-size: 11.5px; color: var(--faint); }
 .empty { font-size: 12px; color: var(--faint); padding: 18px 0; text-align: center; }
 .table-card { grid-column: span 12; }

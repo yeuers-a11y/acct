@@ -2777,7 +2777,14 @@ watch(() => [store.bookId, store.periodId, store.currentYear, pageTarget.value],
 /* 自动保存的「准信」：页脚里最该被一眼扫到的一句，字号抬到 13px 并加粗。
    12px 的小绿字混在页脚一排灰字里，录凭证的人根本不会注意到它，
    那这条准信等于没有 —— 存没存进去、存的哪一刻，全靠它说。 */
-.saved-tag { color: #529b2e; font-size: 13px; font-weight: 700; }
+.saved-tag {
+  color: #529b2e;
+  background: #f0f9eb;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 12.5px;
+  font-weight: 700;
+}
 
 .row-del { font-size: 17px; color: #d93025; cursor: pointer; }
 .row-del.is-off { color: #dcdfe6; cursor: not-allowed; }

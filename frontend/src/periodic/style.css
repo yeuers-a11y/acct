@@ -112,7 +112,6 @@
   color: var(--cwq-primary, #2563eb);
 }
 
-/* 这块里真正要点的那个动作。其余按钮一律描边，主次一眼分得开。 */
 .pd-btn.pd-primary {
   border-color: var(--cwq-primary, #2563eb);
   background: var(--cwq-primary, #2563eb);
@@ -248,23 +247,27 @@
 
 .pd-card {
   margin: 0 0 16px;
-  border: 1px solid var(--cwq-border, #e4e7ed);
-  border-radius: 8px;
-  background: #fff;
+  border: 1px solid var(--cwq-border, #dfe4ee);
+  border-radius: var(--cwq-radius-md, 10px);
+  background: var(--cwq-surface, #fff);
+  box-shadow: var(--cwq-shadow-sm);
 }
 
 .pd-card-head {
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 12px 18px;
+  padding: 13px 18px;
   border-bottom: 1px solid var(--cwq-hairline, #e8ebf0);
+  background: #fff;
+  border-radius: var(--cwq-radius-md, 10px) var(--cwq-radius-md, 10px) 0 0;
 }
 
 .pd-card-head h2 {
   margin: 0;
   font-size: 15px;
-  font-weight: 600;
+  font-weight: 650;
+  color: var(--cwq-text, #303133);
 }
 
 .pd-card-foot {
@@ -276,7 +279,7 @@
   padding: 12px 18px;
   border-top: 1px solid var(--cwq-hairline, #e8ebf0);
   background: #fafbfc;
-  border-radius: 0 0 8px 8px;
+  border-radius: 0 0 var(--cwq-radius-md, 10px) var(--cwq-radius-md, 10px);
 }
 
 .pd-card-actions {

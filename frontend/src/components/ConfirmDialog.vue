@@ -64,37 +64,39 @@ function onCancel() {
 
 <style>
 .cwq-confirm.el-dialog {
-  border-radius: 10px;
+  border-radius: 14px;
   overflow: hidden;
   box-shadow: 0 12px 32px rgba(24, 32, 51, .12);
 }
 .cwq-confirm .el-dialog__header { display: none; }
-.cwq-confirm .el-dialog__body { padding: 20px 22px 18px; }
+.cwq-confirm .el-dialog__body { padding: 22px 24px 18px; }
 .cwq-confirm .el-dialog__footer {
-  padding: 0 22px 20px;
+  padding: 12px 24px 18px;
+  border-top: 1px solid var(--cwq-hairline);
+  background: #fafbfc;
   display: flex;
   justify-content: flex-end;
   gap: 8px;
 }
 .cwq-confirm .el-dialog__footer .el-button { margin-left: 0; }
 
-.cwq-confirm__head { display: flex; align-items: flex-start; gap: 11px; }
+.cwq-confirm__head { display: flex; align-items: flex-start; gap: 12px; }
 .cwq-confirm__text { min-width: 0; padding-top: 1px; }
-.cwq-confirm__title { font-size: 15px; font-weight: 650; letter-spacing: -0.01em; color: var(--cwq-text); }
+.cwq-confirm__title { font-size: 15.5px; font-weight: 650; letter-spacing: -0.01em; color: var(--cwq-text); }
 .cwq-confirm__lead {
   margin: 5px 0 0;
-  font-size: 12px;
+  font-size: 12.5px;
   line-height: 1.7;
   color: var(--cwq-muted);
 }
 
 .cwq-confirm__icon {
-  width: 26px;
-  height: 26px;
-  border-radius: 6px;
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
   display: grid;
   place-items: center;
-  font-size: 15px;
+  font-size: 16px;
   flex: none;
 }
 .cwq-confirm__icon.primary { background: #eff5ff; color: #2563eb; }
@@ -107,8 +109,8 @@ function onCancel() {
   font-size: 12px;
   line-height: 1;
   font-variant-numeric: tabular-nums;
-  padding: 5px 9px;
-  border-radius: 5px;
+  padding: 5px 10px;
+  border-radius: 6px;
   background: #f4f6f9;
   border: 1px solid var(--cwq-border);
   color: var(--cwq-text);

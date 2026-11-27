@@ -331,12 +331,21 @@ watch([periodId, fromId], load)
 
 /* 加载失败横幅与工具条之间的距离（el-alert 默认贴着上面那一块）。 */
 .mb { margin-bottom: 12px; }
-.report-head { text-align: center; margin-bottom: 10px; }
-.report-title { margin: 0 0 4px; font-size: 19px; letter-spacing: 4px; }
-.report-sub { font-size: 13px; color: var(--cwq-muted); }
-.ledger :deep(.cell) { padding: 4px 8px; }
-/* 总账 / 明细账是多级表头，Element Plus 对 thead.is-group 自带浅灰底；
-   余额表是单级表头，默认白底，并排看差一层灰。补成同一种灰。 */
+.report-head {
+  text-align: center;
+  margin-bottom: 12px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--cwq-hairline);
+}
+.report-title {
+  margin: 0 0 6px;
+  font-size: 20px;
+  font-weight: 700;
+  color: var(--cwq-text);
+  letter-spacing: 4px;
+}
+.report-sub { font-size: 12.5px; color: var(--cwq-muted); }
+.ledger :deep(.cell) { padding: 5px 8px; }
 .ledger :deep(th.el-table__cell) { background: var(--el-fill-color-light); }
 .balance-check { margin-bottom: 10px; }
 .balance-period-select { width: 104px; }

@@ -1729,16 +1729,18 @@ onBeforeUnmount(() => {
    「拖放」撑成一个空旷的大盒子。箭头缩到 34px、外边距归零。 */
 .invoice-upload-card :deep(.el-upload-dragger) {
   padding: 14px 0;
-  /* 收拾一下：图标与文字居中、图标装进淡色圆底、整块一点点底色 ——
-     之前图标与文字都靠左，右侧空一大块，看着像没排完。 */
   align-items: center;
   gap: 12px;
   text-align: center;
   border-radius: 10px;
   background: #fafbfc;
   border-color: #e4e7ed;
+  transition: border-color .16s ease, background-color .16s ease;
 }
-.invoice-upload-card :deep(.el-upload-dragger:hover) { border-color: var(--el-color-primary); background: #f4f8ff; }
+.invoice-upload-card :deep(.el-upload-dragger:hover) {
+  border-color: var(--el-color-primary);
+  background: #f4f8ff;
+}
 .invoice-upload-card :deep(.el-upload-dragger .el-icon--upload) {
   font-size: 22px;
   width: 52px; height: 52px;
@@ -1749,8 +1751,8 @@ onBeforeUnmount(() => {
 }
 .invoice-upload-card :deep(.el-upload__text) { color: #606266; }
 /* 选中的文件多到几十份时不给它无限长高：内部滚动，标题与上传按钮留在原位。 */
-.picked-list { margin-top: 10px; border: 1px solid #e4e7ed; background: #fafbfc; }
-.picked-head { display: flex; align-items: center; justify-content: space-between; padding: 6px 10px; border-bottom: 1px solid #e4e7ed; font-size: 12px; color: #475467; }
+.picked-list { margin-top: 10px; border: 1px solid #e4e7ed; border-radius: 8px; background: #fafbfc; overflow: hidden; }
+.picked-head { display: flex; align-items: center; justify-content: space-between; padding: 7px 12px; border-bottom: 1px solid #e4e7ed; font-size: 12px; font-weight: 500; color: #475467; }
 .picked-scroll { max-height: 180px; overflow-y: auto; }
 .picked-row { display: flex; align-items: center; gap: 10px; padding: 4px 10px; font-size: 12px; }
 .picked-row .muted { font-size: 12px; }
