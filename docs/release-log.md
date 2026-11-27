@@ -12,6 +12,83 @@
 
 ---
 
+## 2026-11-27（第二趟）· 生产机 43.138.178.174（可拖动悬浮财会计算器）`c90216d`
+
+**上的是什么**：宿主整包，**一整趟**。线上被替换的那一版是 `57ad244`
+（同日第一趟，界面打磨）。
+
+| 提交 | 内容 |
+| --- | --- |
+| `c90216d` | feat(ui)：新增可拖动悬浮财会计算器 |
+
+**纯前端**：`frontend/src/components/FloatingCalculator.vue`（新，734 行）、
+`frontend/src/utils/wingsCalc.js`（新，437 行）、`frontend/src/layouts/MainLayout.vue`
+（挂载 + 导入共 2 行）、`frontend/tests/floating_calculator.test.mjs`（新，149 行）。
+后端 `backend/app/`、`migrations/`、`deploy/` **逐字未变**（发布脚本自校验仍是
+`2bd107299862`）。
+
+### 这一趟加了什么
+
+* **可拖动的悬浮财会计算器**：挂在 `MainLayout` 上，全站页面都能用。
+* **高精度十进制四则运算**：`wingsCalc.js` 用 `{ coeff: BigInt, scale }` 表示
+  金额，**全程不碰浮点** —— `0.1 + 0.2` 这类误差在账上不可接受。
+* **人民币大写金额转换**。
+* **浮窗位置约束**：拖动时约束在视口内。
+
+### 闸门
+
+| 闸门 | 结果 | 说明 |
+| --- | --- | --- |
+| 后端全量 pytest | **通过**（退出码 0） | `4684 passed / 24 skipped`，0 失败 —— 后端没改，仍跑全量 |
+| 前端 `node --test tests/*.test.mjs` | **335 passed / 0 failed** | 比上一趟的 330 多 5 条，就是新增的计算器用例 |
+| 前端 `npm run check` | **288 个文件通过** | 比上一趟的 285 多 3 个新文件 |
+| 前端 `VITE_BASE=https://cdn.xins.live/ npm run build` | **通过** | brotli 预压缩 171 个文件，2363 KB → 690 KB |
+| 文档四闸 | **通过** | `ARCHITECTURE.md` 重建后逐字未变；目录全部命中；段号契约成立；`archdoc-refs.test.mjs` 7 条通过 |
+| `deploy/tests/test_deploy.sh` 沙箱演练 | **通过**（365 / 0） | |
+| `tools/check-artifact-clean.py` | **通过**（后端 406 / deploy 42 / 前端 351 个成员） | |
+| `sha256sum --check` | 本地 3 个 OK；目标机再校验 3 个 OK | |
+| **GitHub Actions** | **没跑成** | 与 11-24 / 11-25 / 11-26 / 11-27 第一趟同一症状（账户付费额度），CI 本来就不是生产发布的闸门，这趟走「本地出产物 → scp 投放」 |
+| `docker` | **未跑** | 离线环境装不了依赖 |
+
+### 投放与发布
+
+产物在**已提交的树**上出（后端与 `deploy/` 取自 `git archive c90216d`，
+前端取自工作区刚构建出的 `dist/`）。scp 到
+`/root/cwq-release-c90216d9d5f3/artifact/`，目标机再校验三个 OK；发布脚本从
+产物里取（`tar -xzf cwq-deploy-c90216d9d5f3.tar.gz`），四个参数一次给全，
+`setsid` 脱离 SSH 会话，日志落 `/root/deploy-c90216d9d5f3.log`，退出码落
+`.exit` 文件（退出码 **0**）。
+
+| 时刻 | 事件 |
+| --- | --- |
+| 14:36:35 | 产物校验和通过、版本 `c90216d9d5f3`；发布脚本与产物同版（`2bd107299862`） |
+| 14:36:37 | 备份现场到 `.releases/20261127-143635`；锁文件与现网一致，venv 不改写 |
+| 14:36:39 | 备份数据库（`database-before-migration.sql`），`db_backup.err` 为空 |
+| 14:36:41 | **schema 版本 `0065_db_tuning_indexes`（head）**（与迁移前相同 ⇒ 这次迁移是空操作，库没动） |
+| 14:36:41 | 启动预检通过（这一版的代码 + 迁移后的库）；socket 判定通过 |
+| 14:36:42 | 代码切到 `c90216d9d5f3`；静态资源上传 OSS：174 个文件，100 新上传、74 已存在跳过 |
+| 14:36:46 | 边缘缓存校正：174 个带 ACAO，0 缺 |
+| 14:37:01 | 前端产物切到 `releases/dist-c90216d9d5f3-20261127-143635` |
+| 14:37:05 | `/api/health` 应答（`{"ok":true,...,"env":"prod"}`）；前端在服务，且线上跑的就是这一版 |
+| 14:37:08 | 发布后体检全过（备份定时器、调度看门狗、日志轮转、TRUSTED_PROXIES） |
+
+### 发布后验证
+
+```bash
+systemctl is-active cwq-api                       # active
+curl -fsS http://127.0.0.1:8000/api/health        # {"ok":true,"service":"cwq-accounting","env":"prod"}
+curl -fsS --resolve acct.xins.live:443:127.0.0.1 \
+  https://acct.xins.live/runtime-config.js         # version":"c90216d9d5f3"
+```
+
+线上入口 HTML 的入口包换成了 `https://cdn.xins.live/assets/index-smwqPowC.js`
+（CSS 仍是 `index-D-hUDDdt.css`，这一趟没动样式）。计算器落在 `MainLayout`
+懒加载 chunk 里：`MainLayout-m_ANHEdX.js`，线上与本地
+**sha256 前 16 位均为 `ceec1f288b0fc5fd`**，逐字一致；chunk 内含「大写金额」
+的实现。`api.err.log` 无报错。
+
+---
+
 ## 2026-11-27 · 生产机 43.138.178.174（界面打磨：保留原版配色，升级圆角、层次与登录页版式）`57ad244`
 
 **上的是什么**：宿主整包，**一整趟**。线上被替换的那一版是 `31d6754`。
