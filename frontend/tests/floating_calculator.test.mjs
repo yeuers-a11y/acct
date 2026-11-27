@@ -177,16 +177,22 @@ test('结构护栏：仅保留可拖动计算器，移除其余小工具且不�
   assert.doesNotMatch(calcCmp, /每日财会签|专注计时|随手便签/)
 })
 
-test('结构护栏：算出即自动复制，且不再保留手动「复制」按钮', () => {
+test('结构护栏：算出即自动复制，不再保留手动「复制」按钮与开关', () => {
   const calcCmp = read('src/components/FloatingCalculator.vue')
 
   // 自动复制：结果一出来就写剪贴板
   assert.match(calcCmp, /next\.lastResult/)
   assert.match(calcCmp, /copyText\(next\.lastResult, 'num'\)/)
-  assert.match(calcCmp, /v-model="autoCopy"/)
-  assert.match(calcCmp, /算出后自动复制/)
 
   // 手动「复制」按钮已经去掉（自动复制之后它就是多余的）
   assert.doesNotMatch(calcCmp, /copyCalcValue/)
   assert.doesNotMatch(calcCmp, />复制</)
+
+  // 自动复制没有开关：常开，不给「关掉」这条路
+  assert.doesNotMatch(calcCmp, /autoCopy/)
+  assert.doesNotMatch(calcCmp, /算出后自动复制/)
+
+  // 标题就是「计算器」
+  assert.match(calcCmp, /<span class="cwq-calc-title">计算器<\/span>/)
+  assert.doesNotMatch(calcCmp, /财会计算器/)
 })
