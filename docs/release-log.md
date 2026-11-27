@@ -12,6 +12,82 @@
 
 ---
 
+## 2026-11-27 · 生产机 43.138.178.174（界面打磨：保留原版配色，升级圆角、层次与登录页版式）`57ad244`
+
+**上的是什么**：宿主整包，**一整趟**。线上被替换的那一版是 `31d6754`。
+
+| 提交 | 内容 |
+| --- | --- |
+| `a8515ff` | style(ui)：保留原版配色并升级前端布局、圆角与层次质感 |
+| `446f1e5` | style(login)：调整登录页左侧特性文案 |
+| `57ad244` | merge(界面)：并入界面打磨这一趟（保留原版配色，升级圆角与层次质感） |
+
+**纯前端**：`frontend/src/` 下 25 个文件（含新增 `styles/tokens.css` 与
+`styles/element-theme.css` 两个样式文件）。后端 `backend/app/`、`migrations/`、
+`deploy/` **逐字未变**（发布脚本自校验仍是 `2bd107299862`）。
+
+### 这一趟解决什么
+
+* **配色不动**：新增的设计令牌层只沉淀**间距、圆角、阴影阶梯与字体**，
+  颜色值与原版逐字一致，也不覆盖 Element Plus 的默认配色 —— 换的是
+  「层次感」，不是「换皮」。
+* **层次**：统一的四级微阴影阶梯（`--cwq-shadow-xs/sm/md/lg`）、三级圆角
+  令牌，卡片、弹窗、外壳获得一致的体积感。
+* **版式**：登录页重做（`LoginView.vue` 改动 541 行），账套、期初、期间、
+  报表、凭证、看板等页面统一了容器、表格与工具条的间距节奏。
+
+### 闸门
+
+| 闸门 | 结果 | 说明 |
+| --- | --- | --- |
+| 后端全量 pytest | **通过**（退出码 0） | `4684 passed / 24 skipped`，0 失败 —— 后端没改，仍跑全量 |
+| 前端 `node --test tests/*.test.mjs` | **330 passed / 0 failed** | |
+| 前端 `npm run check` | **285 个文件通过** | 语法自检 |
+| 前端 `VITE_BASE=https://cdn.xins.live/ npm run build` | **通过** | brotli 预压缩 171 个文件，2341 KB → 684 KB |
+| 文档四闸 | **通过** | `ARCHITECTURE.md` 重建后逐字未变；目录全部命中；段号契约成立；`archdoc-refs.test.mjs` 7 条通过 |
+| `deploy/tests/test_deploy.sh` 沙箱演练 | **通过**（365 / 0） | |
+| `tools/check-artifact-clean.py` | **通过**（后端 406 / deploy 42 / 前端 351 个成员） | |
+| `sha256sum --check` | 本地 3 个 OK；目标机再校验 3 个 OK | |
+| **GitHub Actions** | **没跑成** | 与 2026-11-24 / 11-25 / 11-26 同一症状（账户付费额度），CI 本来就不是生产发布的闸门，这趟走「本地出产物 → scp 投放」 |
+| `docker` | **未跑** | 离线环境装不了依赖 |
+
+### 投放与发布
+
+产物在**已提交的树**上出（后端与 `deploy/` 取自 `git archive 57ad244`，
+前端取自工作区刚构建出的 `dist/`）。scp 到
+`/root/cwq-release-57ad24470915/artifact/`，目标机再校验三个 OK；发布脚本从
+产物里取（`tar -xzf cwq-deploy-57ad24470915.tar.gz`），四个参数一次给全，
+`setsid` 脱离 SSH 会话，日志落 `/root/deploy-57ad24470915.log`，退出码落
+`.exit` 文件（退出码 **0**）。
+
+| 时刻 | 事件 |
+| --- | --- |
+| 13:13:24 | 产物校验和通过、版本 `57ad24470915`；发布脚本与产物同版（`2bd107299862`） |
+| 13:13:31 | 备份现场到 `.releases/20261127-131324`；锁文件与现网一致，venv 不改写 |
+| 13:13:32 | 备份数据库（253238 行，`database-before-migration.sql`），`db_backup.err` 为空 |
+| 13:13:35 | **schema 版本 `0065_db_tuning_indexes`（head）**（与迁移前相同 ⇒ 这次迁移是空操作，库没动） |
+| 13:13:35 | 启动预检通过（这一版的代码 + 迁移后的库）；socket 判定通过 |
+| 13:13:36 | 代码切到 `57ad24470915`；静态资源上传 OSS：174 个文件，115 新上传、59 已存在跳过 |
+| 13:13:40 | 边缘缓存校正：174 个带 ACAO，0 缺 |
+| 13:13:56 | 前端产物切到 `releases/dist-57ad24470915-20261127-131324` |
+| 13:14:00 | `/api/health` 应答（`{"ok":true,...,"env":"prod"}`） |
+| 13:14:01 | 前端在服务，且线上跑的就是这一版（`57ad24470915`） |
+| 13:14:03 | 发布后体检全过（备份定时器、调度看门狗、日志轮转、TRUSTED_PROXIES） |
+
+### 发布后验证
+
+```bash
+systemctl is-active cwq-api                       # active
+curl -fsS http://127.0.0.1:8000/api/health        # {"ok":true,"service":"cwq-accounting","env":"prod"}
+curl -fsS --resolve acct.xins.live:443:127.0.0.1 \
+  https://acct.xins.live/runtime-config.js         # version":"57ad24470915"
+```
+
+线上入口 HTML 引用的入口包是 `https://cdn.xins.live/assets/index-cRzXIGbJ.js`
+与 `index-D-hUDDdt.css`，与本地构建产物逐字一致。`api.err.log` 无报错。
+
+---
+
 ## 2026-11-26 · 生产机 43.138.178.174（数据库调优：连接级护栏统一、索引调优、N+1 与事务边界收敛）`31d6754`
 
 **上的是什么**：宿主整包，**一整趟**。线上被替换的那一版是 `333748c`。
