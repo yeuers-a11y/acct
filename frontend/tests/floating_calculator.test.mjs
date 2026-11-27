@@ -104,6 +104,35 @@ test('formatCalcDisplay：千分位与小数输入态保留', () => {
   assert.equal(formatCalcDisplay('1234.'), '1,234.')
 })
 
+test('算出即自动复制：状态机标出「这一步新算出了什么」', () => {
+  // '=' 得出的结果带在 lastResult 上
+  const eq = runKeys(['1', '8', '+', '2', '='])
+  assert.equal(eq.display, '20')
+  assert.equal(eq.lastResult, '20')
+
+  // lastResult 只在「产生结果的那一帧」存在：下一个按键就被清掉
+  const after = applyCalcInput(eq, '3')
+  assert.equal(after.lastResult, '')
+
+  // 连算中途算出的结果也算（1630 ÷ 2 → 815）
+  const chained = runKeys(['1', '6', '3', '0', '/', '2', '+'])
+  assert.equal(chained.lastResult, '815')
+  assert.equal(chained.accumulator, '815')
+
+  // 百分比也是算出来的结果
+  const pct = runKeys(['5', '0', 'PERCENT'])
+  assert.equal(pct.lastResult, '0.5')
+
+  // 算不出来的那一步不给结果（也就不会去复制一个错数）
+  const bad = runKeys(['5', '0', '/', '0', '='])
+  assert.equal(bad.error, '除数不能为 0')
+  assert.equal(bad.lastResult, '')
+
+  // 清零把结果标记一并清掉
+  const cleared = applyCalcInput(eq, 'C')
+  assert.equal(cleared.lastResult, '')
+})
+
 test('toChineseAmount：标准人民币大写转换与边界检查', () => {
   assert.equal(toChineseAmount('0'), '零元整')
   assert.equal(toChineseAmount('100'), '壹佰元整')
@@ -146,4 +175,18 @@ test('结构护栏：仅保留可拖动计算器，移除其余小工具且不�
   assert.match(calcCmp, /@media \(prefers-reduced-motion: reduce\)/)
   assert.doesNotMatch(calcCmp, /window\.addEventListener\(\s*['"]keydown['"]/)
   assert.doesNotMatch(calcCmp, /每日财会签|专注计时|随手便签/)
+})
+
+test('结构护栏：算出即自动复制，且不再保留手动「复制」按钮', () => {
+  const calcCmp = read('src/components/FloatingCalculator.vue')
+
+  // 自动复制：结果一出来就写剪贴板
+  assert.match(calcCmp, /next\.lastResult/)
+  assert.match(calcCmp, /copyText\(next\.lastResult, 'num'\)/)
+  assert.match(calcCmp, /v-model="autoCopy"/)
+  assert.match(calcCmp, /算出后自动复制/)
+
+  // 手动「复制」按钮已经去掉（自动复制之后它就是多余的）
+  assert.doesNotMatch(calcCmp, /copyCalcValue/)
+  assert.doesNotMatch(calcCmp, />复制</)
 })

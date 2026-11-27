@@ -60,14 +60,6 @@
             {{ showHistory ? '收起' : `记录(${calc.history.length})` }}
           </button>
           <button
-            type="button"
-            class="cwq-mini-link"
-            :disabled="awaitingOperand || !!calc.error"
-            @click="copyCalcValue"
-          >
-            {{ copiedHint === 'num' ? '已复制' : '复制' }}
-          </button>
-          <button
             v-if="hasCustomPos"
             type="button"
             class="cwq-icon-act"
@@ -104,6 +96,11 @@
             {{ calc.error || (awaitingOperand ? '等待输入…' : formattedCalcDisplay) }}
           </div>
         </div>
+
+        <label class="cwq-calc-auto">
+          <input v-model="autoCopy" type="checkbox" />
+          <span>算出后自动复制</span>
+        </label>
 
         <button
           v-if="chineseAmount"
@@ -172,7 +169,7 @@
 </template>
 
 <script setup>
-import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import {
   applyCalcInput,
   applyHistoryValue,
@@ -186,6 +183,7 @@ import {
 const STORAGE_OPEN = 'cwq_calc_open_v1'
 const STORAGE_POS = 'cwq_calc_pos_v2'
 const LEGACY_STORAGE_POS = 'cwq_calc_pos_v1'
+const STORAGE_AUTOCOPY = 'cwq_calc_autocopy_v1'
 const DEFAULT_W = 264
 const DEFAULT_H = 380
 
@@ -339,7 +337,13 @@ const chineseAmount = computed(() => {
 })
 
 function pressCalc(token) {
-  calc.value = applyCalcInput(calc.value, token)
+  const next = applyCalcInput(calc.value, token)
+  calc.value = next
+  // 算出结果就复制（lastResult 只在「这一步算出了东西」的那一帧有值）。
+  // 复制的是**原始数值**（不带千分位），粘进金额框才是对的。
+  if (autoCopy.value && next.lastResult) {
+    void copyText(next.lastResult, 'num')
+  }
 }
 
 function useHistoryItem(val) {
@@ -369,6 +373,10 @@ function onCalcKeydown(e) {
 /* ── 剪贴板复制反馈 ───────────────────────────────────────────────── */
 const copiedHint = ref('')
 let copyTimer = null
+
+/** 「算出后自动复制」开关（默认开，可关掉）。 */
+const autoCopy = ref(readJson(STORAGE_AUTOCOPY, true) !== false)
+watch(autoCopy, (v) => writeStorage(STORAGE_AUTOCOPY, v))
 
 async function copyText(text, kind) {
   if (!text) return
@@ -400,11 +408,6 @@ async function copyText(text, kind) {
     clearTimeout(copyTimer)
     copyTimer = setTimeout(() => { copiedHint.value = '' }, 1400)
   }
-}
-
-function copyCalcValue() {
-  if (calc.value.error || awaitingOperand.value) return
-  void copyText(calc.value.display, 'num')
 }
 
 function copyChineseAmount() {
@@ -614,6 +617,20 @@ onUnmounted(() => {
   color: var(--cwq-faint, #9aa5b4);
 }
 .cwq-calc-val.is-error { font-size: 14px; color: var(--cwq-danger, #dc2626); }
+
+.cwq-calc-auto {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--cwq-muted, #909399);
+  cursor: pointer;
+}
+.cwq-calc-auto input {
+  margin: 0;
+  accent-color: var(--cwq-primary, #2563eb);
+  cursor: pointer;
+}
 
 .cwq-rmb-strip {
   display: flex;

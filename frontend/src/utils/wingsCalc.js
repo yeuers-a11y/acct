@@ -113,6 +113,7 @@ export function createCalcState() {
     overwrite: true,
     error: '',
     history: [],
+    lastResult: '',
   }
 }
 
@@ -125,11 +126,11 @@ function pushHistory(history, expr, result) {
 }
 
 /**
- * 响应计算器按键并推进不可变状态。
+ * 响应计算器按键并推进不可变状态（内部实现）。
  * @param {ReturnType<typeof createCalcState>} state
  * @param {string} token '0'-'9' | '.' | '+' | '-' | '*' | '/' | '=' | 'C' | 'BACKSPACE' | 'NEGATE' | 'PERCENT'
  */
-export function applyCalcInput(state, token) {
+function applyCalcInputStep(state, token) {
   if (token === 'C') {
     return {
       ...createCalcState(),
@@ -213,7 +214,7 @@ export function applyCalcInput(state, token) {
       res = computeDecimal(state.display, '/', '100')
     }
     if (!res.ok) return { ...state, error: res.error, overwrite: true }
-    return { ...state, display: res.value, overwrite: true }
+    return { ...state, display: res.value, overwrite: true, lastResult: res.value }
   }
 
   if (token in OP_SYMBOLS) {
@@ -246,6 +247,7 @@ export function applyCalcInput(state, token) {
         pendingOp: token,
         expression: `${formatCalcDisplay(res.value)} ${OP_SYMBOLS[token]}`,
         overwrite: true,
+        lastResult: res.value,
       }
     }
     return {
@@ -283,10 +285,33 @@ export function applyCalcInput(state, token) {
       overwrite: true,
       error: '',
       history: pushHistory(state.history, exprText, res.value),
+      lastResult: res.value,
     }
   }
 
   return state
+}
+
+/**
+ * 响应计算器按键并推进不可变状态。
+ *
+ * **lastResult 是「这一步新算出来的结果」**（算出即自动复制要用）。
+ *
+ * 它只在产生结果的那一帧存在：下一次按键就被清掉。所以组件比对前后两帧的
+ * lastResult，就知道「这一步是不是算出了东西」—— 不用去猜 display 变没变
+ * （退格、改符号都会改 display，但那些不是「算出了结果」）。
+ *
+ * 算不出结果时（除数为 0 等）它保持为空：出错的那一步不复制。
+ *
+ * @param {ReturnType<typeof createCalcState>} state
+ * @param {string} token '0'-'9' | '.' | '+' | '-' | '*' | '/' | '=' | 'C' | 'BACKSPACE' | 'NEGATE' | 'PERCENT'
+ */
+export function applyCalcInput(state, token) {
+  const next = applyCalcInputStep(state, token)
+  if (next.lastResult === state.lastResult) {
+    return next.lastResult ? { ...next, lastResult: '' } : next
+  }
+  return next
 }
 
 /** 点击历史记录条目，将其结果填回屏幕。 */
