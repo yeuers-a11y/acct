@@ -162,6 +162,7 @@
          哪个页面发起的它不知道，而没有这个对话框，管理员就只看到一句 403
          —— 界面上没有下一步，撞死路。 -->
     <MfaReauthDialog />
+    <FloatingCalculator />
   </div>
 </template>
 
@@ -181,6 +182,7 @@ import { periodicAccess } from '@/periodic/api'
 import { sharedcardAccess } from '@/sharedcard/api'
 import MfaReauthDialog from '@/components/MfaReauthDialog.vue'
 import PageSkeleton from '@/components/PageSkeleton.vue'
+import FloatingCalculator from '@/components/FloatingCalculator.vue'
 import queryCache from '@/data/queryCache'
 import {
   ArrowDown, Expand, Fold, HomeFilled, Refresh,
