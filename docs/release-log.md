@@ -12,6 +12,99 @@
 
 ---
 
+## 2026-11-27（第四趟）· 生产机 43.138.178.174（去掉自动复制开关，计算器标题改回「计算器」）`01255dd`
+
+**上的是什么**：宿主整包，**一整趟**。线上被替换的那一版是 `adec4ff`
+（同日第三趟，计算器自动复制）。
+
+| 提交 | 内容 |
+| --- | --- |
+| `01255dd` | style(ui)：去掉自动复制开关，计算器标题改回「计算器」 |
+
+**纯前端**：`frontend/src/components/FloatingCalculator.vue`、
+`frontend/tests/floating_calculator.test.mjs`。后端 `backend/app/`、
+`migrations/`、`deploy/` **逐字未变**（发布脚本自校验仍是 `2bd107299862`）。
+
+### 这一趟改了什么
+
+* **去掉「算出后自动复制」开关** —— 自动复制改成常开，没有关闭的路径。连带清掉
+  三处死代码：模板里的开关整块、脚本里的 `autoCopy` ref 与 `watch` 监听与
+  `STORAGE_AUTOCOPY` 存储键、样式里的两条规则；`watch` 已不再使用，从 vue 的
+  import 里摘掉。
+* **「财会计算器」→「计算器」** —— 面板标题、启动按钮的 `title`/`aria-label`、
+  浮窗的 `aria-label` 三处，注释里的称呼一并改了。
+
+### 闸门
+
+| 闸门 | 结果 | 说明 |
+| --- | --- | --- |
+| 后端全量 pytest | **第一遍红、第二遍绿** | 第一遍 `1 failed / 4683 passed / 24 skipped`，红的是 `tests/test_scheduler.py::test_claim_lease_retry_reuses_same_occurrence`；**原地重跑一遍是 `4684 passed / 24 skipped`、退出码 0**。这条是本仓库**已知间歇失败**（流水里已记过至少四次），详见下面「关于那条红」 |
+| 前端 `node --test tests/*.test.mjs` | **337 passed / 0 failed** | |
+| 前端 `npm run check` | **288 个文件通过** | |
+| 前端 `VITE_BASE=https://cdn.xins.live/ npm run build` | **通过** | brotli 预压缩 172 个文件，2363 KB → 690 KB |
+| 文档四闸 | **通过** | `ARCHITECTURE.md` 重建后逐字未变；目录全部命中；段号契约成立；`archdoc-refs.test.mjs` 7 条通过 |
+| `deploy/tests/test_deploy.sh` 沙箱演练 | **通过**（365 / 0） | |
+| `tools/check-artifact-clean.py` | **通过**（后端 406 / deploy 42 / 前端 352 个成员） | |
+| `sha256sum --check` | 本地 3 个 OK；目标机再校验 3 个 OK | |
+| **浏览器实测**（Playwright + Chromium，本地预览页） | **通过** | 面板标题 = `计算器`；右上角只剩 `记录(1)` `×`；`.cwq-calc-auto` 元素数 = **0**（开关真的没了）；`123 + 45 =` → 剪贴板 `168`；`50 ÷ 0 =` → 报错且**剪贴板不变** |
+| **GitHub Actions** | **没跑成** | 与 11-24 / 11-25 / 11-26 / 11-27 前三趟同一症状（账户付费额度），CI 本来就不是生产发布的闸门，这趟走「本地出产物 → scp 投放」 |
+| `docker` | **未跑** | 离线环境装不了依赖 |
+
+### 关于那条红
+
+第一遍后端全量红了 `test_claim_lease_retry_reuses_same_occurrence`
+（失败形态：`claim_due(now=+601s, max_tasks=1)` 抢到的那个名额被别的到期任务
+拿走了，于是按 `task_key` 过滤后是空的）。**与本版改动无关**，三条硬证据：
+
+1. 本版只改前端两个文件，后端**一个字没动**；
+2. 这一趟的后端产物与上一趟（`adec4ff`）解包后 **`diff -r` 逐字相同** ——
+   对后端的实际影响是零；
+3. 该文件**单独跑 16 / 16 全过**，**全量原地重跑一遍 `4684 passed`、退出码 0**。
+
+流水里这条用例已经间歇失败过至少四次（本次之前见 868 / 927 / 972 / 1291 行），
+根因是它与本地开发服务共用同一个测试库、并行跑全量时偶发抢不到那个
+`max_tasks=1` 的名额。**值得单独查一次** —— 本次没查，也没改它。
+
+### 投放与发布
+
+产物在**已提交的树**上出（后端与 `deploy/` 取自 `git archive 01255dd`，
+前端取自工作区刚构建出的 `dist/`）。scp 到
+`/root/cwq-release-01255dd4ec81/artifact/`（**第一次 scp 被服务器断开，重试一次
+成功**），目标机再校验三个 OK；发布脚本从产物里取
+（`tar -xzf cwq-deploy-01255dd4ec81.tar.gz`），四个参数一次给全，
+`setsid` 脱离 SSH 会话，日志落 `/root/deploy-01255dd4ec81.log`，退出码落
+`.exit` 文件（退出码 **0**）。
+
+| 时刻 | 事件 |
+| --- | --- |
+| 16:35:03 | 产物校验和通过、版本 `01255dd4ec81`；发布脚本与产物同版（`2bd107299862`） |
+| 16:35:09 | 备份现场到 `.releases/20261127-163502`；锁文件与现网一致，venv 不改写 |
+| 16:35:10 | 备份数据库（`database-before-migration.sql`），`db_backup.err` 为空 |
+| 16:35:13 | **schema 版本 `0065_db_tuning_indexes`（head）**（与迁移前相同 ⇒ 这次迁移是空操作，库没动） |
+| 16:35:13 | 启动预检通过（这一版的代码 + 迁移后的库）；socket 判定通过 |
+| 16:35:14 | 代码切到 `01255dd4ec81`；静态资源上传 OSS：174 个文件，100 新上传、74 已存在跳过 |
+| 16:35:18 | 边缘缓存校正：174 个带 ACAO，0 缺 |
+| 16:35:31 | 前端产物切到 `releases/dist-01255dd4ec81-20261127-163502` |
+| 16:35:36 | `/api/health` 应答（`{"ok":true,...,"env":"prod"}`）；前端在服务，且线上跑的就是这一版 |
+| 16:35:38 | 发布后体检全过（备份定时器、调度看门狗、日志轮转、TRUSTED_PROXIES） |
+
+### 发布后验证
+
+```bash
+systemctl is-active cwq-api                       # active
+curl -fsS http://127.0.0.1:8000/api/health        # {"ok":true,"service":"cwq-accounting","env":"prod"}
+curl -fsS --resolve acct.xins.live:443:127.0.0.1 \
+  https://acct.xins.live/runtime-config.js         # version":"01255dd4ec81"
+```
+
+线上入口 HTML 的入口包换成 `https://cdn.xins.live/assets/index-6DP77fCM.js`；
+计算器所在的 `MainLayout` chunk 换成 `MainLayout-BQnMPWBx.js`，线上与本地
+**sha256 前 16 位均为 `eb4688ffc92b9fb8`**，逐字一致。该 chunk 里
+**「算出后自动复制」0 次、「财会计算器」0 次、`autoCopy` 0 次**，标题已是
+`计算器`。`api.err.log` 无报错。
+
+---
+
 ## 2026-11-27（第三趟）· 生产机 43.138.178.174（计算器算出即自动复制，去掉手动「复制」按钮）`adec4ff`
 
 **上的是什么**：宿主整包，**一整趟**。线上被替换的那一版是 `c90216d`
