@@ -12,6 +12,135 @@
 
 ---
 
+## 2026-11-28（第一趟）· 生产机 43.138.178.174（切账套 / 换年份不再拿上一本账、上一年的 id 去查）`fadd425`
+
+**上的是什么**：宿主整包，**一整趟**。线上被替换的那一版是 `01255dd`
+（11-27 第四趟，去掉计算器自动复制开关）。
+
+| 提交 | 内容 |
+| --- | --- |
+| `fadd425` | fix(账簿)：切账套/换年份时不再拿上一本账、上一年的 id 去查 |
+| `e219515` | docs(架构)：两处小标题按文档规范把日期移进正文（archdoc-regroup 复算） |
+
+**产物由 `fadd425` 出**；`e219515` 是产物出完后才补的、只动了
+`ARCHITECTURE.md` 两处小标题的排版（`+4 -4`，日期从标题挪进正文），
+**没有重出产物** —— 线上那份 `ARCHITECTURE.md` 与 master 的差别就这一处排版。
+后端 `backend/app/`、`migrations/`、`deploy/` **逐字未变**（发布脚本自校验
+仍是 `2bd107299862`）。
+
+### 这一趟治的是什么毛病
+
+用户在页面上看到「会计期间不存在」。日志里那一条是
+`GET /api/books/31/ledger/detail?subject_id=45731&from_period_id=905&period_id=905`
+→ 404。查库：期间 905 属于**账套 30**，科目 45731 属于**账套 31** —— 一本账的
+期间配另一本账的科目。后端的 `_period()` 按 `book_id + period_id` 查，404 是
+对的（§1.7 要保留这道护栏），错在前端：**切账套那一瞬，期间池里装的还是旧账套
+的期间**（非空），于是「期间池非空就发请求」这道闸形同虚设。
+
+顺着这条线把生产上历史全部 `ledger/detail` 404（28 组）逐条与库里
+「科目所属(账套,年度)」「期间所属(账套,年度)」对齐，实际是三个变体：
+
+| 变体 | 组数 | 形状 |
+| --- | --- | --- |
+| 跨账套 | 20 | 请求的账套 ≠ 科目所属账套，或 ≠ 期间所属账套 |
+| 跨年度 | 8 | 同一本账，科目是上一年那份表（id 每年都换，见迁移 0032），期间是今年的 |
+| 跨账套的凭证 | 3 | 切账套后地址栏还挂着上一本的凭证 id → `vouchers/{旧 id}` 404「凭证不存在」 |
+
+### 改了什么
+
+* **`frontend/src/stores/session.js`** —— 账套一变，在 `flush:'sync'` 的 watcher 里
+  **同步**清空 `periods / periodId / periodsBookId` 并删掉 `cwq_period`。
+  同步是关键：页面自己的 `'pre'` watcher 会在被唤醒的**同一瞬**发请求，异步清
+  就来不及。
+* **`DetailLedger.vue`** —— `anchorPeriods()` / `load()` / `ensureData()` 全部加
+  `!store.periodsReady` 闸；`load()` 再加两道：`subjectsBookId !== store.bookId`
+  和 `subjectsYear !== store.currentYear` 直接返回（科目树是上一本账 / 上一年的）。
+  `loadSubjects()` 改成返回 `Promise<boolean>`，树换好之后才落 `subjectsYear`，
+  主 watch 改成 `await loadSubjects()` → 期间到位补 `restore()` → `anchorPeriods()`
+  → `ensureData()`，把顺序钉死。
+* **`GeneralLedger.vue` / `BalanceSheet.vue`** —— 同一个病，一并接 `periodsReady`；
+  总账另加 `dataBookId`，`subjectsFresh` 同时比年度和账套。
+* **`VoucherEdit.vue`** —— 记下「切账套前正在看的那张凭证 id」，切完之后再碰到
+  它就**直接回列表**，不再问后端。
+* 回归测试：新建 `frontend/tests/book_switch_stale_ids.test.mjs`（14 条，用
+  `grabFn` 抠真实源码跑 `load()`，断言打在**切完之后、新期间到之前的那一瞬**）；
+  另外四个既有测试补了作用域。
+
+### 闸门
+
+| 闸门 | 结果 | 说明 |
+| --- | --- | --- |
+| 后端全量 pytest | **4684 passed / 24 skipped** | 退出码 0，346s；后端逐字未动，这一轮只是照章办事 |
+| 前端 `node --test tests/*.test.mjs` | **338 passed / 0 failed** | 发布后又在本地复跑一遍确认（11.2s） |
+| 前端 `npm run check` | **289 个文件通过** | |
+| 前端 `VITE_BASE=https://cdn.xins.live/ npm run build` | **通过** | 产物 174 个文件、2363.6 KiB，带 brotli 预压缩 |
+| 文档四闸 | **通过** | `archdoc-regroup` + 目录 + 段号契约 + `archdoc-refs.test.mjs`（7 条） |
+| `deploy/tests/test_deploy.sh` 沙箱演练 | **通过**（365 / 0） | |
+| `tools/check-artifact-clean.py` | **通过** | 后端 406 / deploy 42 / 前端 352 个成员，发布后复跑确认洁净 |
+| `sha256sum --check` | 本地 3 个 OK；目标机再校验 3 个 OK | |
+| **浏览器实测**（Playwright） | **未跑** | 这一版治的是「切账套那一瞬」的并发时序，本地预览页手工点不出来；靠 `book_switch_stale_ids.test.mjs` 的源码级断言兜底，另外发布后在生产上看了真实日志（见下） |
+| **GitHub Actions** | **没跑** | 与 11-24 / 25 / 26 / 27 同一症状（账户付费额度）；CI 本来不是生产发布的闸门 |
+| `docker` | **未跑** | 离线环境装不了依赖 |
+
+### 投放与发布
+
+产物在**已提交的树**上出（`dist-artifacts/release-fadd425d7ec9/`，3 个 tarball +
+`manifest.txt` + `SHA256SUMS`），scp 到 `/root/cwq-release-fadd425d7ec9/artifact/`，
+目标机校验三个 OK。发布脚本从产物里取，四个参数一次给全，`setsid` 脱离 SSH
+会话，日志 `/root/deploy-fadd425d7ec9.log`，退出码文件 `.exit` 为 **0**。
+
+| 时刻 | 事件 |
+| --- | --- |
+| 10:15:15 | 产物版本 `fadd425d7ec9`；发布脚本与产物同版（`2bd107299862`） |
+| 10:15:21 | 备份现场到 `.releases/20261128-101514`；锁文件与现网一致，venv 不改写 |
+| 10:15:23 | 备份数据库（`database-before-migration.sql`，253628 行） |
+| 10:15:26 | **schema 版本 `0065_db_tuning_indexes`（head）**，与迁移前相同 ⇒ 空操作，库没动；启动预检通过 |
+| 10:15:27 | 静态资源上传 OSS `oss://cdn-acct/`：174 个文件，**103 新上传、71 已存在跳过** |
+| 10:15:31 | 边缘缓存校正：**174 个带 ACAO，0 个不合格** |
+| 10:15:45 | 前端产物切到 `releases/dist-fadd425d7ec9-20261128-101514` |
+| 10:15:49 | `/api/health` 应答 |
+| 10:15:49 | 发布后体检 **7/7** |
+| 10:15:52 | ✅ 发布完成（`fadd425d7ec9`） |
+
+### 发布后验证
+
+发布脚本自己验过一遍，这里按 `deploy/target-host.md` 的要求**独立再验一遍**
+（脚本提示里的日志路径是错的，真实位置是
+`/www/wwwroot/acct.xins.live/backend/logs/api.err.log`）：
+
+```bash
+systemctl is-active cwq-api                       # active
+curl -fsS http://127.0.0.1:8000/api/health        # {"ok":true,"service":"cwq-accounting","env":"prod"}
+curl -fsS --resolve acct.xins.live:443:127.0.0.1 \
+  https://acct.xins.live/runtime-config.js         # "version":"fadd425d7ec9"
+```
+
+线上入口包是 `assets/index-D29BpMtU.js`，与本地 `dist/` 同名。三个关键 chunk
+本地与线上 **sha256 前 16 位逐字一致**：
+
+| chunk | sha256 前 16 位 |
+| --- | --- |
+| `DetailLedger-CDCz95H9.js` | `8953e62528ea94ce` |
+| `MainLayout-BG6jl1es.js` | `17ec1778d5b4f029` |
+| `VoucherEdit-gIAvv-1j.js` | `b8bb7ca61227a30d` |
+
+### 留下的问题
+
+* **老页面不刷新还会报。** 这次修的是前端，发布前就开着的标签页跑的还是老代码；
+  要用户刷新一次才生效。别把「旧页面还在报」当成没修好 —— 看日志时对一下
+  `runtime-config.js` 的版本、以及提示里 `页面=` 那行的来源。
+* **观察窗口不够。** 复核时距发布完成只有 1 分多钟，`api.err.log` 里最后一条
+  「会计期间不存在」是 10:01:51（发布前），之后没有新的 `ledger/detail` 404 /
+  `vouchers/{id}` 404。真要下结论得等用户实际用一阵子。
+* **与本次无关、仍然存在**：日志里 3 次「报表模板不存在」（删过模板的旧链接）、
+  扫描器打 `/.env` `/.credentials`、MCP 的 `bad_request`（`search_vouchers` /
+  `get_account_ledger_line` 传错年份的 id，是**设计好的拒绝**，错误消息里写明了
+  该用哪一年的 id，不是 bug）。
+* `test_claim_lease_retry_reuses_same_occurrence` 仍是**已知间歇失败**（与上一趟
+  同一个根因：并行跑全量时抢不到那个 `max_tasks=1` 的名额），**仍未查**。
+
+---
+
 ## 2026-11-27（第四趟）· 生产机 43.138.178.174（去掉自动复制开关，计算器标题改回「计算器」）`01255dd`
 
 **上的是什么**：宿主整包，**一整趟**。线上被替换的那一版是 `adec4ff`
