@@ -51,6 +51,9 @@ function loadFromSource({ getVoucher, neighbour } = {}) {
   // 抠不到就留空 —— 那样 load() 会 ReferenceError，用例照样红，
   // 而且红的原因一眼看得出是「少了这个依赖」，不是时序搭错了。
   const yearSrc = (SRC.match(/function yearOfVoucher\(v\) \{[^}]*\}/) || [''])[0]
+  // 「切账套后地址栏里那个凭证 id」的记号（组件级变量）。
+  // 抠不到就补一个中性的 —— 旧版组件没有这道闸，用例照样该跑。
+  const prevBookSrc = (SRC.match(/let voucherOfPrevBook = 0/) || ['let voucherOfPrevBook = 0'])[0]
   const loadSrc = grab('load')
   const neighbourSrc = grab('loadNeighbour')
   // 自检：抠出来的必须是 load / loadNeighbour 本人，不能是 loadSubjects 之类
@@ -119,6 +122,7 @@ function loadFromSource({ getVoucher, neighbour } = {}) {
     const bookName = (id) => '账套 ' + id
     ${staleSrc}
     ${yearSrc}
+    ${prevBookSrc}
     let loadSeq = 0
     ${neighbourSrc}
     ${loadSrc}

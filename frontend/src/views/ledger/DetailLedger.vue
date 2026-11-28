@@ -403,7 +403,17 @@ function onManualRefresh() {
  *  传出去就是一个不属于当前年份的下界/上界 —— 页面看着正常，账算的是另一年。 */
 function anchorPeriods() {
   const pool = yearPeriods.value
-  if (!pool.length) { fromId.value = null; toId.value = null; return }
+  // **手上这批期间不属于当前账套时，一个都不能用**（见 stores/session.js
+  // 里那个同步 watcher：切账套的同一瞬，旧账套的期间就被清掉了）。
+  //
+  // 「期间池非空」这道闸**不够**：切账套那一瞬，池子里装着的还是**上一本账**
+  // 的期间（非空！），照着它发请求，后端按 book_id 一查就 404
+  // 「会计期间不存在」—— 2026-11-28 生产实测，用户在页面上看到的就是这条红字。
+  if (!store.periodsReady || !pool.length) {
+    fromId.value = null
+    toId.value = null
+    return
+  }
   const cur = pool.some((p) => p.id === store.periodId) ? store.periodId : pool[0].id
   if (!pool.some((p) => p.id === fromId.value)) fromId.value = cur
   if (!pool.some((p) => p.id === toId.value)) toId.value = cur
@@ -417,6 +427,24 @@ async function load(opts) {
   // **opts 可能是模板传进来的事件对象**（@change="load"），所以按 === true 判。
   const silent = opts?.silent === true
   if (!store.bookId || !subjectId.value) return
+  // **期间还没到位（切账套那一瞬）就不查** —— 见 anchorPeriods 那段：
+  // 手上那批期间可能还是上一本账的，拿它的 id 去查新账套，后端一律 404。
+  if (!store.periodsReady) return
+  // **科目树还是上一本账的**（换账套时正在重拉）：树里的 id 属于别的账套，
+  // 后端会 404「科目不存在」。树没换好之前，一个查询都不发。
+  if (subjectsBookId !== store.bookId) return
+  // **科目树还是上一年的**：科目表每个年度各有一份，id 每年都换。
+  // 顶栏换年份时，**旧的那个页面实例**（重挂前它还活着，见 MainLayout 的
+  // viewKey 与 Suspense）手里握着上一年的树，而期间已经是新一年的了 ——
+  // 后端拿止期所在年度去校验科目，年份对不上就 404「科目不存在」。
+  //
+  // 生产实测（2026-11-28）：账套 37、科目 56582（**2024** 年的那张表）
+  // 配期间 1273（**2026** 年）→ 404，日志里同一形状出现了 8 组。
+  //
+  // 换年份一定换期间（store.setYear 走的是 setPeriod），而期间一变
+  // viewKey 就变 → 整个页面重挂 → 新实例 onMounted 里按新年度重拉树。
+  // 所以这里**只挡不救**：挡住这一个还在路上的旧实例就够了。
+  if (subjectsYear !== (Number(store.currentYear) || 0)) return
   // 期间还没灌完就查，后端会拿**它自己默认的那一期**当上下界 ——
   // 请求里压根没有 from/to，回来的数是另一段区间，页面上看着还像那么回事。
   // 与其先显示一个错的再纠正，不如等 store.periods 到位（下面的 watch 会再触发一次）。
@@ -484,7 +512,7 @@ function applyData(d) {
 async function ensureData(opts = {}) {
   // 期间还没灌完就别查（理由见 load 里那段）：这时候算出来的键是错的，
   // 拿它去本地找也是白找 —— 等下面的 watch 再来一趟。
-  if (!yearPeriods.value.length) return
+  if (!store.periodsReady || !yearPeriods.value.length) return
   const hit = opts.force ? null : ledgerCache.readData(cacheKey())
   if (hit) {
     applyData(hit.payload)
@@ -589,6 +617,8 @@ function onToSubjectChange() {
  * @param {{keepSelection?: boolean}} opts keepSelection：重拉时**不重置**
  *   当前选中的科目 —— 外部变更（别的标签页改了科目表）触发的重拉，
  *   不能把用户刚选好的筛选条件踢掉。
+ * @returns {Promise<boolean>} 树换好了没有。**换没好就不能发查询** ——
+ *   树还是上一本账的时候，树里的科目 id 拿去查新账套，后端 404「科目不存在」。
  */
 async function loadSubjects(opts = {}) {
   const keepSelection = opts.keepSelection === true
@@ -597,14 +627,16 @@ async function loadSubjects(opts = {}) {
   const cached = ledgerCache.readTree(bookId, year)
   if (cached) {
     subjects.value = cached
+    subjectsBookId = bookId
+    subjectsYear = Number(year) || 0
     if (!keepSelection) pickDefaultSubject()
-    return
+    return true
   }
   // **年度必带**：科目表每个年度各有一份（后端迁移 0032）
   const tree = await subjectApi.subjectTree(
     bookId, { include_inactive: true, year })
   // 拉树这段时间里换了账套：这份树是别的账套的，扔掉（下面的 watch 会重来一次）
-  if (store.bookId !== bookId || store.currentYear !== year) return
+  if (store.bookId !== bookId || store.currentYear !== year) return false
   const flatten = (nodes, parentId = null) => nodes.flatMap((node) => {
     const { children, ...rest } = node
     const item = { ...rest, parent_id: parentId }
@@ -612,7 +644,10 @@ async function loadSubjects(opts = {}) {
   })
   subjects.value = flatten(tree)
   ledgerCache.writeTree(bookId, year, subjects.value)
+  subjectsBookId = bookId
+  subjectsYear = Number(year) || 0
   if (!keepSelection) pickDefaultSubject()
+  return true
 }
 
 /**
@@ -681,11 +716,17 @@ function pickDefaultSubject() {
 /** 科目树是**按账套**的：当前这份 subjects 是哪个账套的。
  *  换账套必须重拉 —— 否则选的是上一本账的科目，明细账查的是外账套的数。 */
 let subjectsBookId = 0
+/** 科目树是**按年度**的：当前这份 subjects 是哪一年的。
+ *  科目表每个会计年度各有一份（后端迁移 0032）—— 2026 的 1001 与 2027 的 1001
+ *  是两行不同的记录，id 也不同。拿上一年那棵树里的 id 去查这一年的账，
+ *  后端按「止期所在年度」校验科目 → 404「科目不存在」。 */
+let subjectsYear = 0
 
 onMounted(async () => {
   toId.value = store.periodId
   anchorPeriods()
-  subjectsBookId = store.bookId
+  // **subjectsBookId 由 loadSubjects 自己落**（树换好了才落）——
+  // 提前落等于告诉页面「树已经是这本账的了」，而它其实还是上一本账的。
   await loadSubjects()
   // 条件从 URL 捡回来：标签栏切走再切回来时，标签记的完整地址带着它。
   // 科目 id 要等科目树到位才认得出来，所以这一步排在 loadSubjects 之后。
@@ -723,16 +764,29 @@ onUnmounted(() => {
 //
 //  合成一条之后，「换账套要重拉科目树」这条语义一条没丢：靠 subjectsBookId
 //  认出这是换账套了才重拉，期间/年份变化不重拉。
+//
+//  **年份变化为什么不重拉**：换年份一定换期间（store.setYear 走 setPeriod），
+//  期间一变 viewKey 就变 → 整页重挂 → 新实例 onMounted 里按新年度重拉树。
+//  这个旧实例手里那份上一年的树，load() 里的 subjectsYear 那道闸会挡住
+//  （见 load 里那段注释）。
 watch(() => [store.bookId, store.currentYear, store.periods.length], async () => {
-  anchorPeriods()
   if (subjectsBookId !== store.bookId) {
-    subjectsBookId = store.bookId
-    await loadSubjects()
-    // 换账套时期间多半还在路上（setBook 是先改 bookId 再灌 periods）。
-    // 这时 ensureData() 会因为 yearPeriods 还是空的自己返回，等下面那条 watch
-    // 到位再发真正的那一趟 —— 别在这里把同一份查询发两遍。
-    if (!yearPeriods.value.length) return
+    // 换账套要重拉科目树 —— **树换好之前一个查询都不发**：
+    // 树还是上一本账的时候，树里的科目 id 拿去查新账套，后端 404「科目不存在」
+    // （2026-11-28 生产实测：切账套那一瞬，页面拿旧账套的科目查新账套）。
+    const ok = await loadSubjects()
+    if (!ok) return
   }
+  // 期间到位后，URL 里的起止期间才恢复得进来（periodIdOf 要在池子里找）。
+  // 切账套后整页重挂时，期间被清空过一轮 —— 不补这一句，用户地址栏里
+  // 那组起止期间就丢了（页面退回顶栏当前那一期）。
+  if (store.periodsReady && yearPeriods.value.length
+      && (!fromId.value || !toId.value)) restore()
+  anchorPeriods()
+  // 换账套时期间多半还在路上（setBook 是先改 bookId 再灌 periods）。
+  // 这时 ensureData() 会因为 periodsReady 还是 false 自己返回，等下面那条
+  // watch 到位再发真正的那一趟 —— 别在这里把同一份查询发两遍。
+  if (!store.periodsReady || !yearPeriods.value.length) return
   // **走 ensureData 而不是 load**：条件没变就别再问后端。
   // 这一条 watch 在「浏览器刷新之后」也会响一次（bootstrap 把快照里的期间
   // 换成权威的那份），无条件 load 的话，F5 之后照样发一趟请求 ——

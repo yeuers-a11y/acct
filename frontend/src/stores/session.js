@@ -159,6 +159,22 @@ function ensureBookSwitchWatch(store) {
         if (ov > 0 && nv > 0 && ov !== nv) {
           store.prevBookId = ov
           queryCache.remove({ scope: 'book', bookId: ov })
+          // **期间是账套的属性**：账套一换，手上这批期间立刻作废 ——
+          // 不等新账套的期间到（那要等一次网络往返），也不管这一行是谁写的
+          // （顶栏是 v-model="store.bookId"，它**先**写；setBook 后写）。
+          //
+          // 放在**同步** watcher 里是有讲究的：页面里那些 'pre' watcher
+          // （账簿三视图）正是在「bookId 变了」这一瞬醒来发请求的 ——
+          // 那一瞬手上必须**已经没有**上一本账的期间了。
+          //
+          // 2026-11-28 生产实测：切账套时明细账页拿**上一本账的 period_id**
+          // 去查**新账套**，后端按 book_id 校验 → 404「会计期间不存在」，
+          // 用户在页面上看到一条红字（账簿三视图当时只有「期间池非空」这道闸，
+          // 而旧账套的期间**是非空**的 —— 闸门形同虚设）。
+          store.periods = []
+          store.periodId = 0
+          store.periodsBookId = 0
+          try { localStorage.removeItem('cwq_period') } catch { /* 无痕模式 */ }
         }
       },
       { flush: 'sync' }

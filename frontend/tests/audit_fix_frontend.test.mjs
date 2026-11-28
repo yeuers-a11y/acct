@@ -479,7 +479,10 @@ t('**行为**：接口失败 → 旧数据留在页面上 + 挂出错误，而�
   const { loading, error, run, isStale } = latest('ledger/balance')
   const data = { value: { rows: [{ id: 1 }] } }
   const load = factory({
-    store: { bookId: 7 },
+    // **periodsReady 是取数的前置条件**（见 stores/session.js）：
+    // 手上这批期间不属于当前账套时，一个查询都不发 ——
+    // 切账套那一瞬发出去的就是「拿旧账套的期间查新账套」，后端 404。
+    store: { bookId: 7, periodsReady: true },
     periodId: { value: 3 },
     isRange: { value: false },
     fromId: { value: null },
@@ -491,6 +494,44 @@ t('**行为**：接口失败 → 旧数据留在页面上 + 挂出错误，而�
   assert.deepEqual(data.value, { rows: [{ id: 1 }] }, '失败把旧数据清空了 —— 页面上看着像「这一期真的一笔都没有」')
   assert.ok(error.value, '失败了却没有错误状态，页面无法区分「失败」与「空」')
   assert.equal(loading.value, false, '结束后要收掉转圈')
+})
+
+t('**行为**：切账套那一瞬（期间没到位）→ 一个请求都不发', async () => {
+  const { ref } = await import('vue')
+  const latest = new Function('deps', `
+    const ref = deps.ref
+    const isCanceled = deps.isCanceled
+    const STALE = Symbol('stale-response')
+    ${grabFn('useLatestLoad', fs.readFileSync(new URL('src/composables/useLatestLoad.js', ROOT), 'utf8'))}
+    return useLatestLoad
+  `)({ ref, isCanceled: () => false })
+  const src = grabFn('load', scriptOf(LEDGERS.BalanceSheet))
+  const factory = new Function('deps', `
+    const store = deps.store
+    const periodId = deps.periodId
+    const isRange = deps.isRange
+    const fromId = deps.fromId
+    const includeUnposted = deps.includeUnposted
+    const api = deps.api
+    const run = deps.run
+    const isStale = deps.isStale
+    const data = deps.data
+    ${src}
+    return load
+  `)
+  const { run, isStale } = latest('ledger/balance')
+  let asked = 0
+  const load = factory({
+    store: { bookId: 7, periodsReady: false },   // ← 切账套那一瞬
+    periodId: { value: 3 },
+    isRange: { value: false },
+    fromId: { value: null },
+    includeUnposted: { value: false },
+    api: { balance: async () => { asked++; return { rows: [] } } },
+    run, isStale, data: { value: { rows: [] } },
+  })
+  await load()
+  assert.equal(asked, 0, '期间没到位还发请求 —— 那一刻手上是上一本账的期间')
 })
 
 await vite.close()

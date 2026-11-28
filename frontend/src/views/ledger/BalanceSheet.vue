@@ -203,7 +203,17 @@ const periodText = computed(() => {
 /** 账套、年度或顶栏期间变了以后，原来那一期可能已经不在当前口径里 —— 归位。 */
 function alignPeriod() {
   const pool = yearPeriods.value
-  if (!pool.length) { periodId.value = null; fromId.value = null; return }
+  // **手上这批期间不属于当前账套时，一个都不能用**（见 stores/session.js
+  // 里那个同步 watcher：切账套的同一瞬，旧账套的期间就被清掉了）。
+  //
+  // 「期间池非空」这道闸**不够**：切账套那一瞬，池子里装着的还是**上一本账**
+  // 的期间（非空！），照着它发请求，后端按 book_id 一查就 404
+  // 「会计期间不存在」—— 2026-11-28 生产实测。
+  if (!store.periodsReady || !pool.length) {
+    periodId.value = null
+    fromId.value = null
+    return
+  }
   if (!pool.some((p) => p.id === periodId.value)) {
     periodId.value = pool.some((p) => p.id === store.periodId) ? store.periodId : pool[0].id
   }
@@ -253,6 +263,8 @@ async function load(opts) {
   // **opts 可能是模板传进来的事件对象**（@change="load"），所以按 === true 判。
   const silent = opts?.silent === true
   if (!store.bookId || !periodId.value) return
+  // 期间还没到位（切账套那一瞬）就不查 —— 见 alignPeriod 那段。
+  if (!store.periodsReady) return
   // 单期不带 from_period_id：后端据此分叉，多传一个空值会变成「一段空区间」
   let d
   try {

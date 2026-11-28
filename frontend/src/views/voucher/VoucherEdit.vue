@@ -1874,6 +1874,16 @@ let loadSeq = 0
 function stale(seq) { return seq !== loadSeq }
 
 /**
+ * **切账套后地址栏里那个凭证 id** —— 它属于**上一本账**。
+ *
+ * 凭证 id 全局唯一，一张凭证只属于一本账，所以这个 id 在当前账套里一定不存在。
+ * 留着它是为了不再去问后端：问了是 404，用户那边看不到提示（切账套撞号是
+ * 正常导航），后端却会留下一条「凭证不存在」的留痕。
+ * 0 = 没有这样的 id（正常打开一张凭证）。
+ */
+let voucherOfPrevBook = 0
+
+/**
  * 把整张表单抹回「什么都没有」的样子。换账套时用。
  *
  * 原来换账套只是让 load() 重跑一遍，而 load() 开头无条件
@@ -1960,6 +1970,12 @@ async function load() {
   // 与「普通打开一张失效凭证」，两种情况都不再提示上一本账。
   const prevBook = store.takePrevBookId?.() || 0
   const switchedBook = prevBook > 0 && prevBook !== store.bookId
+  // **记住那个属于上一本账的凭证 id**：凭证 id 是全局唯一的，一张凭证只属于
+  // 一本账，所以这个 id 在当前账套里**一定**不存在 —— 问了也是 404，
+  // 后端还会在 api.err.log 里留下一条「凭证不存在」的留痕（用户 2026-11-28
+  // 看到的那批报错里就有它）。记成组件级的是为了后一趟 load() 也认得出：
+  // takePrevBookId 是一次性的，取过就没了。
+  if (switchedBook && myId) voucherOfPrevBook = myId
   // 先认下路由里的 id：换凭证的那一瞬间，工具栏不该还挂着上一张的打印预览
   voucherId.value = myId
   savedAt.value = ''
@@ -1972,6 +1988,13 @@ async function load() {
   // 「已提交的数」也是拿分录对象当键的，同理要清（见 commitAmount 的说明）
   committedAmounts.value.clear()
   if (myId) {
+    // **切账套后别拿上一本账的凭证 id 去问**：问了是 404，用户看不到提示
+    // （切账套撞号是正常导航），但后端会留下一条「接口拒绝」的留痕。
+    // 直接回列表 —— 用户看到的结果与「问完再回列表」一模一样。
+    if (myId === voucherOfPrevBook) {
+      router.push({ name: 'vouchers' })
+      return
+    }
     let v = null
     try {
       v = await api.getVoucher(store.bookId, myId)

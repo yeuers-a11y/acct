@@ -231,6 +231,9 @@ function page(store, over = {}) {
   }
   const factory = new Function('d', `
     let loadSeq = 0
+    // 「切账套后地址栏里那个凭证 id」的记号（组件级变量）。
+    // 抠不到就补一个中性的 —— 旧版组件没有这道闸，用例照样该跑。
+    ${(VOUCHER_EDIT.match(/let voucherOfPrevBook = 0/) || ['let voucherOfPrevBook = 0'])[0]}
     let savingPromise = null
     let autoSaveTimer = null
     const AUTO_SAVE_DELAY = 700

@@ -113,8 +113,11 @@ const subjectCode = ref(null)
 const subjects = computed(() => data.value.subjects || [])
 /** 这份清单属于哪一年 —— 清单里的 id 只在它自己那一年作数。 */
 const subjectsYear = computed(() => String(data.value.to_period || '').slice(0, 4))
-/** 清单是不是**当前要查的那一年**的。不是的话，它的 id 送过去后端认不出来（404）。 */
-const subjectsFresh = computed(() => subjectsYear.value === String(store.currentYear))
+/** 这份数据是**哪本账**的 —— 切账套后它就过期了（里面的科目 id 是别的账套的）。 */
+const dataBookId = ref(0)
+/** 清单是不是**当前要查的那本账、那一年**的。不是的话，它的 id 送过去后端认不出来（404）。 */
+const subjectsFresh = computed(() =>
+  subjectsYear.value === String(store.currentYear) && dataBookId.value === store.bookId)
 
 /** 编码 → 当年那一份的 id。清单过期时给 null（宁可不送，也别送个作废的 id）。 */
 function idOfCode(code) {
@@ -227,7 +230,17 @@ const { restore } = useUrlConditions({
 let anchoredYear = null
 function anchorPeriods(resetToYear = false) {
   const pool = yearPeriods.value
-  if (!pool.length) { fromId.value = null; toId.value = null; return }
+  // **手上这批期间不属于当前账套时，一个都不能用**（见 stores/session.js
+  // 里那个同步 watcher：切账套的同一瞬，旧账套的期间就被清掉了）。
+  //
+  // 「期间池非空」这道闸**不够**：切账套那一瞬，池子里装着的还是**上一本账**
+  // 的期间（非空！），照着它发请求，后端按 book_id 一查就 404
+  // 「会计期间不存在」—— 2026-11-28 生产实测。
+  if (!store.periodsReady || !pool.length) {
+    fromId.value = null
+    toId.value = null
+    return
+  }
   if (resetToYear || anchoredYear !== String(store.currentYear)) {
     anchoredYear = String(store.currentYear)
     fromId.value = pool[0].id
@@ -242,6 +255,8 @@ async function load(opts) {
   // **opts 可能是模板传进来的事件对象**（@change="load"），所以按 === true 判。
   const silent = opts?.silent === true
   if (!store.bookId) return
+  // 期间还没到位（切账套那一瞬）就不查 —— 见 anchorPeriods 那段。
+  if (!store.periodsReady) return
   // 期间还没灌完就查，后端会拿**它自己默认的那一期**当上下界 ——
   // 请求里压根没有 from/to，回来的数是另一段区间，页面上看着还像那么回事。
   // 与其先显示一个错的再纠正，不如等 store.periods 到位（下面的 watch 会再触发一次）。
@@ -267,6 +282,8 @@ async function load(opts) {
   // 「表格里的数对不上顶栏的期间」。
   if (isStale(d)) return
   data.value = d
+  // **这份数据是当前这本账的** —— 记下来，下一次换账套时用它判「过期了没有」。
+  dataBookId.value = store.bookId
   // 送过去的 id 属于**上一年度**的科目表（id 每年都变），后端只能给别的科目。
   // 编码跨年度不变 —— 用新年度的 id 再查一趟，就回到用户原来选的那个科目。
   const back = (d.subjects || []).find((s) => s.code === want)

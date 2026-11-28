@@ -181,6 +181,9 @@ async function voucherPage(store, over = {}) {
   }
   const factory = new Function('d', `
     let loadSeq = 0
+    // 「切账套后地址栏里那个凭证 id」的记号（组件级变量）。
+    // 抠不到就补一个中性的 —— 旧版组件没有这道闸，用例照样该跑。
+    ${(VOUCHER_EDIT.match(/let voucherOfPrevBook = 0/) || ['let voucherOfPrevBook = 0'])[0]}
     const stale = (seq) => seq !== loadSeq
     const route = d.route
     const store = d.store
@@ -293,6 +296,22 @@ t('**行为**：切账套后旧 id 在新账套不存在 → 安静回列表', a
   })
   await page.load()
   assert.deepEqual(page.said, [], `切账套不该报错：${JSON.stringify(page.said)}`)
+  assert.deepEqual(page.pushed, [{ name: 'vouchers' }], '读不到就该回列表')
+})
+
+t('**行为**：切账套后**不再问后端**（凭证 id 全局唯一，问了必然是 404）', async () => {
+  const store = storeOnBookA()
+  await switchBookInTopbar(store, 2)
+  let asked = 0
+  const page = await voucherPage(store, {
+    api: { getVoucher: async () => { asked++; throw new Error('404') } },
+  })
+  await page.load()
+  // 2026-11-28 生产实测：切账套后地址栏还挂着上一本的凭证 id，
+  // 页面照旧去问 → 后端 404「凭证不存在」，api.err.log 里留下一条留痕。
+  // 用户那边看不见（切账套撞号是正常导航），日志里却多一条报错。
+  assert.equal(asked, 0,
+    '切账套后还去问后端 —— 那个 id 属于上一本账，问了必然 404')
   assert.deepEqual(page.pushed, [{ name: 'vouchers' }], '读不到就该回列表')
 })
 
