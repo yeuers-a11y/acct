@@ -12,6 +12,90 @@
 
 ---
 
+## 2026-11-29（第二趟）· 生产机 43.138.178.174（共享卡前端重构 + 证书自动更新 + MCP 限流默认值）`9e6d94e7d321`
+
+**上的是什么**：宿主整包，**一整趟**。线上被替换的那一版是 `fadd425`
+（11-28 第一趟，切账套/换年份不再拿上一本账的 id 去查）。
+
+| 提交 | 内容 |
+| --- | --- |
+| `9e6d94e` | feat(部署)：`*xins.live` 证书每天自动从第三方面板拉一次 |
+| `cabf1ac` | feat(共享卡)：重构前端界面，新增「关联对照」与凭证预览抽屉 |
+| `e3f8f31` | fix(MCP)：每小时调用上限 600 → 6000（**代码默认值**，见下） |
+| `e17c5b2` `99c476d` | docs(发布流水)：补 11-28 那趟的日志观察结果 |
+| `e219515` | docs(架构)：两处小标题把日期移进正文（archdoc-regroup 复算） |
+
+**后端相对上一版只动了两个文件**：`backend/app/core/config.py`（限流默认值
+600 → 6000）与 `backend/app/mcp/auth.py`（读这个默认值）。**没有新迁移**，
+`migrations/` 逐字未变。**前端是本次的主体**：共享卡整页重写
+（`+6626 -2283`，15 个文件，含 `page.js` / `style.css` 拆分与删除）。
+
+### 闸门
+
+| 闸门 | 结果 | 说明 |
+| --- | --- | --- |
+| 后端全量 pytest | ✅ 通过（退出码 0） | `.venv/bin/python -m pytest tests/ -q`，**未收窄**；`--collect-only` 实测 4708 条。跑之前有 1 条红，见「这一趟改了什么」 |
+| 前端 `node --test` | ✅ 343 通过 / 0 失败 | `frontend/tests/*.test.mjs` 全量 |
+| 前端构建 | ✅ 出包 | `VITE_BASE=https://cdn.xins.live/ npm run build`，**基址带 CDN**（静态在 CDN 上，忘了带就构建出同源的产物） |
+| 文档 | ✅ 重建后逐字未变 | `archdoc-regroup.py` + `archdoc-toc.mjs` + `archdoc-refs.mjs`：目录 44 条断链 0、段号契约成立（基线 107 个未变） |
+| 发布脚本沙箱演练 | ✅ 通过 365 / 失败 0 | `bash deploy/tests/test_deploy.sh` |
+| 产物洁净性 | ✅ 通过 | `tools/check-artifact-clean.py`：无 AppleDouble / `.DS_Store` / 编译缓存，manifest 与校验和自洽 |
+| `docker build` | ⚠️ **未跑** | 离线环境跑不了（要装依赖）—— 记为「本次未跑」 |
+
+### 这一趟改了什么（顺带修掉一个真缺陷）
+
+**发布前第一次跑后端全量是红的**：`test_preflight.py::test_仓库里的sh脚本没有变量紧跟非ASCII字符`。
+新增的 `deploy/cert-auto/cwq-cert-auto-fetch.sh` 里有 9 处 `"$CERT_URL）"` 这种写法 ——
+**macOS 上 bash 用 `isalnum()` 判断变量名还能不能继续，全角字符的 isalnum 为真**，
+于是 `"$CERT_URL）"` 里的 `$CERT_URL` 不是 `$CERT_URL`，而是一个叫 `CERT_URL）`
+的未定义变量；脚本带 `set -u`，会在那一行直接退出（仓库里 `deploy/esa-mtls.sh`
+踩过一次同样的坑，commit `4fcc1f2`）。
+
+修法是全部改成 `${CERT_URL}`（9 处），行为在 Linux 上逐字不变。
+**已同步到生产机**：`/usr/local/sbin/cwq-cert-auto-fetch.sh`（旧版备份在
+同目录 `.bak-20261129-`），改完手动 `systemctl start cwq-cert-auto-fetch.service`
+跑过一次 —— 幂等跳过，未 reload nginx，现网证书未动。
+
+### 发布过程
+
+- 产物在**本地出**（`dist-artifacts/release-9e6d94e7d321/`，`COPYFILE_DISABLE=1`
+  打包，macOS 上这一件不能少，否则 `._*.py` 会被生产机解出来、alembic 当迁移脚本加载）；
+- 本地 `sha256sum --check` 过，scp 到 `/root/cwq-release-9e6d94e7d321/artifact/`，
+  目标机上**再校验一次**；
+- 发布脚本**从产物里取**（`tar -xzf artifact/cwq-deploy-9e6d94e7d321.tar.gz`），
+  不手工拷贝 —— 它会比对「正在跑的」与「产物里那份」的 sha256（本次同为 `2bd107299862`）；
+- 发布**脱离 SSH 会话**跑（`setsid` + 日志落 `/root/deploy-9e6d94e7d321.log`，
+  退出码写 `/root/deploy-9e6d94e7d321.exit` = **0**）：SSH 断连的 SIGHUP
+  送不到它，否则一次网络抖动会变成「发布到一半被回退」。
+
+### 发布后体检
+
+- `/api/health` 200、`/api/ready` 200、`systemctl is-active cwq-api` = active；
+- 线上入口页指向 `https://cdn.xins.live/assets/index-Mu8XfHHj.js`，
+  与本地构建产物逐字同名；CDN 上该文件 200（339837 B）；
+- 新共享卡代码已在 CDN 上（`index-CbAw_Hjm.js` 里能搜到「关联对照」）；
+- 边缘校正：174 个带 ACAO，0 个 JS 缺 ACAO、0 个其它资源缺 ACAO；
+- **MCP 限流**：`/proc/<pid>/environ` 里跑着的进程拿到 `MCP_MAX_CALLS_PER_HOUR=6000`；
+  用现网 venv、cwd=后端根目录读 `settings.mcp_max_calls_per_hour` = **6000** ——
+  11-29 第一趟只改了 `.env` 那一行、代码默认值还是 600，**这一趟才真正对齐**
+  （现在 `.env` 与代码默认值一致，两道保险都在）。
+
+### 留下了什么已知问题
+
+- **共享卡是整页重写**（前端 6600+ 行），本次**只过了自动化闸门，没有人工过一遍线上交互** ——
+  「关联对照」「凭证预览抽屉」「工作台」这些新交互的实际手感需要人去看一眼。
+- **限流计数仍是每 worker 一份**（`app/mcp/auth.py` 里的进程内字典），
+  连接会粘在少数 worker 上 —— 撞上限时起作用的是**某一个 worker 自己那一份**。
+  要让总量真正有界，得把计数换成跨进程共享的（计数表 / Redis），那是较大的改动，这次没做。
+- **证书自动更新依赖老机上的第三方面板**（`110.42.44.53` 的宝塔面板，端口 29653，
+  自签证书链）。那台机虽然已移除本项目的部署物，但 sas 面板还在跑 ——
+  它挂了 = 自动更新取不到证书（**现网证书不受影响**，只是不会自动续；
+  独立的 `cwq-cert-expiry-check.timer` 仍会在不足 21 天时告警）。
+- `deploy/nginx/*.conf` 里那两处注释仍写着 MCP 的配额是「按令牌计数」，
+  与现在的实现（**按用户**分桶）不符 —— 只影响阅读，不影响行为，这次没顺手动。
+
+---
+
 ## 2026-11-29 · 生产机 43.138.178.174（MCP 每小时调用上限 600 → 6000）`未发版`
 
 **上的是什么**：**不是一版产物** —— 只改了生产机的 `backend/.env`
