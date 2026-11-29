@@ -28,6 +28,10 @@ from app.core.config import settings
 
 from app.mcp.auth import McpPrincipal
 
+#: ``log_read`` 的 ``book_id_in_row`` 缺省值 —— 用来区分「没传」（跟
+#: ``book_id`` 一样）与「显式置空」（审计行不挂账套）。
+_SAME = object()
+
 #: 允许记进审计的关键入参。**白名单**，不是黑名单 ——
 #: 白名单之外的键一律不记，将来给工具加参数时不会顺手把内容带进审计。
 AUDITABLE_ARGS = (
@@ -93,7 +97,8 @@ def log_read(db: Session, *, principal: McpPrincipal, tool: str,
              book_id: Optional[int] = None, args: Optional[dict] = None,
              result_count: Optional[int] = None,
              elapsed_ms: Optional[int] = None,
-             error_code: Optional[str] = None) -> None:
+             error_code: Optional[str] = None,
+             book_id_in_row: Any = _SAME) -> None:
     """记一条 MCP 读取审计。
 
     ``mcp_audit_reads`` 关掉时**什么都不做**（连事务都不开）。
@@ -102,6 +107,17 @@ def log_read(db: Session, *, principal: McpPrincipal, tool: str,
     表示这次成功了。审计里落成 ``ok`` + ``error_code`` 两个字段 ——
     「哪个工具在什么错误上反复失败」是改工具面时最硬的依据，而此前
     失败与否在审计里看不出来（``result_count`` 缺省也可能是一次正常的结果）。
+
+    ``book_id_in_row`` 是**审计行那一列外键**要写的值，缺省与 ``book_id``
+    一样；显式传 ``None`` 就是「这条审计不挂账套」。
+
+    **为什么这两个值要分开。**
+    ``audit_log.book_id`` 是指向 ``book.id`` 的外键，而 MCP 的 ``book_id``
+    是 **agent 传进来的** —— 它可能是一个库里根本不存在的账套 id。
+    撞外键时 INSERT 整条审计写不进去，**最该留痕的失败路径反而没有痕迹**。
+    所以「请求里那个 id」与「外键列上那个 id」必须能分开：
+    请求里那个 id 始终留在 ``after`` 里（JSON 列，没有外键），
+    外键列则可以在必要时置空。
     """
     if not settings.mcp_audit_reads:
         return
@@ -109,6 +125,10 @@ def log_read(db: Session, *, principal: McpPrincipal, tool: str,
     from app.accounting.audit_helper import log as audit_log
 
     user = SimpleNamespace(id=principal.user_id, username=principal.username)
+    row_book_id = book_id if book_id_in_row is _SAME else book_id_in_row
+    # 外键列是整型：agent 传了非整数的 book_id 时不能往这一列塞。
+    if isinstance(row_book_id, bool) or not isinstance(row_book_id, int):
+        row_book_id = None
     after = {
         "tool": tool,
         "book_id": book_id,
@@ -125,7 +145,7 @@ def log_read(db: Session, *, principal: McpPrincipal, tool: str,
         entity="mcp_token",
         entity_id=principal.token_id,
         user=user,
-        book_id=book_id,
+        book_id=row_book_id,
         # 说「写入调用」而不是「提议写入」：免身份验证的动作**当场就改了账**，
         # 这一条审计若写成「提议」，就等于把一次落库记成了没落库。
         detail=(f"MCP 写入调用：{tool}" if tool in WRITE_TOOLS

@@ -39,6 +39,7 @@ from mcp.server.mcpserver import Context
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel, BeforeValidator, Field
 from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.accounting.util import input_text
@@ -346,21 +347,55 @@ def tool_context(ctx: Optional[Context], *, tool_name: str,
         # 那个事务已被 PG 置为 aborted，审计 INSERT 必然失败并被 rollback
         # 抹掉 —— 最该留痕的失败路径反而没有痕迹。
         if settings.mcp_audit_reads:
-            try:
-                with SessionLocal.begin() as audit_db:
-                    log_read(
-                        audit_db,
-                        principal=principal,
-                        tool=tool_name,
-                        book_id=tc.args.get("book_id"),
-                        args=tc.args,
-                        result_count=tc.result_count,
-                        elapsed_ms=tc.elapsed_ms,
-                        error_code=tc.error_code,
-                    )
-            except Exception:  # pragma: no cover - 审计不该拖垮业务
-                log.exception("MCP 读取审计写入失败 rid=%s tool=%s",
-                              request_id, tool_name)
+            _write_read_audit(principal, tool_name, tc)
+
+
+def _write_read_audit(principal, tool_name: str, tc: ToolContext) -> None:
+    """写一条 MCP 读取审计（独立会话、独立提交）。
+
+    **为什么撞外键时要重试一次。**
+    ``audit_log.book_id`` 是指向 ``book.id`` 的外键，而 MCP 的 ``book_id``
+    是 **agent 传进来的**：agent 可能传一个库里根本不存在的账套 id
+    （或账套在这次调用期间被删了）。这时 INSERT 撞外键，审计行写不进去 ——
+    **最该留痕的失败路径反而没有痕迹**，还刷一屏 error 日志
+    （线上实例：2026-11-29 15:49 的 ``list_fund_sources``）。
+
+    所以撞外键时**把外键列置空重试一次**：审计行保住（外键列留 NULL，
+    而 agent 当时问的是哪个账套仍留在 ``after`` 里 —— 那是 JSON 列，
+    没有外键）。工具回执与审计里的 ``error_code`` 已经把「这次调用被拒了」
+    记着，不会因为外键列置空而丢信息。
+
+    **为什么不在写之前先查一次账套存不存在**：那会给每一次 MCP 读取调用
+    都加一条 SELECT。改成「撞了才重试」，代价只落在真正出问题的调用上。
+    """
+    kwargs = dict(
+        principal=principal,
+        tool=tool_name,
+        book_id=tc.args.get("book_id"),
+        args=tc.args,
+        result_count=tc.result_count,
+        elapsed_ms=tc.elapsed_ms,
+        error_code=tc.error_code,
+    )
+    try:
+        with SessionLocal.begin() as audit_db:
+            log_read(audit_db, **kwargs)
+        return
+    except IntegrityError:
+        log.warning("MCP 读取审计的 book_id 在库里不存在，外键列置空重写 "
+                    "rid=%s tool=%s book_id=%s",
+                    tc.request_id, tool_name, kwargs["book_id"])
+    except Exception:  # pragma: no cover - 审计不该拖垮业务
+        log.exception("MCP 读取审计写入失败 rid=%s tool=%s",
+                      tc.request_id, tool_name)
+        return
+
+    try:
+        with SessionLocal.begin() as audit_db:
+            log_read(audit_db, book_id_in_row=None, **kwargs)
+    except Exception:  # pragma: no cover - 审计不该拖垮业务
+        log.exception("MCP 读取审计写入失败（book_id 置空后仍失败）rid=%s tool=%s",
+                      tc.request_id, tool_name)
 
 
 def require_book(tc: ToolContext, book_id: int):

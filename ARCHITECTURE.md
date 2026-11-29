@@ -8190,6 +8190,14 @@ MCP 密钥是永不过期的永久读凭据，只凭一枚（可能被偷走的�
 
 现有 HTTP 读接口一律不写审计，而外部 agent 批量拉取账套数据在现有审计体系里**完全不可见** —— MCP 读取审计是新增的可观测面，不改既有读接口行为。
 
+**读取审计不能因为一个悬空外键整条丢掉。** `audit_log.book_id` 指向 `book.id`，
+而 MCP 的 `book_id` 是 **agent 传进来的** —— 它可能是一个库里根本不存在的账套
+id。撞外键时审计 INSERT 整条写不进去，**最该留痕的失败路径反而没有痕迹**
+（线上实例：2026-11-29 15:49 的 `list_fund_sources`）。所以审计行的外键列与
+「请求里那个 id」是分开的：撞外键时外键列置空重写一次，请求里那个 id 仍留在
+`after`（JSON 列，没有外键）里，工具回执与 `error_code` 也已经把「这次被拒了」
+记着。见 `app/mcp/tools/base.py::_write_read_audit`。
+
 #### 生产启用状态
 
 生产端点 `https://acct.xins.live/api/mcp` 首次开通时已通过端到端验收：`initialize` → `notifications/initialized`（202）→ `tools/list`（当时为十个工具）→ `list_books` / `list_periods` 真实取数。当前代码注册 21 个工具，不能把首次验收时的数量当成现行工具清单。
