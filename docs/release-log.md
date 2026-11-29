@@ -12,6 +12,75 @@
 
 ---
 
+## 2026-11-29（第五趟）· 生产机 43.138.178.174（MCP 读取审计撞外键不再整条丢掉）`76805558bd04`
+
+**上的是什么**：宿主整包，**一整趟**。线上被替换的那一版是 `9029f18`
+（11-29 第四趟，MCP 工具面事实性错误修正）。
+
+**只有后端 + 架构文档变了**：`frontend/` **逐字未变** —— OSS 上传那一步
+「跳过 174 个已存在的对象」，线上入口包仍是 `index-2Kl_rhzJ.js`。
+`migrations/`、`deploy/` **逐字未变**（发布脚本自校验仍是 `2bd107299862`）。
+
+**修的是上一趟体检时在线上日志里发现的那条真缺陷**（今天 15:49，第四趟部署
+之前就存在）：
+
+```
+ERROR [cwq] MCP 读取审计写入失败 rid=82c211b566e04f24 tool=list_fund_sources
+psycopg.errors.ForeignKeyViolation: insert or update on table "audit_log"
+  violates foreign key constraint "audit_log_book_id_fkey"
+```
+
+| 改的地方 | 内容 |
+| --- | --- |
+| 根因 | `audit_log.book_id` 是指向 `book.id` 的外键，而 MCP 的 `book_id` 是 **agent 传进来的** —— 那次 agent 传了一个库里不存在的账套 id。工具本身回的是正确的 `forbidden`，但审计 INSERT 撞外键，**这条失败调用一条痕迹都没留下** |
+| `app/mcp/audit.py::log_read` | 新增 `book_id_in_row`（缺省与 `book_id` 相同）：请求里的 id 始终留在 `after`（JSON 列，无外键）；外键列是整型，非整数入参先归一成 NULL |
+| `app/mcp/tools/base.py::_write_read_audit` | 从 `tool_context` 里抽出；撞 `IntegrityError` 时把外键列置空**重试一次**，其余异常照旧只记日志、不拖垮业务 |
+| 为什么不预查账套 | 预查会给**每一次** MCP 读取加一条 SELECT；改成「撞了才重试」，代价只落在真正出问题的调用上 |
+| 回归测试 | 新增 `backend/tests/test_mcp_audit_fk_resilience.py`（4 条）：一条连真库（审计行真的在、外键列 NULL、`after["book_id"]` 仍是 agent 要查的那个 id、`error_code=forbidden`），两条纯逻辑（重试一次、没撞外键时不许写两份），一条守着开关关掉时连事务都不开 |
+| ARCHITECTURE | 补一段「读取审计不能因为一个悬空外键整条丢掉」，附线上实例与实现位置 |
+
+### 闸门
+
+| 闸门 | 结果 | 说明 |
+| --- | --- | --- |
+| 后端全量 pytest | ✅ 通过（退出码 0） | **4695 通过 / 24 跳过 / 0 失败**（377 秒）。上一趟 4691，本趟新增 4 条 |
+| 新用例的**反向验证** | ✅ 确实会红 | 把修复 stash 掉再跑，`test_audit_survives_nonexistent_book_id` 与 `test_audit_retries_with_null_book_id_in_row` **两条都 FAILED** —— 它们是真回归测试，不是「只会绿的用例」 |
+| 前端 `node --test` | ✅ 343 通过 / 0 失败 | 前端源码本趟未变，仍重跑了一遍 |
+| 前端构建 | ✅ 出包 | 入口 `index-2Kl_rhzJ.js`（与上一趟同名） |
+| 文档 | ✅ 四闸通过 | 重建**幂等**（连跑两次 sha 相同）；目录断链 0；段号契约成立；反向测试 7/7 |
+| 发布脚本沙箱演练 | ✅ 通过 365 / 失败 0 | |
+| 产物洁净性 | ✅ 通过 | 三个 tarball 共 807 个成员 |
+| `docker build` | ⚠️ **未跑** | 离线环境跑不了 —— 记为「本次未跑」 |
+
+### 发布过程与体检
+
+- 产物本地出（`dist-artifacts/release-76805558bd04/`，sha = `76805558bd04`）→ scp → 目标机二次校验 → `setsid` 脱离会话发布，
+  `/root/deploy-76805558bd04.exit` = **0**；
+- 数据库已备份（`database-before-migration.sql`，257998 行）；schema 仍是
+  `0065_db_tuning_indexes`（**空操作，库没动**）；锁文件与现网一致，venv 未改写；
+- `/api/health` 200、`/api/ready` 200、`cwq-api` active；
+- 线上 `runtime-config.js` 指向 `76805558bd04`；现网代码含本趟改动
+  （`base.py` 里 `_write_read_audit` 2 处、`audit.py` 里 `book_id_in_row` 4 处）；
+- **发布后（17:12 起）无新 ERROR / Traceback**；最后一条 ERROR 仍是 15:49 那条（修复前的）。
+
+### 留下了什么已知问题
+
+- **没有在线上做真实 MCP 复现**：服务器上的 `/root/cwq-mcp-token.txt` 已随插件平台
+  清理移除，手里没有令牌明文，证书之类的替代手段也不该用来造这枚令牌。
+  所以「线上再发一次同样的请求，看审计行是否留下」**没做** —— 证据是
+  连真实 PostgreSQL 的那条回归测试（旧实现上会红），加上线上代码逐字核对。
+- **重试只接 `IntegrityError`**：非整数的 `book_id`（agent 传了字符串）已在
+  `log_read` 里先归一成 NULL，不进外键列，所以不会走到重试；但如果将来
+  `audit_log` 上再多一个非空外键，这条重试不会覆盖它。
+- **撞外键时不再打 ERROR 了**，只留一条 WARNING。这是有意的（那不是系统故障，
+  是 agent 传错了 id），但**代价是运维不会再被这条叫醒** —— 想统计「多少调用
+  在传不存在的账套」，得去库里按 `after->>'book_id'` + `error_code='forbidden'` 查。
+- 共享卡仍只过了自动化闸门，没有人工过一遍线上交互。
+- `deploy/nginx/*.conf` 里 MCP 配额那两处注释仍写着「按令牌计数」，与实现（**按用户**分桶）不符，
+  只影响阅读，这次仍未顺手动。
+
+---
+
 ## 2026-11-29（第四趟）· 生产机 43.138.178.174（MCP 工具面的事实性错误修正）`9029f18b3978`
 
 **上的是什么**：宿主整包，**一整趟**。线上被替换的那一版是 `5a6e513`
