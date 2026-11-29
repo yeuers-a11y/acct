@@ -1,14 +1,10 @@
 import { http } from '@/api/client'
+import { getVoucher } from '@/api/voucher'
 
 /**
  * 共享卡对账的接口客户端。
  *
- * **它从前是插件**：路径是 `/plugins/com.cwq.sharedcard/...`，宿主代为转发。
- * 共享卡内化进宿主之后，路径变成宿主自己的 `/api/sharedcard/...` ——
- * 子路径一个字没改，所以页面里那些 `api.get('/cards/3/workspace')` 照旧能用。
- *
- * **路径校验照旧**：只允许 `/` 开头、字符集受限的相对路径 —— 这一条是从
- * 插件客户端那边照搬的，防的是把用户可控的串拼进 URL。
+ * 路径校验只允许 `/` 开头、字符集受限的相对路径，防止把用户可控字符串拼进 URL。
  */
 const BASE = '/sharedcard'
 
@@ -36,8 +32,46 @@ export function sharedcardClient() {
 
 /**
  * 这个用户有没有共享卡的授权。
- *
- * **只给「你有没有」，不给「别人有没有」** —— 它回答的是「菜单要不要摆这一项」，
- * 不是数据边界。真正的判据在后端：没授权的人打开这一页，拿到的是 404。
  */
 export const sharedcardAccess = async () => (await http.get('/sharedcard/access')).data
+
+/**
+ * 跨账套读取单张凭证完整借贷分录（不切换顶栏账套）。
+ */
+export const fetchVoucherDetail = (bookId, voucherId) => getVoucher(bookId, voucherId)
+
+/**
+ * 从后端异常中提取可读中文错误。
+ */
+export function extractApiError(error, fallback = '操作失败') {
+  const detail = error && error.response && error.response.data
+  if (detail && detail.detail) {
+    if (typeof detail.detail === 'string') return detail.detail
+    if (detail.detail.message) return detail.detail.message
+  }
+  if (detail && detail.message) return detail.message
+  return (error && error.message) || fallback
+}
+
+/**
+ * 将后端返回的 base64 xlsx 转成 Blob 触发下载，并返回后端附带的 notes 提示列表。
+ */
+export function downloadXlsxResponse(body, fallbackFilename = '共享卡导出.xlsx') {
+  const binary = atob((body && body.content_base64) || '')
+  const bytes = new Uint8Array(binary.length)
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i)
+  }
+  const blob = new Blob([bytes], {
+    type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  })
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = (body && body.filename) || fallbackFilename
+  document.body.appendChild(link)
+  link.click()
+  link.remove()
+  URL.revokeObjectURL(url)
+  return (body && body.notes) || []
+}

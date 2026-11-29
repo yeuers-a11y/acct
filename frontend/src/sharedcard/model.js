@@ -1,0 +1,622 @@
+/**
+ * 共享卡对账 —— 纯业务逻辑与数据结构变换（零 Vue / DOM 依赖）。
+ *
+ * 与后端 `app/sharedcard/service.py` 对齐：
+ *   - 金额一律按整数分（`amount_cents`）或十进制字符串运算，不碰浮点；
+ *   - 银行侧方向：IN（收入）↔ 账面借方 DEBIT，OUT（支出）↔ 账面贷方 CREDIT；
+ *   - 核对组快照字段名与顺序严格遵循服务端签名校验契约。
+ */
+import { moneyText, reportNumber } from '../utils/format.js'
+
+export const DIRECTION_LABEL = {
+  IN: '收入',
+  OUT: '支出',
+  UNKNOWN: '认不出',
+}
+
+export const ALLOC_LABEL = {
+  ALLOCATED: '已归属',
+  PRESCREENED: '初筛',
+  VOUCHER_POSTED: '账上已有凭证',
+}
+
+/**
+ * 6 套低饱和财会柔色，按成员账套顺序循环分配，用于快速分辨跨账套分录与分账。
+ */
+const BOOK_TONES = [
+  { bg: '#eff6ff', color: '#1d4ed8', border: '#bfdbfe' },
+  { bg: '#ecfdf5', color: '#047857', border: '#a7f3d0' },
+  { bg: '#f5f3ff', color: '#6d28d9', border: '#ddd6fe' },
+  { bg: '#fffbeb', color: '#b45309', border: '#fde68a' },
+  { bg: '#fdf2f8', color: '#be185d', border: '#fbcfe8' },
+  { bg: '#f1f5f9', color: '#334155', border: '#cbd5e1' },
+]
+
+export function bookTone(bookId, books = []) {
+  const index = books.findIndex(b => Number(b.id ?? b.book_id) === Number(bookId))
+  const slot = index >= 0 ? index % BOOK_TONES.length : Math.abs(Number(bookId) || 0) % BOOK_TONES.length
+  return BOOK_TONES[slot]
+}
+
+/** 金额加千分位（全程字符串，不碰浮点）。 */
+export function money(value) {
+  const raw = String(value === null || value === undefined ? '' : value).trim()
+  if (!raw) return '—'
+  return reportNumber(raw)
+}
+
+/** 整数分 → 千分位元文字。 */
+export function cash(cents) {
+  if (cents === null || cents === undefined) return '—'
+  return moneyText(cents)
+}
+
+/** (2026, 8) -> "2026-08" */
+export function monthLabel(year, month) {
+  return String(year).padStart(4, '0') + '-' + String(month).padStart(2, '0')
+}
+
+/** 上一个月（YYYY-MM）。 */
+export function previousMonth(month) {
+  const parts = String(month || '').split('-').map(Number)
+  if (!parts[0] || !parts[1]) return ''
+  const idx = parts[0] * 12 + parts[1] - 2
+  return monthLabel(Math.floor(idx / 12), (idx % 12) + 1)
+}
+
+/** 对账单月份周围的候选月份。 */
+export function monthChoices(center, span = 3) {
+  const parts = String(center || '').split('-')
+  const year = Number(parts[0])
+  const month = Number(parts[1])
+  if (!year || !month) return []
+  const out = []
+  for (let offset = -span; offset <= span; offset += 1) {
+    const index = year * 12 + (month - 1) + offset
+    out.push(monthLabel(Math.floor(index / 12), (index % 12) + 1))
+  }
+  return out
+}
+
+/** 勾选/取消某个月份后返回按时间排序的新列表。 */
+export function toggleMonth(effective, label) {
+  const set = new Set(effective || [])
+  if (set.has(label)) {
+    set.delete(label)
+    return Array.from(set).sort()
+  }
+  set.add(label)
+  return Array.from(set).sort()
+}
+
+/** 差额样式类：正负一眼可分。 */
+export function diffClass(value) {
+  const raw = String(value === null || value === undefined ? '' : value).trim()
+  if (!raw) return 'sc-muted'
+  if (raw.startsWith('-')) return 'sc-danger'
+  if (raw === '0.00' || raw === '0') return 'sc-ok'
+  return 'sc-warn'
+}
+
+/** 导出期间闭区间筛选（start/end 为空或倒置返回空数组）。 */
+export function monthsInRange(months, start, end) {
+  if (!start || !end || start > end) return []
+  return (months || []).filter(month => month >= start && month <= end)
+}
+
+/** 十进制元字符串 → 整数分（无效返回 null）。 */
+export function toCents(value) {
+  if (value === null || value === undefined) return null
+  const match = String(value).trim().match(/^(-?)(\d+)(?:\.(\d{1,2}))?$/)
+  if (!match) return null
+  return (match[1] ? -1 : 1) * (Number(match[2]) * 100 + Number((match[3] || '').padEnd(2, '0')))
+}
+
+/** 按策略推算账面查找期间列表。 */
+export function inheritedScope(bankMonth, months, policy) {
+  const basis = bankMonth ? [bankMonth] : (months || [])
+  return [
+    ...new Set(
+      basis.flatMap(m => {
+        if (!m) return []
+        if (policy === 'same') return [m]
+        if (policy === 'both') return [previousMonth(m), m]
+        return [previousMonth(m)]
+      }).filter(Boolean),
+    ),
+  ].sort()
+}
+
+export function signedTx(tx) {
+  return Number.isSafeInteger(tx?.amount_cents)
+    ? tx.amount_cents * (tx.direction === 'IN' ? 1 : -1)
+    : 0
+}
+
+export function signedEntry(entry) {
+  return Number.isSafeInteger(entry?.amount_cents)
+    ? entry.amount_cents * (entry.direction === 'DEBIT' ? 1 : -1)
+    : 0
+}
+
+/** 容缺组 = 流水先对上、账面还差一截（或反之），组内 diff_cents 非零。 */
+export function isPartialGroup(group) {
+  return Number.isSafeInteger(group?.diff_cents) && group.diff_cents !== 0
+}
+
+export function groupBooks(group, bookMap) {
+  const list = (Array.isArray(group?.books) ? group.books : [])
+    .filter(b => b && Number.isSafeInteger(b.book_id))
+    .map(b => ({
+      book_id: b.book_id,
+      name: bookMap.get(b.book_id)?.name || String(b.book_id),
+      amount_cents: Number.isSafeInteger(b.amount_cents) ? b.amount_cents : null,
+    }))
+  if (list.length) return list
+  if (!group || group.book_id === null || group.book_id === undefined) return []
+  return [{
+    book_id: group.book_id,
+    name: bookMap.get(group.book_id)?.name || String(group.book_id),
+    amount_cents: Number.isSafeInteger(group.amount_cents) ? group.amount_cents : null,
+  }]
+}
+
+export function groupOwnership(group, bookMap) {
+  if (!group) return ''
+  const books = groupBooks(group, bookMap)
+  if (books.length > 1 && books.every(b => b.amount_cents !== null)) {
+    return books.map(b => `${b.name} ${cash(b.amount_cents)}`).join(' + ')
+  }
+  return books[0] ? books[0].name : ''
+}
+
+export function ownerConflict(tx, ownerOverrides) {
+  return tx?.ownership === 'CONFLICT' && !(ownerOverrides && ownerOverrides.has(tx.id))
+}
+
+export function ownerOfTx(tx, group, ownerOverrides) {
+  if (group && group.book_id) return group.book_id
+  if (ownerOverrides && ownerOverrides.has(tx.id)) return ownerOverrides.get(tx.id)
+  return tx?.owner_book_id ?? null
+}
+
+export function ownershipLabel(tx, group, bookMap, ownerOverrides) {
+  if (ownerConflict(tx, ownerOverrides)) return '归属冲突'
+  if (group) {
+    const label = groupOwnership(group, bookMap)
+    return label ? `${label} · 人工核对` : '归属待定'
+  }
+  const owner = ownerOverrides && ownerOverrides.has(tx.id)
+    ? ownerOverrides.get(tx.id)
+    : tx?.owner_book_id
+  if (!owner) return '归属待定'
+  const source = ownerOverrides && ownerOverrides.has(tx.id)
+    ? '人工指定'
+    : tx?.ownership === 'MANUAL'
+      ? '人工'
+      : '初筛'
+  return `${bookMap.get(owner)?.name || '原账套'} · ${source}`
+}
+
+export function chainGaps(issues, txMap, month) {
+  return (issues || [])
+    .filter(i => i.kind === 'balance_gap')
+    .map(i => ({ issue: i, tx: txMap.get(i.transaction) }))
+    .filter(g => g.tx && (!month || String(g.tx.tx_date || '').startsWith(month)))
+}
+
+export function computeChainDiff(values) {
+  if (!values || values.opening == null || values.debit == null || values.credit == null || values.closing == null) {
+    return 0
+  }
+  return values.closing - (values.opening + values.debit - values.credit)
+}
+
+export function exactCandidates(tx, entries, inLedgerScope) {
+  return (entries || []).filter(
+    e => inLedgerScope(e)
+      && e.amount_cents === tx.amount_cents
+      && e.amount_cents > 0
+      && ((tx.direction === 'IN' && e.direction === 'DEBIT') || (tx.direction === 'OUT' && e.direction === 'CREDIT')),
+  )
+}
+
+/**
+ * 筛选工作台银行侧待核对流水（排除已进入有效核对组的行）。
+ */
+export function filterPendingBankRows(transactions, {
+  bankMonth = '',
+  direction = 'ALL',
+  query = '',
+  lane = 'pending',
+  bankOrder = 'asc',
+  txGroupOf,
+  ownerConflictOf,
+  exactCandidatesOf,
+  ownershipLabelOf,
+  latestNewIds = [],
+} = {}) {
+  const normQuery = String(query || '').trim().toLowerCase().replaceAll(',', '')
+  const newSet = new Set(latestNewIds)
+  const base = (transactions || []).filter(tx => {
+    if (txGroupOf && txGroupOf(tx.id)) return false
+    if (bankMonth && !String(tx.tx_date || '').startsWith(bankMonth)) return false
+    if (direction !== 'ALL' && tx.direction !== direction) return false
+    if (!normQuery) return true
+    const haystack = [
+      tx.purpose,
+      tx.summary,
+      tx.counterparty,
+      tx.amount,
+      ownershipLabelOf ? ownershipLabelOf(tx) : '',
+    ].join(' ').toLowerCase().replaceAll(',', '')
+    return haystack.includes(normQuery)
+  })
+
+  const byLane = base.filter(tx => {
+    if (lane === 'pending' || lane === 'all') return true
+    if (lane === 'conflict') return ownerConflictOf ? ownerConflictOf(tx) : false
+    if (lane === 'candidates') return exactCandidatesOf ? exactCandidatesOf(tx).length > 0 : false
+    if (lane === 'new') return newSet.has(tx.id)
+    return true
+  })
+
+  return bankOrder === 'desc' ? byLane.slice().reverse() : byLane
+}
+
+/**
+ * 筛选工作台账面侧待核对分录（未入组或处于容缺组的分录），并按匹配度排序。
+ */
+export function filterPendingLedgerEntries(entries, {
+  inLedgerScope,
+  entryGroupOf,
+  ledgerBook = 'ALL',
+  ledgerQuery = '',
+  onlyPartial = false,
+  selectedEntryIds = new Set(),
+  pickedBank = [],
+} = {}) {
+  const targetAbs = pickedBank.reduce(
+    (total, row) => total + (Number.isSafeInteger(row.amount_cents) ? row.amount_cents : 0),
+    0,
+  )
+  const bankAmountSet = new Set(pickedBank.map(t => t.amount_cents))
+  const normQuery = String(ledgerQuery || '').trim().toLowerCase().replaceAll(',', '')
+
+  return (entries || [])
+    .filter(e => {
+      if (inLedgerScope && !inLedgerScope(e)) return false
+      const g = entryGroupOf ? entryGroupOf(e.id) : null
+      if (g && !isPartialGroup(g)) return false
+      if (onlyPartial && !isPartialGroup(g)) return false
+      if (ledgerBook !== 'ALL' && Number(e.book_id) !== Number(ledgerBook)) return false
+      if (!normQuery) return true
+      const haystack = [e.book_name, e.summary, e.voucher_no, e.subject_code, e.amount]
+        .join(' ')
+        .toLowerCase()
+        .replaceAll(',', '')
+      return haystack.includes(normQuery)
+    })
+    .slice()
+    .sort((a, b) =>
+      Number(selectedEntryIds.has(b.id)) - Number(selectedEntryIds.has(a.id))
+      || Number(targetAbs > 0 && b.amount_cents === targetAbs) - Number(targetAbs > 0 && a.amount_cents === targetAbs)
+      || Number(bankAmountSet.has(b.amount_cents)) - Number(bankAmountSet.has(a.amount_cents))
+      || String(a.book_name || '').localeCompare(String(b.book_name || ''), 'zh')
+      || String(a.voucher_date || '').localeCompare(String(b.voucher_date || ''))
+      || a.id - b.id,
+    )
+}
+
+/**
+ * 校验当前双侧勾选状态，返回可否确认及精确提示。
+ */
+export function evaluateVerdict({
+  pickedBank = [],
+  pickedEntries = [],
+  txGroupOf,
+  entryGroupOf,
+  canWriteBooks = [],
+  inLedgerScope,
+  bookMap,
+  diffNote = '',
+  ownerOf,
+  ownerConflictOf,
+} = {}) {
+  const bankTotal = pickedBank.reduce((n, t) => n + signedTx(t), 0)
+  const entryTotal = pickedEntries.reduce((n, e) => n + signedEntry(e), 0)
+  const diff = bankTotal - entryTotal
+  const base = { bankTotal, entryTotal, diff, ok: false, bank: pickedBank, entries: pickedEntries }
+
+  if (!pickedEntries.length) {
+    return { ...base, text: '选择账面分录；银行流水留空时可做账面互抵。' }
+  }
+  if (
+    pickedBank.some(t => !Number.isSafeInteger(t.amount_cents) || t.amount_cents <= 0)
+    || pickedEntries.some(e => !Number.isSafeInteger(e.amount_cents) || e.amount_cents <= 0)
+  ) {
+    return { ...base, text: '含金额不明或非正金额，请先核实原始数据。' }
+  }
+
+  const held = pickedEntries.map(e => entryGroupOf(e.id)).filter(Boolean)
+  if (pickedBank.some(t => txGroupOf(t.id)) || held.some(g => !isPartialGroup(g))) {
+    return { ...base, text: '已有有效核对组占用了所选项目，请先撤销原核对。' }
+  }
+
+  // 容缺组补流水
+  if (held.length) {
+    const uniqueGroups = [...new Set(held.map(g => g.id))]
+    if (uniqueGroups.length > 1) {
+      return { ...base, text: '一次只能补一个容缺组，请分开处理。' }
+    }
+    if (pickedEntries.some(e => !entryGroupOf(e.id))) {
+      return { ...base, text: '容缺组补流水只能补流水；新凭证请另建核对组。' }
+    }
+    const target = held[0]
+    if (!pickedBank.length) {
+      return { ...base, text: '请选择补到的银行流水，再确认补进这个容缺组。' }
+    }
+    if (pickedBank.some(t => t.direction !== target.direction)) {
+      return { ...base, text: '收入和支出必须分开核对，不能净额抵平。' }
+    }
+    if (pickedBank.some(t => t.has_legacy_voucher)) {
+      return { ...base, text: '所选项目有历史制证状态，需要先核实既有凭证关联。' }
+    }
+    if (pickedBank.some(t => ownerConflictOf(t))) {
+      return { ...base, text: '所选交易存在归属冲突，请先查看来源并选择归属。' }
+    }
+    const add = pickedBank.reduce((n, t) => n + Math.abs(t.amount_cents), 0)
+    const after = target.diff_cents + add
+    return {
+      ...base,
+      topup: target,
+      diff: after,
+      ok: true,
+      text: `补流水到容缺组 · 本次补 ${cash(add)} · 补后差额 ${cash(after)} · ${pickedBank.length} 笔银行流水${after === 0 ? '；差额归零，这一组已核平。' : '。'}`,
+    }
+  }
+
+  const books = [...new Set(pickedEntries.map(e => e.book_id))]
+  if (pickedEntries.some(e => !e.reference_ok) || books.some(b => !canWriteBooks.includes(b))) {
+    return { ...base, text: '所选分录缺少唯一标识或没有账套写权限，不能确认。' }
+  }
+  if (inLedgerScope && pickedEntries.some(e => !inLedgerScope(e))) {
+    return { ...base, text: '有已选分录不在当前查找范围，请重新选择。' }
+  }
+
+  // 账面互抵（不选银行流水，一借一贷等额互抵）
+  if (!pickedBank.length) {
+    const debit = pickedEntries.filter(e => e.direction === 'DEBIT').reduce((n, e) => n + e.amount_cents, 0)
+    const credit = pickedEntries.filter(e => e.direction === 'CREDIT').reduce((n, e) => n + e.amount_cents, 0)
+    if (!debit || !credit || debit !== credit) {
+      return { ...base, text: '账面互抵要求借方合计等于贷方合计，且借贷两方都有分录。' }
+    }
+    const shares = books
+      .map(id => ({
+        book_id: id,
+        name: bookMap.get(id)?.name || String(id),
+        amount: pickedEntries.filter(e => e.book_id === id).reduce((n, e) => n + e.amount_cents, 0),
+      }))
+      .sort((a, b) => b.amount - a.amount || a.book_id - b.book_id)
+    return {
+      ...base,
+      books: shares,
+      offset: true,
+      ok: true,
+      text: `账面互抵 · 借方 ${cash(debit)} = 贷方 ${cash(credit)} · ${pickedEntries.length} 笔分录 · ${shares.map(b => b.name).join(' + ')}。`,
+    }
+  }
+
+  if (pickedBank.some(t => t.has_legacy_voucher)) {
+    return { ...base, text: '所选项目有历史制证状态，需要先核实既有凭证关联。' }
+  }
+  if (pickedBank.some(t => ownerConflictOf(t))) {
+    return { ...base, text: '所选交易存在归属冲突，请先查看来源并选择归属。' }
+  }
+
+  const direction = pickedBank[0].direction
+  if (pickedBank.some(t => t.direction !== direction)) {
+    return { ...base, text: '核对组须同收付方向，收入与支出不能净额抵平。' }
+  }
+  if (!entryTotal || Math.sign(entryTotal) !== Math.sign(bankTotal)) {
+    return { ...base, text: '所选账面净额与收付方向相反，请核对后再选。' }
+  }
+  if (pickedBank.some(t => ownerOf(t) && !books.includes(ownerOf(t)))) {
+    return { ...base, text: '账面账套与既有归属不一致，请先核实归属。' }
+  }
+  if (diff !== 0 && !String(diffNote || '').trim()) {
+    return { ...base, text: '两侧金额有差额。可以容缺对应，请先写明差额原因。' }
+  }
+
+  const shares = books
+    .map(id => ({
+      book_id: id,
+      name: bookMap.get(id)?.name || String(id),
+      amount: Math.abs(pickedEntries.filter(e => e.book_id === id).reduce((n, e) => n + signedEntry(e), 0)),
+    }))
+    .sort((a, b) => b.amount - a.amount || a.book_id - b.book_id)
+
+  return {
+    ...base,
+    books: shares,
+    ok: true,
+    text: `${diff === 0 ? '两侧合计一致' : '容缺对应 · 差额 ' + cash(diff)} · ${pickedBank.length} 笔银行流水 ↔ ${pickedEntries.length} 笔账面分录 · ${shares.map(b => b.name).join(' + ')}。`,
+  }
+}
+
+export function buildBankSnapshot(t) {
+  return Object.fromEntries(
+    ['id', 'card_id', 'tx_date', 'tx_time', 'direction', 'amount_cents', 'balance_cents']
+      .map(k => [k, t[k] ?? null]),
+  )
+}
+
+export function buildEntrySnapshot(e) {
+  return Object.fromEntries(
+    ['id', 'book_id', 'voucher_id', 'voucher_no', 'voucher_date', 'period', 'subject_code', 'amount_cents', 'direction', 'summary', 'voucher_status']
+      .map(k => [k, e[k] ?? null]),
+  )
+}
+
+export function resolveExportDefaultMonths(imports = []) {
+  const latest = [...imports].sort((a, b) => String(b.period_end || '').localeCompare(String(a.period_end || '')))[0]
+  if (!latest) return []
+  const declared = String(latest.declared_match_months || '')
+    .split(/[,，;]/)
+    .map(x => x.trim())
+    .filter(x => /^\d{4}-\d{2}$/.test(x))
+    .sort()
+  if (declared.length) return declared
+  const out = []
+  let m = String(latest.period_start || '').slice(0, 7)
+  const last = String(latest.period_end || '').slice(0, 7)
+  for (let i = 0; i < 120 && m && m <= last; i += 1) {
+    out.push(m)
+    const [y, mm] = m.split('-').map(Number)
+    const n = y * 12 + mm
+    m = `${Math.floor(n / 12)}-${String((n % 12) + 1).padStart(2, '0')}`
+  }
+  return out
+}
+
+/**
+ * 组装「关联对照」页所需的富化核对组数据。
+ * 两侧均以组内 snapshot 为主，若实时数据仍在则补充对方户名、用途、来源数、科目名称与本账余额。
+ */
+export function enrichReconciliationGroups(groups = [], { txMap, entryMap, bookMap, active = true } = {}) {
+  return (groups || []).map(g => {
+    const books = groupBooks(g, bookMap)
+    const bankItems = (g.bank_snapshot && g.bank_snapshot.length
+      ? g.bank_snapshot
+      : (g.bank || []).map(id => txMap?.get(id)).filter(Boolean)
+    ).map(snap => {
+      const live = txMap?.get(snap.id) || null
+      return {
+        id: snap.id,
+        tx_date: snap.tx_date || live?.tx_date || '',
+        tx_time: snap.tx_time || live?.tx_time || '',
+        direction: snap.direction || live?.direction || '',
+        amount_cents: snap.amount_cents ?? live?.amount_cents ?? null,
+        balance_cents: snap.balance_cents ?? live?.balance_cents ?? null,
+        amount: live?.amount || (Number.isSafeInteger(snap.amount_cents) ? cash(snap.amount_cents).replaceAll(',', '') : ''),
+        counterparty: live?.counterparty || '',
+        purpose: live?.purpose || '',
+        summary: live?.summary || '',
+        sources: live?.sources || [],
+        live,
+      }
+    })
+
+    const entryItems = (g.entry_snapshot && g.entry_snapshot.length
+      ? g.entry_snapshot
+      : (g.entries || []).map(id => entryMap?.get(id)).filter(Boolean)
+    ).map(snap => {
+      const live = entryMap?.get(snap.id) || null
+      const bid = snap.book_id ?? live?.book_id
+      return {
+        id: snap.id,
+        book_id: bid,
+        book_name: bookMap?.get(bid)?.name || live?.book_name || String(bid ?? ''),
+        voucher_id: snap.voucher_id ?? live?.voucher_id ?? null,
+        voucher_no: snap.voucher_no || live?.voucher_no || '',
+        voucher_date: snap.voucher_date || live?.voucher_date || '',
+        period: snap.period || live?.period || '',
+        subject_code: snap.subject_code || live?.subject_code || '',
+        subject_name: live?.subject_name || '',
+        summary: snap.summary || live?.summary || '',
+        direction: snap.direction || live?.direction || '',
+        amount_cents: snap.amount_cents ?? live?.amount_cents ?? null,
+        voucher_status: snap.voucher_status || live?.voucher_status || '',
+        book_balance_cents: live?.book_balance_cents ?? null,
+        missingLive: entryMap ? !live : false,
+        live,
+      }
+    })
+
+    const gap = Number.isSafeInteger(g.diff_cents) ? g.diff_cents : 0
+    const isOffset = g.direction === 'OFFSET' || (!bankItems.length && entryItems.length > 0)
+    const isMixed = g.direction === 'MIXED'
+    const kind = !active
+      ? 'revoked'
+      : g.stale
+        ? 'stale'
+        : isOffset
+          ? 'offset'
+          : gap !== 0
+            ? 'partial'
+            : isMixed
+              ? 'mixed'
+              : 'balanced'
+
+    const bankMonths = [...new Set(bankItems.map(t => String(t.tx_date || '').slice(0, 7)).filter(Boolean))].sort()
+    const ledgerPeriods = [...new Set(entryItems.map(e => e.period).filter(Boolean))].sort()
+    const bookIds = new Set([
+      ...books.map(b => Number(b.book_id)),
+      ...entryItems.map(e => Number(e.book_id)),
+    ].filter(Boolean))
+
+    return {
+      ...g,
+      active,
+      kind,
+      gap,
+      books,
+      bookIds,
+      bankItems,
+      entryItems,
+      bankMonths,
+      ledgerPeriods,
+    }
+  })
+}
+
+/**
+ * 筛选富化后的核对组（支持按凭证号、分录摘要、银行对方/用途、金额、账套、月份与状态搜索）。
+ */
+export function filterReconciliationGroups(enriched = [], {
+  query = '',
+  bookId = 'ALL',
+  bankMonth = '',
+  ledgerMonth = '',
+  status = 'all_active',
+} = {}) {
+  const normQuery = String(query || '').trim().toLowerCase().replaceAll(',', '')
+  return (enriched || []).filter(g => {
+    if (status === 'all_active' && !g.active) return false
+    if (status === 'revoked' && g.active) return false
+    if (status !== 'all_active' && status !== 'revoked') {
+      if (!g.active || g.kind !== status) return false
+    }
+    if (bookId !== 'ALL' && !g.bookIds.has(Number(bookId))) return false
+    if (bankMonth && !g.bankMonths.includes(bankMonth)) return false
+    if (ledgerMonth && !g.ledgerPeriods.includes(ledgerMonth)) return false
+    if (!normQuery) return true
+
+    const parts = [
+      g.note,
+      cash(g.amount_cents),
+      cash(g.entry_amount_cents),
+      cash(g.gap),
+      ...g.books.map(b => b.name),
+      ...g.bankItems.flatMap(t => [
+        t.tx_date,
+        t.counterparty,
+        t.purpose,
+        t.summary,
+        cash(t.amount_cents),
+      ]),
+      ...g.entryItems.flatMap(e => [
+        e.book_name,
+        e.voucher_no,
+        e.voucher_date,
+        e.period,
+        e.subject_code,
+        e.subject_name,
+        e.summary,
+        cash(e.amount_cents),
+      ]),
+    ]
+    const haystack = parts.join(' ').toLowerCase().replaceAll(',', '')
+    return haystack.includes(normQuery)
+  })
+}
