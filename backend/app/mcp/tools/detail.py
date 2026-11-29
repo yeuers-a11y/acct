@@ -1116,7 +1116,7 @@ def search_vouchers(
             paging=paging_block(page=page, requested=requested_size,
                                 effective=page_size, returned=0, total=0,
                                 capped_by=("max_page_size"
-                                           if requested_size > page_size else None)),
+                                           if (requested_size or 0) > page_size else None)),
             items=[], groups=[], group_totals=None, matched_entries=0,
             group_total=0, group_page=group_page, group_limit=group_limit)
     from_period = year_periods[0]
@@ -1235,21 +1235,15 @@ def search_vouchers(
             return True
         return hit
 
-    rows, total = query_vouchers(
-        db, book_id, from_period=from_period, to_period=to_period,
-        date_from=d_from, date_to=d_to, status=status_filter,
-        keyword=keyword, min_amount=min_amt, max_amount=max_amt,
-        subject_ids=ids or None,
-        voucher_total_min=total_min, voucher_total_max=total_max,
-        subject_id=None, exclude_carry_forward=exclude_carry_forward,
-        page=page, page_size=page_size, sort=sort)
-
     # **整批命中凭证**：透视与方向过滤都要它（透视要的是全部命中的合计，
     # 方向过滤要按方向数出准确的总张数）。
     #
+    # **只查一次库**：需要整批命中集合时直接走 ``_fetch_all_matching``，再按页
+    # 切片（不再先跑一遍分页的 ``query_vouchers`` 再全量重跑一遍）。
     # **结转凭证的剔除已经在 SQL 层做过了**（``exclude_carry_forward`` 传给了
     # ``query_vouchers``），所以这里拿到的集合已经不含结转凭证，不再二次过滤。
     full_set: Optional[list[Voucher]] = None
+    hit_set: Optional[list[Voucher]] = None
     if direction is not None or group_key is not None:
         full_set = _fetch_all_matching(
             db, book_id, ids, from_period=from_period, to_period=to_period,
@@ -1258,18 +1252,27 @@ def search_vouchers(
             exclude_carry_forward=exclude_carry_forward,
             voucher_total_min=total_min, voucher_total_max=total_max,
             limit_hint="方向过滤" if direction is not None else "透视")
-
-    # **方向过滤**：只留方向匹配的命中分录所在的凭证，凭证按这些分录命中
-    # （与 ``_entry_matches`` 同一判据 —— 两处用不同判据会出现「凭证命中了
-    # 但一条分录都没给」）。
-    hit_set = full_set
-    if direction is not None:
-        hit_set = [voucher for voucher in full_set
-                   if any(_entry_matches(entry, voucher)
-                          for entry in voucher.entries)]
+        if direction is not None:
+            # **方向过滤**：只留方向匹配的命中分录所在的凭证，凭证按这些分录命中
+            # （与 ``_entry_matches`` 同一判据 —— 两处用不同判据会出现「凭证命中了
+            # 但一条分录都没给」）。
+            hit_set = [voucher for voucher in full_set
+                       if any(_entry_matches(entry, voucher)
+                              for entry in voucher.entries)]
+        else:
+            hit_set = full_set
         total = len(hit_set)
         start = (page - 1) * page_size
         rows = hit_set[start:start + page_size]
+    else:
+        rows, total = query_vouchers(
+            db, book_id, from_period=from_period, to_period=to_period,
+            date_from=d_from, date_to=d_to, status=status_filter,
+            keyword=keyword, min_amount=min_amt, max_amount=max_amount,
+            subject_ids=ids or None,
+            voucher_total_min=total_min, voucher_total_max=total_max,
+            subject_id=None, exclude_carry_forward=exclude_carry_forward,
+            page=page, page_size=page_size, sort=sort)
 
     if total == 0 and ids:
         # **「按科目查不到」要说清下一步**：科目上确实没有这笔业务，还是
@@ -1456,7 +1459,7 @@ def search_vouchers(
                             effective=page_size, returned=len(items),
                             total=total,
                             capped_by=("max_page_size"
-                                       if requested_size > page_size else None)),
+                                       if (requested_size or 0) > page_size else None)),
         groups=groups, group_totals=group_totals,
         group_total=group_total, group_page=group_page, group_limit=group_limit,
         requested_range=requested_range, actual_range=actual_range,
@@ -1576,10 +1579,14 @@ def ledger_balance(
         from_period=from_period)
     rows = filter_balance_rows(rows, subject_scope)
 
+    book_periods = all_periods(db, book_id)
     requested_codes: Optional[set[str]] = None
     requested_ids = [int(value) for value in (subject_ids or []) if value is not None]
-    scope_years = sorted({p.year for p in _window_periods(
-        db, book_id, from_period or period, period)})
+    win_start_ord = (from_period or period).ord
+    scope_years = sorted({
+        p.year for p in book_periods
+        if win_start_ord <= p.ord <= period.ord
+    })
     if len(requested_ids) > _max_subjects():
         raise McpBadRequest(
             f"这次传了 {len(requested_ids)} 个科目，超过单次上限 "
@@ -1628,7 +1635,7 @@ def ledger_balance(
     # 结转凭证只碰损益类与「本年利润」，所以只调整 category=PROFIT 的行；
     # 本年利润是权益类，减掉它会把权益的期末算错。
     window_first_ord = (from_period or period).ord
-    period_ords = {p.ord for p in all_periods(db, book_id)
+    period_ords = {p.ord for p in book_periods
                    if p.year == period.year}
     year_first_ord = min(period_ords) if period_ords else period.ord
     cf_amounts = _carry_forward_amounts(
@@ -1783,10 +1790,11 @@ def ledger_balance(
     period_total = 0
     if group_by_period:
         if from_period is not None:
-            window_periods = _window_periods(db, book_id, from_period, period)
+            window_periods = [p for p in book_periods
+                              if from_period.ord <= p.ord <= period.ord]
         else:
             # 没给 from_period_code：覆盖**该年度首期至本期**（一年 12 期）。
-            window_periods = [p for p in all_periods(db, book_id)
+            window_periods = [p for p in book_periods
                               if p.year == period.year and p.ord <= period.ord]
         if len(window_periods) > MAX_PERIOD_EXPAND:
             raise McpBadRequest(
@@ -1808,7 +1816,7 @@ def ledger_balance(
             (s.year, s.code): s.id for s in subjects}
         # 每年首期的 ord（本年累计的起点，逐期算结转要用）
         first_ord_of_year: dict[int, int] = {}
-        for p in all_periods(db, book_id):
+        for p in book_periods:
             if p.year not in first_ord_of_year or p.ord < first_ord_of_year[p.year]:
                 first_ord_of_year[p.year] = p.ord
         # 结转分录按科目归拢（逐期算「本年累计到这一期」的结转要用）
@@ -1880,7 +1888,7 @@ def ledger_balance(
 
     # 期末余额依赖账套首期以来的全部发生额；coverage 只看本期会把早期
     # 未记账凭证藏掉，报出一个错误的 FULL。
-    window = [p for p in all_periods(db, book_id) if p.ord <= period.ord]
+    window = [p for p in book_periods if p.ord <= period.ord]
     coverage = voucher_coverage(
         db, book_id, window, include_unposted=include_unposted)
     if window:
@@ -2715,9 +2723,10 @@ def get_account_ledger_line(
     if card is not None:
         # **共享卡的银行侧在卡上**：本账这个科目没有自己的对账单，但卡上有
         # —— bank_available 说的是「银行侧有没有可读的流水」，那就按卡说。
-        summary = card.get("summary") or {}
-        if summary:
-            bank_available = int(summary.get("row_count") or 0) > 0
+        # 不要覆盖外层已经算好的账面 summary（opening/debit/credit/closing）。
+        card_summary = card.get("summary") or {}
+        if card_summary:
+            bank_available = int(card_summary.get("row_count") or 0) > 0
 
     notes.extend([
         "direction 是**会计方向**（DEBIT=借方、CREDIT=贷方），与银行方向相反"

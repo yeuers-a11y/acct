@@ -352,7 +352,7 @@ cd backend && .venv/bin/python scripts/data_health_check.py
 | 分组 | 工具 |
 | --- | --- |
 | 导航 | `list_books`、`list_periods`、`find_subjects`、`accounting_context` |
-| 明细 | `search_vouchers`、`ledger_balance`、`list_fund_sources`（`book_id` 必填）、`get_fund_line` |
+| 明细 | `search_vouchers`、`ledger_balance`、`monthly_detail`、`list_fund_sources`（`book_id` 必填）、`get_fund_line` |
 | 分析 | `income_expense_trend`、`render_report` |
 | 共享卡账面 | `get_shared_card_ledger_line`（银行侧用 `get_fund_line`，两侧由 agent 自己逐笔比） |
 | 共享卡关联 | `get_shared_card_voucher_links`（已记录的人工核对组：一条关联可含多笔流水、多张凭证）、`link_shared_card_vouchers`（建立关联）、`unlink_shared_card_vouchers`（撤销整组关联，改关系就先撤后建）；两者默认关，`MCP_SHAREDCARD_WRITES_ENABLED` 打开 |
@@ -373,8 +373,8 @@ cd backend && .venv/bin/python scripts/data_health_check.py
 科目过滤和分页。`render_report` 默认紧凑：只给有值的单元格，列名与列口径在顶层
 `columns[]` 里声明一次（不再逐格重复），隐藏行不返回（要全部单元格传
 `include_empty=true`、要隐藏行传 `include_hidden=true`、要公式传 `include_formula=true`）。
-**默认口径含未记账凭证**：取凭证金额的四个工具（`search_vouchers`、
-`ledger_balance`、`income_expense_trend`、`render_report`）默认**已记账与未记账都读** ——
+**默认口径含未记账凭证**：取凭证金额的工具（`search_vouchers`、
+`ledger_balance`、`monthly_detail`、`income_expense_trend`、`render_report`、`get_account_ledger_line`）默认**已记账与未记账都读** ——
 当期通常还没结账，未记账凭证是常态，一次调用就该拿到完整事实，不必再补传参数
 重来一次；逐笔返回的凭证（`search_vouchers` 的 `items[]`）带 `status="UNPOSTED"`，
 余额、趋势、报表是聚合结果，账状态看 `coverage` —— 回答用户时要说明「有凭证，但还没记账」。

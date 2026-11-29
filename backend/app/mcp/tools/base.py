@@ -410,18 +410,23 @@ def paging_block(*, page: int, requested: Optional[int], effective: int,
     改成**真正内联的条数**。
 
     ``requested`` 是调用方给的值；没给时按服务端默认 50 记。
+    当 ``requested`` 大于服务端实际采用的 ``effective`` 且未显式指定
+    ``capped_by`` 时，自动标成 ``"max_page_size"``，保证所有分页工具口径一致。
     """
     try:
         wanted = int(requested) if requested is not None else 50
     except (TypeError, ValueError):
         wanted = 50
+    eff = int(effective)
+    if capped_by is None and wanted > eff:
+        capped_by = "max_page_size"
     return {
         "page": int(page),
         "page_size_requested": wanted,
-        "page_size_effective": int(effective),
+        "page_size_effective": eff,
         "returned": int(returned),
         "total": int(total),
-        "has_more": int(page) * int(effective) < int(total),
+        "has_more": int(page) * eff < int(total),
         "capped_by": capped_by,
     }
 

@@ -243,6 +243,7 @@ def propose_voucher_changes(
         operations=operations,
     )
     proposal = api.create_proposal(tc.principal, payload)
+    tc.count(len(operations))
     return envelope(ProposalResult, caliber="proposal",
                     notes=_notes(proposal), proposal=proposal)
 
@@ -367,6 +368,7 @@ def propose_accounting_changes(
         operations=operations,
     )
     proposal = api.create_accounting_proposal(tc.principal, payload)
+    tc.count(len(operations))
     return envelope(ProposalResult, caliber="proposal",
                     notes=_notes_accounting(proposal), proposal=proposal)
 

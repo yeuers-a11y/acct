@@ -40,7 +40,9 @@ from mcp.server.mcpserver import Context
 from pydantic import Field
 
 from app.core.config import settings
+from app.core.db import SessionLocal
 from app.mcp.auth import require_write_capability
+from app.mcp.caliber import clamp_page, clamp_page_size
 from app.mcp.errors import McpBadRequest, McpForbiddenError, McpInternalError, McpNotFoundError, McpNotSupportedError, McpTimeoutError
 from app.mcp.schemas import (
     SharedCardLedgerLineResult,
@@ -106,6 +108,33 @@ def _ctx(tc) -> Ctx:
         raise McpNotFoundError("当前账号不存在")
     require_sharedcard_access(tc.db, user)
     return Ctx(tc.db, user)
+
+
+@contextmanager
+def _write_ctx(tc):
+    """共享卡写操作用的独立数据库会话。
+
+    ``tool_context`` 的只读会话结束一律 ``rollback()``。共享卡写路由会在
+    ``ctx.data`` 里先提交核对组，再通过 ``ctx.audit_write`` 往同一会话里写
+    ``audit_log`` —— 挂在只读会话上会把审计日志一起回滚掉。这里改用独立写会话
+    并在成功后显式提交，让核对记录与审计日志同进同出。
+    """
+    db = SessionLocal()
+    try:
+        user = db.get(SysUser, int(tc.principal.user_id))
+        if user is None:
+            raise McpNotFoundError("当前账号不存在")
+        require_sharedcard_access(db, user)
+        yield Ctx(db, user)
+        db.commit()
+    except HTTPException as exc:
+        db.rollback()
+        raise _host_error(exc) from exc
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
 
 
 def cards_of(tc) -> list[dict]:
@@ -187,10 +216,11 @@ def get_shared_card_ledger_line(
 ) -> "SharedCardLedgerLineResult":
     """读取一张共享卡的账面侧资金线。"""
     tc = current_tool_context(ctx)
+    current_page, size = clamp_page(page), clamp_page_size(page_size)
     with _host_errors():
         payload = service.ledger_line(
-            int(card_id), book_id=book_id, month=month, page=page,
-            page_size=page_size or 50, ctx=_ctx(tc))
+            int(card_id), book_id=book_id, month=month, page=current_page,
+            page_size=size, ctx=_ctx(tc))
     rows = []
     for row in payload.get("rows") or []:
         rows.append({
@@ -276,9 +306,9 @@ def get_shared_card_ledger_line(
         issues=payload.get("issues") or [],
         rows=rows, page=int(payload.get("page") or 1),
         page_size=int(payload.get("page_size") or 0), total=total,
-        paging=paging_block(page=int(payload.get("page") or 1),
+        paging=paging_block(page=int(payload.get("page") or current_page),
                             requested=page_size,
-                            effective=int(payload.get("page_size") or 0) or (page_size or 50),
+                            effective=int(payload.get("page_size") or 0) or size,
                             returned=len(rows), total=total))
 
 
@@ -334,11 +364,12 @@ def get_shared_card_voucher_links(
         raise McpBadRequest("按凭证号查要同时传 book_id："
                             "凭证号在同一本账的不同期间可能重复。")
     tc = current_tool_context(ctx)
+    current_page, size = clamp_page(page), clamp_page_size(page_size)
     with _host_errors():
         payload = service.voucher_links(
             int(card_id), month=month, book_id=book_id, tx_id=tx_id,
-            voucher_id=voucher_id, voucher_no=voucher_no, page=page,
-            page_size=page_size or 50, ctx=_ctx(tc))
+            voucher_id=voucher_id, voucher_no=voucher_no, page=current_page,
+            page_size=size, ctx=_ctx(tc))
     links = []
     for item in payload.get("links") or []:
         links.append({
@@ -424,9 +455,9 @@ def get_shared_card_voucher_links(
         counts=counts,
         links=links, page=int(payload.get("page") or 1),
         page_size=int(payload.get("page_size") or 0), total=total,
-        paging=paging_block(page=int(payload.get("page") or 1),
+        paging=paging_block(page=int(payload.get("page") or current_page),
                             requested=page_size,
-                            effective=int(payload.get("page_size") or 0) or (page_size or 50),
+                            effective=int(payload.get("page_size") or 0) or size,
                             returned=len(links), total=total))
 
 
@@ -446,7 +477,8 @@ _DESC_LINK = (
     "服务端的校验与页面完全同一套：收付方向、归属冲突、既有凭证、"
     "分录是否已被别的组占用、来源是否在操作期间变化，任何一条不过就整组"
     "不写入。连错了用 unlink_shared_card_vouchers 撤销那一组（不是删凭证）。"
-    "建完用 get_shared_card_voucher_links 回查确认。"
+    "建完可在回执里直接核对方向、双方金额、差额与连入的流水/分录 id，"
+    "也可用 get_shared_card_voucher_links 回查。"
     "写开关没打开时会被拒（不是在清单外）。"
 )
 
@@ -473,16 +505,18 @@ def link_shared_card_vouchers(
     if not entry_ids:
         raise McpBadRequest(
             "至少选一笔账面分录：一条核对关联必须有凭证那一侧。")
-    with _host_errors():
+    with _write_ctx(tc) as wctx:
         result = service.link(
             int(card_id),
             {"bank": list(tx_ids or []), "entries": list(entry_ids), "note": note},
-            _ctx(tc))
+            wctx)
+    group = result.get("group") or {}
     notes = [
         "**已经写入**：这是核对记录（共享卡的核对组），不是提案、不需要二次"
         "确认；它不是凭证，也不会动账上的数。",
         "连错了用 unlink_shared_card_vouchers 撤销那一组 —— 撤销会把组里的"
         "流水与分录放回待核对，不改任何凭证。",
+        "回执里的 bank_ids / entry_ids 与金额就是刚建好的这一组；"
         "回查用 get_shared_card_voucher_links（传 tx_ids 里任意一笔的 tx_id，"
         "或凭证的 voucher_id）。",
     ]
@@ -490,7 +524,14 @@ def link_shared_card_vouchers(
     return envelope(
         SharedCardVoucherLinkCreatedResult, caliber="shared_card_voucher_links",
         notes=notes, ok=bool(result.get("ok")), card_id=int(card_id),
-        group_id=int(result.get("id") or 0))
+        group_id=int(result.get("id") or 0),
+        direction=group.get("direction") or "",
+        amount=_cents(group.get("amount_cents")),
+        voucher_amount=_cents(group.get("entry_amount_cents")),
+        difference=_cents(group.get("diff_cents")),
+        note=group.get("note") or "",
+        bank_ids=[str(key) for key in group.get("bank") or []],
+        entry_ids=[int(key) for key in group.get("entries") or []])
 
 
 _DESC_UNLINK = (
@@ -523,8 +564,8 @@ def unlink_shared_card_vouchers(
     # 与建立关联同一组闸：全局开关 → 令牌是本人现在在用的那枚 → 共享卡侧归属。
     _require_writes_enabled()
     require_write_capability(tc.db, tc.principal, subject="撤销共享卡核对关联")
-    with _host_errors():
-        result = service.revoke(int(card_id), int(group_id), _ctx(tc))
+    with _write_ctx(tc) as wctx:
+        result = service.revoke(int(card_id), int(group_id), wctx)
     group = result.get("group") or {}
     notes = [
         "**已经撤销**：这一组里的流水与分录都回到了「待核对」；凭证一个都没"

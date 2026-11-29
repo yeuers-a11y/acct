@@ -351,10 +351,10 @@ def _design_payload(db: Session, tpl) -> dict:
 
 
 def _may_write(db: Session, user: SysUser, book_id: int) -> bool:
-    """当前身份能不能改这张表（账套 OWNER 或管理员）。"""
+    """当前身份能不能改这张表（账套 OWNER 或管理员，且账套未收起）。"""
     try:
-        design_service.require_template_write(db, user, book_id)
-        return True
+        link = design_service.require_template_write(db, user, book_id)
+        return not getattr(link, "archived", False)
     except design_service.ReportDesignError:
         return False
 
@@ -656,6 +656,7 @@ def modify_report(
     notes.append(
         "**这个工具不幂等**：同一批动作提交两次会改两次（没有幂等键）。"
         "拿不准就先读一次 get_report_design，改完再读一次核对。")
+    tc.count(len(applied))
     return envelope(ReportModifyResult, caliber="report_change", notes=notes,
                     applied=applied)
 

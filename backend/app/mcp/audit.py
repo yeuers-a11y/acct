@@ -32,11 +32,13 @@ from app.mcp.auth import McpPrincipal
 #: 白名单之外的键一律不记，将来给工具加参数时不会顺手把内容带进审计。
 AUDITABLE_ARGS = (
     "book_id", "book_ids", "year", "period_code", "period_id",
-    "from_period_code",
-    "to_period_code", "subject_id", "subject_ids", "keyword",
-    "subject_keyword", "status", "row_status", "granularity", "categories",
-    "template_code", "template_id", "page", "page_size", "as_of",
-    "lookback_months", "subject_scope",
+    "from_period_code", "to_period_code", "date_from", "date_to",
+    "from_date", "to_date", "subject_id", "subject_ids", "exact_code",
+    "code_prefix", "keyword", "subject_keyword", "status", "row_status",
+    "include_unposted", "exclude_carry_forward", "group_by",
+    "granularity", "categories", "template_code", "template_id",
+    "allow_degraded", "page", "page_size", "as_of",
+    "lookback_months", "subject_scope", "source_id", "proposal_id",
     "card_id", "month", "tx_id", "tx_ids", "voucher_id", "voucher_no",
     "entry_ids", "group_id",
 )

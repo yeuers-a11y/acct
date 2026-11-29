@@ -1449,11 +1449,24 @@ class SharedCardVoucherLinksResult(McpResult):
 
 
 class SharedCardVoucherLinkCreatedResult(McpResult):
-    """``link_shared_card_vouchers`` 的出参：新建的那条关联的回执。"""
+    """``link_shared_card_vouchers`` 的出参：新建的那条关联的回执。
+
+    回执把刚建好的整组事实（方向、两侧金额、差额、备注、流水 id、分录 id）
+    一并带回，调用方不必再补查一次 ``get_shared_card_voucher_links``。
+    """
 
     ok: bool = Field(default=False, description="已经写入（不是提案，也不需要二次确认）")
     card_id: int = Field(default=0, description="共享卡 id")
     group_id: int = Field(default=0, description="新建的核对组 id（撤销或后续核对时用）")
+    direction: str = Field(default="", description="这组的流水方向：IN / OUT / OFFSET=账面互抵")
+    amount: Optional[str] = Field(default=None, description="这组的流水侧合计（元）")
+    voucher_amount: Optional[str] = Field(default=None, description="这组的凭证侧净额（元）")
+    difference: Optional[str] = Field(default=None, description="这组的容缺差额（元）")
+    note: str = Field(default="", description="这组的备注（含容缺原因或账面互抵自动备注）")
+    bank_ids: list[str] = Field(default_factory=list,
+                                description="这组连着的银行流水 id")
+    entry_ids: list[int] = Field(default_factory=list,
+                                 description="这组连着的账面分录 id")
 
 
 class SharedCardVoucherLinkRevokedResult(McpResult):
@@ -1625,9 +1638,11 @@ class ReportModifyResult(McpResult):
 
 
 __all__ = [
+    "ArtifactCut", "ArtifactFile",
     "CURRENCY", "AccountingContextResult", "AccountLedgerLineResult",
     "AccountLedgerRow", "BalanceCheck", "BalanceRow",
-    "BookBrief", "BookInit", "BookSummary", "CashSubject",     "ClosedPeriod", "ContextPeriod", "ContextYear", "FindSubjectsResult",
+    "BookBrief", "BookInit", "BookSummary", "CashSubject", "ClosedPeriod",
+    "ContextPeriod", "ContextYear", "FindSubjectsResult",
     "DesignCell", "DesignCol", "DesignRow", "DesignTemplate",
     "FundLineIssue", "FundLineResult", "FundLineRow", "FundLineSource",
     "FundLineSummary",
@@ -1642,11 +1657,12 @@ __all__ = [
     "ReportDesignResult", "ReportModifyResult",
     "ReportPeriod", "ReportRow",
     "ReportTemplateRef", "SearchVouchersResult", "SharedCardBrief",
-        "SharedCardLedgerLineResult", "SharedCardLedgerRow", "SharedCardMember",
-        "SharedCardVoucherLink", "SharedCardVoucherLinkBank",
-        "SharedCardVoucherLinkBook", "SharedCardVoucherLinkVoucher",
-        "SharedCardVoucherLinksResult", "SharedCardVoucherLinkCreatedResult",
-        "SubjectRef", "SubjectRow",
-        "TrendBook", "TrendPoint", "TrendYoy", "VoucherEntryRow", "VoucherGroupRow",
+    "SharedCardLedgerLineResult", "SharedCardLedgerRow", "SharedCardMember",
+    "SharedCardVoucherLink", "SharedCardVoucherLinkBank",
+    "SharedCardVoucherLinkBook", "SharedCardVoucherLinkVoucher",
+    "SharedCardVoucherLinksResult", "SharedCardVoucherLinkCreatedResult",
+    "SharedCardVoucherLinkRevokedResult",
+    "SubjectRef", "SubjectRow",
+    "TrendBook", "TrendPoint", "TrendYoy", "VoucherEntryRow", "VoucherGroupRow",
     "VoucherGroupTotals", "VoucherRow", "YearProgress", "ReportBook",
 ]

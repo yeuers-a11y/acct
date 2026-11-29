@@ -505,21 +505,35 @@ def token_can_propose_accounting(db: Session, token_id: Optional[int],
                                  owner_user_id: int) -> bool:
     """这枚令牌**现在**能不能提第二阶段账务变更提案。
 
-    与 :func:`token_can_propose` 同一套强谓词，只把能力位换成
-    ``can_propose_accounting_changes``。两个能力位**互不蕴含**：首期凭证
-    提案能力不会隐式扩成第二阶段，只开第二阶段也不会放开首期动作。
+    与 :func:`token_can_propose` 同一套强谓词（经 :func:`_token_is_current`），
+    只把能力位换成 ``can_propose_accounting_changes``。两个能力位**互不蕴含**：
+    首期凭证提案能力不会隐式扩成第二阶段，只开第二阶段也不会放开首期动作。
     """
-    if token_id is None:
-        return False
-    row = db.get(McpToken, token_id)
-    if row is None or row.user_id != owner_user_id:
-        return False
-    if not row.enabled or row.revoked_at is not None or row.grace_until is not None:
-        return False
-    if not getattr(row, "can_propose_accounting_changes", False):
-        return False
-    user = db.get(SysUser, row.user_id)
-    return user is not None and bool(user.active)
+    row = _token_is_current(db, token_id, owner_user_id)
+    return row is not None and bool(getattr(row, "can_propose_accounting_changes", False))
+
+
+def _require_current_token_row(
+    db: Session,
+    principal: McpPrincipal,
+    *,
+    subject: str,
+    capability_attr: Optional[str] = None,
+    capability_label: Optional[str] = None,
+) -> McpToken:
+    """写/提案前置筛的共同路径：分情况给出可读拒绝原因。"""
+    row = db.get(McpToken, principal.token_id)
+    if row is not None and row.user_id == principal.user_id:
+        if not row.enabled:
+            raise McpForbiddenError(f"该 MCP 密钥当前不能{subject}")
+        if row.revoked_at is not None or row.grace_until is not None:
+            raise McpForbiddenError(
+                f"该 MCP 密钥已被吊销或处于轮换宽限期内，不能{subject}")
+        if capability_attr and not getattr(row, capability_attr, False):
+            raise McpForbiddenError(
+                f"该 MCP 密钥没有「{capability_label or subject}」的能力"
+                "（请本人在「外部拓展」页为这枚密钥开启）")
+    return row
 
 
 def require_propose_capability(db: Session, principal: McpPrincipal) -> McpToken:
@@ -537,18 +551,10 @@ def require_propose_capability(db: Session, principal: McpPrincipal) -> McpToken
     领域层（``accounting/mcp_proposals``），但前置筛保证「宽限期里的旧令牌」
     在链路最前面就被挡住。
     """
-    row = db.get(McpToken, principal.token_id)
-    # 分情况给可读的原因（只影响文案）；最终判据是下面那一条。
-    if row is not None and row.user_id == principal.user_id:
-        if not row.enabled:
-            raise McpForbiddenError("该 MCP 密钥当前不能提出修改提案")
-        if row.revoked_at is not None or row.grace_until is not None:
-            raise McpForbiddenError(
-                "该 MCP 密钥已被吊销或处于轮换宽限期内，不能提出修改提案")
-        if not getattr(row, "can_propose_changes", False):
-            raise McpForbiddenError(
-                "该 MCP 密钥没有「提出修改提案」的能力"
-                "（请本人在「外部拓展」页为这枚密钥开启）")
+    row = _require_current_token_row(
+        db, principal, subject="提出修改提案",
+        capability_attr="can_propose_changes",
+        capability_label="提出修改提案")
     if not token_can_propose(db, principal.token_id, principal.user_id):
         raise McpForbiddenError("该 MCP 密钥当前不能提出修改提案")
     return row
@@ -561,17 +567,10 @@ def require_accounting_propose_capability(db: Session,
     权威判据仍在领域层（:func:`token_can_propose_accounting`），这里只是
     在链路最前面给出可读原因。
     """
-    row = db.get(McpToken, principal.token_id)
-    if row is not None and row.user_id == principal.user_id:
-        if not row.enabled:
-            raise McpForbiddenError("该 MCP 密钥当前不能提出账务变更提案")
-        if row.revoked_at is not None or row.grace_until is not None:
-            raise McpForbiddenError(
-                "该 MCP 密钥已被吊销或处于轮换宽限期内，不能提出账务变更提案")
-        if not getattr(row, "can_propose_accounting_changes", False):
-            raise McpForbiddenError(
-                "该 MCP 密钥没有「提出账务变更提案」的能力"
-                "（请本人在「外部拓展」页为这枚密钥开启）")
+    row = _require_current_token_row(
+        db, principal, subject="提出账务变更提案",
+        capability_attr="can_propose_accounting_changes",
+        capability_label="提出账务变更提案")
     if not token_can_propose_accounting(db, principal.token_id, principal.user_id):
         raise McpForbiddenError("该 MCP 密钥当前不能提出账务变更提案")
     return row
@@ -587,13 +586,7 @@ def require_write_capability(db: Session, principal: McpPrincipal, *,
     ``subject`` 是「要做什么」的说法，进文案（「该 MCP 密钥当前不能改动
     报表」）。
     """
-    row = db.get(McpToken, principal.token_id)
-    if row is not None and row.user_id == principal.user_id:
-        if not row.enabled:
-            raise McpForbiddenError(f"该 MCP 密钥当前不能{subject}")
-        if row.revoked_at is not None or row.grace_until is not None:
-            raise McpForbiddenError(
-                f"该 MCP 密钥已被吊销或处于轮换宽限期内，不能{subject}")
+    row = _require_current_token_row(db, principal, subject=subject)
     if not token_can_write(db, principal.token_id, principal.user_id):
         raise McpForbiddenError(f"该 MCP 密钥当前不能{subject}")
     return row
@@ -686,9 +679,11 @@ __all__ = [
     "McpPrincipal", "TOKEN_PREFIX", "UNAUTHORIZED_MESSAGE", "accessible_books",
     "active_token_count", "books_of_user", "check_rate_limit", "delete_token",
     "delete_user_tokens", "digest_matches", "extract_bearer", "generate_token",
-    "issue_token", "now_utc", "require_book", "require_book_access",
+    "issue_token", "now_utc", "require_accounting_propose_capability",
+    "require_book", "require_book_access",
     "require_propose_capability", "require_write_capability",
     "reset_rate_limits", "revoke_token", "revoke_user_tokens", "rotate_token",
-    "token_can_propose", "token_can_write", "token_digest", "token_state",
+    "token_can_propose", "token_can_propose_accounting", "token_can_write",
+    "token_digest", "token_state",
     "unused_days", "verify_token",
 ]

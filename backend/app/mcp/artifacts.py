@@ -94,14 +94,22 @@ def _purge_expired(directory: Path) -> None:
             continue
 
 
+#: 属于结构表头/成员元数据的模型列表字段 —— 截断预览时必须保留完整，
+#: 否则预览行里的 col_no / 成员归属会失去对照表。
+_NON_CUTTABLE_FIELDS = frozenset({"columns", "cols", "members"})
+
+
 def _cuttable(model: BaseModel, keep: int) -> list[str]:
     """可以截成预览的顶层字段：**模型行组成的列表**且长了。
 
     只认模型行（``list[str]`` 的 notes、``list[int]`` 的 id 列表不动）——
-    截断一行数据是「少了行」，截断一句说明是「说错话」。
+    截断一行数据是「少了行」，截断一句说明是「说错话」；同时保留表头与
+    成员元数据字段（``columns`` / ``cols`` / ``members``）。
     """
     names = []
     for name in type(model).model_fields:
+        if name in _NON_CUTTABLE_FIELDS:
+            continue
         value = getattr(model, name, None)
         if (isinstance(value, list) and len(value) > keep
                 and isinstance(value[0], BaseModel)):
