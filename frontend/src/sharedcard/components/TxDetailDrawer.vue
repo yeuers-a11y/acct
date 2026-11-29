@@ -66,14 +66,16 @@
         </div>
       </section>
 
-      <!-- 已关联的账面凭证 -->
+      <!-- 已关联的账面凭证 / 银行收支互抵流水 -->
       <section v-if="group" class="td-section">
         <div class="td-section-head">
-          <h4>已关联的账面凭证</h4>
-          <span class="td-hint">点击凭证号查看完整分录</span>
+          <h4>{{ group.entryItems.length ? '已关联的账面凭证' : '同组收支互抵流水' }}</h4>
+          <span class="td-hint">
+            {{ group.entryItems.length ? '点击凭证号查看完整分录' : '银行收支等额自平，不涉及账面凭证' }}
+          </span>
         </div>
 
-        <div class="td-linked-list">
+        <div v-if="group.entryItems.length" class="td-linked-list">
           <div
             v-for="entry in group.entryItems"
             :key="entry.id"
@@ -103,6 +105,21 @@
               <span v-if="entry.book_balance_cents !== null" class="num">
                 本账余额 {{ cash(entry.book_balance_cents) }}
               </span>
+            </div>
+          </div>
+        </div>
+        <div v-else class="td-linked-list">
+          <div
+            v-for="peer in group.bankItems"
+            :key="peer.id"
+            class="td-linked-entry"
+          >
+            <div class="td-linked-top">
+              <span class="td-linked-date num">{{ peer.tx_date }} {{ peer.tx_time }}</span>
+              <span class="td-source-file">{{ peer.counterparty || peer.purpose || peer.summary || '银行交易' }}</span>
+              <strong class="td-linked-amt num">
+                {{ peer.direction === 'IN' ? '+' : '−' }}{{ cash(peer.amount_cents) }}
+              </strong>
             </div>
           </div>
         </div>

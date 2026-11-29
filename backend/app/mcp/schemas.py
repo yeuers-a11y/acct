@@ -1414,15 +1414,15 @@ class SharedCardVoucherLink(_Row):
         default=False,
         description="这条关联的**来源**在建立之后变了（对账单重新解析或凭证改动过）。"
                     "关联本身仍然记着，要重新判断得回工作台核实")
-    direction: str = Field(default="", description="流水方向：IN / OUT；OFFSET=账面互抵（两侧都是账面分录，没有银行流水）")
-    amount: Optional[str] = Field(default=None, description="流水侧合计（元）")
+    direction: str = Field(default="", description="流水方向：IN / OUT / MIXED=收支净额抵平（含收入与支出同组或银行收支自平）；OFFSET=账面互抵（两侧都是账面分录，没有银行流水）")
+    amount: Optional[str] = Field(default=None, description="流水侧净额（元）")
     voucher_amount: Optional[str] = Field(default=None, description="凭证侧净额（元）——同组里的反向调账分录按净额抵掉")
-    difference: Optional[str] = Field(default=None, description="容缺差额（元）：流水侧合计 − 凭证侧净额")
+    difference: Optional[str] = Field(default=None, description="容缺差额（元）：流水侧净额 − 凭证侧净额")
     note: str = Field(default="", description="容缺原因（差额非零时由人写明）")
     created_at: str = Field(default="", description="这条关联建立的时间")
     books: list[SharedCardVoucherLinkBook] = Field(default_factory=list, description="各成员账套分别认领多少")
     bank: list[SharedCardVoucherLinkBank] = Field(default_factory=list, description="这条关联连着的银行流水（可能为空：账面互抵）")
-    vouchers: list[SharedCardVoucherLinkVoucher] = Field(default_factory=list, description="这条关联连着的凭证分录")
+    vouchers: list[SharedCardVoucherLinkVoucher] = Field(default_factory=list, description="这条关联连着的凭证分录（银行收支自平时可能为空）")
 
 
 class SharedCardVoucherLinksResult(McpResult):
@@ -1458,15 +1458,15 @@ class SharedCardVoucherLinkCreatedResult(McpResult):
     ok: bool = Field(default=False, description="已经写入（不是提案，也不需要二次确认）")
     card_id: int = Field(default=0, description="共享卡 id")
     group_id: int = Field(default=0, description="新建的核对组 id（撤销或后续核对时用）")
-    direction: str = Field(default="", description="这组的流水方向：IN / OUT / OFFSET=账面互抵")
-    amount: Optional[str] = Field(default=None, description="这组的流水侧合计（元）")
+    direction: str = Field(default="", description="这组的流水方向：IN / OUT / MIXED=收支净额抵平 / OFFSET=账面互抵")
+    amount: Optional[str] = Field(default=None, description="这组的流水侧净额（元）")
     voucher_amount: Optional[str] = Field(default=None, description="这组的凭证侧净额（元）")
     difference: Optional[str] = Field(default=None, description="这组的容缺差额（元）")
-    note: str = Field(default="", description="这组的备注（含容缺原因或账面互抵自动备注）")
+    note: str = Field(default="", description="这组的备注（含容缺原因、账面互抵或银行收支互抵自动备注）")
     bank_ids: list[str] = Field(default_factory=list,
                                 description="这组连着的银行流水 id")
     entry_ids: list[int] = Field(default_factory=list,
-                                 description="这组连着的账面分录 id")
+                                 description="这组连着的账面分录 id（银行收支自平时可为空）")
 
 
 class SharedCardVoucherLinkRevokedResult(McpResult):
@@ -1479,7 +1479,7 @@ class SharedCardVoucherLinkRevokedResult(McpResult):
     ok: bool = Field(default=False, description="已经撤销（当场生效，不需要二次确认）")
     card_id: int = Field(default=0, description="共享卡 id")
     group_id: int = Field(default=0, description="被撤销的核对组 id")
-    direction: str = Field(default="", description="这组原来的流水方向：IN / OUT / OFFSET=账面互抵")
+    direction: str = Field(default="", description="这组原来的流水方向：IN / OUT / MIXED=收支净额抵平 / OFFSET=账面互抵")
     amount: Optional[str] = Field(default=None, description="这组原来的流水侧合计（元）")
     voucher_amount: Optional[str] = Field(default=None, description="这组原来的凭证侧净额（元）")
     difference: Optional[str] = Field(default=None, description="这组原来的容缺差额（元）")

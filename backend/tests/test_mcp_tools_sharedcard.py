@@ -681,3 +681,40 @@ def test_撤销已撤销的组会被拒(核对组素材, shared, client, auth, �
         ctx=写令牌, card_id=card_id, group_id=group["id"]))
     assert error["code"] == "bad_request", error
     assert "已撤销" in error["message"], error
+
+
+def test_MCP支持收入与支出同组按净额抵平(
+        shared, client, auth, db, admin_user, cash_subjects, 写令牌, monkeypatch):
+    """MCP 建关联也要能把收入与支出放进同一组按净额抵平（direction=MIXED）。"""
+    monkeypatch.setattr(settings, "mcp_sharedcard_writes_enabled", True)
+    card_id = _card_with_members(shared, client, auth, cash_subjects)
+    uploaded = _upload(shared, client, auth, card_id)
+    rows = _stmt_rows(shared, client, auth, uploaded["statement_id"])
+    tx_out_row = next(r for r in rows if r["direction"] == "OUT" and Decimal(str(r["amount"])) == Decimal("9780"))
+    tx_in_row = next(r for r in rows if r["direction"] == "IN" and Decimal(str(r["amount"])) == Decimal("7401"))
+    net = Decimal("9780") - Decimal("7401")
+    book = cash_subjects[0]["book"]
+    cash_code = cash_subjects[0]["cash"].code
+    voucher = build_voucher_factory(db, book, admin_user)(
+        "2026-08-31", dr=[("2202", net, "净额支出")], cr=[(cash_code, net, "净额支出")])
+    workspace = _json(client.get(shared + f"/cards/{card_id}/workspace", headers=auth))
+    tx_out = next(t for t in workspace["transactions"]
+                  if any(s["row_id"] == tx_out_row["id"] for s in t["sources"]))
+    tx_in = next(t for t in workspace["transactions"]
+                 if any(s["row_id"] == tx_in_row["id"] for s in t["sources"]))
+    entry = next(e for e in workspace["entries"] if e["voucher_id"] == voucher.id)
+
+    created = _call(sharedcard.link_shared_card_vouchers,
+                    ctx=写令牌, card_id=card_id,
+                    tx_ids=[tx_out["id"], tx_in["id"]],
+                    entry_ids=[entry["id"]])
+    assert created["ok"] is True, created
+    assert created["direction"] == "MIXED", created
+    assert created["amount"] == "2379.00", created
+    assert created["voucher_amount"] == "2379.00", created
+    assert created["difference"] == "0.00", created
+
+    links = _call(sharedcard.get_shared_card_voucher_links,
+                  ctx=写令牌, card_id=card_id, tx_id=tx_in["id"])
+    assert links["total"] == 1
+    assert links["links"][0]["direction"] == "MIXED"

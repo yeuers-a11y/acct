@@ -276,10 +276,7 @@ export function filterPendingLedgerEntries(entries, {
   selectedEntryIds = new Set(),
   pickedBank = [],
 } = {}) {
-  const targetAbs = pickedBank.reduce(
-    (total, row) => total + (Number.isSafeInteger(row.amount_cents) ? row.amount_cents : 0),
-    0,
-  )
+  const targetAbs = Math.abs(pickedBank.reduce((total, row) => total + signedTx(row), 0))
   const bankAmountSet = new Set(pickedBank.map(t => t.amount_cents))
   const normQuery = String(ledgerQuery || '').trim().toLowerCase().replaceAll(',', '')
 
@@ -328,7 +325,7 @@ export function evaluateVerdict({
   const diff = bankTotal - entryTotal
   const base = { bankTotal, entryTotal, diff, ok: false, bank: pickedBank, entries: pickedEntries }
 
-  if (!pickedEntries.length) {
+  if (!pickedEntries.length && !pickedBank.length) {
     return { ...base, text: '选择账面分录；银行流水留空时可做账面互抵。' }
   }
   if (
@@ -337,10 +334,42 @@ export function evaluateVerdict({
   ) {
     return { ...base, text: '含金额不明或非正金额，请先核实原始数据。' }
   }
+  if (
+    pickedBank.some(t => t.direction !== 'IN' && t.direction !== 'OUT')
+    || pickedEntries.some(e => e.direction !== 'DEBIT' && e.direction !== 'CREDIT')
+  ) {
+    return { ...base, text: '含方向不明的流水或分录，请先核实原始数据。' }
+  }
 
   const held = pickedEntries.map(e => entryGroupOf(e.id)).filter(Boolean)
   if (pickedBank.some(t => txGroupOf(t.id)) || held.some(g => !isPartialGroup(g))) {
     return { ...base, text: '已有有效核对组占用了所选项目，请先撤销原核对。' }
+  }
+
+  // 银行收支自平（不选账面分录，银行收入与支出等额抵平）
+  if (!pickedEntries.length) {
+    if (pickedBank.some(t => t.has_legacy_voucher)) {
+      return { ...base, text: '所选项目有历史制证状态，需要先核实既有凭证关联。' }
+    }
+    if (pickedBank.some(t => ownerConflictOf(t))) {
+      return { ...base, text: '所选交易存在归属冲突，请先查看来源并选择归属。' }
+    }
+    const bankDirs = new Set(pickedBank.map(t => t.direction))
+    if (bankDirs.size < 2 || bankTotal !== 0) {
+      return { ...base, text: '选择账面分录；或勾选等额的收入与支出流水做银行收支互抵。' }
+    }
+    if (!canWriteBooks.length || pickedBank.some(t => ownerOf(t) && !canWriteBooks.includes(ownerOf(t)))) {
+      return { ...base, text: '没有所选流水归属账套的写权限，不能确认。' }
+    }
+    const inTotal = pickedBank.filter(t => t.direction === 'IN').reduce((n, t) => n + t.amount_cents, 0)
+    return {
+      ...base,
+      books: [],
+      bankOffset: true,
+      mixed: true,
+      ok: true,
+      text: `银行收支互抵 · 收入 ${cash(inTotal)} = 支出 ${cash(inTotal)} · ${pickedBank.length} 笔银行流水（不涉及账面分录）。`,
+    }
   }
 
   // 容缺组补流水
@@ -353,11 +382,11 @@ export function evaluateVerdict({
       return { ...base, text: '容缺组补流水只能补流水；新凭证请另建核对组。' }
     }
     const target = held[0]
+    if (target.direction === 'OFFSET') {
+      return { ...base, text: '账面互抵组不能补流水。' }
+    }
     if (!pickedBank.length) {
       return { ...base, text: '请选择补到的银行流水，再确认补进这个容缺组。' }
-    }
-    if (pickedBank.some(t => t.direction !== target.direction)) {
-      return { ...base, text: '收入和支出必须分开核对，不能净额抵平。' }
     }
     if (pickedBank.some(t => t.has_legacy_voucher)) {
       return { ...base, text: '所选项目有历史制证状态，需要先核实既有凭证关联。' }
@@ -365,14 +394,30 @@ export function evaluateVerdict({
     if (pickedBank.some(t => ownerConflictOf(t))) {
       return { ...base, text: '所选交易存在归属冲突，请先查看来源并选择归属。' }
     }
-    const add = pickedBank.reduce((n, t) => n + Math.abs(t.amount_cents), 0)
-    const after = target.diff_cents + add
+    if (target.books?.length && pickedBank.some(t => ownerOf(t) && !target.books.some(b => b.book_id === ownerOf(t)))) {
+      return { ...base, text: '账面账套与既有归属不一致，请先核实归属。' }
+    }
+    let after
+    if (target.bank_snapshot?.length && target.entry_snapshot?.length) {
+      const oldBankSigned = target.bank_snapshot.reduce((n, t) => n + signedTx(t), 0)
+      const entrySigned = target.entry_snapshot.reduce((n, e) => n + signedEntry(e), 0)
+      const newBankSigned = oldBankSigned + bankTotal
+      if (!newBankSigned || (entrySigned !== 0 && Math.sign(newBankSigned) !== Math.sign(entrySigned))) {
+        return { ...base, text: '补入流水后银行净额与账面方向相反或为零，请核对后再选。' }
+      }
+      after = Math.abs(newBankSigned) - Math.abs(entrySigned)
+    } else {
+      const sign = target.direction === 'OUT' ? -1 : 1
+      const addInDir = pickedBank.reduce((n, t) => n + signedTx(t) * sign, 0)
+      after = target.diff_cents + addInDir
+    }
+    const addLabel = cash(Math.abs(bankTotal))
     return {
       ...base,
       topup: target,
       diff: after,
       ok: true,
-      text: `补流水到容缺组 · 本次补 ${cash(add)} · 补后差额 ${cash(after)} · ${pickedBank.length} 笔银行流水${after === 0 ? '；差额归零，这一组已核平。' : '。'}`,
+      text: `补流水到容缺组 · 本次净补 ${addLabel} · 补后差额 ${cash(after)} · ${pickedBank.length} 笔银行流水${after === 0 ? '；差额归零，这一组已核平。' : '。'}`,
     }
   }
 
@@ -414,12 +459,18 @@ export function evaluateVerdict({
     return { ...base, text: '所选交易存在归属冲突，请先查看来源并选择归属。' }
   }
 
-  const direction = pickedBank[0].direction
-  if (pickedBank.some(t => t.direction !== direction)) {
-    return { ...base, text: '核对组须同收付方向，收入与支出不能净额抵平。' }
-  }
-  if (!entryTotal || Math.sign(entryTotal) !== Math.sign(bankTotal)) {
-    return { ...base, text: '所选账面净额与收付方向相反，请核对后再选。' }
+  const isMixed = new Set(pickedBank.map(t => t.direction)).size > 1
+  if (bankTotal === 0) {
+    if (entryTotal !== 0) {
+      return { ...base, text: '所选银行流水收支相抵后净额为零，无法与非零账面分录配对。' }
+    }
+  } else {
+    if (!entryTotal) {
+      return { ...base, text: '所选账面分录借贷抵平后净额为零，无法与非零银行净额配对。' }
+    }
+    if (Math.sign(entryTotal) !== Math.sign(bankTotal)) {
+      return { ...base, text: '所选账面净额与收付方向相反，请核对后再选。' }
+    }
   }
   if (pickedBank.some(t => ownerOf(t) && !books.includes(ownerOf(t)))) {
     return { ...base, text: '账面账套与既有归属不一致，请先核实归属。' }
@@ -436,11 +487,16 @@ export function evaluateVerdict({
     }))
     .sort((a, b) => b.amount - a.amount || a.book_id - b.book_id)
 
+  const summaryPrefix = isMixed
+    ? (diff === 0 ? '收支净额核平' : `收支净额容缺对应 · 差额 ${cash(diff)}`)
+    : (diff === 0 ? '两侧合计一致' : `容缺对应 · 差额 ${cash(diff)}`)
+
   return {
     ...base,
     books: shares,
+    mixed: isMixed,
     ok: true,
-    text: `${diff === 0 ? '两侧合计一致' : '容缺对应 · 差额 ' + cash(diff)} · ${pickedBank.length} 笔银行流水 ↔ ${pickedEntries.length} 笔账面分录 · ${shares.map(b => b.name).join(' + ')}。`,
+    text: `${summaryPrefix} · ${pickedBank.length} 笔银行流水 ↔ ${pickedEntries.length} 笔账面分录 · ${shares.map(b => b.name).join(' + ')}。`,
   }
 }
 

@@ -2820,15 +2820,32 @@ def test_补流水只能补进原来那一组(shared, client, auth, db, admin_us
     response = client.post(path + '/reconciliations', headers=auth, json=body)
     assert response.status_code == 409, response.text
     assert '已被另一核对组占用' in response.json()['detail'], response.text
-    # 三：方向不对 —— 收入不能补支出的容缺组。
-    income = next(t for t in workspace['transactions']
-                  if t['direction'] != tx['direction'] and t['ownership'] != 'CONFLICT'
-                  and not t.get('has_legacy_voucher'))
-    body = {'group_id': group['id'], 'bank': [income['id']], 'entries': [entry['id']],
+    # 三：补入反向流水导致净额与账面方向相反 —— 必须拒绝。
+    top_item = next(c for c in cash_subjects if c["book"].id == top["owner_book_id"])
+    small_voucher = build_voucher_factory(db, top_item["book"], admin_user)(
+        "2026-08-31",
+        dr=[(top_item["counter"].code, Decimal("1500.00"), "小额支出")],
+        cr=[(top_item["cash"].code, Decimal("1500.00"), "小额支出")])
+    fresh2 = _json(client.get(path + '/workspace', headers=auth))
+    small_entry = next(e for e in fresh2['entries'] if e['voucher_id'] == small_voucher.id)
+    entry_keys = ('id', 'book_id', 'voucher_id', 'voucher_no', 'voucher_date', 'period',
+                  'subject_code', 'amount_cents', 'direction', 'summary', 'voucher_status')
+    g2 = _json(client.post(path + '/reconciliations', headers=auth, json={
+        'bank': [top['id']],
+        'entries': [small_entry['id']],
+        'bank_snapshot': [{k: top.get(k) for k in bank_keys}],
+        'entry_snapshot': [{k: small_entry.get(k) for k in entry_keys}],
+        'note': '小额容缺',
+    }))['group']
+    income = next(t for t in fresh2['transactions']
+                  if t['direction'] == 'IN' and t['owner_book_id'] is None
+                  and t['ownership'] != 'CONFLICT' and not t.get('has_legacy_voucher')
+                  and t['amount_cents'] > top['amount_cents'])
+    body = {'group_id': g2['id'], 'bank': [income['id']], 'entries': [small_entry['id']],
             'bank_snapshot': [{k: income.get(k) for k in bank_keys}]}
     response = client.post(path + '/reconciliations', headers=auth, json=body)
     assert response.status_code == 422, response.text
-    assert '收入和支出必须分开核对' in response.json()['detail'], response.text
+    assert '方向相反' in response.json()['detail'], response.text
 
 
 def test_容缺组的分录留在账面待核对里():
@@ -2894,6 +2911,198 @@ def test_账面互抵借贷不等不确认(shared, client, auth, db, admin_user,
     response = client.post(path + '/reconciliations', headers=auth, json=payload)
     assert response.status_code == 422, response.text
     assert '账面互抵要求' in response.json()['detail'], response.text
+
+
+def test_收入与支出同组按净额抵平可以确认(shared, client, auth, db, admin_user, loaded, cash_subjects):
+    """复杂场景：银行收入与支出同组按净额抵平，与账面净额一致即可确认。"""
+    rows = _rows(shared, client, auth, loaded["stmt_id"])
+    out_row = _seq_row(rows, 1)  # OUT 9,780（未归属）
+    in_row = _seq_row(rows, 5)   # IN 7,401（未归属）
+    net = Decimal(str(in_row["amount"])) - Decimal(str(out_row["amount"]))
+    assert net < 0
+    item = cash_subjects[0]
+    maker = build_voucher_factory(db, item["book"], admin_user)
+    voucher = maker("2026-08-31",
+                    dr=[(item["counter"].code, abs(net), "净额支出")],
+                    cr=[(item["cash"].code, abs(net), "净额支出")])
+    path = shared + f'/cards/{loaded["card_id"]}'
+    workspace = _json(client.get(path + '/workspace', headers=auth))
+    tx_out = next(t for t in workspace['transactions']
+                  if any(s['row_id'] == out_row['id'] for s in t['sources']))
+    tx_in = next(t for t in workspace['transactions']
+                 if any(s['row_id'] == in_row['id'] for s in t['sources']))
+    entry = next(e for e in workspace['entries'] if e['voucher_id'] == voucher.id)
+    bank_keys = ('id', 'card_id', 'tx_date', 'tx_time', 'direction', 'amount_cents', 'balance_cents')
+    entry_keys = ('id', 'book_id', 'voucher_id', 'voucher_no', 'voucher_date', 'period',
+                  'subject_code', 'amount_cents', 'direction', 'summary', 'voucher_status')
+    payload = {
+        'bank': [tx_out['id'], tx_in['id']],
+        'entries': [entry['id']],
+        'bank_snapshot': [{k: t.get(k) for k in bank_keys} for t in (tx_out, tx_in)],
+        'entry_snapshot': [{k: entry.get(k) for k in entry_keys}],
+    }
+    group = _json(client.post(path + '/reconciliations', headers=auth, json=payload))['group']
+    assert group['direction'] == 'MIXED', group
+    assert group['amount_cents'] == int(abs(net) * 100), group
+    assert group['entry_amount_cents'] == int(abs(net) * 100), group
+    assert group['diff_cents'] == 0, group
+    fresh = _json(client.get(path + '/workspace', headers=auth))
+    assert len(fresh['groups']) == 1 and fresh['groups'][0]['stale'] is False
+
+
+def test_收支混合配比多笔双向分录并跨账套抵平(shared, client, auth, db, admin_user, loaded, cash_subjects):
+    """跨账套收支混合：银行 IN+OUT 与两本账的借方+贷方净额等额配平。"""
+    rows = _rows(shared, client, auth, loaded["stmt_id"])
+    out_row = _seq_row(rows, 1)  # OUT 9,780（未归属）
+    in_row = _seq_row(rows, 5)   # IN 7,401（未归属）
+    item_a, item_b = cash_subjects[0], cash_subjects[1]
+    v_a = build_voucher_factory(db, item_a["book"], admin_user)(
+        "2026-08-31",
+        dr=[(item_a["cash"].code, Decimal(str(in_row["amount"])), "收款")],
+        cr=[(item_a["counter"].code, Decimal(str(in_row["amount"])), "收款")])
+    v_b = build_voucher_factory(db, item_b["book"], admin_user)(
+        "2026-08-31",
+        dr=[(item_b["counter"].code, Decimal(str(out_row["amount"])), "付款")],
+        cr=[(item_b["cash"].code, Decimal(str(out_row["amount"])), "付款")])
+    path = shared + f'/cards/{loaded["card_id"]}'
+    workspace = _json(client.get(path + '/workspace', headers=auth))
+    tx_out = next(t for t in workspace['transactions']
+                  if any(s['row_id'] == out_row['id'] for s in t['sources']))
+    tx_in = next(t for t in workspace['transactions']
+                 if any(s['row_id'] == in_row['id'] for s in t['sources']))
+    entries = [next(e for e in workspace['entries'] if e['voucher_id'] == v.id) for v in (v_a, v_b)]
+    bank_keys = ('id', 'card_id', 'tx_date', 'tx_time', 'direction', 'amount_cents', 'balance_cents')
+    entry_keys = ('id', 'book_id', 'voucher_id', 'voucher_no', 'voucher_date', 'period',
+                  'subject_code', 'amount_cents', 'direction', 'summary', 'voucher_status')
+    payload = {
+        'bank': [tx_out['id'], tx_in['id']],
+        'entries': [e['id'] for e in entries],
+        'bank_snapshot': [{k: t.get(k) for k in bank_keys} for t in (tx_out, tx_in)],
+        'entry_snapshot': [{k: e.get(k) for k in entry_keys} for e in entries],
+    }
+    group = _json(client.post(path + '/reconciliations', headers=auth, json=payload))['group']
+    assert group['direction'] == 'MIXED'
+    assert group['diff_cents'] == 0
+    assert {b['book_id'] for b in group['books']} == {item_a['book'].id, item_b['book'].id}
+
+
+def test_银行收支等额自平不选分录也能确认(shared, client, auth, cash_subjects):
+    """误扣后冲正退回等场景：银行收入与支出等额抵平，可不选分录直接核平；不等额则拒绝。"""
+    card_id = _card_with_members(shared, client, auth, cash_subjects)
+
+    def _equal_pair(sheet):
+        # 保留第 1 行 OUT 9780（前余额 5847317 - 9780 = 5837537），
+        # 第 2 行改为 IN 9780（余额回到 5847317），并删掉其余 3 行。
+        sheet.cell(row=20, column=3).value = None
+        sheet.cell(row=20, column=4).value = 9780
+        sheet.cell(row=20, column=5).value = 5847317
+        sheet.delete_rows(21, 3)
+
+    uploaded = _json(client.post(
+        shared + f"/cards/{card_id}/statements", headers=auth,
+        files={"files": (SAMPLE, _sample_bytes(_equal_pair), "application/octet-stream")}))
+    assert uploaded["rows"] == 2, uploaded
+    path = shared + f'/cards/{card_id}'
+    workspace = _json(client.get(path + '/workspace', headers=auth))
+    txs = workspace['transactions']
+    assert len(txs) == 2
+    bank_keys = ('id', 'card_id', 'tx_date', 'tx_time', 'direction', 'amount_cents', 'balance_cents')
+
+    # 单选一笔不选分录必须被拒
+    bad = client.post(path + '/reconciliations', headers=auth, json={
+        'bank': [txs[0]['id']], 'entries': [],
+        'bank_snapshot': [{k: txs[0].get(k) for k in bank_keys}],
+        'entry_snapshot': [],
+    })
+    assert bad.status_code == 422, bad.text
+
+    # 等额 IN + OUT 自平可确认
+    group = _json(client.post(path + '/reconciliations', headers=auth, json={
+        'bank': [t['id'] for t in txs], 'entries': [],
+        'bank_snapshot': [{k: t.get(k) for k in bank_keys} for t in txs],
+        'entry_snapshot': [],
+    }))['group']
+    assert group['direction'] == 'MIXED'
+    assert group['amount_cents'] == 0
+    assert group['entry_amount_cents'] == 0
+    assert group['diff_cents'] == 0
+    assert group['note'].startswith('银行收支互抵')
+    fresh = _json(client.get(path + '/workspace', headers=auth))
+    assert len(fresh['groups']) == 1 and fresh['groups'][0]['stale'] is False
+
+
+def test_多付容缺组可以补入反向退款流水抵平(shared, client, auth, db, admin_user, loaded, cash_subjects):
+    """银行先多付（diff > 0）建成容缺组，后续退款（IN）到账直接补进原组抵平。"""
+    rows = _rows(shared, client, auth, loaded["stmt_id"])
+    out_row = _seq_row(rows, 1)  # OUT 9,780（未归属）
+    in_row = _seq_row(rows, 5)   # IN 7,401（未归属）
+    net = Decimal(str(out_row["amount"])) - Decimal(str(in_row["amount"]))  # 2,379
+    item = cash_subjects[0]
+    maker = build_voucher_factory(db, item["book"], admin_user)
+    voucher = maker("2026-08-31",
+                    dr=[(item["counter"].code, net, "实际应承担")],
+                    cr=[(item["cash"].code, net, "实际应承担")])
+    path = shared + f'/cards/{loaded["card_id"]}'
+    workspace = _json(client.get(path + '/workspace', headers=auth))
+    tx_out = next(t for t in workspace['transactions']
+                  if any(s['row_id'] == out_row['id'] for s in t['sources']))
+    tx_in = next(t for t in workspace['transactions']
+                 if any(s['row_id'] == in_row['id'] for s in t['sources']))
+    entry = next(e for e in workspace['entries'] if e['voucher_id'] == voucher.id)
+    bank_keys = ('id', 'card_id', 'tx_date', 'tx_time', 'direction', 'amount_cents', 'balance_cents')
+    entry_keys = ('id', 'book_id', 'voucher_id', 'voucher_no', 'voucher_date', 'period',
+                  'subject_code', 'amount_cents', 'direction', 'summary', 'voucher_status')
+    group = _json(client.post(path + '/reconciliations', headers=auth, json={
+        'bank': [tx_out['id']],
+        'entries': [entry['id']],
+        'bank_snapshot': [{k: tx_out.get(k) for k in bank_keys}],
+        'entry_snapshot': [{k: entry.get(k) for k in entry_keys}],
+        'note': '多付等退回',
+    }))['group']
+    assert group['direction'] == 'OUT'
+    assert group['diff_cents'] == tx_in['amount_cents']
+
+    topped = _json(client.post(path + '/reconciliations', headers=auth, json={
+        'group_id': group['id'],
+        'bank': [tx_in['id']],
+        'entries': [entry['id']],
+        'bank_snapshot': [{k: tx_in.get(k) for k in bank_keys}],
+    }))['group']
+    assert topped['id'] == group['id']
+    assert topped['direction'] == 'MIXED'
+    assert topped['amount_cents'] == entry['amount_cents']
+    assert topped['diff_cents'] == 0
+
+
+def test_收支混合净额方向相反仍然拒绝(shared, client, auth, db, admin_user, loaded, cash_subjects):
+    """收支混合后净额为支出，但账面选了借方（收入），仍必须拒绝。"""
+    rows = _rows(shared, client, auth, loaded["stmt_id"])
+    out_row = _seq_row(rows, 1)  # OUT 9,780
+    in_row = _seq_row(rows, 5)   # IN 7,401 -> net OUT 2,379
+    net = Decimal(str(out_row["amount"])) - Decimal(str(in_row["amount"]))
+    item = cash_subjects[0]
+    voucher = build_voucher_factory(db, item["book"], admin_user)(
+        "2026-08-31",
+        dr=[(item["cash"].code, net, "反方向借方")],
+        cr=[(item["counter"].code, net, "反方向借方")])
+    path = shared + f'/cards/{loaded["card_id"]}'
+    workspace = _json(client.get(path + '/workspace', headers=auth))
+    tx_out = next(t for t in workspace['transactions']
+                  if any(s['row_id'] == out_row['id'] for s in t['sources']))
+    tx_in = next(t for t in workspace['transactions']
+                 if any(s['row_id'] == in_row['id'] for s in t['sources']))
+    entry = next(e for e in workspace['entries'] if e['voucher_id'] == voucher.id)
+    bank_keys = ('id', 'card_id', 'tx_date', 'tx_time', 'direction', 'amount_cents', 'balance_cents')
+    entry_keys = ('id', 'book_id', 'voucher_id', 'voucher_no', 'voucher_date', 'period',
+                  'subject_code', 'amount_cents', 'direction', 'summary', 'voucher_status')
+    response = client.post(path + '/reconciliations', headers=auth, json={
+        'bank': [tx_out['id'], tx_in['id']],
+        'entries': [entry['id']],
+        'bank_snapshot': [{k: t.get(k) for k in bank_keys} for t in (tx_out, tx_in)],
+        'entry_snapshot': [{k: entry.get(k) for k in entry_keys}],
+    })
+    assert response.status_code == 422, response.text
+    assert '方向相反' in response.json()['detail'], response.text
 
 
 def test_跨账套组撤销后两侧都恢复(cross_book_case, client, auth):

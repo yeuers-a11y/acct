@@ -76,6 +76,7 @@
       <el-select v-model="filters.status" class="links-select-sm">
         <el-option label="全部生效" value="all_active" />
         <el-option label="已核平" value="balanced" />
+        <el-option label="净额调账" value="mixed" />
         <el-option label="容缺未平" value="partial" />
         <el-option label="账面互抵" value="offset" />
         <el-option label="来源变化" value="stale" />
@@ -145,11 +146,17 @@
               <template v-if="g.kind === 'offset'">
                 借贷互抵 <strong>{{ cash(g.entry_amount_cents) }}</strong>
               </template>
+              <template v-else-if="g.kind === 'mixed' && !g.entryItems.length">
+                收支互抵 <strong>{{ cash(g.bankItems.filter(t => t.direction === 'IN').reduce((n, t) => n + (t.amount_cents || 0), 0)) }}</strong>
+              </template>
               <template v-else-if="g.gap !== 0">
                 银行 <strong>{{ cash(g.amount_cents) }}</strong>
                 <span class="pair-sep">/</span>
                 账面 <strong>{{ cash(g.entry_amount_cents) }}</strong>
                 <span class="pair-diff">差 {{ cash(g.gap) }}</span>
+              </template>
+              <template v-else-if="g.kind === 'mixed'">
+                净额 <strong>{{ cash(g.amount_cents) }}</strong>
               </template>
               <template v-else>
                 合计 <strong>{{ cash(g.amount_cents) }}</strong>
@@ -248,7 +255,10 @@
               <span>账面凭证</span>
               <span class="num">{{ g.entryItems.length }} 笔</span>
             </div>
-            <div class="pair-rows">
+            <div v-if="!g.entryItems.length" class="pair-side-empty">
+              无账面凭证（银行流水收支互抵）
+            </div>
+            <div v-else class="pair-rows">
               <div
                 v-for="e in g.entryItems"
                 :key="e.id"

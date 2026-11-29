@@ -134,6 +134,68 @@ test('核对判定：等额核平、容缺原因拦截、容缺补流水、账�
   })
   assert.equal(offsetRes.ok, true)
   assert.equal(offsetRes.offset, true)
+
+  // 收支混合净额抵平：IN 100 + OUT 40 = +60 ↔ DEBIT 60
+  const txOutSmall = { id: 'tx-out-s', direction: 'OUT', amount_cents: 4000, owner_book_id: 1, ownership: 'MANUAL' }
+  const entryDebit60 = { id: 104, book_id: 1, direction: 'DEBIT', amount_cents: 6000, reference_ok: true, period: '2026-08' }
+  const mixedRes = evaluateVerdict({
+    ...baseCtx,
+    pickedBank: [txIn, txOutSmall],
+    pickedEntries: [entryDebit60],
+  })
+  assert.equal(mixedRes.ok, true)
+  assert.equal(mixedRes.mixed, true)
+  assert.equal(mixedRes.diff, 0)
+
+  // 收支混合但净额与分录方向相反仍被拦截
+  const entryCredit60 = { id: 105, book_id: 1, direction: 'CREDIT', amount_cents: 6000, reference_ok: true, period: '2026-08' }
+  const mixedOppRes = evaluateVerdict({
+    ...baseCtx,
+    pickedBank: [txIn, txOutSmall],
+    pickedEntries: [entryCredit60],
+  })
+  assert.equal(mixedOppRes.ok, false)
+  assert.match(mixedOppRes.text, /方向相反/)
+
+  // 银行收支等额自平（不选分录）
+  const bankOffsetRes = evaluateVerdict({
+    ...baseCtx,
+    pickedBank: [txIn, txOut],
+    pickedEntries: [],
+  })
+  assert.equal(bankOffsetRes.ok, true)
+  assert.equal(bankOffsetRes.bankOffset, true)
+  assert.equal(bankOffsetRes.diff, 0)
+
+  // 多付容缺组补入反向退款流水（有快照精确算净额）
+  const overpaidGroup = {
+    id: 10,
+    direction: 'OUT',
+    diff_cents: 4000,
+    books: [{ book_id: 1, amount_cents: 6000 }],
+    bank_snapshot: [{ id: 'tx-2', direction: 'OUT', amount_cents: 10000 }],
+    entry_snapshot: [{ id: 105, book_id: 1, direction: 'CREDIT', amount_cents: 6000 }],
+  }
+  const txRefund40 = { id: 'tx-in-40', direction: 'IN', amount_cents: 4000, owner_book_id: 1, ownership: 'MANUAL' }
+  const refundTopupRes = evaluateVerdict({
+    ...baseCtx,
+    entryGroupOf: id => (id === 105 ? overpaidGroup : null),
+    pickedBank: [txRefund40],
+    pickedEntries: [entryCredit60],
+  })
+  assert.equal(refundTopupRes.ok, true)
+  assert.equal(refundTopupRes.diff, 0)
+
+  // 补入反向流水导致净额与账面方向相反被拦截
+  const txBigIn = { id: 'tx-in-big', direction: 'IN', amount_cents: 20000, owner_book_id: 1, ownership: 'MANUAL' }
+  const badTopupRes = evaluateVerdict({
+    ...baseCtx,
+    entryGroupOf: id => (id === 105 ? overpaidGroup : null),
+    pickedBank: [txBigIn],
+    pickedEntries: [entryCredit60],
+  })
+  assert.equal(badTopupRes.ok, false)
+  assert.match(badTopupRes.text, /方向相反/)
 })
 
 test('关联对照：按凭证号、金额（忽略千分位逗号）、摘要及状态筛选', () => {
@@ -249,6 +311,32 @@ test('关联对照：按凭证号、金额（忽略千分位逗号）、摘要�
   // 按状态筛选账面互抵
   assert.equal(filterReconciliationGroups(enriched, { status: 'offset' }).length, 1)
   assert.equal(filterReconciliationGroups(enriched, { status: 'offset' })[0].id, 2)
+
+  // MIXED 组（含收支混选及银行自平）富化与状态筛选
+  const mixedGroups = [
+    {
+      id: 3,
+      active: true,
+      stale: false,
+      direction: 'MIXED',
+      amount_cents: 0,
+      entry_amount_cents: 0,
+      diff_cents: 0,
+      books: [],
+      book_id: 1,
+      bank: ['tx-in', 'tx-out'],
+      entries: [],
+      bank_snapshot: [
+        { id: 'tx-in', tx_date: '2026-09-02', direction: 'IN', amount_cents: 50000 },
+        { id: 'tx-out', tx_date: '2026-09-03', direction: 'OUT', amount_cents: 50000 },
+      ],
+      entry_snapshot: [],
+      created_at: '2026-09-07T02:00:00Z',
+    },
+  ]
+  const mixedEnriched = enrichReconciliationGroups(mixedGroups, { bookMap, active: true })
+  assert.equal(mixedEnriched[0].kind, 'mixed')
+  assert.equal(filterReconciliationGroups(mixedEnriched, { status: 'mixed' }).length, 1)
 })
 
 test('工作台银行列表只返回待核对流水，不混入已核对组', () => {

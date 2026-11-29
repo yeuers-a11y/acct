@@ -424,8 +424,9 @@ def get_shared_card_voucher_links(
         "一条关联可以连着好几笔流水与好几张凭证（一对多、多对多），不是一笔配一张。",
         "两侧都给全：bank[] 是流水（银行方向 IN=收钱 / OUT=付钱），vouchers[] 是"
         "凭证分录（会计方向 DEBIT=借方 / CREDIT=贷方，与银行方向相反）。",
-        "amount 是流水侧合计，voucher_amount 是凭证侧净额（同组里的反向调账分录"
+        "amount 是流水侧净额（同组里收入与支出混选时按净额抵平），voucher_amount 是凭证侧净额（同组里的反向调账分录"
         "按净额抵掉），difference 是容缺差额 —— 差额非零时 note 里是人写的容缺原因。",
+        "direction=MIXED 表示同组里同时包含收入与支出流水（如付款+退款、收款+扣费，或银行收支等额自平）；"
         "direction=OFFSET 的关联是**账面互抵**：两侧都是账面分录、没有银行流水，"
         "它不回答「哪笔钱付的」。",
         "stale=true 表示这条关联的**来源**在建立之后变了（对账单重新解析或凭证改动），"
@@ -474,7 +475,10 @@ _DESC_LINK = (
     "不写会被服务端拒绝 —— 差额容许存在，但不许悄悄存在。"
     "tx_ids 留空、只给分录是**账面互抵**：不经过银行，要求借方合计等于贷方"
     "合计且借贷两方都有分录。"
-    "服务端的校验与页面完全同一套：收付方向、归属冲突、既有凭证、"
+    "也支持把**收入（IN）与支出（OUT）放进同一组按净额抵平**（例如付款+退款、收款+扣费），"
+    "要求流水净额与分录净额同向且（相等或写明容缺原因）；"
+    "若多笔银行收入与支出自身等额抵平（如误扣冲正且不涉凭证），entry_ids 可传空列表。"
+    "服务端的校验与页面完全同一套：净额方向、归属冲突、既有凭证、"
     "分录是否已被别的组占用、来源是否在操作期间变化，任何一条不过就整组"
     "不写入。连错了用 unlink_shared_card_vouchers 撤销那一组（不是删凭证）。"
     "建完可在回执里直接核对方向、双方金额、差额与连入的流水/分录 id，"
@@ -492,7 +496,7 @@ def link_shared_card_vouchers(
                     "账面互抵时传空列表")],
     entry_ids: Annotated[list[int], Field(
         description="要连进来的账面分录 id（get_shared_card_ledger_line 的 rows[].id）；"
-                    "至少一笔 —— 没有凭证分录就不成一组")],
+                    "一般至少一笔，银行收支自身等额互抵时可传空列表")],
     note: Annotated[Optional[LooseText], Field(
         description="备注；两侧金额有差额时**必填**，写清容缺原因")] = None,
 ) -> "SharedCardVoucherLinkCreatedResult":
@@ -502,9 +506,9 @@ def link_shared_card_vouchers(
     _require_writes_enabled()
     require_write_capability(tc.db, tc.principal,
                              subject="建立共享卡核对关联")
-    if not entry_ids:
+    if not entry_ids and len(tx_ids or []) < 2:
         raise McpBadRequest(
-            "至少选一笔账面分录：一条核对关联必须有凭证那一侧。")
+            "至少选一笔账面分录；若不选分录，银行流水须含等额的收入与支出做收支互抵。")
     with _write_ctx(tc) as wctx:
         result = service.link(
             int(card_id),

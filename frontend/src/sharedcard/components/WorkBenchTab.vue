@@ -756,7 +756,9 @@ watch(
       ledgerBook.value = g.books?.length === 1 ? String(g.books[0].book_id) : 'ALL'
       selectedBankIds.value = new Set()
       selectedEntryIds.value = new Set(g.entries || [])
-      direction.value = g.direction === 'IN' || g.direction === 'OUT' ? g.direction : 'ALL'
+      direction.value = (g.diff_cents < 0 && (g.direction === 'IN' || g.direction === 'OUT'))
+        ? g.direction
+        : 'ALL'
       lane.value = 'pending'
       onlyPartial.value = true
     }
@@ -1077,13 +1079,14 @@ const needDiffNote = computed(() => {
 
 const diffColorClass = computed(() => {
   const v = currentVerdict.value
-  if (!v.entries.length) return ''
+  if (!v.entries.length && !v.bankOffset) return ''
   return v.diff === 0 ? 'is-ok' : 'is-bad'
 })
 
 const confirmButtonText = computed(() => {
   if (currentVerdict.value.topup) return '补进容缺组'
   if (currentVerdict.value.offset) return '确认账面互抵'
+  if (currentVerdict.value.bankOffset) return '确认收支互抵'
   return '确认核对'
 })
 
@@ -1102,9 +1105,11 @@ function submitConfirm() {
     ? '流水已补进容缺组。'
     : v.offset
       ? '已保存账面互抵。'
-      : v.diff !== 0
-        ? '已保存容缺对应，差额与原因已记录。'
-        : '核对已保存，已移入「关联对照」。'
+      : v.bankOffset
+        ? '已保存银行收支互抵。'
+        : v.diff !== 0
+          ? '已保存容缺对应，差额与原因已记录。'
+          : '核对已保存，已移入「关联对照」。'
   emit('confirm-reconciliation', {
     payload,
     message: msg,
