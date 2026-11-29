@@ -67,14 +67,6 @@
             </div>
 
             <div class="sc-tile-ops" @click.stop @keydown.stop>
-              <el-tag
-                v-if="item.summary?.pending"
-                size="small"
-                type="warning"
-                effect="light"
-              >
-                待复核 {{ item.summary.pending }} 行
-              </el-tag>
               <el-popconfirm
                 title="删除将连同成员账套、对账单与流水一起清除，确认删除？"
                 confirm-button-text="确认删除"
@@ -103,28 +95,9 @@
               <span>成员账套</span>
               <strong class="num">{{ (item.members || []).length }} 个</strong>
             </div>
-            <div class="sc-tile-kv">
-              <span>最新对账期间</span>
-              <strong class="num">
-                {{ item.summary?.period_end ? `${item.summary.period_start} ~ ${item.summary.period_end}` : '暂未上传' }}
-              </strong>
-            </div>
-            <template v-if="item.summary?.period_end">
-              <div class="sc-tile-kv">
-                <span>本期收 / 支</span>
-                <strong class="num">
-                  <span class="sc-in">{{ money(item.summary.income_total) }}</span>
-                  <span class="muted"> / </span>
-                  <span>{{ money(item.summary.expense_total) }}</span>
-                </strong>
-              </div>
-              <div class="sc-tile-kv">
-                <span>期末余额</span>
-                <strong class="num">{{ money(item.summary.closing_balance) }}</strong>
-              </div>
-            </template>
-            <div v-else class="sc-tile-no-stmt">
-              尚未上传对账单 · 仍可直接导出账面明细账
+            <div v-if="item.summary?.period_end" class="sc-tile-kv">
+              <span>期末余额</span>
+              <strong class="num">{{ money(item.summary.closing_balance) }}</strong>
             </div>
           </div>
 
@@ -373,9 +346,7 @@
         :tx="activeInspectTx"
         :group="activeInspectGroup"
         :books="workspace?.books || []"
-        :can-write-books="workspace?.can_write_books || []"
         :busy="busy"
-        @save-owner="onSaveOwner"
         @preview-voucher="openVoucherPreview"
       />
 
@@ -747,20 +718,6 @@ async function onRevokeGroup(groupId) {
   }
 }
 
-async function onSaveOwner({ txId, bookId }) {
-  if (!card.value || !txId || !bookId) return
-  busy.value = true
-  try {
-    await api.post(`/cards/${card.value.id}/ownership`, { tx_id: txId, book_id: Number(bookId) })
-    ElMessage.success('归属已保存，原有归属证据完整保留')
-    await loadWorkspace(card.value.id)
-  } catch (err) {
-    ElMessage.error(extractApiError(err))
-  } finally {
-    busy.value = false
-  }
-}
-
 function openVoucherPreview(entry) {
   if (!entry) return
   voucherDrawer.bookId = entry.book_id
@@ -1014,19 +971,6 @@ onMounted(async () => {
   font-size: 13px;
   font-weight: 600;
   color: var(--cwq-chrome-strong, #1f2733);
-}
-
-.sc-in {
-  color: var(--cwq-ok, #16a34a);
-}
-
-.sc-tile-no-stmt {
-  grid-column: 1 / -1;
-  padding: 8px 10px;
-  border-radius: 7px;
-  background: var(--cwq-surface-subtle, #f7f8fa);
-  font-size: 12px;
-  color: var(--cwq-muted, #909399);
 }
 
 .sc-tile-foot {

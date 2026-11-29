@@ -66,79 +66,6 @@
         </div>
       </section>
 
-      <!-- 归属证据与指定 -->
-      <section class="td-section">
-        <div class="td-section-head">
-          <h4>账套归属</h4>
-          <el-tag v-if="isConflict" size="small" type="danger">多账套归属冲突</el-tag>
-        </div>
-
-        <div class="td-owner-card">
-          <div v-if="(tx.allocation_evidence || []).length" class="td-evidence-list">
-            <div
-              v-for="(a, idx) in tx.allocation_evidence"
-              :key="`${a.book_id}-${idx}`"
-              class="td-evidence-row"
-            >
-              <span
-                class="td-book-pill"
-                :style="pillStyle(a.book_id)"
-              >
-                {{ bookName(a.book_id) }}
-              </span>
-              <span class="td-evidence-status">
-                {{ a.status === 'ALLOCATED' ? '人工指定' : a.status === 'VOUCHER_POSTED' ? '历史已制证' : '初筛认领' }}
-              </span>
-              <span v-if="a.reason" class="td-evidence-reason">{{ a.reason }}</span>
-            </div>
-          </div>
-          <div v-else class="td-muted-line">原件导入时暂无历史归属记录。</div>
-
-          <div v-if="group" class="td-group-owner">
-            <span>核对组归属：</span>
-            <strong>{{ groupOwnership(group, bookMap) }}</strong>
-          </div>
-
-          <div v-if="isConflict && !locked" class="td-conflict-pick">
-            <span class="td-conflict-tip">快速解决冲突：</span>
-            <el-button
-              v-for="bid in conflictBookIds"
-              :key="bid"
-              size="small"
-              type="primary"
-              plain
-              :loading="busy"
-              @click="emit('save-owner', { txId: tx.id, bookId: bid })"
-            >
-              归入 {{ bookName(bid) }}
-            </el-button>
-          </div>
-
-          <div class="td-owner-select-row">
-            <span class="td-select-label">指定归属</span>
-            <el-select
-              :model-value="currentOwner"
-              clearable
-              filterable
-              :disabled="locked || busy"
-              placeholder="归属待定"
-              style="flex: 1"
-              @change="onSelectOwner"
-            >
-              <el-option
-                v-for="b in writableBooks"
-                :key="b.id"
-                :label="b.name"
-                :value="b.id"
-              />
-            </el-select>
-          </div>
-          <div v-if="locked" class="td-lock-tip">
-            {{ group ? '已建立核对关联，如需修改归属请先在「关联对照」中撤销该组。' : '存在历史制证记录，需先核实既有凭证。' }}
-          </div>
-        </div>
-      </section>
-
       <!-- 已关联的账面凭证 -->
       <section v-if="group" class="td-section">
         <div class="td-section-head">
@@ -185,51 +112,21 @@
 </template>
 
 <script setup>
-import { computed } from 'vue'
-import { bookTone, cash, groupOwnership, money } from '../model'
+import { bookTone, cash, money } from '../model'
 
 const props = defineProps({
   modelValue: { type: Boolean, default: false },
   tx: { type: Object, default: null },
   group: { type: Object, default: null },
   books: { type: Array, default: () => [] },
-  canWriteBooks: { type: Array, default: () => [] },
   busy: { type: Boolean, default: false },
 })
 
-const emit = defineEmits(['update:modelValue', 'save-owner', 'preview-voucher'])
-
-const bookMap = computed(() => new Map((props.books || []).map(b => [b.id, b])))
-
-const writableBooks = computed(() =>
-  (props.books || []).filter(b => (props.canWriteBooks || []).includes(b.id)),
-)
-
-const isConflict = computed(() => props.tx?.ownership === 'CONFLICT')
-
-const locked = computed(() => Boolean(props.group || props.tx?.has_legacy_voucher))
-
-const currentOwner = computed(() => {
-  if (props.group?.book_id) return props.group.book_id
-  return props.tx?.owner_book_id ?? ''
-})
-
-const conflictBookIds = computed(() =>
-  [...new Set((props.tx?.allocation_evidence || []).map(a => a.book_id).filter(Boolean))],
-)
-
-function bookName(id) {
-  return bookMap.value.get(Number(id))?.name || `账套 ${id}`
-}
+const emit = defineEmits(['update:modelValue', 'preview-voucher'])
 
 function pillStyle(bookId) {
   const tone = bookTone(bookId, props.books)
   return { background: tone.bg, color: tone.color, borderColor: tone.border }
-}
-
-function onSelectOwner(bookId) {
-  if (!props.tx || !bookId) return
-  emit('save-owner', { txId: props.tx.id, bookId: Number(bookId) })
 }
 </script>
 
@@ -332,7 +229,6 @@ function onSelectOwner(bookId) {
 }
 
 .td-source-list,
-.td-owner-card,
 .td-linked-list {
   border: 1px solid var(--cwq-border, #e4e7ed);
   border-radius: 10px;
@@ -371,26 +267,8 @@ function onSelectOwner(bookId) {
   color: var(--cwq-muted, #909399);
 }
 
-.td-owner-card {
-  padding: 12px;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
 
-.td-evidence-list {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
 
-.td-evidence-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-  font-size: 12.5px;
-}
 
 .td-book-pill {
   display: inline-flex;
@@ -402,61 +280,14 @@ function onSelectOwner(bookId) {
   font-weight: 600;
 }
 
-.td-evidence-status {
-  color: var(--cwq-chrome-text, #5b6472);
-  font-weight: 500;
-}
 
-.td-evidence-reason {
-  color: var(--cwq-muted, #909399);
-  font-size: 12px;
-}
 
-.td-muted-line {
-  font-size: 12.5px;
-  color: var(--cwq-muted, #909399);
-}
 
-.td-group-owner {
-  font-size: 12.5px;
-  color: var(--cwq-chrome-text, #5b6472);
-  padding-top: 6px;
-  border-top: 1px dashed var(--cwq-hairline, #e8ebf0);
-}
 
-.td-conflict-pick {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-  padding: 8px 10px;
-  border-radius: 8px;
-  background: #fef2f2;
-  border: 1px solid #fecaca;
-}
 
-.td-conflict-tip {
-  font-size: 12px;
-  color: #b91c1c;
-  font-weight: 600;
-}
 
-.td-owner-select-row {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
 
-.td-select-label {
-  font-size: 12.5px;
-  color: var(--cwq-chrome-text, #5b6472);
-  white-space: nowrap;
-}
 
-.td-lock-tip {
-  font-size: 12px;
-  color: var(--cwq-muted, #909399);
-}
 
 .td-linked-entry {
   padding: 10px 12px;

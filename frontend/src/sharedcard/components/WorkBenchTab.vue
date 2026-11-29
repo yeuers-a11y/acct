@@ -324,9 +324,12 @@
                     </span>
                   </div>
                   <div class="wb-sub-txt">
-                    <span v-if="tx.summary">{{ tx.summary }} · </span>
-                    <span :class="{ 'is-red': isOwnerConflict(tx) }">{{ ownerText(tx) }}</span>
-                    <span v-if="tx.sources?.length > 1"> · {{ tx.sources.length }} 份来源</span>
+                    <span v-if="tx.summary">{{ tx.summary }}</span>
+                    <span v-if="tx.summary && ownerText(tx) !== '归属待定'"> · </span>
+                    <span
+                      v-if="ownerText(tx) !== '归属待定'"
+                      :class="{ 'is-red': isOwnerConflict(tx) }"
+                    >{{ ownerText(tx) }}</span>
                     <button
                       type="button"
                       class="wb-inline-btn"
@@ -519,7 +522,7 @@
       :class="{ 'is-ready': currentVerdict.ok }"
       aria-label="核对确认栏"
     >
-      <div class="wb-action-top">
+      <div class="wb-action-left">
         <div class="wb-sums">
           <div class="wb-sum-item">
             <span class="wb-sum-label">银行已选 {{ currentVerdict.bank.length }} 笔</span>
@@ -553,68 +556,68 @@
           </div>
         </div>
 
-        <div class="wb-action-right">
-          <el-input
-            v-if="needDiffNote"
-            v-model="diffNote"
-            size="small"
-            placeholder="请写明差额原因（如：流水次月才到）"
-            class="wb-diff-input"
-          />
-
-          <el-popover
-            v-if="currentVerdict.bank.length || currentVerdict.entries.length"
-            placement="top-end"
-            :width="440"
-            trigger="click"
-          >
-            <template #reference>
-              <el-button size="small" plain>
-                已选明细 ({{ currentVerdict.bank.length + currentVerdict.entries.length }})
-              </el-button>
-            </template>
-            <div class="wb-picked-pop">
-              <div class="wb-picked-title">已选项目（跨月 / 跨页均保留）</div>
-              <div class="wb-picked-list">
-                <div v-for="t in currentVerdict.bank" :key="t.id" class="wb-picked-row">
-                  <span class="wb-mini-tag is-blue">银行</span>
-                  <span class="num">{{ t.tx_date }}</span>
-                  <span class="wb-picked-desc">{{ bankTitle(t) }}</span>
-                  <strong class="num">{{ t.direction === 'IN' ? '+' : '−' }}{{ money(t.amount) }}</strong>
-                </div>
-                <div v-for="e in currentVerdict.entries" :key="e.id" class="wb-picked-row">
-                  <span class="wb-mini-tag is-amber">账面</span>
-                  <span class="num">{{ e.voucher_no }}</span>
-                  <span class="wb-picked-desc">{{ e.book_name }} · {{ e.summary }}</span>
-                  <strong class="num">{{ e.direction === 'DEBIT' ? '借 +' : '贷 −' }}{{ money(e.amount) }}</strong>
-                </div>
-              </div>
-            </div>
-          </el-popover>
-
-          <el-button
-            v-if="currentVerdict.bank.length || currentVerdict.entries.length"
-            link
-            @click="clearSelection"
-          >
-            清空
-          </el-button>
-
-          <el-button
-            type="primary"
-            :loading="busy"
-            :disabled="!currentVerdict.ok || busy"
-            @click="submitConfirm"
-          >
-            <el-icon><Check /></el-icon>
-            {{ confirmButtonText }}
-          </el-button>
+        <div class="wb-action-msg" role="status" aria-live="polite">
+          {{ currentVerdict.text }}
         </div>
       </div>
 
-      <div class="wb-action-msg" role="status" aria-live="polite">
-        {{ currentVerdict.text }}
-      </div>
+      <div class="wb-action-right">
+        <el-input
+          v-if="needDiffNote"
+          v-model="diffNote"
+          size="small"
+          placeholder="请写明差额原因（如：流水次月才到）"
+          class="wb-diff-input"
+        />
+
+        <el-popover
+          v-if="currentVerdict.bank.length || currentVerdict.entries.length"
+          placement="top-end"
+          :width="440"
+          trigger="click"
+        >
+          <template #reference>
+            <el-button size="small" plain>
+              已选明细 ({{ currentVerdict.bank.length + currentVerdict.entries.length }})
+            </el-button>
+          </template>
+          <div class="wb-picked-pop">
+            <div class="wb-picked-title">已选项目（跨月 / 跨页均保留）</div>
+            <div class="wb-picked-list">
+              <div v-for="t in currentVerdict.bank" :key="t.id" class="wb-picked-row">
+                <span class="wb-mini-tag is-blue">银行</span>
+                <span class="num">{{ t.tx_date }}</span>
+                <span class="wb-picked-desc">{{ bankTitle(t) }}</span>
+                <strong class="num">{{ t.direction === 'IN' ? '+' : '−' }}{{ money(t.amount) }}</strong>
+              </div>
+              <div v-for="e in currentVerdict.entries" :key="e.id" class="wb-picked-row">
+                <span class="wb-mini-tag is-amber">账面</span>
+                <span class="num">{{ e.voucher_no }}</span>
+                <span class="wb-picked-desc">{{ e.book_name }} · {{ e.summary }}</span>
+                <strong class="num">{{ e.direction === 'DEBIT' ? '借 +' : '贷 −' }}{{ money(e.amount) }}</strong>
+              </div>
+            </div>
+          </div>
+        </el-popover>
+
+        <el-button
+          v-if="currentVerdict.bank.length || currentVerdict.entries.length"
+          link
+          @click="clearSelection"
+        >
+          清空
+        </el-button>
+
+        <el-button
+          type="primary"
+          :loading="busy"
+          :disabled="!currentVerdict.ok || busy"
+          @click="submitConfirm"
+        >
+          <el-icon><Check /></el-icon>
+          {{ confirmButtonText }}
+        </el-button>
+        </div>
     </footer>
   </div>
 </template>
@@ -933,7 +936,6 @@ const laneOptions = computed(() => {
   const list = [
     { key: 'pending', label: '全部待核对', count: base.length },
     { key: 'candidates', label: '有同额候选', count: base.filter(t => candidateCount(t) > 0).length },
-    { key: 'conflict', label: '归属冲突', count: base.filter(isOwnerConflict).length, danger: true },
   ]
   const newSet = new Set(latestNewIds.value)
   const newCount = base.filter(t => newSet.has(t.id)).length
@@ -1445,6 +1447,10 @@ function submitConfirm() {
   color: var(--cwq-chrome-text, #5b6472);
   font-size: 12px;
   cursor: pointer;
+  /* 不许被压窄后换行**：右栏那行里它旁边是搜索框，flex 收缩会把它挤到
+     两行（41px 高 vs 搜索框 24px），整行就错位了。 */
+  white-space: nowrap;
+  flex: 0 0 auto;
 }
 
 .wb-lane-pill.is-on {
@@ -1682,6 +1688,14 @@ function submitConfirm() {
   position: sticky;
   bottom: 8px;
   z-index: 15;
+  /* 两栏：左边是「已选合计 + 一行提示」，右边是操作按钮组。
+     按钮组**整组垂直居中**在卡片的可用高度里 —— 原来提示文字单独占一整行
+     铺满卡片宽度，按钮组就被挤在卡片上沿，右下方空出一块，看上去「上下不居中」。 */
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
   padding: 12px 16px;
   border-radius: var(--cwq-radius-md, 10px);
   background: rgba(255, 255, 255, 0.96);
@@ -1695,12 +1709,11 @@ function submitConfirm() {
   border-color: var(--cwq-primary, #2563eb);
 }
 
-.wb-action-top {
+.wb-action-left {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1 1 auto;
 }
 
 .wb-sums {
@@ -1752,6 +1765,7 @@ function submitConfirm() {
   gap: 8px;
   flex-wrap: wrap;
   margin-left: auto;
+  flex: 0 0 auto;
 }
 
 .wb-diff-input {
