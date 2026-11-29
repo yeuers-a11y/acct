@@ -1,0 +1,11 @@
+[Unit]
+Description=每天拉取一次 TLS 证书（证书源随轮换更新同一链接）
+
+[Timer]
+OnCalendar=*-*-* 05:30:00
+RandomizedDelaySec=20min
+Persistent=true
+Unit=cwq-cert-auto-fetch.service
+
+[Install]
+WantedBy=timers.target

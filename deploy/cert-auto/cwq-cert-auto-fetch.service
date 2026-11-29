@@ -1,0 +1,11 @@
+[Unit]
+Description=从证书源拉取 TLS 证书并安装
+After=network-online.target nginx.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/default/cwq-cert-auto
+ExecStart=/usr/local/sbin/cwq-cert-auto-fetch.sh
+StandardOutput=journal
+StandardError=journal

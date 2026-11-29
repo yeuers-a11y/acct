@@ -1,0 +1,19 @@
+# 证书自动拉取的配置（生产机 /etc/default/cwq-cert-auto）
+#
+# CERT_URL / KEY_URL 由第三方证书面板（老机 110.42.44.53 上的宝塔/sas）生成，
+# URL 里带不可猜的 token；内容会随面板的证书轮换而变，所以同一个链接
+# 每天拉一次就等于「每天检查一次有没有新证书」。
+CERT_URL=https://110.42.44.53:29653/down/bvt3UoUSFVQx.pem
+KEY_URL=https://110.42.44.53:29653/down/Ft93Z3yynCGI.pem
+
+# 证书源是宝塔面板的自签证书链，根证书固定在这里（自签，有效期到 2033）
+CA_FILE=/etc/cwq-cert-auto/ca.pem
+
+DROP_DIR=/root/cert-drop
+CERT_DIR=/etc/nginx/ssl/acct.xins.live
+SYNC_SERVICE=cwq-cert-sync.service
+BACKEND_DIR=/www/wwwroot/acct.xins.live/backend
+CURL_TIMEOUT=30
+
+# 逃生口：宝塔重装换了根证书、下载一直失败时，临时置 1 跳过源侧 TLS 校验
+ALLOW_UNVERIFIED_TLS=0
