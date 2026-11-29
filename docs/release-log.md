@@ -12,6 +12,70 @@
 
 ---
 
+## 2026-11-29（第四趟）· 生产机 43.138.178.174（MCP 工具面的事实性错误修正）`9029f18b3978`
+
+**上的是什么**：宿主整包，**一整趟**。线上被替换的那一版是 `5a6e513`
+（11-29 第三趟，共享卡卡片精简 + 工作台排版）。
+
+**只有后端变了**：`frontend/` **逐字未变** —— OSS 上传那一步「跳过 174 个已存在
+的对象」，线上入口包仍是 `index-2Kl_rhzJ.js`（与第三趟同名，因为前端源码没动）。
+`migrations/`、`deploy/` **逐字未变**（发布脚本自校验仍是 `2bd107299862`）。
+
+这一趟修的都是「MCP 给出去的话不对」这一类问题 —— **不是崩溃，是说错话**：
+
+| 改的地方 | 内容 |
+| --- | --- |
+| `search_vouchers` | 方向过滤 / 透视时不再先跑一遍分页查询再全量重跑一遍；改成只查一次库再按页切片。`requested_size` 为 `None` 时不再拿它比大小（`TypeError`） |
+| `get_account_ledger_line` | 科目挂在共享卡上时，账面 `summary`（期初 / 借方 / 贷方 / 期末）不再被卡的 bank summary 覆盖 —— 原来会报出「流水侧的数」当账面数 |
+| 共享卡写操作 | `link_shared_card_vouchers` / `unlink_shared_card_vouchers` 改用**独立写会话**。原来的只读会话一律 `rollback`，会把同会话里写的 `audit_log` **一起回滚掉** —— 核对记录在、审计日志没了 |
+| `link_shared_card_vouchers` 回执 | 带上方向、两侧金额、容缺差额、备注与连入的流水 / 分录 id，调用方不必再补查一次 `get_shared_card_voucher_links` |
+| `paging_block` | `requested` 超过服务端上限时统一标 `capped_by="max_page_size"`，所有分页工具口径一致 |
+| `modify_report` | 账套**已收起**的表不允许改（`require_template_write` 返回的链接带 `archived` 标记） |
+| 令牌能力判定 | 收敛到 `_require_current_token_row`，各写 / 提案入口的拒绝原因文案一致；`token_can_propose_accounting` 改走 `_token_is_current`（与首期提案同一套强谓词） |
+| 审计参数白名单 | 补齐日期区间（`date_from` / `date_to` / `from_date` / `to_date`）、科目精确 / 前缀（`exact_code` / `code_prefix`）、`include_unposted`、`exclude_carry_forward`、`group_by`、`allow_degraded`、`source_id`、`proposal_id` |
+| 产物预览截断 | 截断预览时保留 `columns` / `cols` / `members` —— 原来表头与成员归属会跟着被截没，预览行失去对照表 |
+| 提案与报表改动的计数 | `propose_voucher_changes` / `propose_accounting_changes` / `modify_report` 补上 `tc.count(...)` |
+
+### 闸门
+
+| 闸门 | 结果 | 说明 |
+| --- | --- | --- |
+| 后端全量 pytest | ✅ 通过（退出码 0） | **4691 通过 / 24 跳过 / 0 失败**（361 秒）。新增 `backend/tests/test_mcp_design_optimizations.py`（281 行）覆盖上述各项 |
+| 前端 `node --test` | ✅ 343 通过 / 0 失败 | 全量（前端源码本趟未变） |
+| 前端构建 | ✅ 出包 | `VITE_BASE=https://cdn.xins.live/ npm run build`，入口 `index-2Kl_rhzJ.js` |
+| 文档 | ✅ 重建后逐字未变 | 目录断链 0、段号契约成立（107 个编号）、反向测试 7/7 |
+| 发布脚本沙箱演练 | ✅ 通过 365 / 失败 0 | |
+| 产物洁净性 | ✅ 通过 | 三个 tarball 共 807 个成员，无 AppleDouble / `.DS_Store` / 编译缓存 |
+| `docker build` | ⚠️ **未跑** | 离线环境跑不了 —— 记为「本次未跑」 |
+
+### 发布过程与体检
+
+- 产物本地出（`dist-artifacts/release-9029f18b3978/`，sha = `9029f18b3978`）→ scp → 目标机二次校验 → 发布脚本从产物里取 →
+  `setsid` 脱离 SSH 会话跑，`/root/deploy-9029f18b3978.exit` = **0**；
+- 数据库已备份（`database-before-migration.sql`，257978 行）；
+  schema 仍是 `0065_db_tuning_indexes`（**与迁移前相同 ⇒ 空操作，库没动**）；
+  锁文件与现网一致 —— 依赖不变，venv 不会被改写；
+- `/api/health` 200、`/api/ready` 200、`cwq-api` active、`api.err.log` 无 error 级日志；
+- 线上 `runtime-config.js` 指向 `9029f18b3978`，入口页指向 `https://cdn.xins.live/assets/index-2Kl_rhzJ.js`（CDN 200）；
+- 现网代码已含本趟改动（`auth.py` 里 `_require_current_token_row` 4 处、`detail.py` 里 `card_summary` 3 处）。
+
+### 留下了什么已知问题
+
+- **共享卡的写操作换成了独立会话** —— 好处是审计日志不再被回滚，代价是这条路径
+  不再复用只读会话的事务上下文。写完之后的失败处理（`db.rollback()`）只覆盖
+  这一条路径本身，**没有测过「写成功但后续 HTTPException」的组合**；
+  `backend/tests/test_mcp_design_optimizations.py` 覆盖的是回执内容，没覆盖异常分支。
+- **`_require_current_token_row` 返回的是原始 `McpToken` 行**，`require_write_capability`
+  在「令牌不属于该用户」时会返回 `None` —— 与改动前行为一致，但这条分支没有
+  单独的测试用例。
+- **`search_vouchers` 的查询次数减少没有对应的性能基线** —— 现在只查一次库，
+  但没有测过「方向过滤 + 大账套」的耗时与之前差多少。
+- **共享卡仍只过了自动化闸门**，没有人工过一遍线上交互。
+- `deploy/nginx/*.conf` 里 MCP 配额那两处注释仍写着「按令牌计数」，与实现（**按用户**分桶）不符，
+  只影响阅读，这次仍未顺手动。
+
+---
+
 ## 2026-11-29（第三趟）· 生产机 43.138.178.174（共享卡：卡片精简 + 工作台排版与信息取舍）`5a6e513ee320`
 
 **上的是什么**：宿主整包，**一整趟**。线上被替换的那一版是 `9e6d94e`
