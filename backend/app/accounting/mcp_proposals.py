@@ -28,12 +28,12 @@ import secrets
 from collections import Counter
 from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
-from typing import Annotated, Literal, Optional
+from typing import Annotated, Any, Literal, Optional
 from urllib.parse import urlsplit
 
 from pydantic import (BaseModel, BeforeValidator, ConfigDict, Field,
                       field_validator, model_validator)
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
@@ -41,7 +41,8 @@ from app.accounting import archive
 from app.accounting import organize as svc_organize
 from app.accounting.audit_helper import log, voucher_snapshot
 from app.accounting.util import amount_text, find_period, money
-from app.accounting.vouchers import (create_voucher,
+from app.accounting.vouchers import (create_voucher, delete_voucher,
+                                     preview_delete_vouchers,
                                      update_voucher, validate_new_voucher,
                                      version_token, _validate_entries)
 from app.core.config import settings
@@ -52,13 +53,15 @@ from app.core.text_clean import scrub_control_chars
 from app.mcp import auth as mcp_auth
 from app.mcp.errors import (McpBadRequest, McpForbiddenError, McpNotFoundError,
                             McpError)
-from app.mcp.params import unwrap_item_list
+from app.mcp.params import unwrap_item, unwrap_item_list
 from app.models import (Book, McpProposal, McpToken, Period, Subject, SysUser,
                         UserBook, Voucher)
-from app.models.mcp_proposal import (PROPOSAL_FORMAT_VERSION, STATUS_APPLIED,
-                                     STATUS_EXPIRED, STATUS_PENDING,
-                                     STATUS_REJECTED, STATUS_REVOKED,
-                                     STATUS_STALE)
+from app.models.bankstatement import BankStatementRow
+from app.models.invoice import InvoiceRecord
+from app.models.mcp_proposal import (PROPOSAL_FORMAT_VERSION, PROPOSAL_STATUSES,
+                                     STATUS_APPLIED, STATUS_EXPIRED,
+                                     STATUS_PENDING, STATUS_REJECTED,
+                                     STATUS_REVOKED, STATUS_STALE)
 
 log_ = logging.getLogger("cwq.mcp_proposals")
 
@@ -148,35 +151,31 @@ class ProposalEntryIn(BaseModel):
     #: 只认字符串会让每一笔金额都被拒（见 ``util.amount_text``）。
     amount: str
     summary: str = ""
+    #: 辅助核算引用（可选）。带辅助核算的凭证修改时不传会尝试无歧义继承原值，
+    #: 避免静默清空；也可显式传入字典更新或传 ``{}`` 显式清空。
+    aux_ref: Annotated[Optional[dict[str, Any]], BeforeValidator(unwrap_item)] = None
 
     @field_validator("amount", mode="before")
     @classmethod
     def _normalize_amount(cls, value):
-        """把字符串与数字**归一成两位小数的字符串**（规矩见 ``util.amount_text``）。
-
-        **为什么要在这里拦。** 客户端会把「能解析成数字的字符串」自动转成
-        JSON 数字（写 ``"12.78"`` 到服务端就是 float ``12.78``）。若金额
-        只认字符串，每一笔金额都会被先一步拒掉；``None``、列表、字典这类
-        形态若交给 pydantic 的类型校验，agent 拿到的是一句英文的
-        「Input should be a valid string」—— 它不知道该改成什么。中文报错
-        才指得路。
-        """
+        """把字符串与数字**归一成两位小数的字符串**（规矩见 ``util.amount_text``）。"""
         return amount_text(value)
 
 
 class ProposalOperationIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    action: Literal["create_voucher", "update_voucher"]
-    #: 修改时必须给；新增时**必须为空**（不允许夹带身份/对象）。
+    action: Literal["create_voucher", "update_voucher", "delete_voucher"]
+    #: 修改/删除时必须给；新增时**必须为空**（不允许夹带身份/对象）。
     voucher_id: Optional[int] = Field(default=None, gt=0)
-    #: 修改时的乐观锁令牌（``accounting.vouchers.version_token``）。
+    #: 修改/删除时的乐观锁令牌（``accounting.vouchers.version_token``）。
     expected_version: Optional[str] = Field(default=None, max_length=64)
-    voucher_date: date
+    #: 新增/修改必填；删除时必须为空。
+    voucher_date: Optional[date] = None
     #: 通道层兼容：有的客户端会把嵌套数组包成 ``{"item": [...]}``（单元素
     #: 还会先压成标量）。见 ``app/mcp/params.py``。
-    entries: Annotated[list[ProposalEntryIn], BeforeValidator(unwrap_item_list),
-                       Field(min_length=1, max_length=500)]
+    entries: Annotated[Optional[list[ProposalEntryIn]],
+                       BeforeValidator(unwrap_item_list)] = None
     #: **不给就沿用原值**（修改时）——「只改金额」不该顺手把备注清空。
     #: 要显式清空备注就传空串。
     remark: Optional[str] = None
@@ -185,14 +184,33 @@ class ProposalOperationIn(BaseModel):
 
     @model_validator(mode="after")
     def _check_action_shape(self):
-        if self.action == "update_voucher":
+        if self.action == "delete_voucher":
+            if self.voucher_id is None or self.expected_version is None:
+                raise ValueError(
+                    "delete_voucher 必须同时给出 voucher_id 与 expected_version")
+            if (self.voucher_date is not None or self.entries is not None
+                    or self.remark is not None):
+                raise ValueError(
+                    "delete_voucher 只需给出 voucher_id 与 expected_version，"
+                    "不能携带 voucher_date / entries / remark")
+        elif self.action == "update_voucher":
             if self.voucher_id is None or self.expected_version is None:
                 raise ValueError(
                     "update_voucher 必须同时给出 voucher_id 与 expected_version")
+            if self.voucher_date is None or not self.entries:
+                raise ValueError(
+                    "update_voucher 必须给出 voucher_date 与至少一条 entries")
+            if len(self.entries) > 500:
+                raise ValueError("单张凭证最多 500 条分录")
         else:
             if self.voucher_id is not None or self.expected_version is not None:
                 raise ValueError(
                     "create_voucher 不能携带 voucher_id / expected_version")
+            if self.voucher_date is None or not self.entries:
+                raise ValueError(
+                    "create_voucher 必须给出 voucher_date 与至少一条 entries")
+            if len(self.entries) > 500:
+                raise ValueError("单张凭证最多 500 条分录")
         return self
 
 
@@ -200,9 +218,8 @@ class ProposalIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     book_id: int = Field(gt=0)
-    #: 提案范围**二选一**：给 ``year`` 表示覆盖这一会计年度的任意月份；
-    #: 给 ``period_code``（``YYYY-MM``）表示只覆盖这一个月。两个都给时，
-    #: 该月必须属于该年度。凭证日期决定每张凭证落在哪一期。
+    #: 提案范围**均可省略**：都不给时按每条操作的日期（或原凭证所在期）自动落期，
+    #: **支持跨年度**批量修改；显式给 ``year`` / ``period_code`` 时仍作为范围守卫。
     year: Optional[int] = Field(default=None, ge=1900, le=9999)
     period_code: Optional[str] = Field(default=None, max_length=16)
     idempotency_key: str = Field(min_length=1, max_length=128)
@@ -213,12 +230,7 @@ class ProposalIn(BaseModel):
     @model_validator(mode="before")
     @classmethod
     def _check_raw_size(cls, data):
-        """在把 JSON 逐条构造成模型**之前**先看条数。
-
-        ``_freeze`` 里的 ``MAX_ENTRIES`` 检查发生在每一条分录都已经变成
-        Pydantic 对象、整包又算过一次摘要之后：500 个动作 × 每个 500 条的
-        请求能先把内存撑起来再被拒。这里只看原始 dict，代价是 O(动作数)。
-        """
+        """在把 JSON 逐条构造成模型**之前**先看条数。"""
         if not isinstance(data, dict):
             return data
         operations = data.get("operations")
@@ -239,9 +251,6 @@ class ProposalIn(BaseModel):
 
     @model_validator(mode="after")
     def _check_scope(self):
-        if not self.period_code and self.year is None:
-            raise ValueError(
-                "必须给出 year（这一会计年度的所有月份）或 period_code（单个月）")
         if self.period_code:
             matched = _PERIOD_CODE.match(self.period_code)
             if not matched:
@@ -274,34 +283,54 @@ def _canonical(value) -> str:
                       separators=(",", ":"), default=str)
 
 
+def _entry_digest_dict(entry: ProposalEntryIn) -> dict:
+    out = {
+        "subject_id": entry.subject_id,
+        "direction": entry.direction,
+        "amount": entry.amount,
+        "summary": entry.summary,
+    }
+    if entry.aux_ref is not None:
+        out["aux_ref"] = entry.aux_ref
+    return out
+
+
 def _request_digest(payload: ProposalIn) -> str:
     """请求体本身的摘要（**不读库**）：判「同一把幂等键配的是不是同一份内容」。
 
     摘要口径与 ``app/core/idempotency.py::request_hash`` 同一份 ——
     两处各算一遍，早晚会在「加一个字段」上分叉。
     """
+    ops_body = []
+    for op in payload.operations:
+        item: dict[str, Any] = {
+            "action": op.action,
+            "voucher_id": op.voucher_id,
+            "expected_version": op.expected_version,
+            "voucher_date": op.voucher_date,
+            "entries": ([_entry_digest_dict(e) for e in op.entries]
+                        if op.entries is not None else None),
+            "remark": op.remark,
+        }
+        ops_body.append(item)
     body = {
         "format_version": PROPOSAL_FORMAT_VERSION,
         "book_id": payload.book_id,
         "period_code": payload.period_code,
         "reason": payload.reason,
-        "operations": [
-            {
-                "action": op.action,
-                "voucher_id": op.voucher_id,
-                "expected_version": op.expected_version,
-                "voucher_date": op.voucher_date,
-                "entries": [e.model_dump() for e in op.entries],
-                "remark": op.remark,
-            }
-            for op in payload.operations
-        ],
+        "operations": ops_body,
     }
     # 只有年度提案才加这个键：单月提案的摘要与加 year 之前**逐字节相同**，
     # 30 分钟内用同一把幂等键重试的旧提案不会因为升级而误报冲突。
     if payload.year is not None:
         body["year"] = payload.year
     return request_hash(body)
+
+
+def _entry_aux(entry) -> dict:
+    raw = (entry.get("aux_ref") if isinstance(entry, dict)
+           else getattr(entry, "aux_ref", None))
+    return dict(raw) if isinstance(raw, dict) and raw else {}
 
 
 def _entry_payload(entry: ProposalEntryIn) -> dict:
@@ -312,8 +341,61 @@ def _entry_payload(entry: ProposalEntryIn) -> dict:
         # 冻结值必须是**落库值**：``vouchers.py`` 在写库前会洗掉 XML 非法字符，
         # 冻结时不洗，右栏就会与落库值对不上 → 执行时整批撤销。
         "summary": scrub_control_chars(entry.summary or ""),
-        "aux_ref": {},
+        "aux_ref": dict(entry.aux_ref) if isinstance(entry.aux_ref, dict) else {},
     }
+
+
+def _resolve_update_aux(orig_entries, new_entries: list[dict],
+                        raw_entries: list[ProposalEntryIn]) -> Optional[str]:
+    """修改带辅助核算的凭证时：显式传了用传的；未传时尝试无歧义继承原 aux_ref，
+    绝不静默清空。无法唯一配对时返回中文错误提示。"""
+    orig_sorted = sorted(orig_entries, key=lambda e: int(getattr(e, "line_no", 0) or 0))
+    orig_with_aux = [(i, e) for i, e in enumerate(orig_sorted) if (e.aux_ref or {})]
+    if not orig_with_aux:
+        return None
+    if all(raw.aux_ref is not None for raw in raw_entries):
+        return None
+
+    used_orig: set[int] = set()
+    for j, (new_e, raw_e) in enumerate(zip(new_entries, raw_entries)):
+        if raw_e.aux_ref is not None:
+            continue
+        if j < len(orig_sorted):
+            oe = orig_sorted[j]
+            if ((oe.aux_ref or {}) and j not in used_orig
+                    and oe.subject_id == new_e["subject_id"]
+                    and oe.direction == new_e["direction"]):
+                new_e["aux_ref"] = dict(oe.aux_ref)
+                used_orig.add(j)
+                continue
+        cands = [
+            i for i, oe in orig_with_aux
+            if (i not in used_orig
+                and oe.subject_id == new_e["subject_id"]
+                and oe.direction == new_e["direction"])
+        ]
+        new_same = [
+            k for k, (ne, re_) in enumerate(zip(new_entries, raw_entries))
+            if (re_.aux_ref is None
+                and ne["subject_id"] == new_e["subject_id"]
+                and ne["direction"] == new_e["direction"])
+        ]
+        if len(cands) == 1 and len(new_same) == 1:
+            idx = cands[0]
+            new_e["aux_ref"] = dict(orig_sorted[idx].aux_ref)
+            used_orig.add(idx)
+
+    unmatched = [
+        oe for i, oe in orig_with_aux
+        if i not in used_orig and any(
+            ne["subject_id"] == oe.subject_id and raw.aux_ref is None
+            for ne, raw in zip(new_entries, raw_entries)
+        )
+    ]
+    if unmatched:
+        return ("原凭证含多条同科目辅助核算分录，无法自动继承 aux_ref，"
+                "请在 entries 中显式传入各条分录的 aux_ref")
+    return None
 
 
 def _draft_voucher(book_id: int, period_id: int, voucher_no: Optional[str],
@@ -331,12 +413,17 @@ def _draft_voucher(book_id: int, period_id: int, voucher_no: Optional[str],
 
 
 def _snapshot(voucher: Voucher, entries, subjects: dict[int, Subject]) -> dict:
-    """对外快照：``voucher_snapshot`` 的会计口径 + 科目编码/名称/年度。"""
+    """对外快照：``voucher_snapshot`` 的会计口径 + 科目编码/名称/年度（含非空 aux_ref）。"""
     raw = voucher_snapshot(voucher, entries=entries)
+    ordered_entries = sorted(
+        list(entries),
+        key=lambda e: int(e.get("line_no", 0) if isinstance(e, dict)
+                          else getattr(e, "line_no", 0) or 0),
+    )
     rows = []
-    for row in raw["entries"]:
+    for idx, row in enumerate(raw["entries"]):
         subject = subjects.get(int(row["subject_id"]))
-        rows.append({
+        item = {
             "line_no": row["line_no"],
             "subject_id": row["subject_id"],
             "subject_code": subject.code if subject else None,
@@ -345,7 +432,11 @@ def _snapshot(voucher: Voucher, entries, subjects: dict[int, Subject]) -> dict:
             "direction": row["direction"],
             "amount": row["amount"],     # 已是两位小数字符串，不经过浮点
             "summary": row["summary"],
-        })
+        }
+        aux = _entry_aux(ordered_entries[idx]) if idx < len(ordered_entries) else {}
+        if aux:
+            item["aux_ref"] = aux
+        rows.append(item)
     return {
         "voucher_date": raw["voucher_date"],
         "voucher_no": raw["voucher_no"],
@@ -421,39 +512,47 @@ def _review_url(proposal_id: str, book_id: int) -> str:
 # --------------------------------------------------------------------- 冻结
 
 
-def _assert_period_order(db: Session, timeline: list[dict]) -> None:
-    """改完之后，每个受影响期间「号越大、日期也要越大」必须仍然成立。
+def _period_order_warnings(db: Session, timeline: list[dict]) -> list[str]:
+    """计算改完后各受影响期间是否会出现「号大日期早」的倒序，返回提醒列表（不阻断未记账补录）。
 
-    判据与 ``accounting/organize.py::_time_order_issues`` 同一条：号大的那张
-    日期反而更早 → 期末结账的「时序不对」体检会把这个月拦死（既不能记账
-    也不能结账）。**预览期就要算一次** —— 否则就是「预览通过、确认之后
-    把期间搞坏」。
-
-    ``timeline`` 按提案里的**执行顺序**排，每项
-    ``{period_id, source_period_id, voucher_no, date}``：新增的 source 为
-    ``None``；修改的 source 是原凭证所在期间（改日期跨月时与目标期不同，
-    执行侧会给它重发目标期的号，于是算作目标期的**追加**一张）。
+    同批新增凭证会按 ``(period_id, date, index)`` 排好序再依次发号，因此同批倒序传入不会
+    产生额外倒序；真正早于本期已有凭证的补录放行（与发票/流水导入一致，未记账草稿本身允许
+    倒序补录，记账/结账前统一 ``organize_vouchers(SORT_DATE)`` 整理号序），在这里提醒调用方
+    与审核人。
     """
     by_period: dict[int, list[dict]] = {}
+    deleted_by_period: dict[int, set[str]] = {}
+    moved_out_by_period: dict[int, set[str]] = {}
     for entry in timeline:
-        by_period.setdefault(int(entry["period_id"]), []).append(entry)
+        action = entry.get("action")
         source = entry.get("source_period_id")
-        if source is not None and int(source) != int(entry["period_id"]):
+        target = entry.get("period_id")
+        if action == "delete_voucher":
+            if source is not None and entry.get("voucher_no"):
+                deleted_by_period.setdefault(int(source), set()).add(entry["voucher_no"])
+            continue
+        if target is not None:
+            by_period.setdefault(int(target), []).append(entry)
+        if source is not None and target is not None and int(source) != int(target):
             by_period.setdefault(int(source), [])
+            if entry.get("voucher_no"):
+                moved_out_by_period.setdefault(int(source), set()).add(entry["voucher_no"])
     if not by_period:
-        return
+        return []
     periods = {
         p.id: p for p in db.scalars(
-            select(Period).where(Period.id.in_(by_period))).all()
+            select(Period).where(Period.id.in_(by_period)).order_by(Period.ord)).all()
     }
 
-    for period_id, events in by_period.items():
+    warnings: list[str] = []
+    for period_id in sorted(by_period, key=lambda pid: periods[pid].ord):
         period = periods[period_id]
+        events = by_period[period_id]
         rows = db.execute(
             select(Voucher.voucher_no, Voucher.voucher_date)
             .where(Voucher.period_id == period_id)).all()
+        removed = deleted_by_period.get(period_id, set()) | moved_out_by_period.get(period_id, set())
         same_period_dates: dict[str, date] = {}
-        moved_out: set[str] = set()
         appended: list[tuple[str, date]] = []
         for event in events:
             source = event.get("source_period_id")
@@ -463,18 +562,13 @@ def _assert_period_order(db: Session, timeline: list[dict]) -> None:
                 same_period_dates[event["voucher_no"]] = event["date"]
             else:
                 appended.append((f"从别期移入的 {event['voucher_no']}", event["date"]))
-        for event in timeline:
-            if (event.get("source_period_id") is not None
-                    and int(event["source_period_id"]) == period_id
-                    and int(event["period_id"]) != period_id):
-                moved_out.add(event["voucher_no"])
 
-        seq_rows: list[list] = []            # [序号, 称呼, 日期]
+        seq_rows: list[list] = []
         for no, vdate in rows:
-            if no in moved_out:
+            if no in removed:
                 continue
             _prefix, seq = svc_organize.split_no(no)
-            if seq <= 0:                      # 解析不出序号的号不参与时序体检
+            if seq <= 0:
                 continue
             seq_rows.append([seq, no, same_period_dates.get(no, vdate)])
         top = max((row[0] for row in seq_rows), default=0)
@@ -484,13 +578,34 @@ def _assert_period_order(db: Session, timeline: list[dict]) -> None:
         prev = None
         for row in seq_rows:
             if prev is not None and row[2] < prev[2]:
-                raise ProposalInvalid(
-                    f"这份提案改完之后，{period.code} 期的凭证号与日期就对不上了："
-                    f"{prev[1]}（{prev[2]}）之后的那张日期反而更早（{row[2]}）——"
-                    "期末结账的「时序不对」体检会把这个月拦死"
-                    "（既不能记账也不能结账）。"
-                    f"请把 {row[1]} 的日期改到 {prev[2]} 或之后。")
+                warnings.append(
+                    f"{period.code} 期确认后存在日期倒序（{prev[1]} {prev[2]} 之后有更早的 "
+                    f"{row[1]} {row[2]}），记账/结账前请执行 organize_vouchers(strategy='SORT_DATE') 整理号序"
+                )
+                break
             prev = row
+    return warnings
+
+
+def _op_error_prefix(index: int, op: ProposalOperationIn, voucher: Optional[Voucher] = None) -> str:
+    if voucher is not None and voucher.voucher_no:
+        return f"第 {index} 个动作（{op.action}，凭证 {voucher.voucher_no} / id={op.voucher_id}）"
+    if op.voucher_id is not None:
+        return f"第 {index} 个动作（{op.action}，voucher_id={op.voucher_id}）"
+    if op.voucher_date is not None:
+        return f"第 {index} 个动作（{op.action}，日期 {op.voucher_date}）"
+    return f"第 {index} 个动作（{op.action}）"
+
+
+def _format_batch_errors(errors: list[str]) -> str:
+    if len(errors) == 1:
+        return errors[0]
+    cap = 20
+    shown = errors[:cap]
+    tail = f"\n……另有 {len(errors) - cap} 处错误未列出" if len(errors) > cap else ""
+    return f"提案共有 {len(errors)} 处校验未通过，请一并修正后再提交：\n" + "\n".join(
+        f"- {msg}" for msg in shown
+    ) + tail
 
 
 def _freeze(db: Session, *, book_id: int, payload: ProposalIn) \
@@ -500,14 +615,14 @@ def _freeze(db: Session, *, book_id: int, payload: ProposalIn) \
     返回 ``(operations, dependencies, preview_digest, scope)``。
     这里只读业务数据，一个字节都不写。
 
-    **一个提案可以覆盖一个会计年度的多个月份**：每张凭证落在自己日期所属
-    的期间（``period_code`` 给出时仍限定单月）。期间的结账状态、凭证号与
-    日期顺序都按**各自那一期**判 —— 不是拿一个期间套所有月份。
+    **一个提案可以覆盖单月、单年，或跨多个会计年度**，并可合并
+    ``create_voucher`` / ``update_voucher`` / ``delete_voucher``。
+    批量校验一次性收集全部错误并标明动作序号，不再遇第一个错就停。
     """
     single = _period_of(db, book_id, payload.period_code) if payload.period_code else None
-    year = payload.year if payload.year is not None else single.year
+    declared_year = payload.year if payload.year is not None else (single.year if single else None)
 
-    total_entries = sum(len(op.entries) for op in payload.operations)
+    total_entries = sum(len(op.entries or []) for op in payload.operations)
     if total_entries > MAX_ENTRIES:
         raise ProposalInvalid(
             f"一份提案合计最多 {MAX_ENTRIES} 条分录（当前 {total_entries} 条）")
@@ -517,104 +632,183 @@ def _freeze(db: Session, *, book_id: int, payload: ProposalIn) \
 
     operations: list[dict] = []
     subject_ids: set[int] = set()
-    seen_updates: set[int] = set()
+    seen_targets: set[int] = set()
     periods: dict[int, Period] = {}
     timeline: list[dict] = []
+    errors: list[str] = []
 
-    def touch(period: Period) -> None:
+    def touch(period: Period) -> Optional[str]:
         """记下要改的期间；已结账的一律拒（预览与执行同一把尺）。"""
         if period.locked:
-            raise ProposalInvalid(f"{period.code} 已结账，不能提交修改提案")
+            return f"{period.code} 已结账，不能提交修改提案"
         periods.setdefault(period.id, period)
+        return None
 
-    for op in payload.operations:
+    for idx, op in enumerate(payload.operations, start=1):
+        prefix = _op_error_prefix(idx, op)
+
+        if op.action == "delete_voucher":
+            if op.voucher_id in seen_targets:
+                errors.append(f"{prefix}：同一张凭证（id={op.voucher_id}）在一份提案里只能操作一次")
+                continue
+            seen_targets.add(op.voucher_id)
+            loaded_voucher = db.scalar(
+                select(Voucher).options(selectinload(Voucher.entries))
+                .where(Voucher.id == op.voucher_id, Voucher.book_id == book_id))
+            if loaded_voucher is None:
+                errors.append(f"{prefix}：凭证 id={op.voucher_id} 不存在或不属于本账套")
+                continue
+            prefix = _op_error_prefix(idx, op, loaded_voucher)
+            source = db.get(Period, loaded_voucher.period_id)
+            if source is None:
+                errors.append(f"{prefix}：凭证 {loaded_voucher.voucher_no} 的会计期间已不存在")
+                continue
+            if single is not None and source.id != single.id:
+                errors.append(f"{prefix}：凭证 {loaded_voucher.voucher_no} 不在提案声明的期间 {single.code}")
+                continue
+            if declared_year is not None and source.year != declared_year:
+                errors.append(
+                    f"{prefix}：凭证 {loaded_voucher.voucher_no} 记在 {source.year} 年度，"
+                    f"不在提案声明的 {declared_year} 年度")
+                continue
+            lock_err = touch(source)
+            if lock_err:
+                errors.append(f"{prefix}：{lock_err}")
+                continue
+            if loaded_voucher.status != "UNPOSTED":
+                errors.append(f"{prefix}：凭证 {loaded_voucher.voucher_no} 已记账，不能删除")
+                continue
+            if version_token(loaded_voucher.updated_at) != op.expected_version:
+                errors.append(f"{prefix}：凭证 {loaded_voucher.voucher_no} 的版本已变化，请重新查询后再提交")
+                continue
+            try:
+                del_preview = preview_delete_vouchers(db, book_id, [loaded_voucher.id])
+            except ValueError as exc:
+                errors.append(f"{prefix}：{exc}")
+                continue
+            if not del_preview["deletable"]:
+                errors.append(f"{prefix}：{del_preview['blocked_reason'] or '该凭证不能删除'}")
+                continue
+            subject_ids.update(int(e.subject_id) for e in loaded_voucher.entries)
+            operations.append({
+                "action": "delete_voucher",
+                "voucher_id": op.voucher_id,
+                "expected_version": op.expected_version,
+                "_voucher": loaded_voucher,
+                "_normalized": None,
+                "_date": loaded_voucher.voucher_date,
+                "_period_id": source.id,
+                "_period_code": source.code,
+                "_source_period_id": source.id,
+                "_remark": "",
+                "_attachments": 0,
+                "_released_invoice_ids": sorted(
+                    r["id"] for r in del_preview["invoice_records"]),
+                "_released_bank_ids": sorted(
+                    r["id"] for r in del_preview["bank_statement_rows"]),
+            })
+            timeline.append({
+                "action": "delete_voucher",
+                "index": idx,
+                "period_id": source.id,
+                "source_period_id": source.id,
+                "voucher_no": loaded_voucher.voucher_no,
+                "date": loaded_voucher.voucher_date,
+            })
+            continue
+
         try:
             target = find_period(db, book_id, op.voucher_date)
         except ValueError as exc:
-            raise ProposalInvalid(str(exc)) from exc
+            errors.append(f"{prefix}：{exc}")
+            continue
         if single is not None and target.id != single.id:
-            raise ProposalInvalid(
-                f"凭证日期 {op.voucher_date} 不在提案声明的期间 {single.code}")
-        if target.year != year:
-            raise ProposalInvalid(
-                f"凭证日期 {op.voucher_date} 不在提案声明的会计年度 {year}")
-        touch(target)
+            errors.append(
+                f"{prefix}：凭证日期 {op.voucher_date} 不在提案声明的期间 {single.code}")
+            continue
+        if declared_year is not None and target.year != declared_year:
+            errors.append(
+                f"{prefix}：凭证日期 {op.voucher_date} 不在提案声明的会计年度 {declared_year}")
+            continue
+        lock_err = touch(target)
+        if lock_err:
+            errors.append(f"{prefix}：{lock_err}")
+            continue
 
-        entries = [_entry_payload(e) for e in op.entries]
-        subject_ids.update(e["subject_id"] for e in entries)
+        raw_entries = op.entries or []
+        entries = [_entry_payload(e) for e in raw_entries]
         loaded_voucher: Optional[Voucher] = None
         source: Optional[Period] = None
         remark = op.remark
-        # 附单据张数 AI 不能改（审核页不展示它）：新增记 0，修改沿用原值。
         attachments = 0
 
         if op.action == "create_voucher":
             remark = remark or ""
             try:
-                # 期间由日期决定；传 period_id 会让「日期与期间对不上」被
-                # 静默按传入的那一期处理。
                 _period, normalized, _anchor = validate_new_voucher(
                     db, book_id=book_id, voucher_date=op.voucher_date,
                     entries=entries)
-                # 日期顺序**不在这里**逐张判：同一份提案可能先把源期最后一张
-                # 挪走、再在这一期新增更早的一张，逐张对着「移出前」的库判会
-                # 误拒。终态统一由 ``_assert_period_order`` 判。
             except ValueError as exc:
-                raise ProposalInvalid(str(exc)) from exc
+                errors.append(f"{prefix}：{exc}")
+                continue
         else:
-            if op.voucher_id in seen_updates:
-                raise ProposalInvalid(
-                    f"同一张凭证（id={op.voucher_id}）在一份提案里只能修改一次")
-            seen_updates.add(op.voucher_id)
+            if op.voucher_id in seen_targets:
+                errors.append(
+                    f"{prefix}：同一张凭证（id={op.voucher_id}）在一份提案里只能操作一次")
+                continue
+            seen_targets.add(op.voucher_id)
             loaded_voucher = db.scalar(
                 select(Voucher).options(selectinload(Voucher.entries))
                 .where(Voucher.id == op.voucher_id, Voucher.book_id == book_id))
             if loaded_voucher is None:
-                raise ProposalInvalid(
-                    f"凭证 id={op.voucher_id} 不存在或不属于本账套")
+                errors.append(f"{prefix}：凭证 id={op.voucher_id} 不存在或不属于本账套")
+                continue
+            prefix = _op_error_prefix(idx, op, loaded_voucher)
             voucher = loaded_voucher
             source = db.get(Period, voucher.period_id)
             if source is None:
-                raise ProposalInvalid(f"凭证 {voucher.voucher_no} 的会计期间已不存在")
+                errors.append(f"{prefix}：凭证 {voucher.voucher_no} 的会计期间已不存在")
+                continue
             if single is not None and source.id != single.id:
-                raise ProposalInvalid(
-                    f"凭证 {voucher.voucher_no} 不在提案声明的期间 {single.code}")
-            if source.year != year:
-                raise ProposalInvalid(
-                    f"凭证 {voucher.voucher_no} 记在 {source.year} 年度，"
-                    f"不在提案声明的 {year} 年度")
-            touch(source)
+                errors.append(
+                    f"{prefix}：凭证 {voucher.voucher_no} 不在提案声明的期间 {single.code}")
+                continue
+            if declared_year is not None and source.year != declared_year:
+                errors.append(
+                    f"{prefix}：凭证 {voucher.voucher_no} 记在 {source.year} 年度，"
+                    f"不在提案声明的 {declared_year} 年度")
+                continue
+            src_lock_err = touch(source)
+            if src_lock_err:
+                errors.append(f"{prefix}：{src_lock_err}")
+                continue
             if voucher.status != "UNPOSTED":
-                raise ProposalInvalid(
-                    f"凭证 {voucher.voucher_no} 已记账，不能修改")
+                errors.append(f"{prefix}：凭证 {voucher.voucher_no} 已记账，不能修改")
+                continue
             if version_token(voucher.updated_at) != op.expected_version:
-                raise ProposalInvalid(
-                    f"凭证 {voucher.voucher_no} 的版本已变化，请重新查询后再提交")
-            subject_ids.update(int(e.subject_id) for e in voucher.entries)
-            # **不给就沿用原值**：只改金额的提案不该顺手清空备注。
-            # 要显式清空备注就传空串。
+                errors.append(
+                    f"{prefix}：凭证 {voucher.voucher_no} 的版本已变化，请重新查询后再提交")
+                continue
             if remark is None:
                 remark = voucher.remark or ""
             attachments = int(voucher.attachments or 0)
-            # 带辅助核算的分录**改不得**：执行时是「清空旧分录、插新分录」，
-            # 提案载荷里没有 aux_ref 这一项，改写等于把它悄悄抹掉。
-            if any((e.aux_ref or {}) for e in voucher.entries):
-                raise ProposalInvalid(
-                    f"凭证 {voucher.voucher_no} 的分录带辅助核算，AI 提案不能改它"
-                    "（改写会丢掉辅助核算）")
-            # 与 update_voucher 同一份「历史非末级分录」计数：预览与执行必须
-            # 用同一把尺，否则预览过得去、执行被拒（或反过来）。
+            aux_err = _resolve_update_aux(voucher.entries, entries, raw_entries)
+            if aux_err:
+                errors.append(f"{prefix}：{aux_err}")
+                continue
             legacy = Counter(
                 (e.subject_id, e.direction, money(e.amount))
                 for e in voucher.entries)
             try:
-                # 科目表按**目标期间**的年度校验（改日期跨年度时跟着新日期走）。
                 _validate_entries(db, book_id, entries, target.year,
                                   legacy_non_leaf=legacy)
             except ValueError as exc:
-                raise ProposalInvalid(str(exc)) from exc
+                errors.append(f"{prefix}：{exc}")
+                continue
+            subject_ids.update(int(e.subject_id) for e in voucher.entries)
             normalized = entries
 
+        subject_ids.update(e["subject_id"] for e in entries)
         operations.append({
             "action": op.action,
             "voucher_id": op.voucher_id,
@@ -629,30 +823,52 @@ def _freeze(db: Session, *, book_id: int, payload: ProposalIn) \
             "_attachments": int(attachments or 0),
         })
         timeline.append({
+            "action": op.action,
+            "index": idx,
             "period_id": target.id,
             "source_period_id": source.id if source is not None else None,
             "voucher_no": loaded_voucher.voucher_no if loaded_voucher is not None else None,
             "date": op.voucher_date,
         })
 
+    if errors:
+        raise ProposalInvalid(_format_batch_errors(errors))
+
     subjects = _subject_map(db, subject_ids)
     missing = sorted(subject_ids - set(subjects))
     if missing:
         raise ProposalInvalid(f"科目不存在：{missing}")
 
-    # **冻结、复验、执行三处用同一个顺序**：先移出/修改，后新增（``sorted``
-    # 稳定，同类之间保持提案原顺序）。新增拿的是「本期此刻最大号 + 1」，
-    # 若排在「把本期最后一张移走」之前，执行时会与 ``create_voucher`` 的
-    # 日期顺序判据打架 —— 而这份提案的终态其实完全合法。
-    timeline.sort(key=lambda event: event["source_period_id"] is None)
-
-    # 改完之后的号序/日期必须仍然同向（见 ``_assert_period_order``）。
-    _assert_period_order(db, timeline)
+    # **冻结模拟与执行用同一个顺序**：先删除/修改，后新增；新增按 (期间, 日期, 原序) 排号。
+    timeline.sort(key=lambda event: (
+        1 if event["action"] == "create_voucher" else 0,
+        event["period_id"] if event["action"] == "create_voucher" else 0,
+        event["date"] if event["action"] == "create_voucher" else date.min,
+        event["index"],
+    ))
+    order_warnings = _period_order_warnings(db, timeline)
 
     frozen: list[dict] = []
     dependency_vouchers = []
     for op in operations:
         voucher_id = op["voucher_id"]
+        if op["action"] == "delete_voucher":
+            voucher = op["_voucher"]
+            dependency_vouchers.append(voucher)
+            before = _snapshot(voucher, voucher.entries, subjects)
+            frozen.append({
+                "action": "delete_voucher",
+                "voucher_id": voucher_id,
+                "expected_version": op["expected_version"],
+                "before": before,
+                "after": None,
+                "period_id": op["_period_id"],
+                "period_code": op["_period_code"],
+                "source_period_id": op["_source_period_id"],
+                "released_invoice_record_ids": op["_released_invoice_ids"],
+                "released_bank_statement_row_ids": op["_released_bank_ids"],
+            })
+            continue
         if op["action"] == "create_voucher":
             before = None
             draft = _draft_voucher(
@@ -666,8 +882,6 @@ def _freeze(db: Session, *, book_id: int, payload: ProposalIn) \
             voucher = op["_voucher"]
             dependency_vouchers.append(voucher)
             before = _snapshot(voucher, voucher.entries, subjects)
-            # 改到别的期间时执行侧会**重发号**，冻结时不知道会是哪个号 ——
-            # 留空（与新增凭证同一个显示口径），别把源期间的旧号当成结果。
             cross_period = (op["_source_period_id"] is not None
                             and op["_source_period_id"] != op["_period_id"])
             draft = _draft_voucher(
@@ -684,8 +898,6 @@ def _freeze(db: Session, *, book_id: int, payload: ProposalIn) \
             "expected_version": op["expected_version"],
             "before": before,
             "after": after,
-            # 执行时校验「新增的凭证确实落在这张操作声明的期间」；
-            # 跨期修改要知道源期间才能判断执行侧会不会重发号。
             "period_id": op["_period_id"],
             "period_code": op["_period_code"],
             "source_period_id": op["_source_period_id"],
@@ -693,10 +905,27 @@ def _freeze(db: Session, *, book_id: int, payload: ProposalIn) \
 
     scope_periods = [{"id": p.id, "code": p.code, "ord": p.ord}
                      for p in sorted(periods.values(), key=lambda p: p.ord)]
-    dependencies = {
-        # 旧读法保留：单期提案（以及旧版部署）仍按 period 走。
+    years = sorted({int(p.year) for p in periods.values()})
+    scope_year = declared_year if declared_year is not None else (
+        years[0] if len(years) == 1 else None)
+    if single is not None:
+        period_code_label = single.code
+    elif scope_year is not None:
+        period_code_label = str(scope_year)
+    elif years:
+        period_code_label = f"{years[0]}~{years[-1]}"
+    else:
+        period_code_label = ""
+
+    scope_meta: dict[str, Any] = {"periods": scope_periods}
+    if scope_year is not None:
+        scope_meta["year"] = scope_year
+    else:
+        scope_meta["years"] = years
+
+    dependencies: dict[str, Any] = {
         "period": {"id": scope_periods[0]["id"], "code": scope_periods[0]["code"]},
-        "scope": {"year": year, "periods": scope_periods},
+        "scope": scope_meta,
         "subjects": {
             str(sid): {
                 "code": subject.code,
@@ -717,16 +946,23 @@ def _freeze(db: Session, *, book_id: int, payload: ProposalIn) \
             for voucher in dependency_vouchers
         },
     }
+    if order_warnings:
+        dependencies["order_warnings"] = order_warnings
+
     preview_digest = request_hash({
         "format_version": PROPOSAL_FORMAT_VERSION,
         "book_id": book_id,
-        "scope": {"year": year,
-                  "periods": [{"id": p["id"], "code": p["code"]}
-                              for p in scope_periods]},
+        "scope": {
+            **({"year": scope_year} if scope_year is not None else {"years": years}),
+            "periods": [{"id": p["id"], "code": p["code"]} for p in scope_periods],
+        },
         "operations": frozen,
         "dependencies": dependencies,
     })
-    return frozen, dependencies, preview_digest, {"single": single, "year": year}
+    return frozen, dependencies, preview_digest, {
+        "single": single, "year": scope_year, "years": years,
+        "period_code": period_code_label,
+    }
 
 
 # --------------------------------------------------------------------- 序列化
@@ -785,40 +1021,6 @@ def _proposal_periods(row: McpProposal) -> list[dict]:
     if row.period_id is not None:
         return [{"id": int(row.period_id), "code": row.period_code}]
     return []
-
-
-def _frozen_timeline(row: McpProposal) -> list[dict]:
-    """从冻结载荷还原「执行顺序」，供确认时按**当前库**重跑时序体检。
-
-    旧提案没有 ``period_id`` / ``source_period_id``，回落到行上的期间 ——
-    单期提案里修改的源期间就是目标期间。
-    """
-    timeline: list[dict] = []
-    for op in row.operations or []:
-        after = op.get("after") or {}
-        target = op.get("period_id") or row.period_id
-        if target is None or not after.get("voucher_date"):
-            continue
-        source = None
-        if op.get("action") == "update_voucher":
-            source = op.get("source_period_id") or target
-        timeline.append({
-            "period_id": int(target),
-            "source_period_id": int(source) if source is not None else None,
-            "voucher_no": (op.get("before") or {}).get("voucher_no"),
-            "date": date.fromisoformat(after["voucher_date"]),
-        })
-    # 与冻结、执行同一个顺序（见 ``_freeze`` 里的说明）。
-    timeline.sort(key=lambda event: event["source_period_id"] is None)
-    return timeline
-
-
-def _period_order_problem(db: Session, row: McpProposal) -> Optional[str]:
-    try:
-        _assert_period_order(db, _frozen_timeline(row))
-    except ProposalInvalid as exc:
-        return exc.message
-    return None
 
 
 def serialize(db: Session, row: McpProposal, *, validate: bool = False,
@@ -888,19 +1090,15 @@ def serialize(db: Session, row: McpProposal, *, validate: bool = False,
     total_results = len(row.result or [])
     result_rows = (row.result or [])[:operations_limit] \
         if operations_limit is not None else (row.result or [])
+    order_warnings = list((row.dependencies or {}).get("order_warnings") or [])
 
-    return {
+    out = {
         "id": row.id,
         "book_id": row.book_id,
         "book_name": book.name if book else "",
         "company_name": book.company_name if book else "",
         "period_code": row.period_code,
-        # 实际覆盖的期间（``YYYY-MM``，按先后排）。单月提案只有一个；
-        # 年度提案可能只涉及其中几个月 —— 审核页与 agent 都按它看范围。
         "periods": [p.get("code") for p in _proposal_periods(row) if p.get("code")],
-        # 提案格式：**1 = 首期凭证提案，2 = 第二阶段账务变更**。
-        # 「已执行」在两种格式下含义不同（未记账凭证 vs 已记账/已结转/已结账），
-        # 说错就是假话 —— 出参自带这个标记，调用方才分得清该怎么说。
         "format_version": int(row.format_version or 1),
         "action_family": action_family,
         "requires_password": requires_password,
@@ -910,8 +1108,6 @@ def serialize(db: Session, row: McpProposal, *, validate: bool = False,
         "can_confirm": bool(status == STATUS_PENDING and blocked is None),
         "blocked_reason": blocked,
         "preview_digest": row.preview_digest,
-        # 直接执行的提案**没有审核链接**：它没有等人确认，不需要用户点开
-        # 什么。给一个链接只会让人以为还有一步没做。
         "review_url": None if row.executed_directly else _review_url(
             row.id, row.book_id),
         "executed_directly": bool(row.executed_directly),
@@ -919,16 +1115,15 @@ def serialize(db: Session, row: McpProposal, *, validate: bool = False,
         "expires_at": _iso(row.expires_at),
         "reason": row.reason,
         "operations": operations,
-        # 被省略的动作/回执条数。MCP 出参只内联前若干条（审核页不限），
-        # 500 个动作的 before/after 不该整包塞进 agent 的上下文。
         "operations_truncated": total_operations - len(operations),
-        # 未执行时是空列表而不是 null：出参 schema 承诺「回执是一个列表」，
-        # 用 null 会让 MCP 的 outputSchema 校验直接失败。
         "result": result_rows,
         "result_truncated": total_results - len(result_rows),
         "error": row.error,
         "similar_proposals": _similar_proposals(db, row, now),
     }
+    if order_warnings:
+        out["order_warnings"] = order_warnings
+    return out
 
 
 # --------------------------------------------------------------------- 公开给 MCP
@@ -978,9 +1173,7 @@ def _create_proposal(principal: mcp_auth.McpPrincipal, payload: ProposalIn) -> d
         if db.get(Book, payload.book_id) is None:
             raise ProposalNotFound("账套不存在")
 
-        # **幂等先查**：同一把键重试要回**原来那张**提案。
-        # 冻结读的是当下的库 —— 两次之间账变了（多了一张凭证、期间被结账），
-        # 冻结就会 400，而幂等键的承诺是「同一把键 → 同一张提案」。
+        # **幂等先查**：同一把键重试要回**原来那张**提案，并按当前库实时校验状态。
         request_digest = _request_digest(payload)
         existing = db.scalar(select(McpProposal).where(
             McpProposal.source_token_id == principal.token_id,
@@ -989,13 +1182,12 @@ def _create_proposal(principal: mcp_auth.McpPrincipal, payload: ProposalIn) -> d
             if existing.request_digest != request_digest:
                 raise ProposalConflict(
                     "该幂等键已用于另一份内容不同的提案，请换一个键")
-            return serialize(db, existing, operations_limit=MAX_INLINE_OPERATIONS)
+            return serialize(db, existing, validate=True,
+                             operations_limit=MAX_INLINE_OPERATIONS)
 
         operations, dependencies, preview_digest, scope = _freeze(
             db, book_id=payload.book_id, payload=payload)
 
-        # 单月提案仍挂那一期的 period_id（旧读法、旧版部署都按它走）；
-        # 年度提案横跨多期，没有一个「所属期间」，两列都留给范围本身。
         single = scope["single"]
         row = McpProposal(
             id=secrets.token_urlsafe(24),
@@ -1004,7 +1196,7 @@ def _create_proposal(principal: mcp_auth.McpPrincipal, payload: ProposalIn) -> d
             source_token_id=principal.token_id,
             source_token_name=principal.token_name,
             period_id=single.id if single is not None else None,
-            period_code=single.code if single is not None else str(scope["year"]),
+            period_code=scope["period_code"],
             idempotency_key=payload.idempotency_key,
             request_digest=request_digest,
             format_version=PROPOSAL_FORMAT_VERSION,
@@ -1045,7 +1237,8 @@ def _create_proposal(principal: mcp_auth.McpPrincipal, payload: ProposalIn) -> d
             if existing.request_digest != request_digest:
                 raise ProposalConflict(
                     "该幂等键已用于另一份内容不同的提案，请换一个键")
-            return serialize(db, existing, operations_limit=MAX_INLINE_OPERATIONS)
+            return serialize(db, existing, validate=True,
+                             operations_limit=MAX_INLINE_OPERATIONS)
         db.refresh(row)
         return serialize(db, row, operations_limit=MAX_INLINE_OPERATIONS)
     finally:
@@ -1070,6 +1263,60 @@ def read_proposal(principal: mcp_auth.McpPrincipal, proposal_id: str) -> dict:
         db.close()
 
 
+def list_my_proposals(
+    principal: mcp_auth.McpPrincipal,
+    *,
+    book_id: Optional[int] = None,
+    status: Optional[str] = None,
+    limit: int = 20,
+) -> list[dict]:
+    """MCP 入口：列出本人近期提案摘要（按创建时间倒序，受当前账套授权过滤）。"""
+    limit = max(1, min(int(limit or 20), 50))
+    wanted_status = (status or "").strip().upper()
+    if wanted_status and wanted_status not in ("ALL", *PROPOSAL_STATUSES):
+        raise McpBadRequest(
+            f"status 只能是 ALL 或 {' / '.join(PROPOSAL_STATUSES)}（当前为 {status!r}）")
+
+    db = SessionLocal()
+    try:
+        accessible_ids = {book.id for book, _role in mcp_auth.accessible_books(db, principal)}
+        if book_id is not None:
+            if book_id not in accessible_ids:
+                raise McpForbiddenError("没有该账套的访问权限")
+            target_book_ids = [book_id]
+        else:
+            target_book_ids = sorted(accessible_ids)
+        if not target_book_ids:
+            return []
+
+        stmt = (
+            select(McpProposal)
+            .where(
+                McpProposal.owner_user_id == principal.user_id,
+                McpProposal.book_id.in_(target_book_ids),
+            )
+            .order_by(McpProposal.created_at.desc(), McpProposal.id.desc())
+            .limit(200)
+        )
+        rows = list(db.scalars(stmt).all())
+        now = _now()
+        items: list[dict] = []
+        for row in rows:
+            eff = _effective_status(row, now)
+            if wanted_status and wanted_status != "ALL" and eff != wanted_status:
+                continue
+            item = serialize(db, row, validate=(eff == STATUS_PENDING),
+                             operations_limit=0)
+            # 摘要条目补上动作总数，方便 agent 一眼知道有多大。
+            item["operation_count"] = len(row.operations or [])
+            items.append(item)
+            if len(items) >= limit:
+                break
+        return items
+    finally:
+        db.close()
+
+
 # --------------------------------------------------------------------- 依赖复验
 
 
@@ -1080,14 +1327,12 @@ def _lock_dependencies(db: Session, row: McpProposal) -> None:
 
         mcp_actions.lock_dependencies(db, row)
         return
-    # 年度提案横跨多期：按账套内先后锁住**每一个**涉及的期间。
+    # 提案可能横跨多期：按账套内先后锁住**每一个**涉及的期间。
     period_ids = sorted({int(p["id"]) for p in _proposal_periods(row)
                          if p.get("id") is not None})
     if period_ids:
         db.execute(select(Period.id).where(Period.id.in_(period_ids))
                    .order_by(Period.ord).with_for_update()).all()
-        # 锁完把期间刷成库里的现状：只加锁不刷新时，随后的复验读到的
-        # 还是 identity map 里的旧 ``locked``（与 ``mcp_actions`` 同一处理）。
         list(db.scalars(
             select(Period).where(Period.id.in_(period_ids)).order_by(Period.ord)
             .execution_options(populate_existing=True)).all())
@@ -1115,13 +1360,6 @@ def _freshness_problem(db: Session, row: McpProposal) -> Optional[str]:
         if period.locked:
             return f"{period.code} 已结账，不能按原预览保存"
 
-    # 「预览通过、确认之后把期间搞坏」的窗口在这里收口：冻结之后别的写入
-    # 可能在目标期间多落一张日期更晚的凭证（跨期移入的那张会排在最后，
-    # 号大日期早）。执行前必须按**当前库**重跑一次时序体检。
-    problem = _period_order_problem(db, row)
-    if problem:
-        return problem
-
     dependencies = row.dependencies or {}
     frozen_subjects = dependencies.get("subjects") or {}
     subject_ids = sorted(int(k) for k in frozen_subjects)
@@ -1138,17 +1376,19 @@ def _freshness_problem(db: Session, row: McpProposal) -> Optional[str]:
             return f"科目 {frozen.get('code')} 已变化或已停用"
 
     operations = row.operations or []
-    update_ids = [int(op["voucher_id"]) for op in operations
-                  if op.get("action") == "update_voucher"]
+    target_ids = [int(op["voucher_id"]) for op in operations
+                  if op.get("action") in ("update_voucher", "delete_voucher")
+                  and op.get("voucher_id") is not None]
     vouchers = {}
-    if update_ids:
+    if target_ids:
         vouchers = {
             v.id: v for v in db.scalars(
                 select(Voucher).options(selectinload(Voucher.entries))
-                .where(Voucher.id.in_(update_ids))).all()
+                .where(Voucher.id.in_(target_ids))).all()
         }
     for op in operations:
-        if op.get("action") != "update_voucher":
+        action = op.get("action")
+        if action not in ("update_voucher", "delete_voucher"):
             continue
         voucher = vouchers.get(int(op["voucher_id"]))
         if voucher is None or voucher.book_id != row.book_id:
@@ -1157,6 +1397,18 @@ def _freshness_problem(db: Session, row: McpProposal) -> Optional[str]:
             return f"凭证 {voucher.voucher_no} 已记账"
         if _snapshot(voucher, voucher.entries, subjects) != op.get("before"):
             return "原凭证内容已变化"
+        if action == "delete_voucher":
+            try:
+                del_preview = preview_delete_vouchers(db, row.book_id, [voucher.id])
+            except ValueError as exc:
+                return str(exc)
+            if not del_preview["deletable"]:
+                return del_preview["blocked_reason"] or "原凭证当前不能删除"
+            inv_ids = sorted(r["id"] for r in del_preview["invoice_records"])
+            bank_ids = sorted(r["id"] for r in del_preview["bank_statement_rows"])
+            if (inv_ids != list(op.get("released_invoice_record_ids") or [])
+                    or bank_ids != list(op.get("released_bank_statement_row_ids") or [])):
+                return f"凭证 {voucher.voucher_no} 关联的发票或银行流水已变化，请重新提交"
     return None
 
 
@@ -1205,20 +1457,12 @@ def execute_proposal(db: Session, *, proposal_id: str, book_id: int,
 
 def _execute(db: Session, *, proposal_id: str, book_id: int,
              user: SysUser, preview_digest: str) -> dict:
-    # 提案行 = 执行幂等边界：双击、两标签页、重试只有一个事务能推进状态。
-    #
-    # ``populate_existing=True`` 不是可选项：``api/mcp_proposals.py::_load_owned``
-    # 已经用 ``db.get`` 把这一行读进了**同一个 Session**（状态还是 PENDING），
-    # 而 ORM 默认**不覆盖**已加载实例的属性 —— 不加这个参数，``FOR UPDATE``
-    # 只是把行锁住，拿到的却仍是那个**陈旧的 PENDING**，第二个请求就会
-    # 再落一遍业务（与 ``core/deps.py`` 里失败计数的同一处道理）。
     row = db.scalar(select(McpProposal).where(McpProposal.id == proposal_id)
                     .with_for_update()
                     .execution_options(populate_existing=True))
     if row is None or row.book_id != book_id or row.owner_user_id != user.id:
         raise ProposalNotFound("提案不存在")
     if row.status == STATUS_APPLIED:
-        # 另一个请求已经成功：重新鉴权后返回**原回执**，不再调用业务服务。
         return serialize(db, row)
     if row.status != STATUS_PENDING:
         raise ProposalConflict(f"提案状态为 {row.status}，不能再确认")
@@ -1275,32 +1519,52 @@ def _execute(db: Session, *, proposal_id: str, book_id: int,
         }
     else:
         ops = row.operations or []
-        saved: list[tuple[int, dict, Voucher]] = []
+        saved: list[tuple[int, dict, Optional[Voucher]]] = []
+
+        def _exec_key(i: int):
+            op = ops[i]
+            act = op.get("action")
+            if act == "delete_voucher":
+                return (0, 0, "", i)
+            if act == "update_voucher":
+                return (1, 0, "", i)
+            after = op.get("after") or {}
+            return (2, int(op.get("period_id") or row.period_id or 0),
+                    str(after.get("voucher_date") or ""), i)
+
         try:
-            # **先移出、后新增**：顺序与冻结时的终态模拟（``_assert_period_order``）
-            # 对齐。新增拿的是「本期此刻最大号 + 1」，若照 AI 给的动作顺序先新增、
-            # 稍后才把本期最后一张移去别的月，新建那张日期更早却排在最大号后面，
-            # 会被 ``create_voucher`` 的日期顺序判据当场拒掉 —— 而这份提案的
-            # 终态完全合法。回执仍按提案原顺序（``saved`` 记下原下标再排回）。
-            for index in sorted(range(len(ops)),
-                                key=lambda i: ops[i]["action"] == "create_voucher"):
+            # **先删除、再修改、最后按 (期间, 日期, 原序) 新增**：
+            # 同批新增自动按日期升序发号，避免数组顺序造成假倒序；
+            # 未记账补录允许早于已有凭证日期（与导入一致），记账/结账前统一整理。
+            for index in sorted(range(len(ops)), key=_exec_key):
                 op = ops[index]
+                action = op["action"]
+                if action == "delete_voucher":
+                    voucher = db.get(Voucher, int(op["voucher_id"]))
+                    if voucher is None or voucher.book_id != book_id:
+                        raise ProposalStale("原凭证已被删除")
+                    if voucher.status != "UNPOSTED":
+                        raise ProposalStale(f"凭证 {voucher.voucher_no} 已记账，不能删除")
+                    delete_voucher(db, voucher, user, commit=False)
+                    saved.append((index, op, None))
+                    continue
+
                 after = op["after"]
                 entries = [{
                     "subject_id": int(entry["subject_id"]),
                     "direction": entry["direction"],
-                    "amount": entry["amount"],       # 两位小数字符串，money() 再量化
+                    "amount": entry["amount"],
                     "summary": entry.get("summary") or "",
-                    "aux_ref": {},
+                    "aux_ref": dict(entry.get("aux_ref") or {}),
                 } for entry in after["entries"]]
                 when = date.fromisoformat(after["voucher_date"])
 
-                if op["action"] == "create_voucher":
+                if action == "create_voucher":
                     voucher = create_voucher(
                         db, book_id=book_id, user=user, voucher_date=when,
                         entries=entries, remark=after.get("remark") or "",
                         attachments=int(after.get("attachments") or 0),
-                        source="MANUAL", commit=False, enforce_date_order=True)
+                        source="MANUAL", commit=False, enforce_date_order=False)
                     expected_period = op.get("period_id") or row.period_id
                     if voucher.period_id != expected_period:
                         raise ProposalStale("新增凭证落到了别的会计期间，已整批撤销")
@@ -1317,22 +1581,55 @@ def _execute(db: Session, *, proposal_id: str, book_id: int,
                 saved.append((index, op, voucher))
             saved.sort(key=lambda item: item[0])   # 回执按提案原顺序，不是执行顺序
 
-            # **flush 后从库回读**，与冻结的右栏逐字段比 —— 只排除自动分配的凭证号。
             db.flush()
         except ValueError as exc:
-            # 业务校验（借贷平衡、科目年度/末级、日期顺序等）在执行时才失败：
-            # 这是「冻结之后依赖变了」，按 STALE 处理并提示重提，不是 500。
             raise ProposalStale(f"执行时业务校验未通过：{exc}") from exc
-        # 快照要用的科目直接从冻结载荷取（与冻结时同一批 id，已经锁住）。
+
         subject_ids = {
             int(entry["subject_id"])
             for op in (row.operations or [])
-            for entry in op["after"]["entries"]
+            if op.get("after")
+            for entry in (op["after"].get("entries") or [])
         }
         subjects = _subject_map(db, subject_ids)
 
         results = []
+        vouchers_audit = []
         for _, op, voucher in saved:
+            if op["action"] == "delete_voucher":
+                vid = int(op["voucher_id"])
+                if db.get(Voucher, vid) is not None:
+                    raise ProposalStale("删除后凭证仍然存在，已整批撤销")
+                rec_ids = [int(i) for i in (op.get("released_invoice_record_ids") or [])]
+                bank_ids = [int(i) for i in (op.get("released_bank_statement_row_ids") or [])]
+                if rec_ids and db.scalars(select(InvoiceRecord.id).where(
+                        InvoiceRecord.id.in_(rec_ids),
+                        InvoiceRecord.voucher_id.is_not(None))).first() is not None:
+                    raise ProposalStale("删除后发票仍挂着凭证，已整批撤销")
+                if bank_ids and db.scalars(select(BankStatementRow.id).where(
+                        BankStatementRow.id.in_(bank_ids),
+                        or_(BankStatementRow.matched_voucher_id.is_not(None),
+                            BankStatementRow.matched_invoice_record_id.is_not(None))
+                )).first() is not None:
+                    raise ProposalStale("删除后对账流水仍被占用，已整批撤销")
+                before = op.get("before") or {}
+                results.append({
+                    "action": "delete_voucher",
+                    "voucher_id": vid,
+                    "voucher_no": before.get("voucher_no"),
+                    "voucher_date": before.get("voucher_date"),
+                    "debit": before.get("debit"),
+                    "credit": before.get("credit"),
+                    "deleted": True,
+                    "released_invoice_record_ids": rec_ids,
+                    "released_bank_statement_row_ids": bank_ids,
+                })
+                vouchers_audit.append({
+                    "id": vid, "voucher_no": before.get("voucher_no"),
+                    "deleted": True,
+                })
+                continue
+
             db.expire(voucher, ["entries"])
             real = _snapshot(voucher, voucher.entries, subjects)
             actual = real
@@ -1341,19 +1638,17 @@ def _execute(db: Session, *, proposal_id: str, book_id: int,
                     op.get("source_period_id") is not None
                     and op.get("period_id") is not None
                     and int(op["source_period_id"]) != int(op["period_id"])):
-                # 凭证号是「确认时按正常规则自动分配」的生成型字段，不算审批内容。
-                # 改日期跨月时执行侧会给这张凭证重发目标期的号，同理不比。
                 actual = {k: v for k, v in actual.items() if k != "voucher_no"}
                 expected = {k: v for k, v in expected.items() if k != "voucher_no"}
             if actual != expected:
                 raise ProposalStale("保存结果与已确认的预览不一致，已整批撤销")
             results.append(real)
+            vouchers_audit.append({"id": voucher.id, "voucher_no": voucher.voucher_no})
         log_after = {
             "proposal_id": row.id,
             "source_token_id": row.source_token_id,
             "source_token_name": row.source_token_name,
-            "vouchers": [{"id": v.id, "voucher_no": v.voucher_no}
-                         for _, _, v in saved],
+            "vouchers": vouchers_audit,
         }
 
     row.status = STATUS_APPLIED
@@ -1424,6 +1719,6 @@ __all__ = [
     "ProposalIn", "ProposalInvalid", "ProposalNotFound", "ProposalOperationIn",
     "ProposalRevoked", "ProposalStale",
     "MAX_ENTRIES", "MAX_OPERATIONS", "MAX_PAYLOAD_BYTES", "PROPOSAL_TTL_MINUTES",
-    "create_proposal", "execute_proposal", "read_proposal", "reject_proposal",
-    "serialize",
+    "create_proposal", "execute_proposal", "list_my_proposals",
+    "read_proposal", "reject_proposal", "serialize",
 ]

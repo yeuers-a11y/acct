@@ -393,7 +393,8 @@ function organizeView(op, done = false) {
   const beforeChanges = Array.isArray(before.changes) ? before.changes : []
   const afterChanges = Array.isArray(after.changes) ? after.changes : []
   const byId = new Map(afterChanges.map((item) => [String(item.voucher_id), item]))
-  const rows = capRows(beforeChanges.map((item) => {
+  // 整理提案（尤其超 2 个月需密码确认的）不硬截断为 6 行，确保审核人能看清全部改号对照。
+  const rows = beforeChanges.map((item) => {
     const mapped = byId.get(String(item.voucher_id)) || {}
     const changed = Boolean(mapped.changed ?? item.changed)
     return row(
@@ -401,7 +402,7 @@ function organizeView(op, done = false) {
       { label: cnDate(item.voucher_date), text: mapped.new_no || item.new_no },
       changed,
     )
-  }), '张凭证')
+  })
   const changedCount = Number(after.changed_count || 0)
   rows.push(row(
     { label: '改号张数', text: `本期共 ${beforeChanges.length} 张凭证` },
@@ -716,7 +717,12 @@ const SUMMARIES = {
     confirm: `确认给这 ${n} 张凭证反记账`,
     effect: `这 ${n} 张凭证会退回未记账`,
   }),
-  organize_vouchers: (n, op) => ({
+  organize_vouchers: (n, op) => (n > 1 ? {
+    title: `这次 AI 要整理 ${n} 个期间的凭证号`,
+    done: `已经整理了 ${n} 个期间的凭证号`,
+    confirm: `确认整理这 ${n} 个期间的凭证号`,
+    effect: `这 ${n} 个期间的凭证号会重新编号`,
+  } : {
     title: `这次 AI 要整理 ${periodOf(op)} 的凭证号`,
     done: `已经整理了 ${periodOf(op)} 的凭证号`,
     confirm: `确认整理 ${periodOf(op)} 的凭证号`,
@@ -742,6 +748,34 @@ const SUMMARIES = {
   }),
 }
 
+/** 统计某类动作实际影响的业务对象数量（如删凭证按凭证张数，而不是按 operation 条数）。 */
+function actionObjectCount(action, list) {
+  if (action === 'delete_voucher') {
+    return list.reduce((sum, op) => sum + (
+      (Array.isArray(op?.after?.deleted_voucher_ids) && op.after.deleted_voucher_ids.length)
+      || (Array.isArray(op?.before?.vouchers) && op.before.vouchers.length)
+      || 1
+    ), 0)
+  }
+  if (action === 'post_vouchers' || action === 'unpost_vouchers') {
+    return list.reduce((sum, op) => sum + (
+      (Array.isArray(op?.after?.changed_ids) && op.after.changed_ids.length)
+      || (Array.isArray(op?.before?.vouchers) && op.before.vouchers.length)
+      || 1
+    ), 0)
+  }
+  return list.length
+}
+
+const SHORT_PHRASE = {
+  create_subject: (n) => `新建 ${n} 个科目`,
+  rename_subject: (n) => `改名 ${n} 个科目`,
+  recode_subject: (n) => `改编码 ${n} 个科目`,
+  delete_subject: (n) => `删除 ${n} 个科目`,
+  post_vouchers: (n) => `记账 ${n} 张凭证`,
+  unpost_vouchers: (n) => `反记账 ${n} 张凭证`,
+}
+
 /**
  * 一份提案的摘要（页面标题、按钮文字、确认框里的那两行）。
  *
@@ -749,14 +783,29 @@ const SUMMARIES = {
  */
 export function actionSummary(proposal) {
   const ops = Array.isArray(proposal?.operations) ? proposal.operations : []
-  const counts = new Map()
+  const byAction = new Map()
   for (const op of ops) {
     const action = String(op?.action || '')
-    counts.set(action, (counts.get(action) || 0) + 1)
+    if (!byAction.has(action)) byAction.set(action, [])
+    byAction.get(action).push(op)
+  }
+  const applied = String(proposal?.status || '').toUpperCase() === 'APPLIED'
+  if (byAction.size > 1) {
+    const parts = [...byAction.entries()].map(([action, list]) => {
+      const n = actionObjectCount(action, list)
+      return SHORT_PHRASE[action] ? SHORT_PHRASE[action](n) : `${ACTION_LABELS[action] || action} ${n} 项`
+    })
+    const joined = parts.join('、')
+    return {
+      title: applied ? `已经完成：${joined}` : `这次 AI 要${joined}`,
+      confirm: `确认执行这 ${ops.length} 项改动`,
+      effect: `将按下面列出的内容执行（${joined}）`,
+    }
   }
   const first = ops[0] || {}
   const action = String(first.action || '')
-  const n = counts.get(action) || 0
+  const list = byAction.get(action) || []
+  const n = actionObjectCount(action, list)
   const build = SUMMARIES[action]
   if (!build) {
     return {
@@ -766,6 +815,5 @@ export function actionSummary(proposal) {
     }
   }
   const summary = build(n, first)
-  const applied = String(proposal?.status || '').toUpperCase() === 'APPLIED'
   return applied && summary.done ? { ...summary, title: summary.done } : summary
 }

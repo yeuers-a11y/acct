@@ -414,3 +414,87 @@ def test_提案工具走读上下文不提交业务事务():
         assert forbidden not in code, (
             f"提案工具里出现了 {forbidden} —— 提案要走领域层自己的事务，"
             "不能在只读的工具会话里写库")
+
+
+# ----------------------------------------------------------- 优化项回归用例
+
+
+def test_省略idempotency_key自动兜底生成(client, book, subjects, proposal_token):
+    """省略 idempotency_key 时服务端自动兜底生成，不再硬报缺参错误。"""
+    body = _payload(book, subjects)
+    body.pop("idempotency_key")
+    status, payload = call_tool(client, proposal_token, "propose_voucher_changes", body)
+    assert status == 200, status
+    assert "error" not in (payload or {}) or payload["error"] is None, payload
+    assert payload["proposal"]["id"]
+    assert payload["proposal"]["status"] == "PENDING"
+
+
+def test_不传proposal_id列出本人近期提案并按账套与状态过滤(
+        client, auth, admin_user, book, subjects, proposal_token, db):
+    """get_change_proposal 省略 proposal_id 时返回本人名下近期提案列表，并隔离其他用户。"""
+    _, p1 = call_tool(client, proposal_token, "propose_voucher_changes",
+                      _payload(book, subjects))
+    _, p2 = call_tool(client, proposal_token, "propose_voucher_changes",
+                      _payload(book, subjects))
+    id1, id2 = p1["proposal"]["id"], p2["proposal"]["id"]
+
+    status, listed = call_tool(client, proposal_token, "get_change_proposal", {
+        "book_id": book.id, "status": "PENDING", "limit": 10,
+    })
+    assert status == 200, status
+    assert "items" in listed
+    ids = [item["id"] for item in listed["items"]]
+    assert id1 in ids and id2 in ids
+
+    # 另一个用户即使有该账套权限也看不到别人的提案
+    from app.models import SysUser, UserBook
+
+    other = SysUser(username=f"listother_{uuid.uuid4().hex[:8]}", password_hash="x",
+                    real_name="别人2", active=True, is_admin=False)
+    db.add(other)
+    db.flush()
+    db.add(UserBook(user_id=other.id, book_id=book.id, role="OWNER"))
+    db.commit()
+    other_token = issue(client, auth, other.id, name="别人的列表 agent")
+    _, other_list = call_tool(client, other_token, "get_change_proposal",
+                              {"book_id": book.id})
+    assert other_list["items"] == []
+
+
+def test_入参校验失败返回友好中文路径不含英文链接(client, book, subjects, proposal_token):
+    """Pydantic ValidationError 应转成中文结构化错误，不把英文 pydantic URL 甩给 AI。"""
+    body = _payload(book, subjects)
+    body["operations"][0]["entries"][0]["direction"] = "SIDEWAYS"
+    status, payload = call_tool(client, proposal_token, "propose_voucher_changes", body)
+    assert status == 200, status
+    err = _error(payload)
+    assert err["code"] == "bad_request"
+    assert "errors.pydantic.dev" not in err["message"]
+    assert "入参校验未通过" in err["message"]
+    assert "operations[0].entries[0].direction" in err["message"], err["message"]
+
+
+def test_search_vouchers输出非空aux_ref(client, book, subjects, admin_user, proposal_token, db):
+    """search_vouchers 分录带非空 aux_ref 时原样返回，空时不冗余输出。"""
+    from datetime import date
+    from app.accounting.vouchers import create_voucher
+
+    create_voucher(
+        db, book_id=book.id, user=admin_user, voucher_date=date(2026, 3, 8),
+        entries=[
+            {"subject_id": subjects["1001"].id, "direction": "DEBIT",
+             "amount": "50.00", "summary": "带辅核", "aux_ref": {"project": "项目X"}},
+            {"subject_id": subjects["1002"].id, "direction": "CREDIT",
+             "amount": "50.00", "summary": "无辅核"},
+        ],
+        remark="辅核查证", commit=True,
+    )
+    status, res = call_tool(client, proposal_token, "search_vouchers", {
+        "book_id": book.id, "from_period": "2026-03", "to_period": "2026-03",
+        "include_entries": True,
+    })
+    assert status == 200, status
+    entries = res["items"][0]["entries"]
+    assert entries[0].get("aux_ref") == {"project": "项目X"}
+    assert "aux_ref" not in entries[1]

@@ -26,6 +26,7 @@
 **本模块刻意不写 ``from __future__ import annotations``**：MCP SDK 解析工具
 注解时用的是装饰器所在模块的全局命名空间，注解一旦变成字符串就解析不到。
 """
+import secrets
 from typing import Annotated, Any, Optional, Union
 
 from mcp.server.mcpserver import Context
@@ -37,85 +38,68 @@ from app.mcp.schemas import ProposalResult
 from app.mcp.tools.base import (BookId, add_proposal_tool, current_tool_context,
                                 envelope, mcp_tool, require_book)
 
-#: 「动作」的两种取值。**这是提案的载荷取值，不是写函数名** ——
-#: 提案领域层按它区分「新增一张」与「修改一张」。
+#: 「动作」的三种取值。**这是提案的载荷取值，不是写函数名** ——
+#: 提案领域层按它区分「新增一张」「修改一张」与「删除一张」。
 _ACTION_CREATE = "create_voucher"
 _ACTION_UPDATE = "update_voucher"
+_ACTION_DELETE = "delete_voucher"
 
-#: 幂等键的入参注解。**类型是「字符串或数字」。**
-#:
-#: **为什么不是纯字符串。** 客户端会把「能解析成数字的字符串」自动转成 JSON
-#: 数字 —— 金额那次事故的**同一个成因**。纯数字的键（时间戳、计数）到了服务端
-#: 就是 int；若这里只认字符串，那把键一路拒掉，而 agent 改不掉（它写的本来
-#: 就是数字）。服务端把它归一成字符串（``1735689600`` 与 ``"1735689600"`` 是
-#: **同一把键**），查重按归一后的键命中同一行；摘要只覆盖载荷内容，与本键运算
-#: 无关（所以「同一把键 + 同一份载荷」必得同一张提案）。
-#:
-#: **长度为什么不在这里管。** 联合类型上挂不了 ``min_length`` —— pydantic 会拿
-#: ``len(int)`` 去比，直接抛 TypeError（不是 ValidationError，SDK 那层接不住）。
-#: 长度仍由领域层那份 ``ProposalIn`` 兜着（1~128 字符），校验并没有丢。
-IdempotencyKey = Annotated[Union[str, int], Field(
-    description="幂等键。**同一个请求重试要用同一个键** —— "
+#: 幂等键的入参注解。**类型是「字符串或数字」，可选（省略时由服务端自动生成）。**
+IdempotencyKey = Annotated[Optional[Union[str, int]], Field(
+    description="幂等键（可选，不传时由服务端自动生成）。**同一个请求重试要用同一个键** —— "
                 "换键会被当成另一批业务（会真的落两次）。"
                 "写成字符串（如 \"voucher-20260308-001\"）；"
                 "纯数字的键服务端照样收，归一成同一把键。")]
 
 _DESC_PROPOSE = (
-    "提交一张**待人工审核**的凭证修改提案（新增未记账凭证 / 修改未记账凭证）。"
-    "**一份提案覆盖一个账套的一个会计年度**：给 year 就把这一年度里各个月的凭证"
-    "放进同一张提案（每张凭证按自己的 voucher_date 落期间）；只给 period_code "
-    "就是单个月。这样几十个月的历史批量改动不必拆成几十个审核链接。"
+    "提交一张**待人工审核**的凭证修改提案（新增未记账凭证 / 修改未记账凭证 / 删除未记账凭证，"
+    "三类动作可在同一份提案中合并提交）。"
+    "**不限制单月或单年**：year 与 period_code 均可省略，省略时每张凭证按自己的 "
+    "voucher_date（或原凭证所在期间）自动落期，**可直接跨年度批量提交**；"
+    "若显式传 year 或 period_code，则作为范围守卫限制所有动作必须落在该范围内。"
     "**提案只是提案**：返回时**尚未保存任何业务数据** —— 凭证、分录、"
     "凭证编号、发票与流水占用、科目余额**一个都没有变**，要到用户本人打开"
     "审核链接、复核密码确认之后才会落库。"
     "operations 是动作列表（最多 500 个，全部分录合计最多 5000 条），每个动作是一个对象："
-    f"action 取「{_ACTION_CREATE}」（新增一张）或「{_ACTION_UPDATE}」（修改一张"
-    "**未记账**凭证）；voucher_date 是凭证日期 YYYY-MM-DD，必须落在 year "
-    "（或 period_code）声明的范围内；entries 是分录数组，每条 "
-    "{subject_id, direction, amount, summary}，"
-    "subject_id 用 find_subjects（**only_leaf=true**）查到的**末级科目** id —— "
-    "父科目 id 会在执行时被拒；"
+    f"action 取「{_ACTION_CREATE}」（新增一张）、「{_ACTION_UPDATE}」（修改一张"
+    f"**未记账**凭证）或「{_ACTION_DELETE}」（删除一张**未记账**凭证）；"
+    f"「{_ACTION_CREATE}」和「{_ACTION_UPDATE}」必填 voucher_date（YYYY-MM-DD）与 "
+    "entries 数组，每条 {subject_id, direction, amount, summary, aux_ref?}，"
+    "subject_id 用 find_subjects（**only_leaf=true**）查到的**末级科目** id；"
     "direction 取 DEBIT（借）或 CREDIT（贷），amount 是**金额**"
-    "（如 1200.00；写成字符串或数字都行，服务端一律归一成两位小数的字符串；"
-    "最多两位小数，超过两位小数的写法会被拒，不会被静默改数；"
+    "（如 1200.00；字符串或数字都行，服务端一律归一成两位小数字符串；最多两位小数，"
     "不收千分位、货币符号与单位；单笔绝对值不超过 9999999999999.99 元）；"
-    "summary 是这条分录的摘要；"
-    "**remark 不给就沿用原值**（修改时），要显式清空备注才传空串 —— "
-    "只改金额的提案不该顺手抹掉原来的备注；"
-    f"「{_ACTION_UPDATE}」另外必须带 voucher_id（要改的那张凭证 id）与 "
-    "expected_version（那张凭证当前的 version 值，来自 search_vouchers 返回的 "
-    "version 字段 —— 不带或带旧值都会被拒，**不会**按当前值重新解释）。"
+    "summary 是摘要；aux_ref 是可选辅助核算字典（修改带辅助核算的凭证时不传会尝试自动继承原值，"
+    "也可显式传回）；**remark 不给就沿用原值**（修改时），要显式清空才传空串；"
+    f"「{_ACTION_UPDATE}」另需 voucher_id 与 expected_version；"
+    f"「{_ACTION_DELETE}」只需 voucher_id 与 expected_version（不要传 voucher_date/entries/remark）。"
+    "expected_version 来自 search_vouchers 返回的 version 或 unpost_vouchers 回执里的 version。"
     "不允许出现这些字段以外的任何字段。"
+    "**历史补录与同批排序**：同批新增多张凭证会自动按日期升序发号；补录早于本期已有凭证日期的"
+    "未记账凭证直接放行，并在 notes / order_warnings 里提示确认后记账/结账前执行 organize_vouchers 整理号序。"
     "reason 是你给出的变更依据（**你自己的说明，不是系统校验结论**）。"
-    "idempotency_key 是幂等键：**同一个请求重试要用同一个键**，"
-    "返回的是同一张提案；换键会被当成另一批业务（那就会真的落两次）。"
-    "返回里 review_url 是给用户打开的审核链接（只定位，不授权），"
-    "status 是提案状态，can_confirm 说明此刻能不能确认，"
-    "periods 是这张提案实际涉及的期间，"
-    "operations[].before/after 是原值与拟保存值的对照快照"
-    "（动作多时这里只内联前 50 条，operations_truncated 写明省掉几条，"
-    "完整对照在审核页里）。"
-    "修改动作把日期改到另一个月时，凭证号由系统按**目标期间**重新发号，"
-    "所以 after 里这张的 voucher_no 是 null —— 那不是「号被清空」。"
-    "提案**有效期 30 分钟**（从创建起算，过期时刻在 expires_at 里）："
-    "过期后确认会被拒，要重新提交就**换一把 idempotency_key** —— "
-    "同一把键拿回的是同一张已过期的提案（同一把键配不同内容会被直接拒）。"
+    "idempotency_key 是可选幂等键：**同一个请求重试要用同一个键**，返回同一张提案；"
+    "若原提案已过期/失效/驳回，要重新提交请**换一把新键**。"
+    "返回里 review_url 是审核链接（只定位，不授权），status 是提案状态，can_confirm 说明此刻能不能确认，"
+    "periods 是实际涉及的期间，operations[].before/after 是原值与拟保存值对照快照"
+    "（超过 50 条时内联前 50 条，完整对照在审核页里）。"
+    "跨月修改日期时按目标期间重新发号，after.voucher_no 为 null。"
+    "提案**有效期 30 分钟**（expires_at）。"
     "**确认后保存的是未记账凭证 —— 那不等于已记账，也不会触发任何付款。**"
-    "**已记账（POSTED）的凭证不能修改**：提交时服务端就会用 bad_request 挡下并"
-    "指明是哪一张。要改它，先走 propose_accounting_changes 的 unpost_vouchers "
-    "反记账，再按重新查到的 version 提交修改 —— 别指望传一个旧 version 就能改。"
+    "**已记账（POSTED）的凭证不能修改或删除**：先走 propose_accounting_changes 的 "
+    "unpost_vouchers 反记账（回执直接返回最新 version），再提交修改/删除。"
 )
 
 _DESC_GET = (
-    "查一张提案现在的状态：提案还在不在、能不能确认、有没有被驳回或失效、"
-    "执行回执是什么。"
-    "提案号来自 propose_voucher_changes 或 propose_accounting_changes 的返回值；"
-    "**只能查本令牌来源的提案**，别人的提案一律查不到。"
+    "查提案的状态与回执，或列出本人近期提案。"
+    "传 proposal_id 时查单张提案详情（包含状态、能不能确认、阻塞原因与执行回执）；"
+    "不传 proposal_id 时按创建时间倒序列出本人近期提案摘要（可按 book_id、status 如 PENDING/APPLIED 筛选）。"
+    "**只能查本人名下的提案（受当前账套授权约束）**，别人的提案一律查不到。"
     "回执里要分清两件事：**还没执行**（PENDING，业务数据**未变**；"
     "REJECTED / STALE / EXPIRED / REVOKED 也是没执行）与**已经执行**"
     "（APPLIED）。已执行还要再分两种：**executed_directly=true** 是 AI 按"
     "服务端规则直接执行的，**业务数据已经变了**（不需要人确认）；"
-    "executed_directly=false 是本人复核密码后执行的 —— 第一期保存的是"
+    "executed_directly=false 是本人复核密码后执行的 —— 首期保存的是"
     "**未记账**凭证（**不等于已记账**），第二期是记账、结转、结账这类动作，"
     "**已经记账、已经结转、已经结账**。"
     "同一请求重试请用**同一个 idempotency_key**，不要换键重造一批。"
@@ -146,30 +130,40 @@ def _notes(proposal: dict) -> list[str]:
 
     1. 这张提案**执行了没有**（PENDING 才是「业务数据还没变」）；
     2. 确认后保存的是**未记账**凭证，不等于已记账；
-    3. 重试要用**同一个**幂等键。
+    3. 重试要用**同一个**幂等键（已过期/驳回/失效则必须换新键重提）。
     """
     status = str(proposal.get("status") or "")
-    # notes[0] 按状态说：一张**已经执行**的提案再说「尚未保存任何业务数据」，
-    # 跟下一条「业务数据已保存」自相矛盾。
     if status == "PENDING":
-        notes = [
-            "这是一张**待人工审核的提案**：**尚未保存任何业务数据** —— "
-            "凭证、分录、凭证编号、占用与余额全都还是原样。",
-            "请把 review_url 交给用户，由**令牌绑定的本人**登录后打开、"
-            "左右对照原值与拟保存值、复核密码后确认；"
-            "确认后保存为**未记账**凭证（**不等于已记账**，也不会触发付款）。",
-        ]
+        if proposal.get("can_confirm") is False and proposal.get("blocked_reason"):
+            notes = [
+                f"这张待审提案当前**不可确认**（{proposal['blocked_reason']}），"
+                "尚未保存任何业务数据。请解决阻塞原因后换一把新的 idempotency_key 重新提交。",
+            ]
+        else:
+            notes = [
+                "这是一张**待人工审核的提案**：**尚未保存任何业务数据** —— "
+                "凭证、分录、凭证编号、占用与余额全都还是原样。",
+                "请把 review_url 交给用户，由**令牌绑定的本人**登录后打开、"
+                "左右对照原值与拟保存值、复核密码后确认；"
+                "确认后保存为**未记账**凭证（**不等于已记账**，也不会触发付款）。",
+            ]
     elif status == "APPLIED":
         notes = [
             "这张提案**已经执行**：业务数据已保存为**未记账**凭证"
             "（**仍未记账**），result 里是实际保存的凭证快照。",
         ]
     elif status == "REJECTED":
-        notes = ["这张提案**已被本人驳回**，业务数据未变。"]
+        notes = [
+            "这张提案**已被本人驳回**，不可确认，业务数据未变。"
+            "若要重新提交，请更换一个新的 idempotency_key。",
+        ]
     else:
         notes = [
-            f"这张提案当前状态是 {status or '未知'}，**不可执行**，业务数据未变。",
+            f"这张提案当前状态是 {status or '未知'}，**不可执行**，业务数据未变。"
+            "若要重新提交，请更换一个新的 idempotency_key（不要把这张失效链接再发给用户）。",
         ]
+    for warning in (proposal.get("order_warnings") or []):
+        notes.append(f"号序提醒：{warning}")
     notes.append(
         "同一个请求重试请**用同一个 idempotency_key**：它会返回同一张提案；"
         "换键会被当成另一批业务（会真的落两次）。")
@@ -191,32 +185,28 @@ def _notes(proposal: dict) -> list[str]:
 def propose_voucher_changes(
     ctx: Context,
     book_id: BookId,
-    idempotency_key: IdempotencyKey,
     operations: Annotated[list[dict[str, Any]], Field(
         description=("动作列表（最多 500 个）。每个动作是一个对象："
-                     f"action 取「{_ACTION_CREATE}」（新增一张）或"
-                     f"「{_ACTION_UPDATE}」（修改一张未记账凭证）；"
-                     "voucher_date 是 YYYY-MM-DD；"
-                     "entries 是分录数组，每条 {subject_id, direction, amount, summary}"
-                     "（direction 取 DEBIT/CREDIT，amount 是金额，字符串或数字"
-                     "都行，服务端归一成两位小数的字符串）；"
-                     "**remark 不给就沿用原值**（修改时），"
-                     "要显式清空备注才传空串 —— "
-                     "只改金额的提案不该顺手抹掉原来的备注；"
-                     f"「{_ACTION_UPDATE}」另需 voucher_id 与 expected_version。"),
+                     f"action 取「{_ACTION_CREATE}」（新增一张）、「{_ACTION_UPDATE}」（修改一张未记账凭证）"
+                     f"或「{_ACTION_DELETE}」（删除一张未记账凭证）；"
+                     "新增/修改需 voucher_date（YYYY-MM-DD）与 entries 数组 "
+                     "{subject_id, direction, amount, summary, aux_ref?}"
+                     "（direction 取 DEBIT/CREDIT，amount 是金额，字符串或数字都行，"
+                     "服务端归一成两位小数的字符串）；"
+                     "**remark 不给就沿用原值**（修改时），要显式清空才传空串；"
+                     f"「{_ACTION_UPDATE}」与「{_ACTION_DELETE}」另需 voucher_id 与 expected_version。"),
         max_length=500)],
     reason: Annotated[str, Field(
         description="变更依据（**你提供的说明，不是系统校验结论**）。",
         min_length=1, max_length=500)],
+    idempotency_key: IdempotencyKey = None,
     year: Annotated[Optional[int], Field(
-        description="会计年度（如 2026）。给出它时，一份提案可以包含这一年度"
-                    "任何一个月的凭证 —— 每张凭证按 voucher_date 落各自的期间。"
-                    "与 period_code 至少给一个。",
+        description="会计年度（可选，如 2026）。不传时按每张凭证日期自动落期，可跨年度批量提交；"
+                    "显式给出时作为范围守卫，限制所有动作必须落在该年度内。",
         ge=1900, le=9999)] = None,
     period_code: Annotated[Optional[str], Field(
-        description="单个月，格式 YYYY-MM（如 2026-11）。只用它时提案只包含"
-                    "这一期；同时给 year 时这一期必须属于该年度。"
-                    "与 year 至少给一个（给 year 才能跨月批量）。",
+        description="单个月（可选，格式 YYYY-MM，如 2026-11）。不传时按每张凭证日期自动落期；"
+                    "显式给出时限制所有动作只覆盖这一个月。",
         min_length=4, max_length=7)] = None,
 ) -> ProposalResult:
     """提交一张待人工审核的凭证修改提案。
@@ -224,21 +214,16 @@ def propose_voucher_changes(
     对外说明见装饰器上的 ``_DESC_PROPOSE``（它才是发布给 agent 的那一份）。
     """
     tc = current_tool_context(ctx)
-    # 账套可见性先挡一道：与其它工具同一句文案（「没有该账套的访问权限」）。
-    # **这只是前置快筛** —— 写角色、归档授权、期间可写性、版本一致性由
-    # 领域层在自己的会话里重新判定，那一份才是权威的。
     require_book(tc, book_id)
-    # 令牌能力位（fail-closed 前置筛）：吊销 / 轮换宽限期 / 未开启提案能力的
-    # 密钥在链路最前面就被挡住。判据只有 ``require_propose_capability`` 一份。
     require_propose_capability(tc.db, tc.principal)
     api = _proposal_api()
+    key = (str(idempotency_key) if idempotency_key is not None
+           else f"auto-{secrets.token_urlsafe(12)}")
     payload = api.ProposalIn(
         book_id=book_id,
         year=year,
         period_code=period_code,
-        # 数字形态的键归一成字符串 —— 归一在查重之前，``1735689600`` 与
-        # ``"1735689600"`` 是同一把键（摘要只覆盖载荷，不看键）。
-        idempotency_key=str(idempotency_key),
+        idempotency_key=key,
         reason=reason,
         operations=operations,
     )
@@ -251,19 +236,37 @@ def propose_voucher_changes(
 @mcp_tool(name="get_change_proposal", description=_DESC_GET)
 def get_change_proposal(
     ctx: Context,
-    proposal_id: Annotated[str, Field(
-        description="提案号（propose_voucher_changes 返回的那一串）。",
-        min_length=1, max_length=128)],
+    proposal_id: Annotated[Optional[str], Field(
+        description="提案号（propose_voucher_changes / propose_accounting_changes 返回的那一串）。"
+                    "不传时改为列出本人近期提案摘要。",
+        min_length=1, max_length=128)] = None,
+    book_id: Annotated[Optional[int], Field(
+        description="仅列表查询时生效：按账套 id 筛选（不传则查本人有权限的全部账套）。",
+        gt=0)] = None,
+    status: Annotated[Optional[str], Field(
+        description="仅列表查询时生效：按状态筛选（PENDING / APPLIED / REJECTED / STALE / EXPIRED / REVOKED / ALL）。")] = None,
+    limit: Annotated[int, Field(
+        description="仅列表查询时生效：最多返回多少条（默认 20，上限 50）。",
+        ge=1, le=50)] = 20,
 ) -> ProposalResult:
-    """查一张提案的状态与回执。
+    """查单张提案状态与回执，或列出本人近期提案摘要。
 
     对外说明见装饰器上的 ``_DESC_GET``（它才是发布给 agent 的那一份）。
     """
     tc = current_tool_context(ctx)
     api = _proposal_api()
-    proposal = api.read_proposal(tc.principal, proposal_id)
-    return envelope(ProposalResult, caliber="proposal",
-                    notes=_notes_for(proposal), proposal=proposal)
+    if proposal_id:
+        proposal = api.read_proposal(tc.principal, proposal_id)
+        return envelope(ProposalResult, caliber="proposal",
+                        notes=_notes_for(proposal), proposal=proposal)
+    items = api.list_my_proposals(
+        tc.principal, book_id=book_id, status=status, limit=limit)
+    tc.count(len(items))
+    notes = [
+        f"共返回 {len(items)} 条本人近期提案摘要（按创建时间倒序）。"
+        "要看单张提案的完整前后对照与执行回执，请带 proposal_id 再调一次本工具。",
+    ]
+    return envelope(ProposalResult, caliber="proposal", notes=notes, items=items)
 
 
 _DESC_ACCOUNTING = (
@@ -276,15 +279,17 @@ _DESC_ACCOUNTING = (
     "需要身份验证的动作（删除凭证、有余额的科目改名、距今超过 2 个月的整理）"
     "只生成一张待审提案，**业务数据一个数都没变**，返回 status=PENDING 与 "
     "review_url，要令牌绑定的本人登录复核密码确认后才落库。"
-    "operations 是动作列表，**一份只能包含一种动作族**，每个动作是一个对象："
+    "operations 是动作列表（最多 20 个），**一份只能包含一种动作族**，每个动作是一个对象："
     "delete_voucher（voucher_ids）、"
     "create_subject（year, code, name, category, direction, parent_id, carry_forward；"
     "**category 五选一**：ASSET / LIABILITY / EQUITY / COST / PROFIT，"
     "direction 取 DEBIT（借）或 CREDIT（贷））、"
     "rename_subject / recode_subject / delete_subject（year, subject_id，改名带 name，"
     "改编码带 code；**code 写成字符串或数字都行**，服务端一律归一成字符串）、"
-    "post_vouchers / unpost_vouchers（voucher_ids）、"
-    "organize_vouchers（period_code，单期；strategy 取 SORT_DATE 或 RENUM）、"
+    "post_vouchers / unpost_vouchers（voucher_ids；**执行回执里的 vouchers[] 会直接返回最新 version**，"
+    "反记账后可直接拿去修改凭证，不必再查一次 search_vouchers）、"
+    "organize_vouchers（period_code；strategy 取 SORT_DATE 或 RENUM；"
+    "**支持在同一份提案里传多个不同 period_code 批量整理**，含超 2 个月期间时只需一次确认）、"
     "carry_forward_profit（period_code）、"
     "close_period（period_code, auto_post；**auto_post=true 会把该期及其之前"
     "所有未结账期间的未记账凭证先记上账再结账**）、unclose_period（period_code）。"
@@ -294,7 +299,7 @@ _DESC_ACCOUNTING = (
     "有余额的科目改名、与当前月份相差超过 2 个月的整理需要密码；改编码有余额或"
     "本年有已记账凭证时直接禁止（密码不能覆盖）；其余动作免密码、**直接执行**。"
     "**执行的是服务端冻结的预览，不是这份原始入参。**"
-    "idempotency_key 是幂等键：同一个请求重试要用同一个键。"
+    "idempotency_key 是可选幂等键：同一个请求重试要用同一个键。"
 )
 
 
@@ -307,20 +312,30 @@ def _notes_accounting(proposal: dict) -> list[str]:
             "同一个请求重试请用同一个 idempotency_key（拿到的是同一份回执，"
             "不会执行第二次）。",
         ]
-    # notes[0] 按状态说：已经执行的提案不能说「尚未保存任何业务数据」。
     if status == "PENDING":
-        # PENDING 必然是要密码的：免身份验证的动作当场就执行了，不会留待审。
-        notes = [
-            "这是一张**待人工审核的账务变更提案**：尚未保存任何业务数据。",
-            "请把 review_url 交给用户本人登录后审核、复核当前密码后确认；"
-            "确认后才会落库。",
-        ]
+        if proposal.get("can_confirm") is False and proposal.get("blocked_reason"):
+            notes = [
+                f"这张待审账务变更提案当前**不可确认**（{proposal['blocked_reason']}），"
+                "尚未保存任何业务数据。请更换新的 idempotency_key 重新提交。",
+            ]
+        else:
+            notes = [
+                "这是一张**待人工审核的账务变更提案**：尚未保存任何业务数据。",
+                "请把 review_url 交给用户本人登录后审核、复核当前密码后确认；"
+                "确认后才会落库。",
+            ]
     elif status == "APPLIED":
         notes = ["这张提案已经执行，result 里是逐动作的实际回执。"]
     elif status == "REJECTED":
-        notes = ["这张提案已被本人驳回，业务数据未变。"]
+        notes = [
+            "这张提案已被本人驳回，不可确认，业务数据未变。"
+            "若要重新提交，请更换一个新的 idempotency_key。",
+        ]
     else:
-        notes = [f"这张提案当前状态是 {status or '未知'}，不可执行，业务数据未变。"]
+        notes = [
+            f"这张提案当前状态是 {status or '未知'}，不可执行，业务数据未变。"
+            "若要重新提交，请更换一个新的 idempotency_key（不要把这张失效链接再发给用户）。",
+        ]
     notes.append("同一个请求重试请用同一个 idempotency_key。")
     return notes
 
@@ -340,16 +355,16 @@ def _notes_for(proposal: dict) -> list[str]:
 def propose_accounting_changes(
     ctx: Context,
     book_id: BookId,
-    idempotency_key: IdempotencyKey,
     operations: Annotated[list[dict[str, Any]], Field(
         description=("动作列表（最多 20 个，且只能同属一个动作族）。"
                      "每个动作的 action 见工具说明；科目动作显式给 year，"
-                     "整理/结转/结账/反结账显式给 period_code。"
+                     "整理/结转/结账/反结账显式给 period_code（整理支持多期间批量）。"
                      "科目编码 code 写成字符串或数字都行，服务端归一成字符串。"),
         min_length=1, max_length=20)],
     reason: Annotated[str, Field(
         description="变更依据（你提供的说明，不是系统校验结论）。",
         min_length=1, max_length=500)],
+    idempotency_key: IdempotencyKey = None,
 ) -> ProposalResult:
     """提交一笔账务变更。
 
@@ -360,10 +375,11 @@ def propose_accounting_changes(
     require_book(tc, book_id)
     require_accounting_propose_capability(tc.db, tc.principal)
     api = _accounting_api()
+    key = (str(idempotency_key) if idempotency_key is not None
+           else f"auto-{secrets.token_urlsafe(12)}")
     payload = api.AccountingProposalIn(
         book_id=book_id,
-        # 数字形态的键归一成字符串（同一个客户端每次转法一样 ⇒ 同一把键）。
-        idempotency_key=str(idempotency_key),
+        idempotency_key=key,
         reason=reason,
         operations=operations,
     )

@@ -296,13 +296,31 @@ await t('记账：每张凭证的号、日期、金额与当前状态在左，�
   assert.match(row.right.text, /确认后：已记账/)
 })
 
-await t('整理：逐张旧号→新号，并给出改号张数', () => {
+await t('整理：逐张旧号→新号，全部展示不截断，并给出改号张数', () => {
   const view = plainAction(organizeOp())
   const row = view.rows[0]
   assert.equal(row.left.text, '记02')
   assert.equal(row.right.text, '记0002')
   const count = view.rows.find((r) => r.left.label === '改号张数')
   assert.match(count.right.text, /有 1 张的号码会变/)
+
+  // 超过 6 条改号明细时不再被 6 条上限截断（确认人必须看到全量改号）
+  const manyChanges = Array.from({ length: 10 }, (_, i) => ({
+    voucher_id: i + 1,
+    old_no: `记${String(i + 1).padStart(2, '0')}`,
+    new_no: `记${String(i + 1).padStart(4, '0')}`,
+    voucher_date: `2026-11-${String(i + 1).padStart(2, '0')}`,
+    status: 'UNPOSTED',
+    source: 'MANUAL',
+    changed: true,
+  }))
+  const bigView = plainAction({
+    action: 'organize_vouchers',
+    before: { period_id: 3, period: '2026-11', changes: manyChanges, gaps: [] },
+    after: { period_id: 3, period: '2026-11', strategy: 'SORT_DATE', changes: manyChanges, changed_count: 10 },
+  })
+  const mappingRows = bigView.rows.filter((r) => r.left.text && r.right.text && r.left.label !== '改号张数')
+  assert.equal(mappingRows.length, 10, '整理明细不该被截断在 6 条')
 })
 
 await t('结转损益：新分录与金额在右栏，旧结转凭证在左栏', () => {
@@ -380,10 +398,37 @@ await t('不认识的动作：列出并禁确认', () => {
   assert.equal(view.rows.length, 0)
 })
 
-await t('摘要：按钮与确认框说的是「要做什么」', () => {
+await t('摘要：按钮与确认框说的是「要做什么」（含多张删凭证/混合科目/多期间整理）', () => {
   const s = actionSummary(proposal())
   assert.match(s.title, /删除 1 张凭证/)
   assert.match(s.confirm, /确认删除这 1 张凭证/)
+
+  // 单个 delete_voucher 动作包含 3 张凭证：标题与按钮应统计 3 张，不能错算成 1 张
+  const multiDel = deleteOp()
+  multiDel.after.deleted_voucher_ids = [88, 89, 90]
+  const sm = actionSummary(proposal({ operations: [multiDel] }))
+  assert.match(sm.title, /删除 3 张凭证/)
+  assert.match(sm.confirm, /确认删除这 3 张凭证/)
+
+  // 混合 SUBJECT 动作（新建 + 改名）：列出所有动作类型而不是只报第一个
+  const mixedSub = actionSummary(proposal({
+    action_family: 'SUBJECT',
+    operations: [createSubjectOp(), renameOp()],
+  }))
+  assert.match(mixedSub.title, /新建 1 个科目/)
+  assert.match(mixedSub.title, /改名 1 个科目/)
+  assert.match(mixedSub.confirm, /确认执行这 2 项改动/)
+
+  // 多期间整理凭证号
+  const org2 = organizeOp()
+  org2.before.period = '2026-12'
+  org2.after.period = '2026-12'
+  const multiOrg = actionSummary(proposal({
+    action_family: 'ORGANIZE',
+    operations: [organizeOp(), org2],
+  }))
+  assert.match(multiOrg.title, /整理 2 个期间的凭证号/)
+
   const c = actionSummary(proposal({ operations: [closeOp()], action_family: 'PERIOD_STATUS' }))
   assert.match(c.title, /结账 2026年11月/, '期间在标题里也要按年月说，不能露 2026-11')
 })
@@ -578,6 +623,14 @@ await t('「重新加载」在没核实到时也得出现，并且点了有反�
     '没核实到时没有「重新加载」这颗按钮 —— 提示让人点一个不存在的东西')
   assert.match(VIEW, /v-if="loadError && proposal"/,
     '页面已有提案时，重新加载失败是静默的 —— 点了跟没点一样')
+})
+
+await t('审核页体验优化：输错密码不关弹窗、底部吸底错误条、筛选工具栏与跳账套入口', () => {
+  assert.match(VIEW, /onConfirmOpened/, '确认弹窗打开后应自动聚焦密码框')
+  assert.match(VIEW, /confirmError/, '确认弹窗内应显示密码错误并保持弹窗打开')
+  assert.match(VIEW, /class="footer-alert"/, '底部操作条应展示关键错误/失效提醒')
+  assert.match(VIEW, /review-toolbar/, '多凭证提案应具备筛选/只看变动/折叠工具栏')
+  assert.match(VIEW, /goToBookVouchers/, '确认完成后应提供一键跳往该账套凭证列表的按钮')
 })
 
 console.log('== 确认之后的缓存作废与跨标签页 ==')

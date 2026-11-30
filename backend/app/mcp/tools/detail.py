@@ -1328,7 +1328,7 @@ def search_vouchers(
                 if match_only and not _entry_matches(entry, voucher):
                     continue
                 subject = subject_of.get(entry.subject_id)
-                entry_items.append({
+                entry_row = {
                     # 提案的 entries 要的是 **subject_id**（科目编码还要另查
                     # find_subjects 才能换到 id）—— 一并给出去，改一张凭证
                     # 才不用来回查两遍。
@@ -1340,7 +1340,10 @@ def search_vouchers(
                     "summary": entry.summary or "",
                     # 对方（同一张凭证里方向相反的那些分录）里有没有现金类科目。
                     "counterparty_cash": _counterparty_cash(entry, entries, subject_of),
-                })
+                }
+                if entry.aux_ref:
+                    entry_row["aux_ref"] = dict(entry.aux_ref)
+                entry_items.append(entry_row)
         items.append({
             "voucher_id": voucher.id,
             "voucher_no": voucher.voucher_no,

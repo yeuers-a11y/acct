@@ -397,6 +397,16 @@ class VoucherEntryRow(_Row):
                     "false 只说明对方不是现金类 —— 可能是负债类（只计提）、"
                     "损益类（内部抵消，**不是付款依据**）或权益类（结转），"
                     "不能读成「没付」，也不能读成「计提了还没付」")
+    aux_ref: Optional[dict[str, Any]] = Field(
+        default=None,
+        description="辅助核算引用（无辅助核算时不输出）；修改带辅助核算的凭证时可原样带回")
+
+    @model_serializer(mode="wrap")
+    def _omit_empty_aux(self, handler):
+        data = handler(self)
+        if not data.get("aux_ref"):
+            data.pop("aux_ref", None)
+        return data
 
 
 class VoucherRow(_Row):
@@ -780,17 +790,41 @@ class ProposalView(_Row):
         default=None, description="提案自身的结构化错误（未出错时为 null）")
     similar_proposals: list[dict[str, Any]] = Field(
         default_factory=list, description="同账套内容相近的其它提案摘要（供用户分辨，不自动合并）")
+    order_warnings: list[str] = Field(
+        default_factory=list,
+        description="日期倒序提醒（存在补录更早日期凭证时出现，提示确认后记账/结账前执行整理）")
+    operation_count: Optional[int] = Field(
+        default=None, description="动作总数（列表摘要时给出）")
+
+    @model_serializer(mode="wrap")
+    def _omit_optional_meta(self, handler):
+        data = handler(self)
+        if not data.get("order_warnings"):
+            data.pop("order_warnings", None)
+        if data.get("operation_count") is None:
+            data.pop("operation_count", None)
+        return data
 
 
 class ProposalResult(McpResult):
     """提案工具的出参。
 
-    **提案整体放在 ``proposal`` 里**，不铺到顶层 —— 顶层那个 ``error`` 是
-    **工具自己的**结构化错误回执，提案自己的失败原因在 ``proposal.error``，
-    两件事不能抢同一个键。
+    **单张提案放在 ``proposal`` 里**，列表查询（不传 ``proposal_id``）放在 ``items`` 里，
+    均不铺到顶层 —— 顶层 ``error`` 是**工具自己的**结构化错误回执，提案自己的失败原因在
+    ``proposal.error``，两件事不能抢同一个键。
     """
 
-    proposal: ProposalView = Field(description="提案快照")
+    proposal: Optional[ProposalView] = Field(default=None, description="单张提案快照（列表查询时为空）")
+    items: list[ProposalView] = Field(default_factory=list, description="提案列表摘要（单张查询时省略）")
+
+    @model_serializer(mode="wrap")
+    def _omit_unused_branch(self, handler):
+        data = handler(self)
+        if data.get("proposal") is not None and not data.get("items"):
+            data.pop("items", None)
+        elif data.get("proposal") is None and "items" in data:
+            data.pop("proposal", None)
+        return data
 
 
 # --------------------------------------------------------------------- 分析类

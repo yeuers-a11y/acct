@@ -86,8 +86,9 @@ FAMILY_LABELS = {
     "PERIOD_STATUS": "期间状态",
 }
 
-#: 只能在单份提案里出现一次的动作族（一次整理/结转、一次完整结账链）。
-_SINGLE_ACTION_FAMILIES = {"ORGANIZE", "CARRY_FORWARD", "PERIOD_STATUS"}
+#: 只能在单份提案里出现一次的动作族（一次结转、一次完整结账链）。
+#: ``ORGANIZE`` 已放开为支持多期间批量整理（每个 period_code 只能出现一次）。
+_SINGLE_ACTION_FAMILIES = {"CARRY_FORWARD", "PERIOD_STATUS"}
 
 CATEGORIES = ("ASSET", "LIABILITY", "EQUITY", "COST", "PROFIT")
 
@@ -232,6 +233,12 @@ class AccountingProposalIn(BaseModel):
         ]
         if len(subject_targets) != len(set(subject_targets)):
             raise ValueError("同一个科目在一份提案里只能出现一次")
+        period_targets = [
+            op.period_code for op in self.operations
+            if getattr(op, "period_code", None)
+        ]
+        if len(period_targets) != len(set(period_targets)):
+            raise ValueError("同一个期间在一份提案里只能出现一次")
         return self
 
 
@@ -384,16 +391,20 @@ def _freeze(db: Session, *, book_id: int, payload: "AccountingProposalIn") -> Fr
     requires_password = False
     reasons: list[str] = []
     rep_period: Optional[Period] = None
+    touched_periods: dict[int, Period] = {}
+    errors: list[str] = []
 
     def remember_period(period: Optional[Period]) -> None:
         nonlocal rep_period
         if period is None:
             return
         deps["periods"][str(period.id)] = _period_dep(period)
+        touched_periods[period.id] = period
         if rep_period is None or period.ord < rep_period.ord:
             rep_period = period
 
-    for op in payload.operations:
+    def _freeze_one(op) -> None:
+        nonlocal requires_password
         action = op.action
 
         if action == "delete_voucher":
@@ -721,6 +732,36 @@ def _freeze(db: Session, *, book_id: int, payload: "AccountingProposalIn") -> Fr
         else:  # pragma: no cover - Pydantic 联合已挡住
             raise _invalid(f"未知动作：{action}")
 
+    multi = len(payload.operations) > 1
+    for idx, op in enumerate(payload.operations, start=1):
+        try:
+            _freeze_one(op)
+        except ProposalInvalid as exc:
+            if multi:
+                tag = getattr(op, "period_code", None) or getattr(op, "subject_id", None)
+                extra = f"，{tag}" if tag is not None else ""
+                errors.append(f"第 {idx} 个动作（{op.action}{extra}）：{exc.message}")
+            else:
+                errors.append(exc.message)
+
+    if errors:
+        if len(errors) == 1:
+            raise _invalid(errors[0])
+        raise _invalid("提案共有 " + str(len(errors)) + " 处校验未通过：\n" + "\n".join(
+            f"- {msg}" for msg in errors[:20]))
+
+    ordered_periods = sorted(touched_periods.values(), key=lambda p: p.ord)
+    if len(ordered_periods) == 0:
+        period_code_label = ""
+    elif len(ordered_periods) == 1:
+        period_code_label = ordered_periods[0].code
+    else:
+        first_p, last_p = ordered_periods[0], ordered_periods[-1]
+        if first_p.year == last_p.year:
+            period_code_label = f"{first_p.code}~{last_p.month:02d}"
+        else:
+            period_code_label = f"{first_p.code}~{last_p.year % 100:02d}-{last_p.month:02d}"
+
     deps["subject_years"] = sorted(subject_years)
     digest = request_hash({
         "format_version": FORMAT_VERSION,
@@ -738,8 +779,8 @@ def _freeze(db: Session, *, book_id: int, payload: "AccountingProposalIn") -> Fr
         requires_password=bool(requires_password),
         password_reason="；".join(reasons),
         action_family=family,
-        period_id=rep_period.id if rep_period else None,
-        period_code=rep_period.code if rep_period else "",
+        period_id=rep_period.id if len(ordered_periods) == 1 else None,
+        period_code=period_code_label,
     )
 
 
@@ -800,7 +841,7 @@ def _create_accounting_proposal(principal, payload: "AccountingProposalIn") -> d
         if existing is not None:
             if existing.request_digest != digest:
                 raise ProposalConflict("该幂等键已用于另一份内容不同的提案，请换一个键")
-            return serialize(db, existing)
+            return serialize(db, existing, validate=True)
 
         frozen = _freeze(db, book_id=payload.book_id, payload=payload)
         row = McpProposal(
@@ -853,7 +894,7 @@ def _create_accounting_proposal(principal, payload: "AccountingProposalIn") -> d
         )
         conflict = _commit_or_conflict(db, principal, payload.idempotency_key, digest)
         if conflict is not None:
-            return serialize(db, conflict)
+            return serialize(db, conflict, validate=True)
         db.refresh(row)
         return serialize(db, row)
     finally:
@@ -1031,8 +1072,48 @@ def lock_dependencies(db: Session, row: McpProposal) -> None:
         svc_subjects.lock_subject_year(db, row.book_id, year)
 
 
+def _delete_core(ops: list[dict]) -> list[dict]:
+    """删除提案的实质依赖：目标凭证内容 + 释放的发票/流水清单（不含无关凭证引起的断号变化）。"""
+    return [
+        {
+            "action": op.get("action"),
+            "vouchers": (op.get("before") or {}).get("vouchers"),
+            "deleted_voucher_ids": (op.get("after") or {}).get("deleted_voucher_ids"),
+            "released_invoice_record_ids": (op.get("after") or {}).get("released_invoice_record_ids"),
+            "released_bank_statement_row_ids": (op.get("after") or {}).get("released_bank_statement_row_ids"),
+        }
+        for op in ops
+    ]
+
+
+def _subject_deps_core(deps: dict, ops: list[dict]) -> dict:
+    """科目提案的实质依赖：按动作只核真正影响本次改动的属性，避免无关变动误伤 STALE。
+
+    - ``rename_subject`` 只关心科目快照与 ``has_balance``（决定密码策略）；
+    - ``recode_subject`` 另关心 ``can_change_code`` / ``has_posted_entries`` / ``has_nonzero_opening``；
+    - ``delete_subject`` 另关心 ``delete_blockers``（引用张数变化对改名无关）。
+    """
+    actions = {op.get("action") for op in ops}
+    need_code_guard = bool(actions & {"recode_subject", "delete_subject"})
+    need_delete_blockers = "delete_subject" in actions
+    out = {}
+    for sid, info in (deps.get("subjects") or {}).items():
+        item = {
+            "snapshot": info.get("snapshot"),
+            "has_balance": bool(info.get("has_balance")),
+        }
+        if need_code_guard:
+            item["has_posted_entries"] = bool(info.get("has_posted_entries"))
+            item["has_nonzero_opening"] = bool(info.get("has_nonzero_opening"))
+            item["can_change_code"] = bool(info.get("can_change_code"))
+        if need_delete_blockers:
+            item["delete_blockers"] = list(info.get("delete_blockers") or [])
+        out[sid] = item
+    return out
+
+
 def freshness_problem(db: Session, row: McpProposal) -> Optional[str]:
-    """按当前库重算冻结载荷；任何变化都判 STALE。"""
+    """按当前库重算冻结载荷；按动作族比对实质依赖与密码策略，避免无关变动误伤 STALE。"""
     request = (row.dependencies or {}).get("request")
     if not request:
         return "提案缺少规范化请求，无法重验"
@@ -1044,11 +1125,24 @@ def freshness_problem(db: Session, row: McpProposal) -> Optional[str]:
         frozen = _freeze(db, book_id=row.book_id, payload=payload)
     except ProposalError as exc:
         return exc.message
-    if frozen.preview_digest != row.preview_digest:
-        return "预览依赖已变化（余额、引用、状态、期间或当前月份），请重新提交"
     if (bool(frozen.requires_password) != bool(row.requires_password)
             or frozen.password_reason != (row.password_reason or "")):
         return "密码校验要求已变化，请重新提交"
+
+    family = row.action_family
+    if family == "VOUCHER_DELETE":
+        if _delete_core(frozen.operations) != _delete_core(row.operations or []):
+            return "待删凭证内容或关联占用已变化，请重新提交"
+        return None
+    if family == "SUBJECT":
+        if (frozen.operations != (row.operations or [])
+                or _subject_deps_core(frozen.dependencies, frozen.operations)
+                != _subject_deps_core(row.dependencies or {}, row.operations or [])):
+            return "科目状态、余额属性或引用已变化，请重新提交"
+        return None
+
+    if frozen.preview_digest != row.preview_digest:
+        return "预览依赖已变化（余额、引用、状态、期间或当前月份），请重新提交"
     return None
 
 
@@ -1219,8 +1313,20 @@ def _exec_status(db: Session, row: McpProposal, user: SysUser, op: dict) -> dict
         if voucher.status != target:
             raise ProposalStale(
                 f"凭证 {voucher.voucher_no} 未达到目标状态 {target}，已整批撤销")
-    return {"action": op["action"], "target_status": target,
-            "changed_ids": ids}
+    return {
+        "action": op["action"],
+        "target_status": target,
+        "changed_ids": ids,
+        "vouchers": [
+            {
+                "voucher_id": v.id,
+                "voucher_no": v.voucher_no,
+                "status": v.status,
+                "version": svc_vouchers.version_token(v.updated_at),
+            }
+            for v in sorted(rows, key=lambda item: item.id)
+        ],
+    }
 
 
 def _exec_organize(db: Session, row: McpProposal, user: SysUser, op: dict) -> dict:

@@ -3,7 +3,7 @@
     <div class="page-head">
       <div>
         <h2 class="page-title">外部拓展</h2>
-        <p class="page-subtitle">供外部 AI agent 连接财务数据的只读 MCP 密钥</p>
+        <p class="page-subtitle">供外部 AI agent 连接财务数据的 MCP 密钥</p>
       </div>
       <div class="actions">
         <el-button text :loading="loadingTokens" @click="loadTokens">刷新</el-button>

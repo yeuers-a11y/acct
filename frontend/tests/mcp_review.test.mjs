@@ -214,11 +214,62 @@ await t('合计按整数分算，18 位金额一个字节都不丢', () => {
   assert.equal(diff.totals.after.debit, '999,999,999,999,999,999.99')
 })
 
-await t('提案计数：新增几张、修改几张', () => {
+await t('提案计数：新增几张、修改几张、删除几张', () => {
   assert.deepEqual(
     proposalCounts({ operations: [updateOp(), createOp()] }),
-    { total: 2, create: 1, update: 1 },
+    { total: 2, create: 1, update: 1, delete: 0 },
   )
+  assert.deepEqual(
+    proposalCounts({
+      operations: [
+        updateOp(),
+        createOp(),
+        { action: 'delete_voucher', voucher_id: 99, before: snapshot(), after: null },
+      ],
+    }),
+    { total: 3, create: 1, update: 1, delete: 1 },
+  )
+})
+
+await t('首期凭证提案合并删凭证：左栏原凭证全删，右栏标删除', () => {
+  const plain = plainVoucher({
+    action: 'delete_voucher',
+    voucher_id: 88,
+    before: snapshot({ voucher_no: '记0012' }),
+    after: null,
+  })
+  assert.equal(plain.remove, true)
+  assert.equal(plain.create, false)
+  assert.equal(plain.title, '删除一张凭证')
+  assert.equal(plain.periodCode, '2026-11')
+  assert.equal(plain.total.before, '1,000.00')
+  assert.equal(plain.total.after, '')
+  assert.ok(plain.rows.every((row) => row.state === 'removed'))
+  assert.equal(operationLabel({ action: 'delete_voucher' }), '删除凭证')
+})
+
+await t('辅助核算项（aux_ref）变动会被识别并标出', () => {
+  const plain = plainVoucher({
+    action: 'update_voucher',
+    voucher_id: 88,
+    before: snapshot({
+      entries: [
+        { ...BASE_ENTRIES[0], aux_ref: { customer: '客户A' } },
+        BASE_ENTRIES[1],
+      ],
+    }),
+    after: snapshot({
+      entries: [
+        { ...BASE_ENTRIES[0], aux_ref: { customer: '客户B' } },
+        BASE_ENTRIES[1],
+      ],
+    }),
+  })
+  assert.equal(plain.rows[0].auxChanged, true)
+  assert.equal(plain.rows[0].before.auxText, 'customer: 客户A')
+  assert.equal(plain.rows[0].after.auxText, 'customer: 客户B')
+  assert.equal(plain.rows[1].auxChanged, false)
+  assert.equal(plain.changedCount, 1)
 })
 
 console.log('')

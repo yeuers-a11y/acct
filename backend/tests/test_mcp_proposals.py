@@ -156,10 +156,14 @@ def test_date_outside_declared_period_is_rejected(db, book, subjects, admin_user
 
 # ----------------------------------------------------------- 年度批量（多期间）
 
-def test_年度提案必须给出_year_或_period_code(db, book, subjects):
-    with pytest.raises(ValidationError):
-        svc.ProposalIn(book_id=book.id, idempotency_key="no-scope",
-                       reason="没给范围", operations=[_create_op(subjects)])
+def test_不给_year_或_period_code_自动按日期落期(db, book, subjects, admin_user):
+    token = _token(db, admin_user)
+    payload = svc.ProposalIn(
+        book_id=book.id, idempotency_key="auto-scope",
+        reason="不指定范围自动推导", operations=[_create_op(subjects, when="2026-03-10")])
+    proposal = _proposal(db, _principal(token, admin_user), payload)
+    assert proposal["period_code"] == "2026"
+    assert proposal["periods"] == ["2026-03"]
 
 
 def test_年度提案可以跨月_确认后各落各期(db, book, subjects, admin_user,
@@ -281,14 +285,28 @@ def test_跨月修凭证会跟着目标期间重发号(db, book, subjects, admin
     assert len(refreshed.entries) == 2
 
 
-def test_同一期里的新增凭证日期不能倒回去(db, book, subjects, admin_user):
+def test_同一期里倒序新增凭证自动按日期排号(db, book, subjects, admin_user, auth, client):
     token = _token(db, admin_user)
     ops = [_create_op(subjects, when="2026-03-20"),
            _create_op(subjects, when="2026-03-10")]
-    with pytest.raises(McpBadRequest) as exc:
-        _proposal(db, _principal(token, admin_user),
-                  _year_payload(book, subjects, operations=ops))
-    assert "对不上" in exc.value.message
+    proposal = _proposal(db, _principal(token, admin_user),
+                         _year_payload(book, subjects, operations=ops))
+    assert not proposal.get("order_warnings"), "同批新增按日期排号后不应有倒序提醒"
+
+    r = client.post(
+        f"/api/books/{book.id}/mcp-proposals/{proposal['id']}/confirm",
+        json={"preview_digest": proposal["preview_digest"],
+              "password": "admin123"}, headers=auth)
+    assert r.status_code == 200, r.text
+
+    db.expire_all()
+    mar = db.scalar(select(Period).where(Period.book_id == book.id, Period.month == 3))
+    rows = db.execute(
+        select(Voucher.voucher_no, Voucher.voucher_date)
+        .where(Voucher.period_id == mar.id)
+        .order_by(Voucher.voucher_no)).all()
+    assert [(no, d.isoformat()) for no, d in rows] == [
+        ("记0001", "2026-03-10"), ("记0002", "2026-03-20")]
 
 
 def test_一年十二个月可以放进同一份提案_超过旧上限(db, book, subjects,
@@ -462,15 +480,9 @@ def test_先新增再移走源期最后一张_确认照样成(db, book, subjects
         "2026-05-20", "2026-04-20"]
 
 
-def test_新增排在移入之后_会拿到更晚的号_日期更早就预览拒(db, book, subjects,
-                                              admin_user, make_voucher):
-    """执行顺序是「先移入、后新增」，预览的编号模拟必须用同一个顺序。
-
-    同一期里「新增 5/20」+「把 4 月一张 5/25 的移进来」：执行时移入的先拿号
-    （5/25 拿 记0002），新增的后拿号（5/20 拿 记0003）—— 号大的日期更早，
-    这个月从此既不能记账也不能结账。冻结时若按提案顺序编号（新增先拿 记0002），
-    预览会放行、确认时才炸。这里钉住：预览就拒，并说清怎么改。
-    """
+def test_补录早于本期已有凭证日期允许提交并给出整理提醒(db, book, subjects,
+                                             admin_user, auth, client, make_voucher):
+    """补录早于已有凭证日期的未记账草稿直接放行，并提醒确认后整理号序。"""
     make_voucher("2026-05-01", dr=[("1001", "10.00", "五月一")],
                  cr=[("1002", "10.00", "五月一")])
     april = make_voucher("2026-04-25", dr=[("1001", "10.00", "四月")],
@@ -491,18 +503,23 @@ def test_新增排在移入之后_会拿到更晚的号_日期更早就预览拒
             ],
         },
     ]
-    with pytest.raises(McpBadRequest) as exc:
-        _proposal(db, _principal(token, admin_user),
-                  _year_payload(book, subjects, operations=ops))
-    assert "对不上" in exc.value.message
-    assert len(_rows(db, Voucher)) == 2       # 提案失败不留任何数据
+    proposal = _proposal(db, _principal(token, admin_user),
+                         _year_payload(book, subjects, operations=ops))
+    assert proposal.get("order_warnings"), "存在日期倒序时应给出整理提醒"
+    assert any("2026-05" in w for w in proposal["order_warnings"])
+
+    r = client.post(
+        f"/api/books/{book.id}/mcp-proposals/{proposal['id']}/confirm",
+        json={"preview_digest": proposal["preview_digest"],
+              "password": "admin123"}, headers=auth)
+    assert r.status_code == 200, r.text
+    assert r.json()["status"] == "APPLIED"
 
 
-def test_预览后目标期多了一张更晚的凭证_确认必须失效(db, book, subjects,
-                                          admin_user, auth, client,
-                                          make_voucher):
-    """跨期移入的凭证排在目标期最后；预览之后那里多了一张更晚日期的，
-    确认不能再放行 —— 否则这个月的号序/日期从此倒序。"""
+def test_预览后目标期多了无关更晚凭证不再误伤跨期移动(db, book, subjects,
+                                            admin_user, auth, client,
+                                            make_voucher):
+    """未记账草稿允许先移入后整理，目标期新增无关凭证不再误杀待审提案。"""
     jan = make_voucher("2026-01-15", dr=[("1001", "10.00", "一月")],
                        cr=[("1002", "10.00", "一月")])
     token = _token(db, admin_user)
@@ -528,10 +545,10 @@ def test_预览后目标期多了一张更晚的凭证_确认必须失效(db, bo
         f"/api/books/{book.id}/mcp-proposals/{proposal['id']}/confirm",
         json={"preview_digest": proposal["preview_digest"],
               "password": "admin123"}, headers=auth)
-    assert r.status_code == 409, r.text
+    assert r.status_code == 200, r.text
     db.expire_all()
-    assert db.get(Voucher, jan.id).voucher_date.isoformat() == "2026-01-15"
-    assert db.get(McpProposal, proposal["id"]).status == "STALE"
+    assert db.get(Voucher, jan.id).voucher_date.isoformat() == "2026-02-10"
+    assert db.get(McpProposal, proposal["id"]).status == "APPLIED"
 
 
 def test_旧格式提案仍能确认_并给出期间(db, book, subjects, admin_user,
@@ -902,3 +919,202 @@ def test_restore_revokes_pending_proposals(db, book, subjects, admin_user):
     row = db.get(McpProposal, proposal["id"])
     assert row.status == "REVOKED"
     assert row.error and row.error["code"] == "restore"
+
+
+# ----------------------------------------------------------- 优化项回归用例
+
+
+def test_跨年提案免指定范围自动汇总并原子确认(db, book, subjects, admin_user, auth, client):
+    """不传 year/period_code 时，允许同一份提案跨年度建凭证，并一次确认落库。"""
+    from app.accounting.periods import ensure_periods
+    from app.accounting.years import ensure_book_year
+    from app.models import Subject
+    from app.seed.chart_of_accounts import install_chart
+
+    ensure_periods(db, book, 2027)
+    install_chart(db, book.id, year=2027)
+    ensure_book_year(db, book, 2027)
+    db.commit()
+    subs_2027 = {
+        s.code: s for s in db.scalars(
+            select(Subject).where(Subject.book_id == book.id, Subject.year == 2027)
+        ).all()
+    }
+
+    token = _token(db, admin_user)
+    ops = [
+        _create_op(subjects, when="2026-12-20"),
+        _create_op(subs_2027, when="2027-01-10"),
+    ]
+    payload = svc.ProposalIn(
+        book_id=book.id,
+        idempotency_key="cross-year-1",
+        reason="跨年补录两张凭证",
+        operations=ops,
+    )
+    proposal = _proposal(db, _principal(token, admin_user), payload)
+    assert proposal["period_code"] == "2026~2027"
+    assert proposal["periods"] == ["2026-12", "2027-01"]
+
+    r = client.post(
+        f"/api/books/{book.id}/mcp-proposals/{proposal['id']}/confirm",
+        json={"preview_digest": proposal["preview_digest"], "password": "admin123"},
+        headers=auth,
+    )
+    assert r.status_code == 200, r.text
+    assert r.json()["status"] == "APPLIED"
+    vouchers = _rows(db, Voucher)
+    assert len(vouchers) == 2
+    assert {v.voucher_date.year for v in vouchers} == {2026, 2027}
+
+
+def test_同一提案合并新增修改删除原子执行(
+        db, book, subjects, admin_user, auth, client, make_voucher):
+    """create_voucher + update_voucher + delete_voucher 在同一份提案里一次确认原子完成。"""
+    v_update = make_voucher("2026-01-10", dr=[("1001", "10.00", "旧借")],
+                            cr=[("1002", "10.00", "旧贷")])
+    v_delete = make_voucher("2026-01-12", dr=[("1001", "20.00", "删借")],
+                            cr=[("1002", "20.00", "删贷")])
+    update_id, delete_id = v_update.id, v_delete.id
+    token = _token(db, admin_user)
+    ops = [
+        {
+            "action": "delete_voucher",
+            "voucher_id": delete_id,
+            "expected_version": version_token(v_delete.updated_at),
+        },
+        {
+            "action": "update_voucher",
+            "voucher_id": update_id,
+            "expected_version": version_token(v_update.updated_at),
+            "voucher_date": "2026-01-10",
+            "entries": [
+                {"subject_id": subjects["1001"].id, "direction": "DEBIT",
+                 "amount": "55.00", "summary": "改后借"},
+                {"subject_id": subjects["1002"].id, "direction": "CREDIT",
+                 "amount": "55.00", "summary": "改后贷"},
+            ],
+            "remark": "改后备注",
+        },
+        _create_op(subjects, debit="88.00", credit="88.00", when="2026-01-15"),
+    ]
+    proposal = _proposal(
+        db, _principal(token, admin_user),
+        svc.ProposalIn(book_id=book.id, idempotency_key="mixed-cud-1",
+                       reason="合并删改增", operations=ops),
+    )
+    assert [op["action"] for op in proposal["operations"]] == [
+        "delete_voucher", "update_voucher", "create_voucher"]
+    assert proposal["operations"][0]["before"]["voucher_no"] == v_delete.voucher_no
+    assert proposal["operations"][0]["after"] is None
+
+    r = client.post(
+        f"/api/books/{book.id}/mcp-proposals/{proposal['id']}/confirm",
+        json={"preview_digest": proposal["preview_digest"], "password": "admin123"},
+        headers=auth,
+    )
+    assert r.status_code == 200, r.text
+    db.expire_all()
+    assert db.get(Voucher, delete_id) is None, "应被删除的凭证还在"
+    updated = db.get(Voucher, update_id)
+    assert updated is not None and updated.remark == "改后备注"
+    assert sum(e.amount for e in updated.entries if e.direction == "DEBIT") == 55
+    all_v = _rows(db, Voucher)
+    assert len(all_v) == 2
+
+
+def test_批量提案一次返回所有失败动作定位(db, book, subjects, admin_user):
+    """多条失败动作应一次聚合报错，标明第几个动作，而不是遇到第一条就中止。"""
+    token = _token(db, admin_user)
+    ops = [
+        _create_op(subjects, debit="100.00", credit="90.00", when="2026-01-10"),
+        _create_op(subjects, debit="50.00", credit="40.00", when="2026-01-11"),
+    ]
+    with pytest.raises(McpBadRequest) as ei:
+        _proposal(db, _principal(token, admin_user),
+                  _payload(book, subjects, operations=ops))
+    msg = str(ei.value)
+    assert "第 1 个动作" in msg and "第 2 个动作" in msg, msg
+
+
+def test_修改凭证保留原辅助核算并支持显式更新(
+        db, book, subjects, admin_user, auth, client):
+    """update_voucher 省略 aux_ref 时保留原值；显式传入时更新为新值。"""
+    from app.accounting.vouchers import create_voucher
+    from datetime import date
+
+    v = create_voucher(
+        db, book_id=book.id, user=admin_user, voucher_date=date(2026, 1, 15),
+        entries=[
+            {"subject_id": subjects["1001"].id, "direction": "DEBIT",
+             "amount": "100.00", "summary": "收款", "aux_ref": {"customer": "客户A"}},
+            {"subject_id": subjects["1002"].id, "direction": "CREDIT",
+             "amount": "100.00", "summary": "收款"},
+        ],
+        remark="带辅助核算", commit=True,
+    )
+    token = _token(db, admin_user)
+    # 1. 省略 aux_ref → 沿用原辅助核算
+    p1 = _proposal(db, _principal(token, admin_user), _payload(book, subjects, operations=[{
+        "action": "update_voucher",
+        "voucher_id": v.id,
+        "expected_version": version_token(v.updated_at),
+        "voucher_date": "2026-01-15",
+        "entries": [
+            {"subject_id": subjects["1001"].id, "direction": "DEBIT",
+             "amount": "120.00", "summary": "收款改额"},
+            {"subject_id": subjects["1002"].id, "direction": "CREDIT",
+             "amount": "120.00", "summary": "收款改额"},
+        ],
+    }]))
+    assert p1["operations"][0]["after"]["entries"][0]["aux_ref"] == {"customer": "客户A"}
+    r1 = client.post(
+        f"/api/books/{book.id}/mcp-proposals/{p1['id']}/confirm",
+        json={"preview_digest": p1["preview_digest"], "password": "admin123"},
+        headers=auth,
+    )
+    assert r1.status_code == 200, r1.text
+    db.expire_all()
+    v = db.get(Voucher, v.id)
+    assert v.entries[0].aux_ref == {"customer": "客户A"}
+
+    # 2. 显式更新 aux_ref → 落库为新值
+    p2 = _proposal(db, _principal(token, admin_user), _payload(book, subjects, operations=[{
+        "action": "update_voucher",
+        "voucher_id": v.id,
+        "expected_version": version_token(v.updated_at),
+        "voucher_date": "2026-01-15",
+        "entries": [
+            {"subject_id": subjects["1001"].id, "direction": "DEBIT",
+             "amount": "120.00", "summary": "换客户", "aux_ref": {"customer": "客户B"}},
+            {"subject_id": subjects["1002"].id, "direction": "CREDIT",
+             "amount": "120.00", "summary": "换客户"},
+        ],
+    }]))
+    assert p2["operations"][0]["after"]["entries"][0]["aux_ref"] == {"customer": "客户B"}
+    r2 = client.post(
+        f"/api/books/{book.id}/mcp-proposals/{p2['id']}/confirm",
+        json={"preview_digest": p2["preview_digest"], "password": "admin123"},
+        headers=auth,
+    )
+    assert r2.status_code == 200, r2.text
+    db.expire_all()
+    assert db.get(Voucher, v.id).entries[0].aux_ref == {"customer": "客户B"}
+
+
+def test_同幂等键重试返回实时有效性状态(db, book, subjects, admin_user):
+    """期间锁账后，用同一个 idempotency_key 重试应反映实时 blocked 状态而非静态旧状态。"""
+    token = _token(db, admin_user)
+    principal = _principal(token, admin_user)
+    payload = _payload(book, subjects, key="live-idemp-1")
+    first = _proposal(db, principal, payload)
+    assert first["can_confirm"] is True
+
+    period = db.scalar(select(Period).where(Period.book_id == book.id, Period.month == 1))
+    period.locked = True
+    db.commit()
+
+    second = _proposal(db, principal, payload)
+    assert second["id"] == first["id"]
+    assert second["can_confirm"] is False
+    assert second["blocked_reason"]

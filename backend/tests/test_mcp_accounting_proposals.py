@@ -620,9 +620,11 @@ def test_直接执行留审计_记明是AI直接执行(db, book, admin_user):
 
 def test_待审提案预览后余额变化导致STALE(db, book, subjects, admin_user, auth,
                                  client, make_voucher):
+    """有余额科目改名：同为有余额时的数额波动不再误伤 STALE；
+    但余额归零导致密码策略翻转时仍必须判 STALE。"""
     token = _token(db, admin_user)
-    make_voucher(WHEN, dr=[("1001", "50.00", "借")],
-                 cr=[("1002", "50.00", "贷")], posted=True)
+    v1 = make_voucher(WHEN, dr=[("1001", "50.00", "借")],
+                      cr=[("1002", "50.00", "贷")], posted=True)
     db.expire_all()
     subject = db.get(Subject, subjects["1001"].id)
     proposal = _create(db, token, admin_user, book, [{
@@ -630,13 +632,26 @@ def test_待审提案预览后余额变化导致STALE(db, book, subjects, admin_
         "subject_id": subject.id, "name": "先改名"}])
     _pending(proposal)
 
+    # 50 → 70：依然有余额、依然要密码，不误判 STALE
     make_voucher(WHEN, dr=[("1001", "20.00", "借")],
                  cr=[("1002", "20.00", "贷")], posted=True)
     r = _confirm(client, auth, book, proposal, password="admin123")
-    assert r.status_code == 409, r.text
+    assert r.status_code == 200, r.text
     db.expire_all()
-    assert db.get(McpProposal, proposal["id"]).status == "STALE"
-    assert db.get(Subject, subject.id).name != "先改名"
+    assert db.get(Subject, subject.id).name == "先改名"
+
+    # 再提一份改名提案，然后冲平余额让 has_balance 从 True → False（密码策略翻转）→ 必 STALE
+    proposal2 = _create(db, token, admin_user, book, [{
+        "action": "rename_subject", "year": 2026,
+        "subject_id": subject.id, "name": "再改名"}])
+    _pending(proposal2)
+    make_voucher(WHEN, dr=[("1002", "70.00", "借")],
+                 cr=[("1001", "70.00", "贷")], posted=True)
+    r2 = _confirm(client, auth, book, proposal2, password="admin123")
+    assert r2.status_code == 409, r2.text
+    db.expire_all()
+    assert db.get(McpProposal, proposal2["id"]).status == "STALE"
+    assert db.get(Subject, subject.id).name == "先改名"
 
 
 def test_直接执行不调用密码失败计数(db, book, admin_user, auth, client):
@@ -722,3 +737,87 @@ def test_删除凭证回执按库里现状核对占用释放(db, book, subjects,
     got = db.get(InvoiceRecord, record.id)
     assert got.voucher_id is None and got.status == "READY"
     assert r.json()["result"][0]["released_invoice_record_ids"] == [record.id]
+
+
+# ----------------------------------------------------------- 优化项回归用例
+
+
+def test_删除凭证提案不因本期新增无关凭证而误判STALE(
+        db, book, subjects, admin_user, auth, client, make_voucher):
+    """在删除提案待审期间，本期又新增了一张无关凭证，删除提案不应误判 STALE。"""
+    v1 = make_voucher(WHEN, dr=[("1001", "10.00", "待删借")],
+                      cr=[("1002", "10.00", "待删贷")])
+    v1_id = v1.id
+    token = _token(db, admin_user)
+    proposal = _create(db, token, admin_user, book, [{
+        "action": "delete_voucher", "voucher_ids": [v1_id]}])
+    _pending(proposal)
+
+    # 本期新增一张无关凭证（会改动 period.version 与 gap_impact，但目标凭证本身与关联占用未变）
+    v2 = make_voucher("2026-01-20", dr=[("1001", "99.00", "无关借")],
+                      cr=[("1002", "99.00", "无关贷")])
+    v2_id = v2.id
+    r = _confirm(client, auth, book, proposal, password="admin123")
+    assert r.status_code == 200, r.text
+    db.expire_all()
+    assert db.get(Voucher, v1_id) is None
+    assert db.get(Voucher, v2_id) is not None
+
+
+def test_多期间整理凭证号单次提案完成(
+        db, book, subjects, admin_user, auth, client, make_voucher):
+    """organize_vouchers 允许同一提案包含多个期间：近 2 月直接执行，超 2 月合并进一次密码确认。"""
+    # 近期两期（2026-10、2026-11，距今 <=2 月）各造两张乱序凭证
+    make_voucher("2026-10-20", dr=[("1001", "10.00", "借")], cr=[("1002", "10.00", "贷")])
+    make_voucher("2026-10-05", dr=[("1001", "10.00", "借")], cr=[("1002", "10.00", "贷")])
+    make_voucher("2026-11-20", dr=[("1001", "10.00", "借")], cr=[("1002", "10.00", "贷")])
+    make_voucher("2026-11-05", dr=[("1001", "10.00", "借")], cr=[("1002", "10.00", "贷")])
+
+    token = _token(db, admin_user)
+    # 近期两期：一次直接执行完成
+    direct = _create(db, token, admin_user, book, [
+        {"action": "organize_vouchers", "period_code": "2026-10"},
+        {"action": "organize_vouchers", "period_code": "2026-11"},
+    ])
+    assert direct["status"] == "APPLIED"
+    assert direct["executed_directly"] is True
+    assert direct["period_code"] == "2026-10~11"
+    assert len(direct["result"]) == 2
+
+    # 历史三期（距今 >2 月）：单次待确认提案，一次密码确认执行全部三期
+    make_voucher("2026-01-20", dr=[("1001", "10.00", "借")], cr=[("1002", "10.00", "贷")])
+    make_voucher("2026-01-05", dr=[("1001", "10.00", "借")], cr=[("1002", "10.00", "贷")])
+    make_voucher("2026-02-20", dr=[("1001", "10.00", "借")], cr=[("1002", "10.00", "贷")])
+    make_voucher("2026-02-05", dr=[("1001", "10.00", "借")], cr=[("1002", "10.00", "贷")])
+    make_voucher("2026-03-20", dr=[("1001", "10.00", "借")], cr=[("1002", "10.00", "贷")])
+    make_voucher("2026-03-05", dr=[("1001", "10.00", "借")], cr=[("1002", "10.00", "贷")])
+    pending = _create(db, token, admin_user, book, [
+        {"action": "organize_vouchers", "period_code": "2026-01"},
+        {"action": "organize_vouchers", "period_code": "2026-02"},
+        {"action": "organize_vouchers", "period_code": "2026-03"},
+    ])
+    _pending(pending)
+    assert pending["period_code"] == "2026-01~03"
+    r = _confirm(client, auth, book, pending, password="admin123")
+    assert r.status_code == 200, r.text
+    assert r.json()["status"] == "APPLIED"
+    assert len(r.json()["result"]) == 3
+
+
+def test_反记账回执直接返回最新版本号(db, book, subjects, admin_user, make_voucher):
+    """unpost_vouchers 回执里应直接返回每张凭证的新 version，省去再调 search_vouchers。"""
+    from app.accounting.vouchers import version_token
+
+    v = make_voucher(WHEN, dr=[("1001", "10.00", "借")],
+                     cr=[("1002", "10.00", "贷")], posted=True)
+    token = _token(db, admin_user)
+    out = _create(db, token, admin_user, book, [{
+        "action": "unpost_vouchers", "voucher_ids": [v.id]}])
+    assert out["status"] == "APPLIED"
+    receipt_vouchers = out["result"][0]["vouchers"]
+    assert len(receipt_vouchers) == 1
+    db.expire_all()
+    refreshed = db.get(Voucher, v.id)
+    assert receipt_vouchers[0]["voucher_id"] == v.id
+    assert receipt_vouchers[0]["status"] == "UNPOSTED"
+    assert receipt_vouchers[0]["version"] == version_token(refreshed.updated_at)

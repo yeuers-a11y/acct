@@ -27,6 +27,7 @@ const ENTRY_FIELDS = [
   ['direction', '方向'],
   ['amount', '金额'],
   ['summary', '摘要'],
+  ['aux_ref', '辅助核算'],
 ]
 
 /** 金额的显示文字：千分位 + 原样两位小数（不经过浮点）。 */
@@ -74,8 +75,27 @@ function headerValue(snapshot, key) {
   return String(value)
 }
 
+function canonicalAux(value) {
+  if (!value || typeof value !== 'object') return ''
+  const entries = Object.entries(value)
+    .filter(([, v]) => v !== null && v !== undefined && String(v) !== '')
+    .sort(([a], [b]) => a.localeCompare(b))
+  if (!entries.length) return ''
+  return JSON.stringify(entries)
+}
+
+function formatAuxText(value) {
+  if (!value || typeof value !== 'object') return ''
+  const entries = Object.entries(value)
+    .filter(([, v]) => v !== null && v !== undefined && String(v) !== '')
+    .sort(([a], [b]) => a.localeCompare(b))
+  if (!entries.length) return ''
+  return entries.map(([k, v]) => `${k}: ${typeof v === 'object' ? JSON.stringify(v) : v}`).join(' · ')
+}
+
 function sameEntryField(a, b, key) {
   if (key === 'amount') return moneyCents(a?.amount) === moneyCents(b?.amount)
+  if (key === 'aux_ref') return canonicalAux(a?.aux_ref) === canonicalAux(b?.aux_ref)
   const left = a?.[key] === null || a?.[key] === undefined ? '' : String(a[key])
   const right = b?.[key] === null || b?.[key] === undefined ? '' : String(b[key])
   return left === right
@@ -205,6 +225,7 @@ export function plainEntry(entry) {
     amount: amountText(entry.amount),
     red: isRedAmount(entry.amount),
     summary: entry.summary || '',
+    auxText: formatAuxText(entry.aux_ref),
   }
 }
 
@@ -235,35 +256,15 @@ export function plainEntryRow(row) {
     directionChanged: changed && !sameEntryField(row.before, row.after, 'direction'),
     amountChanged: changed && !sameEntryField(row.before, row.after, 'amount'),
     summaryChanged: changed && !sameEntryField(row.before, row.after, 'summary'),
+    auxChanged: changed && !sameEntryField(row.before, row.after, 'aux_ref'),
     delta: changed && sameEntryField(row.before, row.after, 'subject_id')
       && sameEntryField(row.before, row.after, 'direction')
       ? deltaText(row.before.amount, row.after.amount) : '',
   }
 }
 
-/**
- * 一张操作在「给人看」的口径下的全貌（页面上那张对照表的数据源）。
- *
- * 与 {@link compareVoucher} 的关系：那是**逐字段**的机器视图（页面原来照着
- * 它把每个字段都印两遍）；这里是**给人看的**视图 —— 只留日期、凭证号、
- * 备注、分录与合计，状态/科目编码与年度一概不上页。
- *
- * **AI 能改的头字段只有两个**（日期、备注），凭证号与状态由服务端给。
- * 这两个里凡是真的变了，都得在两栏里显出来 —— 看不见的改动等于让人确认一份
- * 没看过的内容。
- *
- * 附单据张数不上页（小公司不看张数），AI 那边也不再接受这个字段，
- * 所以这里连字段都不用留。
- *
- * @returns {{
- *   create: boolean, title: string, date: string, dateBefore: string,
- *   dateChanged: boolean, voucherNo: string,
- *   remark: {before:string, after:string, changed:boolean},
- *   rows: Array<object>, total: {before:string, after:string, changed:boolean, delta:string},
- *   changed: boolean,
- * }}
- */
 export function plainVoucher(op) {
+  const remove = op?.action === 'delete_voucher'
   const diff = compareVoucher(op)
   const field = (key) => diff.fields.find((item) => item.key === key)
     || { before: '', after: '', changed: false }
@@ -275,36 +276,36 @@ export function plainVoucher(op) {
   const afterDebit = diff.totals.after.debit
   const total = {
     before: beforeDebit,
-    after: afterDebit,
-    changed: Boolean(beforeDebit !== afterDebit),
-    delta: deltaText(beforeDebit, afterDebit),
-    /** 借贷两边是不是一样多（按**确认后**的那一份算）。 */
-    balanced: moneyCents(diff.totals.after.debit) === moneyCents(diff.totals.after.credit),
+    after: remove ? '' : afterDebit,
+    changed: remove || Boolean(beforeDebit !== afterDebit),
+    delta: remove ? '' : deltaText(beforeDebit, afterDebit),
+    /** 借贷两边是不是一样多（按**确认后**的那一份算；删除恒为 true）。 */
+    balanced: remove || moneyCents(diff.totals.after.debit) === moneyCents(diff.totals.after.credit),
   }
+  const displayDate = remove ? dateField.before : dateField.after
+  const displayNo = remove ? noField.before : noField.after
   return {
-    create: diff.create,
+    create: diff.create && !remove,
+    remove,
     orderChanged: diff.orderChanged,
-    title: op?.action === 'create_voucher' ? '新增一张凭证' : '修改一张凭证',
-    date: dateField.after,
+    title: op?.action === 'create_voucher'
+      ? '新增一张凭证'
+      : remove ? '删除一张凭证' : '修改一张凭证',
+    date: displayDate,
     dateBefore: dateField.before,
-    dateChanged: dateField.changed,
-    voucherNo: noField.after,
+    dateChanged: !remove && dateField.changed,
+    periodCode: String(displayDate || '').slice(0, 7),
+    voucherNo: displayNo,
     remark: {
       before: remarkField.before,
       after: remarkField.after,
-      changed: remarkField.changed,
+      changed: !remove && remarkField.changed,
     },
     rows,
     total,
-    /**
-     * 一共改了几处（凭证头字段 + 分录行）。
-     *
-     * **合计那两行不算**：合计是分录加出来的，把它算进去等于同一处改动数两次
-     * （改一行金额，页面上会说「改了 2 处」）。
-     */
-    changedCount: diff.create ? 0 : diff.fields.filter((item) => item.changed && !item.key.endsWith('_total')).length
+    changedCount: (diff.create || remove) ? 0 : diff.fields.filter((item) => item.changed && !item.key.endsWith('_total')).length
       + rows.filter((row) => row.state !== 'same').length,
-    changed: diff.fields.some((item) => item.changed) || rows.some((row) => row.state !== 'same'),
+    changed: remove || diff.fields.some((item) => item.changed) || rows.some((row) => row.state !== 'same'),
   }
 }
 
@@ -312,15 +313,17 @@ export function plainVoucher(op) {
 export function operationLabel(op) {
   if (op?.action === 'create_voucher') return '新增凭证'
   if (op?.action === 'update_voucher') return '修改凭证'
+  if (op?.action === 'delete_voucher') return '删除凭证'
   return '凭证操作'
 }
 
-/** 提案里一共有多少张凭证、几张新增几张修改（顶部摘要用）。 */
+/** 提案里一共有多少张凭证、几张新增几张修改几张删除（顶部摘要用）。 */
 export function proposalCounts(proposal) {
   const ops = Array.isArray(proposal?.operations) ? proposal.operations : []
   return {
     total: ops.length,
     create: ops.filter((op) => op?.action === 'create_voucher').length,
     update: ops.filter((op) => op?.action === 'update_voucher').length,
+    delete: ops.filter((op) => op?.action === 'delete_voucher').length,
   }
 }

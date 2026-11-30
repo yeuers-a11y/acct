@@ -54,7 +54,7 @@ from typing import Any, Optional, Union, get_args, get_origin
 
 from fastapi import HTTPException
 from mcp.types import CallToolResult, TextContent
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 log = logging.getLogger("cwq")
 
@@ -435,6 +435,61 @@ def internal_error(exc: Exception, *, request_id: str = "-") -> McpError:
     )
 
 
+def _format_loc(loc: tuple) -> str:
+    """把 Pydantic 的 loc 元组格式化成可读路径（如 operations[0].entries[1].amount）。"""
+    parts: list[str] = []
+    for seg in loc:
+        if isinstance(seg, int):
+            if parts:
+                parts[-1] = f"{parts[-1]}[{seg}]"
+            else:
+                parts.append(f"[{seg}]")
+        else:
+            s = str(seg)
+            # 跳过 Pydantic discriminated union 的内部模型名（如 DeleteVoucherOp）
+            if s.endswith("Op") and s[0:1].isupper():
+                continue
+            parts.append(s)
+    return ".".join(parts)
+
+
+def _format_validation_error(exc: ValidationError) -> str:
+    """把 Pydantic ValidationError 整理成简洁可读的中文入参提示（去掉英文 URL 噪音）。"""
+    lines: list[str] = []
+    errs = exc.errors()
+    for err in errs[:12]:
+        loc = _format_loc(err.get("loc") or ())
+        etype = err.get("type") or ""
+        msg = str(err.get("msg") or "")
+        if msg.startswith("Value error, "):
+            msg = msg[len("Value error, "):]
+        if etype == "extra_forbidden":
+            text = "不允许出现多余字段"
+        elif etype == "missing":
+            text = "缺少必填字段"
+        elif etype in ("union_tag_invalid", "union_tag_not_found"):
+            text = f"缺少或无法识别的动作类型（{msg}）"
+        elif etype == "literal_error":
+            expected = (err.get("ctx") or {}).get("expected")
+            text = f"取值不合法，允许：{expected}" if expected else msg
+        elif etype == "list_type":
+            text = "必须是数组"
+        elif etype == "dict_type":
+            text = "必须是对象"
+        elif etype in ("int_parsing", "int_type"):
+            text = "必须是整数"
+        elif etype in ("date_from_datetime_parsing", "date_parsing", "date_type"):
+            text = "日期格式不正确，应为 YYYY-MM-DD"
+        else:
+            text = msg
+        lines.append(f"{loc}：{text}" if loc else text)
+    if len(errs) > 12:
+        lines.append(f"……另有 {len(errs) - 12} 处参数校验错误")
+    return "入参校验未通过：" + "；".join(lines) if len(lines) == 1 else (
+        "入参校验未通过：\n" + "\n".join(f"- {line}" for line in lines)
+    )
+
+
 def to_mcp_error(exc: Exception, *, request_id: str = "-") -> McpError:
     """把**任何**异常映射成一条 MCP 错误。
 
@@ -491,14 +546,12 @@ def to_mcp_error(exc: Exception, *, request_id: str = "-") -> McpError:
             429: McpRateLimited,
         }.get(exc.status_code or 400, McpBadRequest)
         return cls(detail, code=code, status_code=exc.status_code or 400)
+    if isinstance(exc, ValidationError):
+        friendly = _format_validation_error(exc)
+        return McpBadRequest(friendly, detail={"exception": friendly})
     if isinstance(exc, ValueError):
         # **ValueError 的消息是我们自己写的中文**（``find_period_by_code`` /
-        # ``merge_by_code`` / 出参模型的 Pydantic 校验错都在这一类），
-        # 可以原样回给调用方。
-        #
-        # 但出参模型校验错（``ValidationError`` 是 ``ValueError`` 的子类）
-        # **必须带上原始异常**：它的消息里是「哪个字段、哪一格、期望什么类型」，
-        # 那正是「报表渲染不出来」这类问题的答案。
+        # ``merge_by_code``），可以原样回给调用方。
         detail = {"exception": _exception_summary(exc)}
         return McpBadRequest(str(exc), detail=detail)
     # SQLAlchemy 的 DBAPIError 家族。

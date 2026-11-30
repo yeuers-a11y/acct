@@ -20,6 +20,9 @@
           <span class="review-badge" :class="statusClass">{{ statusText }}</span>
           <span v-if="remainText" class="review-remain" :class="{ warn: isExpiringSoon }">{{ remainText }}</span>
         </template>
+        <el-button v-if="applied && bookId" size="small" type="primary" plain @click="goToBookVouchers">
+          查看凭证
+        </el-button>
         <router-link class="review-back" to="/books">返回系统</router-link>
       </div>
     </header>
@@ -82,9 +85,8 @@
       <div class="review-paper">
         <section class="paper-block">
           <h2 class="brief-title">{{ briefTitle }}</h2>
-          <!-- 只有「又有新增又有修改」时才值得再说一遍：全是修改时，
-               标题里的「要改 N 张凭证」已经说完了一切。 -->
-          <p v-if="count.create && count.update" class="brief-count">{{ countText }}</p>
+          <!-- 有多种动作类型（或含删除）时列出明细计数。 -->
+          <p v-if="showCountLine" class="brief-count">{{ countText }}</p>
 
           <div class="brief-block">
             <span class="brief-label">AI 为什么这么改</span>
@@ -95,6 +97,34 @@
             {{ checkLine.ok ? '✓' : '✗' }} {{ checkLine.text }}
           </p>
 
+          <p v-for="(warn, wi) in orderWarnings" :key="`ow-${wi}`" class="brief-warn">
+            ⚠ {{ warn }}
+          </p>
+
+        </section>
+
+        <!-- 大提案导航工具栏（多月或 4 张以上凭证时出现）：按月筛选、只看变动行、一键折叠。 -->
+        <section v-if="showFilterBar" class="paper-block review-toolbar">
+          <div v-if="availablePeriods.length > 1" class="toolbar-periods">
+            <button type="button" class="period-pill" :class="{ active: activePeriod === 'ALL' }"
+                    @click="activePeriod = 'ALL'">
+              全部（{{ ops.length }}）
+            </button>
+            <button v-for="p in availablePeriods" :key="p.code" type="button"
+                    class="period-pill" :class="{ active: activePeriod === p.code }"
+                    @click="activePeriod = p.code">
+              {{ p.code }}（{{ p.count }}）
+            </button>
+          </div>
+          <div class="toolbar-controls">
+            <label v-if="count.update > 0" class="toolbar-toggle">
+              <input v-model="onlyChangedRows" type="checkbox" />
+              <span>只看有变动的分录</span>
+            </label>
+            <button type="button" class="toolbar-btn" @click="toggleAllCollapsed">
+              {{ allVisibleCollapsed ? '全部展开' : '全部折叠' }}
+            </button>
+          </div>
         </section>
 
         <!-- 第二阶段的动作：各按各的业务内容左右对照。**不套凭证分录那张表** ——
@@ -141,21 +171,22 @@
           <p v-for="(note, i) in op.notes" :key="i" class="op-note">{{ note }}</p>
         </section>
 
-        <!-- 首期：凭证新增/修改 —— 老的分录对照表原样保留。 -->
+        <!-- 首期：凭证新增/修改/删除 —— 老的分录对照表扩展支持删除与大提案折叠筛选。 -->
         <template v-if="!accounting">
-        <section v-for="(op, index) in ops" :key="index" class="paper-block">
-          <div class="op-head">
+        <section v-for="{ op, index } in visibleOps" :key="index" class="paper-block">
+          <div class="op-head" :class="{ 'is-collapsible': ops.length > 1 }"
+               @click="ops.length > 1 && toggleCollapsed(index)">
             <h2>{{ op.title }}</h2>
-            <span v-if="!op.create && op.changedCount" class="op-changed">改了 {{ op.changedCount }} 处</span>
+            <span v-if="op.remove" class="op-removed">将删除</span>
+            <span v-if="!op.create && !op.remove && op.changedCount" class="op-changed">改了 {{ op.changedCount }} 处</span>
             <span v-if="op.orderChanged" class="op-changed">分录顺序调整</span>
             <span class="op-sub">{{ opSubtitle(op) }}</span>
-            <!-- 借贷平跟着标题一行、推到最右（用户 2026-11-14 让挪上来的），
-                 不再单占表格下面那行。 -->
-            <p class="balance-note" :class="{ bad: !op.total.balanced }">
+            <p v-if="!op.remove" class="balance-note" :class="{ bad: !op.total.balanced }">
               {{ op.total.balanced ? '✓ 借贷平' : '✗ 借贷不平，请不要确认' }}
             </p>
+            <span v-if="ops.length > 1" class="op-fold-hint">{{ isCollapsed(index) ? '展开' : '收起' }}</span>
           </div>
-          <div class="compare">
+          <div v-show="!isCollapsed(index)" class="compare">
             <div class="compare-head">
               <div class="cell">{{ beforeLabel }}</div>
               <div class="cell">{{ afterLabel }}</div>
@@ -164,6 +195,11 @@
             <div v-if="op.create" class="compare-row">
               <div class="cell before muted">这张凭证还不存在</div>
               <div class="cell after">{{ applied ? '已新增这张凭证' : terminal ? '原拟新增这张凭证' : '确认后新增这张凭证' }}</div>
+            </div>
+
+            <div v-if="op.remove" class="compare-row is-removed">
+              <div class="cell before">原凭证（将整张删除）</div>
+              <div class="cell after muted">{{ applied ? '这张凭证已被删除' : terminal ? '原拟删除这张凭证' : '确认后这张凭证将被删除' }}</div>
             </div>
 
             <!-- AI 能改的头字段只有日期/备注这两个；哪个真变了就显哪一个 ——
@@ -190,7 +226,7 @@
               </div>
             </div>
 
-            <div v-for="row in op.rows" :key="row.index"
+            <div v-for="row in displayRows(op)" :key="row.index"
                  class="compare-row" :class="[`is-${row.state}`, { quiet: row.state === 'same' }]">
               <div class="cell before">
                 <template v-if="row.before">
@@ -199,7 +235,9 @@
                       <span class="dir">{{ row.before.dir }}</span>
                       <span class="subject">{{ row.before.subject }}</span>
                       <span class="amount" :class="{ red: row.before.red }">{{ row.before.amount }} 元</span>
-                      <span v-if="row.before.summary" class="line-sub">{{ row.before.summary }}</span>
+                      <span v-if="row.before.summary || row.before.auxText" class="line-sub">
+                        {{ row.before.summary }}<template v-if="row.before.summary && row.before.auxText"> · </template><template v-if="row.before.auxText">辅助：{{ row.before.auxText }}</template>
+                      </span>
                     </span>
                   </span>
                 </template>
@@ -219,15 +257,25 @@
                         <em v-if="row.amountChanged" class="chip">变了</em>
                         <span v-if="row.delta" class="delta">{{ row.delta }} 元</span>
                       </span>
-                      <span v-if="row.after.summary || row.summaryChanged" class="line-sub">
-                        {{ row.after.summary || '（摘要已清空）' }}
+                      <span v-if="row.after.summary || row.summaryChanged || row.after.auxText || row.auxChanged" class="line-sub">
+                        {{ row.after.summary || (row.summaryChanged ? '（摘要已清空）' : '') }}
                         <em v-if="row.summaryChanged" class="chip">变了</em>
+                        <template v-if="row.after.auxText || row.auxChanged">
+                          <template v-if="row.after.summary || row.summaryChanged"> · </template>
+                          辅助：{{ row.after.auxText || '（已清空）' }}
+                          <em v-if="row.auxChanged" class="chip">辅助变更</em>
+                        </template>
                       </span>
                     </span>
                   </span>
                 </template>
                 <span v-else class="muted">{{ applied ? '这一行已删除' : terminal ? '原拟删除这一行' : '这一行会被删掉' }}</span>
               </div>
+            </div>
+
+            <div v-if="hiddenSameCount(op) > 0" class="compare-row hidden-same-row">
+              <div class="cell before muted">已折叠 {{ hiddenSameCount(op) }} 条未变分录</div>
+              <div class="cell after muted">取消勾选「只看有变动的分录」可查看全部</div>
             </div>
 
             <div class="compare-row compare-total" :class="{ 'is-changed': op.total.changed }">
@@ -240,8 +288,8 @@
               <div class="cell after">
                 <span class="line-main total-line">
                   <span class="total-label">合计</span>
-                  <span class="amount strong">{{ op.total.after ? `${op.total.after} 元` : '—' }}</span>
-                  <span v-if="op.total.changed" class="delta">{{ op.total.delta }} 元</span>
+                  <span class="amount strong">{{ op.remove ? '已删除' : (op.total.after ? `${op.total.after} 元` : '—') }}</span>
+                  <span v-if="op.total.changed && op.total.delta" class="delta">{{ op.total.delta }} 元</span>
                 </span>
               </div>
             </div>
@@ -262,41 +310,52 @@
           <div v-for="(row, i) in resultRows" :key="i" class="result-row">
             <span class="result-no">{{ row.voucher_no || '—' }}</span>
             <span>{{ cnDate(row.voucher_date) }}</span>
-            <span class="result-total">合计 {{ row.totals.debit }} 元</span>
+            <span v-if="row.deleted" class="result-deleted">已删除（原合计 {{ row.totals.debit || '—' }} 元）</span>
+            <span v-else class="result-total">合计 {{ row.totals.debit }} 元</span>
           </div>
         </section>
 
       </div>
 
       <footer class="review-actions">
-        <p class="action-hint">{{ actionHint }}</p>
-        <!-- 提案有终态了（已保存/已驳回）就只剩一句说明：再摆两个点不动的按钮
-             会让人以为还能操作。 -->
-        <div v-if="!terminal" class="action-buttons">
-          <el-button :disabled="busy || verifying" :loading="busy && rejecting"
-                     @click="askReject">
-            不用改
-          </el-button>
-          <el-button v-if="staleDetected || stateUnknown" :loading="loading" @click="load">重新加载</el-button>
-          <el-button type="primary" :disabled="!canConfirm" @click="openConfirm">
-            {{ confirmButtonText }}
-          </el-button>
+        <div v-if="footerAlertText" class="footer-alert" role="alert">
+          {{ footerAlertText }}
+        </div>
+        <div class="footer-bar">
+          <p class="action-hint">{{ actionHint }}</p>
+          <!-- 提案有终态了（已保存/已驳回）就只剩一句说明：再摆两个点不动的按钮
+               会让人以为还能操作。 -->
+          <div v-if="!terminal" class="action-buttons">
+            <el-button :disabled="busy || verifying" :loading="busy && rejecting"
+                       @click="askReject">
+              不用改
+            </el-button>
+            <el-button v-if="staleDetected || stateUnknown" :loading="loading" @click="load">重新加载</el-button>
+            <el-button type="primary" :disabled="!canConfirm" @click="openConfirm">
+              {{ confirmButtonText }}
+            </el-button>
+          </div>
+          <div v-else-if="applied && bookId" class="action-buttons">
+            <el-button type="primary" plain @click="goToBookVouchers">去这本账看凭证</el-button>
+          </div>
         </div>
       </footer>
     </template>
 
     <el-dialog v-model="confirmVisible" :title="confirmDialogTitle" width="440px"
-               :close-on-click-modal="false" @closed="password = ''">
+               :close-on-click-modal="false" @opened="onConfirmOpened" @closed="onConfirmClosed">
       <ul class="confirm-list">
         <li>你要确认的改动：{{ confirmSummary }}。</li>
         <li>确认之后：{{ confirmEffect }}，你的账从这一刻才改动。</li>
       </ul>
+      <el-alert v-if="confirmError" type="error" :closable="false" show-icon
+                :title="confirmError" class="confirm-error" />
       <!-- 要不要复核当前密码由服务端决定（提案里冻结着）。免密码的动作
            **照样要本人点确认** —— 不自动提交，也没有第二个人的闸。 -->
       <template v-if="requiresPassword">
         <p class="confirm-password">请输入你的当前密码（只核对这一次，不会保存）</p>
-        <el-input v-model="password" type="password" show-password autocomplete="current-password"
-                  placeholder="当前密码" @keyup.enter="doConfirm" />
+        <el-input ref="passwordInputRef" v-model="password" type="password" show-password
+                  autocomplete="current-password" placeholder="当前密码" @keyup.enter="doConfirm" />
       </template>
       <p v-else class="confirm-password">
         这次不用再输密码 —— 但仍要你本人点「确认保存」才会写进账里。
@@ -313,10 +372,11 @@
 </template>
 
 <script setup>
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
-import { useRoute } from 'vue-router'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { blockedSummary, useProposalReview } from '@/composables/useProposalReview'
+import { useSessionStore } from '@/stores/session'
 import { plainVoucher, proposalCounts, voucherTotals } from '@/utils/proposalDiff'
 import {
   actionSummary, isAccountingProposal, plainActions, plainResults,
@@ -324,6 +384,8 @@ import {
 import { proposalStatusText } from '@/utils/proposalStatus'
 
 const route = useRoute()
+const router = useRouter()
+const sessionStore = useSessionStore()
 
 /** 路径里的 book_id：只接受正整数；缺了就是一条不完整的链接。 */
 const bookId = ref((() => {
@@ -367,7 +429,12 @@ watch(
 
 const password = ref('')
 const confirmVisible = ref(false)
+const confirmError = ref('')
+const passwordInputRef = ref(null)
 const rejecting = ref(false)
+const activePeriod = ref('ALL')
+const onlyChangedRows = ref(false)
+const collapsedSet = ref(new Set())
 
 const statusText = computed(() => proposalStatusText(
   proposal.value?.status, proposal.value?.executed_directly))
@@ -389,14 +456,23 @@ const remainText = computed(() => {
 const isExpiringSoon = computed(() => remainingMs.value !== null && remainingMs.value > 0 && remainingMs.value <= 5 * 60000)
 
 const count = computed(() => proposalCounts(proposal.value))
+const showCountLine = computed(() => {
+  const c = count.value
+  const kinds = [c.create, c.update, c.delete].filter((n) => n > 0).length
+  return kinds > 1 || (c.delete > 0 && !accounting.value)
+})
 const countText = computed(() => {
   const c = count.value
   if (!c.total) return '—'
   const parts = []
   if (c.create) parts.push(`新增 ${c.create} 张`)
   if (c.update) parts.push(`修改 ${c.update} 张`)
+  if (c.delete) parts.push(`删除 ${c.delete} 张`)
   return parts.join(' · ')
 })
+const orderWarnings = computed(() => (
+  Array.isArray(proposal.value?.order_warnings) ? proposal.value.order_warnings : []
+))
 
 /**
  * 第二阶段（账务变更）提案：**不套凭证分录那张表**。
@@ -423,9 +499,24 @@ const briefTitle = computed(() => {
 const bookLabel = computed(() => proposal.value?.book_name || '未知账套')
 const periodLabel = computed(() => {
   const code = String(proposal.value?.period_code || '')
+  const months = (proposal.value?.periods || []).length
+  // 跨年提案：2024~2026
+  const crossYear = /^(\d{4})~(\d{4})$/.exec(code)
+  if (crossYear) {
+    return `${crossYear[1]}–${crossYear[2]} 年度${months ? `（${months} 个月）` : ''}的账`
+  }
+  // 同年多月：2026-06~08
+  const sameYearSpan = /^(\d{4})-(\d{2})~(\d{2})$/.exec(code)
+  if (sameYearSpan) {
+    return `${sameYearSpan[1]}年${Number(sameYearSpan[2])}月–${Number(sameYearSpan[3])}月的账`
+  }
+  // 跨年多月：2025-12~26-02
+  const crossMonthSpan = /^(\d{4})-(\d{2})~(\d{2})-(\d{2})$/.exec(code)
+  if (crossMonthSpan) {
+    return `${crossMonthSpan[1]}年${Number(crossMonthSpan[2])}月–20${crossMonthSpan[3]}年${Number(crossMonthSpan[4])}月的账`
+  }
   // 年度提案：period_code 是四位年份，实际覆盖的月份在 periods 里。
   if (/^\d{4}$/.test(code)) {
-    const months = (proposal.value?.periods || []).length
     return `${code} 年度${months ? `（${months} 个月）` : ''}的账`
   }
   const text = cnPeriod(code)
@@ -504,22 +595,105 @@ const errorText = computed(() => {
 // ---- 「给人看」的对照表数据源 ----
 const ops = computed(() => (proposal.value?.operations || []).map(plainVoucher))
 
+const availablePeriods = computed(() => {
+  const map = new Map()
+  for (const op of ops.value) {
+    if (!op.periodCode) continue
+    map.set(op.periodCode, (map.get(op.periodCode) || 0) + 1)
+  }
+  return [...map.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([code, n]) => ({ code, count: n }))
+})
+
+const showFilterBar = computed(() => !accounting.value
+  && (availablePeriods.value.length > 1 || ops.value.length >= 4))
+
+const visibleOps = computed(() => {
+  const items = ops.value.map((op, index) => ({ op, index }))
+  if (activePeriod.value === 'ALL') return items
+  return items.filter(({ op }) => op.periodCode === activePeriod.value)
+})
+
+const allVisibleCollapsed = computed(() => visibleOps.value.length > 0
+  && visibleOps.value.every(({ index }) => collapsedSet.value.has(index)))
+
+function isCollapsed(index) {
+  return collapsedSet.value.has(index)
+}
+
+function toggleCollapsed(index) {
+  const next = new Set(collapsedSet.value)
+  if (next.has(index)) next.delete(index)
+  else next.add(index)
+  collapsedSet.value = next
+}
+
+function toggleAllCollapsed() {
+  const next = new Set(collapsedSet.value)
+  if (allVisibleCollapsed.value) {
+    for (const { index } of visibleOps.value) next.delete(index)
+  } else {
+    for (const { index } of visibleOps.value) next.add(index)
+  }
+  collapsedSet.value = next
+}
+
+function displayRows(op) {
+  if (!onlyChangedRows.value || op.create || op.remove) return op.rows
+  const changed = op.rows.filter((row) => row.state !== 'same')
+  return changed.length ? changed : op.rows
+}
+
+function hiddenSameCount(op) {
+  if (!onlyChangedRows.value || op.create || op.remove) return 0
+  const shown = displayRows(op).length
+  return Math.max(0, op.rows.length - shown)
+}
+
+const footerAlertText = computed(() => {
+  if (unknownAction.value) return '这份提案里有本页不认识的改动，不能确认。'
+  if (staleDetected.value) return '账上内容变了，预览已失效，请点「重新加载」。'
+  if (stateUnknown.value) return '刚才那一下的结果还没核实到，请点「重新加载」确认。'
+  if (expired.value) return '这张提案已经过期，请让 AI 重新提交。'
+  if (errorText.value) return `保存没有成功：${errorText.value}`
+  if (systemBlocked.value && !terminal.value) return `现在不能确认：${systemBlocked.value}`
+  return ''
+})
+
+watch(() => proposal.value?.id, () => {
+  activePeriod.value = 'ALL'
+  onlyChangedRows.value = false
+  collapsedSet.value = new Set()
+})
+
 const resultRows = computed(() => {
   const result = Array.isArray(proposal.value?.result) ? proposal.value.result : []
   return result.map((snapshot) => ({
     voucher_no: snapshot?.voucher_no,
     voucher_date: snapshot?.voucher_date,
     status: snapshot?.status,
+    deleted: Boolean(snapshot?.deleted || snapshot?.action === 'delete_voucher'),
     totals: voucherTotals(snapshot),
   }))
 })
 
+async function goToBookVouchers() {
+  if (!bookId.value) return
+  try {
+    await sessionStore.setBook(bookId.value)
+  } catch {
+    // 切换账套失败时仍回列表页
+  }
+  void router.push('/vouchers')
+}
+
 /** 一句话交代这张凭证是什么：日期 · 凭证号。 */
 function opSubtitle(op) {
   const date = cnDate(op.date)
-  // 跨月改日期时后端不冻结新凭证号（要等目标期间重排），此时没有号可显示。
   const no = op.create ? '保存时按正常规则自动排号'
-    : (op.voucherNo || '改到目标月份后按该期间重新排号')
+    : op.remove ? (op.voucherNo || '')
+      : (op.voucherNo || '改到目标月份后按该期间重新排号')
   return [date, no].filter(Boolean).join(' · ')
 }
 
@@ -538,12 +712,25 @@ function cnPeriod(text) {
 function openConfirm() {
   if (!canConfirm.value) return
   password.value = ''
+  confirmError.value = ''
   confirmVisible.value = true
+}
+
+function onConfirmOpened() {
+  if (requiresPassword.value) {
+    void nextTick(() => passwordInputRef.value?.focus?.())
+  }
+}
+
+function onConfirmClosed() {
+  password.value = ''
+  confirmError.value = ''
 }
 
 async function doConfirm() {
   if (busy.value || verifying.value) return
   if (requiresPassword.value && !password.value) return ElMessage.warning('请输入当前密码')
+  confirmError.value = ''
   const path = route.fullPath
   // 免密码的动作照样要本人点这一下 —— 只是不替服务端「顺手」递一个空密码。
   const result = await confirm(requiresPassword.value ? password.value : '')
@@ -572,19 +759,26 @@ async function doConfirm() {
     return
   }
   if (result.reason === 'unknown') {
-    // 结果不明：不重发，页面继续核实；**按钮不锁死** ——
-    // 锁死就是两颗灰按钮，页面看着像死了，而「不明」本来就不是「不能操作」。
     confirmVisible.value = false
     ElMessage.warning('没能确认刚才那一下有没有保存成功。页面会自己继续查，也可以重新加载后再点一次确认（服务端不会重复执行）。')
     return
   }
   if (result.reason === 'not-applied') {
-    // 核实完了：提案到了终态，但**不是已保存** —— 账一个数都没动。
     confirmVisible.value = false
     ElMessage.warning('没有保存成：这张提案已经结束，你的账一个数都没动。')
     return
   }
-  // rejected：服务端明确拒绝，红字已由拦截器弹出；留在对话框外方便看清页面状态
+  // rejected：若提案本身仍可确认（如输错当前密码），留在弹窗内重输并聚焦密码框，
+  // 不把弹窗关掉让人重头点一次；仅当提案已失效或不可确认时关闭弹窗。
+  if (!terminal.value && canConfirm.value) {
+    confirmError.value = result.error?.response?.data?.detail
+      || result.error?.message
+      || '确认未通过，请检查后重试'
+    if (requiresPassword.value) {
+      void nextTick(() => passwordInputRef.value?.focus?.())
+    }
+    return
+  }
   confirmVisible.value = false
 }
 
@@ -707,18 +901,84 @@ onUnmounted(stop)
 .brief-check { margin: 12px 0 0; font-size: 13px; }
 .brief-check.ok { color: var(--cwq-ok); }
 .brief-check.bad { color: var(--cwq-danger); }
+.brief-warn { margin: 8px 0 0; font-size: 12px; color: #b45309; line-height: 1.6; }
+
+/* ---------------- 大提案筛选与折叠栏 ---------------- */
+.review-toolbar {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  background: #f8fafc;
+  padding-top: 12px !important;
+  padding-bottom: 12px !important;
+}
+.toolbar-periods { display: flex; flex-wrap: wrap; gap: 6px; }
+.period-pill {
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--cwq-border);
+  background: #fff;
+  color: #475569;
+  font-size: 12px;
+  cursor: pointer;
+}
+.period-pill.active {
+  background: var(--cwq-primary);
+  border-color: var(--cwq-primary);
+  color: #fff;
+  font-weight: 600;
+}
+.toolbar-controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.toolbar-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: #475569;
+  cursor: pointer;
+}
+.toolbar-btn {
+  padding: 4px 10px;
+  border: 1px solid var(--cwq-border);
+  border-radius: 6px;
+  background: #fff;
+  color: #475569;
+  font-size: 12px;
+  cursor: pointer;
+}
+.toolbar-btn:hover { border-color: #9db4e5; color: #1d4ed8; }
 
 /* ---------------- 对照表 ---------------- */
 .op-head {
   display: flex;
-  /* 标题、徽章、日期按基线排的时候，带底色的小徽章会歪下去一两个像素
-     —— 改成上下居中，三样才对得齐（用户 2026-11-14 指出的）。 */
   align-items: center;
   gap: 10px;
   flex-wrap: wrap;
   margin-bottom: 11px;
 }
+.op-head.is-collapsible { cursor: pointer; user-select: none; }
 .op-head h2 { margin: 0; font-size: 15px; }
+.op-removed {
+  font-size: 11px;
+  font-weight: 600;
+  color: #b91c1c;
+  background: #fee2e2;
+  border-radius: 4px;
+  padding: 2px 7px;
+}
+.op-fold-hint {
+  font-size: 12px;
+  color: #64748b;
+  margin-left: 4px;
+}
+.hidden-same-row .cell { padding-top: 7px; padding-bottom: 7px; background: #fafbfc; }
+.result-deleted { color: #b91c1c; font-size: 13px; }
 .op-changed {
   font-size: 11px;
   font-weight: 600;
@@ -868,10 +1128,8 @@ onUnmounted(stop)
 /* ---------------- 底部操作 ---------------- */
 .review-actions {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 14px;
-  flex-wrap: wrap;
+  flex-direction: column;
+  gap: 10px;
   margin-top: 12px;
   padding: 14px 16px;
   background: #fff;
@@ -881,11 +1139,28 @@ onUnmounted(stop)
   bottom: 0;
   box-shadow: 0 -2px 12px rgba(15, 23, 42, 0.06);
 }
+.footer-alert {
+  padding: 8px 12px;
+  border-radius: 6px;
+  background: #fef2f2;
+  border: 1px solid #fecaca;
+  color: #b91c1c;
+  font-size: 12px;
+  line-height: 1.5;
+}
+.footer-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+}
 .action-hint { margin: 0; font-size: 12px; line-height: 1.7; color: var(--cwq-muted); flex: 1 1 320px; }
 .action-buttons { display: flex; gap: 8px; flex-wrap: wrap; }
 .action-buttons :deep(.el-button + .el-button) { margin-left: 0; }
 
 .confirm-list { margin: 0 0 10px; padding-left: 18px; font-size: 13px; line-height: 1.9; color: #475569; }
+.confirm-error { margin-bottom: 10px; }
 .confirm-password { margin: 0 0 8px; font-size: 13px; color: var(--cwq-muted); }
 
 @media (max-width: 720px) {
