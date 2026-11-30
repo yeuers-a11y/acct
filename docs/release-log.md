@@ -12,6 +12,67 @@
 
 ---
 
+## 2026-11-30（第九趟）· 生产机 43.138.178.174（MCP 全链路深度优化：协议层、工具面、账簿引擎与索引）`5691bb9e34ed`
+
+**上的是什么**：宿主整包，一整趟。线上被替换的那一版是 `a0b7e125d0e5`
+（11-30 第八趟，MCP 提案面放开删凭证与跨期批量）。
+
+**前端逐字未变**：这趟只动后端与迁移，前端产物与上一版**同名**
+（入口包仍是 `index-BlheX8cJ.js`，sha256 `726258278ff0cb3b…`，与本地产物
+逐字相同）。`migrations/` 变了 —— 新增 `0066_mcp_hot_path_indexes`，
+只加 4 条复合索引，不动表结构与数据，降级逐条删索引，完全无损。
+`deploy/` **逐字未变**（发布脚本自校验不变）。
+
+这一趟改的是 MCP 的**整条链路** —— 从协议层一直到账簿引擎：
+
+| 层 | 内容 |
+| --- | --- |
+| 协议层 | 未知参数拦下并给中文提示；Schema 清掉冗余 `title`；入参校验错误中文化；token 写入节流；期间/日期边界校验补齐 |
+| 凭证与明细 | 金额上下界联动；`period_code` / `voucher_ids` / `summary_preview` / `entry_count` 补齐；跨年逐期余额连续性；TSV 分页计数；`monthly_detail` 带 `voucher_id`、多条件筛选取并集；`account_ledger_line` 支持 `subject_code` 与倒序；`fund_line` 默认精简 `sources` 并支持多维筛选 |
+| 导航与账套 | `list_periods(year)`、`find_subjects(code_prefix)`；账套摘要补 `role` 与 `archived`；现金科目带 `is_leaf` / `active` |
+| 分析与报表 | 同比负基数不再反转（改为绝对差额，基数 ≤ 0 时百分比为 null）；趋势补 `totals` 与 `has_vouchers`；资产负债表 `carry_forward_excluded` 口径；`include_zero`；`get_report_design(include_empty=False)` 摘要一致，`modify_report` 返回 `structure_digests` |
+| 账簿引擎 | `LedgerEngine` 的全账套前缀切片可复用 —— 逐科目查不再重复拷贝整张发生额表 |
+| 索引（0066） | `voucher(book_id, period_id, status)`、`subject(book_id, code)`、`bank_statement(book_id, account_subject_code)`、`bank_statement_row(statement_id, tx_date, seq)` |
+
+### 闸门
+
+| 闸门 | 结果 |
+| --- | --- |
+| 后端全量 `pytest tests/` | **4728 passed / 24 skipped**（224 秒） |
+| 前端 `node --test tests/*.test.mjs` | **346 passed** |
+| 前端 `VITE_BASE=https://cdn.xins.live/ npm run build` | 通过（brotli 172 个文件） |
+| 文档三闸（regroup / toc / refs） | 全绿；重建后 `ARCHITECTURE.md` **逐字未变** |
+| `deploy/tests/test_deploy.sh` 沙箱演练 | **通过 365 / 失败 0** |
+| `tools/check-artifact-clean.py` | 通过（backend 407 / deploy 48 / frontend 352 个成员） |
+| `docker build -t cwq-api:ci backend` | **未跑** —— 要联网装依赖，本机离线环境跑不了 |
+
+### 发布过程
+
+19:07:46 开始 → 19:08:29「✅ 发布完成」，**约 43 秒**，退出码 0。
+迁移 `0065_db_tuning_indexes → 0066_mcp_hot_path_indexes` 已执行；
+`dist -> releases/dist-5691bb9e34ed-20261130-190746`；
+运行时配置装配为 `apiBase=/api`、`assetBase=https://cdn.xins.live/`。
+
+### 上线后核对
+
+- `ActiveState=active`、`NRestarts=0`（重启于 19:08:23）、`/api/health` 200；
+- 线上 `runtime-config.js` 的 `version` 就是 `5691bb9e34ed`；
+- 4 条新索引在生产库 `cwq` 里**都已存在**（`pg_indexes` 查到 4 行，
+  无重复）；
+- 线上 `assets/index-BlheX8cJ.js` 的 sha256 与本地产物**逐字相同**
+  （`726258278ff0cb3b…`）；首页 200，入口包名未变；
+- `POST /api/mcp` 5 次全部到达源站（401 = 路由与鉴权正常），零 522。
+
+### 已知问题 / 限制
+
+- **新能力没有在生产真跑一遍业务数据** —— 协议层的入参拦截、同比负基数的
+  绝对差额、`totals` / `has_vouchers` 这些口径变化，回归只在本地全量用例里
+  验过，生产上只验到服务健康、路由通、索引到位。
+- **docker 镜像这一轮没构建**，镜像里能不能跑通这次迁移没验。
+- 真实浏览器只验了首页加载与入口包一致，没有登录后逐页点。
+
+---
+
 ## 2026-11-30（第八趟）· 生产机 43.138.178.174（MCP 提案面：放开删凭证与跨期批量，审核页跟着改）`a0b7e125d0e5`
 
 **上的是什么**：宿主整包，**一整趟**。线上被替换的那一版是 `37e75a94aa64`
