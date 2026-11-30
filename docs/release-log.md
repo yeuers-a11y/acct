@@ -12,6 +12,92 @@
 
 ---
 
+## 2026-11-30 · 生产机 43.138.178.174（共享卡：多个容缺组可原子合并为更大的核对组）`e3b61cd1ad89`
+
+**上的是什么**：宿主整包，HEAD `e3b61cd1ad89`（线上被替换的那一版是 `b6842da3f6e1`）。
+12 个文件、+1135/−38：后端 `sharedcard/service.py`、`sharedcard/ctx.py`、
+`mcp/server.py`、`mcp/tools/sharedcard.py`，前端 `sharedcard/model.js`、
+`SharedCardView.vue`、`WorkBenchTab.vue`、`LinksCompareTab.vue`，以及
+`ARCHITECTURE.md` 与两侧测试。**`deploy/` 逐字未变**（发布脚本 sha256
+`2bd10729…`，目标机上那份与本地相同）。入口 `index-Kda5IACm.js`。
+
+**这一趟要解决的事**：容缺组只能「建组 → 补流水」一条路走到黑 —— 几笔凭证
+因为当时以为要分开核，先建成了几个小容缺组，等发现其实可以一起对时，只能
+全部撤销重来。现在：请求带 `merge_group_ids` 可把多个未核平的容缺组（以及
+可选的 `tx_ids` / `entry_ids`）原子合并成一个更大的核对组。
+
+合并按全量银行流水与账面分录的带符号净额重算差额与方向：仍有差额时未填
+`note` 就自动沿用各原组原因（去重拼接）；差额归零直接核平；无流水且借贷
+净额恰为 0 自动转 `OFFSET` 账面互抵。落库走
+`ctx.data.replace_recon_groups` —— 同一事务里删旧 `GROUP` 头（级联释放
+`CLAIM`，逐条校验 `rowcount == 1` 防并发撤销）、插新组，旧 `HISTORY`
+照常留档；任一步冲突整笔回滚，原组无损。页面在「对账工作台」（多选容缺组
+或容缺组 + 新凭证）与「关联对照」（容缺未平卡片多选）两个入口都能合并，
+与 MCP `link_shared_card_vouchers(merge_group_ids=...)` 共用同一套校验。
+
+### 闸门
+
+| 闸门 | 结果 | 说明 |
+| --- | --- | --- |
+| 后端 `test_sharedcard.py` + `test_mcp_tools_sharedcard.py` | **135 passed / 14 skipped** | 含新增 REST 与 MCP 两条合并全链路用例（分组建组 → 合并 → 回查 → 补流水抵平） |
+| 后端全量 pytest | **未跑** | 改动只在共享卡与 MCP 工具面；只跑了直接相关的两个文件 |
+| 前端 `node --test tests/*.test.mjs` | **348 passed / 0 failed** | 含新增容缺组合并判定与页面用例 |
+| 文档四闸（回归重建 / 目录锚点 / 段号契约 / 反向测试） | **全过** | 已提交状态下 `archdoc-regroup.py` 重建无 diff |
+| 前端 `VITE_BASE=https://cdn.xins.live/ pnpm run build` | **通过** | brotli 预压缩 172 个文件，2451 KB → 709 KB |
+| `tools/check-artifact-clean.py` | **通过**（后端 407 / deploy 48 / 前端 352 个成员） | |
+| `sha256sum --check` | 本地 3 个 OK；目标机再校验 3 个 OK | |
+| **GitHub Actions** | **没跑成** | 推送后 5 个 job 全部 1–2 秒失败、没有日志；annotation 仍是账户付费额度问题（`The job was not started because recent account payments have failed…`） |
+| `deploy/tests/test_deploy.sh` 沙箱演练 | **未重跑** | `deploy/` 逐字未变，沿用上一版结果 |
+
+### 投放与发布
+
+产物本地出（`dist-artifacts/release-e3b61cd1ad89/`，`COPYFILE_DISABLE=1`），
+五个文件投放 `/root/cwq-release-e3b61cd1ad89/artifact/`，发布脚本从产物里取
+（`tar -xzf cwq-deploy-e3b61cd1ad89.tar.gz -C /root/cwq-release-e3b61cd1ad89/`）。
+四个参数一次给全（`APP_DIR` / `BACKUP_DIR` / `ARTIFACT_DIR` /
+`CWQ_DEPLOY_ALLOW_NONSTANDARD_APP_DIR=1`），`setsid` 脱离 SSH 会话。
+
+| 时刻 | 事件 |
+| --- | --- |
+| 21:45:40 | 目标机复核三个归档 OK，产物版本 `e3b61cd1ad89` |
+| 21:45:52 | `schema 版本：0066_mcp_hot_path_indexes (head)`（与迁移前相同 ⇒ 迁移是空操作）；启动预检通过；socket 判定四项全过 |
+| 21:45:53 | 代码切到 `e3b61cd1ad89`；静态资源按哈希增量上传 OSS（174 个文件，跳过 74 个已存在的） |
+| 21:46:24 | 前端 `dist -> releases/dist-e3b61cd1ad89-20261130-214540` |
+| 21:46:29 | `/api/health` 应答；前端在服务且版本对账通过 |
+| 21:46:31 | 7/7 发布后体检通过，**退出码 0，发布完成**（全程约 51 秒） |
+
+日志 `/root/deploy-e3b61cd1ad89.log`，退出码 `/root/deploy-e3b61cd1ad89.exit`（= **0**）。
+
+### 发布后核验（生产，只读）
+
+| 检查 | 结果 |
+| --- | --- |
+| `runtime-config.js` 的 `version` | `e3b61cd1ad89`（`apiBase=/api`、`assetBase=https://cdn.xins.live/`） |
+| 入口 `index-Kda5IACm.js`（CDN） | **sha256 与本地构建逐字相同**（`386402b1…`），`200`、339,837 字节 |
+| `systemctl is-active cwq-api` / `/api/health` | `active` / `{"ok":true,"service":"cwq-accounting","env":"prod"}` |
+| `frontend/dist` 指向 | `releases/dist-e3b61cd1ad89-20261130-214540` |
+| 线上代码里的新逻辑 | `sharedcard/service.py:4600` 起有 `merge_group_ids` 分支与互斥校验 |
+| `POST /api/mcp` | `401`（到达源站） |
+| 重启后日志 | `journalctl -u cwq-api -p warning` 无条目 |
+
+**没做的核验**：没有在生产页面上用浏览器登录点一遍合并操作（自动模式登录
+分类器挡着）。替代证据是**字节一致性** —— 线上入口 chunk 与本地跑过 348 条
+前端用例的那份构建逐字节相同。
+
+### 已知问题 / 待办
+
+1. **已打开着的浏览器窗口要刷新一次** —— 旧 chunk 会 404。
+2. **容缺组合并在生产上还没有真实样本**：本轮只用测试库验过合并、回查与
+   合并后补流水抵平。
+3. **后端只跑了直接相关的两个测试文件**，全量 pytest 未跑（CI 因账户额度
+   仍未启动）。
+4. 既有的间歇失败 `test_scheduler.py::test_claim_lease_retry_reuses_same_occurrence`
+   仍在账上，与本轮无关。
+5. 发布流水里 `b6842da` 那条被记在文件末尾（应在上方按时间倒序排列），
+   本轮未改动它。
+
+---
+
 ## 2026-11-30（第九趟）· 生产机 43.138.178.174（MCP 全链路深度优化：协议层、工具面、账簿引擎与索引）`5691bb9e34ed`
 
 **上的是什么**：宿主整包，一整趟。线上被替换的那一版是 `a0b7e125d0e5`
