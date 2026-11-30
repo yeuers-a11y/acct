@@ -168,7 +168,7 @@
             </span>
 
             <el-button
-              v-if="g.active && g.kind === 'partial'"
+              v-if="g.active && g.kind === 'partial' && canRevokeGroup(g)"
               size="small"
               type="warning"
               plain

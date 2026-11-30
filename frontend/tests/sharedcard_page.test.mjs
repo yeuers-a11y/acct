@@ -365,3 +365,233 @@ test('连续资金线断点识别与差额计算', () => {
   assert.equal(chainGaps(issues, txMap, '').length, 2)
   assert.equal(computeChainDiff({ opening: 1000, debit: 500, credit: 200, closing: 1400 }), 100)
 })
+
+test('容缺组补缺：勾选单张凭证时显示剩余缺口金额而非凭证总额，且支持收入/支出/多付退款', () => {
+  const { evaluateVerdict, partialGroupGapSigned } = model
+  const bookMap = new Map([[1, { id: 1, name: '甲账套' }]])
+
+  // 场景 1：凭证借方 10000 元，已配银行收入 2000 元，剩余缺口 8000 元
+  const entryIn10k = { id: 201, book_id: 1, direction: 'DEBIT', amount_cents: 1000000, reference_ok: true, period: '2026-08' }
+  const partialIn = {
+    id: 21,
+    direction: 'IN',
+    diff_cents: -800000,
+    books: [{ book_id: 1, amount_cents: 1000000 }],
+    entries: [201],
+    bank_snapshot: [{ id: 'tx-a', direction: 'IN', amount_cents: 200000 }],
+    entry_snapshot: [{ id: 201, book_id: 1, direction: 'DEBIT', amount_cents: 1000000 }],
+  }
+  assert.equal(partialGroupGapSigned(partialIn), 800000)
+
+  const baseCtx = {
+    txGroupOf: () => null,
+    entryGroupOf: id => (id === 201 ? partialIn : null),
+    canWriteBooks: [1],
+    bookMap,
+    ownerOf: t => t.owner_book_id,
+    ownerConflictOf: t => t.ownership === 'CONFLICT',
+  }
+
+  // 仅勾选容缺凭证（尚未选流水）：topup 已进入补缺态，entryTotal 显示缺口 8000（非 10000），diff 显示 -8000
+  const beforePick = evaluateVerdict({ ...baseCtx, pickedBank: [], pickedEntries: [entryIn10k] })
+  assert.equal(beforePick.ok, false)
+  assert.equal(beforePick.topup.id, 21)
+  assert.equal(beforePick.entryTotal, 800000)
+  assert.equal(beforePick.diff, -800000)
+  assert.equal(beforePick.needsNote, false)
+  assert.match(beforePick.text, /8,000\.00/)
+
+  // 勾选 8000 补缺流水：entryTotal 仍为 8000，diff 归零
+  const txIn8k = { id: 'tx-b', direction: 'IN', amount_cents: 800000, owner_book_id: 1, ownership: 'MANUAL' }
+  const afterPick = evaluateVerdict({ ...baseCtx, pickedBank: [txIn8k], pickedEntries: [entryIn10k] })
+  assert.equal(afterPick.ok, true)
+  assert.equal(afterPick.entryTotal, 800000)
+  assert.equal(afterPick.diff, 0)
+
+  // 场景 2：支出方向凭证贷方 10000 元，已配银行支出 2000 元，剩余缺口 -8000 元
+  const entryOut10k = { id: 202, book_id: 1, direction: 'CREDIT', amount_cents: 1000000, reference_ok: true, period: '2026-08' }
+  const partialOut = {
+    id: 22,
+    direction: 'OUT',
+    diff_cents: -800000,
+    books: [{ book_id: 1, amount_cents: 1000000 }],
+    entries: [202],
+    bank_snapshot: [{ id: 'tx-c', direction: 'OUT', amount_cents: 200000 }],
+    entry_snapshot: [{ id: 202, book_id: 1, direction: 'CREDIT', amount_cents: 1000000 }],
+  }
+  assert.equal(partialGroupGapSigned(partialOut), -800000)
+  const outBefore = evaluateVerdict({
+    ...baseCtx,
+    entryGroupOf: id => (id === 202 ? partialOut : null),
+    pickedBank: [],
+    pickedEntries: [entryOut10k],
+  })
+  assert.equal(outBefore.entryTotal, -800000)
+  assert.equal(outBefore.diff, -800000)
+
+  // 场景 3：多付容缺组（支出 10000 vs 贷方 6000，多付 +4000），需要补收入退款 +4000
+  const overpaid = {
+    id: 23,
+    direction: 'OUT',
+    diff_cents: 400000,
+    books: [{ book_id: 1, amount_cents: 600000 }],
+    entries: [203],
+    bank_snapshot: [{ id: 'tx-d', direction: 'OUT', amount_cents: 1000000 }],
+    entry_snapshot: [{ id: 203, book_id: 1, direction: 'CREDIT', amount_cents: 600000 }],
+  }
+  assert.equal(partialGroupGapSigned(overpaid), 400000)
+
+  // 场景 4：无写权限或 stale 容缺组在前端即被拦截
+  const staleGroup = { ...partialIn, stale: true }
+  const staleRes = evaluateVerdict({
+    ...baseCtx,
+    entryGroupOf: id => (id === 201 ? staleGroup : null),
+    pickedBank: [txIn8k],
+    pickedEntries: [entryIn10k],
+  })
+  assert.equal(staleRes.ok, false)
+  assert.match(staleRes.text, /来源已变化/)
+
+  const noPermRes = evaluateVerdict({
+    ...baseCtx,
+    canWriteBooks: [],
+    pickedBank: [txIn8k],
+    pickedEntries: [entryIn10k],
+  })
+  assert.equal(noPermRes.ok, false)
+  assert.match(noPermRes.text, /写权限/)
+
+  // 场景 5：普通支出容缺配对差额符号与后端一致（银行少于账面为负）
+  const txOut2k = { id: 'tx-out-2k', direction: 'OUT', amount_cents: 200000, owner_book_id: 1, ownership: 'MANUAL' }
+  const normalOutPartial = evaluateVerdict({
+    ...baseCtx,
+    entryGroupOf: () => null,
+    pickedBank: [txOut2k],
+    pickedEntries: [entryOut10k],
+    diffNote: '',
+  })
+  assert.equal(normalOutPartial.ok, false)
+  assert.equal(normalOutPartial.diff, -800000)
+  assert.equal(normalOutPartial.needsNote, true)
+})
+
+test('多凭证容缺组：勾选其中一张自动连选组内其余凭证，取消时一并取消', () => {
+  const { toggleEntrySelection, evaluateVerdict } = model
+  const bookMap = new Map([
+    [1, { id: 1, name: '甲账套' }],
+    [2, { id: 2, name: '乙账套' }],
+  ])
+  const e1 = { id: 301, book_id: 1, direction: 'DEBIT', amount_cents: 15000, reference_ok: true, period: '2026-08' }
+  const e2 = { id: 302, book_id: 1, direction: 'DEBIT', amount_cents: 35000, reference_ok: true, period: '2026-08' }
+  const e3 = { id: 303, book_id: 2, direction: 'DEBIT', amount_cents: 150000, reference_ok: true, period: '2026-07' }
+  const normal = { id: 399, book_id: 1, direction: 'DEBIT', amount_cents: 50000, reference_ok: true, period: '2026-08' }
+
+  const entryMap = new Map([e1, e2, e3, normal].map(e => [e.id, e]))
+  // 总额 2000 元，已配银行 1000 元，容缺 1000 元
+  const multiPartial = {
+    id: 31,
+    direction: 'IN',
+    diff_cents: -100000,
+    books: [
+      { book_id: 2, amount_cents: 150000 },
+      { book_id: 1, amount_cents: 50000 },
+    ],
+    entries: [301, 302, 303],
+    bank_snapshot: [{ id: 'tx-1k', direction: 'IN', amount_cents: 100000 }],
+    entry_snapshot: [
+      { id: 301, book_id: 1, direction: 'DEBIT', amount_cents: 15000 },
+      { id: 302, book_id: 1, direction: 'DEBIT', amount_cents: 35000 },
+      { id: 303, book_id: 2, direction: 'DEBIT', amount_cents: 150000 },
+    ],
+  }
+  const entryGroupOf = id => ([301, 302, 303].includes(id) ? multiPartial : null)
+
+  // 只点击金额为 150 元的 e1 -> 自动勾选同组全部 3 张凭证（含跨账套跨月的 e3）
+  const afterCheck = toggleEntrySelection(new Set(), 301, { entryGroupOf, entryMap })
+  assert.deepEqual([...afterCheck].sort((a, b) => a - b), [301, 302, 303])
+
+  // 核对栏显示的待补金额应为容缺组缺口 1000 元，而非 150 元或 2000 元
+  const v = evaluateVerdict({
+    pickedBank: [],
+    pickedEntries: [...afterCheck].map(id => entryMap.get(id)),
+    txGroupOf: () => null,
+    entryGroupOf,
+    canWriteBooks: [1, 2],
+    bookMap,
+    ownerOf: t => t.owner_book_id,
+    ownerConflictOf: () => false,
+  })
+  assert.equal(v.topup.id, 31)
+  assert.equal(v.entryTotal, 100000)
+  assert.equal(v.diff, -100000)
+
+  // 点击组内任意一张（如 e2）取消勾选 -> 同组 3 张一并取消
+  const afterUncheck = toggleEntrySelection(afterCheck, 302, { entryGroupOf, entryMap })
+  assert.deepEqual([...afterUncheck], [])
+
+  // 若先前已选普通分录，再误点容缺分录后取消 -> 普通分录完好保留
+  const withNormal = toggleEntrySelection(new Set([399]), 301, { entryGroupOf, entryMap })
+  assert.deepEqual([...withNormal].sort((a, b) => a - b), [301, 302, 303, 399])
+  const restoreNormal = toggleEntrySelection(withNormal, 301, { entryGroupOf, entryMap })
+  assert.deepEqual([...restoreNormal], [399])
+})
+
+test('同额候选与账面排序：排除已核平分录，容缺组按剩余缺口匹配并支持按缺口金额搜索', () => {
+  const { exactCandidates, exactCandidateTargetCount, filterPendingLedgerEntries, filterPendingBankRows } = model
+  const eSettled = { id: 401, book_id: 1, book_name: '甲', direction: 'DEBIT', amount_cents: 800000, amount: '8000.00', period: '2026-08', voucher_date: '2026-08-01', voucher_no: '记-1', summary: '已核平' }
+  const ePartial1 = { id: 402, book_id: 1, book_name: '甲', direction: 'DEBIT', amount_cents: 300000, amount: '3000.00', period: '2026-08', voucher_date: '2026-08-02', voucher_no: '记-2', summary: '容缺A' }
+  const ePartial2 = { id: 403, book_id: 1, book_name: '甲', direction: 'DEBIT', amount_cents: 700000, amount: '7000.00', period: '2026-08', voucher_date: '2026-08-03', voucher_no: '记-3', summary: '容缺B' }
+  const eOther = { id: 404, book_id: 1, book_name: '甲', direction: 'DEBIT', amount_cents: 500000, amount: '5000.00', period: '2026-08', voucher_date: '2026-08-04', voucher_no: '记-4', summary: '待核对' }
+
+  const settledGroup = { id: 40, direction: 'IN', diff_cents: 0, entries: [401] }
+  const partialGroup = {
+    id: 41,
+    direction: 'IN',
+    diff_cents: -800000,
+    entries: [402, 403],
+    bank_snapshot: [{ id: 'tx-old', direction: 'IN', amount_cents: 200000 }],
+    entry_snapshot: [
+      { id: 402, book_id: 1, direction: 'DEBIT', amount_cents: 300000 },
+      { id: 403, book_id: 1, direction: 'DEBIT', amount_cents: 700000 },
+    ],
+  }
+  const entryGroupOf = id => {
+    if (id === 401) return settledGroup
+    if (id === 402 || id === 403) return partialGroup
+    return null
+  }
+  const entries = [eSettled, ePartial1, ePartial2, eOther]
+  const tx8k = { id: 'tx-8k', tx_date: '2026-09-01', direction: 'IN', amount_cents: 800000, amount: '8000.00' }
+  const tx3k = { id: 'tx-3k', tx_date: '2026-09-02', direction: 'IN', amount_cents: 300000, amount: '3000.00' }
+
+  // 已核平分录 eSettled(8000) 不应再算候选；容缺组(总10000、缺8000) 应命中 tx8k 且只计 1 个候选目标
+  const matched8k = exactCandidates(tx8k, entries, () => true, entryGroupOf)
+  assert.deepEqual(matched8k.map(e => e.id), [402, 403])
+  assert.equal(exactCandidateTargetCount(tx8k, entries, () => true, entryGroupOf), 1)
+
+  // tx3k(3000) 不应误匹配 ePartial1（虽然单张面额 3000，但该容缺组缺口是 8000）
+  assert.deepEqual(exactCandidates(tx3k, entries, () => true, entryGroupOf), [])
+
+  // 选中 8000 银行流水时，账面列表应把缺口为 8000 的容缺组排到顶部（优于 5000 普通分录）
+  const sorted = filterPendingLedgerEntries(entries, {
+    inLedgerScope: () => true,
+    entryGroupOf,
+    pickedBank: [tx8k],
+  })
+  assert.deepEqual(sorted.map(e => e.id), [402, 403, 404])
+
+  // 在账面搜索框搜缺口金额 8000，应能搜到该容缺组的两笔分录
+  const searched = filterPendingLedgerEntries(entries, {
+    inLedgerScope: () => true,
+    entryGroupOf,
+    ledgerQuery: '8000',
+  })
+  assert.deepEqual(searched.map(e => e.id), [402, 403])
+
+  // 银行侧 match 通道：按目标缺口 +8000 精准筛出 tx8k
+  const bankMatched = filterPendingBankRows([tx8k, tx3k], {
+    lane: 'match',
+    matchTargetSigned: 800000,
+  })
+  assert.deepEqual(bankMatched.map(t => t.id), ['tx-8k'])
+})

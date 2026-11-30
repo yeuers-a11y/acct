@@ -144,6 +144,56 @@ export function isPartialGroup(group) {
   return Number.isSafeInteger(group?.diff_cents) && group.diff_cents !== 0
 }
 
+/**
+ * 容缺组还需补入的带符号银行净额（正 = 需补收入 IN，负 = 需补支出 OUT）。
+ *
+ * 与后端 `_top_up` 同口径：
+ * - 有快照时直接用 `entrySigned - oldBankSigned`，无论是少到账、多付待退款
+ *   还是 MIXED 收支混组都精确；
+ * - 无快照时退回按 `direction` 与 `diff_cents` 推算。
+ */
+export function partialGroupGapSigned(group) {
+  if (!isPartialGroup(group)) return 0
+  if (group.bank_snapshot?.length && group.entry_snapshot?.length) {
+    const oldBankSigned = group.bank_snapshot.reduce((n, t) => n + signedTx(t), 0)
+    const entrySigned = group.entry_snapshot.reduce((n, e) => n + signedEntry(e), 0)
+    return entrySigned - oldBankSigned
+  }
+  return group.direction === 'OUT' ? group.diff_cents : -group.diff_cents
+}
+
+/**
+ * 分录在配对/补缺时的目标带符号金额：
+ * 处于有效（非 stale）容缺组时按该组待补缺口算，否则按分录自身借贷金额算。
+ */
+export function entryTargetSigned(entry, group) {
+  if (isPartialGroup(group)) return partialGroupGapSigned(group)
+  return signedEntry(entry)
+}
+
+/**
+ * 勾选/取消勾选账面分录：
+ * 若该分录属于某个容缺组，自动连选（或一并取消）同一容缺组的全部其余分录，
+ * 确保容缺组作为一个整体显示和补平缺口。
+ */
+export function toggleEntrySelection(selectedIds, entryId, { entryGroupOf, entryMap } = {}) {
+  const next = new Set(selectedIds || [])
+  const group = entryGroupOf ? entryGroupOf(entryId) : null
+  if (group && isPartialGroup(group)) {
+    const groupIds = (group.entries || []).filter(id => !entryMap || entryMap.has(id))
+    if (!groupIds.includes(entryId)) groupIds.push(entryId)
+    if (next.has(entryId)) {
+      for (const id of groupIds) next.delete(id)
+    } else {
+      for (const id of groupIds) next.add(id)
+    }
+    return next
+  }
+  if (next.has(entryId)) next.delete(entryId)
+  else next.add(entryId)
+  return next
+}
+
 export function groupBooks(group, bookMap) {
   const list = (Array.isArray(group?.books) ? group.books : [])
     .filter(b => b && Number.isSafeInteger(b.book_id))
@@ -212,13 +262,49 @@ export function computeChainDiff(values) {
   return values.closing - (values.opening + values.debit - values.credit)
 }
 
-export function exactCandidates(tx, entries, inLedgerScope) {
-  return (entries || []).filter(
-    e => inLedgerScope(e)
-      && e.amount_cents === tx.amount_cents
+export function exactCandidates(tx, entries, inLedgerScope, entryGroupOf = null) {
+  if (
+    !tx
+    || !Number.isSafeInteger(tx.amount_cents)
+    || tx.amount_cents <= 0
+    || (tx.direction !== 'IN' && tx.direction !== 'OUT')
+  ) {
+    return []
+  }
+  const txSigned = signedTx(tx)
+  return (entries || []).filter(e => {
+    if (inLedgerScope && !inLedgerScope(e)) return false
+    const g = entryGroupOf ? entryGroupOf(e.id) : null
+    if (g) {
+      if (!isPartialGroup(g) || g.stale) return false
+      return partialGroupGapSigned(g) === txSigned
+    }
+    return Number.isSafeInteger(e.amount_cents)
       && e.amount_cents > 0
-      && ((tx.direction === 'IN' && e.direction === 'DEBIT') || (tx.direction === 'OUT' && e.direction === 'CREDIT')),
-  )
+      && signedEntry(e) === txSigned
+  })
+}
+
+/**
+ * 计算单笔银行流水在账面侧的等额候选目标数（同一容缺组含多笔分录时只计 1 个候选目标）。
+ */
+export function exactCandidateTargetCount(tx, entries, inLedgerScope, entryGroupOf = null) {
+  const matched = exactCandidates(tx, entries, inLedgerScope, entryGroupOf)
+  if (!entryGroupOf) return matched.length
+  const seenPartialGroups = new Set()
+  let count = 0
+  for (const e of matched) {
+    const g = entryGroupOf(e.id)
+    if (g && isPartialGroup(g)) {
+      if (!seenPartialGroups.has(g.id)) {
+        seenPartialGroups.add(g.id)
+        count += 1
+      }
+    } else {
+      count += 1
+    }
+  }
+  return count
 }
 
 /**
@@ -235,6 +321,7 @@ export function filterPendingBankRows(transactions, {
   exactCandidatesOf,
   ownershipLabelOf,
   latestNewIds = [],
+  matchTargetSigned = 0,
 } = {}) {
   const normQuery = String(query || '').trim().toLowerCase().replaceAll(',', '')
   const newSet = new Set(latestNewIds)
@@ -258,6 +345,7 @@ export function filterPendingBankRows(transactions, {
     if (lane === 'conflict') return ownerConflictOf ? ownerConflictOf(tx) : false
     if (lane === 'candidates') return exactCandidatesOf ? exactCandidatesOf(tx).length > 0 : false
     if (lane === 'new') return newSet.has(tx.id)
+    if (lane === 'match') return matchTargetSigned !== 0 && signedTx(tx) === matchTargetSigned
     return true
   })
 
@@ -276,9 +364,18 @@ export function filterPendingLedgerEntries(entries, {
   selectedEntryIds = new Set(),
   pickedBank = [],
 } = {}) {
-  const targetAbs = Math.abs(pickedBank.reduce((total, row) => total + signedTx(row), 0))
+  const bankTargetSigned = pickedBank.reduce((total, row) => total + signedTx(row), 0)
+  const targetAbs = Math.abs(bankTargetSigned)
   const bankAmountSet = new Set(pickedBank.map(t => t.amount_cents))
   const normQuery = String(ledgerQuery || '').trim().toLowerCase().replaceAll(',', '')
+
+  const matchTargetOf = e => {
+    const g = entryGroupOf ? entryGroupOf(e.id) : null
+    if (g && isPartialGroup(g)) {
+      return g.stale ? 0 : partialGroupGapSigned(g)
+    }
+    return signedEntry(e)
+  }
 
   return (entries || [])
     .filter(e => {
@@ -288,21 +385,27 @@ export function filterPendingLedgerEntries(entries, {
       if (onlyPartial && !isPartialGroup(g)) return false
       if (ledgerBook !== 'ALL' && Number(e.book_id) !== Number(ledgerBook)) return false
       if (!normQuery) return true
-      const haystack = [e.book_name, e.summary, e.voucher_no, e.subject_code, e.amount]
+      const gapText = g && isPartialGroup(g) ? cash(Math.abs(g.diff_cents)) : ''
+      const haystack = [e.book_name, e.summary, e.voucher_no, e.subject_code, e.amount, gapText]
         .join(' ')
         .toLowerCase()
         .replaceAll(',', '')
       return haystack.includes(normQuery)
     })
     .slice()
-    .sort((a, b) =>
-      Number(selectedEntryIds.has(b.id)) - Number(selectedEntryIds.has(a.id))
-      || Number(targetAbs > 0 && b.amount_cents === targetAbs) - Number(targetAbs > 0 && a.amount_cents === targetAbs)
-      || Number(bankAmountSet.has(b.amount_cents)) - Number(bankAmountSet.has(a.amount_cents))
-      || String(a.book_name || '').localeCompare(String(b.book_name || ''), 'zh')
-      || String(a.voucher_date || '').localeCompare(String(b.voucher_date || ''))
-      || a.id - b.id,
-    )
+    .sort((a, b) => {
+      const targetA = matchTargetOf(a)
+      const targetB = matchTargetOf(b)
+      return Number(selectedEntryIds.has(b.id)) - Number(selectedEntryIds.has(a.id))
+        || Number(bankTargetSigned !== 0 && targetB === bankTargetSigned)
+          - Number(bankTargetSigned !== 0 && targetA === bankTargetSigned)
+        || Number(targetAbs > 0 && Math.abs(targetB) === targetAbs)
+          - Number(targetAbs > 0 && Math.abs(targetA) === targetAbs)
+        || Number(bankAmountSet.has(Math.abs(targetB))) - Number(bankAmountSet.has(Math.abs(targetA)))
+        || String(a.book_name || '').localeCompare(String(b.book_name || ''), 'zh')
+        || String(a.voucher_date || '').localeCompare(String(b.voucher_date || ''))
+        || a.id - b.id
+    })
 }
 
 /**
@@ -314,16 +417,32 @@ export function evaluateVerdict({
   txGroupOf,
   entryGroupOf,
   canWriteBooks = [],
-  inLedgerScope,
   bookMap,
   diffNote = '',
   ownerOf,
   ownerConflictOf,
 } = {}) {
   const bankTotal = pickedBank.reduce((n, t) => n + signedTx(t), 0)
-  const entryTotal = pickedEntries.reduce((n, e) => n + signedEntry(e), 0)
-  const diff = bankTotal - entryTotal
-  const base = { bankTotal, entryTotal, diff, ok: false, bank: pickedBank, entries: pickedEntries }
+  const rawEntryTotal = pickedEntries.reduce((n, e) => n + signedEntry(e), 0)
+  // 与后端 `_confirm` 一致：同向双侧差额 = |银行净额| - |账面净额|（负 = 银行少于账面，正 = 银行多于账面）。
+  let diff
+  if (bankTotal !== 0 && rawEntryTotal !== 0 && Math.sign(bankTotal) === Math.sign(rawEntryTotal)) {
+    diff = Math.abs(bankTotal) - Math.abs(rawEntryTotal)
+  } else if (bankTotal === 0 && rawEntryTotal !== 0) {
+    diff = -Math.abs(rawEntryTotal)
+  } else {
+    diff = bankTotal - rawEntryTotal
+  }
+  const base = {
+    bankTotal,
+    entryTotal: rawEntryTotal,
+    rawEntryTotal,
+    diff,
+    ok: false,
+    needsNote: false,
+    bank: pickedBank,
+    entries: pickedEntries,
+  }
 
   if (!pickedEntries.length && !pickedBank.length) {
     return { ...base, text: '选择账面分录；银行流水留空时可做账面互抵。' }
@@ -382,20 +501,50 @@ export function evaluateVerdict({
       return { ...base, text: '容缺组补流水只能补流水；新凭证请另建核对组。' }
     }
     const target = held[0]
+    const gapSigned = partialGroupGapSigned(target)
+    const topupBase = {
+      ...base,
+      topup: target,
+      entryTotal: gapSigned,
+      gapSigned,
+      diff: target.diff_cents,
+      needsNote: false,
+    }
     if (target.direction === 'OFFSET') {
-      return { ...base, text: '账面互抵组不能补流水。' }
+      return { ...topupBase, text: '账面互抵组不能补流水。' }
+    }
+    if (target.stale) {
+      return { ...topupBase, text: '这个容缺组的来源已变化，请先在「关联对照」核实原组或撤销后重对。' }
+    }
+    const targetBookIds = [
+      ...new Set([
+        ...groupBooks(target, bookMap).map(b => b.book_id),
+        ...(target.book_id !== null && target.book_id !== undefined ? [target.book_id] : []),
+      ]),
+    ]
+    const permBooks = targetBookIds.length
+      ? targetBookIds
+      : [...new Set(pickedEntries.map(e => e.book_id))]
+    if (permBooks.some(b => !canWriteBooks.includes(b))) {
+      return { ...topupBase, text: '没有这个容缺组所属账套的写权限，不能补流水。' }
     }
     if (!pickedBank.length) {
-      return { ...base, text: '请选择补到的银行流水，再确认补进这个容缺组。' }
+      const needDir = gapSigned > 0 ? '收入' : '支出'
+      const needAmt = cash(Math.abs(gapSigned))
+      const actionHint = target.diff_cents > 0 ? '冲平多出差额' : '补平缺口'
+      return {
+        ...topupBase,
+        text: `容缺组待补 · 需补${needDir} ${needAmt} ${actionHint}，请在左侧勾选对应的银行流水。`,
+      }
     }
     if (pickedBank.some(t => t.has_legacy_voucher)) {
-      return { ...base, text: '所选项目有历史制证状态，需要先核实既有凭证关联。' }
+      return { ...topupBase, text: '所选项目有历史制证状态，需要先核实既有凭证关联。' }
     }
     if (pickedBank.some(t => ownerConflictOf(t))) {
-      return { ...base, text: '所选交易存在归属冲突，请先查看来源并选择归属。' }
+      return { ...topupBase, text: '所选交易存在归属冲突，请先查看来源并选择归属。' }
     }
-    if (target.books?.length && pickedBank.some(t => ownerOf(t) && !target.books.some(b => b.book_id === ownerOf(t)))) {
-      return { ...base, text: '账面账套与既有归属不一致，请先核实归属。' }
+    if (targetBookIds.length && pickedBank.some(t => ownerOf(t) && !targetBookIds.includes(ownerOf(t)))) {
+      return { ...topupBase, text: '账面账套与既有归属不一致，请先核实归属。' }
     }
     let after
     if (target.bank_snapshot?.length && target.entry_snapshot?.length) {
@@ -403,7 +552,7 @@ export function evaluateVerdict({
       const entrySigned = target.entry_snapshot.reduce((n, e) => n + signedEntry(e), 0)
       const newBankSigned = oldBankSigned + bankTotal
       if (!newBankSigned || (entrySigned !== 0 && Math.sign(newBankSigned) !== Math.sign(entrySigned))) {
-        return { ...base, text: '补入流水后银行净额与账面方向相反或为零，请核对后再选。' }
+        return { ...topupBase, text: '补入流水后银行净额与账面方向相反或为零，请核对后再选。' }
       }
       after = Math.abs(newBankSigned) - Math.abs(entrySigned)
     } else {
@@ -413,8 +562,7 @@ export function evaluateVerdict({
     }
     const addLabel = cash(Math.abs(bankTotal))
     return {
-      ...base,
-      topup: target,
+      ...topupBase,
       diff: after,
       ok: true,
       text: `补流水到容缺组 · 本次净补 ${addLabel} · 补后差额 ${cash(after)} · ${pickedBank.length} 笔银行流水${after === 0 ? '；差额归零，这一组已核平。' : '。'}`,
@@ -424,9 +572,6 @@ export function evaluateVerdict({
   const books = [...new Set(pickedEntries.map(e => e.book_id))]
   if (pickedEntries.some(e => !e.reference_ok) || books.some(b => !canWriteBooks.includes(b))) {
     return { ...base, text: '所选分录缺少唯一标识或没有账套写权限，不能确认。' }
-  }
-  if (inLedgerScope && pickedEntries.some(e => !inLedgerScope(e))) {
-    return { ...base, text: '有已选分录不在当前查找范围，请重新选择。' }
   }
 
   // 账面互抵（不选银行流水，一借一贷等额互抵）
@@ -461,14 +606,14 @@ export function evaluateVerdict({
 
   const isMixed = new Set(pickedBank.map(t => t.direction)).size > 1
   if (bankTotal === 0) {
-    if (entryTotal !== 0) {
+    if (rawEntryTotal !== 0) {
       return { ...base, text: '所选银行流水收支相抵后净额为零，无法与非零账面分录配对。' }
     }
   } else {
-    if (!entryTotal) {
+    if (!rawEntryTotal) {
       return { ...base, text: '所选账面分录借贷抵平后净额为零，无法与非零银行净额配对。' }
     }
-    if (Math.sign(entryTotal) !== Math.sign(bankTotal)) {
+    if (Math.sign(rawEntryTotal) !== Math.sign(bankTotal)) {
       return { ...base, text: '所选账面净额与收付方向相反，请核对后再选。' }
     }
   }
@@ -476,7 +621,7 @@ export function evaluateVerdict({
     return { ...base, text: '账面账套与既有归属不一致，请先核实归属。' }
   }
   if (diff !== 0 && !String(diffNote || '').trim()) {
-    return { ...base, text: '两侧金额有差额。可以容缺对应，请先写明差额原因。' }
+    return { ...base, needsNote: true, text: '两侧金额有差额。可以容缺对应，请先写明差额原因。' }
   }
 
   const shares = books
@@ -495,6 +640,7 @@ export function evaluateVerdict({
     ...base,
     books: shares,
     mixed: isMixed,
+    needsNote: diff !== 0,
     ok: true,
     text: `${summaryPrefix} · ${pickedBank.length} 笔银行流水 ↔ ${pickedEntries.length} 笔账面分录 · ${shares.map(b => b.name).join(' + ')}。`,
   }

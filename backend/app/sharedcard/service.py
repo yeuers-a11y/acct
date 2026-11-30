@@ -4572,7 +4572,10 @@ def _confirm(ctx: Ctx, card_id: int, payload: dict, model=None):
     # 缩小明细账的读取范围；跨账套就按全部账套重算 —— 判定依据始终是
     # 服务器自己读回来的账，不是页面送来的快照。
     if model is None:
-        model = _live_workspace(ctx, card_id, only_book=_target_book_hint(payload))
+        # 补流水时原容缺组可能跨账套，不能用客户端送来的分录快照提示缩小读取范围，
+        # 否则只读一本账会把其余账套的分录误判为「来源已变化（stale）」。
+        only_book = None if payload.get("group_id") is not None else _target_book_hint(payload)
+        model = _live_workspace(ctx, card_id, only_book=only_book)
     if payload.get("group_id") is not None:
         return _top_up(ctx, card_id, payload, model)
     tx_map = {t["id"]: t for t in model.get("transactions", [])}
@@ -4805,9 +4808,14 @@ def _top_up(ctx: Ctx, card_id: int, payload: dict, model: dict):
         _fail("所选银行交易已被另一核对组占用，请先撤销原核对。", 409)
     if any(t.get("direction") not in ("IN", "OUT") for t in bank):
         _fail("含收付方向不明的银行交易，请先核实原始流水。")
-    shares = [b.get("book_id") for b in group.get("books") or []]
+    group_book_ids = {b.get("book_id") for b in group.get("books") or [] if isinstance(b, dict)}
+    if group.get("book_id") is not None:
+        group_book_ids.add(group.get("book_id"))
+    group_book_ids.discard(None)
+    if any(bid not in model["can_write_books"] for bid in group_book_ids):
+        _fail("没有这本账的写权限。", 403)
     if any(t["ownership"] == "CONFLICT" or t.get("has_legacy_voucher")
-           or t.get("owner_book_id") not in (None, *shares) for t in bank):
+           or t.get("owner_book_id") not in (None, *group_book_ids) for t in bank):
         _fail("请先核实银行交易的归属冲突或既有凭证。", 409)
     if any(t["amount_cents"] is None or t["amount_cents"] <= 0 for t in bank):
         _fail("核对金额必须明确且大于零。")
@@ -4847,8 +4855,7 @@ def _top_up(ctx: Ctx, card_id: int, payload: dict, model: dict):
                + [_bank_signature(t) for t in bank],
                "amount_cents": amount, "entry_amount_cents": entry_amount,
                "diff_cents": diff}
-    ctx.data.update(RECON_TABLE, history["id"], {"payload": updated},
-                    book_id=history["book_id"])
+    updated["books"] = _group_books(updated)
     claims = []
     for tx in bank:
         for source in tx["sources"]:
@@ -4857,12 +4864,16 @@ def _top_up(ctx: Ctx, card_id: int, payload: dict, model: dict):
                            "entry_id": None, "payload": {},
                            "card_id": int(card_id), "group_key": header["group_key"],
                            "book_id": header["book_id"]})
+    # 先落 CLAIM 占用，再改 HISTORY 快照：若并发撞上唯一约束（23505），
+    # 历史快照一字未动，不会留下「快照已并入但无占用行」的半成品。
     try:
         ctx.data.insert_many(RECON_TABLE, claims, book_id=header["book_id"])
     except HTTPException:
         _fail("所选银行交易已被另一核对组占用；本次未写入，请刷新。", 409)
     except DBAPIError as exc:
         _claim_conflict(exc, "所选银行交易已被另一核对组占用；本次未写入，请刷新。")
+    ctx.data.update(RECON_TABLE, history["id"], {"payload": updated},
+                    book_id=history["book_id"])
     ctx.audit_write("sharedcard_group_topped_up")
     return {"id": group_id, "ok": True, "group": _group_view(updated)}
 

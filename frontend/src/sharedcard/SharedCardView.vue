@@ -283,6 +283,7 @@
             @inspect-tx="openTxDetail"
             @export-view="onExportView"
             @go-links="onGoLinks"
+            @consume-preset="workPreset = null"
           />
 
           <LinksCompareTab

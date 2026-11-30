@@ -262,7 +262,11 @@
             :key="item.key"
             type="button"
             class="wb-lane-pill"
-            :class="{ 'is-on': lane === item.key, 'is-danger': item.danger && item.count > 0 }"
+            :class="{
+              'is-on': lane === item.key,
+              'is-danger': item.danger && item.count > 0,
+              'is-ok': item.ok && item.count > 0,
+            }"
             @click="lane = item.key"
           >
             <span>{{ item.label }}</span>
@@ -291,6 +295,7 @@
                 :key="tx.id"
                 :class="{
                   'is-selected': selectedBankIds.has(tx.id),
+                  'is-exact-match': !selectedBankIds.has(tx.id) && isExactBankMatch(tx),
                   'is-conflict': isOwnerConflict(tx),
                 }"
                 @click="toggleBank(tx.id)"
@@ -315,6 +320,12 @@
                       class="wb-mini-tag is-red"
                     >
                       归属冲突
+                    </span>
+                    <span
+                      v-else-if="isExactBankMatch(tx)"
+                      class="wb-mini-tag is-green-tag"
+                    >
+                      {{ currentVerdict.topup ? '恰好补平缺口' : '与所选账面等额' }}
                     </span>
                     <span
                       v-else-if="candidateCount(tx) > 0"
@@ -406,7 +417,7 @@
           </el-input>
 
           <button
-            v-if="partialEntryCount > 0"
+            v-if="partialEntryCount > 0 || onlyPartial"
             type="button"
             class="wb-lane-pill is-amber"
             :class="{ 'is-on': onlyPartial }"
@@ -419,7 +430,7 @@
 
         <div class="wb-lanes wb-lanes-tip">
           <span class="wb-tip-text">
-            {{ pickedBank.length ? `已按所选银行合计 ${cash(bankTargetSigned)} 智能排顶等额分录` : '点击凭证号可在抽屉查看完整借贷分录' }}
+            {{ pickedBank.length ? `已按所选银行合计 ${cash(bankTargetSigned)} 智能排顶等额分录（含容缺缺口）` : '点击凭证号可在抽屉查看完整借贷分录；勾选容缺分录自动连选同组' }}
           </span>
         </div>
 
@@ -478,13 +489,19 @@
                     <span class="wb-primary-txt">{{ e.summary || '无摘要' }}</span>
 
                     <span v-if="e.voucher_status !== 'POSTED'" class="wb-mini-tag is-amber">未记账</span>
-                    <span v-if="partialGroupOf(e)" class="wb-mini-tag is-amber">
-                      容缺 · 差 {{ cash(Math.abs(partialGroupOf(e).diff_cents)) }}
+                    <span
+                      v-if="partialGroupOf(e)"
+                      class="wb-mini-tag"
+                      :class="partialGroupOf(e).stale ? 'is-red' : 'is-amber'"
+                    >
+                      {{ partialTagText(partialGroupOf(e)) }}
                     </span>
                   </div>
                   <div class="wb-sub-txt">
                     <span class="num">{{ e.subject_code }}</span>
-                    <span v-if="isExactSignedMatch(e)" class="is-green"> · 与所选合计等额</span>
+                    <span v-if="isExactSignedMatch(e)" class="is-green">
+                      {{ partialGroupOf(e) ? ' · 恰好补平此容缺组' : ' · 与所选合计等额' }}
+                    </span>
                     <span v-else-if="isOppositeSignedMatch(e)" class="is-red"> · 等额但方向相反</span>
                     <span v-if="(candidateSourceCount.get(e.id) || 0) > 1" class="is-red">
                       · {{ candidateSourceCount.get(e.id) }} 笔流水同额
@@ -530,7 +547,9 @@
           </div>
           <span class="wb-sum-op">↔</span>
           <div class="wb-sum-item">
-            <span class="wb-sum-label">账面已选 {{ currentVerdict.entries.length }} 笔</span>
+            <span class="wb-sum-label">
+              {{ currentVerdict.topup ? `容缺待补（${currentVerdict.entries.length} 笔分录）` : `账面已选 ${currentVerdict.entries.length} 笔` }}
+            </span>
             <strong class="wb-sum-val num">{{ cash(currentVerdict.entryTotal) }}</strong>
           </div>
           <span class="wb-sum-op">=</span>
@@ -557,7 +576,7 @@
         </div>
 
         <div class="wb-action-msg" role="status" aria-live="polite">
-          {{ currentVerdict.text }}
+          {{ verdictDisplayText }}
         </div>
       </div>
 
@@ -573,7 +592,7 @@
         <el-popover
           v-if="currentVerdict.bank.length || currentVerdict.entries.length"
           placement="top-end"
-          :width="440"
+          :width="460"
           trigger="click"
         >
           <template #reference>
@@ -583,18 +602,37 @@
           </template>
           <div class="wb-picked-pop">
             <div class="wb-picked-title">已选项目（跨月 / 跨页均保留）</div>
+            <div v-if="topupSummary" class="wb-picked-topup num">
+              容缺组原已配银行 {{ cash(topupSummary.oldBankSigned) }} / 组内分录 {{ cash(topupSummary.entrySigned) }} / 待补缺口 {{ cash(topupSummary.gapSigned) }}
+            </div>
             <div class="wb-picked-list">
               <div v-for="t in currentVerdict.bank" :key="t.id" class="wb-picked-row">
                 <span class="wb-mini-tag is-blue">银行</span>
                 <span class="num">{{ t.tx_date }}</span>
                 <span class="wb-picked-desc">{{ bankTitle(t) }}</span>
                 <strong class="num">{{ t.direction === 'IN' ? '+' : '−' }}{{ money(t.amount) }}</strong>
+                <button
+                  type="button"
+                  class="wb-picked-rm"
+                  :aria-label="`取消选择银行流水 ${t.tx_date} ${t.amount}`"
+                  @click="toggleBank(t.id)"
+                >
+                  ×
+                </button>
               </div>
               <div v-for="e in currentVerdict.entries" :key="e.id" class="wb-picked-row">
                 <span class="wb-mini-tag is-amber">账面</span>
-                <span class="num">{{ e.voucher_no }}</span>
+                <span class="num">{{ e.period }} {{ e.voucher_no }}</span>
                 <span class="wb-picked-desc">{{ e.book_name }} · {{ e.summary }}</span>
                 <strong class="num">{{ e.direction === 'DEBIT' ? '借 +' : '贷 −' }}{{ money(e.amount) }}</strong>
+                <button
+                  type="button"
+                  class="wb-picked-rm"
+                  :aria-label="`取消选择账面分录 ${e.voucher_no}`"
+                  @click="toggleEntry(e.id)"
+                >
+                  ×
+                </button>
               </div>
             </div>
           </div>
@@ -632,8 +670,10 @@ import {
   cash,
   chainGaps,
   computeChainDiff,
+  entryTargetSigned,
   evaluateVerdict,
   exactCandidates,
+  exactCandidateTargetCount,
   filterPendingBankRows,
   filterPendingLedgerEntries,
   inheritedScope,
@@ -642,10 +682,12 @@ import {
   ownerConflict,
   ownerOfTx,
   ownershipLabel,
+  partialGroupGapSigned,
   previousMonth,
   signedEntry,
   signedTx,
   toCents,
+  toggleEntrySelection,
 } from '../model'
 
 const props = defineProps({
@@ -660,6 +702,7 @@ const emit = defineEmits([
   'inspect-tx',
   'export-view',
   'go-links',
+  'consume-preset',
 ])
 
 const months = computed(() => (props.workspace.months || []).map(m => m.month))
@@ -696,75 +739,25 @@ const periodChipsRef = ref(null)
 const periodAtStart = ref(true)
 const periodAtEnd = ref(true)
 
-// 初始化月份口径
-watch(
-  () => props.workspace.card?.id,
-  () => {
-    const latest = months.value.at(-1) || ''
-    bankMonth.value = latest
-    policy.value = 'previous'
-    applyScope()
-    selectedBankIds.value = new Set()
-    selectedEntryIds.value = new Set()
-    diffNote.value = ''
-    lane.value = 'pending'
-    onlyPartial.value = false
-  },
-  { immediate: true },
-)
+const txGroupMap = computed(() => {
+  const map = new Map()
+  for (const g of props.workspace.groups || []) {
+    for (const id of g.bank || []) map.set(id, g)
+  }
+  return map
+})
 
-// 当后端数据更新（确认/撤销/刷新）时，清理已不存在或已被有效组占用的选中项
-watch(
-  () => [props.workspace.groups, props.workspace.transactions, props.workspace.entries],
-  () => {
-    const nextBank = new Set()
-    for (const id of selectedBankIds.value) {
-      if (txMap.value.has(id) && !txGroupOf(id)) nextBank.add(id)
-    }
-    selectedBankIds.value = nextBank
+const entryGroupMap = computed(() => {
+  const map = new Map()
+  for (const g of props.workspace.groups || []) {
+    for (const id of g.entries || []) map.set(id, g)
+  }
+  return map
+})
 
-    const nextEntries = new Set()
-    for (const id of selectedEntryIds.value) {
-      const held = entryGroupOf(id)
-      if (entryMap.value.has(id) && (!held || isPartialGroup(held))) nextEntries.add(id)
-    }
-    selectedEntryIds.value = nextEntries
-  },
-)
-
-// 处理外部跳转指令（成员账套筛选、冲突筛选、容缺组去补流水）
-watch(
-  () => props.presetFilter,
-  preset => {
-    if (!preset) return
-    if (preset.kind === 'book') {
-      ledgerBook.value = String(preset.bookId || 'ALL')
-      ledgerQuery.value = ''
-      entryPage.value = 0
-    } else if (preset.kind === 'conflicts') {
-      bankMonth.value = ''
-      direction.value = 'ALL'
-      bankQuery.value = ''
-      lane.value = 'conflict'
-      applyScope()
-    } else if (preset.kind === 'topup' && preset.group) {
-      const g = preset.group
-      const periods = g.ledgerPeriods?.length ? g.ledgerPeriods : [previousMonth(months.value.at(-1) || '')].filter(Boolean)
-      policy.value = 'custom'
-      ledgerMonths.value = [...periods]
-      lineMonth.value = periods.at(-1) || ''
-      ledgerBook.value = g.books?.length === 1 ? String(g.books[0].book_id) : 'ALL'
-      selectedBankIds.value = new Set()
-      selectedEntryIds.value = new Set(g.entries || [])
-      direction.value = (g.diff_cents < 0 && (g.direction === 'IN' || g.direction === 'OUT'))
-        ? g.direction
-        : 'ALL'
-      lane.value = 'pending'
-      onlyPartial.value = true
-    }
-  },
-  { immediate: true },
-)
+const txGroupOf = id => txGroupMap.value.get(id) || null
+const entryGroupOf = id => entryGroupMap.value.get(id) || null
+const inLedgerScope = e => Boolean(e && ledgerMonths.value.includes(e.period))
 
 function applyScope() {
   if (policy.value !== 'custom') {
@@ -773,12 +766,6 @@ function applyScope() {
   }
   lineMonth.value = ledgerMonths.value.at(-1) || ledgerChoices.value.at(-1) || ''
   entryPage.value = 0
-  const nextSelected = new Set()
-  for (const id of selectedEntryIds.value) {
-    const entry = entryMap.value.get(id)
-    if (entry && ledgerMonths.value.includes(entry.period)) nextSelected.add(id)
-  }
-  selectedEntryIds.value = nextSelected
 }
 
 function onScopeChanged() {
@@ -841,26 +828,6 @@ const ledgerRangeLabel = computed(() => {
   return ledgerMonths.value.join('、')
 })
 
-const txGroupMap = computed(() => {
-  const map = new Map()
-  for (const g of props.workspace.groups || []) {
-    for (const id of g.bank || []) map.set(id, g)
-  }
-  return map
-})
-
-const entryGroupMap = computed(() => {
-  const map = new Map()
-  for (const g of props.workspace.groups || []) {
-    for (const id of g.entries || []) map.set(id, g)
-  }
-  return map
-})
-
-const txGroupOf = id => txGroupMap.value.get(id) || null
-const entryGroupOf = id => entryGroupMap.value.get(id) || null
-const inLedgerScope = e => Boolean(e && ledgerMonths.value.includes(e.period))
-
 // 资金线摘要数据
 const bankValues = computed(() => {
   const bank = (props.workspace.months || []).find(m => m.month === bankMonth.value)
@@ -907,7 +874,7 @@ function pillStyle(bookId) {
 
 const isOwnerConflict = tx => ownerConflict(tx, null)
 const ownerText = tx => ownershipLabel(tx, txGroupOf(tx.id), bookMap.value, null)
-const candidateCount = tx => exactCandidates(tx, props.workspace.entries, inLedgerScope).length
+const candidateCount = tx => exactCandidateTargetCount(tx, props.workspace.entries, inLedgerScope, entryGroupOf)
 
 const latestNewIds = computed(() => props.workspace.imports?.at(-1)?.new_ids || [])
 
@@ -918,6 +885,48 @@ const confirmedBankInScope = computed(() =>
   ).length,
 )
 
+const pickedBank = computed(() =>
+  [...selectedBankIds.value].map(id => txMap.value.get(id)).filter(Boolean),
+)
+const pickedEntries = computed(() =>
+  [...selectedEntryIds.value].map(id => entryMap.value.get(id)).filter(Boolean),
+)
+
+const currentVerdict = computed(() =>
+  evaluateVerdict({
+    pickedBank: pickedBank.value,
+    pickedEntries: pickedEntries.value,
+    txGroupOf,
+    entryGroupOf,
+    canWriteBooks: props.workspace.can_write_books || [],
+    bookMap: bookMap.value,
+    diffNote: diffNote.value,
+    ownerOf: tx => ownerOfTx(tx, txGroupOf(tx.id), null),
+    ownerConflictOf: isOwnerConflict,
+  }),
+)
+
+/**
+ * 在已选账面分录（或容缺组）的基础上，银行侧还需要补齐的带符号金额。
+ * 用于银行侧自动高亮恰好平账/补平缺口的流水，并支持一键筛出。
+ */
+const remainingBankNeeded = computed(() => {
+  const v = currentVerdict.value
+  if (v.topup) {
+    if (v.topup.stale) return 0
+    return partialGroupGapSigned(v.topup) - v.bankTotal
+  }
+  if (v.entries.length && !v.offset && v.entryTotal !== 0) {
+    return v.entryTotal - v.bankTotal
+  }
+  return 0
+})
+
+function isExactBankMatch(tx) {
+  if (!remainingBankNeeded.value) return false
+  return signedTx(tx) === remainingBankNeeded.value
+}
+
 const basePendingBank = computed(() =>
   filterPendingBankRows(props.workspace.transactions, {
     bankMonth: bankMonth.value,
@@ -927,7 +936,7 @@ const basePendingBank = computed(() =>
     bankOrder: bankOrder.value,
     txGroupOf,
     ownerConflictOf: isOwnerConflict,
-    exactCandidatesOf: tx => exactCandidates(tx, props.workspace.entries, inLedgerScope),
+    exactCandidatesOf: tx => exactCandidates(tx, props.workspace.entries, inLedgerScope, entryGroupOf),
     ownershipLabelOf: ownerText,
     latestNewIds: latestNewIds.value,
   }),
@@ -937,8 +946,23 @@ const laneOptions = computed(() => {
   const base = basePendingBank.value
   const list = [
     { key: 'pending', label: '全部待核对', count: base.length },
-    { key: 'candidates', label: '有同额候选', count: base.filter(t => candidateCount(t) > 0).length },
   ]
+  if (remainingBankNeeded.value !== 0) {
+    const matchCount = base.filter(t => !selectedBankIds.value.has(t.id) && signedTx(t) === remainingBankNeeded.value).length
+    if (matchCount > 0) {
+      list.push({
+        key: 'match',
+        label: currentVerdict.value.topup ? '恰好补缺' : '等额匹配',
+        count: matchCount,
+        ok: true,
+      })
+    }
+  }
+  list.push({ key: 'candidates', label: '有同额候选', count: base.filter(t => candidateCount(t) > 0).length })
+  const conflictCount = base.filter(t => isOwnerConflict(t)).length
+  if (conflictCount > 0) {
+    list.push({ key: 'conflict', label: '归属冲突', count: conflictCount, danger: true })
+  }
   const newSet = new Set(latestNewIds.value)
   const newCount = base.filter(t => newSet.has(t.id)).length
   if (newCount > 0) list.push({ key: 'new', label: '本次新增', count: newCount })
@@ -954,17 +978,11 @@ const bankRowsAll = computed(() =>
     bankOrder: bankOrder.value,
     txGroupOf,
     ownerConflictOf: isOwnerConflict,
-    exactCandidatesOf: tx => exactCandidates(tx, props.workspace.entries, inLedgerScope),
+    exactCandidatesOf: tx => exactCandidates(tx, props.workspace.entries, inLedgerScope, entryGroupOf),
     ownershipLabelOf: ownerText,
     latestNewIds: latestNewIds.value,
+    matchTargetSigned: remainingBankNeeded.value,
   }),
-)
-
-const pickedBank = computed(() =>
-  [...selectedBankIds.value].map(id => txMap.value.get(id)).filter(Boolean),
-)
-const pickedEntries = computed(() =>
-  [...selectedEntryIds.value].map(id => entryMap.value.get(id)).filter(Boolean),
 )
 
 const ledgerRowsAll = computed(() =>
@@ -981,9 +999,112 @@ const ledgerRowsAll = computed(() =>
 
 const partialEntryCount = computed(() =>
   (props.workspace.entries || []).filter(
-    e => inLedgerScope(e) && isPartialGroup(entryGroupOf(e.id)),
+    e => inLedgerScope(e)
+      && isPartialGroup(entryGroupOf(e.id))
+      && (ledgerBook.value === 'ALL' || Number(e.book_id) === Number(ledgerBook.value)),
   ).length,
 )
+
+// 初始化月份口径
+watch(
+  () => props.workspace.card?.id,
+  () => {
+    const latest = months.value.at(-1) || ''
+    bankMonth.value = latest
+    policy.value = 'previous'
+    applyScope()
+    selectedBankIds.value = new Set()
+    selectedEntryIds.value = new Set()
+    diffNote.value = ''
+    lane.value = 'pending'
+    onlyPartial.value = false
+  },
+  { immediate: true },
+)
+
+// 当后端数据更新（确认/撤销/刷新）时，清理已不存在或已被有效组占用的选中项；
+// 若已选容缺组仍然未平，则保持组内全部成员同步选中。
+watch(
+  () => [props.workspace.groups, props.workspace.transactions, props.workspace.entries],
+  () => {
+    const nextBank = new Set()
+    for (const id of selectedBankIds.value) {
+      if (txMap.value.has(id) && !txGroupOf(id)) nextBank.add(id)
+    }
+    selectedBankIds.value = nextBank
+
+    const nextEntries = new Set()
+    for (const id of selectedEntryIds.value) {
+      const held = entryGroupOf(id)
+      if (!entryMap.value.has(id)) continue
+      if (!held) {
+        nextEntries.add(id)
+      } else if (isPartialGroup(held)) {
+        for (const siblingId of held.entries || []) {
+          if (entryMap.value.has(siblingId)) nextEntries.add(siblingId)
+        }
+      }
+    }
+    selectedEntryIds.value = nextEntries
+  },
+)
+
+// 处理外部跳转指令（成员账套筛选、冲突筛选、容缺组去补流水），消费后立即通知父级清空，避免切页回来误重放
+watch(
+  () => props.presetFilter,
+  preset => {
+    if (!preset) return
+    if (preset.kind === 'book') {
+      ledgerBook.value = String(preset.bookId || 'ALL')
+      ledgerQuery.value = ''
+      entryPage.value = 0
+    } else if (preset.kind === 'conflicts') {
+      bankMonth.value = ''
+      direction.value = 'ALL'
+      bankQuery.value = ''
+      lane.value = 'conflict'
+      applyScope()
+    } else if (preset.kind === 'topup' && preset.group) {
+      const liveGroup = (props.workspace.groups || []).find(item => Number(item.id) === Number(preset.group.id))
+      const g = liveGroup || preset.group
+      if (isPartialGroup(g)) {
+        const periods = g.ledgerPeriods?.length
+          ? g.ledgerPeriods
+          : [...new Set((g.entry_snapshot || []).map(e => e.period).filter(Boolean))].sort()
+        const resolvedPeriods = periods.length
+          ? periods
+          : [previousMonth(months.value.at(-1) || '')].filter(Boolean)
+        policy.value = 'custom'
+        ledgerMonths.value = [...resolvedPeriods]
+        lineMonth.value = resolvedPeriods.at(-1) || ''
+        ledgerBook.value = g.books?.length === 1 ? String(g.books[0].book_id) : 'ALL'
+        bankQuery.value = ''
+        ledgerQuery.value = ''
+        selectedBankIds.value = new Set()
+        selectedEntryIds.value = new Set((g.entries || []).filter(id => entryMap.value.has(id)))
+        direction.value = (g.diff_cents < 0 && (g.direction === 'IN' || g.direction === 'OUT'))
+          ? g.direction
+          : 'ALL'
+        lane.value = 'pending'
+        onlyPartial.value = true
+      }
+    }
+    emit('consume-preset')
+  },
+  { immediate: true },
+)
+
+// 容缺组全部核平后自动退出「仅看容缺」，避免右栏被空筛选锁死
+watch(partialEntryCount, count => {
+  if (count === 0 && onlyPartial.value) onlyPartial.value = false
+})
+
+// 当当前快捷通道因核对完成或取消选择而消失时，自动回到「全部待核对」
+watch(laneOptions, options => {
+  if (lane.value !== 'pending' && !options.some(item => item.key === lane.value)) {
+    lane.value = 'pending'
+  }
+})
 
 watch([bankRowsAll, listLimit], () => { bankPage.value = 0 })
 watch([ledgerRowsAll, listLimit], () => { entryPage.value = 0 })
@@ -1009,27 +1130,39 @@ const candidateSourceCount = computed(() => {
   for (const tx of props.workspace.transactions || []) {
     if (bankMonth.value && !String(tx.tx_date || '').startsWith(bankMonth.value)) continue
     if (txGroupOf(tx.id)) continue
-    for (const e of exactCandidates(tx, props.workspace.entries, inLedgerScope)) {
+    for (const e of exactCandidates(tx, props.workspace.entries, inLedgerScope, entryGroupOf)) {
       map.set(e.id, (map.get(e.id) || 0) + 1)
     }
   }
   return map
 })
 
+function partialGroupOf(e) {
+  const g = entryGroupOf(e.id)
+  return isPartialGroup(g) ? g : null
+}
+
+function partialTagText(g) {
+  if (!g) return ''
+  if (g.stale) return '容缺 · 来源已变'
+  const countPart = (g.entries?.length || 0) > 1 ? `(${g.entries.length}笔同组)` : ''
+  const kindPart = g.diff_cents > 0 ? '多' : '缺'
+  return `容缺${countPart} · ${kindPart} ${cash(Math.abs(g.diff_cents))}`
+}
+
 function isExactSignedMatch(e) {
   if (!bankTargetSigned.value) return false
-  return signedEntry(e) === bankTargetSigned.value
+  const g = partialGroupOf(e)
+  if (g?.stale) return false
+  return entryTargetSigned(e, g) === bankTargetSigned.value
 }
 
 function isOppositeSignedMatch(e) {
   if (!bankTargetSigned.value) return false
-  const s = signedEntry(e)
+  const g = partialGroupOf(e)
+  if (g?.stale) return false
+  const s = entryTargetSigned(e, g)
   return s !== bankTargetSigned.value && Math.abs(s) === Math.abs(bankTargetSigned.value)
-}
-
-function partialGroupOf(e) {
-  const g = entryGroupOf(e.id)
-  return isPartialGroup(g) ? g : null
 }
 
 function bankTitle(tx) {
@@ -1045,10 +1178,10 @@ function toggleBank(id) {
 }
 
 function toggleEntry(id) {
-  const next = new Set(selectedEntryIds.value)
-  if (next.has(id)) next.delete(id)
-  else next.add(id)
-  selectedEntryIds.value = next
+  selectedEntryIds.value = toggleEntrySelection(selectedEntryIds.value, id, {
+    entryGroupOf,
+    entryMap: entryMap.value,
+  })
 }
 
 function clearSelection() {
@@ -1057,25 +1190,30 @@ function clearSelection() {
   diffNote.value = ''
 }
 
-const currentVerdict = computed(() =>
-  evaluateVerdict({
-    pickedBank: pickedBank.value,
-    pickedEntries: pickedEntries.value,
-    txGroupOf,
-    entryGroupOf,
-    canWriteBooks: props.workspace.can_write_books || [],
-    inLedgerScope,
-    bookMap: bookMap.value,
-    diffNote: diffNote.value,
-    ownerOf: tx => ownerOfTx(tx, txGroupOf(tx.id), null),
-    ownerConflictOf: isOwnerConflict,
-  }),
-)
-
-const needDiffNote = computed(() => {
-  const v = currentVerdict.value
-  return Boolean(!v.topup && v.bank.length && v.entries.length && v.diff !== 0)
+const hiddenSelectedEntryCount = computed(() => {
+  if (!pickedEntries.value.length) return 0
+  const visibleIds = new Set(ledgerRowsAll.value.map(e => e.id))
+  return pickedEntries.value.filter(e => !visibleIds.has(e.id)).length
 })
+
+const verdictDisplayText = computed(() => {
+  const v = currentVerdict.value
+  if (v.topup && hiddenSelectedEntryCount.value > 0) {
+    return `${v.text}（已自动连选同组共 ${v.entries.length} 笔分录，含 ${hiddenSelectedEntryCount.value} 笔在当前筛选外）`
+  }
+  return v.text
+})
+
+const topupSummary = computed(() => {
+  const g = currentVerdict.value.topup
+  if (!g) return null
+  const gapSigned = partialGroupGapSigned(g)
+  const oldBankSigned = (g.bank_snapshot || []).reduce((n, t) => n + signedTx(t), 0)
+  const entrySigned = (g.entry_snapshot || []).reduce((n, e) => n + signedEntry(e), 0)
+  return { oldBankSigned, entrySigned, gapSigned }
+})
+
+const needDiffNote = computed(() => Boolean(currentVerdict.value.needsNote))
 
 const diffColorClass = computed(() => {
   const v = currentVerdict.value
@@ -1488,6 +1626,18 @@ function submitConfirm() {
   color: #fff;
 }
 
+.wb-lane-pill.is-ok {
+  color: #15803d;
+  background: #f0fdf4;
+  border-color: #bbf7d0;
+}
+
+.wb-lane-pill.is-ok.is-on {
+  background: #16a34a;
+  border-color: #16a34a;
+  color: #fff;
+}
+
 .wb-table-scroll {
   flex: 1 1 auto;
   min-height: 0;
@@ -1640,6 +1790,11 @@ function submitConfirm() {
   color: #1d4ed8;
 }
 
+.wb-mini-tag.is-green-tag {
+  background: #dcfce7;
+  color: #15803d;
+}
+
 .wb-inline-btn {
   border: 0;
   background: transparent;
@@ -1788,6 +1943,33 @@ function submitConfirm() {
   font-weight: 650;
   margin-bottom: 8px;
   color: var(--cwq-chrome-strong, #1f2733);
+}
+
+.wb-picked-topup {
+  margin-bottom: 8px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: #fffbeb;
+  border: 1px solid #fde68a;
+  font-size: 11.5px;
+  color: #b45309;
+}
+
+.wb-picked-rm {
+  flex: 0 0 auto;
+  border: 0;
+  background: transparent;
+  color: var(--cwq-muted, #909399);
+  font-size: 14px;
+  line-height: 1;
+  padding: 2px 4px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.wb-picked-rm:hover {
+  background: #fee2e2;
+  color: #dc2626;
 }
 
 .wb-picked-list {

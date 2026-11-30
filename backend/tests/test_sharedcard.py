@@ -3074,6 +3074,58 @@ def test_多付容缺组可以补入反向退款流水抵平(shared, client, aut
     assert topped['diff_cents'] == 0
 
 
+def test_跨账套多凭证容缺组补流水不会误报来源已变化(shared, client, auth, db, admin_user, loaded, cash_subjects):
+    """跨账套多凭证容缺组补流水时，即使请求体里的 entry_snapshot 只含单账套，
+    后端也必须按全账套校验原组，不把另一账套分录误判为 stale（409）。"""
+    rows = _rows(shared, client, auth, loaded["stmt_id"])
+    row1 = _seq_row(rows, 1)  # OUT 9,780（未归属）
+    row4 = _seq_row(rows, 4)  # OUT 750（归属第 3 本账）
+    item_a = next(c for c in cash_subjects if c["book"].id == (row4.get("alloc") or {}).get("book_id"))
+    item_b = next(c for c in cash_subjects if c["book"].id != item_a["book"].id)
+    v_a = build_voucher_factory(db, item_a["book"], admin_user)(
+        "2026-08-31",
+        dr=[(item_a["counter"].code, Decimal(str(row1["amount"])), "跨账套容缺A")],
+        cr=[(item_a["cash"].code, Decimal(str(row1["amount"])), "跨账套容缺A")])
+    v_b = build_voucher_factory(db, item_b["book"], admin_user)(
+        "2026-08-31",
+        dr=[(item_b["counter"].code, Decimal(str(row4["amount"])), "跨账套容缺B")],
+        cr=[(item_b["cash"].code, Decimal(str(row4["amount"])), "跨账套容缺B")])
+    path = shared + f'/cards/{loaded["card_id"]}'
+    workspace = _json(client.get(path + '/workspace', headers=auth))
+    tx1 = next(t for t in workspace['transactions']
+               if any(s['row_id'] == row1['id'] for s in t['sources']))
+    tx4 = next(t for t in workspace['transactions']
+               if any(s['row_id'] == row4['id'] for s in t['sources']))
+    e_a = next(e for e in workspace['entries'] if e['voucher_id'] == v_a.id)
+    e_b = next(e for e in workspace['entries'] if e['voucher_id'] == v_b.id)
+    bank_keys = ('id', 'card_id', 'tx_date', 'tx_time', 'direction', 'amount_cents', 'balance_cents')
+    entry_keys = ('id', 'book_id', 'voucher_id', 'voucher_no', 'voucher_date', 'period',
+                  'subject_code', 'amount_cents', 'direction', 'summary', 'voucher_status')
+    group = _json(client.post(path + '/reconciliations', headers=auth, json={
+        'bank': [tx1['id']],
+        'entries': [e_a['id'], e_b['id']],
+        'bank_snapshot': [{k: tx1.get(k) for k in bank_keys}],
+        'entry_snapshot': [{k: e.get(k) for k in entry_keys} for e in (e_a, e_b)],
+        'note': '跨账套容缺待补',
+    }))['group']
+    assert group['diff_cents'] == -tx4['amount_cents']
+    assert len(group['books']) == 2
+
+    # 故意只带单账套的 entry_snapshot 发起补流水：以前 _target_book_hint 会缩小读取范围导致误报 409 stale
+    topped = _json(client.post(path + '/reconciliations', headers=auth, json={
+        'group_id': group['id'],
+        'bank': [tx4['id']],
+        'entries': [e_a['id']],
+        'bank_snapshot': [{k: tx4.get(k) for k in bank_keys}],
+        'entry_snapshot': [{k: e_a.get(k) for k in entry_keys}],
+    }))['group']
+    assert topped['id'] == group['id']
+    assert topped['diff_cents'] == 0
+    assert len(topped['books']) == 2
+    assert sorted(topped['entries']) == sorted([e_a['id'], e_b['id']])
+    assert sorted(topped['bank']) == sorted([tx1['id'], tx4['id']])
+
+
 def test_收支混合净额方向相反仍然拒绝(shared, client, auth, db, admin_user, loaded, cash_subjects):
     """收支混合后净额为支出，但账面选了借方（收入），仍必须拒绝。"""
     rows = _rows(shared, client, auth, loaded["stmt_id"])
