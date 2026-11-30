@@ -718,3 +718,68 @@ def test_MCP支持收入与支出同组按净额抵平(
                   ctx=写令牌, card_id=card_id, tx_id=tx_in["id"])
     assert links["total"] == 1
     assert links["links"][0]["direction"] == "MIXED"
+
+
+def test_MCP支持无银行流水的账面侧容缺核对与后续补流水(
+        shared, client, auth, db, admin_user, cash_subjects, 写令牌, monkeypatch):
+    """MCP 侧 tx_ids=[] 时，一批借贷净额非零的凭证写明原因即可先建容缺组，再传 group_id 补流水抵平。"""
+    monkeypatch.setattr(settings, "mcp_sharedcard_writes_enabled", True)
+    card_id = _card_with_members(shared, client, auth, cash_subjects)
+    book = cash_subjects[0]["book"]
+    cash_code = cash_subjects[0]["cash"].code
+    maker = build_voucher_factory(db, book, admin_user)
+    # 拆成两笔借方凭证合计 7,401（正好等于对账单里的 IN 7,401）
+    v1 = maker("2026-08-10", dr=[(cash_code, Decimal("3000"), "预记收款1")],
+               cr=[("2202", Decimal("3000"), "预记收款1")])
+    v2 = maker("2026-08-20", dr=[(cash_code, Decimal("4401"), "预记收款2")],
+               cr=[("2202", Decimal("4401"), "预记收款2")])
+
+    # 尚无任何对账单时，也能先读账面线并建账面侧容缺组
+    ledger = _call(sharedcard.get_shared_card_ledger_line, ctx=写令牌, card_id=card_id)
+    assert ledger["bank_available"] is False
+    e1 = next(r for r in ledger["rows"] if r["voucher_id"] == v1.id)
+    e2 = next(r for r in ledger["rows"] if r["voucher_id"] == v2.id)
+
+    # 未写原因被拒
+    err = error_of(sharedcard.link_shared_card_vouchers(
+        ctx=写令牌, card_id=card_id, tx_ids=[], entry_ids=[e1["id"], e2["id"]]))
+    assert err["code"] == "bad_request", err
+    assert "容缺原因" in err["message"], err
+
+    # 写明原因后成组
+    created = _call(sharedcard.link_shared_card_vouchers,
+                    ctx=写令牌, card_id=card_id,
+                    tx_ids=[], entry_ids=[e1["id"], e2["id"]],
+                    note="尚未导入银行对账单，先将两笔收款凭证归入同组")
+    assert created["ok"] is True, created
+    assert created["direction"] == "IN", created
+    assert created["amount"] == "0.00", created
+    assert created["voucher_amount"] == "7401.00", created
+    assert created["difference"] == "-7401.00", created
+    assert created["bank_ids"] == []
+    assert set(created["entry_ids"]) == {e1["id"], e2["id"]}
+
+    # 无对账单状态下也能回查到这条纯账面容缺关联，且不计入 offset_links
+    links = _call(sharedcard.get_shared_card_voucher_links, ctx=写令牌, card_id=card_id)
+    assert links["bank_available"] is False
+    assert links["total"] == 1
+    assert links["counts"]["offset_links"] == 0
+    assert links["links"][0]["id"] == created["group_id"]
+
+    # 后续导入对账单后，传 group_id 补流水抵平
+    uploaded = _upload(shared, client, auth, card_id)
+    rows = _stmt_rows(shared, client, auth, uploaded["statement_id"])
+    tx_in_row = next(r for r in rows if r["direction"] == "IN" and Decimal(str(r["amount"])) == Decimal("7401"))
+    ws = _json(client.get(shared + f"/cards/{card_id}/workspace", headers=auth))
+    tx_in = next(t for t in ws["transactions"]
+                 if any(s["row_id"] == tx_in_row["id"] for s in t["sources"]))
+
+    topped = _call(sharedcard.link_shared_card_vouchers,
+                   ctx=写令牌, card_id=card_id,
+                   tx_ids=[tx_in["id"]], entry_ids=[e1["id"], e2["id"]],
+                   group_id=created["group_id"])
+    assert topped["ok"] is True, topped
+    assert topped["group_id"] == created["group_id"]
+    assert topped["amount"] == "7401.00"
+    assert topped["difference"] == "0.00"
+    assert topped["bank_ids"] == [tx_in["id"]]

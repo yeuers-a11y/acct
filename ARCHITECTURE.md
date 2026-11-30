@@ -7713,6 +7713,16 @@ POST 可制证清单      → 403（这个接口会写库，后端挂了写权�
 `MIXED`。它的前提是净额恰为 0 且收付两种方向都在 —— 非零净额仍必须配平到
 账面分录上去。
 
+**以及「无银行流水」的账面侧容缺核对**：银行流水留空（`bank=[]`）且只选账面分录时，
+不再只限于借贷相等的 `OFFSET` 账面互抵 —— 若所选一批凭证的借贷净额不为零，只要写明
+容缺原因（`note` 必填），即可直接把这批凭证先归入同一个容缺核对组（`amount_cents=0`、
+`entry_amount_cents=|Σ|`、`diff_cents=-|Σ|`，`direction` 按账面净额方向记 `IN` 或
+`OUT`）。即使卡片尚未上传任何银行对账单，工作台（`workspace`）、关联查询（`voucher-links`）
+与建组（`confirm` / `link`）也允许按成员账套自己的会计期间读取账面分录并先行建组；
+待银行流水导入或到账后，直接走原有「容缺组补流水（`_top_up`）」并入原组抵平。
+关联统计里的 `offset_links` 与前端分组类型严格按 `direction == "OFFSET"`（或无流水且
+差额为 0）区分，不把账面侧容缺组误判成账面互抵。
+
 **校验只有一套**：页面（`frontend/src/sharedcard/model.js` 的
 `evaluateVerdict`）与 MCP（`app/sharedcard/service.py::_confirm`）算的是同一个
 净额、同一组拒绝条件；两边任何一条不重合，就会出现「页面点得下去、MCP 建不了」

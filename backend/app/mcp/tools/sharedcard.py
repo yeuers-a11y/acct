@@ -395,6 +395,8 @@ _DESC_LINKS = (
     "带凭证号、日期、科目、voucher_status 与 posted）。"
     "direction=OFFSET 的关联是**账面互抵**：两侧都是账面分录、没有银行流水，"
     "它不回答「哪笔钱付的」。"
+    "bank=[] 且 difference 非零的关联是**账面侧容缺核对**：先把一批凭证归入同组，"
+    "待后续银行流水到账后再补流水抵平（direction 按账面净额方向记 IN 或 OUT）。"
     "amount 是流水侧合计、voucher_amount 是凭证侧净额、difference 是容缺差额"
     "（差额非零时 note 里是人写的容缺原因）。"
     "stale=true 表示这条关联的**来源**在建立之后变了（对账单重新解析或凭证"
@@ -496,15 +498,20 @@ def get_shared_card_voucher_links(
         "按净额抵掉），difference 是容缺差额 —— 差额非零时 note 里是人写的容缺原因。",
         "direction=MIXED 表示同组里同时包含收入与支出流水（如付款+退款、收款+扣费，或银行收支等额自平）；"
         "direction=OFFSET 的关联是**账面互抵**：两侧都是账面分录、没有银行流水，"
-        "它不回答「哪笔钱付的」。",
+        "它不回答「哪笔钱付的」；bank=[] 且 difference 非零是**账面侧容缺核对**"
+        "（一批凭证先建到同组，待后续补流水）。",
         "stale=true 表示这条关联的**来源**在建立之后变了（对账单重新解析或凭证改动），"
         "关联本身仍在，要重新判断请回工作台核实。",
         "posted / voucher_status 是**凭证记没记账**，与这条关联成不成立无关："
         "未记账的凭证一样可以有核对关系。",
     ]
     if payload.get("bank_available") is False:
-        notes.append("这张卡**没有可读的银行流水**（还没上传对账单，或上传的文件"
-                     "没有解析出流水行）：没有流水可关联，返回空是事实，不是权限问题。")
+        if total:
+            notes.append("这张卡**没有可读的银行流水**（还没上传对账单，或上传的文件"
+                         "没有解析出流水行）：以下仅包含纯账面核对组（账面互抵或账面侧容缺）。")
+        else:
+            notes.append("这张卡**没有可读的银行流水**（还没上传对账单，或上传的文件"
+                         "没有解析出流水行）：没有流水可关联，返回空是事实，不是权限问题。")
     if total:
         stale = int(counts.get("stale_links") or 0)
         notes.append(
@@ -541,8 +548,9 @@ _DESC_LINK = (
     "先读再连，宿主不替你挑，也不给候选。"
     "**两侧合计不相等时必须在 note 里写容缺原因**（例如流水次月才到），"
     "不写会被服务端拒绝 —— 差额容许存在，但不许悄悄存在。"
-    "tx_ids 留空、只给分录是**账面互抵**：不经过银行，要求借方合计等于贷方"
-    "合计且借贷两方都有分录。"
+    "tx_ids 留空、只给分录时：借贷合计相等（且借贷都有）是**账面互抵**（direction=OFFSET）；"
+    "借贷净额不为零且在 note 里写明容缺原因时，是**账面侧容缺核对**（先把一批凭证归入"
+    "同一个核对组，银行侧暂为 0，待后续流水到账后传 group_id 补流水抵平）。"
     "也支持把**收入（IN）与支出（OUT）放进同一组按净额抵平**（例如付款+退款、收款+扣费），"
     "要求流水净额与分录净额同向且（相等或写明容缺原因）；"
     "若多笔银行收入与支出自身等额抵平（如误扣冲正且不涉凭证），entry_ids 可传空列表。"
@@ -561,7 +569,7 @@ def link_shared_card_vouchers(
     card_id: CardId,
     tx_ids: Annotated[list[LooseText], Field(
         description="要连进来的银行流水 id（get_fund_line 的 rows[].id）；"
-                    "账面互抵时传空列表")],
+                    "账面互抵或账面侧容缺核对时传空列表")],
     entry_ids: Annotated[list[int], Field(
         description="要连进来的账面分录 id（get_shared_card_ledger_line 的 rows[].id）；"
                     "一般至少一笔，银行收支自身等额互抵时可传空列表")],

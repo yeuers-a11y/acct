@@ -169,7 +169,7 @@
                 <template #dropdown>
                   <el-dropdown-menu>
                     <el-dropdown-item command="ledger">导出账面明细账</el-dropdown-item>
-                    <el-dropdown-item command="flow" :disabled="!hasWorkspaceData">导出银行流水明细</el-dropdown-item>
+                    <el-dropdown-item command="flow" :disabled="!hasBankData">导出银行流水明细</el-dropdown-item>
                   </el-dropdown-menu>
                 </template>
               </el-dropdown>
@@ -207,7 +207,7 @@
               @click="activeTab = 'work'"
             >
               <span>对账工作台</span>
-              <span v-if="hasWorkspaceData" class="sc-tab-badge num">{{ pendingBankCount }}</span>
+              <span v-if="hasBankData" class="sc-tab-badge num">{{ pendingBankCount }}</span>
             </button>
             <button
               type="button"
@@ -441,6 +441,7 @@ const exportDialog = reactive({
 })
 
 const hasWorkspaceData = computed(() => Boolean(workspace.value && !workspace.value.empty))
+const hasBankData = computed(() => Boolean(hasWorkspaceData.value && (workspace.value?.transactions || []).length > 0))
 
 const txMap = computed(() => new Map((workspace.value?.transactions || []).map(t => [t.id, t])))
 const entryMap = computed(() => new Map((workspace.value?.entries || []).map(e => [e.id, e])))

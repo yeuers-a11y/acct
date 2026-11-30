@@ -149,7 +149,7 @@
             </div>
 
             <div v-if="!group.bankItems.length" class="vd-offset-tip">
-              账面借贷互抵组，无银行流水。
+              {{ group.kind === 'offset' ? '账面借贷互抵组，无银行流水。' : '账面容缺组，暂无银行流水（待后续补流水）。' }}
             </div>
 
             <div v-else class="vd-bank-list">

@@ -75,7 +75,7 @@
         <el-table-column label="操作" width="180" align="right">
           <template #default="{ row }">
             <el-button
-              v-if="hasTransactions"
+              v-if="hasWorkspace"
               link
               type="primary"
               size="small"
@@ -187,6 +187,7 @@ const form = reactive({
 const members = computed(() => props.card.members || [])
 const transactions = computed(() => props.workspace?.transactions || [])
 const hasTransactions = computed(() => Boolean(transactions.value.length))
+const hasWorkspace = computed(() => Boolean(props.workspace && !props.workspace.empty))
 
 const allowedRoots = computed(() => {
   const roots = props.card.cash_prefixes || []

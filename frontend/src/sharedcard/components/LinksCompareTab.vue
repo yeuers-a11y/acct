@@ -203,7 +203,7 @@
               <span class="num">{{ g.bankItems.length }} 笔</span>
             </div>
             <div v-if="!g.bankItems.length" class="pair-side-empty">
-              无银行流水（账面内部借贷互抵）
+              {{ g.kind === 'offset' ? '无银行流水（账面内部借贷互抵）' : '暂无银行流水（账面容缺占位，待补流水）' }}
             </div>
             <div v-else class="pair-rows">
               <div

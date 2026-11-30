@@ -154,8 +154,8 @@ export function isPartialGroup(group) {
  */
 export function partialGroupGapSigned(group) {
   if (!isPartialGroup(group)) return 0
-  if (group.bank_snapshot?.length && group.entry_snapshot?.length) {
-    const oldBankSigned = group.bank_snapshot.reduce((n, t) => n + signedTx(t), 0)
+  if (group.entry_snapshot?.length) {
+    const oldBankSigned = (group.bank_snapshot || []).reduce((n, t) => n + signedTx(t), 0)
     const entrySigned = group.entry_snapshot.reduce((n, e) => n + signedEntry(e), 0)
     return entrySigned - oldBankSigned
   }
@@ -445,7 +445,7 @@ export function evaluateVerdict({
   }
 
   if (!pickedEntries.length && !pickedBank.length) {
-    return { ...base, text: '选择账面分录；银行流水留空时可做账面互抵。' }
+    return { ...base, text: '选择账面分录；银行流水留空时可做账面互抵或账面容缺核对。' }
   }
   if (
     pickedBank.some(t => !Number.isSafeInteger(t.amount_cents) || t.amount_cents <= 0)
@@ -547,8 +547,8 @@ export function evaluateVerdict({
       return { ...topupBase, text: '账面账套与既有归属不一致，请先核实归属。' }
     }
     let after
-    if (target.bank_snapshot?.length && target.entry_snapshot?.length) {
-      const oldBankSigned = target.bank_snapshot.reduce((n, t) => n + signedTx(t), 0)
+    if (target.entry_snapshot?.length) {
+      const oldBankSigned = (target.bank_snapshot || []).reduce((n, t) => n + signedTx(t), 0)
       const entrySigned = target.entry_snapshot.reduce((n, e) => n + signedEntry(e), 0)
       const newBankSigned = oldBankSigned + bankTotal
       if (!newBankSigned || (entrySigned !== 0 && Math.sign(newBankSigned) !== Math.sign(entrySigned))) {
@@ -574,26 +574,50 @@ export function evaluateVerdict({
     return { ...base, text: '所选分录缺少唯一标识或没有账套写权限，不能确认。' }
   }
 
-  // 账面互抵（不选银行流水，一借一贷等额互抵）
+  // 无银行流水：借贷等额做账面互抵；借贷净额非零时写明原因可做账面侧容缺核对（先归组、待补流水）
   if (!pickedBank.length) {
     const debit = pickedEntries.filter(e => e.direction === 'DEBIT').reduce((n, e) => n + e.amount_cents, 0)
     const credit = pickedEntries.filter(e => e.direction === 'CREDIT').reduce((n, e) => n + e.amount_cents, 0)
-    if (!debit || !credit || debit !== credit) {
-      return { ...base, text: '账面互抵要求借方合计等于贷方合计，且借贷两方都有分录。' }
+    if (debit > 0 && credit > 0 && debit === credit) {
+      const shares = books
+        .map(id => ({
+          book_id: id,
+          name: bookMap.get(id)?.name || String(id),
+          amount: pickedEntries.filter(e => e.book_id === id).reduce((n, e) => n + e.amount_cents, 0),
+        }))
+        .sort((a, b) => b.amount - a.amount || a.book_id - b.book_id)
+      return {
+        ...base,
+        books: shares,
+        offset: true,
+        ok: true,
+        text: `账面互抵 · 借方 ${cash(debit)} = 贷方 ${cash(credit)} · ${pickedEntries.length} 笔分录 · ${shares.map(b => b.name).join(' + ')}。`,
+      }
     }
     const shares = books
       .map(id => ({
         book_id: id,
         name: bookMap.get(id)?.name || String(id),
-        amount: pickedEntries.filter(e => e.book_id === id).reduce((n, e) => n + e.amount_cents, 0),
+        amount: Math.abs(pickedEntries.filter(e => e.book_id === id).reduce((n, e) => n + signedEntry(e), 0)),
       }))
       .sort((a, b) => b.amount - a.amount || a.book_id - b.book_id)
+    if (!String(diffNote || '').trim()) {
+      return {
+        ...base,
+        books: shares,
+        ledgerPartial: true,
+        needsNote: true,
+        text: '未选银行流水且借贷净额不为零：账面互抵要求借贷相等；若做账面容缺核对，请先写明容缺原因。',
+      }
+    }
+    const needDir = rawEntryTotal > 0 ? '收入' : '支出'
     return {
       ...base,
       books: shares,
-      offset: true,
+      ledgerPartial: true,
+      needsNote: true,
       ok: true,
-      text: `账面互抵 · 借方 ${cash(debit)} = 贷方 ${cash(credit)} · ${pickedEntries.length} 笔分录 · ${shares.map(b => b.name).join(' + ')}。`,
+      text: `账面容缺核对 · 待补${needDir} ${cash(Math.abs(rawEntryTotal))} · ${pickedEntries.length} 笔账面分录 · ${shares.map(b => b.name).join(' + ')}。`,
     }
   }
 
@@ -736,7 +760,7 @@ export function enrichReconciliationGroups(groups = [], { txMap, entryMap, bookM
     })
 
     const gap = Number.isSafeInteger(g.diff_cents) ? g.diff_cents : 0
-    const isOffset = g.direction === 'OFFSET' || (!bankItems.length && entryItems.length > 0)
+    const isOffset = g.direction === 'OFFSET' || (!bankItems.length && entryItems.length > 0 && gap === 0)
     const isMixed = g.direction === 'MIXED'
     const kind = !active
       ? 'revoked'

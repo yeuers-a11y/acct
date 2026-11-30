@@ -103,7 +103,15 @@
             <span class="wb-dot is-bank"></span>
             <strong>银行资金线</strong>
             <el-tag
-              v-if="bankGaps.length"
+              v-if="!(workspace.transactions || []).length"
+              size="small"
+              type="info"
+              effect="light"
+            >
+              暂无银行流水
+            </el-tag>
+            <el-tag
+              v-else-if="bankGaps.length"
               size="small"
               type="danger"
               effect="light"
@@ -287,7 +295,12 @@
             <tbody>
               <tr v-if="!visibleBankRows.length">
                 <td colspan="4" class="wb-empty-cell">
-                  {{ confirmedBankInScope > 0 ? '本范围流水已全部核对，可在「关联对照」查看对应凭证。' : '当前筛选条件没有待核对流水。' }}
+                  <template v-if="!(workspace.transactions || []).length">
+                    暂未导入银行流水；可在右侧勾选凭证做账面互抵或账面容缺核对，待导入流水后再补平。
+                  </template>
+                  <template v-else>
+                    {{ confirmedBankInScope > 0 ? '本范围流水已全部核对，可在「关联对照」查看对应凭证。' : '当前筛选条件没有待核对流水。' }}
+                  </template>
                 </td>
               </tr>
               <tr
@@ -585,7 +598,7 @@
           v-if="needDiffNote"
           v-model="diffNote"
           size="small"
-          placeholder="请写明差额原因（如：流水次月才到）"
+          :placeholder="currentVerdict.ledgerPartial ? '请写明容缺原因（如：流水尚未到账，先归组）' : '请写明差额原因（如：流水次月才到）'"
           class="wb-diff-input"
         />
 
@@ -1146,6 +1159,9 @@ function partialTagText(g) {
   if (!g) return ''
   if (g.stale) return '容缺 · 来源已变'
   const countPart = (g.entries?.length || 0) > 1 ? `(${g.entries.length}笔同组)` : ''
+  if (!(g.bank?.length)) {
+    return `账面容缺${countPart} · 缺 ${cash(Math.abs(g.diff_cents))}`
+  }
   const kindPart = g.diff_cents > 0 ? '多' : '缺'
   return `容缺${countPart} · ${kindPart} ${cash(Math.abs(g.diff_cents))}`
 }
@@ -1224,6 +1240,7 @@ const diffColorClass = computed(() => {
 const confirmButtonText = computed(() => {
   if (currentVerdict.value.topup) return '补进容缺组'
   if (currentVerdict.value.offset) return '确认账面互抵'
+  if (currentVerdict.value.ledgerPartial) return '确认账面容缺'
   if (currentVerdict.value.bankOffset) return '确认收支互抵'
   return '确认核对'
 })
@@ -1243,11 +1260,13 @@ function submitConfirm() {
     ? '流水已补进容缺组。'
     : v.offset
       ? '已保存账面互抵。'
-      : v.bankOffset
-        ? '已保存银行收支互抵。'
-        : v.diff !== 0
-          ? '已保存容缺对应，差额与原因已记录。'
-          : '核对已保存，已移入「关联对照」。'
+      : v.ledgerPartial
+        ? '已保存账面容缺核对组，后续到账后可直接补流水。'
+        : v.bankOffset
+          ? '已保存银行收支互抵。'
+          : v.diff !== 0
+            ? '已保存容缺对应，差额与原因已记录。'
+            : '核对已保存，已移入「关联对照」。'
   emit('confirm-reconciliation', {
     payload,
     message: msg,

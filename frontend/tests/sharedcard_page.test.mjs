@@ -595,3 +595,86 @@ test('同额候选与账面排序：排除已核平分录，容缺组按剩余�
   })
   assert.deepEqual(bankMatched.map(t => t.id), ['tx-8k'])
 })
+
+test('无银行流水的账面侧容缺核对：建组校验、关联对照分类与后续补流水', () => {
+  const {
+    evaluateVerdict,
+    partialGroupGapSigned,
+    enrichReconciliationGroups,
+    filterReconciliationGroups,
+  } = model
+  const bookMap = new Map([
+    [1, { id: 1, name: '甲账套' }],
+    [2, { id: 2, name: '乙账套' }],
+  ])
+  const e1 = { id: 601, book_id: 1, direction: 'DEBIT', amount_cents: 300000, reference_ok: true, period: '2026-08', voucher_no: '记-1', summary: '预记A' }
+  const e2 = { id: 602, book_id: 2, direction: 'DEBIT', amount_cents: 500000, reference_ok: true, period: '2026-08', voucher_no: '记-2', summary: '预记B' }
+  const baseCtx = {
+    txGroupOf: () => null,
+    entryGroupOf: () => null,
+    canWriteBooks: [1, 2],
+    bookMap,
+    ownerOf: t => t.owner_book_id,
+    ownerConflictOf: () => false,
+  }
+
+  // 1. 不选银行流水、选两张借方分录：未写原因时拦截并弹出原因输入框
+  const noNote = evaluateVerdict({ ...baseCtx, pickedBank: [], pickedEntries: [e1, e2], diffNote: '' })
+  assert.equal(noNote.ok, false)
+  assert.equal(noNote.ledgerPartial, true)
+  assert.equal(noNote.needsNote, true)
+  assert.equal(noNote.diff, -800000)
+  assert.match(noNote.text, /容缺原因/)
+
+  // 2. 写明原因后放行，显示待补收入 8,000.00
+  const withNote = evaluateVerdict({ ...baseCtx, pickedBank: [], pickedEntries: [e1, e2], diffNote: '流水下月才到，先归组' })
+  assert.equal(withNote.ok, true)
+  assert.equal(withNote.ledgerPartial, true)
+  assert.equal(withNote.diff, -800000)
+  assert.match(withNote.text, /待补收入 8,000\.00/)
+
+  // 3. 关联对照里 0 流水容缺组必须归类为 partial（不能误判成 offset 账面互抵）
+  const ledgerOnlyPartial = {
+    id: 61,
+    active: true,
+    stale: false,
+    direction: 'IN',
+    amount_cents: 0,
+    entry_amount_cents: 800000,
+    diff_cents: -800000,
+    note: '流水下月才到，先归组',
+    books: [
+      { book_id: 2, amount_cents: 500000 },
+      { book_id: 1, amount_cents: 300000 },
+    ],
+    bank: [],
+    entries: [601, 602],
+    bank_snapshot: [],
+    entry_snapshot: [
+      { id: 601, book_id: 1, direction: 'DEBIT', amount_cents: 300000, period: '2026-08', voucher_no: '记-1' },
+      { id: 602, book_id: 2, direction: 'DEBIT', amount_cents: 500000, period: '2026-08', voucher_no: '记-2' },
+    ],
+  }
+  assert.equal(partialGroupGapSigned(ledgerOnlyPartial), 800000)
+
+  const enriched = enrichReconciliationGroups([ledgerOnlyPartial], { bookMap, active: true })
+  assert.equal(enriched[0].kind, 'partial')
+  assert.equal(filterReconciliationGroups(enriched, { status: 'partial' }).length, 1)
+  assert.equal(filterReconciliationGroups(enriched, { status: 'offset' }).length, 0)
+
+  // 4. 对该 0 流水容缺组补流水：反向流水被拦，正向等额流水补平归零
+  const txOut = { id: 'tx-out', direction: 'OUT', amount_cents: 800000, owner_book_id: 1, ownership: 'MANUAL' }
+  const txIn = { id: 'tx-in', direction: 'IN', amount_cents: 800000, owner_book_id: 1, ownership: 'MANUAL' }
+  const topupCtx = {
+    ...baseCtx,
+    entryGroupOf: id => ([601, 602].includes(id) ? ledgerOnlyPartial : null),
+  }
+  const badTopup = evaluateVerdict({ ...topupCtx, pickedBank: [txOut], pickedEntries: [e1, e2] })
+  assert.equal(badTopup.ok, false)
+  assert.match(badTopup.text, /方向相反/)
+
+  const okTopup = evaluateVerdict({ ...topupCtx, pickedBank: [txIn], pickedEntries: [e1, e2] })
+  assert.equal(okTopup.ok, true)
+  assert.equal(okTopup.topup.id, 61)
+  assert.equal(okTopup.diff, 0)
+})

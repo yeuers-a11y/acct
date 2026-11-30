@@ -1516,7 +1516,7 @@ class SharedCardVoucherLink(_Row):
     note: str = Field(default="", description="容缺原因（差额非零时由人写明）")
     created_at: str = Field(default="", description="这条关联建立的时间")
     books: list[SharedCardVoucherLinkBook] = Field(default_factory=list, description="各成员账套分别认领多少")
-    bank: list[SharedCardVoucherLinkBank] = Field(default_factory=list, description="这条关联连着的银行流水（可能为空：账面互抵）")
+    bank: list[SharedCardVoucherLinkBank] = Field(default_factory=list, description="这条关联连着的银行流水（可能为空：账面互抵或账面侧容缺核对）")
     vouchers: list[SharedCardVoucherLinkVoucher] = Field(default_factory=list, description="这条关联连着的凭证分录（银行收支自平时可能为空）")
 
 

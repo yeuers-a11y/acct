@@ -2473,7 +2473,11 @@ def _voucher_links_view(model, *, month=None, book_id=None, tx_id=None,
                    "bank_rows": sum(len(bank) for _g, bank, _v in picked),
                    "vouchers": len(all_vouchers),
                    "stale_links": sum(1 for group, _b, _v in picked if group.get("stale")),
-                   "offset_links": sum(1 for _g, bank, _v in picked if not bank)},
+                   "offset_links": sum(
+                       1 for group, bank, _v in picked
+                       if group.get("direction") == "OFFSET"
+                       or (not bank and not group.get("diff_cents"))
+                   )},
         "links": links,
         "page": index, "page_size": size, "total": total,
     }
@@ -4379,7 +4383,7 @@ def balance(card_id: int, stmt_id: int = None, ctx: Ctx = Depends(ctx_dep)):
 
 def workspace(card_id: int, ctx: Ctx = Depends(ctx_dep)):
     _require_caps()
-    return _live_workspace(ctx, card_id)
+    return _live_workspace(ctx, card_id, book_only=True)
 
 def fund_line(card_id: int, month: str = None, page: int = 1,
               page_size: int = LINE_PAGE_DEFAULT, ctx: Ctx = Depends(ctx_dep),
@@ -4428,7 +4432,7 @@ def voucher_links(card_id: int, month: str = None, book_id: int = None,
     **不改任何东西**：不落核对、不改归属、不制证。
     """
     _require_caps()
-    model = _live_workspace(ctx, card_id)
+    model = _live_workspace(ctx, card_id, book_only=True)
     return _voucher_links_view(model, month=month, book_id=book_id,
                                tx_id=tx_id, voucher_id=voucher_id,
                                voucher_no=voucher_no, page=page,
@@ -4597,7 +4601,7 @@ def _confirm(ctx: Ctx, card_id: int, payload: dict, model=None):
         # 补流水时原容缺组可能跨账套，不能用客户端送来的分录快照提示缩小读取范围，
         # 否则只读一本账会把其余账套的分录误判为「来源已变化（stale）」。
         only_book = None if payload.get("group_id") is not None else _target_book_hint(payload)
-        model = _live_workspace(ctx, card_id, only_book=only_book)
+        model = _live_workspace(ctx, card_id, only_book=only_book, book_only=True)
     if payload.get("group_id") is not None:
         return _top_up(ctx, card_id, payload, model)
     tx_map = {t["id"]: t for t in model.get("transactions", [])}
@@ -4623,7 +4627,8 @@ def _confirm(ctx: Ctx, card_id: int, payload: dict, model=None):
         _fail("含借贷方向不明的账面分录，请先核实凭证。")
     shares = {}
     if entries:
-        if tx_ids:
+        entry_signed_all = sum(_signed_entry_cents(e) for e in entries)
+        if tx_ids or entry_signed_all != 0:
             book_signed = {}
             for entry in entries:
                 book_id = entry["book_id"]
@@ -4660,17 +4665,27 @@ def _confirm(ctx: Ctx, card_id: int, payload: dict, model=None):
            or (entries and t.get("owner_book_id") not in (None, *shares)) for t in bank):
         _fail("请先核实银行交易的归属冲突或既有凭证。", 409)
     if not tx_ids:
-        # **账面互抵**（2.9.4 起）：有些调账分录一借一贷、本来就不经过
-        # 银行（例如一本账少记、另一本多记，互相抵平）。不选流水的组
-        # 必须自己平：借贷都有、合计相等；差额不给写，避免把未平账目
-        # 混进来。
         debit = sum(e["amount_cents"] for e in entries if e["direction"] == "DEBIT")
         credit = sum(e["amount_cents"] for e in entries if e["direction"] == "CREDIT")
-        if not debit or not credit or debit != credit:
-            _fail("账面互抵要求借方合计等于贷方合计，且借贷两方都有分录。")
-        amount, entry_amount, diff, direction = 0, debit + credit, 0, "OFFSET"
-        note = _text(payload.get("note"))[:500] or "账面互抵：借方 %s，贷方 %s。" % (
-            money(debit), money(credit))
+        entry_signed = debit - credit
+        if entry_signed == 0:
+            # **账面互抵**（2.9.4 起）：有些调账分录一借一贷、本来就不经过
+            # 银行（例如一本账少记、另一本多记，互相抵平），借贷相等直接成组。
+            amount, entry_amount, diff, direction = 0, debit + credit, 0, "OFFSET"
+            note = _text(payload.get("note"))[:500] or "账面互抵：借方 %s，贷方 %s。" % (
+                money(debit), money(credit))
+        else:
+            # **账面侧容缺核对**（无银行流水）：先把一批凭证归入同一个核对组
+            # 占位（银行侧暂为 0，差额为负的账面净额），后续银行流水到账后直接
+            # 「补流水」并入原组抵平。差额非零，必须写明容缺原因。
+            note = _text(payload.get("note"))[:500]
+            if not note:
+                _fail("未选银行流水且借贷净额不为零：账面互抵要求借贷相等；"
+                      "若做账面容缺核对，请写明容缺原因（例如流水尚未到账）再确认。")
+            direction = "IN" if entry_signed > 0 else "OUT"
+            amount = 0
+            entry_amount = abs(entry_signed)
+            diff = -entry_amount
     elif not entry_ids:
         # **银行收支自平**：例如银行误扣后冲正退回、未入账的收付对冲，
         # 收入与支出等额抵平，不涉及账面分录。
@@ -4769,7 +4784,7 @@ def link(card_id: int, payload: dict, ctx: Ctx = Depends(ctx_dep)):
     读两遍）。复用之后那条路由少读一遍。
     """
     _require_caps()
-    model = _live_workspace(ctx, card_id)
+    model = _live_workspace(ctx, card_id, book_only=True)
     tx_ids = payload.get("bank") or []
     entry_ids = payload.get("entries") or []
     if not isinstance(tx_ids, list) or not isinstance(entry_ids, list):
@@ -4782,12 +4797,15 @@ def link(card_id: int, payload: dict, ctx: Ctx = Depends(ctx_dep)):
         _fail("所选银行交易不存在或来源已变化，请重新查询后再连。", 409)
     if any(item is None for item in entries):
         _fail("所选账面分录不存在或来源已变化，请重新查询后再连。", 409)
-    return _confirm(ctx, card_id, {
+    confirm_payload = {
         "bank": tx_ids, "entries": entry_ids,
         "note": payload.get("note"),
         "bank_snapshot": [_bank_signature(t) for t in bank],
         "entry_snapshot": [_entry_signature(e) for e in entries],
-    }, model)
+    }
+    if payload.get("group_id") is not None:
+        confirm_payload["group_id"] = payload.get("group_id")
+    return _confirm(ctx, card_id, confirm_payload, model)
 
 def _top_up(ctx: Ctx, card_id: int, payload: dict, model: dict):
     """**容缺组补流水**（2.9.7 起）—— 把新到的流水并回**原来那一组**。
@@ -4950,7 +4968,7 @@ def export_view(card_id: int, payload: dict, ctx: Ctx = Depends(ctx_dep)):
         _fail("请选择要导出的行。")
     if len(set(ids)) != len(ids):
         _fail("导出清单里有重复的行。")
-    model = _live_workspace(ctx, card_id, with_ledger=(kind == "entry"))
+    model = _live_workspace(ctx, card_id, with_ledger=(kind == "entry"), book_only=(kind == "entry"))
     names = _book_names(model.get("books") or [])
     groups = model.get("groups") or []
     tx_group, entry_group = {}, {}
@@ -4981,6 +4999,11 @@ def export_view(card_id: int, payload: dict, ctx: Ctx = Depends(ctx_dep)):
         """这一组配的是哪几笔银行流水 —— 「2024-09-12 12:20:46 收入 972.71」。"""
         if not group:
             return ""
+        if not (group.get("bank_snapshot") or []):
+            if group.get("direction") == "OFFSET":
+                return "账面互抵"
+            if group.get("diff_cents"):
+                return "账面容缺（待补流水）"
         direction_label = {"IN": "收入", "OUT": "支出"}
         parts = []
         for item in group.get("bank_snapshot") or []:
