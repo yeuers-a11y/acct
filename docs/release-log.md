@@ -11226,3 +11226,84 @@ element-plus 就把表格按 948 摆（`table-layout` 里 `bodyWidth = bodyMinWi
 - 插件入口那条修复**没有在真实浏览器里验**：插件要登录并安装后才会加载动态入口，
   本轮只验到页面加载与控制台无错。
 - `cdn.xins.live` 仍然空转（见上一条发布记录）。
+
+---
+
+## 2026-11-30 · 生产机 43.138.178.174（共享卡：无银行流水也能做账面侧容缺核对）`b6842da`
+
+**上的是什么**：宿主整包，HEAD `b6842da3f6e1`（线上被替换的那一版是 `cf02f1a`）。
+14 个文件、+438/−54：后端 `sharedcard/service.py`、`mcp/schemas.py`、
+`mcp/server.py`、`mcp/tools/sharedcard.py`，前端 `sharedcard/model.js`、
+`SharedCardView.vue`、`WorkBenchTab.vue`、`LinksCompareTab.vue`、`MembersTab.vue`、
+`VoucherPreviewDrawer.vue`，以及 `ARCHITECTURE.md` 与两侧测试。
+**`deploy/` 逐字未变**。入口 `index-dDMBq_j7.js`。
+
+**这一趟要解决的事**：卡片还没上传对账单（或上传了但没解析出流水）时，工作台
+原先只能做借贷相等的**账面互抵**；一批净额非零的凭证没有任何办法先归组，
+只能等流水到了再从头对。现在：`tx_ids=[]` 且借贷净额不为零时，只要 `note`
+写明容缺原因，即可把这批凭证先建到同一个核对组（`amount_cents=0`、
+`entry_amount_cents=|Σ|`、`diff_cents=-|Σ|`，`direction` 按账面净额方向记
+`IN` / `OUT`）；`workspace` / `voucher-links` / `link` 在没有银行流水时也按
+成员账套自己的会计期间读账面分录，允许先建组；流水到账后传 `group_id` 走原有
+「补流水」并入原组抵平。
+
+口径上同时收了一处：`offset_links` 与前端分组严格只认 `direction == "OFFSET"`
+（或无流水且差额为 0），账面容缺组不再被误判成账面互抵；导出与工作台标签
+分别写「账面互抵」「账面容缺（待补流水）」。
+
+### 闸门
+
+| 闸门 | 结果 | 说明 |
+| --- | --- | --- |
+| 后端 `test_sharedcard.py` + `test_mcp_tools_sharedcard.py` | **133 passed / 14 skipped** | 含新增 REST 与 MCP 两条全链路用例（建组 → 回查 → 补流水抵平） |
+| 后端全量 pytest | **未跑** | 改动只在共享卡模块；沿用台账，发版前只验证了直接相关的两个文件 |
+| 前端 `node --test tests/*.test.mjs` | **347 passed / 0 failed** | 含新增「无银行流水的账面侧容缺核对」用例 |
+| 前端 `VITE_BASE=https://cdn.xins.live/ pnpm run build` | **通过** | brotli 预压缩 172 个文件，2441 KB → 707 KB |
+| `tools/check-artifact-clean.py` | **通过**（后端 407 / deploy 48 / 前端 352 个成员） | |
+| `sha256sum --check` | 本地 3 个 OK；目标机再校验 3 个 OK | |
+| **GitHub Actions** | **没跑成** | 推送后 5 个 job 全部 2 秒失败、没有日志；annotation 是账户付费额度问题（`The job was not started because recent account payments have failed…`） |
+
+### 投放与发布
+
+产物本地出（`dist-artifacts/release-b6842da3f6e1/`，`COPYFILE_DISABLE=1`），
+五个文件投放 `/root/cwq-release-b6842da3f6e1/artifact/`，发布脚本从产物里取
+（`tar -xzf cwq-deploy-b6842da3f6e1.tar.gz -C /root/cwq-release-b6842da3f6e1/`）。
+四个参数一次给全（`APP_DIR` / `BACKUP_DIR` / `ARTIFACT_DIR` /
+`CWQ_DEPLOY_ALLOW_NONSTANDARD_APP_DIR=1`），`setsid` 脱离 SSH 会话。
+
+| 时刻 | 事件 |
+| --- | --- |
+| 21:06:15 | 目标机复核三个归档 OK，产物版本 `b6842da3f6e1` |
+| 21:06:23 | 锁文件与现网一致 —— 依赖不变，venv 未改写 |
+| 21:06:25 | 数据库已备份（`database-before-migration.sql`，非空） |
+| 21:06:28 | `schema 版本：0066_mcp_hot_path_indexes (head)`（与迁移前相同 ⇒ 迁移是空操作）；启动预检通过；socket 判定四项全过 |
+| 21:06:29 | 代码切到 `b6842da3f6e1`；静态资源按哈希增量上传 OSS（跳过 74 个已存在的） |
+| 21:06:53 | 前端 `dist -> releases/dist-b6842da3f6e1-20261130-210615` |
+| 21:06:58 | `/api/health` 应答；前端在服务且版本对账通过 |
+| 21:07:00 | 7/7 发布后体检通过，**退出码 0，发布完成**（全程约 45 秒） |
+
+日志 `/root/deploy-b6842da3f6e1.log`，退出码 `/root/deploy-b6842da3f6e1.exit`（= **0**）。
+
+### 发布后核验（生产，只读）
+
+| 检查 | 结果 |
+| --- | --- |
+| `runtime-config.js` 的 `version` | `b6842da3f6e1`（`apiBase=/api`、`assetBase=https://cdn.xins.live/`） |
+| 入口 `index-dDMBq_j7.js`（CDN） | **sha256 与本地构建一致**（`c3e41439…`），`200`、339,837 字节 |
+| `systemctl is-active cwq-api` / `/api/health` | `active` / `{"ok":true,"service":"cwq-accounting","env":"prod"}` |
+| `frontend/dist` 指向 | `releases/dist-b6842da3f6e1-20261130-210615` |
+| 线上代码里的新逻辑 | `sharedcard/service.py:4678` 有「账面侧容缺核对」分支 |
+| `POST /api/mcp` | `401`（到达源站） |
+| 重启后日志 | `journalctl -p warning` 无条目 |
+
+**没做的核验**：没有在生产页面上用浏览器登录点一遍（自动模式登录分类器挡着）。
+替代证据是**字节一致性** —— 线上入口 chunk 与本地跑过 347 条前端用例的那份构建
+逐字节相同。
+
+### 已知问题 / 待办
+
+1. **已打开着的浏览器窗口要刷新一次** —— 旧 chunk 会 404。
+2. **账面容缺组在生产上还没有真实样本**：本轮只用测试库验过建组与补流水。
+3. **后端只跑了直接相关的两个测试文件**，全量 pytest 未跑（CI 因账户额度仍未启动）。
+4. 既有的间歇失败 `test_scheduler.py::test_claim_lease_retry_reuses_same_occurrence`
+   仍在账上，与本轮无关。
