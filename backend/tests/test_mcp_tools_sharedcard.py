@@ -783,3 +783,66 @@ def test_MCP支持无银行流水的账面侧容缺核对与后续补流水(
     assert topped["amount"] == "7401.00"
     assert topped["difference"] == "0.00"
     assert topped["bank_ids"] == [tx_in["id"]]
+
+
+def test_MCP支持合并多个容缺组为更大的容缺组并继续补流水(
+        shared, client, auth, db, admin_user, cash_subjects, 写令牌, monkeypatch):
+    """MCP 侧传 merge_group_ids 可将多个容缺组合并成更大的容缺组（自动沿用原因），后续继续补流水。"""
+    monkeypatch.setattr(settings, "mcp_sharedcard_writes_enabled", True)
+    card_id = _card_with_members(shared, client, auth, cash_subjects)
+    book = cash_subjects[0]["book"]
+    cash_code = cash_subjects[0]["cash"].code
+    maker = build_voucher_factory(db, book, admin_user)
+    v1 = maker("2026-08-10", dr=[(cash_code, Decimal("2000"), "拆组1")],
+               cr=[("2202", Decimal("2000"), "拆组1")])
+    v2 = maker("2026-08-15", dr=[(cash_code, Decimal("5401"), "拆组2")],
+               cr=[("2202", Decimal("5401"), "拆组2")])
+
+    ledger = _call(sharedcard.get_shared_card_ledger_line, ctx=写令牌, card_id=card_id)
+    e1 = next(r for r in ledger["rows"] if r["voucher_id"] == v1.id)
+    e2 = next(r for r in ledger["rows"] if r["voucher_id"] == v2.id)
+
+    g1 = _call(sharedcard.link_shared_card_vouchers, ctx=写令牌, card_id=card_id,
+               tx_ids=[], entry_ids=[e1["id"]], note="原因A")
+    g2 = _call(sharedcard.link_shared_card_vouchers, ctx=写令牌, card_id=card_id,
+               tx_ids=[], entry_ids=[e2["id"]], note="原因B")
+
+    # 不能同时传 group_id 与 merge_group_ids
+    conflict_err = error_of(sharedcard.link_shared_card_vouchers(
+        ctx=写令牌, card_id=card_id, tx_ids=[], entry_ids=[],
+        group_id=g1["group_id"], merge_group_ids=[g1["group_id"], g2["group_id"]]))
+    assert conflict_err["code"] == "bad_request", conflict_err
+
+    # 合并两个容缺组（不传 note -> 自动沿用原因A；原因B），合并后仍为容缺组（-7401.00）
+    merged = _call(sharedcard.link_shared_card_vouchers,
+                   ctx=写令牌, card_id=card_id,
+                   tx_ids=[], entry_ids=[],
+                   merge_group_ids=[g1["group_id"], g2["group_id"]])
+    assert merged["ok"] is True, merged
+    assert merged["direction"] == "IN"
+    assert merged["amount"] == "0.00"
+    assert merged["voucher_amount"] == "7401.00"
+    assert merged["difference"] == "-7401.00"
+    assert set(merged["entry_ids"]) == {e1["id"], e2["id"]}
+    assert "原因A" in merged["note"] and "原因B" in merged["note"]
+
+    # 回查只有合并后的这 1 组生效
+    links = _call(sharedcard.get_shared_card_voucher_links, ctx=写令牌, card_id=card_id)
+    assert links["total"] == 1
+    assert links["links"][0]["id"] == merged["group_id"]
+
+    # 导入对账单后，对该合并后的大容缺组直接补流水核平
+    uploaded = _upload(shared, client, auth, card_id)
+    rows = _stmt_rows(shared, client, auth, uploaded["statement_id"])
+    tx_in_row = next(r for r in rows if r["direction"] == "IN" and Decimal(str(r["amount"])) == Decimal("7401"))
+    ws = _json(client.get(shared + f"/cards/{card_id}/workspace", headers=auth))
+    tx_in = next(t for t in ws["transactions"]
+                 if any(s["row_id"] == tx_in_row["id"] for s in t["sources"]))
+
+    settled = _call(sharedcard.link_shared_card_vouchers,
+                    ctx=写令牌, card_id=card_id,
+                    tx_ids=[tx_in["id"]], entry_ids=[],
+                    group_id=merged["group_id"])
+    assert settled["ok"] is True, settled
+    assert settled["difference"] == "0.00"
+    assert settled["bank_ids"] == [tx_in["id"]]

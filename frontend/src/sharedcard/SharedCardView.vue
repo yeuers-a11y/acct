@@ -300,6 +300,7 @@
             @inspect-tx="openTxDetail"
             @revoke="onRevokeGroup"
             @topup-group="onTopupGroup"
+            @merge-groups="onMergeGroups"
             @go-work="activeTab = 'work'"
           />
 
@@ -675,9 +676,24 @@ async function onConfirmReconciliation({ payload, message, onDone }) {
     const result = await api.post(`/cards/${card.value.id}/reconciliations`, payload)
     const group = result && result.group
     if (group && workspace.value) {
+      const replaced = new Set((result.replaced_group_ids || []).map(Number))
+      const archived = Array.isArray(result.archived_groups) ? result.archived_groups : []
+      const nextGroups = [
+        ...(workspace.value.groups || []).filter(
+          g => Number(g.id) !== Number(group.id) && !replaced.has(Number(g.id)),
+        ),
+        group,
+      ]
+      const nextHistory = archived.length
+        ? [
+            ...(workspace.value.history || []).filter(g => !replaced.has(Number(g.id))),
+            ...archived,
+          ]
+        : workspace.value.history || []
       workspace.value = {
         ...workspace.value,
-        groups: [...(workspace.value.groups || []).filter(g => Number(g.id) !== Number(group.id)), group],
+        groups: nextGroups,
+        history: nextHistory,
       }
     } else {
       await loadWorkspace(card.value.id)
@@ -690,6 +706,26 @@ async function onConfirmReconciliation({ payload, message, onDone }) {
   } finally {
     busy.value = false
   }
+}
+
+async function onMergeGroups({ merge_group_ids, note, verdict, onDone }) {
+  const message = verdict?.offset
+    ? '容缺组已合并并借贷抵平（账面互抵）。'
+    : verdict?.diff === 0
+      ? '容缺组已合并并核平。'
+      : '已合并为更大的容缺核对组。'
+  await onConfirmReconciliation({
+    payload: {
+      merge_group_ids,
+      bank: [],
+      entries: [],
+      bank_snapshot: [],
+      entry_snapshot: [],
+      note: note || '',
+    },
+    message,
+    onDone,
+  })
 }
 
 async function onRevokeGroup(groupId) {

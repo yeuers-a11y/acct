@@ -3062,6 +3062,132 @@ def test_未导入任何对账单的卡片也可做账面侧容缺核对(
     assert after_revoke['total'] == 0
 
 
+def test_多个容缺组可原子合并为更大的容缺组并继续补流水或转互抵(
+        shared, client, auth, db, admin_user, loaded, cash_subjects):
+    """不同容缺组（含无流水账面容缺组与带流水容缺组）可合并为更大的容缺组，
+    自动沿用/覆盖原因，旧组原子归档，合并后可继续补流水抵平，反向两组合并可转账面互抵。"""
+    rows = _rows(shared, client, auth, loaded["stmt_id"])
+    row1 = _seq_row(rows, 1)  # OUT 9,780（未归属）
+    row4 = _seq_row(rows, 4)  # OUT 750（归属第 3 本账）
+    amt1 = Decimal(str(row1["amount"]))
+    amt4 = Decimal(str(row4["amount"]))
+    item_a = next(c for c in cash_subjects if c["book"].id == (row4.get("alloc") or {}).get("book_id"))
+    item_b = next(c for c in cash_subjects if c["book"].id != item_a["book"].id)
+
+    # 三笔支出凭证：A1(4000) + A2(5780) = 9780，B1(750)，总计 10530 = row1 + row4
+    v_a1 = build_voucher_factory(db, item_a["book"], admin_user)(
+        "2026-08-31",
+        dr=[(item_a["counter"].code, Decimal("4000"), "容缺组1-A1")],
+        cr=[(item_a["cash"].code, Decimal("4000"), "容缺组1-A1")])
+    v_a2 = build_voucher_factory(db, item_a["book"], admin_user)(
+        "2026-08-31",
+        dr=[(item_a["counter"].code, amt1 - Decimal("4000"), "容缺组2-A2")],
+        cr=[(item_a["cash"].code, amt1 - Decimal("4000"), "容缺组2-A2")])
+    v_b1 = build_voucher_factory(db, item_b["book"], admin_user)(
+        "2026-08-31",
+        dr=[(item_b["counter"].code, amt4, "新增凭证-B1")],
+        cr=[(item_b["cash"].code, amt4, "新增凭证-B1")])
+
+    path = shared + f'/cards/{loaded["card_id"]}'
+    ws = _json(client.get(path + '/workspace', headers=auth))
+    e_a1 = next(e for e in ws['entries'] if e['voucher_id'] == v_a1.id)
+    e_a2 = next(e for e in ws['entries'] if e['voucher_id'] == v_a2.id)
+    e_b1 = next(e for e in ws['entries'] if e['voucher_id'] == v_b1.id)
+    tx1 = next(t for t in ws['transactions'] if any(s['row_id'] == row1['id'] for s in t['sources']))
+    tx4 = next(t for t in ws['transactions'] if any(s['row_id'] == row4['id'] for s in t['sources']))
+    bank_keys = ('id', 'card_id', 'tx_date', 'tx_time', 'direction', 'amount_cents', 'balance_cents')
+    entry_keys = ('id', 'book_id', 'voucher_id', 'voucher_no', 'voucher_date', 'period',
+                  'subject_code', 'amount_cents', 'direction', 'summary', 'voucher_status')
+
+    # 先分别建两个无流水账面容缺组 G1(4000)、G2(5780)
+    g1 = _json(client.post(path + '/reconciliations', headers=auth, json={
+        'bank': [], 'entries': [e_a1['id']], 'bank_snapshot': [],
+        'entry_snapshot': [{k: e_a1.get(k) for k in entry_keys}],
+        'note': '第一批暂缺流水',
+    }))['group']
+    g2 = _json(client.post(path + '/reconciliations', headers=auth, json={
+        'bank': [], 'entries': [e_a2['id']], 'bank_snapshot': [],
+        'entry_snapshot': [{k: e_a2.get(k) for k in entry_keys}],
+        'note': '第二批暂缺流水',
+    }))['group']
+
+    # 1. 将 G1 + G2 合并为一个更大的容缺组（不传 note -> 自动拼接原组原因），同时并入 tx4(750)
+    merged_res = _json(client.post(path + '/reconciliations', headers=auth, json={
+        'merge_group_ids': [g1['id'], g2['id']],
+        'bank': [tx4['id']],
+        'entries': [e_a1['id'], e_a2['id']],
+        'bank_snapshot': [{k: tx4.get(k) for k in bank_keys}],
+        'entry_snapshot': [{k: e.get(k) for k in entry_keys} for e in (e_a1, e_a2)],
+        'note': '',
+    }))
+    big = merged_res['group']
+    assert set(merged_res['replaced_group_ids']) == {g1['id'], g2['id']}
+    assert len(merged_res['archived_groups']) == 2
+    assert big['id'] not in (g1['id'], g2['id'])
+    assert set(big['entries']) == {e_a1['id'], e_a2['id']}
+    assert big['bank'] == [tx4['id']]
+    assert big['direction'] == 'OUT'
+    assert big['amount_cents'] == int(amt4 * 100)
+    assert big['entry_amount_cents'] == int(amt1 * 100)
+    assert big['diff_cents'] == int((amt4 - amt1) * 100)
+    assert '第一批暂缺流水' in big['note'] and '第二批暂缺流水' in big['note']
+
+    # 旧组已不在生效列表里，但历史记录仍保留
+    mid_ws = _json(client.get(path + '/workspace', headers=auth))
+    assert [g['id'] for g in mid_ws['groups']] == [big['id']]
+    assert mid_ws['groups'][0]['stale'] is False
+    assert len([h for h in mid_ws['history'] if not h['active']]) == 2
+
+    # 2. 继续把新凭证 B1(750) + 剩余流水 tx1(9780) 并入 big，直接核平归零
+    settled_res = _json(client.post(path + '/reconciliations', headers=auth, json={
+        'merge_group_ids': [big['id']],
+        'bank': [tx1['id']],
+        'entries': [e_a1['id'], e_a2['id'], e_b1['id']],
+        'bank_snapshot': [{k: tx1.get(k) for k in bank_keys}],
+        'entry_snapshot': [{k: e.get(k) for k in entry_keys} for e in (e_a1, e_a2, e_b1)],
+        'note': '跨账套汇总核平',
+    }))
+    settled = settled_res['group']
+    assert settled['diff_cents'] == 0
+    assert set(settled['bank']) == {tx4['id'], tx1['id']}
+    assert set(settled['entries']) == {e_a1['id'], e_a2['id'], e_b1['id']}
+    assert len(settled['books']) == 2
+
+    # 已核平组不能再作为容缺组参与合并
+    bad_merge = client.post(path + '/reconciliations', headers=auth, json={
+        'merge_group_ids': [settled['id']],
+        'bank': [], 'entries': [],
+    })
+    assert bad_merge.status_code == 422, bad_merge.text
+    assert '未核平' in bad_merge.json()['detail'], bad_merge.text
+
+    # 3. 两个反向的无流水容缺组合并（借 200 + 贷 200）自动抵平转为账面互抵 OFFSET
+    v_dr = build_voucher_factory(db, item_a["book"], admin_user)(
+        "2026-08-31", dr=[(item_a["cash"].code, Decimal("200"), "借200")],
+        cr=[(item_a["counter"].code, Decimal("200"), "借200")])
+    v_cr = build_voucher_factory(db, item_b["book"], admin_user)(
+        "2026-08-31", dr=[(item_b["counter"].code, Decimal("200"), "贷200")],
+        cr=[(item_b["cash"].code, Decimal("200"), "贷200")])
+    ws2 = _json(client.get(path + '/workspace', headers=auth))
+    e_dr = next(e for e in ws2['entries'] if e['voucher_id'] == v_dr.id)
+    e_cr = next(e for e in ws2['entries'] if e['voucher_id'] == v_cr.id)
+    g_dr = _json(client.post(path + '/reconciliations', headers=auth, json={
+        'bank': [], 'entries': [e_dr['id']], 'bank_snapshot': [],
+        'entry_snapshot': [{k: e_dr.get(k) for k in entry_keys}], 'note': '借方先占位',
+    }))['group']
+    g_cr = _json(client.post(path + '/reconciliations', headers=auth, json={
+        'bank': [], 'entries': [e_cr['id']], 'bank_snapshot': [],
+        'entry_snapshot': [{k: e_cr.get(k) for k in entry_keys}], 'note': '贷方先占位',
+    }))['group']
+    offset_group = _json(client.post(path + '/reconciliations', headers=auth, json={
+        'merge_group_ids': [g_dr['id'], g_cr['id']],
+        'bank': [], 'entries': [],
+    }))['group']
+    assert offset_group['direction'] == 'OFFSET'
+    assert offset_group['diff_cents'] == 0
+    assert offset_group['entry_amount_cents'] == 40000
+
+
 def test_收入与支出同组按净额抵平可以确认(shared, client, auth, db, admin_user, loaded, cash_subjects):
     """复杂场景：银行收入与支出同组按净额抵平，与账面净额一致即可确认。"""
     rows = _rows(shared, client, auth, loaded["stmt_id"])

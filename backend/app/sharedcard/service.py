@@ -4597,11 +4597,19 @@ def _confirm(ctx: Ctx, card_id: int, payload: dict, model=None):
     # 分录快照只当提示用（见 _target_book_hint）：只有单账套时才能拿它
     # 缩小明细账的读取范围；跨账套就按全部账套重算 —— 判定依据始终是
     # 服务器自己读回来的账，不是页面送来的快照。
+    if payload.get("group_id") is not None and payload.get("merge_group_ids") is not None:
+        _fail("不能同时指定 group_id 与 merge_group_ids。")
     if model is None:
-        # 补流水时原容缺组可能跨账套，不能用客户端送来的分录快照提示缩小读取范围，
+        # 补流水或合并容缺组时，原组可能跨账套，不能用客户端送来的分录快照提示缩小读取范围，
         # 否则只读一本账会把其余账套的分录误判为「来源已变化（stale）」。
-        only_book = None if payload.get("group_id") is not None else _target_book_hint(payload)
+        only_book = (
+            None
+            if payload.get("group_id") is not None or payload.get("merge_group_ids") is not None
+            else _target_book_hint(payload)
+        )
         model = _live_workspace(ctx, card_id, only_book=only_book, book_only=True)
+    if payload.get("merge_group_ids") is not None:
+        return _merge_groups(ctx, card_id, payload, model)
     if payload.get("group_id") is not None:
         return _top_up(ctx, card_id, payload, model)
     tx_map = {t["id"]: t for t in model.get("transactions", [])}
@@ -4805,6 +4813,8 @@ def link(card_id: int, payload: dict, ctx: Ctx = Depends(ctx_dep)):
     }
     if payload.get("group_id") is not None:
         confirm_payload["group_id"] = payload.get("group_id")
+    if payload.get("merge_group_ids") is not None:
+        confirm_payload["merge_group_ids"] = payload.get("merge_group_ids")
     return _confirm(ctx, card_id, confirm_payload, model)
 
 def _top_up(ctx: Ctx, card_id: int, payload: dict, model: dict):
@@ -4916,6 +4926,240 @@ def _top_up(ctx: Ctx, card_id: int, payload: dict, model: dict):
                     book_id=history["book_id"])
     ctx.audit_write("sharedcard_group_topped_up")
     return {"id": group_id, "ok": True, "group": _group_view(updated)}
+
+def _merge_groups(ctx: Ctx, card_id: int, payload: dict, model: dict):
+    """**容缺组合并** —— 把多个容缺组（及可选的新分录/新流水）原子合并为一个更大的核对组。
+
+    合并后的新组既可以直接核平（diff=0，或借贷自平转为 OFFSET），也可以继续保持容缺状态
+    （diff≠0），后续照常支持补流水或再次合并。旧组的 GROUP 头与 CLAIM 在同一事务里删掉，
+    HISTORY 快照原样留档。
+    """
+    raw_ids = payload.get("merge_group_ids")
+    if not isinstance(raw_ids, list) or not raw_ids or len(raw_ids) > 200 \
+            or any(type(item) is not int for item in raw_ids) \
+            or len(set(raw_ids)) != len(raw_ids):
+        _fail("请提供不重复的待合并容缺组编号列表。")
+    merge_ids = list(raw_ids)
+    group_by_id = {int(g.get("id")): g for g in (model.get("groups") or []) if g.get("id") is not None}
+    merge_groups = []
+    for gid in merge_ids:
+        group = group_by_id.get(gid)
+        if not group:
+            _fail("待合并的核对组已撤销或不存在，请刷新后重选。", 409)
+        if group.get("stale"):
+            _fail("待合并的容缺组来源已变化，请先核实原组再合并。", 409)
+        gap = group.get("diff_cents")
+        if not isinstance(gap, int) or gap == 0:
+            _fail("只有未核平的容缺组可以合并。")
+        if group.get("direction") not in ("IN", "OUT", "MIXED") or not group.get("entry_snapshot"):
+            _fail("只有含账面分录的容缺组可以合并。")
+        merge_groups.append(group)
+
+    tx_ids = payload.get("bank") if payload.get("bank") is not None else []
+    entry_ids = payload.get("entries") if payload.get("entries") is not None else []
+    if not isinstance(tx_ids, list) or not isinstance(entry_ids, list) \
+            or any(not isinstance(k, str) for k in tx_ids) \
+            or any(type(k) is not int for k in entry_ids) \
+            or len(set(tx_ids)) != len(tx_ids) or len(set(entry_ids)) != len(entry_ids):
+        _fail("请选择不重复的银行交易或账面分录。")
+
+    existing_bank_ids: list[str] = []
+    seen_bank: set[str] = set()
+    existing_entry_ids: list[int] = []
+    seen_entries: set[int] = set()
+    for group in merge_groups:
+        for tid in group.get("bank") or []:
+            if tid not in seen_bank:
+                seen_bank.add(tid)
+                existing_bank_ids.append(tid)
+        for eid in group.get("entries") or []:
+            if eid not in seen_entries:
+                seen_entries.add(eid)
+                existing_entry_ids.append(eid)
+
+    new_entry_ids = [eid for eid in entry_ids if eid not in seen_entries]
+    new_tx_ids = list(tx_ids)
+
+    if len(merge_ids) == 1 and not new_entry_ids:
+        if not new_tx_ids:
+            _fail("请选择至少两个容缺组，或同时勾选要并入的新凭证/银行流水。")
+        return _top_up(ctx, card_id, {**payload, "group_id": merge_ids[0]}, model)
+
+    tx_map = {t["id"]: t for t in model.get("transactions", [])}
+    entry_map = {e["id"]: e for e in model.get("entries", [])}
+    merge_id_set = set(merge_ids)
+    claimed_bank = {key for g in (model.get("groups") or []) for key in (g.get("bank") or [])}
+    claimed_other_entries = {
+        key for g in (model.get("groups") or [])
+        if int(g.get("id")) not in merge_id_set
+        for key in (g.get("entries") or [])
+    }
+
+    new_bank = [tx_map.get(key) for key in new_tx_ids]
+    if new_tx_ids and not all(new_bank):
+        _fail("来源已变化或交易不存在，请刷新后重选。", 409)
+    if any(t["id"] in claimed_bank for t in new_bank):
+        _fail("所选银行交易已被另一核对组占用，请先撤销原核对。", 409)
+
+    new_entries = [entry_map.get(key) for key in new_entry_ids]
+    if new_entry_ids and (not all(new_entries) or any(not e.get("reference_ok") for e in new_entries)):
+        _fail("来源已变化或无法取得唯一分录标识，请刷新后重选。", 409)
+    if any(e["id"] in claimed_other_entries for e in new_entries):
+        _fail("所选账面分录已被另一核对组占用，请先撤销原核对。", 409)
+
+    if "bank_snapshot" in payload and payload.get("bank_snapshot") != [_bank_signature(t) for t in new_bank]:
+        _fail("所选数据在操作期间发生变化，请刷新核实后重选。", 409)
+    if "entry_snapshot" in payload:
+        payload_entries = [entry_map.get(key) for key in entry_ids]
+        if not all(payload_entries) or payload.get("entry_snapshot") != [_entry_signature(e) for e in payload_entries]:
+            _fail("所选数据在操作期间发生变化，请刷新核实后重选。", 409)
+
+    existing_bank = [tx_map.get(key) for key in existing_bank_ids]
+    existing_entries = [entry_map.get(key) for key in existing_entry_ids]
+    if (existing_bank_ids and not all(existing_bank)) or not all(existing_entries) \
+            or any(not e.get("reference_ok") for e in existing_entries):
+        _fail("待合并的容缺组来源已变化，请刷新后重选。", 409)
+
+    all_bank = existing_bank + new_bank
+    all_entries = existing_entries + new_entries
+    all_bank_ids = existing_bank_ids + new_tx_ids
+    all_entry_ids = existing_entry_ids + new_entry_ids
+    if len(all_bank) + len(all_entries) > 5000:
+        _fail("合并后的核对组条目过多（超过 5000 项）。")
+    if any(t["amount_cents"] is None or t["amount_cents"] <= 0 for t in all_bank + all_entries):
+        _fail("核对金额必须明确且大于零。")
+    if any(t.get("direction") not in ("IN", "OUT") for t in all_bank):
+        _fail("含收付方向不明的银行交易，请先核实原始流水。")
+    if any(e.get("direction") not in ("DEBIT", "CREDIT") for e in all_entries):
+        _fail("含借贷方向不明的账面分录，请先核实凭证。")
+
+    shares = {}
+    entry_signed_all = sum(_signed_entry_cents(e) for e in all_entries)
+    if all_bank or entry_signed_all != 0:
+        book_signed = {}
+        for entry in all_entries:
+            book_id = entry["book_id"]
+            book_signed[book_id] = book_signed.get(book_id, 0) + _signed_entry_cents(entry)
+        for book_id, val in book_signed.items():
+            shares[book_id] = abs(val)
+    else:
+        for entry in all_entries:
+            book_id = entry["book_id"]
+            shares[book_id] = shares.get(book_id, 0) + abs(entry["amount_cents"])
+
+    required_books = set(shares.keys())
+    for group in merge_groups:
+        if group.get("book_id") is not None:
+            required_books.add(int(group["book_id"]))
+        for item in group.get("books") or []:
+            if isinstance(item, dict) and item.get("book_id") is not None:
+                required_books.add(int(item["book_id"]))
+    if any(book_id not in model["can_write_books"] for book_id in required_books):
+        _fail("没有这本账的写权限。", 403)
+    bid = min(shares, key=lambda book_id: (-shares[book_id], book_id))
+
+    if any(t["ownership"] == "CONFLICT" or t.get("has_legacy_voucher")
+           or t.get("owner_book_id") not in (None, *shares) for t in all_bank):
+        _fail("请先核实银行交易的归属冲突或既有凭证。", 409)
+
+    inherited_notes: list[str] = []
+    for group in merge_groups:
+        text = _text(group.get("note"))
+        if text and text not in inherited_notes:
+            inherited_notes.append(text)
+    inherited_note = "；".join(inherited_notes)[:500]
+    user_note = _text(payload.get("note"))[:500]
+
+    if not all_bank:
+        debit = sum(e["amount_cents"] for e in all_entries if e["direction"] == "DEBIT")
+        credit = sum(e["amount_cents"] for e in all_entries if e["direction"] == "CREDIT")
+        entry_signed = debit - credit
+        if entry_signed == 0:
+            amount, entry_amount, diff, direction = 0, debit + credit, 0, "OFFSET"
+            note = user_note or "账面互抵：借方 %s，贷方 %s。" % (money(debit), money(credit))
+        else:
+            note = user_note or inherited_note
+            if not note:
+                _fail("合并后仍有容缺差额，请写明容缺原因再确认。")
+            direction = "IN" if entry_signed > 0 else "OUT"
+            amount, entry_amount, diff = 0, abs(entry_signed), -abs(entry_signed)
+    else:
+        bank_dirs = {t["direction"] for t in all_bank}
+        bank_signed = sum(_signed_tx_cents(t) for t in all_bank)
+        entry_signed = sum(_signed_entry_cents(e) for e in all_entries)
+        if bank_signed == 0:
+            if entry_signed != 0:
+                _fail("合并后银行流水收支相抵净额为零，无法与非零账面分录配对，请核对后再选。")
+        else:
+            if entry_signed == 0:
+                _fail("合并后账面分录借贷抵平净额为零，无法与非零银行净额配对。")
+            if (bank_signed > 0) != (entry_signed > 0):
+                _fail("合并后银行净额与账面净额方向相反，请核对后再选。")
+        direction = next(iter(bank_dirs)) if len(bank_dirs) == 1 else "MIXED"
+        amount = abs(bank_signed)
+        entry_amount = abs(entry_signed)
+        diff = amount - entry_amount
+        note = user_note or inherited_note
+        if diff and not note:
+            _fail("合并后仍有容缺差额，请写明容缺原因再确认。")
+
+    recon_rows = _recon_rows(ctx, card_id, _books(ctx))
+    headers_by_id = {int(r["id"]): r for r in recon_rows if r["kind"] == "GROUP"}
+    history_by_key = {r.get("group_key"): r for r in recon_rows if r["kind"] == "HISTORY"}
+    delete_headers: list[tuple[int, int]] = []
+    archived_groups: list[dict] = []
+    for gid in merge_ids:
+        header = headers_by_id.get(gid)
+        if not header:
+            _fail("待合并的核对组已撤销或不存在，请刷新后重选。", 409)
+        delete_headers.append((int(header["id"]), int(header["book_id"])))
+        hist = history_by_key.get(header.get("group_key"))
+        if hist:
+            archived_groups.append({**dict(hist["payload"]), "id": gid, "active": False})
+
+    key = str(uuid4())
+    root_id = -int(key.replace("-", "")[:13], 16)
+    group = {
+        "root_id": root_id, "key": key, "book_id": bid,
+        "books": [{"book_id": book_id, "amount_cents": shares[book_id]}
+                  for book_id in sorted(shares, key=lambda item: (-shares[item], item))],
+        "bank": all_bank_ids, "entries": all_entry_ids,
+        "amount_cents": amount, "entry_amount_cents": entry_amount, "diff_cents": diff,
+        "note": note, "direction": direction, "created_at": datetime.now(timezone.utc).isoformat(),
+        "merged_from": merge_ids,
+        "bank_snapshot": [_bank_signature(t) for t in all_bank],
+        "entry_snapshot": [_entry_signature(e) for e in all_entries],
+    }
+    records = [
+        {"id": root_id, "kind": "GROUP", "root_id": None, "bank_row_id": None, "entry_id": None, "payload": {}},
+        {"id": None, "kind": "HISTORY", "root_id": None, "bank_row_id": None, "entry_id": None, "payload": group},
+    ]
+    for tx in all_bank:
+        for source in tx["sources"]:
+            records.append({"id": None, "kind": "CLAIM", "root_id": root_id,
+                            "bank_row_id": source["row_id"], "entry_id": None, "payload": {}})
+    for entry in all_entries:
+        records.append({"id": None, "kind": "CLAIM", "root_id": root_id,
+                        "bank_row_id": None, "entry_id": entry["id"], "payload": {}})
+    for record in records:
+        if record["id"] is None:
+            record["id"] = -int(uuid4().hex[:13], 16)
+        record.update(card_id=int(card_id), group_key=key)
+
+    try:
+        ctx.data.replace_recon_groups(delete_headers, records, book_id=bid)
+    except HTTPException:
+        raise
+    except DBAPIError as exc:
+        _claim_conflict(exc, "所选银行交易或分录已被另一核对组占用；本次合并未写入，请刷新。")
+    ctx.audit_write("sharedcard_groups_merged")
+    return {
+        "id": root_id,
+        "ok": True,
+        "group": _group_view(group),
+        "replaced_group_ids": merge_ids,
+        "archived_groups": archived_groups,
+    }
 
 def revoke(card_id: int, group_id: int, ctx: Ctx = Depends(ctx_dep)):
     _card(ctx, card_id)

@@ -409,6 +409,193 @@ export function filterPendingLedgerEntries(entries, {
 }
 
 /**
+ * 校验将多个容缺组（或容缺组 + 新凭证/新流水）合并为一个更大核对组。
+ * 与后端 `_merge_groups` 保持同一套净额、方向、权限与原因口径。
+ */
+export function evaluateMergeGroups({
+  groups = [],
+  pickedBank = [],
+  newEntries = [],
+  allSelectedEntries = [],
+  canWriteBooks = [],
+  bookMap,
+  diffNote = '',
+  ownerOf,
+  ownerConflictOf,
+  txMap = null,
+} = {}) {
+  const uniqueGroups = []
+  const seenGroupIds = new Set()
+  for (const g of groups || []) {
+    if (g && !seenGroupIds.has(g.id)) {
+      seenGroupIds.add(g.id)
+      uniqueGroups.push(g)
+    }
+  }
+
+  const existingBankSnaps = []
+  const seenBankIds = new Set()
+  const existingEntrySnaps = []
+  const seenEntryIds = new Set()
+  const inheritedNotes = []
+
+  for (const g of uniqueGroups) {
+    const note = String(g.note || '').trim()
+    if (note && !inheritedNotes.includes(note)) inheritedNotes.push(note)
+    for (const t of g.bank_snapshot || []) {
+      if (t && !seenBankIds.has(t.id)) {
+        seenBankIds.add(t.id)
+        existingBankSnaps.push(t)
+      }
+    }
+    for (const e of g.entry_snapshot || []) {
+      if (e && !seenEntryIds.has(e.id)) {
+        seenEntryIds.add(e.id)
+        existingEntrySnaps.push(e)
+      }
+    }
+  }
+
+  const extraEntries = (newEntries || []).filter(e => e && !seenEntryIds.has(e.id))
+  const existingBankSigned = existingBankSnaps.reduce((n, t) => n + signedTx(t), 0)
+  const existingEntrySigned = existingEntrySnaps.reduce((n, e) => n + signedEntry(e), 0)
+  const newBankSigned = (pickedBank || []).reduce((n, t) => n + signedTx(t), 0)
+  const newEntrySigned = extraEntries.reduce((n, e) => n + signedEntry(e), 0)
+  const combinedBankSigned = existingBankSigned + newBankSigned
+  const combinedEntrySigned = existingEntrySigned + newEntrySigned
+  const totalBankCount = existingBankSnaps.length + (pickedBank || []).length
+  const totalEntryCount = existingEntrySnaps.length + extraEntries.length
+  const inheritedNote = inheritedNotes.join('；').slice(0, 500)
+
+  let diff
+  if (totalBankCount === 0) {
+    diff = combinedEntrySigned === 0 ? 0 : -Math.abs(combinedEntrySigned)
+  } else if (combinedBankSigned !== 0 && combinedEntrySigned !== 0 && Math.sign(combinedBankSigned) === Math.sign(combinedEntrySigned)) {
+    diff = Math.abs(combinedBankSigned) - Math.abs(combinedEntrySigned)
+  } else if (combinedBankSigned === 0 && combinedEntrySigned === 0) {
+    diff = 0
+  } else {
+    diff = combinedBankSigned - combinedEntrySigned
+  }
+
+  const combinedEntries = [...existingEntrySnaps, ...extraEntries]
+  const bookIds = [...new Set(combinedEntries.map(e => e.book_id).filter(id => id !== null && id !== undefined))]
+  const shares = bookIds
+    .map(id => ({
+      book_id: id,
+      name: bookMap?.get(id)?.name || String(id),
+      amount: (totalBankCount === 0 && combinedEntrySigned === 0)
+        ? combinedEntries.filter(e => e.book_id === id).reduce((n, e) => n + (e.amount_cents || 0), 0)
+        : Math.abs(combinedEntries.filter(e => e.book_id === id).reduce((n, e) => n + signedEntry(e), 0)),
+    }))
+    .sort((a, b) => b.amount - a.amount || a.book_id - b.book_id)
+
+  const base = {
+    bankTotal: combinedBankSigned,
+    entryTotal: combinedEntrySigned,
+    rawEntryTotal: combinedEntrySigned,
+    diff,
+    ok: false,
+    needsNote: diff !== 0,
+    bank: pickedBank || [],
+    entries: allSelectedEntries.length ? allSelectedEntries : extraEntries,
+    books: shares,
+    mergeGroups: uniqueGroups,
+    mergeGroupIds: uniqueGroups.map(g => g.id),
+    existingBankCount: existingBankSnaps.length,
+    totalBankCount,
+    totalEntryCount,
+    newEntryCount: extraEntries.length,
+    inheritedNote,
+  }
+
+  if (uniqueGroups.length < 2 && !extraEntries.length) {
+    return { ...base, text: '请选择至少两个容缺组，或同时勾选要并入的新凭证。' }
+  }
+  if (uniqueGroups.some(g => !isPartialGroup(g) || g.direction === 'OFFSET' || !(g.entry_snapshot?.length))) {
+    return { ...base, text: '只有含账面分录且未核平的容缺组可以合并。' }
+  }
+  if (uniqueGroups.some(g => g.stale)) {
+    return { ...base, text: '待合并的容缺组来源已变化，请先在「关联对照」核实原组或撤销后重对。' }
+  }
+
+  const permBookIds = new Set(bookIds)
+  for (const g of uniqueGroups) {
+    if (g.book_id !== null && g.book_id !== undefined) permBookIds.add(g.book_id)
+    for (const b of groupBooks(g, bookMap)) permBookIds.add(b.book_id)
+  }
+  if (extraEntries.some(e => e.reference_ok === false) || [...permBookIds].some(b => !canWriteBooks.includes(b))) {
+    return { ...base, text: '所选分录缺少唯一标识或没有相关账套的写权限，不能合并。' }
+  }
+
+  const liveExistingBanks = existingBankSnaps.map(s => txMap?.get(s.id) || s)
+  const allBankCheck = [...liveExistingBanks, ...(pickedBank || [])]
+  if (allBankCheck.some(t => t.has_legacy_voucher)) {
+    return { ...base, text: '所选项目有历史制证状态，需要先核实既有凭证关联。' }
+  }
+  if (ownerConflictOf && allBankCheck.some(t => ownerConflictOf(t))) {
+    return { ...base, text: '所选交易存在归属冲突，请先查看来源并选择归属。' }
+  }
+  if (ownerOf && bookIds.length && allBankCheck.some(t => ownerOf(t) && !bookIds.includes(ownerOf(t)))) {
+    return { ...base, text: '账面账套与银行交易既有归属不一致，请先核实归属。' }
+  }
+
+  const effectiveNote = String(diffNote || '').trim() || inheritedNote
+  const groupPrefix = uniqueGroups.length > 1
+    ? `合并 ${uniqueGroups.length} 个容缺组`
+    : '容缺组并入新凭证'
+
+  if (totalBankCount === 0) {
+    if (combinedEntrySigned === 0) {
+      return {
+        ...base,
+        offset: true,
+        needsNote: false,
+        ok: true,
+        text: `${groupPrefix} · 借贷自平转为账面互抵 · 共 ${totalEntryCount} 笔分录 · ${shares.map(b => b.name).join(' + ')}。`,
+      }
+    }
+    if (!effectiveNote) {
+      return { ...base, ledgerPartial: true, needsNote: true, text: '合并后仍有容缺差额，请先写明容缺原因。' }
+    }
+    const needDir = combinedEntrySigned > 0 ? '收入' : '支出'
+    return {
+      ...base,
+      ledgerPartial: true,
+      needsNote: true,
+      ok: true,
+      text: `${groupPrefix} · 账面容缺待补${needDir} ${cash(Math.abs(combinedEntrySigned))} · 共 ${totalEntryCount} 笔分录${extraEntries.length ? `（含新并入 ${extraEntries.length} 笔）` : ''}。`,
+    }
+  }
+
+  if (combinedBankSigned === 0) {
+    if (combinedEntrySigned !== 0) {
+      return { ...base, text: '合并后银行流水收支相抵净额为零，无法与非零账面分录配对，请核对后再选。' }
+    }
+  } else {
+    if (!combinedEntrySigned) {
+      return { ...base, text: '合并后账面分录借贷抵平净额为零，无法与非零银行净额配对。' }
+    }
+    if (Math.sign(combinedBankSigned) !== Math.sign(combinedEntrySigned)) {
+      return { ...base, text: '合并后银行净额与账面净额方向相反，请核对后再选。' }
+    }
+  }
+
+  if (diff !== 0 && !effectiveNote) {
+    return { ...base, needsNote: true, text: '合并后仍有容缺差额，请先写明容缺原因。' }
+  }
+
+  return {
+    ...base,
+    needsNote: diff !== 0,
+    ok: true,
+    text: diff === 0
+      ? `${groupPrefix}并核平 · 共 ${totalBankCount} 笔银行流水 ↔ ${totalEntryCount} 笔账面分录。`
+      : `${groupPrefix}为更大容缺组 · 合并后差额 ${cash(diff)} · 共 ${totalBankCount} 笔银行流水 ↔ ${totalEntryCount} 笔账面分录。`,
+  }
+}
+
+/**
  * 校验当前双侧勾选状态，返回可否确认及精确提示。
  */
 export function evaluateVerdict({
@@ -421,6 +608,7 @@ export function evaluateVerdict({
   diffNote = '',
   ownerOf,
   ownerConflictOf,
+  txMap = null,
 } = {}) {
   const bankTotal = pickedBank.reduce((n, t) => n + signedTx(t), 0)
   const rawEntryTotal = pickedEntries.reduce((n, e) => n + signedEntry(e), 0)
@@ -491,16 +679,32 @@ export function evaluateVerdict({
     }
   }
 
-  // 容缺组补流水
+  // 容缺组补流水 / 多容缺组合并（含并入新凭证）
   if (held.length) {
-    const uniqueGroups = [...new Set(held.map(g => g.id))]
-    if (uniqueGroups.length > 1) {
-      return { ...base, text: '一次只能补一个容缺组，请分开处理。' }
+    const uniqueGroups = []
+    const seenGroupIds = new Set()
+    for (const g of held) {
+      if (!seenGroupIds.has(g.id)) {
+        seenGroupIds.add(g.id)
+        uniqueGroups.push(g)
+      }
     }
-    if (pickedEntries.some(e => !entryGroupOf(e.id))) {
-      return { ...base, text: '容缺组补流水只能补流水；新凭证请另建核对组。' }
+    const newEntries = pickedEntries.filter(e => !entryGroupOf(e.id))
+    if (uniqueGroups.length > 1 || newEntries.length > 0) {
+      return evaluateMergeGroups({
+        groups: uniqueGroups,
+        pickedBank,
+        newEntries,
+        allSelectedEntries: pickedEntries,
+        canWriteBooks,
+        bookMap,
+        diffNote,
+        ownerOf,
+        ownerConflictOf,
+        txMap,
+      })
     }
-    const target = held[0]
+    const target = uniqueGroups[0]
     const gapSigned = partialGroupGapSigned(target)
     const topupBase = {
       ...base,
@@ -534,7 +738,7 @@ export function evaluateVerdict({
       const actionHint = target.diff_cents > 0 ? '冲平多出差额' : '补平缺口'
       return {
         ...topupBase,
-        text: `容缺组待补 · 需补${needDir} ${needAmt} ${actionHint}，请在左侧勾选对应的银行流水。`,
+        text: `容缺组待补 · 需补${needDir} ${needAmt} ${actionHint}，请在左侧勾选对应流水；也可继续勾选其他容缺组或新凭证合并为更大的组。`,
       }
     }
     if (pickedBank.some(t => t.has_legacy_voucher)) {

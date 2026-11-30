@@ -678,3 +678,132 @@ test('无银行流水的账面侧容缺核对：建组校验、关联对照分�
   assert.equal(okTopup.topup.id, 61)
   assert.equal(okTopup.diff, 0)
 })
+
+test('多容缺组合并：支持合并为更大容缺组、并入新凭证、同步补流水核平及反向转账面互抵', () => {
+  const { evaluateVerdict, evaluateMergeGroups } = model
+  const bookMap = new Map([
+    [1, { id: 1, name: '甲账套' }],
+    [2, { id: 2, name: '乙账套' }],
+  ])
+  const e1 = { id: 701, book_id: 1, direction: 'DEBIT', amount_cents: 500000, reference_ok: true, period: '2026-08' }
+  const e2 = { id: 702, book_id: 2, direction: 'DEBIT', amount_cents: 400000, reference_ok: true, period: '2026-08' }
+  const eNew = { id: 703, book_id: 1, direction: 'DEBIT', amount_cents: 100000, reference_ok: true, period: '2026-08' }
+  const eCr = { id: 704, book_id: 2, direction: 'CREDIT', amount_cents: 400000, reference_ok: true, period: '2026-08' }
+
+  // G1: 已配银行 IN 2000，账面借方 5000，差额 -3000
+  const g1 = {
+    id: 71,
+    direction: 'IN',
+    diff_cents: -300000,
+    note: '原因1',
+    books: [{ book_id: 1, amount_cents: 500000 }],
+    entries: [701],
+    bank: ['tx-old-1'],
+    bank_snapshot: [{ id: 'tx-old-1', direction: 'IN', amount_cents: 200000 }],
+    entry_snapshot: [{ id: 701, book_id: 1, direction: 'DEBIT', amount_cents: 500000 }],
+  }
+  // G2: 无流水账面容缺，账面借方 4000，差额 -4000
+  const g2 = {
+    id: 72,
+    direction: 'IN',
+    diff_cents: -400000,
+    note: '原因2',
+    books: [{ book_id: 2, amount_cents: 400000 }],
+    entries: [702],
+    bank: [],
+    bank_snapshot: [],
+    entry_snapshot: [{ id: 702, book_id: 2, direction: 'DEBIT', amount_cents: 400000 }],
+  }
+  // G3: 无流水账面容缺，账面贷方 4000，差额 -4000
+  const g3 = {
+    id: 73,
+    direction: 'OUT',
+    diff_cents: -400000,
+    note: '原因3',
+    books: [{ book_id: 2, amount_cents: 400000 }],
+    entries: [704],
+    bank: [],
+    bank_snapshot: [],
+    entry_snapshot: [{ id: 704, book_id: 2, direction: 'CREDIT', amount_cents: 400000 }],
+  }
+
+  const entryGroupOf = id => {
+    if (id === 701) return g1
+    if (id === 702) return g2
+    if (id === 704) return g3
+    return null
+  }
+  const baseCtx = {
+    txGroupOf: () => null,
+    entryGroupOf,
+    canWriteBooks: [1, 2],
+    bookMap,
+    ownerOf: t => t.owner_book_id,
+    ownerConflictOf: () => false,
+  }
+
+  // 1. 仅勾选 G1 + G2：合并为更大容缺组（银行 2000 / 账面 9000 / 差额 -7000），自动沿用原组原因即可确认
+  const mergedPartial = evaluateVerdict({
+    ...baseCtx,
+    pickedBank: [],
+    pickedEntries: [e1, e2],
+    diffNote: '',
+  })
+  assert.equal(mergedPartial.ok, true)
+  assert.deepEqual(mergedPartial.mergeGroupIds, [71, 72])
+  assert.equal(mergedPartial.bankTotal, 200000)
+  assert.equal(mergedPartial.entryTotal, 900000)
+  assert.equal(mergedPartial.diff, -700000)
+  assert.equal(mergedPartial.inheritedNote, '原因1；原因2')
+
+  // 2. G1 + G2 + 新凭证 eNew(1000) + 新流水 IN 8000 -> 一步合并并核平（差额 0）
+  const txIn8k = { id: 'tx-in-8k', direction: 'IN', amount_cents: 800000, owner_book_id: 1, ownership: 'MANUAL' }
+  const mergedSettled = evaluateVerdict({
+    ...baseCtx,
+    pickedBank: [txIn8k],
+    pickedEntries: [e1, e2, eNew],
+  })
+  assert.equal(mergedSettled.ok, true)
+  assert.deepEqual(mergedSettled.mergeGroupIds, [71, 72])
+  assert.equal(mergedSettled.diff, 0)
+  assert.equal(mergedSettled.totalBankCount, 2)
+  assert.equal(mergedSettled.totalEntryCount, 3)
+
+  // 3. 单容缺组 G2 + 新未入组分录 eNew -> 并入扩展为更大账面容缺组（-5000）
+  const expanded = evaluateVerdict({
+    ...baseCtx,
+    pickedBank: [],
+    pickedEntries: [e2, eNew],
+  })
+  assert.equal(expanded.ok, true)
+  assert.deepEqual(expanded.mergeGroupIds, [72])
+  assert.equal(expanded.diff, -500000)
+  assert.equal(expanded.ledgerPartial, true)
+
+  // 4. 反向无流水容缺组 G2(借4000) + G3(贷4000) 合并 -> 自动抵平转为账面互抵 offset
+  const toOffset = evaluateMergeGroups({
+    groups: [g2, g3],
+    canWriteBooks: [1, 2],
+    bookMap,
+  })
+  assert.equal(toOffset.ok, true)
+  assert.equal(toOffset.offset, true)
+  assert.equal(toOffset.diff, 0)
+
+  // 5. 含 stale 容缺组或无写权限 -> 被拦
+  const staleRes = evaluateMergeGroups({
+    groups: [{ ...g1, stale: true }, g2],
+    canWriteBooks: [1, 2],
+    bookMap,
+  })
+  assert.equal(staleRes.ok, false)
+  assert.match(staleRes.text, /来源已变化/)
+
+  const noPermRes = evaluateMergeGroups({
+    groups: [g1, g2],
+    canWriteBooks: [1],
+    bookMap,
+  })
+  assert.equal(noPermRes.ok, false)
+  assert.match(noPermRes.text, /写权限/)
+})

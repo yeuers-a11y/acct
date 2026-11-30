@@ -93,6 +93,33 @@
       </el-button>
     </div>
 
+    <!-- 容缺组合并操作条（选中 1 个以上容缺未平组时展示） -->
+    <div v-if="selectedMergeGroups.length > 0" class="links-merge-bar">
+      <div class="links-merge-info">
+        <strong>已选 {{ selectedMergeGroups.length }} 个容缺组</strong>
+        <span class="links-merge-msg">{{ mergeVerdict.text }}</span>
+      </div>
+      <div class="links-merge-actions">
+        <el-input
+          v-if="selectedMergeGroups.length >= 2 && mergeVerdict.needsNote"
+          v-model="mergeNote"
+          size="small"
+          :placeholder="mergeVerdict.inheritedNote ? '可选：合并后容缺原因（留空沿用原组原因）' : '请写明合并后的容缺原因'"
+          class="links-merge-input"
+        />
+        <el-button size="small" link @click="clearMergeSelection">清空</el-button>
+        <el-button
+          size="small"
+          type="warning"
+          :loading="busy"
+          :disabled="!mergeVerdict.ok || busy"
+          @click="submitMergeGroups"
+        >
+          {{ mergeButtonText }}
+        </el-button>
+      </div>
+    </div>
+
     <!-- 结果列表 -->
     <div v-if="!filtered.length" class="links-empty">
       <el-empty
@@ -109,11 +136,20 @@
         v-for="g in pagedGroups"
         :key="`${g.active ? 'a' : 'r'}-${g.id}`"
         class="pair-card"
-        :class="`is-${g.kind}`"
+        :class="[`is-${g.kind}`, { 'is-merge-picked': selectedMergeIds.has(g.id) }]"
       >
         <!-- 卡片顶栏 -->
         <header class="pair-head">
           <div class="pair-head-left">
+            <input
+              v-if="canMergeCard(g)"
+              type="checkbox"
+              class="pair-merge-check"
+              :checked="selectedMergeIds.has(g.id)"
+              :title="'勾选以合并容缺组'"
+              :aria-label="`勾选容缺组 #${g.id} 用于合并`"
+              @change="toggleMergePick(g.id)"
+            />
             <el-tag size="small" :type="statusTagType(g)" effect="light">
               {{ statusTagText(g) }}
             </el-tag>
@@ -342,7 +378,7 @@
 import { computed, reactive, ref, watch } from 'vue'
 import { Connection, Search, Switch, Warning } from '@element-plus/icons-vue'
 import { formatDate } from '@/utils/datetime'
-import { bookTone, cash, filterReconciliationGroups } from '../model'
+import { bookTone, cash, evaluateMergeGroups, filterReconciliationGroups } from '../model'
 
 const props = defineProps({
   activeGroups: { type: Array, default: () => [] },
@@ -355,7 +391,7 @@ const props = defineProps({
   busy: { type: Boolean, default: false },
 })
 
-const emit = defineEmits(['preview-voucher', 'inspect-tx', 'revoke', 'topup-group', 'go-work'])
+const emit = defineEmits(['preview-voucher', 'inspect-tx', 'revoke', 'topup-group', 'merge-groups', 'go-work'])
 
 const filters = reactive({
   query: '',
@@ -374,6 +410,10 @@ watch(
 
 const pageSize = ref(20)
 const currentPage = ref(1)
+const selectedMergeIds = ref(new Set())
+const mergeNote = ref('')
+
+const bookMap = computed(() => new Map((props.books || []).map(b => [b.id, b])))
 
 const allGroups = computed(() => [...props.activeGroups, ...props.revokedGroups])
 
@@ -386,9 +426,66 @@ const totalEntryCount = computed(() =>
 const partialCount = computed(() =>
   props.activeGroups.filter(g => g.kind === 'partial').length,
 )
+const mergeablePartialCount = computed(() =>
+  props.activeGroups.filter(g => g.active && g.kind === 'partial' && canRevokeGroup(g)).length,
+)
 const staleCount = computed(() =>
   props.activeGroups.filter(g => g.kind === 'stale').length,
 )
+
+const selectedMergeGroups = computed(() =>
+  props.activeGroups.filter(g => selectedMergeIds.value.has(g.id) && g.active && g.kind === 'partial'),
+)
+
+const mergeVerdict = computed(() =>
+  evaluateMergeGroups({
+    groups: selectedMergeGroups.value,
+    canWriteBooks: props.canWriteBooks || [],
+    bookMap: bookMap.value,
+    diffNote: mergeNote.value,
+  }),
+)
+
+const mergeButtonText = computed(() => {
+  if (mergeVerdict.value.offset) return '合并为账面互抵'
+  if (mergeVerdict.value.diff === 0 && mergeVerdict.value.ok) return '合并并核平'
+  return '合并为更大容缺组'
+})
+
+watch(
+  () => props.activeGroups,
+  groups => {
+    const validIds = new Set((groups || []).filter(g => g.active && g.kind === 'partial').map(g => g.id))
+    const next = new Set([...selectedMergeIds.value].filter(id => validIds.has(id)))
+    if (next.size !== selectedMergeIds.value.size) selectedMergeIds.value = next
+  },
+)
+
+function canMergeCard(g) {
+  return mergeablePartialCount.value >= 2 && g.active && g.kind === 'partial' && canRevokeGroup(g)
+}
+
+function toggleMergePick(id) {
+  const next = new Set(selectedMergeIds.value)
+  if (next.has(id)) next.delete(id)
+  else next.add(id)
+  selectedMergeIds.value = next
+}
+
+function clearMergeSelection() {
+  selectedMergeIds.value = new Set()
+  mergeNote.value = ''
+}
+
+function submitMergeGroups() {
+  if (!mergeVerdict.value.ok || selectedMergeGroups.value.length < 2) return
+  emit('merge-groups', {
+    merge_group_ids: selectedMergeGroups.value.map(g => g.id),
+    note: mergeNote.value.trim(),
+    verdict: mergeVerdict.value,
+    onDone: () => { clearMergeSelection() },
+  })
+}
 
 const filtered = computed(() => filterReconciliationGroups(allGroups.value, filters))
 
@@ -577,6 +674,55 @@ function statusTagText(g) {
   border: 1px solid var(--cwq-border, #e4e7ed);
   border-radius: var(--cwq-radius-md, 10px);
   padding: 28px 16px;
+}
+
+.links-merge-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  background: #fffbeb;
+  border: 1px solid #fcd34d;
+  border-radius: var(--cwq-radius-md, 10px);
+}
+
+.links-merge-info {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 13px;
+  color: #92400e;
+}
+
+.links-merge-msg {
+  font-size: 12.5px;
+  color: #78350f;
+}
+
+.links-merge-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.links-merge-input {
+  width: 240px;
+}
+
+.pair-merge-check {
+  width: 15px;
+  height: 15px;
+  accent-color: #d97706;
+  cursor: pointer;
+}
+
+.pair-card.is-merge-picked {
+  border-color: #f59e0b;
+  box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.18);
 }
 
 .pair-list {

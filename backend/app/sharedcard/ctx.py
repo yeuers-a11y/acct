@@ -332,6 +332,76 @@ class _Data:
         result = _write(db, lambda: db.execute(stmt))
         return {"deleted": result.rowcount}
 
+    def replace_recon_groups(
+        self,
+        delete_headers: list[tuple[int, int]],
+        values_list: list[dict],
+        *,
+        book_id: int,
+    ) -> list[dict]:
+        """在同一事务里原子替换若干核对组（删旧 GROUP 头并级联清旧 CLAIM，插新组与新 CLAIM）。
+
+        - 旧组的 HISTORY 行原样保留（审计证据只追加不删），仅移除 GROUP 头行；
+        - 若任一待替换的旧 GROUP 头已不存在（并发被撤销/合并），立即回滚并 409；
+        - 若新 CLAIM 撞唯一约束（23505），整笔回滚，旧组丝毫无损。
+        """
+        model, scope = self._table("sharedcard_recon")
+        db = self._ctx.db
+        user = self._ctx.user
+        if not delete_headers:
+            raise HTTPException(400, "至少需要指定一个待合并的核对组")
+        if type(book_id) is not int:
+            raise HTTPException(400, "账套表需要 book_id")
+        if not isinstance(values_list, list) or not values_list:
+            raise HTTPException(400, "批量插入至少需要一行")
+        if len(values_list) > 20000:
+            raise HTTPException(400, "一次最多插入 20000 行")
+
+        # 写权限一次性校验：涉及到的全部旧组落点账套 + 新组落点账套都要有写权限。
+        checked_books: set[int] = set()
+        for _hid, hbook in delete_headers:
+            if type(hbook) is not int:
+                raise HTTPException(400, "待合并核对组的账套不合法")
+            if hbook not in checked_books:
+                caps.book_write(db, user, hbook)
+                checked_books.add(hbook)
+        if book_id not in checked_books:
+            caps.book_write(db, user, book_id)
+
+        columns = set(model.__table__.c.keys())
+        records = []
+        for index, values in enumerate(values_list, 1):
+            if not isinstance(values, dict) or not values \
+                    or set(values) - columns \
+                    or ("book_id" in values and values["book_id"] != book_id):
+                raise HTTPException(400, f"第 {index} 行的数据字段或账套不合法")
+            record = dict(values)
+            record["book_id"] = book_id
+            records.append(record)
+
+        try:
+            for hid, hbook in delete_headers:
+                stmt = (
+                    delete(model)
+                    .where(model.id == int(hid))
+                    .where(model.kind == "GROUP")
+                    .where(self._scope(model, scope, int(hbook), False))
+                )
+                res = db.execute(stmt)
+                if res.rowcount != 1:
+                    db.rollback()
+                    raise HTTPException(409, "待合并的核对组已撤销或发生变化，请刷新后重选。")
+            inserted = db.execute(
+                insert(model).values(records).returning(*model.__table__.columns)
+            ).mappings().all()
+            db.commit()
+        except HTTPException:
+            raise
+        except DBAPIError:
+            db.rollback()
+            raise
+        return [dict(row) for row in inserted]
+
     @staticmethod
     def _stamp_owner(record: dict, user) -> int:
         """用户作用域表的归属列 —— **宿主说了算**。

@@ -338,7 +338,7 @@
                       v-else-if="isExactBankMatch(tx)"
                       class="wb-mini-tag is-green-tag"
                     >
-                      {{ currentVerdict.topup ? '恰好补平缺口' : '与所选账面等额' }}
+                      {{ currentVerdict.topup || currentVerdict.mergeGroups?.length ? '恰好补平缺口' : '与所选账面等额' }}
                     </span>
                     <span
                       v-else-if="candidateCount(tx) > 0"
@@ -555,19 +555,39 @@
       <div class="wb-action-left">
         <div class="wb-sums">
           <div class="wb-sum-item">
-            <span class="wb-sum-label">银行已选 {{ currentVerdict.bank.length }} 笔</span>
+            <span class="wb-sum-label">
+              <template v-if="currentVerdict.mergeGroups?.length && currentVerdict.existingBankCount">
+                银行合计（原 {{ currentVerdict.existingBankCount }} + 新选 {{ currentVerdict.bank.length }} 笔）
+              </template>
+              <template v-else>
+                银行已选 {{ currentVerdict.bank.length }} 笔
+              </template>
+            </span>
             <strong class="wb-sum-val num">{{ cash(currentVerdict.bankTotal) }}</strong>
           </div>
           <span class="wb-sum-op">↔</span>
           <div class="wb-sum-item">
             <span class="wb-sum-label">
-              {{ currentVerdict.topup ? `容缺待补（${currentVerdict.entries.length} 笔分录）` : `账面已选 ${currentVerdict.entries.length} 笔` }}
+              <template v-if="currentVerdict.mergeGroups?.length > 1">
+                合并 {{ currentVerdict.mergeGroups.length }} 个容缺组（共 {{ currentVerdict.totalEntryCount }} 笔分录）
+              </template>
+              <template v-else-if="currentVerdict.mergeGroups?.length === 1">
+                容缺组 + 新凭证（共 {{ currentVerdict.totalEntryCount }} 笔分录）
+              </template>
+              <template v-else-if="currentVerdict.topup">
+                容缺待补（{{ currentVerdict.entries.length }} 笔分录）
+              </template>
+              <template v-else>
+                账面已选 {{ currentVerdict.entries.length }} 笔
+              </template>
             </span>
             <strong class="wb-sum-val num">{{ cash(currentVerdict.entryTotal) }}</strong>
           </div>
           <span class="wb-sum-op">=</span>
           <div class="wb-sum-item">
-            <span class="wb-sum-label">{{ currentVerdict.topup ? '补后差额' : '差额' }}</span>
+            <span class="wb-sum-label">
+              {{ currentVerdict.mergeGroups?.length ? '合并后差额' : currentVerdict.topup ? '补后差额' : '差额' }}
+            </span>
             <strong
               class="wb-sum-val num"
               :class="diffColorClass"
@@ -598,7 +618,7 @@
           v-if="needDiffNote"
           v-model="diffNote"
           size="small"
-          :placeholder="currentVerdict.ledgerPartial ? '请写明容缺原因（如：流水尚未到账，先归组）' : '请写明差额原因（如：流水次月才到）'"
+          :placeholder="diffNotePlaceholder"
           class="wb-diff-input"
         />
 
@@ -916,6 +936,7 @@ const currentVerdict = computed(() =>
     diffNote: diffNote.value,
     ownerOf: tx => ownerOfTx(tx, txGroupOf(tx.id), null),
     ownerConflictOf: isOwnerConflict,
+    txMap: txMap.value,
   }),
 )
 
@@ -925,6 +946,10 @@ const currentVerdict = computed(() =>
  */
 const remainingBankNeeded = computed(() => {
   const v = currentVerdict.value
+  if (v.mergeGroups?.length) {
+    if (v.mergeGroups.some(g => g.stale)) return 0
+    return (v.entryTotal || 0) - (v.bankTotal || 0)
+  }
   if (v.topup) {
     if (v.topup.stale) return 0
     return partialGroupGapSigned(v.topup) - v.bankTotal
@@ -965,7 +990,7 @@ const laneOptions = computed(() => {
     if (matchCount > 0) {
       list.push({
         key: 'match',
-        label: currentVerdict.value.topup ? '恰好补缺' : '等额匹配',
+        label: currentVerdict.value.topup || currentVerdict.value.mergeGroups?.length ? '恰好补缺' : '等额匹配',
         count: matchCount,
         ok: true,
       })
@@ -1237,11 +1262,28 @@ const diffColorClass = computed(() => {
   return v.diff === 0 ? 'is-ok' : 'is-bad'
 })
 
+const diffNotePlaceholder = computed(() => {
+  const v = currentVerdict.value
+  if (v.mergeGroups?.length) {
+    return v.inheritedNote
+      ? '可选：填写合并后的容缺原因（留空沿用原组原因）'
+      : '请写明合并后的容缺原因'
+  }
+  if (v.ledgerPartial) return '请写明容缺原因（如：流水尚未到账，先归组）'
+  return '请写明差额原因（如：流水次月才到）'
+})
+
 const confirmButtonText = computed(() => {
-  if (currentVerdict.value.topup) return '补进容缺组'
-  if (currentVerdict.value.offset) return '确认账面互抵'
-  if (currentVerdict.value.ledgerPartial) return '确认账面容缺'
-  if (currentVerdict.value.bankOffset) return '确认收支互抵'
+  const v = currentVerdict.value
+  if (v.mergeGroups?.length) {
+    if (v.offset) return '合并为账面互抵'
+    if (v.diff === 0) return '合并并核平'
+    return v.mergeGroups.length > 1 ? '合并为更大容缺组' : '并入容缺组'
+  }
+  if (v.topup) return '补进容缺组'
+  if (v.offset) return '确认账面互抵'
+  if (v.ledgerPartial) return '确认账面容缺'
+  if (v.bankOffset) return '确认收支互抵'
   return '确认核对'
 })
 
@@ -1255,18 +1297,28 @@ function submitConfirm() {
     entry_snapshot: v.entries.map(buildEntrySnapshot),
     note: diffNote.value.trim(),
   }
-  if (v.topup) payload.group_id = v.topup.id
-  const msg = v.topup
-    ? '流水已补进容缺组。'
-    : v.offset
-      ? '已保存账面互抵。'
-      : v.ledgerPartial
-        ? '已保存账面容缺核对组，后续到账后可直接补流水。'
-        : v.bankOffset
-          ? '已保存银行收支互抵。'
-          : v.diff !== 0
-            ? '已保存容缺对应，差额与原因已记录。'
-            : '核对已保存，已移入「关联对照」。'
+  if (v.mergeGroupIds?.length) {
+    payload.merge_group_ids = v.mergeGroupIds
+  } else if (v.topup) {
+    payload.group_id = v.topup.id
+  }
+  const msg = v.mergeGroupIds?.length
+    ? (v.offset
+        ? '容缺组已合并并借贷抵平（账面互抵）。'
+        : v.diff === 0
+          ? '容缺组已合并并核平，已移入「关联对照」。'
+          : '已合并为更大的容缺核对组，后续可继续补流水或合并。')
+    : v.topup
+      ? '流水已补进容缺组。'
+      : v.offset
+        ? '已保存账面互抵。'
+        : v.ledgerPartial
+          ? '已保存账面容缺核对组，后续到账后可直接补流水。'
+          : v.bankOffset
+            ? '已保存银行收支互抵。'
+            : v.diff !== 0
+              ? '已保存容缺对应，差额与原因已记录。'
+              : '核对已保存，已移入「关联对照」。'
   emit('confirm-reconciliation', {
     payload,
     message: msg,

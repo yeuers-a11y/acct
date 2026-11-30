@@ -551,6 +551,8 @@ _DESC_LINK = (
     "tx_ids 留空、只给分录时：借贷合计相等（且借贷都有）是**账面互抵**（direction=OFFSET）；"
     "借贷净额不为零且在 note 里写明容缺原因时，是**账面侧容缺核对**（先把一批凭证归入"
     "同一个核对组，银行侧暂为 0，待后续流水到账后传 group_id 补流水抵平）。"
+    "也支持传 **merge_group_ids** 将多个已有容缺组（及可选的新 tx_ids / entry_ids）"
+    "原子合并为一个更大的核对组（合并后可核平，也可继续容缺；未填 note 时自动沿用原组原因）。"
     "也支持把**收入（IN）与支出（OUT）放进同一组按净额抵平**（例如付款+退款、收款+扣费），"
     "要求流水净额与分录净额同向且（相等或写明容缺原因）；"
     "若多笔银行收入与支出自身等额抵平（如误扣冲正且不涉凭证），entry_ids 可传空列表。"
@@ -576,7 +578,10 @@ def link_shared_card_vouchers(
     note: Annotated[Optional[LooseText], Field(
         description="备注；两侧金额有差额时**必填**，写清容缺原因")] = None,
     group_id: Annotated[Optional[int], Field(
-        description="容缺核对组补流水时传入原核对组 id（新建核对组时省略）")] = None,
+        description="容缺核对组补流水时传入原核对组 id（新建或合并核对组时省略）")] = None,
+    merge_group_ids: Annotated[Optional[list[int]], Field(
+        description="将多个已有容缺核对组（及可选的新 tx_ids / entry_ids）原子合并为一个更大的核对组，"
+                    "合并后可核平也可继续容缺；与 group_id 互斥")] = None,
 ) -> SharedCardVoucherLinkCreatedResult:
     """把共享卡的流水与凭证关联成一条核对记录。"""
     tc = current_tool_context(ctx)
@@ -584,12 +589,16 @@ def link_shared_card_vouchers(
     _require_writes_enabled()
     require_write_capability(tc.db, tc.principal,
                              subject="建立共享卡核对关联")
-    if group_id is None and not entry_ids and len(tx_ids or []) < 2:
+    if group_id is not None and merge_group_ids is not None:
+        raise McpBadRequest("不能同时传 group_id 与 merge_group_ids。")
+    if group_id is None and not merge_group_ids and not entry_ids and len(tx_ids or []) < 2:
         raise McpBadRequest(
             "至少选一笔账面分录；若不选分录，银行流水须含等额的收入与支出做收支互抵。")
     body: dict = {"bank": list(tx_ids or []), "entries": list(entry_ids), "note": note}
     if group_id is not None:
         body["group_id"] = int(group_id)
+    if merge_group_ids is not None:
+        body["merge_group_ids"] = [int(gid) for gid in merge_group_ids]
     with _write_ctx(tc) as wctx:
         result = service.link(int(card_id), body, wctx)
     group = result.get("group") or {}
