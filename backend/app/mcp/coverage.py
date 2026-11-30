@@ -109,25 +109,17 @@ def voucher_coverage(db: Session, book_id: int,
         scope.append(Voucher.voucher_date >= date_from)
     if date_to is not None:
         scope.append(Voucher.voucher_date <= date_to)
-    stmt = (
-        select(Voucher.status, func.count(Voucher.id))
-        .where(*scope)
-        .group_by(Voucher.status)
-    )
-    posted = unposted = 0
-    for status, count in db.execute(stmt).all():
-        if status == "POSTED":
-            posted = count
-        else:
-            unposted = count
-
-    # 「有几期真的有凭证」：按期间分组数一遍。
-    periods_with_data = (
-        db.scalar(
-            select(func.count(func.distinct(Voucher.period_id)))
-            .where(*scope)
-        ) or 0
-    )
+    # 单条聚合同时算出已记账张数、未记账张数与有凭证的期间数，省去第二次扫描。
+    row = db.execute(
+        select(
+            func.count(Voucher.id).filter(Voucher.status == "POSTED"),
+            func.count(Voucher.id).filter(Voucher.status != "POSTED"),
+            func.count(func.distinct(Voucher.period_id)),
+        ).where(*scope)
+    ).one()
+    posted = int(row[0] or 0)
+    unposted = int(row[1] or 0)
+    periods_with_data = int(row[2] or 0)
 
     in_scope_posted = posted if include_posted else 0
     in_scope_unposted = unposted if include_unposted else 0

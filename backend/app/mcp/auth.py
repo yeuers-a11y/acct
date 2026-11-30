@@ -109,6 +109,11 @@ def now_utc() -> datetime:
 #: 配额，而令牌**永不过期**、泄漏窗口无限 —— 那等于限流形同虚设。键改成
 #: 用户之后，**换令牌不换桶**：一个人一共只能用一个桶。
 _RATE_STATE: dict[tuple[str, int], tuple[datetime, int]] = {}
+_RATE_LAST_PRUNED: Optional[datetime] = None
+
+#: ``mcp_token.last_used_at`` 写库节流间隔（秒）：``unused_days`` 按天统计，
+#: 60 秒内重复请求无需反复 UPDATE + COMMIT 同一行，避免并发调用在行锁上串行化。
+_LAST_USED_MIN_INTERVAL = timedelta(seconds=60)
 _RATE_LOCK = threading.Lock()
 
 
@@ -125,6 +130,7 @@ def check_rate_limit(user_id: int, limit: Optional[int] = None) -> None:
     窗口按**自然小时**对齐（``now`` 截断到整点）。固定窗口比滑动窗口便宜
     得多，而这里要的只是「一小时里别超过 N 次」这个量级的判断。
     """
+    global _RATE_LAST_PRUNED
     limit = settings.mcp_max_calls_per_hour if limit is None else limit
     if limit <= 0:
         return
@@ -137,12 +143,13 @@ def check_rate_limit(user_id: int, limit: Optional[int] = None) -> None:
             start, count = window, 0
         count += 1
         _RATE_STATE[key] = (window, count)
-        # 顺手清掉上一小时及更早的条目 —— 不清的话，这个字典会随
-        # 「签发过的令牌数」只增不减。
-        stale = [k for k, (started, _c) in _RATE_STATE.items()
-                 if started < window]
-        for stale_key in stale:
-            _RATE_STATE.pop(stale_key, None)
+        # 仅在进入新整点窗口时清理过期条目，避免每次调用都全量扫描字典。
+        if _RATE_LAST_PRUNED != window:
+            stale = [k for k, (started, _c) in _RATE_STATE.items()
+                     if started < window]
+            for stale_key in stale:
+                _RATE_STATE.pop(stale_key, None)
+            _RATE_LAST_PRUNED = window
     if count > limit:
         # 桶键恒为用户：换一枚令牌不换桶，所以文案只能是「该用户」。
         raise McpRateLimited(
@@ -215,24 +222,31 @@ def verify_token(db: Session, raw: str) -> McpPrincipal:
         raise McpAuthError(UNAUTHORIZED_MESSAGE)
 
     digest = token_digest(raw)
-    row = db.scalar(select(McpToken).where(McpToken.token_hash == digest))
-    if row is None:
+    pair = db.execute(
+        select(McpToken, SysUser)
+        .join(SysUser, SysUser.id == McpToken.user_id)
+        .where(McpToken.token_hash == digest)
+    ).first()
+    if pair is None:
+        raise McpAuthError(UNAUTHORIZED_MESSAGE)
+    row, user = pair
+
+    if not row.enabled or not user.active:
         raise McpAuthError(UNAUTHORIZED_MESSAGE)
 
-    if not row.enabled:
-        raise McpAuthError(UNAUTHORIZED_MESSAGE)
-
+    now = now_utc()
     # 吊销后是否还在宽限期内。
     if row.revoked_at is not None:
-        if row.grace_until is None or row.grace_until <= now_utc():
+        if row.grace_until is None or row.grace_until <= now:
             raise McpAuthError(UNAUTHORIZED_MESSAGE)
 
-    user = db.get(SysUser, row.user_id)
-    if user is None or not user.active:
-        raise McpAuthError(UNAUTHORIZED_MESSAGE)
-
-    row.last_used_at = now_utc()
-    db.flush()
+    # 节流更新 last_used_at：unused_days 按天统计，60 秒内不重复 UPDATE 同一行。
+    last_used = row.last_used_at
+    if last_used is not None and last_used.tzinfo is None:
+        last_used = last_used.replace(tzinfo=timezone.utc)
+    if last_used is None or (now - last_used) >= _LAST_USED_MIN_INTERVAL:
+        row.last_used_at = now
+        db.flush()
 
     return McpPrincipal(
         user_id=user.id,
@@ -269,9 +283,18 @@ def require_book_access(db: Session, principal: McpPrincipal, book_id: int) -> U
 
 
 def require_book(db: Session, principal: McpPrincipal, book_id: int) -> Book:
-    """账套授权 + 账套本身存在。顺序与 ``core/deps.get_my_book`` 一致。"""
-    require_book_access(db, principal, book_id)
-    book = db.get(Book, book_id)
+    """账套授权 + 账套存在（单次 JOIN 查询）。顺序与 ``core/deps.get_my_book`` 一致。"""
+    pair = db.execute(
+        select(UserBook, Book)
+        .outerjoin(Book, Book.id == UserBook.book_id)
+        .where(
+            UserBook.user_id == principal.user_id,
+            UserBook.book_id == book_id,
+        )
+    ).first()
+    if pair is None:
+        raise McpForbiddenError("没有该账套的访问权限")
+    _link, book = pair
     if book is None:
         from app.mcp.errors import McpNotFoundError
 

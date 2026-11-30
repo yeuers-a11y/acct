@@ -163,9 +163,10 @@ class McpAuthMiddleware:
             # 手段，限流是唯一能压住「被拿去批量导出」的**事前**手段。
             # 放在令牌校验之后 —— 先确认这个令牌是真的，再去数它用了几次。
             check_rate_limit(principal.user_id)
-            # ``last_used_at`` 让管理员能看出哪些令牌是僵尸、哪些还在被用。
-            # 每次调用都更新它 —— 这是「永不过期」这条产品决定的主要观测手段。
-            db.commit()
+            # 仅在 verify_token 确实刷新了 last_used_at（节流窗口已过）时提交，
+            # 避免每次只读调用都做一次 WAL fsync 与令牌行锁争抢。
+            if db.dirty or db.new or db.deleted:
+                db.commit()
             return principal
 
     @staticmethod
@@ -232,14 +233,6 @@ class McpEndpoint:
         return self._app is not None
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] != "http":
-            if self._app is None:
-                await JSONResponse(status_code=503, content={
-                    "code": "unavailable", "message": "MCP 服务尚未就绪",
-                })(scope, receive, send)
-                return
-            await self._app(scope, receive, send)
-            return
         if self._app is None:
             await JSONResponse(status_code=503, content={
                 "code": "unavailable", "message": "MCP 服务尚未就绪",

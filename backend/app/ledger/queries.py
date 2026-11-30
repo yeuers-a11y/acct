@@ -1094,6 +1094,8 @@ def balance_sheet_of_accounts(
     period: Period,
     include_unposted: bool = False,
     from_period: Period | None = None,
+    *,
+    eng: LedgerEngine | None = None,
 ) -> tuple[list[dict], dict]:
     """科目余额表。返回 (行, 试算平衡校验结果)。
 
@@ -1142,7 +1144,8 @@ def balance_sheet_of_accounts(
         # 比返回一份错账还让人无从下手。
         raise HTTPException(400, "起始期间不能晚于结束期间")
 
-    eng = LedgerEngine.for_ledger(db, book_id, include_unposted)
+    if eng is None:
+        eng = LedgerEngine.for_ledger(db, book_id, include_unposted)
     is_range = from_period is not None and from_period.id != period.id
 
     # **行按「编码」归并**（引擎那一层做的事，理由见

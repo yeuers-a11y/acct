@@ -109,6 +109,8 @@ class BankStatement(Base, TimestampMixin):
     __tablename__ = "bank_statement"
     __table_args__ = (
         Index("ix_bank_statement_book_id", "book_id", "id"),
+        # 跨年度按科目编码查对账单（迁移 0066）。
+        Index("ix_bank_statement_book_subject_code", "book_id", "account_subject_code"),
         # **重复上传的守卫**：同一个账户、同一个起止期间只能有一份对账单。
         #
         # 为什么必须有：同一份银行流水传两遍，就会生成两遍凭证 —— 钱在账上
@@ -167,6 +169,8 @@ class BankStatementRow(Base, TimestampMixin):
         # 制证候选走这条：同账套 + 状态。
         Index("ix_bank_statement_row_status", "book_id", "status"),
         Index("ix_bank_statement_row_statement", "statement_id", "seq"),
+        # 资金线按对账单 + 日期区间拉取并排序（迁移 0066）。
+        Index("ix_bank_statement_row_stmt_date_seq", "statement_id", "tx_date", "seq"),
         # **三个外键列各一条索引**（迁移 0065）。它们都是 ``ON DELETE SET
         # NULL``：删一张凭证 / 一张发票记录时，PostgreSQL 要反过来找「谁引用
         # 了我」—— 没有索引就是全表扫。对账单行现在是千行量级，但每张凭证

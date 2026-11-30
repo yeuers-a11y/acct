@@ -20,6 +20,7 @@ base_url 并告警一次（本机直连与内网部署靠这条兜底）。
 from __future__ import annotations
 
 import logging
+import os
 import re
 import secrets
 import time
@@ -42,11 +43,18 @@ ARTIFACT_URL_PATH = "/api/mcp/artifacts"
 ID_RE = re.compile(r"^[A-Za-z0-9_-]{32}$")
 
 _cfg_warned = False
+_CREATED_DIRS: set[str] = set()
+_LAST_PURGE_AT: dict[str, float] = {}
+_PURGE_INTERVAL_SECONDS = 60.0
+_MAX_ARTIFACT_FILES = 500
 
 
 def _dir() -> Path:
-    path = Path(settings.mcp_artifact_dir)
-    path.mkdir(parents=True, exist_ok=True)
+    raw = str(settings.mcp_artifact_dir)
+    path = Path(raw)
+    if raw not in _CREATED_DIRS or not path.exists():
+        path.mkdir(parents=True, exist_ok=True)
+        _CREATED_DIRS.add(raw)
     return path
 
 
@@ -83,15 +91,31 @@ def _link_base(ctx) -> str:
     return base
 
 
-def _purge_expired(directory: Path) -> None:
-    """顺手清掉过期的文件。过期文件不会再被读到，但盘不能不收。"""
-    deadline = time.time() - _ttl()
+def _purge_expired(directory: Path, *, force: bool = False) -> None:
+    """按节流间隔清理过期文件，并在文件总数超出上限时淘汰最旧的文件。"""
+    now = time.time()
+    key = str(directory)
+    if not force and (now - _LAST_PURGE_AT.get(key, 0.0)) < _PURGE_INTERVAL_SECONDS:
+        return
+    _LAST_PURGE_AT[key] = now
+    deadline = now - _ttl()
+    live: list[tuple[float, Path]] = []
     for path in directory.glob("*.json"):
         try:
-            if path.stat().st_mtime < deadline:
+            mtime = path.stat().st_mtime
+            if mtime < deadline:
                 path.unlink()
+            else:
+                live.append((mtime, path))
         except OSError:  # pragma: no cover - 并发删/权限问题不该拖着调用失败
             continue
+    if len(live) > _MAX_ARTIFACT_FILES:
+        live.sort(key=lambda item: item[0])
+        for _mtime, old_path in live[:len(live) - _MAX_ARTIFACT_FILES]:
+            try:
+                old_path.unlink()
+            except OSError:  # pragma: no cover
+                continue
 
 
 #: 属于结构表头/成员元数据的模型列表字段 —— 截断预览时必须保留完整，
@@ -128,18 +152,15 @@ def maybe_spill(result, *, ctx=None):
     if "artifact" not in type(result).model_fields:
         return result
 
-    payload = result.model_dump_json()
-    size = len(payload.encode("utf-8"))
-    if size <= threshold:
-        return result
-
-    # ``preview_rows`` 设 0 = **一条都不内联，只给链接**。仍然走同一套截断与
-    # 记账（``truncated`` 里 returned=0），调用方看 ``artifact.truncated`` 就
-    # 知道「这条结果一点明细都没给」。
+    # 快路径：先检查是否存在超过 keep 的可裁剪列表；没有时直接跳过整树 JSON 序列化。
     keep = max(0, int(settings.mcp_artifact_preview_rows or 0))
     names = _cuttable(result, keep)
     if not names:
-        # 截不动（没有长列表）—— 落文件也救不了这次响应，别白写。
+        return result
+
+    payload = result.model_dump_json()
+    size = len(payload.encode("utf-8"))
+    if size <= threshold:
         return result
 
     base = _link_base(ctx)
@@ -152,7 +173,21 @@ def maybe_spill(result, *, ctx=None):
     _purge_expired(directory)
     artifact_id = secrets.token_urlsafe(24)
     path = directory / f"{artifact_id}.json"
-    path.write_text(payload, encoding="utf-8")
+    tmp_path = directory / f".{artifact_id}.{os.getpid()}.tmp"
+    try:
+        tmp_path.write_text(payload, encoding="utf-8")
+        os.replace(tmp_path, path)
+        mtime = path.stat().st_mtime
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:  # pragma: no cover
+            pass
+        raise
+
+    # 确认文件原子落盘且 mtime 读取成功后，再修改内存里的预览列表，避免异常留半截对象。
+    expires_at = time.strftime(
+        "%Y-%m-%dT%H:%M:%SZ", time.gmtime(mtime + _ttl()))
 
     cuts = []
     for name in names:
@@ -171,8 +206,6 @@ def maybe_spill(result, *, ctx=None):
         if any(c.field in ("items", "rows", "links") for c in cuts):
             paging.returned = keep
 
-    expires_at = time.strftime(
-        "%Y-%m-%dT%H:%M:%SZ", time.gmtime(path.stat().st_mtime + _ttl()))
     result.artifact = ArtifactFile(
         url=f"{base}{ARTIFACT_URL_PATH}/{artifact_id}",
         expires_at=expires_at, bytes=size, truncated=cuts)

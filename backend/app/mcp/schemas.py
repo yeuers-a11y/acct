@@ -197,7 +197,7 @@ class SubjectRef(_Row):
     id: int = Field(description="科目 id（**年度专属**，跨年不通用）")
     code: str = Field(description="科目编码")
     name: str = Field(description="科目名")
-    category: str = Field(description="科目类别：资产/负债/权益/成本/损益")
+    category: str = Field(description="科目类别英文码：ASSET / LIABILITY / EQUITY / COST / PROFIT")
     direction: str = Field(description="科目自然方向：DEBIT 借 / CREDIT 贷")
 
 
@@ -241,6 +241,7 @@ class BookSummary(_Row):
     name: str = Field(description="账套名")
     company_name: str = Field(description="公司名")
     role: str = Field(description="当前用户在这个账套的角色：OWNER/ACCOUNTANT/VIEWER")
+    archived: bool = Field(default=False, description="是否已收起归档（归档账套可读不可写）")
     start_year: int = Field(description="账套启用年度")
     latest_year: int = Field(description="账套最近一个有会计期间的年度")
     years: list[YearProgress] = Field(default_factory=list, description="各年度的结账进度")
@@ -286,7 +287,7 @@ class SubjectRow(_Row):
     id: int = Field(description="科目 id（**年度专属**：同一编码在不同年度是两个 id）")
     code: str = Field(description="科目编码")
     name: str = Field(description="科目名")
-    category: str = Field(description="科目类别：资产/负债/权益/成本/损益")
+    category: str = Field(description="科目类别英文码：ASSET / LIABILITY / EQUITY / COST / PROFIT")
     category_name: str = Field(description="类别的中文名")
     direction: str = Field(description="自然方向：DEBIT 借 / CREDIT 贷")
     level: int = Field(description="级次")
@@ -318,6 +319,8 @@ class BookBrief(_Row):
     id: int = Field(description="账套 id")
     name: str = Field(description="账套名")
     company_name: str = Field(description="公司名")
+    role: str = Field(default="", description="当前用户在这个账套的角色：OWNER/ACCOUNTANT/VIEWER")
+    archived: bool = Field(default=False, description="是否已收起归档（归档账套可读不可写）")
     start_year: int = Field(description="启用年度")
     start_month: int = Field(description="启用月份")
     subject_code_rule: str = Field(description="科目编码规则")
@@ -360,6 +363,8 @@ class CashSubject(_Row):
     code: str = Field(description="科目编码")
     name: str = Field(description="科目名")
     year: int = Field(description="所属会计年度")
+    is_leaf: bool = Field(default=True, description="是否末级科目（凭证与资金线仅支持末级科目）")
+    active: bool = Field(default=True, description="是否启用")
 
 
 class AccountingContextResult(McpResult):
@@ -418,6 +423,9 @@ class VoucherRow(_Row):
     status: str = Field(description="状态：POSTED 已记账 / UNPOSTED 未记账")
     source: str = Field(description="来源：MANUAL 手工 / CARRY_FORWARD 结转 / …")
     remark: str = Field(description="备注")
+    summary_preview: str = Field(
+        default="", description="首条非空分录摘要预览（include_entries=false 时便于快速识别凭证内容）")
+    entry_count: int = Field(default=0, description="该张凭证的分录总条数")
     attachments: int = Field(default=0, description="附单据张数")
     version: str = Field(
         default="",
@@ -601,6 +609,8 @@ class LedgerBalanceResult(McpResult):
 
     book_id: int = Field(description="账套 id")
     year: int = Field(description="该期间所属年度")
+    from_period: Optional[str] = Field(
+        default=None, description="区间查询的起始期间（YYYY-MM）；单期查询时不输出")
     period: str = Field(description="期末所在期间（YYYY-MM）")
     total: int = Field(default=0, description="过滤后的余额行总数（不是本页条数）")
     page: int = Field(default=1, description="当前页号")
@@ -645,12 +655,15 @@ class LedgerBalanceResult(McpResult):
                 data.pop("group_by_period", None)
         if data.get("table") is None:
             data.pop("table", None)
+        if data.get("from_period") is None:
+            data.pop("from_period", None)
         return data
 
 
 class MonthlyDetailRow(_Row):
     """月度明细表的一行：某月某张凭证在某个末级科目上的那一条分录。"""
 
+    voucher_id: Optional[int] = Field(default=None, description="凭证 id（便于直接联查凭证或核对关联）")
     subject_id: int = Field(description="科目 id")
     subject_code: str = Field(description="科目编码")
     subject_name: str = Field(description="科目名")
@@ -837,6 +850,24 @@ class TrendPoint(_Row):
     income: str = Field(description="本期收入（两位小数的字符串）")
     expense: str = Field(description="本期费用（两位小数的字符串）")
     net: str = Field(description="本期净额 = 收入 − 费用")
+    has_vouchers: Optional[bool] = Field(
+        default=None,
+        description="该桶内是否存在凭证（区分「真零发生」与「尚未录账的未来/空白期」）")
+
+    @model_serializer(mode="wrap")
+    def _omit_unset(self, handler):
+        data = handler(self)
+        if data.get("has_vouchers") is None:
+            data.pop("has_vouchers", None)
+        return data
+
+
+class TrendTotals(_Row):
+    """趋势查询整段窗口的汇总（省去调用方手工累加 12 个月）。"""
+
+    income: str = Field(default="0.00", description="窗口收入合计")
+    expense: str = Field(default="0.00", description="窗口费用合计")
+    net: str = Field(default="0.00", description="窗口净额合计 = 收入 − 费用")
 
 
 class TrendYoy(_Row):
@@ -846,16 +877,34 @@ class TrendYoy(_Row):
     掉到 85 还是从 10000 掉到 8543 —— 转述给会计时这句话本身就有歧义。
     """
 
-    income_change_pct: Optional[str] = Field(default=None, description="收入同比百分比")
-    expense_change_pct: Optional[str] = Field(default=None, description="费用同比百分比")
+    income_change_pct: Optional[str] = Field(default=None, description="收入同比百分比（基数 <= 0 时为 null）")
+    expense_change_pct: Optional[str] = Field(default=None, description="费用同比百分比（基数 <= 0 时为 null）")
     income_current: Optional[str] = Field(
         default=None, description="本年收入基数（两位小数字符串）")
     income_previous: Optional[str] = Field(
         default=None, description="上年收入基数（两位小数字符串）")
+    income_delta: Optional[str] = Field(
+        default=None, description="收入同比绝对差额（本年 − 上年）")
     expense_current: Optional[str] = Field(
         default=None, description="本年费用基数（两位小数字符串）")
     expense_previous: Optional[str] = Field(
         default=None, description="上年费用基数（两位小数字符串）")
+    expense_delta: Optional[str] = Field(
+        default=None, description="费用同比绝对差额（本年 − 上年）")
+    net_current: Optional[str] = Field(
+        default=None, description="本年净额（同比区间）")
+    net_previous: Optional[str] = Field(
+        default=None, description="上年净额（同比区间）")
+    net_delta: Optional[str] = Field(
+        default=None, description="净额同比绝对差额（本年 − 上年）")
+
+    @model_serializer(mode="wrap")
+    def _omit_unset_deltas(self, handler):
+        data = handler(self)
+        for key in ("income_delta", "expense_delta", "net_current", "net_previous", "net_delta"):
+            if data.get(key) is None:
+                data.pop(key, None)
+        return data
 
 
 class TrendBook(_Row):
@@ -895,7 +944,11 @@ class IncomeExpenseTrendResult(McpResult):
     coverage: Optional[Coverage] = Field(
         default=None, description="本次统计实际覆盖了多少凭证（解决「静默零值」）")
 
+    book_id: Optional[int] = Field(default=None, description="锚点账套 id")
+    book_name: Optional[str] = Field(default=None, description="锚点账套名")
     year: int = Field(description="会计年度")
+    totals: Optional[TrendTotals] = Field(
+        default=None, description="该年度查询窗口的收支与净额汇总")
     series: list[TrendPoint] = Field(default_factory=list, description="逐期收支")
     yoy: Optional[TrendYoy] = Field(
         default=None,
@@ -920,10 +973,13 @@ class IncomeExpenseTrendResult(McpResult):
 
     @model_serializer(mode="wrap")
     def _omit_cross_book(self, handler):
-        """没传 ``book_ids`` 的旧调用，返回体的键集合与改动前**逐字相同**。"""
+        """没传 ``book_ids`` 时省略 books；未设的可选汇总字段不输出 null。"""
         data = handler(self)
         if not data.get("books"):
             data.pop("books", None)
+        for key in ("book_id", "book_name", "totals"):
+            if data.get(key) is None:
+                data.pop(key, None)
         return data
 
 
@@ -976,15 +1032,12 @@ class ReportCell(_Row):
 
     @model_serializer(mode="wrap")
     def _omit_empty_formula(self, handler):
-        """没有公式时**不输出这个键**。
-
-        ``include_formula=false`` 时每格都带 ``"formula": null``（33 行 × 8 列
-        = 264 个 null），而 notes 同时写着「本次不返回公式」—— 字段与口径句
-        互相打架，agent 还得逐格判断 null 是不是「公式为空」。
-        """
+        """没有公式或正常无报错时**不输出空键**，减少单元格 JSON 冗余。"""
         data = handler(self)
         if data.get("formula") is None:
             data.pop("formula", None)
+        if data.get("error") is None and data.get("value") is not None:
+            data.pop("error", None)
         return data
 
 
@@ -1110,6 +1163,8 @@ class RenderReportResult(McpResult):
     coverage: Optional[Coverage] = Field(
         default=None, description="本次统计实际覆盖了多少凭证（解决「静默零值」）")
 
+    book_id: Optional[int] = Field(default=None, description="锚点账套 id")
+    book_name: Optional[str] = Field(default=None, description="锚点账套名")
     template: ReportTemplateRef = Field(description="模板信息")
     period: ReportPeriod = Field(description="报表所属期间")
     quality: Optional[str] = Field(
@@ -1143,10 +1198,13 @@ class RenderReportResult(McpResult):
 
     @model_serializer(mode="wrap")
     def _omit_cross_book(self, handler):
-        """没传 ``book_ids`` 的旧调用，返回体的键集合与改动前**逐字相同**。"""
+        """没传 ``book_ids`` 时省略 books；未设的可选汇总字段不输出 null。"""
         data = handler(self)
         if not data.get("books"):
             data.pop("books", None)
+        for key in ("book_id", "book_name", "totals"):
+            if data.get(key) is None:
+                data.pop(key, None)
         return data
 
 
@@ -1312,6 +1370,7 @@ class FundSource(_Row):
     subject_name: str = Field(default="", description="单账套资金卡对应的科目名")
     subject_year: Optional[int] = Field(default=None, description="单账套资金卡代表科目所属年度")
     has_statement: Optional[bool] = Field(default=None, description="普通账户是否导入过对账单；共享卡未统计时为 null")
+    statement_count: Optional[int] = Field(default=None, description="已导入对账单份数")
     statement_note: str = Field(default="", description="普通账户：已导入对账单 / 未导入对账单")
     member_book_count: int = Field(default=0, description="组成这张资金卡的**启用**成员账套数（停用成员不计）；单账套资金卡恒为 1")
     members: list[dict[str, Any]] = Field(default_factory=list, description="共享卡的**全部启用**成员账套与登记科目（停用成员不出现，也不按当前账套裁剪）")
@@ -1347,6 +1406,7 @@ class SharedCardLedgerRow(_Row):
     """账面侧的一笔分录。"""
 
     id: Optional[int] = Field(default=None, description="分录 id")
+    voucher_id: Optional[int] = Field(default=None, description="凭证 id（便于联查凭证与核对组）")
     book_id: Optional[int] = Field(default=None, description="账套 id")
     book_name: str = Field(default="", description="账套名")
     period: str = Field(default="", description="会计期间 YYYY-MM")
@@ -1383,6 +1443,7 @@ class SharedCardLedgerLineResult(McpResult):
     bridges: list[dict[str, Any]] = Field(default_factory=list, description="账套期初接入（不是银行收支）")
     summary: dict[str, Any] = Field(default_factory=dict, description="全范围合计与余额链状态")
     issues: list[dict[str, Any]] = Field(default_factory=list, description="余额链断点与缺锚点")
+    read_errors: list[dict[str, Any]] = Field(default_factory=list, description="读取成员账套账面明细时的报错（若有）")
     rows: list[SharedCardLedgerRow] = Field(default_factory=list, description="当前页账面分录")
     page: int = Field(default=1, description="当前页")
     page_size: int = Field(default=0, description="每页条数")
@@ -1628,7 +1689,7 @@ class DesignRow(_Row):
 class DesignCol(_Row):
     """设计态的一列。"""
 
-    col_no: int = Field(description="列号（从 2 起；第 1 列是固定的「项目」列）")
+    col_no: int = Field(description="列号（从 1 起；第 1 列通常为固定「项目」列，数值列从 2 起）")
     letter: str = Field(description="列字母（B、C…），公式里用它引用")
     label: str = Field(description="列标题")
     kind: str = Field(description="这一列算的是什么数：FORMULA（按单元格公式）/ "
@@ -1669,6 +1730,17 @@ class ReportModifyResult(McpResult):
         description="逐个动作的回执：{action, ok, ...}。action 是动作名；"
                     "create_template / copy_template 的回执里带新模板的 code 与 id；"
                     "插删行列的回执里带 formulas_shifted（公式引用被改写的条数）")
+    structure_digests: dict[str, str] = Field(
+        default_factory=dict,
+        description="本次修改后各模板的最新结构指纹（template_code -> sha256），"
+                    "后续连续改表可直接带入 expected_digests，无需再调一次 get_report_design")
+
+    @model_serializer(mode="wrap")
+    def _omit_empty_digests(self, handler):
+        data = handler(self)
+        if not data.get("structure_digests"):
+            data.pop("structure_digests", None)
+        return data
 
 
 __all__ = [
@@ -1697,6 +1769,6 @@ __all__ = [
     "SharedCardVoucherLinksResult", "SharedCardVoucherLinkCreatedResult",
     "SharedCardVoucherLinkRevokedResult",
     "SubjectRef", "SubjectRow",
-    "TrendBook", "TrendPoint", "TrendYoy", "VoucherEntryRow", "VoucherGroupRow",
+    "TrendBook", "TrendPoint", "TrendTotals", "TrendYoy", "VoucherEntryRow", "VoucherGroupRow",
     "VoucherGroupTotals", "VoucherRow", "YearProgress", "ReportBook",
 ]

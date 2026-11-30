@@ -235,16 +235,12 @@ def _current_years(db: Session, books: list[Book]) -> dict[int, int]:
 
 
 def init_states(db: Session, books: list[Book],
-                years: Optional[dict[int, int]] = None) -> dict[int, dict[str, Any]]:
+                years: Optional[dict[int, int]] = None,
+                *, include_write_checks: bool = True) -> dict[int, dict[str, Any]]:
     """一批账套的初始化状态，**几条计数查询打完所有账套**。
 
-    账套列表要一次给每个账套挂一个「待初始化」标记。逐个算就是
-    「每个账套 4 条 count」—— 十个账套四十次往返，而列表本身
-    已经在按账套逐个查年度了。几个 group by 一次拿全，与账套数无关。
-
-    **按年度算。** 每个账套报的是它**当前在记的那一年**的进度 ——
-    2026 年初始化完了、2027 年还没初始化时，账套卡片上要提示的是
-    2027 年没做完，不是「这套账初始化完了」。
+    ``include_write_checks=False`` 时跳过只给前端向导 ``can_import_subjects`` 用的
+    ``Voucher`` / ``Entry`` 计数，供 MCP ``list_books`` 等只读导航路径省掉整表扫描。
     """
     if not books:
         return {}
@@ -262,28 +258,41 @@ def init_states(db: Session, books: list[Book],
         .where(Subject.book_id.in_(ids), Subject.year.in_(wanted))
         .group_by(Subject.book_id, Subject.year)
     )
-    vouchers = grouped(
-        select(Period.book_id, Period.year, func.count(Voucher.id))
-        .join(Voucher, Voucher.period_id == Period.id)
-        .where(Period.book_id.in_(ids), Period.year.in_(wanted))
-        .group_by(Period.book_id, Period.year)
-    )
-    entries = grouped(
-        select(Period.book_id, Period.year, func.count(Entry.id))
-        .join(Entry, and_period_ord(Entry, Period))
-        .where(Period.book_id.in_(ids), Period.year.in_(wanted))
-        .group_by(Period.book_id, Period.year)
-    )
+    if include_write_checks:
+        vouchers = grouped(
+            select(Period.book_id, Period.year, func.count(Voucher.id))
+            .join(Voucher, Voucher.period_id == Period.id)
+            .where(Period.book_id.in_(ids), Period.year.in_(wanted))
+            .group_by(Period.book_id, Period.year)
+        )
+        entries = grouped(
+            select(Period.book_id, Period.year, func.count(Entry.id))
+            .join(Entry, and_period_ord(Entry, Period))
+            .where(Period.book_id.in_(ids), Period.year.in_(wanted))
+            .group_by(Period.book_id, Period.year)
+        )
+    else:
+        vouchers = {}
+        entries = {}
     openings = grouped(
         select(Period.book_id, Period.year, func.count(PeriodOpening.id))
         .join(PeriodOpening, PeriodOpening.period_id == Period.id)
         .where(Period.book_id.in_(ids), Period.year.in_(wanted))
         .group_by(Period.book_id, Period.year)
     )
+    # 批量加载全部 (book_id, year) 的 BookYear，消除逐账套 N+1 查询。
+    book_years = {
+        (by.book_id, by.year): by
+        for by in db.scalars(
+            select(BookYear).where(
+                BookYear.book_id.in_(ids),
+                BookYear.year.in_(wanted),
+            )
+        ).all()
+    }
     return {
         b.id: _shape(
-            db.scalar(select(BookYear).where(
-                BookYear.book_id == b.id, BookYear.year == year_of[b.id])),
+            book_years.get((b.id, year_of[b.id])),
             year_of[b.id],
             subjects.get((b.id, year_of[b.id]), 0),
             vouchers.get((b.id, year_of[b.id]), 0),

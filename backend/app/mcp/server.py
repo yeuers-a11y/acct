@@ -179,14 +179,14 @@ agent 能选的**：
 | 工具 | 期间参数 | 日期参数 |
 |---|---|---|
 | `ledger_balance` / `monthly_detail` / `get_account_ledger_line` | `period_code`（`YYYY-MM`）；区间另加 `from_period_code` | 无 |
-| `search_vouchers` | 无（一次只查一个会计年度） | `date_from` / `date_to`（`YYYY-MM-DD`） |
-| `get_fund_line` | 无 | `from_date` / `to_date`（`YYYY-MM-DD`，**词序与上面相反**） |
+| `search_vouchers` | `period_code`（可选，`YYYY-MM`；一次只查一个会计年度） | `date_from` / `date_to`（`YYYY-MM-DD`） |
+| `get_fund_line` | `month`（仅共享卡） | `from_date` / `to_date`（普通账户，`YYYY-MM-DD`，**词序与上面相反**） |
 | `get_shared_card_ledger_line` | `month`（`YYYY-MM`） | 无 |
 | `get_shared_card_voucher_links` | `month`（`YYYY-MM`，按**流水**月份筛） | 无 |
 
-**传错的期间参数会被静默忽略**（多余参数不报错）：给共享卡传 `period_code`
-会变成「全部已导入的期间」；给共享卡传 `include_unposted=false` 也没有效果
-（那个工具恒含未记账，行上 `posted=false` 自己判断）。
+**传错参数名会直接返回 `bad_request` 并提示正确参数名**，不再静默忽略（例如给共享卡传
+`period_code` 会提示改用 `month`，给共享卡传 `include_unposted` 会明确拒绝——共享卡
+账面线恒含未记账，行上 `posted=false` 自行判断）。
 
 ## 看到 0 之前，先看 `coverage`
 
@@ -438,25 +438,102 @@ def register_tools(server: MCPServer) -> None:
         pass
 
 
+#: 常见参数混用别名提示：不同工具间容易混淆的入参名，拦截未知参数时给出精准纠偏。
+_PARAM_HINTS: dict[str, tuple[str, ...]] = {
+    "period_code": ("month", "from_period_code", "to_period_code", "date_from"),
+    "month": ("period_code", "from_period_code", "date_from"),
+    "from_date": ("date_from", "from_period_code", "month"),
+    "to_date": ("date_to", "to_period_code", "month"),
+    "date_from": ("from_date", "from_period_code", "month"),
+    "date_to": ("to_date", "to_period_code", "month"),
+    "start_date": ("date_from", "from_date"),
+    "end_date": ("date_to", "to_date"),
+    "from_period": ("from_period_code", "period_code", "date_from"),
+    "to_period": ("to_period_code", "period_code", "date_to"),
+    "subject_code": ("exact_code", "code_prefix", "keyword", "subject_id"),
+    "source_id": ("card_id", "subject_id"),
+    "card_id": ("source_id",),
+    "limit": ("page_size",),
+    "offset": ("page",),
+    "template_id": ("template_code",),
+}
+
+
+def _strip_schema_titles(schema: object) -> None:
+    """递归移除 Pydantic JSON Schema 里冗余的 title 键，减少 tools/list 体积。"""
+    if isinstance(schema, dict):
+        schema.pop("title", None)
+        props = schema.get("properties")
+        if isinstance(props, dict):
+            for prop in props.values():
+                if isinstance(prop, dict):
+                    _strip_schema_titles(prop)
+        defs = schema.get("$defs")
+        if isinstance(defs, dict):
+            for entry in defs.values():
+                if isinstance(entry, dict):
+                    _strip_schema_titles(entry)
+        for key in ("items", "additionalProperties"):
+            if isinstance(schema.get(key), dict):
+                _strip_schema_titles(schema[key])
+        for key in ("anyOf", "oneOf", "allOf"):
+            seq = schema.get(key)
+            if isinstance(seq, list):
+                for item in seq:
+                    _strip_schema_titles(item)
+
+
+def _unknown_args_message(tool_name: str, unknown: list[str],
+                          allowed: set[str]) -> str:
+    hints: list[str] = []
+    for key in unknown:
+        candidates = [c for c in _PARAM_HINTS.get(key, ()) if c in allowed]
+        if candidates:
+            hints.append(f"{key}（可改用 {' / '.join(candidates)}）")
+        else:
+            hints.append(key)
+    allowed_str = "、".join(sorted(allowed)) if allowed else "无"
+    return (
+        f"工具 {tool_name} 不接受未知参数：{'、'.join(hints)}。"
+        f"允许的参数：{allowed_str}"
+    )
+
+
 class AcctMCPServer(MCPServer):
-    """不对外发布 ``outputSchema`` 的 MCP 服务端。
-
-    ``tools/list`` 实测 208KB，其中每个工具的 ``outputSchema`` 合计 155KB
-    （75%）—— 那是 ``schemas.py`` 里字段级长描述在每次连接时的全量副本，
-    而多数客户端并不消费它（agent 看到的是 inputSchema 与 description）。
-    2026-11-18 决策：整体不发。
-
-    **只剥发布面。** ``outputSchema`` 由 SDK 从 ``fn_metadata`` 现算：
-    ``convert_result`` 用它校验回包、拼 ``structuredContent`` —— 那条路
-    不经过这里，回包一个字节不变（见 SDK ``utilities/func_metadata.py``：
-    ``output_schema is not None`` 才走结构化分支）。
-    """
+    """不对外发布 ``outputSchema``、拦截未知参数并中文化顶层校验错误的 MCP 服务端。"""
 
     async def list_tools(self):
         tools = await super().list_tools()
         for tool in tools:
             tool.output_schema = None
+            if isinstance(tool.input_schema, dict):
+                _strip_schema_titles(tool.input_schema)
         return tools
+
+    async def call_tool(self, name: str, arguments: dict, context=None):
+        from mcp.server.mcpserver.exceptions import ToolError
+        from pydantic import ValidationError
+
+        from app.mcp.errors import McpBadRequest, _format_validation_error
+        from app.mcp.tools.base import _output_model_of
+
+        tool = self._tool_manager.get_tool(name)
+        if tool is not None and isinstance(arguments, dict):
+            props = (tool.parameters or {}).get("properties")
+            if isinstance(props, dict):
+                allowed = set(props.keys())
+                unknown = sorted(k for k in arguments if k not in allowed)
+                if unknown:
+                    msg = _unknown_args_message(name, unknown, allowed)
+                    return McpBadRequest(msg).to_result(_output_model_of(tool.fn))
+
+        try:
+            return await super().call_tool(name, arguments, context)
+        except ToolError as exc:
+            if isinstance(exc.__cause__, ValidationError):
+                friendly = _format_validation_error(exc.__cause__)
+                raise ToolError(friendly) from exc.__cause__
+            raise
 
 
 #: 一次服务实例的构造。**每次调用都新建一个。**

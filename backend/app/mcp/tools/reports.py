@@ -52,15 +52,15 @@ from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.core.db import SessionLocal
-from app.models import Book, ReportCol, ReportRow, SysUser
+from app.models import Book, ReportCol, ReportRow, ReportTemplate, SysUser
 from app.mcp.auth import require_write_capability
 from app.mcp.errors import (McpBadRequest, McpError, McpForbiddenError,
                             McpNotFoundError)
 from app.mcp.params import unwrap_item, unwrap_item_list
 from app.mcp.schemas import ReportDesignResult, ReportModifyResult
-from app.mcp.tools.base import (BookId, add_readonly_tool, add_write_tool,
-                                current_tool_context, envelope, mcp_tool,
-                                require_book)
+from app.mcp.tools.base import (BookId, _apply_statement_timeout, add_readonly_tool,
+                                add_write_tool, current_tool_context, envelope,
+                                mcp_tool, require_book)
 from app.reports import design as design_service
 from app.reports.formula import NON_FORMULA_KINDS, no_to_col
 
@@ -338,15 +338,19 @@ def _check_coordinates(ctx: design_service.ReportCtx, tpl, cells: list[dict]) ->
 # --------------------------------------------------------------------- 读
 
 
-def _design_payload(db: Session, tpl) -> dict:
-    """模板结构 → 出参形状（带列字母与结构指纹）。"""
+def _design_payload(db: Session, tpl, *, include_empty: bool = False) -> dict:
+    """模板结构 → 出参形状（带列字母与结构指纹；默认省略空公式格压缩体积）。"""
     design = design_service.design_of(db, tpl)
+    digest = design_service.structure_digest(design)
+    cells = design["cells"] if include_empty else [
+        c for c in design["cells"] if (c.get("formula") or "").strip()
+    ]
     return {
         "template": design["template"],
         "rows": design["rows"],
         "cols": [{**c, "letter": no_to_col(c["col_no"])} for c in design["cols"]],
-        "cells": design["cells"],
-        "structure_digest": design_service.structure_digest(design),
+        "cells": cells,
+        "structure_digest": digest,
     }
 
 
@@ -363,11 +367,15 @@ def _may_write(db: Session, user: SysUser, book_id: int) -> bool:
 def get_report_design(
     ctx: Context,
     book_id: BookId,
-    template_code: Annotated[str, Field(
+    template_code: Annotated[Optional[str], Field(
         description="模板编码（accounting_context 的「报表模板」里能看到）："
                     "内置表 BALANCE_SHEET / INCOME_SHEET，"
-                    "自建表 CUSTOM_xxxxxxxxxx",
-        min_length=1, max_length=64)],
+                    "自建表 CUSTOM_xxxxxxxxxx；与 template_id 二选一",
+        min_length=1, max_length=64)] = None,
+    template_id: Annotated[Optional[int], Field(
+        description="报表模板 id（与 template_code 二选一，优先匹配 id）")] = None,
+    include_empty: Annotated[bool, Field(
+        description="是否返回空公式单元格；默认 false（只返回写了公式的格，结构指纹仍按整表算）")] = False,
 ) -> ReportDesignResult:
     """读一张报表模板的结构。
 
@@ -375,12 +383,19 @@ def get_report_design(
     """
     tc = current_tool_context(ctx)
     book = require_book(tc, book_id)
-    try:
-        tpl = design_service.resolve_template(tc.db, book.id, template_code)
-    except design_service.ReportDesignError as exc:
-        raise _domain_error(exc) from None
+    if template_id is not None:
+        tpl = tc.db.get(ReportTemplate, template_id)
+        if tpl is None or (tpl.book_id is not None and tpl.book_id != book.id):
+            raise McpNotFoundError(f"报表模板不存在：{template_id}")
+    elif template_code:
+        try:
+            tpl = design_service.resolve_template(tc.db, book.id, template_code)
+        except design_service.ReportDesignError as exc:
+            raise _domain_error(exc) from None
+    else:
+        raise McpBadRequest("必须指定 template_code（如 BALANCE_SHEET）或 template_id")
     user = tc.db.get(SysUser, tc.principal.user_id)
-    payload = _design_payload(tc.db, tpl)
+    payload = _design_payload(tc.db, tpl, include_empty=include_empty)
     writable = bool(user is not None and _may_write(tc.db, user, book.id))
     notes = [
         "这是**结构**（这张表怎么算），不是算出来的数 —— "
@@ -593,32 +608,48 @@ def modify_report(
     # 动作校验在碰库之前做完（字段、多余字段、必填字段）。
     ops = [_check_op(i, op) for i, op in enumerate(operations)]
 
-    # **写用独立的会话**：`tool_context` 那个会话结束一律回滚（只读）。
+    # 先归还 tool_context 的只读连接，再开独立写会话，避免单 worker 小连接池嵌套耗尽。
+    target_book_id = book.id
+    target_user_id = user.id
+    tc.release_db()
+
     db = SessionLocal()
+    structure_digests: dict[str, str] = {}
     try:
-        book_row = db.get(Book, book.id)
-        user_row = db.get(SysUser, user.id)
+        _apply_statement_timeout(db)
+        book_row = db.get(Book, target_book_id)
+        user_row = db.get(SysUser, target_user_id)
         if book_row is None or user_row is None:  # pragma: no cover - 防御
             raise McpNotFoundError("账套不存在")
         design_ctx = design_service.ReportCtx(db=db, book=book_row,
                                                user=user_row, reason=reason)
         link = design_service.require_template_write(db, user_row, book_row.id)
-        # **归档闸**：账套收起来了（archived），网页端要开会话才能继续用；
-        # MCP 没有会话，**fail-closed** —— 与 MCP 提案那一侧同一口径
-        # （``mcp_proposals.py::submit`` / ``mcp_actions.py`` 都是这么拒的）。
-        # 不这么做，MCP 的写入口就会出现两套规则：提案拒、改报表却放行。
         if getattr(link, "archived", False):
             raise McpForbiddenError("该账套已收起，MCP 不提供改报表入口")
         _check_digests(design_ctx, ops, expected_digests)
-        # **删表之后不能再有动作**：那张表在同一个 Session 里已经删掉了，
-        # 后面的动作会解析到同 code 的官方基线并再 fork 一份 —— 回执报成功，
-        # 改动却跟着删表一起丢掉（或者更糟，凭空多出一张副本）。
         for i, op in enumerate(ops):
             if op.get("action") == "delete_template" and i != len(ops) - 1:
                 raise McpBadRequest(
                     f"第 {i + 1} 个动作是 delete_template，后面不能再有动作 —— "
                     "删表请单独提交一次，后面的动作按新表重新读一次再发")
         applied = [_apply_op(design_ctx, op, i) for i, op in enumerate(ops)]
+        # 计算本次改动后各存续模板的最新结构指纹，方便连续改表直接带入 expected_digests。
+        deleted_codes = {
+            (op.get("template_code") or r.get("template_code") or r.get("code"))
+            for op, r in zip(ops, applied) if r.get("action") == "delete_template"
+        }
+        touched_codes: list[str] = []
+        for op, r in zip(ops, applied):
+            code = r.get("template_code") or r.get("code") or op.get("template_code")
+            if code and code not in deleted_codes and code not in touched_codes:
+                touched_codes.append(code)
+        for code in touched_codes:
+            try:
+                tpl = design_service.resolve_template(db, book_row.id, code)
+                structure_digests[code] = design_service.structure_digest(
+                    design_service.design_of(db, tpl))
+            except design_service.ReportDesignError:
+                continue
         db.commit()
     except design_service.ReportDesignError as exc:
         db.rollback()
@@ -658,7 +689,7 @@ def modify_report(
         "拿不准就先读一次 get_report_design，改完再读一次核对。")
     tc.count(len(applied))
     return envelope(ReportModifyResult, caliber="report_change", notes=notes,
-                    applied=applied)
+                    applied=applied, structure_digests=structure_digests)
 
 
 def register(server) -> None:

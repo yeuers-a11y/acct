@@ -2043,13 +2043,10 @@ def _chain_issue_view(issue, transactions, row_to_tx):
     return view
 
 
-def _fund_line_view(model, *, month=None, page=1, page_size=LINE_PAGE_DEFAULT):
-    """银行侧连续资金线（整卡合并去重后按银行时间排列的一条线）。
-
-    **这是「银行说的」那一侧**：对账单原件解析出来的流水，多份文件重叠的
-    同一笔交易**合并成一笔**（来源仍然保留），按银行时间排列，交易后余额
-    保持原值。
-    """
+def _fund_line_view(model, *, month=None, page=1, page_size=LINE_PAGE_DEFAULT,
+                    order="asc", keyword=None, direction=None,
+                    min_amount=None, max_amount=None):
+    """银行侧连续资金线（整卡合并去重后按银行时间排列的一条线）。"""
     transactions = list(model.get("transactions") or [])
     months = model.get("months") or []
     available = [_text(item.get("month")) for item in months]
@@ -2060,6 +2057,32 @@ def _fund_line_view(model, *, month=None, page=1, page_size=LINE_PAGE_DEFAULT):
                   % (wanted, "、".join(available) if available else "无"))
         transactions = [tx for tx in transactions
                         if _text(tx.get("tx_date"))[:7] == wanted]
+    if direction:
+        want_dir = str(direction).strip().upper()
+        transactions = [tx for tx in transactions if _text(tx.get("direction")).upper() == want_dir]
+    if keyword:
+        kw = str(keyword).strip().casefold()
+        transactions = [
+            tx for tx in transactions
+            if kw in _text(tx.get("summary")).casefold()
+            or kw in _text(tx.get("purpose")).casefold()
+            or kw in _text(tx.get("counterparty")).casefold()
+        ]
+    if min_amount is not None or max_amount is not None:
+        filtered = []
+        for tx in transactions:
+            try:
+                amt = Decimal(str(tx.get("amount") or "0"))
+            except Exception:
+                continue
+            if min_amount is not None and amt < min_amount:
+                continue
+            if max_amount is not None and amt > max_amount:
+                continue
+            filtered.append(tx)
+        transactions = filtered
+    if order == "desc":
+        transactions.reverse()
     window, index, size, total = _page_slice(transactions, page, page_size)
     reconciled = _reconciled_ids(model)
 
@@ -2111,11 +2134,13 @@ def _fund_line_view(model, *, month=None, page=1, page_size=LINE_PAGE_DEFAULT):
                 row_to_tx[row_id] = _text(tx.get("id"))
     issues = [_chain_issue_view(issue, transactions_by_id, row_to_tx)
               for issue in model.get("issues") or [] if isinstance(issue, dict)]
+    broken_total = sum(1 for item in issues if _text(item.get("severity")) == "error")
+    unverifiable_total = len(issues) - broken_total
     card = model.get("card") or {}
     return {
         "card": {"id": card.get("id"), "name": _text(card.get("name")),
                  "bank_name": _text(card.get("bank_name")),
-                 "account_no": _text(card.get("account_no")),
+                 "account_no": _text(card.get("account_no") or card.get("last4")),
                  "currency": _text(card.get("currency")) or "CNY"},
         "members": [{"book_id": m.get("book_id"), "book_name": _text(m.get("book_name")),
                      "subject_code": _text(m.get("subject_code")),
@@ -2127,6 +2152,8 @@ def _fund_line_view(model, *, month=None, page=1, page_size=LINE_PAGE_DEFAULT):
         "totals": totals,
         "chain": {"ok": bool((model.get("summary") or {}).get("chain_ok")),
                   "issue_count": len(issues),
+                  "broken_count": broken_total,
+                  "unverifiable_count": unverifiable_total,
                   "issues": issues[:50]},
         "rows": rows,
         "page": index, "page_size": size, "total": total,
@@ -2134,15 +2161,9 @@ def _fund_line_view(model, *, month=None, page=1, page_size=LINE_PAGE_DEFAULT):
 
 
 def _ledger_line_view(model, *, book_id=None, month=None,
-                      page=1, page_size=LINE_PAGE_DEFAULT):
-    """账面侧资金线（各成员账套登记科目上的逐笔分录与逐期余额）。
-
-    **这是「账上说的」那一侧**：宿主账簿引擎给出的期初、逐笔发生额与期末，
-    加上每一笔之后该科目在本账的余额。
-
-    **期初来自宿主，不从零滚**：某本账启用期间之前没有数据，它显示的是宿主
-    给的**账套期初接入**（``bridges``），不是银行支出，也不是本卡的余额。
-    """
+                      page=1, page_size=LINE_PAGE_DEFAULT,
+                      reconciled_filter=None, posted_filter=None, direction=None):
+    """账面侧资金线（各成员账套登记科目上的逐笔分录与逐期余额）。"""
     entries = list(model.get("entries") or [])
     ledger = model.get("ledger") or {}
     periods = ledger.get("months") or []
@@ -2162,7 +2183,13 @@ def _ledger_line_view(model, *, book_id=None, month=None,
     if wanted_book:
         entries = [entry for entry in entries if int(entry.get("book_id") or 0) == wanted_book]
 
-    window, index, size, total = _page_slice(entries, page, page_size)
+    # 按过滤后（但未按行级 reconciled/posted/direction 筛前）的分录统计每期笔数，修正单账套期间 count。
+    scoped_entry_count = len(entries)
+    scoped_month_counts: dict[str, int] = {}
+    for entry in entries:
+        m = _text(entry.get("period"))
+        scoped_month_counts[m] = scoped_month_counts.get(m, 0) + 1
+
     reconciled = set()
     for group in model.get("groups") or []:
         if not group.get("active"):
@@ -2170,17 +2197,28 @@ def _ledger_line_view(model, *, book_id=None, month=None,
         for item in group.get("entries") or []:
             reconciled.add(item)
 
+    if reconciled_filter is not None:
+        want_rec = bool(reconciled_filter)
+        entries = [e for e in entries if (e.get("id") in reconciled) is want_rec]
+    if posted_filter is not None:
+        want_posted = bool(posted_filter)
+        entries = [e for e in entries if (_text(e.get("voucher_status")) == "POSTED") is want_posted]
+    if direction:
+        want_dir = str(direction).strip().upper()
+        entries = [e for e in entries if _text(e.get("direction")).upper() == want_dir]
+
+    window, index, size, total = _page_slice(entries, page, page_size)
+
     rows = []
     for entry in window:
         rows.append({
             "id": entry.get("id"),
+            "voucher_id": entry.get("voucher_id"),
             "book_id": entry.get("book_id"),
             "book_name": _text(entry.get("book_name")),
             "period": _text(entry.get("period")),
             "voucher_date": _text(entry.get("voucher_date")),
             "voucher_no": _text(entry.get("voucher_no")),
-            # POSTED=已记账 / 其它=还没记账。**未记账的分录也在这条线上** ——
-            # 账面就是账面，只是它还没定稿。
             "posted": _text(entry.get("voucher_status")) == "POSTED",
             "voucher_status": _text(entry.get("voucher_status")),
             "subject_code": _text(entry.get("subject_code")),
@@ -2188,11 +2226,7 @@ def _ledger_line_view(model, *, book_id=None, month=None,
             "summary": _text(entry.get("summary")),
             "direction": _text(entry.get("direction")),
             "amount": _money(entry.get("amount")),
-            # 本账余额（该科目在本账的滚动余额）与合计余额（各账套加总后的滚动余额）。
-            # 两者都是**分**，统一走 money()（分 → 元）；以前这里用 _money()
-            # 当元处理，金额被放大 100 倍。
             "book_balance": money(entry.get("book_balance_cents")),
-            # 只看一本账时，「合计」就是这一本 —— 两者取同一个数（F75）。
             "aggregate_balance": money(entry.get("book_balance_cents") if wanted_book
                                        else entry.get("aggregate_balance_cents")),
             "reconciled": entry.get("id") in reconciled,
@@ -2205,12 +2239,10 @@ def _ledger_line_view(model, *, book_id=None, month=None,
                           if int(b.get("book_id") or 0) == wanted_book), None) if wanted_book else None
         if wanted_book and book_item is None:
             continue
-        if wanted_month and _text(item.get("month")) != wanted_month:
+        m_code = _text(item.get("month"))
+        if wanted_month and m_code != wanted_month:
             continue
         if wanted_book:
-            # F75：单账套视图的金额**已经算在这本账的 books 里**，而顶层四个
-            # 金额只有在「全部成员账套都齐」时才填 —— 只查一本账时它们永远是
-            # null。这里按该账套投影取值，合计口径也只按这一本算。
             opening = money(book_item.get("opening_cents"))
             debit = money(book_item.get("debit_cents"))
             credit = money(book_item.get("credit_cents"))
@@ -2219,6 +2251,7 @@ def _ledger_line_view(model, *, book_id=None, month=None,
             coverage, expected = 1, 1
             missing = [wanted_book] if wanted_book in [int(b) for b in item.get("missing") or []] else []
             unopened = [wanted_book] if wanted_book in [int(b) for b in item.get("unopened") or []] else []
+            m_count = scoped_month_counts.get(m_code, 0)
         else:
             opening = _money(item.get("opening"))
             debit = _money(item.get("debit"))
@@ -2229,14 +2262,14 @@ def _ledger_line_view(model, *, book_id=None, month=None,
             expected = int(item.get("expected") or 0)
             missing = [int(b) for b in item.get("missing") or []]
             unopened = [int(b) for b in item.get("unopened") or []]
+            m_count = int(item.get("count") or 0)
         period_rows.append({
-            "month": _text(item.get("month")),
+            "month": m_code,
             "opening": opening,
             "debit": debit,
             "credit": credit,
             "closing": closing,
-            "count": int(item.get("count") or 0),
-            # complete=False = 这一期的合计**不完整**（有账套缺期初锚点或未启用）
+            "count": m_count,
             "complete": complete,
             "coverage": coverage,
             "expected": expected,
@@ -2248,16 +2281,18 @@ def _ledger_line_view(model, *, book_id=None, month=None,
     summary = ledger.get("summary") or {}
     issues = list(ledger.get("issues") or [])
     issue_count = int(summary.get("issues") or 0)
-    if wanted_book:
-        # 单账套视图只报**这一本账**的链异常：别的账套缺锚点是合计口径的事，
-        # 不该把「只看这一本」的结论判成断链（F75）。
-        #
-        # **合计类异常（没有 book_id）也必须排除**：它们说的是「各账套加总
-        # 对不上」，不是这一本账的断点；把它算进来会出现
-        # chain_ok=false + 一条跟本账无关的 issue（收口核验 D3）。
-        issues = [issue for issue in issues
-                  if issue.get("book_id") == wanted_book]
+    if wanted_book or wanted_month:
+        if wanted_book:
+            issues = [issue for issue in issues if issue.get("book_id") == wanted_book]
+        if wanted_month:
+            issues = [issue for issue in issues
+                      if not issue.get("month") or _text(issue.get("month")) == wanted_month]
         complete_all = bool(period_rows) and all(row["complete"] for row in period_rows)
+        scope_bridges = [
+            b for b in (ledger.get("bridges") or [])
+            if (not wanted_book or int(b.get("book_id") or 0) == wanted_book)
+            and (not wanted_month or _text(b.get("month")) == wanted_month)
+        ]
         summary = {
             "chain_ok": complete_all and not issues,
             "issue_count": len(issues),
@@ -2265,16 +2300,16 @@ def _ledger_line_view(model, *, book_id=None, month=None,
             "closing": period_rows[-1]["closing"] if period_rows else None,
             "debit": money(sum(cents(row["debit"]) or 0 for row in period_rows)) if complete_all else None,
             "credit": money(sum(cents(row["credit"]) or 0 for row in period_rows)) if complete_all else None,
-            "scope_opening": money(sum(int(b.get("amount_cents") or 0)
-                                       for b in ledger.get("bridges") or []
-                                       if int(b.get("book_id") or 0) == wanted_book)),
-            "entry_count": int(summary.get("entry_count") or 0),
+            "scope_opening": money(sum(int(b.get("amount_cents") or 0) for b in scope_bridges)),
+            "entry_count": scoped_entry_count,
             "from_month": period_rows[0]["month"] if period_rows else None,
             "to_month": period_rows[-1]["month"] if period_rows else None,
         }
         issue_count = len(issues)
     return {
         "card": {"id": card.get("id"), "name": _text(card.get("name")),
+                 "bank_name": _text(card.get("bank_name")),
+                 "account_no": _text(card.get("account_no") or card.get("last4")),
                  "currency": _text(card.get("currency")) or "CNY"},
         # **银行侧有没有东西** —— 这张卡还没上传对账单时它是 False。
         # 不给这个标志，AI 会把「账面侧读到了」当成「两边对过了」。
@@ -4347,46 +4382,33 @@ def workspace(card_id: int, ctx: Ctx = Depends(ctx_dep)):
     return _live_workspace(ctx, card_id)
 
 def fund_line(card_id: int, month: str = None, page: int = 1,
-              page_size: int = LINE_PAGE_DEFAULT, ctx: Ctx = Depends(ctx_dep)):
-    """银行侧连续资金线（只读）。
-
-    **只读**：不改归属、不落核对、不制证。给 AI 对账用的就是这一段。
-
-    ``month`` 用 ``2026-08`` 这样的月份；不传就是整条已导入的资金线。
-
-    **账面侧不要在这里找** —— 账面侧是另一条线（``/ledger-line``），
-    银行侧与账面侧**不能直接相减**：两边的期间范围与口径都不同。
-    """
+              page_size: int = LINE_PAGE_DEFAULT, ctx: Ctx = Depends(ctx_dep),
+              *, order: str = "asc", keyword: str = None, direction: str = None,
+              min_amount=None, max_amount=None):
+    """银行侧连续资金线（只读）。"""
     _require_caps()
     model = _live_workspace(ctx, card_id, with_ledger=False)
     if model.get("empty"):
         _fail("这张卡还没有银行流水可读。")
-    return _fund_line_view(model, month=month, page=page, page_size=page_size)
+    return _fund_line_view(
+        model, month=month, page=page, page_size=page_size, order=order,
+        keyword=keyword, direction=direction,
+        min_amount=min_amount, max_amount=max_amount)
 
 def ledger_line(card_id: int, book_id: int = None, month: str = None,
-                page: int = 1, page_size: int = LINE_PAGE_DEFAULT, ctx: Ctx = Depends(ctx_dep)):
-    """账面侧资金线（只读）。
-
-    ``book_id`` 不传就是**全部成员账套**（各账套的加总），传了就是只看
-    那一本账。``month`` 用 ``2026-08`` 这样的期间。
-
-    **期初来自宿主账簿引擎**，不从零滚 —— 某本账在启用期间之前没有数据，
-    它显示的是宿主给的**账套期初接入**（``bridges``），不是银行支出。
-
-    **没有对账单也读得到**：账面侧取的是**账上那一本**，与银行原件无关 ——
-    没有对账单时，期间来自各成员账套自己的会计期间，银行侧空着。
-    """
+                page: int = 1, page_size: int = LINE_PAGE_DEFAULT, ctx: Ctx = Depends(ctx_dep),
+                *, reconciled: bool = None, posted: bool = None, direction: str = None):
+    """账面侧资金线（只读）。"""
     _require_caps()
     model = _live_workspace(ctx, card_id, only_book=book_id, book_only=True)
     if model.get("empty"):
         if model.get("members"):
-            # 账套登记了、期间却一本都读不到（归档会话过期、没权限）——
-            # 话说准，别让人去重登记。
             _fail("这张卡的成员账套读不到会计期间（可能已归档或没有权限），"
                   "账面明细暂时读不出来。")
         _fail("这张卡还没有可读的账面明细 —— 先在「成员账套」里登记账套与科目。")
-    return _ledger_line_view(model, book_id=book_id, month=month,
-                             page=page, page_size=page_size)
+    return _ledger_line_view(
+        model, book_id=book_id, month=month, page=page, page_size=page_size,
+        reconciled_filter=reconciled, posted_filter=posted, direction=direction)
 
 def voucher_links(card_id: int, month: str = None, book_id: int = None,
                   tx_id: str = None, voucher_id: int = None,
@@ -4878,16 +4900,24 @@ def _top_up(ctx: Ctx, card_id: int, payload: dict, model: dict):
     return {"id": group_id, "ok": True, "group": _group_view(updated)}
 
 def revoke(card_id: int, group_id: int, ctx: Ctx = Depends(ctx_dep)):
-    # **卡是私有的**（2.4.0 起）：核对组表是账套表 —— 能访问那本账的人
-    # 本来就能找到别人的核对组并撤掉它。不加这一道，撤销就成了跨账号的
-    # 写操作。
     _card(ctx, card_id)
-    records = _recon_rows(ctx, card_id, _books(ctx))
-    header = next((r for r in records if r["kind"] == "GROUP" and r["id"] == int(group_id)), None)
+    books = _books(ctx)
+    # 跨账套精准按 id / group_key 查 2 行，替代全表扫描整张 sharedcard_recon。
+    found_group = _read_across(
+        ctx, RECON_TABLE, books=books,
+        where={"card_id": int(card_id), "kind": "GROUP", "id": int(group_id)},
+    )
+    header = found_group[0] if found_group else None
     if not header:
         _fail("此核对组已撤销或不存在。", 409)
-    history = next((r for r in records if r["kind"] == "HISTORY"
-                    and r.get("group_key") == header.get("group_key")), None)
+    history = None
+    if header.get("group_key"):
+        found_hist = _read_across(
+            ctx, RECON_TABLE, books=books,
+            where={"card_id": int(card_id), "kind": "HISTORY",
+                   "group_key": header["group_key"]},
+        )
+        history = found_hist[0] if found_hist else None
     ctx.data.delete(RECON_TABLE, header["id"], book_id=header["book_id"])
     ctx.audit_write("sharedcard_group_revoked")
     revoked = None

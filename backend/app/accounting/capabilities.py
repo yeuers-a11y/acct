@@ -227,16 +227,22 @@ def detail_ledger_read(db, user, book_id: int, subject_codes: list[str],
             .order_by(Subject.code)
         ).all()
     by_code = {item.code: item for item in subjects}
-    # **一个引擎算到底**：逐个科目重建引擎，期初聚合就白算 N 遍。
+    # **一个引擎算到底 + 先一次性预热全部目标科目的发生额**：
+    # 避免 detail_ledger 逐科目调用 eng.compute([target.id]) 触发 N 次独立 SQL 聚合。
     eng = LedgerEngine.for_ledger(db, book.id, bool(include_unposted))
-    out = []
+    resolved_targets: list[tuple[str, Subject | None]] = []
     for code in codes:
         target = by_code.get(code)
         if target is None:
-            # 前缀匹配：登记的是父科目（1002），实际记在明细上（100203）。
             children = [item for item in subjects if item.code.startswith(code)]
             target = min(children, key=lambda item: (len(item.code), item.code)) \
                 if children else None
+        resolved_targets.append((code, target))
+    target_ids = [t.id for _c, t in resolved_targets if t is not None]
+    if len(target_ids) > 1:
+        eng.compute(target_ids, to_period.ord)
+    out = []
+    for code, target in resolved_targets:
         if target is None:
             out.append({"code": code, "ok": False,
                         "error": "这本账 %s 年的科目表里没有科目 %s" % (year, code)})

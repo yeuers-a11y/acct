@@ -155,6 +155,7 @@ def find_period_by_code(db: Session, book_id: int, code: str) -> Period:
     """
     code = (code or "").strip()
     year, month = _split_period_code(code)
+    norm = f"{year:04d}-{month:02d}"
     period = db.scalar(
         select(Period).where(
             Period.book_id == book_id,
@@ -164,18 +165,24 @@ def find_period_by_code(db: Session, book_id: int, code: str) -> Period:
     )
     if period is not None:
         return period
-    periods = all_periods(db, book_id)
-    if not periods:
+    first = db.scalar(
+        select(Period).where(Period.book_id == book_id)
+        .order_by(Period.ord.asc()).limit(1)
+    )
+    if first is None:
         raise McpPeriodError(
-            f"账套还没有任何会计期间，无法定位 {code}")
-    first, last = periods[0], periods[-1]
-    if code < first.code:
+            f"账套还没有任何会计期间，无法定位 {norm}")
+    last = db.scalar(
+        select(Period).where(Period.book_id == book_id)
+        .order_by(Period.ord.desc()).limit(1)
+    ) or first
+    if norm < first.code:
         raise McpPeriodError(
-            f"该账套从 {first.code} 起才有会计期间，{code} 在启用之前")
-    if code > last.code:
+            f"该账套从 {first.code} 起才有会计期间，{norm} 在启用之前")
+    if norm > last.code:
         raise McpPeriodError(
-            f"该账套的最后一个会计期间是 {last.code}，{code} 还没有到")
-    raise McpPeriodError(f"期间 {code} 不在该账套的会计期间范围内")
+            f"该账套的最后一个会计期间是 {last.code}，{norm} 还没有到")
+    raise McpPeriodError(f"期间 {norm} 不在该账套的会计期间范围内")
 
 
 def _split_period_code(code: str) -> tuple[int, int]:
@@ -202,19 +209,19 @@ def current_period(db: Session, book_id: int) -> Optional[Period]:
     （账套刚建好、还没记第一张凭证时，agent 问「现在到哪个月了」，
     答「最后一个月」比答「没有」有用）。
     """
-    period_id = db.scalar(
-        select(Voucher.period_id)
-        .join(Period, Period.id == Voucher.period_id)
+    period = db.scalar(
+        select(Period)
+        .join(Voucher, Period.id == Voucher.period_id)
         .where(Voucher.book_id == book_id)
         .order_by(Period.ord.desc())
         .limit(1)
     )
-    if period_id is not None:
-        period = db.get(Period, period_id)
-        if period is not None:
-            return period
-    periods = all_periods(db, book_id)
-    return periods[-1] if periods else None
+    if period is not None:
+        return period
+    return db.scalar(
+        select(Period).where(Period.book_id == book_id)
+        .order_by(Period.ord.desc()).limit(1)
+    )
 
 
 def latest_closed_period(db: Session, book_id: int) -> Optional[Period]:
@@ -275,10 +282,11 @@ def check_enum(value: Optional[str], allowed: tuple[str, ...], param: str) -> st
     from app.mcp.errors import McpBadRequest
 
     text = (value or "").strip().lower()
-    if text not in allowed:
+    canonical = {item.lower(): item for item in allowed}
+    if text not in canonical:
         raise McpBadRequest(
             f"{param} 只支持 {'、'.join(allowed)}；收到的是 {value!r}。")
-    return text
+    return canonical[text]
 
 
 def clamp_page_size(page_size: Optional[int]) -> int:
@@ -382,11 +390,20 @@ def iso(value) -> Optional[str]:
 
 
 def parse_date(value: Optional[str]) -> Optional[date]:
-    """``YYYY-MM-DD`` → date。解析不了就抛 400。"""
+    """``YYYY-MM-DD``（或合法 ISO 日期时间）→ date。解析不了或含脏后缀就抛 400。"""
     if value in (None, ""):
         return None
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    raw = str(value).strip()
     try:
-        return date.fromisoformat(str(value).strip()[:10])
+        if len(raw) == 10:
+            return date.fromisoformat(raw)
+        if "T" in raw or " " in raw:
+            return datetime.fromisoformat(raw.replace("Z", "+00:00")).date()
+        raise ValueError("unexpected trailing characters")
     except (TypeError, ValueError):
         raise McpPeriodError(f"日期 {value!r} 不是 YYYY-MM-DD 格式")
 

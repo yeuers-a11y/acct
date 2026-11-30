@@ -491,7 +491,7 @@ def test_search_vouchers输出非空aux_ref(client, book, subjects, admin_user, 
         remark="辅核查证", commit=True,
     )
     status, res = call_tool(client, proposal_token, "search_vouchers", {
-        "book_id": book.id, "from_period": "2026-03", "to_period": "2026-03",
+        "book_id": book.id, "period_code": "2026-03",
         "include_entries": True,
     })
     assert status == 200, status

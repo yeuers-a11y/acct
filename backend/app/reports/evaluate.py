@@ -144,10 +144,9 @@ class ReportContext:
         # 「本年」起点：账套第一年从启用月开始，之后每年从 1 月开始。
         # ord 跨年度连续，所以这里不能直接拿 start_month 当第 N 年的年初。
         self.start_ord = year_start_ord(book.start_year, period.year, book.start_month)
-        # 口径契约见模块 docstring。两个引擎都是**只读**的（引擎实例内记忆化，
-        # 写后必须换实例），所以同一次求值里共用一个实例、把查询次数压到常数。
-        self.eng = LedgerEngine.for_ledger(db, book.id, include_unposted)
-        self.eng_pf = LedgerEngine.for_report(db, book.id, include_unposted)
+        # 懒加载两个只读账簿引擎：资产负债表通常不碰 eng_pf，按需构造省 2 次版本查询。
+        self._eng: Optional[LedgerEngine] = None
+        self._eng_pf: Optional[LedgerEngine] = None
         # 公式里 ``科目()`` 只认**编码**，而编码在每个年度各有一份科目表。
         # 所以这里必须圈定**这张报表所属期间的那个年度** ——
         # 否则 2026 和 2027 的「1002」会挤进同一个字典，
@@ -172,6 +171,26 @@ class ReportContext:
         # 其中一个（见 resolve_period）。
         self._known_periods_cache: Optional[dict[tuple[int, int], Period]] = None
         self._load_formulas()
+
+    @property
+    def eng(self) -> LedgerEngine:
+        if self._eng is None:
+            self._eng = LedgerEngine.for_ledger(self.db, self.book.id, self.include_unposted)
+        return self._eng
+
+    @eng.setter
+    def eng(self, value: LedgerEngine) -> None:
+        self._eng = value
+
+    @property
+    def eng_pf(self) -> LedgerEngine:
+        if self._eng_pf is None:
+            self._eng_pf = LedgerEngine.for_report(self.db, self.book.id, self.include_unposted)
+        return self._eng_pf
+
+    @eng_pf.setter
+    def eng_pf(self, value: LedgerEngine) -> None:
+        self._eng_pf = value
 
     # -- 科目范围（末级 / 整棵子树）--
 
@@ -316,25 +335,6 @@ class ReportContext:
         else:
             raise FormulaError(f"无法识别的期间: {expr}")
         return self._period_literal(year, month, expr)
-
-    # -- 账簿原语 --
-    def opening(self, sid, period):
-        return self.eng.figures(sid, period.ord).opening
-
-    def debit_cum(self, sid, period):
-        return self.eng.figures(sid, period.ord).dr_cum
-
-    def credit_cum(self, sid, period):
-        return self.eng.figures(sid, period.ord).cr_cum
-
-    def closing(self, sid, period):
-        return self.eng.figures(sid, period.ord).closing
-
-    def period_dr(self, sid, period):
-        return self.eng.figures(sid, period.ord).period_dr
-
-    def period_cr(self, sid, period):
-        return self.eng.figures(sid, period.ord).period_cr
 
     def _period_net(self, sid, period) -> Decimal:
         f = self.eng.figures(sid, period.ord)
@@ -523,25 +523,33 @@ def evaluate(
     book: Book,
     period: Period,
     include_unposted: bool = False,
+    *,
+    template_data: Optional[tuple[list[ReportRow], list[ReportCol], list[ReportCell]]] = None,
+    out_ctx: Optional[list[ReportContext]] = None,
 ) -> dict:
-    rows = list(
-        db.scalars(
-            select(ReportRow).where(ReportRow.template_id == template_id).order_by(ReportRow.row_no)
-        ).all()
-    )
-    cols = list(
-        db.scalars(
-            select(ReportCol).where(ReportCol.template_id == template_id).order_by(ReportCol.col_no)
-        ).all()
-    )
-    cells = list(
-        db.scalars(select(ReportCell).where(ReportCell.template_id == template_id)).all()
-    )
+    if template_data is not None:
+        rows, cols, cells = template_data
+    else:
+        rows = list(
+            db.scalars(
+                select(ReportRow).where(ReportRow.template_id == template_id).order_by(ReportRow.row_no)
+            ).all()
+        )
+        cols = list(
+            db.scalars(
+                select(ReportCol).where(ReportCol.template_id == template_id).order_by(ReportCol.col_no)
+            ).all()
+        )
+        cells = list(
+            db.scalars(select(ReportCell).where(ReportCell.template_id == template_id)).all()
+        )
     formulas = {(c.row_no, c.col_no): c.formula for c in cells}
 
     ctx = EvalContext(db, book, period, formulas, include_unposted,
                       template_rows={r.row_no for r in rows},
                       template_cols={c.col_no for c in cols})
+    if out_ctx is not None:
+        out_ctx.append(ctx)
     evaluator = Evaluator(ctx)
 
     grid, errors = [], []
@@ -556,18 +564,13 @@ def evaluate(
                 row_values.append({**base, "value": None, "formula": "", "error": ""})
                 continue
             try:
-                # 优先复用本轮求值里已经算过的这一格（见 ReportContext.memoized_cell）：
-                # 值必然相同，省掉的是整棵 AST 的重走。没算过就照旧自己跑，
-                # 报错归属保持原样。
+                # 优先复用本轮求值里已经算过的这一格；算完后同步写入 _cells，
+                # 让后面的合计行/校验行直接命中缓存，免去约一半单元格重复解析求值。
                 value = ctx.memoized_cell(r.row_no, c.col_no)
                 if value is None:
                     value = evaluator.run(src)
-                # **报表对外的数值形态在这里定死**（审计 §3.26）。
-                # 页面、打印预览、Excel 导出、MCP 全部读这同一个输出，
-                # 所以「两位小数」只需要在这里定一次（§4.5：同一个量只允许
-                # 一个权威实现）—— 以前是各通道各舍入一次，屏幕给「0.33」、
-                # 导出给「0.3333333333333333333333333333」，对不上且无提示。
-                # 舍入规则见 app/core/money.py（与 MCP 通道共用同一份）。
+                    if isinstance(value, Decimal):
+                        ctx._cells[(r.row_no, c.col_no)] = value
                 row_values.append({**base, "value": money_str_or_text(value),
                                    "formula": src, "error": ""})
             except FormulaError as e:

@@ -39,9 +39,9 @@ from sqlalchemy import func, or_, select
 
 from app.accounting.years import subjects_of
 from app.core.config import settings
-from app.core.money import money_str_or_text
+from app.core.money import MONEY_ROUNDING, money_str_or_text
 from app.ledger.engine import LedgerEngine
-from app.models import Period, ReportTemplate, Subject, Voucher
+from app.models import Period, ReportCell, ReportCol, ReportRow, ReportTemplate, Subject, Voucher
 from app.mcp.caliber import (
     CATEGORY_CN,
     McpPeriodError,
@@ -53,7 +53,15 @@ from app.mcp.caliber import (
     orient,
     resolve_year,
 )
-from app.mcp.coverage import coverage_note, voucher_coverage
+from app.mcp.coverage import (
+    COMPLETENESS_FULL,
+    COMPLETENESS_NONE,
+    COMPLETENESS_PARTIAL,
+    POSTING_BOTH,
+    POSTING_POSTED_ONLY,
+    coverage_note,
+    voucher_coverage,
+)
 from app.mcp.errors import McpBadRequest, McpError, McpNotFoundError
 from app.mcp.schemas import (
     IncomeExpenseTrendResult,
@@ -236,35 +244,96 @@ def _split_totals(subjects: list[Subject],
 
 
 def _change_pct(current: Decimal, base: Decimal) -> Optional[str]:
-    """同比变化百分比。**用 Decimal 算** —— 浮点会算出 13.999999999999998
-    这种数，agent 念出来就是错的。基数是 0 时无解（返回 None，由调用方在
-    ``notes`` 里说明）。"""
-    if base == 0:
+    """同比变化百分比（显式 BANKER 舍入）。基数 <= 0 时返回 None 避免符号反转误导。"""
+    if base <= 0:
         return None
-    value = ((current - base) / base * Decimal(100)).quantize(Decimal("0.01"))
+    value = ((current - base) / base * Decimal(100)).quantize(
+        Decimal("0.01"), rounding=MONEY_ROUNDING)
     return f"{value:f}"
 
 
-def _last_data_month(db, book_id: int, year: int,
-                     include_unposted: bool) -> Optional[int]:
-    """这个年度**有数到哪个月**（月份号 1~12）；一年一张凭证都没有时是 None。
-
-    **为什么同比要它。** 本年只有 1~9 月有数、上一年 12 个月都有数时，拿整年
-    比整年是「9 个月比 12 个月」—— 得到的百分比看着精确，比的却不是同一件事
-    （评估报告 P1-5）。所以同比只比**同月区间**。
-
-    **口径跟着取数口径走**：默认**已记账与未记账都数**（未记账的那几个月也算
-    「有数」）；只有 ``include_unposted=false`` 时才只数已记账凭证。
-    """
-    stmt = (
-        select(func.max(Period.month))
-        .join(Voucher, Voucher.period_id == Period.id)
-        .where(Voucher.book_id == book_id, Period.year == year)
+def _span_codes(periods: list[Period]) -> str:
+    """把一组期间格式化成区间标签：连续月份写成 start~end，不连续时列出各期编码。"""
+    if not periods:
+        return ""
+    if len(periods) == 1:
+        return f"{periods[0].code}~{periods[0].code}"
+    contiguous = all(
+        periods[i].ord == periods[i - 1].ord + 1 for i in range(1, len(periods))
     )
-    if not include_unposted:
-        stmt = stmt.where(Voucher.status == "POSTED")
-    month = db.scalar(stmt)
-    return int(month) if month is not None else None
+    if contiguous:
+        return f"{periods[0].code}~{periods[-1].code}"
+    return ",".join(p.code for p in periods)
+
+
+def _year_period_voucher_stats(
+    db, book_id: int, periods: list[Period], include_unposted: bool
+) -> tuple[dict[str, Any], dict[int, int], Optional[int]]:
+    """单条 SQL 同时算出年度覆盖度、每期凭证数与最后有数月份（替代 3 次独立扫描）。"""
+    if not periods:
+        return {
+            "posting": POSTING_BOTH if include_unposted else POSTING_POSTED_ONLY,
+            "posted_vouchers": 0,
+            "unposted_vouchers": 0,
+            "excluded_unposted_vouchers": 0,
+            "excluded_posted_vouchers": 0,
+            "periods_with_data": 0,
+            "periods_total": 0,
+            "completeness": COMPLETENESS_NONE,
+        }, {}, None
+
+    period_ids = [p.id for p in periods]
+    month_of = {p.id: p.month for p in periods}
+    rows = db.execute(
+        select(
+            Voucher.period_id,
+            func.count(Voucher.id).filter(Voucher.status == "POSTED"),
+            func.count(Voucher.id).filter(Voucher.status != "POSTED"),
+        )
+        .where(Voucher.book_id == book_id, Voucher.period_id.in_(period_ids))
+        .group_by(Voucher.period_id)
+    ).all()
+
+    posted = 0
+    unposted = 0
+    periods_with_data = 0
+    per_period_in_scope: dict[int, int] = {}
+    last_month: Optional[int] = None
+    for pid, p_cnt, u_cnt in rows:
+        p_cnt = int(p_cnt or 0)
+        u_cnt = int(u_cnt or 0)
+        if p_cnt + u_cnt > 0:
+            periods_with_data += 1
+        posted += p_cnt
+        unposted += u_cnt
+        in_scope = (p_cnt + u_cnt) if include_unposted else p_cnt
+        per_period_in_scope[pid] = in_scope
+        if in_scope > 0:
+            m = month_of.get(pid)
+            if m is not None and (last_month is None or m > last_month):
+                last_month = m
+
+    in_scope_posted = posted
+    in_scope_unposted = unposted if include_unposted else 0
+    excluded_unposted = 0 if include_unposted else unposted
+    if posted + unposted == 0:
+        completeness = COMPLETENESS_NONE
+    elif excluded_unposted > 0:
+        completeness = COMPLETENESS_PARTIAL
+    else:
+        completeness = COMPLETENESS_FULL
+
+    coverage = {
+        "posting": POSTING_BOTH if include_unposted else POSTING_POSTED_ONLY,
+        "posted_vouchers": in_scope_posted,
+        "unposted_vouchers": in_scope_unposted,
+        "excluded_unposted_vouchers": excluded_unposted,
+        "excluded_posted_vouchers": 0,
+        "periods_with_data": periods_with_data,
+        "periods_total": len(periods),
+        "completeness": completeness,
+    }
+    return coverage, per_period_in_scope, last_month
 
 
 # --------------------------------------------------------------------- 工具 8
@@ -354,15 +423,15 @@ def _trend_one_book(tc, book_id: int, year: int, gran: str,
 
     锚点（``member=False``）保持原来的行为：没有期间直接报参数错误。
     """
-    periods = [p for p in all_periods(tc.db, book_id) if p.year == year]
+    every = all_periods(tc.db, book_id)
+    periods = [p for p in every if p.year == year]
     if not periods:
-        every = all_periods(tc.db, book_id)
         span = (f"{every[0].code} ~ {every[-1].code}" if every else "（该账套还没有会计期间）")
         message = f"该账套没有 {year} 年的会计期间（现有期间：{span}）"
         if not member:
             raise McpBadRequest(message)
-        return {"status": "NO_PERIOD", "series": [], "yoy": None, "yoy_basis": None,
-                "coverage": None, "year": year,
+        return {"status": "NO_PERIOD", "series": [], "totals": None, "yoy": None,
+                "yoy_basis": None, "coverage": None, "year": year,
                 "notes": [f"该账套没有 {year} 年的会计期间（现有期间：{span}）—— "
                           "这一年的收支是**未知**，不是 0。"],
                 "error": {"code": "no_period", "message": message}}
@@ -371,24 +440,22 @@ def _trend_one_book(tc, book_id: int, year: int, gran: str,
     if member and not subjects and not _pl_subjects(tc.db, book_id, year, None):
         message = (f"该账套 {year} 年的科目表里没有可参与损益汇总的末级科目"
                    "（年度初始化可能还没做完）")
-        return {"status": "NO_CHART", "series": [], "yoy": None, "yoy_basis": None,
-                "coverage": None, "year": year,
+        return {"status": "NO_CHART", "series": [], "totals": None, "yoy": None,
+                "yoy_basis": None, "coverage": None, "year": year,
                 "notes": [f"{message} —— 这一年的收支是**未知**，不是 0。"],
                 "error": {"code": "no_chart", "message": message}}
 
-    coverage = voucher_coverage(tc.db, book_id, periods,
-                                 include_unposted=include_unposted)
+    # 单次聚合同时拿到年度 coverage、每期凭证数与最后有数月份。
+    coverage, per_period_vouchers, last_month = _year_period_voucher_stats(
+        tc.db, book_id, periods, include_unposted)
     cov_note = coverage_note(coverage)
 
-    # **口径定义放在工具描述里，不在这里复读** —— 这几条每次调用都一模一样，
-    # 而描述只在连接时进一次上下文（2026-11-18 瘦身）。
     notes = [
         "本次口径：%s；金额单位元、两位小数，负数是红字（冲销）。" % (
             "已记账与未记账都统计" if include_unposted
             else "只统计**已记账**（POSTED）凭证"),
     ]
     if cov_note:
-        # **放在最前面**：零值的解释比零值本身更重要。
         notes.insert(0, cov_note)
     if not subjects:
         unfiltered = _pl_subjects(tc.db, book_id, year, None)
@@ -401,72 +468,65 @@ def _trend_one_book(tc, book_id: int, year: int, gran: str,
         else:
             notes.append(
                 f"该账套 {year} 年的科目表里没有可参与损益汇总的末级科目，返回的数全为 0。")
-    if coverage["completeness"] == "NONE":
-        notes.insert(
-            1, f"{year} 年这个区间里一张凭证都没有（连未记账的也没有）—— "
-               f"下面的 0 是「没有业务」，不是「算错了」。")
 
     series: list[dict[str, Any]] = []
     any_nonzero = False
+    empty_year = coverage["completeness"] == "NONE"
 
-    # **报表口径**：排除结转凭证。与 ``for_ledger`` 的差额恰是结转凭证金额。
-    # 引擎是只读的（实例内记忆化），本模块一次调用只建一个。
+    # 仅查询本年窗口并按期间分组，1 次遍历算出所有月份、所有分桶与年度合计（不再 14× 调用）。
     eng = LedgerEngine.for_report(tc.db, book_id, include_unposted)
     ids = [s.id for s in subjects]
+    by_period = (
+        eng.range_movements_by_period(ids, periods[0].ord, periods[-1].ord)
+        if (ids and not empty_year) else {}
+    )
+    monthly_cur: dict[int, tuple[Decimal, Decimal]] = {}
+    for p in periods:
+        pmoves = by_period.get(p.ord)
+        monthly_cur[p.month] = _split_totals(subjects, pmoves) if pmoves else (ZERO, ZERO)
 
-    if ids:
-        # 先把整年的发生额算出来 —— 它覆盖的区间最大，引擎的聚合缓存命中它
-        # 之后，各桶的那几次调用就不用再发 SQL 了。
-        eng.range_movements(ids, periods[0].ord, periods[-1].ord)
-
+    total_income = ZERO
+    total_expense = ZERO
     for label, bucket in _buckets(periods, gran):
-        # 没有可汇总的科目时也要把这一段列出来（全 0）——
-        # 空序列会让 agent 以为「这个月不存在」，而不是「这个月没有发生额」。
-        moves = eng.range_movements(ids, bucket[0].ord, bucket[-1].ord) if ids else {}
-        income, expense = _split_totals(subjects, moves)
+        income = sum((monthly_cur[p.month][0] for p in bucket), ZERO)
+        expense = sum((monthly_cur[p.month][1] for p in bucket), ZERO)
+        has_v = any(per_period_vouchers.get(p.id, 0) > 0 for p in bucket)
+        total_income += income
+        total_expense += expense
         series.append({
             "period": label,
             "income": money_str(income),
             "expense": money_str(expense),
             "net": money_str(income - expense),
+            "has_vouchers": has_v,
         })
         if income != ZERO or expense != ZERO:
             any_nonzero = True
 
-    # **有凭证、收支却全 0**：只做余额类/往来类调整的账就是这样（实测：
-    # 一本 28 张调账凭证的账，series 12 期全 0）。没有这句，agent 会把
-    # 「收支全 0」读成「账没记」。
-    #
-    # **这段必须在 series 算完之后**：``any_nonzero`` 是上面那个循环里攒的。
-    if coverage["completeness"] != "NONE" and subjects and not any_nonzero:
+    totals = {
+        "income": money_str(total_income),
+        "expense": money_str(total_expense),
+        "net": money_str(total_income - total_expense),
+    }
+
+    if not empty_year and subjects and not any_nonzero:
         notes.append(
             f"{year} 年这个区间里有 {coverage['posted_vouchers']} 张已记账、"
             f"{coverage['unposted_vouchers']} 张未记账凭证，但**没有一笔落在损益科目上**"
             "（只做余额类/往来类调整的账就是这样）—— 收支全 0 是业务构成如此，"
             "不是账没记。")
 
-    # 同比：与**上一年同月区间**比。上一年用**它自己那一年的科目表** ——
-    # 科目 id 跨年不通用，拿本年的 id 去查上年的分录只会静默返回 0。
-    #
-    # **为什么只比同月区间**（评估报告 P1-5）：本年只有 1~9 月有数、上一年
-    # 12 个月都有数时，拿整年比整年是「9 个月比 12 个月」—— 得到的
-    # 「同比 -58.61%」会被直接写进汇报，而它比的不是同一件事。所以同比比的是
-    # **本年有数的那几个月 vs 上一年同样的那几个月**；上一年缺月份时，
-    # 只比两年都有的月份（宁可少比，也不要拿不等长的两段凑一个百分比）。
     yoy: Optional[dict[str, Any]] = None
     yoy_basis: Optional[str] = None
     prev_year = year - 1
-    prev_periods = [p for p in all_periods(tc.db, book_id) if p.year == prev_year]
-    prev_subjects = _pl_subjects(tc.db, book_id, prev_year, categories)
-    last_month = _last_data_month(tc.db, book_id, year, include_unposted)
+    prev_periods = [p for p in every if p.year == prev_year]
+    prev_subjects = _pl_subjects(tc.db, book_id, prev_year, categories) if prev_periods else []
     cur_months = {p.month for p in periods
                   if last_month is None or p.month <= last_month}
     common = sorted(cur_months & {p.month for p in prev_periods})
     if not prev_periods:
         notes.append(f"上一年（{prev_year}）在本账套没有会计期间，无法计算同比。")
     elif not prev_subjects:
-        # **类别过滤可能把上一年排空** —— 那是调用方自己传的选择，不是
-        # 「上一年没有科目表」（那句假事实会被 agent 直接念给会计）。
         if categories and _pl_subjects(tc.db, book_id, prev_year, None):
             labels = "、".join(str(c) for c in categories)
             notes.append(
@@ -481,55 +541,60 @@ def _trend_one_book(tc, book_id: int, year: int, gran: str,
     else:
         cur_window = [p for p in periods if p.month in common]
         prev_window = [p for p in prev_periods if p.month in common]
-        yoy_basis = (f"{cur_window[0].code}~{cur_window[-1].code} vs "
-                     f"{prev_window[0].code}~{prev_window[-1].code}")
-        prev_ids = [s.id for s in prev_subjects]
-        prev_moves = eng.range_movements(
-            prev_ids, prev_window[0].ord, prev_window[-1].ord)
-        prev_income, prev_expense = _split_totals(prev_subjects, prev_moves)
-        # 本年**同一区间**的数：窗口外的月份不参与比较。
-        cur_ids = [s.id for s in subjects]
-        cur_moves = eng.range_movements(
-            cur_ids, cur_window[0].ord, cur_window[-1].ord)
-        cur_income, cur_expense = _split_totals(subjects, cur_moves)
-        if prev_income == 0 and prev_expense == 0:
-            notes.append(f"上一年（{prev_year}）没有损益发生额，无法计算同比。")
+        yoy_basis = f"{_span_codes(cur_window)} vs {_span_codes(prev_window)}"
+        if empty_year:
+            # 空年度直接跳过上一年聚合查询与草稿扫描，省去全套无效 DB 往返。
+            notes.append(
+                f"本年（{year}）整个区间里一张凭证都没有，与上一年比出来的"
+                "「同比 -100%」是把「账还没记」说成「收入归零」，"
+                "因此本年不返回同比数字。")
         else:
-            excluded = coverage["excluded_unposted_vouchers"]
-            # **「这一年还有未记账凭证」才是这条保护的判据**，不是「有被排除的
-            # 一侧」—— 默认口径下 excluded 恒为 0，只按它判的话整段保护失效，
-            # 「本年只录了一张未记账的资产负债表凭证、损益一张没录」就会裸给
-            # 一个 -100%（把「账还没记」说成「收入归零」）。
-            drafts = coverage["unposted_vouchers"]
-            shaky = bool(excluded or drafts)
-            # 上一年（同比的**分母**）也在同一个 include_unposted 口径下算。
-            # 不说一句，agent 会把「由上年草稿算出来的基数」当成定稿数。
-            prev_drafts = (voucher_coverage(
-                tc.db, book_id, prev_window,
-                include_unposted=include_unposted)["unposted_vouchers"] or 0)
-            if prev_drafts:
-                notes.append(
-                    f"同比的**上一年基数**里也有 {prev_drafts} 张未记账凭证"
-                    "（已计入基数）—— 分母同样不是定稿数。")
-            suppressed = []
-            income_pct = _change_pct(cur_income, prev_income)
-            expense_pct = _change_pct(cur_expense, prev_expense)
-            # **本年整个区间一张凭证都没有**（连未记账的也没有）：拿一个空
-            # 区间与上一年比出来的 -100%，是把「账还没记」说成「收入归零」。
-            # 期间是**整年预建**的，所以「今年刚开始记」与「今年真没业务」
-            # 在这里长得一模一样 —— 这时最诚实的答案是「不给数字」。
-            empty_year = coverage["completeness"] == "NONE"
-            if empty_year:
-                income_pct = None
-                expense_pct = None
-                notes.append(
-                    f"本年（{year}）整个区间里一张凭证都没有，与上一年比出来的"
-                    "「同比 -100%」是把「账还没记」说成「收入归零」，"
-                    "因此本年不返回同比数字。")
+            # 严格按 common 月份求和（非连续月份不再误含中间缺口月）。
+            cur_income = sum((monthly_cur[m][0] for m in common), ZERO)
+            cur_expense = sum((monthly_cur[m][1] for m in common), ZERO)
+            prev_ids = [s.id for s in prev_subjects]
+            prev_by_period = eng.range_movements_by_period(
+                prev_ids, prev_window[0].ord, prev_window[-1].ord)
+            prev_income = ZERO
+            prev_expense = ZERO
+            for p in prev_window:
+                pmoves = prev_by_period.get(p.ord)
+                if pmoves:
+                    inc, exp = _split_totals(prev_subjects, pmoves)
+                    prev_income += inc
+                    prev_expense += exp
+
+            if prev_income == 0 and prev_expense == 0:
+                notes.append(f"上一年（{prev_year}）没有损益发生额，无法计算同比。")
             else:
-                # 按侧保护：某一侧在**同比区间内**为 0（上一年那一侧有数）、
-                # 而这一年还有未记账凭证时，那一侧的 -100% 是记账状态造成的
-                # 假象；另一侧仍可正常给同比。
+                excluded = coverage["excluded_unposted_vouchers"]
+                drafts = coverage["unposted_vouchers"]
+                shaky = bool(excluded or drafts)
+                # 单条 COUNT 查上一年同比窗口内的未记账草稿（无论 include_unposted 开关）。
+                prev_unposted = int(db_scalar := tc.db.scalar(
+                    select(func.count(Voucher.id)).where(
+                        Voucher.book_id == book_id,
+                        Voucher.period_id.in_([p.id for p in prev_window]),
+                        Voucher.status != "POSTED",
+                    )
+                ) or 0)
+                if prev_unposted:
+                    if include_unposted:
+                        notes.append(
+                            f"同比的**上一年基数**里也有 {prev_unposted} 张未记账凭证"
+                            "（已计入基数）—— 分母同样不是定稿数。")
+                    else:
+                        notes.append(
+                            f"上一年同月区间还有 {prev_unposted} 张未记账凭证未被纳入"
+                            "（本次只看已记账）—— 同比分母可能随上一年记账变化。")
+                suppressed: list[str] = []
+                neg_bases: list[str] = []
+                income_pct = _change_pct(cur_income, prev_income)
+                expense_pct = _change_pct(cur_expense, prev_expense)
+                if prev_income < 0:
+                    neg_bases.append("收入")
+                if prev_expense < 0:
+                    neg_bases.append("费用")
                 if shaky and cur_income == 0 and prev_income != 0:
                     income_pct = None
                     suppressed.append("收入")
@@ -538,8 +603,6 @@ def _trend_one_book(tc, book_id: int, year: int, gran: str,
                     suppressed.append("费用")
                 if suppressed:
                     side = "、".join(suppressed)
-                    # 说「同比区间内」不说「本年」：这两个数只算两年公共月份的
-                    # 那一段，账套启用月不是 1 月时，series 里是可能有数的。
                     if excluded:
                         notes.append(
                             f"{side}在同比区间内为 0，且该年还有 {excluded} 张未记账凭证"
@@ -553,31 +616,41 @@ def _trend_one_book(tc, book_id: int, year: int, gran: str,
                             f"此时的{side}「同比 -100%」有可能是记账状态造成的假象"
                             f"（损益还没录全），不一定是业务事实，"
                             f"因此不返回{side}同比数字。")
-            if income_pct is not None or expense_pct is not None:
-                # **百分比连基数一起给**：只有百分比，agent 无法判断
-                # -14.57% 是从 100 掉到 85，还是从 10000 掉到 8543。
-                yoy = {"income_change_pct": income_pct,
-                       "expense_change_pct": expense_pct,
-                       "income_current": money_str(cur_income),
-                       "income_previous": money_str(prev_income),
-                       "expense_current": money_str(cur_expense),
-                       "expense_previous": money_str(prev_expense)}
-            if income_pct is None and "收入" not in suppressed and not empty_year:
-                notes.append(f"上一年（{prev_year}）收入为 0，无法计算收入同比。")
-            if expense_pct is None and "费用" not in suppressed and not empty_year:
-                notes.append(f"上一年（{prev_year}）费用为 0，无法计算费用同比。")
+                if neg_bases:
+                    notes.append(
+                        f"上一年（{prev_year}）{'、'.join(neg_bases)}基数为负（红字/冲销），"
+                        "同比百分比会发生符号反转误导，因此百分比返回 null，请直接看绝对差额与基数。")
+                cur_net = cur_income - cur_expense
+                prev_net = prev_income - prev_expense
+                if income_pct is not None or expense_pct is not None or neg_bases:
+                    yoy = {
+                        "income_change_pct": income_pct,
+                        "expense_change_pct": expense_pct,
+                        "income_current": money_str(cur_income),
+                        "income_previous": money_str(prev_income),
+                        "income_delta": money_str(cur_income - prev_income),
+                        "expense_current": money_str(cur_expense),
+                        "expense_previous": money_str(prev_expense),
+                        "expense_delta": money_str(cur_expense - prev_expense),
+                        "net_current": money_str(cur_net),
+                        "net_previous": money_str(prev_net),
+                        "net_delta": money_str(cur_net - prev_net),
+                    }
+                if income_pct is None and "收入" not in suppressed and "收入" not in neg_bases:
+                    notes.append(f"上一年（{prev_year}）收入为 0，无法计算收入同比。")
+                if expense_pct is None and "费用" not in suppressed and "费用" not in neg_bases:
+                    notes.append(f"上一年（{prev_year}）费用为 0，无法计算费用同比。")
     if yoy_basis and yoy is not None:
         notes.append(
             f"同比只比**同月区间**：{yoy_basis} —— 不是拿有数的这几个月去比"
             "上一年整整一年。")
     elif yoy_basis:
-        # **没给数字时别再说「同比只比同月区间」** —— 那句话读起来像是一次
-        # 已经发生的比较，而 yoy 是 null。区间仍然给出来（它是本应比较的那段）。
         notes.append(
             f"本次**没有**给同比数字（原因见上），本应比较的区间是 {yoy_basis}。")
 
-    return {"status": "OK", "series": series, "yoy": yoy, "yoy_basis": yoy_basis,
-            "coverage": coverage, "notes": notes, "year": year, "error": None}
+    return {"status": "OK", "series": series, "totals": totals, "yoy": yoy,
+            "yoy_basis": yoy_basis, "coverage": coverage, "notes": notes,
+            "year": year, "error": None}
 
 
 @mcp_tool(name="income_expense_trend", description=TREND_DESCRIPTION)
@@ -660,7 +733,10 @@ def income_expense_trend(
     return envelope(IncomeExpenseTrendResult,
         caliber=TREND_CALIBER,
         notes=notes,
+        book_id=book.id,
+        book_name=book.name,
         year=year,
+        totals=anchor.get("totals"),
         series=anchor["series"],
         yoy=anchor["yoy"],
         yoy_basis=anchor["yoy_basis"],
@@ -757,25 +833,17 @@ def _pl_roots(db, book_id: int, year: int) -> list[Subject]:
 
 
 def _uncarried_profit(db, book_id: int, period: Period,
-                      include_unposted: bool) -> Decimal:
-    """期末**还没结转**的净损益（账簿口径：含结转凭证）。
-
-    **为什么要有它。** 账没做期末结转时，资产比负债和所有者权益多出正好
-    一份未结转的损益 —— 那**不是报表算错，是账还没关**。所以平衡校验的差额
-    恰好等于它时，不能当成报表缺陷（否则每本没结转的账都渲染不出报表）。
-
-    取**账簿口径**（``for_ledger``，含结转凭证）：结转过的损益科目余额是 0，
-    没结转的才留着一份余额 —— 这正是「有没有结转」的判据。
-
-    **符号。** 借贷相等的账里恒有：资产 − 负债与权益 = −（损益科目的**有符号**
-    余额之和）。收入类记贷方（有符号余额为负）、费用类记借方（为正），
-    整体取负之后正好是「净损益」。所以这里取有符号余额再取负 ——
-    取正数会把费用算成收入（收入 + 费用 ≠ 净损益），差额的判据就废了。
-    """
-    roots = _pl_roots(db, book_id, period.year)
+                      include_unposted: bool, *, eval_ctx=None) -> Decimal:
+    """期末**还没结转**的净损益（账簿口径：含结转凭证）。复用求值上下文的科目与引擎。"""
+    if eval_ctx is not None:
+        all_subs = list(eval_ctx.subjects.values())
+        profit_ids = {s.id for s in all_subs if s.category == "PROFIT"}
+        roots = [s for s in all_subs if s.id in profit_ids and s.parent_id not in profit_ids]
+    else:
+        roots = _pl_roots(db, book_id, period.year)
     if not roots:
         return ZERO
-    eng = LedgerEngine.for_ledger(db, book_id, include_unposted)
+    eng = eval_ctx.eng if eval_ctx is not None else LedgerEngine.for_ledger(db, book_id, include_unposted)
     figures = eng.compute([s.id for s in roots], period.ord)
     total = ZERO
     for s in roots:
@@ -799,26 +867,26 @@ def _net_profit_row(rows: list[dict]) -> Optional[dict]:
 
 
 def _profit_mismatch(db, book_id: int, period: Period, result: dict,
-                      include_unposted: bool) -> Optional[Decimal]:
-    """利润表「本年累计」的净利润 − 同口径（收支趋势）的净额。
-
-    **为什么要比。** 内置利润表按**固定科目编码**取数（5001/5051/…），
-    而收支趋势按**本科目表的损益类科目**汇总（``_pl_subjects``）。两者在
-    标准科目表上相等；在**非标准科目表**上不相等 —— 那说明这份利润表没有
-    覆盖本账的全部损益科目，净利润是错的（评估报告 P0-1 的验收 #2）。
-
-    **返回的是差额**（不是布尔）：差多少要一起报出去，光说「对不上」没有用。
-    """
+                      include_unposted: bool, *, eval_ctx=None,
+                      year_periods: Optional[list[Period]] = None) -> Optional[Decimal]:
+    """利润表「本年累计」的净利润 − 同口径（收支趋势）的净额。复用求值引擎避免二次全表扫描。"""
     row = _net_profit_row(result.get("rows") or [])
     if row is None:
         return None
-    subjects = _pl_subjects(db, book_id, period.year, None)
+    if eval_ctx is not None:
+        subjects = [
+            s for s in eval_ctx.subjects.values()
+            if s.is_leaf and s.category in PL_CATEGORIES
+        ]
+    else:
+        subjects = _pl_subjects(db, book_id, period.year, None)
     if not subjects:
         return None
-    year_periods = [p for p in all_periods(db, book_id) if p.year == period.year]
+    if year_periods is None:
+        year_periods = [p for p in all_periods(db, book_id) if p.year == period.year]
     if not year_periods:
         return None
-    eng = LedgerEngine.for_report(db, book_id, include_unposted)
+    eng = eval_ctx.eng_pf if eval_ctx is not None else LedgerEngine.for_report(db, book_id, include_unposted)
     ids = [s.id for s in subjects]
     moves = eng.range_movements(ids, year_periods[0].ord, period.ord)
     income, expense = _split_totals(subjects, moves)
@@ -833,21 +901,9 @@ def _profit_mismatch(db, book_id: int, period: Period, result: dict,
 
 def _report_checks(db, book_id: int, template: ReportTemplate, result: dict,
                    period: Period, include_unposted: bool,
-                   sides: dict[int, str]) -> tuple[dict, list[str]]:
-    """报表质量校验。返回 ``(checks, reasons)``。
-
-    **checks** 是给 agent 看的结构化判据（进 ``checks`` 字段）；
-    **reasons** 是人话原因（一行一条），空列表＝全部通过。
-
-    **哪些模板走哪些校验**（自定义模板不会被强制套用内置表的那一套）：
-
-    * **缺科目 / 科目类别不符** —— 走**模板自己的结构**：公式引用了哪个编码、
-      那个编码在本科目表里是什么类别、它被放在哪种口径的列上。这条与
-      「这是不是内置表」无关，所以自定义模板同样适用。
-    * **平衡校验** —— 只对**自己带「平衡校验」行**的模板生效（内置资产负债表
-      有；没有这一行的自定义模板无从判断，不硬套）。
-    * **利润表 vs 趋势** —— 只对**类型是利润表、且有「净利润」行**的模板生效。
-    """
+                   sides: dict[int, str], *, eval_ctx=None,
+                   year_periods: Optional[list[Period]] = None) -> tuple[dict, list[str]]:
+    """报表质量校验。返回 ``(checks, reasons)``。"""
     checks: dict[str, Any] = {
         "balanced": None,
         "difference": None,
@@ -858,7 +914,8 @@ def _report_checks(db, book_id: int, template: ReportTemplate, result: dict,
     }
     reasons: list[str] = []
 
-    subjects = {s.code: s for s in subjects_of(db, book_id, period.year)}
+    subjects = (eval_ctx.subjects if eval_ctx is not None
+                else {s.code: s for s in subjects_of(db, book_id, period.year)})
     kind_of = {int(c["col_no"]): (c.get("kind") or "") for c in result.get("cols") or []}
 
     missing: list[str] = []
@@ -898,11 +955,16 @@ def _report_checks(db, book_id: int, template: ReportTemplate, result: dict,
             f"（{'、'.join(incompatible)}）—— 同一个编码在这本账里是另一个类别的科目，"
             "报表会静默取到另一个科目的数。")
 
+    formula_errors = result.get("errors") or []
+    if formula_errors:
+        preview = "；".join(formula_errors[:3])
+        extra = f"（另有 {len(formula_errors) - 3} 处）" if len(formula_errors) > 3 else ""
+        reasons.append(
+            f"报表有 {len(formula_errors)} 个单元格公式求值报错：{preview}{extra}。")
+
     # -- 平衡校验（模板自带的「平衡校验」行）--
     for row in result.get("rows") or []:
         style = row.get("style") or {}
-        # 「平衡校验」是**左半侧**的性质：安装双栏表时行级 kind 保持 ITEM，
-        # 真正的标记在 ``kind_left``（见 ``seed/builtin_reports.py::_install_balance``）。
         if style.get("kind") != "CHECK" and style.get("kind_left") != "CHECK":
             continue
         raw = _cell_value(row, "BALANCE_CLOSING")
@@ -913,9 +975,8 @@ def _report_checks(db, book_id: int, template: ReportTemplate, result: dict,
         if diff == 0:
             checks["balanced"] = True
             break
-        uncarried = _uncarried_profit(db, book_id, period, include_unposted)
+        uncarried = _uncarried_profit(db, book_id, period, include_unposted, eval_ctx=eval_ctx)
         if abs(diff - uncarried) < Decimal("0.005"):
-            # 差额恰好是未结转的损益 —— 是**账还没关**，不是报表算错。
             checks["balanced"] = False
             checks["difference_reason"] = "未结转损益"
             break
@@ -930,7 +991,9 @@ def _report_checks(db, book_id: int, template: ReportTemplate, result: dict,
 
     # -- 利润表净利润 vs 同口径收支趋势 --
     if (template.type or "") == "INCOME_SHEET":
-        diff = _profit_mismatch(db, book_id, period, result, include_unposted)
+        diff = _profit_mismatch(
+            db, book_id, period, result, include_unposted,
+            eval_ctx=eval_ctx, year_periods=year_periods)
         if diff is not None:
             checks["profit_difference"] = money_str(diff)
             if diff != 0:
@@ -1053,21 +1116,38 @@ def _cell_money(cell: dict) -> dict:
     return out
 
 
+def _load_template_data(db, template_id: int):
+    """预加载模板的行/列/公式，跨账套渲染同一份内置模板时免去每账套重查 3 次。"""
+    rows = list(
+        db.scalars(
+            select(ReportRow).where(ReportRow.template_id == template_id).order_by(ReportRow.row_no)
+        ).all()
+    )
+    cols = list(
+        db.scalars(
+            select(ReportCol).where(ReportCol.template_id == template_id).order_by(ReportCol.col_no)
+        ).all()
+    )
+    cells = list(
+        db.scalars(select(ReportCell).where(ReportCell.template_id == template_id)).all()
+    )
+    return rows, cols, cells
+
+
 def _render_one_book(tc, book, template: ReportTemplate, period: Period, *,
                      include_unposted: bool, include_formula: bool,
                      include_empty: bool, include_hidden: bool,
-                     allow_degraded: bool) -> dict[str, Any]:
-    """**一本账**的一张报表（求值 → 质量闸 → 整形）。单账套与跨账套共用这一份。
-
-    模板与期间由调用方先解析好：锚点照旧「账套副本优先」，附加账套只认
-    内置基线（见 ``_find_template``）。质量闸不过时**照旧抛错**（
-    ``constraint_violation``）—— 跨账套调用方接住它，把那本标成 DEGRADED。
-    """
+                     include_zero: bool = True,
+                     allow_degraded: bool,
+                     template_data=None) -> dict[str, Any]:
+    """**一本账**的一张报表（求值 → 质量闸 → 整形）。单账套与跨账套共用这一份。"""
     book_id = book.id
-    # **整张表都交给报表求值器** —— MCP 不自己算报表。
-    # evaluate() 抛 HTTPException 时由 MCP 的错误层翻成结构化错误，
-    # 这里**不要**自己 try/except 吞掉它。
-    result = evaluate(tc.db, template.id, book, period, include_unposted)
+    ctx_box: list[Any] = []
+    result = evaluate(
+        tc.db, template.id, book, period, include_unposted,
+        template_data=template_data, out_ctx=ctx_box,
+    )
+    eval_ctx = ctx_box[0] if ctx_box else None
 
     cols = result.get("cols") or []
     cols_by_no = {int(c["col_no"]): c for c in cols}
@@ -1078,13 +1158,10 @@ def _render_one_book(tc, book, template: ReportTemplate, period: Period, *,
     # 只有期末 / 年初余额列 ⇒ 账簿口径（含结转凭证，与总账逐分相同）。
     caliber = "report" if any(c.get("excludes_carry_forward") for c in cols) else "ledger"
 
-    # 覆盖度**在质量闸之前就算好** —— 闸门拦下时回执里也要说得清「本次
-    # 纳入了几张未记账凭证」，否则 agent 只看到「这张表不可信」，不知道
-    # 差额是不是就来自那几张没记账的草稿。
     all_book_periods = all_periods(tc.db, book_id)
+    year_periods = [p for p in all_book_periods if p.year == period.year]
     if caliber == "report":
-        coverage_periods = [p for p in all_book_periods
-                            if p.year == period.year and p.ord <= period.ord]
+        coverage_periods = [p for p in year_periods if p.ord <= period.ord]
         scope = "本年 1 月至本期"
     else:
         coverage_periods = [p for p in all_book_periods if p.ord <= period.ord]
@@ -1092,17 +1169,13 @@ def _render_one_book(tc, book, template: ReportTemplate, period: Period, *,
     coverage = voucher_coverage(tc.db, book_id, coverage_periods,
                                 include_unposted=include_unposted)
 
-    # -- 质量校验：先判能不能给数，再整形 --
-    checks, reasons = _report_checks(tc.db, book_id, template, result, period,
-                                     include_unposted, sides)
+    # -- 质量校验：复用 eval_ctx 的科目与已预热账簿引擎，避免二次全表聚合 --
+    checks, reasons = _report_checks(
+        tc.db, book_id, template, result, period,
+        include_unposted, sides, eval_ctx=eval_ctx, year_periods=year_periods)
     quality = QUALITY_OK if not reasons else QUALITY_DEGRADED
     if reasons and not allow_degraded:
         unposted = (coverage.get("unposted_vouchers") or 0)
-        # **别把原因说死，也别给死路。** 差额常常来自「模板没覆盖的科目」
-        # （某个自建科目、1901、成本类 4xxx），与这些凭证记没记账无关 ——
-        # 同一张凭证记上账后报错一字不差。而「模板引用了不存在的科目 /
-        # 科目类别矛盾」这两种结构性失败，换口径得到的是一字不差的同一个
-        # 错误，那时再劝它传 include_unposted=false 就是空转。
         structural = bool(checks.get("missing_subject_codes")
                           or checks.get("incompatible_subject_codes"))
         hints = []
@@ -1126,6 +1199,7 @@ def _render_one_book(tc, book, template: ReportTemplate, period: Period, *,
         )
 
     rows = []
+    omitted_zero_rows = 0
     for row in result.get("rows") or []:
         if bool(row.get("hidden")) and not include_hidden:
             continue
@@ -1139,19 +1213,19 @@ def _render_one_book(tc, book, template: ReportTemplate, period: Period, *,
             value = item.get("value")
             error = item.get("error") or None
             if value is None and not error and not include_empty:
-                # 空单元格不逐格重复：资产负债表 33 行 × 8 列里绝大多数格是空的，
-                # 逐格返回一次是这张表变胖的主因。
                 continue
             out = {"col_no": col_no, "value": value, "error": error}
             if include_formula:
                 out["formula"] = item.get("formula")
             cells.append(out)
+        if not include_zero and not bool(row.get("bold")) and cells:
+            if all((c.get("error") is None and c.get("value") in (None, "0.00", "-0.00"))
+                   for c in cells):
+                omitted_zero_rows += 1
+                continue
         rows.append({
             "row_no": row.get("row_no"),
             "label": row.get("label") or "",
-            # 右半侧的行名（资产负债表的「负债和所有者权益」那一栏）。
-            # 它只存在模板的 style 里 —— 以前整个 style 被丢掉，于是右半侧
-            # 只有一串没有名字的数。
             "right_label": (row.get("style") or {}).get("label_right") or "",
             "indent": row.get("indent") or 0,
             "bold": bool(row.get("bold")),
@@ -1167,55 +1241,30 @@ def _render_one_book(tc, book, template: ReportTemplate, period: Period, *,
         "side": sides.get(int(c["col_no"])),
     } for c in cols]
 
-    # 口径标识与覆盖度在**质量闸之前**已经算好了（见上）—— 这里不再重算。
     cov_note = coverage_note(coverage)
 
     notes = [
-        # **与界面比什么，取决于本次口径。** 写死成「差的就是未记账那部分」
-        # 在 include_unposted=false 时就是假的（两边完全一样）。
-        ("本表由报表求值器渲染，与界面上的报表**同一口径下**逐格一致 —— "
-         "界面上的报表页只给已记账口径，本次含未记账，差的就是未记账凭证那部分。"
+        ("本次含未记账凭证（与界面已记账报表差在草稿部分）。"
          if include_unposted else
-         "本表由报表求值器渲染，与界面报表页（同样只给已记账口径）逐格一致 —— "
-         "本次只含已记账凭证，两边数字应当完全相同。"),
-        "金额单位为元、两位小数，以字符串承载；负数是红字（冲销），照原样保留符号。",
-        "本次取数%s%s。"
-        % ("包含" if include_unposted else "只含",
-           "已记账与未记账凭证" if include_unposted else "已记账（POSTED）凭证"),
+         "本次只含已记账凭证，与界面报表逐格一致 —— 两边数字应当完全相同。"),
     ]
     if include_unposted and (coverage.get("unposted_vouchers") or 0) > 0:
-        # **与 ledger_balance 的「预计余额」同一档定性。** 只写「包含未记账
-        # 凭证」而不说这意味着什么，agent 会把这张表当正式报表报出去。
-        # 但**不能说成整张表都是草稿**（只算有草稿的时候）：全已记账、已结账、
-        # 空区间也这么写，会跟同一返回体的 coverage 打架。
         notes.append(
             "以上未记账凭证还没入账 —— 这张表里**含它们的金额**，是「草稿口径的"
             "预计报表」，不是已入账报表；它们记上账（或被改、被删）后这个数会变。"
             "只看已记账请传 include_unposted=false。")
     if cov_note:
-        # **放在最前面**：口径解释比数字本身更重要 ——
-        # 「数字和科目余额表对不上」的根因往往就在这里。
         notes.insert(0, cov_note)
     if not include_unposted and (coverage.get("excluded_unposted_vouchers") or 0):
-        # **只看已记账会让「模板没覆盖到某个科目」变得看不见。** 质量闸比的是
-        # 利润表与同口径趋势 —— 两边都只算已记账，草稿里的那个科目在两边都是
-        # 0，闸门照样判 OK。不说一句，agent 会把「模板缺科目」当成「没有业务」。
         notes.append(
             "本次只看已记账：差额若全在未记账凭证里（比如模板没覆盖到的科目只在"
             "草稿上出现），这张表不会有任何信号 —— quality=OK 只说明按这个口径"
             "对得上，不代表模板覆盖了全部科目。")
     if reasons:
-        # 降级结果（allow_degraded=true）必须**先说清它不可信**。
         notes.insert(0, "这份报表的质量校验没过（quality=DEGRADED），"
                         "下面的数字可能不完整或不对："
                         + "；".join(reasons))
     elif checks.get("difference_reason") == "未结转损益":
-        # 差额恰好是未结转的损益 ⇒ 账还没关，不是报表算错。
-        #
-        # **但期间已结账时，这句话是错的**：已结账意味着结转跑过了，
-        # 剩下的余额说明有些损益科目**根本没参与结转**（``carry_forward``
-        # 被关掉，或历史脏标记）。照抄「结转之后两边就平了」会把人带去重复
-        # 点「结转损益」—— 点多少次都不会变。2026-11-10 的 2026-08 就是这样。
         if period.locked:
             notes.insert(0, (
                 f"这张表**不平**：资产总计与负债和所有者权益（或股东权益）总计相差 "
@@ -1241,30 +1290,23 @@ def _render_one_book(tc, book, template: ReportTemplate, period: Period, *,
     else:
         notes.append("期末 / 年初余额列走账簿口径（含结转凭证），与总账、科目余额表逐分相同。")
 
-    # 结转金额也是金额 ⇒ 统一成两位小数的字符串；本期没结转时保持 null
-    # （null 与 0 是两件事：0 是「结转了一笔 0」，null 是「本期没有结转」）。
     carry = result.get("carry_forward_period_amount")
     carry = money_str(carry) if carry is not None else None
     if carry is not None:
-        notes.append(f"本期结转凭证借方合计 {money_str(carry)} 元。")
+        notes.append(f"本期结转凭证借方合计 {carry} 元。")
+    if omitted_zero_rows:
+        notes.append(
+            f"已按 include_zero=false 省略 {omitted_zero_rows} 行全为 0.00 的明细行（加粗合计行已保留）。")
 
     errors = result.get("errors") or []
     if errors:
         notes.append(f"有 {len(errors)} 个单元格的公式报错（见 errors），其余单元格照常算出。")
     if not include_formula:
-        notes.append(
-            "本次只返回报表数值与提示，不返回公式和样式；排查模板公式时请传 include_formula=true。")
-    if not include_empty or not include_hidden:
-        notes.append(
-            "本次默认只返回**有值的单元格**，列信息在顶层 columns[] 声明一次；"
-            "要全部单元格传 include_empty=true，要隐藏行（如平衡校验行）传 include_hidden=true。")
-    if period.locked:
-        notes.append("该期间已结账（locked=true），报表照读不误。")
+        notes.append("本次不返回公式；排查模板公式时请传 include_formula=true。")
 
     return {
         "caliber": caliber,
         "notes": notes,
-        # DEGRADED 是「这张表本身不可信」，不是「调用失败」—— 调用方逐本报。
         "status": QUALITY_DEGRADED if quality == QUALITY_DEGRADED else QUALITY_OK,
         "fields": {
             "template": {
@@ -1285,7 +1327,7 @@ def _render_one_book(tc, book, template: ReportTemplate, period: Period, *,
             "checks": checks,
             "columns": columns,
             "rows": rows,
-            "carry_forward_excluded": bool(result.get("carry_forward_excluded")),
+            "carry_forward_excluded": caliber == "report",
             "carry_forward_period_amount": carry,
             "notices": result.get("notices") or [],
             "errors": errors,
@@ -1335,6 +1377,8 @@ def render_report(
         description="是否返回没有数值的单元格；默认 false（紧凑输出：只返回有值的单元格）")] = False,
     include_hidden: Annotated[bool, Field(
         description="是否返回隐藏的行（如平衡校验行）与隐藏列；默认 false")] = False,
+    include_zero: Annotated[bool, Field(
+        description="是否保留全为 0.00 的非合计明细行；默认 true（完整报表结构），传 false 可压缩零行节省上下文")] = True,
     allow_degraded: Annotated[bool, Field(
         description="质量校验没过时是否仍返回这张表；默认 false —— 校验不过直接报错，"
                     "不返回可能错误的数字。true 时返回的行带 quality=DEGRADED 标记")] = False,
@@ -1403,13 +1447,31 @@ def render_report(
     template = _find_template(tc.db, book_id, template_code, template_id)
     period = _find_period(tc.db, book_id, period_code, period_id)
 
+    anchor_tpl_data = _load_template_data(tc.db, template.id)
     anchor = _render_one_book(
         tc, book, template, period,
         include_unposted=include_unposted, include_formula=include_formula,
         include_empty=include_empty, include_hidden=include_hidden,
-        allow_degraded=allow_degraded)
+        include_zero=include_zero, allow_degraded=allow_degraded,
+        template_data=anchor_tpl_data)
 
     books: list[dict[str, Any]] = []
+    # 跨账套附加成员只认同一份内置基线模板：循环外预查一次，避免每账套重复查 4 张模板表。
+    builtin_tpl = None
+    builtin_tpl_data = None
+    builtin_tpl_error = None
+    if members:
+        if template.book_id is None and template.code == (template_code or "").strip():
+            builtin_tpl = template
+            builtin_tpl_data = anchor_tpl_data
+        else:
+            try:
+                builtin_tpl = _find_template(
+                    tc.db, book_id, template_code, None, builtin_only=True)
+                builtin_tpl_data = _load_template_data(tc.db, builtin_tpl.id)
+            except McpNotFoundError as exc:
+                builtin_tpl_error = exc.message
+
     for member_id, member_book in members:
         try:
             member_period = find_period_by_code(tc.db, member_id, period_code)
@@ -1417,23 +1479,20 @@ def render_report(
             books.append(_failed_report_book(
                 member_id, member_book, "NO_PERIOD", exc.message, code="no_period"))
             continue
-        try:
-            # 附加账套**只认内置基线**：自定义模板与副本是账套自己的东西。
-            member_template = _find_template(
-                tc.db, member_id, template_code, None, builtin_only=True)
-        except McpNotFoundError as exc:
+        if builtin_tpl is None:
             books.append(_failed_report_book(
-                member_id, member_book, "NO_TEMPLATE", exc.message, code="no_template"))
+                member_id, member_book, "NO_TEMPLATE",
+                builtin_tpl_error or f"内置报表模板不存在：{template_code}",
+                code="no_template"))
             continue
         try:
             item = _render_one_book(
-                tc, member_book, member_template, member_period,
+                tc, member_book, builtin_tpl, member_period,
                 include_unposted=include_unposted, include_formula=include_formula,
                 include_empty=include_empty, include_hidden=include_hidden,
-                allow_degraded=allow_degraded)
+                include_zero=include_zero, allow_degraded=allow_degraded,
+                template_data=builtin_tpl_data)
         except McpBadRequest as exc:
-            # 质量闸不过：这一本不给数字，但要把它自己的校验结论一起带出去 ——
-            # 「为什么这本不可信」正是调用方要的。
             detail = exc.detail or {}
             books.append(_failed_report_book(
                 member_id, member_book,
@@ -1467,6 +1526,8 @@ def render_report(
     return envelope(RenderReportResult,
         caliber=anchor["caliber"],
         notes=notes,
+        book_id=book.id,
+        book_name=book.name,
         books=books,
         **anchor["fields"],
     )

@@ -98,9 +98,6 @@ class McpError(Exception):
         ``McpResult`` 也要拼一份合规结构体 —— 退回旧的 ``{code,message}``
         就等于把 ``-32602`` 又放回来了，而那正是这一段要根治的东西。
         """
-        payload: dict[str, Any] = {"code": self.code, "message": self.message}
-        if self.detail:
-            payload["detail"] = self.detail
         # 函数内导入：``schemas`` 不依赖本模块，但工具层两边都引，
         # 模块加载期就把依赖关系定死没有好处。
         from app.mcp.schemas import McpResult
@@ -117,15 +114,6 @@ class McpError(Exception):
             structured_content=structured,
             is_error=True,
         )
-
-    def content_text(self) -> str:
-        """``content`` 文本段：人话 + 原始异常（可读的部分）。"""
-        text = self.message
-        detail = self.detail or {}
-        raw = detail.get("exception")
-        if raw:
-            text = f"{text}\n\n原始异常：{raw}"
-        return text
 
 
 class McpAuthError(McpError):
@@ -369,7 +357,7 @@ def dbapi_to_mcp_error(exc: Exception, *, request_id: str = "-") -> McpError:
         return McpBadRequest(detail, code="constraint_violation")
     if sqlstate == _QUERY_CANCELED:
         log.warning("MCP 查询超时 rid=%s sqlstate=%s", request_id, sqlstate)
-        return McpBadRequest(
+        return McpTimeoutError(
             "这次查询太慢，已经被服务端中止；请缩小查询区间或减少返回条数后重试",
             code="query_timeout")
     return internal_error(exc, request_id=request_id)
@@ -478,6 +466,30 @@ def _format_validation_error(exc: ValidationError) -> str:
             text = "必须是对象"
         elif etype in ("int_parsing", "int_type"):
             text = "必须是整数"
+        elif etype in ("float_parsing", "float_type", "decimal_parsing", "decimal_type"):
+            text = "必须是合法数字"
+        elif etype in ("bool_parsing", "bool_type"):
+            text = "必须是布尔值（true/false）"
+        elif etype == "string_type":
+            text = "必须是字符串"
+        elif etype == "string_too_short":
+            min_len = (err.get("ctx") or {}).get("min_length")
+            text = f"长度不能少于 {min_len} 个字符" if min_len is not None else "内容过短"
+        elif etype == "string_too_long":
+            max_len = (err.get("ctx") or {}).get("max_length")
+            text = f"长度不能超过 {max_len} 个字符" if max_len is not None else "内容过长"
+        elif etype == "greater_than_equal":
+            ge = (err.get("ctx") or {}).get("ge")
+            text = f"不能小于 {ge}" if ge is not None else msg
+        elif etype == "greater_than":
+            gt = (err.get("ctx") or {}).get("gt")
+            text = f"必须大于 {gt}" if gt is not None else msg
+        elif etype == "less_than_equal":
+            le = (err.get("ctx") or {}).get("le")
+            text = f"不能大于 {le}" if le is not None else msg
+        elif etype == "less_than":
+            lt = (err.get("ctx") or {}).get("lt")
+            text = f"必须小于 {lt}" if lt is not None else msg
         elif etype in ("date_from_datetime_parsing", "date_parsing", "date_type"):
             text = "日期格式不正确，应为 YYYY-MM-DD"
         else:

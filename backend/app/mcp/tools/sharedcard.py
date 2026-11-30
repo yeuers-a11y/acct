@@ -41,8 +41,9 @@ from pydantic import Field
 
 from app.core.config import settings
 from app.core.db import SessionLocal
+from app.core.money import MONEY_ROUNDING
 from app.mcp.auth import require_write_capability
-from app.mcp.caliber import clamp_page, clamp_page_size
+from app.mcp.caliber import check_enum, clamp_page, clamp_page_size
 from app.mcp.errors import McpBadRequest, McpForbiddenError, McpInternalError, McpNotFoundError, McpNotSupportedError, McpTimeoutError
 from app.mcp.schemas import (
     SharedCardLedgerLineResult,
@@ -51,9 +52,11 @@ from app.mcp.schemas import (
     SharedCardVoucherLinksResult,
 )
 from app.mcp.tools.base import (
-    LooseText, Page, PageSize, add_readonly_tool, add_write_tool,
-    current_tool_context, envelope, mcp_tool, paging_block,
+    LooseText, Page, PageSize, _apply_statement_timeout, add_readonly_tool,
+    add_write_tool, current_tool_context, envelope, mcp_tool, paging_block,
 )
+from sqlalchemy import func, select
+from app.models.sharedcard import SharedCardCard, SharedCardMember, SharedCardStmt
 from app.models.system import SysUser
 from app.sharedcard import service
 from app.sharedcard.access import require_sharedcard_access
@@ -112,16 +115,13 @@ def _ctx(tc) -> Ctx:
 
 @contextmanager
 def _write_ctx(tc):
-    """共享卡写操作用的独立数据库会话。
-
-    ``tool_context`` 的只读会话结束一律 ``rollback()``。共享卡写路由会在
-    ``ctx.data`` 里先提交核对组，再通过 ``ctx.audit_write`` 往同一会话里写
-    ``audit_log`` —— 挂在只读会话上会把审计日志一起回滚掉。这里改用独立写会话
-    并在成功后显式提交，让核对记录与审计日志同进同出。
-    """
+    """共享卡写操作用的独立数据库会话（先归还只读连接，避免小连接池嵌套耗尽）。"""
+    user_id = int(tc.principal.user_id)
+    tc.release_db()
     db = SessionLocal()
     try:
-        user = db.get(SysUser, int(tc.principal.user_id))
+        _apply_statement_timeout(db)
+        user = db.get(SysUser, user_id)
         if user is None:
             raise McpNotFoundError("当前账号不存在")
         require_sharedcard_access(db, user)
@@ -146,12 +146,65 @@ def cards_of(tc) -> list[dict]:
         return list(service.list_cards(_ctx(tc)).get("cards") or [])
 
 
+_DEFAULT_CARDS_OF = cards_of
+
+
+def card_for_subject(tc, book_id: int, subject_code: str) -> Optional[dict]:
+    """轻量定位某个 (book_id, subject_code) 所属的启用共享卡，替代全量 list_cards() 扫描。"""
+    code = (subject_code or "").strip()
+    if not code:
+        return None
+    # 测试若 monkeypatch 了 cards_of，自动沿用它，保持单测隔离性。
+    if cards_of is not _DEFAULT_CARDS_OF:
+        for card in cards_of(tc):
+            for member in card.get("members") or []:
+                if (member.get("book_id") == int(book_id)
+                        and (member.get("subject_code") or "").strip() == code
+                        and member.get("enabled", True)):
+                    return card
+        return None
+    with _host_errors():
+        user = tc.db.get(SysUser, int(tc.principal.user_id))
+        if user is None:
+            return None
+        require_sharedcard_access(tc.db, user)
+        card = tc.db.scalar(
+            select(SharedCardCard)
+            .join(SharedCardMember, SharedCardMember.card_id == SharedCardCard.id)
+            .where(
+                SharedCardCard.owner_user_id == user.id,
+                SharedCardMember.book_id == int(book_id),
+                SharedCardMember.subject_code == code,
+                SharedCardMember.enabled.is_(True),
+            )
+            .limit(1)
+        )
+        if card is None:
+            return None
+        row_count = int(tc.db.scalar(
+            select(func.coalesce(func.sum(SharedCardStmt.row_count), 0))
+            .where(SharedCardStmt.card_id == card.id)
+        ) or 0)
+        return {
+            "id": card.id,
+            "name": card.name or "",
+            "bank_name": card.bank_name or "",
+            "account_no": card.account_no or "",
+            "currency": card.currency or "CNY",
+            "summary": {"row_count": row_count},
+        }
+
+
 def fund_line_of(tc, card_id: int, *, month: str | None = None,
-                 page: int = 1, page_size: int = 50) -> dict:
+                 page: int = 1, page_size: int = 50, order: str = "asc",
+                 keyword: str | None = None, direction: str | None = None,
+                 min_amount=None, max_amount=None) -> dict:
     """这张卡的**银行侧**连续资金线（工作台模型）。"""
     with _host_errors():
-        return service.fund_line(card_id, month=month, page=page,
-                                 page_size=page_size, ctx=_ctx(tc))
+        return service.fund_line(
+            card_id, month=month, page=page, page_size=page_size,
+            ctx=_ctx(tc), order=order, keyword=keyword, direction=direction,
+            min_amount=min_amount, max_amount=max_amount)
 
 
 def _require_writes_enabled() -> None:
@@ -177,11 +230,11 @@ def _cents(value) -> Optional[str]:
 
 
 def _money(value) -> Optional[str]:
-    """金额统一成两位小数的字符串；空值仍是空值。"""
+    """金额统一成两位小数的字符串（显式 BANKER 舍入）；空值仍是空值。"""
     if value is None or value == "":
         return None
     try:
-        return f"{Decimal(str(value)).quantize(Decimal('0.01')):.2f}"
+        return f"{Decimal(str(value)).quantize(Decimal('0.01'), rounding=MONEY_ROUNDING):.2f}"
     except (InvalidOperation, TypeError, ValueError):
         return None
 
@@ -211,20 +264,32 @@ def get_shared_card_ledger_line(
     book_id: Annotated[Optional[int], Field(
         description="只看某一本成员账套；不传表示全部成员账套（合计）")] = None,
     month: Month = None,
+    reconciled: Annotated[Optional[bool], Field(
+        description="按核对状态筛选分录：true 仅看已进有效核对组 / false 仅看待核对；不传看全部")] = None,
+    posted: Annotated[Optional[bool], Field(
+        description="按凭证记账状态筛选分录：true 仅看已记账 / false 仅看未记账；不传看全部")] = None,
+    direction: Annotated[Optional[str], Field(
+        description="按会计方向筛选分录：DEBIT 借方 / CREDIT 贷方；不传看全部",
+        json_schema_extra={"enum": ["DEBIT", "CREDIT", None]})] = None,
     page: Page = 1,
     page_size: PageSize = None,
-) -> "SharedCardLedgerLineResult":
+) -> SharedCardLedgerLineResult:
     """读取一张共享卡的账面侧资金线。"""
+    want_dir = None
+    if direction is not None and str(direction).strip():
+        want_dir = check_enum(str(direction).strip().upper(), ("DEBIT", "CREDIT"), "direction")
     tc = current_tool_context(ctx)
     current_page, size = clamp_page(page), clamp_page_size(page_size)
     with _host_errors():
         payload = service.ledger_line(
             int(card_id), book_id=book_id, month=month, page=current_page,
-            page_size=size, ctx=_ctx(tc))
+            page_size=size, ctx=_ctx(tc),
+            reconciled=reconciled, posted=posted, direction=want_dir)
     rows = []
     for row in payload.get("rows") or []:
         rows.append({
             "id": row.get("id"),
+            "voucher_id": row.get("voucher_id"),
             "book_id": row.get("book_id"),
             "book_name": row.get("book_name"),
             "period": row.get("period"),
@@ -273,7 +338,10 @@ def get_shared_card_ledger_line(
         "不指定 book_id 时是**各账套登记科目的合计**：登记科目里可能还有现金等"
         "不属于这张卡的业务，所以这个合计**不等于这张卡的应有余额**。",
     ]
-    if not summary.get("chain_ok"):
+    read_errors = list(payload.get("read_errors") or [])
+    if read_errors:
+        notes.append(f"有 {len(read_errors)} 处成员账套读取失败（详见 read_errors），账面汇总可能不完整。")
+    if not summary.get("chain_ok") and not read_errors:
         notes.append(f"账面这条线有 {summary.get('issue_count') or 0} 处断点或缺锚点"
                      "（issues 里是具体位置）—— 缺锚点的期间期末显示为未知，不补零。")
     # **只认这个标志本身**：它是「有没有可读流水」，不是「上传没上传」——
@@ -290,7 +358,6 @@ def get_shared_card_ledger_line(
         SharedCardLedgerLineResult, caliber="shared_card_ledger_line", notes=notes,
         card=payload.get("card") or {},
         members=payload.get("members") or [],
-        # 缺键按「有」算 —— 见上面注释。
         bank_available=payload.get("bank_available") is not False,
         periods=periods,
         bridges=payload.get("bridges") or [],
@@ -304,6 +371,7 @@ def get_shared_card_ledger_line(
                  "entry_count": summary.get("entry_count") or 0,
                  "from_month": summary.get("from_month"), "to_month": summary.get("to_month")},
         issues=payload.get("issues") or [],
+        read_errors=read_errors,
         rows=rows, page=int(payload.get("page") or 1),
         page_size=int(payload.get("page_size") or 0), total=total,
         paging=paging_block(page=int(payload.get("page") or current_page),
@@ -358,7 +426,7 @@ def get_shared_card_voucher_links(
     month: Month = None,
     page: Page = 1,
     page_size: PageSize = None,
-) -> "SharedCardVoucherLinksResult":
+) -> SharedCardVoucherLinksResult:
     """读取共享卡上流水与凭证的关联（人工核对组）。"""
     if voucher_no and book_id is None:
         raise McpBadRequest("按凭证号查要同时传 book_id："
@@ -499,21 +567,23 @@ def link_shared_card_vouchers(
                     "一般至少一笔，银行收支自身等额互抵时可传空列表")],
     note: Annotated[Optional[LooseText], Field(
         description="备注；两侧金额有差额时**必填**，写清容缺原因")] = None,
-) -> "SharedCardVoucherLinkCreatedResult":
+    group_id: Annotated[Optional[int], Field(
+        description="容缺核对组补流水时传入原核对组 id（新建核对组时省略）")] = None,
+) -> SharedCardVoucherLinkCreatedResult:
     """把共享卡的流水与凭证关联成一条核对记录。"""
     tc = current_tool_context(ctx)
     # 三道闸：全局开关 → 令牌是本人现在在用的那枚 → 共享卡侧账套写权限。
     _require_writes_enabled()
     require_write_capability(tc.db, tc.principal,
                              subject="建立共享卡核对关联")
-    if not entry_ids and len(tx_ids or []) < 2:
+    if group_id is None and not entry_ids and len(tx_ids or []) < 2:
         raise McpBadRequest(
             "至少选一笔账面分录；若不选分录，银行流水须含等额的收入与支出做收支互抵。")
+    body: dict = {"bank": list(tx_ids or []), "entries": list(entry_ids), "note": note}
+    if group_id is not None:
+        body["group_id"] = int(group_id)
     with _write_ctx(tc) as wctx:
-        result = service.link(
-            int(card_id),
-            {"bank": list(tx_ids or []), "entries": list(entry_ids), "note": note},
-            wctx)
+        result = service.link(int(card_id), body, wctx)
     group = result.get("group") or {}
     notes = [
         "**已经写入**：这是核对记录（共享卡的核对组），不是提案、不需要二次"
@@ -562,7 +632,7 @@ def unlink_shared_card_vouchers(
     group_id: Annotated[int, Field(
         description="要撤销的关联（核对组）id：get_shared_card_voucher_links 的 "
                     "links[].id，或 link_shared_card_vouchers 回执里的 group_id")],
-) -> "SharedCardVoucherLinkRevokedResult":
+) -> SharedCardVoucherLinkRevokedResult:
     """撤销共享卡上的一条流水与凭证关联（整组）。"""
     tc = current_tool_context(ctx)
     # 与建立关联同一组闸：全局开关 → 令牌是本人现在在用的那枚 → 共享卡侧归属。

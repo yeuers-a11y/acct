@@ -42,6 +42,8 @@ class Subject(Base, TimestampMixin):
         # 少了 year 这一维，2027 年导入一张编码相同的科目表就会撞 2026 年的行。
         UniqueConstraint("book_id", "year", "code", name="uq_subject_book_year_code"),
         Index("ix_subject_book_year_tree", "book_id", "year", "parent_id", "sort_no"),
+        # 跨年度按 (book_id, code) 查别名/银行科目（迁移 0066）。
+        Index("ix_subject_book_code", "book_id", "code"),
         # **单列 parent_id**（迁移 0054）。上面那条复合索引的第三列才是
         # parent_id，所以「只按 parent_id 查」用不上它 —— 而这正是系统里
         # 最频繁的一类查询：
@@ -125,6 +127,8 @@ class Voucher(Base, TimestampMixin):
         ),
         Index("ix_voucher_book_date", "book_id", "voucher_date"),
         Index("ix_voucher_book_status", "book_id", "status"),
+        # 按期间汇总凭证数与记账状态（coverage / 趋势 / 期间进度，迁移 0066）。
+        Index("ix_voucher_book_period_status", "book_id", "period_id", "status"),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)

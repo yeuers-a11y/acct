@@ -1013,6 +1013,7 @@ def test_head_是本文件认识的那一版():
         "0063_plugin_platform_removal",       # 撤掉插件平台：删平台表与调度表插件列
         "0064_report_baseline_template",      # 数据：报表版式内置为系统基线（print_template 全局行）
         "0065_db_tuning_indexes",             # 索引调优：调度器标记局部索引 + 删 4 条冗余 + 补 3 条外键索引
+        "0066_mcp_hot_path_indexes",          # MCP 高频只读路径复合索引（voucher / subject / bank_statement / row）
     }, (
         f"head 变成了 {head_revision()!r} —— 迁移链是不是被改动了？"
         "（新增 revision 的话，把新 head 登记进上面那个集合）")

@@ -116,7 +116,7 @@ def test_先合并重复来源再按既有首来源状态筛选(db, book, princi
         for row, status in zip(rows, statuses):
             row.status = status
     db.commit()
-    args = {"source_id": f"account:{book.id}:{account.id}"}
+    args = {"source_id": f"account:{book.id}:{account.id}", "include_sources": True}
     baseline = call_tool("get_fund_line", principal, **args)
     assert baseline["total"] == 2 and baseline["summary"]["raw_row_count"] == 4
     result = call_tool("get_fund_line", principal, row_status=["OPEN", "OPEN"], **args)
@@ -169,7 +169,9 @@ def test_状态输入契约只加可选参数且明确枚举():
     schema = next(tool for tool in tools if tool.name == "get_fund_line").input_schema
     assert schema["required"] == ["source_id"]
     assert set(schema["properties"]) == {
-        "source_id", "from_date", "to_date", "month", "page", "page_size", "order", "row_status"}
+        "source_id", "from_date", "to_date", "month", "page", "page_size", "order",
+        "row_status", "keyword", "direction", "min_amount", "max_amount", "include_sources",
+    }
     spec = schema["properties"]["row_status"]
     assert spec["default"] is None
     enum_spec = next(branch for branch in spec["anyOf"] if branch.get("type") == "string")

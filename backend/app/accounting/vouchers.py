@@ -2093,23 +2093,24 @@ def query_vouchers(
         stmt = stmt.where(Voucher.id.in_(
             select(Entry.voucher_id).where(Entry.subject_id.in_(group))))
     if min_amount is not None or max_amount is not None:
-        # 「金额」筛的是**某一条分录**的金额，不是整张凭证的合计 ——
-        # 只要有一行落在区间里，这张凭证就该被捞出来。
-        # 所以这里不做求和，直接拿单条 entry 的 amount 比。
         amt = select(Entry.voucher_id).where(Entry.book_id == book_id)
+        if from_period is not None:
+            amt = amt.where(Entry.period_ord >= from_period.ord)
+        if to_period is not None:
+            amt = amt.where(Entry.period_ord <= to_period.ord)
         if min_amount is not None:
             amt = amt.where(Entry.amount >= money(min_amount))
         if max_amount is not None:
             amt = amt.where(Entry.amount <= money(max_amount))
         stmt = stmt.where(Voucher.id.in_(amt))
     if voucher_total_min is not None or voucher_total_max is not None:
-        # 「凭证合计」按**借方合计**（借贷平衡的凭证两侧相等，见
-        # ``side_totals``）。与上面的单条分录金额是两件事：同一金额可能只是
-        # 一张大凭证里的一条，也可能是整张凭证——反查「1,627.50 是哪张凭证」
-        # 要用这一对参数。按 HAVING 在库层筛，计数与分页仍然正确。
         total = (select(Entry.voucher_id)
-                 .where(Entry.book_id == book_id, Entry.direction == "DEBIT")
-                 .group_by(Entry.voucher_id))
+                 .where(Entry.book_id == book_id, Entry.direction == "DEBIT"))
+        if from_period is not None:
+            total = total.where(Entry.period_ord >= from_period.ord)
+        if to_period is not None:
+            total = total.where(Entry.period_ord <= to_period.ord)
+        total = total.group_by(Entry.voucher_id)
         if voucher_total_min is not None:
             total = total.having(
                 func.sum(Entry.amount) >= money(voucher_total_min))

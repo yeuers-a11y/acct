@@ -243,10 +243,28 @@ class ToolContext:
     #: 不再转换第二遍 —— ``to_mcp_error`` 对内部错误会 ``log.exception``
     #: 打一次完整栈，转两遍就是同一次失败打两遍。
     mcp_error: Optional[McpError] = None
+    _db_released: bool = False
 
     def count(self, n: Optional[int]) -> None:
         """记下这次调用返回了多少行（写进审计）。"""
         self.result_count = n
+
+    def release_db(self) -> None:
+        """提前归还只读会话到连接池。
+
+        写工具（如 ``modify_report``、共享卡写操作）需要独立写会话提交，
+        在开第二条会话前先归还只读会话，避免单 worker 小连接池并发嵌套耗尽。
+        """
+        if self._db_released:
+            return
+        self._db_released = True
+        try:
+            self.db.rollback()
+        except Exception:  # pragma: no cover
+            log.warning("MCP 提前回滚只读会话失败 rid=%s tool=%s",
+                        self.request_id, self.tool_name, exc_info=True)
+        finally:
+            self.db.close()
 
 
 def current_tool_context(ctx: Optional[Context] = None) -> ToolContext:
@@ -334,13 +352,15 @@ def tool_context(ctx: Optional[Context], *, tool_name: str,
         # 工具只读，什么都不该提交；**先回滚再关闭业务会话**。查询在库层
         # 失败时（例如语句超时）PG 已把事务置为 aborted，回滚把连接恢复
         # 干净，也保证审计拿不到一个可提交的业务事务。
-        try:
-            db.rollback()
-        except Exception:  # pragma: no cover - 连接断了也不能拖垮审计
-            log.warning("MCP 工具会话回滚失败 rid=%s tool=%s",
-                        request_id, tool_name, exc_info=True)
-        finally:
-            db.close()
+        if not tc._db_released:
+            tc._db_released = True
+            try:
+                db.rollback()
+            except Exception:  # pragma: no cover - 连接断了也不能拖垮审计
+                log.warning("MCP 工具会话回滚失败 rid=%s tool=%s",
+                            request_id, tool_name, exc_info=True)
+            finally:
+                db.close()
 
         # 审计用**独立 Session/独立提交**（与 app/plugins/audit.py 的做法
         # 一致）。以前审计挂在与工具共用的 Session 上：工具查询一失败，
@@ -399,14 +419,10 @@ def _write_read_audit(principal, tool_name: str, tc: ToolContext) -> None:
 
 
 def require_book(tc: ToolContext, book_id: int):
-    """账套授权 + 账套存在。**每个带 book_id 的工具都要过这一道。**"""
-    require_book_access(tc.db, tc.principal, book_id)
-    from app.models import Book
+    """账套授权 + 账套存在（单次 JOIN 查询）。**每个带 book_id 的工具都要过这一道。**"""
+    from app.mcp.auth import require_book as _require_book
 
-    book = tc.db.get(Book, book_id)
-    if book is None:
-        raise McpNotFoundError("账套不存在")
-    return book
+    return _require_book(tc.db, tc.principal, book_id)
 
 
 def _apply_statement_timeout(db: Session) -> None:
@@ -490,19 +506,17 @@ def envelope(model: type[ModelT], *, caliber: str,
 
 
 def _count_of(result: Any) -> Optional[int]:
-    """从一个出参里猜出「多少行」。
-
-    只认三个约定的键（``items`` / ``rows`` / ``records``）—— 猜不出来就
-    返回 ``None``，不硬凑。
-
-    出参现在是 **Pydantic 模型**（``app/mcp/schemas.py``），所以先摊成字典
-    再找那几个键；模型实例摊出来的键与模型字段一致。
-    """
+    """从一个出参里猜出「多少行」，直接读属性不触发整树 model_dump()。"""
+    _COUNT_KEYS = ("items", "rows", "sources", "links", "series", "applied", "records")
     if isinstance(result, BaseModel):
-        result = result.model_dump()
+        for key in _COUNT_KEYS:
+            value = getattr(result, key, None)
+            if isinstance(value, list):
+                return len(value)
+        return None
     if not isinstance(result, dict):
         return None
-    for key in ("items", "rows", "records"):
+    for key in _COUNT_KEYS:
         value = result.get(key)
         if isinstance(value, list):
             return len(value)
