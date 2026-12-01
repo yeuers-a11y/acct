@@ -144,8 +144,68 @@
               </span>
             </div>
 
-            <div v-if="group.note" class="vd-group-note">
-              说明：{{ group.note }}
+            <div v-if="editingNoteGroupId === group.id" class="vd-group-note-editor">
+              <el-input
+                v-model="editingNoteDraft"
+                type="textarea"
+                :autosize="{ minRows: 2, maxRows: 4 }"
+                maxlength="500"
+                show-word-limit
+                placeholder="填写核对说明或容缺原因（留空保存即删除说明）"
+              />
+              <div class="vd-group-note-editor-actions">
+                <el-button size="small" :disabled="busy" @click="cancelEditNote">取消</el-button>
+                <el-popconfirm
+                  v-if="group.note"
+                  title="确认删除这条说明？"
+                  confirm-button-text="确认删除"
+                  cancel-button-text="取消"
+                  width="200"
+                  @confirm="clearGroupNote(group)"
+                >
+                  <template #reference>
+                    <el-button size="small" type="danger" plain :disabled="busy">
+                      删除说明
+                    </el-button>
+                  </template>
+                </el-popconfirm>
+                <el-button
+                  size="small"
+                  type="primary"
+                  :loading="busy"
+                  :disabled="busy || !isNoteDirty(group)"
+                  @click="saveGroupNote(group)"
+                >
+                  保存说明
+                </el-button>
+              </div>
+            </div>
+            <div v-else-if="group.note" class="vd-group-note">
+              <span class="vd-group-note-text">说明：{{ group.note }}</span>
+              <span v-if="canEditGroupNote(group)" class="vd-group-note-ops">
+                <el-button size="small" link type="primary" :disabled="busy" @click="startEditNote(group)">
+                  修改
+                </el-button>
+                <el-popconfirm
+                  title="确认删除这条说明？"
+                  confirm-button-text="确认删除"
+                  cancel-button-text="取消"
+                  width="200"
+                  @confirm="clearGroupNote(group)"
+                >
+                  <template #reference>
+                    <el-button size="small" link type="danger" :disabled="busy">
+                      删除
+                    </el-button>
+                  </template>
+                </el-popconfirm>
+              </span>
+            </div>
+            <div v-else-if="canEditGroupNote(group)" class="vd-group-note-empty">
+              <span>暂无说明</span>
+              <el-button size="small" link type="primary" :disabled="busy" @click="startEditNote(group)">
+                + 添加说明
+              </el-button>
             </div>
 
             <div v-if="!group.bankItems.length" class="vd-offset-tip">
@@ -190,7 +250,7 @@
 <script setup>
 import { computed, ref, watch } from 'vue'
 import { extractApiError, fetchVoucherDetail } from '../api'
-import { bookTone, cash, money } from '../model'
+import { bookTone, canWriteReconciliationGroup, cash, money } from '../model'
 
 const props = defineProps({
   modelValue: { type: Boolean, default: false },
@@ -202,13 +262,18 @@ const props = defineProps({
   fallbackEntry: { type: Object, default: null },
   relatedGroups: { type: Array, default: () => [] },
   books: { type: Array, default: () => [] },
+  canWriteBooks: { type: Array, default: () => [] },
+  readonly: { type: Boolean, default: false },
+  busy: { type: Boolean, default: false },
 })
 
-const emit = defineEmits(['update:modelValue', 'inspect-tx'])
+const emit = defineEmits(['update:modelValue', 'inspect-tx', 'update-group-note'])
 
 const loading = ref(false)
 const loadError = ref('')
 const voucher = ref(null)
+const editingNoteGroupId = ref(null)
+const editingNoteDraft = ref('')
 let reqSeq = 0
 
 const tone = computed(() => bookTone(props.bookId, props.books))
@@ -233,9 +298,51 @@ async function loadDetail() {
 
 watch(
   () => [props.modelValue, props.bookId, props.voucherId],
-  () => { loadDetail() },
+  () => {
+    editingNoteGroupId.value = null
+    editingNoteDraft.value = ''
+    loadDetail()
+  },
   { immediate: true },
 )
+
+function canEditGroupNote(group) {
+  return !props.readonly && group?.active !== false && canWriteReconciliationGroup(group, props.canWriteBooks)
+}
+
+function startEditNote(group) {
+  editingNoteGroupId.value = group.id
+  editingNoteDraft.value = String(group.note || '')
+}
+
+function cancelEditNote() {
+  editingNoteGroupId.value = null
+  editingNoteDraft.value = ''
+}
+
+function isNoteDirty(group) {
+  return editingNoteDraft.value.trim() !== String(group.note || '').trim()
+}
+
+function saveGroupNote(group) {
+  if (!canEditGroupNote(group) || props.busy) return
+  emit('update-group-note', {
+    groupId: group.id,
+    note: editingNoteDraft.value.trim(),
+    onDone: () => { cancelEditNote() },
+  })
+}
+
+function clearGroupNote(group) {
+  if (!canEditGroupNote(group) || props.busy) return
+  emit('update-group-note', {
+    groupId: group.id,
+    note: '',
+    onDone: () => {
+      if (editingNoteGroupId.value === group.id) cancelEditNote()
+    },
+  })
+}
 
 const isPosted = computed(() => {
   const status = voucher.value?.status || props.fallbackEntry?.voucher_status
@@ -531,11 +638,58 @@ function groupKindLabel(g) {
 }
 
 .vd-group-note {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
   padding: 7px 12px;
   font-size: 12px;
   color: #b45309;
   background: #fffbeb;
   border-bottom: 1px solid #fde68a;
+}
+
+.vd-group-note-text {
+  flex: 1;
+  min-width: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  line-height: 1.5;
+}
+
+.vd-group-note-ops {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.vd-group-note-empty {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 12px;
+  font-size: 12px;
+  color: var(--cwq-muted, #909399);
+  background: #fcfcfd;
+  border-bottom: 1px solid var(--cwq-hairline, #e8ebf0);
+}
+
+.vd-group-note-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  background: #fffbeb;
+  border-bottom: 1px solid #fde68a;
+}
+
+.vd-group-note-editor-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
 }
 
 .vd-offset-tip {

@@ -75,6 +75,70 @@
           </span>
         </div>
 
+        <div v-if="editingNote" class="td-group-note-editor">
+          <el-input
+            v-model="editingNoteDraft"
+            type="textarea"
+            :autosize="{ minRows: 2, maxRows: 4 }"
+            maxlength="500"
+            show-word-limit
+            placeholder="填写核对说明或容缺原因（留空保存即删除说明）"
+          />
+          <div class="td-group-note-editor-actions">
+            <el-button size="small" :disabled="busy" @click="cancelEditNote">取消</el-button>
+            <el-popconfirm
+              v-if="group.note"
+              title="确认删除这条说明？"
+              confirm-button-text="确认删除"
+              cancel-button-text="取消"
+              width="200"
+              @confirm="clearNote"
+            >
+              <template #reference>
+                <el-button size="small" type="danger" plain :disabled="busy">
+                  删除说明
+                </el-button>
+              </template>
+            </el-popconfirm>
+            <el-button
+              size="small"
+              type="primary"
+              :loading="busy"
+              :disabled="busy || !isNoteDirty"
+              @click="saveNote"
+            >
+              保存说明
+            </el-button>
+          </div>
+        </div>
+        <div v-else-if="group.note" class="td-group-note">
+          <span class="td-group-note-text">说明：{{ group.note }}</span>
+          <span v-if="canEditNote" class="td-group-note-ops">
+            <el-button size="small" link type="primary" :disabled="busy" @click="startEditNote">
+              修改
+            </el-button>
+            <el-popconfirm
+              title="确认删除这条说明？"
+              confirm-button-text="确认删除"
+              cancel-button-text="取消"
+              width="200"
+              @confirm="clearNote"
+            >
+              <template #reference>
+                <el-button size="small" link type="danger" :disabled="busy">
+                  删除
+                </el-button>
+              </template>
+            </el-popconfirm>
+          </span>
+        </div>
+        <div v-else-if="canEditNote" class="td-group-note-empty">
+          <span>暂无说明</span>
+          <el-button size="small" link type="primary" :disabled="busy" @click="startEditNote">
+            + 添加说明
+          </el-button>
+        </div>
+
         <div v-if="group.entryItems.length" class="td-linked-list">
           <div
             v-for="entry in group.entryItems"
@@ -129,17 +193,67 @@
 </template>
 
 <script setup>
-import { bookTone, cash, money } from '../model'
+import { computed, ref, watch } from 'vue'
+import { bookTone, canWriteReconciliationGroup, cash, money } from '../model'
 
 const props = defineProps({
   modelValue: { type: Boolean, default: false },
   tx: { type: Object, default: null },
   group: { type: Object, default: null },
   books: { type: Array, default: () => [] },
+  canWriteBooks: { type: Array, default: () => [] },
+  readonly: { type: Boolean, default: false },
   busy: { type: Boolean, default: false },
 })
 
-const emit = defineEmits(['update:modelValue', 'preview-voucher'])
+const emit = defineEmits(['update:modelValue', 'preview-voucher', 'update-group-note'])
+
+const editingNote = ref(false)
+const editingNoteDraft = ref('')
+
+watch(
+  () => [props.modelValue, props.tx?.id, props.group?.id],
+  () => {
+    editingNote.value = false
+    editingNoteDraft.value = ''
+  },
+)
+
+const canEditNote = computed(() =>
+  Boolean(!props.readonly && props.group?.active !== false && canWriteReconciliationGroup(props.group, props.canWriteBooks)),
+)
+
+const isNoteDirty = computed(() =>
+  editingNoteDraft.value.trim() !== String(props.group?.note || '').trim(),
+)
+
+function startEditNote() {
+  editingNote.value = true
+  editingNoteDraft.value = String(props.group?.note || '')
+}
+
+function cancelEditNote() {
+  editingNote.value = false
+  editingNoteDraft.value = ''
+}
+
+function saveNote() {
+  if (!canEditNote.value || !props.group || props.busy) return
+  emit('update-group-note', {
+    groupId: props.group.id,
+    note: editingNoteDraft.value.trim(),
+    onDone: () => { cancelEditNote() },
+  })
+}
+
+function clearNote() {
+  if (!canEditNote.value || !props.group || props.busy) return
+  emit('update-group-note', {
+    groupId: props.group.id,
+    note: '',
+    onDone: () => { cancelEditNote() },
+  })
+}
 
 function pillStyle(bookId) {
   const tone = bookTone(bookId, props.books)
@@ -250,6 +364,67 @@ function pillStyle(bookId) {
   border: 1px solid var(--cwq-border, #e4e7ed);
   border-radius: 10px;
   background: #fff;
+}
+
+.td-group-note {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 8px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  font-size: 12px;
+  color: #b45309;
+  background: #fffbeb;
+  border: 1px solid #fde68a;
+}
+
+.td-group-note-text {
+  flex: 1;
+  min-width: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  line-height: 1.5;
+}
+
+.td-group-note-ops {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.td-group-note-empty {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+  padding: 6px 12px;
+  border-radius: 8px;
+  font-size: 12px;
+  color: var(--cwq-muted, #909399);
+  background: #fcfcfd;
+  border: 1px dashed var(--cwq-border, #e4e7ed);
+}
+
+.td-group-note-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 8px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: #fffbeb;
+  border: 1px solid #fde68a;
+}
+
+.td-group-note-editor-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
 }
 
 .td-source-item {

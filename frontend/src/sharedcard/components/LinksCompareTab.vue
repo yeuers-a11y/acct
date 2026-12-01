@@ -172,9 +172,39 @@
               </span>
             </div>
 
-            <span v-if="g.note" class="pair-note" :title="g.note">
-              说明：{{ g.note }}
+            <span v-if="g.note" class="pair-note-wrap">
+              <span class="pair-note" :title="g.note">
+                说明：{{ g.note }}
+              </span>
+              <template v-if="canEditNote(g) && editingNoteGroupId !== g.id">
+                <el-button size="small" link type="primary" :disabled="busy" @click="startEditNote(g)">
+                  修改
+                </el-button>
+                <el-popconfirm
+                  title="确认删除这条说明？"
+                  confirm-button-text="确认删除"
+                  cancel-button-text="取消"
+                  width="200"
+                  @confirm="clearNote(g)"
+                >
+                  <template #reference>
+                    <el-button size="small" link type="danger" :disabled="busy">
+                      删除
+                    </el-button>
+                  </template>
+                </el-popconfirm>
+              </template>
             </span>
+            <el-button
+              v-else-if="canEditNote(g) && editingNoteGroupId !== g.id"
+              size="small"
+              link
+              type="primary"
+              :disabled="busy"
+              @click="startEditNote(g)"
+            >
+              + 添加说明
+            </el-button>
           </div>
 
           <div class="pair-head-right">
@@ -229,6 +259,44 @@
             </el-popconfirm>
           </div>
         </header>
+
+        <!-- 核对组说明行内编辑器 -->
+        <div v-if="editingNoteGroupId === g.id" class="pair-note-editor">
+          <el-input
+            v-model="editingNoteDraft"
+            type="textarea"
+            :autosize="{ minRows: 2, maxRows: 4 }"
+            maxlength="500"
+            show-word-limit
+            placeholder="填写核对说明或容缺原因（留空保存即删除说明）"
+          />
+          <div class="pair-note-editor-actions">
+            <el-button size="small" :disabled="busy" @click="cancelEditNote">取消</el-button>
+            <el-popconfirm
+              v-if="g.note"
+              title="确认删除这条说明？"
+              confirm-button-text="确认删除"
+              cancel-button-text="取消"
+              width="200"
+              @confirm="clearNote(g)"
+            >
+              <template #reference>
+                <el-button size="small" type="danger" plain :disabled="busy">
+                  删除说明
+                </el-button>
+              </template>
+            </el-popconfirm>
+            <el-button
+              size="small"
+              type="primary"
+              :loading="busy"
+              :disabled="busy || !isNoteDirty(g)"
+              @click="saveEditNote(g)"
+            >
+              保存说明
+            </el-button>
+          </div>
+        </div>
 
         <!-- 左右对称对照区 -->
         <div class="pair-body">
@@ -378,7 +446,7 @@
 import { computed, reactive, ref, watch } from 'vue'
 import { Connection, Search, Switch, Warning } from '@element-plus/icons-vue'
 import { formatDate } from '@/utils/datetime'
-import { bookTone, cash, evaluateMergeGroups, filterReconciliationGroups } from '../model'
+import { bookTone, canWriteReconciliationGroup, cash, evaluateMergeGroups, filterReconciliationGroups } from '../model'
 
 const props = defineProps({
   activeGroups: { type: Array, default: () => [] },
@@ -392,7 +460,15 @@ const props = defineProps({
   readonly: { type: Boolean, default: false },
 })
 
-const emit = defineEmits(['preview-voucher', 'inspect-tx', 'revoke', 'topup-group', 'merge-groups', 'go-work'])
+const emit = defineEmits([
+  'preview-voucher',
+  'inspect-tx',
+  'revoke',
+  'topup-group',
+  'merge-groups',
+  'update-group-note',
+  'go-work',
+])
 
 const filters = reactive({
   query: '',
@@ -413,6 +489,8 @@ const pageSize = ref(20)
 const currentPage = ref(1)
 const selectedMergeIds = ref(new Set())
 const mergeNote = ref('')
+const editingNoteGroupId = ref(null)
+const editingNoteDraft = ref('')
 
 const bookMap = computed(() => new Map((props.books || []).map(b => [b.id, b])))
 
@@ -459,6 +537,10 @@ watch(
     const validIds = new Set((groups || []).filter(g => g.active && g.kind === 'partial').map(g => g.id))
     const next = new Set([...selectedMergeIds.value].filter(id => validIds.has(id)))
     if (next.size !== selectedMergeIds.value.size) selectedMergeIds.value = next
+    if (editingNoteGroupId.value !== null) {
+      const stillActive = (groups || []).some(g => g.active && g.id === editingNoteGroupId.value)
+      if (!stillActive) cancelEditNote()
+    }
   },
 )
 
@@ -530,8 +612,45 @@ function pillStyle(bookId) {
 }
 
 function canRevokeGroup(g) {
-  if (!props.canWriteBooks?.length) return false
-  return [...g.bookIds].every(bid => props.canWriteBooks.includes(bid))
+  return canWriteReconciliationGroup(g, props.canWriteBooks)
+}
+
+function canEditNote(g) {
+  return Boolean(g?.active && !props.readonly && canRevokeGroup(g))
+}
+
+function startEditNote(g) {
+  editingNoteGroupId.value = g.id
+  editingNoteDraft.value = String(g.note || '')
+}
+
+function cancelEditNote() {
+  editingNoteGroupId.value = null
+  editingNoteDraft.value = ''
+}
+
+function isNoteDirty(g) {
+  return editingNoteDraft.value.trim() !== String(g.note || '').trim()
+}
+
+function saveEditNote(g) {
+  if (!canEditNote(g) || props.busy) return
+  emit('update-group-note', {
+    groupId: g.id,
+    note: editingNoteDraft.value.trim(),
+    onDone: () => { cancelEditNote() },
+  })
+}
+
+function clearNote(g) {
+  if (!canEditNote(g) || props.busy) return
+  emit('update-group-note', {
+    groupId: g.id,
+    note: '',
+    onDone: () => {
+      if (editingNoteGroupId.value === g.id) cancelEditNote()
+    },
+  })
 }
 
 function statusTagType(g) {
@@ -809,6 +928,13 @@ function statusTagText(g) {
   font-weight: 600;
 }
 
+.pair-note-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
 .pair-note {
   font-size: 12px;
   color: #b45309;
@@ -820,6 +946,22 @@ function statusTagText(g) {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.pair-note-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 14px;
+  background: #fffbeb;
+  border-bottom: 1px solid #fde68a;
+}
+
+.pair-note-editor-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
 }
 
 .pair-totals {

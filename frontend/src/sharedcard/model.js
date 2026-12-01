@@ -1050,3 +1050,25 @@ export function filterReconciliationGroups(enriched = [], {
     return haystack.includes(normQuery)
   })
 }
+
+/**
+ * 当前用户是否拥有该核对组涉及全部账套的写权限。
+ */
+export function canWriteReconciliationGroup(group, canWriteBooks = []) {
+  if (!group || !Array.isArray(canWriteBooks) || !canWriteBooks.length) return false
+  const writable = new Set(canWriteBooks.map(Number))
+  const required = new Set()
+  if (group.bookIds) {
+    for (const bid of group.bookIds) {
+      if (Number(bid)) required.add(Number(bid))
+    }
+  }
+  if (Array.isArray(group.books)) {
+    for (const b of group.books) {
+      if (b && Number(b.book_id)) required.add(Number(b.book_id))
+    }
+  }
+  if (Number(group.book_id)) required.add(Number(group.book_id))
+  if (!required.size) return writable.size > 0
+  return [...required].every(bid => writable.has(bid))
+}

@@ -807,3 +807,36 @@ test('多容缺组合并：支持合并为更大容缺组、并入新凭证、�
   assert.equal(noPermRes.ok, false)
   assert.match(noPermRes.text, /写权限/)
 })
+
+test('核对组说明管理：权限校验与关联对照/凭证抽屉/流水抽屉均接入添加修改删除能力', async () => {
+  const { readFileSync } = await import('node:fs')
+  const { resolve } = await import('node:path')
+  const { canWriteReconciliationGroup } = model
+
+  // 1. 跨账套核对组需全部账套可写，单账套与银行收支互抵按落点 book_id 判断
+  assert.equal(canWriteReconciliationGroup({ bookIds: new Set([1, 2]) }, [1, 2]), true)
+  assert.equal(canWriteReconciliationGroup({ bookIds: new Set([1, 2]) }, [1]), false)
+  assert.equal(canWriteReconciliationGroup({ book_id: 3, bookIds: new Set() }, [3]), true)
+  assert.equal(canWriteReconciliationGroup({ book_id: 3, bookIds: new Set() }, [1, 2]), false)
+  assert.equal(canWriteReconciliationGroup({ book_id: 1 }, []), false)
+
+  // 2. 页面与抽屉组件均已接入说明的添加、修改、删除交互与 PATCH 接口
+  const readSrc = rel => readFileSync(resolve(process.cwd(), 'src/sharedcard', rel), 'utf8')
+  const viewSrc = readSrc('SharedCardView.vue')
+  const linksSrc = readSrc('components/LinksCompareTab.vue')
+  const voucherDrawerSrc = readSrc('components/VoucherPreviewDrawer.vue')
+  const txDrawerSrc = readSrc('components/TxDetailDrawer.vue')
+
+  assert.match(viewSrc, /api\.patch\(`\/cards\/\$\{card\.value\.id\}\/reconciliations\/\$\{groupId\}`/)
+  assert.match(viewSrc, /@update-group-note="onUpdateGroupNote"/)
+  for (const [name, src] of [
+    ['LinksCompareTab', linksSrc],
+    ['VoucherPreviewDrawer', voucherDrawerSrc],
+    ['TxDetailDrawer', txDrawerSrc],
+  ]) {
+    assert.match(src, /update-group-note/, `${name} 应派发 update-group-note 事件`)
+    assert.match(src, /添加说明/, `${name} 应提供添加说明入口`)
+    assert.match(src, /保存说明/, `${name} 应提供保存说明操作`)
+    assert.match(src, /删除/, `${name} 应提供删除说明操作`)
+  }
+})

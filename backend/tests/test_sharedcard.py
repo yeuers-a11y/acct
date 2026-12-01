@@ -4123,3 +4123,136 @@ def test_占用冲突只认唯一违例():
     with pytest.raises(HTTPException) as caught:
         _claim_conflict(DBAPIError("insert", {}, _UniqueViolation()), "已被占用")
     assert caught.value.status_code == 409
+
+
+def test_核对组说明支持添加修改和删除(shared, client, auth, db, admin_user, plain_user, loaded, cash_subjects):
+    """生效核对组（含容缺组与已核平组）可通过 PATCH 添加、修改、清空说明；已撤销组与只读用户被拒。"""
+    rows = _rows(shared, client, auth, loaded["stmt_id"])
+    row1 = _seq_row(rows, 1)  # OUT 9,780
+    row5 = _seq_row(rows, 5)  # IN 7,401
+    item = cash_subjects[0]
+    maker = build_voucher_factory(db, item["book"], admin_user)
+    v_partial = maker(
+        "2026-08-31",
+        dr=[(item["counter"].code, Decimal(str(row1["amount"])) + Decimal("100"), "容缺凭证")],
+        cr=[(item["cash"].code, Decimal(str(row1["amount"])) + Decimal("100"), "容缺凭证")],
+    )
+    v_balanced = maker(
+        "2026-08-31",
+        dr=[(item["cash"].code, Decimal(str(row5["amount"])), "核平凭证")],
+        cr=[(item["counter"].code, Decimal(str(row5["amount"])), "核平凭证")],
+    )
+    path = shared + f'/cards/{loaded["card_id"]}'
+    workspace = _json(client.get(path + '/workspace', headers=auth))
+    tx1 = next(t for t in workspace['transactions']
+               if any(s['row_id'] == row1['id'] for s in t['sources']))
+    tx5 = next(t for t in workspace['transactions']
+               if any(s['row_id'] == row5['id'] for s in t['sources']))
+    e_partial = next(e for e in workspace['entries'] if e['voucher_id'] == v_partial.id)
+    e_balanced = next(e for e in workspace['entries'] if e['voucher_id'] == v_balanced.id)
+    bank_keys = ('id', 'card_id', 'tx_date', 'tx_time', 'direction', 'amount_cents', 'balance_cents')
+    entry_keys = ('id', 'book_id', 'voucher_id', 'voucher_no', 'voucher_date', 'period',
+                  'subject_code', 'amount_cents', 'direction', 'summary', 'voucher_status')
+
+    partial_group = _json(client.post(path + '/reconciliations', headers=auth, json={
+        'bank': [tx1['id']],
+        'entries': [e_partial['id']],
+        'bank_snapshot': [{k: tx1.get(k) for k in bank_keys}],
+        'entry_snapshot': [{k: e_partial.get(k) for k in entry_keys}],
+        'note': '初始容缺说明',
+    }))['group']
+    balanced_group = _json(client.post(path + '/reconciliations', headers=auth, json={
+        'bank': [tx5['id']],
+        'entries': [e_balanced['id']],
+        'bank_snapshot': [{k: tx5.get(k) for k in bank_keys}],
+        'entry_snapshot': [{k: e_balanced.get(k) for k in entry_keys}],
+        'note': '',
+    }))['group']
+    assert partial_group['note'] == '初始容缺说明'
+    assert balanced_group['note'] == ''
+
+    # 1. 修改容缺组说明
+    edited = _json(client.patch(
+        f"{path}/reconciliations/{partial_group['id']}",
+        headers=auth,
+        json={'note': '  已联系银行，下周补差额  '},
+    ))['group']
+    assert edited['id'] == partial_group['id']
+    assert edited['note'] == '已联系银行，下周补差额'
+    assert edited['diff_cents'] == partial_group['diff_cents']
+
+    # 2. 删除（清空）容缺组说明
+    cleared = _json(client.patch(
+        f"{path}/reconciliations/{partial_group['id']}",
+        headers=auth,
+        json={'note': ''},
+    ))['group']
+    assert cleared['note'] == ''
+
+    # 3. 容缺组清空后再重新添加说明
+    readded = _json(client.patch(
+        f"{path}/reconciliations/{partial_group['id']}",
+        headers=auth,
+        json={'note': '重新补充容缺说明'},
+    ))['group']
+    assert readded['note'] == '重新补充容缺说明'
+
+    # 4. 已核平组原本无说明 -> 添加说明 -> 落库可查
+    added_bal = _json(client.patch(
+        f"{path}/reconciliations/{balanced_group['id']}",
+        headers=auth,
+        json={'note': '已核对回单编号 8801'},
+    ))['group']
+    assert added_bal['note'] == '已核对回单编号 8801'
+
+    fresh = _json(client.get(path + '/workspace', headers=auth))
+    by_id = {g['id']: g for g in fresh['groups']}
+    assert by_id[partial_group['id']]['note'] == '重新补充容缺说明'
+    assert by_id[balanced_group['id']]['note'] == '已核对回单编号 8801'
+    assert by_id[partial_group['id']]['stale'] is False
+
+    links = _json(client.get(path + '/voucher-links', headers=auth))
+    links_by_id = {item['id']: item for item in links['links']}
+    assert links_by_id[partial_group['id']]['note'] == '重新补充容缺说明'
+
+    # 5. 参数校验：缺少 note 或类型不对返回 422
+    bad_missing = client.patch(
+        f"{path}/reconciliations/{partial_group['id']}",
+        headers=auth,
+        json={},
+    )
+    assert bad_missing.status_code == 422
+    bad_type = client.patch(
+        f"{path}/reconciliations/{partial_group['id']}",
+        headers=auth,
+        json={'note': 12345},
+    )
+    assert bad_type.status_code == 422
+
+    # 6. 非卡主人即使卡设为所有人可见也不能修改说明（403）
+    from app.sharedcard.access import grant_sharedcard_access
+
+    _json(client.patch(path, headers=auth, json={'visible_to_all': True}))
+    grant_sharedcard_access(db, plain_user.id, granted_by=admin_user.id)
+    for c in cash_subjects:
+        db.add(UserBook(user_id=plain_user.id, book_id=c["book"].id, role="OWNER"))
+    db.commit()
+    login = client.post("/api/auth/login",
+                        json={"username": plain_user.username, "password": "staff123"})
+    assert login.status_code == 200, login.text
+    other_auth = {"Authorization": "Bearer " + login.json()["access_token"]}
+    denied = client.patch(
+        f"{path}/reconciliations/{partial_group['id']}",
+        headers=other_auth,
+        json={'note': '越权修改'},
+    )
+    assert denied.status_code == 403
+
+    # 7. 已撤销核对组不能再修改说明（409）
+    _json(client.delete(f"{path}/reconciliations/{balanced_group['id']}", headers=auth))
+    revoked_patch = client.patch(
+        f"{path}/reconciliations/{balanced_group['id']}",
+        headers=auth,
+        json={'note': '试图改已撤销组'},
+    )
+    assert revoked_patch.status_code == 409

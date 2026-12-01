@@ -307,6 +307,7 @@
             @revoke="onRevokeGroup"
             @topup-group="onTopupGroup"
             @merge-groups="onMergeGroups"
+            @update-group-note="onUpdateGroupNote"
             @go-work="activeTab = 'work'"
           />
 
@@ -348,7 +349,11 @@
         :fallback-entry="voucherDrawer.fallbackEntry"
         :related-groups="voucherRelatedGroups"
         :books="workspace?.books || card.members || []"
+        :can-write-books="workspace?.can_write_books || []"
+        :readonly="!isOwner"
+        :busy="busy"
         @inspect-tx="onInspectTxFromVoucher"
+        @update-group-note="onUpdateGroupNote"
       />
 
       <!-- 银行流水来源与归属抽屉 -->
@@ -357,8 +362,11 @@
         :tx="activeInspectTx"
         :group="activeInspectGroup"
         :books="workspace?.books || []"
+        :can-write-books="workspace?.can_write_books || []"
+        :readonly="!isOwner"
         :busy="busy"
         @preview-voucher="openVoucherPreview"
+        @update-group-note="onUpdateGroupNote"
       />
 
       <!-- 期间导出弹窗 -->
@@ -755,6 +763,42 @@ async function onMergeGroups({ merge_group_ids, note, verdict, onDone }) {
     message,
     onDone,
   })
+}
+
+async function onUpdateGroupNote({ groupId, note, onDone }) {
+  if (!card.value || !isOwner.value) return
+  busy.value = true
+  try {
+    const cleaned = String(note ?? '').trim()
+    const result = await api.patch(`/cards/${card.value.id}/reconciliations/${groupId}`, {
+      note: cleaned,
+    })
+    const savedNote = typeof result?.group?.note === 'string'
+      ? result.group.note
+      : cleaned
+    if (workspace.value) {
+      const nextGroups = (workspace.value.groups || []).map(g =>
+        Number(g.id) === Number(groupId) ? { ...g, note: savedNote } : g,
+      )
+      const nextHistory = (workspace.value.history || []).map(g =>
+        Number(g.id) === Number(groupId) ? { ...g, note: savedNote } : g,
+      )
+      workspace.value = {
+        ...workspace.value,
+        groups: nextGroups,
+        history: nextHistory,
+      }
+    } else {
+      await loadWorkspace(card.value.id)
+    }
+    onDone?.()
+    ElMessage.success(savedNote ? '说明已保存' : '说明已删除')
+  } catch (err) {
+    ElMessage.error(extractApiError(err))
+    await loadWorkspace(card.value.id)
+  } finally {
+    busy.value = false
+  }
 }
 
 async function onRevokeGroup(groupId) {

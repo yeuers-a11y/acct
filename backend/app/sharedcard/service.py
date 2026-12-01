@@ -2533,6 +2533,7 @@ def register_workspace(router):
     router.post("/cards/{card_id}/ownership", set_owner)
     router.post("/cards/{card_id}/reconciliations", confirm)
     router.post("/cards/{card_id}/export-view", export_view)
+    router.add("/cards/{card_id}/reconciliations/{group_id}", update_reconciliation, ["PATCH"])
     router.add("/cards/{card_id}/reconciliations/{group_id}", revoke, ["DELETE"])
 
 # -------------------------------------------------------------------------
@@ -5196,6 +5197,63 @@ def _merge_groups(ctx: Ctx, card_id: int, payload: dict, model: dict):
         "replaced_group_ids": merge_ids,
         "archived_groups": archived_groups,
     }
+
+def update_reconciliation(card_id: int, group_id: int, payload: dict, ctx: Ctx = Depends(ctx_dep)):
+    """修改（添加 / 编辑 / 清空）生效核对组的说明。
+
+    只更新 HISTORY 快照中的 ``note`` 字段，不改动金额、占用与分录/流水快照；
+    返回更新后的核对组对象供页面原地打补丁，无需重拉整个工作台。
+    """
+    _require_caps()
+    _owned_card(ctx, card_id)
+    if not isinstance(payload, dict) or "note" not in payload:
+        _fail("请提供 note 字段。")
+    raw_note = payload.get("note")
+    if raw_note is not None and not isinstance(raw_note, str):
+        _fail("说明必须是文本。")
+    note = _text(raw_note)[:500]
+    books = _books(ctx)
+    found_group = _read_across(
+        ctx, RECON_TABLE, books=books,
+        where={"card_id": int(card_id), "kind": "GROUP", "id": int(group_id)},
+    )
+    header = found_group[0] if found_group else None
+    if not header:
+        _fail("此核对组已撤销或不存在。", 409)
+    history = None
+    if header.get("group_key"):
+        found_hist = _read_across(
+            ctx, RECON_TABLE, books=books,
+            where={"card_id": int(card_id), "kind": "HISTORY",
+                   "group_key": header["group_key"]},
+        )
+        history = found_hist[0] if found_hist else None
+    if not history:
+        _fail("此核对组已撤销或不存在。", 409)
+    existing = dict(history["payload"] or {})
+    group_book_ids = {
+        int(b.get("book_id"))
+        for b in (existing.get("books") or [])
+        if isinstance(b, dict) and b.get("book_id") is not None
+    }
+    if existing.get("book_id") is not None:
+        group_book_ids.add(int(existing["book_id"]))
+    if header.get("book_id") is not None:
+        group_book_ids.add(int(header["book_id"]))
+    if history.get("book_id") is not None:
+        group_book_ids.add(int(history["book_id"]))
+    writable_books = {int(b["id"]) for b in books if b.get("can_write")}
+    if any(bid not in writable_books for bid in group_book_ids):
+        _fail("没有这本账的写权限。", 403)
+    updated = {**existing, "note": note}
+    updated.setdefault("root_id", int(group_id))
+    updated["books"] = _group_books(updated)
+    ctx.data.update(
+        RECON_TABLE, history["id"], {"payload": updated},
+        book_id=history["book_id"],
+    )
+    ctx.audit_write("sharedcard_group_note_updated")
+    return {"id": int(group_id), "ok": True, "group": _group_view(updated)}
 
 def revoke(card_id: int, group_id: int, ctx: Ctx = Depends(ctx_dep)):
     _owned_card(ctx, card_id)
