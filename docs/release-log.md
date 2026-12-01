@@ -12,6 +12,84 @@
 
 ---
 
+## 2026-12-01 · 生产机 43.138.178.174（共享卡：缺期间的成员账套不再拖空整月账面资金线）`899034df5349`
+
+**上的是什么**：宿主整包，HEAD `899034df5349`（线上被替换的那一版是
+`c46f9dae3c38`）。5 个文件、+146/−21：后端 `sharedcard/service.py`、
+`backend/tests/test_sharedcard_findings.py`，前端 `sharedcard/model.js`、
+`sharedcard/components/WorkBenchTab.vue`、`frontend/tests/sharedcard_page.test.mjs`。
+迁移链未动（schema 仍停在 `0067`），入口 `index-tUGDtThb.js`。
+
+**这一趟要解决的事**：某个成员账套停账、或新年度期间还没建时，当月的账面资金线
+原本**整月置空** —— 页面上的期初 / 本期发生额 / 期末一片空白，看不出是「这个月没数」
+还是「少了一本账」。现实里这种组合很常见（老账套停用、新账套刚建），用户看到空白
+只能自己去猜。
+
+- 后端 `build_ledger_line` / `_ledger_line_view`：只要当月有**可读到锚点**的成员账套，
+  就按已覆盖账套照常汇总；覆盖不全仍标 `complete=false`、`missing` 照旧列出，
+  但不再拖空整月合计。summary 与合计视图的借贷合计同样按「有值的期间」汇总，
+  不再要求全部期间都齐备。
+- 前端新增 `resolveLedgerPeriodValues`：顶层合计为空但 `books` 里有可读锚点时，
+  自动按已覆盖账套汇总显示；单账套视图逻辑不变。
+- 新增后端与前端用例各一条，把「一个账套缺期间、另一个照常有数」钉住。
+
+### 闸门
+
+| 闸门 | 结果 | 说明 |
+| --- | --- | --- |
+| 后端全量 pytest | **4752 passed / 24 skipped** | `-o addopts="" -n 2 -p no:randomly`，全程约 6 分钟 |
+| 前端 `node --test tests/*.test.mjs` | **350 passed / 0 failed** | 含新增「缺期间仍照常汇总」用例 |
+| 前端 `VITE_BASE=https://cdn.xins.live/ npm run build` | **通过** | brotli 预压缩 172 个文件，2465 KB → 711 KB |
+| 文档四闸（regroup / toc / refs / refs 单测） | **通过** | 11143 行、44 章、9 组；段号契约成立 |
+| `deploy/tests/test_deploy.sh` | **通过 365 / 失败 0** | 发布脚本沙箱演练 |
+| `tools/check-artifact-clean.py` | **通过**（后端 408 / deploy 48 / 前端 352 个成员） | 无 AppleDouble / `.DS_Store` |
+| `sha256sum --check` | 本地 3 个 OK；目标机再校验 3 个 OK | |
+| **GitHub Actions** | **没跑** | 产物在本地出（`dist-artifacts/release-899034df5349/`），GitHub 只做备份存档 |
+| `docker` 那一轮 | **没跑** | 离线环境装不了依赖，与本轮改动无关 |
+
+### 投放与发布
+
+产物本地出（`dist-artifacts/release-899034df5349/`，`COPYFILE_DISABLE=1`），
+五个文件投放 `/root/cwq-release-899034df5349/artifact/`，发布脚本从产物里取
+（`tar -xzf cwq-deploy-899034df5349.tar.gz -C /root/cwq-release-899034df5349/`）。
+四个参数一次给全（`APP_DIR` / `BACKUP_DIR` / `ARTIFACT_DIR` /
+`CWQ_DEPLOY_ALLOW_NONSTANDARD_APP_DIR=1`），`setsid` 脱离 SSH 会话。
+
+| 时刻 | 事件 |
+| --- | --- |
+| 18:04 | 目标机复核三个归档 OK，产物版本 `899034df5349` |
+| 18:04:33 | 静态资源按哈希增量上传 OSS（174 个文件，跳过 74 个已存在的） |
+| 18:04:38 | 边缘缓存校正：174 个带 ACAO，0 个异常 |
+| 18:04:55 | 前端 `dist -> releases/dist-899034df5349-20261201-180416` |
+| 18:05:00 | `/api/health` 应答；前端在服务且线上跑的就是这一版 |
+| 18:05:03 | **发布完成（退出码 0）**，全程约 50 秒 |
+
+日志 `/root/deploy-899034df5349.log`，退出码 `/root/deploy-899034df5349.exit`（= **0**）。
+
+### 发布后核验（生产，只读）
+
+| 检查 | 结果 |
+| --- | --- |
+| `runtime-config.js` 的 `version` | `899034df5349`（`apiBase=/api`、`assetBase=https://cdn.xins.live/`） |
+| 入口 `index-tUGDtThb.js`（CDN） | **sha256 与本地构建一致**（`4d321960…`），`200`、339,848 字节 |
+| 含新逻辑的 chunk `index-O9qXaXHv.js` | 本地 / CDN / 线上服务器三处 sha256 一致（`6bda05f0…`），含 `opening_cents` 新逻辑 |
+| 线上后端代码 | `sharedcard/service.py` 有 6 处 `has_totals` 新判定 |
+| `systemctl is-active cwq-api` / `/api/health` | `active` / `{"ok":true,"service":"cwq-accounting","env":"prod"}` |
+| `frontend/dist` 指向 | `releases/dist-899034df5349-20261201-180416` |
+| `POST /api/mcp` | `401`（到达源站） |
+| 重启后日志 | 无应用侧告警（只有 systemd-ssh-generator 的 AF_VSOCK 噪音，与本轮无关） |
+
+**没做的核验**：没有在生产页面上用浏览器登录点一遍（自动模式登录分类器挡着）。
+替代证据是**字节一致性** —— 线上入口 chunk 与本地跑过 350 条前端用例的那份构建
+逐字节相同。
+
+### 已知问题 / 待办
+
+1. **已打开着的浏览器窗口要刷新一次** —— 旧 chunk 会 404。
+2. **本次改动的实际效果还没有生产真实样本**：缺期间的成员账套组合只在测试库验证过。
+
+---
+
 ## 2026-12-01 · 生产机 43.138.178.174（共享卡：核对组说明可改，不必撤销重建）`c46f9dae3c38`
 
 **上的是什么**：宿主整包，HEAD `c46f9dae3c38`（线上被替换的那一版是
