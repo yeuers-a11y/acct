@@ -9,10 +9,13 @@ Create Date: 2026-12-01
 ``app/sharedcard/ctx.py`` 的数据层，按 ``UserBook`` 实时收窄，不落第二份名单。
 
 只加一列，不动任何数据；降级删回这一列即可。
+
+**必须能重放**：``test_migration_guardrails`` 会把结构打回旧形态、stamp 回
+旧版本再升级到 head —— 那时这一列已经在库里了。所以用 ``IF NOT EXISTS``，
+重跑不报 ``DuplicateColumn``。
 """
 from __future__ import annotations
 
-import sqlalchemy as sa
 from alembic import op
 
 revision = "0067_sharedcard_visible_to_all"
@@ -22,12 +25,11 @@ depends_on = None
 
 
 def upgrade() -> None:
-    op.add_column(
-        "sharedcard_card",
-        sa.Column("visible_to_all", sa.Boolean(), nullable=False,
-                  server_default=sa.text("false")),
-    )
+    op.execute(
+        "ALTER TABLE sharedcard_card "
+        "ADD COLUMN IF NOT EXISTS visible_to_all BOOLEAN NOT NULL DEFAULT false")
 
 
 def downgrade() -> None:
-    op.drop_column("sharedcard_card", "visible_to_all")
+    op.execute(
+        "ALTER TABLE sharedcard_card DROP COLUMN IF EXISTS visible_to_all")

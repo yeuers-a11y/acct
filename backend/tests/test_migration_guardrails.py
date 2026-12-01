@@ -1014,6 +1014,7 @@ def test_head_是本文件认识的那一版():
         "0064_report_baseline_template",      # 数据：报表版式内置为系统基线（print_template 全局行）
         "0065_db_tuning_indexes",             # 索引调优：调度器标记局部索引 + 删 4 条冗余 + 补 3 条外键索引
         "0066_mcp_hot_path_indexes",          # MCP 高频只读路径复合索引（voucher / subject / bank_statement / row）
+        "0067_sharedcard_visible_to_all",     # 共享卡：卡表加「所有人可见」开关（默认关闭）
     }, (
         f"head 变成了 {head_revision()!r} —— 迁移链是不是被改动了？"
         "（新增 revision 的话，把新 head 登记进上面那个集合）")
