@@ -12,6 +12,89 @@
 
 ---
 
+## 2026-12-01 · 生产机 43.138.178.174（对账单：兼容中国银行的竖排 PDF）`924e18cc3631`
+
+**上的是什么**：宿主整包，HEAD `924e18cc3631`（线上被替换的那一版是 `1b2004832770`）。
+4 个文件、+468/−12：后端 `bankstatement/pdf_table.py`、`semantics.py`、`aliases.py`
+与解析用例。前端与 `deploy/` 逐字未变，迁移链未动（schema 仍停在 `0067`）。
+
+**这一趟要解决的事**：中国银行的对账单是整页 `/Rotate 90` 的竖排 PDF，
+一行画成一段文字、格与格之间只有一个 `|`，日期印成六位 `YYMMDD`。
+三条都不在原来的解析路子里，导入后一行也认不出来。
+
+- `pdf_table`：竖排页先把页面对象转正（90/180/270），取字只留本行
+  （行距 8.3 与字高 8.37 擦边，22 个文字对象里 12 个会把相邻行带进来）；
+  整行一段文字的表格按 `|` 切格、按日期格分行，摘要折行按位置接回上一行，
+  重复的中英文表头跳过；多页拼网格时按页错开 y
+- `semantics`：六位 `YYMMDD` 先自己拆（`%Y` 会把它贪心拆成 2611-02-03），
+  日历校验不过就当没有日期；账号/户名/开户行/币种的冒号可有可无，户名认「账户名称」
+- `aliases`：包含匹配里 `EXTRA` 兜底列排在具体字段之后，
+  「凭证号码/业务编号/用途/摘要」不再被「凭证号」抢走
+
+### 闸门
+
+| 闸门 | 结果 | 说明 |
+| --- | --- | --- |
+| 后端全量 pytest | **通过（exit 0，4750 passed / 24 skipped）** | `PLUGIN_ENABLED=false -o addopts="" -n 2` |
+| 前端 `node --test tests/*.test.mjs` | **348 passed / 0 failed** | |
+| 前端 `VITE_BASE=https://cdn.xins.live/ npm run build` | **通过** | brotli 预压缩 172 个文件，2454 KB → 710 KB |
+| 文档三闸（regroup / toc / refs） | **全过** | 重建后 `ARCHITECTURE.md` 无 diff |
+| `deploy/tests/test_deploy.sh` 沙箱演练 | **通过 365 / 失败 0** | 在干净的 HEAD 工作树上跑 |
+| `tools/check-artifact-clean.py` | **通过**（后端 408 / deploy 48 / 前端 352 个成员） | 三份 `sha256sum -c` 本地与目标机均 OK |
+| **GitHub Actions** | **未跑** | 沿用「本地出产物、GitHub 只存档」流程；推送 `8ea02df`、`924e18c` 成功 |
+| `docker build -t cwq-api:ci backend` | **未跑** | 离线环境装不了依赖 |
+
+### 投放与发布
+
+产物在**干净的 HEAD 工作树**（`git worktree`）上出，`dist-artifacts/release-924e18cc3631/`；
+工作区里另有并发会话未提交的 `deploy/cert-auto/*` 与 `deploy/target-host.md`，
+**没有**带进产物。五个文件投放 `/root/cwq-release-924e18cc3631/artifact/`，
+目标机复核校验和 OK。发布脚本从产物里取，四个参数一次给全，`setsid` 脱离 SSH。
+
+| 时刻 | 事件 |
+| --- | --- |
+| 15:36:34 | 产物校验和通过，版本 `924e18cc3631`；发布脚本与产物同版（`2bd107299862`） |
+| 15:36:41 | 锁文件与现网一致 —— 依赖不变，venv 未改写 |
+| 15:36:43 | 数据库已备份（`database-before-migration.sql`） |
+| 15:36:45 | `schema 版本：0067_sharedcard_visible_to_all (head)`（与迁移前相同 ⇒ 迁移是空操作）；启动预检通过；socket 判定四项全过 |
+| 15:36:46 | 代码切到 `924e18cc3631`；静态资源按哈希增量上传 OSS（174 个，跳过 74 个已存在的），边缘缓存 174 个带 ACAO |
+| 15:37:12 | 前端 `dist -> releases/dist-924e18cc3631-20261201-153634` |
+| 15:37:16 | `/api/health` 应答；前端在服务且版本对账通过 |
+| 15:37:19 | 7/7 发布后体检通过，**退出码 0，发布完成**（全程约 45 秒） |
+
+日志 `/root/deploy-924e18cc3631.log`，退出码 `/root/deploy-924e18cc3631.exit`（= **0**）。
+
+### 发布后核验（生产，只读）
+
+| 检查 | 结果 |
+| --- | --- |
+| `runtime-config.js` | `version=924e18cc3631`、`apiBase=/api`、`assetBase=https://cdn.xins.live/` |
+| `systemctl is-active cwq-api` / `/api/health` / `POST /api/mcp` | `active` / `200` / `401` |
+| `alembic current` | `0067_sharedcard_visible_to_all (head)` |
+| 线上代码 | `backend/app/bankstatement/pdf_table.py` 含 `_upright` / `_grid_from_pipe_rows` |
+| **用真实中行件在生产机上跑新代码** | 6 行 × 11 格；借方 35,258.81 / 贷方 33,000.00 / 期末 626.22，与文件自印数字一致；`diagnosis=[]`；账号 426082162015、户名、开户行都抽出来 |
+| 重启后日志 | `journalctl -u cwq-api -p warning --since -10min` 无条目 |
+
+**「生产机跑新代码」这一条是怎么做的**：把 2026.11 那份对账单传到 `/tmp`，
+用站点 venv（Python 3.11.17 / Linux）以 `cwq` 身份跑 `extract_grid → parse_grid`，
+`PYTHONDONTWRITEBYTECODE=1`，跑完即删。这一条专门用来关掉「macOS 的 pdfium
+与 Linux 不同」这个风险 —— 现在不是推断了。
+
+**没做的核验**：没有在界面上用浏览器登录、走一遍「上传对账单 → 看解析结果」
+（自动模式登录分类器挡着）。替代证据是同一份真实件在生产机上直接跑出的数字。
+
+### 已知问题 / 待办
+
+1. **已打开着的浏览器窗口要刷新一次** —— 旧 chunk 会 404。
+2. 摘要格里真出现一个 `|` 会让该行整体错位（代码里留了 `shortcut:` 注释）；
+   六份真实件都没有这种值。
+3. 中行的「借方合计/贷方合计」是**本页**合计，没有接进 `extract_meta` 的自检
+   （多页件上会报假警报）；单页件已在本地与生产逐份人工核对。
+4. 并发会话在 `deploy/cert-auto/*`、`deploy/target-host.md` 上的改动仍未提交，
+   与本趟无关。
+
+---
+
 ## 2026-12-01 · 生产机 43.138.178.174（共享卡：成员账套页「所有人可见」开关）`1b2004832770`
 
 **上的是什么**：宿主整包，HEAD `1b2004832770`（线上被替换的那一版是 `e3b61cd1ad89`）。
