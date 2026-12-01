@@ -292,3 +292,155 @@ def test_list_books_keyword_and_archived_filter(db, book, admin_user, principal)
 
     by_kw = call_tool("list_books", principal, keyword="民宿 活跃")
     assert [row["id"] for row in by_kw["items"]] == [active.id]
+
+
+def test_global_search_sharedcard_respects_book_scope_archive_and_visibility(db, admin_user, principal):
+    """审查 #1 回归：共享卡流水必须严格受 book_ids / include_archived / 用户账套授权收窄。"""
+    from app.core.security import hash_password
+    from app.models import (
+        SharedCardCard,
+        SharedCardMember,
+        SharedCardRow,
+        SharedCardStmt,
+        SysUser,
+    )
+
+    book_a = _new_book(db, admin_user, name="共享成员A")
+    book_b = _new_book(db, admin_user, name="共享成员B")
+    book_arch = _new_book(db, admin_user, name="共享归档C", archived=True)
+    book_private = _new_book(db, admin_user, name="主人私有X")
+
+    grant_sharedcard_access(db, admin_user.id, granted_by=admin_user.id)
+    card = SharedCardCard(
+        name="跨账套共享卡",
+        bank_name="招商银行",
+        account_no="6225000011112222",
+        owner_user_id=admin_user.id,
+        visible_to_all=True,
+    )
+    db.add(card)
+    db.flush()
+    for b in (book_a, book_b, book_arch, book_private):
+        db.add(SharedCardMember(
+            book_id=b.id, card_id=card.id, subject_code="1002", enabled=True,
+        ))
+    db.flush()
+
+    def _add_sc_row(target_book, summary_text: str):
+        st = SharedCardStmt(
+            book_id=target_book.id,
+            card_id=card.id,
+            period_start=date(2026, 4, 1),
+            period_end=date(2026, 4, 30),
+            column_mapping={},
+            meta={},
+            diagnosis=[],
+            row_count=1,
+        )
+        db.add(st)
+        db.flush()
+        db.add(SharedCardRow(
+            book_id=target_book.id,
+            stmt_id=st.id,
+            seq=1,
+            tx_date=date(2026, 4, 10),
+            direction="OUT",
+            amount=Decimal("666.00"),
+            cp_name="测试供应商",
+            summary=summary_text,
+            extra={},
+            problems=[],
+        ))
+
+    _add_sc_row(book_a, "隔离探针SC_A")
+    _add_sc_row(book_b, "隔离探针SC_B")
+    _add_sc_row(book_arch, "隔离探针SC_ARCH")
+    _add_sc_row(book_private, "隔离探针SC_PRIV")
+    db.commit()
+
+    # 场景 1：显式限定 book_id=book_a，只能看到 book_a 里的流水，不能混入 book_b，且 book_name 非空
+    only_a = call_tool(
+        "global_search", principal, query="隔离探针SC", book_id=book_a.id, scopes=["bank"],
+    )
+    assert only_a["bank_total"] == 1
+    assert only_a["bank_hits"][0]["book_id"] == book_a.id
+    assert only_a["bank_hits"][0]["book_name"] == book_a.name
+
+    # 场景 2：include_archived=False 时不能返回归档账套 book_arch 里的共享卡流水
+    no_arch = call_tool(
+        "global_search", principal, query="隔离探针SC_ARCH", include_archived=False, scopes=["bank"],
+    )
+    assert no_arch["bank_total"] == 0
+
+    # 场景 3：visible_to_all 卡（仅 book_a 为启用成员，因此 viewer 可见该卡），
+    # 但其中一份对账单落在主人私有账套 book_private 里 → 仅授权 book_a 的普通用户绝不能读到 book_private 的流水
+    card_v = SharedCardCard(
+        name="全员可见共享卡",
+        bank_name="招商银行",
+        account_no="6225000099998888",
+        owner_user_id=admin_user.id,
+        visible_to_all=True,
+    )
+    db.add(card_v)
+    db.flush()
+    db.add(SharedCardMember(book_id=book_a.id, card_id=card_v.id, subject_code="1002", enabled=True))
+    for target_book, summary_text in (
+        (book_a, "隔离探针VIS_A"),
+        (book_private, "隔离探针VIS_PRIV"),
+    ):
+        st_v = SharedCardStmt(
+            book_id=target_book.id,
+            card_id=card_v.id,
+            period_start=date(2026, 4, 1),
+            period_end=date(2026, 4, 30),
+            column_mapping={},
+            meta={},
+            diagnosis=[],
+            row_count=1,
+        )
+        db.add(st_v)
+        db.flush()
+        db.add(SharedCardRow(
+            book_id=target_book.id,
+            stmt_id=st_v.id,
+            seq=1,
+            tx_date=date(2026, 4, 11),
+            direction="OUT",
+            amount=Decimal("777.00"),
+            cp_name="测试供应商",
+            summary=summary_text,
+            extra={},
+            problems=[],
+        ))
+
+    tag = uuid.uuid4().hex[:6]
+    viewer = SysUser(
+        username=f"sc_viewer_{tag}",
+        password_hash=hash_password("Pass1234!"),
+        real_name="共享卡只读用户",
+        is_admin=False,
+        active=True,
+    )
+    db.add(viewer)
+    db.flush()
+    db.add(UserBook(user_id=viewer.id, book_id=book_a.id, role="VIEWER"))
+    grant_sharedcard_access(db, viewer.id, granted_by=admin_user.id)
+    db.commit()
+    viewer_p = make_principal(user_id=viewer.id, username=viewer.username)
+
+    scoped_viewer = call_tool(
+        "global_search", viewer_p, query="隔离探针VIS", scopes=["bank"],
+    )
+    assert scoped_viewer["bank_total"] == 1
+    assert {h["book_id"] for h in scoped_viewer["bank_hits"]} == {book_a.id}
+    assert all(h["book_id"] != book_private.id for h in scoped_viewer["bank_hits"])
+    assert all(h["book_name"] for h in scoped_viewer["bank_hits"])
+
+
+def test_global_search_overflow_tokens_and_year_caliber_note(db, book, principal):
+    """审查 #8 / #9 回归：超过 8 词显式提示被忽略词；带 year 查发票/流水说明自然年口径差异。"""
+    nine_words = "词1 词2 词3 词4 词5 词6 词7 词8 第九被忽略词"
+    out = call_tool("global_search", principal, query=nine_words, year=2026)
+    assert len(out["tokens"]) == 8
+    assert any("第九被忽略词" in n for n in out["notes"])
+    assert any("开票日期自然年" in n for n in out["notes"])

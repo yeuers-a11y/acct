@@ -353,7 +353,7 @@ cd backend && .venv/bin/python scripts/data_health_check.py
 | --- | --- |
 | 全局检索 | `global_search`（不指定 `book_id` / `year` 也能一次跨账套搜索账套名/别名、科目、凭证、银行流水、发票；支持多词空格分词 AND、纯数字自动按金额定位，默认跳过已收起账套；不计算跨账套合计） |
 | 导航 | `list_books`（支持 `keyword` 搜账套名/主体/简称别名与 `include_archived` 过滤）、`list_periods`、`find_subjects`（`book_id` 可省略做跨账套找科目，`include_balance=true` 一次带出期末余额）、`accounting_context` |
-| 明细 | `search_vouchers`（支持 `any_keyword` 多同义词 OR、`match_abs_amount` 红字绝对值匹配、`years`/`all_years` 显式跨年与 0 命中智能诊断 `hints`）、`ledger_balance`（支持 `code_prefixes` 多科目段与 `book_ids` 跨账套批量查余额）、`monthly_detail`、`list_fund_sources`（`book_id` 必填）、`get_fund_line` |
+| 明细 | `search_vouchers`（支持 `any_keyword` 跨凭证文字与科目编码/名称检索、`match_abs_amount` 红字绝对值匹配、`years`/`all_years` 显式跨年与 0 命中智能诊断 `hints`）、`ledger_balance`（支持 `code_prefixes` 多科目段与 `book_ids` 跨账套批量查余额）、`monthly_detail`、`list_fund_sources`（`book_id` 必填）、`get_fund_line` |
 | 分析 | `income_expense_trend`、`render_report` |
 | 共享卡账面 | `get_shared_card_ledger_line`（银行侧用 `get_fund_line`，两侧由 agent 自己逐笔比） |
 | 共享卡关联 | `get_shared_card_voucher_links`（已记录的人工核对组：一条关联可含多笔流水、多张凭证）、`link_shared_card_vouchers`（建立关联）、`unlink_shared_card_vouchers`（撤销整组关联，改关系就先撤后建）；两者默认关，`MCP_SHAREDCARD_WRITES_ENABLED` 打开 |

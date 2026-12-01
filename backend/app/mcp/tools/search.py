@@ -54,6 +54,7 @@ from app.mcp.caliber import (
     parse_date,
     parse_loose_amount,
     split_keywords,
+    split_keywords_with_overflow,
 )
 from app.mcp.errors import (
     McpBadRequest,
@@ -457,6 +458,8 @@ def _search_vouchers_global(
 
 def _visible_shared_cards(tc, target_book_ids: set[int], *, filter_by_books: bool) -> list[dict]:
     """取当前用户可见的共享卡（复用 sharedcard.cards_of，与 list_fund_sources 同源鉴权）。"""
+    if not target_book_ids:
+        return []
     try:
         from app.mcp.tools.sharedcard import cards_of
 
@@ -676,11 +679,15 @@ def _search_bank_global(
                     "matched_voucher_id": row.matched_voucher_id,
                 })
 
-    # 3) 共享卡银行流水检索（只查当前用户可见的共享卡）
+    # 3) 共享卡银行流水检索（严格按本次扫描的 book_ids 收窄，绝不越界返回范围外/归档/无权账套的流水行）
     visible_card_map = {int(item["card"]["id"]): item["card"] for item in visible_cards}
-    if visible_card_map:
+    if visible_card_map and book_ids:
         cids = sorted(visible_card_map.keys())
-        sc_conds = [SharedCardStmt.card_id.in_(cids)]
+        sc_conds = [
+            SharedCardStmt.card_id.in_(cids),
+            SharedCardStmt.book_id.in_(book_ids),
+            SharedCardRow.book_id.in_(book_ids),
+        ]
         if year is not None:
             sc_conds.append(func.extract("year", SharedCardRow.tx_date) == int(year))
         if date_from is not None:
@@ -888,7 +895,7 @@ def global_search(
     include_archived: Annotated[bool, Field(
         description="跨账套扫描时是否包含已收起归档的账套；默认 false（仅扫活跃账套，提速降噪）")] = False,
     year: Annotated[Optional[int], Field(
-        description="可选：限定单个会计年度；不传则跨全部年度扫描")] = None,
+        description="可选：限定单个年度（凭证/科目按会计期间年度，发票按开票日期自然年，银行流水按交易日期自然年）；不传则跨全部年度扫描")] = None,
     date_from: Annotated[Optional[str], Field(
         description="可选：日期下界（YYYY-MM-DD，原生支持跨年）")] = None,
     date_to: Annotated[Optional[str], Field(
@@ -905,8 +912,8 @@ def global_search(
     tc = current_tool_context(ctx)
     db = tc.db
 
-    tokens = split_keywords(query)
-    book_tokens = split_keywords(book_keyword)
+    tokens, dropped_tokens = split_keywords_with_overflow(query)
+    book_tokens, dropped_book_tokens = split_keywords_with_overflow(book_keyword)
     amt_exact = _money_opt(amount, "amount")
     amt_min = _money_opt(min_amount, "min_amount")
     amt_max = _money_opt(max_amount, "max_amount")
@@ -1010,6 +1017,18 @@ def global_search(
         )
     if len(tokens) > 1:
         notes.append(f"关键词已按空格拆分为 {len(tokens)} 个 AND 词元：{' + '.join(tokens)}。")
+    if dropped_tokens:
+        notes.append(
+            f"query 超过单次上限 8 个词元，以下 {len(dropped_tokens)} 个词未参与筛选："
+            f"{'、'.join(dropped_tokens)}（请精简关键词以免漏筛）。")
+    if dropped_book_tokens:
+        notes.append(
+            f"book_keyword 超过单次上限 8 个词元，以下 {len(dropped_book_tokens)} 个词未参与筛选："
+            f"{'、'.join(dropped_book_tokens)}。")
+    if year is not None and ("invoices" in active_scopes or "bank" in active_scopes):
+        notes.append(
+            f"年度口径提示（year={int(year)}）：凭证与科目按会计期间年度筛选，"
+            "发票按开票日期自然年筛选、银行流水按交易日期自然年筛选（跨年开票/入账的记录可能落在相邻年度）。")
     if auto_amount is not None:
         notes.append(
             f"检测到纯数字 query，已同步按绝对值 {money_str(abs(auto_amount))} 反查分录、凭证合计、流水与发票（与文本匹配取并集）。")

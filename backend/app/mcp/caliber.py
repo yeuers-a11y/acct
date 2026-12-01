@@ -342,27 +342,40 @@ _LOOSE_AMOUNT_RE = re.compile(
 )
 
 
-def split_keywords(keyword: Optional[str], *, max_tokens: int = 8) -> list[str]:
-    """把自由关键词按空白拆成多个 AND 词元（兼容全角空格，去重保序）。
+def split_keywords_with_overflow(
+    keyword: Optional[str], *, max_tokens: int = 8
+) -> tuple[list[str], list[str]]:
+    """把自由关键词按空白拆成 ``(生效词元, 超出上限被忽略的词元)``。
 
-    单个词返回 ``[词]``，与旧行为逐字一致；多词（如 ``"张三 租金"``）拆成
-    ``["张三", "租金"]``，避免用户顺手敲空格导致 ``ILIKE '%张三 租金%'`` 查出 0 条。
+    防止输入超过 ``max_tokens`` 个词元时静默丢词而不告知调用方。
     """
     if not keyword:
-        return []
+        return [], []
     cleaned = str(keyword).replace("\u3000", " ").strip()
     if not cleaned:
-        return []
+        return [], []
     tokens: list[str] = []
+    dropped: list[str] = []
     seen: set[str] = set()
     for part in cleaned.split():
         folded = part.casefold()
         if folded in seen:
             continue
         seen.add(folded)
-        tokens.append(part)
-        if len(tokens) >= max_tokens:
-            break
+        if len(tokens) < max_tokens:
+            tokens.append(part)
+        else:
+            dropped.append(part)
+    return tokens, dropped
+
+
+def split_keywords(keyword: Optional[str], *, max_tokens: int = 8) -> list[str]:
+    """把自由关键词按空白拆成多个 AND 词元（兼容全角空格，去重保序）。
+
+    单个词返回 ``[词]``，与旧行为逐字一致；多词（如 ``"张三 租金"``）拆成
+    ``["张三", "租金"]``，避免用户顺手敲空格导致 ``ILIKE '%张三 租金%'`` 查出 0 条。
+    """
+    tokens, _ = split_keywords_with_overflow(keyword, max_tokens=max_tokens)
     return tokens
 
 
@@ -517,5 +530,5 @@ __all__ = [
     "iso", "known_years", "latest_closed_period", "match_keyword",
     "money_str", "money_value", "months_between", "orient", "parse_date",
     "parse_loose_amount", "parse_year", "period_dict", "resolve_year",
-    "split_keywords", "subject_dict",
+    "split_keywords", "split_keywords_with_overflow", "subject_dict",
 ]

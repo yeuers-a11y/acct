@@ -99,6 +99,7 @@ from app.mcp.caliber import (
     parse_date,
     resolve_year,
     split_keywords,
+    split_keywords_with_overflow,
     subject_dict,
 )
 from app.mcp.coverage import coverage_note, voucher_coverage
@@ -331,11 +332,15 @@ def _cross_year_subject_error(subject: Subject, expected: Iterable[int]) -> McpB
     """
     years = sorted({int(y) for y in expected})
     scope = "、".join(str(y) for y in years)
+    if len(years) == 1:
+        fix_hint = f"find_subjects 的 year={years[0]}"
+    else:
+        fix_hint = f"按单个年度分别调用 find_subjects，例如 year={years[0]}（目标年度：{scope}）"
     return McpBadRequest(
         f"科目 {subject.id}（{subject.code} {subject.name}）属于 {subject.year} "
         f"年度科目表，与本次查询的 {scope} 年度不是同一份 —— 每个会计年度各有一份"
         "科目表，同一编码在两个年度是两个 id。请按本次查询的年度重新取科目"
-        f"（find_subjects 的 year={scope}）。")
+        f"（{fix_hint}）。")
 
 
 def _subject_ref(subject: Optional[Subject]) -> Optional[dict]:
@@ -491,6 +496,7 @@ def _counterparty_cash(entry: Entry, entries, subjects) -> bool:
 
 
 def _fetch_all_matching(db, book_id, subject_ids, *, from_period, to_period,
+                        years=None,
                         date_from, date_to, status, keyword, min_amount,
                         max_amount, sort,
                         any_keyword_tokens=None,
@@ -511,6 +517,7 @@ def _fetch_all_matching(db, book_id, subject_ids, *, from_period, to_period,
     limit = _max_merge_vouchers()
     rows, total = query_vouchers(
         db, book_id, from_period=from_period, to_period=to_period,
+        years=years,
         date_from=date_from, date_to=date_to, status=status,
         keyword=keyword, any_keyword_tokens=any_keyword_tokens,
         min_amount=min_amount, max_amount=max_amount,
@@ -644,7 +651,8 @@ def _window_periods(db, book_id, from_period, to_period) -> list[Period]:
 
 def _matched_entry_count(
     db, book_id: int, subject_ids: list[int], *, from_period: Period,
-    to_period: Period, date_from, date_to, status: Optional[str],
+    to_period: Period, years: Optional[list[int]] = None,
+    date_from, date_to, status: Optional[str],
     keyword: Optional[str], min_amount: Optional[Decimal],
     max_amount: Optional[Decimal], exclude_carry_forward: bool,
     any_keyword_tokens: Optional[list[tuple[str, list[int]]]] = None,
@@ -669,18 +677,36 @@ def _matched_entry_count(
             Period.ord <= to_period.ord,
         )
     )
+    if years is not None:
+        selected = selected.where(Period.year.in_(list(years)))
     if date_from is not None:
         selected = selected.where(Voucher.voucher_date >= date_from)
     if date_to is not None:
         selected = selected.where(Voucher.voucher_date <= date_to)
     if status:
         selected = selected.where(Voucher.status == status)
+    allowed_ords: Optional[list[int]] = None
+    if years is not None:
+        allowed_ords = list(db.scalars(
+            select(Period.ord).where(
+                Period.book_id == book_id,
+                Period.ord >= from_period.ord,
+                Period.ord <= to_period.ord,
+                Period.year.in_(list(years)),
+            )
+        ).all())
+        if not allowed_ords:
+            return 0
+    ord_conds = (
+        [Entry.period_ord.in_(allowed_ords)]
+        if allowed_ords is not None
+        else [Entry.period_ord >= from_period.ord, Entry.period_ord <= to_period.ord]
+    )
     if subject_ids:
         selected = selected.where(Voucher.id.in_(
             select(Entry.voucher_id).where(
                 Entry.book_id == book_id,
-                Entry.period_ord >= from_period.ord,
-                Entry.period_ord <= to_period.ord,
+                *ord_conds,
                 Entry.subject_id.in_(subject_ids),
             )))
     amount_clauses = []
@@ -693,16 +719,14 @@ def _matched_entry_count(
         selected = selected.where(Voucher.id.in_(
             select(Entry.voucher_id).where(
                 Entry.book_id == book_id,
-                Entry.period_ord >= from_period.ord,
-                Entry.period_ord <= to_period.ord,
+                *ord_conds,
                 *amount_clauses,
             )))
     if voucher_total_min is not None or voucher_total_max is not None:
         total_q = (select(Entry.voucher_id)
                    .where(
                        Entry.book_id == book_id,
-                       Entry.period_ord >= from_period.ord,
-                       Entry.period_ord <= to_period.ord,
+                       *ord_conds,
                        Entry.direction == "DEBIT",
                    )
                    .group_by(Entry.voucher_id))
@@ -915,9 +939,19 @@ def _sort_groups(groups: list[dict], mode: str) -> list[dict]:
 
 
 def _leaf_ids_for_years(
-    db, book_id: int, target_years: list[int], subject_ids: Iterable[int]
+    db,
+    book_id: int,
+    target_years: list[int],
+    subject_ids: Iterable[int],
+    *,
+    map_by_code: bool = False,
 ) -> list[int]:
-    """把传入科目展开到末级（支持跨多个年度科目表，按年度各自展开）。"""
+    """把传入科目展开到末级（支持跨多个年度科目表，按年度各自展开）。
+
+    ``map_by_code=True`` 时会把传入科目 id 对应的编码自动映射到 ``target_years``
+    所有目标年度的同编码科目，再按各年度各自展开末级 —— 避免跨年查同一科目时
+    只传一个年度 id 而静默漏掉其他年度。
+    """
     rows = list(db.scalars(
         select(Subject).where(
             Subject.book_id == book_id,
@@ -928,8 +962,13 @@ def _leaf_ids_for_years(
     for subject in rows:
         if subject.parent_id is not None:
             children.setdefault(subject.parent_id, []).append(subject.id)
-    out: set[int] = {int(s) for s in subject_ids}
-    for sid in subject_ids:
+    seed_ids: set[int] = {int(s) for s in subject_ids}
+    if map_by_code and seed_ids:
+        seed_codes = {s.code for s in rows if s.id in seed_ids}
+        if seed_codes:
+            seed_ids |= {s.id for s in rows if s.code in seed_codes}
+    out: set[int] = set(seed_ids)
+    for sid in seed_ids:
         stack = [int(sid)]
         seen: set[int] = set()
         while stack:
@@ -1016,9 +1055,19 @@ def _search_vouchers_zero_hints(
         other_years = sorted(int(y) for y in db.scalars(other_stmt.limit(6)).all())
         if other_years:
             years_txt = "、".join(str(y) for y in other_years)
+            total_book_periods = len(all_periods(db, book_id))
+            max_months = max(1, int(settings.mcp_max_range_months))
+            if total_book_periods <= max_months:
+                cross_tip = f"可指定 year={other_years[-1]} 或传 all_years=true 跨年检索。"
+            else:
+                sample_years = other_years[-max(1, max_months // 12):]
+                cross_tip = (
+                    f"可指定 year={other_years[-1]} 或传 years={sample_years}"
+                    f"（该账套共 {total_book_periods} 期，超过单次 {max_months} 个月上限，不建议直接 all_years=true）。"
+                )
             hints.append(
                 f"本账套在 {target_years[0]} 年没有命中，但在 {years_txt} 年有匹配凭证；"
-                f"可指定 year={other_years[-1]} 或传 all_years=true 跨年检索。")
+                + cross_tip)
 
     # 3) 金额查空（未开绝对值）→ 看红字负数或整张凭证合计是否命中
     if (min_amt is not None or max_amt is not None) and not match_abs_amount:
@@ -1148,6 +1197,7 @@ def search_vouchers(
         max_length=settings.mcp_max_subjects,
         description=(
             f"要按科目过滤时传科目 id 列表，**最多 {settings.mcp_max_subjects} 个**。"
+            "跨年检索（years / all_years）时会自动按科目编码映射到所有目标年度的同编码科目并展开末级。"
             "上限同时写在 JSON Schema 的 maxItems 上（给 agent 看），"
             "服务端还会再判一次 —— schema 是给人看的，不是护栏。"
         ),
@@ -1350,6 +1400,21 @@ def search_vouchers(
     total_max = _money_param(voucher_total_max, "voucher_total_max")
     if total_min is not None and total_max is not None and total_min > total_max:
         raise McpBadRequest("voucher_total_min 不能大于 voucher_total_max")
+    if match_abs_amount:
+        neg_params = [
+            name for name, val in (
+                ("min_amount", min_amt),
+                ("max_amount", max_amt),
+                ("voucher_total_min", total_min),
+                ("voucher_total_max", total_max),
+            )
+            if val is not None and val < 0
+        ]
+        if neg_params:
+            raise McpBadRequest(
+                f"match_abs_amount=true 时按绝对值比较，{', '.join(neg_params)} 请传非负数"
+                "（例如 min_amount=500, max_amount=1000）；"
+                "如需按带符号负数区间精确筛选，请保持 match_abs_amount=false。")
     if match_abs_amount and (
         min_amt is not None or max_amt is not None or total_min is not None or total_max is not None
     ):
@@ -1407,12 +1472,47 @@ def search_vouchers(
             items=[], groups=[], group_totals=None, matched_entries=0,
             group_total=0, group_page=group_page, group_limit=group_limit)
     if target_period is not None:
+        effective_periods = [target_period]
         from_period = target_period
         to_period = target_period
     else:
-        from_period = year_periods[0]
-        to_period = year_periods[-1]
-    check_range(from_period, to_period)
+        if d_from is not None or d_to is not None:
+            effective_periods = []
+            for p in year_periods:
+                p_start = date(p.year, p.month, 1)
+                p_end = date(p.year, p.month, monthrange(p.year, p.month)[1])
+                if d_from is not None and p_end < d_from:
+                    continue
+                if d_to is not None and p_start > d_to:
+                    continue
+                effective_periods.append(p)
+        else:
+            effective_periods = list(year_periods)
+        if not effective_periods:
+            notes.append(
+                f"请求日期不在 {'、'.join(str(y) for y in target_years)} 年的会计期间内，返回空结果。")
+            return envelope(SearchVouchersResult,
+                caliber="voucher", notes=notes, book_id=book_id,
+                carry_forward_excluded=exclude_carry_forward,
+                year=resolved_year,
+                years_searched=(target_years if multi_year else []),
+                total=0, page=page, page_size=page_size,
+                paging=paging_block(page=page, requested=requested_size,
+                                    effective=page_size, returned=0, total=0,
+                                    capped_by=("max_page_size"
+                                               if (requested_size or 0) > page_size else None)),
+                items=[], groups=[], group_totals=None, matched_entries=0,
+                group_total=0, group_page=group_page, group_limit=group_limit)
+        from_period = effective_periods[0]
+        to_period = effective_periods[-1]
+    if multi_year and len(effective_periods) < (to_period.ord - from_period.ord + 1):
+        max_months = max(1, int(settings.mcp_max_range_months))
+        if len(effective_periods) > max_months:
+            raise McpBadRequest(
+                f"本次跨年查询覆盖 {len(effective_periods)} 个期间，超过单次上限 {max_months} 个月；"
+                "请减少 years 数量或配合 date_from/date_to 缩小查询区间。")
+    else:
+        check_range(from_period, to_period)
 
     wanted_vids: Optional[list[int]] = None
     if voucher_ids is not None:
@@ -1420,9 +1520,11 @@ def search_vouchers(
         if len(wanted_vids) > 200:
             raise McpBadRequest("voucher_ids 单次最多传 200 个凭证 id")
 
-    win_start = date(from_period.year, from_period.month, 1)
-    win_end = date(to_period.year, to_period.month,
-                   monthrange(to_period.year, to_period.month)[1])
+    avail_first = target_period if target_period is not None else year_periods[0]
+    avail_last = target_period if target_period is not None else year_periods[-1]
+    win_start = date(avail_first.year, avail_first.month, 1)
+    win_end = date(avail_last.year, avail_last.month,
+                   monthrange(avail_last.year, avail_last.month)[1])
     requested_range = None
     if d_from is not None or d_to is not None:
         requested_range = (f"{(d_from or year_first).isoformat()} ~ "
@@ -1436,7 +1538,7 @@ def search_vouchers(
         )
         notes.append(
             f"本次实际查询区间 {actual_range}：该账套 {scope_label}"
-            f"只有 {from_period.code} ~ {to_period.code} 这些期间，"
+            f"只有 {avail_first.code} ~ {avail_last.code} 这些期间，"
             "更早/更晚的日期不在账里。")
 
     ids = [int(s) for s in (subject_ids or []) if s is not None]
@@ -1468,6 +1570,11 @@ def search_vouchers(
 
     if subject_keyword and str(subject_keyword).strip():
         kw = str(subject_keyword).strip()
+        _skw_tokens, dropped_skw = split_keywords_with_overflow(kw)
+        if dropped_skw:
+            notes.append(
+                f"subject_keyword 超过单次上限 8 个词元，以下 {len(dropped_skw)} 个词未参与筛选："
+                f"{'、'.join(dropped_skw)}。")
         matched = [s for s in (scope_subjects or []) if match_keyword(s, kw)]
         if not matched:
             if not ids:
@@ -1488,10 +1595,14 @@ def search_vouchers(
 
     if ids:
         leaves = (
-            _leaf_ids_for_years(db, book_id, target_years, ids)
+            _leaf_ids_for_years(db, book_id, target_years, ids, map_by_code=True)
             if multi_year else _leaf_ids(db, book_id, resolved_year, ids)
         )
-        if len(leaves) != len(ids):
+        if multi_year and set(leaves) != set(ids):
+            notes.append(
+                f"跨年科目筛选：已按科目编码自动映射至 {'、'.join(str(y) for y in target_years)} 年同编码科目"
+                f"并展开非末级科目，共覆盖 {len(leaves)} 个末级科目。")
+        elif len(leaves) != len(ids):
             notes.append(
                 f"传入的 {len(ids)} 个科目里有非末级科目，已自动展开为 "
                 f"{len(leaves)} 个末级科目（凭证只挂末级科目）。")
@@ -1499,7 +1610,11 @@ def search_vouchers(
 
     any_tokens_resolved: list[tuple[str, list[int]]] = []
     if any_keyword and str(any_keyword).strip():
-        raw_any_tokens = split_keywords(any_keyword)
+        raw_any_tokens, dropped_any = split_keywords_with_overflow(any_keyword)
+        if dropped_any:
+            notes.append(
+                f"any_keyword 超过单次上限 8 个词元，以下 {len(dropped_any)} 个词未参与筛选："
+                f"{'、'.join(dropped_any)}。")
         for tok in raw_any_tokens:
             seed_ids = [s.id for s in (scope_subjects or []) if match_keyword(s, tok)]
             expanded = (
@@ -1514,7 +1629,11 @@ def search_vouchers(
                if len(raw_any_tokens) > 1 else "。"))
 
     id_set = set(ids)
-    kw_tokens = split_keyword_tokens(keyword) if keyword else []
+    kw_tokens, dropped_kw = split_keywords_with_overflow(keyword) if keyword else ([], [])
+    if dropped_kw:
+        notes.append(
+            f"keyword 超过单次上限 8 个词元，以下 {len(dropped_kw)} 个词未参与筛选："
+            f"{'、'.join(dropped_kw)}。")
 
     def _entry_matches(entry: Entry, voucher: Voucher) -> bool:
         """这条分录要不要在 match_only 下输出。
@@ -1606,6 +1725,7 @@ def search_vouchers(
     elif direction is not None or group_key is not None:
         full_set = _fetch_all_matching(
             db, book_id, ids, from_period=from_period, to_period=to_period,
+            years=(target_years if multi_year else None),
             date_from=d_from, date_to=d_to, status=status_filter,
             keyword=keyword, any_keyword_tokens=any_tokens_resolved or None,
             min_amount=min_amt, max_amount=max_amt,
@@ -1628,6 +1748,7 @@ def search_vouchers(
     else:
         rows, total = query_vouchers(
             db, book_id, from_period=from_period, to_period=to_period,
+            years=(target_years if multi_year else None),
             date_from=d_from, date_to=d_to, status=status_filter,
             keyword=keyword, any_keyword_tokens=any_tokens_resolved or None,
             min_amount=min_amt, max_amount=max_amt,
@@ -1680,6 +1801,7 @@ def search_vouchers(
     else:
         matched_entries = _matched_entry_count(
             db, book_id, ids, from_period=from_period, to_period=to_period,
+            years=(target_years if multi_year else None),
             date_from=d_from, date_to=d_to, status=status_filter,
             keyword=keyword, any_keyword_tokens=any_tokens_resolved or None,
             min_amount=min_amt, max_amount=max_amt,

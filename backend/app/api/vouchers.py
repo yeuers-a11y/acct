@@ -867,12 +867,13 @@ def _filtered_scope(db: Session, book_id: int, *, keyword: Optional[str] = None,
     """
     conds = [Voucher.book_id == book_id]
     if keyword:
-        like = f"%{keyword}%"
-        conds.append(or_(
-            Voucher.voucher_no.ilike(like),
-            Voucher.remark.ilike(like),
-            svc.keyword_entry_exists(book_id, keyword),
-        ))
+        for tok in svc.split_keyword_tokens(keyword):
+            like = f"%{tok}%"
+            conds.append(or_(
+                Voucher.voucher_no.ilike(like),
+                Voucher.remark.ilike(like),
+                svc.keyword_entry_exists(book_id, tok),
+            ))
     if min_amount is not None or max_amount is not None:
         # 「金额」筛的是**某一条分录**的金额，不是整张凭证的合计（与列表一致）。
         amt = select(Entry.voucher_id).where(Entry.book_id == book_id)

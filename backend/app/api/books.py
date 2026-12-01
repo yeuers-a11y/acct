@@ -367,6 +367,7 @@ def reorder_books(payload: BookOrderIn, user: SysUser = Depends(get_current_user
 def get_book(book: Book = Depends(get_my_book), db: Session = Depends(get_db)):
     return {
         "id": book.id, "company_name": book.company_name, "name": book.name,
+        "aliases": book.aliases or "",
         "subject_code_rule": book.subject_code_rule,
         # 前端据此把不该选的级次直接置灰 —— 只在编辑弹窗里要，别塞进账套列表
         "subject_max_level": _max_subject_level(db, book.id),

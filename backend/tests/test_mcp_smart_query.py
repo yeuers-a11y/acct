@@ -190,3 +190,182 @@ def test_find_subjects_cross_book_and_include_balance(db, book, admin_user, make
     assert single["total"] == 1
     assert single["items"][0]["closing"] == "15000.00"
     assert "book_id" not in single["items"][0]  # 单账套模式不输出冗余 book_id
+
+
+def test_search_vouchers_non_contiguous_years_and_validation(db, book, make_voucher, principal):
+    """审查 #2 & #14 回归：非连续 years=[2026, 2028] 绝不混入 2027，且覆盖 years 校验护栏。"""
+    v26 = make_voucher("2026-06-10", dr=[("560207", "1000.00", "跳跃年度费")], cr=[("1002", "1000.00", "付")], posted=True)
+    for yr in (2027, 2028):
+        ensure_periods(db, book, yr)
+        copy_chart(db, book.id, 2026, yr)
+    db.commit()
+    v27 = make_voucher("2027-06-10", dr=[("560207", "2000.00", "跳跃年度费")], cr=[("1002", "2000.00", "付")], posted=True)
+    v28 = make_voucher("2028-06-10", dr=[("560207", "3000.00", "跳跃年度费")], cr=[("1002", "3000.00", "付")], posted=True)
+
+    # 非连续 years=[2026, 2028]：2027 绝不能混入 items / total / coverage / groups
+    res = call_tool(
+        "search_vouchers", principal, book_id=book.id,
+        years=[2026, 2028], keyword="跳跃年度费", group_by="period",
+    )
+    assert res["total"] == 2
+    assert res["years_searched"] == [2026, 2028]
+    assert {i["voucher_id"] for i in res["items"]} == {v26.id, v28.id}
+    assert v27.id not in {i["voucher_id"] for i in res["items"]}
+    assert res["coverage"]["posted_vouchers"] == 2
+    assert {g["key"] for g in res["groups"]} == {"2026-06", "2028-06"}
+
+    # 护栏：years=[]、years 与 year/all_years 互斥、非法年度
+    assert call_tool_expect_error("search_vouchers", principal, book_id=book.id, years=[]).code == "bad_request"
+    assert call_tool_expect_error(
+        "search_vouchers", principal, book_id=book.id, year=2026, years=[2026, 2027],
+    ).code == "bad_request"
+    assert call_tool_expect_error(
+        "search_vouchers", principal, book_id=book.id, all_years=True, years=[2026, 2027],
+    ).code == "bad_request"
+    assert call_tool_expect_error(
+        "search_vouchers", principal, book_id=book.id, years=[1800],
+    ).code == "bad_request"
+
+
+def test_search_vouchers_cross_year_subject_id_maps_by_code_and_error_hint(
+    db, book, subjects, make_voucher, principal
+):
+    """审查 #3 & #10 回归：跨年传单年 subject_id 自动按编码映射至全部目标年度；错年报错给合法单年示例。"""
+    v26 = make_voucher("2026-05-10", dr=[("560207", "1000.00", "跨年科目A")], cr=[("1002", "1000.00", "付")], posted=True)
+    for yr in (2027, 2028):
+        ensure_periods(db, book, yr)
+        copy_chart(db, book.id, 2026, yr)
+    db.commit()
+    v27 = make_voucher("2027-05-10", dr=[("560207", "1500.00", "跨年科目B")], cr=[("1002", "1500.00", "付")], posted=True)
+
+    # 只传 2026 年的 560207 id，跨 [2026, 2027] 查 → 自动映射 2027 同编码科目，2 张都命中
+    sid_2026 = subjects["560207"].id
+    cross = call_tool(
+        "search_vouchers", principal, book_id=book.id,
+        years=[2026, 2027], subject_ids=[sid_2026],
+    )
+    assert cross["total"] == 2
+    assert {i["voucher_id"] for i in cross["items"]} == {v26.id, v27.id}
+    assert any("自动映射" in n for n in cross["notes"])
+
+    # 传 2027 年的科目 id 查 [2026, 2028] → 400 且报错文案不出现非法的 year=2026、2028
+    sid_2027 = db.query(Subject).filter_by(book_id=book.id, year=2027, code="560207").one().id
+    err = call_tool_expect_error(
+        "search_vouchers", principal, book_id=book.id,
+        years=[2026, 2028], subject_ids=[sid_2027],
+    )
+    assert err.code == "bad_request"
+    assert "year=2026、2028" not in err.message
+    assert "year=2026" in err.message
+
+
+def test_find_subjects_include_balance_year_period_consistency(db, book, make_voucher, principal):
+    """审查 #4 回归：find_subjects(include_balance=true) 拒绝 year 与 period_code 跨年冲突，省略 year 时按期间年度取科目。"""
+    make_voucher("2026-03-05", dr=[("1002", "10000.00", "26年收款")], cr=[("5001", "10000.00", "收")], posted=True)
+    ensure_periods(db, book, 2027)
+    copy_chart(db, book.id, 2026, 2027)
+    db.commit()
+    make_voucher("2027-03-05", dr=[("1002", "50000.00", "27年收款")], cr=[("5001", "50000.00", "收")], posted=True)
+
+    # 显式 year=2026 配 period_code=2027-03 → 拒绝跨年错挂
+    err = call_tool_expect_error(
+        "find_subjects", principal, book_id=book.id,
+        year=2026, period_code="2027-03", exact_code="1002", include_balance=True,
+    )
+    assert err.code == "bad_request"
+
+    # 省略 year 只传 period_code=2027-03 → 自动按 2027 年度科目表 + 2027-03 余额返回
+    ok = call_tool(
+        "find_subjects", principal, book_id=book.id,
+        period_code="2027-03", exact_code="1002", include_balance=True,
+    )
+    assert ok["year"] == 2027
+    assert ok["total"] == 1
+    assert ok["items"][0]["year"] == 2027
+    assert ok["items"][0]["balance_period"] == "2027-03"
+    assert ok["items"][0]["closing"] == "50000.00"
+
+
+def test_voucher_neighbour_aligns_with_multi_token_keyword(client, auth, book, make_voucher):
+    """审查 #5 回归：Web 端凭证列表与「上一张/下一张」neighbour 对空格多词 AND 保持严格一致。"""
+    v1 = make_voucher("2026-03-01", dr=[("560207", "1000.00", "张三3月租金")], cr=[("1002", "1000.00", "付")], posted=True)
+    v2 = make_voucher("2026-03-02", dr=[("560207", "1100.00", "张三补缴租金")], cr=[("1002", "1100.00", "付")], posted=True)
+    make_voucher("2026-03-03", dr=[("560206", "200.00", "张三水电")], cr=[("1002", "200.00", "付")], posted=True)
+
+    r_list = client.get(
+        f"/api/books/{book.id}/vouchers",
+        headers=auth,
+        params={"keyword": "张三 租金"},
+    )
+    assert r_list.status_code == 200
+    assert r_list.json()["total"] == 2
+
+    r_nb = client.get(
+        f"/api/books/{book.id}/vouchers/{v1.id}/neighbour",
+        headers=auth,
+        params={"keyword": "张三 租金"},
+    )
+    assert r_nb.status_code == 200, r_nb.text
+    body = r_nb.json()
+    assert body["total"] == 2
+    assert body["index"] >= 0
+    assert {v1.id, v2.id} & {body.get("prev_id"), body.get("next_id")}
+
+
+def test_search_vouchers_all_years_date_narrow_abs_negative_and_overflow(
+    db, admin_user, principal
+):
+    """审查 #6 / #7 / #8 回归：超 60 期账套 all_years 配日期放行、0 命中不推荐必挂参数、红字负区间拦截、超 8 词提示。"""
+    tag = uuid.uuid4().hex[:6]
+    long_book = Book(company_name=f"长账套公司{tag}", name=f"长账套{tag}", start_year=2020, start_month=1)
+    db.add(long_book)
+    db.flush()
+    create_periods(db, long_book)
+    install_chart(db, long_book.id, year=2020)
+    by = ensure_book_year(db, long_book, 2020)
+    by.init_subjects_at = datetime.now(timezone.utc)
+    by.init_subjects_source = "CHART"
+    for yr in range(2021, 2027):
+        ensure_periods(db, long_book, yr)
+        copy_chart(db, long_book.id, 2020, yr)
+    db.add(UserBook(user_id=admin_user.id, book_id=long_book.id, role="OWNER"))
+    db.commit()
+
+    make_long = build_voucher_factory(db, long_book, admin_user)
+    make_long("2020-05-01", dr=[("560207", "500.00", "远古记录词")], cr=[("1002", "500.00", "付")], posted=True)
+    v26 = make_long("2026-03-10", dr=[("560207", "900.00", "近期记录词")], cr=[("1002", "900.00", "付")], posted=True)
+
+    # 84 个月裸调 all_years=True 仍触发 60 个月上限
+    err_long = call_tool_expect_error(
+        "search_vouchers", principal, book_id=long_book.id, all_years=True,
+    )
+    assert err_long.code == "bad_request"
+
+    # 但配合 date_from/date_to 收窄到 1 个月后放行
+    narrow = call_tool(
+        "search_vouchers", principal, book_id=long_book.id, all_years=True,
+        date_from="2026-03-01", date_to="2026-03-31",
+    )
+    assert [i["voucher_id"] for i in narrow["items"]] == [v26.id]
+
+    # 单年 0 命中且他年有记录时，超过 60 期的账套 hints 推荐 years=[...] 而不是必挂的 all_years=true
+    miss = call_tool(
+        "search_vouchers", principal, book_id=long_book.id, year=2026, keyword="远古记录词",
+    )
+    assert miss["total"] == 0
+    assert any("years=" in h for h in miss.get("hints") or [])
+    assert not any("传 all_years=true" in h for h in miss.get("hints") or [])
+
+    # #7：match_abs_amount=True 传负数区间直接 400（不静默倒置成恒空）
+    err_neg = call_tool_expect_error(
+        "search_vouchers", principal, book_id=long_book.id, year=2026,
+        min_amount="-1000", max_amount="-500", match_abs_amount=True,
+    )
+    assert err_neg.code == "bad_request"
+
+    # #8：超过 8 词在 notes 里显式告知被忽略词
+    over = call_tool(
+        "search_vouchers", principal, book_id=long_book.id, year=2026,
+        keyword="w1 w2 w3 w4 w5 w6 w7 w8 漏掉的第九词",
+    )
+    assert any("漏掉的第九词" in n for n in over["notes"])

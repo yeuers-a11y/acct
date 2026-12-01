@@ -5,7 +5,7 @@ import re
 from collections import Counter
 from datetime import date, datetime, timezone
 from decimal import Decimal
-from typing import Optional
+from typing import Optional, Sequence
 
 from sqlalchemy import Integer, Numeric, Select, and_, exists, func, not_, or_, select, tuple_
 from sqlalchemy.exc import IntegrityError
@@ -2060,6 +2060,7 @@ def query_vouchers(
     *,
     from_period: Period | None = None,
     to_period: Period | None = None,
+    years: Sequence[int] | None = None,
     date_from: date | None = None,
     date_to: date | None = None,
     status: str | None = None,
@@ -2090,6 +2091,13 @@ def query_vouchers(
         stmt = stmt.where(
             Voucher.period_id.in_(
                 select(Period.id).where(Period.book_id == book_id, Period.ord <= to_period.ord)
+            )
+        )
+    if years is not None:
+        year_list = sorted({int(y) for y in years})
+        stmt = stmt.where(
+            Voucher.period_id.in_(
+                select(Period.id).where(Period.book_id == book_id, Period.year.in_(year_list))
             )
         )
     if date_from:

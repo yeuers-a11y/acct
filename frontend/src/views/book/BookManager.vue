@@ -117,6 +117,9 @@
         <el-form-item label="账套名称" required>
           <el-input v-model="form.name" />
         </el-form-item>
+        <el-form-item label="简称/别称">
+          <el-input v-model="form.aliases" maxlength="256" placeholder="可选，多个俗称用空格或逗号隔开，方便 AI 搜索定位" />
+        </el-form-item>
         <!-- 起始年度：候选年份铺满整个可用区间，再配一个能搜的下拉。
              以前只有 6 个写死的候选（去年到四年后），想建一本 1998 年起步的账
              在界面上选不出来。 -->
@@ -152,6 +155,9 @@
         </el-form-item>
         <el-form-item label="账套名称" required>
           <el-input v-model="editForm.name" />
+        </el-form-item>
+        <el-form-item label="简称/别称">
+          <el-input v-model="editForm.aliases" maxlength="256" placeholder="可选，多个俗称用空格或逗号隔开，方便 AI 搜索定位" />
         </el-form-item>
         <!-- 科目编码设置直接排在编辑表单里，不再另开一层弹窗：
              改的是一个字段而已，为它开第二个窗只是多点一次。
@@ -345,7 +351,7 @@ async function restoreBook(row) {
  *  不需要「手输了半截年份」那一套收口。 */
 const yearOptions = startYearOptions()
 const form = reactive({
-  company_name: '', name: '', start_year: new Date().getFullYear(), start_month: 1
+  company_name: '', name: '', aliases: '', start_year: new Date().getFullYear(), start_month: 1
 })
 
 const canSubmit = computed(() => form.company_name.trim() && form.name.trim())
@@ -377,6 +383,7 @@ function openCreate() {
   // 建第二本、第三本账，忘了改就留下一堆同名账套，列表里分不出谁是谁。
   // 留空则「创建账套」按钮直接不可点，提示该填的名字反而一个都不漏。
   form.name = ''
+  form.aliases = ''
   form.start_month = 1
   visible.value = true
 }
@@ -427,7 +434,7 @@ async function submit() {
 // ---- 编辑账套名 / 单位名 ----
 const editVisible = ref(false)
 const editTarget = ref(null)
-const editForm = reactive({ company_name: '', name: '', subject_code_rule: '4-2-2-2' })
+const editForm = reactive({ company_name: '', name: '', aliases: '', subject_code_rule: '4-2-2-2' })
 const canSaveEdit = computed(() => editForm.company_name.trim() && editForm.name.trim())
 
 // ---- 科目编码设置 ----
@@ -477,12 +484,14 @@ async function openEdit(row) {
   editTarget.value = row
   editForm.company_name = row.company_name
   editForm.name = row.name
+  editForm.aliases = row.aliases || ''
   editForm.subject_code_rule = row.subject_code_rule || '4-2-2-2'
   editVisible.value = true
   // 账上用到第几级，只有单账套的详情里才有（列表页不给，免得每个账套都多扫一次科目表）
   try {
     const detail = await api.getBook(row.id)
     editTarget.value = { ...row, ...detail }
+    editForm.aliases = detail.aliases ?? editForm.aliases
     editForm.subject_code_rule = detail.subject_code_rule || editForm.subject_code_rule
     usedLevel.value = detail.subject_max_level || 2
   } catch { /* 拿不到就按 2 级起算，后端还会再拦一道 */ }

@@ -78,10 +78,12 @@ def counterparty_balance(name: str = "") -> str:
     return (
         "请帮我盘点各活跃账套当前的往来余额（应收账款 1122、其他应收款 1221、应付账款 2202、其他应付款 2241）。\n"
         "执行步骤：\n"
-        "1. 调 `list_books(include_archived=false)` 拿到活跃账套；\n"
-        "2. 用 `ledger_balance(code_prefixes=['1122','1221','2202','2241'], subject_scope='leaf', book_ids=...)` "
-        "逐本拉出非零往来末级科目余额；\n"
-        "3. 按「别人欠我们（借方余额）」与「我们欠别人（贷方余额）」分组按金额从大到小用大白话列出，注明期间与记账状态。"
+        "1. 先调 `list_books(include_archived=false)` 拿到全部活跃账套 id；\n"
+        "2. 任选第一个活跃账套作为锚点 `book_id`，其余活跃账套放入 `book_ids`，并指定共同的 `period_code`（如当前年月 `YYYY-MM`），"
+        "调用 `ledger_balance(book_id=锚点id, book_ids=[其余id...], period_code='YYYY-MM', "
+        "code_prefixes=['1122','1221','2202','2241'], subject_scope='leaf')` 一次批量拉出各账套往来余额"
+        "（若各账套当前期间不同或仅有一本账，可按各账套各自 `book_id` 单独调用 `ledger_balance(book_id, code_prefixes=['1122','1221','2202','2241'], subject_scope='leaf')`）；\n"
+        "3. 按「别人欠我们（借方余额）」与「我们欠别人（贷方余额）」分账套按金额从大到小用大白话列出，注明期间与记账状态，不做跨账套合计。"
     )
 
 

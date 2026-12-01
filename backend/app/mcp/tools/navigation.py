@@ -42,7 +42,7 @@ from app.mcp.caliber import (CATEGORY_CN, all_periods, clamp_page, clamp_page_si
                               current_period, find_period_by_code, is_cash_code, iso,
                               known_years, latest_closed_period, match_keyword,
                               money_str, period_dict, resolve_year, split_keywords,
-                              subject_dict)
+                              split_keywords_with_overflow, subject_dict)
 from app.mcp.errors import McpBadRequest
 from app.mcp.schemas import (
     AccountingContextResult,
@@ -324,7 +324,7 @@ def list_books(
         )
     ).all()) if all_ids else {}
 
-    tokens = split_keywords(keyword)
+    tokens, dropped_tokens = split_keywords_with_overflow(keyword)
     filtered_rows = []
     skipped_archived = 0
     for book, role in rows:
@@ -383,6 +383,10 @@ def list_books(
     ]
     if skipped_archived:
         notes.append(f"已按 include_archived=false 隐藏 {skipped_archived} 本已归档账套。")
+    if dropped_tokens:
+        notes.append(
+            f"keyword 超过单次上限 8 个词元，以下 {len(dropped_tokens)} 个词未参与筛选："
+            f"{'、'.join(dropped_tokens)}。")
     return envelope(ListBooksResult,
         caliber="navigation",
         notes=notes,
@@ -458,6 +462,10 @@ def _attach_subject_balances(
     for (bid, yr), idxs in groups.items():
         if period_code:
             period = find_period_by_code(db, bid, period_code)
+            if period.year != yr:
+                raise McpBadRequest(
+                    f"period_code（{period.code}，属 {period.year} 年度）与科目表年度 {yr} 不一致；"
+                    "请保持二者同年度，或省略 year 自动按 period_code 所在年度查科目表。")
         else:
             # 取该年度内最近一期有凭证的期间；若该年无凭证则取该年最后一期
             year_periods = [p for p in all_periods(db, bid) if p.year == yr]
@@ -473,10 +481,9 @@ def _attach_subject_balances(
         rows, _check = balance_sheet_of_accounts(
             db, bid, subjs, period, include_unposted, eng=eng)
         by_sid = {r["subject_id"]: r for r in rows}
-        by_code = {r["code"]: r for r in rows}
         for i in idxs:
             s = window[i]
-            brow = by_sid.get(s.id) or by_code.get(s.code)
+            brow = by_sid.get(s.id)
             if brow is None:
                 continue
             items[i]["balance_period"] = period.code
@@ -533,7 +540,7 @@ def find_subjects(
     want_direction = _normalize_direction(direction)
     clean_exact = exact_code.strip() if exact_code and exact_code.strip() else None
     clean_prefix = code_prefix.strip() if code_prefix and code_prefix.strip() else None
-    kw_tokens = split_keywords(keyword)
+    kw_tokens, dropped_kw_tokens = split_keywords_with_overflow(keyword)
 
     def _common_filters() -> list:
         conds = []
@@ -644,6 +651,10 @@ def find_subjects(
                 "已附带各科目最新期间的期末余额（balance_period / closing / side，按账簿引擎口径；"
                 + ("含未记账凭证）。" if include_unposted else "仅含已记账凭证）。")
             )
+        if dropped_kw_tokens:
+            notes.append(
+                f"keyword 超过单次上限 8 个词元，以下 {len(dropped_kw_tokens)} 个词未参与筛选："
+                f"{'、'.join(dropped_kw_tokens)}。")
         return envelope(
             FindSubjectsResult,
             caliber="subject",
@@ -660,8 +671,16 @@ def find_subjects(
         )
 
     book = require_book(tc, book_id)
-    # 年度必须显式化：不传就用这个账套当前在记的那一年（不是服务器日历年）。
-    resolved_year = resolve_year(db, book, year)
+    target_period = find_period_by_code(db, book_id, period_code) if period_code else None
+    if target_period is not None and year is not None and target_period.year != int(year):
+        raise McpBadRequest(
+            f"period_code（{target_period.code}，属 {target_period.year} 年度）与 year={int(year)} "
+            "不属于同一会计年度；请保持二者同年度，或省略 year 自动按 period_code 所在年度取科目表。")
+    # 年度必须显式化：传了 period_code 且未传 year 时取期间所在年度，否则取账套当前在记年度。
+    resolved_year = (
+        target_period.year if (year is None and target_period is not None)
+        else resolve_year(db, book, year)
+    )
     conds = [Subject.book_id == book_id, *_common_filters()]
 
     total = int(db.scalar(
@@ -691,10 +710,15 @@ def find_subjects(
 
     notes = [
         f"科目表按 {resolved_year} 年度取"
-        + ("（未指定年度，取的是该账套当前在记的那一年）" if year is None
-           else "（按入参指定）"),
+        + ("（按 period_code 所在年度自动确定）" if (year is None and target_period is not None)
+           else ("（未指定年度，取的是该账套当前在记的那一年）" if year is None
+                 else "（按入参指定）")),
         f"共命中 {total} 个科目，本次返回第 {current_page} 页（每页最多 {size} 个）。",
     ]
+    if dropped_kw_tokens:
+        notes.append(
+            f"keyword 超过单次上限 8 个词元，以下 {len(dropped_kw_tokens)} 个词未参与筛选："
+            f"{'、'.join(dropped_kw_tokens)}。")
     if include_balance:
         notes.append(
             "已附带各科目期末余额（balance_period / closing / side，按账簿引擎口径；"

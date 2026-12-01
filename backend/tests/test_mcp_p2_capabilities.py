@@ -104,7 +104,7 @@ def test_ledger_balance_code_prefixes_and_cross_book(db, book, admin_user, make_
     assert no_p["books"][0]["status"] == "NO_PERIOD"
     assert no_p["books"][0]["rows"] == []
 
-    # 5) 拒绝路径：无权账套 403、缺 period_code 400、传 subject_ids 400、空 code_prefixes 400
+    # 5) 拒绝路径：无权账套 403、缺 period_code 400、跨账套传 period_id/subject_ids 400、空 code_prefixes 400
     err_403 = call_tool_expect_error(
         "ledger_balance", principal,
         book_id=book.id, book_ids=[hidden.id], period_code="2026-03",
@@ -116,6 +116,21 @@ def test_ledger_balance_code_prefixes_and_cross_book(db, book, admin_user, make_
         book_id=book.id, book_ids=[other.id],
     )
     assert err_no_pc.code == "bad_request" and "period_code" in err_no_pc.message
+
+    from app.models import Period, Subject
+    p_2026_03 = db.query(Period).filter_by(book_id=book.id, year=2026, month=3).one()
+    s_1002 = db.query(Subject).filter_by(book_id=book.id, year=2026, code="1002").one()
+    err_pid = call_tool_expect_error(
+        "ledger_balance", principal,
+        book_id=book.id, book_ids=[other.id], period_code="2026-03", period_id=p_2026_03.id,
+    )
+    assert err_pid.code == "bad_request" and "period_id" in err_pid.message
+
+    err_sid = call_tool_expect_error(
+        "ledger_balance", principal,
+        book_id=book.id, book_ids=[other.id], period_code="2026-03", subject_ids=[s_1002.id],
+    )
+    assert err_sid.code == "bad_request" and "subject_ids" in err_sid.message
 
     err_empty = call_tool_expect_error(
         "ledger_balance", principal,
@@ -169,6 +184,11 @@ def test_book_aliases_http_and_mcp_discovery(client, auth, db, admin_user, princ
     lb2 = call_tool("list_books", principal, keyword="西湖民宿")
     assert [row["id"] for row in lb2["items"]] == [bid]
 
+    # 单账套详情接口 GET /api/books/{id} 也必须返回 aliases（前端编辑弹窗依赖）
+    r_detail = client.get(f"/api/books/{bid}", headers=auth)
+    assert r_detail.status_code == 200, r_detail.text
+    assert r_detail.json()["aliases"] == "西湖民宿, 尾号9988"
+
 
 # --------------------------------------------------------------------- MCP Native Prompts
 
@@ -189,6 +209,11 @@ def test_mcp_prompts_registered_and_usable_e2e(client, auth, admin_user):
     assert res.messages
     assert "global_search" in res.messages[0].content.text
     assert "张三房租" in res.messages[0].content.text
+
+    # 审查 #13 回归：counterparty_balance 无参分支必须给出合法的 book_id + period_code 调用模板
+    cp_res = asyncio.run(mcp_server.get_prompt("counterparty_balance", {}))
+    cp_txt = cp_res.messages[0].content.text
+    assert "book_id=" in cp_txt and "period_code=" in cp_txt
 
     # 真实 MCP SDK 客户端走 Streamable HTTP 端到端调用 prompts/list & prompts/get
     import anyio
