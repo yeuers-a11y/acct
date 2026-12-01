@@ -173,3 +173,51 @@ def test_合计视图仍然是合计口径():
     row = view["periods"][0]
     assert row["complete"] is False, row
     assert row["coverage"] == 1 and row["expected"] == 2, row
+
+
+def test_部分成员账套缺失后续期间时账面资金线按已覆盖账套照常汇总():
+    """部分成员账套已停账/无后续年度期间时，当月账面资金线仍按已覆盖账套加总，不整月置空。"""
+    snapshot = {
+        "ledger_anchors": [
+            {"book_id": 1, "subject_code": "", "month": "2024-12", "status": "OK",
+             "opening": "100.00", "debit": "50.00", "credit": "20.00", "closing": "130.00"},
+            {"book_id": 2, "subject_code": "", "month": "2024-12", "status": "OK",
+             "opening": "200.00", "debit": "0.00", "credit": "0.00", "closing": "200.00"},
+            {"book_id": 1, "subject_code": "", "month": "2025-01", "status": "OK",
+             "opening": "130.00", "debit": "10.00", "credit": "5.00", "closing": "135.00"},
+            {"book_id": 2, "subject_code": "", "month": "2025-01", "status": "NO_PERIOD"},
+        ],
+    }
+    entries = [
+        {"id": 1, "book_id": 1, "period": "2024-12", "voucher_date": "2024-12-10",
+         "voucher_no": "记-1", "line_no": 1, "subject_code": "1001", "direction": "DEBIT", "amount_cents": 5000},
+        {"id": 2, "book_id": 1, "period": "2024-12", "voucher_date": "2024-12-12",
+         "voucher_no": "记-2", "line_no": 1, "subject_code": "1001", "direction": "CREDIT", "amount_cents": 2000},
+        {"id": 3, "book_id": 1, "period": "2025-01", "voucher_date": "2025-01-05",
+         "voucher_no": "记-1", "line_no": 1, "subject_code": "1001", "direction": "DEBIT", "amount_cents": 1000},
+        {"id": 4, "book_id": 1, "period": "2025-01", "voucher_date": "2025-01-06",
+         "voucher_no": "记-2", "line_no": 1, "subject_code": "1001", "direction": "CREDIT", "amount_cents": 500},
+    ]
+    members = [
+        {"book_id": 1, "subject_code": ""},
+        {"book_id": 2, "subject_code": ""},
+    ]
+    books = {
+        1: {"id": 1, "start_year": 2024, "start_month": 3},
+        2: {"id": 2, "start_year": 2024, "start_month": 3},
+    }
+    result = plugin.build_ledger_line(snapshot, entries, members, books)
+    by_month = {m["month"]: m for m in result["months"]}
+    assert by_month["2024-12"]["complete"] is True
+    assert by_month["2024-12"]["opening"] == "300.00"
+    assert by_month["2024-12"]["closing"] == "330.00"
+    # 2025-01 账套 2 缺失期间，但账套 1 仍有余额锚点，照常汇总展示
+    m2501 = by_month["2025-01"]
+    assert m2501["complete"] is False
+    assert m2501["missing"] == [2]
+    assert m2501["opening"] == "130.00"
+    assert m2501["debit"] == "10.00"
+    assert m2501["credit"] == "5.00"
+    assert m2501["closing"] == "135.00"
+    assert result["summary"]["debit"] == "60.00"
+    assert result["summary"]["credit"] == "25.00"

@@ -1306,7 +1306,8 @@ def build_ledger_line(snapshot, entries, members, books):
             previous_by_book[book_id] = {"month": month, "status": "OK" if valid else "MISSING",
                                          "closing_cents": values["closing"]}
         complete = bool(covered) and not absent and all(a["valid"] for a in covered) and len(covered) + len(unopened) == len(requested)
-        values = {key: sum(a[f"{key}_cents"] for a in covered) if complete else None
+        # 只要当月有可读到锚点的成员账套，就按已覆盖账套照常汇总（部分账套无后续期间时不拖空整月合计）。
+        values = {key: sum(a[f"{key}_cents"] for a in covered) if covered else None
                   for key in ("opening", "debit", "credit", "closing")}
         ordered = sorted([e for e in entries if e["period"] == month],
                          key=lambda e: (e["voucher_date"], e["book_id"], e["voucher_no"], e["line_no"], e["id"]))
@@ -1325,11 +1326,14 @@ def build_ledger_line(snapshot, entries, members, books):
                         **{key: money(value) for key, value in values.items()},
                         "entry_ids": [e["id"] for e in ordered]})
     complete = bool(periods) and all(p["complete"] for p in periods)
+    has_totals = bool(periods) and all(
+        cents(p["debit"]) is not None and cents(p["credit"]) is not None for p in periods
+    )
     summary = {"chain_ok": complete and not issues, "issues": len(issues),
                "opening": periods[0]["opening"] if periods else None,
                "closing": periods[-1]["closing"] if periods else None,
-               "debit": money(sum(cents(p["debit"]) for p in periods)) if complete else None,
-               "credit": money(sum(cents(p["credit"]) for p in periods)) if complete else None,
+               "debit": money(sum(cents(p["debit"]) for p in periods)) if has_totals else None,
+               "credit": money(sum(cents(p["credit"]) for p in periods)) if has_totals else None,
                "scope_opening": money(sum(b["amount_cents"] for b in bridges)),
                "entry_count": len(entries), "anchor_count": sum(len(p["books"]) for p in periods),
                "from_month": periods[0]["month"] if periods else None,
@@ -2311,6 +2315,10 @@ def _ledger_line_view(model, *, book_id=None, month=None,
             issues = [issue for issue in issues
                       if not issue.get("month") or _text(issue.get("month")) == wanted_month]
         complete_all = bool(period_rows) and all(row["complete"] for row in period_rows)
+        has_totals = bool(period_rows) and all(
+            cents(row["debit"]) is not None and cents(row["credit"]) is not None
+            for row in period_rows
+        )
         scope_bridges = [
             b for b in (ledger.get("bridges") or [])
             if (not wanted_book or int(b.get("book_id") or 0) == wanted_book)
@@ -2321,8 +2329,8 @@ def _ledger_line_view(model, *, book_id=None, month=None,
             "issue_count": len(issues),
             "opening": period_rows[0]["opening"] if period_rows else None,
             "closing": period_rows[-1]["closing"] if period_rows else None,
-            "debit": money(sum(cents(row["debit"]) or 0 for row in period_rows)) if complete_all else None,
-            "credit": money(sum(cents(row["credit"]) or 0 for row in period_rows)) if complete_all else None,
+            "debit": money(sum(cents(row["debit"]) or 0 for row in period_rows)) if has_totals else None,
+            "credit": money(sum(cents(row["credit"]) or 0 for row in period_rows)) if has_totals else None,
             "scope_opening": money(sum(int(b.get("amount_cents") or 0) for b in scope_bridges)),
             "entry_count": scoped_entry_count,
             "from_month": period_rows[0]["month"] if period_rows else None,

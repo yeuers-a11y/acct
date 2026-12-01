@@ -1072,3 +1072,40 @@ export function canWriteReconciliationGroup(group, canWriteBooks = []) {
   if (!required.size) return writable.size > 0
   return [...required].every(bid => writable.has(bid))
 }
+
+/**
+ * 解析某会计期间的账面资金线四项指标（全部账套合计或单账套）。
+ * 当顶层合计字段为空但 books 中已有可读成员账套锚点时，按已覆盖账套照常汇总显示。
+ */
+export function resolveLedgerPeriodValues(period, ledgerBook = 'ALL') {
+  if (!period) return null
+  if (ledgerBook === 'ALL') {
+    const opening = toCents(period.opening)
+    const debit = toCents(period.debit)
+    const credit = toCents(period.credit)
+    const closing = toCents(period.closing)
+    if (opening !== null || debit !== null || credit !== null || closing !== null) {
+      return { opening, debit, credit, closing }
+    }
+    const books = (period.books || []).filter(
+      item => Number.isSafeInteger(item?.opening_cents)
+        && Number.isSafeInteger(item?.debit_cents)
+        && Number.isSafeInteger(item?.credit_cents)
+        && Number.isSafeInteger(item?.closing_cents),
+    )
+    if (!books.length) return { opening: null, debit: null, credit: null, closing: null }
+    return {
+      opening: books.reduce((sum, b) => sum + b.opening_cents, 0),
+      debit: books.reduce((sum, b) => sum + b.debit_cents, 0),
+      credit: books.reduce((sum, b) => sum + b.credit_cents, 0),
+      closing: books.reduce((sum, b) => sum + b.closing_cents, 0),
+    }
+  }
+  const b = (period.books || []).find(item => item.book_id === Number(ledgerBook))
+  return b ? {
+    opening: b.opening_cents,
+    debit: b.debit_cents,
+    credit: b.credit_cents,
+    closing: b.closing_cents,
+  } : null
+}

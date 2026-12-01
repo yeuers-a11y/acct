@@ -713,6 +713,7 @@ import {
   isPartialGroup,
   money,
   ownerConflict,
+  resolveLedgerPeriodValues,
   ownerOfTx,
   ownershipLabel,
   partialGroupGapSigned,
@@ -879,22 +880,7 @@ const bankChainDiff = computed(() => computeChainDiff(bankValues.value))
 
 const ledgerValues = computed(() => {
   const period = (props.workspace.ledger?.months || []).find(m => m.month === lineMonth.value)
-  if (!period) return null
-  if (ledgerBook.value === 'ALL') {
-    return {
-      opening: toCents(period.opening),
-      debit: toCents(period.debit),
-      credit: toCents(period.credit),
-      closing: toCents(period.closing),
-    }
-  }
-  const b = (period.books || []).find(item => item.book_id === Number(ledgerBook.value))
-  return b ? {
-    opening: b.opening_cents,
-    debit: b.debit_cents,
-    credit: b.credit_cents,
-    closing: b.closing_cents,
-  } : null
+  return resolveLedgerPeriodValues(period, ledgerBook.value)
 })
 
 function bookName(id) {

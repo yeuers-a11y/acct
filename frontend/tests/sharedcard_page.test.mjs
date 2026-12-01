@@ -840,3 +840,49 @@ test('核对组说明管理：权限校验与关联对照/凭证抽屉/流水抽
     assert.match(src, /删除/, `${name} 应提供删除说明操作`)
   }
 })
+
+test('账面资金线指标解析：部分成员账套缺失期间时仍按已覆盖账套照常汇总显示', () => {
+  const { resolveLedgerPeriodValues } = model
+
+  // 1. 后端已直接给出汇总值时原样使用
+  assert.deepEqual(
+    resolveLedgerPeriodValues({
+      month: '2025-01',
+      opening: '130.00',
+      debit: '10.00',
+      credit: '5.00',
+      closing: '135.00',
+      books: [],
+    }, 'ALL'),
+    { opening: 13000, debit: 1000, credit: 500, closing: 13500 },
+  )
+
+  // 2. 顶层汇总为空但 books 中存在已覆盖账套锚点时，自动按已覆盖账套汇总
+  assert.deepEqual(
+    resolveLedgerPeriodValues({
+      month: '2025-01',
+      complete: false,
+      opening: null,
+      debit: null,
+      credit: null,
+      closing: null,
+      books: [
+        { book_id: 1, opening_cents: 10000, debit_cents: 500, credit_cents: 200, closing_cents: 10300 },
+        { book_id: 2, opening_cents: 3000, debit_cents: 500, credit_cents: 300, closing_cents: 3200 },
+      ],
+    }, 'ALL'),
+    { opening: 13000, debit: 1000, credit: 500, closing: 13500 },
+  )
+
+  // 3. 单账套视图按对应账套取值
+  assert.deepEqual(
+    resolveLedgerPeriodValues({
+      month: '2025-01',
+      books: [
+        { book_id: 1, opening_cents: 10000, debit_cents: 500, credit_cents: 200, closing_cents: 10300 },
+        { book_id: 2, opening_cents: 3000, debit_cents: 500, credit_cents: 300, closing_cents: 3200 },
+      ],
+    }, '2'),
+    { opening: 3000, debit: 500, credit: 300, closing: 3200 },
+  )
+})
