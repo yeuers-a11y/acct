@@ -186,4 +186,7 @@ def test_区间上限只约束跨期查询_按年查询天然更严(db, book, ma
     assert not isinstance(result, CallToolResult), result
     description = detail._DESC_SEARCH
     assert "一次只查一个会计年度" in description, description
-    assert "按 year 分段" in description, description
+    # 跨年怎么查，也得写在描述里 —— 措辞随实现演进（现在是「默认」一次只查
+    # 一个会计年度，跨年走 years=[...] / all_years=true），但**必须有交代**。
+    assert "跨年" in description, description
+    assert ("years=" in description) or ("all_years" in description), description
