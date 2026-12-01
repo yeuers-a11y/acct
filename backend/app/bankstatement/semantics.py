@@ -222,6 +222,17 @@ def parse_date(value: Any) -> tuple[date | None, str]:
     compact = re.sub(r"\s+", "", text)
     if not compact:
         return None, ""
+    # 六位的 ``YYMMDD``（中国银行的对账单只印到年尾两位）**必须先自己拆**：
+    # ``%Y`` 会把「261123」贪心拆成 2611-02-03，落到后面的格式里就编出
+    # 一个错得看不出来的日期。日历校验不过就直接算「不是日期」——
+    # 六位全数字在下面那串格式里只可能被 ``%Y%m%d`` 吃掉半截，
+    # 「123456」照样会编出 1234-05-06。没有 ``%Y%m`` 这类六位写法。
+    if len(compact) == 6 and compact.isdigit():
+        try:
+            parsed = datetime.strptime(compact, "%y%m%d")
+        except ValueError:
+            return None, ""
+        return parsed.date(), ""
     for fmt in _DATE_FORMATS:
         try:
             parsed = datetime.strptime(compact, fmt)
@@ -514,13 +525,16 @@ def extract_meta(lines: list[str], rows: list[StatementRow]) -> StatementMeta:
     meta = StatementMeta()
     # 标签前面必须**没有别的字**：``账户名称:`` 里也含「户名」，
     # 不设这道门槛就会把「对方单位名称」当成户名，抓出一截「称:」。
+    # 冒号**可有可无**：中国银行的对账单印的是「账号 426082162015 账户名称
+    # 泉州市… 开户行 中国银行泉州鲤城支行」，一个冒号都没有。
     meta.account_no = _first_of(
-        _search(r"(?:^|[\s，,；;、|])(?:账\s*号|卡\s*号)\s*[:：]\s*\[?\s*([0-9A-Za-z*\-]+)", blob),
-        _search(r"(?:^|[\s，,；;、|])账户\s*[:：]\s*\[?\s*([0-9A-Za-z*\-]+)", blob),
+        _search(r"(?:^|[\s，,；;、|])(?:账\s*号|卡\s*号)\s*[:：]?\s*\[?\s*([0-9A-Za-z*\-]+)", blob),
+        _search(r"(?:^|[\s，,；;、|])账户\s*[:：]?\s*\[?\s*([0-9A-Za-z*\-]+)", blob),
     )
-    meta.account_name = _search(r"(?:^|[\s，,；;、|])户\s*名\s*[:：]\s*([^\s,，]+)", blob)
-    meta.bank_name = _search(r"(?:^|[\s，,；;、|])开户行\s*[:：]\s*([^\s,，]+)", blob)
-    meta.currency = _search(r"(?:^|[\s，,；;、|])币\s*种\s*[:：]\s*([^\s,，]+)", blob)
+    meta.account_name = _search(
+        r"(?:^|[\s，,；;、|])(?:户\s*名|账户名称)\s*[:：]?\s*([^\s,，]+)", blob)
+    meta.bank_name = _search(r"(?:^|[\s，,；;、|])开户行\s*[:：]?\s*([^\s,，]+)", blob)
+    meta.currency = _search(r"(?:^|[\s，,；;、|])币\s*种\s*[:：]?\s*([^\s,，]+)", blob)
 
     start = _search(r"(?:起始日期|开始日期)[:：]?\s*([0-9\-/年月日\.]+)", blob)
     end = _search(r"(?:结束日期|截至日期|终止日期)[:：]?\s*([0-9\-/年月日\.]+)", blob)

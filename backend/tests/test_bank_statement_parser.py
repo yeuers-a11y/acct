@@ -826,3 +826,251 @@ def test_同一秒挤了太多笔时不硬排():
     broken = ["1000.00", "990.00", "500.00"] +         ["%d.00" % (490 - index * 10) for index in range(5)]
     bad = semantics.parse_grid(grid(broken))
     assert bad.meta.closing_balance is None, bad.meta.closing_balance
+
+
+# ----------------------------------------------------------------------
+# 竖排（/Rotate 90）的对账单：中国银行那一版
+# ----------------------------------------------------------------------
+#
+# 那份对账单整页画成竖排：595×842 的页面带 ``/Rotate 90``，每一段文字都
+# 带着 ``[0, 1, -1, 0]`` 的旋转矩阵 —— 屏幕上横着读，PDF 里是竖着画的。
+# 表格的**一行就是一段文字**，格与格之间只有一个 ``|``，日期印到年尾两位
+# （``261109``）。pdfium 给的是没转过的坐标，不转正的话每一行在坐标里都是
+# 一条贯穿整页的竖条：表头认不出来，行也切不开。
+#
+# **为什么不把真件放进 fixtures**：它带着真实户名、账号与对方信息，脱敏要
+# 改 CID 字体的内容流，成本远大于收益。所以这里用两份手工造的数据钉住
+# 两件事 —— 竖排的**坐标**（下面手写的那份 PDF）与 ``|`` 分格的**切法**
+# （直接喂 _Run）。真件本身已在本机逐行核对过：6 笔、借贷合计与余额链全对。
+
+def _rotated_pdf(*pages: list[tuple[str, float]], rotation: int = 90) -> bytes:
+    """造一份 ``/Rotate 90``、文字竖着画的 PDF；一个参数一页。
+
+    每页的 ``(文字, 横向位置)``：横向位置在没转的页面里是 x，转正之后变成
+    **从上往下**的位置 —— 与中行那份的排法一样。
+    """
+    text_matrix = {0: "1 0 0 1", 90: "0 1 -1 0", 180: "1 0 0 1", 270: "0 -1 1 0"}[rotation]
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        None,  # /Pages，下面按页数补齐
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    ]
+    kids = []
+    for page_lines in pages:
+        content = "".join(
+            f"BT /F1 8 Tf {text_matrix} {offset} 26 Tm ({text}) Tj ET\n"
+            for text, offset in page_lines).encode()
+        page_number, content_number = len(objects) + 1, len(objects) + 2
+        kids.append(f"{page_number} 0 R")
+        objects.append(
+            f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Rotate {rotation} "
+            f"/Resources << /Font << /F1 3 0 R >> >> /Contents {content_number} 0 R >>".encode())
+        objects.append(b"<< /Length " + str(len(content)).encode()
+                       + b" >>\nstream\n" + content + b"endstream")
+    objects[1] = (f"<< /Type /Pages /Kids [{' '.join(kids)}] "
+                  f"/Count {len(pages)} >>").encode()
+
+    out = bytearray(b"%PDF-1.7\n")
+    offsets = []
+    for number, body in enumerate(objects, start=1):
+        offsets.append(len(out))
+        out += f"{number} 0 obj\n".encode() + body + b"\nendobj\n"
+    xref = len(out)
+    out += f"xref\n0 {len(objects) + 1}\n".encode() + b"0000000000 65535 f \n"
+    for offset in offsets:
+        out += f"{offset:010d} 00000 n \n".encode()
+    out += (f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\n"
+            f"startxref\n{xref}\n%%EOF\n").encode()
+    return bytes(out)
+
+
+@pytest.mark.parametrize("rotation", [90, 180, 270])
+def test_竖排页面转正后文字是横的(rotation):
+    import pypdfium2 as pdfium
+
+    from app.bankstatement import pdf_table
+
+    document = pdfium.PdfDocument(
+        _rotated_pdf([("FIRST", 100), ("SECOND", 120)], rotation=rotation))
+    runs, _textpage = pdf_table._extract_runs(document[0])
+
+    assert sorted(run.text for run in runs) == ["FIRST", "SECOND"]
+    for run in runs:
+        # 转正之前这两段是「8pt 宽、整页高」的竖条
+        assert run.right - run.left > run.top - run.bottom
+
+
+def test_竖排取字只留本行(monkeypatch):
+    """转正后取字会擦进相邻行 —— 只留本行是这条路上**最要紧**的一步。
+
+    **为什么只能单测这一步**：擦边是 CID 字体的字形框撑满整行高度造成的，
+    标准字体的合成件复现不出来（实测行距压到 8.3pt 也不擦）。而真件里
+    22 个文字对象有 12 个带出了相邻行的 ``\\r\\n`` —— 不裁掉，6 行×11 格
+    会塌成 1 行×23 格。
+    """
+    from app.bankstatement import pdf_table
+
+    assert pdf_table._longest_line(
+        "| | |||| || | | |||\r\n | 1 |261109|网上支付| 12,000.00 |\r\n| |||| ||") == \
+        " | 1 |261109|网上支付| 12,000.00 |"
+
+    # 竖排的页面要裁，不竖排的**不能**裁（会动到正常 PDF 的取字）
+    calls = []
+    original = pdf_table._longest_line
+
+    def counted(text):
+        calls.append(text)
+        return original(text)
+
+    monkeypatch.setattr(pdf_table, "_longest_line", counted)
+    import pypdfium2 as pdfium
+
+    for rotation, expected in ((90, 1), (0, 0)):
+        calls.clear()
+        pdf_table._extract_runs(pdfium.PdfDocument(_rotated_pdf([("ONLY", 100)], rotation=rotation))[0])
+        assert len(calls) == expected, rotation
+
+
+def _pipe_run(text: str, y: float):
+    from app.bankstatement.pdf_table import _Run
+
+    return _Run(0.0, y, 400.0, y + 8.0, text)
+
+
+def test_管道符分格的表按位置切格_折行与重复表头都认得出():
+    """中行那份的结构：一行一段文字、``|`` 分格、摘要折行、中文表头下还有一行英文。"""
+    from app.bankstatement import pdf_table
+
+    groups = [
+        [_pipe_run("账号 426082162015 账户名称 泉州市老街黄金珠宝有限公司", 420)],
+        [_pipe_run(" |序号|记账日|起息日|交易类型|凭证| 凭证号码/业务编号/用途/摘要 "
+                   "| 借方发生额 | 贷方发生额 | 余额 | 机构/柜员/流水 | 备注 |", 400)],
+        [_pipe_run(" |No. |Bk.D. |Val.D.| Type |Vou.| Vou. No./Trans. No./Details "
+                   "| Debit Amount | Credit Amount | Balance | Reference No. | Notes |", 392)],
+        [_pipe_run(" | 1 |261109|261109|网上支付| |3093910000112026110912462261/转账 | "
+                   "| 12,000.00| 14,885.03|09199/9880809/109730430|林丽珠/兴业银行总行 |", 384)],
+        [_pipe_run(" | 2 |261109|261109|实时缴税| |59280514/2026110914733350 泉州市老街黄金珠宝 | "
+                   "11,282.81| | 3,602.22|09199/9880800/110173588|国家金库泉州市鲤城区支库 |", 376)],
+        [_pipe_run(" | | | | | |有限公司 91350502MA8UCEJ2XH 国家税务总局泉州 | | | | | |", 368)],
+        [_pipe_run("借方合计 35,258.81 贷方合计 33,000.00 本对账期末余额 626.22", 360)],
+    ]
+
+    grid = pdf_table._grid_from_pipe_rows(groups)
+
+    assert grid is not None
+    assert grid.meta == ["账号 426082162015 账户名称 泉州市老街黄金珠宝有限公司"]
+    assert grid.footer == ["借方合计 35,258.81 贷方合计 33,000.00 本对账期末余额 626.22"]
+    assert len(grid.rows) == 3, grid.rows
+    assert grid.rows[0][:3] == ["序号", "记账日", "起息日"]
+    # 英文表头那行（日期格是 Bk.D.）被跳过，没混成一条流水
+    assert grid.rows[1][0] == "1"
+    assert grid.rows[1][7] == "12,000.00"
+    # 摘要折成两行：第二行只有摘要一格，**接回上一行的同一格**，其余格不受影响
+    assert grid.rows[2][5] == ("59280514/2026110914733350 泉州市老街黄金珠宝"
+                               "有限公司 91350502MA8UCEJ2XH 国家税务总局泉州")
+    assert grid.rows[2][:5] == ["2", "261109", "261109", "实时缴税", ""]
+
+
+def test_竖排管道表从文字对象一路到网格(monkeypatch):
+    """``/Rotate 90`` + 一行一段文字 + ``|`` 分格，走完整条路到网格。
+
+    前面两条用例各测一半（一条只到 ``_extract_runs``，一条直接喂 ``_Run``）。
+    这条把中间那段接起来：``extract_grid`` 的路由、``_line_groups`` 的分行、
+    ``_grid_from_pipe_rows`` 的取字拼接，任何一处改坏这里都会红。
+
+    **为什么取字那一步是 monkeypatch 的**：中文表头要 CID 字体，手写的
+    合成件造不出来（见本节开头）。取字本身由前两条用例与真件核对兜住。
+    """
+    from app.bankstatement import pdf_table
+
+    runs = [
+        _pipe_run(" |序号|记账日|交易类型|借方发生额|贷方发生额|余额 |", 400),
+        _pipe_run(" | 1 |261109|网上支付| | 12,000.00| 14,885.03 |", 392),
+        _pipe_run(" | 2 |261109|实时缴税| 11,282.81| | 3,602.22 |", 384),
+    ]
+    monkeypatch.setattr(pdf_table, "_extract_runs", lambda page: (runs, None))
+
+    grid = pdf_table.extract_grid(_rotated_pdf([("X", 100)]))
+
+    assert grid is not None
+    assert [row[1] for row in grid.rows[1:]] == ["261109", "261109"]
+    assert grid.rows[2][3] == "11,282.81"
+
+
+def test_六位YYMMDD是日期_六位流水号不是():
+    from datetime import date
+
+    assert semantics.parse_date("261109") == (date(2026, 11, 9), "")
+    # 「%Y」会把 261123 贪心拆成 2611-02-03 —— 编出来的日期比没有更坏
+    assert semantics.parse_date("261123") == (date(2026, 11, 23), "")
+    # 六位流水号（34 月）直接算没有日期，不能被 %Y%m%d 拆成 1234-05-06
+    assert semantics.parse_date("123456") == (None, "")
+
+
+def test_日期格要过日历校验():
+    """六位数字**过了日历**才算日期：不过这一关，流水号也能开出一条假流水。
+
+    管道表的分行只认两件事：日期格里是日期就开新行。日历校验没了，
+    ``123456`` / ``999999`` / ``261132`` 这种格子会各开一行空流水。
+    """
+    from app.bankstatement import pdf_table
+
+    assert pdf_table._is_day_cell("261109")
+    assert pdf_table._is_day_cell("20261109")
+    assert pdf_table._is_day_cell("2026-11-09")
+    assert not pdf_table._is_day_cell("123456")     # 34 月
+    assert not pdf_table._is_day_cell("261132")     # 32 日
+    assert not pdf_table._is_day_cell("999999")
+    assert not pdf_table._is_day_cell("记账日")
+
+
+def test_摘要里的一两根竖线不会被当成格线():
+    from app.bankstatement import pdf_table
+
+    # 阈值是 3：正文里的竖线（1~2 根）切成格只会切出假列
+    assert pdf_table._pipe_cells("摘要|附言") is None
+    assert pdf_table._pipe_cells("a|b|c") is None
+    assert pdf_table._pipe_cells("| a | b | c |") == ["a", "b", "c"]
+
+
+def test_复合表头里的摘要不被兜底列抢走():
+    from app.bankstatement.aliases import match_field
+
+    # 「凭证号」比「摘要」长，只按长度取最长会判成 EXTRA，摘要就丢了
+    assert match_field("凭证号码/业务编号/用途/摘要")[0] == "SUMMARY"
+    # 只有兜底别名能命中时，仍然认成 EXTRA（降级不能把它变成认不出）
+    assert match_field("交易流水号码")[0] == "EXTRA"
+
+
+def test_账号户名开户行不写冒号也认得出():
+    meta = semantics.extract_meta([
+        "账号 426082162015 账户名称 泉州市老街黄金珠宝有限公司 开户行 中国银行泉州鲤城支行",
+        "币种 人民币(CNY) 承前页余额 2,885.03",
+    ], [])
+
+    assert meta.account_no == "426082162015"
+    assert meta.account_name == "泉州市老街黄金珠宝有限公司"
+    assert meta.bank_name == "中国银行泉州鲤城支行"
+    assert meta.currency == "人民币(CNY)"
+
+
+def test_多页之间不按y混排(monkeypatch):
+    """第 2 页的第一行与第 1 页的第一行 y 一样 —— 不按页错开就会挤成一行。
+
+    一页的高度撑死一两千点，而每一页的 y 都从头开始。直接按 y 排，两页的
+    表头与第一笔会互相穿插，余额链也就断了。
+    """
+    from app.bankstatement import pdf_table
+
+    header = " |序号|记账日|交易类型|借方发生额|贷方发生额|余额 |"
+    pages = [
+        [_pipe_run(header, 400), _pipe_run(" | 1 |261109|网上支付| | 12,000.00| 14,885.03 |", 392)],
+        [_pipe_run(header, 400), _pipe_run(" | 2 |261110|网上支付| | 1,000.00| 15,885.03 |", 392)],
+    ]
+    calls = iter(pages)
+    monkeypatch.setattr(pdf_table, "_extract_runs", lambda page: (next(calls), None))
+
+    grid = pdf_table._extract_grid_by_runs(_rotated_pdf([("X", 100)], [("Y", 100)]))
+
+    assert grid is not None
+    assert [row[1] for row in grid.rows[1:]] == ["261109", "261110"]

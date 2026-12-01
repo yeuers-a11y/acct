@@ -112,14 +112,23 @@ def match_field(text: str) -> tuple[str, str] | None:
             return target, name
     best: tuple[str, str] | None = None
     best_length = 0
+    # ``EXTRA`` 是**兜底列**，排在具体字段之后：中行的表头
+    # 「凭证号码/业务编号/用途/摘要」同时含「凭证号」（EXTRA）与「摘要」
+    # （SUMMARY），只按长度取最长会把这列判成兜底列，摘要就丢了。
+    fallback: tuple[str, str] | None = None
+    fallback_length = 0
     for name, target in _LOOKUP.items():
         key = norm(name)
         if not key or key not in normalized:
             continue
-        if len(key) > best_length:
+        if target == "EXTRA":
+            if len(key) > fallback_length:
+                fallback = (target, name)
+                fallback_length = len(key)
+        elif len(key) > best_length:
             best = (target, name)
             best_length = len(key)
-    return best
+    return best or fallback
 
 
 def fields_of(cells: list[str]) -> dict[str, int]:

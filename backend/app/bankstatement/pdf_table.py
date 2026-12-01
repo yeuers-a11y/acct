@@ -93,6 +93,12 @@ _TEXT_PAD = 0.25
 #: 文字对象矩形的**高度**低于这个值就算退化。
 _MIN_RUN_HEIGHT = 1.0
 
+#: 多页拼网格时，每页的 y 错开这么多点（远大于一页的高度）。
+#:
+#: 一页的高度撑死一两千点，一万点足够把两页彻底分开，又不会让浮点相加
+#: 失准。只影响排序，不参与任何版面判据。
+_PAGE_SPAN = 10_000.0
+
 
 def _restore_run_height(obj, bottom: float, top: float) -> tuple[float, float]:
     """高度退化成 0 的文字对象 → 按字体大小把矩形**向上**撑开。
@@ -123,10 +129,58 @@ def _restore_run_height(obj, bottom: float, top: float) -> tuple[float, float]:
     return bottom, bottom + size
 
 
-def _extract_runs(page) -> tuple[list[_Run], Any]:
-    """一页上的所有文字对象，外加这一页的 textpage。"""
+def _upright(page) -> bool:
+    """把竖排的页面**转正**；转过返回 ``True``。
+
+    中国银行那种对账单整页画成竖排：页面是 595×842 带 ``/Rotate 90``，
+    每一段文字都带着 ``[0, 1, -1, 0]`` 的旋转矩阵 —— 屏幕上横着读，PDF 里
+    是竖着画的。pdfium 给的是**没转过**的坐标，于是每一行文字在坐标里都是
+    一条贯穿整页的竖条：表头认不出来，行也切不开。
+
+    转正的做法是给**页面对象**各乘一个旋转矩阵，再把页面旋转与 mediabox
+    改回正向。改的只是这份内存里的一次性副本（调用方用完就 ``close``），
+    磁盘上的文件一个字节都不动。
+    """
     import pypdfium2 as pdfium
 
+    rotation = int(page.get_rotation() or 0) % 360
+    if rotation not in (90, 180, 270):
+        return False
+    left, bottom, right, top = page.get_mediabox()
+    matrix = {
+        90: pdfium.PdfMatrix(0, -1, 1, 0, -bottom, right),
+        180: pdfium.PdfMatrix(-1, 0, 0, -1, right, top),
+        270: pdfium.PdfMatrix(0, 1, -1, 0, top, -left),
+    }[rotation]
+    for obj in page.get_objects():
+        obj.transform(matrix)
+    # 对象已经转正，页面再挂着 /Rotate 90 就是自相矛盾的状态：
+    # 本机 pdfium 取字不看它，但别的平台/版本未必（生产是 Linux）。
+    page.set_rotation(0)
+    if rotation in (90, 270):
+        page.set_mediabox(0, 0, top - bottom, right - left)
+    else:
+        page.set_mediabox(0, 0, right - left, top - bottom)
+    return True
+
+
+def _longest_line(text: str) -> str:
+    """取字结果里**最长的那一行**。
+
+    转正之后行距与字高几乎相等（实测 8.3 对 8.37），取字矩形与相邻行的
+    字形框总会擦边，相邻行的字跟着进来 —— 它们在另一个视觉行里，用
+    ``\\r\\n`` 隔着。真正属于这段文字的那一行总是最长的：擦进来的只是
+    几个 ``|`` 与空格。
+
+    必须在 :func:`_clean` 把换行抹成空格**之前**调用。
+    """
+    lines = [line for line in str(text or "").splitlines() if line.strip()]
+    return max(lines, key=len) if lines else ""
+
+
+def _extract_runs(page) -> tuple[list[_Run], Any]:
+    """一页上的所有文字对象，外加这一页的 textpage。"""
+    upright = _upright(page)
     textpage = page.get_textpage()
     runs: list[_Run] = []
     for obj in page.get_objects():
@@ -149,6 +203,8 @@ def _extract_runs(page) -> tuple[list[_Run], Any]:
                                              right + _TEXT_PAD, top + _TEXT_PAD)
         except Exception:  # noqa: BLE001
             continue
+        if upright:
+            text = _longest_line(text)
         text = _clean(text)
         if not text:
             continue
@@ -190,10 +246,15 @@ def _line_groups(runs: list[_Run]) -> list[list[_Run]]:
     return groups
 
 
+def _cells_score(cells: list[str]) -> int:
+    """一行格子像不像表头：认出的字段数。"""
+    fields = {match_field(cell)[0] for cell in cells if match_field(cell)}
+    return len(fields)
+
+
 def _header_score(group: list[_Run]) -> int:
     """这一行像不像表头：认出的字段数。"""
-    fields = {match_field(run.text)[0] for run in group if match_field(run.text)}
-    return len(fields)
+    return _cells_score([run.text for run in group])
 
 
 def _split_header_run(textpage, run: _Run) -> list[tuple[str, float, float]]:
@@ -299,6 +360,119 @@ def _date_cells(runs: list[_Run]) -> list[list[_Run]]:
     return cells
 
 
+#: 一段文字里有这么多个 ``|``，才当成「整行画成一段文字」的表格行。
+#:
+#: 少于此数的 ``|`` 更可能是正文里的竖线（户名、摘要里偶尔出现），
+#: 当成格线会把它切成假列。
+_PIPE_MIN = 3
+
+#: 整段就是一个日期：6 位 ``YYMMDD``（中国银行）、8 位 ``YYYYMMDD``，
+#: 以及带分隔符的写法。
+_DAY_CELL = re.compile(r"^\d{6}$|^\d{8}$|^\d{4}[-/.]\d{1,2}[-/.]\d{1,2}$")
+
+
+def _is_day_cell(text: str) -> bool:
+    """一格是不是日期。
+
+    六位的 ``YYMMDD``（``261109``）要**按日历校一遍**才认：不校验的话
+    「123456」这种流水号也能被当成日期，日期列就选错了。
+    """
+    value = re.sub(r"\s+", "", str(text or ""))
+    if not _DAY_CELL.match(value):
+        return False
+    if len(value) == 6:
+        month, day = int(value[2:4]), int(value[4:6])
+        return 1 <= month <= 12 and 1 <= day <= 31
+    return True
+
+
+def _pipe_cells(text: str) -> list[str] | None:
+    """一段「整行画成一段文字」的表格行 → 每格一个字符串；不是这种行给 ``None``。
+
+    中国银行那种竖排的对账单（见 :func:`_upright`）**一行是一条文字对象**，
+    格与格之间只有一个 ``|`` 字符。这类表没有「一格一段文字」的坐标可用，
+    按 ``|`` 切开、按位置对表头反而最准：实测每行的 ``|`` 数完全一样。
+
+    行首行尾那个空格子是行框线留下的，不算一列 —— 去掉。
+
+    shortcut: 摘要里真出现一个 ``|`` 会让这一行整体错位（切出来的格数比
+    表头多，多出来的截掉）。实测六个月的对账单没有这种值，余额链与合计
+    自检会当场报出来；真遇到了再改成按 x 坐标找格线。
+    """
+    if str(text or "").count("|") < _PIPE_MIN:
+        return None
+    cells = [cell.strip() for cell in text.split("|")]
+    if cells and not cells[0]:
+        cells.pop(0)
+    if cells and not cells[-1]:
+        cells.pop()
+    return cells
+
+
+def _grid_from_pipe_rows(groups: list[list[_Run]]) -> Grid | None:
+    """``|`` 分格的表 → 网格；不是这种表给 ``None``。
+
+    两条结构证据用来分行：
+
+    * **日期格里是日期** → 新的一行；
+    * **日期格是空的** → 上一行某一格折了行，按位置接上去
+      （中国银行那种摘要太长折成两行、第二行只剩摘要一格的情况）。
+
+    日期格里有东西、却不是日期的，是**换页后重复印的表头**，或者是另一种
+    语言的表头（这份中行对账单中文表头下面还有一行英文）—— 跳过。
+    """
+    lines = [" ".join(run.text for run in sorted(group, key=lambda item: item.left))
+             for group in groups]
+    cells_of = [_pipe_cells(line) for line in lines]
+
+    header_index = -1
+    header_cells: list[str] = []
+    best = 0
+    for index, cells in enumerate(cells_of):
+        if cells is None:
+            continue
+        score = _cells_score(cells)
+        if score > best:
+            best, header_index, header_cells = score, index, cells
+    if header_index < 0 or best < 2:
+        return None
+
+    date_index = next(
+        (index for index, cell in enumerate(header_cells)
+         if (match_field(cell) or ("",))[0] in ("DATE", "TIME", "POSTING_DATE")),
+        None)
+    width = len(header_cells)
+    rows: list[list[str]] = []
+    last_row_index = header_index
+    for index in range(header_index + 1, len(cells_of)):
+        cells = cells_of[index]
+        if cells is None:
+            continue
+        cells = (cells + [""] * width)[:width]
+        if date_index is not None and cells[date_index]:
+            if _is_day_cell(cells[date_index]):
+                rows.append(cells)
+                last_row_index = index
+            continue
+        if date_index is None and cells[0]:
+            rows.append(cells)
+            last_row_index = index
+            continue
+        if rows:
+            # shortcut: 日期格空的小计行也会被当成折行拼到上一笔上；中行的
+            # 小计不是管道行（走 footer），真遇到再按「合计/小计」二字排掉。
+            rows[-1] = [old + cell for old, cell in zip(rows[-1], cells)]
+    if not rows:
+        return None
+
+    meta = [line for line, cells in zip(lines[:header_index], cells_of[:header_index])
+            if cells is None]
+    footer = [line for line, cells in zip(lines[last_row_index + 1:], cells_of[last_row_index + 1:])
+              if cells is None]
+    return Grid(container="PDF", sheet="PDF", rows=[header_cells] + rows,
+                meta=meta, footer=footer)
+
+
 def extract_grid(data: bytes) -> Grid | None:
     """把一份 PDF 对账单读成网格；读不出来返回 ``None``。
 
@@ -325,7 +499,12 @@ def _extract_grid_by_runs(data: bytes) -> Grid | None:
         for index in range(len(document)):
             page = document[index]
             runs, textpage = _extract_runs(page)
-            all_runs.extend(runs)
+            # 每页的 y 都从头开始，直接拼在一起会让**第 2 页的第一行**和
+            # 第 1 页的第一行挤进同一个视觉行。按页往下错开一整段 y（PDF 的
+            # y 朝上，后面的页要更小），页内顺序不变、页与页不再交错。
+            all_runs.extend(_Run(run.left, run.bottom - index * _PAGE_SPAN,
+                                 run.right, run.top - index * _PAGE_SPAN, run.text)
+                            for run in runs)
             page.close()
     except Exception:  # noqa: BLE001
         return None
@@ -341,6 +520,12 @@ def _extract_grid_by_runs(data: bytes) -> Grid | None:
     groups = _line_groups(all_runs)
     if not groups:
         return None
+
+    # 「整行画成一段文字、格与格之间一个 |」的表（中国银行那种竖排的，
+    # 见 _upright）没有「一格一段文字」可依，走另一条路按 | 切格。
+    pipe_grid = _grid_from_pipe_rows(groups)
+    if pipe_grid is not None:
+        return pipe_grid
 
     # 表头 = 认出的字段最多的那一组
     header_group = max(groups, key=_header_score)
