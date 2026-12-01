@@ -39,6 +39,11 @@ CERT_DIR="${CERT_DIR:-/etc/nginx/ssl/acct.xins.live}"
 SYNC_SERVICE="${SYNC_SERVICE:-cwq-cert-sync.service}"
 BACKEND_DIR="${BACKEND_DIR:-/www/wwwroot/acct.xins.live/backend}"
 CURL_TIMEOUT="${CURL_TIMEOUT:-30}"
+# 证书源（老机上的宝塔面板）偶发在 TLS 握手阶段回 RST（curl: (35)
+# Recv failure: Connection reset by peer），实测重发即可成功。
+# 单次失败就告警会产生「误报」邮件，所以下载本身带重试。
+CURL_RETRY="${CURL_RETRY:-3}"
+CURL_RETRY_DELAY="${CURL_RETRY_DELAY:-5}"
 # 证书源是老机上的**宝塔面板**，它用的是自签证书链（根 CN=堡塔）。
 # 系统信任库不认它，所以把它的根证书固定下来用 --cacert 校验：
 #   - 不固定 = 只能用 -k，等于放弃 TLS 校验；
@@ -90,9 +95,11 @@ else
   die "证书源的 CA 文件不存在：${CA_FILE}（宝塔面板自签链；用 deploy/cert-auto/bt-panel-root-ca.pem 补上）"
 fi
 
-curl -fsS --max-time "$CURL_TIMEOUT" "${CURL_CA_ARGS[@]}" -o "$TMP/fullchain.pem" "$CERT_URL" \
+CURL_RETRY_ARGS=(--retry "$CURL_RETRY" --retry-delay "$CURL_RETRY_DELAY" --retry-all-errors)
+
+curl -fsS --max-time "$CURL_TIMEOUT" "${CURL_RETRY_ARGS[@]}" "${CURL_CA_ARGS[@]}" -o "$TMP/fullchain.pem" "$CERT_URL" \
   || die "下载证书失败：${CERT_URL}（若源换了根证书，补 ${CA_FILE}；实在不行临时置 ALLOW_UNVERIFIED_TLS=1）"
-curl -fsS --max-time "$CURL_TIMEOUT" "${CURL_CA_ARGS[@]}" -o "$TMP/privkey.pem" "$KEY_URL" \
+curl -fsS --max-time "$CURL_TIMEOUT" "${CURL_RETRY_ARGS[@]}" "${CURL_CA_ARGS[@]}" -o "$TMP/privkey.pem" "$KEY_URL" \
   || die "下载私钥失败：$KEY_URL"
 
 [[ -s "$TMP/fullchain.pem" ]] || die "下载到的证书文件为空"

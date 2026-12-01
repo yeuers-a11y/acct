@@ -420,6 +420,12 @@ fetch 定时器
 **失败时不动现网**：下载或校验失败 → 现网证书原封不动，
 只写日志 + 发告警邮件（走应用现成的 SMTP 通道）。
 
+**下载带重试**：证书源（老机宝塔面板）偶发在 TLS 握手阶段回
+`curl: (35) Recv failure: Connection reset by peer`，实测重发即成功。
+因此两次 `curl` 都带 `--retry 3 --retry-delay 5 --retry-all-errors`
+（可用 `/etc/default/cwq-cert-auto` 里的 `CURL_RETRY` /
+`CURL_RETRY_DELAY` 调整），避免源侧一次抖动就误报告警。
+
 ### 证书源的 TLS：宝塔面板是自签的
 
 源是宝塔面板的 HTTPS 端口（29653），它用的是**自签证书链**

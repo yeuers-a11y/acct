@@ -14,6 +14,9 @@ CERT_DIR=/etc/nginx/ssl/acct.xins.live
 SYNC_SERVICE=cwq-cert-sync.service
 BACKEND_DIR=/www/wwwroot/acct.xins.live/backend
 CURL_TIMEOUT=30
+# 源侧偶发在 TLS 握手阶段回 RST，下载带重试，避免一次抖动就发失败告警
+CURL_RETRY=3
+CURL_RETRY_DELAY=5
 
 # 逃生口：宝塔重装换了根证书、下载一直失败时，临时置 1 跳过源侧 TLS 校验
 ALLOW_UNVERIFIED_TLS=0
