@@ -682,7 +682,7 @@
         <el-button
           type="primary"
           :loading="busy"
-          :disabled="!currentVerdict.ok || busy"
+          :disabled="!currentVerdict.ok || busy || readonly"
           @click="submitConfirm"
         >
           <el-icon><Check /></el-icon>
@@ -726,6 +726,7 @@ import {
 const props = defineProps({
   workspace: { type: Object, required: true },
   busy: { type: Boolean, default: false },
+  readonly: { type: Boolean, default: false },
   presetFilter: { type: Object, default: null }, // { kind: 'book' | 'conflicts' | 'topup', ... }
 })
 
@@ -1288,6 +1289,7 @@ const confirmButtonText = computed(() => {
 })
 
 function submitConfirm() {
+  if (props.readonly) return
   const v = currentVerdict.value
   if (!v.ok) return
   const payload = {

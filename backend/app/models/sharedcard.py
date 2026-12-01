@@ -102,6 +102,13 @@ class SharedCardCard(Base, TimestampMixin):
     cash_prefixes: Mapped[str] = mapped_column(String(64), nullable=False, server_default="1001,1002")
     note: Mapped[str] = mapped_column(Text, nullable=False, server_default="")
     status: Mapped[str] = mapped_column(String(16), nullable=False, server_default="ACTIVE")
+    #: **所有人可见**。默认关闭 —— 卡归创建者，只有他能看见。
+    #:
+    #: 打开后，**拥有这张卡全部成员账套**的其他用户也能看到这张卡（只读）。
+    #: 「拥有全部成员账套」由数据层按 ``UserBook`` 判定；少一本都看不见，
+    #: 因为各账套合起来才是这张卡的完整数，缺一本的视角本身就是错的。
+    visible_to_all: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default="false()")
     #: **归属用户**。卡归创建它的人所有 —— 只有本人能看见与改动。
     #:
     #: 迁移前这张列是插件迁移加的、宿主回填的；迁到宿主后仍是同一列、同一

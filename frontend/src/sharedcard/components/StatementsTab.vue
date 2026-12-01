@@ -9,6 +9,7 @@
       </div>
 
       <el-upload
+        v-if="!readonly"
         :auto-upload="false"
         :show-file-list="false"
         accept=".xlsx,.xls,.csv,.pdf"
@@ -88,7 +89,9 @@
 
         <template #empty>
           <div class="st-empty">
-            {{ state === 'error' ? '对账单列表读取失败，请点击右上角刷新重试。' : '还没有上传过对账单，点击上方按钮选择银行对账单文件。' }}
+            {{ state === 'error'
+              ? '对账单列表读取失败，请点击右上角刷新重试。'
+              : (readonly ? '还没有上传过对账单。' : '还没有上传过对账单，点击上方按钮选择银行对账单文件。') }}
           </div>
         </template>
       </el-table>
@@ -105,6 +108,7 @@ defineProps({
   state: { type: String, default: 'ready' }, // loading | ready | error
   loading: { type: Boolean, default: false },
   busy: { type: Boolean, default: false },
+  readonly: { type: Boolean, default: false },
 })
 
 const emit = defineEmits(['upload'])

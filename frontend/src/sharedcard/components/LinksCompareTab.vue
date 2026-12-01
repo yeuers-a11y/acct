@@ -112,7 +112,7 @@
           size="small"
           type="warning"
           :loading="busy"
-          :disabled="!mergeVerdict.ok || busy"
+          :disabled="!mergeVerdict.ok || busy || readonly"
           @click="submitMergeGroups"
         >
           {{ mergeButtonText }}
@@ -204,7 +204,7 @@
             </span>
 
             <el-button
-              v-if="g.active && g.kind === 'partial' && canRevokeGroup(g)"
+              v-if="g.active && g.kind === 'partial' && canRevokeGroup(g) && !readonly"
               size="small"
               type="warning"
               plain
@@ -214,7 +214,7 @@
             </el-button>
 
             <el-popconfirm
-              v-if="g.active && canRevokeGroup(g)"
+              v-if="g.active && canRevokeGroup(g) && !readonly"
               title="撤销后两侧恢复待核对，原件与凭证均保留，确认撤销？"
               confirm-button-text="确认撤销"
               cancel-button-text="取消"
@@ -389,6 +389,7 @@ const props = defineProps({
   canWriteBooks: { type: Array, default: () => [] },
   initialBankMonth: { type: String, default: '' },
   busy: { type: Boolean, default: false },
+  readonly: { type: Boolean, default: false },
 })
 
 const emit = defineEmits(['preview-voucher', 'inspect-tx', 'revoke', 'topup-group', 'merge-groups', 'go-work'])
@@ -478,6 +479,7 @@ function clearMergeSelection() {
 }
 
 function submitMergeGroups() {
+  if (props.readonly) return
   if (!mergeVerdict.value.ok || selectedMergeGroups.value.length < 2) return
   emit('merge-groups', {
     merge_group_ids: selectedMergeGroups.value.map(g => g.id),

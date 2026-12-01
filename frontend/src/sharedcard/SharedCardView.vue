@@ -68,6 +68,7 @@
 
             <div class="sc-tile-ops" @click.stop @keydown.stop>
               <el-popconfirm
+                v-if="item.is_owner"
                 title="删除将连同成员账套、对账单与流水一起清除，确认删除？"
                 confirm-button-text="确认删除"
                 cancel-button-text="取消"
@@ -87,6 +88,7 @@
                   </el-button>
                 </template>
               </el-popconfirm>
+              <el-tag v-else size="small" type="info" effect="plain">只读</el-tag>
             </div>
           </div>
 
@@ -156,6 +158,7 @@
                   <span class="sc-ws-meta">
                     {{ [card.bank_name, card.account_no ? `尾号 ${card.account_no}` : '', `${(card.members || []).length} 个成员账套`].filter(Boolean).join(' · ') }}
                   </span>
+                  <el-tag v-if="!isOwner" size="small" type="info" effect="plain">只读共享</el-tag>
                 </div>
               </div>
             </div>
@@ -175,6 +178,7 @@
               </el-dropdown>
 
               <el-upload
+                v-if="isOwner"
                 :auto-upload="false"
                 :show-file-list="false"
                 accept=".xlsx,.xls,.csv,.pdf"
@@ -264,11 +268,11 @@
               :image-size="76"
             >
               <div class="sc-empty-actions">
-                <el-button @click="activeTab = 'members'">登记成员账套</el-button>
+                <el-button v-if="isOwner" @click="activeTab = 'members'">登记成员账套</el-button>
                 <el-button :disabled="!(card.members || []).length" @click="openExport('ledger')">
                   导出账面明细账
                 </el-button>
-                <el-button type="primary" @click="activeTab = 'statements'">导入对账单</el-button>
+                <el-button v-if="isOwner" type="primary" @click="activeTab = 'statements'">导入对账单</el-button>
               </div>
             </el-empty>
           </div>
@@ -277,6 +281,7 @@
             v-else-if="activeTab === 'work' && hasWorkspaceData"
             :workspace="workspace"
             :busy="busy"
+            :readonly="!isOwner"
             :preset-filter="workPreset"
             @confirm-reconciliation="onConfirmReconciliation"
             @preview-voucher="openVoucherPreview"
@@ -296,6 +301,7 @@
             :can-write-books="workspace.can_write_books || []"
             :initial-bank-month="linksInitialMonth"
             :busy="busy"
+            :readonly="!isOwner"
             @preview-voucher="openVoucherPreview"
             @inspect-tx="openTxDetail"
             @revoke="onRevokeGroup"
@@ -310,11 +316,13 @@
             :workspace="workspace"
             :catalog-books="catalog.books || []"
             :busy="busy"
+            :is-owner="isOwner"
             @add-member="onAddMember"
             @remove-member="onRemoveMember"
             @open-export="openExport"
             @filter-book="onFilterBook"
             @go-conflicts="onGoConflicts"
+            @toggle-visible="onToggleVisible"
           />
 
           <StatementsTab
@@ -323,6 +331,7 @@
             :state="statementsState"
             :loading="statementsState === 'loading'"
             :busy="busy"
+            :readonly="!isOwner"
             @upload="onUploadStatement"
           />
         </main>
@@ -443,6 +452,7 @@ const exportDialog = reactive({
 
 const hasWorkspaceData = computed(() => Boolean(workspace.value && !workspace.value.empty))
 const hasBankData = computed(() => Boolean(hasWorkspaceData.value && (workspace.value?.transactions || []).length > 0))
+const isOwner = computed(() => Boolean(card.value?.is_owner))
 
 const txMap = computed(() => new Map((workspace.value?.transactions || []).map(t => [t.id, t])))
 const entryMap = computed(() => new Map((workspace.value?.entries || []).map(e => [e.id, e])))
@@ -636,6 +646,25 @@ async function onRemoveMember(memberId) {
     await api.delete(`/cards/${card.value.id}/members/${memberId}`)
     ElMessage.success('成员账套已移除')
     await reloadCurrentCard()
+  } catch (err) {
+    ElMessage.error(extractApiError(err))
+  } finally {
+    busy.value = false
+  }
+}
+
+async function onToggleVisible(visible) {
+  if (!card.value || !isOwner.value) return
+  busy.value = true
+  try {
+    const res = await api.patch(`/cards/${card.value.id}`, { visible_to_all: visible })
+    card.value = { ...card.value, ...(res.card || {}) }
+    cards.value = cards.value.map(item =>
+      Number(item.id) === Number(card.value.id)
+        ? { ...item, visible_to_all: visible }
+        : item,
+    )
+    ElMessage.success(visible ? '已开放给拥有全部成员账套的用户查看' : '已关闭所有人可见')
   } catch (err) {
     ElMessage.error(extractApiError(err))
   } finally {

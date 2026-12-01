@@ -362,6 +362,83 @@ def test_共享卡归创建它的账号所有_别人看不见也改不了(shared
     assert client.delete(shared + f"/cards/{card_id}", headers=staff).status_code == 200
 
 
+def test_所有人可见开关只对拥有全部成员账套的人开放且只读(
+        shared, client, auth, admin_user, plain_user, db, cash_subjects):
+    """**可见 ≠ 可改**（「所有人可见」默认关闭）。
+
+    打开开关后，另一个用户只有在**拥有这张卡全部成员账套**时才能看到它：
+    卡上的数要把各账套合起来才是完整的，少一本的视角本身就是错的。
+    他能看成员、看工作台，但改卡、加删成员、传对账单仍只属于创建者。
+    """
+    from app.sharedcard.access import grant_sharedcard_access
+
+    card_id = _card_with_members(shared, client, auth, cash_subjects)
+    grant_sharedcard_access(db, plain_user.id, granted_by=admin_user.id)
+    for item in cash_subjects:
+        db.add(UserBook(user_id=plain_user.id, book_id=item["book"].id, role="OWNER"))
+    db.commit()
+    login = client.post("/api/auth/login",
+                        json={"username": plain_user.username, "password": "staff123"})
+    assert login.status_code == 200, login.text
+    staff = {"Authorization": "Bearer " + login.json()["access_token"]}
+
+    # 默认关闭：另一个人看不见（与「不存在」同一形态）。
+    assert card_id not in [c["id"] for c in _json(
+        client.get(shared + "/cards", headers=staff))["cards"]]
+    assert client.get(shared + f"/cards/{card_id}", headers=staff).status_code == 404
+
+    # 主人打开开关。
+    updated = _json(client.patch(shared + f"/cards/{card_id}", headers=auth,
+                                 json={"visible_to_all": True}))
+    assert updated["card"]["visible_to_all"] is True
+
+    # 拥有全部成员账套 → 看得到，而且知道自己不是主人。
+    cards = _json(client.get(shared + "/cards", headers=staff))["cards"]
+    mine = next(item for item in cards if item["id"] == card_id)
+    assert mine["is_owner"] is False
+    assert mine["visible_to_all"] is True
+    detail = _json(client.get(shared + f"/cards/{card_id}", headers=staff))
+    assert detail["is_owner"] is False and len(detail["members"]) == 3
+
+    # 但改不了：改卡、加成员、删卡都只属于创建者。
+    assert client.patch(shared + f"/cards/{card_id}", headers=staff,
+                        json={"name": "别人改的名字"}).status_code == 403
+    assert client.post(shared + f"/cards/{card_id}/members", headers=staff, json={
+        "book_id": cash_subjects[0]["book"].id,
+        "subject_code": cash_subjects[0]["cash"].code}).status_code == 403
+    assert client.delete(shared + f"/cards/{card_id}", headers=staff).status_code == 403
+
+    # 少一本成员账套 → 看不见了。
+    grant = db.scalar(select(UserBook).where(
+        UserBook.user_id == plain_user.id,
+        UserBook.book_id == cash_subjects[-1]["book"].id))
+    db.delete(grant)
+    db.commit()
+    assert card_id not in [c["id"] for c in _json(
+        client.get(shared + "/cards", headers=staff))["cards"]]
+    assert client.get(shared + f"/cards/{card_id}", headers=staff).status_code == 404
+
+
+def test_没有成员账套的卡打开所有人可见也不外露(shared, client, auth, admin_user,
+                                                plain_user, db, cash_subjects):
+    """空卡没有「全部成员账套」可言 —— 不该因为开关被所有人看见。"""
+    from app.sharedcard.access import grant_sharedcard_access
+
+    card_id = _json(client.post(shared + "/cards", headers=auth,
+                                json={"name": "空卡"}))["card"]["id"]
+    _json(client.patch(shared + f"/cards/{card_id}", headers=auth,
+                       json={"visible_to_all": True}))
+    grant_sharedcard_access(db, plain_user.id, granted_by=admin_user.id)
+    for item in cash_subjects:
+        db.add(UserBook(user_id=plain_user.id, book_id=item["book"].id, role="OWNER"))
+    db.commit()
+    login = client.post("/api/auth/login",
+                        json={"username": plain_user.username, "password": "staff123"})
+    staff = {"Authorization": "Bearer " + login.json()["access_token"]}
+    assert card_id not in [c["id"] for c in _json(
+        client.get(shared + "/cards", headers=staff))["cards"]]
+
+
 # ---------------------------------------------------------------------------
 # 2. 归属规则：整块下线（1.2.0 起）
 # ---------------------------------------------------------------------------

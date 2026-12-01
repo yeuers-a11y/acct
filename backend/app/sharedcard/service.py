@@ -353,11 +353,13 @@ def _book_names(books):
 
 
 def _card(ctx, card_id: int):
-    """读一张卡 —— **只读得到自己的卡**。
+    """读一张卡 —— **读得到主人打开了「所有人可见」的卡**。
 
-    卡表是用户作用域的表，宿主读的时候已经按当前用户过滤过了：别人的卡在
-    这里**读不出来**，与「这张卡不存在」是同一件事 —— 不说「这张卡存在但
-    不归你」，免得把别人的卡片存在这件事本身也漏出去。
+    卡表是用户作用域的表，宿主读的时候已经按当前用户收窄过了：私有卡与
+    「这张卡不存在」是同一件事 —— 不说「这张卡存在但不归你」，免得把别人
+    的卡片存在这件事本身也漏出去。
+
+    可见 ≠ 可改：写操作一律走 :func:`_owned_card`，只有主人能动。
     """
     rows = ctx.data.read(CARD_TABLE, where={"id": int(card_id)}, limit=1)
     if not rows:
@@ -365,6 +367,19 @@ def _card(ctx, card_id: int):
         # 422 是「你的参数不对」—— 那会让调用方以为换个 id 重试就能拿到。
         _fail("这张共享卡不存在，或不属于你", 404)
     return rows[0]
+
+
+def _owned_card(ctx, card_id: int):
+    """读一张卡，并确认**当前用户是它的主人**（写操作用）。
+
+    「所有人可见」只放开**看**：别人能看到、能对账，但不能改卡、加删成员、
+    传拆对账单或改核对结论。这里用 403 而不是 404 —— 这张卡对他**是可见**的，
+    说清「能看不能改」比假装它不存在更有用，也没有额外泄露（他本来就看得到）。
+    """
+    card = _card(ctx, card_id)
+    if int(card.get("owner_user_id") or 0) != int(ctx.user.id):
+        _fail("这张共享卡由其他人创建，你只能查看，不能修改。", 403)
+    return card
 
 
 def _cards(ctx):
@@ -440,7 +455,7 @@ def _alloc_index(ctx, books=None):
 
 
 def _stmt(ctx, stmt_id: int, books=None):
-    """找一份对账单 —— **并且确认那张卡是你的**（2.4.0 起）。
+    """找一份对账单 —— **并且确认那张卡在你的可见范围里**（2.4.0 起）。
 
     它是**为这张共享卡上传的**，但存在**某一本账**的表里（存储位置）——
     所以要在用户能访问的账套里找。
@@ -449,12 +464,13 @@ def _stmt(ctx, stmt_id: int, books=None):
 
     对账单表是**账套表** —— 宿主按「当前用户能访问的账套」过滤它。于是**能访问
     那本账的人**（哪怕不是卡的主人）本来就能读到这份对账单、重新解析它、给它
-    做归属 —— 而共享卡从 2.4.0 起是**私有的**（归创建它的账号所有）。不补这
-    一道，「只有主人能看见这张卡」就漏了后门：卡看不见，它挂在卡下的原件却
-    看得见、动得了。
+    做归属 —— 而共享卡从 2.4.0 起默认**私有**（归创建它的账号所有），主人
+    也可以开「所有人可见」。不补这一道，「看不见的卡」就漏了后门：卡看不见，
+    它挂在卡下的原件却看得见、动得了。
 
     所以凡是**拿到 stmt 就能做事**的地方（读明细、重新解析、归属、初筛、导出、
-    改匹配月份、删除原件），都走这一个函数 —— 判据只有这一份。
+    改匹配月份、删除原件），都走这一个函数 —— 判据只有这一份。写操作再加
+    一道 :func:`_owned_stmt`，可见不等于可改。
     """
     rows = _read_across(ctx, STMT_TABLE, books=books, where={"id": int(stmt_id)})
     if not rows:
@@ -462,6 +478,13 @@ def _stmt(ctx, stmt_id: int, books=None):
     stmt = rows[0]
     # 卡不在你的可见范围里 ⇒ 这份对账单也不在（读不到就与「不存在」同形）。
     _card(ctx, int(stmt.get("card_id") or 0))
+    return stmt
+
+
+def _owned_stmt(ctx, stmt_id: int, books=None):
+    """找一份对账单，并确认**当前用户是那张卡的主人**（写操作用）。"""
+    stmt = _stmt(ctx, stmt_id, books)
+    _owned_card(ctx, int(stmt.get("card_id") or 0))
     return stmt
 
 
@@ -2615,7 +2638,10 @@ def list_cards(ctx: Ctx = Depends(ctx_dep)):
             "cash_prefixes": _cash_prefixes(card),
             "note": _text(card.get("note")),
             "status": _text(card.get("status")) or "ACTIVE",
+            "visible_to_all": bool(card.get("visible_to_all")),
+            "is_owner": int(card.get("owner_user_id") or 0) == int(ctx.user.id),
             # 归属（2.4.0 起）：卡归建它的人所有。列表里只会有自己的卡，
+            # 以及主人打开「所有人可见」后、拥有全部成员账套的人的卡。
             # 这一列是为了让页面能说清「这张卡归我」，以及给将来「转移
             # 归属」留一个入口 —— 现在只读。
             "owner_user_id": card.get("owner_user_id"),
@@ -2691,6 +2717,8 @@ def card_detail(card_id: int, ctx: Ctx = Depends(ctx_dep)):
         "cash_prefixes": _cash_prefixes(card),
         "note": _text(card.get("note")),
         "status": _text(card.get("status")) or "ACTIVE",
+        "visible_to_all": bool(card.get("visible_to_all")),
+        "is_owner": int(card.get("owner_user_id") or 0) == int(ctx.user.id),
         "owner_user_id": card.get("owner_user_id"),
         "ledger_months": _ledger_months(ctx, members),
         "members": [{
@@ -2717,7 +2745,7 @@ def card_detail(card_id: int, ctx: Ctx = Depends(ctx_dep)):
 
 def update_card(card_id: int, payload: dict, ctx: Ctx = Depends(ctx_dep)):
     _require_caps()
-    card = _card(ctx, card_id)
+    card = _owned_card(ctx, card_id)
     values = {}
     for key, limit in (("name", 120), ("bank_name", 64), ("account_no", 64),
                        ("currency", 8), ("cash_prefixes", 64), ("note", 1000)):
@@ -2725,6 +2753,11 @@ def update_card(card_id: int, payload: dict, ctx: Ctx = Depends(ctx_dep)):
             values[key] = _text(payload.get(key))[:limit]
     if "status" in payload:
         values["status"] = _text(payload.get("status"))[:16] or "ACTIVE"
+    if "visible_to_all" in payload:
+        flag = payload.get("visible_to_all")
+        if not isinstance(flag, bool):
+            _fail("「所有人可见」只能是打开或关闭。")
+        values["visible_to_all"] = flag
     if values:
         ctx.data.update(CARD_TABLE, card["id"], values)
         ctx.audit_write("card_updated")
@@ -2742,7 +2775,7 @@ def delete_card(card_id: int, ctx: Ctx = Depends(ctx_dep)):
     写入只放行管理员。现在不需要了：归属就是权限。
     """
     _require_caps()
-    card = _card(ctx, card_id)
+    card = _owned_card(ctx, card_id)
     books = _books(ctx)
     if _recon_rows(ctx, card_id, books):
         _fail("这张卡已有核对或归属历史，请保留卡片及原始证据。", 409)
@@ -2789,7 +2822,7 @@ def create_member(card_id: int, payload: dict, ctx: Ctx = Depends(ctx_dep)):
     对不上。
     """
     _require_caps()
-    card = _card(ctx, card_id)
+    card = _owned_card(ctx, card_id)
     books = _books(ctx)
     book_id = int(payload.get("book_id") or 0)
     book = next((item for item in books if item["id"] == book_id), None)
@@ -2815,7 +2848,7 @@ def create_member(card_id: int, payload: dict, ctx: Ctx = Depends(ctx_dep)):
 def delete_member(card_id: int, member_id: int, ctx: Ctx = Depends(ctx_dep)):
     _require_caps()
     # **卡是私有的**（2.4.0 起）：能访问那本账的人不该能拆掉别人那张卡的成员。
-    _card(ctx, card_id)
+    _owned_card(ctx, card_id)
     books = _books(ctx)
     for item in _read_across(ctx, MEMBER_TABLE, books=books, where={"id": int(member_id)}):
         if int(item["card_id"]) != int(card_id):
@@ -2861,8 +2894,8 @@ def rules_gone_delete(card_id: int, rule_id: int, ctx: Ctx = Depends(ctx_dep)):
 
 def list_statements(card_id: int, ctx: Ctx = Depends(ctx_dep)):
     _require_caps()
-    # **卡是私有的**（2.4.0 起）：对账单表是账套表 —— 不加这一道，能访问
-    # 那本账的人就能列出别人那张卡的对账单（文件名、期间、收支）。
+    # **卡默认私有**（2.4.0 起，主人可开「所有人可见」）：对账单表是账套表
+    # —— 不加这一道，能访问那本账的人就能列出别人那张卡的对账单。
     _card(ctx, card_id)
     books = _books(ctx)
     names = _book_names(books)
@@ -2913,7 +2946,7 @@ def upload_statement(card_id: int, files: list[UploadFile] = File(...),
     界面不再让用户选它；不传就由后端挑第一本可写的账套。
     """
     _require_caps()
-    _card(ctx, card_id)
+    _owned_card(ctx, card_id)
     books = _books(ctx)
     # 存储位置：优先这张卡的**成员账套**（它本来就用着这张卡）。
     member_ids = [int(item["book_id"]) for item in _members(ctx, card_id, books)]
@@ -3034,7 +3067,7 @@ def reparse_statement(stmt_id: int, files: list[UploadFile] = File(...),
     """
     _require_caps()
     books = _books(ctx)
-    stmt = _stmt(ctx, stmt_id, books)
+    stmt = _owned_stmt(ctx, stmt_id, books)
     _protect_statement_matches(ctx, stmt, books)
     book_id = int(stmt["book_id"])
     mapping = _parse_mapping(column_mapping)
@@ -3176,7 +3209,7 @@ def delete_statement(stmt_id: int, ctx: Ctx = Depends(ctx_dep)):
     """
     _require_caps()
     books = _books(ctx)
-    stmt = _stmt(ctx, stmt_id, books)
+    stmt = _owned_stmt(ctx, stmt_id, books)
     _protect_statement_matches(ctx, stmt, books)
     allocs = _allocs(ctx, stmt_id, books)
     posted = [alloc for alloc in allocs
@@ -3328,7 +3361,7 @@ def assign(stmt_id: int, payload: dict, ctx: Ctx = Depends(ctx_dep)):
     """
     _require_caps()
     books = _books(ctx)
-    stmt = _stmt(ctx, stmt_id, books)
+    stmt = _owned_stmt(ctx, stmt_id, books)
     card_id = int(stmt.get("card_id"))
     members = _members(ctx, card_id, books)
     book_id = int(payload.get("book_id") or 0)
@@ -3504,7 +3537,7 @@ def prescreen(stmt_id: int, ctx: Ctx = Depends(ctx_dep)):
         _fail("宿主还没有提供「按金额初筛」的能力（%s），请升级宿主后再用。"
               % "、".join(_SOFT_MISSING), 503)
     books = _books(ctx)
-    stmt = _stmt(ctx, stmt_id, books)
+    stmt = _owned_stmt(ctx, stmt_id, books)
     card_id = int(stmt.get("card_id"))
     members = _members(ctx, card_id, books)
     allocs = _allocs(ctx, stmt_id, books)
@@ -3623,7 +3656,7 @@ def prescreen_undo(stmt_id: int, ctx: Ctx = Depends(ctx_dep)):
     """
     _require_caps()
     books = _books(ctx)
-    _stmt(ctx, stmt_id, books)
+    _owned_stmt(ctx, stmt_id, books)
     allocs = _allocs(ctx, stmt_id, books)
     removed = 0
     for alloc in allocs:
@@ -3651,7 +3684,7 @@ def update_match_months(stmt_id: int, payload: dict, ctx: Ctx = Depends(ctx_dep)
     """
     _require_caps()
     books = _books(ctx)
-    stmt = _stmt(ctx, stmt_id, books)
+    stmt = _owned_stmt(ctx, stmt_id, books)
     raw = payload.get("months")
     if raw is None:
         raw = []
@@ -4128,11 +4161,11 @@ def queue(card_id: int = None, ctx: Ctx = Depends(ctx_dep)):
     _require_caps()
     books = _books(ctx)
     names = _book_names(books)
-    # **只列自己那些卡的对账单**（2.4.0 起卡是私有的）。
+    # **只列你看得见的卡的对账单**（2.4.0 起卡默认私有，主人可开「所有人可见」）。
     #
     # 对账单表是**账套表**：宿主按「当前用户能访问的账套」过滤它。于是**能
-    # 访问那本账的人**本来就能扫到别人的对账单 —— 而卡归它的创建者所有，
-    # 别人的卡不该在这里露出名字、期间与待复核笔数。
+    # 访问那本账的人**本来就能扫到别人的对账单 —— 而卡默认归创建者所有，
+    # 没对你看开的卡不该在这里露出名字、期间与待复核笔数。
     #
     # 所以这里以**你看得见的卡**为集合：从这些卡里找对账单。
     my_cards = {int(item["id"]): _text(item.get("name"))
@@ -4558,6 +4591,7 @@ def candidates(card_id: int, tx_id: str = None, book_id: int = None,
     }
 
 def set_owner(card_id: int, payload: dict, ctx: Ctx = Depends(ctx_dep)):
+    _owned_card(ctx, card_id)
     # 指定归属只看银行侧（这笔交易归哪本账），账面侧整段不必算。
     model = _live_workspace(ctx, card_id, with_ledger=False)
     try:
@@ -4777,6 +4811,7 @@ def confirm(card_id: int, payload: dict, ctx: Ctx = Depends(ctx_dep)):
     **签名不许改**（宿主按签名重建路由）：要复用工作台模型的是
     ``link``，走的是内部那个 ``_confirm``。
     """
+    _owned_card(ctx, card_id)
     return _confirm(ctx, card_id, payload)
 
 def link(card_id: int, payload: dict, ctx: Ctx = Depends(ctx_dep)):
@@ -4792,6 +4827,7 @@ def link(card_id: int, payload: dict, ctx: Ctx = Depends(ctx_dep)):
     读两遍）。复用之后那条路由少读一遍。
     """
     _require_caps()
+    _owned_card(ctx, card_id)
     model = _live_workspace(ctx, card_id, book_only=True)
     tx_ids = payload.get("bank") or []
     entry_ids = payload.get("entries") or []
@@ -5162,7 +5198,7 @@ def _merge_groups(ctx: Ctx, card_id: int, payload: dict, model: dict):
     }
 
 def revoke(card_id: int, group_id: int, ctx: Ctx = Depends(ctx_dep)):
-    _card(ctx, card_id)
+    _owned_card(ctx, card_id)
     books = _books(ctx)
     # 跨账套精准按 id / group_key 查 2 行，替代全表扫描整张 sharedcard_recon。
     found_group = _read_across(

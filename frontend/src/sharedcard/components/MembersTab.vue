@@ -36,6 +36,30 @@
       </div>
     </div>
 
+    <!-- 所有人可见 -->
+    <div class="mb-card mb-visibility">
+      <div class="mb-visibility-main">
+        <div class="mb-visibility-text">
+          <strong>所有人可见</strong>
+          <span class="mb-hint">
+            {{ isOwner
+              ? '打开后，拥有这张卡全部成员账套的其他用户也能查看这张共享卡（只读）。默认关闭。'
+              : '这张共享卡由其他人创建并开放了查看权限，你只能查看，不能修改。' }}
+          </span>
+        </div>
+        <el-switch
+          v-if="isOwner"
+          :model-value="Boolean(card.visible_to_all)"
+          :loading="busy"
+          :disabled="busy"
+          active-text="开启"
+          inactive-text="关闭"
+          @change="onToggleVisible"
+        />
+        <el-tag v-else size="small" type="info" effect="plain">只读</el-tag>
+      </div>
+    </div>
+
     <!-- 成员表 -->
     <div class="mb-card">
       <el-table :data="memberRows" style="width: 100%">
@@ -84,6 +108,7 @@
               查看分录
             </el-button>
             <el-popconfirm
+              v-if="isOwner"
               title="移除该成员账套后，工作台将不再读取此账套的该科目分录，确认移除？"
               confirm-button-text="移除"
               cancel-button-text="取消"
@@ -108,7 +133,7 @@
     </div>
 
     <!-- 添加成员账套 -->
-    <div class="mb-card mb-add-card">
+    <div v-if="isOwner" class="mb-card mb-add-card">
       <div class="mb-add-head">
         <strong>添加成员账套</strong>
         <span class="mb-hint">仅列出允许承载共享卡的科目（{{ allowedRoots.join(' / ') }}）</span>
@@ -169,6 +194,7 @@ const props = defineProps({
   workspace: { type: Object, default: null },
   catalogBooks: { type: Array, default: () => [] },
   busy: { type: Boolean, default: false },
+  isOwner: { type: Boolean, default: true },
 })
 
 const emit = defineEmits([
@@ -177,6 +203,7 @@ const emit = defineEmits([
   'open-export',
   'filter-book',
   'go-conflicts',
+  'toggle-visible',
 ])
 
 const form = reactive({
@@ -233,6 +260,10 @@ function submitAdd() {
     },
   })
 }
+
+function onToggleVisible(value) {
+  emit('toggle-visible', Boolean(value))
+}
 </script>
 
 <style scoped>
@@ -282,6 +313,29 @@ function submitAdd() {
   border-radius: var(--cwq-radius-md, 10px);
   box-shadow: var(--cwq-shadow-sm);
   overflow: hidden;
+}
+
+.mb-visibility {
+  padding: 14px 16px;
+}
+
+.mb-visibility-main {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.mb-visibility-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.mb-visibility-text strong {
+  font-size: 14px;
+  color: var(--cwq-chrome-strong, #1f2733);
 }
 
 .mb-book-cell {

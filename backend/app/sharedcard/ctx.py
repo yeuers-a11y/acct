@@ -17,14 +17,15 @@
 
 **范围判据一条不少**：账套表按 ``UserBook`` 收窄（跨账套读是「该用户有授权
 的全部账套」的子查询，调用方指定不了集合），卡表按 ``owner_user_id``
-（归属用户）收窄。写账套表要 ``book_id`` 并当场校验写权限。
+（归属用户）收窄；主人打开「所有人可见」时，**拥有全部成员账套**的人也能
+读到（只读，写仍只认归属用户）。写账套表要 ``book_id`` 并当场校验写权限。
 """
 from __future__ import annotations
 
 from decimal import Decimal
 
 from fastapi import Depends, HTTPException
-from sqlalchemy import delete, func, insert, select, update
+from sqlalchemy import and_, delete, exists, func, insert, or_, select, update
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
@@ -180,7 +181,7 @@ class _Data:
             raise HTTPException(403, "只能访问共享卡自己的表")
         return entry
 
-    def _scope(self, model, scope, book_id, across_books: bool):
+    def _scope(self, model, scope, book_id, across_books: bool, write: bool = False):
         """账套表的范围条件 —— **范围永远由宿主定**。
 
         单账套：``book_id == ?``；跨账套：``book_id IN (该用户有授权的账套)``。
@@ -207,7 +208,25 @@ class _Data:
             raise HTTPException(400, "用户作用域表没有账套范围，不能跨账套读取")
         if book_id is not None:
             raise HTTPException(400, "用户作用域表不能指定 book_id")
-        return model.owner_user_id == user.id
+        mine = model.owner_user_id == user.id
+        if model is not SharedCardCard or write:
+            return mine
+        # **「所有人可见」是开关，不是把私有卡直接放开**：只有主人打开开关，
+        # 并且对方**拥有这张卡的全部成员账套**时才可见 —— 各账套合起来才是
+        # 这张卡的完整数，缺一本的视角本身就是错的。
+        #
+        # 判定在这里、不在业务层：调用方指定不了账套集合，名单永远来自
+        # ``UserBook``。没有成员的空卡也不外露（``has_member``）。
+        my_books = select(UserBook.book_id).where(UserBook.user_id == user.id)
+        has_member = exists(
+            select(SharedCardMember.id).where(
+                SharedCardMember.card_id == model.id))
+        missing_member = exists(
+            select(SharedCardMember.id).where(
+                SharedCardMember.card_id == model.id,
+                SharedCardMember.book_id.notin_(my_books)))
+        shared = and_(model.visible_to_all.is_(True), has_member, ~missing_member)
+        return or_(mine, shared)
 
     def read(self, name: str, *, book_id=None, limit=100, offset=0, where=None,
              order_by=None, across_books=False) -> list[dict]:
@@ -312,7 +331,7 @@ class _Data:
                 or set(values) & {"id", "book_id", "owner_user_id"}:
             raise HTTPException(400, "更新字段不合法，不能修改主键、账套或归属用户")
         stmt = update(model).where(model.id == ident)
-        stmt = stmt.where(self._scope(model, scope, book_id, False))
+        stmt = stmt.where(self._scope(model, scope, book_id, False, write=True))
         result = _write(db, lambda: db.execute(stmt.values(**values)))
         return {"updated": result.rowcount}
 
@@ -328,7 +347,7 @@ class _Data:
         if "id" not in model.__table__.c:
             raise HTTPException(400, "此表要求 id 主键")
         stmt = delete(model).where(model.id == ident)
-        stmt = stmt.where(self._scope(model, scope, book_id, False))
+        stmt = stmt.where(self._scope(model, scope, book_id, False, write=True))
         result = _write(db, lambda: db.execute(stmt))
         return {"deleted": result.rowcount}
 
