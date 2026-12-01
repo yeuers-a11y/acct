@@ -12,6 +12,93 @@
 
 ---
 
+## 2026-12-01 · 生产机 43.138.178.174（共享卡：核对组说明可改，不必撤销重建）`c46f9dae3c38`
+
+**上的是什么**：宿主整包，HEAD `c46f9dae3c38`（线上被替换的那一版是
+`924e18cc3631`）。13 个文件、+810/−15：后端 `sharedcard/service.py`、
+`backend/tests/test_sharedcard.py`，前端 `sharedcard/model.js`、
+`SharedCardView.vue`、`LinksCompareTab.vue`、`TxDetailDrawer.vue`、
+`VoucherPreviewDrawer.vue`、`frontend/tests/sharedcard_page.test.mjs`，
+以及 `ARCHITECTURE.md`；另有两个提交顺带带上了 `deploy/cert-auto/*` 与
+`deploy/target-host.md`（证书下载加重试）。迁移链未动（schema 仍停在 `0067`），
+入口 `index-DLFQwdhH.js`。
+
+**这一趟要解决的事**：容缺组、已核平组的「说明」原先只在建组那一刻写死 ——
+要改只能撤销重建。可容缺原因往往在跟进过程中才明确（已联系银行、下周补差额、
+对方还没回单），撤销重建会把占用、分录与流水快照全部倒回去重来。
+
+- 后端新增 `PATCH /cards/{card_id}/reconciliations/{group_id}`（请求体只收 `note`）：
+  **只更新 HISTORY 快照里的 `note`**，不碰金额、占用（CLAIM）与分录/流水快照；
+  已撤销的组 409；写权限按组内涉及的**全部**账套判（与「补流水」「合并」同一口径），
+  缺一本就 403，不是只看当前操作的那一本。
+- 页面在「对账工作台」「关联对照」两处的**流水抽屉**与**凭证抽屉**里直接改说明：
+  保存后就地打补丁，不重拉整个工作台；留空即删除说明；文本截到 500 字。
+- 前端 `model.js` 新增 `canWriteReconciliationGroup`：按组内账套是否**全部**可写判断，
+  只读用户看不到编辑入口。
+
+### 闸门
+
+| 闸门 | 结果 | 说明 |
+| --- | --- | --- |
+| 后端全量 pytest | **通过（exit 0，4751 passed / 24 skipped）** | `PLUGIN_ENABLED=false .venv/bin/python -m pytest tests/ -q`（默认 `-n 6`） |
+| 前端 `node --test tests/*.test.mjs` | **349 passed / 0 failed** | |
+| 前端 `VITE_BASE=https://cdn.xins.live/ npm run build` | **通过** | brotli 预压缩 171 个文件，2465 KB → 711 KB |
+| 文档三闸（regroup / toc / refs） | **全过** | 重建后除本趟新增的 §7 那节外无 diff |
+| `deploy/tests/test_deploy.sh` 沙箱演练 | **通过 365 / 失败 0** | |
+| `tools/check-artifact-clean.py` | **通过**（后端 408 / deploy 48 / 前端 351 个成员） | 三份 `sha256sum -c` 本地与目标机均 OK |
+| **GitHub Actions** | **未跑** | 沿用「本地出产物、GitHub 只存档」流程；推送 `7d00aec`、`c46f9da` 成功 |
+| `docker build -t cwq-api:ci backend` | **未跑** | 离线环境装不了依赖 |
+
+产物在**干净的 HEAD 工作树**（`git worktree`，HEAD `c46f9da`）上出，
+`dist-artifacts/release-c46f9dae3c38/`；工作区里没有夹带未提交改动。
+五个文件投放 `/root/cwq-release-c46f9dae3c38/artifact/`，目标机复核校验和 OK。
+发布脚本从产物里取，四个参数一次给全，`setsid` 脱离 SSH。
+
+### 投放与发布
+
+| 时刻 | 事件 |
+| --- | --- |
+| 17:14:27 | 目标机复核三个归档 OK，产物版本 `c46f9dae3c38`；发布脚本与产物同版（`2bd107299862`） |
+| 17:14:36 | 锁文件与现网一致 —— 依赖不变，venv 未改写 |
+| 17:14:38 | 数据库已备份（`database-before-migration.sql`，非空） |
+| 17:14:40 | `schema 版本：0067_sharedcard_visible_to_all (head)`（与迁移前相同 ⇒ 迁移是空操作）；启动预检通过；socket 判定四项全过 |
+| 17:14:41 | 代码切到 `c46f9dae3c38`；静态资源按哈希增量上传 OSS（174 个，跳过 74 个已存在的） |
+| 17:14:46 | 边缘校正：174 个带 ACAO，0 个 JS 缺 ACAO |
+| 17:15:03 | 前端 `dist -> releases/dist-c46f9dae3c38-20261201-171427` |
+| 17:15:08 | `/api/health` 应答；前端在服务且版本对账通过 |
+| 17:15:11 | 7/7 发布后体检通过，**退出码 0，发布完成**（全程约 45 秒） |
+
+日志 `/root/deploy-c46f9dae3c38.log`，退出码 `/root/deploy-c46f9dae3c38.exit`（= **0**）。
+
+### 发布后核验（生产，只读）
+
+| 检查 | 结果 |
+| --- | --- |
+| `runtime-config.js` | `version=c46f9dae3c38`、`apiBase=/api`、`assetBase=https://cdn.xins.live/` |
+| `systemctl is-active cwq-api` / `/api/health` / `POST /api/mcp` | `active` / `200` / `401` |
+| `alembic current` | `0067_sharedcard_visible_to_all (head)` |
+| 线上代码 | `sharedcard/service.py:2536` 注册了 `PATCH …/reconciliations/{group_id}`，`:5201` 是 `update_reconciliation` |
+| 入口 `index-DLFQwdhH.js`（CDN） | **sha256 与本地构建一致**（`237fe005…`），`200`、339,848 字节 |
+| 重启后日志 | `journalctl -u cwq-api -p warning --since -10min` 无条目 |
+
+**没做的核验**：没有在界面上用浏览器登录、真的改一次核对组说明
+（自动模式登录分类器挡着）。替代证据是**字节一致性**（线上入口 chunk 与本地
+跑过 349 条前端用例、4751 条后端用例的那份构建逐字节相同）与后端新增的
+全链路用例。
+
+### 已知问题 / 待办
+
+1. **已打开着的浏览器窗口要刷新一次** —— 旧 chunk 会 404。
+2. `deploy/cert-auto/*` 的重试改动**这一趟没有改到目标机**：它装在
+   `/usr/local/sbin/cwq-cert-auto-fetch.sh`，不由 `deploy.sh` 刷新。
+   （复核时发现那台机器上的脚本**已经**带上了重试参数，
+   `/etc/default/cwq-cert-auto` 里没写 `CURL_RETRY` / `CURL_RETRY_DELAY`，
+   走脚本内默认值 3 / 5 —— 行为一致。）
+3. 共享卡的「所有人可见」开关、容缺组合并等本轮之前的几趟都在同一批代码里，
+   这一趟没有新增迁移。
+
+---
+
 ## 2026-12-01 · 生产机 43.138.178.174（对账单：兼容中国银行的竖排 PDF）`924e18cc3631`
 
 **上的是什么**：宿主整包，HEAD `924e18cc3631`（线上被替换的那一版是 `1b2004832770`）。
