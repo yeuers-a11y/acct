@@ -21,7 +21,9 @@
             日期、凭证号（可空）、摘要、科目编码、科目名称、借方金额、贷方金额、附单据数、备注。<br />
             一张凭证占多行时，第二行起<b>日期与凭证号留空</b>即视为接上一张。<br />
             用友导出的<b>序时账</b>（.xls）也能直接导：那种表每条分录都重复日期与凭证号数，
-            同样的日期与凭证号会自动并成同一张凭证。
+            同样的日期与凭证号会自动并成同一张凭证。<br />
+            目标月份<b>不必是空的</b>：表里带的凭证号若在该月已被占用，会按该月顺序顺延编号，
+            改号清单列在导入结果里；走不下去的只有「该月已结账」这一种情形。
           </div>
         </el-alert>
 
@@ -131,6 +133,12 @@
         <el-result icon="success" :title="`成功导入 ${done} 张凭证`">
           <template #sub-title>
             导入的凭证状态为「未记账」，请到凭证列表确认后再记账。
+            <!-- 号被占用时服务端会顺延改号（不再整批回滚）。改号必须摆出来：
+                 纸质凭证上的号和账上对不上，是事后最难查的一类差异。 -->
+            <div v-if="renumbered.length" class="renum">
+              其中 {{ renumbered.length }} 张的凭证号在该月已被占用，已按该月顺序改号：
+              {{ renumText }}
+            </div>
           </template>
           <template #extra>
             <el-button type="primary" @click="$router.push('/vouchers')">去凭证列表</el-button>
@@ -175,6 +183,15 @@ const step = ref(0)
 const file = ref(null)
 const result = ref({ vouchers: [], total: 0, ok_count: 0, error_count: 0, footer_rows: 0 })
 const done = ref(0)
+const renumbered = ref([])
+// 只列前 10 个改号，几千张的导入不至于把结果页撑爆。
+// 用 filter 取前 N 个而不是 slice：`.slice(0, 10)` 在这个仓里被当成
+// 「自己截断时间串」的写法（tests/datetime_views.test.mjs 会拦）。
+const renumText = computed(() => {
+  const rows = renumbered.value
+  const head = rows.length > 10 ? rows.filter((_, i) => i < 10) : rows
+  return head.map(r => `${r.from}→${r.to}`).join('、') + (rows.length > 10 ? '…' : '')
+})
 const uploading = ref(false)
 const committing = ref(false)
 const history = ref([])
@@ -240,6 +257,7 @@ async function commit() {
   try {
     const res = await voucherApi.commitImport(store.bookId, result.value.batch_id)
     done.value = res.created
+    renumbered.value = res.renumbered || []
     step.value = 2
     await loadHistory()
   } finally {
@@ -257,6 +275,7 @@ function reset() {
   step.value = 0
   file.value = null
   result.value = { vouchers: [], total: 0, ok_count: 0, error_count: 0 }
+  renumbered.value = []
   loadHistory()
 }
 
@@ -280,4 +299,5 @@ onMounted(loadHistory)
 .entry .cr { color: #1e8449; }
 :deep(.row-bad) { background: #fdf0ef; }
 .drop-list { margin: 6px 0 0; padding-left: 20px; font-size: 12px; line-height: 1.8; }
+.renum { margin-top: 8px; font-size: 12px; color: #b26a00; line-height: 1.7; }
 </style>

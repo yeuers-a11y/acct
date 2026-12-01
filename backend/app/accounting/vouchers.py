@@ -575,6 +575,7 @@ def create_voucher(
     commit: bool = True,
     internal: bool = False,
     enforce_date_order: bool = False,
+    renumber_if_taken: bool = False,
 ) -> Voucher:
     """建一张凭证。
 
@@ -597,6 +598,14 @@ def create_voucher(
     **默认 False**：服务层的其它调用方（导入、发票、结转）拿来的日期来自
     原始单据或系统，不该由这里替用户改；倒序录入本身是合法业务，
     本仓的既定解法是月底「整理凭证」按日期重排（``SORT_DATE``）。
+
+    ``renumber_if_taken=True`` 是**导入专用的降级路径**：Excel 里带的凭证号
+    在该期间已经被占用时，不整批回滚，而是按该期间末尾顺延发号。
+
+    用友等系统每个月都从 0001 重新编号，所以往**已经记过账的月份**再导一份
+    补充数据时，号必然整批撞上 —— 用户看到的就是「这个月不允许再导入」。
+    导入本来就不该要求「整月全新」：号只是排版，账是对不上的才叫错。
+    改号的结果由调用方（``importer.commit``）原样报给用户，不悄悄改。
     """
     # **文本在入口就洗掉**（摘要、备注）。
     #
@@ -695,7 +704,20 @@ def create_voucher(
     taken = db.scalar(select(Voucher.id).where(
         Voucher.period_id == period.id, Voucher.voucher_no == no))
     if taken is not None and taken not in moving_ids:
-        raise ValueError(f"凭证号 {no} 在 {period.code} 已经有一张了，请改一个号")
+        if not renumber_if_taken:
+            raise ValueError(f"凭证号 {no} 在 {period.code} 已经有一张了，请改一个号")
+        # 号被占了：按**表里那个号自己的凭证字**在本期末尾顺延（别把「银」期间
+        # 改成「记」，那会让这个月混用凭证字，记账/结账一起过不去）。
+        prefix = svc_organize.split_no(no)[0] or "记"
+        no = next_voucher_no(db, period, prefix=prefix)
+        taken = db.scalar(select(Voucher.id).where(
+            Voucher.period_id == period.id, Voucher.voucher_no == no))
+        if taken is not None and taken not in moving_ids:
+            # 理论上到不了这里（next_voucher_no 取的是本期最大号 +1）。
+            # 真撞上只可能是同一瞬间别人占了号 —— 照旧报人话，让调用方回滚。
+            raise ValueError(
+                f"凭证号 {no} 在 {period.code} 已经有一张了（可能刚被另一条记录占用），"
+                "请刷新后重试")
 
     if moved:
         moved = _apply_shift(db, anchor, insert_position)

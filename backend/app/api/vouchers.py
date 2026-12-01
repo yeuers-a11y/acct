@@ -602,6 +602,7 @@ def import_template(book: Book = Depends(get_my_book)):
     ws.append(["      2) 科目编码或科目名称填一个即可，会自动匹配本账套科目"])
     ws.append(["      3) 借方/贷方金额只填有金额的一侧"])
     ws.append(["      4) 凭证号留空由系统按期间自动编号"])
+    ws.append(["      5) 填了凭证号但该月已有同号时，系统按该月顺序顺延改号，不会整批失败"])
     buf = io.BytesIO()
     wb.save(buf)
     return Response(content=buf.getvalue(), media_type=XLSX_MIME,

@@ -914,13 +914,20 @@ def _failed_line(item: dict) -> str:
 
 
 def commit(db: Session, batch: ImportBatch, user: SysUser) -> dict:
-    """把暂存包里通过校验的凭证写入。任一张失败则整体回滚。"""
+    """把暂存包里通过校验的凭证写入。任一张失败则整体回滚。
+
+    **不要求目标月份是空的。** 表里带的凭证号在该期间已被占用时，服务层
+    按该期间末尾顺延发号（``renumber_if_taken``），这张凭证照样入库；
+    改了哪些号全部列在返回值与消息里 —— 「导进已记过账的月份」是日常动作，
+    不该因为号撞了就整批回滚。
+    """
     from app.accounting import vouchers as svc
+    from app.accounting import organize as svc_organize
 
     if batch.status != "PENDING":
         raise ValueError(f"该导入批次已是「{batch.status}」状态，不能重复提交")
 
-    created, failed = 0, []
+    created, failed, renumbered = 0, [], []
     imported: list[dict] = []
     subjects_by_year: dict[int, dict[str, Subject]] = {}
     period_cache: dict[tuple[int, int], object] = {}
@@ -937,7 +944,7 @@ def commit(db: Session, batch: ImportBatch, user: SysUser) -> dict:
             # 期间**按 (年, 月) 查一次就够**（见 _period_of）：整批凭证里
             # 同一个月的凭证共用一个期间，没必要一张一查。
             period = _period_of(db, batch.book_id, day, period_cache)
-            svc.create_voucher(
+            voucher = svc.create_voucher(
                 db,
                 book_id=batch.book_id,
                 user=user,
@@ -949,8 +956,15 @@ def commit(db: Session, batch: ImportBatch, user: SysUser) -> dict:
                 voucher_no=v.get("voucher_no"),
                 period_id=period.id,
                 commit=False,
+                # 号在该期被占用 → 顺延到本期末尾，而不是整批回滚。
+                # 用友每个月都从 0001 起编号，往已有凭证的月份补导时必然撞。
+                renumber_if_taken=True,
             )
             created += 1
+            given = svc_organize.require_no(v.get("voucher_no"))
+            if given and given != voucher.voucher_no:
+                renumbered.append(
+                    {"line": v["line"], "from": given, "to": voucher.voucher_no})
             imported.append(v)
         except (ValueError, ArithmeticError) as exc:
             # ArithmeticError 是 Decimal 异常族的公共祖先（InvalidOperation /
@@ -1011,8 +1025,12 @@ def commit(db: Session, batch: ImportBatch, user: SysUser) -> dict:
     if warnings:
         message += ("；但这几个期间的凭证号有问题：" + "；".join(warnings)
                     + "（该期间可能无法记账或结账，请先整理凭证号）")
+    if renumbered:
+        sample = "、".join(f"{r['from']}→{r['to']}" for r in renumbered[:5])
+        message += (f"；其中 {len(renumbered)} 张的凭证号在该期间已被占用，"
+                    f"已按该期间顺序顺延改号：{sample}" + ("…" if len(renumbered) > 5 else ""))
     return {"ok": True, "created": created, "failed": [], "message": message,
-            "warnings": warnings}
+            "warnings": warnings, "renumbered": renumbered}
 
 
 def discard(db: Session, batch: ImportBatch) -> None:

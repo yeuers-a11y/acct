@@ -128,11 +128,23 @@ def test_科目变成非末级_拒绝记账():
 # --------------------------------------------------------------------------- 端到端（本阶段不跑）
 
 
-def test_提交失败时回执带逐张明细(client, auth, db, book, subjects, make_voucher):
-    """F14：原来只回一句「N 张凭证导入失败」，失败明细整包丢掉。"""
-    from app.models import ImportBatch
+def test_提交失败时回执带逐张明细(client, auth, db, book, admin_user, make_voucher):
+    """F14：原来只回一句「N 张凭证导入失败」，失败明细整包丢掉。
 
-    make_voucher("2026-01-05", dr=[("1001", 100, "x")], cr=[("5001", 100, "x")])
+    失败用**已结账的期间**来造：号撞了不再是失败（导入会顺延改号），
+    拿撞号当失败源会让这条用例悄悄测不到东西。
+    """
+    from app.accounting.periods import carry_forward_profit, close_period
+    from app.accounting.vouchers import post_vouchers
+    from app.models import ImportBatch
+    from app.models import Period
+
+    v = make_voucher("2026-01-05", dr=[("1001", 100, "x")], cr=[("5001", 100, "x")])
+    post_vouchers(db, book.id, [v.id], admin_user)
+    jan = db.scalar(select(Period).where(Period.book_id == book.id, Period.month == 1))
+    carry_forward_profit(db, book.id, jan, admin_user)
+    close_period(db, jan, admin_user)
+
     data = _xlsx([["2026-01-06", "记0001", "收租金", "1001", 100, None],
                   [None, None, "收租金", "5001", None, 100]])
     r = _upload(client, auth, book, data)

@@ -294,6 +294,65 @@ def test_有问题的凭证不会入库(db, book, admin_user):
     assert len(db.scalars(select(Voucher).where(Voucher.book_id == book.id)).all()) == 1
 
 
+def test_月份已有凭证也能导入_撞号按该期顺延(db, book, admin_user, make_voucher):
+    """导入**不要求目标月份是空的**。
+
+    用友等系统每个月都从 0001 重新编号，往已经记过账的月份补导时号必然整批
+    撞上。原来那种情况下整批回滚，用户看到的就是「这个月不能再导」。现在号被
+    占的那几张顺延到本期末尾，改号清单原样报给用户。
+    """
+    make_voucher("2026-01-05", dr=[("1001", 1000, "已有")],
+                 cr=[("5001", 1000, "已有")], voucher_no="记0001")
+
+    data = _xlsx(["日期", "凭证号", "摘要", "科目编码", "借方", "贷方"], _good_rows())
+    batch = stage(db, book.id, admin_user, "导入.xlsx", data)
+    r = commit(db, batch, admin_user)
+
+    assert r["ok"] is True and r["created"] == 2
+    nos = db.scalars(
+        select(Voucher.voucher_no).where(Voucher.book_id == book.id)
+        .order_by(Voucher.voucher_no)
+    ).all()
+    assert list(nos) == ["记0001", "记0002", "记0003"]
+    assert {(x["from"], x["to"]) for x in r["renumbered"]} == {
+        ("记0001", "记0002"), ("记0002", "记0003")}
+    assert "顺延改号" in r["message"]
+
+
+def test_空月份导入保留表里的凭证号(db, book, admin_user):
+    """号没被占用时照旧原样保留 —— 改号只在撞上时才发生。"""
+    data = _xlsx(["日期", "凭证号", "摘要", "科目编码", "借方", "贷方"], _good_rows())
+    batch = stage(db, book.id, admin_user, "导入.xlsx", data)
+    r = commit(db, batch, admin_user)
+
+    assert r["ok"] is True and r["created"] == 2
+    assert r["renumbered"] == []
+    nos = db.scalars(
+        select(Voucher.voucher_no).where(Voucher.book_id == book.id)
+        .order_by(Voucher.voucher_no)
+    ).all()
+    assert list(nos) == ["记0001", "记0002"]
+
+
+def test_同一份表里重号也顺延而不是整批失败(db, book, admin_user):
+    data = _xlsx(["日期", "凭证号", "摘要", "科目编码", "借方", "贷方"], [
+        ["2026-01-05", "记-1", "第一张", "1001", 1000, 0],
+        [None, None, "第一张", "5001", 0, 1000],
+        ["2026-01-06", "记-1", "第二张", "1001", 500, 0],
+        [None, None, "第二张", "5001", 0, 500],
+    ])
+    batch = stage(db, book.id, admin_user, "导入.xlsx", data)
+    r = commit(db, batch, admin_user)
+
+    assert r["ok"] is True and r["created"] == 2
+    nos = db.scalars(
+        select(Voucher.voucher_no).where(Voucher.book_id == book.id)
+        .order_by(Voucher.voucher_no)
+    ).all()
+    assert list(nos) == ["记0001", "记0002"]
+    assert [(x["from"], x["to"]) for x in r["renumbered"]] == [("记0001", "记0002")]
+
+
 def test_提交时的意外失败整体回滚(db, book, admin_user, subjects):
     """入库阶段的失败（已结账期间等）必须整体回滚，一张都不留。"""
     from app.accounting.periods import carry_forward_profit, close_period
