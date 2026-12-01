@@ -12,6 +12,105 @@
 
 ---
 
+## 2026-12-01 · 生产机 43.138.178.174（MCP：跨账套全库检索 + 模糊查询增强 + 内置 Prompts + 账套别名）`01707e86619e`
+
+**上的是什么**：宿主整包，HEAD `01707e86619e`（线上被替换的那一版是
+`899034df5349`）。3 个提交、30 个文件、+4032/−296：
+
+| 提交 | 内容 |
+| --- | --- |
+| `9b5e694` | feat(MCP)：跨账套全库检索、模糊查询增强与内置 Prompts（P0-P2） |
+| `f979741` | fix(MCP)：修复跨账套检索审查 15 项问题并补齐前端别名入口与回归测试 |
+| `01707e8` | test(MCP)：账套别名新增字段与检索描述改写后，修正两条过期断言 |
+
+后端：`mcp/tools/search.py`（新）、`mcp/tools/detail.py`、`mcp/tools/navigation.py`、
+`mcp/caliber.py`、`mcp/prompts.py`（新）、`mcp/schemas.py`、`mcp/server.py`、
+`mcp/audit.py`、`mcp/artifacts.py`、`api/books.py`、`api/schemas.py`、
+`api/vouchers.py`、`accounting/vouchers.py`、`models/book.py`；
+迁移链新增 `0068_book_aliases`（给 book 加 aliases 列）；前端
+`views/book/BookManager.vue`（别名编辑入口）。入口 `index-CUBVO_b0.js`。
+
+**这一趟要解决的事**：MCP 侧原先只能按账套取数，跨账套/跨年度的查找靠 agent
+一轮轮试；这轮补上跨账套全库检索（`global_search`）、模糊查询增强、
+MCP 原生 Prompts，并给账套加了「别名/口语标签」（如「民宿, 尾号3756」），
+让「查一下民宿那本账」这种说法能被机器定位到账套。
+
+### 闸门
+
+| 闸门 | 结果 | 说明 |
+| --- | --- | --- |
+| 后端全量 pytest | **4773 passed / 24 skipped** | `-o addopts="" -n 2 -p no:randomly`，约 5 分 52 秒 |
+| 前端 `node --test tests/*.test.mjs` | **350 passed / 0 failed** | |
+| 前端 `VITE_BASE=https://cdn.xins.live/ pnpm run build` | **通过** | brotli 预压缩 172 个文件，2466 KB → 712 KB |
+| 文档四闸（regroup / toc / refs / refs 单测） | **通过** | 11145 行、44 章、9 组；段号契约成立 |
+| `deploy/tests/test_deploy.sh` | **通过 365 / 失败 0** | 发布脚本沙箱演练 |
+| `tools/check-artifact-clean.py` | **通过**（后端 411 / deploy 48 / 前端 352 个成员） | 无 AppleDouble / `.DS_Store` |
+| `sha256sum --check` | 本地 3 个 OK；目标机再校验 3 个 OK | |
+| **GitHub Actions** | **没跑** | 产物在本地出（`dist-artifacts/release-01707e86619e/`），GitHub 只做备份存档 |
+| `docker` 那一轮 | **没跑** | 离线环境装不了依赖，与本轮改动无关 |
+
+### 发布前发现的两条红灯（本轮提交留下的过期断言，已修）
+
+后端全量第一次跑出 2 failed，两条都是**旧断言没跟着本轮改动更新**，不是功能坏了：
+
+1. `tests/test_openings.py::test_可以改账套名和单位名` —— 账套接口现在多回传
+   `aliases` 字段（迁移 0068 加的列），断言还是「响应恰好等于三个键」。
+2. `tests/test_reviewfix_mcp_limits.py::test_区间上限只约束跨期查询_按年查询天然更严`
+   —— 工具描述改写成「默认一次只查一个会计年度」，跨年改走
+   `years=[...]` / `all_years=true`，描述里不再有「按 year 分段」这四个字。
+
+两条断言都改成跟着新契约走（第二条仍要求描述里必须交代跨年怎么查），
+改完该文件的 31 条全过，全量复跑 4773 passed。
+
+### 投放与发布
+
+产物本地出（`dist-artifacts/release-01707e86619e/`，`COPYFILE_DISABLE=1`），
+五个文件投放 `/root/cwq-release-01707e86619e/artifact/`，发布脚本从产物里取
+（`tar -xzf cwq-deploy-01707e86619e.tar.gz -C /root/cwq-release-01707e86619e/`）。
+四个参数一次给全（`APP_DIR` / `BACKUP_DIR` / `ARTIFACT_DIR` /
+`CWQ_DEPLOY_ALLOW_NONSTANDARD_APP_DIR=1`），`setsid` 脱离 SSH 会话。
+
+| 时刻 | 事件 |
+| --- | --- |
+| 23:04:16 | 目标机复核三个归档 OK，产物版本 `01707e86619e` |
+| 23:04:24 | 数据库已备份（`database-before-migration.sql`，非空） |
+| 23:04:27 | `schema 版本：0068_book_aliases (head)`（迁移前 `0067_sharedcard_visible_to_all`） |
+| 23:04:28 | 启动预检通过；socket 判定四项全过 |
+| 23:04:29 | 代码切到 `01707e86619e`；静态资源按哈希增量上传 OSS（174 个文件，跳过 74 个已存在的） |
+| 23:04:33 | 边缘缓存校正：174 个带 ACAO，0 个异常 |
+| 23:04:48 | 前端 `dist -> releases/dist-01707e86619e-20261201-230418` |
+| 23:04:53 | `/api/health` 应答；前端在服务且线上跑的就是这一版 |
+| 23:04:56 | **发布完成（退出码 0）**，全程约 40 秒 |
+
+日志 `/root/deploy-01707e86619e.log`，退出码 `/root/deploy-01707e86619e.exit`（= **0**）。
+
+### 发布后核验（生产，只读）
+
+| 检查 | 结果 |
+| --- | --- |
+| `runtime-config.js` 的 `version` | `01707e86619e`（`apiBase=/api`、`assetBase=https://cdn.xins.live/`） |
+| 入口 `index-CUBVO_b0.js`（CDN） | **sha256 与本地构建一致**（`78eec8ea…`），`200`、339,848 字节 |
+| 含新逻辑的 chunk `VoucherImport-CkMKOCEF.js` | 本地 / CDN 两处 sha256 一致（`501f4eff…`） |
+| `https://acct.xins.live/runtime-config.js` | `version=01707e86619e` |
+| schema | `0068_book_aliases (head)`（`book.aliases` 列已建） |
+| 线上后端代码 | `mcp/tools/search.py` 有 `global_search`（6 处）、`aliases`（2 处）；`mcp/prompts.py` 已就位 |
+| `systemctl is-active cwq-api` / `/api/health` | `active`（`NRestarts=0`）/ `{"ok":true,"service":"cwq-accounting","env":"prod"}` |
+| `frontend/dist` 指向 | `releases/dist-01707e86619e-20261201-230418` |
+| `POST /api/mcp` | 5 次全部 `401`（到达源站） |
+| 重启后日志 | `journalctl -u cwq-api -p warning` 无条目 |
+
+### 已知问题 / 限制
+
+1. **`global_search` 与账套别名只在测试库里跑过端到端**，生产上没有真实样本
+   （需要有人在 MCP 里用口语说法查一次账套）。
+2. **浏览器里没有登录后逐页点**：本轮只验到页面加载、CDN 字节一致、MCP 路由
+   到达源站。前端别名编辑入口（`BookManager.vue`）**没有在生产页面上真点过**。
+3. **`docker` 那一轮没跑**（离线装不了依赖），与本轮改动无关。
+4. 迁移 `0068` 给 book 表加了一列；回滚备份在
+   `.releases/20261201-230418/database-before-migration.sql`。
+
+---
+
 ## 2026-12-01 · 生产机 43.138.178.174（共享卡：缺期间的成员账套不再拖空整月账面资金线）`899034df5349`
 
 **上的是什么**：宿主整包，HEAD `899034df5349`（线上被替换的那一版是
