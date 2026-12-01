@@ -12,6 +12,83 @@
 
 ---
 
+## 2026-12-01 · 生产机 43.138.178.174（共享卡：成员账套页「所有人可见」开关）`1b2004832770`
+
+**上的是什么**：宿主整包，HEAD `1b2004832770`（线上被替换的那一版是 `e3b61cd1ad89`）。
+11 个文件、+308/−40：后端 `models/sharedcard.py`、`sharedcard/ctx.py`、
+`sharedcard/service.py`、迁移 `0067_sharedcard_visible_to_all`、迁移护栏用例，
+前端 `SharedCardView.vue` 与成员/工作台/对照/对账单四个页签组件，以及
+`ARCHITECTURE.md` 与共享卡测试。`deploy/` 逐字未变。
+
+**这一趟要解决的事**：共享卡默认只有创建者可见，但一张卡由多本账共用时，
+拥有这些账套的同事也需要查看。成员账套页新增「所有人可见」开关，**默认关闭**。
+打开后，只有**拥有这张卡全部成员账套**的其他用户能看到它（少一本、或空卡都
+不可见）；可见 ≠ 可改，改卡、加删成员、传拆对账单、建撤核对组仍只属于创建者。
+可见范围在数据层按 `UserBook` 实时收窄，不落第二份名单。
+
+迁移 0067 只给 `sharedcard_card` 加一列 `visible_to_all BOOLEAN NOT NULL
+DEFAULT false`，存量 10 张卡全部保持关闭。首版迁移在迁移护栏「打回旧结构再
+升级 head」的用例里撞了 `DuplicateColumn`，已改成 `ADD COLUMN IF NOT EXISTS`
+并登记新 head（`1b20048`）。
+
+### 闸门
+
+| 闸门 | 结果 | 说明 |
+| --- | --- | --- |
+| 后端全量 pytest | **通过（exit 0，收集 4759 条）** | 修复前迁移护栏 9 条失败，改成幂等后全量复跑通过 |
+| 前端 `node --test tests/*.test.mjs` | **348 passed / 0 failed** | |
+| 前端 `VITE_BASE=https://cdn.xins.live/ npm run build` | **通过** | brotli 预压缩 172 个文件，2453 KB → 710 KB |
+| 文档三闸（regroup / toc / refs） | **全过** | 重建后 `ARCHITECTURE.md` 无额外 diff |
+| `deploy/tests/test_deploy.sh` 沙箱演练 | **通过 365 / 失败 0** | |
+| `tools/check-artifact-clean.py` | **通过**（后端 408 / deploy 48 / 前端 352 个成员） | 三份 `sha256sum -c` 本地与目标机均 OK |
+| **GitHub Actions** | **未跑** | 沿用「本地出产物、GitHub 只存档」流程；推送 `4be44ee`、`1b20048` 成功 |
+| `docker build -t cwq-api:ci backend` | **未跑** | 离线环境装不了依赖 |
+
+### 投放与发布
+
+产物本地出（`dist-artifacts/release-1b2004832770/`，`COPYFILE_DISABLE=1`），
+五个文件投放 `/root/cwq-release-1b2004832770/artifact/`，目标机复核校验和 OK。
+发布脚本从产物里取，`APP_DIR` / `BACKUP_DIR` / `ARTIFACT_DIR` /
+`CWQ_DEPLOY_ALLOW_NONSTANDARD_APP_DIR=1` 四个参数一次给全，`setsid` 脱离 SSH。
+
+| 时刻 | 事件 |
+| --- | --- |
+| 09:21:33 | `0066_mcp_hot_path_indexes → 0067_sharedcard_visible_to_all`，schema head 到位 |
+| 09:21:34 | 启动预检通过；socket 判定四项全过；代码切到 `1b2004832770` |
+| 09:21:38 | 静态资源按哈希增量上传 OSS（174 个文件，跳过 74 个已存在的） |
+| 09:21:56 | 前端 `dist -> releases/dist-1b2004832770-20261201-092121` |
+| 09:22:01 | `/api/health` 应答；前端在服务且版本对账通过 |
+| 09:22:03 | 7/7 发布后体检通过，**退出码 0，发布完成**（全程约 30 秒） |
+
+日志 `/root/deploy-1b2004832770.log`，退出码 `/root/deploy-1b2004832770.exit`（= **0**）。
+
+### 发布后核验（生产，只读）
+
+| 检查 | 结果 |
+| --- | --- |
+| `runtime-config.js` | `version=1b2004832770`、`apiBase=/api`、`assetBase=https://cdn.xins.live/` |
+| 入口 `index-CH2u9lYU.js`（CDN） | **sha256 与本地构建逐字相同**（`2eb9d107…`）、`200`、339,848 字节 |
+| `alembic current` | `0067_sharedcard_visible_to_all (head)` |
+| 线上代码 | `models/sharedcard.py:110` 与 `sharedcard/ctx.py:228` 均含 `visible_to_all` |
+| 存量卡开关 | `sharedcard_card` 共 10 张，`visible_to_all=true` **0 张**（默认关闭） |
+| `/api/health` / `/api/mcp` / `/api/sharedcard/cards` | `200` / `401` / `401` |
+| 重启后日志 | `journalctl -u cwq-api -p warning` 无条目 |
+
+**没做的核验**：没有在生产页面上用浏览器登录点一遍开关（自动模式登录分类器挡着）。
+替代证据是后端全量用例、可见性/只读边界用例，以及线上入口 chunk 与本地构建
+逐字节相同。
+
+### 已知问题 / 待办
+
+1. **已打开着的浏览器窗口要刷新一次** —— 旧 chunk 会 404。
+2. 非创建者的可见范围取决于对账单所在账套：对账单优先存放在成员账套，若某张卡
+   的成员账套全部只读、原件落到了非成员账套，拥有全部成员账套的查看者只看到卡与
+   成员，读不到那份原件 —— 这是不越过账套读权限的取舍。
+3. 既有的间歇失败 `test_scheduler.py::test_claim_lease_retry_reuses_same_occurrence`
+   本轮未复现，仍在账上，与本轮无关。
+
+---
+
 ## 2026-11-30 · 生产机 43.138.178.174（共享卡：多个容缺组可原子合并为更大的核对组）`e3b61cd1ad89`
 
 **上的是什么**：宿主整包，HEAD `e3b61cd1ad89`（线上被替换的那一版是 `b6842da3f6e1`）。
