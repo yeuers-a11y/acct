@@ -200,6 +200,7 @@ def test_agent能拿到完整的工具清单(client, auth, admin_user):
     tools = payload["result"]["tools"]
     names = {t["name"] for t in tools}
     assert names == {
+        "global_search",
         "list_books", "list_periods", "find_subjects", "search_vouchers",
         "ledger_balance", "monthly_detail",
         "get_fund_line", "income_expense_trend", "render_report", "accounting_context",

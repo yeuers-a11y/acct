@@ -1994,8 +1994,28 @@ def _apply_sort(stmt: Select, sort: str) -> Select:
     return stmt.order_by(Voucher.voucher_date.desc(), _no_seq().desc(), Voucher.id.desc())
 
 
-def keyword_entry_exists(book_id: int, keyword: str):
-    """「这张凭证里有一张分录的摘要含关键词」—— EXISTS 半连接。
+def split_keyword_tokens(keyword: str | None, *, max_tokens: int = 8) -> list[str]:
+    """把关键词按空白拆成 AND 词元（兼容全角空格，单词时原样返回单元素列表）。"""
+    if not keyword:
+        return []
+    cleaned = str(keyword).replace("\u3000", " ").strip()
+    if not cleaned:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for part in cleaned.split():
+        folded = part.casefold()
+        if folded in seen:
+            continue
+        seen.add(folded)
+        out.append(part)
+        if len(out) >= max_tokens:
+            break
+    return out
+
+
+def keyword_entry_exists(book_id: int, keyword: str, *, extra_subject_ids: list[int] | None = None):
+    """「这张凭证里有一张分录的摘要含关键词（或命中指定科目）」—— EXISTS 半连接。
 
     **为什么不用 IN 子查询。** ``voucher.id IN (SELECT voucher_id FROM entry
     WHERE summary ILIKE ...)`` 这种写法，规划器会把子查询做成 hashed
@@ -2023,10 +2043,14 @@ def keyword_entry_exists(book_id: int, keyword: str):
     """
     like = f"%{keyword}%"
     e = aliased(Entry)
+    pred = (
+        or_(e.summary.ilike(like), e.subject_id.in_(extra_subject_ids))
+        if extra_subject_ids else e.summary.ilike(like)
+    )
     return exists(select(e.id).where(
         e.book_id == book_id,
         e.voucher_id == Voucher.id,
-        e.summary.ilike(like),
+        pred,
     ))
 
 
@@ -2041,8 +2065,10 @@ def query_vouchers(
     status: str | None = None,
     source: str | None = None,
     keyword: str | None = None,
+    any_keyword_tokens: list[tuple[str, list[int]]] | None = None,
     min_amount: Decimal | None = None,
     max_amount: Decimal | None = None,
+    match_abs_amount: bool = False,
     subject_id: int | None = None,
     subject_ids: list[int] | None = None,
     voucher_total_min: Decimal | None = None,
@@ -2075,14 +2101,26 @@ def query_vouchers(
     if source:
         stmt = stmt.where(Voucher.source == source)
     if keyword:
-        like = f"%{keyword}%"
-        stmt = stmt.where(
-            or_(
-                Voucher.voucher_no.ilike(like),
-                Voucher.remark.ilike(like),
-                keyword_entry_exists(book_id, keyword),
+        tokens = split_keyword_tokens(keyword)
+        for tok in tokens:
+            like = f"%{tok}%"
+            stmt = stmt.where(
+                or_(
+                    Voucher.voucher_no.ilike(like),
+                    Voucher.remark.ilike(like),
+                    keyword_entry_exists(book_id, tok),
+                )
             )
-        )
+    if any_keyword_tokens:
+        for tok, sids in any_keyword_tokens:
+            like = f"%{tok}%"
+            stmt = stmt.where(
+                or_(
+                    Voucher.voucher_no.ilike(like),
+                    Voucher.remark.ilike(like),
+                    keyword_entry_exists(book_id, tok, extra_subject_ids=sids or None),
+                )
+            )
     if subject_id is not None and subject_ids:
         # 两个参数同时给：取**并集**（单值那个不能被静默丢掉 —— 少一个
         # 过滤条件，返回的凭证会比调用方要的宽）。
@@ -2120,10 +2158,11 @@ def query_vouchers(
             amt = amt.where(Entry.period_ord >= from_period.ord)
         if to_period is not None:
             amt = amt.where(Entry.period_ord <= to_period.ord)
+        amt_expr = func.abs(Entry.amount) if match_abs_amount else Entry.amount
         if min_amount is not None:
-            amt = amt.where(Entry.amount >= money(min_amount))
+            amt = amt.where(amt_expr >= (abs(money(min_amount)) if match_abs_amount else money(min_amount)))
         if max_amount is not None:
-            amt = amt.where(Entry.amount <= money(max_amount))
+            amt = amt.where(amt_expr <= (abs(money(max_amount)) if match_abs_amount else money(max_amount)))
         stmt = stmt.where(Voucher.id.in_(amt))
     if voucher_total_min is not None or voucher_total_max is not None:
         total = (select(Entry.voucher_id)
@@ -2133,12 +2172,13 @@ def query_vouchers(
         if to_period is not None:
             total = total.where(Entry.period_ord <= to_period.ord)
         total = total.group_by(Entry.voucher_id)
+        sum_expr = func.abs(func.sum(Entry.amount)) if match_abs_amount else func.sum(Entry.amount)
         if voucher_total_min is not None:
             total = total.having(
-                func.sum(Entry.amount) >= money(voucher_total_min))
+                sum_expr >= (abs(money(voucher_total_min)) if match_abs_amount else money(voucher_total_min)))
         if voucher_total_max is not None:
             total = total.having(
-                func.sum(Entry.amount) <= money(voucher_total_max))
+                sum_expr <= (abs(money(voucher_total_max)) if match_abs_amount else money(voucher_total_max)))
         stmt = stmt.where(Voucher.id.in_(total))
     if exclude_carry_forward:
         # **剔除必须落在计数与分页之前**（见 organize.carry_forward_clause

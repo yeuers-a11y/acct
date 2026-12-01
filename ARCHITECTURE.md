@@ -8122,7 +8122,8 @@ MCP 要读凭证明细、账簿与报表 —— 那是宿主最核心的业务�
 
 ```
 app/mcp/
-├── server.py     MCPServer 构造、工具注册、子应用工厂
+├── server.py     MCPServer 构造、工具与 Prompt 注册、子应用工厂
+├── prompts.py    5 个内置 MCP Prompts（locate_anything / cash_overview / check_payment / counterparty_balance / boss_monthly_brief）
 ├── asgi.py       鉴权中间件 + 路径改写适配器（挂到主应用的 Route("/api/mcp")）
 ├── auth.py       令牌校验、主体、账套授权判定
 ├── caliber.py    口径规则（唯一来源）
@@ -8131,6 +8132,7 @@ app/mcp/
 ├── audit.py      mcp.read 读取审计
 └── tools/
     ├── base.py       公共骨架：会话、异常兜底、envelope()
+    ├── search.py     1 个（global_search 跨账套全库模糊检索）
     ├── navigation.py 4 个（list_books / list_periods / find_subjects / accounting_context）
     ├── detail.py     6 个（search_vouchers / ledger_balance / monthly_detail / list_fund_sources / get_fund_line / get_account_ledger_line）
     ├── analysis.py   2 个（income_expense_trend / render_report）
@@ -8144,7 +8146,7 @@ app/models/mcp.py        McpToken 表模型
 migrations/versions/0034_mcp_token.py
 ```
 
-**为什么工具按语义拆模块，而不是一个 `tools.py`。** 二十一个工具是六块独立的业务语义（导航 / 明细 / 分析 / 共享卡 / 提案 / 报表），合在一个文件里会超过一千行，而真正共用的那部分（会话、异常兜底、审计、账套授权）已经抽到 `tools/base.py` 了 —— 共用的抽走，剩下按语义分开，比按「文件大小」分开更耐改。
+**为什么工具按语义拆模块，而不是一个 `tools.py`。** 二十二个工具是七块独立的业务语义（全局检索 / 导航 / 明细 / 分析 / 共享卡 / 提案 / 报表），合在一个文件里会超过一千行，而真正共用的那部分（会话、异常兜底、审计、账套授权）已经抽到 `tools/base.py` 了 —— 共用的抽走，剩下按语义分开，比按「文件大小」分开更耐改。
 
 #### 请求流
 

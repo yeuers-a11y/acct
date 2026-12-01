@@ -95,7 +95,7 @@
 | **计划任务** | 外部 cron 驱动，租约领取 + 咨询锁；系统任务含 OSS 备份与周期记账每日扫描 |
 | **共享卡对账** | 一个银行账户被多本账共用：银行侧连续资金线 × 各成员账套的账面明细，人工确认后成组核对，允许容缺 |
 | **周期记账** | 每个账套的每月固定支出规则与跨期摊销计划，按月生成凭证；结账时补记漏月 |
-| **MCP 服务** | 14 个查询工具 + 3 个提案工具 + 2 个报表工具 + 2 个对账关联工具（共 21 个）；要身份验证的动作 AI 不能替人确认，免身份验证的账务动作由它直接执行；报表模板改动直接落库（不生成提案） |
+| **MCP 服务** | 15 个查询工具（含跨账套全库检索 `global_search`）+ 3 个提案工具 + 2 个报表工具 + 2 个对账关联工具（共 22 个），附 5 个内置 MCP Prompts；要身份验证的动作 AI 不能替人确认，免身份验证的账务动作由它直接执行；报表模板改动直接落库（不生成提案） |
 
 ---
 
@@ -351,14 +351,16 @@ cd backend && .venv/bin/python scripts/data_health_check.py
 
 | 分组 | 工具 |
 | --- | --- |
-| 导航 | `list_books`、`list_periods`、`find_subjects`、`accounting_context` |
-| 明细 | `search_vouchers`、`ledger_balance`、`monthly_detail`、`list_fund_sources`（`book_id` 必填）、`get_fund_line` |
+| 全局检索 | `global_search`（不指定 `book_id` / `year` 也能一次跨账套搜索账套名/别名、科目、凭证、银行流水、发票；支持多词空格分词 AND、纯数字自动按金额定位，默认跳过已收起账套；不计算跨账套合计） |
+| 导航 | `list_books`（支持 `keyword` 搜账套名/主体/简称别名与 `include_archived` 过滤）、`list_periods`、`find_subjects`（`book_id` 可省略做跨账套找科目，`include_balance=true` 一次带出期末余额）、`accounting_context` |
+| 明细 | `search_vouchers`（支持 `any_keyword` 多同义词 OR、`match_abs_amount` 红字绝对值匹配、`years`/`all_years` 显式跨年与 0 命中智能诊断 `hints`）、`ledger_balance`（支持 `code_prefixes` 多科目段与 `book_ids` 跨账套批量查余额）、`monthly_detail`、`list_fund_sources`（`book_id` 必填）、`get_fund_line` |
 | 分析 | `income_expense_trend`、`render_report` |
 | 共享卡账面 | `get_shared_card_ledger_line`（银行侧用 `get_fund_line`，两侧由 agent 自己逐笔比） |
 | 共享卡关联 | `get_shared_card_voucher_links`（已记录的人工核对组：一条关联可含多笔流水、多张凭证）、`link_shared_card_vouchers`（建立关联）、`unlink_shared_card_vouchers`（撤销整组关联，改关系就先撤后建）；两者默认关，`MCP_SHAREDCARD_WRITES_ENABLED` 打开 |
 | 普通账户账面 | `get_account_ledger_line`（与共享卡账面侧同一套字段，余额带符号 `book_balance`） |
 | 提案与账务变更 | `propose_voucher_changes`、`propose_accounting_changes`、`get_change_proposal` |
 | 报表模板 | `get_report_design`（读结构：行、列、取数口径、每格公式、结构指纹）、`modify_report`（改属性/行列/公式、增删复制模板） |
+| 内置 Prompts | `locate_anything`、`cash_overview`、`check_payment`、`counterparty_balance`、`boss_monthly_brief`（MCP 原生 Prompt，向导化高频模糊提问） |
 
 管理员可在 `/api/system/mcp-tokens` 签发、轮换和吊销令牌；本人在“外部拓展”管理自己的密钥。有调用频次上限、单次最大页数、最大查询月数、语句超时，并记录审计日志。
 

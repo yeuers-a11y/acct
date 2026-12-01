@@ -60,7 +60,13 @@ from pydantic import Field
 from sqlalchemy import and_, func, not_, or_, select
 
 from app.accounting.organize import carry_forward_clause, is_carry_forward
-from app.accounting.vouchers import keyword_entry_exists, query_vouchers, side_totals, version_token
+from app.accounting.vouchers import (
+    keyword_entry_exists,
+    query_vouchers,
+    side_totals,
+    split_keyword_tokens,
+    version_token,
+)
 from app.accounting.years import subjects_of
 from app.bankstatement import fundline
 from app.bankstatement.caliber import CASH_SUBJECT_PREFIXES
@@ -73,8 +79,9 @@ from app.ledger.queries import (
     filter_balance_rows,
     subjects_for_periods,
 )
-from app.models import BankStatement, Entry, Period, Subject, Voucher
+from app.models import BankStatement, BankStatementRow, Entry, Period, Subject, UserBook, Voucher
 
+from app.mcp.auth import accessible_books
 from app.mcp.caliber import (
     CATEGORY_CN,
     all_periods,
@@ -91,6 +98,7 @@ from app.mcp.caliber import (
     money_value,
     parse_date,
     resolve_year,
+    split_keywords,
     subject_dict,
 )
 from app.mcp.coverage import coverage_note, voucher_coverage
@@ -168,12 +176,15 @@ _DESC_SEARCH = (
     "默认只返回凭证头和合计；要逐条分录请传 include_entries=true。"
     "科目可以传父科目：会自动展开到它的末级科目再查（凭证只挂末级），"
     "不会静默返回 0 条。"
-    "注意：keyword 只搜凭证号、备注与分录摘要，**不搜科目名** —— 按科目名找请用 "
-    "subject_keyword（先按编码/名称解析成科目）；min_amount/max_amount 筛的是"
-    "**单条分录**金额，不是整张凭证合计；要按整张凭证合计反查请用 "
-    "voucher_total_min/voucher_total_max。"
-    "**一次只查一个会计年度**：显式的 date_from/date_to 超出该年度窗口会直接"
-    "报错（不会被悄悄夹窄），跨年请按 year 分段查。"
+    "注意：keyword 只搜凭证号、备注与分录摘要（支持空格多词 AND），**不搜科目名** —— "
+    "按科目名找请用 subject_keyword（先按编码/名称解析成科目）；"
+    "拿不准词在科目还是摘要里时，可直接传 any_keyword（同时搜凭证文字与科目名/编码，空格多词 AND）。"
+    "min_amount/max_amount 筛的是**单条分录**金额，不是整张凭证合计；要按整张凭证合计反查请用 "
+    "voucher_total_min/voucher_total_max；需要同时命中红字负数时传 match_abs_amount=true。"
+    "**默认一次只查一个会计年度**：显式的 date_from/date_to 超出该年度窗口会直接"
+    "报错（不会被悄悄夹窄）；需要跨年检索时请传 years=[2025,2026] 或 all_years=true"
+    "（仍受单次跨月上限约束），或改用 global_search。"
+    "当查询返回 0 条时，服务端会自动探测并在 hints[] 里给出其他年度/其他账套/科目表/银行流水/红字线索。"
     "group_by 的分组**默认按 |净额| 降序取前 group_limit 组（默认 50）**，"
     "group_total 与 group_totals 仍是全部分组的数，翻页用 group_page。"
     "每条分录带 `counterparty_cash`（对方是不是现金类科目）：对方是现金类"
@@ -227,6 +238,10 @@ _DESC_BALANCE = (
     "fields=code,name,closing 给一张制表符分隔的紧凑表（这时 rows 为空）。"
     "**exclude_carry_forward 在本工具默认 false（含结转）**，与 monthly_detail "
     "默认 true（剔除）相反 —— 统计收入/费用要显式传 true。"
+    "支持 code_prefixes 一次查多个编码前缀（如 ['1001','1002','1012'] 一次查全货币资金，"
+    "或 ['1122','1221','2202','2241'] 一次查往来余额）；"
+    "传 book_ids 可一次看**多本账**（需传共同 period_code，拒收账套内 period_id / subject_ids），"
+    "结果逐本放在 books[] 里，顶层仍属于锚点 book_id，**不提供跨账套合计**。"
     "返回体形状：rows[] 是余额行（顶层），试算合计在 check，逐期行在 period_rows"
     "（group_by_period=true 时）；分页看 paging.page_size_effective / returned。"
 )
@@ -478,6 +493,8 @@ def _counterparty_cash(entry: Entry, entries, subjects) -> bool:
 def _fetch_all_matching(db, book_id, subject_ids, *, from_period, to_period,
                         date_from, date_to, status, keyword, min_amount,
                         max_amount, sort,
+                        any_keyword_tokens=None,
+                        match_abs_amount=False,
                         exclude_carry_forward=False,
                         voucher_total_min=None, voucher_total_max=None,
                         limit_hint="透视") -> list[Voucher]:
@@ -495,7 +512,9 @@ def _fetch_all_matching(db, book_id, subject_ids, *, from_period, to_period,
     rows, total = query_vouchers(
         db, book_id, from_period=from_period, to_period=to_period,
         date_from=date_from, date_to=date_to, status=status,
-        keyword=keyword, min_amount=min_amount, max_amount=max_amount,
+        keyword=keyword, any_keyword_tokens=any_keyword_tokens,
+        min_amount=min_amount, max_amount=max_amount,
+        match_abs_amount=match_abs_amount,
         subject_ids=subject_ids or None,
         voucher_total_min=voucher_total_min,
         voucher_total_max=voucher_total_max,
@@ -628,6 +647,8 @@ def _matched_entry_count(
     to_period: Period, date_from, date_to, status: Optional[str],
     keyword: Optional[str], min_amount: Optional[Decimal],
     max_amount: Optional[Decimal], exclude_carry_forward: bool,
+    any_keyword_tokens: Optional[list[tuple[str, list[int]]]] = None,
+    match_abs_amount: bool = False,
     voucher_total_min: Optional[Decimal] = None,
     voucher_total_max: Optional[Decimal] = None,
 ) -> int:
@@ -663,10 +684,11 @@ def _matched_entry_count(
                 Entry.subject_id.in_(subject_ids),
             )))
     amount_clauses = []
+    amt_expr = func.abs(Entry.amount) if match_abs_amount else Entry.amount
     if min_amount is not None:
-        amount_clauses.append(Entry.amount >= min_amount)
+        amount_clauses.append(amt_expr >= (abs(min_amount) if match_abs_amount else min_amount))
     if max_amount is not None:
-        amount_clauses.append(Entry.amount <= max_amount)
+        amount_clauses.append(amt_expr <= (abs(max_amount) if match_abs_amount else max_amount))
     if amount_clauses:
         selected = selected.where(Voucher.id.in_(
             select(Entry.voucher_id).where(
@@ -684,20 +706,30 @@ def _matched_entry_count(
                        Entry.direction == "DEBIT",
                    )
                    .group_by(Entry.voucher_id))
+        sum_expr = func.abs(func.sum(Entry.amount)) if match_abs_amount else func.sum(Entry.amount)
         if voucher_total_min is not None:
             total_q = total_q.having(
-                func.sum(Entry.amount) >= voucher_total_min)
+                sum_expr >= (abs(voucher_total_min) if match_abs_amount else voucher_total_min))
         if voucher_total_max is not None:
             total_q = total_q.having(
-                func.sum(Entry.amount) <= voucher_total_max)
+                sum_expr <= (abs(voucher_total_max) if match_abs_amount else voucher_total_max))
         selected = selected.where(Voucher.id.in_(total_q))
-    if keyword:
-        like = f"%{keyword}%"
+    kw_tokens = split_keyword_tokens(keyword) if keyword else []
+    for tok in kw_tokens:
+        like = f"%{tok}%"
         selected = selected.where(or_(
             Voucher.voucher_no.ilike(like),
             Voucher.remark.ilike(like),
-            keyword_entry_exists(book_id, keyword),
+            keyword_entry_exists(book_id, tok),
         ))
+    if any_keyword_tokens:
+        for tok, sids in any_keyword_tokens:
+            like = f"%{tok}%"
+            selected = selected.where(or_(
+                Voucher.voucher_no.ilike(like),
+                Voucher.remark.ilike(like),
+                keyword_entry_exists(book_id, tok, extra_subject_ids=sids or None),
+            ))
     if exclude_carry_forward:
         # 子查询按外层同一段期间收窄（外层凭证集合本来就在这段期间里）。
         selected = selected.where(not_(carry_forward_clause(
@@ -708,18 +740,28 @@ def _matched_entry_count(
         entry_filters.append(Entry.subject_id.in_(subject_ids))
     if amount_clauses:
         entry_filters.append(and_(*amount_clauses))
-    if keyword:
-        # 凭证号/备注命中时整张凭证的分录都算；只有摘要命中才逐条算。
-        #
-        # 这里是**分录级**判据（「这一条分录的摘要命中」），与上面那个
-        # **凭证级**判据（「这张凭证里有一条分录摘要命中」）不是一回事：
-        # 一张凭证可能只有一条分录命中，另一条没命中 —— 凭证级判据会把
-        # 没命中的那条也算进来。所以这里只能老老实实写行谓词。
-        entry_filters.append(or_(
-            Voucher.voucher_no.ilike(like),
-            Voucher.remark.ilike(like),
-            Entry.summary.ilike(like),
-        ))
+    if kw_tokens:
+        entry_filters.append(or_(*[
+            or_(
+                Voucher.voucher_no.ilike(f"%{tok}%"),
+                Voucher.remark.ilike(f"%{tok}%"),
+                Entry.summary.ilike(f"%{tok}%"),
+            )
+            for tok in kw_tokens
+        ]))
+    if any_keyword_tokens:
+        any_entry_preds = []
+        for tok, sids in any_keyword_tokens:
+            like = f"%{tok}%"
+            parts = [
+                Voucher.voucher_no.ilike(like),
+                Voucher.remark.ilike(like),
+                Entry.summary.ilike(like),
+            ]
+            if sids:
+                parts.append(Entry.subject_id.in_(sids))
+            any_entry_preds.append(or_(*parts))
+        entry_filters.append(or_(*any_entry_preds))
     stmt = (
         select(func.count(Entry.id))
         .join(Voucher, Voucher.id == Entry.voucher_id)
@@ -872,11 +914,236 @@ def _sort_groups(groups: list[dict], mode: str) -> list[dict]:
 # --------------------------------------------------------------------- 凭证检索
 
 
+def _leaf_ids_for_years(
+    db, book_id: int, target_years: list[int], subject_ids: Iterable[int]
+) -> list[int]:
+    """把传入科目展开到末级（支持跨多个年度科目表，按年度各自展开）。"""
+    rows = list(db.scalars(
+        select(Subject).where(
+            Subject.book_id == book_id,
+            Subject.year.in_(target_years),
+        )
+    ).all())
+    children: dict[int, list[int]] = {}
+    for subject in rows:
+        if subject.parent_id is not None:
+            children.setdefault(subject.parent_id, []).append(subject.id)
+    out: set[int] = {int(s) for s in subject_ids}
+    for sid in subject_ids:
+        stack = [int(sid)]
+        seen: set[int] = set()
+        while stack:
+            current = stack.pop()
+            if current in seen:
+                continue
+            seen.add(current)
+            kids = children.get(current)
+            if kids:
+                stack.extend(kids)
+            else:
+                out.add(current)
+    return sorted(out)
+
+
+def _search_vouchers_zero_hints(
+    tc,
+    *,
+    book_id: int,
+    target_years: list[int],
+    multi_year: bool,
+    keyword: Optional[str],
+    any_keyword: Optional[str],
+    subject_keyword: Optional[str],
+    min_amt: Optional[Decimal],
+    max_amt: Optional[Decimal],
+    match_abs_amount: bool,
+    status_filter: Optional[str],
+) -> list[str]:
+    """0 命中冷路径的智能指路探测（正常有结果时完全不执行）。"""
+    db = tc.db
+    hints: list[str] = []
+    kw_tokens = split_keywords(keyword)
+    any_tokens = split_keywords(any_keyword)
+    probe_tokens = any_tokens or kw_tokens
+
+    # 1) 传了 keyword（且没传 any_keyword）→ 看是不是命中了本年科目名/编码
+    if kw_tokens and not any_tokens:
+        sub_conds = [
+            Subject.book_id == book_id,
+            Subject.year.in_(target_years),
+        ]
+        for tok in kw_tokens:
+            like = f"%{tok}%"
+            sub_conds.append(or_(Subject.code.ilike(like), Subject.name.ilike(like)))
+        sub_hits = list(db.scalars(
+            select(Subject).where(*sub_conds).order_by(Subject.code).limit(4)
+        ).all())
+        if sub_hits:
+            preview = "、".join(f"{s.code} {s.name}" for s in sub_hits[:3])
+            hints.append(
+                f"关键词「{keyword}」在科目表里命中了科目（如 {preview}），但 keyword 不搜科目名；"
+                "请改用 subject_keyword 或 any_keyword。")
+
+    # 2) 单年查询 0 命中 → 查本账套其他年度是否有命中
+    if not multi_year and (probe_tokens or min_amt is not None or max_amt is not None):
+        other_stmt = (
+            select(Period.year)
+            .join(Voucher, Voucher.period_id == Period.id)
+            .where(
+                Voucher.book_id == book_id,
+                Period.book_id == book_id,
+                Period.year.notin_(target_years),
+            )
+            .distinct()
+        )
+        if status_filter:
+            other_stmt = other_stmt.where(Voucher.status == status_filter)
+        for tok in probe_tokens:
+            like = f"%{tok}%"
+            other_stmt = other_stmt.where(or_(
+                Voucher.voucher_no.ilike(like),
+                Voucher.remark.ilike(like),
+                keyword_entry_exists(book_id, tok),
+            ))
+        if min_amt is not None or max_amt is not None:
+            amt_expr = func.abs(Entry.amount) if match_abs_amount else Entry.amount
+            ac = [Entry.book_id == book_id]
+            if min_amt is not None:
+                ac.append(amt_expr >= (abs(min_amt) if match_abs_amount else min_amt))
+            if max_amt is not None:
+                ac.append(amt_expr <= (abs(max_amt) if match_abs_amount else max_amt))
+            other_stmt = other_stmt.where(Voucher.id.in_(select(Entry.voucher_id).where(*ac)))
+        other_years = sorted(int(y) for y in db.scalars(other_stmt.limit(6)).all())
+        if other_years:
+            years_txt = "、".join(str(y) for y in other_years)
+            hints.append(
+                f"本账套在 {target_years[0]} 年没有命中，但在 {years_txt} 年有匹配凭证；"
+                f"可指定 year={other_years[-1]} 或传 all_years=true 跨年检索。")
+
+    # 3) 金额查空（未开绝对值）→ 看红字负数或整张凭证合计是否命中
+    if (min_amt is not None or max_amt is not None) and not match_abs_amount:
+        lo_abs = abs(min_amt) if min_amt is not None else None
+        hi_abs = abs(max_amt) if max_amt is not None else None
+        if lo_abs is not None and hi_abs is not None and lo_abs > hi_abs:
+            lo_abs, hi_abs = hi_abs, lo_abs
+        neg_conds = [
+            Entry.book_id == book_id,
+            Entry.amount < 0,
+            Period.year.in_(target_years),
+        ]
+        if lo_abs is not None:
+            neg_conds.append(func.abs(Entry.amount) >= lo_abs)
+        if hi_abs is not None:
+            neg_conds.append(func.abs(Entry.amount) <= hi_abs)
+        has_red = db.scalar(
+            select(Entry.id)
+            .join(Period, and_(Period.book_id == Entry.book_id, Period.ord == Entry.period_ord))
+            .where(*neg_conds)
+            .limit(1)
+        ) is not None
+        if has_red:
+            hints.append("本账套存在对应金额的**红字（负数）分录**，请加传 match_abs_amount=true 检索。")
+
+        tot_q = (
+            select(Entry.voucher_id)
+            .join(Period, and_(Period.book_id == Entry.book_id, Period.ord == Entry.period_ord))
+            .where(
+                Entry.book_id == book_id,
+                Period.year.in_(target_years),
+                Entry.direction == "DEBIT",
+            )
+            .group_by(Entry.voucher_id)
+        )
+        if min_amt is not None:
+            tot_q = tot_q.having(func.sum(Entry.amount) >= min_amt)
+        if max_amt is not None:
+            tot_q = tot_q.having(func.sum(Entry.amount) <= max_amt)
+        if db.scalar(tot_q.limit(1)) is not None:
+            hints.append(
+                "单条分录未命中该金额，但存在**整张凭证借方合计**符合该金额的凭证；"
+                "请改用 voucher_total_min / voucher_total_max 反查。")
+
+    # 4) 查本账套银行对账单里是否有对应流水（说明钱动了但账上未入凭证）
+    if probe_tokens or min_amt is not None or max_amt is not None:
+        b_conds = [BankStatementRow.book_id == book_id]
+        for tok in probe_tokens:
+            like = f"%{tok}%"
+            b_conds.append(or_(
+                BankStatementRow.summary.ilike(like),
+                BankStatementRow.purpose.ilike(like),
+                BankStatementRow.counterparty_name.ilike(like),
+            ))
+        if min_amt is not None:
+            b_conds.append(func.abs(BankStatementRow.amount) >= abs(min_amt))
+        if max_amt is not None:
+            b_conds.append(func.abs(BankStatementRow.amount) <= abs(max_amt))
+        bank_hit_cnt = int(db.scalar(
+            select(func.count(BankStatementRow.id)).where(*b_conds)
+        ) or 0)
+        if bank_hit_cnt > 0:
+            hints.append(
+                f"账上未查到凭证，但本账套银行对账单里有 {bank_hit_cnt} 条匹配流水（可能尚未入账）；"
+                "可调用 list_fund_sources 与 get_fund_line 核对银行侧。")
+
+    # 5) 查其他有权限的活跃账套是否有命中 → 引导 global_search
+    if probe_tokens or min_amt is not None or max_amt is not None:
+        auth_rows = accessible_books(db, tc.principal)
+        other_books = {b.id: b for b, _role in auth_rows if b.id != book_id}
+        if other_books:
+            arch_ids = set(db.scalars(
+                select(UserBook.book_id).where(
+                    UserBook.user_id == tc.principal.user_id,
+                    UserBook.book_id.in_(list(other_books.keys())),
+                    UserBook.archived.is_(True),
+                )
+            ).all())
+            candidate_ids = [bid for bid in other_books if bid not in arch_ids]
+            if candidate_ids:
+                from sqlalchemy.orm import aliased as _aliased
+                ob_stmt = select(Voucher.book_id).where(Voucher.book_id.in_(candidate_ids)).distinct()
+                for tok in probe_tokens:
+                    like = f"%{tok}%"
+                    ea = _aliased(Entry)
+                    ob_stmt = ob_stmt.where(or_(
+                        Voucher.voucher_no.ilike(like),
+                        Voucher.remark.ilike(like),
+                        select(ea.id).where(
+                            ea.book_id == Voucher.book_id,
+                            ea.voucher_id == Voucher.id,
+                            ea.summary.ilike(like),
+                        ).exists(),
+                    ))
+                if min_amt is not None or max_amt is not None:
+                    ea2 = _aliased(Entry)
+                    ac2 = [ea2.book_id == Voucher.book_id, ea2.voucher_id == Voucher.id]
+                    if min_amt is not None:
+                        ac2.append(func.abs(ea2.amount) >= abs(min_amt))
+                    if max_amt is not None:
+                        ac2.append(func.abs(ea2.amount) <= abs(max_amt))
+                    ob_stmt = ob_stmt.where(select(ea2.id).where(*ac2).exists())
+                hit_bids = list(db.scalars(ob_stmt.limit(4)).all())
+                if hit_bids:
+                    names = "、".join(
+                        f"{other_books[bid].name}(book_id={bid})" for bid in hit_bids[:3]
+                    )
+                    hints.append(
+                        f"当前账套无命中，但其他有权限账套（如 {names}）有匹配凭证；"
+                        "可调用 global_search 跨账套一次定位。")
+
+    return hints
+
+
 @mcp_tool(name="search_vouchers", description=_DESC_SEARCH)
 def search_vouchers(
     ctx: Context,
     book_id: BookId,
     year: Year = None,
+    years: Annotated[Optional[list[int]], Field(
+        description="可选：显式指定多个会计年度做跨年检索（如 [2025, 2026]），"
+                    "与 year / period_code 互斥；仍受单次跨月上限约束")] = None,
+    all_years: Annotated[bool, Field(
+        description="可选：true 时跨该账套全部可用年度检索（受单次跨月上限约束），"
+                    "与 year / period_code 互斥")] = False,
     subject_ids: Annotated[Optional[list[int]], Field(
         max_length=settings.mcp_max_subjects,
         description=(
@@ -886,10 +1153,13 @@ def search_vouchers(
         ),
     )] = None,
     subject_keyword: Annotated[LooseText, Field(
-        description="按科目编码或名称模糊匹配，命中的科目（含父科目自动展开的末级）"
+        description="按科目编码或名称模糊匹配（支持空格多词 AND），命中的科目（含父科目自动展开的末级）"
                     "一起作为科目过滤；与 keyword（只搜凭证文字）不是一回事")] = None,
     keyword: Annotated[LooseText, Field(
-        description="搜凭证号、备注与分录摘要；不搜科目名")] = None,
+        description="搜凭证号、备注与分录摘要（支持空格多词 AND）；不搜科目名")] = None,
+    any_keyword: Annotated[LooseText, Field(
+        description="懒人全字段搜：同时匹配凭证号、备注、分录摘要与科目编码/名称"
+                    "（支持空格多词 AND，自动展开父科目）；拿不准词在科目还是摘要时直接用它")] = None,
     status: Annotated[Optional[str], Field(
         description="凭证状态：POSTED 已记账 / UNPOSTED 未记账 / ALL 全部。"
                     "**不传＝按 include_unposted 决定**（默认两者都读）；"
@@ -910,6 +1180,9 @@ def search_vouchers(
     max_amount: Annotated[Optional[Union[str, Decimal]], Field(
         description="单条分录金额上界（元，字符串十进制或数字都行）；"
                     "不是整张凭证合计")] = None,
+    match_abs_amount: Annotated[bool, Field(
+        description="金额过滤是否按绝对值匹配；默认 false（严格带符号），"
+                    "传 true 时可同时命中红字负数冲销分录/凭证")] = False,
     voucher_total_min: Annotated[Optional[Union[str, Decimal]], Field(
         description="**整张凭证**借方合计的下界（元）；用来反查「金额对得上的那张凭证」"
                     "——同一金额常在多张凭证里重复，这是与单条分录金额不同的口径")] = None,
@@ -953,45 +1226,7 @@ def search_vouchers(
                     "（超了静默夹住，不报错）。实际页长与本次内联张数看返回体的 "
                     "paging.page_size_effective / paging.returned")] = 50,
 ) -> SearchVouchersResult:
-    """检索凭证（强制分页）。
-
-    入参：
-
-    * ``book_id`` —— 账套 id（**必填**）。
-    * ``year`` —— 会计年度。默认取账套当前在记的年度（不是服务器日历年）。
-    * ``subject_ids`` —— 限定科目（可多选，取并集）。**可以传父科目**：会自动
-      展开到它的末级科目（凭证只挂末级），不会静默返回 0 条。
-    * ``subject_keyword`` —— 按科目**编码或名称**模糊匹配，命中的科目一起
-      作为过滤条件（``keyword`` 只搜凭证文字，不搜科目名）。
-    * ``keyword`` —— 搜凭证号、备注与分录摘要（**不搜科目名**）。
-    * ``status`` —— ``POSTED`` / ``UNPOSTED`` / ``ALL``。**不传**＝按
-      ``include_unposted`` 决定（默认两者都读）；显式传了以你传的为准。
-    * ``include_unposted`` —— 是否把未记账凭证也算进来。默认 ``true`` ——
-      当期通常还没结账，未记账凭证是常态，一次调用就该拿全；只看已记账
-      传 ``false``。
-    * ``group_by`` —— 透视维度：``summary`` / ``subject`` / ``period`` /
-      ``counterparty`` / ``direction``。给值则返回 ``groups[]`` 与
-      ``group_totals``，聚合范围是**全部命中的凭证**（不是当前这一页）。
-    * ``group_limit`` / ``group_page`` / ``group_sort`` —— 分组**有上限**：
-      默认按 ``|净额|`` 降序取前 50 组（``group_sort=key`` 改成按分组键），
-      ``group_total`` 与 ``group_totals`` 仍是**全部分组**的数。
-    * ``date_from`` / ``date_to`` —— 显式日期区间。**超出本次年度窗口直接
-      报错**（不会被悄悄夹窄成「0 条」）；跨年请按 ``year`` 分段查。
-    * ``voucher_total_min`` / ``voucher_total_max`` —— 按**整张凭证的借方
-      合计**筛（与 ``min_amount``/``max_amount`` 的单条分录口径不同）。
-    * ``exclude_carry_forward`` —— **是否剔除损益结转凭证**。
-      结转凭证把损益余额搬到「本年利润」，统计费用/收入时算进去会**重复
-      计入**（本次评估里「2025 年水电费」多算 48 万就是没剔它）。
-
-      **剔除作用在返回的凭证本身**（``items`` 与 ``total`` 都不含它们），
-      不是只作用在透视聚合上 —— 剔除在 SQL 层完成，落在计数与分页之前，
-      所以 ``total`` 与页内张数永远对得上。
-    * ``include_entries`` —— 是否返回完整分录；只查凭证数量/合计时保持
-      ``false``（默认），避免把整页分录塞进 agent 上下文。
-    * ``entries_filter`` —— ``match_only`` 时只给命中科目/金额/摘要的那几条
-      分录；默认 ``all`` 给整张凭证的全部分录。
-    * ``direction`` —— 只看**命中分录**的方向（``DEBIT`` / ``CREDIT``）。
-    """
+    """检索凭证（强制分页）。"""
     tc = current_tool_context(ctx)
     book = require_book(tc, book_id)
     db = tc.db
@@ -1000,27 +1235,55 @@ def search_vouchers(
     d_from = parse_date(date_from)
     d_to = parse_date(date_to)
     target_period = find_period_by_code(db, book_id, period_code) if period_code else None
-    if year is None and target_period is not None:
-        resolved_year = target_period.year
-    elif year is None and d_from is not None and d_to is not None and d_from.year == d_to.year:
-        resolved_year = d_from.year
-        notes.append(f"未指定年度，按日期范围自动定位到 {resolved_year} 年度。")
-    else:
-        resolved_year = resolve_year(db, book, year)
-        if year is None:
-            notes.append(
-                f"未指定年度，按账套当前在记的年度 {resolved_year} 取数"
-                "（不是服务器日历年）。")
-    if target_period is not None and year is not None and target_period.year != int(year):
+    periods = all_periods(db, book_id)
+
+    multi_year = bool(all_years or years is not None)
+    if multi_year and (year is not None or target_period is not None):
         raise McpBadRequest(
-            f"period_code（{target_period.code}）与 year（{year}）不一致，请保持同一年度。")
-    # **口径说明按「真正生效的那个过滤」写**，不是按 include_unposted 写。
-    # 显式传了 status 时它优先（见 ``_status_filter``），照 include_unposted
-    # 写就会出现同一份返回体里两句话打架 —— 甚至撒谎
-    # （include_unposted=false + status=UNPOSTED 时，实际查的是未记账）。
+            "years / all_years 与单年参数 year / period_code 不能同时传入；"
+            "查单年请只传 year 或 period_code，查跨年请只传 years 或 all_years=true。")
+    if years is not None and all_years:
+        raise McpBadRequest("years 与 all_years=true 二选一即可，不要同时传。")
+
+    if multi_year:
+        if all_years:
+            avail_years = sorted({p.year for p in periods})
+            target_years = avail_years if avail_years else [int(book.start_year)]
+        else:
+            if not years:
+                raise McpBadRequest("years 不要传空数组；查单年请省略，查全部年度请传 all_years=true")
+            parsed_years: list[int] = []
+            for raw_y in years:
+                try:
+                    yv = int(raw_y)
+                except (TypeError, ValueError):
+                    raise McpBadRequest(f"years 里只能是整数年度，收到 {raw_y!r}") from None
+                if yv < 1900 or yv > 2200:
+                    raise McpBadRequest(f"years 包含不合法年度：{yv}")
+                if yv not in parsed_years:
+                    parsed_years.append(yv)
+            target_years = sorted(parsed_years)
+        resolved_year = target_years[-1]
+        notes.append(
+            f"本次为**跨年检索**，覆盖年度：{'、'.join(str(y) for y in target_years)}。")
+    else:
+        if year is None and target_period is not None:
+            resolved_year = target_period.year
+        elif year is None and d_from is not None and d_to is not None and d_from.year == d_to.year:
+            resolved_year = d_from.year
+            notes.append(f"未指定年度，按日期范围自动定位到 {resolved_year} 年度。")
+        else:
+            resolved_year = resolve_year(db, book, year)
+            if year is None:
+                notes.append(
+                    f"未指定年度，按账套当前在记的年度 {resolved_year} 取数"
+                    "（不是服务器日历年）。")
+        if target_period is not None and year is not None and target_period.year != int(year):
+            raise McpBadRequest(
+                f"period_code（{target_period.code}）与 year（{year}）不一致，请保持同一年度。")
+        target_years = [resolved_year]
+
     status_filter = _status_filter(status, include_unposted)
-    # 话要说全：**是谁让它变成这个口径的**。只传 include_unposted=false 时说
-    # 「你传了 status=POSTED」就是编造，而「去掉 status」也就成了空操作。
     if status_filter is None:
         if _status_given(status):
             notes.append(
@@ -1087,6 +1350,10 @@ def search_vouchers(
     total_max = _money_param(voucher_total_max, "voucher_total_max")
     if total_min is not None and total_max is not None and total_min > total_max:
         raise McpBadRequest("voucher_total_min 不能大于 voucher_total_max")
+    if match_abs_amount and (
+        min_amt is not None or max_amt is not None or total_min is not None or total_max is not None
+    ):
+        notes.append("match_abs_amount=true：金额筛选按**绝对值**匹配，红字负数分录/凭证一并命中。")
     entries_filter = check_enum(
         entries_filter, ("all", "match_only"), "entries_filter")
     if direction is not None:
@@ -1100,18 +1367,8 @@ def search_vouchers(
             "凭证按「有没有这样的命中分录」来命中；include_entries 时也只列方向"
             "匹配的分录，凭证合计仍按整张算。")
 
-    # **显式日期区间不许被年度窗口悄悄夹窄**（2026-11-07 评估 P0-2）。
-    #
-    # 以前 date_from/date_to 只是**叠在**年度窗口上的一个过滤条件：请求
-    # 「2020-01-01 ~ 2026-11-07」而账套当前在记 2026 年，SQL 只查 2026，
-    # 于是返回 total=0 —— 看上去是一次**成功**的查询，用户会把它读成
-    # 「系统里没有数据」。这比报错危险得多。
-    #
-    # 所以：**跨出本次年度窗口的区间直接报错**，并说清请求区间、本次年度
-    # 窗口与该怎么改（按 year 分段）。区间被夹这件事只写在 notes 里是不够
-    # 的 —— notes 会被忽略，而返回体看着完全正常。
-    year_first = date(resolved_year, 1, 1)
-    year_last = date(resolved_year, 12, 31)
+    year_first = date(target_years[0], 1, 1)
+    year_last = date(target_years[-1], 12, 31)
     if d_from is not None and d_to is not None and d_from > d_to:
         raise McpBadRequest(
             f"date_from（{d_from.isoformat()}）晚于 date_to"
@@ -1120,30 +1377,29 @@ def search_vouchers(
             (d_to is not None and d_to > year_last):
         req_from = d_from.isoformat() if d_from else "不限"
         req_to = d_to.isoformat() if d_to else "不限"
+        scope_label = (
+            f"{target_years[0]}~{target_years[-1]} 年"
+            if multi_year else f"{resolved_year} 年"
+        )
         raise McpBadRequest(
             f"请求区间 {req_from} ~ {req_to} 超出了本次查询的年度窗口 "
             f"{year_first.isoformat()} ~ {year_last.isoformat()}"
-            f"（{resolved_year} 年）：search_vouchers 一次只查一个会计年度，"
+            f"（{scope_label}）：search_vouchers 默认一次只查一个会计年度，"
             "跨年区间会被悄悄夹窄，返回的 0 条会被读成「系统里没有数据」。"
-            "请按 year 分段查询（例如 year=2020、2021… 逐次调用）。")
+            "请按 year 分段查询（例如 year=2020、2021…），或显式传 years=[...] / all_years=true，"
+            "也可改用 global_search 跨年检索。")
 
-    # 年度显式化：把查询圈在**该年度的期间**里。
-    #
-    # 科目表每个会计年度各有一份（迁移 0032），2026 的 1002 与 2027 的 1002
-    # 是两行、两个 id。这里把「年度」变成硬边界：查询只落在这一年的期间上。
-    #
-    # **跨年 id 混用不是「静默返回空」，而是被挡下。** 下面调
-    # ``_cross_year_subject_error`` 回结构化 400，并指出该 id 属于哪一年 ——
-    # 「空」是最坏的一种答法，agent 会把它读成「今年没有这笔业务」。
-    periods = all_periods(db, book_id)
-    year_periods = [p for p in periods if p.year == resolved_year]
+    year_set = set(target_years)
+    year_periods = [p for p in periods if p.year in year_set]
     if not year_periods:
         notes.append(
-            f"该账套在 {resolved_year} 年没有会计期间，返回空结果。")
+            f"该账套在 {'、'.join(str(y) for y in target_years)} 年没有会计期间，返回空结果。")
         return envelope(SearchVouchersResult,
             caliber="voucher", notes=notes, book_id=book_id,
             carry_forward_excluded=exclude_carry_forward,
-            year=resolved_year, total=0, page=page, page_size=page_size,
+            year=resolved_year,
+            years_searched=(target_years if multi_year else []),
+            total=0, page=page, page_size=page_size,
             paging=paging_block(page=page, requested=requested_size,
                                 effective=page_size, returned=0, total=0,
                                 capped_by=("max_page_size"
@@ -1164,11 +1420,6 @@ def search_vouchers(
         if len(wanted_vids) > 200:
             raise McpBadRequest("voucher_ids 单次最多传 200 个凭证 id")
 
-    # **请求区间 / 实际区间**：两个都放在**顶层**，不只写在 notes 里。
-    #
-    # 「实际查询区间 ≠ 请求区间」这件事只写在 notes 里会被忽略 —— 返回体
-    # 看着完全正常，0 条会被读成「没有数据」。顶层这两个字段是给调用方
-    # **程序化**判断用的。
     win_start = date(from_period.year, from_period.month, 1)
     win_end = date(to_period.year, to_period.month,
                    monthrange(to_period.year, to_period.month)[1])
@@ -1179,16 +1430,16 @@ def search_vouchers(
     actual_range = (f"{max(d_from or win_start, win_start).isoformat()} ~ "
                     f"{min(d_to or win_end, win_end).isoformat()}")
     if win_start != year_first or win_end != year_last:
+        scope_label = (
+            f"{target_years[0]}~{target_years[-1]} 年"
+            if multi_year else f"{resolved_year} 年"
+        )
         notes.append(
-            f"本次实际查询区间 {actual_range}：该账套 {resolved_year} 年"
+            f"本次实际查询区间 {actual_range}：该账套 {scope_label}"
             f"只有 {from_period.code} ~ {to_period.code} 这些期间，"
             "更早/更晚的日期不在账里。")
 
     ids = [int(s) for s in (subject_ids or []) if s is not None]
-    # **科目个数闸（审查 H-03）** 只约束**显式传入**的个数：真实账套常有
-    # 100~500 个科目，一次传进来既说不清意图，也让查询形状失控。
-    # 父科目展开出来的叶子不受这条闸管 —— 那是一次 IN 查询，不再按科目
-    # 各查一遍（以前的合并实现正是把这条路变成内存放大器的原因）。
     max_subjects = _max_subjects()
     if len(ids) > max_subjects:
         raise McpBadRequest(
@@ -1200,45 +1451,70 @@ def search_vouchers(
         if subject is None or subject.book_id != book_id:
             raise McpBadRequest(
                 f"科目 {subject_id} 不存在或不属于该账套")
-        if subject.year != resolved_year:
-            raise _cross_year_subject_error(subject, [resolved_year])
+        if subject.year not in year_set:
+            raise _cross_year_subject_error(subject, target_years)
 
-    # ``subject_keyword`` 先解析成科目 id，再与显式 id 合并。
-    # **一个都没命中时不能退回「不加科目过滤」** —— 那会把整本账当成
-    # 「命中这个科目的凭证」报给调用方，比返回 0 条更危险。
+    scope_subjects: Optional[list[Subject]] = None
+    if (subject_keyword and str(subject_keyword).strip()) or (any_keyword and str(any_keyword).strip()):
+        if multi_year:
+            scope_subjects = list(db.scalars(
+                select(Subject).where(
+                    Subject.book_id == book_id,
+                    Subject.year.in_(target_years),
+                ).order_by(Subject.year, Subject.code)
+            ).all())
+        else:
+            scope_subjects = subjects_of(db, book_id, resolved_year)
+
     if subject_keyword and str(subject_keyword).strip():
         kw = str(subject_keyword).strip()
-        matched = [s for s in subjects_of(db, book_id, resolved_year)
-                   if match_keyword(s, kw)]
+        matched = [s for s in (scope_subjects or []) if match_keyword(s, kw)]
         if not matched:
             if not ids:
+                yr_desc = "、".join(str(y) for y in target_years)
                 raise McpBadRequest(
-                    f"subject_keyword「{kw}」在 {resolved_year} 年科目表里"
+                    f"subject_keyword「{kw}」在 {yr_desc} 年科目表里"
                     "没有命中任何科目；请先 find_subjects 确认科目名或编码")
             notes.append(
-                f"subject_keyword「{kw}」在 {resolved_year} 年科目表里没有"
+                f"subject_keyword「{kw}」在目标年度科目表里没有"
                 "命中任何科目，本次只按 subject_ids 过滤。")
         else:
             ids = sorted(set(ids) | {s.id for s in matched})
-            # **命中的科目要说出来**：只给「命中 3 个科目」的话，agent 不知道
-            # 命中的是哪几个 —— 「按科目查不到」这件事要能被人核对。
             listed = ("" if len(matched) > 10 else
                       "：" + "、".join(f"{s.code} {s.name}" for s in matched))
             notes.append(
                 f"subject_keyword「{kw}」命中 {len(matched)} 个科目，"
                 f"已并入科目过滤{listed}。")
 
-    # **父科目自动展开到末级。** 凭证只挂末级科目，拿父科目 id 直接查必然是
-    # 0 条 —— 而 `total: 0` 与「这个月没有发生额」在返回体里长得一模一样。
     if ids:
-        leaves = _leaf_ids(db, book_id, resolved_year, ids)
+        leaves = (
+            _leaf_ids_for_years(db, book_id, target_years, ids)
+            if multi_year else _leaf_ids(db, book_id, resolved_year, ids)
+        )
         if len(leaves) != len(ids):
             notes.append(
                 f"传入的 {len(ids)} 个科目里有非末级科目，已自动展开为 "
                 f"{len(leaves)} 个末级科目（凭证只挂末级科目）。")
         ids = leaves
 
+    any_tokens_resolved: list[tuple[str, list[int]]] = []
+    if any_keyword and str(any_keyword).strip():
+        raw_any_tokens = split_keywords(any_keyword)
+        for tok in raw_any_tokens:
+            seed_ids = [s.id for s in (scope_subjects or []) if match_keyword(s, tok)]
+            expanded = (
+                (_leaf_ids_for_years(db, book_id, target_years, seed_ids)
+                 if multi_year else _leaf_ids(db, book_id, resolved_year, seed_ids))
+                if seed_ids else []
+            )
+            any_tokens_resolved.append((tok, expanded))
+        notes.append(
+            f"any_keyword「{str(any_keyword).strip()}」同时检索凭证文字与科目编码/名称"
+            + (f"（已按空格拆为 {len(raw_any_tokens)} 个 AND 词元）。"
+               if len(raw_any_tokens) > 1 else "。"))
+
     id_set = set(ids)
+    kw_tokens = split_keyword_tokens(keyword) if keyword else []
 
     def _entry_matches(entry: Entry, voucher: Voucher) -> bool:
         """这条分录要不要在 match_only 下输出。
@@ -1257,22 +1533,32 @@ def search_vouchers(
         """
         if direction is not None and entry.direction != direction:
             return False
-        if keyword:
-            like = str(keyword).casefold()
-            if (like in (voucher.voucher_no or "").casefold()
-                    or like in (voucher.remark or "").casefold()):
+        vno_cf = (voucher.voucher_no or "").casefold()
+        rem_cf = (voucher.remark or "").casefold()
+        summ_cf = (entry.summary or "").casefold()
+        if kw_tokens:
+            if any(t.casefold() in vno_cf or t.casefold() in rem_cf for t in kw_tokens):
+                return True
+        if any_tokens_resolved:
+            if any(t.casefold() in vno_cf or t.casefold() in rem_cf for t, _sids in any_tokens_resolved):
                 return True
         hit = False
         if ids and entry.subject_id in id_set:
             hit = True
         if min_amt is not None or max_amt is not None:
-            if ((min_amt is None or entry.amount >= min_amt)
-                    and (max_amt is None or entry.amount <= max_amt)):
+            val = abs(entry.amount) if match_abs_amount else entry.amount
+            lo = (abs(min_amt) if match_abs_amount else min_amt) if min_amt is not None else None
+            hi = (abs(max_amt) if match_abs_amount else max_amt) if max_amt is not None else None
+            if (lo is None or val >= lo) and (hi is None or val <= hi):
                 hit = True
-        if keyword and like in (entry.summary or "").casefold():
+        if kw_tokens and any(t.casefold() in summ_cf for t in kw_tokens):
             hit = True
-        if not (ids or min_amt is not None or max_amt is not None or keyword):
-            # 别的条件都没有 ⇒ 方向匹配就算命中（方向是唯一条件时）。
+        if any_tokens_resolved and any(
+            (t.casefold() in summ_cf or (sids and entry.subject_id in sids))
+            for t, sids in any_tokens_resolved
+        ):
+            hit = True
+        if not (ids or min_amt is not None or max_amt is not None or kw_tokens or any_tokens_resolved):
             return True
         return hit
 
@@ -1321,7 +1607,9 @@ def search_vouchers(
         full_set = _fetch_all_matching(
             db, book_id, ids, from_period=from_period, to_period=to_period,
             date_from=d_from, date_to=d_to, status=status_filter,
-            keyword=keyword, min_amount=min_amt, max_amount=max_amt, sort=sort,
+            keyword=keyword, any_keyword_tokens=any_tokens_resolved or None,
+            min_amount=min_amt, max_amount=max_amt,
+            match_abs_amount=match_abs_amount, sort=sort,
             exclude_carry_forward=exclude_carry_forward,
             voucher_total_min=total_min, voucher_total_max=total_max,
             limit_hint="方向过滤" if direction is not None else "透视")
@@ -1341,18 +1629,36 @@ def search_vouchers(
         rows, total = query_vouchers(
             db, book_id, from_period=from_period, to_period=to_period,
             date_from=d_from, date_to=d_to, status=status_filter,
-            keyword=keyword, min_amount=min_amt, max_amount=max_amount,
+            keyword=keyword, any_keyword_tokens=any_tokens_resolved or None,
+            min_amount=min_amt, max_amount=max_amt,
+            match_abs_amount=match_abs_amount,
             subject_ids=ids or None,
             voucher_total_min=total_min, voucher_total_max=total_max,
             subject_id=None, exclude_carry_forward=exclude_carry_forward,
             page=page, page_size=page_size, sort=sort)
 
-    if total == 0 and ids:
-        # **「按科目查不到」要说清下一步**：科目上确实没有这笔业务，还是
-        # 找错了地方 —— 没有指路的 0 会被读成「今年没有这笔业务」。
-        notes.append(
-            "这些科目上在当前筛选条件下没有任何凭证；要按凭证摘要里的业务找，"
-            "请改用 keyword 搜凭证文字。")
+    zero_hints: list[str] = []
+    if total == 0:
+        if ids:
+            notes.append(
+                "这些科目上在当前筛选条件下没有任何凭证；要按凭证摘要里的业务找，"
+                "请改用 keyword 或 any_keyword 搜凭证文字。")
+        if wanted_vids is None:
+            zero_hints = _search_vouchers_zero_hints(
+                tc,
+                book_id=book_id,
+                target_years=target_years,
+                multi_year=multi_year,
+                keyword=keyword,
+                any_keyword=any_keyword,
+                subject_keyword=subject_keyword,
+                min_amt=min_amt,
+                max_amt=max_amt,
+                match_abs_amount=match_abs_amount,
+                status_filter=status_filter,
+            )
+            if zero_hints:
+                notes.append("0 命中排查线索：" + "；".join(zero_hints))
 
     period_of = _period_map(db, [v.period_id for v in rows])
     subject_of = _subject_map(
@@ -1375,7 +1681,9 @@ def search_vouchers(
         matched_entries = _matched_entry_count(
             db, book_id, ids, from_period=from_period, to_period=to_period,
             date_from=d_from, date_to=d_to, status=status_filter,
-            keyword=keyword, min_amount=min_amt, max_amount=max_amt,
+            keyword=keyword, any_keyword_tokens=any_tokens_resolved or None,
+            min_amount=min_amt, max_amount=max_amt,
+            match_abs_amount=match_abs_amount,
             exclude_carry_forward=exclude_carry_forward,
             voucher_total_min=total_min, voucher_total_max=total_max)
 
@@ -1532,6 +1840,8 @@ def search_vouchers(
 
     return envelope(SearchVouchersResult,
         caliber="voucher", notes=notes, book_id=book_id, year=resolved_year,
+        years_searched=(target_years if multi_year else []),
+        hints=zero_hints,
         carry_forward_excluded=exclude_carry_forward,
         total=total, page=page, page_size=page_size, items=items,
         paging=paging_block(page=page, requested=requested_size,
@@ -1567,6 +1877,13 @@ def ledger_balance(
         description="按科目编码或名称过滤余额行，大小写不敏感")] = None,
     code_prefix: Annotated[LooseText, Field(
         description="按科目编码前缀过滤余额行（如 '1002' 只含 1002 及其下级）")] = None,
+    code_prefixes: Annotated[Optional[list[Union[str, int]]], Field(
+        description="按多个科目编码前缀过滤（取并集，如 ['1001','1002','1012'] 查货币资金，"
+                    "或 ['1122','1221','2202','2241'] 查往来；与 code_prefix 合并生效）")] = None,
+    book_ids: Annotated[Optional[list[int]], Field(
+        description="可选：附加账套 id 列表（跨账套逐本查余额，结果放在 books[]，"
+                    "顶层仍只属于锚点 book_id，不给跨账套合计；跨账套时必须传共同 period_code，"
+                    "不接受账套内 period_id / subject_ids）")] = None,
     category: Annotated[Optional[str], Field(
         description="按科目类别过滤余额行：ASSET/LIABILITY/EQUITY/COST/PROFIT（也收中文名）")] = None,
     include_zero: Annotated[bool, Field(
@@ -1680,7 +1997,45 @@ def ledger_balance(
         if not want_category:
             raise McpBadRequest(
                 f"不支持的科目类别「{category}」；可用：ASSET/LIABILITY/EQUITY/COST/PROFIT 或中文名")
-    clean_prefix = str(code_prefix).strip() if code_prefix and str(code_prefix).strip() else ""
+    clean_prefixes: list[str] = []
+    if code_prefix and str(code_prefix).strip():
+        clean_prefixes.append(str(code_prefix).strip())
+    if code_prefixes is not None:
+        if not code_prefixes:
+            raise McpBadRequest("code_prefixes 不要传空数组；不按前缀过滤请省略该参数")
+        for raw_p in code_prefixes:
+            p_str = str(raw_p).strip()
+            if p_str and p_str not in clean_prefixes:
+                clean_prefixes.append(p_str)
+
+    # 跨账套附加成员校验与预鉴权（与 analysis._cross_book_members 同口径：任一无权整次 403）
+    extra_books: list[tuple[int, Any]] = []
+    if book_ids is not None:
+        if not book_ids:
+            raise McpBadRequest("book_ids 不要传空数组；查单账套请省略这个参数")
+        ordered_extra: list[int] = []
+        for raw_bid in book_ids:
+            try:
+                bid_val = int(raw_bid)
+            except (TypeError, ValueError):
+                raise McpBadRequest(f"book_ids 里只能是账套 id（整数），收到的是 {raw_bid!r}") from None
+            if bid_val <= 0:
+                raise McpBadRequest(f"book_ids 里的账套 id 必须为正整数，收到的是 {bid_val}")
+            if bid_val != book_id and bid_val not in ordered_extra:
+                ordered_extra.append(bid_val)
+        max_cross = max(1, int(getattr(settings, "mcp_max_cross_books", 20)))
+        if len(ordered_extra) > max_cross:
+            raise McpBadRequest(
+                f"book_ids 附加账套数 {len(ordered_extra)} 超过单次上限 {max_cross}；请分批查询")
+        if ordered_extra:
+            if period_id is not None:
+                raise McpBadRequest("跨账套查余额不能传账套内 period_id，请改用共同的 period_code")
+            if requested_ids:
+                raise McpBadRequest("跨账套查余额不能传账套内 subject_ids，请改用 code_prefix / code_prefixes / keyword / category")
+            if not period_code:
+                raise McpBadRequest("跨账套查余额必须显式传入共同的 period_code（如 2026-06）")
+            for bid_val in ordered_extra:
+                extra_books.append((bid_val, require_book(tc, bid_val)))
 
     subjects = subjects_for_periods(
         db, book_id, [from_period, period] if from_period else [period])
@@ -1706,19 +2061,20 @@ def ledger_balance(
         db, book_id, subjects, period, include_unposted,
         from_period=from_period, eng=eng)
     rows = filter_balance_rows(rows, subject_scope)
-    needle = keyword.strip().casefold() if keyword else ""
+    kw_tokens = split_keywords(keyword)
 
     def _keep_row(row: dict) -> bool:
         """这一行要不要留（科目过滤 + 编码前缀 + 类别 + 关键字过滤）。"""
         if requested_codes and row["code"] not in requested_codes:
             return False
-        if clean_prefix and not str(row.get("code") or "").startswith(clean_prefix):
+        if clean_prefixes and not any(str(row.get("code") or "").startswith(p) for p in clean_prefixes):
             return False
         if want_category and row.get("category") != want_category:
             return False
-        if needle:
-            if not (needle in str(row.get("code") or "").casefold()
-                    or needle in str(row.get("name") or "").casefold()):
+        if kw_tokens:
+            code_cf = str(row.get("code") or "").casefold()
+            name_cf = str(row.get("name") or "").casefold()
+            if not all((t.casefold() in code_cf or t.casefold() in name_cf) for t in kw_tokens):
                 return False
         return True
 
@@ -2016,6 +2372,117 @@ def ledger_balance(
             "未记账凭证记上账（或被改、被删）后这个数会变；"
             "只看已记账请传 include_unposted=false。")
 
+    # ----------------------------------------------------------------- 跨账套附加成员
+    extra_results: Optional[list[dict[str, Any]]] = None
+    if extra_books:
+        from app.mcp.caliber import McpPeriodError as _McpPeriodError
+
+        extra_results = []
+        notes.append(
+            f"本次为跨账套余额查询（附加 {len(extra_books)} 本账，逐本独立放在 books[]）；"
+            "**不给跨账套合计** —— 各账套科目表与覆盖度不同，不要直接相加。")
+        for m_bid, m_book in extra_books:
+            m_notes: list[str] = []
+            try:
+                m_period = find_period_by_code(db, m_bid, period_code)
+                m_from = find_period_by_code(db, m_bid, from_period_code) if from_period_code else None
+                if m_from is not None:
+                    check_range(m_from, m_period)
+            except _McpPeriodError as exc:
+                extra_results.append({
+                    "book_id": m_bid, "book_name": m_book.name, "company_name": m_book.company_name,
+                    "status": "NO_PERIOD", "period": period_code, "from_period": from_period_code,
+                    "total": 0, "rows": [], "check": None, "coverage": None,
+                    "notes": ["该账套缺少目标期间，余额为未知（不是 0）。"],
+                    "error": {"code": "no_period", "message": exc.message},
+                })
+                continue
+
+            m_subjects = subjects_for_periods(
+                db, m_bid, [m_from, m_period] if m_from else [m_period])
+            if not m_subjects:
+                extra_results.append({
+                    "book_id": m_bid, "book_name": m_book.name, "company_name": m_book.company_name,
+                    "status": "NO_CHART", "period": m_period.code,
+                    "from_period": m_from.code if m_from else None,
+                    "total": 0, "rows": [], "check": None, "coverage": None,
+                    "notes": ["该账套该年度还没有科目表，余额为未知（不是 0）。"],
+                    "error": {"code": "no_chart", "message": f"该账套 {m_period.year} 年没有科目表"},
+                })
+                continue
+
+            m_eng = LedgerEngine.for_ledger(db, m_bid, include_unposted)
+            m_rows, m_check = balance_sheet_of_accounts(
+                db, m_bid, m_subjects, m_period, include_unposted,
+                from_period=m_from, eng=m_eng)
+            m_rows = [r for r in filter_balance_rows(m_rows, subject_scope) if _keep_row(r)]
+
+            m_periods = all_periods(db, m_bid)
+            m_win_first = (m_from or m_period).ord
+            m_yr_ords = {p.ord for p in m_periods if p.year == m_period.year}
+            m_yr_first = min(m_yr_ords) if m_yr_ords else m_period.ord
+            m_has_profit = any(r.get("category") == "PROFIT" for r in m_rows)
+            m_cf = (
+                _carry_forward_amounts(
+                    db, m_bid, min(m_win_first, m_yr_first), m_period.ord,
+                    m_subjects, include_unposted=include_unposted)
+                if m_has_profit else {}
+            )
+            m_cf_win = _fold_amounts(m_cf, m_win_first, m_period.ord) if m_cf else {}
+            m_cf_ytd = _fold_amounts(m_cf, m_yr_first, m_period.ord) if m_cf else {}
+            m_adj: list[dict] = []
+            for r in m_rows:
+                d_cf, c_cf = m_cf_win.get(r["code"], (_ZERO, _ZERO))
+                yd_cf, yc_cf = m_cf_ytd.get(r["code"], (_ZERO, _ZERO))
+                has_cf = bool(r.get("category") == "PROFIT" and (d_cf or c_cf or yd_cf or yc_cf))
+                if exclude_carry_forward and has_cf:
+                    r = _without_carry_forward(r, d_cf, c_cf, yd_cf, yc_cf)
+                    r["contains_carry_forward"] = False
+                else:
+                    r["contains_carry_forward"] = has_cf
+                m_adj.append(r)
+            if not include_zero:
+                m_adj = [r for r in m_adj if _has_amount(r, zero_keys)]
+            m_total = len(m_adj)
+            m_nat = {s.id: s for s in m_subjects}
+            m_out_rows = []
+            for r in m_adj[:max_rows]:
+                subj = m_nat.get(r["subject_id"])
+                m_out_rows.append({
+                    "subject_id": r["subject_id"],
+                    "code": r["code"],
+                    "name": r["name"],
+                    "category": r["category"],
+                    "category_name": CATEGORY_CN.get(r["category"] or "", r["category"]),
+                    "direction": (subj.direction if subj is not None else None),
+                    "opening_side": r.get("opening_direction"),
+                    "opening": _money_view(r["opening"], numeric_out),
+                    "period_debit": _money_view(r["period_debit"], numeric_out),
+                    "period_credit": _money_view(r["period_credit"], numeric_out),
+                    "ytd_debit": _money_view(r["ytd_debit"], numeric_out),
+                    "ytd_credit": _money_view(r["ytd_credit"], numeric_out),
+                    "closing": _money_view(r["closing"], numeric_out),
+                    "side": r["direction"],
+                    "included_in_totals": bool(r.get("is_leaf")),
+                    "contains_carry_forward": bool(r.get("contains_carry_forward")),
+                })
+            m_out_check = {
+                k: (_money_view(v, numeric_out) if isinstance(v, Decimal) else v)
+                for k, v in m_check.items()
+            }
+            m_cov_periods = [p for p in m_periods if p.ord <= m_period.ord]
+            m_cov = voucher_coverage(db, m_bid, m_cov_periods, include_unposted=include_unposted)
+            m_cov_note = coverage_note(m_cov)
+            if m_cov_note:
+                m_notes.append(m_cov_note)
+            extra_results.append({
+                "book_id": m_bid, "book_name": m_book.name, "company_name": m_book.company_name,
+                "status": "OK", "period": m_period.code,
+                "from_period": m_from.code if m_from else None,
+                "total": m_total, "rows": m_out_rows, "check": m_out_check,
+                "coverage": m_cov, "notes": m_notes, "error": None,
+            })
+
     return envelope(LedgerBalanceResult,
         caliber="ledger", notes=notes, book_id=book_id, year=period.year,
         carry_forward_excluded=exclude_carry_forward,
@@ -2029,7 +2496,7 @@ def ledger_balance(
         rows=out_rows, check=out_check,
         totals_scope="leaf", coverage=coverage,
         group_by_period=group_by_period, period_rows=period_rows,
-        period_total=period_total, table=table)
+        period_total=period_total, table=table, books=extra_results)
 
 
 # --------------------------------------------------------------------- 月度明细

@@ -39,7 +39,7 @@ def principal(db, admin_user):
 
 def test_list_tools_strips_redundant_pydantic_titles():
     tools = asyncio.run(mcp_server.list_tools())
-    assert len(tools) == 21
+    assert len(tools) == 22
 
     def _has_title(obj) -> bool:
         if isinstance(obj, dict):

@@ -31,7 +31,7 @@ from typing import Annotated, Any, Optional
 
 from mcp.server.mcpserver import Context
 from pydantic import Field
-from sqlalchemy import func, or_, select
+from sqlalchemy import and_, func, or_, select
 
 from app.accounting.initialization import init_states
 from app.accounting.periods import current_accounting_year
@@ -39,9 +39,10 @@ from app.accounting.years import subjects_of
 from app.api.books import _years_of
 from app.mcp.auth import accessible_books
 from app.mcp.caliber import (CATEGORY_CN, all_periods, clamp_page, clamp_page_size,
-                              current_period, is_cash_code, iso, known_years,
-                              latest_closed_period, match_keyword, period_dict,
-                              resolve_year, subject_dict)
+                              current_period, find_period_by_code, is_cash_code, iso,
+                              known_years, latest_closed_period, match_keyword,
+                              money_str, period_dict, resolve_year, split_keywords,
+                              subject_dict)
 from app.mcp.errors import McpBadRequest
 from app.mcp.schemas import (
     AccountingContextResult,
@@ -52,9 +53,11 @@ from app.mcp.schemas import (
 )
 from app.mcp.tools.base import (
     BookId,
+    IncludeUnposted,
     LooseText,
     Page,
     PageSize,
+    PeriodCode,
     Year,
     add_readonly_tool,
     current_tool_context,
@@ -263,6 +266,8 @@ def _init_brief(state: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
 
 _DESC_LIST_BOOKS = (
     "列出当前令牌用户**有授权**的账套，以及每个账套的年度结账进度与初始化进度。"
+    "支持可选 keyword 按账套名/公司名/别名模糊筛选（空格多词 AND），"
+    "以及 include_archived=false 只看未归档的活跃账套（默认 true 含归档，活跃账套排在前面）。"
     "years[] 里的 year 是会计年度、total 是该年的期间总数、closed 是已结账期数、"
     "vouchers 是凭证数，posted_vouchers / unposted_vouchers 是真实记账进度，"
     "carried 表示该年是否已全部结完；init 用 subjects_ready / openings_ready 标识初始化完成状态。"
@@ -274,12 +279,15 @@ _DESC_LIST_PERIODS = (
 )
 
 _DESC_FIND_SUBJECTS = (
-    "按年度查科目表。keyword 同时模糊匹配**科目编码与科目名**"
-    "（大小写不敏感），一次可命中多个（例：keyword='租赁' 命中「房屋租赁费」）；"
+    "按年度查科目表（支持单账套，也支持不传 book_id 跨全部有权限的活跃账套查科目）。"
+    "keyword 同时模糊匹配**科目编码与科目名**（大小写不敏感，支持空格多词 AND），"
+    "一次可命中多个（例：keyword='租赁' 命中「房屋租赁费」）；"
     "要精确取某一个科目（例如编码 1122 本身而不是它以 1122 开头的两百多个下级）"
     "请用 exact_code。"
     "不传 year 时取该账套**当前在记的那一年**（不是服务器日历年）。"
     "同一编码在不同年度是两个科目、两个 id，跨年请显式指定 year。"
+    "传 include_balance=true 时会顺带计算并返回每个命中科目的最新期末余额与借贷方向"
+    "（走账簿引擎同一口径，回答「张三还欠多少钱」一次搞定）。"
     "结果强制分页，page_size 上限 200。"
 )
 
@@ -294,13 +302,50 @@ _DESC_ACCOUNTING_CONTEXT = (
     name="list_books",
     description=_DESC_LIST_BOOKS,
 )
-def list_books(ctx: Context) -> ListBooksResult:
+def list_books(
+    ctx: Context,
+    keyword: Annotated[LooseText, Field(
+        description="可选：按账套名、公司名或别名模糊筛选（支持空格多词 AND）")] = None,
+    include_archived: Annotated[bool, Field(
+        description="是否包含已收起归档的账套；默认 true（活跃账套排在前面），传 false 只看活跃账套")] = True,
+) -> ListBooksResult:
     """列出当前主体有授权的账套。"""
     tc = current_tool_context(ctx)
     db = tc.db
     # 可见性 100% 来自用户-账套授权表，不搞第二套「令牌账套范围」。
     rows = accessible_books(db, tc.principal)
-    books = [book for book, _role in rows]
+    all_ids = [book.id for book, _role in rows]
+
+    from app.models import UserBook
+    archived_map = dict(db.execute(
+        select(UserBook.book_id, UserBook.archived).where(
+            UserBook.user_id == tc.principal.user_id,
+            UserBook.book_id.in_(all_ids),
+        )
+    ).all()) if all_ids else {}
+
+    tokens = split_keywords(keyword)
+    filtered_rows = []
+    skipped_archived = 0
+    for book, role in rows:
+        is_arch = bool(archived_map.get(book.id, False))
+        if is_arch and not include_archived:
+            skipped_archived += 1
+            continue
+        if tokens:
+            hay = " ".join([
+                book.name or "",
+                book.company_name or "",
+                getattr(book, "aliases", "") or "",
+            ]).casefold()
+            if not all(t.casefold() in hay for t in tokens):
+                continue
+        filtered_rows.append((book, role, is_arch))
+
+    # 活跃账套优先排在前面，组内保持原有顺序
+    filtered_rows.sort(key=lambda item: (item[2],))
+
+    books = [book for book, _role, _arch in filtered_rows]
     book_ids = [book.id for book in books]
     years_by_book = _year_progress(db, book_ids)
     # 由 _year_progress 直接推出每本账「当前在记年度」，避免 init_states 再扫一次 Voucher & Entry。
@@ -309,42 +354,38 @@ def list_books(ctx: Context) -> ListBooksResult:
         y_list = years_by_book.get(b.id, [])
         with_v = [y["year"] for y in y_list if (y.get("vouchers") or 0) > 0]
         active_year_of[b.id] = max(with_v) if with_v else int(b.start_year)
-    inits = init_states(db, books, years=active_year_of, include_write_checks=False)
+    inits = init_states(db, books, years=active_year_of, include_write_checks=False) if books else {}
     for state in inits.values():
         state.pop("step", None)
 
-    from app.models import UserBook
-    archived_map = dict(db.execute(
-        select(UserBook.book_id, UserBook.archived).where(
-            UserBook.user_id == tc.principal.user_id,
-            UserBook.book_id.in_(book_ids),
-        )
-    ).all()) if book_ids else {}
-
     items: list[dict[str, Any]] = []
-    for book, role in rows:
+    for book, role, is_arch in filtered_rows:
         years = years_by_book.get(book.id, [])
         items.append({
             "id": book.id,
             "name": book.name,
             "company_name": book.company_name,
+            "aliases": getattr(book, "aliases", "") or "",
             "role": role,
-            "archived": bool(archived_map.get(book.id, False)),
+            "archived": is_arch,
             "start_year": book.start_year,
             "latest_year": years[-1]["year"] if years else book.start_year,
             "years": years,
             "init": _init_brief(inits.get(book.id)),
         })
     tc.count(len(items))
-    return envelope(ListBooksResult, 
+    notes = [
+        "只列出当前令牌绑定用户被授权的账套；授权每次调用都重新查，"
+        "用户那边撤授权后，下一次调用就看不到这本账了。",
+        "years[] 是该账各年度的结账进度（total 期间总数 / closed 已结账期数 / "
+        "carried 是否已全部结完）；init 是当前在记那一年的初始化进度"
+        "（subjects_ready 定科目 / openings_ready 录期初）。",
+    ]
+    if skipped_archived:
+        notes.append(f"已按 include_archived=false 隐藏 {skipped_archived} 本已归档账套。")
+    return envelope(ListBooksResult,
         caliber="navigation",
-        notes=[
-            "只列出当前令牌绑定用户被授权的账套；授权每次调用都重新查，"
-            "用户那边撤授权后，下一次调用就看不到这本账了。",
-            "years[] 是该账各年度的结账进度（total 期间总数 / closed 已结账期数 / "
-            "carried 是否已全部结完）；init 是当前在记那一年的初始化进度"
-            "（subjects_ready 定科目 / openings_ready 录期初）。",
-        ],
+        notes=notes,
         items=items,
         total=len(items),
     )
@@ -396,16 +437,65 @@ def list_periods(
     )
 
 
+def _attach_subject_balances(
+    db,
+    items: list[dict[str, Any]],
+    window: list[Subject],
+    *,
+    period_code: Optional[str],
+    include_unposted: bool,
+) -> None:
+    """按 (book_id, year) 批量用 LedgerEngine 挂载最新期末余额（同一口径，不逐行重算）。"""
+    if not items or not window:
+        return
+    from app.ledger.engine import LedgerEngine
+    from app.ledger.queries import balance_sheet_of_accounts, subjects_for_periods
+
+    groups: dict[tuple[int, int], list[int]] = {}
+    for idx, subj in enumerate(window):
+        groups.setdefault((subj.book_id, subj.year), []).append(idx)
+
+    for (bid, yr), idxs in groups.items():
+        if period_code:
+            period = find_period_by_code(db, bid, period_code)
+        else:
+            # 取该年度内最近一期有凭证的期间；若该年无凭证则取该年最后一期
+            year_periods = [p for p in all_periods(db, bid) if p.year == yr]
+            if not year_periods:
+                continue
+            cur = current_period(db, bid)
+            if cur is not None and cur.year == yr:
+                period = cur
+            else:
+                period = year_periods[-1]
+        eng = LedgerEngine.for_ledger(db, bid, include_unposted)
+        subjs = subjects_for_periods(db, bid, [period])
+        rows, _check = balance_sheet_of_accounts(
+            db, bid, subjs, period, include_unposted, eng=eng)
+        by_sid = {r["subject_id"]: r for r in rows}
+        by_code = {r["code"]: r for r in rows}
+        for i in idxs:
+            s = window[i]
+            brow = by_sid.get(s.id) or by_code.get(s.code)
+            if brow is None:
+                continue
+            items[i]["balance_period"] = period.code
+            items[i]["closing"] = money_str(brow["closing"])
+            items[i]["side"] = brow["direction"]
+
+
 @mcp_tool(
     name="find_subjects",
     description=_DESC_FIND_SUBJECTS,
 )
 def find_subjects(
     ctx: Context,
-    book_id: BookId,
+    book_id: Annotated[Optional[int], Field(
+        description="账套 id（从 list_books 获取）；不传时跨全部有权限的活跃账套查科目"
+                    "（需至少提供一个筛选条件）")] = None,
     year: Year = None,
     keyword: Annotated[LooseText, Field(
-        description="同时模糊匹配科目编码与科目名，大小写不敏感")] = None,
+        description="同时模糊匹配科目编码与科目名，大小写不敏感，支持空格多词 AND")] = None,
     exact_code: Annotated[LooseText, Field(
         description="按科目编码**精确**匹配（不做前缀/模糊）；取某个具体科目时用它，"
                     "避免 keyword='1122' 一下命中两百多个")] = None,
@@ -427,29 +517,32 @@ def find_subjects(
         description="只返回末级科目；凭证只能挂末级科目，拿 id 去查分录时通常应为 true")] = False,
     active_only: Annotated[bool, Field(
         description="只返回启用中的科目；默认包含停用科目")] = False,
+    include_archived: Annotated[bool, Field(
+        description="跨账套模式（未传 book_id）下是否包含已归档账套；默认 false")] = False,
+    include_balance: Annotated[bool, Field(
+        description="是否顺带计算每个命中科目的最新期末余额（balance_period / closing / side，含未记账口径）；默认 false")] = False,
+    period_code: PeriodCode = None,
+    include_unposted: IncludeUnposted = True,
     page: Page = 1,
     page_size: PageSize = None,
 ) -> FindSubjectsResult:
-    """按年度查科目表，支持编码/名称模糊匹配与若干过滤。"""
+    """按年度查科目表，支持单账套或跨授权账套模糊匹配与可选余额挂载。"""
     tc = current_tool_context(ctx)
     db = tc.db
-    book = require_book(tc, book_id)
-    # 年度必须显式化：不传就用这个账套当前在记的那一年（不是服务器日历年）。
-    resolved_year = resolve_year(db, book, year)
     want_category = _normalize_category(category)
     want_direction = _normalize_direction(direction)
     clean_exact = exact_code.strip() if exact_code and exact_code.strip() else None
     clean_prefix = code_prefix.strip() if code_prefix and code_prefix.strip() else None
-    clean_kw = keyword.strip() if keyword and keyword.strip() else None
+    kw_tokens = split_keywords(keyword)
 
-    def _sql_filters() -> list:
-        conds = [Subject.book_id == book_id]
+    def _common_filters() -> list:
+        conds = []
         if clean_exact:
             conds.append(Subject.code == clean_exact)
         if clean_prefix:
             conds.append(Subject.code.startswith(clean_prefix))
-        if clean_kw:
-            like = f"%{clean_kw}%"
+        for tok in kw_tokens:
+            like = f"%{tok}%"
             conds.append(or_(Subject.code.ilike(like), Subject.name.ilike(like)))
         if want_category:
             conds.append(Subject.category == want_category)
@@ -461,10 +554,115 @@ def find_subjects(
             conds.append(Subject.active.is_(True))
         return conds
 
-    conds = _sql_filters()
     current_page = clamp_page(page)
     size = clamp_page_size(page_size)
     start = (current_page - 1) * size
+
+    if book_id is None:
+        # 跨账套科目查询模式：必须至少带一个筛选条件，防无条件拖出全库 2.8 万科目
+        if not (clean_exact or clean_prefix or kw_tokens or want_category or want_direction):
+            raise McpBadRequest(
+                "不传 book_id 跨账套查科目时，至少需提供 keyword、exact_code、code_prefix、"
+                "category 或 direction 之一；若要看单本账完整科目表，请传入 book_id。")
+        if period_code:
+            raise McpBadRequest("跨账套查科目不支持单账套 period_code；请省略 period_code 或指定 book_id")
+        from app.models import UserBook
+        auth_rows = accessible_books(db, tc.principal)
+        auth_ids = [b.id for b, _role in auth_rows]
+        arch_map = dict(db.execute(
+            select(UserBook.book_id, UserBook.archived).where(
+                UserBook.user_id == tc.principal.user_id,
+                UserBook.book_id.in_(auth_ids),
+            )
+        ).all()) if auth_ids else {}
+        target_books = [
+            b for b, _role in auth_rows
+            if include_archived or not bool(arch_map.get(b.id, False))
+        ]
+        book_map = {b.id: b for b in target_books}
+        target_ids = list(book_map.keys())
+        if not target_ids:
+            return envelope(
+                FindSubjectsResult, caliber="subject",
+                notes=["当前没有可扫描的授权账套。"],
+                book_id=None, year=int(year) if year is not None else None,
+                total=0, page=current_page, page_size=size,
+                paging=paging_block(page=current_page, requested=page_size,
+                                    effective=size, returned=0, total=0),
+                items=[], hint=None,
+            )
+        common = _common_filters()
+        if year is not None:
+            scope_clause = and_(Subject.book_id.in_(target_ids), Subject.year == int(year))
+        else:
+            # 每本账按其「当前在记年度」查，单条 OR 组合下推
+            yprog = _year_progress(db, target_ids)
+            pair_clauses = []
+            for b in target_books:
+                y_list = yprog.get(b.id, [])
+                with_v = [y["year"] for y in y_list if (y.get("vouchers") or 0) > 0]
+                cur_y = max(with_v) if with_v else int(b.start_year)
+                pair_clauses.append(and_(Subject.book_id == b.id, Subject.year == cur_y))
+            scope_clause = or_(*pair_clauses)
+
+        total = int(db.scalar(
+            select(func.count(Subject.id)).where(scope_clause, *common)
+        ) or 0)
+        window = list(db.scalars(
+            select(Subject)
+            .where(scope_clause, *common)
+            .order_by(Subject.book_id.asc(), Subject.code.asc())
+            .offset(start)
+            .limit(size)
+        ).all()) if total else []
+
+        parent_ids = {row.parent_id for row in window if row.parent_id is not None}
+        code_by_id = dict(db.execute(
+            select(Subject.id, Subject.code).where(Subject.id.in_(parent_ids))
+        ).all()) if parent_ids else {}
+
+        items = []
+        for row in window:
+            d = subject_dict(row, parent_code=code_by_id.get(row.parent_id))
+            d["book_id"] = row.book_id
+            d["book_name"] = book_map[row.book_id].name if row.book_id in book_map else ""
+            items.append(d)
+
+        if include_balance and items:
+            _attach_subject_balances(
+                db, items, window, period_code=None, include_unposted=include_unposted)
+
+        tc.count(total)
+        notes = [
+            f"本次跨 {len(target_ids)} 本有权限的"
+            + ("账套" if include_archived else "活跃账套")
+            + ("查各自当前在记年度的科目表。" if year is None else f"查 {int(year)} 年度科目表。"),
+            f"共命中 {total} 个科目，本次返回第 {current_page} 页（每页最多 {size} 个）。",
+        ]
+        if include_balance:
+            notes.append(
+                "已附带各科目最新期间的期末余额（balance_period / closing / side，按账簿引擎口径；"
+                + ("含未记账凭证）。" if include_unposted else "仅含已记账凭证）。")
+            )
+        return envelope(
+            FindSubjectsResult,
+            caliber="subject",
+            notes=notes,
+            book_id=None,
+            year=int(year) if year is not None else None,
+            total=total,
+            page=current_page,
+            page_size=size,
+            paging=paging_block(page=current_page, requested=page_size,
+                                effective=size, returned=len(items), total=total),
+            items=items,
+            hint=None,
+        )
+
+    book = require_book(tc, book_id)
+    # 年度必须显式化：不传就用这个账套当前在记的那一年（不是服务器日历年）。
+    resolved_year = resolve_year(db, book, year)
+    conds = [Subject.book_id == book_id, *_common_filters()]
 
     total = int(db.scalar(
         select(func.count(Subject.id)).where(Subject.year == resolved_year, *conds)
@@ -486,6 +684,9 @@ def find_subjects(
         subject_dict(row, parent_code=code_by_id.get(row.parent_id))
         for row in window
     ]
+    if include_balance and items:
+        _attach_subject_balances(
+            db, items, window, period_code=period_code, include_unposted=include_unposted)
     tc.count(total)
 
     notes = [
@@ -494,6 +695,11 @@ def find_subjects(
            else "（按入参指定）"),
         f"共命中 {total} 个科目，本次返回第 {current_page} 页（每页最多 {size} 个）。",
     ]
+    if include_balance:
+        notes.append(
+            "已附带各科目期末余额（balance_period / closing / side，按账簿引擎口径；"
+            + ("含未记账凭证）。" if include_unposted else "仅含已记账凭证）。")
+        )
     hint = None
     if total == 0:
         has_any_in_year = db.scalar(
@@ -519,7 +725,7 @@ def find_subjects(
                     f"但同样的{what}在 {'、'.join(str(y) for y in other)} 年的"
                     f"科目表里存在 —— 科目表每个会计年度各有一份，请显式指定 year。")
 
-    return envelope(FindSubjectsResult, 
+    return envelope(FindSubjectsResult,
         caliber="subject",
         notes=notes,
         book_id=book.id,
@@ -634,6 +840,7 @@ def accounting_context(ctx: Context, book_id: BookId) -> AccountingContextResult
             "id": book.id,
             "name": book.name,
             "company_name": book.company_name,
+            "aliases": getattr(book, "aliases", "") or "",
             "role": link.role if link is not None else "",
             "archived": bool(getattr(link, "archived", False)),
             "start_year": book.start_year,

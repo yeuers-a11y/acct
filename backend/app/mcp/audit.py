@@ -35,13 +35,17 @@ _SAME = object()
 #: 允许记进审计的关键入参。**白名单**，不是黑名单 ——
 #: 白名单之外的键一律不记，将来给工具加参数时不会顺手把内容带进审计。
 AUDITABLE_ARGS = (
-    "book_id", "book_ids", "year", "period_code", "period_id",
+    "book_id", "book_ids", "book_keyword", "year", "years", "all_years",
+    "period_code", "period_id",
     "from_period_code", "to_period_code", "date_from", "date_to",
     "from_date", "to_date", "subject_id", "subject_ids", "exact_code",
-    "code_prefix", "keyword", "subject_keyword", "status", "row_status",
+    "code_prefix", "code_prefixes", "keyword", "subject_keyword",
+    "any_keyword", "query", "amount", "min_amount", "max_amount",
+    "match_abs_amount", "scopes", "include_archived", "include_balance",
+    "status", "row_status",
     "include_unposted", "exclude_carry_forward", "group_by",
     "granularity", "categories", "template_code", "template_id",
-    "allow_degraded", "page", "page_size", "as_of",
+    "allow_degraded", "page", "page_size", "limit", "as_of",
     "lookback_months", "subject_scope", "source_id", "proposal_id",
     "card_id", "month", "tx_id", "tx_ids", "voucher_id", "voucher_no",
     "entry_ids", "group_id",

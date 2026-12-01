@@ -240,6 +240,7 @@ class BookSummary(_Row):
     id: int = Field(description="账套 id")
     name: str = Field(description="账套名")
     company_name: str = Field(description="公司名")
+    aliases: str = Field(default="", description="账套别名/口语标签（供口语定位与筛选）")
     role: str = Field(description="当前用户在这个账套的角色：OWNER/ACCOUNTANT/VIEWER")
     archived: bool = Field(default=False, description="是否已收起归档（归档账套可读不可写）")
     start_year: int = Field(description="账套启用年度")
@@ -285,6 +286,8 @@ class SubjectRow(_Row):
     """一个科目。"""
 
     id: int = Field(description="科目 id（**年度专属**：同一编码在不同年度是两个 id）")
+    book_id: Optional[int] = Field(default=None, description="跨账套查科目时的所属账套 id")
+    book_name: Optional[str] = Field(default=None, description="跨账套查科目时的所属账套名")
     code: str = Field(description="科目编码")
     name: str = Field(description="科目名")
     category: str = Field(description="科目类别英文码：ASSET / LIABILITY / EQUITY / COST / PROFIT")
@@ -296,13 +299,29 @@ class SubjectRow(_Row):
     active: bool = Field(description="是否启用")
     year: int = Field(description="所属会计年度（科目表每个年度各一份）")
     parent_code: Optional[str] = Field(default=None, description="上级科目编码")
+    balance_period: Optional[str] = Field(
+        default=None, description="include_balance=true 时余额对应的期间（YYYY-MM）")
+    closing: Optional[str] = Field(
+        default=None, description="include_balance=true 时的期末余额绝对值（元）")
+    side: Optional[str] = Field(
+        default=None, description="include_balance=true 时的期末方向（借/贷/平，按符号判定）")
+
+    @model_serializer(mode="wrap")
+    def _omit_optional_cross_fields(self, handler):
+        data = handler(self)
+        for key in ("book_id", "book_name", "balance_period", "closing", "side"):
+            if data.get(key) is None:
+                data.pop(key, None)
+        return data
 
 
 class FindSubjectsResult(McpResult):
-    """``find_subjects`` 的出参：按年度查科目表。"""
+    """``find_subjects`` 的出参：按年度查科目表（支持单账套或跨全授权账套）。"""
 
-    book_id: int = Field(description="账套 id")
-    year: int = Field(description="本次查的是哪一年的科目表")
+    book_id: Optional[int] = Field(
+        default=None, description="账套 id（跨账套查科目时为 null，见 items[].book_id）")
+    year: Optional[int] = Field(
+        default=None, description="本次查的是哪一年的科目表（跨账套按各账套当前年度查时为 null，见 items[].year）")
     items: list[SubjectRow] = Field(default_factory=list, description="命中的科目")
     total: int = Field(description="命中总数（不是本页条数）")
     page: int = Field(description="当前页号")
@@ -319,6 +338,7 @@ class BookBrief(_Row):
     id: int = Field(description="账套 id")
     name: str = Field(description="账套名")
     company_name: str = Field(description="公司名")
+    aliases: str = Field(default="", description="账套别名/口语标签")
     role: str = Field(default="", description="当前用户在这个账套的角色：OWNER/ACCOUNTANT/VIEWER")
     archived: bool = Field(default=False, description="是否已收起归档（归档账套可读不可写）")
     start_year: int = Field(description="启用年度")
@@ -503,19 +523,25 @@ class SearchVouchersResult(McpResult):
         description="**命中过滤条件的分录条数**。凭证是按分录筛的（金额区间、"
                     "关键字），所以命中的分录条数与返回的凭证张数不是一回事；"
                     "凭证号/备注命中时整张凭证的分录都计入，摘要命中只计命中行")
+    years_searched: list[int] = Field(
+        default_factory=list,
+        description="跨年查询（years / all_years=true）实际覆盖的会计年度列表；单年查询时不输出")
+    hints: list[str] = Field(
+        default_factory=list,
+        description="0 命中时的智能指路建议（如其他年度/其他账套/科目表/银行流水/红字命中线索）；有命中时不输出")
 
     @model_serializer(mode="wrap")
     def _omit_empty_groups(self, handler):
-        """没传 ``group_by`` 时不输出分组那一组键。
-
-        不传时它们恒为 groups:[] / group_totals:null / group_total:0 … ——
-        每次调用白带约 70 字，还让 agent 以为「分组了但没数据」。
-        """
+        """没传 ``group_by`` 时不输出分组那一组键；单年与有命中时不输出多余字段。"""
         data = handler(self)
         if not data.get("groups"):
             for key in ("groups", "group_totals", "group_total",
                         "group_page", "group_limit"):
                 data.pop(key, None)
+        if not data.get("years_searched"):
+            data.pop("years_searched", None)
+        if not data.get("hints"):
+            data.pop("hints", None)
         return data
 
 
@@ -597,6 +623,23 @@ class PeriodBalanceRow(_Row):
         description="这一期的发生额里含结转损益分录（损益类科目才会出现）")
 
 
+class BalanceBook(_Row):
+    """跨账套科目余额查询里的**单本附加账套**（逐本独立给数，不做跨账套合计）。"""
+
+    book_id: int = Field(description="账套 id")
+    book_name: str = Field(default="", description="账套名")
+    company_name: str = Field(default="", description="公司名")
+    status: str = Field(description="OK 正常 / NO_PERIOD 缺该期间 / NO_CHART 缺科目表 / ERROR 失败")
+    period: Optional[str] = Field(default=None, description="期末期间（YYYY-MM）")
+    from_period: Optional[str] = Field(default=None, description="区间起始期间（YYYY-MM）")
+    total: int = Field(default=0, description="过滤后的余额行总数")
+    rows: list[BalanceRow] = Field(default_factory=list, description="余额行")
+    check: Optional[BalanceCheck] = Field(default=None, description="试算平衡结果")
+    coverage: Optional[Coverage] = Field(default=None, description="覆盖度")
+    notes: list[str] = Field(default_factory=list, description="该账套的口径说明")
+    error: Optional[dict[str, Any]] = Field(default=None, description="非 OK 时的原因（{code, message}）")
+
+
 class LedgerBalanceResult(McpResult):
     """``ledger_balance`` 的出参：科目余额表。"""
 
@@ -639,14 +682,13 @@ class LedgerBalanceResult(McpResult):
         default=None,
         description="紧凑表（format=tsv 时才有）：制表符分隔，首行是列名，"
                     "列由 fields 指定；这时 rows 为空，total 仍是全部行数")
+    books: Optional[list[BalanceBook]] = Field(
+        default=None,
+        description="传 book_ids 时的附加账套结果（逐本独立，不做跨账套合计）；单账套调用时不输出")
 
     @model_serializer(mode="wrap")
     def _omit_empty_period_rows(self, handler):
-        """没按期间展开时不输出逐期那一组键。
-
-        ``table`` 单独判（format=tsv 时它有内容，与逐期无关）；``totals_scope``
-        是本次口径的说明，保留。
-        """
+        """没按期间展开时不输出逐期那一组键；单账套时不输出 books 键。"""
         data = handler(self)
         if not data.get("period_rows"):
             data.pop("period_rows", None)
@@ -657,6 +699,8 @@ class LedgerBalanceResult(McpResult):
             data.pop("table", None)
         if data.get("from_period") is None:
             data.pop("from_period", None)
+        if data.get("books") is None:
+            data.pop("books", None)
         return data
 
 
@@ -1743,16 +1787,161 @@ class ReportModifyResult(McpResult):
         return data
 
 
+# --------------------------------------------------------------------- 全局定位
+
+
+class GlobalBookHit(_Row):
+    """全局定位命中的账套。"""
+
+    book_id: int = Field(description="账套 id")
+    book_name: str = Field(description="账套名")
+    company_name: str = Field(description="公司名")
+    aliases: str = Field(default="", description="账套别名/口语标签")
+    role: str = Field(default="", description="当前用户角色")
+    archived: bool = Field(default=False, description="是否已收起归档")
+    start_year: int = Field(description="起始会计年度")
+
+
+class GlobalSubjectHit(_Row):
+    """全局定位命中的科目。"""
+
+    book_id: int = Field(description="账套 id")
+    book_name: str = Field(default="", description="账套名")
+    subject_id: int = Field(description="科目 id（年度专属）")
+    year: int = Field(description="所属会计年度")
+    code: str = Field(description="科目编码")
+    name: str = Field(description="科目名")
+    category: str = Field(description="科目类别英文码")
+    category_name: str = Field(description="科目类别中文名")
+    direction: str = Field(description="自然方向：DEBIT / CREDIT")
+    is_leaf: bool = Field(description="是否末级")
+    active: bool = Field(description="是否启用")
+
+
+class GlobalVoucherBookSummary(_Row):
+    """跨账套凭证命中概览（逐账套×年度，不做跨账套金额合计）。"""
+
+    book_id: int = Field(description="账套 id")
+    book_name: str = Field(default="", description="账套名")
+    company_name: str = Field(default="", description="公司名")
+    year: int = Field(description="命中的会计年度")
+    vouchers: int = Field(description="该账套该年度命中的凭证张数")
+    earliest_date: Optional[str] = Field(default=None, description="最早命中凭证日期")
+    latest_date: Optional[str] = Field(default=None, description="最新命中凭证日期")
+
+
+class GlobalVoucherHit(_Row):
+    """全局定位命中的凭证预览（带定位所需的 book_id / year / voucher_id）。"""
+
+    book_id: int = Field(description="账套 id")
+    book_name: str = Field(default="", description="账套名")
+    year: int = Field(description="所属会计年度")
+    period_code: str = Field(description="所属会计期间（YYYY-MM）")
+    voucher_id: int = Field(description="凭证 id")
+    voucher_no: str = Field(description="凭证号")
+    voucher_date: str = Field(description="凭证日期（YYYY-MM-DD）")
+    status: str = Field(description="状态：POSTED / UNPOSTED")
+    remark: str = Field(default="", description="备注")
+    summary_preview: str = Field(default="", description="命中的分录摘要预览")
+    matched_subjects: list[str] = Field(
+        default_factory=list, description="命中的科目（编码+名称）预览")
+    total_debit: str = Field(description="凭证借方合计")
+    entry_count: int = Field(default=0, description="分录条数")
+
+
+class GlobalFundSourceHit(_Row):
+    """全局定位命中的资金卡/银行账户（可直接拿 source_id 调 get_fund_line）。"""
+
+    source_id: str = Field(description="资金卡标识：account:<book_id>:<subject_id> 或 shared_card:<card_id>")
+    kind: str = Field(description="ACCOUNT 普通账户 / SHARED_CARD 跨账套共享卡")
+    name: str = Field(default="", description="账户/共享卡名称")
+    bank_name: str = Field(default="", description="银行名")
+    account_no: str = Field(default="", description="账号/尾号")
+    book_id: Optional[int] = Field(default=None, description="普通账户所属账套 id；共享卡为 null")
+    book_name: str = Field(default="", description="普通账户所属账套名")
+    card_id: Optional[int] = Field(default=None, description="共享卡 id；普通账户为 null")
+    subject_code: str = Field(default="", description="普通账户科目编码")
+    member_book_ids: list[int] = Field(
+        default_factory=list, description="共享卡启用成员账套 id 列表")
+
+
+class GlobalBankHit(_Row):
+    """全局定位命中的银行对账单 / 共享卡流水行。"""
+
+    source_id: str = Field(description="所属资金卡标识（可直接传给 get_fund_line）")
+    source_kind: str = Field(description="ACCOUNT / SHARED_CARD")
+    source_name: str = Field(default="", description="账户/共享卡名")
+    book_id: Optional[int] = Field(default=None, description="账套 id")
+    book_name: str = Field(default="", description="账套名")
+    card_id: Optional[int] = Field(default=None, description="共享卡 id（仅共享卡流水）")
+    tx_date: Optional[str] = Field(default=None, description="交易日期（YYYY-MM-DD）")
+    direction: str = Field(default="UNKNOWN", description="银行方向：IN 收钱 / OUT 付钱 / UNKNOWN")
+    amount: Optional[str] = Field(default=None, description="交易金额（元）")
+    counterparty_name: str = Field(default="", description="对方户名")
+    summary: str = Field(default="", description="摘要/用途")
+    status: str = Field(default="", description="普通账户流水状态（OPEN/POSTED/IGNORED/REVIEW）；共享卡留空")
+    matched_voucher_id: Optional[int] = Field(default=None, description="已关联凭证 id（如有）")
+
+
+class GlobalInvoiceHit(_Row):
+    """全局定位命中的发票台账记录。"""
+
+    invoice_id: int = Field(description="发票记录 id")
+    book_id: int = Field(description="账套 id")
+    book_name: str = Field(default="", description="账套名")
+    invoice_no: str = Field(default="", description="发票号码")
+    issue_date: str = Field(default="", description="开票日期")
+    invoice_type: str = Field(default="UNKNOWN", description="INPUT 进项 / OUTPUT 销项 / UNKNOWN")
+    status: str = Field(default="", description="状态：PENDING/READY/COMMITTED/REJECTED/DISCARDED")
+    counterparty: str = Field(default="", description="对方单位（进项为销方，销项为购方）")
+    total_incl_tax: str = Field(default="", description="价税合计")
+    voucher_id: Optional[int] = Field(default=None, description="已生成凭证 id（null 表示未生成凭证）")
+    voucher_no: str = Field(default="", description="已生成凭证号")
+    item_preview: str = Field(default="", description="首条发票项目名预览")
+
+
+class GlobalSearchResult(McpResult):
+    """``global_search`` 的出参：跨账套、跨年度、跨实体的一站式定位结果。"""
+
+    query: Optional[str] = Field(default=None, description="本次自由搜索关键词")
+    tokens: list[str] = Field(default_factory=list, description="空格分词后的 AND 词元")
+    searched_book_count: int = Field(default=0, description="本次扫描的授权账套数")
+    skipped_archived_count: int = Field(
+        default=0, description="因 include_archived=false 跳过的归档账套数")
+    scopes: list[str] = Field(default_factory=list, description="本次扫描的维度列表")
+    auto_amount_matched: Optional[str] = Field(
+        default=None, description="从纯数字 query 自动识别并同步按绝对值反查的金额（无则为 null）")
+    books: list[GlobalBookHit] = Field(default_factory=list, description="命中的账套")
+    book_hits: list[GlobalVoucherBookSummary] = Field(
+        default_factory=list,
+        description="凭证命中按「账套×年度」的分布概览（不做跨账套金额合计；用于快速锁定哪本账哪一年）")
+    subject_total: int = Field(default=0, description="跨账套命中的科目总数")
+    subjects: list[GlobalSubjectHit] = Field(default_factory=list, description="命中的科目预览")
+    voucher_total: int = Field(default=0, description="跨账套命中的凭证总张数")
+    vouchers: list[GlobalVoucherHit] = Field(default_factory=list, description="命中的凭证预览（按日期倒序）")
+    fund_sources: list[GlobalFundSourceHit] = Field(
+        default_factory=list, description="命中的资金卡/银行账户（含 source_id）")
+    bank_total: int = Field(default=0, description="跨账套命中的银行/共享卡流水总条数")
+    bank_hits: list[GlobalBankHit] = Field(default_factory=list, description="命中的银行/共享卡流水预览")
+    invoice_total: int = Field(default=0, description="跨账套命中的发票总张数")
+    invoices: list[GlobalInvoiceHit] = Field(default_factory=list, description="命中的发票预览")
+    next_steps: list[str] = Field(
+        default_factory=list, description="推荐下一步精查动作（可直接照着调对应工具）")
+
+
 __all__ = [
     "ArtifactCut", "ArtifactFile",
     "CURRENCY", "AccountingContextResult", "AccountLedgerLineResult",
-    "AccountLedgerRow", "BalanceCheck", "BalanceRow",
+    "AccountLedgerRow", "BalanceBook", "BalanceCheck", "BalanceRow",
     "BookBrief", "BookInit", "BookSummary", "CashSubject", "ClosedPeriod",
     "ContextPeriod", "ContextYear", "FindSubjectsResult",
     "DesignCell", "DesignCol", "DesignRow", "DesignTemplate",
     "FundLineIssue", "FundLineResult", "FundLineRow", "FundLineSource",
     "FundLineSummary",
     "FundSource", "FundSourceListResult",
+    "GlobalBankHit", "GlobalBookHit", "GlobalFundSourceHit", "GlobalInvoiceHit",
+    "GlobalSearchResult", "GlobalSubjectHit", "GlobalVoucherBookSummary",
+    "GlobalVoucherHit",
     "IncomeExpenseTrendResult",
     "LedgerBalanceResult", "ListBooksResult",
     "ListPeriodsResult", "McpResult", "MonthlyDetailResult", "MonthlyDetailRow",

@@ -34,8 +34,9 @@ from starlette.applications import Starlette
 
 from app.core.config import mcp_allowed_host_list, settings
 
+from app.mcp import prompts
 from app.mcp.asgi import MCP_INNER_PATH, MCP_PATH, build_mcp_asgi
-from app.mcp.tools import analysis, detail, navigation, proposals, reports, sharedcard
+from app.mcp.tools import analysis, detail, navigation, proposals, reports, search, sharedcard
 
 log = logging.getLogger("cwq")
 
@@ -51,6 +52,10 @@ INSTRUCTIONS = """\
 
 ## 读什么
 
+* **用户语焉不详（没说哪本账、哪一年、或不知道关键词/金额在科目、凭证摘要、银行流水还是发票里）时，首选 `global_search`**：
+  一次调用横跨全部有权限的活跃账套（支持空格多词 AND、纯数字自动按绝对值反查金额、原生跨年日期范围），
+  直接给出按「账套×年度」分布的 `book_hits[]` 与各维度 Top-N 预览（含 `book_id` / `year` / `subject_id` /
+  `voucher_id` / `source_id` / `invoice_id`）及 `next_steps[]`，定位后再用下方专业工具精查；
 * **先摸清在哪本账、哪一期、哪个科目**：`list_books`（有哪些账套、各自在记哪一年、
   初始化到哪一步）→ `list_periods`（这本账有哪些期间、哪些已结账）→
   `find_subjects`（按编码或名称找科目，**只要末级就传 `only_leaf=true`**）→
@@ -288,9 +293,10 @@ agent 能选的**：
   `exclude_carry_forward=true` 可以把结转凭证剔掉（结转凭证会把损益余额
   重复计入）。它默认只返回凭证头和合计；需要逐条分录时传
   `include_entries=true`。
-* `search_vouchers` **一次只查一个会计年度**：显式 `date_from`/`date_to`
+* `search_vouchers` **默认一次只查一个会计年度**：显式 `date_from`/`date_to`
   超出该年度窗口会回 `bad_request`（不会被悄悄夹窄成「0 条」，那会被读成
-  「系统里没有数据」）；跨年请按 `year` 分段调用。分组默认按 |净额| 降序取
+  「系统里没有数据」）；跨年请显式传 `years=[2025,2026]` 或 `all_years=true`
+  （仍受单次跨月上限约束），或改用 `global_search`。分组默认按 |净额| 降序取
   前 `group_limit`（默认 50）组，翻页用 `group_page`；`group_total` 与
   `group_totals` 始终是**全部分组**的合计。
 * `search_vouchers` 的每一张凭证都带 `version`（乐观锁令牌）与 `attachments`
@@ -298,9 +304,12 @@ agent 能选的**：
   （或 `include_unposted=true`）配 `include_entries=true` 把整张凭证查全，
   再把它的 `version` 原样带进提案的 `expected_version` —— 带了旧值会被拒，
   **不会**按当前值重新解释。
-* `search_vouchers` 的 `keyword` **只搜凭证文字**；按科目名找请用
-  `subject_keyword`（命中父科目也会展开到末级）。`min_amount`/`max_amount`
-  筛的是**单条分录**，按**整张凭证合计**反查请用 `voucher_total_min`/`voucher_total_max`。
+* `search_vouchers` 的 `keyword` **只搜凭证文字**（支持空格多词 AND）；按科目名找请用
+  `subject_keyword`（命中父科目也会展开到末级）；拿不准词在科目还是摘要里时用
+  `any_keyword`（同时搜凭证文字与科目名/编码）。`min_amount`/`max_amount`
+  筛的是**单条分录**，按**整张凭证合计**反查请用 `voucher_total_min`/`voucher_total_max`；
+  要同时命中红字负数请传 `match_abs_amount=true`。返回 0 条时请先看 `hints[]`
+  （服务端会自动探测其他年度/其他账套/科目名/银行流水/红字线索）。
 * `exclude_carry_forward` **同名不同默认**：`monthly_detail` 默认 **true**（剔结转），
   `search_vouchers` / `ledger_balance` 默认 **false**（含结转）—— 同一件事两种口径，
   统计损益时两者会差出一个结转金额。查损益科目请**显式**传
@@ -332,10 +341,14 @@ agent 能选的**：
   摘要与借贷金额，不必按科目逐个查明细账。
 * `ledger_balance` 给区间（`from_period_code` + `period_code`）时，
   **期初 = 起始期自己的期初**（= 上一期期末），与单期查询同一口径；
-  可按 `subject_ids` / `keyword` 过滤并用 `page` / `page_size` 翻页。
+  可按 `subject_ids` / `keyword` / `code_prefix` / `code_prefixes`（如 `['1001','1002','1012']`
+  一次查全货币资金）过滤并用 `page` / `page_size` 翻页；传 `book_ids` 可逐本查多账套余额
+  （须传共同 `period_code`，结果在 `books[]`，**不给跨账套合计**）。
   传 `group_by_period=true` 可一次拿到窗口内**每一期**的期初/借方/贷方/期末
   （`period_rows`），数字与单独查那一期逐字一致；期数与科目数有上限，
   超出回 `bad_request`。
+* `find_subjects` 也支持不传 `book_id` 跨全部活跃账套查找科目，传 `include_balance=true`
+  可一次附带每个命中科目的最新期末余额与借贷方向。
 
 ## 资金卡：一个普通账户或一张跨账套卡
 
@@ -427,6 +440,7 @@ def register_tools(server: MCPServer) -> None:
     if getattr(server, "_cwq_tools_registered", False):
         return
     navigation.register(server)
+    search.register(server)
     detail.register(server)
     analysis.register(server)
     sharedcard.register(server)
@@ -434,6 +448,8 @@ def register_tools(server: MCPServer) -> None:
     proposals.register(server)
     # 报表模板工具（**直接改业务数据**、不需要二次审批；见 ``tools/reports.py``）。
     reports.register(server)
+    # 场景化 Prompts（把高频口语提问固化成标准查账剧本；见 ``app/mcp/prompts.py``）。
+    prompts.register(server)
     try:
         server._cwq_tools_registered = True
     except AttributeError:  # pragma: no cover - 防御

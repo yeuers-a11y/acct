@@ -54,6 +54,7 @@ from app.models import (Entry, Period, ReportCell, ReportCol, ReportRow,
 #: 两边各有一条账面线（普通账户走宿主明细账，共享卡走插件）；
 #: 共享卡另有一条「流水 ↔ 凭证的关联」（人工核对组，一对多/多对多）。
 QUERY_TOOLS = {
+    "global_search",
     "list_books",
     "list_periods",
     "find_subjects",

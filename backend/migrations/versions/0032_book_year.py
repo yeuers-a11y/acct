@@ -134,7 +134,12 @@ def _migrate_data() -> None:
     try:
         from app.models import Book
 
-        for book in list(db.scalars(select(Book)).all()):
+        # 只显式取 0032 这一刻一定存在的三列（理由见下方 ``book_year`` 的注释：
+        # 整表 ``select(Book)`` 会把之后迁移才加的列如 ``0068_book_aliases`` 带进去，
+        # 在重放迁移链时触发 UndefinedColumn）。
+        for book in list(db.execute(
+            select(Book.id, Book.start_year, Book.subject_code_rule)
+        ).all()):
             _migrate_book(db, book)
         db.commit()
     finally:

@@ -24,8 +24,9 @@
 """
 from __future__ import annotations
 
+import re
 from datetime import date, datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Optional
 
 from sqlalchemy import select
@@ -334,18 +335,72 @@ def subject_dict(subject: Subject, *, parent_code: Optional[str] = None) -> dict
     }
 
 
-def match_keyword(subject: Subject, keyword: str) -> bool:
-    """科目名的模糊匹配。
+#: 自动识别「像金额」的自由文本：允许可选正负号、可选千分位逗号、最多两位小数、
+#: 可选末尾「元/块」。刻意排除前导零编号（如 037569）与超长数字串（如 16 位卡号/发票号）。
+_LOOSE_AMOUNT_RE = re.compile(
+    r"^[+-]?(?:0|[1-9]\d{0,10}|[1-9]\d{0,2}(?:,\d{3}){1,3})(?:\.\d{1,2})?(?:元|块)?$"
+)
 
-    匹配 **编码 + 名称**，大小写不敏感。真实账套的科目名可能是
-    「房屋租赁费」「租金」「租赁费」 variously，agent 只会给一个词。
+
+def split_keywords(keyword: Optional[str], *, max_tokens: int = 8) -> list[str]:
+    """把自由关键词按空白拆成多个 AND 词元（兼容全角空格，去重保序）。
+
+    单个词返回 ``[词]``，与旧行为逐字一致；多词（如 ``"张三 租金"``）拆成
+    ``["张三", "租金"]``，避免用户顺手敲空格导致 ``ILIKE '%张三 租金%'`` 查出 0 条。
     """
     if not keyword:
+        return []
+    cleaned = str(keyword).replace("\u3000", " ").strip()
+    if not cleaned:
+        return []
+    tokens: list[str] = []
+    seen: set[str] = set()
+    for part in cleaned.split():
+        folded = part.casefold()
+        if folded in seen:
+            continue
+        seen.add(folded)
+        tokens.append(part)
+        if len(tokens) >= max_tokens:
+            break
+    return tokens
+
+
+def parse_loose_amount(value: Optional[str]) -> Optional[Decimal]:
+    """判断一段自由文本是否像金额（如 ``"12800"`` / ``"12,800.50"`` / ``"3260元"``）。
+
+    用于 ``global_search``：用户只丢一个数字时，自动同时按金额反查；
+    刻意排除前导零串（``037569``）与 12 位以上整数（银行卡号/发票号），
+    避免把编号误当金额。
+    """
+    if value is None:
+        return None
+    raw = str(value).replace("\u3000", " ").strip()
+    if not raw or not _LOOSE_AMOUNT_RE.match(raw):
+        return None
+    stripped = raw.rstrip("元块").replace(",", "")
+    try:
+        dec = Decimal(stripped)
+    except InvalidOperation:
+        return None
+    if dec == 0:
+        return None
+    return dec
+
+
+def match_keyword(subject: Subject, keyword: str) -> bool:
+    """科目名的模糊匹配（支持空格分隔的多词 AND 匹配）。
+
+    匹配 **编码 + 名称**，大小写不敏感。真实账套的科目名可能是
+    「房屋租赁费」「租金」「租赁费」；用户也可能输入 ``"管理 租金"``，
+    多词拆成 AND，每个词命中编码或名称任一即可。
+    """
+    tokens = split_keywords(keyword)
+    if not tokens:
         return True
-    kw = keyword.strip().lower()
-    if not kw:
-        return True
-    return kw in (subject.name or "").lower() or kw in (subject.code or "").lower()
+    name_cf = (subject.name or "").casefold()
+    code_cf = (subject.code or "").casefold()
+    return all((t.casefold() in name_cf or t.casefold() in code_cf) for t in tokens)
 
 
 def build_income_lookup(db: Session, book_id: int):
@@ -461,5 +516,6 @@ __all__ = [
     "current_period", "find_period_by_code", "is_cash_code",
     "iso", "known_years", "latest_closed_period", "match_keyword",
     "money_str", "money_value", "months_between", "orient", "parse_date",
-    "parse_year", "period_dict", "resolve_year", "subject_dict",
+    "parse_loose_amount", "parse_year", "period_dict", "resolve_year",
+    "split_keywords", "subject_dict",
 ]

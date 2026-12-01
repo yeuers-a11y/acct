@@ -75,6 +75,7 @@ def test_真实客户端能握手并拿到完整工具清单(token, book):
     # 工具清单：14 个查询 + 3 个提案 + 2 个报表 + 2 个对账关联，一个不多一个不少，每个都有参数 schema
     names = {t.name for t in tools.tools}
     assert names == {
+        "global_search",
         "list_books", "list_periods", "find_subjects", "search_vouchers",
         "ledger_balance", "monthly_detail",
         "get_fund_line", "income_expense_trend", "render_report", "accounting_context",

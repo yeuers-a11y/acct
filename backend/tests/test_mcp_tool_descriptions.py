@@ -28,12 +28,13 @@ import asyncio
 import pytest
 
 from app.mcp.server import mcp_server
-from app.mcp.tools import analysis, detail, navigation, proposals, reports, sharedcard
+from app.mcp.tools import analysis, detail, navigation, proposals, reports, search, sharedcard
 from app.mcp.tools.base import AGENT_ANSWER_GUIDE, add_readonly_tool
 
 
-#: 计划里的工具清单（14 个查询 + 3 个提案 + 2 个报表 + 2 个对账关联；与 ``test_mcp_guardrails.py`` 一致）。
+#: 计划里的工具清单（15 个查询 + 3 个提案 + 2 个报表 + 2 个对账关联；与 ``test_mcp_guardrails.py`` 一致）。
 EXPECTED_TOOLS = {
+    "global_search",
     "list_books", "list_periods", "find_subjects", "search_vouchers",
     "ledger_balance", "monthly_detail",
     "get_fund_line", "income_expense_trend", "render_report",
@@ -99,7 +100,7 @@ def _all_tools() -> list:
 def _tool_functions() -> dict:
     """工具名 → 工具函数（``fn.__doc__`` 就是它对外的说明来源）。"""
     found: dict = {}
-    for module in (navigation, detail, analysis, sharedcard, proposals, reports):
+    for module in (navigation, search, detail, analysis, sharedcard, proposals, reports):
         for attr in dir(module):
             obj = getattr(module, attr)
             name = getattr(obj, "__name__", "")
