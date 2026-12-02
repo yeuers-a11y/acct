@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 from app.mcp.asgi import MCP_PATH, principal_from_request
+from app.mcp.artifacts import is_trusted_base
 from app.mcp.auth import McpPrincipal
 from app.mcp.errors import (
     McpAuthError,
@@ -30,6 +31,6 @@ from app.mcp.server import build_app, mcp_server
 __all__ = [
     "MCP_PATH", "McpAuthError", "McpBadRequest", "McpError",
     "McpForbiddenError", "McpInternalError", "McpNotFoundError",
-    "McpPrincipal", "McpRateLimited", "build_app", "mcp_server",
-    "principal_from_request",
+    "McpPrincipal", "McpRateLimited", "build_app", "is_trusted_base",
+    "mcp_server", "principal_from_request",
 ]

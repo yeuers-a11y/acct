@@ -8068,7 +8068,7 @@ tick 不来，任务不被领取，**所有定时任务静默停摆**——而�
 
 完整契约见 [MCP 受控写入方案](docs/MCP受控写入方案_20261114.md)。首期只支持新增/修改未记账凭证，单账套一个会计年度（可跨月；给单月则只覆盖那一期）、500 个动作/5000 条分录、30 分钟有效。新增 `propose_voucher_changes`、`get_change_proposal`（第二阶段再加 `propose_accounting_changes`）；原查询工具保持只读事务，查询明细附带共享 `version_token`，修改提案必须提交所读版本。
 
-- `McpToken.can_propose_changes` 与 `can_propose_accounting_changes` **默认 true**（2026-11-14 定的：不再按密钥开关，界面上也没有这两个开关；迁移 0059 把既有行一并补成全开）。全局 `MCP_WRITE_PROPOSALS_ENABLED`（首期）与 `MCP_ACCOUNTING_PROPOSALS_ENABLED`（第二阶段）各自控制一档，可信站点 `MCP_REVIEW_BASE_URL` 控制回跳地址；账套授权仍唯一来自 `sys_user_book`，没有令牌自己的账套范围。提案权限不等于执行业务修改权限。
+- `McpToken.can_propose_changes` 与 `can_propose_accounting_changes` **默认 true**（2026-11-14 定的：不再按密钥开关，界面上也没有这两个开关；迁移 0059 把既有行一并补成全开）。全局 `MCP_WRITE_PROPOSALS_ENABLED`（首期）与 `MCP_ACCOUNTING_PROPOSALS_ENABLED`（第二阶段）各自控制一档，可信站点 `MCP_REVIEW_BASE_URL` 控制回跳地址；账套授权仍唯一来自 `sys_user_book`，没有令牌自己的账套范围（唯一的例外见下面「查询专用账号」—— 它按**全集**现算，同样不带账套范围列）。提案权限不等于执行业务修改权限。
 - 提案在独立会话中保存规范化操作、后端读取的前值/拟保存值、依赖版本、摘要及审计；绝不先创建业务草稿。一次性链接只定位提案，不能代替登录和授权；确认前可反复查看，终态不能再次执行。
 - 提案的金额入参**字符串与数字都收**，且**走同一份归一**（`accounting/util.py::amount_text`），服务端一律归一成两位小数的字符串（`ProposalEntryIn.amount`）。**为什么两种都要、且要一样**：客户端会把「能解析成数字的字符串」自动转成 JSON 数字 —— 写 `"12.78"` 到服务端就是 float `12.78`；只认字符串的话，任何金额都会在类型校验那一步被拒（写成纯数字串会被转走，写成非数字串过不了格式校验，两条路互相封死），**这条通道对金额而言是死的**。而写哪种写法**不由调用方决定**（是客户端改写的），所以两种写法必须待遇相同：字符串 `"1200"` 与数字 `1200` 都收成 `"1200.00"`，超量级两者一起拒。**落不到两位小数**（12.678）、空串、空值、布尔、NaN 一律拒 —— 悄悄四舍五入就是悄悄改账；金额绝对值超过 9999999999999.99 元也拒（float 到那里已分不清「分」，见上文「精度边界」；线画在这里是为了让两种写法同生共死，超出请拆成多笔）。**收窄提示**：字符串入参原先允许到 18 位整数，现与数字形态同限在这条线上。
 - 提案的**幂等键**入参同样**收字符串或数字**（`mcp/tools/proposals.py::IdempotencyKey`）—— 同一个客户端的同一个转法，纯数字的键（时间戳、计数）到了服务端就是 int；若这里只认字符串，那把键会被拒，而 agent 改不掉（它写的本来就是数字）。归一成字符串后，同一把键的两种写法**查到同一行**（摘要只覆盖载荷内容，不参与算键），重试仍返回同一张提案。长度仍由领域层那份 `ProposalIn` 兜着（1~128 字符）—— 联合类型上挂不了 `min_length`（pydantic 会拿 `len(int)` 去比，抛的是 TypeError 而不是 ValidationError，SDK 那层接不住）。
@@ -8108,6 +8108,21 @@ tick 不来，任务不被领取，**所有定时任务静默停摆**——而�
 - **结构指纹（乐观并发）**：读完结构拿到 `structure_digest`，提交改动时带上它，服务端逐张表比对 —— 对不上说明「你读完之后有人改过这张表」，整批拒绝，不盖掉人家的改动。
 - **「公式里的一项变成 0」必须报出来**：删行/删列时指向它的引用按 0 处理（审计 P1-13：以前是**静默指向相邻的行**，报表照常渲染出一个错的数字）。改写器只给改完的字符串，不说哪几处被动过 —— 服务层把**被牵走的引用逐格列出来**（改前改后的公式），MCP 回执与 `notes[]` 都带着它。**这一项变 0 是静默的**，不报出来用户就会以为合计没变。
 - **不幂等**：这个工具没有幂等键（与提案那套不同），同一批动作提交两次会改两次 —— 工具说明里写明了「拿不准就先读一次，改完再读一次核对」。
+
+
+#### 2026-12-02：查询专用账号 —— 看得见全部账套，只能读
+
+用户要的是「给领导发一枚 MCP 密钥，在手机上查账目」：**能访问全部账套（含以后新建的、不需任何设置），且只读**。做法是**账号级**的一条新角色，不是令牌上的新字段。
+
+- **可见性仍然只有一个查询实现**（`mcp/auth.py::_book_rows`）：普通用户走 `sys_user_book`；`sys_user.is_readonly_all_books=TRUE` 的账号走**全集**（`select(Book)`），角色恒为 `VIEWER`。**「全集」是现算的，不是枚举清单** —— 枚举式清单与授权表会形成两套口径、迟早对不上，而漏掉的那一本恰好就是「新建的账套」。所以新建账套**零钩子**即可见。
+- **只读是两道闸，不是一道**：
+  - **账号类型**（`mcp/auth.py::_require_current_token_row`）：三条写路径 —— 提案、账务动作、报表改动与共享卡关联 —— 共用的那道 fail-closed **前置筛**。标记在就写不了，**与令牌能力位、授权表长什么样都无关**。这是「只读」的**主判据**：它不依赖别的状态，所以「标记被搬到已有 OWNER 授权行的账号上」这种破功也堵得住。报表改动尤其险 —— 它**根本不看能力位**（`require_write_capability` 只校验令牌时效），认的是授权表里那行 OWNER。
+  - **授权表零行**（结构保证）：查询账号在 `sys_user_book` 里**一行都没有**，而**提案、账务动作、报表改动**这三条写路径都**自己**查这张表、查不到就 403。MCP 侧放行读时给的是一条**内存里合成**的 `UserBook`（不落库），写路径拿不到它。**共享卡关联/撤销是例外** —— 它走的是另一张授权表（`sharedcard_access`），全程不查 `UserBook`，挡它的**只有**上面那道账号类型闸；别照着「零行」去推断它也挡得住。
+- **三道加固**（否则「零行」会被绕开）：令牌能力位 `can_propose_changes` / `can_propose_accounting_changes` 对这类账号一律**关**（轮换也不带回）；`api/system.py::_apply_links` 拒绝对它做账套授权（传**空**列表不算授权 —— 那是「撤光」，本来就没有可撤的）；`api/books.py::create_book` 拒绝它建账（建账的人自动是 OWNER，那等于给自己插了一行授权）。
+- **共享卡读不到**：共享卡走的是**另一张授权表**（`sharedcard_access`）与 `ctx._scope` 的 `UserBook` 子查询 —— 查询账号两样都没有，所以共享卡对它 404。要让领导看共享卡流水得单独授权，那是插件侧的另一个决定，本轮不做。
+- **入口**：`POST /api/system/mcp-tokens/query`（管理员 + 近期二次验证），**一步**建账号并签发密钥；明文只回一次，响应里带 `mcp_url`、可直接粘给手机端 agent 的接入说明，以及 `revoke_hint`（**两个收回阀门**，以及各自要不要二次验证：吊销不要 —— 它是紧急时能立刻用的安全阀；停用账号要）。账号口令随机生成且不外传 —— 它的用途是持密钥，不是登录网页。
+- **站点根地址要可信**：接入说明里带着**永不过期的明文令牌**，基址不可信 = 令牌被发到别人家。所以拼地址的那把尺子（`mcp/artifacts.py::is_trusted_base`）与审核链接、大结果链接是**同一份** —— 只认 HTTPS 或本机明文 HTTP。签发查询密钥时**只认配置项** `MCP_REVIEW_BASE_URL`，**不拿请求的 base_url 兜底**：后者出自 `Host` 头，而 `is_trusted_base` 只验协议不验主机名，伪造一下就能把令牌发到攻击者的地址上。没配或不可信 ⇒ **不发这枚密钥**，且这件事发生在任何写库之前。
+- **撤销**沿用既有吊销端点；停用账号则密钥立即失效。**删除账号**同样可行（令牌随外键 CASCADE 一起消失），且它没有授权行 ⇒ 不会连带触发账套清理。
 
 
 #### 为什么走主应用内模块
@@ -8307,7 +8322,7 @@ id。撞外键时审计 INSERT 整条写不进去，**最该留痕的失败路�
 
 生产端点 `https://acct.xins.live/api/mcp` 首次开通时已通过端到端验收：`initialize` → `notifications/initialized`（202）→ `tools/list`（当时为十个工具）→ `list_books` / `list_periods` 真实取数。当前代码注册 22 个工具，不能把首次验收时的数量当成现行工具清单。
 
-- **后端不用配**：`MCP_ENABLED` 默认 true，迁移 `0034_mcp_token` 已应用，生产 `.env` **一条 `MCP_*` 都没有**，全走默认。`MCP_ALLOWED_HOSTS` 留空 = 传输层不校验 Host 头（令牌闸门仍在；开这层防护要设 `acct.xins.live,acct.xins.live:*` 并重启 `cwq-api`，配错的表现是请求被挡在传输层 400/421，**不是** 401）。**报表模板的写路径默认也是关的**（`MCP_REPORT_WRITES_ENABLED` 默认 false）—— 要在生产放开，得在 `.env` 里显式写 `MCP_REPORT_WRITES_ENABLED=true` 并重启 `cwq-api`；不写就是只读（工具在清单里，调用会被回一条结构化的 forbidden，一个字都不改）。
+- **后端不用配**：`MCP_ENABLED` 默认 true，迁移 `0034_mcp_token` 已应用。生产 `.env` **后来按需加过三项**（2026-11-15，§11.15）：`MCP_WRITE_PROPOSALS_ENABLED=true`、`MCP_ACCOUNTING_PROPOSALS_ENABLED=true`、`MCP_REVIEW_BASE_URL=https://acct.xins.live`，其余仍走默认。`MCP_ALLOWED_HOSTS` 留空 = 传输层不校验 Host 头（令牌闸门仍在；开这层防护要设 `acct.xins.live,acct.xins.live:*` 并重启 `cwq-api`，配错的表现是请求被挡在传输层 400/421，**不是** 401）。**报表模板的写路径默认也是关的**（`MCP_REPORT_WRITES_ENABLED` 默认 false）—— 要在生产放开，得在 `.env` 里显式写 `MCP_REPORT_WRITES_ENABLED=true` 并重启 `cwq-api`；不写就是只读（工具在清单里，调用会被回一条结构化的 forbidden，一个字都不改）。
 - **nginx 块必须手工同步到宝塔 vhost**：生产站点是宝塔管理的 `/www/server/panel/vhost/nginx/acct.xins.live.conf`，**发布脚本不碰它** —— 仓库里 `deploy/nginx/cwq.conf` 那份是 `/opt/cwq` 布局用的，`deploy/nginx/acct.xins.live.conf` 才是生产形态的模板。同步时**不要照抄 `cwq.conf` 里的 `include /etc/nginx/cwq-include/cwq-rl-api*.conf;`**：那个目录只在 `/opt/cwq` 维护机布局下存在，生产没有，照抄过去 `nginx -t` 直接失败（§11.7.6 同一个坑的另一面）。生产当前生效的是手工插入的同名块，备份在 `acct.xins.live.conf.bak.20261022-093056-pre-mcp`。
 - **令牌落在只读专用账号上**：账号 `mcp_agent`（id=6，口令随机生成、从不使用）只授权账套 3「物业」一个，角色 `VIEWER`（`sys_user_book` 的角色白名单是 `OWNER` / `ACCOUNTANT` / `VIEWER`，**只有 `VIEWER` 是只读**）。令牌明文只在签发那一次响应里返回一次，服务器侧落在 `/root/cwq-mcp-token.txt`（600，root only），本机落在 `~/.cwq/mcp-token.txt` 与 `~/.cwq/mcp-client-config.json`（均 600，后者可直接贴进 MCP client）。
 - **改完怎么验**：`/root/cwq-mcp-verify.py`（700）跑一遍完整握手 + 真实工具调用，走**公网 URL** —— 它同时验了三件事：令牌有效、nginx 的 SSE 没被缓冲（`initialize` 回包是 `text/event-stream`）、账套授权范围只有那一个账套。

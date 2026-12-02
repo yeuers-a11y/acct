@@ -95,6 +95,9 @@ def _serialize(u: SysUser, links: dict[int, str]) -> dict:
     return {
         "id": u.id, "username": u.username, "real_name": u.real_name,
         "active": u.active, "is_admin": u.is_admin,
+        # 「查询专用账号」：看得见全部账套、只能读。它在授权表里**没有行**，
+        # 所以 books 是空的 —— 界面上要靠这一列才认得出它不是「漏授权的人」。
+        "readonly_all_books": bool(u.is_readonly_all_books),
         "books": [{"book_id": bid, "role": role} for bid, role in sorted(links.items())],
         # 锁定状态。**一次算全**（core/lockout.py::lock_summary）——
         # 免得前端自己拿 locked_until 去和浏览器时钟比，那又是一次口径
@@ -273,6 +276,21 @@ class UserPatch(BaseModel):
 
 
 def _apply_links(db: Session, user: SysUser, books: list[BookLinkIn]) -> None:
+    # **「查询专用账号」不能被授权账套。**
+    #
+    # 它的只读有两道闸：标记本身（三道写闸门共用的那道前置筛）与
+    # **授权表零行**（每条写路径自己查这张表、查不到就 403）。第二道是
+    # 容易被绕开的那道 —— 令牌能力位默认开着，往授权表里插一行 OWNER，
+    # 就等于给它开了写权限。
+    #
+    # 所以这一道必须堵死：管理员在用户管理页给它保存一次账套授权，
+    # 「只读查询账号」就变成了能写的账号。
+    #
+    # **只挡「真的要授权」**（列表非空）：传空列表是「撤光」的意思，而它本来
+    # 一行都没有 ⇒ 撤光是个空操作，不该把管理员改个姓名也挡在门外。
+    if user.is_readonly_all_books and books:
+        raise HTTPException(
+            400, "查询专用账号不能授权账套：它的可见范围是全部账套、只能读")
     # 入参现在是带类型的 ``BookLinkIn``（见上面那段），``book_id`` 缺失会
     # 在入口被 pydantic 拦成 422，不再有 KeyError → 500 的路。
     # 这里仍保留 ``.get`` 的写法：role 的合法性由 _check_roles 统一管，

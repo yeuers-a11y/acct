@@ -1016,6 +1016,7 @@ def test_head_是本文件认识的那一版():
         "0066_mcp_hot_path_indexes",          # MCP 高频只读路径复合索引（voucher / subject / bank_statement / row）
         "0067_sharedcard_visible_to_all",     # 共享卡：卡表加「所有人可见」开关（默认关闭）
         "0068_book_aliases",                  # 账套简称/别称：book.aliases（MCP 与账套清单按俗称定位）
+        "0069_readonly_all_books",            # 全局只读查询账号：sys_user.is_readonly_all_books
     }, (
         f"head 变成了 {head_revision()!r} —— 迁移链是不是被改动了？"
         "（新增 revision 的话，把新 head 登记进上面那个集合）")

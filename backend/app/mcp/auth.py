@@ -12,6 +12,13 @@
 都重新查 ``UserBook`` 与 ``sys_user``，**不做跨请求缓存**（与
 ``core/deps.py`` 的 ``_link_or_403`` 同一个原则）。
 
+**唯一的例外：「全局只读查询账号」**（``sys_user.is_readonly_all_books``，
+2026-12-02 加的）。它可见**全部**账套 —— 包括以后新建的、不需任何设置；
+可见性在 :func:`_book_rows` 里按**全集**现算，**不写授权行、不建钩子**。
+可见性仍然只有**一个查询实现**，只是那一行的来源不同（不是授权表，是全集）。
+它**只能读**：三条写路径共用的那道 fail-closed 前置筛
+（:func:`_require_current_token_row`）按**账号类型**就拒了。
+
 **默认只读。** 写入只有三条路：待审提案（``can_propose_*``）；被显式放开的
 **报表模板改动**（``require_write_capability`` —— 全局开关 + 令牌是本人当前
 那枚 + 账套 OWNER，见 ``app/mcp/tools/reports.py``）；以及被显式放开的
@@ -52,6 +59,17 @@ TOKEN_PREFIX = "mcp_"
 #: 未授权时统一回这句。**不区分「不存在」「已吊销」「已过宽限期」「用户被
 #: 停用」** —— 能区分的接口就是令牌状态的探测器。
 UNAUTHORIZED_MESSAGE = "MCP 令牌无效或已失效"
+
+#: 「全局只读查询账号」在**每一个**账套上的角色。取 ``VIEWER`` 而不是别的值，
+#: 是为了让「它在任何账套上都不具写权限」这件事**用同一套既有语义表达**
+#: （``core/deps.py::is_read_only`` 的白名单语义），而不是新造一个概念。
+#:
+#: **它只出现在「看得见哪些账套」的答案里**，不参与任何写入判定 ——
+#: 写入那几处各自查 ``UserBook`` 行，查不到就 403（见
+#: :func:`require_book_access` 的说明），另外三道写闸门共用的那道
+#: fail-closed 前置筛（:func:`_require_current_token_row`）按**账号类型**
+#: 拒。所以「只读」不靠这个常量保证，靠的是**标记本身**与**授权表零行**。
+READONLY_ALL_BOOKS_ROLE = "VIEWER"
 
 
 def generate_token() -> str:
@@ -270,6 +288,23 @@ def require_book_access(db: Session, principal: McpPrincipal, book_id: int) -> U
 
     **每次调用都查**：不做跨请求缓存 —— 用户被撤授权后，agent 下一次调用
     就必须被挡住，不重启、不换令牌。
+
+    **全局只读查询账号没有 ``UserBook`` 行**（它在授权表里一行都没有 ——
+    它的可见范围是「全集」，不靠行来表达）。所以这里给它返回一条
+    **合成的、不落库的** ``UserBook``：``role=VIEWER``、``archived=False``。
+
+    **为什么合成一条而不是返回 ``None``**：调用方要拿 ``link.role`` 与
+    ``link.archived``（如 ``mcp_proposals.py`` 的提案回读），返回 ``None``
+    会让它们各自去判「有没有行」—— 同一件事两处写法。对调用方来说，
+    「这个主体在这个账套上是 VIEWER、没归档」就是全部事实。
+
+    **合成行不会变成写入的通行证**：提案、账务动作、报表改动这三条写路径
+    都**自己**查 ``UserBook``（提案 ``accounting/mcp_proposals.py``、
+    账务动作 ``accounting/mcp_actions.py``、报表改动 ``reports/design.py``），
+    查不到就 403 —— 那三条拿不到本函数合成的东西。共享卡关联/撤销不走这张
+    表（它走 ``sharedcard_access``），所以只靠「零行」挡不住它；挡它的是
+    :func:`_require_current_token_row` 那道按**账号类型**拒的前置筛。
+    「只读」两道闸，都不依赖本函数放不放行。
     """
     link = db.scalar(
         select(UserBook).where(
@@ -278,8 +313,26 @@ def require_book_access(db: Session, principal: McpPrincipal, book_id: int) -> U
         )
     )
     if link is None:
+        if is_readonly_all_books(db, principal.user_id):
+            book = db.get(Book, book_id)
+            if book is None:
+                from app.mcp.errors import McpNotFoundError
+
+                raise McpNotFoundError("账套不存在")
+            return _synthetic_readonly_link(principal.user_id, book_id)
         raise McpForbiddenError("没有该账套的访问权限")
     return link
+
+
+def _synthetic_readonly_link(user_id: int, book_id: int) -> UserBook:
+    """给「全局只读查询账号」造一条**只存在于内存里**的授权行。
+
+    **不落库**（不进 session、不 flush）—— 它只用于回答「这个主体在这个
+    账套上是什么角色」，不是一次授权。授权表里始终没有这一行，
+    所以任何依赖「授权表里有没有这行」的写入口都会挡住它。
+    """
+    return UserBook(user_id=user_id, book_id=book_id,
+                    role=READONLY_ALL_BOOKS_ROLE, archived=False)
 
 
 def require_book(db: Session, principal: McpPrincipal, book_id: int) -> Book:
@@ -293,6 +346,14 @@ def require_book(db: Session, principal: McpPrincipal, book_id: int) -> Book:
         )
     ).first()
     if pair is None:
+        # 全局只读查询账号在授权表里没有行，但看得见所有账套。
+        if is_readonly_all_books(db, principal.user_id):
+            book = db.get(Book, book_id)
+            if book is None:
+                from app.mcp.errors import McpNotFoundError
+
+                raise McpNotFoundError("账套不存在")
+            return book
         raise McpForbiddenError("没有该账套的访问权限")
     _link, book = pair
     if book is None:
@@ -318,7 +379,21 @@ def _book_rows(db: Session, user_id: int) -> list[tuple[Book, str]]:
     「这个人能看哪些账套」这个问题只允许有一个查询实现 ——
     令牌签发时回给管理员看的那份、个人资料页回给本人看的那份、
     MCP 工具运行时判权限用的那一份，必须是同一套口径。
+
+    **全局只读查询账号是唯一的例外分支**（``sys_user.is_readonly_all_books``）：
+    它的可见账套是**全集**，角色恒为 VIEWER。放在这里而不是散在调用点，
+    是为了守住「一个查询实现」这条 —— 分支一散，「谁能看哪些账套」就又变成
+    了几份写法，而那次不一致是最难查的形态。
+
+    **为什么全集而不是一张枚举清单**：枚举清单会和授权表形成两套口径，
+    迟早对不上（``app/models/mcp.py`` 文件头论证过并否决掉的形状）。全集
+    没有第二份清单可以跟它对账，也就没有对不上的可能。
     """
+    if is_readonly_all_books(db, user_id):
+        books = db.scalars(
+            select(Book).order_by(Book.company_name, Book.name)
+        ).all()
+        return [(book, READONLY_ALL_BOOKS_ROLE) for book in books]
     rows = db.execute(
         select(Book, UserBook.role)
         .join(UserBook, UserBook.book_id == Book.id)
@@ -326,6 +401,20 @@ def _book_rows(db: Session, user_id: int) -> list[tuple[Book, str]]:
         .order_by(UserBook.sort_order.asc().nulls_last(), Book.company_name, Book.name)
     ).all()
     return [(book, role) for book, role in rows]
+
+
+def is_readonly_all_books(db: Session, user_id: int) -> bool:
+    """这个账号是不是「全局只读查询账号」。
+
+    **每次都查库，不缓存** —— 与本模块其余判据同一纪律（改密/停用/撤授权
+    必须立刻生效）。这一列改成 FALSE 的下一次调用就恢复成「按授权表看」。
+
+    **公开出来**，是因为工具层要**按账号类型说不同的话**：查询专用账号看到的
+    是全集，它那句「撤授权后就看不见了」的提示对它是不成立的 ——
+    说错的话，agent 会拿它当结论报给用户。
+    """
+    user = db.get(SysUser, user_id)
+    return bool(user is not None and user.is_readonly_all_books)
 
 
 def books_of_user(db: Session, user_id: int) -> list[dict]:
@@ -414,14 +503,22 @@ def issue_token(db: Session, *, user: SysUser, name: str,
 
     **明文只在这里出现一次** —— 调用方负责把它回给管理员，之后库里只剩
     摘要，谁都拿不回明文。
+
+    **「全局只读查询账号」的令牌一律没有提案能力。** 它在授权表里零行，
+    领域层本来就会拒；但**能力位也要关** —— 两道各管一半：能力位管住
+    「令牌自称能写」（签发响应里那句「可提提案」就是它），领域层管住
+    「真要写时」。
     """
     plain = generate_token()
+    只读账号 = bool(getattr(user, "is_readonly_all_books", False))
     row = McpToken(
         name=name,
         token_hash=token_digest(plain),
         user_id=user.id,
         enabled=True,
         created_by=created_by,
+        can_propose_changes=not 只读账号,
+        can_propose_accounting_changes=not 只读账号,
     )
     db.add(row)
     db.flush()
@@ -456,12 +553,16 @@ def rotate_token(db: Session, row: McpToken, *,
     row.revoked_at = now_utc()
     row.grace_until = now_utc() + timedelta(days=grace_days)
     db.flush()
-    new_row, plain = issue_token(db, user=db.get(SysUser, row.user_id),
+    user = db.get(SysUser, row.user_id)
+    new_row, plain = issue_token(db, user=user,
                                  name=row.name, created_by=created_by)
     # **显式继承**。``getattr`` 的兜底是「列还没落时按关闭处理」—— 提案能力
     # 默认必须是关的，缺列时静默放行才是事故。
-    new_row.can_propose_changes = bool(getattr(row, "can_propose_changes", False))
-    new_row.can_propose_accounting_changes = bool(
+    # **「全局只读查询账号」不带提案能力**：轮换也不能把它带回来。
+    只读账号 = bool(getattr(user, "is_readonly_all_books", False))
+    new_row.can_propose_changes = (not 只读账号) and bool(
+        getattr(row, "can_propose_changes", False))
+    new_row.can_propose_accounting_changes = (not 只读账号) and bool(
         getattr(row, "can_propose_accounting_changes", False))
     db.flush()
     return new_row, plain
@@ -545,6 +646,16 @@ def _require_current_token_row(
     capability_label: Optional[str] = None,
 ) -> McpToken:
     """写/提案前置筛的共同路径：分情况给出可读拒绝原因。"""
+    # **「全局只读查询账号」一律写不了** —— 这一道**不看它有没有授权行**。
+    #
+    # 领域层那道结构保证（查 ``sys_user_book``，查不到就 403）的前提是**零行**；
+    # 标记若被搬到已有 OWNER 行的账号上，那道就形同虚设 —— 尤其报表改动
+    # 这一路**根本不看能力位**（:func:`require_write_capability` 只校验令牌
+    # 时效），它认的是授权表里那行 OWNER。所以这里再钉一道，与行数无关：
+    # 标记本身就是「写不了」的判据，**不依赖授权表长什么样**。
+    if is_readonly_all_books(db, principal.user_id):
+        raise McpForbiddenError(
+            f"该 MCP 密钥绑定的账号是「全局只读查询账号」，不能{subject}")
     row = db.get(McpToken, principal.token_id)
     if row is not None and row.user_id == principal.user_id:
         if not row.enabled:
@@ -702,7 +813,8 @@ __all__ = [
     "McpPrincipal", "TOKEN_PREFIX", "UNAUTHORIZED_MESSAGE", "accessible_books",
     "active_token_count", "books_of_user", "check_rate_limit", "delete_token",
     "delete_user_tokens", "digest_matches", "extract_bearer", "generate_token",
-    "issue_token", "now_utc", "require_accounting_propose_capability",
+    "issue_token", "is_readonly_all_books", "now_utc",
+    "require_accounting_propose_capability",
     "require_book", "require_book_access",
     "require_propose_capability", "require_write_capability",
     "reset_rate_limits", "revoke_token", "revoke_user_tokens", "rotate_token",

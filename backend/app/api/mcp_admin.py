@@ -25,6 +25,7 @@
 """
 from __future__ import annotations
 
+import secrets
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -33,11 +34,14 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.accounting.audit_helper import log
+from app.api.system import USERNAME_PATTERN, USERNAME_SHAPE_NOTE
+from app.core.config import settings
 from app.core.db import get_db
 from app.core.deps import get_current_user, require_admin, require_recent_admin_mfa
-from app.models import McpToken, SysUser
+from app.core.security import hash_password
+from app.models import REAL_NAME_MAX_LENGTH, McpToken, SysUser
 
-from app.mcp import auth as mcp_auth
+from app.mcp import MCP_PATH, auth as mcp_auth, is_trusted_base
 
 router = APIRouter(
     prefix="/api/system/mcp-tokens",
@@ -46,6 +50,10 @@ router = APIRouter(
     # 漏挂 —— 门禁进依赖图之后，FastAPI 在**校验请求体之前**就先求依赖。
     dependencies=[Depends(require_admin)],
 )
+
+#: 查询专用账号的用户名前缀。完整用户名由调用方给（``query_xxx``），
+#: 这只是兜底 —— 账号名要能一眼看出它是干什么的，别混在真人账号里。
+QUERY_USERNAME_PREFIX = "query_"
 
 
 class IssueIn(BaseModel):
@@ -63,9 +71,95 @@ class IssueIn(BaseModel):
         return v
 
 
+class QueryKeyIn(BaseModel):
+    """建「查询专用账号」并给它签发一枚密钥。"""
+
+    #: 密钥的用途标签（一个账号可以有多枚密钥，一个 agent 一枚）。
+    name: str = Field(min_length=1, max_length=64)
+    #: 查询账号的用户名。**留空就自动生成**（``query_xxxxxx``）。
+    username: str = Field(default="", max_length=64)
+    #: 备注（这台密钥是谁在用）。
+    real_name: str = Field(default="", max_length=REAL_NAME_MAX_LENGTH)
+
+    @field_validator("name")
+    @classmethod
+    def _strip(cls, v: str) -> str:
+        v = (v or "").strip()
+        if not v:
+            raise ValueError("令牌用途不能为空")
+        return v
+
+    @field_validator("username")
+    @classmethod
+    def _strip_username(cls, v: str) -> str:
+        v = (v or "").strip()
+        if v and not USERNAME_PATTERN.match(v):
+            raise ValueError(USERNAME_SHAPE_NOTE)
+        return v
+
+
 def _require_admin(user: SysUser) -> None:
     if not user.is_admin:
         raise HTTPException(403, "只有系统管理员可以执行该操作")
+
+
+def _site_base() -> str:
+    """站点根地址（给手机端拼 MCP 接入地址用）。
+
+    **只认配置 ``mcp_review_base_url``**，且必须是 HTTPS 站点根地址（本机
+    localhost 明文除外）—— 判据是共用的那一份
+    （``app.mcp.artifacts.is_trusted_base``，与审核链接、大结果链接同一把
+    尺子）。
+
+    **为什么不拿请求的 base_url 兜底**：这段基址会带着**永不过期的明文
+    令牌**进到响应里，而 ``request.base_url`` 出自 ``Host`` 头 —— 伪造它
+    就能让管理员把令牌粘到攻击者的地址上（``is_trusted_base`` 只验协议、
+    不验主机名，``https://任意主机`` 都算过）。配置值是部署时写死的，
+    没有这个面。
+
+    没配或不可信 ⇒ **不发这枚密钥**（fail-closed，且发生在任何写库之前，
+    不留半个账号）。
+    """
+    base = (settings.mcp_review_base_url or "").strip().rstrip("/")
+    if not base:
+        raise HTTPException(
+            400, "未配置 mcp_review_base_url，无法生成手机端接入地址。"
+                 "请在服务端把它配成站点根地址（如 https://acct.example.com）后重试。")
+    if not is_trusted_base(base):
+        raise HTTPException(
+            400, "配置的 mcp_review_base_url 不是可信的站点根地址"
+                 "（必须 HTTPS，本机 localhost 除外）")
+    return base
+
+
+def _new_query_username(db: Session) -> str:
+    """给查询账号起一个**不会撞**的名字。
+
+    自动生成而不是让管理员先想一个 —— 手机接入通常只做一次，
+    「先起名再走一趟接口」是没必要的仪式感。撞名了就换一个随机尾巴
+    （用户名唯一约束在库里，撞了会直接报错，所以这里先躲开）。
+    """
+    for _ in range(5):
+        candidate = f"{QUERY_USERNAME_PREFIX}{secrets.token_hex(3)}"
+        if db.scalar(select(SysUser).where(SysUser.username == candidate)) is None:
+            return candidate
+    raise HTTPException(400, "自动生成用户名连续撞车，请指定 username")
+
+
+def _config_prompt(base_url: str, token: str) -> str:
+    """手机端 MCP 客户端的接入说明（可直接粘给 agent）。
+
+    形状与前端「复制配置提示词」一致（``frontend/src/views/
+    ExternalExtensionsView.vue``）—— 那段文案本来就在界面上给真人用，
+    这里是它的后端版本，供「没有前端入口」的流程用。
+    """
+    endpoint = f"{base_url.rstrip('/')}{MCP_PATH}"
+    return f"""请帮我把这个加入到你当前的 MCP 配置：
+
+- 名称：finance-data
+- 传输方式：Streamable HTTP
+- URL：{endpoint}
+- 请求头：Authorization: Bearer {token}"""
 
 
 def _token_view(db: Session, row: McpToken, user: Optional[SysUser]) -> dict:
@@ -157,6 +251,91 @@ def issue_token(payload: IssueIn, db: Session = Depends(get_db),
     return view
 
 
+@router.post("/query", status_code=201)
+def issue_query_key(payload: QueryKeyIn,
+                    db: Session = Depends(get_db),
+                    user: SysUser = Depends(get_current_user),
+                    _mfa: SysUser = Depends(require_recent_admin_mfa)):
+    """建一个「查询专用账号」，并给它签发一枚 MCP 密钥。**高危动作**，要求二次验证。
+
+    这个账号的语义：**看得见全部账套（含以后新建的）、写不了任何账套**。
+    给「不参与日常记账、只想看数」的人用 —— 比如领导在手机上查账。
+
+    **为什么单独建账号，而不是给某个真人挂一枚令牌**
+    --------------------------------------------------
+    挂给真人 ⇒ 这枚密钥的可见范围跟着那个人的日常授权变：他今天被收走
+    某个账套，手机上那枚密钥也跟着看不见；他有 OWNER 时，那枚「查询密钥」
+    其实能写。独立账号把「谁在查」与「谁在记」分开。
+
+    **只读不是靠这个端点保证的**
+    --------------------------------
+    查询账号在 ``sys_user_book`` 里**一行都没有** —— 而 MCP 的每条写路径
+    都自己查这张表，查不到就 403（提案、账务动作、报表改动）。加上三道写
+    闸门共用的那道前置筛按**账号类型**就拒，它**结构上**写不了，
+    不是「我们检查了角色所以没写」。
+
+    **站点根地址拿不到可信值就不发这枚密钥**（fail-closed）—— 那段地址
+    里带着**永不过期的明文令牌**，基址不可信等于把令牌发到别人家。
+
+    **明文只在这次响应里出现一次**（与普通签发一样）。响应同时回带手机端
+    的接入说明与收回方式，省得管理员自己拼 URL、也省得事后找不着怎么收。
+    """
+    _require_admin(user)
+    # **先算站点根地址**：它拿不到可信值就不发这枚密钥（fail-closed），
+    # 而这件事必须发生在任何写库之前 —— 不留半个账号下来。
+    base = _site_base()
+    username = payload.username.strip()
+    if username:
+        if db.scalar(select(SysUser).where(SysUser.username == username)) is not None:
+            raise HTTPException(400, f"用户名「{username}」已存在")
+    else:
+        username = _new_query_username(db)
+
+    # **口令随机生成且不返回** —— 这个账号的用途是持 MCP 密钥，不是登录网页。
+    # 给它一个谁也不知道的口令，网页登录这条路就算有人猜到用户名也进不去。
+    account = SysUser(
+        username=username,
+        password_hash=hash_password(secrets.token_urlsafe(24)),
+        real_name=payload.real_name.strip() or username,
+        active=True,
+        is_admin=False,
+        is_readonly_all_books=True,
+    )
+    db.add(account)
+    db.flush()
+    row, plain = mcp_auth.issue_token(
+        db, user=account, name=payload.name, created_by=user.username)
+    log(db, action="CREATE_USER", entity="user", entity_id=account.id,
+        user=user,
+        detail=f"创建查询专用只读账号 {account.username}（可见全部账套、只能读）",
+        after={"username": account.username,
+               "real_name": account.real_name,
+               "readonly_all_books": True})
+    log(db, action="mcp.token.issue", entity="mcp_token", entity_id=row.id,
+        user=user,
+        detail=f"签发查询专用 MCP 密钥「{payload.name}」给账号 {account.username}",
+        after={"name": payload.name, "user_id": account.id})
+    db.commit()
+    db.refresh(row)
+    view = _token_view(db, row, account)
+    # 明文只在这里出现。
+    view["token"] = plain
+    # 这一枚是「查询专用」的：看得见全部账套、只能读。
+    view["readonly_all_books"] = True
+    view["mcp_url"] = f"{base}{MCP_PATH}"
+    view["config_prompt"] = _config_prompt(base, plain)
+    # **这枚密钥不会过期** —— 收回只有两个阀门，都写在这儿，别让管理员
+    # 以为「放着不管也没事」。两者的二次验证要求**不一样**，别写错：
+    # 吊销**不挂**二次验证（它就是紧急时能立刻用的安全阀），停用账号要挂。
+    view["revoke_hint"] = (
+        f"收回这枚密钥：DELETE /api/system/mcp-tokens/{row.id}"
+        f"（吊销这一枚，**不需要**二次验证 —— 紧急时立刻生效）；"
+        f"或停用账号 {username}"
+        f"（PATCH /api/system/users/{account.id}，body {{\"active\": false}}，"
+        f"连它名下其它密钥一起失效，这个**要**二次验证）。")
+    return view
+
+
 @router.delete("")
 def revoke_user_tokens(user_id: int, db: Session = Depends(get_db),
                        user: SysUser = Depends(get_current_user)):
@@ -239,4 +418,4 @@ def rotate_token(token_id: int, db: Session = Depends(get_db),
     return view
 
 
-__all__ = ["IssueIn", "router"]
+__all__ = ["IssueIn", "QueryKeyIn", "router"]

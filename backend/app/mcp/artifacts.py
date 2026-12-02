@@ -62,8 +62,22 @@ def _ttl() -> int:
     return max(0, int(settings.mcp_artifact_ttl_seconds or 0))
 
 
-def _trusted(base: str) -> bool:
-    """只认 HTTPS，或本机明文 HTTP（与审核链接同一条判据）。"""
+def is_trusted_base(base: str) -> bool:
+    """只认 HTTPS，或本机明文 HTTP（与审核链接同一条判据）。
+
+    **公开出来**，是因为「站点根地址」这件事有三处要用：审核链接、
+    MCP 大结果链接、以及管理面拼给手机的 MCP 接入地址。第三处最要紧 ——
+    那段地址里带着**永不过期的明文令牌**，基址不可信等于把令牌发到
+    别人家的地址上。
+
+    判主机用 ``urlsplit`` 而不是前缀匹配 —— 前缀匹配会把
+    ``http://localhost.evil.com`` 当成本机放过去。
+
+    **它只验协议与「是不是本机」，不验主机名是不是本站** ——
+    ``https://任意主机/`` 都算过。所以它只配用来校验**运维自己写的配置值**；
+    拿它去校验**请求里来的**地址等于没设防（伪造 ``Host`` 头就绕过了）。
+    管理面拼手机接入地址那处因此**只认配置**，不拿请求的 base_url 兜底。
+    """
     parts = urlsplit(base)
     host = (parts.hostname or "").lower()
     return bool(host) and (parts.scheme == "https"
@@ -75,14 +89,14 @@ def _link_base(ctx) -> str:
     global _cfg_warned
     base = (settings.mcp_review_base_url or "").strip().rstrip("/")
     if base:
-        return base if _trusted(base) else ""
+        return base if is_trusted_base(base) else ""
     request = None
     try:
         request = ctx.request_context.request if ctx is not None else None
         base = str(request.base_url).rstrip("/") if request is not None else ""
     except Exception:  # pragma: no cover - 测试里的 scope 未必带 server
         return ""
-    if not _trusted(base):
+    if not is_trusted_base(base):
         return ""
     if not _cfg_warned:
         _cfg_warned = True
@@ -244,4 +258,5 @@ def resolve(artifact_id: str) -> Optional[Path]:
     return path
 
 
-__all__ = ["ARTIFACT_URL_PATH", "ID_RE", "maybe_spill", "resolve"]
+__all__ = ["ARTIFACT_URL_PATH", "ID_RE", "is_trusted_base", "maybe_spill",
+           "resolve"]

@@ -37,7 +37,7 @@ from app.accounting.initialization import init_states
 from app.accounting.periods import current_accounting_year
 from app.accounting.years import subjects_of
 from app.api.books import _years_of
-from app.mcp.auth import accessible_books
+from app.mcp.auth import accessible_books, is_readonly_all_books
 from app.mcp.caliber import (CATEGORY_CN, all_periods, clamp_page, clamp_page_size,
                               current_period, find_period_by_code, is_cash_code, iso,
                               known_years, latest_closed_period, match_keyword,
@@ -65,6 +65,7 @@ from app.mcp.tools.base import (
     mcp_tool,
     paging_block,
     require_book,
+    require_book_access,
 )
 from app.models import Period, ReportTemplate, Subject, Voucher
 
@@ -375,8 +376,14 @@ def list_books(
         })
     tc.count(len(items))
     notes = [
-        "只列出当前令牌绑定用户被授权的账套；授权每次调用都重新查，"
-        "用户那边撤授权后，下一次调用就看不到这本账了。",
+        # **按账号类型说不同的话**：查询专用账号看到的本来就是全集，
+        # 拿「撤授权后就看不见了」去解释它，是把一句不成立的话交给 agent ——
+        # 它会拿这句话当结论报给用户。
+        ("这个账号是「全局只读查询账号」：列出的是**全部**账套"
+         "（含以后新建的），它在每一本账上都只能读。"
+         if is_readonly_all_books(db, tc.principal.user_id) else
+         "只列出当前令牌绑定用户被授权的账套；授权每次调用都重新查，"
+         "用户那边撤授权后，下一次调用就看不到这本账了。"),
         "years[] 是该账各年度的结账进度（total 期间总数 / closed 已结账期数 / "
         "carried 是否已全部结完）；init 是当前在记那一年的初始化进度"
         "（subjects_ready 定科目 / openings_ready 录期初）。",
@@ -838,13 +845,11 @@ def accounting_context(ctx: Context, book_id: BookId) -> AccountingContextResult
     ]
     templates = _available_templates(db, book_id)
 
-    from app.models import UserBook
-    link = db.scalar(
-        select(UserBook).where(
-            UserBook.user_id == tc.principal.user_id,
-            UserBook.book_id == book_id,
-        )
-    )
+    # **角色取自同一条查询**（``auth.require_book_access``）：它是「这个主体在
+    # 这个账套上是什么角色」的**唯一**实现。手工查授权表的话，查询专用账号
+    # 拿到的是 None，角色就成了空串 —— 读起来像「没有权限」，而事实是
+    # 「全部账套都能读」。
+    link = require_book_access(db, tc.principal, book_id)
 
     tc.count(current_subject_count)
     return envelope(AccountingContextResult, 

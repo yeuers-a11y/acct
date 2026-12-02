@@ -219,6 +219,16 @@ def create_book(payload: BookIn, user: SysUser = Depends(get_current_user), db: 
     if exists:
         raise HTTPException(400, f"账套「{payload.company_name} · {payload.name}」已存在")
 
+    # **「查询专用账号」不许建账套。**
+    #
+    # 建账的人自动成为这本账的 OWNER —— 而 OWNER 能写。给它建一本自己的
+    # 账，等于往授权表里插一行 OWNER，那道「授权表零行」的结构保证当场失效。
+    #
+    # 它的口令是随机生成、无人知晓的，所以这条路平时走不通；但管理员
+    # 重置口令后它就能登进网页 —— 这一道就是为那个「之后」准备的。
+    if user.is_readonly_all_books:
+        raise HTTPException(403, "查询专用账号不能建账套：它只能读，不能成为任何账套的 OWNER")
+
     # 「删除」是保留名 —— 它是「改名即删账」那条路径的触发词
     # （见 ``accounting/book_deletion.py``）。建账时就不让用它，
     # 这个名字才不会同时是「一本真账的名字」和「删账的信号」。

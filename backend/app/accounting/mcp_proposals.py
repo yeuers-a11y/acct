@@ -29,7 +29,6 @@ from collections import Counter
 from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Annotated, Any, Literal, Optional
-from urllib.parse import urlsplit
 
 from pydantic import (BaseModel, BeforeValidator, ConfigDict, Field,
                       field_validator, model_validator)
@@ -51,6 +50,7 @@ from app.core.deps import is_read_only, normalize_role
 from app.core.idempotency import request_hash
 from app.core.text_clean import scrub_control_chars
 from app.mcp import auth as mcp_auth
+from app.mcp.artifacts import is_trusted_base
 from app.mcp.errors import (McpBadRequest, McpForbiddenError, McpNotFoundError,
                             McpError)
 from app.mcp.params import unwrap_item, unwrap_item_list
@@ -483,19 +483,14 @@ def _review_base() -> str:
     """审核链接的基址。
 
     **只认两样东西**：HTTPS 站点，或者**本机**的明文 HTTP。
-    判主机用 ``urlsplit`` 而不是前缀匹配 —— 前缀匹配会把
-    ``http://localhost.evil.com`` 当成本机放过去，而那是一个别人家的
-    明文站点（审核链接里带着提案号）。
+    判据是共用的那一份（``app.mcp.artifacts.is_trusted_base``）——
+    审核链接、大结果链接、管理面拼给手机的接入地址，三处同一把尺子。
     """
     base = (settings.mcp_review_base_url or "").strip().rstrip("/")
     if not base:
         raise ProposalForbidden(
             "服务端未配置 mcp_review_base_url，无法生成审核链接")
-    parts = urlsplit(base)
-    host = (parts.hostname or "").lower()
-    local = host in ("localhost", "127.0.0.1")
-    if not host or not (parts.scheme == "https"
-                        or (parts.scheme == "http" and local)):
+    if not is_trusted_base(base):
         raise ProposalForbidden(
             "mcp_review_base_url 必须是 HTTPS 站点根地址（本机 localhost 除外）")
     return base
