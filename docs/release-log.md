@@ -12,6 +12,100 @@
 
 ---
 
+## 2026-12-02 · 生产机 43.138.178.174（MCP：查询专用只读账号——看得见全部账套、只能读）`467e1117e5ba`
+
+**上的是什么**：宿主整包，HEAD `467e1117e5ba`（线上被替换的那一版是
+`01707e86619e`）。1 个提交、13 个文件、+991/−35：
+
+| 提交 | 内容 |
+| --- | --- |
+| `467e111` | feat(MCP)：新增「查询专用只读账号」——看得见全部账套、只能读 |
+
+后端：`mcp/auth.py`（可见性按全集现算 + 账号类型那道 fail-closed 前置筛）、
+`mcp/artifacts.py`（`_trusted` 提升为共用的 `is_trusted_base`）、`mcp/__init__.py`、
+`mcp/tools/navigation.py`（`list_books` 的说明按账号类型说话、角色取自
+`require_book_access`）、`api/mcp_admin.py`（新端点 `POST
+/api/system/mcp-tokens/query`）、`api/system.py`（拒绝对查询账号做账套授权）、
+`api/books.py`（拒绝它建账）、`accounting/mcp_proposals.py`（审核链接改用共用判据）、
+`models/system.py`（新列）；迁移链新增 `0069_readonly_all_books`（给 `sys_user` 加
+`is_readonly_all_books`）；前端**逐字未动**（入口仍是 `index-CUBVO_b0.js`）。
+
+**这一趟要解决的事**：给「不参与日常记账、只在手机上查账」的人（如领导）发一枚
+MCP 密钥——能读**全部**账套（含以后新建的、不需任何设置），且**只读**。
+
+### 闸门
+
+| 闸门 | 结果 | 说明 |
+| --- | --- | --- |
+| 后端全量 pytest | **4802 passed / 24 skipped / 0 failed** | `-o addopts="" -n 2`，约 6 分 14 秒 |
+| 前端 `node --test tests/*.test.mjs` | **350 passed / 0 failed** | |
+| 前端 `VITE_BASE=https://cdn.xins.live/ pnpm run build` | **通过** | 入口 `index-CUBVO_b0.js`（与上一版一致） |
+| 文档四闸（regroup / toc / refs / refs 单测） | **通过** | `ARCHITECTURE.md` 重建后逐字未变 |
+| `deploy/tests/test_deploy.sh` 沙箱演练 | **通过 365 / 失败 0** | 发布脚本沙箱演练 |
+| 迁移链自洽（CI `build-artifacts` 那道，**本地补跑**） | **通过** | 空库 `alembic upgrade head` → `0069_readonly_all_books (head)`；新列 `boolean NOT NULL DEFAULT false` |
+| `tools/check-artifact-clean.py` | **通过**（后端 412 / deploy 48 / 前端 352 个成员） | 无 AppleDouble / `.DS_Store` |
+| `sha256sum --check` | 本地 3 个 OK；目标机再校验 3 个 OK | |
+| **GitHub Actions** | **没跑** | 产物在本地出（`dist-artifacts/release-467e1117e5ba/`），GitHub 只做备份存档 |
+| `docker` 那一轮 | **没跑** | 离线环境装不了依赖，与本轮改动无关 |
+
+### 投放与发布
+
+产物本地出（`dist-artifacts/release-467e1117e5ba/`，`COPYFILE_DISABLE=1`），
+五个文件投放 `/root/cwq-release-467e1117e5ba/artifact/`，发布脚本从产物里取
+（`tar -xzf cwq-deploy-467e1117e5ba.tar.gz -C /root/cwq-release-467e1117e5ba/`）。
+四个参数一次给全（`APP_DIR` / `BACKUP_DIR` / `ARTIFACT_DIR` /
+`CWQ_DEPLOY_ALLOW_NONSTANDARD_APP_DIR=1`），`setsid` 脱离 SSH 会话。
+
+| 时刻 | 事件 |
+| --- | --- |
+| 10:55:31 | 产物本地出（`sha=467e1117e5ba`，`commit=467e1117e5ba807…`） |
+| 10:55:52 | 目标机复核三个归档 OK；发布起跑 |
+| 10:56:02 | 数据库已备份（`database-before-migration.sql`）并灌回 |
+| 10:56:04 | `schema 版本：0069_readonly_all_books (head)`（迁移前 `0068_book_aliases`） |
+| 10:56:05 | 启动预检通过；socket 判定四项全过；代码切到 `467e1117e5ba` |
+| 10:56:07 | 静态资源 174 个**全部跳过**（已存在——前端本轮没变）；边缘校正 174 个带 ACAO、0 异常 |
+| 10:56:20 | 前端 `dist -> releases/dist-467e1117e5ba-20261202-105552` |
+| 10:56:24 | `/api/health` 应答；前端在服务且线上跑的就是这一版 |
+| 10:56:27 | 发布后体检全过；**发布完成（退出码 0）**，全程约 35 秒 |
+
+日志 `/root/deploy-467e1117e5ba.log`，退出码 `/root/deploy-467e1117e5ba.exit`（= **0**）。
+
+### 发布后核验（生产，只读）
+
+| 检查 | 结果 |
+| --- | --- |
+| `runtime-config.js` 的 `version` | `467e1117e5ba`（`apiBase=/api`、`assetBase=https://cdn.xins.live/`） |
+| `systemctl is-active cwq-api` / `NRestarts` | `active` / **0** |
+| `curl -fsS http://127.0.0.1:8000/api/health` | `{"ok":true,"service":"cwq-accounting","env":"prod"}` |
+| schema | `0069_readonly_all_books (head)` |
+| `frontend/dist` 指向 | `releases/dist-467e1117e5ba-20261202-105552` |
+| 新端点 `POST /api/system/mcp-tokens/query`（未登录） | **401**（已上线，不是 404——门禁在） |
+| `POST /api/mcp`（无令牌） | **401**（到达源站） |
+| 线上 `app/api/mcp_admin.py` | 含新的拒发逻辑（「未配置 mcp_review_base_url」） |
+| 生产 `.env` 第 53 行 | `MCP_REVIEW_BASE_URL=https://acct.xins.live`（签发手机接入地址的**前提**） |
+| 业务数据 | 25 账套 / 24179 凭证 / 1104 期间 / 52 条授权行 —— 与发布前同量级，无丢失 |
+| `sys_user` | 4 个用户，标记为查询账号的 **0** 个（存量一律不受影响） |
+| 重启后日志 | `journalctl -u cwq-api -p warning --since '10 minutes ago'` **无条目** |
+
+### 已知问题 / 限制
+
+1. **新功能在生产上一次都没真用过**：查询专用账号一个都还没建（0 个）。本轮只验到
+   「端点已上线 + 401 门禁正确 + 代码是新版」，**没有真签发过一枚密钥**，也没在
+   手机上跑过一次查询。首次真签发的人要自己确认 `mcp_url` 与 `config_prompt`
+   里的地址可用。
+2. **共享卡查询账号读不到**（走另一张授权表 `sharedcard_access` 与 `ctx._scope`
+   的子查询），设计如此；要让领导看共享卡流水是插件侧另一个决定，本轮不做。
+3. **站点根地址只认 `MCP_REVIEW_BASE_URL`**（生产已配）：这是刻意收口的——那段地址
+   里嵌着**永不过期的明文令牌**，拿请求的 `Host` 头兜底等于留一个外发面。将来若
+   有人清掉这个配置，签发查询密钥会直接 **400**（不发），而不是给出一个连不上的
+   或被人劫持的地址。
+4. **GitHub Actions 没跑**（产物本地出）；**`docker` 那一轮没跑**（离线装不了依赖）。
+5. 回滚材料在 `.releases/20261202-105552/`（含 `database-before-migration.sql`）。
+   迁移 `0069` 的 downgrade 是 `DROP COLUMN` —— 回滚会**丢掉查询账号的标记值**
+   （账号还在，只是变回普通账号，授权行仍是零行 ⇒ 仍然只读、仍然看不见全部账套）。
+
+---
+
 ## 2026-12-01 · 生产机 43.138.178.174（MCP：跨账套全库检索 + 模糊查询增强 + 内置 Prompts + 账套别名）`01707e86619e`
 
 **上的是什么**：宿主整包，HEAD `01707e86619e`（线上被替换的那一版是
