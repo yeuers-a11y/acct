@@ -56,6 +56,9 @@ const routes = [
       // 周期记账：**从前是插件页**（`/plugin/com.cwq.periodic`），内化之后是
       // 宿主自己的路由。子路径与页面代码都没变，变的只有前缀（`/api/periodic`）。
       { path: 'periodic', name: 'periodic', component: () => import('@/periodic'), meta: { title: '周期记账' } },
+      // 税务申报比对：申报表与账面数对差异，再查申报表之间对不对得上。
+      // 它读的是**这本账**的科目与凭证，所以带 requiresBook。
+      { path: 'tax-declaration', name: 'taxdecl', component: () => import('@/views/tax/TaxDeclarationView.vue'), meta: { title: '税务申报比对', requiresBook: true } },
       { path: 'print-templates', name: 'print-templates', component: () => import('@/views/print/PrintTemplate.vue'), meta: { title: '打印模板', requiresBook: true } },
       { path: 'users', name: 'users', component: () => import('@/views/system/UserAdmin.vue'), meta: { title: '用户与授权', adminOnly: true } },
       // 个人资料：**不占侧栏**，入口在右上角的账号菜单里。

@@ -9,7 +9,7 @@ import {
   Collection, Connection, DataAnalysis, DataBoard, Document, Files, Folder, Grid, List,
   Notebook, Printer, Setting, Sort, Tickets, TrendCharts, Upload, User, Coin,
   CopyDocument,
-  CircleCheck, Lock, Calendar, Bell, Tools,
+  CircleCheck, Lock, Calendar, Bell, Tools, Stamp,
 } from '@element-plus/icons-vue'
 
 /**
@@ -117,6 +117,9 @@ export const NAV = [
       // 周期记账：每月固定支出与跨期摊销。同样逐个授权：没点名的人看不见，
       // 接口也一律 404。
       { name: 'periodic', title: '周期记账', icon: Calendar, requires: 'periodic' },
+      // 税务申报比对：看申报给税局的数与账上差在哪。**不设逐人授权** ——
+      // 它就是这本账的底稿，有这本账的权限就能看。
+      { name: 'taxdecl', title: '税务申报比对', icon: Stamp },
     ],
   },
   {

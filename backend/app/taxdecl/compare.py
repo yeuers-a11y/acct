@@ -1,0 +1,528 @@
+"""申报数 vs 账面数：差异清单与一致性检查。
+
+**这里只出数、不下结论。** 每一行都是「左边一个数、右边一个数、差多少」，
+调不调账、调哪一笔，由会计看清单决定 —— 自动写调账凭证一旦算错，
+错的是账本身。
+
+推荐口径（全部来自用户的明确选择）：
+
+* **各账套分别比对**，不做合计；
+* 账面收入是**不含税**的（申报表的销售额本来也不含税，两边口径天然一致）；
+* 税额出三项：**申报应纳 / 账上计提 / 账上实缴**；实缴不参与差额，
+  它只和计提一起推出**期末未交余额**；
+* **差额 ≠ 0 就算差异**，不设容差；
+* 一致性查三层：同期跨表对齐、单份表内部自洽、年度表与季度表对齐。
+
+**账面数只走 ``LedgerEngine``。** 全系统只有一处算余额（ARCHITECTURE §0），
+这里不另写一套 SQL 求和 —— 那正是「报表和总账对不上」的来源。
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from decimal import Decimal
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.ledger.engine import ZERO, LedgerEngine
+from app.models import Book, Subject
+from app.taxdecl import forms as F
+from app.taxdecl.parser import FiledValue
+
+#: 「应交税费」一级科目。
+TAX_ROOT_CODE = "2221"
+
+#: 应交税费下的**中间明细**，汇总未交税额时要减掉。
+#:
+#: 增值税在这套账里是这样走的：每开一张收入票贷记「应交增值税—销项税额」，
+#: 月末再把这批销项（减进项）转到「未交增值税」。销项税额一路累加，
+#: 只有转出的那一笔才是**本期的应纳税额**。把 222101 整棵算进来，
+#: 计提会变成销项税额之和 —— 几倍于申报数，而且看着完全像真的。
+#:
+#: 减掉它以后，剩下的「未交增值税 / 应交城建税 / 教育费附加……」正好是
+#: 申报表上的那几项，2024 年一季度实测 93.56 + 3.27 = 96.83，与申报一致。
+TAX_VA_DETAIL_CODE = "222101"
+
+#: 账面利润表口径（与内置利润表的科目编码表同源，见 app/seed/builtin_reports.py）。
+#: 年报的「研发费用」「其他收益」两项在小企业会计准则里没有独立编码，
+#: 不参与比对 —— 硬把它们并进管理费用只会造出一行假的差异。
+BOOK_ROWS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
+    ("revenue", "营业收入", ("5001", "5051")),
+    ("cost", "营业成本", ("5401", "5402")),
+    ("tax_surcharge", "税金及附加", ("5403",)),
+    ("selling", "销售费用", ("5601",)),
+    ("admin", "管理费用", ("5602",)),
+    ("finance", "财务费用", ("5603",)),
+    ("invest", "投资收益", ("5111",)),
+    ("non_op_income", "营业外收入", ("5301",)),
+    ("non_op_expense", "营业外支出", ("5711",)),
+)
+
+#: 增值税表的「申报销售额合计」由哪几行相加。
+VAT_SALES_CODES = (
+    "vat.sales.3pct", "vat.sales.5pct", "vat.sales.fixed",
+    "vat.sales.exempt", "vat.sales.export",
+)
+
+#: 增值税的附加税费三项（申报表末段）
+VAT_SURCHARGE_CODES = (
+    "vat.surcharge.city", "vat.surcharge.education", "vat.surcharge.local",
+)
+
+
+# --------------------------------------------------------------------------
+# 输入
+# --------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class Filing:
+    """一份**已归期**的申报表。
+
+    ``quarter`` 为 ``None`` 表示全年（所得税年报）；否则是 1~4。
+    """
+
+    form: str
+    filename: str
+    year: int | None
+    quarter: int | None
+    values: dict[str, FiledValue]
+    warnings: tuple[str, ...] = ()
+
+    def value(self, code: str) -> Decimal | None:
+        """按这张表自己的口径取数（增值税取本期、预缴表取累计、年报取全年）。"""
+        item = self.values.get(code)
+        if item is None:
+            return None
+        if self.form == F.VAT_SME:
+            return item.current
+        if self.form == F.CIT_PREPAY:
+            return item.ytd
+        return item.annual
+
+    def label(self) -> str:
+        return period_label(self.year, self.quarter)
+
+
+def period_label(year: int | None, quarter: int | None) -> str:
+    if year is None:
+        return "属期不明"
+    if quarter is None:
+        return f"{year} 年度"
+    return f"{year} 年第 {quarter} 季度"
+
+
+# --------------------------------------------------------------------------
+# 输出
+# --------------------------------------------------------------------------
+
+#: 分组的展示顺序：先看账，再看表，最后看表内。
+GROUP_ORDER = {
+    "申报与账面": 1,
+    "税额": 2,
+    "申报表之间": 3,
+    "年度与季度": 4,
+    "表内勾稽": 5,
+}
+
+
+@dataclass
+class DiffRow:
+    """一行比对。
+
+    ``left`` 与 ``right`` 的语义随分组而变（账面 vs 申报、申报表 A vs 申报表 B），
+    标签由 ``left_label`` / ``right_label`` 说明，界面照原样显示。
+    """
+
+    group: str
+    year: int | None
+    quarter: int | None
+    item: str
+    left_label: str = ""
+    left: Decimal | None = None
+    right_label: str = ""
+    right: Decimal | None = None
+    note: str = ""
+
+    @property
+    def diff(self) -> Decimal | None:
+        if self.left is None or self.right is None:
+            return None
+        return self.left - self.right
+
+    @property
+    def is_diff(self) -> bool:
+        d = self.diff
+        return d is not None and d != 0
+
+    @property
+    def period(self) -> str:
+        return period_label(self.year, self.quarter)
+
+
+@dataclass
+class CompareResult:
+    book_id: int
+    book_name: str
+    book_start_year: int
+    rows: list[DiffRow] = field(default_factory=list)
+    notices: list[str] = field(default_factory=list)
+
+    @property
+    def diff_count(self) -> int:
+        return sum(1 for r in self.rows if r.is_diff)
+
+
+# --------------------------------------------------------------------------
+# 账面取数
+# --------------------------------------------------------------------------
+
+class _BookView:
+    """一本账在若干区间上的取数，带记忆化。
+
+    一个季度的收入既可能被「增值税 vs 账」用到，也可能被「所得税 vs 账」
+    用到；同一区间只查一次。
+    """
+
+    def __init__(self, db: Session, book: Book) -> None:
+        self.db = db
+        self.book = book
+        # 损益口径排除结转凭证；税务科目走账簿口径（见 tax()）。
+        self.eng = LedgerEngine.for_report(db, book.id, include_unposted=False)
+        self.ledger = LedgerEngine.for_ledger(db, book.id, include_unposted=False)
+        periods = self.eng.periods()
+        self._ord_of = {(p.year, p.month): p.ord for p in periods}
+        self._subs_by_year: dict[int, dict[str, Subject]] = {}
+        self._amounts: dict[tuple, dict[str, Decimal]] = {}
+        self._tax: dict[tuple, dict[str, Decimal]] = {}
+
+    # -- 科目表 --
+
+    def subjects(self, year: int) -> dict[str, Subject]:
+        if year not in self._subs_by_year:
+            rows = self.db.scalars(select(Subject).where(
+                Subject.book_id == self.book.id, Subject.year == year)).all()
+            self._subs_by_year[year] = {s.code: s for s in rows}
+        return self._subs_by_year[year]
+
+    # -- 区间 --
+
+    def range_ords(self, year: int, first_month: int, last_month: int
+                   ) -> tuple[int, int, list[int]] | None:
+        """区间 -> (起始 ord, 结束 ord, 账套里缺的月份)。整段都没有就返回 None。"""
+        known = [self._ord_of[(year, m)]
+                 for m in range(first_month, last_month + 1)
+                 if (year, m) in self._ord_of]
+        if not known:
+            return None
+        missing = [m for m in range(first_month, last_month + 1)
+                   if (year, m) not in self._ord_of]
+        return min(known), max(known), missing
+
+    # -- 损益 --
+
+    def quarter_amounts(self, year: int, quarter: int) -> dict[str, Decimal] | None:
+        return self.amounts(year, quarter * 3 - 2, quarter * 3)
+
+    def ytd_amounts(self, year: int, quarter: int) -> dict[str, Decimal] | None:
+        """本年 1 月到本季末 —— 所得税预缴表是累计口径，要跟累计比。"""
+        return self.amounts(year, 1, quarter * 3)
+
+    def annual_amounts(self, year: int) -> dict[str, Decimal] | None:
+        return self.amounts(year, 1, 12)
+
+    def amounts(self, year: int, first: int, last: int
+                ) -> dict[str, Decimal] | None:
+        """这一区间各损益口径的账面数；账套没这一段则返回 None。"""
+        key = ("pl", year, first, last)
+        if key in self._amounts:
+            return self._amounts[key]
+        rng = self.range_ords(year, first, last)
+        if rng is None:
+            self._amounts[key] = None
+            return None
+        from_ord, to_ord, _missing = rng
+
+        subs = self.subjects(year)
+        pairs = [(name, subs[code]) for name, _label, codes in BOOK_ROWS
+                 for code in codes if code in subs]
+        ids = [s.id for _name, s in pairs]
+        moves = self.eng.range_movements(ids, from_ord, to_ord) if ids else {}
+
+        out = {name: ZERO for name, _label, _codes in BOOK_ROWS}
+        for name, subj in pairs:
+            dr, cr = moves.get(subj.id, (ZERO, ZERO))
+            out[name] += (cr - dr) if subj.direction == "CREDIT" else (dr - cr)
+        out["profit"] = (
+            out["revenue"] - out["cost"] - out["tax_surcharge"]
+            - out["selling"] - out["admin"] - out["finance"]
+            + out["invest"] + out["non_op_income"] - out["non_op_expense"]
+        )
+        self._amounts[key] = out
+        return out
+
+    # -- 税额 --
+
+    def tax(self, year: int, quarter: int) -> dict[str, Decimal] | None:
+        """这一季度的 计提 / 实缴 / 期末未交。
+
+        口径 = 「应交税费」整棵子树 **减去「应交增值税」中间明细**：
+
+        * **计提** = 该区间的贷方发生额（未交增值税、城建税、教育费附加……）
+        * **实缴** = 该区间的借方发生额（缴税时借应交税费、贷银行存款）
+        * **期末未交** = 该季度末的贷方余额
+
+        为什么要减 222101：见 :data:`TAX_VA_DETAIL_CODE`。留着它，计提会变成
+        整个季度销项税额的累加，几倍于申报数。
+
+        税务科目是资产负债表口径，用 ``for_ledger``（含结转凭证）——
+        结转凭证本来就不碰应交税费，但 ``for_report`` 那条「排除结转」的
+        判据是按摘要认的，碰上「结转未交增值税」这样的摘要会误杀。
+        """
+        key = ("tax", year, quarter)
+        if key in self._tax:
+            return self._tax[key]
+        rng = self.range_ords(year, quarter * 3 - 2, quarter * 3)
+        if rng is None:
+            self._tax[key] = None
+            return None
+        from_ord, to_ord, _missing = rng
+
+        subs = self.subjects(year)
+        root = subs.get(TAX_ROOT_CODE)
+        if root is None:
+            self._tax[key] = None
+            return None
+        detail = subs.get(TAX_VA_DETAIL_CODE)
+
+        ids = [root.id] + ([detail.id] if detail is not None else [])
+        moves = self.ledger.range_movements(ids, from_ord, to_ord)
+        dr, cr = moves[root.id]
+        if detail is not None:
+            d_dr, d_cr = moves[detail.id]
+            dr, cr = dr - d_dr, cr - d_cr
+
+        # signed 借正贷负：负债的贷方余额取反才是「还欠多少」。
+        owed = -self.ledger.figures(root.id, to_ord).closing
+        if detail is not None:
+            owed += self.ledger.figures(detail.id, to_ord).closing
+
+        self._tax[key] = {"accrued": cr, "paid": dr, "owed": owed}
+        return self._tax[key]
+
+
+# --------------------------------------------------------------------------
+# 比对
+# --------------------------------------------------------------------------
+
+def compare(db: Session, book: Book, filings: list[Filing]) -> CompareResult:
+    """把若干份申报表与一本账比对，产出差异清单。"""
+    view = _BookView(db, book)
+    result = CompareResult(book_id=book.id, book_name=book.name,
+                           book_start_year=book.start_year)
+
+    for filing in filings:
+        for w in filing.warnings:
+            result.notices.append(f"{filing.filename}：{w}")
+
+    vat = {f.quarter: f for f in filings
+           if f.form == F.VAT_SME and f.year is not None and f.quarter is not None}
+    cit_q = {f.quarter: f for f in filings
+             if f.form == F.CIT_PREPAY and f.year is not None and f.quarter is not None}
+    cit_y = {f.year: f for f in filings
+             if f.form == F.CIT_ANNUAL and f.year is not None}
+
+    for filing in sorted((f for f in filings if f.quarter is not None),
+                         key=lambda f: (f.year or 0, f.quarter or 0, f.form)):
+        _book_rows(view, filing, result)
+    for filing in sorted(cit_y.values(), key=lambda f: f.year or 0):
+        _annual_rows(view, filing, result)
+
+    _tax_rows(view, vat, result)
+    _cross_form(vat, cit_q, result)
+    _annual_vs_quarter(vat, cit_q, cit_y, result)
+    _self_checks(filings, result)
+
+    result.rows.sort(key=lambda r: (r.year or 0, r.quarter or 0,
+                                    GROUP_ORDER.get(r.group, 9), r.item))
+    return result
+
+
+def _pct(values: list[Decimal | None]) -> Decimal | None:
+    """求和；全是 None（本栏不适用）就还是 None，不当成 0。"""
+    live = [v for v in values if v is not None]
+    return sum(live, ZERO) if live else None
+
+
+def _book_rows(view: _BookView, filing: Filing, result: CompareResult) -> None:
+    """申报表的收入 / 成本 vs 账面。"""
+    if filing.year is None or filing.quarter is None:
+        return
+    if filing.form == F.VAT_SME:
+        declared = _pct([filing.value(c) for c in VAT_SALES_CODES])
+        book = view.quarter_amounts(filing.year, filing.quarter)
+        if book is None:
+            result.notices.append(
+                f"{filing.label()}：账面没有这一段会计期间，收入未比对")
+            return
+        result.rows.append(DiffRow(
+            "申报与账面", filing.year, filing.quarter,
+            "增值税申报销售额 / 账面营业收入",
+            "申报销售额", declared, "账面营业收入", book["revenue"],
+        ))
+        return
+    if filing.form != F.CIT_PREPAY:
+        return
+    # 预缴表是本年累计口径，拿本年累计比本年累计。
+    book = view.ytd_amounts(filing.year, filing.quarter)
+    if book is None:
+        result.notices.append(
+            f"{filing.label()}：账面没有这一段会计期间，累计收入成本未比对")
+        return
+    result.rows.append(DiffRow(
+        "申报与账面", filing.year, filing.quarter,
+        "所得税申报营业收入（累计）/ 账面营业收入（累计）",
+        "申报本年累计", filing.value("cit.revenue"), "账面本年累计", book["revenue"],
+    ))
+    result.rows.append(DiffRow(
+        "申报与账面", filing.year, filing.quarter,
+        "所得税申报营业成本（累计）/ 账面营业成本（累计）",
+        "申报本年累计", filing.value("cit.cost"), "账面本年累计", book["cost"],
+    ))
+
+
+def _annual_rows(view: _BookView, filing: Filing, result: CompareResult) -> None:
+    """年报逐项 vs 账面全年。"""
+    if filing.year is None:
+        return
+    book = view.annual_amounts(filing.year)
+    if book is None:
+        result.notices.append(f"{filing.label()}：账面没有这一段会计期间，年报未比对")
+        return
+    items = (
+        ("cit.revenue", "revenue", "营业收入"),
+        ("cit.cost", "cost", "营业成本"),
+        ("cit.tax_surcharge", "tax_surcharge", "税金及附加"),
+        ("cit.expense.selling", "selling", "销售费用"),
+        ("cit.expense.admin", "admin", "管理费用"),
+        ("cit.expense.finance", "finance", "财务费用"),
+        ("cit.invest_income", "invest", "投资收益"),
+        ("cit.non_operating_income", "non_op_income", "营业外收入"),
+        ("cit.non_operating_expense", "non_op_expense", "营业外支出"),
+    )
+    for code, key, name in items:
+        declared = filing.value(code)
+        if declared is None and book[key] == 0:
+            continue
+        result.rows.append(DiffRow(
+            "申报与账面", filing.year, None, f"年报{name} / 账面全年",
+            "申报年报", declared, "账面全年", book[key],
+        ))
+    result.rows.append(DiffRow(
+        "申报与账面", filing.year, None, "年报利润总额 / 账面全年",
+        "申报年报", filing.value("cit.profit"), "账面全年", book["profit"],
+    ))
+
+
+def _tax_rows(view: _BookView, vat: dict[int, Filing],
+              result: CompareResult) -> None:
+    """每季度税额三项 + 期末未交。"""
+    for filing in vat.values():
+        tax = view.tax(filing.year, filing.quarter)
+        if tax is None:
+            continue
+        declared = _pct([filing.value(c)
+                         for c in ("vat.tax.total",) + VAT_SURCHARGE_CODES])
+        result.rows.append(DiffRow(
+            "税额", filing.year, filing.quarter,
+            "申报应纳 vs 账上计提",
+            "申报应纳（增值税+附加）", declared, "账上计提", tax["accrued"],
+        ))
+        result.rows.append(DiffRow(
+            "税额", filing.year, filing.quarter, "账上实缴（不参与差额）",
+            "账上实缴", tax["paid"], "", None,
+            note="实缴只看钱什么时候走，不按属期切，所以不给差额",
+        ))
+        result.rows.append(DiffRow(
+            "税额", filing.year, filing.quarter, "期末未交余额（不参与差额）",
+            "期末未交", tax["owed"], "", None,
+            note="应交税费整棵子树在季末的贷方余额",
+        ))
+
+
+def _cross_form(vat: dict[int, Filing], cit_q: dict[int, Filing],
+                result: CompareResult) -> None:
+    """同期两张表之间的对齐：增值税当季销售额 vs 所得税**当季**营业收入。
+
+    所得税预缴表只有「本年累计」一列，所以当季数要拿本季累计减上季累计倒推。
+    直接拿累计去比当季销售额是两把不同的尺子 —— 那种差异永远是负的，
+    没有一条能说明问题。第一季度的累计就是当季，不用倒推。
+    """
+    for quarter, filing in sorted(vat.items()):
+        other = cit_q.get(quarter)
+        if other is None or other.year != filing.year:
+            continue
+        cumulative = other.value("cit.revenue")
+        previous = cit_q.get(quarter - 1) if quarter > 1 else None
+        if quarter > 1:
+            if previous is None or previous.year != filing.year:
+                continue  # 缺上一季度的累计，推不出当季数
+            cumulative = None if cumulative is None or previous.value("cit.revenue") is None \
+                else cumulative - previous.value("cit.revenue")
+        result.rows.append(DiffRow(
+            "申报表之间", filing.year, quarter,
+            "同期：增值税销售额 vs 所得税申报收入（当季）",
+            "增值税申报销售额", _pct([filing.value(c) for c in VAT_SALES_CODES]),
+            "所得税当季营业收入", cumulative,
+            note="所得税当季数 = 本季累计 − 上季累计",
+        ))
+
+
+def _annual_vs_quarter(vat: dict[int, Filing], cit_q: dict[int, Filing],
+                       cit_y: dict[int, Filing], result: CompareResult) -> None:
+    """年度表与季度表对齐：四个季度之和 vs 年报。"""
+    for year, annual in sorted(cit_y.items()):
+        quarters = {q: f for q, f in vat.items() if f.year == year}
+        if len(quarters) == 4:
+            total = _pct([_pct([f.value(c) for c in VAT_SALES_CODES])
+                          for f in quarters.values()])
+            result.rows.append(DiffRow(
+                "年度与季度", year, None, "四个季度增值税销售额之和 vs 年报营业收入",
+                "四个季度销售额合计", total,
+                "年报营业收入", annual.value("cit.revenue"),
+            ))
+        else:
+            missing = sorted(set(range(1, 5)) - set(quarters))
+            result.notices.append(
+                f"{year} 年缺第 {'、'.join(map(str, missing))} 季度增值税申报表，"
+                f"年度与季度未对齐")
+
+        last = cit_q.get(4)
+        if last is not None and last.year == year:
+            result.rows.append(DiffRow(
+                "年度与季度", year, None, "第 4 季度所得税累计 vs 年报营业收入",
+                "第 4 季度本年累计", last.value("cit.revenue"),
+                "年报营业收入", annual.value("cit.revenue"),
+            ))
+
+
+def _self_checks(filings: list[Filing], result: CompareResult) -> None:
+    """单份表内部自洽（勾稽关系）。"""
+    for filing in filings:
+        checks = F.SELF_CHECKS.get(filing.form, ())
+        for check in checks:
+            right = filing.value(check.right)
+            parts = [filing.value(c) for c in check.left]
+            if check.subtract:
+                subs = ((check.subtract,) if isinstance(check.subtract, str)
+                        else check.subtract)
+                parts += [(-v if v is not None else None) for v in
+                          (filing.value(c) for c in subs)]
+            left = _pct(parts)
+            if left is None and right is None:
+                continue
+            result.rows.append(DiffRow(
+                "表内勾稽", filing.year, filing.quarter,
+                check.label,
+                "按分项算", left, "表上填的", right,
+                note=filing.filename,
+            ))

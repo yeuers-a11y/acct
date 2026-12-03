@@ -1,0 +1,277 @@
+"""税务申报比对的服务层：入库、取数、比对、导出。
+
+**解析与比对是纯函数，这里只管三件事**：文件落盘、数据库读写、
+把两边的结果拼成页面要的形状。
+"""
+from __future__ import annotations
+
+import hashlib
+from datetime import date
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+
+from fastapi import HTTPException
+from sqlalchemy import delete as sql_delete
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.models import Book, TaxDeclaration
+from app.taxdecl import forms as F
+from app.taxdecl import storage
+from app.taxdecl.compare import DiffRow, Filing, compare
+from app.taxdecl.parser import FiledValue, parse_declaration
+
+__all__ = ["serialize", "list_declarations", "ingest", "ingest_directory",
+           "remove", "build_filings", "compare_book", "diff_rows", "export_xlsx"]
+
+#: 允许扫描的单个文件后缀。只认 PDF —— 申报表导出件就是 PDF。
+_SUFFIX = ".pdf"
+
+
+def _money(value: Decimal | None) -> str | None:
+    return None if value is None else str(value)
+
+
+def _decimal(raw) -> Decimal | None:
+    if raw is None:
+        return None
+    try:
+        return Decimal(str(raw))
+    except (InvalidOperation, ValueError):
+        return None
+
+
+def quarter_of(day: date | None) -> int | None:
+    return None if day is None else (day.month - 1) // 3 + 1
+
+
+# --------------------------------------------------------------------------
+# 存取
+# --------------------------------------------------------------------------
+
+def serialize(row: TaxDeclaration) -> dict:
+    return {
+        "id": row.id,
+        "book_id": row.book_id,
+        "form": row.form,
+        "form_name": F.FORM_NAMES.get(row.form, row.form),
+        "supported": row.form in F.SUPPORTED_FORMS,
+        "year": row.year,
+        "quarter": row.quarter,
+        "period_start": row.period_start.isoformat() if row.period_start else None,
+        "period_end": row.period_end.isoformat() if row.period_end else None,
+        "filename": row.filename,
+        "taxpayer": row.taxpayer,
+        "tax_no": row.tax_no,
+        "warnings": list(row.warnings or []),
+        "uploaded_at": row.created_at.isoformat() if row.created_at else None,
+    }
+
+
+def list_declarations(db: Session, book_id: int) -> list[dict]:
+    rows = db.scalars(
+        select(TaxDeclaration)
+        .where(TaxDeclaration.book_id == book_id)
+        .order_by(TaxDeclaration.year.desc(), TaxDeclaration.quarter.desc().nulls_last(),
+                  TaxDeclaration.form, TaxDeclaration.id.desc())
+    ).all()
+    return [serialize(row) for row in rows]
+
+
+def _store(db: Session, book: Book, user, filename: str, data: bytes) -> list[dict]:
+    """一份 PDF 解析出来的每张可比对的表落一行。"""
+    sha = hashlib.sha256(data).hexdigest()
+    existing = db.scalars(select(TaxDeclaration).where(
+        TaxDeclaration.book_id == book.id, TaxDeclaration.sha256 == sha)).all()
+    if existing and {row.form for row in existing}:
+        # 同一份文件重传：返回已有的那几行，不再解析一次。
+        return [serialize(row) for row in existing]
+
+    relative = storage.save_bytes(book.id, sha, data)
+    try:
+        parsed = parse_declaration(str(storage.path_for(relative)), filename)
+    except Exception as exc:  # 坏 PDF、加密 PDF、扫描件
+        storage.remove(relative)
+        raise HTTPException(400, f"「{filename}」解析失败：{exc}") from exc
+
+    supported = [f for f in parsed.forms if f.form in F.SUPPORTED_FORMS]
+    if not supported:
+        storage.remove(relative)
+        raise HTTPException(400, f"「{filename}」里没有可参与比对的申报表")
+
+    created: list[TaxDeclaration] = []
+    for form in supported:
+        # 属期认不出来仍然入库（存档是这次上传的本意），但标成年 0 并说明，
+        # 比对时跳过它 —— 塞进某一年比「没比对」更危险。
+        year = 0
+        quarter = None
+        if form.period_end is not None:
+            year = form.period_end.year
+            if form.form != F.CIT_ANNUAL:
+                quarter = quarter_of(form.period_end)
+        warnings = list(form.warnings)
+        if year == 0:
+            warnings.append("没认出税款所属期，这份表不参与比对")
+        row = TaxDeclaration(
+            book_id=book.id,
+            form=form.form,
+            year=year,
+            quarter=quarter,
+            period_start=form.period_start,
+            period_end=form.period_end,
+            filename=filename,
+            stored_name=relative,
+            sha256=sha,
+            taxpayer=parsed.taxpayer,
+            tax_no=parsed.tax_no,
+            payload={
+                code: {"name": item.name, "current": _money(item.current),
+                       "ytd": _money(item.ytd), "annual": _money(item.annual)}
+                for code, item in form.values.items()
+            },
+            warnings=warnings,
+            uploaded_by=getattr(user, "id", None),
+        )
+        db.add(row)
+        created.append(row)
+
+    try:
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    return [serialize(row) for row in created]
+
+
+def ingest(db: Session, book: Book, user, filename: str, data: bytes) -> list[dict]:
+    return _store(db, book, user, filename, data)
+
+
+def ingest_directory(db: Session, book: Book, user, directory: str) -> dict:
+    """把一个目录下的 PDF 逐个入库。**逐个成败**，一份坏了不拖累其余。"""
+    target = storage.resolve_import_dir(directory)
+    stored: list[dict] = []
+    failed: list[dict] = []
+    for path in sorted(target.rglob(f"*{_SUFFIX}")):
+        if not path.is_file():
+            continue
+        try:
+            stored.extend(_store(db, book, user, path.name, path.read_bytes()))
+        except HTTPException as exc:
+            failed.append({"filename": path.name, "error": exc.detail})
+    return {"stored": stored, "failed": failed}
+
+
+def remove(db: Session, book_id: int, declaration_id: int) -> None:
+    row = db.get(TaxDeclaration, declaration_id)
+    if row is None or row.book_id != book_id:
+        raise HTTPException(404, "这份申报表不存在")
+    db.execute(sql_delete(TaxDeclaration).where(TaxDeclaration.id == declaration_id))
+    db.commit()
+    # 内容寻址：删行之后如果这本书里没人再引用这个文件，才删盘上的原件。
+    still = db.scalar(select(TaxDeclaration.id).where(
+        TaxDeclaration.book_id == book_id, TaxDeclaration.stored_name == row.stored_name))
+    if still is None:
+        storage.remove(row.stored_name)
+
+
+# --------------------------------------------------------------------------
+# 比对
+# --------------------------------------------------------------------------
+
+def build_filings(db: Session, book_id: int) -> list[Filing]:
+    """每个 (表型, 年, 季) 只取**最近入库**的那一份。"""
+    rows = db.scalars(
+        select(TaxDeclaration)
+        .where(TaxDeclaration.book_id == book_id, TaxDeclaration.year > 0)
+        .order_by(TaxDeclaration.id)
+    ).all()
+    latest: dict[tuple, TaxDeclaration] = {}
+    for row in rows:
+        latest[(row.form, row.year, row.quarter)] = row  # id 升序，后写覆盖
+    out: list[Filing] = []
+    for row in latest.values():
+        values = {
+            code: FiledValue(code=code, name=item.get("name", code),
+                             current=_decimal(item.get("current")),
+                             ytd=_decimal(item.get("ytd")),
+                             annual=_decimal(item.get("annual")))
+            for code, item in (row.payload or {}).items()
+        }
+        out.append(Filing(form=row.form, filename=row.filename, year=row.year,
+                          quarter=row.quarter, values=values,
+                          warnings=tuple(row.warnings or ())))
+    return out
+
+
+def compare_book(db: Session, book: Book) -> dict:
+    result = diff_rows(db, book)
+    return {
+        "book_id": result.book_id,
+        "book_name": result.book_name,
+        "diff_count": result.diff_count,
+        "notices": result.notices,
+        "rows": [
+            {"group": r.group, "period": r.period, "year": r.year, "quarter": r.quarter,
+             "item": r.item, "left_label": r.left_label, "left": _money(r.left),
+             "right_label": r.right_label, "right": _money(r.right),
+             "diff": _money(r.diff), "is_diff": r.is_diff, "note": r.note}
+            for r in result.rows
+        ],
+    }
+
+
+def diff_rows(db: Session, book: Book):
+    from app.taxdecl.compare import CompareResult
+
+    return compare(db, book, build_filings(db, book.id))  # type: CompareResult
+
+
+# --------------------------------------------------------------------------
+# 导出
+# --------------------------------------------------------------------------
+
+#: 导出表的列。左右两侧各占「项目名 + 金额」两列 —— 不同分组的左右语义不同
+#: （账 vs 申报、申报表 A vs 申报表 B），所以列头只能写「左边 / 右边」。
+_COLUMNS = ("期间", "分组", "比对项", "左边项目", "左边金额",
+            "右边项目", "右边金额", "差额", "说明")
+
+
+def export_xlsx(rows: list[DiffRow], book_name: str) -> bytes:
+    from io import BytesIO
+
+    from openpyxl import Workbook
+    from openpyxl.styles import Alignment, Font
+
+    from app.core.text_clean import scrub_xml_chars
+
+    def text(value) -> str:
+        # 比对项里有上传来的文件名；控制字符会让 openpyxl 直接抛
+        # IllegalCharacterError，整张导出表都出不来。
+        return scrub_xml_chars("" if value is None else str(value))
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "税务申报差异"
+    ws.append(list(_COLUMNS))
+    for cell in ws[1]:
+        cell.font = Font(bold=True)
+
+    for row in rows:
+        ws.append([text(row.period), text(row.group), text(row.item),
+                   text(row.left_label), row.left,
+                   text(row.right_label), row.right, row.diff, text(row.note)])
+    for line in ws.iter_rows(min_row=2):
+        for cell in line:
+            cell.alignment = Alignment(vertical="center")
+            if isinstance(cell.value, Decimal):
+                cell.number_format = "#,##0.00"
+    for column, width in zip("ABCDEFGHI", (18, 14, 40, 20, 16, 20, 16, 16, 40)):
+        ws.column_dimensions[column].width = width
+    ws.freeze_panes = "A2"
+
+    ws.append([])
+    ws.append([text(f"账套：{book_name}")])
+    buffer = BytesIO()
+    wb.save(buffer)
+    return buffer.getvalue()

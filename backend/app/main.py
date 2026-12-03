@@ -33,6 +33,7 @@ from app.core.db import get_db
 from app.core.schema_version import assert_schema_ready
 from app.periodic import api as periodic_api
 from app.sharedcard import api as sharedcard_api
+from app.taxdecl import api as taxdecl_api
 
 log = logging.getLogger("cwq")
 
@@ -298,7 +299,7 @@ for r in (auth.router, system.router, scheduler.router, books.router, subjects.r
           mcp_tokens.router, mcp_proposals.router, mcp_artifacts.router,
           bank_statements.router, bank_statements.rules_router,
           bank_statements.profiles_router, bank_statements.config_router,
-          sharedcard_api.router, periodic_api.router,
+          sharedcard_api.router, periodic_api.router, taxdecl_api.router,
           bootstrap_api.router, warnings.router):
     app.include_router(r)
 
