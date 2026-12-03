@@ -155,15 +155,39 @@ def test_以后新建的账套自动可见(client, auth, admin_user, db, book):
     assert 新账.id in ids, "新建的账套没有自动出现在查询密钥的可见范围里"
 
 
-def test_普通账号的可见性不受影响(client, plain_user, plain_auth, db, book):
-    """多了一个「查询专用账号」这个形状之后，**普通用户**的可见性一个字没变。"""
+def test_普通账号的可见性不受影响(client, plain_user, plain_auth, db, book,
+                                  admin_user):
+    """多了一个「查询专用账号」这个形状之后，**普通用户**的可见性一个字没变。
+
+    **要再造一本不给它授权的账**：库里只有一本账时，「只看到授权账套」
+    与「看到全部账套」两种行为都会让断言通过。
+    """
     grant_book(db, plain_user.id, book.id, role="VIEWER")
+    别人的账 = _make_book(db, admin_user)
     body = issue_self(client, plain_auth)
 
     status, payload = call_tool(client, body["token"], "list_books")
     assert status == 200, payload
     ids = [b["id"] for b in payload["items"]]
     assert ids == [book.id], payload
+    assert 别人的账.id not in ids, "普通账号看到了没授权的账"
+
+
+def test_带账套id的读工具也放行(client, auth, admin_user, db, book):
+    """**领导真正在用的读工具**走的是 ``require_book``，不是 ``_book_rows``。
+
+    ``list_periods`` / ``search_vouchers`` / ``ledger_balance`` 这些带
+    ``book_id`` 的工具，入口都是 ``auth.require_book`` —— 它在授权表里查
+    不到行时，也要对查询账号放行。这条兜底删掉的话，上面那些
+    ``list_books`` 用例照样全绿，而领导一查期间就是 403。
+    """
+    body = _issue_query_key(client, auth)
+    status, payload = call_tool(client, body["token"], "list_periods",
+                                {"book_id": book.id})
+    assert status == 200, payload
+    assert payload.get("error") is None, payload
+    assert payload["book_id"] == book.id, payload
+    assert payload["total"] >= 1, payload
 
 
 def test_账套概览里的角色是VIEWER不是空串(client, auth, admin_user, db, book):
@@ -435,8 +459,17 @@ def test_令牌不带提案能力(client, auth, admin_user, db, book):
 def test_轮换也不带提案能力(client, auth, admin_user, db, book):
     """轮换换的是密钥、不是授权 —— 但**不能把提案能力带回来**。
 
+    **源令牌先手工把两个能力位打开**：不打开的话，新令牌本来就是 False，
+    去掉守卫也测不出来（假通过）。真实的破功场景是「账号被标记之前就签发
+    的旧令牌」—— 那一枚的位是真的开着的。
     """
     body = _issue_query_key(client, auth)
+    account = _account_of(db, body)
+    row = db.scalar(select(McpToken).where(McpToken.user_id == account.id))
+    row.can_propose_changes = True
+    row.can_propose_accounting_changes = True
+    db.commit()
+
     r = client.post(f"/api/system/mcp-tokens/{body['id']}/rotate", headers=auth)
     assert r.status_code == 200, r.text
     assert r.json()["can_propose_changes"] is False, r.text
