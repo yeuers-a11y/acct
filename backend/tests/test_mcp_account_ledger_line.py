@@ -183,7 +183,9 @@ def test_不传期间时取当前在记的那一期(db, book, subjects, make_vou
     out = call_tool("get_account_ledger_line", principal, book_id=book.id,
                     subject_id=account.id)
     assert out["to_period"] == "2026-07"
-    assert any("未指定期间" in n for n in out["notes"])
+    # 取了哪一期由 ``to_period`` 证明；「不传就取当前在记的那一期」写在工具说明里。
+    from app.mcp.tools.detail import _DESC_ACCOUNT_LEDGER
+    assert "不传期间时取账套当前在记的那一期" in _DESC_ACCOUNT_LEDGER
     assert out["total"] == 1
 
 

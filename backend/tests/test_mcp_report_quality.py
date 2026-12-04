@@ -253,6 +253,55 @@ def test_草稿定性只在真有未记账凭证时出现(db, book, make_voucher
     assert any("预计报表" in n for n in default["notes"]), default["notes"]
 
 
+def test_含未记账口径但区间里没有草稿时不说两边有差(
+        db, book, make_voucher, principal):
+    """**默认含未记账 ≠ 一定与界面报表有差** —— 区间里没有草稿时一个字都不提。
+
+    ``include_unposted`` 默认是 true，所以从前每张表的第一条 note 都是
+    「本次含未记账凭证（与界面已记账报表差在草稿部分）」。可当区间里**一张
+    未记账凭证都没有**（早就记完账、或都已结账）时，那句话是一句**假话**：
+    agent 会照着对用户说「这张表与界面不一致，差在草稿」，而用户打开界面看到的
+    是同一个数。现在改成**不说**：没有口径差就没有需要提醒的事，回包里也不必
+    再补一句「两边一致」来占上下文。
+    """
+    make_voucher("2026-03-08", dr=[("1002", "20000.00", "收租")],
+                 cr=[("5001", "20000.00", "租金收入")], posted=True)
+
+    out = render(principal, book)          # include_unposted 默认 true
+    assert out["coverage"]["unposted_vouchers"] == 0, out["coverage"]
+    text = "".join(out["notes"])
+    assert "草稿" not in text, out["notes"]
+    assert "逐格一致" not in text, out["notes"]
+    assert "界面" not in text, out["notes"]
+    # 有草稿时仍然要说出「差在草稿部分」——否则这条修法会把该说的话一起删掉。
+    make_voucher("2026-03-09", dr=[("1002", "1000.00", "收租")],
+                 cr=[("5001", "1000.00", "租金收入")], posted=False)
+    draft = render(principal, book)
+    assert draft["coverage"]["unposted_vouchers"] == 1
+    assert "差就在草稿部分" in "".join(draft["notes"]), draft["notes"]
+
+
+def test_未记账口径在同一个回包里只说一遍(db, book, make_voucher, principal):
+    """**同一条口径说三遍，agent 就会照着复述三遍。**
+
+    从前含草稿时有三条 note 在说同一件事：「本次含未记账凭证（差在草稿部分）」、
+    coverage_note 的「含未记账…数会变」、以及「是草稿口径的预计报表…数会变」。
+    现在合并成一条：张数、定性、差在哪、怎么回到已记账口径，一次说完。
+    """
+    make_voucher("2026-03-08", dr=[("1002", "20000.00", "收租")],
+                 cr=[("5001", "20000.00", "租金收入")], posted=True)
+    make_voucher("2026-03-09", dr=[("1002", "1000.00", "收租")],
+                 cr=[("5001", "1000.00", "租金收入")], posted=False)
+
+    notes = render(principal, book)["notes"]
+    mentioning = [n for n in notes if "未记账" in n]
+    assert len(mentioning) == 1, mentioning
+    merged = mentioning[0]
+    # 这一条要把四件事都说全，否则「合并」就变成了「删信息」。
+    for piece in ("1 张", "预计报表", "差就在草稿部分", "include_unposted=false"):
+        assert piece in merged, (piece, merged)
+
+
 def test_双栏表左右两半都有行名_列标明左右(db, book, make_voucher, principal):
     """资产负债表的左右两半**同名**（「期末余额」有两列），光看列名分不出左右。
 

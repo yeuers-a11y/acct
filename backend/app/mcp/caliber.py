@@ -25,6 +25,8 @@
 from __future__ import annotations
 
 import re
+import threading
+import weakref
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from typing import Iterable, NamedTuple, Optional
@@ -135,12 +137,67 @@ def known_years(db: Session, book_id: int) -> list[int]:
 
 # --------------------------------------------------------------------- 期间
 
+#: **单次请求内**的「这个账套的全部期间」结果。键是 ``(会话 id, book_id)``，
+#: 值里存着会话的**弱引用**。
+#:
+#: **为什么是弱引用而不是会话本身。** 值里存会话本身会**持有强引用**，于是
+#: 那个会话永远不会被 GC：MCP 每次调用开一个会话、用完就关，可缓存把它攥在
+#: 手里不放，``_session_alive`` 于是恒为真、清理逻辑一次都不生效 —— 实测连着
+#: 调 120 次 ``ledger_balance``，这个字典从 0 条涨到 120 条，**一个都没清掉**。
+#: 换成弱引用之后，会话一关就被回收，条目随之失效，清理才真的起作用。
+#:
+#: **弱引用为什么仍能防 ``id()`` 复用。** 弱引用活着 ⟺ 对象活着 ⟺ 那个 ``id()``
+#: 还是它的；弱引用死了（``ref() is None``）就说明对象已回收、那个 ``id()``
+#: 可能被别的对象复用 —— 此时这条缓存本来就该作废。
+#:
+#: **为什么只缓存一次请求、不跨请求。** 期间表会被加年度、结账、反结账改；
+#: 跨请求缓存会让 agent 拿到一份「上个月还存在」的期间清单。所以绝不能做带
+#: TTL 的跨请求缓存。
+#:
+#: **为什么要缓存。** 一次工具调用里「这个账套有哪些期间」会被问好几遍：
+#: ``ledger_balance`` 先 ``all_periods`` 拿年度范围、算结转窗口时又要一次；
+#: ``accounting_context`` 同样两遍。实测 ``ledger_balance`` 一次调用发 19 条
+#: SQL，其中 3 条是 ``SELECT period.*``，而期间表**在同一个事务快照里不可能
+#: 变**。缓存的作用域是**会话**而不是时间，所以不引入任何「读到旧值」的窗口。
+#:
+#: **为什么返回副本。** 调用方拿到的是 list，缓存里那一份不能被谁原地改掉
+#: （``periods.sort()`` / ``periods.pop()`` 会让后面每一次调用看到被改过的
+#: 顺序）。复制 12~60 个对象引用的代价远小于重查一遍库。
+_ALL_PERIODS_CACHE: dict[tuple[int, int],
+                         tuple["weakref.ref[Session]", list[Period]]] = {}
+_ALL_PERIODS_LOCK = threading.Lock()
+
+
+def _prune_periods_cache() -> None:
+    """把已经失效的条目（会话被回收了）清掉。**调用方已持锁。**"""
+    for key in [k for k, (ref, _rows) in _ALL_PERIODS_CACHE.items()
+                if ref() is None]:
+        _ALL_PERIODS_CACHE.pop(key, None)
+
+
 def all_periods(db: Session, book_id: int) -> list[Period]:
-    return list(
+    """这个账套的全部期间，按 ``ord`` 升序。**同一次请求内只查一次库。**"""
+    key = (id(db), int(book_id))
+    with _ALL_PERIODS_LOCK:
+        hit = _ALL_PERIODS_CACHE.get(key)
+        if hit is not None and hit[0]() is db:
+            return list(hit[1])
+    rows = list(
         db.scalars(
             select(Period).where(Period.book_id == book_id).order_by(Period.ord)
         ).all()
     )
+    with _ALL_PERIODS_LOCK:
+        _ALL_PERIODS_CACHE[key] = (weakref.ref(db), rows)
+        # 超过上限就清一遍失效条目。MCP 每次调用开一个会话、用完就关，
+        # 不清理的话这个字典会随着调用次数一直涨。
+        if len(_ALL_PERIODS_CACHE) > 64:
+            _prune_periods_cache()
+        # 失效条目一条都清不掉（会话还活着）也不能让它无限涨：硬上限兜底。
+        if len(_ALL_PERIODS_CACHE) > 512:
+            for stale in list(_ALL_PERIODS_CACHE)[:len(_ALL_PERIODS_CACHE) - 256]:
+                _ALL_PERIODS_CACHE.pop(stale, None)
+    return list(rows)
 
 
 def find_period_by_code(db: Session, book_id: int, code: str) -> Period:
@@ -150,6 +207,12 @@ def find_period_by_code(db: Session, book_id: int, code: str) -> Period:
     有用得多 —— agent 问 2026-01 而账套 2026-03 才启用，它需要知道是
     「没这个期间」还是「问错了年份」。
 
+    **走 :func:`all_periods` 的会话缓存，不再单独查库。**
+    调用方几乎总是先拿过期间清单（算年度范围、结转窗口、期间列表），
+    再定位具体某期；同一事务快照里期间表不会变，重查一遍纯属浪费。
+    实测 ``ledger_balance`` / ``search_vouchers`` / ``monthly_detail`` /
+    ``get_account_ledger_line`` / ``get_fund_line`` 各因此少发一条 SQL。
+
     **按 year/month 查，不按 ``code`` 查。**
     ``Period.code`` 是模型上的一个 **Python property**（``f"{year}-{month:02d}"``），
     **不是数据库列** —— 拿它拼 where 子句不会报错，只会永远查不到
@@ -158,26 +221,14 @@ def find_period_by_code(db: Session, book_id: int, code: str) -> Period:
     code = (code or "").strip()
     year, month = _split_period_code(code)
     norm = f"{year:04d}-{month:02d}"
-    period = db.scalar(
-        select(Period).where(
-            Period.book_id == book_id,
-            Period.year == year,
-            Period.month == month,
-        )
-    )
-    if period is not None:
-        return period
-    first = db.scalar(
-        select(Period).where(Period.book_id == book_id)
-        .order_by(Period.ord.asc()).limit(1)
-    )
-    if first is None:
+    rows = all_periods(db, book_id)
+    for period in rows:
+        if period.year == year and period.month == month:
+            return period
+    if not rows:
         raise McpPeriodError(
             f"账套还没有任何会计期间，无法定位 {norm}")
-    last = db.scalar(
-        select(Period).where(Period.book_id == book_id)
-        .order_by(Period.ord.desc()).limit(1)
-    ) or first
+    first, last = rows[0], rows[-1]
     if norm < first.code:
         raise McpPeriodError(
             f"该账套从 {first.code} 起才有会计期间，{norm} 在启用之前")

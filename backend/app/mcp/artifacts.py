@@ -231,21 +231,62 @@ def maybe_spill(result, *, ctx=None):
             _set_returned_fields(owner)
 
     def cuts():
+        # **只报仍然存在的行的嵌套截断。** 收敛会先砍嵌套再砍顶层：顶层
+        # ``items`` 从 8 砍到 2 之后，``items[2].entries`` 这些行已经**不在
+        # 返回体里**了，再报「items[2].entries 共 3 条、没有内联」是在描述
+        # 一个调用方看不到的东西 —— 报 7 条嵌套截断而实际只有 2 行可见，
+        # 会让 agent 以为有 7 行数据没拿到。
+        live_paths: set[str] = set()
+        for path, (_total, owner, name) in totals.items():
+            if "[" in path:
+                continue
+            rows = getattr(owner, name)
+            for index in range(len(rows)):
+                live_paths.add(f"{path}[{index}]")
         return [
             ArtifactCut(field=field_path, returned=kept[field_path],
                         total=totals[field_path][0])
             for field_path in totals
             if kept[field_path] < totals[field_path][0]
+            and ("[" not in field_path
+                 or field_path.rsplit(".", 1)[0] in live_paths)
         ]
 
+    #: **顶层列表**（``items`` / ``rows`` / ``links`` 这类没有 ``[`` 的路径）
+    #: 是「这份结果里有哪些行」；嵌套列表（``items[0].entries``）是「这一行
+    #: 里有哪些明细」。收敛时**先砍嵌套、最后才动顶层**。
+    def _is_nested(field_path: str) -> bool:
+        return "[" in field_path
+
+    #: 顶层至少保留几行。0 行预览等于「有数据但一条都不给」，agent 只能去
+    #: 开链接 —— 而它往往正是靠这几行判断「要不要去开链接」。
+    min_top = min(keep, max(1, min(
+        total for path, (total, _o, _n) in totals.items() if not _is_nested(path)
+    ) or 0))
+
     def trim_largest() -> bool:
-        """把当前**行数最多**的那组减半；全部为 0 时返回 False。"""
-        choices = [(kept[field_path], field_path) for field_path in totals
-                   if kept[field_path]]
-        if not choices:
+        """把当前**行数最多**的那组减半；没有可再砍的就返回 False。
+
+        **顺序有讲究：先砍嵌套的明细组，顶层组留到最后。**
+        原实现不看层级，谁行数多砍谁 —— 于是一页 8 张凭证 × 3 条分录、
+        预算 2500 字节时，``items`` 会被一路砍到 0 条，只剩一句「完整结果在
+        链接里」。而调用方要的往往就是「有哪几笔」这个概览：给它 8 行凭证头
+        （分录另取）比给它 0 行有用得多。
+
+        **顶层也不砍到 0**：留 ``min_top`` 行（下限 1），除非它本来就只有 0 行。
+        """
+        nested = [(kept[path], path) for path in totals
+                  if _is_nested(path) and kept[path]]
+        if nested:
+            _count, path = max(nested)
+            kept[path] = kept[path] // 2
+            return True
+        top = [(kept[path], path) for path in totals
+               if not _is_nested(path) and kept[path] > min_top]
+        if not top:
             return False
-        _count, field_path = max(choices)
-        kept[field_path] = kept[field_path] // 2
+        _count, path = max(top)
+        kept[path] = max(min_top, kept[path] // 2)
         return True
 
     result.artifact = ArtifactFile(

@@ -309,18 +309,169 @@ def test_artifact截断后分录完整性字段同步(tmp_path, monkeypatch, db,
     monkeypatch.setattr(settings, "mcp_artifact_threshold_bytes", 2500)
     monkeypatch.setattr(settings, "mcp_artifact_preview_rows", 2)
     monkeypatch.setattr(settings, "mcp_review_base_url", "https://acct.example.test")
-    make_voucher(
-        "2026-03-15",
-        dr=[("560207", "1000.00", "房租"), ("560206", "50.00", "水电")],
-        cr=[("1002", "1050.00", "银行付款")],
-        posted=True,
-    )
+    # **用真实的数据量触发截断，不靠口径说明把返回体撑大。**
+    #
+    # 原来只造 1 张凭证（3 条分录），2500 字节的阈值要靠 notes 里那几句口径
+    # 说明才够得着 —— 那等于把「note 有多啰嗦」变成了这条用例的前置条件。
+    # notes 该瘦身就瘦身（默认口径下不再重复「含未记账」），这条用例测的是
+    # 「截断后 entries_returned / entries_complete 同步」，与 notes 无关，
+    # 所以改成造够多的凭证，让 items 本身就超过阈值。
+    for day in range(1, 9):
+        make_voucher(
+            f"2026-03-{day:02d}",
+            dr=[("560207", "1000.00", f"房租{day}"), ("560206", "50.00", f"水电{day}")],
+            cr=[("1002", "1050.00", f"银行付款{day}")],
+            posted=True,
+        )
 
     out = call_tool(
         "search_vouchers", principal, book_id=book.id, year=2026,
         include_entries=True)
     assert out["artifact"] is not None
-    item = out["items"][0]
-    assert item["entries_returned"] == len(item["entries"])
-    assert item["entries_complete"] is (item["entries_returned"] == item["entry_count"])
+    # **截断后仍要留下 preview_rows 行，而不是砍到 0。**
+    # 预算是 2500 字节、preview_rows=2：8 张凭证 × 3 条分录时，按「行数最多
+    # 的那组减半」收敛会把 items 一路砍到 0 —— 那等于「有数据但一条都不给」，
+    # agent 只能去开链接。收敛应该**先砍嵌套的 entries、items 至少留够
+    # preview_rows 行**（见 artifacts.maybe_spill 的收敛顺序）。
+    assert len(out["items"]) >= 2, (
+        f"截断后 items 被砍到 {len(out['items'])} 条：预览应当至少保留 "
+        f"preview_rows 行，否则 agent 手上没有任何可读的行")
+    for item in out["items"]:
+        assert item["entries_returned"] == len(item["entries"])
+        assert item["entries_complete"] is (
+            item["entries_returned"] == item["entry_count"])
     assert out["paging"]["truncated"] is True
+
+
+# ---------------------------------------------------------------------
+# 截断报告只说真实可见的东西
+# ---------------------------------------------------------------------
+
+
+def test_截断报告不描述已被砍掉的行(tmp_path, monkeypatch, db, book,
+                             make_voucher, principal):
+    """``artifact.truncated`` 不能为「已经不在返回体里的行」报嵌套截断。
+
+    收敛顺序是先砍嵌套（``items[i].entries``）再砍顶层（``items``）。顶层
+    从 8 砍到 2 之后，``items[2].entries`` 这些行**已经不存在**了 —— 再报
+    「items[2].entries 共 3 条、没有内联」是在描述调用方看不到的东西，
+    而且会让 agent 以为还有 6 行数据没拿到。
+    """
+    monkeypatch.setattr(settings, "mcp_artifact_dir", str(tmp_path))
+    monkeypatch.setattr(settings, "mcp_artifact_threshold_bytes", 2500)
+    monkeypatch.setattr(settings, "mcp_artifact_preview_rows", 2)
+    monkeypatch.setattr(settings, "mcp_review_base_url", "https://acct.example.test")
+    for day in range(1, 9):
+        make_voucher(
+            f"2026-03-{day:02d}",
+            dr=[("560207", "1000.00", f"房租{day}"), ("560206", "50.00", f"水电{day}")],
+            cr=[("1002", "1050.00", f"银行付款{day}")],
+            posted=True,
+        )
+
+    out = call_tool(
+        "search_vouchers", principal, book_id=book.id, year=2026,
+        include_entries=True)
+    assert out["artifact"] is not None
+    inlined = len(out["items"])
+    assert inlined >= 1
+    nested = [c["field"] for c in out["artifact"]["truncated"] if "[" in c["field"]]
+    for field in nested:
+        index = int(field.split("[", 1)[1].split("]", 1)[0])
+        assert index < inlined, (
+            f"{field} 报的嵌套截断，但 items 只有 {inlined} 行 —— "
+            "第 {index} 行已经不在返回体里了")
+
+
+# ---------------------------------------------------------------------
+# 口径说明只在「本次结果真的需要」时才说
+# ---------------------------------------------------------------------
+
+
+def test_默认口径不重复参数文档(db, book, make_voucher, principal):
+    """默认口径（含未记账）下不重复「怎么改成只看已记账」。
+
+    那句是**参数文档**，入参 schema 与工具描述里都写着；每次调用原样重复
+    一遍只会稀释真正需要注意的口径提醒。「这次含了未记账」这件事本身由
+    ``coverage_note`` 在真有未记账凭证时说（带张数），没有时说了就是假话。
+    """
+    make_voucher(
+        "2026-03-15",
+        dr=[("560207", "1000.00", "房租")],
+        cr=[("1002", "1000.00", "银行付款")],
+        posted=True,
+    )
+    out = call_tool(
+        "search_vouchers", principal, book_id=book.id, year=2026, keyword="房租")
+    assert not any("include_unposted=false" in n for n in out["notes"]), out["notes"]
+
+    balance = call_tool(
+        "ledger_balance", principal, book_id=book.id, period_code="2026-03")
+    assert not any("include_unposted=false" in n for n in balance["notes"]), (
+        balance["notes"])
+
+    # **非默认口径必须说**：这时 agent 手里的数缺一边，一句不提就会把
+    # 「还没记账」读成「没有这笔业务」。
+    only_posted = call_tool(
+        "ledger_balance", principal, book_id=book.id, period_code="2026-03",
+        include_unposted=False)
+    assert any("只读已记账" in n for n in only_posted["notes"]), only_posted["notes"]
+
+
+def test_matched_entries只在与total不等时才解释(db, book, make_voucher, principal):
+    """两个数相等时不说「两者不是一回事」—— 那讲的是本次没发生的事。"""
+    make_voucher(
+        "2026-03-15",
+        dr=[("560207", "1000.00", "三月房租")],
+        cr=[("1002", "1000.00", "银行付款")],
+        posted=True,
+    )
+    single = call_tool(
+        "search_vouchers", principal, book_id=book.id, year=2026,
+        keyword="房租")
+    assert single["matched_entries"] == single["total"]
+    assert not any("matched_entries" in n for n in single["notes"]), single["notes"]
+
+    # 一张凭证两条分录命中 ⇒ 两个数不等，这句必须出现（否则 agent 会把
+    # 分录条数当凭证张数报出去）。
+    make_voucher(
+        "2026-03-16",
+        dr=[("560207", "800.00", "四月房租"), ("560206", "200.00", "房租水电")],
+        cr=[("1002", "1000.00", "银行付款")],
+        posted=True,
+    )
+    multi = call_tool(
+        "search_vouchers", principal, book_id=book.id, year=2026,
+        keyword="房租")
+    assert multi["matched_entries"] > multi["total"], (
+        multi["matched_entries"], multi["total"])
+    assert any("matched_entries" in n for n in multi["notes"]), multi["notes"]
+
+
+# ---------------------------------------------------------------------
+# 会话上下文体积
+# ---------------------------------------------------------------------
+
+
+def test_工具描述尾巴压到一行且判据齐全():
+    """23 份尾巴是每次会话的固定开销，但不能为了省字节删掉任何一条判据。"""
+    from app.mcp.tools.base import AGENT_ANSWER_GUIDE
+
+    assert "\n" not in AGENT_ANSWER_GUIDE, "尾巴压成一行：每多一行就多 23 份换行"
+    for keyword in ("只答所问", "不画表", "严禁主动附带", "未记账",
+                    "照抄", "artifact"):
+        assert keyword in AGENT_ANSWER_GUIDE, f"尾巴丢了判据：{keyword}"
+    # 再压一轮：244 → 182 字符（666 → 500 字节），23 份合计每次会话少 ~3.8 KB。
+    # 判据一条没丢（上面逐个断言），只删例子与重复的修饰词。
+    assert len(AGENT_ANSWER_GUIDE) <= 190, len(AGENT_ANSWER_GUIDE)
+
+
+def test_INSTRUCTIONS不带装饰性加粗():
+    """`**` 是给人看的排版，对模型只是 token（实测 296 处）。
+
+    去掉它们不改变任何一句判据的字面内容 —— 所以这里只钉「一个都不许
+    回来」，判据本身由 ``test_mcp_caliber`` 那几条按关键词钉住。
+    """
+    from app.mcp.server import INSTRUCTIONS
+
+    assert "**" not in INSTRUCTIONS

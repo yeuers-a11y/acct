@@ -90,7 +90,8 @@ def list_proposals(response: Response,
     ).all())
     # 列表只为「找回审核链接」：动作明细一条都不内联（最多 50 张 × 500 个动作，
     # 全量塞进一次响应要几百 MB）。要看对照请打开详情。
-    return {"items": [svc.serialize(db, row, operations_limit=0) for row in rows]}
+    return {"items": [svc.serialize(db, row, operations_limit=0,
+                                    include_similar=False) for row in rows]}
 
 
 @router.get("/{proposal_id}")

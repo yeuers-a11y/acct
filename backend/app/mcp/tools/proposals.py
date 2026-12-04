@@ -94,6 +94,9 @@ _DESC_GET = (
     "查提案的状态与回执，或列出本人近期提案。"
     "传 proposal_id 时查单张提案详情（包含状态、能不能确认、阻塞原因与执行回执）；"
     "不传 proposal_id 时按创建时间倒序列出本人近期提案摘要（可按 book_id、status 如 PENDING/APPLIED 筛选）。"
+    "**摘要是粗判**：给出定位、状态与规模，其中 can_confirm 只看状态、功能开关、"
+    "令牌与权限，不含「冻结依赖是否已过期」的复核 —— 要确认之前先带 proposal_id "
+    "看一眼详情。"
     "**只能查本人名下的提案（受当前账套授权约束）**，别人的提案一律查不到。"
     "回执里要分清两件事：**还没执行**（PENDING，业务数据**未变**；"
     "REJECTED / STALE / EXPIRED / REVOKED 也是没执行）与**已经执行**"
@@ -164,9 +167,17 @@ def _notes(proposal: dict) -> list[str]:
         ]
     for warning in (proposal.get("order_warnings") or []):
         notes.append(f"号序提醒：{warning}")
-    notes.append(
-        "同一个请求重试请**用同一个 idempotency_key**：它会返回同一张提案；"
-        "换键会被当成另一批业务（会真的落两次）。")
+    # **只有这张提案还能用的时候，才说「用同一个键重试」。**
+    #
+    # 从前这句是无条件追加的，于是在 EXPIRED / REJECTED / STALE 这些状态下
+    # 与**上面刚说过**的「请更换一个新的 idempotency_key」直接打架：agent
+    # 两条都读了，不知道该用哪个键。实测同键重试一张过期提案，拿回来的仍是
+    # 那张 EXPIRED 的老提案（status=EXPIRED、can_confirm=false）——
+    # 照着「用同一个键」重试一百次也还是这张死提案。
+    if status == "PENDING":
+        notes.append(
+            "同一个请求重试请**用同一个 idempotency_key**：它会返回同一张提案；"
+            "换键会被当成另一批业务（会真的落两次）。")
     omitted = int(proposal.get("operations_truncated") or 0)
     if omitted:
         shown = len(proposal.get("operations") or [])
@@ -262,11 +273,9 @@ def get_change_proposal(
     items = api.list_my_proposals(
         tc.principal, book_id=book_id, status=status, limit=limit)
     tc.count(len(items))
-    notes = [
-        f"共返回 {len(items)} 条本人近期提案摘要（按创建时间倒序）。"
-        "要看单张提案的完整前后对照与执行回执，请带 proposal_id 再调一次本工具。",
-    ]
-    return envelope(ProposalResult, caliber="proposal", notes=notes, items=items)
+    # 列表模式没有本次特有的事实：条数就是 items 的长度，排序与「摘要 vs 详情」
+    # 的分工写在工具说明里。
+    return envelope(ProposalResult, caliber="proposal", notes=[], items=items)
 
 
 _DESC_ACCOUNTING = (
@@ -336,7 +345,10 @@ def _notes_accounting(proposal: dict) -> list[str]:
             f"这张提案当前状态是 {status or '未知'}，不可执行，业务数据未变。"
             "若要重新提交，请更换一个新的 idempotency_key（不要把这张失效链接再发给用户）。",
         ]
-    notes.append("同一个请求重试请用同一个 idempotency_key。")
+    # **只有这张提案还能用的时候，才说「用同一个键重试」**（理由与
+    # :func:`_notes` 同一份）：无条件追加会与上面刚说过的「换新键」直接打架。
+    if status == "PENDING":
+        notes.append("同一个请求重试请用同一个 idempotency_key。")
     return notes
 
 

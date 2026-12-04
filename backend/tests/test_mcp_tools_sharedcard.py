@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import pathlib
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from decimal import Decimal
 
@@ -149,6 +150,26 @@ def _call(fn, **kwargs):
 
 
 
+#: 数一数某张表被读了几次（只读探针，不改任何行为）。
+@contextmanager
+def _count_table_reads(fragment: str):
+    from sqlalchemy import event
+
+    from app.core.db import engine
+
+    reads = []
+
+    @event.listens_for(engine, "before_cursor_execute")
+    def _before(conn, cursor, statement, parameters, context, executemany):
+        if fragment in statement and statement.lstrip().upper().startswith("SELECT"):
+            reads.append(statement)
+
+    try:
+        yield reads
+    finally:
+        event.remove(engine, "before_cursor_execute", _before)
+
+
 # --------------------------------------------------------------------------- 用例
 
 def _card_with_members(shared, client, auth, cash_subjects, name="MCP共享卡"):
@@ -176,6 +197,21 @@ def test_卡清单只列自己的卡(shared, client, auth, ctx, books2, cash_sub
     # 成员账套与登记科目一起给出来 —— AI 才知道这条线跨了几本账。
     assert source["member_book_count"] == 2, source
     assert {m["book_id"] for m in source["members"]} == {b.id for b in books2}, source
+
+
+def test_卡清单不读工作台的归属表(shared, client, auth, ctx, books2, cash_subjects):
+    """MCP 卡清单只要卡、成员与「有没有对账单」—— 不读待复核角标的归属表。
+
+    归属表是这个查询里最大的一组行（每份对账单的每一行一条）。工作台要
+    「已归属 / 待复核」角标才读它；MCP 的 ``list_fund_sources`` 不展示这个数，
+    每次会话都白读一遍是纯损耗。
+    """
+    card_id = _card_with_members(shared, client, auth, cash_subjects)
+    _upload(shared, client, auth, card_id)  # 有对账单才有归属行可读
+    with _count_table_reads("sharedcard_alloc") as reads:
+        body = _call(detail.list_fund_sources, ctx=ctx, book_id=books2[0].id)
+    assert any(item["id"] == f"shared_card:{card_id}" for item in body["sources"])
+    assert not reads, f"列资金卡读了归属表：{reads}"
 
 
 def test_银行资金线读得到且余额在整条线上算(shared, client, auth, ctx, books2, cash_subjects):
@@ -210,9 +246,12 @@ def test_账面资金线带每笔之后的余额(shared, client, auth, ctx, book
     # 期间、成员、汇总都在，AI 才认得出这是一条线。
     assert body["members"], body
     assert body["summary"]["entry_count"] == 0, body["summary"]
-    assert any("登记科目" in note for note in body["notes"]), body["notes"]
-    # 关键口径必须写着：合计不等于这张卡的应有余额。
-    assert any("不等于这张卡" in note or "合计" in note for note in body["notes"]), body["notes"]
+    # 口径（登记科目、合计不等于应有余额、方向）都在工具说明里，回包不再复述；
+    # 空范围只解释这一次为什么是空的。
+    from app.mcp.tools.sharedcard import _DESC_LEDGER
+    assert "登记科目" in _DESC_LEDGER
+    assert "不等于这张卡的应有余额" in _DESC_LEDGER
+    assert any("没有账面分录" in note for note in body["notes"]), body["notes"]
     # **有对账单时不能说「银行侧是空的」** —— 那句话只在真没上传对账单时说。
     assert body["bank_available"] is True, body
     assert not any("没有可读的对账单流水" in note for note in body["notes"]), body["notes"]
@@ -291,6 +330,95 @@ def test_读别人的卡读不到(db, shared, client, auth, ctx, admin_user, pla
     # 文案要说清是「不存在或不属于你」，而不是「权限不足」——
     # 后者会让人以为换个账号就能看。
     assert "不属于你" in error["message"], error
+
+
+# --------------------------------------------------------------------------- 可见范围与空卡
+
+
+def _visible_card_principal(db, card_id, plain_user, books, admin_user):
+    """把这张卡改成「所有人可见」，并让普通用户拥有**指定的那几本**成员账套。"""
+    from app.models.sharedcard import SharedCardCard
+    from app.sharedcard.access import grant_sharedcard_access
+
+    card = db.get(SharedCardCard, card_id)
+    card.visible_to_all = True
+    grant_sharedcard_access(db, plain_user.id, granted_by=admin_user.id)
+    for book in books:
+        db.add(UserBook(user_id=plain_user.id, book_id=book.id, role="OWNER"))
+    db.commit()
+    return McpPrincipal(user_id=plain_user.id, username=plain_user.username,
+                        token_id=0, token_name="test")
+
+
+def test_别人可见的卡上按account查也要改道(db, shared, client, auth, admin_user,
+                                       plain_user, books2, cash_subjects):
+    """**「能看见这张卡」与「这个科目在哪张卡上」必须是同一个判据。**
+
+    主人打开「所有人可见」、而我又拥有它**全部成员账套**时，我能看见这张卡：
+    ``list_fund_sources`` 只列 ``shared_card:<id>``（普通账户被成员关系吃掉，
+    不再单列）。这时拿 ``account:<账套>:<科目>`` 去查，**必须同样改道**回整张卡。
+
+    从前改道那一处只认 ``owner_user_id == 我``，于是同一件事实两个工具两种
+    口径：清单说「这是共享卡」，资金线却静默回一本账的对账单 —— 正是改道
+    要避免的「照着半本账下结论」。
+    """
+    card_id = _card_with_members(shared, client, auth, cash_subjects)
+    other = _visible_card_principal(db, card_id, plain_user, books2, admin_user)
+    ctx_other = _ctx(other)
+    item = cash_subjects[0]
+
+    listing = _call(detail.list_fund_sources, ctx=ctx_other, book_id=item["book"].id)
+    ids = [source["id"] for source in listing["sources"]]
+    assert f"shared_card:{card_id}" in ids, ids
+    assert f"account:{item['book'].id}:{item['cash'].id}" not in ids, ids
+
+    body = _call(detail.get_fund_line, ctx=ctx_other,
+                 source_id=f"account:{item['book'].id}:{item['cash'].id}")
+    assert body["source_kind"] == "SHARED_CARD", body
+    assert body["source_id"] == f"shared_card:{card_id}", body
+    assert any("属于共享卡" in note for note in body["notes"]), body["notes"]
+
+
+def test_只拥有部分成员账套就看不见这张卡(db, shared, client, auth, admin_user,
+                                    plain_user, books2, cash_subjects):
+    """**缺一本就看不见**：各账套合起来才是这张卡的完整数。
+
+    只看得到一半成员的人拿到的是**半张卡**的流水 —— 那个视角本身就是错的，
+    所以他既不该在清单里看到这张卡，也不该被改道过去（按普通账户读，并落进
+    他自己那本账的口径）。
+    """
+    card_id = _card_with_members(shared, client, auth, cash_subjects)
+    # 两本成员账套里只给他第一本。
+    other = _visible_card_principal(db, card_id, plain_user, books2[:1], admin_user)
+    ctx_other = _ctx(other)
+    item = cash_subjects[0]
+
+    listing = _call(detail.list_fund_sources, ctx=ctx_other, book_id=item["book"].id)
+    ids = [source["id"] for source in listing["sources"]]
+    assert f"shared_card:{card_id}" not in ids, ids
+    assert f"account:{item['book'].id}:{item['cash'].id}" in ids, ids
+
+    body = _call(detail.get_fund_line, ctx=ctx_other,
+                 source_id=f"account:{item['book'].id}:{item['cash'].id}")
+    assert body["source_kind"] == "ACCOUNT", body
+
+
+def test_没有对账单的卡回空线而不是报错(shared, client, auth, ctx, books2, cash_subjects):
+    """**「还没有流水」是事实，不是失败。**
+
+    普通账户路径在没导入过对账单时回的是一条带说明的空线；共享卡路径从前
+    直接 ``is_error=true``（页面那句「还没有银行流水可读」），agent 于是把
+    「这张卡还没导入对账单」说成「查询失败」，还拿不到卡名与成员 —— 两种
+    形状、同一种事实。现在两条路一致：``total=0`` + 一句「没有可读的流水」。
+    """
+    card_id = _card_with_members(shared, client, auth, cash_subjects)
+    body = _call(detail.get_fund_line, ctx=ctx, source_id=f"shared_card:{card_id}")
+    assert body["source_kind"] == "SHARED_CARD", body
+    assert body["total"] == 0 and body["rows"] == [], body
+    assert body["summary"]["income_total"] == "0.00", body["summary"]
+    assert body["summary"]["chain_status"] == "UNVERIFIABLE", body["summary"]
+    assert body["source_name"] == "MCP共享卡", body
+    assert any("没有可读的对账单流水" in note for note in body["notes"]), body["notes"]
 
 
 # --------------------------------------------------------------------------- reconciled 的口径
@@ -402,16 +530,19 @@ def test_账面侧的说明说清reconciled与银行侧用哪个工具(shared, c
 
     账面侧的银行对家是 ``get_fund_line(source_id="shared_card:<卡 id>")``；
     两边要调两次、自己逐笔比 —— 宿主不给候选，也不给两侧差额。
+
+    这些是**静态口径**，只写在工具说明里；notes 只放这次调用特有的事实，
+    不复述说明（否则每次回包都多背一遍同样的字）。
     """
     payload = {"card": {"id": 1}, "members": [], "periods": [], "bridges": [],
                "summary": {"chain_ok": True}, "issues": [], "rows": [],
                "page": 1, "page_size": 50, "total": 0}
     monkeypatch.setattr(service, "ledger_line", lambda *a, **k: payload)
     body = _call(sharedcard.get_shared_card_ledger_line, ctx=ctx, card_id=1)
-    assert any("get_fund_line" in note for note in body["notes"]), body["notes"]
-    # reconciled 的口径写在说明里：核对组，不是余额对平。
-    assert any("核对组" in note for note in body["notes"]), body["notes"]
     assert "get_fund_line" in sharedcard._DESC_LEDGER, sharedcard._DESC_LEDGER
+    # reconciled 的口径写在说明里：核对组，不是余额对平。
+    assert "核对组" in sharedcard._DESC_LEDGER, sharedcard._DESC_LEDGER
+    assert not any("get_fund_line" in note for note in body["notes"]), body["notes"]
 
 
 @pytest.mark.parametrize("bank_available, 说没有可读对账单", [

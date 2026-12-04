@@ -149,7 +149,10 @@ def test_search_vouchers_default_is_compact(db, book, make_voucher, ctx):
     assert item["voucher_id"] > 0
     assert item["entries"] == []
     assert item["total_debit"] == "12800.00"
-    assert any("include_entries=true" in note for note in result["notes"])
+    # 「默认只给凭证头」由**返回体本身**证明（entries 为空），怎么打开分录写在
+    # 工具说明与入参 schema 里 —— 回包不再逐次复述那句参数说明。
+    from app.mcp.tools.detail import _DESC_SEARCH
+    assert "include_entries=true" in _DESC_SEARCH
 
 
 def test_search_vouchers_keyword_does_not_match_subject_name(

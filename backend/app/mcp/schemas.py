@@ -416,9 +416,18 @@ class UpdateBookNotesResult(McpResult):
 
     book_id: int = Field(description="账套 id")
     book_name: str = Field(default="", description="账套名")
-    previous_notes: str = Field(default="", description="更新前的旧口径备忘")
+    previous_notes: str = Field(
+        default="", description="更新前的旧口径备忘（内容没变时省略 —— 那时它与现值逐字相同）")
     accounting_notes: str = Field(default="", description="当前已落库的最新口径备忘")
     updated: bool = Field(description="内容是否发生实际变化（相同文本重复写入时为 false）")
+
+    @model_serializer(mode="wrap")
+    def _omit_same_previous(self, handler):
+        data = handler(self)
+        # 没改动时「旧值」就是现值：同一段最长 1000 字的文本回两遍，纯属占上下文。
+        if not data.get("updated"):
+            data.pop("previous_notes", None)
+        return data
 
 
 # --------------------------------------------------------------------- 明细类
@@ -853,6 +862,8 @@ class ProposalView(_Row):
     id: str = Field(default="", description="提案号（高熵随机串，只用于定位，不是授权凭证）")
     book_id: int = Field(default=0, description="账套 id")
     book_name: str = Field(default="", description="账套名")
+    company_name: str = Field(
+        default="", description="公司主体名（与账套名不同：一本账挂在某个公司名下）")
     period_code: str = Field(
         default="", description="提案范围：单月为 YYYY-MM；年度提案为 YYYY；纯科目提案为空")
     periods: list[str] = Field(
@@ -901,16 +912,64 @@ class ProposalView(_Row):
     order_warnings: list[str] = Field(
         default_factory=list,
         description="日期倒序提醒（存在补录更早日期凭证时出现，提示确认后记账/结账前执行整理）")
-    operation_count: Optional[int] = Field(
-        default=None, description="动作总数（列表摘要时给出）")
 
     @model_serializer(mode="wrap")
     def _omit_optional_meta(self, handler):
         data = handler(self)
         if not data.get("order_warnings"):
             data.pop("order_warnings", None)
-        if data.get("operation_count") is None:
-            data.pop("operation_count", None)
+        return data
+
+
+class ProposalSummary(_Row):
+    """列表里的一张提案：**够定位、够看清状态**，不含动作与回执明细。
+
+    摘要与详情分工：摘要回答「我提的那几张现在怎么样了」—— 定位（id、账套、
+    期间）、状态（status / can_confirm / blocked_reason）、规模
+    （operation_count）与出处（reason / 时间）；要看某一行的前后对照、执行
+    回执与相近提案提示，带 id 查详情。
+
+    ``can_confirm`` 在这里是**粗判**：只看状态、功能开关、令牌与账套权限。
+    「冻结依赖是否已过期」（余额、引用、期间被别的操作动过）要按当前库把
+    整份预览重演一遍，几十行逐张做就是几十次预演 —— 那件事交给详情与确认接口，
+    也正是它俩存在的意义。
+    """
+
+    id: str = Field(default="", description="提案号（高熵随机串，只用于定位，不是授权凭证）")
+    book_id: int = Field(default=0, description="账套 id")
+    book_name: str = Field(default="", description="账套名")
+    company_name: str = Field(default="", description="公司主体名")
+    period_code: str = Field(
+        default="", description="提案范围：单月为 YYYY-MM；年度提案为 YYYY；纯科目提案为空")
+    periods: list[str] = Field(
+        default_factory=list, description="实际覆盖的期间（YYYY-MM，按先后排）")
+    action_family: Optional[str] = Field(
+        default=None, description="动作族：VOUCHER_EDIT / VOUCHER_DELETE / SUBJECT / "
+                                  "VOUCHER_STATUS / ORGANIZE / CARRY_FORWARD / PERIOD_STATUS")
+    status: str = Field(default="", description="提案状态：PENDING / APPLIED / REJECTED / "
+                                                "STALE / EXPIRED / REVOKED")
+    can_confirm: bool = Field(
+        default=False, description="此刻是否可以确认（**粗判**：只含状态、开关、令牌与权限，"
+                                   "依赖是否过期以详情为准）")
+    blocked_reason: Optional[str] = Field(
+        default=None, description="不能确认的原因（可确认时省略）")
+    executed_directly: bool = Field(
+        default=False, description="是否由 AI 直接执行（免身份验证，没有等人确认就落库）")
+    review_url: Optional[str] = Field(
+        default=None, description="审核链接（只定位，不授权；直接执行的动作没有，省略）")
+    created_at: Optional[str] = Field(default=None, description="创建时刻")
+    expires_at: Optional[str] = Field(default=None, description="过期时刻")
+    reason: str = Field(default="", description="AI 提供的变更依据（**非系统校验结论**）")
+    operation_count: int = Field(default=0, description="动作总数")
+    error: Optional[dict[str, Any]] = Field(
+        default=None, description="提案自身的结构化错误（没出错时省略）")
+
+    @model_serializer(mode="wrap")
+    def _omit_absent(self, handler):
+        data = handler(self)
+        for key in ("blocked_reason", "review_url", "error"):
+            if data.get(key) is None:
+                data.pop(key, None)
         return data
 
 
@@ -923,7 +982,8 @@ class ProposalResult(McpResult):
     """
 
     proposal: Optional[ProposalView] = Field(default=None, description="单张提案快照（列表查询时为空）")
-    items: list[ProposalView] = Field(default_factory=list, description="提案列表摘要（单张查询时省略）")
+    items: list[ProposalSummary] = Field(
+        default_factory=list, description="提案列表摘要（单张查询时省略）")
 
     @model_serializer(mode="wrap")
     def _omit_unused_branch(self, handler):
@@ -1324,7 +1384,7 @@ class FundLineSource(_Row):
 class FundLineRow(_Row):
     """连续资金线里的一笔银行交易。"""
 
-    id: str = Field(default="", description="稳定交易标识（普通账户为流水行 id，共享卡为插件交易 id）")
+    id: str = Field(default="", description="稳定交易标识（普通账户为流水行 id，共享卡为宿主交易 id，形如 tx-2258）")
     tx_date: str = Field(default="", description="交易日期 YYYY-MM-DD；无法识别时为空串")
     tx_time: str = Field(default="", description="交易时间；原文件没有时为空串")
     direction: str = Field(default="", description="IN 收入 / OUT 支出 / UNKNOWN 未知")
@@ -1571,8 +1631,8 @@ class SharedCardLedgerLineResult(McpResult):
 
     card: SharedCardBrief = Field(default_factory=SharedCardBrief, description="这张卡")
     members: list[SharedCardMember] = Field(default_factory=list, description="成员账套与登记科目")
-    #: 默认 True 是给**旧版插件**的：2.4.x / 2.5.0 不回这个字段，缺键不能当成
-    #: 「银行侧是空的」—— 那会对有对账单的卡说假话。
+    #: 默认 True 是给**旧版共享卡对账端**的：2.4.x / 2.5.0 不回这个字段，缺键
+    #: 不能当成「银行侧是空的」—— 那会对有对账单的卡说假话。
     bank_available: bool = Field(
         default=True,
         description="银行侧有没有可读的流水；false = 这张卡没有对账单，"
@@ -1593,7 +1653,7 @@ class SharedCardLedgerLineResult(McpResult):
     page_size: int = Field(default=0, description="每页条数")
     paging: Optional[Paging] = Field(
         default=None,
-        description="分页自描述：请求的页长、实际页长（由插件决定）、**本次内联行数**、"
+        description="分页自描述：请求的页长、实际页长（由服务端决定）、**本次内联行数**、"
                     "还有没有下一页。翻页按 page_size_effective 算，不要按 returned")
     total: int = Field(default=0, description="范围内总笔数")
 
@@ -1689,7 +1749,7 @@ class SharedCardVoucherLinksResult(McpResult):
     page_size: int = Field(default=0, description="每页条数")
     paging: Optional[Paging] = Field(
         default=None,
-        description="分页自描述：请求的页长、实际页长（由插件决定）、**本次内联条数**、"
+        description="分页自描述：请求的页长、实际页长（由服务端决定）、**本次内联条数**、"
                     "还有没有下一页。翻页按 page_size_effective 算，不要按 returned")
     total: int = Field(default=0, description="范围内关联总条数（不受分页影响）")
 
@@ -1754,7 +1814,7 @@ class AccountLedgerRow(SharedCardLedgerRow):
     在普通账户上不适用」，不是另立一份：
 
     * ``id``：宿主的明细账不暴露分录主键，恒为 ``null``（默认序列化时省略，避免每行空占位）；
-    * ``reconciled``：普通账户没有人工核对组（那是共享卡对账插件的模型），
+    * ``reconciled``：普通账户没有人工核对组（那是共享卡对账的模型），
       恒为 ``false``。
     """
 
@@ -1770,7 +1830,7 @@ class AccountLedgerRow(SharedCardLedgerRow):
     reconciled: bool = Field(
         default=False,
         description="这一笔**是否在有效的人工核对组里**。普通账户没有人工核对组"
-                    "（那是共享卡对账插件的模型），所以恒为 false —— 它只说明"
+                    "（那是共享卡对账的模型），所以恒为 false —— 它只说明"
                     "此刻不在任何有效组里，与两侧余额是否相等、凭证是否记账都无关，"
                     "也不等于从未核对过。")
 
@@ -1891,6 +1951,29 @@ class DesignRow(_Row):
                     "就存在这里**（label_right / kind_left / kind_right / "
                     "indent_right / bold_right / line_left / line_right / "
                     "source_row_no）—— 只看 label 会以为右栏是空的")
+
+    @model_serializer(mode="wrap")
+    def _omit_default_flags(self, handler):
+        """``bold`` / ``hidden`` 为默认的 ``False`` 时不印出来。
+
+        **为什么省。** 实测内置资产负债表 33 行里 ``bold`` 全部是 ``false``、
+        ``hidden`` 32/33 是 ``false`` —— 这两个键逐行重复 33 遍，是这张
+        返回体里最没信息量的一部分。默认就是「不加粗、不隐藏」，不印等于
+        同一个意思。
+
+        **为什么省掉不改变语义。** 写路径是**逐键合并**（``style_merge=True``，
+        见 ``reports/design.py::update_row``）：回传时没给的键保持原值，只有
+        显式给 ``null`` 才是删键。所以 agent 读到一份省掉默认键的结构、再原样
+        回传，库里一个字节都不会变。真为 ``true`` 的行照旧印出来。
+
+        **``structure_digest`` 不受影响** —— 指纹按完整结构算（见
+        ``reports.py::_design_payload``），``expected_digests`` 的判据没变。
+        """
+        data = handler(self)
+        for key in ("bold", "hidden"):
+            if data.get(key) is False:
+                data.pop(key, None)
+        return data
 
 
 class DesignCol(_Row):

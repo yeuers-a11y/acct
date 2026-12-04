@@ -38,13 +38,57 @@ from app.models.sharedcard import (SharedCardAlloc, SharedCardCard,
                                   SharedCardStmt)
 from app.models.system import SysUser, UserBook
 
-__all__ = ["Ctx", "ctx_dep", "TABLES"]
+__all__ = ["Ctx", "ctx_dep", "TABLES", "visible_card_clause"]
+
+
+def visible_card_clause(user_id: int):
+    """「这个用户**能看见**哪些共享卡」的**唯一判据**（一条 SQL 条件）。
+
+    判据只有两条：**卡归他**，或者**主人打开了「所有人可见」且他拥有这张卡的
+    全部成员账套**。
+
+    **为什么抽成一个函数。** 这个判据有三个出口：共享卡自己的读作用域
+    （:meth:`_Data._scope`）、MCP 的 ``list_fund_sources``（经
+    ``sharedcard.service.list_cards``）、以及 ``get_fund_line`` 遇到「这个
+    科目登记在共享卡上」时的**自动改道**（``tools/sharedcard.card_for_subject``）。
+    从前改道那一处自己写了一份 ``owner_user_id == 我``，于是**别人打开
+    「所有人可见」的卡**上，两个出口互相打架：``list_fund_sources`` 只列
+    ``shared_card:<id>``（普通账户被成员关系吃掉、不再单列），拿
+    ``account:<账套>:<科目>`` 去查却**不改道**，静默回一本账的对账单 ——
+    正是改道要避免的「照着半本账下结论」。判据只写一份，三处同时成立。
+
+    参数是**用户 id 而不是用户对象**：判据只认 ``UserBook`` 里的账套集合，
+    调用方指定不了集合。
+    """
+    mine = SharedCardCard.owner_user_id == user_id
+    my_books = select(UserBook.book_id).where(UserBook.user_id == user_id)
+    # 没有成员的空卡不外露：一张没有成员的卡没有「全部成员账套」可言。
+    #
+    # ``correlate`` 必须显式写：这两个子查询**内部就有** ``SharedCardMember``，
+    # 它们只能与 ``SharedCardCard`` 相关联。不写的话，外层查询一旦 join 了
+    # 成员表（MCP 改道那条就是），SQLAlchemy 的自动关联会把成员表从子查询的
+    # FROM 里摘掉，编译期直接报「no FROM clauses」。
+    has_member = exists(
+        select(SharedCardMember.id)
+        .where(SharedCardMember.card_id == SharedCardCard.id)
+        .correlate(SharedCardCard))
+    missing_member = exists(
+        select(SharedCardMember.id)
+        .where(
+            SharedCardMember.card_id == SharedCardCard.id,
+            SharedCardMember.book_id.notin_(my_books))
+        .correlate(SharedCardCard))
+    shared = and_(SharedCardCard.visible_to_all.is_(True),
+                  has_member, ~missing_member)
+    return or_(mine, shared)
+
 
 #: 共享卡自己的七张表：**表名 → (ORM 模型, 作用域)**。
 #:
 #: 作用域只有两种，与插件 manifest 里的声明一一对应：
 #:
-#: * ``user`` —— 卡表。读按 ``owner_user_id == 当前用户``，写由宿主盖上归属。
+#: * ``user`` —— 卡表。读按 :func:`visible_card_clause`（归我 + 我拥有全部成员
+#:   账套的「所有人可见」卡），写由宿主盖上归属。
 #: * ``book`` —— 其余六张。一行落在某本账里，读按账套收窄。
 TABLES: dict[str, tuple[type, str]] = {
     "sharedcard_card": (SharedCardCard, "user"),
@@ -208,25 +252,11 @@ class _Data:
             raise HTTPException(400, "用户作用域表没有账套范围，不能跨账套读取")
         if book_id is not None:
             raise HTTPException(400, "用户作用域表不能指定 book_id")
-        mine = model.owner_user_id == user.id
-        if model is not SharedCardCard or write:
-            return mine
-        # **「所有人可见」是开关，不是把私有卡直接放开**：只有主人打开开关，
-        # 并且对方**拥有这张卡的全部成员账套**时才可见 —— 各账套合起来才是
-        # 这张卡的完整数，缺一本的视角本身就是错的。
-        #
-        # 判定在这里、不在业务层：调用方指定不了账套集合，名单永远来自
-        # ``UserBook``。没有成员的空卡也不外露（``has_member``）。
-        my_books = select(UserBook.book_id).where(UserBook.user_id == user.id)
-        has_member = exists(
-            select(SharedCardMember.id).where(
-                SharedCardMember.card_id == model.id))
-        missing_member = exists(
-            select(SharedCardMember.id).where(
-                SharedCardMember.card_id == model.id,
-                SharedCardMember.book_id.notin_(my_books)))
-        shared = and_(model.visible_to_all.is_(True), has_member, ~missing_member)
-        return or_(mine, shared)
+        # **读**放行「所有人可见」的卡，**写**仍只认归属用户 —— 见
+        # :func:`visible_card_clause`（那条判据只写一份，MCP 的改道也用它）。
+        if model is SharedCardCard and not write:
+            return visible_card_clause(user.id)
+        return model.owner_user_id == user.id
 
     def read(self, name: str, *, book_id=None, limit=100, offset=0, where=None,
              order_by=None, across_books=False) -> list[dict]:

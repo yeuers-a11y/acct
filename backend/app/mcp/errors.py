@@ -144,8 +144,33 @@ class McpNotFoundError(McpError):
     status_code = 404
 
 
+def no_periods_error() -> McpNotFoundError:
+    """这本账**一个会计期间都没有** —— 是事实，不是调用方的参数错误。
+
+    同一个事实有好几个出口（余额表、月度明细、明细账、收支趋势），从前各有
+    各的写法：三处 ``bad_request``、一处 ``not_found``。``bad_request`` 会让
+    agent 以为「换个参数就能查到」而去重试、去猜期间 —— 而这里根本没有期间
+    可猜。
+    """
+    return McpNotFoundError(
+        "该账套还没有会计期间：这本账还没有可查的账期，换参数也查不到"
+        "（不是请求写法的问题）。")
+
+
 class McpBadRequest(McpError):
-    """入参不合法：期间不存在、年度不存在、区间超限、科目跨年……"""
+    """入参不合法：格式不对、区间超限、科目跨年、枚举取值不在表里……
+
+    **与 :class:`McpNotFoundError` 的分界是「换个参数有没有用」。**
+
+    * ``bad_request`` —— 有可改的方向，文案就该给出那个方向：问的期间**不在
+      账套的期间范围里**（那会列出「现有期间 X ~ Y」）、年度超出范围、区间
+      超限、枚举取值打错。这些都是「换个参数再试」就能对的。
+    * ``not_found`` —— 换参数也没用，账上就是没有：**整本账一个期间都没有**
+      （见 :func:`no_periods_error`）、科目不存在、期间 id 不属于这本账。
+
+    两边都用 ``bad_request`` 教过 agent 去重试一个根本不存在的东西 ——
+    「这个账套还没有会计期间」从前就是 ``bad_request``。
+    """
 
     code = "bad_request"
     status_code = 400
@@ -575,6 +600,6 @@ def to_mcp_error(exc: Exception, *, request_id: str = "-") -> McpError:
 __all__ = [
     "ERROR_CALIBER", "McpAuthError", "McpBadRequest", "McpError",
     "McpForbiddenError", "McpInternalError", "McpNotFoundError", "McpNotSupportedError", "McpTimeoutError",
-    "McpRateLimited", "dbapi_to_mcp_error", "error_payload",
+    "McpRateLimited", "dbapi_to_mcp_error", "error_payload", "no_periods_error",
     "internal_error", "to_mcp_error",
 ]

@@ -62,7 +62,8 @@ from app.mcp.coverage import (
     coverage_note,
     voucher_coverage,
 )
-from app.mcp.errors import McpBadRequest, McpError, McpNotFoundError
+from app.mcp.errors import (McpBadRequest, McpError, McpNotFoundError,
+                            no_periods_error)
 from app.mcp.schemas import (
     IncomeExpenseTrendResult,
     RenderReportResult,
@@ -109,6 +110,7 @@ TREND_DESCRIPTION = (
     "按月（或按季 / 按年）给出某个账套某一会计年度的收入、费用与净额"
     "（损益口径，已排除结转凭证）。"
     "金额单位为元、两位小数，以字符串承载。"
+    "负数是红字（冲销），不是「少收了一笔」。"
     "默认已记账与未记账的都统计（当期通常还没结账，未记账凭证是常态）；"
     "只看已记账请传 include_unposted=false。"
     "同比只比**同月区间**（本年有数的那几个月 vs 上一年同样的那几个月），"
@@ -144,6 +146,9 @@ REPORT_DESCRIPTION = (
     "结果在 books[]（含每本的 status / quality / checks / notes 与失败原因）；"
     "顶层字段仍只属于 book_id 那本。跨账套**不合并报表行**，也拒绝模板、期间"
     "靠账套内 id（template_id / period_id）。"
+    "**同一张表里两类列口径不同**：损益列（本期金额 / 本年累计等）已排除结转凭证，"
+    "与总账、科目余额表的差额即本期结转凭证金额；期末 / 年初余额列走账簿口径"
+    "（含结转），与总账、科目余额表逐分相同。"
 )
 
 #: 趋势工具支持的粒度。
@@ -426,7 +431,21 @@ def _trend_one_book(tc, book_id: int, year: int, gran: str,
     every = all_periods(tc.db, book_id)
     periods = [p for p in every if p.year == year]
     if not periods:
-        span = (f"{every[0].code} ~ {every[-1].code}" if every else "（该账套还没有会计期间）")
+        if not every:
+            # **整本账一个期间都没有** —— 与余额表/明细账同一个事实、同一个码
+            # （见 ``errors.no_periods_error``）。从前这里报 bad_request，而
+            # 文案还把「还没有会计期间」套进「现有期间：」的括号里，读起来像
+            # 参数写错了。
+            if not member:
+                raise no_periods_error()
+            message = "该账套还没有会计期间"
+            return {"status": "NO_PERIOD", "series": [], "totals": None,
+                    "yoy": None, "yoy_basis": None, "coverage": None, "year": year,
+                    "notes": [f"{message} —— 这一年的收支是**未知**，不是 0。"],
+                    "error": {"code": "no_period", "message": message}}
+        # 有期间、但没有**这一年**的：这是「年度问错了」，现有期间就是可改的
+        # 方向 —— 所以仍报 bad_request，并把区间给出来。
+        span = f"{every[0].code} ~ {every[-1].code}"
         message = f"该账套没有 {year} 年的会计期间（现有期间：{span}）"
         if not member:
             raise McpBadRequest(message)
@@ -450,11 +469,11 @@ def _trend_one_book(tc, book_id: int, year: int, gran: str,
         tc.db, book_id, periods, include_unposted)
     cov_note = coverage_note(coverage)
 
-    notes = [
-        "本次口径：%s；金额单位元、两位小数，负数是红字（冲销）。" % (
-            "已记账与未记账都统计" if include_unposted
-            else "只统计**已记账**（POSTED）凭证"),
-    ]
+    # 「含未记账」由 coverage_note 在真有未记账凭证时说、并带张数；单位与
+    # 红字约定写在工具说明里。notes 从空开始，只装这次调用特有的事实。
+    notes: list[str] = []
+    if not include_unposted:
+        notes.insert(0, "本次**只统计已记账**（POSTED）凭证。")
     if cov_note:
         notes.insert(0, cov_note)
     if not subjects:
@@ -1091,7 +1110,7 @@ def _find_period(db, book_id: int, period_code: Optional[str],
         return _period_by_code(db, book_id, period_code)
     period = current_period(db, book_id)
     if period is None:
-        raise McpNotFoundError("该账套还没有会计期间")
+        raise no_periods_error()
     return period
 
 
@@ -1242,18 +1261,29 @@ def _render_one_book(tc, book, template: ReportTemplate, period: Period, *,
     } for c in cols]
 
     cov_note = coverage_note(coverage)
+    unposted = int(coverage.get("unposted_vouchers") or 0)
 
-    notes = [
-        ("本次含未记账凭证（与界面已记账报表差在草稿部分）。"
-         if include_unposted else
-         "本次只含已记账凭证，与界面报表逐格一致 —— 两边数字应当完全相同。"),
-    ]
-    if include_unposted and (coverage.get("unposted_vouchers") or 0) > 0:
+    # **一条口径只说一次。** 从前这里最多会出三条说同一件事的 note：
+    # 「本次含未记账凭证（与界面已记账报表差在草稿部分）」、
+    # coverage_note 的「含未记账、数会变」、以及「这张表是草稿口径的预计报表
+    # ——数会变」。同一个回包里同一条口径说三遍，agent 会照着复述，用户看到
+    # 的就是一串「注意这是草稿」。
+    notes: list[str] = []
+    if include_unposted and unposted:
         notes.append(
-            "以上未记账凭证还没入账 —— 这张表里**含它们的金额**，是「草稿口径的"
-            "预计报表」，不是已入账报表；它们记上账（或被改、被删）后这个数会变。"
-            "只看已记账请传 include_unposted=false。")
-    if cov_note:
+            f"这张表含 {unposted} 张未记账凭证：金额是「草稿口径的预计报表」，"
+            "与界面已记账报表的差就在草稿部分；它们记上账（或被改、被删）后"
+            "这个数会变。只看已记账请传 include_unposted=false。")
+    elif include_unposted:
+        # 默认口径含未记账，但**这个区间里一张草稿都没有** —— 两边逐格一致，
+        # 没有需要提醒的口径差。从前那句断言「差在草稿部分」在此时是假话；
+        # 现在干脆不说 —— 「什么都没发生」不值得一条 note。
+        pass
+    else:
+        notes.append("本次只含已记账凭证，与界面报表逐格一致 —— 两边数字应当完全相同。")
+    # 含未记账且有草稿时，上面那句已经把 coverage_note 要说的说完（张数 + 数
+    # 会变），不再叠一条；其余情形（只看已记账、区间里一张凭证都没有）照旧。
+    if cov_note and not (include_unposted and unposted):
         notes.insert(0, cov_note)
     if not include_unposted and (coverage.get("excluded_unposted_vouchers") or 0):
         notes.append(
@@ -1283,26 +1313,17 @@ def _render_one_book(tc, book, template: ReportTemplate, period: Period, *,
         notes.append(
             f"coverage 覆盖 {coverage_periods[0].code} ~ {coverage_periods[-1].code}"
             f"（{scope}）：这是本表数字实际依赖的取数区间，不只是当前期。")
-    if caliber == "report":
-        notes.append(
-            "「本期金额」「本年累计」等损益列已排除结转凭证；"
-            "这些列与总账 / 科目余额表的差额，即本期结转凭证金额。")
-    else:
-        notes.append("期末 / 年初余额列走账簿口径（含结转凭证），与总账、科目余额表逐分相同。")
-
     carry = result.get("carry_forward_period_amount")
     carry = money_str(carry) if carry is not None else None
     if carry is not None:
         notes.append(f"本期结转凭证借方合计 {carry} 元。")
     if omitted_zero_rows:
         notes.append(
-            f"已按 include_zero=false 省略 {omitted_zero_rows} 行全为 0.00 的明细行（加粗合计行已保留）。")
+            f"省略了 {omitted_zero_rows} 行全为 0.00 的明细行（加粗合计行已保留）。")
 
     errors = result.get("errors") or []
     if errors:
         notes.append(f"有 {len(errors)} 个单元格的公式报错（见 errors），其余单元格照常算出。")
-    if not include_formula:
-        notes.append("本次不返回公式；排查模板公式时请传 include_formula=true。")
 
     return {
         "caliber": caliber,

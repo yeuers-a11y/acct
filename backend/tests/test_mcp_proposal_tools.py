@@ -498,3 +498,202 @@ def test_search_vouchers输出非空aux_ref(client, book, subjects, admin_user, 
     entries = res["items"][0]["entries"]
     assert entries[0].get("aux_ref") == {"project": "项目X"}
     assert "aux_ref" not in entries[1]
+
+
+def test_过期提案的回执不再自相矛盾(client, book, subjects, admin_user,
+                             proposal_token, db):
+    """已失效的提案**不能**再劝 agent「用同一个键重试」。
+
+    **曾经的真缺陷。** 回执末尾无条件追加一句「同一个请求重试请用同一个
+    idempotency_key」，而 EXPIRED / REJECTED / STALE 状态下**上面刚说过**
+    「请更换一个新的 idempotency_key」—— 两条直接打架，agent 读完不知道该
+    用哪个键。实测同键重试一张过期提案，拿回来的仍是那张 EXPIRED 的老提案
+    （can_confirm=false），照着「用同一个键」重试一百次也还是这张死提案。
+    """
+    from datetime import timedelta
+
+    from app.accounting import mcp_proposals as api
+
+    payload = _payload(book, subjects)
+    status, first = call_tool(client, proposal_token, "propose_voucher_changes", payload)
+    assert status == 200, first
+    pid = first["proposal"]["id"]
+
+    # 把这张提案改到已过期。
+    with SessionLocal() as s:
+        row = s.get(McpProposal, pid)
+        row.expires_at = api._now() - timedelta(minutes=1)
+        s.commit()
+
+    status, out = call_tool(client, proposal_token, "get_change_proposal",
+                            {"proposal_id": pid})
+    assert status == 200, out
+    assert out["proposal"]["status"] == "EXPIRED", out
+    notes = "".join(out["notes"])
+    assert "请更换一个新的 idempotency_key" in notes, notes
+    assert "用同一个 idempotency_key" not in notes, (
+        f"已失效的提案不该再劝「用同一个键」——那与「换新键」自相矛盾：{notes}")
+
+    # 换新键才拿得到能用的提案。
+    status, again = call_tool(client, proposal_token, "propose_voucher_changes",
+                              {**payload, "idempotency_key": f"new-{uuid.uuid4().hex[:8]}"})
+    assert status == 200, again
+    assert again["proposal"]["status"] == "PENDING", again
+    assert again["proposal"]["id"] != pid, again
+    # 还能用的提案照旧说「用同一个键」。
+    assert "用同一个 idempotency_key" in "".join(again["notes"]), again["notes"]
+
+
+# --------------------------------------------------- 列表摘要：便宜、够用、不冒充详情
+
+#: 摘要**只该有**这些键。清单之外的东西（动作对照、回执、预览摘要、相近提案
+#: 提示、密码原因……）属于详情，塞进列表就是让 agent 为没人看的内容付上下文。
+_SUMMARY_KEYS = {
+    "id", "book_id", "book_name", "company_name", "period_code", "periods",
+    "action_family", "status", "can_confirm", "blocked_reason",
+    "executed_directly", "review_url", "created_at", "expires_at",
+    "reason", "operation_count", "error",
+}
+
+
+def _sql_count(fn):
+    """跑一次调用，数它打了多少条 SQL。"""
+    from sqlalchemy import event
+
+    from app.core.db import engine
+
+    seen: list[str] = []
+
+    def before(conn, cursor, statement, params, context, executemany):
+        seen.append(statement)
+
+    event.listen(engine, "before_cursor_execute", before)
+    try:
+        return fn(), len(seen)
+    finally:
+        event.remove(engine, "before_cursor_execute", before)
+
+
+def test_列表摘要的查询数不随提案张数增长(client, db, book, subjects, proposal_token):
+    """一屏提案的代价必须是常数级 —— 摘要只回答「找得到 + 状态对不对」。
+
+    **曾经的缺陷。** 列表对每个 PENDING 项都跑一次 ``serialize(validate=True)``，
+    那是把凭证、科目、期间、余额按当前库整个预演一遍（``organize_vouchers`` /
+    ``close_period`` 这类动作还要把整期凭证读进来）。实测 20 张 = 102 条 SQL，
+    而 ``limit`` 上限是 50 —— 一次纯读的列表能打出两百多条查询，挂在
+    ``statement_timeout`` 边上。审核页的同类接口本来只做粗判，两条路自相矛盾。
+    """
+    for _ in range(12):
+        status, out = call_tool(client, proposal_token, "propose_voucher_changes",
+                                _payload(book, subjects))
+        assert status == 200, out
+
+    (_code, small), sql_small = _sql_count(
+        lambda: call_tool(client, proposal_token, "get_change_proposal", {"limit": 1}))
+    (_code, big), sql_big = _sql_count(
+        lambda: call_tool(client, proposal_token, "get_change_proposal", {"limit": 12}))
+    assert len(small["items"]) == 1, small
+    assert len(big["items"]) == 12, big
+    # 12 张 vs 1 张：只许差出零星几条（令牌/开关这类一次性的），不许按张数涨。
+    assert sql_big - sql_small <= 3, (
+        f"列表查询随张数线性增长：1 张 {sql_small} 条，12 张 {sql_big} 条")
+
+
+def test_列表摘要不含动作回执等明细字段(client, db, book, subjects, proposal_token):
+    """摘要的字段清单是**契约**：多出来的键就是噪音。
+
+    ``operations`` / ``result`` / ``preview_digest`` / ``similar_proposals``
+    这些是「打开详情才看」的东西 —— 列表里它们要么是空数组占位，要么是
+    只有确认时才用得上的摘要，纯粹浪费 agent 的上下文。
+    """
+    status, out = call_tool(client, proposal_token, "propose_voucher_changes",
+                            _payload(book, subjects))
+    assert status == 200, out
+
+    status, listed = call_tool(client, proposal_token, "get_change_proposal",
+                               {"limit": 5})
+    assert status == 200, listed
+    item = listed["items"][0]
+    assert set(item) <= _SUMMARY_KEYS, f"摘要多出了明细字段：{set(item) - _SUMMARY_KEYS}"
+    for noise in ("operations", "result", "preview_digest", "similar_proposals",
+                  "password_reason", "token_name", "requires_password"):
+        assert noise not in item, f"{noise} 不该出现在摘要里"
+    assert item["operation_count"] == 1, item
+    assert item["status"] == "PENDING", item
+    assert item["can_confirm"] is True, item
+    # 可确认的条目不该带一个空的 blocked_reason。
+    assert "blocked_reason" not in item, item
+
+
+def test_打开详情仍然完整且带相近提案提示(client, db, book, subjects, proposal_token):
+    """列表瘦身不能瘦到详情上：对照、摘要与「刚提过一份一样的」都还在。"""
+    payload = _payload(book, subjects)
+    status, first = call_tool(client, proposal_token, "propose_voucher_changes", payload)
+    assert status == 200, first
+    # 同一份内容换个幂等键再提一次：内容摘要相同，第二张的详情该看见第一张。
+    status, second = call_tool(client, proposal_token, "propose_voucher_changes",
+                               {**payload, "idempotency_key": f"dup-{uuid.uuid4().hex[:8]}"})
+    assert status == 200, second
+
+    status, detail = call_tool(client, proposal_token, "get_change_proposal",
+                               {"proposal_id": second["proposal"]["id"]})
+    assert status == 200, detail
+    proposal = detail["proposal"]
+    assert proposal["operations"] and proposal["operations"][0]["after"], proposal
+    assert proposal["preview_digest"], proposal
+    assert proposal["password_reason"], proposal
+    assert [p["id"] for p in proposal["similar_proposals"]] == [first["proposal"]["id"]], (
+        proposal["similar_proposals"])
+
+
+def test_按状态筛选不会被最近的若干条淹没(client, db, book, admin_user, proposal_token):
+    """status 过滤必须在**库里**做，LIMIT 才对得上真正的目标。
+
+    **曾经的缺陷。** 列表先取最近 200 条、再在内存里按状态筛：一个提案多的
+    人只要最近 200 条全是 APPLIED，那张还在等确认的老提案就永远查不到 ——
+    agent 于是告诉用户「没有待审提案」，转过头又用同一把幂等键提一遍，拿回
+    的还是那张老提案。过滤下推之后，LIMIT 只截真正要的那几条。
+    """
+    from datetime import datetime, timedelta, timezone
+
+    now = datetime.now(timezone.utc)
+    base = dict(book_id=book.id, owner_user_id=admin_user.id, source_token_id=None,
+                source_token_name="x", request_digest="d", reason="",
+                operations=[], dependencies={}, preview_digest="p", result=[])
+    with SessionLocal() as s:
+        s.add_all([
+            McpProposal(
+                id=f"applied-{i}", idempotency_key=f"k-applied-{i}",
+                status="APPLIED", expires_at=now + timedelta(days=1),
+                # 全部比下面那两张「老提案」新：它们会把扫描窗口占满。
+                created_at=now - timedelta(minutes=30) + timedelta(seconds=i),
+                **base,
+            ) for i in range(205)
+        ])
+        s.add_all([
+            McpProposal(
+                id="old-pending", idempotency_key="k-old-pending", status="PENDING",
+                expires_at=now + timedelta(days=1), created_at=now - timedelta(days=2),
+                **base,
+            ),
+            McpProposal(
+                id="old-expired", idempotency_key="k-old-expired", status="PENDING",
+                expires_at=now - timedelta(days=1), created_at=now - timedelta(days=3),
+                **base,
+            ),
+        ])
+        s.commit()
+
+    status, listed = call_tool(client, proposal_token, "get_change_proposal",
+                               {"status": "PENDING", "limit": 5})
+    assert status == 200, listed
+    assert [i["id"] for i in listed["items"]] == ["old-pending"], listed["items"]
+    assert listed["items"][0]["status"] == "PENDING"
+
+    status, listed = call_tool(client, proposal_token, "get_change_proposal",
+                               {"status": "EXPIRED", "limit": 5})
+    assert status == 200, listed
+    assert [i["id"] for i in listed["items"]] == ["old-expired"], listed["items"]
+    # 过期是**算出来的**有效状态，行上的 status 仍是 PENDING。
+    assert listed["items"][0]["status"] == "EXPIRED"
+    assert listed["items"][0]["can_confirm"] is False

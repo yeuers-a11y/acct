@@ -55,8 +55,8 @@ from app.mcp.tools.base import (
     LooseText, Page, PageSize, _apply_statement_timeout, add_readonly_tool,
     add_write_tool, current_tool_context, envelope, mcp_tool, paging_block,
 )
-from sqlalchemy import func, select
-from app.models.sharedcard import SharedCardCard, SharedCardMember, SharedCardStmt
+from sqlalchemy import select
+from app.models.sharedcard import SharedCardCard, SharedCardMember
 from app.models.system import SysUser
 from app.sharedcard import service
 from app.sharedcard.access import require_sharedcard_access
@@ -141,16 +141,27 @@ def cards_of(tc) -> list[dict]:
     """共享卡的卡列表（连成员）。
 
     **不可用就报错，不回空列表** —— 空的列表会被 agent 读成「没有共享卡」。
+
+    走 ``list_cards_for_mcp``：不读工作台要的「待复核」归属行。那是这个清单里
+    最大的一组数据，而 MCP 只用卡、成员与「有没有对账单」。
     """
     with _host_errors():
-        return list(service.list_cards(_ctx(tc)).get("cards") or [])
+        return list(service.list_cards_for_mcp(_ctx(tc)).get("cards") or [])
 
 
 _DEFAULT_CARDS_OF = cards_of
 
 
 def card_for_subject(tc, book_id: int, subject_code: str) -> Optional[dict]:
-    """轻量定位某个 (book_id, subject_code) 所属的启用共享卡，替代全量 list_cards() 扫描。"""
+    """轻量定位某个 (book_id, subject_code) 所属的启用共享卡，替代全量 list_cards() 扫描。
+
+    **卡的可见范围与共享卡自己的读作用域是同一份判据**
+    （``app.sharedcard.ctx.visible_card_clause``）：归我的卡，以及主人打开
+    「所有人可见」、而我已经拥有它**全部成员账套**的卡。从前这里自己写了
+    一份「只认 ``owner_user_id == 我``」，于是那种卡上 ``list_fund_sources``
+    只列 ``shared_card:<id>``、拿 ``account:`` 来查却静默按单账套回答 ——
+    同一件事实在两个工具里给出两种口径。
+    """
     code = (subject_code or "").strip()
     if not code:
         return None
@@ -168,30 +179,34 @@ def card_for_subject(tc, book_id: int, subject_code: str) -> Optional[dict]:
         if user is None:
             return None
         require_sharedcard_access(tc.db, user)
+        from app.sharedcard.ctx import visible_card_clause
+
         card = tc.db.scalar(
             select(SharedCardCard)
             .join(SharedCardMember, SharedCardMember.card_id == SharedCardCard.id)
             .where(
-                SharedCardCard.owner_user_id == user.id,
+                visible_card_clause(user.id),
                 SharedCardMember.book_id == int(book_id),
                 SharedCardMember.subject_code == code,
                 SharedCardMember.enabled.is_(True),
             )
+            # 同一科目恰好既在我自己的卡上、又在别人可见的卡上时，先给我的卡：
+            # 那张是我能改的那张。
+            .order_by((SharedCardCard.owner_user_id != user.id).asc())
             .limit(1)
         )
         if card is None:
             return None
-        row_count = int(tc.db.scalar(
-            select(func.coalesce(func.sum(SharedCardStmt.row_count), 0))
-            .where(SharedCardStmt.card_id == card.id)
-        ) or 0)
+        # **不额外统计流水行数。** 这里只为「查这个科目的资金线要不要改道到
+        # 整张卡」回答是/否；改道后的返回体自己会带完整摘要。从前多跑一条
+        # SUM，结果放进 summary.row_count 却没有任何调用方读它 —— 等于每次
+        # 查现金科目都白付一次往返。
         return {
             "id": card.id,
             "name": card.name or "",
             "bank_name": card.bank_name or "",
             "account_no": card.account_no or "",
             "currency": card.currency or "CNY",
-            "summary": {"row_count": row_count},
         }
 
 
@@ -199,12 +214,16 @@ def fund_line_of(tc, card_id: int, *, month: str | None = None,
                  page: int = 1, page_size: int = 50, order: str = "asc",
                  keyword: str | None = None, direction: str | None = None,
                  min_amount=None, max_amount=None) -> dict:
-    """这张卡的**银行侧**连续资金线（工作台模型）。"""
+    """这张卡的**银行侧**连续资金线（工作台模型）。
+
+    **没有可读流水时不报错**：回一条空线（``bank_available=false``），由工具层
+    写进 ``notes``。理由见 ``service.fund_line`` 的 ``allow_empty``。
+    """
     with _host_errors():
         return service.fund_line(
             card_id, month=month, page=page, page_size=page_size,
             ctx=_ctx(tc), order=order, keyword=keyword, direction=direction,
-            min_amount=min_amount, max_amount=max_amount)
+            min_amount=min_amount, max_amount=max_amount, allow_empty=True)
 
 
 def _require_writes_enabled() -> None:
@@ -256,6 +275,11 @@ _DESC_LEDGER = (
     "两侧要调用两次、自己逐笔比 —— 本工具不给候选配对，也不给两侧差额。"
     "行上的 reconciled 表示这一笔**是否在有效的人工核对组里**（撤销过的组不"
     "算有效），与两侧余额是否相等、凭证是否记账都无关。只读。"
+    "direction 是**会计方向**（DEBIT 借方 / CREDIT 贷方）：银行侧收钱记为借方，"
+    "与银行流水的收/付方向相反；reconciled=false 只说明此刻不在有效组里，"
+    "**不等于从未核对过**。"
+    "不指定 book_id 时给的是**各账套登记科目的合计**：登记科目里可能还有现金等"
+    "不属于这张卡的业务，所以这个合计**不等于这张卡的应有余额**。"
 )
 
 
@@ -351,20 +375,12 @@ def get_shared_card_ledger_line(
     summary = payload.get("summary") or {}
     total = int(payload.get("total") or 0)
     tc.count(total)
-    notes = [
-        "这是**账面侧**：各成员账套登记科目上的逐笔分录。direction 是会计方向"
-        "（DEBIT=借方、CREDIT=贷方），与银行方向相反（收钱=借方）。",
-        "银行侧用 get_fund_line(source_id=\"shared_card:<卡 id>\") 另外读一次 —— "
-        "两侧要调用两次，宿主不给候选配对、不给两侧差额，逐笔比由调用方自己来。",
-        "未记账的分录也在这条线上（posted=false）—— 账面就是账面，只是它还没定稿。",
-        "reconciled 是**是否在有效的人工核对组里**（按组里的分录 id 判定；撤销过"
-        "的组不算有效）：true 表示此刻在某个有效组中，false 只说明此刻不在 —— "
-        "不等于从未核对过，与两侧余额是否相等、凭证是否记账都无关。",
-        "期初来自宿主账簿引擎，不是从零滚出来的。某本账启用期间之前没有数据时，"
-        "bridges 里是**账套期初接入**，那不是银行支出。",
-        "不指定 book_id 时是**各账套登记科目的合计**：登记科目里可能还有现金等"
-        "不属于这张卡的业务，所以这个合计**不等于这张卡的应有余额**。",
-    ]
+    # **字段口径只写在工具说明里，notes 只放这次调用特有的事实。**
+    # 从前这里把说明原样复述了一遍（方向、期初、未记账、reconciled），
+    # 每次调用多背 1 KB 静态文字，模型还容易把「重复」读成「强调」。
+    # 方向、reconciled、成员合计这三条口径都写在工具说明里；notes 只留这次
+    # 调用的结果与异常（读取失败、断点、空范围、分页）。
+    notes: list[str] = []
     read_errors = list(payload.get("read_errors") or [])
     if read_errors:
         notes.append(f"有 {len(read_errors)} 处成员账套读取失败（详见 read_errors），账面汇总可能不完整。")
@@ -426,7 +442,8 @@ _DESC_LINKS = (
     "它不回答「哪笔钱付的」。"
     "bank=[] 且 difference 非零的关联是**账面侧容缺核对**：先把一批凭证归入同组，"
     "待后续银行流水到账后再补流水抵平（direction 按账面净额方向记 IN 或 OUT）。"
-    "amount 是流水侧合计、voucher_amount 是凭证侧净额、difference 是容缺差额"
+    "amount 是流水侧净额（同组收支混选时按净额抵平）、voucher_amount 是凭证侧"
+    "净额（同组反向调账分录抵掉）、difference 是容缺差额"
     "（差额非零时 note 里是人写的容缺原因）。"
     "stale=true 表示这条关联的**来源**在建立之后变了（对账单重新解析或凭证"
     "改动过），关联本身仍在，要重新判断得回工作台核实。"
@@ -518,22 +535,8 @@ def get_shared_card_voucher_links(
     counts = payload.get("counts") or {}
     total = int(payload.get("total") or 0)
     tc.count(total)
-    notes = [
-        "这是**已经记下来的人工核对关系**（有效核对组），不是候选匹配、不是推断："
-        "一条关联可以连着好几笔流水与好几张凭证（一对多、多对多），不是一笔配一张。",
-        "两侧都给全：bank[] 是流水（银行方向 IN=收钱 / OUT=付钱），vouchers[] 是"
-        "凭证分录（会计方向 DEBIT=借方 / CREDIT=贷方，与银行方向相反）。",
-        "amount 是流水侧净额（同组里收入与支出混选时按净额抵平），voucher_amount 是凭证侧净额（同组里的反向调账分录"
-        "按净额抵掉），difference 是容缺差额 —— 差额非零时 note 里是人写的容缺原因。",
-        "direction=MIXED 表示同组里同时包含收入与支出流水（如付款+退款、收款+扣费，或银行收支等额自平）；"
-        "direction=OFFSET 的关联是**账面互抵**：两侧都是账面分录、没有银行流水，"
-        "它不回答「哪笔钱付的」；bank=[] 且 difference 非零是**账面侧容缺核对**"
-        "（一批凭证先建到同组，待后续补流水）。",
-        "stale=true 表示这条关联的**来源**在建立之后变了（对账单重新解析或凭证改动），"
-        "关联本身仍在，要重新判断请回工作台核实。",
-        "posted / voucher_status 是**凭证记没记账**，与这条关联成不成立无关："
-        "未记账的凭证一样可以有核对关系。",
-    ]
+    # 同 ledger：字段口径在说明里，notes 只说这次调用的结果与异常。
+    notes = []
     if payload.get("bank_available") is False:
         if total:
             notes.append("这张卡**没有可读的银行流水**（还没上传对账单，或上传的文件"
@@ -631,15 +634,9 @@ def link_shared_card_vouchers(
     with _write_ctx(tc) as wctx:
         result = service.link(int(card_id), body, wctx)
     group = result.get("group") or {}
-    notes = [
-        "**已经写入**：这是核对记录（共享卡的核对组），不是提案、不需要二次"
-        "确认；它不是凭证，也不会动账上的数。",
-        "连错了用 unlink_shared_card_vouchers 撤销那一组 —— 撤销会把组里的"
-        "流水与分录放回待核对，不改任何凭证。",
-        "回执里的 bank_ids / entry_ids 与金额就是刚建好的这一组；"
-        "回查用 get_shared_card_voucher_links（传 tx_ids 里任意一笔的 tx_id，"
-        "或凭证的 voucher_id）。",
-    ]
+    # 写入语义（核对记录、不改凭证）、撤销与回查路径都在工具说明里；
+    # 回执字段 ok / group_id / bank_ids / entry_ids 本身就是这次的结果。
+    notes: list[str] = []
     tc.count(1)
     return envelope(
         SharedCardVoucherLinkCreatedResult, caliber="shared_card_voucher_links",
@@ -687,13 +684,8 @@ def unlink_shared_card_vouchers(
     with _write_ctx(tc) as wctx:
         result = service.revoke(int(card_id), int(group_id), wctx)
     group = result.get("group") or {}
-    notes = [
-        "**已经撤销**：这一组里的流水与分录都回到了「待核对」；凭证一个都没"
-        "动、账上的数一个都没改。",
-        "要换个组合核对，用 link_shared_card_vouchers 重建；回查用 "
-        "get_shared_card_voucher_links。",
-        "回执里的 bank_ids / entry_ids 就是刚回到待核对的那几笔。",
-    ]
+    # 同上：撤销语义写在说明里，回执字段是事实。
+    notes: list[str] = []
     tc.count(1)
     return envelope(
         SharedCardVoucherLinkRevokedResult, caliber="shared_card_voucher_links",

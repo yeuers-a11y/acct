@@ -173,6 +173,23 @@ def test_普通账号的可见性不受影响(client, plain_user, plain_auth, db
     assert 别人的账.id not in ids, "普通账号看到了没授权的账"
 
 
+def test_账套清单不重复解释字段含义(client, auth, admin_user, db, book):
+    """``years[]`` / ``init`` 每个字段在出参 schema 里已经写清楚了。
+
+    从前每次返回都再印 126 字解释「total 期间总数 / closed 已结账期数 / …」，
+    与 schema 的字段描述**逐字重复** —— 那是给 agent 的噪音，不是信息。
+    该说的那句（按账号类型说不同的话）一个字都没动。
+    """
+    body = _issue_query_key(client, auth)
+    status, payload = call_tool(client, body["token"], "list_books")
+    assert status == 200, payload
+    notes = "".join(payload["notes"])
+    assert "years[] 是该账各年度的结账进度" not in notes, notes
+    assert "init 是当前在记那一年的初始化进度" not in notes, notes
+    # 按账号类型说的那句话还在。
+    assert "全局只读查询账号" in notes, notes
+
+
 def test_带账套id的读工具也放行(client, auth, admin_user, db, book):
     """**领导真正在用的读工具**走的是 ``require_book``，不是 ``_book_rows``。
 
@@ -546,3 +563,62 @@ def test_它不能建账套(client, auth, admin_user, db, book):
     }, headers=登录头)
     assert r.status_code == 403, r.text
     assert "查询专用账号" in r.json().get("detail", ""), r.text
+
+
+# ---------------------------------------------------------------------
+# 账号类型标记：同一次调用只查一次库，跨调用立刻生效
+# ---------------------------------------------------------------------
+
+
+def test_账号类型标记同一次调用只查一次库(db, admin_user, monkeypatch):
+    """一次工具调用里 ``is_readonly_all_books`` 会被问好几遍。
+
+    标记在**同一个事务快照**里不可能变，所以同一次调用内只该查一次库 ——
+    否则「跨账套查 3 本账」会把同一行 ``sys_user`` 读 4 遍。
+    """
+    from sqlalchemy import event
+
+    from app.core.db import engine as app_engine
+    from app.mcp.auth import is_readonly_all_books
+
+    seen = {"n": 0}
+
+    def before(conn, cursor, statement, params, context, executemany):
+        if "sys_user.username" in statement:
+            seen["n"] += 1
+
+    event.listen(app_engine, "before_cursor_execute", before)
+    try:
+        for _ in range(5):
+            assert is_readonly_all_books(db, admin_user.id) is False
+    finally:
+        event.remove(app_engine, "before_cursor_execute", before)
+    # **至多一次**。0 次也是对的：``db.get(SysUser)`` 会先命中身份映射，
+    # 该行已经在会话里时根本不发 SQL。不缓存的话这里会是 5 次。
+    assert seen["n"] <= 1, f"同一次调用里查了 {seen['n']} 次 sys_user"
+
+
+def test_账号类型标记改动后立即生效(db, admin_user):
+    """标记被改之后，**下一次调用**必须按新类型判 —— 不许有 TTL 窗口。"""
+    from sqlalchemy import update
+
+    from app.core.db import SessionLocal
+    from app.mcp.auth import is_readonly_all_books
+    from app.models import SysUser
+
+    with SessionLocal() as first:
+        assert is_readonly_all_books(first, admin_user.id) is False
+
+    db.execute(update(SysUser).where(SysUser.id == admin_user.id)
+               .values(is_readonly_all_books=True))
+    db.commit()
+    with SessionLocal() as second:
+        assert is_readonly_all_books(second, admin_user.id) is True, (
+            "改成只读账号后，下一次调用必须立刻按只读判")
+
+    db.execute(update(SysUser).where(SysUser.id == admin_user.id)
+               .values(is_readonly_all_books=False))
+    db.commit()
+    with SessionLocal() as third:
+        assert is_readonly_all_books(third, admin_user.id) is False, (
+            "改回去之后，下一次调用必须立刻按授权表判")

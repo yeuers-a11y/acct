@@ -17,6 +17,8 @@
 """
 from __future__ import annotations
 
+import threading
+import weakref
 from datetime import date, datetime
 from decimal import Decimal
 from typing import Any, Optional
@@ -48,11 +50,57 @@ def _book(db, user, book_id: int) -> Book:
     让整张卡整个打不开 —— 这与从前插件作用域里的判据逐字同一份。
 
     **授权一点没放松**：没有 ``UserBook`` 授权照样 403。
+
+    **同一次请求内只查一次。** 共享卡工作台对每个成员账套会连着调
+    ``period_list`` / ``subject_read`` / ``detail_ledger_read`` 三个能力，而
+    这三个各自都要先过这道授权 —— 同一个账套的「授权 + 账套行」于是被读
+    3~4 遍（实测一张 2 账套的卡 ``get_shared_card_voucher_links`` 要发 45 条
+    SQL，其中 12 条是这道重复的授权查询）。
+
+    授权与账套行在**同一个事务快照**里不可能变，所以按会话缓存是安全的，
+    而且**不引入任何「读到旧值」的窗口** —— 缓存的作用域是会话而不是时间。
+    跨请求一律重查：撤授权、停用、改角色必须立刻生效。
     """
     from app.accounting import archive
 
+    key = (id(db), int(user.id), int(book_id))
+    hit = _BOOK_CACHE.get(key)
+    if hit is not None and hit[0]() is db:
+        return hit[1]
     with archive.cross_book_scope():
-        return get_my_book(book_id, db, user)
+        book = get_my_book(book_id, db, user)
+    _remember_book(db, key, book)
+    return book
+
+
+#: **单次请求内**的「授权 + 账套行」缓存。键里的 ``id(db)`` 配上值里会话的
+#: **弱引用**。
+#:
+#: **为什么是弱引用而不是会话本身。** 值里存会话本身会**持有强引用**，于是
+#: 那个会话永远不会被 GC：调用方用完就关，可缓存把它攥在手里不放，
+#: ``_session_alive`` 于是恒为真、清理逻辑一次都不生效 —— 实测连着调 120 次，
+#: 这个字典从 0 条涨到 120 条，**一个都没清掉**。换成弱引用之后会话一关就被
+#: 回收，条目随之失效，清理才真的起作用。
+#:
+#: **弱引用为什么仍能防 ``id()`` 复用。** 弱引用活着 ⟺ 对象活着 ⟺ 那个 ``id()``
+#: 还是它的；弱引用死了（``ref() is None``）就说明对象已回收、那个 ``id()``
+#: 可能被别的对象复用 —— 此时这条缓存本来就该作废。
+_BOOK_CACHE: dict[tuple[int, int, int], tuple["weakref.ref[Any]", Book]] = {}
+_BOOK_CACHE_LOCK = threading.Lock()
+
+
+def _remember_book(db, key, book: Book) -> None:
+    """记一份，同时把已经关闭的会话留下的旧条目清掉。"""
+    with _BOOK_CACHE_LOCK:
+        _BOOK_CACHE[key] = (weakref.ref(db), book)
+        if len(_BOOK_CACHE) > 64:
+            for stale in [k for k, (ref, _b) in _BOOK_CACHE.items()
+                          if ref() is None]:
+                _BOOK_CACHE.pop(stale, None)
+        # 失效条目一条都清不掉（会话还活着）也不能让它无限涨：硬上限兜底。
+        if len(_BOOK_CACHE) > 512:
+            for stale in list(_BOOK_CACHE)[:len(_BOOK_CACHE) - 256]:
+                _BOOK_CACHE.pop(stale, None)
 
 
 def _book_write(db, user, book_id: int):

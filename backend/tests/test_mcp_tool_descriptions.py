@@ -282,6 +282,23 @@ def test_服务说明不再声称没有任何写能力(tools):
     assert "idempotency_key" in INSTRUCTIONS
 
 
+def test_服务说明的重试口径不能教agent用死键硬试():
+    """「同键重试」只对**网络不明**成立，对已失效的提案不成立。
+
+    **曾经的矛盾。** 提案回执那一侧已经按「只有 PENDING 才劝同键」修过，
+    服务说明却还写着「提案超时时用同一个 idempotency_key 重试」—— 实测同键
+    重试一张过期提案，拿回的仍是那张 EXPIRED 的（can_confirm=false），照着
+    说明重试一百次也回不到可确认状态。两条口径打架时，agent 会把一张死提案
+    说成「稍后就能审核」。
+    """
+    from app.mcp.server import INSTRUCTIONS
+
+    assert "换一把新键" in INSTRUCTIONS, "服务说明要讲清失效后必须换新键"
+    assert "同键重试拿回的仍是那张死提案" in INSTRUCTIONS
+    assert "提案超时时用同一个" not in INSTRUCTIONS, (
+        "旧说法还在：过期提案同键重试拿回的是那张死提案，不是新的")
+
+
 # --------------------------------------------------------------------- 入参
 
 def test_每个入参都有说明(tools):
@@ -339,3 +356,55 @@ def test_金额入参说明不许再说不是数字(tools):
             f"数字样字符串转成数字，只认字符串会让提案这条路全堵死。"
             f"当前说明：{text}")
         assert "两位小数" in text, f"{where}里没写「两位小数」：{text}"
+
+
+# --------------------------------------------------------------------- 上限
+
+def _max_items(tool, field: str):
+    """JSON Schema 里那个入参的 ``maxItems``（没有就 None）。"""
+    spec = (tool.input_schema or {}).get("properties", {}).get(field, {})
+    return spec.get("maxItems")
+
+
+def test_动作数量上限三处是同一个数(tools):
+    """**说明里的数字、入参 schema 的上限、实现里的常量 —— 必须是同一个数。**
+
+    这三个数各写一遍的时候，改上限就是一次静默漂移：schema 变成 30、说明还
+    写着 50，agent 按说明一次报 50 条，收到的是「最多 30 个」的参数错误，而
+    它没有任何办法提前知道。``modify_report`` 的说明现在直接从常量取；另外两
+    个提案工具是静态文本（领域层要延迟导入，不在模块顶部取常量），所以这里
+    把三处钉在一起。
+    """
+    from app.accounting import mcp_proposals
+    from app.mcp.tools import proposals as proposal_tools, reports
+
+    by_name = {t.name: t for t in tools}
+
+    # 报表改动：常量 → schema
+    assert _max_items(by_name["modify_report"], "operations") == reports.MAX_OPERATIONS
+    assert f"最多 {reports.MAX_OPERATIONS} 个" in reports._DESC_MODIFY
+
+    # 凭证提案：500 个动作、5000 条分录
+    assert _max_items(by_name["propose_voucher_changes"], "operations") \
+        == mcp_proposals.MAX_VOUCHER_OPERATIONS
+    assert f"最多 {mcp_proposals.MAX_VOUCHER_OPERATIONS} 个" in proposal_tools._DESC_PROPOSE
+    assert f"最多 {mcp_proposals.MAX_ENTRIES} 条" in proposal_tools._DESC_PROPOSE
+
+    # 账务变更：20 个动作
+    assert _max_items(by_name["propose_accounting_changes"], "operations") \
+        == mcp_proposals.MAX_OPERATIONS
+    assert f"最多 {mcp_proposals.MAX_OPERATIONS} 个" in proposal_tools._DESC_ACCOUNTING
+
+
+def test_余额表分页说明与实际默认一致(tools):
+    """**ledger_balance 不传 page_size 时返回整张表**，不是 50 行。
+
+    它复用了通用的 ``PageSize`` 注解（写着「不传时按 50」），但实现里
+    ``page_size is None`` 走的是「一次返回整张表、受全局行上限保护」。说明与
+    行为相反的代价很具体：agent 会以为只拿到前 50 行，进而重复翻页或漏读。
+    """
+    spec = next(t for t in tools if t.name == "ledger_balance")
+    props = (spec.input_schema or {}).get("properties", {})
+    text = props.get("page_size", {}).get("description", "")
+    assert "整张表" in text, text
+    assert "不传时按 50" not in text, text

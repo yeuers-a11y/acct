@@ -20,7 +20,7 @@ import pytest
 from mcp.server.mcpserver.exceptions import ToolError
 
 from app.mcp.server import mcp_server
-from app.mcp.tools import sharedcard
+from app.mcp.tools import detail, sharedcard
 from app.models import Book, UserBook
 from tests.mcp_helpers import call_tool, call_tool_expect_error, make_principal
 
@@ -146,5 +146,28 @@ def test_跨账套卡命中后members全列不裁剪(db, book, admin_user, subje
     # 登记在本账共享卡上的科目不再单独列成普通账户
     assert f"account:{book.id}:{subjects['1002'].id}" not in {
         row["id"] for row in out["sources"]}
-    # 口径写进 notes：命中后 members 全列、计数按启用成员
-    assert any("完整列出全部启用成员" in note for note in out["notes"])
+    # 口径写在工具说明里（静态文档只发一次）；命中后 members 全列、
+    # 计数按启用成员 —— 不再让每次回包复述同一段话。
+    assert "全部启用成员" in detail._DESC_FUND_SOURCES
+    assert not any("完整列出全部启用成员" in note for note in out["notes"])
+
+
+def test_没有共享卡时不印共享卡的解释(db, book, admin_user, subjects, principal,
+                              monkeypatch):
+    """账套没有共享卡时，那三条解释**不该印**。
+
+    从前不管有没有共享卡都印 300 多字解释「members 完整列出全部启用成员」——
+    那是在讲一件本次返回里根本不存在的事，agent 读到只会去找一个不存在的
+    ``members`` 字段。
+    """
+    monkeypatch.setattr(sharedcard, "cards_of", _fake_cards())
+
+    out = call_tool("list_fund_sources", principal, book_id=book.id)
+    assert not any(row["kind"] == "SHARED_CARD" for row in out["sources"]), out
+    notes = "".join(out["notes"])
+    assert "完整列出全部启用成员" not in notes, notes
+    assert "登记在共享卡上的科目不再单独列出" not in notes, notes
+    assert "卡只有一份对账单" not in notes, notes
+    # 「范围」与「id 格式」也搬进说明里了：它们每次相同，entry 的 book_id 已给出范围。
+    assert "account:账套 id:科目 id" in detail._DESC_FUND_SOURCES
+    assert notes == "", notes

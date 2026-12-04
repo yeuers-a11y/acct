@@ -589,3 +589,30 @@ def test_book_accounting_notes_由AI通过MCP自主维护且无人工表单入�
     assert r_mcp.status_code == 200
     ac_after = call_tool("accounting_context", p_ai, book_id=book.id)
     assert ac_after["book"]["accounting_notes"] == ""
+
+
+def test_口径备忘没改动时不回两遍同一段文本(db, book, admin_user):
+    """``updated=false`` 时省掉 ``previous_notes``。
+
+    那时「旧值」与「现值」**逐字相同**，回两遍就是同一段最长 1000 字的文本
+    加倍占上下文。真正会变的那一路（updated=true）两条都保留 —— 那才是对照。
+    """
+    from app.mcp.auth import issue_token
+
+    row, _raw = issue_token(db, user=admin_user, name="notes-dedup", created_by="test")
+    db.commit()
+    p_ai = make_principal(user_id=admin_user.id, username=admin_user.username,
+                          token_id=row.id, token_name=row.name)
+    note = "同铺位押金按摘要拆租户；代收电费挂其他应付款。"
+
+    first = call_tool("update_book_notes", p_ai, book_id=book.id,
+                      accounting_notes=note, expected_previous="")
+    assert first["updated"] is True
+    assert first["previous_notes"] == "", first
+    assert first["accounting_notes"] == note
+
+    same = call_tool("update_book_notes", p_ai, book_id=book.id,
+                     accounting_notes=note, expected_previous=note)
+    assert same["updated"] is False
+    assert "previous_notes" not in same, same
+    assert same["accounting_notes"] == note, same

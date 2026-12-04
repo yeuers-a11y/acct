@@ -135,13 +135,17 @@ _DESC_MODIFY = (
     "以及新建 / 复制 / 删除整张模板。"
     "**改完直接落库，不需要二次审批**（报表改动本来就不需要身份验证）—— "
     "业务数据已经变了，**没有审核链接**，也不需要用户确认。"
-    "operations 是动作列表（最多 50 个），每个动作一个对象，字段如下："
+    # 上限**从常量取**，不写死一个 50：写死的话，改上限那天说明会静默地
+    # 继续告诉 agent 旧数字（``_resolve_period`` 记过的同一类病：说明与实现
+    # 各说各话，工具照常工作、只有 agent 拿到的是错的）。
+    f"operations 是动作列表（最多 {MAX_OPERATIONS} 个），每个动作一个对象，字段如下："
     "create_template（name 必填；remark；base_code —— 以哪张表为底稿，默认 "
     "BALANCE_SHEET，给 null 表示空白模板）；"
     "copy_template（template_code 必填，复制哪张；name）；"
     "fork_template（template_code 必填，把内置原版复制一份到本账套）；"
     "update_template（template_code 必填；name；remark —— **不给就沿用原值**）；"
     "delete_template（template_code 必填 —— **只能删本账套自己那张**，内置原版删不掉）；"
+    "改内置原版时会**先复制一份到本账套**再改（回执 forked=true），别的账套不受影响；"
     "add_row（template_code 必填；row_no 不给就插到最后；label；indent；bold；"
     "hidden；style）；"
     "update_row（template_code、row_no 必填；label；indent；bold；hidden；style）；"
@@ -172,8 +176,9 @@ _DESC_MODIFY = (
     "expected_digests 可选：{模板编码: 你读到的 structure_digest}，带上就逐个比对，"
     "对不上整批拒绝。"
     "**这一批动作在同一个事务里**：有一条不过，整批都不生效。"
-    "**这个工具不幂等**：同一批动作提交两次会改两次（没有幂等键）—— "
-    "拿不准就先 get_report_design 读一次，改完再读一次核对，别重复提交同一批。"
+    "**这个工具不幂等**（没有幂等键）：不带 expected_digests 时同一批动作提交"
+    "两次会改两次。要防重复提交，就把读到的 structure_digest 填进 "
+    "expected_digests —— 第二次会被指纹守卫整批拒绝（结构已经变了）。"
 )
 
 
@@ -338,16 +343,56 @@ def _check_coordinates(ctx: design_service.ReportCtx, tpl, cells: list[dict]) ->
 # --------------------------------------------------------------------- 读
 
 
+#: ``style`` 里**省略**的键 —— 它们的值是「默认」，印在返回体里只是占地方。
+#:
+#: **为什么敢省。** 实测内置资产负债表 33 行里 ``style.bold_right`` **全部**是
+#: ``false``、``style.line_left`` / ``style.line_right`` 有 10 行是 ``null``。
+#: 这些键在 ``rows`` 里逐行重复 33 遍，是这张返回体里最大的噪音。
+#:
+#: **为什么省掉不改变语义。** 写路径是**逐键合并**（``style_merge=True``，
+#: 见 ``design_service.update_row``）：回传时**没给的键保持原值**，只有显式
+#: 给 ``null`` 才是删键。所以 agent 读到一份省掉默认键的结构、再原样回传，
+#: 库里一个字节都不会变。
+#:
+#: **为什么 ``structure_digest`` 不受影响。** 指纹是在**压缩之前**按完整结构
+#: 算的（见 :func:`_design_payload`），``expected_digests`` 的判据一个字节都没变。
+#:
+#: 行顶层的 ``bold`` / ``hidden`` 由 :class:`DesignRow` 的序列化器省（那是
+#: 带默认值的 Pydantic 字段，在这一层省会被序列化补回来）。
+_OMITTED_ROW_STYLE_KEYS = frozenset({"bold_right", "line_left", "line_right"})
+
+
+def _slim_row(row: dict) -> dict:
+    """出参用的行：**省掉 ``style`` 里恒为默认值的键**，其余逐字保留。
+
+    ``style`` 是自由字典（``dict[str, Any]``），没有 Pydantic 默认值兜底，
+    所以在这一层省。
+    """
+    style = row.get("style") or {}
+    if not style:
+        return dict(row)
+    out = dict(row)
+    out["style"] = {k: v for k, v in style.items()
+                    if not (k in _OMITTED_ROW_STYLE_KEYS
+                            and (v is None or v is False))}
+    return out
+
+
 def _design_payload(db: Session, tpl, *, include_empty: bool = False) -> dict:
-    """模板结构 → 出参形状（带列字母与结构指纹；默认省略空公式格压缩体积）。"""
+    """模板结构 → 出参形状（带列字母与结构指纹）。
+
+    **两处压缩**（都不改变任何语义）：默认省略空公式格；行上恒为默认值的
+    样式键不印出来（见 :data:`_OMITTED_ROW_STYLE_KEYS`）。
+    """
     design = design_service.design_of(db, tpl)
+    # 指纹必须按**完整**结构算 —— 它是 expected_digests 的判据。
     digest = design_service.structure_digest(design)
     cells = design["cells"] if include_empty else [
         c for c in design["cells"] if (c.get("formula") or "").strip()
     ]
     return {
         "template": design["template"],
-        "rows": design["rows"],
+        "rows": [_slim_row(r) for r in design["rows"]],
         "cols": [{**c, "letter": no_to_col(c["col_no"])} for c in design["cols"]],
         "cells": cells,
         "structure_digest": digest,
@@ -400,12 +445,10 @@ def get_report_design(
     notes = [
         "这是**结构**（这张表怎么算），不是算出来的数 —— "
         "要数用 render_report。",
-        "**行号与列号以这里为准**：公式里引用的就是它们。",
     ]
     if tpl.book_id is None:
         notes.append(
-            "这是**内置报表的原版**（所有账套共看的那一份）。改它的时候服务端会"
-            "**先复制一份到本账套**再改，别的账套看到的还是原版。")
+            "这次读的是**内置报表的原版**（还没复制到本账套）。")
     if not writable:
         notes.append(
             "当前身份**不能改**这张表（改报表模板要求账套所有者或管理员），"
@@ -661,19 +704,13 @@ def modify_report(
         db.close()
 
     forked = [r for r in applied if r.get("forked")]
-    notes = [
-        "这些改动**已经直接落库**，**不需要二次审批**（报表改动本来就不需要"
-        "身份验证）—— 业务数据已经变了，**没有审核链接**，也不需要用户确认。",
-        "这一批动作跑在**同一个事务**里：要么全部生效，要么全部没生效。",
-    ]
+    # 「已落库、同一事务」是**静态口径**，工具说明里写着；``notes`` 只留这次
+    # 调用特有的事实 —— 复制了哪几张内置表、牵走了哪几处公式引用。
+    notes: list[str] = []
     if forked:
         notes.append(
-            "内置报表的原版是所有账套共看的，改之前已经**复制了一份到本账套**，"
-            "改的是副本（forked=true 的那些动作）；别的账套看到的还是原版。")
-    notes.append(
-        "插删行列时**公式里的引用会自动跟着改**：单地址指向被删掉的那一行/列 ⇒ "
-        "那一项按 0 参与计算；**区域**（如 B2:B8）命中两端 ⇒ 区间收缩；"
-        "都不会静默指向相邻的行。改完可以再读一次 get_report_design 确认。")
+            f"本次有 {len(forked)} 张内置表先复制到本账套再改（forked=true），"
+            "别的账套仍是原版。")
     # 「公式被改了」是**静默**的：报表照常渲染出一个数，看不出合计少了一块。
     # 所以有几处被牵走，必须在这里说出来（审计 P1-13 的尾巴）。
     dropped = [item for r in applied for item in (r.get("references_dropped") or [])]
@@ -684,9 +721,6 @@ def modify_report(
             "逐格列在 applied[].references_dropped 里，照着 before/after 看；"
             "row_no/col_no 是**那一步动作之后**的位置，一批里还有插删时以最后"
             "重读到的为准。**这些合计的口径变了，请向用户说明并复核。**")
-    notes.append(
-        "**这个工具不幂等**：同一批动作提交两次会改两次（没有幂等键）。"
-        "拿不准就先读一次 get_report_design，改完再读一次核对。")
     tc.count(len(applied))
     return envelope(ReportModifyResult, caliber="report_change", notes=notes,
                     applied=applied, structure_digests=structure_digests)

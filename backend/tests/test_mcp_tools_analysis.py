@@ -401,7 +401,9 @@ def test_报表默认不返回公式_可按需打开(db, book, principal):
     assert all("formula" not in cell
                for row in compact["rows"] for cell in row["cells"])
     assert all("style" not in row for row in compact["rows"])
-    assert any("include_formula=true" in note for note in compact["notes"])
+    # 「默认不给公式」由返回体证明；开关名写在工具说明里，不再逐次复述。
+    from app.mcp.tools.analysis import REPORT_DESCRIPTION
+    assert "include_formula=true" in REPORT_DESCRIPTION
 
     detailed = call_tool("render_report", principal, book_id=book.id,
                          template_code="BALANCE_SHEET", period_code="2026-03",

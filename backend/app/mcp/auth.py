@@ -40,9 +40,10 @@ import hashlib
 import hmac
 import secrets
 import threading
+import weakref
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Optional
+from typing import Any, Optional
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -128,6 +129,102 @@ def now_utc() -> datetime:
 #: 用户之后，**换令牌不换桶**：一个人一共只能用一个桶。
 _RATE_STATE: dict[tuple[str, int], tuple[datetime, int]] = {}
 _RATE_LAST_PRUNED: Optional[datetime] = None
+
+#: **单次请求内**的「是不是全局只读查询账号」结果。键是 ``Session`` 的 id。
+#:
+#: **为什么只缓存一次请求、不跨请求。** 账号类型被改（把标记打开/关掉）之后，
+#: 下一次调用**必须**立刻按新类型判 —— 所以绝不能做带 TTL 的跨请求缓存。
+#:
+#: **为什么要缓存。** 一次工具调用里 ``is_readonly_all_books`` 会被问好几遍
+#: （``accessible_books`` 一遍、每个 ``require_book`` 在授权表查不到行时
+#: 又一遍），而这个标记**在一次调用里不可能变**（同一个事务快照）。
+#: 不缓存的话，「跨账套查 3 本账」就会把同一行 ``sys_user`` 读 4 遍。
+#:
+#: **键用会话对象而不是线程**：会话就是这次调用的事务边界，比线程局部更准
+#: （一个线程可能先后服务两次调用）。用 ``id()`` 做键、值里存会话的**弱引用**。
+#:
+#: **为什么是弱引用而不是会话本身。** 值里存会话本身会**持有强引用**，于是
+#: 那个会话永远不会被 GC：MCP 每次调用开一个会话、用完就关，可缓存把它攥在
+#: 手里不放，``_session_alive`` 于是恒为真、清理逻辑一次都不生效 —— 实测连着
+#: 调 120 次工具，这个字典从 0 条涨到 120 条，**一个都没清掉**。换成弱引用
+#: 之后会话一关就被回收，条目随之失效，清理才真的起作用。
+#:
+#: **弱引用为什么仍能防 ``id()`` 复用。** 弱引用活着 ⟺ 对象活着 ⟺ 那个 ``id()``
+#: 还是它的；弱引用死了（``ref() is None``）就说明对象已回收、那个 ``id()``
+#: 可能被别的对象复用 —— 此时这条缓存本来就该作废。
+_READONLY_FLAG_CACHE: dict[int, tuple["weakref.ref[Any]", bool]] = {}
+_READONLY_FLAG_LOCK = threading.Lock()
+
+
+def _readonly_flag_cached(db: Session, user_id: int) -> bool:
+    """读账号类型标记，**同一次请求内**只查一次库。"""
+    key = id(db)
+    with _READONLY_FLAG_LOCK:
+        hit = _READONLY_FLAG_CACHE.get(key)
+        if hit is not None and hit[0]() is db:
+            return hit[1]
+    user = db.get(SysUser, user_id)
+    flag = bool(user is not None and user.is_readonly_all_books)
+    with _READONLY_FLAG_LOCK:
+        _READONLY_FLAG_CACHE[key] = (weakref.ref(db), flag)
+        # 只留当前活跃的会话：MCP 每次调用开一个会话，用完就关，
+        # 不清理的话这个字典会随着调用次数一直涨。
+        if len(_READONLY_FLAG_CACHE) > 64:
+            for stale in [k for k, (ref, _f) in _READONLY_FLAG_CACHE.items()
+                          if ref() is None]:
+                _READONLY_FLAG_CACHE.pop(stale, None)
+        if len(_READONLY_FLAG_CACHE) > 512:
+            for stale in list(_READONLY_FLAG_CACHE)[:len(_READONLY_FLAG_CACHE) - 256]:
+                _READONLY_FLAG_CACHE.pop(stale, None)
+    return flag
+
+
+#: **单次请求内**的「这枚令牌是不是本人现在在用的那枚」结果。
+#: 键是 ``(会话 id, token_id, owner_user_id)``。
+#:
+#: **为什么只缓存一次请求、不跨请求。** 吊销、轮换、停用、能力位被关掉之后，
+#: 下一次调用**必须**立刻按新状态判 —— 所以绝不能做带 TTL 的跨请求缓存。
+#:
+#: **为什么要缓存。** 一次写类调用里，同一枚令牌的时效判据会被问好几遍：
+#: MCP 前置筛一遍（``require_propose_capability`` 先 ``_require_current_token_row``
+#: 再 ``token_can_propose``，各查一次）、领域层入口一遍、冻结完出参时
+#: ``serialize`` 再一遍。实测 ``propose_accounting_changes`` 一次调用里
+#: ``mcp_token`` 被查 5 遍、``sys_user`` 3 遍 —— 而这个判据**在同一个事务
+#: 快照里不可能变**（一次调用跑在一个事务里，吊销是别人家的事）。
+#: 缓存的作用域是**会话**而不是时间，所以不引入任何「读到旧值」的窗口。
+#:
+#: **为什么缓存的是 ``None`` 也算命中**：``None`` 是「不可用」这个结论本身，
+#: 同一个事务里再问一遍仍然是同一个结论，不必重查一遍去确认。
+#:
+#: **值里存的是会话的弱引用**（理由与 :data:`_READONLY_FLAG_CACHE` 同一份）：
+#: 存会话本身会持有强引用、让会话永不 GC，于是清理逻辑一次都不生效。
+_TOKEN_CURRENT_CACHE: dict[tuple[int, int, int],
+                           tuple["weakref.ref[Any]", Optional["McpToken"]]] = {}
+_TOKEN_CURRENT_LOCK = threading.Lock()
+
+
+def _token_current_cached(db: Session, token_id: Optional[int],
+                          owner_user_id: int) -> Optional["McpToken"]:
+    """查这枚令牌是不是本人现在在用的那枚，**同一次请求内**只查一次库。"""
+    if token_id is None:
+        return None
+    key = (id(db), int(token_id), int(owner_user_id))
+    with _TOKEN_CURRENT_LOCK:
+        hit = _TOKEN_CURRENT_CACHE.get(key)
+        if hit is not None and hit[0]() is db:
+            return hit[1]
+    row = _token_is_current_uncached(db, token_id, owner_user_id)
+    with _TOKEN_CURRENT_LOCK:
+        _TOKEN_CURRENT_CACHE[key] = (weakref.ref(db), row)
+        if len(_TOKEN_CURRENT_CACHE) > 64:
+            for stale in [k for k, (ref, _row) in _TOKEN_CURRENT_CACHE.items()
+                          if ref() is None]:
+                _TOKEN_CURRENT_CACHE.pop(stale, None)
+        if len(_TOKEN_CURRENT_CACHE) > 512:
+            for stale in list(_TOKEN_CURRENT_CACHE)[:len(_TOKEN_CURRENT_CACHE) - 256]:
+                _TOKEN_CURRENT_CACHE.pop(stale, None)
+    return row
+
 
 #: ``mcp_token.last_used_at`` 写库节流间隔（秒）：``unused_days`` 按天统计，
 #: 60 秒内重复请求无需反复 UPDATE + COMMIT 同一行，避免并发调用在行锁上串行化。
@@ -335,8 +432,16 @@ def _synthetic_readonly_link(user_id: int, book_id: int) -> UserBook:
                     role=READONLY_ALL_BOOKS_ROLE, archived=False)
 
 
-def require_book(db: Session, principal: McpPrincipal, book_id: int) -> Book:
-    """账套授权 + 账套存在（单次 JOIN 查询）。顺序与 ``core/deps.get_my_book`` 一致。"""
+def require_book_with_link(
+    db: Session, principal: McpPrincipal, book_id: int
+) -> tuple[Book, UserBook]:
+    """账套授权 + 账套存在，**一次 JOIN 同时拿到账套与角色**。
+
+    顺序与 ``core/deps.get_my_book`` 一致。需要 ``role`` / ``archived`` 的
+    调用方（如 ``accounting_context``）用这一个函数就够了；先
+    :func:`require_book` 再 :func:`require_book_access` 会把 ``sys_user_book``
+    连查两遍，而两份答案本来就出自同一条授权事实。
+    """
     pair = db.execute(
         select(UserBook, Book)
         .outerjoin(Book, Book.id == UserBook.book_id)
@@ -353,14 +458,19 @@ def require_book(db: Session, principal: McpPrincipal, book_id: int) -> Book:
                 from app.mcp.errors import McpNotFoundError
 
                 raise McpNotFoundError("账套不存在")
-            return book
+            return book, _synthetic_readonly_link(principal.user_id, book_id)
         raise McpForbiddenError("没有该账套的访问权限")
-    _link, book = pair
+    link, book = pair
     if book is None:
         from app.mcp.errors import McpNotFoundError
 
         raise McpNotFoundError("账套不存在")
-    return book
+    return book, link
+
+
+def require_book(db: Session, principal: McpPrincipal, book_id: int) -> Book:
+    """账套授权 + 账套存在（单次 JOIN 查询）。顺序与 ``core/deps.get_my_book`` 一致。"""
+    return require_book_with_link(db, principal, book_id)[0]
 
 
 def accessible_books(db: Session, principal: McpPrincipal) -> list[tuple[Book, str]]:
@@ -406,15 +516,21 @@ def _book_rows(db: Session, user_id: int) -> list[tuple[Book, str]]:
 def is_readonly_all_books(db: Session, user_id: int) -> bool:
     """这个账号是不是「全局只读查询账号」。
 
-    **每次都查库，不缓存** —— 与本模块其余判据同一纪律（改密/停用/撤授权
-    必须立刻生效）。这一列改成 FALSE 的下一次调用就恢复成「按授权表看」。
+    **每次调用都查库，不做跨请求缓存** —— 与本模块其余判据同一纪律（改密/
+    停用/撤授权必须立刻生效）。这一列改成 FALSE 的下一次调用就恢复成
+    「按授权表看」。
+
+    **同一次调用内**只查一次（见 :func:`_readonly_flag_cached`）：一次工具调用
+    是在**同一个事务快照**里跑的，这个标记在调用中途不可能变，而它会被问
+    好几遍（``accessible_books`` 一遍、每个查不到授权行的 ``require_book``
+    又一遍）。缓存的作用域是**会话**，不是时间 —— 所以不引入任何「读到旧值」
+    的窗口。
 
     **公开出来**，是因为工具层要**按账号类型说不同的话**：查询专用账号看到的
     是全集，它那句「撤授权后就看不见了」的提示对它是不成立的 ——
     说错的话，agent 会拿它当结论报给用户。
     """
-    user = db.get(SysUser, user_id)
-    return bool(user is not None and user.is_readonly_all_books)
+    return _readonly_flag_cached(db, user_id)
 
 
 def books_of_user(db: Session, user_id: int) -> list[dict]:
@@ -568,9 +684,9 @@ def rotate_token(db: Session, row: McpToken, *,
     return new_row, plain
 
 
-def _token_is_current(db: Session, token_id: Optional[int],
-                      owner_user_id: int) -> Optional[McpToken]:
-    """这枚令牌是不是**本人现在在用的那枚**。
+def _token_is_current_uncached(db: Session, token_id: Optional[int],
+                               owner_user_id: int) -> Optional[McpToken]:
+    """这枚令牌是不是**本人现在在用的那枚** —— 查库的那一份真身。
 
     存在、归属本人、未停用、**未被吊销**、**不在轮换宽限期内**，
     且本人仍是有效账号。
@@ -590,6 +706,16 @@ def _token_is_current(db: Session, token_id: Optional[int],
     if user is None or not user.active:
         return None
     return row
+
+
+def _token_is_current(db: Session, token_id: Optional[int],
+                      owner_user_id: int) -> Optional[McpToken]:
+    """:func:`_token_is_current_uncached` 的**同一次请求内**缓存外壳。
+
+    判据一个字节都没改 —— 只是同一次调用里问第二遍时不再重查一遍库。
+    跨请求一律重查：吊销、轮换、停用必须立刻生效。
+    """
+    return _token_current_cached(db, token_id, owner_user_id)
 
 
 def token_can_propose(db: Session, token_id: Optional[int],
@@ -815,7 +941,7 @@ __all__ = [
     "delete_user_tokens", "digest_matches", "extract_bearer", "generate_token",
     "issue_token", "is_readonly_all_books", "now_utc",
     "require_accounting_propose_capability",
-    "require_book", "require_book_access",
+    "require_book", "require_book_access", "require_book_with_link",
     "require_propose_capability", "require_write_capability",
     "reset_rate_limits", "revoke_token", "revoke_user_tokens", "rotate_token",
     "token_can_propose", "token_can_propose_accounting", "token_can_write",

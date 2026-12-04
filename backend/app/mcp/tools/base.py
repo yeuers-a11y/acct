@@ -48,7 +48,7 @@ from app.core.db import SessionLocal
 
 from app.mcp.audit import Timer, log_read
 from app.mcp.artifacts import maybe_spill
-from app.mcp.auth import McpPrincipal, require_book_access
+from app.mcp.auth import McpPrincipal
 from app.mcp.errors import McpAuthError, McpError, McpNotFoundError, to_mcp_error
 
 log = logging.getLogger("cwq")
@@ -143,19 +143,25 @@ WRITE_ANNOTATIONS = ToolAnnotations(
 #: 描述会随 tools/list 一起进入模型上下文。把回答方式挂在这里，才不依赖客户
 #: 端是否实现 optional 的 instructions 字段。
 #:
-#: **为什么要压到这么短。** 这段话会挂在**每一个**工具的描述尾巴上，16 个工具
-#: 就是 15 遍重复 —— 冗余既占上下文，又稀释工具之间的区分度（每条描述里真正
+#: **为什么要压到这么短。** 这段话会挂在**每一个**工具的描述尾巴上，23 个工具
+#: 就是 22 遍重复 —— 冗余既占上下文，又稀释工具之间的区分度（每条描述里真正
 #: 讲这个工具的部分被同一段模板挤小了）。完整版留在 ``server.INSTRUCTIONS``
 #: 的「回答用户时：口径要用大白话讲」那一节里；这里是给丢 instructions 的
 #: 客户端留的兜底，够用即可。
+#:
+#: **每一句都对应一条实测出来的错话**，删掉任何一句都会让某个已知的错误回答
+#: 重新出现。所以压缩只删「同一个意思说了两遍」的部分，不删判据本身：
+#: 两轮压缩：先删重复修辞（110KB → 104KB），再把举例与修饰语删掉，
+#: 244 → 182 字符（666 → 500 字节）—— 23 份合计每次会话少约 3.8 KB。
+#: ``test_mcp_optimizations_2026_12_04`` 逐个钉住六条判据，并锁住长度上限。
 AGENT_ANSWER_GUIDE = (
-    "【回复约束】只回答用户直接问的那一项，单值问题用 1～2 句话直接给结论，不要画表。"
-    "仅在用户问多项、多期或明确要求明细/对比时，才用 Markdown 表格或图表。"
-    "严禁主动附带：用户未问的其他款项（如问某项押金/费用时，不提其他押金、违约金或无关往来）、"
-    "同科目其他主体余额、后台排查/拆分过程，以及任何“另外/需要提醒的是/顺带说明”的延伸内容。"
-    "仅当所问结果本身不完整、被截断，或该数字本身含未记账凭证时，才补一句提醒；其他情况一律不补。"
-    "引用的数字、日期、凭证号须与结果一致，不要在回复中提到字段名、状态值、id 等内部参数。"
-    "结果带 artifact 时，说明「只显示了前 N 行，完整数据在链接里（短期有效）」。"
+    "【回复约束】只答所问：单值 1～2 句给结论、不画表；"
+    "仅多项/多期/要明细时才用表格。"
+    "严禁主动附带未问的款项、同科目其他主体余额、排查过程，"
+    "或「另外/提醒/顺带」式延伸。"
+    "结果不完整、被截断或含未记账凭证时补一句口径提醒，其余不补。"
+    "数字、日期与凭证号照抄结果，不提字段名、状态值、id。"
+    "带 artifact 时说明「只显示前 N 行，完整数据在链接里（短期有效）」。"
 )
 
 
@@ -429,6 +435,13 @@ def require_book(tc: ToolContext, book_id: int):
     return _require_book(tc.db, tc.principal, book_id)
 
 
+def require_book_with_link(tc: ToolContext, book_id: int):
+    """同 :func:`require_book`，但把授权行（``role`` / ``archived``）一并带回。"""
+    from app.mcp.auth import require_book_with_link as _require_book_with_link
+
+    return _require_book_with_link(tc.db, tc.principal, book_id)
+
+
 def _apply_statement_timeout(db: Session) -> None:
     """给这次工具调用设一条**库层**的语句超时。
 
@@ -642,6 +655,6 @@ __all__ = [
     "add_readonly_tool", "add_write_tool",
     "current_tool_context",
     "envelope", "mcp_tool", "paging_block", "principal_of", "request_id_of",
-    "require_book",
+    "require_book", "require_book_with_link",
     "tool_context",
 ]

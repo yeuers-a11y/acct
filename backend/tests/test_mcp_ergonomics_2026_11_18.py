@@ -70,7 +70,7 @@ def test_余额默认隐藏全零科目且合计不变(db, book, make_voucher, p
             "ytd_debit", "ytd_credit", "closing")), row
     # 合计按全部末级科目算，不随「只给非零行」变化
     assert slim["check"] == full["check"]
-    assert any("已省略" in note and "0 的科目" in note for note in slim["notes"])
+    assert any("省略" in note and "0 的科目" in note for note in slim["notes"])
 
 
 # ------------------------------------------------------------------ subject_id
@@ -182,7 +182,8 @@ def test_分页说明写清已省略多少行(db, book, make_voucher, principal)
                  cr=[("1002", "100.00", "付款")], posted=True)
     out = call_tool("ledger_balance", principal, book_id=book.id,
                     period_code="2026-10", page_size=1)
-    assert any("已省略" in note for note in out["notes"])
+    # 翻页那句要写清「还有多少行没返回」，不能让 agent 把这一页当全部。
+    assert any("未返回" in note for note in out["notes"]), out["notes"]
 
 
 # ------------------------------------------------------------------ 分录与凭证合计

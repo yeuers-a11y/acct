@@ -757,3 +757,151 @@ def test_别的账套的私有模板当不存在(client, agent, auth, db, book):
     assert (db.scalar(select(func.count()).select_from(ReportTemplate)
                       .where(ReportTemplate.book_id == book.id)) == before), \
         "跨账套的写不能在本账套复制出副本"
+
+
+def test_带指纹时第二次提交整批拒绝(client, agent, db, book):
+    """带了 ``expected_digests`` 就**不会**真的改两次。
+
+    这条保证现在只靠行为与工具说明：说明里写死两种情形（不带指纹改两次、
+    带指纹第二次被整批拒绝），回包不再逐次复述一句「防重复已生效」——
+    复述与说明原文重复，而**行为**才是要守住的东西。
+    """
+    status, design = call_tool(client, agent, "get_report_design", {
+        "book_id": book.id, "template_code": "BALANCE_SHEET"})
+    assert status == 200, status
+    digest = design["structure_digest"]
+
+    status, payload = call_tool(client, agent, "modify_report", {
+        "book_id": book.id,
+        "operations": [{"action": "update_row", "template_code": "BALANCE_SHEET",
+                        "row_no": 3, "label": "带指纹改的"}],
+        "reason": "带指纹",
+        "expected_digests": {"BALANCE_SHEET": digest},
+    })
+    assert status == 200, status
+    assert payload["error"] is None, payload
+
+    # 同一批再提交一次：指纹已经变了 ⇒ 整批拒绝，一个字都不改。
+    status, again = call_tool(client, agent, "modify_report", {
+        "book_id": book.id,
+        "operations": [{"action": "update_row", "template_code": "BALANCE_SHEET",
+                        "row_no": 3, "label": "带指纹改的"}],
+        "reason": "带指纹",
+        "expected_digests": {"BALANCE_SHEET": digest},
+    })
+    assert status == 200, status
+    assert _error(again).get("code") == "bad_request", again
+    db.expire_all()
+    copy = _book_copy(db, book.id)
+    assert _labels(db, copy.id)[3] == "带指纹改的", "第二次提交不该生效"
+
+
+def test_不带指纹时同一批提交两次会改两次(client, agent, db, book):
+    """没带 ``expected_digests`` 就是不幂等 —— 用**状态**证明，不靠回包自述。
+
+    同样一条 ``add_row`` 提交两次，报表里就该多出两行。回包说「没有防重复」
+    是一种自述；这里要的是它能自述的那件事真的发生了。
+    """
+    body = {
+        "book_id": book.id,
+        "operations": [{"action": "add_row", "template_code": "BALANCE_SHEET",
+                        "label": "去重测试行"}],
+        "reason": "不带指纹",
+    }
+    for _ in range(2):
+        status, payload = call_tool(client, agent, "modify_report", body)
+        assert status == 200, status
+        assert payload["error"] is None, payload
+
+    copy = _book_copy(db, book.id)
+    labels = _labels(db, copy.id)
+    assert list(labels.values()).count("去重测试行") == 2, labels
+
+
+def test_出参省掉恒为默认值的样式键(client, agent, db, book):
+    """行上恒为默认值的键不印出来 —— 但**语义一个字节都不能变**。
+
+    实测内置资产负债表 33 行里 ``bold`` 与 ``style.bold_right`` 全部是
+    ``false``、``hidden`` 32/33 是 ``false``、``style.line_left`` /
+    ``style.line_right`` 有 10 行是 ``null``。这些键逐行重复 33 遍，是这张
+    返回体里最大的噪音。
+
+    **省掉是安全的**：写路径逐键合并（``style_merge=True``），回传时没给的键
+    保持原值，只有显式给 ``null`` 才是删键。
+    """
+    status, payload = call_tool(client, agent, "get_report_design", {
+        "book_id": book.id, "template_code": "BALANCE_SHEET"})
+    assert status == 200, status
+    rows = payload["rows"]
+    assert rows, "没给出行"
+
+    # 值为 false（默认）的键不该印出来；真为 true 的必须留着。
+    assert all(r.get("bold") is not False for r in rows), \
+        "bold 为 false 的行不该印出这个键（默认就是不加粗）"
+    assert all(r.get("hidden") is not False for r in rows), \
+        "hidden 为 false 的行不该印出这个键（默认就是不隐藏）"
+    assert all(r.get("style", {}).get("bold_right") is not False for r in rows), \
+        "style.bold_right 为 false 的行不该印出这个键"
+    # 真有意义的键必须留着（这一行是真的不打印）。
+    assert any(r.get("hidden") is True for r in rows), \
+        "真的隐藏的行必须留着 hidden=true"
+    # 双栏表的右栏项目名不能丢 —— 丢了 agent 看到的就只是半张表。
+    assert any(r.get("style", {}).get("label_right") for r in rows), \
+        "右栏项目名必须留着"
+    # 行号、标签、缩进一个都不能少 —— 公式里引用的就是它们。
+    for row in rows:
+        assert "row_no" in row and "label" in row and "indent" in row, row
+
+
+def test_出参压缩不改变结构指纹(client, agent, db, book):
+    """指纹必须按**完整**结构算 —— 它是 ``expected_digests`` 的乐观并发判据。
+
+    出参省略默认键只是省字符，不能让指纹跟着变；变了的话 agent 读到的指纹
+    与服务端算的对不上，``modify_report`` 会整批拒绝。
+    """
+    from app.reports import design as design_service
+    from app.models import ReportTemplate
+
+    status, payload = call_tool(client, agent, "get_report_design", {
+        "book_id": book.id, "template_code": "BALANCE_SHEET"})
+    assert status == 200, status
+
+    tpl = db.scalar(select(ReportTemplate).where(
+        ReportTemplate.code == "BALANCE_SHEET", ReportTemplate.book_id.is_(None)))
+    assert tpl is not None
+    full = design_service.design_of(db, tpl)
+    assert design_service.structure_digest(full) == payload["structure_digest"], \
+        "出参里的指纹必须等于按完整结构算出来的指纹"
+
+
+def test_照着压缩后的结构回传不改变库(client, agent, db, book):
+    """agent 读到省掉默认键的结构、原样回传 style —— 库里一个字节都不变。
+
+    这是「省略默认键」这件事的**安全前提**：写路径逐键合并，没给的键保持
+    原值。若哪天改成整体替换，这条测试会立刻红。
+    """
+    status, payload = call_tool(client, agent, "get_report_design", {
+        "book_id": book.id, "template_code": "BALANCE_SHEET"})
+    assert status == 200, status
+    row = next(r for r in payload["rows"] if r.get("style"))
+    before = db.scalar(select(ReportRow).where(
+        ReportRow.template_id == _baseline(db).id,
+        ReportRow.row_no == row["row_no"]))
+    before_style = dict(before.style or {})
+
+    status, out = call_tool(client, agent, "modify_report", {
+        "book_id": book.id,
+        "operations": [{"action": "update_row",
+                        "template_code": "BALANCE_SHEET",
+                        "row_no": row["row_no"],
+                        "style": row["style"]}],
+        "reason": "照着读到的 style 原样回传",
+    })
+    assert status == 200, status
+    assert out["error"] is None, out
+    db.expire_all()
+    copy = _book_copy(db, book.id)
+    after = db.scalar(select(ReportRow).where(
+        ReportRow.template_id == copy.id, ReportRow.row_no == row["row_no"]))
+    assert dict(after.style or {}) == before_style, (
+        "原样回传省掉默认键的 style，库里的 style 应当一个字节都没变")

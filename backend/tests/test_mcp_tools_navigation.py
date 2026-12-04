@@ -111,7 +111,9 @@ def test_list_books_returns_authorized_book_with_year_progress(principal, book):
     result = call_tool("list_books", principal)
 
     assert result["caliber"]
-    assert result["notes"]
+    # 授权口径写在工具说明里；普通账号的回包没有本次特有事实，notes 就该为空。
+    # 查询专用账号那条例外仍会说（按账号类型变化），见 test_mcp_query_account。
+    assert result["notes"] == []
     rows = {row["id"]: row for row in result["items"]}
     assert book.id in rows
 
@@ -167,7 +169,12 @@ def test_list_periods_lists_every_period(principal, book):
 
     assert result["book_id"] == book.id
     assert result["caliber"]
-    assert result["notes"]
+    # 字段口径写在工具说明里，notes 只留本次事实 —— 没有本次事实时它是空的，
+    # 不必每次把这 12 期的字段含义再复述一遍。
+    from app.mcp.tools.navigation import _DESC_LIST_PERIODS
+    assert "unposted = vouchers - posted" in _DESC_LIST_PERIODS
+    assert "has_carry_forward" in _DESC_LIST_PERIODS
+    assert result["notes"] == []
     items = result["items"]
     assert len(items) == 12
     assert items[0]["code"] == f"{book.start_year}-01"
@@ -294,11 +301,10 @@ def test_find_subjects_keeps_years_apart(principal, book, db):
 
 
 def test_find_subjects_defaults_to_current_accounting_year(principal, book):
-    """不传 year 时取的是**这个账套当前在记的那一年**，并在 notes 里说明。"""
+    """不传 year 时取的是**这个账套当前在记的那一年**（结果里的 year 就是证据）。"""
     result = call_tool("find_subjects", principal, book_id=book.id, keyword="银行存款")
     assert result["year"] == book.start_year
     assert result["items"][0]["year"] == book.start_year
-    assert any(str(book.start_year) in note for note in result["notes"])
 
 
 def test_find_subjects_applies_filters(principal, book, db):
@@ -374,7 +380,10 @@ def test_accounting_context_reports_current_state(principal, book):
     result = call_tool("accounting_context", principal, book_id=book.id)
 
     assert result["caliber"]
-    assert result["notes"]
+    # 字段含义在工具说明里；这本账没有口径备忘，notes 就该是空的 ——
+    # 从前那种「每次都把 current_period / years[] / templates 讲一遍」的
+    # 静态复述已经删了。
+    assert result["notes"] == []
     assert result["book"]["id"] == book.id
     assert result["book"]["name"] == book.name
     assert result["book"]["company_name"] == book.company_name
@@ -405,6 +414,31 @@ def test_accounting_context_has_current_period_without_vouchers(principal, book)
     assert result["voucher_count"] == 0
 
 
+def test_accounting_context_reads_authorization_once(principal, book):
+    """账套与角色出自同一条 JOIN —— 一次调用只该查一遍 ``sys_user_book``。
+
+    从前是 ``require_book`` 查一次、``require_book_access`` 再查一次：同一个
+    主体在同一本账上的授权，一次调用里问了两遍库。
+    """
+    import sqlalchemy
+
+    from app.core.db import engine as app_engine
+
+    statements: list[str] = []
+
+    def handler(conn, cursor, statement, params, ctx, many):
+        statements.append(statement)
+
+    sqlalchemy.event.listen(app_engine, "before_cursor_execute", handler)
+    try:
+        call_tool("accounting_context", principal, book_id=book.id)
+    finally:
+        sqlalchemy.event.remove(app_engine, "before_cursor_execute", handler)
+
+    authorization = [sql for sql in statements if "sys_user_book" in sql]
+    assert len(authorization) == 1, authorization
+
+
 def test_accounting_context_prefers_user_templates(principal, book, db):
     """自定义模板必须顶替同 code 的内置模板，并排在模板列表最前。"""
     from app.models import ReportTemplate
@@ -425,7 +459,9 @@ def test_accounting_context_prefers_user_templates(principal, book, db):
     assert by_code["INCOME_SHEET"]["builtin"] is False
     assert by_code["CUSTOM_CASH"]["name"] == "自定义现金表"
     assert templates[0]["builtin"] is False
-    assert any("builtin=false" in note and "优先" in note for note in result["notes"])
+    # 「用户模板优先」的取数规则写在工具说明里；返回体的**顺序**就是它生效的证据。
+    from app.mcp.tools.navigation import _DESC_ACCOUNTING_CONTEXT
+    assert "builtin=false" in _DESC_ACCOUNTING_CONTEXT
 
 
 def test_accounting_context_uses_accounting_year_not_server_year(

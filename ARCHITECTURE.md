@@ -7645,7 +7645,14 @@ POST 可制证清单      → 403（这个接口会写库，后端挂了写权�
 - **「所有人可见」是主人自己开的开关，默认关闭**（2026-12-01）：成员账套页
   「所有人可见」打开后，**拥有这张卡全部成员账套**的其他用户也能看到它 ——
   判定在数据层按 `UserBook` 实时收窄（`app/sharedcard/ctx.py`），少一本就
-  看不见；没有成员的空卡也不外露。**可见 ≠ 可改**：改卡、加删成员、传拆
+  看不见；没有成员的空卡也不外露。
+  **这条判据只有一份**（`ctx.py::visible_card_clause`）：共享卡自己的读作用域、
+  MCP 的卡清单（`list_fund_sources`）、以及 `get_fund_line` 撞上「这个科目登记
+  在共享卡上」时的自动改道，三处用的是同一个条件。从前改道那一处自己写了一份
+  `owner_user_id == 我`，于是「所有人可见」的卡上两个出口互相打架：卡清单只列
+  `shared_card:<id>`（普通账户被成员关系吃掉、不再单列），拿
+  `account:<账套>:<科目>` 去查却**不改道**，静默回一本账的对账单 —— 正是改道
+  要避免的「照着半本账下结论」。**可见 ≠ 可改**：改卡、加删成员、传拆
   对账单、建撤销核对组仍然只属于创建者（403），查看与导出不受影响；
 - **建卡不需要管理员** —— 卡装的是用户自己的数据；
 - **加成员账套、传对账单、归属、核对**都是**账套表**，谁有那本账的写权限谁就能
@@ -8255,6 +8262,21 @@ MCP 层**不自写聚合**。本项目历史上栽过「导出与页面显示对
 
 `AGENT_ANSWER_GUIDE`（回答风格兜底）挂在每个工具说明的尾巴上，**同一段话 16 遍** —— 它是给丢 `instructions` 的客户端留的兜底，所以保留，但压到 60 余字：冗余既占上下文，又稀释工具之间的区分度。完整版留在 `server.INSTRUCTIONS` 的「回答用户时：口径要用大白话讲」一节。
 
+**`server.INSTRUCTIONS` 与工具说明的分工（2026-12-05 收敛）。** 两者都会进
+每次会话的上下文（实测 15,991 + 17,447 字符），此前 `INSTRUCTIONS` 里有大约
+五分之一是**逐条复述工具说明里的参数手册**（`group_scope` / `entries_filter` /
+`include_empty` / `periods_mode` / 资金卡各工具字段……）。同一件事写两遍不只是
+占字符：两处措辞迟早分叉，而 agent 会照其中一份说话。现在按「说明只有一个来源」
+拆开写：
+
+* **参数手册只留在工具说明**（`_DESC_*` 里，`tools/list` 一定带）；
+* **`INSTRUCTIONS` 只留三样**：跨工具路由（哪些工具、什么顺序）、**跨工具的
+  陷阱**（`exclude_carry_forward` 同名不同默认、"POSTED" 两种意思、共户末级科目
+  ≠ 单户余额、跨年科目是两个 id、提案幂等键「网络不明同键 / 已失效换新键」）、
+  以及**怎么对用户说**（口径大白话、0 的三种含义、错误怎么读）；
+* 结果：`INSTRUCTIONS` 15,991 → 12,776 字符（-20%），且 `tests/`
+  钉住「不能教 agent 用死键重试过期提案」这类**口径一致性**，不钉措辞长度。
+
 #### 失败模式：agent 拿到什么
 
 MCP 的错误**不抛异常**，翻成 `isError: true` + 一份**符合该工具 `outputSchema`** 的结构化回执。
@@ -8446,11 +8468,19 @@ agent 第一次调用拿到的就是**缺一半的事实**：得先发现不对�
 
 `rows` 只返回当前页，`summary` 与 `issues` 覆盖整个查询范围。`chain_status=BROKEN` 表示有明确余额断点，`UNVERIFIABLE` 表示缺余额、来源歧义或解析不完整；每条异常都带来源文件、原行号、相关流水行和差额。工具只读银行侧，账面侧继续用 `find_subjects` + `search_vouchers` / `ledger_balance`，不替调用方匹配或修改凭证。
 
+**「还没有流水」是事实，不是失败。** 共享卡连一条可读流水都没有时（还没上传对账单，或文件没解析出流水行），`get_fund_line` 回的是**空线**（`total=0`、`chain_status=UNVERIFIABLE`、`notes` 里说明「银行侧是空的」），而不是 `is_error=true` —— 与普通账户路径同一个形状。页面那边仍然报错（那是给用户去导入的提示），所以 `service.fund_line` 多了一个 `allow_empty` 岔路，只有 MCP 传。理由很实在：agent 拿到 `is_error` 会把「这张卡还没导入对账单」说成「查询失败」，还拿不到卡名与成员。
+
 ##### 枚举参数非法值给可读错误，不落到协议错
 
 `granularity` / `subject_scope` / `sort` / `group_by` 的非法值以前是抛异常，异常被 MCP 协议层翻成 **`-32602`**（"结构不匹配"）—— 调用方看到的是一句跟「你传错了粒度」毫无关系的话。现在非法值直接回一条**列出合法取值**的参数错误（`bad_request`），调用方才知道该改什么。
 
 `granularity` 支持 `month` / `quarter` / `year`（`income_expense_trend` 是 MCP 独有工具，没有 HTTP 对应，而「按季看收支」是 agent 常问的）。季度标签形如 `2026-Q2`，按年标签形如 `2026`。
+
+##### 账上还没有，是 `not_found` 而不是 `bad_request`
+
+两个码给 agent 的指引**相反**：`bad_request` = 「你的请求写错了，换个参数再试」，`not_found` = 「换参数也没用，账上就是没有」。所以「这个账套还没有会计期间」在余额表、月度明细、明细账、收支趋势四处统一走 `not_found`（`errors.no_periods_error`，以前是三处 `bad_request`、一处 `not_found`），文案点明「换参数也查不到」。
+
+同一件事实里要分清两种：**整本账没有期间**（`not_found`）与**问的年度不在账套的期间范围里**（仍是 `bad_request`，但文案给出「现有期间 X ~ Y」—— 那正是可改的方向）。`tests/test_mcp_error_codes.py` 守着这条：四个出口同一个码、同一句话。
 
 ##### 同比在基期无数据时不给数字
 
@@ -8563,12 +8593,140 @@ agent 一次提交十个动作时，**第一个错就停**意味着它得来回�
 - `get_change_proposal` 不传 `proposal_id` 时**列出本人近期/待审提案
   摘要**（`items`），传了才返回单张（`proposal`）。两个分支互斥出参，
   不同时出现。
+- **摘要与详情是两个形状，不是一份数据的两种截断。** 摘要只给定位（id /
+  账套 / 期间）、状态（`status` / `can_confirm` / `blocked_reason`）、规模
+  （`operation_count`）与出处（`reason` / 时间）；动作对照、执行回执、
+  `preview_digest`、密码原因、「你可能刚提过一份一样的」这些只在详情里。
+  摘要的 `can_confirm` 是**粗判**（状态、开关、令牌、权限），不含「冻结依赖
+  是否已过期」—— 那要把整份预览按当前库重演一遍（`_freeze`），一屏几十张
+  就是几十次预演，而 `organize_vouchers` / `close_period` 这类动作还会把
+  整期凭证读进来。**判定逻辑只有一份**（`_status_and_blocker`），列表用浅
+  判定、详情与确认用全判定，不会出现「列表说能确认、详情说不能」。
+- 摘要的状态过滤**下推到 SQL**（`_status_predicate`）：`EXPIRED` 不是表里
+  的值，而是「`status='PENDING'` 且 `expires_at` 已过」，与 `PENDING` 一起
+  拆成两个条件。以前是「先取 200 条再在内存里筛」，提案多的人按 `PENDING`
+  查会漏掉更早那张还在等确认的提案。
 - 记账/反记账的回执**直接带上变更后的最新 `version`**（乐观锁令牌）——
   agent 拿到就能接着改，不必再查一次。
 - 入参校验错误（`ValidationError`）现在翻成**可读的中文**：`operations[0].entries[1].amount：
   金额格式不正确` 这样一条条列出来，而不是一句英文的 "Input should be
   a valid string"。`_format_validation_error` 会去掉英文 URL 噪音、跳过
   判别联合的内部模型名（`DeleteVoucherOp` 这类）。
+
+##### 2026-12-05：工具面精修 —— notes 只留本次事实，口径写进说明
+
+**分工判据。** 字段含义、默认值、字段之间的关系，是**静态文档**：写在工具
+说明里（`tools/list` 每次会话发一次），不要每次回包再复述一遍；`notes[]`
+只放**这一次调用特有**的事实 —— 张数、被省略的行、空结果的成因、异常的
+具体位置。同一条口径在一个回包里只说一次。
+
+- **删掉的静态复述**：`get_shared_card_ledger_line` / `get_shared_card_voucher_links`
+  各自 6 条字段说明、`list_fund_sources` 的 3 条共享卡解释、`list_periods`
+  的 4 条字段说明，以及 `monthly_detail` / `income_expense_trend` 的「本次
+  含未记账」、`search_vouchers` 的「未剔除结转」「本次返回了完整分录」等。
+  实测单次回包（同一测试账套）：`list_periods` 少 462 字节、
+  `list_fund_sources` 少 198、`ledger_balance` 少 167、`monthly_detail` 少 100、
+  `accounting_context` 少 96、`get_report_design` 少 74、`income_expense_trend`
+  少 48；共享卡两个只读工具另有约 1 KB 的静态复述被移除。
+- **例外：`get_account_ledger_line` 的「会计方向与银行方向相反」只对现金科目说**。
+  非现金科目（押金、往来）没有银行侧，对它们说「收钱=借方」是误导 ——
+  这条必须跟着科目走，不能挪进说明里一刀切。
+- **`ledger_balance` 的 `page_size` 与其他分页工具不同**：不传时**一次返回
+  整张表**（仍受 `mcp_max_page_size` 行上限保护），不是 50 行。复用的
+  `PageSize` 注解在这里会说一句假话，所以它单独声明，并由
+  `test_mcp_tool_descriptions.py` 钉住。
+- **`voucher_ids` 跨年不静默回 0**：`search_vouchers` 默认只查一个会计年度。
+  零命中时多查一次凭证主键：这些 id 属于别的年度就在 `hints[]` 里直接说
+  「在 X 年，请传 year=…」；在本年度存在但被筛选排除，也说明是筛掉的；
+  哪个年度都没有，说明「可能属于别的账套或已删除」。两类线索可以同时成立
+  （一部分在上一年的、一部分本年但没记账），所以先按年度分组再各自成句 ——
+  早先「在别的年度就到此为止」的写法会把另一半继续藏起来，调用方补了 `year`
+  仍然 0 命中，还得再猜一轮。
+- **`list_fund_sources` 不读归属表**：MCP 清单只要卡、启用成员与「有没有
+  对账单」；工作台的「已归属 / 待复核」角标不在这里展示。`service` 把卡列表
+  拆成 `review_counts=True/False` 两条路，MCP 走后者 —— 归属表往往是这个
+  查询里最大的一组行。`test_mcp_tools_sharedcard.py` 直接数
+  `sharedcard_alloc` 的读取次数为 0。
+- **改道不再多查一次流水行数**：`card_for_subject` 从前额外 SUM 一份
+  `summary.row_count`，没有任何调用方读它 —— 删掉，现金科目每次查询少一次
+  往返。
+
+##### 2026-12-05（续）：逐工具复核 —— 说明里写过的，回包一律不再说
+
+**判据再紧一格。** 工具说明随 `tools/list` 每次会话发**一次**，`notes[]` 每次
+调用都发。所以只要一句话在说明里逐字出现过，它就是静态文档，回包里删掉；
+默认口径**不再确认**（"我已按默认做"不是信息），只有与默认不同、或本次结果
+真的有异常时才说。写完这一轮，23 个工具逐个过了一遍，量化如下（UTF-8 字节，
+含 JSON 每条 note 的 3 字节引号与逗号）：
+
+| 工具 | 删掉的是一条什么 | 每次省 |
+|---|---|---|
+| `modify_report` | 「已直接落库」「同一事务」「公式引用会自动改」「防重复提交」四句说明原文（带指纹/不带指纹两版合计） | 约 700–760 B |
+| `accounting_context` | `current_period` / `years[]` / `templates` 三段字段说明 | 580 B（实测 1784 → 1262） |
+| `search_vouchers` | 默认「只给凭证头和合计」；聚合分桶规则；`counterparty_cash` 复述 | 默认 93 B、`group_by` 再 237 B、带分录再 273 B |
+| `get_shared_card_ledger_line` | 方向、`reconciled`、成员合计三段口径 | 412 B |
+| `render_report` | 两类列口径差异；「本次不返回公式」；无草稿时那句「与界面逐格一致」 | 264 B + 无草稿时再 150 B |
+| `ledger_balance` | 父科目行不计入合计的整句；零行省略的整句压缩成「省略 N 行」 | 173 B（实测 2441 → 2371） |
+| `find_subjects` | 年度说明、命中与分页说明（`year` 与 `paging` 已有）、父级优先排序 | 214 B |
+| `get_report_design` | 内置原版与写时复制的完整解释（说明里已有），只留「这次读的是原版」 | 176 B |
+| `income_expense_trend` | 单位与红字约定（挪进说明） | 66 B |
+| `list_fund_sources` | 范围与 id 格式两句（说明与条目字段里已有） | 实测 815 → 587 B |
+| `get_account_ledger_line` | 「未指定期间取当前期」「共 N 笔第几页」；摘要筛选小计与方法说明压缩 | 约 300 B |
+| `get_fund_line` | 「共 N 笔第几页」；共享卡 `reconciled` 复述 | 约 130 B |
+| `get_change_proposal`（列表） | 「共返回 N 条…要看详情带 proposal_id」 | 约 160 B（实测列表回包 101 B、0 条 note） |
+| `link_shared_card_vouchers` / `unlink_shared_card_vouchers` | 写入/撤销语义三段（说明里逐字已有） | 各约 300 B |
+
+**测试跟着改口径：断言对象从「回包的自述」换成「行为或说明常量」。**
+「带了 `expected_digests` 就不会改两次」从前靠一句 note 自证，现在用**状态**
+证明（第二次提交整批拒绝、标签没被改）；「不带指纹会改两次」也改成提交两次
+后报表里真的多出两行。同理，`find_subjects` 的年度改成读返回体的 `year`，
+`accounting_context` 的模板优先级改成读返回体的顺序，字段口径一律断言说明常量。
+这比断言一句文案更耐改：文案会随措辞调整，行为不会。
+
+**账要算清：说明变长了，回包变短了。** 23 份说明合计 24,925 → 25,829 字符
+（`tools/list` 每次会话发一次），而被删掉的静态复述是**每次调用**都要付的：
+把 14 个只读工具各调一次，回包合计少约 3.5 KB；同一会话里同一工具重复调
+三次，省的就不止三倍。这是一笔会话级的账，不是单次调用的账。
+
+**顺带修掉两处措辞缺陷。** 共享卡改道后返回的**就是**银行侧，旧 note 却写
+「再拉银行侧（get_fund_line）自己逐笔比」—— 现在改成「下面这条就是银行侧，
+账面侧另调 `get_shared_card_ledger_line`」。`render_report` 在「默认含未记账、
+但区间里一张草稿都没有」时不再说「与界面逐格一致」—— 没有口径差就没有可
+提醒的事，一个字的 note 都不该有。
+
+**`tests/mcp_helpers.tool_fn` 补齐全部工具模块**：从前只查得到导航 / 检索 /
+明细 / 分析四组，报告、共享卡、提案三组只能绕开助手直接调；现在 23 个工具
+都能用同一条路径调，写探针与用例不必再各写一份拼装代码。
+
+##### 2026-12-05（再续）：两处同一个事实问了两遍库
+
+这一轮只做「同一次调用内、同一份事实只查一次」，不动任何口径：
+
+- **`find_period_by_code` 改走 `all_periods` 的会话缓存。** 它原先自己发一条
+  `SELECT period … WHERE year/month`；而调用它的工具（`ledger_balance`、
+  `search_vouchers`、`monthly_detail`、`get_account_ledger_line`、
+  `get_fund_line`）几乎总是先拿过期间清单。同一事务快照里期间表不会变，
+  重查纯属浪费。A/B 实测 `search_vouchers` 的整表期间查询 3 → 2 条；其余
+  带 `period_code` 的同类工具各少 1 条。错误文案（启用之前 / 还没有到 /
+  不在范围内）逐字未动，`test_mcp_caliber_period_cache.py` 两条新用例分别
+  锁住「缓存命中 0 条 SQL」与「范围原因不退化」。
+- **`accounting_context` 用一次 JOIN 同时拿账套与角色。** 原先是
+  `require_book` 查一次 `sys_user_book`（JOIN 账套），随后
+  `require_book_access` 为拿 `role`/`archived` 再查一次同一张授权表。
+  新增 `auth.require_book_with_link`（`require_book` 直接委托它取第一项），
+  MCP 侧加同名薄包装；全局只读查询账号仍返回合成的 `VIEWER` 授权行，
+  写路径的权限判定一个字没动。A/B 实测授权查询 2 → 1 条，
+  `test_mcp_tools_navigation.py` 直接数 `sys_user_book` 的 SELECT 条数。
+
+两处都**不加跨请求缓存**：会话一关缓存即失效，加年度、结账、反结账下一次
+调用立刻生效（`test_新加年度后下一次调用立刻看得到` 守着这条）。
+
+**`list_books` 的账号类型提示也按「本次事实」收窄。** 「只列出被授权的账套、
+授权每次调用都重新查」是静态口径，已挪进工具说明（`tools/list` 每次会话只发
+一次）；回包里只在**全局只读查询账号**这一种身份下保留一句说明 —— 它看到的
+是全集，和普通账号不是同一个事实。普通账号的回包因此少约 161 B，
+`test_list_books_returns_authorized_book_with_year_progress` 直接断言
+`notes == []`，查询专用账号那条例外由 `test_mcp_query_account` 守着。
 
 ---
 

@@ -32,7 +32,7 @@ from typing import Annotated, Any, Literal, Optional
 
 from pydantic import (BaseModel, BeforeValidator, ConfigDict, Field,
                       field_validator, model_validator)
-from sqlalchemy import or_, select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
@@ -969,6 +969,21 @@ def _effective_status(row: McpProposal, now: datetime) -> str:
     return row.status
 
 
+def _status_predicate(wanted: str, now: datetime):
+    """把「有效状态」翻成 SQL 条件（与 :func:`_effective_status` 同一口径）。
+
+    ``EXPIRED`` 不是表里的一个值 —— 它指「还挂着 PENDING 但已过 TTL」，
+    所以这两个状态都得拆成 ``status`` + ``expires_at`` 两个条件。
+    """
+    if wanted == STATUS_EXPIRED:
+        return and_(McpProposal.status == STATUS_PENDING,
+                    McpProposal.expires_at <= now)
+    if wanted == STATUS_PENDING:
+        return and_(McpProposal.status == STATUS_PENDING,
+                    McpProposal.expires_at > now)
+    return McpProposal.status == wanted
+
+
 def _similar_proposals(db: Session, row: McpProposal, now: datetime) -> list[dict]:
     """同账套、同本人、**同规范化载荷**的待审/近期已执行提案。
 
@@ -1018,48 +1033,111 @@ def _proposal_periods(row: McpProposal) -> list[dict]:
     return []
 
 
-def serialize(db: Session, row: McpProposal, *, validate: bool = False,
-              operations_limit: Optional[int] = None) -> dict:
-    """单张提案的出参。**金额一律字符串，不经过浮点。**
+def _status_and_blocker(db: Session, row: McpProposal, *, role: Optional[str],
+                        now: datetime, deep: bool) -> tuple[str, Optional[str]]:
+    """「此刻能不能确认」的唯一判定：状态 → 开关 → 令牌 → 权限 → 依赖。
 
-    ``validate=True``（详情/读接口）会按当前库再核一遍依赖；列表用
-    ``False``，只有打开详情才做逐项核验 —— 列表只要够找到提案就行。
+    前四道只看这一行与配置，很便宜；第五道 ``deep`` 才按当前库把整份预演
+    重做一遍（``_freshness_problem`` → ``_freeze``，凭证、科目、余额全读）。
+    **两处必须共用这一个实现** —— 各写一份，迟早出现「列表说能确认、详情说
+    不能」这种自相矛盾。
     """
-    now = _now()
     status = _effective_status(row, now)
-    book = db.get(Book, row.book_id)
-    is_format2 = int(row.format_version or 0) >= 2
-    if is_format2:
+    if int(row.format_version or 0) >= 2:
         token_ok = mcp_auth.token_can_propose_accounting(
             db, row.source_token_id, row.owner_user_id)
         enabled = bool(settings.mcp_accounting_proposals_enabled)
+        feature_off = "MCP 账务变更提案功能已关闭"
     else:
         token_ok = mcp_auth.token_can_propose(db, row.source_token_id, row.owner_user_id)
         enabled = bool(settings.mcp_write_proposals_enabled)
-    kill_switch = bool(settings.mcp_proposals_kill_switch)
+        feature_off = "MCP 受控写入功能已关闭"
     # **当前**的写权限：账号被降为只读之后，can_confirm 不该还报 true ——
     # 那样用户点了只会撞一个 403，而按钮一直亮着。
+    role_ok = role is not None and not is_read_only(role)
+
+    if status == STATUS_EXPIRED:
+        return status, "提案已过期"
+    if status != STATUS_PENDING:
+        return status, f"提案状态为 {status}"
+    if settings.mcp_proposals_kill_switch:
+        return status, "MCP 受控写入已被紧急关闭"
+    if not enabled:
+        return status, feature_off
+    if not token_ok:
+        return status, "来源令牌已失效或已关闭提案能力，请重新提交提案"
+    if not role_ok:
+        return status, "当前账号在该账套已没有写权限"
+    return status, (_freshness_problem(db, row) if deep else None)
+
+
+def summarize(db: Session, rows: list[McpProposal], *,
+              facts: dict[int, tuple[Book, str]],
+              now: Optional[datetime] = None) -> list[dict]:
+    """列表摘要：**够找到提案、够看清状态，不含对照明细。**
+
+    **不能拿 :func:`serialize` 一把梭。** ``serialize`` 是「一张提案的全部」
+    —— 二十几个键、逐张的动作与回执快照；列表里这些一个都没人看，却要付
+    N 倍的拼装、序列化与上下文占用。摘要只留定位（id / 账套 / 期间）、
+    状态（status / can_confirm / blocked_reason）、规模（operation_count）
+    与出处（reason / 时间）。要看前后对照与执行回执，带 proposal_id 调详情。
+
+    ``facts`` 是本次列表**已经取回**的「账套 id → (账套, 我的角色)」，
+    ``accessible_books`` 一次就给出 —— 摘要里每一行都要这两样，逐行再查
+    就是 2N 次跳表。
+    """
+    now = now or _now()
+    items: list[dict] = []
+    for row in rows:
+        book, role = facts.get(row.book_id, (None, None))
+        status, blocked = _status_and_blocker(
+            db, row, role=role, now=now, deep=False)
+        items.append({
+            "id": row.id,
+            "book_id": row.book_id,
+            "book_name": book.name if book else "",
+            "company_name": book.company_name if book else "",
+            "period_code": row.period_code,
+            "periods": [p.get("code") for p in _proposal_periods(row) if p.get("code")],
+            "action_family": (row.action_family if int(row.format_version or 0) >= 2
+                              else "VOUCHER_EDIT"),
+            "status": status,
+            "can_confirm": bool(status == STATUS_PENDING and blocked is None),
+            "blocked_reason": blocked,
+            "executed_directly": bool(row.executed_directly),
+            "review_url": None if row.executed_directly else _review_url(
+                row.id, row.book_id),
+            "created_at": _iso(row.created_at),
+            "expires_at": _iso(row.expires_at),
+            "reason": row.reason,
+            "operation_count": len(row.operations or []),
+            "error": row.error,
+        })
+    return items
+
+
+def serialize(db: Session, row: McpProposal, *, validate: bool = False,
+              operations_limit: Optional[int] = None,
+              include_similar: bool = True) -> dict:
+    """单张提案的全部出参。**金额一律字符串，不经过浮点。**
+
+    ``validate=True``（详情/读接口）会按当前库再核一遍依赖；列表用
+    ``False``，只有打开详情才做逐项核验 —— 列表只要够找到提案就行。
+
+    **列表不要调这个**，调 :func:`summarize`：这里每行都带着动作与回执快照，
+    ``validate=True`` 时还要再付一次完整预演 ``_freeze``。
+
+    ``include_similar=False`` 省掉「你可能刚提过一份一样的」那条提示 ——
+    那是提交当下的追问，列表与「找回审核链接」的入口不看它（还省一人一行子查询）。
+    """
+    now = _now()
+    book = db.get(Book, row.book_id)
     link = db.scalar(select(UserBook).where(
         UserBook.user_id == row.owner_user_id, UserBook.book_id == row.book_id))
-    role_ok = link is not None and not is_read_only(link.role)
-
-    blocked = None
-    if status == STATUS_EXPIRED:
-        blocked = "提案已过期"
-    elif status != STATUS_PENDING:
-        blocked = f"提案状态为 {status}"
-    elif kill_switch:
-        blocked = "MCP 受控写入已被紧急关闭"
-    elif not enabled:
-        blocked = ("MCP 账务变更提案功能已关闭" if is_format2
-                   else "MCP 受控写入功能已关闭")
-    elif not token_ok:
-        blocked = "来源令牌已失效或已关闭提案能力，请重新提交提案"
-    elif not role_ok:
-        blocked = "当前账号在该账套已没有写权限"
-    elif validate:
-        blocked = _freshness_problem(db, row)
-
+    status, blocked = _status_and_blocker(
+        db, row, role=link.role if link is not None else None,
+        now=now, deep=validate)
+    is_format2 = int(row.format_version or 0) >= 2
     if is_format2:
         from app.accounting import mcp_actions
 
@@ -1114,8 +1192,9 @@ def serialize(db: Session, row: McpProposal, *, validate: bool = False,
         "result": result_rows,
         "result_truncated": total_results - len(result_rows),
         "error": row.error,
-        "similar_proposals": _similar_proposals(db, row, now),
     }
+    if include_similar:
+        out["similar_proposals"] = _similar_proposals(db, row, now)
     if order_warnings:
         out["order_warnings"] = order_warnings
     return out
@@ -1274,16 +1353,20 @@ def list_my_proposals(
 
     db = SessionLocal()
     try:
-        accessible_ids = {book.id for book, _role in mcp_auth.accessible_books(db, principal)}
+        # 一次拿齐「账套 + 我在该账套的角色」：摘要里每一行都要这两样，
+        # 逐行再查就是 N 次跳表（``accessible_books`` 本来就是唯一口径）。
+        facts = {book.id: (book, role)
+                 for book, role in mcp_auth.accessible_books(db, principal)}
         if book_id is not None:
-            if book_id not in accessible_ids:
+            if book_id not in facts:
                 raise McpForbiddenError("没有该账套的访问权限")
             target_book_ids = [book_id]
         else:
-            target_book_ids = sorted(accessible_ids)
+            target_book_ids = sorted(facts)
         if not target_book_ids:
             return []
 
+        now = _now()
         stmt = (
             select(McpProposal)
             .where(
@@ -1291,23 +1374,15 @@ def list_my_proposals(
                 McpProposal.book_id.in_(target_book_ids),
             )
             .order_by(McpProposal.created_at.desc(), McpProposal.id.desc())
-            .limit(200)
         )
-        rows = list(db.scalars(stmt).all())
-        now = _now()
-        items: list[dict] = []
-        for row in rows:
-            eff = _effective_status(row, now)
-            if wanted_status and wanted_status != "ALL" and eff != wanted_status:
-                continue
-            item = serialize(db, row, validate=(eff == STATUS_PENDING),
-                             operations_limit=0)
-            # 摘要条目补上动作总数，方便 agent 一眼知道有多大。
-            item["operation_count"] = len(row.operations or [])
-            items.append(item)
-            if len(items) >= limit:
-                break
-        return items
+        # **状态过滤下推到库里**：以前是「先取 200 条再在内存里筛」，
+        # 于是「按 PENDING 筛」在提案多的人那里会漏 —— 前 200 条全是 APPLIED
+        # 时，第 201 条那张还在等确认的提案就永远查不到。现在 LIMIT 只截
+        # 真正要的那几条。
+        if wanted_status and wanted_status != "ALL":
+            stmt = stmt.where(_status_predicate(wanted_status, now))
+        rows = list(db.scalars(stmt.limit(limit)).all())
+        return summarize(db, rows, facts=facts, now=now)
     finally:
         db.close()
 
@@ -1715,5 +1790,5 @@ __all__ = [
     "ProposalRevoked", "ProposalStale",
     "MAX_ENTRIES", "MAX_OPERATIONS", "MAX_PAYLOAD_BYTES", "PROPOSAL_TTL_MINUTES",
     "create_proposal", "execute_proposal", "list_my_proposals",
-    "read_proposal", "reject_proposal", "serialize",
+    "read_proposal", "reject_proposal", "serialize", "summarize",
 ]

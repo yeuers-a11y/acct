@@ -1737,7 +1737,10 @@ def _live_workspace(ctx, card_id, only_book=None, with_ledger=True, book_only=Fa
         # **没有对账单也要能读账面侧**：期间来自各成员账套自己的会计期间。
         labels = _book_period_labels(ctx, visible_books, only_book)
     if not labels:
-        return {"empty": True, "card": {"id": card["id"], "name": card["name"]},
+        # 空模型也带上**完整的卡行**：MCP 让 ``get_fund_line`` 在「没有可读流水」
+        # 时降级成一条空线（而不是报错），那条线仍要说出银行名与账号尾号 ——
+        # 只给 id 与 name 的话，agent 分不清自己问的是哪张卡。
+        return {"empty": True, "card": card,
                 "members": members, "books": visible_books, "imports": []}
     # 账簿覆盖哪些月份，由**这张卡的区间**决定：银行流水覆盖的区间（有对账单
     # 时），或各成员账套自己的会计期间（没有对账单时）—— 不由「哪几本账这一年
@@ -2075,6 +2078,10 @@ def _fund_line_view(model, *, month=None, page=1, page_size=LINE_PAGE_DEFAULT,
                     min_amount=None, max_amount=None):
     """银行侧连续资金线（整卡合并去重后按银行时间排列的一条线）。"""
     transactions = list(model.get("transactions") or [])
+    # **改动前的原样**只用来回答「银行侧到底有没有东西」：下面的 direction /
+    # keyword / 金额筛选会把 ``transactions`` 换成子集，用子集判就会把
+    # 「筛出来是空的」说成「这张卡没有流水」。
+    bank_available = bool(transactions)
     months = model.get("months") or []
     available = [_text(item.get("month")) for item in months]
     wanted = _text(month)
@@ -2128,6 +2135,10 @@ def _fund_line_view(model, *, month=None, page=1, page_size=LINE_PAGE_DEFAULT,
                   "raw_row_count": int(summary.get("raw_rows") or 0),
                   "statement_count": int(summary.get("statements") or 0),
                   "merged_source_count": int(summary.get("reused_source_rows") or 0)}
+    if not bank_available:
+        # 一条流水都没有时合计就是 0（不是「未知」）：留空串会让上层做
+        # 「收入 - 支出」时撞上 Decimal("") —— 空线自己先给对。
+        totals["income"], totals["expense"] = "0.00", "0.00"
 
     rows = []
     for tx in window:
@@ -2169,6 +2180,8 @@ def _fund_line_view(model, *, month=None, page=1, page_size=LINE_PAGE_DEFAULT,
                  "bank_name": _text(card.get("bank_name")),
                  "account_no": _text(card.get("account_no") or card.get("last4")),
                  "currency": _text(card.get("currency")) or "CNY"},
+        # 与账面侧那两个视图同一个键、同一个含义：这张卡**有没有可读的流水**。
+        "bank_available": bank_available,
         "members": [{"book_id": m.get("book_id"), "book_name": _text(m.get("book_name")),
                      "subject_code": _text(m.get("subject_code")),
                      "subject_name": _text(m.get("subject_name"))}
@@ -2578,7 +2591,7 @@ def catalog(ctx: Ctx = Depends(ctx_dep)):
         })
     return {"books": books}
 
-def list_cards(ctx: Ctx = Depends(ctx_dep)):
+def _cards_snapshot(ctx: Ctx, *, review_counts: bool):
     """卡列表。
 
     每张卡带上：成员数、最近一份对账单的收支与待复核数。
@@ -2587,6 +2600,9 @@ def list_cards(ctx: Ctx = Depends(ctx_dep)):
     × 每本账」各读一遍 —— 卡一多，读取次数就成倍涨，而插件是在**宿主进程
     内**跑的：每一次读表都是同步发生在 worker 事件循环里的，读几十次就是
     把整个宿主拖慢（宿主一卡，别的接口跟着卡）。
+
+    ``review_counts=False`` 时**不读归属表**：工作台要的「已归属 / 待复核」
+    角标对 MCP 的资金卡清单没有意义，而归属行往往比卡本身多两个数量级。
     """
     _require_caps()
     books = _books(ctx)
@@ -2610,13 +2626,14 @@ def list_cards(ctx: Ctx = Depends(ctx_dep)):
         latest_by_card[card_id] = best
     # 归属行按「要查的那几份对账单」一次性读回来（in 过滤），
     # 而不是每张卡各读一遍。
-    wanted = [int(item["id"]) for item in latest_by_card.values() if item.get("id")]
     allocs_by_stmt = {}
-    for start in range(0, len(wanted), IN_CHUNK):
-        chunk = wanted[start:start + IN_CHUNK]
-        for row in _read_across(ctx, ALLOC_TABLE, books=books,
-                                where={"stmt_id": {"in": chunk}}):
-            allocs_by_stmt.setdefault(int(row.get("stmt_id") or 0), []).append(row)
+    if review_counts:
+        wanted = [int(item["id"]) for item in latest_by_card.values() if item.get("id")]
+        for start in range(0, len(wanted), IN_CHUNK):
+            chunk = wanted[start:start + IN_CHUNK]
+            for row in _read_across(ctx, ALLOC_TABLE, books=books,
+                                    where={"stmt_id": {"in": chunk}}):
+                allocs_by_stmt.setdefault(int(row.get("stmt_id") or 0), []).append(row)
     out = []
     for card in cards:
         card_id = int(card["id"])
@@ -2624,8 +2641,6 @@ def list_cards(ctx: Ctx = Depends(ctx_dep)):
         latest = latest_by_card.get(card_id)
         summary = {}
         if latest is not None:
-            allocs = allocs_by_stmt.get(int(latest.get("id") or 0), [])
-            assigned = {alloc["row_id"] for alloc in allocs}
             total_rows = int(latest.get("row_count") or 0)
             summary = {
                 "statement_id": latest.get("id"),
@@ -2635,9 +2650,12 @@ def list_cards(ctx: Ctx = Depends(ctx_dep)):
                 "expense_total": _money(latest.get("expense_total")),
                 "closing_balance": _money(latest.get("closing_balance")),
                 "row_count": total_rows,
-                "assigned": len(assigned),
-                "pending": max(0, total_rows - len(assigned)),
             }
+            if review_counts:
+                allocs = allocs_by_stmt.get(int(latest.get("id") or 0), [])
+                assigned = {alloc["row_id"] for alloc in allocs}
+                summary["assigned"] = len(assigned)
+                summary["pending"] = max(0, total_rows - len(assigned))
         out.append({
             "id": card.get("id"),
             "name": _text(card.get("name")),
@@ -2664,6 +2682,21 @@ def list_cards(ctx: Ctx = Depends(ctx_dep)):
             "summary": summary,
         })
     return {"cards": out}
+
+
+def list_cards(ctx: Ctx = Depends(ctx_dep)):
+    """卡列表（工作台用：带已归属 / 待复核角标）。"""
+    return _cards_snapshot(ctx, review_counts=True)
+
+
+def list_cards_for_mcp(ctx: Ctx):
+    """卡列表（MCP 用：只要卡、启用成员与「有没有对账单」）。
+
+    MCP 的 ``list_fund_sources`` 每次会话都会调一次；它不展示待复核角标，
+    所以不必读归属表（那是这个查询里最大的一组行）。
+    """
+    return _cards_snapshot(ctx, review_counts=False)
+
 
 def create_card(payload: dict, ctx: Ctx = Depends(ctx_dep)):
     """建卡。
@@ -4430,11 +4463,28 @@ def workspace(card_id: int, ctx: Ctx = Depends(ctx_dep)):
 def fund_line(card_id: int, month: str = None, page: int = 1,
               page_size: int = LINE_PAGE_DEFAULT, ctx: Ctx = Depends(ctx_dep),
               *, order: str = "asc", keyword: str = None, direction: str = None,
-              min_amount=None, max_amount=None):
-    """银行侧连续资金线（只读）。"""
+              min_amount=None, max_amount=None, allow_empty: bool = False):
+    """银行侧连续资金线（只读）。
+
+    ``allow_empty`` —— 这张卡**还没有可读流水**时不报错，回一条空线
+    （``bank_available=false``、``total=0``、``rows=[]``、``chain=UNVERIFIABLE``）。
+
+    **为什么要有这条岔路。** 页面那边「没有流水」是一句要用户去导入的提示，
+    报错是对的；但 MCP 的调用方是 agent，它拿到的 ``is_error=true`` 会让它把
+    「这张卡还没导入对账单」说成「查询失败」，而**普通账户路径在同样的情况下
+    回的是一条带说明的空线** —— 同一个工具、同一种事实，两种形状。
+    """
     _require_caps()
     model = _live_workspace(ctx, card_id, with_ledger=False)
     if model.get("empty"):
+        if allow_empty:
+            # 连一条流水都没有的卡上，月份筛选没有意义 —— 传了 month 也照空线回，
+            # 不拿「现有月份：无」去报错（那种报错读起来像「你参数写错了」，
+            # 而事实是「这张卡还没有对账单」）。
+            return _fund_line_view(
+                model, month=None, page=page, page_size=page_size, order=order,
+                keyword=keyword, direction=direction,
+                min_amount=min_amount, max_amount=max_amount)
         _fail("这张卡还没有银行流水可读。")
     return _fund_line_view(
         model, month=month, page=page, page_size=page_size, order=order,

@@ -40,7 +40,8 @@ from app.api.books import _years_of
 from app.core.config import settings
 from app.core.db import SessionLocal
 from app.core.deps import is_read_only, normalize_role
-from app.mcp.auth import accessible_books, is_readonly_all_books, require_write_capability
+from app.mcp.auth import (accessible_books, is_readonly_all_books,
+                          require_book_access, require_write_capability)
 from app.mcp.caliber import (CATEGORY_CN, SubjectCatalog, SubjectCatalogEntry,
                                all_periods, clamp_page, clamp_page_size,
                                clause_ilike_expr, current_period,
@@ -77,7 +78,7 @@ from app.mcp.tools.base import (
     mcp_tool,
     paging_block,
     require_book,
-    require_book_access,
+    require_book_with_link,
 )
 from app.models import Book, Period, ReportTemplate, Subject, SysUser, UserBook, Voucher
 
@@ -279,6 +280,7 @@ def _init_brief(state: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
 
 _DESC_LIST_BOOKS = (
     "列出当前令牌用户**有授权**的账套，以及每个账套的年度结账进度、初始化进度与账套口径备忘（accounting_notes）。"
+    "授权按调用实时判定：用户那边撤授权后，下一次调用就看不到这本账了。"
     "支持可选 keyword 按账套名/公司名/别名/口径备忘模糊筛选（空格多词 AND），"
     "以及 include_archived=false 只看未归档的活跃账套（默认 true 含归档，活跃账套排在前面）。"
     "years[] 里的 year 是会计年度、total 是该年的期间总数、closed 是已结账期数、"
@@ -289,6 +291,11 @@ _DESC_LIST_BOOKS = (
 _DESC_LIST_PERIODS = (
     "列出账套的**全部会计期间**（code 形如 2026-01），带每期的凭证数、"
     "已记账数与结账状态（locked）。已结账的期间照读不误。"
+    "期间按账套内连续序号 ord 排序；vouchers 是该期凭证总数、posted 是其中"
+    "已记账的、unposted = vouchers - posted。"
+    "locked=true 表示该期已结账（封账后不能再写凭证，但账照读不误）。"
+    "has_carry_forward=true 表示该期有损益结转凭证 —— 它把损益余额搬到"
+    "「本年利润」，聚合收入/费用时通常要排除（多个工具的金额口径都受它影响）。"
 )
 
 _DESC_FIND_SUBJECTS = (
@@ -299,6 +306,7 @@ _DESC_FIND_SUBJECTS = (
     "按 code_prefix 查子树且未限制 only_leaf=true 时，优先按级次从浅到深返回（父级排在末级前，不被铺位明细挤出）。"
     "要精确取某一个科目（例如编码 1122 本身而不是它以 1122 开头的两百多个下级）请用 exact_code。"
     "不传 year 时取该账套**当前在记的那一年**（不是服务器日历年）。"
+    "传了 period_code 且未传 year 时，取那个期间所在年度。"
     "同一编码在不同年度是两个科目、两个 id，跨年请显式指定 year。"
     "传 include_balance=true 时会顺带计算并返回每个命中科目的最新期末余额与借贷方向"
     "（走账簿引擎同一口径，且只计算本页返回的科目，不会为整张科目表算余额；"
@@ -310,6 +318,12 @@ _DESC_ACCOUNTING_CONTEXT = (
     "账套的「现在是什么情况」：当前在记的会计年度、当前期间、"
     "最近一期已结账的期间、当年的科目数与凭证数、现金类科目清单、"
     "账套口径备忘（accounting_notes），以及这个账套有哪些年度的科目表。"
+    "current_period 是当前在记的那一期（账上一张凭证都没有时取最后一个期间 ——"
+    "「还没有凭证」不等于「没有当前期」）；latest_closed_period 是最近一期已"
+    "结账的期间，还没结过账时为 null。years[] 里 posted_vouchers / "
+    "unposted_vouchers 给出记账进度：unposted_vouchers > 0 ⇒ 这一年的账还没记完。"
+    "templates 按「用户模板优先」排序：builtin=false 的是账套自定义模板，"
+    "调用 render_report 时优先传它的 template_id，不要只凭内置 template_code 猜。"
 )
 
 _MAX_BOOK_NOTES_LEN = 1000
@@ -405,19 +419,14 @@ def list_books(
             "init": _init_brief(inits.get(book.id)),
         })
     tc.count(len(items))
-    notes = [
-        # **按账号类型说不同的话**：查询专用账号看到的本来就是全集，
-        # 拿「撤授权后就看不见了」去解释它，是把一句不成立的话交给 agent ——
-        # 它会拿这句话当结论报给用户。
-        ("这个账号是「全局只读查询账号」：列出的是**全部**账套"
-         "（含以后新建的），它在每一本账上都只能读。"
-         if is_readonly_all_books(db, tc.principal.user_id) else
-         "只列出当前令牌绑定用户被授权的账套；授权每次调用都重新查，"
-         "用户那边撤授权后，下一次调用就看不到这本账了。"),
-        "years[] 是该账各年度的结账进度（total 期间总数 / closed 已结账期数 / "
-        "carried 是否已全部结完）；init 是当前在记那一年的初始化进度"
-        "（subjects_ready 定科目 / openings_ready 录期初）。",
-    ]
+    notes: list[str] = []
+    # **按账号类型说不同的话**：查询专用账号看到的本来就是全集，
+    # 拿「撤授权后就看不见了」去解释它，是把一句不成立的话交给 agent ——
+    # 它会拿这句话当结论报给用户。普通账号的授权口径写在工具说明里，
+    # 不再每次回包复述。
+    if is_readonly_all_books(db, tc.principal.user_id):
+        notes.append("这个账号是「全局只读查询账号」：列出的是**全部**账套"
+                     "（含以后新建的），它在每一本账上都只能读。")
     if skipped_archived:
         notes.append(f"已按 include_archived=false 隐藏 {skipped_archived} 本已归档账套。")
     if dropped_tokens:
@@ -464,14 +473,9 @@ def list_periods(
     tc.count(len(items))
     return envelope(ListPeriodsResult, 
         caliber="period",
-        notes=[
-            "期间按账套内连续序号 ord 排序；code 形如 2026-01。",
-            "vouchers 是该期凭证总数，posted 是其中已记账的，unposted = vouchers - posted。",
-            "locked=true 表示该期已结账（封账后不能再写凭证，但账照读不误）。",
-            "has_carry_forward=true 表示该期有损益结转凭证 —— 它把损益余额搬到"
-            "「本年利润」，聚合收入/费用时通常要排除（多个工具的金额口径"
-            "都受它影响）。",
-        ],
+        # 字段含义是静态文档，写在工具说明里（每次会话只发一次）；
+        # notes 只留「这次调用特有」的内容，本工具没有。
+        notes=[],
         book_id=book.id,
         items=items,
         total=len(items),
@@ -486,7 +490,17 @@ def _attach_subject_balances(
     period_code: Optional[str],
     include_unposted: bool,
 ) -> None:
-    """按 (book_id, year) 批量用 LedgerEngine 挂载最新期末余额（同一口径，不逐行重算）。"""
+    """按 (book_id, year) 批量用 LedgerEngine 挂载最新期末余额（同一口径，不逐行重算）。
+
+    **跨账套时每本账各自一个引擎实例**，但期间的取法与引擎构造是**同一套**
+    —— 口径不会因为账套数变多而漂移。
+
+    **这里刻意先批量把期间取全，再逐账套算。** 原实现对每本账各调一次
+    ``all_periods``（逐本一条 SQL），N 本账就是 N 条形状完全相同的查询；
+    现在改成一条 ``IN`` 取回全部账套的期间，按账套分好组再逐本用。
+    余额口径一个字没变：仍然是「该年度内最近一期有凭证的期间，没凭证则取
+    该年最后一期」。
+    """
     if not items or not window:
         return
     from app.ledger.engine import LedgerEngine, display_side
@@ -494,6 +508,19 @@ def _attach_subject_balances(
     groups: dict[tuple[int, int], list[int]] = {}
     for idx, subj in enumerate(window):
         groups.setdefault((subj.book_id, subj.year), []).append(idx)
+
+    # 一次取回本批涉及的**全部**账套的期间，按账套分好组。
+    periods_by_book: dict[int, list[Any]] = {}
+    if not period_code:
+        for bid, _yr in groups:
+            periods_by_book.setdefault(bid, [])
+        if periods_by_book:
+            for p in db.scalars(
+                select(Period)
+                .where(Period.book_id.in_(sorted(periods_by_book)))
+                .order_by(Period.book_id, Period.ord)
+            ).all():
+                periods_by_book.setdefault(int(p.book_id), []).append(p)
 
     for (bid, yr), idxs in groups.items():
         if period_code:
@@ -504,7 +531,7 @@ def _attach_subject_balances(
                     "请保持二者同年度，或省略 year 自动按 period_code 所在年度查科目表。")
         else:
             # 取该年度内最近一期有凭证的期间；若该年无凭证则取该年最后一期
-            year_periods = [p for p in all_periods(db, bid) if p.year == yr]
+            year_periods = [p for p in periods_by_book.get(bid, []) if p.year == yr]
             if not year_periods:
                 continue
             cur = current_period(db, bid)
@@ -806,15 +833,9 @@ def find_subjects(
             db, items, window, period_code=period_code, include_unposted=include_unposted)
     tc.count(total)
 
-    notes = [
-        f"科目表按 {resolved_year} 年度取"
-        + ("（按 period_code 所在年度自动确定）" if (year is None and target_period is not None)
-           else ("（未指定年度，取的是该账套当前在记的那一年）" if year is None
-                 else "（按入参指定）")),
-        f"共命中 {total} 个科目，本次返回第 {current_page} 页（每页最多 {size} 个）。",
-    ]
-    if bfs_parent_first:
-        notes.append("按 code_prefix 查询且未限定末级：已按级次从浅到深排序（父级优先），避免父科目被末级明细挤出。")
+    # 年度（``year`` 字段）、命中总数与分页（``paging`` 块）、父级优先排序
+    # （说明里写死的那条规则）都是**静态或已有字段**，不再逐次复述。
+    notes: list[str] = []
     if kw_decomposed:
         notes.append("关键词含混合标识，已自动拆分并在完整科目路径上联合匹配："
                      + " + ".join(c.label for c in kw_clauses) + "。")
@@ -823,10 +844,8 @@ def find_subjects(
             f"keyword 超过单次上限 8 个词元，以下 {len(dropped_kw_tokens)} 个词未参与筛选："
             f"{'、'.join(dropped_kw_tokens)}。")
     if include_balance:
-        notes.append(
-            "已附带各科目期末余额（balance_period / closing / side，按账簿引擎口径；"
-            + ("含未记账凭证）。" if include_unposted else "仅含已记账凭证）。")
-        )
+        notes.append("附带余额" + ("含未记账凭证。" if include_unposted
+                                  else "仅含已记账凭证。"))
     hint = None
     if total == 0:
         if not single_cat.entries:
@@ -867,7 +886,9 @@ def accounting_context(ctx: Context, book_id: BookId) -> AccountingContextResult
     """回答「这个账套现在是什么情况」。"""
     tc = current_tool_context(ctx)
     db = tc.db
-    book = require_book(tc, book_id)
+    # 账套与角色出自同一条 JOIN —— 下面的 ``role`` / ``archived`` 直接用它，
+    # 不再单独查一次 ``sys_user_book``。
+    book, link = require_book_with_link(tc, book_id)
     # 「有科目表」的年度 —— 期间是账套启用后自动铺的，科目表可能还没有。
     years = known_years(db, book_id)
     # 年度进度**直接复用 list_books 那一份**（``api/books.py::_years_of``）。
@@ -933,23 +954,9 @@ def accounting_context(ctx: Context, book_id: BookId) -> AccountingContextResult
     ]
     templates = _available_templates(db, book_id)
 
-    # **角色取自同一条查询**（``auth.require_book_access``）：它是「这个主体在
-    # 这个账套上是什么角色」的**唯一**实现。手工查授权表的话，查询专用账号
-    # 拿到的是 None，角色就成了空串 —— 读起来像「没有权限」，而事实是
-    # 「全部账套都能读」。
-    link = require_book_access(db, tc.principal, book_id)
-
-    ctx_notes = [
-        "current_period 是当前在记的那一期（账上一张凭证都没有时取最后一个期间 —— "
-        "「还没有凭证」不等于「没有当前期」）；latest_closed_period 是最近一期"
-        "已结账的期间，还没结过账时为 null。",
-        "years[] 里 posted_vouchers / unposted_vouchers 给出**记账进度**："
-        "unposted_vouchers > 0 ⇒ 这一年的账还没记完；取数工具默认**已含**"
-        "未记账凭证（要只看已记账传 include_unposted=false）。",
-        "templates 按“用户模板优先”排序：builtin=false 的是账套自定义模板，"
-        "应优先使用；调用 render_report 时优先传 template_id，"
-        "不要只凭内置 template_code 猜。",
-    ]
+    # 字段含义写在工具说明里；notes 只放这次拿到的**账套口径备忘**（那是数据，
+    # 每次不同，且 agent 必须照着它理解口语科目）。
+    ctx_notes: list[str] = []
     book_notes = (getattr(book, "accounting_notes", "") or "").strip()
     if book_notes:
         ctx_notes.insert(0, f"账套口径备忘：{book_notes}")
@@ -1086,7 +1093,6 @@ def update_book_notes(
         notes=[
             ("已更新该账套的口径备忘（当场落库，未改动任何凭证、科目或报表数据）。"
              if changed else "口径备忘内容与当前一致，未产生改动。"),
-            "后续 list_books / accounting_context / global_search 会自动带出这份口径备忘。",
         ],
         book_id=target_book_id,
         book_name=book_name,

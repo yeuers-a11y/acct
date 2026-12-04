@@ -67,9 +67,11 @@ def tool_fn(name: str):
     工具是模块级函数（``@mcp_tool`` 装饰过），装饰器保留了原函数的名字，
     所以可以直接按名字找。
     """
-    from app.mcp.tools import analysis, detail, navigation, search
+    from app.mcp.tools import (analysis, detail, navigation, proposals,
+                               reports, search, sharedcard)
 
-    for module in (navigation, search, detail, analysis):
+    for module in (navigation, search, detail, analysis, reports, sharedcard,
+                   proposals):
         fn = getattr(module, name, None)
         if fn is not None:
             return fn

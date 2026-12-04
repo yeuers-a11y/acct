@@ -121,6 +121,59 @@ def test_search_vouchers_cross_year_opt_in(db, book, make_voucher, principal):
     assert any("2026" in h for h in miss_2027.get("hints") or [])
 
 
+def test_按凭证id反查跨年不静默回0(db, book, make_voucher, principal):
+    """``voucher_ids`` 来自别的年度时，0 命中必须指路 —— 不能静默。
+
+    这个工具默认只查一个会计年度。把上一年的 voucher_id 丢进来，原来会
+    安安静静回 0 条；agent 只能读成「这张凭证不存在」。现在零命中时多查一次
+    主键，直接说明它在哪一年、该传哪个 year。
+    """
+    v26 = make_voucher("2026-12-10", dr=[("560207", "1000.00", "年底房租")],
+                       cr=[("1002", "1000.00", "付")], posted=True)
+    ensure_periods(db, book, 2027)
+    copy_chart(db, book.id, 2026, 2027)
+    db.commit()
+
+    miss = call_tool("search_vouchers", principal, book_id=book.id,
+                     year=2027, voucher_ids=[v26.id])
+    assert miss["total"] == 0, miss
+    hints = " ".join(miss.get("hints") or [])
+    assert "2026" in hints and "voucher_id" in hints, hints
+
+    hit = call_tool("search_vouchers", principal, book_id=book.id,
+                    year=2026, voucher_ids=[v26.id])
+    assert hit["total"] == 1 and hit["items"][0]["voucher_id"] == v26.id
+
+    ghost = call_tool("search_vouchers", principal, book_id=book.id,
+                      year=2026, voucher_ids=[10 ** 9])
+    assert ghost["total"] == 0
+    assert any("任何年度都" in h for h in ghost.get("hints") or []), ghost
+
+
+def test_按凭证id反查同时报跨年与被筛掉两类命中(
+        db, book, make_voucher, principal):
+    """一部分 id 在别的年度、另一部分在本年度但被筛掉 —— 两条线索都要给。
+
+    先报「在别的年度」就 return 的实现会把「本年度那张只是没记账」藏起来，
+    调用方补了 year 仍然 0 命中，还得再猜一轮。
+    """
+    v_26 = make_voucher("2026-12-10", dr=[("560207", "1000.00", "年底房租")],
+                        cr=[("1002", "1000.00", "付")], posted=True)
+    ensure_periods(db, book, 2027)
+    copy_chart(db, book.id, 2026, 2027)
+    easy = make_voucher("2027-01-10", dr=[("560207", "500.00", "一月房租")],
+                        cr=[("1002", "500.00", "付")], posted=False)
+    db.commit()
+
+    miss = call_tool("search_vouchers", principal, book_id=book.id,
+                     year=2027, status="POSTED",
+                     voucher_ids=[v_26.id, easy.id])
+    assert miss["total"] == 0, miss
+    hints = " ".join(miss.get("hints") or [])
+    assert "2026" in hints, hints
+    assert "本年度存在" in hints, hints
+
+
 def test_search_vouchers_zero_hints_subject_bank_and_other_book(
     db, book, subjects, admin_user, make_voucher, principal
 ):
@@ -369,3 +422,52 @@ def test_search_vouchers_all_years_date_narrow_abs_negative_and_overflow(
         keyword="w1 w2 w3 w4 w5 w6 w7 w8 漏掉的第九词",
     )
     assert any("漏掉的第九词" in n for n in over["notes"])
+
+
+def test_跨账套余额附挂只取一次期间(db, book, admin_user, make_voucher, principal):
+    """跨 N 本账挂余额时，期间用**一条** ``IN`` 取回，而不是每本账各查一次。
+
+    余额口径必须与「逐本查」逐字一致：仍然取该年度内最近一期有凭证的期间，
+    没有凭证时取该年最后一期。这里两本账都有 2026-03 的凭证，所以两边都该
+    落在 2026-03。
+    """
+    from sqlalchemy import event
+
+    from app.core.db import engine as app_engine
+
+    other = _new_book(db, admin_user, name="批量账套")
+    make_voucher("2026-03-05", dr=[("1002", "15000.00", "收款A")],
+                 cr=[("5001", "15000.00", "收入A")], posted=True)
+    make_other = build_voucher_factory(db, other, admin_user)
+    make_other("2026-03-08", dr=[("1002", "23000.00", "收款B")],
+               cr=[("5001", "23000.00", "收入B")], posted=True)
+
+    # 只数「按账套集合取全部期间」这一种形状：全字段投影 + ``book_id IN (...)``
+    # + 不带 JOIN/聚合。引擎内部按需读期间版本号（``period.ord`` 投影 + JOIN
+    # ``period_data_version``）与当前期是另外的形状，不该算进来 —— 它们是引擎
+    # 自己的缓存键与口径，不属于这条批量化的目标。
+    bulk = {"n": 0}
+
+    def before(conn, cursor, statement, params, context, executemany):
+        flat = " ".join(statement.split())
+        if (flat.startswith("SELECT period.id, period.book_id, period.year")
+                and "period.book_id IN (" in flat
+                and " JOIN " not in flat
+                and "count(" not in flat):
+            bulk["n"] += 1
+
+    event.listen(app_engine, "before_cursor_execute", before)
+    try:
+        cross = call_tool("find_subjects", principal, exact_code="1002",
+                          include_balance=True)
+    finally:
+        event.remove(app_engine, "before_cursor_execute", before)
+
+    by_book = {row["book_id"]: row for row in cross["items"]}
+    assert by_book[book.id]["balance_period"] == "2026-03"
+    assert by_book[other.id]["balance_period"] == "2026-03"
+    assert by_book[book.id]["closing"] == "15000.00"
+    assert by_book[other.id]["closing"] == "23000.00"
+    # 逐本查会是 2 条（每本账各一条全表期间查询）；批量取只该有 1 条。
+    assert bulk["n"] == 1, (
+        f"批量取期间发了 {bulk['n']} 条：应当用一条 IN 取回全部账套的期间")

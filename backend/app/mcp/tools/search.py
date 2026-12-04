@@ -1408,9 +1408,6 @@ def global_search(
     if auto_amount is not None:
         notes.append(
             f"检测到纯数字 query，已同步按绝对值 {money_str(abs(auto_amount))} 反查分录、凭证合计、流水与发票（与文本匹配取并集）。")
-    if has_explicit_amount:
-        notes.append("金额反查按绝对值匹配（同时覆盖红字冲销负数）。")
-    notes.append("凭证分布 book_hits[] 逐账套×年度统计，不提供跨账套金额合计。")
 
     books_out: list[dict[str, Any]] = []
     if "books" in active_scopes:
