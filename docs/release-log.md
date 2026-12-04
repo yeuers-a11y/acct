@@ -12,6 +12,93 @@
 
 ---
 
+## 2026-12-04 · 生产机 43.138.178.174（MCP 回答口径第二轮：只答所问，单值不画表）`9bd6e3ee6455`
+
+**上的是什么**：宿主整包，HEAD `9bd6e3ee6455`（线上被替换的那一版是
+`bffc6fd9febb`）。1 个提交、2 个文件、+16/−12：
+
+| 提交 | 内容 |
+| --- | --- |
+| `9bd6e3e` | fix(MCP)：只答所问——单值不画表，禁「另外/顺带」延伸 |
+
+**这一趟要解决的事**：`590d7ab` 那轮只写了「能一句话答完就不展开」，实际回答
+仍会出现两种跑偏：**单值问题照样画表**，以及结论后面追加「另外 / 需要提醒的是 /
+顺带说明」的延伸内容。这一轮把边界写死。
+
+### 改了什么
+
+* **只答所问**：单值问题 1～2 句话给结论，**不画表**；只有用户问多项、多期或
+  明确要明细/对比时才用 Markdown 表格或图表；
+* **禁止主动延伸**：用户未问的其他款项（问某项押金/费用时不提其他押金、违约金
+  或无关往来）、同科目其他主体余额、后台排查/拆分过程，以及任何「另外/顺带说明」
+  式内容；
+* **口径提醒再收紧**：仅当所问结果本身不完整、被截断，或该数字本身含未记账
+  凭证/影响结论的口径差异时才补一句；区间内其他位置有未记账、同科目其他主体
+  有余额等，一律不提；
+* `AGENT_ANSWER_GUIDE`（丢 `instructions` 的客户端兜底）同步改成同一口径，
+  并把 artifact 截断说明挪到末尾。
+
+**引用规则没动**：数字、日期、凭证号必须与结果一致，不自行改数或补猜。
+
+### 闸门
+
+| 闸门 | 结果 | 说明 |
+| --- | --- | --- |
+| 后端全量 pytest | **4846 passed / 25 skipped / 0 failed** | `-o addopts="" -n 2 -p no:randomly`，415.06 秒 |
+| 后端 MCP 两条直接相关文件 | **23 passed** | `test_mcp_caliber.py` + `test_mcp_tool_descriptions.py` |
+| 前端 `node --test tests/*.test.mjs` | **351 passed / 0 failed** | 改动只碰后端，前端是回归闸 |
+| 前端 `VITE_BASE=https://cdn.xins.live/ npm run build` | **通过** | 入口仍是 `index-B1RHHe_W.js`，brotli 174 个文件（2475 KB → 715 KB） |
+| 文档四闸（regroup / toc / refs / refs 单测） | **通过** | `ARCHITECTURE.md` 重建后逐字未变 |
+| `deploy/tests/test_deploy.sh` 沙箱演练 | **通过 365 / 失败 0** | |
+| `tools/check-artifact-clean.py` | **通过**（后端 425 / deploy 48 / 前端 356 个成员） | 无 AppleDouble / `.DS_Store` / 编译缓存 |
+| `sha256sum --check` | 本地 3 个 OK；目标机再校验 3 个 OK | |
+| 迁移链 | **空操作** | `0072_subject_full_path_trgm (head)`，与迁移前相同 |
+| **GitHub Actions** | **没跑** | 产物在本地出（`dist-artifacts/release-9bd6e3ee6455/`），GitHub 只做备份存档 |
+| `docker` 那一轮 | **没跑** | 离线环境装不了依赖，与本趟改动无关 |
+
+### 投放与发布
+
+产物本地出（`dist-artifacts/release-9bd6e3ee6455/`，`COPYFILE_DISABLE=1`），
+五个文件投放 `/root/cwq-release-9bd6e3ee6455/artifact/`，发布脚本从产物里取
+（`tar -xzf cwq-deploy-9bd6e3ee6455.tar.gz -C /root/cwq-release-9bd6e3ee6455/`）。
+四个参数一次给全（`APP_DIR` / `BACKUP_DIR` / `ARTIFACT_DIR` /
+`CWQ_DEPLOY_ALLOW_NONSTANDARD_APP_DIR=1`），`setsid` 脱离 SSH 会话。
+
+| 时刻 | 事件 |
+| --- | --- |
+| 21:31:57 | 产物版本 `9bd6e3ee6455` 对上（commit `9bd6e3ee6455…`），发布脚本与产物同版 |
+| 21:32:06 | 锁文件与现网一致，venv 不改写 |
+| 21:32:08 | 数据库已备份（`database-before-migration.sql`，266321 行） |
+| 21:32:10 | 迁移空操作，`schema 版本：0072_subject_full_path_trgm (head)`；启动预检与 socket 判定全过 |
+| 21:32:12 | 代码切到 `9bd6e3ee6455`；静态资源 176 个全部已存在，上传 0 个新对象 |
+| 21:32:26 | 前端 `dist -> releases/dist-9bd6e3ee6455-20261204-213157` |
+| 21:32:30 | `/api/health` 应答；前端在服务且线上就是这一版 |
+| 21:32:33 | 7/7 发布后体检通过，**退出码 0，发布完成**（全程约 36 秒） |
+
+日志 `/root/deploy-9bd6e3ee6455.log`，退出码 `/root/deploy-9bd6e3ee6455.exit`（= **0**）。
+
+### 发布后核验（生产，只读）
+
+| 检查 | 结果 |
+| --- | --- |
+| `runtime-config.js` 的 `version` | `9bd6e3ee6455`（`apiBase=/api`、`assetBase=https://cdn.xins.live/`） |
+| 入口 `index-B1RHHe_W.js`（CDN） | sha256 与本地构建一致（`483e1229…`） |
+| `systemctl is-active cwq-api` / `/api/health` | `active` / `{"ok":true,"service":"cwq-accounting","env":"prod"}` |
+| `frontend/dist` 指向 | `releases/dist-9bd6e3ee6455-20261204-213157` |
+| 线上代码里的新文案 | `mcp/server.py` 含「只回答用户直接问的那一项」1 处，`mcp/tools/base.py` 含「【回复约束】」1 处 |
+| `POST /api/mcp` | `401`（到达源站） |
+| 重启后日志 | `journalctl -u cwq-api -p warning --since '10 min ago'` 无条目 |
+
+**没做的核验**：没有在生产上用浏览器实际问一次 MCP 问答。本趟改的是**提示词**，
+线上代码含新文案只能证明它上线了，**证不了模型的回答风格真的变了**。
+
+### 已知问题 / 待办
+
+1. **回答风格仍要人工确认**：线上问一个单值问题，看是否 1～2 句直答、不画表、
+   不带「另外/顺带说明」；若还跑偏，继续收 `server.INSTRUCTIONS` 的措辞。
+2. **已打开着的浏览器窗口要刷新一次** —— 旧页面可能持有旧运行时配置（前端资源哈希未变）。
+3. 本趟**没有任何迁移**，也没有改 `deploy.sh`。
+
 ## 2026-12-04 · 生产机 43.138.178.174（MCP 科目全路径 + pg_trgm、跨账套去重与写权限加固）`bffc6fd9febb`
 
 **上的是什么**：宿主整包，HEAD `bffc6fd9febb`（线上被替换的那一版是
