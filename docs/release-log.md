@@ -12,6 +12,89 @@
 
 ---
 
+## 2026-12-04 · 生产机 43.138.178.174（MCP 回答口径：先给结论，别主动展开）`590d7ab71945`
+
+**上的是什么**：宿主整包，HEAD `590d7ab71945`（线上被替换的那一版是
+`c5caf908d00a`）。1 个提交、2 个文件、+23/−14：
+
+| 提交 | 内容 |
+| --- | --- |
+| `590d7ab` | feat(MCP)：回答先给结论，别主动展开——口径提醒只在影响该数字时才提 |
+
+**这一趟要解决的事**：MCP 的 `server.INSTRUCTIONS` 里「回答用户时：口径要用
+大白话讲」那一节，要求 agent 每次都把范围、限制、未记账情况摊开讲一遍。
+实际效果是：用户问一个科目的余额，agent 顺带把关联科目、其他主体余额也讲
+一遍，**要的那一句被埋在中间**。
+
+### 改的是「什么时候才说话」
+
+* 能一句话答完就不展开，可以辅以 Markdown 表格和图表；
+* 不主动附带关联科目、其他主体余额或背景解释；回复里不出现字段名、
+  状态值、id 等内部参数；
+* 口径与限制改为**按需提醒** —— 仅当结果不完整、存在口径差异，或未记账
+  凭证确实影响所问数字时才补一句；与所问数字无关的全局信息（区间里有未
+  记账凭证，但所查科目本身不含未记账）不提；
+* 报表数与余额数的结转差异，只在涉及对比或差异说明时才讲；
+* `AGENT_ANSWER_GUIDE`（丢 `instructions` 的客户端用的兜底）同步收紧。
+
+**引用规则没动**：数字、日期、凭证号必须与结果一致，不自行改数或补猜。
+
+### 闸门
+
+| 闸门 | 结果 | 说明 |
+| --- | --- | --- |
+| 后端全量 pytest | **4835 passed / 25 skipped / 0 failed** | `-o addopts="" -n 2 -p no:randomly`，390.13 秒 |
+| 后端 MCP 两条直接相关文件 | **23 passed** | `test_mcp_caliber.py` + `test_mcp_tool_descriptions.py` |
+| 前端 `node --test tests/*.test.mjs` | **351 passed / 0 failed** | 改动只碰后端，前端是回归闸 |
+| 前端 `VITE_BASE=https://cdn.xins.live/ npm run build` | **通过** | 入口 `index-B1RHHe_W.js`，brotli 预压缩 174 个文件（2475 KB → 715 KB） |
+| 文档四闸（regroup / toc / refs / refs 单测） | **通过** | `ARCHITECTURE.md` 重建后逐字未变 |
+| `deploy/tests/test_deploy.sh` 沙箱演练 | **通过 365 / 失败 0** | |
+| 迁移链自洽（CI `build-artifacts` 那道，**本地补跑**） | **通过** | 空库 `alembic upgrade head` → `0070_tax_declaration (head)`；本趟无迁移 |
+| `tools/check-artifact-clean.py` | **通过**（后端 423 / deploy 48 / 前端 356 个成员） | 无 AppleDouble / `.DS_Store` |
+| `sha256sum --check` | 本地 3 个 OK；目标机再校验 3 个 OK | |
+| **GitHub Actions** | **没跑** | 产物在本地出（`dist-artifacts/release-590d7ab71945/`），GitHub 只做备份存档 |
+| `docker` 那一轮 | **没跑** | 离线环境装不了依赖，与本趟改动无关 |
+
+### 投放与发布
+
+产物本地出（`dist-artifacts/release-590d7ab71945/`，`COPYFILE_DISABLE=1`），
+五个文件投放 `/root/cwq-release-590d7ab71945/artifact/`，发布脚本从产物里取
+（`tar -xzf cwq-deploy-590d7ab71945.tar.gz -C /root/cwq-release-590d7ab71945/`）。
+四个参数一次给全（`APP_DIR` / `BACKUP_DIR` / `ARTIFACT_DIR` /
+`CWQ_DEPLOY_ALLOW_NONSTANDARD_APP_DIR=1`），`setsid` 脱离 SSH 会话。
+
+| 时刻 | 事件 |
+| --- | --- |
+| 18:35:56 | 产物版本 `590d7ab71945` 对上（commit `590d7ab7194…`），发布脚本与产物同版 |
+| 18:36:09 | 静态资源按哈希增量上传 OSS（176 个文件全部已存在，跳过 0 个新对象） |
+| 18:36:23 | 前端 `dist -> releases/dist-590d7ab71945-20261204-183556` |
+| 18:36:27 | `/api/health` 应答；前端在服务且线上跑的就是这一版 |
+| 18:36:30 | 7/7 发布后体检通过，**退出码 0，发布完成**（全程约 34 秒） |
+
+日志 `/root/deploy-590d7ab71945.log`，退出码 `/root/deploy-590d7ab71945.exit`（= **0**）。
+
+### 发布后核验（生产，只读）
+
+| 检查 | 结果 |
+| --- | --- |
+| `runtime-config.js` 的 `version` | `590d7ab71945`（`apiBase=/api`、`assetBase=https://cdn.xins.live/`） |
+| `systemctl is-active cwq-api` / `/api/health` | `active` / `{"ok":true,"service":"cwq-accounting","env":"prod"}` |
+| 线上代码里的新文案 | `backend/app/mcp/server.py` 与 `backend/app/mcp/tools/base.py` 各含 1 处「能一句话答完就不展开」 |
+| 静态资源 | 176 个对象命中 OSS 既有副本，边缘校正 176 个带 ACAO、0 个异常 |
+| 重启后日志 | `journalctl -p warning` 只有 `systemd-ssh-generator` 的 AF_VSOCK 噪声，与本趟无关 |
+
+**没做的核验**：没有在生产页面上用浏览器点一遍 MCP 问答 —— 本趟改的是
+**提示词**，不是代码路径，「字节一致」只能证明新文案上线了，**证不了模型
+的回答风格真的变了**。要确认得实际问一次。
+
+### 已知问题 / 待办
+
+1. **已打开着的浏览器窗口要刷新一次** —— 旧 chunk 会 404。
+2. **回答风格的变化要人工确认**：线上跑一次 MCP 问答，看它是不是真的「一句
+   答完就不展开」；若仍啰嗦，回头调 `server.INSTRUCTIONS` 那一节的措辞。
+3. 本趟**没有任何迁移**（`0070_tax_declaration` 仍是 head），也没有改
+   `deploy.sh`。
+
 ## 2026-12-04 · 生产机 43.138.178.174（税务申报比对：「上传文件夹」替掉「从服务器目录导入」）`c5caf908d00a`
 
 **上的是什么**：宿主整包，HEAD `c5caf908d00aa2b`（线上被替换的那一版是
