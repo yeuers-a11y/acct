@@ -12,6 +12,96 @@
 
 ---
 
+## 2026-12-04 · 生产机 43.138.178.174（MCP 大明细按需裁剪：periods_mode、tsv/fields、拆户滚动净额）`ace77c681b49`
+
+**上的是什么**：宿主整包，HEAD `ace77c681b497`（线上被替换的那一版是
+`9bd6e3ee6455`）。1 个提交、9 个文件、+564/−58，全部在后端：
+`mcp/schemas.py`、`mcp/server.py`、`mcp/prompts.py`、`mcp/tools/detail.py`、
+`mcp/tools/search.py`、`mcp/tools/sharedcard.py` 与三个 MCP 测试文件。
+**前端与 `deploy/` 逐字未变**，入口仍是 `index-B1RHHe_W.js`。
+
+**这一趟要解决的事**：`get_account_ledger_line` / `get_shared_card_ledger_line`
+在「从首期查到今天 + 按摘要拆户」这类查法下，返回体被全口径 `periods` 和
+整行字段撑爆，触发 artifact 截断，模型看不到关键行；同时拆户时 `summary`
+是全科目余额，行上没有「只算命中分录」的滚动数，容易被读成单户余额。
+
+### 改了什么
+
+* **`periods_mode`（auto/nonempty/full/none）**：普通账户默认只输出有发生额的
+  月份，共享卡默认只输出有分录、有发生额或数据不完整的期间；拆户（传
+  `keyword`）时默认省去全口径 `periods`。被精简时回报 `periods_mode` 与
+  `periods_total`，要完整逐月显式传 `full`。
+* **`filtered_balance`**：拆户命中分录逐行给出区间内滚动净额（借正贷负），
+  与全科目口径的 `book_balance` 并列，`filtered_summary` 保持命中分录小计。
+* **`format="tsv"` + `fields`**：大明细可只取 `table`（制表符表，首行列名），
+  `rows` 为空、`total` 仍是全部笔数；`fields` 在 json/tsv 下都可裁剪列。
+* **返回值收敛**：普通账户行不再每行输出 `id: null`；`periods` 行改成模型化
+  schema，大结果截断时也能正常裁剪；非现金科目不再提「银行方向相反」，
+  分页提示只在真的分页时出现。
+* **`from_period_code="earliest"`** 跨月超上限时不再笼统报错，直接给出两段
+  精确的分段查询建议。
+* 提示词（`server.INSTRUCTIONS` / `prompts.py` / `global_search` 下一步建议）
+  同步写明拆户口径与 `format="tsv"` 的用法。
+
+### 闸门
+
+| 闸门 | 结果 | 说明 |
+| --- | --- | --- |
+| 后端全量 pytest | **4852 passed / 25 skipped / 0 failed** | `-o addopts="" -n 4 -p no:randomly`，286.20 秒 |
+| 后端 MCP 直接相关三个文件 | **58 passed** | `test_mcp_account_ledger_line.py` + `test_mcp_tools_sharedcard.py` + `test_mcp_deep_optimizations.py` |
+| 前端 `node --test tests/*.test.mjs` | **351 passed / 0 failed** | 改动只碰后端，前端是回归闸 |
+| 前端 `VITE_BASE=https://cdn.xins.live/ pnpm run build` | **通过** | 入口仍是 `index-B1RHHe_W.js`，brotli 174 个文件（2475 KB → 715 KB） |
+| 文档四闸（regroup / toc / refs / refs 单测） | **通过** | `ARCHITECTURE.md` 重建后逐字未变 |
+| `deploy/tests/test_deploy.sh` 沙箱演练 | **通过 365 / 失败 0** | |
+| `tools/check-artifact-clean.py` | **通过**（后端 425 / deploy 48 / 前端 356 个成员） | 无 AppleDouble / `.DS_Store` / 编译缓存 |
+| `sha256sum --check` | 本地 3 个 OK；目标机再校验 3 个 OK | |
+| 迁移链 | **空操作** | `0072_subject_full_path_trgm (head)`，与迁移前相同 |
+| **GitHub Actions** | **没跑** | 产物在本地出（`dist-artifacts/`），GitHub 只做备份存档 |
+| `docker` 那一轮 | **没跑** | 离线环境装不了依赖，与本趟改动无关 |
+
+### 投放与发布
+
+产物本地出（`dist-artifacts/cwq-*-ace77c681b49.tar.gz`，`COPYFILE_DISABLE=1`），
+五个文件投放 `/root/cwq-release-ace77c681b49/artifact/`，发布脚本从产物里取
+（`tar -xzf cwq-deploy-ace77c681b49.tar.gz -C /root/cwq-release-ace77c681b49/`）。
+四个参数一次给全（`APP_DIR` / `BACKUP_DIR` / `ARTIFACT_DIR` /
+`CWQ_DEPLOY_ALLOW_NONSTANDARD_APP_DIR=1`），`setsid` 脱离 SSH 会话。
+
+| 时刻 | 事件 |
+| --- | --- |
+| 22:03:38 | 发布起跑；目标机授权标记 `43.138.178.174` ✅；产物校验和通过，版本 `ace77c681b49` |
+| 22:03:48 | 数据库已备份（`database-before-migration.sql`，266335 行，非空） |
+| 22:03:51 | `schema 版本：0072_subject_full_path_trgm (head)`（与迁移前相同 ⇒ 迁移是空操作）；启动预检通过；socket 判定四项全过 |
+| 22:03:52 | 代码切到 `ace77c681b49`；静态资源 176 个全部已存在，上传 0 个新对象 |
+| 22:04:05 | 前端 `dist -> releases/dist-ace77c681b49-20261204-220338` |
+| 22:04:10 | `/api/health` 应答；前端在服务且线上就是这一版 |
+| 22:04:12 | 7/7 发布后体检通过，**退出码 0，发布完成**（全程约 34 秒） |
+
+日志 `/root/deploy-ace77c681b49.log`，退出码 `/root/deploy-ace77c681b49.exit`（= **0**）。
+
+### 发布后核验（生产，只读）
+
+| 检查 | 结果 |
+| --- | --- |
+| `runtime-config.js` 的 `version` | `ace77c681b49`（`apiBase=/api`、`assetBase=https://cdn.xins.live/`） |
+| 入口 `index-B1RHHe_W.js`（CDN） | sha256 与本地构建一致（`483e1229…`），`200`、340,557 字节 |
+| `systemctl is-active cwq-api` / `/api/health` | `active` / `{"ok":true,"service":"cwq-accounting","env":"prod"}` |
+| `frontend/dist` 指向 | `releases/dist-ace77c681b49-20261204-220338` |
+| 线上代码里的新参数 | `backend/app/mcp/schemas.py` 含 `periods_mode` 3 处 |
+| `POST /api/mcp` | `401`（到达源站） |
+| 重启后日志 | `journalctl -u cwq-api -p warning --since '10 min ago'` 无条目 |
+
+**没做的核验**：没有在生产上用真实账套跑一次「首期到今天 + keyword 拆户」的
+大明细，确认 artifact 真的不再截断。替代证据是本地全量用例（含新加的截断裁剪
+用例）与线上代码/产物字节一致。
+
+### 已知问题 / 待办
+
+1. **`periods_mode` 默认收紧是有意行为变化**：需要含零发生月的完整逐月序列的
+   调用方必须显式传 `full`，否则会看到 `periods_total` 大于实际行数。
+2. **已打开着的浏览器窗口要刷新一次** —— 旧页面可能持有旧运行时配置（前端资源哈希未变）。
+3. 本趟**没有任何迁移**，也没有改 `deploy.sh`。
+
 ## 2026-12-04 · 生产机 43.138.178.174（MCP 回答口径第二轮：只答所问，单值不画表）`9bd6e3ee6455`
 
 **上的是什么**：宿主整包，HEAD `9bd6e3ee6455`（线上被替换的那一版是
