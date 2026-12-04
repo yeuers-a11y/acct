@@ -74,7 +74,7 @@ def counterparty_balance(name: str = "") -> str:
             f"2. 同时调用 `global_search(query={name!r}, scopes=['vouchers','bank','invoices'])` 查看 `touched_subjects[]`，检查是否有挂在铺位/房号/公共科目摘要里但没单独设个人科目的记录；\n"
             "3. **防共户误判**：若命中科目是按铺位/房号/公共户建树的（同一末级科目可能混有新老租户或多名主体），**禁止直接把末级科目余额当单户余额**，"
             f"必须调用 `get_account_ledger_line(book_id=..., subject_code=..., from_period_code='earliest', keyword={name!r}, include_counterparty=true)` "
-            "核对全科目余额（`summary`）与该对象摘要小计（`filtered_summary`）；\n"
+            "核对全科目余额（`summary`）与该对象摘要小计（`filtered_summary` / `filtered_balance`；拆户默认省略全口径 `periods`，行数多时可加 `format='tsv'`）；\n"
             "4. 逐账套说明对方欠我们（资产类借方/负债类借方）还是我们欠对方（负债类贷方/资产类贷方），"
             "并注明余额对应的期间与是否含未记账凭证。"
         )

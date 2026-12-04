@@ -1510,7 +1510,7 @@ def global_search(
             f"命中分录最常落脚在科目「{ts0['code']} {ts0['path']}」（book_id={ts0['book_id']}, {ts0['year']} 年，"
             f"subject_id={ts0['subject_id']}，{hit_desc}），"
             f"可调用 get_account_ledger_line(book_id={ts0['book_id']}, subject_code='{ts0['code']}', "
-            "from_period_code='earliest') 查看完整明细账或加 keyword 按摘要拆户。")
+            "from_period_code='earliest') 查看完整明细账或加 keyword 按摘要拆户（大明细可加 format='tsv'）。")
     if subjects_out:
         s0 = subjects_out[0]
         next_steps.append(

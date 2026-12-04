@@ -60,8 +60,8 @@ def test_逐笔行带符号余额且与余额表期末逐分相同(db, book, sub
     assert second["book_balance"] == "700.00"
     # 单成员账套：加总余额就是本账余额
     assert second["aggregate_balance"] == second["book_balance"]
-    # 宿主明细账不暴露分录主键 —— 空着，不编一个
-    assert first["id"] is None
+    # 宿主明细账不暴露分录主键 —— 序列化时省略 id，避免每行 null 占位（模型字段仍与共享卡对齐）
+    assert "id" not in first
     # 普通账户没有人工核对组：恒 false，且**字段说明**里说清它不表示「从未核对」
     # （notes 不再复读这条 —— 它在工具描述与字段说明里，重复只会稀释真正的提醒）
     assert first["reconciled"] is False
@@ -234,3 +234,232 @@ def test_期间格式不合法报参数错误(db, book, subjects, principal):
                                      subject_id=subjects["1002"].id,
                                      period_code="2026/03")
     assert failure.code == "bad_request"
+
+
+def test_periods_mode_按需精简与拆户自动降级(db, book, subjects, make_voucher, principal):
+    """默认 auto：普通查询只返回有发生额期间（nonempty），拆户传 keyword 自动降级为 none；显式 full 保留空月。"""
+    import json
+
+    # 12 个月里只有 01 月与 10 月有发生额，其余 10 个月为空期间
+    make_voucher("2026-01-10", dr=[("1002", "5000.00", "收押金/黄文力")],
+                 cr=[("2202", "5000.00", "收押金/黄文力")], posted=True)
+    make_voucher("2026-01-15", dr=[("1002", "3000.00", "收押金/李四")],
+                 cr=[("2202", "3000.00", "收押金/李四")], posted=True)
+    make_voucher("2026-10-20", dr=[("2202", "2000.00", "退部分押金/黄文力")],
+                 cr=[("1002", "2000.00", "退部分押金/黄文力")], posted=True)
+
+    # 1) 默认 auto（无 keyword）=> nonempty：只输出 2 个非空月，summary 仍覆盖全区间
+    auto_out = call_tool(
+        "get_account_ledger_line", principal,
+        book_id=book.id, subject_code="2202",
+        from_period_code="2026-01", period_code="2026-12",
+    )
+    assert auto_out["periods_mode"] == "nonempty"
+    assert auto_out["periods_total"] == 12
+    assert [p["month"] for p in auto_out["periods"]] == ["2026-01", "2026-10"]
+    assert auto_out["summary"]["closing"] == "-6000.00"
+    assert auto_out["summary"]["entry_count"] == 3
+
+    # 2) 显式 full => 返回全部 12 个月
+    full_out = call_tool(
+        "get_account_ledger_line", principal,
+        book_id=book.id, subject_code="2202",
+        from_period_code="2026-01", period_code="2026-12",
+        periods_mode="full",
+    )
+    assert full_out["periods_mode"] == "full"
+    assert "periods_total" not in full_out
+    assert len(full_out["periods"]) == 12
+
+    # 3) 显式 none => periods 为空
+    none_out = call_tool(
+        "get_account_ledger_line", principal,
+        book_id=book.id, subject_code="2202",
+        from_period_code="2026-01", period_code="2026-12",
+        periods_mode="none",
+    )
+    assert none_out["periods_mode"] == "none"
+    assert none_out["periods"] == []
+    assert none_out["periods_total"] == 12
+
+    # 4) 拆户传 keyword + 默认 auto => 自动降级为 none，且给出每行滚动 filtered_balance
+    kw_out = call_tool(
+        "get_account_ledger_line", principal,
+        book_id=book.id, subject_code="2202",
+        from_period_code="earliest", period_code="2026-12",
+        keyword="黄文力", include_counterparty=True,
+    )
+    assert kw_out["periods_mode"] == "none"
+    assert kw_out["periods"] == []
+    assert kw_out["periods_total"] == 12
+    assert kw_out["summary"]["closing"] == "-6000.00"
+    assert kw_out["filtered_summary"]["net"] == "-3000.00"
+    assert [r["filtered_balance"] for r in kw_out["rows"]] == ["-5000.00", "-3000.00"]
+    # book_balance 仍是全科目余额（中间混着李四 3000）
+    assert [r["book_balance"] for r in kw_out["rows"]] == ["-5000.00", "-6000.00"]
+    # 倒序时每行 filtered_balance 仍按正序滚动
+    kw_desc = call_tool(
+        "get_account_ledger_line", principal,
+        book_id=book.id, subject_code="2202",
+        from_period_code="earliest", period_code="2026-12",
+        keyword="黄文力", order="desc",
+    )
+    assert [r["filtered_balance"] for r in kw_desc["rows"]] == ["-3000.00", "-5000.00"]
+
+    # 5) 拆户显著瘦身：与 full 模式相比响应字节明显下降
+    kw_full = call_tool(
+        "get_account_ledger_line", principal,
+        book_id=book.id, subject_code="2202",
+        from_period_code="earliest", period_code="2026-12",
+        keyword="黄文力", include_counterparty=True, periods_mode="full",
+    )
+    assert len(json.dumps(kw_out, ensure_ascii=False)) < len(json.dumps(kw_full, ensure_ascii=False))
+    assert any("periods" in n for n in kw_full["notes"])
+
+    # 6) 非法 periods_mode 报错
+    bad = call_tool_expect_error(
+        "get_account_ledger_line", principal,
+        book_id=book.id, subject_code="2202",
+        period_code="2026-12", periods_mode="compact",
+    )
+    assert bad.code == "bad_request"
+
+
+def test_fields与tsv紧凑表裁剪分录列(db, book, subjects, make_voucher, principal):
+    """支持 format=tsv 与 fields 列裁剪，与 ledger_balance 保持一致。"""
+    make_voucher("2026-03-08", dr=[("1002", "1000.00", "收押金/黄文力")],
+                 cr=[("2202", "1000.00", "收押金/黄文力")], posted=True)
+    make_voucher("2026-03-10", dr=[("2202", "400.00", "退押金/黄文力")],
+                 cr=[("1002", "400.00", "退押金/黄文力")], posted=True)
+
+    # 1) format=tsv 默认列（拆户自动含 filtered_balance，含对侧科目时自动附带对侧列）
+    tsv = call_tool(
+        "get_account_ledger_line", principal,
+        book_id=book.id, subject_code="2202",
+        period_code="2026-03", keyword="黄文力",
+        include_counterparty=True, format="tsv",
+    )
+    assert tsv["rows"] == []
+    assert tsv["total"] == 2
+    assert tsv["paging"]["returned"] == 2
+    lines = tsv["table"].splitlines()
+    assert len(lines) == 3
+    header = lines[0].split("\t")
+    assert header == [
+        "voucher_date", "voucher_no", "summary", "direction",
+        "amount", "book_balance", "filtered_balance",
+        "counterparty_cash", "counterparty_subjects",
+    ]
+    assert "true" in lines[1]
+
+    # 2) format=json + fields 精确裁剪每行键集合
+    slim_json = call_tool(
+        "get_account_ledger_line", principal,
+        book_id=book.id, subject_code="2202",
+        period_code="2026-03", keyword="黄文力",
+        fields=["voucher_date", "summary", "direction", "amount", "filtered_balance"],
+    )
+    assert "table" not in slim_json
+    assert len(slim_json["rows"]) == 2
+    assert set(slim_json["rows"][0].keys()) == {
+        "voucher_date", "summary", "direction", "amount", "filtered_balance",
+    }
+
+    # 3) 非法列名与空 fields 明确报错
+    bad_col = call_tool_expect_error(
+        "get_account_ledger_line", principal,
+        book_id=book.id, subject_code="2202",
+        period_code="2026-03", fields=["voucher_date", "not_a_col"],
+    )
+    assert bad_col.code == "bad_request"
+    bad_empty = call_tool_expect_error(
+        "get_account_ledger_line", principal,
+        book_id=book.id, subject_code="2202",
+        period_code="2026-03", fields=[],
+    )
+    assert bad_empty.code == "bad_request"
+
+
+def test_非现金科目notes去重且不误导银行方向(db, book, subjects, make_voucher, principal):
+    """非现金科目不再输出「与银行方向相反（收钱=借方）」；earliest/单页/含未记账不再重复刷屏。"""
+    make_voucher("2026-02-05", dr=[("1002", "500.00", "收押金/张三")],
+                 cr=[("2202", "500.00", "收押金/张三")], posted=False)
+
+    dep = call_tool(
+        "get_account_ledger_line", principal,
+        book_id=book.id, subject_code="2202",
+        from_period_code="earliest", period_code="2026-02",
+        keyword="张三",
+    )
+    assert not any("与银行方向相反" in n for n in dep["notes"])
+    assert not any("未记账的分录也在这条线上" in n for n in dep["notes"])
+    assert not any("不只是本次区间" in n for n in dep["notes"])
+    assert not any("每页最多" in n for n in dep["notes"])
+    assert any("本次口径含未记账" in n for n in dep["notes"])
+
+    # 现金科目仍保留银行方向提示
+    cash = call_tool(
+        "get_account_ledger_line", principal,
+        book_id=book.id, subject_code="1002",
+        period_code="2026-02",
+    )
+    assert any("与银行方向相反" in n for n in cash["notes"])
+
+
+def test_earliest超出跨月上限时给出精确分段建议(db, book, subjects, principal, monkeypatch):
+    """账套跨月超出 mcp_max_range_months 时，earliest 给出可直接照抄的分段建议。"""
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "mcp_max_range_months", 6)
+    failure = call_tool_expect_error(
+        "get_account_ledger_line", principal,
+        book_id=book.id, subject_code="2202",
+        from_period_code="earliest", period_code="2026-12",
+    )
+    assert failure.code == "bad_request"
+    assert "2026-01 ~ 2026-06" in failure.message
+    assert "2026-07 ~ 2026-12" in failure.message
+
+
+def test_大结果截断时periods也能一起裁剪(tmp_path, monkeypatch):
+    """periods 已模型化为 LedgerPeriodRow，触发 artifact 阈值时会与 rows 同步裁剪。"""
+    from app.core.config import settings
+    from app.mcp import artifacts
+    from app.mcp.schemas import AccountLedgerLineResult, LedgerPeriodRow, SubjectRow
+    from tests.mcp_helpers import make_ctx
+
+    monkeypatch.setattr(settings, "mcp_artifact_dir", str(tmp_path))
+    monkeypatch.setattr(settings, "mcp_artifact_threshold_bytes", 512)
+    monkeypatch.setattr(settings, "mcp_artifact_preview_rows", 3)
+    monkeypatch.setattr(settings, "mcp_review_base_url", "https://acct.example.test")
+
+    res = AccountLedgerLineResult(
+        caliber="account_ledger_line",
+        book_id=1,
+        book_name="测试账套",
+        subject=SubjectRow(
+            id=1, code="2202", name="应付账款",
+            category="LIABILITY", category_name="负债",
+            direction="CREDIT", level=1, is_leaf=True,
+            is_cash=False, active=True, year=2026,
+        ),
+        from_period="2022-01",
+        to_period="2026-11",
+        periods_mode="full",
+        periods=[
+            LedgerPeriodRow(
+                month=f"202{2 + i // 12}-{1 + i % 12:02d}",
+                opening="0.00", debit="0.00", credit="0.00", closing="0.00", count=0,
+            )
+            for i in range(59)
+        ],
+        rows=[AccountLedgerRow(voucher_id=i, summary=f"摘要{i}") for i in range(10)],
+        total=10,
+    )
+    spilled = artifacts.maybe_spill(res, ctx=make_ctx())
+    assert spilled.artifact is not None
+    cut_fields = {c.field: (c.returned, c.total) for c in spilled.artifact.truncated}
+    assert cut_fields["periods"] == (3, 59)
+    assert cut_fields["rows"] == (3, 10)
+    assert len(spilled.periods) == 3
+    assert len(spilled.rows) == 3

@@ -242,7 +242,7 @@ def test_monthly_detail_voucher_id_and_account_ledger_line_by_code(book, make_vo
     assert line["total"] == 2
     assert line["rows"][0]["voucher_id"] == v2.id
     assert line["rows"][1]["voucher_id"] == v1.id
-    assert all(row["id"] is None for row in line["rows"])
+    assert all("id" not in row for row in line["rows"])
 
 
 def test_get_fund_line_compact_sources_and_filters(db, book, subjects, principal):

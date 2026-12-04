@@ -1498,6 +1498,10 @@ class SharedCardLedgerRow(_Row):
         description="这一笔**是否在有效的人工核对组里**（按组里的分录 id 判定；"
                     "撤销过的组不算有效）。与两侧余额是否相等、凭证是否记账都无关；"
                     "false 只说明此刻不在任何有效组里，不等于从未核对过。")
+    filtered_balance: Optional[str] = Field(
+        default=None,
+        description="传 keyword 按摘要筛选时提供：本区间内命中分录按正序滚动后的净额"
+                    "（元，带符号：借正贷负）；区别于全科目余额 book_balance")
     counterparty_cash: Optional[bool] = Field(
         default=None,
         description="include_counterparty=true 时提供：该分录所在凭证的对侧是否含现金类科目（1001/1002/1012）")
@@ -1510,12 +1514,33 @@ class SharedCardLedgerRow(_Row):
                     "（为 true 时 counterparty_cash 按整张凭证判定，请结合分录摘要核实实际收付款）")
 
     @model_serializer(mode="wrap")
-    def _omit_optional_counterparty(self, handler):
+    def _omit_optional_fields(self, handler):
         data = handler(self)
-        for key in ("counterparty_cash", "counterparty_subjects", "counterparty_cash_ambiguous"):
+        for key in (
+            "filtered_balance",
+            "counterparty_cash",
+            "counterparty_subjects",
+            "counterparty_cash_ambiguous",
+        ):
             if data.get(key) is None:
                 data.pop(key, None)
         return data
+
+
+class SharedCardPeriodRow(_Row):
+    """共享卡账面侧的逐期汇总行（模型化，使大结果截断时也能正常裁剪 ``periods``）。"""
+
+    month: str = Field(default="", description="会计期间 YYYY-MM")
+    opening: Optional[str] = Field(default=None, description="期初余额（元）")
+    debit: Optional[str] = Field(default=None, description="本期借方发生额（元）")
+    credit: Optional[str] = Field(default=None, description="本期贷方发生额（元）")
+    closing: Optional[str] = Field(default=None, description="期末余额（元）")
+    count: int = Field(default=0, description="本期分录笔数")
+    complete: bool = Field(default=True, description="本期各成员账套数据是否完整")
+    coverage: Optional[int] = Field(default=None, description="实际覆盖成员数")
+    expected: Optional[int] = Field(default=None, description="预期成员数")
+    missing_book_ids: list[int] = Field(default_factory=list, description="缺失数据的成员账套 id")
+    unopened_book_ids: list[int] = Field(default_factory=list, description="尚未启用期间的成员账套 id")
 
 
 class SharedCardLedgerLineResult(McpResult):
@@ -1529,7 +1554,13 @@ class SharedCardLedgerLineResult(McpResult):
         default=True,
         description="银行侧有没有可读的流水；false = 这张卡没有对账单，"
                     "或上传的对账单没有解析出流水行")
-    periods: list[dict[str, Any]] = Field(default_factory=list, description="逐期的期初/借方/贷方/期末与覆盖情况")
+    periods_mode: str = Field(
+        default="nonempty",
+        description="periods 实际生效的输出模式：nonempty（仅含发生额或分录的期间）/ full（全量逐月）/ none（不输出）")
+    periods_total: Optional[int] = Field(
+        default=None,
+        description="全范围原有期间总数（仅当 periods 被精简或省略时输出）")
+    periods: list[SharedCardPeriodRow] = Field(default_factory=list, description="逐期的期初/借方/贷方/期末与覆盖情况")
     bridges: list[dict[str, Any]] = Field(default_factory=list, description="账套期初接入（不是银行收支）")
     summary: dict[str, Any] = Field(default_factory=dict, description="全范围合计与余额链状态")
     issues: list[dict[str, Any]] = Field(default_factory=list, description="余额链断点与缺锚点")
@@ -1542,6 +1573,13 @@ class SharedCardLedgerLineResult(McpResult):
         description="分页自描述：请求的页长、实际页长（由插件决定）、**本次内联行数**、"
                     "还有没有下一页。翻页按 page_size_effective 算，不要按 returned")
     total: int = Field(default=0, description="范围内总笔数")
+
+    @model_serializer(mode="wrap")
+    def _omit_optional_meta(self, handler):
+        data = handler(self)
+        if data.get("periods_total") is None:
+            data.pop("periods_total", None)
+        return data
 
 
 class SharedCardVoucherLinkBank(_Row):
@@ -1675,20 +1713,31 @@ class SharedCardVoucherLinkRevokedResult(McpResult):
                                  description="这组原来连着的账面分录 id（已回到待核对）")
 
 
+class LedgerPeriodRow(_Row):
+    """普通账户/末级科目明细账的逐期汇总行（模型化，使大结果截断时也能裁剪 ``periods``）。"""
+
+    month: str = Field(description="会计期间 YYYY-MM")
+    opening: str = Field(description="期初余额（元，带符号：借正贷负）")
+    debit: str = Field(description="本期借方发生额（元）")
+    credit: str = Field(description="本期贷方发生额（元）")
+    closing: str = Field(description="期末余额（元，带符号：借正贷负）")
+    count: int = Field(default=0, description="本期分录笔数")
+
+
 class AccountLedgerRow(SharedCardLedgerRow):
     """普通账户账面侧的一笔分录。**字段与共享卡账面侧同一套**。
 
     同一个字段在两种资金卡上是同一个口径 —— 只有两处不同，而且都是「这个词
     在普通账户上不适用」，不是另立一份：
 
-    * ``id``：宿主的明细账不暴露分录主键，恒为 ``null``；
+    * ``id``：宿主的明细账不暴露分录主键，恒为 ``null``（默认序列化时省略，避免每行空占位）；
     * ``reconciled``：普通账户没有人工核对组（那是共享卡对账插件的模型），
       恒为 ``false``。
     """
 
     id: Optional[int] = Field(
         default=None,
-        description="分录 id；普通账户的账面线来自宿主明细账，那里不暴露分录主键，恒为 null")
+        description="分录 id；普通账户的账面线来自宿主明细账，那里不暴露分录主键，恒为 null（序列化时省略）")
     book_balance: Optional[str] = Field(
         default=None,
         description="该笔之后本账该科目的余额（元，**带符号**：借正贷负）")
@@ -1702,9 +1751,23 @@ class AccountLedgerRow(SharedCardLedgerRow):
                     "此刻不在任何有效组里，与两侧余额是否相等、凭证是否记账都无关，"
                     "也不等于从未核对过。")
 
+    @model_serializer(mode="wrap")
+    def _omit_optional_fields(self, handler):
+        data = handler(self)
+        for key in (
+            "id",
+            "filtered_balance",
+            "counterparty_cash",
+            "counterparty_subjects",
+            "counterparty_cash_ambiguous",
+        ):
+            if data.get(key) is None:
+                data.pop(key, None)
+        return data
+
 
 class AccountLedgerLineResult(McpResult):
-    """``get_account_ledger_line`` 的出参：普通账户的账面侧资金线。"""
+    """``get_account_ledger_line`` 的出参：普通账户/任意末级科目的账面侧明细账。"""
 
     coverage: Optional[Coverage] = Field(
         default=None,
@@ -1720,10 +1783,16 @@ class AccountLedgerLineResult(McpResult):
                     "对账单）；false = 银行侧是空的，只有账面这一本")
     from_period: str = Field(description="实际查询起始期间 YYYY-MM")
     to_period: str = Field(description="实际查询结束期间 YYYY-MM")
-    periods: list[dict[str, Any]] = Field(
+    periods_mode: str = Field(
+        default="nonempty",
+        description="periods 实际生效的输出模式：nonempty（仅含发生额或分录的期间）/ full（全量逐月）/ none（不输出）")
+    periods_total: Optional[int] = Field(
+        default=None,
+        description="查询区间内原有的总期间数（仅当 periods 被精简或省略时输出）")
+    periods: list[LedgerPeriodRow] = Field(
         default_factory=list,
         description="逐期的 {month, opening, debit, credit, closing, count}；"
-                    "金额**带符号**（借正贷负）")
+                    "金额**带符号**（借正贷负）；按 periods_mode 精简或省略")
     summary: dict[str, Any] = Field(
         default_factory=dict,
         description="全范围合计 {opening, debit, credit, closing, entry_count}（始终为该科目全口径，不随 keyword 缩窄）")
@@ -1732,6 +1801,10 @@ class AccountLedgerLineResult(McpResult):
         description="传入 keyword 按分录摘要筛选时，命中分录的借/贷/净额小计"
                     "（{keyword, tokens, entry_count, debit, credit, net, abs_net, side}）")
     rows: list[AccountLedgerRow] = Field(default_factory=list, description="当前页账面分录")
+    table: Optional[str] = Field(
+        default=None,
+        description="紧凑表（format=tsv 时才有）：制表符分隔，首行是列名，列由 fields 指定；"
+                    "这时 rows 为空，total 仍是全部笔数")
     page: int = Field(default=1, description="当前页")
     page_size: int = Field(default=0, description="每页条数")
     paging: Optional[Paging] = Field(
@@ -1739,12 +1812,22 @@ class AccountLedgerLineResult(McpResult):
         description="分页自描述：请求的页长、实际页长、**本次内联行数**、还有没有下一页。"
                     "翻页按 page_size_effective 算，不要按 returned")
     total: int = Field(default=0, description="范围内账面分录总笔数（传 keyword 时为命中笔数，不受分页影响）")
+    selected_fields: Optional[list[str]] = Field(
+        default=None, exclude=True,
+        description="内部裁剪列清单（仅在 format=json 且传入 fields 时用于投影 rows 键）")
 
     @model_serializer(mode="wrap")
-    def _omit_empty_filtered_summary(self, handler):
+    def _omit_empty_and_project_rows(self, handler):
         data = handler(self)
-        if data.get("filtered_summary") is None:
-            data.pop("filtered_summary", None)
+        for key in ("filtered_summary", "table", "periods_total"):
+            if data.get(key) is None:
+                data.pop(key, None)
+        if self.selected_fields and isinstance(data.get("rows"), list):
+            cols = self.selected_fields
+            data["rows"] = [
+                {k: row.get(k) for k in cols}
+                for row in data["rows"]
+            ]
         return data
 
 
@@ -2028,7 +2111,7 @@ __all__ = [
     "GlobalVoucherBookSummary",
     "GlobalVoucherHit",
     "IncomeExpenseTrendResult",
-    "LedgerBalanceResult", "ListBooksResult",
+    "LedgerBalanceResult", "LedgerPeriodRow", "ListBooksResult",
     "ListPeriodsResult", "McpResult", "MonthlyDetailResult", "MonthlyDetailRow",
     "MonthlySubjectTotal", "Paging", "PeriodBalanceRow",
     "PeriodRow",
@@ -2038,6 +2121,7 @@ __all__ = [
     "ReportPeriod", "ReportRow",
     "ReportTemplateRef", "SearchVouchersResult", "SharedCardBrief",
     "SharedCardLedgerLineResult", "SharedCardLedgerRow", "SharedCardMember",
+    "SharedCardPeriodRow",
     "SharedCardVoucherLink", "SharedCardVoucherLinkBank",
     "SharedCardVoucherLinkBook", "SharedCardVoucherLinkVoucher",
     "SharedCardVoucherLinksResult", "SharedCardVoucherLinkCreatedResult",

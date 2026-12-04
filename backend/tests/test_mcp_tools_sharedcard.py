@@ -846,3 +846,41 @@ def test_MCP支持合并多个容缺组为更大的容缺组并继续补流水(
     assert settled["ok"] is True, settled
     assert settled["difference"] == "0.00"
     assert settled["bank_ids"] == [tx_in["id"]]
+
+
+def test_共享卡账面线支持periods_mode过滤空期间(shared, ctx, monkeypatch):
+    """get_shared_card_ledger_line 与 get_account_ledger_line 对齐：默认 nonempty（保留有发生额或不完整期），支持 full / none。"""
+    payload = {
+        "card": {"id": 1, "name": "共享卡"},
+        "members": [],
+        "bank_available": True,
+        "periods": [
+            {"month": "2026-01", "opening": "0", "debit": "100", "credit": "0", "closing": "100", "count": 1, "complete": True},
+            {"month": "2026-02", "opening": "100", "debit": "0", "credit": "0", "closing": "100", "count": 0, "complete": True},
+            {"month": "2026-03", "opening": "100", "debit": "0", "credit": "0", "closing": "100", "count": 0, "complete": False, "missing": [2]},
+        ],
+        "bridges": [],
+        "summary": {"chain_ok": True, "issue_count": 0, "opening": "0", "closing": "100", "debit": "100", "credit": "0", "entry_count": 1},
+        "issues": [],
+        "read_errors": [],
+        "rows": [],
+        "page": 1,
+        "page_size": 50,
+        "total": 0,
+    }
+    monkeypatch.setattr(service, "ledger_line", lambda *a, **kw: payload)
+
+    auto_res = _call(sharedcard.get_shared_card_ledger_line, ctx=ctx, card_id=1)
+    assert auto_res["periods_mode"] == "nonempty"
+    assert auto_res["periods_total"] == 3
+    assert [p["month"] for p in auto_res["periods"]] == ["2026-01", "2026-03"]
+
+    full_res = _call(sharedcard.get_shared_card_ledger_line, ctx=ctx, card_id=1, periods_mode="full")
+    assert full_res["periods_mode"] == "full"
+    assert "periods_total" not in full_res
+    assert len(full_res["periods"]) == 3
+
+    none_res = _call(sharedcard.get_shared_card_ledger_line, ctx=ctx, card_id=1, periods_mode="none")
+    assert none_res["periods_mode"] == "none"
+    assert none_res["periods"] == []
+    assert none_res["periods_total"] == 3

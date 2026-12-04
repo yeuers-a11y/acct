@@ -84,6 +84,7 @@ from app.models import BankStatement, BankStatementRow, Entry, Period, Subject, 
 from app.mcp.auth import accessible_books
 from app.mcp.caliber import (
     CATEGORY_CN,
+    McpPeriodError,
     all_periods,
     build_subject_paths,
     build_subject_paths_from_loaded,
@@ -100,6 +101,7 @@ from app.mcp.caliber import (
     match_keyword,
     money_str,
     money_value,
+    months_between,
     parse_date,
     resolve_year,
     split_keywords,
@@ -107,7 +109,13 @@ from app.mcp.caliber import (
     subject_dict,
 )
 from app.mcp.coverage import coverage_note, voucher_coverage
-from app.mcp.errors import McpBadRequest, McpForbiddenError, McpInternalError, McpNotFoundError, McpNotSupportedError
+from app.mcp.errors import (
+    McpBadRequest,
+    McpForbiddenError,
+    McpInternalError,
+    McpNotFoundError,
+    McpNotSupportedError,
+)
 from app.mcp.schemas import (
     AccountLedgerLineResult,
     FundLineResult,
@@ -3388,20 +3396,33 @@ def get_fund_line(
 
 _DESC_ACCOUNT_LEDGER = (
     "读取**任意末级科目的账面明细账**（含普通银行账户的账面侧资金线、押金/应收/应付往来明细账等）："
-    "本账这个科目上的逐笔分录，带每一笔之后的余额，以及逐期的期初、借方、贷方、期末。"
+    "本账这个科目上的逐笔分录，带每一笔之后的余额，以及按需返回的逐期期初、借方、贷方、期末。"
     "与 get_shared_card_ledger_line 的账面侧是**同一套字段、同一套口径**。"
     "现金/银行科目若要核对银行侧，用 get_fund_line(source_id=\"account:账套 id:科目 id\") 另外读一次，"
     "两侧要调用两次、自己逐笔比 —— 本工具不给候选配对，也不给两侧差额。"
     "期初来自宿主账簿引擎（与界面明细账同一份实现），不是从零滚出来的。"
     "只接受末级科目；不传期间时取账套当前在记的那一期；"
-    "查历史押金/长期挂账时可传 from_period_code=\"earliest\" 一次从账套首期拉到目标期间（受跨月上限保护）。"
+    "查历史押金/长期挂账时可传 from_period_code=\"earliest\" 一次从账套首期拉到目标期间（受单次 60 个月上限保护）。"
     "支持可选 keyword 按分录摘要筛选（空格多词 AND）：用于同一铺位/公共科目混有多名租户时按人名拆户，"
-    "summary 始终保留该科目**全口径**余额，命中分录的借/贷/净额小计单独放在 filtered_summary 里。"
+    "summary 与每行 book_balance 始终保留该科目**全口径**余额，命中分录的借/贷/净额小计放在 filtered_summary，"
+    "每行命中后的滚动净额放在 filtered_balance。"
+    "periods_mode 控制逐期汇总（periods）输出：默认 auto（拆户传 keyword 时自动为 none 避免全口径空月噪音，"
+    "不传 keyword 时为 nonempty 只输出有发生额的期间）；要看含零发生月的完整逐月序列可显式传 periods_mode=\"full\"。"
+    "支持 format=\"tsv\" 与 fields 裁剪返回列（与 ledger_balance 一致），大幅压缩大明细响应体积。"
     "传 include_counterparty=true 时，每行附带对侧科目与 counterparty_cash，一步确认是否实际收付款。"
     "book_balance 带符号（借正贷负）。行上的 reconciled 表示这一笔**是否在有效的"
     "人工核对组里** —— 普通账户没有人工核对组，所以恒为 false，不能读成「从未核对」，"
     "也与两侧余额是否相等、凭证是否记账无关。只读。"
 )
+
+_ACCOUNT_LEDGER_ROW_FIELDS = frozenset({
+    "id", "voucher_id", "book_id", "book_name", "period",
+    "voucher_date", "voucher_no", "posted", "voucher_status",
+    "subject_code", "subject_name", "summary", "direction",
+    "amount", "book_balance", "aggregate_balance", "filtered_balance",
+    "reconciled", "counterparty_cash", "counterparty_subjects",
+    "counterparty_cash_ambiguous",
+})
 
 
 def _row_signed_balance(row: Optional[dict]) -> Decimal:
@@ -3430,9 +3451,22 @@ def get_account_ledger_line(
         description="区间起始期间，格式 YYYY-MM；也支持传 'earliest' 从账套首期起拉取（受单次跨月上限约束）；不传时只查 period_code 那一期")] = None,
     keyword: Annotated[LooseText, Field(
         description="可选：按分录摘要关键词过滤（空格多词 AND，如租户名 '黄晓楠'）；"
-                    "summary 仍为全科目口径余额，命中分录的借/贷/净额小计放在 filtered_summary")] = None,
+                    "summary 与行上 book_balance 仍为全科目口径，命中分录的借/贷/净额小计见 filtered_summary、滚动净额见 filtered_balance")] = None,
     include_counterparty: Annotated[bool, Field(
         description="是否给当前页每笔分录附带对侧科目列表（counterparty_subjects）与 counterparty_cash；默认 false")] = False,
+    periods_mode: Annotated[str, Field(
+        description="逐期汇总（periods）输出模式："
+                    "auto（默认：传 keyword 拆户时为 none，否则为 nonempty 只含发生额或分录的期间）/ "
+                    "nonempty（仅输出有发生额或有分录的期间）/ "
+                    "full（区间内逐月全量输出，含零发生月）/ "
+                    "none（不输出 periods）",
+        json_schema_extra={"enum": ["auto", "nonempty", "full", "none"]})] = "auto",
+    format: Annotated[str, Field(
+        description="输出形态：json（默认）/ tsv（紧凑制表符表，数据在 table 字段、rows 为空）",
+        json_schema_extra={"enum": ["json", "tsv"]})] = "json",
+    fields: Annotated[Optional[list[str]], Field(
+        description="可选：指定返回的分录列（json 与 tsv 均生效，如 ['voucher_date','voucher_no','summary','direction','amount','book_balance']）；"
+                    "format=tsv 不传时默认返回核心列（拆户自动含 filtered_balance，含对侧科目时自动附带对侧列）")] = None,
     include_unposted: IncludeUnposted = True,
     order: Annotated[str, Field(
         description="分录排序：asc 正序（默认）/ desc 倒序（余额仍按正序滚动）",
@@ -3442,6 +3476,27 @@ def get_account_ledger_line(
 ) -> AccountLedgerLineResult:
     """读取末级科目的账面逐笔明细账/资金线。"""
     order = check_enum(order, ("asc", "desc"), "order")
+    raw_periods_mode = check_enum(
+        periods_mode, ("auto", "nonempty", "full", "none"), "periods_mode")
+    fmt = check_enum(format, ("json", "tsv"), "format")
+    selected_fields: Optional[list[str]] = None
+    if fields is not None:
+        cleaned_fields: list[str] = []
+        seen_fields: set[str] = set()
+        for col in fields:
+            name = str(col).strip()
+            if name and name not in seen_fields:
+                seen_fields.add(name)
+                cleaned_fields.append(name)
+        if not cleaned_fields:
+            raise McpBadRequest("fields 不能为空列表")
+        unknown = [name for name in cleaned_fields if name not in _ACCOUNT_LEDGER_ROW_FIELDS]
+        if unknown:
+            raise McpBadRequest(
+                f"fields 里有不认识的列：{'、'.join(unknown)}；"
+                f"可用：{'、'.join(sorted(_ACCOUNT_LEDGER_ROW_FIELDS))}")
+        selected_fields = cleaned_fields
+
     tc = current_tool_context(ctx)
     book = require_book(tc, book_id)
     db = tc.db
@@ -3462,6 +3517,17 @@ def get_account_ledger_line(
             if not book_periods:
                 raise McpBadRequest("该账套还没有会计期间")
             from_period = book_periods[0]
+            limit = settings.mcp_max_range_months
+            span = months_between(from_period, period)
+            if span > limit:
+                upto = [p for p in book_periods if p.ord <= period.ord]
+                split_from = upto[-limit].code if len(upto) >= limit else from_period.code
+                split_end = upto[-limit - 1].code if len(upto) > limit else from_period.code
+                raise McpPeriodError(
+                    f"from_period_code='earliest' 覆盖 {from_period.code} ~ {period.code}（共 {span} 个月），"
+                    f"超过单次上限 {limit} 个月；请分两段查询："
+                    f"先查 {from_period.code} ~ {split_end}，再查 {split_from} ~ {period.code}"
+                )
             notes.append(f"from_period_code='earliest'：已自动定位到账套首期 {from_period.code}。")
         else:
             from_period = find_period_by_code(db, book_id, raw_from)
@@ -3502,6 +3568,12 @@ def get_account_ledger_line(
             f"keyword 超过单次上限 8 个词元，以下 {len(dropped_kw_tokens)} 个词未参与筛选："
             f"{'、'.join(dropped_kw_tokens)}。")
 
+    effective_periods_mode = (
+        ("none" if kw_tokens else "nonempty")
+        if raw_periods_mode == "auto"
+        else raw_periods_mode
+    )
+
     detail = detail_ledger(db, book_id, int(subject.id), from_period, period,
                            include_unposted)
 
@@ -3538,13 +3610,13 @@ def get_account_ledger_line(
     opening_row = next((r for r in detail["rows"] if r.get("kind") == "OPENING"), None)
     opening = _row_signed_balance(opening_row)
     month_opening = opening
-    periods_out: list[dict[str, Any]] = []
+    all_periods_out: list[dict[str, Any]] = []
     for row in detail["rows"]:
         if row.get("kind") != "MONTH_TOTAL":
             continue
         month = row.get("period") or ""
         closing = _row_signed_balance(row)
-        periods_out.append({
+        all_periods_out.append({
             "month": month,
             "opening": money_str(month_opening),
             "debit": money_str(row.get("debit")),
@@ -3555,15 +3627,28 @@ def get_account_ledger_line(
         month_opening = closing
     summary = {
         "opening": money_str(opening),
-        "debit": money_str(sum((money_value(p["debit"]) for p in periods_out),
+        "debit": money_str(sum((money_value(p["debit"]) for p in all_periods_out),
                                Decimal("0"))),
-        "credit": money_str(sum((money_value(p["credit"]) for p in periods_out),
+        "credit": money_str(sum((money_value(p["credit"]) for p in all_periods_out),
                                 Decimal("0"))),
-        "closing": periods_out[-1]["closing"] if periods_out else money_str(opening),
+        "closing": all_periods_out[-1]["closing"] if all_periods_out else money_str(opening),
         "entry_count": len(entries),
     }
 
-    # 可选按摘要关键词筛选分录（用于同铺位/公共科目拆户）：保留全科目 summary，另算 filtered_summary。
+    if effective_periods_mode == "none":
+        periods_out: list[dict[str, Any]] = []
+    elif effective_periods_mode == "nonempty":
+        periods_out = [
+            p for p in all_periods_out
+            if p["count"] > 0 or money_value(p["debit"]) != 0 or money_value(p["credit"]) != 0
+        ]
+    else:
+        periods_out = all_periods_out
+    periods_total: Optional[int] = (
+        len(all_periods_out) if len(periods_out) < len(all_periods_out) else None
+    )
+
+    # 可选按摘要关键词筛选分录（用于同铺位/公共科目拆户）：保留全科目 summary，另算 filtered_summary 与每行滚动 filtered_balance。
     filtered_summary: Optional[dict[str, Any]] = None
     full_entry_count = len(entries)
     if kw_tokens:
@@ -3572,14 +3657,18 @@ def get_account_ledger_line(
             e for e in entries
             if all(t in (e.get("summary") or "").casefold() for t in low_tokens)
         ]
-        f_debit = sum(
-            (money_value(e["amount"]) for e in entries if e["direction"] == "DEBIT"),
-            Decimal("0"),
-        )
-        f_credit = sum(
-            (money_value(e["amount"]) for e in entries if e["direction"] == "CREDIT"),
-            Decimal("0"),
-        )
+        f_debit = Decimal("0")
+        f_credit = Decimal("0")
+        running_filtered = Decimal("0")
+        for e in entries:
+            amt = money_value(e["amount"])
+            if e["direction"] == "DEBIT":
+                f_debit += amt
+                running_filtered += amt
+            else:
+                f_credit += amt
+                running_filtered -= amt
+            e["filtered_balance"] = money_str(running_filtered)
         f_net = f_debit - f_credit
         f_side, f_abs = display_side(subject, f_net)
         filtered_summary = {
@@ -3592,10 +3681,12 @@ def get_account_ledger_line(
             "abs_net": money_str(f_abs),
             "side": f_side,
         }
+        extra_periods = "、periods" if effective_periods_mode != "none" else ""
         notes.append(
-            f"已按分录摘要关键词「{str(keyword).strip()}」筛选（命中 {len(entries)}/{full_entry_count} 笔）："
-            "summary 仍为该科目**全口径**余额，命中分录的借/贷/净额小计见 filtered_summary"
-            "（若该科目有期初余额且发生在查询区间之前，filtered_summary 仅统计本区间内命中分录的发生净额）。"
+            f"已按摘要「{str(keyword).strip()}」筛选（命中 {len(entries)}/{full_entry_count} 笔）："
+            f"summary{extra_periods} 与行上 book_balance 仍为全科目口径，"
+            "命中分录小计与滚动净额见 filtered_summary / filtered_balance"
+            "（仅统计本区间内命中分录，不含区间前余额）。"
         )
 
     # 仅对现金/银行类科目查对账单与共享卡归属，避免非现金科目（如押金/应收/费用）做无意义探测和误报。
@@ -3616,14 +3707,14 @@ def get_account_ledger_line(
             if card_summary:
                 bank_available = int(card_summary.get("row_count") or 0) > 0
 
-    notes.extend([
-        "direction 是**会计方向**（DEBIT=借方、CREDIT=贷方），与银行方向相反"
-        "（收钱=借方）。",
-        ("未记账的分录也在这条线上（posted=false）—— 账面就是账面，只是它还没定稿。"
-         if include_unposted else
-         "本次只含已记账凭证（include_unposted=false）：未记账的草稿不在线上，"
-         "余额也会少掉它们。"),
-    ])
+    if is_cash_subj:
+        notes.append(
+            "direction 是**会计方向**（DEBIT=借方、CREDIT=贷方），与银行方向相反"
+            "（收钱=借方）。")
+    if not include_unposted:
+        notes.append(
+            "本次只含已记账凭证（include_unposted=false）：未记账的草稿不在线上，"
+            "余额也会少掉它们。")
     if card is not None:
         notes.append(
             f"这个科目登记在共享卡「{card.get('name') or card.get('id')}」上："
@@ -3691,11 +3782,40 @@ def get_account_ledger_line(
                     "部分明细行来自多借多贷复合凭证且对侧同时含现金类与非现金类科目"
                     "（counterparty_cash_ambiguous=true）：counterparty_cash 按整张凭证判定，请结合摘要核实。")
 
+    table: Optional[str] = None
+    returned_count = len(rows)
+    if fmt == "tsv":
+        if selected_fields is not None:
+            columns = selected_fields
+        else:
+            columns = ["voucher_date", "voucher_no", "summary", "direction", "amount", "book_balance"]
+            if kw_tokens:
+                columns.append("filtered_balance")
+            if include_counterparty:
+                columns.extend(["counterparty_cash", "counterparty_subjects"])
+        lines = ["\t".join(columns)]
+        for r in rows:
+            cells = []
+            for name in columns:
+                val = r.get(name)
+                if isinstance(val, bool):
+                    val = "true" if val else "false"
+                elif isinstance(val, list):
+                    val = "; ".join(str(item) for item in val)
+                cells.append("" if val is None
+                             else str(val).replace("\t", " ").replace("\n", " "))
+            lines.append("\t".join(cells))
+        table = "\n".join(lines)
+        rows = []
+        notes.append(
+            f"format=tsv：数据在 table（制表符分隔，首行列名 {','.join(columns)}）；"
+            "rows 为空，total 仍是全部笔数。")
+
     tc.count(total)
-    if total:
-        notes.append(f"共 {total} 笔，本次返回第 {current_page} 页（每页最多 {size} 笔）。")
-    else:
+    if total == 0:
         notes.append("这个范围内没有匹配的账面分录。" if kw_tokens else "这个范围内没有账面分录。")
+    elif total > size or current_page > 1:
+        notes.append(f"共 {total} 笔，本次返回第 {current_page} 页（每页最多 {size} 笔）。")
 
     # **覆盖度**：期初/期末依赖账套首期以来的全部发生额，所以窗口取
     # 「账套首期至本期」—— 只看本期会把更早期间的草稿藏掉，报出一个错误的
@@ -3704,7 +3824,7 @@ def get_account_ledger_line(
     window = [p for p in book_periods if p.ord <= period.ord]
     coverage = voucher_coverage(
         db, book_id, window, include_unposted=include_unposted)
-    if window:
+    if window and window[0].code != detail["from_period"]:
         notes.append(
             f"coverage 覆盖 {window[0].code} ~ {window[-1].code}："
             "期初/期末依赖自账套首期至本期的全部发生额，不只是本次区间。")
@@ -3730,14 +3850,18 @@ def get_account_ledger_line(
         bank_available=bank_available,
         from_period=detail["from_period"],
         to_period=detail["to_period"],
+        periods_mode=effective_periods_mode,
+        periods_total=periods_total,
         periods=periods_out,
         summary=summary,
         filtered_summary=filtered_summary,
         rows=rows,
+        table=table,
+        selected_fields=(selected_fields if fmt == "json" else None),
         page=current_page,
         page_size=size,
         paging=paging_block(page=current_page, requested=page_size,
-                            effective=size, returned=len(rows), total=total),
+                            effective=size, returned=returned_count, total=total),
         total=total,
         coverage=coverage,
     )

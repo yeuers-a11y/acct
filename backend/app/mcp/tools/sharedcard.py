@@ -43,7 +43,7 @@ from app.core.config import settings
 from app.core.db import SessionLocal
 from app.core.money import MONEY_ROUNDING
 from app.mcp.auth import require_write_capability
-from app.mcp.caliber import check_enum, clamp_page, clamp_page_size
+from app.mcp.caliber import check_enum, clamp_page, clamp_page_size, money_value
 from app.mcp.errors import McpBadRequest, McpForbiddenError, McpInternalError, McpNotFoundError, McpNotSupportedError, McpTimeoutError
 from app.mcp.schemas import (
     SharedCardLedgerLineResult,
@@ -250,6 +250,8 @@ _DESC_LEDGER = (
     "期初来自宿主账簿引擎；某本账启用期间之前没有数据时，显示的是账套期初"
     "接入，不是银行支出。**不需要先上传对账单** —— 账面侧取的是账上那一本；"
     "没有对账单时 bank_available=false、银行侧为空。"
+    "periods_mode 控制逐期汇总（periods）输出：默认 auto（等同 nonempty，只输出有分录/发生额或数据不完整的期间），"
+    "需要含零发生月的完整逐月序列可显式传 full，不需要时传 none。"
     "银行侧用 get_fund_line(source_id=\"shared_card:<卡 id>\") 另外读一次，"
     "两侧要调用两次、自己逐笔比 —— 本工具不给候选配对，也不给两侧差额。"
     "行上的 reconciled 表示这一笔**是否在有效的人工核对组里**（撤销过的组不"
@@ -271,6 +273,13 @@ def get_shared_card_ledger_line(
     direction: Annotated[Optional[str], Field(
         description="按会计方向筛选分录：DEBIT 借方 / CREDIT 贷方；不传看全部",
         json_schema_extra={"enum": ["DEBIT", "CREDIT", None]})] = None,
+    periods_mode: Annotated[str, Field(
+        description="逐期汇总（periods）输出模式："
+                    "auto（默认，等同 nonempty）/ "
+                    "nonempty（仅输出有分录、有发生额或覆盖不完整的期间）/ "
+                    "full（全量逐月输出）/ "
+                    "none（不输出 periods）",
+        json_schema_extra={"enum": ["auto", "nonempty", "full", "none"]})] = "auto",
     page: Page = 1,
     page_size: PageSize = None,
 ) -> SharedCardLedgerLineResult:
@@ -278,6 +287,9 @@ def get_shared_card_ledger_line(
     want_dir = None
     if direction is not None and str(direction).strip():
         want_dir = check_enum(str(direction).strip().upper(), ("DEBIT", "CREDIT"), "direction")
+    raw_periods_mode = check_enum(
+        periods_mode, ("auto", "nonempty", "full", "none"), "periods_mode")
+    effective_periods_mode = "nonempty" if raw_periods_mode == "auto" else raw_periods_mode
     tc = current_tool_context(ctx)
     current_page, size = clamp_page(page), clamp_page_size(page_size)
     with _host_errors():
@@ -306,21 +318,36 @@ def get_shared_card_ledger_line(
             "aggregate_balance": _money(row.get("aggregate_balance")),
             "reconciled": bool(row.get("reconciled")),
         })
-    periods = []
+    all_periods_out = []
     for item in payload.get("periods") or []:
-        periods.append({
-            "month": item.get("month"),
+        all_periods_out.append({
+            "month": item.get("month") or "",
             "opening": _money(item.get("opening")),
             "debit": _money(item.get("debit")),
             "credit": _money(item.get("credit")),
             "closing": _money(item.get("closing")),
-            "count": item.get("count"),
+            "count": int(item.get("count") or 0),
             "complete": bool(item.get("complete")),
             "coverage": item.get("coverage"),
             "expected": item.get("expected"),
             "missing_book_ids": item.get("missing") or [],
             "unopened_book_ids": item.get("unopened") or [],
         })
+    if effective_periods_mode == "none":
+        periods = []
+    elif effective_periods_mode == "nonempty":
+        periods = [
+            p for p in all_periods_out
+            if p["count"] > 0
+            or money_value(p["debit"]) != 0
+            or money_value(p["credit"]) != 0
+            or not p["complete"]
+        ]
+    else:
+        periods = all_periods_out
+    periods_total = (
+        len(all_periods_out) if len(periods) < len(all_periods_out) else None
+    )
     summary = payload.get("summary") or {}
     total = int(payload.get("total") or 0)
     tc.count(total)
@@ -359,6 +386,8 @@ def get_shared_card_ledger_line(
         card=payload.get("card") or {},
         members=payload.get("members") or [],
         bank_available=payload.get("bank_available") is not False,
+        periods_mode=effective_periods_mode,
+        periods_total=periods_total,
         periods=periods,
         bridges=payload.get("bridges") or [],
         summary={"chain_ok": bool(summary.get("chain_ok")),
