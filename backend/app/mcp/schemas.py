@@ -411,6 +411,16 @@ class AccountingContextResult(McpResult):
         default_factory=list, description="账套实际可用的报表模板；账套副本优先于内置基线")
 
 
+class UpdateBookNotesResult(McpResult):
+    """``update_book_notes`` 的出参：AI 维护的账套口径备忘已落库。"""
+
+    book_id: int = Field(description="账套 id")
+    book_name: str = Field(default="", description="账套名")
+    previous_notes: str = Field(default="", description="更新前的旧口径备忘")
+    accounting_notes: str = Field(default="", description="当前已落库的最新口径备忘")
+    updated: bool = Field(description="内容是否发生实际变化（相同文本重复写入时为 false）")
+
+
 # --------------------------------------------------------------------- 明细类
 
 
@@ -2028,6 +2038,7 @@ __all__ = [
     "SharedCardVoucherLinksResult", "SharedCardVoucherLinkCreatedResult",
     "SharedCardVoucherLinkRevokedResult",
     "SubjectRef", "SubjectRow",
-    "TrendBook", "TrendPoint", "TrendTotals", "TrendYoy", "VoucherEntryRow", "VoucherGroupRow",
+    "TrendBook", "TrendPoint", "TrendTotals", "TrendYoy", "UpdateBookNotesResult",
+    "VoucherEntryRow", "VoucherGroupRow",
     "VoucherGroupTotals", "VoucherRow", "YearProgress", "ReportBook",
 ]

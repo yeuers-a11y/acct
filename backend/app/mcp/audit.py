@@ -62,6 +62,7 @@ MAX_VALUE_LEN = 120
 WRITE_TOOLS = frozenset({
     "propose_voucher_changes", "propose_accounting_changes",
     "modify_report", "link_shared_card_vouchers", "unlink_shared_card_vouchers",
+    "update_book_notes",
 })
 
 #: 写类工具的审计 action。
@@ -75,6 +76,7 @@ _WRITE_ACTION = {
     "modify_report": "mcp.write",
     "link_shared_card_vouchers": "mcp.write",
     "unlink_shared_card_vouchers": "mcp.write",
+    "update_book_notes": "mcp.write",
 }
 
 

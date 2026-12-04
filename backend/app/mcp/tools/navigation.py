@@ -37,7 +37,9 @@ from app.accounting.initialization import init_states
 from app.accounting.periods import current_accounting_year
 from app.accounting.years import subjects_of
 from app.api.books import _years_of
-from app.mcp.auth import accessible_books, is_readonly_all_books
+from app.core.db import SessionLocal
+from app.core.deps import normalize_role
+from app.mcp.auth import accessible_books, is_readonly_all_books, require_write_capability
 from app.mcp.caliber import (CATEGORY_CN, SUBJECT_PATH_SEP, all_periods,
                                build_subject_paths, clamp_page, clamp_page_size,
                                clause_ilike_expr, current_period,
@@ -47,13 +49,14 @@ from app.mcp.caliber import (CATEGORY_CN, SUBJECT_PATH_SEP, all_periods,
                                normalize_subject_path, period_dict, resolve_year,
                                split_keywords, split_keywords_with_overflow,
                                subject_dict, subject_path_cte)
-from app.mcp.errors import McpBadRequest
+from app.mcp.errors import McpBadRequest, McpForbiddenError, McpNotFoundError
 from app.mcp.schemas import (
     AccountingContextResult,
     FindSubjectsResult,
     ListBooksResult,
     ListPeriodsResult,
     ReportTemplateRef,
+    UpdateBookNotesResult,
 )
 from app.mcp.tools.base import (
     BookId,
@@ -63,7 +66,9 @@ from app.mcp.tools.base import (
     PageSize,
     PeriodCode,
     Year,
+    _apply_statement_timeout,
     add_readonly_tool,
+    add_write_tool,
     current_tool_context,
     envelope,
     mcp_tool,
@@ -71,7 +76,7 @@ from app.mcp.tools.base import (
     require_book,
     require_book_access,
 )
-from app.models import Period, ReportTemplate, Subject, Voucher
+from app.models import Book, Period, ReportTemplate, Subject, SysUser, Voucher
 
 #: 方向的中文别名。agent 有时给「借方」「贷方」，收下它们比回一句
 #: 「参数不合法」有用 —— 它要的只是把那一边筛出来。
@@ -301,6 +306,20 @@ _DESC_ACCOUNTING_CONTEXT = (
     "账套的「现在是什么情况」：当前在记的会计年度、当前期间、"
     "最近一期已结账的期间、当年的科目数与凭证数、现金类科目清单、"
     "账套口径备忘（accounting_notes），以及这个账套有哪些年度的科目表。"
+)
+
+_MAX_BOOK_NOTES_LEN = 1000
+
+_DESC_UPDATE_BOOK_NOTES = (
+    "由 AI 自主维护指定账套的长期口径备忘（accounting_notes），**当场落库、不需要二次审批**，"
+    "只写账套元数据的备注文本，**不动任何凭证、分录、科目、余额或报表**。"
+    "写入后会在 list_books / accounting_context / global_search 中自动透出，供后续会话复用。"
+    "**什么该写**：查账过程中经事实核实、或经用户明确确认的**长期通用约定**"
+    "（例如：铺位口语 2#712 对应 云座2号 › 7层 › 712；同铺位换租户共用末级科目，单户押金需按分录摘要拆分）。"
+    "**什么不要写**：不要在查账前自动生成草稿，不要写入一次性查询结论、具体余额数字、临时草稿状态或未经核实的猜测。"
+    "accounting_notes 会整体覆盖原值（最多 1000 字，传空串表示清空）：更新前请先读当前 accounting_notes，"
+    "合并既有有效约定后整段写回，并尽量把读到的旧值传给 expected_previous 防并发覆盖。"
+    "全局只读查询账号、只读成员（VIEWER）及已归档账套禁止写入。"
 )
 
 
@@ -1006,6 +1025,96 @@ def accounting_context(ctx: Context, book_id: BookId) -> AccountingContextResult
     )
 
 
+@mcp_tool(
+    name="update_book_notes",
+    description=_DESC_UPDATE_BOOK_NOTES,
+)
+def update_book_notes(
+    ctx: Context,
+    book_id: BookId,
+    accounting_notes: Annotated[str, Field(
+        description="最新的完整账套口径备忘（最多 1000 字；传空串表示清空）。会整体覆盖原值，请合并既有有效约定后写入")],
+    expected_previous: Annotated[Optional[str], Field(
+        description="可选乐观锁：你此前读到的旧口径备忘；若与当前库里不一致则拒绝覆盖，防止并发丢改动")] = None,
+) -> UpdateBookNotesResult:
+    """由 AI 维护账套的长期口径备忘（直接落库，不动账务数字）。"""
+    tc = current_tool_context(ctx)
+    db = tc.db
+
+    require_write_capability(db, tc.principal, subject="维护账套口径备忘")
+    book = require_book(tc, book_id)
+    link = require_book_access(db, tc.principal, book_id)
+    if getattr(link, "archived", False):
+        raise McpForbiddenError("该账套已收起归档，不能修改口径备忘")
+    user = db.get(SysUser, tc.principal.user_id)
+    is_admin = bool(user is not None and user.is_admin)
+    if not is_admin and normalize_role(link.role if link is not None else None) == "VIEWER":
+        raise McpForbiddenError("只读成员（VIEWER）不能修改账套口径备忘")
+
+    cleaned = (accounting_notes or "").strip()
+    if len(cleaned) > _MAX_BOOK_NOTES_LEN:
+        raise McpBadRequest(
+            f"accounting_notes 最多 {_MAX_BOOK_NOTES_LEN} 字，当前收到 {len(cleaned)} 字；请精简为长期口径要点。")
+    want_prev = expected_previous.strip() if expected_previous is not None else None
+
+    target_book_id = book.id
+    target_user_id = tc.principal.user_id
+    tc.release_db()
+
+    write_db = SessionLocal()
+    try:
+        _apply_statement_timeout(write_db)
+        book_row = write_db.get(Book, target_book_id)
+        user_row = write_db.get(SysUser, target_user_id)
+        if book_row is None:  # pragma: no cover - 防御
+            raise McpNotFoundError("账套不存在")
+        prev = (book_row.accounting_notes or "").strip()
+        if want_prev is not None and prev != want_prev:
+            raise McpBadRequest(
+                "该账套的口径备忘在你读取之后已被更新（expected_previous 不一致），"
+                "本次未覆盖；请先调用 accounting_context 重读最新 accounting_notes 后合并再提交。")
+        changed = (prev != cleaned)
+        book_name = book_row.name
+        if changed:
+            book_row.accounting_notes = cleaned
+            write_db.flush()
+            from app.accounting.audit_helper import log as audit_log
+
+            audit_log(
+                write_db,
+                action="UPDATE",
+                entity="book",
+                entity_id=book_row.id,
+                user=user_row,
+                book_id=book_row.id,
+                detail="AI 维护账套口径备忘",
+                before={"accounting_notes": prev},
+                after={"accounting_notes": cleaned},
+            )
+            write_db.commit()
+    except Exception:
+        write_db.rollback()
+        raise
+    finally:
+        write_db.close()
+
+    tc.count(1 if changed else 0)
+    return envelope(
+        UpdateBookNotesResult,
+        caliber="book_notes",
+        notes=[
+            ("已更新该账套的口径备忘（当场落库，未改动任何凭证、科目或报表数据）。"
+             if changed else "口径备忘内容与当前一致，未产生改动。"),
+            "后续 list_books / accounting_context / global_search 会自动带出这份口径备忘。",
+        ],
+        book_id=target_book_id,
+        book_name=book_name,
+        previous_notes=prev,
+        accounting_notes=cleaned,
+        updated=changed,
+    )
+
+
 def register(server) -> None:
     """把本模块的工具注册到 MCP 服务上。
 
@@ -1021,9 +1130,12 @@ def register(server) -> None:
     ):
         add_readonly_tool(
             server, fn, name=fn.__name__, title=title)
+    add_write_tool(
+        server, update_book_notes, name=update_book_notes.__name__,
+        title="维护账套口径备忘")
 
 
 __all__ = [
     "accounting_context", "find_subjects", "list_books", "list_periods",
-    "register",
+    "register", "update_book_notes",
 ]

@@ -85,6 +85,7 @@ def test_真实客户端能握手并拿到完整工具清单(token, book):
         "propose_voucher_changes", "propose_accounting_changes",
         "get_change_proposal",
         "get_report_design", "modify_report",
+        "update_book_notes",
     }
     for tool in tools.tools:
         assert tool.description, f"工具 {tool.name} 没有说明"

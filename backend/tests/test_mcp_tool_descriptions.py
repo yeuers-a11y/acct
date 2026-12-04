@@ -44,6 +44,7 @@ EXPECTED_TOOLS = {
     "propose_voucher_changes", "propose_accounting_changes",
     "get_change_proposal",
     "get_report_design", "modify_report",
+    "update_book_notes",
 }
 
 #: 提案工具的说明里**必须出现**的几件事（方案 §5.1）：它没保存业务数据、

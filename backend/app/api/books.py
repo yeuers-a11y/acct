@@ -127,7 +127,6 @@ def _books_payload(db: Session, rows: list[tuple[Book, str]]) -> list[dict]:
         out.append({
             "id": b.id, "name": b.name, "company_name": b.company_name,
             "aliases": b.aliases or "",
-            "accounting_notes": b.accounting_notes or "",
             "start_year": b.start_year, "start_month": b.start_month,
             "subject_code_rule": b.subject_code_rule,
             "role": role, "status": b.status,
@@ -238,7 +237,6 @@ def create_book(payload: BookIn, user: SysUser = Depends(get_current_user), db: 
 
     book = Book(company_name=payload.company_name, name=payload.name,
                 aliases=(payload.aliases or "").strip(),
-                accounting_notes=(payload.accounting_notes or "").strip(),
                 start_year=payload.start_year, start_month=payload.start_month,
                 subject_code_rule=payload.subject_code_rule)
     db.add(book)
@@ -380,7 +378,6 @@ def get_book(book: Book = Depends(get_my_book), db: Session = Depends(get_db)):
     return {
         "id": book.id, "company_name": book.company_name, "name": book.name,
         "aliases": book.aliases or "",
-        "accounting_notes": book.accounting_notes or "",
         "subject_code_rule": book.subject_code_rule,
         # 前端据此把不该选的级次直接置灰 —— 只在编辑弹窗里要，别塞进账套列表
         "subject_max_level": _max_subject_level(db, book.id),
@@ -587,15 +584,9 @@ def update_book(book_id: int, payload: BookEditIn, book: Book = Depends(get_my_b
     if normalize_role(link.role) != "OWNER":
         raise HTTPException(403, "只有账套所有者可以修改账套名和单位名")
     if not changes:
-        return {
-            "id": book.id, "company_name": book.company_name, "name": book.name,
-            "aliases": book.aliases or "",
-            "accounting_notes": book.accounting_notes or "",
-        }
+        return {"id": book.id, "company_name": book.company_name, "name": book.name, "aliases": book.aliases or ""}
     if "aliases" in changes:
         changes["aliases"] = (changes["aliases"] or "").strip()
-    if "accounting_notes" in changes:
-        changes["accounting_notes"] = (changes["accounting_notes"] or "").strip()
     dup = db.scalar(
         select(Book).where(
             Book.id != book.id,
@@ -607,11 +598,7 @@ def update_book(book_id: int, payload: BookEditIn, book: Book = Depends(get_my_b
         raise HTTPException(400, "已存在同名的账套，请换一个名字")
     if "subject_code_rule" in changes:
         _check_code_rule(db, book, changes["subject_code_rule"])
-    before = {
-        "company_name": book.company_name, "name": book.name,
-        "aliases": book.aliases or "",
-        "accounting_notes": book.accounting_notes or "",
-    }
+    before = {"company_name": book.company_name, "name": book.name, "aliases": book.aliases or ""}
     for k, v in changes.items():
         setattr(book, k, v)
     db.flush()
@@ -621,11 +608,7 @@ def update_book(book_id: int, payload: BookEditIn, book: Book = Depends(get_my_b
         detail="修改账套属性：" + "、".join(f"{k}={v}" for k, v in changes.items()),
         before=before, after=changes)
     db.commit()
-    return {
-        "id": book.id, "company_name": book.company_name, "name": book.name,
-        "aliases": book.aliases or "",
-        "accounting_notes": book.accounting_notes or "",
-    }
+    return {"id": book.id, "company_name": book.company_name, "name": book.name, "aliases": book.aliases or ""}
 
 
 @router.get("/{book_id}/periods")

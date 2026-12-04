@@ -369,6 +369,19 @@ def test_报表改动也挡下(client, auth, admin_user, db, book, monkeypatch):
     assert "只读查询账号" in error.get("message", ""), error
 
 
+def test_账套口径备忘写入也挡下(client, auth, admin_user, db, book):
+    """全局只读查询账号也不能通过 update_book_notes 写账套口径备忘。"""
+    body = _issue_query_key(client, auth)
+    status, payload = call_tool(client, body["token"], "update_book_notes", {
+        "book_id": book.id,
+        "accounting_notes": "只读账号不该写得进去",
+    })
+    assert status == 200, payload
+    error = payload.get("error") or {}
+    assert error.get("code") == "forbidden", payload
+    assert "只读查询账号" in error.get("message", ""), error
+
+
 # --------------------------------------------------------------------- 处置
 
 def test_停用查询账号密钥立刻失效(client, auth, admin_user, db, book):

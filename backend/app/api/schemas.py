@@ -59,7 +59,6 @@ class BookIn(BaseModel):
     company_name: str = Field(min_length=1, max_length=128)
     name: str = Field(min_length=1, max_length=128)
     aliases: str = Field("", max_length=256)
-    accounting_notes: str = Field("", max_length=1000)
     # 账套的起始会计年度。一个账套跨多个年度，这里填「从哪一年开始记」
     # 范围放开是有意为之：建一本 1998 年起步的账是常事，
     # 界面上选不出来就只剩「去改库」这一条路，那不是产品该有的出口。
@@ -83,7 +82,6 @@ class BookEditIn(BaseModel):
     company_name: Optional[str] = Field(default=None, min_length=1, max_length=128)
     name: Optional[str] = Field(default=None, min_length=1, max_length=128)
     aliases: Optional[str] = Field(default=None, max_length=256)
-    accounting_notes: Optional[str] = Field(default=None, max_length=1000)
     # 改了规则只影响**今后**新增科目的自动接号，已有科目的编码一律不动
     # （长度上限同 ``BookIn.subject_code_rule``，理由见那里）
     subject_code_rule: Optional[str] = Field(

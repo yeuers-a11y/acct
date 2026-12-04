@@ -210,6 +210,7 @@ def test_agent能拿到完整的工具清单(client, auth, admin_user):
         "propose_voucher_changes", "propose_accounting_changes",
         "get_change_proposal",
         "get_report_design", "modify_report",
+        "update_book_notes",
     }
     for tool in tools:
         assert tool.get("description"), f"工具 {tool['name']} 没有说明"

@@ -372,40 +372,124 @@ def test_ledger_balance_path与全路径过滤_以及复合凭证现金歧义提
     assert " › 甲客户" in lb_tsv["table"]
 
 
-def test_book_accounting_notes_API与MCP透出(client, auth, db, admin_user, principal):
-    """验证 Book.accounting_notes 从建账/改账 API 到 list_books / accounting_context 的完整链路。"""
-    note_txt = "物业押金按房号建树，换租户共用末级科目，须按摘要拆户。"
-    r_create = client.post(
-        "/api/books",
-        json={
-            "company_name": f"口径测试公司{uuid.uuid4().hex[:6]}",
-            "name": f"物业账{uuid.uuid4().hex[:6]}",
-            "aliases": "物业",
-            "accounting_notes": note_txt,
-            "start_year": 2026,
-            "start_month": 1,
-        },
+def test_book_accounting_notes_由AI通过MCP自主维护且无人工表单入口(
+    client, auth, db, admin_user, plain_user, book
+):
+    """验证 Book.accounting_notes 去掉人工 HTTP 表单入口，完全由 AI 通过 update_book_notes 维护。"""
+    from app.mcp.auth import issue_token
+    from tests.test_mcp_auth import mcp_post
+
+    # 1) 人工 HTTP 接口不再暴露或接受 accounting_notes
+    r_get = client.get(f"/api/books/{book.id}", headers=auth)
+    assert r_get.status_code == 200
+    assert "accounting_notes" not in r_get.json()
+    r_put = client.put(
+        f"/api/books/{book.id}",
+        json={"name": book.name, "accounting_notes": "人工不该写入"},
         headers=auth,
     )
-    assert r_create.status_code == 201, r_create.text
-    bid = r_create.json()["id"]
+    assert r_put.status_code == 200
+    assert "accounting_notes" not in r_put.json()
+    db.refresh(book)
+    assert book.accounting_notes == ""
 
-    # GET 单账套 & PUT 修改
-    detail = client.get(f"/api/books/{bid}", headers=auth).json()
-    assert detail["accounting_notes"] == note_txt
+    # 2) AI 通过 MCP update_book_notes 自主写入（直落库，无需审批）
+    row, raw_token = issue_token(
+        db, user=admin_user, name="ai-notes-agent", created_by="test"
+    )
+    db.commit()
+    p_ai = make_principal(
+        user_id=admin_user.id, username=admin_user.username,
+        token_id=row.id, token_name=row.name,
+    )
 
-    updated_note = "更新后口径：2# 对应云座2号，押金按摘要拆户。"
-    r_put = client.put(f"/api/books/{bid}", json={"accounting_notes": updated_note}, headers=auth)
-    assert r_put.status_code == 200, r_put.text
-    assert r_put.json()["accounting_notes"] == updated_note
+    note_v1 = "铺位口语 2#712 对应 云座2号 › 7层 › 712；同铺位押金按摘要拆租户。"
+    res1 = call_tool(
+        "update_book_notes", p_ai,
+        book_id=book.id, accounting_notes=note_v1, expected_previous="",
+    )
+    assert res1["caliber"] == "book_notes"
+    assert res1["updated"] is True
+    assert res1["previous_notes"] == ""
+    assert res1["accounting_notes"] == note_v1
 
-    # MCP list_books 返回 accounting_notes 且支持 keyword 命中口径内容
-    lb = call_tool("list_books", principal, keyword="云座2号")
-    hit = next((item for item in lb["items"] if item["id"] == bid), None)
-    assert hit is not None
-    assert hit["accounting_notes"] == updated_note
+    # 3) 重复写入相同内容不报错且 updated=False
+    res_same = call_tool(
+        "update_book_notes", p_ai,
+        book_id=book.id, accounting_notes=note_v1, expected_previous=note_v1,
+    )
+    assert res_same["updated"] is False
 
-    # MCP accounting_context 同时在 book.accounting_notes 与 notes[] 透出
-    ac = call_tool("accounting_context", principal, book_id=bid)
-    assert ac["book"]["accounting_notes"] == updated_note
-    assert any(updated_note in n for n in ac["notes"])
+    # 4) 乐观锁：expected_previous 对不上则拒绝覆盖
+    err_lock = call_tool_expect_error(
+        "update_book_notes", p_ai,
+        book_id=book.id, accounting_notes="并发覆盖", expected_previous="旧的错误值",
+    )
+    assert err_lock.code == "bad_request"
+    assert "expected_previous" in err_lock.message
+
+    # 5) 合并更新后，list_books / accounting_context 立即透出
+    note_v2 = note_v1 + " 代收电费挂其他应付款，不计入收入。"
+    res2 = call_tool(
+        "update_book_notes", p_ai,
+        book_id=book.id, accounting_notes=note_v2, expected_previous=note_v1,
+    )
+    assert res2["updated"] is True
+    assert res2["previous_notes"] == note_v1
+    assert res2["accounting_notes"] == note_v2
+
+    lb = call_tool("list_books", p_ai, keyword="云座2号")
+    hit = next((item for item in lb["items"] if item["id"] == book.id), None)
+    assert hit is not None and hit["accounting_notes"] == note_v2
+
+    ac = call_tool("accounting_context", p_ai, book_id=book.id)
+    assert ac["book"]["accounting_notes"] == note_v2
+    assert any(note_v2 in n for n in ac["notes"])
+
+    # 6) 长度超 1000 字拒绝
+    err_len = call_tool_expect_error(
+        "update_book_notes", p_ai,
+        book_id=book.id, accounting_notes="口" * 1001,
+    )
+    assert err_len.code == "bad_request"
+
+    # 7) VIEWER 角色禁止写入
+    db.add(UserBook(user_id=plain_user.id, book_id=book.id, role="VIEWER", archived=False))
+    v_row, _v_tok = issue_token(
+        db, user=plain_user, name="viewer-agent", created_by="test"
+    )
+    db.commit()
+    p_viewer = make_principal(
+        user_id=plain_user.id, username=plain_user.username,
+        token_id=v_row.id, token_name=v_row.name,
+    )
+    err_viewer = call_tool_expect_error(
+        "update_book_notes", p_viewer,
+        book_id=book.id, accounting_notes="VIEWER 不该写得进去",
+    )
+    assert err_viewer.code == "forbidden"
+    assert "VIEWER" in err_viewer.message
+
+    # 8) 已归档账套禁止写入
+    ub_admin = db.scalar(
+        select(UserBook).where(UserBook.user_id == admin_user.id, UserBook.book_id == book.id)
+    )
+    ub_admin.archived = True
+    db.commit()
+    err_arch = call_tool_expect_error(
+        "update_book_notes", p_ai,
+        book_id=book.id, accounting_notes="归档账套不该写得进去",
+    )
+    assert err_arch.code == "forbidden"
+    assert "归档" in err_arch.message
+
+    # 恢复非归档，验证空串清空与完整 HTTP MCP 调用链路
+    ub_admin.archived = False
+    db.commit()
+    r_mcp = mcp_post(
+        client, raw_token, "tools/call",
+        {"name": "update_book_notes", "arguments": {"book_id": book.id, "accounting_notes": ""}},
+    )
+    assert r_mcp.status_code == 200
+    ac_after = call_tool("accounting_context", p_ai, book_id=book.id)
+    assert ac_after["book"]["accounting_notes"] == ""

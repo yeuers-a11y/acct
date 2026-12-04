@@ -362,7 +362,7 @@ agent 能选的**：
   按分录摘要拆分核对（`summary` 为全科目余额，`filtered_summary` 为命中摘要的发生净额）。
 * **复合凭证查明细优先用 `entries_filter="match_only"`**：多租户/多笔合并的大凭证默认 `entries_filter="all"` 会返回大量无关分录并触发 artifact；
   同时若分录标了 `counterparty_cash_ambiguous=true`（多借多贷且对侧同时含现金与非现金科目），`counterparty_cash` 为整张凭证级判定，请结合摘要确认实际收付款。
-* **账套口径备忘（`accounting_notes`）**：`list_books`、`accounting_context` 与 `global_search` 会返回账套专属口径备忘（如铺位口语对应关系、共户拆户约定），遇到时必须遵循。
+* **账套口径备忘（`accounting_notes`）由 AI 自主维护**：`list_books`、`accounting_context` 与 `global_search` 会返回账套专属口径备忘（如铺位口语对应关系、共户拆户约定），遇到时必须遵循。当你在查账中经事实核实、或用户明确确认了某本账的长期口径约定时，可调用 `update_book_notes` 直接更新落库（不动账务数据、无需审批；先读原值合并后写回，并带上 `expected_previous`）。**不要自动生成草稿，不要写入一次性余额数字或未经核实的猜测**。
 
 ## 资金卡：一个普通账户或一张跨账套卡
 

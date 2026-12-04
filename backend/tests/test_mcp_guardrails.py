@@ -94,12 +94,15 @@ READ_ONLY_TOOLS = QUERY_TOOLS | {"get_report_design"}
 #: 共享卡核对关联工具：写的是**核对记录**，不是凭证、不是账上的数。
 LINK_TOOLS = {"link_shared_card_vouchers", "unlink_shared_card_vouchers"}
 
-EXPECTED_TOOLS = QUERY_TOOLS | PROPOSAL_TOOLS | REPORT_TOOLS | LINK_TOOLS
+#: 账套口径备忘工具：写的是 AI 自维护的 ``book.accounting_notes`` 元数据，不动账务数字。
+BOOK_NOTES_TOOLS = {"update_book_notes"}
+
+EXPECTED_TOOLS = QUERY_TOOLS | PROPOSAL_TOOLS | REPORT_TOOLS | LINK_TOOLS | BOOK_NOTES_TOOLS
 
 #: **直接写业务数据**的工具。工具名里带写入动词是**故意的** ——
 #: 客户端据此决定要不要弹写操作确认，名字里看不出来就弹错了。
 WRITE_TOOLS = {"modify_report", "link_shared_card_vouchers",
-               "unlink_shared_card_vouchers"}
+               "unlink_shared_card_vouchers", "update_book_notes"}
 
 #: 业务写入动词。出现在**工具名**里就是写工具。
 #:
