@@ -12,6 +12,114 @@
 
 ---
 
+## 2026-12-04 · 生产机 43.138.178.174（税务申报比对：「上传文件夹」替掉「从服务器目录导入」）`c5caf908d00a`
+
+**上的是什么**：宿主整包，HEAD `c5caf908d00aa2b`（线上被替换的那一版是
+`8904de5f16ae`）。1 个提交、10 个文件、+200/−154：
+
+| 提交 | 内容 |
+| --- | --- |
+| `c5caf90` | feat(税务申报比对)：「上传文件夹」替掉「从服务器目录导入」——目录树递归、并发压到 3 |
+
+**这一趟要解决的事**：批量导入申报表原先要用户填一个**服务器上的目录路径**，
+由后端去扫盘。改成本地选目录上传，并**顺手关掉服务端那个口子**
+（`POST /taxdecl/import-directory` 与配置项 `tax_import_roots` 一并下线）。
+
+### 递归是浏览器给的，不是后端给的
+
+`<input type="file" webkitdirectory>` 由浏览器把整棵目录树摊平成一个文件
+列表 —— **子目录里的 PDF 一并带上来**，相对路径留在 `webkitRelativePath`。
+所以前端不需要自己递归目录，只需要挑 PDF（只认 `.pdf`，大小写不敏感），
+逐份走原有的单文件上传接口。
+
+**并发压到 3 份**：一份申报表 PDF 的解析是 CPU 密集的（逐字取坐标），
+一次几十份同时打过来只会把后端 worker 队列堵死。
+
+**一份坏的不拖累其余**：逐个成败，失败的记下来最后一起说，报错带相对
+路径 —— 看得出是哪个子目录里的哪份没进去。
+
+### 顺手下线的服务端那条路
+
+`POST /taxdecl/import-directory`、`service.ingest_directory`、
+`storage.resolve_import_dir` / `import_roots` 与配置项 `tax_import_roots`
+全部删掉（连同白名单用例 `test_目录导入只允许白名单内`）。
+
+**理由**：文件最终也得从人的电脑上来，原来那条路功能上没多出任何东西，
+却要长期挂着一个「前端传路径 → 服务端读任意目录」的口子（白名单能挡，
+但它是个要一直维护的信任边界）。文件现在从客户端来，服务端不再接受
+路径参数，那个口子就没有存在的必要了。
+
+**没有迁移**：删的只是接口与配置项，schema 一个字节没动
+（`0070_tax_declaration` 仍是 head）。
+
+### 闸门
+
+| 闸门 | 结果 | 说明 |
+| --- | --- | --- |
+| 后端全量 pytest | **4835 passed / 25 skipped / 0 failed** | `-o addopts="" -n 2 -p no:randomly`，381.44 秒。比上一趟少 1 条 —— 正是本趟删掉的白名单用例 |
+| 前端 `node --test tests/*.test.mjs` | **351 passed / 0 failed** | 新增 6 条（`taxdecl_folder_upload.test.mjs`） |
+| 前端 `VITE_BASE=https://cdn.xins.live/ npm run build` | **通过** | 入口 `index-B1RHHe_W.js`，brotli 预压缩 174 个文件（2475 KB → 715 KB） |
+| 文档四闸（regroup / toc / refs / refs 单测） | **通过** | `ARCHITECTURE.md` 重建后逐字未变 |
+| `deploy/tests/test_deploy.sh` 沙箱演练 | **通过 365 / 失败 0** | |
+| 迁移链自洽（CI `build-artifacts` 那道，**本地补跑**） | **通过** | 空库 `alembic upgrade head` → `0070_tax_declaration (head)` |
+| `tools/check-artifact-clean.py` | **通过**（后端 423 / deploy 48 / 前端 356 个成员） | 无 AppleDouble / `.DS_Store` |
+| `sha256sum --check` | 本地 3 个 OK；目标机再校验 3 个 OK | |
+| **GitHub Actions** | **没跑** | 产物在本地出（`dist-artifacts/release-c5caf908d00a/`），GitHub 只做备份存档 |
+| `docker` 那一轮 | **没跑** | 离线环境装不了依赖，与本轮改动无关 |
+
+### 投放与发布
+
+产物本地出（`dist-artifacts/release-c5caf908d00a/`，`COPYFILE_DISABLE=1`），
+五个文件投放 `/root/cwq-release-c5caf908d00a/artifact/`，发布脚本从产物里取
+（`tar -xzf cwq-deploy-c5caf908d00a.tar.gz -C /root/cwq-release-c5caf908d00a/`）。
+四个参数一次给全（`APP_DIR` / `BACKUP_DIR` / `ARTIFACT_DIR` /
+`CWQ_DEPLOY_ALLOW_NONSTANDARD_APP_DIR=1`），`setsid` 脱离 SSH 会话。
+
+| 时刻 | 事件 |
+| --- | --- |
+| 16:38:20 | 产物本地出（`built_at=2026-12-04T08:38:20Z`） |
+| 16:38:37 | 产物投放目标机，`sha256sum --check` 三个 OK；解包 `deploy/` 并 `chown root:root` |
+| 16:38:40 | 发布起跑；目标机授权标记 `43.138.178.174` ✅ |
+| 16:38:57 | 静态资源上传 OSS 101 个（跳过 75 个已存在的）；边缘校正 176 个带 ACAO、0 异常 |
+| 16:39:12 | 前端 `dist -> releases/dist-c5caf908d00a-20261204-163837`；属主已归位到 `cwq` |
+| 16:39:13 | 等待 `/api/health` 应答 |
+| 16:39:17 | `/api/health` 应答；前端在服务且线上跑的就是这一版 |
+| 16:39:20 | 发布后体检全过；**发布完成（退出码 0）** |
+
+日志 `/root/deploy-c5caf908d00a.log`，退出码 `/root/deploy-c5caf908d00a.exit`（= **0**）。
+本轮**无 schema 变更**，迁移步骤为空转。
+
+### 发布后核验（生产，只读）
+
+| 检查 | 结果 |
+| --- | --- |
+| `runtime-config.js` 的 `version` | `c5caf908d00a` |
+| `systemctl is-active cwq-api` / `NRestarts` | `active` / **0** |
+| `curl -fsS http://127.0.0.1:8000/api/health` | `{"ok":true,"service":"cwq-accounting","env":"prod"}` |
+| schema | `0070_tax_declaration (head)`（未变） |
+| 入口 `index-B1RHHe_W.js`（CDN） | **sha256 与本地构建一致**（`483e1229…`），`200`、340557 字节 |
+| `POST /api/taxdecl/import-directory` | **404**（旧接口已下线，符合预期） |
+| `GET /api/taxdecl/declarations` | `401`（未登录被拦，说明路由仍在） |
+| `POST /api/mcp` | `401`（到达源站） |
+
+**没做的核验**：没有在生产页面上用浏览器登录点一遍「上传文件夹」
+（选目录 → 递归挑出子目录里的 PDF → 逐份上传 → 比对这条链路的**真实样本**
+没有在生产上跑过）—— 本轮只用测试库验过解析与比对。替代证据是**字节一致性** ——
+线上入口 chunk 与本地跑过 351 条前端用例的那份构建逐字节相同。
+
+### 已知问题 / 待办
+
+1. **已打开着的浏览器窗口要刷新一次** —— 旧 chunk 会 404。
+2. **Safari 不支持目录选择**（`webkitdirectory`）：在 Safari 上「上传文件夹」
+   会退化成「只能选文件」。Chrome / Edge / Firefox 正常。真要在 Safari 上支持，
+   得改成拖拽（`webkitGetAsEntry` 递归）或让用户打包成 zip 再传 —— 本轮没做。
+3. **GitHub Actions 仍未跑成**（账户付费额度），闸门全部在本地补跑；
+   `docker` 那一轮依旧没跑。
+4. 既有的间歇失败 `test_scheduler.py::test_claim_lease_retry_reuses_same_occurrence`
+   仍在账上，与本轮无关（本轮全量跑它是绿的）。
+
+---
+
 ## 2026-12-04 · 生产机 43.138.178.174（税务申报比对：申报表与账面并排算差）`8904de5`
 
 **上的是什么**：宿主整包，HEAD `8904de5f16ae`（线上被替换的那一版是
