@@ -8,7 +8,6 @@ from __future__ import annotations
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Response, UploadFile
-from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from app.accounting.capabilities import upload_read
@@ -25,10 +24,6 @@ router = APIRouter(prefix="/api/taxdecl", tags=["税务申报比对"])
 #: 单份申报表的上限。申报表是 PDF，最大的年报也就几百 KB；20MB 足够，
 #: 又不会被一个超大文件把 worker 的内存拖穿。
 _MAX_BYTES = 20 * 1024 * 1024
-
-
-class DirectoryIn(BaseModel):
-    path: str
 
 
 @router.get("/declarations")
@@ -49,19 +44,6 @@ def upload(book: Book = Depends(get_my_book), db: Session = Depends(get_db),
         raise HTTPException(413, str(exc)) from exc
     return {"items": service.ingest(db, book, user, payload["filename"],
                                     payload["content"])}
-
-
-@router.post("/import-directory")
-def import_directory(data: DirectoryIn, book: Book = Depends(get_my_book),
-                     db: Session = Depends(get_db),
-                     user: SysUser = Depends(get_current_user),
-                     _write=Depends(require_book_write)) -> dict:
-    """把服务器上一个目录下的 PDF 全部入库。
-
-    目录必须在 ``tax_import_roots`` 允许的范围里（见
-    :func:`app.taxdecl.storage.resolve_import_dir`）。
-    """
-    return service.ingest_directory(db, book, user, data.path)
 
 
 @router.delete("/declarations/{declaration_id}")

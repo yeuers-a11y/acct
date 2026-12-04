@@ -18,8 +18,7 @@ from pathlib import Path
 
 from app.core.config import settings
 
-__all__ = ["root", "relative_name", "path_for", "save_bytes", "remove",
-           "import_roots", "resolve_import_dir"]
+__all__ = ["root", "relative_name", "path_for", "save_bytes", "remove"]
 
 
 def root() -> Path:
@@ -67,38 +66,3 @@ def remove(relative: str) -> None:
         path_for(relative).unlink()
     except FileNotFoundError:
         pass
-
-
-def import_roots() -> list[Path]:
-    """允许扫描的根目录（已展开、已 resolve）。"""
-    raw = (settings.tax_import_roots or "").strip()
-    if not raw:
-        raw = "data/tax_import"
-    return [Path(item.strip()).expanduser().resolve()
-            for item in raw.split(",") if item.strip()]
-
-
-def resolve_import_dir(raw: str) -> Path:
-    """把用户给的目录路径限制在白名单根目录之下。
-
-    **这是信任边界。** 目录批量导入要读服务器上的文件，而路径来自前端。
-    不设白名单的话，``/etc``、``~/.ssh`` 都能被扫；只做「必须存在」的校验
-    等于什么都没做。
-
-    用 ``resolve()``（会解开 ``..`` 与符号链接）之后再比前缀，且必须是
-    **真子路径** —— ``/data/tax_import_evil`` 不能因为共同前缀混进来。
-    """
-    from fastapi import HTTPException
-
-    if not isinstance(raw, str) or not raw.strip():
-        raise HTTPException(400, "请给出目录路径")
-    try:
-        target = Path(raw.strip()).expanduser().resolve(strict=True)
-    except (OSError, RuntimeError):
-        raise HTTPException(404, "目录不存在") from None
-    if not target.is_dir():
-        raise HTTPException(400, "这是一个文件，不是目录")
-    for base in import_roots():
-        if target == base or base in target.parents:
-            return target
-    raise HTTPException(403, "这个目录不在允许导入的范围内")

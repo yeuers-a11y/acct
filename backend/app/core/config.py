@@ -816,11 +816,6 @@ class Settings(BaseSettings):
     # 税务申报表原件的留存目录（内容寻址，见 app/taxdecl/storage.py）。
     # 与发票、对账单分开存：它的保留期跟着税务年度走，不该被「清空历史附件」带走。
     tax_storage_dir: str = "data/tax_returns"
-    # 目录批量导入允许扫描的根目录，**逗号分隔的绝对路径**。
-    #
-    # 这是一个信任边界：不设白名单等于给每个能开这个页面的人一个任意文件读取
-    # 入口（传 ``/etc`` 就能把整机扫一遍）。空值 = 只允许默认目录。
-    tax_import_roots: str = "data/tax_import"
     # 发票上传上限（审计 P2-12）。
     #
     # 原来是 100MB，而网关的 ``client_max_body_size`` 是 21m —— 两者矛盾，

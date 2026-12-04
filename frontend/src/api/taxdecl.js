@@ -15,7 +15,7 @@ export const listDeclarations = (bookId) =>
  * 上传一份申报表 PDF。
  *
  * 超时放宽到 120 秒：解析走的是 PDF 逐字取坐标，一份年报十几页要几秒，
- * 而从服务器目录批量导入时是一次几十份。
+ * 而一次上传一个文件夹里的几十份时是逐份来的。
  */
 export const uploadDeclaration = (bookId, file) => {
   const fd = new FormData()
@@ -24,17 +24,6 @@ export const uploadDeclaration = (bookId, file) => {
     params: { book_id: bookId }, timeout: 120000,
   }).then(r => r.data)
 }
-
-/**
- * 目录批量导入：扫描服务器上一个目录下的 PDF。
- *
- * 目录必须在服务端的白名单（`tax_import_roots`）里 —— 这是一个信任边界，
- * 拒绝由后端给出原因，前端原样展示。
- */
-export const importDirectory = (bookId, path) =>
-  http.post('/taxdecl/import-directory', { path }, {
-    params: { book_id: bookId }, timeout: 300000,
-  }).then(r => r.data)
 
 export const removeDeclaration = (bookId, id) =>
   http.delete(`/taxdecl/declarations/${id}`, { params: { book_id: bookId } })

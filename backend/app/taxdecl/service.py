@@ -21,11 +21,8 @@ from app.taxdecl import storage
 from app.taxdecl.compare import DiffRow, Filing, compare
 from app.taxdecl.parser import FiledValue, parse_declaration
 
-__all__ = ["serialize", "list_declarations", "ingest", "ingest_directory",
-           "remove", "build_filings", "compare_book", "diff_rows", "export_xlsx"]
-
-#: 允许扫描的单个文件后缀。只认 PDF —— 申报表导出件就是 PDF。
-_SUFFIX = ".pdf"
+__all__ = ["serialize", "list_declarations", "ingest", "remove", "build_filings",
+           "compare_book", "diff_rows", "export_xlsx"]
 
 
 def _money(value: Decimal | None) -> str | None:
@@ -145,21 +142,6 @@ def _store(db: Session, book: Book, user, filename: str, data: bytes) -> list[di
 
 def ingest(db: Session, book: Book, user, filename: str, data: bytes) -> list[dict]:
     return _store(db, book, user, filename, data)
-
-
-def ingest_directory(db: Session, book: Book, user, directory: str) -> dict:
-    """把一个目录下的 PDF 逐个入库。**逐个成败**，一份坏了不拖累其余。"""
-    target = storage.resolve_import_dir(directory)
-    stored: list[dict] = []
-    failed: list[dict] = []
-    for path in sorted(target.rglob(f"*{_SUFFIX}")):
-        if not path.is_file():
-            continue
-        try:
-            stored.extend(_store(db, book, user, path.name, path.read_bytes()))
-        except HTTPException as exc:
-            failed.append({"filename": path.name, "error": exc.detail})
-    return {"stored": stored, "failed": failed}
 
 
 def remove(db: Session, book_id: int, declaration_id: int) -> None:

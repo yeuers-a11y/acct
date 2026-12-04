@@ -328,30 +328,6 @@ def test_接口_只读账号不能上传(client, plain_user, plain_auth, book, d
     assert resp.status_code == 403
 
 
-def test_目录导入只允许白名单内(monkeypatch, tmp_path):
-    from fastapi import HTTPException
-
-    from app.core.config import settings
-    from app.taxdecl import storage
-
-    allowed = tmp_path / "allowed"
-    allowed.mkdir()
-    (allowed / "发票.pdf").write_bytes(b"x")
-    outside = tmp_path / "outside"
-    outside.mkdir()
-
-    monkeypatch.setattr(settings, "tax_import_roots", str(allowed))
-    assert storage.resolve_import_dir(str(allowed)) == allowed.resolve()
-    with pytest.raises(HTTPException) as exc:
-        storage.resolve_import_dir(str(outside))
-    assert exc.value.status_code == 403
-    # 共同前缀不算子路径：/allowed_evil 不能因为以 /allowed 开头就放行
-    evil = tmp_path / "allowed_evil"
-    evil.mkdir()
-    with pytest.raises(HTTPException):
-        storage.resolve_import_dir(str(evil))
-
-
 def test_预缴表勾稽查的是实际利润额不是收入减成本(db, book, admin_user):
     """A200000 主表上没有费用行 —— 拿「利润总额 = 收入 − 成本」去查，
     每个发生过费用的季度都会误报一次（真实样本上实测 4 个季度全中）。"""

@@ -9,16 +9,22 @@
       </div>
     </div>
 
-    <!-- 上传与批量导入：两件平级的事，左边单份、右边整目录。
+    <!-- 上传与批量导入：两件平级的事，左边单份、右边整个文件夹。
          都没授权时整条工具栏不出现（只读的人不需要知道按钮在哪）。 -->
     <div v-if="store.canWrite" class="toolbar">
       <el-upload :show-file-list="false" accept=".pdf" :http-request="doUpload"
                  :disabled="uploading">
         <el-button type="primary" :loading="uploading">上传申报表</el-button>
       </el-upload>
-      <el-button :loading="importing" @click="importOpen = true">从服务器目录导入</el-button>
+      <!-- 目录选择：webkitdirectory 由浏览器把整棵树摊平给我们，
+           子目录里的 PDF 一起进来（相对路径留在 file.webkitRelativePath）。 -->
+      <input ref="folderInput" type="file" webkitdirectory directory multiple
+             accept=".pdf" class="folder-input" @change="onFolderPicked">
+      <el-button :loading="folderUploading" @click="pickFolder">上传文件夹</el-button>
       <span class="spacer" />
-      <span class="hint">同一份文件重复上传不会入库两次</span>
+      <span class="hint">
+        {{ folderProgress || '同一份文件重复上传不会入库两次' }}
+      </span>
     </div>
 
     <!-- 申报表清单 -->
@@ -102,19 +108,6 @@
       </el-table>
     </el-card>
 
-    <!-- 目录批量导入 -->
-    <el-dialog v-model="importOpen" title="从服务器目录导入" width="520px">
-      <p class="dialog-tip">
-        填服务器上的目录路径，导入它下面（含子目录）的所有 PDF。
-        只有后端允许的目录才能导入。
-      </p>
-      <el-input v-model="importPath" placeholder="例如 /srv/acct/data/tax_import/星悦荟"
-                @keyup.enter="doImport" />
-      <template #footer>
-        <el-button @click="importOpen = false">取消</el-button>
-        <el-button type="primary" :loading="importing" @click="doImport">开始导入</el-button>
-      </template>
-    </el-dialog>
   </div>
 </template>
 
@@ -126,8 +119,9 @@ import { useSessionStore } from '@/stores/session'
 import { reportNumber } from '@/utils/format'
 import { downloadFile } from '@/api/print'
 import {
-  compareBook, importDirectory, listDeclarations, removeDeclaration, uploadDeclaration,
+  compareBook, listDeclarations, removeDeclaration, uploadDeclaration,
 } from '@/api/taxdecl'
+import { pickPdfs, uploadFolder } from './folder_upload'
 
 const store = useSessionStore()
 
@@ -135,10 +129,10 @@ const declarations = ref([])
 const result = ref({ rows: [], notices: [], diff_count: 0, book_name: '' })
 const onlyDiff = ref(false)
 const uploading = ref(false)
-const importing = ref(false)
 const exporting = ref(false)
-const importOpen = ref(false)
-const importPath = ref('')
+const folderInput = ref(null)
+const folderUploading = ref(false)
+const folderProgress = ref('')
 
 // 只读账号不发导出请求也没意义，但有数据就能导；判断只看有没有数。
 const canExport = computed(() => result.value.rows.length > 0)
@@ -182,24 +176,39 @@ async function doUpload({ file }) {
   }
 }
 
-async function doImport() {
-  if (!importPath.value.trim()) return
-  importing.value = true
+function pickFolder() {
+  folderInput.value?.click()
+}
+
+/**
+ * 上传一个文件夹里的全部 PDF。
+ *
+ * **递归是浏览器给的**：`webkitdirectory` 会把整棵目录树摊平成一个文件列表，
+ * 子目录里的 PDF 一并带上来（路径留在 `webkitRelativePath`）。
+ */
+async function onFolderPicked(event) {
+  const input = event.target
+  const files = Array.from(input.files || [])
+  input.value = ''  // 允许连续选同一个文件夹
+  if (!pickPdfs(files).length) {
+    ElMessage.warning('这个文件夹里没有 PDF')
+    return
+  }
+  folderUploading.value = true
   try {
-    const data = await importDirectory(store.bookId, importPath.value.trim())
-    const stored = data.stored?.length || 0
-    const failed = data.failed || []
-    ElMessage.success(`入库 ${stored} 张表`)
+    const { ok, failed } = await uploadFolder(files, {
+      upload: (file) => uploadDeclaration(store.bookId, file),
+      onProgress: (done, all) => { folderProgress.value = `正在上传 ${done}/${all}` },
+    })
+    ElMessage.success(`入库 ${ok} 份`)
     if (failed.length) {
       ElMessage.warning(`${failed.length} 份没导入：` +
-        failed.map((f) => `${f.filename}（${f.error}）`).join('；'))
+        failed.map((f) => `${f.name}（${f.error}）`).join('；'))
     }
-    importOpen.value = false
     await refresh()
-  } catch (e) {
-    ElMessage.error(e?.response?.data?.detail || '导入失败')
   } finally {
-    importing.value = false
+    folderUploading.value = false
+    folderProgress.value = ''
   }
 }
 
@@ -245,8 +254,8 @@ onMounted(refresh)
 }
 .taxdecl .warn-text { color: var(--cwq-warning-text, #b88230); font-size: 12px; }
 .taxdecl .diff-text { color: var(--cwq-danger, #d03050); font-weight: 600; }
-.taxdecl .dialog-tip { font-size: 13px; color: var(--cwq-muted, #888); margin: 0 0 10px; }
 .taxdecl .hint { font-size: 12px; color: var(--cwq-muted, #888); }
+.taxdecl .folder-input { display: none; }
 
 :deep(.el-table__row.is-diff) { background: var(--cwq-danger-bg, #fff5f5); }
 </style>
