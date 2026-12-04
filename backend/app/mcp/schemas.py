@@ -424,6 +424,16 @@ class UpdateBookNotesResult(McpResult):
 # --------------------------------------------------------------------- 明细类
 
 
+class CounterpartyTotal(_Row):
+    subject_id: int = Field(description="同凭证对侧科目 id，不代表与命中行一一配对")
+    subject_code: str = Field(description="对侧科目编码")
+    subject_path: str = Field(description="对侧科目完整路径")
+    direction: str = Field(description="对侧方向：DEBIT / CREDIT")
+    amount: str = Field(description="同凭证该方向该科目的金额合计，红字保留负号")
+    entries: int = Field(description="参与汇总的对侧分录数")
+    is_cash: bool = Field(description="该对侧科目是否现金类；不是实际付款结论")
+
+
 class VoucherEntryRow(_Row):
     """凭证里的一条分录。"""
 
@@ -482,8 +492,19 @@ class VoucherRow(_Row):
     total_debit: str = Field(description="借方合计")
     total_credit: str = Field(description="贷方合计")
     entries: list[VoucherEntryRow] = Field(default_factory=list, description="分录明细")
+    entries_returned: int = Field(default=0, description="本次实际内联的分录条数")
+    entries_complete: bool = Field(default=False, description="是否给齐整张凭证的分录；false 时不得用于整张凭证替换")
+    counterparty_totals: Optional[list[CounterpartyTotal]] = Field(
+        default=None, description="include_counterparty=true 时提供：输出分录的同凭证反方向科目汇总，非一一核销或付款证明")
     is_carry_forward: bool = Field(
         default=False, description="这是不是损益结转凭证（结转凭证会把损益余额搬到本年利润，聚合时通常要排除）")
+
+    @model_serializer(mode="wrap")
+    def _omit_counterparty_totals(self, handler):
+        data = handler(self)
+        if data.get("counterparty_totals") is None:
+            data.pop("counterparty_totals", None)
+        return data
 
 
 class VoucherGroupRow(_Row):
@@ -537,6 +558,7 @@ class SearchVouchersResult(McpResult):
         default=0, description="分组总数（**截断前**的组数；groups 最多返回 group_limit 组）")
     group_page: int = Field(default=1, description="分组当前页号")
     group_limit: int = Field(default=50, description="本次最多返回多少组（上限由服务端夹住）")
+    group_scope: str = Field(default="voucher", description="聚合范围：voucher 命中凭证全部分录 / match_only 仅命中分录；不受 entries_filter 影响")
     requested_range: Optional[str] = Field(
         default=None,
         description="调用方**请求**的日期区间（YYYY-MM-DD ~ YYYY-MM-DD）；没传日期时为 null")
@@ -560,9 +582,10 @@ class SearchVouchersResult(McpResult):
     def _omit_empty_groups(self, handler):
         """没传 ``group_by`` 时不输出分组那一组键；单年与有命中时不输出多余字段。"""
         data = handler(self)
-        if not data.get("groups"):
+        # 有合计就说明确实聚合过（只是这一页分组为空），不能连合计一起藏掉。
+        if not data.get("groups") and data.get("group_totals") is None:
             for key in ("groups", "group_totals", "group_total",
-                        "group_page", "group_limit"):
+                        "group_page", "group_limit", "group_scope"):
                 data.pop(key, None)
         if not data.get("years_searched"):
             data.pop("years_searched", None)
@@ -2063,6 +2086,12 @@ class GlobalInvoiceHit(_Row):
     item_preview: str = Field(default="", description="首条发票项目名预览")
 
 
+class ToolAction(_Row):
+    tool: str = Field(description="下一步工具名")
+    arguments: dict[str, Any] = Field(description="可直接调用的参数；精查预览与全范围收敛分别列出")
+    description: str = Field(description="动作范围与用途，预览不等于全部命中")
+
+
 class GlobalSearchResult(McpResult):
     """``global_search`` 的出参：跨账套、跨年度、跨实体的一站式定位结果。"""
 
@@ -2094,6 +2123,7 @@ class GlobalSearchResult(McpResult):
     invoices: list[GlobalInvoiceHit] = Field(default_factory=list, description="命中的发票预览")
     next_steps: list[str] = Field(
         default_factory=list, description="推荐下一步精查动作（可直接照着调对应工具）")
+    actions: list[ToolAction] = Field(default_factory=list, description="结构化下钻动作：保留原查询的收敛动作，以及精确 id 的预览精查")
 
 
 __all__ = [
@@ -2110,6 +2140,7 @@ __all__ = [
     "GlobalSearchResult", "GlobalSubjectHit", "GlobalTouchedSubject",
     "GlobalVoucherBookSummary",
     "GlobalVoucherHit",
+    "CounterpartyTotal", "ToolAction",
     "IncomeExpenseTrendResult",
     "LedgerBalanceResult", "LedgerPeriodRow", "ListBooksResult",
     "ListPeriodsResult", "McpResult", "MonthlyDetailResult", "MonthlyDetailRow",

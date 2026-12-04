@@ -137,22 +137,37 @@ def _purge_expired(directory: Path, *, force: bool = False) -> None:
 _NON_CUTTABLE_FIELDS = frozenset({"columns", "cols", "members", "book_hits", "touched_subjects"})
 
 
-def _cuttable(model: BaseModel, keep: int) -> list[str]:
-    """可以截成预览的顶层字段：**模型行组成的列表**且长了。
+def _cut_candidates(model, path=""):
+    """模型树里可以截成预览的列表：顶层与嵌套都收。
 
-    只认模型行（``list[str]`` 的 notes、``list[int]`` 的 id 列表不动）——
-    截断一行数据是「少了行」，截断一句说明是「说错话」；同时保留表头与
-    成员元数据字段（``columns`` / ``cols`` / ``members``）。
+    只认模型行（``list[str]`` 的 notes 不动），保留表头与成员元数据。
+    路径用于说明「凭证没删，是它的 entries 被截了」。
     """
-    names = []
+    found = []
     for name in type(model).model_fields:
-        if name in _NON_CUTTABLE_FIELDS:
+        if name in _NON_CUTTABLE_FIELDS or name == "artifact":
             continue
         value = getattr(model, name, None)
-        if (isinstance(value, list) and len(value) > keep
-                and isinstance(value[0], BaseModel)):
-            names.append(name)
-    return names
+        field_path = f"{path}.{name}" if path else name
+        if isinstance(value, BaseModel):
+            found.extend(_cut_candidates(value, field_path))
+        elif isinstance(value, list) and value and isinstance(value[0], BaseModel):
+            found.append((model, name, field_path))
+            for index, item in enumerate(value):
+                found.extend(_cut_candidates(item, f"{field_path}[{index}]"))
+    return found
+
+
+def _size(payload: str) -> int:
+    return len(payload.encode("utf-8"))
+
+
+def _set_returned_fields(row: BaseModel) -> None:
+    fields = type(row).model_fields
+    if "entries_returned" in fields:
+        row.entries_returned = len(row.entries)
+    if "entries_complete" in fields:
+        row.entries_complete = row.entries_returned >= row.entry_count
 
 
 def maybe_spill(result, *, ctx=None):
@@ -166,14 +181,13 @@ def maybe_spill(result, *, ctx=None):
     if "artifact" not in type(result).model_fields:
         return result
 
-    # 快路径：先检查是否存在超过 keep 的可裁剪列表；没有时直接跳过整树 JSON 序列化。
     keep = max(0, int(settings.mcp_artifact_preview_rows or 0))
-    names = _cuttable(result, keep)
-    if not names:
+    candidates = _cut_candidates(result)
+    if not candidates:
         return result
 
     payload = result.model_dump_json()
-    size = len(payload.encode("utf-8"))
+    size = _size(payload)
     if size <= threshold:
         return result
 
@@ -203,39 +217,91 @@ def maybe_spill(result, *, ctx=None):
     expires_at = time.strftime(
         "%Y-%m-%dT%H:%M:%SZ", time.gmtime(mtime + _ttl()))
 
-    cuts = []
-    for name in names:
-        rows = getattr(result, name)
-        cuts.append(ArtifactCut(field=name, returned=keep, total=len(rows)))
-        setattr(result, name, rows[:keep])
+    totals = {field_path: (len(getattr(owner, name)), owner, name)
+              for owner, name, field_path in candidates}
+    kept = {field_path: min(total, keep) for field_path, (total, _o, _n) in totals.items()}
+
+    def apply() -> None:
+        """按 ``kept`` 把每组列表截成预览，并同步行上的完整性字段。"""
+        for field_path, (_total, owner, name) in totals.items():
+            rows = getattr(owner, name)[:kept[field_path]]
+            setattr(owner, name, rows)
+            for row in rows:
+                _set_returned_fields(row)
+            _set_returned_fields(owner)
+
+    def cuts():
+        return [
+            ArtifactCut(field=field_path, returned=kept[field_path],
+                        total=totals[field_path][0])
+            for field_path in totals
+            if kept[field_path] < totals[field_path][0]
+        ]
+
+    def trim_largest() -> bool:
+        """把当前**行数最多**的那组减半；全部为 0 时返回 False。"""
+        choices = [(kept[field_path], field_path) for field_path in totals
+                   if kept[field_path]]
+        if not choices:
+            return False
+        _count, field_path = max(choices)
+        kept[field_path] = kept[field_path] // 2
+        return True
+
+    result.artifact = ArtifactFile(
+        url=f"{base}{ARTIFACT_URL_PATH}/{artifact_id}",
+        expires_at=expires_at, bytes=size, truncated=[])
+
+    def note_text() -> str:
+        current = cuts()
+        cut_text = "、".join(
+            (f"{c.field} 共 {c.total} 条、没有内联" if c.returned == 0
+             else f"{c.field} 共 {c.total} 条、只内联了前 {c.returned} 条")
+            for c in current)
+        prefix = ("返回体较大：" + cut_text + "。") if cut_text else "返回体较大："
+        return (
+            prefix
+            + f"完整结果在 artifact.url（{max(1, _ttl() // 60)} 分钟内有效的临时"
+              "链接，JSON）。"
+            + ("**本次没有内联任何明细** —— 要看数据就打开链接；"
+               "别把链接转发到公开地方。"
+               if not any(kept.values()) else
+               "**不要把预览当全量**；需要全部数据时请让用户打开该链接下载，"
+               "别把链接转发到公开地方。")
+        )
+
+    # **按实际序列化字节收敛**：preview_rows 只管「行数」，一行里塞几千条
+    # 分录时 20 行仍可能超过阈值；预算连 artifact 与说明一起算。
+    result.notes.append("")
+    note_index = len(result.notes) - 1
+    for _ in range(64):
+        apply()
+        result.artifact.truncated = cuts()
+        result.notes[note_index] = note_text()
+        size = _size(result.model_dump_json())
+        if size <= threshold or not trim_largest():
+            break
 
     # **``paging.returned`` 要说「这次内联了几条」**，不是页长：截成预览之后
     # 两者不再相等，按页长念会让 agent 以为后面还有好几页没取（见 schemas.Paging）。
     paging = getattr(result, "paging", None)
-    if paging is not None and cuts:
+    final_cuts = cuts()
+    if paging is not None and final_cuts:
         # **本页被截了** —— 与「有没有下一页」是两件事：`has_more=false` 只说
         # 没有下一页，这一页本身仍可能少了行。agent 只看 has_more 会把「截过」
         # 读成「拿全了」。截了哪个字段都算（不只 items/rows/links）。
         paging.truncated = True
-        if any(c.field in ("items", "rows", "links") for c in cuts):
-            paging.returned = keep
+        for cut in final_cuts:
+            if cut.field in ("items", "rows", "links"):
+                paging.returned = cut.returned
+                break
 
-    result.artifact = ArtifactFile(
-        url=f"{base}{ARTIFACT_URL_PATH}/{artifact_id}",
-        expires_at=expires_at, bytes=size, truncated=cuts)
-    cut_text = "、".join(
-        (f"{c.field} 共 {c.total} 条、没有内联" if c.returned == 0
-         else f"{c.field} 共 {c.total} 条、只内联了前 {c.returned} 条")
-        for c in cuts)
-    result.notes.append(
-        "返回体较大：" + cut_text
-        + f"。完整结果在 artifact.url（{max(1, _ttl() // 60)} 分钟内有效的临时"
-          "链接，JSON）。"
-        + ("**本次没有内联任何明细** —— 要看数据就打开链接；"
-           "别把链接转发到公开地方。"
-           if keep == 0 else
-           "**不要把预览当全量**；需要全部数据时请让用户打开该链接下载，"
-           "别把链接转发到公开地方。"))
+    result.artifact.truncated = final_cuts
+    size = _size(result.model_dump_json())
+    if size > threshold:
+        result.notes.append(
+            f"内联体仍为 {size} 字节，超过预算 {threshold} 字节："
+            "固定字段本身已放不下，数据仍以 artifact 为准。")
     log.info("MCP 返回体 %d 字节超阈值，已落文件：%s", size, artifact_id)
     return result
 

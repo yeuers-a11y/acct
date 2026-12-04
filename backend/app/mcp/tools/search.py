@@ -112,6 +112,9 @@ _DESC_GLOBAL_SEARCH = (
     "touched_subjects[]（命中凭证/摘要的分录最常落脚的科目及完整路径 path 与 subject_id，即使关键词只写在摘要里也能直接定位科目）、"
     "books[] / subjects[]（含完整 path）/ vouchers[] / fund_sources[] / bank_hits[] / invoices[] 各维度 Top-N 预览"
     "与 next_steps[] 精查指引（直接带出 book_id / year / subject_id / voucher_id / source_id）。"
+    "actions[] 给出可直接调用的结构化参数：收敛动作是 global_search 自己按账套/年度收窄、"
+    "其余条件原样重放（不翻译成 search_vouchers 的参数 —— 那会悄悄丢掉科目全路径与金额 OR 语义）；"
+    "预览动作按 voucher_id 精查单张凭证，不等于全部命中。"
 )
 
 
@@ -1491,13 +1494,68 @@ def global_search(
 
     # 生成精查下一步建议
     next_steps: list[str] = []
+    actions: list[dict[str, Any]] = []
+
+    def scoped_args(target_book_id: Optional[int] = None,
+                    target_year: Optional[int] = None) -> dict[str, Any]:
+        """**原样重放**本次的查询条件（只把范围收敛到一本账 / 一年）。
+
+        收敛动作不重新解释条件：``query`` 还是 ``query``、金额还是金额。
+        ``global_search`` 的语义（科目全路径、纯数字文本 OR 金额、单条分录
+        OR 凭证合计）只在这个工具里成立，翻译成 ``search_vouchers`` 的参数
+        只会得到一个**悄悄变窄**的结果 —— 那比不给动作更糟。
+        """
+        args: dict[str, Any] = {"include_unposted": bool(include_unposted)}
+        if target_book_id is not None:
+            args["book_id"] = int(target_book_id)
+        if target_year is not None:
+            args["year"] = int(target_year)
+        if query:
+            args["query"] = query
+        if amt_exact is not None:
+            args["amount"] = money_str(amt_exact)
+        if amt_min is not None:
+            args["min_amount"] = money_str(amt_min)
+        if amt_max is not None:
+            args["max_amount"] = money_str(amt_max)
+        if d_from is not None:
+            args["date_from"] = d_from.isoformat()
+        if d_to is not None:
+            args["date_to"] = d_to.isoformat()
+        if include_archived:
+            args["include_archived"] = True
+        return args
+
+    def add_preview_actions(hit) -> None:
+        args = {"book_id": hit["book_id"], "year": hit["year"],
+                "voucher_ids": [hit["voucher_id"]], "include_entries": True}
+        actions.append({
+            "tool": "search_vouchers",
+            "arguments": args,
+            "description": "仅精查这一张预览凭证；它不继承本次的其他过滤条件",
+        })
+
+    if voucher_total > 0:
+        for hit in book_hits_out[:3]:
+            actions.append({
+                "tool": "global_search",
+                "arguments": scoped_args(hit["book_id"], hit["year"]),
+                "description": (
+                    f"原样重放本次全部条件，只把范围收敛到「{hit['book_name']}」"
+                    f"{hit['year']} 年（{hit['vouchers']} 张命中）"),
+            })
+    for hit in vouchers_out[:2]:
+        add_preview_actions(hit)
     if book_hits_out:
         top = book_hits_out[0]
-        kw_arg = f", keyword={query!r}" if (query and not was_decomposed) else ""
+        cond = f"query={query!r}" if query else "本次的金额/日期条件"
+        if (amt_exact is not None or amt_min is not None or amt_max is not None):
+            cond += " 与金额条件"
         next_steps.append(
             f"凭证命中最多在「{top['book_name']}」（book_id={top['book_id']}, {top['year']} 年，"
-            f"{top['vouchers']} 张），可调用 search_vouchers(book_id={top['book_id']}, year={top['year']}{kw_arg}, "
-            "include_entries=true, entries_filter='match_only') 深入查看命中分录（避免复合凭证返回大量无关分录）。")
+            f"{top['vouchers']} 张），用 actions[] 里的 global_search 收敛动作原样重放 {cond}（只收窄到这本账这一年）；"
+            "要逐条分录就用 actions[] 里按 voucher_id 精查预览凭证的 search_vouchers"
+            "（include_entries=true, entries_filter='match_only'，避免复合凭证返回大量无关分录）。")
     non_cash_touched = [ts for ts in touched_subjects_out if not is_cash_code(ts["code"])]
     if non_cash_touched:
         ts0 = non_cash_touched[0]
@@ -1511,11 +1569,52 @@ def global_search(
             f"subject_id={ts0['subject_id']}，{hit_desc}），"
             f"可调用 get_account_ledger_line(book_id={ts0['book_id']}, subject_code='{ts0['code']}', "
             "from_period_code='earliest') 查看完整明细账或加 keyword 按摘要拆户（大明细可加 format='tsv'）。")
+    last_period: dict[tuple[int, int], str] = {}
+    if target_book_ids:
+        last_period = {
+            (int(bid), int(yr)): f"{int(yr)}-{int(month):02d}"
+            for bid, yr, month in db.execute(
+                select(Period.book_id, Period.year, func.max(Period.month))
+                .where(Period.book_id.in_(target_book_ids))
+                .group_by(Period.book_id, Period.year)
+            ).all()
+        }
+
     if subjects_out:
         s0 = subjects_out[0]
+        s0_period = last_period.get((s0["book_id"], s0["year"]))
         next_steps.append(
             f"科目命中「{s0['code']} {s0['path']}」（book_id={s0['book_id']}, {s0['year']} 年），"
-            f"可调用 ledger_balance(book_id={s0['book_id']}, subject_ids=[{s0['subject_id']}]) 查看余额。")
+            + (f"可调用 ledger_balance(book_id={s0['book_id']}, subject_ids=[{s0['subject_id']}], "
+               f"period_code='{s0_period}') 查看该年度最后一期余额。"
+               if s0_period else
+               f"该账套 {s0['year']} 年还没有会计期间，暂无余额可查。"))
+        if s0_period:
+            actions.append({
+                "tool": "ledger_balance",
+                "arguments": {
+                    "book_id": s0["book_id"],
+                    "subject_ids": [s0["subject_id"]],
+                    "period_code": s0_period,
+                    "include_unposted": bool(include_unposted),
+                },
+                "description": f"{s0['year']} 年度最后一期的余额，不沿用当前在记年度",
+            })
+    if touched_subjects_out:
+        t0 = touched_subjects_out[0]
+        t0_period = last_period.get((t0["book_id"], t0["year"]))
+        if t0_period:
+            actions.append({
+                "tool": "get_account_ledger_line",
+                "arguments": {
+                    "book_id": t0["book_id"],
+                    "subject_id": t0["subject_id"],
+                    "period_code": t0_period,
+                    "from_period_code": "earliest",
+                    "include_unposted": bool(include_unposted),
+                },
+                "description": f"跨年查看 {t0['code']} 的完整明细账（区间超过上限时按提示分段）",
+            })
     if fund_sources_out:
         f0 = fund_sources_out[0]
         next_steps.append(
@@ -1584,6 +1683,7 @@ def global_search(
         invoice_total=invoice_total,
         invoices=invoices_out,
         next_steps=next_steps,
+        actions=actions,
     )
 
 

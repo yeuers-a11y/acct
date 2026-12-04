@@ -2054,8 +2054,7 @@ def keyword_entry_exists(book_id: int, keyword: str, *, extra_subject_ids: list[
     ))
 
 
-def query_vouchers(
-    db: Session,
+def voucher_selection(
     book_id: int,
     *,
     from_period: Period | None = None,
@@ -2075,11 +2074,12 @@ def query_vouchers(
     voucher_total_min: Decimal | None = None,
     voucher_total_max: Decimal | None = None,
     exclude_carry_forward: bool = False,
-    page: int = 1,
-    page_size: int = 50,
-    sort: str = "no_desc",
-) -> tuple[list[Voucher], int]:
+    voucher_ids: Sequence[int] | None = None,
+    entry_predicate=None,
+) -> Select:
     stmt = select(Voucher).where(Voucher.book_id == book_id)
+    if voucher_ids is not None:
+        stmt = stmt.where(Voucher.id.in_(voucher_ids))
 
     if from_period:
         stmt = stmt.where(
@@ -2205,6 +2205,53 @@ def query_vouchers(
             from_ord=from_period.ord if from_period else None,
             to_ord=to_period.ord if to_period else None)))
 
+    if entry_predicate is not None:
+        stmt = stmt.where(exists(select(Entry.id).where(
+            Entry.book_id == book_id,
+            Entry.voucher_id == Voucher.id,
+            entry_predicate,
+        ).correlate(Voucher)))
+    return stmt
+
+
+def query_vouchers(
+    db: Session,
+    book_id: int,
+    *,
+    from_period: Period | None = None,
+    to_period: Period | None = None,
+    years: Sequence[int] | None = None,
+    date_from: date | None = None,
+    date_to: date | None = None,
+    status: str | None = None,
+    source: str | None = None,
+    keyword: str | None = None,
+    any_keyword_tokens: list[tuple[str, list[int]]] | None = None,
+    min_amount: Decimal | None = None,
+    max_amount: Decimal | None = None,
+    match_abs_amount: bool = False,
+    subject_id: int | None = None,
+    subject_ids: list[int] | None = None,
+    voucher_total_min: Decimal | None = None,
+    voucher_total_max: Decimal | None = None,
+    exclude_carry_forward: bool = False,
+    voucher_ids: Sequence[int] | None = None,
+    entry_predicate=None,
+    page: int = 1,
+    page_size: int = 50,
+    sort: str = "no_desc",
+) -> tuple[list[Voucher], int]:
+    stmt = voucher_selection(
+        book_id, from_period=from_period, to_period=to_period, years=years,
+        date_from=date_from, date_to=date_to, status=status, source=source,
+        keyword=keyword, any_keyword_tokens=any_keyword_tokens,
+        min_amount=min_amount, max_amount=max_amount,
+        match_abs_amount=match_abs_amount, subject_id=subject_id,
+        subject_ids=subject_ids, voucher_total_min=voucher_total_min,
+        voucher_total_max=voucher_total_max,
+        exclude_carry_forward=exclude_carry_forward,
+        voucher_ids=voucher_ids, entry_predicate=entry_predicate,
+    )
     total = db.scalar(select(func.count()).select_from(stmt.subquery())) or 0
     # 凭证号排序要按期间先后（记001 与 记012 分属不同月，跨月比大小无意义），
     # 所以 join Period 拿到 ord。join 放在 count **之后**：count 只关心命中

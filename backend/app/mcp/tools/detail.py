@@ -41,7 +41,8 @@ false 一律读成「没付」。
 
 **口径不重写。**
 余额委托 ``ledger/queries.balance_sheet_of_accounts``（与界面同一份实现），
-凭证检索委托 ``accounting/vouchers.query_vouchers``，收付判定委托
+凭证检索委托 ``accounting/vouchers.voucher_selection``（界面列表用的同一份
+WHERE 构造），收付判定委托
 ``accounting/organize.cash_flow_kind``，金额与红字处理委托
 ``accounting.vouchers.side_totals``（按列求和、负数照减）。本模块**不写第二套聚合** —— 本仓审计
 第 7.3 节记过的「导出与页面显示对不上」，根子就是同一个口径有了两份实现。
@@ -57,21 +58,21 @@ from typing import Annotated, Any, Iterable, Literal, Optional, Union, get_args
 
 from mcp.server.mcpserver import Context
 from pydantic import Field
-from sqlalchemy import and_, func, not_, or_, select
+from sqlalchemy import String, and_, case, cast, func, not_, or_, select, true
 
 from app.accounting.organize import carry_forward_clause, is_carry_forward
 from app.accounting.vouchers import (
     keyword_entry_exists,
-    query_vouchers,
     side_totals,
     split_keyword_tokens,
     version_token,
+    voucher_selection,
 )
 from app.accounting.years import subjects_of
 from app.bankstatement import fundline
 from app.bankstatement.caliber import CASH_SUBJECT_PREFIXES
 from app.core.config import settings
-from app.core.voucher_no import seq_expr, seq_of
+from app.core.voucher_no import seq_expr
 from app.ledger.engine import display_side
 from app.ledger.queries import (
     balance_sheet_of_accounts,
@@ -200,6 +201,8 @@ _DESC_SEARCH = (
     "当查询返回 0 条时，服务端会自动探测并在 hints[] 里给出其他年度/其他账套/科目表/银行流水/红字线索。"
     "group_by 的分组**默认按 |净额| 降序取前 group_limit 组（默认 50）**，"
     "group_total 与 group_totals 仍是全部分组的数，翻页用 group_page。"
+    "group_scope 决定汇总范围：默认 voucher（命中凭证的全部分录，含对侧）；"
+    "match_only 只汇总命中分录，适合同一张凭证里只要费用/收入一侧的金额。"
     "每条分录带 `counterparty_cash`（对方是不是现金类科目）：对方是现金类"
     "（1001/1002/1012）⇒ 钱付了；对方是负债类 ⇒ 只计提没付。"
     "**对方是损益类或权益类 ⇒ 这条不是付款依据**：损益类对方多半是内部抵消"
@@ -212,6 +215,9 @@ _DESC_SEARCH = (
     "把它查全，再把 `version` 原样带进提案的 expected_version。"
     "传 entries_filter=match_only 时，分录只给命中过滤条件的那几条（同一张"
     "凭证的合计仍按整张算）—— 查多租户/多笔合并的复合凭证时强烈建议传它，避免无关分录撑大返回体触发 artifact。"
+    "此时用 items[].entries_returned / entries_complete 判断分录是否完整；"
+    "include_counterparty=true 另给同凭证反方向科目的 counterparty_totals 汇总，"
+    "它是汇总证据，不是逐条配对或付款证明。"
     "若分录来自多借多贷复合凭证且对侧同时含现金与非现金科目，分录会标 counterparty_cash_ambiguous=true，提示结合摘要核实收付款。"
     "**exclude_carry_forward 在本工具默认「含」结转**，与 monthly_detail 默认"
     "「剔除」相反 —— 统计收入/费用要显式传 exclude_carry_forward=true。"
@@ -369,36 +375,6 @@ def _subject_ref(subject: Optional[Subject]) -> Optional[dict]:
     }
 
 
-def _no_seq(voucher_no: str) -> int:
-    """凭证号里的序号，按整数排序用。
-
-    与 ``accounting/vouchers._no_seq`` 同一套判据：抠出**尾部**数字，抠不出
-    给 -1（排最前）。按字符串比会踩 ``"记100" < "记099"`` 的坑（字典序），
-    而凭证号恰恰是补零的。
-
-    判据本身在 ``app.core.voucher_no``（全系统唯一出处）——
-    这里原来自己写了一份 ``re.search``，两处各抠一次早晚分道扬镳。
-    """
-    return seq_of(voucher_no)
-
-
-def _sort_key(voucher: Voucher, period_ord: int, sort: str):
-    """透视前对整批命中凭证排序的键。
-
-    **与 ``accounting/vouchers._apply_sort`` 同一套键。** 凭证号排序先按
-    期间（``记001`` 与 ``记012`` 分属不同月，跨月比大小没意义），再按号段
-    数字，最后按 id 兜底；日期排序则直接比日期。
-    """
-    seq = _no_seq(voucher.voucher_no)
-    if sort == "no_asc":
-        return (period_ord, seq, voucher.id)
-    if sort == "no_desc":
-        return (-period_ord, -seq, -voucher.id)
-    if sort == "date_asc":
-        return (voucher.voucher_date.toordinal(), seq, voucher.id)
-    return (-voucher.voucher_date.toordinal(), -seq, -voucher.id)
-
-
 def _resolve_period(db, book_id: int, period_code: Optional[str],
                     period_id: Optional[int]) -> Optional[Period]:
     """找本次要查的期间（两个都没给时返回 None，由调用方取「当前那一期」）。
@@ -525,15 +501,7 @@ def _is_compound_cash_ambiguous(entry: Entry, entries, subjects) -> bool:
     return same_side > 1 and opp_cash and opp_non_cash
 
 
-def _fetch_all_matching(db, book_id, subject_ids, *, from_period, to_period,
-                        years=None,
-                        date_from, date_to, status, keyword, min_amount,
-                        max_amount, sort,
-                        any_keyword_tokens=None,
-                        match_abs_amount=False,
-                        exclude_carry_forward=False,
-                        voucher_total_min=None, voucher_total_max=None,
-                        limit_hint="透视") -> list[Voucher]:
+def _fetch_all_matching(db, selection, *, sort, limit_hint="透视") -> list[Voucher]:
     """取**全部**命中的凭证（透视与方向过滤用），带上限闸门。
 
     **为什么不能只聚合当前这一页。** ``group_by`` 要回答的是
@@ -544,27 +512,22 @@ def _fetch_all_matching(db, book_id, subject_ids, *, from_period, to_period,
     并说清怎么缩小范围 —— 宁可让调用方缩小区间，也不要给一份只算了前 2000 张
     的「合计」。
     """
+    from app.accounting.vouchers import _apply_sort
     limit = _max_merge_vouchers()
-    rows, total = query_vouchers(
-        db, book_id, from_period=from_period, to_period=to_period,
-        years=years,
-        date_from=date_from, date_to=date_to, status=status,
-        keyword=keyword, any_keyword_tokens=any_keyword_tokens,
-        min_amount=min_amount, max_amount=max_amount,
-        match_abs_amount=match_abs_amount,
-        subject_ids=subject_ids or None,
-        voucher_total_min=voucher_total_min,
-        voucher_total_max=voucher_total_max,
-        subject_id=None, exclude_carry_forward=exclude_carry_forward,
-        page=1, page_size=limit, sort=sort)
-    if total > len(rows):
+    total = int(db.scalar(
+        select(func.count()).select_from(selection.subquery())) or 0)
+    if total > limit:
         raise McpBadRequest(
             f"这个区间里命中的凭证有 {total} 张，超过{limit_hint}上限 "
             f"{limit} 张；请缩小日期范围或加上科目过滤后重试")
-    return rows
+    from sqlalchemy.orm import selectinload
+    return list(db.scalars(
+        _apply_sort(selection.join(Period, Voucher.period_id == Period.id), sort)
+        .options(selectinload(Voucher.entries))
+    ).unique().all())
 
 
-def _group_vouchers(vouchers, group_by: str, db) -> tuple[list[dict], dict]:
+def _group_vouchers(vouchers, group_by: str, db, entry_matches=None) -> tuple[list[dict], dict]:
     """按 ``group_by`` 把凭证的分录分桶汇总。
 
     **分桶的单位是「分录」，不是「凭证」。** 「2025 年电费一共多少」问的
@@ -581,6 +544,8 @@ def _group_vouchers(vouchers, group_by: str, db) -> tuple[list[dict], dict]:
     for voucher in vouchers:
         period = period_of.get(voucher.period_id)
         for entry in voucher.entries:
+            if entry_matches is not None and not entry_matches(entry, voucher):
+                continue
             subject = subject_of.get(entry.subject_id)
             if group_by == "summary":
                 key = (entry.summary or "").strip()
@@ -631,6 +596,118 @@ def _group_vouchers(vouchers, group_by: str, db) -> tuple[list[dict], dict]:
     return groups, totals
 
 
+def _matching_entry_clause(subject_ids, keyword, any_keyword_tokens,
+                           min_amount, max_amount, match_abs_amount, direction=None):
+    filters = []
+    if subject_ids:
+        filters.append(Entry.subject_id.in_(subject_ids))
+    amount = func.abs(Entry.amount) if match_abs_amount else Entry.amount
+    bounds = []
+    if min_amount is not None:
+        bounds.append(amount >= min_amount)
+    if max_amount is not None:
+        bounds.append(amount <= max_amount)
+    if bounds:
+        filters.append(and_(*bounds))
+    for token in split_keyword_tokens(keyword or ""):
+        filters.append(or_(
+            Voucher.voucher_no.ilike(f"%{token}%"),
+            Voucher.remark.ilike(f"%{token}%"),
+            Entry.summary.ilike(f"%{token}%"),
+        ))
+    for token, ids in any_keyword_tokens or []:
+        filters.append(or_(
+            Voucher.voucher_no.ilike(f"%{token}%"),
+            Voucher.remark.ilike(f"%{token}%"),
+            Entry.summary.ilike(f"%{token}%"),
+            Entry.subject_id.in_(ids),
+        ))
+    match = or_(*filters) if filters else true()
+    return and_(Entry.direction == direction, match) if direction else match
+
+
+def _group_entries_sql(db, book_id, selected, group_by, entry_filter):
+    """简单维度（摘要/科目/期间/方向）的分组汇总，整段在数据库里算完。
+
+    ``entry_filter`` 决定范围：``true()`` 是命中凭证的**全部**分录（默认
+    ``group_scope="voucher"``），命中分录那条判据则是 ``match_only``。
+    """
+    period_key = cast(Period.year, String) + "-" + func.lpad(
+        cast(Period.month, String), 2, "0")
+    key = {
+        "summary": func.btrim(func.coalesce(Entry.summary, ""), " \t\r\n\v\f"),
+        "subject": Subject.code,
+        "period": period_key,
+        "direction": Entry.direction,
+    }[group_by]
+    debit = func.coalesce(func.sum(case((Entry.direction == "DEBIT", Entry.amount), else_=0)), 0)
+    credit = func.coalesce(func.sum(case((Entry.direction == "CREDIT", Entry.amount), else_=0)), 0)
+    selected = selected.with_only_columns(Voucher.id).subquery()
+    base = (
+        select(Entry.id)
+        .join(Voucher, Voucher.id == Entry.voucher_id)
+        .join(Period, Period.id == Voucher.period_id)
+        .join(Subject, Subject.id == Entry.subject_id)
+        .where(
+            Entry.book_id == book_id,
+            Voucher.id.in_(select(selected.c.id)),
+            entry_filter,
+        )
+    )
+    aggregate = [func.count(func.distinct(Voucher.id)), func.count(Entry.id), debit, credit]
+    grouped = db.execute(base.with_only_columns(key, *aggregate).group_by(key)).all()
+    names = {}
+    if group_by == "subject" and grouped:
+        name_rows = db.execute(
+            base.with_only_columns(Subject.code, Subject.name)
+            .distinct(Subject.code)
+            .order_by(Subject.code, Subject.year.desc(), Subject.id.desc())
+        ).all()
+        names = dict(name_rows)
+
+    def row_dict(vouchers, entries, dr, cr):
+        return {"vouchers": int(vouchers), "entries": int(entries),
+                "debit": money_str(dr), "credit": money_str(cr), "net": money_str(dr - cr)}
+
+    groups = []
+    for group_key, vouchers, entries, dr, cr in grouped:
+        key = str(group_key or "")
+        label = key
+        if group_by == "subject":
+            label = f"{key} {names.get(group_key, '')}".strip()
+        elif group_by == "summary":
+            label = key or "（空摘要）"
+        elif group_by == "direction":
+            label = "借方" if group_key == "DEBIT" else "贷方"
+        groups.append({"key": key, "label": label,
+                       **row_dict(vouchers, entries, dr, cr)})
+    totals = db.execute(base.with_only_columns(*aggregate)).one()
+    return groups, row_dict(*totals)
+
+
+def _counterparty_totals(entries, returned_directions, subjects, paths):
+    buckets = {}
+    for entry in entries:
+        if not any(entry.direction != direction for direction in returned_directions):
+            continue
+        key = (entry.subject_id, entry.direction)
+        bucket = buckets.setdefault(key, {"amount": _ZERO, "entries": 0})
+        bucket["amount"] += entry.amount
+        bucket["entries"] += 1
+    result = []
+    for (subject_id, direction), bucket in sorted(buckets.items()):
+        subject = subjects.get(subject_id)
+        result.append({
+            "subject_id": subject_id,
+            "subject_code": subject.code if subject else "",
+            "subject_path": paths.get(subject_id, subject.name if subject else ""),
+            "direction": direction, "amount": money_str(bucket["amount"]),
+            "entries": bucket["entries"],
+            "is_cash": bool(subject and is_cash_code(subject.code)),
+        })
+    return result
+
+
 def _counterparty_bucket(entry, voucher, subject_of) -> tuple[str, str]:
     """这条分录的**对方科目** → ``(分桶键, 显示名)``。
 
@@ -679,150 +756,23 @@ def _window_periods(db, book_id, from_period, to_period) -> list[Period]:
             if from_period.ord <= p.ord <= to_period.ord]
 
 
-def _matched_entry_count(
-    db, book_id: int, subject_ids: list[int], *, from_period: Period,
-    to_period: Period, years: Optional[list[int]] = None,
-    date_from, date_to, status: Optional[str],
-    keyword: Optional[str], min_amount: Optional[Decimal],
-    max_amount: Optional[Decimal], exclude_carry_forward: bool,
-    any_keyword_tokens: Optional[list[tuple[str, list[int]]]] = None,
-    match_abs_amount: bool = False,
-    voucher_total_min: Optional[Decimal] = None,
-    voucher_total_max: Optional[Decimal] = None,
-) -> int:
-    """与 ``search_vouchers`` 同一套过滤条件的分录总数（跨全部分页）。
+def _matched_entry_count(db, book_id: int, selection, entry_filter) -> int:
+    """命中过滤条件的分录条数（跨全部分页，SQL 一次数完）。
 
-    ``query_vouchers`` 先按凭证选一批，再返回整张凭证；科目与金额各自是
-    「凭证里至少有一条分录满足」的凭证级条件，不是同一条分录同时满足。
-    这里先复刻那套凭证级筛选，再数命中凭证里满足任一 entry 级条件的分录；
-    只有日期/状态/凭证号等纯凭证条件时，命中凭证的全部分录都计入。
+    凭证由 ``selection`` 选出（凭证级条件），分录再按 ``entry_filter``
+    （科目/金额/摘要任一命中，方向是硬条件）过滤 —— 与 ``_entry_matches``
+    同一套判据，所以不会出现「凭证命中了但一条分录都没给」。
     """
-    selected = (
-        select(Voucher.id)
-        .join(Period, Period.id == Voucher.period_id)
-        .where(
-            Voucher.book_id == book_id,
-            Period.book_id == book_id,
-            Period.ord >= from_period.ord,
-            Period.ord <= to_period.ord,
-        )
-    )
-    if years is not None:
-        selected = selected.where(Period.year.in_(list(years)))
-    if date_from is not None:
-        selected = selected.where(Voucher.voucher_date >= date_from)
-    if date_to is not None:
-        selected = selected.where(Voucher.voucher_date <= date_to)
-    if status:
-        selected = selected.where(Voucher.status == status)
-    allowed_ords: Optional[list[int]] = None
-    if years is not None:
-        allowed_ords = list(db.scalars(
-            select(Period.ord).where(
-                Period.book_id == book_id,
-                Period.ord >= from_period.ord,
-                Period.ord <= to_period.ord,
-                Period.year.in_(list(years)),
-            )
-        ).all())
-        if not allowed_ords:
-            return 0
-    ord_conds = (
-        [Entry.period_ord.in_(allowed_ords)]
-        if allowed_ords is not None
-        else [Entry.period_ord >= from_period.ord, Entry.period_ord <= to_period.ord]
-    )
-    if subject_ids:
-        selected = selected.where(Voucher.id.in_(
-            select(Entry.voucher_id).where(
-                Entry.book_id == book_id,
-                *ord_conds,
-                Entry.subject_id.in_(subject_ids),
-            )))
-    amount_clauses = []
-    amt_expr = func.abs(Entry.amount) if match_abs_amount else Entry.amount
-    if min_amount is not None:
-        amount_clauses.append(amt_expr >= (abs(min_amount) if match_abs_amount else min_amount))
-    if max_amount is not None:
-        amount_clauses.append(amt_expr <= (abs(max_amount) if match_abs_amount else max_amount))
-    if amount_clauses:
-        selected = selected.where(Voucher.id.in_(
-            select(Entry.voucher_id).where(
-                Entry.book_id == book_id,
-                *ord_conds,
-                *amount_clauses,
-            )))
-    if voucher_total_min is not None or voucher_total_max is not None:
-        total_q = (select(Entry.voucher_id)
-                   .where(
-                       Entry.book_id == book_id,
-                       *ord_conds,
-                       Entry.direction == "DEBIT",
-                   )
-                   .group_by(Entry.voucher_id))
-        sum_expr = func.abs(func.sum(Entry.amount)) if match_abs_amount else func.sum(Entry.amount)
-        if voucher_total_min is not None:
-            total_q = total_q.having(
-                sum_expr >= (abs(voucher_total_min) if match_abs_amount else voucher_total_min))
-        if voucher_total_max is not None:
-            total_q = total_q.having(
-                sum_expr <= (abs(voucher_total_max) if match_abs_amount else voucher_total_max))
-        selected = selected.where(Voucher.id.in_(total_q))
-    kw_tokens = split_keyword_tokens(keyword) if keyword else []
-    for tok in kw_tokens:
-        like = f"%{tok}%"
-        selected = selected.where(or_(
-            Voucher.voucher_no.ilike(like),
-            Voucher.remark.ilike(like),
-            keyword_entry_exists(book_id, tok),
-        ))
-    if any_keyword_tokens:
-        for tok, sids in any_keyword_tokens:
-            like = f"%{tok}%"
-            selected = selected.where(or_(
-                Voucher.voucher_no.ilike(like),
-                Voucher.remark.ilike(like),
-                keyword_entry_exists(book_id, tok, extra_subject_ids=sids or None),
-            ))
-    if exclude_carry_forward:
-        # 子查询按外层同一段期间收窄（外层凭证集合本来就在这段期间里）。
-        selected = selected.where(not_(carry_forward_clause(
-            book_id, from_ord=from_period.ord, to_ord=to_period.ord)))
-
-    entry_filters = []
-    if subject_ids:
-        entry_filters.append(Entry.subject_id.in_(subject_ids))
-    if amount_clauses:
-        entry_filters.append(and_(*amount_clauses))
-    if kw_tokens:
-        entry_filters.append(or_(*[
-            or_(
-                Voucher.voucher_no.ilike(f"%{tok}%"),
-                Voucher.remark.ilike(f"%{tok}%"),
-                Entry.summary.ilike(f"%{tok}%"),
-            )
-            for tok in kw_tokens
-        ]))
-    if any_keyword_tokens:
-        any_entry_preds = []
-        for tok, sids in any_keyword_tokens:
-            like = f"%{tok}%"
-            parts = [
-                Voucher.voucher_no.ilike(like),
-                Voucher.remark.ilike(like),
-                Entry.summary.ilike(like),
-            ]
-            if sids:
-                parts.append(Entry.subject_id.in_(sids))
-            any_entry_preds.append(or_(*parts))
-        entry_filters.append(or_(*any_entry_preds))
+    selected = selection.with_only_columns(Voucher.id).subquery()
     stmt = (
         select(func.count(Entry.id))
         .join(Voucher, Voucher.id == Entry.voucher_id)
-        .where(Entry.book_id == book_id, Entry.voucher_id.in_(selected))
+        .where(
+            Entry.book_id == book_id,
+            Voucher.id.in_(select(selected.c.id)),
+            entry_filter,
+        )
     )
-    if entry_filters:
-        stmt = stmt.where(or_(*entry_filters))
     return int(db.scalar(stmt) or 0)
 
 
@@ -1291,6 +1241,9 @@ def search_vouchers(
     group_sort: Annotated[str, Field(
         description="分组排序：amount_desc 按 |净额| 降序（默认）/ amount_asc 按 |净额| 升序 / key 按分组键",
         json_schema_extra={"enum": ["amount_desc", "amount_asc", "key"]})] = "amount_desc",
+    group_scope: Annotated[str, Field(
+        description="聚合范围：voucher 命中凭证全部分录（默认）/ match_only 仅命中分录；与 entries_filter 独立",
+        json_schema_extra={"enum": ["voucher", "match_only"]})] = "voucher",
     exclude_carry_forward: Annotated[bool, Field(
         description="是否剔除损益结转凭证；统计收入/费用时通常应为 true")] = False,
     include_entries: Annotated[bool, Field(
@@ -1300,6 +1253,8 @@ def search_vouchers(
                     "match_only 只给命中科目、金额、摘要过滤的那几条（同一张凭证的"
                     "合计仍按整张算）",
         json_schema_extra={"enum": ["all", "match_only"]})] = "all",
+    include_counterparty: Annotated[bool, Field(
+        description="include_entries=true 时额外提供同凭证对侧科目汇总 counterparty_totals；不是逐条配对或付款证明")] = False,
     page: Page = 1,
     page_size: Annotated[int, Field(
         description=f"每页凭证数；默认 50，最多 {settings.mcp_max_page_size}"
@@ -1400,6 +1355,9 @@ def search_vouchers(
 
     sort = check_enum(sort, ("date_desc", "date_asc", "no_asc", "no_desc"), "sort")
     group_key = None
+    group_scope = check_enum(group_scope, ("voucher", "match_only"), "group_scope")
+    if include_counterparty and not include_entries:
+        raise McpBadRequest("include_counterparty=true 需要同时传 include_entries=true")
     if group_by is not None and str(group_by).strip():
         group_key = check_enum(
             group_by, ("summary", "subject", "period", "counterparty", "direction"),
@@ -1407,7 +1365,9 @@ def search_vouchers(
         notes.append(
             "本次按 group_by 聚合了**全部命中的凭证**（不是当前这一页），"
             "groups[] 给出透视结果，group_totals 是它的合计。")
-        if subject_ids or (subject_keyword and str(subject_keyword).strip()):
+        if group_scope == "match_only":
+            notes.append("group_scope=match_only：只聚合命中分录（含方向限制），不包含无关对侧分录；与 entries_filter 独立。")
+        elif subject_ids or (subject_keyword and str(subject_keyword).strip()):
             notes.append(
                 "subject_ids / subject_keyword 只用于选凭证；group_by 的聚合范围是命中凭证的"
                 "**全部分录**（包括对方现金/银行分录），不会只聚合指定科目的分录。")
@@ -1711,82 +1671,34 @@ def search_vouchers(
             return True
         return hit
 
-    # **整批命中凭证**：透视与方向过滤都要它（透视要的是全部命中的合计，
-    # 方向过滤要按方向数出准确的总张数）。
-    #
-    # **只查一次库**：需要整批命中集合时直接走 ``_fetch_all_matching``，再按页
-    # 切片（不再先跑一遍分页的 ``query_vouchers`` 再全量重跑一遍）。
-    # **结转凭证的剔除已经在 SQL 层做过了**（``exclude_carry_forward`` 传给了
-    # ``query_vouchers``），所以这里拿到的集合已经不含结转凭证，不再二次过滤。
-    full_set: Optional[list[Voucher]] = None
     hit_set: Optional[list[Voucher]] = None
-    if wanted_vids is not None:
-        if not wanted_vids:
-            hit_set = []
-        else:
-            from sqlalchemy.orm import selectinload
-            v_stmt = (
-                select(Voucher)
-                .options(selectinload(Voucher.entries))
-                .where(
-                    Voucher.book_id == book_id,
-                    Voucher.id.in_(wanted_vids),
-                )
-            )
-            if status_filter:
-                v_stmt = v_stmt.where(Voucher.status == status_filter)
-            if d_from is not None:
-                v_stmt = v_stmt.where(Voucher.voucher_date >= d_from)
-            if d_to is not None:
-                v_stmt = v_stmt.where(Voucher.voucher_date <= d_to)
-            found = list(db.scalars(v_stmt).all())
-            ord_by_pid = {p.id: p.ord for p in periods}
-            if target_period is not None:
-                found = [v for v in found if v.period_id == target_period.id]
-            if exclude_carry_forward:
-                found = [v for v in found if not is_carry_forward(v)]
-            if direction is not None:
-                found = [v for v in found if any(_entry_matches(e, v) for e in v.entries)]
-            found.sort(key=lambda v: _sort_key(v, ord_by_pid.get(v.period_id, 0), sort))
-            hit_set = found
-        total = len(hit_set)
-        start = (page - 1) * page_size
-        rows = hit_set[start:start + page_size]
-    elif direction is not None or group_key is not None:
-        full_set = _fetch_all_matching(
-            db, book_id, ids, from_period=from_period, to_period=to_period,
-            years=(target_years if multi_year else None),
-            date_from=d_from, date_to=d_to, status=status_filter,
-            keyword=keyword, any_keyword_tokens=any_tokens_resolved or None,
-            min_amount=min_amt, max_amount=max_amt,
-            match_abs_amount=match_abs_amount, sort=sort,
-            exclude_carry_forward=exclude_carry_forward,
-            voucher_total_min=total_min, voucher_total_max=total_max,
-            limit_hint="方向过滤" if direction is not None else "透视")
-        if direction is not None:
-            # **方向过滤**：只留方向匹配的命中分录所在的凭证，凭证按这些分录命中
-            # （与 ``_entry_matches`` 同一判据 —— 两处用不同判据会出现「凭证命中了
-            # 但一条分录都没给」）。
-            hit_set = [voucher for voucher in full_set
-                       if any(_entry_matches(entry, voucher)
-                              for entry in voucher.entries)]
-        else:
-            hit_set = full_set
-        total = len(hit_set)
-        start = (page - 1) * page_size
-        rows = hit_set[start:start + page_size]
-    else:
-        rows, total = query_vouchers(
-            db, book_id, from_period=from_period, to_period=to_period,
-            years=(target_years if multi_year else None),
-            date_from=d_from, date_to=d_to, status=status_filter,
-            keyword=keyword, any_keyword_tokens=any_tokens_resolved or None,
-            min_amount=min_amt, max_amount=max_amt,
-            match_abs_amount=match_abs_amount,
-            subject_ids=ids or None,
-            voucher_total_min=total_min, voucher_total_max=total_max,
-            subject_id=None, exclude_carry_forward=exclude_carry_forward,
-            page=page, page_size=page_size, sort=sort)
+    entry_filter = _matching_entry_clause(
+        ids or None, keyword, any_tokens_resolved or None,
+        min_amt, max_amt, match_abs_amount, direction)
+    selection = voucher_selection(
+        book_id, from_period=from_period, to_period=to_period,
+        years=(target_years if multi_year else None),
+        date_from=d_from, date_to=d_to, status=status_filter,
+        keyword=keyword, any_keyword_tokens=any_tokens_resolved or None,
+        min_amount=min_amt, max_amount=max_amt,
+        match_abs_amount=match_abs_amount, subject_ids=ids or None,
+        voucher_total_min=total_min, voucher_total_max=total_max,
+        exclude_carry_forward=exclude_carry_forward,
+        voucher_ids=wanted_vids,
+        entry_predicate=entry_filter if direction is not None else None,
+    )
+    from app.accounting.vouchers import _apply_sort
+    from sqlalchemy.orm import selectinload
+    total = int(db.scalar(select(func.count()).select_from(selection.subquery())) or 0)
+    start = (page - 1) * page_size
+    rows = list(db.scalars(
+        _apply_sort(selection.join(Period, Voucher.period_id == Period.id), sort)
+        .offset(start).limit(page_size)
+        .options(selectinload(Voucher.entries))
+    ).unique().all())
+    sql_group = group_key in ("summary", "subject", "period", "direction")
+    if group_key is not None and not sql_group:
+        hit_set = _fetch_all_matching(db, selection, sort=sort, limit_hint="透视")
 
     zero_hints: list[str] = []
     if total == 0:
@@ -1816,32 +1728,12 @@ def search_vouchers(
         db, [e.subject_id for v in rows for e in v.entries])
     subject_path_of = (
         build_subject_paths(db, subject_of.values())
-        if (include_entries and subject_of) else {}
+        if ((include_entries or include_counterparty) and subject_of) else {}
     )
 
-    group_vouchers = rows
-    if group_key is not None:
-        group_vouchers = hit_set
-
-    # **命中过滤条件的分录条数**：跨全部分页统计，并复用与查询相同的
-    # 凭证级/分录级过滤。以前只数当前页、且只按金额过滤，会把关键字或科目
-    # 命中说成一个偏大的数。
-    if total == 0:
-        matched_entries = 0
-    elif direction is not None or wanted_vids is not None:
-        matched_entries = sum(
-            1 for voucher in (hit_set or []) for entry in voucher.entries
-            if _entry_matches(entry, voucher))
-    else:
-        matched_entries = _matched_entry_count(
-            db, book_id, ids, from_period=from_period, to_period=to_period,
-            years=(target_years if multi_year else None),
-            date_from=d_from, date_to=d_to, status=status_filter,
-            keyword=keyword, any_keyword_tokens=any_tokens_resolved or None,
-            min_amount=min_amt, max_amount=max_amt,
-            match_abs_amount=match_abs_amount,
-            exclude_carry_forward=exclude_carry_forward,
-            voucher_total_min=total_min, voucher_total_max=total_max)
+    matched_entries = (
+        _matched_entry_count(db, book_id, selection, entry_filter)
+        if total else 0)
 
     items = []
     match_only = include_entries and entries_filter == "match_only"
@@ -1849,6 +1741,10 @@ def search_vouchers(
         notes.append(
             "entries_filter=match_only：每张凭证只列出命中科目/金额/摘要过滤的"
             "分录；total_debit/total_credit 与 counterparty_cash 仍按**整张凭证**算。")
+    if include_counterparty:
+        notes.append(
+            "counterparty_totals 是本次输出分录在**同一张凭证内**按反方向科目汇总的金额，"
+            "不是与某条命中分录一一核销，也不是付款证明；完整性看 items[].entries_complete。")
 
     has_ambiguous_compound = False
     for voucher in rows:
@@ -1857,6 +1753,7 @@ def search_vouchers(
             {"amount": e.amount, "direction": e.direction} for e in entries])
         period = period_of.get(voucher.period_id)
         entry_items = []
+        entry_matches = []
         if include_entries:
             for entry in entries:
                 # **方向过滤只留方向匹配的分录**：调用方问的是「借方有哪些 /
@@ -1866,6 +1763,7 @@ def search_vouchers(
                     continue
                 if match_only and not _entry_matches(entry, voucher):
                     continue
+                entry_matches.append(entry)
                 subject = subject_of.get(entry.subject_id)
                 ambiguous = _is_compound_cash_ambiguous(entry, entries, subject_of)
                 if ambiguous:
@@ -1913,6 +1811,13 @@ def search_vouchers(
             "total_debit": money_str(debit),
             "total_credit": money_str(credit),
             "entries": entry_items,
+            "entries_returned": len(entry_items),
+            "entries_complete": bool(include_entries and len(entry_items) == len(entries)),
+            "counterparty_totals": (
+                _counterparty_totals(
+                    entries, {entry.direction for entry in entry_matches},
+                    subject_of, subject_path_of)
+                if include_counterparty else None),
             "is_carry_forward": is_carry_forward(voucher),
         })
     if has_ambiguous_compound:
@@ -1925,10 +1830,14 @@ def search_vouchers(
     group_totals = None
     group_total = 0
     if group_key is not None:
-        group_vouchers.sort(key=lambda v: _sort_key(
-            v, {p.id: p.ord for p in year_periods}.get(v.period_id, 0), sort))
-        groups, group_totals = _group_vouchers(
-            group_vouchers, group_key, db)
+        if sql_group:
+            groups, group_totals = _group_entries_sql(
+                db, book_id, selection, group_key,
+                entry_filter if group_scope == "match_only" else true())
+        else:
+            groups, group_totals = _group_vouchers(
+                hit_set or [], group_key, db,
+                entry_matches=_entry_matches if group_scope == "match_only" else None)
         notes.append(
             "聚合口径：按每条分录的「摘要 / 科目 / 期间 / 方向」分桶，"
             "借方贷方合计与凭证合计同口径（按列求和、负数照减）。")
@@ -2022,6 +1931,7 @@ def search_vouchers(
                                        if (requested_size or 0) > page_size else None)),
         groups=groups, group_totals=group_totals,
         group_total=group_total, group_page=group_page, group_limit=group_limit,
+        group_scope=group_scope,
         requested_range=requested_range, actual_range=actual_range,
         matched_entries=matched_entries, coverage=coverage)
 

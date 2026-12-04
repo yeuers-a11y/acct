@@ -261,6 +261,8 @@ agent 能选的**：
 
 * `truncated` 说明哪一组被截掉了 —— **内联的只是前 N 条，不是全部**；
   `returned` 也可能是 **0**：那表示服务端设成「大结果只给链接」，一条明细都没内联；
+  `field` 可能是 `items[0].entries` 这样的嵌套路径，表示凭证还在、但该张分录被截；
+  预览按实际序列化字节收敛，`returned=0` 不代表查询没有数据；
 * 同时看 `paging.returned`（本次**内联**了几条）与 `paging.page_size_effective`
   （**实际页长**）：两者不等只说明被截成了预览，不说明页长变小、也不说明
   后面没有页了 —— 翻页按 `page_size_effective` 算；
@@ -300,7 +302,11 @@ agent 能选的**：
 * `search_vouchers` 的 `group_by="summary"` 可以一次拿到「按摘要汇总」，
   `exclude_carry_forward=true` 可以把结转凭证剔掉（结转凭证会把损益余额
   重复计入）。它默认只返回凭证头和合计；需要逐条分录时传
-  `include_entries=true`。
+  `include_entries=true`。分组默认 `group_scope="voucher"`（命中凭证的全部分录，
+  含对侧）；只要命中分录一侧的金额时传 `group_scope="match_only"`，它与
+  `entries_filter` 独立。`entries_filter="match_only"` 时用
+  `items[].entries_complete` 判断分录是否完整；`include_counterparty=true`
+  另给同凭证反向科目的 `counterparty_totals` 汇总，不是逐条核销或付款证明。
 * `search_vouchers` **默认一次只查一个会计年度**：显式 `date_from`/`date_to`
   超出该年度窗口会回 `bad_request`（不会被悄悄夹窄成「0 条」，那会被读成
   「系统里没有数据」）；跨年请显式传 `years=[2025,2026]` 或 `all_years=true`

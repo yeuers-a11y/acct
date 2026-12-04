@@ -301,7 +301,8 @@ _DESC_FIND_SUBJECTS = (
     "不传 year 时取该账套**当前在记的那一年**（不是服务器日历年）。"
     "同一编码在不同年度是两个科目、两个 id，跨年请显式指定 year。"
     "传 include_balance=true 时会顺带计算并返回每个命中科目的最新期末余额与借贷方向"
-    "（走账簿引擎同一口径，回答「张三还欠多少钱」一次搞定）。"
+    "（走账簿引擎同一口径，且只计算本页返回的科目，不会为整张科目表算余额；"
+    "回答「张三还欠多少钱」一次搞定）。"
     "结果强制分页，page_size 上限 200。"
 )
 
@@ -488,8 +489,7 @@ def _attach_subject_balances(
     """按 (book_id, year) 批量用 LedgerEngine 挂载最新期末余额（同一口径，不逐行重算）。"""
     if not items or not window:
         return
-    from app.ledger.engine import LedgerEngine
-    from app.ledger.queries import balance_sheet_of_accounts, subjects_for_periods
+    from app.ledger.engine import LedgerEngine, display_side
 
     groups: dict[tuple[int, int], list[int]] = {}
     for idx, subj in enumerate(window):
@@ -513,18 +513,16 @@ def _attach_subject_balances(
             else:
                 period = year_periods[-1]
         eng = LedgerEngine.for_ledger(db, bid, include_unposted)
-        subjs = subjects_for_periods(db, bid, [period])
-        rows, _check = balance_sheet_of_accounts(
-            db, bid, subjs, period, include_unposted, eng=eng)
-        by_sid = {r["subject_id"]: r for r in rows}
+        figures = eng.compute([window[idx].id for idx in idxs], period.ord)
         for i in idxs:
             s = window[i]
-            brow = by_sid.get(s.id)
-            if brow is None:
+            figure = figures.get(s.id)
+            if figure is None:
                 continue
+            side, closing = display_side(None, figure.closing)
             items[i]["balance_period"] = period.code
-            items[i]["closing"] = money_str(brow["closing"])
-            items[i]["side"] = brow["direction"]
+            items[i]["closing"] = money_str(closing)
+            items[i]["side"] = side
 
 
 @mcp_tool(

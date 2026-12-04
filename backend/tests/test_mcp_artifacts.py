@@ -38,7 +38,7 @@ class _Big(McpResult):
 def artifact_env(tmp_path, monkeypatch):
     """把落盘目录、阈值、基址都钉住，免得碰真实配置。"""
     monkeypatch.setattr(settings, "mcp_artifact_dir", str(tmp_path))
-    monkeypatch.setattr(settings, "mcp_artifact_threshold_bytes", 512)
+    monkeypatch.setattr(settings, "mcp_artifact_threshold_bytes", 1500)
     monkeypatch.setattr(settings, "mcp_artifact_preview_rows", 3)
     monkeypatch.setattr(settings, "mcp_artifact_ttl_seconds", 900)
     monkeypatch.setattr(settings, "mcp_review_base_url", "https://acct.example.test")
@@ -161,11 +161,13 @@ def test_工具调用会真的落文件(db, book, make_voucher, admin_user,
 
     assert result.artifact is not None
     assert result.artifact.truncated[0].total == 3
-    assert len(result.items) == 1
+    # 512B 预算下，连一张凭证的固定字段都可能放不下；内联到 0 是允许的，
+    # 关键是明细不能被说成「拿全了」，完整数据仍在 artifact 里。
+    assert len(result.items) <= 1
     assert result.total == 3, "分页总数照旧是全量 —— 预览不改口径"
     # **预览不改页长**：paging.returned 说「这次内联了 1 条」，页长仍是 50 ——
     # 按 returned 估翻页次数会把一整年的账算成几十页（B1）。
-    assert result.paging.returned == 1
+    assert result.paging.returned == len(result.items)
     assert result.paging.page_size_effective == 50
     assert result.paging.has_more is False
     # **本页被截了**要写在分页块里：`has_more=false` 只说没有下一页，

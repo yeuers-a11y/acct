@@ -106,8 +106,9 @@ def test_多科目改成一条查询_翻页不再受合并上限约束(db, book,
     「合并上限」。现在 ``query_vouchers`` 直接接科目集合，分页在库层完成 ——
     翻一页只需要一页的数据，上限没有存在的理由。
 
-    **需要全量命中集的透视（group_by）仍然有那条闸**：它必须把整批拉回来
-    才能算对合计，超过 ``mcp_max_merge_vouchers`` 照旧报错。
+    摘要/科目/期间/方向这四个维度同样下推到 SQL（不需要把整批凭证拉回
+    内存），合并上限对它们不再适用；只有**对方科目**那一维要按「同凭证
+    反向分录里金额最大的那条」逐张配对，仍受这条闸约束。
     """
     monkeypatch.setattr(settings, "mcp_max_merge_vouchers", 1)
     monkeypatch.setattr(settings, "mcp_max_subjects", 60)
@@ -123,13 +124,22 @@ def test_多科目改成一条查询_翻页不再受合并上限约束(db, book,
     assert page["total"] == 2 and len(page["items"]) == 2
 
     grouped = _call(detail.search_vouchers, ctx=ctx, book_id=book.id,
-                    subject_ids=ids, group_by="subject")
-    message = _expect_error(grouped)["message"]
+                    subject_ids=ids, group_by="subject", group_limit=2)
+    assert not isinstance(grouped, CallToolResult), grouped
+    assert grouped["group_total"] == 3
+    assert grouped["group_totals"] == {
+        "vouchers": 2, "entries": 4,
+        "debit": "30.00", "credit": "30.00", "net": "0.00",
+    }
+
+    counterpart = _call(detail.search_vouchers, ctx=ctx, book_id=book.id,
+                        subject_ids=ids, group_by="counterparty")
+    message = _expect_error(counterpart)["message"]
     assert "透视上限" in message, message
 
 
 def test_透视超过上限时提示缩小范围(db, book, make_voucher, ctx, monkeypatch):
-    """group_by 要全量命中集 ⇒ 超过上限报错，并说清怎么缩。"""
+    """对方科目维度要整批拉回内存配对 ⇒ 超过上限报错，并说清怎么缩。"""
     monkeypatch.setattr(settings, "mcp_max_merge_vouchers", 2)
     make_voucher("2026-10-08", dr=[("560207", "10.00", "甲")], cr=[("1002", "10.00", "甲")], posted=True)
     make_voucher("2026-10-09", dr=[("560207", "20.00", "乙")], cr=[("1002", "20.00", "乙")], posted=True)
@@ -137,7 +147,7 @@ def test_透视超过上限时提示缩小范围(db, book, make_voucher, ctx, mo
     subjects = {row.code: row.id for row in db.query(Subject).filter_by(book_id=book.id, year=2026).all()}
 
     result = _call(detail.search_vouchers, ctx=ctx, book_id=book.id,
-                   subject_ids=[subjects["560207"]], group_by="summary")
+                   subject_ids=[subjects["560207"]], group_by="counterparty")
     message = _expect_error(result)["message"]
     assert "3" in message and "2" in message, message
     assert "缩小" in message, message

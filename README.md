@@ -395,7 +395,18 @@ notes 里会写明「预计余额 / 草稿口径的预计报表」，别当定�
 `search_vouchers` 的显式日期区间**超出本次年度窗口直接报错**
 （不会被悄悄夹窄成「0 条」），`group_by` 的分组默认按 |净额| 降序取前
 `group_limit`（默认 50）组、可用 `group_page` 翻页，而 `group_total` 与
-`group_totals` 始终是**全部分组**的合计。`ledger_balance` 传
+`group_totals` 始终是**全部分组**的合计。分组范围默认 `group_scope="voucher"`
+（命中凭证的全部分录，含对侧）；只要命中科目/金额一侧时传 `group_scope="match_only"`，
+摘要/科目/期间/方向四个维度整段在数据库聚合（不再拉回整批凭证，也不受 2000 张
+合并上限约束）；只有 `group_by="counterparty"` 需要逐张配对，仍受该上限约束。
+`entries_filter="match_only"` 时看 `items[].entries_complete` 判断分录是否完整；
+`include_counterparty=true` 给出同凭证反方向科目的 `counterparty_totals` 汇总（非逐条核销或付款证明）。
+`global_search` 的 `actions[]` 给出可直接调用的结构化参数：收敛动作是 `global_search`
+ 自己按账套/年度收窄、其余条件**原样重放**（不翻译成 `search_vouchers` 的参数 ——
+那会丢掉科目全路径与「单条分录 OR 凭证合计」的金额语义）；另有按 `voucher_id`
+精查单张凭证的动作。`find_subjects`
+的 `include_balance=true` 只计算本页科目余额。大结果预览按实际序列化字节收敛，
+包括嵌套分录；完整数据仍在短期 `artifact` 链接里。`ledger_balance` 传
 `group_by_period=true` 可一次拿到窗口内每一期的期初/借方/贷方/期末。
 `list_fund_sources` 必须传 `book_id`：只列**这一本账**的资金卡 —— 启用中的 1002 末级
 银行科目（无对账单的标记 `has_statement=false`，不再从账户清单消失），以及「这本账是它的

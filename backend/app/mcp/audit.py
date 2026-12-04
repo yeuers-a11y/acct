@@ -44,6 +44,8 @@ AUDITABLE_ARGS = (
     "match_abs_amount", "scopes", "include_archived", "include_balance",
     "status", "row_status",
     "include_unposted", "exclude_carry_forward", "group_by",
+    "group_scope", "entries_filter", "include_entries", "include_counterparty",
+    "direction", "voucher_ids", "sort", "format", "fields",
     "granularity", "categories", "template_code", "template_id",
     "allow_degraded", "page", "page_size", "limit", "as_of",
     "lookback_months", "subject_scope", "source_id", "proposal_id",

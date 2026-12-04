@@ -715,7 +715,9 @@ class Settings(BaseSettings):
     mcp_statement_timeout_ms: int = 15000
 
     # 大结果的**短期文件链接**。单次出参超过 ``threshold_bytes`` 时，完整 JSON
-    # 落到 ``mcp_artifact_dir``，返回体只留每组前 ``preview_rows`` 行 + 一条链接。
+    # 落到 ``mcp_artifact_dir``，返回体只留预览 + 一条链接。预览先按每组
+    # ``preview_rows`` 行，再按**实际序列化字节**收敛（含嵌套分录）；固定字段
+    # 本身就超阈值时会明确说明，不会假装已经放进预算。
     #
     # 为什么要有：一页 200 张凭证就有几百 KB JSON，这条响应要在一条 HTTP 流里
     # 完整走完 —— 客户端超时、网关掐连接、agent 解析到一半崩，agent 手里就

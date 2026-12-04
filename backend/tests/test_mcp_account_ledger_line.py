@@ -12,6 +12,7 @@
 其余钉的是拒绝路径（非末级、跨年 id、不存在的科目）、分页不改变汇总，
 以及「没有对账单」这句实话。
 """
+import json
 from decimal import Decimal
 
 import pytest
@@ -459,7 +460,16 @@ def test_大结果截断时periods也能一起裁剪(tmp_path, monkeypatch):
     spilled = artifacts.maybe_spill(res, ctx=make_ctx())
     assert spilled.artifact is not None
     cut_fields = {c.field: (c.returned, c.total) for c in spilled.artifact.truncated}
-    assert cut_fields["periods"] == (3, 59)
-    assert cut_fields["rows"] == (3, 10)
-    assert len(spilled.periods) == 3
-    assert len(spilled.rows) == 3
+    # preview_rows 只是**行数**上限；预算按实际序列化字节收敛，所以内联可能更少。
+    assert cut_fields["periods"][1] == 59
+    assert cut_fields["rows"][1] == 10
+    assert cut_fields["periods"][0] <= 3 and cut_fields["rows"][0] <= 3
+    assert len(spilled.periods) == cut_fields["periods"][0]
+    assert len(spilled.rows) == cut_fields["rows"][0]
+    body = spilled.model_dump_json().encode("utf-8")
+    assert len(body) <= settings.mcp_artifact_threshold_bytes or any(
+        "超过预算" in n for n in spilled.notes)
+
+    saved = json.loads(
+        artifacts.resolve(spilled.artifact.url.rsplit("/", 1)[-1]).read_text("utf-8"))
+    assert len(saved["periods"]) == 59 and len(saved["rows"]) == 10
