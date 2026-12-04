@@ -12,6 +12,108 @@
 
 ---
 
+## 2026-12-04 · 生产机 43.138.178.174（MCP 科目全路径 + pg_trgm、跨账套去重与写权限加固）`bffc6fd9febb`
+
+**上的是什么**：宿主整包，HEAD `bffc6fd9febb`（线上被替换的那一版是
+`590d7ab71945`）。4 个提交、27 个文件、+3226/−443：
+
+| 提交 | 内容 |
+| --- | --- |
+| `1d95893` | feat(MCP)：科目全路径与树导航、摘要反推科目、明细账拆户与账套口径备忘 |
+| `209d3cf` | feat(MCP)：去掉口径备忘人工表单入口，改由 AI 通过 `update_book_notes` 自主维护 |
+| `324ddf8` | perf(MCP)：持久化科目全路径与 pg_trgm 索引、缓存目录并加固写权限与检索收敛 |
+| `bffc6fd` | fix(MCP)：跨账套科目去重、采样口径、年份越界与写权限复核 |
+
+**这一趟要解决的事**：MCP 的科目检索原先每次递归 CTE 构树、文本搜索走全表
+扫描；跨账套时又会因「某本账最新年命中」而静默丢掉另一本账历史年度的命中。
+同时把 `update_book_notes` 的写权限复核补齐到与 HTTP 侧同一口径。
+
+### 改了什么
+
+* **库**：`subject` 增持久化列 `full_path` 并回填存量（迁移 0072），由
+  `trg_subject_full_path_sync` / `trg_subject_full_path_cascade` 双向维护；
+  启用 `pg_trgm`，为 `subject` / `entry` / `bank_statement_row` /
+  `sharedcard_row` 的高频 ILIKE 列建 7 条 GIN 索引；
+* **检索**：科目搜索直查 `full_path` 走 GIN 索引，零递归 CTE；未指定年度时
+  按 `(book_id, code)` 取每本账每个编码的最新年度（DISTINCT ON），多账套
+  下 A 账最新年命中不再吞掉 B 账历史年度命中；凭证侧懒选择性收窄 + 单次
+  轻投影，银行流水/共享卡/发票按日期区间走索引；
+* **口径诚实**：凭证命中 ≤5000 张时 `touched_subjects` 全量精确统计；仅在
+  真正溢出时按最近窗口采样，并在 `notes` / `next_steps` 显式标注「采样」，
+  不再把采样数伪装成精确值；
+* **边界**：`year` 越界（<1 或 >9999）平滑返回空结果，不再让 `date()` 抛
+  `ValueError` 变成 400；
+* **写权限**：`update_book_notes` 接入 MCP 紧急停写总开关；按账套角色白名单
+  判定（管理员被授权为 VIEWER 时与 HTTP 侧一致禁写）；写事务内对
+  `sys_user_book` 加 `FOR SHARE`、对 `book` 加 `FOR UPDATE`，锁序固定，
+  堵住提交窗口内的并发降权/撤权/归档。
+
+### 闸门
+
+| 闸门 | 结果 | 说明 |
+| --- | --- | --- |
+| 后端全量 pytest | **4846 passed / 25 skipped / 0 failed** | `-o addopts="" -n 2 -p no:randomly`，452.75 秒（首轮 4848+1 failed，见下） |
+| 后端 MCP 两条直接相关文件 | **10 passed** | `test_mcp_search_perf.py` + `test_mcp_feedback_2026_12_04.py` |
+| 旧 SQL vs 新内存过滤差分用例 | **3 passed** | 临时差分用例验证语义等价后删除，未入库 |
+| 前端 `node --test tests/*.test.mjs` | **351 passed / 0 failed** | |
+| 前端 `VITE_BASE=https://cdn.xins.live/ npm run build` | **通过** | 入口仍是 `index-B1RHHe_W.js`，本次没有前端改动 |
+| 文档四闸（regroup / toc / refs / refs 单测） | **通过** | `ARCHITECTURE.md` 重建后逐字未变 |
+| `deploy/tests/test_deploy.sh` 沙箱演练 | **通过 365 / 失败 0** | |
+| 迁移链自洽 | **生产实跑通过** | 生产 0070 → 0071 → 0072，约 5 秒 |
+| `tools/check-artifact-clean.py` | **通过**（后端 425 / deploy 48 / 前端 356 个成员） | 无 AppleDouble / `.DS_Store` / 编译缓存 |
+| `sha256sum --check` | 本地 3 个 OK；目标机再校验 3 个 OK | |
+| **GitHub Actions** | **没跑** | 产物在本地出（`dist-artifacts/release-bffc6fd9febb/`） |
+| `docker` 那一轮 | **没跑** | 离线环境装不了依赖，与本趟改动无关 |
+
+**首轮全量测试抓到一处真问题**：上一提交在 `db_init.sql` 新装了
+`trg_subject_full_path_sync` / `trg_subject_full_path_cascade`，却没有登记进
+`test_schema_version.py` 的护栏清单 —— 测试在「清单之外出现了触发器」那条
+断言上红。已按该用例自己写的规矩三件事一起补齐（db_init.sql、迁移 0072、
+清单登记），修完 22 passed，全量复跑通过。
+
+### 投放与发布
+
+产物本地出（`dist-artifacts/release-bffc6fd9febb/`，`COPYFILE_DISABLE=1`），
+五个文件投放 `/root/cwq-release-bffc6fd9febb/artifact/`，发布脚本从产物里取。
+四个参数一次给全（`APP_DIR` / `BACKUP_DIR` / `ARTIFACT_DIR` /
+`CWQ_DEPLOY_ALLOW_NONSTANDARD_APP_DIR=1`），`setsid` 脱离 SSH 会话。
+
+| 时刻 | 事件 |
+| --- | --- |
+| 21:04:36 | 产物版本 `bffc6fd9febb` 对上，发布脚本与产物同版；目标机授权标记通过 |
+| 21:04:43 | 依赖锁与现网一致，venv 不改写 |
+| 21:04:45 | 数据库已备份（`database-before-migration.sql`，266150 行） |
+| 21:04:50 | 0071 / 0072 迁移完成，`schema 版本：0072_subject_full_path_trgm (head)` |
+| 21:04:52 | 代码与前端产物切到 `bffc6fd9febb`；静态资源 176 个全部已存在，跳过 0 个新对象 |
+| 21:05:12 | `/api/health` 应答；前端在服务且线上就是这一版 |
+| 21:05:14 | 7/7 发布后体检通过，**退出码 0，发布完成**（全程约 38 秒） |
+
+日志 `/root/deploy-bffc6fd9febb.log`，退出码 `/root/deploy-bffc6fd9febb.exit`（= **0**）。
+
+### 发布后核验（生产，只读）
+
+| 检查 | 结果 |
+| --- | --- |
+| `runtime-config.js` 的 `version` | `bffc6fd9febb`（`apiBase=/api`、`assetBase=https://cdn.xins.live/`） |
+| `systemctl is-active cwq-api` / `/api/health` | `active` / `{"ok":true,"service":"cwq-accounting","env":"prod"}` |
+| `alembic_version` | `0072_subject_full_path_trgm` |
+| `pg_trgm` 扩展 / `*trgm` 索引数 | 已安装 / **7 条** |
+| `full_path` 回填 | `full_path=''` 的科目 **0 条**；抽查路径如「预收账款 › 星悦荟商业 › 1层 › 127、128」 |
+| `full_path` 维护触发器 | `trg_subject_full_path_cascade`(UPDATE) + `trg_subject_full_path_sync`(INSERT/UPDATE) |
+| 账务数据未回写 | `entry` 124521 条、`voucher` 24181 条，与发布前逐项一致 |
+| 重启后日志 | `journalctl -u cwq-api -p warning --since '10 min ago'` 无输出 |
+
+### 已知问题 / 待办
+
+1. **已打开着的浏览器窗口要刷新一次** —— 虽然前端资源哈希没变，旧页面仍可能持有旧运行时配置。
+2. **0072 的 GIN 索引是普通 `CREATE INDEX`**（迁移在单一事务里，不能 `CONCURRENTLY`），
+   建索引期间持 `SHARE` 锁挡写不挡读；本次 `entry` 约 12.4 万行，全程约 5 秒，
+   未预建。以后大表再走同类迁移，先按迁移文件顶部说明用 `CONCURRENTLY` 预建。
+3. **`touched_subjects` 在大结果集上是采样值**：命中凭证超过 5000 张时只统计最近
+   窗口，`notes` 会写明；要精确分布需加 `year` / 日期范围或更窄关键词收敛。
+4. 发布后没有在生产上用浏览器实际走一遍 MCP 问答与明细账拆户 —— 本轮改的是
+   代码路径，测试覆盖了语义与权限，但真实交互仍建议抽问一次。
+
 ## 2026-12-04 · 生产机 43.138.178.174（MCP 回答口径：先给结论，别主动展开）`590d7ab71945`
 
 **上的是什么**：宿主整包，HEAD `590d7ab71945`（线上被替换的那一版是
