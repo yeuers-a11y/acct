@@ -542,10 +542,34 @@ def test_book_accounting_notes_由AI通过MCP自主维护且无人工表单入�
     assert res_acc["updated"] is True
     assert res_acc["accounting_notes"] == note_v3
 
-    # 8) 已归档账套禁止写入
+    # 7.5) 紧急停写总开关打开时，update_book_notes 同样被立刻拒绝
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "mcp_proposals_kill_switch", True)
+    err_kill = call_tool_expect_error(
+        "update_book_notes", p_ai,
+        book_id=book.id, accounting_notes="总开关打开时不该写得进去",
+    )
+    assert err_kill.code == "forbidden"
+    assert "总开关" in err_kill.message
+    monkeypatch.undo()
+
+    # 7.6) 管理员被授权为 VIEWER 时与 HTTP 侧一致同样禁止写入（不给 is_admin 绕过例外）
     ub_admin = db.scalar(
         select(UserBook).where(UserBook.user_id == admin_user.id, UserBook.book_id == book.id)
     )
+    ub_admin.role = "VIEWER"
+    db.commit()
+    err_admin_viewer = call_tool_expect_error(
+        "update_book_notes", p_ai,
+        book_id=book.id, accounting_notes="管理员为VIEWER也不该写得进去",
+    )
+    assert err_admin_viewer.code == "forbidden"
+    assert "VIEWER" in err_admin_viewer.message
+    ub_admin.role = "OWNER"
+    db.commit()
+
+    # 8) 已归档账套禁止写入
     ub_admin.archived = True
     db.commit()
     err_arch = call_tool_expect_error(

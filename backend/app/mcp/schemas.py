@@ -1890,8 +1890,12 @@ class GlobalTouchedSubject(_Row):
     path: str = Field(default="", description="完整科目路径（如「应付账款押金 › 云座2号 › 7层 › 712」）")
     category: str = Field(default="", description="科目类别英文码")
     category_name: str = Field(default="", description="科目类别中文名")
-    hit_entries: int = Field(default=0, description="命中分录条数")
-    hit_vouchers: int = Field(default=0, description="命中凭证张数")
+    hit_entries: int = Field(
+        default=0,
+        description="命中分录条数（命中凭证超上限时为最新采样窗口内的计数，详见 notes）")
+    hit_vouchers: int = Field(
+        default=0,
+        description="命中凭证张数（命中凭证超上限时为最新采样窗口内的计数，详见 notes）")
 
 
 class GlobalVoucherBookSummary(_Row):

@@ -14,6 +14,21 @@ Create Date: 2026-12-04
    ``ILIKE '%...%'`` 文本列建 GIN 三元组索引，把全表顺序扫描变为毫秒级索引查询。
 
 全段幂等（``IF NOT EXISTS`` / ``IS DISTINCT FROM``），重复 ``upgrade head`` 无副作用。
+
+**关于普通 ``CREATE INDEX``（非 ``CONCURRENTLY``）的说明（同迁移 0006 / 0065）**：
+本仓迁移在 ``schema_version.upgrade_to_head`` 的单一外层事务里运行，PostgreSQL
+不允许事务内执行 ``CREATE INDEX CONCURRENTLY``。普通建索引在建表期间会持
+``SHARE`` 锁（挡写不挡读）。若在业务高峰期发布且 ``entry`` /
+``bank_statement_row`` / ``sharedcard_row`` 行数较大，运维可在执行
+``alembic upgrade head`` 之前先用 ``psql`` 提前执行同名
+``CREATE INDEX CONCURRENTLY IF NOT EXISTS`` 预建以下索引（零写阻塞），
+随后迁移内的 ``IF NOT EXISTS`` 会直接跳过：
+
+* ``ix_entry_summary_trgm`` ON ``entry USING gin (summary gin_trgm_ops)``
+* ``ix_bank_stmt_row_summary_trgm`` ON ``bank_statement_row USING gin (summary gin_trgm_ops)``
+* ``ix_bank_stmt_row_cp_name_trgm`` ON ``bank_statement_row USING gin (counterparty_name gin_trgm_ops)``
+* ``ix_sharedcard_row_summary_trgm`` ON ``sharedcard_row USING gin (summary gin_trgm_ops)``
+* ``ix_sharedcard_row_cp_name_trgm`` ON ``sharedcard_row USING gin (cp_name gin_trgm_ops)``
 """
 from __future__ import annotations
 

@@ -39,7 +39,7 @@ from typing import Annotated, Any, Optional, Union
 
 from mcp.server.mcpserver import Context
 from pydantic import Field
-from sqlalchemy import Numeric, and_, case, cast, exists, func, or_, select, tuple_
+from sqlalchemy import Numeric, and_, case, cast, exists, func, or_, select
 from sqlalchemy.orm import aliased, selectinload
 
 from app.accounting.vouchers import side_totals
@@ -86,7 +86,6 @@ from app.models import (
     BankStatement,
     BankStatementRow,
     Book,
-    BookYear,
     Entry,
     InvoiceRecord,
     Period,
@@ -179,14 +178,25 @@ def _invoice_abs_amount_expr(column_expr):
 
 
 #: 单次凭证定位走内存轻投影合并 SQL 1/2/3 的上限（绝大多数精准查询远低于此值）。
+#: 未超过此上限时 touched_subjects 按全量命中凭证精确统计；超过时按最近 _VOUCHER_IN_MEMORY_CAP 张采样并显式标注。
 _VOUCHER_IN_MEMORY_CAP = 5000
-#: 超大命中时 ``touched_subjects`` 聚合的最近凭证采样上限，避免数万张凭证做全量窗口聚合。
-_TOUCHED_SAMPLE_CAP = 2000
 
 
 #: 单个检索子句按科目 ID 枚举展开的上限；超过此数说明该词命中大面积父子树（如整栋楼），
 #: 不再把数千个 subject_id 拉回 Python 拼超大 IN(...)，改在 SQL 层按 Subject.full_path 关联匹配。
 _CLAUSE_SUBJECT_ENUM_CAP = 200
+
+
+def _year_date_bounds(year: int) -> Optional[tuple[date, date]]:
+    """将整数年度转为可走日期索引的闭区间；越出 ``datetime.date`` 合法范围（1..9999）返回 ``None``。"""
+    if year < 1 or year > 9999:
+        return None
+    return date(year, 1, 1), date(year, 12, 31)
+
+
+def _clause_can_match_code(clause: SearchClause) -> bool:
+    """科目编码仅含 ASCII 字符；含中文/非 ASCII 的子句不可能命中 Subject.code，省去多余 OR 让 GIN 索引直达 full_path。"""
+    return any(v.isascii() for v in clause.variants)
 
 
 def _search_subjects(
@@ -198,24 +208,30 @@ def _search_subjects(
     year: Optional[int],
     limit: int,
 ) -> tuple[int, list[dict[str, Any]]]:
-    """跨账套查科目：直查持久化列 ``Subject.full_path``（走 ``pg_trgm`` GIN 索引，零递归 CTE）；
-    未指定年度时优先只扫每本账最新科目年度，0 命中再回退历史年度。
+    """跨账套、跨年度查科目：直查持久化列 ``Subject.full_path``（走 ``pg_trgm`` GIN 索引，零递归 CTE）。
+
+    未指定 ``year`` 时按 ``(book_id, code)`` 取每本账每个编码命中的最新年度（``DISTINCT ON``）：
+    既避免同编码历年副本挤满预览，也绝不在多账套下因 A 账最新年命中而静默丢弃 B 账的历史年度命中。
     """
     if not book_ids or not clauses:
         return 0, []
 
     clause_conds = [
-        or_(
-            clause_ilike_expr(Subject.code, c),
-            clause_ilike_expr(Subject.full_path, c),
+        (
+            or_(
+                clause_ilike_expr(Subject.code, c),
+                clause_ilike_expr(Subject.full_path, c),
+            )
+            if _clause_can_match_code(c)
+            else clause_ilike_expr(Subject.full_path, c)
         )
         for c in clauses
     ]
 
-    def _run_sql(scope_cond) -> tuple[int, list[dict[str, Any]]]:
+    if year is not None:
         paired = db.execute(
             select(Subject, func.count().over().label("_total"))
-            .where(scope_cond, *clause_conds)
+            .where(Subject.book_id.in_(book_ids), Subject.year == int(year), *clause_conds)
             .order_by(Subject.year.desc(), Subject.level.asc(), Subject.book_id.asc(), Subject.code.asc())
             .limit(limit)
         ).all()
@@ -241,29 +257,56 @@ def _search_subjects(
             })
         return total, items
 
-    if year is not None:
-        return _run_sql(and_(Subject.book_id.in_(book_ids), Subject.year == int(year)))
-
-    # 未指定年度：从 book_year（每本账每年仅 1 行，几十行量级）取每本账最新年度，
-    # 避免对几万行 subject 做 MAX(year) 聚合；先扫最新年度（结果不重复），0 命中再回退历年。
-    latest_rows = db.execute(
-        select(BookYear.book_id, func.max(BookYear.year))
-        .where(BookYear.book_id.in_(book_ids))
-        .group_by(BookYear.book_id)
+    dedup_subq = (
+        select(
+            Subject.id.label("id"),
+            Subject.book_id.label("book_id"),
+            Subject.year.label("year"),
+            Subject.code.label("code"),
+            Subject.name.label("name"),
+            Subject.full_path.label("full_path"),
+            Subject.category.label("category"),
+            Subject.direction.label("direction"),
+            Subject.is_leaf.label("is_leaf"),
+            Subject.active.label("active"),
+            Subject.level.label("level"),
+        )
+        .distinct(Subject.book_id, Subject.code)
+        .where(Subject.book_id.in_(book_ids), *clause_conds)
+        .order_by(Subject.book_id.asc(), Subject.code.asc(), Subject.year.desc())
+        .subquery("gs_subj_latest")
+    )
+    rows = db.execute(
+        select(dedup_subq, func.count().over().label("_total"))
+        .order_by(
+            dedup_subq.c.year.desc(),
+            dedup_subq.c.level.asc(),
+            dedup_subq.c.book_id.asc(),
+            dedup_subq.c.code.asc(),
+        )
+        .limit(limit)
     ).all()
-    latest_pairs = [(int(bid), int(yr)) for bid, yr in latest_rows if yr is not None]
-    if latest_pairs:
-        total, items = _run_sql(tuple_(Subject.book_id, Subject.year).in_(latest_pairs))
-        if total > 0:
-            return total, items
-
-    # 最新年度 0 命中时，回退查全部历史年度（仍直查持久化列 Subject.full_path + pg_trgm 索引）。
-    return _run_sql(Subject.book_id.in_(book_ids))
-
-
-def _clause_can_match_code(clause: SearchClause) -> bool:
-    """科目编码仅含 ASCII 字符；含中文/非 ASCII 的子句不可能命中 Subject.code，省去多余 OR 让 GIN 索引直达 full_path。"""
-    return any(v.isascii() for v in clause.variants)
+    if not rows:
+        return 0, []
+    total = int(rows[0]._total or 0)
+    items = []
+    for r in rows:
+        b = book_map.get(r.book_id)
+        items.append({
+            "book_id": r.book_id,
+            "book_name": b.name if b else "",
+            "subject_id": r.id,
+            "year": r.year,
+            "code": r.code,
+            "name": r.name,
+            "path": r.full_path or r.name or "",
+            "category": r.category,
+            "category_name": CATEGORY_CN.get(r.category or "", r.category),
+            "direction": r.direction,
+            "is_leaf": bool(r.is_leaf),
+            "active": bool(r.active),
+        })
+    return total, items
 
 
 def _resolve_single_clause_subject_ids(
@@ -386,9 +429,9 @@ def _search_vouchers_global(
     explicit_hi: Optional[Decimal],
     auto_amount: Optional[Decimal],
     limit: int,
-) -> tuple[int, list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+) -> tuple[int, list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], Optional[int]]:
     if not book_ids:
-        return 0, [], [], []
+        return 0, [], [], [], None
 
     conds = [Voucher.book_id.in_(book_ids)]
     if year is not None:
@@ -448,7 +491,7 @@ def _search_vouchers_global(
 
             cand_vids = sorted({int(x) for x in v_direct} | {int(x) for x in e_direct})
             if not cand_vids:
-                return 0, [], [], []
+                return 0, [], [], [], None
             if len(cand_vids) <= _VOUCHER_IN_MEMORY_CAP:
                 conds.append(Voucher.id.in_(cand_vids))
                 narrowed_idx = cand_idx
@@ -506,7 +549,7 @@ def _search_vouchers_global(
     ).all()
 
     if not matched_proj:
-        return 0, [], [], []
+        return 0, [], [], [], None
 
     overflowed = len(matched_proj) > _VOUCHER_IN_MEMORY_CAP
     if overflowed:
@@ -580,8 +623,14 @@ def _search_vouchers_global(
 
     # 聚合命中分录最常落脚的末级科目：直接用已命中的 voucher_id 集合走 ix_entry_voucher 索引，
     # 不再重跑整套 *conds 子查询，也不再 join voucher / period（年度直接取 Subject.year）。
+    # 未溢出（≤ _VOUCHER_IN_MEMORY_CAP）时按全量命中凭证精确统计；仅真正溢出时按最新窗口采样并显式透出口径。
     touched_subjects: list[dict[str, Any]] = []
-    sample_vids = [int(row[0]) for row in matched_proj[:_TOUCHED_SAMPLE_CAP]]
+    if overflowed:
+        sample_vids = [int(row[0]) for row in matched_proj[:_VOUCHER_IN_MEMORY_CAP]]
+        touched_sample_count: Optional[int] = len(sample_vids) if total > len(sample_vids) else None
+    else:
+        sample_vids = [int(row[0]) for row in matched_proj]
+        touched_sample_count = None
     has_explicit_amt = explicit_lo is not None or explicit_hi is not None
     amt_conds: list[Any] = []
     if explicit_lo is not None:
@@ -774,7 +823,7 @@ def _search_vouchers_global(
             "total_debit": money_str(debit),
             "entry_count": len(entries),
         })
-    return total, book_hits, previews, touched_subjects
+    return total, book_hits, previews, touched_subjects, touched_sample_count
 
 
 def _visible_shared_cards(tc, target_book_ids: set[int], *, filter_by_books: bool) -> list[dict]:
@@ -921,12 +970,14 @@ def _search_bank_global(
     total_bank = 0
     hits: list[dict[str, Any]] = []
 
-    if book_ids:
+    year_bounds = _year_date_bounds(int(year)) if year is not None else None
+    year_out_of_range = (year is not None and year_bounds is None)
+
+    if book_ids and not year_out_of_range:
         b_conds = [BankStatementRow.book_id.in_(book_ids)]
-        if year is not None:
-            yr_i = int(year)
-            b_conds.append(BankStatementRow.tx_date >= date(yr_i, 1, 1))
-            b_conds.append(BankStatementRow.tx_date <= date(yr_i, 12, 31))
+        if year_bounds is not None:
+            b_conds.append(BankStatementRow.tx_date >= year_bounds[0])
+            b_conds.append(BankStatementRow.tx_date <= year_bounds[1])
         if date_from is not None:
             b_conds.append(BankStatementRow.tx_date >= date_from)
         if date_to is not None:
@@ -998,17 +1049,16 @@ def _search_bank_global(
 
     # 3) 共享卡银行流水检索（严格按本次扫描的 book_ids 收窄，绝不越界返回范围外/归档/无权账套的流水行）
     visible_card_map = {int(item["card"]["id"]): item["card"] for item in visible_cards}
-    if visible_card_map and book_ids:
+    if visible_card_map and book_ids and not year_out_of_range:
         cids = sorted(visible_card_map.keys())
         sc_conds = [
             SharedCardStmt.card_id.in_(cids),
             SharedCardStmt.book_id.in_(book_ids),
             SharedCardRow.book_id.in_(book_ids),
         ]
-        if year is not None:
-            yr_i = int(year)
-            sc_conds.append(SharedCardRow.tx_date >= date(yr_i, 1, 1))
-            sc_conds.append(SharedCardRow.tx_date <= date(yr_i, 12, 31))
+        if year_bounds is not None:
+            sc_conds.append(SharedCardRow.tx_date >= year_bounds[0])
+            sc_conds.append(SharedCardRow.tx_date <= year_bounds[1])
         if date_from is not None:
             sc_conds.append(SharedCardRow.tx_date >= date_from)
         if date_to is not None:
@@ -1094,9 +1144,11 @@ def _search_invoices_global(
 
     conds = [InvoiceRecord.book_id.in_(book_ids)]
     if year is not None:
-        yr_i = int(year)
-        conds.append(InvoiceRecord.issue_date >= date(yr_i, 1, 1))
-        conds.append(InvoiceRecord.issue_date <= date(yr_i, 12, 31))
+        year_bounds = _year_date_bounds(int(year))
+        if year_bounds is None:
+            return 0, []
+        conds.append(InvoiceRecord.issue_date >= year_bounds[0])
+        conds.append(InvoiceRecord.issue_date <= year_bounds[1])
     if date_from is not None:
         conds.append(InvoiceRecord.issue_date >= date_from)
     if date_to is not None:
@@ -1380,7 +1432,7 @@ def global_search(
         if "subjects" in active_scopes else (0, [])
     )
 
-    voucher_total, book_hits_out, vouchers_out, touched_subjects_out = (
+    voucher_total, book_hits_out, vouchers_out, touched_subjects_out, touched_sample_count = (
         _search_vouchers_global(
             db, target_book_ids, book_map, clauses,
             year=year, date_from=d_from, date_to=d_to,
@@ -1389,8 +1441,14 @@ def global_search(
             auto_amount=abs(auto_amount) if auto_amount is not None else None,
             limit=eff_limit,
         )
-        if "vouchers" in active_scopes else (0, [], [], [])
+        if "vouchers" in active_scopes else (0, [], [], [], None)
     )
+    if touched_sample_count is not None:
+        notes.append(
+            f"命中凭证共 {voucher_total} 张，touched_subjects 仅基于最新 {touched_sample_count} 张"
+            "命中凭证采样统计（非全量精确计数，更早年份出现的科目可能未计入）；"
+            "如需精确全量分布，请加 year / 日期范围或更窄关键词收敛。"
+        )
 
     fund_sources_out, bank_total, bank_hits_out = (
         _search_bank_global(
@@ -1443,9 +1501,14 @@ def global_search(
     non_cash_touched = [ts for ts in touched_subjects_out if not is_cash_code(ts["code"])]
     if non_cash_touched:
         ts0 = non_cash_touched[0]
+        hit_desc = (
+            f"在最新 {touched_sample_count} 张采样凭证中命中 {ts0['hit_entries']} 条分录"
+            if touched_sample_count is not None
+            else f"命中 {ts0['hit_entries']} 条分录"
+        )
         next_steps.append(
             f"命中分录最常落脚在科目「{ts0['code']} {ts0['path']}」（book_id={ts0['book_id']}, {ts0['year']} 年，"
-            f"subject_id={ts0['subject_id']}，命中 {ts0['hit_entries']} 条分录），"
+            f"subject_id={ts0['subject_id']}，{hit_desc}），"
             f"可调用 get_account_ledger_line(book_id={ts0['book_id']}, subject_code='{ts0['code']}', "
             "from_period_code='earliest') 查看完整明细账或加 keyword 按摘要拆户。")
     if subjects_out:

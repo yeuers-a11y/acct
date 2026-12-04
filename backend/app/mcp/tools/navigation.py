@@ -37,6 +37,7 @@ from app.accounting.initialization import init_states
 from app.accounting.periods import current_accounting_year
 from app.accounting.years import subjects_of
 from app.api.books import _years_of
+from app.core.config import settings
 from app.core.db import SessionLocal
 from app.core.deps import is_read_only, normalize_role
 from app.mcp.auth import accessible_books, is_readonly_all_books, require_write_capability
@@ -78,7 +79,7 @@ from app.mcp.tools.base import (
     require_book,
     require_book_access,
 )
-from app.models import Book, Period, ReportTemplate, Subject, SysUser, Voucher
+from app.models import Book, Period, ReportTemplate, Subject, SysUser, UserBook, Voucher
 
 #: 方向的中文别名。agent 有时给「借方」「贷方」，收下它们比回一句
 #: 「参数不合法」有用 —— 它要的只是把那一边筛出来。
@@ -997,9 +998,14 @@ def update_book_notes(
     """由 AI 维护账套的长期口径备忘（直接落库，不动账务数字）。"""
     tc = current_tool_context(ctx)
 
+    # 紧急停写总开关：与 modify_report / sharedcard / 提案共用同一道总闸。
+    if settings.mcp_proposals_kill_switch:
+        raise McpForbiddenError("MCP 写入已被紧急关闭（总开关已打开），现在不能维护账套口径备忘")
+
     target_book_id = int(book_id)
     target_user_id = tc.principal.user_id
-    # 先归还只读会话，再在独立写事务内完成权限复核、行锁与更新，消除跨会话 TOCTOU 与并发覆盖竞态。
+    # 先归还只读会话，再在独立写事务内完成权限锁定（sys_user_book FOR SHARE）与
+    # book 行锁（FOR UPDATE），锁序固定为 sys_user_book → book。
     tc.release_db()
 
     write_db = SessionLocal()
@@ -1007,12 +1013,25 @@ def update_book_notes(
         _apply_statement_timeout(write_db)
         require_write_capability(write_db, tc.principal, subject="维护账套口径备忘")
         link = require_book_access(write_db, tc.principal, target_book_id)
+        if getattr(link, "id", None) is not None:
+            # 锁住授权行（FOR SHARE）直至提交，防止提交窗口内并发降权/撤权/归档穿透。
+            locked_link = write_db.scalar(
+                select(UserBook)
+                .where(
+                    UserBook.user_id == target_user_id,
+                    UserBook.book_id == target_book_id,
+                )
+                .with_for_update(read=True)
+            )
+            if locked_link is None:
+                raise McpForbiddenError("没有该账套的访问权限")
+            link = locked_link
         if getattr(link, "archived", False):
             raise McpForbiddenError("该账套已收起归档，不能修改口径备忘")
-        user_row = write_db.get(SysUser, target_user_id)
-        is_admin = bool(user_row is not None and user_row.is_admin)
         role_norm = normalize_role(link.role if link is not None else None)
-        if not is_admin and is_read_only(role_norm):
+        # 与 HTTP 侧 core/deps.py::require_write 保持同一口径：按账套角色白名单判定，
+        # 不给 is_admin 绕过 VIEWER 的例外。
+        if is_read_only(role_norm):
             if role_norm == "VIEWER":
                 raise McpForbiddenError("只读成员（VIEWER）不能修改账套口径备忘")
             raise McpForbiddenError(
@@ -1024,6 +1043,7 @@ def update_book_notes(
                 f"accounting_notes 最多 {_MAX_BOOK_NOTES_LEN} 字，当前收到 {len(cleaned)} 字；请精简为长期口径要点。")
         want_prev = expected_previous.strip() if expected_previous is not None else None
 
+        user_row = write_db.get(SysUser, target_user_id)
         book_row = write_db.scalar(
             select(Book).where(Book.id == target_book_id).with_for_update()
         )

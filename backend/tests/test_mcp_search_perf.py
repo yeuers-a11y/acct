@@ -232,13 +232,38 @@ def test_global_search_科目最新年优先与历史年回退_及凭证溢出�
     assert gs_cur["subject_total"] == 1
     assert gs_cur["subjects"][0]["year"] == 2026
 
-    # 2) 仅 2025 存在的老科目：最新年 0 命中后自动回退历史年度，依然能搜到
+    # 2) 仅 2025 存在的老科目：依然能搜到
     gs_hist = call_tool("global_search", principal, query="二零二五独有老科目", book_id=b.id, scopes=["subjects"])
     assert gs_hist["subject_total"] == 1
     assert gs_hist["subjects"][0]["year"] == 2025
     assert gs_hist["subjects"][0]["code"] == "220297"
 
-    # 3) 凭证单次投影 vs 溢出回退分支结果逐字一致
+    # 2.5) 多账套跨年度回归：A 账 2026 有同名科目、B 账仅 2025 有（2026 已删）时，
+    #      不传 book_id 与 year 必须同时返回 A(2026) 与 B(2025)，绝不因 A 命中而静默丢弃 B！
+    b2 = _make_book(db, admin_user, start_year=2025)
+    s_b2_25 = db.scalar(
+        select(Subject).where(Subject.book_id == b2.id, Subject.year == 2025, Subject.code == "2202")
+    )
+    _add_child(db, book_id=b2.id, year=2025, parent=s_b2_25, code="220288", name="跨年共用押金户", is_leaf=True)
+    db.commit()
+    ensure_periods(db, b2, 2026)
+    copy_chart(db, b2.id, 2025, 2026)
+    db.flush()
+    s_b2_del = db.scalar(
+        select(Subject).where(Subject.book_id == b2.id, Subject.year == 2026, Subject.code == "220288")
+    )
+    if s_b2_del is not None:
+        db.delete(s_b2_del)
+    db.commit()
+
+    gs_multi = call_tool("global_search", principal, query="跨年共用押金户", scopes=["subjects"])
+    multi_pairs = {(s["book_id"], s["year"]) for s in gs_multi["subjects"]}
+    assert (b.id, 2026) in multi_pairs
+    assert (b2.id, 2025) in multi_pairs
+    assert (b.id, 2025) not in multi_pairs  # A 账 2025 副本已被 (book_id, code) 去重
+
+    # 3) 凭证单次投影 vs 溢出采样分支：voucher_total / book_hits / vouchers 逐字一致，
+    #    且溢出采样时在 notes 与 next_steps 显式标注采样口径（绝不把采样数伪装成精确值）
     make_v = build_voucher_factory(db, b, admin_user)
     make_v("2025-06-01", dr=[("1001", "100.00", "溢出校验单A")], cr=[("220288", "100.00", "溢出校验单A")], posted=True)
     make_v("2026-03-01", dr=[("1001", "200.00", "溢出校验单B")], cr=[("220288", "200.00", "溢出校验单B")], posted=True)
@@ -246,13 +271,15 @@ def test_global_search_科目最新年优先与历史年回退_及凭证溢出�
     normal = call_tool("global_search", principal, query="溢出校验单", book_id=b.id, scopes=["vouchers"])
     assert normal["voucher_total"] == 2
     assert len(normal["book_hits"]) == 2
+    assert not any("采样统计" in n for n in normal["notes"])
 
     monkeypatch.setattr(search_mod, "_VOUCHER_IN_MEMORY_CAP", 1)
     overflow = call_tool("global_search", principal, query="溢出校验单", book_id=b.id, scopes=["vouchers"])
     assert overflow["voucher_total"] == normal["voucher_total"]
     assert overflow["book_hits"] == normal["book_hits"]
     assert [v["voucher_id"] for v in overflow["vouchers"]] == [v["voucher_id"] for v in normal["vouchers"]]
-    assert overflow["touched_subjects"] == normal["touched_subjects"]
+    assert any("采样统计" in n for n in overflow["notes"])
+    assert any("采样凭证中命中" in s for s in overflow["next_steps"])
     monkeypatch.undo()
 
     # 3.5) 宽科目子句超过 _CLAUSE_SUBJECT_ENUM_CAP 时，走主键关联 Subject.full_path 路径与常规路径完全等价
@@ -281,6 +308,16 @@ def test_global_search_科目最新年优先与历史年回退_及凭证溢出�
     assert not any("extract(year" in q.lower() for q in sqls), (
         f"按 year 过滤仍在使用破坏索引的 EXTRACT(year)：{[q for q in sqls if 'extract(year' in q.lower()]}"
     )
+
+    # 5) 越界 year（如 20261 或 0）应平滑返回空结果，不应因 date() 抛 ValueError 变 400
+    for bad_year in (20261, 0):
+        res_oob = call_tool(
+            "global_search", principal,
+            query="溢出校验单", book_id=b.id, year=bad_year,
+        )
+        assert res_oob["voucher_total"] == 0
+        assert res_oob["bank_total"] == 0
+        assert res_oob["invoice_total"] == 0
 
 
 def test_migration_0072_降级并重升回填完整():

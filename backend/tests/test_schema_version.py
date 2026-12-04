@@ -527,6 +527,9 @@ def test_会计护栏触发器确实装上了(db):
         # 科目：编码/类别不可变、is_leaf 自洽（被改行两个方向 + 父节点侧延迟校验，P2-04）
         "trg_subject_guard", "trg_subject_leaf_guard",
         "trg_subject_leaf_parent_guard",
+        # 科目完整路径冗余列（迁移 0072）：本行改名/换父级时重算自身，
+        # 父级改名时级联刷新整棵子树 —— 两个方向缺一个 full_path 就会悄悄过期
+        "trg_subject_full_path_sync", "trg_subject_full_path_cascade",
         # 期初只读
         "trg_opening_guard",
         # 触发器改写行时也刷新 updated_at（P2-09）
