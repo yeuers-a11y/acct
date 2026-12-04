@@ -12,6 +12,105 @@
 
 ---
 
+## 2026-12-04 · 生产机 43.138.178.174（税务申报比对：申报表与账面并排算差）`8904de5`
+
+**上的是什么**：宿主整包，HEAD `8904de5f16ae`（线上被替换的那一版是
+`467e1117e5ba`）。3 个提交、25 个文件、+2980/−14：
+
+| 提交 | 内容 |
+| --- | --- |
+| `5a2891c` | feat(税务申报比对)：新增「税务申报比对」——申报表与账面并排算差，申报表之间也查 |
+| `83bfe9a` | test(MCP)：补强「查询专用账号」的三条用例——按 book_id 读的工具也得放行 |
+| `8904de5` | test(前端)：同步「税务申报比对」入侧栏后的三条断言——它不设逐人授权 |
+
+后端新增 `app/taxdecl/`（解析 / 口径 / 比对 / 存储 / 接口七件套）与迁移
+`0070_tax_declaration`；前端新增 `views/tax/TaxDeclarationView.vue` 与
+`api/taxdecl.js`，侧栏挂在「拓展功能」下。
+
+**这一趟要解决的事**：把报给税局的增值税表、所得税表与账上的数并排摆出来，
+差多少写多少 —— 只出数、不下结论（自动调账一旦算错，错的是账本身）。
+口径与实现见 `docs/税务申报比对方案_20261203.md`。
+
+### 发布前先修了一条：前端测试是红的
+
+`5a2891c` 把「税务申报比对」放进「拓展功能」且**不写** `requires`
+（它是这本账的底稿，有账套权限就能看；后端走的也是 `get_my_book`，
+不是逐功能授权）。但 `nav_extensions.test.mjs` 的三条旧断言没有同步：
+模块不再整体隐藏、授权过滤后多出 `taxdecl` 一项、模块内多出第三项 ——
+**发布前跑前端用例时直接红 3 条**。
+
+修法是**改断言，不改 `nav.js` 的行为**（产品契约照 `5a2891c` 的设计走）：
+`8904de5` 把三条断言改成新契约 —— 没授权的人看不到共享卡与周期记账，
+但能看到税务申报比对。**这一条要记一笔**：功能提交顺手改了导航结构、
+却没跑前端用例，红灯是在发布前的闸门上亮起来的，不是上线之后。
+
+### 闸门
+
+| 闸门 | 结果 | 说明 |
+| --- | --- | --- |
+| 后端全量 pytest | **4836 passed / 25 skipped / 0 failed** | `-o addopts="" -n 2 -p no:randomly`，670.97 秒 |
+| 前端 `node --test tests/*.test.mjs` | **350 passed / 0 failed** | 首轮 3 failed（见上），修断言后全绿 |
+| 前端 `VITE_BASE=https://cdn.xins.live/ pnpm run build` | **通过** | 入口 `index-eBC8u1OT.js`，brotli 预压缩 175 个文件（2476 KB → 715 KB） |
+| 文档四闸（regroup / toc / refs / refs 单测） | **通过** | `ARCHITECTURE.md` 重建后逐字未变 |
+| `deploy/tests/test_deploy.sh` 沙箱演练 | **通过 365 / 失败 0** | |
+| 迁移链自洽（CI `build-artifacts` 那道，**本地补跑**） | **通过** | 空库 `alembic upgrade head` → `0070_tax_declaration (head)` |
+| `tools/check-artifact-clean.py` | **通过**（后端 423 / deploy 48 / 前端 357 个成员） | 无 AppleDouble / `.DS_Store` |
+| `sha256sum --check` | 本地 3 个 OK；目标机再校验 3 个 OK | |
+| **GitHub Actions** | **没跑** | 产物在本地出（`dist-artifacts/release-8904de5f16ae/`），GitHub 只做备份存档 |
+| `docker` 那一轮 | **没跑** | 离线环境装不了依赖，与本轮改动无关 |
+
+### 投放与发布
+
+产物本地出（`dist-artifacts/release-8904de5f16ae/`，`COPYFILE_DISABLE=1`），
+五个文件投放 `/root/cwq-release-8904de5f16ae/artifact/`，发布脚本从产物里取
+（`tar -xzf cwq-deploy-8904de5f16ae.tar.gz -C /root/cwq-release-8904de5f16ae/`）。
+四个参数一次给全（`APP_DIR` / `BACKUP_DIR` / `ARTIFACT_DIR` /
+`CWQ_DEPLOY_ALLOW_NONSTANDARD_APP_DIR=1`），`setsid` 脱离 SSH 会话。
+
+| 时刻 | 事件 |
+| --- | --- |
+| 14:11:48 | 发布起跑；目标机授权标记 `43.138.178.174` ✅；产物校验和通过，版本 `8904de5f16ae` |
+| 14:11:49 | 备份当前版本到 `.releases/20261204-141149` |
+| 14:11:59 | 数据库已备份（`database-before-migration.sql`，265656 行，非空） |
+| 14:12:03 | schema `0069_readonly_all_books` → **`0070_tax_declaration (head)`** |
+| 14:12:04 | 启动预检通过；socket 判定四项全过；代码切到 `8904de5f16ae` |
+| 14:12:05 | 静态资源上传 OSS 176 个（跳过 75 个已存在的）；边缘校正 176 个带 ACAO、0 异常 |
+| 14:12:24 | 前端 `dist -> releases/dist-8904de5f16ae-20261204-141149` |
+| 14:12:28 | `/api/health` 应答；前端在服务且线上跑的就是这一版 |
+| 14:12:31 | 发布后体检全过；**发布完成（退出码 0）**，全程约 43 秒 |
+
+日志 `/root/deploy-8904de5f16ae.log`，退出码 `/root/deploy-8904de5f16ae.exit`（= **0**）。
+
+### 发布后核验（生产，只读）
+
+| 检查 | 结果 |
+| --- | --- |
+| `runtime-config.js` 的 `version` | `8904de5f16ae`（`apiBase=/api`、`assetBase=https://cdn.xins.live/`） |
+| `systemctl is-active cwq-api` / `NRestarts` | `active` / **0** |
+| `curl -fsS http://127.0.0.1:8000/api/health` | `{"ok":true,"service":"cwq-accounting","env":"prod"}` |
+| schema | `0070_tax_declaration (head)` |
+| `tax_declaration` 表 | **已建**（`book_id` / `form` / `year` / `quarter` / `stored_name` … 全在） |
+| 入口 `index-eBC8u1OT.js`（CDN） | **sha256 与本地构建一致**（`9d1c52cd…`），`200`、340,563 字节 |
+| `POST /api/mcp` | `401`（到达源站） |
+| `GET /api/taxdecl/declarations` | `401`（未登录被拦，说明新路由已挂上） |
+
+**没做的核验**：没有在生产页面上用浏览器登录点一遍「税务申报比对」
+（上传 → 解析 → 比对 → 导出这条链路的**真实样本**没有在生产上跑过）——
+本轮只用测试库验过解析与比对。替代证据是**字节一致性** ——
+线上入口 chunk 与本地跑过 350 条前端用例的那份构建逐字节相同。
+
+### 已知问题 / 待办
+
+1. **已打开着的浏览器窗口要刷新一次** —— 旧 chunk 会 404。
+2. **税务申报比对在生产上还没有真实样本**：申报表解析在测试库验过
+   （47 份样本零警告），生产上的第一条真实申报表还没走通。
+3. **GitHub Actions 仍未跑成**（账户付费额度），闸门全部在本地补跑；
+   `docker` 那一轮依旧没跑。
+4. 既有的间歇失败 `test_scheduler.py::test_claim_lease_retry_reuses_same_occurrence`
+   仍在账上，与本轮无关。
+
+---
+
 ## 2026-12-02 · 生产机 43.138.178.174（MCP：查询专用只读账号——看得见全部账套、只能读）`467e1117e5ba`
 
 **上的是什么**：宿主整包，HEAD `467e1117e5ba`（线上被替换的那一版是
