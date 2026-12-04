@@ -228,13 +228,25 @@ def _migrate_book(db, book) -> None:
     # 只取**还没归位**的（year IS NULL）—— 不是「这个账套的全部科目」。
     # 上一次跑剩下的半截（year 一半有值一半没值）时，已经归位的那半
     # 不该再被搬一次。
-    originals = list(db.scalars(
-        select(Subject).where(
-            Subject.book_id == book.id, Subject.year.is_(None))
-        .order_by(Subject.level, Subject.code)
+    # 同样显式列举 0032 这一刻存在的列，不走整表 ``select(Subject)``，避免之后迁移
+    # 新增的列（如 0072 的 ``full_path``）在重放迁移链时触发 UndefinedColumn。
+    sc = Subject.__table__.c
+    originals = list(db.execute(
+        select(
+            sc.id, sc.code, sc.name, sc.category, sc.direction,
+            sc.parent_id, sc.level, sc.is_leaf, sc.carry_forward,
+            sc.qty_calc, sc.aux_calc, sc.fx_calc, sc.sort_no,
+            sc.active, sc.ext_attrs,
+        ).where(
+            sc.book_id == book.id, sc.year.is_(None))
+        .order_by(sc.level, sc.code)
     ).all())
-    for s in originals:
-        s.year = anchor
+    if originals:
+        db.execute(
+            update(Subject.__table__)
+            .where(sc.id.in_([s.id for s in originals]))
+            .values(year=anchor)
+        )
     db.flush()
 
     # ---- 4. 其余年度克隆一份 ----
@@ -259,31 +271,49 @@ def _clone_chart(db, book, originals, year: int) -> None:
         return
     by_id = {s.id: s for s in originals}
     # 按级次从浅到深建：父级必须先有 id，子级才能指过去。
-    created: dict[str, Subject] = {}
+    # 用原生 SQL 显式点名 0032 存在的列，避免 Subject.__table__ 的 Python default 列
+    # （如 0072 新增的 full_path）在重放迁移链时被 SQLAlchemy 自动塞进 INSERT。
+    import json
+
+    sc = Subject.__table__.c
+    created_ids: dict[str, int] = {}
     for level in range(1, max(s.level for s in originals) + 1):
         for src in originals:
             if src.level != level:
                 continue
-            new = Subject(
-                book_id=book.id,
-                year=year,
-                code=src.code,
-                name=src.name,
-                category=src.category,
-                direction=src.direction,
-                parent_id=None,
-                level=src.level,
-                is_leaf=src.is_leaf,
-                carry_forward=src.carry_forward,
-                qty_calc=src.qty_calc,
-                aux_calc=src.aux_calc,
-                fx_calc=src.fx_calc,
-                sort_no=src.sort_no,
-                active=src.active,
-                ext_attrs=dict(src.ext_attrs or {}),
+            new_id = db.scalar(
+                text("""
+                    INSERT INTO subject (
+                        book_id, year, code, name, category, direction,
+                        parent_id, level, is_leaf, carry_forward,
+                        qty_calc, aux_calc, fx_calc, sort_no, active,
+                        ext_attrs, created_at, updated_at
+                    ) VALUES (
+                        :book_id, :year, :code, :name, :category, :direction,
+                        NULL, :level, :is_leaf, :carry_forward,
+                        :qty_calc, :aux_calc, :fx_calc, :sort_no, :active,
+                        CAST(:ext_attrs AS jsonb), now(), now()
+                    ) RETURNING id
+                """),
+                {
+                    "book_id": book.id,
+                    "year": year,
+                    "code": src.code,
+                    "name": src.name,
+                    "category": src.category,
+                    "direction": src.direction,
+                    "level": src.level,
+                    "is_leaf": src.is_leaf,
+                    "carry_forward": src.carry_forward,
+                    "qty_calc": src.qty_calc,
+                    "aux_calc": src.aux_calc,
+                    "fx_calc": src.fx_calc,
+                    "sort_no": src.sort_no,
+                    "active": src.active,
+                    "ext_attrs": json.dumps(dict(src.ext_attrs or {}), ensure_ascii=False),
+                },
             )
-            db.add(new)
-            created[src.code] = new
+            created_ids[src.code] = int(new_id)
         db.flush()
         for src in originals:
             if src.level != level or not src.parent_id:
@@ -291,7 +321,11 @@ def _clone_chart(db, book, originals, year: int) -> None:
             parent_src = by_id.get(src.parent_id)
             if parent_src is None:
                 continue
-            created[src.code].parent_id = created[parent_src.code].id
+            db.execute(
+                update(Subject.__table__)
+                .where(sc.id == created_ids[src.code])
+                .values(parent_id=created_ids[parent_src.code])
+            )
         db.flush()
 
     # ---- 重指该年度的分录 ----
@@ -320,12 +354,12 @@ def _clone_chart(db, book, originals, year: int) -> None:
         try:
             for entry_id, subject_id in rows:
                 src = by_id.get(subject_id)
-                hit = created.get(src.code) if src is not None else None
-                if hit is None:
+                hit_id = created_ids.get(src.code) if src is not None else None
+                if hit_id is None:
                     continue
                 db.execute(
                     text("UPDATE entry SET subject_id = :sid WHERE id = :eid"),
-                    {"sid": hit.id, "eid": entry_id},
+                    {"sid": hit_id, "eid": entry_id},
                 )
             db.flush()
             # 结算挂起的延迟事件：余额校验是「延迟到提交时才判」的，
@@ -358,8 +392,8 @@ def _clone_chart(db, book, originals, year: int) -> None:
     ).all()
     for opening_id, period_id, subject_id, amount, created_at in opening_rows:
         src = by_id.get(subject_id)
-        hit = created.get(src.code) if src is not None else None
-        if hit is None:
+        hit_id = created_ids.get(src.code) if src is not None else None
+        if hit_id is None:
             # 编码对不上（不该发生：克隆是整张表照搬的）——
             # 保留原样，绝不静默丢掉一条有金额的期初。
             continue
@@ -371,7 +405,7 @@ def _clone_chart(db, book, originals, year: int) -> None:
                     (book_id, period_id, subject_id, amount, created_at, updated_at)
                 VALUES (:b, :p, :s, :a, :c, now())
             """),
-            {"b": book.id, "p": period_id, "s": hit.id,
+            {"b": book.id, "p": period_id, "s": hit_id,
              "a": amount, "c": created_at},
         )
     db.flush()
@@ -444,14 +478,14 @@ def _carry_openings(db, book, years) -> None:
     用**引擎**算，而不是自己写一套求和：引擎是全系统唯一的算账逻辑
     （铁律 2），它算出来的数与旧模型逐分一致 —— 旧模型也是它算的。
     """
-    from app.accounting.years import subjects_of
     from app.ledger.engine import LedgerEngine
-    from app.models import Period, PeriodOpening
+    from app.models import Period, PeriodOpening, Subject
 
     ordered = sorted(int(y) for y in years)
     if len(ordered) < 2:
         return
 
+    sc = Subject.__table__.c
     for idx, year in enumerate(ordered):
         if idx == 0:
             continue
@@ -474,8 +508,15 @@ def _carry_openings(db, book, years) -> None:
         )
         if prev_last is None:
             continue
-        src_subjects = subjects_of(db, book.id, prev_year)
-        dst_subjects = {s.code: s for s in subjects_of(db, book.id, year)}
+        src_subjects = list(db.execute(
+            select(sc.id, sc.code).where(sc.book_id == book.id, sc.year == prev_year)
+            .order_by(sc.code)
+        ).all())
+        dst_subjects = {
+            row.code: row for row in db.execute(
+                select(sc.id, sc.code).where(sc.book_id == book.id, sc.year == year)
+            ).all()
+        }
         if not src_subjects or not dst_subjects:
             continue
         # 引擎是**只读**的：写完快照要另起一个实例，否则拿到的是写前的数。

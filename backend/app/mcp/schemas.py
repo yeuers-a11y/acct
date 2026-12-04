@@ -1504,14 +1504,15 @@ class SharedCardLedgerRow(_Row):
     counterparty_subjects: Optional[list[str]] = Field(
         default=None,
         description="include_counterparty=true 时提供：对侧科目（编码+完整路径）预览")
-    is_compound_voucher: Optional[bool] = Field(
+    counterparty_cash_ambiguous: Optional[bool] = Field(
         default=None,
-        description="include_counterparty=true 时提供：是否多借多贷复合凭证且对侧同时含现金与非现金科目")
+        description="include_counterparty=true 时提供：是否多借多贷复合凭证且对侧同时含现金与非现金科目"
+                    "（为 true 时 counterparty_cash 按整张凭证判定，请结合分录摘要核实实际收付款）")
 
     @model_serializer(mode="wrap")
     def _omit_optional_counterparty(self, handler):
         data = handler(self)
-        for key in ("counterparty_cash", "counterparty_subjects", "is_compound_voucher"):
+        for key in ("counterparty_cash", "counterparty_subjects", "counterparty_cash_ambiguous"):
             if data.get(key) is None:
                 data.pop(key, None)
         return data

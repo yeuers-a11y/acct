@@ -70,6 +70,9 @@ class Subject(Base, TimestampMixin):
     year: Mapped[int] = mapped_column(Integer, nullable=False)
     code: Mapped[str] = mapped_column(String(32), nullable=False)
     name: Mapped[str] = mapped_column(String(128), nullable=False)
+    # 完整层级路径（如「应付账款押金 › 云座2号 › 7层 › 712」），由数据库触发器自动维护，
+    # 供全路径检索与展示直接读取，无需每次递归拼树（迁移 0072）。
+    full_path: Mapped[str] = mapped_column(Text, default="", server_default="", nullable=False)
     parent_id: Mapped[Optional[int]] = mapped_column(ForeignKey("subject.id"))
     level: Mapped[int] = mapped_column(SmallInteger, default=1, nullable=False)
     # ASSET 资产 / LIABILITY 负债 / EQUITY 所有者权益 / COST 成本 / PROFIT 损益

@@ -1019,6 +1019,7 @@ def test_head_是本文件认识的那一版():
         "0069_readonly_all_books",            # 全局只读查询账号：sys_user.is_readonly_all_books
         "0070_tax_declaration",               # 税务申报比对：tax_declaration 存档表
         "0071_book_accounting_notes",         # 账套口径备忘：book.accounting_notes（MCP 透出账套专属口径）
+        "0072_subject_full_path_trgm",        # 科目全路径冗余列 + 双向同步触发器 + pg_trgm GIN 检索索引
     }, (
         f"head 变成了 {head_revision()!r} —— 迁移链是不是被改动了？"
         "（新增 revision 的话，把新 head 登记进上面那个集合）")

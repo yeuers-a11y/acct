@@ -6,7 +6,7 @@
 3. ``global_search``：摘要命中分录回传所挂科目（含 ``path``）与 ``touched_subjects[]``、混合标识拆分（``2#712`` / ``2#712黄晓楠`` / ``712黄晓楠``）及防误拆保护、0 命中退避建议；
 4. ``get_account_ledger_line``：非现金科目不再误报银行侧空 note、``from_period_code="earliest"``、``keyword`` 按摘要拆户 + ``filtered_summary`` 双口径汇总、``include_counterparty=true``；
 5. ``search_vouchers``：复合凭证 ``counterparty_cash_ambiguous`` 提示与 ``subject_path``；
-6. ``Book.accounting_notes``：迁移列 + API CRUD + MCP ``list_books`` / ``accounting_context`` / ``global_search`` 主动透出。
+6. ``Book.accounting_notes``：迁移列 + MCP ``update_book_notes`` 自主维护（无人工 HTTP 表单入口、行锁与白名单权限校验）+ ``list_books`` / ``accounting_context`` / ``global_search`` 主动透出。
 """
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ from sqlalchemy import select
 from app.accounting.periods import create_periods, ensure_periods
 from app.accounting.years import copy_chart, ensure_book_year
 from app.mcp.caliber import decompose_search_clauses
-from app.models import Book, Subject, UserBook
+from app.models import AuditLog, Book, Subject, UserBook
 from app.seed.chart_of_accounts import install_chart
 from tests.conftest import build_voucher_factory
 from tests.mcp_helpers import call_tool, call_tool_expect_error, make_principal
@@ -213,7 +213,7 @@ def test_黄晓楠押金两步直达_完整复现真实场景(db, admin_user, pr
     row0 = line["rows"][0]
     assert row0["counterparty_cash"] is True
     assert any("100203" in cp and "微信" in cp for cp in row0["counterparty_subjects"])
-    assert row0["is_compound_voucher"] is False
+    assert row0["counterparty_cash_ambiguous"] is False
     # Bug 修复验证：非现金押金科目不再报「没有可读的对账单流水 / 银行侧是空的」
     assert not any("没有可读的对账单流水" in n for n in line["notes"])
 
@@ -259,6 +259,13 @@ def test_find_subjects_全路径匹配_路径过滤_直接下级与父级优先(
     assert {i["code"] for i in by_pp2["items"]} == {"220204080012", "220304080012", "500104080012"}
     by_pp_cross = call_tool("find_subjects", principal, path_prefix="应付账款押金 › 云座2号 › 7层", only_leaf=True)
     assert any(i["book_id"] == b.id and i["code"] == "220204080012" for i in by_pp_cross["items"])
+    # 段边界护栏：「云座2」不得误命中「云座2号」
+    by_pp_boundary = call_tool("find_subjects", principal, book_id=b.id, year=2026, path_prefix="应付账款押金 › 云座2")
+    assert by_pp_boundary["total"] == 0
+    # 超出末页的翻页仍返回准确 total（单次 CTE + 越界回退 COUNT）
+    by_712_overflow = call_tool("find_subjects", principal, book_id=b.id, year=2026, keyword="712", page=99)
+    assert by_712_overflow["total"] == 4
+    assert by_712_overflow["items"] == []
 
     # 4) parent_code 只看直接下级（220204 下只有 7 个楼层父科目，不含 61 个末级铺位）
     direct = call_tool("find_subjects", principal, book_id=b.id, year=2026, parent_code="220204")
@@ -303,12 +310,29 @@ def test_global_search_混合标识拆分与防误拆(db, admin_user, principal)
     assert v_hxn.id in v_ids
     assert v_comm.id in v_ids
 
-    # 2) global_search("2#712黄晓楠")：精准命中黄晓楠的 2#712 凭证，排除孟强与佣金凭证
+    # 2) global_search("2#712黄晓楠")：精准命中黄晓楠的 2#712 凭证，排除孟强与佣金凭证；
+    #    且 touched_subjects / vouchers[].matched_subjects 不被同楼栋无关分录（311 杜润星）污染
     r_combo = call_tool("global_search", principal, query="2#712黄晓楠", book_id=b.id)
     assert r_combo["voucher_total"] == 2
     assert v_hxn.id in {v["voucher_id"] for v in r_combo["vouchers"]}
     assert v_comm.id not in {v["voucher_id"] for v in r_combo["vouchers"]}
     assert any("检测到混合标识" in n for n in r_combo["notes"])
+    combo_touched_codes = {t["code"] for t in r_combo["touched_subjects"]}
+    assert {"220204080012", "220304080012", "500104080012"}.issubset(combo_touched_codes)
+    assert "500104040005" not in combo_touched_codes
+    hxn_combo_v = next(v for v in r_combo["vouchers"] if v["voucher_id"] == v_hxn.id)
+    assert all("311" not in s and "500104040005" not in s for s in hxn_combo_v["matched_subjects"])
+    assert any("220204080012" in s for s in hxn_combo_v["matched_subjects"])
+
+    # 2.5) 文本 + 显式金额联合反查：touched_subjects 与 matched_subjects 精确收敛到 5130 的押金科目
+    r_text_amt = call_tool("global_search", principal, query="黄晓楠", amount="5130", book_id=b.id)
+    assert [t["code"] for t in r_text_amt["touched_subjects"]] == ["220204080012"]
+    assert r_text_amt["vouchers"][0]["matched_subjects"] == ["220204080012 应付账款押金 › 云座2号 › 7层 › 712"]
+
+    # 2.6) 仅查 subjects 维度命中时，也应主动透出该账套的口径备忘
+    r_subj_only = call_tool("global_search", principal, query="2#712", scopes=["subjects"], book_id=b.id)
+    assert r_subj_only["subject_total"] >= 3
+    assert any("同铺位换租户共用末级科目" in n for n in r_subj_only["notes"])
 
     # 3) 房号+姓名无 # 号（712黄晓楠）同样命中
     r_rc = call_tool("global_search", principal, query="712黄晓楠", book_id=b.id)
@@ -358,6 +382,16 @@ def test_ledger_balance_path与全路径过滤_以及复合凭证现金歧义提
     assert " › 甲客户" in e_112201["subject_path"]
     assert any("counterparty_cash_ambiguous=true" in n for n in sv["notes"])
 
+    # 1.5) get_account_ledger_line(include_counterparty=True) 对同一复合凭证也统一标出 counterparty_cash_ambiguous
+    line_comp = call_tool(
+        "get_account_ledger_line", principal,
+        book_id=book.id, subject_code="5001", period_code="2026-04", include_counterparty=True,
+    )
+    assert len(line_comp["rows"]) == 2
+    assert all(r["counterparty_cash"] is True for r in line_comp["rows"])
+    assert all(r["counterparty_cash_ambiguous"] is True for r in line_comp["rows"])
+    assert any("counterparty_cash_ambiguous=true" in n for n in line_comp["notes"])
+
     # 2) ledger_balance 输出 path、支持跨祖先 keyword 过滤与 TSV path 列
     lb = call_tool("ledger_balance", principal, book_id=book.id, period_code="2026-04", keyword="应收 甲客户")
     assert len(lb["rows"]) == 1
@@ -373,7 +407,7 @@ def test_ledger_balance_path与全路径过滤_以及复合凭证现金歧义提
 
 
 def test_book_accounting_notes_由AI通过MCP自主维护且无人工表单入口(
-    client, auth, db, admin_user, plain_user, book
+    client, auth, db, admin_user, plain_user, book, monkeypatch
 ):
     """验证 Book.accounting_notes 去掉人工 HTTP 表单入口，完全由 AI 通过 update_book_notes 维护。"""
     from app.mcp.auth import issue_token
@@ -412,6 +446,15 @@ def test_book_accounting_notes_由AI通过MCP自主维护且无人工表单入�
     assert res1["updated"] is True
     assert res1["previous_notes"] == ""
     assert res1["accounting_notes"] == note_v1
+    audit_row = db.scalar(
+        select(AuditLog)
+        .where(AuditLog.entity == "book", AuditLog.entity_id == str(book.id), AuditLog.action == "UPDATE")
+        .order_by(AuditLog.id.desc())
+        .limit(1)
+    )
+    assert audit_row is not None
+    assert audit_row.before == {"accounting_notes": ""}
+    assert audit_row.after == {"accounting_notes": note_v1}
 
     # 3) 重复写入相同内容不报错且 updated=False
     res_same = call_tool(
@@ -453,8 +496,9 @@ def test_book_accounting_notes_由AI通过MCP自主维护且无人工表单入�
     )
     assert err_len.code == "bad_request"
 
-    # 7) VIEWER 角色禁止写入
-    db.add(UserBook(user_id=plain_user.id, book_id=book.id, role="VIEWER", archived=False))
+    # 7) VIEWER 角色禁止写入；异常/未知角色白名单 fail-closed 拒绝；ACCOUNTANT 允许写入
+    ub_plain = UserBook(user_id=plain_user.id, book_id=book.id, role="VIEWER", archived=False)
+    db.add(ub_plain)
     v_row, _v_tok = issue_token(
         db, user=plain_user, name="viewer-agent", created_by="test"
     )
@@ -469,6 +513,34 @@ def test_book_accounting_notes_由AI通过MCP自主维护且无人工表单入�
     )
     assert err_viewer.code == "forbidden"
     assert "VIEWER" in err_viewer.message
+
+    # 白名单 fail-closed：非 WRITE_ROLES 的未知角色必须拒绝
+    from app.mcp.tools import navigation as nav_mod
+
+    monkeypatch.setattr(
+        nav_mod,
+        "require_book_access",
+        lambda _db, _principal, _bid: UserBook(
+            user_id=plain_user.id, book_id=book.id, role="UNKNOWN_ROLE", archived=False
+        ),
+    )
+    err_unknown = call_tool_expect_error(
+        "update_book_notes", p_viewer,
+        book_id=book.id, accounting_notes="未知角色不该写得进去",
+    )
+    assert err_unknown.code == "forbidden"
+    monkeypatch.undo()
+
+    # ACCOUNTANT 具备写权限，可正常维护口径备忘
+    ub_plain.role = "ACCOUNTANT"
+    db.commit()
+    note_v3 = note_v2 + " 会计补充核实口径。"
+    res_acc = call_tool(
+        "update_book_notes", p_viewer,
+        book_id=book.id, accounting_notes=note_v3, expected_previous=note_v2,
+    )
+    assert res_acc["updated"] is True
+    assert res_acc["accounting_notes"] == note_v3
 
     # 8) 已归档账套禁止写入
     ub_admin = db.scalar(

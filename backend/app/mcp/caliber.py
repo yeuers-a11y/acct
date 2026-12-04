@@ -29,12 +29,13 @@ from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from typing import Iterable, NamedTuple, Optional
 
-from sqlalchemy import Text, cast, literal, or_, select
+from sqlalchemy import Text, cast, literal, or_, select, tuple_
 from sqlalchemy.orm import Session, aliased
 
 from app.accounting.organize import CASH_SUBJECT_PREFIXES, cash_flow_kind
 from app.core.config import settings
 from app.core.money import money_str as _money_str
+from app.ledger.cache import cache_for
 from app.ledger.engine import orient as _orient
 from app.models import Book, Period, Subject, Voucher
 
@@ -346,10 +347,249 @@ def normalize_subject_path(raw: Optional[str]) -> str:
     return SUBJECT_PATH_SEP.join(parts)
 
 
+class SubjectCatalogEntry(NamedTuple):
+    """科目目录的紧凑只读投影（进程内按 ``(book_id, year, data_version)`` 缓存）。"""
+
+    id: int
+    book_id: int
+    year: int
+    code: str
+    name: str
+    path: str
+    parent_id: Optional[int]
+    parent_code: Optional[str]
+    level: int
+    category: str
+    direction: str
+    is_leaf: bool
+    active: bool
+    code_cf: str
+    path_cf: str
+    name_cf: str
+
+
+class SubjectCatalog(NamedTuple):
+    """单本账单个年度的只读科目目录快照。"""
+
+    entries: tuple[SubjectCatalogEntry, ...]
+    by_id: dict[int, SubjectCatalogEntry]
+    children_by_parent: dict[int, tuple[int, ...]]
+    id_by_code: dict[str, int]
+
+
+_EMPTY_CATALOG = SubjectCatalog(entries=(), by_id={}, children_by_parent={}, id_by_code={})
+
+
+def _subject_catalog_cache():
+    return cache_for(
+        "mcp_subject_catalog",
+        maxsize=max(64, int(settings.ledger_cache_maxsize) * 4),
+        ttl_seconds=settings.ledger_cache_ttl_seconds,
+    )
+
+
+def get_subject_catalogs(
+    db: Session, pairs: Iterable[tuple[int, int]]
+) -> dict[tuple[int, int], SubjectCatalog]:
+    """批量获取 ``(book_id, year)`` 对应的科目目录快照（按 ``book.data_version`` 强一致缓存）。
+
+    **顺序硬约束**（与 ``app/ledger/cache.py`` 同一纪律）：先查 ``book.data_version``，
+    再按版本号取缓存或回源查库，确保任何科目增删改后下一次查询立即可见最新科目树。
+    """
+    unique_pairs: list[tuple[int, int]] = []
+    seen: set[tuple[int, int]] = set()
+    for bid, yr in pairs:
+        key_pair = (int(bid), int(yr))
+        if key_pair not in seen:
+            seen.add(key_pair)
+            unique_pairs.append(key_pair)
+    if not unique_pairs:
+        return {}
+
+    book_ids = sorted({bid for bid, _yr in unique_pairs})
+    dv_map: dict[int, int] = {
+        int(bid): int(dv or 0)
+        for bid, dv in db.execute(
+            select(Book.id, Book.data_version).where(Book.id.in_(book_ids))
+        ).all()
+    }
+
+    cache = _subject_catalog_cache()
+    result: dict[tuple[int, int], SubjectCatalog] = {}
+    missing: list[tuple[int, int]] = []
+    for bid, yr in unique_pairs:
+        dv = dv_map.get(bid)
+        if dv is None:
+            result[(bid, yr)] = _EMPTY_CATALOG
+            continue
+        hit = cache.get(("subj_cat", bid, yr, dv))
+        if hit is not None:
+            result[(bid, yr)] = hit
+        else:
+            missing.append((bid, yr))
+
+    if missing:
+        rows = db.execute(
+            select(
+                Subject.id,
+                Subject.book_id,
+                Subject.year,
+                Subject.code,
+                Subject.name,
+                Subject.full_path,
+                Subject.parent_id,
+                Subject.level,
+                Subject.category,
+                Subject.direction,
+                Subject.is_leaf,
+                Subject.active,
+            )
+            .where(tuple_(Subject.book_id, Subject.year).in_(missing))
+            .order_by(Subject.book_id.asc(), Subject.year.asc(), Subject.code.asc())
+        ).all()
+
+        grouped: dict[tuple[int, int], list[tuple]] = {pair: [] for pair in missing}
+        for row in rows:
+            grouped[(int(row[1]), int(row[2]))].append(row)
+
+        for bid, yr in missing:
+            grp = grouped.get((bid, yr)) or []
+            if not grp:
+                cat = _EMPTY_CATALOG
+            else:
+                code_by_id: dict[int, str] = {}
+                parent_by_id: dict[int, Optional[int]] = {}
+                name_by_id: dict[int, str] = {}
+                raw_path_by_id: dict[int, str] = {}
+                children_tmp: dict[int, list[int]] = {}
+                for r in grp:
+                    sid = int(r[0])
+                    pid = int(r[6]) if r[6] is not None else None
+                    code_by_id[sid] = str(r[3] or "")
+                    parent_by_id[sid] = pid
+                    name_by_id[sid] = str(r[4] or "")
+                    raw_path_by_id[sid] = str(r[5] or "")
+                    if pid is not None:
+                        children_tmp.setdefault(pid, []).append(sid)
+
+                memo_path: dict[int, str] = {}
+
+                def _resolve_path(sid: int) -> str:
+                    if sid in memo_path:
+                        return memo_path[sid]
+                    rp = raw_path_by_id.get(sid)
+                    if rp:
+                        memo_path[sid] = rp
+                        return rp
+                    chain: list[str] = []
+                    visited: set[int] = set()
+                    cur: Optional[int] = sid
+                    while cur is not None and cur not in visited and len(chain) < 16:
+                        visited.add(cur)
+                        nm = name_by_id.get(cur, "")
+                        if nm:
+                            chain.append(nm)
+                        cur = parent_by_id.get(cur)
+                    p = SUBJECT_PATH_SEP.join(reversed(chain))
+                    memo_path[sid] = p
+                    return p
+
+                entries_list: list[SubjectCatalogEntry] = []
+                by_id: dict[int, SubjectCatalogEntry] = {}
+                id_by_code: dict[str, int] = {}
+                for r in grp:
+                    sid = int(r[0])
+                    pid = int(r[6]) if r[6] is not None else None
+                    code = str(r[3] or "")
+                    name = str(r[4] or "")
+                    path = _resolve_path(sid) or name
+                    entry = SubjectCatalogEntry(
+                        id=sid,
+                        book_id=bid,
+                        year=yr,
+                        code=code,
+                        name=name,
+                        path=path,
+                        parent_id=pid,
+                        parent_code=code_by_id.get(pid) if pid is not None else None,
+                        level=int(r[7] or 1),
+                        category=str(r[8] or ""),
+                        direction=str(r[9] or ""),
+                        is_leaf=bool(r[10]),
+                        active=bool(r[11]),
+                        code_cf=code.casefold(),
+                        path_cf=path.casefold(),
+                        name_cf=name.casefold(),
+                    )
+                    entries_list.append(entry)
+                    by_id[sid] = entry
+                    id_by_code[code] = sid
+
+                cat = SubjectCatalog(
+                    entries=tuple(entries_list),
+                    by_id=by_id,
+                    children_by_parent={k: tuple(v) for k, v in children_tmp.items()},
+                    id_by_code=id_by_code,
+                )
+
+            dv = dv_map.get(bid)
+            if dv is not None:
+                cache.set(("subj_cat", bid, yr, dv), cat)
+            result[(bid, yr)] = cat
+
+    return result
+
+
+def expand_catalog_subtree(catalog: SubjectCatalog, root_ids: Iterable[int]) -> list[int]:
+    """在内存科目目录里展开给定节点及全部子孙科目 id（O(子树大小)，零 SQL）。"""
+    out: set[int] = set()
+    stack = [int(x) for x in root_ids]
+    while stack:
+        cur = stack.pop()
+        if cur in out:
+            continue
+        out.add(cur)
+        for child_id in catalog.children_by_parent.get(cur, ()):
+            if child_id not in out:
+                stack.append(child_id)
+    return sorted(out)
+
+
+def path_prefix_matches(path_cf: str, prefix_cf: str) -> bool:
+    """内存侧按路径段边界判断 ``path_cf`` 是否包含分支前缀 ``prefix_cf``。"""
+    if not prefix_cf:
+        return True
+    sep = SUBJECT_PATH_SEP
+    if path_cf == prefix_cf:
+        return True
+    if path_cf.startswith(prefix_cf + sep):
+        return True
+    if path_cf.endswith(sep + prefix_cf):
+        return True
+    return (sep + prefix_cf + sep) in path_cf
+
+
+def path_prefix_sql_clause(column, clean_path_prefix: str):
+    """SQL 侧按路径段边界匹配 ``clean_path_prefix``。"""
+    return or_(
+        column.ilike(clean_path_prefix),
+        column.ilike(f"{clean_path_prefix}{SUBJECT_PATH_SEP}%"),
+        column.ilike(f"%{SUBJECT_PATH_SEP}{clean_path_prefix}"),
+        column.ilike(f"%{SUBJECT_PATH_SEP}{clean_path_prefix}{SUBJECT_PATH_SEP}%"),
+    )
+
+
 def build_subject_paths_from_loaded(subjects: Iterable[Subject]) -> dict[int, str]:
-    """在内存里基于已加载的科目集合拼出 ``{subject_id: 完整路径}``（零额外 SQL）。"""
+    """在内存里基于已加载的科目集合拼出 ``{subject_id: 完整路径}``（零额外 SQL）。
+
+    优先直读持久化列 ``Subject.full_path``，仅对尚未落库/空值行回退父链拼接。
+    """
     by_id: dict[int, Subject] = {int(s.id): s for s in subjects}
     memo: dict[int, str] = {}
+    for sid, node in by_id.items():
+        fp = getattr(node, "full_path", None)
+        if fp:
+            memo[sid] = str(fp)
 
     def _resolve(sid: int) -> str:
         if sid in memo:
@@ -362,6 +602,10 @@ def build_subject_paths_from_loaded(subjects: Iterable[Subject]) -> dict[int, st
             node = by_id.get(cur_id)
             if node is None:
                 break
+            fp = getattr(node, "full_path", None)
+            if fp and not chain:
+                memo[sid] = str(fp)
+                return memo[sid]
             if node.name:
                 chain.append(node.name)
             cur_id = int(node.parent_id) if node.parent_id is not None else None
@@ -375,40 +619,58 @@ def build_subject_paths_from_loaded(subjects: Iterable[Subject]) -> dict[int, st
 
 
 def build_subject_paths(db: Session, subjects: Iterable[Subject]) -> dict[int, str]:
-    """批量向上回溯 ``parent_id`` 拼出完整科目路径（按主键 IN 分层查，不拉全表）。"""
+    """批量取得科目完整路径：直读持久化列 ``full_path``（零 SQL），仅对空值行回退父链查库。"""
     seed_list = list(subjects)
     if not seed_list:
         return {}
+    out: dict[int, str] = {}
+    missing: list[Subject] = []
+    for s in seed_list:
+        sid = int(s.id)
+        fp = getattr(s, "full_path", None)
+        if fp:
+            out[sid] = str(fp)
+        else:
+            missing.append(s)
+    if not missing:
+        return out
+
     nodes: dict[int, tuple[Optional[int], str]] = {
         int(s.id): (int(s.parent_id) if s.parent_id is not None else None, s.name or "")
-        for s in seed_list
+        for s in missing
     }
     frontier = {pid for pid, _name in nodes.values() if pid is not None and pid not in nodes}
     depth = 0
     while frontier and depth < 16:
         depth += 1
         rows = db.execute(
-            select(Subject.id, Subject.parent_id, Subject.name).where(Subject.id.in_(frontier))
+            select(Subject.id, Subject.parent_id, Subject.name, Subject.full_path)
+            .where(Subject.id.in_(frontier))
         ).all()
         next_frontier: set[int] = set()
-        for sid, pid, name in rows:
+        for sid, pid, name, fp in rows:
             sid_i = int(sid)
+            if fp:
+                out[sid_i] = str(fp)
+                continue
             pid_i = int(pid) if pid is not None else None
             nodes[sid_i] = (pid_i, name or "")
-            if pid_i is not None and pid_i not in nodes:
+            if pid_i is not None and pid_i not in nodes and pid_i not in out:
                 next_frontier.add(pid_i)
         frontier = next_frontier
 
-    memo: dict[int, str] = {}
-
     def _resolve(sid: int) -> str:
-        if sid in memo:
-            return memo[sid]
+        if sid in out:
+            return out[sid]
         chain: list[str] = []
         seen: set[int] = set()
         cur: Optional[int] = sid
+        prefix = ""
         while cur is not None and cur not in seen and len(chain) < 16:
             seen.add(cur)
+            if cur in out:
+                prefix = out[cur]
+                break
             entry = nodes.get(cur)
             if entry is None:
                 break
@@ -416,18 +678,20 @@ def build_subject_paths(db: Session, subjects: Iterable[Subject]) -> dict[int, s
             if name:
                 chain.append(name)
             cur = pid
-        path = SUBJECT_PATH_SEP.join(reversed(chain))
-        memo[sid] = path
+        tail = SUBJECT_PATH_SEP.join(reversed(chain))
+        path = f"{prefix}{SUBJECT_PATH_SEP}{tail}" if (prefix and tail) else (prefix or tail)
+        out[sid] = path
         return path
 
     return {int(s.id): _resolve(int(s.id)) for s in seed_list}
 
 
 def subject_path_cte(scope_clause=None, *, name: str = "subj_path"):
-    """构造 PostgreSQL 递归 CTE，输出 ``(id, path)``，支持全路径过滤与排序。"""
+    """构造 PostgreSQL 递归 CTE，输出 ``(id, path)``，支持全路径过滤与排序（深度上限 16）。"""
     anchor = select(
         Subject.id.label("id"),
         cast(Subject.name, Text).label("path"),
+        literal(1).label("depth"),
     ).where(Subject.parent_id.is_(None))
     if scope_clause is not None:
         anchor = anchor.where(scope_clause)
@@ -436,7 +700,8 @@ def subject_path_cte(scope_clause=None, *, name: str = "subj_path"):
     rec = select(
         child.id.label("id"),
         (base.c.path + literal(SUBJECT_PATH_SEP) + child.name).label("path"),
-    ).where(child.parent_id == base.c.id)
+        (base.c.depth + 1).label("depth"),
+    ).where(child.parent_id == base.c.id, base.c.depth < 16)
     return base.union_all(rec)
 
 
@@ -533,11 +798,19 @@ def subject_dict(
     path: Optional[str] = None,
 ) -> dict:
     """一个科目的出参形状。**字段名英文、描述中文**（与出参规范一致）。"""
+    resolved_path = (
+        path
+        if path
+        else (getattr(subject, "full_path", None) or getattr(subject, "path", None) or subject.name or "")
+    )
+    resolved_parent = (
+        parent_code if parent_code is not None else getattr(subject, "parent_code", None)
+    )
     return {
         "id": subject.id,
         "code": subject.code,
         "name": subject.name,
-        "path": path if path else (subject.name or ""),
+        "path": resolved_path,
         "category": subject.category,
         "category_name": CATEGORY_CN.get(subject.category or "", subject.category),
         "direction": subject.direction,
@@ -545,7 +818,7 @@ def subject_dict(
         "is_leaf": bool(subject.is_leaf),
         "active": bool(subject.active),
         "year": subject.year,
-        "parent_code": parent_code,
+        "parent_code": resolved_parent,
         "is_cash": is_cash_code(subject.code),
     }
 
@@ -740,13 +1013,16 @@ def period_dict(period: Period, *, vouchers: int = 0, posted: int = 0) -> dict:
 
 __all__ = [
     "CASH_PREFIXES", "CATEGORY_CN", "McpPeriodError", "SUBJECT_PATH_SEP",
-    "SearchClause", "build_income_lookup", "build_subject_paths",
+    "SearchClause", "SubjectCatalog", "SubjectCatalogEntry",
+    "build_income_lookup", "build_subject_paths",
     "build_subject_paths_from_loaded", "cash_flow_kind_of", "check_range",
     "clamp_page", "clamp_page_size", "clause_ilike_expr", "clause_matches_text",
-    "current_period", "decompose_search_clauses", "find_period_by_code",
+    "current_period", "decompose_search_clauses", "expand_catalog_subtree",
+    "find_period_by_code", "get_subject_catalogs",
     "is_cash_code", "iso", "known_years", "latest_closed_period",
     "match_keyword", "money_str", "money_value", "months_between",
     "normalize_subject_path", "orient", "parse_date", "parse_loose_amount",
-    "parse_year", "period_dict", "resolve_year", "split_keywords",
+    "parse_year", "path_prefix_matches", "path_prefix_sql_clause",
+    "period_dict", "resolve_year", "split_keywords",
     "split_keywords_with_overflow", "subject_dict", "subject_path_cte",
 ]

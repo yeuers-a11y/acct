@@ -2463,10 +2463,17 @@ def ledger_balance(
         subjects_by_year: dict[int, list[Subject]] = {}
         for s in subjects:
             subjects_by_year.setdefault(s.year, []).append(s)
+        path_map_by_year: dict[int, dict[int, str]] = {}
 
         for p in window_periods:
-            year_subs = subjects_by_year.get(p.year) or subjects_of(db, book_id, p.year)
-            year_path_map = build_subject_paths_from_loaded(year_subs)
+            year_subs = subjects_by_year.get(p.year)
+            if year_subs is None:
+                year_subs = subjects_of(db, book_id, p.year)
+                subjects_by_year[p.year] = year_subs
+            year_path_map = path_map_by_year.get(p.year)
+            if year_path_map is None:
+                year_path_map = build_subject_paths_from_loaded(year_subs)
+                path_map_by_year[p.year] = year_path_map
             prows, _ = balance_sheet_of_accounts(
                 db, book_id, year_subs, p, include_unposted, eng=eng)
             for row in filter_balance_rows(prows, subject_scope):
@@ -3678,11 +3685,11 @@ def get_account_ledger_line(
                     has_ambiguous_cp = True
                 r["counterparty_cash"] = opp_cash
                 r["counterparty_subjects"] = cp_labels[:5]
-                r["is_compound_voucher"] = is_comp_amb
+                r["counterparty_cash_ambiguous"] = is_comp_amb
             if has_ambiguous_cp:
                 notes.append(
                     "部分明细行来自多借多贷复合凭证且对侧同时含现金类与非现金类科目"
-                    "（is_compound_voucher=true）：counterparty_cash 按整张凭证判定，请结合摘要核实。")
+                    "（counterparty_cash_ambiguous=true）：counterparty_cash 按整张凭证判定，请结合摘要核实。")
 
     tc.count(total)
     if total:

@@ -693,6 +693,76 @@ BEGIN
     END IF;
 END $$;
 
+-- ---------- 5d. 科目完整路径冗余列同步（迁移 0072） ----------
+-- subject.full_path 持久化「根 › ... › 本科目」完整路径，消灭高频检索里的递归 CTE。
+-- 双向维护（与 entry 冗余列同一原则）：
+--   1. BEFORE INSERT OR UPDATE：按 parent_id 计算自身 full_path（手工篡改也会自愈）；
+--   2. AFTER UPDATE：当自身 full_path 变化时级联刷新直接下级（触发下级逐层收敛，
+--      pg_trigger_depth() < 16 防环）。
+-- 条件挂载（同 5c 的 subject.year）：0072 之前的历史迁移重放 db_init.sql 时
+-- full_path 列尚不存在，通过 pg_attribute + to_regclass('subject') 判定列存在后才挂。
+CREATE OR REPLACE FUNCTION fn_subject_full_path_sync() RETURNS trigger AS $$
+DECLARE
+    v_parent_path text;
+    v_name        text;
+BEGIN
+    IF TG_OP = 'UPDATE'
+       AND NEW.name IS NOT DISTINCT FROM OLD.name
+       AND NEW.parent_id IS NOT DISTINCT FROM OLD.parent_id
+       AND NEW.full_path IS NOT DISTINCT FROM OLD.full_path
+       AND COALESCE(NEW.full_path, '') <> '' THEN
+        RETURN NEW;
+    END IF;
+
+    v_name := COALESCE(NEW.name, '');
+    IF NEW.parent_id IS NULL THEN
+        NEW.full_path := v_name;
+    ELSE
+        SELECT COALESCE(NULLIF(p.full_path, ''), p.name, '')
+          INTO v_parent_path
+          FROM subject p
+         WHERE p.id = NEW.parent_id;
+        IF v_parent_path IS NOT NULL AND v_parent_path <> '' THEN
+            NEW.full_path := v_parent_path || ' › ' || v_name;
+        ELSE
+            NEW.full_path := v_name;
+        END IF;
+    END IF;
+    RETURN NEW;
+END; $$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE FUNCTION fn_subject_full_path_cascade() RETURNS trigger AS $$
+BEGIN
+    IF pg_trigger_depth() < 16 AND NEW.full_path IS DISTINCT FROM OLD.full_path THEN
+        UPDATE subject
+           SET full_path = NEW.full_path || ' › ' || COALESCE(name, '')
+         WHERE parent_id = NEW.id
+           AND full_path IS DISTINCT FROM (NEW.full_path || ' › ' || COALESCE(name, ''));
+    END IF;
+    RETURN NULL;
+END; $$ LANGUAGE plpgsql;
+
+DO $$
+BEGIN
+    IF EXISTS (
+        SELECT 1 FROM pg_attribute
+        WHERE attrelid = to_regclass('subject')
+          AND attname = 'full_path'
+          AND attnum > 0
+          AND NOT attisdropped
+    ) THEN
+        DROP TRIGGER IF EXISTS trg_subject_full_path_sync ON subject;
+        CREATE TRIGGER trg_subject_full_path_sync
+            BEFORE INSERT OR UPDATE ON subject
+            FOR EACH ROW EXECUTE FUNCTION fn_subject_full_path_sync();
+
+        DROP TRIGGER IF EXISTS trg_subject_full_path_cascade ON subject;
+        CREATE TRIGGER trg_subject_full_path_cascade
+            AFTER UPDATE ON subject
+            FOR EACH ROW EXECUTE FUNCTION fn_subject_full_path_cascade();
+    END IF;
+END $$;
+
 -- ---------- 6. 期初快照只读（除应用层显式写入外） ----------
 CREATE OR REPLACE FUNCTION fn_opening_guard() RETURNS trigger AS $$
 BEGIN

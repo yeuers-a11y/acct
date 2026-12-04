@@ -38,17 +38,19 @@ from app.accounting.periods import current_accounting_year
 from app.accounting.years import subjects_of
 from app.api.books import _years_of
 from app.core.db import SessionLocal
-from app.core.deps import normalize_role
+from app.core.deps import is_read_only, normalize_role
 from app.mcp.auth import accessible_books, is_readonly_all_books, require_write_capability
-from app.mcp.caliber import (CATEGORY_CN, SUBJECT_PATH_SEP, all_periods,
-                               build_subject_paths, clamp_page, clamp_page_size,
+from app.mcp.caliber import (CATEGORY_CN, SubjectCatalog, SubjectCatalogEntry,
+                               all_periods, clamp_page, clamp_page_size,
                                clause_ilike_expr, current_period,
                                decompose_search_clauses, find_period_by_code,
-                               is_cash_code, iso, known_years,
-                               latest_closed_period, match_keyword, money_str,
-                               normalize_subject_path, period_dict, resolve_year,
-                               split_keywords, split_keywords_with_overflow,
-                               subject_dict, subject_path_cte)
+                               get_subject_catalogs, is_cash_code, iso,
+                               known_years, latest_closed_period,
+                               match_keyword, money_str,
+                               normalize_subject_path, path_prefix_matches,
+                               path_prefix_sql_clause, period_dict,
+                               resolve_year, split_keywords,
+                               split_keywords_with_overflow, subject_dict)
 from app.mcp.errors import McpBadRequest, McpForbiddenError, McpNotFoundError
 from app.mcp.schemas import (
     AccountingContextResult,
@@ -585,36 +587,74 @@ def find_subjects(
         raise McpBadRequest(f"max_level 必须是 ≥ 1 的整数，收到的是 {max_level!r}")
     kw_tokens, dropped_kw_tokens = split_keywords_with_overflow(keyword)
     kw_clauses, kw_decomposed = decompose_search_clauses(kw_tokens)
-    need_path_filter = bool(kw_clauses or clean_path_prefix)
+    kw_variants_cf = [tuple(v.casefold() for v in c.variants) for c in kw_clauses]
+    clean_path_prefix_cf = clean_path_prefix.casefold() if clean_path_prefix else None
+    max_lvl = int(max_level) if max_level is not None else None
     bfs_parent_first = bool(clean_prefix and not only_leaf and not clean_parent)
 
-    def _common_filters(path_col=None, parent_scope_clause=None) -> list:
+    def _filter_catalog(cat: SubjectCatalog) -> list[SubjectCatalogEntry]:
+        if not cat.entries:
+            return []
+        if clean_exact:
+            sid = cat.id_by_code.get(clean_exact)
+            candidates = (cat.by_id[sid],) if sid is not None else ()
+        elif clean_parent:
+            pid = cat.id_by_code.get(clean_parent)
+            if pid is None:
+                return []
+            cids = cat.children_by_parent.get(pid, ())
+            candidates = tuple(cat.by_id[cid] for cid in cids if cid in cat.by_id)
+        else:
+            candidates = cat.entries
+
+        matched: list[SubjectCatalogEntry] = []
+        for e in candidates:
+            if clean_prefix and not e.code.startswith(clean_prefix):
+                continue
+            if clean_parent and e.parent_code != clean_parent:
+                continue
+            if max_lvl is not None and e.level > max_lvl:
+                continue
+            if want_category and e.category != want_category:
+                continue
+            if want_direction and e.direction != want_direction:
+                continue
+            if only_leaf and not e.is_leaf:
+                continue
+            if active_only and not e.active:
+                continue
+            if clean_path_prefix_cf and not path_prefix_matches(e.path_cf, clean_path_prefix_cf):
+                continue
+            if kw_variants_cf:
+                ok = True
+                for vs in kw_variants_cf:
+                    if not any((v in e.code_cf or v in e.path_cf) for v in vs):
+                        ok = False
+                        break
+                if not ok:
+                    continue
+            matched.append(e)
+        return matched
+
+    def _sql_other_year_filters(parent_scope_clause) -> list:
+        """仅在单账套当年度 0 命中时用于探测历史年度（直查持久化列 Subject.full_path，无递归 CTE）。"""
         conds = []
         if clean_exact:
             conds.append(Subject.code == clean_exact)
         if clean_prefix:
             conds.append(Subject.code.startswith(clean_prefix))
-        if clean_parent and parent_scope_clause is not None:
+        if clean_parent:
             parent_subq = select(Subject.id).where(parent_scope_clause, Subject.code == clean_parent)
             conds.append(Subject.parent_id.in_(parent_subq))
-        if clean_path_prefix and path_col is not None:
-            conds.append(or_(
-                path_col.ilike(f"{clean_path_prefix}%"),
-                path_col.ilike(f"%{SUBJECT_PATH_SEP}{clean_path_prefix}%"),
-            ))
+        if clean_path_prefix:
+            conds.append(path_prefix_sql_clause(Subject.full_path, clean_path_prefix))
         for clause in kw_clauses:
-            if path_col is not None:
-                conds.append(or_(
-                    clause_ilike_expr(Subject.code, clause),
-                    clause_ilike_expr(path_col, clause),
-                ))
-            else:
-                conds.append(or_(
-                    clause_ilike_expr(Subject.code, clause),
-                    clause_ilike_expr(Subject.name, clause),
-                ))
-        if max_level is not None:
-            conds.append(Subject.level <= int(max_level))
+            conds.append(or_(
+                clause_ilike_expr(Subject.code, clause),
+                clause_ilike_expr(Subject.full_path, clause),
+            ))
+        if max_lvl is not None:
+            conds.append(Subject.level <= max_lvl)
         if want_category:
             conds.append(Subject.category == want_category)
         if want_direction:
@@ -666,67 +706,32 @@ def find_subjects(
                 items=[], hint=None,
             )
         if year is not None:
-            scope_clause = and_(Subject.book_id.in_(target_ids), Subject.year == int(year))
+            target_pairs = [(bid, int(year)) for bid in sorted(target_ids)]
         else:
-            # 每本账按其「当前在记年度」查，单条 OR 组合下推
+            # 每本账按其「当前在记年度」查，通过 data_version 科目目录缓存零 CTE 完成筛选
             yprog = _year_progress(db, target_ids)
-            pair_clauses = []
-            for b in target_books:
+            target_pairs = []
+            for b in sorted(target_books, key=lambda x: x.id):
                 y_list = yprog.get(b.id, [])
                 with_v = [y["year"] for y in y_list if (y.get("vouchers") or 0) > 0]
                 cur_y = max(with_v) if with_v else int(b.start_year)
-                pair_clauses.append(and_(Subject.book_id == b.id, Subject.year == cur_y))
-            scope_clause = or_(*pair_clauses)
+                target_pairs.append((b.id, cur_y))
 
-        order_cols = (
-            (Subject.book_id.asc(), Subject.level.asc(), Subject.code.asc())
-            if bfs_parent_first else (Subject.book_id.asc(), Subject.code.asc())
-        )
-        path_by_id: dict[int, str] = {}
-        if need_path_filter:
-            p_cte = subject_path_cte(scope_clause, name="fs_cross_path")
-            common = _common_filters(path_col=p_cte.c.path, parent_scope_clause=scope_clause)
-            total = int(db.scalar(
-                select(func.count(Subject.id))
-                .join(p_cte, p_cte.c.id == Subject.id)
-                .where(scope_clause, *common)
-            ) or 0)
-            paired = list(db.execute(
-                select(Subject, p_cte.c.path)
-                .join(p_cte, p_cte.c.id == Subject.id)
-                .where(scope_clause, *common)
-                .order_by(*order_cols)
-                .offset(start)
-                .limit(size)
-            ).all()) if total else []
-            window = [s for s, _p in paired]
-            path_by_id = {int(s.id): str(p or s.name or "") for s, p in paired}
+        catalogs = get_subject_catalogs(db, target_pairs)
+        all_matched: list[SubjectCatalogEntry] = []
+        for pair in target_pairs:
+            all_matched.extend(_filter_catalog(catalogs.get(pair, SubjectCatalog((), {}, {}, {}))))
+        if bfs_parent_first:
+            all_matched.sort(key=lambda e: (e.book_id, e.level, e.code))
         else:
-            common = _common_filters(parent_scope_clause=scope_clause)
-            total = int(db.scalar(
-                select(func.count(Subject.id)).where(scope_clause, *common)
-            ) or 0)
-            window = list(db.scalars(
-                select(Subject)
-                .where(scope_clause, *common)
-                .order_by(*order_cols)
-                .offset(start)
-                .limit(size)
-            ).all()) if total else []
-            path_by_id = build_subject_paths(db, window) if window else {}
+            all_matched.sort(key=lambda e: (e.book_id, e.code))
 
-        parent_ids = {row.parent_id for row in window if row.parent_id is not None}
-        code_by_id = dict(db.execute(
-            select(Subject.id, Subject.code).where(Subject.id.in_(parent_ids))
-        ).all()) if parent_ids else {}
+        total = len(all_matched)
+        window = all_matched[start:start + size]
 
         items = []
         for row in window:
-            d = subject_dict(
-                row,
-                parent_code=code_by_id.get(row.parent_id),
-                path=path_by_id.get(int(row.id)),
-            )
+            d = subject_dict(row, parent_code=row.parent_code, path=row.path)
             d["book_id"] = row.book_id
             d["book_name"] = book_map[row.book_id].name if row.book_id in book_map else ""
             items.append(d)
@@ -782,52 +787,19 @@ def find_subjects(
         target_period.year if (year is None and target_period is not None)
         else resolve_year(db, book, year)
     )
-    single_scope = and_(Subject.book_id == book_id, Subject.year == resolved_year)
-    order_cols = (Subject.level.asc(), Subject.code.asc()) if bfs_parent_first else (Subject.code.asc(),)
-    path_by_id = {}
-    if need_path_filter:
-        p_cte = subject_path_cte(single_scope, name="fs_single_path")
-        conds = [single_scope, *_common_filters(path_col=p_cte.c.path, parent_scope_clause=single_scope)]
-        total = int(db.scalar(
-            select(func.count(Subject.id))
-            .join(p_cte, p_cte.c.id == Subject.id)
-            .where(*conds)
-        ) or 0)
-        paired = list(db.execute(
-            select(Subject, p_cte.c.path)
-            .join(p_cte, p_cte.c.id == Subject.id)
-            .where(*conds)
-            .order_by(*order_cols)
-            .offset(start)
-            .limit(size)
-        ).all()) if total else []
-        window = [s for s, _p in paired]
-        path_by_id = {int(s.id): str(p or s.name or "") for s, p in paired}
+    single_cat = get_subject_catalogs(db, [(book_id, resolved_year)]).get(
+        (book_id, resolved_year), SubjectCatalog((), {}, {}, {})
+    )
+    matched = _filter_catalog(single_cat)
+    if bfs_parent_first:
+        matched.sort(key=lambda e: (e.level, e.code))
     else:
-        conds = [single_scope, *_common_filters(parent_scope_clause=single_scope)]
-        total = int(db.scalar(
-            select(func.count(Subject.id)).where(*conds)
-        ) or 0)
-        window = list(db.scalars(
-            select(Subject)
-            .where(*conds)
-            .order_by(*order_cols)
-            .offset(start)
-            .limit(size)
-        ).all()) if total else []
-        path_by_id = build_subject_paths(db, window) if window else {}
+        matched.sort(key=lambda e: e.code)
 
-    parent_ids = {row.parent_id for row in window if row.parent_id is not None}
-    code_by_id = dict(db.execute(
-        select(Subject.id, Subject.code).where(Subject.id.in_(parent_ids))
-    ).all()) if parent_ids else {}
-
+    total = len(matched)
+    window = matched[start:start + size]
     items = [
-        subject_dict(
-            row,
-            parent_code=code_by_id.get(row.parent_id),
-            path=path_by_id.get(int(row.id)),
-        )
+        subject_dict(row, parent_code=row.parent_code, path=row.path)
         for row in window
     ]
     if include_balance and items:
@@ -858,29 +830,14 @@ def find_subjects(
         )
     hint = None
     if total == 0:
-        has_any_in_year = db.scalar(
-            select(Subject.id)
-            .where(Subject.book_id == book_id, Subject.year == resolved_year)
-            .limit(1)
-        ) is not None
-        if not has_any_in_year:
+        if not single_cat.entries:
             notes.append(
                 f"该账套 {resolved_year} 年还没有科目表；"
                 f"现有科目表的年度是 {known_years(db, book_id) or '（无）'}。")
-        # 单条 DISTINCT year SQL 查其他年度是否有同一筛选命中（取代全量加载历年科目表）。
+        # 单条 DISTINCT year SQL 直查持久化列 Subject.full_path（走 pg_trgm 索引，无递归 CTE）。
         other_scope = and_(Subject.book_id == book_id, Subject.year != resolved_year)
-        if need_path_filter:
-            other_cte = subject_path_cte(other_scope, name="fs_other_year_path")
-            other_conds = _common_filters(path_col=other_cte.c.path, parent_scope_clause=other_scope)
-            other_stmt = (
-                select(Subject.year)
-                .join(other_cte, other_cte.c.id == Subject.id)
-                .where(other_scope, *other_conds)
-                .distinct()
-            )
-        else:
-            other_conds = _common_filters(parent_scope_clause=other_scope)
-            other_stmt = select(Subject.year).where(other_scope, *other_conds).distinct()
+        other_conds = _sql_other_year_filters(other_scope)
+        other_stmt = select(Subject.year).where(other_scope, *other_conds).distinct()
         other = sorted(int(y) for y in db.scalars(other_stmt).all())
         if other:
             what = "编码" if (clean_exact or clean_prefix or clean_parent) else "关键字"
@@ -1039,34 +996,38 @@ def update_book_notes(
 ) -> UpdateBookNotesResult:
     """由 AI 维护账套的长期口径备忘（直接落库，不动账务数字）。"""
     tc = current_tool_context(ctx)
-    db = tc.db
 
-    require_write_capability(db, tc.principal, subject="维护账套口径备忘")
-    book = require_book(tc, book_id)
-    link = require_book_access(db, tc.principal, book_id)
-    if getattr(link, "archived", False):
-        raise McpForbiddenError("该账套已收起归档，不能修改口径备忘")
-    user = db.get(SysUser, tc.principal.user_id)
-    is_admin = bool(user is not None and user.is_admin)
-    if not is_admin and normalize_role(link.role if link is not None else None) == "VIEWER":
-        raise McpForbiddenError("只读成员（VIEWER）不能修改账套口径备忘")
-
-    cleaned = (accounting_notes or "").strip()
-    if len(cleaned) > _MAX_BOOK_NOTES_LEN:
-        raise McpBadRequest(
-            f"accounting_notes 最多 {_MAX_BOOK_NOTES_LEN} 字，当前收到 {len(cleaned)} 字；请精简为长期口径要点。")
-    want_prev = expected_previous.strip() if expected_previous is not None else None
-
-    target_book_id = book.id
+    target_book_id = int(book_id)
     target_user_id = tc.principal.user_id
+    # 先归还只读会话，再在独立写事务内完成权限复核、行锁与更新，消除跨会话 TOCTOU 与并发覆盖竞态。
     tc.release_db()
 
     write_db = SessionLocal()
     try:
         _apply_statement_timeout(write_db)
-        book_row = write_db.get(Book, target_book_id)
+        require_write_capability(write_db, tc.principal, subject="维护账套口径备忘")
+        link = require_book_access(write_db, tc.principal, target_book_id)
+        if getattr(link, "archived", False):
+            raise McpForbiddenError("该账套已收起归档，不能修改口径备忘")
         user_row = write_db.get(SysUser, target_user_id)
-        if book_row is None:  # pragma: no cover - 防御
+        is_admin = bool(user_row is not None and user_row.is_admin)
+        role_norm = normalize_role(link.role if link is not None else None)
+        if not is_admin and is_read_only(role_norm):
+            if role_norm == "VIEWER":
+                raise McpForbiddenError("只读成员（VIEWER）不能修改账套口径备忘")
+            raise McpForbiddenError(
+                f"当前账套角色「{role_norm or '空'}」不具备写权限，不能修改账套口径备忘")
+
+        cleaned = (accounting_notes or "").strip()
+        if len(cleaned) > _MAX_BOOK_NOTES_LEN:
+            raise McpBadRequest(
+                f"accounting_notes 最多 {_MAX_BOOK_NOTES_LEN} 字，当前收到 {len(cleaned)} 字；请精简为长期口径要点。")
+        want_prev = expected_previous.strip() if expected_previous is not None else None
+
+        book_row = write_db.scalar(
+            select(Book).where(Book.id == target_book_id).with_for_update()
+        )
+        if book_row is None:
             raise McpNotFoundError("账套不存在")
         prev = (book_row.accounting_notes or "").strip()
         if want_prev is not None and prev != want_prev:
@@ -1092,6 +1053,8 @@ def update_book_notes(
                 after={"accounting_notes": cleaned},
             )
             write_db.commit()
+        else:
+            write_db.rollback()
     except Exception:
         write_db.rollback()
         raise
