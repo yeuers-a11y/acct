@@ -48,6 +48,12 @@ from app.invoice.service import counterparty as invoice_counterparty
 from app.mcp.auth import accessible_books
 from app.mcp.caliber import (
     CATEGORY_CN,
+    SearchClause,
+    build_subject_paths,
+    clause_ilike_expr,
+    clause_matches_text,
+    decompose_search_clauses,
+    is_cash_code,
     iso,
     money_str,
     money_value,
@@ -55,6 +61,7 @@ from app.mcp.caliber import (
     parse_loose_amount,
     split_keywords,
     split_keywords_with_overflow,
+    subject_path_cte,
 )
 from app.mcp.errors import (
     McpBadRequest,
@@ -93,14 +100,15 @@ _DESC_GLOBAL_SEARCH = (
     "跨账套、跨年度、跨实体的一站式模糊定位入口。**当用户没说清哪本账、哪一年、"
     "或不确定关键词/金额藏在科目、凭证摘要、银行流水还是发票里时，优先调这个工具**。"
     "不传 book_id 时自动扫描当前用户全部有权限的活跃账套（默认跳过已归档账套，"
-    "传 include_archived=true 可包含归档账套）；也支持用 book_keyword 按账套名/公司名/别名收敛。"
-    "query 支持空格分隔的多词 AND 匹配（如 '张三 租金'），凭证侧同时搜凭证号、备注、"
-    "分录摘要与科目编码/名称；纯数字 query（如 '12800'）会自动同步按绝对值反查金额。"
+    "传 include_archived=true 可包含归档账套）；也支持用 book_keyword 按账套名/公司名/别名/口径备忘收敛。"
+    "query 支持空格分隔的多词 AND 匹配（如 '张三 租金'），并自动识别混合标识（如 '2#712'、'2#712黄晓楠'、"
+    "'云座2号/712'）按楼栋变体与房号/人名联合匹配完整科目路径与凭证摘要；纯数字 query（如 '12800'）会自动同步按绝对值反查金额。"
     "amount / min_amount / max_amount 按**绝对值**反查（兼容红字负数），同时匹配单条分录、"
     "整张凭证合计、银行/共享卡流水与发票价税合计。"
     "原生支持跨年 date_from/date_to，不会被悄悄夹窄。"
     "返回体包含：book_hits[]（凭证命中按账套×年度分布，**不做跨账套金额合计**）、"
-    "books[] / subjects[] / vouchers[] / fund_sources[] / bank_hits[] / invoices[] 各维度 Top-N 预览"
+    "touched_subjects[]（命中凭证/摘要的分录最常落脚的科目及完整路径 path 与 subject_id，即使关键词只写在摘要里也能直接定位科目）、"
+    "books[] / subjects[]（含完整 path）/ vouchers[] / fund_sources[] / bank_hits[] / invoices[] 各维度 Top-N 预览"
     "与 next_steps[] 精查指引（直接带出 book_id / year / subject_id / voucher_id / source_id）。"
 )
 
@@ -142,8 +150,21 @@ def _book_matches_tokens(book: Book, tokens: list[str]) -> bool:
         book.name or "",
         book.company_name or "",
         getattr(book, "aliases", "") or "",
+        getattr(book, "accounting_notes", "") or "",
     ]).casefold()
     return all(t.casefold() in haystack for t in tokens)
+
+
+def _book_matches_clauses(book: Book, clauses: list[SearchClause]) -> bool:
+    if not clauses:
+        return True
+    haystack = " ".join([
+        book.name or "",
+        book.company_name or "",
+        getattr(book, "aliases", "") or "",
+        getattr(book, "accounting_notes", "") or "",
+    ])
+    return all(clause_matches_text(haystack, c) for c in clauses)
 
 
 def _invoice_abs_amount_expr(column_expr):
@@ -158,30 +179,40 @@ def _search_subjects(
     db,
     book_ids: list[int],
     book_map: dict[int, Book],
-    tokens: list[str],
+    clauses: list[SearchClause],
     *,
     year: Optional[int],
     limit: int,
 ) -> tuple[int, list[dict[str, Any]]]:
-    if not book_ids or not tokens:
+    if not book_ids or not clauses:
         return 0, []
-    conds = [Subject.book_id.in_(book_ids)]
+    scope_conds = [Subject.book_id.in_(book_ids)]
     if year is not None:
-        conds.append(Subject.year == int(year))
-    for tok in tokens:
-        like = f"%{tok}%"
-        conds.append(or_(Subject.code.ilike(like), Subject.name.ilike(like)))
-    total = int(db.scalar(select(func.count(Subject.id)).where(*conds)) or 0)
+        scope_conds.append(Subject.year == int(year))
+    scope_clause = and_(*scope_conds)
+    p_cte = subject_path_cte(scope_clause, name="gs_subj_path")
+    conds = [scope_clause]
+    for clause in clauses:
+        conds.append(or_(
+            clause_ilike_expr(Subject.code, clause),
+            clause_ilike_expr(p_cte.c.path, clause),
+        ))
+    total = int(db.scalar(
+        select(func.count(Subject.id))
+        .join(p_cte, p_cte.c.id == Subject.id)
+        .where(*conds)
+    ) or 0)
     if not total:
         return 0, []
-    rows = db.scalars(
-        select(Subject)
+    paired = db.execute(
+        select(Subject, p_cte.c.path)
+        .join(p_cte, p_cte.c.id == Subject.id)
         .where(*conds)
-        .order_by(Subject.year.desc(), Subject.is_leaf.desc(), Subject.book_id.asc(), Subject.code.asc())
+        .order_by(Subject.year.desc(), Subject.level.asc(), Subject.book_id.asc(), Subject.code.asc())
         .limit(limit)
     ).all()
     items = []
-    for s in rows:
+    for s, path in paired:
         b = book_map.get(s.book_id)
         items.append({
             "book_id": s.book_id,
@@ -190,6 +221,7 @@ def _search_subjects(
             "year": s.year,
             "code": s.code,
             "name": s.name,
+            "path": str(path or s.name or ""),
             "category": s.category,
             "category_name": CATEGORY_CN.get(s.category or "", s.category),
             "direction": s.direction,
@@ -199,30 +231,27 @@ def _search_subjects(
     return total, items
 
 
-def _resolve_subject_ids_by_token(
+def _resolve_subject_ids_by_clause(
     db,
     book_ids: list[int],
-    tokens: list[str],
+    clauses: list[SearchClause],
     *,
     year: Optional[int],
-) -> dict[str, list[int]]:
-    """按词元预先捞出命中的科目 id（含子孙末级展开），避免在 entry EXISTS 里 join subject。"""
-    if not book_ids or not tokens:
+) -> dict[int, list[int]]:
+    """按检索子句预先捞出命中的科目 id（含子孙末级展开），避免在 entry EXISTS 里 join subject。"""
+    if not book_ids or not clauses:
         return {}
-    # 一次性按 OR 捞出命中任一词元的种子科目，同时按需展开父科目下级。
     or_conds = []
-    for tok in tokens:
-        like = f"%{tok}%"
-        or_conds.append(Subject.code.ilike(like))
-        or_conds.append(Subject.name.ilike(like))
+    for clause in clauses:
+        or_conds.append(clause_ilike_expr(Subject.code, clause))
+        or_conds.append(clause_ilike_expr(Subject.name, clause))
     seed_stmt = select(Subject).where(Subject.book_id.in_(book_ids), or_(*or_conds))
     if year is not None:
         seed_stmt = seed_stmt.where(Subject.year == int(year))
     seeds = list(db.scalars(seed_stmt).all())
     if not seeds:
-        return {tok: [] for tok in tokens}
+        return {idx: [] for idx in range(len(clauses))}
 
-    # 若命中了非末级父科目，再一次性捞出相关 (book_id, year) 的科目树做内存展开。
     need_tree_keys = {(s.book_id, s.year) for s in seeds if not s.is_leaf}
     children_map: dict[int, list[int]] = {}
     if need_tree_keys:
@@ -252,14 +281,14 @@ def _resolve_subject_ids_by_token(
                 stack.append(child)
         return sorted(out)
 
-    result: dict[str, list[int]] = {}
-    for tok in tokens:
-        low = tok.casefold()
+    result: dict[int, list[int]] = {}
+    for idx, clause in enumerate(clauses):
         matched_ids = [
             s.id for s in seeds
-            if low in (s.code or "").casefold() or low in (s.name or "").casefold()
+            if clause_matches_text(s.code or "", clause)
+            or clause_matches_text(s.name or "", clause)
         ]
-        result[tok] = _expand(matched_ids) if matched_ids else []
+        result[idx] = _expand(matched_ids) if matched_ids else []
     return result
 
 
@@ -294,7 +323,7 @@ def _search_vouchers_global(
     db,
     book_ids: list[int],
     book_map: dict[int, Book],
-    tokens: list[str],
+    clauses: list[SearchClause],
     *,
     year: Optional[int],
     date_from,
@@ -304,9 +333,9 @@ def _search_vouchers_global(
     explicit_hi: Optional[Decimal],
     auto_amount: Optional[Decimal],
     limit: int,
-) -> tuple[int, list[dict[str, Any]], list[dict[str, Any]]]:
+) -> tuple[int, list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
     if not book_ids:
-        return 0, [], []
+        return 0, [], [], []
 
     conds = [Voucher.book_id.in_(book_ids)]
     if year is not None:
@@ -318,24 +347,23 @@ def _search_vouchers_global(
     if not include_unposted:
         conds.append(Voucher.status == "POSTED")
 
-    # 文本条件（支持多词 AND；每词可命中凭证号 / 备注 / 分录摘要 / 科目名或编码）
+    # 文本条件（支持多词 AND；每词可命中凭证号 / 备注 / 分录摘要 / 科目名或编码及父科目展开）
     text_clause = None
-    subject_ids_by_token = _resolve_subject_ids_by_token(
-        db, book_ids, tokens, year=year
-    ) if tokens else {}
-    if tokens:
+    subject_ids_by_idx = _resolve_subject_ids_by_clause(
+        db, book_ids, clauses, year=year
+    ) if clauses else {}
+    if clauses:
         token_clauses = []
-        for tok in tokens:
-            like = f"%{tok}%"
+        for idx, clause in enumerate(clauses):
             e_alias = aliased(Entry)
-            sids = subject_ids_by_token.get(tok) or []
+            sids = subject_ids_by_idx.get(idx) or []
             entry_pred = (
-                or_(e_alias.summary.ilike(like), e_alias.subject_id.in_(sids))
-                if sids else e_alias.summary.ilike(like)
+                or_(clause_ilike_expr(e_alias.summary, clause), e_alias.subject_id.in_(sids))
+                if sids else clause_ilike_expr(e_alias.summary, clause)
             )
             token_clauses.append(or_(
-                Voucher.voucher_no.ilike(like),
-                Voucher.remark.ilike(like),
+                clause_ilike_expr(Voucher.voucher_no, clause),
+                clause_ilike_expr(Voucher.remark, clause),
                 exists(select(e_alias.id).where(
                     e_alias.book_id == Voucher.book_id,
                     e_alias.voucher_id == Voucher.id,
@@ -374,7 +402,7 @@ def _search_vouchers_global(
 
     total = sum(int(cnt or 0) for _bid, _yr, cnt, _mn, _mx in agg_rows)
     if not total:
-        return 0, [], []
+        return 0, [], [], []
 
     book_hits = []
     for bid, yr, cnt, mn, mx in agg_rows:
@@ -399,16 +427,82 @@ def _search_vouchers_global(
         .options(selectinload(Voucher.entries))
     ).unique().all())
 
+    # SQL 3：聚合命中分录最常落脚的末级科目（含摘要命中分录所挂科目），
+    # 让「关键词只写在摘要里、末级科目名只是房号」的场景也能一步拿到 subject_id 与完整 path。
+    touched_subjects: list[dict[str, Any]] = []
+    matched_v_subq = (
+        select(Voucher.id.label("vid"), Period.year.label("yr"))
+        .join(Period, Period.id == Voucher.period_id)
+        .where(*conds)
+        .subquery("gs_matched_v")
+    )
+    e_hit_conds = [Entry.book_id.in_(book_ids)]
+    all_matched_sids: set[int] = set()
+    for sids in subject_ids_by_idx.values():
+        all_matched_sids.update(sids)
+    if clauses:
+        per_entry_or = [clause_ilike_expr(Entry.summary, c) for c in clauses]
+        if all_matched_sids:
+            per_entry_or.append(Entry.subject_id.in_(sorted(all_matched_sids)))
+        if auto_amount is not None:
+            per_entry_or.append(func.abs(Entry.amount) == auto_amount)
+        e_hit_conds.append(or_(*per_entry_or))
+    elif explicit_lo is not None or explicit_hi is not None:
+        if explicit_lo is not None:
+            e_hit_conds.append(func.abs(Entry.amount) >= explicit_lo)
+        if explicit_hi is not None:
+            e_hit_conds.append(func.abs(Entry.amount) <= explicit_hi)
+
+    touched_rows = db.execute(
+        select(
+            Entry.book_id,
+            matched_v_subq.c.yr,
+            Entry.subject_id,
+            func.count(Entry.id).label("hit_entries"),
+            func.count(func.distinct(Entry.voucher_id)).label("hit_vouchers"),
+        )
+        .join(matched_v_subq, matched_v_subq.c.vid == Entry.voucher_id)
+        .where(*e_hit_conds)
+        .group_by(Entry.book_id, matched_v_subq.c.yr, Entry.subject_id)
+        .order_by(
+            func.count(Entry.id).desc(),
+            func.count(func.distinct(Entry.voucher_id)).desc(),
+            matched_v_subq.c.yr.desc(),
+            Entry.subject_id.asc(),
+        )
+        .limit(limit)
+    ).all()
+
     period_ids = {v.period_id for v in v_rows}
     period_map = {
         p.id: p for p in db.scalars(select(Period).where(Period.id.in_(period_ids))).all()
     } if period_ids else {}
     subj_ids = {e.subject_id for v in v_rows for e in v.entries}
+    subj_ids.update(int(r[2]) for r in touched_rows if r[2] is not None)
     subj_map = {
         s.id: s for s in db.scalars(select(Subject).where(Subject.id.in_(subj_ids))).all()
     } if subj_ids else {}
+    path_by_id = build_subject_paths(db, subj_map.values()) if subj_map else {}
 
-    low_tokens = [t.casefold() for t in tokens]
+    for bid, yr, sid, hit_e, hit_v in touched_rows:
+        s = subj_map.get(int(sid))
+        if s is None:
+            continue
+        b = book_map.get(int(bid))
+        touched_subjects.append({
+            "book_id": int(bid),
+            "book_name": b.name if b else "",
+            "year": int(yr),
+            "subject_id": s.id,
+            "code": s.code,
+            "name": s.name,
+            "path": path_by_id.get(int(s.id), s.name or ""),
+            "category": s.category or "",
+            "category_name": CATEGORY_CN.get(s.category or "", s.category or ""),
+            "hit_entries": int(hit_e or 0),
+            "hit_vouchers": int(hit_v or 0),
+        })
+
     previews: list[dict[str, Any]] = []
     for v in v_rows:
         entries = list(v.entries)
@@ -417,20 +511,28 @@ def _search_vouchers_global(
         ])
         period = period_map.get(v.period_id)
         b = book_map.get(v.book_id)
-        # 优先挑命中词元的分录摘要作为 preview，否则取首条非空摘要
         summary_preview = ""
         matched_subjects: list[str] = []
         seen_subj: set[str] = set()
         for e in entries:
             summ = (e.summary or "").strip()
             subj = subj_map.get(e.subject_id)
-            subj_label = f"{subj.code} {subj.name}" if subj else ""
-            if low_tokens:
-                if not summary_preview and summ and any(t in summ.casefold() for t in low_tokens):
+            subj_path = path_by_id.get(int(subj.id), subj.name or "") if subj else ""
+            subj_label = f"{subj.code} {subj_path}" if subj else ""
+            if clauses:
+                summ_hit = bool(summ and any(clause_matches_text(summ, c) for c in clauses))
+                subj_hit = bool(subj_label and any(clause_matches_text(subj_label, c) for c in clauses))
+                if not summary_preview and summ_hit:
                     summary_preview = summ
-                if subj_label and subj_label not in seen_subj and any(
-                    t in subj_label.casefold() for t in low_tokens
-                ):
+                # 无论是科目名/路径命中，还是分录摘要命中，都把所挂科目（含完整路径）带出来
+                if subj_label and subj_label not in seen_subj and (subj_hit or summ_hit):
+                    seen_subj.add(subj_label)
+                    matched_subjects.append(subj_label)
+            elif explicit_lo is not None or explicit_hi is not None:
+                amt_abs = abs(e.amount)
+                ok_lo = explicit_lo is None or amt_abs >= explicit_lo
+                ok_hi = explicit_hi is None or amt_abs <= explicit_hi
+                if ok_lo and ok_hi and subj_label and subj_label not in seen_subj:
                     seen_subj.add(subj_label)
                     matched_subjects.append(subj_label)
         if not summary_preview:
@@ -449,11 +551,11 @@ def _search_vouchers_global(
             "status": v.status,
             "remark": v.remark or "",
             "summary_preview": summary_preview,
-            "matched_subjects": matched_subjects[:5],
+            "matched_subjects": matched_subjects[:8],
             "total_debit": money_str(debit),
             "entry_count": len(entries),
         })
-    return total, book_hits, previews
+    return total, book_hits, previews, touched_subjects
 
 
 def _visible_shared_cards(tc, target_book_ids: set[int], *, filter_by_books: bool) -> list[dict]:
@@ -491,7 +593,7 @@ def _search_bank_global(
     tc,
     book_ids: list[int],
     book_map: dict[int, Book],
-    tokens: list[str],
+    clauses: list[SearchClause],
     *,
     filter_cards_by_books: bool,
     year: Optional[int],
@@ -511,8 +613,7 @@ def _search_bank_global(
 
     # 1) 资金卡/银行账户定位（仅在有文本词元时匹配）
     fund_sources: list[dict[str, Any]] = []
-    low_tokens = [t.casefold() for t in tokens]
-    if low_tokens:
+    if clauses:
         for item in visible_cards:
             card = item["card"]
             hay = " ".join([
@@ -521,8 +622,8 @@ def _search_bank_global(
                 str(card.get("account_no") or ""),
                 str(card.get("note") or ""),
                 " ".join(str(m.get("book_name") or "") for m in (card.get("members") or [])),
-            ]).casefold()
-            if all(t in hay for t in low_tokens):
+            ])
+            if all(clause_matches_text(hay, c) for c in clauses):
                 fund_sources.append({
                     "source_id": f"shared_card:{card.get('id')}",
                     "kind": "SHARED_CARD",
@@ -581,8 +682,8 @@ def _search_bank_global(
                     " ".join(bnames),
                     " ".join(anos),
                     " ".join(anames),
-                ]).casefold()
-                if all(t in hay for t in low_tokens):
+                ])
+                if all(clause_matches_text(hay, c) for c in clauses):
                     fund_sources.append({
                         "source_id": f"account:{bid}:{subj.id}",
                         "kind": "ACCOUNT",
@@ -611,17 +712,16 @@ def _search_bank_global(
             b_conds.append(BankStatementRow.tx_date <= date_to)
 
         text_clause = None
-        if tokens:
+        if clauses:
             t_conds = []
-            for tok in tokens:
-                like = f"%{tok}%"
+            for clause in clauses:
                 t_conds.append(or_(
-                    BankStatementRow.summary.ilike(like),
-                    BankStatementRow.purpose.ilike(like),
-                    BankStatementRow.counterparty_name.ilike(like),
-                    BankStatementRow.counterparty_account.ilike(like),
-                    BankStatement.bank_name.ilike(like),
-                    BankStatement.account_no.ilike(like),
+                    clause_ilike_expr(BankStatementRow.summary, clause),
+                    clause_ilike_expr(BankStatementRow.purpose, clause),
+                    clause_ilike_expr(BankStatementRow.counterparty_name, clause),
+                    clause_ilike_expr(BankStatementRow.counterparty_account, clause),
+                    clause_ilike_expr(BankStatement.bank_name, clause),
+                    clause_ilike_expr(BankStatement.account_no, clause),
                 ))
             text_clause = and_(*t_conds)
 
@@ -696,15 +796,14 @@ def _search_bank_global(
             sc_conds.append(SharedCardRow.tx_date <= date_to)
 
         sc_text = None
-        if tokens:
+        if clauses:
             sc_t_conds = []
-            for tok in tokens:
-                like = f"%{tok}%"
+            for clause in clauses:
                 sc_t_conds.append(or_(
-                    SharedCardRow.summary.ilike(like),
-                    SharedCardRow.purpose.ilike(like),
-                    SharedCardRow.cp_name.ilike(like),
-                    SharedCardRow.cp_account.ilike(like),
+                    clause_ilike_expr(SharedCardRow.summary, clause),
+                    clause_ilike_expr(SharedCardRow.purpose, clause),
+                    clause_ilike_expr(SharedCardRow.cp_name, clause),
+                    clause_ilike_expr(SharedCardRow.cp_account, clause),
                 ))
             sc_text = and_(*sc_t_conds)
 
@@ -766,7 +865,7 @@ def _search_invoices_global(
     db,
     book_ids: list[int],
     book_map: dict[int, Book],
-    tokens: list[str],
+    clauses: list[SearchClause],
     *,
     year: Optional[int],
     date_from,
@@ -788,19 +887,18 @@ def _search_invoices_global(
         conds.append(InvoiceRecord.issue_date <= date_to)
 
     text_clause = None
-    if tokens:
+    if clauses:
         t_conds = []
-        for tok in tokens:
-            like = f"%{tok}%"
+        for clause in clauses:
             v_alias = aliased(Voucher)
             t_conds.append(or_(
-                InvoiceRecord.invoice_no.ilike(like),
-                _counterparty_clause(tok),
-                _item_clause(tok),
+                clause_ilike_expr(InvoiceRecord.invoice_no, clause),
+                or_(*[_counterparty_clause(v) for v in clause.variants]),
+                or_(*[_item_clause(v) for v in clause.variants]),
                 exists(select(v_alias.id).where(
                     v_alias.id == InvoiceRecord.voucher_id,
                     v_alias.book_id == InvoiceRecord.book_id,
-                    v_alias.voucher_no.ilike(like),
+                    clause_ilike_expr(v_alias.voucher_no, clause),
                 )),
             ))
         text_clause = and_(*t_conds)
@@ -913,6 +1011,7 @@ def global_search(
     db = tc.db
 
     tokens, dropped_tokens = split_keywords_with_overflow(query)
+    clauses, was_decomposed = decompose_search_clauses(tokens)
     book_tokens, dropped_book_tokens = split_keywords_with_overflow(book_keyword)
     amt_exact = _money_opt(amount, "amount")
     amt_min = _money_opt(min_amount, "min_amount")
@@ -1015,7 +1114,13 @@ def global_search(
             + (f"（已跳过 {skipped_archived} 本已归档账套；传 include_archived=true 可纳入）。"
                if (not include_archived and skipped_archived) else "。")
         )
-    if len(tokens) > 1:
+    if was_decomposed:
+        notes.append(
+            "检测到混合标识，已按语义拆分为 "
+            + " + ".join(c.label for c in clauses)
+            + " 联合匹配科目全路径与凭证摘要。"
+        )
+    elif len(tokens) > 1:
         notes.append(f"关键词已按空格拆分为 {len(tokens)} 个 AND 词元：{' + '.join(tokens)}。")
     if dropped_tokens:
         notes.append(
@@ -1039,8 +1144,8 @@ def global_search(
     books_out: list[dict[str, Any]] = []
     if "books" in active_scopes:
         matched_books = (
-            [b for b, _r in target_pairs if _book_matches_tokens(b, tokens)]
-            if tokens else [b for b, _r in target_pairs]
+            [b for b, _r in target_pairs if _book_matches_clauses(b, clauses)]
+            if clauses else [b for b, _r in target_pairs]
         )
         for b in matched_books[:eff_limit]:
             books_out.append({
@@ -1048,31 +1153,32 @@ def global_search(
                 "book_name": b.name,
                 "company_name": b.company_name,
                 "aliases": getattr(b, "aliases", "") or "",
+                "accounting_notes": getattr(b, "accounting_notes", "") or "",
                 "role": role_map.get(b.id, ""),
                 "archived": bool(archived_map.get(b.id, False)),
                 "start_year": b.start_year,
             })
 
     subject_total, subjects_out = (
-        _search_subjects(db, target_book_ids, book_map, tokens, year=year, limit=eff_limit)
+        _search_subjects(db, target_book_ids, book_map, clauses, year=year, limit=eff_limit)
         if "subjects" in active_scopes else (0, [])
     )
 
-    voucher_total, book_hits_out, vouchers_out = (
+    voucher_total, book_hits_out, vouchers_out, touched_subjects_out = (
         _search_vouchers_global(
-            db, target_book_ids, book_map, tokens,
+            db, target_book_ids, book_map, clauses,
             year=year, date_from=d_from, date_to=d_to,
             include_unposted=include_unposted,
             explicit_lo=explicit_lo, explicit_hi=explicit_hi,
             auto_amount=abs(auto_amount) if auto_amount is not None else None,
             limit=eff_limit,
         )
-        if "vouchers" in active_scopes else (0, [], [])
+        if "vouchers" in active_scopes else (0, [], [], [])
     )
 
     fund_sources_out, bank_total, bank_hits_out = (
         _search_bank_global(
-            tc, target_book_ids, book_map, tokens,
+            tc, target_book_ids, book_map, clauses,
             filter_cards_by_books=(explicit_scoped or bool(book_tokens)),
             year=year, date_from=d_from, date_to=d_to,
             explicit_lo=explicit_lo, explicit_hi=explicit_hi,
@@ -1084,7 +1190,7 @@ def global_search(
 
     invoice_total, invoices_out = (
         _search_invoices_global(
-            db, target_book_ids, book_map, tokens,
+            db, target_book_ids, book_map, clauses,
             year=year, date_from=d_from, date_to=d_to,
             explicit_lo=explicit_lo, explicit_hi=explicit_hi,
             auto_amount=abs(auto_amount) if auto_amount is not None else None,
@@ -1093,17 +1199,38 @@ def global_search(
         if "invoices" in active_scopes else (0, [])
     )
 
+    # 若命中账套配置了账套口径备忘，主动提示给 agent（最多 3 本，避免冗长）
+    seen_note_books: set[int] = set()
+    for bid in [h["book_id"] for h in book_hits_out] + [b["book_id"] for b in books_out]:
+        if bid in seen_note_books or len(seen_note_books) >= 3:
+            continue
+        b_obj = book_map.get(bid)
+        b_notes = (getattr(b_obj, "accounting_notes", "") or "").strip() if b_obj else ""
+        if b_notes:
+            seen_note_books.add(bid)
+            notes.append(f"账套「{b_obj.name}」（book_id={bid}）口径备忘：{b_notes}")
+
     # 生成精查下一步建议
     next_steps: list[str] = []
     if book_hits_out:
         top = book_hits_out[0]
+        kw_arg = f", keyword={query!r}" if (query and not was_decomposed) else ""
         next_steps.append(
             f"凭证命中最多在「{top['book_name']}」（book_id={top['book_id']}, {top['year']} 年，"
-            f"{top['vouchers']} 张），可调用 search_vouchers(book_id={top['book_id']}, year={top['year']}, include_entries=true) 深入查看分录。")
+            f"{top['vouchers']} 张），可调用 search_vouchers(book_id={top['book_id']}, year={top['year']}{kw_arg}, "
+            "include_entries=true, entries_filter='match_only') 深入查看命中分录（避免复合凭证返回大量无关分录）。")
+    non_cash_touched = [ts for ts in touched_subjects_out if not is_cash_code(ts["code"])]
+    if non_cash_touched:
+        ts0 = non_cash_touched[0]
+        next_steps.append(
+            f"命中分录最常落脚在科目「{ts0['code']} {ts0['path']}」（book_id={ts0['book_id']}, {ts0['year']} 年，"
+            f"subject_id={ts0['subject_id']}，命中 {ts0['hit_entries']} 条分录），"
+            f"可调用 get_account_ledger_line(book_id={ts0['book_id']}, subject_code='{ts0['code']}', "
+            "from_period_code='earliest') 查看完整明细账或加 keyword 按摘要拆户。")
     if subjects_out:
         s0 = subjects_out[0]
         next_steps.append(
-            f"科目命中「{s0['code']} {s0['name']}」（book_id={s0['book_id']}, {s0['year']} 年），"
+            f"科目命中「{s0['code']} {s0['path']}」（book_id={s0['book_id']}, {s0['year']} 年），"
             f"可调用 ledger_balance(book_id={s0['book_id']}, subject_ids=[{s0['subject_id']}]) 查看余额。")
     if fund_sources_out:
         f0 = fund_sources_out[0]
@@ -1126,6 +1253,17 @@ def global_search(
         + len(fund_sources_out) + bank_total + invoice_total
     )
     if total_hits == 0:
+        if was_decomposed and len(clauses) > 1:
+            # 按区分度（非楼栋变体优先、长度更长优先）推荐单独试探的高熵词
+            retry_terms = sorted(
+                (c.raw for c in clauses if len(c.variants) == 1),
+                key=lambda s: (any("\u4e00" <= ch <= "\u9fff" for ch in s), len(s)),
+                reverse=True,
+            )
+            if retry_terms:
+                next_steps.append(
+                    f"组合条件未命中，可改用区分度更高的单词重试："
+                    + " 或 ".join(f"query={t!r}" for t in retry_terms[:2]) + "。")
         if archived_book_kw_matches:
             next_steps.append(
                 f"活跃账套未命中 book_keyword，但有 {archived_book_kw_matches} 本已归档账套名称匹配；"
@@ -1153,6 +1291,7 @@ def global_search(
         book_hits=book_hits_out,
         subject_total=subject_total,
         subjects=subjects_out,
+        touched_subjects=touched_subjects_out,
         voucher_total=voucher_total,
         vouchers=vouchers_out,
         fund_sources=fund_sources_out,

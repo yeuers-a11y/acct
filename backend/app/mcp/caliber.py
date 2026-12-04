@@ -27,10 +27,10 @@ from __future__ import annotations
 import re
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
-from typing import Optional
+from typing import Iterable, NamedTuple, Optional
 
-from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy import Text, cast, literal, or_, select
+from sqlalchemy.orm import Session, aliased
 
 from app.accounting.organize import CASH_SUBJECT_PREFIXES, cash_flow_kind
 from app.core.config import settings
@@ -317,12 +317,227 @@ def clamp_page(page: Optional[int]) -> int:
 
 # --------------------------------------------------------------------- 科目
 
-def subject_dict(subject: Subject, *, parent_code: Optional[str] = None) -> dict:
+SUBJECT_PATH_SEP = " › "
+
+_PATH_SEP_RE = re.compile(r"\s*(?:›|>|/|—|→|->|\s+-\s+)\s*")
+_BUILDING_HASH_RE = re.compile(r"^([A-Za-z0-9]{1,4})#(.*)$")
+_LEADING_ROOM_CODE_RE = re.compile(r"^([A-Za-z0-9]{2,10})(.*)$")
+_DATE_SLASH_RE = re.compile(r"^\d{4}/\d{1,2}(?:/\d{1,2})?$")
+_ROOM_CJK_RE = re.compile(r"^(\d{3,4})([\u4e00-\u9fff]{2,})$")
+_UNIT_PREFIXES = frozenset("元块万千百十亿年月日号层楼栋座室期折套间个次天人笔张份项度")
+
+
+class SearchClause(NamedTuple):
+    """单个检索子句：``variants`` 之间为 OR，多个 ``SearchClause`` 之间为 AND。"""
+
+    raw: str
+    variants: tuple[str, ...]
+    label: str
+
+
+def normalize_subject_path(raw: Optional[str]) -> str:
+    """把用户传入的路径分隔符（/ > › — -> 等）统一归一为 `` › ``。"""
+    if not raw:
+        return ""
+    cleaned = str(raw).replace("\u3000", " ").strip()
+    if not cleaned:
+        return ""
+    parts = [p.strip() for p in _PATH_SEP_RE.split(cleaned) if p.strip()]
+    return SUBJECT_PATH_SEP.join(parts)
+
+
+def build_subject_paths_from_loaded(subjects: Iterable[Subject]) -> dict[int, str]:
+    """在内存里基于已加载的科目集合拼出 ``{subject_id: 完整路径}``（零额外 SQL）。"""
+    by_id: dict[int, Subject] = {int(s.id): s for s in subjects}
+    memo: dict[int, str] = {}
+
+    def _resolve(sid: int) -> str:
+        if sid in memo:
+            return memo[sid]
+        chain: list[str] = []
+        seen: set[int] = set()
+        cur_id: Optional[int] = sid
+        while cur_id is not None and cur_id not in seen and len(chain) < 16:
+            seen.add(cur_id)
+            node = by_id.get(cur_id)
+            if node is None:
+                break
+            if node.name:
+                chain.append(node.name)
+            cur_id = int(node.parent_id) if node.parent_id is not None else None
+        path = SUBJECT_PATH_SEP.join(reversed(chain))
+        memo[sid] = path
+        return path
+
+    for sid in by_id:
+        _resolve(sid)
+    return memo
+
+
+def build_subject_paths(db: Session, subjects: Iterable[Subject]) -> dict[int, str]:
+    """批量向上回溯 ``parent_id`` 拼出完整科目路径（按主键 IN 分层查，不拉全表）。"""
+    seed_list = list(subjects)
+    if not seed_list:
+        return {}
+    nodes: dict[int, tuple[Optional[int], str]] = {
+        int(s.id): (int(s.parent_id) if s.parent_id is not None else None, s.name or "")
+        for s in seed_list
+    }
+    frontier = {pid for pid, _name in nodes.values() if pid is not None and pid not in nodes}
+    depth = 0
+    while frontier and depth < 16:
+        depth += 1
+        rows = db.execute(
+            select(Subject.id, Subject.parent_id, Subject.name).where(Subject.id.in_(frontier))
+        ).all()
+        next_frontier: set[int] = set()
+        for sid, pid, name in rows:
+            sid_i = int(sid)
+            pid_i = int(pid) if pid is not None else None
+            nodes[sid_i] = (pid_i, name or "")
+            if pid_i is not None and pid_i not in nodes:
+                next_frontier.add(pid_i)
+        frontier = next_frontier
+
+    memo: dict[int, str] = {}
+
+    def _resolve(sid: int) -> str:
+        if sid in memo:
+            return memo[sid]
+        chain: list[str] = []
+        seen: set[int] = set()
+        cur: Optional[int] = sid
+        while cur is not None and cur not in seen and len(chain) < 16:
+            seen.add(cur)
+            entry = nodes.get(cur)
+            if entry is None:
+                break
+            pid, name = entry
+            if name:
+                chain.append(name)
+            cur = pid
+        path = SUBJECT_PATH_SEP.join(reversed(chain))
+        memo[sid] = path
+        return path
+
+    return {int(s.id): _resolve(int(s.id)) for s in seed_list}
+
+
+def subject_path_cte(scope_clause=None, *, name: str = "subj_path"):
+    """构造 PostgreSQL 递归 CTE，输出 ``(id, path)``，支持全路径过滤与排序。"""
+    anchor = select(
+        Subject.id.label("id"),
+        cast(Subject.name, Text).label("path"),
+    ).where(Subject.parent_id.is_(None))
+    if scope_clause is not None:
+        anchor = anchor.where(scope_clause)
+    base = anchor.cte(name=name, recursive=True)
+    child = aliased(Subject)
+    rec = select(
+        child.id.label("id"),
+        (base.c.path + literal(SUBJECT_PATH_SEP) + child.name).label("path"),
+    ).where(child.parent_id == base.c.id)
+    return base.union_all(rec)
+
+
+def _building_clause(tag: str) -> SearchClause:
+    """把 ``2#`` / ``A#`` 展开为楼栋等价变体，绝不退化成单字符裸数字 ``2``。"""
+    variants = (f"{tag}#", f"{tag}号", f"{tag}栋", f"{tag}座")
+    return SearchClause(raw=f"{tag}#", variants=variants, label=f"{tag}#(含{tag}号/{tag}栋/{tag}座)")
+
+
+def decompose_search_clauses(
+    tokens: list[str], *, max_clauses: int = 10
+) -> tuple[list[SearchClause], bool]:
+    """把空格分词后的词元进一步识别混合标识（如 ``2#712``、``2#712黄晓楠``、``云座2号/712``）。
+
+    返回 ``(clauses, was_decomposed)``：
+    * 普通关键词保持 1:1 原样（零回归）；
+    * ``2#712`` 拆成 ``[2#(含2号/2栋/2座), 712]``，既能命中「云座2号 › 7层 › 712」，
+      又能命中摘要里字面写的「2#712」，且不产生单数字 ``2`` 的全表噪音；
+    * ``2#712黄晓楠`` 拆成 ``[2#(含2号/2栋/2座), 712, 黄晓楠]``；
+    * 刻意保护日期（``2026/03/01``）、凭证号（``记0019``）、尾号（``尾号3756``）、
+      带单位数字（``3260元`` / ``2026年度``）不被误拆。
+    """
+    clauses: list[SearchClause] = []
+    seen_keys: set[tuple[str, ...]] = set()
+    decomposed = False
+
+    def _add(clause: SearchClause) -> None:
+        key = tuple(v.casefold() for v in clause.variants)
+        if key in seen_keys or len(clauses) >= max_clauses:
+            return
+        seen_keys.add(key)
+        clauses.append(clause)
+
+    for tok in tokens:
+        if not tok:
+            continue
+        # 1) 按常见复合分隔符 / › 、 切分（保护日期 YYYY/MM/DD）
+        sub_parts = [tok]
+        if not _DATE_SLASH_RE.match(tok) and any(sep in tok for sep in ("/", "›", "、")):
+            split_parts = [p.strip() for p in re.split(r"[/›、]+", tok) if p.strip()]
+            if len(split_parts) >= 2:
+                sub_parts = split_parts
+                decomposed = True
+
+        for part in sub_parts:
+            # 2) 楼栋#号组合：2# / 2#712 / 2#712黄晓楠 / A#301张三
+            m_hash = _BUILDING_HASH_RE.match(part)
+            if m_hash:
+                b_tag, rest = m_hash.group(1), (m_hash.group(2) or "").strip("-_ ")
+                _add(_building_clause(b_tag))
+                decomposed = True
+                if rest:
+                    m_room = _LEADING_ROOM_CODE_RE.match(rest)
+                    if m_room:
+                        room, tail = m_room.group(1), (m_room.group(2) or "").strip("-_ ")
+                        _add(SearchClause(raw=room, variants=(room,), label=room))
+                        if tail:
+                            _add(SearchClause(raw=tail, variants=(tail,), label=tail))
+                    else:
+                        _add(SearchClause(raw=rest, variants=(rest,), label=rest))
+                continue
+
+            # 3) 3~4 位铺位/房号紧贴中文姓名（如 712黄晓楠），排除 2026年度 / 3260元 等单位词
+            m_rc = _ROOM_CJK_RE.match(part)
+            if m_rc and m_rc.group(2)[0] not in _UNIT_PREFIXES:
+                room, tail = m_rc.group(1), m_rc.group(2)
+                _add(SearchClause(raw=room, variants=(room,), label=room))
+                _add(SearchClause(raw=tail, variants=(tail,), label=tail))
+                decomposed = True
+                continue
+
+            _add(SearchClause(raw=part, variants=(part,), label=part))
+
+    return clauses, decomposed
+
+
+def clause_ilike_expr(column, clause: SearchClause):
+    """把单个 ``SearchClause`` 编译成 SQLAlchemy ``ILIKE`` 表达式。"""
+    if len(clause.variants) == 1:
+        return column.ilike(f"%{clause.variants[0]}%")
+    return or_(*[column.ilike(f"%{v}%") for v in clause.variants])
+
+
+def clause_matches_text(text: str, clause: SearchClause) -> bool:
+    """内存侧判断文本是否命中 ``SearchClause``。"""
+    low = (text or "").casefold()
+    return any(v.casefold() in low for v in clause.variants)
+
+
+def subject_dict(
+    subject: Subject,
+    *,
+    parent_code: Optional[str] = None,
+    path: Optional[str] = None,
+) -> dict:
     """一个科目的出参形状。**字段名英文、描述中文**（与出参规范一致）。"""
     return {
         "id": subject.id,
         "code": subject.code,
         "name": subject.name,
+        "path": path if path else (subject.name or ""),
         "category": subject.category,
         "category_name": CATEGORY_CN.get(subject.category or "", subject.category),
         "direction": subject.direction,
@@ -524,11 +739,14 @@ def period_dict(period: Period, *, vouchers: int = 0, posted: int = 0) -> dict:
 
 
 __all__ = [
-    "CASH_PREFIXES", "CATEGORY_CN", "McpPeriodError", "build_income_lookup",
-    "cash_flow_kind_of", "check_range", "clamp_page", "clamp_page_size",
-    "current_period", "find_period_by_code", "is_cash_code",
-    "iso", "known_years", "latest_closed_period", "match_keyword",
-    "money_str", "money_value", "months_between", "orient", "parse_date",
-    "parse_loose_amount", "parse_year", "period_dict", "resolve_year",
-    "split_keywords", "split_keywords_with_overflow", "subject_dict",
+    "CASH_PREFIXES", "CATEGORY_CN", "McpPeriodError", "SUBJECT_PATH_SEP",
+    "SearchClause", "build_income_lookup", "build_subject_paths",
+    "build_subject_paths_from_loaded", "cash_flow_kind_of", "check_range",
+    "clamp_page", "clamp_page_size", "clause_ilike_expr", "clause_matches_text",
+    "current_period", "decompose_search_clauses", "find_period_by_code",
+    "is_cash_code", "iso", "known_years", "latest_closed_period",
+    "match_keyword", "money_str", "money_value", "months_between",
+    "normalize_subject_path", "orient", "parse_date", "parse_loose_amount",
+    "parse_year", "period_dict", "resolve_year", "split_keywords",
+    "split_keywords_with_overflow", "subject_dict", "subject_path_cte",
 ]

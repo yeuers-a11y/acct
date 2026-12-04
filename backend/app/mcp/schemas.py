@@ -241,6 +241,8 @@ class BookSummary(_Row):
     name: str = Field(description="账套名")
     company_name: str = Field(description="公司名")
     aliases: str = Field(default="", description="账套别名/口语标签（供口语定位与筛选）")
+    accounting_notes: str = Field(
+        default="", description="账套专属口径与业务备忘（如铺位编号对应关系、共户按摘要拆户规则等）")
     role: str = Field(description="当前用户在这个账套的角色：OWNER/ACCOUNTANT/VIEWER")
     archived: bool = Field(default=False, description="是否已收起归档（归档账套可读不可写）")
     start_year: int = Field(description="账套启用年度")
@@ -290,6 +292,8 @@ class SubjectRow(_Row):
     book_name: Optional[str] = Field(default=None, description="跨账套查科目时的所属账套名")
     code: str = Field(description="科目编码")
     name: str = Field(description="科目名")
+    path: str = Field(
+        default="", description="完整科目路径（如「应付账款押金 › 云座2号 › 7层 › 712」），用于区分同名末级科目")
     category: str = Field(description="科目类别英文码：ASSET / LIABILITY / EQUITY / COST / PROFIT")
     category_name: str = Field(description="类别的中文名")
     direction: str = Field(description="自然方向：DEBIT 借 / CREDIT 贷")
@@ -339,6 +343,8 @@ class BookBrief(_Row):
     name: str = Field(description="账套名")
     company_name: str = Field(description="公司名")
     aliases: str = Field(default="", description="账套别名/口语标签")
+    accounting_notes: str = Field(
+        default="", description="账套专属口径与业务备忘（如铺位编号对应关系、共户按摘要拆户规则等）")
     role: str = Field(default="", description="当前用户在这个账套的角色：OWNER/ACCOUNTANT/VIEWER")
     archived: bool = Field(default=False, description="是否已收起归档（归档账套可读不可写）")
     start_year: int = Field(description="启用年度")
@@ -414,6 +420,8 @@ class VoucherEntryRow(_Row):
     subject_id: int = Field(description="科目 id（提案的 entries 用它）")
     subject_code: str = Field(description="科目编码")
     subject_name: str = Field(description="科目名")
+    subject_path: Optional[str] = Field(
+        default=None, description="完整科目路径（如「应付账款押金 › 云座2号 › 7层 › 712」），多级同名科目靠它消歧")
     direction: str = Field(description="方向：DEBIT 借 / CREDIT 贷")
     amount: str = Field(description="金额（两位小数的字符串；红字带负号）")
     summary: str = Field(description="摘要")
@@ -422,6 +430,10 @@ class VoucherEntryRow(_Row):
                     "false 只说明对方不是现金类 —— 可能是负债类（只计提）、"
                     "损益类（内部抵消，**不是付款依据**）或权益类（结转），"
                     "不能读成「没付」，也不能读成「计提了还没付」")
+    counterparty_cash_ambiguous: Optional[bool] = Field(
+        default=None,
+        description="仅当该凭证为多借多贷复合凭证且对侧同时含现金类与非现金类科目时为 true："
+                    "提示 counterparty_cash 按整张凭证判定，请结合分录摘要确认该笔是否实际收付款")
     aux_ref: Optional[dict[str, Any]] = Field(
         default=None,
         description="辅助核算引用（无辅助核算时不输出）；修改带辅助核算的凭证时可原样带回")
@@ -431,6 +443,10 @@ class VoucherEntryRow(_Row):
         data = handler(self)
         if not data.get("aux_ref"):
             data.pop("aux_ref", None)
+        if not data.get("subject_path"):
+            data.pop("subject_path", None)
+        if not data.get("counterparty_cash_ambiguous"):
+            data.pop("counterparty_cash_ambiguous", None)
         return data
 
 
@@ -557,6 +573,7 @@ class BalanceRow(_Row):
                     "余额行的 code 不能直接传进那两个工具）")
     code: str = Field(description="科目编码")
     name: str = Field(description="科目名")
+    path: str = Field(default="", description="完整科目路径（如「应付账款押金 › 云座2号 › 7层 › 712」）")
     category: str = Field(description="科目类别")
     category_name: str = Field(description="类别的中文名")
     direction: Optional[str] = Field(default=None, description="科目的自然方向")
@@ -612,6 +629,7 @@ class PeriodBalanceRow(_Row):
     subject_id: int = Field(description="科目 id")
     code: str = Field(description="科目编码")
     name: str = Field(description="科目名")
+    path: str = Field(default="", description="完整科目路径")
     category: str = Field(description="科目类别")
     category_name: str = Field(description="类别的中文名")
     opening: Union[str, float] = Field(description="该期期初余额（带符号：借正贷负）")
@@ -1470,6 +1488,23 @@ class SharedCardLedgerRow(_Row):
         description="这一笔**是否在有效的人工核对组里**（按组里的分录 id 判定；"
                     "撤销过的组不算有效）。与两侧余额是否相等、凭证是否记账都无关；"
                     "false 只说明此刻不在任何有效组里，不等于从未核对过。")
+    counterparty_cash: Optional[bool] = Field(
+        default=None,
+        description="include_counterparty=true 时提供：该分录所在凭证的对侧是否含现金类科目（1001/1002/1012）")
+    counterparty_subjects: Optional[list[str]] = Field(
+        default=None,
+        description="include_counterparty=true 时提供：对侧科目（编码+完整路径）预览")
+    is_compound_voucher: Optional[bool] = Field(
+        default=None,
+        description="include_counterparty=true 时提供：是否多借多贷复合凭证且对侧同时含现金与非现金科目")
+
+    @model_serializer(mode="wrap")
+    def _omit_optional_counterparty(self, handler):
+        data = handler(self)
+        for key in ("counterparty_cash", "counterparty_subjects", "is_compound_voucher"):
+            if data.get(key) is None:
+                data.pop(key, None)
+        return data
 
 
 class SharedCardLedgerLineResult(McpResult):
@@ -1680,7 +1715,11 @@ class AccountLedgerLineResult(McpResult):
                     "金额**带符号**（借正贷负）")
     summary: dict[str, Any] = Field(
         default_factory=dict,
-        description="全范围合计 {opening, debit, credit, closing, entry_count}")
+        description="全范围合计 {opening, debit, credit, closing, entry_count}（始终为该科目全口径，不随 keyword 缩窄）")
+    filtered_summary: Optional[dict[str, Any]] = Field(
+        default=None,
+        description="传入 keyword 按分录摘要筛选时，命中分录的借/贷/净额小计"
+                    "（{keyword, tokens, entry_count, debit, credit, net, abs_net, side}）")
     rows: list[AccountLedgerRow] = Field(default_factory=list, description="当前页账面分录")
     page: int = Field(default=1, description="当前页")
     page_size: int = Field(default=0, description="每页条数")
@@ -1688,7 +1727,14 @@ class AccountLedgerLineResult(McpResult):
         default=None,
         description="分页自描述：请求的页长、实际页长、**本次内联行数**、还有没有下一页。"
                     "翻页按 page_size_effective 算，不要按 returned")
-    total: int = Field(default=0, description="范围内账面分录总笔数（不受分页影响）")
+    total: int = Field(default=0, description="范围内账面分录总笔数（传 keyword 时为命中笔数，不受分页影响）")
+
+    @model_serializer(mode="wrap")
+    def _omit_empty_filtered_summary(self, handler):
+        data = handler(self)
+        if data.get("filtered_summary") is None:
+            data.pop("filtered_summary", None)
+        return data
 
 
 # --------------------------------------------------------------------- 报表设计
@@ -1797,6 +1843,8 @@ class GlobalBookHit(_Row):
     book_name: str = Field(description="账套名")
     company_name: str = Field(description="公司名")
     aliases: str = Field(default="", description="账套别名/口语标签")
+    accounting_notes: str = Field(
+        default="", description="账套专属口径与业务备忘（如铺位编号对应关系、共户按摘要拆户规则等）")
     role: str = Field(default="", description="当前用户角色")
     archived: bool = Field(default=False, description="是否已收起归档")
     start_year: int = Field(description="起始会计年度")
@@ -1811,11 +1859,28 @@ class GlobalSubjectHit(_Row):
     year: int = Field(description="所属会计年度")
     code: str = Field(description="科目编码")
     name: str = Field(description="科目名")
+    path: str = Field(default="", description="完整科目路径（如「应付账款押金 › 云座2号 › 7层 › 712」）")
     category: str = Field(description="科目类别英文码")
     category_name: str = Field(description="科目类别中文名")
     direction: str = Field(description="自然方向：DEBIT / CREDIT")
     is_leaf: bool = Field(description="是否末级")
     active: bool = Field(description="是否启用")
+
+
+class GlobalTouchedSubject(_Row):
+    """全局定位中，命中凭证/摘要的分录最常落脚的末级科目（便于直接下钻明细账）。"""
+
+    book_id: int = Field(description="账套 id")
+    book_name: str = Field(default="", description="账套名")
+    year: int = Field(description="所属会计年度")
+    subject_id: int = Field(description="科目 id（年度专属）")
+    code: str = Field(description="科目编码")
+    name: str = Field(description="科目名")
+    path: str = Field(default="", description="完整科目路径（如「应付账款押金 › 云座2号 › 7层 › 712」）")
+    category: str = Field(default="", description="科目类别英文码")
+    category_name: str = Field(default="", description="科目类别中文名")
+    hit_entries: int = Field(default=0, description="命中分录条数")
+    hit_vouchers: int = Field(default=0, description="命中凭证张数")
 
 
 class GlobalVoucherBookSummary(_Row):
@@ -1844,7 +1909,7 @@ class GlobalVoucherHit(_Row):
     remark: str = Field(default="", description="备注")
     summary_preview: str = Field(default="", description="命中的分录摘要预览")
     matched_subjects: list[str] = Field(
-        default_factory=list, description="命中的科目（编码+名称）预览")
+        default_factory=list, description="命中的科目（编码+完整路径；含摘要命中分录所挂科目）预览")
     total_debit: str = Field(description="凭证借方合计")
     entry_count: int = Field(default=0, description="分录条数")
 
@@ -1916,7 +1981,11 @@ class GlobalSearchResult(McpResult):
         default_factory=list,
         description="凭证命中按「账套×年度」的分布概览（不做跨账套金额合计；用于快速锁定哪本账哪一年）")
     subject_total: int = Field(default=0, description="跨账套命中的科目总数")
-    subjects: list[GlobalSubjectHit] = Field(default_factory=list, description="命中的科目预览")
+    subjects: list[GlobalSubjectHit] = Field(default_factory=list, description="命中的科目预览（含完整 path）")
+    touched_subjects: list[GlobalTouchedSubject] = Field(
+        default_factory=list,
+        description="命中凭证/摘要的分录最常落脚的科目汇总（含 subject_id 与完整 path；"
+                    "即使关键词只写在摘要里，也可直接据此下钻 get_account_ledger_line）")
     voucher_total: int = Field(default=0, description="跨账套命中的凭证总张数")
     vouchers: list[GlobalVoucherHit] = Field(default_factory=list, description="命中的凭证预览（按日期倒序）")
     fund_sources: list[GlobalFundSourceHit] = Field(
@@ -1940,7 +2009,8 @@ __all__ = [
     "FundLineSummary",
     "FundSource", "FundSourceListResult",
     "GlobalBankHit", "GlobalBookHit", "GlobalFundSourceHit", "GlobalInvoiceHit",
-    "GlobalSearchResult", "GlobalSubjectHit", "GlobalVoucherBookSummary",
+    "GlobalSearchResult", "GlobalSubjectHit", "GlobalTouchedSubject",
+    "GlobalVoucherBookSummary",
     "GlobalVoucherHit",
     "IncomeExpenseTrendResult",
     "LedgerBalanceResult", "ListBooksResult",

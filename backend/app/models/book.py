@@ -42,6 +42,7 @@ from sqlalchemy import (
     Numeric,
     SmallInteger,
     String,
+    Text,
     UniqueConstraint,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -63,6 +64,8 @@ class Book(Base, TimestampMixin):
     name: Mapped[str] = mapped_column(String(128), nullable=False)
     # 账套别名/口语标签（逗号或空格分隔，如「民宿, 尾号3756」），供全局搜索与口语定位
     aliases: Mapped[str] = mapped_column(String(256), default="", server_default="", nullable=False)
+    # 账套专属口径与业务备忘（如铺位口语与科目树对应关系、同铺位换租户按摘要拆户规则），供 MCP 主动提示
+    accounting_notes: Mapped[str] = mapped_column(Text, default="", server_default="", nullable=False)
     # 账套的**起始**会计年度。年度结转不会新建账套，只是往后追加年度，
     # 所以这里记的是「这套账从哪一年开始」，而不是「当前是哪一年」。
     start_year: Mapped[int] = mapped_column(Integer, nullable=False)

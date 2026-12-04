@@ -38,11 +38,15 @@ from app.accounting.periods import current_accounting_year
 from app.accounting.years import subjects_of
 from app.api.books import _years_of
 from app.mcp.auth import accessible_books, is_readonly_all_books
-from app.mcp.caliber import (CATEGORY_CN, all_periods, clamp_page, clamp_page_size,
-                              current_period, find_period_by_code, is_cash_code, iso,
-                              known_years, latest_closed_period, match_keyword,
-                              money_str, period_dict, resolve_year, split_keywords,
-                              split_keywords_with_overflow, subject_dict)
+from app.mcp.caliber import (CATEGORY_CN, SUBJECT_PATH_SEP, all_periods,
+                               build_subject_paths, clamp_page, clamp_page_size,
+                               clause_ilike_expr, current_period,
+                               decompose_search_clauses, find_period_by_code,
+                               is_cash_code, iso, known_years,
+                               latest_closed_period, match_keyword, money_str,
+                               normalize_subject_path, period_dict, resolve_year,
+                               split_keywords, split_keywords_with_overflow,
+                               subject_dict, subject_path_cte)
 from app.mcp.errors import McpBadRequest
 from app.mcp.schemas import (
     AccountingContextResult,
@@ -266,8 +270,8 @@ def _init_brief(state: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
 # 而不是字面量。
 
 _DESC_LIST_BOOKS = (
-    "列出当前令牌用户**有授权**的账套，以及每个账套的年度结账进度与初始化进度。"
-    "支持可选 keyword 按账套名/公司名/别名模糊筛选（空格多词 AND），"
+    "列出当前令牌用户**有授权**的账套，以及每个账套的年度结账进度、初始化进度与账套口径备忘（accounting_notes）。"
+    "支持可选 keyword 按账套名/公司名/别名/口径备忘模糊筛选（空格多词 AND），"
     "以及 include_archived=false 只看未归档的活跃账套（默认 true 含归档，活跃账套排在前面）。"
     "years[] 里的 year 是会计年度、total 是该年的期间总数、closed 是已结账期数、"
     "vouchers 是凭证数，posted_vouchers / unposted_vouchers 是真实记账进度，"
@@ -281,10 +285,11 @@ _DESC_LIST_PERIODS = (
 
 _DESC_FIND_SUBJECTS = (
     "按年度查科目表（支持单账套，也支持不传 book_id 跨全部有权限的活跃账套查科目）。"
-    "keyword 同时模糊匹配**科目编码与科目名**（大小写不敏感，支持空格多词 AND），"
-    "一次可命中多个（例：keyword='租赁' 命中「房屋租赁费」）；"
-    "要精确取某一个科目（例如编码 1122 本身而不是它以 1122 开头的两百多个下级）"
-    "请用 exact_code。"
+    "每个科目均返回完整层级路径 `path`（如「应付账款押金 › 云座2号 › 7层 › 712」），用于一眼区分同名末级科目。"
+    "keyword 同时模糊匹配**科目编码与完整科目路径**（大小写不敏感，空格多词 AND，支持跨父子级联匹配如 '押金 2号 712' 或混合标识 '2#712'）；"
+    "也支持 path_prefix 按路径前缀/分支过滤、parent_code 只看某父科目的直接下级、max_level 限制最大级次。"
+    "按 code_prefix 查子树且未限制 only_leaf=true 时，优先按级次从浅到深返回（父级排在末级前，不被铺位明细挤出）。"
+    "要精确取某一个科目（例如编码 1122 本身而不是它以 1122 开头的两百多个下级）请用 exact_code。"
     "不传 year 时取该账套**当前在记的那一年**（不是服务器日历年）。"
     "同一编码在不同年度是两个科目、两个 id，跨年请显式指定 year。"
     "传 include_balance=true 时会顺带计算并返回每个命中科目的最新期末余额与借贷方向"
@@ -294,8 +299,8 @@ _DESC_FIND_SUBJECTS = (
 
 _DESC_ACCOUNTING_CONTEXT = (
     "账套的「现在是什么情况」：当前在记的会计年度、当前期间、"
-    "最近一期已结账的期间、当年的科目数与凭证数、现金类科目清单，"
-    "以及这个账套有哪些年度的科目表。"
+    "最近一期已结账的期间、当年的科目数与凭证数、现金类科目清单、"
+    "账套口径备忘（accounting_notes），以及这个账套有哪些年度的科目表。"
 )
 
 
@@ -338,6 +343,7 @@ def list_books(
                 book.name or "",
                 book.company_name or "",
                 getattr(book, "aliases", "") or "",
+                getattr(book, "accounting_notes", "") or "",
             ]).casefold()
             if not all(t.casefold() in hay for t in tokens):
                 continue
@@ -367,6 +373,7 @@ def list_books(
             "name": book.name,
             "company_name": book.company_name,
             "aliases": getattr(book, "aliases", "") or "",
+            "accounting_notes": getattr(book, "accounting_notes", "") or "",
             "role": role,
             "archived": is_arch,
             "start_year": book.start_year,
@@ -509,12 +516,18 @@ def find_subjects(
                     "（需至少提供一个筛选条件）")] = None,
     year: Year = None,
     keyword: Annotated[LooseText, Field(
-        description="同时模糊匹配科目编码与科目名，大小写不敏感，支持空格多词 AND")] = None,
+        description="同时模糊匹配科目编码与完整科目路径（支持空格多词 AND、跨父子级匹配如 '押金 云座2号 712'，也支持 '2#712'）")] = None,
     exact_code: Annotated[LooseText, Field(
         description="按科目编码**精确**匹配（不做前缀/模糊）；取某个具体科目时用它，"
                     "避免 keyword='1122' 一下命中两百多个")] = None,
     code_prefix: Annotated[LooseText, Field(
-        description="按科目编码前缀匹配（如 '1002' 只命中 1002 及其下级，不会误命中名称里含 1002 的其它科目）")] = None,
+        description="按科目编码前缀匹配（如 '1002' 只命中 1002 及其下级；未设 only_leaf=true 时按级次从浅到深返回，父级优先）")] = None,
+    path_prefix: Annotated[LooseText, Field(
+        description="按完整科目路径前缀或分支路径过滤（分隔符支持 › / > —，如 '应付账款押金 › 云座2号' 或 '云座2号/7层'）")] = None,
+    parent_code: Annotated[LooseText, Field(
+        description="只返回该编码科目的**直接下级**（如传 '220204' 只看云座2号下面的各楼层，不被更深层的末级明细挤出）")] = None,
+    max_level: Annotated[Optional[int], Field(
+        description="只返回级次 ≤ max_level 的科目（如 max_level=3 看前三级科目树结构）")] = None,
     category: Annotated[Optional[str], Field(
         description="科目类别：ASSET/LIABILITY/EQUITY/COST/PROFIT；也收中文名",
         json_schema_extra={"enum": [
@@ -540,24 +553,49 @@ def find_subjects(
     page: Page = 1,
     page_size: PageSize = None,
 ) -> FindSubjectsResult:
-    """按年度查科目表，支持单账套或跨授权账套模糊匹配与可选余额挂载。"""
+    """按年度查科目表，支持单账套或跨授权账套全路径匹配、树导航与可选余额挂载。"""
     tc = current_tool_context(ctx)
     db = tc.db
     want_category = _normalize_category(category)
     want_direction = _normalize_direction(direction)
     clean_exact = exact_code.strip() if exact_code and exact_code.strip() else None
     clean_prefix = code_prefix.strip() if code_prefix and code_prefix.strip() else None
+    clean_parent = parent_code.strip() if parent_code and parent_code.strip() else None
+    clean_path_prefix = normalize_subject_path(path_prefix) or None
+    if max_level is not None and int(max_level) < 1:
+        raise McpBadRequest(f"max_level 必须是 ≥ 1 的整数，收到的是 {max_level!r}")
     kw_tokens, dropped_kw_tokens = split_keywords_with_overflow(keyword)
+    kw_clauses, kw_decomposed = decompose_search_clauses(kw_tokens)
+    need_path_filter = bool(kw_clauses or clean_path_prefix)
+    bfs_parent_first = bool(clean_prefix and not only_leaf and not clean_parent)
 
-    def _common_filters() -> list:
+    def _common_filters(path_col=None, parent_scope_clause=None) -> list:
         conds = []
         if clean_exact:
             conds.append(Subject.code == clean_exact)
         if clean_prefix:
             conds.append(Subject.code.startswith(clean_prefix))
-        for tok in kw_tokens:
-            like = f"%{tok}%"
-            conds.append(or_(Subject.code.ilike(like), Subject.name.ilike(like)))
+        if clean_parent and parent_scope_clause is not None:
+            parent_subq = select(Subject.id).where(parent_scope_clause, Subject.code == clean_parent)
+            conds.append(Subject.parent_id.in_(parent_subq))
+        if clean_path_prefix and path_col is not None:
+            conds.append(or_(
+                path_col.ilike(f"{clean_path_prefix}%"),
+                path_col.ilike(f"%{SUBJECT_PATH_SEP}{clean_path_prefix}%"),
+            ))
+        for clause in kw_clauses:
+            if path_col is not None:
+                conds.append(or_(
+                    clause_ilike_expr(Subject.code, clause),
+                    clause_ilike_expr(path_col, clause),
+                ))
+            else:
+                conds.append(or_(
+                    clause_ilike_expr(Subject.code, clause),
+                    clause_ilike_expr(Subject.name, clause),
+                ))
+        if max_level is not None:
+            conds.append(Subject.level <= int(max_level))
         if want_category:
             conds.append(Subject.category == want_category)
         if want_direction:
@@ -574,10 +612,13 @@ def find_subjects(
 
     if book_id is None:
         # 跨账套科目查询模式：必须至少带一个筛选条件，防无条件拖出全库 2.8 万科目
-        if not (clean_exact or clean_prefix or kw_tokens or want_category or want_direction):
+        if not (
+            clean_exact or clean_prefix or clean_parent or clean_path_prefix
+            or kw_clauses or want_category or want_direction
+        ):
             raise McpBadRequest(
                 "不传 book_id 跨账套查科目时，至少需提供 keyword、exact_code、code_prefix、"
-                "category 或 direction 之一；若要看单本账完整科目表，请传入 book_id。")
+                "path_prefix、parent_code、category 或 direction 之一；若要看单本账完整科目表，请传入 book_id。")
         if period_code:
             raise McpBadRequest("跨账套查科目不支持单账套 period_code；请省略 period_code 或指定 book_id")
         from app.models import UserBook
@@ -605,7 +646,6 @@ def find_subjects(
                                     effective=size, returned=0, total=0),
                 items=[], hint=None,
             )
-        common = _common_filters()
         if year is not None:
             scope_clause = and_(Subject.book_id.in_(target_ids), Subject.year == int(year))
         else:
@@ -619,16 +659,42 @@ def find_subjects(
                 pair_clauses.append(and_(Subject.book_id == b.id, Subject.year == cur_y))
             scope_clause = or_(*pair_clauses)
 
-        total = int(db.scalar(
-            select(func.count(Subject.id)).where(scope_clause, *common)
-        ) or 0)
-        window = list(db.scalars(
-            select(Subject)
-            .where(scope_clause, *common)
-            .order_by(Subject.book_id.asc(), Subject.code.asc())
-            .offset(start)
-            .limit(size)
-        ).all()) if total else []
+        order_cols = (
+            (Subject.book_id.asc(), Subject.level.asc(), Subject.code.asc())
+            if bfs_parent_first else (Subject.book_id.asc(), Subject.code.asc())
+        )
+        path_by_id: dict[int, str] = {}
+        if need_path_filter:
+            p_cte = subject_path_cte(scope_clause, name="fs_cross_path")
+            common = _common_filters(path_col=p_cte.c.path, parent_scope_clause=scope_clause)
+            total = int(db.scalar(
+                select(func.count(Subject.id))
+                .join(p_cte, p_cte.c.id == Subject.id)
+                .where(scope_clause, *common)
+            ) or 0)
+            paired = list(db.execute(
+                select(Subject, p_cte.c.path)
+                .join(p_cte, p_cte.c.id == Subject.id)
+                .where(scope_clause, *common)
+                .order_by(*order_cols)
+                .offset(start)
+                .limit(size)
+            ).all()) if total else []
+            window = [s for s, _p in paired]
+            path_by_id = {int(s.id): str(p or s.name or "") for s, p in paired}
+        else:
+            common = _common_filters(parent_scope_clause=scope_clause)
+            total = int(db.scalar(
+                select(func.count(Subject.id)).where(scope_clause, *common)
+            ) or 0)
+            window = list(db.scalars(
+                select(Subject)
+                .where(scope_clause, *common)
+                .order_by(*order_cols)
+                .offset(start)
+                .limit(size)
+            ).all()) if total else []
+            path_by_id = build_subject_paths(db, window) if window else {}
 
         parent_ids = {row.parent_id for row in window if row.parent_id is not None}
         code_by_id = dict(db.execute(
@@ -637,7 +703,11 @@ def find_subjects(
 
         items = []
         for row in window:
-            d = subject_dict(row, parent_code=code_by_id.get(row.parent_id))
+            d = subject_dict(
+                row,
+                parent_code=code_by_id.get(row.parent_id),
+                path=path_by_id.get(int(row.id)),
+            )
             d["book_id"] = row.book_id
             d["book_name"] = book_map[row.book_id].name if row.book_id in book_map else ""
             items.append(d)
@@ -653,6 +723,11 @@ def find_subjects(
             + ("查各自当前在记年度的科目表。" if year is None else f"查 {int(year)} 年度科目表。"),
             f"共命中 {total} 个科目，本次返回第 {current_page} 页（每页最多 {size} 个）。",
         ]
+        if bfs_parent_first:
+            notes.append("按 code_prefix 查询且未限定末级：已按级次从浅到深排序（父级优先），避免父科目被末级明细挤出。")
+        if kw_decomposed:
+            notes.append("关键词含混合标识，已自动拆分并在完整科目路径上联合匹配："
+                         + " + ".join(c.label for c in kw_clauses) + "。")
         if include_balance:
             notes.append(
                 "已附带各科目最新期间的期末余额（balance_period / closing / side，按账簿引擎口径；"
@@ -688,18 +763,40 @@ def find_subjects(
         target_period.year if (year is None and target_period is not None)
         else resolve_year(db, book, year)
     )
-    conds = [Subject.book_id == book_id, *_common_filters()]
-
-    total = int(db.scalar(
-        select(func.count(Subject.id)).where(Subject.year == resolved_year, *conds)
-    ) or 0)
-    window = list(db.scalars(
-        select(Subject)
-        .where(Subject.year == resolved_year, *conds)
-        .order_by(Subject.code)
-        .offset(start)
-        .limit(size)
-    ).all()) if total else []
+    single_scope = and_(Subject.book_id == book_id, Subject.year == resolved_year)
+    order_cols = (Subject.level.asc(), Subject.code.asc()) if bfs_parent_first else (Subject.code.asc(),)
+    path_by_id = {}
+    if need_path_filter:
+        p_cte = subject_path_cte(single_scope, name="fs_single_path")
+        conds = [single_scope, *_common_filters(path_col=p_cte.c.path, parent_scope_clause=single_scope)]
+        total = int(db.scalar(
+            select(func.count(Subject.id))
+            .join(p_cte, p_cte.c.id == Subject.id)
+            .where(*conds)
+        ) or 0)
+        paired = list(db.execute(
+            select(Subject, p_cte.c.path)
+            .join(p_cte, p_cte.c.id == Subject.id)
+            .where(*conds)
+            .order_by(*order_cols)
+            .offset(start)
+            .limit(size)
+        ).all()) if total else []
+        window = [s for s, _p in paired]
+        path_by_id = {int(s.id): str(p or s.name or "") for s, p in paired}
+    else:
+        conds = [single_scope, *_common_filters(parent_scope_clause=single_scope)]
+        total = int(db.scalar(
+            select(func.count(Subject.id)).where(*conds)
+        ) or 0)
+        window = list(db.scalars(
+            select(Subject)
+            .where(*conds)
+            .order_by(*order_cols)
+            .offset(start)
+            .limit(size)
+        ).all()) if total else []
+        path_by_id = build_subject_paths(db, window) if window else {}
 
     parent_ids = {row.parent_id for row in window if row.parent_id is not None}
     code_by_id = dict(db.execute(
@@ -707,7 +804,11 @@ def find_subjects(
     ).all()) if parent_ids else {}
 
     items = [
-        subject_dict(row, parent_code=code_by_id.get(row.parent_id))
+        subject_dict(
+            row,
+            parent_code=code_by_id.get(row.parent_id),
+            path=path_by_id.get(int(row.id)),
+        )
         for row in window
     ]
     if include_balance and items:
@@ -722,6 +823,11 @@ def find_subjects(
                  else "（按入参指定）")),
         f"共命中 {total} 个科目，本次返回第 {current_page} 页（每页最多 {size} 个）。",
     ]
+    if bfs_parent_first:
+        notes.append("按 code_prefix 查询且未限定末级：已按级次从浅到深排序（父级优先），避免父科目被末级明细挤出。")
+    if kw_decomposed:
+        notes.append("关键词含混合标识，已自动拆分并在完整科目路径上联合匹配："
+                     + " + ".join(c.label for c in kw_clauses) + "。")
     if dropped_kw_tokens:
         notes.append(
             f"keyword 超过单次上限 8 个词元，以下 {len(dropped_kw_tokens)} 个词未参与筛选："
@@ -743,15 +849,22 @@ def find_subjects(
                 f"该账套 {resolved_year} 年还没有科目表；"
                 f"现有科目表的年度是 {known_years(db, book_id) or '（无）'}。")
         # 单条 DISTINCT year SQL 查其他年度是否有同一筛选命中（取代全量加载历年科目表）。
-        other = sorted(
-            int(y) for y in db.scalars(
+        other_scope = and_(Subject.book_id == book_id, Subject.year != resolved_year)
+        if need_path_filter:
+            other_cte = subject_path_cte(other_scope, name="fs_other_year_path")
+            other_conds = _common_filters(path_col=other_cte.c.path, parent_scope_clause=other_scope)
+            other_stmt = (
                 select(Subject.year)
-                .where(Subject.year != resolved_year, *conds)
+                .join(other_cte, other_cte.c.id == Subject.id)
+                .where(other_scope, *other_conds)
                 .distinct()
-            ).all()
-        )
+            )
+        else:
+            other_conds = _common_filters(parent_scope_clause=other_scope)
+            other_stmt = select(Subject.year).where(other_scope, *other_conds).distinct()
+        other = sorted(int(y) for y in db.scalars(other_stmt).all())
         if other:
-            what = "编码" if (clean_exact or clean_prefix) else "关键字"
+            what = "编码" if (clean_exact or clean_prefix or clean_parent) else "关键字"
             hint = (f"本次查的是 {resolved_year} 年度科目表，没有命中；"
                     f"但同样的{what}在 {'、'.join(str(y) for y in other)} 年的"
                     f"科目表里存在 —— 科目表每个会计年度各有一份，请显式指定 year。")
@@ -851,25 +964,31 @@ def accounting_context(ctx: Context, book_id: BookId) -> AccountingContextResult
     # 「全部账套都能读」。
     link = require_book_access(db, tc.principal, book_id)
 
+    ctx_notes = [
+        "current_period 是当前在记的那一期（账上一张凭证都没有时取最后一个期间 —— "
+        "「还没有凭证」不等于「没有当前期」）；latest_closed_period 是最近一期"
+        "已结账的期间，还没结过账时为 null。",
+        "years[] 里 posted_vouchers / unposted_vouchers 给出**记账进度**："
+        "unposted_vouchers > 0 ⇒ 这一年的账还没记完；取数工具默认**已含**"
+        "未记账凭证（要只看已记账传 include_unposted=false）。",
+        "templates 按“用户模板优先”排序：builtin=false 的是账套自定义模板，"
+        "应优先使用；调用 render_report 时优先传 template_id，"
+        "不要只凭内置 template_code 猜。",
+    ]
+    book_notes = (getattr(book, "accounting_notes", "") or "").strip()
+    if book_notes:
+        ctx_notes.insert(0, f"账套口径备忘：{book_notes}")
+
     tc.count(current_subject_count)
-    return envelope(AccountingContextResult, 
+    return envelope(AccountingContextResult,
         caliber="context",
-        notes=[
-            "current_period 是当前在记的那一期（账上一张凭证都没有时取最后一个期间 —— "
-            "「还没有凭证」不等于「没有当前期」）；latest_closed_period 是最近一期"
-            "已结账的期间，还没结过账时为 null。",
-            "years[] 里 posted_vouchers / unposted_vouchers 给出**记账进度**："
-            "unposted_vouchers > 0 ⇒ 这一年的账还没记完；取数工具默认**已含**"
-            "未记账凭证（要只看已记账传 include_unposted=false）。",
-            "templates 按“用户模板优先”排序：builtin=false 的是账套自定义模板，"
-            "应优先使用；调用 render_report 时优先传 template_id，"
-            "不要只凭内置 template_code 猜。",
-        ],
+        notes=ctx_notes,
         book={
             "id": book.id,
             "name": book.name,
             "company_name": book.company_name,
             "aliases": getattr(book, "aliases", "") or "",
+            "accounting_notes": book_notes,
             "role": link.role if link is not None else "",
             "archived": bool(getattr(link, "archived", False)),
             "start_year": book.start_year,

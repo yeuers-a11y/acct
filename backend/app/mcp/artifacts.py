@@ -134,7 +134,7 @@ def _purge_expired(directory: Path, *, force: bool = False) -> None:
 
 #: 属于结构表头/成员元数据/跨账套定位概览的模型列表字段 —— 截断预览时必须保留完整，
 #: 否则预览行里的 col_no / 成员归属 / 跨账套分布会失去对照表。
-_NON_CUTTABLE_FIELDS = frozenset({"columns", "cols", "members", "book_hits"})
+_NON_CUTTABLE_FIELDS = frozenset({"columns", "cols", "members", "book_hits", "touched_subjects"})
 
 
 def _cuttable(model: BaseModel, keep: int) -> list[str]:

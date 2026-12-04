@@ -14,11 +14,11 @@ def locate_anything(query: str) -> str:
         f"请帮我全库查找与「{query}」有关的全部财务线索。\n"
         "执行步骤：\n"
         f"1. 第一步直接调用 `global_search(query={query!r})`，不要先盲目猜测账套；\n"
-        "2. 结合 `book_hits[]`（逐账套×年度凭证分布）、`subjects[]`、`vouchers[]`、`fund_sources[]`、"
-        "`bank_hits[]` 和 `invoices[]` 判断核心落点；\n"
+        "2. 结合 `book_hits[]`（逐账套×年度凭证分布）、`touched_subjects[]`（摘要/凭证命中的科目及完整路径 path 与 subject_id）、"
+        "`subjects[]`、`vouchers[]`、`fund_sources[]`、`bank_hits[]` 和 `invoices[]` 判断核心落点；\n"
         "3. 如果结果为空且 `skipped_archived_count > 0`，补查一次 `include_archived=true`；\n"
-        "4. 定位到具体 `book_id` 与年度后，按需下钻 `search_vouchers(include_entries=true)` / "
-        "`ledger_balance` / `get_fund_line` 核实细节；\n"
+        "4. 定位到具体 `book_id` 与科目/年度后，按需下钻 `get_account_ledger_line(from_period_code='earliest', keyword=..., include_counterparty=true)`、"
+        "`search_vouchers(include_entries=true, entries_filter='match_only')` / `ledger_balance` / `get_fund_line` 核实细节；\n"
         "5. 用大白话先给业务结论，再列清楚涉及的账套、日期、凭证号、金额与未记账/未入账情况，"
         "严禁把跨账套金额直接相加以集团总额名义报出。"
     )
@@ -70,9 +70,12 @@ def counterparty_balance(name: str = "") -> str:
         return (
             f"请帮我查清楚与「{name}」有关的往来余额（应收/应付/其他应收/其他应付）。\n"
             "执行步骤：\n"
-            f"1. 先调用 `find_subjects(keyword={name!r}, include_balance=true)` 跨全部活跃账套一次查找含「{name}」的科目并带出最新期末余额；\n"
-            f"2. 同时调用 `global_search(query={name!r}, scopes=['vouchers','bank','invoices'])` 检查是否有挂在公共科目摘要里但没单独设明细科目的记录；\n"
-            "3. 逐账套说明对方欠我们（资产类借方/负债类借方）还是我们欠对方（负债类贷方/资产类贷方），"
+            f"1. 先调用 `find_subjects(keyword={name!r}, include_balance=true)` 跨全部活跃账套一次查找含「{name}」的科目并带出完整路径 `path` 与最新期末余额；\n"
+            f"2. 同时调用 `global_search(query={name!r}, scopes=['vouchers','bank','invoices'])` 查看 `touched_subjects[]`，检查是否有挂在铺位/房号/公共科目摘要里但没单独设个人科目的记录；\n"
+            "3. **防共户误判**：若命中科目是按铺位/房号/公共户建树的（同一末级科目可能混有新老租户或多名主体），**禁止直接把末级科目余额当单户余额**，"
+            f"必须调用 `get_account_ledger_line(book_id=..., subject_code=..., from_period_code='earliest', keyword={name!r}, include_counterparty=true)` "
+            "核对全科目余额（`summary`）与该对象摘要小计（`filtered_summary`）；\n"
+            "4. 逐账套说明对方欠我们（资产类借方/负债类借方）还是我们欠对方（负债类贷方/资产类贷方），"
             "并注明余额对应的期间与是否含未记账凭证。"
         )
     return (

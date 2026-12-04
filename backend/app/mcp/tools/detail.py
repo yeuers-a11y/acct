@@ -85,11 +85,15 @@ from app.mcp.auth import accessible_books
 from app.mcp.caliber import (
     CATEGORY_CN,
     all_periods,
+    build_subject_paths,
+    build_subject_paths_from_loaded,
     check_enum,
     check_range,
     clamp_page,
     clamp_page_size,
+    clause_matches_text,
     current_period,
+    decompose_search_clauses,
     find_period_by_code,
     is_cash_code,
     iso,
@@ -199,14 +203,15 @@ _DESC_SEARCH = (
     "要**修改**一张未记账凭证时，先用 status=UNPOSTED 配 include_entries=true "
     "把它查全，再把 `version` 原样带进提案的 expected_version。"
     "传 entries_filter=match_only 时，分录只给命中过滤条件的那几条（同一张"
-    "凭证的合计仍按整张算）。"
+    "凭证的合计仍按整张算）—— 查多租户/多笔合并的复合凭证时强烈建议传它，避免无关分录撑大返回体触发 artifact。"
+    "若分录来自多借多贷复合凭证且对侧同时含现金与非现金科目，分录会标 counterparty_cash_ambiguous=true，提示结合摘要核实收付款。"
     "**exclude_carry_forward 在本工具默认「含」结转**，与 monthly_detail 默认"
     "「剔除」相反 —— 统计收入/费用要显式传 exclude_carry_forward=true。"
     "**返回体形状（键名以这里为准，别再自己探）**：凭证数组在顶层的 `items[]`；"
     "每张凭证的键是 voucher_id / voucher_no / voucher_date / status / source / "
     "remark / attachments / version / period_code / total_debit / total_credit / "
     "is_carry_forward，传 include_entries 时另有 entries[]（每条 subject_id / "
-    "subject_code / subject_name / direction / amount / summary / "
+    "subject_code / subject_name / subject_path / direction / amount / summary / "
     "counterparty_cash）。顶层另有 total / page / page_size / paging / "
     "matched_entries / coverage / requested_range / actual_range。"
     "分页看 paging：page_size_effective 是**实际页长**（超上限会被夹住，"
@@ -221,8 +226,8 @@ _DESC_BALANCE = (
     "ledger/queries.balance_sheet_of_accounts），所以同一期间的同一行数字"
     "必然一致。side 是期末余额所在的借贷方（借/贷/平），按**符号**判定，"
     "不是按科目自然方向反推。"
-    "每一行都带 subject_id —— search_vouchers / get_account_ledger_line 要的是"
-    "id，不用再拿 code 去 find_subjects 换一遍。"
+    "每一行都带 subject_id 与完整科目路径 path —— search_vouchers / get_account_ledger_line 要的是"
+    "id，不用再拿 code 去 find_subjects 换一遍；keyword 也支持按完整路径与混合标识（如 '押金 2#712'）匹配。"
     "**默认只返回有余额或发生额的行**（全 0 的科目不返回，免得 200 行里 80% 是 "
     "0.00）；看全表请传 include_zero=true。total 是**本次过滤后**的行数，"
     "check 合计恒按末级科目算（父科目行不计入）。"
@@ -493,6 +498,23 @@ def _counterparty_cash(entry: Entry, entries, subjects) -> bool:
         if subject is not None and is_cash_code(subject.code):
             return True
     return False
+
+
+def _is_compound_cash_ambiguous(entry: Entry, entries, subjects) -> bool:
+    """多借多贷复合凭证且对侧同时含现金类与非现金类科目时，按凭证判定的 counterparty_cash 存在歧义。"""
+    same_side = 0
+    opp_cash = False
+    opp_non_cash = False
+    for other in entries:
+        if other.direction == entry.direction:
+            same_side += 1
+        else:
+            subject = subjects.get(other.subject_id)
+            if subject is not None and is_cash_code(subject.code):
+                opp_cash = True
+            else:
+                opp_non_cash = True
+    return same_side > 1 and opp_cash and opp_non_cash
 
 
 def _fetch_all_matching(db, book_id, subject_ids, *, from_period, to_period,
@@ -1784,6 +1806,10 @@ def search_vouchers(
     period_of = _period_map(db, [v.period_id for v in rows])
     subject_of = _subject_map(
         db, [e.subject_id for v in rows for e in v.entries])
+    subject_path_of = (
+        build_subject_paths(db, subject_of.values())
+        if (include_entries and subject_of) else {}
+    )
 
     group_vouchers = rows
     if group_key is not None:
@@ -1816,6 +1842,7 @@ def search_vouchers(
             "entries_filter=match_only：每张凭证只列出命中科目/金额/摘要过滤的"
             "分录；total_debit/total_credit 与 counterparty_cash 仍按**整张凭证**算。")
 
+    has_ambiguous_compound = False
     for voucher in rows:
         entries = list(voucher.entries)
         debit, credit = side_totals([
@@ -1832,6 +1859,9 @@ def search_vouchers(
                 if match_only and not _entry_matches(entry, voucher):
                     continue
                 subject = subject_of.get(entry.subject_id)
+                ambiguous = _is_compound_cash_ambiguous(entry, entries, subject_of)
+                if ambiguous:
+                    has_ambiguous_compound = True
                 entry_row = {
                     # 提案的 entries 要的是 **subject_id**（科目编码还要另查
                     # find_subjects 才能换到 id）—— 一并给出去，改一张凭证
@@ -1839,12 +1869,18 @@ def search_vouchers(
                     "subject_id": entry.subject_id,
                     "subject_code": subject.code if subject else None,
                     "subject_name": subject.name if subject else None,
+                    "subject_path": (
+                        subject_path_of.get(int(subject.id), subject.name)
+                        if subject is not None else None
+                    ),
                     "direction": entry.direction,
                     "amount": money_str(entry.amount),
                     "summary": entry.summary or "",
                     # 对方（同一张凭证里方向相反的那些分录）里有没有现金类科目。
                     "counterparty_cash": _counterparty_cash(entry, entries, subject_of),
                 }
+                if ambiguous:
+                    entry_row["counterparty_cash_ambiguous"] = True
                 if entry.aux_ref:
                     entry_row["aux_ref"] = dict(entry.aux_ref)
                 entry_items.append(entry_row)
@@ -1871,6 +1907,11 @@ def search_vouchers(
             "entries": entry_items,
             "is_carry_forward": is_carry_forward(voucher),
         })
+    if has_ambiguous_compound:
+        notes.append(
+            "部分分录来自多借多贷复合凭证且对侧同时含现金类与非现金类科目"
+            "（已标 counterparty_cash_ambiguous=true）：counterparty_cash 按整张凭证判定，"
+            "请结合同凭证分录摘要核实该笔是否实际收付款。")
 
     groups: list[dict[str, Any]] = []
     group_totals = None
@@ -2183,24 +2224,27 @@ def ledger_balance(
         db, book_id, subjects, period, include_unposted,
         from_period=from_period, eng=eng)
     rows = filter_balance_rows(rows, subject_scope)
+    path_by_sid = build_subject_paths_from_loaded(subjects)
     kw_tokens = split_keywords(keyword)
+    kw_clauses, _kw_decomposed = decompose_search_clauses(kw_tokens)
 
-    def _keep_row(row: dict) -> bool:
-        """这一行要不要留（科目过滤 + 编码前缀 + 类别 + 关键字过滤）。"""
+    def _keep_row(row: dict, path_map: dict[int, str]) -> bool:
+        """这一行要不要留（科目过滤 + 编码前缀 + 类别 + 全路径关键字过滤）。"""
         if requested_codes and row["code"] not in requested_codes:
             return False
         if clean_prefixes and not any(str(row.get("code") or "").startswith(p) for p in clean_prefixes):
             return False
         if want_category and row.get("category") != want_category:
             return False
-        if kw_tokens:
-            code_cf = str(row.get("code") or "").casefold()
-            name_cf = str(row.get("name") or "").casefold()
-            if not all((t.casefold() in code_cf or t.casefold() in name_cf) for t in kw_tokens):
+        if kw_clauses:
+            code_str = str(row.get("code") or "")
+            path_str = path_map.get(int(row["subject_id"]), str(row.get("name") or ""))
+            hay = f"{code_str} {path_str}"
+            if not all(clause_matches_text(hay, c) for c in kw_clauses):
                 return False
         return True
 
-    rows = [row for row in rows if _keep_row(row)]
+    rows = [row for row in rows if _keep_row(row, path_by_sid)]
 
     window_first_ord = (from_period or period).ord
     period_ords = {p.ord for p in book_periods
@@ -2283,6 +2327,7 @@ def ledger_balance(
             "subject_id": row["subject_id"],
             "code": row["code"],
             "name": row["name"],
+            "path": path_by_sid.get(int(row["subject_id"]), row["name"]),
             "category": row["category"],
             "category_name": CATEGORY_CN.get(row["category"] or "",
                                             row["category"]),
@@ -2324,7 +2369,7 @@ def ledger_balance(
     table = None
     if fmt == "tsv":
         columns = list(fields or ["code", "name", "closing"])
-        allowed = {"subject_id", "code", "name", "category", "category_name",
+        allowed = {"subject_id", "code", "name", "path", "category", "category_name",
                    "direction", "opening_side", "opening", "period_debit",
                    "period_credit", "ytd_debit", "ytd_credit", "closing", "side",
                    "included_in_totals", "contains_carry_forward"}
@@ -2421,10 +2466,11 @@ def ledger_balance(
 
         for p in window_periods:
             year_subs = subjects_by_year.get(p.year) or subjects_of(db, book_id, p.year)
+            year_path_map = build_subject_paths_from_loaded(year_subs)
             prows, _ = balance_sheet_of_accounts(
                 db, book_id, year_subs, p, include_unposted, eng=eng)
             for row in filter_balance_rows(prows, subject_scope):
-                if not _keep_row(row):
+                if not _keep_row(row, year_path_map):
                     continue
                 debit, credit = cf_amounts.get(
                     (row["code"], p.ord), (_ZERO, _ZERO))
@@ -2440,12 +2486,14 @@ def ledger_balance(
                         row, ("opening", "period_debit", "period_credit",
                               "closing")):
                     continue
+                p_sid = subject_by_year_code.get(
+                    (p.year, row["code"]), row["subject_id"])
                 period_rows.append({
                     "period_code": p.code,
-                    "subject_id": subject_by_year_code.get(
-                        (p.year, row["code"]), row["subject_id"]),
+                    "subject_id": p_sid,
                     "code": row["code"],
                     "name": row["name"],
+                    "path": year_path_map.get(int(p_sid), row["name"]),
                     "category": row["category"],
                     "category_name": CATEGORY_CN.get(row["category"] or "",
                                                     row["category"]),
@@ -2537,7 +2585,8 @@ def ledger_balance(
             m_rows, m_check = balance_sheet_of_accounts(
                 db, m_bid, m_subjects, m_period, include_unposted,
                 from_period=m_from, eng=m_eng)
-            m_rows = [r for r in filter_balance_rows(m_rows, subject_scope) if _keep_row(r)]
+            m_path_map = build_subject_paths_from_loaded(m_subjects)
+            m_rows = [r for r in filter_balance_rows(m_rows, subject_scope) if _keep_row(r, m_path_map)]
 
             m_periods = all_periods(db, m_bid)
             m_win_first = (m_from or m_period).ord
@@ -2574,6 +2623,7 @@ def ledger_balance(
                     "subject_id": r["subject_id"],
                     "code": r["code"],
                     "name": r["name"],
+                    "path": m_path_map.get(int(r["subject_id"]), r["name"]),
                     "category": r["category"],
                     "category_name": CATEGORY_CN.get(r["category"] or "", r["category"]),
                     "direction": (subj.direction if subj is not None else None),
@@ -3330,13 +3380,17 @@ def get_fund_line(
 
 
 _DESC_ACCOUNT_LEDGER = (
-    "读取**普通账户的账面侧**资金线：本账这个科目上的逐笔分录，"
-    "带每一笔之后的余额，以及逐期的期初、借方、贷方、期末。"
+    "读取**任意末级科目的账面明细账**（含普通银行账户的账面侧资金线、押金/应收/应付往来明细账等）："
+    "本账这个科目上的逐笔分录，带每一笔之后的余额，以及逐期的期初、借方、贷方、期末。"
     "与 get_shared_card_ledger_line 的账面侧是**同一套字段、同一套口径**。"
-    "银行侧用 get_fund_line(source_id=\"account:账套 id:科目 id\") 另外读一次，"
+    "现金/银行科目若要核对银行侧，用 get_fund_line(source_id=\"account:账套 id:科目 id\") 另外读一次，"
     "两侧要调用两次、自己逐笔比 —— 本工具不给候选配对，也不给两侧差额。"
     "期初来自宿主账簿引擎（与界面明细账同一份实现），不是从零滚出来的。"
-    "只接受末级科目；不传期间时取账套当前在记的那一期。"
+    "只接受末级科目；不传期间时取账套当前在记的那一期；"
+    "查历史押金/长期挂账时可传 from_period_code=\"earliest\" 一次从账套首期拉到目标期间（受跨月上限保护）。"
+    "支持可选 keyword 按分录摘要筛选（空格多词 AND）：用于同一铺位/公共科目混有多名租户时按人名拆户，"
+    "summary 始终保留该科目**全口径**余额，命中分录的借/贷/净额小计单独放在 filtered_summary 里。"
+    "传 include_counterparty=true 时，每行附带对侧科目与 counterparty_cash，一步确认是否实际收付款。"
     "book_balance 带符号（借正贷负）。行上的 reconciled 表示这一笔**是否在有效的"
     "人工核对组里** —— 普通账户没有人工核对组，所以恒为 false，不能读成「从未核对」，"
     "也与两侧余额是否相等、凭证是否记账无关。只读。"
@@ -3366,7 +3420,12 @@ def get_account_ledger_line(
         description="科目编码（与 subject_id 二选一；按目标期间年度自动解析，跨年免换 id）")] = None,
     period_code: PeriodCode = None,
     from_period_code: Annotated[Optional[str], Field(
-        description="区间起始期间，格式 YYYY-MM；不传时只查 period_code 那一期")] = None,
+        description="区间起始期间，格式 YYYY-MM；也支持传 'earliest' 从账套首期起拉取（受单次跨月上限约束）；不传时只查 period_code 那一期")] = None,
+    keyword: Annotated[LooseText, Field(
+        description="可选：按分录摘要关键词过滤（空格多词 AND，如租户名 '黄晓楠'）；"
+                    "summary 仍为全科目口径余额，命中分录的借/贷/净额小计放在 filtered_summary")] = None,
+    include_counterparty: Annotated[bool, Field(
+        description="是否给当前页每笔分录附带对侧科目列表（counterparty_subjects）与 counterparty_cash；默认 false")] = False,
     include_unposted: IncludeUnposted = True,
     order: Annotated[str, Field(
         description="分录排序：asc 正序（默认）/ desc 倒序（余额仍按正序滚动）",
@@ -3374,13 +3433,14 @@ def get_account_ledger_line(
     page: Page = 1,
     page_size: PageSize = None,
 ) -> AccountLedgerLineResult:
-    """读取普通账户的账面侧逐笔资金线。"""
+    """读取末级科目的账面逐笔明细账/资金线。"""
     order = check_enum(order, ("asc", "desc"), "order")
     tc = current_tool_context(ctx)
     book = require_book(tc, book_id)
     db = tc.db
 
     notes: list[str] = []
+    book_periods = all_periods(db, book_id)
     if period_code:
         period = find_period_by_code(db, book_id, period_code)
     else:
@@ -3390,7 +3450,14 @@ def get_account_ledger_line(
         notes.append(f"未指定期间，取账套当前在记的那一期 {period.code}。")
     from_period = period
     if from_period_code:
-        from_period = find_period_by_code(db, book_id, from_period_code)
+        raw_from = str(from_period_code).strip()
+        if raw_from.lower() == "earliest":
+            if not book_periods:
+                raise McpBadRequest("该账套还没有会计期间")
+            from_period = book_periods[0]
+            notes.append(f"from_period_code='earliest'：已自动定位到账套首期 {from_period.code}。")
+        else:
+            from_period = find_period_by_code(db, book_id, raw_from)
         check_range(from_period, period)
 
     if subject_id is not None:
@@ -3421,6 +3488,12 @@ def get_account_ledger_line(
         raise McpBadRequest(
             f"{subject.code} {subject.name} 不是末级科目：凭证只记在末级科目上，"
             "这个科目的账面线请按它下面的末级科目分别查，或用 monthly_detail(code_prefix=...) 查整棵子树")
+
+    kw_tokens, dropped_kw_tokens = split_keywords_with_overflow(keyword)
+    if dropped_kw_tokens:
+        notes.append(
+            f"keyword 超过单次上限 8 个词元，以下 {len(dropped_kw_tokens)} 个词未参与筛选："
+            f"{'、'.join(dropped_kw_tokens)}。")
 
     detail = detail_ledger(db, book_id, int(subject.id), from_period, period,
                            include_unposted)
@@ -3483,10 +3556,46 @@ def get_account_ledger_line(
         "entry_count": len(entries),
     }
 
-    # 仅对现金/银行类科目查对账单与共享卡归属，避免非现金科目（如应收/费用）做无意义探测。
+    # 可选按摘要关键词筛选分录（用于同铺位/公共科目拆户）：保留全科目 summary，另算 filtered_summary。
+    filtered_summary: Optional[dict[str, Any]] = None
+    full_entry_count = len(entries)
+    if kw_tokens:
+        low_tokens = [t.casefold() for t in kw_tokens]
+        entries = [
+            e for e in entries
+            if all(t in (e.get("summary") or "").casefold() for t in low_tokens)
+        ]
+        f_debit = sum(
+            (money_value(e["amount"]) for e in entries if e["direction"] == "DEBIT"),
+            Decimal("0"),
+        )
+        f_credit = sum(
+            (money_value(e["amount"]) for e in entries if e["direction"] == "CREDIT"),
+            Decimal("0"),
+        )
+        f_net = f_debit - f_credit
+        f_side, f_abs = display_side(subject, f_net)
+        filtered_summary = {
+            "keyword": str(keyword).strip(),
+            "tokens": kw_tokens,
+            "entry_count": len(entries),
+            "debit": money_str(f_debit),
+            "credit": money_str(f_credit),
+            "net": money_str(f_net),
+            "abs_net": money_str(f_abs),
+            "side": f_side,
+        }
+        notes.append(
+            f"已按分录摘要关键词「{str(keyword).strip()}」筛选（命中 {len(entries)}/{full_entry_count} 笔）："
+            "summary 仍为该科目**全口径**余额，命中分录的借/贷/净额小计见 filtered_summary"
+            "（若该科目有期初余额且发生在查询区间之前，filtered_summary 仅统计本区间内命中分录的发生净额）。"
+        )
+
+    # 仅对现金/银行类科目查对账单与共享卡归属，避免非现金科目（如押金/应收/费用）做无意义探测和误报。
+    is_cash_subj = is_cash_code(subject.code)
     bank_available = False
     card = None
-    if is_cash_code(subject.code):
+    if is_cash_subj:
         aliases = {row.id for row in fundline._account_aliases(db, book_id, subject)}
         if aliases:
             bank_available = db.scalar(
@@ -3515,7 +3624,7 @@ def get_account_ledger_line(
             f"用 get_fund_line(source_id=\"shared_card:{int(card['id'])}\") 读；"
             "共用这张卡的其他账套的账面线在 "
             f"get_shared_card_ledger_line(card_id={int(card['id'])}) 里。")
-    elif not bank_available:
+    elif is_cash_subj and not bank_available:
         notes.append(
             "这个账户**没有可读的对账单流水**（没导入过对账单，或导入的文件没有"
             "解析出流水行）：上面读到的是**账上那一本**，银行侧是空的 —— "
@@ -3527,17 +3636,65 @@ def get_account_ledger_line(
     current_page, size = clamp_page(page), clamp_page_size(page_size)
     begin = (current_page - 1) * size
     rows = entries[begin:begin + size]
+
+    # 可选给当前页每笔分录附带对侧科目与 counterparty_cash（单次批量查库）
+    if include_counterparty and rows:
+        page_vids = sorted({int(r["voucher_id"]) for r in rows if r.get("voucher_id") is not None})
+        if page_vids:
+            v_entries = list(db.scalars(
+                select(Entry).where(Entry.book_id == book_id, Entry.voucher_id.in_(page_vids))
+            ).all())
+            entries_by_vid: dict[int, list[Entry]] = {}
+            cp_sids: set[int] = set()
+            for ve in v_entries:
+                entries_by_vid.setdefault(int(ve.voucher_id), []).append(ve)
+                cp_sids.add(int(ve.subject_id))
+            cp_subj_map = _subject_map(db, cp_sids)
+            cp_path_map = build_subject_paths(db, cp_subj_map.values()) if cp_subj_map else {}
+            has_ambiguous_cp = False
+            for r in rows:
+                vid = r.get("voucher_id")
+                ve_list = entries_by_vid.get(int(vid), []) if vid is not None else []
+                row_dir = r.get("direction") or ""
+                opp_entries = [ve for ve in ve_list if ve.direction != row_dir]
+                same_entries = [ve for ve in ve_list if ve.direction == row_dir]
+                opp_cash = False
+                opp_non_cash = False
+                cp_labels: list[str] = []
+                seen_cp: set[str] = set()
+                for oe in opp_entries:
+                    s_obj = cp_subj_map.get(int(oe.subject_id))
+                    if s_obj is not None:
+                        if is_cash_code(s_obj.code):
+                            opp_cash = True
+                        else:
+                            opp_non_cash = True
+                        lbl = f"{s_obj.code} {cp_path_map.get(int(s_obj.id), s_obj.name or '')}"
+                        if lbl not in seen_cp:
+                            seen_cp.add(lbl)
+                            cp_labels.append(lbl)
+                is_comp_amb = len(same_entries) > 1 and opp_cash and opp_non_cash
+                if is_comp_amb:
+                    has_ambiguous_cp = True
+                r["counterparty_cash"] = opp_cash
+                r["counterparty_subjects"] = cp_labels[:5]
+                r["is_compound_voucher"] = is_comp_amb
+            if has_ambiguous_cp:
+                notes.append(
+                    "部分明细行来自多借多贷复合凭证且对侧同时含现金类与非现金类科目"
+                    "（is_compound_voucher=true）：counterparty_cash 按整张凭证判定，请结合摘要核实。")
+
     tc.count(total)
     if total:
         notes.append(f"共 {total} 笔，本次返回第 {current_page} 页（每页最多 {size} 笔）。")
     else:
-        notes.append("这个范围内没有账面分录。")
+        notes.append("这个范围内没有匹配的账面分录。" if kw_tokens else "这个范围内没有账面分录。")
 
     # **覆盖度**：期初/期末依赖账套首期以来的全部发生额，所以窗口取
     # 「账套首期至本期」—— 只看本期会把更早期间的草稿藏掉，报出一个错误的
     # FULL。有了它，include_unposted=false 时被排除的草稿有张数，agent 才
     # 分得清「没有账面分录」与「有草稿但被口径排除」。
-    window = [p for p in all_periods(db, book_id) if p.ord <= period.ord]
+    window = [p for p in book_periods if p.ord <= period.ord]
     coverage = voucher_coverage(
         db, book_id, window, include_unposted=include_unposted)
     if window:
@@ -3550,18 +3707,25 @@ def get_account_ledger_line(
     if cov_note:
         notes.insert(0, cov_note)
 
+    subj_parent_code = (
+        db.scalar(select(Subject.code).where(Subject.id == subject.parent_id))
+        if subject.parent_id is not None else None
+    )
+    subj_path = build_subject_paths(db, [subject]).get(int(subject.id), subject.name)
+
     return envelope(
         AccountLedgerLineResult,
         caliber="account_ledger_line",
         notes=notes,
         book_id=book_id,
         book_name=book.name,
-        subject=subject_dict(subject),
+        subject=subject_dict(subject, parent_code=subj_parent_code, path=subj_path),
         bank_available=bank_available,
         from_period=detail["from_period"],
         to_period=detail["to_period"],
         periods=periods_out,
         summary=summary,
+        filtered_summary=filtered_summary,
         rows=rows,
         page=current_page,
         page_size=size,

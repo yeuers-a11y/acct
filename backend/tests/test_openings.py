@@ -495,10 +495,10 @@ def test_可以改账套名和单位名(client, auth, book):
     r = client.put(f"/api/books/{book.id}",
                    json={"company_name": "新单位名", "name": "新账套名"}, headers=auth)
     assert r.status_code == 200, r.text
-    # aliases 是账套别名/口语标签（book.aliases，迁移 0068 加的列），
+    # aliases / accounting_notes 是账套别名与口径备忘（迁移 0068 / 0071 加的列），
     # 响应里一并回传 —— 前端编辑弹窗与 MCP 都要用它。
     assert r.json() == {"id": book.id, "company_name": "新单位名", "name": "新账套名",
-                        "aliases": ""}
+                        "aliases": "", "accounting_notes": ""}
 
     again = client.get(f"/api/books/{book.id}", headers=auth).json()
     assert again["company_name"] == "新单位名" and again["name"] == "新账套名"

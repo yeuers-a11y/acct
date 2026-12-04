@@ -53,13 +53,12 @@ INSTRUCTIONS = """\
 ## 读什么
 
 * **用户语焉不详（没说哪本账、哪一年、或不知道关键词/金额在科目、凭证摘要、银行流水还是发票里）时，首选 `global_search`**：
-  一次调用横跨全部有权限的活跃账套（支持空格多词 AND、纯数字自动按绝对值反查金额、原生跨年日期范围），
-  直接给出按「账套×年度」分布的 `book_hits[]` 与各维度 Top-N 预览（含 `book_id` / `year` / `subject_id` /
-  `voucher_id` / `source_id` / `invoice_id`）及 `next_steps[]`，定位后再用下方专业工具精查；
+  一次调用横跨全部有权限的活跃账套（支持空格多词 AND、自动识别 `2#712` / `2#712黄晓楠` 等混合标识联合匹配科目全路径与摘要、纯数字自动按绝对值反查金额、原生跨年日期范围），
+  直接给出按「账套×年度」分布的 `book_hits[]`、命中分录最常落脚的 `touched_subjects[]`（含完整 `path` 与 `subject_id`，即使关键词只写在摘要里也能直接定位科目）与各维度 Top-N 预览及 `next_steps[]`，定位后再用下方专业工具精查；
 * **先摸清在哪本账、哪一期、哪个科目**：`list_books`（有哪些账套、各自在记哪一年、
-  初始化到哪一步）→ `list_periods`（这本账有哪些期间、哪些已结账）→
-  `find_subjects`（按编码或名称找科目，**只要末级就传 `only_leaf=true`**）→
-  `accounting_context`（这本账的科目、期间与报表模板一览）；
+  初始化到哪一步、账套口径备忘 `accounting_notes`）→ `list_periods`（这本账有哪些期间、哪些已结账）→
+  `find_subjects`（按编码/完整路径找科目，每个科目均返回 `path`，支持 `path_prefix` / `parent_code` / `max_level`，`code_prefix` 默认父级优先，**只要末级就传 `only_leaf=true`**）→
+  `accounting_context`（这本账的科目、期间、口径备忘与报表模板一览）；
 * 凭证明细与科目余额；
 * **「钱到底付出去没有」要自己推**：`search_vouchers` 的每条分录带
   `counterparty_cash`（对方是不是现金类科目，判据是编码前缀 1001/1002/1012）。
@@ -354,8 +353,16 @@ agent 能选的**：
   传 `group_by_period=true` 可一次拿到窗口内**每一期**的期初/借方/贷方/期末
   （`period_rows`），数字与单独查那一期逐字一致；期数与科目数有上限，
   超出回 `bad_request`。
-* `find_subjects` 也支持不传 `book_id` 跨全部活跃账套查找科目，传 `include_balance=true`
-  可一次附带每个命中科目的最新期末余额与借贷方向。
+* `find_subjects` 也支持不传 `book_id` 跨全部活跃账套查找科目，每个科目带完整层级路径 `path`，
+  支持跨父子级 `keyword`（如 `'押金 2号 712'` 或 `'2#712'`）、`path_prefix`、`parent_code`、`max_level`，
+  传 `include_balance=true` 可一次附带每个命中科目的最新期末余额与借贷方向。
+* **共户明细科目（按铺位/房号/部门/公共户建树）**：同一末级科目可能混有历史租户或多名往来主体，
+  **末级科目余额 ≠ 单户余额**。查具体某人押金或欠款时，不要直接把末级科目期末余额报成单户余额，
+  应调 `get_account_ledger_line(subject_code=..., from_period_code="earliest", keyword=人名, include_counterparty=true)`
+  按分录摘要拆分核对（`summary` 为全科目余额，`filtered_summary` 为命中摘要的发生净额）。
+* **复合凭证查明细优先用 `entries_filter="match_only"`**：多租户/多笔合并的大凭证默认 `entries_filter="all"` 会返回大量无关分录并触发 artifact；
+  同时若分录标了 `counterparty_cash_ambiguous=true`（多借多贷且对侧同时含现金与非现金科目），`counterparty_cash` 为整张凭证级判定，请结合摘要确认实际收付款。
+* **账套口径备忘（`accounting_notes`）**：`list_books`、`accounting_context` 与 `global_search` 会返回账套专属口径备忘（如铺位口语对应关系、共户拆户约定），遇到时必须遵循。
 
 ## 资金卡：一个普通账户或一张跨账套卡
 
