@@ -12,6 +12,91 @@
 
 ---
 
+## 2026-12-05 · 生产机 43.138.178.174（MCP 返回体按字节收敛、聚合下推与只读标记缓存修串账号）`7b6a59ba17de`
+
+**上的是什么**：宿主整包，HEAD `7b6a59ba17de`（线上被替换的那一版是
+`ace77c681b49`）。4 个提交、49 个文件、+4326/−1093，全部集中在后端 MCP 与
+共享卡：`mcp/artifacts.py`、`mcp/server.py`、`mcp/tools/{detail,navigation,
+analysis,reports,search,sharedcard,proposals}.py`、`mcp/{auth,caliber,schemas,
+errors}.py`、`accounting/{capabilities,mcp_proposals,vouchers}.py`、
+`sharedcard/{ctx,service}.py` 及 19 个 MCP 测试文件，外加 `ARCHITECTURE.md`、
+`README.md` 与本流水。
+**前端与 `deploy/` 逐字未变**，入口仍是 `index-B1RHHe_W.js`（sha256
+`483e1229…` 与上一版相同）。
+
+**这一趟要解决的事**：MCP 工具返回体越写越大，artifact 截断把关键行裁掉，
+模型看不到结论；而 `capabilities` / `caliber` / `readonly` 三处只读标记按
+**账号**缓存，串号后会把 A 账号的只读结论用到 B 账号上。
+
+### 改了什么
+
+* **返回体按字节收敛**：逐工具裁掉模型用不上的字段与聚合，聚合尽量下推到
+  数据库，`global_search` 支持可执行动作。
+* **会话级去重**：同一会话内的重复查询直接复用结果，不再重复回包。
+* **只读标记缓存串账号**：只读标记改为按会话/账号隔离，缓存键不再跨账号。
+* **产物收敛收不回预算**：内联体被顶层列表吃掉预算的那条路径修掉，预算
+  是硬约束（65 536 B），真放不下时明确回报而不是静默丢内容。
+* **业务口径补漏**：期间/口径口径、共享卡与总账拆户口径一并补齐。
+
+### 闸门
+
+| 闸门 | 结果 | 说明 |
+| --- | --- | --- |
+| 后端全量 pytest | **4921 passed / 25 skipped**（453.93s，`-n 2`） | 全量本地跑过，退出码 0 |
+| 前端 `node --test tests/*.test.mjs` | **351 passed / 0 failed** | 前端未改，跑一遍确认没被拖坏 |
+| 前端 `VITE_BASE=https://cdn.xins.live/ pnpm run build` | **通过** | brotli 预压缩 174 个文件，2475 KB → 715 KB |
+| 文档四闸（regroup / toc / refs / refs.test） | **通过**（7 passed） | `ARCHITECTURE.md` 本轮改了 160 行，四闸是必须的 |
+| `deploy/tests/test_deploy.sh` | **通过**（365 / 0 failed） | 发布脚本沙箱演练 |
+| `tools/check-artifact-clean.py` | **通过**（后端 425 / deploy 48 / 前端 356 个成员） | 无 AppleDouble / `.DS_Store` / 编译缓存 |
+| `sha256sum --check` | 本地 3 个 OK；目标机再校验 3 个 OK | |
+| **GitHub Actions** | **没跑成** | 账户付费额度问题，job 起不来；闸门因此全部落在本地 |
+| `docker` 那一轮 | **未跑** | 要联网装依赖，离线环境跑不了 |
+
+### 投放与发布
+
+产物本地出（`dist-artifacts/release-7b6a59ba17de/`，`COPYFILE_DISABLE=1`），
+五个文件投放 `/root/cwq-release-7b6a59ba17de/artifact/`，发布脚本从产物里取
+（`tar -xzf cwq-deploy-7b6a59ba17de.tar.gz -C /root/cwq-release-7b6a59ba17de/`）。
+四个参数一次给全（`APP_DIR` / `BACKUP_DIR` / `ARTIFACT_DIR` /
+`CWQ_DEPLOY_ALLOW_NONSTANDARD_APP_DIR=1`），`setsid` 脱离 SSH 会话，日志落盘
+`/root/deploy-7b6a59ba17de.log`、退出码 `/root/deploy-7b6a59ba17de.exit`。
+
+| 时刻 | 事件 |
+| --- | --- |
+| 08:49:2x | 目标机复核三个归档 OK；依赖与迁移检查通过（无迁移变更） |
+| 08:49:24 | 启动预检通过；socket 判定四项全过（重启期间 :8000 不会没人监听） |
+| 08:49:25 | 代码切到 `7b6a59ba17de`；静态资源按哈希增量上传 OSS（跳过 176 个已存在的） |
+| 08:49:26 | 边缘缓存校正：176 个带 ACAO，0 个异常 |
+| 08:49:40 | 前端 `dist -> releases/dist-7b6a59ba17de-20261205-084908` |
+| 08:49:44 | `/api/health` 应答；线上前端版本对账通过 |
+| 08:49:47 | 7/7 发布后体检通过，**退出码 0，发布完成**（全程约 45 秒） |
+
+### 发布后核验（生产，只读）
+
+| 检查 | 结果 |
+| --- | --- |
+| `runtime-config.js` 的 `version` | `7b6a59ba17de`（`apiBase=/api`、`assetBase=https://cdn.xins.live/`） |
+| 入口 `index-B1RHHe_W.js`（CDN） | **sha256 与本地构建一致**（`483e1229…`），`200`、340 557 字节 |
+| `systemctl is-active cwq-api` / `/api/health` | `active` / `{"ok":true,"service":"cwq-accounting","env":"prod"}` |
+| `frontend/dist` 指向 | `releases/dist-7b6a59ba17de-20261205-084908` |
+| 线上代码里的新逻辑 | `backend/app/mcp/artifacts.py:267` 有「预算被死路径吃掉」的收敛分支 |
+| `POST /api/mcp` | `401`（到达源站） |
+| 重启后日志 | `journalctl -p warning` 无本次发布相关条目（只有 sshd 连接重置的噪声） |
+
+**没做的核验**：没有在生产页面上用浏览器登录点一遍（自动模式登录分类器挡着）。
+替代证据是**字节一致性** —— 线上入口 chunk 与本地跑过 351 条前端用例的那份
+构建逐字节相同。
+
+### 已知问题 / 待办
+
+1. **已打开着的浏览器窗口要刷新一次**（本轮前端未改，旧 chunk 仍在，风险低）。
+2. **GitHub Actions 仍因账户付费额度起不来** —— 闸门全靠本地兜着，这条要记账。
+3. `docker` 那一轮仍未在本机跑过。
+4. 既有的间歇失败 `test_scheduler.py::test_claim_lease_retry_reuses_same_occurrence`
+   仍在账上，与本轮无关。
+
+---
+
 ## 2026-12-04 · 生产机 43.138.178.174（MCP 大明细按需裁剪：periods_mode、tsv/fields、拆户滚动净额）`ace77c681b49`
 
 **上的是什么**：宿主整包，HEAD `ace77c681b497`（线上被替换的那一版是
