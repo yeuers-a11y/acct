@@ -12,6 +12,97 @@
 
 ---
 
+## 2026-12-05 · 生产机 43.138.178.174（税务申报比对：多年份不再互相覆盖，缺数不再被当成「对上了」）`77c5a8d5593a`
+
+**上的是什么**：宿主整包，HEAD `77c5a8d5593a`（线上被替换的那一版是
+`c53330fc7387`）。1 个提交、8 个文件、+1548/−180，全部在税务申报比对：
+后端 `app/taxdecl/{api,compare,parser,pdftext}.py` 与
+`tests/test_taxdecl.py`，前端 `views/tax/TaxDeclarationView.vue`、
+新文件 `views/tax/taxdecl_view.js` 与 `tests/taxdecl_view.test.mjs`。
+**`deploy/` 逐字未变**。入口 `index-DUVlL22R.js`。
+
+**这一趟要解决的事**：申报表比对的三个静默错误 ——
+① **建键只按季度**：后一年的申报表覆盖前一年，多年账套的税额、跨表、
+年度三组大面积缺行；② **缺数被当成「对上了」**：一行只有一侧读到数时
+`is_diff` 为假，「只看需核对」把它筛掉，等于把「没读到」伪装成一致；
+③ **解析器按 PDF 绘制顺序切格子**：个别导出工具先画右列，本期与累计
+静默错位；一般纳税人按月申报的表还被当成小规模季度表入库。
+
+### 改了什么
+
+* **多年份**：建键从「只按季度」改成「(年, 季)」；缺表核对按连续年份
+  逐季检查，过申报期 20 天才算缺，账套没有会计期间的季度不算，
+  四季齐全才催整年度年报。
+* **跨表比对两条线**：新增「本年累计」线（增值税自带累计列 vs 所得税
+  预缴那一列），不依赖上一季度的表；原「当季」线保留（累计相减倒推），
+  并对「累计比上季还小」的异常申报给提示而不是硬比。
+* **缺数不是 0**：`DiffRow` 加 `is_gap`；导出「需核对」带上缺数行，
+  文件名区分「需核对 / 比对」；前端行状态分差额 / 一致 / 缺数 / 单边。
+* **解析器**：金额格按 x 坐标取舍与排序；格数与口径不符时宁可不取值并
+  记提示；奇数格不再错位切分；同一张表在 PDF 里出现两次只取第一段；
+  抬头扫全文（年报封面页不一定在开头）；一般纳税人的按月表不入库。
+* **前端**：展示逻辑抽到 `taxdecl_view.js`（属期分组排序、需核对筛选、
+  金额文案），补 13 条单测；页面按属期 → 分组 → 行三层组织，
+  默认只看需核对。
+
+### 闸门
+
+| 闸门 | 结果 | 说明 |
+| --- | --- | --- |
+| 后端全量 pytest | **5014 passed / 26 skipped**（419.15s，`-n 2`） | 全量本地跑过，退出码 0 |
+| 前端 `node --test tests/*.test.mjs` | **352 passed / 0 failed** | 含新增 13 条 `taxdecl_view` 用例 |
+| 前端 `VITE_BASE=https://cdn.xins.live/ npm run build` | **通过** | brotli 预压缩 177 个文件，2491 KB → 720 KB |
+| 文档四闸（regroup / toc / refs / refs.test） | **通过**（7 passed） | `ARCHITECTURE.md` 本轮未改，四闸照跑；重建后逐字未变 |
+| `deploy/tests/test_deploy.sh` | **通过**（365 / 0 failed） | 发布脚本沙箱演练 |
+| `tools/check-artifact-clean.py` | **通过**（后端 426 / deploy 48 / 前端 361 个成员） | 无 AppleDouble / `.DS_Store` / 编译缓存 |
+| `sha256sum --check` | 本地 3 个 OK；目标机再校验 3 个 OK | |
+| **GitHub Actions** | **没跑成** | 账户付费额度问题，job 起不来；闸门因此全部落在本地 |
+| `docker` 那一轮 | **未跑** | 要联网装依赖，离线环境跑不了 |
+
+### 投放与发布
+
+产物本地出（`dist-artifacts/release-77c5a8d5593a/`，`COPYFILE_DISABLE=1`），
+五个文件投放 `/root/cwq-release-77c5a8d5593a/artifact/`，发布脚本从产物里取
+（`tar -xzf cwq-deploy-77c5a8d5593a.tar.gz -C /root/cwq-release-77c5a8d5593a/`）。
+四个参数一次给全（`APP_DIR` / `BACKUP_DIR` / `ARTIFACT_DIR` /
+`CWQ_DEPLOY_ALLOW_NONSTANDARD_APP_DIR=1`），`setsid` 脱离 SSH 会话，日志落盘
+`/root/deploy-77c5a8d5593a.log`、退出码 `/root/deploy-77c5a8d5593a.exit`。
+
+| 时刻 | 事件 |
+| --- | --- |
+| 15:10:50 | 目标机复核三个归档 OK，产物版本 `77c5a8d5593a` |
+| 15:10:54 | `schema 版本：0072_subject_full_path_trgm (head)`（与迁移前相同 ⇒ 迁移是空操作）；启动预检通过；socket 判定四项全过 |
+| 15:10:56 | 代码切到 `77c5a8d5593a`；静态资源按哈希增量上传 OSS（178 个文件，上传 104 个，跳过 74 个已存在的） |
+| 15:11:15 | 边缘校正 178 个带 ACAO，0 个异常；前端 `dist -> releases/dist-77c5a8d5593a-20261205-151042` |
+| 15:11:20 | `/api/health` 应答；前端在服务且线上跑的就是这一版（`77c5a8d5593a`） |
+| 15:11:23 | 7/7 发布后体检通过，**退出码 0，发布完成**（全程约 33 秒） |
+
+### 发布后核验（生产，只读）
+
+| 检查 | 结果 |
+| --- | --- |
+| `runtime-config.js` 的 `version` | `77c5a8d5593a`（`apiBase=/api`、`assetBase=https://cdn.xins.live/`） |
+| 入口 `index-DUVlL22R.js`（CDN） | **sha256 与本地构建一致**（`e6553554…`），`200`、341,110 字节 |
+| `systemctl is-active cwq-api` / `/api/health` | `active` / `{"ok":true,"service":"cwq-accounting","env":"prod"}` |
+| `frontend/dist` 指向 | `releases/dist-77c5a8d5593a-20261205-151042` |
+| 线上代码里的新逻辑 | `app/taxdecl/compare.py` 有 `is_gap`（缺数） |
+| `POST /api/mcp` | `401`（到达源站） |
+| 重启后日志 | `journalctl -p warning` 只有 systemd-ssh-generator 与 sshd 噪声，无业务告警 |
+
+**没做的核验**：没有在生产页面上用浏览器登录点一遍（自动模式登录分类器挡着）。
+替代证据是**字节一致性** —— 线上入口 chunk 与本地跑过 352 条前端用例的那份构建
+逐字节相同。
+
+### 已知问题 / 待办
+
+1. **已打开着的浏览器窗口要刷新一次** —— 旧 chunk 会 404。
+2. **申报表比对页的改动只有测试样本，没有生产真实申报表验证**：本轮用的
+   是构造样本，真实 PDF 的表格布局千差万别，解析口径（按 x 坐标切格、
+   格数校验）要在真实文件上再核一遍。
+3. **缺表核对的宽限期取 20 天**（季度结束后）：超过季末 20 天才报缺表。
+   若实际申报期限不是这个口径，改 `_FILING_GRACE_DAYS` 一处即可。
+4. **后端全量跑过，CI 仍未跑成**（账户付费额度），闸门全部落在本地。
+
 ## 2026-12-05 · 生产机 43.138.178.174（MCP 真实使用第 1~5 轮：口径标签、记账进度视图与命中金额可见）`5d0607c09603`
 
 **上的是什么**：宿主整包，HEAD `5d0607c09603`（线上被替换的那一版是
