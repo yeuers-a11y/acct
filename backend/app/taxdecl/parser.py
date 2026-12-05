@@ -104,6 +104,11 @@ def _segment_key(text: str) -> str | None:
             return F.CIT_ANNUAL
         return None  # 其它表单编号：不是我们要比的那几张
     if _VAT_TITLE in text:
+        # 一般纳税人的表**按月**申报，行次也与小规模表不同。当成小规模季度表
+        # 入库，缺表核对会按「每季一张」去催 —— 那种账根本没有季度表可交，
+        # 催出来的全是假的。认不出来，好过认成一张算错的表。
+        if "一般纳税人适用" in text:
+            return None
         return F.VAT_SME
     return None
 
@@ -162,10 +167,14 @@ def _find_anchor(lines: Iterable[Line], labels: str | tuple[str, ...]) -> tuple[
 
 
 def _cells_after(line: Line, anchor: Token) -> list[Token]:
-    """锚点右边的「金额格 / 空栏格」，按行内顺序（= 从左到右）。"""
-    idx = line.tokens.index(anchor)
+    """锚点右边的「金额格 / 空栏格」，按 **x 从左到右** 排序。
+
+    两个都不能信 PDF 文字层的绘制顺序：正常文件从左到右，但个别导出工具
+    先画右列。所以「哪些词元算右边」按 x 判定（「在锚点右边」），「顺序」
+    也按 x 排 —— 这样「前半本期、后半累计」的切分才与视觉一致。
+    """
     out = []
-    for tok in line.tokens[idx + 1:]:
+    for tok in sorted(line.after(anchor), key=lambda t: t.x0):
         if is_money(tok.text):
             out.append(tok)
         elif tok.text.strip() in _DASH:
@@ -194,7 +203,9 @@ def _split_cells(cells: list[Token], kind: str) -> tuple[Decimal | None, Decimal
     if not values:
         return None, None
     if len(values) % 2 == 1:
-        return None, values[0]
+        # 奇数格切不出两半；取第一格当累计只会静默错位。调用方
+        # （_extract_rows）已经挡掉这种行，这里再兜一层。
+        return None, None
     half = len(values) // 2
     current = _sum(values[:half])
     ytd = _sum(values[half:])
@@ -225,14 +236,22 @@ def _extract_rows(lines: list[Line], form: str) -> tuple[dict[str, FiledValue], 
             continue
         line, anchor = hit
         cells = _cells_after(line, anchor)
+        if not cells:
+            warnings.append(f"「{spec.name}」这一行没读到金额")
+            continue
+        # 格子数必须与口径吻合：增值税行 4 格（本期两列+累计两列）或 2 格
+        # （本期+累计）；预缴/年报 1 格。数量不对说明某一格空白或被拆散，
+        # 这时按顺序切会静默错位（本期丢、累计取到本期），宁可不取。
+        expected = (1,) if spec.kind in ("ytd", "annual") else (2, 4)
+        if len(cells) not in expected:
+            warnings.append(
+                f"「{spec.name}」这一行的金额格数异常（{len(cells)} 格），未取值")
+            continue
         current, ytd = _split_cells(cells, spec.kind)
         annual = None
         if spec.kind == "annual":
             annual = ytd
             ytd = None
-        if not cells:
-            warnings.append(f"「{spec.name}」这一行没读到金额")
-            continue
         values[spec.code] = FiledValue(
             code=spec.code, name=spec.name, current=current, ytd=ytd, annual=annual,
         )
@@ -275,9 +294,14 @@ _TAXNO_RE = re.compile(r"纳税人识别号(?:（统一社会信用代码）)?\s
 
 
 def _parse_header(lines: list[Line]) -> tuple[str | None, str | None]:
+    """纳税人名称与识别号。
+
+    扫全文，不只看开头几十行：年报的封面页可能排在第 2/4/6 页，唯一有
+    纳税人字段的就是那一页。
+    """
     name = None
     tax_no = None
-    for line in lines[:40]:
+    for line in lines:
         if name is None:
             m = _NAME_RE.search(line.text)
             if m:
@@ -295,8 +319,12 @@ def _parse_header(lines: list[Line]) -> tuple[str | None, str | None]:
 
 def parse_declaration(pdf_path: str, filename: str = "") -> ParsedDeclaration:
     """解析一份申报表 PDF。"""
-    lines = extract_lines(pdf_path)
-    out = ParsedDeclaration(filename=filename or pdf_path)
+    return parse_lines(extract_lines(pdf_path), filename or pdf_path)
+
+
+def parse_lines(lines: list[Line], filename: str = "") -> ParsedDeclaration:
+    """从已经抽好的文字行里解析（与 PDF 无关，便于单测）。"""
+    out = ParsedDeclaration(filename=filename)
     out.taxpayer, out.tax_no = _parse_header(lines)
 
     # 属期：整份文件取第一个（附列资料页会重复一遍）
@@ -313,6 +341,10 @@ def parse_declaration(pdf_path: str, filename: str = "") -> ParsedDeclaration:
 
     seen_forms: set[str] = set()
     for key, start, end in segments:
+        # 同一张表在 PDF 里出现两次（年报的封面清单页、增值税的附列资料页）
+        # 只取第一段有值的，避免同一文件落出两行同表存档。
+        if key in seen_forms:
+            continue
         chunk = lines[start:end]
         values, warnings = _extract_rows(chunk, key)
         if not values:

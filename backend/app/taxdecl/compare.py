@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import date, timedelta
 from decimal import Decimal
 
 from sqlalchemy import select
@@ -99,6 +100,15 @@ class Filing:
             return item.ytd
         return item.annual
 
+    def ytd(self, code: str) -> Decimal | None:
+        """这张表的**本年累计**口径。
+
+        增值税表自己带「本年累计」列；所得税预缴表只有一列，那一列就是累计。
+        两条线都用得上：增值税当期 vs 所得税当期，和增值税累计 vs 所得税累计。
+        """
+        item = self.values.get(code)
+        return None if item is None else item.ytd
+
     def label(self) -> str:
         return period_label(self.year, self.quarter)
 
@@ -153,6 +163,20 @@ class DiffRow:
     def is_diff(self) -> bool:
         d = self.diff
         return d is not None and d != 0
+
+    @property
+    def is_gap(self) -> bool:
+        """有一侧没读到金额。**缺数不是 0**，导「需核对」时必须一起带上。
+
+        单边行（账上实缴 / 期末未交）缺的那一侧没有标签，本来就不参与差额，
+        不算缺数 —— 与前端 ``rowState`` 的判据一致。
+        """
+        if self.diff is not None:
+            return False
+        if self.left is None and self.right is None:
+            return True
+        missing_label = self.left_label if self.left is None else self.right_label
+        return bool(missing_label)
 
     @property
     def period(self) -> str:
@@ -222,6 +246,10 @@ class _BookView:
 
     def quarter_amounts(self, year: int, quarter: int) -> dict[str, Decimal] | None:
         return self.amounts(year, quarter * 3 - 2, quarter * 3)
+
+    def covers_quarter(self, year: int, quarter: int) -> bool:
+        """账套在这一季有没有任何会计期间（只看期间，不取数）。"""
+        return self.range_ords(year, quarter * 3 - 2, quarter * 3) is not None
 
     def ytd_amounts(self, year: int, quarter: int) -> dict[str, Decimal] | None:
         """本年 1 月到本季末 —— 所得税预缴表是累计口径，要跟累计比。"""
@@ -324,9 +352,11 @@ def compare(db: Session, book: Book, filings: list[Filing]) -> CompareResult:
         for w in filing.warnings:
             result.notices.append(f"{filing.filename}：{w}")
 
-    vat = {f.quarter: f for f in filings
+    # 键必须是 (年, 季)：只按季度建键会让后一年覆盖前一年，多年账套的
+    # 税额、跨表、年度与季度三组会大面积缺行。
+    vat = {(f.year, f.quarter): f for f in filings
            if f.form == F.VAT_SME and f.year is not None and f.quarter is not None}
-    cit_q = {f.quarter: f for f in filings
+    cit_q = {(f.year, f.quarter): f for f in filings
              if f.form == F.CIT_PREPAY and f.year is not None and f.quarter is not None}
     cit_y = {f.year: f for f in filings
              if f.form == F.CIT_ANNUAL and f.year is not None}
@@ -339,6 +369,7 @@ def compare(db: Session, book: Book, filings: list[Filing]) -> CompareResult:
 
     _tax_rows(view, vat, result)
     _cross_form(vat, cit_q, result)
+    _missing_filings(filings, vat, cit_q, cit_y, result, view)
     _annual_vs_quarter(vat, cit_q, cit_y, result)
     _self_checks(filings, result)
 
@@ -423,10 +454,10 @@ def _annual_rows(view: _BookView, filing: Filing, result: CompareResult) -> None
     ))
 
 
-def _tax_rows(view: _BookView, vat: dict[int, Filing],
+def _tax_rows(view: _BookView, vat: dict[tuple[int, int], Filing],
               result: CompareResult) -> None:
     """每季度税额三项 + 期末未交。"""
-    for filing in vat.values():
+    for filing in sorted(vat.values(), key=lambda f: (f.year or 0, f.quarter or 0)):
         tax = view.tax(filing.year, filing.quarter)
         if tax is None:
             continue
@@ -449,25 +480,47 @@ def _tax_rows(view: _BookView, vat: dict[int, Filing],
         ))
 
 
-def _cross_form(vat: dict[int, Filing], cit_q: dict[int, Filing],
+def _cross_form(vat: dict[tuple[int, int], Filing],
+                cit_q: dict[tuple[int, int], Filing],
                 result: CompareResult) -> None:
-    """同期两张表之间的对齐：增值税当季销售额 vs 所得税**当季**营业收入。
+    """同期两张表之间的对齐：增值税 vs 所得税。
 
-    所得税预缴表只有「本年累计」一列，所以当季数要拿本季累计减上季累计倒推。
-    直接拿累计去比当季销售额是两把不同的尺子 —— 那种差异永远是负的，
-    没有一条能说明问题。第一季度的累计就是当季，不用倒推。
+    两条线，各管一段：
+
+    * **本年累计**：增值税表自己带「本年累计」列，所得税预缴表那一列就是累计。
+      两边直接比 —— 不依赖别的季度，上一季度的表缺了也照样比。
+    * **当季**：所得税预缴表只有累计列，当季数要「本季累计 − 上季累计」倒推。
+      上一季度的表不在，就推不出当季数。
+
+    两条都要：用户盯的恰恰是「增值税申报 20 万、所得税当季 30 万」这种对不上，
+    而它要靠倒推那条线才看得见；反过来，累计那条线在缺上一季度表时还在，
+    比只看当季更不漏。
     """
-    for quarter, filing in sorted(vat.items()):
-        other = cit_q.get(quarter)
-        if other is None or other.year != filing.year:
+    for (year, quarter), filing in sorted(vat.items()):
+        other = cit_q.get((year, quarter))
+        if other is None:
             continue
+        result.rows.append(DiffRow(
+            "申报表之间", filing.year, quarter,
+            "同期累计：增值税本年累计 vs 所得税本年累计",
+            "增值税本年累计", _pct([filing.ytd(c) for c in VAT_SALES_CODES]),
+            "所得税本年累计", other.value("cit.revenue"),
+        ))
+
         cumulative = other.value("cit.revenue")
-        previous = cit_q.get(quarter - 1) if quarter > 1 else None
         if quarter > 1:
-            if previous is None or previous.year != filing.year:
-                continue  # 缺上一季度的累计，推不出当季数
-            cumulative = None if cumulative is None or previous.value("cit.revenue") is None \
-                else cumulative - previous.value("cit.revenue")
+            previous = cit_q.get((year, quarter - 1))
+            if previous is None:
+                continue  # 缺上一季度的表，推不出当季数（缺表另有提示）
+            before = previous.value("cit.revenue")
+            if cumulative is None or before is None:
+                continue
+            cumulative = cumulative - before
+            if cumulative < 0:
+                result.notices.append(
+                    f"{filing.label()}：所得税本年累计比上一季度还小，"
+                    "申报表本身可能填错了，当季收入不作比较")
+                continue
         result.rows.append(DiffRow(
             "申报表之间", filing.year, quarter,
             "同期：增值税销售额 vs 所得税申报收入（当季）",
@@ -477,11 +530,91 @@ def _cross_form(vat: dict[int, Filing], cit_q: dict[int, Filing],
         ))
 
 
-def _annual_vs_quarter(vat: dict[int, Filing], cit_q: dict[int, Filing],
+#: 季度结束后的申报宽限。20 天后才把「没上传」当成缺表，避免刚过季末
+#: 就催一份可能还在申报期内的表；宁可晚报，不误报。
+_FILING_GRACE_DAYS = 20
+
+
+def _filing_due(year: int, quarter: int) -> date:
+    """这一季的申报表最早从哪天起算「应该已经上传」。"""
+    next_month = date(year, quarter * 3 + 1, 1) if quarter < 4 else date(year + 1, 1, 1)
+    return next_month + timedelta(days=_FILING_GRACE_DAYS)
+
+
+def _expected_quarters(year: int, today: date, covers) -> list[int]:
+    """这一年**应该**有申报表的季度。
+
+    两个上限，缺一不可：
+    * **已过申报期**才算（第 4 季度要等到次年 1 月下旬）；
+    * **账套没有会计期间的季度**不算（7 月开业的公司不用补 1、2 季度）。
+
+    往年不给「已过申报期」额外放行：它们的到期日本来就都在过去，用同一条
+    判据就行 —— 免得每年 1 月上旬，上一年的第 4 季度被提前报成缺表。
+    """
+    return [q for q in range(1, 5)
+            if today >= _filing_due(year, q) and covers(year, q)]
+
+
+def _missing_filings(filings: list[Filing],
+                     vat: dict[tuple[int, int], Filing],
+                     cit_q: dict[tuple[int, int], Filing],
+                     cit_y: dict[int, Filing], result: CompareResult,
+                     view: _BookView, today: date | None = None) -> None:
+    """一年四季度、每季两张表（增值税 + 所得税预缴），缺哪张就说哪张。
+
+    **年份是连续的**：从档案里最早的一年到最晚的一年逐年检查。中间某一年
+    一份文件都没有（如 2022、2024 有、2023 空）也要报，不能因为那一年没有
+    任何申报表就跳过 —— 那正是最该发现的缺口。往后**不猜**：账套还没开业
+    的年份不报；但**今年要查**（今年一份都没传是最该被看见的情况）。
+    四个季度都有上传（哪怕某一类缺）时，再要求一份整年度所得税年报；
+    季度都没齐、或账套本来就没有完整四季时，不催年报。
+    """
+    today = today or date.today()
+    if not filings:
+        return
+    years = {f.year for f in filings if f.year}
+    if today.year >= result.book_start_year:
+        years.add(today.year)   # 今年一份没传，也要说
+    years = sorted(years)
+
+    def covers(year: int, quarter: int) -> bool:
+        """账套起始年之前不算「没有期间」。
+
+        账套 2026 年才建，档案里却有一份 2025 年度年报 —— 那年的申报是历史
+        账的事，账套没有 2025 年的会计期间才是常态。照「没期间就不查」办，
+        那一年会被整年跳过，缺什么都不知道。
+        """
+        return (year < result.book_start_year
+                or view.covers_quarter(year, quarter))
+
+    for year in range(years[0], years[-1] + 1):
+        expected = _expected_quarters(year, today, covers)
+        if not expected:
+            continue
+
+        missing_vat = [q for q in expected if (year, q) not in vat]
+        missing_cit = [q for q in expected if (year, q) not in cit_q]
+        parts = []
+        if missing_vat:
+            parts.append(f"增值税第 {'、'.join(map(str, missing_vat))} 季度")
+        if missing_cit:
+            parts.append(f"所得税预缴第 {'、'.join(map(str, missing_cit))} 季度")
+        if parts:
+            result.notices.append(f"{year} 年缺季度申报表：" + "；".join(parts))
+
+        uploaded = {q for (y, q) in list(vat) + list(cit_q)
+                    if y == year and q in expected}
+        if len(expected) == 4 and uploaded == set(expected) and year not in cit_y:
+            result.notices.append(
+                f"{year} 年四个季度都有申报，但缺整年度所得税年报")
+
+
+def _annual_vs_quarter(vat: dict[tuple[int, int], Filing],
+                       cit_q: dict[tuple[int, int], Filing],
                        cit_y: dict[int, Filing], result: CompareResult) -> None:
     """年度表与季度表对齐：四个季度之和 vs 年报。"""
     for year, annual in sorted(cit_y.items()):
-        quarters = {q: f for q, f in vat.items() if f.year == year}
+        quarters = {q: f for (y, q), f in vat.items() if y == year}
         if len(quarters) == 4:
             total = _pct([_pct([f.value(c) for c in VAT_SALES_CODES])
                           for f in quarters.values()])
@@ -490,14 +623,9 @@ def _annual_vs_quarter(vat: dict[int, Filing], cit_q: dict[int, Filing],
                 "四个季度销售额合计", total,
                 "年报营业收入", annual.value("cit.revenue"),
             ))
-        else:
-            missing = sorted(set(range(1, 5)) - set(quarters))
-            result.notices.append(
-                f"{year} 年缺第 {'、'.join(map(str, missing))} 季度增值税申报表，"
-                f"年度与季度未对齐")
-
-        last = cit_q.get(4)
-        if last is not None and last.year == year:
+        # 季度缺表由 _missing_filings 统一报，这里不再重复一条「未对齐」。
+        last = cit_q.get((year, 4))
+        if last is not None:
             result.rows.append(DiffRow(
                 "年度与季度", year, None, "第 4 季度所得税累计 vs 年报营业收入",
                 "第 4 季度本年累计", last.value("cit.revenue"),

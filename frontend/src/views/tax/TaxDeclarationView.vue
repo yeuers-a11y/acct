@@ -3,174 +3,387 @@
     <div class="page-head">
       <h2 class="page-title">税务申报比对</h2>
       <div class="head-actions">
-        <el-button :disabled="!canExport" :loading="exporting" @click="doExport">
-          导出差异清单
+        <el-button @click="openArchive">
+          <el-icon><FolderOpened /></el-icon>
+          申报表档案
+          <span class="count-badge">{{ declarations.length }}</span>
+        </el-button>
+        <el-button
+          type="primary"
+          :disabled="!canExport"
+          :loading="exporting"
+          :title="onlyDiff ? '导出有差额与缺数的行' : ''"
+          @click="doExport"
+        >
+          <el-icon><Download /></el-icon>
+          {{ onlyDiff ? '导出核对清单' : '导出全部清单' }}
         </el-button>
       </div>
     </div>
 
-    <!-- 上传与批量导入：两件平级的事，左边单份、右边整个文件夹。
-         都没授权时整条工具栏不出现（只读的人不需要知道按钮在哪）。 -->
-    <div v-if="store.canWrite" class="toolbar">
-      <el-upload :show-file-list="false" accept=".pdf" :http-request="doUpload"
-                 :disabled="uploading">
-        <el-button type="primary" :loading="uploading">上传申报表</el-button>
-      </el-upload>
-      <!-- 目录选择：webkitdirectory 由浏览器把整棵树摊平给我们，
-           子目录里的 PDF 一起进来（相对路径留在 file.webkitRelativePath）。 -->
-      <input ref="folderInput" type="file" webkitdirectory directory multiple
-             accept=".pdf" class="folder-input" @change="onFolderPicked">
-      <el-button :loading="folderUploading" @click="pickFolder">上传文件夹</el-button>
-      <span class="spacer" />
-      <span class="hint">
-        {{ folderProgress || '同一份文件重复上传不会入库两次' }}
-      </span>
-    </div>
+    <!-- 加载失败不能说成「没有数据」：两类 API 分开报，旧结果保留。 -->
+    <el-alert
+      v-if="loadError"
+      class="load-error"
+      type="error"
+      :closable="false"
+      show-icon
+      :title="`加载失败：${loadError}`"
+    />
 
-    <!-- 申报表清单 -->
-    <el-card shadow="never" class="block">
-      <div class="card-head">
-        <span class="block-title">已存档的申报表</span>
-        <span class="plain">{{ declarations.length }} 份</span>
-      </div>
-      <el-table :data="declarations" size="small" empty-text="还没有上传过申报表">
-        <el-table-column label="属期" width="140">
-          <template #default="{ row }">{{ periodText(row) }}</template>
-        </el-table-column>
-        <el-table-column prop="form_name" label="申报表" min-width="240" show-overflow-tooltip />
-        <el-table-column prop="filename" label="文件" min-width="200" show-overflow-tooltip />
-        <el-table-column label="解析情况" min-width="220">
-          <template #default="{ row }">
-            <span v-if="row.warnings.length" class="warn-text">
-              {{ row.warnings.length }} 处没读到：{{ row.warnings.join('；') }}
-            </span>
-            <span v-else class="plain">正常</span>
+    <!-- 结论带：这一页看的是「差多少」，不是「有几张表」。 -->
+    <section v-if="loaded" class="card summary">
+      <div class="sum-figure" :class="headline.tone">{{ headline.value }}</div>
+      <div class="sum-copy">
+        <div class="sum-title">
+          {{ headline.title }}
+          <el-icon v-if="headline.tone === 'ok'" class="sum-ok"><CircleCheck /></el-icon>
+        </div>
+        <div class="sum-sub">
+          <template v-if="summary.rowCount">
+            共比对 {{ summary.rowCount }} 项 · {{ summary.periodCount }} 个属期
+            <template v-if="summary.gapCount"> · {{ summary.gapCount }} 项缺数</template>
+            <template v-if="summary.singleCount"> · {{ summary.singleCount }} 项不参与差额</template>
+            · 已归档 {{ summary.declarationCount }} 张表
           </template>
-        </el-table-column>
-        <el-table-column v-if="store.canWrite" label="" width="72" align="right">
-          <template #default="{ row }">
-            <el-button link type="danger" size="small" @click="doRemove(row)">删除</el-button>
+          <template v-else-if="loadError">
+            服务端没有返回比对结果，请重试
           </template>
-        </el-table-column>
-      </el-table>
-    </el-card>
-
-    <!-- 差异清单 -->
-    <el-card shadow="never" class="block">
-      <div class="card-head">
-        <span class="block-title">申报与账面比对</span>
-        <span class="plain">
-          共 {{ result.rows.length }} 项，其中 {{ result.diff_count }} 项有差额
-        </span>
-        <span class="spacer" />
-        <el-switch v-model="onlyDiff" active-text="只看有差异" />
-      </div>
-
-      <!-- 比对不了的原因（账面没有这一段期间、缺某季度的申报表……）。
-           只在有的时候出现 —— 常驻一条说明会变成没人看的灰字。 -->
-      <div v-if="result.notices.length" class="notices">
-        <div v-for="(text, i) in result.notices" :key="i" class="notice">
-          <el-icon><Warning /></el-icon><span>{{ text }}</span>
+          <template v-else>
+            上传 PDF 申报表后，这里会按属期列出与账面的差异
+          </template>
         </div>
       </div>
+      <div class="sum-side">
+        <span v-if="summary.latestUploaded" class="sum-uploaded">
+          最近上传 {{ formatDate(summary.latestUploaded) }}
+        </span>
+      </div>
+    </section>
 
-      <el-table :data="visibleRows" size="small" :row-class-name="rowClass"
-                empty-text="上传申报表后这里会列出差异">
-        <el-table-column prop="period" label="期间" width="140" />
-        <el-table-column prop="group" label="分组" width="110" />
-        <el-table-column prop="item" label="比对项" min-width="260" show-overflow-tooltip />
-        <el-table-column label="左边" min-width="150">
-          <template #default="{ row }">
-            <span class="plain">{{ row.left_label }}</span>
-          </template>
-        </el-table-column>
-        <el-table-column label="金额" width="140" align="right">
-          <template #default="{ row }"><span class="num">{{ reportNumber(row.left) }}</span></template>
-        </el-table-column>
-        <el-table-column label="右边" min-width="150">
-          <template #default="{ row }">
-            <span class="plain">{{ row.right_label }}</span>
-          </template>
-        </el-table-column>
-        <el-table-column label="金额" width="140" align="right">
-          <template #default="{ row }"><span class="num">{{ reportNumber(row.right) }}</span></template>
-        </el-table-column>
-        <el-table-column label="差额" width="140" align="right">
-          <template #default="{ row }">
-            <span class="num" :class="{ 'diff-text': row.is_diff }">
-              {{ reportNumber(row.diff) }}
-            </span>
-          </template>
-        </el-table-column>
-        <el-table-column label="说明" min-width="200" show-overflow-tooltip>
-          <template #default="{ row }"><span class="plain">{{ row.note }}</span></template>
-        </el-table-column>
-      </el-table>
-    </el-card>
+    <!-- 一张连续的工作底稿：属期 → 分组 → 比对行；档案不占正文。 -->
+    <section class="card compare">
+      <div class="compare-head">
+        <div class="compare-title">
+          <span class="title">差异清单</span>
+          <span v-if="summary.rowCount" class="hint">
+            {{ onlyDiff
+              ? `${summary.diffCount} 项差额${summary.gapCount ? ` · ${summary.gapCount} 项缺数` : ''}`
+              : `共 ${summary.rowCount} 项 · ${summary.diffCount} 项差额${summary.gapCount ? ` · ${summary.gapCount} 项缺数` : ''}` }}
+          </span>
+        </div>
+        <el-switch v-model="onlyDiff" active-text="只看需核对" />
+      </div>
 
+      <!-- 比对受阻（缺期间、缺季度）常驻；单份 PDF 的解析提示只报条数，
+           明细在档案抽屉里逐份看 —— 九行同类灰字不该把差异顶下去。 -->
+      <div v-if="noticeInfo.blockers.length || noticeInfo.filingCount" class="notice-bar">
+        <div v-for="(text, index) in noticeInfo.blockers" :key="index" class="blocker">
+          <el-icon><WarningFilled /></el-icon><span>{{ text }}</span>
+        </div>
+        <button
+          v-if="noticeInfo.filingCount"
+          type="button"
+          class="notice-link"
+          @click="openArchive"
+        >
+          {{ noticeInfo.filingCount }} 条申报表解析提示，见申报表档案
+        </button>
+      </div>
+
+      <div v-loading="loading" class="compare-body">
+        <template v-if="sections.length">
+          <section v-for="period in sections" :key="period.key" class="period">
+            <header class="period-head">
+              <span class="period-name">{{ period.period }}</span>
+              <span
+                class="period-badge"
+                :class="{ bad: period.diffCount, warn: !period.diffCount && period.gapCount }"
+              >{{ periodBadge(period) }}</span>
+              <span v-if="period.rowCount > 1" class="period-total">
+                共 {{ period.rowCount }} 项
+              </span>
+            </header>
+
+            <div v-for="group in period.groups" :key="group.name" class="group">
+              <div v-if="period.groups.length > 1" class="group-head">
+                <span>{{ group.name }}</span>
+                <span v-if="group.diffCount || group.gapCount" class="gcount">
+                  {{ periodBadge(group) }}
+                </span>
+              </div>
+
+              <div class="rows">
+                <div
+                  v-for="(row, index) in group.rows"
+                  :key="index"
+                  class="crow"
+                  :class="rowState(row)"
+                >
+                  <div class="cell-name">
+                    <span class="name">{{ row.item }}</span>
+                    <span v-if="row.note" class="note" :title="row.note">{{ row.note }}</span>
+                  </div>
+                  <div class="cell-amt">
+                    <span class="label" :title="row.left_label">{{ row.left_label }}</span>
+                    <span class="num">{{ moneyText(row.left) }}</span>
+                  </div>
+                  <div class="cell-amt">
+                    <span class="label" :title="row.right_label">{{ row.right_label }}</span>
+                    <span class="num">{{ moneyText(row.right) }}</span>
+                  </div>
+                  <div class="cell-judge">
+                    <span v-if="rowState(row) === 'diff'" class="pill diff">
+                      {{ diffSign(row.diff) }}{{ moneyText(row.diff) }}
+                    </span>
+                    <span v-else-if="rowState(row) === 'gap'" class="pill gap">缺数</span>
+                    <span v-else-if="rowState(row) === 'single'" class="single">不参与差额</span>
+                    <span v-else class="same">0.00</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
+        </template>
+
+        <el-empty v-else-if="!loading" :description="emptyText" :image-size="72">
+          <el-button v-if="loadError" @click="refresh">重试</el-button>
+          <el-button v-else-if="onlyDiff && summary.rowCount" @click="onlyDiff = false">
+            显示全部 {{ summary.rowCount }} 项
+          </el-button>
+          <el-button v-else-if="store.canWrite" type="primary" @click="openArchive">
+            上传申报表
+          </el-button>
+        </el-empty>
+      </div>
+    </section>
+
+    <!-- 档案与上传：47 行不再把比对结果推到几屏之外。 -->
+    <el-drawer v-model="archiveOpen" size="520px">
+      <template #header>
+        <div class="drawer-head">
+          <strong>申报表档案</strong>
+          <span class="muted">{{ declarations.length }} 张表</span>
+        </div>
+      </template>
+
+      <div v-if="store.canWrite" class="archive-tools">
+        <el-upload
+          :show-file-list="false"
+          accept=".pdf"
+          :http-request="doUpload"
+          :disabled="uploading || folderUploading"
+        >
+          <el-button type="primary" :loading="uploading" :disabled="folderUploading">
+            <el-icon><Upload /></el-icon>
+            上传申报表
+          </el-button>
+        </el-upload>
+        <input
+          ref="folderInput"
+          type="file"
+          webkitdirectory
+          directory
+          multiple
+          accept=".pdf"
+          class="folder-input"
+          @change="onFolderPicked"
+        >
+        <el-button :loading="folderUploading" :disabled="uploading" @click="pickFolder">
+          <el-icon><FolderOpened /></el-icon>
+          上传文件夹
+        </el-button>
+      </div>
+      <div v-if="folderProgress" class="progress-text">{{ folderProgress }}</div>
+
+      <div class="archive-body">
+        <template v-if="declarations.length">
+          <section v-for="group in archiveYears" :key="group.year" class="archive-year-group">
+            <div class="archive-year">
+              {{ group.label }}<span>{{ group.rows.length }} 份</span>
+            </div>
+            <div v-for="row in group.rows" :key="row.id" class="filing">
+              <div class="filing-main">
+                <div class="filing-top">
+                  <span class="filing-period">{{ periodText(row) }}</span>
+                  <el-tag size="small" effect="plain" class="form-tag" :class="`form-${row.form}`">
+                    {{ formShort(row.form) }}
+                  </el-tag>
+                  <el-tag v-if="!row.year" size="small" type="info" effect="plain">
+                    不参与比对
+                  </el-tag>
+                  <button
+                    v-if="row.warnings.length"
+                    type="button"
+                    class="warn-chip"
+                    @click="showWarnings(row)"
+                  >
+                    <el-icon><Warning /></el-icon>{{ row.warnings.length }} 处提示
+                  </button>
+                </div>
+                <div class="filing-file" :title="row.filename">{{ row.filename }}</div>
+              </div>
+              <el-button
+                v-if="store.canWrite"
+                link
+                size="small"
+                class="filing-del"
+                @click="doRemove(row)"
+              >删除</el-button>
+            </div>
+          </section>
+        </template>
+        <el-empty v-else description="还没有上传过申报表" :image-size="72" />
+      </div>
+    </el-drawer>
+
+    <el-dialog v-model="warningsOpen" title="解析提示" width="560px" append-to-body>
+      <div v-if="warningsOf" class="warn-file">{{ warningsOf.filename }}</div>
+      <div class="warn-list">
+        <div v-for="(text, index) in warningsOf?.warnings || []" :key="index" class="warn-item">
+          {{ text }}
+        </div>
+      </div>
+    </el-dialog>
   </div>
 </template>
 
 <script setup>
 import { computed, onMounted, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { Warning } from '@element-plus/icons-vue'
+import {
+  CircleCheck, Download, FolderOpened, Upload, Warning, WarningFilled,
+} from '@element-plus/icons-vue'
 import { useSessionStore } from '@/stores/session'
-import { reportNumber } from '@/utils/format'
+import { formatDate } from '@/utils/datetime'
+import { errorText } from '@/utils/errorText'
 import { downloadFile } from '@/api/print'
 import {
   compareBook, listDeclarations, removeDeclaration, uploadDeclaration,
 } from '@/api/taxdecl'
 import { pickPdfs, uploadFolder } from './folder_upload'
+import {
+  compareSections, diffSign, formShort, moneyText, periodBadge, periodText, rowState,
+  splitNotices, summarize,
+} from './taxdecl_view'
 
 const store = useSessionStore()
 
 const declarations = ref([])
 const result = ref({ rows: [], notices: [], diff_count: 0, book_name: '' })
-const onlyDiff = ref(false)
+// 默认只看要核对的：160 行里 102 行相等，先看差额与缺数。缺数不是 0，不能被筛掉。
+const onlyDiff = ref(true)
+const loading = ref(false)
+const loaded = ref(false)
+const loadError = ref('')
+const archiveOpen = ref(false)
+const warningsOpen = ref(false)
+const warningsOf = ref(null)
 const uploading = ref(false)
 const exporting = ref(false)
 const folderInput = ref(null)
 const folderUploading = ref(false)
 const folderProgress = ref('')
 
-// 只读账号不发导出请求也没意义，但有数据就能导；判断只看有没有数。
 const canExport = computed(() => result.value.rows.length > 0)
+const summary = computed(() => summarize(result.value, declarations.value))
+const sections = computed(() => compareSections(result.value.rows, onlyDiff.value))
+const noticeInfo = computed(() => splitNotices(result.value.notices))
 
-const visibleRows = computed(() =>
-  onlyDiff.value ? result.value.rows.filter((r) => r.is_diff) : result.value.rows)
+/** 结论带的大数字：先报差额，没有差额就报缺数，两者都无才是「对上了」。 */
+const headline = computed(() => {
+  // 加载失败不等于「没有数据」：别让空态替服务端故障撒谎。
+  if (loadError.value && !summary.value.rowCount) {
+    return { value: '—', title: '比对结果加载失败', tone: 'empty' }
+  }
+  if (!summary.value.rowCount) return { value: '—', title: '还没有可比对的申报表', tone: 'empty' }
+  if (summary.value.diffCount) {
+    return { value: summary.value.diffCount, title: '项差额待核对', tone: 'bad' }
+  }
+  if (summary.value.gapCount) {
+    return { value: summary.value.gapCount, title: '项缺数待补', tone: 'warn' }
+  }
+  return { value: 0, title: '已比对项无差额', tone: 'ok' }
+})
 
-function periodText(row) {
-  if (!row.year) return '属期不明'
-  return row.quarter ? `${row.year} 年 第 ${row.quarter} 季度` : `${row.year} 年度`
-}
+/** 档案按年分组；后端已按年、季倒序，Map 保序即可。 */
+const archiveYears = computed(() => {
+  const groups = new Map()
+  for (const row of declarations.value) {
+    const year = row.year || 0
+    if (!groups.has(year)) groups.set(year, [])
+    groups.get(year).push(row)
+  }
+  return [...groups.entries()].map(([year, rows]) => ({
+    year,
+    label: year ? `${year} 年` : '属期不明',
+    rows,
+  }))
+})
 
-function rowClass({ row }) {
-  return row.is_diff ? 'is-diff' : ''
-}
+const emptyText = computed(() => {
+  if (loadError.value && !summary.value.rowCount) return '比对结果没有加载成功'
+  if (!summary.value.rowCount) {
+    return declarations.value.length
+      ? `已归档 ${declarations.value.length} 份，但没有可参与比对的申报表`
+      : '还没有上传过申报表'
+  }
+  if (onlyDiff.value && !summary.value.diffCount && !summary.value.gapCount) {
+    return '全部比对项都没有差额'
+  }
+  return '当前筛选下没有差异'
+})
 
 async function refresh() {
   if (!store.bookId) {
     declarations.value = []
     result.value = { rows: [], notices: [], diff_count: 0, book_name: '' }
+    loaded.value = true
     return
   }
-  const [list, compared] = await Promise.all([
+  loading.value = true
+  loadError.value = ''
+  // 档案与比对是两条独立的链路：比对慢/超时不该把档案一起藏掉。
+  const [listResult, compareResult] = await Promise.allSettled([
     listDeclarations(store.bookId),
     compareBook(store.bookId),
   ])
-  declarations.value = list.items || []
-  result.value = compared
+  if (listResult.status === 'fulfilled') {
+    declarations.value = listResult.value.items || []
+  }
+  if (compareResult.status === 'fulfilled') {
+    result.value = compareResult.value
+  }
+  const errors = []
+  if (listResult.status === 'rejected') {
+    errors.push(`申报表档案：${errorText(listResult.reason, '加载失败')}`)
+  }
+  if (compareResult.status === 'rejected') {
+    errors.push(`比对结果：${errorText(compareResult.reason, '加载失败')}`)
+  }
+  loadError.value = errors.join('；')
+  loading.value = false
+  loaded.value = true
+}
+
+function openArchive() {
+  archiveOpen.value = true
+}
+
+function showWarnings(row) {
+  warningsOf.value = row
+  warningsOpen.value = true
 }
 
 async function doUpload({ file }) {
   uploading.value = true
   try {
-    await uploadDeclaration(store.bookId, file)
-    ElMessage.success('已入库')
+    const data = await uploadDeclaration(store.bookId, file)
+    const count = (data.items || []).length
+    ElMessage.success(count > 1 ? `已入库 ${count} 张表` : '已入库')
     await refresh()
   } catch (e) {
-    ElMessage.error(e?.response?.data?.detail || '上传失败')
+    ElMessage.error(errorText(e, '上传失败'))
   } finally {
     uploading.value = false
   }
@@ -189,7 +402,7 @@ function pickFolder() {
 async function onFolderPicked(event) {
   const input = event.target
   const files = Array.from(input.files || [])
-  input.value = ''  // 允许连续选同一个文件夹
+  input.value = '' // 允许连续选同一个文件夹
   if (!pickPdfs(files).length) {
     ElMessage.warning('这个文件夹里没有 PDF')
     return
@@ -213,49 +426,350 @@ async function onFolderPicked(event) {
 }
 
 async function doRemove(row) {
+  const duplicated = declarations.value.some((other) => other.id !== row.id
+    && other.form === row.form && other.year === row.year && other.quarter === row.quarter)
   try {
     await ElMessageBox.confirm(
-      `删除「${row.filename}」的存档？已入库的解析结果会一并删掉，可以重新上传。`,
+      `删除「${row.filename}」的存档？已入库的解析结果会一并删掉，可以重新上传。`
+      + (duplicated ? '同一属期同一表型还有另一份，比对只用最近入库的一份。' : ''),
       '删除申报表', { type: 'warning' })
   } catch { return }
   try {
     await removeDeclaration(store.bookId, row.id)
     await refresh()
   } catch (e) {
-    ElMessage.error(e?.response?.data?.detail || '删除失败')
+    ElMessage.error(errorText(e, '删除失败'))
   }
 }
 
 async function doExport() {
   exporting.value = true
   try {
+    // 导出跟随当前视图：只看需核对时导差额 + 缺数，看全部时导全部。
     await downloadFile('/taxdecl/export', {
       book_id: store.bookId, only_diff: onlyDiff.value,
-    }, '税务申报差异.xlsx')
+    }, `${onlyDiff.value ? '税务申报需核对' : '税务申报比对'}_${result.value.book_name || '账套'}.xlsx`)
   } finally {
     exporting.value = false
   }
 }
 
 // 顶栏换账套就整页换数 —— 比对结果只属于当前这本账。
-watch(() => store.bookId, refresh)
+// 先清空再加载：新账套名下不能出现上一本账的行。
+watch(() => store.bookId, () => {
+  archiveOpen.value = false
+  warningsOpen.value = false
+  onlyDiff.value = true
+  declarations.value = []
+  result.value = { rows: [], notices: [], diff_count: 0, book_name: '' }
+  loaded.value = false
+  refresh()
+})
 onMounted(refresh)
 </script>
 
 <style scoped>
-.taxdecl .block { margin-bottom: 14px; }
-.taxdecl .block-title { font-weight: 600; }
-.taxdecl .head-actions { display: flex; gap: 8px; }
-.taxdecl .notices { margin-bottom: 10px; }
-.taxdecl .notice {
-  display: flex; gap: 6px; align-items: flex-start;
-  font-size: 12px; color: var(--cwq-warning-text, #b88230);
-  padding: 4px 0;
+.taxdecl {
+  --ink: #182230;
+  --muted: #728094;
+  --faint: #9aa5b4;
+  --line: #e8edf3;
+  --danger: #dc2626;
+  --danger-bg: #fef2f2;
+  --warn: #b45309;
+  --warn-bg: #fffbeb;
 }
-.taxdecl .warn-text { color: var(--cwq-warning-text, #b88230); font-size: 12px; }
-.taxdecl .diff-text { color: var(--cwq-danger, #d03050); font-weight: 600; }
-.taxdecl .hint { font-size: 12px; color: var(--cwq-muted, #888); }
-.taxdecl .folder-input { display: none; }
 
-:deep(.el-table__row.is-diff) { background: var(--cwq-danger-bg, #fff5f5); }
+.head-actions { display: flex; align-items: center; gap: 10px; }
+.count-badge {
+  margin-left: 5px;
+  padding: 0 7px;
+  border-radius: 999px;
+  background: var(--cwq-surface-hover, #eef1f6);
+  color: var(--muted);
+  font-size: 11.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.load-error { margin-bottom: 12px; }
+
+/* ---- 结论带 ---- */
+.summary {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  margin-bottom: 14px;
+  padding: 20px 22px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: #fff;
+  box-shadow: 0 1px 2px rgba(27, 44, 72, 0.04), 0 8px 24px rgba(27, 44, 72, 0.05);
+}
+.sum-figure {
+  min-width: 58px;
+  text-align: right;
+  font-size: 34px;
+  font-weight: 650;
+  line-height: 1;
+  letter-spacing: -0.02em;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+.sum-figure.bad { color: var(--danger); }
+.sum-figure.warn { color: var(--warn); }
+.sum-figure.empty { color: var(--faint); }
+.sum-copy { flex: 1; min-width: 0; }
+.sum-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--ink);
+}
+.sum-ok { color: var(--cwq-ok, #16a34a); font-size: 18px; }
+.sum-sub {
+  margin-top: 5px;
+  font-size: 12px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.sum-side {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex: none;
+}
+.sum-uploaded { font-size: 12px; color: var(--faint); white-space: nowrap; }
+
+/* ---- 工作底稿 ---- */
+.compare {
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: #fff;
+  box-shadow: 0 1px 2px rgba(27, 44, 72, 0.04), 0 8px 24px rgba(27, 44, 72, 0.05);
+  /* 不能 overflow:hidden：属期表头要 sticky。 */
+}
+.compare-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 16px 22px;
+  border-bottom: 1px solid var(--line);
+}
+.compare-title { display: flex; align-items: baseline; gap: 10px; min-width: 0; }
+.compare-title .title { font-size: 15px; font-weight: 650; color: var(--ink); }
+.compare-title .hint { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.compare-head .el-switch { margin-left: auto; }
+
+.notice-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 11px 22px;
+  border-bottom: 1px solid var(--line);
+  background: #fffdf5;
+}
+.blocker {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--warn);
+}
+.blocker .el-icon { margin-top: 2px; flex: none; }
+.notice-link {
+  align-self: flex-start;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--cwq-primary, #2563eb);
+  font-size: 12px;
+  cursor: pointer;
+}
+.notice-link:hover { text-decoration: underline; }
+
+.compare-body { min-height: 220px; }
+.period + .period { border-top: 1px solid var(--line); }
+.period-head {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 11px 22px;
+  background: #fff;
+  border-bottom: 1px solid #f0f3f7;
+}
+.period-name { font-size: 13px; font-weight: 650; color: var(--ink); }
+.period-badge {
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: #f2f5f9;
+  color: var(--muted);
+  font-size: 11.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.period-badge.bad { background: var(--danger-bg); color: var(--danger); }
+.period-badge.warn { background: var(--warn-bg); color: var(--warn); }
+.period-total { font-size: 11.5px; color: var(--faint); font-variant-numeric: tabular-nums; }
+
+.group-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 9px 22px 5px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--muted);
+}
+.group-head .gcount { font-weight: 500; color: var(--faint); }
+
+.rows { padding-bottom: 4px; }
+.crow {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 180px 180px 160px;
+  gap: 16px;
+  align-items: center;
+  padding: 9px 22px;
+  border-top: 1px solid #f6f8fa;
+}
+.rows .crow:first-child { border-top: 0; }
+.crow.diff {
+  background: linear-gradient(90deg, rgba(220, 38, 38, 0.045), rgba(220, 38, 38, 0) 55%);
+  box-shadow: inset 3px 0 0 var(--danger);
+}
+.crow.gap {
+  background: linear-gradient(90deg, rgba(180, 83, 9, 0.05), rgba(180, 83, 9, 0) 55%);
+  box-shadow: inset 3px 0 0 #d97706;
+}
+.crow.single { background: #fbfcfe; }
+
+.cell-name { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.cell-name .name { font-size: 13px; font-weight: 500; line-height: 1.4; color: var(--ink); }
+.cell-name .note {
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--faint);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cell-amt {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 2px;
+  min-width: 0;
+}
+.cell-amt .label {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 10.5px;
+  line-height: 1.2;
+  color: var(--muted);
+}
+.cell-amt .num {
+  font-size: 13px;
+  line-height: 1.3;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.cell-judge { display: flex; justify-content: flex-end; min-width: 0; }
+.pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.pill.diff { color: var(--danger); background: var(--danger-bg); }
+.pill.gap { color: var(--warn); background: var(--warn-bg); }
+.single { font-size: 11.5px; color: var(--faint); white-space: nowrap; }
+.same { font-size: 12px; color: var(--faint); font-variant-numeric: tabular-nums; }
+
+/* ---- 档案抽屉 ---- */
+.drawer-head { display: flex; align-items: baseline; gap: 10px; }
+.drawer-head strong { font-size: 16px; font-weight: 650; color: var(--ink); }
+.drawer-head .muted { font-size: 12px; color: var(--muted); }
+.archive-tools {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--line);
+}
+.folder-input { display: none; }
+.progress-text { padding: 8px 0; font-size: 12px; color: var(--muted); }
+.archive-body { padding-top: 4px; }
+.archive-year-group + .archive-year-group { margin-top: 4px; }
+.archive-year {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 10px 0 6px;
+  background: #fff;
+  font-size: 12px;
+  font-weight: 650;
+  color: var(--ink);
+}
+.archive-year span { font-weight: 400; color: var(--faint); }
+.filing {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 8px 0;
+  border-top: 1px solid #f3f6f9;
+}
+.filing-main { flex: 1; min-width: 0; }
+.filing-top { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+.filing-period { font-size: 12.5px; font-weight: 600; color: var(--ink); }
+.filing-file {
+  margin-top: 2px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  color: var(--faint);
+}
+.form-tag.form-VAT_SME { color: #1d4ed8; background: #eff4ff; border-color: #dbe7ff; }
+.form-tag.form-CIT_PREPAY { color: #0f766e; background: #effcf9; border-color: #d5f5ef; }
+.form-tag.form-CIT_ANNUAL { color: #7c3aed; background: #f6f2ff; border-color: #e9ddff; }
+.warn-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 7px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--warn-bg);
+  color: var(--warn);
+  font-size: 11px;
+  cursor: pointer;
+}
+.warn-chip:hover { background: #fef3c7; }
+.filing-del { flex: none; color: var(--faint); }
+.filing-del:hover { color: var(--danger); }
+
+.warn-file { margin-bottom: 10px; font-size: 12px; color: var(--muted); word-break: break-all; }
+.warn-item {
+  padding: 6px 0;
+  border-top: 1px solid #f3f6f9;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--ink);
+}
 </style>

@@ -63,8 +63,12 @@ def compare(book: Book = Depends(get_my_book), db: Session = Depends(get_db)) ->
 def export(book: Book = Depends(get_my_book), db: Session = Depends(get_db),
            only_diff: bool = Query(False)) -> Response:
     result = service.diff_rows(db, book)
-    rows = [row for row in result.rows if row.is_diff] if only_diff else result.rows
-    name = f"税务申报差异_{book.name}.xlsx"
+    # 「只看需核对」= 有差额 **或** 有一侧没读到数。缺数的 is_diff 是 False，
+    # 只按 is_diff 过滤会把「没读到」静默导出成「对上了」。
+    rows = ([row for row in result.rows if row.is_diff or row.is_gap]
+            if only_diff else result.rows)
+    label = "需核对" if only_diff else "比对"
+    name = f"税务申报{label}_{book.name}.xlsx"
     return Response(
         content=service.export_xlsx(rows, book.name),
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",

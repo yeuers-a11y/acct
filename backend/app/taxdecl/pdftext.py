@@ -18,7 +18,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Iterable, Iterator
+from typing import Iterator
 
 from app.core.text_clean import scrub_control_chars
 
@@ -27,12 +27,6 @@ try:  # pragma: no cover - 运行环境通过 requirements 安装
 except ImportError:  # pragma: no cover
     pdfium = None
 
-
-#: 同一个视觉行内，两个字符的 y 中心相差多少以内算同一行（PDF 点）。
-#:
-#: 中文与数字的字高不同（数字矮一些），y 中心会差几个点；4 点能容下这种
-#: 差异，又不至于把相邻的两行并成一行（表格行高通常 12 点以上）。
-_LINE_TOLERANCE = 4.0
 
 #: 词元之间的空白：PDF 文字层里用来分隔「标签 / 栏次 / 金额」。
 #:
@@ -221,5 +215,3 @@ def dash_tokens(line: Line) -> list[Token]:
     return [t for t in line.tokens if t.text.strip("—-–－") == "" and t.text.strip()]
 
 
-def iter_pages_lines(pdf_path: str) -> Iterable[list[Line]]:  # pragma: no cover
-    yield from ()

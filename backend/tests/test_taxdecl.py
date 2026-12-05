@@ -17,8 +17,12 @@ from app.accounting.vouchers import create_voucher
 from app.models import Book, Subject, TaxDeclaration, Voucher
 from app.taxdecl import forms as F
 from app.taxdecl import service
-from app.taxdecl.compare import DiffRow, Filing, compare
-from app.taxdecl.parser import FiledValue, _find_anchor, _parse_period, _split_cells
+from app.taxdecl.compare import (
+    CompareResult, DiffRow, Filing, _missing_filings, compare,
+)
+from app.taxdecl.parser import (
+    FiledValue, _find_anchor, _parse_period, _segment_key, _split_cells,
+)
 from app.taxdecl.pdftext import Line, Token, is_money
 
 
@@ -262,6 +266,143 @@ def test_属期不明的存档不进比对(db, book, admin_user):
     assert service.build_filings(db, book.id) == []
 
 
+def test_缺数行算需核对_单边行不算():
+    """缺的一侧有标签 ⇒ 没读到；空的那侧没标签 ⇒ 本来就不参与差额。"""
+    gap = DiffRow(group="申报与账面", year=2026, quarter=1, item="x",
+                  left_label="申报销售额", right_label="账面营业收入",
+                  right=Decimal("100.00"))
+    single = DiffRow(group="税额", year=2026, quarter=1, item="账上实缴",
+                     right=Decimal("100.00"))
+    assert gap.is_gap and not gap.is_diff
+    assert not single.is_gap and not single.is_diff
+    assert [row for row in (gap, single) if row.is_diff or row.is_gap] == [gap]
+
+
+def _filing(form, year, quarter):
+    return Filing(form=form, filename="x.pdf", year=year, quarter=quarter, values={})
+
+
+class _FakeView:
+    """假的账套视图：只回答「这一年这一季有没有会计期间」。"""
+
+    def __init__(self, covers=None):
+        self._covers = covers or (lambda year, quarter: True)
+
+    def covers_quarter(self, year, quarter):
+        return self._covers(year, quarter)
+
+
+#: 固定的「今天」：2026-12-05 时，2026 年第 4 季度还没到申报期（次年 1 月），
+#: 所以 2026 年只期待第 1~3 季度；2025 及更早的年份期待满四季。
+TODAY = date(2026, 12, 5)
+
+
+def _notices(vat, cit_q, cit_y, years, today=TODAY, covers=None, start_year=None):
+    result = CompareResult(book_id=1, book_name="x",
+                            book_start_year=years[0] if start_year is None
+                            else start_year)
+    filings = [*vat.values(), *cit_q.values(), *cit_y.values()]
+    _missing_filings(filings, vat, cit_q, cit_y, result, _FakeView(covers), today)
+    return result.notices
+
+
+def test_每季度两张表_缺哪张报哪张():
+    vat = {(2026, 1): _filing(F.VAT_SME, 2026, 1),
+           (2026, 2): _filing(F.VAT_SME, 2026, 2)}
+    cit_q = {(2026, 1): _filing(F.CIT_PREPAY, 2026, 1),
+             (2026, 2): _filing(F.CIT_PREPAY, 2026, 2)}
+    # 2026 年第 4 季度在 2027 年 1 月才到申报期，12 月还不该催。
+    assert _notices(vat, cit_q, {}, [2026]) == [
+        "2026 年缺季度申报表：增值税第 3 季度；所得税预缴第 3 季度",
+    ]
+
+
+def test_四季都有上传才要求整年度所得税年报():
+    # 2025 年已过完四季，是「四季都该有表」的年份。
+    vat = {(2025, q): _filing(F.VAT_SME, 2025, q) for q in range(1, 5)}
+    # 四个季度都只传了增值税：季度齐了，就该有一份年报
+    notices = _notices(vat, {}, {}, [2025])
+    assert "2025 年四个季度都有申报，但缺整年度所得税年报" in notices
+    # 年报在，就不催了
+    cit_y = {2025: _filing(F.CIT_ANNUAL, 2025, None)}
+    assert "2025 年缺季度申报表：所得税预缴第 1、2、3、4 季度" in \
+        _notices(vat, {}, cit_y, [2025])
+    # 只传到第 3 季度：先报缺表，不催年报
+    vat3 = {(2025, q): _filing(F.VAT_SME, 2025, q) for q in range(1, 4)}
+    assert not any("整年度所得税年报" in n for n in _notices(vat3, {}, {}, [2025]))
+
+
+def test_只有年报的年份不猜季度也不催年报():
+    cit_y = {2025: _filing(F.CIT_ANNUAL, 2025, None)}
+    notices = _notices({}, {}, cit_y, [2025])
+    assert "2025 年缺季度申报表：增值税第 1、2、3、4 季度；" \
+           "所得税预缴第 1、2、3、4 季度" in notices
+
+
+def test_中间整年一份文件都没有也要报():
+    vat = {(2022, 1): _filing(F.VAT_SME, 2022, 1),
+           (2024, 1): _filing(F.VAT_SME, 2024, 1)}
+    notices = _notices(vat, {}, {}, [2022])
+    assert ("2023 年缺季度申报表：增值税第 1、2、3、4 季度；"
+            "所得税预缴第 1、2、3、4 季度") in notices
+
+
+def test_账套没有期间的季度不算缺表():
+    """2025 年 7 月才开业的账，1、2 季度没有会计期间 —— 不该被催着补表。"""
+    vat = {(2025, 3): _filing(F.VAT_SME, 2025, 3),
+           (2025, 4): _filing(F.VAT_SME, 2025, 4)}
+    notices = _notices(vat, {}, {}, [2025],
+                       covers=lambda year, quarter: quarter >= 3)
+    # 只期待第 3、4 季度，增值税这两张都在；缺的是所得税预缴。
+    assert "2025 年缺季度申报表：所得税预缴第 3、4 季度" in notices
+    assert not any("增值税第 1、2" in n for n in notices), notices
+
+
+def test_本年没过申报期的季度不算缺表():
+    """2026-12-05 时，2026 年第 4 季度的申报期还没到（次年 1 月）。"""
+    vat = {(2026, q): _filing(F.VAT_SME, 2026, q) for q in range(1, 4)}
+    notices = _notices(vat, {}, {}, [2026])
+    assert not any("第 4 季度" in n for n in notices), notices
+    # 过了申报期（2027-02-01）就变成该催了
+    assert _notices(vat, {}, {}, [2026], today=date(2027, 2, 1)) == [
+        "2026 年缺季度申报表：增值税第 4 季度；所得税预缴第 1、2、3、4 季度",
+    ]
+
+
+def test_次年一月不催上一年的第四季度():
+    """2027-01-05 打开页面，上一年的 Q4 申报期（1 月 15 日）还没到。"""
+    vat = {(2026, q): _filing(F.VAT_SME, 2026, q) for q in range(1, 4)}
+    notices = _notices(vat, {}, {}, [2026], today=date(2027, 1, 5))
+    assert not any("第 4 季度" in n for n in notices), notices
+
+
+def test_今年一份都没传也要报():
+    """档案里只有 2025 年的表，2026 年 Q1~Q3 早已过申报期 —— 不能不查。"""
+    cit_y = {2025: _filing(F.CIT_ANNUAL, 2025, None)}
+    notices = _notices({}, {}, cit_y, [2025])
+    assert "2026 年缺季度申报表：增值税第 1、2、3 季度；" \
+           "所得税预缴第 1、2、3 季度" in notices
+
+
+def test_账套启用年之前的年份照样要查():
+    """账套 2026 年才建，档案里却有一份 2025 年度年报。
+
+    那年的季度表是历史账的事，账套没有 2025 年的会计期间才是常态 ——
+    照「没期间就不查」办，那一年会被整年跳过，缺什么都不知道。
+    """
+    cit_y = {2025: _filing(F.CIT_ANNUAL, 2025, None)}
+    notices = _notices({}, {}, cit_y, [2026], start_year=2026,
+                       covers=lambda year, quarter: False)
+    assert "2025 年缺季度申报表：增值税第 1、2、3、4 季度；" \
+           "所得税预缴第 1、2、3、4 季度" in notices
+
+
+def test_比对结果里带上缺季度申报表提示(db, book, admin_user):
+    _store_fake(db, book, admin_user, year=2026, quarter=1)
+    result = service.diff_rows(db, book)
+    assert any(n.startswith("2026 年缺季度申报表：") for n in result.notices)
+
+
 def test_导出里金额是数字不是文本(db, book, admin_user):
     from io import BytesIO
 
@@ -358,6 +499,56 @@ def test_同期对比用的是当季数不是累计(db, book, admin_user):
     assert row.diff == Decimal("-50000.00")
 
 
+def _vat_q2_with_ytd(current="100000.00", ytd="300000.00"):
+    """第二季度的增值税表：本期 10 万，本年累计 30 万。"""
+    base = _vat_q1()
+    return replace(base, quarter=2, filename="增值税2026Q2.pdf", values={
+        **base.values,
+        "vat.sales.3pct": _v("vat.sales.3pct", "3%", current, ytd),
+    })
+
+
+def test_同期也直接比本年累计_不靠上一季度的表(db, book, admin_user):
+    """增值税表的本年累计列 vs 所得税预缴表的本年累计。
+
+    上一季度的所得税表不在时，当季数推不出来，累计这条线还在 ——
+    「增值税申报 20 万、所得税申报 30 万」这种不一致不能因为缺一张表就看不见。
+    """
+    cit = Filing(form=F.CIT_PREPAY, filename="所得税2026Q2.pdf", year=2026, quarter=2,
+                 values={"cit.revenue": _v("cit.revenue", "营业收入", ytd="400000.00")})
+    result = compare(db, book, [_vat_q2_with_ytd(), cit])
+    row = _row(result, "同期累计：增值税本年累计")
+    assert row.left == Decimal("300000.00")
+    assert row.right == Decimal("400000.00")
+    assert row.is_diff
+    # 缺上一季度的所得税表：当季数推不出来，那条线不出行
+    assert not any(r.item.startswith("同期：增值税销售额") for r in result.rows)
+
+
+def test_累计比上一季度还小要说明而不是比出一个负数(db, book, admin_user):
+    """本季累计 < 上季累计 ⇒ 申报表本身填错了，当季收入不可信。"""
+    q1 = Filing(form=F.CIT_PREPAY, filename="所得税2026Q1.pdf", year=2026, quarter=1,
+                values={"cit.revenue": _v("cit.revenue", "营业收入", ytd="100000.00")})
+    q2 = Filing(form=F.CIT_PREPAY, filename="所得税2026Q2.pdf", year=2026, quarter=2,
+                values={"cit.revenue": _v("cit.revenue", "营业收入", ytd="50000.00")})
+    result = compare(db, book, [q1, q2, _vat_q2_with_ytd()])
+    assert any("比上一季度还小" in n for n in result.notices)
+    assert not any(r.item.startswith("同期：增值税销售额") for r in result.rows)
+
+
+def test_跨年的申报表不被后一年覆盖(db, book, admin_user):
+    """键只有季度时后一年会顶掉前一年 —— 多年账套的跨表比对会整片消失。"""
+    vat24 = replace(_vat_q1(), year=2024, filename="增值税2024Q1.pdf")
+    cit24 = Filing(form=F.CIT_PREPAY, filename="所得税2024Q1.pdf", year=2024, quarter=1,
+                   values={"cit.revenue": _v("cit.revenue", "营业收入", ytd="90000.00")})
+    vat25 = replace(_vat_q1(), year=2025, filename="增值税2025Q1.pdf")
+    cit25 = replace(cit24, year=2025, filename="所得税2025Q1.pdf")
+    result = compare(db, book, [vat24, cit24, vat25, cit25])
+    cross = [r for r in result.rows if r.item.startswith("同期：增值税销售额")]
+    assert {r.year for r in cross} == {2024, 2025}, \
+        "跨表比对只出了一年的行：" + "、".join(f"{r.year}" for r in cross)
+
+
 # --------------------------------------------------------------------- 真实样本
 
 #: 真实申报表 PDF **不入库**：它们带着纳税人名称与识别号，把它推进 git 就等于
@@ -369,6 +560,15 @@ from pathlib import Path as _Path
 
 _SAMPLES = _os.environ.get("TAXDECL_SAMPLES")
 
+#: 文件名里带这些字样的，**一定**是支持比对的三种表之一；认不出来就是解析
+#: 出了毛病（整份认不出时，原来那条「认出的表完整」的断言照样通过）。
+_SUPPORTED_NAME_HINTS = ("A200000", "A100000", "增值税及附加税费申报表")
+
+#: 增值税的**附列资料**（附列资料一、附列资料二）是主表的附页，不是独立的
+#: 申报表 —— 文件名里也带「增值税及附加税费申报表」，但它本来就不该被
+#: 认成一张表。拿它当「认不出来」的例子，是把正常的当成故障。
+_NOT_A_FORM_HINT = ("附列资料",)
+
 
 @pytest.mark.skipif(not _SAMPLES, reason="未设置 TAXDECL_SAMPLES，跳过真实样本")
 def test_真实样本整目录都能解析():
@@ -378,6 +578,7 @@ def test_真实样本整目录都能解析():
     assert pdfs, "样本目录里没有 PDF"
 
     supported = 0
+    missed = []
     for pdf in pdfs:
         parsed = parse_declaration(str(pdf), pdf.name)
         for form in parsed.forms:
@@ -385,8 +586,77 @@ def test_真实样本整目录都能解析():
             assert form.period_end is not None, f"{pdf.name} 的属期没认出来"
             assert form.values, f"{pdf.name} 一行数都没读到"
             supported += 1
+        if not parsed.forms and any(h in pdf.name for h in _SUPPORTED_NAME_HINTS) \
+                and not any(h in pdf.name for h in _NOT_A_FORM_HINT):
+            missed.append(pdf.name)
+    assert not missed, "这些文件认不出支持表：" + "、".join(missed[:5])
     # 样本里增值税季度表 + 所得税预缴/年报，至少几十张
     assert supported >= 30
+
+
+@pytest.mark.skipif(not _SAMPLES, reason="未设置 TAXDECL_SAMPLES，跳过真实样本")
+def test_真实样本里两家的收入差异会被列出来():
+    """星悦荟样本：2025 年第 3 季度增值税本年累计 1,621,562.99、所得税本年累计
+    673,942.98 ⇒ 差 947,620.01。这一行必须出现在跨表比对里。
+
+    **这是真数据上的回归**：口径一改（当季 vs 累计、倒推 vs 直接取），差额就会变，
+    测试当场炸。换样本目录要改这个期望值 —— 那是数据变了，不是代码坏了。
+    """
+    from app.taxdecl.compare import _cross_form
+    from app.taxdecl.parser import parse_declaration
+
+    sales = ("vat.sales.3pct", "vat.sales.5pct", "vat.sales.fixed",
+             "vat.sales.exempt", "vat.sales.export")
+    vat: dict = {}
+    cit_q: dict = {}
+    for pdf in sorted(_Path(_SAMPLES).expanduser().rglob("*.pdf")):
+        parsed = parse_declaration(str(pdf), pdf.name)
+        for form in parsed.forms:
+            if form.period_end is None:
+                continue
+            key = (form.period_end.year, (form.period_end.month - 1) // 3 + 1)
+            if form.form == F.VAT_SME:
+                vat[key] = Filing(form=F.VAT_SME, filename=pdf.name, year=key[0],
+                                  quarter=key[1],
+                                  values={c: form.values[c] for c in sales
+                                          if c in form.values})
+            elif form.form == F.CIT_PREPAY and "cit.revenue" in form.values:
+                cit_q[key] = Filing(form=F.CIT_PREPAY, filename=pdf.name, year=key[0],
+                                    quarter=key[1],
+                                    values={"cit.revenue": form.values["cit.revenue"]})
+    result = CompareResult(book_id=1, book_name="样本", book_start_year=2021)
+    _cross_form(vat, cit_q, result)
+    rows = {(r.year, r.quarter): r for r in result.rows
+            if r.item.startswith("同期累计：")}
+    assert (2025, 3) in rows, "2025 年第 3 季度的累计对比行不见了"
+    assert rows[(2025, 3)].diff == Decimal("947620.01"), \
+        "2025 年第 3 季度的累计差额变了：" + str(rows[(2025, 3)].diff)
+
+
+def test_一般纳税人的增值税表不被当成小规模季度表():
+    """一般纳税人**按月**申报，行次也与小规模表不同。
+
+    当成小规模季度表入库，缺表核对就会按「每季一张」去催那种账 ——
+    催出来的全是假的。认不出来，好过认成一张算错的表。
+    """
+    assert _segment_key("增值税及附加税费申报表（小规模纳税人适用）") == F.VAT_SME
+    assert _segment_key("增值税及附加税费申报表（一般纳税人适用）") is None
+
+
+def test_名称像支持表的文件必须至少认出一张表():
+    """整份认不出来时也要失败 —— 「认出的表都完整」在零表文件上是空断言。
+
+    提示词只认表单编号与增值税表标题，不认「城建税…申报表」那种不参与
+    比对的表 —— 认宽了会把 300 多份不参与比对的税种文件当成解析失败。
+    """
+    def hinted(name: str) -> bool:
+        return any(h in name for h in _SUPPORTED_NAME_HINTS)
+
+    assert hinted("《A200000…预缴纳税申报表（A类）》")
+    assert hinted("《中华人民共和国企业所得税年度纳税申报表（A类）》（A100000）")
+    assert hinted("《增值税及附加税费申报表（小规模纳税人适用）》")
+    assert not hinted("《城建税、教育费附加、地方教育附加税（费）申报表》")
+    assert not hinted("《印花税纳税申报（报告）表》")
 
 
 def test_小企业版年报缺的行不报警报():
@@ -416,3 +686,55 @@ def test_年报的预缴所得税额两种叫法都能认():
     lines = [Line((_tok("减：本年累计预缴所得税额"), _tok("477.58", 50)))]
     values, _ = _extract_rows(lines, F.CIT_ANNUAL)
     assert values["cit.prepaid"].annual == Decimal("477.58")
+
+
+def test_纳税人在封面页也不漏读():
+    """年报的纳税人字段可能排在第 2/4/6 页，不在开头几十行里。"""
+    from app.taxdecl.parser import _parse_header
+
+    lines = [Line((_tok(f"第 {i} 行"),)) for i in range(80)]
+    lines.append(Line((_tok("纳税人识别号（统一社会信用代码）："), _tok("91440101MA5XXXXX1A"))))
+    lines.append(Line((_tok("纳税人名称：某某公司"),)))
+    name, tax_no = _parse_header(lines)
+    assert name == "某某公司"
+    assert tax_no == "91440101MA5XXXXX1A"
+
+
+def test_格子数不对就不取值():
+    """四格的行只读到三格 —— 按顺序切会静默错位（本期丢、累计取到本期）。"""
+    from app.taxdecl.parser import _extract_rows
+
+    # 三格：本期一格 + 累计两格，凑不成 2 格或 4 格
+    lines = [Line((_tok("应征增值税不含税销售额（3%征收率）"),
+                   _tok("100.00", 50), _tok("200.00", 60), _tok("300.00", 70)))]
+    values, warnings = _extract_rows(lines, F.VAT_SME)
+    assert "vat.sales.3pct" not in values
+    assert any("格数异常" in w for w in warnings)
+
+
+def test_金额格按横坐标排不按绘制顺序():
+    """PDF 文字层可能先画右列；按 x 排才对得上「前半本期、后半累计」。"""
+    from app.taxdecl.parser import _cells_after
+
+    line = Line((_tok("销售额"), _tok("9,356.44", 60), _tok("0.00", 50)))
+    cells = _cells_after(line, line.tokens[0])
+    assert [c.text for c in cells] == ["0.00", "9,356.44"]
+
+
+def test_同一张表在文件里出现两次只取一份():
+    """年报封面清单页也会出现 A100000，落两份会造出一行假的重复差异。"""
+    from app.taxdecl.parser import parse_lines
+
+    lines = [
+        Line((_tok("封面"),)),
+        Line((_tok("A100000 中华人民共和国企业所得税年度纳税申报表"),)),
+        Line((_tok("一、营业收入"), _tok("100.00", 50))),
+        Line((_tok("附页"),)),
+        Line((_tok("A100000 中华人民共和国企业所得税年度纳税申报表"),)),
+        Line((_tok("一、营业收入"), _tok("999.00", 50))),
+    ]
+    parsed = parse_lines(lines, "年报.pdf")
+    annual = [f for f in parsed.forms if f.form == F.CIT_ANNUAL]
+    assert len(annual) == 1
+    # 取的是**第一段**（封面清单页排在前面）
+    assert annual[0].values["cit.revenue"].annual == Decimal("100.00")
