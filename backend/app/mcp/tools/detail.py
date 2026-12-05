@@ -96,6 +96,7 @@ from app.mcp.caliber import (
     clause_matches_text,
     current_period,
     decompose_search_clauses,
+    posting_caliber_label,
     find_period_by_code,
     is_cash_code,
     iso,
@@ -275,6 +276,10 @@ _DESC_BALANCE = (
     "或 ['1122','1221','2202','2241'] 一次查往来余额）；"
     "传 book_ids 可一次看**多本账**（需传共同 period_code，拒收账套内 period_id / subject_ids），"
     "结果逐本放在 books[] 里，顶层仍属于锚点 book_id，**不提供跨账套合计**。**返回体形状（键名以这里为准）**：余额行在 `rows[]`，每行主键 `subject_id` 是科目 id；行上的字段是 subject_id / code / name（别名 subject_code / subject_name）/ path / category / direction / opening_side / opening / **period_debit** / **period_credit** / ytd_debit / ytd_credit / closing / side / included_in_totals / contains_carry_forward —— **没有 debit / credit 这两个字段**（本期发生额叫 period_debit / period_credit）；`check` 里的合计**恒按全部末级科目算**，不受本次过滤影响（check.scope 写着这一点）—— 别把合计读成「本次查到的合计」，那个数在顶层 `filtered` 里；`group_by_period=true` 时逐期行在 `period_rows[]`。**余额表是「科目级」口径**：同一个末级科目里混着多个租户时（换租户共用科目），余额是**全体**的 —— 问「某个人还欠多少」要用 get_account_ledger_line 传 keyword 按摘要拆户，直接读余额表会把别人的钱算进去。"
+    "**opening 不是年初余额**：它是**本次查询区间第一期的期初**（= 上一期期末）—— "
+    "查 2026-12 拿到的是 2026-11 月末的数；要年初到现在的发生额看 ytd_debit / ytd_credit。"
+    "**父科目行（included_in_totals=false）是它下面末级科目的和** —— "
+    "别把父级行与末级行再加一遍（同一笔钱数两遍）。"
     "**要与利润表勾稽**：传 from_period_code=年初、period_code=期末、exclude_carry_forward=true，"
     "include_unposted 与 render_report 取同一个值 —— 这时余额表的 ytd_credit/ytd_debit 与利润表的「本年累计」是**同一口径**，可以直接比。"
     "返回体形状：rows[] 是余额行（顶层），试算合计在 check，逐期行在 period_rows"
@@ -2000,6 +2005,13 @@ def search_vouchers(
         notes.append(
             f"本次返回第 {page} 页的 {len(items)} 张，**后面还有未返回凭证**"
             f"（total={total}，本页已省略 {total - len(items)} 张）；翻页用 page。")
+        if group_key is not None:
+            # **分组是对全部命中凭证算的**，不是本页这几张 —— 不说清楚，
+            # 调用方会把「本页 50 张的分组」当成全量分组。
+            notes.append(
+                f"**分组是对全部 {total} 张命中凭证算的**（不是本页这 {len(items)} 张）—— "
+                "group_total / group_totals 覆盖全部分组；"
+                "items[] 里的凭证清单本身按页截断，要逐张看请翻页。")
 
     coverage = voucher_coverage(
         db, book_id, year_periods,
@@ -2563,6 +2575,9 @@ def ledger_balance(
                         numeric_out),
                     "debit": _money_view(row["period_debit"], numeric_out),
                     "credit": _money_view(row["period_credit"], numeric_out),
+                    "side": display_side(
+                        None, _signed_balance(
+                            row["closing"], row.get("direction")))[0],
                     "closing": _money_view(_signed_balance(
                         row["closing"], row.get("direction")), numeric_out),
                     "contains_carry_forward": contains_cf,
@@ -2722,11 +2737,25 @@ def ledger_balance(
                 "total": m_total, "rows": m_out_rows, "check": m_out_check,
                 "filtered": m_filtered,
                 "coverage": m_cov, "notes": m_notes, "error": None,
+                "caliber_label": posting_caliber_label(include_unposted, m_cov),
             })
+
+    # **口径标签**：草稿／已记账 —— 与报表共用同一份文案（caliber.posting_caliber_label）。
+    cal_label = posting_caliber_label(include_unposted, coverage)
+    # **含结转时，损益科目的期末余额是被冲平的。** 实测子代理差点把
+    # 「收入科目 closing=0.00」读成「没有收入」—— 那是结转凭证把它冲掉了。
+    cf_rows = [r for r in out_rows if r.get("contains_carry_forward")]
+    if cf_rows and not exclude_carry_forward:
+        notes.append(
+            f"本次是**含结转**的账簿口径：有 {len(cf_rows)} 个损益科目的期末余额已被"
+            "「期间损益结转」冲平（收入科目的 closing 常是 0.00）—— 那不是「没有收入」。"
+            "看当月数用 period_debit / period_credit，看本年累计用 ytd_debit / ytd_credit；"
+            "要剔除结转请传 exclude_carry_forward=true。")
 
     return envelope(LedgerBalanceResult,
         caliber="ledger", notes=notes, book_id=book_id, year=period.year,
         carry_forward_excluded=exclude_carry_forward,
+        caliber_label=cal_label,
         period=period.code,
         from_period=(from_period.code if from_period is not None else None),
         total=total, page=current_page, page_size=size,
@@ -4019,6 +4048,7 @@ def get_account_ledger_line(
             cp_subj_map = _subject_map(db, cp_sids)
             cp_path_map = build_subject_paths(db, cp_subj_map.values()) if cp_subj_map else {}
             has_ambiguous_cp = False
+            batch_rows = 0
             for r in rows:
                 vid = r.get("voucher_id")
                 ve_list = entries_by_vid.get(int(vid), []) if vid is not None else []
@@ -4046,6 +4076,15 @@ def get_account_ledger_line(
                 r["counterparty_cash"] = opp_cash
                 r["counterparty_subjects"] = cp_labels[:5]
                 r["counterparty_cash_ambiguous"] = is_comp_amb
+                if len(cp_labels) >= 5:
+                    batch_rows += 1
+            if batch_rows:
+                # **批量凭证**：实测租金账的月租凭证一张就是几十个租户、
+                # 几十条分录 —— 对侧科目是**整张凭证**的，不是这一行专属的。
+                notes.append(
+                    f"有 {batch_rows} 行来自**批量凭证**（一张凭证几十条分录、几十个租户）—— "
+                    "counterparty_subjects 是**整张凭证**的对侧科目（最多列 5 条），"
+                    "不是这一行专属的对手方。")
             if has_ambiguous_cp:
                 notes.append(
                     "部分明细行来自多借多贷复合凭证且对侧同时含现金类与非现金类科目"

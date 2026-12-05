@@ -609,6 +609,14 @@ def list_books(
                      "（含以后新建的），它在每一本账上都只能读。")
     if skipped_archived:
         notes.append(f"已按 include_archived=false 隐藏 {skipped_archived} 本已归档账套。")
+    if tokens and not items:
+        # **keyword 只搜账套名，不搜科目表** —— 找铺位名（「云座2号」）时
+        # 这里必然 0 条，指路到 find_subjects 才不会卡在「查不到账」上。
+        notes.append(
+            f"keyword「{keyword}」没有匹配到任何账套 —— keyword 只搜**账套名 / 公司名 / "
+            "别名 / 口径备忘**，**不搜科目表**。你要找的若是科目名或铺位名"
+            "（如「云座2号」「712」），请改用 find_subjects 跨账套搜科目，"
+            "再从返回的 book_id 反查它在哪本账。")
     if not brief and len(items) >= 2:
         notes.append(
             f"本次是完整清单（每本账带逐年进度与初始化明细），共 {len(items)} 本账 —— "
@@ -982,6 +990,20 @@ def find_subjects(
             _attach_subject_balances(
                 db, items, window, period_code=None, include_unposted=include_unposted)
 
+        # **命中科目的账套分布** —— 跨账套查科目时，命中动辄几百上千条
+        # （实测「云座2号」641 条），只看总数不知道该去哪本账；
+        # 而同名科目在不同账套可能是**不同性质**的科目（同名同码不同义）。
+        by_book_counts: dict[int, int] = {}
+        for entry in all_matched:
+            bid = int(entry.book_id)
+            by_book_counts[bid] = by_book_counts.get(bid, 0) + 1
+        by_book = [{
+            "book_id": bid,
+            "book_name": book_map[bid].name if bid in book_map else "",
+            "count": cnt,
+        } for bid, cnt in sorted(by_book_counts.items(),
+                                  key=lambda kv: (-kv[1], kv[0]))]
+
         tc.count(total)
         notes = [
             f"本次跨 {len(target_ids)} 本有权限的"
@@ -989,6 +1011,15 @@ def find_subjects(
             + ("查各自当前在记年度的科目表。" if year is None else f"查 {int(year)} 年度科目表。"),
             f"共命中 {total} 个科目，本次返回第 {current_page} 页（每页最多 {size} 个）。",
         ]
+        if by_book:
+            top = "、".join(
+                f"{item['book_name'] or item['book_id']} {item['count']} 个"
+                for item in by_book[:5])
+            notes.append(
+                f"命中分布（by_book）：{top}"
+                + (" 等" if len(by_book) > 5 else "")
+                + " —— 同名科目在不同账套可能是**不同性质**的科目（同名同码不同义），"
+                "先看分布再挑账套，别只看总数。")
         if alt_used:
             notes.append(
                 f"path_prefix 已按**空格分段**理解：{alt_prefix}（按 › 分隔没命中）。")
@@ -1019,6 +1050,7 @@ def find_subjects(
                                 effective=size, returned=len(items), total=total),
             items=items,
             hint=None,
+            by_book=by_book,
         )
 
     book = require_book(tc, book_id)

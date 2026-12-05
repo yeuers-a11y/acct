@@ -1089,6 +1089,26 @@ def period_dict(period: Period, *, vouchers: int = 0, posted: int = 0) -> dict:
     }
 
 
+def posting_caliber_label(include_unposted: bool, coverage: Optional[dict]) -> str:
+    """这次取数是什么口径：**直接读它**，不要自己推。
+
+    「这个数能不能定稿」是业务问题，而「窗口里有没有未记账凭证」是取数事实 ——
+    两者要在返回体里对上，而不是让调用方自己拼。含未记账时余额/报表会随那些
+    凭证变化（还能被改、被删），拿它当定稿是会出事的。
+
+    **报表与余额表共用这一份文案**（``render_report`` 与 ``ledger_balance`` 的
+    ``caliber_label`` 字段），免得两处说法不一致。
+    """
+    unposted = int((coverage or {}).get("unposted_vouchers") or 0)
+    if not include_unposted:
+        return "已记账口径：只含已记账凭证，可作定稿"
+    if unposted:
+        return (f"草稿口径：含 {unposted} 张未记账凭证，数字会随这些凭证变化，"
+                "不能当定稿（要定稿请传 include_unposted=false，"
+                "或等这些凭证记账后重取）")
+    return "草稿口径：已含未记账凭证（本次窗口内没有未记账凭证，与已记账口径一致）"
+
+
 __all__ = [
     "CASH_PREFIXES", "CATEGORY_CN", "McpPeriodError", "SUBJECT_PATH_SEP",
     "SearchClause", "SubjectCatalog", "SubjectCatalogEntry",
@@ -1101,6 +1121,7 @@ __all__ = [
     "match_keyword", "money_str", "money_value", "months_between",
     "normalize_subject_path", "orient", "parse_date", "parse_loose_amount",
     "parse_year", "path_prefix_matches", "path_prefix_sql_clause",
+    "posting_caliber_label",
     "period_dict", "resolve_year", "split_keywords",
     "split_keywords_with_overflow", "subject_dict", "subject_path_cte",
 ]

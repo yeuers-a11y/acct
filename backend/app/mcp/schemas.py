@@ -371,6 +371,19 @@ class FindSubjectsResult(McpResult):
         default=None, description="分页自描述：请求的页长、实际页长、内联条数、还有没有下一页")
     hint: Optional[str] = Field(
         default=None, description="查空时的提示（例如「该编码在 2025 年也存在，请显式指定 year」）")
+    by_book: list["SubjectBookCount"] = Field(
+        default_factory=list,
+        description="**命中科目的账套分布**（跨账套查询时给出）：每个账套各命中多少个。"
+                    "同名科目在不同账套可能是**不同性质**的科目（同名同码不同义），"
+                    "先看分布再挑账套，别只看总数")
+
+
+class SubjectBookCount(_Row):
+    """跨账套查科目时，某个账套各命中多少个。"""
+
+    book_id: int = Field(description="账套 id")
+    book_name: str = Field(default="", description="账套名")
+    count: int = Field(default=0, description="该账套命中的科目个数")
 
 
 class BookBrief(_Row):
@@ -711,7 +724,9 @@ class BalanceRow(_Row):
     opening_side: Optional[str] = Field(
         default=None, description="期初余额所在的借贷方：借/贷/平（按符号判定）")
     opening: Union[str, float] = Field(
-        description="期初余额（**绝对值**；方向看 opening_side）")
+        description="**本次查询区间第一期的期初余额**（**绝对值**；方向看 opening_side）。"
+                    "**这不是年初余额** —— 查 2026-12 拿到的是 2026-11 月末的数；"
+                    "要年初到现在的发生额看 ytd_debit / ytd_credit")
     period_debit: Union[str, float] = Field(description="本期借方发生额")
     period_credit: Union[str, float] = Field(description="本期贷方发生额")
     ytd_debit: Union[str, float] = Field(description="本年累计借方")
@@ -798,6 +813,9 @@ class PeriodBalanceRow(_Row):
     debit: Union[str, float] = Field(description="该期借方发生额")
     credit: Union[str, float] = Field(description="该期贷方发生额")
     closing: Union[str, float] = Field(description="该期期末余额（带符号：借正贷负）")
+    side: str = Field(
+        default="平",
+        description="该期期末余额所在的借贷方：借/贷/平（**按符号**判定，与 closing 的符号一致）")
     contains_carry_forward: bool = Field(
         default=False,
         description="这一期的发生额里含结转损益分录（损益类科目才会出现）")
@@ -820,6 +838,8 @@ class BalanceBook(_Row):
         description="**该账套本次过滤后的末级行合计** —— 要「我这次查到的这些科目"
                     "一共多少」看这里（check 里的合计是全账簿口径，不是这个数）")
     coverage: Optional[Coverage] = Field(default=None, description="覆盖度")
+    caliber_label: str = Field(
+        default="", description="**这本账的余额是什么口径**（草稿／已记账）")
     notes: list[str] = Field(default_factory=list, description="该账套的口径说明")
     error: Optional[dict[str, Any]] = Field(default=None, description="非 OK 时的原因（{code, message}）")
 
@@ -833,6 +853,11 @@ class LedgerBalanceResult(McpResult):
         default=False,
         description="本次是否剔除了损益类科目的结转分录（= 参数 exclude_carry_forward）；"
                     "false 表示是**含结转**的账簿口径")
+    caliber_label: str = Field(
+        default="",
+        description="**这份余额是什么口径**（直接读它，不要自己推）：草稿口径（含"
+                    "未记账凭证，余额会随那些凭证变化）／已记账口径。"
+                    "含未记账时余额不能当定稿 —— 要定稿传 include_unposted=false")
 
     book_id: int = Field(description="账套 id")
     year: int = Field(description="该期间所属年度")
