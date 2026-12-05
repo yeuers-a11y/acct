@@ -76,7 +76,7 @@
               : `共 ${summary.rowCount} 项 · ${summary.diffCount} 项差额${summary.gapCount ? ` · ${summary.gapCount} 项缺数` : ''}` }}
           </span>
         </div>
-        <el-switch v-model="onlyDiff" active-text="只看需核对" />
+        <el-switch v-model="onlyDiff" active-text="只看差异" />
       </div>
 
       <!-- 比对受阻（缺期间、缺季度）常驻；单份 PDF 的解析提示只报条数，
@@ -252,7 +252,7 @@
 
     <!-- 科目设置：哪一项比对该看哪个科目。写死的编码一换科目表就哑了，
          每本账的科目表是各人自己的 —— 让用户自己设一次。 -->
-    <el-drawer v-model="settingsOpen" size="600px">
+    <el-drawer v-model="settingsOpen" size="680px" class="settings-drawer">
       <template #header>
         <div class="drawer-head">
           <strong>科目设置</strong>
@@ -260,17 +260,25 @@
         </div>
       </template>
 
-      <div class="settings-tools">
-        <el-select v-model="settingsYear" style="width: 200px" @change="loadSettings">
-          <el-option
-            v-for="opt in settingsYearOptions(settingsPayload)"
-            :key="opt.value" :label="opt.label" :value="opt.value"
-          />
-        </el-select>
-        <span class="muted settings-note">
-          科目表每个年度各有一份；选「所有年度」是通用设置。清空一项 =
-          删掉这一档的设置，改用上一档（通用 → 默认）
-        </span>
+      <!-- 生效范围：科目表每个年度各有一一份，选「所有年度」是通用设置。 -->
+      <div class="settings-scope">
+        <div class="scope-row">
+          <span class="scope-label">生效范围</span>
+          <el-select
+            v-model="settingsYear"
+            class="scope-select"
+            @change="loadSettings"
+          >
+            <el-option
+              v-for="opt in settingsYearOptions(settingsPayload)"
+              :key="opt.value" :label="opt.label" :value="opt.value"
+            />
+          </el-select>
+        </div>
+        <p class="scope-note">
+          科目表每个年度各有一份，「所有年度」是通用设置。清空一项＝删掉这一档的
+          设置，改用上一档（通用 → 默认）。
+        </p>
       </div>
 
       <el-alert
@@ -279,45 +287,61 @@
       />
 
       <div v-loading="settingsLoading" class="settings-body">
-        <section v-for="item in settingsDraft" :key="item.key" class="setting-item">
-          <div class="setting-head">
-            <span class="setting-name">{{ item.name }}</span>
-            <el-tag size="small" effect="plain" :type="sourceTagType(item.source)">
-              {{ sourceLabel(item.source) }}
-            </el-tag>
-            <span class="setting-caliber">{{ caliberLabel(item.caliber) }}</span>
+        <template v-for="group in settingsGroups" :key="group.key">
+          <div class="group-title">
+            <span class="group-name">{{ group.title }}</span>
+            <span class="group-desc">{{ group.desc }}</span>
+            <span class="group-count">{{ group.items.length }} 项</span>
           </div>
-          <el-select
-            v-model="item.codes"
-            multiple
-            filterable
-            collapse-tags
-            collapse-tags-tooltip
-            placeholder="选科目（不选 = 用默认）"
-            class="setting-select"
-          >
-            <el-option
-              v-for="opt in subjectOptions" :key="opt.code"
-              :label="opt.label" :value="opt.code"
-            />
-          </el-select>
-          <div class="setting-hint">{{ item.hint }}</div>
-          <div class="setting-default">默认：{{ item.defaultCodes.join('、') || '无' }}</div>
-        </section>
+          <section v-for="item in group.items" :key="item.key" class="setting-card">
+            <div class="card-head">
+              <span class="card-name">{{ item.name }}</span>
+              <span class="card-caliber" :class="item.caliber">
+                {{ caliberLabel(item.caliber) }}
+              </span>
+              <span class="card-source" :class="item.source">
+                <i class="dot" />{{ sourceLabel(item.source) }}
+              </span>
+            </div>
+            <el-select
+              v-model="item.codes"
+              multiple
+              filterable
+              placeholder="不选 = 用上一档的科目"
+              class="card-select"
+            >
+              <el-option
+                v-for="opt in subjectOptions" :key="opt.code"
+                :label="opt.label" :value="opt.code"
+              >
+                <span class="opt-display">{{ opt.display }}</span>
+              </el-option>
+            </el-select>
+            <p class="card-hint">{{ item.hint }}</p>
+            <p v-if="!item.codes.length" class="card-default">
+              将使用默认：{{ item.defaultCodes.join('、') || '无' }}
+            </p>
+          </section>
+        </template>
       </div>
 
       <template #footer>
         <div class="settings-foot">
-          <el-button @click="resetSettings">清空这一档的设置</el-button>
-          <el-button @click="settingsOpen = false">取消</el-button>
-          <el-button
-            type="primary"
-            :loading="savingSettings"
-            :disabled="!settingsChanged"
-            @click="saveSettings"
-          >
-            保存
-          </el-button>
+          <span class="foot-note" :class="{ on: settingsChangedCount > 0 }">
+            {{ settingsChangedCount ? `已改 ${settingsChangedCount} 项` : '尚未改动' }}
+          </span>
+          <div class="foot-btns">
+            <el-button @click="resetSettings">清空这一档</el-button>
+            <el-button @click="settingsOpen = false">取消</el-button>
+            <el-button
+              type="primary"
+              :loading="savingSettings"
+              :disabled="!settingsChanged"
+              @click="saveSettings"
+            >
+              保存
+            </el-button>
+          </div>
         </div>
       </template>
     </el-drawer>
@@ -343,7 +367,9 @@ import { pickPdfs, uploadFolder } from './folder_upload'
 import {
   changedItems, compareSections, diffSign, formShort, moneyText, periodBadge,
   periodText, rowState, settingsDraft as buildSettingsDraft, settingsYearOptions,
-  splitNotices, subjectOptions as buildSubjectOptions, summarize,
+  settingsGroups as groupSettings, splitNotices,
+  subjectOptions as buildSubjectOptions, summarize,
+  caliberLabel,
 } from './taxdecl_view'
 
 const store = useSessionStore()
@@ -381,7 +407,10 @@ const sections = computed(() => compareSections(result.value.rows, onlyDiff.valu
 const noticeInfo = computed(() => splitNotices(result.value.notices))
 // 没改过的项不提交：把没动过的项也写一遍，等于把当前生效值固化成
 // 「覆盖」，以后改了内置默认也不生效了。
-const settingsChanged = computed(() => Object.keys(changedItems(settingsDraft.value)).length > 0)
+const settingsChangedKeys = computed(() => Object.keys(changedItems(settingsDraft.value)))
+const settingsChanged = computed(() => settingsChangedKeys.value.length > 0)
+const settingsChangedCount = computed(() => settingsChangedKeys.value.length)
+const settingsGroups = computed(() => groupSettings(settingsDraft.value))
 
 /** 结论带的大数字：先报差额，没有差额就报缺数，两者都无才是「对上了」。 */
 const headline = computed(() => {
@@ -467,14 +496,6 @@ function sourceLabel(source) {
   return { year: '本年度', generic: '通用', default: '默认' }[source] || '默认'
 }
 
-function sourceTagType(source) {
-  return { year: 'success', generic: 'warning', default: 'info' }[source] || 'info'
-}
-
-function caliberLabel(caliber) {
-  return caliber === 'accrual' ? '计提口径' : '净额口径'
-}
-
 async function openSettings() {
   settingsOpen.value = true
   await loadSettings()
@@ -551,12 +572,12 @@ function showWarnings(row) {
 async function doUpload({ file }) {
   uploading.value = true
   try {
-    const data = await uploadDeclaration(store.bookId, file)
-    const count = (data.items || []).length
-    ElMessage.success(count > 1 ? `已入库 ${count} 张表` : '已入库')
+    await uploadDeclaration(store.bookId, file)
+    // **不弹提示**：上传成没成功，档案列表自己看得见（成功就多一行，
+    // 失败就还是原来那些）—— 弹个「已入库」没人看，报错了也没人管。
     await refresh()
   } catch (e) {
-    ElMessage.error(errorText(e, '上传失败'))
+    console.error('上传申报表失败', e)
   } finally {
     uploading.value = false
   }
@@ -577,18 +598,18 @@ async function onFolderPicked(event) {
   const files = Array.from(input.files || [])
   input.value = '' // 允许连续选同一个文件夹
   if (!pickPdfs(files).length) {
-    ElMessage.warning('这个文件夹里没有 PDF')
+    console.warn('这个文件夹里没有 PDF')
     return
   }
   folderUploading.value = true
   try {
-    const { ok, failed } = await uploadFolder(files, {
+    const { failed } = await uploadFolder(files, {
       upload: (file) => uploadDeclaration(store.bookId, file),
       onProgress: (done, all) => { folderProgress.value = `正在上传 ${done}/${all}` },
     })
-    ElMessage.success(`入库 ${ok} 份`)
+    // 同 doUpload：不弹提示。入库几份、哪几份没进来，档案列表自己看得见。
     if (failed.length) {
-      ElMessage.warning(`${failed.length} 份没导入：` +
+      console.warn(`${failed.length} 份没导入：` +
         failed.map((f) => `${f.name}（${f.error}）`).join('；'))
     }
     await refresh()
@@ -748,9 +769,9 @@ onMounted(refresh)
 .blocker {
   display: flex;
   align-items: flex-start;
-  gap: 6px;
-  font-size: 12px;
-  line-height: 1.55;
+  gap: 7px;
+  font-size: 14px;
+  line-height: 1.6;
   color: var(--warn);
 }
 .blocker .el-icon { margin-top: 2px; flex: none; }
@@ -760,7 +781,7 @@ onMounted(refresh)
   border: 0;
   background: none;
   color: var(--cwq-primary, #2563eb);
-  font-size: 12px;
+  font-size: 14px;
   cursor: pointer;
 }
 .notice-link:hover { text-decoration: underline; }
@@ -878,43 +899,146 @@ onMounted(refresh)
 .drawer-head .muted { font-size: 12px; color: var(--muted); }
 
 /* ---- 科目设置抽屉 ---- */
-.settings-tools {
+.settings-scope {
+  padding: 12px 14px;
+  margin-bottom: 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: #f8fafc;
+}
+.scope-row { display: flex; align-items: center; gap: 12px; }
+.scope-label {
+  flex: none;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink);
+}
+.scope-select { width: 220px; }
+.scope-note {
+  margin: 8px 0 0;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--muted);
+}
+.settings-error { margin: 0 0 12px; }
+.settings-body { min-height: 200px; padding-bottom: 4px; }
+
+/* 分组标题：把 13 项分成「算税的」与「算利润的」两堆 —— 两类口径不同，
+   混在一起最容易配错。 */
+.group-title {
   display: flex;
-  align-items: center;
-  gap: 10px;
-  padding-bottom: 14px;
-  border-bottom: 1px solid var(--line);
+  align-items: baseline;
+  gap: 8px;
+  margin: 18px 0 10px;
 }
-.settings-note { font-size: 12px; line-height: 1.5; }
-.settings-error { margin: 12px 0 0; }
-.settings-body { padding: 12px 0 4px; min-height: 200px; }
-.setting-item {
-  padding: 12px 0;
-  border-bottom: 1px dashed var(--line);
+.group-title:first-child { margin-top: 0; }
+.group-name {
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--ink);
+  letter-spacing: 0.01em;
 }
-.setting-item:last-child { border-bottom: 0; }
-.setting-head {
+.group-desc {
+  flex: 1;
+  min-width: 0;
+  font-size: 11.5px;
+  color: var(--faint);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.group-count {
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--cwq-surface-hover, #eef1f6);
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  flex: none;
+}
+
+/* 一项一张卡：白底、圆角、细边 —— 比一条虚线分隔读起来清楚得多。 */
+.setting-card {
+  padding: 13px 14px 12px;
+  margin-bottom: 10px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: #fff;
+  box-shadow: 0 1px 2px rgba(27, 44, 72, 0.04);
+  transition: border-color .15s ease, box-shadow .15s ease;
+}
+.setting-card:hover {
+  border-color: #dbe3ee;
+  box-shadow: 0 2px 10px rgba(27, 44, 72, 0.07);
+}
+.card-head {
   display: flex;
   align-items: center;
   gap: 8px;
-  margin-bottom: 8px;
+  margin-bottom: 9px;
 }
-.setting-name { font-size: 13px; font-weight: 650; color: var(--ink); }
-.setting-caliber { font-size: 11.5px; color: var(--faint); }
-.setting-select { width: 100%; }
-.setting-hint {
-  margin-top: 6px;
+.card-name {
+  font-size: 13.5px;
+  font-weight: 650;
+  color: var(--ink);
+}
+.card-caliber {
+  padding: 1px 7px;
+  border-radius: 5px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.6;
+}
+.card-caliber.accrual {
+  background: #fff5e6;
+  color: #b45309;
+}
+.card-caliber.net {
+  background: #eef2f8;
+  color: #5a6b85;
+}
+.card-source {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-left: auto;
   font-size: 11.5px;
-  line-height: 1.55;
   color: var(--muted);
 }
-.setting-default {
-  margin-top: 3px;
+.card-source .dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #a7b2c2;
+}
+.card-source.generic .dot { background: #e0a02a; }
+.card-source.year .dot { background: #16a34a; }
+.card-select { width: 100%; }
+.card-hint {
+  margin: 8px 0 0;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--muted);
+}
+.card-default {
+  margin: 5px 0 0;
   font-size: 11.5px;
   color: var(--faint);
   font-variant-numeric: tabular-nums;
 }
-.settings-foot { display: flex; justify-content: flex-end; gap: 10px; }
+.settings-foot {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.foot-note {
+  font-size: 12px;
+  color: var(--faint);
+  font-variant-numeric: tabular-nums;
+}
+.foot-note.on { color: var(--cwq-primary, #2563eb); font-weight: 600; }
+.foot-btns { display: flex; gap: 10px; margin-left: auto; }
 .archive-tools {
   display: flex;
   align-items: center;

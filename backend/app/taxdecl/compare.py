@@ -8,8 +8,7 @@
 
 * **各账套分别比对**，不做合计；
 * 账面收入是**不含税**的（申报表的销售额本来也不含税，两边口径天然一致）；
-* 税额出三项：**申报应纳 / 账上计提 / 账上实缴**；实缴不参与差额，
-  它只和计提一起推出**期末未交余额**；
+* 税额出两项：**申报应纳 / 账上计提**，增值税与附加税分开比；
 * **差额 ≠ 0 就算差异**，不设容差；
 * 一致性查三层：同期跨表对齐、单份表内部自洽、年度表与季度表对齐。
 
@@ -158,7 +157,7 @@ class DiffRow:
     def is_gap(self) -> bool:
         """有一侧没读到金额。**缺数不是 0**，导「需核对」时必须一起带上。
 
-        单边行（账上实缴 / 期末未交）缺的那一侧没有标签，本来就不参与差额，
+        只有一侧有数的单边行缺的那一侧没有标签，本来就不参与差额，
         不算缺数 —— 与前端 ``rowState`` 的判据一致。
         """
         if self.diff is not None:
@@ -213,12 +212,10 @@ class _BookView:
         # **结转损益凭证照旧排除**（for_report 那条）：那是内部结转，
         # 计进损益等于把当月损益清零，一比就是个假的巨额差异。
         self.eng = LedgerEngine.for_report(db, book.id, include_unposted=True)
-        self.ledger = LedgerEngine.for_ledger(db, book.id, include_unposted=True)
         periods = self.eng.periods()
         self._ord_of = {(p.year, p.month): p.ord for p in periods}
         self._subs_by_year: dict[int, dict[str, Subject]] = {}
         self._amounts: dict[tuple, dict[str, Decimal]] = {}
-        self._tax: dict[tuple, dict[str, Decimal]] = {}
         # 用户自己设的科目（哪一项比对该看哪个科目）。
         self._overrides = S.resolve(db, book.id)
 
@@ -340,62 +337,6 @@ class _BookView:
         self._amounts[key] = out
         return out
 
-    # -- 税额 --
-
-    def tax(self, year: int, quarter: int) -> dict[str, Decimal] | None:
-        """这一季度的 实缴 / 期末未交。
-
-        口径 = 「应交税费」整棵子树 **减去「应交增值税」中间明细**：
-
-        * **实缴** = 该区间的借方发生额（缴税时借应交税费、贷银行存款）
-        * **期末未交** = 该季度末的贷方余额
-
-        为什么要减「应交增值税」那棵子树：销项税额月底要转到未交增值税，
-        那一笔是**内部划转**不是缴税。留着它，实缴会凭空多出一笔
-        （2024 年一季度实测多 96.83，与申报数一模一样，看着完全像真的）。
-
-        两个科目都**可在科目设置里改**（``tax_root`` / ``vat_flow``）——
-        写死编码的账套一换科目表，这两行就哑了。
-
-        税务科目是资产负债表口径，用 ``for_ledger``（含结转凭证）——
-        结转凭证本来就不碰应交税费，**含不含它这里的数都一样**（等于
-        「排除结转损益」），但 ``for_report`` 那条「排除结转」的判据是按
-        摘要认的，碰上「结转未交增值税」这样的摘要会误杀，那才会真的少
-        计提。所以这一侧走账簿口径：未记账凭证照算，结转凭证不进损益，
-        也不误杀应交税费的凭证。
-        """
-        key = ("tax", year, quarter)
-        if key in self._tax:
-            return self._tax[key]
-        rng = self.range_ords(year, quarter * 3 - 2, quarter * 3)
-        if rng is None:
-            self._tax[key] = None
-            return None
-        from_ord, to_ord, _missing = rng
-
-        subs = self.subjects(year)
-        root_codes = self.codes(year, "tax_root")
-        root = next((subs[c] for c in root_codes if c in subs), None)
-        if root is None:
-            self._tax[key] = None
-            return None
-        flow_codes = self.codes(year, "vat_flow")
-        detail = next((subs[c] for c in flow_codes if c in subs), None)
-
-        ids = [root.id] + ([detail.id] if detail is not None else [])
-        moves = self.ledger.range_movements(ids, from_ord, to_ord)
-        dr = moves[root.id][0]
-        if detail is not None:
-            dr = dr - moves[detail.id][0]
-
-        # signed 借正贷负：负债的贷方余额取反才是「还欠多少」。
-        owed = -self.ledger.figures(root.id, to_ord).closing
-        if detail is not None:
-            owed += self.ledger.figures(detail.id, to_ord).closing
-
-        self._tax[key] = {"paid": dr, "owed": owed}
-        return self._tax[key]
-
     # -- 未记账凭证 --
 
     def unposted_count(self) -> int:
@@ -466,7 +407,7 @@ def _missing_subject_notices(view: _BookView, result: CompareResult,
     而前者是设置没配对，不是账实相符。
     """
     for year in sorted(years):
-        for item in ("vat", "surcharge", "tax_root", "vat_flow"):
+        for item in ("vat", "surcharge"):
             missing = view.missing_codes(year, item)
             if not missing:
                 continue
@@ -547,16 +488,13 @@ def _annual_rows(view: _BookView, filing: Filing, result: CompareResult) -> None
 
 def _tax_rows(view: _BookView, vat: dict[tuple[int, int], Filing],
               result: CompareResult) -> None:
-    """每季度：增值税、附加税**分开**比，再加实缴与期末未交。
+    """每季度：增值税、附加税**分开**比。
 
     **为什么拆开。** 账上增值税记在销项（应交）增值税、附加税记在税金及
     附加，**是两个科目**。合成一个「申报应纳 vs 账上计提」去比，差出来
     的钱说不清是增值税差还是附加税差 —— 而这两样在申报表上也是分开报的。
     """
     for filing in sorted(vat.values(), key=lambda f: (f.year or 0, f.quarter or 0)):
-        tax = view.tax(filing.year, filing.quarter)
-        if tax is None:
-            continue
         year, quarter = filing.year, filing.quarter
 
         # 增值税：申报表的「应纳税额合计」对账上配好的增值税科目的计提数。
@@ -577,16 +515,6 @@ def _tax_rows(view: _BookView, vat: dict[tuple[int, int], Filing],
             "申报附加税 vs 账上附加税计提",
             "申报附加税", declared_sur, "账上附加税计提",
             book_sur["surcharge"] if book_sur else None,
-        ))
-        result.rows.append(DiffRow(
-            "税额", year, quarter, "账上实缴（不参与差额）",
-            "账上实缴", tax["paid"], "", None,
-            note="实缴只看钱什么时候走，不按属期切，所以不给差额",
-        ))
-        result.rows.append(DiffRow(
-            "税额", year, quarter, "期末未交余额（不参与差额）",
-            "期末未交", tax["owed"], "", None,
-            note="应交税费整棵子树在季末的贷方余额",
         ))
 
 
@@ -708,7 +636,7 @@ def _missing_filings(filings: list[Filing],
         if missing_vat:
             parts.append(f"增值税第 {'、'.join(map(str, missing_vat))} 季度")
         if missing_cit:
-            parts.append(f"所得税预缴第 {'、'.join(map(str, missing_cit))} 季度")
+            parts.append(f"所得税第 {'、'.join(map(str, missing_cit))} 季度")
         if parts:
             result.notices.append(f"{year} 年缺季度申报表：" + "；".join(parts))
 

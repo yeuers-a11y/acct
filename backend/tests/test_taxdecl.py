@@ -179,7 +179,7 @@ def test_申报销售额与账面收入对得上(db, book, admin_user):
     assert row.diff == 0 and not row.is_diff
 
 
-def test_税额三项口径(db, book, admin_user):
+def test_税额两项口径(db, book, admin_user):
     """增值税与附加税**分开**比：销项 6000、城建税 720，各对各的。"""
     _book_with_q1(db, book, admin_user)
     result = compare(db, book, [_vat_q1()])
@@ -194,8 +194,9 @@ def test_税额三项口径(db, book, admin_user):
     assert surcharge.right == Decimal("720.00")   # 账上税金及附加的本期借方发生额
     assert not surcharge.is_diff
 
-    assert _row(result, "账上实缴").left == Decimal("6000.00")
-    assert _row(result, "期末未交").left == Decimal("720.00")
+    # 只比申报额与计提额：不产出「实缴 / 期末未交」这类净额行
+    assert not [r for r in result.rows if r.item.startswith("账上实缴")]
+    assert not [r for r in result.rows if r.item.startswith("期末未交")]
 
 
 def test_差额一分也算差异(db, book, admin_user):
@@ -405,7 +406,7 @@ def test_缺数行算需核对_单边行不算():
     gap = DiffRow(group="申报与账面", year=2026, quarter=1, item="x",
                   left_label="申报销售额", right_label="账面营业收入",
                   right=Decimal("100.00"))
-    single = DiffRow(group="税额", year=2026, quarter=1, item="账上实缴",
+    single = DiffRow(group="税额", year=2026, quarter=1, item="只有一边有数",
                      right=Decimal("100.00"))
     assert gap.is_gap and not gap.is_diff
     assert not single.is_gap and not single.is_diff
@@ -447,7 +448,7 @@ def test_每季度两张表_缺哪张报哪张():
              (2026, 2): _filing(F.CIT_PREPAY, 2026, 2)}
     # 2026 年第 4 季度在 2027 年 1 月才到申报期，12 月还不该催。
     assert _notices(vat, cit_q, {}, [2026]) == [
-        "2026 年缺季度申报表：增值税第 3 季度；所得税预缴第 3 季度",
+        "2026 年缺季度申报表：增值税第 3 季度；所得税第 3 季度",
     ]
 
 
@@ -459,7 +460,7 @@ def test_四季都有上传才要求整年度所得税年报():
     assert "2025 年四个季度都有申报，但缺整年度所得税年报" in notices
     # 年报在，就不催了
     cit_y = {2025: _filing(F.CIT_ANNUAL, 2025, None)}
-    assert "2025 年缺季度申报表：所得税预缴第 1、2、3、4 季度" in \
+    assert "2025 年缺季度申报表：所得税第 1、2、3、4 季度" in \
         _notices(vat, {}, cit_y, [2025])
     # 只传到第 3 季度：先报缺表，不催年报
     vat3 = {(2025, q): _filing(F.VAT_SME, 2025, q) for q in range(1, 4)}
@@ -470,7 +471,7 @@ def test_只有年报的年份不猜季度也不催年报():
     cit_y = {2025: _filing(F.CIT_ANNUAL, 2025, None)}
     notices = _notices({}, {}, cit_y, [2025])
     assert "2025 年缺季度申报表：增值税第 1、2、3、4 季度；" \
-           "所得税预缴第 1、2、3、4 季度" in notices
+           "所得税第 1、2、3、4 季度" in notices
 
 
 def test_中间整年一份文件都没有也要报():
@@ -478,7 +479,7 @@ def test_中间整年一份文件都没有也要报():
            (2024, 1): _filing(F.VAT_SME, 2024, 1)}
     notices = _notices(vat, {}, {}, [2022])
     assert ("2023 年缺季度申报表：增值税第 1、2、3、4 季度；"
-            "所得税预缴第 1、2、3、4 季度") in notices
+            "所得税第 1、2、3、4 季度") in notices
 
 
 def test_账套没有期间的季度不算缺表():
@@ -488,7 +489,7 @@ def test_账套没有期间的季度不算缺表():
     notices = _notices(vat, {}, {}, [2025],
                        covers=lambda year, quarter: quarter >= 3)
     # 只期待第 3、4 季度，增值税这两张都在；缺的是所得税预缴。
-    assert "2025 年缺季度申报表：所得税预缴第 3、4 季度" in notices
+    assert "2025 年缺季度申报表：所得税第 3、4 季度" in notices
     assert not any("增值税第 1、2" in n for n in notices), notices
 
 
@@ -499,7 +500,7 @@ def test_本年没过申报期的季度不算缺表():
     assert not any("第 4 季度" in n for n in notices), notices
     # 过了申报期（2027-02-01）就变成该催了
     assert _notices(vat, {}, {}, [2026], today=date(2027, 2, 1)) == [
-        "2026 年缺季度申报表：增值税第 4 季度；所得税预缴第 1、2、3、4 季度",
+        "2026 年缺季度申报表：增值税第 4 季度；所得税第 1、2、3、4 季度",
     ]
 
 
@@ -515,7 +516,7 @@ def test_今年一份都没传也要报():
     cit_y = {2025: _filing(F.CIT_ANNUAL, 2025, None)}
     notices = _notices({}, {}, cit_y, [2025])
     assert "2026 年缺季度申报表：增值税第 1、2、3 季度；" \
-           "所得税预缴第 1、2、3 季度" in notices
+           "所得税第 1、2、3 季度" in notices
 
 
 def test_账套启用年之前的年份照样要查():
@@ -528,7 +529,7 @@ def test_账套启用年之前的年份照样要查():
     notices = _notices({}, {}, cit_y, [2026], start_year=2026,
                        covers=lambda year, quarter: False)
     assert "2025 年缺季度申报表：增值税第 1、2、3、4 季度；" \
-           "所得税预缴第 1、2、3、4 季度" in notices
+           "所得税第 1、2、3、4 季度" in notices
 
 
 def test_比对结果里带上缺季度申报表提示(db, book, admin_user):

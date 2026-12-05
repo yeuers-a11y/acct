@@ -13,6 +13,8 @@ const {
   formShort, periodText, isFilingNotice, splitNotices, compareSections, summarize,
   rowState, diffSign, moneyText, needsAttention, periodBadge,
   subjectOptions, settingsDraft, changedItems, settingsYearOptions,
+  settingsGroups,
+  caliberLabel,
 } = await createServer({
   root: ROOT, logLevel: 'error', server: { middlewareMode: true }
 }).then(s => s.ssrLoadModule('/src/views/tax/taxdecl_view.js'))
@@ -38,7 +40,7 @@ t('属期文案：季度、年度、认不出属期', () => {
 
 t('表型短名', () => {
   assert.equal(formShort('VAT_SME'), '增值税')
-  assert.equal(formShort('CIT_PREPAY'), '所得税预缴')
+  assert.equal(formShort('CIT_PREPAY'), '所得税')
   assert.equal(formShort('CIT_ANNUAL'), '所得税年报')
   assert.equal(formShort('UNKNOWN'), '其他')
 })
@@ -178,7 +180,36 @@ t('科目树摊平：带缩进，汇总级也能选', () => {
   assert.equal(opts.length, 3)
   assert.equal(opts[0].code, '2221')
   assert.equal(opts[0].label, '2221 应交税费')
-  assert.equal(opts[2].label, '　　22210106 销项税额')
+  // 缩进只在下拉列表里（display）；label 会贴到已选 tag 上，不能带空格
+  assert.equal(opts[2].label, '22210106 销项税额')
+  assert.equal(opts[2].display, '　　22210106 销项税额')
+})
+
+t('科目设置分组：税额项在前，损益项在后', () => {
+  const groups = settingsGroups([
+    { key: 'revenue', name: '营业收入' },
+    { key: 'vat', name: '增值税' },
+    { key: 'cost', name: '营业成本' },
+    { key: 'surcharge', name: '附加税' },
+  ])
+  assert.equal(groups.length, 2)
+  assert.equal(groups[0].key, 'tax')
+  assert.equal(groups[0].title, '税额项')
+  assert.deepEqual(groups[0].items.map(i => i.key), ['vat', 'surcharge'])
+  assert.equal(groups[1].key, 'profit')
+  assert.equal(groups[1].title, '损益项')
+  assert.deepEqual(groups[1].items.map(i => i.key), ['revenue', 'cost'])
+  assert.ok(groups[0].desc && groups[1].desc)
+})
+
+t('科目设置分组：空的组不出现', () => {
+  assert.deepEqual(settingsGroups([]), [])
+  assert.equal(settingsGroups([{ key: 'revenue', name: '营业收入' }]).length, 1)
+})
+
+t('口径徽章：计提与净额两种', () => {
+  assert.equal(caliberLabel('accrual'), '计提口径')
+  assert.equal(caliberLabel('net'), '净额口径')
 })
 
 t('科目设置草稿：留着原值，没动过的项不提交', () => {

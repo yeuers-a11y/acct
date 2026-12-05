@@ -11,7 +11,7 @@ export const GROUP_ORDER = ['申报与账面', '税额', '申报表之间', '年
 
 const FORM_SHORT = {
   VAT_SME: '增值税',
-  CIT_PREPAY: '所得税预缴',
+  CIT_PREPAY: '所得税',
   CIT_ANNUAL: '所得税年报',
 }
 
@@ -27,7 +27,10 @@ export function subjectOptions(tree, depth = 0, out = []) {
     out.push({
       code: node.code,
       name: node.name,
-      label: `${'　'.repeat(depth)}${node.code} ${node.name}`,
+      // label 会被选中后原样贴到 tag 上，不能带缩进 —— 那会在 tag 前面
+      // 空出一块全角空格，看着像缺了字。缩进只放 display（下拉列表里看）。
+      label: `${node.code} ${node.name}`,
+      display: `${'　'.repeat(depth)}${node.code} ${node.name}`,
     })
     if (node.children && node.children.length) subjectOptions(node.children, depth + 1, out)
   }
@@ -75,6 +78,44 @@ export function settingsYearOptions(payload) {
   ]
 }
 
+/** 税额项：取计提数的，和损益项（取净额）不是一回事。 */
+const TAX_ITEM_KEYS = new Set(['vat', 'surcharge'])
+
+// 口径徽章文案：计提（增值税、附加税）vs 净额（收入、成本、费用）。
+export function caliberLabel(caliber) {
+  return caliber === 'accrual' ? '计提口径' : '净额口径'
+}
+
+/**
+ * 科目设置按组排：**税额项在前，损益项在后**。
+ *
+ * **为什么分组**：11 项平铺一条长龙，扫一遍分不清哪些是算税的、哪些是算利润的
+ * —— 而这两类项的口径根本不同（计提 vs 净额），混在一起最容易配错。
+ */
+export function settingsGroups(items) {
+  const list = items || []
+  const out = []
+  const tax = list.filter(item => TAX_ITEM_KEYS.has(item.key))
+  const profit = list.filter(item => !TAX_ITEM_KEYS.has(item.key))
+  if (tax.length) {
+    out.push({
+      key: 'tax',
+      title: '税额项',
+      desc: '增值税、附加税的计提数怎么从账上取',
+      items: tax,
+    })
+  }
+  if (profit.length) {
+    out.push({
+      key: 'profit',
+      title: '损益项',
+      desc: '与申报表逐项对账的收入、成本与费用',
+      items: profit,
+    })
+  }
+  return out
+}
+
 /** 档案里那张表叫什么（只用于列表标签，完整名称在 form_name 里）。 */
 export function formShort(form) {
   return FORM_SHORT[form] || '其他'
@@ -114,8 +155,7 @@ export function splitNotices(notices = []) {
  * * `diff` —— 两边都有数且不等；
  * * `same` —— 两边都有数且相等；
  * * `gap`  —— 有一边的数没读到（缺数）。缺数**不是 0**，必须单独说；
- * * `single` —— 只有一边有数，且空的那边没有标签：税额组的「账上实缴」
- *   「期末未交余额」就是这种，它本来就不参与差额计算。
+ * * `single` —— 只有一边有数，且空的那边没有标签：这种行本来就不参与差额计算。
  */
 export function rowState(row) {
   const empty = (value) => value === null || value === undefined || value === ''
@@ -133,8 +173,7 @@ export function rowState(row) {
  * 是否该进「只看需核对」：有差额，**或者**有一侧没读到金额。
  *
  * 只看 `is_diff` 会把缺数行一起藏掉 —— 那等于把「没读到数」伪装成「对上了」，
- * 是这张表最不能犯的错。单边行（税额的账上实缴、期末未交）本来就不参与
- * 差额，不算需核对。
+ * 是这张表最不能犯的错。单边行本来就不参与差额，不算需核对。
  */
 export function needsAttention(row) {
   const state = rowState(row)
