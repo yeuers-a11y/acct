@@ -17,12 +17,11 @@ import asyncio
 import uuid
 
 import pytest
-from mcp.server.mcpserver.exceptions import ToolError
 
 from app.mcp.server import mcp_server
 from app.mcp.tools import detail, sharedcard
 from app.models import Book, UserBook
-from tests.mcp_helpers import call_tool, call_tool_expect_error, make_principal
+from tests.mcp_helpers import call_tool, call_tool_expect_error, error_of, make_principal
 
 
 @pytest.fixture
@@ -82,8 +81,11 @@ def test_book_id在schema上是必填的():
 
 def test_不传book_id在协议层直接参数错误():
     """老调用（不传 book_id）**必须**报参数错误 —— 不能悄悄按旧口径全列。"""
-    with pytest.raises(ToolError, match="book_id"):
-        asyncio.run(mcp_server.call_tool("list_fund_sources", {}))
+    result = asyncio.run(mcp_server.call_tool("list_fund_sources", {}))
+    assert result.is_error
+    error = error_of(result)
+    assert error["code"] == "bad_request"
+    assert "book_id" in error["message"]
 
 
 def test_没有权限的账套报forbidden不是空列表(db, plain_user, book):
@@ -146,9 +148,10 @@ def test_跨账套卡命中后members全列不裁剪(db, book, admin_user, subje
     # 登记在本账共享卡上的科目不再单独列成普通账户
     assert f"account:{book.id}:{subjects['1002'].id}" not in {
         row["id"] for row in out["sources"]}
-    # 口径写在工具说明里（静态文档只发一次）；命中后 members 全列、
-    # 计数按启用成员 —— 不再让每次回包复述同一段话。
-    assert "全部启用成员" in detail._DESC_FUND_SOURCES
+    # 口径写在工具说明里（静态文档只发一次）：members 只列**本账号有账套
+    # 权限的**启用成员（看不到的成员不披露，member_book_count 也按它计）。
+    assert "本账号有" in detail._DESC_FUND_SOURCES
+    assert "启用成员" in detail._DESC_FUND_SOURCES
     assert not any("完整列出全部启用成员" in note for note in out["notes"])
 
 

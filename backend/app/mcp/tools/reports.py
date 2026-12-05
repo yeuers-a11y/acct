@@ -180,6 +180,9 @@ _DESC_MODIFY = (
     "**这个工具不幂等**（没有幂等键）：不带 expected_digests 时同一批动作提交"
     "两次会改两次。要防重复提交，就把读到的 structure_digest 填进 "
     "expected_digests —— 第二次会被指纹守卫整批拒绝（结构已经变了）。"
+    "**expected_digests 只保护「改已有模板」的动作**：create_template 没有 "
+    "template_code、copy_template 比对的是**源模板**（它没被改过），所以重试这两类"
+    "动作会各留下第二张表 —— 新建表要么只提交一次，要么先读回模板列表确认。"
 )
 
 
@@ -443,6 +446,16 @@ def get_report_design(
     user = tc.db.get(SysUser, tc.principal.user_id)
     payload = _design_payload(tc.db, tpl, include_empty=include_empty)
     writable = bool(user is not None and _may_write(tc.db, user, book.id))
+    write_blocked = None
+    if writable:
+        # **三道闸都要算进来**：角色能改 ≠ 现在能改 —— 全局开关关着、或这枚
+        # 令牌不可写时，writable=true 会让 agent 直接撞 403。
+        try:
+            _require_writes_enabled()
+            require_write_capability(tc.db, tc.principal, subject="改动报表")
+        except McpError as exc:
+            write_blocked = exc.message
+            writable = False
     notes = [
         "这是**结构**（这张表怎么算），不是算出来的数 —— "
         "要数用 render_report。",
@@ -451,9 +464,14 @@ def get_report_design(
         notes.append(
             "这次读的是**内置报表的原版**（还没复制到本账套）。")
     if not writable:
-        notes.append(
-            "当前身份**不能改**这张表（改报表模板要求账套所有者或管理员），"
-            "这里只能读。")
+        if write_blocked:
+            notes.append(
+                f"当前身份**可以改**这张表（账套所有者/管理员），但 MCP 改报表现在"
+                f"不可用：{write_blocked}")
+        else:
+            notes.append(
+                "当前身份**不能改**这张表（改报表模板要求账套所有者或管理员），"
+                "这里只能读。")
     return envelope(ReportDesignResult, caliber="report_design", notes=notes,
                     writable=writable, **payload)
 

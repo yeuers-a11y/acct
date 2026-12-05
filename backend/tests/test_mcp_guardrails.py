@@ -85,11 +85,12 @@ REPORT_TOOLS = {
     "modify_report",
 }
 
-#: **只读**的工具：查询工具，加上 ``get_report_design``（它只读结构，不改）。
+#: **只读**的工具：查询工具，加上 ``get_report_design``（只读结构）与
+#: ``get_change_proposal``（只读提案状态，不写任何库）。
 #:
 #: 分开列是因为 ``REPORT_TOOLS`` 是一组「报表相关」的工具，里面既有只读的
 #: 也有会落库的；注解断言问的是「这个调用会不会改业务数据」。
-READ_ONLY_TOOLS = QUERY_TOOLS | {"get_report_design"}
+READ_ONLY_TOOLS = QUERY_TOOLS | {"get_report_design", "get_change_proposal"}
 
 #: 共享卡核对关联工具：写的是**核对记录**，不是凭证、不是账上的数。
 LINK_TOOLS = {"link_shared_card_vouchers", "unlink_shared_card_vouchers"}

@@ -121,7 +121,9 @@ TREND_DESCRIPTION = (
     "**本工具不给跨账套合计** —— 各账套的覆盖与年度不同，不要把它们的数相加。"
     "口径细节：只统计**损益类**科目（收入＝营业收入＋投资收益＋营业外收入；"
     "费用＝营业成本＋税金及附加＋销售/管理/财务费用＋营业外支出＋所得税费用；"
-    "成本类科目不计入，与内置利润表一致），因此**收入 − 费用 == 利润表的净利润**；"
+    "成本类科目不计入，与内置利润表一致）。**模板覆盖全部损益科目时**，"
+    "收入 − 费用等于利润表的净利润；模板漏画了部分损益科目时，差额见 "
+    "render_report 的 uncovered_subjects（质量闸会点名差在哪些科目上）；"
     "已排除结转凭证，与总账『本期发生额』的差额即结转凭证金额；"
     "年度合计按区间逐期累加（不是「本年累计相减」—— 本年累计每年 1 月归零）。"
     "**totals.subjects_included 给出「这次把哪些科目算成了收入/费用」**（按一级科目拆开，"
@@ -143,11 +145,13 @@ REPORT_DESCRIPTION = (
     "include_empty=true 给全部单元格，include_hidden=true 给隐藏行，"
     "include_formula=true 给公式。"
     "**质量校验**：模板引用了本科目表里没有的科目、科目类别与模板用法矛盾、"
-    "资产负债表不平、利润表净利润与同口径收支趋势对不上，这四种情况都会直接"
-    "报错、不返回可能错误的数字；确认要拿降级结果（quality=DEGRADED）再传 "
-    "allow_degraded=true。"
+    "**单元格公式求值报错**、资产负债表不平、利润表净利润与同口径收支趋势对不上，"
+    "这五种情况都会直接报错、不返回可能错误的数字；确认要拿降级结果"
+    "（quality=DEGRADED）再传 allow_degraded=true。"
+    "**平衡校验只在模板带「平衡校验」行时做**（自定义模板删掉该行就没有这项检查，"
+    "checks.balanced 为 null，不等于「已校验通过」）。"
     "book_ids 是**附加账套**（跨账套查询）：必须同时传**共同的 period_code** 与**内置 "
-    "template_code**，附加账套只按账套自己那份内置基线渲染、逐本做质量校验，"
+    "template_code**，附加账套一律按**全局内置基线**渲染（不读各账套自己 fork 的副本）、逐本做质量校验，"
     "结果在 books[]（含每本的 status / quality / checks / notes 与失败原因）；"
     "顶层字段仍只属于 book_id 那本。跨账套**不合并报表行**，也拒绝模板、期间"
     "靠账套内 id（template_id / period_id）。"
@@ -641,11 +645,22 @@ def _trend_one_book(tc, book_id: int, year: int, gran: str,
         tc.db, book_id, year, subjects, year_moves)
 
     if not empty_year and subjects and not any_nonzero:
-        notes.append(
-            f"{year} 年这个区间里有 {coverage['posted_vouchers']} 张已记账、"
-            f"{coverage['unposted_vouchers']} 张未记账凭证，但**没有一笔落在损益科目上**"
-            "（只做余额类/往来类调整的账就是这样）—— 收支全 0 是业务构成如此，"
-            "不是账没记。")
+        total_unposted = (coverage["unposted_vouchers"]
+                          + coverage["excluded_unposted_vouchers"])
+        if coverage["excluded_unposted_vouchers"]:
+            # 这几张没进统计：不能说「不是账没记」—— 损益分录可能就在里面。
+            notes.append(
+                f"{year} 年这个区间里有 {coverage['posted_vouchers']} 张已记账、"
+                f"{total_unposted} 张未记账凭证；已记账的没有一笔落在损益科目上，"
+                f"但还有 {coverage['excluded_unposted_vouchers']} 张未记账凭证没有"
+                "纳入本次统计 —— 收支为 0 可能只是它们还没记账，不能据此判断"
+                "账上本来没有损益业务。")
+        else:
+            notes.append(
+                f"{year} 年这个区间里有 {coverage['posted_vouchers']} 张已记账、"
+                f"{total_unposted} 张未记账凭证，但**没有一笔落在损益科目上**"
+                "（只做余额类/往来类调整的账就是这样）—— 收支全 0 是业务构成如此，"
+                "不是账没记。")
 
     yoy: Optional[dict[str, Any]] = None
     yoy_basis: Optional[str] = None
@@ -702,7 +717,7 @@ def _trend_one_book(tc, book_id: int, year: int, gran: str,
                 drafts = coverage["unposted_vouchers"]
                 shaky = bool(excluded or drafts)
                 # 单条 COUNT 查上一年同比窗口内的未记账草稿（无论 include_unposted 开关）。
-                prev_unposted = int(db_scalar := tc.db.scalar(
+                prev_unposted = int(tc.db.scalar(
                     select(func.count(Voucher.id)).where(
                         Voucher.book_id == book_id,
                         Voucher.period_id.in_([p.id for p in prev_window]),
@@ -814,9 +829,10 @@ def income_expense_trend(
         description="汇总粒度：month 按月 / quarter 按季 / year 按年",
         json_schema_extra={"enum": ["month", "quarter", "year"]})] = "month",
     categories: Annotated[Optional[list[str]], Field(
-        description="只统计这些**科目类别**：合法取值 PROFIT（中文「损益」）。"
-                    "本工具的口径是「收入 − 费用 == 利润表净利润」，成本类科目不参与汇总；"
-                    "传**科目名**（如「主营业务收入」）会直接报参数错误并列出合法取值。"
+        description="按**科目类别**过滤（共 10 个取值：ASSET/LIABILITY/EQUITY/COST/PROFIT "
+                    "与中文名 资产/负债/权益/成本/损益，以及「资产类」等）。"
+                    "**但只有损益类参与汇总**：传其它类别不会报错，只会得到全 0"
+                    "（并附一条说明）。传**科目名**（如「主营业务收入」）会直接报参数错误。"
                     "要按科目拆收入构成，不传这个参数，改读 totals.subjects_included")] = None,
     include_unposted: IncludeUnposted = True,
     book_ids: Annotated[Optional[list[int]], Field(
@@ -1016,12 +1032,20 @@ def _net_profit_row(rows: list[dict]) -> Optional[dict]:
     """利润表里的「净利润」行。
 
     **按行名找，不按行号找**：行号会随模板改版变，「净利润」是这张表上真正
-    认得的东西。找不到就不做这项校验（宁可少查一项，也不要查错一行）。
+    认得的东西。但子串匹配会先撞上「净利润率」「上年净利润」——那是另一行，
+    拿它去和趋势互验会报出不存在的差异。所以**先要完全等于「净利润」的**，
+    再退回「含净利润、但不是率 / 上年 / 每股这类行」。找不到就不做这项校验
+    （宁可少查一项，也不要查错一行）。
     """
+    fallback = None
     for row in rows:
-        if "净利润" in (row.get("label") or ""):
+        label = (row.get("label") or "").strip().replace(" ", "")
+        if label == "净利润":
             return row
-    return None
+        if ("净利润" in label
+                and not any(k in label for k in ("率", "上年", "去年", "每股", "同比"))):
+            fallback = row
+    return fallback
 
 
 def _profit_mismatch(db, book_id: int, period: Period, result: dict,
@@ -1701,11 +1725,13 @@ def render_report(
       ``columns[]`` 声明一次，行里的单元格只带列号与值。
     * ``allow_degraded`` —— 默认 ``false``。**质量校验没过就不给数字**
       （直接报错）：模板引用了本科目表没有的科目、科目类别与模板用法矛盾、
-      资产负债表不平、利润表净利润与同口径收支趋势对不上 —— 这四种情况都会
-      让返回体「看起来完全正常、结论却是错的」。确认要拿降级结果（带
-      ``quality=DEGRADED``）再传 ``true``。
-    * ``book_ids`` —— 可选的**附加账套**（跨账套）：同一期间、各自内置基线
-      独立渲染，放在 ``books[]``；顶层字段仍是锚点。
+      **单元格公式求值报错**、资产负债表不平、利润表净利润与同口径收支趋势
+      对不上 —— 这五种情况都会让返回体「看起来完全正常、结论却是错的」。确认
+      要拿降级结果（带 ``quality=DEGRADED``）再传 ``true``。平衡校验只在模板
+      带「平衡校验」行时做，``checks.balanced=null`` 是「没校验」，不是「通过」。
+    * ``book_ids`` —— 可选的**附加账套**（跨账套）：同一期间、一律按**全局
+      内置基线**独立渲染（锚点则优先用本账套的副本），放在 ``books[]``；
+      顶层字段仍是锚点。
     """
     tc = current_tool_context(ctx)
     book = require_book(tc, book_id)
@@ -1809,6 +1835,12 @@ def render_report(
             f"只属于锚点账套（book_id={book_id}）；附加的 {len(books)} 本在 books[] 里，"
             "每本独立渲染、**没有合并报表行**，每本的口径说明只对那一本有效。"
             "**不要把各账套的行相加**当集团报表。"))
+        if template.book_id is not None:
+            # 锚点用的是本账套自己的副本，成员用的是全局内置基线：行/列结构可能不同。
+            notes.insert(1, (
+                f"锚点账套用的是它自己的模板副本（{template.code}）；"
+                "附加账套用的是**全局内置基线**，不是各账套自己的副本 —— "
+                "两边的行列结构可能不同，按行名横向比对前先核对 columns[]。"))
 
     tc.count(len(anchor["fields"]["rows"]))
     return envelope(RenderReportResult,

@@ -180,8 +180,9 @@ def test_黄晓楠押金两步直达_完整复现真实场景(db, admin_user, pr
     touched_by_code = {t["code"]: t for t in gs["touched_subjects"]}
     assert "220204080012" in touched_by_code
     assert touched_by_code["220204080012"]["path"] == "应付账款押金 › 云座2号 › 7层 › 712"
-    # next_steps 引导 match_only 与 from_period_code='earliest'
-    assert any("entries_filter='match_only'" in s for s in gs["next_steps"])
+    # next_steps 如实说清 search_vouchers 的行为（整张凭证的全部分录），
+    # 并引导 from_period_code='earliest' —— 不再承诺一个做不到的裁剪参数。
+    assert any("返回整张凭证的全部分录" in s for s in gs["next_steps"])
     assert any("from_period_code='earliest'" in s for s in gs["next_steps"])
 
     # Step 2: 一次调用 get_account_ledger_line 跨年拉全 + 按黄晓楠拆户 + 带对侧现金核对

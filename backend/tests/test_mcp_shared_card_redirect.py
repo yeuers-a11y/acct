@@ -116,7 +116,7 @@ def _patch(monkeypatch, book_id, *, cards=None, line=LINE):
     def _cards(tc):
         return list(cards)
 
-    def _line(tc, card_id, *, month=None, page=1, page_size=50):
+    def _line(tc, card_id, *, month=None, page=1, page_size=50, **_):
         assert bank_line is not None, f"不该查卡 {card_id}"
         return dict(bank_line, page=page)
 

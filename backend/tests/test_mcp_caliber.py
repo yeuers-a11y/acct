@@ -337,8 +337,9 @@ def test_工具清单的字段说明与只读注解完整():
     """所有入参都要有字段级说明，所有工具都要声明它**真实的**读写属性。
 
     **分类别一刀切**：查询工具是只读的（``read_only_hint=True``）；提案工具
-    （``propose_voucher_changes`` / ``get_change_proposal``）会写一行提案记录，
-    必须标 ``False`` —— 谎标只读会让客户端不弹写操作确认。报表改动工具
+    （``propose_voucher_changes`` / ``propose_accounting_changes``）会写一行
+    提案记录，必须标 ``False`` —— 谎标只读会让客户端不弹写操作确认；
+    ``get_change_proposal`` 是纯读的提案状态查询，标 ``True``。报表改动工具
     （``modify_report``）直接改业务数据，同样标 ``False``，而且它是
     **破坏性**的、**不幂等**的 —— 那两条也要如实标。
     """
@@ -347,8 +348,7 @@ def test_工具清单的字段说明与只读注解完整():
     from app.mcp.server import mcp_server
     from app.mcp.tools.base import AGENT_ANSWER_GUIDE
 
-    proposal_tools = {"propose_voucher_changes", "propose_accounting_changes",
-                      "get_change_proposal"}
+    proposal_tools = {"propose_voucher_changes", "propose_accounting_changes"}
     write_tools = {"modify_report", "link_shared_card_vouchers",
                    "unlink_shared_card_vouchers", "update_book_notes"}
     tools = asyncio.run(mcp_server.list_tools())

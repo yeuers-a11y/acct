@@ -29,7 +29,7 @@ from sqlalchemy import or_, select, update
 from sqlalchemy.orm import Session
 
 from app.bankstatement import allocate
-from app.bankstatement.caliber import CASH_SUBJECT_PREFIXES, account_subject_code
+from app.bankstatement.caliber import BANK_ACCOUNT_PREFIXES, account_subject_code
 from app.models import BankStatement, BankStatementRow, Entry, Period, Subject, Voucher
 from app.models.bankstatement import (
     DIRECTION_IN,
@@ -201,7 +201,7 @@ def _cash_entries(db: Session, book_id: int, lo: date, hi: date) -> list[Any]:
             Voucher.book_id == book_id,
             Entry.book_id == book_id,
             or_(*[Subject.code.startswith(prefix)
-                  for prefix in CASH_SUBJECT_PREFIXES]),
+                  for prefix in BANK_ACCOUNT_PREFIXES]),
             Voucher.voucher_date >= lo,
             Voucher.voucher_date <= hi,
         )

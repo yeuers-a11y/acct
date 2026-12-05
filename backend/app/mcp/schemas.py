@@ -458,9 +458,12 @@ class PostingProgress(_Row):
     unposted_by_year: list[ContextYear] = Field(
         default_factory=list,
         description="按年度的进度（每年一行，字段与 years[] 相同）")
-    periods_total: int = Field(default=0, description="当前年度的会计期间总数")
-    periods_closed: int = Field(default=0, description="当前年度已结账的期间数")
-    periods_open: int = Field(default=0, description="当前年度**未结账**的期间数")
+    periods_total: int = Field(
+        default=0, description="**全部年度**的会计期间总数（不只是当前年度）")
+    periods_closed: int = Field(
+        default=0, description="**全部年度**已结账的期间数")
+    periods_open: int = Field(
+        default=0, description="**全部年度未结账**的期间数（含往年欠账）")
     unclosed_streak: int = Field(
         default=0,
         description="**连续未结账的期间数**（从最近一期已结账期间之后一路数到现在）。"
@@ -1713,7 +1716,10 @@ class FundLineRow(_Row):
                     "关联凭证是否记账都无关；false 只说明此刻不在任何有效组里，"
                     "不等于从未核对过。普通账户不输出这个字段。")
     matched_voucher_id: Optional[int] = Field(
-        default=None, description="已经关联的凭证 id；未关联为 null")
+        default=None,
+        description="已经关联的凭证 id；未关联为 null。**共享卡不输出这组字段** —— "
+                    "共用一张卡的多本账各自关联凭证，单值装不下，"
+                    "关联关系用 get_shared_card_voucher_links 查")
     matched_voucher_status: Optional[str] = Field(
         default=None,
         description="**关联凭证的记账状态**（POSTED 已记账 / UNPOSTED 未记账）。"
@@ -1751,7 +1757,8 @@ class FundLineSummary(_Row):
         default_factory=list,
         description="本次窗口覆盖了**哪几份对账单**（各自起止日期与贡献笔数）。"
                     "**银行侧数据止于哪天，看这里** —— 某个月份没有对账单，"
-                    "那一段就是没有银行侧数据，不是「没有收支」")
+                    "那一段就是没有银行侧数据，不是「没有收支」。"
+                    "共享卡分支不逐份列出（为空），银行侧范围看顶层 from_date / to_date")
 
     transaction_count: int = Field(default=0, description="完整日期范围内去重后的交易数，不随 row_status 筛选或分页变化")
     raw_row_count: int = Field(default=0, description="去重前的原始流水行数")
@@ -1807,7 +1814,7 @@ class FundLineResult(McpResult):
     bank_account_nos: list[str] = Field(default_factory=list, description="识别到的全部银行账号")
     from_date: str = Field(description="实际查询起始日期；未限定为空串")
     to_date: str = Field(description="实际查询结束日期；未限定为空串")
-    total: int = Field(description="去重后的行数：未传 row_status 时为全范围交易数；传了时为符合状态筛选的交易数（不受分页影响）")
+    total: int = Field(description="**筛选后**的交易数（受 row_status / keyword / direction / 金额筛选影响，不受分页影响）；一项筛选都没传时就是全范围交易数")
     table: Optional[str] = Field(
         default=None,
         description="format=tsv 时的紧凑表（制表符分隔，首行是列名）；"
@@ -2445,6 +2452,12 @@ class GlobalTouchedSubject(_Row):
     hit_vouchers: int = Field(
         default=0,
         description="命中凭证张数（命中凭证超上限时为最新采样窗口内的计数，详见 notes）")
+    sampled: bool = Field(
+        default=False,
+        description="hit_entries / hit_vouchers 是否只基于采样窗口（true 时不是全量精确计数）")
+    sample_vouchers: Optional[int] = Field(
+        default=None,
+        description="采样窗口内的凭证张数；sampled=false 时为 null（全量精确）")
 
 
 class GlobalVoucherBookSummary(_Row):

@@ -107,10 +107,12 @@ def test_shared_bank_line_descending_pages(book, principal, monkeypatch, page, e
              "amount": "1.00", "balance": str(i), "summary": "", "purpose": "",
              "counterparty": "", "ownership": "", "owner_name": ""} for i in range(1, 6)]
 
-    def fund_line(tc, card_id, *, month=None, page=1, page_size=50):
+    def fund_line(tc, card_id, *, month=None, page=1, page_size=50, order="asc", **_):
         size = min(page_size, 2)
         start = (page - 1) * size
-        return {"rows": rows[start:start + size], "total": 5,
+        # 顺序由 service 负责（工具层只透传 order），桩里照着实现倒序分页。
+        ordered = rows[::-1] if order == "desc" else rows
+        return {"rows": ordered[start:start + size], "total": 5,
                 "page": page, "page_size": size,
                 "chain": {"ok": True}, "totals": {"income": "5.00"}}
 

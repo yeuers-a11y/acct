@@ -84,7 +84,7 @@ log = logging.getLogger("cwq")
 #: 「钱放在哪」的判据，认错了会影响余额核对（拿存货跟银行流水比）。
 #: 界面上仍然让用户**具体选一个明细科目** —— 前缀只用来做「这该不会是个
 #: 费用科目吧」的提示，不代替用户的选择。
-from app.bankstatement.caliber import CASH_SUBJECT_PREFIXES, account_subject_code
+from app.bankstatement.caliber import BANK_ACCOUNT_PREFIXES, account_subject_code
 
 #: 去重窗口（天）：凭证日期在流水日前后这么多天之内、同一现金科目、
 #: 同方向、同金额，就当成「这笔已经入过账了」。
@@ -155,7 +155,7 @@ def cash_subject(db: Session, book_id: int, subject_id: int) -> Subject:
 
 
 def _looks_cash(subject: Subject) -> bool:
-    return any(subject.code.startswith(prefix) for prefix in CASH_SUBJECT_PREFIXES)
+    return any(subject.code.startswith(prefix) for prefix in BANK_ACCOUNT_PREFIXES)
 
 
 # ----------------------------------------------------------------------

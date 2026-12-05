@@ -162,7 +162,8 @@ def _config_prompt(base_url: str, token: str) -> str:
 - 请求头：Authorization: Bearer {token}"""
 
 
-def _token_view(db: Session, row: McpToken, user: Optional[SysUser]) -> dict:
+def _token_view(db: Session, row: McpToken, user: Optional[SysUser], *,
+                books: Optional[list] = None) -> dict:
     """一个令牌的出参形状。**永远不含明文**（明文不落库，回不出来的）。"""
     grace_until = row.grace_until
     in_grace = bool(grace_until is not None and row.revoked_at is not None
@@ -190,7 +191,7 @@ def _token_view(db: Session, row: McpToken, user: Optional[SysUser]) -> dict:
         "unused_days": mcp_auth.unused_days(row),
         # 该用户当前可访问的账套与角色（可见性 100% 来自授权表）。
         # **与 MCP 运行时、个人资料页同一份查询** —— 这里不再各写一份。
-        "books": mcp_auth.books_of_user(db, row.user_id),
+        "books": books if books is not None else mcp_auth.books_of_user(db, row.user_id),
     }
 
 
@@ -203,7 +204,12 @@ def list_tokens(db: Session = Depends(get_db),
         select(McpToken).order_by(McpToken.created_at.desc(), McpToken.id.desc())
     ).all())
     users = {u.id: u for u in db.scalars(select(SysUser)).all()}
-    return [_token_view(db, row, users.get(row.user_id)) for row in rows]
+    # 每个用户的账套清单只查一次（原来每枚令牌查一次，同一个人多枚令牌白跑）。
+    books_by_user = {
+        uid: mcp_auth.books_of_user(db, uid) for uid in {row.user_id for row in rows}
+    }
+    return [_token_view(db, row, users.get(row.user_id),
+                        books=books_by_user[row.user_id]) for row in rows]
 
 
 @router.post("", status_code=201)

@@ -15,7 +15,6 @@ from datetime import date, datetime, timezone
 from decimal import Decimal
 
 import pytest
-from mcp.server.mcpserver.exceptions import ToolError
 from sqlalchemy import text
 
 from app.accounting.periods import ensure_periods
@@ -26,7 +25,7 @@ from app.mcp.errors import McpBadRequest
 from app.mcp.server import mcp_server
 from app.models.bankstatement import BankStatement, BankStatementRow
 from app.models.mcp import McpToken
-from tests.mcp_helpers import call_tool, call_tool_expect_error, make_ctx, make_principal, period_rows_of, rows_of
+from tests.mcp_helpers import call_tool, call_tool_expect_error, error_of, make_ctx, make_principal, period_rows_of, rows_of
 
 
 @pytest.fixture
@@ -77,14 +76,17 @@ def test_unknown_argument_rejected_with_chinese_hint(book, principal):
 
 def test_validation_error_translated_to_chinese(book, principal):
     ctx = make_ctx(principal)
-    with pytest.raises(ToolError) as exc_info:
-        asyncio.run(mcp_server.call_tool(
-            "search_vouchers",
-            {"book_id": "not-an-int"},
-            context=ctx,
-        ))
-    msg = str(exc_info.value)
-    assert "book_id" in msg and "整数" in msg
+    result = asyncio.run(mcp_server.call_tool(
+        "search_vouchers",
+        {"book_id": "not-an-int"},
+        context=ctx,
+    ))
+    # 类型错误也走结构化错误信封（D-07）：只读 structuredContent 的客户端
+    # 也能拿到 error.code，不再退化成一段纯文本 ToolError。
+    assert result.is_error
+    error = error_of(result)
+    assert error["code"] == "bad_request"
+    assert "book_id" in error["message"] and "整数" in error["message"]
 
 
 def test_token_last_used_at_throttled(db, admin_user):

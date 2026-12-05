@@ -34,9 +34,6 @@ from pydantic import Field
 from sqlalchemy import and_, func, or_, select
 
 from app.accounting.initialization import init_states
-from app.accounting.periods import current_accounting_year
-from app.accounting.years import subjects_of
-from app.api.books import _years_of
 from app.core.config import settings
 from app.core.db import SessionLocal
 from app.core.deps import is_read_only, normalize_role
@@ -46,12 +43,12 @@ from app.mcp.caliber import (CATEGORY_CN, SubjectCatalog, SubjectCatalogEntry,
                                all_periods, alt_path_prefix, clamp_page, clamp_page_size,
                                clause_ilike_expr, current_period,
                                decompose_search_clauses, find_period_by_code,
-                               get_subject_catalogs, is_cash_code, iso,
+                               get_subject_catalogs, iso,
                                known_years, latest_closed_period,
-                               match_keyword, money_str,
+                               money_str,
                                normalize_subject_path, path_prefix_matches,
                                path_prefix_sql_clause, period_dict,
-                               resolve_year, split_keywords,
+                               resolve_year,
                                split_keywords_with_overflow, subject_dict)
 from app.mcp.errors import McpBadRequest, McpForbiddenError, McpNotFoundError
 from app.mcp.schemas import (
@@ -59,16 +56,14 @@ from app.mcp.schemas import (
     FindSubjectsResult,
     ListBooksResult,
     ListPeriodsResult,
-    ReportTemplateRef,
     UpdateBookNotesResult,
 )
 from app.mcp.tools.base import (
     BookId,
-    IncludeUnposted,
+    IncludeUnpostedNoCoverage,
     LooseText,
     Page,
     PageSize,
-    PeriodCode,
     Year,
     _apply_statement_timeout,
     add_readonly_tool,
@@ -433,7 +428,8 @@ _DESC_LIST_BOOKS = (
     "carried（别名 year_fully_closed）表示该年是否已全部结完（**每一期都封账**）—— "
     "与期间级的 has_carry_forward「这一期有没有损益结转凭证」不是一回事，名字像、意思相反；"
     "init 用 subjects_ready / openings_ready 标识初始化完成状态。"
-    "**账套多时先传 brief=true**：那时每项只给 id / name / company_name / role / archived / "
+    "**账套多时先传 brief=true**：那时每项只给 id / name / company_name / aliases / "
+    "accounting_notes / role / archived / start_year / "
     "latest_year / current_year / year_count / current_year_progress（years[] 与 init 为空，"
     "但**当前年度的记账进度仍带着**），返回体小一个量级 —— "
     "全量清单在 25 本账时能到 76 KB，会被截断。"
@@ -581,7 +577,7 @@ def list_books(
             "name": book.name,
             "company_name": book.company_name,
             "aliases": getattr(book, "aliases", "") or "",
-            "accounting_notes": getattr(book, "accounting_notes", "") or "",
+            "accounting_notes": (getattr(book, "accounting_notes", "") or "").strip(),
             "role": role,
             "archived": is_arch,
             "start_year": book.start_year,
@@ -641,7 +637,9 @@ def list_books(
 def list_periods(
     ctx: Context,
     book_id: BookId,
-    year: Year = None,
+    year: Annotated[Optional[int], Field(
+        description="会计年度；**不传时返回全部年度的全部期间**（不是当前年度）。"
+                    "只想看某一年时再传，如 2026")] = None,
 ) -> ListPeriodsResult:
     """列出一个账套的全部会计期间（可按 year 筛选单年）。"""
     tc = current_tool_context(ctx)
@@ -673,7 +671,8 @@ def list_periods(
     notes: list[str] = []
     if statement_cover:
         notes.append(
-            f"银行侧对账单覆盖到 {statement_cover}：更晚的月份**没有银行侧数据**，"
+            f"银行侧对账单覆盖到 {statement_cover}（**不保证中间连续**：某几个月"
+            "可能根本没导入对账单）：更晚的月份**没有银行侧数据**，"
             "不代表那些月份没有收支。")
     return envelope(ListPeriodsResult, 
         caliber="period",
@@ -716,6 +715,9 @@ def _attach_subject_balances(
 
     # 一次取回本批涉及的**全部**账套的期间，按账套分好组。
     periods_by_book: dict[int, list[Any]] = {}
+    # 「最近一期有凭证的期间」也一次批量取（同 current_period 的口径），
+    # 不再每本账各查一次 —— 原来是 N 本账 N 条相同的查询。
+    current_ord_by_book: dict[int, int] = {}
     if not period_code:
         for bid, _yr in groups:
             periods_by_book.setdefault(bid, [])
@@ -726,6 +728,15 @@ def _attach_subject_balances(
                 .order_by(Period.book_id, Period.ord)
             ).all():
                 periods_by_book.setdefault(int(p.book_id), []).append(p)
+            current_ord_by_book = {
+                int(bid): int(ord_)
+                for bid, ord_ in db.execute(
+                    select(Period.book_id, func.max(Period.ord))
+                    .join(Voucher, Period.id == Voucher.period_id)
+                    .where(Period.book_id.in_(sorted(periods_by_book)))
+                    .group_by(Period.book_id)
+                ).all()
+            }
 
     for (bid, yr), idxs in groups.items():
         if period_code:
@@ -739,7 +750,12 @@ def _attach_subject_balances(
             year_periods = [p for p in periods_by_book.get(bid, []) if p.year == yr]
             if not year_periods:
                 continue
-            cur = current_period(db, bid)
+            all_bid_periods = periods_by_book.get(bid) or []
+            ord_ = current_ord_by_book.get(bid)
+            if ord_ is not None:
+                cur = next((p for p in all_bid_periods if p.ord == ord_), None)
+            else:
+                cur = all_bid_periods[-1] if all_bid_periods else None
             if cur is not None and cur.year == yr:
                 period = cur
             else:
@@ -802,8 +818,10 @@ def find_subjects(
         description="跨账套模式（未传 book_id）下是否包含已归档账套；默认 false")] = False,
     include_balance: Annotated[bool, Field(
         description="是否顺带计算每个命中科目的最新期末余额（balance_period / closing / side，含未记账口径）；默认 false")] = False,
-    period_code: PeriodCode = None,
-    include_unposted: IncludeUnposted = True,
+    period_code: Annotated[Optional[str], Field(
+        description="会计期间，格式 YYYY-MM；**仅单账套模式（传了 book_id）可用**，"
+                    "跨账套模式传它会直接报错")] = None,
+    include_unposted: IncludeUnpostedNoCoverage = True,
     page: Page = 1,
     page_size: PageSize = None,
 ) -> FindSubjectsResult:
@@ -1190,7 +1208,7 @@ def accounting_context(ctx: Context, book_id: BookId) -> AccountingContextResult
     book, link = require_book_with_link(tc, book_id)
     # 「有科目表」的年度 —— 期间是账套启用后自动铺的，科目表可能还没有。
     years = known_years(db, book_id)
-    # 年度进度**直接复用 list_books 那一份**（``api/books.py::_years_of``）。
+    # 年度进度**用本文件的 ``_year_progress``**（与 list_books 同一份实现）。
     #
     # 为什么要复用：年度进度是「期间总数 / 已结账期数 / 凭证数 / 是否已结完」
     # 这一组事实，HTTP 层与 MCP 层若各算一份，就是同一个口径两份实现 ——

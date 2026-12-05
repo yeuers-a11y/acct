@@ -2925,6 +2925,40 @@ def test_补流水只能补进原来那一组(shared, client, auth, db, admin_us
     assert '方向相反' in response.json()['detail'], response.text
 
 
+def test_补流水遇到组已消失时不留下半组(shared, client, auth, db, admin_user,
+                                loaded, cash_subjects):
+    """D-01：HISTORY 更新影响 0 行（组已被并发撤销/合并）时整笔回滚。
+
+    分两个事务的旧写法会留下「占用行已落、快照没更新」的半组 —— 被占用的
+    流水再也连不进其它组，而回执报的还是成功。这里直接拿一个不存在的组号
+    触发那条分支，验占用行没留下来。
+    """
+    from fastapi import HTTPException
+
+    from app.models.sharedcard import SharedCardRecon
+    from app.sharedcard.ctx import Ctx
+    from app.sharedcard.service import RECON_TABLE
+
+    path, workspace, tx, top, entry, payload = _partial_case(
+        shared, client, auth, db, admin_user, loaded, cash_subjects)
+    _json(client.post(path + '/reconciliations', headers=auth, json=payload))
+    ctx = Ctx(db, admin_user)
+    records = ctx.data.read(RECON_TABLE, across_books=True,
+                            where={"card_id": loaded["card_id"]}, limit=500)
+    header = next(r for r in records if r["kind"] == "GROUP")
+    claim = {"id": -92001, "kind": "CLAIM", "root_id": header["id"],
+             "bank_row_id": top["sources"][0]["row_id"], "entry_id": None,
+             "payload": {}, "card_id": loaded["card_id"],
+             "group_key": header["group_key"], "book_id": header["book_id"]}
+    with pytest.raises(HTTPException) as caught:
+        ctx.data.top_up_recon_group(
+            RECON_TABLE, header_book_id=header["book_id"],
+            history_book_id=header["book_id"], history_id=-1,
+            claims=[claim], payload={})
+    assert caught.value.status_code == 409, caught.value
+    assert db.get(SharedCardRecon, -92001) is None
+
+
 def test_容缺组的分录留在账面待核对里():
     """**容缺只把流水标记成已对上**（2026-11-15，用户主张）。
 

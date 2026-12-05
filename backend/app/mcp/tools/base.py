@@ -49,7 +49,7 @@ from app.core.db import SessionLocal
 from app.mcp.audit import Timer, log_read
 from app.mcp.artifacts import maybe_spill
 from app.mcp.auth import McpPrincipal
-from app.mcp.errors import McpAuthError, McpError, McpNotFoundError, to_mcp_error
+from app.mcp.errors import McpAuthError, McpError, to_mcp_error
 
 log = logging.getLogger("cwq")
 
@@ -92,6 +92,12 @@ RequiredYear = Annotated[int, Field(
 IncludeUnposted = Annotated[bool, Field(
     description="是否纳入**未记账**凭证；默认 true（含未记账）。本次实际纳入了"
                 "哪一边，看返回体的 coverage.posting 与 coverage.unposted_vouchers。"
+                "为什么默认含（当期未记账是常态），见服务端说明")]
+#: 给**出参没有 ``coverage``** 的工具用（find_subjects / global_search）。
+#: 复用上面那份说明会指向一个不存在的字段。
+IncludeUnpostedNoCoverage = Annotated[bool, Field(
+    description="是否纳入**未记账**凭证；默认 true（含未记账）。本工具不返回 "
+                "coverage，实际含/不含以返回体 notes[] 的说明为准；"
                 "为什么默认含（当期未记账是常态），见服务端说明")]
 Page = Annotated[int, Field(
     description="页码，从 1 开始；小于 1 会被夹到 1")]
@@ -648,7 +654,8 @@ def _call_args(kwargs: dict) -> dict:
 
 
 __all__ = [
-    "BookId", "IncludeUnposted", "ModelT", "PROPOSAL_ANNOTATIONS", "Page",
+    "BookId", "IncludeUnposted", "IncludeUnpostedNoCoverage", "ModelT",
+    "PROPOSAL_ANNOTATIONS", "Page",
     "PageSize", "PeriodCode",
     "READ_ONLY_ANNOTATIONS", "RequiredYear", "SubjectId", "SubjectKeyword",
     "ToolContext", "WRITE_ANNOTATIONS", "Year", "add_proposal_tool",

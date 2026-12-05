@@ -43,7 +43,7 @@ from sqlalchemy import Numeric, and_, case, cast, exists, func, or_, select
 from sqlalchemy.orm import aliased, selectinload
 
 from app.accounting.vouchers import side_totals
-from app.bankstatement.caliber import CASH_SUBJECT_PREFIXES
+from app.bankstatement.caliber import BANK_ACCOUNT_PREFIXES
 from app.invoice.search import _counterparty_clause, _item_clause
 from app.invoice.service import counterparty as invoice_counterparty
 from app.mcp.auth import accessible_books
@@ -67,14 +67,12 @@ from app.mcp.caliber import (
 )
 from app.mcp.errors import (
     McpBadRequest,
-    McpForbiddenError,
-    McpInternalError,
     McpNotFoundError,
     McpNotSupportedError,
 )
 from app.mcp.schemas import GlobalSearchResult
 from app.mcp.tools.base import (
-    IncludeUnposted,
+    IncludeUnpostedNoCoverage,
     LooseText,
     add_readonly_tool,
     current_tool_context,
@@ -127,9 +125,13 @@ def _money_opt(value: Any, name: str) -> Optional[Decimal]:
     if value in (None, ""):
         return None
     try:
-        return abs(money_value(value))
+        amount = abs(money_value(value))
     except (InvalidOperation, ArithmeticError, ValueError):
         raise McpBadRequest(f"{name} 不是合法金额：{value!r}") from None
+    # Decimal 收 Infinity / NaN：条件恒不成立却静默回 0 命中，会被读成「没有这笔钱」。
+    if not amount.is_finite():
+        raise McpBadRequest(f"{name} 必须是有限金额，收到 {value!r}")
+    return amount
 
 
 def _normalize_scopes(scopes: Optional[list[str]], *, has_text: bool, has_amount: bool) -> list[str]:
@@ -396,8 +398,14 @@ def _entry_clause_pred(e_model, clause: SearchClause, sids: Optional[list[int]])
     return clause_ilike_expr(e_model.summary, clause)
 
 
-def _voucher_amount_clause(book_ids: list[int], lo: Optional[Decimal], hi: Optional[Decimal]):
-    """金额条件（按绝对值，单条分录 OR 整张凭证借方合计任一命中）。"""
+def _voucher_amount_clause(book_ids: list[int], lo: Optional[Decimal],
+                           hi: Optional[Decimal], *, year: Optional[int] = None,
+                           date_from=None, date_to=None):
+    """金额条件（按绝对值，单条分录 OR 整张凭证借方合计任一命中）。
+
+    凭证合计子查询**必须带上年度 / 日期条件**：否则每次纯金额反查都会对这些
+    账套全部年度的分录做一次全量分组聚合。
+    """
     e_amt = aliased(Entry)
     entry_conds = [
         e_amt.book_id == Voucher.book_id,
@@ -410,9 +418,21 @@ def _voucher_amount_clause(book_ids: list[int], lo: Optional[Decimal], hi: Optio
     entry_match = exists(select(e_amt.id).where(*entry_conds))
 
     e_tot = aliased(Entry)
+    p_tot = aliased(Period)
+    v_tot = aliased(Voucher)
+    total_conds = [e_tot.book_id.in_(book_ids), e_tot.direction == "DEBIT"]
+    if year is not None:
+        total_conds.append(p_tot.year == int(year))
+    if date_from is not None:
+        total_conds.append(v_tot.voucher_date >= date_from)
+    if date_to is not None:
+        total_conds.append(v_tot.voucher_date <= date_to)
     tot_q = (
         select(e_tot.voucher_id)
-        .where(e_tot.book_id.in_(book_ids), e_tot.direction == "DEBIT")
+        .join(p_tot, and_(p_tot.book_id == e_tot.book_id,
+                          p_tot.ord == e_tot.period_ord))
+        .join(v_tot, v_tot.id == e_tot.voucher_id)
+        .where(*total_conds)
         .group_by(e_tot.voucher_id)
     )
     if lo is not None:
@@ -536,11 +556,15 @@ def _search_vouchers_global(
     if explicit_lo is not None or explicit_hi is not None:
         if text_clause is not None:
             conds.append(text_clause)
-        conds.append(_voucher_amount_clause(book_ids, explicit_lo, explicit_hi))
+        conds.append(_voucher_amount_clause(
+            book_ids, explicit_lo, explicit_hi,
+            year=year, date_from=date_from, date_to=date_to))
     elif auto_amount is not None and text_clause is not None:
         conds.append(or_(
             text_clause,
-            _voucher_amount_clause(book_ids, auto_amount, auto_amount),
+            _voucher_amount_clause(
+                book_ids, auto_amount, auto_amount,
+                year=year, date_from=date_from, date_to=date_to),
         ))
     elif text_clause is not None:
         conds.append(text_clause)
@@ -744,6 +768,9 @@ def _search_vouchers_global(
             "category_name": CATEGORY_CN.get(s.category or "", s.category or ""),
             "hit_entries": int(hit_e or 0),
             "hit_vouchers": int(hit_v or 0),
+            # 采样口径要能程序化看见，别只写在 notes 里。
+            "sampled": touched_sample_count is not None,
+            "sample_vouchers": touched_sample_count,
         })
     touched_subjects.sort(
         key=lambda t: (-t["hit_entries"], -t["hit_vouchers"], -t["year"], t["subject_id"])
@@ -857,7 +884,9 @@ def _visible_shared_cards(tc, target_book_ids: set[int], *, filter_by_books: boo
         from app.mcp.tools.sharedcard import cards_of
 
         cards = cards_of(tc)
-    except (McpForbiddenError, McpInternalError, McpNotFoundError, McpNotSupportedError):
+    except (McpNotFoundError, McpNotSupportedError):
+        # 这两种才是「这个账号 / 这次部署没有共享卡」：空列表是事实。
+        # 权限（403）、内部错误与超时不能吞 —— 吞掉就是「整片 bank 维度静默消失」。
         return []
     out = []
     for card in cards:
@@ -867,7 +896,10 @@ def _visible_shared_cards(tc, target_book_ids: set[int], *, filter_by_books: boo
         }
         if filter_by_books and not (member_book_ids & target_book_ids):
             continue
-        if not filter_by_books and target_book_ids and member_book_ids and not (member_book_ids & target_book_ids):
+        # **没有任何启用成员的卡不参与检索**：它的账套范围是空的，
+        # 放进来只会把无归属的流水塞进 bank_hits。
+        if not filter_by_books and (not member_book_ids
+                                    or not (member_book_ids & target_book_ids)):
             continue
         out.append({
             "card": card,
@@ -934,7 +966,7 @@ def _search_bank_global(
                     Subject.book_id.in_(book_ids),
                     Subject.is_leaf.is_(True),
                     Subject.active.is_(True),
-                    or_(*[Subject.code.startswith(p) for p in CASH_SUBJECT_PREFIXES]),
+                    or_(*[Subject.code.startswith(p) for p in BANK_ACCOUNT_PREFIXES]),
                 ).order_by(Subject.book_id.asc(), Subject.code.asc(), Subject.year.desc())
             ).all())
             latest_acct: dict[tuple[int, str], Subject] = {}
@@ -1292,7 +1324,7 @@ def global_search(
     scopes: Annotated[Optional[list[str]], Field(
         description="可选：指定扫描维度，支持 books / subjects / vouchers / bank / invoices；"
                     "不传表示全维度（仅查金额时自动聚焦 vouchers / bank / invoices）")] = None,
-    include_unposted: IncludeUnposted = True,
+    include_unposted: IncludeUnpostedNoCoverage = True,
     limit: Annotated[int, Field(
         description=f"每个维度最多返回多少条预览；默认 10，最多 {MAX_GLOBAL_LIMIT}"
                     "（凭证分布概览 book_hits 始终覆盖全部命中账套）")] = 10,
@@ -1466,9 +1498,14 @@ def global_search(
     if touched_sample_count is not None:
         notes.append(
             f"命中凭证共 {voucher_total} 张，touched_subjects 仅基于最新 {touched_sample_count} 张"
-            "命中凭证采样统计（非全量精确计数，更早年份出现的科目可能未计入）；"
+            "命中凭证采样统计（非全量精确计数，更早年份出现的科目可能未计入；"
+            "每项另带 sampled / sample_vouchers 字段）；"
             "如需精确全量分布，请加 year / 日期范围或更窄关键词收敛。"
         )
+    if (d_from is not None or d_to is not None) and "subjects" in active_scopes:
+        notes.append(
+            "subjects[] 只按**年度**统计，不随 date_from / date_to 收窄 —— "
+            "带日期的查询里它仍可能包含区间外的命中。")
 
     fund_sources_out, bank_total, bank_hits_out = (
         _search_bank_global(
@@ -1522,7 +1559,8 @@ def global_search(
         OR 凭证合计）只在这个工具里成立，翻译成 ``search_vouchers`` 的参数
         只会得到一个**悄悄变窄**的结果 —— 那比不给动作更糟。
         """
-        args: dict[str, Any] = {"include_unposted": bool(include_unposted)}
+        args: dict[str, Any] = {"include_unposted": bool(include_unposted),
+                                "scopes": list(active_scopes)}
         if target_book_id is not None:
             args["book_id"] = int(target_book_id)
         if target_year is not None:
@@ -1572,7 +1610,8 @@ def global_search(
             f"凭证命中最多在「{top['book_name']}」（book_id={top['book_id']}, {top['year']} 年，"
             f"{top['vouchers']} 张），用 actions[] 里的 global_search 收敛动作原样重放 {cond}（只收窄到这本账这一年）；"
             "要逐条分录就用 actions[] 里按 voucher_id 精查预览凭证的 search_vouchers"
-            "（include_entries=true, entries_filter='match_only'，避免复合凭证返回大量无关分录）。")
+            "（include_entries=true）—— 它返回整张凭证的全部分录，复合凭证可能很长，"
+            "按需再按科目收窄。")
     non_cash_touched = [ts for ts in touched_subjects_out if not is_cash_code(ts["code"])]
     if non_cash_touched:
         ts0 = non_cash_touched[0]
@@ -1662,7 +1701,7 @@ def global_search(
             )
             if retry_terms:
                 next_steps.append(
-                    f"组合条件未命中，可改用区分度更高的单词重试："
+                    "组合条件未命中，可改用区分度更高的单词重试："
                     + " 或 ".join(f"query={t!r}" for t in retry_terms[:2]) + "。")
         if archived_book_kw_matches:
             next_steps.append(

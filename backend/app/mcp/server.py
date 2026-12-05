@@ -514,6 +514,11 @@ class AcctMCPServer(MCPServer):
         except ToolError as exc:
             if isinstance(exc.__cause__, ValidationError):
                 friendly = _format_validation_error(exc.__cause__)
+                # 与未知参数走同一条结构化路径：只读 structuredContent 的客户端
+                # 也能拿到 error.code，而不是一段纯文本。
+                if tool is not None:
+                    return McpBadRequest(friendly).to_result(
+                        _output_model_of(tool.fn))
                 raise ToolError(friendly) from exc.__cause__
             raise
 

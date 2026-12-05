@@ -5009,16 +5009,19 @@ def _top_up(ctx: Ctx, card_id: int, payload: dict, model: dict):
                            "entry_id": None, "payload": {},
                            "card_id": int(card_id), "group_key": header["group_key"],
                            "book_id": header["book_id"]})
-    # 先落 CLAIM 占用，再改 HISTORY 快照：若并发撞上唯一约束（23505），
-    # 历史快照一字未动，不会留下「快照已并入但无占用行」的半成品。
+    # 占用行与 HISTORY 快照**同一事务**：并发撤销/合并时要么全落、要么全不落，
+    # 不会留下「占用已落、快照没更新」的半组。
     try:
-        ctx.data.insert_many(RECON_TABLE, claims, book_id=header["book_id"])
+        ctx.data.top_up_recon_group(
+            RECON_TABLE,
+            header_book_id=header["book_id"],
+            history_book_id=history["book_id"],
+            history_id=history["id"],
+            claims=claims, payload=updated)
     except HTTPException:
-        _fail("所选银行交易已被另一核对组占用；本次未写入，请刷新。", 409)
+        raise
     except DBAPIError as exc:
         _claim_conflict(exc, "所选银行交易已被另一核对组占用；本次未写入，请刷新。")
-    ctx.data.update(RECON_TABLE, history["id"], {"payload": updated},
-                    book_id=history["book_id"])
     ctx.audit_write("sharedcard_group_topped_up")
     return {"id": group_id, "ok": True, "group": _group_view(updated)}
 

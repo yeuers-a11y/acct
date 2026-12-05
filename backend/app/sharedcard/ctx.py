@@ -62,6 +62,12 @@ def visible_card_clause(user_id: int):
     """
     mine = SharedCardCard.owner_user_id == user_id
     my_books = select(UserBook.book_id).where(UserBook.user_id == user_id)
+    # **全局只读查询账号**在 UserBook 里零行，但它能读全部账套 —— 若按
+    # my_books 判，「所有人可见」的卡一张都看不到（missing_member 恒真）。
+    reads_all_books = exists(
+        select(SysUser.id)
+        .where(SysUser.id == user_id,
+               SysUser.is_readonly_all_books.is_(True)))
     # 没有成员的空卡不外露：一张没有成员的卡没有「全部成员账套」可言。
     #
     # ``correlate`` 必须显式写：这两个子查询**内部就有** ``SharedCardMember``，
@@ -79,7 +85,7 @@ def visible_card_clause(user_id: int):
             SharedCardMember.book_id.notin_(my_books))
         .correlate(SharedCardCard))
     shared = and_(SharedCardCard.visible_to_all.is_(True),
-                  has_member, ~missing_member)
+                  has_member, or_(reads_all_books, ~missing_member))
     return or_(mine, shared)
 
 
@@ -346,6 +352,47 @@ class _Data:
             db.rollback()
             raise
         return [dict(row) for row in inserted]
+
+    def top_up_recon_group(self, name: str, *, header_book_id: int,
+                           history_book_id: int, history_id: int,
+                           claims: list[dict], payload: dict) -> None:
+        """补流水：**插占用行 + 更新 HISTORY 快照放在同一个事务里**。
+
+        分两个事务的旧写法会留下「占用已落、快照没更新」的半组 —— 被占用的
+        流水行再也连不进其它组，而回执报的还是成功。HISTORY 更新影响 0 行
+        （组已被并发撤销/合并）时整笔回滚并 409。
+        """
+        model, scope = self._table(name)
+        db = self._ctx.db
+        user = self._ctx.user
+        caps.book_write(db, user, header_book_id)
+        caps.book_write(db, user, history_book_id)
+        columns = set(model.__table__.c.keys())
+        records = []
+        for index, values in enumerate(claims, 1):
+            if not isinstance(values, dict) or not values \
+                    or set(values) - columns \
+                    or ("book_id" in values and values["book_id"] != header_book_id):
+                raise HTTPException(400, f"第 {index} 行的数据字段或账套不合法")
+            record = dict(values)
+            record["book_id"] = header_book_id
+            records.append(record)
+        try:
+            db.execute(insert(model).values(records))
+            stmt = update(model).where(model.id == int(history_id))
+            stmt = stmt.where(self._scope(model, scope, int(history_book_id),
+                                          False, write=True))
+            if db.execute(stmt.values(payload=payload)).rowcount != 1:
+                db.rollback()
+                raise HTTPException(
+                    409, "这个核对组已撤销或发生变化，请刷新后重选。")
+            db.commit()
+        except HTTPException:
+            db.rollback()
+            raise
+        except DBAPIError:
+            db.rollback()
+            raise
 
     def update(self, name: str, ident: int, values: dict, *, book_id=None) -> dict:
         """更新一行。不能改主键、账套或归属用户。"""

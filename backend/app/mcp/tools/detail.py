@@ -70,7 +70,7 @@ from app.accounting.vouchers import (
 )
 from app.accounting.years import subjects_of
 from app.bankstatement import fundline
-from app.bankstatement.caliber import CASH_SUBJECT_PREFIXES
+from app.bankstatement.caliber import BANK_ACCOUNT_PREFIXES
 from app.core.config import settings
 from app.core.voucher_no import seq_expr
 from app.ledger.engine import display_side
@@ -195,6 +195,8 @@ _DESC_SEARCH = (
     "不会静默返回 0 条。"
     "注意：keyword 只搜凭证号、备注与分录摘要（支持空格多词 AND），**不搜科目名** —— "
     "按科目名找请用 subject_keyword（先按编码/名称解析成科目）；"
+    "**subject_keyword / any_keyword 解析出的科目数不受 mcp_max_subjects 限制**"
+    "（它是内部一条 IN 查询，只有显式 subject_ids 受上限约束）；"
     "拿不准词在科目还是摘要里时，可直接传 any_keyword（同时搜凭证文字与科目名/编码，空格多词 AND）。"
     "min_amount/max_amount 筛的是**单条分录**金额，不是整张凭证合计；要按整张凭证合计反查请用 "
     "voucher_total_min/voucher_total_max；需要同时命中红字负数时传 match_abs_amount=true。"
@@ -1045,6 +1047,7 @@ def _search_vouchers_zero_hints(
     max_amt: Optional[Decimal],
     match_abs_amount: bool,
     status_filter: Optional[str],
+    period_label: str,
 ) -> list[str]:
     """0 命中冷路径的智能指路探测（正常有结果时完全不执行）。"""
     db = tc.db
@@ -1114,7 +1117,7 @@ def _search_vouchers_zero_hints(
                     f"（该账套共 {total_book_periods} 期，超过单次 {max_months} 个月上限，不建议直接 all_years=true）。"
                 )
             hints.append(
-                f"本账套在 {target_years[0]} 年没有命中，但在 {years_txt} 年有匹配凭证；"
+                f"本账套在 {period_label} 没有命中，但在 {years_txt} 年有匹配凭证；"
                 + cross_tip)
 
     # 3) 金额查空（未开绝对值）→ 看红字负数或整张凭证合计是否命中
@@ -1305,7 +1308,8 @@ def search_vouchers(
         json_schema_extra={"enum": [
             "summary", "subject", "period", "counterparty", "direction"]})] = None,
     group_limit: Annotated[int, Field(
-        description="group_by 时最多返回多少组；默认 50，最多 200（服务端上限）。"
+        description=f"group_by 时最多返回多少组；默认 50，最多 "
+                    f"{settings.mcp_max_page_size}（服务端 mcp_max_page_size）。"
                     "group_totals 仍是**全部**分组的合计，不受这个上限影响")] = 50,
     group_page: Annotated[int, Field(
         description="group_by 的分页页号；默认 1")] = 1,
@@ -1495,8 +1499,14 @@ def search_vouchers(
         raise McpBadRequest(
             f"date_from（{d_from.isoformat()}）晚于 date_to"
             f"（{d_to.isoformat()}）")
-    if (d_from is not None and d_from < year_first) or \
-            (d_to is not None and d_to > year_last):
+    # **按目标年度集合判，不按首末年兜住的区间判**：years=[2024, 2026] 时
+    # 2025 落在首末之间，但根本没查 —— 放行会把「没查」当成「没有数据」。
+    target_year_set = set(target_years)
+    out_of_window = (
+        (d_from is not None and d_from.year not in target_year_set)
+        or (d_to is not None and d_to.year not in target_year_set)
+    )
+    if out_of_window:
         req_from = d_from.isoformat() if d_from else "不限"
         req_to = d_to.isoformat() if d_to else "不限"
         scope_label = (
@@ -1505,7 +1515,7 @@ def search_vouchers(
         )
         raise McpBadRequest(
             f"请求区间 {req_from} ~ {req_to} 超出了本次查询的年度窗口 "
-            f"{year_first.isoformat()} ~ {year_last.isoformat()}"
+            f"{'、'.join(str(y) for y in target_years)} 年"
             f"（{scope_label}）：search_vouchers 默认一次只查一个会计年度，"
             "跨年区间会被悄悄夹窄，返回的 0 条会被读成「系统里没有数据」。"
             "请按 year 分段查询（例如 year=2020、2021…），或显式传 years=[...] / all_years=true，"
@@ -1562,11 +1572,15 @@ def search_vouchers(
                 group_total=0, group_page=group_page, group_limit=group_limit)
         from_period = effective_periods[0]
         to_period = effective_periods[-1]
-    if multi_year and len(effective_periods) < (to_period.ord - from_period.ord + 1):
+    if multi_year:
+        # **两条分支用同一把尺**：有缺口的期间条数比 ord 跨度小，
+        # 只数期间条数会让「2020 + 2026」这种跨 84 个月的查询溜过 60 个月上限。
         max_months = max(1, int(settings.mcp_max_range_months))
-        if len(effective_periods) > max_months:
+        span = to_period.ord - from_period.ord + 1
+        if span > max_months or len(effective_periods) > max_months:
             raise McpBadRequest(
-                f"本次跨年查询覆盖 {len(effective_periods)} 个期间，超过单次上限 {max_months} 个月；"
+                f"本次跨年查询覆盖 {span} 个月、{len(effective_periods)} 个期间，"
+                f"超过单次上限 {max_months} 个月；"
                 "请减少 years 数量或配合 date_from/date_to 缩小查询区间。")
     else:
         check_range(from_period, to_period)
@@ -1811,6 +1825,8 @@ def search_vouchers(
                 max_amt=max_amt,
                 match_abs_amount=match_abs_amount,
                 status_filter=status_filter,
+                period_label=(target_period.code if target_period is not None
+                              else str(target_years[0])),
             )
         else:
             # **按 id 反查时最危险的 0：id 属于别的年度。**
@@ -2024,7 +2040,9 @@ def search_vouchers(
                 "items[] 里的凭证清单本身按页截断，要逐张看请翻页。")
 
     coverage = voucher_coverage(
-        db, book_id, year_periods,
+        # **按真正查询的期间统计**：传了 period_code 时只查那一期，
+        # 用整年统计会把「6 月空、同年别处有凭证」说成 FULL。
+        db, book_id, effective_periods,
         # **标签要与真正用的状态过滤一致** —— ``status`` 可以是
         # ``POSTED`` / ``UNPOSTED`` / ``ALL``（``status_filter`` 为
         # ``None`` 表示不限），标签说错等于告诉 agent 「我按已记账口径
@@ -2159,12 +2177,14 @@ def ledger_balance(
     compress: Annotated[Literal["none", "columns", "full"], Field(
         description="返回体压缩档位（默认 **full**）。"
                     "**columns** = 列式：每一列要么是标量（该列所有行相同）、"
-                    "要么是长度=行数的数组，**行数不变、字段不少**，读第 i 行就是 "
-                    "rows.opening[i]；体积实测降到 1/4~1/14。"
+                    "要么是长度=行数的数组，**行数不变、字段不少**。还原时"
+                    "**先看列是标量还是数组**：标量整列广播到每一行，数组取"
+                    "第 i 个元素；行数看 counts.row_count。"
                     "**full** = columns 再加科目级属性表（subject_meta）与连续"
                     "零发生段（zero_period_runs），多一步还原但更好读。"
                     "压缩后 rows / period_rows 为空，数据在 rows_compressed / "
-                    "period_rows_compressed")] = "full",
+                    "period_rows_compressed。本表有行数上限（≤mcp_max_page_size 行 / "
+                    "≤24 期），压缩后体积远低于落盘阈值，始终内联返回")] = "full",
     page: Page = 1,
     # **本工具不传 page_size 时是一次返回整张表**（仍受 mcp_max_page_size
     # 行上限保护）—— 与其它分页工具的「不传按 50」不同。用共用的 PageSize
@@ -2602,7 +2622,10 @@ def ledger_balance(
                     (row["code"], p.ord), (_ZERO, _ZERO))
                 ytd_debit, ytd_credit = _cf_ytd_upto(row["code"], p)
                 is_profit = row.get("category") == "PROFIT"
-                contains_cf = bool(is_profit and (debit or credit))
+                # 与主行同一判据：本期窗口或本年累计里有结转都算 ——
+                # 逐期行的 closing 是累计值，会被更早月份的结转污染。
+                contains_cf = bool(
+                    is_profit and (debit or credit or ytd_debit or ytd_credit))
                 if exclude_carry_forward and is_profit and (
                         debit or credit or ytd_debit or ytd_credit):
                     row = _without_carry_forward(
@@ -2793,6 +2816,11 @@ def ledger_balance(
             m_out_check["scope"] = ("全部末级科目（不受本次任何过滤影响："
                                   "category / code_prefixes / subject_ids / keyword / "
                                   "include_zero）")
+            if m_total > len(m_out_rows):
+                m_notes.append(
+                    f"books[] 里这本账的余额行只内联前 {len(m_out_rows)} 行"
+                    f"（共 {m_total} 行；books[] 没有分页字段）。"
+                    "要逐页取请按 book_id 单独查。")
             m_filtered = _filtered_totals(m_adj, numeric_out)
             m_cov_periods = [p for p in m_periods if p.ord <= m_period.ord]
             m_cov = voucher_coverage(db, m_bid, m_cov_periods, include_unposted=include_unposted)
@@ -2838,7 +2866,9 @@ def ledger_balance(
             # **行数要带出来**：单行时所有列都折叠成标量，
             # 光看 columns 不知道「原来有几行」。
             rows_compressed = {"rows": columnar(out_rows),
-                              "counts": {"row_count": len(out_rows)}}
+                              "counts": {"total_rows": len(out_rows),
+                                         "row_count": len(out_rows),
+                                         "check": True}}
             if period_rows:
                 # **按档位分层**：columns = 只列式（没有还原步骤）；
                 # full = 再加科目表与零发生段。
@@ -2852,8 +2882,9 @@ def ledger_balance(
                 f"compress={compress}：数据在 rows_compressed / "
                 "period_rows_compressed，rows / period_rows 为空。"
                 "**形状是列式** —— 每一列要么是标量（该列所有行相同）、"
-                "要么是长度=行数的数组；**行数不变、字段不少**，读第 i 行就是 "
-                "rows.opening[i]。period_rows_compressed 另带 subject_meta"
+                "要么是长度=行数的数组；**行数不变、字段不少**。还原时先看"
+                "列是标量还是数组：标量整列广播到每一行，数组取第 i 个元素"
+                "（rows_compressed.counts.row_count 是行数）。period_rows_compressed 另带 subject_meta"
                 "（科目级恒定属性，**余额方向 side 会随期变、不在里面**）、"
                 "zero_period_runs（连续零发生期）与 counts（行数守恒核对数："
                 "row_count + zero_months == total_rows）。")
@@ -2906,6 +2937,8 @@ _DESC_MONTHLY = (
     "subject_ids 圈定科目，父科目会自动展开到末级；一次调用就能拼出「其他业务"
     "收入明细」「管理费用明细」「折旧表」这类账表，不必再按科目逐个查明细账、"
     "也不用拿金额去猜凭证。"
+    "**code_prefix 与 subject_ids 至少要给一个**（都不给是参数错误）：本工具"
+    "不按整本账铺开。"
     "**这里给的是本期发生额，不是余额**（行里没有余额列）—— 要期末余额用 "
     "ledger_balance(period_code)。"
     "**默认剔除损益结转凭证**（结转会把损益科目的发生额冲平，统计收入/费用时"
@@ -3331,8 +3364,10 @@ def _redirect_to_shared_card(ctx, card, *, month, page, page_size, order,
             "不是单账套单科目的口径；账面侧另调 get_shared_card_ledger_line，"
             "两侧逐笔比。")
     if ignored_params:
+        scope = (f"本次返回的是这张卡 **{month}** 这个月的流水"
+                 if month else "本次返回的是整张卡已导入的月份")
         note += (f"共享卡按月份查询：你传的 {'、'.join(ignored_params)} 没有用上"
-                 "（已列在 ignored_params 里），本次返回的是整张卡已导入的月份。")
+                 f"（已列在 ignored_params 里），{scope}。")
     result.notes.insert(0, note)
     result.ignored_params = list(ignored_params)
     return result
@@ -3342,8 +3377,9 @@ _DESC_FUND_SOURCES = (
     "列出**指定账套**（book_id 必填）可用的完整银行账户清单：这本账启用中的 1002 末级科目"
     "按单成员卡列出，has_statement=false 表示未导入对账单，不表示没有账户或没有收支。"
     "共享卡条目的 has_statement 是同一个意思（卡上有没有导入过对账单）。"
-    "共享卡只列出「这本账是它的**启用**成员」的卡；卡条目的 members 完整列出**全部启用成员**"
-    "（不裁剪成本账那一条），member_book_count 也按启用成员计；停用成员既不参与命中也不展示。"
+    "共享卡只列出「这本账是它的**启用**成员」的卡；卡条目的 members 列出**本账号有"
+    "账套权限的**启用成员（看不到的成员账套不列，member_book_count 也按它计）；"
+    "停用成员既不参与命中也不展示。"
     "登记在共享卡上的科目只在卡条目的 members 里出现，不再单独列成普通账户。"
     "book_id 没有访问权限时直接报错，不会返回空列表（空列表会被读成「这本账没有资金卡」）。"
     "id 形如 account:账套 id:科目 id（普通账户）或 shared_card:卡 id；"
@@ -3380,7 +3416,7 @@ _DESC_FUND_LINE = (
     "**summary.statements 给出本次窗口覆盖了哪几份对账单**（各自起止日期与贡献笔数）—— "
     "**银行侧数据止于哪天看这里**；某个月份没有对账单，那一段就是没有银行侧数据，"
     "不是「那个月没有收支」。"
-    "本工具不修改任何数据。**返回体形状（键名以这里为准）**：流水行在 `rows[]`，每行主键 `id` 是流水 id；日期字段是 `tx_date` 与 `tx_time`（**不是 `date`**），收支方向是 `direction`（IN/OUT），处理状态是 `status`（OPEN/POSTED/IGNORED/REVIEW），对侧户名是 `counterparty_name`，已关联的凭证是 `matched_voucher_id`，**那张凭证记没记账**是 `matched_voucher_status`"
+    "本工具不修改任何数据。**返回体形状（键名以这里为准）**：流水行在 `rows[]`，每行主键 `id` 是流水 id；日期字段是 `tx_date` 与 `tx_time`（**不是 `date`**），收支方向是 `direction`（IN/OUT），处理状态是 `status`（OPEN/POSTED/IGNORED/REVIEW），对侧户名是 `counterparty_name`，已关联的凭证是 `matched_voucher_id`（**共享卡不输出这组字段**），**那张凭证记没记账**是 `matched_voucher_status`"
     "（行上的 status=POSTED 只说明「已关联」，不等于已记账 —— 两个字段同名异义）。"
     "**format=\"tsv\" 给一张制表符分隔的紧凑表**（数据在 table，rows 为空），"
     "配 fields 裁剪列 —— 明细多时用它，别去点 15 分钟就失效的 artifact 临时链接。"
@@ -3511,47 +3547,13 @@ def get_fund_line(
         from app.mcp.tools.sharedcard import fund_line_of
 
         current_page, size = clamp_page(page), clamp_page_size(page_size)
-        # 顺序与过滤条件直接下推到 sharedcard.service.fund_line，单次构建工作区不再重跑 2~3 遍；
-        # 若单测 monkeypatch 了旧签名 stub，回退到兼容路径。
-        import inspect
-
-        if "order" in inspect.signature(fund_line_of).parameters:
-            payload = fund_line_of(tc, int(card_id), month=month,
-                                   page=current_page, page_size=size, order=order,
-                                   keyword=kw or None, direction=want_dir,
-                                   min_amount=min_amt, max_amount=max_amt)
-            size = int(payload.get("page_size") or size)
-            raw_rows = list(payload.get("rows") or [])
-        else:
-            payload = fund_line_of(tc, int(card_id), month=month,
-                                   page=current_page if order == "asc" else 1,
-                                   page_size=size)
-            size = int(payload.get("page_size") or size)
-            raw_rows = list(payload.get("rows") or [])
-            if order == "desc":
-                total_hint = int(payload.get("total") or 0)
-                if total_hint == 0:
-                    raw_rows = []
-                else:
-                    # 倒序第 current_page 页在正序数组中的区间 [lo, hi)
-                    hi = max(0, total_hint - (current_page - 1) * size)
-                    lo = max(0, hi - size)
-                    if lo >= hi:
-                        raw_rows = []
-                    else:
-                        collected: list[dict] = []
-                        start_p = lo // size + 1
-                        end_p = (hi - 1) // size + 1
-                        for p in range(start_p, end_p + 1):
-                            chunk = payload if p == 1 else fund_line_of(
-                                tc, int(card_id), month=month, page=p, page_size=size)
-                            offset = (p - 1) * size
-                            for idx, r in enumerate(chunk.get("rows") or []):
-                                pos = offset + idx
-                                if lo <= pos < hi:
-                                    collected.append(r)
-                        raw_rows = list(reversed(collected))
-                payload = {**payload, "page": current_page, "page_size": size}
+        # 顺序与过滤条件直接下推到 sharedcard.service.fund_line，单次构建工作区不再重跑数遍。
+        payload = fund_line_of(tc, int(card_id), month=month,
+                               page=current_page, page_size=size, order=order,
+                               keyword=kw or None, direction=want_dir,
+                               min_amount=min_amt, max_amount=max_amt)
+        size = int(payload.get("page_size") or size)
+        raw_rows = list(payload.get("rows") or [])
         card = payload.get("card") or {}
         totals = payload.get("totals") or {}
         chain = payload.get("chain") or {}
@@ -3648,6 +3650,10 @@ def get_fund_line(
     except ValueError as exc:
         raise McpBadRequest("资金卡 id 无效；请从 list_fund_sources 获取") from exc
     require_book(tc, book_id)
+    # **互斥校验放在改道之前**：改道路径同样按月取数，矛盾参数不能在那里被静默接受。
+    if month is not None and (from_date or to_date):
+        raise McpBadRequest(
+            "month 与 from_date / to_date 互斥：传 month 就是取那一个月，别再传日期区间")
     # **这个科目登记在共享卡上，就按整张卡的口径回答**（用户 2026-11-16）：
     # 只查一本账的那一份对账单，会把共用这张卡的其余账套和「卡只有一份
     # 对账单」这件事整个漏掉，AI 于是照着半本账下结论。
@@ -3667,9 +3673,6 @@ def get_fund_line(
     if month is not None:
         # month 对普通账户就是「那一个月的日期区间」的糖 —— 与共享卡同名同义。
         # 之前直接报错：同一个参数在两种卡上语义不同，调用方只能先撞一次错才知道。
-        if from_date or to_date:
-            raise McpBadRequest(
-                "month 与 from_date / to_date 互斥：传 month 就是取那一个月，别再传日期区间")
         m = str(month).strip()
         if len(m) != 7 or m[4] != "-" or not m[:4].isdigit() or not m[5:].isdigit():
             raise McpBadRequest(f"month 要写成 YYYY-MM，收到的是 {month!r}")
@@ -4369,7 +4372,7 @@ def list_fund_sources(ctx: Context, book_id: BookId) -> FundSourceListResult:
     subjects = list(tc.db.scalars(
         select(Subject).where(
             Subject.book_id == book_id,
-            or_(*[Subject.code.startswith(prefix) for prefix in CASH_SUBJECT_PREFIXES]),
+            or_(*[Subject.code.startswith(prefix) for prefix in BANK_ACCOUNT_PREFIXES]),
         ).order_by(Subject.code, Subject.year.desc(), Subject.id.desc())
     ).all())
     # 只投影必要列，不水化大体积的 BankStatement.diagnosis JSONB。

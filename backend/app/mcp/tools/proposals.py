@@ -35,8 +35,9 @@ from pydantic import Field
 from app.mcp.auth import (require_accounting_propose_capability,
                           require_propose_capability)
 from app.mcp.schemas import ProposalResult
-from app.mcp.tools.base import (BookId, add_proposal_tool, current_tool_context,
-                                envelope, mcp_tool, require_book)
+from app.mcp.tools.base import (BookId, add_proposal_tool, add_readonly_tool,
+                                current_tool_context, envelope, mcp_tool,
+                                require_book)
 
 #: 「动作」的三种取值。**这是提案的载荷取值，不是写函数名** ——
 #: 提案领域层按它区分「新增一张」「修改一张」与「删除一张」。
@@ -409,9 +410,11 @@ def register(server) -> None:
     for fn, title in (
         (propose_voucher_changes, "提交凭证修改提案"),
         (propose_accounting_changes, "提交账务变更"),
-        (get_change_proposal, "查提案状态"),
     ):
         add_proposal_tool(server, fn, name=fn.__name__, title=title)
+    # 查提案是纯读（只读提案行、按本人收敛），按只读注解注册。
+    add_readonly_tool(server, get_change_proposal,
+                      name=get_change_proposal.__name__, title="查提案状态")
 
 
 __all__ = ["get_change_proposal", "propose_accounting_changes",

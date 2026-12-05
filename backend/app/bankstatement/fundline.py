@@ -22,7 +22,7 @@ from typing import Any, Optional
 from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
-from app.bankstatement.caliber import CASH_SUBJECT_PREFIXES
+from app.bankstatement.caliber import BANK_ACCOUNT_PREFIXES
 from app.models import BankStatement, BankStatementRow, Subject
 from app.models.bankstatement import PARSE_FAILED, PARSE_PARTIAL
 
@@ -603,7 +603,7 @@ def account_line(db: Session, book_id: int, subject_id: int,
     subject = db.get(Subject, subject_id)
     if subject is None or subject.book_id != book_id:
         raise ValueError("选择的科目不属于本账套")
-    if not subject.code.startswith(CASH_SUBJECT_PREFIXES):
+    if not subject.code.startswith(BANK_ACCOUNT_PREFIXES):
         raise ValueError("资金线只能查询 1002 银行存款账户")
     if not subject.is_leaf:
         raise ValueError("请选择 1002 下的末级银行账户；父科目不能合并成一条资金线")
@@ -689,7 +689,7 @@ def all_issues(db: Session, book_id: int, from_date: Optional[date] = None,
     subjects = db.scalars(select(Subject).where(
         Subject.book_id == book_id,
         Subject.is_leaf.is_(True),
-        or_(*[Subject.code.startswith(prefix) for prefix in CASH_SUBJECT_PREFIXES]),
+        or_(*[Subject.code.startswith(prefix) for prefix in BANK_ACCOUNT_PREFIXES]),
     ).order_by(Subject.code, Subject.year.desc(), Subject.id.desc())).all()
     latest_by_code: dict[str, Subject] = {}
     for subject in subjects:

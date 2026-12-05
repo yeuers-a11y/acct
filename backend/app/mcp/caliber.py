@@ -853,11 +853,22 @@ def decompose_search_clauses(
     return clauses, decomposed
 
 
+def _ilike_literal(value: str) -> str:
+    """ILIKE 的**字面**模式：``%`` / ``_`` / ``\\`` 都是普通字符，不是通配符。
+
+    不转义时 ``query="%"`` 会退化成全表匹配，绕过「拒绝无条件扫全库」的闸门。
+    """
+    return (value.replace("\\", "\\\\")
+            .replace("%", "\\%")
+            .replace("_", "\\_"))
+
+
 def clause_ilike_expr(column, clause: SearchClause):
     """把单个 ``SearchClause`` 编译成 SQLAlchemy ``ILIKE`` 表达式。"""
     if len(clause.variants) == 1:
-        return column.ilike(f"%{clause.variants[0]}%")
-    return or_(*[column.ilike(f"%{v}%") for v in clause.variants])
+        return column.ilike(f"%{_ilike_literal(clause.variants[0])}%", escape="\\")
+    return or_(*[column.ilike(f"%{_ilike_literal(v)}%", escape="\\")
+                 for v in clause.variants])
 
 
 def clause_matches_text(text: str, clause: SearchClause) -> bool:
