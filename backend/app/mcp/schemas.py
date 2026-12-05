@@ -819,6 +819,16 @@ class PeriodBalanceRow(_Row):
     contains_carry_forward: bool = Field(
         default=False,
         description="这一期的发生额里含结转损益分录（损益类科目才会出现）")
+    entries: int = Field(
+        default=0,
+        description="**这一期该科目的分录条数**（真实条数，不是净发生额 —— "
+                    "红字冲销可能净额为零但有分录）。0 = 这期该科目没有分录")
+    zero_activity: bool = Field(
+        default=False,
+        description="**这一期该科目一条分录都没有**（entries==0）。"
+                    "注意：**余额表逐期行里没有分录的期也会出现**"
+                    "（余额与上期相同，因为该期没有业务）—— "
+                    "别把它读成「数据缺失」，也别读成「这期没记账」")
 
 
 class BalanceBook(_Row):
@@ -895,6 +905,27 @@ class LedgerBalanceResult(McpResult):
         default=None,
         description="紧凑表（format=tsv 时才有）：制表符分隔，首行是列名，"
                     "列由 fields 指定；这时 rows 为空，total 仍是全部行数")
+    period_table: Optional[str] = Field(
+        default=None,
+        description="**逐期行的紧凑表**（format=tsv 且 group_by_period=true 时才有，"
+                    "这时 period_rows 为空）：制表符分隔，首行是列名。"
+                    "逐期行是余额表里最占体积的一块，只把余额行进 table 等于没省")
+    rows_compressed: Optional[dict[str, Any]] = Field(
+        default=None,
+        description="**压缩后的余额行**（compress 参数生效时才有，这时 rows 为空）。"
+                    "形状：{rows: {列名: 标量|等长数组}} —— 每一列要么是标量"
+                    "（该列所有行相同），要么是长度=行数的数组；"
+                    "**行数不变、字段不少**，读第 i 行就是 rows.opening[i]")
+    period_rows_compressed: Optional[dict[str, Any]] = Field(
+        default=None,
+        description="**压缩后的逐期行**（compress=full 且 group_by_period=true 时才有，"
+                    "这时 period_rows 为空）。形状：{rows: 列式, subject_meta: "
+                    "{subject_id: {科目级恒定属性}}, zero_period_runs: "
+                    "[{subject_id, from, to, months, zero_activity}], counts: "
+                    "{total_rows, row_count, zero_months, subjects, check}}。"
+                    "**counts.check 是行数守恒核对**（row_count + zero_months "
+                    "== total_rows）；科目级属性从 subject_meta 取，"
+                    "余额方向 side 会随期变、不在科目表里")
     books: Optional[list[BalanceBook]] = Field(
         default=None,
         description="传 book_ids 时的附加账套结果（逐本独立，不做跨账套合计）；单账套调用时不输出")
@@ -903,13 +934,17 @@ class LedgerBalanceResult(McpResult):
     def _omit_empty_period_rows(self, handler):
         """没按期间展开时不输出逐期那一组键；单账套时不输出 books 键。"""
         data = handler(self)
-        if not data.get("period_rows"):
+        if not data.get("period_rows") and not data.get("period_rows_compressed"):
             data.pop("period_rows", None)
             data.pop("period_total", None)
             if not data.get("group_by_period"):
                 data.pop("group_by_period", None)
         if data.get("table") is None:
             data.pop("table", None)
+        # **压缩块与紧凑表块**：没有就整个键省掉，别留一堆 null。
+        for key in ("period_table", "rows_compressed", "period_rows_compressed"):
+            if data.get(key) is None:
+                data.pop(key, None)
         if data.get("from_period") is None:
             data.pop("from_period", None)
         if data.get("books") is None:
@@ -2113,6 +2148,12 @@ class LedgerPeriodRow(_Row):
     credit: str = Field(description="本期贷方发生额（元）")
     closing: str = Field(description="期末余额（元，带符号：借正贷负）")
     count: int = Field(default=0, description="本期分录笔数")
+    zero_activity: bool = Field(
+        default=False,
+        description="**这一期该科目一条分录都没有**（判据是真实分录条数 count==0，"
+                    "不是净发生额 —— 红字冲销可能净额为零但有分录）。"
+                    "true 说明「这期没有业务」，**不等于**「这期没记账」—— "
+                    "期数够不够要看 list_periods")
 
 
 class AccountLedgerRow(SharedCardLedgerRow):
@@ -2182,8 +2223,18 @@ class AccountLedgerLineResult(McpResult):
         description="查询区间内原有的总期间数（仅当 periods 被精简或省略时输出）")
     periods: list[LedgerPeriodRow] = Field(
         default_factory=list,
-        description="逐期的 {month, opening, debit, credit, closing, count}；"
-                    "金额**带符号**（借正贷负）；按 periods_mode 精简或省略")
+        description="逐期的 {month, opening, debit, credit, closing, count, "
+                    "zero_activity}；金额**带符号**（借正贷负）；"
+                    "按 periods_mode 精简或省略")
+    rows_compressed: Optional[dict[str, Any]] = Field(
+        default=None,
+        description="**压缩后的分录行**（compress 参数生效时才有，这时 rows 为空）。"
+                    "形状：{rows: {列名: 标量|等长数组}} —— 行数不变、字段不少")
+    periods_compressed: Optional[dict[str, Any]] = Field(
+        default=None,
+        description="**压缩后的逐期行**（compress=full 且 periods_mode 生效时才有，"
+                    "这时 periods 为空）。形状同 rows_compressed，另带 counts "
+                    "（行数守恒核对数）")
     summary: dict[str, Any] = Field(
         default_factory=dict,
         description="全范围合计 {opening, debit, credit, closing, entry_count}（始终为该科目全口径，不随 keyword 缩窄）")
@@ -2210,7 +2261,8 @@ class AccountLedgerLineResult(McpResult):
     @model_serializer(mode="wrap")
     def _omit_empty_and_project_rows(self, handler):
         data = handler(self)
-        for key in ("filtered_summary", "table", "periods_total"):
+        for key in ("filtered_summary", "table", "periods_total",
+                     "rows_compressed", "periods_compressed"):
             if data.get(key) is None:
                 data.pop(key, None)
         if self.selected_fields and isinstance(data.get("rows"), list):

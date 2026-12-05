@@ -71,6 +71,9 @@ def test_逐笔行带符号余额且与余额表期末逐分相同(db, book, sub
     assert out["periods"] == [{
         "month": "2026-03", "opening": "0.00", "debit": "1000.00",
         "credit": "300.00", "closing": "700.00", "count": 2,
+        # **zero_activity**：这一期该科目有没有分录（判据是真实条数）——
+        # 这期有 2 笔，所以是 False。
+        "zero_activity": False,
     }]
     assert out["summary"]["closing"] == "700.00"
     assert out["summary"]["entry_count"] == 2

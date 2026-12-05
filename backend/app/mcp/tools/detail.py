@@ -110,6 +110,7 @@ from app.mcp.caliber import (
     split_keywords_with_overflow,
     subject_dict,
 )
+from app.mcp.compress import columnar, compress_rows
 from app.mcp.coverage import coverage_note, voucher_coverage
 from app.mcp.errors import (
     McpBadRequest,
@@ -275,7 +276,7 @@ _DESC_BALANCE = (
     "支持 code_prefixes 一次查多个编码前缀（如 ['1001','1002','1012'] 一次查全货币资金，"
     "或 ['1122','1221','2202','2241'] 一次查往来余额）；"
     "传 book_ids 可一次看**多本账**（需传共同 period_code，拒收账套内 period_id / subject_ids），"
-    "结果逐本放在 books[] 里，顶层仍属于锚点 book_id，**不提供跨账套合计**。**返回体形状（键名以这里为准）**：余额行在 `rows[]`，每行主键 `subject_id` 是科目 id；行上的字段是 subject_id / code / name（别名 subject_code / subject_name）/ path / category / direction / opening_side / opening / **period_debit** / **period_credit** / ytd_debit / ytd_credit / closing / side / included_in_totals / contains_carry_forward —— **没有 debit / credit 这两个字段**（本期发生额叫 period_debit / period_credit）；`check` 里的合计**恒按全部末级科目算**，不受本次过滤影响（check.scope 写着这一点）—— 别把合计读成「本次查到的合计」，那个数在顶层 `filtered` 里；`group_by_period=true` 时逐期行在 `period_rows[]`。**余额表是「科目级」口径**：同一个末级科目里混着多个租户时（换租户共用科目），余额是**全体**的 —— 问「某个人还欠多少」要用 get_account_ledger_line 传 keyword 按摘要拆户，直接读余额表会把别人的钱算进去。"
+    "结果逐本放在 books[] 里，顶层仍属于锚点 book_id，**不提供跨账套合计**。**返回体形状（键名以这里为准）**：余额行在 `rows[]`，每行主键 `subject_id` 是科目 id；行上的字段是 subject_id / code / name（别名 subject_code / subject_name）/ path / category / direction / opening_side / opening / **period_debit** / **period_credit** / ytd_debit / ytd_credit / closing / side / included_in_totals / contains_carry_forward —— **没有 debit / credit 这两个字段**（本期发生额叫 period_debit / period_credit）；`check` 里的合计**恒按全部末级科目算**，不受本次过滤影响（check.scope 写着这一点）—— 别把合计读成「本次查到的合计」，那个数在顶层 `filtered` 里；`group_by_period=true` 时逐期行在 `period_rows[]`（每行带 `entries` 该期该科目的**分录条数**与 `zero_activity` 该期有没有分录 —— **挂着余额的科目零发生期照样出现**（余额与上期相同，因为该期没有业务）；`entries=0` 才是「这期没业务」，且**不等于**「这期没记账」）。**余额表是「科目级」口径**：同一个末级科目里混着多个租户时（换租户共用科目），余额是**全体**的 —— 问「某个人还欠多少」要用 get_account_ledger_line 传 keyword 按摘要拆户，直接读余额表会把别人的钱算进去。"
     "**opening 不是年初余额**：它是**本次查询区间第一期的期初**（= 上一期期末）—— "
     "查 2026-12 拿到的是 2026-11 月末的数；要年初到现在的发生额看 ytd_debit / ytd_credit。"
     "**父科目行（included_in_totals=false）是它下面末级科目的和** —— "
@@ -284,6 +285,13 @@ _DESC_BALANCE = (
     "include_unposted 与 render_report 取同一个值 —— 这时余额表的 ytd_credit/ytd_debit 与利润表的「本年累计」是**同一口径**，可以直接比。"
     "返回体形状：rows[] 是余额行（顶层），试算合计在 check，逐期行在 period_rows"
     "（group_by_period=true 时）；分页看 paging.page_size_effective / returned。"
+    "**压缩（compress 参数）**：none（默认）行为完全不变；columns = **列式**"
+    "（每一列要么是标量（该列所有行相同）、要么是长度=行数的数组；"
+    "**行数不变、字段不少**，读第 i 行就是 rows.opening[i]），体积实测降到 1/4~1/14；"
+    "full 再加科目级属性表（subject_meta）与连续零发生段（zero_period_runs）。"
+    "压缩后 rows / period_rows 为空，数据在 rows_compressed / period_rows_compressed，"
+    "counts 里有行数守恒核对数（row_count + zero_months == total_rows）。"
+    "**format=tsv 时逐期行在 period_table** —— 逐期行是最占体积的一块，别只把余额行进表。"
 )
 
 
@@ -2055,6 +2063,42 @@ def search_vouchers(
 # --------------------------------------------------------------------- 科目余额表
 
 
+def _period_entry_counts(db, book_id: int, window_periods, include_unposted: bool,
+                          subjects_by_year: dict) -> dict[tuple[str, str], int]:
+    """窗口内每个 (期间, 科目) 的**真实分录条数**。
+
+    **为什么不用净发生额判「零发生」。** 红字冲销可能让某期的借贷净额为零，
+    但那期**是有分录的** —— 用 ``debit == 0 and credit == 0`` 判，会把它
+    错标成「这期没有业务」。所以判据取真实条数。
+
+    键是 **(期间编码, 科目编码)**：科目 id 是**年度专属**的（同一编码跨年是
+    两个 id），用编码才跨年稳定。
+    """
+    if not window_periods:
+        return {}
+    id_to_code: dict[int, str] = {}
+    for subs in subjects_by_year.values():
+        for s in subs:
+            id_to_code[int(s.id)] = s.code
+    conds = [Voucher.period_id.in_([int(p.id) for p in window_periods])]
+    if not include_unposted:
+        conds.append(Voucher.status == "POSTED")
+    stmt = (
+        select(Voucher.period_id, Entry.subject_id, func.count(Entry.id))
+        .join(Voucher, Voucher.id == Entry.voucher_id)
+        .where(*conds)
+        .group_by(Voucher.period_id, Entry.subject_id)
+    )
+    period_by_id = {int(p.id): p.code for p in window_periods}
+    out: dict[tuple[str, str], int] = {}
+    for pid, sid, n in db.execute(stmt).all():
+        code = id_to_code.get(int(sid))
+        if code is None:
+            continue
+        out[(period_by_id.get(int(pid), ""), code)] = int(n)
+    return out
+
+
 @mcp_tool(name="ledger_balance", description=_DESC_BALANCE)
 def ledger_balance(
     ctx: Context,
@@ -2110,6 +2154,15 @@ def ledger_balance(
         description="要不要按期间展开：true 时 period_rows 给出窗口内每一期的"
                     "期初/借方/贷方/期末（回答「这个科目每个月进出多少」"
                     "不用再按 12 次单期查询拼）")] = False,
+    compress: Annotated[Literal["none", "columns", "full"], Field(
+        description="返回体压缩档位（默认 none = 行为完全不变）。"
+                    "**columns** = 列式：每一列要么是标量（该列所有行相同）、"
+                    "要么是长度=行数的数组，**行数不变、字段不少**，读第 i 行就是 "
+                    "rows.opening[i]；体积实测降到 1/4~1/14。"
+                    "**full** = columns 再加科目级属性表（subject_meta）与连续"
+                    "零发生段（zero_period_runs），多一步还原但更好读。"
+                    "压缩后 rows / period_rows 为空，数据在 rows_compressed / "
+                    "period_rows_compressed")] = "none",
     page: Page = 1,
     # **本工具不传 page_size 时是一次返回整张表**（仍受 mcp_max_page_size
     # 行上限保护）—— 与其它分页工具的「不传按 50」不同。用共用的 PageSize
@@ -2583,12 +2636,26 @@ def ledger_balance(
                     "contains_carry_forward": contains_cf,
                 })
         period_total = len(period_rows)
+        # **每期每科目的真实分录条数**：零发生期要能分辨「没有分录」和
+        # 「有发生额但净额为零」—— 红字冲销可能净额为零但有分录，
+        # 所以判据是**真实条数**，不是净发生额。
+        entry_counts = _period_entry_counts(
+            db, book_id, window_periods, include_unposted, subjects_by_year)
+        for row in period_rows:
+            n = entry_counts.get((row["period_code"], row["code"]), 0)
+            row["entries"] = n
+            row["zero_activity"] = (n == 0)
         notes.append(
             f"group_by_period=true：period_rows 给出 {window_periods[0].code} ~ "
-            f"{window_periods[-1].code} 里**有发生额**的每一期的期初/借方/贷方/期末"
-            "（余额带符号：借正贷负），每一期都与单独查那一期一致；"
-            "**该科目没有分录的期间整期不出现** —— 那期不是「数据缺失」，"
-            "是真的没有发生额。")
+            f"{window_periods[-1].code} 里**每一期**的期初/借方/贷方/期末"
+            "（余额带符号：借正贷负），每一期都与单独查那一期一致。"
+            "**period_rows 里出现的每一期都是该期有数的**（include_zero=false 时，"
+            "期初/借方/贷方/期末全为 0 的期不出现）；"
+            "**挂着余额的科目（押金、应收应付等）零发生期照样出现** —— "
+            "余额与上期相同，因为该期没有业务；用行上的 `entries`"
+            "（该期该科目的分录条数，0 = 这期没分录）与 `zero_activity` 分辨；"
+            "那不是「数据缺失」，也**不等于**「这期没记账」"
+            "（期数够不够看 list_periods）。")
         if from_period is None:
             notes.append(
                 f"未指定 from_period_code，本次逐期覆盖该年度首期至 "
@@ -2752,6 +2819,59 @@ def ledger_balance(
             "看当月数用 period_debit / period_credit，看本年累计用 ytd_debit / ytd_credit；"
             "要剔除结转请传 exclude_carry_forward=true。")
 
+    # ----------------------------------------------------------------- 压缩
+    #
+    # **返回体压缩**（compress 参数）：把「同形数组」压成列式 ——
+    # 为什么不做 zip 式压缩，实测数据见 app/mcp/compress.py 的模块说明。
+    #
+    # **压缩后 rows / period_rows 为空**，数据在 *_compressed 里 ——
+    # 与 format=tsv 的范式一致（数据在 table、rows 为空）。
+    rows_compressed = None
+    period_rows_compressed = None
+    if compress != "none":
+        if fmt == "tsv":
+            notes.append(
+                "format=tsv 时压缩不生效（表已经是列式文本）—— 两者别一起传。")
+        else:
+            rows_compressed = {"rows": columnar(out_rows)}
+            if period_rows:
+                # **按档位分层**：columns = 只列式（没有还原步骤）；
+                # full = 再加科目表与零发生段。
+                period_rows_compressed = compress_rows(
+                    period_rows,
+                    mode=compress,
+                    subject_key="subject_id",
+                    period_key="period_code",
+                    amount_keys=("debit", "credit"))
+            notes.append(
+                f"compress={compress}：数据在 rows_compressed / "
+                "period_rows_compressed，rows / period_rows 为空。"
+                "**形状是列式** —— 每一列要么是标量（该列所有行相同）、"
+                "要么是长度=行数的数组；**行数不变、字段不少**，读第 i 行就是 "
+                "rows.opening[i]。period_rows_compressed 另带 subject_meta"
+                "（科目级恒定属性，**余额方向 side 会随期变、不在里面**）、"
+                "zero_period_runs（连续零发生期）与 counts（行数守恒核对数："
+                "row_count + zero_months == total_rows）。")
+            out_rows = []
+            period_rows = []
+
+    # **TSV 的逐期表**：逐期行是余额表里最占体积的一块（12 期 × N 科目），
+    # 只把余额行进 table、逐期行留在 JSON 里等于没省 —— 单独给一张表。
+    period_table = None
+    if fmt == "tsv" and period_rows:
+        pcols = ["period_code", "code", "name", "opening", "debit", "credit",
+                 "closing", "side", "entries"]
+        plines = ["\t".join(pcols)]
+        for row in period_rows:
+            plines.append("\t".join(
+                str(row.get(name) if row.get(name) is not None else "")
+                .replace("\t", " ").replace("\n", " ") for name in pcols))
+        period_table = "\n".join(plines)
+        notes.append(
+            f"format=tsv：逐期行在 period_table（列 {','.join(pcols)}）—— "
+            "period_rows 为空。")
+        period_rows = []
+
     return envelope(LedgerBalanceResult,
         caliber="ledger", notes=notes, book_id=book_id, year=period.year,
         carry_forward_excluded=exclude_carry_forward,
@@ -2766,7 +2886,10 @@ def ledger_balance(
         rows=out_rows, check=out_check, filtered=filtered_block,
         totals_scope="leaf", coverage=coverage,
         group_by_period=group_by_period, period_rows=period_rows,
-        period_total=period_total, table=table, books=extra_results)
+        period_total=period_total, table=table, books=extra_results,
+        rows_compressed=rows_compressed,
+        period_rows_compressed=period_rows_compressed,
+        period_table=period_table)
 
 
 # --------------------------------------------------------------------- 月度明细
@@ -3702,12 +3825,16 @@ _DESC_ACCOUNT_LEDGER = (
     "periods_mode 控制逐期汇总（periods）输出：默认 auto（拆户传 keyword 时自动为 none 避免全口径空月噪音，"
     "不传 keyword 时为 nonempty 只输出有发生额的期间）；要看含零发生月的完整逐月序列可显式传 periods_mode=\"full\"。"
     "支持 format=\"tsv\" 与 fields 裁剪返回列（与 ledger_balance 一致），大幅压缩大明细响应体积。"
+    "**compress 参数**再把返回体压成**列式**（columns）：每一列要么是标量（该列所有行相同）、"
+    "要么是长度=行数的数组，**行数不变、字段不少**，读第 i 行就是 rows.amount[i]；"
+    "full 档再加连续零发生段（zero_period_runs）。压缩后 rows / periods 为空，"
+    "数据在 rows_compressed / periods_compressed。"
     "行上的 `posted` 与 `voucher_status` 说的是**同一件事**（那张凭证记没记账）："
     "posted=false ⇔ voucher_status=UNPOSTED（未记账），它们不是两个维度，别当成两回事。"
     "传 include_counterparty=true 时，每行附带对侧科目与 counterparty_cash，一步确认是否实际收付款。"
     "book_balance 带符号（借正贷负）。行上的 reconciled 表示这一笔**是否在有效的"
     "人工核对组里** —— 普通账户没有人工核对组，所以恒为 false，不能读成「从未核对」，"
-    "也与两侧余额是否相等、凭证是否记账无关。只读。**返回体形状（键名以这里为准）**：账面分录在 `rows[]`，每行主键 `id` 是分录 id；逐期汇总在 `periods[]`。**损益科目的 periods[] 含结转**：收入科目每期有一条收入分录和一条「期间损益结转」分录，所以 debit 与 credit 都是同一个数（如 1,667 / 1,667）—— 那是**结转前后各记一次**，不是两笔收入。要「当月收入」请用 monthly_detail（默认剔除结转）。"
+    "也与两侧余额是否相等、凭证是否记账无关。只读。**返回体形状（键名以这里为准）**：账面分录在 `rows[]`，每行主键 `id` 是分录 id；逐期汇总在 `periods[]`（每行带 `count` 该期分录条数与 `zero_activity` 该期有没有分录 —— 判据是**真实条数**，红字冲销可能净额为零但有分录）。**损益科目的 periods[] 含结转**：收入科目每期有一条收入分录和一条「期间损益结转」分录，所以 debit 与 credit 都是同一个数（如 1,667 / 1,667）—— 那是**结转前后各记一次**，不是两笔收入。要「当月收入」请用 monthly_detail（默认剔除结转）。"
 )
 
 _ACCOUNT_LEDGER_ROW_FIELDS = frozenset({
@@ -3768,6 +3895,14 @@ def get_account_ledger_line(
         json_schema_extra={"enum": ["asc", "desc"]})] = "asc",
     page: Page = 1,
     page_size: PageSize = None,
+    compress: Annotated[Literal["none", "columns", "full"], Field(
+        description="返回体压缩档位（默认 none = 行为完全不变）。"
+                    "**columns** = 列式：每一列要么是标量（该列所有行相同）、"
+                    "要么是长度=行数的数组，**行数不变、字段不少**，读第 i 行就是 "
+                    "rows.amount[i]；体积实测降到 1/4~1/14。"
+                    "**full** = columns 再加连续零发生段（zero_period_runs），"
+                    "多一步还原但更好读。压缩后 rows / periods 为空，数据在 "
+                    "rows_compressed / periods_compressed")] = "none",
 ) -> AccountLedgerLineResult:
     """读取末级科目的账面逐笔明细账/资金线。"""
     order = check_enum(order, ("asc", "desc"), "order")
@@ -3918,6 +4053,10 @@ def get_account_ledger_line(
             "credit": money_str(row.get("credit")),
             "closing": money_str(closing),
             "count": counts.get(month, 0),
+            # **这一期该科目有没有分录**（判据是真实条数，不是净发生额 ——
+            # 红字冲销可能净额为零但有分录）。zero_activity=true 说明
+            # 「这期没有业务」，**不等于**「这期没记账」。
+            "zero_activity": counts.get(month, 0) == 0,
         })
         month_opening = closing
     summary = {
@@ -4118,6 +4257,43 @@ def get_account_ledger_line(
         notes.append(
             f"format=tsv 的列：{','.join(columns)}（数据在 table，rows 为空）。")
 
+    # ----------------------------------------------------------------- 压缩
+    #
+    # **返回体压缩**（compress 参数）：把「同形数组」压成列式 ——
+    # 为什么不做 zip 式压缩，实测数据见 app/mcp/compress.py 的模块说明。
+    #
+    # **压缩后 rows / periods 为空**，数据在 *_compressed 里 ——
+    # 与 format=tsv 的范式一致（数据在 table、rows 为空）。
+    rows_compressed = None
+    periods_compressed = None
+    if compress != "none":
+        if fmt == "tsv":
+            notes.append(
+                "format=tsv 时压缩不生效（表已经是列式文本）—— 两者别一起传。")
+        else:
+            # **fields 投影要在压缩之前做** —— 压缩后 rows 不是数组了，
+            # 出参里的投影逻辑不会生效，列得在这里先裁掉。
+            src_rows = rows
+            if selected_fields is not None:
+                src_rows = [{k: r.get(k) for k in selected_fields} for r in rows]
+            rows_compressed = {"rows": columnar(src_rows)}
+            if periods_out:
+                periods_compressed = compress_rows(
+                    periods_out,
+                    mode=compress,
+                    subject_key="subject_id",
+                    period_key="month",
+                    amount_keys=("debit", "credit"))
+            notes.append(
+                f"compress={compress}：数据在 rows_compressed / periods_compressed，"
+                "rows / periods 为空。**形状是列式** —— 每一列要么是标量"
+                "（该列所有行相同）、要么是长度=行数的数组；**行数不变、字段不少**，"
+                "读第 i 行就是 rows.amount[i]。periods_compressed 另带 "
+                "zero_period_runs（连续零发生期）与 counts（行数守恒核对数："
+                "row_count + zero_months == total_rows）。")
+            rows = []
+            periods_out = []
+
     tc.count(total)
     if total == 0:
         notes.append("这个范围内没有匹配的账面分录。" if kw_tokens else "这个范围内没有账面分录。")
@@ -4159,6 +4335,8 @@ def get_account_ledger_line(
         periods_mode=effective_periods_mode,
         periods_total=periods_total,
         periods=periods_out,
+        rows_compressed=rows_compressed,
+        periods_compressed=periods_compressed,
         summary=summary,
         filtered_summary=filtered_summary,
         rows=rows,

@@ -27,8 +27,11 @@
    ``incomplete_periods`` 与 ``yoy.comparable_period``（可比区间截到哪个月）；
 8. **「这个月主营业务收入多少」要自己把小计加起来**（``monthly_detail``）：现在给
    父级小计行（``is_subtotal=true``）；
-9. **余额表区间说明写着「每一期」**（``ledger_balance``）：零发生期整期不出现，
-   说明改成「有发生额的每一期」。
+9. **余额表区间说明写着「每一期」**（``ledger_balance``）：改成按实际行为说
+   「每一期」，并给出「零发生期照样出现、用 entries/zero_activity 分辨」的判据。
+   （原说明写的「没有分录的期间整期不出现」是**假话** —— 过滤条件是
+   「期初/期末/发生额有没有非零」，挂着余额的科目零发生期照样出现；
+   第 5 轮之后复核时更正，用例也一并改成断言真实行为。）
 """
 from __future__ import annotations
 
@@ -245,12 +248,25 @@ def test_月度明细给出父级小计(db, book, make_voucher, principal):
 # --------------------------------------------------------------------- 8. 区间说明
 
 
-def test_余额表区间说明零发生期不出现(db, book, make_voucher, principal):
-    """说明写着「每一期」，实际零发生期整期不出现 —— 措辞要一致。"""
+def test_余额表逐期说明说的是真话(db, book, make_voucher, principal):
+    """逐期行的说明必须与实际行为一致。
+
+    这条用例原来断言「没有分录的期间整期不出现」—— **那句话是假的**：
+    过滤条件是「期初/期末/发生额有没有非零」，所以**挂着余额**的科目
+    （押金、应收应付）零发生期照样整期出现（实测押金科目 12 行全在，
+    数据逐字相同）。照那句说明，调用方会把「这一行出现了」读成「这期有业务」。
+
+    现在改成断言真实行为与真实判据（``entries`` / ``zero_activity``）。
+    """
     make_voucher("2026-03-08", dr=[("5001", "100.00", "收入")],
                  cr=[("1002", "100.00", "收款")], posted=True)
     out = call_tool("ledger_balance", principal, book_id=book.id,
                     from_period_code="2026-01", code_prefix="5001",
                     group_by_period=True)
-    assert any("没有分录的期间整期不出现" in note for note in out["notes"]), \
-        out["notes"]
+    notes = out["notes"]
+    # **不再说「整期不出现」** —— 那对挂着余额的科目是假话。
+    assert not any("整期不出现" in note for note in notes), notes
+    # 改说「零发生期照样出现」，并给出判据。
+    assert any("零发生期照样出现" in note for note in notes), notes
+    assert any("entries" in note and "zero_activity" in note
+               for note in notes), notes
