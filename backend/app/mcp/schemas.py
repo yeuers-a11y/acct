@@ -208,7 +208,14 @@ class YearProgress(_Row):
     total: int = Field(description="该年的会计期间总数")
     closed: int = Field(description="已结账的期间数")
     vouchers: int = Field(description="该年的凭证数")
-    carried: bool = Field(description="该年是否已全部结完（损益已结转）")
+    carried: bool = Field(
+        description="该年是否已全部结完（**每一期都已结账**）。"
+                    "与期间级的 has_carry_forward「这一期有没有损益结转凭证」"
+                    "**不是一回事** —— 名字像、意思相反，别互相套用")
+    year_fully_closed: bool = Field(
+        default=False,
+        description="与 carried 同一个值（别名：名字里点明是「全年都结账了」，"
+                    "免得被读成「做没做结转」）")
     posted_vouchers: int = Field(
         default=0, description="该年的**已记账**凭证数（vouchers − 这个数 = 未记账）")
     unposted_vouchers: int = Field(
@@ -251,6 +258,10 @@ class BookSummary(_Row):
         default=None, description="当前在记的那一年度（**不是**服务器日历年）")
     year_count: int = Field(default=0, description="有会计期间的年度数")
     years: list[YearProgress] = Field(default_factory=list, description="各年度的结账进度；list_books(brief=true) 时为空数组，改看 current_year / year_count")
+    current_year_progress: Optional[YearProgress] = Field(
+        default=None,
+        description="**当前在记那一年的结账/记账进度**（brief 模式也带着这一条 —— "
+                    "摘要模式省掉的是逐年明细，不是「记到哪一步」这件事本身）")
     init: Optional[BookInit] = Field(default=None, description="初始化进度")
 
 
@@ -283,6 +294,11 @@ class PeriodRow(_Row):
     unposted: int = Field(description="其中未记账的")
     has_carry_forward: bool = Field(
         default=False, description="该期有没有损益结转凭证（结转凭证会影响多个工具的取数口径，见 notes）")
+    carry_forward_vouchers: int = Field(
+        default=0,
+        description="该期**损益结转凭证的张数**（从 vouchers 里单列出来的）。"
+                    "结转凭证不是业务单据 —— 「还差多少张要过账」用它扣掉，"
+                    "才是真正要人工复核的业务工作量")
 
 
 class ListPeriodsResult(McpResult):
@@ -414,10 +430,56 @@ class CashSubject(_Row):
     active: bool = Field(default=True, description="是否启用")
 
 
+class PostingProgress(_Row):
+    """这个账套「记到哪一步」的进度视图。
+
+    **为什么要单列一块。** 「这本的账记到哪一步了」这个问题横跨三个工具：
+    ``list_books`` 有年度级张数但没有结账水位，``accounting_context`` 有
+    结账水位但没有逐期张数，``list_periods`` 有逐期明细但没有汇总 ——
+    调用方只能三处拼。实测「优雅」那本账连续 18 期没结账，这个事实从
+    **任何一个字段都读不出来**，只能自己一期期数。
+    """
+
+    unposted_vouchers: int = Field(
+        default=0, description="**全部年度**未记账凭证张数（含往年欠账）")
+    unposted_by_year: list[ContextYear] = Field(
+        default_factory=list,
+        description="按年度的进度（每年一行，字段与 years[] 相同）")
+    periods_total: int = Field(default=0, description="当前年度的会计期间总数")
+    periods_closed: int = Field(default=0, description="当前年度已结账的期间数")
+    periods_open: int = Field(default=0, description="当前年度**未结账**的期间数")
+    unclosed_streak: int = Field(
+        default=0,
+        description="**连续未结账的期间数**（从最近一期已结账期间之后一路数到现在）。"
+                    "结账水位与「欠了多少张」是两个维度：只看得张数会漏掉"
+                    "「一张没记、但 18 期没封账」这种情形")
+    unclosed_since: Optional[str] = Field(
+        default=None, description="连续未结账的第一期（YYYY-MM）；一都没结过时为 null")
+    last_posted_date: Optional[str] = Field(
+        default=None,
+        description="**最后一张已记账凭证的日期**（YYYY-MM-DD）。"
+                    "「今年每个月卖了多少」答到哪个月，看它比看日历准 —— "
+                    "日历是 12 月，账可能只记到 10 月")
+    last_posted_period: Optional[str] = Field(
+        default=None, description="最后一张已记账凭证所在的期间（YYYY-MM）")
+    last_voucher_date: Optional[str] = Field(
+        default=None,
+        description="**最后一张凭证的日期**（含未记账，YYYY-MM-DD）。"
+                    "与 last_posted_date 一起看：两个日期一样 = 单据都过了账；"
+                    "last_voucher_date 更晚 = 单据进了但还没过账")
+    last_voucher_period: Optional[str] = Field(
+        default=None, description="最后一张凭证（含未记账）所在的期间（YYYY-MM）")
+
+
 class AccountingContextResult(McpResult):
     """``accounting_context`` 的出参：这个账套现在是什么情况。"""
 
     book: BookBrief = Field(description="账套信息")
+    posting_progress: Optional[PostingProgress] = Field(
+        default=None,
+        description="**记账进度视图**：还欠多少张凭证、多少期没结账、"
+                    "连续未结账多久、账记到哪天了。问「记到哪一步了」"
+                    "看这一块就够，不必再去 list_periods 逐期数")
     years: list[ContextYear] = Field(default_factory=list, description="有科目表的年度")
     current_accounting_year: int = Field(description="当前在记的那一年度（**不是**服务器日历年）")
     current_period: Optional[ContextPeriod] = Field(
@@ -854,14 +916,21 @@ class MonthlySubjectTotal(_Row):
     翻页自己加总（122 条分录翻 3 页手加，错没人兜底）。
     """
 
-    subject_id: int = Field(description="科目 id")
-    subject_code: str = Field(description="科目编码")
+    subject_id: int = Field(description="科目 id（小计行的 subject_id 为 0）")
+    subject_code: str = Field(description="科目编码（小计行是父级编码）")
     subject_name: str = Field(description="科目名")
     entries: int = Field(default=0, description="该科目的命中分录条数")
     debit: Union[str, float] = Field(
         description="借方合计（贷方分录为 0；红字为负数）")
     credit: Union[str, float] = Field(
         description="贷方合计（借方分录为 0；红字为负数）")
+    is_subtotal: bool = Field(
+        default=False,
+        description="True 表示这是**父级科目的小计**（本期末级科目按父级归拢后的合计），"
+                    "False 表示这是一个末级科目自己的合计")
+    level: int = Field(
+        default=1,
+        description="科目级次：末级科目按它在科目表里的层级填；小计行填父级的层级")
 
 
 class MonthlyDetailResult(McpResult):
@@ -882,7 +951,10 @@ class MonthlyDetailResult(McpResult):
     subject_totals: list[MonthlySubjectTotal] = Field(
         default_factory=list,
         description="**逐科目合计**（覆盖全部命中分录，不受分页影响）。"
-                    "明细表自带合计行，不用自己翻页加总")
+                    "明细表自带合计行，不用自己翻页加总；"
+                    "**含父级科目的小计行**（is_subtotal=true）—— "
+                    "「主营业务收入这个月多少」直接读小计行，"
+                    "别把末级行与小计行再一起加（同一笔钱会数两遍）")
     total: int = Field(default=0, description="命中分录条数（不是本页条数）")
     page: int = Field(default=1, description="当前页号")
     page_size: int = Field(
@@ -1138,11 +1210,17 @@ class TrendYoy(_Row):
         default=None, description="上年净额（同比区间）")
     net_delta: Optional[str] = Field(
         default=None, description="净额同比绝对差额（本年 − 上年）")
+    comparable_period: Optional[str] = Field(
+        default=None,
+        description="**可比区间建议**：本年最后一个「账已记满」的期间（YYYY-MM）。"
+                    "期末还有未记账凭证时，同比区间往往含没记完的月份，"
+                    "照它报会把「还没记」说成「经营下滑」")
 
     @model_serializer(mode="wrap")
     def _omit_unset_deltas(self, handler):
         data = handler(self)
-        for key in ("income_delta", "expense_delta", "net_current", "net_previous", "net_delta"):
+        for key in ("income_delta", "expense_delta", "net_current", "net_previous",
+                    "net_delta", "comparable_period"):
             if data.get(key) is None:
                 data.pop(key, None)
         return data
@@ -1173,10 +1251,23 @@ class TrendBook(_Row):
         default=None, description="这本账自己的同比（判据与锚点账套完全一样）")
     yoy_basis: Optional[str] = Field(
         default=None, description="这本账同比比较的两段区间")
+    incomplete_periods: list[TrendIncompletePeriod] = Field(
+        default_factory=list,
+        description="**这本账里账还没记完的期间**（还压着未记账凭证的期）")
     notes: list[str] = Field(
         default_factory=list, description="**只对这本账有效**的口径说明")
     error: Optional[dict[str, Any]] = Field(
         default=None, description="status 不是 OK 时的 {code, message}")
+
+
+class TrendIncompletePeriod(_Row):
+    """一个**还没记完**的期间。"""
+
+    period: str = Field(description="期间（YYYY-MM）")
+    vouchers: int = Field(default=0, description="该期凭证总数")
+    posted: int = Field(default=0, description="其中已记账的")
+    unposted: int = Field(default=0, description="其中未记账的（>0 即没记完）")
+    locked: bool = Field(default=False, description="是否已结账")
 
 
 class IncomeExpenseTrendResult(McpResult):
@@ -1205,6 +1296,11 @@ class IncomeExpenseTrendResult(McpResult):
                     "那是「本应比较」的区间")
     carry_forward_excluded: bool = Field(
         description="是否已排除结转凭证（报表口径恒为真）")
+    incomplete_periods: list[TrendIncompletePeriod] = Field(
+        default_factory=list,
+        description="**本期里账还没记完的期间**（还压着未记账凭证的期）。"
+                    "这些月份的数会随记账变化 —— 「今年每个月多少」"
+                    "答到最后一个记满的月为止，别把未记满的月当成 0")
     books: list[TrendBook] = Field(
         default_factory=list,
         description="传了 book_ids 时的**附加账套**逐本结果（锚点账套就是上面这些"
@@ -1364,6 +1460,15 @@ class ReportChecks(_Row):
     profit_vs_trend_ok: Optional[bool] = Field(
         default=None,
         description="利润表与同口径收支趋势是否一致（差额为 0 即一致）")
+    uncovered_subject_codes: list[str] = Field(
+        default_factory=list,
+        description="**本科目表里有、但这张模板没画到的损益科目编码**"
+                    "（本年累计有发生额的那些）。模板没画到的科目不进这张表，"
+                    "利润表的净利润就会少一块 —— 光看差额不知道少在哪")
+    uncovered_net_effect: Optional[str] = Field(
+        default=None,
+        description="上面这些未覆盖科目对净利润的**合计影响**（收入为正、费用为负）。"
+                    "它与 profit_vs_trend_difference 一致时，差额已被完全解释清楚")
 
 
 class ReportBook(_Row):
@@ -1400,10 +1505,39 @@ class ReportBook(_Row):
         default=None, description="本期结转凭证金额")
     notices: list[ReportNotice] = Field(default_factory=list, description="求值器提示")
     errors: list[str] = Field(default_factory=list, description="报表级报错")
+    uncovered_subjects: list[UncoveredSubject] = Field(
+        default_factory=list,
+        description="**这本账有、这张模板没画到的损益科目**（本年累计有发生额的）。"
+                    "为空表示模板覆盖了全部有数的损益科目")
     notes: list[str] = Field(
         default_factory=list, description="**只对这本账有效**的口径说明")
     error: Optional[dict[str, Any]] = Field(
         default=None, description="status 不是 OK 时的 {code, message}")
+
+
+class UncoveredSubject(_Row):
+    """**这本账有、但这张报表模板没画到**的损益科目。
+
+    **为什么要点名。** 内置利润表按固定科目编码取数；本账科目表里多出一对
+    「台购」科目时，模板照样算得出一张完整的表，只是净利润少了一块 ——
+    差额从哪来，调用方自己查要翻三轮（实测老街珠宝那本账就差在
+    「主营业务收入台购 9,820.00 / 主营业务成本台购 8,872.82」上）。
+    这里直接把科目与金额给出来，差额当场就能解释掉。
+    """
+
+    code: str = Field(description="科目编码")
+    name: str = Field(description="科目名")
+    category: str = Field(
+        description="科目类别英文码：ASSET / LIABILITY / EQUITY / COST / PROFIT")
+    ytd_amount: str = Field(
+        default="0.00",
+        description="该科目（或其子树）**本年累计**发生额（两位小数字符串；"
+                    "收入类取贷方净额、费用类取借方净额，都是正数）")
+    net_effect: str = Field(
+        default="0.00",
+        description="它对**净利润**的影响（收入为正、费用为负）。"
+                    "把它加到报表净利润上，应当与收支趋势的净额对得上")
+    children: int = Field(default=0, description="该科目下面有多少个末级科目")
 
 
 class RenderReportResult(McpResult):
@@ -1444,6 +1578,11 @@ class RenderReportResult(McpResult):
                     "未记账凭证，不能当定稿）／已记账口径。含未记账时表里的数会"
                     "随未记账凭证变化 —— 要对外报送请先传 include_unposted=false"
                     "或等这些凭证记账后重取")
+    uncovered_subjects: list[UncoveredSubject] = Field(
+        default_factory=list,
+        description="**这本账有、这张模板没画到的损益科目**（本年累计有发生额的）。"
+                    "为空表示模板覆盖了全部有数的损益科目；不为空时，"
+                    "这些科目的金额**没有进这张表**，净利润会少掉一块")
     books: list[ReportBook] = Field(
         default_factory=list,
         description="传了 book_ids 时**附加账套**逐本渲染的独立报表（锚点账套就是"

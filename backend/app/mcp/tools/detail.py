@@ -1237,7 +1237,10 @@ def search_vouchers(
     )] = None,
     subject_keyword: Annotated[LooseText, Field(
         description="按科目编码或名称模糊匹配（支持空格多词 AND），命中的科目（含父科目自动展开的末级）"
-                    "一起作为科目过滤；与 keyword（只搜凭证文字）不是一回事")] = None,
+                    "一起作为科目过滤；与 keyword（只搜凭证文字）不是一回事。"
+                    "**这是子串匹配，不是编码前缀匹配** —— 传 5001 会把 112204050010 "
+                    "这种编码里恰好含 5001 的科目一起捞进来；"
+                    "要按编码前缀精确圈定，用 find_subjects(code_prefix=...) 取 subject_ids 再传进来")] = None,
     keyword: Annotated[LooseText, Field(
         description="搜凭证号、备注与分录摘要（支持空格多词 AND）；不搜科目名")] = None,
     any_keyword: Annotated[LooseText, Field(
@@ -1418,6 +1421,17 @@ def search_vouchers(
             notes.append(
                 "subject_ids / subject_keyword 只用于选凭证；group_by 的聚合范围是命中凭证的"
                 "**全部分录**（包括对方现金/银行分录），不会只聚合指定科目的分录。")
+        if group_key is not None and (
+                (keyword and str(keyword).strip())
+                or (any_keyword and str(any_keyword).strip())):
+            # **关键词会命中一张凭证的借贷两腿。** 按「房屋租金」聚合时，
+            # 收入腿与收款腿都在合计里 —— 那个数是「涉及这些科目的总额」，
+            # 不是收入。实测子代理差点把 1,681 万当成收入报出去。
+            notes.append(
+                "keyword 搜的是凭证文字（摘要/备注），**一张凭证的借贷两腿都会命中** —— "
+                "group_by 的合计里既有收入腿、也有资金腿，"
+                "那是「这些凭证涉及这些科目」的总额，不是收入。"
+                "要看收入金额：传 direction=CREDIT 按贷方取，或按科目过滤。")
 
     page = clamp_page(page)
     requested_size = page_size
@@ -2556,8 +2570,10 @@ def ledger_balance(
         period_total = len(period_rows)
         notes.append(
             f"group_by_period=true：period_rows 给出 {window_periods[0].code} ~ "
-            f"{window_periods[-1].code} 每一期的期初/借方/贷方/期末"
-            "（余额带符号：借正贷负），每一期都与单独查那一期一致。")
+            f"{window_periods[-1].code} 里**有发生额**的每一期的期初/借方/贷方/期末"
+            "（余额带符号：借正贷负），每一期都与单独查那一期一致；"
+            "**该科目没有分录的期间整期不出现** —— 那期不是「数据缺失」，"
+            "是真的没有发生额。")
         if from_period is None:
             notes.append(
                 f"未指定 from_period_code，本次逐期覆盖该年度首期至 "
@@ -2743,7 +2759,91 @@ _DESC_MONTHLY = (
     "返回体形状：rows[] 是明细行（顶层），逐科目合计在 subject_totals[]，"
     "分页看 paging.page_size_effective / returned；**subject_totals 覆盖全部"
     "命中分录，不受分页影响**（翻页只截 rows）。"
+    "**subject_totals[] 的字段**：subject_code / subject_name（科目）、"
+    "entries（分录条数）、debit / credit（借方 / 贷方合计 —— "
+    "**红字冲销记在负数上**，收入类科目的 debit 恒为 0、credit 为负是冲减，"
+    "不是「负收入」）、is_subtotal（true = 这一行是**父级科目的小计**，"
+    "subject_id 为 0）、level（科目级次）。"
+    "**「主营业务收入这个月多少」直接读小计行**，别自己把末级再加一遍 —— "
+    "小计行与末级行一起加会把同一笔钱数两遍。"
 )
+
+
+def _finalize_subject_total(row: dict, numeric: bool) -> dict:
+    """把一条科目合计（末级或小计）整理成出参形状。"""
+    return {
+        "subject_id": row["subject_id"],
+        "subject_code": row["subject_code"],
+        "subject_name": row["subject_name"],
+        "entries": row["entries"],
+        "debit": _money_view(row["_debit"], numeric),
+        "credit": _money_view(row["_credit"], numeric),
+        "is_subtotal": bool(row.get("is_subtotal", False)),
+        "level": int(row.get("level") or 1),
+    }
+
+
+def _with_parent_subtotals(db, leaf_totals: list[dict], numeric: bool) -> list[dict]:
+    """把末级科目的合计再按父级归拢出小计行。
+
+    **为什么要有。** 「这个月主营业务收入多少」要的是**父级**那个数，而明细表
+    只给末级 —— 调用方自己把小计加一遍，加错了没人兜底（实测子代理就是这么
+    加的，还差点把红字冲销当成「负收入」）。
+
+    小计行带 ``is_subtotal=true``、``subject_id`` 为 0 —— 别把它当末级科目用，
+    也别把末级行与小计行再一起加（同一笔钱会数两遍）。
+    """
+    if not leaf_totals:
+        return []
+    # 祖先链：只查命中科目的上级，不扫整张科目表。
+    ancestors: dict[int, dict] = {}
+    frontier = {row["parent_id"] for row in leaf_totals if row.get("parent_id")}
+    while frontier:
+        rows = db.execute(
+            select(Subject.id, Subject.code, Subject.name,
+                   Subject.parent_id, Subject.level)
+            .where(Subject.id.in_(frontier))
+        ).all()
+        nxt: set[int] = set()
+        for sid, code, name, parent_id, level in rows:
+            ancestors[int(sid)] = {
+                "subject_id": int(sid), "subject_code": code, "subject_name": name,
+                "parent_id": int(parent_id) if parent_id else None,
+                "level": int(level or 1),
+            }
+            if parent_id and int(parent_id) not in ancestors:
+                nxt.add(int(parent_id))
+        frontier = nxt - set(ancestors.keys())
+
+    subtotals: dict[int, dict] = {}
+    for row in leaf_totals:
+        pid = row.get("parent_id")
+        seen: set[int] = set()
+        while pid and pid not in seen:
+            seen.add(pid)
+            anc = ancestors.get(pid)
+            if anc is None:
+                break
+            bucket = subtotals.setdefault(anc["subject_id"], {
+                "subject_id": 0,
+                "subject_code": anc["subject_code"],
+                "subject_name": anc["subject_name"],
+                "level": anc["level"],
+                "entries": 0,
+                "_debit": _ZERO,
+                "_credit": _ZERO,
+                "is_subtotal": True,
+            })
+            bucket["entries"] += row["entries"]
+            bucket["_debit"] += row["_debit"]
+            bucket["_credit"] += row["_credit"]
+            pid = anc["parent_id"]
+
+    out = [_finalize_subject_total(row, numeric) for row in leaf_totals]
+    out += [_finalize_subject_total(bucket, numeric) for bucket in subtotals.values()]
+    # 父级编码是子级编码的前缀 ⇒ 按编码排就是「父在前、子在后」的树序。
+    out.sort(key=lambda r: (r["subject_code"], not r["is_subtotal"]))
+    return out
 
 
 @mcp_tool(name="monthly_detail", description=_DESC_MONTHLY)
@@ -2871,24 +2971,30 @@ def monthly_detail(
 
     totals_stmt = (
         select(Subject.id, Subject.code, Subject.name,
+               Subject.parent_id, Subject.level,
                func.count(Entry.id),
                func.sum(Entry.amount).filter(Entry.direction == "DEBIT"),
                func.sum(Entry.amount).filter(Entry.direction == "CREDIT"))
         .join(Voucher, Voucher.id == Entry.voucher_id)
         .join(Subject, Subject.id == Entry.subject_id)
         .where(*conditions)
-        .group_by(Subject.id, Subject.code, Subject.name)
+        .group_by(Subject.id, Subject.code, Subject.name,
+                  Subject.parent_id, Subject.level)
     )
-    subject_totals = [{
-        "subject_id": subject_id,
+    leaf_totals = [{
+        "subject_id": int(subject_id),
         "subject_code": code,
         "subject_name": name,
+        "parent_id": int(parent_id) if parent_id else None,
+        "level": int(level or 1),
         "entries": int(entries),
-        "debit": _money_view(debit or _ZERO, numeric),
-        "credit": _money_view(credit or _ZERO, numeric),
-    } for subject_id, code, name, entries, debit, credit in db.execute(
+        "_debit": debit or _ZERO,
+        "_credit": credit or _ZERO,
+    } for subject_id, code, name, parent_id, level, entries, debit, credit in db.execute(
         totals_stmt.order_by(Subject.code)).all()]
-    total = sum(row["entries"] for row in subject_totals)
+    # **分录条数只数末级** —— 小计行是末级的再归拢，加进去会翻倍。
+    total = sum(row["entries"] for row in leaf_totals)
+    subject_totals = _with_parent_subtotals(db, leaf_totals, numeric)
 
     notes.append(
         f"本次覆盖 {len(leaf_ids)} 个末级科目"

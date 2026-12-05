@@ -126,6 +126,10 @@ def test_list_books_returns_authorized_book_with_year_progress(principal, book):
     assert row["years"] == [{
         "year": book.start_year, "total": 12, "closed": 0,
         "vouchers": 0, "carried": False,
+        # **别名**（真实使用第 4 轮）：carried 会被读成「做没做损益结转」，
+        # 而它算的是「这一年的期间有没有全部封账」—— 与期间级的
+        # has_carry_forward 正好是两件事。year_fully_closed 说得清。
+        "year_fully_closed": False,
         # **记账进度**（评估报告 P2）：哪些年一张凭证都没记，
         # 「vouchers=0」看不出是「没记账」还是「真没业务」。
         "posted_vouchers": 0, "unposted_vouchers": 0,
@@ -226,7 +230,13 @@ def test_list_periods_counts_vouchers_in_one_grouped_query(
 
     grouped = [sql for sql in rows
                if "FROM voucher" in sql and "GROUP BY" in sql]
-    assert len(grouped) == 1, grouped
+    # **两条分组聚合**（真实使用第 4 轮）：凭证计数 + 结转凭证张数。
+    # 两条都不是「一条期间一条 SQL」的逐期查询 —— 那才是 N+1。
+    assert len(grouped) == 2, grouped
+    per_period = [sql for sql in rows
+                  if "FROM voucher" in sql and "GROUP BY" not in sql
+                  and "period_id =" in sql]
+    assert not per_period, per_period
 
 
 # --------------------------------------------------------------------- find_subjects

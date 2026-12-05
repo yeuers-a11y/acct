@@ -189,6 +189,30 @@ def _category_wanted(category: Optional[str], wanted: Optional[list[str]]) -> bo
     return code in keys or cn in keys
 
 
+def _validate_categories(categories: Optional[list[str]]) -> None:
+    """``categories`` 只认**科目类别**，不认科目名 —— 认错了当场报错。
+
+    **为什么不给一张全 0 的表。** 实测子代理传
+    ``categories=["主营业务收入"]``（那是**科目名**）—— 返回体里 income 与
+    expense 全是 0.00，notes 提了一句「类别过滤把损益科目全部排除了」，但整张
+    表看起来就是「这本账没有收入」。**一张全 0 的表比一条明确的参数错误危险
+    得多**：它不会被当成「参数写错了」，只会被当成「账上没钱」。
+    """
+    if not categories:
+        return
+    legal = sorted({*CATEGORY_CN.keys(), *CATEGORY_CN.values()})
+    legal_up = {x.upper() for x in legal}
+    bad = [str(c) for c in categories
+           if str(c).strip() and str(c).strip().upper() not in legal_up
+           and str(c).strip() not in legal]
+    if bad:
+        raise McpBadRequest(
+            f"categories 只接受**科目类别**：{'、'.join(legal)}；"
+            f"收到 {'、'.join(bad)} —— 那是科目名，不是类别。"
+            "本工具的口径是「收入 − 费用 == 利润表净利润」，成本类科目不参与汇总。"
+            "要按科目拆收入构成，不传 categories，改读 totals.subjects_included。")
+
+
 def _pl_subjects(db, book_id: int, year: int,
                  categories: Optional[list[str]]) -> list[Subject]:
     """某一会计年度里**参与损益汇总**的末级科目。
@@ -323,8 +347,13 @@ def _span_codes(periods: list[Period]) -> str:
 
 def _year_period_voucher_stats(
     db, book_id: int, periods: list[Period], include_unposted: bool
-) -> tuple[dict[str, Any], dict[int, int], Optional[int]]:
-    """单条 SQL 同时算出年度覆盖度、每期凭证数与最后有数月份（替代 3 次独立扫描）。"""
+) -> tuple[dict[str, Any], dict[int, int], Optional[int], dict[int, tuple[int, int]]]:
+    """单条 SQL 同时算出年度覆盖度、每期凭证数与最后有数月份（替代 3 次独立扫描）。
+
+    第 4 个返回值是**每期的 (已记账, 未记账) 张数** —— 「这个月的账记完了吗」
+    要靠它，不能靠「这个月有没有凭证」（租金账 2026-11 有 3 张未记账凭证，
+    按「有没有凭证」看是「有数」，按「记完了吗」看是「几乎没记」）。
+    """
     if not periods:
         return {
             "posting": POSTING_BOTH if include_unposted else POSTING_POSTED_ONLY,
@@ -335,7 +364,7 @@ def _year_period_voucher_stats(
             "periods_with_data": 0,
             "periods_total": 0,
             "completeness": COMPLETENESS_NONE,
-        }, {}, None
+        }, {}, None, {}
 
     period_ids = [p.id for p in periods]
     month_of = {p.id: p.month for p in periods}
@@ -353,10 +382,12 @@ def _year_period_voucher_stats(
     unposted = 0
     periods_with_data = 0
     per_period_in_scope: dict[int, int] = {}
+    per_period_status: dict[int, tuple[int, int]] = {}
     last_month: Optional[int] = None
     for pid, p_cnt, u_cnt in rows:
         p_cnt = int(p_cnt or 0)
         u_cnt = int(u_cnt or 0)
+        per_period_status[int(pid)] = (p_cnt, u_cnt)
         if p_cnt + u_cnt > 0:
             periods_with_data += 1
         posted += p_cnt
@@ -388,7 +419,7 @@ def _year_period_voucher_stats(
         "periods_total": len(periods),
         "completeness": completeness,
     }
-    return coverage, per_period_in_scope, last_month
+    return coverage, per_period_in_scope, last_month, per_period_status
 
 
 # --------------------------------------------------------------------- 工具 8
@@ -515,8 +546,29 @@ def _trend_one_book(tc, book_id: int, year: int, gran: str,
                 "error": {"code": "no_chart", "message": message}}
 
     # 单次聚合同时拿到年度 coverage、每期凭证数与最后有数月份。
-    coverage, per_period_vouchers, last_month = _year_period_voucher_stats(
-        tc.db, book_id, periods, include_unposted)
+    coverage, per_period_vouchers, last_month, per_period_status = (
+        _year_period_voucher_stats(tc.db, book_id, periods, include_unposted))
+
+    # **本期里账还没记完的期间**（还压着未记账凭证的月）—— 「这个月算不算数」
+    # 与「这个月有没有凭证」是两件事。
+    incomplete_periods: list[dict[str, Any]] = []
+    for p in periods:
+        p_cnt, u_cnt = per_period_status.get(p.id, (0, 0))
+        if u_cnt > 0:
+            incomplete_periods.append({
+                "period": p.code,
+                "vouchers": p_cnt + u_cnt,
+                "posted": p_cnt,
+                "unposted": u_cnt,
+                "locked": bool(p.locked),
+            })
+    # **可比区间**：本年最后一个「有凭证、且都已记账」的期间。
+    comparable_period = None
+    for p in reversed(periods):
+        p_cnt, u_cnt = per_period_status.get(p.id, (0, 0))
+        if p_cnt + u_cnt > 0 and u_cnt == 0:
+            comparable_period = p.code
+            break
     cov_note = coverage_note(coverage)
 
     # 「含未记账」由 coverage_note 在真有未记账凭证时说、并带张数；单位与
@@ -533,7 +585,9 @@ def _trend_one_book(tc, book_id: int, year: int, gran: str,
             notes.append(
                 f"categories={labels} 的类别过滤把 {year} 年的损益科目全部排除了"
                 f"（账套实际有 {len(unfiltered)} 个可参与汇总的末级损益科目）；"
-                "返回的数全为 0 是过滤造成的，不是账套没有损益科目。")
+                "返回的数全为 0 是过滤造成的，不是账套没有损益科目。"
+                "本工具的口径只含**损益类**科目（成本类不参与汇总）；"
+                "要按科目拆收入构成，读 totals.subjects_included。")
         else:
             notes.append(
                 f"该账套 {year} 年的科目表里没有可参与损益汇总的末级科目，返回的数全为 0。")
@@ -725,8 +779,28 @@ def _trend_one_book(tc, book_id: int, year: int, gran: str,
         notes.append(
             f"本次**没有**给同比数字（原因见上），本应比较的区间是 {yoy_basis}。")
 
+    # **本期没记满的月份要自己说。** 同比区间里有「账还没记完」的月份时，
+    # 那个百分比里混着「还没记」而不是「经营下滑」—— 实测租金账 2026-11 只入
+    # 账 2,000 元（上年同月 890,731.88），直接报同比 -21.67% 会被当成经营降幅，
+    # 实际可比的 1~10 月区间是 -14.25%。这里把没记满的月份与**可比口径**一起给出。
+    if incomplete_periods:
+        codes = "、".join(item["period"] for item in incomplete_periods)
+        drafts = sum(item["unposted"] for item in incomplete_periods)
+        msg = (f"本年 {codes} 还压着 {drafts} 张未记账凭证（账没记完）—— "
+               "这些月份的数会随记账变化")
+        if comparable_period:
+            msg += (f"；**可比口径把区间截到 {comparable_period}**"
+                    "（本年最后一个账已记满的月），照整个区间报同比，"
+                    "会把「还没记」说成「经营下滑」")
+        else:
+            msg += "；本年还没有任何一个记满的月，同比不可比"
+        notes.append(msg + "。")
+    if yoy is not None and comparable_period:
+        yoy["comparable_period"] = comparable_period
+
     return {"status": "OK", "series": series, "totals": totals, "yoy": yoy,
             "yoy_basis": yoy_basis, "coverage": coverage, "notes": notes,
+            "incomplete_periods": incomplete_periods,
             "year": year, "error": None}
 
 
@@ -740,7 +814,10 @@ def income_expense_trend(
         description="汇总粒度：month 按月 / quarter 按季 / year 按年",
         json_schema_extra={"enum": ["month", "quarter", "year"]})] = "month",
     categories: Annotated[Optional[list[str]], Field(
-        description="只统计这些损益科目类别；可传英文码或中文名")] = None,
+        description="只统计这些**科目类别**：合法取值 PROFIT（中文「损益」）。"
+                    "本工具的口径是「收入 − 费用 == 利润表净利润」，成本类科目不参与汇总；"
+                    "传**科目名**（如「主营业务收入」）会直接报参数错误并列出合法取值。"
+                    "要按科目拆收入构成，不传这个参数，改读 totals.subjects_included")] = None,
     include_unposted: IncludeUnposted = True,
     book_ids: Annotated[Optional[list[int]], Field(
         description="**附加账套**（跨账套查询）：book_id 仍是锚点且一起算。"
@@ -771,6 +848,8 @@ def income_expense_trend(
     tc = current_tool_context(ctx)
     book = require_book(tc, book_id)
 
+    _validate_categories(categories)
+
     gran = (granularity or "").strip().lower()
     if gran not in GRANULARITIES:
         raise McpBadRequest(
@@ -793,6 +872,7 @@ def income_expense_trend(
             "series": item["series"],
             "yoy": item["yoy"],
             "yoy_basis": item["yoy_basis"],
+            "incomplete_periods": item.get("incomplete_periods") or [],
             "notes": item["notes"],
             "error": item["error"],
         })
@@ -817,6 +897,7 @@ def income_expense_trend(
         series=anchor["series"],
         yoy=anchor["yoy"],
         yoy_basis=anchor["yoy_basis"],
+        incomplete_periods=anchor.get("incomplete_periods") or [],
         carry_forward_excluded=True,
         coverage=anchor["coverage"],
         books=books,
@@ -992,11 +1073,99 @@ def _report_caliber_label(include_unposted: bool, coverage: dict) -> str:
     return "草稿口径：已含未记账凭证（本次窗口内没有未记账凭证，与已记账口径一致）"
 
 
+def _uncovered_profit_subjects(
+    db, book_id: int, period: Period, result: dict, subjects: dict,
+    include_unposted: bool, *, eval_ctx=None,
+    year_periods: Optional[list[Period]] = None,
+) -> tuple[list[dict[str, Any]], Decimal]:
+    """本科目表里有、但这张模板**没画到**的损益科目（且本年累计有发生额）。
+
+    **为什么要有它。** 内置利润表按固定科目编码取数。老街珠宝那本账的科目表
+    里多出一对「台购」科目（5002 主营业务收入台购 / 5404 主营业务成本台购），
+    模板照样算得出一张完整的表，只是净利润少了 947.18 元 —— 而**只报一个
+    差额**，调用方无从知道差在哪个科目上（实测子代理为此绕了三轮：查科目表、
+    逐月明细、比对趋势，才定位到台购这一对）。
+
+    这里把科目、金额与对净利润的影响直接给出来，差额当场就能解释掉。
+
+    **「没画到」的判据**：模板公式里引用了某个编码 ``ref``，则该编码**及其
+    整棵子树**都被覆盖；只引用了子树里的某个末级，父级**不算**被覆盖。
+
+    返回 ``(明细列表, 合计对净利润的影响)``。
+    """
+    refs: set[str] = set()
+    for row in result.get("rows") or []:
+        for cell in row.get("cells") or []:
+            for code, _measure in subject_calls(cell.get("formula") or ""):
+                refs.add(code)
+    if not refs:
+        return [], ZERO
+
+    leaves = _pl_subjects(db, book_id, period.year, None)
+    by_id = {int(s.id): s for s in subjects.values()}
+
+    def _covered(code: str) -> bool:
+        return any(code == ref or code.startswith(ref) for ref in refs)
+
+    candidates = [s for s in leaves if not _covered(s.code)]
+    if not candidates:
+        return [], ZERO
+    if year_periods is None:
+        year_periods = [p for p in all_periods(db, book_id) if p.year == period.year]
+    if not year_periods:
+        return [], ZERO
+
+    eng = (eval_ctx.eng_pf if eval_ctx is not None
+           else LedgerEngine.for_report(db, book_id, include_unposted))
+    moves = eng.range_movements([s.id for s in candidates],
+                                year_periods[0].ord, period.ord)
+
+    # 按**顶层损益科目**归组：5002 与它下面的末级合并成一行。
+    groups: dict[int, dict[str, Any]] = {}
+    for s in candidates:
+        dr, cr = moves.get(s.id, (ZERO, ZERO))
+        value = orient(dr - cr, credit_natural=(s.direction == "CREDIT"))
+        if value == ZERO:
+            continue
+        top = s
+        while True:
+            parent = by_id.get(int(top.parent_id)) if top.parent_id else None
+            if parent is None or (parent.category or "") not in PL_CATEGORIES:
+                break
+            top = parent
+        g = groups.setdefault(int(top.id), {
+            "code": top.code,
+            "name": top.name,
+            "category": top.category or "",
+            "amount": ZERO,
+            "net_effect": ZERO,
+            "children": 0,
+        })
+        g["children"] += 1
+        g["amount"] += value
+        g["net_effect"] += value if s.direction == "CREDIT" else -value
+
+    out: list[dict[str, Any]] = []
+    total_effect = ZERO
+    for g in sorted(groups.values(), key=lambda item: item["code"]):
+        out.append({
+            "code": g["code"],
+            "name": g["name"],
+            "category": g["category"],
+            "ytd_amount": money_str(g["amount"]),
+            "net_effect": money_str(g["net_effect"]),
+            "children": g["children"],
+        })
+        total_effect += g["net_effect"]
+    return out, total_effect
+
+
 def _report_checks(db, book_id: int, template: ReportTemplate, result: dict,
                    period: Period, include_unposted: bool,
                    sides: dict[int, str], *, eval_ctx=None,
-                   year_periods: Optional[list[Period]] = None) -> tuple[dict, list[str]]:
-    """报表质量校验。返回 ``(checks, reasons)``。"""
+                   year_periods: Optional[list[Period]] = None
+                   ) -> tuple[dict, list[str], list[dict[str, Any]]]:
+    """报表质量校验。返回 ``(checks, reasons, 未覆盖科目明细)``。"""
     checks: dict[str, Any] = {
         "balanced": None,
         "difference": None,
@@ -1004,6 +1173,8 @@ def _report_checks(db, book_id: int, template: ReportTemplate, result: dict,
         "missing_subject_codes": [],
         "incompatible_subject_codes": [],
         "profit_difference": None,
+        "uncovered_subject_codes": [],
+        "uncovered_net_effect": None,
     }
     reasons: list[str] = []
 
@@ -1083,6 +1254,7 @@ def _report_checks(db, book_id: int, template: ReportTemplate, result: dict,
         break
 
     # -- 利润表净利润 vs 同口径收支趋势 --
+    uncovered: list[dict[str, Any]] = []
     if (template.type or "") == "INCOME_SHEET":
         diff = _profit_mismatch(
             db, book_id, period, result, include_unposted,
@@ -1094,13 +1266,32 @@ def _report_checks(db, book_id: int, template: ReportTemplate, result: dict,
             # 是「两个工具互验一致」。
             checks["profit_vs_trend_difference"] = money_str(diff)
             checks["profit_vs_trend_ok"] = (diff == 0)
+            # **差额从哪来：把模板没画到的损益科目点名。** 只报一个差额，
+            # 调用方无从知道差在哪个科目上 —— 实测子代理为此绕了三轮
+            # （查科目表 → 逐月明细 → 比对趋势）才定位到「台购」那一对。
+            uncovered, effect = _uncovered_profit_subjects(
+                db, book_id, period, result, subjects, include_unposted,
+                eval_ctx=eval_ctx, year_periods=year_periods)
+            checks["uncovered_subject_codes"] = [u["code"] for u in uncovered]
+            if uncovered:
+                checks["uncovered_net_effect"] = money_str(effect)
             if diff != 0:
+                explain = ""
+                if uncovered:
+                    explain = (
+                        "差额来自**这张模板没画到的损益科目**："
+                        + "、".join(
+                            f"{u['code']} {u['name']} {u['net_effect']} 元"
+                            for u in uncovered)
+                        + f"（合计 {money_str(effect)} 元）—— "
+                        "把这些数加到报表净利润上，就与同口径收支趋势对上了。"
+                    )
                 reasons.append(
                     f"这份利润表的本年累计净利润与**同口径**（排除结转凭证）的收支趋势净额"
                     f"相差 {money_str(diff)} 元 —— 内置利润表按固定科目编码取数，"
                     "本科目表与它对不上时，这份利润表没有覆盖本账的全部损益科目。"
-                    "本工具不猜科目映射，所以这里只报差额、不改数。")
-    return checks, reasons
+                    "本工具不猜科目映射，所以这里只报差额、不改数。" + explain)
+    return checks, reasons, uncovered
 
 
 # --------------------------------------------------------------------- 工具 9
@@ -1268,7 +1459,7 @@ def _render_one_book(tc, book, template: ReportTemplate, period: Period, *,
                                 include_unposted=include_unposted)
 
     # -- 质量校验：复用 eval_ctx 的科目与已预热账簿引擎，避免二次全表聚合 --
-    checks, reasons = _report_checks(
+    checks, reasons, uncovered = _report_checks(
         tc.db, book_id, template, result, period,
         include_unposted, sides, eval_ctx=eval_ctx, year_periods=year_periods)
     quality = QUALITY_OK if not reasons else QUALITY_DEGRADED
@@ -1433,6 +1624,7 @@ def _render_one_book(tc, book, template: ReportTemplate, period: Period, *,
             "errors": errors,
             "include_unposted": include_unposted,
             "caliber_label": _report_caliber_label(include_unposted, coverage),
+            "uncovered_subjects": uncovered,
             "coverage": coverage,
         },
     }
