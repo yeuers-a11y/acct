@@ -275,6 +275,8 @@ _DESC_BALANCE = (
     "或 ['1122','1221','2202','2241'] 一次查往来余额）；"
     "传 book_ids 可一次看**多本账**（需传共同 period_code，拒收账套内 period_id / subject_ids），"
     "结果逐本放在 books[] 里，顶层仍属于锚点 book_id，**不提供跨账套合计**。**返回体形状（键名以这里为准）**：余额行在 `rows[]`，每行主键 `subject_id` 是科目 id；行上的字段是 subject_id / code / name（别名 subject_code / subject_name）/ path / category / direction / opening_side / opening / **period_debit** / **period_credit** / ytd_debit / ytd_credit / closing / side / included_in_totals / contains_carry_forward —— **没有 debit / credit 这两个字段**（本期发生额叫 period_debit / period_credit）；`check` 里的合计**恒按全部末级科目算**，不受本次过滤影响（check.scope 写着这一点）—— 别把合计读成「本次查到的合计」，那个数在顶层 `filtered` 里；`group_by_period=true` 时逐期行在 `period_rows[]`。**余额表是「科目级」口径**：同一个末级科目里混着多个租户时（换租户共用科目），余额是**全体**的 —— 问「某个人还欠多少」要用 get_account_ledger_line 传 keyword 按摘要拆户，直接读余额表会把别人的钱算进去。"
+    "**要与利润表勾稽**：传 from_period_code=年初、period_code=期末、exclude_carry_forward=true，"
+    "include_unposted 与 render_report 取同一个值 —— 这时余额表的 ytd_credit/ytd_debit 与利润表的「本年累计」是**同一口径**，可以直接比。"
     "返回体形状：rows[] 是余额行（顶层），试算合计在 check，逐期行在 period_rows"
     "（group_by_period=true 时）；分页看 paging.page_size_effective / returned。"
 )
@@ -2041,7 +2043,9 @@ def ledger_balance(
         json_schema_extra={"enum": ["all", "top", "leaf"]})] = "all",
     subject_ids: Annotated[Optional[list[int]], Field(
         max_length=settings.mcp_max_subjects,
-        description=f"只返回这些科目；最多 {settings.mcp_max_subjects} 个，可跨年传同一编码的多个 id")] = None,
+        description=f"只返回这些科目；最多 {settings.mcp_max_subjects} 个。"
+                    "**必须都是本次查询年度的科目 id** —— 科目表每个会计年度各有一份，"
+                    "同一编码跨年是两个 id，混传会被拒（要跨年查就按年分别查）")] = None,
     keyword: Annotated[LooseText, Field(
         description="按科目编码或名称过滤余额行，大小写不敏感")] = None,
     code_prefix: Annotated[LooseText, Field(
@@ -2919,7 +2923,8 @@ def monthly_detail(
         total=total, page=current_page,
         paging=paging_block(page=current_page, requested=page_size,
                             effective=size, returned=len(out_rows), total=total),
-        page_size=size, rows=out_rows, coverage=coverage)
+        page_size=size, rows=out_rows, coverage=coverage,
+        carry_forward_excluded=bool(exclude_carry_forward))
 
 
 def _shared_issue_kind(issue: dict) -> str:
@@ -3128,7 +3133,7 @@ _FUND_LINE_TSV_DEFAULT = ("tx_date", "direction", "amount", "balance",
 
 #: TSV 可选列（与 ``FundLineRow`` 的字段同名；共享卡路径没有的列给空串）。
 _FUND_LINE_TSV_COLUMNS = frozenset({
-    "id", "tx_date", "tx_time", "direction", "amount", "balance", "summary",
+    "id", "tx_date", "date", "tx_time", "direction", "amount", "balance", "summary",
     "purpose", "counterparty_name", "counterparty_account", "status",
     "before_balance", "matched_voucher_id", "matched_voucher_status",
     "source_count",
@@ -3289,6 +3294,7 @@ def get_fund_line(
         chain = payload.get("chain") or {}
         rows = [{
             "id": row.get("id"), "tx_date": row.get("tx_date"),
+            "date": row.get("tx_date"),
             "tx_time": row.get("tx_time"), "direction": row.get("direction"),
             "amount": row.get("amount"), "balance": row.get("balance"),
             "summary": row.get("summary"), "purpose": row.get("purpose"),
@@ -3446,6 +3452,9 @@ def get_fund_line(
     rows = []
     for row in transactions[begin:begin + size]:
         item = dict(row, id=str(row.get("id")))
+        # date 是 tx_date 的别名：调用方按「日期字段叫 date」的直觉取，
+        # 在流水行上拿到的是同一个值（别处叫 tx_date / tx_time）。
+        item["date"] = row.get("tx_date")
         if not include_sources:
             item["sources"] = []
         rows.append(item)
@@ -3784,6 +3793,11 @@ def get_account_ledger_line(
                                 Decimal("0"))),
         "closing": all_periods_out[-1]["closing"] if all_periods_out else money_str(opening),
         "entry_count": len(entries),
+        # **期末余额在借方还是贷方**：明细账的余额带符号（借正贷负），
+        # 余额表那边给的是「绝对值 + side」。两边口径不同，只看带符号的
+        # 数容易把方向读反 —— 这里把方向也说出来。
+        "side": display_side(subject, money_value(
+            all_periods_out[-1]["closing"] if all_periods_out else opening))[0],
     }
 
     if effective_periods_mode == "none":

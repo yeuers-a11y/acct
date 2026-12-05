@@ -398,6 +398,30 @@ def normalize_subject_path(raw: Optional[str]) -> str:
     return SUBJECT_PATH_SEP.join(parts)
 
 
+def alt_path_prefix(raw: Optional[str]) -> str:
+    """路径前缀的**备用形态**：按空格分段。
+
+    **为什么要有它。** 用户口语写「应付账款押金 云座2号」时，路径里真正的
+    分隔符是「 › 」—— 只按显式分隔符切，空格就留在一段里，于是查不到任何
+    东西（实测 0 条，而同一棵树用 keyword / code_prefix 一击即中）。
+
+    **但不能无脑按空格切**：路径**某一段内部**也可能带空格（实测 28,463 条
+    科目路径里有 44 条这种，例如「215-216 青潮鲜」是一个段）。所以这个备用
+    形态只在**按显式分隔符切完一条都没命中**时才启用（见
+    ``find_subjects`` 里的两遍查询）。
+    """
+    if not raw:
+        return ""
+    cleaned = str(raw).replace("\u3000", " ").strip()
+    if not cleaned or _PATH_SEP_RE.search(cleaned):
+        # 已经带了显式分隔符 → 主形态就是对的，不做备用形态。
+        return ""
+    parts = [p for p in cleaned.split() if p]
+    if len(parts) < 2:
+        return ""
+    return SUBJECT_PATH_SEP.join(parts)
+
+
 class SubjectCatalogEntry(NamedTuple):
     """科目目录的紧凑只读投影（进程内按 ``(book_id, year, data_version)`` 缓存）。"""
 

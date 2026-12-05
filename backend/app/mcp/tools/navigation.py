@@ -43,7 +43,7 @@ from app.core.deps import is_read_only, normalize_role
 from app.mcp.auth import (accessible_books, is_readonly_all_books,
                           require_book_access, require_write_capability)
 from app.mcp.caliber import (CATEGORY_CN, SubjectCatalog, SubjectCatalogEntry,
-                               all_periods, clamp_page, clamp_page_size,
+                               all_periods, alt_path_prefix, clamp_page, clamp_page_size,
                                clause_ilike_expr, current_period,
                                decompose_search_clauses, find_period_by_code,
                                get_subject_catalogs, is_cash_code, iso,
@@ -249,6 +249,60 @@ def _year_progress(db, book_ids: list[int]) -> dict[int, list[dict]]:
     return progress
 
 
+def _pending_counts(db, book_id: int, periods: list) -> tuple[dict, dict, Optional[str]]:
+    """每期「还没进账」的东西 + 银行侧对账单覆盖到哪天。
+
+    **为什么要有它。** 「这一期记完了吗」不能只看凭证数：实测星悦荟
+    2026-10 只有 5 张凭证，门外还站着 82 张没转的发票和 15 笔没关联凭证的
+    银行流水 —— 只看凭证数会把「没记完」的规模低估一个数量级。
+
+    两条分组聚合拿全（不逐期各查一遍）：发票按**开票月**归期、流水按
+    **交易日**归期。
+    """
+    from datetime import date as _date
+
+    from app.models import BankStatement, BankStatementRow, InvoiceRecord
+
+    months = {(int(p.year), int(p.month)) for p in periods}
+    if not months:
+        return {}, {}, None
+    lo = _date(min(y for y, _m in months), 1, 1)
+    hi = _date(max(y for y, _m in months), 12, 31)
+
+    pending_inv: dict[tuple[int, int], int] = {}
+    for issue_date, count in db.execute(
+            select(InvoiceRecord.issue_date, func.count(InvoiceRecord.id))
+            .where(InvoiceRecord.book_id == book_id,
+                   InvoiceRecord.status == "READY",
+                   InvoiceRecord.issue_date.isnot(None),
+                   InvoiceRecord.issue_date >= lo,
+                   InvoiceRecord.issue_date <= hi)
+            .group_by(InvoiceRecord.issue_date)
+    ).all():
+        key = (int(issue_date.year), int(issue_date.month))
+        if key in months:
+            pending_inv[key] = pending_inv.get(key, 0) + int(count)
+
+    unmatched_tx: dict[tuple[int, int], int] = {}
+    for tx_date, count in db.execute(
+            select(BankStatementRow.tx_date, func.count(BankStatementRow.id))
+            .where(BankStatementRow.book_id == book_id,
+                   BankStatementRow.matched_voucher_id.is_(None),
+                   BankStatementRow.status != "IGNORED",
+                   BankStatementRow.tx_date.isnot(None),
+                   BankStatementRow.tx_date >= lo,
+                   BankStatementRow.tx_date <= hi)
+            .group_by(BankStatementRow.tx_date)
+    ).all():
+        key = (int(tx_date.year), int(tx_date.month))
+        if key in months:
+            unmatched_tx[key] = unmatched_tx.get(key, 0) + int(count)
+
+    latest = db.scalar(
+        select(func.max(BankStatement.period_end)).where(BankStatement.book_id == book_id))
+    return pending_inv, unmatched_tx, (latest.isoformat() if latest else None)
+
+
 def _init_brief(state: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
     """初始化进度只留 MCP 要用的五项（2026-11-18 瘦身）。
 
@@ -299,7 +353,7 @@ _DESC_LIST_PERIODS = (
     "已记账的、unposted = vouchers - posted。"
     "locked=true 表示该期已结账（封账后不能再写凭证，但账照读不误）。"
     "has_carry_forward=true 表示该期有损益结转凭证 —— 它把损益余额搬到"
-    "「本年利润」，聚合收入/费用时通常要排除（多个工具的金额口径都受它影响）。**返回体形状（键名以这里为准）**：期间清单在 `items[]`，每项主键 `id` 是期间 id。"
+    "「本年利润」，聚合收入/费用时通常要排除（多个工具的金额口径都受它影响）。**「这一期记完了吗」不能只看凭证数**：发票没转、银行流水没关联凭证，账上就是没记。每期还有 `pending_invoices`（该期待转凭证的发票数）与 `unmatched_transactions`（该期银行流水里没关联凭证的笔数）；`statement_coverage` 是银行侧对账单覆盖到哪天。**返回体形状（键名以这里为准）**：期间清单在 `items[]`，每项主键 `id` 是期间 id。"
 )
 
 _DESC_FIND_SUBJECTS = (
@@ -314,7 +368,8 @@ _DESC_FIND_SUBJECTS = (
     "同一编码在不同年度是两个科目、两个 id，跨年请显式指定 year。"
     "传 include_balance=true 时会顺带计算并返回每个命中科目的最新期末余额与借贷方向"
     "（走账簿引擎同一口径，且只计算本页返回的科目，不会为整张科目表算余额；"
-    "回答「张三还欠多少钱」一次搞定）。"
+    "回答「张三还欠多少钱」一次搞定）。**余额默认含未记账凭证**（与 ledger_balance "
+    "的默认口径一致）；传 include_unposted=false 才只算已记账。"
     "结果强制分页，page_size 上限 200。**返回体形状（键名以这里为准）**：命中的科目在 `items[]`，每项主键 `id` 是科目 id（**年度专属**，同一编码跨年是两个 id）；`subject_id` 是同一个值的别名，两个字段都在，取哪个都行。"
 )
 
@@ -446,6 +501,11 @@ def list_books(
                      "（含以后新建的），它在每一本账上都只能读。")
     if skipped_archived:
         notes.append(f"已按 include_archived=false 隐藏 {skipped_archived} 本已归档账套。")
+    if not brief and len(items) >= 2:
+        notes.append(
+            f"本次是完整清单（每本账带逐年进度与初始化明细），共 {len(items)} 本账 —— "
+            "账套一多返回体就会偏大甚至被截断；只想看「有哪些账、在记哪一年」"
+            "传 brief=true（摘要模式，体积小一个量级）。")
     if dropped_tokens:
         notes.append(
             f"keyword 超过单次上限 8 个词元，以下 {len(dropped_tokens)} 个词未参与筛选："
@@ -481,21 +541,31 @@ def list_periods(
         _carry_forward_period_ids(db, book_id, from_ord=from_ord, to_ord=to_ord)
         if periods else set()
     )
+    pending_inv, unmatched_tx, statement_cover = _pending_counts(db, book.id, periods)
     items = []
     for period in periods:
         item = period_dict(period, vouchers=totals.get(period.id, 0),
                            posted=posted.get(period.id, 0))
         item["has_carry_forward"] = period.id in carry_periods
+        key = (int(period.year), int(period.month))
+        item["pending_invoices"] = pending_inv.get(key, 0)
+        item["unmatched_transactions"] = unmatched_tx.get(key, 0)
         items.append(item)
     tc.count(len(items))
+    notes: list[str] = []
+    if statement_cover:
+        notes.append(
+            f"银行侧对账单覆盖到 {statement_cover}：更晚的月份**没有银行侧数据**，"
+            "不代表那些月份没有收支。")
     return envelope(ListPeriodsResult, 
         caliber="period",
         # 字段含义是静态文档，写在工具说明里（每次会话只发一次）；
-        # notes 只留「这次调用特有」的内容，本工具没有。
-        notes=[],
+        # notes 只留「这次调用特有」的内容。
+        notes=notes,
         book_id=book.id,
         items=items,
         total=len(items),
+        statement_coverage=statement_cover,
     )
 
 
@@ -587,7 +657,9 @@ def find_subjects(
     code_prefix: Annotated[LooseText, Field(
         description="按科目编码前缀匹配（如 '1002' 只命中 1002 及其下级；未设 only_leaf=true 时按级次从浅到深返回，父级优先）")] = None,
     path_prefix: Annotated[LooseText, Field(
-        description="按完整科目路径前缀或分支路径过滤（分隔符支持 › / > —，如 '应付账款押金 › 云座2号' 或 '云座2号/7层'）")] = None,
+        description="按完整科目路径前缀或分支路径过滤（分隔符支持 › / > —，如 '应付账款押金 › 云座2号' 或 '云座2号/7层'；"
+                    "**各段之间要用分隔符**，空格不是分隔符 —— 若按空格写却没命中，"
+                    "工具会自动按空格分段再试一次并在 notes 里说明")] = None,
     parent_code: Annotated[LooseText, Field(
         description="只返回该编码科目的**直接下级**（如传 '220204' 只看云座2号下面的各楼层，不被更深层的末级明细挤出）")] = None,
     max_level: Annotated[Optional[int], Field(
@@ -626,6 +698,10 @@ def find_subjects(
     clean_prefix = code_prefix.strip() if code_prefix and code_prefix.strip() else None
     clean_parent = parent_code.strip() if parent_code and parent_code.strip() else None
     clean_path_prefix = normalize_subject_path(path_prefix) or None
+    # 备用形态：用户用空格写路径各段时（「应付账款押金 云座2号」），
+    # 主形态（按 › 等显式分隔符切）会一条都命中不了 —— 见 alt_path_prefix。
+    alt_prefix = alt_path_prefix(path_prefix)
+    alt_prefix_cf = alt_prefix.casefold() if alt_prefix else None
     if max_level is not None and int(max_level) < 1:
         raise McpBadRequest(f"max_level 必须是 ≥ 1 的整数，收到的是 {max_level!r}")
     kw_tokens, dropped_kw_tokens = split_keywords_with_overflow(keyword)
@@ -635,7 +711,12 @@ def find_subjects(
     max_lvl = int(max_level) if max_level is not None else None
     bfs_parent_first = bool(clean_prefix and not only_leaf and not clean_parent)
 
-    def _filter_catalog(cat: SubjectCatalog) -> list[SubjectCatalogEntry]:
+    def _filter_catalog(cat: SubjectCatalog,
+                        prefix_cf: Optional[str] = None) -> list[SubjectCatalogEntry]:
+        # ``prefix_cf`` 给的是**备用形态**（空格分段）：只在主形态一条都没
+        # 命中时换它再试一遍（见 alt_path_prefix 的说明）。
+        active_prefix_cf = (prefix_cf if prefix_cf is not None
+                            else clean_path_prefix_cf)
         if not cat.entries:
             return []
         if clean_exact:
@@ -666,7 +747,7 @@ def find_subjects(
                 continue
             if active_only and not e.active:
                 continue
-            if clean_path_prefix_cf and not path_prefix_matches(e.path_cf, clean_path_prefix_cf):
+            if active_prefix_cf and not path_prefix_matches(e.path_cf, active_prefix_cf):
                 continue
             if kw_variants_cf:
                 ok = True
@@ -764,6 +845,14 @@ def find_subjects(
         all_matched: list[SubjectCatalogEntry] = []
         for pair in target_pairs:
             all_matched.extend(_filter_catalog(catalogs.get(pair, SubjectCatalog((), {}, {}, {}))))
+        alt_used = False
+        if not all_matched and alt_prefix_cf:
+            all_matched = []
+            for pair in target_pairs:
+                all_matched.extend(_filter_catalog(
+                    catalogs.get(pair, SubjectCatalog((), {}, {}, {})),
+                    prefix_cf=alt_prefix_cf))
+            alt_used = bool(all_matched)
         if bfs_parent_first:
             all_matched.sort(key=lambda e: (e.book_id, e.level, e.code))
         else:
@@ -790,6 +879,9 @@ def find_subjects(
             + ("查各自当前在记年度的科目表。" if year is None else f"查 {int(year)} 年度科目表。"),
             f"共命中 {total} 个科目，本次返回第 {current_page} 页（每页最多 {size} 个）。",
         ]
+        if alt_used:
+            notes.append(
+                f"path_prefix 已按**空格分段**理解：{alt_prefix}（按 › 分隔没命中）。")
         if bfs_parent_first:
             notes.append("按 code_prefix 查询且未限定末级：已按级次从浅到深排序（父级优先），避免父科目被末级明细挤出。")
         if kw_decomposed:
@@ -834,6 +926,11 @@ def find_subjects(
         (book_id, resolved_year), SubjectCatalog((), {}, {}, {})
     )
     matched = _filter_catalog(single_cat)
+    alt_used = False
+    if not matched and alt_prefix_cf:
+        # **按 › 分隔没命中，按空格分段再试一次**（用户口语常常这么写路径）。
+        matched = _filter_catalog(single_cat, prefix_cf=alt_prefix_cf)
+        alt_used = bool(matched)
     if bfs_parent_first:
         matched.sort(key=lambda e: (e.level, e.code))
     else:
@@ -853,6 +950,9 @@ def find_subjects(
     # 年度（``year`` 字段）、命中总数与分页（``paging`` 块）、父级优先排序
     # （说明里写死的那条规则）都是**静态或已有字段**，不再逐次复述。
     notes: list[str] = []
+    if alt_used:
+        notes.append(
+            f"path_prefix 已按**空格分段**理解：{alt_prefix}（按 › 分隔没命中）。")
     if kw_decomposed:
         notes.append("关键词含混合标识，已自动拆分并在完整科目路径上联合匹配："
                      + " + ".join(c.label for c in kw_clauses) + "。")
@@ -912,6 +1012,13 @@ def find_subjects(
             hint = (f"本次查的是 {resolved_year} 年度科目表，没有命中；"
                     f"但同样的{what}在 {'、'.join(str(y) for y in other)} 年的"
                     f"科目表里存在 —— 科目表每个会计年度各有一份，请显式指定 year。")
+        elif clean_path_prefix:
+            # **没命中时要说清是「写法」还是「真没有」**：path_prefix 的各段
+            # 要用 › 分隔（空格不是分隔符；段名本身带空格时要原样写）。
+            hint = ("path_prefix 没有命中。各段之间要用 › 分隔（如 "
+                    "'应付账款押金 › 云座2号'），空格不是分隔符；"
+                    "段名本身带空格时原样写即可。也可以改用 keyword="
+                    "'押金 云座2号 712'（空格多词 AND）或 code_prefix 下钻。")
 
     return envelope(FindSubjectsResult,
         caliber="subject",

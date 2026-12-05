@@ -263,6 +263,12 @@ class ListBooksResult(McpResult):
 
 class PeriodRow(_Row):
     """一个会计期间。"""
+    pending_invoices: int = Field(
+        default=0,
+        description="**该期还有多少张发票没转凭证**（按开票月归期，status=READY）。「这一期记完了吗」不能只看凭证数 —— 发票没转，账上就是没记")
+    unmatched_transactions: int = Field(
+        default=0,
+        description="**该期银行流水里还有多少笔没关联凭证**（按交易日归期）。银行侧有流水、账面没分录，就是这一笔没入账")
 
     id: int = Field(description="期间 id")
     code: str = Field(description="期间编码，形如 2026-01")
@@ -285,6 +291,9 @@ class ListPeriodsResult(McpResult):
     book_id: int = Field(description="账套 id")
     items: list[PeriodRow] = Field(default_factory=list, description="期间清单")
     total: int = Field(description="期间总数")
+    statement_coverage: Optional[str] = Field(
+        default=None,
+        description="**银行侧对账单覆盖到哪一天**（最近一份的结束日）。没有导入过对账单时为 null —— 银行侧没有数据，**不代表那些月份没有收支**")
 
 
 class SubjectRow(_Row):
@@ -860,6 +869,9 @@ class MonthlyDetailResult(McpResult):
 
     coverage: Optional[Coverage] = Field(
         default=None, description="本次统计实际覆盖了多少凭证")
+    carry_forward_excluded: bool = Field(
+        default=True,
+        description="**本工具默认剔除损益结转分录**（与 ledger_balance / search_vouchers / render_report 默认**含**结转相反 —— 它们要显式传 exclude_carry_forward=true 才是同一口径）。看这个字段就知道这次的数是结转前还是结转后")
 
     book_id: int = Field(description="账套 id")
     year: int = Field(description="该期间所属年度")
@@ -1426,6 +1438,12 @@ class RenderReportResult(McpResult):
         default=True,
         description="本次取数是否包含**未记账**凭证（默认含 —— 当期通常还没"
                     "结账；false＝只含已记账）")
+    caliber_label: str = Field(
+        default="",
+        description="**这张表是什么口径**（直接读它，不要自己推）：草稿口径（含"
+                    "未记账凭证，不能当定稿）／已记账口径。含未记账时表里的数会"
+                    "随未记账凭证变化 —— 要对外报送请先传 include_unposted=false"
+                    "或等这些凭证记账后重取")
     books: list[ReportBook] = Field(
         default_factory=list,
         description="传了 book_ids 时**附加账套**逐本渲染的独立报表（锚点账套就是"
@@ -1468,6 +1486,8 @@ class FundLineRow(_Row):
 
     id: str = Field(default="", description="稳定交易标识（普通账户为流水行 id，共享卡为宿主交易 id，形如 tx-2258）")
     tx_date: str = Field(default="", description="交易日期 YYYY-MM-DD；无法识别时为空串")
+    date: str = Field(default="",
+        description="与 tx_date 同一个值（别名：流水行的日期字段就叫 date 的地方，按 tx_date / date 任取都行）")
     tx_time: str = Field(default="", description="交易时间；原文件没有时为空串")
     direction: str = Field(default="", description="IN 收入 / OUT 支出 / UNKNOWN 未知")
     amount: Optional[str] = Field(default=None, description="交易金额，两位小数正数字符串")
