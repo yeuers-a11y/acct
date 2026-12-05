@@ -193,3 +193,146 @@ def test_没截断时分页块说没截(db, book, make_voucher, admin_user,
     assert result.artifact is None
     assert result.paging.truncated is False
     assert result.paging.returned == len(result.items)
+
+
+class _Detail(BaseModel):
+    text: str = ""
+
+
+class _RowWithDetail(BaseModel):
+    """顶层行里还带一层明细的行（凭证行 + 分录那种形状）。"""
+
+    n: int
+    head: str
+    details: list[_Detail] = []
+
+
+class _BigNested(McpResult):
+    """顶层列表 + 每行一个嵌套列表的出参形状。"""
+
+    caliber: str = "test"
+    items: list[_RowWithDetail] = []
+
+
+def _nested_big(count: int = 40) -> _BigNested:
+    """顶层行**自己就占大头字节**、每行只带三条明细的那种形状。"""
+    return _BigNested(items=[
+        _RowWithDetail(n=i, head="固定字段" * 40,
+                       details=[_Detail(text="明细" * 30) for _ in range(3)])
+        for i in range(count)])
+
+
+def test_内联体一定收得回预算里(artifact_env, monkeypatch):
+    """回归：收敛顺序改成「先砍嵌套」后，内联体曾留在预算之外。
+
+    死路径（父行已经被顶层裁掉的明细）也会被算进「先砍嵌套」那一轮 ——
+    砍它一个字节都不减，却把 64 次迭代预算吃光，顶层一次都没被裁。
+    实测内联 85 703 B、预算只有 65 536 B（改动前是 43 663 B）。
+
+    **artifact 这一层的全部意义就是把内联体压回预算内**，留在预算外就等于
+    这一层白做了：响应体该多大还是多大，只是多了一句「完整结果在链接里」。
+    """
+    monkeypatch.setattr(settings, "mcp_artifact_threshold_bytes", 2000)
+    monkeypatch.setattr(settings, "mcp_artifact_preview_rows", 5)
+
+    out = artifacts.maybe_spill(_nested_big(40), ctx=make_ctx())
+
+    assert out.artifact is not None
+    body = len(out.model_dump_json().encode("utf-8"))
+    assert body <= settings.mcp_artifact_threshold_bytes, (
+        f"内联体 {body} 字节仍超预算 {settings.mcp_artifact_threshold_bytes} 字节")
+
+    # 完整数据仍在文件里 —— 收窄的是内联体，不是数据本身。
+    path = artifacts.resolve(out.artifact.url.rsplit("/", 1)[-1])
+    assert path is not None
+    assert len(json.loads(path.read_text(encoding="utf-8"))["items"]) == 40
+
+
+def test_先舍明细再舍顶层行(artifact_env, monkeypatch):
+    """收敛的**偏好**：明细先舍，顶层行留着当概览。
+
+    调用方要的往往就是「有哪几笔」：给它几张凭证头（分录另取）比给它 0 行
+    有用得多。所以顶层行要留，明细可以没有。
+    """
+    monkeypatch.setattr(settings, "mcp_artifact_threshold_bytes", 2000)
+    monkeypatch.setattr(settings, "mcp_artifact_preview_rows", 5)
+
+    out = artifacts.maybe_spill(_nested_big(40), ctx=make_ctx())
+
+    assert out.items, "顶层行应当留着当概览 —— 一行都不给等于「有数据但没给」"
+    assert all(not row.details for row in out.items), (
+        "明细应当先被舍掉 —— 顶层行留着当概览，明细另取")
+
+    # 被截掉的那几行要**说得清**：顶层共多少条、内联了几条。
+    cut = [c for c in out.artifact.truncated if c.field == "items"][0]
+    assert cut.total == 40
+    assert cut.returned == len(out.items)
+
+
+class _Link(BaseModel):
+    gid: str = ""
+
+
+class _TwoLists(McpResult):
+    """两个顶层列表、大小差很多的出参形状。"""
+
+    caliber: str = "test"
+    items: list[_RowWithDetail] = []
+    links: list[_Link] = []
+
+
+def test_两个顶层列表也收得回预算里(artifact_env, monkeypatch):
+    """顶层列表不止一个时，收敛不能只盯着最大的那一个。
+
+    「links 只有 1 条、items 有 40 条」这种形状最容易露馅：按「谁行数多砍
+    谁」会一直砍 items，links 那 1 条反倒留着 —— 但 links 本身也是字节。
+    """
+    monkeypatch.setattr(settings, "mcp_artifact_threshold_bytes", 800)
+    monkeypatch.setattr(settings, "mcp_artifact_preview_rows", 5)
+
+    out = artifacts.maybe_spill(
+        _TwoLists(items=[_RowWithDetail(n=i, head="固定字段" * 40,
+                                   details=[_Detail(text="明细" * 30)
+                                            for _ in range(3)])
+                      for i in range(40)],
+                      links=[_Link(gid="g1")]),
+        ctx=make_ctx())
+
+    assert out.artifact is not None
+    body = len(out.model_dump_json().encode("utf-8"))
+    assert body <= settings.mcp_artifact_threshold_bytes, (
+        f"内联体 {body} 字节仍超预算 {settings.mcp_artifact_threshold_bytes} 字节")
+
+    path = artifacts.resolve(out.artifact.url.rsplit("/", 1)[-1])
+    assert path is not None
+    body_file = json.loads(path.read_text(encoding="utf-8"))
+    assert len(body_file["items"]) == 40
+    assert len(body_file["links"]) == 1
+
+
+def test_单行就超预算时内联体照样收得回预算(artifact_env, monkeypatch):
+    """**兜底**：一行本身就超过预算时，内联体仍然要收进预算里。
+
+    这时顶层只能归零 —— note 会说「本次没有内联任何明细」，完整数据仍在
+    artifact 里。预算是硬约束：留在预算外就等于 artifact 这一层白做了。
+    """
+    monkeypatch.setattr(settings, "mcp_artifact_threshold_bytes", 2000)
+    monkeypatch.setattr(settings, "mcp_artifact_preview_rows", 5)
+
+    out = artifacts.maybe_spill(
+        _BigNested(items=[_RowWithDetail(n=1, head="巨" * 3000,
+                                      details=[_Detail(text="明细" * 30)
+                                               for _ in range(3)])]),
+        ctx=make_ctx())
+
+    assert out.artifact is not None
+    body = len(out.model_dump_json().encode("utf-8"))
+    assert body <= settings.mcp_artifact_threshold_bytes, (
+        f"内联体 {body} 字节仍超预算 {settings.mcp_artifact_threshold_bytes} 字节")
+
+    note = [n for n in out.notes if "返回体较大" in n][0]
+    assert "没有内联" in note
+
+    path = artifacts.resolve(out.artifact.url.rsplit("/", 1)[-1])
+    assert path is not None
+    assert len(json.loads(path.read_text(encoding="utf-8"))["items"]) == 1

@@ -42,6 +42,11 @@ ARTIFACT_URL_PATH = "/api/mcp/artifacts"
 #: 文件名（= 链接里的那段）的形状。校验它，路径参数就进不了目录遍历。
 ID_RE = re.compile(r"^[A-Za-z0-9_-]{32}$")
 
+#: 出参里的列表路径：``items`` / ``items[0].entries`` / ``items[0].entries[1]``。
+#: 拆成「字段名」与「下标」两种记号，用来判断某条路径当前还指不指向
+#: 返回体里的东西（见 ``maybe_spill`` 里的 ``_resolve`` / ``_is_live``）。
+_PATH_TOKEN = re.compile(r"([^.\[\]]+)|\[(\d+)\]")
+
 _cfg_warned = False
 _CREATED_DIRS: set[str] = set()
 _LAST_PURGE_AT: dict[str, float] = {}
@@ -230,64 +235,112 @@ def maybe_spill(result, *, ctx=None):
                 _set_returned_fields(row)
             _set_returned_fields(owner)
 
-    def cuts():
-        # **只报仍然存在的行的嵌套截断。** 收敛会先砍嵌套再砍顶层：顶层
-        # ``items`` 从 8 砍到 2 之后，``items[2].entries`` 这些行已经**不在
-        # 返回体里**了，再报「items[2].entries 共 3 条、没有内联」是在描述
-        # 一个调用方看不到的东西 —— 报 7 条嵌套截断而实际只有 2 行可见，
-        # 会让 agent 以为有 7 行数据没拿到。
-        live_paths: set[str] = set()
-        for path, (_total, owner, name) in totals.items():
-            if "[" in path:
-                continue
-            rows = getattr(owner, name)
-            for index in range(len(rows)):
-                live_paths.add(f"{path}[{index}]")
-        return [
-            ArtifactCut(field=field_path, returned=kept[field_path],
-                        total=totals[field_path][0])
-            for field_path in totals
-            if kept[field_path] < totals[field_path][0]
-            and ("[" not in field_path
-                 or field_path.rsplit(".", 1)[0] in live_paths)
-        ]
-
     #: **顶层列表**（``items`` / ``rows`` / ``links`` 这类没有 ``[`` 的路径）
     #: 是「这份结果里有哪些行」；嵌套列表（``items[0].entries``）是「这一行
     #: 里有哪些明细」。收敛时**先砍嵌套、最后才动顶层**。
     def _is_nested(field_path: str) -> bool:
         return "[" in field_path
 
-    #: 顶层至少保留几行。0 行预览等于「有数据但一条都不给」，agent 只能去
-    #: 开链接 —— 而它往往正是靠这几行判断「要不要去开链接」。
-    min_top = min(keep, max(1, min(
-        total for path, (total, _o, _n) in totals.items() if not _is_nested(path)
-    ) or 0))
+    def _resolve(field_path: str):
+        """路径当前指向的对象；不在返回体里了就是 None。
+
+        ``items[0].entries`` → 先取 ``result.items``，再取第 0 行，再取它的
+        ``entries``。任何一层取不到（行已被裁掉、列表已空）就是 None。
+        """
+        node = result
+        for name, index in _PATH_TOKEN.findall(field_path):
+            if index:
+                if not isinstance(node, list) or int(index) >= len(node):
+                    return None
+                node = node[int(index)]
+            else:
+                node = getattr(node, name, None)
+                if node is None:
+                    return None
+        return node
+
+    def _is_live(field_path: str) -> bool:
+        """这条路径还在返回体里吗。
+
+        **顶层被裁掉的行，它的明细跟着消失。** 砍这种「死路径」一个字节都
+        不减 —— 却要占掉一次收敛机会：实测 50 张凭证 × 3 条分录时，64 次
+        迭代预算全被这些死路径吃掉，顶层一次都没被裁。
+
+        **这是内联体收不回预算的两个成因之一**（另一个是顶层列表本身被
+        钉死成裁不动，见 :data:`_MIN_TOP_ROWS`）。两个都要治：只治一个，
+        内联体照样留在预算外（85 703 B，预算 65 536 B）。
+        """
+        if not _is_nested(field_path):
+            return True
+        return _resolve(field_path.rsplit(".", 1)[0]) is not None
+
+    def cuts():
+        # **只报仍然存在的行的嵌套截断。** 收敛会先砍嵌套再砍顶层：顶层
+        # ``items`` 从 8 砍到 2 之后，``items[2].entries`` 这些行已经**不在
+        # 返回体里**了，再报「items[2].entries 共 3 条、没有内联」是在描述
+        # 一个调用方看不到的东西 —— 报 7 条嵌套截断而实际只有 2 行可见，
+        # 会让 agent 以为有 7 行数据没拿到。
+        return [
+            ArtifactCut(field=field_path, returned=kept[field_path],
+                        total=totals[field_path][0])
+            for field_path in totals
+            if kept[field_path] < totals[field_path][0]
+            and _is_live(field_path)
+        ]
+
+    #: 顶层至少保留几行。
+    #:
+    #: **1 行，不是「按预览条数保底」。** 原来的写法是
+    #: ``min(keep, max(1, min(各顶层列表的总行数)))`` —— **只有一个顶层
+    #: 列表时它恰好等于 ``keep``**，于是 ``kept > min_top`` 永远不成立，
+    #: 顶层列表**一行都裁不掉**（凭证检索那种「就一组 items」的形状正是
+    #: 如此）。顶层行自己往往就占了大头字节，裁不动顶层就等于内联体再也
+    #: 收不回预算里：实测 50 张凭证 × 3 条分录，内联 85 703 B、预算
+    #: 65 536 B，而改动前是 43 663 B。
+    #:
+    #: 预算是硬约束，「留几行看看」是软偏好：真的一行都放不下时，连它
+    #: 一起舍掉（note 会说「本次没有内联任何明细」）。
+    _MIN_TOP_ROWS = 1
 
     def trim_largest() -> bool:
-        """把当前**行数最多**的那组减半；没有可再砍的就返回 False。
+        """砍一组，把内联体往预算里收；已经没法再砍时返回 False。
 
-        **顺序有讲究：先砍嵌套的明细组，顶层组留到最后。**
+        **顺序：先砍嵌套的明细，最后才动顶层。**
         原实现不看层级，谁行数多砍谁 —— 于是一页 8 张凭证 × 3 条分录、
         预算 2500 字节时，``items`` 会被一路砍到 0 条，只剩一句「完整结果在
         链接里」。而调用方要的往往就是「有哪几笔」这个概览：给它 8 行凭证头
         （分录另取）比给它 0 行有用得多。
 
-        **顶层也不砍到 0**：留 ``min_top`` 行（下限 1），除非它本来就只有 0 行。
+        **只砍还活着的嵌套组**（见 ``_is_live``）：父行已经被顶层裁掉的
+        明细，砍它一个字节都不减，却要占掉一次迭代预算。
+
+        **一轮砍掉所有活着的嵌套组**：嵌套是「每一行里的明细」，一起砍才
+        对得上「先砍嵌套」这句话；逐条砍要 O(组数 × log 行数) 轮 —— 50 张
+        凭证 × 20 条分录要 100 轮，每轮一次全量序列化，收敛不掉。
+
+        **顶层最后砍，下限 1 行**（见 ``_MIN_TOP_ROWS``）；连 1 行都放不下
+        时才连它一起舍掉 —— 预算是硬约束，预览偏好是软的。
         """
-        nested = [(kept[path], path) for path in totals
-                  if _is_nested(path) and kept[path]]
+        nested = [path for path in totals
+                  if _is_nested(path) and kept[path] and _is_live(path)]
         if nested:
-            _count, path = max(nested)
-            kept[path] = kept[path] // 2
+            for path in nested:
+                kept[path] = kept[path] // 2
             return True
         top = [(kept[path], path) for path in totals
-               if not _is_nested(path) and kept[path] > min_top]
-        if not top:
-            return False
-        _count, path = max(top)
-        kept[path] = max(min_top, kept[path] // 2)
-        return True
+               if not _is_nested(path) and kept[path] > _MIN_TOP_ROWS]
+        if top:
+            _count, path = max(top)
+            kept[path] = max(_MIN_TOP_ROWS, kept[path] // 2)
+            return True
+        # 预算优先于预览偏好：宁可一行不留，也要把内联体收进预算里。
+        top = [(kept[path], path) for path in totals
+               if not _is_nested(path) and kept[path]]
+        if top:
+            _count, path = max(top)
+            kept[path] = kept[path] // 2
+            return True
+        return False
 
     result.artifact = ArtifactFile(
         url=f"{base}{ARTIFACT_URL_PATH}/{artifact_id}",

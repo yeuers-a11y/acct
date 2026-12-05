@@ -152,13 +152,19 @@ _RATE_LAST_PRUNED: Optional[datetime] = None
 #: **弱引用为什么仍能防 ``id()`` 复用。** 弱引用活着 ⟺ 对象活着 ⟺ 那个 ``id()``
 #: 还是它的；弱引用死了（``ref() is None``）就说明对象已回收、那个 ``id()``
 #: 可能被别的对象复用 —— 此时这条缓存本来就该作废。
-_READONLY_FLAG_CACHE: dict[int, tuple["weakref.ref[Any]", bool]] = {}
+_READONLY_FLAG_CACHE: dict[tuple[int, int], tuple["weakref.ref[Any]", bool]] = {}
 _READONLY_FLAG_LOCK = threading.Lock()
 
 
 def _readonly_flag_cached(db: Session, user_id: int) -> bool:
-    """读账号类型标记，**同一次请求内**只查一次库。"""
-    key = id(db)
+    """读账号类型标记，**同一次请求内**只查一次库。
+
+    **键里必须带 user_id。** 缓存的值是「某一个账号是不是全局只读查询
+    账号」—— 同一个会话里问第二个账号时，命中的是第一个账号的答案。而这个
+    标记决定「这个账号能不能看见全部账套」，与 :data:`_TOKEN_CURRENT_CACHE`
+    一样把主体 id 放进键里。
+    """
+    key = (id(db), int(user_id))
     with _READONLY_FLAG_LOCK:
         hit = _READONLY_FLAG_CACHE.get(key)
         if hit is not None and hit[0]() is db:
