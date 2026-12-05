@@ -1056,9 +1056,11 @@ def _profit_mismatch(db, book_id: int, period: Period, result: dict,
     if row is None:
         return None
     if eval_ctx is not None:
+        all_subs = list(eval_ctx.subjects.values())
+        child_ids = {s.parent_id for s in all_subs if s.parent_id is not None}
         subjects = [
-            s for s in eval_ctx.subjects.values()
-            if s.is_leaf and s.category in PL_CATEGORIES
+            s for s in all_subs
+            if s.id not in child_ids and (s.category or "") in PL_CATEGORIES
         ]
     else:
         subjects = _pl_subjects(db, book_id, period.year, None)

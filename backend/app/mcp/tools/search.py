@@ -961,17 +961,28 @@ def _search_bank_global(
                 })
 
         if book_ids:
-            acct_subjects = list(db.scalars(
-                select(Subject).where(
+            # 用 DISTINCT ON (book_id, code) 在 SQL 层直接取每本账每个 1002 末级科目的最新年度行，
+            # 避免把历年重复科目 ORM 全量拉回 Python。
+            acct_rows = db.execute(
+                select(
+                    Subject.id,
+                    Subject.book_id,
+                    Subject.code,
+                    Subject.name,
+                )
+                .distinct(Subject.book_id, Subject.code)
+                .where(
                     Subject.book_id.in_(book_ids),
                     Subject.is_leaf.is_(True),
                     Subject.active.is_(True),
                     or_(*[Subject.code.startswith(p) for p in BANK_ACCOUNT_PREFIXES]),
-                ).order_by(Subject.book_id.asc(), Subject.code.asc(), Subject.year.desc())
-            ).all())
-            latest_acct: dict[tuple[int, str], Subject] = {}
-            for s in acct_subjects:
-                latest_acct.setdefault((s.book_id, s.code), s)
+                )
+                .order_by(Subject.book_id.asc(), Subject.code.asc(), Subject.year.desc())
+            ).all()
+            latest_acct: dict[tuple[int, str], tuple[int, str, str]] = {
+                (int(bid), scode): (int(sid), scode, sname)
+                for sid, bid, scode, sname in acct_rows
+            }
 
             stmt_info = db.execute(
                 select(
@@ -992,7 +1003,7 @@ def _search_bank_global(
                 if aname and aname.strip():
                     slot[2].add(aname.strip())
 
-            for (bid, scode), subj in latest_acct.items():
+            for (bid, scode), (subj_id, _code, subj_name) in latest_acct.items():
                 if (bid, scode) in shared_member_pairs:
                     continue
                 b = book_map.get(bid)
@@ -1000,17 +1011,17 @@ def _search_bank_global(
                 hay = " ".join([
                     b.name if b else "",
                     b.company_name if b else "",
-                    subj.code or "",
-                    subj.name or "",
+                    scode or "",
+                    subj_name or "",
                     " ".join(bnames),
                     " ".join(anos),
                     " ".join(anames),
                 ])
                 if all(clause_matches_text(hay, c) for c in clauses):
                     fund_sources.append({
-                        "source_id": f"account:{bid}:{subj.id}",
+                        "source_id": f"account:{bid}:{subj_id}",
                         "kind": "ACCOUNT",
-                        "name": subj.name,
+                        "name": subj_name,
                         "bank_name": "、".join(sorted(bnames)),
                         "account_no": "、".join(sorted(anos)),
                         "book_id": bid,

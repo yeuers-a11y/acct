@@ -177,4 +177,167 @@ class Timer:
         return int((time.perf_counter() - self._start) * 1000)
 
 
-__all__ = ["AUDITABLE_ARGS", "Timer", "log_read"]
+# --------------------------------------------------------------------- 异步批量读取审计
+#
+# 每次 MCP 只读调用都同步开事务 + WAL fsync 会在高并发下额外增加 2~10ms 延迟与连接池争抢。
+# 这里提供轻量后台批处理线程：按批次（最多 32 条或 0.5 秒）在单事务里落库；
+# 队列满时自动回退同步写，撞外键（IntegrityError）时按单条置空 book_id 重试，不丢审计。
+
+import atexit
+import logging
+import queue
+import threading
+
+from sqlalchemy.exc import IntegrityError
+
+from app.core.db import SessionLocal
+
+_audit_log = logging.getLogger("cwq")
+_AUDIT_QUEUE_MAX = 4096
+_AUDIT_BATCH_SIZE = 32
+_AUDIT_FLUSH_INTERVAL_S = 0.5
+
+_audit_queue: "queue.Queue[Optional[dict[str, Any]]]" = queue.Queue(maxsize=_AUDIT_QUEUE_MAX)
+_audit_worker_lock = threading.Lock()
+_audit_worker_thread: Optional[threading.Thread] = None
+
+
+def write_read_audit_sync(payload: dict[str, Any]) -> None:
+    """同步写入单条 MCP 读取审计（撞 book_id 外键时置空重试一次）。"""
+    request_id = payload.get("request_id", "-")
+    kwargs = {
+        "principal": payload["principal"],
+        "tool": payload["tool"],
+        "book_id": payload.get("book_id"),
+        "args": payload.get("args"),
+        "result_count": payload.get("result_count"),
+        "elapsed_ms": payload.get("elapsed_ms"),
+        "error_code": payload.get("error_code"),
+    }
+    try:
+        with SessionLocal.begin() as audit_db:
+            log_read(audit_db, **kwargs)
+        return
+    except IntegrityError:
+        _audit_log.warning(
+            "MCP 读取审计的 book_id 在库里不存在，外键列置空重写 "
+            "rid=%s tool=%s book_id=%s",
+            request_id, kwargs["tool"], kwargs["book_id"],
+        )
+    except Exception:  # pragma: no cover - 审计不该拖垮业务
+        _audit_log.exception(
+            "MCP 读取审计写入失败 rid=%s tool=%s", request_id, kwargs["tool"]
+        )
+        return
+
+    try:
+        with SessionLocal.begin() as audit_db:
+            log_read(audit_db, book_id_in_row=None, **kwargs)
+    except Exception:  # pragma: no cover - 审计不该拖垮业务
+        _audit_log.exception(
+            "MCP 读取审计写入失败（book_id 置空后仍失败）rid=%s tool=%s",
+            request_id, kwargs["tool"],
+        )
+
+
+def _flush_batch(batch: list[dict[str, Any]]) -> None:
+    if not batch:
+        return
+    if len(batch) == 1:
+        write_read_audit_sync(batch[0])
+        return
+    try:
+        with SessionLocal.begin() as audit_db:
+            for item in batch:
+                log_read(
+                    audit_db,
+                    principal=item["principal"],
+                    tool=item["tool"],
+                    book_id=item.get("book_id"),
+                    args=item.get("args"),
+                    result_count=item.get("result_count"),
+                    elapsed_ms=item.get("elapsed_ms"),
+                    error_code=item.get("error_code"),
+                )
+        return
+    except IntegrityError:
+        # 批次里有无效 book_id 时退回逐条写入，保证同批其余正常审计不丢失。
+        for item in batch:
+            write_read_audit_sync(item)
+    except Exception:  # pragma: no cover
+        _audit_log.exception("MCP 读取审计批量落库失败（批大小=%d）", len(batch))
+
+
+def _audit_worker_loop() -> None:
+    while True:
+        try:
+            first = _audit_queue.get(timeout=_AUDIT_FLUSH_INTERVAL_S)
+        except queue.Empty:
+            continue
+        if first is None:
+            _audit_queue.task_done()
+            return
+        batch = [first]
+        deadline = time.monotonic() + _AUDIT_FLUSH_INTERVAL_S
+        while len(batch) < _AUDIT_BATCH_SIZE:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                nxt = _audit_queue.get(timeout=remaining)
+            except queue.Empty:
+                break
+            if nxt is None:
+                _flush_batch(batch)
+                for _ in batch:
+                    _audit_queue.task_done()
+                _audit_queue.task_done()
+                return
+            batch.append(nxt)
+        try:
+            _flush_batch(batch)
+        finally:
+            for _ in batch:
+                _audit_queue.task_done()
+
+
+def _ensure_audit_worker() -> None:
+    global _audit_worker_thread
+    if _audit_worker_thread is not None and _audit_worker_thread.is_alive():
+        return
+    with _audit_worker_lock:
+        if _audit_worker_thread is not None and _audit_worker_thread.is_alive():
+            return
+        t = threading.Thread(
+            target=_audit_worker_loop,
+            name="mcp-read-audit-worker",
+            daemon=True,
+        )
+        t.start()
+        _audit_worker_thread = t
+
+
+def enqueue_read_audit(payload: dict[str, Any]) -> None:
+    """将一条 MCP 读取审计推入后台批处理队列；队列满时同步落库防丢。"""
+    _ensure_audit_worker()
+    try:
+        _audit_queue.put_nowait(payload)
+    except queue.Full:
+        _audit_log.warning("MCP 读取审计队列已满，退回同步写入 tool=%s", payload.get("tool"))
+        write_read_audit_sync(payload)
+
+
+def flush_read_audit(timeout: float = 5.0) -> None:
+    """等待后台队列中的审计全部落库（用于进程退出或单测显式同步）。"""
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    while _audit_queue.unfinished_tasks > 0 and time.monotonic() < deadline:
+        time.sleep(0.01)
+
+
+atexit.register(flush_read_audit)
+
+
+__all__ = [
+    "AUDITABLE_ARGS", "Timer", "WRITE_TOOLS",
+    "enqueue_read_audit", "flush_read_audit", "log_read", "write_read_audit_sync",
+]

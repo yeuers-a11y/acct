@@ -311,9 +311,12 @@ def _money_param(value, name: str) -> Optional[Decimal]:
     if value in (None, ""):
         return None
     try:
-        return money_value(value)
+        amount = money_value(value)
     except (InvalidOperation, ArithmeticError, ValueError):
         raise McpBadRequest(f"{name} 不是合法金额：{value!r}") from None
+    if not amount.is_finite():
+        raise McpBadRequest(f"{name} 必须是有限金额：{value!r}")
+    return amount
 
 
 def _status_filter(status: Optional[str], include_unposted: bool) -> Optional[str]:
@@ -1048,10 +1051,14 @@ def _search_vouchers_zero_hints(
     match_abs_amount: bool,
     status_filter: Optional[str],
     period_label: str,
+    time_budget_seconds: float = 2.0,
 ) -> list[str]:
-    """0 命中冷路径的智能指路探测（正常有结果时完全不执行）。"""
+    """0 命中冷路径的智能指路探测（正常有结果时完全不执行，并受时间预算保护）。"""
+    import time
+
     db = tc.db
     hints: list[str] = []
+    deadline = time.perf_counter() + max(0.0, float(time_budget_seconds))
     kw_tokens = split_keywords(keyword)
     any_tokens = split_keywords(any_keyword)
     probe_tokens = any_tokens or kw_tokens
@@ -1075,7 +1082,8 @@ def _search_vouchers_zero_hints(
                 "请改用 subject_keyword 或 any_keyword。")
 
     # 2) 单年查询 0 命中 → 查本账套其他年度是否有命中
-    if not multi_year and (probe_tokens or min_amt is not None or max_amt is not None):
+    if (time.perf_counter() < deadline and not multi_year
+            and (probe_tokens or min_amt is not None or max_amt is not None)):
         other_stmt = (
             select(Period.year)
             .join(Voucher, Voucher.period_id == Period.id)
@@ -1121,7 +1129,8 @@ def _search_vouchers_zero_hints(
                 + cross_tip)
 
     # 3) 金额查空（未开绝对值）→ 看红字负数或整张凭证合计是否命中
-    if (min_amt is not None or max_amt is not None) and not match_abs_amount:
+    if (time.perf_counter() < deadline
+            and (min_amt is not None or max_amt is not None) and not match_abs_amount):
         lo_abs = abs(min_amt) if min_amt is not None else None
         hi_abs = abs(max_amt) if max_amt is not None else None
         if lo_abs is not None and hi_abs is not None and lo_abs > hi_abs:
@@ -1164,7 +1173,7 @@ def _search_vouchers_zero_hints(
                 "请改用 voucher_total_min / voucher_total_max 反查。")
 
     # 4) 查本账套银行对账单里是否有对应流水（说明钱动了但账上未入凭证）
-    if probe_tokens or min_amt is not None or max_amt is not None:
+    if time.perf_counter() < deadline and (probe_tokens or min_amt is not None or max_amt is not None):
         b_conds = [BankStatementRow.book_id == book_id]
         for tok in probe_tokens:
             like = f"%{tok}%"
@@ -1185,8 +1194,8 @@ def _search_vouchers_zero_hints(
                 f"账上未查到凭证，但本账套银行对账单里有 {bank_hit_cnt} 条匹配流水（可能尚未入账）；"
                 "可调用 list_fund_sources 与 get_fund_line 核对银行侧。")
 
-    # 5) 查其他有权限的活跃账套是否有命中 → 引导 global_search
-    if probe_tokens or min_amt is not None or max_amt is not None:
+    # 5) 查其他有权限的活跃账套是否有命中 → 引导 global_search（最重，超预算直接跳过）
+    if time.perf_counter() < deadline and (probe_tokens or min_amt is not None or max_amt is not None):
         auth_rows = accessible_books(db, tc.principal)
         other_books = {b.id: b for b, _role in auth_rows if b.id != book_id}
         if other_books:
@@ -2604,6 +2613,27 @@ def ledger_balance(
             subjects_by_year.setdefault(s.year, []).append(s)
         path_map_by_year: dict[int, dict[int, str]] = {}
 
+        # 按年度缓存「满足本次过滤条件的科目子集」，避免逐期把整张 1,500+ 科目表传进
+        # balance_sheet_of_accounts 反复拼行再丢弃（eng 已预热至止期，check 不会被使用）。
+        filtered_subs_by_year: dict[int, list[Subject]] = {}
+
+        def _keep_subject(s: Subject, path_map: dict[int, str]) -> bool:
+            if subject_scope == "top" and s.level != 1:
+                return False
+            if subject_scope == "leaf" and not s.is_leaf:
+                return False
+            if requested_codes and s.code not in requested_codes:
+                return False
+            if clean_prefixes and not any((s.code or "").startswith(pref) for pref in clean_prefixes):
+                return False
+            if want_category and s.category != want_category:
+                return False
+            if kw_clauses:
+                hay = f"{s.code or ''} {path_map.get(int(s.id), s.name or '')}"
+                if not all(clause_matches_text(hay, c) for c in kw_clauses):
+                    return False
+            return True
+
         for p in window_periods:
             year_subs = subjects_by_year.get(p.year)
             if year_subs is None:
@@ -2613,11 +2643,15 @@ def ledger_balance(
             if year_path_map is None:
                 year_path_map = build_subject_paths_from_loaded(year_subs)
                 path_map_by_year[p.year] = year_path_map
+            target_subs = filtered_subs_by_year.get(p.year)
+            if target_subs is None:
+                target_subs = [s for s in year_subs if _keep_subject(s, year_path_map)]
+                filtered_subs_by_year[p.year] = target_subs
+            if not target_subs:
+                continue
             prows, _ = balance_sheet_of_accounts(
-                db, book_id, year_subs, p, include_unposted, eng=eng)
-            for row in filter_balance_rows(prows, subject_scope):
-                if not _keep_row(row, year_path_map):
-                    continue
+                db, book_id, target_subs, p, include_unposted, eng=eng)
+            for row in prows:
                 debit, credit = cf_amounts.get(
                     (row["code"], p.ord), (_ZERO, _ZERO))
                 ytd_debit, ytd_credit = _cf_ytd_upto(row["code"], p)
@@ -3834,7 +3868,7 @@ _DESC_ACCOUNT_LEDGER = (
     "不传 keyword 时为 nonempty 只输出有发生额的期间）；要看含零发生月的完整逐月序列可显式传 periods_mode=\"full\"。"
     "支持 format=\"tsv\" 与 fields 裁剪返回列（与 ledger_balance 一致），大幅压缩大明细响应体积。"
     "**compress 参数（默认 full）**再把返回体压成**列式**：每一列要么是标量（该列所有行相同）、"
-    "要么是长度=行数的数组，**行数不变、字段不少**，读第 i 行就是 rows.amount[i]；"
+    "要么是长度=行数的数组，**行数不变、字段不少**；还原时先看列是标量还是数组：标量整列广播到每一行，数组取第 i 个元素（行数看 counts.row_count）；"
     "full 档再加连续零发生段（zero_period_runs）。压缩后 rows / periods 为空，"
     "数据在 rows_compressed / periods_compressed。"
     "**要行数组原样**传 compress=\"none\"；**只要列式、不要零发生段**（还原步骤更少，但实测比 full 略大）传 compress=\"columns\"。"
@@ -3907,8 +3941,9 @@ def get_account_ledger_line(
     compress: Annotated[Literal["none", "columns", "full"], Field(
         description="返回体压缩档位（默认 **full**）。"
                     "**columns** = 列式：每一列要么是标量（该列所有行相同）、"
-                    "要么是长度=行数的数组，**行数不变、字段不少**，读第 i 行就是 "
-                    "rows.amount[i]；体积实测降到 1/4~1/14。"
+                    "要么是长度=行数的数组，**行数不变、字段不少**。还原时"
+                    "**先看列是标量还是数组**：标量整列广播到每一行，数组取"
+                    "第 i 个元素；行数看 counts.row_count；体积实测降到 1/4~1/14。"
                     "**full** = columns 再加连续零发生段（zero_period_runs），"
                     "多一步还原但更好读。压缩后 rows / periods 为空，数据在 "
                     "rows_compressed / periods_compressed")] = "full",
@@ -4286,7 +4321,9 @@ def get_account_ledger_line(
             if selected_fields is not None:
                 src_rows = [{k: r.get(k) for k in selected_fields} for r in rows]
             rows_compressed = {"rows": columnar(src_rows),
-                              "counts": {"row_count": len(src_rows)}}
+                              "counts": {"total_rows": len(src_rows),
+                                         "row_count": len(src_rows),
+                                         "check": True}}
             if periods_out:
                 periods_compressed = compress_rows(
                     periods_out,
@@ -4297,8 +4334,9 @@ def get_account_ledger_line(
             notes.append(
                 f"compress={compress}：数据在 rows_compressed / periods_compressed，"
                 "rows / periods 为空。**形状是列式** —— 每一列要么是标量"
-                "（该列所有行相同）、要么是长度=行数的数组；**行数不变、字段不少**，"
-                "读第 i 行就是 rows.amount[i]。periods_compressed 另带 "
+                "（该列所有行相同）、要么是长度=行数的数组；**行数不变、字段不少**。"
+                "还原时先看列是标量还是数组：标量整列广播到每一行，数组取第 i 个元素"
+                "（rows_compressed.counts.row_count 是行数）。periods_compressed 另带 "
                 "zero_period_runs（连续零发生期）与 counts（行数守恒核对数："
                 "row_count + zero_months == total_rows）。")
             rows = []

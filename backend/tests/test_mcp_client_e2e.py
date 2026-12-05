@@ -63,8 +63,16 @@ def _run_client(url: str, token: str, tool_args: dict, tool_name: str = "list_pe
     return anyio.run(_main)
 
 
-def test_真实客户端能握手并拿到完整工具清单(token, book):
+def test_真实客户端能握手并拿到完整工具清单(token, book, monkeypatch):
     """initialize → tools/list → tools/call 一步都不能断。"""
+    from app.core.config import settings
+
+    # MCP_HIDE_DISABLED_TOOLS 默认开启：要验证全量 23 工具清单需打开各写入开关。
+    monkeypatch.setattr(settings, "mcp_write_proposals_enabled", True)
+    monkeypatch.setattr(settings, "mcp_accounting_proposals_enabled", True)
+    monkeypatch.setattr(settings, "mcp_report_writes_enabled", True)
+    monkeypatch.setattr(settings, "mcp_sharedcard_writes_enabled", True)
+
     init, tools, call = _run_client(
         "http://testserver/api/mcp", token, {"book_id": book.id})
 

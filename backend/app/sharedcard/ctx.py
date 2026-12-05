@@ -244,6 +244,10 @@ class _Data:
         user = self._ctx.user
         if scope == "book":
             if across_books:
+                # 全局只读查询账号在 UserBook 里零行但可读全部账套（仅限读操作）。
+                if not write and bool(getattr(user, "is_readonly_all_books", False)):
+                    from sqlalchemy import true as _sql_true
+                    return _sql_true()
                 return model.book_id.in_(
                     select(UserBook.book_id).where(UserBook.user_id == user.id))
             if type(book_id) is not int:

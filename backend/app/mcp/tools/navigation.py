@@ -649,20 +649,15 @@ def list_periods(
     if year is not None:
         periods = [p for p in periods if p.year == int(year)]
     totals, posted = _voucher_counts(db, book_id, periods)
-    from_ord = periods[0].ord if periods else None
-    to_ord = periods[-1].ord if periods else None
-    carry_periods = (
-        _carry_forward_period_ids(db, book_id, from_ord=from_ord, to_ord=to_ord)
-        if periods else set()
-    )
     carry_counts = _carry_forward_voucher_counts(db, book_id, periods)
     pending_inv, unmatched_tx, statement_cover = _pending_counts(db, book.id, periods)
     items = []
     for period in periods:
         item = period_dict(period, vouchers=totals.get(period.id, 0),
                            posted=posted.get(period.id, 0))
-        item["has_carry_forward"] = period.id in carry_periods
-        item["carry_forward_vouchers"] = carry_counts.get(period.id, 0)
+        cf_count = carry_counts.get(period.id, 0)
+        item["has_carry_forward"] = cf_count > 0
+        item["carry_forward_vouchers"] = cf_count
         key = (int(period.year), int(period.month))
         item["pending_invoices"] = pending_inv.get(key, 0)
         item["unmatched_transactions"] = unmatched_tx.get(key, 0)

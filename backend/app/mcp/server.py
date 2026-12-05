@@ -481,16 +481,55 @@ def _unknown_args_message(tool_name: str, unknown: list[str],
     )
 
 
+def _hidden_write_tools() -> set[str]:
+    """根据当前 HTTP 请求的账号能力与写入开关，决定 ``tools/list`` 应隐藏的写工具集合。
+
+    * 非 HTTP 上下文（例如单测直接调 ``mcp_server.list_tools()``）一律返回空集，
+      保证内省与全量 schema 回归测试始终看到全部 23 个工具；
+    * 全局只读查询账号（``is_readonly_all_books=True``）自动隐藏全部 6 个写工具，
+      减少 ~35 KB 无关 schema 并避免模型误调写入口；
+    * ``settings.mcp_hide_disabled_tools=True``（默认开启）时，按各写入开关与
+      总闸 ``mcp_proposals_kill_switch`` 隐藏未启用的写工具。
+    """
+    from app.mcp.asgi import current_request_capability
+    from app.mcp.audit import WRITE_TOOLS
+
+    cap = current_request_capability()
+    if cap is None:
+        return set()
+    if cap.get("is_readonly_all_books"):
+        return set(WRITE_TOOLS)
+    if not getattr(settings, "mcp_hide_disabled_tools", True):
+        return set()
+    if settings.mcp_proposals_kill_switch:
+        return set(WRITE_TOOLS)
+    hidden: set[str] = set()
+    if not settings.mcp_write_proposals_enabled:
+        hidden.add("propose_voucher_changes")
+    if not settings.mcp_accounting_proposals_enabled:
+        hidden.add("propose_accounting_changes")
+    if not settings.mcp_report_writes_enabled:
+        hidden.add("modify_report")
+    if not settings.mcp_sharedcard_writes_enabled:
+        hidden.update({"link_shared_card_vouchers", "unlink_shared_card_vouchers"})
+    return hidden
+
+
 class AcctMCPServer(MCPServer):
-    """不对外发布 ``outputSchema``、拦截未知参数并中文化顶层校验错误的 MCP 服务端。"""
+    """不对外发布 ``outputSchema``、按能力动态过滤写工具、拦截未知参数并中文化顶层校验错误的 MCP 服务端。"""
 
     async def list_tools(self):
         tools = await super().list_tools()
+        hidden = _hidden_write_tools()
+        visible = []
         for tool in tools:
+            if hidden and tool.name in hidden:
+                continue
             tool.output_schema = None
             if isinstance(tool.input_schema, dict):
                 _strip_schema_titles(tool.input_schema)
-        return tools
+            visible.append(tool)
+        return visible
 
     async def call_tool(self, name: str, arguments: dict, context=None):
         from mcp.server.mcpserver.exceptions import ToolError

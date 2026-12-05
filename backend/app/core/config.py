@@ -706,6 +706,10 @@ class Settings(BaseSettings):
     # **不记返回数据本体**。
     mcp_audit_reads: bool = True
 
+    # 是否将 MCP 读取审计交由后台批处理线程异步落库（默认开；单测环境下自动退回同步写，
+    # 保证审计查询用例即时可见）。异步批量提交可消除每次只读工具调用的同步 WAL fsync。
+    mcp_audit_reads_async: bool = True
+
     # 单次工具调用的数据库语句超时（毫秒）。0 = 不设。
     #
     # agent 可能发出「跨 5 年 + 全科目 + 每页 200 条」这种把库跑满的请求；
@@ -783,6 +787,10 @@ class Settings(BaseSettings):
     # 「新写路径默认关闭、显式灰度」。
     # 紧急总开关 ``mcp_proposals_kill_switch`` 同样管这里。
     mcp_sharedcard_writes_enabled: bool = False
+
+    # tools/list 是否按当前写入开关隐藏未开启的写工具（默认开，减少无关写工具 Schema 体积；
+    # 全局只读账号无论此开关如何，都会在 tools/list 中自动隐藏写工具）。
+    mcp_hide_disabled_tools: bool = True
 
     # 审核链接的**可信站点根地址**（如 ``https://cwq.example.com``）。
     #

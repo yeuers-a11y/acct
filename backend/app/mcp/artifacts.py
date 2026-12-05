@@ -166,10 +166,29 @@ def _purge_expired(directory: Path, *, force: bool = False) -> None:
 _NON_CUTTABLE_FIELDS = frozenset({"columns", "cols", "members", "book_hits", "touched_subjects"})
 
 
-def _cut_candidates(model, path=""):
-    """模型树里可以截成预览的列表：顶层与嵌套都收。
+#: 支持截断预览的列式压缩块字段名（compress="columns" / "full" 产出的 dict 块）。
+_COLUMNAR_FIELDS = frozenset({"rows_compressed", "period_rows_compressed", "periods_compressed"})
 
-    只认模型行（``list[str]`` 的 notes 不动），保留表头与成员元数据。
+
+def _columnar_row_count(block: object) -> int:
+    """判断一个对象是否是可截断的列式压缩块；是则返回行数，否则返回 0。"""
+    if not isinstance(block, dict):
+        return 0
+    rows = block.get("rows")
+    counts = block.get("counts")
+    if not isinstance(rows, dict) or not isinstance(counts, dict):
+        return 0
+    try:
+        n = int(counts.get("row_count") or 0)
+    except (TypeError, ValueError):
+        return 0
+    return n if n > 0 else 0
+
+
+def _cut_candidates(model, path=""):
+    """模型树里可以截成预览的列表与列式压缩块：顶层与嵌套都收。
+
+    只认模型行（``list[str]`` 的 notes 不动）和列式压缩块，保留表头与成员元数据。
     路径用于说明「凭证没删，是它的 entries 被截了」。
     """
     found = []
@@ -181,9 +200,11 @@ def _cut_candidates(model, path=""):
         if isinstance(value, BaseModel):
             found.extend(_cut_candidates(value, field_path))
         elif isinstance(value, list) and value and isinstance(value[0], BaseModel):
-            found.append((model, name, field_path))
+            found.append((model, name, field_path, "list"))
             for index, item in enumerate(value):
                 found.extend(_cut_candidates(item, f"{field_path}[{index}]"))
+        elif name in _COLUMNAR_FIELDS and _columnar_row_count(value) > 0:
+            found.append((model, name, field_path, "columnar"))
     return found
 
 
@@ -246,18 +267,44 @@ def maybe_spill(result, *, ctx=None):
     expires_at = time.strftime(
         "%Y-%m-%dT%H:%M:%SZ", time.gmtime(mtime + _ttl()))
 
-    totals = {field_path: (len(getattr(owner, name)), owner, name)
-              for owner, name, field_path in candidates}
-    kept = {field_path: min(total, keep) for field_path, (total, _o, _n) in totals.items()}
+    totals = {}
+    orig_columnar: dict[str, dict] = {}
+    for owner, name, field_path, kind in candidates:
+        val = getattr(owner, name)
+        if kind == "columnar":
+            total_n = _columnar_row_count(val)
+            totals[field_path] = (total_n, owner, name, kind)
+            orig_columnar[field_path] = dict(val.get("rows") or {})
+        else:
+            totals[field_path] = (len(val), owner, name, kind)
+    kept = {field_path: min(total, keep) for field_path, (total, _o, _n, _k) in totals.items()}
 
     def apply() -> None:
-        """按 ``kept`` 把每组列表截成预览，并同步行上的完整性字段。"""
-        for field_path, (_total, owner, name) in totals.items():
-            rows = getattr(owner, name)[:kept[field_path]]
-            setattr(owner, name, rows)
-            for row in rows:
-                _set_returned_fields(row)
-            _set_returned_fields(owner)
+        """按 ``kept`` 把每组列表/列式压缩块截成预览，并同步行上的完整性字段。"""
+        for field_path, (total_n, owner, name, kind) in totals.items():
+            k = kept[field_path]
+            if kind == "columnar":
+                block = getattr(owner, name)
+                if isinstance(block, dict):
+                    if k <= 0:
+                        block["rows"] = {}
+                    else:
+                        src = orig_columnar[field_path]
+                        block["rows"] = {
+                            col: (v[:k] if isinstance(v, list) else v)
+                            for col, v in src.items()
+                        }
+                    counts = block.get("counts")
+                    if isinstance(counts, dict):
+                        counts["row_count"] = k
+                        if "check" in counts:
+                            counts["check"] = (k == total_n)
+            else:
+                rows = getattr(owner, name)[:k]
+                setattr(owner, name, rows)
+                for row in rows:
+                    _set_returned_fields(row)
+                _set_returned_fields(owner)
 
     #: **顶层列表**（``items`` / ``rows`` / ``links`` 这类没有 ``[`` 的路径）
     #: 是「这份结果里有哪些行」；嵌套列表（``items[0].entries``）是「这一行
@@ -326,36 +373,25 @@ def maybe_spill(result, *, ctx=None):
     #: 一起舍掉（note 会说「本次没有内联任何明细」）。
     _MIN_TOP_ROWS = 1
 
-    def trim_largest() -> bool:
-        """砍一组，把内联体往预算里收；已经没法再砍时返回 False。
+    def trim_largest(cur_size: int) -> bool:
+        """按超限比例快速收窄一组，把内联体往预算里收；已经没法再砍时返回 False。
 
-        **顺序：先砍嵌套的明细，最后才动顶层。**
-        原实现不看层级，谁行数多砍谁 —— 于是一页 8 张凭证 × 3 条分录、
-        预算 2500 字节时，``items`` 会被一路砍到 0 条，只剩一句「完整结果在
-        链接里」。而调用方要的往往就是「有哪几笔」这个概览：给它 8 行凭证头
-        （分录另取）比给它 0 行有用得多。
-
-        **只砍还活着的嵌套组**（见 ``_is_live``）：父行已经被顶层裁掉的
-        明细，砍它一个字节都不减，却要占掉一次迭代预算。
-
-        **一轮砍掉所有活着的嵌套组**：嵌套是「每一行里的明细」，一起砍才
-        对得上「先砍嵌套」这句话；逐条砍要 O(组数 × log 行数) 轮 —— 50 张
-        凭证 × 20 条分录要 100 轮，每轮一次全量序列化，收敛不掉。
-
-        **顶层最后砍，下限 1 行**（见 ``_MIN_TOP_ROWS``）；连 1 行都放不下
-        时才连它一起舍掉 —— 预算是硬约束，预览偏好是软的。
+        **顺序：先砍嵌套的明细，最后才动顶层。** 按 ``threshold / cur_size``
+        估算缩减比例（与折半取较小值），使超大结果在 2~4 次序列化内收敛，
+        避免逐次折半消耗 64 轮全量序列化。
         """
+        ratio = max(0.05, min(0.5, (threshold * 0.85) / max(1, cur_size)))
         nested = [path for path in totals
                   if _is_nested(path) and kept[path] and _is_live(path)]
         if nested:
             for path in nested:
-                kept[path] = kept[path] // 2
+                kept[path] = min(kept[path] // 2, int(kept[path] * ratio))
             return True
         top = [(kept[path], path) for path in totals
                if not _is_nested(path) and kept[path] > _MIN_TOP_ROWS]
         if top:
             _count, path = max(top)
-            kept[path] = max(_MIN_TOP_ROWS, kept[path] // 2)
+            kept[path] = max(_MIN_TOP_ROWS, min(kept[path] // 2, int(kept[path] * ratio)))
             return True
         # 预算优先于预览偏好：宁可一行不留，也要把内联体收进预算里。
         top = [(kept[path], path) for path in totals
@@ -399,7 +435,7 @@ def maybe_spill(result, *, ctx=None):
         result.artifact.truncated = cuts()
         result.notes[note_index] = note_text()
         size = _size(result.model_dump_json())
-        if size <= threshold or not trim_largest():
+        if size <= threshold or not trim_largest(size):
             break
 
     # **``paging.returned`` 要说「这次内联了几条」**，不是页长：截成预览之后

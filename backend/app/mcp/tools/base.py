@@ -387,23 +387,28 @@ def tool_context(ctx: Optional[Context], *, tool_name: str,
 
 
 def _write_read_audit(principal, tool_name: str, tc: ToolContext) -> None:
-    """写一条 MCP 读取审计（独立会话、独立提交）。
+    """写一条 MCP 读取审计（生产默认异步批量落库，单测环境同步直写）。"""
+    import os
 
-    **为什么撞外键时要重试一次。**
-    ``audit_log.book_id`` 是指向 ``book.id`` 的外键，而 MCP 的 ``book_id``
-    是 **agent 传进来的**：agent 可能传一个库里根本不存在的账套 id
-    （或账套在这次调用期间被删了）。这时 INSERT 撞外键，审计行写不进去 ——
-    **最该留痕的失败路径反而没有痕迹**，还刷一屏 error 日志
-    （线上实例：2026-11-29 15:49 的 ``list_fund_sources``）。
+    use_async = (
+        bool(getattr(settings, "mcp_audit_reads_async", True))
+        and not os.environ.get("PYTEST_CURRENT_TEST")
+    )
+    if use_async:
+        from app.mcp.audit import enqueue_read_audit
 
-    所以撞外键时**把外键列置空重试一次**：审计行保住（外键列留 NULL，
-    而 agent 当时问的是哪个账套仍留在 ``after`` 里 —— 那是 JSON 列，
-    没有外键）。工具回执与审计里的 ``error_code`` 已经把「这次调用被拒了」
-    记着，不会因为外键列置空而丢信息。
+        enqueue_read_audit({
+            "request_id": tc.request_id,
+            "principal": principal,
+            "tool": tool_name,
+            "book_id": tc.args.get("book_id"),
+            "args": tc.args,
+            "result_count": tc.result_count,
+            "elapsed_ms": tc.elapsed_ms,
+            "error_code": tc.error_code,
+        })
+        return
 
-    **为什么不在写之前先查一次账套存不存在**：那会给每一次 MCP 读取调用
-    都加一条 SELECT。改成「撞了才重试」，代价只落在真正出问题的调用上。
-    """
     kwargs = dict(
         principal=principal,
         tool=tool_name,

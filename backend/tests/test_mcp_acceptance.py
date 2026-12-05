@@ -183,14 +183,19 @@ def test_连续二十次调用都正常(client, auth, admin_user, book):
 
 # --------------------------------------------------------------------- 工具清单
 
-def test_agent能拿到完整的工具清单(client, auth, admin_user):
-    """``tools/list`` 要给得出完整的 21 个工具（14 查询 + 3 提案 + 2 报表 + 2 对账关联）
-    与参数 schema。
+def test_agent能拿到完整的工具清单(client, auth, admin_user, monkeypatch):
+    """``tools/list`` 要给得出完整的 23 个工具（开启全部写入开关时）与参数 schema。
 
     agent 靠这份清单决定「先调哪个、传什么参数」—— 清单不全就等于有工具
     调不到。
     """
+    from app.core.config import settings
     from tests.test_mcp_auth import issue, mcp_post
+
+    monkeypatch.setattr(settings, "mcp_write_proposals_enabled", True)
+    monkeypatch.setattr(settings, "mcp_accounting_proposals_enabled", True)
+    monkeypatch.setattr(settings, "mcp_report_writes_enabled", True)
+    monkeypatch.setattr(settings, "mcp_sharedcard_writes_enabled", True)
 
     token = issue(client, auth, admin_user.id)
     r = mcp_post(client, token, "tools/list")

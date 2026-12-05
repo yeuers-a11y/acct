@@ -33,6 +33,7 @@ Starlette 的 ``Mount`` 要求路径带尾斜杠：``Mount("/api/mcp")`` 匹配�
 """
 from __future__ import annotations
 
+import contextvars
 import logging
 from typing import Optional
 
@@ -43,7 +44,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 from app.core.db import SessionLocal
 
 from app.mcp.auth import (McpPrincipal, check_rate_limit, extract_bearer,
-                          verify_token)
+                          is_readonly_all_books, verify_token)
 from app.mcp.errors import McpAuthError, McpRateLimited
 
 log = logging.getLogger("cwq")
@@ -56,6 +57,17 @@ MCP_INNER_PATH = "/mcp"
 
 #: scope["state"] 里放主体的键名。
 PRINCIPAL_KEY = "mcp_principal"
+
+#: 当前 HTTP 请求的能力快照（用于 ``AcctMCPServer.list_tools`` 按账号能力动态过滤工具）。
+#: 直接在单测里调 ``mcp_server.list_tools()`` 时为 ``None``，返回完整 23 个工具。
+_CURRENT_REQUEST_CAP: contextvars.ContextVar[Optional[dict]] = contextvars.ContextVar(
+    "mcp_current_request_cap", default=None
+)
+
+
+def current_request_capability() -> Optional[dict]:
+    """返回当前 HTTP 请求的 ``{principal, is_readonly_all_books}``；无 HTTP 请求时为 None。"""
+    return _CURRENT_REQUEST_CAP.get()
 
 
 class McpPathAdapter:
@@ -148,7 +160,7 @@ class McpAuthMiddleware:
             return
 
         try:
-            principal = await anyio.to_thread.run_sync(self._verify, raw)
+            principal, readonly_all = await anyio.to_thread.run_sync(self._verify, raw)
         except McpRateLimited as exc:
             await self._reject(scope, receive, send, exc.message, status_code=429)
             return
@@ -162,21 +174,29 @@ class McpAuthMiddleware:
 
         state = scope.setdefault("state", {})
         state[PRINCIPAL_KEY] = principal
-        await self.inner(scope, receive, send)
+        cap_token = _CURRENT_REQUEST_CAP.set({
+            "principal": principal,
+            "is_readonly_all_books": readonly_all,
+        })
+        try:
+            await self.inner(scope, receive, send)
+        finally:
+            _CURRENT_REQUEST_CAP.reset(cap_token)
 
     @staticmethod
-    def _verify(raw: str) -> McpPrincipal:
+    def _verify(raw: str) -> tuple[McpPrincipal, bool]:
         with SessionLocal() as db:
             principal = verify_token(db, raw)
             # 限流：**令牌永不过期 ⇒ 泄漏窗口是无限的** ⇒ 吊销是唯一的事后
             # 手段，限流是唯一能压住「被拿去批量导出」的**事前**手段。
             # 放在令牌校验之后 —— 先确认这个令牌是真的，再去数它用了几次。
             check_rate_limit(principal.user_id)
+            readonly_all = is_readonly_all_books(db, principal.user_id)
             # 仅在 verify_token 确实刷新了 last_used_at（节流窗口已过）时提交，
             # 避免每次只读调用都做一次 WAL fsync 与令牌行锁争抢。
             if db.dirty or db.new or db.deleted:
                 db.commit()
-            return principal
+            return principal, readonly_all
 
     @staticmethod
     async def _reject(scope: Scope, receive: Receive, send: Send, message: str,
@@ -253,5 +273,5 @@ class McpEndpoint:
 __all__ = [
     "MCP_INNER_PATH", "MCP_PATH", "McpAuthMiddleware", "McpEndpoint",
     "McpPathAdapter", "PRINCIPAL_KEY", "build_mcp_asgi",
-    "principal_from_request",
+    "current_request_capability", "principal_from_request",
 ]
