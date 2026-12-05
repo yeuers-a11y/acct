@@ -44,7 +44,8 @@ from sqlalchemy import select
 
 from app.models import BankStatement, BankStatementRow, Subject
 from tests.mcp_helpers import (call_tool, call_tool_expect_error, error_of,
-                                make_principal)
+                                make_principal,
+                               period_rows_of, rows_of)
 
 
 @pytest.fixture
@@ -123,7 +124,7 @@ def test_普通账户资金线支持按月取(db, book, principal):
                          from_date="2026-07-01", to_date="2026-07-31")
 
     assert by_month["total"] == 2
-    assert by_month["rows"] == by_range["rows"], "month 与那一个月的日期区间要等价"
+    assert rows_of(by_month) == rows_of(by_range), "month 与那一个月的日期区间要等价"
     assert by_month["from_date"] == "2026-07-01"
     assert by_month["to_date"] == "2026-07-31"
 
@@ -187,7 +188,7 @@ def test_资金线行给关联凭证的记账状态(db, book, make_voucher, prin
 
     out = call_tool("get_fund_line", principal,
                     source_id=f"account:{book.id}:{account.id}", month="2026-07")
-    hit = [r for r in out["rows"] if r.get("matched_voucher_id") == voucher.id]
+    hit = [r for r in rows_of(out) if r.get("matched_voucher_id") == voucher.id]
     assert hit, "关联上的那一行要能按凭证 id 找到"
     assert hit[0]["matched_voucher_status"] == "UNPOSTED", (
         "关联凭证没记账时要看得见 —— 行上的 status=POSTED 不代表已记账")
@@ -216,7 +217,7 @@ def test_余额表合计口径写清并给过滤后合计(db, book, make_voucher
     filtered = part["filtered"]
     assert filtered["row_count"] >= 1
     # 手加本次返回的末级行，必须与 filtered_totals 一致
-    hand = sum((_money(r["ytd_credit"]) for r in part["rows"]
+    hand = sum((_money(r["ytd_credit"]) for r in rows_of(part)
                 if r["included_in_totals"]), Decimal("0"))
     assert _money(filtered["ytd_credit"]) == hand, (
         f"filtered_totals={filtered['ytd_credit']} 手加={hand}")
@@ -228,8 +229,8 @@ def test_余额行给科目编码别名(db, book, make_voucher, principal):
                  cr=[("5001", "3000.00", "收入")], posted=True)
     out = call_tool("ledger_balance", principal, book_id=book.id,
                     period_code="2026-03", code_prefixes=["5001"])
-    assert out["rows"], "要有行可查"
-    row = out["rows"][0]
+    assert rows_of(out), "要有行可查"
+    row = rows_of(out)[0]
     assert row["subject_code"] == row["code"]
     assert row["subject_name"] == row["name"]
 
@@ -261,7 +262,7 @@ def test_资金线紧凑表给出全量明细(db, book, principal):
     out = call_tool("get_fund_line", principal,
                     source_id=f"account:{book.id}:{account.id}", month="2026-07",
                     format="tsv")
-    assert out["rows"] == [], "tsv 模式下行数据在 table 里"
+    assert rows_of(out) == [], "tsv 模式下行数据在 table 里"
     lines = str(out["table"]).split("\n")
     assert lines[0].split("\t") == ["tx_date", "direction", "amount", "balance",
                                     "summary", "counterparty_name", "status"]

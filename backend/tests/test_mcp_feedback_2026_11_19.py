@@ -18,7 +18,7 @@ from sqlalchemy import select
 
 from app.core.config import settings
 from app.models import Subject
-from tests.mcp_helpers import call_tool, make_principal
+from tests.mcp_helpers import call_tool, make_principal, period_rows_of, rows_of
 
 
 @pytest.fixture
@@ -80,13 +80,13 @@ def test_余额与月度明细也带同一套分页块(db, book, make_voucher, p
 
     balance = call_tool("ledger_balance", principal, book_id=book.id,
                         period_code="2026-10", page_size=2)
-    assert balance["paging"]["returned"] == len(balance["rows"]) <= 2
+    assert balance["paging"]["returned"] == len(rows_of(balance)) <= 2
     assert balance["paging"]["total"] == balance["total"]
     assert balance["paging"]["page_size_effective"] == 2
 
     detail = call_tool("monthly_detail", principal, book_id=book.id,
                        period_code="2026-10", code_prefix="5602", page_size=1)
-    assert detail["paging"]["returned"] == len(detail["rows"]) == 1
+    assert detail["paging"]["returned"] == len(rows_of(detail)) == 1
     assert detail["paging"]["total"] == 2
     assert detail["paging"]["has_more"] is True
 
@@ -104,7 +104,7 @@ def test_账户账面线也带分页块(db, book, make_voucher, principal):
     out = call_tool("get_account_ledger_line", principal, book_id=book.id,
                     subject_id=subject_id, period_code="2026-10", page_size=1)
 
-    assert out["paging"]["returned"] == len(out["rows"]) == 1
+    assert out["paging"]["returned"] == len(rows_of(out)) == 1
     assert out["paging"]["total"] == 2
     assert out["paging"]["has_more"] is True
 

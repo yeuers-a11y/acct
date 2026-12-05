@@ -22,7 +22,7 @@ from app.mcp.caliber import decompose_search_clauses
 from app.models import AuditLog, Book, Subject, UserBook
 from app.seed.chart_of_accounts import install_chart
 from tests.conftest import build_voucher_factory
-from tests.mcp_helpers import call_tool, call_tool_expect_error, make_principal
+from tests.mcp_helpers import call_tool, call_tool_expect_error, make_principal, period_rows_of, rows_of
 
 
 @pytest.fixture
@@ -209,8 +209,8 @@ def test_黄晓楠押金两步直达_完整复现真实场景(db, admin_user, pr
     assert fs["abs_net"] == "5130.00"
     assert fs["side"] == "贷"
     # 对侧科目与现金核对一次带回
-    assert len(line["rows"]) == 1
-    row0 = line["rows"][0]
+    assert len(rows_of(line)) == 1
+    row0 = rows_of(line)[0]
     assert row0["counterparty_cash"] is True
     assert any("100203" in cp and "微信" in cp for cp in row0["counterparty_subjects"])
     assert row0["counterparty_cash_ambiguous"] is False
@@ -387,16 +387,16 @@ def test_ledger_balance_path与全路径过滤_以及复合凭证现金歧义提
         "get_account_ledger_line", principal,
         book_id=book.id, subject_code="5001", period_code="2026-04", include_counterparty=True,
     )
-    assert len(line_comp["rows"]) == 2
-    assert all(r["counterparty_cash"] is True for r in line_comp["rows"])
-    assert all(r["counterparty_cash_ambiguous"] is True for r in line_comp["rows"])
+    assert len(rows_of(line_comp)) == 2
+    assert all(r["counterparty_cash"] is True for r in rows_of(line_comp))
+    assert all(r["counterparty_cash_ambiguous"] is True for r in rows_of(line_comp))
     assert any("counterparty_cash_ambiguous=true" in n for n in line_comp["notes"])
 
     # 2) ledger_balance 输出 path、支持跨祖先 keyword 过滤与 TSV path 列
     lb = call_tool("ledger_balance", principal, book_id=book.id, period_code="2026-04", keyword="应收 甲客户")
-    assert len(lb["rows"]) == 1
-    assert lb["rows"][0]["code"] == "112201"
-    assert " › 甲客户" in lb["rows"][0]["path"]
+    assert len(rows_of(lb)) == 1
+    assert rows_of(lb)[0]["code"] == "112201"
+    assert " › 甲客户" in rows_of(lb)[0]["path"]
 
     lb_tsv = call_tool(
         "ledger_balance", principal, book_id=book.id, period_code="2026-04",

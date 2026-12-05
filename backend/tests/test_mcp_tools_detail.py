@@ -33,7 +33,7 @@ from app.mcp.auth import McpPrincipal
 from app.mcp.asgi import PRINCIPAL_KEY
 from app.mcp.tools import detail
 from app.models import Subject
-from tests.mcp_helpers import error_of
+from tests.mcp_helpers import error_of, period_rows_of, rows_of
 
 
 # --------------------------------------------------------------------- 夹具
@@ -69,7 +69,7 @@ def _call(fn, **kwargs):
 
     出参是 Pydantic 模型（``app/mcp/schemas.py``）—— 模型化是为了给 agent
     发布 JSON Schema 与结构化输出，不是为了让用例改写法。这里摊平，
-    用例读起来仍是 ``result["rows"]``。
+    用例读起来仍是 ``rows_of(result)``。
 
     出错时工具回的是 ``CallToolResult``（带 ``is_error``）—— 那不是模型，
     原样返回，让断言去查 ``is_error`` 与 ``structured_content``。
@@ -541,7 +541,7 @@ def test_monthly_detail_gives_subject_totals_over_all_pages(db, book,
     out = _call(detail.monthly_detail, ctx=ctx, book_id=book.id,
                 period_code="2026-10", code_prefix="5602", page_size=1)
     assert out["total"] == 3
-    assert len(out["rows"]) == 1              # 本页只有一条
+    assert len(rows_of(out)) == 1              # 本页只有一条
     totals = {row["subject_code"]: row for row in out["subject_totals"]}
     assert totals["560207"]["entries"] == 3
     assert totals["560207"]["debit"] == "300.00"
@@ -576,7 +576,7 @@ def test_ledger_balance_matches_api_balance(db, book, make_voucher, ctx):
 
     result = _call(detail.ledger_balance, ctx=ctx, book_id=book.id,
                                    period_code="2026-10", include_unposted=False)
-    mcp_by_code = {r["code"]: r for r in result["rows"]}
+    mcp_by_code = {r["code"]: r for r in rows_of(result)}
 
     assert mcp_by_code["560207"]["closing"] == f"{api_by_code['560207']['closing']:.2f}"
     assert mcp_by_code["560207"]["period_debit"] == \
@@ -600,7 +600,7 @@ def test_ledger_balance_side_uses_sign_not_natural_direction(db, book, make_vouc
 
     result = _call(detail.ledger_balance, ctx=ctx, book_id=book.id,
                                    period_code="2026-10")
-    row = [r for r in result["rows"] if r["code"] == "2001"]
+    row = [r for r in rows_of(result) if r["code"] == "2001"]
     assert row, "科目表里应当有 2001 短期借款"
     assert row[0]["side"] == "借"          # 按符号
     assert row[0]["direction"] == "CREDIT"  # 科目的自然方向
@@ -622,10 +622,10 @@ def test_ledger_balance_subject_scope(db, book, make_voucher, ctx):
                                  period_code="2026-10", subject_scope="top",
                                  include_zero=True)
 
-    assert len(leaf["rows"]) <= len(every["rows"])
-    assert len(top["rows"]) <= len(every["rows"])
+    assert len(rows_of(leaf)) <= len(rows_of(every))
+    assert len(rows_of(top)) <= len(rows_of(every))
     # 一级科目比全部科目少（科目表是多层的）
-    assert len(top["rows"]) < len(every["rows"])
+    assert len(rows_of(top)) < len(rows_of(every))
     # 试算合计不随档位变化
     assert leaf["check"] == every["check"]
 
@@ -640,7 +640,7 @@ def test_ledger_balance_range(db, book, make_voucher, ctx):
     result = _call(detail.ledger_balance, ctx=ctx, book_id=book.id,
                                    period_code="2026-10",
                                    from_period_code="2026-09")
-    rent = [r for r in result["rows"] if r["code"] == "560207"][0]
+    rent = [r for r in rows_of(result) if r["code"] == "560207"][0]
     assert rent["period_debit"] == "12800.00"
 
 
@@ -653,17 +653,17 @@ def test_ledger_balance_filters_and_paginates(db, book, make_voucher, ctx):
     filtered = _call(detail.ledger_balance, ctx=ctx, book_id=book.id,
                      period_code="2026-10", subject_ids=[subject.id])
     assert filtered["total"] == 1
-    assert [row["code"] for row in filtered["rows"]] == ["560207"]
+    assert [row["code"] for row in rows_of(filtered)] == ["560207"]
 
     keyword = _call(detail.ledger_balance, ctx=ctx, book_id=book.id,
                     period_code="2026-10", keyword="租赁")
     assert keyword["total"] == 1
-    assert keyword["rows"][0]["code"] == "560207"
+    assert rows_of(keyword)[0]["code"] == "560207"
 
     paged = _call(detail.ledger_balance, ctx=ctx, book_id=book.id,
                   period_code="2026-10", page=1, page_size=1)
     assert paged["total"] > 1
-    assert len(paged["rows"]) == 1
+    assert len(rows_of(paged)) == 1
 
 
 def test_跨年科目级次不一致时回400而不是栈(db, book, ctx):

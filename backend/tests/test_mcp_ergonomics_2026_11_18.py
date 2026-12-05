@@ -18,7 +18,7 @@ import pytest
 from sqlalchemy import select
 
 from app.models import Period, Subject
-from tests.mcp_helpers import call_tool, call_tool_expect_error, make_principal
+from tests.mcp_helpers import call_tool, call_tool_expect_error, make_principal, period_rows_of, rows_of
 
 
 @pytest.fixture
@@ -64,7 +64,7 @@ def test_余额默认隐藏全零科目且合计不变(db, book, make_voucher, p
                      period_code="2026-10")
 
     assert slim["total"] < full["total"], "默认应当少返回全 0 科目"
-    for row in slim["rows"]:
+    for row in rows_of(slim):
         assert any(Decimal(row[key]) != 0 for key in (
             "opening", "period_debit", "period_credit",
             "ytd_debit", "ytd_credit", "closing")), row
@@ -80,9 +80,9 @@ def test_余额行带subject_id能直接喂给别的工具(db, book, make_vouche
     make_voucher("2026-10-08", dr=[("560207", "12800.00", "10月租金")],
                  cr=[("1002", "12800.00", "付租金")], posted=True)
 
-    row = next(r for r in call_tool(
+    row = next(r for r in rows_of(call_tool(
         "ledger_balance", principal, book_id=book.id,
-        period_code="2026-10")["rows"] if r["code"] == "560207")
+        period_code="2026-10")) if r["code"] == "560207")
     assert row["subject_id"] == _subject_id(db, book, "560207")
 
     by_id = call_tool("search_vouchers", principal, book_id=book.id,
@@ -109,7 +109,7 @@ def test_父科目自动展开到末级而不是静默零条(db, book, make_vouc
     balance = call_tool("ledger_balance", principal, book_id=book.id,
                         period_code="2026-10", subject_ids=[parent],
                         subject_scope="leaf")
-    assert [r["code"] for r in balance["rows"]] == ["560207"]
+    assert [r["code"] for r in rows_of(balance)] == ["560207"]
 
 
 # ------------------------------------------------------------------ 结转
@@ -124,7 +124,7 @@ def test_损益类结转可见且可剔除(db, book, make_voucher, admin_user, p
 
     raw_out = call_tool("ledger_balance", principal, book_id=book.id,
                         period_code="2026-10", include_unposted=False)
-    rows = {r["code"]: r for r in raw_out["rows"]}
+    rows = {r["code"]: r for r in rows_of(raw_out)}
     # 口径回显：含结转/剔结转的数字都「看着正常」，光看数分不出用的是哪一份
     assert raw_out["carry_forward_excluded"] is False
     raw = rows["5001"]
@@ -140,7 +140,7 @@ def test_损益类结转可见且可剔除(db, book, make_voucher, admin_user, p
                          period_code="2026-10", include_unposted=False,
                          exclude_carry_forward=True)
     assert pure_out["carry_forward_excluded"] is True
-    pure = {r["code"]: r for r in pure_out["rows"]}
+    pure = {r["code"]: r for r in rows_of(pure_out)}
     assert Decimal(pure["5001"]["period_debit"]) == 0, "结转分录应被剔除"
     assert Decimal(pure["5001"]["period_credit"]) == Decimal("1000.00")
     # 期末回到结转前的账：贷方 1000（closing 是绝对值，方向在 side）
@@ -161,7 +161,7 @@ def test_金额可选数字余额可选紧凑表(db, book, make_voucher, princip
 
     numeric = call_tool("ledger_balance", principal, book_id=book.id,
                         period_code="2026-10", numeric=True)
-    assert isinstance(numeric["rows"][0]["closing"], float)
+    assert isinstance(rows_of(numeric)[0]["closing"], float)
 
     table = call_tool("ledger_balance", principal, book_id=book.id,
                       period_code="2026-10", format="tsv",
@@ -169,7 +169,7 @@ def test_金额可选数字余额可选紧凑表(db, book, make_voucher, princip
     lines = table["table"].splitlines()
     assert lines[0] == "code\tname\tclosing"
     assert len(lines) == table["total"] + 1
-    assert table["rows"] == []
+    assert rows_of(table) == []
 
     failure = call_tool_expect_error(
         "ledger_balance", principal, book_id=book.id,
@@ -245,7 +245,7 @@ def test_monthly_detail一次拼出当月明细表(db, book, make_voucher, princ
     out = call_tool("monthly_detail", principal, book_id=book.id,
                     period_code="2026-10", code_prefix="5602")
     assert out["total"] == 1
-    row = out["rows"][0]
+    row = rows_of(out)[0]
     assert row["subject_code"] == "560207"
     assert row["subject_name"] == "房屋租赁费"
     assert row["date"] == "2026-10-08"
@@ -260,8 +260,8 @@ def test_monthly_detail默认剔除结转(db, book, make_voucher, admin_user, pr
                  cr=[("5001", "1000.00", "收入")], posted=True)
     _carry_forward(db, book, admin_user, "2026-10")
 
-    rows = call_tool("monthly_detail", principal, book_id=book.id,
-                     period_code="2026-10", code_prefix="50")["rows"]
+    rows = rows_of(call_tool("monthly_detail", principal, book_id=book.id,
+                     period_code="2026-10", code_prefix="50"))
     assert [r["summary"] for r in rows] == ["收入"], "结转凭证应当默认被剔除"
 
 
@@ -301,10 +301,10 @@ def test_未记账的结转不能被剔除逻辑再扣一次(db, book, make_vouc
                  cr=[("5001", "1000.00", "收入")], posted=True)
     _carry_forward(db, book, admin_user, "2026-10", post=False)
 
-    row = next(r for r in call_tool(
+    row = next(r for r in rows_of(call_tool(
         "ledger_balance", principal, book_id=book.id,
         period_code="2026-10", include_unposted=False,
-        exclude_carry_forward=True)["rows"] if r["code"] == "5001")
+        exclude_carry_forward=True)) if r["code"] == "5001")
     assert Decimal(row["period_debit"]) == 0, "未记账的结转不该出现在这里"
     assert Decimal(row["period_credit"]) == Decimal("1000.00")
     assert Decimal(row["closing"]) == Decimal("1000.00")
@@ -322,17 +322,17 @@ def test_更早月份的结转在查后面的月份时要剔干净(db, book, mak
                  cr=[("5001", "1000.00", "收入")], posted=True)
     _carry_forward(db, book, admin_user, "2026-03")
 
-    raw = next(r for r in call_tool(
+    raw = next(r for r in rows_of(call_tool(
         "ledger_balance", principal, book_id=book.id,
-        period_code="2026-05", include_unposted=False)["rows"]
+        period_code="2026-05", include_unposted=False))
         if r["code"] == "5001")
     assert raw["contains_carry_forward"] is True, "本年累计里带着 3 月的结转"
     assert Decimal(raw["ytd_debit"]) == Decimal("1000.00")
 
-    pure = next(r for r in call_tool(
+    pure = next(r for r in rows_of(call_tool(
         "ledger_balance", principal, book_id=book.id,
         period_code="2026-05", include_unposted=False,
-        exclude_carry_forward=True)["rows"] if r["code"] == "5001")
+        exclude_carry_forward=True)) if r["code"] == "5001")
     assert Decimal(pure["ytd_debit"]) == 0
     assert Decimal(pure["ytd_credit"]) == Decimal("1000.00")
     assert Decimal(pure["closing"]) == Decimal("1000.00")
@@ -420,6 +420,6 @@ def test_逐期行的科目id属于那一期自己的年度(db, book, make_vouch
                     from_period_code="2026-12", period_code="2027-03",
                     subject_ids=[sid_2026, sid_2027], group_by_period=True)
     got = {(r["period_code"], r["code"]): r["subject_id"]
-           for r in out["period_rows"]}
+           for r in period_rows_of(out)}
     assert got[("2026-12", "1002")] == sid_2026
     assert got[("2027-03", "1002")] == sid_2027

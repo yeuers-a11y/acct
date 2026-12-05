@@ -20,7 +20,7 @@ from sqlalchemy import select
 
 from app.mcp.schemas import AccountLedgerRow, SharedCardLedgerRow
 from app.models import BankStatement, Subject
-from tests.mcp_helpers import call_tool, call_tool_expect_error, make_principal
+from tests.mcp_helpers import call_tool, call_tool_expect_error, make_principal, period_rows_of, rows_of
 
 
 @pytest.fixture
@@ -52,7 +52,7 @@ def test_逐笔行带符号余额且与余额表期末逐分相同(db, book, sub
 
     assert out["caliber"] == "account_ledger_line"
     assert out["total"] == 2
-    first, second = out["rows"]
+    first, second = rows_of(out)
     assert first["direction"] == "DEBIT"
     assert first["amount"] == "1000.00"
     assert first["book_balance"] == "1000.00"
@@ -62,13 +62,15 @@ def test_逐笔行带符号余额且与余额表期末逐分相同(db, book, sub
     # 单成员账套：加总余额就是本账余额
     assert second["aggregate_balance"] == second["book_balance"]
     # 宿主明细账不暴露分录主键 —— 序列化时省略 id，避免每行 null 占位（模型字段仍与共享卡对齐）
-    assert "id" not in first
+    # 压缩档位下 id 是一列常量 None（键还在、值为 None）——
+    # 两种形状的共同点是「没有暴露分录主键」。
+    assert first.get("id") is None
     # 普通账户没有人工核对组：恒 false，且**字段说明**里说清它不表示「从未核对」
     # （notes 不再复读这条 —— 它在工具描述与字段说明里，重复只会稀释真正的提醒）
     assert first["reconciled"] is False
     assert "没有人工核对组" in AccountLedgerRow.model_fields["reconciled"].description
 
-    assert out["periods"] == [{
+    assert period_rows_of(out, "periods") == [{
         "month": "2026-03", "opening": "0.00", "debit": "1000.00",
         "credit": "300.00", "closing": "700.00", "count": 2,
         # **zero_activity**：这一期该科目有没有分录（判据是真实条数）——
@@ -80,7 +82,7 @@ def test_逐笔行带符号余额且与余额表期末逐分相同(db, book, sub
 
     balance = call_tool("ledger_balance", principal, book_id=book.id,
                         period_code="2026-03", subject_ids=[account.id])
-    row = next(r for r in balance["rows"] if r["code"] == "1002")
+    row = next(r for r in rows_of(balance) if r["code"] == "1002")
     assert Decimal(out["summary"]["closing"]) == Decimal(row["closing"])
 
 
@@ -102,15 +104,15 @@ def test_分页只影响rows_汇总仍覆盖整个区间(db, book, subjects, mak
                     period_code="2026-03", page=2, page_size=1)
 
     assert out["total"] == 3
-    assert len(out["rows"]) == 1
-    assert out["rows"][0]["period"] == "2026-02"
+    assert len(rows_of(out)) == 1
+    assert rows_of(out)[0]["period"] == "2026-02"
     # 汇总与逐期不随分页变化
     assert out["summary"]["entry_count"] == 3
     assert out["summary"]["closing"] == "300.00"
-    assert [p["month"] for p in out["periods"]] == ["2026-01", "2026-02", "2026-03"]
+    assert [p["month"] for p in period_rows_of(out, "periods")] == ["2026-01", "2026-02", "2026-03"]
     # 跨月连续：每月的期初接上个月的期末
-    assert out["periods"][1]["opening"] == out["periods"][0]["closing"]
-    assert out["periods"][2]["opening"] == out["periods"][1]["closing"]
+    assert period_rows_of(out, "periods")[1]["opening"] == period_rows_of(out, "periods")[0]["closing"]
+    assert period_rows_of(out, "periods")[2]["opening"] == period_rows_of(out, "periods")[1]["closing"]
 
 
 def test_未记账分录默认在线上_只看已记账时不在(db, book, subjects, make_voucher,
@@ -124,7 +126,7 @@ def test_未记账分录默认在线上_只看已记账时不在(db, book, subje
     both = call_tool("get_account_ledger_line", principal, book_id=book.id,
                      subject_id=account.id, period_code="2026-04")
     assert both["total"] == 2
-    assert {r["posted"] for r in both["rows"]} == {True, False}
+    assert {r["posted"] for r in rows_of(both)} == {True, False}
     assert both["summary"]["closing"] == "700.00"
 
     posted_only = call_tool("get_account_ledger_line", principal, book_id=book.id,
@@ -262,7 +264,7 @@ def test_periods_mode_按需精简与拆户自动降级(db, book, subjects, make
     )
     assert auto_out["periods_mode"] == "nonempty"
     assert auto_out["periods_total"] == 12
-    assert [p["month"] for p in auto_out["periods"]] == ["2026-01", "2026-10"]
+    assert [p["month"] for p in period_rows_of(auto_out, "periods")] == ["2026-01", "2026-10"]
     assert auto_out["summary"]["closing"] == "-6000.00"
     assert auto_out["summary"]["entry_count"] == 3
 
@@ -275,7 +277,7 @@ def test_periods_mode_按需精简与拆户自动降级(db, book, subjects, make
     )
     assert full_out["periods_mode"] == "full"
     assert "periods_total" not in full_out
-    assert len(full_out["periods"]) == 12
+    assert len(period_rows_of(full_out, "periods")) == 12
 
     # 3) 显式 none => periods 为空
     none_out = call_tool(
@@ -285,7 +287,7 @@ def test_periods_mode_按需精简与拆户自动降级(db, book, subjects, make
         periods_mode="none",
     )
     assert none_out["periods_mode"] == "none"
-    assert none_out["periods"] == []
+    assert period_rows_of(none_out, "periods") == []
     assert none_out["periods_total"] == 12
 
     # 4) 拆户传 keyword + 默认 auto => 自动降级为 none，且给出每行滚动 filtered_balance
@@ -296,13 +298,13 @@ def test_periods_mode_按需精简与拆户自动降级(db, book, subjects, make
         keyword="黄文力", include_counterparty=True,
     )
     assert kw_out["periods_mode"] == "none"
-    assert kw_out["periods"] == []
+    assert period_rows_of(kw_out, "periods") == []
     assert kw_out["periods_total"] == 12
     assert kw_out["summary"]["closing"] == "-6000.00"
     assert kw_out["filtered_summary"]["net"] == "-3000.00"
-    assert [r["filtered_balance"] for r in kw_out["rows"]] == ["-5000.00", "-3000.00"]
+    assert [r["filtered_balance"] for r in rows_of(kw_out)] == ["-5000.00", "-3000.00"]
     # book_balance 仍是全科目余额（中间混着李四 3000）
-    assert [r["book_balance"] for r in kw_out["rows"]] == ["-5000.00", "-6000.00"]
+    assert [r["book_balance"] for r in rows_of(kw_out)] == ["-5000.00", "-6000.00"]
     # 倒序时每行 filtered_balance 仍按正序滚动
     kw_desc = call_tool(
         "get_account_ledger_line", principal,
@@ -310,7 +312,7 @@ def test_periods_mode_按需精简与拆户自动降级(db, book, subjects, make
         from_period_code="earliest", period_code="2026-12",
         keyword="黄文力", order="desc",
     )
-    assert [r["filtered_balance"] for r in kw_desc["rows"]] == ["-3000.00", "-5000.00"]
+    assert [r["filtered_balance"] for r in rows_of(kw_desc)] == ["-3000.00", "-5000.00"]
 
     # 5) 拆户显著瘦身：与 full 模式相比响应字节明显下降
     kw_full = call_tool(
@@ -345,7 +347,7 @@ def test_fields与tsv紧凑表裁剪分录列(db, book, subjects, make_voucher, 
         period_code="2026-03", keyword="黄文力",
         include_counterparty=True, format="tsv",
     )
-    assert tsv["rows"] == []
+    assert rows_of(tsv) == []
     assert tsv["total"] == 2
     assert tsv["paging"]["returned"] == 2
     lines = tsv["table"].splitlines()
@@ -366,8 +368,8 @@ def test_fields与tsv紧凑表裁剪分录列(db, book, subjects, make_voucher, 
         fields=["voucher_date", "summary", "direction", "amount", "filtered_balance"],
     )
     assert "table" not in slim_json
-    assert len(slim_json["rows"]) == 2
-    assert set(slim_json["rows"][0].keys()) == {
+    assert len(rows_of(slim_json)) == 2
+    assert set(rows_of(slim_json)[0].keys()) == {
         "voucher_date", "summary", "direction", "amount", "filtered_balance",
     }
 
@@ -466,15 +468,15 @@ def test_大结果截断时periods也能一起裁剪(tmp_path, monkeypatch):
     assert spilled.artifact is not None
     cut_fields = {c.field: (c.returned, c.total) for c in spilled.artifact.truncated}
     # preview_rows 只是**行数**上限；预算按实际序列化字节收敛，所以内联可能更少。
-    assert cut_fields["periods"][1] == 59
-    assert cut_fields["rows"][1] == 10
-    assert cut_fields["periods"][0] <= 3 and cut_fields["rows"][0] <= 3
-    assert len(spilled.periods) == cut_fields["periods"][0]
-    assert len(spilled.rows) == cut_fields["rows"][0]
+    assert period_rows_of(cut_fields, "periods")[1] == 59
+    assert rows_of(cut_fields)[1] == 10
+    assert period_rows_of(cut_fields, "periods")[0] <= 3 and rows_of(cut_fields)[0] <= 3
+    assert len(spilled.periods) == period_rows_of(cut_fields, "periods")[0]
+    assert len(spilled.rows) == rows_of(cut_fields)[0]
     body = spilled.model_dump_json().encode("utf-8")
     assert len(body) <= settings.mcp_artifact_threshold_bytes or any(
         "超过预算" in n for n in spilled.notes)
 
     saved = json.loads(
         artifacts.resolve(spilled.artifact.url.rsplit("/", 1)[-1]).read_text("utf-8"))
-    assert len(saved["periods"]) == 59 and len(saved["rows"]) == 10
+    assert len(period_rows_of(saved, "periods")) == 59 and len(rows_of(saved)) == 10

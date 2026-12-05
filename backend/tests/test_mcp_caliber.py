@@ -31,7 +31,7 @@ from sqlalchemy import select
 
 from app.core.db import SessionLocal
 from app.models import Period
-from tests.mcp_helpers import call_tool, make_principal
+from tests.mcp_helpers import call_tool, make_principal, period_rows_of, rows_of
 
 
 def _dec(value) -> Decimal:
@@ -93,7 +93,7 @@ def test_余额表口径与HTTP一致(db, book, admin_user, principal, periods,
     mcp = call_tool("ledger_balance", principal, book_id=book.id,
                     period_code=period.code, include_unposted=False,
                     include_zero=True)
-    mcp_rows = mcp["rows"]
+    mcp_rows = rows_of(mcp)
 
     assert mcp_rows, "MCP 余额表返回了空表"
     engine_by_code = {r["code"]: r for r in engine_rows}
@@ -124,8 +124,8 @@ def test_余额表符号与display_side一致(db, book, principal):
     from app.ledger.engine import display_side
     from app.models import Subject
 
-    rows = call_tool("ledger_balance", principal, book_id=book.id,
-                     period_code="2026-01")["rows"]
+    rows = rows_of(call_tool("ledger_balance", principal, book_id=book.id,
+                     period_code="2026-01"))
     with SessionLocal() as s:
         for row in rows:
             subject = s.scalar(select(Subject).where(
@@ -177,7 +177,7 @@ def test_损益口径与利润表一致(db, book, admin_user, principal, make_vo
     income_rows = {"一、营业收入", "加：投资收益", "加：营业外收入"}
     report_total = Decimal("0")
     found = False
-    for row in report["rows"]:
+    for row in rows_of(report):
         if row.get("label") in income_rows:
             found = True
             for cell in row["cells"]:
@@ -215,7 +215,7 @@ def test_成本类科目不计入费用且与利润表一致(db, book, admin_use
     expense_rows = {"减：营业成本", "税金及附加", "销售费用", "管理费用",
                     "财务费用", "减：营业外支出", "减：所得税费用"}
     report_total = Decimal("0")
-    for row in report["rows"]:
+    for row in rows_of(report):
         if str(row.get("label") or "").strip() in expense_rows:
             for cell in row["cells"]:
                 if cell.get("col_no") == 3 and cell.get("value") not in (None, ""):

@@ -31,7 +31,7 @@ import pytest
 from sqlalchemy import select
 
 from app.models import Subject
-from tests.mcp_helpers import call_tool, make_principal
+from tests.mcp_helpers import call_tool, make_principal, period_rows_of, rows_of
 
 
 @pytest.fixture
@@ -97,7 +97,7 @@ def test_余额表点名结转冲平(db, book, make_voucher, principal):
                  cr=[("3103", "3000.00", "期间损益结转")], posted=True)
     out = call_tool("ledger_balance", principal, book_id=book.id,
                     period_code="2026-03", subject_ids=[_leaf_id(db, book, "5001")])
-    row = out["rows"][0]
+    row = rows_of(out)[0]
     assert row["contains_carry_forward"] is True, row
     assert any("含结转" in note and "冲平" in note for note in out["notes"]), \
         out["notes"]
@@ -110,8 +110,8 @@ def test_逐期行也给方向(db, book, make_voucher, principal):
     out = call_tool("ledger_balance", principal, book_id=book.id,
                     from_period_code="2026-01", code_prefix="5001",
                     group_by_period=True)
-    assert out["period_rows"], out
-    for row in out["period_rows"]:
+    assert period_rows_of(out), out
+    for row in period_rows_of(out):
         assert row.get("side") in ("借", "贷", "平"), row
 
 
@@ -162,5 +162,5 @@ def test_批量凭证的对侧科目是整张的(db, book, make_voucher, princip
     out = call_tool("get_account_ledger_line", principal, book_id=book.id,
                     subject_code="5001", from_period_code="2026-01",
                     include_counterparty=True)
-    assert out["rows"], out
+    assert rows_of(out), out
     assert any("批量凭证" in note for note in out["notes"]), out["notes"]

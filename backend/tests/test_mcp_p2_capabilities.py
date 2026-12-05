@@ -13,7 +13,7 @@ from app.mcp.server import mcp_server
 from app.models import Book, UserBook
 from app.seed.chart_of_accounts import install_chart
 from tests.conftest import build_voucher_factory
-from tests.mcp_helpers import call_tool, call_tool_expect_error, make_principal
+from tests.mcp_helpers import call_tool, call_tool_expect_error, make_principal, period_rows_of, rows_of
 
 
 @pytest.fixture
@@ -65,7 +65,7 @@ def test_ledger_balance_code_prefixes_and_cross_book(db, book, admin_user, make_
         code_prefixes=["1001", "1002", "1012"], subject_scope="leaf",
     )
     assert "books" not in single
-    codes = {r["code"]: r["closing"] for r in single["rows"]}
+    codes = {r["code"]: r["closing"] for r in rows_of(single)}
     assert codes["1001"] == "500.00"
     assert codes["1002"] == "8000.00"
     assert "5001" not in codes
@@ -84,12 +84,12 @@ def test_ledger_balance_code_prefixes_and_cross_book(db, book, admin_user, make_
         book_id=book.id, book_ids=[other.id], period_code="2026-03",
         code_prefixes=["1001", "1002"], subject_scope="leaf",
     )
-    assert cross["rows"] == single["rows"]
+    assert rows_of(cross) == rows_of(single)
     assert len(cross["books"]) == 1
     m = cross["books"][0]
     assert m["book_id"] == other.id
     assert m["status"] == "OK"
-    assert {r["code"]: r["closing"] for r in m["rows"]} == {"1002": "12000.00"}
+    assert {r["code"]: r["closing"] for r in rows_of(m)} == {"1002": "12000.00"}
     assert any("不给跨账套合计" in n for n in cross["notes"])
 
     # 4) 附加账套缺期间 → NO_PERIOD（不是 0）

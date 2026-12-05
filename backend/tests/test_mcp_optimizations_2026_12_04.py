@@ -11,7 +11,7 @@ from app.core.config import settings
 from app.ledger.engine import LedgerEngine
 from app.mcp import artifacts
 from app.mcp.schemas import McpResult
-from tests.mcp_helpers import call_tool, make_ctx, make_principal, tool_fn
+from tests.mcp_helpers import call_tool, make_ctx, make_principal, tool_fn, period_rows_of, rows_of
 
 
 @pytest.fixture
@@ -139,7 +139,7 @@ def test_global_search历史年度科目动作显式带期间(db, book, make_vou
     assert balance[0]["arguments"]["period_code"] == "2026-12"
 
     rows = call_tool("ledger_balance", principal, **balance[0]["arguments"])
-    by_id = {r["subject_id"]: r for r in rows["rows"]}
+    by_id = {r["subject_id"]: r for r in rows_of(rows)}
     assert by_id[subject["subject_id"]]["closing"] == "500.00"
 
 

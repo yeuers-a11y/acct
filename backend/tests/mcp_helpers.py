@@ -154,4 +154,91 @@ def call_tool_expect_error(name: str, principal: Optional[McpPrincipal] = None,
 __all__ = [
     "McpToolFailure", "call_tool", "call_tool_expect_error", "error_of",
     "make_ctx", "make_principal", "tool_fn",
+    "rows_of", "period_rows_of",
 ]
+
+def _month_codes(from_code: str, to_code: str) -> list[str]:
+    """闭区间期间的编码列表（2026-01 → 2026-03 = 三个）。"""
+    y1, m1 = (int(x) for x in str(from_code).split("-"))
+    y2, m2 = (int(x) for x in str(to_code).split("-"))
+    out: list[str] = []
+    while (y1, m1) <= (y2, m2):
+        out.append(f"{y1:04d}-{m1:02d}")
+        m1 += 1
+        if m1 > 12:
+            m1 = 1
+            y1 += 1
+    return out
+
+
+def rows_of(out: dict, key: str = "rows") -> list:
+    """把返回体里的行数组取出来 —— **压缩档位下也能用**。
+
+    默认 ``compress=full`` 时，行在 ``rows_compressed.rows`` 里是**列式**
+    （每列要么是标量、要么是长度=行数的数组）。这个函数把它还原成行数组，
+    这样用例的断言写法不用跟着返回体形状变 —— 断言逐字不变。
+    """
+    rows = out.get(key)
+    if rows:
+        return rows
+    block = out.get(f"{key}_compressed") or {}
+    cols = block.get("rows") or {}
+    if not cols:
+        return []
+    # **行数优先取 counts.row_count** —— 单行时所有列都折叠成标量，
+    # 光看列长度会数出 0 行。
+    count = (block.get("counts") or {}).get("row_count")
+    if count is None:
+        count = max((len(v) for v in cols.values() if isinstance(v, list)), default=0)
+    if not count:
+        count = 1
+    return [
+        {k: (v[i] if isinstance(v, list) else v) for k, v in cols.items()}
+        for i in range(count)
+    ]
+
+
+def period_rows_of(out: dict, key: str = "period_rows") -> list:
+    """把逐期行还原成行数组 —— 含压缩档位下被合并成段的零发生期。
+
+    ``full`` 档会把连续的零发生期压成 ``zero_period_runs``（一行说完
+    「这几个月没动」），这个函数把它展开回逐期行，让「逐期金额与单独查
+    那一期逐字一致」这类断言仍能按行比对。
+    """
+    rows = out.get(key)
+    if rows:
+        return rows
+    block = out.get(f"{key}_compressed") or {}
+    cols = block.get("rows") or {}
+    meta_by_sid = block.get("subject_meta") or {}
+    count = (block.get("counts") or {}).get("row_count")
+    if count is None:
+        count = max((len(v) for v in cols.values() if isinstance(v, list)), default=0)
+    rebuilt: list[dict] = []
+    for i in range(count):
+        row = {k: (v[i] if isinstance(v, list) else v) for k, v in cols.items()}
+        meta = meta_by_sid.get(str(row.get("subject_id"))) or {}
+        for key, value in meta.items():
+            row.setdefault(key, value)
+        rebuilt.append(row)
+    for run in block.get("zero_period_runs") or []:
+        meta = meta_by_sid.get(str(run.get("subject_id"))) or {}
+        for code in _month_codes(run.get("from"), run.get("to")):
+            row = {
+                "period_code": code,
+                "subject_id": run.get("subject_id"),
+                "opening": run.get("opening"),
+                "debit": "0.00",
+                "credit": "0.00",
+                "closing": run.get("closing"),
+                "side": run.get("side"),
+                "contains_carry_forward": False,
+                "entries": 0,
+                "zero_activity": True,
+            }
+            for key, value in meta.items():
+                row.setdefault(key, value)
+            rebuilt.append(row)
+    return sorted(rebuilt, key=lambda r: (r.get("subject_id"),
+                                          str(r.get("period_code"))))
+

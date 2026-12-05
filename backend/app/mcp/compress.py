@@ -26,20 +26,27 @@
 
 **三层可逐层关掉**（``compress`` 参数）：
 
-* ``columns`` —— 列式 + 常量列折叠。实测 **4.07×**（107 行）、
-  **14.61×**（单科目 12 行全同）。
+* ``columns`` —— 列式 + 常量列折叠。
 * ``normalize`` —— 科目级**恒定**属性（code / name / path / category /
   category_name）只存一份，按 subject_id 索引。**注意 ``side`` 不是恒定
   属性** —— 期末余额方向会随期变化（银行存款从借方变贷方是常态），
   把它挪进科目表就会静默出错，所以恒定性是**逐科目核对**的，
   不恒定的字段自动留在行里。
 * ``merge_zero`` —— 连续的零发生期压成一段 ``{from, to, months}``。
-  **实测在列式之上是负收益**（删行省下的字节 ≈ 描述这些段本身的字节），
-  而且多一个还原步骤；保留它是因为「一句话说清这 12 个月没动」
-  比 12 行一模一样的噪音**更好读**，而不是更省。
+  **实测叠在科目表之上是负收益**（107 行：+81 B —— 删行省下的字节 ≈
+  描述这些段本身的字节），而且多一个还原步骤；保留它是因为
+  「一句话说清这 12 个月没动」比 12 行一模一样的噪音**更好读**，而不是更省。
 
-**默认三层全开**；只想省体积、不想要还原步骤，用 ``compress="columns"``
-（实测比全套更小：107 行 6,929 B vs 7,991 B）。
+**默认三层全开**（``compress="full"``）。三档实测（逐期块，紧凑 JSON）：
+
+* 107 条逐期行：行数组 35,347 B → ``columns`` 14,708 B（2.40×）→
+  ``full`` **9,771 B（3.62×）**；
+* 押金单科目 12 期全零：行数组 4,081 B → ``columns`` 460 B（8.87×）→
+  ``full`` **429 B（9.51×）**。
+
+**``full`` 反而比 ``columns`` 更小** —— 省体积的大头是 ``normalize``
+（科目级属性只存一份），不是 ``merge_zero``。要**行数组原样**用
+``compress="none"``。
 """
 from __future__ import annotations
 
@@ -88,7 +95,12 @@ def columnar(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
     for key in rows[0].keys():
         values = [row.get(key) for row in rows]
         first = values[0]
-        if all(value == first for value in values):
+        # **值本身是列表的列不折叠成标量** —— 那样「这一列是数组」和
+        # 「这一列的值是个列表」就分不清了（对手方科目列就是这种：
+        # counterparty_subjects 每行是一个列表）。折叠只对**标量**列做，
+        # 这样格式才是无歧义的：标量列 = 一个值，数组列 = 长度=行数的数组。
+        if (not isinstance(first, (list, tuple))
+                and all(value == first for value in values)):
             out[key] = first
         else:
             out[key] = values
@@ -108,7 +120,7 @@ def _zero_run_payload(subject_id: Any, rows: Sequence[dict[str, Any]],
         payload["subject_id"] = subject_id
     # **期初/期末余额**：零发生期的余额与上一期相同 —— 写进去，
     # 免得调用方以为「这段没有数」。
-    for key in ("opening", "closing"):
+    for key in ("opening", "closing", "side"):
         if key in rows[0]:
             payload[key] = rows[0][key]
     return payload
@@ -244,8 +256,8 @@ def compress_rows(
 ) -> dict[str, Any]:
     """按 ``mode`` 选层，产出可还原的压缩结构。
 
-    * ``full`` —— 列式 + 规范化 + 零发生段（默认）
-    * ``columns`` —— 只列式（实测比全套**更小**，且没有还原步骤）
+    * ``full`` —— 列式 + 规范化 + 零发生段（默认；实测比 ``columns`` **更小**）
+    * ``columns`` —— 只列式（没有还原步骤，但少了科目表这一层压缩）
     * ``none`` —— 不压缩，返回原样的行数组
     """
     if mode == "none":

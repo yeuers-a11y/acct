@@ -26,7 +26,7 @@ from app.mcp.errors import McpBadRequest
 from app.mcp.server import mcp_server
 from app.models.bankstatement import BankStatement, BankStatementRow
 from app.models.mcp import McpToken
-from tests.mcp_helpers import call_tool, call_tool_expect_error, make_ctx, make_principal
+from tests.mcp_helpers import call_tool, call_tool_expect_error, make_ctx, make_principal, period_rows_of, rows_of
 
 
 @pytest.fixture
@@ -192,7 +192,7 @@ def test_ledger_balance_cross_year_group_by_period_and_tsv_paging(db, book, make
     )
     assert res["from_period"] == "2026-12"
     assert res["period"] == "2027-01"
-    p_rows = {row["period_code"]: row for row in res["period_rows"] if row["code"] == "1002"}
+    p_rows = {row["period_code"]: row for row in period_rows_of(res) if row["code"] == "1002"}
     assert p_rows["2026-12"]["closing"] == "1000.00"
     assert p_rows["2027-01"]["debit"] == "500.00"
     assert p_rows["2027-01"]["closing"] == "500.00"
@@ -207,7 +207,7 @@ def test_ledger_balance_cross_year_group_by_period_and_tsv_paging(db, book, make
         code_prefix="1002",
         format="tsv",
     )
-    assert tsv_res["rows"] == []
+    assert rows_of(tsv_res) == []
     assert tsv_res["table"]
     assert tsv_res["paging"]["returned"] == tsv_res["total"] and tsv_res["total"] >= 1
 
@@ -231,7 +231,7 @@ def test_monthly_detail_voucher_id_and_account_ledger_line_by_code(book, make_vo
         book_id=book.id, period_code="2026-05", code_prefix="1002",
     )
     assert md["total"] == 2
-    assert {r["voucher_id"] for r in md["rows"]} == {v1.id, v2.id}
+    assert {r["voucher_id"] for r in rows_of(md)} == {v1.id, v2.id}
 
     # 用 subject_code + order="desc" 直接查询普通账户账面线
     line = call_tool(
@@ -240,9 +240,9 @@ def test_monthly_detail_voucher_id_and_account_ledger_line_by_code(book, make_vo
         period_code="2026-05", order="desc",
     )
     assert line["total"] == 2
-    assert line["rows"][0]["voucher_id"] == v2.id
-    assert line["rows"][1]["voucher_id"] == v1.id
-    assert all("id" not in row for row in line["rows"])
+    assert rows_of(line)[0]["voucher_id"] == v2.id
+    assert rows_of(line)[1]["voucher_id"] == v1.id
+    assert all(row.get("id") is None for row in rows_of(line))
 
 
 def test_get_fund_line_compact_sources_and_filters(db, book, subjects, principal):
@@ -289,7 +289,7 @@ def test_get_fund_line_compact_sources_and_filters(db, book, subjects, principal
     # 默认 include_sources=False 省略 sources[]
     compact = call_tool("get_fund_line", principal, source_id=sid)
     assert compact["total"] == 2
-    assert all(row["sources"] == [] for row in compact["rows"])
+    assert all(row["sources"] == [] for row in rows_of(compact))
 
     # 多维过滤：direction + keyword + min_amount + include_sources=True
     filtered = call_tool(
@@ -297,8 +297,8 @@ def test_get_fund_line_compact_sources_and_filters(db, book, subjects, principal
         direction="IN", keyword="星辰", min_amount="1000.00", include_sources=True,
     )
     assert filtered["total"] == 1
-    assert filtered["rows"][0]["counterparty_name"] == "星辰科技"
-    assert len(filtered["rows"][0]["sources"]) == 1
+    assert rows_of(filtered)[0]["counterparty_name"] == "星辰科技"
+    assert len(rows_of(filtered)[0]["sources"]) == 1
     # summary 保持全量口径
     assert filtered["summary"]["transaction_count"] == 2
 
@@ -380,7 +380,7 @@ def test_render_report_balance_sheet_caliber_and_include_zero(book, make_voucher
         book_id=book.id, template_code="BALANCE_SHEET", period_code="2026-03",
         include_zero=False,
     )
-    assert len(bs_compact["rows"]) < len(bs_full["rows"])
+    assert len(rows_of(bs_compact)) < len(rows_of(bs_full))
 
 
 def test_report_design_compact_and_modify_returns_digests(db, book, admin_user, monkeypatch):
@@ -406,7 +406,7 @@ def test_report_design_compact_and_modify_returns_digests(db, book, admin_user, 
     assert all((c.get("formula") or "").strip() for c in compact["cells"])
 
     # 修改一条行标题，检查返回体直接带上更新后的 structure_digests
-    target_row = next(r for r in compact["rows"] if r.get("label"))
+    target_row = next(r for r in rows_of(compact) if r.get("label"))
     mod = mcp_reports.modify_report(
         ctx=ctx,
         book_id=book.id,

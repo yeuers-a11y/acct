@@ -29,7 +29,8 @@ from __future__ import annotations
 import pytest
 
 from app.mcp.compress import columnar, compress_rows, normalize_compress
-from tests.mcp_helpers import call_tool, make_principal
+from tests.mcp_helpers import (call_tool, make_principal, period_rows_of,
+                               rows_of)
 
 
 @pytest.fixture
@@ -50,7 +51,7 @@ def test_逐期行带真实分录条数与零发生标记(db, book, make_voucher
     out = call_tool("ledger_balance", principal, book_id=book.id,
                     from_period_code="2026-01", period_code="2026-12",
                     code_prefix="1002", group_by_period=True)
-    rows = out["period_rows"]
+    rows = period_rows_of(out)
     assert rows, "逐期行不该是空的"
     for row in rows:
         assert "entries" in row, row
@@ -85,14 +86,36 @@ def test_逐期说明说的是真话(db, book, make_voucher, principal):
 # --------------------------------------------------------------------- 2. 压缩
 
 
-def test_compress默认不改变行为(db, book, make_voucher, principal):
-    """默认（none）必须与压缩前逐字一致 —— 压缩是选装的。"""
+def test_compress默认就是full(db, book, make_voucher, principal):
+    """**默认档位是 full** —— 返回体默认就是压缩过的。
+
+    默认压缩意味着调用方拿到的不是行数组，而是列式；所以
+    ``rows`` / ``period_rows`` 默认是空的，数据在 ``*_compressed`` 里。
+    要拿行数组得显式传 ``compress="none"``。
+    """
     make_voucher("2026-03-08", dr=[("5001", "100.00", "收入")],
                  cr=[("1002", "100.00", "收款")], posted=True)
     out = call_tool("ledger_balance", principal, book_id=book.id,
                     period_code="2026-03", code_prefix="1002")
-    assert out["rows"], "默认不该清空 rows"
-    assert "rows_compressed" not in out or out["rows_compressed"] is None
+    assert not out.get("rows"), "默认压缩后 rows 要清空"
+    assert out.get("rows_compressed"), "默认压缩后数据在 rows_compressed"
+    # **数据没少**：还原出来的行与不压缩时逐字一致
+    plain = call_tool("ledger_balance", principal, book_id=book.id,
+                      period_code="2026-03", code_prefix="1002",
+                      compress="none")
+    assert plain["rows"], "compress=none 才是行数组"
+    assert rows_of(out) == plain["rows"]
+
+
+def test_compress_none才是行数组(db, book, make_voucher, principal):
+    """``compress="none"`` = 完全不压缩，行为与加压缩之前一致。"""
+    make_voucher("2026-03-08", dr=[("5001", "100.00", "收入")],
+                 cr=[("1002", "100.00", "收款")], posted=True)
+    out = call_tool("ledger_balance", principal, book_id=book.id,
+                    period_code="2026-03", code_prefix="1002",
+                    compress="none")
+    assert out["rows"], "compress=none 时 rows 是行数组"
+    assert not out.get("rows_compressed")
 
 
 def test_compress列式行数不变字段不少(db, book, make_voucher, principal):
@@ -109,7 +132,7 @@ def test_compress列式行数不变字段不少(db, book, make_voucher, principa
     assert packed["rows"] == [], "压缩后 rows 要清空（与 tsv 同一范式）"
     assert not packed.get("period_rows"), "压缩后 period_rows 要清空"
     cols = packed["period_rows_compressed"]["rows"]
-    original = plain["period_rows"]
+    original = period_rows_of(plain)
     # 每一列要么是标量（所有行相同），要么是长度=行数的数组
     for key, value in cols.items():
         if isinstance(value, list):
@@ -142,7 +165,7 @@ def test_compress_full行数守恒(db, book, make_voucher, principal):
                        compress="full")
     block = packed["period_rows_compressed"]
     counts = block["counts"]
-    assert counts["total_rows"] == len(plain["period_rows"])
+    assert counts["total_rows"] == len(period_rows_of(plain))
     assert counts["check"] is True, counts
     assert counts["row_count"] + counts["zero_months"] == counts["total_rows"]
     for run in block["zero_period_runs"]:
@@ -248,3 +271,38 @@ def test_compress_rows_档位分层():
                          amount_keys=("debit", "credit"))
     assert full["counts"]["check"] is True
     assert full["counts"]["zero_months"] == 1
+
+
+# --------------------------------------------------------------------- 4. 默认档位钉在 schema 上
+
+
+def test_压缩默认档位在运行时schema里就是full():
+    """**默认档位必须让 agent 看得见** —— 运行时 schema 里写的就是 ``full``。
+
+    只钉住行为还不够：agent 是靠 ``tools/list`` 里的入参 schema 判断
+    「不传会怎样」的。schema 里写着「默认 none」而代码其实默认 full，
+    agent 就会照旧信息做假设 —— 那正是本轮最典型的「说错话」。
+    """
+    import asyncio
+
+    from app.mcp.server import mcp_server
+
+    tools = {t.name: t for t in asyncio.run(mcp_server.list_tools())}
+    for name in ("ledger_balance", "get_account_ledger_line"):
+        prop = tools[name].input_schema["properties"]["compress"]
+        assert prop["default"] == "full", (name, prop)
+        assert set(prop["enum"]) == {"none", "columns", "full"}, (name, prop)
+
+
+def test_工具说明里也写明默认是full():
+    """说明里不能再留「none（默认）」—— 那是最先被读到的一句。"""
+    import asyncio
+
+    from app.mcp.server import mcp_server
+
+    tools = {t.name: t for t in asyncio.run(mcp_server.list_tools())}
+    for name in ("ledger_balance", "get_account_ledger_line"):
+        description = tools[name].description or ""
+        assert "none（默认）" not in description, name
+        assert "默认 full" in description or "默认 **full**" in description, name
+

@@ -25,7 +25,8 @@ from decimal import Decimal
 import pytest
 
 from app.models import Subject
-from tests.mcp_helpers import (call_tool, call_tool_expect_error, make_principal)
+from tests.mcp_helpers import (call_tool, call_tool_expect_error, make_principal,
+                               period_rows_of, rows_of)
 
 
 @pytest.fixture
@@ -240,7 +241,7 @@ def test_逐期金额与单独查那一期逐字一致(db, book, make_voucher, p
                     group_by_period=True)
 
     assert out["group_by_period"] is True, out
-    period_rows = [r for r in out["period_rows"] if r["code"] == "1002"]
+    period_rows = [r for r in period_rows_of(out) if r["code"] == "1002"]
     assert [r["period_code"] for r in period_rows] == \
         ["2026-01", "2026-02", "2026-03"], period_rows
 
@@ -248,7 +249,7 @@ def test_逐期金额与单独查那一期逐字一致(db, book, make_voucher, p
     for row in period_rows:
         single = call_tool("ledger_balance", principal, book_id=book.id,
                            period_code=row["period_code"], subject_ids=[bank])
-        one = single["rows"][0]
+        one = rows_of(single)[0]
         assert row["debit"] == one["period_debit"], (row, one)
         assert row["credit"] == one["period_credit"], (row, one)
         assert row["closing"] == one["closing"], (row, one)

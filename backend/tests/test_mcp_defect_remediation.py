@@ -32,7 +32,8 @@ from app.mcp.tools.navigation import find_subjects
 from app.models import Book, UserBook
 from tests.conftest import build_voucher_factory
 from tests.mcp_helpers import (call_tool, call_tool_expect_error, make_ctx,
-                                make_principal)
+                                make_principal,
+                               period_rows_of, rows_of)
 
 
 @pytest.fixture
@@ -106,7 +107,7 @@ def _cell(row: dict, kind: str) -> Decimal:
 
 
 def _row(report: dict, label: str) -> dict:
-    for row in report["rows"]:
+    for row in rows_of(report):
         if row["label"].strip() == label:
             return row
     raise AssertionError(f"报表里没有这一行：{label!r}")
@@ -135,7 +136,7 @@ def test_报表_期间含已记账结转凭证时渲染成功(db, book, make_vou
                     template_code="INCOME_SHEET", period_code="2026-03")
 
     assert out["errors"] == []
-    assert out["rows"], "报表行不该是空的"
+    assert rows_of(out), "报表行不该是空的"
     # 结转口径的提示**在**返回里（结构化的，不是字符串）
     codes = [n["code"] for n in out["notices"]]
     assert "CARRY_FORWARD_EXCLUDED" in codes, out["notices"]
@@ -472,7 +473,7 @@ def test_科目余额表_跨年区间期初带上年结转余额(db, book, make_
     single = call_tool("ledger_balance", principal, book_id=book.id,
                        period_code="2027-03")
 
-    row = next(r for r in rng["rows"] if r["code"] == "1002")
+    row = next(r for r in rows_of(rng) if r["code"] == "1002")
     assert Decimal(row["opening"]) == Decimal("100000.00"), (
         f"跨年区间期初应该是上一年结转过来的 100000，实际 {row['opening']} —— "
         "多半是拿新年度的科目行去算了上一年的期末")
@@ -559,7 +560,7 @@ def test_科目余额表_跨年科目id不匹配时给结构化错误(db, book, 
                    from_period_code="2026-12", period_code="2027-03",
                    subject_ids=[subject_2026.id, subject_2027.id],
                    include_zero=True)
-    assert any(row["code"] == "1002" for row in ok["rows"])
+    assert any(row["code"] == "1002" for row in rows_of(ok))
 
 
 def test_科目余额表_合计口径与逐行计入标志(db, book, make_voucher, principal):
@@ -571,10 +572,10 @@ def test_科目余额表_合计口径与逐行计入标志(db, book, make_vouche
                     period_code="2026-01")
 
     assert out["totals_scope"] == "leaf"
-    for row in out["rows"]:
+    for row in rows_of(out):
         assert "included_in_totals" in row
     # 只加计入合计的行，必须等于合计 —— 否则「显示行之和 ≠ 合计」没被说清
-    total = sum((Decimal(r["closing"]) for r in out["rows"]
+    total = sum((Decimal(r["closing"]) for r in rows_of(out)
                  if r["included_in_totals"]), Decimal("0"))
     assert total != Decimal("0")
 
@@ -985,7 +986,7 @@ def test_报表_模板引用了不存在的科目时给出提示(db, book, admin
         assert "9999" in notice["codes"]
         assert "9999" in notice["text"]
         assert out["errors"] == [], out["errors"]
-        row = next(r for r in out["rows"] if r["row_no"] == 8)
+        row = next(r for r in rows_of(out) if r["row_no"] == 8)
         missing_cell = next(c for c in row["cells"] if c["col_no"] == 2)
         assert missing_cell["value"] == "0.00", missing_cell
     finally:

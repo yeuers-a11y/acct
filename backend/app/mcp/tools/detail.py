@@ -285,12 +285,14 @@ _DESC_BALANCE = (
     "include_unposted 与 render_report 取同一个值 —— 这时余额表的 ytd_credit/ytd_debit 与利润表的「本年累计」是**同一口径**，可以直接比。"
     "返回体形状：rows[] 是余额行（顶层），试算合计在 check，逐期行在 period_rows"
     "（group_by_period=true 时）；分页看 paging.page_size_effective / returned。"
-    "**压缩（compress 参数）**：none（默认）行为完全不变；columns = **列式**"
-    "（每一列要么是标量（该列所有行相同）、要么是长度=行数的数组；"
-    "**行数不变、字段不少**，读第 i 行就是 rows.opening[i]），体积实测降到 1/4~1/14；"
-    "full 再加科目级属性表（subject_meta）与连续零发生段（zero_period_runs）。"
+    "**压缩（compress 参数，默认 full）**：返回体默认压成**列式** —— "
+    "每一列要么是标量（该列所有行相同）、要么是长度=行数的数组；"
+    "**行数不变、字段不少**，读第 i 行就是 rows.opening[i]，体积实测降到 1/4~1/14。"
+    "full 档再加科目级属性表（subject_meta）与连续零发生段（zero_period_runs）。"
     "压缩后 rows / period_rows 为空，数据在 rows_compressed / period_rows_compressed，"
     "counts 里有行数守恒核对数（row_count + zero_months == total_rows）。"
+    "**要行数组原样**（自己写解析、或只取一两行）传 compress=\"none\"；"
+    "**只要列式、不要科目表与零发生段**（还原步骤更少，但实测比 full 略大）传 compress=\"columns\"。"
     "**format=tsv 时逐期行在 period_table** —— 逐期行是最占体积的一块，别只把余额行进表。"
 )
 
@@ -2155,14 +2157,14 @@ def ledger_balance(
                     "期初/借方/贷方/期末（回答「这个科目每个月进出多少」"
                     "不用再按 12 次单期查询拼）")] = False,
     compress: Annotated[Literal["none", "columns", "full"], Field(
-        description="返回体压缩档位（默认 none = 行为完全不变）。"
+        description="返回体压缩档位（默认 **full**）。"
                     "**columns** = 列式：每一列要么是标量（该列所有行相同）、"
                     "要么是长度=行数的数组，**行数不变、字段不少**，读第 i 行就是 "
                     "rows.opening[i]；体积实测降到 1/4~1/14。"
                     "**full** = columns 再加科目级属性表（subject_meta）与连续"
                     "零发生段（zero_period_runs），多一步还原但更好读。"
                     "压缩后 rows / period_rows 为空，数据在 rows_compressed / "
-                    "period_rows_compressed")] = "none",
+                    "period_rows_compressed")] = "full",
     page: Page = 1,
     # **本工具不传 page_size 时是一次返回整张表**（仍受 mcp_max_page_size
     # 行上限保护）—— 与其它分页工具的「不传按 50」不同。用共用的 PageSize
@@ -2831,9 +2833,12 @@ def ledger_balance(
     if compress != "none":
         if fmt == "tsv":
             notes.append(
-                "format=tsv 时压缩不生效（表已经是列式文本）—— 两者别一起传。")
+                "format=tsv 时压缩不生效（表已经是列式文本）—— compress 已忽略。")
         else:
-            rows_compressed = {"rows": columnar(out_rows)}
+            # **行数要带出来**：单行时所有列都折叠成标量，
+            # 光看 columns 不知道「原来有几行」。
+            rows_compressed = {"rows": columnar(out_rows),
+                              "counts": {"row_count": len(out_rows)}}
             if period_rows:
                 # **按档位分层**：columns = 只列式（没有还原步骤）；
                 # full = 再加科目表与零发生段。
@@ -3825,10 +3830,11 @@ _DESC_ACCOUNT_LEDGER = (
     "periods_mode 控制逐期汇总（periods）输出：默认 auto（拆户传 keyword 时自动为 none 避免全口径空月噪音，"
     "不传 keyword 时为 nonempty 只输出有发生额的期间）；要看含零发生月的完整逐月序列可显式传 periods_mode=\"full\"。"
     "支持 format=\"tsv\" 与 fields 裁剪返回列（与 ledger_balance 一致），大幅压缩大明细响应体积。"
-    "**compress 参数**再把返回体压成**列式**（columns）：每一列要么是标量（该列所有行相同）、"
+    "**compress 参数（默认 full）**再把返回体压成**列式**：每一列要么是标量（该列所有行相同）、"
     "要么是长度=行数的数组，**行数不变、字段不少**，读第 i 行就是 rows.amount[i]；"
     "full 档再加连续零发生段（zero_period_runs）。压缩后 rows / periods 为空，"
     "数据在 rows_compressed / periods_compressed。"
+    "**要行数组原样**传 compress=\"none\"；**只要列式、不要零发生段**（还原步骤更少，但实测比 full 略大）传 compress=\"columns\"。"
     "行上的 `posted` 与 `voucher_status` 说的是**同一件事**（那张凭证记没记账）："
     "posted=false ⇔ voucher_status=UNPOSTED（未记账），它们不是两个维度，别当成两回事。"
     "传 include_counterparty=true 时，每行附带对侧科目与 counterparty_cash，一步确认是否实际收付款。"
@@ -3896,13 +3902,13 @@ def get_account_ledger_line(
     page: Page = 1,
     page_size: PageSize = None,
     compress: Annotated[Literal["none", "columns", "full"], Field(
-        description="返回体压缩档位（默认 none = 行为完全不变）。"
+        description="返回体压缩档位（默认 **full**）。"
                     "**columns** = 列式：每一列要么是标量（该列所有行相同）、"
                     "要么是长度=行数的数组，**行数不变、字段不少**，读第 i 行就是 "
                     "rows.amount[i]；体积实测降到 1/4~1/14。"
                     "**full** = columns 再加连续零发生段（zero_period_runs），"
                     "多一步还原但更好读。压缩后 rows / periods 为空，数据在 "
-                    "rows_compressed / periods_compressed")] = "none",
+                    "rows_compressed / periods_compressed")] = "full",
 ) -> AccountLedgerLineResult:
     """读取末级科目的账面逐笔明细账/资金线。"""
     order = check_enum(order, ("asc", "desc"), "order")
@@ -4269,14 +4275,15 @@ def get_account_ledger_line(
     if compress != "none":
         if fmt == "tsv":
             notes.append(
-                "format=tsv 时压缩不生效（表已经是列式文本）—— 两者别一起传。")
+                "format=tsv 时压缩不生效（表已经是列式文本）—— compress 已忽略。")
         else:
             # **fields 投影要在压缩之前做** —— 压缩后 rows 不是数组了，
             # 出参里的投影逻辑不会生效，列得在这里先裁掉。
             src_rows = rows
             if selected_fields is not None:
                 src_rows = [{k: r.get(k) for k in selected_fields} for r in rows]
-            rows_compressed = {"rows": columnar(src_rows)}
+            rows_compressed = {"rows": columnar(src_rows),
+                              "counts": {"row_count": len(src_rows)}}
             if periods_out:
                 periods_compressed = compress_rows(
                     periods_out,
