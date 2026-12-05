@@ -285,7 +285,11 @@ _DESC_LIST_BOOKS = (
     "以及 include_archived=false 只看未归档的活跃账套（默认 true 含归档，活跃账套排在前面）。"
     "years[] 里的 year 是会计年度、total 是该年的期间总数、closed 是已结账期数、"
     "vouchers 是凭证数，posted_vouchers / unposted_vouchers 是真实记账进度，"
-    "carried 表示该年是否已全部结完；init 用 subjects_ready / openings_ready 标识初始化完成状态。**返回体形状（键名以这里为准）**：账套清单在 `items[]`，每项主键 `id` 是账套 id；各年的进度在该项的 `years[]` 里。"
+    "carried 表示该年是否已全部结完；init 用 subjects_ready / openings_ready 标识初始化完成状态。"
+    "**账套多时先传 brief=true**：那时每项只给 id / name / company_name / role / archived / "
+    "latest_year / current_year / year_count（years[] 与 init 为空），返回体小一个量级 —— "
+    "全量清单在 25 本账时能到 76 KB，会被截断。"
+    "**返回体形状（键名以这里为准）**：账套清单在 `items[]`，每项主键 `id` 是账套 id；各年的进度在该项的 `years[]` 里。"
 )
 
 _DESC_LIST_PERIODS = (
@@ -351,6 +355,10 @@ def list_books(
         description="可选：按账套名、公司名或别名模糊筛选（支持空格多词 AND）")] = None,
     include_archived: Annotated[bool, Field(
         description="是否包含已收起归档的账套；默认 true（活跃账套排在前面），传 false 只看活跃账套")] = True,
+    brief: Annotated[bool, Field(
+        description="只给账套清单摘要（每项 id / name / company_name / role / archived / "
+                    "latest_year / current_year / year_count / accounting_notes），"
+                    "不带逐年进度与初始化明细；默认 false")] = False,
 ) -> ListBooksResult:
     """列出当前主体有授权的账套。"""
     tc = current_tool_context(ctx)
@@ -398,14 +406,20 @@ def list_books(
         y_list = years_by_book.get(b.id, [])
         with_v = [y["year"] for y in y_list if (y.get("vouchers") or 0) > 0]
         active_year_of[b.id] = max(with_v) if with_v else int(b.start_year)
-    inits = init_states(db, books, years=active_year_of, include_write_checks=False) if books else {}
+    # brief 模式不需要初始化明细 —— 不算它，白省一趟扫描。
+    inits = ({} if brief else
+             (init_states(db, books, years=active_year_of, include_write_checks=False)
+              if books else {}))
     for state in inits.values():
         state.pop("step", None)
 
     items: list[dict[str, Any]] = []
     for book, role, is_arch in filtered_rows:
         years = years_by_book.get(book.id, [])
-        items.append({
+        # **brief 模式：把逐年进度与初始化明细收起来。** 25 本账的全量清单
+        # 是 76 KB —— 会被截断，调用方只看到前半截，账套名都认不全。
+        # 摘要模式给「有哪些账、在记哪一年」，明细再按需调 accounting_context。
+        item = {
             "id": book.id,
             "name": book.name,
             "company_name": book.company_name,
@@ -415,9 +429,12 @@ def list_books(
             "archived": is_arch,
             "start_year": book.start_year,
             "latest_year": years[-1]["year"] if years else book.start_year,
-            "years": years,
-            "init": _init_brief(inits.get(book.id)),
-        })
+            "current_year": active_year_of.get(book.id),
+            "year_count": len(years),
+            "years": [] if brief else years,
+            "init": None if brief else _init_brief(inits.get(book.id)),
+        }
+        items.append(item)
     tc.count(len(items))
     notes: list[str] = []
     # **按账号类型说不同的话**：查询专用账号看到的本来就是全集，

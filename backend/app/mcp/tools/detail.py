@@ -233,6 +233,8 @@ _DESC_SEARCH = (
     "subject_code / subject_name / subject_path / direction / amount / summary / "
     "counterparty_cash）。顶层另有 total / page / page_size / paging / "
     "matched_entries / coverage / requested_range / actual_range。"
+    "**total 是命中的凭证张数，matched_entries 是命中的分录条数** —— 一张凭证里可能有多条"
+    "分录命中，两个数不相等是常事，别把分录条数当凭证张数报出去。"
     "分页看 paging：page_size_effective 是**实际页长**（超上限会被夹住，"
     "capped_by=max_page_size），returned 是**本次内联了几张** —— 带 "
     "include_entries 的页超过返回体阈值时会被截成前若干张预览（完整数据在 "
@@ -248,9 +250,14 @@ _DESC_BALANCE = (
     "每一行都带 subject_id 与完整科目路径 path —— search_vouchers / get_account_ledger_line 要的是"
     "id，不用再拿 code 去 find_subjects 换一遍；keyword 也支持按完整路径与混合标识（如 '押金 2#712'）匹配。"
     "**默认只返回有余额或发生额的行**（全 0 的科目不返回，免得 200 行里 80% 是 "
-    "0.00）；看全表请传 include_zero=true。total 是**本次过滤后**的行数，"
-    "check 合计恒按末级科目算（父科目行不计入，每行 included_in_totals 标明）"
-    "—— 所以 rows 逐行相加**不等于**合计，别拿行之和当总数。"
+    "0.00）；看全表请传 include_zero=true。total 是**本次过滤后**的行数。"
+    "**check 里的合计恒按「全部末级科目」算，不受本次任何过滤影响**"
+    "（category / code_prefixes / subject_ids / keyword / include_zero 都一样）"
+    "—— 所以它**不是**「本次查到的这些科目的合计」，别拿它当答案；"
+    "rows 逐行相加也不等于合计（父科目行不计入，每行 included_in_totals 标明）。"
+    "**要「本次查到的这些末级科目合计」，看顶层 `filtered`**"
+    "（按本次过滤后的全部末级行算，与手加行之和一致，不是当前页）；"
+    "check 里的合计是**全账簿**口径，两个数不是一回事。"
     "损益类行的本期借贷方**含结转**（已结账月份的贷方与借方会被结转冲平）："
     "contains_carry_forward 标出含结转的行（本期窗口或本年累计里含结转都算），"
     "要剔除请传 exclude_carry_forward=true"
@@ -267,7 +274,7 @@ _DESC_BALANCE = (
     "支持 code_prefixes 一次查多个编码前缀（如 ['1001','1002','1012'] 一次查全货币资金，"
     "或 ['1122','1221','2202','2241'] 一次查往来余额）；"
     "传 book_ids 可一次看**多本账**（需传共同 period_code，拒收账套内 period_id / subject_ids），"
-    "结果逐本放在 books[] 里，顶层仍属于锚点 book_id，**不提供跨账套合计**。**返回体形状（键名以这里为准）**：余额行在 `rows[]`，每行主键 `subject_id` 是科目 id；`group_by_period=true` 时逐期行在 `period_rows[]`。**余额表是「科目级」口径**：同一个末级科目里混着多个租户时（换租户共用科目），余额是**全体**的 —— 问「某个人还欠多少」要用 get_account_ledger_line 传 keyword 按摘要拆户，直接读余额表会把别人的钱算进去。"
+    "结果逐本放在 books[] 里，顶层仍属于锚点 book_id，**不提供跨账套合计**。**返回体形状（键名以这里为准）**：余额行在 `rows[]`，每行主键 `subject_id` 是科目 id；行上的字段是 subject_id / code / name（别名 subject_code / subject_name）/ path / category / direction / opening_side / opening / **period_debit** / **period_credit** / ytd_debit / ytd_credit / closing / side / included_in_totals / contains_carry_forward —— **没有 debit / credit 这两个字段**（本期发生额叫 period_debit / period_credit）；`check` 里的合计**恒按全部末级科目算**，不受本次过滤影响（check.scope 写着这一点）—— 别把合计读成「本次查到的合计」，那个数在顶层 `filtered` 里；`group_by_period=true` 时逐期行在 `period_rows[]`。**余额表是「科目级」口径**：同一个末级科目里混着多个租户时（换租户共用科目），余额是**全体**的 —— 问「某个人还欠多少」要用 get_account_ledger_line 传 keyword 按摘要拆户，直接读余额表会把别人的钱算进去。"
     "返回体形状：rows[] 是余额行（顶层），试算合计在 check，逐期行在 period_rows"
     "（group_by_period=true 时）；分页看 paging.page_size_effective / returned。"
 )
@@ -470,6 +477,44 @@ def _codes_with_descendants(subjects: Iterable[Subject],
 def _money_view(value: Decimal, numeric: bool):
     """金额出参：默认两位小数字符串，``numeric=true`` 时给 JSON 数字。"""
     return float(value) if numeric else money_str(value)
+
+
+def _filtered_totals(rows: list[dict], numeric: bool) -> dict:
+    """**本次过滤后**的末级行合计（与 ``check`` 的全账簿合计不是一回事）。
+
+    ``check`` 恒按**全部末级科目**算（试算平衡是全账簿的事，不随返回档位
+    变），而调用方要的往往是「我这次查到的这些科目一共多少」。手加行既
+    容易把父科目行（``included_in_totals=false``）算进去，又会随翻页变数
+    —— 这里按过滤后的**全部**末级行给一份。
+
+    **不算父科目行**：否则同一个数会被上下级重复计入。
+    """
+    leaf_rows = [row for row in rows if row.get("is_leaf")]
+
+    def _sum(key: str) -> Decimal:
+        return sum((Decimal(str(row.get(key) or 0)) for row in leaf_rows),
+                   Decimal("0"))
+
+    def _sum_side(key: str, side_key: str, side: str) -> Decimal:
+        return sum((Decimal(str(row.get(key) or 0)) for row in leaf_rows
+                    if row.get(side_key) == side), Decimal("0"))
+
+    return {
+        "scope": "本次过滤后的末级科目行（全部页合计，不是当前页）",
+        "row_count": len(leaf_rows),
+        "opening_debit": _money_view(
+            _sum_side("opening", "opening_direction", "借"), numeric),
+        "opening_credit": _money_view(
+            _sum_side("opening", "opening_direction", "贷"), numeric),
+        "period_debit": _money_view(_sum("period_debit"), numeric),
+        "period_credit": _money_view(_sum("period_credit"), numeric),
+        "ytd_debit": _money_view(_sum("ytd_debit"), numeric),
+        "ytd_credit": _money_view(_sum("ytd_credit"), numeric),
+        "closing_debit": _money_view(
+            _sum_side("closing", "direction", "借"), numeric),
+        "closing_credit": _money_view(
+            _sum_side("closing", "direction", "贷"), numeric),
+    }
 
 
 # --------------------------------------------------------------------- 分录判定
@@ -2012,8 +2057,9 @@ def ledger_balance(
         description="按科目类别过滤余额行：ASSET/LIABILITY/EQUITY/COST/PROFIT（也收中文名）")] = None,
     include_zero: Annotated[bool, Field(
         description="要不要返回余额与发生额**全为 0** 的科目行；默认 false。"
-                    "过滤只影响 rows/period_rows，total 与 check 合计按过滤后的"
-                    "全部科目算")] = False,
+                    "过滤只影响 rows/period_rows；total 是行数，check 里的合计"
+                    "恒按全部末级科目算（不受过滤影响），本次过滤后的末级行合计"
+                    "看顶层 filtered")] = False,
     exclude_carry_forward: Annotated[bool, Field(
         description="损益类科目的本期/本年发生额与期末是否**剔除结转损益分录**；"
                     "默认 false（账簿口径，含结转）。已结账月份里收入的贷方发生额"
@@ -2269,6 +2315,9 @@ def ledger_balance(
     hidden_zero = matched_before_zero - len(rows)
 
     total = len(rows)
+    # **过滤后的全部行（未分页）**：filtered_totals 要按这一份算，
+    # 而不是当前页 —— 否则「本次查到的这些科目合计」会随翻页变数。
+    filtered_rows = list(rows)
     current_page = clamp_page(page)
     # 不传页长时尽量一次返回完整余额表（仍受全局 200 行上限保护）；
     # 传了页长才显式分页。这样小表不改变原有形状，大表也不会无限膨胀。
@@ -2301,6 +2350,11 @@ def ledger_balance(
             "subject_id": row["subject_id"],
             "code": row["code"],
             "name": row["name"],
+            # subject_code / subject_name 是 code / name 的别名：
+            # 其它工具（分录、科目表）的主键字段名是 subject_code / subject_name，
+            # 按那边命名取余额行会拿到 undefined。
+            "subject_code": row["code"],
+            "subject_name": row["name"],
             "path": path_by_sid.get(int(row["subject_id"]), row["name"]),
             "category": row["category"],
             "category_name": CATEGORY_CN.get(row["category"] or "",
@@ -2333,6 +2387,14 @@ def ledger_balance(
     for key, value in check.items():
         out_check[key] = (_money_view(value, numeric_out)
                           if isinstance(value, Decimal) else value)
+    # **合计的口径必须写在合计自己身上。** 只在 notes 里说一句，调用方
+    # 照样会把「全账簿末级科目合计」读成「本次查到的这些科目的合计」。
+    out_check["scope"] = ("全部末级科目（不受本次任何过滤影响：category / "
+                          "code_prefixes / subject_ids / keyword / include_zero）")
+    # **「本次查到的这些科目合计」单独一块**：check 是全账簿口径（试算平衡
+    # 恒按全部末级科目算，不随返回档位变），两件事不能混在一块里。
+    filtered_block = _filtered_totals(filtered_rows, numeric_out)
+
     # 浮点误差与四舍五入写在 numeric 的入参说明里，回包不再复述。
 
     # **紧凑表**：只要 code+name+closing 时，一行 350 字符的 JSON 是浪费。
@@ -2340,7 +2402,8 @@ def ledger_balance(
     table = None
     if fmt == "tsv":
         columns = list(fields or ["code", "name", "closing"])
-        allowed = {"subject_id", "code", "name", "path", "category", "category_name",
+        allowed = {"subject_id", "code", "name", "subject_code", "subject_name",
+                   "path", "category", "category_name",
                    "direction", "opening_side", "opening", "period_debit",
                    "period_credit", "ytd_debit", "ytd_credit", "closing", "side",
                    "included_in_totals", "contains_carry_forward"}
@@ -2602,6 +2665,8 @@ def ledger_balance(
                     "subject_id": r["subject_id"],
                     "code": r["code"],
                     "name": r["name"],
+                    "subject_code": r["code"],
+                    "subject_name": r["name"],
                     "path": m_path_map.get(int(r["subject_id"]), r["name"]),
                     "category": r["category"],
                     "category_name": CATEGORY_CN.get(r["category"] or "", r["category"]),
@@ -2621,6 +2686,10 @@ def ledger_balance(
                 k: (_money_view(v, numeric_out) if isinstance(v, Decimal) else v)
                 for k, v in m_check.items()
             }
+            m_out_check["scope"] = ("全部末级科目（不受本次任何过滤影响："
+                                  "category / code_prefixes / subject_ids / keyword / "
+                                  "include_zero）")
+            m_filtered = _filtered_totals(m_adj, numeric_out)
             m_cov_periods = [p for p in m_periods if p.ord <= m_period.ord]
             m_cov = voucher_coverage(db, m_bid, m_cov_periods, include_unposted=include_unposted)
             m_cov_note = coverage_note(m_cov)
@@ -2631,6 +2700,7 @@ def ledger_balance(
                 "status": "OK", "period": m_period.code,
                 "from_period": m_from.code if m_from else None,
                 "total": m_total, "rows": m_out_rows, "check": m_out_check,
+                "filtered": m_filtered,
                 "coverage": m_cov, "notes": m_notes, "error": None,
             })
 
@@ -2644,7 +2714,7 @@ def ledger_balance(
             page=current_page,
             requested=(page_size if page_size is not None else size),
             effective=size, returned=returned_count, total=total),
-        rows=out_rows, check=out_check,
+        rows=out_rows, check=out_check, filtered=filtered_block,
         totals_scope="leaf", coverage=coverage,
         group_by_period=group_by_period, period_rows=period_rows,
         period_total=period_total, table=table, books=extra_results)
@@ -2966,7 +3036,8 @@ def _redirect_to_shared_card(ctx, card, *, month, page, page_size, order,
                              ignored_params: list[str],
                              keyword=None, direction=None,
                              min_amount=None, max_amount=None,
-                             include_sources: bool = False):
+                             include_sources: bool = False,
+                             format: str = "json", fields=None):
     """把「查这个科目的资金线」翻成「查这张卡的资金线」，并把原因说清楚。
 
     返回体仍是 ``FundLineResult``，只是 ``source_kind`` 变成 ``SHARED_CARD``、
@@ -2985,7 +3056,8 @@ def _redirect_to_shared_card(ctx, card, *, month, page, page_size, order,
                    page=page, page_size=page_size, order=order,
                    keyword=keyword, direction=direction,
                    min_amount=min_amount, max_amount=max_amount,
-                   include_sources=include_sources)
+                   include_sources=include_sources,
+                   format=format, fields=fields)
     note = (f"这个科目属于共享卡「{card.get('name') or card_id}」，下面这条就是"
             "**整张卡**的银行侧（共用这张卡的各账套看到的是同一份对账单），"
             "不是单账套单科目的口径；账面侧另调 get_shared_card_ledger_line，"
@@ -3010,6 +3082,8 @@ _DESC_FUND_SOURCES = (
     "普通账户同一科目跨年度只列一次。将返回的 id 传给 get_fund_line。"
     "**返回体形状（键名以这里为准）**：资金卡清单在 `sources[]`（**不是 items[]**），"
     "每项主键 `id` 直接传给 get_fund_line；总数在 `count`。"
+    "`statement_coverage` 给「多少账户导入过对账单」—— **银行侧能查到的范围就这么多**，"
+    "其余账户（微信/支付宝/现金等）没有对账单，**不能据此说它们没有收支**。"
 )
 
 _DESC_FUND_LINE = (
@@ -3034,11 +3108,63 @@ _DESC_FUND_LINE = (
     "共享卡**连一条可读流水都没有**时（还没上传对账单，或文件没解析出流水行）"
     "回的是空线而不是报错：total=0、chain_status=UNVERIFIABLE、notes 里说明"
     "「银行侧是空的，不是没有收支」—— 与普通账户路径同一个形状。"
-    "本工具不修改任何数据。**返回体形状（键名以这里为准）**：流水行在 `rows[]`，每行主键 `id` 是流水 id；日期字段是 `tx_date` 与 `tx_time`（**不是 `date`**），收支方向是 `direction`（IN/OUT），处理状态是 `status`（OPEN/POSTED/IGNORED/REVIEW），对侧户名是 `counterparty_name`，已关联的凭证是 `matched_voucher_id`。"
+    "**month 对普通账户也可用**（等价于那一个月的 from_date/to_date；与日期区间互斥）。"
+    "**summary.statements 给出本次窗口覆盖了哪几份对账单**（各自起止日期与贡献笔数）—— "
+    "**银行侧数据止于哪天看这里**；某个月份没有对账单，那一段就是没有银行侧数据，"
+    "不是「那个月没有收支」。"
+    "本工具不修改任何数据。**返回体形状（键名以这里为准）**：流水行在 `rows[]`，每行主键 `id` 是流水 id；日期字段是 `tx_date` 与 `tx_time`（**不是 `date`**），收支方向是 `direction`（IN/OUT），处理状态是 `status`（OPEN/POSTED/IGNORED/REVIEW），对侧户名是 `counterparty_name`，已关联的凭证是 `matched_voucher_id`，**那张凭证记没记账**是 `matched_voucher_status`"
+    "（行上的 status=POSTED 只说明「已关联」，不等于已记账 —— 两个字段同名异义）。"
+    "**format=\"tsv\" 给一张制表符分隔的紧凑表**（数据在 table，rows 为空），"
+    "配 fields 裁剪列 —— 明细多时用它，别去点 15 分钟就失效的 artifact 临时链接。"
 )
 
 
 FundRowStatus = Literal["OPEN", "POSTED", "IGNORED", "REVIEW"]
+
+#: ``get_fund_line`` 的 TSV 默认列：流水最常被问的是「日期、方向、金额、
+#: 余额、摘要、对方、状态」，其余列按需取。
+_FUND_LINE_TSV_DEFAULT = ("tx_date", "direction", "amount", "balance",
+                          "summary", "counterparty_name", "status")
+
+#: TSV 可选列（与 ``FundLineRow`` 的字段同名；共享卡路径没有的列给空串）。
+_FUND_LINE_TSV_COLUMNS = frozenset({
+    "id", "tx_date", "tx_time", "direction", "amount", "balance", "summary",
+    "purpose", "counterparty_name", "counterparty_account", "status",
+    "before_balance", "matched_voucher_id", "matched_voucher_status",
+    "source_count",
+})
+
+
+def _fund_line_columns(fields: Optional[list[str]]) -> list[str]:
+    """TSV 的列：调用方指定的，或默认列。"""
+    columns = list(fields or _FUND_LINE_TSV_DEFAULT)
+    unknown = [name for name in columns if name not in _FUND_LINE_TSV_COLUMNS]
+    if unknown:
+        raise McpBadRequest(
+            f"fields 里有不认识的列：{'、'.join(unknown)}；"
+            f"可用：{'、'.join(sorted(_FUND_LINE_TSV_COLUMNS))}")
+    return columns
+
+
+def _fund_line_tsv(rows: list[dict], fields: Optional[list[str]]) -> str:
+    """把流水行拼成制表符分隔的紧凑表。
+
+    **为什么要有它。** 明细一多，返回体就被截成前 N 行预览、完整数据推给
+    一条 15 分钟就失效的临时链接 —— 那条链接给人点可以，给下游程序消费不行。
+    紧凑表让「全量明细」能被程序直接读走。
+    """
+    columns = _fund_line_columns(fields)
+    lines = ["\t".join(columns)]
+    for row in rows:
+        cells = []
+        for name in columns:
+            value = row.get(name)
+            if isinstance(value, bool):
+                value = "true" if value else "false"
+            cells.append("" if value is None
+                         else str(value).replace("\t", " ").replace("\n", " "))
+        lines.append("\t".join(cells))
+    return "\n".join(lines)
 
 
 @mcp_tool(name="get_fund_line", description=_DESC_FUND_LINE)
@@ -3073,9 +3199,19 @@ def get_fund_line(
         description="流水金额上界（元；仅筛选 rows 与分页 total）")] = None,
     include_sources: Annotated[bool, Field(
         description="是否返回每笔交易的原始对账单来源明细 sources[]；默认 false 以大幅减少上下文体积，溯源时传 true")] = False,
+    format: Annotated[str, Field(
+        description="输出形状：json（默认）/ tsv（紧凑表，数据在 table，rows 为空）",
+        json_schema_extra={"enum": ["json", "tsv"]})] = "json",
+    fields: Annotated[Optional[list[str]], Field(
+        description="format=tsv 时的列；不传时默认 tx_date,direction,amount,balance,"
+                    "summary,counterparty_name,status。可用列：id,tx_date,tx_time,"
+                    "direction,amount,balance,summary,purpose,counterparty_name,"
+                    "counterparty_account,status,before_balance,matched_voucher_id,"
+                    "matched_voucher_status,source_count")] = None,
 ) -> FundLineResult:
     """读取单成员或跨账套资金卡的连续银行资金线。"""
     order = check_enum(order, ("asc", "desc"), "order")
+    fmt = check_enum(format, ("json", "tsv"), "format")
     want_dir = None
     if direction is not None and str(direction).strip():
         want_dir = check_enum(str(direction).strip().upper(), ("IN", "OUT"), "direction")
@@ -3192,6 +3328,15 @@ def get_fund_line(
                 f"只回传了前 {len(chain_issues)} 条链异常，"
                 f"issue_count={issue_total} 是完整条数；"
                 f"broken_count / unverifiable_count 只按已回传的异常统计。")
+        table = None
+        returned_rows = len(rows)
+        if fmt == "tsv":
+            table = _fund_line_tsv(rows, fields)
+            notes.append(
+                f"format=tsv：数据在 table（制表符分隔，首行是列名 "
+                f"{','.join(_fund_line_columns(fields))}）；rows 为空，"
+                "total 仍是流水总笔数。")
+            rows = []
         return envelope(
             FundLineResult, caliber="bank_statement_line",
             notes=notes, order=order,
@@ -3207,8 +3352,8 @@ def get_fund_line(
             page_size=int(payload.get("page_size") or 0),
             paging=paging_block(page=int(payload.get("page") or 1),
                                 requested=page_size, effective=size,
-                                returned=len(rows), total=total),
-            rows=rows,
+                                returned=returned_rows, total=total),
+            rows=rows, table=table,
             summary={
                 "transaction_count": int(totals.get("count") or total),
                 "raw_row_count": int(totals.get("raw_row_count") or total),
@@ -3248,9 +3393,22 @@ def get_fund_line(
                             if given],
             keyword=keyword, direction=direction,
             min_amount=min_amount, max_amount=max_amount,
-            include_sources=include_sources)
+            include_sources=include_sources,
+            format=fmt, fields=fields)
     if month is not None:
-        raise McpBadRequest("普通账套账户请使用 from_date / to_date，不要传 month")
+        # month 对普通账户就是「那一个月的日期区间」的糖 —— 与共享卡同名同义。
+        # 之前直接报错：同一个参数在两种卡上语义不同，调用方只能先撞一次错才知道。
+        if from_date or to_date:
+            raise McpBadRequest(
+                "month 与 from_date / to_date 互斥：传 month 就是取那一个月，别再传日期区间")
+        m = str(month).strip()
+        if len(m) != 7 or m[4] != "-" or not m[:4].isdigit() or not m[5:].isdigit():
+            raise McpBadRequest(f"month 要写成 YYYY-MM，收到的是 {month!r}")
+        y, mo = int(m[:4]), int(m[5:])
+        if not (1 <= mo <= 12) or y < 1900:
+            raise McpBadRequest(f"month 要写成 YYYY-MM，收到的是 {month!r}")
+        from_date = f"{y:04d}-{mo:02d}-01"
+        to_date = f"{y:04d}-{mo:02d}-{monthrange(y, mo)[1]:02d}"
     try:
         start, end = fundline.parse_date_range(from_date, to_date)
         line = fundline.account_line(tc.db, book_id, subject_id, start, end)
@@ -3291,6 +3449,19 @@ def get_fund_line(
         if not include_sources:
             item["sources"] = []
         rows.append(item)
+    # **关联凭证的记账状态**。流水行的 status=POSTED 只说明「已关联凭证」，
+    # 那张凭证**记没记账**是另一件事 —— 而两处字段都叫 POSTED，agent 很容易读反。
+    voucher_ids = {int(r["matched_voucher_id"]) for r in rows
+                   if r.get("matched_voucher_id")}
+    voucher_status: dict[int, str] = {}
+    if voucher_ids:
+        for vid, vstat in tc.db.execute(
+                select(Voucher.id, Voucher.status).where(Voucher.id.in_(voucher_ids))
+        ).all():
+            voucher_status[int(vid)] = vstat
+    for item in rows:
+        if item.get("matched_voucher_id"):
+            item["matched_voucher_status"] = voucher_status.get(int(item["matched_voucher_id"]))
     tc.count(total)
     notes = []
     broken = int(line["summary"].get("broken_count") or 0)
@@ -3334,6 +3505,15 @@ def get_fund_line(
             notes.append("完整日期范围内有银行流水，但没有符合所选状态或筛选条件的交易。")
         else:
             notes.append("完整日期范围内有银行流水，但没有符合筛选条件的交易。")
+    table = None
+    returned_rows = len(rows)
+    if fmt == "tsv":
+        table = _fund_line_tsv(rows, fields)
+        notes.append(
+            f"format=tsv：数据在 table（制表符分隔，首行是列名 "
+            f"{','.join(_fund_line_columns(fields))}）；rows 为空，"
+            "total 仍是流水总笔数。")
+        rows = []
     return envelope(
         FundLineResult,
         caliber="bank_statement_line",
@@ -3356,8 +3536,8 @@ def get_fund_line(
         page=current_page,
         page_size=size,
         paging=paging_block(page=current_page, requested=page_size,
-                            effective=size, returned=len(rows), total=total),
-        rows=rows,
+                            effective=size, returned=returned_rows, total=total),
+        rows=rows, table=table,
         summary=line["summary"],
         issues=line["issues"],
     )
@@ -3378,6 +3558,8 @@ _DESC_ACCOUNT_LEDGER = (
     "periods_mode 控制逐期汇总（periods）输出：默认 auto（拆户传 keyword 时自动为 none 避免全口径空月噪音，"
     "不传 keyword 时为 nonempty 只输出有发生额的期间）；要看含零发生月的完整逐月序列可显式传 periods_mode=\"full\"。"
     "支持 format=\"tsv\" 与 fields 裁剪返回列（与 ledger_balance 一致），大幅压缩大明细响应体积。"
+    "行上的 `posted` 与 `voucher_status` 说的是**同一件事**（那张凭证记没记账）："
+    "posted=false ⇔ voucher_status=UNPOSTED（未记账），它们不是两个维度，别当成两回事。"
     "传 include_counterparty=true 时，每行附带对侧科目与 counterparty_cash，一步确认是否实际收付款。"
     "book_balance 带符号（借正贷负）。行上的 reconciled 表示这一笔**是否在有效的"
     "人工核对组里** —— 普通账户没有人工核对组，所以恒为 false，不能读成「从未核对」，"
@@ -3958,9 +4140,22 @@ def list_fund_sources(ctx: Context, book_id: BookId) -> FundSourceListResult:
         notes.append("共享卡对账功能未启用或当前账号不可用；本次只列出了这本账的普通账户。")
 
     sources.sort(key=lambda item: (item["kind"], item["name"], item["id"]))
+    # **对账单覆盖率**：银行侧能查到的范围就这么大 —— 剩下的账户没有对账单，
+    # 不是「没有收支」。不给这个数，调用方只能逐个 has_statement 自己去数。
+    ordinary_count = sum(1 for item in sources if item.get("kind") == "ACCOUNT")
+    shared_count = sum(1 for item in sources if item.get("kind") == "SHARED_CARD")
+    with_statement = sum(1 for item in sources if item.get("has_statement"))
+    statement_coverage = {
+        "total": len(sources),
+        "ordinary_accounts": ordinary_count,
+        "shared_cards": shared_count,
+        "with_statement": with_statement,
+        "without_statement": len(sources) - with_statement,
+    }
     tc.count(len(sources))
     return envelope(FundSourceListResult, caliber="fund_sources", notes=notes,
-                    sources=sources, count=len(sources))
+                    sources=sources, count=len(sources),
+                    statement_coverage=statement_coverage)
 
 
 # --------------------------------------------------------------------- 注册

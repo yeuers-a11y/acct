@@ -168,10 +168,18 @@ def test_状态输入契约只加可选参数且明确枚举():
     tools = asyncio.run(mcp_server.list_tools())
     schema = next(tool for tool in tools if tool.name == "get_fund_line").input_schema
     assert schema["required"] == ["source_id"]
+    # **2026-12-05 第 2 轮加了两个可选参数**：format（json / tsv 紧凑表）
+    # 与 fields（紧凑表裁剪列）—— 明细一多时靠 15 分钟就失效的临时链接
+    # 给不了下游程序。两者都是可选的，required 仍是 source_id。
     assert set(schema["properties"]) == {
         "source_id", "from_date", "to_date", "month", "page", "page_size", "order",
-        "row_status", "keyword", "direction", "min_amount", "max_amount", "include_sources",
+        "row_status", "keyword", "direction", "min_amount", "max_amount",
+        "include_sources", "format", "fields",
     }
+    fmt_spec = schema["properties"]["format"]
+    assert fmt_spec["default"] == "json"
+    assert set(fmt_spec["enum"]) == {"json", "tsv"}
+    assert "fields" in schema["properties"]
     spec = schema["properties"]["row_status"]
     assert spec["default"] is None
     enum_spec = next(branch for branch in spec["anyOf"] if branch.get("type") == "string")

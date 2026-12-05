@@ -247,7 +247,10 @@ class BookSummary(_Row):
     archived: bool = Field(default=False, description="是否已收起归档（归档账套可读不可写）")
     start_year: int = Field(description="账套启用年度")
     latest_year: int = Field(description="账套最近一个有会计期间的年度")
-    years: list[YearProgress] = Field(default_factory=list, description="各年度的结账进度")
+    current_year: Optional[int] = Field(
+        default=None, description="当前在记的那一年度（**不是**服务器日历年）")
+    year_count: int = Field(default=0, description="有会计期间的年度数")
+    years: list[YearProgress] = Field(default_factory=list, description="各年度的结账进度；list_books(brief=true) 时为空数组，改看 current_year / year_count")
     init: Optional[BookInit] = Field(default=None, description="初始化进度")
 
 
@@ -564,7 +567,7 @@ class SearchVouchersResult(McpResult):
     book_id: int = Field(description="账套 id")
     year: int = Field(description="本次查的是哪一年度")
     items: list[VoucherRow] = Field(default_factory=list, description="命中的凭证")
-    total: int = Field(description="命中总数（不是本页条数）")
+    total: int = Field(description="命中的**凭证张数**（不是本页条数；分录条数看 matched_entries）")
     page: int = Field(description="当前页号")
     page_size: int = Field(description="每页条数（超限会被夹住）")
     paging: Optional[Paging] = Field(
@@ -590,8 +593,8 @@ class SearchVouchersResult(McpResult):
                     "别把两者的差别当成「没有数据」")
     matched_entries: int = Field(
         default=0,
-        description="**命中过滤条件的分录条数**。凭证是按分录筛的（金额区间、"
-                    "关键字），所以命中的分录条数与返回的凭证张数不是一回事；"
+        description="**命中过滤条件的分录条数**（凭证张数看 total —— 两个数不是一回事）。"
+                    "凭证是按分录筛的（金额区间、关键字），所以一张凭证里可能有多条分录命中；"
                     "凭证号/备注命中时整张凭证的分录都计入，摘要命中只计命中行")
     years_searched: list[int] = Field(
         default_factory=list,
@@ -628,6 +631,8 @@ class BalanceRow(_Row):
                     "余额行的 code 不能直接传进那两个工具）")
     code: str = Field(description="科目编码")
     name: str = Field(description="科目名")
+    subject_code: str = Field(default="", description="与 code 同一个值（别名：分录与科目表里的主键字段名是 subject_code）")
+    subject_name: str = Field(default="", description="与 name 同一个值（别名）")
     path: str = Field(default="", description="完整科目路径（如「应付账款押金 › 云座2号 › 7层 › 712」）")
     category: str = Field(description="科目类别")
     category_name: str = Field(description="类别的中文名")
@@ -653,8 +658,39 @@ class BalanceRow(_Row):
                     "要剔除请传 exclude_carry_forward=true")
 
 
+class BalanceTotals(_Row):
+    """**本次过滤后**的末级科目行合计。
+
+    ``BalanceCheck`` 里的合计是**全账簿**口径（恒按全部末级科目算，
+    不受本次过滤影响），而调用方要的往往是「我这次查到的这些科目
+    一共多少」。这块给的就是后者：按本次过滤后的**全部**末级行算
+    （不是当前页），与逐行手加一致 —— 手加最容易把父科目行
+    （``included_in_totals=false``）也算进去。
+    """
+
+    scope: str = Field(
+        default="本次过滤后的末级科目行（全部页合计，不是当前页）",
+        description="这块合计的口径")
+    row_count: int = Field(default=0, description="参与合计的末级行数")
+    opening_debit: Union[str, float] = Field(default="0.00", description="期初借方合计")
+    opening_credit: Union[str, float] = Field(default="0.00", description="期初贷方合计")
+    period_debit: Union[str, float] = Field(default="0.00", description="本期借方合计")
+    period_credit: Union[str, float] = Field(default="0.00", description="本期贷方合计")
+    ytd_debit: Union[str, float] = Field(default="0.00", description="本年累计借方合计")
+    ytd_credit: Union[str, float] = Field(default="0.00", description="本年累计贷方合计")
+    closing_debit: Union[str, float] = Field(default="0.00", description="期末借方合计")
+    closing_credit: Union[str, float] = Field(default="0.00", description="期末贷方合计")
+
+
 class BalanceCheck(_Row):
     """试算平衡结果。"""
+
+    scope: str = Field(
+        default="全部末级科目（不受本次任何过滤影响：category / code_prefixes / "
+                "subject_ids / keyword / include_zero）",
+        description="**合计的口径**：合计恒按**全部末级科目**算，不受本次任何过滤影响 —— "
+                    "所以它不是「本次查到的这些科目的合计」")
+
 
     opening_balanced: bool = Field(description="期初是否平衡")
     period_balanced: bool = Field(description="本期发生额是否平衡")
@@ -708,6 +744,10 @@ class BalanceBook(_Row):
     total: int = Field(default=0, description="过滤后的余额行总数")
     rows: list[BalanceRow] = Field(default_factory=list, description="余额行")
     check: Optional[BalanceCheck] = Field(default=None, description="试算平衡结果")
+    filtered: Optional[BalanceTotals] = Field(
+        default=None,
+        description="**该账套本次过滤后的末级行合计** —— 要「我这次查到的这些科目"
+                    "一共多少」看这里（check 里的合计是全账簿口径，不是这个数）")
     coverage: Optional[Coverage] = Field(default=None, description="覆盖度")
     notes: list[str] = Field(default_factory=list, description="该账套的口径说明")
     error: Optional[dict[str, Any]] = Field(default=None, description="非 OK 时的原因（{code, message}）")
@@ -729,6 +769,10 @@ class LedgerBalanceResult(McpResult):
         default=None, description="区间查询的起始期间（YYYY-MM）；单期查询时不输出")
     period: str = Field(description="期末所在期间（YYYY-MM）")
     total: int = Field(default=0, description="过滤后的余额行总数（不是本页条数）")
+    filtered: Optional[BalanceTotals] = Field(
+        default=None,
+        description="**本次过滤后的末级行合计** —— 要「我这次查到的这些科目一共多少」"
+                    "看这里（check 里的合计是全账簿口径，不是这个数）")
     page: int = Field(default=1, description="当前页号")
     page_size: int = Field(
         default=200,
@@ -1030,12 +1074,29 @@ class TrendPoint(_Row):
         return data
 
 
+class TrendSubjectBucket(_Row):
+    """一次收支汇总里，某个**一级科目**的贡献。"""
+
+    code: str = Field(description="一级科目编码")
+    name: str = Field(description="一级科目名")
+    category: str = Field(description="科目类别")
+    income: str = Field(default="0.00", description="这个一级科目下的**收入**合计")
+    expense: str = Field(default="0.00", description="这个一级科目下的**费用**合计")
+    subject_count: int = Field(default=0, description="这个一级科目下参与汇总的末级科目个数")
+
+
 class TrendTotals(_Row):
     """趋势查询整段窗口的汇总（省去调用方手工累加 12 个月）。"""
 
     income: str = Field(default="0.00", description="窗口收入合计")
     expense: str = Field(default="0.00", description="窗口费用合计")
     net: str = Field(default="0.00", description="窗口净额合计 = 收入 − 费用")
+    subjects_included: list[TrendSubjectBucket] = Field(
+        default_factory=list,
+        description="**这次把哪些科目算成了收入/费用**（按一级科目拆开，含各自金额与"
+                    "参与的末级科目个数）。收入/费用的判据是**末级科目的自然方向**"
+                    "（贷方自然方向=收入），不是科目类别 —— 账套自定义科目表上"
+                    "「电费净收益」这类名字也在这里，看得见才不会被说反")
 
 
 class TrendYoy(_Row):
@@ -1282,7 +1343,15 @@ class ReportChecks(_Row):
     profit_difference: Optional[str] = Field(
         default=None,
         description="利润表净利润 − 同口径收支趋势净额（两位小数的字符串）；"
+                    "**0.00 表示两个工具互验一致**（不是「利润是 0」）；"
                     "不相等说明这份利润表没有覆盖本账的全部损益科目")
+    profit_vs_trend_difference: Optional[str] = Field(
+        default=None,
+        description="与 profit_difference 同一个值（别名：名字里点明是「与趋势的差」，"
+                    "免得被读成「利润差额」或「未勾稽差异」）")
+    profit_vs_trend_ok: Optional[bool] = Field(
+        default=None,
+        description="利润表与同口径收支趋势是否一致（差额为 0 即一致）")
 
 
 class ReportBook(_Row):
@@ -1426,6 +1495,11 @@ class FundLineRow(_Row):
                     "不等于从未核对过。普通账户不输出这个字段。")
     matched_voucher_id: Optional[int] = Field(
         default=None, description="已经关联的凭证 id；未关联为 null")
+    matched_voucher_status: Optional[str] = Field(
+        default=None,
+        description="**关联凭证的记账状态**（POSTED 已记账 / UNPOSTED 未记账）。"
+                    "本行的 status=POSTED 只说明「已关联凭证」，那张凭证记没记账"
+                    "是另一件事 —— 两个字段同名异义，别读反")
     source_row_ids: list[int] = Field(default_factory=list, description="合并前的全部流水行 id")
     source_statement_ids: list[int] = Field(default_factory=list, description="来源对账单 id")
     source_count: int = Field(default=0, description="这笔交易由多少份来源构成")
@@ -1441,8 +1515,24 @@ class FundLineRow(_Row):
         return data
 
 
+class FundStatementCoverage(_Row):
+    """一份对账单在本次窗口里的覆盖。"""
+
+    statement_id: int = Field(description="对账单 id")
+    filename: str = Field(default="", description="对账单文件名")
+    from_date: str = Field(default="", description="这份对账单覆盖的起始日期 YYYY-MM-DD")
+    to_date: str = Field(default="", description="这份对账单覆盖的结束日期 YYYY-MM-DD")
+    transaction_count: int = Field(default=0, description="这份对账单贡献的流水笔数")
+
+
 class FundLineSummary(_Row):
     """资金线全范围汇总；即使 rows 分页，这个块仍覆盖全范围。"""
+
+    statements: list[FundStatementCoverage] = Field(
+        default_factory=list,
+        description="本次窗口覆盖了**哪几份对账单**（各自起止日期与贡献笔数）。"
+                    "**银行侧数据止于哪天，看这里** —— 某个月份没有对账单，"
+                    "那一段就是没有银行侧数据，不是「没有收支」")
 
     transaction_count: int = Field(default=0, description="完整日期范围内去重后的交易数，不随 row_status 筛选或分页变化")
     raw_row_count: int = Field(default=0, description="去重前的原始流水行数")
@@ -1499,6 +1589,10 @@ class FundLineResult(McpResult):
     from_date: str = Field(description="实际查询起始日期；未限定为空串")
     to_date: str = Field(description="实际查询结束日期；未限定为空串")
     total: int = Field(description="去重后的行数：未传 row_status 时为全范围交易数；传了时为符合状态筛选的交易数（不受分页影响）")
+    table: Optional[str] = Field(
+        default=None,
+        description="format=tsv 时的紧凑表（制表符分隔，首行是列名）；"
+                    "json 模式不输出这个字段")
     page: int = Field(description="当前页")
     page_size: int = Field(description="每页条数")
     paging: Optional[Paging] = Field(
@@ -1544,11 +1638,28 @@ class FundSource(_Row):
     members: list[dict[str, Any]] = Field(default_factory=list, description="共享卡的**全部启用**成员账套与登记科目（停用成员不出现，也不按当前账套裁剪）")
 
 
+class FundSourceCoverage(_Row):
+    """资金卡里有多少张导入过对账单。"""
+
+    total: int = Field(default=0, description="资金卡总数（普通账户 + 共享卡）")
+    ordinary_accounts: int = Field(default=0, description="普通账户（单成员卡）个数")
+    shared_cards: int = Field(default=0, description="共享卡个数")
+    with_statement: int = Field(default=0, description="导入过对账单的卡片数")
+    without_statement: int = Field(
+        default=0,
+        description="没有对账单的卡片数 —— 这些卡片银行侧查不到流水，"
+                    "**不代表它们没有收支**")
+
+
 class FundSourceListResult(McpResult):
     """``list_fund_sources`` 的出参。"""
 
     sources: list[FundSource] = Field(default_factory=list, description="指定账套可查询的资金卡（普通账户 + 这本账是其启用成员的共享卡）")
     count: int = Field(default=0, description="资金卡数量")
+    statement_coverage: Optional[FundSourceCoverage] = Field(
+        default=None,
+        description="**银行侧的可查范围**：多少张卡导入过对账单。"
+                    "没导入对账单的卡不是「没有收支」，只是银行侧没有数据")
 
 
 class SharedCardBrief(_Row):

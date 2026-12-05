@@ -635,7 +635,23 @@ def account_line(db: Session, book_id: int, subject_id: int,
                    if txn.direction == "OUT" and txn.amount is not None), _ZERO)
     account_nos = sorted({s.account_no.strip() for s in statements if s.account_no.strip()})
     bank_names = sorted({s.bank_name.strip() for s in statements if s.bank_name.strip()})
+    # **对账单覆盖范围**：银行侧数据止于哪天，只能从这里看。
+    # 少了这份清单，调用方只能逐月调一次 get_fund_line 手工拼。
+    per_statement: dict[int, int] = {}
+    for txn in txns:
+        for sid in txn.source_statement_ids:
+            per_statement[int(sid)] = per_statement.get(int(sid), 0) + 1
     summary = {
+        "statements": [
+            {
+                "statement_id": s.id,
+                "filename": s.filename or "",
+                "from_date": s.period_start.isoformat() if s.period_start else "",
+                "to_date": s.period_end.isoformat() if s.period_end else "",
+                "transaction_count": per_statement.get(int(s.id), 0),
+            }
+            for s in statements
+        ],
         "transaction_count": len(txns),
         "raw_row_count": raw_count,
         "merged_source_count": raw_count - len(txns),

@@ -124,6 +124,10 @@ TREND_DESCRIPTION = (
     "成本类科目不计入，与内置利润表一致），因此**收入 − 费用 == 利润表的净利润**；"
     "已排除结转凭证，与总账『本期发生额』的差额即结转凭证金额；"
     "年度合计按区间逐期累加（不是「本年累计相减」—— 本年累计每年 1 月归零）。"
+    "**totals.subjects_included 给出「这次把哪些科目算成了收入/费用」**（按一级科目拆开，"
+    "含各自金额与参与的末级科目个数）。判据是**末级科目的自然方向**（贷方自然方向="
+    "收入），不是科目类别 —— 账套自定义科目表上「电费净收益」这类名字也在这里，"
+    "看得见才不会被说反。"
     "**返回体形状（键名以这里为准）**：逐期序列在 `series[]`，跨账套时每本的结果在 `books[]`。"
 )
 
@@ -249,6 +253,49 @@ def _split_totals(subjects: list[Subject],
         else:
             expense += value
     return income, expense
+
+
+def _subject_buckets(db, book_id: int, year: int, subjects: list[Subject],
+                     moves: dict[int, tuple[Decimal, Decimal]]) -> list[dict[str, Any]]:
+    """这次收支汇总**按一级科目**拆开。
+
+    **为什么要有它。** 收入/费用的判据是**末级科目的自然方向**（贷方自然方向
+    记收入），不是科目类别。账套自定义科目表上「电费净收益」「停车费收入」
+    这些名字，调用方只能靠反推 —— 而反推错了就会把收入与费用说反，
+    数字看着仍然合理。
+    """
+    by_id = {s.id: s for s in subjects_of(db, book_id, year)}
+    buckets: dict[int, dict[str, Any]] = {}
+    for s in subjects:
+        root = s
+        guard: set[int] = set()
+        while root.parent_id and root.parent_id not in guard:
+            guard.add(root.parent_id)
+            parent = by_id.get(root.parent_id)
+            if parent is None:
+                break
+            root = parent
+        bucket = buckets.setdefault(root.id, {
+            "code": root.code, "name": root.name, "category": root.category or "",
+            "income": ZERO, "expense": ZERO, "subject_count": 0,
+        })
+        bucket["subject_count"] += 1
+        dr, cr = moves.get(s.id, (ZERO, ZERO))
+        value = orient(dr - cr, credit_natural=(s.direction == "CREDIT"))
+        if s.direction == "CREDIT":
+            bucket["income"] += value
+        else:
+            bucket["expense"] += value
+    out = [
+        {
+            "code": b["code"], "name": b["name"], "category": b["category"],
+            "income": money_str(b["income"]), "expense": money_str(b["expense"]),
+            "subject_count": b["subject_count"],
+        }
+        for b in buckets.values()
+    ]
+    out.sort(key=lambda b: (-Decimal(b["income"]), -Decimal(b["expense"]), b["code"]))
+    return out
 
 
 def _change_pct(current: Decimal, base: Decimal) -> Optional[str]:
@@ -530,6 +577,14 @@ def _trend_one_book(tc, book_id: int, year: int, gran: str,
         "expense": money_str(total_expense),
         "net": money_str(total_income - total_expense),
     }
+    # 「这次把哪些科目算成了收入/费用」要看得见 —— 见 _subject_buckets 的说明。
+    year_moves: dict[int, tuple[Decimal, Decimal]] = {}
+    for pmoves in by_period.values():
+        for sid, (mdr, mcr) in pmoves.items():
+            d, c = year_moves.get(sid, (ZERO, ZERO))
+            year_moves[sid] = (d + mdr, c + mcr)
+    totals["subjects_included"] = _subject_buckets(
+        tc.db, book_id, year, subjects, year_moves)
 
     if not empty_year and subjects and not any_nonzero:
         notes.append(
@@ -1018,6 +1073,11 @@ def _report_checks(db, book_id: int, template: ReportTemplate, result: dict,
             eval_ctx=eval_ctx, year_periods=year_periods)
         if diff is not None:
             checks["profit_difference"] = money_str(diff)
+            # **别名叫「与趋势的差」，再给一个布尔**：profit_difference 这
+            # 个名字会被读成「利润差额」甚至「利润是 0」—— 差额为 0 的意思
+            # 是「两个工具互验一致」。
+            checks["profit_vs_trend_difference"] = money_str(diff)
+            checks["profit_vs_trend_ok"] = (diff == 0)
             if diff != 0:
                 reasons.append(
                     f"这份利润表的本年累计净利润与**同口径**（排除结转凭证）的收支趋势净额"
