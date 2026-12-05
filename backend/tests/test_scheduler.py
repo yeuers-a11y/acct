@@ -106,12 +106,30 @@ def test_claim_lease_retry_reuses_same_occurrence(scheduler_db):
     ))
     db.commit()
     try:
-        first = [item for item in service.claim_due(now=now, max_tasks=1) if item["task_key"] == key]
+        # **一次领 20 条，不领 1 条。**
+        #
+        # ``claim_due`` 是**全局**领取入口：它按 ``next_run_at`` 排序后
+        # ``limit(max_tasks)`` 取最靠前的那几条。系统任务里
+        # ``print_asset_warm`` 的 cron 是**每小时 :23** 触发 ——
+        # 跑在 :23 前 4 分钟内，它的 ``next_run_at`` 就排在本任务前面，
+        # 唯一的名额被它抢走，本用例于是抢不到自己的任务
+        # （断言 ``len(retry) == 1`` 拿到 0）。
+        #
+        # **这是墙钟依赖的 flaky，与被测逻辑无关**：系统任务总共只有 3 个，
+        # 一次领 20 条（生产默认值）就必然包含本任务，与谁排在前面无关。
+        first = [item for item in service.claim_due(now=now, max_tasks=20) if item["task_key"] == key]
         assert len(first) == 1
         assert first[0]["claim_count"] == 1
         first_id = first[0]["run_id"]
 
-        retry = [item for item in service.claim_due(now=now + timedelta(seconds=601), max_tasks=1)
+        # 显式把**另一个**系统任务排到本任务前面（next_run_at 更早），
+        # 钉住「名额不会被别人抢走」这件事 —— 不靠墙钟碰运气。
+        other = db.get(ScheduledTask, "system:print_asset_warm")
+        assert other is not None
+        other.next_run_at = now + timedelta(seconds=10)
+        db.commit()
+
+        retry = [item for item in service.claim_due(now=now + timedelta(seconds=601), max_tasks=20)
                  if item["task_key"] == key]
         assert len(retry) == 1
         assert retry[0]["run_id"] == first_id
