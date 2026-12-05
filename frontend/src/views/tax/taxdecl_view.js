@@ -15,6 +15,66 @@ const FORM_SHORT = {
   CIT_ANNUAL: '所得税年报',
 }
 
+/**
+ * 科目树摊平成多选下拉的选项：一行一个科目，带缩进。
+ *
+ * **汇总级科目也能选**（不是只给末级）：增值税那一项常常就挂在
+ * 「应交增值税」底下，让人只能选末级等于逼他选到明细上 —— 而他要的是
+ * 「这一项看哪棵子树」。
+ */
+export function subjectOptions(tree, depth = 0, out = []) {
+  for (const node of tree || []) {
+    out.push({
+      code: node.code,
+      name: node.name,
+      label: `${'　'.repeat(depth)}${node.code} ${node.name}`,
+    })
+    if (node.children && node.children.length) subjectOptions(node.children, depth + 1, out)
+  }
+  return out
+}
+
+/**
+ * 科目设置的编辑草稿。
+ *
+ * **原始值要留着。** 保存时只提交**改过的项**：把没动过的项也提交一遍，
+ * 等于把当前生效值（多半是内置默认）写成一档「覆盖」，以后改了默认也
+ * 不生效了 —— 而用户明明什么都没碰。
+ */
+export function settingsDraft(payload) {
+  const items = (payload && payload.items) || []
+  return items.map(item => ({
+    key: item.key,
+    name: item.name,
+    hint: item.hint || '',
+    caliber: item.caliber || 'net',
+    codes: [...(item.codes || [])],
+    original: [...(item.codes || [])],
+    defaultCodes: [...(item.default_codes || [])],
+    source: item.source || 'default',
+  }))
+}
+
+/** 草稿里改过的项：``{key: [科目编码…]}``，没改的项不在里面。 */
+export function changedItems(draft) {
+  const out = {}
+  for (const item of draft || []) {
+    const before = [...(item.original || [])].sort().join('|')
+    const after = [...(item.codes || [])].sort().join('|')
+    if (before !== after) out[item.key] = [...(item.codes || [])]
+  }
+  return out
+}
+
+/** 设置页的年度选项：各年 + 「所有年度（通用）」那一档。 */
+export function settingsYearOptions(payload) {
+  const years = (payload && payload.years) || []
+  return [
+    { value: 0, label: '所有年度（通用）' },
+    ...years.map(year => ({ value: year, label: `${year} 年` })),
+  ]
+}
+
 /** 档案里那张表叫什么（只用于列表标签，完整名称在 form_name 里）。 */
 export function formShort(form) {
   return FORM_SHORT[form] || '其他'

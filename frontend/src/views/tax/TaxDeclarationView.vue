@@ -3,6 +3,10 @@
     <div class="page-head">
       <h2 class="page-title">税务申报比对</h2>
       <div class="head-actions">
+        <el-button @click="openSettings">
+          <el-icon><Setting /></el-icon>
+          科目设置
+        </el-button>
         <el-button @click="openArchive">
           <el-icon><FolderOpened /></el-icon>
           申报表档案
@@ -245,6 +249,78 @@
         </div>
       </div>
     </el-dialog>
+
+    <!-- 科目设置：哪一项比对该看哪个科目。写死的编码一换科目表就哑了，
+         每本账的科目表是各人自己的 —— 让用户自己设一次。 -->
+    <el-drawer v-model="settingsOpen" size="600px">
+      <template #header>
+        <div class="drawer-head">
+          <strong>科目设置</strong>
+          <span class="muted">账面数按这里设的科目取</span>
+        </div>
+      </template>
+
+      <div class="settings-tools">
+        <el-select v-model="settingsYear" style="width: 200px" @change="loadSettings">
+          <el-option
+            v-for="opt in settingsYearOptions(settingsPayload)"
+            :key="opt.value" :label="opt.label" :value="opt.value"
+          />
+        </el-select>
+        <span class="muted settings-note">
+          科目表每个年度各有一份；选「所有年度」是通用设置。清空一项 =
+          删掉这一档的设置，改用上一档（通用 → 默认）
+        </span>
+      </div>
+
+      <el-alert
+        v-if="settingsError" type="error" :closable="false" show-icon
+        :title="settingsError" class="settings-error"
+      />
+
+      <div v-loading="settingsLoading" class="settings-body">
+        <section v-for="item in settingsDraft" :key="item.key" class="setting-item">
+          <div class="setting-head">
+            <span class="setting-name">{{ item.name }}</span>
+            <el-tag size="small" effect="plain" :type="sourceTagType(item.source)">
+              {{ sourceLabel(item.source) }}
+            </el-tag>
+            <span class="setting-caliber">{{ caliberLabel(item.caliber) }}</span>
+          </div>
+          <el-select
+            v-model="item.codes"
+            multiple
+            filterable
+            collapse-tags
+            collapse-tags-tooltip
+            placeholder="选科目（不选 = 用默认）"
+            class="setting-select"
+          >
+            <el-option
+              v-for="opt in subjectOptions" :key="opt.code"
+              :label="opt.label" :value="opt.code"
+            />
+          </el-select>
+          <div class="setting-hint">{{ item.hint }}</div>
+          <div class="setting-default">默认：{{ item.defaultCodes.join('、') || '无' }}</div>
+        </section>
+      </div>
+
+      <template #footer>
+        <div class="settings-foot">
+          <el-button @click="resetSettings">清空这一档的设置</el-button>
+          <el-button @click="settingsOpen = false">取消</el-button>
+          <el-button
+            type="primary"
+            :loading="savingSettings"
+            :disabled="!settingsChanged"
+            @click="saveSettings"
+          >
+            保存
+          </el-button>
+        </div>
+      </template>
+    </el-drawer>
   </div>
 </template>
 
@@ -252,19 +328,22 @@
 import { computed, onMounted, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
-  CircleCheck, Download, FolderOpened, Upload, Warning, WarningFilled,
+  CircleCheck, Download, FolderOpened, Setting, Upload, Warning, WarningFilled,
 } from '@element-plus/icons-vue'
 import { useSessionStore } from '@/stores/session'
 import { formatDate } from '@/utils/datetime'
 import { errorText } from '@/utils/errorText'
 import { downloadFile } from '@/api/print'
+import { subjectTree } from '@/api/subject'
 import {
-  compareBook, listDeclarations, removeDeclaration, uploadDeclaration,
+  compareBook, getAccountSettings, listDeclarations, removeDeclaration,
+  saveAccountSettings, uploadDeclaration,
 } from '@/api/taxdecl'
 import { pickPdfs, uploadFolder } from './folder_upload'
 import {
-  compareSections, diffSign, formShort, moneyText, periodBadge, periodText, rowState,
-  splitNotices, summarize,
+  changedItems, compareSections, diffSign, formShort, moneyText, periodBadge,
+  periodText, rowState, settingsDraft as buildSettingsDraft, settingsYearOptions,
+  splitNotices, subjectOptions as buildSubjectOptions, summarize,
 } from './taxdecl_view'
 
 const store = useSessionStore()
@@ -284,11 +363,25 @@ const exporting = ref(false)
 const folderInput = ref(null)
 const folderUploading = ref(false)
 const folderProgress = ref('')
+// 科目设置抽屉
+const settingsOpen = ref(false)
+const settingsPayload = ref({ year: 0, years: [], items: [] })
+const settingsDraft = ref([])
+const settingsYear = ref(0)
+const settingsLoading = ref(false)
+const settingsError = ref('')
+const savingSettings = ref(false)
+const subjectOptions = ref([])
+// 通用档（year=0）没有自己的科目表，选项列表得借用某一本年度的表来显示。
+const subjectTreeYear = ref(null)
 
 const canExport = computed(() => result.value.rows.length > 0)
 const summary = computed(() => summarize(result.value, declarations.value))
 const sections = computed(() => compareSections(result.value.rows, onlyDiff.value))
 const noticeInfo = computed(() => splitNotices(result.value.notices))
+// 没改过的项不提交：把没动过的项也写一遍，等于把当前生效值固化成
+// 「覆盖」，以后改了内置默认也不生效了。
+const settingsChanged = computed(() => Object.keys(changedItems(settingsDraft.value)).length > 0)
 
 /** 结论带的大数字：先报差额，没有差额就报缺数，两者都无才是「对上了」。 */
 const headline = computed(() => {
@@ -368,6 +461,86 @@ async function refresh() {
 
 function openArchive() {
   archiveOpen.value = true
+}
+
+function sourceLabel(source) {
+  return { year: '本年度', generic: '通用', default: '默认' }[source] || '默认'
+}
+
+function sourceTagType(source) {
+  return { year: 'success', generic: 'warning', default: 'info' }[source] || 'info'
+}
+
+function caliberLabel(caliber) {
+  return caliber === 'accrual' ? '计提口径' : '净额口径'
+}
+
+async function openSettings() {
+  settingsOpen.value = true
+  await loadSettings()
+}
+
+async function loadSettings() {
+  if (!store.bookId) return
+  settingsLoading.value = true
+  settingsError.value = ''
+  try {
+    const payload = await getAccountSettings(store.bookId, settingsYear.value)
+    settingsPayload.value = payload
+    settingsDraft.value = buildSettingsDraft(payload)
+    await loadSubjectOptions()
+  } catch (e) {
+    settingsError.value = errorText(e, '科目设置加载失败')
+  } finally {
+    settingsLoading.value = false
+  }
+}
+
+/**
+ * 科目下拉的选项来源：某一年的科目表。
+ *
+ * **通用档没有自己的科目表**（year=0），借最近一年那份来显示选项 ——
+ * 通用设置本来就意味着「各年共用」，看到哪一年的表都行，能选到就够。
+ */
+async function loadSubjectOptions() {
+  const years = settingsPayload.value.years || []
+  const year = settingsYear.value !== 0
+    ? settingsYear.value
+    : (years.length ? years[years.length - 1] : null)
+  subjectTreeYear.value = year
+  if (!year) {
+    subjectOptions.value = []
+    return
+  }
+  try {
+    const tree = await subjectTree(store.bookId, { year, include_inactive: true })
+    subjectOptions.value = buildSubjectOptions(tree)
+  } catch (e) {
+    subjectOptions.value = []
+  }
+}
+
+async function saveSettings() {
+  const changed = changedItems(settingsDraft.value)
+  if (!Object.keys(changed).length) return
+  savingSettings.value = true
+  try {
+    const payload = await saveAccountSettings(store.bookId, settingsYear.value, changed)
+    settingsPayload.value = payload
+    settingsDraft.value = buildSettingsDraft(payload)
+    ElMessage.success('科目设置已保存')
+    // 设置改了账面数怎么算 —— 比对结果要跟着重算。
+    await refresh()
+  } catch (e) {
+    ElMessage.error(errorText(e, '保存失败'))
+  } finally {
+    savingSettings.value = false
+  }
+}
+
+/** 全部恢复默认：清空这一档的设置（清空 = 删掉覆盖 = 回内置默认）。 */
+function resetSettings() {
+  for (const item of settingsDraft.value) item.codes = []
 }
 
 function showWarnings(row) {
@@ -459,6 +632,7 @@ async function doExport() {
 watch(() => store.bookId, () => {
   archiveOpen.value = false
   warningsOpen.value = false
+  settingsOpen.value = false
   onlyDiff.value = true
   declarations.value = []
   result.value = { rows: [], notices: [], diff_count: 0, book_name: '' }
@@ -702,6 +876,45 @@ onMounted(refresh)
 .drawer-head { display: flex; align-items: baseline; gap: 10px; }
 .drawer-head strong { font-size: 16px; font-weight: 650; color: var(--ink); }
 .drawer-head .muted { font-size: 12px; color: var(--muted); }
+
+/* ---- 科目设置抽屉 ---- */
+.settings-tools {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--line);
+}
+.settings-note { font-size: 12px; line-height: 1.5; }
+.settings-error { margin: 12px 0 0; }
+.settings-body { padding: 12px 0 4px; min-height: 200px; }
+.setting-item {
+  padding: 12px 0;
+  border-bottom: 1px dashed var(--line);
+}
+.setting-item:last-child { border-bottom: 0; }
+.setting-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.setting-name { font-size: 13px; font-weight: 650; color: var(--ink); }
+.setting-caliber { font-size: 11.5px; color: var(--faint); }
+.setting-select { width: 100%; }
+.setting-hint {
+  margin-top: 6px;
+  font-size: 11.5px;
+  line-height: 1.55;
+  color: var(--muted);
+}
+.setting-default {
+  margin-top: 3px;
+  font-size: 11.5px;
+  color: var(--faint);
+  font-variant-numeric: tabular-nums;
+}
+.settings-foot { display: flex; justify-content: flex-end; gap: 10px; }
 .archive-tools {
   display: flex;
   align-items: center;

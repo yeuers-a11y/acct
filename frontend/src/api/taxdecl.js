@@ -32,3 +32,20 @@ export const removeDeclaration = (bookId, id) =>
 export const compareBook = (bookId) =>
   http.get('/taxdecl/compare', { params: { book_id: bookId }, timeout: 120000 })
     .then(r => r.data)
+
+/**
+ * 科目设置：哪一项比对该看哪个科目。
+ *
+ * `year` 不传时后端取「账套当前在记的那一年」；传 `0` 是「所有年度通用」
+ * 那一档。
+ */
+export const getAccountSettings = (bookId, year) =>
+  http.get('/taxdecl/settings', { params: { book_id: bookId, year } })
+    .then(r => r.data)
+
+/**
+ * 改科目设置。`items` 的每一项是**该项的全部科目**（空数组 = 回到默认）。
+ */
+export const saveAccountSettings = (bookId, year, items) =>
+  http.put('/taxdecl/settings', { items },
+    { params: { book_id: bookId, year } }).then(r => r.data)

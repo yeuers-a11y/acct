@@ -37,7 +37,7 @@ from app.models.sharedcard import (SharedCardAccess, SharedCardAlloc,
                                   SharedCardRule, SharedCardStmt)
 from app.models.periodic import (PeriodicAccess, PeriodicAmortPlan, PeriodicAmortRun,
                                  PeriodicRule, PeriodicRun)
-from app.models.taxdecl import TaxDeclaration
+from app.models.taxdecl import TaxDeclaration, TaxdeclAccountSetting
 
 # **模型层文本守卫**（必须在这里 import，不能等到用得到的时候才 import）：
 # 它靠 ``@event.listens_for`` 挂上 before_insert / before_update 钩子，
@@ -70,7 +70,7 @@ __all__ = [
     "SharedCardRow", "SharedCardAlloc", "SharedCardRecon", "SharedCardAccess",
     "PeriodicRule", "PeriodicRun", "PeriodicAmortPlan", "PeriodicAmortRun",
     "PeriodicAccess",
-    "TaxDeclaration",
+    "TaxDeclaration", "TaxdeclAccountSetting",
 ]
 
 from app.models.scheduler import ScheduledTask, ScheduledTaskRun

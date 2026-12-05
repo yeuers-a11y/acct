@@ -12,6 +12,7 @@ const ROOT = fileURLToPath(new URL('../', import.meta.url))
 const {
   formShort, periodText, isFilingNotice, splitNotices, compareSections, summarize,
   rowState, diffSign, moneyText, needsAttention, periodBadge,
+  subjectOptions, settingsDraft, changedItems, settingsYearOptions,
 } = await createServer({
   root: ROOT, logLevel: 'error', server: { middlewareMode: true }
 }).then(s => s.ssrLoadModule('/src/views/tax/taxdecl_view.js'))
@@ -164,6 +165,72 @@ t('结论条计数：项数、差异数、属期数、档案数、最近上传',
   assert.equal(summary.periodCount, 2)
   assert.equal(summary.declarationCount, 2)
   assert.equal(summary.latestUploaded, '2026-12-05T05:19:29+00:00')
+})
+
+t('科目树摊平：带缩进，汇总级也能选', () => {
+  const opts = subjectOptions([
+    { code: '2221', name: '应交税费', children: [
+      { code: '222101', name: '应交增值税', children: [
+        { code: '22210106', name: '销项税额' },
+      ] },
+    ] },
+  ])
+  assert.equal(opts.length, 3)
+  assert.equal(opts[0].code, '2221')
+  assert.equal(opts[0].label, '2221 应交税费')
+  assert.equal(opts[2].label, '　　22210106 销项税额')
+})
+
+t('科目设置草稿：留着原值，没动过的项不提交', () => {
+  const draft = settingsDraft({
+    items: [
+      { key: 'vat', name: '增值税', caliber: 'accrual', hint: '销项',
+        codes: ['22210106'], default_codes: ['22210106'], source: 'default' },
+      { key: 'surcharge', name: '附加税', caliber: 'accrual', hint: '城建税',
+        codes: [], default_codes: ['5403'], source: 'default' },
+    ],
+  })
+  assert.equal(draft.length, 2)
+  assert.deepEqual(draft[0].original, ['22210106'])
+  assert.deepEqual(draft[0].defaultCodes, ['22210106'])
+  assert.equal(draft[0].source, 'default')
+  // 一个都没动 → 没有要提交的东西
+  assert.deepEqual(changedItems(draft), {})
+})
+
+t('科目设置：只提交改过的项；清空也算改过（= 回默认）', () => {
+  const draft = settingsDraft({
+    items: [
+      { key: 'vat', name: '增值税', codes: ['22210106'], default_codes: ['22210106'] },
+      { key: 'surcharge', name: '附加税', codes: ['5403'], default_codes: ['5403'] },
+      { key: 'revenue', name: '营业收入', codes: ['5001'], default_codes: ['5001'] },
+    ],
+  })
+  draft[0].codes = ['22210101']
+  draft[2].codes = []
+  const changed = changedItems(draft)
+  assert.deepEqual(Object.keys(changed).sort(), ['revenue', 'vat'])
+  assert.deepEqual(changed.vat, ['22210101'])
+  // 清空 = 删掉这一档的覆盖 = 回默认，所以空数组也得提交
+  assert.deepEqual(changed.revenue, [])
+})
+
+t('科目设置：选的是同一批科目、只是顺序不同，不算改过', () => {
+  const draft = settingsDraft({
+    items: [{ key: 'revenue', name: '营业收入', codes: ['5001', '5051'] }],
+  })
+  draft[0].codes = ['5051', '5001']
+  assert.deepEqual(changedItems(draft), {})
+})
+
+t('科目设置年度选项：通用档在第一位，各年依次在后', () => {
+  const opts = settingsYearOptions({ years: [2025, 2026] })
+  assert.equal(opts[0].value, 0)
+  assert.equal(opts[0].label, '所有年度（通用）')
+  assert.deepEqual(opts.slice(1), [
+    { value: 2025, label: '2025 年' },
+    { value: 2026, label: '2026 年' },
+  ])
 })
 
 console.log(`\n${pass} 通过，${fail} 失败`)

@@ -17,12 +17,14 @@ from sqlalchemy.orm import Session
 
 from app.models import Book, TaxDeclaration
 from app.taxdecl import forms as F
+from app.taxdecl import settings as S
 from app.taxdecl import storage
 from app.taxdecl.compare import DiffRow, Filing, compare
 from app.taxdecl.parser import FiledValue, parse_declaration
 
 __all__ = ["serialize", "list_declarations", "ingest", "remove", "build_filings",
-           "compare_book", "diff_rows", "export_xlsx"]
+           "compare_book", "diff_rows", "export_xlsx", "account_settings",
+           "save_account_settings"]
 
 
 def _money(value: Decimal | None) -> str | None:
@@ -210,16 +212,46 @@ def diff_rows(db: Session, book: Book):
 
 
 # --------------------------------------------------------------------------
-# 导出
+# 科目设置
 # --------------------------------------------------------------------------
 
+def account_settings(db: Session, book: Book, year: int | None = None) -> dict:
+    """科目设置：每一项当前生效的科目、来源、以及默认是什么。
+
+    **年度不传时取「账套当前在记的那一年」** —— 系统的会计年度是账套的
+    属性，不是服务器今年（同一口径见 accounting.years.resolve_year）。
+    """
+    from app.accounting.years import resolve_year
+
+    resolved = resolve_year(db, book, year)
+    items = S.load(db, book.id, resolved)
+    return {
+        "year": resolved,
+        "years": S.known_years(db, book.id),
+        "generic_year": S.GENERIC_YEAR,
+        "items": items,
+    }
+
+
+def save_account_settings(db: Session, book: Book, year: int,
+                          items: dict[str, list[str]]) -> dict:
+    """改科目设置并回一份新的（页面上接着显示的就是这份）。"""
+    S.save(db, book.id, int(year), items)
+    db.commit()
+    return account_settings(db, book, int(year))
+
+
+# --------------------------------------------------------------------------
+# 导出
+# --------------------------------------------------------------------------
 #: 导出表的列。左右两侧各占「项目名 + 金额」两列 —— 不同分组的左右语义不同
 #: （账 vs 申报、申报表 A vs 申报表 B），所以列头只能写「左边 / 右边」。
 _COLUMNS = ("期间", "分组", "比对项", "左边项目", "左边金额",
             "右边项目", "右边金额", "差额", "说明")
 
 
-def export_xlsx(rows: list[DiffRow], book_name: str) -> bytes:
+def export_xlsx(rows: list[DiffRow], book_name: str,
+                unposted: int = 0) -> bytes:
     from io import BytesIO
 
     from openpyxl import Workbook
@@ -254,6 +286,9 @@ def export_xlsx(rows: list[DiffRow], book_name: str) -> bytes:
 
     ws.append([])
     ws.append([text(f"账套：{book_name}")])
+    # 口径写在底稿里：这张表是要拿出去传给人看的，得让人知道账面数
+    # 含未记账凭证、不含结转损益凭证。
+    ws.append([text(f"账面口径：含未记账凭证 {unposted} 张，不含结转损益凭证")])
     buffer = BytesIO()
     wb.save(buffer)
     return buffer.getvalue()

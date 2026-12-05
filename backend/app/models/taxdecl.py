@@ -24,7 +24,7 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models.base import Base, TimestampMixin
 
-__all__ = ["TaxDeclaration"]
+__all__ = ["TaxDeclaration", "TaxdeclAccountSetting"]
 
 
 class TaxDeclaration(Base, TimestampMixin):
@@ -68,3 +68,44 @@ class TaxDeclaration(Base, TimestampMixin):
 
     uploaded_by: Mapped[int | None] = mapped_column(
         ForeignKey("sys_user.id", ondelete="SET NULL"))
+
+
+class TaxdeclAccountSetting(Base, TimestampMixin):
+    """税务申报比对用的**科目设置**：哪一项比对应该看哪个科目。
+
+    **为什么不写死。** 每本账的科目表是各人自己的：增值税记在「销项税额」
+    还是「未交增值税」、附加税记在「税金及附加」还是「应交城市维护建设税」，
+    写死的编码一换就整块比不出来 —— 差出来的不是差异，是「压根没比」。
+    用户自己设一次，比系统去猜靠得住。
+
+    **一年一套。** 科目表每个会计年度各有一份（``subject.year``），
+    编码也可能一年一换（2035、3103 与 4103 并存的账套见过）。
+    所以按「账套 + 年度 + 项目」存；``year = 0`` 表示**所有年度通用**
+    （用 ``0`` 而不是 NULL：PG 的唯一约束把 NULL 当互不相等，
+    通用设置会插出重复行）。
+
+    **存的是编码，不是 id。** 同一编码在 2026 与 2027 是两行不同的记录，
+    存 id 就只能管一年。
+
+    **行 = 一个覆盖。** 只有「用户改过的项」才有行；没有行 = 用内置默认。
+    用户把某一项清空 = 删掉那些行 = 回到默认，不是「这项不比对」。
+    """
+
+    __tablename__ = "taxdecl_account_setting"
+    __table_args__ = (
+        UniqueConstraint("book_id", "year", "item", "subject_code",
+                         name="uq_taxdecl_account_setting"),
+        Index("ix_taxdecl_account_setting_book_year", "book_id", "year"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    book_id: Mapped[int] = mapped_column(
+        ForeignKey("book.id", ondelete="CASCADE"), nullable=False)
+
+    #: 会计年度；**0 = 所有年度通用**
+    year: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+
+    #: 比对项目（见 ``app.taxdecl.settings.ITEMS``）：vat / surcharge / revenue …
+    item: Mapped[str] = mapped_column(String(32), nullable=False)
+    #: 科目编码（存编码不存 id，见类 docstring）
+    subject_code: Mapped[str] = mapped_column(String(32), nullable=False)

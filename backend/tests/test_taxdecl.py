@@ -14,7 +14,8 @@ import pytest
 from sqlalchemy import select, update
 
 from app.accounting.vouchers import create_voucher
-from app.models import Book, Subject, TaxDeclaration, Voucher
+from app.models import (Book, Subject, TaxDeclaration, TaxdeclAccountSetting,
+                         Voucher)
 from app.taxdecl import forms as F
 from app.taxdecl import service
 from app.taxdecl.compare import (
@@ -179,13 +180,19 @@ def test_申报销售额与账面收入对得上(db, book, admin_user):
 
 
 def test_税额三项口径(db, book, admin_user):
-    """计提 = 未交增值税 6000 + 城建税 720；销项税额**不算**计提。"""
+    """增值税与附加税**分开**比：销项 6000、城建税 720，各对各的。"""
     _book_with_q1(db, book, admin_user)
     result = compare(db, book, [_vat_q1()])
-    declared = _row(result, "申报应纳")
-    assert declared.left == Decimal("6720.00")   # 增值税 6000 + 城建税 720
-    assert declared.right == Decimal("6720.00")  # 账上计提
-    assert not declared.is_diff
+
+    vat = _row(result, "申报增值税应纳")
+    assert vat.left == Decimal("6000.00")    # 申报应纳税额合计
+    assert vat.right == Decimal("6000.00")   # 账上销项税额的本期贷方发生额
+    assert not vat.is_diff
+
+    surcharge = _row(result, "申报附加税")
+    assert surcharge.left == Decimal("720.00")    # 城建税
+    assert surcharge.right == Decimal("720.00")   # 账上税金及附加的本期借方发生额
+    assert not surcharge.is_diff
 
     assert _row(result, "账上实缴").left == Decimal("6000.00")
     assert _row(result, "期末未交").left == Decimal("720.00")
@@ -234,6 +241,133 @@ def test_表内勾稽(db, book, admin_user):
     assert row.left == Decimal("6000.00")
     assert row.right == Decimal("6000.00")
     assert not row.is_diff
+
+
+def _draft(db, book, user, day: date, entries: list[dict],
+           source: str = "MANUAL") -> None:
+    """一张**未记账**凭证（``create_voucher`` 默认就是 UNPOSTED）。"""
+    create_voucher(db, book_id=book.id, user=user, voucher_date=day,
+                   entries=entries, source=source, commit=False)
+    db.commit()
+
+
+def test_账面含未记账凭证(db, book, admin_user):
+    """已制证、未记账的收入也算进账面 —— 差出来的每一分都是口径，不是差异。"""
+    _book_with_q1(db, book, admin_user)
+    cash = _subject(db, book, "1002")
+    revenue = _subject(db, book, "5001")
+    _draft(db, book, admin_user, date(2026, 3, 15), [
+        {"subject_id": cash.id, "direction": "DEBIT",
+         "amount": "5000.00", "summary": "物业费"},
+        {"subject_id": revenue.id, "direction": "CREDIT",
+         "amount": "5000.00", "summary": "物业费"},
+    ])
+    result = compare(db, book, [_vat_q1(sales="105000.00")])
+    row = _row(result, "增值税申报销售额")
+    assert row.right == Decimal("105000.00")   # 100000 已记账 + 5000 未记账
+    assert row.diff == 0 and not row.is_diff
+    # 页面不加口径提示（用户 2026-12-05 定的）：提示栏只放真出问题的。
+    assert not any("未记账" in n for n in result.notices)
+
+
+def test_结转损益凭证不计入(db, book, admin_user):
+    """结转是内部结转：计进损益等于把当季收入清零，一比就是个假的巨额差异。"""
+    _book_with_q1(db, book, admin_user)
+    revenue = _subject(db, book, "5001")
+    profit = _subject(db, book, "3103")
+    _draft(db, book, admin_user, date(2026, 3, 31), [
+        {"subject_id": revenue.id, "direction": "DEBIT",
+         "amount": "100000.00", "summary": "结转损益（收入类）"},
+        {"subject_id": profit.id, "direction": "CREDIT",
+         "amount": "100000.00", "summary": "结转损益（收入类）"},
+    ], source="CARRY_FORWARD")
+    result = compare(db, book, [_vat_q1()])
+    row = _row(result, "增值税申报销售额")
+    assert row.right == Decimal("100000.00")
+    assert not row.is_diff
+
+
+# --------------------------------------------------------------------- 科目设置
+
+def test_科目设置_默认就是内置的那一套(db, book):
+    payload = service.account_settings(db, book, 2026)
+    items = {item["key"]: item for item in payload["items"]}
+    assert items["vat"]["codes"] == ["22210106"]
+    assert items["surcharge"]["codes"] == ["5403"]
+    assert items["vat"]["source"] == "default"
+    assert payload["years"] == [2026]
+
+
+def test_科目设置_改了之后账面数按新科目算(db, book, admin_user):
+    """把增值税指到别的科目，账面计提就按那个科目取 —— 这是设置存在的意义。"""
+    _book_with_q1(db, book, admin_user)
+    service.save_account_settings(db, book, 2026, {"vat": ["222102"]})
+
+    result = compare(db, book, [_vat_q1()])
+    # 222102 未交增值税：本期贷方 6000（转出那一笔），计提仍是 6000
+    assert _row(result, "申报增值税应纳").right == Decimal("6000.00")
+
+    service.save_account_settings(db, book, 2026, {"vat": ["22210101"]})
+    result = compare(db, book, [_vat_q1()])
+    # 22210101 进项税额：本月没有发生额 → 计提 0，与申报差 6000
+    row = _row(result, "申报增值税应纳")
+    assert row.right == Decimal("0.00")
+    assert row.is_diff
+
+
+def test_科目设置_通用设置与本年度设置谁说了算(db, book):
+    service.save_account_settings(db, book, 0, {"vat": ["222102"]})       # 通用
+    payload = service.account_settings(db, book, 2026)
+    items = {item["key"]: item for item in payload["items"]}
+    assert items["vat"]["codes"] == ["222102"]
+    assert items["vat"]["source"] == "generic"
+
+    service.save_account_settings(db, book, 2026, {"vat": ["22210106"]})  # 本年
+    payload = service.account_settings(db, book, 2026)
+    items = {item["key"]: item for item in payload["items"]}
+    assert items["vat"]["codes"] == ["22210106"]
+    assert items["vat"]["source"] == "year"
+
+
+def test_科目设置_清空一项就是回默认(db, book):
+    service.save_account_settings(db, book, 2026, {"vat": ["222102"]})
+    service.save_account_settings(db, book, 2026, {"vat": []})
+    payload = service.account_settings(db, book, 2026)
+    items = {item["key"]: item for item in payload["items"]}
+    assert items["vat"]["codes"] == ["22210106"]
+    assert items["vat"]["source"] == "default"
+
+
+def test_科目设置_配了这年没有的科目要说明白(db, book, admin_user):
+    """「账面这一项按 0」与「账上真的是 0」在清单里长得一模一样 —— 要说清楚。"""
+    _book_with_q1(db, book, admin_user)
+    db.add(TaxdeclAccountSetting(book_id=book.id, year=2026,
+                                  item="surcharge", subject_code="999999"))
+    db.commit()
+    result = compare(db, book, [_vat_q1()])
+    assert any("999999" in n for n in result.notices)
+
+
+def test_科目设置_接口能存能取(client, auth, book, db):
+    got = client.get("/api/taxdecl/settings",
+                      params={"book_id": book.id, "year": 2026}, headers=auth)
+    assert got.status_code == 200
+    assert got.json()["year"] == 2026
+
+    put = client.put("/api/taxdecl/settings",
+                      params={"book_id": book.id, "year": 2026},
+                      json={"items": {"vat": ["222102"]}}, headers=auth)
+    assert put.status_code == 200
+    items = {item["key"]: item for item in put.json()["items"]}
+    assert items["vat"]["codes"] == ["222102"]
+
+
+def test_科目设置_接口拒掉不存在的科目(client, auth, book):
+    resp = client.put("/api/taxdecl/settings",
+                       params={"book_id": book.id, "year": 2026},
+                       json={"items": {"vat": ["999999"]}}, headers=auth)
+    assert resp.status_code == 400
+    assert "999999" in resp.json()["detail"]
 
 
 # --------------------------------------------------------------------- 服务层
@@ -416,6 +550,31 @@ def test_导出里金额是数字不是文本(db, book, admin_user):
     assert header[4] == "左边金额"
     amounts = [row[4].value for row in sheet.iter_rows(min_row=2) if row[4].value is not None]
     assert all(isinstance(v, (int, float, Decimal)) for v in amounts)
+
+
+def test_导出的底稿写明账面口径(db, book, admin_user):
+    """这张表要拿出去传给人看，口径不能只留在页面上。"""
+    from io import BytesIO
+
+    from openpyxl import load_workbook
+
+    _book_with_q1(db, book, admin_user)
+    cash = _subject(db, book, "1002")
+    revenue = _subject(db, book, "5001")
+    _draft(db, book, admin_user, date(2026, 3, 15), [
+        {"subject_id": cash.id, "direction": "DEBIT",
+         "amount": "5000.00", "summary": "物业费"},
+        {"subject_id": revenue.id, "direction": "CREDIT",
+         "amount": "5000.00", "summary": "物业费"},
+    ])
+    result = service.diff_rows(db, book)
+    assert result.unposted_vouchers == 1
+    data = service.export_xlsx(result.rows, book.name,
+                                unposted=result.unposted_vouchers)
+    sheet = load_workbook(BytesIO(data)).active
+    tail = [row[0].value for row in sheet.iter_rows() if row[0].value]
+    assert any("含未记账凭证 1 张" in str(v) for v in tail)
+    assert any("不含结转损益凭证" in str(v) for v in tail)
 
 
 # --------------------------------------------------------------------- 接口
