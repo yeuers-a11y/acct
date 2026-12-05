@@ -76,6 +76,51 @@ def test_大结果只留预览_文件里是全量(artifact_env):
     assert body["items"][39]["n"] == 39
 
 
+def test_链接里_api只出现一次(monkeypatch, tmp_path):
+    """MCP 端点的 scope["root_path"] 已被适配器写成 "/api"。
+
+    Starlette 的 base_url 正是拿 root_path 当地基，于是它带着这段**被剥掉**
+    的前缀；再拼 ARTIFACT_URL_PATH（本身已含 "/api"）就会得到
+    "/api/api/mcp/artifacts/…" —— 那个地址 404。
+
+    守的是：链接里 "/api" 只出现一次。
+    """
+    monkeypatch.setattr(settings, "mcp_artifact_dir", str(tmp_path))
+    monkeypatch.setattr(settings, "mcp_artifact_threshold_bytes", 1500)
+    monkeypatch.setattr(settings, "mcp_artifact_preview_rows", 3)
+    monkeypatch.setattr(settings, "mcp_review_base_url", "")
+    ctx = make_ctx()
+    scope = ctx.request_context.request.scope
+    scope["root_path"] = "/api"        # 适配器剥前缀后的样子
+    scope["app_root_path"] = "/api"    # Starlette base_url 用的就是它
+    scope["mcp_app_root_path"] = ""    # 外层根路径（剥前缀之前）
+    scope["server"] = ("127.0.0.1", 8000)
+    out = artifacts.maybe_spill(_big(), ctx=ctx)
+    assert out.artifact is not None
+    assert "/api/api" not in out.artifact.url
+    assert out.artifact.url.startswith(
+        "http://127.0.0.1:8000" + artifacts.ARTIFACT_URL_PATH + "/")
+
+
+def test_部署在子路径下时前缀保留(monkeypatch, tmp_path):
+    """外层根路径（部署前缀）要留在链接里，但不能和 "/api" 叠加。"""
+    monkeypatch.setattr(settings, "mcp_artifact_dir", str(tmp_path))
+    monkeypatch.setattr(settings, "mcp_artifact_threshold_bytes", 1500)
+    monkeypatch.setattr(settings, "mcp_artifact_preview_rows", 3)
+    monkeypatch.setattr(settings, "mcp_review_base_url", "")
+    ctx = make_ctx()
+    scope = ctx.request_context.request.scope
+    scope["root_path"] = "/fin/api"
+    scope["app_root_path"] = "/fin/api"
+    scope["mcp_app_root_path"] = "/fin"
+    scope["server"] = ("127.0.0.1", 8000)
+    out = artifacts.maybe_spill(_big(), ctx=ctx)
+    assert out.artifact is not None
+    assert out.artifact.url.startswith(
+        "http://127.0.0.1:8000/fin" + artifacts.ARTIFACT_URL_PATH + "/")
+    assert "/api/api" not in out.artifact.url
+
+
 def test_没有可信基址就原样返回(artifact_env, monkeypatch):
     monkeypatch.setattr(settings, "mcp_review_base_url", "")
     # make_ctx 的 base_url 是 http://testserver —— 既不是 HTTPS 也不在本机。

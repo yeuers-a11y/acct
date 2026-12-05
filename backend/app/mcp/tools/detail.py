@@ -237,7 +237,7 @@ _DESC_SEARCH = (
     "capped_by=max_page_size），returned 是**本次内联了几张** —— 带 "
     "include_entries 的页超过返回体阈值时会被截成前若干张预览（完整数据在 "
     "artifact），此时 returned < page_size_effective，**那不是页长变小了**，"
-    "翻页仍按 page_size_effective 算。"
+    "翻页仍按 page_size_effective 算。**match_only 的分录是「任一条件命中」**：凭证级筛选是空格多词 AND（词元都得在凭证里出现），但 entries_filter=match_only 给出的分录只要**命中其中一条**（任一词元、任一科目、任一金额）就算 —— 同一张合并凭证里别的租户的分录可能被带进来。每条分录上的 `matched_tokens` 给出它**实际命中了哪几个词元**，据此判断该不该算进答案。"
 )
 
 _DESC_BALANCE = (
@@ -267,7 +267,7 @@ _DESC_BALANCE = (
     "支持 code_prefixes 一次查多个编码前缀（如 ['1001','1002','1012'] 一次查全货币资金，"
     "或 ['1122','1221','2202','2241'] 一次查往来余额）；"
     "传 book_ids 可一次看**多本账**（需传共同 period_code，拒收账套内 period_id / subject_ids），"
-    "结果逐本放在 books[] 里，顶层仍属于锚点 book_id，**不提供跨账套合计**。"
+    "结果逐本放在 books[] 里，顶层仍属于锚点 book_id，**不提供跨账套合计**。**返回体形状（键名以这里为准）**：余额行在 `rows[]`，每行主键 `subject_id` 是科目 id；`group_by_period=true` 时逐期行在 `period_rows[]`。**余额表是「科目级」口径**：同一个末级科目里混着多个租户时（换租户共用科目），余额是**全体**的 —— 问「某个人还欠多少」要用 get_account_ledger_line 传 keyword 按摘要拆户，直接读余额表会把别人的钱算进去。"
     "返回体形状：rows[] 是余额行（顶层），试算合计在 check，逐期行在 period_rows"
     "（group_by_period=true 时）；分页看 paging.page_size_effective / returned。"
 )
@@ -1662,6 +1662,31 @@ def search_vouchers(
             return True
         return hit
 
+    def _entry_matched_tokens(entry: Entry, voucher: Voucher) -> list[str]:
+        """这条分录实际命中了哪几个关键词词元。
+
+        **为什么要有它。** 凭证级筛选是空格多词 AND，但 ``match_only``
+        给出的分录是「任一条件命中」—— 同一张合并凭证里别的租户的分录
+        会被一起带进来。只说「命中了筛选条件」不够，调用方要能分辨
+        「这条只命中了『装修』，不是命中『黄文力』」。
+        """
+        if not (kw_tokens or any_tokens_resolved):
+            return []
+        vno_cf = (voucher.voucher_no or "").casefold()
+        rem_cf = (voucher.remark or "").casefold()
+        summ_cf = (entry.summary or "").casefold()
+        hits: list[str] = []
+        for t in kw_tokens:
+            tc = t.casefold()
+            if tc in vno_cf or tc in rem_cf or tc in summ_cf:
+                hits.append(t)
+        for t, sids in any_tokens_resolved or []:
+            tc = t.casefold()
+            if (tc in vno_cf or tc in rem_cf or tc in summ_cf
+                    or (sids and entry.subject_id in sids)):
+                hits.append(t)
+        return hits
+
     hit_set: Optional[list[Voucher]] = None
     entry_filter = _matching_entry_clause(
         ids or None, keyword, any_tokens_resolved or None,
@@ -1802,6 +1827,7 @@ def search_vouchers(
                 if match_only and not _entry_matches(entry, voucher):
                     continue
                 entry_matches.append(entry)
+                entry_tokens = _entry_matched_tokens(entry, voucher)
                 subject = subject_of.get(entry.subject_id)
                 ambiguous = _is_compound_cash_ambiguous(entry, entries, subject_of)
                 if ambiguous:
@@ -1820,6 +1846,8 @@ def search_vouchers(
                     "direction": entry.direction,
                     "amount": money_str(entry.amount),
                     "summary": entry.summary or "",
+                    # 这条分录实际命中了哪几个关键词词元（match_only 的关键判据）。
+                    "matched_tokens": entry_tokens,
                     # 对方（同一张凭证里方向相反的那些分录）里有没有现金类科目。
                     "counterparty_cash": _counterparty_cash(entry, entries, subject_of),
                 }
@@ -2229,8 +2257,15 @@ def ledger_balance(
     zero_keys = ("opening", "period_debit", "period_credit",
                  "ytd_debit", "ytd_credit", "closing")
     matched_before_zero = len(rows)
+    hidden_zero_rows: list[dict] = []
     if not include_zero:
-        rows = [row for row in rows if _has_amount(row, zero_keys)]
+        kept_rows: list[dict] = []
+        for row in rows:
+            if _has_amount(row, zero_keys):
+                kept_rows.append(row)
+            else:
+                hidden_zero_rows.append(row)
+        rows = kept_rows
     hidden_zero = matched_before_zero - len(rows)
 
     total = len(rows)
@@ -2243,8 +2278,14 @@ def ledger_balance(
     start = (current_page - 1) * size
     rows = rows[start:start + size]
     if hidden_zero:
+        # 被省略的行要**点名**：只说「省略了 2 行」时，调用方分不清
+        # 「这两个科目余额是 0」和「这两个科目根本没查到」。
+        shown = "、".join(
+            f"{r.get('code')} {r.get('name')}" for r in hidden_zero_rows[:10])
+        more = f" 等 {hidden_zero} 行" if hidden_zero > 10 else ""
         notes.append(
-            f"省略了 {hidden_zero} 行全为 0 的科目（合计仍覆盖全部末级科目）。")
+            f"省略了 {hidden_zero} 行全为 0 的科目（合计仍覆盖全部末级科目）：{shown}{more}；"
+            "要看它们请传 include_zero=true。")
     if requested_codes or keyword or total > size:
         notes.append(
             f"过滤后共 {total} 行余额，本次返回第 {current_page} 页的 "
@@ -2967,6 +3008,8 @@ _DESC_FUND_SOURCES = (
     "book_id 没有访问权限时直接报错，不会返回空列表（空列表会被读成「这本账没有资金卡」）。"
     "id 形如 account:账套 id:科目 id（普通账户）或 shared_card:卡 id；"
     "普通账户同一科目跨年度只列一次。将返回的 id 传给 get_fund_line。"
+    "**返回体形状（键名以这里为准）**：资金卡清单在 `sources[]`（**不是 items[]**），"
+    "每项主键 `id` 直接传给 get_fund_line；总数在 `count`。"
 )
 
 _DESC_FUND_LINE = (
@@ -2991,7 +3034,7 @@ _DESC_FUND_LINE = (
     "共享卡**连一条可读流水都没有**时（还没上传对账单，或文件没解析出流水行）"
     "回的是空线而不是报错：total=0、chain_status=UNVERIFIABLE、notes 里说明"
     "「银行侧是空的，不是没有收支」—— 与普通账户路径同一个形状。"
-    "本工具不修改任何数据。"
+    "本工具不修改任何数据。**返回体形状（键名以这里为准）**：流水行在 `rows[]`，每行主键 `id` 是流水 id；日期字段是 `tx_date` 与 `tx_time`（**不是 `date`**），收支方向是 `direction`（IN/OUT），处理状态是 `status`（OPEN/POSTED/IGNORED/REVIEW），对侧户名是 `counterparty_name`，已关联的凭证是 `matched_voucher_id`。"
 )
 
 
@@ -3338,7 +3381,7 @@ _DESC_ACCOUNT_LEDGER = (
     "传 include_counterparty=true 时，每行附带对侧科目与 counterparty_cash，一步确认是否实际收付款。"
     "book_balance 带符号（借正贷负）。行上的 reconciled 表示这一笔**是否在有效的"
     "人工核对组里** —— 普通账户没有人工核对组，所以恒为 false，不能读成「从未核对」，"
-    "也与两侧余额是否相等、凭证是否记账无关。只读。"
+    "也与两侧余额是否相等、凭证是否记账无关。只读。**返回体形状（键名以这里为准）**：账面分录在 `rows[]`，每行主键 `id` 是分录 id；逐期汇总在 `periods[]`。**损益科目的 periods[] 含结转**：收入科目每期有一条收入分录和一条「期间损益结转」分录，所以 debit 与 credit 都是同一个数（如 1,667 / 1,667）—— 那是**结转前后各记一次**，不是两笔收入。要「当月收入」请用 monthly_detail（默认剔除结转）。"
 )
 
 _ACCOUNT_LEDGER_ROW_FIELDS = frozenset({

@@ -80,7 +80,7 @@ from app.mcp.tools.base import (
     require_book,
     require_book_with_link,
 )
-from app.models import Book, Period, ReportTemplate, Subject, SysUser, UserBook, Voucher
+from app.models import Book, BookYear, Period, ReportTemplate, Subject, SysUser, UserBook, Voucher
 
 #: 方向的中文别名。agent 有时给「借方」「贷方」，收下它们比回一句
 #: 「参数不合法」有用 —— 它要的只是把那一边筛出来。
@@ -285,7 +285,7 @@ _DESC_LIST_BOOKS = (
     "以及 include_archived=false 只看未归档的活跃账套（默认 true 含归档，活跃账套排在前面）。"
     "years[] 里的 year 是会计年度、total 是该年的期间总数、closed 是已结账期数、"
     "vouchers 是凭证数，posted_vouchers / unposted_vouchers 是真实记账进度，"
-    "carried 表示该年是否已全部结完；init 用 subjects_ready / openings_ready 标识初始化完成状态。"
+    "carried 表示该年是否已全部结完；init 用 subjects_ready / openings_ready 标识初始化完成状态。**返回体形状（键名以这里为准）**：账套清单在 `items[]`，每项主键 `id` 是账套 id；各年的进度在该项的 `years[]` 里。"
 )
 
 _DESC_LIST_PERIODS = (
@@ -295,7 +295,7 @@ _DESC_LIST_PERIODS = (
     "已记账的、unposted = vouchers - posted。"
     "locked=true 表示该期已结账（封账后不能再写凭证，但账照读不误）。"
     "has_carry_forward=true 表示该期有损益结转凭证 —— 它把损益余额搬到"
-    "「本年利润」，聚合收入/费用时通常要排除（多个工具的金额口径都受它影响）。"
+    "「本年利润」，聚合收入/费用时通常要排除（多个工具的金额口径都受它影响）。**返回体形状（键名以这里为准）**：期间清单在 `items[]`，每项主键 `id` 是期间 id。"
 )
 
 _DESC_FIND_SUBJECTS = (
@@ -311,7 +311,7 @@ _DESC_FIND_SUBJECTS = (
     "传 include_balance=true 时会顺带计算并返回每个命中科目的最新期末余额与借贷方向"
     "（走账簿引擎同一口径，且只计算本页返回的科目，不会为整张科目表算余额；"
     "回答「张三还欠多少钱」一次搞定）。"
-    "结果强制分页，page_size 上限 200。"
+    "结果强制分页，page_size 上限 200。**返回体形状（键名以这里为准）**：命中的科目在 `items[]`，每项主键 `id` 是科目 id（**年度专属**，同一编码跨年是两个 id）；`subject_id` 是同一个值的别名，两个字段都在，取哪个都行。"
 )
 
 _DESC_ACCOUNTING_CONTEXT = (
@@ -323,7 +323,7 @@ _DESC_ACCOUNTING_CONTEXT = (
     "结账的期间，还没结过账时为 null。years[] 里 posted_vouchers / "
     "unposted_vouchers 给出记账进度：unposted_vouchers > 0 ⇒ 这一年的账还没记完。"
     "templates 按「用户模板优先」排序：builtin=false 的是账套自定义模板，"
-    "调用 render_report 时优先传它的 template_id，不要只凭内置 template_code 猜。"
+    "调用 render_report 时优先传它的 template_id，不要只凭内置 template_code 猜。**返回体形状（键名以这里为准）**：年度进度在 `years[]`、现金类科目在 `cash_subjects[]`、报表模板在 `templates[]`（每项主键 `id` 是模板 id）。"
 )
 
 _MAX_BOOK_NOTES_LEN = 1000
@@ -846,6 +846,39 @@ def find_subjects(
     if include_balance:
         notes.append("附带余额" + ("含未记账凭证。" if include_unposted
                                   else "仅含已记账凭证。"))
+    # **同一关键词在各年度的命中分布。** 科目表每个会计年度各有一份，同一个科目
+    # **可能已经改名**（旧的「应付账款装修押金」在新年份叫「应付账款押金」）。
+    # 当年度命中很少、别的年度命中很多时，只回当年度的结果会让调用方以为
+    # 「这个业务根本没有科目」。这里把分布直接说出来，调用方一眼能看出
+    # 「换个说法再查」。
+    if (kw_clauses and not (clean_exact or clean_prefix or clean_parent)
+            and total <= 20):
+        # 年度清单走 book_year（**不是 subject**）：热缓存下这次探测不能扫
+        # 科目表（见 tests/test_mcp_search_perf.py 的零 SQL 断言）。
+        other_years = sorted(
+            int(y) for y in db.scalars(
+                select(BookYear.year).where(BookYear.book_id == book_id)
+            ).all()
+            if int(y) != resolved_year)
+        if other_years:
+            # 别的年度的科目树走**同一个目录缓存**（按 book.data_version 强一致），
+            # 所以热缓存下这里不发 SQL。
+            cats = get_subject_catalogs(db, [(book_id, y) for y in other_years])
+            others = []
+            for y in other_years:
+                cat = cats.get((book_id, y))
+                n = len(_filter_catalog(cat)) if cat is not None else 0
+                if n:
+                    others.append((y, n))
+            if others:
+                notes.append(
+                    "同一关键词在其它会计年度的命中数："
+                    + "、".join(f"{y} 年 {c} 个" for y, c in others)
+                    + f"（本次 {resolved_year} 年命中 {total} 个）。"
+                    + "科目表每个年度各有一份，**同一科目可能已改名**"
+                    + "（例如旧的「应付账款装修押金」在新年份叫「应付账款押金」）—— "
+                    + "命中数差很多时，换个说法再查一次。")
+
     hint = None
     if total == 0:
         if not single_cat.entries:

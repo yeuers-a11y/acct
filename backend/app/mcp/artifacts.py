@@ -14,8 +14,12 @@
 
 **为什么链接基址优先取配置、而不是请求的 Host。**
 Host 头是客户端给的。拿它拼给用户点的链接，等于让调用方决定链接指向哪。
-生产与 ``MCP_REVIEW_BASE_URL`` 同一套：先看配置；留空时才退回请求的
-base_url 并告警一次（本机直连与内网部署靠这条兜底）。
+生产与 ``MCP_REVIEW_BASE_URL`` 同一套：先看配置；留空时才退回请求，
+并告警一次（本机直连与内网部署靠这条兜底）。
+
+退回请求时**只取 ``scheme://host``**，不取 ``request.base_url`` 的路径部分
+—— 那段路径带着 MCP 适配器剥掉的 "/api"，再拼 ``ARTIFACT_URL_PATH``
+就会变成 "/api/api/mcp/artifacts/…"（404）。见 ``_link_base``。
 """
 from __future__ import annotations
 
@@ -91,16 +95,36 @@ def is_trusted_base(base: str) -> bool:
 
 
 def _link_base(ctx) -> str:
+    """链接基址：优先配置，其次请求。
+
+    **拿请求兜底时不能用 ``request.base_url`` 的路径部分。** MCP 端点的
+    ASGI 适配器（``app/mcp/asgi.py`` 的 ``McpPathAdapter``）把 "/api" 写进
+    了 ``scope["root_path"]``，而 Starlette 的 ``base_url`` 正是拿
+    ``root_path`` 当地基 —— 于是它带着这段**被剥掉**的前缀。再拼上
+    ``ARTIFACT_URL_PATH``（本身已经含 "/api"）就会得到
+    ``/api/api/mcp/artifacts/…``，那个地址 **404**。
+
+    所以这里只取 ``scheme://host``，再补上**外层**根路径（部署在子路径下
+    时才有，例如 "/fin"）。
+    """
     global _cfg_warned
     base = (settings.mcp_review_base_url or "").strip().rstrip("/")
     if base:
         return base if is_trusted_base(base) else ""
-    request = None
     try:
         request = ctx.request_context.request if ctx is not None else None
-        base = str(request.base_url).rstrip("/") if request is not None else ""
     except Exception:  # pragma: no cover - 测试里的 scope 未必带 server
         return ""
+    if request is None:
+        return ""
+    try:
+        url = request.base_url
+        base = f"{url.scheme}://{url.netloc}"
+    except Exception:  # pragma: no cover - scope 未必带 host
+        return ""
+    scope = getattr(request, "scope", None) or {}
+    prefix = str(scope.get("mcp_app_root_path") or "").rstrip("/")
+    base = base + prefix
     if not is_trusted_base(base):
         return ""
     if not _cfg_warned:

@@ -127,6 +127,7 @@ _DESC_GET = (
     "INCOME_SHEET，自建表是 CUSTOM_xxxxxxxxxx。"
     "返回的 structure_digest 是这张表结构的指纹：**改表时带上它**，服务端会比对 "
     "—— 对不上说明你读完之后有人改过这张表，整批拒绝，不会盖掉人家的改动。"
+    "**返回体形状（键名以这里为准）**：行在 `rows[]`、列在 `cols[]`、单元格公式在 `cells[]`。"
 )
 
 _DESC_MODIFY = (

@@ -88,6 +88,15 @@ class McpPathAdapter:
             await self.inner(scope, receive, send)
             return
         scope = dict(scope)
+        # **剥前缀之前**把外层根路径记下来：它才是公共 URL 的前缀。
+        #
+        # 被剥掉的那一段（"/api"）**不是**公共前缀 —— 公共路径里的 "/api"
+        # 由 ``ARTIFACT_URL_PATH`` 自己带着（见 ``app/mcp/artifacts.py``）。
+        # Starlette 的 ``request.base_url`` 取的是 scope["root_path"]，
+        # 也就是说它**带着**这段被剥掉的前缀；直接拿它拼绝对路径就会得到
+        # "/api/api/mcp/artifacts/…" —— 那个地址 404（见 artifacts.py
+        # ``_link_base`` 的说明）。
+        scope["mcp_app_root_path"] = scope.get("root_path", "")
         if self.strip_prefix:
             scope["root_path"] = scope.get("root_path", "") + self.strip_prefix
         await self.inner(scope, receive, send)

@@ -859,6 +859,9 @@ def subject_dict(
     )
     return {
         "id": subject.id,
+        # 同一个值的别名：别的工具（ledger_balance / monthly_detail / get_account_ledger_line）
+        # 的行上叫 subject_id，取 id 的人会以为科目没有 id。
+        "subject_id": subject.id,
         "code": subject.code,
         "name": subject.name,
         "path": resolved_path,

@@ -28,7 +28,7 @@ from __future__ import annotations
 
 from typing import Any, Optional, Union
 
-from pydantic import BaseModel, ConfigDict, Field, model_serializer
+from pydantic import BaseModel, ConfigDict, Field, model_serializer, model_validator
 
 #: 金额单位。全服务只有一种货币，标记写在出参里是为了让 agent 不用猜
 #: 「12800.00 是元还是分」。
@@ -288,6 +288,8 @@ class SubjectRow(_Row):
     """一个科目。"""
 
     id: int = Field(description="科目 id（**年度专属**：同一编码在不同年度是两个 id）")
+    subject_id: int = Field(
+        default=0, description="与 id 同一个值（别名：别的工具里科目主键叫 subject_id）")
     book_id: Optional[int] = Field(default=None, description="跨账套查科目时的所属账套 id")
     book_name: Optional[str] = Field(default=None, description="跨账套查科目时的所属账套名")
     code: str = Field(description="科目编码")
@@ -309,6 +311,13 @@ class SubjectRow(_Row):
         default=None, description="include_balance=true 时的期末余额绝对值（元）")
     side: Optional[str] = Field(
         default=None, description="include_balance=true 时的期末方向（借/贷/平，按符号判定）")
+
+    @model_validator(mode="after")
+    def _fill_subject_id(self):
+        """subject_id 是 id 的别名 —— 没显式给就从 id 补上。"""
+        if not self.subject_id:
+            self.subject_id = self.id
+        return self
 
     @model_serializer(mode="wrap")
     def _omit_optional_cross_fields(self, handler):
@@ -454,6 +463,10 @@ class VoucherEntryRow(_Row):
     direction: str = Field(description="方向：DEBIT 借 / CREDIT 贷")
     amount: str = Field(description="金额（两位小数的字符串；红字带负号）")
     summary: str = Field(description="摘要")
+    matched_tokens: list[str] = Field(
+        default_factory=list,
+        description="这条分录**实际命中了哪几个关键词词元**（entries_filter=match_only 时尤其要看："
+                    "match_only 是「任一条件命中」，同一张合并凭证里别的租户的分录也会被带进来）")
     counterparty_cash: bool = Field(
         description="对方是不是现金类科目（编码前缀 1001/1002/1012）：true＝碰到钱；"
                     "false 只说明对方不是现金类 —— 可能是负债类（只计提）、"
@@ -2114,7 +2127,13 @@ class GlobalVoucherHit(_Row):
     summary_preview: str = Field(default="", description="命中的分录摘要预览")
     matched_subjects: list[str] = Field(
         default_factory=list, description="命中的科目（编码+完整路径；含摘要命中分录所挂科目）预览")
-    total_debit: str = Field(description="凭证借方合计")
+    total_debit: str = Field(
+        description="**整张凭证**的借方合计 —— 一张凭证里合并了几十个租户时它会到几十万，"
+                    "**不是命中金额**；命中条目自己的金额看 matched_debit / matched_credit")
+    matched_debit: str = Field(
+        default="0.00", description="**命中分录**的借方合计（这张凭证里与查询条件对上的那些分录）")
+    matched_credit: str = Field(
+        default="0.00", description="**命中分录**的贷方合计（这张凭证里与查询条件对上的那些分录）")
     entry_count: int = Field(default=0, description="分录条数")
 
 

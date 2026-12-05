@@ -115,6 +115,11 @@ _DESC_GLOBAL_SEARCH = (
     "actions[] 给出可直接调用的结构化参数：收敛动作是 global_search 自己按账套/年度收窄、"
     "其余条件原样重放（不翻译成 search_vouchers 的参数 —— 那会悄悄丢掉科目全路径与金额 OR 语义）；"
     "预览动作按 voucher_id 精查单张凭证，不等于全部命中。"
+    "**返回体形状（键名以这里为准）**：命中分布 book_hits[]、账套 books[]、科目 subjects[]、"
+    "命中分录最常落脚的科目 touched_subjects[]、凭证预览 vouchers[]、资金卡 fund_sources[]、"
+    "银行流水 bank_hits[]、发票 invoices[]、下钻指引 next_steps[] 与 actions[]。"
+    "**vouchers[] 的 total_debit 是整张凭证的借方合计，不是命中金额** —— 一张凭证里合并了"
+    "几十个租户时它会到几十万；命中条目自己的金额看 matched_debit / matched_credit。"
 )
 
 
@@ -755,8 +760,13 @@ def _search_vouchers_global(
         summary_preview = ""
         matched_subjects: list[str] = []
         seen_subj: set[str] = set()
+        # 命中分录的借贷合计：**这张凭证里与查询条件对上的那些分录**。
+        # 合并凭证（一张凭证里几十个租户）里 total_debit 是整张的几十万，
+        # 不给这两个数，调用方只能把整张合计当成命中金额。
+        matched_debit = Decimal("0")
+        matched_credit = Decimal("0")
         if clauses or has_explicit_amt:
-            scored_entries: list[tuple[int, bool, str, str]] = []
+            scored_entries: list[tuple[int, bool, str, str, Any, str]] = []
             for e in entries:
                 summ = (e.summary or "").strip()
                 subj = subj_map.get(e.subject_id)
@@ -790,10 +800,18 @@ def _search_vouchers_global(
                     if not amt_hit:
                         continue
                     score = 1
-                scored_entries.append((score, summ_hit, summ, subj_label))
+                scored_entries.append(
+                    (score, summ_hit, summ, subj_label, e.amount, e.direction))
             if scored_entries:
                 best_score = max(item[0] for item in scored_entries)
-                for score, summ_hit, summ, subj_label in scored_entries:
+                for score, summ_hit, summ, subj_label, _amt, _dir in scored_entries:
+                    if score < best_score:
+                        continue
+                    if _dir == "CREDIT":
+                        matched_credit += _amt
+                    else:
+                        matched_debit += _amt
+                for score, summ_hit, summ, subj_label, _amt, _dir in scored_entries:
                     if score < best_score:
                         continue
                     if not summary_preview and summ_hit and summ:
@@ -802,7 +820,7 @@ def _search_vouchers_global(
                         seen_subj.add(subj_label)
                         matched_subjects.append(subj_label)
                 if not summary_preview:
-                    for _score, summ_hit, summ, _subj_label in scored_entries:
+                    for _score, summ_hit, summ, _subj_label, _amt, _dir in scored_entries:
                         if summ_hit and summ:
                             summary_preview = summ
                             break
@@ -824,6 +842,8 @@ def _search_vouchers_global(
             "summary_preview": summary_preview,
             "matched_subjects": matched_subjects[:8],
             "total_debit": money_str(debit),
+            "matched_debit": money_str(matched_debit),
+            "matched_credit": money_str(matched_credit),
             "entry_count": len(entries),
         })
     return total, book_hits, previews, touched_subjects, touched_sample_count
