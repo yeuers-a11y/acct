@@ -12,6 +12,97 @@
 
 ---
 
+## 2026-12-05 · 生产机 43.138.178.174（MCP 真实使用第 1~5 轮：口径标签、记账进度视图与命中金额可见）`5d0607c09603`
+
+**上的是什么**：宿主整包，HEAD `5d0607c09603`（线上被替换的那一版是
+`7b6a59ba17de`）。6 个提交、20 个文件、+3141/−87，全部在后端 MCP 与文档：
+`mcp/artifacts.py`、`mcp/asgi.py`、`mcp/caliber.py`、`mcp/schemas.py`、
+`mcp/tools/{analysis,detail,navigation,reports,search,sharedcard}.py`、
+`app/bankstatement/fundline.py`、6 个新测试文件，外加
+`docs/MCP真实使用测试_20261205.md`。
+**前端与 `deploy/` 逐字未变**，入口仍是 `index-B1RHHe_W.js`（sha256
+`483e1229…` 与上一版相同）。
+
+**这一趟要解决的事**：MCP 工具在**真实使用**中暴露出五类读不懂/看不见的问题 ——
+artifact 链接 404、命中金额看不见、返回体键名与文档不一致、资金线按月拆不开、
+未入账来源看不见、记账进度查不到、报表差额点不出名、同比区间不可比、
+口径标签不在行上。
+
+### 改了什么
+
+* **第 1 轮**：artifact 链接 404、命中金额看不见与出参键名。
+* **第 2 轮**：资金线按月与对账单覆盖、合计口径、紧凑表与账套摘要。
+* **第 3 轮**：未入账来源可见、报表口径标签与路径空格分段。
+* **第 4 轮**：记账进度视图、报表差额点名与同比可比区间。
+* **第 5 轮**：口径标签下沉到余额表、期初口径与跨账套命中分布。
+
+### 闸门
+
+| 闸门 | 结果 | 说明 |
+| --- | --- | --- |
+| 后端全量 pytest | **4978 passed / 25 skipped**（549.40s，`-n 2`） | 全量本地跑过，退出码 0 |
+| 前端 `node --test tests/*.test.mjs` | **351 passed / 0 failed** | 前端未改，跑一遍确认没被拖坏 |
+| 前端 `VITE_BASE=https://cdn.xins.live/ npm run build` | **通过** | brotli 预压缩 174 个文件，2475 KB → 715 KB |
+| 文档四闸（regroup / toc / refs / refs.test） | **通过**（7 passed） | `ARCHITECTURE.md` 本轮未改，四闸照跑 |
+| `deploy/tests/test_deploy.sh` | **通过**（365 / 0 failed） | 发布脚本沙箱演练 |
+| `tools/check-artifact-clean.py` | **通过**（后端 425 / deploy 48 / 前端 356 个成员） | 无 AppleDouble / `.DS_Store` / 编译缓存 |
+| `sha256sum --check` | 本地 3 个 OK；目标机再校验 3 个 OK | |
+| **GitHub Actions** | **没跑成** | 账户付费额度问题，job 起不来；闸门因此全部落在本地 |
+| `docker` 那一轮 | **未跑** | 要联网装依赖，离线环境跑不了 |
+
+### 投放与发布
+
+产物本地出（`dist-artifacts/release-5d0607c09603/`，`COPYFILE_DISABLE=1`），
+五个文件投放 `/root/cwq-release-5d0607c09603/artifact/`，发布脚本从产物里取
+（`tar -xzf cwq-deploy-5d0607c09603.tar.gz -C /root/cwq-release-5d0607c09603/`）。
+四个参数一次给全（`APP_DIR` / `BACKUP_DIR` / `ARTIFACT_DIR` /
+`CWQ_DEPLOY_ALLOW_NONSTANDARD_APP_DIR=1`），`setsid` 脱离 SSH 会话，日志落盘
+`/root/deploy-5d0607c09603.log`、退出码 `/root/deploy-5d0607c09603.exit`。
+
+> **产物是从 `git archive HEAD` 的干净快照出的**，不是从工作区直接打包。
+> 原因：本轮打包时工作区里出现了**另一个并发会话**正在写的改动
+> （MCP 返回体列式压缩，新增 `backend/app/mcp/compress.py`，改
+> `mcp/schemas.py` 与 `mcp/tools/detail.py`）—— **未提交、且没有配套测试**。
+> 直接从工作区打包会把这批 WIP 悄悄带进生产。从干净快照出包后，
+> 归档里 `compress.py` 成员数 = 0，确认未混入。
+
+| 时刻 | 事件 |
+| --- | --- |
+| 11:10:2x | 目标机复核三个归档 OK；schema 版本 `0072_subject_full_path_trgm (head)`（与迁移前相同 ⇒ 迁移是空操作，库没动）；启动预检通过；socket 判定四项全过 |
+| 11:10:23 | 代码切到 `5d0607c09603`；静态资源按哈希增量上传 OSS（跳过 176 个已存在的） |
+| 11:10:26 | 边缘缓存校正：176 个带 ACAO，0 个异常 |
+| 11:10:37 | 前端 `dist -> releases/dist-5d0607c09603-20261205-111015` |
+| 11:10:42 | `/api/health` 应答；线上前端版本对账通过 |
+| 11:10:45 | 7/7 发布后体检通过，**退出码 0，发布完成**（全程约 30 秒） |
+
+### 发布后核验（生产，只读）
+
+| 检查 | 结果 |
+| --- | --- |
+| `runtime-config.js` 的 `version` | `5d0607c09603`（`apiBase=/api`、`assetBase=https://cdn.xins.live/`） |
+| 入口 `index-B1RHHe_W.js`（CDN） | **sha256 与本地构建一致**（`483e1229…`），`200` |
+| `systemctl is-active cwq-api` / `/api/health` | `active` / `{"ok":true,"service":"cwq-accounting","env":"prod"}` |
+| `frontend/dist` 指向 | `releases/dist-5d0607c09603-20261205-111015` |
+| 线上代码里的新逻辑 | `mcp/tools/navigation.py` 有 5 处「记账进度」、`mcp/tools/analysis.py` 有 29 处「同比」 |
+| `POST /api/mcp` | `401`（到达源站） |
+| 重启后日志 | `journalctl -p warning` 只有 sshd 连接重置与 ssh-generator 的噪声 |
+
+**没做的核验**：没有在生产页面上用浏览器登录点一遍（自动模式登录分类器挡着）。
+替代证据是**字节一致性** —— 线上入口 chunk 与本地跑过 351 条前端用例的那份构建
+逐字节相同。
+
+### 已知问题 / 待办
+
+1. **并发会话的「返回体列式压缩」改动没有进这次发布** —— 它在工作区里未提交、
+   没有测试。补齐测试后要单独发一次。
+2. **已打开着的浏览器窗口要刷新一次** —— 本轮前端未改，旧 chunk 仍在，风险低。
+3. **GitHub Actions 仍因账户付费额度起不来** —— 闸门全靠本地兜着，这条要记账。
+4. `docker` 那一轮仍未在本机跑过。
+5. 既有的间歇失败 `test_scheduler.py::test_claim_lease_retry_reuses_same_occurrence`
+   仍在账上，与本轮无关。
+
+---
+
 ## 2026-12-05 · 生产机 43.138.178.174（MCP 返回体按字节收敛、聚合下推与只读标记缓存修串账号）`7b6a59ba17de`
 
 **上的是什么**：宿主整包，HEAD `7b6a59ba17de`（线上被替换的那一版是
