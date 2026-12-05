@@ -12,6 +12,114 @@
 
 ---
 
+## 2026-12-05 · 生产机 43.138.178.174（税务申报比对：增值税与附加税分开比，账面数看哪个科目由用户自己设）`5d3cfba34799`
+
+**上的是什么**：宿主整包，HEAD `5d3cfba34799`（线上被替换的那一版是
+`77c5a8d5593a`）。1 个提交、15 个文件、+1227/−85。后端新文件
+`app/taxdecl/settings.py` 与迁移 `0073_taxdecl_account_settings.py`，改动
+`app/taxdecl/{api,compare,service}.py`、`app/models/taxdecl.py`、
+`tests/{test_taxdecl,test_migration_guardrails}.py`；前端
+`views/tax/{TaxDeclarationView.vue,taxdecl_view.js}`、`api/taxdecl.js`、
+`tests/taxdecl_view.test.mjs`；文档 `ARCHITECTURE.md` 与
+`docs/税务申报比对方案_20261203.md`。**`deploy/` 逐字未变**。入口
+`index-r7ySrwub.js`。
+
+**这一趟要解决的事**：① 账面数**不含未记账凭证**（已制证未记账的凭证也是
+真实发生的，排除它差出来的每一分都是口径不是差异）；② 增值税与附加税
+**合成一个数**跟申报表比，差在哪里说不清 —— 账上它们记在两个科目上；
+③ 账面数看哪个科目**写死编码**，换个科目表就整块哑掉。
+
+### 改了什么
+
+* **记账状态**：两个引擎都 `include_unposted=True`；**结转损益凭证照旧排除**
+  （`for_report` 那条）。税务科目那一侧走 `for_ledger` —— 结转不碰应交税费，
+  含不含它数一样，而按摘要认结转的判据碰上「结转未交增值税」会误杀。
+  **页面不加口径提示**（用户 2026-12-05 定的：提示栏只放真出问题的）。
+* **增值税与附加税分开比**：每季四行 —— 申报增值税应纳 vs 账上增值税计提、
+  申报附加税 vs 账上附加税计提、账上实缴、期末未交余额（后两行不参与差额）。
+  **计提数改用单边口径**：应交类取本期贷方发生额（借记是缴纳或转出），
+  损益类取本期借方发生额（贷记是结转）—— 按净额算会把销项月底转出未交
+  增值税那一笔算成 0。
+* **新增科目设置模块**（`taxdecl_account_setting` 表，迁移 0073）：哪一项
+  比对该看哪个科目由用户自己设。**两档设置 + 一档默认**：本年度 →
+  「所有年度通用」（`year = 0`）→ 内置默认；**一行 = 一个覆盖**，清空某项
+  = 删掉覆盖 = 回默认。13 个口径项全部可改（增值税默认 22210106、附加税
+  默认 5403、应交税费 2221、应交增值税 222101，其余损益项与内置利润表
+  同源）。存**科目编码**不是科目 id；校验未知项 / 编码不存在 / 同项重复；
+  配的科目在该年科目表里没有 → 页面提示「账面这一项按 0 计」。
+  接口 `GET/PUT /api/taxdecl/settings?year=`。
+
+### 闸门
+
+| 闸门 | 结果 | 说明 |
+| --- | --- | --- |
+| 后端全量 pytest | **5023 passed / 1 failed / 26 skipped**（472.12s，`-n 2`） | 那 1 条**与本轮改动无关**，见下面「已知问题」 |
+| `tests/test_scheduler.py` 复跑（UTC 08:23 之后） | **16 passed / 0 failed** | 同一条用例，同一分钟 |
+| 前端 `node --test tests/*.test.mjs` | **352 passed / 0 failed** | 含新增 5 条 `taxdecl_view` 用例 |
+| 前端 `VITE_BASE=https://cdn.xins.live/ npm run build` | **通过** | brotli 预压缩 176 个文件，2497 KB → 721 KB |
+| 文档四闸（regroup / toc / refs / refs.test） | **通过**（7 passed） | 本轮改了 ARCHITECTURE.md；重建后逐字未变 |
+| `deploy/tests/test_deploy.sh` | **通过**（365 / 0 failed） | 发布脚本沙箱演练 |
+| `tools/check-artifact-clean.py` | **通过**（后端 428 / deploy 48 / 前端 360 个成员） | 无 AppleDouble / `.DS_Store` / 编译缓存 |
+| `sha256sum --check` | 本地 3 个 OK；目标机再校验 3 个 OK | |
+| **GitHub Actions** | **没跑成** | 账户付费额度问题，job 起不来；闸门因此全部落在本地 |
+| `docker` 那一轮 | **未跑** | 要联网装依赖，离线环境跑不了 |
+
+### 投放与发布
+
+产物本地出（`dist-artifacts/release-5d3cfba34799/`，`COPYFILE_DISABLE=1`），
+五个文件投放 `/root/cwq-release-5d3cfba34799/artifact/`，发布脚本从产物里取
+（`tar -xzf cwq-deploy-5d3cfba34799.tar.gz -C /root/cwq-release-5d3cfba34799/`）。
+四个参数一次给全（`APP_DIR` / `BACKUP_DIR` / `ARTIFACT_DIR` /
+`CWQ_DEPLOY_ALLOW_NONSTANDARD_APP_DIR=1`），`setsid` 脱离 SSH 会话，日志落盘
+`/root/deploy-5d3cfba34799.log`、退出码 `/root/deploy-5d3cfba34799.exit`。
+
+| 时刻 | 事件 |
+| --- | --- |
+| 16:24:29 | 目标机复核三个归档 OK，产物版本 `5d3cfba34799`；发布脚本与产物同版 |
+| 16:24:34 | 数据库已备份到 `.releases/20261205-162429/database-before-migration.sql`（267345 行） |
+| 16:24:37 | **schema 版本：0073_taxdecl_account_settings (head)**（迁移前 0072）；启动预检通过；socket 判定四项全过 |
+| 16:24:38 | 代码切到 `5d3cfba34799`；静态资源按哈希增量上传 OSS（178 个文件，上传 102 个，跳过 76 个已存在的） |
+| 16:24:57 | 边缘校正 178 个带 ACAO，0 个异常；前端 `dist -> releases/dist-5d3cfba34799-20261205-162429` |
+| 16:25:02 | `/api/health` 应答；前端在服务且线上跑的就是这一版 |
+| 16:25:04 | 7/7 发布后体检通过，**退出码 0，发布完成**（全程约 36 秒） |
+
+### 发布后核验（生产，只读）
+
+| 检查 | 结果 |
+| --- | --- |
+| `alembic current` | **0073_taxdecl_account_settings (head)** |
+| 新表 `taxdecl_account_setting` | 存在（`inspect.has_table` = True）；行数 0（用户还没设过） |
+| 线上新代码 | `app/taxdecl/settings.py`、`migrations/versions/0073_taxdecl_account_settings.py` 都在位 |
+| 线上跑一遍设置模块（只读） | 账套「泉州星悦荟商业管理有限公司」year=2026，13 项默认值正确（vat 22210106 / surcharge 5403 / tax_root 2221 / vat_flow 222101），来源均为 `default` |
+| 新接口 | `GET /api/taxdecl/settings` → **401**（到达源站，路由在位）；`PUT` 同 |
+| 入口 `index-r7ySrwub.js`（CDN） | **sha256 与本地构建逐字节一致**（`431f2dda…`），`200`、341148 字节 |
+| `systemctl is-active cwq-api` / `/api/health` | `active` / `{"ok":true,"service":"cwq-accounting","env":"prod"}` |
+| `frontend/dist` 指向 | `releases/dist-5d3cfba34799-20261205-162429` |
+| 重启后日志 | `journalctl -p warning` 无业务告警（只有 systemd/sshd 噪声，已滤） |
+
+**没做的核验**：没有在生产页面上用浏览器登录点一遍（自动模式登录分类器挡着）。
+替代证据是**字节一致性**（线上入口 chunk 与本地跑过 352 条前端用例的那份
+构建逐字节相同）+ 新接口到达源站 + 迁移到 head + 新表存在 + 线上代码直接
+跑一遍设置模块拿到正确默认值。
+
+### 已知问题 / 待办
+
+1. **已打开着的浏览器窗口要刷新一次** —— 旧 chunk 会 404。
+2. **有一条既有用例是墙钟依赖的 flaky，本轮没修**：
+   `tests/test_scheduler.py::test_claim_lease_retry_reuses_same_occurrence`。
+   它用 `claim_due(max_tasks=1)` 从**全局系统任务队列**里抢一条，而
+   `print_asset_warm` 的 cron 是每小时 :23 触发 —— 在 :23 前 4 分钟内跑这一条，
+   它会占掉那唯一的名额，本用例就抢不到自己的任务（断言 `len(retry) == 1` 拿到 0）。
+   **在上一版提交 `2246f65` 上同样失败**，与本轮改动无关（UTC 08:22 复现、
+   UTC 08:23 之后复跑 16 passed）。修法是让它不跟别的系统任务抢名额
+   （`max_tasks` 调大、或把用例排到独立键上）—— 属另一件事，未动。
+3. **科目设置是新功能，线上还没有任何一行设置**：默认值只适配常见的中小企
+   科目表。账套若把增值税记在别的科目上，第一件要做的事就是去「税务申报
+   比对 → 科目设置」改一次（改一次长期生效）。
+4. **申报表比对页的改动仍只有测试样本与线上旧申报表验证**，真实 PDF 的表格
+   布局千差万别（上一趟就记过这条，本轮未变）。
+5. **后端全量跑过，CI 仍未跑成**（账户付费额度），闸门全部落在本地。
+
 ## 2026-12-05 · 生产机 43.138.178.174（税务申报比对：多年份不再互相覆盖，缺数不再被当成「对上了」）`77c5a8d5593a`
 
 **上的是什么**：宿主整包，HEAD `77c5a8d5593a`（线上被替换的那一版是
