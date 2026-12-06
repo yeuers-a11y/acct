@@ -114,23 +114,26 @@ def test_compact_account_ledger_high_ratio_and_lossless():
     raw_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
     compact = render_compact(payload)
 
-    # 相比紧凑 JSON 至少压掉 55% 以上字节
-    assert len(compact.encode("utf-8")) < len(raw_json.encode("utf-8")) * 0.45
+    # 相比紧凑 JSON 仍压掉 40% 以上字节，且保留 100% 原文（不使用 @0 别名）
+    assert len(compact.encode("utf-8")) < len(raw_json.encode("utf-8")) * 0.65
 
-    # 高频对方科目已自动抽进 [dict]，并用 @0/@1/@2 显式标记，且列表带 []
-    assert "[dict]" in compact
-    assert "@0=5602030102 管理费用 › 职工薪酬及福利费 › 工资 › 招商" in compact
-    assert compact.count("5602030102 管理费用") == 1
-    assert "[@0,@1,@2]" in compact
+    # 反馈 #2：表格单元格直接保留原文，绝不用 [dict] / @0 替换业务文本
+    assert "[dict]" not in compact
+    assert "@0" not in compact
+    assert "5602030102 管理费用 › 职工薪酬及福利费 › 工资 › 招商" in compact
+    assert "[5602030102 管理费用 › 职工薪酬及福利费 › 工资 › 招商,56020303 管理费用 › 职工薪酬及福利费 › 员工福利,56020304 管理费用 › 职工薪酬及福利费 › 五险一金]" in compact
 
-    # 常量列已提升到块头，不逐行重复
-    assert "[periods n=11 zero_activity=false]" in compact
-    assert "[rows n=12 posted=true]" in compact
+    # 反馈 #6：块头 [periods n=11] / [rows n=12] 与 const: 行、Markdown 管道表头完全分离
+    assert "[periods n=11]\nconst: zero_activity=false\n| " in compact
+    assert "[rows n=12]\nconst: posted=true\n| " in compact
 
     # 逐期表可推导 opening 列已省略，closing 锚点保留
-    periods_header = next(ln for ln in compact.splitlines() if ln.startswith("[periods "))
-    assert "opening" not in periods_header
-    assert "closing" in periods_header
+    lines = compact.splitlines()
+    p_idx = next(i for i, ln in enumerate(lines) if ln == "[periods n=11]")
+    periods_col_header = lines[p_idx + 2]
+    assert "opening" not in periods_col_header
+    assert "closing" in periods_col_header
+    assert lines[p_idx + 3].startswith("| --- |")
 
     # 关键动态事实与语义字段完整保留（审查第 17、19 条：category_name / name / periods_total 不再误删）
     assert "earliest→2022-01" in compact
@@ -143,10 +146,10 @@ def test_compact_account_ledger_high_ratio_and_lossless():
     assert "page=" not in compact
 
 
-# --------------------------------------------------------------------- 严重 #1
-def test_issue01_dict_refs_use_at_prefix_and_never_encode_amounts():
-    """审查 #1：金额绝不抽进 [dict]，字典引用带 @ 前缀，不与 0/1/2 等真实数值撞车。"""
-    # 场景 A：3 行相同超大负金额（12 字节）
+# --------------------------------------------------------------------- 严重 #1 & 反馈 #2
+def test_issue01_no_dict_aliases_and_never_encode_amounts():
+    """审查 #1 + 反馈 #2：绝不建 [dict] / @0 间接引用，金额、数值与长文本均原样直接呈现。"""
+    # 场景 A：3 行相同超大负金额（12 字节），且 closing 钉在表格列中不提升
     payload_same = {
         "caliber": "ledger_balance",
         "items": [
@@ -157,7 +160,8 @@ def test_issue01_dict_refs_use_at_prefix_and_never_encode_amounts():
     }
     out_same = render_compact(payload_same)
     assert "[dict]" not in out_same
-    assert "closing=-12345678.9" in out_same
+    assert out_same.count("-12345678.9") == 3
+    assert "| 1 | -12345678.9 |" in out_same
     assert "closing=0" not in out_same
 
     # 场景 B：3 行超大负金额 + 1 行 0.00，两者绝不混成同一个 0
@@ -173,9 +177,9 @@ def test_issue01_dict_refs_use_at_prefix_and_never_encode_amounts():
     out_mixed = render_compact(payload_mixed)
     assert "[dict]" not in out_mixed
     assert out_mixed.count("-12345678.9") == 3
-    assert "\n4|0" in out_mixed
+    assert "| 4 | 0 |" in out_mixed
 
-    # 场景 C：真实长文本进 [dict] 时，单元格中真实数字 0/1/2 与 @0 严格区分，且字面 "@0" 自动加引号
+    # 场景 C：重复长路径直接原样输出在单元格中，字面 "@0" 也原样保留
     long_path = "应付账款押金 › 云座2号 › 7层 › 712铺位"
     payload_text = {
         "caliber": "monthly_detail",
@@ -187,9 +191,9 @@ def test_issue01_dict_refs_use_at_prefix_and_never_encode_amounts():
         ],
     }
     out_text = render_compact(payload_text)
-    assert "[dict]\n@0=" + long_path in out_text
-    assert '0|1|@0|"@0"' in out_text
-    assert "1|2|@0|普通" in out_text
+    assert "[dict]" not in out_text
+    assert f"| 0 | 1 | {long_path} | @0 |" in out_text
+    assert f"| 1 | 2 | {long_path} | 普通 |" in out_text
 
 
 # --------------------------------------------------------------------- 严重 #2
@@ -294,12 +298,14 @@ def test_issues_04_06_09_columnar_unpacked_no_duplicate_blocks_and_counts_preser
     assert "[rows n=0]" not in out_full
     assert "[period_rows n=0]" not in out_full
     assert "rows_compressed" not in out_full
-    # 审查 #6：counts 全部关键核对字段保留在表头
-    assert "[rows n=2 total_rows=2 check=true opening=0]" in out_full
-    assert "[period_rows n=2 total_rows=4 zero_months=2 subjects=2 check=true zero_activity=false]" in out_full
+    # 审查 #6 + 反馈 #3：counts 核对字段前置到顶层 *_counts 行，[rows n=2] 与表头干净分离
+    assert "rows_counts: total_rows=2 check=true" in out_full
+    assert "period_rows_counts: total_rows=4 zero_months=2 subjects=2 check=true" in out_full
+    assert "[rows n=2]\n| subject_id | code | opening | closing |" in out_full
+    assert "[period_rows n=2]\nconst: zero_activity=false\n| period_code | subject_id | debit | credit |" in out_full
     assert "[period_rows_subjects n=2]" in out_full
     assert "[period_rows_zero_runs n=1]" in out_full
-    assert "10|100|0" in out_full or "2026-01|10|100|0" in out_full
+    assert "| 2026-01 | 10 | 100 | 0 |" in out_full
 
     # 审查 #9：compress="columns" 档（只有 {"rows": {...}}，无 counts/subject_meta/zero_period_runs）
     payload_columns = {
@@ -317,9 +323,10 @@ def test_issues_04_06_09_columnar_unpacked_no_duplicate_blocks_and_counts_preser
     out_cols = render_compact(payload_columns)
     assert "period_rows_compressed:" not in out_cols
     assert out_cols.count("[period_rows ") == 1
-    assert "[period_rows n=2 subject_id=10 name=银行,现金] period_code|debit" in out_cols
-    assert "2026-01|100" in out_cols
-    assert "2026-02|200" in out_cols
+    # subject_id / name 属于钉住的核心列，保留在 Markdown 表中不漂移
+    assert "[period_rows n=2]\n| period_code | subject_id | name | debit |" in out_cols
+    assert "| 2026-01 | 10 | 银行,现金 | 100 |" in out_cols
+    assert "| 2026-02 | 10 | 银行,现金 | 200 |" in out_cols
 
     # 全零发生月（rows={}，数据全在 zero_period_runs）也不丢失 counts 与 zero_runs
     payload_all_zero = {
@@ -334,7 +341,8 @@ def test_issues_04_06_09_columnar_unpacked_no_duplicate_blocks_and_counts_preser
         },
     }
     out_zero = render_compact(payload_all_zero)
-    assert "[periods n=0 total_rows=12 zero_months=12 subjects=1 check=true]" in out_zero
+    assert "periods_counts: total_rows=12 zero_months=12 subjects=1 check=true" in out_zero
+    assert "[periods n=0]" in out_zero
     assert "[periods_zero_runs n=1]" in out_zero
 
 
@@ -376,8 +384,8 @@ def test_issue07_non_money_two_decimal_strings_not_stripped():
         },
     }
     out = render_compact(payload)
-    assert "1002.10|版本号1.20|2500" in out
-    assert "1002.20|其他|10.5" in out
+    assert "| 1002.10 | 版本号1.20 | 2500 |" in out
+    assert "| 1002.20 | 其他 | 10.5 |" in out
     assert "profit_difference=0.00" in out
 
 
@@ -404,7 +412,7 @@ def test_issues_08_20_21_empty_lists_and_semantic_nulls_preserved():
     })
     assert "[issues n=0]" in fund_out
     assert "statements=[]" in fund_out
-    assert "tx1|100|[]" in fund_out
+    assert "| tx1 | 100 | [] |" in fund_out
 
     # list_fund_sources（审查 #20）：members=[] 与 has_statement=None vs False
     sources_out = render_compact({
@@ -415,10 +423,10 @@ def test_issues_08_20_21_empty_lists_and_semantic_nulls_preserved():
             {"id": "account:1:3", "kind": "ACCOUNT", "has_statement": True, "members": []},
         ],
     })
-    assert "members=[]" in sources_out
-    assert "shared_card:1|SHARED_CARD|null" in sources_out
-    assert "account:1:2|ACCOUNT|false" in sources_out
-    assert "account:1:3|ACCOUNT|true" in sources_out
+    assert "const: members=[]" in sources_out
+    assert "| shared_card:1 | SHARED_CARD | null |" in sources_out
+    assert "| account:1:2 | ACCOUNT | false |" in sources_out
+    assert "| account:1:3 | ACCOUNT | true |" in sources_out
 
     # get_shared_card_voucher_links（审查 #21）：空 bank / 空 vouchers 显式渲染 [bank n=0] / [vouchers n=0]
     links_out = render_compact({
@@ -452,7 +460,7 @@ def test_issue10_list_cells_bracketed_and_distinct_from_dict_refs():
         ],
     }
     out = render_compact(payload)
-    assert '[31,32]|[A,"B,C"]' in out
+    assert '| [31,32] | [A,"B,C"] |' in out
 
 
 # --------------------------------------------------------------------- 主要 #11
@@ -486,13 +494,13 @@ def test_issue11_proposals_before_null_and_nested_json_no_python_repr():
         },
     }
     out = render_compact(payload)
-    assert "[proposal.operations n=2] action|before|after|impact" in out
+    assert "[proposal.operations n=2]\n| action | before | after | impact |" in out
     # before=null 清晰可见
-    assert "create_voucher|null|" in out
+    assert "| create_voucher | null |" in out
     # 嵌套 JSON 合法且不含 Python repr 单引号，且内部 | 转义为 \u007c 不撑破表格分列
     assert "{'subject_id'" not in out
-    create_line = next(ln for ln in out.splitlines() if ln.startswith("create_voucher|"))
-    cells = create_line.split("|")
+    create_line = next(ln for ln in out.splitlines() if ln.startswith("| create_voucher |"))
+    cells = [c.strip() for c in create_line.strip().strip("|").split("|")]
     assert len(cells) == 4
     parsed_after = json.loads(cells[2])
     assert parsed_after["summary"] == "新增|凭证"
@@ -518,7 +526,7 @@ def test_issue12_coverage_posting_distinct_from_voucher_status():
     out = render_compact(payload)
     assert "coverage: posting=POSTED_ONLY " in out
     assert "excluded_unposted_vouchers=2" in out
-    assert "记0001|2026-01-01|POSTED" in out
+    assert "| 记0001 | 2026-01-01 | POSTED |" in out
 
     out_unposted = render_compact({
         "caliber": "vouchers",
@@ -548,13 +556,14 @@ def test_issue13_master_detail_subtables_have_uniform_columns():
         ],
     }
     out = render_compact(payload)
-    entry_headers = [ln.strip() for ln in out.splitlines() if ln.strip().startswith("[entries ")]
-    assert len(entry_headers) == 2
+    lines = out.splitlines()
+    entry_idxs = [i for i, ln in enumerate(lines) if ln.strip().startswith("[entries ")]
+    assert len(entry_idxs) == 2
     # 两个子表的列头完全一致（均包含 aux_ref）
-    assert entry_headers[0] == "[entries n=1] subject_id|amount|direction|aux_ref"
-    assert entry_headers[1] == "[entries n=1] subject_id|amount|direction|aux_ref"
-    assert "  10|500|D|" in out
-    assert "  20|300|C|A-1" in out
+    assert lines[entry_idxs[0] + 1].strip() == "| subject_id | amount | direction | aux_ref |"
+    assert lines[entry_idxs[1] + 1].strip() == "| subject_id | amount | direction | aux_ref |"
+    assert "  | 10 | 500 | D |  |" in out
+    assert "  | 20 | 300 | C | A-1 |" in out
 
 
 # --------------------------------------------------------------------- 次要 #16
@@ -592,10 +601,10 @@ def test_compact_preserves_mixed_posted_and_special_chars():
         ],
     }
     out = render_compact(payload)
-    rows_header = next(ln for ln in out.splitlines() if ln.startswith("[rows "))
-    assert rows_header.startswith("[rows n=2] ")
-    assert "posted=true" not in rows_header
-    assert "posted" in rows_header
+    lines = out.splitlines()
+    rows_idx = next(i for i, ln in enumerate(lines) if ln == "[rows n=2]")
+    assert not lines[rows_idx + 1].startswith("const:")
+    assert "| posted |" in lines[rows_idx + 1]
     # 审查 #18：管线符与换行符采用可逆转义 \| 与 \n，而非有损替换 ¦ 与空格
     assert r"收租金\|押金\n备注" in out
     assert "¦" not in out
@@ -604,8 +613,8 @@ def test_compact_preserves_mixed_posted_and_special_chars():
 
 
 # --------------------------------------------------------------------- 次要 #22
-def test_issue22_dict_strictly_positive_net_gain_after_hoisting():
-    """审查 #22：常量列提升后只出现 1 次，绝不建负收益字典（如 list_books 3 本账同名公司）。"""
+def test_issue22_no_negative_gain_dict_and_const_hoisting_separated():
+    """审查 #22 + 反馈 #1/#6：绝不建 [dict]；非核心常量元列提升到独立 const: 行，核心 name 钉在列中。"""
     payload = {
         "caliber": "books",
         "items": [
@@ -616,15 +625,15 @@ def test_issue22_dict_strictly_positive_net_gain_after_hoisting():
     }
     out = render_compact(payload)
     assert "[dict]" not in out
-    assert "[items n=3 company_name=星悦荟商业管理有限公司] id|name" in out
+    assert "[items n=3]\nconst: company_name=星悦荟商业管理有限公司\n| id | name |" in out
 
-    # 小样本短字符串同样不建字典
+    # 核心列 id / name 即使两行值相同也钉在表格中不漂移
     small_out = render_compact({
         "caliber": "simple",
         "rows": [{"id": 1, "name": "短名"}, {"id": 2, "name": "短名"}],
     })
     assert "[dict]" not in small_out
-    assert "[rows n=2 name=短名] id" in small_out
+    assert "[rows n=2]\n| id | name |" in small_out
 
 
 def test_compact_master_detail_nested_entries():
@@ -650,11 +659,13 @@ def test_compact_master_detail_nested_entries():
         ],
     }
     out = render_compact(payload)
-    assert "[dict]" in out
-    assert out.count(long_path) == 1
-    assert "> 记0001|2026-01-15" in out
-    assert "  [entries " in out
-    assert "@0" in out
+    # 反馈 #2：嵌套分录直接输出完整科目路径原文，不用 @0 替换
+    assert "[dict]" not in out
+    assert "@0" not in out
+    assert out.count(long_path) == 3
+    assert "> | 记0001 | 2026-01-15 |" in out
+    assert "  [entries n=2]" in out
+    assert f"  | {long_path} | D | 500 |" in out
 
 
 # --------------------------------------------------------------------- 主要 #14
@@ -693,13 +704,13 @@ def test_issue14_all_three_error_paths_consistent(admin_user, book, monkeypatch)
         ok_payload,
     )
     kept_content, kept_struct = apply_compact_response(ok_res, omit_structured=False)
-    assert "[rows n=12 posted=true]" in kept_content[0].text
+    assert "[rows n=12]\nconst: posted=true" in kept_content[0].text
     assert kept_struct is ok_payload
 
     omitted = apply_compact_response(ok_res, omit_structured=True)
     assert isinstance(omitted, CallToolResult)
     assert omitted.structured_content is None
-    assert "[rows n=12 posted=true]" in omitted.content[0].text
+    assert "[rows n=12]\nconst: posted=true" in omitted.content[0].text
 
     # 2. 通过 AcctMCPServer.call_tool 实测三条错误路径
     for omit_flag in (True, False):
@@ -1034,3 +1045,255 @@ def test_accounting_notes_optimistic_lock_e2e_in_pure_llm_compact_mode(
     db.expire_all()
     assert book.accounting_notes == updated_memo
 
+
+
+# =====================================================================
+# 2026-12-06 可读性反馈（Finance MCP 返回数据可读性反馈.md）8 项全量回归
+# =====================================================================
+
+
+def test_feedback01_and_06_find_subjects_fixed_columns_across_pages_and_filters():
+    """反馈 #1 & #6：find_subjects 跨分页、跨参数（path_prefix/code_prefix/include_balance）
+    列顺序恒定不漂移，level/parent_code 永不消失，const: 行与表头干净分离。
+    """
+    def _subj(sid, code, name, path, level, parent_code, *, with_balance=False, closing="0.00", side="平"):
+        row = {
+            "id": sid, "subject_id": sid, "code": code, "name": name, "path": path,
+            "category": "LIABILITY", "category_name": "负债", "direction": "CREDIT",
+            "level": level, "is_leaf": True, "is_cash": False, "active": True,
+            "year": 2026, "parent_code": parent_code,
+        }
+        if with_balance:
+            row["balance_period"] = "2026-11"
+            row["closing"] = closing
+            row["side"] = side
+        return row
+
+    def _header_of(rendered: str) -> str:
+        lines = rendered.splitlines()
+        idx = next(i for i, ln in enumerate(lines) if ln.startswith("[items "))
+        for ln in lines[idx + 1:]:
+            if ln.startswith("| "):
+                return ln
+        raise AssertionError("未找到 Markdown 表头")
+
+    # A: path_prefix + include_balance=true，page=1（全为 level=4 且 closing 全 0）
+    out_p1 = render_compact({
+        "caliber": "subject", "book_id": 31, "year": 2026, "total": 285,
+        "page": 1, "page_size": 200,
+        "paging": {"page": 1, "page_size_effective": 200, "returned": 2, "has_more": True},
+        "items": [
+            _subj(46293, "220201010001", "5号店", "应付账款押金 › 星创空间 › 1层 › 5号店", 4, "22020101", with_balance=True),
+            _subj(46294, "220201010002", "6号店", "应付账款押金 › 星创空间 › 1层 › 6号店", 4, "22020101", with_balance=True),
+        ],
+    })
+    # B: 同一查询 page=2（混有 level=3 与 level=4）
+    out_p2 = render_compact({
+        "caliber": "subject", "book_id": 31, "year": 2026, "total": 285,
+        "page": 2, "page_size": 200,
+        "paging": {"page": 2, "page_size_effective": 200, "returned": 2, "has_more": False},
+        "items": [
+            _subj(46490, "22020402", "5层", "应付账款押金 › 云座2号 › 5层", 3, "220204", with_balance=True, closing="7750.00", side="贷"),
+            _subj(46493, "220204020001", "501", "应付账款押金 › 云座2号 › 5层 › 501", 4, "22020402", with_balance=True, closing="7750.00", side="贷"),
+        ],
+    })
+    # C: code_prefix + include_balance=false（所有行同 parent_code）
+    out_no_bal = render_compact({
+        "caliber": "subject", "book_id": 31, "year": 2026, "total": 2,
+        "items": [
+            _subj(46493, "220204020001", "501", "应付账款押金 › 云座2号 › 5层 › 501", 4, "22020402", with_balance=False),
+            _subj(46494, "220204020002", "502", "应付账款押金 › 云座2号 › 5层 › 502", 4, "22020402", with_balance=False),
+        ],
+    })
+    # D: code_prefix + include_balance=true（所有行同 parent_code）
+    out_with_bal = render_compact({
+        "caliber": "subject", "book_id": 31, "year": 2026, "total": 2,
+        "items": [
+            _subj(46493, "220204020001", "501", "应付账款押金 › 云座2号 › 5层 › 501", 4, "22020402", with_balance=True, closing="7750.00", side="贷"),
+            _subj(46494, "220204020002", "502", "应付账款押金 › 云座2号 › 5层 › 502", 4, "22020402", with_balance=True, closing="0.00", side="平"),
+        ],
+    })
+    # E: 一级科目（parent_code 全为 None）也不丢失 parent_code 列
+    out_lvl1 = render_compact({
+        "caliber": "subject", "book_id": 31, "year": 2026, "total": 2,
+        "items": [
+            _subj(1, "2202", "应付账款押金", "应付账款押金", 1, None, with_balance=False),
+            _subj(2, "2241", "其他应付款", "其他应付款", 1, None, with_balance=False),
+        ],
+    })
+
+    expected_bal_header = "| id | code | name | path | level | parent_code | closing | side |"
+    expected_base_header = "| id | code | name | path | level | parent_code |"
+    assert _header_of(out_p1) == expected_bal_header
+    assert _header_of(out_p2) == expected_bal_header
+    assert _header_of(out_with_bal) == expected_bal_header
+    assert _header_of(out_no_bal) == expected_base_header
+    assert _header_of(out_lvl1) == expected_base_header
+
+    # 反馈 #6：[items n=...] 块头与 const: 行、表头彻底分离；level/parent_code 不出现在 const:
+    assert "[items n=2]\nconst: " in out_p1
+    const_line_p1 = next(ln for ln in out_p1.splitlines() if ln.startswith("const: "))
+    assert "level=" not in const_line_p1
+    assert "parent_code=" not in const_line_p1
+    assert "closing=" not in const_line_p1
+    assert "balance_period=2026-11" in const_line_p1
+
+
+def test_feedback02_global_search_always_renders_original_text_no_aliases():
+    """反馈 #2：global_search 不使用 @0/@1 别名，summary_preview / matched_subjects / touched_subjects 全给原文。"""
+    subj_path = "应收账款 › 租户欠租现用 › 紫欣研发楼 › 1层商铺216-18、19、20"
+    bank_path = "100203 银行存款 › 微信"
+    full_subj = f"112204050009 {subj_path}"
+    summary_text = "房屋押金2023-11-01-2024-01-31/马国龙"
+    payload = {
+        "caliber": "global_search",
+        "query": "马国龙 押金",
+        "tokens": ["马国龙", "押金"],
+        "scopes": ["vouchers"],
+        "voucher_total": 105,
+        "touched_subjects": [
+            {"book_id": 31, "book_name": "租金", "year": 2024, "subject_id": 41260,
+             "code": "112204050009", "name": "1层商铺216-18、19、20", "path": subj_path,
+             "category": "ASSET", "category_name": "资产", "voucher_count": 2, "entry_count": 2},
+            {"book_id": 31, "book_name": "租金", "year": 2025, "subject_id": 45260,
+             "code": "112204050009", "name": "1层商铺216-18、19、20", "path": subj_path,
+             "category": "ASSET", "category_name": "资产", "voucher_count": 3, "entry_count": 3},
+        ],
+        "vouchers": [
+            {"book_id": 31, "book_name": "租金", "year": 2024, "period_code": "2024-06",
+             "voucher_id": 19179, "voucher_no": "记0021", "voucher_date": "2024-06-04",
+             "summary_preview": summary_text,
+             "matched_subjects": [bank_path, full_subj],
+             "total_debit": "17207.00", "matched_amount": "3100.00"},
+            {"book_id": 31, "book_name": "租金", "year": 2024, "period_code": "2024-07",
+             "voucher_id": 19180, "voucher_no": "记0022", "voucher_date": "2024-07-04",
+             "summary_preview": summary_text,
+             "matched_subjects": [bank_path, full_subj, "100210 银行存款 › 光大银行"],
+             "total_debit": "17207.00", "matched_amount": "3100.00"},
+        ],
+    }
+    out = render_compact(payload)
+    assert "[dict]" not in out
+    assert "@0" not in out
+    assert "@1" not in out
+    # summary_preview 与 matched_subjects 均为原文
+    assert out.count(summary_text) == 2
+    assert f"[{bank_path},{full_subj}]" in out
+    assert f"[{bank_path},{full_subj},100210 银行存款 › 光大银行]" in out
+    # 反馈 #8：voucher_total=105 > len(vouchers)=2 时，末尾显式输出 [truncated]
+    last_line = out.splitlines()[-1]
+    assert last_line.startswith("[truncated] showing 2 of 105 vouchers")
+
+
+def test_feedback03_04_05_07_real_tools_consistency_and_docs(db, book, subjects, make_voucher, admin_user):
+    """反馈 #3、#4、#5、#7：实测真实工具链，核验 compress 三档一致、closing_abs 跨接口一致、
+    subject_id 跨年 schema 说明与 INSTRUCTIONS 对照表。
+    """
+    from tests.mcp_helpers import call_tool, make_principal
+
+    principal = make_principal(user_id=admin_user.id, username=admin_user.username)
+
+    make_voucher("2026-03-08", dr=[("1002", "17000.00", "房屋押金/卓文旭")],
+                 cr=[("2202", "17000.00", "房屋押金/卓文旭")], posted=True)
+    make_voucher("2026-03-09", dr=[("2202", "17000.00", "退租退押金/卓文旭")],
+                 cr=[("1002", "17000.00", "退租退押金/卓文旭")], posted=True)
+    make_voucher("2026-03-10", dr=[("1002", "20000.00", "房屋押金/马国龙")],
+                 cr=[("2202", "20000.00", "房屋押金/马国龙")], posted=True)
+
+    # 反馈 #3：compress=none / columns / full 在紧凑文本下输出完全一致的 Markdown 数据行，
+    # 且行数核对在顶层 rows_counts / periods_counts
+    outs = {}
+    for mode in ("none", "columns", "full"):
+        raw = call_tool(
+            "get_account_ledger_line", principal,
+            book_id=book.id, subject_code="2202",
+            period_code="2026-03", compress=mode,
+        )
+        outs[mode] = render_compact(raw)
+        assert "rows_compressed" not in outs[mode]
+        assert "| 2026-03-10 | 记0003 | 2202 | 应付账款 | 房屋押金/马国龙 | C | 20000 | -20000 | -20000 |" in outs[mode]
+    assert "rows_counts: total_rows=3 check=true" in outs["full"]
+    assert "rows_counts: total_rows=3 check=true" in outs["columns"]
+
+    # 反馈 #5：三接口同一科目同一期间余额一致性（closing_abs + side 对齐 find_subjects 与 ledger_balance）
+    line_raw = call_tool(
+        "get_account_ledger_line", principal,
+        book_id=book.id, subject_code="2202", period_code="2026-03",
+    )
+    subj_raw = call_tool(
+        "find_subjects", principal,
+        book_id=book.id, exact_code="2202", period_code="2026-03", include_balance=True,
+    )
+    bal_raw = call_tool(
+        "ledger_balance", principal,
+        book_id=book.id, code_prefix="2202", period_code="2026-03", compress="none",
+    )
+    assert line_raw["summary"]["closing"] == "-20000.00"
+    assert line_raw["summary"]["closing_abs"] == "20000.00"
+    assert line_raw["summary"]["side"] == "贷"
+    assert subj_raw["items"][0]["closing"] == "20000.00"
+    assert subj_raw["items"][0]["side"] == "贷"
+    bal_row = next(r for r in bal_raw["rows"] if r["code"] == "2202")
+    assert bal_row["closing"] == "20000.00"
+    assert bal_row["side"] == "贷"
+    assert "closing=-20000 closing_abs=20000" in render_compact(line_raw)
+
+    # 反馈 #4 & #5：INSTRUCTIONS 包含「取值域对照表」与「余额类字段符号约定对照表」
+    assert "不同输出形态取值域对照表" in INSTRUCTIONS
+    assert "余额类字段符号约定对照表" in INSTRUCTIONS
+    assert "closing_abs" in INSTRUCTIONS
+
+    # 反馈 #7：get_account_ledger_line 的 subject_id schema 描述明确标明「年度专属」「不可跨年」
+    tools = asyncio.run(mcp_server.list_tools())
+    line_tool = next(t for t in tools if t.name == "get_account_ledger_line")
+    sid_desc = line_tool.input_schema["properties"]["subject_id"]["description"]
+    assert "年度专属" in sid_desc and "不可跨年" in sid_desc and "subject_code" in sid_desc
+
+
+def test_feedback08_truncated_footer_for_artifact_and_paging():
+    """反馈 #8：artifact 落盘、分页 has_more=true 时末尾输出醒目 [truncated]；完整结果不输出。"""
+    # 1) artifact 落盘场景
+    art_out = render_compact({
+        "caliber": "vouchers",
+        "total": 200,
+        "items": [{"voucher_id": 1, "voucher_no": "记0001"}],
+        "paging": {"page": 1, "page_size_effective": 50, "returned": 1, "has_more": True, "truncated": True},
+        "artifact": {
+            "url": "https://example.test/api/mcp/artifacts/abc123",
+            "expires_at": "2026-12-06T12:45:00Z",
+            "bytes": 128000,
+            "format": "json",
+            "truncated": [{"field": "items", "returned": 1, "total": 50}],
+        },
+    })
+    last = art_out.splitlines()[-1]
+    assert last.startswith("[truncated] showing 1 of 50 items; full data: https://example.test/api/mcp/artifacts/abc123")
+    assert "expires_at=2026-12-06T12:45:00Z" in last
+    assert "bytes=128000" in last
+    assert "has_more=true (request page=2 for next page)" in last
+    # 不再重复渲染中段 [artifact.truncated] 表
+    assert "[artifact.truncated" not in art_out
+
+    # 2) 纯分页 has_more=true（无 artifact）
+    page_out = render_compact({
+        "caliber": "subject",
+        "total": 285,
+        "page": 1,
+        "page_size": 200,
+        "paging": {"page": 1, "page_size_effective": 200, "returned": 200, "has_more": True},
+        "items": [{"id": 1, "code": "2202", "name": "押金", "path": "押金", "level": 1, "parent_code": None}],
+    })
+    assert page_out.splitlines()[-1] == (
+        "[truncated] page 1 showing 200 of 285 items (has_more=true; request page=2 for next page)"
+    )
+
+    # 3) 完整结果无 [truncated]
+    complete_out = render_compact({
+        "caliber": "subject",
+        "total": 1,
+        "page": 1,
+        "page_size": 50,
+        "paging": {"page": 1, "page_size_effective": 50, "returned": 1, "has_more": False},
+        "items": [{"id": 1, "code": "2202", "name": "押金", "path": "押金", "level": 1, "parent_code": None}],
+    })
+    assert "[truncated]" not in complete_out

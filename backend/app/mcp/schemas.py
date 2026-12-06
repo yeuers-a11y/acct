@@ -2244,7 +2244,7 @@ class AccountLedgerLineResult(McpResult):
                     "（行数守恒核对数）")
     summary: dict[str, Any] = Field(
         default_factory=dict,
-        description="全范围合计 {opening, debit, credit, closing, entry_count}（始终为该科目全口径，不随 keyword 缩窄）")
+        description="全范围合计 {opening, debit, credit, closing, closing_abs, entry_count, side}（始终为该科目全口径，不随 keyword 缩窄；closing 带符号借正贷负，closing_abs 为非负绝对值）")
     filtered_summary: Optional[dict[str, Any]] = Field(
         default=None,
         description="传入 keyword 按分录摘要筛选时，命中分录的借/贷/净额小计"

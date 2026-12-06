@@ -377,14 +377,37 @@ notes: ...
 ## 紧凑响应格式说明
 
 * 工具返回采用紧凑文本：顶层元信息按 `k=v` 以 `|` 分隔排列，子对象按 `块名: k=v ...` 排列；含空格、`=`、`|`、`"`、`]` 或换行的值用 JSON 双引号包裹，保证键值边界无歧义；
-* 表格块按 `[块名 n=行数 核对/常量列...] 列1|列2|...` 声明表头与全表常量，后续每行以 `|` 分列（单元格内字面 `\`、`|`、换行分别转义为 `\\`、`\|`、`\n`）；主从嵌套表以 `> ` 标主行、缩进两格标统一列集的子表，空子表显式标 `[子表名 n=0]`；
+* 表格块拆为独立三层结构：`[块名 n=行数]` 声明块名与行数，若存在全表恒定的非核心元属性则另起一行写 `const: k=v ...`，随后是标准 Markdown 管道表（`| 列1 | 列2 |` 表头、`| --- | --- |` 分隔行与数据行；单元格内字面 `\`、`|`、换行分别转义为 `\\`、`\|`、`\n`）；主从嵌套表以 `> | ... |` 标主行、缩进两格标统一列集的子表，空子表显式标 `[子表名 n=0]`；
+* 核心标识、结构与业务数据列（如 `find_subjects` 的 `id | code | name | path | level | parent_code` 以及带余额时追加的 `closing | side`，明细/余额表的 `summary` / `direction` / `amount` / `closing` 等）固定留在表格列中，不会因翻页或筛选巧合被提升到 `const:`；
+* 所有表格单元格与元数据均直接输出原文（不使用 `@0` / `@1` 跨表别名替换业务文本）；
 * `[块名 raw] ... [/块名]` 与 `[块名 tsv] ... [/块名]` 内为未经任何转义的原始文本（如 `accounting_notes`、`previous_notes`、`table`、`period_table`），回写 `expected_previous` 或按制表符解析时按原文读取；
-* 出现 `[dict]` 块时为响应级局部字符串字典（每行 `@编号=原文`）；正文中形如 `@0`、`@1` 的标记对应字典原文，纯数字一律是真实数值，不是字典下标；
 * 列表单元格统一以 `[a,b]` 表示（空列表为 `[]`），嵌套对象/对象数组以标准紧凑 JSON（`{...}` / `[...]`）表示，具有独立业务语义的空值（如 `before=null`、`has_statement=null`、`voucher_id=null`）显式写 `null`；
-* 短码与金额：方向 `direction` 中 `D`/`C` = 借/贷（`DEBIT`/`CREDIT`）；`coverage.posting` 中 `ALL` = `POSTED_AND_UNPOSTED`（含未记账），`POSTED_ONLY` / `UNPOSTED_ONLY` 原样输出（不与凭证 `status=POSTED` 混淆）；金额单位仍为元，紧凑文本中金额会省略小数尾零（如 `2500.00` 显示为 `2500`、`10.50` 显示为 `10.5`、`0.00` 显示为 `0`，`format=tsv` 原始表与 `profit_difference` 保持两位小数），向用户转述金额时按两位小数呈现；
 * 仅以下字段严格等于默认值时省略：`currency=CNY`、`excluded_unposted_vouchers=0`、`excluded_posted_vouchers=0`、`completeness=FULL`、`is_cash=false`、`bank_available=false`；其余字段（含 `posted` 与空列表）不按默认省略；
-* `notes` 中的 `earliest→YYYY-MM` 表示 `from_period_code='earliest'` 已自动定位到账套首期 `YYYY-MM`；列式压缩块（`rows_compressed` / `periods_compressed` / `period_rows_compressed`）在紧凑模式下会自动展开为 `[rows]` / `[periods]` / `[period_rows]` 管线表，行数核对字段（`total_rows` / `zero_months` / `subjects` / `check`）写在表头，附属表写作 `*_subjects` / `*_zero_runs`；
-* `periods` / `period_rows` 若省略 `opening` 列，首期期初取 `summary.opening`，后续各期期初等于上一期 `closing`。
+* `notes` 中的 `earliest→YYYY-MM` 表示 `from_period_code='earliest'` 已自动定位到账套首期 `YYYY-MM`；列式压缩块（`rows_compressed` / `periods_compressed` / `period_rows_compressed`）在默认紧凑文本传输层下三档（`none`/`columns`/`full`）均会自动展开为 `[rows]` / `[periods]` / `[period_rows]` 标准 Markdown 管道表，行数守恒核对字段（`total_rows` / `zero_months` / `subjects` / `check`）前置在顶层 `*_counts:` 行，附属表写作 `*_subjects` / `*_zero_runs`（仅 JSON 模式或 artifact JSON 文件保留列式结构）；
+* `periods` / `period_rows` 若省略 `opening` 列，首期期初取 `summary.opening`，后续各期期初等于上一期 `closing`；
+* 若结果被 artifact 截断、被预览上限截断（如 `global_search` 的 `voucher_total > len(vouchers)`）或仍有下一页（`has_more=true`），返回体末尾会显式输出 `[truncated] ...` 尾注（含已显示条数、总数及完整数据链接或下一页提示）。
+
+### 不同输出形态取值域对照表
+
+| 字段 | 默认紧凑文本（Markdown 管道表） | `format=tsv` 原始块 | JSON 模式 / artifact 文件 |
+|---|---|---|---|
+| `direction` | `D`（借） / `C`（贷） | `DEBIT` / `CREDIT` | `DEBIT` / `CREDIT` |
+| 金额（`amount` / `closing` 等） | 省略小数尾零（`17000`、`10.5`、`0`；`profit_difference` 保持两位小数） | 两位小数字符串（`17000.00`） | 两位小数字符串（`numeric=true` 时为数字） |
+| `coverage.posting` | `ALL`（含未记账） / `POSTED_ONLY` / `UNPOSTED_ONLY` | 同左（顶层块） | `POSTED_AND_UNPOSTED` / `POSTED_ONLY` / `UNPOSTED_ONLY` |
+| 单元格转义 | `\` → `\\`，`|` → `\|`，换行 → `\n` | 制表符与换行替换为空格 | 标准 JSON 转义 |
+
+向用户转述金额时按两位小数呈现。
+
+### 余额类字段符号约定对照表
+
+| 工具 / 数据块 | 余额字段 | 符号口径 | 方向字段 | 示例（贷方 20000 元） |
+|---|---|---|---|---|
+| `find_subjects`（`include_balance=true`） | `closing` | 非负绝对值 | `side`（借/贷/平） | `closing=20000 side=贷` |
+| `ledger_balance`（`rows`） | `opening` / `closing` | 非负绝对值 | `opening_side` / `side` | `closing=20000 side=贷` |
+| `ledger_balance`（`period_rows`） | `opening` / `closing` | 带符号（借正贷负） | `side` | `closing=-20000 side=贷` |
+| `get_account_ledger_line`（`summary`） | `opening` / `closing`（另附非负 `closing_abs`） | `closing` 带符号，`closing_abs` 非负 | `side` | `closing=-20000 closing_abs=20000 side=贷` |
+| `get_account_ledger_line`（`periods` / `rows`） | `opening` / `closing` / `book_balance` / `aggregate_balance` / `filtered_balance` | 带符号（借正贷负） | 见 `summary.side` | `book_balance=-20000` |
+| `get_shared_card_ledger_line` | `opening` / `closing` / `book_balance` / `aggregate_balance` | 带符号（借正贷负） | — | `book_balance=-20000` |
 
 ## 账号可见性
 

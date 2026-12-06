@@ -287,16 +287,15 @@ _DESC_BALANCE = (
     "include_unposted 与 render_report 取同一个值 —— 这时余额表的 ytd_credit/ytd_debit 与利润表的「本年累计」是**同一口径**，可以直接比。"
     "返回体形状：rows[] 是余额行（顶层），试算合计在 check，逐期行在 period_rows"
     "（group_by_period=true 时）；分页看 paging.page_size_effective / returned。"
-    "**压缩（compress 参数，默认 full）**：返回体默认压成**列式** —— "
-    "每一列要么是标量（该列所有行相同）、要么是长度=行数的数组；"
-    "**行数不变、字段不少**，读第 i 行就是 rows.opening[i]，体积实测降到 1/4~1/14。"
-    "full 档再加科目级属性表（subject_meta）与连续零发生段（zero_period_runs）。"
-    "压缩后 JSON 形态下 rows / period_rows 为空，数据在 rows_compressed / period_rows_compressed，"
-    "counts 里有行数守恒核对数（row_count + zero_months == total_rows）；"
-    "默认紧凑文本模式下会自动展开为 [rows] / [period_rows] 管线表（表头附 total_rows / zero_months / check，附属表为 *_subjects / *_zero_runs）。"
-    "**要行数组原样**（自己写解析、或只取一两行）传 compress=\"none\"；"
-    "**只要列式、不要科目表与零发生段**（还原步骤更少，但实测比 full 略大）传 compress=\"columns\"。"
-    "**format=tsv 时逐期行在 period_table** —— 逐期行是最占体积的一块，别只把余额行进表。"
+    "**压缩（compress 参数，默认 full）**："
+    "默认紧凑文本传输层下，三档均会统一展开为标准 Markdown 管道表（`[rows]` / `[period_rows]`），"
+    "无需手工做列式还原；`compress` 在紧凑文本下主要控制是否附带顶层行数守恒核对（`*_counts`）、"
+    "科目恒定属性表（`*_subjects`）与连续零发生段（`*_zero_runs`）。"
+    "仅当服务端切到 JSON 传输模式（`MCP_RESPONSE_FORMAT=json`）或下载 artifact JSON 文件时，"
+    "`rows` / `period_rows` 为空、数据以列式放在 `rows_compressed` / `period_rows_compressed`"
+    "（每列为标量或等长数组，行数看 `counts.row_count`；要行数组原样传 `compress=\"none\"`，"
+    "只要列式传 `compress=\"columns\"`）。"
+    "**format=tsv 时逐期行在 period_table**（保留两位小数与 `DEBIT`/`CREDIT` 全称，与紧凑表的去尾零与 `D`/`C` 区分） —— 逐期行是最占体积的一块，别只把余额行进表。"
 )
 
 
@@ -2186,16 +2185,14 @@ def ledger_balance(
                     "不用再按 12 次单期查询拼）")] = False,
     compress: Annotated[Literal["none", "columns", "full"], Field(
         description="返回体压缩档位（默认 **full**）。"
-                    "**columns** = 列式：每一列要么是标量（该列所有行相同）、"
-                    "要么是长度=行数的数组，**行数不变、字段不少**。还原时"
-                    "**先看列是标量还是数组**：标量整列广播到每一行，数组取"
-                    "第 i 个元素；行数看 counts.row_count。"
-                    "**full** = columns 再加科目级属性表（subject_meta）与连续"
-                    "零发生段（zero_period_runs），多一步还原但更好读。"
-                    "JSON 形态下压缩后 rows / period_rows 为空，数据在 rows_compressed / "
-                    "period_rows_compressed；默认紧凑文本模式下会自动展开为 [rows] / [period_rows] "
-                    "管线表（表头附 total_rows/zero_months/check）。本表有行数上限（≤mcp_max_page_size 行 / "
-                    "≤24 期），压缩后体积远低于落盘阈值，始终内联返回")] = "full",
+                    "默认紧凑文本传输层下，三档均会统一展开为 `[rows]` / `[period_rows]` Markdown 管道表，"
+                    "无需手工还原列式；该参数在紧凑文本下仅影响是否附带顶层行数核对（`*_counts`）与"
+                    "附属表（`*_subjects` / `*_zero_runs`）。"
+                    "仅在 JSON 模式（`MCP_RESPONSE_FORMAT=json`）或下载 artifact JSON 时，"
+                    "压缩后 `rows` / `period_rows` 为空、数据以列式放在 `rows_compressed` / "
+                    "`period_rows_compressed`（标量整列广播、数组取第 i 项，行数见 `counts.row_count`；"
+                    "`none`=行数组原样，`columns`=纯列式，`full`=列式+subject_meta+zero_period_runs）。"
+                    "本表有行数上限（≤mcp_max_page_size 行 / ≤24 期），始终内联返回")] = "full",
     page: Page = 1,
     # **本工具不传 page_size 时是一次返回整张表**（仍受 mcp_max_page_size
     # 行上限保护）—— 与其它分页工具的「不传按 50」不同。用共用的 PageSize
@@ -3868,16 +3865,17 @@ _DESC_ACCOUNT_LEDGER = (
     "每行命中后的滚动净额放在 filtered_balance。"
     "periods_mode 控制逐期汇总（periods）输出：默认 auto（拆户传 keyword 时自动为 none 避免全口径空月噪音，"
     "不传 keyword 时为 nonempty 只输出有发生额的期间）；要看含零发生月的完整逐月序列可显式传 periods_mode=\"full\"。"
-    "支持 format=\"tsv\" 与 fields 裁剪返回列（与 ledger_balance 一致），大幅压缩大明细响应体积。"
-    "**compress 参数（默认 full）**再把返回体压成**列式**：每一列要么是标量（该列所有行相同）、"
-    "要么是长度=行数的数组，**行数不变、字段不少**；还原时先看列是标量还是数组：标量整列广播到每一行，数组取第 i 个元素（行数看 counts.row_count）；"
-    "full 档再加连续零发生段（zero_period_runs）。JSON 形态下压缩后 rows / periods 为空，"
-    "数据在 rows_compressed / periods_compressed；默认紧凑文本模式下会自动展开为 [rows] / [periods] 管线表（表头附 total_rows / zero_months / check，零发生段见 *_zero_runs）。"
-    "**要行数组原样**传 compress=\"none\"；**只要列式、不要零发生段**（还原步骤更少，但实测比 full 略大）传 compress=\"columns\"。"
+    "支持 format=\"tsv\" 与 fields 裁剪返回列（与 ledger_balance 一致；tsv 原始块保留两位小数与 `DEBIT`/`CREDIT` 全称，紧凑管道表则去小数尾零并使用 `D`/`C`），大幅压缩大明细响应体积。"
+    "**compress 参数（默认 full）**：默认紧凑文本传输层下，三档均会统一展开为标准 Markdown 管道表"
+    "（`[rows]` / `[periods]`），无需手工还原列式；该参数在紧凑文本下主要控制是否附带顶层行数守恒核对"
+    "（`*_counts`）与连续零发生段（`*_zero_runs`）。仅在 JSON 传输模式（`MCP_RESPONSE_FORMAT=json`）或下载 artifact JSON 文件时，"
+    "`rows` / `periods` 为空、数据以列式放在 `rows_compressed` / `periods_compressed`"
+    "（标量整列广播、数组取第 i 项，行数看 `counts.row_count`；`none`=行数组原样，`columns`=纯列式，`full`=列式+连续零发生段）。"
     "行上的 `posted` 与 `voucher_status` 说的是**同一件事**（那张凭证记没记账）："
     "posted=false ⇔ voucher_status=UNPOSTED（未记账），它们不是两个维度，别当成两回事。"
     "传 include_counterparty=true 时，每行附带对侧科目与 counterparty_cash，一步确认是否实际收付款。"
-    "book_balance 带符号（借正贷负）。行上的 reconciled 表示这一笔**是否在有效的"
+    "book_balance / aggregate_balance 与 summary.closing 带符号（借正贷负）；"
+    "summary 同时提供非负绝对值 `closing_abs` 与方向 `side`（与 find_subjects / ledger_balance 的 `closing`+`side` 口径一一对应）。行上的 reconciled 表示这一笔**是否在有效的"
     "人工核对组里** —— 普通账户没有人工核对组，所以恒为 false，不能读成「从未核对」，"
     "也与两侧余额是否相等、凭证是否记账无关。只读。**返回体形状（键名以这里为准）**：账面分录在 `rows[]`，每行主键 `id` 是分录 id；逐期汇总在 `periods[]`（每行带 `count` 该期分录条数与 `zero_activity` 该期有没有分录 —— 判据是**真实条数**，红字冲销可能净额为零但有分录）。**损益科目的 periods[] 含结转**：收入科目每期有一条收入分录和一条「期间损益结转」分录，所以 debit 与 credit 都是同一个数（如 1,667 / 1,667）—— 那是**结转前后各记一次**，不是两笔收入。要「当月收入」请用 monthly_detail（默认剔除结转）。"
 )
@@ -3910,9 +3908,10 @@ def get_account_ledger_line(
     ctx: Context,
     book_id: BookId,
     subject_id: Annotated[Optional[int], Field(
-        description="科目 id（账套内 id，从 find_subjects 获取）；与 subject_code 二选一，必须是末级科目")] = None,
+        description="科目 id（**年度专属、不可跨年混用**：同一编码在不同年度是不同 id，跨年查账请改传 subject_code，否则会报 bad_request）；"
+                    "与 subject_code 二选一，必须是末级科目")] = None,
     subject_code: Annotated[LooseText, Field(
-        description="科目编码（与 subject_id 二选一；按目标期间年度自动解析，跨年免换 id）")] = None,
+        description="科目编码（**跨年查询首选**，与 subject_id 二选一；按目标期间年度自动解析，跨年免手工换年度 id）")] = None,
     period_code: PeriodCode = None,
     from_period_code: Annotated[Optional[str], Field(
         description="区间起始期间，格式 YYYY-MM；也支持传 'earliest' 从账套首期起拉取（受单次跨月上限约束）；不传时只查 period_code 那一期")] = None,
@@ -3942,13 +3941,12 @@ def get_account_ledger_line(
     page_size: PageSize = None,
     compress: Annotated[Literal["none", "columns", "full"], Field(
         description="返回体压缩档位（默认 **full**）。"
-                    "**columns** = 列式：每一列要么是标量（该列所有行相同）、"
-                    "要么是长度=行数的数组，**行数不变、字段不少**。还原时"
-                    "**先看列是标量还是数组**：标量整列广播到每一行，数组取"
-                    "第 i 个元素；行数看 counts.row_count；体积实测降到 1/4~1/14。"
-                    "**full** = columns 再加连续零发生段（zero_period_runs），"
-                    "多一步还原但更好读。JSON 形态下压缩后 rows / periods 为空，数据在 "
-                    "rows_compressed / periods_compressed；默认紧凑文本模式下会自动展开为 [rows] / [periods] 管线表（表头附 total_rows/zero_months/check）")] = "full",
+                    "默认紧凑文本传输层下，三档均会统一展开为 `[rows]` / `[periods]` Markdown 管道表，"
+                    "无需手工还原列式；该参数在紧凑文本下仅影响是否附带顶层行数核对（`*_counts`）与"
+                    "连续零发生段（`*_zero_runs`）。"
+                    "仅在 JSON 模式（`MCP_RESPONSE_FORMAT=json`）或下载 artifact JSON 时，"
+                    "压缩后 `rows` / `periods` 为空、数据以列式放在 `rows_compressed` / `periods_compressed`"
+                    "（`none`=行数组原样，`columns`=纯列式，`full`=列式+连续零发生段）")] = "full",
 ) -> AccountLedgerLineResult:
     """读取末级科目的账面逐笔明细账/资金线。"""
     order = check_enum(order, ("asc", "desc"), "order")
@@ -4105,6 +4103,9 @@ def get_account_ledger_line(
             "zero_activity": counts.get(month, 0) == 0,
         })
         month_opening = closing
+    closing_val = money_value(
+        all_periods_out[-1]["closing"] if all_periods_out else opening
+    )
     summary = {
         "opening": money_str(opening),
         "debit": money_str(sum((money_value(p["debit"]) for p in all_periods_out),
@@ -4112,12 +4113,14 @@ def get_account_ledger_line(
         "credit": money_str(sum((money_value(p["credit"]) for p in all_periods_out),
                                 Decimal("0"))),
         "closing": all_periods_out[-1]["closing"] if all_periods_out else money_str(opening),
+        # 期末余额绝对值（非负）：与 find_subjects / ledger_balance 的 closing+side 口径直接对齐，
+        # 避免跨接口比对时把带符号 closing=-20000 与正数 20000+side=贷 误判为两个数。
+        "closing_abs": money_str(abs(closing_val)),
         "entry_count": len(entries),
         # **期末余额在借方还是贷方**：明细账的余额带符号（借正贷负），
         # 余额表那边给的是「绝对值 + side」。两边口径不同，只看带符号的
         # 数容易把方向读反 —— 这里把方向也说出来。
-        "side": display_side(subject, money_value(
-            all_periods_out[-1]["closing"] if all_periods_out else opening))[0],
+        "side": display_side(subject, closing_val)[0],
     }
 
     if effective_periods_mode == "none":

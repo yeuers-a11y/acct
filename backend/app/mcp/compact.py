@@ -1,32 +1,37 @@
-"""MCP 响应通用压缩中间件（方案 B：KV 元数据头 + 净收益字典 + 管线表）。
+"""MCP 响应通用压缩中间件（方案 B：KV 元数据头 + 稳定列 Markdown 管道表）。
 
 **定位与边界。**
 本模块挂载在 ``AcctMCPServer.call_tool`` 协议出口层，把任意工具返回的结构化
-载荷无损渲染为高信息密度的紧凑文本，替换 ``CallToolResult.content[0].text``：
+载荷无损渲染为高可读性、低冗余的紧凑文本，替换 ``CallToolResult.content[0].text``：
 
 * **零侵入工具本体**：23 个工具继续返回强类型 Pydantic ``BaseModel``，
   ``envelope()`` 校验与直接调用工具函数的单元测试零改动；
-* **无损且防算错**：
-  - 字典引用使用 ``@0`` / ``@1`` 显式标记，绝不与真实数字同形，且不对纯数字/金额字符串建字典；
+* **高可读且无损**：
+  - 表格单元格一律直接输出可读原文，不再使用跨表 ``[dict]`` / ``@0`` 别名替换业务文本；
   - 自由多行文本（``accounting_notes`` / ``previous_notes``）与 TSV 原始表（``table`` / ``period_table``）
     原样输出在 ``[字段 raw] ... [/字段]`` / ``[字段 tsv] ... [/字段]`` 块内，逐字无损；
   - 列表单元格统一用 ``[a,b]``，嵌套对象/对象数组统一用紧凑 JSON ``{...}`` / ``[...]``，
     绝不退化为 Python ``repr``；
   - 语义空值（``before=null`` / ``has_statement=null`` / ``voucher_id=null`` 等）与语义空列表
     完整保留，不与「字段缺失」或 ``false`` 混淆；
-* **严格净收益字典化**：先完成常量列提升与可推导列省略，再按真实渲染频次计算净收益，
-  确保 ``[dict]`` 块字节净收益严格为正；
+* **列集合稳定 + 结构清晰**：
+  - 核心标识、结构与业务数据列（如 ``id`` / ``code`` / ``name`` / ``path`` / ``level`` /
+    ``parent_code`` / ``closing`` / ``side`` / ``summary`` / ``amount`` 等）永久钉在表格列中，
+    绝不因分页或筛选条件巧合而被提升消失导致列位漂移；
+  - 其余全表恒定的上下文元字段独立写在 ``const: ...`` 行，与 ``[表名 n=行数]`` 块头和
+    Markdown 管道表头 ``| col1 | col2 |`` / ``| --- | --- |`` 彻底分离；
 * **统一解包列式块**：自动识别 ``app/mcp/compress.py`` 的 ``full`` 与 ``columns`` 两档
   ``rows_compressed`` / ``periods_compressed`` / ``period_rows_compressed``，
-  去除空占位同名块，并在表头保留 ``counts`` 核对字段。
+  去除空占位同名块，并将行数守恒核对（``*_counts``）前置到返回体顶层；
+* **显式截断尾注**：凡发生 artifact 落盘、预览条数截断（如 ``global_search`` 的 ``*_total`` > 返回条数）
+  或分页 ``has_more=true``，均在返回体末尾显式输出 ``[truncated] ...`` 摘要。
 """
 from __future__ import annotations
 
 import json
 import logging
 import re
-from collections import Counter
-from typing import Any
+from typing import Any, Optional
 
 from mcp.types import CallToolResult, TextContent
 
@@ -34,12 +39,6 @@ log = logging.getLogger("cwq")
 
 #: 金额字符串（两位小数）：去 ``.00`` 尾零，保留精确字符表示避免浮点误差。
 _MONEY_RE = re.compile(r"^(-?\d+)\.(\d{2})$")
-
-#: 纯数字/金额字面量：绝不抽进 ``[dict]``，避免金额与数值被间接引用。
-_NUMERIC_STR_RE = re.compile(r"^-?\d+(?:\.\d+)?$")
-
-#: 形如 ``@0`` 的字典引用标记，用于避免与真实字面量撞车。
-_DICT_REF_RE = re.compile(r"^@\d+$")
 
 #: 不做金额尾零裁剪的字段名（编码、编号、文本、公式、核对差额等保持原样）。
 _NON_MONEY_KEYS = frozenset({
@@ -87,7 +86,7 @@ _KEEP_NULL_KEYS = frozenset({
     "has_vouchers",
 })
 
-#: 必须原样无损输出的自由多行文本字段（不替换换行与 ``|``，不参与字典压缩）。
+#: 必须原样无损输出的自由多行文本字段（不替换换行与 ``|``）。
 _VERBATIM_RAW_FIELDS = frozenset({
     "accounting_notes",
     "previous_notes",
@@ -110,6 +109,46 @@ _COLUMNAR_ALLOWED_KEYS = frozenset({
     "rows", "counts", "subject_meta", "zero_period_runs",
 })
 
+#: 永久钉在表格列中的核心标识、结构与业务数据列（绝不因巧合全行相等而被提升到 ``const:``，
+#: 彻底杜绝翻页或改过滤参数时列集合跳变、列位错位的问题）。
+_PINNED_TABLE_COLS = frozenset({
+    # 科目结构与余额核心列
+    "id", "subject_id", "code", "subject_code", "name", "subject_name",
+    "path", "subject_path", "level", "parent_code",
+    "closing", "closing_abs", "side", "opening", "opening_side",
+    "debit", "credit", "period_debit", "period_credit",
+    "ytd_debit", "ytd_credit",
+    # 凭证、明细账、资金流水核心数据列
+    "voucher_id", "voucher_no", "voucher_date", "period", "period_code",
+    "month", "tx_date", "summary", "summary_preview",
+    "direction", "amount", "book_balance", "aggregate_balance",
+    "filtered_balance", "total_debit", "total_credit",
+    "entry_count", "entries", "count",
+    # 检索、报表、提案核心数据列
+    "row_no", "col_no", "label", "right_label", "value", "formula",
+    "action", "before", "after", "impact", "status",
+    "invoice_id", "invoice_no", "total_incl_tax",
+    "matched_subjects", "matched_fields", "matched_amount",
+    "matched_entry_count", "matched_tokens",
+    "source_id", "kind", "has_statement",
+})
+
+#: ``find_subjects`` 表的固定核心列顺序（前部固定，可选余额列 ``closing`` / ``side`` 紧随其后，
+#: 非常量元属性列若出现则追加在末尾，绝不挤动前部列位）。
+_FIND_SUBJECTS_COL_ORDER: tuple[str, ...] = (
+    "book_id", "book_name", "id", "code", "name", "path",
+    "level", "parent_code", "closing", "side",
+)
+
+#: ``global_search`` 等接口的「总数键 ↔ 列表键」映射，用于在未触发 artifact 落盘时
+#: 也能在末尾输出醒目的 ``[truncated]`` 尾注。
+_COUNT_TRUNCATION_PAIRS: tuple[tuple[str, str], ...] = (
+    ("voucher_total", "vouchers"),
+    ("subject_total", "subjects"),
+    ("bank_total", "bank_hits"),
+    ("invoice_total", "invoices"),
+)
+
 #: 静态样板 notes 压缩规则：固定口径已在 INSTRUCTIONS 声明，返回体只留动态事实。
 #: 替换值为 ``None`` 表示当对应结构字段已存在时可整条省略。
 _STATIC_NOTE_RULES: tuple[tuple[re.Pattern[str], str | None], ...] = (
@@ -122,12 +161,6 @@ _STATIC_NOTE_RULES: tuple[tuple[re.Pattern[str], str | None], ...] = (
 _COLUMNAR_NOTE_RE = re.compile(
     r"^compress=(full|columns)：数据在 (?:rows_compressed|period_rows_compressed|periods_compressed)"
 )
-
-#: 字典抽取阈值：单条至少 12 字节、渲染出现至少 2 次、净节省超过 16 字节。
-_DICT_MIN_BYTES = 12
-_DICT_MIN_FREQ = 2
-_DICT_MIN_NET_SAVINGS = 16
-_DICT_SECTION_OVERHEAD = len("[dict]\n\n")
 
 
 def _fmt_scalar_str(value: str, *, key: str | None = None) -> str:
@@ -167,11 +200,9 @@ def _escape_pipe_cell(text: str) -> str:
     return text
 
 
-def _needs_kv_quoting(text: str, *, has_dict: bool = False) -> bool:
+def _needs_kv_quoting(text: str) -> bool:
     """判断 k=v 值是否需要 JSON 双引号以保证键值边界无歧义。"""
     if not text:
-        return True
-    if has_dict and _DICT_REF_RE.match(text):
         return True
     for ch in text:
         if ch in (' ', '\t', '\n', '\r', '=', '|', '"', ']'):
@@ -179,14 +210,12 @@ def _needs_kv_quoting(text: str, *, has_dict: bool = False) -> bool:
     return False
 
 
-def _needs_list_elem_quoting(text: str, *, has_dict: bool = False) -> bool:
+def _needs_list_elem_quoting(text: str) -> bool:
     """判断 ``[a,b]`` 列表元素是否需要 JSON 双引号。"""
     if not text:
         return True
-    if has_dict and _DICT_REF_RE.match(text):
-        return True
     for ch in text:
-        if ch in (',', ']', '[', '|', '\n', '\r', '"'):
+        if ch in (',', ']', '[', '|', '\\', '\n', '\r', '"'):
             return True
     return False
 
@@ -204,7 +233,6 @@ def _fmt_list_elem(
     elem: Any,
     *,
     key: str | None = None,
-    shared_dict: dict[str, int] | None = None,
     for_pipe_cell: bool = False,
 ) -> str:
     if elem is None:
@@ -214,10 +242,8 @@ def _fmt_list_elem(
     if isinstance(elem, (dict, list)):
         return _compact_json(elem, for_pipe_cell=for_pipe_cell)
     if isinstance(elem, str):
-        if shared_dict and elem in shared_dict:
-            return f"@{shared_dict[elem]}"
         s = _fmt_scalar_str(elem, key=key)
-        if _needs_list_elem_quoting(s, has_dict=bool(shared_dict)):
+        if _needs_list_elem_quoting(s):
             return _compact_json(s, for_pipe_cell=for_pipe_cell)
         return s
     return str(elem)
@@ -227,9 +253,8 @@ def _fmt_kv_value(
     value: Any,
     *,
     key: str | None = None,
-    shared_dict: dict[str, int] | None = None,
 ) -> str:
-    """格式化 ``k=v``（顶层头、块级 k=v、表头提升常量），保证边界无歧义。"""
+    """格式化 ``k=v``（顶层头、块级 k=v、``const:`` 行），保证边界无歧义。"""
     if value is None:
         return "null"
     if isinstance(value, bool):
@@ -242,13 +267,11 @@ def _fmt_kv_value(
         if any(isinstance(x, (dict, list)) for x in value):
             return _compact_json(value)
         return "[" + ",".join(
-            _fmt_list_elem(x, key=key, shared_dict=shared_dict) for x in value
+            _fmt_list_elem(x, key=key) for x in value
         ) + "]"
     if isinstance(value, str):
-        if shared_dict and value in shared_dict:
-            return f"@{shared_dict[value]}"
         s = _fmt_scalar_str(value, key=key)
-        if _needs_kv_quoting(s, has_dict=bool(shared_dict)):
+        if _needs_kv_quoting(s):
             return json.dumps(s, ensure_ascii=False)
         return s
     return str(value)
@@ -282,7 +305,7 @@ def _is_columnar_block(value: Any) -> bool:
 
 
 def _unpack_columnar_rows(block: dict[str, Any]) -> list[dict[str, Any]]:
-    """把列式压缩块里的 ``rows`` 解包回行列表，供统一管线表渲染。"""
+    """把列式压缩块里的 ``rows`` 解包回行列表，供统一 Markdown 管道表渲染。"""
     cols = block.get("rows") or {}
     if not isinstance(cols, dict) or not cols:
         return []
@@ -308,16 +331,20 @@ def _prune_obj(obj: Any) -> Any:
 
     保留：
     * ``_KEEP_NULL_KEYS`` 中的显式 ``None``（如 ``before=null`` / ``has_statement=null``）；
+    * 科目行中的 ``parent_code=None``（转为空串 ``""``，保证一级科目表也不丢失 ``parent_code`` 列）；
     * 非 ``_OMIT_EMPTY_LISTS`` 的空列表（区分「查过且为空」与「没有这项」）；
     * 原值即为空 dict 且不在 ``_OMIT_EMPTY_DICTS`` 中的字段（如 ``arguments={}``）；
-    * ``category_name`` 与 ``name``（不再把中文类别名与可读科目名当冗余删掉）。
+    * ``category_name`` 与 ``name``（保留中文类别名与可读科目名）。
     """
     if isinstance(obj, dict):
+        is_subject_row = ("code" in obj and "level" in obj)
         out: dict[str, Any] = {}
         for k, v in obj.items():
             if v is None:
                 if k in _KEEP_NULL_KEYS:
                     out[k] = None
+                elif k == "parent_code" and is_subject_row:
+                    out[k] = ""
                 continue
             if k in _DEFAULT_OMIT and type(v) is type(_DEFAULT_OMIT[k]) and v == _DEFAULT_OMIT[k]:
                 continue
@@ -357,17 +384,19 @@ def _compact_notes(
         text = item.strip()
         if not text:
             continue
-        # 列式块已由紧凑中间件解包为标准管线表，避免 note 仍教 agent 去读 rows_compressed
+        # 列式块已由紧凑中间件解包为标准 Markdown 管道表，避免 note 仍教 agent 去读 rows_compressed
         if has_unpacked and _COLUMNAR_NOTE_RE.search(text):
             extras: list[str] = []
+            if unpacked_columnar_info.get("has_counts"):
+                extras.append("行数核对见顶层 *_counts")
             if unpacked_columnar_info.get("has_subjects"):
                 extras.append("科目恒定属性在 *_subjects")
             if unpacked_columnar_info.get("has_zero_runs"):
                 extras.append("连续零发生期在 *_zero_runs")
-            if unpacked_columnar_info.get("has_counts"):
-                extras.append("行数核对在表头 total_rows/zero_months/check")
             if extras:
-                out.append("列式块已展开为紧凑表：" + "，".join(extras) + "。")
+                out.append("当前紧凑文本传输层已展开为统一表格（" + "，".join(extras) + "）。")
+            else:
+                out.append("当前紧凑文本传输层已展开为统一表格。")
             continue
 
         drop = False
@@ -384,19 +413,6 @@ def _compact_notes(
     return out
 
 
-def _is_dict_candidate(value: Any, *, key: str | None = None) -> bool:
-    """判断单个字符串是否适合进入 ``[dict]``。"""
-    if not isinstance(value, str):
-        return False
-    if key in _ALL_VERBATIM_FIELDS:
-        return False
-    if "\n" in value or "\r" in value:
-        return False
-    if _NUMERIC_STR_RE.match(value):
-        return False
-    return len(value.encode("utf-8")) >= _DICT_MIN_BYTES
-
-
 def _row_identifier_attr(row: dict[str, Any], index: int) -> str:
     """为表格中抽出的逐行原始块生成稳定行标识（如 ``id=2`` 或 ``book_id=2``）。"""
     for id_key in ("id", "book_id", "voucher_id", "subject_id", "source_id"):
@@ -405,22 +421,45 @@ def _row_identifier_attr(row: dict[str, Any], index: int) -> str:
     return f"row={index}"
 
 
+def _is_pinned_col(col: str, *, caliber: str, table_name: str) -> bool:
+    """判断一列是否应永久钉在表格列中（不被提升到 ``const:``）。"""
+    # find_subjects 中的 direction 是科目类别自然方向，属于可提升的元属性；
+    # 其余表格（分录/明细账/核对组）中的 direction 是业务借贷/收支方向，必须钉在列中。
+    if caliber == "subject" and table_name == "items":
+        if col == "direction":
+            return False
+        if col in ("book_id", "book_name"):
+            return True
+    return col in _PINNED_TABLE_COLS
+
+
+def _order_active_cols(
+    cols: list[str],
+    *,
+    caliber: str,
+    table_name: str,
+) -> list[str]:
+    """按工具稳定列序重排活动列，防止不同页/参数下核心列位漂移。"""
+    if caliber == "subject" and table_name == "items":
+        col_set = set(cols)
+        ordered = [c for c in _FIND_SUBJECTS_COL_ORDER if c in col_set]
+        seen = set(ordered)
+        ordered.extend(c for c in cols if c not in seen)
+        return ordered
+    return cols
+
+
 def _prepare_table_plan(
     name: str,
     rows: list[dict[str, Any]],
     *,
+    caliber: str = "",
     drop_opening_if_chained: Any = None,
-    extra_meta: list[str] | None = None,
 ) -> dict[str, Any]:
-    """预先分析表结构（列集、主从嵌套、常量提升、原始文本抽出、可推导 opening 省略）。
-
-    在建共享字典前完成规划，使字典频次统计 100% 匹配真实渲染出现次数，
-    杜绝「行内计 3 次、提升到块头只剩 1 次」导致的负收益字典。
-    """
+    """预先分析表结构（列集、主从嵌套、非核心常量提升、原始文本抽出、可推导 opening 省略）。"""
     plan: dict[str, Any] = {
         "name": name,
         "rows": rows,
-        "extra_meta": list(extra_meta or []),
         "kind": "empty",
         "extracted_raw": [],
     }
@@ -462,17 +501,15 @@ def _prepare_table_plan(
     ]
     if nested_cols:
         parent_cols = [c for c in cols if c not in nested_cols]
-        # 为每个同名子表计算全表统一列集与全表一致常量列，防止不同父行子表列漂移。
+        # 为每个同名子表计算全表统一列集与非核心恒定列，防止不同父行子表列漂移。
         sub_specs: dict[str, dict[str, Any]] = {}
         for nc in nested_cols:
             all_sub_rows: list[dict[str, Any]] = []
-            nonempty_groups = 0
             u_cols: list[str] = []
             u_seen: set[str] = set()
             for r in rows:
                 sub = r.get(nc)
                 if isinstance(sub, list) and sub and isinstance(sub[0], dict):
-                    nonempty_groups += 1
                     for sr in sub:
                         if isinstance(sr, dict):
                             all_sub_rows.append(sr)
@@ -480,13 +517,13 @@ def _prepare_table_plan(
                                 if sk not in u_seen:
                                     u_seen.add(sk)
                                     u_cols.append(sk)
-            # 只有跨全部父行子表都恒定的标量列才统一提升，确保所有同名子表列集 100% 一致
             sub_hoisted: list[tuple[str, Any]] = []
             sub_active_cols: list[str] = []
             for sc in u_cols:
                 if (
                     len(all_sub_rows) >= 2
                     and sc not in _ALL_VERBATIM_FIELDS
+                    and not _is_pinned_col(sc, caliber=caliber, table_name=nc)
                     and all(sc in sr for sr in all_sub_rows)
                 ):
                     first = all_sub_rows[0][sc]
@@ -500,7 +537,6 @@ def _prepare_table_plan(
             sub_specs[nc] = {
                 "hoisted": sub_hoisted,
                 "active_cols": sub_active_cols,
-                "nonempty_groups": nonempty_groups,
             }
 
         plan["kind"] = "master_detail"
@@ -509,11 +545,15 @@ def _prepare_table_plan(
         plan["sub_specs"] = sub_specs
         return plan
 
-    # 平表：常量列提升（标量或统一空列表，且至少 2 行才有提升收益）
+    # 平表：仅提升非核心常量元列（标量或统一空列表，且至少 2 行才有提升收益）
     hoisted: list[tuple[str, Any]] = []
     active_cols: list[str] = []
     for c in cols:
-        if len(rows) >= 2 and all(c in r for r in rows):
+        if (
+            len(rows) >= 2
+            and not _is_pinned_col(c, caliber=caliber, table_name=name)
+            and all(c in r for r in rows)
+        ):
             first = rows[0][c]
             if (
                 (not isinstance(first, (list, dict)) or first == [])
@@ -538,91 +578,21 @@ def _prepare_table_plan(
     ):
         active_cols.remove("opening")
 
+    active_cols = _order_active_cols(active_cols, caliber=caliber, table_name=name)
+
     plan["kind"] = "flat"
     plan["hoisted"] = hoisted
     plan["active_cols"] = active_cols
     return plan
 
 
-def _collect_rendered_string_freqs(plans: list[dict[str, Any]]) -> Counter[str]:
-    """按规划后的真实渲染出现次数统计候选字典字符串频次。"""
-    freq: Counter[str] = Counter()
-
-    def _count_val(val: Any, *, key: str, times: int = 1) -> None:
-        if _is_dict_candidate(val, key=key):
-            freq[val] += times
-        elif isinstance(val, list) and val and not any(isinstance(x, (dict, list)) for x in val):
-            for elem in val:
-                if _is_dict_candidate(elem, key=key):
-                    freq[elem] += times
-
-    for plan in plans:
-        kind = plan["kind"]
-        if kind == "flat":
-            for c, first in plan["hoisted"]:
-                _count_val(first, key=c, times=1)
-            active_cols = plan["active_cols"]
-            for r in plan["rows"]:
-                for c in active_cols:
-                    if c in r:
-                        _count_val(r[c], key=c, times=1)
-        elif kind == "master_detail":
-            parent_cols = plan["parent_cols"]
-            nested_cols = plan["nested_cols"]
-            sub_specs = plan["sub_specs"]
-            for nc in nested_cols:
-                spec = sub_specs[nc]
-                groups = spec["nonempty_groups"]
-                if groups > 0:
-                    for sc, first in spec["hoisted"]:
-                        _count_val(first, key=sc, times=groups)
-            for r in plan["rows"]:
-                for c in parent_cols:
-                    if c in r:
-                        _count_val(r[c], key=c, times=1)
-                for nc in nested_cols:
-                    sub = r.get(nc)
-                    if isinstance(sub, list) and sub and isinstance(sub[0], dict):
-                        s_active = sub_specs[nc]["active_cols"]
-                        for sr in sub:
-                            for sc in s_active:
-                                if sc in sr:
-                                    _count_val(sr[sc], key=sc, times=1)
-                    elif isinstance(sub, list) and sub:
-                        _count_val(sub, key=nc, times=1)
-    return freq
-
-
-def _build_shared_dict(plans: list[dict[str, Any]]) -> dict[str, int]:
-    """按严格净收益构建响应级共享字符串字典（总收益必须超过字典块开销）。"""
-    freq = _collect_rendered_string_freqs(plans)
-    mapping: dict[str, int] = {}
-    total_net_save = 0
-    for text, count in freq.most_common():
-        if count < _DICT_MIN_FREQ:
-            continue
-        idx = len(mapping)
-        ref_len = len(f"@{idx}")
-        byte_len = len(text.encode("utf-8"))
-        # 字典声明行开销：f"@{idx}={text}\n" = ref_len + 1 + byte_len + 1
-        # 引用替换开销：count * ref_len
-        net_save = count * (byte_len - ref_len) - (byte_len + ref_len + 2)
-        if net_save > _DICT_MIN_NET_SAVINGS:
-            mapping[text] = idx
-            total_net_save += net_save
-    if not mapping or total_net_save <= _DICT_SECTION_OVERHEAD:
-        return {}
-    return mapping
-
-
 def _format_cell(
     value: Any,
     *,
     key: str | None,
-    shared_dict: dict[str, int],
     key_present: bool = True,
 ) -> str:
-    """把单元格值编码为无损紧凑文本，命中字典则替换为 ``@下标``。"""
+    """把单元格值编码为无损紧凑原文（不做 ``@n`` 别名替换）。"""
     if not key_present:
         return ""
     if value is None:
@@ -630,11 +600,7 @@ def _format_cell(
     if isinstance(value, bool):
         return "true" if value else "false"
     if isinstance(value, str):
-        if shared_dict and value in shared_dict:
-            return f"@{shared_dict[value]}"
         s = _fmt_scalar_str(value, key=key)
-        if shared_dict and _DICT_REF_RE.match(s):
-            return _compact_json(s, for_pipe_cell=True)
         return _escape_pipe_cell(s)
     if isinstance(value, dict):
         return _compact_json(value, for_pipe_cell=True)
@@ -644,55 +610,62 @@ def _format_cell(
         if any(isinstance(x, (dict, list)) for x in value):
             return _compact_json(value, for_pipe_cell=True)
         return "[" + ",".join(
-            _fmt_list_elem(x, key=key, shared_dict=shared_dict, for_pipe_cell=True)
+            _fmt_list_elem(x, key=key, for_pipe_cell=True)
             for x in value
         ) + "]"
     return str(value)
 
 
-def _render_planned_table(
-    plan: dict[str, Any],
-    *,
-    shared_dict: dict[str, int],
-) -> list[str]:
-    """将预规划好的表格渲染为文本行（含表下抽出的原始文本块）。"""
+def _md_row(cells: list[str], *, prefix: str = "") -> str:
+    """渲染单行 Markdown 管道表行：``| c1 | c2 |``。"""
+    return f"{prefix}| " + " | ".join(cells) + " |"
+
+
+def _md_sep(col_count: int, *, prefix: str = "") -> str:
+    """渲染 Markdown 管道表分隔行：``| --- | --- |``。"""
+    return f"{prefix}| " + " | ".join("---" for _ in range(col_count)) + " |"
+
+
+def _render_planned_table(plan: dict[str, Any]) -> list[str]:
+    """将预规划好的表格渲染为结构分离的 Markdown 管道表（含表下抽出的原始文本块）。"""
     name = plan["name"]
     rows = plan["rows"]
-    extra_meta = plan["extra_meta"]
     kind = plan["kind"]
     lines: list[str] = []
 
     if kind == "empty":
-        meta = " ".join([f"n=0", *extra_meta])
-        lines.append(f"[{name} {meta}]")
+        lines.append(f"[{name} n=0]")
     elif kind == "flat":
-        hoisted_strs = [
-            f"{c}={_fmt_kv_value(val, key=c, shared_dict=shared_dict)}"
-            for c, val in plan["hoisted"]
-        ]
-        meta = " ".join([f"n={len(rows)}", *extra_meta, *hoisted_strs])
+        lines.append(f"[{name} n={len(rows)}]")
+        if plan["hoisted"]:
+            hoisted_strs = [
+                f"{c}={_fmt_kv_value(val, key=c)}"
+                for c, val in plan["hoisted"]
+            ]
+            lines.append("const: " + " ".join(hoisted_strs))
         active_cols = plan["active_cols"]
-        if not active_cols:
-            lines.append(f"[{name} {meta}]")
-        else:
-            lines.append(f"[{name} {meta}] " + "|".join(active_cols))
+        if active_cols:
+            lines.append(_md_row(active_cols))
+            lines.append(_md_sep(len(active_cols)))
             for r in rows:
-                lines.append("|".join(
-                    _format_cell(r.get(c), key=c, shared_dict=shared_dict, key_present=(c in r))
+                lines.append(_md_row([
+                    _format_cell(r.get(c), key=c, key_present=(c in r))
                     for c in active_cols
-                ))
+                ]))
     elif kind == "master_detail":
         parent_cols = plan["parent_cols"]
         nested_cols = plan["nested_cols"]
         sub_specs = plan["sub_specs"]
-        meta = " ".join([f"n={len(rows)}", *extra_meta])
-        lines.append(f"[{name} {meta}] > " + "|".join(parent_cols))
+        lines.append(f"[{name} n={len(rows)}]")
+        if parent_cols:
+            lines.append(_md_row(parent_cols))
+            lines.append(_md_sep(len(parent_cols)))
         for r in rows:
             p_vals = [
-                _format_cell(r.get(c), key=c, shared_dict=shared_dict, key_present=(c in r))
+                _format_cell(r.get(c), key=c, key_present=(c in r))
                 for c in parent_cols
             ]
-            lines.append("> " + "|".join(p_vals))
+            lines.append(_md_row(p_vals, prefix="> "))
             for nc in nested_cols:
                 sub = r.get(nc)
                 if isinstance(sub, list):
@@ -700,27 +673,27 @@ def _render_planned_table(
                         lines.append(f"  [{nc} n=0]")
                     elif isinstance(sub[0], dict):
                         spec = sub_specs[nc]
-                        s_hoisted = [
-                            f"{sc}={_fmt_kv_value(sv, key=sc, shared_dict=shared_dict)}"
-                            for sc, sv in spec["hoisted"]
-                        ]
-                        s_meta = " ".join([f"n={len(sub)}", *s_hoisted])
+                        lines.append(f"  [{nc} n={len(sub)}]")
+                        if spec["hoisted"]:
+                            s_hoisted = [
+                                f"{sc}={_fmt_kv_value(sv, key=sc)}"
+                                for sc, sv in spec["hoisted"]
+                            ]
+                            lines.append("  const: " + " ".join(s_hoisted))
                         s_active = spec["active_cols"]
-                        if not s_active:
-                            lines.append(f"  [{nc} {s_meta}]")
-                        else:
-                            lines.append(f"  [{nc} {s_meta}] " + "|".join(s_active))
+                        if s_active:
+                            lines.append(_md_row(s_active, prefix="  "))
+                            lines.append(_md_sep(len(s_active), prefix="  "))
                             for sr in sub:
-                                lines.append("  " + "|".join(
+                                lines.append(_md_row([
                                     _format_cell(
-                                        sr.get(sc), key=sc, shared_dict=shared_dict,
-                                        key_present=(sc in sr),
+                                        sr.get(sc), key=sc, key_present=(sc in sr),
                                     )
                                     for sc in s_active
-                                ))
+                                ], prefix="  "))
                     else:
                         lines.append(
-                            f"  {nc}: " + _fmt_kv_value(sub, key=nc, shared_dict=shared_dict)
+                            f"  {nc}: " + _fmt_kv_value(sub, key=nc)
                         )
 
     if plan["extracted_raw"]:
@@ -734,7 +707,7 @@ def _render_planned_table(
 
 
 def _columnar_count_meta(counts: Any) -> list[str]:
-    """提取列式块 ``counts`` 核对字段写入表头（保留 total_rows / zero_months / subjects / check）。"""
+    """提取列式块 ``counts`` 核对字段（保留 total_rows / zero_months / subjects / check）。"""
     if not isinstance(counts, dict):
         return []
     meta: list[str] = []
@@ -742,6 +715,66 @@ def _columnar_count_meta(counts: Any) -> list[str]:
         if key in counts and counts[key] is not None:
             meta.append(f"{key}={_fmt_kv_value(counts[key], key=key)}")
     return meta
+
+
+def _build_truncated_footer(
+    payload: dict[str, Any],
+    plans: list[dict[str, Any]],
+) -> Optional[str]:
+    """在返回体末尾生成醒目的 ``[truncated]`` 标记（覆盖 artifact 落盘、预览条数截断与分页）。"""
+    artifact = payload.get("artifact")
+    paging = payload.get("paging")
+    if isinstance(artifact, dict) and artifact.get("url"):
+        cuts = artifact.get("truncated") or []
+        cut_parts = [
+            f"showing {c.get('returned', 0)} of {c.get('total', 0)} {c.get('field', 'items')}"
+            for c in cuts
+            if isinstance(c, dict)
+        ]
+        summary = ", ".join(cut_parts) if cut_parts else "response spilled to artifact"
+        meta_bits: list[str] = []
+        if artifact.get("expires_at"):
+            meta_bits.append(f"expires_at={artifact['expires_at']}")
+        if artifact.get("bytes") is not None:
+            meta_bits.append(f"bytes={artifact['bytes']}")
+        meta_suffix = f" ({', '.join(meta_bits)})" if meta_bits else ""
+        tail = f"[truncated] {summary}; full data: {artifact['url']}{meta_suffix}"
+        if isinstance(paging, dict) and paging.get("has_more") is True:
+            page_num = int(paging.get("page") or payload.get("page") or 1)
+            tail += f"; has_more=true (request page={page_num + 1} for next page)"
+        return tail
+
+    # global_search 等多维预览的计数截断（如 voucher_total=105 但 vouchers 只返回 50 条）
+    count_parts: list[str] = []
+    for total_key, list_key in _COUNT_TRUNCATION_PAIRS:
+        total_n = payload.get(total_key)
+        rows_val = payload.get(list_key)
+        if isinstance(total_n, int) and isinstance(rows_val, list) and total_n > len(rows_val):
+            count_parts.append(f"showing {len(rows_val)} of {total_n} {list_key}")
+    if count_parts:
+        return (
+            "[truncated] " + ", ".join(count_parts)
+            + " (narrow filters or use specialized tools with pagination to fetch remaining records)"
+        )
+
+    # 分页仍有后续页
+    if isinstance(paging, dict) and paging.get("has_more") is True:
+        page_num = int(paging.get("page") or payload.get("page") or 1)
+        returned = paging.get("returned")
+        total_n = payload.get("total")
+        primary_name = "rows"
+        for candidate in ("items", "rows", "links", "sources"):
+            if any(p["name"] == candidate for p in plans):
+                primary_name = candidate
+                break
+        if isinstance(returned, int) and isinstance(total_n, int) and total_n > returned:
+            return (
+                f"[truncated] page {page_num} showing {returned} of {total_n} {primary_name} "
+                f"(has_more=true; request page={page_num + 1} for next page)"
+            )
+        return f"[truncated] page {page_num} has_more=true (request page={page_num + 1} for next page)"
+
+    return None
 
 
 def _render_error(payload: dict[str, Any]) -> str:
@@ -763,12 +796,14 @@ def _render_error(payload: dict[str, Any]) -> str:
 
 
 def render_compact(payload: dict[str, Any]) -> str:
-    """将任意 MCP 工具出参 dict 无损渲染为方案 B 紧凑文本。"""
+    """将任意 MCP 工具出参 dict 无损渲染为高可读性紧凑文本。"""
     if not isinstance(payload, dict):
         return _fmt_kv_value(payload)
 
     if payload.get("caliber") == "error" or payload.get("error"):
         return _render_error(payload)
+
+    caliber = str(payload.get("caliber") or "")
 
     # 先识别并记录顶层列式块与 TSV 表，防止 _prune_obj 误删空的 rows={} 或造成同名双块
     raw_columnar: dict[str, dict[str, Any]] = {}
@@ -799,9 +834,10 @@ def render_compact(payload: dict[str, Any]) -> str:
     cov = data.get("coverage")
     has_unposted_cov = isinstance(cov, dict) and bool(cov.get("unposted_vouchers"))
 
-    # 解包列式块并记录其附加信息（供 notes 同步改写）
-    unpacked_tables: list[tuple[str, list[dict[str, Any]], list[str]]] = []
+    # 解包列式块，并将行数守恒核对（*_counts）前置到顶层块
+    unpacked_tables: list[tuple[str, list[dict[str, Any]]]] = []
     unpacked_columnar_info: dict[str, bool] = {}
+    columnar_count_kvs: list[str] = []
     for ck, cv in raw_columnar.items():
         base_name = ck.removesuffix("_compressed")
         unpacked_rows = _prune_obj(_unpack_columnar_rows(cv))
@@ -809,7 +845,8 @@ def render_compact(payload: dict[str, Any]) -> str:
         unpacked_columnar_info["unpacked"] = True
         if count_meta:
             unpacked_columnar_info["has_counts"] = True
-        unpacked_tables.append((base_name, unpacked_rows, count_meta))
+            columnar_count_kvs.append(f"{base_name}_counts: " + " ".join(count_meta))
+        unpacked_tables.append((base_name, unpacked_rows))
 
         smeta = cv.get("subject_meta")
         if isinstance(smeta, dict) and smeta:
@@ -820,12 +857,12 @@ def render_compact(payload: dict[str, Any]) -> str:
             ])
             if meta_rows:
                 unpacked_columnar_info["has_subjects"] = True
-                unpacked_tables.append((f"{base_name}_subjects", meta_rows, []))
+                unpacked_tables.append((f"{base_name}_subjects", meta_rows))
 
         zruns = cv.get("zero_period_runs")
         if isinstance(zruns, list) and zruns:
             unpacked_columnar_info["has_zero_runs"] = True
-            unpacked_tables.append((f"{base_name}_zero_runs", _prune_obj(zruns), []))
+            unpacked_tables.append((f"{base_name}_zero_runs", _prune_obj(zruns)))
 
     # 静态样板 notes 压缩与列式说明对齐
     if isinstance(data.get("notes"), list):
@@ -848,7 +885,7 @@ def render_compact(payload: dict[str, Any]) -> str:
                 main_list = data[key]
                 break
         if main_list is None:
-            for ut_name, ut_rows, _ in unpacked_tables:
+            for ut_name, ut_rows in unpacked_tables:
                 if ut_name == "rows":
                     main_list = ut_rows
                     break
@@ -859,7 +896,7 @@ def render_compact(payload: dict[str, Any]) -> str:
     header_scalars: list[str] = []
     block_kvs: list[str] = []
     raw_blocks: list[str] = []
-    table_specs: list[tuple[str, list[dict[str, Any]], list[str]]] = []
+    table_specs: list[tuple[str, list[dict[str, Any]]]] = []
 
     summary_obj = data.get("summary")
     summary_open = summary_obj.get("opening") if isinstance(summary_obj, dict) else None
@@ -874,13 +911,16 @@ def render_compact(payload: dict[str, Any]) -> str:
             continue
 
         if isinstance(v, list) and (not v or isinstance(v[0], dict)):
-            table_specs.append((k, v, []))
+            table_specs.append((k, v))
         elif isinstance(v, dict):
             if not v:
                 header_scalars.append(f"{k}={{}}")
                 continue
             sub_kv: list[str] = []
             for sk, sv in v.items():
+                if k == "artifact" and sk == "truncated":
+                    # artifact 截断详情已在末尾 [truncated] 醒目汇总，不再渲染冗余中段表
+                    continue
                 if sk in _ALL_VERBATIM_FIELDS and isinstance(sv, str):
                     if sv:
                         rkind = "tsv" if sk in _TSV_RAW_FIELDS else "raw"
@@ -888,7 +928,7 @@ def render_compact(payload: dict[str, Any]) -> str:
                     else:
                         sub_kv.append(f"{sk}=\"\"")
                 elif isinstance(sv, list) and sv and isinstance(sv[0], dict):
-                    table_specs.append((f"{k}.{sk}", sv, []))
+                    table_specs.append((f"{k}.{sk}", sv))
                 else:
                     sub_kv.append(f"{sk}={_fmt_kv_value(sv, key=sk)}")
             if sub_kv:
@@ -901,19 +941,18 @@ def render_compact(payload: dict[str, Any]) -> str:
         else:
             header_scalars.append(f"{k}={_fmt_kv_value(v, key=k)}")
 
+    block_kvs.extend(columnar_count_kvs)
     table_specs.extend(unpacked_tables)
 
     plans = [
         _prepare_table_plan(
             tname,
             trows,
+            caliber=caliber,
             drop_opening_if_chained=(summary_open if tname in ("periods", "period_rows") else None),
-            extra_meta=tmeta,
         )
-        for tname, trows, tmeta in table_specs
+        for tname, trows in table_specs
     ]
-
-    shared_dict = _build_shared_dict(plans)
 
     sections: list[str] = []
     if header_scalars:
@@ -923,15 +962,13 @@ def render_compact(payload: dict[str, Any]) -> str:
     if raw_blocks:
         sections.extend(raw_blocks)
 
-    if shared_dict:
-        dict_lines = ["[dict]"] + [
-            f"@{idx}={text}" for text, idx in shared_dict.items()
-        ]
-        sections.append("\n".join(dict_lines))
-
     for plan in plans:
-        tlines = _render_planned_table(plan, shared_dict=shared_dict)
+        tlines = _render_planned_table(plan)
         sections.append("\n".join(tlines))
+
+    truncated_footer = _build_truncated_footer(payload, plans)
+    if truncated_footer:
+        sections.append(truncated_footer)
 
     return "\n\n".join(sections)
 
@@ -960,7 +997,7 @@ def apply_compact_response(
     *,
     omit_structured: bool = False,
 ) -> Any:
-    """在 ``AcctMCPServer.call_tool`` 出口把工具返回值替换为方案 B 紧凑文本。
+    """在 ``AcctMCPServer.call_tool`` 出口把工具返回值替换为高可读性紧凑文本。
 
     兼容 MCP Python SDK 的两种返回形态：
     * ``CallToolResult`` 实例；
