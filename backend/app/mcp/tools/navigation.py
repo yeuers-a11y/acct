@@ -60,7 +60,6 @@ from app.mcp.schemas import (
 )
 from app.mcp.tools.base import (
     BookId,
-    IncludeUnpostedNoCoverage,
     LooseText,
     Page,
     PageSize,
@@ -124,27 +123,23 @@ def _normalize_direction(value: Optional[str]) -> Optional[str]:
 
 # --------------------------------------------------------------------- 计数
 
-def _voucher_counts(db, book_id: int, periods: list) -> tuple[dict, dict]:
-    """每个期间的凭证数与已记账数（按期间 id 索引）。
+def _voucher_counts(db, book_id: int, periods: list) -> dict[int, int]:
+    """每个期间的凭证总数（按期间 id 索引）。
 
-    一条按 ``period_id + status`` 分组的聚合，避免逐期各查两次。
-    统计口径与凭证列表一致：不按来源或结转标记排除。
+    统计口径与凭证列表一致：不按记账状态、来源或结转标记排除。
     """
     totals: dict[int, int] = {}
-    posted: dict[int, int] = {}
     period_ids = [p.id for p in periods]
     if not period_ids:
-        return totals, posted
+        return totals
     rows = db.execute(
-        select(Voucher.period_id, Voucher.status, func.count(Voucher.id))
+        select(Voucher.period_id, func.count(Voucher.id))
         .where(Voucher.book_id == book_id, Voucher.period_id.in_(period_ids))
-        .group_by(Voucher.period_id, Voucher.status)
+        .group_by(Voucher.period_id)
     ).all()
-    for period_id, status, count in rows:
-        totals[period_id] = totals.get(period_id, 0) + int(count)
-        if status == "POSTED":
-            posted[period_id] = int(count)
-    return totals, posted
+    for period_id, count in rows:
+        totals[period_id] = int(count)
+    return totals
 
 
 def _carry_forward_period_ids(
@@ -174,12 +169,7 @@ def _carry_forward_period_ids(
 
 
 def _carry_forward_voucher_counts(db, book_id: int, periods: list) -> dict[int, int]:
-    """每个期间的**损益结转凭证张数**（按期间 id 索引）。
-
-    **为什么要张数，而不是「有没有」。** 实测「优雅」那本账 2026 年 48 张
-    未记账凭证里，14 张是「期间损益结转」—— 报「还差 48 张要过账」把工作量
-    虚高了一倍多，而真正要人工复核的业务凭证只有 34 张。
-    """
+    """每个期间的**损益结转凭证张数**（按期间 id 索引）。"""
     from sqlalchemy import select
 
     from app.accounting.organize import carry_forward_clause
@@ -205,15 +195,11 @@ def _carry_forward_voucher_counts(db, book_id: int, periods: list) -> dict[int, 
     return {int(pid): int(n) for pid, n in db.execute(stmt).all()}
 
 
-def _posting_progress(db, book_id: int, *, periods: list,
-                      year_progress: dict[int, dict],
-                      subject_counts: dict[int, int]) -> dict[str, Any]:
-    """这个账套「记到哪一步」的进度视图（一次给全，别让调用方三处拼）。"""
+def _posting_progress(db, book_id: int, *, periods: list) -> dict[str, Any]:
+    """这个账套「结账与录单到哪一步」的进度视图（一次给全，别让调用方三处拼）。"""
     ordered = sorted(periods, key=lambda p: p.ord)
     closed_count = sum(1 for p in ordered if p.locked)
     # **连续未结账**：从最近一期已结账期间之后一路数到现在。
-    # 优雅那本账 2025-07 ~ 2026-12 连续 18 期没封账，这个事实从任何单个
-    # 字段都读不出来，只能自己一期期数。
     streak = 0
     since = None
     for p in reversed(ordered):
@@ -223,38 +209,21 @@ def _posting_progress(db, book_id: int, *, periods: list,
         since = p
     code_of = {p.id: p.code for p in ordered}
 
-    def _last_voucher(status: Optional[str]):
-        stmt = select(Voucher.voucher_date, Voucher.period_id).where(
-            Voucher.book_id == book_id)
-        if status is not None:
-            stmt = stmt.where(Voucher.status == status)
-        row = db.execute(
-            stmt.order_by(Voucher.voucher_date.desc(), Voucher.id.desc()).limit(1)
-        ).first()
-        if row is None:
-            return None, None
-        return row[0], code_of.get(row[1])
+    row = db.execute(
+        select(Voucher.voucher_date, Voucher.period_id)
+        .where(Voucher.book_id == book_id)
+        .order_by(Voucher.voucher_date.desc(), Voucher.id.desc())
+        .limit(1)
+    ).first()
+    any_date = row[0] if row is not None else None
+    any_period = code_of.get(row[1]) if row is not None else None
 
-    posted_date, posted_period = _last_voucher("POSTED")
-    any_date, any_period = _last_voucher(None)
-
-    unposted_total = sum(int((row or {}).get("unposted_vouchers") or 0)
-                          for row in year_progress.values())
-    by_year = []
-    for year in sorted(year_progress):
-        row = dict(year_progress[year])
-        row["subject_count"] = subject_counts.get(year, 0)
-        by_year.append(row)
     return {
-        "unposted_vouchers": unposted_total,
-        "unposted_by_year": by_year,
         "periods_total": len(ordered),
         "periods_closed": closed_count,
         "periods_open": len(ordered) - closed_count,
         "unclosed_streak": streak,
         "unclosed_since": since.code if since is not None else None,
-        "last_posted_date": posted_date.isoformat() if posted_date else None,
-        "last_posted_period": posted_period,
         "last_voucher_date": any_date.isoformat() if any_date else None,
         "last_voucher_period": any_period,
     }
@@ -307,10 +276,9 @@ def _year_progress(db, book_ids: list[int]) -> dict[int, list[dict]]:
         .order_by(Period.book_id, Period.year)
     ).all()
     counts = {
-        (book_id, year): (int(total or 0), int(posted or 0))
-        for book_id, year, total, posted in db.execute(
-            select(Voucher.book_id, Period.year, func.count(Voucher.id),
-                   func.count(Voucher.id).filter(Voucher.status == "POSTED"))
+        (book_id, year): int(total or 0)
+        for book_id, year, total in db.execute(
+            select(Voucher.book_id, Period.year, func.count(Voucher.id))
             .join(Period, Period.id == Voucher.period_id)
             .where(Voucher.book_id.in_(book_ids))
             .group_by(Voucher.book_id, Period.year)
@@ -318,14 +286,12 @@ def _year_progress(db, book_ids: list[int]) -> dict[int, list[dict]]:
     }
     progress: dict[int, list[dict]] = {}
     for book_id, year, total_p, closed_p in period_rows:
-        total_v, posted_v = counts.get((book_id, year), (0, 0))
+        total_v = counts.get((book_id, year), 0)
         progress.setdefault(book_id, []).append({
             "year": year,
             "total": int(total_p or 0),
             "closed": int(closed_p or 0),
             "vouchers": total_v,
-            "posted_vouchers": posted_v,
-            "unposted_vouchers": total_v - posted_v,
             "carried": int(closed_p or 0) >= int(total_p or 0),
             # **别名叫「全年都结账了」**：carried 这个名字会被读成「做没做
             # 损益结转」，而它算的是「这一年的期间有没有全部封账」——
@@ -424,14 +390,14 @@ _DESC_LIST_BOOKS = (
     "支持可选 keyword 按账套名/公司名/别名/口径备忘模糊筛选（空格多词 AND），"
     "以及 include_archived=false 只看未归档的活跃账套（默认 true 含归档，活跃账套排在前面）。"
     "years[] 里的 year 是会计年度、total 是该年的期间总数、closed 是已结账期数、"
-    "vouchers 是凭证数，posted_vouchers / unposted_vouchers 是真实记账进度，"
+    "vouchers 是凭证总数，"
     "carried（别名 year_fully_closed）表示该年是否已全部结完（**每一期都封账**）—— "
     "与期间级的 has_carry_forward「这一期有没有损益结转凭证」不是一回事，名字像、意思相反；"
     "init 用 subjects_ready / openings_ready 标识初始化完成状态。"
     "**账套多时先传 brief=true**：那时每项只给 id / name / company_name / aliases / "
     "accounting_notes / role / archived / start_year / "
     "latest_year / current_year / year_count / current_year_progress（years[] 与 init 为空，"
-    "但**当前年度的记账进度仍带着**），返回体小一个量级 —— "
+    "但**当前年度的结账进度仍带着**），返回体小一个量级 —— "
     "全量清单在 25 本账时能到 76 KB，会被截断。"
     "**账套名 name 可能带序号前缀**（如「6、优雅」），干净的公司名在 company_name —— "
     "按口语定位用 keyword 模糊匹配更稳，别按 name 精确匹配。"
@@ -439,15 +405,16 @@ _DESC_LIST_BOOKS = (
 )
 
 _DESC_LIST_PERIODS = (
-    "列出账套的**全部会计期间**（code 形如 2026-01），带每期的凭证数、"
-    "已记账数与结账状态（locked）。已结账的期间照读不误。"
-    "期间按账套内连续序号 ord 排序；vouchers 是该期凭证总数、posted 是其中"
-    "已记账的、unposted = vouchers - posted。"
+    "列出账套的**全部会计期间**（code 形如 2026-01），带每期的凭证总数与结账状态（locked）。"
+    "已结账的期间照读不误。"
+    "期间按账套内连续序号 ord 排序；vouchers 是该期凭证总数。"
     "locked=true 表示该期已结账（封账后不能再写凭证，但账照读不误）。"
     "has_carry_forward=true 表示该期有损益结转凭证 —— 它把损益余额搬到"
     "「本年利润」，聚合收入/费用时通常要排除（多个工具的金额口径都受它影响）；"
-    "**carry_forward_vouchers 是这些结转凭证的张数** —— 结转凭证不是业务单据，"
-    "「还差多少张要过账」用它从 vouchers 里扣掉，才是真正要人工复核的工作量。**「这一期记完了吗」不能只看凭证数**：发票没转、银行流水没关联凭证，账上就是没记。每期还有 `pending_invoices`（该期待转凭证的发票数）与 `unmatched_transactions`（该期银行流水里没关联凭证的笔数）；`statement_coverage` 是银行侧对账单覆盖到哪天。**返回体形状（键名以这里为准）**：期间清单在 `items[]`，每项主键 `id` 是期间 id。"
+    "carry_forward_vouchers 是这些结转凭证的张数。**「这一期录完了吗」不能只看凭证数**："
+    "发票没转、银行流水没关联凭证，账上就是没录。每期还有 `pending_invoices`（该期待转凭证的发票数）与 "
+    "`unmatched_transactions`（该期银行流水里没关联凭证的笔数）；`statement_coverage` 是银行侧对账单覆盖到哪天。"
+    "**返回体形状（键名以这里为准）**：期间清单在 `items[]`，每项主键 `id` 是期间 id。"
 )
 
 _DESC_FIND_SUBJECTS = (
@@ -461,9 +428,8 @@ _DESC_FIND_SUBJECTS = (
     "传了 period_code 且未传 year 时，取那个期间所在年度。"
     "同一编码在不同年度是两个科目、两个 id，跨年请显式指定 year；跨年调 get_account_ledger_line 等工具时请优先传稳定不变的 `code`（`subject_code`），不要拿跨年的 `id` 混用。"
     "传 include_balance=true 时会顺带计算并返回每个命中科目的最新期末余额与借贷方向"
-    "（`closing` 为非负绝对值，方向见 `side`；走账簿引擎同一口径，且只计算本页返回的科目，不会为整张科目表算余额；"
-    "回答「张三还欠多少钱」一次搞定）。**余额默认含未记账凭证**（与 ledger_balance "
-    "的默认口径一致）；传 include_unposted=false 才只算已记账。"
+    "（`closing` 为非负绝对值，方向见 `side`；走账簿引擎统一口径，且只计算本页返回的科目，不会为整张科目表算余额；"
+    "回答「张三还欠多少钱」一次搞定）。"
     "结果强制分页，page_size 上限 200。**返回体形状（键名以这里为准）**：命中的科目在 `items[]`，每项主键 `id` 是科目 id（**年度专属**，同一编码跨年是两个 id）；`subject_id` 是同一个值的别名，两个字段都在，取哪个都行；紧凑表格列序固定为 `id | code | name | path | level | parent_code`（带余额时末尾追加 `closing | side`）。"
 )
 
@@ -473,12 +439,11 @@ _DESC_ACCOUNTING_CONTEXT = (
     "账套口径备忘（accounting_notes），以及这个账套有哪些年度的科目表。"
     "current_period 是当前在记的那一期（账上一张凭证都没有时取最后一个期间 ——"
     "「还没有凭证」不等于「没有当前期」）；latest_closed_period 是最近一期已"
-    "结账的期间，还没结过账时为 null。years[] 里 posted_vouchers / "
-    "unposted_vouchers 给出记账进度：unposted_vouchers > 0 ⇒ 这一年的账还没记完。"
-    "**posting_progress 是「记到哪一步了」的进度视图**（直接读它，不必再去 list_periods 逐期数）："
-    "还欠多少张未记账凭证、还有多少期没结账、**连续未结账多少期**（unclosed_streak / unclosed_since）、"
-    "以及账记到哪天了（last_posted_date 是最后一张**已记账**凭证的日期，last_voucher_date 是最后一张凭证"
-    "（含未记账）的日期 —— 「今年每个月多少」答到哪个月，看它比看日历准）。"
+    "结账的期间，还没结过账时为 null。"
+    "**posting_progress 是「结账与录单到哪一步了」的进度视图**（直接读它，不必再去 list_periods 逐期数）："
+    "还有多少期没结账、**连续未结账多少期**（unclosed_streak / unclosed_since）、"
+    "以及最后一张凭证日期（last_voucher_date / last_voucher_period —— "
+    "「今年每个月多少」答到哪个月，看它比看日历准）。"
     "templates 按「用户模板优先」排序：builtin=false 的是账套自定义模板，"
     "调用 render_report 时优先传它的 template_id，不要只凭内置 template_code 猜。**返回体形状（键名以这里为准）**：年度进度在 `years[]`、现金类科目在 `cash_subjects[]`、报表模板在 `templates[]`（每项主键 `id` 是模板 id）。"
 )
@@ -648,13 +613,12 @@ def list_periods(
     periods = all_periods(db, book_id)
     if year is not None:
         periods = [p for p in periods if p.year == int(year)]
-    totals, posted = _voucher_counts(db, book_id, periods)
+    totals = _voucher_counts(db, book_id, periods)
     carry_counts = _carry_forward_voucher_counts(db, book_id, periods)
     pending_inv, unmatched_tx, statement_cover = _pending_counts(db, book.id, periods)
     items = []
     for period in periods:
-        item = period_dict(period, vouchers=totals.get(period.id, 0),
-                           posted=posted.get(period.id, 0))
+        item = period_dict(period, vouchers=totals.get(period.id, 0))
         cf_count = carry_counts.get(period.id, 0)
         item["has_carry_forward"] = cf_count > 0
         item["carry_forward_vouchers"] = cf_count
@@ -687,7 +651,6 @@ def _attach_subject_balances(
     window: list[Subject],
     *,
     period_code: Optional[str],
-    include_unposted: bool,
 ) -> None:
     """按 (book_id, year) 批量用 LedgerEngine 挂载最新期末余额（同一口径，不逐行重算）。
 
@@ -755,7 +718,7 @@ def _attach_subject_balances(
                 period = cur
             else:
                 period = year_periods[-1]
-        eng = LedgerEngine.for_ledger(db, bid, include_unposted)
+        eng = LedgerEngine.for_ledger(db, bid, True)
         figures = eng.compute([window[idx].id for idx in idxs], period.ord)
         for i in idxs:
             s = window[i]
@@ -812,11 +775,10 @@ def find_subjects(
     include_archived: Annotated[bool, Field(
         description="跨账套模式（未传 book_id）下是否包含已归档账套；默认 false")] = False,
     include_balance: Annotated[bool, Field(
-        description="是否顺带计算每个命中科目的最新期末余额（balance_period / closing / side，含未记账口径）；默认 false")] = False,
+        description="是否顺带计算每个命中科目的最新期末余额（balance_period / closing / side）；默认 false")] = False,
     period_code: Annotated[Optional[str], Field(
         description="会计期间，格式 YYYY-MM；**仅单账套模式（传了 book_id）可用**，"
                     "跨账套模式传它会直接报错")] = None,
-    include_unposted: IncludeUnpostedNoCoverage = True,
     page: Page = 1,
     page_size: PageSize = None,
 ) -> FindSubjectsResult:
@@ -1001,7 +963,7 @@ def find_subjects(
 
         if include_balance and items:
             _attach_subject_balances(
-                db, items, window, period_code=None, include_unposted=include_unposted)
+                db, items, window, period_code=None)
 
         # **命中科目的账套分布** —— 跨账套查科目时，命中动辄几百上千条
         # （实测「云座2号」641 条），只看总数不知道该去哪本账；
@@ -1043,8 +1005,7 @@ def find_subjects(
                          + " + ".join(c.label for c in kw_clauses) + "。")
         if include_balance:
             notes.append(
-                "已附带各科目最新期间的期末余额（balance_period / closing / side，按账簿引擎口径；"
-                + ("含未记账凭证）。" if include_unposted else "仅含已记账凭证）。")
+                "已附带各科目最新期间的期末余额（balance_period / closing / side，按账簿引擎统一口径）。"
             )
         if dropped_kw_tokens:
             notes.append(
@@ -1099,7 +1060,7 @@ def find_subjects(
     ]
     if include_balance and items:
         _attach_subject_balances(
-            db, items, window, period_code=period_code, include_unposted=include_unposted)
+            db, items, window, period_code=period_code)
     tc.count(total)
 
     # 年度（``year`` 字段）、命中总数与分页（``paging`` 块）、父级优先排序
@@ -1115,9 +1076,6 @@ def find_subjects(
         notes.append(
             f"keyword 超过单次上限 8 个词元，以下 {len(dropped_kw_tokens)} 个词未参与筛选："
             f"{'、'.join(dropped_kw_tokens)}。")
-    if include_balance:
-        notes.append("附带余额" + ("含未记账凭证。" if include_unposted
-                                  else "仅含已记账凭证。"))
     # **同一关键词在各年度的命中分布。** 科目表每个会计年度各有一份，同一个科目
     # **可能已经改名**（旧的「应付账款装修押金」在新年份叫「应付账款押金」）。
     # 当年度命中很少、别的年度命中很多时，只回当年度的结果会让调用方以为
@@ -1224,8 +1182,7 @@ def accounting_context(ctx: Context, book_id: BookId) -> AccountingContextResult
     # 数据对不上。
     for year in sorted(years):
         row = dict(progress.get(year) or {
-            "year": year, "total": 0, "closed": 0, "vouchers": 0,
-            "posted_vouchers": 0, "unposted_vouchers": 0, "carried": False,
+            "year": year, "total": 0, "closed": 0, "vouchers": 0, "carried": False,
         })
         row["subject_count"] = counts.get(year, 0)
         year_rows.append(row)
@@ -1274,8 +1231,6 @@ def accounting_context(ctx: Context, book_id: BookId) -> AccountingContextResult
     posting_out = _posting_progress(
         db, book_id,
         periods=all_periods_list,
-        year_progress={y: row for y, row in progress.items()},
-        subject_counts=counts,
     )
 
     # 字段含义写在工具说明里；notes 只放这次拿到的**账套口径备忘**（那是数据，

@@ -267,7 +267,7 @@ def test_audit_records_extended_args(db, book, make_voucher, client, auth, admin
     token = issue(client, auth, admin_user.id, name="审计参数测试")
     status, _ = http_call_tool(client, token, "monthly_detail", {
         "book_id": book.id, "period_code": "2026-03",
-        "code_prefix": "5602", "include_unposted": False,
+        "code_prefix": "5602", "exclude_carry_forward": False,
     })
     assert status == 200
 
@@ -278,4 +278,4 @@ def test_audit_records_extended_args(db, book, make_voucher, client, auth, admin
         ).order_by(AuditLog.id.desc()).limit(1))
     assert row is not None
     assert row.after["args"]["code_prefix"] == "5602"
-    assert row.after["args"]["include_unposted"] is False
+    assert row.after["args"]["exclude_carry_forward"] is False

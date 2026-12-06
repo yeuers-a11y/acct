@@ -128,18 +128,15 @@ def test_期间清单给出还没进账的来源与对账单覆盖(db, book, pri
 
 
 def test_报表给出口径标签(db, book, make_voucher, principal):
-    """含未记账的表是**草稿口径**，不能当定稿 —— 标签要写在返回体里。"""
+    """统一口径下报表纳入全部凭证，不再输出草稿/已记账 caliber_label 或 include_unposted 字段。"""
     make_voucher("2026-03-08", dr=[("1002", "3000.00", "收款")],
                  cr=[("5001", "3000.00", "收入")], posted=False)
-    draft = call_tool("render_report", principal, book_id=book.id,
+    report = call_tool("render_report", principal, book_id=book.id,
                        template_code="INCOME_SHEET", period_code="2026-03")
-    assert "草稿口径" in draft["caliber_label"], draft["caliber_label"]
-    assert draft["include_unposted"] is True
-
-    final = call_tool("render_report", principal, book_id=book.id,
-                      template_code="INCOME_SHEET", period_code="2026-03",
-                      include_unposted=False)
-    assert "已记账口径" in final["caliber_label"], final["caliber_label"]
+    assert "caliber_label" not in report
+    assert "include_unposted" not in report
+    assert report["coverage"]["vouchers"] == 1
+    assert not any("草稿口径" in n or "未记账" in n for n in report["notes"]), report["notes"]
 
 
 # --------------------------------------------------------------------- 3. 结转口径

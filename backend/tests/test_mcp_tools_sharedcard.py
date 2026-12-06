@@ -514,8 +514,8 @@ def test_reconciled只认有效的核对组(核对组素材, shared, client, aut
     flagged_entries = {row["id"]: row["reconciled"] for row in ledger["rows"]}
     assert all(flagged_entries[entry_id] is True for entry_id in case["entry_ids"]), flagged_entries
     assert sum(1 for value in flagged_entries.values() if value is True) == 2, flagged_entries
-    # **未记账的分录照样是 true** —— 核对与凭证记没记账是两件事。
-    assert all(row["posted"] is False for row in ledger["rows"]), ledger["rows"]
+    # 统一口径下账面行不再输出 posted / voucher_status
+    assert all("posted" not in row and "voucher_status" not in row for row in ledger["rows"]), ledger["rows"]
 
     # 3) 撤销之后回到 false。
     _json(client.delete(shared + f"/cards/{card_id}/reconciliations/{group['id']}", headers=auth))
@@ -598,9 +598,9 @@ def test_流水与凭证的关联按任一方向查都给回整组(核对组素�
     assert body["counts"]["bank_rows"] == 2, body["counts"]
     assert body["counts"]["vouchers"] == 2, body["counts"]
     assert body["counts"]["offset_links"] == 0, body["counts"]
-    # 金额是字符串；凭证没记账也得照样在关联里。
+    # 金额是字符串；凭证没记账也照样在关联里，且不再输出 posted / voucher_status。
     assert all(isinstance(row["amount"], str) for row in link["vouchers"]), link["vouchers"]
-    assert all(row["posted"] is False and row["voucher_status"] == "UNPOSTED"
+    assert all("posted" not in row and "voucher_status" not in row
                for row in link["vouchers"]), link["vouchers"]
 
     # 按**一笔流水**查：整组都给回来，不只那一条。

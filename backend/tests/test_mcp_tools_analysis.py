@@ -256,7 +256,7 @@ def test_同比_与上一年同期比(db, book, make_voucher, principal):
 
 
 def test_同比_收入单侧为零时只屏蔽该侧(db, book, make_voucher, principal):
-    """有未记账收入时，不应把已记账费用侧的同比一起丢掉。"""
+    """统一口径下未记账收入正常计入，收入与费用均按实际数计算同比。"""
     from app.accounting.periods import ensure_periods
     from app.accounting.years import copy_chart
 
@@ -269,16 +269,15 @@ def test_同比_收入单侧为零时只屏蔽该侧(db, book, make_voucher, pri
     db.commit()
     make_voucher("2027-06-10", dr=[("560207", "100.00", "费用")],
                  cr=[("1002", "100.00", "付款")], posted=True)
-    make_voucher("2027-06-11", dr=[("1002", "1000.00", "未记账收入")],
-                 cr=[("5001", "1000.00", "未记账收入")], posted=False)
+    make_voucher("2027-06-11", dr=[("1002", "1000.00", "收入")],
+                 cr=[("5001", "1000.00", "收入")], posted=False)
 
-    out = call_tool("income_expense_trend", principal, book_id=book.id, year=2027,
-                include_unposted=False)
+    out = call_tool("income_expense_trend", principal, book_id=book.id, year=2027)
 
-    assert out["coverage"]["excluded_unposted_vouchers"] == 1
-    assert out["yoy"]["income_change_pct"] is None
+    assert out["coverage"]["vouchers"] == 2
+    assert out["yoy"]["income_change_pct"] == "0.00"
     assert out["yoy"]["expense_change_pct"] == "25.00"
-    assert any("在同比区间内为 0" in n and "未记账" in n for n in out["notes"]), out["notes"]
+    assert not any("未记账" in n for n in out["notes"]), out["notes"]
 
 
 def test_类别过滤只统计指定类别(db, book, make_voucher, principal):
@@ -373,23 +372,14 @@ def test_内置报表都能渲染(db, book, make_voucher, principal):
 
 
 def test_报表覆盖度包含本年早期未记账凭证(db, book, make_voucher, principal):
-    """利润表本年累计依赖 1 月至本期，coverage 不能只看本期。"""
-    make_voucher("2026-01-15", dr=[("560207", "50.00", "未记账费用")],
+    """利润表本年累计依赖 1 月至本期，coverage 统计 1 月至本期全部凭证。"""
+    make_voucher("2026-01-15", dr=[("560207", "50.00", "费用")],
                  cr=[("1002", "50.00", "付款")], posted=False)
 
-    out = call_tool("render_report", principal, book_id=book.id,
-                    template_code="INCOME_SHEET", period_code="2026-03",
-                    include_unposted=False)
-
-    assert out["coverage"]["periods_total"] == 3
-    assert out["coverage"]["excluded_unposted_vouchers"] == 1
-    assert out["coverage"]["completeness"] == "PARTIAL"
-
-    # 默认口径含未记账：本年早期那张没记账的凭证也算进来了
     default = call_tool("render_report", principal, book_id=book.id,
                         template_code="INCOME_SHEET", period_code="2026-03")
-    assert default["coverage"]["unposted_vouchers"] == 1
-    assert default["coverage"]["excluded_unposted_vouchers"] == 0
+    assert default["coverage"]["periods_total"] == 3
+    assert default["coverage"]["vouchers"] == 1
     assert default["coverage"]["completeness"] == "FULL"
 
 

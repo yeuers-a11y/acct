@@ -126,13 +126,7 @@ def test_list_books_returns_authorized_book_with_year_progress(principal, book):
     assert row["years"] == [{
         "year": book.start_year, "total": 12, "closed": 0,
         "vouchers": 0, "carried": False,
-        # **别名**（真实使用第 4 轮）：carried 会被读成「做没做损益结转」，
-        # 而它算的是「这一年的期间有没有全部封账」—— 与期间级的
-        # has_carry_forward 正好是两件事。year_fully_closed 说得清。
         "year_fully_closed": False,
-        # **记账进度**（评估报告 P2）：哪些年一张凭证都没记，
-        # 「vouchers=0」看不出是「没记账」还是「真没业务」。
-        "posted_vouchers": 0, "unposted_vouchers": 0,
     }]
     # init 是「这个账套当前在记那一年」的初始化进度，原样带出来。
     assert row["init"]["year"] == book.start_year
@@ -176,7 +170,7 @@ def test_list_periods_lists_every_period(principal, book):
     # 字段口径写在工具说明里，notes 只留本次事实 —— 没有本次事实时它是空的，
     # 不必每次把这 12 期的字段含义再复述一遍。
     from app.mcp.tools.navigation import _DESC_LIST_PERIODS
-    assert "unposted = vouchers - posted" in _DESC_LIST_PERIODS
+    assert "vouchers 是该期凭证总数" in _DESC_LIST_PERIODS
     assert "has_carry_forward" in _DESC_LIST_PERIODS
     assert result["notes"] == []
     items = result["items"]
@@ -189,8 +183,7 @@ def test_list_periods_lists_every_period(principal, book):
     assert first["closed_at"] is None
     assert first["closed_by"] is None
     assert first["vouchers"] == 0
-    assert first["posted"] == 0
-    assert first["unposted"] == 0
+    assert "posted" not in first and "unposted" not in first
 
 
 def test_list_periods_counts_vouchers_and_posted(principal, book, make_voucher):
@@ -199,8 +192,7 @@ def test_list_periods_counts_vouchers_and_posted(principal, book, make_voucher):
     result = call_tool("list_periods", principal, book_id=book.id)
     row = next(p for p in result["items"] if p["code"] == f"{book.start_year}-05")
     assert row["vouchers"] == 1
-    assert row["posted"] == 0
-    assert row["unposted"] == 1
+    assert "posted" not in row and "unposted" not in row
 
 
 def test_list_periods_counts_vouchers_in_one_grouped_query(

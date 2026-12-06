@@ -8384,37 +8384,42 @@ id。撞外键时审计 INSERT 整条写不进去，**最该留痕的失败路�
 
 这一组是**业务口径**，不是实现细节：换一个人改这些工具，改出来的数必须一样。逐条记在这里，`tests/test_mcp_defect_remediation.py` 是它们的回归。
 
-##### 默认口径含未记账凭证
+##### MCP 统一纳入全部凭证（不区分已记账 / 未记账）
 
-取凭证金额的四个工具（`search_vouchers` / `ledger_balance` /
-`income_expense_trend` / `render_report`）默认**同时读已记账与未记账**凭证
-—— `include_unposted` 默认 `true`。
+**一条业务前提。** 在本系统里，凭证的「已记账 / 未记账」
+（`status=POSTED` / `UNPOSTED`）**只表示这张凭证有没有被锁定**（能不能直接
+改、删），**在财务口径上完全等价** —— 一笔该记的钱就是该记的钱，与它过没过账
+无关。所以「这个月电费付了吗」「这个科目现在余额多少」这类问题，答案里不该
+夹一个与金额无关的记账状态。
 
-**为什么。** 这些工具问的几乎都是**当期**：「这个月电费付了吗」「最近一笔
-租金是什么时候付出去的」「这个科目现在余额多少」。当期通常还没结账，
-**未记账凭证是常态** —— 会计已经把凭证录好，只是还没过账。默认只读已记账，
-agent 第一次调用拿到的就是**缺一半的事实**：得先发现不对，再补传
-`include_unposted=true` 重来一次 —— 白花一次调用，还容易把「缺一半」读成
-「没有」。**没记账不等于没发生。**
+**因此 MCP 侧统一纳入全部凭证。** 取凭证金额的四个工具（`search_vouchers` /
+`ledger_balance` / `income_expense_trend` / `render_report`）以及共享卡、账面线
+各工具，底层一律按「全部凭证」取数（`LedgerEngine.for_ledger/for_report` 的
+`include_unposted` 恒为 `True`），**不再提供按记账状态筛选的口径开关**：
+`include_unposted` / `posted` / `search_vouchers(status=…)` 全部从工具签名里
+去掉。旧的 `include_unposted` / `status` 也不在「已记账与未记账都读了」的意义上
+保留 —— `search_vouchers` 的 `status` 参数**整个没了**。
+
+**老客户端怎么办。** 协议层**不静默忽略**这类参数：传 `include_unposted` /
+`posted` / `search_vouchers(status=…)` 一律回 `bad_request`，并给出明确中文
+提示（`server.py::_REMOVED_CALIBER_HINTS`）——「财务口径已统一纳入全部凭证，
+不再区分已记账/未记账，请省略该参数」。静默忽略会让调用方以为筛过了，
+拿到的却是另一个口径的数，那是更难查的错。
+
+**`status` 字段留了一处，但含义换了。** `search_vouchers` 返回的凭证项仍带
+`status`，它现在的用途是**判断这张凭证能不能直接改 / 删**：`POSTED` = 已锁定
+（改删前要先走 `propose_accounting_changes` 的 `unpost_vouchers` 解锁），
+`UNPOSTED` = 未锁定（可直接改删）。它**不是**「这笔业务算不算发生」的标志，
+回答用户时不要再提「含未记账凭证」。
 
 **为什么这条改动是安全的。**
 
 * **已结账的期间不受影响**：结账会先把未记账凭证自动记账
-  （`accounting/periods.py`），那一段开关开不开结果一样；
+  （`accounting/periods.py`），前后结果一样；
 * **未记账凭证也借贷平衡**：数据库触发器 `fn_check_voucher_balance`
   兜着，所以含未记账的资产负债表不会因为「半张凭证」而算不平；
-* **未记账的凭证带着 `status` 标记返回**：agent 据它按「有凭证但还
-  没记账」的话术说给用户，不把草稿说成已经发生。
-
-要退回只看已记账，传 `include_unposted=false`。`search_vouchers` 的
-`status` **不传**时按 `include_unposted` 决定，**显式传了以显式值为准**
-（`status=POSTED` 只看已记账，`status=UNPOSTED` 只看未记账）。
-
-**含未记账的余额与报表是「预计口径」。** `ledger_balance` 的余额、`render_report`
-的表，只要含未记账，就多一句「这是记账后的预计余额 / 草稿口径的预计报表，
-不是已入账数 —— 那些凭证记上账（或被改、被删）后这个数会变」。同一份返回体里
-**每一句口径说明都必须按真正生效的过滤写**（`status_filter` / `coverage`），
-不能按入参写：显式 `status=POSTED` 时说「已记账与未记账都读了」就是撒谎。
+* **口径只有一条**：不存在「同一个问题有两种数」的组合，也就没有「这次取的是
+  哪个口径」这一层需要解释。
 
 **报表页那边不动，是决定不是遗漏。** 界面报表页、打印、Excel 导出、REST 报表
 接口（`api/ledger.py` / `api/reports.py` / `api/printing.py`）**仍然只看已记账**
@@ -8428,22 +8433,25 @@ agent 第一次调用拿到的就是**缺一半的事实**：得先发现不对�
 
 ##### 零值必须带覆盖度（`coverage`）
 
-一个工具返回「本期收入 0.00」时，调用方分不清三种情况：「真没这笔业务」/「有业务但没记账」/「口径把它排除了」。所以凡是有金额的工具，出参里都带一个 `coverage` 块：
+一个工具返回「本期收入 0.00」时，调用方分不清两种情况：「这个区间真没这笔
+业务」/「区间里有凭证但按当前科目 / 关键字没命中」。所以凡是有金额的工具，
+出参里都带一个 `coverage` 块：
 
 | 字段 | 含义 |
 |---|---|
-| `posting` | `POSTED_ONLY` / `POSTED_AND_UNPOSTED`（默认）/ `UNPOSTED_ONLY` |
-| `posted_vouchers` / `unposted_vouchers` | **纳入统计**的凭证张数（**按期间统计**，不随科目 / 关键字过滤收窄：默认口径下 `unposted_vouchers > 0` 说明这个区间里有草稿，但不一定都在本次结果里） |
-| `excluded_unposted_vouchers` | **因口径被排除**的未记账凭证张数（默认口径下恒为 0；>0 说明调用方显式要求了只看已记账） |
-| `excluded_posted_vouchers` | 只查未记账时，**因口径被排除**的已记账凭证张数 |
+| `vouchers` | 区间内的凭证总张数（**按期间统计**，不随科目 / 关键字过滤收窄） |
 | `periods_with_data` / `periods_total` | 有凭证的期间数 / 期间总数 |
-| `completeness` | `FULL` 没有因记账状态排除任何一边 / `PARTIAL` 有东西没算进来 / `NONE` 一张凭证都没有 |
+| `completeness` | `FULL` 区间内有凭证 / `NONE` 区间内一张凭证都没有 |
 
-**`completeness` 是「期间级」判据，不是「过滤后级」**：`NONE` = 区间内一张凭证都没有（不论记账状态）；`PARTIAL` = 有凭证但有任一侧被记账状态口径排除；`FULL` = 没有因记账状态排除任何一边 —— **默认口径下这不等于这些凭证都已入账**。`periods_with_data < periods_total` **不参与判定** —— 空月份不说明问题。
+**`completeness` 是「期间级」判据，不是「过滤后级」**：`NONE` = 区间内一张凭证
+都没有；`FULL` = 区间内有凭证。`periods_with_data < periods_total` **不参与判定**
+—— 空月份不说明问题。
 
-`coverage_note` 把这件事说成一句人话，四个工具共用：默认口径下 `unposted_vouchers > 0` 时返回「本次口径含未记账：这个区间（不随科目 / 关键字过滤收窄）里共有 N 张未记账凭证 —— 它们还没入账，记上账（或被改、被删）后相关的结果数**可能**变；本次按条件筛过的结果里不一定都含它们」。**措辞必须留这个「可能」**：张数是期间级的，按科目 / 关键字筛过之后，这 N 张可能一张都不在结果里 —— 写成「结果里的数会变」就是假话。只按日期的收窄是另一回事：`search_vouchers` 把 `date_from` / `date_to` 交给 `voucher_coverage`，日期范围内的张数是真的。
+`coverage_note` 把这件事说成一句人话，四个工具共用：**只在 `completeness=NONE`
+时说话** ——「本次统计的区间里一张凭证都没有 —— 这里的 0 是「没有业务」，不是
+「算错了」」。有数据时不赘述，避免稀释真正需要注意的那几句。
 
-`periods` 必须覆盖数字真正依赖的区间：`ledger_balance` 与资产负债表覆盖账套首期至本期；利润表覆盖本年 1 月至本期。只统计当前期会把早期未记账凭证藏掉，给出错误的 `FULL`。
+`periods` 必须覆盖数字真正依赖的区间：`ledger_balance` 与资产负债表覆盖账套首期至本期；利润表覆盖本年 1 月至本期。只统计当前期会把早期的凭证藏掉，给出错误的 `FULL`。
 
 **为什么是期间级**：跟着科目 / 摘要 / 金额过滤走，意味着每一层过滤都要复制一遍判定逻辑，少复制一层就是静默漂移。覆盖度回答的是「这个区间**有没有东西**」，这个问题本来就不该随过滤条件变化。
 
@@ -8507,7 +8515,15 @@ agent 第一次调用拿到的就是**缺一半的事实**：得先发现不对�
 
 ##### 同比在基期无数据时不给数字
 
-`income_expense_trend` 的 `yoy`：上一年没有损益发生额时不给同比；本年的收入或费用任一侧为 0，且**这一年还有未记账凭证**（判据是期间级的 `unposted_vouchers`，**不限于损益类** —— 所以 note 只敢说「账可能还没记完，损益也可能还没录全」，不敢断言那几张就是损益草稿）时，只屏蔽该侧同比，另一侧仍照常计算 —— 这时的「-100%」有可能是记账状态造成的假象，不是业务事实。判据不能只挂 `excluded_unposted_vouchers > 0`：默认口径下它**恒为 0**，整段保护会失效（「本年只录了一张未记账的资产负债表凭证、损益一张没录」就会裸给 -100%）。
+`income_expense_trend` 的 `yoy`：上一年没有损益发生额时不给同比；上一年收入或
+费用基数为负（红字 / 冲销）时，该侧也不给同比（同比百分比对负基数没有可解释
+的意义），另一侧仍照常计算。
+
+**不再因为「记账状态」屏蔽某一侧同比。** 以前这里有一段保护：本年收入为 0 而
+这一年还有未记账凭证时，把收入同比整个屏蔽掉（免得把「还没记账」说成「经营
+下滑」）。记账状态在财务口径上不构成理由 —— 未记账的凭证也是真实发生的
+损益，按「有没有过账」去怀疑一个 0 反而会把事实说成假象。基期没有损益发生额
+（`NONE`）仍然不给同比，因为那时分母根本不存在。
 
 ##### 报表模板与科目表不匹配，给一条提示
 
@@ -8515,7 +8531,16 @@ agent 第一次调用拿到的就是**缺一半的事实**：得先发现不对�
 
 ##### 记账进度要能一眼看出来
 
-「哪些年没记账」是最关键、也最难自己拼出来的信息。`accounting_context` 与 `list_books` 的年度行都带 `posted_vouchers` / `unposted_vouchers`；`unposted_vouchers > 0` ⇒ 这一年的账还没记完 —— 取数工具默认**已含**这些凭证（上面的默认口径），只有显式只看已记账时才缺这一部分。
+「这一年的账录到哪一步了」是最关键、也最难自己拼出来的信息。`accounting_context`
+的 `posting_progress` 块给的是**结账与录单进度**：期间总数 / 已结账 / 未结账、
+连续未结账期数与起始期、以及**最后一张凭证的日期与所属期间**
+（`last_voucher_date` / `last_voucher_period`）。「今年每个月卖了多少」答到哪个月，
+看它比看日历准 —— 日历是 12 月，账可能只录到 10 月。
+
+`list_books` 的年度行给 `vouchers`（该年凭证总数）、`total` / `closed`（期间总数
+与已结账数）与 `carried`（该年是否已全部结完）。**这里不再有
+`posted_vouchers` / `unposted_vouchers`** —— 记账状态不再是财务口径上的进度，
+问「记到哪一步了」看结账水位与最后一张凭证的日期即可。
 
 `find_subjects` 查空时给 `hint`：同样的关键字在**别的年度**科目表里存在 ⇒ 提示显式指定 `year`（漏传 `year` 与「这个科目不存在」在返回结果上长得一模一样）。
 
@@ -8750,6 +8775,53 @@ agent 一次提交十个动作时，**第一个错就停**意味着它得来回�
 是全集，和普通账号不是同一个事实。普通账号的回包因此少约 161 B，
 `test_list_books_returns_authorized_book_with_year_progress` 直接断言
 `notes == []`，查询专用账号那条例外由 `test_mcp_query_account` 守着。
+
+##### 2026-12-06：MCP 取消「已记账 / 未记账」口径，统一纳入全部凭证
+
+**一句话**：MCP 侧不再区分已记账与未记账，所有取数工具统一纳入全部凭证。
+
+**为什么这么改。** 在本系统里，凭证的「已记账 / 未记账」（`status=POSTED` /
+`UNPOSTED`）**只表示有没有被锁定**（能不能直接改、删），财务意义完全等价。
+继续把它当成一套财务口径，会在每一层制造解释成本与「静默少算」的风险：
+
+* 同一本账出现「两个数」（含草稿 / 只含已记账），调用方与用户各说各话；
+* `coverage` 要带 `posting` / `excluded_*` 一整套字段才能解释清楚，
+  agent 读回包后常常直接把 `PARTIAL` 当成「查询失败」；
+* 同比里那段「本年还有未记账凭证 ⇒ 屏蔽该侧同比」的保护，是**用记账状态
+  造出来的假象**去挡另一个假象 —— 真相是未记账凭证也是真实发生的损益。
+
+**改了什么。**
+
+* 工具签名去掉 `include_unposted` / `posted`；`search_vouchers` 的 `status`
+  参数整个去掉。底层一律 `LedgerEngine.for_ledger/for_report(..., True)`。
+* `coverage` 收敛成三个字段：`vouchers`（区间内凭证总张数）、`periods_with_data`
+  / `periods_total`、`completeness`（`FULL` 有凭证 / `NONE` 一张都没有）。
+  `posting` / `posted_vouchers` / `unposted_vouchers` / `excluded_*` 全部删掉，
+  `PARTIAL` 这一档不再存在（没有「因口径被排除」这回事了）。
+* 出参里删掉随口径而存在的字段：`caliber_label`、`incomplete_periods`、
+  `comparable_period`、`PeriodRow.posted/unposted`、`TrendIncompletePeriod`、
+  共享卡账面行与关联行上的 `posted` / `voucher_status`、`FundLineRow`
+  的 `matched_voucher_status`、`MonthlyDetailRow.status`、
+  `GlobalVoucherHit.status`。
+* `PostingProgress` 从「记账进度」改成「结账与录单进度」：删掉
+  `unposted_vouchers` / `unposted_by_year` / `last_posted_date` /
+  `last_posted_period`，保留结账水位与 `last_voucher_date` /
+  `last_voucher_period`。`YearProgress` 删掉 `posted_vouchers` /
+  `unposted_vouchers`，保留 `vouchers` / `total` / `closed` / `carried`。
+* `search_vouchers` 的凭证项**保留** `status`，但含义换了：它回答的是
+  「这张凭证能不能直接改 / 删」（`POSTED` = 已锁定，改删前先
+  `unpost_vouchers` 解锁），不再是「这笔业务算不算发生」。
+* 老参数**不静默忽略**：传 `include_unposted` / `posted` /
+  `search_vouchers(status=…)` 一律回 `bad_request` 并给中文提示
+  （`server.py::_REMOVED_CALIBER_HINTS`）—— 静默忽略会让调用方以为筛过了。
+* `server.INSTRUCTIONS` 同步改写：口径表、回答口径的清单、紧凑响应格式说明
+  （`coverage.posting` 一行删掉）、`POSTED` 一词的两义说明。
+* 底层引擎（`LedgerEngine`）与 REST / 界面那一侧**一个字没动** —— 界面报表页、
+  打印、Excel 导出、REST 报表接口仍然只看已记账（2026-11-16 用户拍板先不动）。
+
+**收益。** MCP 的工具面小了一大截（`Coverage` 少 4 个字段、多个出参模型少若干
+字段、`INSTRUCTIONS` 少掉整段记账状态的话术），agent 要理解的口径从「三选一
+的记账状态 + 覆盖度 + 口径标签」变成「一条：全部凭证」。
 
 ---
 

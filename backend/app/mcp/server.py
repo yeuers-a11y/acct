@@ -64,8 +64,7 @@ INSTRUCTIONS = """\
   现金类科目。对方现金类 ⇒ 钱付了；负债类 ⇒ 只计提没付；损益类多半是内部
   抵消、权益类多半是结转本年利润 —— 这两类只动账面、不动钱。`false` 不等于
   没付，判据与例外见 `search_vouchers` 的描述。付款金额按整张凭证里该科目的
-  分录合计，只取其中一条会差一个数量级。凭证 `status=UNPOSTED` ⇒ 有凭证但
-  没记账；一条都没有 ⇒ 这个期间没有记录；
+  分录合计，只取其中一条会差一个数量级；一条都没有 ⇒ 这个期间没有记录；
 * 资金卡（普通账套银行账户按单成员卡处理，跨账套卡按共享卡处理）的银行资金线
   与账面资金线（`list_fund_sources` / `get_fund_line` /
   `get_shared_card_ledger_line` / `get_account_ledger_line`），以及共享卡上
@@ -114,8 +113,8 @@ agent 能选的：
 * 拿到 `status=PENDING`：业务数据一个数都没变。把 `review_url` 给用户，
   说「已生成待审核方案，账务数据尚未修改」。
 
-`propose_voucher_changes` 确认后保存的是未记账凭证 —— 不等于已记账，
-也不会触发任何付款。
+`propose_voucher_changes` 确认后保存的凭证默认为未锁定状态（可继续修改或删除；
+如需防改删可再执行记账），且不会触发任何实际资金付款。
 
 网络中断或结果不明时用同一个 `idempotency_key` 重试：拿到的是同一张提案／
 同一份回执，不会落两次；换键会被当成另一批业务，真的会落两次。反过来，
@@ -157,14 +156,11 @@ agent 能选的：
 * 金额单位是元，两位小数，以字符串承载（避免浮点误差），并带
   `currency: "CNY"`。
 * 负数是红字（冲销），不是负数金额。
-* 默认已记账与未记账都读（`status="POSTED"` 与 `status="UNPOSTED"`）。
-  当期通常还没结账，未记账凭证是常态 —— 一次调用就该拿到完整事实，
-  不必先拿一个缺一半的口径、发现不对再补传参数重来一次。要只看已记账
-  传 `include_unposted=false`。逐笔返回的凭证（`search_vouchers` 的
-  `items[]`）与共享卡 / 普通账户的账面行带 `status="UNPOSTED"` /
-  `posted=false`；余额、趋势、报表是聚合结果，不逐格标账状态 ——
-  那里看 `coverage`。所涉数据含未记账时，回答用户要说清「有凭证，但还没记账」。
-  已结账的期间没有未记账凭证（结账会先把它们记上），两种口径在那里无差别。
+* 不区分已记账/未记账财务口径：本系统中凭证的「已记账（`POSTED`）/ 未记账（`UNPOSTED`）」
+  仅表示凭证是否已锁定（不可直接修改或删除），在财务意义上完全等价。所有查询、余额、明细、
+  趋势、报表与对账工具均统一纳入全部凭证，不再提供 `include_unposted` / `status` / `posted`
+  口径筛选，回答用户财务问题时也不要区分或提醒「含未记账凭证」。仅 `search_vouchers` 返回的
+  凭证项保留 `status` 字段，用于在修改或删除凭证前判断是否需要先反记账解锁。
 * 损益类取数用报表口径（排除结转凭证），余额类用账簿口径（含结转）。
   两个口径的差额恰是结转凭证金额，返回体的 `notes[]` 会写明差多少。
 * 「今年」指这个账套当前在记的那一个会计年度，不是服务器日历年。
@@ -183,8 +179,7 @@ agent 能选的：
 | `get_shared_card_voucher_links` | `month`（`YYYY-MM`，按流水月份筛） | 无 |
 
 传错参数名会直接返回 `bad_request` 并提示正确参数名，不再静默忽略（例如给共享卡传
-`period_code` 会提示改用 `month`，给共享卡传 `include_unposted` 会明确拒绝——共享卡
-账面线恒含未记账，行上 `posted=false` 自行判断）。
+`period_code` 会提示改用 `month`）。
 
 ## 看到 0 之前，先看 `coverage`
 
@@ -195,19 +190,11 @@ agent 能选的：
 
 | 字段 | 含义 |
 |---|---|
-| `posting` | 本次取数的记账口径（`POSTED_ONLY` / `POSTED_AND_UNPOSTED` / `UNPOSTED_ONLY`；默认 `POSTED_AND_UNPOSTED`） |
-| `posted_vouchers` / `unposted_vouchers` | 区间内已记账 / 未记账的凭证张数（按期间统计，不随科目 / 关键字过滤收窄：默认口径下 `unposted_vouchers > 0` 说明这个区间里有草稿，但不一定都在本次结果里） |
-| `excluded_unposted_vouchers` | 因口径被排除的未记账凭证张数（默认口径下恒为 0；>0 说明这次显式要求了只看已记账） |
-| `excluded_posted_vouchers` | 只查未记账时，因口径被排除的已记账凭证张数 |
-| `completeness` | `FULL`（没有因记账状态排除任何一边 —— 默认口径下不等于这些凭证都已入账）/ `PARTIAL`（有凭证但任一侧被记账状态口径排除）/ `NONE`（区间内一张凭证都没有） |
+| `vouchers` | 区间内的凭证总张数（按期间统计，不随科目 / 关键字过滤收窄） |
+| `periods_with_data` / `periods_total` | 有凭证的期间数 / 区间内期间总数 |
+| `completeness` | `FULL`（区间内有凭证）/ `NONE`（区间内一张凭证都没有） |
 
-`completeness` 为 `NONE` 时的 0 是「这个区间没有业务」，不是「算错了」；
-为 `PARTIAL` 时说明有一边的凭证没算进来 —— 缺的是未记账还是已记账，看
-`excluded_unposted_vouchers` / `excluded_posted_vouchers` 哪一个是正的：
-显式只看已记账（`include_unposted=false` 或 `status=POSTED`）缺的是还没记账的
-那部分；显式只看未记账（`status=UNPOSTED`）缺的是已记账的那部分。
-同比（`yoy`）在收入或费用某一侧为 0、且这一年还有未记账凭证（或有被排除的
-一侧）时只屏蔽该侧，而不是给它一个由记账状态造出来的 `-100%`；另一侧仍按实际数计算。
+`completeness` 为 `NONE` 时的 0 是「这个区间没有业务」，不是「算错了」。
 
 ## 回答用户时：口径要用大白话讲
 
@@ -218,19 +205,11 @@ agent 能选的：
 内容。不要在回复中提到字段名、状态值、id 等内部参数。
 
 口径与限制仅在必要时补一句：结合本次结果里的 `notes[]` 和 `coverage` 判断，
-仅当所问结果本身不完整、被截断，或该数字本身含未记账凭证/存在影响结论的口径差异时，
-才用大白话补一句提醒；其他情况一律不补（例如区间内有未记账凭证但所查科目/记录
-本身不含未记账，或同科目下还有其他租户/主体的余额，都不要提）。需要提醒时按下面口径说：
+仅当所问结果本身不完整、被截断，或存在影响结论的口径差异（如结转、跨账套、共户拆分）时，
+才用大白话补一句提醒；其他情况一律不补（已记账与未记账在财务口径上完全等价，不要因此补提醒）。需要提醒时按下面口径说：
 
-* 有未记账凭证被排除且影响该数字：说「还有 N 张凭证没记账，下面的数暂时不完整」，
-  不要只说 `PARTIAL` 或 `excluded_unposted_vouchers`。
-* 所问数字本身含未记账凭证（或聚合结果无法排除未记账影响）：补一句「含未记账凭证」
-  或「这个区间里有 N 张凭证还没记账，可能影响该数字」—— 别把没记账的数说成「已经
-  入账」，也别因为没记账就把它整个丢掉；若已核实所查科目/记录本身不含未记账，不必提。
 * 区间没有凭证：说「这个期间没有查到凭证」，不要把它扩大成「从来没发生过」。
-* 没找到已记账的付款：说「没找到已经记账的付款记录」，不要断言「没付过」。
 * 只有计提、没有现金类对方科目：说「记了应付，还没有查到钱付出去」。
-* 有凭证但尚未记账：说「有凭证，但还没记账，暂时不能按已记账的付款算」。
 * 报表数与余额数因结转不同（且涉及对比或差异说明）：说明一个是报表展示口径、
   一个是账上余额口径，并点明差异来自结转；不要把差异直接说成错误。
 * 报表被质量闸拦下（`constraint_violation`）：用大白话说明差多少、缺哪几个科目
@@ -298,9 +277,9 @@ notes: ...
 * `search_vouchers` 默认一次只查一个会计年度：`date_from`/`date_to` 超出该年度
   窗口会回 `bad_request`，不会被悄悄夹窄成「0 条」（那会被读成「系统里没有
   数据」）；跨年传 `years=[2025,2026]` 或 `all_years=true`，或改用 `global_search`。
-* 每张凭证带 `version`（乐观锁）：改未记账凭证前先 `status=UNPOSTED` +
-  `include_entries=true` 查全，再把 `version` 原样带进 `expected_version`；
-  带旧值会被拒，不会按当前值重新解释。
+* 每张凭证带 `version`（乐观锁）：修改或删除凭证前先用 `include_entries=true` 查全，
+  若 `status=POSTED`（已锁定）需先走 `propose_accounting_changes` 的 `unpost_vouchers` 解锁，
+  再把 `version` 原样带进 `expected_version`；带旧值会被拒，不会按当前值重新解释。
 * `keyword` 只搜凭证文字，按科目名找用 `subject_keyword`，拿不准用 `any_keyword`；
   `min_amount`/`max_amount` 筛的是单条分录，按整张凭证合计反查用
   `voucher_total_min`/`voucher_total_max`。返回 0 条时先看 `hints[]`
@@ -309,9 +288,8 @@ notes: ...
   `search_vouchers` / `ledger_balance` 默认 false（含结转）—— 同一件事两种口径，
   统计损益时两者会差出一个结转金额。查损益科目请显式传
   `exclude_carry_forward=true`。
-* 「POSTED」有两个意思：凭证的 `status=POSTED` 是已记账；资金流水行上的
-  `status=POSTED`（`get_fund_line`）是这条流水已关联到某张凭证，
-  与凭证记没记账无关。两个词别混。
+* 「POSTED」在资金流水行（`get_fund_line`）上表示这条流水已关联到某张凭证；
+  在 `search_vouchers` 凭证项上表示该凭证已锁定（不可直接修改或删除）。
 * `render_report` 默认紧凑（只给有值的单元格，列名与列口径在顶层 `columns[]`
   声明一次）；质量闸不过就报错而不给数字（四种情形与 `allow_degraded`
   见工具描述）。资产负债表右半侧的行名在 `rows[].right_label`，列归属在
@@ -344,7 +322,7 @@ notes: ...
   没有对账单也列（`has_statement=false`）；共享卡只列「这本账是它的启用成员」的，
   命中后 `members` 完整列出全部启用成员（不裁剪）；
 * `get_fund_line` —— 银行侧，普通账户与跨账套共享卡统一入口，多份对账单重叠的
-  同一笔已经合并成一笔。`status=POSTED` 只说明流水已关联凭证，不代表凭证已记账；
+  同一笔已经合并成一笔。`status=POSTED` 说明流水已关联凭证；
   `row_status` 只筛 `rows` 与分页 `total`，不动 `summary`、`issues` 与余额
   （先合并来源、再筛选、最后分页）；`OPEN` 或无关联都不能证明账上没从别的入口制证；
 * `get_shared_card_ledger_line` —— 共享卡账面侧：各成员账套登记科目上的逐笔分录
@@ -354,7 +332,7 @@ notes: ...
   只给已经记下来的，不给候选；撤销撤的是整组，凭证一个都不动。字段、状态取值、
   容缺与合并规则见各工具描述。
 两种共享卡资金线的 `reconciled` 仅表示该笔当前进入有效人工核对组，
-不是余额相等或凭证已记账的标志；false 不证明历史上从未核对。
+不是余额相等的标志；false 不证明历史上从未核对。
 对账就是拿这两条线自己逐笔比：银行有账上没有、账上有银行没有、归属到哪本账。
 宿主不提供候选配对，也不替你算两侧差额 —— 那些是结论，不是事实；
 人已经确认并记下来的关联（`get_shared_card_voucher_links`）是事实，可以直接引用。
@@ -382,7 +360,7 @@ notes: ...
 * 所有表格单元格与元数据均直接输出原文（不使用 `@0` / `@1` 跨表别名替换业务文本）；
 * `[块名 raw] ... [/块名]` 与 `[块名 tsv] ... [/块名]` 内为未经任何转义的原始文本（如 `accounting_notes`、`previous_notes`、`table`、`period_table`），回写 `expected_previous` 或按制表符解析时按原文读取；
 * 列表单元格统一以 `[a,b]` 表示（空列表为 `[]`），嵌套对象/对象数组以标准紧凑 JSON（`{...}` / `[...]`）表示，具有独立业务语义的空值（如 `before=null`、`has_statement=null`、`voucher_id=null`）显式写 `null`；
-* 仅以下字段严格等于默认值时省略：`currency=CNY`、`excluded_unposted_vouchers=0`、`excluded_posted_vouchers=0`、`completeness=FULL`、`is_cash=false`、`bank_available=false`；其余字段（含 `posted` 与空列表）不按默认省略；
+* 仅以下字段严格等于默认值时省略：`currency=CNY`、`completeness=FULL`、`is_cash=false`、`bank_available=false`；其余字段（含空列表）不按默认省略；
 * `notes` 中的 `earliest→YYYY-MM` 表示 `from_period_code='earliest'` 已自动定位到账套首期 `YYYY-MM`；列式压缩块（`rows_compressed` / `periods_compressed` / `period_rows_compressed`）在默认紧凑文本传输层下三档（`none`/`columns`/`full`）均会自动展开为 `[rows]` / `[periods]` / `[period_rows]` 标准 Markdown 管道表，行数守恒核对字段（`total_rows` / `zero_months` / `subjects` / `check`）前置在顶层 `*_counts:` 行，附属表写作 `*_subjects` / `*_zero_runs`（仅 JSON 模式或 artifact JSON 文件保留列式结构）；
 * `periods` / `period_rows` 若省略 `opening` 列，首期期初取 `summary.opening`，后续各期期初等于上一期 `closing`；
 * 若结果被 artifact 截断、被预览上限截断（如 `global_search` 的 `voucher_total > len(vouchers)`）或仍有下一页（`has_more=true`），返回体末尾会显式输出 `[truncated] ...` 尾注（含已显示条数、总数及完整数据链接或下一页提示）。
@@ -393,7 +371,6 @@ notes: ...
 |---|---|---|---|
 | `direction` | `D`（借） / `C`（贷） | `DEBIT` / `CREDIT` | `DEBIT` / `CREDIT` |
 | 金额（`amount` / `closing` 等） | 省略小数尾零（`17000`、`10.5`、`0`；`profit_difference` 保持两位小数） | 两位小数字符串（`17000.00`） | 两位小数字符串（`numeric=true` 时为数字） |
-| `coverage.posting` | `ALL`（含未记账） / `POSTED_ONLY` / `UNPOSTED_ONLY` | 同左（顶层块） | `POSTED_AND_UNPOSTED` / `POSTED_ONLY` / `UNPOSTED_ONLY` |
 | 单元格转义 | `\` → `\\`，`|` → `\|`，换行 → `\n` | 制表符与换行替换为空格 | 标准 JSON 转义 |
 
 向用户转述金额时按两位小数呈现。
@@ -507,10 +484,22 @@ def _strip_schema_titles(schema: object) -> None:
                     _strip_schema_titles(item)
 
 
+_REMOVED_CALIBER_HINTS: dict[str, str] = {
+    "include_unposted": "财务口径已统一纳入全部凭证，不再区分已记账/未记账，请省略该参数",
+    "posted": "财务口径已统一纳入全部凭证，不再按记账状态筛选，请省略该参数",
+}
+
+
 def _unknown_args_message(tool_name: str, unknown: list[str],
                           allowed: set[str]) -> str:
     hints: list[str] = []
     for key in unknown:
+        if key in _REMOVED_CALIBER_HINTS:
+            hints.append(f"{key}（{_REMOVED_CALIBER_HINTS[key]}）")
+            continue
+        if key == "status" and tool_name == "search_vouchers":
+            hints.append("status（查询已统一纳入全部凭证，不再按已记账/未记账筛选，请省略该参数）")
+            continue
         candidates = [c for c in _PARAM_HINTS.get(key, ()) if c in allowed]
         if candidates:
             hints.append(f"{key}（可改用 {' / '.join(candidates)}）")

@@ -30,7 +30,7 @@ TREND_TOP_FIELDS = ("year", "series", "yoy", "yoy_basis", "coverage",
                     "carry_forward_excluded")
 REPORT_TOP_FIELDS = ("template", "period", "quality", "checks", "columns", "rows",
                      "carry_forward_excluded", "carry_forward_period_amount",
-                     "notices", "errors", "include_unposted", "coverage", "caliber")
+                     "notices", "errors", "coverage", "caliber")
 
 
 @pytest.fixture

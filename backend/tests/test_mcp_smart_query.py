@@ -166,7 +166,7 @@ def test_按凭证id反查同时报跨年与被筛掉两类命中(
     db.commit()
 
     miss = call_tool("search_vouchers", principal, book_id=book.id,
-                     year=2027, status="POSTED",
+                     year=2027, min_amount="9999.00",
                      voucher_ids=[v_26.id, easy.id])
     assert miss["total"] == 0, miss
     hints = " ".join(miss.get("hints") or [])
@@ -264,7 +264,7 @@ def test_search_vouchers_non_contiguous_years_and_validation(db, book, make_vouc
     assert res["years_searched"] == [2026, 2028]
     assert {i["voucher_id"] for i in res["items"]} == {v26.id, v28.id}
     assert v27.id not in {i["voucher_id"] for i in res["items"]}
-    assert res["coverage"]["posted_vouchers"] == 2
+    assert res["coverage"]["vouchers"] == 2
     assert {g["key"] for g in res["groups"]} == {"2026-06", "2028-06"}
 
     # 护栏：years=[]、years 与 year/all_years 互斥、非法年度

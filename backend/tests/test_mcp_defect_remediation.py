@@ -248,99 +248,63 @@ def test_认不出出参模型时错误回执也不退回旧形状():
 # ===================================================================== P0-3
 
 def test_收支趋势_默认含未记账凭证(db, book, make_voucher, principal):
-    """**默认就把未记账的算进来**：当期还没结账，未记账凭证是常态。
-
-    以前默认只读已记账，agent 第一次调用拿到的是「2026 年收入全 0」，
-    得再补传 ``include_unposted=true`` 重来一次 —— 白花一次调用。
-    """
+    """统一口径下所有凭证（无论是否锁定）均纳入收支趋势，不再区分已记账/未记账。"""
     make_voucher("2026-03-08", dr=[("1002", "20000.00", "收租")],
                  cr=[("5001", "20000.00", "租金收入")], posted=False)
 
     default = call_tool("income_expense_trend", principal, book_id=book.id,
                         year=2026)
     assert default["series"][2]["income"] == "20000.00"
-
-    posted_only = call_tool("income_expense_trend", principal, book_id=book.id,
-                            year=2026, include_unposted=False)
-    assert posted_only["series"][2]["income"] == "0.00"
+    assert default["coverage"]["vouchers"] == 1
+    assert default["coverage"]["completeness"] == "FULL"
 
 
 def test_收支趋势_零值带覆盖度说明(db, book, make_voucher, principal):
-    """零值必须说清「是没记账，还是真没有」。"""
+    """覆盖度给出区间总凭证张数，区分「有凭证」与「整年无凭证」。"""
     make_voucher("2026-03-08", dr=[("1002", "20000.00", "收租")],
                  cr=[("5001", "20000.00", "租金收入")], posted=False)
 
-    # 只看已记账时：那笔未记账的没算进来，零值不能当业务事实
-    out = call_tool("income_expense_trend", principal, book_id=book.id,
-                    year=2026, include_unposted=False)
-
-    coverage = out["coverage"]
-    assert coverage["posting"] == "POSTED_ONLY"
-    assert coverage["excluded_unposted_vouchers"] == 1
-    assert coverage["completeness"] == "PARTIAL"
-    assert any("没记账" in n or "未记账" in n for n in out["notes"]), out["notes"]
-
-    # 默认口径含未记账：同一笔数直接算进来了，覆盖度是完整的
     default = call_tool("income_expense_trend", principal, book_id=book.id,
                         year=2026)
-    assert default["coverage"]["posting"] == "POSTED_AND_UNPOSTED"
-    assert default["coverage"]["unposted_vouchers"] == 1
-    assert default["coverage"]["excluded_unposted_vouchers"] == 0
+    assert default["coverage"]["vouchers"] == 1
     assert default["coverage"]["completeness"] == "FULL"
+    assert "posting" not in default["coverage"]
+    assert "unposted_vouchers" not in default["coverage"]
+    assert "excluded_unposted_vouchers" not in default["coverage"]
 
 
 def test_收支趋势_本年未记账时不给假的同比(db, two_year_book, admin_user,
                                           principal):
-    """**P0-3**：本年一张都没记账时，「同比 -100%」是记账状态造成的假象。
-
-    它是整个 MCP 里最容易造成错误决策的单个返回值：读它的人会得出
-    「今年收入归零」这个结论，而真相是「今年还没记账」。
-
-    这条只在**只看已记账**的口径下成立（默认口径含未记账，那个假同比
-    就不存在了），所以显式传 ``include_unposted=False``。
-    """
+    """统一口径下未记账凭证与已记账凭证完全等价，正常参与同比计算。"""
     make = build_voucher_factory(db, two_year_book, admin_user)
-    # 2025 有已记账的损益
     make("2025-03-08", dr=[("1002", "100000.00", "2025 收租")],
          cr=[("5001", "100000.00", "2025 租金收入")], posted=True)
-    # 2026 只有未记账的
     make("2026-03-08", dr=[("1002", "50000.00", "2026 收租")],
          cr=[("5001", "50000.00", "2026 租金收入")], posted=False)
 
     out = call_tool("income_expense_trend", principal,
-                    book_id=two_year_book.id, year=2026,
-                    include_unposted=False)
+                    book_id=two_year_book.id, year=2026)
 
-    assert out["yoy"] is None, f"不该给同比：{out['yoy']}"
-    assert any("同比" in n for n in out["notes"]), out["notes"]
+    assert out["yoy"] is not None
+    assert out["yoy"]["income_change_pct"] == "-50.00"
 
 
 def test_收支趋势_默认口径下也不把还没记说成收入归零(
         db, two_year_book, admin_user, principal):
-    """默认含未记账之后，这条保护不能跟着失效。
-
-    本年只录了一张**未记账的资产负债表凭证**（对账场景：先把对方给的单子
-    录进去），损益一张没录。这条保护以前挂在 ``excluded_unposted_vouchers``
-    上 —— 默认口径下它恒为 0，于是裸给一个 ``income_change_pct="-100.00"``，
-    ``completeness`` 还是 FULL，notes 一句解释都没有：正是「把『账还没记』
-    说成『收入归零』」那个事故换个方式回来。
-    """
+    """本年只有资产负债表凭证（无损益分录）时，notes 说明业务构成如此、不区分已记账/未记账。"""
     make = build_voucher_factory(db, two_year_book, admin_user)
     make("2025-03-08", dr=[("1002", "100000.00", "2025 收租")],
          cr=[("5001", "100000.00", "2025 租金收入")], posted=True)
-    # 2026 只有一张未记账的、不碰损益的凭证
     make("2026-03-08", dr=[("1601", "500.00", "赊购设备")],
          cr=[("2202", "500.00", "应付设备款")], posted=False)
 
     out = call_tool("income_expense_trend", principal,
                     book_id=two_year_book.id, year=2026)
 
-    assert out["coverage"]["posting"] == "POSTED_AND_UNPOSTED"
-    assert out["coverage"]["unposted_vouchers"] == 1
-    assert out["yoy"] is None, f"默认口径下也不该给这个假同比：{out['yoy']}"
-    assert any("没记账" in n for n in out["notes"]), out["notes"]
-    # 覆盖度也要自己说话：默认口径下这句以前整段沉默
-    assert any("本次口径含未记账" in n for n in out["notes"]), out["notes"]
+    assert out["coverage"]["vouchers"] == 1
+    assert out["coverage"]["completeness"] == "FULL"
+    assert any("没有一笔落在损益科目上" in n for n in out["notes"]), out["notes"]
+    assert not any("未记账" in n for n in out["notes"]), out["notes"]
 
 
 def test_收支趋势_本年整年没凭证时不给假的同比(db, two_year_book, admin_user,
@@ -485,51 +449,31 @@ def test_科目余额表_跨年区间期初带上年结转余额(db, book, make_
 
 def test_科目余额表_区间覆盖度包含中间期间的未记账凭证(db, book, make_voucher,
                                                principal):
-    """区间 coverage 不能只看首尾两期，否则会把不完整数据报成 FULL。"""
-    make_voucher("2026-01-15", dr=[("1002", "100.00", "已记账")],
+    """区间 coverage 覆盖全部期间的全部凭证（不区分已记账/未记账）。"""
+    make_voucher("2026-01-15", dr=[("1002", "100.00", "凭证1")],
                  cr=[("5001", "100.00", "收入")], posted=True)
-    make_voucher("2026-02-15", dr=[("560207", "50.00", "未记账租金")],
+    make_voucher("2026-02-15", dr=[("560207", "50.00", "凭证2")],
                  cr=[("1002", "50.00", "付款")], posted=False)
 
-    out = call_tool("ledger_balance", principal, book_id=book.id,
-                    from_period_code="2026-01", period_code="2026-03",
-                    include_unposted=False)
-
-    assert out["coverage"]["periods_total"] == 3
-    assert out["coverage"]["excluded_unposted_vouchers"] == 1
-    assert out["coverage"]["completeness"] == "PARTIAL"
-
-    # 默认口径含未记账：中间那期那张没记账的凭证也算进来了
     default = call_tool("ledger_balance", principal, book_id=book.id,
                         from_period_code="2026-01", period_code="2026-03")
     assert default["coverage"]["periods_total"] == 3
-    assert default["coverage"]["unposted_vouchers"] == 1
-    assert default["coverage"]["excluded_unposted_vouchers"] == 0
+    assert default["coverage"]["vouchers"] == 2
     assert default["coverage"]["completeness"] == "FULL"
 
 
 def test_科目余额表单期覆盖度包含此前期间的未记账凭证(db, book, make_voucher,
                                              principal):
-    """单期期末余额依赖自账套首期以来的发生额，coverage 不能只看本期。"""
-    make_voucher("2026-01-15", dr=[("560207", "50.00", "未记账租金")],
+    """单期期末余额依赖自账套首期以来的发生额，coverage 覆盖首期至本期全部凭证且不出预计余额提示。"""
+    make_voucher("2026-01-15", dr=[("560207", "50.00", "租金")],
                  cr=[("1002", "50.00", "付款")], posted=False)
 
-    out = call_tool("ledger_balance", principal, book_id=book.id,
-                    period_code="2026-03", include_unposted=False)
-
-    assert out["coverage"]["periods_total"] == 3
-    assert out["coverage"]["excluded_unposted_vouchers"] == 1
-    assert out["coverage"]["completeness"] == "PARTIAL"
-
-    # 默认口径含未记账：此前期间那张没记账的凭证也算进来了
     default = call_tool("ledger_balance", principal, book_id=book.id,
                         period_code="2026-03")
-    assert default["coverage"]["unposted_vouchers"] == 1
-    assert default["coverage"]["excluded_unposted_vouchers"] == 0
+    assert default["coverage"]["periods_total"] == 3
+    assert default["coverage"]["vouchers"] == 1
     assert default["coverage"]["completeness"] == "FULL"
-    # 含未记账的余额是「预计余额」，notes 必须说清楚，不能让 agent
-    # 把它当正式账上余额报出去。
-    assert any("预计余额" in n for n in default["notes"]), default["notes"]
+    assert not any("预计余额" in n or "未记账" in n for n in default["notes"]), default["notes"]
 
 
 def test_科目余额表_跨年科目id不匹配时给结构化错误(db, book, principal):
@@ -787,36 +731,33 @@ def test_结转凭证的SQL判据与Python判据逐张一致(db, book, make_vouc
 
 def test_凭证检索_未记账口径的覆盖度标签不能写成已记账(db, book, make_voucher,
                                                  principal):
-    """``status="UNPOSTED"`` 时 ``posting`` 不能标成 ``POSTED_ONLY``。
-
-    标签说错的后果很具体：agent 读到「本次按已记账口径取数」，就敢把返回的
-    未记账凭证当成已入账的事实。
-    """
+    """统一口径下 search_vouchers 纳入全部凭证，覆盖度只报总凭证数，不再按已/未记账拆分。"""
     make_voucher("2026-03-15", dr=[("560207", "1000.00", "电费")],
                  cr=[("1002", "1000.00", "付款")], posted=False)
 
-    out = call_tool("search_vouchers", principal, book_id=book.id, year=2026,
-                    status="UNPOSTED")
+    out = call_tool("search_vouchers", principal, book_id=book.id, year=2026)
 
-    assert out["coverage"]["posting"] == "UNPOSTED_ONLY", out["coverage"]
-    assert out["coverage"]["unposted_vouchers"] == 1
-    assert out["coverage"]["excluded_unposted_vouchers"] == 0
+    assert out["total"] == 1
+    assert out["items"][0]["status"] == "UNPOSTED"
+    assert out["coverage"]["vouchers"] == 1
+    assert out["coverage"]["completeness"] == "FULL"
+    assert "posting" not in out["coverage"]
 
 
 def test_凭证检索_只查未记账时标出被排除的已记账凭证(db, book, make_voucher,
                                               principal):
-    make_voucher("2026-03-14", dr=[("560207", "100.00", "已记账费用")],
+    """已记账与未记账凭证一起返回，且各自通过 items[].status 标明锁定状态。"""
+    make_voucher("2026-03-14", dr=[("560207", "100.00", "费用1")],
                  cr=[("1002", "100.00", "付款")], posted=True)
-    make_voucher("2026-03-15", dr=[("560207", "100.00", "未记账费用")],
+    make_voucher("2026-03-15", dr=[("560207", "100.00", "费用2")],
                  cr=[("1002", "100.00", "付款")], posted=False)
 
-    out = call_tool("search_vouchers", principal, book_id=book.id, year=2026,
-                    status="UNPOSTED")
+    out = call_tool("search_vouchers", principal, book_id=book.id, year=2026)
 
-    assert out["coverage"]["excluded_posted_vouchers"] == 1
-    assert out["coverage"]["completeness"] == "PARTIAL"
-    assert any("已记账凭证" in n and "没有被这次口径纳入" in n
-               for n in out["notes"]), out["notes"]
+    assert out["total"] == 2
+    assert {item["status"] for item in out["items"]} == {"POSTED", "UNPOSTED"}
+    assert out["coverage"]["vouchers"] == 2
+    assert out["coverage"]["completeness"] == "FULL"
 
 
 def test_凭证检索_给出命中分录条数(db, book, make_voucher, principal):
@@ -1014,7 +955,7 @@ def test_期间清单_标出有结转凭证的期间(db, book, make_voucher, adm
 
 
 def test_账套快照_给出每年的记账进度(db, book, make_voucher, principal):
-    """**P2**：哪些年没记账，必须一眼可见。"""
+    """年度进度给出凭证总数与结账期数，不再按已记账/未记账拆分。"""
     make_voucher("2026-03-08", dr=[("1002", "20000.00", "收租")],
                  cr=[("5001", "20000.00", "租金收入")], posted=False)
 
@@ -1022,8 +963,8 @@ def test_账套快照_给出每年的记账进度(db, book, make_voucher, princi
 
     year = next(y for y in out["years"] if y["year"] == 2026)
     assert year["vouchers"] == 1
-    assert year["posted_vouchers"] == 0
-    assert year["unposted_vouchers"] == 1
+    assert "posted_vouchers" not in year
+    assert "unposted_vouchers" not in year
 
 
 def test_科目查询_查空时提示其它年度有同编码科目(db, book, principal):

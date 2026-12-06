@@ -55,7 +55,7 @@ EXPECTED_TOOLS = {
 #: agent 会把「已落库」说成「等你确认」，反过来也会把「已落库」说成
 #: 「还没改」）；**要验证的动作才有审核链接**。
 PROPOSAL_REQUIRED = {
-    "propose_voucher_changes": ["尚未", "不等于已记账", "idempotency_key"],
+    "propose_voucher_changes": ["尚未", "未锁定", "idempotency_key"],
     "propose_accounting_changes": ["直接执行", "requires_password",
                                     "idempotency_key", "review_url"],
     "get_change_proposal": ["未变", "idempotency_key", "executed_directly"],
@@ -278,7 +278,7 @@ def test_服务说明不再声称没有任何写能力(tools):
     assert "改账：免验证的直接做，要验证的给人看" in INSTRUCTIONS
     assert "提案：能起草，不能执行" not in INSTRUCTIONS, (
         "服务说明还按「一律不能执行」讲，与免身份验证动作直接执行的规则矛盾")
-    assert "不等于已记账" in INSTRUCTIONS
+    assert "未锁定状态" in INSTRUCTIONS
     assert "idempotency_key" in INSTRUCTIONS
 
 

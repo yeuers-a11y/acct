@@ -576,7 +576,7 @@ def test_issue16_instructions_match_compact_implementation():
     assert "excluded=0" not in INSTRUCTIONS
     assert "@0" in INSTRUCTIONS
     assert "earliest→" in INSTRUCTIONS
-    assert "POSTED_ONLY" in INSTRUCTIONS
+    assert "POSTED_ONLY" not in INSTRUCTIONS
 
 
 # --------------------------------------------------------------------- 次要 #18 & 特殊字符

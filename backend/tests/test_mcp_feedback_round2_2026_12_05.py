@@ -174,12 +174,11 @@ def test_资金卡清单给对账单覆盖率(db, book, principal):
 
 
 def test_资金线行给关联凭证的记账状态(db, book, make_voucher, principal):
-    """行上 status=POSTED 只说明「已关联」—— 那张凭证记没记账是另一件事。"""
+    """资金线行保留 matched_voucher_id，不再区分关联凭证是否已记账（无 matched_voucher_status）。"""
     account = _account(db, book)
     _statement(db, book, account)
     voucher = make_voucher("2026-07-05", dr=[("100201", "100.00", "收款")],
                             cr=[("5001", "100.00", "收入")], posted=False)
-    # 手工把这笔流水关联到那张**未记账**凭证上
     row = db.scalar(select(BankStatementRow).where(
         BankStatementRow.book_id == book.id,
         BankStatementRow.direction == "IN"))
@@ -190,8 +189,7 @@ def test_资金线行给关联凭证的记账状态(db, book, make_voucher, prin
                     source_id=f"account:{book.id}:{account.id}", month="2026-07")
     hit = [r for r in rows_of(out) if r.get("matched_voucher_id") == voucher.id]
     assert hit, "关联上的那一行要能按凭证 id 找到"
-    assert hit[0]["matched_voucher_status"] == "UNPOSTED", (
-        "关联凭证没记账时要看得见 —— 行上的 status=POSTED 不代表已记账")
+    assert "matched_voucher_status" not in hit[0]
 
 
 # --------------------------------------------------------------------- 4. 合计

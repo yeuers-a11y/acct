@@ -81,17 +81,15 @@ def test_余额表口径与HTTP一致(db, book, admin_user, principal, periods,
                  cr=[("5001", "1000.00", "收入")], posted=True)
     period = periods[4]  # 2026-04（periods 夹具按月份作键）
 
-    # 引擎侧（HTTP 余额表接口走的就是这个函数）
+    # 引擎侧（HTTP 余额表接口走的就是这个函数；统一纳入全部凭证）
     engine_rows, _check = queries.balance_sheet_of_accounts(
         db, book.id,
         queries.subjects_for_periods(db, book.id, [period]),
-        period, False)
+        period, True)
 
-    # MCP 侧（**两端显式同一个口径** —— 否则测的是两个口径，恒等就成了一句废话）
-    # include_zero=True：这条比的是「整张表逐行同源」，默认只返回非零行会
-    # 少给零余额科目 —— 那不是口径不同，是这一层的默认过滤。
+    # MCP 侧（include_zero=True：这条比的是「整张表逐行同源」）
     mcp = call_tool("ledger_balance", principal, book_id=book.id,
-                    period_code=period.code, include_unposted=False,
+                    period_code=period.code,
                     include_zero=True)
     mcp_rows = rows_of(mcp)
 
@@ -372,12 +370,11 @@ def test_工具清单的字段说明与只读注解完整():
 
 
 def test_MCP连接说明指导用大白话解释口径():
-    """服务说明必须提醒 agent 不要把内部状态直接当成用户答案。"""
+    """服务说明必须提醒 agent 不要把内部状态直接当成用户答案，且明确不区分已记账/未记账口径。"""
     from app.mcp.server import INSTRUCTIONS
 
     assert "口径要用大白话讲" in INSTRUCTIONS
-    assert "不要断言「没付过」" in INSTRUCTIONS
-    assert "还没记账" in INSTRUCTIONS
+    assert "不区分已记账/未记账财务口径" in INSTRUCTIONS
     assert "结合本次结果里的 `notes[]` 和 `coverage`" in INSTRUCTIONS
 
 
@@ -421,3 +418,71 @@ def test_每个工具的真实出参都带currency(db, book, principal, periods,
         assert payload.get("caliber"), f"{name} 的出参没有 caliber"
         assert isinstance(payload.get("notes"), list), (
             f"{name} 的 notes 不是列表")
+
+
+def test_MCP查询工具统一不区分已记账与未记账口径(db, book, principal, make_voucher,
+                                                 subjects):
+    """全局护栏：所有查询工具不提供 include_unposted/posted/status 筛选，
+    已记账与未记账在财务意义上完全等价，仅 search_vouchers 返回项保留 status。
+    """
+    import asyncio
+
+    from app.mcp.server import mcp_server
+
+    tools = asyncio.run(mcp_server.list_tools())
+    for tool in tools:
+        props = set((tool.input_schema or {}).get("properties", {}).keys())
+        assert "include_unposted" not in props, f"{tool.name} 不应再有 include_unposted"
+        assert "posted" not in props, f"{tool.name} 不应再有 posted 筛选"
+        if tool.name == "search_vouchers":
+            assert "status" not in props, "search_vouchers 不应再有 status 筛选"
+
+    # 传旧参数通过 AcctMCPServer.call_tool 会得到明确纠偏提示
+    bad = asyncio.run(mcp_server.call_tool(
+        "ledger_balance", {"book_id": book.id, "include_unposted": False}))
+    assert bad.is_error
+    assert "不再区分已记账/未记账" in bad.content[0].text
+
+    bad_status = asyncio.run(mcp_server.call_tool(
+        "search_vouchers", {"book_id": book.id, "status": "POSTED"}))
+    assert bad_status.is_error
+    assert "不再按已记账/未记账筛选" in bad_status.content[0].text
+
+    # 造一条已记账 + 一条未记账：各查询工具均统一纳入，且仅 search_vouchers 项带 status
+    make_voucher("2026-04-08", dr=[("1002", "1000.00", "测试收款A")],
+                 cr=[("5001", "1000.00", "测试收入A")], posted=True)
+    make_voucher("2026-04-09", dr=[("1002", "2000.00", "测试收款B")],
+                 cr=[("5001", "2000.00", "测试收入B")], posted=False)
+
+    sv = call_tool("search_vouchers", principal, book_id=book.id, year=2026)
+    assert sv["total"] == 2
+    assert {item["status"] for item in sv["items"]} == {"POSTED", "UNPOSTED"}
+
+    gs = call_tool("global_search", principal, query="测试收款", book_id=book.id)
+    assert gs["voucher_total"] == 2
+    assert all("status" not in item for item in gs["vouchers"])
+
+    bal = call_tool("ledger_balance", principal, book_id=book.id, period_code="2026-04")
+    row_1002 = next(r for r in rows_of(bal) if r["code"] == "1002")
+    assert row_1002["closing"] == "3000.00"
+    assert "caliber_label" not in bal
+
+    md = call_tool("monthly_detail", principal, book_id=book.id,
+                   period_code="2026-04", code_prefix="5001")
+    assert md["total"] == 2
+    assert all("status" not in r for r in md["rows"])
+
+    al = call_tool("get_account_ledger_line", principal, book_id=book.id,
+                   subject_id=subjects["1002"].id, period_code="2026-04")
+    assert al["summary"]["closing"] == "3000.00"
+    assert all("posted" not in r and "voucher_status" not in r for r in rows_of(al))
+
+    tr = call_tool("income_expense_trend", principal, book_id=book.id, year=2026)
+    assert tr["totals"]["income"] == "3000.00"
+    assert "incomplete_periods" not in tr
+
+    rp = call_tool("render_report", principal, book_id=book.id,
+                   template_code="INCOME_SHEET", period_code="2026-04")
+    assert "include_unposted" not in rp
+    assert "caliber_label" not in rp
+

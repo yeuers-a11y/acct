@@ -47,7 +47,7 @@ _NON_MONEY_KEYS = frozenset({
     "id", "source_id", "name", "path", "summary", "remark", "note", "reason",
     "formula", "accounting_notes", "previous_notes", "aliases", "table",
     "period_table", "version", "query", "title", "label", "left_label",
-    "right_label", "caliber", "caliber_label", "company_name", "book_name",
+    "right_label", "caliber", "company_name", "book_name",
     "bank_name", "counterparty", "counterparty_name", "owner_name",
     "item_preview", "summary_preview", "description", "url", "expires_at",
     "created_at", "closed_at", "closed_by", "structure_digest",
@@ -58,8 +58,6 @@ _NON_MONEY_KEYS = frozenset({
 #: 注意：与 ``server.py::INSTRUCTIONS`` 的「紧凑响应格式说明」严格一一对应。
 _DEFAULT_OMIT: dict[str, Any] = {
     "currency": "CNY",
-    "excluded_unposted_vouchers": 0,
-    "excluded_posted_vouchers": 0,
     "completeness": "FULL",
     "is_cash": False,
     "bank_available": False,
@@ -152,7 +150,6 @@ _COUNT_TRUNCATION_PAIRS: tuple[tuple[str, str], ...] = (
 #: 静态样板 notes 压缩规则：固定口径已在 INSTRUCTIONS 声明，返回体只留动态事实。
 #: 替换值为 ``None`` 表示当对应结构字段已存在时可整条省略。
 _STATIC_NOTE_RULES: tuple[tuple[re.Pattern[str], str | None], ...] = (
-    (re.compile(r"^本次口径含未记账：这个区间.*共有 \d+ 张未记账凭证"), None),
     (re.compile(r"^from_period_code='earliest'：已自动定位到账套首期 (\d{4}-\d{2})。?$"),
      r"earliest→\1"),
 )
@@ -170,11 +167,6 @@ def _fmt_scalar_str(value: str, *, key: str | None = None) -> str:
             return "D"
         if value == "CREDIT":
             return "C"
-    elif key == "posting":
-        # 仅缩 POSTED_AND_UNPOSTED → ALL；POSTED_ONLY / UNPOSTED_ONLY 原样保留，
-        # 绝不与凭证 status=POSTED / UNPOSTED 撞名。
-        if value == "POSTED_AND_UNPOSTED":
-            return "ALL"
 
     if key not in _NON_MONEY_KEYS:
         m = _MONEY_RE.match(value)
@@ -371,7 +363,6 @@ def _prune_obj(obj: Any) -> Any:
 def _compact_notes(
     notes: list[Any],
     *,
-    has_unposted_coverage: bool,
     unpacked_columnar_info: dict[str, bool],
 ) -> list[str]:
     """压缩静态样板提示，改写已解包的列式压缩说明，动态提示与告警原文保留。"""
@@ -403,8 +394,7 @@ def _compact_notes(
         for pattern, repl in _STATIC_NOTE_RULES:
             if pattern.search(text):
                 if repl is None:
-                    if has_unposted_coverage:
-                        drop = True
+                    drop = True
                 else:
                     text = pattern.sub(repl, text)
                 break
@@ -831,9 +821,6 @@ def render_compact(payload: dict[str, Any]) -> str:
         if data.get(s_key) == []:
             data.pop(s_key, None)
 
-    cov = data.get("coverage")
-    has_unposted_cov = isinstance(cov, dict) and bool(cov.get("unposted_vouchers"))
-
     # 解包列式块，并将行数守恒核对（*_counts）前置到顶层块
     unpacked_tables: list[tuple[str, list[dict[str, Any]]]] = []
     unpacked_columnar_info: dict[str, bool] = {}
@@ -868,7 +855,6 @@ def render_compact(payload: dict[str, Any]) -> str:
     if isinstance(data.get("notes"), list):
         notes = _compact_notes(
             data["notes"],
-            has_unposted_coverage=has_unposted_cov,
             unpacked_columnar_info=unpacked_columnar_info,
         )
         if notes:

@@ -117,33 +117,23 @@ def test_分页只影响rows_汇总仍覆盖整个区间(db, book, subjects, mak
 
 def test_未记账分录默认在线上_只看已记账时不在(db, book, subjects, make_voucher,
                                           principal):
+    """已记账与未记账在财务口径上完全等价：账面线统一纳入全部凭证，不再输出 posted/voucher_status。"""
     account = subjects["1002"]
     make_voucher("2026-04-05", dr=[("1002", "500.00", "收款")],
                  cr=[("5001", "500.00", "收入")], posted=True)
-    make_voucher("2026-04-06", dr=[("1002", "200.00", "草稿收款")],
+    make_voucher("2026-04-06", dr=[("1002", "200.00", "收款2")],
                  cr=[("5001", "200.00", "收入")], posted=False)
 
     both = call_tool("get_account_ledger_line", principal, book_id=book.id,
                      subject_id=account.id, period_code="2026-04")
     assert both["total"] == 2
-    assert {r["posted"] for r in rows_of(both)} == {True, False}
+    assert all("posted" not in r and "voucher_status" not in r for r in rows_of(both))
     assert both["summary"]["closing"] == "700.00"
-
-    posted_only = call_tool("get_account_ledger_line", principal, book_id=book.id,
-                            subject_id=account.id, period_code="2026-04",
-                            include_unposted=False)
-    assert posted_only["total"] == 1
-    assert posted_only["summary"]["closing"] == "500.00"
-    assert any("只含已记账" in n for n in posted_only["notes"])
 
 
 def test_账面线带覆盖度_分得清没有分录与被口径排除(db, book, subjects,
                                                   make_voucher, principal):
-    """**有草稿但被口径排除**与**真的没有分录**必须分得开。
-
-    窗口取「账套首期至本期」—— 期初/期末本来就依赖这之外的更早发生额，
-    只看本期会把早期草稿藏掉，报出一个错误的 FULL。
-    """
+    """窗口取「账套首期至本期」，统一纳入全部凭证并给出总凭证张数。"""
     account = subjects["1002"]
     make_voucher("2026-05-05", dr=[("1002", "100.00", "收款")],
                  cr=[("5001", "100.00", "收入")], posted=False)
@@ -151,15 +141,10 @@ def test_账面线带覆盖度_分得清没有分录与被口径排除(db, book,
     both = call_tool("get_account_ledger_line", principal, book_id=book.id,
                      subject_id=account.id, period_code="2026-05")
     assert both["total"] == 1
-    assert both["coverage"]["unposted_vouchers"] == 1
-
-    posted_only = call_tool("get_account_ledger_line", principal, book_id=book.id,
-                            subject_id=account.id, period_code="2026-05",
-                            include_unposted=False)
-    assert posted_only["total"] == 0
-    assert posted_only["coverage"]["excluded_unposted_vouchers"] == 1
-    assert posted_only["coverage"]["completeness"] == "PARTIAL"
-    assert any("没有算进来" in n for n in posted_only["notes"])
+    assert both["coverage"]["vouchers"] == 1
+    assert both["coverage"]["completeness"] == "FULL"
+    assert "unposted_vouchers" not in both["coverage"]
+    assert "excluded_unposted_vouchers" not in both["coverage"]
 
 
 def test_没有对账单时说清银行侧是空的(db, book, subjects, principal):
@@ -400,10 +385,9 @@ def test_非现金科目notes去重且不误导银行方向(db, book, subjects, 
         keyword="张三",
     )
     assert not any("与银行方向相反" in n for n in dep["notes"])
-    assert not any("未记账的分录也在这条线上" in n for n in dep["notes"])
+    assert not any("未记账" in n for n in dep["notes"])
     assert not any("不只是本次区间" in n for n in dep["notes"])
     assert not any("每页最多" in n for n in dep["notes"])
-    assert any("本次口径含未记账" in n for n in dep["notes"])
 
     # 现金科目仍保留银行方向提示
     cash = call_tool(

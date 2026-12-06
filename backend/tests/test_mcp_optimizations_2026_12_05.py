@@ -141,7 +141,7 @@ def test_opt04_profit_mismatch_uses_parent_topology(db, book, make_voucher):
         }]
     }
     diff = mcp_analysis._profit_mismatch(
-        db, book.id, period, report_result, True, eval_ctx=eval_ctx
+        db, book.id, period, report_result, eval_ctx=eval_ctx
     )
     assert diff == Decimal("0.00")
 
@@ -330,7 +330,6 @@ def test_opt11_zero_hints_time_budget(db, book, principal):
         min_amt=None,
         max_amt=None,
         match_abs_amount=False,
-        status_filter=None,
         period_label="2026",
         time_budget_seconds=0.0,
     )

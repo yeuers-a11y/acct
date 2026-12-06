@@ -94,15 +94,16 @@ def _two_year_book(db, admin_user):
 
 
 def test_账套摘要模式也带着当前年度的记账进度(db, book, make_voucher, principal):
-    """brief 省掉的是逐年明细，不是「记到哪一步」这件事本身。"""
+    """brief 省掉的是逐年明细，但仍带着当前年度的结账与总凭证进度（不再拆 posted/unposted）。"""
     make_voucher("2026-03-08", dr=[("1002", "3000.00", "收款")],
                  cr=[("5001", "3000.00", "收入")], posted=False)
     out = call_tool("list_books", principal, brief=True)
     row = next(item for item in out["items"] if item["id"] == book.id)
     assert row["years"] == [], "摘要模式确实把逐年明细收起来了"
     progress = row.get("current_year_progress")
-    assert progress, "摘要模式也得带着当前年度的记账进度"
-    assert progress["unposted_vouchers"] == 1, progress
+    assert progress, "摘要模式也得带着当前年度的进度"
+    assert progress["vouchers"] == 1, progress
+    assert "unposted_vouchers" not in progress and "posted_vouchers" not in progress
 
 
 def test_年度结完给了别名(db, book, principal):
@@ -143,16 +144,16 @@ def test_记账进度视图回答记到哪一步(db, book, make_voucher, princip
                  cr=[("5001", "1000.00", "收入")], posted=False)
     out = call_tool("accounting_context", principal, book_id=book.id)
     progress = out.get("posting_progress")
-    assert progress, "要有记账进度视图"
-    assert progress["unposted_vouchers"] == 1, progress
+    assert progress, "要有进度视图"
+    assert "unposted_vouchers" not in progress
+    assert "last_posted_date" not in progress and "last_posted_period" not in progress
     # **过账会自动封住之前的期间** —— 2026-03 那张过了账，1、2 月就封了。
     # 所以「开口的期数」是 10 而不是 12，连续未结账也从 2026-03 算起。
     assert progress["periods_open"] == 10, progress
     assert progress["unclosed_streak"] == 10, progress
     assert progress["unclosed_since"] == "2026-03", progress
-    assert progress["last_posted_date"] == "2026-03-08", progress
-    assert progress["last_posted_period"] == "2026-03", progress
     assert progress["last_voucher_date"] == "2026-04-08", progress
+    assert progress["last_voucher_period"] == "2026-04", progress
 
 
 # --------------------------------------------------------------------- 4. 报表未覆盖科目
@@ -201,7 +202,7 @@ def test_趋势类别仍是合法类别时照常返回(db, book, make_voucher, p
 
 
 def test_趋势给出没记满的期间与可比区间(db, admin_user, principal):
-    """同比区间里混着「还没记」的月份 —— 那不是经营下滑。"""
+    """统一口径下未记账凭证与已记账等价，不再产出 incomplete_periods / comparable_period。"""
     from tests.conftest import build_voucher_factory
 
     book = _two_year_book(db, admin_user)
@@ -212,17 +213,14 @@ def test_趋势给出没记满的期间与可比区间(db, admin_user, principal
          cr=[("5001", "4000.00", "收入")], posted=True)
     make("2026-10-08", dr=[("1002", "1000.00", "收款")],
          cr=[("5001", "1000.00", "收入")], posted=True)
-    # 11 月只入账了一张还没过账的 —— 这一期「有数」，但「没记完」。
     make("2026-11-08", dr=[("1002", "2000.00", "收款")],
          cr=[("5001", "2000.00", "收入")], posted=False)
 
     out = call_tool("income_expense_trend", principal, book_id=book.id, year=2026)
-    incomplete = [item["period"] for item in out["incomplete_periods"]]
-    assert incomplete == ["2026-11"], out["incomplete_periods"]
+    assert "incomplete_periods" not in out
     assert out["yoy"] is not None, "有上一年就该给同比"
-    assert out["yoy"].get("comparable_period") == "2026-10", out["yoy"]
-    assert any("可比口径把区间截到 2026-10" in note for note in out["notes"]), \
-        out["notes"]
+    assert "comparable_period" not in out["yoy"]
+    assert not any("未记账" in note for note in out["notes"]), out["notes"]
 
 
 # --------------------------------------------------------------------- 7. 父级小计

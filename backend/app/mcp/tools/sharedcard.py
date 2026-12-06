@@ -263,9 +263,7 @@ def _money(value) -> Optional[str]:
 _DESC_LEDGER = (
     "读取一张共享卡的**账面侧资金线**：各成员账套登记科目上的逐笔分录，"
     "带每一笔之后该科目在本账的余额，以及逐期的期初、借方、贷方、期末。"
-    "**本工具恒含未记账**分录（行上 posted=false，自己判断），"
-    "**没有 include_unposted 开关**；期间参数叫 **month**（YYYY-MM），"
-    "不是 period_code。"
+    "期间参数叫 **month**（YYYY-MM），不是 period_code。"
     "期初来自宿主账簿引擎；某本账启用期间之前没有数据时，显示的是账套期初"
     "接入，不是银行支出。**不需要先上传对账单** —— 账面侧取的是账上那一本；"
     "没有对账单时 bank_available=false、银行侧为空。"
@@ -274,7 +272,7 @@ _DESC_LEDGER = (
     "银行侧用 get_fund_line(source_id=\"shared_card:<卡 id>\") 另外读一次，"
     "两侧要调用两次、自己逐笔比 —— 本工具不给候选配对，也不给两侧差额。"
     "行上的 reconciled 表示这一笔**是否在有效的人工核对组里**（撤销过的组不"
-    "算有效），与两侧余额是否相等、凭证是否记账都无关。只读。"
+    "算有效），与两侧余额是否相等无关。只读。"
     "direction 是**会计方向**（DEBIT 借方 / CREDIT 贷方）：银行侧收钱记为借方，"
     "与银行流水的收/付方向相反；reconciled=false 只说明此刻不在有效组里，"
     "**不等于从未核对过**。"
@@ -294,8 +292,6 @@ def get_shared_card_ledger_line(
     month: Month = None,
     reconciled: Annotated[Optional[bool], Field(
         description="按核对状态筛选分录：true 仅看已进有效核对组 / false 仅看待核对；不传看全部")] = None,
-    posted: Annotated[Optional[bool], Field(
-        description="按凭证记账状态筛选分录：true 仅看已记账 / false 仅看未记账；不传看全部")] = None,
     direction: Annotated[Optional[str], Field(
         description="按会计方向筛选分录：DEBIT 借方 / CREDIT 贷方；不传看全部",
         json_schema_extra={"enum": ["DEBIT", "CREDIT", None]})] = None,
@@ -322,7 +318,7 @@ def get_shared_card_ledger_line(
         payload = service.ledger_line(
             int(card_id), book_id=book_id, month=month, page=current_page,
             page_size=size, ctx=_ctx(tc),
-            reconciled=reconciled, posted=posted, direction=want_dir)
+            reconciled=reconciled, direction=want_dir)
     rows = []
     for row in payload.get("rows") or []:
         rows.append({
@@ -333,8 +329,6 @@ def get_shared_card_ledger_line(
             "period": row.get("period"),
             "voucher_date": row.get("voucher_date"),
             "voucher_no": row.get("voucher_no"),
-            "posted": bool(row.get("posted")),
-            "voucher_status": row.get("voucher_status"),
             "subject_code": row.get("subject_code"),
             "subject_name": row.get("subject_name"),
             "summary": row.get("summary"),
@@ -439,7 +433,7 @@ _DESC_LINKS = (
     "month 按**流水月份**筛（YYYY-MM）；book_id 单独传时按**凭证在哪本账**筛。"
     "每条关联两侧都给全：bank[] 是流水（银行方向 IN=收钱 / OUT=付钱），"
     "vouchers[] 是凭证分录（会计方向 DEBIT=借方 / CREDIT=贷方，与银行方向相反；"
-    "带凭证号、日期、科目、voucher_status 与 posted）。"
+    "带凭证号、日期、科目与金额）。"
     "direction=OFFSET 的关联是**账面互抵**：两侧都是账面分录、没有银行流水，"
     "它不回答「哪笔钱付的」。"
     "bank=[] 且 difference 非零的关联是**账面侧容缺核对**：先把一批凭证归入同组，"
@@ -449,8 +443,6 @@ _DESC_LINKS = (
     "（差额非零时 note 里是人写的容缺原因）。"
     "stale=true 表示这条关联的**来源**在建立之后变了（对账单重新解析或凭证"
     "改动过），关联本身仍在，要重新判断得回工作台核实。"
-    "凭证的 posted / voucher_status 是**凭证记没记账**，与这条关联成不成立"
-    "无关：未记账的凭证一样可以有核对关系。"
     "**没有关联不等于账上没有凭证** —— 账上有什么用 get_shared_card_ledger_line。"
     "普通账户（单成员资金卡）不用这个工具：get_fund_line 的行上带 "
     "matched_voucher_id。需要共享卡对账对这张卡有授权。只读。"
@@ -531,8 +523,6 @@ def get_shared_card_voucher_links(
                 "summary": row.get("summary") or "",
                 "direction": row.get("direction") or "",
                 "amount": _money(row.get("amount")),
-                "voucher_status": row.get("voucher_status") or "",
-                "posted": row.get("voucher_status") == "POSTED",
             } for row in item.get("vouchers") or []],
         })
     counts = payload.get("counts") or {}

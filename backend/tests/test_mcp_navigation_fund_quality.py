@@ -26,11 +26,11 @@ def test_list_books_posting_counts_match_context(book, principal, make_voucher):
     row = next(item for item in listing["items"] if item["id"] == book.id)
     year = row["years"][0]
     context = call_tool("accounting_context", principal, book_id=book.id)
-    assert year["posted_vouchers"] == 1
-    assert year["unposted_vouchers"] == 1
     assert year["vouchers"] == 2
-    assert (year["posted_vouchers"], year["unposted_vouchers"]) == (
-        context["years"][0]["posted_vouchers"], context["years"][0]["unposted_vouchers"])
+    assert "posted_vouchers" not in year and "unposted_vouchers" not in year
+    assert year["vouchers"] == context["years"][0]["vouchers"]
+    assert "posted_vouchers" not in context["years"][0]
+    assert "unposted_vouchers" not in context["years"][0]
     assert "step" not in row["init"]
     assert row["init"]["subjects_ready"] is True
 
@@ -94,9 +94,10 @@ def test_fund_sources_metadata_and_descending_page(db, book, principal):
     assert desc["rows"][0]["balance"] == "900.00"
     assert desc["bank_account_no"] == "62220001"
     assert desc["summary"] == asc["summary"]
-    # 「POSTED 不代表凭证已记账」写在**字段说明**里（notes 不再复读它）
+    # 流水行 status 说明已关联凭证含义，不混淆为凭证记账状态
     status_doc = FundLineRow.model_fields["status"].description
-    assert "不代表" in status_doc and "记账" in status_doc
+    assert "已关联凭证" in status_doc
+    assert "matched_voucher_status" not in desc["rows"][0]
     assert not {"ownership", "owner_name", "owner_book_id", "reconciled"} & desc["rows"][0].keys()
 
 

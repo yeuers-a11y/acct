@@ -89,16 +89,6 @@ Year = Annotated[Optional[int], Field(
     description="会计年度；不传时按账套当前在记年度，不是服务器日历年")]
 RequiredYear = Annotated[int, Field(
     description="会计年度，必须显式指定")]
-IncludeUnposted = Annotated[bool, Field(
-    description="是否纳入**未记账**凭证；默认 true（含未记账）。本次实际纳入了"
-                "哪一边，看返回体的 coverage.posting 与 coverage.unposted_vouchers。"
-                "为什么默认含（当期未记账是常态），见服务端说明")]
-#: 给**出参没有 ``coverage``** 的工具用（find_subjects / global_search）。
-#: 复用上面那份说明会指向一个不存在的字段。
-IncludeUnpostedNoCoverage = Annotated[bool, Field(
-    description="是否纳入**未记账**凭证；默认 true（含未记账）。本工具不返回 "
-                "coverage，实际含/不含以返回体 notes[] 的说明为准；"
-                "为什么默认含（当期未记账是常态），见服务端说明")]
 Page = Annotated[int, Field(
     description="页码，从 1 开始；小于 1 会被夹到 1")]
 PageSize = Annotated[Optional[int], Field(
@@ -165,7 +155,7 @@ AGENT_ANSWER_GUIDE = (
     "仅多项/多期/要明细时才用表格。"
     "严禁主动附带未问的款项、同科目其他主体余额、排查过程，"
     "或「另外/提醒/顺带」式延伸。"
-    "结果不完整、被截断或含未记账凭证时补一句口径提醒，其余不补。"
+    "结果不完整或被截断时补一句口径提醒，其余不补。"
     "数字、日期与凭证号照抄结果，不提字段名、状态值、id。"
     "带 artifact 时说明「只显示前 N 行，完整数据在链接里（短期有效）」。"
 )
@@ -659,7 +649,7 @@ def _call_args(kwargs: dict) -> dict:
 
 
 __all__ = [
-    "BookId", "IncludeUnposted", "IncludeUnpostedNoCoverage", "ModelT",
+    "BookId", "ModelT",
     "PROPOSAL_ANNOTATIONS", "Page",
     "PageSize", "PeriodCode",
     "READ_ONLY_ANNOTATIONS", "RequiredYear", "SubjectId", "SubjectKeyword",

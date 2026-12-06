@@ -72,7 +72,6 @@ from app.mcp.errors import (
 )
 from app.mcp.schemas import GlobalSearchResult
 from app.mcp.tools.base import (
-    IncludeUnpostedNoCoverage,
     LooseText,
     add_readonly_tool,
     current_tool_context,
@@ -452,7 +451,6 @@ def _search_vouchers_global(
     year: Optional[int],
     date_from,
     date_to,
-    include_unposted: bool,
     explicit_lo: Optional[Decimal],
     explicit_hi: Optional[Decimal],
     auto_amount: Optional[Decimal],
@@ -468,8 +466,6 @@ def _search_vouchers_global(
         conds.append(Voucher.voucher_date >= date_from)
     if date_to is not None:
         conds.append(Voucher.voucher_date <= date_to)
-    if not include_unposted:
-        conds.append(Voucher.status == "POSTED")
 
     # 文本条件（支持多词 AND；每词可命中凭证号 / 备注 / 分录摘要 / 科目编码或全路径）。
     # 懒探测 + 选择性优先收窄：按区分度（单词无变体、含中文、词长更长优先）逐个尝试用最窄子句
@@ -864,7 +860,6 @@ def _search_vouchers_global(
             "voucher_id": v.id,
             "voucher_no": v.voucher_no,
             "voucher_date": iso(v.voucher_date),
-            "status": v.status,
             "remark": v.remark or "",
             "summary_preview": summary_preview,
             "matched_subjects": matched_subjects[:8],
@@ -1335,7 +1330,6 @@ def global_search(
     scopes: Annotated[Optional[list[str]], Field(
         description="可选：指定扫描维度，支持 books / subjects / vouchers / bank / invoices；"
                     "不传表示全维度（仅查金额时自动聚焦 vouchers / bank / invoices）")] = None,
-    include_unposted: IncludeUnpostedNoCoverage = True,
     limit: Annotated[int, Field(
         description=f"每个维度最多返回多少条预览；默认 10，最多 {MAX_GLOBAL_LIMIT}"
                     "（凭证分布概览 book_hits 始终覆盖全部命中账套）")] = 10,
@@ -1499,7 +1493,6 @@ def global_search(
         _search_vouchers_global(
             db, target_book_ids, book_map, clauses,
             year=year, date_from=d_from, date_to=d_to,
-            include_unposted=include_unposted,
             explicit_lo=explicit_lo, explicit_hi=explicit_hi,
             auto_amount=abs(auto_amount) if auto_amount is not None else None,
             limit=eff_limit,
@@ -1570,8 +1563,7 @@ def global_search(
         OR 凭证合计）只在这个工具里成立，翻译成 ``search_vouchers`` 的参数
         只会得到一个**悄悄变窄**的结果 —— 那比不给动作更糟。
         """
-        args: dict[str, Any] = {"include_unposted": bool(include_unposted),
-                                "scopes": list(active_scopes)}
+        args: dict[str, Any] = {"scopes": list(active_scopes)}
         if target_book_id is not None:
             args["book_id"] = int(target_book_id)
         if target_year is not None:
@@ -1663,7 +1655,6 @@ def global_search(
                     "book_id": s0["book_id"],
                     "subject_ids": [s0["subject_id"]],
                     "period_code": s0_period,
-                    "include_unposted": bool(include_unposted),
                 },
                 "description": f"{s0['year']} 年度最后一期的余额，不沿用当前在记年度",
             })
@@ -1678,7 +1669,6 @@ def global_search(
                     "subject_id": t0["subject_id"],
                     "period_code": t0_period,
                     "from_period_code": "earliest",
-                    "include_unposted": bool(include_unposted),
                 },
                 "description": f"跨年查看 {t0['code']} 的完整明细账（区间超过上限时按提示分段）",
             })

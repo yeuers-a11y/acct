@@ -199,70 +199,33 @@ def test_search_vouchers_pagination_total_and_clamp(db, book, make_voucher, ctx)
 
 
 def test_search_vouchers_includes_unposted_by_default(db, book, make_voucher, ctx):
-    """默认**含未记账**：当期还没结账，agent 第一次调用就该拿到完整事实。
-
-    以前默认只读已记账，agent 得先拿一份「0 条」、发现不对，再补传
-    ``include_unposted=true`` 重来一次。
-    """
+    """统一口径下 search_vouchers 始终纳入已记账与未记账凭证，仅在 items[].status 保留锁定状态。"""
     make_voucher("2026-10-08", dr=[("560207", "12800.00", "10月租金")],
                  cr=[("1002", "12800.00", "付租金")], posted=False)
+    make_voucher("2026-10-09", dr=[("560207", "5000.00", "10月补充租金")],
+                 cr=[("1002", "5000.00", "付租金")], posted=True)
 
     default = _call(detail.search_vouchers, ctx=ctx, book_id=book.id)
-    assert default["total"] == 1
-    assert default["items"][0]["status"] == "UNPOSTED"
-
-    # 只看已记账：显式传 false 才退回旧口径
-    posted_only = _call(detail.search_vouchers, ctx=ctx, book_id=book.id,
-                         include_unposted=False)
-    assert posted_only["total"] == 0
-    assert posted_only["items"] == []
-
-    only_unposted = _call(detail.search_vouchers, ctx=ctx, book_id=book.id,
-                            status="UNPOSTED")
-    assert only_unposted["total"] == 1
-
-    # **显式传了 status 就以它为准**：status=POSTED 与 include_unposted=true
-    # 同时给，拿到的是已记账的那一批（不是全部）。
-    explicit_posted = _call(detail.search_vouchers, ctx=ctx, book_id=book.id,
-                             status="POSTED", include_unposted=True)
-    assert explicit_posted["total"] == 0
+    assert default["total"] == 2
+    assert {item["status"] for item in default["items"]} == {"POSTED", "UNPOSTED"}
 
 
 def test_search_vouchers_notes_follow_the_effective_status(
         db, book, make_voucher, ctx):
-    """口径说明要按**真正生效的过滤**写，不按 ``include_unposted`` 写。
-
-    显式传了 status 时它优先。照入参写就会出现同一份返回体里两句话打架 ——
-    甚至撒谎：``include_unposted=false`` + ``status=UNPOSTED`` 时实际查的是
-    未记账，而 notes 说「只读已记账凭证」。
-    """
+    """统一口径下不再输出已记账/未记账口径提示，coverage 不再含 posting 字段。"""
     make_voucher("2026-10-08", dr=[("560207", "12800.00", "10月租金")],
                  cr=[("1002", "12800.00", "付租金")], posted=False)
 
-    posted = _call(detail.search_vouchers, ctx=ctx, book_id=book.id,
-                   status="POSTED")
-    assert posted["total"] == 0
-    assert not any("都读了" in n for n in posted["notes"]), posted["notes"]
-
-    unposted = _call(detail.search_vouchers, ctx=ctx, book_id=book.id,
-                     status="UNPOSTED", include_unposted=False)
-    assert unposted["total"] == 1
-    assert not any("只读已记账" in n for n in unposted["notes"]), unposted["notes"]
-    assert unposted["coverage"]["posting"] == "UNPOSTED_ONLY"
-
-    # **只传 include_unposted=false（没传 status）时，别编造「你传了 status」**：
-    # 那种情况下「去掉 status」是空操作，agent 会照着做一遍、白跑一次。
-    posted_by_flag = _call(detail.search_vouchers, ctx=ctx, book_id=book.id,
-                           include_unposted=False)
-    assert not any("你传了 status" in n for n in posted_by_flag["notes"]), \
-        posted_by_flag["notes"]
-    assert any("去掉 include_unposted=false" in n for n in posted_by_flag["notes"]), \
-        posted_by_flag["notes"]
+    out = _call(detail.search_vouchers, ctx=ctx, book_id=book.id)
+    assert out["total"] == 1
+    assert out["coverage"]["vouchers"] == 1
+    assert "posting" not in out["coverage"]
+    assert not any("未记账" in n or "已记账" in n for n in out["notes"]), out["notes"]
 
 
 def test_search_vouchers_group_totals_say_they_include_unposted(
         db, book, make_voucher, ctx):
-    """分组行没有 status 字段，合计含未记账时必须自己说一句。"""
+    """统一口径下分组汇总直接纳入全部凭证，不再追加含未记账提示。"""
     make_voucher("2026-10-08", dr=[("560206", "1000.00", "10月电费")],
                  cr=[("1002", "1000.00", "付电费")], posted=True)
     make_voucher("2026-10-09", dr=[("560206", "3260.00", "10月电费")],
@@ -271,27 +234,22 @@ def test_search_vouchers_group_totals_say_they_include_unposted(
     out = _call(detail.search_vouchers, ctx=ctx, book_id=book.id,
                 group_by="summary")
     assert out["total"] == 2
-    assert any("含未记账凭证" in n for n in out["notes"]), out["notes"]
+    assert out["group_totals"]["debit"] == "4260.00"
+    assert not any("含未记账" in n for n in out["notes"]), out["notes"]
 
 
 def test_search_vouchers_coverage_narrows_to_the_requested_dates(
         db, book, make_voucher, ctx):
-    """传了 date_from/date_to，覆盖度也按日期收窄（期间只是兜底）。
-
-    以前 coverage 只按整年数：4 月一张凭证都没有（连草稿也没有），note 却
-    说「这个区间里还有未记账凭证没算进来，看到的 0 很可能是还没记账」——
-    把「4 月没有业务」答成「4 月可能还没记账」。
-    """
+    """传了 date_from/date_to，覆盖度也按日期收窄（期间只是兜底）。"""
     make_voucher("2026-03-05", dr=[("560207", "100.00", "3月租金")],
                  cr=[("1002", "100.00", "付租金")], posted=False)
     make_voucher("2026-04-05", dr=[("560207", "200.00", "4月租金")],
                  cr=[("1002", "200.00", "付租金")], posted=True)
 
     out = _call(detail.search_vouchers, ctx=ctx, book_id=book.id,
-                date_from="2026-04-01", date_to="2026-04-30",
-                include_unposted=False)
+                date_from="2026-04-01", date_to="2026-04-30")
     assert out["total"] == 1
-    assert out["coverage"]["excluded_unposted_vouchers"] == 0, out["coverage"]
+    assert out["coverage"]["vouchers"] == 1, out["coverage"]
     assert out["coverage"]["completeness"] == "FULL", out["coverage"]
     assert not any("没有算进来" in n for n in out["notes"]), out["notes"]
 
@@ -573,11 +531,11 @@ def test_ledger_balance_matches_api_balance(db, book, make_voucher, ctx):
     period = db.query(Period).filter_by(book_id=book.id, year=2026, month=10).one()
     subjects = queries.subjects_for_periods(db, book.id, [period])
     api_rows, api_check = queries.balance_sheet_of_accounts(
-        db, book.id, subjects, period, False, from_period=None)
+        db, book.id, subjects, period, True, from_period=None)
     api_by_code = {r["code"]: r for r in api_rows}
 
     result = _call(detail.ledger_balance, ctx=ctx, book_id=book.id,
-                                   period_code="2026-10", include_unposted=False)
+                                   period_code="2026-10")
     mcp_by_code = {r["code"]: r for r in rows_of(result)}
 
     assert mcp_by_code["560207"]["closing"] == f"{api_by_code['560207']['closing']:.2f}"

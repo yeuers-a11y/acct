@@ -65,17 +65,14 @@ def _leaf_codes(db, book, codes: list[str], year: int = 2026) -> list[str]:
 
 
 def test_余额表给口径标签(db, book, make_voucher, principal):
-    """「今年的现金余额」能不能定稿，要在返回体里看得见。"""
+    """统一口径下余额表纳入全部凭证，不再输出草稿/已记账 caliber_label。"""
     make_voucher("2026-03-08", dr=[("1002", "3000.00", "收款")],
                  cr=[("5001", "3000.00", "收入")], posted=False)
     out = call_tool("ledger_balance", principal, book_id=book.id,
                     period_code="2026-03")
-    assert "草稿口径" in out["caliber_label"], out["caliber_label"]
-    assert "未记账" in out["caliber_label"], out["caliber_label"]
-
-    final = call_tool("ledger_balance", principal, book_id=book.id,
-                      period_code="2026-03", include_unposted=False)
-    assert "已记账口径" in final["caliber_label"], final["caliber_label"]
+    assert "caliber_label" not in out
+    assert out["coverage"]["vouchers"] == 1
+    assert not any("未记账" in n or "预计余额" in n for n in out["notes"]), out["notes"]
 
 
 def test_余额表说清期初不是年初():

@@ -272,7 +272,7 @@ def test_红字与跨年分组口径不变(db, book, make_voucher, principal):
 
 
 def test_voucher_ids仍受其它筛选约束(db, book, make_voucher, principal):
-    """按 id 反查不是「无条件取回」：年度、状态、金额、科目照旧生效。"""
+    """按 id 反查不是「无条件取回」：年度、金额、科目照旧生效，且不区分已记账/未记账。"""
     in_scope = make_voucher(
         "2026-03-15",
         dr=[("560207", "1000.00", "房租")],
@@ -287,10 +287,10 @@ def test_voucher_ids仍受其它筛选约束(db, book, make_voucher, principal):
     )
     ids = [in_scope.id, draft.id]
 
-    only_posted = call_tool(
+    both = call_tool(
         "search_vouchers", principal, book_id=book.id, year=2026,
-        voucher_ids=ids, include_unposted=False)
-    assert [i["voucher_id"] for i in only_posted["items"]] == [in_scope.id]
+        voucher_ids=ids)
+    assert {i["voucher_id"] for i in both["items"]} == {in_scope.id, draft.id}
 
     too_small = call_tool(
         "search_vouchers", principal, book_id=book.id, year=2026,
@@ -391,33 +391,21 @@ def test_截断报告不描述已被砍掉的行(tmp_path, monkeypatch, db, book
 
 
 def test_默认口径不重复参数文档(db, book, make_voucher, principal):
-    """默认口径（含未记账）下不重复「怎么改成只看已记账」。
-
-    那句是**参数文档**，入参 schema 与工具描述里都写着；每次调用原样重复
-    一遍只会稀释真正需要注意的口径提醒。「这次含了未记账」这件事本身由
-    ``coverage_note`` 在真有未记账凭证时说（带张数），没有时说了就是假话。
-    """
+    """统一口径下不出现 include_unposted / 只读已记账 等口径噪音。"""
     make_voucher(
         "2026-03-15",
         dr=[("560207", "1000.00", "房租")],
         cr=[("1002", "1000.00", "银行付款")],
-        posted=True,
+        posted=False,
     )
     out = call_tool(
         "search_vouchers", principal, book_id=book.id, year=2026, keyword="房租")
-    assert not any("include_unposted=false" in n for n in out["notes"]), out["notes"]
+    assert not any("include_unposted" in n or "未记账" in n for n in out["notes"]), out["notes"]
 
     balance = call_tool(
         "ledger_balance", principal, book_id=book.id, period_code="2026-03")
-    assert not any("include_unposted=false" in n for n in balance["notes"]), (
+    assert not any("include_unposted" in n or "未记账" in n for n in balance["notes"]), (
         balance["notes"])
-
-    # **非默认口径必须说**：这时 agent 手里的数缺一边，一句不提就会把
-    # 「还没记账」读成「没有这笔业务」。
-    only_posted = call_tool(
-        "ledger_balance", principal, book_id=book.id, period_code="2026-03",
-        include_unposted=False)
-    assert any("只读已记账" in n for n in only_posted["notes"]), only_posted["notes"]
 
 
 def test_matched_entries只在与total不等时才解释(db, book, make_voucher, principal):
@@ -460,9 +448,10 @@ def test_工具描述尾巴压到一行且判据齐全():
     from app.mcp.tools.base import AGENT_ANSWER_GUIDE
 
     assert "\n" not in AGENT_ANSWER_GUIDE, "尾巴压成一行：每多一行就多 23 份换行"
-    for keyword in ("只答所问", "不画表", "严禁主动附带", "未记账",
+    for keyword in ("只答所问", "不画表", "严禁主动附带", "不完整",
                     "照抄", "artifact"):
         assert keyword in AGENT_ANSWER_GUIDE, f"尾巴丢了判据：{keyword}"
+    assert "未记账" not in AGENT_ANSWER_GUIDE
     # 再压一轮：244 → 182 字符（666 → 500 字节），23 份合计每次会话少 ~3.8 KB。
     # 判据一条没丢（上面逐个断言），只删例子与重复的修饰词。
     assert len(AGENT_ANSWER_GUIDE) <= 190, len(AGENT_ANSWER_GUIDE)

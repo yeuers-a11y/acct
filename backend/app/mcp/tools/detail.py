@@ -23,7 +23,6 @@
 仅计提未付              费用科目借方 + **负债类**对方（2202 应付账款等）
 不是付款                费用科目借方 + **损益类 / 权益类**对方（内部管理费、
                         本年利润等）—— 内部抵消与结转，只动账面不动钱
-有凭证但未记账          ``voucher.status == "UNPOSTED"``
 本期无记录              该期间该科目一条相关凭证都没有
 ======================  ====================================================
 
@@ -96,7 +95,6 @@ from app.mcp.caliber import (
     clause_matches_text,
     current_period,
     decompose_search_clauses,
-    posting_caliber_label,
     find_period_by_code,
     is_cash_code,
     iso,
@@ -130,7 +128,6 @@ from app.mcp.schemas import (
 )
 from app.mcp.tools.base import (
     BookId,
-    IncludeUnposted,
     LooseText,
     Page,
     PageSize,
@@ -187,9 +184,8 @@ def _max_merge_vouchers() -> int:
 _DESC_SEARCH = (
     "检索账套里的凭证。可按年度、科目、关键字、日期区间、金额区间筛选，"
     "结果分页返回（带过滤后的总条数）。"
-    "**默认已记账与未记账凭证都读**（当期通常还没结账，未记账凭证是常态；"
-    "每张凭证都带 status 标明记账状态）；要只看已记账请传 include_unposted=false。"
-    "status 不传时按 include_unposted 决定，显式传了以你传的为准。"
+    "统一纳入全部凭证，不区分已记账/未记账财务口径（每张凭证上的 status 仅用于标识"
+    "该凭证是否已锁定不可直接改删：POSTED 已锁定 / UNPOSTED 可修改或删除）。"
     "默认只返回凭证头和合计；要逐条分录请传 include_entries=true。"
     "科目可以传父科目：会自动展开到它的末级科目再查（凭证只挂末级），"
     "不会静默返回 0 条。"
@@ -211,7 +207,7 @@ _DESC_SEARCH = (
     "group_by=counterparty 时，「对方」取同一张凭证里方向相反、金额最大的那条"
     "分录（并列取科目编码小的），单边凭证归入「（无对方分录）」。"
     "分组按每条分录的摘要 / 科目 / 期间 / 方向分桶，借贷合计按列求和、负数照减，"
-    "与凭证合计同口径；groups[] 行上**没有 status**，默认口径下它的合计含未记账金额。"
+    "与凭证合计同口径。"
     "每条分录带 `counterparty_cash`（对方是不是现金类科目）：对方是现金类"
     "（1001/1002/1012）⇒ 钱付了；对方是负债类 ⇒ 只计提没付。"
     "**对方是损益类或权益类 ⇒ 这条不是付款依据**：损益类对方多半是内部抵消"
@@ -220,8 +216,9 @@ _DESC_SEARCH = (
     "计提了还没付。`counterparty_cash=false` **不等于没付**，看对方科目类别再判。"
     "付款金额按**整张凭证**里该科目的分录合计，不要只取其中一条。"
     "每一张凭证都带 `version`（乐观锁令牌）与 `attachments`（附单据张数）："
-    "要**修改**一张未记账凭证时，先用 status=UNPOSTED 配 include_entries=true "
-    "把它查全，再把 `version` 原样带进提案的 expected_version。"
+    "要**修改或删除**一张凭证时，先配 include_entries=true 把它查全，"
+    "若 status=POSTED（已锁定）需先走 propose_accounting_changes 的 unpost_vouchers 解锁，"
+    "再把 `version` 原样带进提案的 expected_version。"
     "传 entries_filter=match_only 时，分录只给命中过滤条件的那几条（同一张"
     "凭证的合计仍按整张算）—— 查多租户/多笔合并的复合凭证时强烈建议传它，避免无关分录撑大返回体触发 artifact。"
     "此时用 items[].entries_returned / entries_complete 判断分录是否完整；"
@@ -269,8 +266,6 @@ _DESC_BALANCE = (
     "group_by_period=true 时 period_rows 给出窗口内**每一期**的期初/借方/"
     "贷方/期末（余额带符号），回答「这个科目每个月进出多少」不用再按 12 次"
     "单期查询拼。"
-    "默认**含未记账凭证**（与界面上余额表的默认开关一致）；只看已记账请传 "
-    "include_unposted=false。"
     "输出体积：numeric=true 让金额变成 JSON 数字（便于加总）；format=tsv 配 "
     "fields=code,name,closing 给一张制表符分隔的紧凑表（这时 rows 为空）。"
     "**exclude_carry_forward 在本工具默认 false（含结转）**，与 monthly_detail "
@@ -283,8 +278,8 @@ _DESC_BALANCE = (
     "查 2026-12 拿到的是 2026-11 月末的数；要年初到现在的发生额看 ytd_debit / ytd_credit。"
     "**父科目行（included_in_totals=false）是它下面末级科目的和** —— "
     "别把父级行与末级行再加一遍（同一笔钱数两遍）。"
-    "**要与利润表勾稽**：传 from_period_code=年初、period_code=期末、exclude_carry_forward=true，"
-    "include_unposted 与 render_report 取同一个值 —— 这时余额表的 ytd_credit/ytd_debit 与利润表的「本年累计」是**同一口径**，可以直接比。"
+    "**要与利润表勾稽**：传 from_period_code=年初、period_code=期末、exclude_carry_forward=true"
+    " —— 这时余额表的 ytd_credit/ytd_debit 与利润表的「本年累计」是**同一口径**，可以直接比。"
     "返回体形状：rows[] 是余额行（顶层），试算合计在 check，逐期行在 period_rows"
     "（group_by_period=true 时）；分页看 paging.page_size_effective / returned。"
     "**压缩（compress 参数，默认 full）**："
@@ -317,34 +312,6 @@ def _money_param(value, name: str) -> Optional[Decimal]:
     if not amount.is_finite():
         raise McpBadRequest(f"{name} 必须是有限金额：{value!r}")
     return amount
-
-
-def _status_filter(status: Optional[str], include_unposted: bool) -> Optional[str]:
-    """把 ``status`` 与 ``include_unposted`` 合成一个查询过滤。
-
-    **显式传了 ``status`` 就以它为准；不传才由 ``include_unposted`` 决定。**
-    ``include_unposted`` 默认 true，所以不传 status 的默认查询是「已记账 +
-    未记账」——当期还没结账，未记账凭证是常态，一次调用就该拿全；只看已记账
-    传 ``include_unposted=false`` 或 ``status=POSTED``。
-
-    ``query_vouchers`` 自己**不带**状态过滤（传 ``None`` 就是全都要），
-    所以工具层必须显式给 —— 否则「只看已记账」这条口径（``include_unposted``
-    为 false 时）在第一层就漏了，agent 会把未记账的凭证当成已入账的事实。
-    """
-    if status is None or not str(status).strip():
-        return None if include_unposted else "POSTED"
-    value = str(status).strip().upper()
-    if value == "ALL":
-        return None
-    if value not in ("POSTED", "UNPOSTED"):
-        raise McpBadRequest(
-            "status 只能是 POSTED（已记账）/ UNPOSTED（未记账）/ ALL")
-    return value
-
-
-def _status_given(status: Optional[str]) -> bool:
-    """调用方有没有**显式**传 ``status``（空串算没传，与 ``_status_filter`` 同判据）。"""
-    return status is not None and bool(str(status).strip())
 
 
 def _subject_map(db, subject_ids) -> dict[int, Subject]:
@@ -868,7 +835,6 @@ _ZERO = Decimal("0")
 
 def _carry_forward_amounts(db, book_id: int, first_ord: int, last_ord: int,
                            subjects: Iterable[Subject],
-                           include_unposted: bool = True
                            ) -> dict[tuple[str, int], list[Decimal]]:
     """结转凭证在窗口内的发生额：``{(科目编码, 期间 ord): [借, 贷]}``。
 
@@ -879,14 +845,7 @@ def _carry_forward_amounts(db, book_id: int, first_ord: int, last_ord: int,
 
     **一次聚合查询**，调用方按区间自己折。判据与 ``search_vouchers`` 的
     ``exclude_carry_forward`` 同一条（``organize.carry_forward_clause``），
-    不在这里另写一份「什么是结转凭证」。
-
-    **记账状态跟余额引擎一致（``include_unposted``）。** 余额行来自
-    ``balance_sheet_of_accounts``，它按 ``include_unposted`` 决定要不要
-    未记账凭证；这里若不看状态，就会把「引擎根本没算进来的那张未记账结转」
-    再减一次 —— 期末凭空翻倍、贷方出现负数，而行内仍然自洽（期初+借−贷=期末），
-    看不出来。首次结转生成的结转凭证**恒为未记账**（``periods.py`` 的
-    ``keep_posted``），所以这不是假想形态。
+    不在这里另写一份「什么是结转凭证」。统一纳入全部凭证，不区分记账状态。
     """
     stmt = (
         select(Subject.code, Entry.direction, Period.ord,
@@ -899,8 +858,6 @@ def _carry_forward_amounts(db, book_id: int, first_ord: int, last_ord: int,
                                          to_ord=last_ord),
                     Period.ord >= first_ord, Period.ord <= last_ord))
         .group_by(Subject.code, Entry.direction, Period.ord))
-    if not include_unposted:
-        stmt = stmt.where(Voucher.status == "POSTED")
     rows = db.execute(stmt).all()
     raw: dict[tuple[str, int], list[Decimal]] = {}
     for code, direction, ord_, amount in rows:
@@ -1049,7 +1006,6 @@ def _search_vouchers_zero_hints(
     min_amt: Optional[Decimal],
     max_amt: Optional[Decimal],
     match_abs_amount: bool,
-    status_filter: Optional[str],
     period_label: str,
     time_budget_seconds: float = 2.0,
 ) -> list[str]:
@@ -1094,8 +1050,6 @@ def _search_vouchers_zero_hints(
             )
             .distinct()
         )
-        if status_filter:
-            other_stmt = other_stmt.where(Voucher.status == status_filter)
         for tok in probe_tokens:
             like = f"%{tok}%"
             other_stmt = other_stmt.where(or_(
@@ -1273,12 +1227,6 @@ def search_vouchers(
     any_keyword: Annotated[LooseText, Field(
         description="懒人全字段搜：同时匹配凭证号、备注、分录摘要与科目编码/名称"
                     "（支持空格多词 AND，自动展开父科目）；拿不准词在科目还是摘要时直接用它")] = None,
-    status: Annotated[Optional[str], Field(
-        description="凭证状态：POSTED 已记账 / UNPOSTED 未记账 / ALL 全部。"
-                    "**不传＝按 include_unposted 决定**（默认两者都读）；"
-                    "显式传了以你传的为准",
-        json_schema_extra={"enum": ["POSTED", "UNPOSTED", "ALL", None]})] = None,
-    include_unposted: IncludeUnposted = True,
     date_from: Annotated[Optional[str], Field(
         description="凭证日期下界，含当天，格式 YYYY-MM-DD")] = None,
     date_to: Annotated[Optional[str], Field(
@@ -1400,33 +1348,6 @@ def search_vouchers(
                 f"period_code（{target_period.code}）与 year（{year}）不一致，请保持同一年度。")
         target_years = [resolved_year]
 
-    status_filter = _status_filter(status, include_unposted)
-    if status_filter is None:
-        if _status_given(status):
-            notes.append(
-                "本次**已记账与未记账凭证都读了**（你传了 status=ALL，它优先于 "
-                "include_unposted；未记账的带 status=UNPOSTED 标记）。")
-        # **默认口径下这里一个字都不说。**
-        #
-        # 原来每次调用都补一句「已记账与未记账都读了；只看已记账请传
-        # include_unposted=false」。后半句是**参数文档**，不是本次结果的口径
-        # 提醒 —— 调用方真要只看已记账时，工具描述与入参 schema 本来就在它
-        # 眼前；而「这次含了未记账」这件事本身，``coverage_note`` 已经在
-        # 真正有未记账凭证时说过一遍（带张数），没有时说了就是假话。
-        # 所以这句话在默认路径上要么重复、要么无中生有，两种都是噪音。
-    elif status_filter == "POSTED":
-        how = ("你传了 status=POSTED，它优先于 include_unposted"
-               if _status_given(status) else "include_unposted=false")
-        back = ("要把未记账的也读进来：传 status=ALL 或去掉 status。"
-                if _status_given(status) else "要看全量请去掉 include_unposted=false。")
-        notes.append(
-            f"本次**只读已记账凭证**（{how}）；未记账凭证未纳入，coverage 里会写明"
-            f"还有多少张没算进来。{back}")
-    else:
-        notes.append(
-            "本次**只读未记账凭证**（你传了 status=UNPOSTED，它优先于 "
-            "include_unposted）；这些凭证还没过账，金额是「记账后的预计数」，"
-            "不是「已入账数」。要把已记账的也读进来：传 status=ALL 或去掉 status。")
     # **字段含义只在「两个数真的不一样」时才解释。**
     #
     # ``matched_entries`` 是命中分录条数、``total`` 是命中凭证张数 —— 两者
@@ -1793,7 +1714,7 @@ def search_vouchers(
     selection = voucher_selection(
         book_id, from_period=from_period, to_period=to_period,
         years=(target_years if multi_year else None),
-        date_from=d_from, date_to=d_to, status=status_filter,
+        date_from=d_from, date_to=d_to, status=None,
         keyword=keyword, any_keyword_tokens=any_tokens_resolved or None,
         min_amount=min_amt, max_amount=max_amt,
         match_abs_amount=match_abs_amount, subject_ids=ids or None,
@@ -1833,7 +1754,6 @@ def search_vouchers(
                 min_amt=min_amt,
                 max_amt=max_amt,
                 match_abs_amount=match_abs_amount,
-                status_filter=status_filter,
                 period_label=(target_period.code if target_period is not None
                               else str(target_years[0])),
             )
@@ -2005,17 +1925,6 @@ def search_vouchers(
             groups, group_totals = _group_vouchers(
                 hit_set or [], group_key, db,
                 entry_matches=_entry_matches if group_scope == "match_only" else None)
-        # 分组行本身**没有** status 字段：不说清楚，agent 会把「1000 已记账
-        # + 3260 草稿」的 4260 当成已入账的数。汇总范围是**全部命中凭证**
-        # （不止当前页），所以别叫它去看 items[].status —— 页外的看不到。
-        if status_filter is None:
-            notes.append(
-                "groups[] 行上没有 status：本口径的合计**含未记账凭证**的金额"
-                "（范围是全部命中凭证，不止当前页）。")
-        elif status_filter == "UNPOSTED":
-            notes.append(
-                "本口径下 groups[] / group_totals 只含**未记账**凭证的金额 —— "
-                "那是「记账后的预计数」，不是已入账数。")
         # **分组要截断**：一次 250+ 组能把真正要看的那几组淹掉，而
         # 「这次到底有多少组」必须仍然看得见 —— 所以 group_total 给全量
         # 组数、group_totals 给全量合计，**只有 groups[] 被截断**。
@@ -2052,22 +1961,8 @@ def search_vouchers(
         # **按真正查询的期间统计**：传了 period_code 时只查那一期，
         # 用整年统计会把「6 月空、同年别处有凭证」说成 FULL。
         db, book_id, effective_periods,
-        # **标签要与真正用的状态过滤一致** —— ``status`` 可以是
-        # ``POSTED`` / ``UNPOSTED`` / ``ALL``（``status_filter`` 为
-        # ``None`` 表示不限），标签说错等于告诉 agent 「我按已记账口径
-        # 取的数」，而实际取的是未记账。
-        include_unposted=(status_filter in (None, "UNPOSTED")),
-        include_posted=(status_filter in (None, "POSTED")),
-        # **日期要跟着收窄**：期间是天生的整年，传了 date_from/date_to 却按
-        # 整年数，就会把「4 月一张草稿都没有」说成「4 月可能还没记账」。
         date_from=d_from, date_to=d_to)
-    cov_note = coverage_note(
-        coverage,
-        # **只有「调用方自己要只看已记账」时**才给「去掉 include_unposted=false
-        # 就是全量」这句 —— 显式传了 status 的路径上它什么都不会变，是坏建议。
-        revert_hint=("include_unposted=false"
-                     if status_filter == "POSTED" and not _status_given(status)
-                     else None))
+    cov_note = coverage_note(coverage)
     if cov_note:
         notes.insert(0, cov_note)
 
@@ -2092,7 +1987,7 @@ def search_vouchers(
 # --------------------------------------------------------------------- 科目余额表
 
 
-def _period_entry_counts(db, book_id: int, window_periods, include_unposted: bool,
+def _period_entry_counts(db, book_id: int, window_periods,
                           subjects_by_year: dict) -> dict[tuple[str, str], int]:
     """窗口内每个 (期间, 科目) 的**真实分录条数**。
 
@@ -2110,8 +2005,6 @@ def _period_entry_counts(db, book_id: int, window_periods, include_unposted: boo
         for s in subs:
             id_to_code[int(s.id)] = s.code
     conds = [Voucher.period_id.in_([int(p.id) for p in window_periods])]
-    if not include_unposted:
-        conds.append(Voucher.status == "POSTED")
     stmt = (
         select(Voucher.period_id, Entry.subject_id, func.count(Entry.id))
         .join(Voucher, Voucher.id == Entry.voucher_id)
@@ -2178,7 +2071,6 @@ def ledger_balance(
         description="format=tsv 时的列，默认 code,name,closing；可选字段与 rows 的"
                     "键相同，另外还认 side、category、included_in_totals、"
                     "contains_carry_forward")] = None,
-    include_unposted: IncludeUnposted = True,
     group_by_period: Annotated[bool, Field(
         description="要不要按期间展开：true 时 period_rows 给出窗口内每一期的"
                     "期初/借方/贷方/期末（回答「这个科目每个月进出多少」"
@@ -2238,16 +2130,6 @@ def ledger_balance(
     subject_scope = check_enum(subject_scope, ("all", "top", "leaf"), "subject_scope")
     fmt = check_enum(format, ("json", "tsv"), "format")
 
-    # **默认口径下不重复「含未记账」。** ``coverage_note`` 在这个区间真有未记账
-    # 凭证时已经说过一遍（并带张数），没有时说了就是假话；而「怎么改成只看
-    # 已记账」是参数文档，入参 schema 里写着。
-    #
-    # **非默认口径（调用方自己要求只看已记账）必须说** —— 这时候 agent 手里
-    # 的数是缺一边的，一句不提就会把「还没记账」读成「没有这笔业务」。
-    if not include_unposted:
-        notes.append(
-            "本次**只读已记账凭证**（include_unposted=false）：未记账凭证未纳入，"
-            "coverage 里会写明这个区间里还有多少张没算进来。")
     # 「父科目行不计入合计、行之和 ≠ 合计」是静态口径，写在工具说明与
     # subject_scope 的入参说明里；默认档位（all）也要说的事不放进每次回包。
     if from_period is not None:
@@ -2342,9 +2224,9 @@ def ledger_balance(
                 "只要某一个编码那一行，请用 keyword 精确过滤编码。")
 
     from app.ledger.engine import LedgerEngine
-    eng = LedgerEngine.for_ledger(db, book_id, include_unposted)
+    eng = LedgerEngine.for_ledger(db, book_id, True)
     rows, check = balance_sheet_of_accounts(
-        db, book_id, subjects, period, include_unposted,
+        db, book_id, subjects, period, True,
         from_period=from_period, eng=eng)
     rows = filter_balance_rows(rows, subject_scope)
     path_by_sid = build_subject_paths_from_loaded(subjects)
@@ -2378,7 +2260,7 @@ def ledger_balance(
     cf_amounts = (
         _carry_forward_amounts(
             db, book_id, min(window_first_ord, year_first_ord), period.ord,
-            subjects, include_unposted=include_unposted)
+            subjects)
         if has_profit_rows else {}
     )
     cf_window = _fold_amounts(cf_amounts, window_first_ord, period.ord) if cf_amounts else {}
@@ -2649,7 +2531,7 @@ def ledger_balance(
             if not target_subs:
                 continue
             prows, _ = balance_sheet_of_accounts(
-                db, book_id, target_subs, p, include_unposted, eng=eng)
+                db, book_id, target_subs, p, True, eng=eng)
             for row in prows:
                 debit, credit = cf_amounts.get(
                     (row["code"], p.ord), (_ZERO, _ZERO))
@@ -2698,7 +2580,7 @@ def ledger_balance(
         # 「有发生额但净额为零」—— 红字冲销可能净额为零但有分录，
         # 所以判据是**真实条数**，不是净发生额。
         entry_counts = _period_entry_counts(
-            db, book_id, window_periods, include_unposted, subjects_by_year)
+            db, book_id, window_periods, subjects_by_year)
         for row in period_rows:
             n = entry_counts.get((row["period_code"], row["code"]), 0)
             row["entries"] = n
@@ -2719,11 +2601,9 @@ def ledger_balance(
                 f"未指定 from_period_code，本次逐期覆盖该年度首期至 "
                 f"{period.code}。")
 
-    # 期末余额依赖账套首期以来的全部发生额；coverage 只看本期会把早期
-    # 未记账凭证藏掉，报出一个错误的 FULL。
+    # 期末余额依赖账套首期以来的全部发生额；coverage 覆盖首期至本期。
     window = [p for p in book_periods if p.ord <= period.ord]
-    coverage = voucher_coverage(
-        db, book_id, window, include_unposted=include_unposted)
+    coverage = voucher_coverage(db, book_id, window)
     if window:
         notes.append(
             f"coverage 覆盖 {window[0].code} ~ {window[-1].code}"
@@ -2731,18 +2611,6 @@ def ledger_balance(
     cov_note = coverage_note(coverage)
     if cov_note:
         notes.insert(0, cov_note)
-    if include_unposted and (coverage.get("unposted_vouchers") or 0) > 0:
-        # **余额含未记账 ⇒ 它是「预计余额」，不是「已入账余额」。**
-        # 未记账凭证还能被改、被删，账一记上这个数就会变 —— 不说清楚，
-        # agent 会把它当正式账上余额报给用户。
-        # 这里**只留定性**：张数由 coverage_note 统一给，而且是**期间级**的
-        # （账套自首期至本期、不按科目过滤），写成「本次余额含 N 张」会把别的
-        # 科目的未记账凭证算到这几行余额头上。
-        # **同一个回包里一条口径只说一次。** 张数与「记上账后这个数会变」由
-        # ``coverage_note`` 给（它是期间级的那份，最准确）；这里只留它没有的
-        # 那一定性：这是「预计余额」，不是「已入账余额」。
-        notes.append(
-            "本次余额是**记账后的预计余额**，不是「已入账余额」。")
 
     # ----------------------------------------------------------------- 跨账套附加成员
     extra_results: Optional[list[dict[str, Any]]] = None
@@ -2783,9 +2651,9 @@ def ledger_balance(
                 })
                 continue
 
-            m_eng = LedgerEngine.for_ledger(db, m_bid, include_unposted)
+            m_eng = LedgerEngine.for_ledger(db, m_bid, True)
             m_rows, m_check = balance_sheet_of_accounts(
-                db, m_bid, m_subjects, m_period, include_unposted,
+                db, m_bid, m_subjects, m_period, True,
                 from_period=m_from, eng=m_eng)
             m_path_map = build_subject_paths_from_loaded(m_subjects)
             m_rows = [r for r in filter_balance_rows(m_rows, subject_scope) if _keep_row(r, m_path_map)]
@@ -2798,7 +2666,7 @@ def ledger_balance(
             m_cf = (
                 _carry_forward_amounts(
                     db, m_bid, min(m_win_first, m_yr_first), m_period.ord,
-                    m_subjects, include_unposted=include_unposted)
+                    m_subjects)
                 if m_has_profit else {}
             )
             m_cf_win = _fold_amounts(m_cf, m_win_first, m_period.ord) if m_cf else {}
@@ -2856,7 +2724,7 @@ def ledger_balance(
                     "要逐页取请按 book_id 单独查。")
             m_filtered = _filtered_totals(m_adj, numeric_out)
             m_cov_periods = [p for p in m_periods if p.ord <= m_period.ord]
-            m_cov = voucher_coverage(db, m_bid, m_cov_periods, include_unposted=include_unposted)
+            m_cov = voucher_coverage(db, m_bid, m_cov_periods)
             m_cov_note = coverage_note(m_cov)
             if m_cov_note:
                 m_notes.append(m_cov_note)
@@ -2867,11 +2735,8 @@ def ledger_balance(
                 "total": m_total, "rows": m_out_rows, "check": m_out_check,
                 "filtered": m_filtered,
                 "coverage": m_cov, "notes": m_notes, "error": None,
-                "caliber_label": posting_caliber_label(include_unposted, m_cov),
             })
 
-    # **口径标签**：草稿／已记账 —— 与报表共用同一份文案（caliber.posting_caliber_label）。
-    cal_label = posting_caliber_label(include_unposted, coverage)
     # **含结转时，损益科目的期末余额是被冲平的。** 实测子代理差点把
     # 「收入科目 closing=0.00」读成「没有收入」—— 那是结转凭证把它冲掉了。
     cf_rows = [r for r in out_rows if r.get("contains_carry_forward")]
@@ -2944,7 +2809,6 @@ def ledger_balance(
     return envelope(LedgerBalanceResult,
         caliber="ledger", notes=notes, book_id=book_id, year=period.year,
         carry_forward_excluded=exclude_carry_forward,
-        caliber_label=cal_label,
         period=period.code,
         from_period=(from_period.code if from_period is not None else None),
         total=total, page=current_page, page_size=size,
@@ -3085,7 +2949,6 @@ def monthly_detail(
     exclude_carry_forward: Annotated[bool, Field(
         description="是否剔除损益结转凭证；默认 true —— 结转会把损益科目的"
                     "本期发生额冲平，收入/费用统计算进去就重复了")] = True,
-    include_unposted: IncludeUnposted = True,
     numeric: Annotated[bool, Field(
         description="金额返回 JSON 数字而不是两位小数字符串")] = False,
     page: Page = 1,
@@ -3098,7 +2961,6 @@ def monthly_detail(
     * ``code_prefix`` / ``subject_ids`` —— **至少给一个**，圈定科目；
       父科目自动展开到末级（凭证只挂末级科目）。
     * ``exclude_carry_forward`` —— 默认 ``true``：剔除损益结转凭证。
-    * ``include_unposted`` —— 默认把未记账凭证也算进来（每行带 ``status``）。
     """
     tc = current_tool_context(ctx)
     require_book(tc, book_id)
@@ -3156,9 +3018,6 @@ def monthly_detail(
     conditions = [Entry.book_id == book_id, Voucher.book_id == book_id,
                 Entry.period_ord == period.ord, Voucher.period_id == period.id,
                 Entry.subject_id.in_(leaf_ids)]
-    status_filter = _status_filter(None, include_unposted)
-    if status_filter:
-        conditions.append(Voucher.status == status_filter)
     if exclude_carry_forward:
         conditions.append(not_(carry_forward_clause(
             book_id, from_ord=period.ord, to_ord=period.ord)))
@@ -3184,7 +3043,6 @@ def monthly_detail(
             "subject_name": subject.name,
             "date": iso(voucher.voucher_date),
             "voucher_no": voucher.voucher_no,
-            "status": voucher.status,
             "summary": entry.summary or "",
             "debit": _money_view(
                 amount if entry.direction == "DEBIT" else _ZERO, numeric),
@@ -3230,16 +3088,11 @@ def monthly_detail(
         notes.append(
             "本次含损益结转凭证 —— 损益类科目的发生额会被结转冲平，"
             "统计收入/费用时可能重复计入。")
-    # 含未记账是默认口径，工具说明与 coverage 已经说过；只有调用方
-    # **显式**要求只看已记账时才需要提醒「你这次少了一半」。
-    if not include_unposted:
-        notes.append("本次只读已记账凭证。")
     if current_page * size < total:
         notes.append(
             f"本次返回第 {current_page} 页的 {len(out_rows)} 条，**后面还有未返回分录**"
             f"（total={total}，本页已省略 {total - len(out_rows)} 条）；翻页用 page。")
-    coverage = voucher_coverage(
-        db, book_id, [period], include_unposted=include_unposted)
+    coverage = voucher_coverage(db, book_id, [period])
     cov_note = coverage_note(coverage)
     if cov_note:
         notes.insert(0, cov_note)
@@ -3437,10 +3290,10 @@ _DESC_FUND_LINE = (
     "普通账户账面侧请用 find_subjects + ledger_balance / search_vouchers；"
     "共享卡账面侧请用 get_shared_card_ledger_line(card_id=...)，再与银行侧逐笔核对。"
     "普通账户可传 row_status 筛选流水处理状态（单值或非空数组）；"
-    "POSTED 仅表示已关联凭证，不代表凭证已记账，OPEN 或无关联不证明账上没有凭证。"
+    "POSTED 表示已关联凭证，OPEN 或无关联不证明账上没有凭证。"
     "筛选只影响 rows 和分页 total，summary、issues 与余额仍覆盖完整日期范围。"
     "共享卡（含自动改道）不支持 row_status，指定时返回参数错误。"
-    "共享卡 reconciled 仅表示进入有效人工核对组，与余额相等及凭证记账无关。"
+    "共享卡 reconciled 仅表示进入有效人工核对组，与余额相等无关。"
     "对账单没提供账号时 bank_account_no 为空串 —— 不能据此推断账号。"
     "共享卡**连一条可读流水都没有**时（还没上传对账单，或文件没解析出流水行）"
     "回的是空线而不是报错：total=0、chain_status=UNVERIFIABLE、notes 里说明"
@@ -3449,8 +3302,7 @@ _DESC_FUND_LINE = (
     "**summary.statements 给出本次窗口覆盖了哪几份对账单**（各自起止日期与贡献笔数）—— "
     "**银行侧数据止于哪天看这里**；某个月份没有对账单，那一段就是没有银行侧数据，"
     "不是「那个月没有收支」。"
-    "本工具不修改任何数据。**返回体形状（键名以这里为准）**：流水行在 `rows[]`，每行主键 `id` 是流水 id；日期字段是 `tx_date` 与 `tx_time`（**不是 `date`**），收支方向是 `direction`（IN/OUT），处理状态是 `status`（OPEN/POSTED/IGNORED/REVIEW），对侧户名是 `counterparty_name`，已关联的凭证是 `matched_voucher_id`（**共享卡不输出这组字段**），**那张凭证记没记账**是 `matched_voucher_status`"
-    "（行上的 status=POSTED 只说明「已关联」，不等于已记账 —— 两个字段同名异义）。"
+    "本工具不修改任何数据。**返回体形状（键名以这里为准）**：流水行在 `rows[]`，每行主键 `id` 是流水 id；日期字段是 `tx_date` 与 `tx_time`（**不是 `date`**），收支方向是 `direction`（IN/OUT），处理状态是 `status`（OPEN/POSTED/IGNORED/REVIEW），对侧户名是 `counterparty_name`，已关联的凭证是 `matched_voucher_id`（**共享卡不输出该字段**）。"
     "**format=\"tsv\" 给一张制表符分隔的紧凑表**（数据在 table，rows 为空），"
     "配 fields 裁剪列 —— 明细多时用它，别去点 15 分钟就失效的 artifact 临时链接。"
 )
@@ -3467,7 +3319,7 @@ _FUND_LINE_TSV_DEFAULT = ("tx_date", "direction", "amount", "balance",
 _FUND_LINE_TSV_COLUMNS = frozenset({
     "id", "tx_date", "date", "tx_time", "direction", "amount", "balance", "summary",
     "purpose", "counterparty_name", "counterparty_account", "status",
-    "before_balance", "matched_voucher_id", "matched_voucher_status",
+    "before_balance", "matched_voucher_id",
     "source_count",
 })
 
@@ -3522,7 +3374,7 @@ def get_fund_line(
         json_schema_extra={"enum": ["asc", "desc"]})] = "asc",
     row_status: Annotated[Optional[Union[FundRowStatus,
         Annotated[list[FundRowStatus], Field(min_length=1)]]], Field(
-        description="仅普通账户：OPEN 待处理 / POSTED 已关联凭证（不等于已记账）/ IGNORED 已忽略 / REVIEW 待复核；"
+        description="仅普通账户：OPEN 待处理 / POSTED 已关联凭证 / IGNORED 已忽略 / REVIEW 待复核；"
                     "单值或非空数组，重复值去重；不传或 null 不过滤。共享卡含自动改道不支持；"
                     "只筛选行与分页总数，不改变完整范围汇总、余额及异常")] = None,
     keyword: Annotated[LooseText, Field(
@@ -3544,7 +3396,7 @@ def get_fund_line(
                     "summary,counterparty_name,status。可用列：id,tx_date,tx_time,"
                     "direction,amount,balance,summary,purpose,counterparty_name,"
                     "counterparty_account,status,before_balance,matched_voucher_id,"
-                    "matched_voucher_status,source_count")] = None,
+                    "source_count")] = None,
 ) -> FundLineResult:
     """读取单成员或跨账套资金卡的连续银行资金线。"""
     order = check_enum(order, ("asc", "desc"), "order")
@@ -3757,19 +3609,6 @@ def get_fund_line(
         if not include_sources:
             item["sources"] = []
         rows.append(item)
-    # **关联凭证的记账状态**。流水行的 status=POSTED 只说明「已关联凭证」，
-    # 那张凭证**记没记账**是另一件事 —— 而两处字段都叫 POSTED，agent 很容易读反。
-    voucher_ids = {int(r["matched_voucher_id"]) for r in rows
-                   if r.get("matched_voucher_id")}
-    voucher_status: dict[int, str] = {}
-    if voucher_ids:
-        for vid, vstat in tc.db.execute(
-                select(Voucher.id, Voucher.status).where(Voucher.id.in_(voucher_ids))
-        ).all():
-            voucher_status[int(vid)] = vstat
-    for item in rows:
-        if item.get("matched_voucher_id"):
-            item["matched_voucher_status"] = voucher_status.get(int(item["matched_voucher_id"]))
     tc.count(total)
     notes = []
     broken = int(line["summary"].get("broken_count") or 0)
@@ -3871,18 +3710,16 @@ _DESC_ACCOUNT_LEDGER = (
     "（`*_counts`）与连续零发生段（`*_zero_runs`）。仅在 JSON 传输模式（`MCP_RESPONSE_FORMAT=json`）或下载 artifact JSON 文件时，"
     "`rows` / `periods` 为空、数据以列式放在 `rows_compressed` / `periods_compressed`"
     "（标量整列广播、数组取第 i 项，行数看 `counts.row_count`；`none`=行数组原样，`columns`=纯列式，`full`=列式+连续零发生段）。"
-    "行上的 `posted` 与 `voucher_status` 说的是**同一件事**（那张凭证记没记账）："
-    "posted=false ⇔ voucher_status=UNPOSTED（未记账），它们不是两个维度，别当成两回事。"
     "传 include_counterparty=true 时，每行附带对侧科目与 counterparty_cash，一步确认是否实际收付款。"
     "book_balance / aggregate_balance 与 summary.closing 带符号（借正贷负）；"
     "summary 同时提供非负绝对值 `closing_abs` 与方向 `side`（与 find_subjects / ledger_balance 的 `closing`+`side` 口径一一对应）。行上的 reconciled 表示这一笔**是否在有效的"
     "人工核对组里** —— 普通账户没有人工核对组，所以恒为 false，不能读成「从未核对」，"
-    "也与两侧余额是否相等、凭证是否记账无关。只读。**返回体形状（键名以这里为准）**：账面分录在 `rows[]`，每行主键 `id` 是分录 id；逐期汇总在 `periods[]`（每行带 `count` 该期分录条数与 `zero_activity` 该期有没有分录 —— 判据是**真实条数**，红字冲销可能净额为零但有分录）。**损益科目的 periods[] 含结转**：收入科目每期有一条收入分录和一条「期间损益结转」分录，所以 debit 与 credit 都是同一个数（如 1,667 / 1,667）—— 那是**结转前后各记一次**，不是两笔收入。要「当月收入」请用 monthly_detail（默认剔除结转）。"
+    "也与两侧余额是否相等无关。只读。**返回体形状（键名以这里为准）**：账面分录在 `rows[]`，每行主键 `id` 是分录 id；逐期汇总在 `periods[]`（每行带 `count` 该期分录条数与 `zero_activity` 该期有没有分录 —— 判据是**真实条数**，红字冲销可能净额为零但有分录）。**损益科目的 periods[] 含结转**：收入科目每期有一条收入分录和一条「期间损益结转」分录，所以 debit 与 credit 都是同一个数（如 1,667 / 1,667）—— 那是**结转前后各记一次**，不是两笔收入。要「当月收入」请用 monthly_detail（默认剔除结转）。"
 )
 
 _ACCOUNT_LEDGER_ROW_FIELDS = frozenset({
     "id", "voucher_id", "book_id", "book_name", "period",
-    "voucher_date", "voucher_no", "posted", "voucher_status",
+    "voucher_date", "voucher_no",
     "subject_code", "subject_name", "summary", "direction",
     "amount", "book_balance", "aggregate_balance", "filtered_balance",
     "reconciled", "counterparty_cash", "counterparty_subjects",
@@ -3933,7 +3770,6 @@ def get_account_ledger_line(
     fields: Annotated[Optional[list[str]], Field(
         description="可选：指定返回的分录列（json 与 tsv 均生效，如 ['voucher_date','voucher_no','summary','direction','amount','book_balance']）；"
                     "format=tsv 不传时默认返回核心列（拆户自动含 filtered_balance，含对侧科目时自动附带对侧列）")] = None,
-    include_unposted: IncludeUnposted = True,
     order: Annotated[str, Field(
         description="分录排序：asc 正序（默认）/ desc 倒序（余额仍按正序滚动）",
         json_schema_extra={"enum": ["asc", "desc"]})] = "asc",
@@ -4048,8 +3884,7 @@ def get_account_ledger_line(
         else raw_periods_mode
     )
 
-    detail = detail_ledger(db, book_id, int(subject.id), from_period, period,
-                           include_unposted)
+    detail = detail_ledger(db, book_id, int(subject.id), from_period, period, True)
 
     entries: list[dict[str, Any]] = []
     counts: dict[str, int] = {}
@@ -4069,8 +3904,6 @@ def get_account_ledger_line(
             "period": month,
             "voucher_date": row.get("voucher_date") or "",
             "voucher_no": row.get("voucher_no") or "",
-            "posted": (row.get("status") == "POSTED"),
-            "voucher_status": row.get("status") or "",
             "subject_code": row.get("subject_code") or subject.code,
             "subject_name": row.get("subject_name") or subject.name,
             "summary": row.get("summary") or "",
@@ -4197,10 +4030,6 @@ def get_account_ledger_line(
         notes.append(
             "direction 是**会计方向**（DEBIT=借方、CREDIT=贷方），与银行方向相反"
             "（收钱=借方）。")
-    if not include_unposted:
-        notes.append(
-            "本次只含已记账凭证（include_unposted=false）：未记账的草稿不在线上，"
-            "余额也会少掉它们。")
     if card is not None:
         notes.append(
             f"这个科目登记在共享卡「{card.get('name') or card.get('id')}」上："
@@ -4352,20 +4181,14 @@ def get_account_ledger_line(
         notes.append("这个范围内没有匹配的账面分录。" if kw_tokens else "这个范围内没有账面分录。")
     # 有数据时「共 N 笔、第几页」由 paging 块给。
 
-    # **覆盖度**：期初/期末依赖账套首期以来的全部发生额，所以窗口取
-    # 「账套首期至本期」—— 只看本期会把更早期间的草稿藏掉，报出一个错误的
-    # FULL。有了它，include_unposted=false 时被排除的草稿有张数，agent 才
-    # 分得清「没有账面分录」与「有草稿但被口径排除」。
+    # **覆盖度**：期初/期末依赖账套首期以来的全部发生额，所以窗口取「账套首期至本期」。
     window = [p for p in book_periods if p.ord <= period.ord]
-    coverage = voucher_coverage(
-        db, book_id, window, include_unposted=include_unposted)
+    coverage = voucher_coverage(db, book_id, window)
     if window and window[0].code != detail["from_period"]:
         notes.append(
             f"coverage 覆盖 {window[0].code} ~ {window[-1].code}："
             "期初/期末依赖自账套首期至本期的全部发生额，不只是本次区间。")
-    cov_note = coverage_note(
-        coverage,
-        revert_hint=("include_unposted=false" if not include_unposted else None))
+    cov_note = coverage_note(coverage)
     if cov_note:
         notes.insert(0, cov_note)
 
