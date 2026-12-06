@@ -28,7 +28,7 @@ from datetime import date, timedelta
 from decimal import Decimal
 from typing import Any, Iterable, Optional
 
-from sqlalchemy import delete, func, or_, select
+from sqlalchemy import any_, delete, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -1833,17 +1833,23 @@ def _plan_status_of(items: list[Any],
     return PLAN_RULE
 
 
+_UNSET = object()
+
+
 def serialize_statement(db: Session, statement: BankStatement,
-                        engine: Any = None) -> dict[str, Any]:
-    subject = db.get(Subject, statement.account_subject_id)
-    reconcile = reconcile_balance(db, statement.book_id, statement.id, engine=engine)
+                        engine: Any = None, *,
+                        subject: Any = _UNSET,
+                        reconcile: dict[str, Any] | None = None) -> dict[str, Any]:
+    subj = db.get(Subject, statement.account_subject_id) if subject is _UNSET else subject
+    rec = reconcile if reconcile is not None else reconcile_balance(
+        db, statement.book_id, statement.id, engine=engine)
     return {
         "id": statement.id,
         "book_id": statement.book_id,
         "account_subject_id": statement.account_subject_id,
         # **科目码取活科目，没有了才回落快照** —— 理由见 caliber.account_subject_code。
-        "account_subject_code": account_subject_code(subject, statement),
-        "account_subject_name": subject.name if subject else "",
+        "account_subject_code": account_subject_code(subj, statement),
+        "account_subject_name": subj.name if subj else "",
         "filename": statement.filename,
         "container_format": statement.container_format,
         "container_label": formats.CONTAINER_LABELS.get(
@@ -1863,7 +1869,7 @@ def serialize_statement(db: Session, statement: BankStatement,
         "diagnosis": statement.diagnosis or {},
         "uploaded_by": statement.uploaded_by,
         "created_at": statement.created_at.isoformat() if statement.created_at else "",
-        "reconcile": reconcile,
+        "reconcile": rec,
     }
 
 
@@ -1874,20 +1880,127 @@ def list_statements(db: Session, book_id: int) -> list[dict[str, Any]]:
                BankStatement.id.desc())).all()
     if not statements:
         return []
-    # **共用一个账簿引擎**：引擎把账套的期初与分录聚合缓存下来，
-    # 一次算完整本账。列表页要给每份对账单算「账面余额」，
-    # 一份建一个引擎等于把整本账重算 N 遍。
+    # **共用一个账簿引擎 + 全量预取**：批量拉取账套、期间、科目目录、对账单行汇总、
+    # 未入账行与已提交发票状态，把原本 8*N 条 SQL 压成固定 ~7 条 SQL。
+    from app.ledger.catalog import get_year_catalogs_batch
     from app.ledger.engine import LedgerEngine
 
+    stmt_ids = [int(s.id) for s in statements]
+    book = db.get(Book, book_id)
+    subj_ids = sorted({int(s.account_subject_id) for s in statements if s.account_subject_id})
+    subjects_by_id = (
+        {int(s.id): s for s in db.scalars(select(Subject).where(Subject.id == any_(subj_ids))).all()}
+        if subj_ids else {}
+    )
+    periods_by_ym = {
+        (int(p.year), int(p.month)): p
+        for p in db.scalars(select(Period).where(Period.book_id == book_id).order_by(Period.ord)).all()
+    }
+    needed_years = sorted({
+        (s.period_end or s.period_start).year
+        for s in statements
+        if (s.period_end or s.period_start) is not None
+        and ((s.period_end or s.period_start).year, (s.period_end or s.period_start).month) in periods_by_ym
+    })
+    catalogs = (
+        {
+            yr: cat
+            for (_b, yr), cat in get_year_catalogs_batch(
+                db,
+                [(book_id, yr) for yr in needed_years],
+                versions={book_id: int(book.data_version or 0)} if book is not None else None,
+            ).items()
+        }
+        if needed_years else {}
+    )
+
+    count_rows = db.execute(
+        select(
+            BankStatementRow.statement_id,
+            BankStatementRow.status,
+            func.count(BankStatementRow.id),
+            func.count(BankStatementRow.id).filter(
+                BankStatementRow.plan_status == PLAN_PENDING,
+                BankStatementRow.status == STATUS_OPEN,
+            ),
+        )
+        .where(BankStatementRow.statement_id == any_(stmt_ids))
+        .group_by(BankStatementRow.statement_id, BankStatementRow.status)
+    ).all()
+    status_by_stmt: dict[int, dict[str, int]] = {}
+    pending_by_stmt: dict[int, int] = {}
+    for sid, st, cnt, pend in count_rows:
+        s_int = int(sid)
+        status_by_stmt.setdefault(s_int, {})[st] = int(cnt)
+        pending_by_stmt[s_int] = pending_by_stmt.get(s_int, 0) + int(pend or 0)
+
+    all_open_rows = db.scalars(
+        select(BankStatementRow).where(
+            BankStatementRow.book_id == book_id,
+            BankStatementRow.statement_id == any_(stmt_ids),
+            BankStatementRow.status == STATUS_OPEN,
+            BankStatementRow.direction.in_((DIRECTION_IN, DIRECTION_OUT)),
+            BankStatementRow.matched_voucher_id.is_(None),
+        )
+    ).all()
+    open_rows_by_stmt: dict[int, list[BankStatementRow]] = {sid: [] for sid in stmt_ids}
+    claimed_inv_ids: set[int] = set()
+    for r in all_open_rows:
+        open_rows_by_stmt.setdefault(int(r.statement_id), []).append(r)
+        if r.matched_invoice_record_id is not None:
+            claimed_inv_ids.add(int(r.matched_invoice_record_id))
+    committed_invoice_ids: set[int] = (
+        set(db.scalars(
+            select(InvoiceRecord.id).where(
+                InvoiceRecord.id == any_(sorted(claimed_inv_ids)),
+                InvoiceRecord.status == "COMMITTED",
+                InvoiceRecord.voucher_id.is_not(None),
+            )
+        ).all())
+        if claimed_inv_ids else set()
+    )
+
     engine = LedgerEngine.for_ledger(db, book_id, include_unposted=True)
+    # 预先聚合所有对账单涉及科目的期间发生额，避免每份对账单触发独立引擎 SQL。
+    target_compute_sids: set[int] = set()
+    max_ord: int | None = None
+    if book is not None:
+        for statement in statements:
+            if statement.closing_balance is None:
+                continue
+            when = statement.period_end or statement.period_start
+            if when is None:
+                continue
+            p = periods_by_ym.get((when.year, when.month))
+            subj = subjects_by_id.get(statement.account_subject_id)
+            if p is None or subj is None:
+                continue
+            cat = catalogs.get(p.year)
+            mapped = cat.by_code.get(subj.code) if cat is not None else None
+            if mapped is not None:
+                target_compute_sids.add(int(mapped.id))
+                ord_val = (p.year - book.start_year) * 12 + p.month
+                if max_ord is None or ord_val > max_ord:
+                    max_ord = ord_val
+        if target_compute_sids and max_ord is not None:
+            engine.compute(sorted(target_compute_sids), max_ord)
+
     result = []
     for statement in statements:
-        item = serialize_statement(db, statement, engine=engine)
-        counters = db.execute(
-            select(BankStatementRow.status, func.count())
-            .where(BankStatementRow.statement_id == statement.id)
-            .group_by(BankStatementRow.status)).all()
-        counts = {status: int(count) for status, count in counters}
+        sid = int(statement.id)
+        subj = subjects_by_id.get(statement.account_subject_id)
+        rec = reconcile_balance(
+            db, book_id, sid, engine=engine,
+            statement=statement,
+            book=book,
+            subject=subj,
+            periods_by_ym=periods_by_ym,
+            catalogs=catalogs,
+            open_rows=open_rows_by_stmt.get(sid, []),
+            committed_invoice_ids=committed_invoice_ids,
+        )
+        item = serialize_statement(db, statement, engine=engine, subject=subj, reconcile=rec)
+        counts = status_by_stmt.get(sid, {})
         item["status_counts"] = {
             "OPEN": counts.get(STATUS_OPEN, 0),
             "POSTED": counts.get(STATUS_POSTED, 0),
@@ -1896,12 +2009,7 @@ def list_statements(db: Session, book_id: int) -> list[dict[str, Any]]:
             # 「是同一笔」还是「不是同一笔」，不是等人来记账。
             "REVIEW": counts.get(STATUS_REVIEW, 0),
         }
-        pending = db.scalar(select(func.count()).select_from(BankStatementRow).where(
-            BankStatementRow.statement_id == statement.id,
-            BankStatementRow.plan_status == PLAN_PENDING,
-            BankStatementRow.status == STATUS_OPEN,
-        )) or 0
-        item["pending_count"] = int(pending)
+        item["pending_count"] = int(pending_by_stmt.get(sid, 0))
         item["review_count"] = int(counts.get(STATUS_REVIEW, 0))
         result.append(item)
     return result
@@ -2525,6 +2633,9 @@ def _invoice_claim_vouchers(db: Session, rows: Iterable[BankStatementRow],
 def _pair_rows(db: Session, book_id: int, statement: BankStatement,
                rows: list[BankStatementRow], *,
                window_days: int = DEFAULT_DEDUPE_WINDOW_DAYS,
+               preloaded_invoice_claims: dict[int, int] | None = None,
+               preloaded_entries_for_account: list[allocate.EntrySide] | None = None,
+               preloaded_extra_voucher_entries: list[allocate.EntrySide] | None = None,
                ) -> tuple[allocate.Allocation, dict[int, int]]:
     """把这一份对账单的**行**与**账上分录**配成对。
 
@@ -2533,7 +2644,12 @@ def _pair_rows(db: Session, book_id: int, statement: BankStatement,
     **两页必须用同一把尺子**。
     """
     # **已提交**的发票：它生成的那张凭证就在账上，正是这一行入账的那笔。
-    invoice_claims = _invoice_claim_vouchers(db, rows)
+    invoice_claims = (
+        {int(r.id): preloaded_invoice_claims[int(r.id)]
+         for r in rows if int(r.id) in preloaded_invoice_claims}
+        if preloaded_invoice_claims is not None
+        else _invoice_claim_vouchers(db, rows)
+    )
     # **还没提交**的发票占用的行**不参与配对**：那张凭证还不存在，
     # 账上根本没有这一笔 —— 没什么可配的。让它去配，等于让启发式拿
     # 一张**碰巧同额同向**的凭证去认领它。
@@ -2579,10 +2695,17 @@ def _pair_rows(db: Session, book_id: int, statement: BankStatement,
             sticky[int(row.id)] = int(row.review_voucher_id)
 
     lo, hi = _entry_scope(statement, _row_sides(rows))
-    entries = _account_entries(db, book_id, statement, lo, hi)
+    entries = (
+        list(preloaded_entries_for_account)
+        if preloaded_entries_for_account is not None
+        else _account_entries(db, book_id, statement, lo, hi)
+    )
     # 人工确认过的那几张凭证，日期再远也要看（理由见
     # :func:`_entries_of_vouchers`）。
-    entries += _entries_of_vouchers(db, book_id, statement, set(claims.values()))
+    if preloaded_extra_voucher_entries is not None:
+        entries += list(preloaded_extra_voucher_entries)
+    else:
+        entries += _entries_of_vouchers(db, book_id, statement, set(claims.values()))
 
     allocation = allocate.allocate(
         _row_sides(free_rows), entries,
@@ -3182,7 +3305,14 @@ def reclassify_row_subject(db: Session, book_id: int, row_id: int,
 # ----------------------------------------------------------------------
 
 def reconcile_balance(db: Session, book_id: int, statement_id: int,
-                      engine: Any = None) -> dict[str, Any]:
+                      engine: Any = None, *,
+                      statement: Any = _UNSET,
+                      book: Any = _UNSET,
+                      subject: Any = _UNSET,
+                      periods_by_ym: dict[tuple[int, int], Any] | None = None,
+                      catalogs: dict[int, Any] | None = None,
+                      open_rows: Any = _UNSET,
+                      committed_invoice_ids: Any = _UNSET) -> dict[str, Any]:
     """对账单期末余额 vs 账面该科目余额。
 
     差额 = 对账单期末余额 − 账面余额（**含未记账**）。
@@ -3200,7 +3330,7 @@ def reconcile_balance(db: Session, book_id: int, statement_id: int,
     :func:`app.bankstatement.semantics._closing_from_rows`。推不出来时
     （余额链接不上、或者文件自报的笔数对不上）才真的没有。
     """
-    statement = db.get(BankStatement, statement_id)
+    statement = db.get(BankStatement, statement_id) if statement is _UNSET else statement
     if statement is None or statement.book_id != book_id:
         return {"available": False, "reason": "对账单不存在"}
     if statement.closing_balance is None:
@@ -3211,14 +3341,22 @@ def reconcile_balance(db: Session, book_id: int, statement_id: int,
     when = statement.period_end or statement.period_start
     if when is None:
         return {"available": False, "reason": "对账单没有期间信息，无法核对"}
-    try:
-        period = find_period(db, book_id, when)
-    except ValueError:
-        return {
-            "available": False,
-            "reason": f"{when.isoformat()} 不在本账套的会计期间范围内，无法取账面余额",
-        }
-    book = db.get(Book, book_id)
+    if periods_by_ym is not None:
+        period = periods_by_ym.get((when.year, when.month))
+        if period is None:
+            return {
+                "available": False,
+                "reason": f"{when.isoformat()} 不在本账套的会计期间范围内，无法取账面余额",
+            }
+    else:
+        try:
+            period = find_period(db, book_id, when)
+        except ValueError:
+            return {
+                "available": False,
+                "reason": f"{when.isoformat()} 不在本账套的会计期间范围内，无法取账面余额",
+            }
+    book = db.get(Book, book_id) if book is _UNSET else book
     if book is None:
         return {"available": False, "reason": "账套不存在"}
 
@@ -3226,16 +3364,28 @@ def reconcile_balance(db: Session, book_id: int, statement_id: int,
     # 不同。直接把上传那年的科目 id 传给另一年度的账簿引擎，会取到 0
     # 并报一个假差额（F37）。与 ``_account_entries`` / ``_voucher_covers``
     # 同一把尺子。
-    subject = db.get(Subject, statement.account_subject_id)
+    subject = db.get(Subject, statement.account_subject_id) if subject is _UNSET else subject
     if subject is None:
         return {"available": False, "reason": "对账单绑定的账户科目不存在，无法核对"}
-    mapping, missing = _remap_subjects(db, book_id, period.year, [subject.id])
-    if missing:
-        return {
-            "available": False,
-            "reason": f"这个账户在 {period.year} 年度的科目表里不存在，无法核对",
-        }
-    subject_id = mapping.get(subject.id, subject.id)
+    if catalogs is not None and period.year in catalogs:
+        if int(subject.year) == int(period.year):
+            subject_id = int(subject.id)
+        else:
+            hit = catalogs[period.year].by_code.get(subject.code)
+            if hit is None:
+                return {
+                    "available": False,
+                    "reason": f"这个账户在 {period.year} 年度的科目表里不存在，无法核对",
+                }
+            subject_id = int(hit.id)
+    else:
+        mapping, missing = _remap_subjects(db, book_id, period.year, [subject.id])
+        if missing:
+            return {
+                "available": False,
+                "reason": f"这个账户在 {period.year} 年度的科目表里不存在，无法核对",
+            }
+        subject_id = mapping.get(subject.id, subject.id)
 
     if engine is None:
         from app.ledger.engine import LedgerEngine
@@ -3246,35 +3396,37 @@ def reconcile_balance(db: Session, book_id: int, statement_id: int,
     difference = money(statement.closing_balance) - book_balance
 
     # 未入账流水的净额：收入减支出。**只算这个账户的**。
-    open_rows = db.scalars(select(BankStatementRow).where(
-        BankStatementRow.book_id == book_id,
-        BankStatementRow.statement_id == statement.id,
-        BankStatementRow.status == STATUS_OPEN,
-        BankStatementRow.direction.in_((DIRECTION_IN, DIRECTION_OUT)),
-        BankStatementRow.matched_voucher_id.is_(None),
-    )).all()
-    claimed_invoice_ids = {
-        int(row.matched_invoice_record_id)
-        for row in open_rows
-        if row.matched_invoice_record_id is not None
-    }
-    committed_invoice_ids: set[int] = set()
-    if claimed_invoice_ids:
-        # **「已提交」的判据是「有凭证」。** 凭证被删掉之后，发票记录还停在
-        # 「已生成」的状态上，可它其实**已经不在账上**了 —— 那笔账不存在，
-        # 对账单上这一行就仍然没被账面覆盖，得算进未入账净额里。
-        # 只看状态的话，这笔钱会凭空从「没对上」里消失。
-        committed_invoice_ids = set(db.scalars(select(InvoiceRecord.id).where(
-            InvoiceRecord.id.in_(claimed_invoice_ids),
-            InvoiceRecord.status == "COMMITTED",
-            InvoiceRecord.voucher_id.is_not(None),
-        )).all())
+    if open_rows is _UNSET:
+        stmt_open_rows = db.scalars(select(BankStatementRow).where(
+            BankStatementRow.book_id == book_id,
+            BankStatementRow.statement_id == statement.id,
+            BankStatementRow.status == STATUS_OPEN,
+            BankStatementRow.direction.in_((DIRECTION_IN, DIRECTION_OUT)),
+            BankStatementRow.matched_voucher_id.is_(None),
+        )).all()
+    else:
+        stmt_open_rows = list(open_rows)
+    if committed_invoice_ids is _UNSET:
+        claimed_invoice_ids = {
+            int(row.matched_invoice_record_id)
+            for row in stmt_open_rows
+            if row.matched_invoice_record_id is not None
+        }
+        resolved_committed: set[int] = set()
+        if claimed_invoice_ids:
+            resolved_committed = set(db.scalars(select(InvoiceRecord.id).where(
+                InvoiceRecord.id.in_(claimed_invoice_ids),
+                InvoiceRecord.status == "COMMITTED",
+                InvoiceRecord.voucher_id.is_not(None),
+            )).all())
+    else:
+        resolved_committed = committed_invoice_ids
     # 预览阶段的发票认领仍未入账，必须继续算入未入账净额；只有发票已
     # 提交并生成凭证后，流水才被账面覆盖。
-    open_rows = [row for row in open_rows
-                 if row.matched_invoice_record_id not in committed_invoice_ids]
+    filtered_open = [row for row in stmt_open_rows
+                     if row.matched_invoice_record_id not in resolved_committed]
     net = Decimal("0")
-    for row in open_rows:
+    for row in filtered_open:
         if row.amount is None:
             continue
         net += row.amount if row.direction == DIRECTION_IN else -row.amount
@@ -3284,7 +3436,7 @@ def reconcile_balance(db: Session, book_id: int, statement_id: int,
         explanation = "账面余额与对账单期末余额一致"
     elif abs(difference - net) <= Decimal("0.05"):
         verdict = "EXPLAINED"
-        explanation = f"差额由 {len(open_rows)} 条未入账流水解释"
+        explanation = f"差额由 {len(filtered_open)} 条未入账流水解释"
     else:
         verdict = "UNEXPLAINED"
         explanation = "差额原因待查"
@@ -3294,7 +3446,7 @@ def reconcile_balance(db: Session, book_id: int, statement_id: int,
         "book_balance": str(book_balance),
         "difference": str(difference),
         "unposted_net": str(net),
-        "unposted_count": len(open_rows),
+        "unposted_count": len(filtered_open),
         "verdict": verdict,
         "explanation": explanation,
         "as_of": period.code,

@@ -36,10 +36,11 @@
 """
 from __future__ import annotations
 
+from decimal import Decimal
 from datetime import date, timedelta
 from typing import Any, Optional
 
-from sqlalchemy import select
+from sqlalchemy import and_, any_, or_, select
 from sqlalchemy.orm import Session
 
 from app.bankstatement import allocate, service
@@ -216,11 +217,23 @@ def _reason() -> str:
     return "对账单里没有找到对应这笔的流水"
 
 
-def _one_statement(db: Session, book_id: int,
-                   statement: BankStatement) -> dict[str, Any]:
+def _one_statement(
+    db: Session,
+    book_id: int,
+    statement: BankStatement,
+    *,
+    rows: list[BankStatementRow] | None = None,
+    account: Subject | None = None,
+    has_preloaded_account: bool = False,
+    preloaded_invoice_claims: dict[int, int] | None = None,
+    code_entries: list[tuple[Entry, Voucher]] | None = None,
+    internal_ids_map: set[int] | None = None,
+) -> dict[str, Any]:
     """一份对账单 → 它那个账户上的存疑凭证。"""
-    rows = _rows_of(db, statement.id)
-    account = db.get(Subject, statement.account_subject_id)
+    if rows is None:
+        rows = _rows_of(db, statement.id)
+    if not has_preloaded_account:
+        account = db.get(Subject, statement.account_subject_id)
 
     # **没有期间就没有判定的那把尺子** —— 期间可空（理论上），这时候
     # 一律判「不判定」，而不是拿一个空区间去比（那会把整本账都算成疑问）。
@@ -242,20 +255,61 @@ def _one_statement(db: Session, book_id: int,
             "vouchers": [],
         }
 
-    # ---- 配对用的是**流水明细页那同一把尺子** ----
-    #
-    # **为什么必须是同一把**：两页各判各的就会出现「流水页说没入账、
-    # 存疑页说对得上」这种两边都看不懂的局面（2026-10-29 用户报的问题）。
-    # 尤其「账户上有四笔同额、流水只有一行」时，**一对一**的配对只认
-    # 得住一行，另外三笔就是**错账** —— 旧算法让四笔都「对上了」，
-    # 一笔错账都没报出来。
-    allocation, _invoice_claims = service._pair_rows(db, book_id, statement, rows)
-
-    # **期间内的分录**才算数 —— 期间外（上一期/下一期）的分录不在这份
-    # 对账单的覆盖范围里，用户没传那个月的对账单，说明不了什么。
-    entries = [entry for entry in _entries_on_account(
-        db, book_id, account.code if account else "",
-        statement.period_start, statement.period_end)]
+    if code_entries is not None:
+        blocked = {
+            int(row.id) for row in rows
+            if row.matched_invoice_record_id
+            and (preloaded_invoice_claims is None or int(row.id) not in preloaded_invoice_claims)
+        }
+        claim_vids: set[int] = set()
+        for row in rows:
+            rid = int(row.id)
+            if rid in blocked:
+                continue
+            if not row.matched_invoice_record_id and row.matched_voucher_id:
+                claim_vids.add(int(row.matched_voucher_id))
+            if preloaded_invoice_claims and rid in preloaded_invoice_claims:
+                claim_vids.add(int(preloaded_invoice_claims[rid]))
+        lo_pair, hi_pair = service._entry_scope(statement, service._row_sides(rows))
+        acc_sides = [
+            allocate.EntrySide(
+                id=int(e.id),
+                voucher_id=int(v.id),
+                voucher_no=v.voucher_no or "",
+                voucher_date=v.voucher_date,
+                amount=Decimal(str(e.amount)),
+                direction=e.direction,
+            )
+            for e, v in code_entries
+            if lo_pair is not None and hi_pair is not None and lo_pair <= v.voucher_date <= hi_pair
+        ] if account is not None else []
+        extra_sides = [
+            allocate.EntrySide(
+                id=int(e.id),
+                voucher_id=int(v.id),
+                voucher_no=v.voucher_no or "",
+                voucher_date=v.voucher_date,
+                amount=Decimal(str(e.amount)),
+                direction=e.direction,
+            )
+            for e, v in code_entries
+            if v.id in claim_vids
+        ] if (account is not None and claim_vids) else []
+        allocation, _invoice_claims = service._pair_rows(
+            db, book_id, statement, rows,
+            preloaded_invoice_claims=preloaded_invoice_claims,
+            preloaded_entries_for_account=acc_sides,
+            preloaded_extra_voucher_entries=extra_sides,
+        )
+        entries = [
+            (e, v) for e, v in code_entries
+            if statement.period_start <= v.voucher_date <= statement.period_end
+        ] if account is not None else []
+    else:
+        allocation, _invoice_claims = service._pair_rows(db, book_id, statement, rows)
+        entries = [entry for entry in _entries_on_account(
+            db, book_id, account.code if account else "",
+            statement.period_start, statement.period_end)]
 
     matched_entry_ids = {pair.entry_id for pair in allocation.pairs.values()}
     candidates: list[tuple[Entry, Voucher]] = []
@@ -266,17 +320,24 @@ def _one_statement(db: Session, book_id: int,
         else:
             candidates.append((entry, voucher))
 
-    internal_ids = _internal_transfer_vouchers(
-        db, {voucher.id for _, voucher in candidates})
+    if internal_ids_map is not None:
+        internal_ids = {vid for vid in ({voucher.id for _, voucher in candidates}) if vid in internal_ids_map}
+    else:
+        internal_ids = _internal_transfer_vouchers(
+            db, {voucher.id for _, voucher in candidates})
     internal = [pair for pair in candidates if pair[1].id in internal_ids]
     real = [pair for pair in candidates if pair[1].id not in internal_ids]
 
-    # 邻期（期间之外、但离得不远）的分录：**不判定**，只报个数 ——
-    # 用户看得见「那几个月还有几笔没说法」，而不是以为它们不存在。
     near_uncounted = 0
     lo = statement.period_start - timedelta(days=NEAR_PERIOD_DAYS)
     hi = statement.period_end + timedelta(days=NEAR_PERIOD_DAYS)
-    near = _entries_on_account(db, book_id, account.code if account else "", lo, hi)
+    if code_entries is not None:
+        near = [
+            (e, v) for e, v in code_entries
+            if lo <= v.voucher_date <= hi
+        ] if account is not None else []
+    else:
+        near = _entries_on_account(db, book_id, account.code if account else "", lo, hi)
     for entry, voucher in near:
         if statement.period_start <= voucher.voucher_date <= statement.period_end:
             continue
@@ -329,11 +390,218 @@ def suspicious_vouchers(db: Session, book_id: int) -> dict[str, Any]:
     返回按**对账单**分组的结构 —— 一份对账单 = 一个账户 + 一段期间，
     期间就是判定的那把尺子，所以按它分组才说得清「这一笔凭什么可疑」。
     """
-    statements = db.scalars(
+    statements = list(db.scalars(
         select(BankStatement)
         .where(BankStatement.book_id == book_id)
-        .order_by(BankStatement.id)).all()
-    groups = [_one_statement(db, book_id, st) for st in statements]
+        .order_by(BankStatement.id)).all())
+    if not statements:
+        return {
+            "groups": [],
+            "total_suspicious": 0,
+            "total_internal_transfer": 0,
+            "total_near_period_uncounted": 0,
+        }
+
+    stmt_ids = [int(st.id) for st in statements]
+    all_rows = list(db.scalars(
+        select(BankStatementRow)
+        .where(BankStatementRow.statement_id == any_(stmt_ids))
+        .order_by(BankStatementRow.statement_id, BankStatementRow.seq)
+    ).all())
+    rows_by_stmt: dict[int, list[BankStatementRow]] = {sid: [] for sid in stmt_ids}
+    for row in all_rows:
+        rows_by_stmt.setdefault(int(row.statement_id), []).append(row)
+
+    subj_ids = sorted({int(st.account_subject_id) for st in statements if st.account_subject_id})
+    accounts_by_id = (
+        {int(s.id): s for s in db.scalars(select(Subject).where(Subject.id == any_(subj_ids))).all()}
+        if subj_ids else {}
+    )
+    all_invoice_claims = service._invoice_claim_vouchers(db, all_rows)
+
+    dated_stmts = [st for st in statements if st.period_start is not None and st.period_end is not None]
+    account_codes: set[str] = set()
+    min_date: date | None = None
+    max_date: date | None = None
+    all_claim_vids: set[int] = set()
+    for st in dated_stmts:
+        acc = accounts_by_id.get(st.account_subject_id)
+        if acc is not None and acc.code:
+            account_codes.add(acc.code)
+        s_rows = rows_by_stmt.get(int(st.id), [])
+        lo_pair, hi_pair = service._entry_scope(st, service._row_sides(s_rows))
+        for d in (
+            lo_pair,
+            hi_pair,
+            st.period_start - timedelta(days=NEAR_PERIOD_DAYS),
+            st.period_end + timedelta(days=NEAR_PERIOD_DAYS),
+        ):
+            if d is not None:
+                if min_date is None or d < min_date:
+                    min_date = d
+                if max_date is None or d > max_date:
+                    max_date = d
+        for row in s_rows:
+            rid = int(row.id)
+            if row.matched_invoice_record_id:
+                vid = all_invoice_claims.get(rid)
+                if vid is not None:
+                    all_claim_vids.add(int(vid))
+            elif row.matched_voucher_id:
+                all_claim_vids.add(int(row.matched_voucher_id))
+
+    entries_by_code: dict[str, list[tuple[Entry, Voucher]]] = {}
+    if account_codes:
+        date_filters = []
+        if min_date is not None and max_date is not None:
+            date_filters.append(and_(Voucher.voucher_date >= min_date, Voucher.voucher_date <= max_date))
+        if all_claim_vids:
+            date_filters.append(Entry.voucher_id == any_(sorted(all_claim_vids)))
+        if date_filters:
+            stmt = (
+                select(Entry, Voucher, Subject.code)
+                .join(Voucher, Voucher.id == Entry.voucher_id)
+                .join(Subject, Subject.id == Entry.subject_id)
+                .where(
+                    Voucher.book_id == book_id,
+                    Subject.book_id == book_id,
+                    Subject.code == any_(sorted(account_codes)),
+                    Voucher.status.in_(VOUCHER_STATUSES),
+                    or_(*date_filters),
+                )
+            )
+            for entry, voucher, scode in db.execute(stmt).all():
+                entries_by_code.setdefault(scode, []).append((entry, voucher))
+
+    # 预先跑完各对账单的配对，汇总全部未匹配候选凭证后只查 1 次 _internal_transfer_vouchers。
+    pre_results: list[tuple[BankStatement, list[BankStatementRow], Subject | None, dict[str, Any]]] = []
+    all_cand_vids: set[int] = set()
+    # 先只计算不依赖 internal_ids 的第一遍；为了零 SQL 复用同一组 code_entries，
+    # 若先把全部 statement 的 candidates 汇总，再统一判一次内部转账，最后填回即可。
+    st_prepared: list[tuple[BankStatement, list[BankStatementRow], Subject | None, list[tuple[Entry, Voucher]], set[int], list[tuple[Entry, Voucher]], int, int]] = []
+    groups_map: dict[int, dict[str, Any]] = {}
+    for st in statements:
+        s_rows = rows_by_stmt.get(int(st.id), [])
+        acc = accounts_by_id.get(st.account_subject_id)
+        if st.period_start is None or st.period_end is None:
+            groups_map[int(st.id)] = _one_statement(
+                db, book_id, st,
+                rows=s_rows, account=acc, has_preloaded_account=True,
+            )
+            continue
+        code_ents = entries_by_code.get(acc.code, []) if acc is not None else []
+        blocked = {
+            int(row.id) for row in s_rows
+            if row.matched_invoice_record_id and int(row.id) not in all_invoice_claims
+        }
+        claim_vids: set[int] = set()
+        for row in s_rows:
+            rid = int(row.id)
+            if rid in blocked:
+                continue
+            if not row.matched_invoice_record_id and row.matched_voucher_id:
+                claim_vids.add(int(row.matched_voucher_id))
+            if rid in all_invoice_claims:
+                claim_vids.add(int(all_invoice_claims[rid]))
+        lo_pair, hi_pair = service._entry_scope(st, service._row_sides(s_rows))
+        acc_sides = [
+            allocate.EntrySide(
+                id=int(e.id),
+                voucher_id=int(v.id),
+                voucher_no=v.voucher_no or "",
+                voucher_date=v.voucher_date,
+                amount=Decimal(str(e.amount)),
+                direction=e.direction,
+            )
+            for e, v in code_ents
+            if lo_pair is not None and hi_pair is not None and lo_pair <= v.voucher_date <= hi_pair
+        ] if acc is not None else []
+        extra_sides = [
+            allocate.EntrySide(
+                id=int(e.id),
+                voucher_id=int(v.id),
+                voucher_no=v.voucher_no or "",
+                voucher_date=v.voucher_date,
+                amount=Decimal(str(e.amount)),
+                direction=e.direction,
+            )
+            for e, v in code_ents
+            if v.id in claim_vids
+        ] if (acc is not None and claim_vids) else []
+        allocation, _ = service._pair_rows(
+            db, book_id, st, s_rows,
+            preloaded_invoice_claims=all_invoice_claims,
+            preloaded_entries_for_account=acc_sides,
+            preloaded_extra_voucher_entries=extra_sides,
+        )
+        matched_entry_ids = {pair.entry_id for pair in allocation.pairs.values()}
+        entries = [
+            (e, v) for e, v in code_ents
+            if st.period_start <= v.voucher_date <= st.period_end
+        ] if acc is not None else []
+        candidates: list[tuple[Entry, Voucher]] = []
+        matched = 0
+        for entry, voucher in entries:
+            if entry.id in matched_entry_ids:
+                matched += 1
+            else:
+                candidates.append((entry, voucher))
+                all_cand_vids.add(int(voucher.id))
+        lo_near = st.period_start - timedelta(days=NEAR_PERIOD_DAYS)
+        hi_near = st.period_end + timedelta(days=NEAR_PERIOD_DAYS)
+        near_uncounted = 0
+        if acc is not None:
+            for entry, voucher in code_ents:
+                if not (lo_near <= voucher.voucher_date <= hi_near):
+                    continue
+                if st.period_start <= voucher.voucher_date <= st.period_end:
+                    continue
+                if entry.id in matched_entry_ids:
+                    continue
+                near_uncounted += 1
+        st_prepared.append((st, s_rows, acc, entries, candidates, matched, near_uncounted))
+
+    all_internal_ids = _internal_transfer_vouchers(db, all_cand_vids)
+    for st, s_rows, acc, entries, candidates, matched, near_uncounted in st_prepared:
+        internal = [pair for pair in candidates if pair[1].id in all_internal_ids]
+        real = [pair for pair in candidates if pair[1].id not in all_internal_ids]
+        vouchers: list[dict[str, Any]] = []
+        for entry, voucher in sorted(real, key=lambda p: (p[1].voucher_date, p[1].voucher_no)):
+            clues = _clues(s_rows, entry, voucher.voucher_date)
+            vouchers.append({
+                "voucher_id": voucher.id,
+                "voucher_no": voucher.voucher_no,
+                "voucher_date": voucher.voucher_date.isoformat(),
+                "voucher_status": voucher.status,
+                "entry_id": entry.id,
+                "line_no": entry.line_no,
+                "subject_id": entry.subject_id,
+                "amount": str(entry.amount),
+                "direction": entry.direction,
+                "summary": entry.summary or "",
+                "reason": _reason(),
+                "clues": clues,
+            })
+        groups_map[int(st.id)] = {
+            "statement_id": st.id,
+            "account_subject_id": st.account_subject_id,
+            "account_code": (acc.code if acc else ""),
+            "account_name": (acc.name if acc else ""),
+            "period_start": st.period_start.isoformat() if st.period_start else "",
+            "period_end": st.period_end.isoformat() if st.period_end else "",
+            "period_text": (f"{st.period_start} ~ {st.period_end}"
+                            if st.period_start and st.period_end else ""),
+            "row_count": len(s_rows),
+            "entry_count": len(entries),
+            "matched_count": matched,
+            "suspicious_count": len(vouchers),
+            "internal_transfer_count": len(internal),
+            "near_period_uncounted": near_uncounted,
+            "vouchers": vouchers,
+        }
+
+    del pre_results
+    groups = [groups_map[int(st.id)] for st in statements]
     return {
         "groups": groups,
         "total_suspicious": sum(g["suspicious_count"] for g in groups),

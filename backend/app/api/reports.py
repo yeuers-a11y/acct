@@ -15,7 +15,7 @@ from typing import Annotated, Optional
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.accounting import archive
@@ -250,10 +250,13 @@ def render(template_id: int, book_id: int, period_id: int, request: Request,
         raise HTTPException(404, "会计期间不存在")
     data = evaluate(db, template_id, book, period, include_unposted)
 
-    saved = db.scalars(select(ReportResult).where(
-        ReportResult.template_id == template_id, ReportResult.book_id == book.id,
-        ReportResult.period_id == period.id)).all()
-    data["cached_at"] = max((r.created_at for r in saved), default=None)
+    data["cached_at"] = db.scalar(
+        select(func.max(ReportResult.created_at)).where(
+            ReportResult.template_id == template_id,
+            ReportResult.book_id == book.id,
+            ReportResult.period_id == period.id,
+        )
+    )
     # **报表页的常驻黄条也要留痕**（用户 2026-11-24 的要求）：
     # 「模板引用的编码在本科目表里不存在，公式按 0 计算」这一条是
     # 接口正常返回 200、带一条 notice —— 不走异常处理器，所以要在这里自己记。

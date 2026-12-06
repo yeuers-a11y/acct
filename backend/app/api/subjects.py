@@ -1,8 +1,8 @@
 """科目表。写路径已提取到 ``app.accounting.subjects``，这里只做 HTTP 包装。"""
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
-from sqlalchemy import and_, delete, func, select
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile
+from sqlalchemy import and_, any_, delete, func, select
 from sqlalchemy.orm import Session
 
 from app.accounting.audit_helper import log
@@ -15,6 +15,8 @@ from app.api.schemas import SubjectEditIn, SubjectIn
 from app.core.db import get_db
 from app.core.deps import get_current_user, get_my_book, require_book_write
 from app.core.uploads import UploadTooLarge, read_upload_sync as read_upload
+from app.core.version_cache import book_version_stamp, cached_response
+from app.ledger.catalog import get_year_catalog
 from app.ledger.queries import subject_code_order
 from app.models import Book, Entry, Period, Subject, SysUser, UserBook
 
@@ -60,29 +62,45 @@ def _tree(rows: list[Subject], current_year_activity: set[int] | None = None) ->
 @router.get("")
 def list_subjects(book: Book = Depends(get_my_book), db: Session = Depends(get_db),
                   include_inactive: bool = Query(False),
-                  year: int | None = Query(None, description="会计年度；不传取账套当前在记的那一年")):
+                  year: int | None = Query(None, description="会计年度；不传取账套当前在记的那一年"),
+                  request: Request = None):
     """include_inactive=true 时连停用科目一起返回：编辑老凭证时，
     老凭证上挂的那个科目可能已经停用，不返回的话格子里就空了。"""
-    from app.accounting.years import resolve_year, subjects_of
+    from app.accounting.years import resolve_year
 
     resolved = resolve_year(db, book, year)
-    rows = subjects_of(db, book.id, resolved, include_inactive=include_inactive)
-    # 「本年」= **账套当前在记的那个会计年度**（审计 P2-5）。
-    # 以前这里用服务器当前日历年 + 连接会话时区（UTC）：北京时间的跨年
-    # 8 小时窗口里算的是上一年，给老账套补录旧年度时算的也是错的年份。
-    #
-    # **现在这一栏是「这一份科目表所属的年度」**：科目表每个年度各有一份，
-    # 2027 年那张表上的科目在 2027 年有发生额，在 2026 年没有 —— 判据
-    # 必须跟着「正在看哪一年的科目表」走。
-    current_year_activity = set(db.scalars(
-        select(Entry.subject_id)
-        .join(Period, and_(Period.book_id == Entry.book_id, Period.ord == Entry.period_ord))
-        .where(Entry.book_id == book.id,
-               Period.year == resolved,
-               Entry.amount != 0)
-        .distinct()
-    ).all())
-    return _tree(rows, current_year_activity)
+    stamp = book_version_stamp(db, book.id, years=[resolved])
+    key = (book.id, resolved, include_inactive, stamp)
+
+    def _produce():
+        cat = get_year_catalog(db, book.id, resolved, data_version=book.data_version)
+        rows = list(cat.items) if include_inactive else [s for s in cat.items if s.active]
+        bounds = db.execute(
+            select(func.min(Period.ord), func.max(Period.ord))
+            .where(Period.book_id == book.id, Period.year == resolved)
+        ).first()
+        if bounds and bounds[0] is not None and bounds[1] is not None:
+            lo, hi = int(bounds[0]), int(bounds[1])
+            current_year_activity = set(db.scalars(
+                select(Entry.subject_id)
+                .where(Entry.book_id == book.id,
+                       Entry.period_ord >= lo,
+                       Entry.period_ord <= hi,
+                       Entry.amount != 0)
+                .distinct()
+            ).all())
+        else:
+            current_year_activity = set()
+        return _tree(rows, current_year_activity)
+
+    return cached_response(
+        "api_subjects_tree",
+        key,
+        _produce,
+        request=request,
+        verify_key=lambda: (book.id, resolved, include_inactive,
+                            book_version_stamp(db, book.id, years=[resolved])),
+    )
 
 
 @router.get("/flat")
@@ -93,23 +111,32 @@ def flat_subjects(book: Book = Depends(get_my_book), db: Session = Depends(get_d
                                          "发票制证这些地方仍然只要末级。"),
                   include_inactive: bool = Query(
                       False, description="是否连停用科目一起返回；历史资金线导出需要。"),
-                  year: int | None = Query(None, description="会计年度；不传取账套当前在记的那一年")):
-    from app.accounting.years import resolve_year, subjects_of
+                  year: int | None = Query(None, description="会计年度；不传取账套当前在记的那一年"),
+                  request: Request = None):
+    from app.accounting.years import resolve_year
 
     resolved = resolve_year(db, book, year)
-    rows = subjects_of(db, book.id, resolved, include_inactive=include_inactive)
-    if not include_parents:
-        rows = [s for s in rows if s.is_leaf]
-    return [{"id": s.id, "code": s.code, "name": s.name, "direction": s.direction,
-             "level": s.level, "category": s.category, "is_leaf": s.is_leaf,
-             "carry_forward": s.carry_forward, "active": s.active,
-             "qty_calc": s.qty_calc, "aux_calc": s.aux_calc, "fx_calc": s.fx_calc} for s in rows]
+    dv = int(book.data_version or 0)
+    key = (book.id, resolved, include_parents, include_inactive, dv)
+
+    def _produce():
+        cat = get_year_catalog(db, book.id, resolved, data_version=dv)
+        rows = cat.items if include_parents else cat.flag_leaves
+        if not include_inactive:
+            rows = [s for s in rows if s.active]
+        return [{"id": s.id, "code": s.code, "name": s.name, "direction": s.direction,
+                 "level": s.level, "category": s.category, "is_leaf": s.is_leaf,
+                 "carry_forward": s.carry_forward, "active": s.active,
+                 "qty_calc": s.qty_calc, "aux_calc": s.aux_calc, "fx_calc": s.fx_calc} for s in rows]
+
+    return cached_response("api_subjects_flat", key, _produce, request=request)
 
 
 @router.get("/frequent")
 def frequent_subjects(book: Book = Depends(get_my_book), db: Session = Depends(get_db),
                       limit: int = Query(20, ge=1, le=100),
-                      year: int | None = Query(None, description="会计年度；不传取账套当前在记的那一年")):
+                      year: int | None = Query(None, description="会计年度；不传取账套当前在记的那一年"),
+                      request: Request = None):
     """最常用的末级科目：按这张账里已录入的分录数排。
 
     凭证录入时同一个科目一天要按几十次，摆在第一屏比让人去搜快得多。
@@ -122,29 +149,41 @@ def frequent_subjects(book: Book = Depends(get_my_book), db: Session = Depends(g
     from app.accounting.years import resolve_year
 
     resolved = resolve_year(db, book, year)
-    rows = db.execute(
-        select(Entry.subject_id, func.count().label("n"))
-        .join(Subject, Subject.id == Entry.subject_id)
-        .join(Period, and_(Period.book_id == Entry.book_id, Period.ord == Entry.period_ord))
-        .where(Entry.book_id == book.id, Subject.active.is_(True),
-               Period.year == resolved)
-        .group_by(Entry.subject_id)
-        .order_by(func.count().desc(), Entry.subject_id)
-        .limit(limit)
-    ).all()
-    ids = [r.subject_id for r in rows]
-    if not ids:
-        return []
-    subs = db.scalars(select(Subject).where(Subject.id.in_(ids))).all()
-    by_id = {s.id: s for s in subs}
-    out = []
-    for r in rows:
-        s = by_id.get(r.subject_id)
-        if s is None or not s.active or not s.is_leaf:
-            continue   # 只推荐能真正记账的末级科目
-        out.append({"id": s.id, "code": s.code, "name": s.name, "category": s.category,
-                    "direction": s.direction, "is_leaf": s.is_leaf, "used": r.n})
-    return out
+    stamp = book_version_stamp(db, book.id, years=[resolved])
+    key = (book.id, resolved, limit, stamp)
+
+    def _produce():
+        cat = get_year_catalog(db, book.id, resolved, data_version=book.data_version)
+        bounds = db.execute(
+            select(func.min(Period.ord), func.max(Period.ord))
+            .where(Period.book_id == book.id, Period.year == resolved)
+        ).first()
+        if not bounds or bounds[0] is None or bounds[1] is None:
+            return []
+        lo, hi = int(bounds[0]), int(bounds[1])
+        active_leaf_ids = [s.id for s in cat.items if s.active and s.is_leaf]
+        if not active_leaf_ids:
+            return []
+        rows = db.execute(
+            select(Entry.subject_id, func.count().label("n"))
+            .where(Entry.book_id == book.id,
+                   Entry.subject_id == any_(active_leaf_ids),
+                   Entry.period_ord >= lo,
+                   Entry.period_ord <= hi)
+            .group_by(Entry.subject_id)
+            .order_by(func.count().desc(), Entry.subject_id)
+            .limit(limit)
+        ).all()
+        out = []
+        for r in rows:
+            s = cat.by_id.get(r.subject_id)
+            if s is None or not s.active or not s.is_leaf:
+                continue   # 只推荐能真正记账的末级科目
+            out.append({"id": s.id, "code": s.code, "name": s.name, "category": s.category,
+                        "direction": s.direction, "is_leaf": s.is_leaf, "used": r.n})
+        return out
+
+    return cached_response("api_subjects_frequent", key, _produce, request=request)
 
 
 def _subject_import_state(db: Session, book_id: int, year: int) -> dict:

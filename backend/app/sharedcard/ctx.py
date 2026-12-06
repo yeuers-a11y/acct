@@ -23,9 +23,10 @@
 from __future__ import annotations
 
 from decimal import Decimal
+from typing import Any
 
 from fastapi import Depends, HTTPException
-from sqlalchemy import and_, any_, delete, exists, func, insert, or_, select, update
+from sqlalchemy import and_, any_, delete, exists, func, insert, or_, select, tuple_, update
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
@@ -506,9 +507,32 @@ class _Data:
                 or set(values) - set(model.__table__.c.keys()) \
                 or set(values) & {"id", "book_id", "owner_user_id"}:
             raise HTTPException(400, "更新字段不合法，不能修改主键、账套或归属用户")
+        write_values = dict(values)
+        if name in ("sharedcard_card", "sharedcard_stmt") and "updated_at" not in write_values:
+            write_values["updated_at"] = func.clock_timestamp()
         stmt = update(model).where(model.id == ident)
         stmt = stmt.where(self._scope(model, scope, book_id, False, write=True))
-        result = _write(db, lambda: db.execute(stmt.values(**values)), autocommit=self._ctx._autocommit)
+
+        def _do_update():
+            res = db.execute(stmt.values(**write_values))
+            if res.rowcount > 0:
+                if name in ("sharedcard_recon", "sharedcard_alloc", "sharedcard_member", "sharedcard_rule"):
+                    card_subq = select(model.card_id).where(model.id == ident).scalar_subquery()
+                    db.execute(
+                        update(SharedCardCard)
+                        .where(SharedCardCard.id == card_subq)
+                        .values(updated_at=func.clock_timestamp())
+                    )
+                elif name == "sharedcard_row":
+                    stmt_subq = select(model.stmt_id).where(model.id == ident).scalar_subquery()
+                    db.execute(
+                        update(SharedCardStmt)
+                        .where(SharedCardStmt.id == stmt_subq)
+                        .values(updated_at=func.clock_timestamp())
+                    )
+            return res
+
+        result = _write(db, _do_update, autocommit=self._ctx._autocommit)
         return {"updated": result.rowcount}
 
     def delete(self, name: str, ident: int, *, book_id=None) -> dict:
@@ -747,6 +771,492 @@ class Ctx:
             Entry.book_id == any_(list(allowed_book_ids)),
         ).distinct()
         return {int(bid) for bid in self.db.scalars(stmt).all() if bid is not None}
+
+    def batch_books_and_years(self, book_ids: list[int]) -> tuple[dict[int, int], dict[int, int]]:
+        """1 条 SQL 批量取一组已授权账套的「当前在记年度 + data_version」。"""
+        from app.models.accounting import Voucher
+        from app.models.book import Book, Period
+
+        bids = list(dict.fromkeys(int(b) for b in book_ids))
+        if not bids:
+            return {}, {}
+        active_sub = (
+            select(Period.book_id.label("bid"), func.max(Period.year).label("max_year"))
+            .join(Voucher, Voucher.period_id == Period.id)
+            .where(Period.book_id == any_(bids))
+            .group_by(Period.book_id)
+            .subquery()
+        )
+        rows = self.db.execute(
+            select(
+                Book.id,
+                func.coalesce(active_sub.c.max_year, Book.start_year),
+                func.coalesce(Book.data_version, 0),
+            )
+            .outerjoin(active_sub, active_sub.c.bid == Book.id)
+            .where(Book.id == any_(bids))
+        ).all()
+        years: dict[int, int] = {}
+        versions: dict[int, int] = {}
+        for bid, yr, dv in rows:
+            b = int(bid)
+            years[b] = int(yr)
+            versions[b] = int(dv or 0)
+        return years, versions
+
+    def card_version_fingerprint(
+        self,
+        card_id: int,
+        book_ids: list[int],
+        *,
+        include_books: bool = True,
+    ) -> tuple | None:
+        """单条聚合 SQL 构造某张共享卡 + 其可见成员账套的严格版本指纹。
+
+        不读 SharedCardRecon.payload JSONB：由 ``_Data.update`` 在改写备注等
+        原地更新时顺手递增 ``SharedCardCard.updated_at`` / ``SharedCardStmt.updated_at``，
+        新建/删除则触发 ``count(*)`` / ``max(id)`` 变化。
+        """
+        from app.models.book import Book, Period, PeriodDataVersion
+
+        cid = int(card_id)
+        bids = sorted({int(b) for b in book_ids})
+
+        card_row = self.db.execute(
+            select(
+                SharedCardCard.updated_at,
+                SharedCardCard.owner_user_id,
+                SharedCardCard.visible_to_all,
+            ).where(SharedCardCard.id == cid)
+        ).first()
+        if card_row is None:
+            return None
+
+        # Merge aggregates across the child tables into 1 SQL via scalar columns.
+        cols = [
+            select(func.count(SharedCardMember.id)).where(SharedCardMember.card_id == cid).scalar_subquery(),
+            select(func.coalesce(func.max(SharedCardMember.id), 0)).where(SharedCardMember.card_id == cid).scalar_subquery(),
+            select(func.max(SharedCardMember.updated_at)).where(SharedCardMember.card_id == cid).scalar_subquery(),
+            select(func.count(SharedCardStmt.id)).where(SharedCardStmt.card_id == cid).scalar_subquery(),
+            select(func.coalesce(func.max(SharedCardStmt.id), 0)).where(SharedCardStmt.card_id == cid).scalar_subquery(),
+            select(func.max(SharedCardStmt.updated_at)).where(SharedCardStmt.card_id == cid).scalar_subquery(),
+            select(func.count(SharedCardRow.id)).join(SharedCardStmt, SharedCardStmt.id == SharedCardRow.stmt_id).where(SharedCardStmt.card_id == cid).scalar_subquery(),
+            select(func.coalesce(func.max(SharedCardRow.id), 0)).join(SharedCardStmt, SharedCardStmt.id == SharedCardRow.stmt_id).where(SharedCardStmt.card_id == cid).scalar_subquery(),
+            select(func.count(SharedCardAlloc.id)).where(SharedCardAlloc.card_id == cid).scalar_subquery(),
+            select(func.coalesce(func.max(SharedCardAlloc.id), 0)).where(SharedCardAlloc.card_id == cid).scalar_subquery(),
+            select(func.max(SharedCardAlloc.updated_at)).where(SharedCardAlloc.card_id == cid).scalar_subquery(),
+            select(func.count(SharedCardRecon.id)).where(SharedCardRecon.card_id == cid).scalar_subquery(),
+            select(func.coalesce(func.max(SharedCardRecon.id), 0)).where(SharedCardRecon.card_id == cid).scalar_subquery(),
+        ]
+        if include_books and bids:
+            cols.extend([
+                select(func.count(Book.id)).where(Book.id == any_(bids)).scalar_subquery(),
+                select(func.coalesce(func.sum(func.coalesce(Book.data_version, 0)), 0)).where(Book.id == any_(bids)).scalar_subquery(),
+                select(func.coalesce(func.max(func.coalesce(Book.data_version, 0)), 0)).where(Book.id == any_(bids)).scalar_subquery(),
+                select(func.coalesce(func.sum(func.coalesce(Book.openings_version, 0)), 0)).where(Book.id == any_(bids)).scalar_subquery(),
+                select(func.count(PeriodDataVersion.period_id)).join(Period, Period.id == PeriodDataVersion.period_id).where(Period.book_id == any_(bids)).scalar_subquery(),
+                select(func.coalesce(func.sum(PeriodDataVersion.data_version), 0)).join(Period, Period.id == PeriodDataVersion.period_id).where(Period.book_id == any_(bids)).scalar_subquery(),
+                select(func.coalesce(func.max(PeriodDataVersion.data_version), 0)).join(Period, Period.id == PeriodDataVersion.period_id).where(Period.book_id == any_(bids)).scalar_subquery(),
+                select(func.count(Period.id)).where(Period.book_id == any_(bids)).scalar_subquery(),
+                select(func.coalesce(func.max(Period.id), 0)).where(Period.book_id == any_(bids)).scalar_subquery(),
+            ])
+        agg = self.db.execute(select(*cols)).first()
+        agg_vals = tuple(
+            v.isoformat() if hasattr(v, "isoformat") else (int(v) if isinstance(v, (int, Decimal)) else v)
+            for v in (agg or ())
+        )
+        card_sig = (
+            card_row[0].isoformat() if card_row[0] is not None else None,
+            int(card_row[1]) if card_row[1] is not None else None,
+            bool(card_row[2]),
+        )
+        return (cid, tuple(bids), card_sig, agg_vals)
+
+    def batch_live_ledger(
+        self,
+        visible_books: list[dict],
+        members: list[dict],
+        query_labels: list[str],
+        *,
+        only_book: int | None = None,
+    ) -> tuple[list[dict], list[dict], list[dict]]:
+        """批量计算工作台全部成员账套的账面分录与叶子余额锚点。
+
+        将 N 账套 × M 年度的循环（原 ~200 SQL）压成：
+        授权/账套校验 + 1 条 Period + 1 条 SubjectCatalog + 1 条 Entry，
+        以及每个可命中账套复用的 LedgerEngine（带进程内移动缓存）。
+        """
+        from collections import defaultdict
+
+        from app.ledger.catalog import get_year_catalogs_batch
+        from app.ledger.queries import ZERO, EntryRow, _entry_stmt
+        from app.models.accounting import Entry, Voucher
+        from app.models.book import Period
+
+        def _err_detail(exc: HTTPException) -> str:
+            detail = exc.detail
+            return detail if isinstance(detail, str) else str(detail)
+
+        entries: list[dict] = []
+        leaf_anchors: list[dict] = []
+        errors: list[dict] = []
+
+        target_books = [
+            book for book in visible_books
+            if only_book is None or int(book["id"]) == int(only_book)
+        ]
+        if not target_books or not query_labels:
+            return entries, leaf_anchors, errors
+
+        authorized_books: list[dict] = []
+        book_objs: dict[int, Any] = {}
+        for book in target_books:
+            bid = int(book["id"])
+            try:
+                book_objs[bid] = caps._book(self.db, self.user, bid)
+                authorized_books.append(book)
+            except HTTPException as exc:
+                errors.append({"book_id": bid, "error": _err_detail(exc)})
+        if not authorized_books:
+            return entries, leaf_anchors, errors
+
+        auth_bids = [int(b["id"]) for b in authorized_books]
+        periods_by_book: dict[int, list[Period]] = defaultdict(list)
+        all_periods = self.db.scalars(
+            select(Period).where(Period.book_id == any_(auth_bids)).order_by(Period.book_id, Period.ord)
+        ).all()
+        for p in all_periods:
+            periods_by_book[int(p.book_id)].append(p)
+        for bid, plist in periods_by_book.items():
+            # 同时回填 self._period_memo 供同请求后续阶段零 SQL 复用。
+            self._period_memo.setdefault(
+                bid,
+                [
+                    {
+                        "id": p.id, "year": p.year, "month": p.month, "ord": p.ord,
+                        "locked": bool(p.locked),
+                        "closed_at": p.closed_at.isoformat() if p.closed_at else "",
+                    }
+                    for p in plist
+                ],
+            )
+
+        query_years = sorted({int(m[:4]) for m in query_labels})
+        needed_pairs: list[tuple[int, int]] = []
+        book_year_plans: dict[tuple[int, int], tuple[list[str], Period, Period, list[Period], list[str]]] = {}
+        for book in authorized_books:
+            bid = int(book["id"])
+            plist = periods_by_book.get(bid, [])
+            by_month = {f"{int(p.year):04d}-{int(p.month):02d}": p for p in plist}
+            if plist:
+                first = plist[0]
+                book.update(start_year=int(first.year), start_month=int(first.month))
+            roots = sorted({str(m["subject_code"]) for m in members if int(m["book_id"]) == bid})
+            roots = [c for c in roots if not any(c != other and c.startswith(other) for other in roots)]
+            for yr in query_years:
+                wanted = [label for label in query_labels if label.startswith(str(yr)) and label in by_month]
+                if not wanted:
+                    continue
+                from_p = by_month[wanted[0]]
+                to_p = by_month[wanted[-1]]
+                if from_p.ord > to_p.ord:
+                    errors.append({"book_id": bid, "year": yr, "error": "起始期间不能晚于结束期间"})
+                    continue
+                range_periods = [p for p in plist if from_p.ord <= p.ord <= to_p.ord]
+                if not range_periods:
+                    errors.append({"book_id": bid, "year": yr, "error": "所选期间范围内没有会计期间"})
+                    continue
+                needed_pairs.append((bid, yr))
+                book_year_plans[(bid, yr)] = (wanted, from_p, to_p, range_periods, roots)
+
+        if not needed_pairs:
+            return entries, leaf_anchors, errors
+
+        versions = {bid: int(getattr(bobj, "data_version", 0) or 0) for bid, bobj in book_objs.items()}
+        catalogs = get_year_catalogs_batch(self.db, needed_pairs, versions=versions)
+
+        # 按账套收集全部目标叶子科目 ID 与止期上界，统一预热引擎与 1 条分录查询。
+        book_leaf_ids: dict[int, set[int]] = defaultdict(set)
+        book_max_ord: dict[int, int] = {}
+        year_leaves: dict[tuple[int, int], list[Any]] = {}
+        entry_filters = []
+        valid_book_years: set[tuple[int, int]] = set()
+        for book in authorized_books:
+            bid = int(book["id"])
+            for yr in query_years:
+                plan = book_year_plans.get((bid, yr))
+                if plan is None:
+                    continue
+                wanted, from_p, to_p, range_periods, roots = plan
+                cat = catalogs.get((bid, yr))
+                leaf_items = (
+                    [s for s in cat.items if s.is_leaf and any(s.code.startswith(code) for code in roots)]
+                    if cat is not None else []
+                )
+                if not leaf_items:
+                    errors.append({"book_id": bid, "year": yr, "error": "登记范围没有可读的末级科目"})
+                    continue
+                year_leaves[(bid, yr)] = leaf_items
+                valid_book_years.add((bid, yr))
+                lids = [int(s.id) for s in leaf_items]
+                book_leaf_ids[bid].update(lids)
+                book_max_ord[bid] = max(book_max_ord.get(bid, 0), int(to_p.ord))
+                entry_filters.append(
+                    and_(
+                        Entry.book_id == bid,
+                        Entry.subject_id == any_(lids),
+                        Entry.period_ord >= int(from_p.ord),
+                        Entry.period_ord <= int(to_p.ord),
+                    )
+                )
+
+        if not valid_book_years:
+            return entries, leaf_anchors, errors
+
+        engines: dict[int, Any] = {}
+        for bid, lids in book_leaf_ids.items():
+            eng = self._ledger_engine(bid, True)
+            eng.compute(sorted(lids), book_max_ord[bid])
+            engines[bid] = eng
+
+        entries_by_sid_ord: dict[tuple[int, int], list[EntryRow]] = defaultdict(list)
+        if entry_filters:
+            erows = self.db.execute(
+                select(
+                    Entry.subject_id, Entry.period_ord, Entry.amount,
+                    Entry.direction, Entry.summary,
+                    Voucher.id, Voucher.voucher_no, Voucher.voucher_date, Voucher.status,
+                    Entry.id.label("entry_id"),
+                )
+                .join(Voucher, Voucher.id == Entry.voucher_id)
+                .where(or_(*entry_filters))
+                .order_by(Entry.period_ord, Voucher.voucher_date, Voucher.voucher_no, Entry.line_no)
+            ).tuples().all()
+            for r in erows:
+                sid, p_ord, amt, direction, summary, vid, vno, vdate, vstatus, eid = r
+                entries_by_sid_ord[(int(sid), int(p_ord))].append(
+                    EntryRow(int(sid), int(p_ord), amt, direction, summary, int(vid), vno, vdate, vstatus, int(eid))
+                )
+
+        for book in authorized_books:
+            bid = int(book["id"])
+            eng = engines.get(bid)
+            if eng is None:
+                continue
+            for yr in query_years:
+                if (bid, yr) not in valid_book_years:
+                    continue
+                wanted, from_p, _to_p, range_periods, roots = book_year_plans[(bid, yr)]
+                leaf_items = year_leaves[(bid, yr)]
+                leaf_codes = [s.code for s in leaf_items]
+                yr_leaf_anchors: list[dict] = []
+                for s in leaf_items:
+                    opening_val = eng.opening(int(s.id), int(from_p.ord))
+                    running = opening_val
+                    idx = 0  # OPENING 占第 0 行
+                    for p in range_periods:
+                        month_label = f"{int(p.year):04d}-{int(p.month):02d}"
+                        m_debit = ZERO
+                        m_credit = ZERO
+                        prev_running = running
+                        for erow in entries_by_sid_ord.get((int(s.id), int(p.ord)), ()):
+                            idx += 1
+                            debit = erow.amount if erow.direction == "DEBIT" else ZERO
+                            credit = erow.amount if erow.direction == "CREDIT" else ZERO
+                            m_debit += debit
+                            m_credit += credit
+                            running += debit - credit
+                            side = "DEBIT" if debit and not credit else "CREDIT" if credit and not debit else "UNKNOWN"
+                            amount = debit if side == "DEBIT" else credit if side == "CREDIT" else None
+                            entries.append({
+                                "id": -(len(entries) + 1),
+                                "book_id": bid,
+                                "voucher_id": erow.voucher_id,
+                                "voucher_no": erow.voucher_no or "",
+                                "voucher_date": erow.voucher_date.isoformat(),
+                                "voucher_status": erow.voucher_status,
+                                "entry_id": erow.entry_id,
+                                "year": yr,
+                                "month": int(p.month),
+                                "period": month_label,
+                                "subject_code": s.code,
+                                "subject_name": s.name,
+                                "summary": erow.summary or "",
+                                "direction": side,
+                                "amount": amount,
+                                "line_no": idx,
+                                "reference_ok": False,
+                            })
+                        idx += 1  # MONTH_TOTAL 行
+                        yr_leaf_anchors.append({
+                            "book_id": bid,
+                            "subject_code": s.code,
+                            "month": month_label,
+                            "opening": prev_running,
+                            "debit": m_debit,
+                            "credit": m_credit,
+                            "closing": running,
+                            "status": "OK",
+                        })
+                        idx += 1  # YTD_TOTAL 行
+                for root in roots:
+                    expected = [c for c in leaf_codes if c.startswith(root)]
+                    for month in wanted:
+                        parts = [a for a in yr_leaf_anchors if a["month"] == month and a["subject_code"].startswith(root)]
+                        if len(parts) != len(expected) or not parts:
+                            continue
+                        leaf_anchors.append({
+                            "book_id": bid,
+                            "subject_code": root,
+                            "month": month,
+                            "status": "OK",
+                            "opening": sum((a["opening"] for a in parts), ZERO),
+                            "debit": sum((a["debit"] for a in parts), ZERO),
+                            "credit": sum((a["credit"] for a in parts), ZERO),
+                            "closing": sum((a["closing"] for a in parts), ZERO),
+                        })
+        return entries, leaf_anchors, errors
+
+    def batch_period_subject_movements(
+        self,
+        book_ids: list[int],
+        codes_by_book: dict[int, list[str]],
+        months: list[tuple[int, int]],
+        *,
+        year: int | None = None,
+    ) -> tuple[
+        dict[int, int],
+        dict[tuple[int, int, int], int],
+        dict[tuple[int, int], Any],
+        dict[tuple[int, int, int, int], tuple[Decimal, Decimal]],
+    ]:
+        """批量查询多账套 × 多科目的区间借贷发生额（含未过账凭证，替代 balance 里的 N×M ledger_read）。"""
+        from collections import defaultdict
+
+        from app.ledger.catalog import get_year_catalogs_batch
+        from app.models.accounting import Entry
+        from app.models.book import Book, Period
+
+        ZERO = Decimal("0")
+        unique_bids = list(dict.fromkeys(int(b) for b in book_ids))
+        for bid in unique_bids:
+            caps._book(self.db, self.user, bid)
+        if not unique_bids:
+            return {}, {}, {}, {}
+
+        if year is None:
+            book_years, versions = self.batch_books_and_years(unique_bids)
+        else:
+            book_years = {bid: int(year) for bid in unique_bids}
+            versions = {
+                int(bid): int(dv or 0)
+                for bid, dv in self.db.execute(
+                    select(Book.id, Book.data_version).where(Book.id == any_(unique_bids))
+                ).all()
+            }
+
+        period_by_ym: dict[tuple[int, int, int], int] = {}
+        period_ord_of: dict[tuple[int, int, int], int] = {}
+        ord_to_ym: dict[tuple[int, int], tuple[int, int]] = {}
+        if months:
+            prows = self.db.execute(
+                select(Period.id, Period.book_id, Period.year, Period.month, Period.ord)
+                .where(Period.book_id == any_(unique_bids))
+            ).all()
+            for pid, bid, py, pm, pord in prows:
+                key = (int(bid), int(py), int(pm))
+                period_by_ym[key] = int(pid)
+                period_ord_of[key] = int(pord)
+                ord_to_ym[(int(bid), int(pord))] = (int(py), int(pm))
+
+        month_years = {int(my) for my, _mm in months}
+        needed_pairs: list[tuple[int, int]] = []
+        for bid in unique_bids:
+            needed_pairs.append((bid, book_years[bid]))
+            for my in month_years:
+                needed_pairs.append((bid, my))
+        catalogs = get_year_catalogs_batch(self.db, needed_pairs, versions=versions)
+
+        def _subtree_ids(cat, root_id: int) -> set[int]:
+            out: set[int] = {root_id}
+            stack = [root_id]
+            while stack:
+                cur = stack.pop()
+                for child in cat.children_by_parent.get(cur, ()):
+                    cid = int(child.id)
+                    if cid not in out:
+                        out.add(cid)
+                        stack.append(cid)
+            return out
+
+        query_bids: set[int] = set()
+        query_ords: set[int] = set()
+        all_subtree_ids: set[int] = set()
+        # (bid, sid, p_ord) -> list of target_sid
+        sid_targets: dict[tuple[int, int, int], list[int]] = defaultdict(list)
+
+        for bid in unique_bids:
+            by = book_years[bid]
+            cat_book = catalogs.get((bid, by))
+            if cat_book is None:
+                continue
+            for code in codes_by_book.get(bid, []):
+                subj = cat_book.by_code.get(code)
+                if subj is None:
+                    continue
+                target_sid = int(subj.id)
+                for my, mm in months:
+                    pord = period_ord_of.get((bid, int(my), int(mm)))
+                    if pord is None:
+                        continue
+                    cat_m = catalogs.get((bid, int(my)))
+                    if cat_m is None or target_sid not in cat_m.by_id:
+                        continue
+                    sub_ids = _subtree_ids(cat_m, target_sid)
+                    query_bids.add(bid)
+                    query_ords.add(pord)
+                    all_subtree_ids.update(sub_ids)
+                    for child_sid in sub_ids:
+                        sid_targets[(bid, child_sid, pord)].append(target_sid)
+
+        movements: dict[tuple[int, int, int, int], list[Decimal]] = {}
+        if query_bids and query_ords and all_subtree_ids:
+            agg_rows = self.db.execute(
+                select(
+                    Entry.book_id,
+                    Entry.period_ord,
+                    Entry.subject_id,
+                    Entry.direction,
+                    func.coalesce(func.sum(Entry.amount), 0),
+                )
+                .where(
+                    Entry.book_id == any_(sorted(query_bids)),
+                    Entry.period_ord == any_(sorted(query_ords)),
+                    Entry.subject_id == any_(sorted(all_subtree_ids)),
+                )
+                .group_by(Entry.book_id, Entry.period_ord, Entry.subject_id, Entry.direction)
+            ).all()
+            for bid, pord, sid, direction, amt in agg_rows:
+                b = int(bid)
+                po = int(pord)
+                s = int(sid)
+                ym = ord_to_ym.get((b, po))
+                if ym is None:
+                    continue
+                val = Decimal(amt or 0)
+                for target_sid in sid_targets.get((b, s, po), ()):
+                    bucket = movements.setdefault((b, ym[0], ym[1], target_sid), [ZERO, ZERO])
+                    if direction == "DEBIT":
+                        bucket[0] += val
+                    elif direction == "CREDIT":
+                        bucket[1] += val
+
+        return (
+            book_years,
+            period_by_ym,
+            catalogs,
+            {k: (v[0], v[1]) for k, v in movements.items()},
+        )
 
     # -- 账套与用户 --------------------------------------------------------
     def user_read(self) -> dict:

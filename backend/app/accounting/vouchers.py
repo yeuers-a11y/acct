@@ -2120,6 +2120,8 @@ def voucher_selection(
             stmt = stmt.where(false())
         else:
             stmt = stmt.where(Voucher.period_id == any_(pids))
+    elif from_period is not None and to_period is not None and from_period.id == to_period.id and years is None:
+        stmt = stmt.where(Voucher.period_id == from_period.id)
     elif from_period is not None or to_period is not None or years is not None:
         p_conds = [Period.book_id == book_id]
         if from_period is not None:
@@ -2270,7 +2272,7 @@ def query_vouchers(
     page_size: int = 50,
     sort: str = "no_desc",
 ) -> tuple[list[Voucher], int]:
-    stmt = voucher_selection(
+    base_stmt = voucher_selection(
         book_id, from_period=from_period, to_period=to_period, years=years,
         date_from=date_from, date_to=date_to, status=status, source=source,
         keyword=keyword, any_keyword_tokens=any_keyword_tokens,
@@ -2281,25 +2283,22 @@ def query_vouchers(
         exclude_carry_forward=exclude_carry_forward,
         voucher_ids=voucher_ids, entry_predicate=entry_predicate,
     )
-    total = db.scalar(select(func.count()).select_from(stmt.subquery())) or 0
     # 凭证号排序要按期间先后（记001 与 记012 分属不同月，跨月比大小无意义），
-    # 所以 join Period 拿到 ord。join 放在 count **之后**：count 只关心命中
-    # 多少行，join 一个 1:1 的 period 不会改变结果，却会让 count 的子查询
-    # 多带一张表 —— 没必要。
-    stmt = stmt.join(Period, Voucher.period_id == Period.id)
+    # 所以 join Period 拿到 ord（与 Voucher 严格 1:1）。
+    # 用窗口函数 count(*) OVER() 把总数与分页合并成 1 条 SQL；仅当第 >1 页
+    # 空页时回退单独 count(*)。
+    stmt = base_stmt.add_columns(func.count().over().label("_total")).join(Period, Voucher.period_id == Period.id)
     stmt = (
         _apply_sort(stmt, sort)
         .offset((page - 1) * page_size)
         .limit(page_size)
-        # 分录一次性捞出来（审计 P3-12）。这里原来是
-        # ``for v in rows: db.refresh(v)`` —— 一个 200 行的页就是 200 次往返，
-        # 而 ``refresh`` 刷的还是**凭证自己那一行**，分录仍然在序列化时逐条懒加载，
-        # 等于 200 次白跑 + 200 次懒加载。``selectinload`` 把它压成 2 条语句。
-        #
-        # 为什么当初要 refresh：怀疑 identity map 里是旧值。但这个路由是纯读的，
-        # 前面既没有 commit 也没有别的事务写入会话（``expire_on_commit`` 只在
-        # 提交时生效），refresh 保护不到任何真实场景。
         .options(selectinload(Voucher.entries))
     )
-    rows = list(db.scalars(stmt).unique().all())
+    result_rows = db.execute(stmt).unique().all()
+    if result_rows:
+        rows = [r[0] for r in result_rows]
+        total = int(result_rows[0][1])
+    else:
+        rows = []
+        total = (db.scalar(select(func.count()).select_from(base_stmt.subquery())) or 0) if page > 1 else 0
     return rows, total

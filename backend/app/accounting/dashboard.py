@@ -24,10 +24,11 @@ from __future__ import annotations
 from decimal import Decimal
 from typing import Optional
 
-from sqlalchemy import select
+from sqlalchemy import any_, select
 from sqlalchemy.orm import Session
 
 from app.accounting.years import subjects_of
+from app.ledger.catalog import BookYearCatalog, get_year_catalog, get_year_catalogs_batch
 from app.ledger.engine import LedgerEngine, orient
 from app.ledger.queries import balance_sheet_of_accounts
 from app.models import Book, Period, Subject, Voucher
@@ -57,6 +58,79 @@ def span_label(year: int, months: list[int]) -> str:
     return f"{year}年" + "、".join(f"{m}月" for m in months)
 
 
+class _DashboardContext:
+    """单次看板请求内共用的只读上下文：共用版本、期间表、科目目录、凭证标记与两个口径引擎。"""
+
+    def __init__(self, db: Session, book: Book, years: list[int]) -> None:
+        self.db = db
+        self.book = book
+        self.eng_report = LedgerEngine.for_report(db, book.id, False)
+        self.eng_ledger = LedgerEngine.for_ledger(
+            db, book.id, False, versions_from=self.eng_report
+        )
+        self.periods_by_year: dict[int, list[Period]] = {}
+        for p in self.eng_report.periods():
+            self.periods_by_year.setdefault(p.year, []).append(p)
+
+        wanted_years = sorted({int(y) for y in years if int(y) in self.periods_by_year})
+        self.catalogs: dict[tuple[int, int], BookYearCatalog] = (
+            get_year_catalogs_batch(
+                db,
+                [(book.id, y) for y in wanted_years],
+                versions={book.id: self.eng_report._data_version},
+            )
+            if wanted_years
+            else {}
+        )
+        # 一次性预热所有目标年份的发生额切片（1 条聚合 SQL），后续逐月、构成、
+        # 同比、近 6 年净额全部命中实例缓存，不再发分录查询。
+        all_ords = [
+            p.ord for y in wanted_years for p in self.periods_by_year.get(y, ())
+        ]
+        if all_ords:
+            self.eng_report._cum_movements(
+                max(all_ords), None, from_ord=min(all_ords), exact_ancestors=False
+            )
+        self._vouchers_by_year: dict[int, set[int]] = {}
+        self._series_cache: dict[int, list[dict]] = {}
+
+    def periods_of_year(self, year: int) -> list[Period]:
+        return self.periods_by_year.get(int(year), [])
+
+    def catalog_of(self, year: int) -> BookYearCatalog:
+        key = (self.book.id, int(year))
+        cat = self.catalogs.get(key)
+        if cat is None:
+            cat = get_year_catalog(
+                self.db, self.book.id, int(year),
+                data_version=self.eng_report._data_version,
+            )
+            self.catalogs[key] = cat
+        return cat
+
+    def prefetch_vouchers_years(self, years: list[int]) -> None:
+        missing_years = [int(y) for y in years if int(y) not in self._vouchers_by_year]
+        if not missing_years:
+            return
+        pids = [p.id for y in missing_years for p in self.periods_of_year(y)]
+        found: set[int] = set()
+        if pids:
+            found = set(self.db.scalars(
+                select(Voucher.period_id).where(
+                    Voucher.book_id == self.book.id,
+                    Voucher.status == "POSTED",
+                    Voucher.period_id == any_(pids),
+                ).distinct()
+            ).all())
+        for y in missing_years:
+            y_pids = {p.id for p in self.periods_of_year(y)}
+            self._vouchers_by_year[y] = y_pids & found
+
+    def periods_with_vouchers(self, year: int) -> set[int]:
+        self.prefetch_vouchers_years([year])
+        return self._vouchers_by_year.get(int(year), set())
+
+
 def _periods_of_year(db: Session, book_id: int, year: int) -> list[Period]:
     """某一会计年度实际存在的期间，按顺序排。"""
     return list(db.scalars(
@@ -67,34 +141,25 @@ def _periods_of_year(db: Session, book_id: int, year: int) -> list[Period]:
 
 
 def _leaf_subjects(db: Session, book_id: int, year: int,
-                   categories=PL_CATEGORIES) -> list[Subject]:
-    """参与汇总的**末级**科目。
-
-    **只取末级**：凭证分录只允许挂末级科目（写路径的末级关口），
-    而账簿引擎会把发生额**上卷**到各级父科目。所以「末级相加」等于
-    「父科目的引擎值」—— 与利润表模板取到的是同一个数。反过来把父级与
-    末级一起加，同一笔钱算两遍，而且两遍的数都「像那么回事」。
-
-    末级的判据用 ``parent_id``（谁是谁的父），不是 ``is_leaf`` 字段 ——
-    引擎的上卷也按 ``parent_id`` 走，两边用同一套判据才不会分叉。
-    """
-    subjects = subjects_of(db, book_id, year)
+                   categories=PL_CATEGORIES, *,
+                   ctx: Optional[_DashboardContext] = None) -> list[Any]:
+    """参与汇总的**末级**科目。"""
+    if ctx is not None and categories == PL_CATEGORIES:
+        return list(ctx.catalog_of(year).profit_true_leaves)
+    subjects = (
+        ctx.catalog_of(year).items
+        if ctx is not None
+        else get_year_catalog(db, book_id, year).items
+    )
     child_ids = {s.parent_id for s in subjects if s.parent_id is not None}
     return [s for s in subjects
             if (s.category or "") in categories and s.id not in child_ids]
 
 
-def _split_totals(subjects: list[Subject],
+def _split_totals(subjects: list[Any],
                   moves: dict[int, tuple[Decimal, Decimal]],
                   ) -> tuple[Decimal, Decimal]:
-    """把区间发生额拆成「收入 / 费用」两方。
-
-    **方向判据**（``subject.direction == "CREDIT"`` ⇒ 收入）取自
-    ``ledger.engine.orient``，与 ``reports/evaluate.py``、``mcp/caliber.py``
-    是同一份规则。判错一次收入和费用就**互换**了，而数字看着仍然合理。
-
-    返回：``(收入合计, 费用合计)``。
-    """
+    """把区间发生额拆成「收入 / 费用」两方。"""
     income = ZERO
     expense = ZERO
     for s in subjects:
@@ -107,37 +172,41 @@ def _split_totals(subjects: list[Subject],
     return income, expense
 
 
-def monthly_series(db: Session, book: Book, year: int) -> list[dict]:
-    """某一会计年度的**逐月收支**。
-
-    返回按月排好的一列，每项含 ``period`` / ``month`` / ``income`` /
-    ``expense`` / ``net``（后三个是 ``Decimal``）与 ``posted``。
-
-    **只有实际存在的期间才在列** —— 账套 2024 年 3 月启用的话，
-    1 月与 2 月**不存在**，画出来是「这两个月收了 0」，而真相是
-    「这两个月不在账里」。前者会让同比与环比全错。
-
-    ``has_vouchers`` 标出**这一期有没有凭证**。它是 0 时，收入费用多半
-    是 0 —— 但那是「这个月还没记」或「这个月一张凭证都没有」，**不是**
-    「业务归零」。图上这两种不能画成同一个点：一条线从 30 万直插到 0，
-    读者读到的是「生意垮了」，而真相可能只是还没录凭证。
-
-    **先预热整年再逐月切片**（见下）：引擎按「科目范围 + 上界」记忆化，
-    先把整年的聚合查回来，后面的逐月切片就都是缓存命中，不再发 SQL。
-    """
-    periods = _periods_of_year(db, book.id, year)
+def monthly_series(db: Session, book: Book, year: int, *,
+                   ctx: Optional[_DashboardContext] = None) -> list[dict]:
+    """某一会计年度的**逐月收支**。"""
+    if ctx is not None and int(year) in ctx._series_cache:
+        return ctx._series_cache[int(year)]
+    periods = ctx.periods_of_year(year) if ctx is not None else _periods_of_year(db, book.id, year)
     if not periods:
         return []
-    subjects = _leaf_subjects(db, book.id, year)
+    subjects = _leaf_subjects(db, book.id, year, ctx=ctx)
     ids = [s.id for s in subjects]
-    eng = LedgerEngine.for_report(db, book.id, False)
-    if ids:
-        eng.range_movements(ids, periods[0].ord, periods[-1].ord)
-    with_vouchers = _periods_with_vouchers(db, book, [p.id for p in periods])
+    eng = ctx.eng_report if ctx is not None else LedgerEngine.for_report(db, book.id, False)
+    if ids and ctx is None:
+        eng._cum_movements(periods[-1].ord, None, from_ord=periods[0].ord, exact_ancestors=False)
+    with_vouchers = (
+        ctx.periods_with_vouchers(year)
+        if ctx is not None
+        else _periods_with_vouchers(db, book, [p.id for p in periods])
+    )
+    slices = eng._inst_full_slices
     out: list[dict] = []
     for p in periods:
-        moves = eng.range_movements(ids, p.ord, p.ord) if ids else {}
-        income, expense = _split_totals(subjects, moves)
+        if ids and p.ord in slices:
+            sl = slices[p.ord]
+            income = ZERO
+            expense = ZERO
+            for s in subjects:
+                dr, cr = sl.get((s.id, p.ord), (ZERO, ZERO))
+                value = orient(dr - cr, credit_natural=(s.direction == "CREDIT"))
+                if s.direction == "CREDIT":
+                    income += value
+                else:
+                    expense += value
+        else:
+            moves = eng.range_movements(ids, p.ord, p.ord) if ids else {}
+            income, expense = _split_totals(subjects, moves)
         out.append({
             "period": p.code,
             "month": p.month,
@@ -146,6 +215,8 @@ def monthly_series(db: Session, book: Book, year: int) -> list[dict]:
             "net": income - expense,
             "has_vouchers": p.id in with_vouchers,
         })
+    if ctx is not None:
+        ctx._series_cache[int(year)] = out
     return out
 
 
@@ -158,52 +229,33 @@ def _periods_with_vouchers(db: Session, book: Book,
         select(Voucher.period_id).where(
             Voucher.book_id == book.id,
             Voucher.status == "POSTED",
-            Voucher.period_id.in_(period_ids),
-        )
+            Voucher.period_id == any_(period_ids),
+        ).distinct()
     ).all())
 
 
 def breakdown(db: Session, book: Book, year: int, *,
               side: str, level: int = 1, top: int = 6,
-              through_month: Optional[int] = None) -> dict:
-    """收入或费用**按科目**的构成（年度累计）。
-
-    ``side='income'`` 取自然方向为贷的科目，``'expense'`` 取借的。
-
-    ``through_month`` 把累计截到某个月末 —— 看的是「1 月到 X 月」的构成，
-    与同一屏上的累计 KPI 是同一段区间。不传时取整年。
-
-    **取哪一级由 ``level`` 决定**：一级是「管理费用 / 主营业务收入」这种
-    粗口径；二级能拆到「物业成本 / 职工薪酬 / 折旧」甚至「星创空间 /
-    星悦荟商业」这种业务维度。父科目的数由引擎上卷给出，**不要**再把
-    子科目加起来 —— 那笔钱会被算两遍。
-
-    返回 ``{"items": [...最多 top 条], "count": 有发生额的科目数,
-    "total": 合计}``。
-
-    **``count`` 与被截掉的那一截要一起给。** 只给前六名的话，读者会以为
-    前六名就是全部 —— 排第六之后的科目不是不存在，是没被列出来。
-    页面把尾巴并成一条「其他（N 项）」，占比按全量算。
-
-    ``share`` 按**全量**算（不是前六名内部的比例）：前六名占八成还是
-    占六成，读者要的是这个。
-    """
-    periods = _periods_of_year(db, book.id, year)
+              through_month: Optional[int] = None,
+              ctx: Optional[_DashboardContext] = None) -> dict:
+    """收入或费用**按科目**的构成（年度累计）。"""
+    periods = ctx.periods_of_year(year) if ctx is not None else _periods_of_year(db, book.id, year)
     if not periods:
         return {"items": [], "count": 0, "total": ZERO}
-    all_subjects = subjects_of(db, book.id, year)
+    all_subjects = (
+        ctx.catalog_of(year).items
+        if ctx is not None
+        else get_year_catalog(db, book.id, year).items
+    )
     wanted = [s for s in all_subjects
               if (s.category or "") in PL_CATEGORIES
               and s.level == level
               and ((s.direction == "CREDIT") == (side == "income"))]
     if not wanted:
         return {"items": [], "count": 0, "total": ZERO}
-    eng = LedgerEngine.for_report(db, book.id, False)
+    eng = ctx.eng_report if ctx is not None else LedgerEngine.for_report(db, book.id, False)
     end = periods[-1]
     if through_month is not None:
-        # 选中月不是这一年的期间时（不该发生：顶栏的月份来自期间列表）
-        # 退回整年，而不是把累计截到空 —— 空区间的构成是「什么都没有」，
-        # 那会被读成「这个月一笔支出都没有」。
         end = next((p for p in periods if p.month == through_month), end)
     moves = eng.range_movements([s.id for s in wanted], periods[0].ord, end.ord)
     rows = []
@@ -225,26 +277,11 @@ def breakdown(db: Session, book: Book, year: int, *,
     return {"items": rows[:top], "count": len(rows), "total": total}
 
 
-def year_over_year(db: Session, book: Book, year: int) -> dict:
-    """与**上一年同期**的对照。
-
-    **只比两年都有数、且本年确实有数的月份。** 上一年 12 个月都有数、
-    本年只记到 9 月时，拿整年比整年得到的是「9 个月比 12 个月」——
-    那个百分比会被直接写进汇报，而它比的不是同一件事。上一年缺月份时，
-    宁可少比几个月，也不拿不等长的两段凑一个百分比。
-
-    本年那两个月「有账但没数」也算**没数**（``posted`` 为 0）——
-    一张凭证都没有的月份，发生的额是 0，拿 0 去同比就是「-100%」，
-    而真相是那个月根本没录。
-
-    上一年用**它自己那一年的科目表**：科目 id 跨年不通用（迁移 0032），
-    拿本年的 id 去查上年的分录只会静默返回 0。
-
-    返回 ``{"months": [...], "basis": "…"}``；上一年没有可比月份时
-    ``months`` 为空、``basis`` 说明原因。
-    """
-    current = monthly_series(db, book, year)
-    previous = monthly_series(db, book, year - 1)
+def year_over_year(db: Session, book: Book, year: int, *,
+                   ctx: Optional[_DashboardContext] = None) -> dict:
+    """与**上一年同期**的对照。"""
+    current = monthly_series(db, book, year, ctx=ctx)
+    previous = monthly_series(db, book, year - 1, ctx=ctx)
     # 本年有数的月份：这一期有凭证。
     cur_months = {row["month"] for row in current if row.get("has_vouchers")}
     prev_by_month = {row["month"]: row for row in previous if row.get("has_vouchers")}
@@ -276,44 +313,18 @@ def year_over_year(db: Session, book: Book, year: int) -> dict:
 
 
 def balance_summary(db: Session, book: Book, year: int,
-                    period: Period) -> dict:
-    """期末的资产 / 负债 / 所有者权益，以及**试算是否平**。
-
-    **口径是账簿口径（含结转凭证）**，与界面上的**科目余额表**逐分相同
-    —— 不是报表口径。这三个数直接取自 ``balance_sheet_of_accounts``
-    （余额表自己那份实现），不是另算一遍。
-    口径一致才谈得上「看板上的资产总计 = 余额表上的资产总计」。
-
-    **余额按科目自然方向取正**：资产类取借方余额（正），负债与权益类取
-    贷方余额（正）。所有者权益在累计亏损时因此是**负数** —— 绝不能取
-    绝对值，那会把「亏了 436 万」显示成「权益 436 万」，一个亏损的公司
-    看起来像个有钱的。
-
-    平衡关系是 ``资产 = 负债 + 权益``（权益为负时照样成立）。
-
-    **权益要加上「未结转损益」。** 损益是**期末才结转**的：末期还没结账时，
-    这一年已记账的损益还挂在损益科目上 —— 资产那边已经含了这笔钱，
-    权益那边没含，恒等式就差一块。所以权益分两段给：
-    ``equity`` 是已结转的部分，``unposted_pl`` 是**尚未结转**的损益，
-    ``equity_total = equity + unposted_pl`` 才是能拿去和资产对的那个数。
-
-    返回：``{"assets", "liabilities", "equity", "unposted_pl",
-    "equity_total", "balanced"}``；``balanced`` 是**资产 = 负债 +
-    权益合计**的自算结果（不是试算平衡 —— 试算平不等于恒等式成立）。
-    """
-    subjects = subjects_of(db, book.id, year)
+                    period: Period, *,
+                    ctx: Optional[_DashboardContext] = None) -> dict:
+    """期末的资产 / 负债 / 所有者权益，以及**试算是否平**。"""
+    subjects = list(
+        ctx.catalog_of(year).items_by_category_code
+        if ctx is not None
+        else get_year_catalog(db, book.id, year).items_by_category_code
+    )
+    eng = ctx.eng_ledger if ctx is not None else LedgerEngine.for_ledger(db, book.id, False)
     rows, check = balance_sheet_of_accounts(
-        db, book.id, subjects, period, include_unposted=False)
+        db, book.id, subjects, period, include_unposted=False, eng=eng)
     top = [r for r in rows if r["level"] == 1]
-    # 一级科目要**带符号**的期末余额：rows 里的 closing 是绝对值
-    # （display_side 把符号换成了「借/贷」两个字），而权益为负时
-    # 绝对值会把亏损显示成正数。这里另算一份带符号的。
-    #
-    # 取正规则**按类别定，不按科目属性**：资产类取借方余额为正，
-    # 负债与权益取贷方余额为正。不能拿 ``subject.direction`` 判 ——
-    # 累计折旧这类**备抵科目**是资产类、自然方向却是贷，按属性取正
-    # 会把折旧加进资产里，资产凭空变大。
-    eng = LedgerEngine.for_ledger(db, book.id, False)
     figures = eng.compute([r["subject_id"] for r in top], period.ord) if top else {}
     totals = {"ASSET": ZERO, "LIABILITY": ZERO, "EQUITY": ZERO}
     for r in top:
@@ -323,13 +334,7 @@ def balance_summary(db: Session, book: Book, year: int,
         closing = figures[r["subject_id"]].closing
         totals[cat] += closing if cat == "ASSET" else -closing
 
-    # 未结转损益：**已记账但还没结转**的损益还挂在损益科目上。
-    # 资产那边已经含了这笔，权益那边没含，恒等式就差一块 ——
-    # 末期没结账时正好会差。所以权益分两段给。
-    #
-    # 收入与费用要**分开算再相减**：``orient`` 把两边都变成正的金额
-    # （费用 1.6 万就是正的 1.6 万），直接加起来得到的是总额不是净额。
-    pl_subjects = _leaf_subjects(db, book.id, year)
+    pl_subjects = _leaf_subjects(db, book.id, year, ctx=ctx)
     pl_ids = [s.id for s in pl_subjects]
     unposted_income = ZERO
     unposted_expense = ZERO
@@ -350,42 +355,23 @@ def balance_summary(db: Session, book: Book, year: int,
         "equity": totals["EQUITY"],
         "unposted_pl": unposted_pl,
         "equity_total": equity_total,
-        # 平衡自检用**恒等式**（资产 = 负债 + 权益合计），不是试算平衡：
-        # 试算平只说明借贷相等，含未记账时它照样平，而恒等式可能差一块。
         "balanced": abs(totals["ASSET"] - totals["LIABILITY"] - equity_total) < Decimal("0.01"),
     }
 
 
 def yearly_net(db: Session, book: Book, years: list[int],
-               through_month: Optional[int] = None) -> list[dict]:
-    """各年的**年度净额**（收入 − 费用）。
-
-    跨年看形状用（比如「这五年什么时候开始转盈的」）。每年用**自己那一年的
-    科目表** —— 科目 id 跨年不通用，拿一年的 id 去查另一年只会静默返回 0。
-
-    ``through_month`` 让**每一年都截到同一个月**。不截的话，本年只有前几个月、
-    往年是整年，那排柱子比的是「3 个月 vs 12 个月」—— 看着像今年垮了，
-    而真相只是今年还没过完。这与 ``year_over_year`` 里「只比两年都有数的
-    月份」是同一条道理：不等长的两段不放在一起比。
-
-    **开头一律按 1 月起算**，不跨年对齐起月：账套首年从启用月铺期间
-    （2024-03 起账的账套，2024 年只有 3–12 月），缺的那两个月利润按 0 计 ——
-    那两个月本来没有账。要是拿首年的启用月去对齐，后面各年的 1、2 月会被
-    永久剔掉，越往后越比人家少两个月。
-
-    **一个引擎跑多年**：引擎的缓存键里带着科目范围与期间上界，
-    不同年份的 scope 不同，不会互相串；而引擎本身按账套缓存，跨年复用
-    反而比每年重建一个快。
-    """
-    eng = LedgerEngine.for_report(db, book.id, False)
+               through_month: Optional[int] = None, *,
+               ctx: Optional[_DashboardContext] = None) -> list[dict]:
+    """各年的**年度净额**（收入 − 费用）。"""
+    eng = ctx.eng_report if ctx is not None else LedgerEngine.for_report(db, book.id, False)
     out: list[dict] = []
     for y in years:
-        periods = _periods_of_year(db, book.id, y)
+        periods = ctx.periods_of_year(y) if ctx is not None else _periods_of_year(db, book.id, y)
         if through_month is not None:
             periods = [p for p in periods if p.month <= through_month]
         if not periods:
             continue
-        subjects = _leaf_subjects(db, book.id, y)
+        subjects = _leaf_subjects(db, book.id, y, ctx=ctx)
         ids = [s.id for s in subjects]
         moves = eng.range_movements(ids, periods[0].ord, periods[-1].ord) if ids else {}
         income, expense = _split_totals(subjects, moves)
@@ -398,42 +384,37 @@ def yearly_net(db: Session, book: Book, years: list[int],
     return out
 
 
-def period_of(db: Session, book: Book, year: int, month: int) -> Optional[dict]:
-    """某一年的某个月份（存在才返回），形状与 ``latest_with_data`` 一致。
-
-    调用方按「顶栏选中的月份」取本期时用它。**按账套查**，与
-    ``latest_with_data`` 同一条路 —— 期间 id 不跨账套通用。
-    """
-    periods = _periods_of_year(db, book.id, year)
+def period_of(db: Session, book: Book, year: int, month: int, *,
+              ctx: Optional[_DashboardContext] = None) -> Optional[dict]:
+    """某一年的某个月份（存在才返回），形状与 ``latest_with_data`` 一致。"""
+    periods = ctx.periods_of_year(year) if ctx is not None else _periods_of_year(db, book.id, year)
     if not periods:
         return None
     wanted = next((p for p in periods if p.month == month), None)
     if wanted is None:
         return None
-    with_vouchers = _periods_with_vouchers(db, book, [p.id for p in periods])
+    with_vouchers = (
+        ctx.periods_with_vouchers(year)
+        if ctx is not None
+        else _periods_with_vouchers(db, book, [p.id for p in periods])
+    )
     return {"period": wanted.code, "month": wanted.month, "period_id": wanted.id,
             "period_obj": wanted, "has_vouchers": wanted.id in with_vouchers}
 
 
-def latest_with_data(db: Session, book: Book, year: int) -> Optional[dict]:
-    """本年**最后一个有数**的月份。
-
-    「有数」= 这一期有**已记账**凭证（全模块同一口径，未记账不算）。末期一张都没有时，
-    拿它当「本期」展示，KPI 卡上会是一排 0，看着像这门生意垮了。
-    """
-    periods = _periods_of_year(db, book.id, year)
+def latest_with_data(db: Session, book: Book, year: int, *,
+                     ctx: Optional[_DashboardContext] = None) -> Optional[dict]:
+    """本年**最后一个有数**的月份。"""
+    periods = ctx.periods_of_year(year) if ctx is not None else _periods_of_year(db, book.id, year)
     if not periods:
         return None
-    # 「有数」= 这一期有**已记账**凭证。末期一张都没有时，拿它当「本期」
-    # 展示，KPI 卡上会是一排 0，看着像这门生意垮了。
-    with_vouchers = _periods_with_vouchers(db, book, [p.id for p in periods])
+    with_vouchers = (
+        ctx.periods_with_vouchers(year)
+        if ctx is not None
+        else _periods_with_vouchers(db, book, [p.id for p in periods])
+    )
     for p in reversed(periods):
         if p.id in with_vouchers:
-            # **期间对象一并带回去**：调用方要拿它算期末资产负债。
-            # 让调用方自己按 id 再取一次，就得写 `db.get(Period, …)` ——
-            # 那是「不带账套约束」的写法，护栏
-            # （tests/test_period_ownership_guard.py）要求每个这样的调用点
-            # 都要核 book_id 或登记例外；这里顺手省掉一次数据库往返。
             return {"period": p.code, "month": p.month, "period_id": p.id,
                     "period_obj": p}
     return None

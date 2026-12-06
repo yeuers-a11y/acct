@@ -7,7 +7,7 @@ from typing import Optional
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile
 from fastapi.responses import JSONResponse, Response
-from sqlalchemy import case, func, select
+from sqlalchemy import any_, case, func, select
 from sqlalchemy.orm import Session
 
 from app.accounting import periods as svc
@@ -30,9 +30,12 @@ from app.core.uploads import RowBudget, UploadTooLarge, check_archive_size
 # 本地别名保持函数名 ``read_upload`` 不变（守卫测试按这个名字认共享容量闸），
 # 指向的其实是同步版 —— 端点已改成同步 ``def``，不能再 await。
 from app.core.uploads import read_upload_sync as read_upload
+from app.core.version_cache import cached_response
+from app.ledger.cache import cache_for
+from app.ledger.catalog import get_year_catalog
 from app.ledger.engine import LedgerEngine
-from app.models import (Book, Period, PeriodDataVersion, PeriodOpening, Subject,
-                        SysUser, UserBook, Voucher)
+from app.models import (Book, BookYear, InvoiceRecord, Period, PeriodDataVersion,
+                        PeriodOpening, Subject, SysUser, UserBook, Voucher)
 
 router = APIRouter(prefix="/api/books", tags=["账套与期间"])
 
@@ -117,13 +120,87 @@ def _book_rows(db: Session, user_id: int, archived: bool) -> list[tuple[Book, st
 
 def _books_payload(db: Session, rows: list[tuple[Book, str]]) -> list[dict]:
     """把账套行摊成列表接口的形状。"""
-    # 一次算完所有账套的初始化状态（四条 group by），不给每个账套单开一轮 count
-    inits = init_states(db, [b for b, _role in rows])
-    # 年度进度同理：一次算完所有账套，不给每个账套单开一轮两条查询
-    years_by_book = _years_of(db, [b.id for b, _role in rows])
+    if not rows:
+        return []
+    bids = list(dict.fromkeys(int(b.id) for b, _role in rows))
+    period_sigs = {
+        int(bid): (
+            int(pcnt or 0),
+            int(vsum or 0),
+            int(lcnt or 0),
+            int(pvsum or 0),
+        )
+        for bid, pcnt, vsum, lcnt, pvsum in db.execute(
+            select(
+                Period.book_id,
+                func.count(Period.id),
+                func.coalesce(func.sum(Period.version), 0),
+                func.count(Period.id).filter(Period.locked.is_(True)),
+                func.coalesce(func.sum(PeriodDataVersion.data_version), 0),
+            )
+            .outerjoin(PeriodDataVersion, PeriodDataVersion.period_id == Period.id)
+            .where(Period.book_id == any_(bids))
+            .group_by(Period.book_id)
+        ).all()
+    }
+    by_sigs = {
+        int(bid): (
+            int(cnt or 0),
+            max_sa.isoformat() if max_sa is not None else None,
+            max_oa.isoformat() if max_oa is not None else None,
+            int(ss_cnt or 0),
+            int(os_cnt or 0),
+        )
+        for bid, cnt, max_sa, max_oa, ss_cnt, os_cnt in db.execute(
+            select(
+                BookYear.book_id,
+                func.count(BookYear.id),
+                func.max(BookYear.init_subjects_at),
+                func.max(BookYear.init_openings_at),
+                func.count(BookYear.init_subjects_source),
+                func.count(BookYear.init_openings_source),
+            )
+            .where(BookYear.book_id == any_(bids))
+            .group_by(BookYear.book_id)
+        ).all()
+    }
+    meta_cache = cache_for("api_books_meta", maxsize=512, ttl_seconds=3600.0)
+    cached_meta: dict[int, tuple[list[dict], dict]] = {}
+    missed_books: list[Book] = []
+    cache_keys: dict[int, tuple] = {}
+    for b, _role in rows:
+        bid = int(b.id)
+        ck = (
+            bid,
+            int(b.data_version or 0),
+            int(b.openings_version or 0),
+            period_sigs.get(bid, (0, 0, 0, 0)),
+            by_sigs.get(bid, (0, None, None, 0, 0)),
+        )
+        cache_keys[bid] = ck
+        hit = meta_cache.get(ck)
+        if hit is not None:
+            cached_meta[bid] = hit
+        elif bid not in cached_meta:
+            missed_books.append(b)
+    if missed_books:
+        # 仅对未命中账套计算初始化状态与年度进度（冷启动仍批量打完）。
+        unique_missed: list[Book] = []
+        seen_missed: set[int] = set()
+        for b in missed_books:
+            if int(b.id) not in seen_missed:
+                seen_missed.add(int(b.id))
+                unique_missed.append(b)
+        inits = init_states(db, unique_missed)
+        years_by_book = _years_of(db, [b.id for b in unique_missed])
+        for b in unique_missed:
+            bid = int(b.id)
+            val = (years_by_book.get(bid, []), inits[bid])
+            meta_cache.set(cache_keys[bid], val)
+            cached_meta[bid] = val
     out = []
     for b, role in rows:
-        years = years_by_book.get(b.id, [])
+        years, init_val = cached_meta[int(b.id)]
         out.append({
             "id": b.id, "name": b.name, "company_name": b.company_name,
             "aliases": b.aliases or "",
@@ -135,7 +212,7 @@ def _books_payload(db: Session, rows: list[tuple[Book, str]]) -> list[dict]:
             "latest_year": years[-1]["year"] if years else b.start_year,
             # 初始化进度：卡片上那个「待初始化」标记就靠它，
             # 点「继续初始化」时前端不用再为每个账套多发一次请求
-            "init": inits[b.id],
+            "init": init_val,
         })
     return out
 
@@ -612,58 +689,86 @@ def update_book(book_id: int, payload: BookEditIn, book: Book = Depends(get_my_b
 
 
 @router.get("/{book_id}/periods")
-def list_periods(book: Book = Depends(get_my_book), db: Session = Depends(get_db)):
+def list_periods(book: Book = Depends(get_my_book), db: Session = Depends(get_db),
+                 request: Request = None):
     from sqlalchemy import Integer
-    from app.models import InvoiceRecord, Voucher
+    from app.models import Voucher
 
-    periods = db.scalars(select(Period).where(Period.book_id == book.id).order_by(Period.ord)).all()
-    counts = dict(
-        db.execute(
-            select(Voucher.period_id, func.count()).where(Voucher.book_id == book.id).group_by(Voucher.period_id)
-        ).all()
+    bid = int(book.id)
+    fp_row = db.execute(
+        select(
+            select(func.count(Period.id)).where(Period.book_id == bid).scalar_subquery(),
+            select(func.coalesce(func.sum(Period.version), 0)).where(Period.book_id == bid).scalar_subquery(),
+            select(func.count(Period.id)).where(Period.book_id == bid, Period.locked.is_(True)).scalar_subquery(),
+            select(func.max(Period.closed_at)).where(Period.book_id == bid).scalar_subquery(),
+            select(func.count(PeriodDataVersion.period_id))
+            .join(Period, Period.id == PeriodDataVersion.period_id)
+            .where(Period.book_id == bid)
+            .scalar_subquery(),
+            select(func.coalesce(func.sum(PeriodDataVersion.data_version), 0))
+            .join(Period, Period.id == PeriodDataVersion.period_id)
+            .where(Period.book_id == bid)
+            .scalar_subquery(),
+            select(func.count(InvoiceRecord.id)).where(InvoiceRecord.book_id == bid).scalar_subquery(),
+            select(func.coalesce(func.max(InvoiceRecord.id), 0)).where(InvoiceRecord.book_id == bid).scalar_subquery(),
+            select(func.max(InvoiceRecord.updated_at)).where(InvoiceRecord.book_id == bid).scalar_subquery(),
+        )
+    ).first()
+    fp = (
+        int(book.data_version or 0),
+        int(book.openings_version or 0),
+        tuple(v.isoformat() if hasattr(v, "isoformat") else v for v in (fp_row or ())),
     )
-    posted = dict(
-        db.execute(
-            select(Voucher.period_id, func.count())
-            .where(Voucher.book_id == book.id, Voucher.status == "POSTED")
+
+    def _produce():
+        periods = db.scalars(select(Period).where(Period.book_id == bid).order_by(Period.ord)).all()
+        vc_rows = db.execute(
+            select(
+                Voucher.period_id,
+                func.count(Voucher.id),
+                func.count(Voucher.id).filter(Voucher.status == "POSTED"),
+            )
+            .where(Voucher.book_id == bid)
             .group_by(Voucher.period_id)
         ).all()
-    )
-    # 每一期**带出来的发票页数**（批量打印页要在打开预览之前拦上限）。
-    #
-    # 口径与 ``print.pages_by_voucher`` 逐字一致：一张发票占
-    # ``payload.page_span`` 页（默认 1），只算已经挂到凭证上的（``voucher_id``
-    # 非空）—— 没生成凭证的发票不会跟着凭证印出来。
-    span_raw = InvoiceRecord.payload.op("->>")("page_span")
-    # **不能直接 `::int`**：``/periods`` 是 bootstrap 与切账套的必经之路，
-    # payload 里一个非数字的历史脏值就会让 DataError 冒到接口上，整个界面起不来。
-    # 与 Python 侧 ``max(1, int(payload.get("page_span") or 1))`` 同一口径：
-    # 不是数字、是 0、是负数都按 1 页算。
-    span = func.greatest(
-        case((span_raw.op("~")("^[0-9]{1,6}$"), span_raw.cast(Integer)), else_=1), 1)
-    invoice_pages = dict(
-        db.execute(
-            select(Voucher.period_id, func.sum(span))
-            .join(InvoiceRecord, InvoiceRecord.voucher_id == Voucher.id)
-            .where(Voucher.book_id == book.id, InvoiceRecord.book_id == book.id)
-            .group_by(Voucher.period_id)
-        ).all()
-    )
-    return [
-        {
-            "id": p.id, "code": p.code, "year": p.year, "month": p.month, "ord": p.ord,
-            "locked": p.locked, "closed_by": p.closed_by,
-            # P1-19：乐观锁的版本号必须随列表一起下发。不下发的话前端手里
-            # 永远没有可比对的数，结账/反结账就退化成「不带版本」= 不比对。
-            "version": p.version,
-            "closed_at": p.closed_at.isoformat() if p.closed_at else None,
-            "vouchers": counts.get(p.id, 0),
-            "invoice_pages": int(invoice_pages.get(p.id) or 0),
-            "posted": posted.get(p.id, 0),
-            "unposted": counts.get(p.id, 0) - posted.get(p.id, 0),
-        }
-        for p in periods
-    ]
+        counts = {pid: (int(tot), int(pos)) for pid, tot, pos in vc_rows}
+        # 每一期**带出来的发票页数**（批量打印页要在打开预览之前拦上限）。
+        #
+        # 口径与 ``print.pages_by_voucher`` 逐字一致：一张发票占
+        # ``payload.page_span`` 页（默认 1），只算已经挂到凭证上的（``voucher_id``
+        # 非空）—— 没生成凭证的发票不会跟着凭证印出来。
+        span_raw = InvoiceRecord.payload.op("->>")("page_span")
+        # **不能直接 `::int`**：``/periods`` 是 bootstrap 与切账套的必经之路，
+        # payload 里一个非数字的历史脏值就会让 DataError 冒到接口上，整个界面起不来。
+        # 与 Python 侧 ``max(1, int(payload.get("page_span") or 1))`` 同一口径：
+        # 不是数字、是 0、是负数都按 1 页算。
+        span = func.greatest(
+            case((span_raw.op("~")("^[0-9]{1,6}$"), span_raw.cast(Integer)), else_=1), 1)
+        invoice_pages = dict(
+            db.execute(
+                select(Voucher.period_id, func.sum(span))
+                .join(InvoiceRecord, InvoiceRecord.voucher_id == Voucher.id)
+                .where(Voucher.book_id == bid, InvoiceRecord.book_id == bid)
+                .group_by(Voucher.period_id)
+            ).all()
+        )
+        return [
+            {
+                "id": p.id, "code": p.code, "year": p.year, "month": p.month, "ord": p.ord,
+                "locked": p.locked, "closed_by": p.closed_by,
+                # P1-19：乐观锁的版本号必须随列表一起下发。不下发的话前端手里
+                # 永远没有可比对的数，结账/反结账就退化成「不带版本」= 不比对。
+                "version": p.version,
+                "closed_at": p.closed_at.isoformat() if p.closed_at else None,
+                "vouchers": counts.get(p.id, (0, 0))[0],
+                "invoice_pages": int(invoice_pages.get(p.id) or 0),
+                "posted": counts.get(p.id, (0, 0))[1],
+                "unposted": counts.get(p.id, (0, 0))[0] - counts.get(p.id, (0, 0))[1],
+            }
+            for p in periods
+        ]
+
+    return cached_response("api_periods", (bid, fp), _produce, request=request)
 
 
 def _openings_period(db: Session, book: Book, year: int | None = None,
@@ -759,55 +864,77 @@ def _openings_amounts(db: Session, book: Book, period: Period,
 
 @router.get("/{book_id}/openings")
 def get_openings(book_id: int, year: int | None = None, period_id: int | None = None,
-                 book: Book = Depends(get_my_book), db: Session = Depends(get_db)):
+                 book: Book = Depends(get_my_book), db: Session = Depends(get_db),
+                 request: Request = None):
     """期初余额录入页用：一次拿全科目树 + **这一年度**的期初 + 是否还能改。
 
     口径是**年度**，不是期间：切到 2026 年的哪个月，拿到的都是 2026 年度
     那一份数。``period_id`` 仍收（老调用方），但只用来定年度。
     """
     first = _openings_period(db, book, year=year, period_id=period_id)
-    editable, reason = _openings_editable(db, book, first)
-    # 不过滤 active。年度结转会把**全部末级科目**的期末余额刷成次年期初，
-    # 页面却把停用科目藏起来的话，那些期初在界面上是隐形的 ——
-    # 用户看到「这个科目没有期初」，实际库里有。口径必须两边一致。
-    # **科目表每个年度各有一份**（迁移 0032）：这一页摆的是「这一年」的
-    # 科目表，期初挂在这一年的科目上。拿别的年度的科目来，期初就挂空了。
-    subjects = db.scalars(
-        select(Subject).where(Subject.book_id == book.id, Subject.year == first.year)
-        .order_by(Subject.code)
-    ).all()
-    saved = _openings_amounts(db, book, first, subjects)
-    return {
-        "period_id": first.id,
-        # 快照所在的那一期（年度的第一个期间）。保留是为了老调用方还能读懂。
-        "period": first.code,
-        "year": first.year,
-        "month": first.month,
-        "editable": editable,
-        "reason": reason,
-        # 初始化进度随这一份一起下发：页面上「第 1 步没做完就别录期初」
-        # 那道拦截条要的就是它，单独再发一次请求没有意义
-        "init": init_state(db, book, first.year),
-        "subjects": [
-            {
-                "id": s_.id, "code": s_.code, "name": s_.name,
-                "category": s_.category, "direction": s_.direction,
-                "is_leaf": s_.is_leaf, "level": s_.level, "carry_forward": s_.carry_forward,
-                # 页面要把上级科目做成小计行（显示它这一支的合计），得知道谁是谁的爹
-                "parent_id": s_.parent_id,
-                # 内部统一「借正贷负」。side 是这笔期初**实际**所在的方位，
-                # 可能与科目自然方向相反（应收账款挂预收、应交税费留抵都属正常），
-                # 所以不能按 direction 反推，否则往返一次就把余额方向洗掉了。
-                "signed": str(st),
-                "amount": str(abs(st)),
-                "side": "借" if st > 0 else "贷",
-                "natural_side": "借" if s_.direction == "DEBIT" else "贷",
-            }
-            for s_ in subjects
-            # walrus 在值表达式里取值，signed/side/amount 三者始终同源
-            for st in [saved.get(s_.id, Decimal("0"))]
-        ],
-    }
+    bid = int(book.id)
+    yr = int(first.year)
+    fp_row = db.execute(
+        select(
+            select(func.count(Period.id)).where(Period.book_id == bid, Period.year == yr, Period.locked.is_(True)).scalar_subquery(),
+            select(func.coalesce(func.sum(Period.version), 0)).where(Period.book_id == bid, Period.year == yr).scalar_subquery(),
+            select(func.count(PeriodDataVersion.period_id))
+            .join(Period, Period.id == PeriodDataVersion.period_id)
+            .where(Period.book_id == bid)
+            .scalar_subquery(),
+            select(func.coalesce(func.sum(PeriodDataVersion.data_version), 0))
+            .join(Period, Period.id == PeriodDataVersion.period_id)
+            .where(Period.book_id == bid)
+            .scalar_subquery(),
+            select(BookYear.init_subjects_at).where(BookYear.book_id == bid, BookYear.year == yr).scalar_subquery(),
+            select(BookYear.init_subjects_source).where(BookYear.book_id == bid, BookYear.year == yr).scalar_subquery(),
+            select(BookYear.init_openings_at).where(BookYear.book_id == bid, BookYear.year == yr).scalar_subquery(),
+            select(BookYear.init_openings_source).where(BookYear.book_id == bid, BookYear.year == yr).scalar_subquery(),
+        )
+    ).first()
+    fp = (
+        int(book.data_version or 0),
+        int(book.openings_version or 0),
+        tuple(v.isoformat() if hasattr(v, "isoformat") else v for v in (fp_row or ())),
+    )
+
+    def _produce():
+        editable, reason = _openings_editable(db, book, first)
+        subjects = list(get_year_catalog(db, book.id, first.year, data_version=book.data_version).items)
+        saved = _openings_amounts(db, book, first, subjects)
+        return {
+            "period_id": first.id,
+            # 快照所在的那一期（年度的第一个期间）。保留是为了老调用方还能读懂。
+            "period": first.code,
+            "year": first.year,
+            "month": first.month,
+            "editable": editable,
+            "reason": reason,
+            # 初始化进度随这一份一起下发：页面上「第 1 步没做完就别录期初」
+            # 那道拦截条要的就是它，单独再发一次请求没有意义
+            "init": init_state(db, book, first.year),
+            "subjects": [
+                {
+                    "id": s_.id, "code": s_.code, "name": s_.name,
+                    "category": s_.category, "direction": s_.direction,
+                    "is_leaf": s_.is_leaf, "level": s_.level, "carry_forward": s_.carry_forward,
+                    # 页面要把上级科目做成小计行（显示它这一支的合计），得知道谁是谁的爹
+                    "parent_id": s_.parent_id,
+                    # 内部统一「借正贷负」。side 是这笔期初**实际**所在的方位，
+                    # 可能与科目自然方向相反（应收账款挂预收、应交税费留抵都属正常），
+                    # 所以不能按 direction 反推，否则往返一次就把余额方向洗掉了。
+                    "signed": str(st),
+                    "amount": str(abs(st)),
+                    "side": "借" if st > 0 else "贷",
+                    "natural_side": "借" if s_.direction == "DEBIT" else "贷",
+                }
+                for s_ in subjects
+                # walrus 在值表达式里取值，signed/side/amount 三者始终同源
+                for st in [saved.get(s_.id, Decimal("0"))]
+            ],
+        }
+
+    return cached_response("api_openings", (bid, int(first.id), fp), _produce, request=request)
 
 
 @router.get("/{book_id}/openings.xlsx")

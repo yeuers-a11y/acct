@@ -32,6 +32,7 @@ from sqlalchemy.orm import Session
 
 from app.accounting.organize import carry_forward_clause
 from app.core.money import money_str_or_text
+from app.ledger.catalog import get_year_catalog
 from app.ledger.engine import ZERO, LedgerEngine
 from app.models import Book, Entry, Period, ReportCell, ReportCol, ReportRow, Subject, Voucher
 from app.models.book import book_first_ord, year_start_ord
@@ -151,15 +152,9 @@ class ReportContext:
         # 所以这里必须圈定**这张报表所属期间的那个年度** ——
         # 否则 2026 和 2027 的「1002」会挤进同一个字典，
         # 后写入的那份覆盖前一份，报表金额取到哪张表全看运气。
-        self.subjects = {
-            s.code: s
-            for s in db.scalars(select(Subject).where(
-                Subject.book_id == book.id, Subject.year == period.year)).all()
-        }
-        # _orient 要按方向取正数，而公式里只拿得到 subject_id。
-        # 一次性建好 id -> Subject 的索引：以前每格都 db.get() 一次，
-        # 一张几十行的报表就是几十次多余的往返。
-        self._subjects_by_id = {s.id: s for s in self.subjects.values()}
+        cat = get_year_catalog(db, book.id, period.year, data_version=book.data_version)
+        self.subjects = cat.by_code
+        self._subjects_by_id = cat.by_id
         self.formulas: dict[tuple[int, int], str] = {}
         self._cells: dict[tuple[int, int], Decimal] = {}
         self._visiting: set[tuple[int, int]] = set()
@@ -176,7 +171,9 @@ class ReportContext:
     @property
     def eng(self) -> LedgerEngine:
         if self._eng is None:
-            self._eng = LedgerEngine.for_ledger(self.db, self.book.id, self.include_unposted)
+            self._eng = LedgerEngine.for_ledger(
+                self.db, self.book.id, self.include_unposted, versions_from=self._eng_pf
+            )
         return self._eng
 
     @eng.setter
@@ -186,7 +183,9 @@ class ReportContext:
     @property
     def eng_pf(self) -> LedgerEngine:
         if self._eng_pf is None:
-            self._eng_pf = LedgerEngine.for_report(self.db, self.book.id, self.include_unposted)
+            self._eng_pf = LedgerEngine.for_report(
+                self.db, self.book.id, self.include_unposted, versions_from=self._eng
+            )
         return self._eng_pf
 
     @eng_pf.setter
@@ -413,10 +412,19 @@ class ReportContext:
         if self._cf_period_amount is not None:
             return self._cf_period_amount
         from app.ledger.cache import cache_for
-        cache = cache_for("report_cf_period", maxsize=1024, ttl_seconds=60.0)
+        from app.models import PeriodDataVersion
+        existing_eng = self._eng_pf or self._eng
+        if existing_eng is not None:
+            pver = existing_eng._period_versions.get(self.period.ord, 0)
+        else:
+            pver = int(self.db.scalar(
+                select(PeriodDataVersion.data_version)
+                .where(PeriodDataVersion.period_id == self.period.id)
+            ) or 0)
+        cache = cache_for("report_cf_period", maxsize=1024, ttl_seconds=3600.0)
         cache_key = (
             "cf_period_amt", self.book.id, self.period.id,
-            self.include_unposted, int(getattr(self.book, "data_version", 0) or 0),
+            self.include_unposted, int(getattr(self.book, "data_version", 0) or 0), pver,
         )
         cached = cache.get(cache_key)
         if cached is not None:

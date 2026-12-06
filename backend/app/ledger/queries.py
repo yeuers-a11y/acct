@@ -13,6 +13,7 @@ from fastapi import HTTPException
 from sqlalchemy import Select, and_, func, select
 from sqlalchemy.orm import Session
 
+from app.ledger.catalog import get_year_catalog, get_year_catalogs_batch
 from app.ledger.engine import ZERO, Figures, LedgerEngine, display_side
 from app.models import Book, Entry, Period, Subject, Voucher
 
@@ -94,13 +95,7 @@ def subject_tree(db: Session, book_id: int, year: int) -> list[Subject]:
     2026 的 1002 和 2027 的 1002 是两行不同的记录。不圈定年度，
     拿到的就是「两个年度的科目混在一起」—— 同一个编码出现两次。
     """
-    return list(
-        db.scalars(
-            select(Subject)
-            .where(Subject.book_id == book_id, Subject.year == year)
-            .order_by(Subject.category, Subject.code)
-        ).all()
-    )
+    return list(get_year_catalog(db, book_id, year).items_by_category_code)
 
 
 def subjects_for_periods(db: Session, book_id: int, periods: list[Period]) -> list[Subject]:
@@ -112,20 +107,6 @@ def subjects_for_periods(db: Session, book_id: int, periods: list[Period]) -> li
 
     排序按 (类别, 编码, 年度)：单年时与 ``subject_tree`` 逐字一致
     （年度是常量），跨年时同一编码的各年度挨在一起，便于按编码归并。
-
-    ---- 区间里的年度必须一个不落（审查修复）--------------------------
-    过去这里**只按传入的期间**算年度，而调用方（余额表接口、打印、导出、
-    MCP）传的是 ``[from_period, period]`` **两个**期间 —— 于是只算得出
-    **首尾两年**，中间年度（2027）的科目表根本没被取到。
-
-    后果不是「少一行」，是**中间整年的发生额消失且不报错**：2027 年的
-    分录挂在 2027 那套科目行上（另一个 id），``merge_by_code`` 拿首尾
-    两年的 id 去聚合，2027 那半截压根匹配不到 —— 区间借方合计少一截，
-    而行内仍然自洽（期初 + 发生额 = 期末），**没有任何地方会报错**。
-
-    所以这里不再只信传入的期间：**把首尾期间之间的整段区间查出来**，
-    区间里出现过的每个年度都进并集。调用方传得全（见
-    ``subjects_for_range``）与传得少，结果一样 —— 少的那一份由这里补上。
     """
     if not periods:
         return []
@@ -141,13 +122,13 @@ def subjects_for_periods(db: Session, book_id: int, periods: list[Period]) -> li
         years |= {int(y) for y in span}
     if not years:
         return []
-    return list(
-        db.scalars(
-            select(Subject)
-            .where(Subject.book_id == book_id, Subject.year.in_(sorted(years)))
-            .order_by(Subject.category, Subject.code, Subject.year)
-        ).all()
-    )
+    sorted_years = sorted(years)
+    if len(sorted_years) == 1:
+        return list(get_year_catalog(db, book_id, sorted_years[0]).items_by_category_code)
+    cats = get_year_catalogs_batch(db, [(book_id, y) for y in sorted_years])
+    merged = [s for y in sorted_years for s in cats[(book_id, y)].items_by_category_code]
+    merged.sort(key=lambda s: (s.category or "", s.code or "", s.year))
+    return merged
 
 
 def subjects_for_range(db: Session, book_id: int, from_period: Optional[Period],
@@ -160,17 +141,18 @@ def subjects_for_range(db: Session, book_id: int, from_period: Optional[Period],
     ``from_period`` 是 None 或与止期同一期时，退化成单期查询 ——
     单年时取表的结果与过去逐字一致。
     """
-    if from_period is None or from_period.id == period.id:
-        return subjects_for_periods(db, book_id, [period])
+    if from_period is None or from_period.id == period.id or from_period.year == period.year:
+        return list(get_year_catalog(db, book_id, period.year).items_by_category_code)
     lo, hi = sorted((int(from_period.ord), int(period.ord)))
-    rows = list(
-        db.scalars(
-            select(Period)
-            .where(Period.book_id == book_id, Period.ord >= lo, Period.ord <= hi)
-            .order_by(Period.ord)
-        ).all()
-    )
-    return subjects_for_periods(db, book_id, rows or [from_period, period])
+    years = sorted({int(y) for y in db.scalars(
+        select(Period.year)
+        .where(Period.book_id == book_id, Period.ord >= lo, Period.ord <= hi)
+        .distinct()
+    ).all()} | {int(from_period.year), int(period.year)})
+    cats = get_year_catalogs_batch(db, [(book_id, y) for y in years])
+    merged = [s for y in years for s in cats[(book_id, y)].items_by_category_code]
+    merged.sort(key=lambda s: (s.category or "", s.code or "", s.year))
+    return merged
 
 
 # --------------------------------------------------------------------- 明细账

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -12,7 +12,9 @@ from app.ledger import queries
 from app.core.db import get_db
 from app.core.deps import get_my_book
 from app.core.money import money_str
+from app.core.version_cache import book_version_stamp, cached_response
 from app.models import Book, Period, Voucher
+from app.models.book import book_first_ord
 
 router = APIRouter(prefix="/api/books/{book_id}/ledger", tags=["账簿"])
 
@@ -60,66 +62,56 @@ def _period(db: Session, book_id: int, period_id: int | None) -> Period:
 def balance(book_id: int, period_id: Optional[int] = None,
             from_period_id: Optional[int] = None,
             book: Book = Depends(get_my_book),
-            db: Session = Depends(get_db), include_unposted: bool = Query(False)):
-    """科目余额表。带 ``from_period_id`` 就是查**一段连续区间**（止期仍是 period_id）。
-
-    两张表（余额表 / 总账）共用同一份区间实现（queries.balance_sheet_of_accounts），
-    所以同一段区间在两边问出来的数必然一致 —— 审计第 7.3 节记过的
-    「导出与页面显示对不上」，根子就是同一个口径有两份实现。
-    """
+            db: Session = Depends(get_db), include_unposted: bool = Query(False),
+            request: Request = None):
+    """科目余额表。带 ``from_period_id`` 就是查**一段连续区间**（止期仍是 period_id）。"""
     period = _period(db, book.id, period_id)
     from_period = None
     if from_period_id:
         from_period = db.get(Period, from_period_id)
         if from_period is None or from_period.book_id != book.id:
             raise HTTPException(404, "起始期间不存在")
-        # 起始晚于止期：界面把它归位了，直接调接口也照样挡住 ——
-        # 否则算出来的是一段「倒着走」的区间，期初比期末还晚，数字能看不能信。
-        #
-        # 同样的判断在共享实现 ``queries.balance_sheet_of_accounts`` 里也有一道
-        # （下面那个 ``from_period`` 传下去就会走到）。这里保留是因为它最早触发、
-        # 报错最直接；共享那一道才是真正的兜底 —— 它覆盖 ``/general``、
-        # 打印与导出等**所有**委托方，而以前只有这一个接口查过 ord。
         if from_period.ord > period.ord:
             raise HTTPException(400, "起始期间不能晚于结束期间")
-    # 科目表每个年度各有一份：跨年区间要取**区间涉及的所有年度**的并集。
-    # 只取首尾那两张的话，中间年度（2027）的科目表压根没进查询 ——
-    # 那年的分录挂在第三套科目行上，区间发生额会**整段消失且不报错**
-    # （审查修复）。``subjects_for_range`` 按区间取全。
-    subjects = queries.subjects_for_range(db, book.id, from_period, period)
-    rows, check = queries.balance_sheet_of_accounts(
-        db, book.id, subjects, period, include_unposted, from_period=from_period)
-    # 金额在接口边界统一成两位小数字符串（见 _money）：前端用 reportNumber
-    # 按字符串排版，18 位整数不再经过双精度。check 里的布尔位原样保留。
-    rows = [_money_row(r, _BALANCE_AMOUNT_FIELDS) for r in rows]
-    check = {**check,
-             **{k: _money(check[k]) for k in _CHECK_AMOUNT_FIELDS}}
-    is_range = from_period is not None and from_period.id != period.id
-    return {
-        "period": period.code, "period_id": period.id,
-        "from_period": from_period.code if is_range else None,
-        "from_period_id": from_period.id if is_range else None,
-        "range": is_range,
-        "rows": rows, "check": check, "include_unposted": include_unposted,
-    }
+
+    first_ord = book_first_ord(book)
+    stamp = book_version_stamp(db, book.id, from_ord=first_ord, to_ord=period.ord)
+    key = (book.id, period.id, from_period.id if from_period else None, include_unposted, stamp)
+
+    def _produce():
+        subjects = queries.subjects_for_range(db, book.id, from_period, period)
+        rows, check = queries.balance_sheet_of_accounts(
+            db, book.id, subjects, period, include_unposted, from_period=from_period)
+        rows_out = [_money_row(r, _BALANCE_AMOUNT_FIELDS) for r in rows]
+        check_out = {**check, **{k: _money(check[k]) for k in _CHECK_AMOUNT_FIELDS}}
+        is_range = from_period is not None and from_period.id != period.id
+        return {
+            "period": period.code, "period_id": period.id,
+            "from_period": from_period.code if is_range else None,
+            "from_period_id": from_period.id if is_range else None,
+            "range": is_range,
+            "rows": rows_out, "check": check_out, "include_unposted": include_unposted,
+        }
+
+    return cached_response(
+        "api_ledger_balance",
+        key,
+        _produce,
+        request=request,
+        verify_key=lambda: (
+            book.id, period.id, from_period.id if from_period else None, include_unposted,
+            book_version_stamp(db, book.id, from_ord=first_ord, to_ord=period.ord),
+        ),
+    )
 
 
 @router.get("/general")
 def general(book_id: int, period_id: Optional[int] = None, from_period_id: Optional[int] = None,
             subject_id: Optional[int] = None,
             book: Book = Depends(get_my_book), db: Session = Depends(get_db),
-            include_unposted: bool = Query(False), leaf_only: bool = Query(False)):
-    """总账（用友式）：**选一个一级科目**，看它在这段区间里的月度台账。
-
-    行结构与用友的「总分类账」一致：上年结转 → 每月「本月合计 / 累计」→
-    结转下年。屏幕上的样子与打印件是同一张纸。
-
-    ``subject_id`` 必须是**一级科目**（用友的总账是总分类账）。不给就取
-    第一个一级科目 —— 页面总要有个东西显示。
-
-    ``leaf_only`` **不再有意义**（总账的单位是一级科目），留着是为了不打断
-    老调用方，它不再影响任何输出。
-    """
+            include_unposted: bool = Query(False), leaf_only: bool = Query(False),
+            request: Request = None):
+    """总账（用友式）：**选一个一级科目**，看它在这段区间里的月度台账。"""
     to_period = _period(db, book.id, period_id)
     if from_period_id:
         from_period = db.get(Period, from_period_id)
@@ -144,31 +136,46 @@ def general(book_id: int, period_id: Optional[int] = None, from_period_id: Optio
             raise HTTPException(404, "科目不存在或不是一级科目")
         chosen = picked
 
-    payload = queries.general_ledger(
-        db, book.id, chosen, from_period, to_period, include_unposted)
-    return {
-        "from_period": payload["from_period"],
-        "to_period": payload["to_period"],
-        "from_period_id": from_period.id,
-        "to_period_id": to_period.id,
-        # 一级科目清单 —— 页面上让人挑「看哪个科目」。
-        "subjects": [{"id": s.id, "code": s.code, "name": s.name} for s in subjects],
-        "subject": payload["subject"],
-        "rows": [_money_row(r, _LEDGER_AMOUNT_FIELDS) for r in payload["rows"]],
-        "include_unposted": include_unposted,
-    }
+    if from_period.ord > to_period.ord:
+        raise HTTPException(400, "起始期间不能晚于结束期间")
+
+    first_ord = book_first_ord(book)
+    stamp = book_version_stamp(db, book.id, from_ord=first_ord, to_ord=to_period.ord)
+    key = (book.id, chosen.id, from_period.id, to_period.id, include_unposted, stamp)
+
+    def _produce():
+        payload = queries.general_ledger(
+            db, book.id, chosen, from_period, to_period, include_unposted)
+        return {
+            "from_period": payload["from_period"],
+            "to_period": payload["to_period"],
+            "from_period_id": from_period.id,
+            "to_period_id": to_period.id,
+            "subjects": [{"id": s.id, "code": s.code, "name": s.name} for s in subjects],
+            "subject": payload["subject"],
+            "rows": [_money_row(r, _LEDGER_AMOUNT_FIELDS) for r in payload["rows"]],
+            "include_unposted": include_unposted,
+        }
+
+    return cached_response(
+        "api_ledger_general",
+        key,
+        _produce,
+        request=request,
+        verify_key=lambda: (
+            book.id, chosen.id, from_period.id, to_period.id, include_unposted,
+            book_version_stamp(db, book.id, from_ord=first_ord, to_ord=to_period.ord),
+        ),
+    )
 
 
 @router.get("/detail")
 def detail(book_id: int, subject_id: int, period_id: Optional[int] = None,
            from_period_id: Optional[int] = None, book: Book = Depends(get_my_book),
            db: Session = Depends(get_db), include_unposted: bool = Query(False),
-           from_subject_id: Optional[int] = None, to_subject_id: Optional[int] = None):
-    """明细账。倒置区间由 ``queries.detail_ledger`` 自己挡（400，同一条消息）。
-
-    它跟余额表/总账不是同一个函数，所以那道 ord 校验是它自己的 ——
-    本路由只负责把起始期间解析出来并确认它属于本账套。
-    """
+           from_subject_id: Optional[int] = None, to_subject_id: Optional[int] = None,
+           request: Request = None):
+    """明细账。倒置区间由 ``queries.detail_ledger`` 自己挡（400，同一条消息）。"""
     to_period = _period(db, book.id, period_id)
     if from_period_id:
         from_period = db.get(Period, from_period_id)
@@ -176,14 +183,36 @@ def detail(book_id: int, subject_id: int, period_id: Optional[int] = None,
             raise HTTPException(404, "起始期间不存在")
     else:
         from_period = to_period
-    payload = queries.detail_ledger(
-        db, book.id, subject_id, from_period, to_period, include_unposted,
-        from_subject_id=from_subject_id, to_subject_id=to_subject_id,
+    if from_period.ord > to_period.ord:
+        raise HTTPException(400, "起始期间不能晚于结束期间")
+
+    first_ord = book_first_ord(book)
+    stamp = book_version_stamp(db, book.id, from_ord=first_ord, to_ord=to_period.ord)
+    key = (
+        book.id, subject_id, from_period.id, to_period.id,
+        include_unposted, from_subject_id, to_subject_id, stamp,
     )
-    # 与余额表、总账同一个出口口径（见 _money）。
-    return {**payload,
-            "rows": [_money_row(r, _LEDGER_AMOUNT_FIELDS)
-                     for r in payload.get("rows", [])]}
+
+    def _produce():
+        payload = queries.detail_ledger(
+            db, book.id, subject_id, from_period, to_period, include_unposted,
+            from_subject_id=from_subject_id, to_subject_id=to_subject_id,
+        )
+        return {**payload,
+                "rows": [_money_row(r, _LEDGER_AMOUNT_FIELDS)
+                         for r in payload.get("rows", [])]}
+
+    return cached_response(
+        "api_ledger_detail",
+        key,
+        _produce,
+        request=request,
+        verify_key=lambda: (
+            book.id, subject_id, from_period.id, to_period.id,
+            include_unposted, from_subject_id, to_subject_id,
+            book_version_stamp(db, book.id, from_ord=first_ord, to_ord=to_period.ord),
+        ),
+    )
 
 
 def _voucher_seq(db: Session, book_id: int, period_id: int, voucher_id: int) -> Optional[int]:
@@ -211,22 +240,9 @@ def voucher_balances(book_id: int, period_id: Optional[int] = None,
                      voucher_id: Optional[int] = Query(None),
                      insert_after: Optional[int] = Query(None),
                      insert_position: str = Query("before"),
-                     book: Book = Depends(get_my_book), db: Session = Depends(get_db)):
-    """凭证录入页每行科目格左下角那个数字。
-
-    基数取的是「**这张凭证之前**账上有多少」，不是整期期末 ——
-    一张 100、一张 300、一张 500，月中那张该看到 100，不是 900
-    （口径见 ``queries.voucher_subject_balances``）。
-
-    位置从两个口子进来：
-
-    * ``voucher_id``：已经在录的这张。它会边填边自动保存，位置得按**它**算。
-    * ``insert_after`` + ``insert_position``：一张**还没落库**、插在某张中间的新凭证。
-      插在后面 → 往后挪一号；插在前面 → 占参照的号（参照自己顺延一位）。
-
-    两个都不给（= 一张普通的新凭证，落在本期末尾）时位置不明，
-    基数退回「整期期末」—— 那正好是它前面的账。
-    """
+                     book: Book = Depends(get_my_book), db: Session = Depends(get_db),
+                     request: Request = None):
+    """凭证录入页每行科目格左下角那个数字。"""
     period = _period(db, book.id, period_id)
     position = None
     if voucher_id:
@@ -237,9 +253,26 @@ def voucher_balances(book_id: int, period_id: Optional[int] = None,
         seq = _voucher_seq(db, book.id, period.id, insert_after)
         if seq is not None:
             position = (seq + 1 if insert_position == "after" else seq, 0)
-    balances = queries.voucher_subject_balances(db, book.id, period, position=position)
-    return {"period_id": period.id, "period": period.code,
-            "balances": {str(k): v for k, v in balances.items()}}
+
+    first_ord = book_first_ord(book)
+    stamp = book_version_stamp(db, book.id, from_ord=first_ord, to_ord=period.ord)
+    key = (book.id, period.id, position, stamp)
+
+    def _produce():
+        balances = queries.voucher_subject_balances(db, book.id, period, position=position)
+        return {"period_id": period.id, "period": period.code,
+                "balances": {str(k): v for k, v in balances.items()}}
+
+    return cached_response(
+        "api_voucher_balances",
+        key,
+        _produce,
+        request=request,
+        verify_key=lambda: (
+            book.id, period.id, position,
+            book_version_stamp(db, book.id, from_ord=first_ord, to_ord=period.ord),
+        ),
+    )
 
 
 # 原来的 `GET /ledger/voucher-no-preview`（只回一个 `next` 号码）撤了：

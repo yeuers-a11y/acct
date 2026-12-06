@@ -16,7 +16,8 @@ from typing import Optional
 
 from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from sqlalchemy import select
+from sqlalchemy import exists, select
+from sqlalchemy import select as _sa_select
 from sqlalchemy.orm import Session
 
 from app.core import lockout
@@ -83,51 +84,35 @@ def get_current_user(
         user_id = int(sub)
     except (TypeError, ValueError):
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "访问令牌无效或已过期")
-    user = db.get(SysUser, user_id)
+    jti = payload.get("jti")
+    if jti:
+        revoked_q = select(SysTokenRevocation.id).where(SysTokenRevocation.jti == jti)
+        row = db.execute(
+            _sa_select(SysUser, exists(revoked_q).label("revoked"))
+            .where(SysUser.id == user_id)
+        ).first()
+        user = row[0] if row is not None else None
+        revoked = bool(row[1]) if row is not None else False
+    else:
+        user = db.get(SysUser, user_id)
+        revoked = False
     if user is None or not user.active:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "用户不存在或已停用")
-    # 令牌版本核对（审计 P2-01）。JWT 自签名、服务端不存会话，所以「谁签发的、
-    # 什么时候签的」之外，服务端唯一能查到的状态就是库里这一列。
-    # 管理员重置口令或停用账号时把它加一，这个账号此前签发的所有令牌同时作废 ——
-    # 口令泄露后的标准处置就是「改口令」，过去改完旧令牌还能用满 12 小时，
-    # 等于没改。
-    #
-    # **这一条在「令牌不限时」之后更关键了**（见 §9.9）：令牌不再有到期时间，
-    # 于是「改口令 / 停用」是唯一能立刻作废一整批令牌的手段。
-    #
-    # 载荷里没有 ``tv`` 的老令牌按 0 处理：升级前签发的令牌在存量库里
-    # 也是 tv=0，仍然可用（改口令/停用会立刻作废它们）。
     if int(payload.get("tv", 0)) != (user.token_version or 0):
         raise HTTPException(
             status.HTTP_401_UNAUTHORIZED,
             "访问令牌已失效（密码或账号状态已变更），请重新登录")
-    # 单枚吊销（登出）。**登录令牌不设时间上限**（载荷里没有 ``exp``），
-    # 所以它的终点只有三个：这里、上一行的 ``tv``、以及签名对不上。
-    #
-    # **查库，不做跨请求缓存。** 缓存会让「A 机器登出、B 机器上的同一枚令牌
-    # 还能用」—— 生产是 4 个 uvicorn worker（``deploy/systemd/cwq-api.service``），
-    # 进程内缓存只看得见自己那一份。吊销必须**对下一次请求立刻生效**，
-    # 这与「改密 / 停用立刻生效」是同一条纪律。
-    #
-    # 代价：每个请求多一次主键点查（``jti`` 上的唯一约束自带索引），
-    # 约零点几毫秒。换成「过期就好」的成本是「登出之后那枚令牌永远有效」——
-    # 后者贵得多。
-    jti = payload.get("jti")
-    if jti:
-        revoked = db.scalar(select(SysTokenRevocation.id)
-                             .where(SysTokenRevocation.jti == jti))
-        if revoked is not None:
-            raise HTTPException(
-                status.HTTP_401_UNAUTHORIZED,
-                "访问令牌已失效（该会话已登出），请重新登录")
+    if revoked:
+        raise HTTPException(
+            status.HTTP_401_UNAUTHORIZED,
+            "访问令牌已失效（该会话已登出），请重新登录")
     return user
 
 
 def get_my_book(book_id: int, db: Session = Depends(get_db),
                 user: SysUser = Depends(get_current_user),
                 request: Request = None) -> Book:  # type: ignore[assignment]
-    _link_or_403(request, db, user.id, book_id)
-    book = db.get(Book, book_id)
+    _link, book = _link_and_book(request, db, user.id, book_id)
     if book is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "账套不存在")
     return book
@@ -293,6 +278,42 @@ def require_book_write(book_id: int, db: Session = Depends(get_db),
     link = _link_or_403(request, db, user.id, book_id)
     require_write(None, user, link)  # type: ignore[arg-type]
     return link
+
+
+def _link_and_book(request: Optional[Request], db: Session,
+                   user_id: int, book_id: int) -> tuple[UserBook, Optional[Book]]:
+    """一次查询同时取回 ``UserBook`` 与 ``Book``，并在同一个请求内复用。"""
+    link_cache = None
+    book_cache = None
+    if request is not None:
+        link_cache = getattr(request.state, "_cwq_book_links", None)
+        if link_cache is None:
+            link_cache = {}
+            request.state._cwq_book_links = link_cache
+        book_cache = getattr(request.state, "_cwq_books", None)
+        if book_cache is None:
+            book_cache = {}
+            request.state._cwq_books = book_cache
+    key = (user_id, book_id)
+    if link_cache is not None and key in link_cache and book_cache is not None and book_id in book_cache:
+        link = link_cache[key]
+        book = book_cache[book_id]
+    else:
+        row = db.execute(
+            _sa_select(UserBook, Book)
+            .outerjoin(Book, Book.id == UserBook.book_id)
+            .where(UserBook.user_id == user_id, UserBook.book_id == book_id)
+        ).first()
+        link = row[0] if row is not None else None
+        book = row[1] if row is not None else None
+        if link_cache is not None:
+            link_cache[key] = link
+        if book_cache is not None and row is not None:
+            book_cache[book_id] = book
+    if link is None:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "没有该账套的访问权限")
+    archive.gate(db, user_id, link, request)
+    return link, book
 
 
 def _link_or_403(request: Optional[Request], db: Session,

@@ -267,7 +267,7 @@ class Settings(BaseSettings):
     # 2 种口径、include_unposted 2 种 → 活跃组合能到 18×2×2 ≈ **72**。
     # 16 会让账套之间互相挤掉（每挤掉一次就是一次小查询/科目上卷，不是大病，
     # 但那是白付的）。64 ≈ 每条几十 KB × 64 ≈ 一两 MB/worker，代价可忽略。
-    ledger_cache_maxsize: int = 64
+    ledger_cache_maxsize: int = 256
     # **moves 缓存要单独限容**（2026-10-24 性能审计）。
     #
     # 四个缓存共用一个 maxsize 是不合适的，因为**一条的大小差了两个数量级**：
@@ -296,7 +296,7 @@ class Settings(BaseSettings):
     #
     # 想要更多缓存位就调这个数，但先看 ``app/ledger/cache.py`` 里
     # 「边界：必须有上界」那一节：**上界是硬约束**。
-    ledger_cache_moves_maxsize: int = 96
+    ledger_cache_moves_maxsize: int = 1024
     # TTL 只是让长期没人访问的键早点让位。它**不承担**过期语义。
     #
     # **2026-11-12：60 → 3600**。60 秒漏掉的是「隔一会儿回来接着看」那批：

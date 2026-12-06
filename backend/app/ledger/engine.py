@@ -90,7 +90,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from decimal import Decimal
-from typing import Any
+from typing import Any, Sequence
 
 from sqlalchemy import Select, and_, any_, func, literal, not_, select, tuple_
 from sqlalchemy.orm import Session
@@ -207,6 +207,7 @@ class LedgerEngine:
     # 排除某一张凭证。凭证录入页要看「除这张以外」的余额：那张凭证自己正在被编辑，
     # 边填边自动保存，它要是算进去，余额会跟着手上这张一起动 —— 看的是自己写进去的数。
     exclude_voucher_id: int | None = None
+    versions_from: "LedgerEngine | None" = field(default=None, repr=False)
     _figures: dict[tuple[int, int], Figures] = field(default_factory=dict)
     # 上面这个字典**每个科目只留推到的最后一期**（外加「账套首期之前」那一张，
     # 见 compute() 的 before_book 分支），不是每期一张 —— 内存是 O(科目数)
@@ -216,25 +217,11 @@ class LedgerEngine:
     _book_cache: Book | None = None
     _period_map_cache: dict[int, Period] | None = None
     _ancestor_cache: dict[int, list[int]] | None = None
+    _subject_years_cache: dict[int, int] | None = None
     _children_cache: dict[int, list[int]] | None = None
-    # 发生额：按「科目范围」分桶缓存，每桶记已算过的最大上界 + 那个上界下的
-    # 完整结果 + 各上界下的过滤视图。
-    #
-    # **为什么多了一个「科目范围」维度。** 压测实测（压测基线报告 2026-10-15）：
-    # 一次明细账请求的 85.9ms 里有 77.7ms 花在这条聚合上，而聚合扫的是
-    # **整个账套**（317 末级 × 24 期间 = 7,608 组，EXPLAIN 显示 24ms /
-    # 60,121 buffers）。明细账只要 1 个科目 × 24 期间 = 24 组 ——
-    # **97% 的聚合结果是白算的**。范围必须进缓存键，否则「查得全的」
-    # 和「只查了一个科目的」会互相串。
-    #
-    # 上界变小仍然不需要重查（结果本来就按 (subject_id, period_ord) 分好组，
-    # 过滤一下就是更小上界的结果），所以总账「算到 to」+「算到 from-1」
-    # 只产生**一次**聚合查询。
-    #
-    # 键：scope=None 表示全账套；否则是排好序的科目 id 元组。
-    _moves_top: dict[Any, int] = field(default_factory=dict)
-    _moves_full: dict[Any, dict[tuple[int, int], tuple[Decimal, Decimal]]] = field(default_factory=dict)
-    _moves_views: dict[tuple[Any, int], dict[tuple[int, int], tuple[Decimal, Decimal]]] = field(default_factory=dict)
+    _inst_full_slices: dict[int, dict[tuple[int, int], tuple[Decimal, Decimal]]] = field(default_factory=dict)
+    _inst_scoped_slices: dict[Any, dict[int, dict[tuple[int, int], tuple[Decimal, Decimal]]]] = field(default_factory=dict)
+    _moves_views: dict[tuple[Any, int | None, int], dict[tuple[int, int], tuple[Decimal, Decimal]]] = field(default_factory=dict)
     _moves_by_sid_cache: dict[int, dict[int, list[tuple[int, Decimal, Decimal]]]] = field(default_factory=dict)
     _openings_cache: dict[tuple[int, int], Decimal] | None = None
     _openings_by_sid_cache: dict[int, list[tuple[int, Decimal]]] | None = None
@@ -256,24 +243,49 @@ class LedgerEngine:
     _period_versions: dict[int, int] = field(default_factory=dict, init=False, repr=False)
 
     def __post_init__(self) -> None:
-        # 先读版本号，之后才允许有任何别的查询。
-        # 这一行是整个跨请求缓存的地基：它决定了后面所有缓存键的形状。
-        # 代价是两次只走索引的查询；收益是「写完立刻刷新总账看到的一定是新数」。
-        #
-        # **为什么是两个账套级版本 + 一张期间版本表**：任何一张凭证的写
-        # 都顶起 ``book.data_version`` 时，改一张 2026-01 的凭证会让 60 个
-        # 期间的聚合一起白算 —— 而那些期间的发生额一行都没变。拆开之后
-        # 一次写只废掉它自己那一期。推演见
-        # migrations/versions/0051_period_data_version.py。
-        row = self.db.execute(
-            select(Book.data_version, Book.openings_version)
+        src = self.versions_from
+        if src is not None and src.book_id == self.book_id:
+            self._data_version = src._data_version
+            self._openings_version = src._openings_version
+            self._period_versions = src._period_versions
+            if self._book_cache is None:
+                self._book_cache = src._book_cache
+            if self._period_map_cache is None:
+                self._period_map_cache = src._period_map_cache
+            if self._ancestor_cache is None:
+                self._ancestor_cache = src._ancestor_cache
+            if self._subject_years_cache is None:
+                self._subject_years_cache = src._subject_years_cache
+            if self._children_cache is None:
+                self._children_cache = src._children_cache
+            if self._openings_cache is None:
+                self._openings_cache = src._openings_cache
+            if self._openings_by_sid_cache is None:
+                self._openings_by_sid_cache = src._openings_by_sid_cache
+            return
+
+        # 单条 SQL 一次读出 book 双版本 + 全部按期版本号（严格先读版本号再读业务数据）。
+        rows = self.db.execute(
+            select(
+                Book.data_version,
+                Book.openings_version,
+                Period.ord,
+                PeriodDataVersion.data_version,
+            )
+            .outerjoin(Period, Period.book_id == Book.id)
+            .outerjoin(PeriodDataVersion, PeriodDataVersion.period_id == Period.id)
             .where(Book.id == self.book_id)
-        ).first()
-        self._data_version = int(row[0] or 0) if row else 0
-        self._openings_version = int(row[1] or 0) if row else 0
-        # 按期版本在**独立的表**里（迁移 0051）。没写过的期间没有行，
-        # 按 0 算 —— 第一次写会把它变成 1，键照样变。
-        self._period_versions = self._versions_of(None)
+        ).all()
+        if rows:
+            self._data_version = int(rows[0][0] or 0)
+            self._openings_version = int(rows[0][1] or 0)
+            self._period_versions = {
+                int(o): int(v or 0) for _dv, _ov, o, v in rows if o is not None
+            }
+        else:
+            self._data_version = 0
+            self._openings_version = 0
+            self._period_versions = {}
 
     def _versions_of(self, ords: list[int] | None) -> dict[int, int]:
         """读若干期（``None`` = 全部）的版本号。**一条语句、一个快照。**
@@ -334,19 +346,23 @@ class LedgerEngine:
 
     @classmethod
     def for_ledger(cls, db: Session, book_id: int, include_unposted: bool = False,
-                   *, exclude_voucher_id: int | None = None) -> "LedgerEngine":
+                   *, exclude_voucher_id: int | None = None,
+                   versions_from: "LedgerEngine | None" = None) -> "LedgerEngine":
         """账簿口径：总账 / 明细账 / 科目余额表 / 打印。**含结转凭证**。"""
-        return cls(db, book_id, include_unposted, exclude_voucher_id=exclude_voucher_id)
+        return cls(db, book_id, include_unposted, exclude_voucher_id=exclude_voucher_id,
+                   versions_from=versions_from)
 
     @classmethod
     def for_report(cls, db: Session, book_id: int,
-                   include_unposted: bool = False) -> "LedgerEngine":
+                   include_unposted: bool = False,
+                   *, versions_from: "LedgerEngine | None" = None) -> "LedgerEngine":
         """报表口径：损益取数**排除结转凭证**（ARCHITECTURE §结转损益）。
 
         与 ``for_ledger`` 的差额恰好是结转凭证金额 —— 报表页要标注这个差额，
         不能靠「两边数字不一样」让用户自己猜。
         """
-        return cls(db, book_id, include_unposted, exclude_carry_forward=True)
+        return cls(db, book_id, include_unposted, exclude_carry_forward=True,
+                   versions_from=versions_from)
 
     # ---------------- 基础查询 ----------------
 
@@ -399,21 +415,21 @@ class LedgerEngine:
 
     # ---------------- 原语 ----------------
 
-    def _ancestor_map(self) -> dict[int, list[int]]:
-        """科目 -> [自己, 上级, 上上级...]，用于把发生额上卷到各级父科目。"""
-        if self._ancestor_cache is not None:
-            return self._ancestor_cache
+    def _ancestor_and_years(self) -> tuple[dict[int, list[int]], dict[int, int]]:
+        if self._ancestor_cache is not None and self._subject_years_cache is not None:
+            return self._ancestor_cache, self._subject_years_cache
 
-        key = ("ancestors", self.book_id, self._data_version)
+        key = ("ancestors_years", self.book_id, self._data_version)
 
-        def produce() -> dict[int, list[int]]:
+        def produce() -> tuple[dict[int, list[int]], dict[int, int]]:
             rows = list(
                 self.db.execute(
-                    select(Subject.id, Subject.parent_id)
+                    select(Subject.id, Subject.parent_id, Subject.year)
                     .where(Subject.book_id == self.book_id)
                 ).all()
             )
-            parent = {sid: pid for sid, pid in rows}
+            parent = {sid: pid for sid, pid, _yr in rows}
+            years = {int(sid): int(yr) for sid, _pid, yr in rows}
             cache: dict[int, list[int]] = {}
 
             def chain(sid: int) -> list[int]:
@@ -427,103 +443,95 @@ class LedgerEngine:
                 cache[sid] = out
                 return out
 
-            return {sid: chain(sid) for sid in parent}
+            return {sid: chain(sid) for sid in parent}, years
 
-        self._ancestor_cache = shared("ancestors", key).get_or_set(key, produce)
-        return self._ancestor_cache
+        ancestors, years = shared("ancestors", key).get_or_set(key, produce)
+        self._ancestor_cache = ancestors
+        self._subject_years_cache = years
+        return ancestors, years
+
+    def _ancestor_map(self) -> dict[int, list[int]]:
+        """科目 -> [自己, 上级, 上上级...]，用于把发生额上卷到各级父科目。"""
+        return self._ancestor_and_years()[0]
+
+    def _subject_years(self) -> dict[int, int]:
+        return self._ancestor_and_years()[1]
+
+    def _min_ord_for_subjects(self, subject_ids: Sequence[int]) -> int | None:
+        """这批科目所属最早年度的首期 ord。数据库触发器保证更早期间零发生额/零期初。"""
+        if not subject_ids:
+            return None
+        pmap = self._period_map()
+        if not pmap:
+            return None
+        syears = self._subject_years()
+        min_year: int | None = None
+        for sid in subject_ids:
+            y = syears.get(sid)
+            if y is None:
+                return None
+            if min_year is None or y < min_year:
+                min_year = y
+        if min_year is None:
+            return None
+        return min((o for o, p in pmap.items() if p.year == min_year), default=None)
 
     def _cum_movements(self, up_to_ord: int,
                        subject_ids: list[int] | None = None, *,
-                       widen_on_miss: bool = False
+                       widen_on_miss: bool = False,
+                       from_ord: int | None = None,
+                       exact_ancestors: bool = True,
                        ) -> dict[tuple[int, int], tuple[Decimal, Decimal]]:
         """(subject_id, period_ord) -> (当期借方, 当期贷方)。
 
         结果已经上卷到所有父科目：凭证只挂在明细级科目上，
         但账簿/报表需要每一级父科目的发生额，所以在这里一次算完。
 
-        ``subject_ids`` 是**范围收窄**：只聚合这些科目（及其父科目）。
-        传 None 表示全账套。
-
-        **为什么要收窄。** 明细账一次只要一个（或几个）科目，而原实现每次都把
-        整个账套聚合一遍。实测 317 科目 / 6 万分录的账套上，单次请求的聚合是
-        77.7ms（占该请求 85.9ms 的 90%），而明细账真正用到的组数不到总量的 4%。
-
-        **收窄不能引入「每个科目查一次」。** ``figures(sid, ord)`` 会逐科目调
-        ``compute([sid], ord)``，若范围直接进 SQL，明细账就会从 1 次查询变成
-        N 次。所以先走 :meth:`_pick_donor`：凡是「已缓存的范围 ⊇ 本次范围」
-        且「已查到的上界 ≥ 本次上界」，直接从那份结果切片，**不发 SQL**。
-
-        切片只多不少（宁可多给几个科目，也绝不漏掉要的），而调用方一律用
-        ``moves.get((sid, o))`` 按自己要的科目取，多出来的键无人读 ——
-        这是刻意的：宁可在内存里多留几条，也不能让某次请求查不到本该有的数。
-
-        失效边界见模块 docstring（实例只读）。
-
-        ``widen_on_miss`` 区分两种调用形状，它们要的东西相反：
-
-        * ``compute(subject_ids=[...])`` —— 调用方**知道自己要哪些科目**
-          （明细账就是）。收窄到它，一次只算这几棵子树。
-        * ``figures(sid)`` → ``compute([sid])`` —— 调用方**逐个**来，
-          后面可能还有十几个科目。收窄会让它变成「每个科目查一次」，
-          那正是审计 P2-15 的 N+1 被修掉的原因。所以这种形状
-          在缓存盖不住时**退化为全账套**，之后每个 ``figures()`` 都命中
-          —— 整份报表仍然只跑一次聚合。
+        使用按期切片缓存（``_inst_full_slices`` / ``_inst_scoped_slices``），
+        保证任意 ``[from_ord, up_to_ord]`` 子窗口查询既可按期复用，
+        又不会在「先查近一年、再查更早一年」时误判覆盖范围。
         """
+        scope: Any = None
+        eff_ids: list[int] | None = None
         if subject_ids:
-            # 科目数较多时直接走全账套 scope=None：既避免大数组过滤，又能复用/预热全局缓存。
-            if len(subject_ids) >= 100:
-                return self._cum_movements(up_to_ord, None)
-            expanded = self._expand_scope(subject_ids)
-            if len(expanded) >= 100:
-                return self._cum_movements(up_to_ord, None)
-            scope: Any = tuple(expanded)
-            key = (scope, up_to_ord)
-            cached = self._moves_views.get(key)
-            if cached is not None:
-                return cached
-            # 若全账套的切片已经热了，**借它，但按本范围重算一遍上卷**
-            # （见 :meth:`_narrow_from_full`）：借来的是「多给」，而多给的
-            # 那些科目数值并不一样 —— 全账套视图里父科目的值是它整棵子树
-            # 之和，本范围的父科目却只该算范围内那几个科目的和。直接交出
-            # 全量视图，窄查询就会拿到偏大的父科目余额。
-            full_prefix = self._moves_views.get((None, up_to_ord))
-            if full_prefix is not None:
-                narrowed = self._narrow_from_full(full_prefix, scope)
-                self._moves_views[key] = narrowed
-                return narrowed
-            donor = self._pick_donor(scope, up_to_ord)
-            if donor is None and widen_on_miss:
-                # 没有任何缓存盖住这个科目 —— 说明外面还有别的科目要来，
-                # 按全账套查一次，后面就都命中了。
-                return self._cum_movements(up_to_ord, None)
-            return self._materialize(scope, up_to_ord, donor)
-        cached_all = self._moves_views.get((None, up_to_ord))
-        if cached_all is not None:
-            return cached_all
-        return self._materialize(None, up_to_ord, self._pick_donor(None, up_to_ord))
+            if len(subject_ids) < 100:
+                expanded = self._expand_scope(subject_ids)
+                if len(expanded) < 100:
+                    scope = tuple(expanded)
+                    eff_ids = expanded
 
-    def _materialize(self, scope: Any, up_to_ord: int,
-                     donor: tuple[Any, dict[tuple[int, int], tuple[Decimal, Decimal]], int] | None
-                     ) -> dict[tuple[int, int], tuple[Decimal, Decimal]]:
-        """把（缓存切片的）结果落到 ``_moves_views`` 并返回。"""
-        key = (scope, up_to_ord)
-        if donor is not None:
-            if scope is not None and donor[0] is None:
-                # donor 是**全账套**的：父科目是整棵子树之和，与本范围的
-                # 上卷结果不等。借它的数据，但按本范围重算一遍上卷 ——
-                # 这样既不用再查一次库，数值又与「按范围查库」完全一致。
-                view = self._narrow_from_full(donor[1], scope, up_to_ord=up_to_ord)
-            else:
-                # 调用方（compute / range_movements）均显式按期间上界过滤，
-                # 无需复制整张字典。
-                view = donor[1]
-        else:
-            view = self._query_movements(
-                up_to_ord, None if scope is None else list(scope))
-            self._moves_full[scope] = view
-            self._moves_top[scope] = up_to_ord
-        self._moves_views[key] = view
-        return view
+        view_key = (scope if exact_ancestors else (None if scope is None else ("raw", scope)),
+                    from_ord, up_to_ord, exact_ancestors)
+        cached_view = self._moves_views.get(view_key)
+        if cached_view is not None:
+            return cached_view
+
+        if not exact_ancestors:
+            # 调用方只读取已完整展开子树的 subject_ids，全账套字典已包含精确值，
+            # 无需调用 _narrow_from_full 重算上卷。
+            full_view = self._moves_views.get((None, from_ord, up_to_ord, True))
+            if full_view is not None:
+                return full_view
+            # 若全账套按期切片已涵盖全部目标期，直接合并复用
+            pmap = self._period_map()
+            wanted = [o for o in pmap if o <= up_to_ord and (from_ord is None or o >= from_ord)]
+            if wanted and all(o in self._inst_full_slices for o in wanted):
+                merged_full: dict[tuple[int, int], tuple[Decimal, Decimal]] = {}
+                for o in sorted(wanted):
+                    merged_full.update(self._inst_full_slices[o])
+                self._moves_views[(None, from_ord, up_to_ord, True)] = merged_full
+                self._moves_views[view_key] = merged_full
+                return merged_full
+
+        merged = self._query_movements(
+            up_to_ord,
+            eff_ids,
+            from_ord=from_ord,
+            widen_on_miss=widen_on_miss,
+            exact_ancestors=exact_ancestors,
+        )
+        self._moves_views[view_key] = merged
+        return merged
 
     def _narrow_from_full(self, full: dict[tuple[int, int], tuple[Decimal, Decimal]],
                           scope: Any, *, up_to_ord: int | None = None
@@ -603,37 +611,15 @@ class LedgerEngine:
                     stack.append(child)
         return sorted(out)
 
-    def _pick_donor(self, scope: Any, up_to_ord: int
-                    ) -> tuple[Any, dict[tuple[int, int], tuple[Decimal, Decimal]], int] | None:
-        """找一份能覆盖本次请求的已缓存结果，找得到就不必再查库。
-
-        「覆盖」= **科目范围 ⊇ 本次范围** 且 **已查到的上界 ≥ 本次上界**。
-        两个条件缺一不可：范围不够会漏科目，上界不够会少算期间 ——
-        而少算期间的数不会报错，只会算出一个偏小的余额。
-
-        宁可多留也不放过的取舍见 :meth:`_cum_movements` 的 docstring。
-        """
-        want = None if scope is None else set(scope)
-        best: tuple[Any, dict[tuple[int, int], tuple[Decimal, Decimal]], int] | None = None
-        for sc, full in self._moves_full.items():
-            top = self._moves_top.get(sc)
-            if top is None or top < up_to_ord:
-                continue
-            if sc is None:                       # 全账套覆盖任何范围
-                return sc, full, top
-            if want is not None and want <= set(sc):
-                # 上界更小的那个优先：切片结果更贴近本次范围，浪费更少
-                if best is None or top < best[2]:
-                    best = (sc, full, top)
-        return best
-
     def _query_movements(self, up_to_ord: int, subject_ids: list[int] | None = None,
-                         *, from_ord: int | None = None
+                         *, from_ord: int | None = None,
+                         widen_on_miss: bool = False,
+                         exact_ancestors: bool = True,
                          ) -> dict[tuple[int, int], tuple[Decimal, Decimal]]:
-        """账簿最热的聚合查询（唯一的全账扫描，见 P2-06 的索引建议）。
+        """账簿最热的聚合查询（按期切片缓存 + 实例内按期复用）。
 
         ``from_ord`` 不为空时仅查询 ``from_ord <= o <= up_to_ord`` 的期间窗口，
-        避免趋势/同比查询扫描历年全部期间并把大量空字典灌进全局 LRU 缓存。
+        避免趋势/同比/当年报表扫描历年全部期间并把大量空字典灌进全局 LRU 缓存。
         """
         scope = tuple(subject_ids) if subject_ids else None
         cache = shared("moves", scope)
@@ -646,34 +632,52 @@ class LedgerEngine:
 
         got: dict[int, Any] = {}
         missing: list[int] = []
+        donor_scoped: list[tuple[Any, dict[int, dict[tuple[int, int], tuple[Decimal, Decimal]]]]] = []
+        if scope is not None:
+            want_set = set(scope)
+            for sc, sc_slices in self._inst_scoped_slices.items():
+                if sc == scope or want_set <= set(sc):
+                    donor_scoped.append((sc, sc_slices))
         for o in wanted:
-            # 窄 scope 优先借用已热的全账套 scope=None 切片 —— 但借来之后
-            # 要按本范围重算上卷（见 :meth:`_narrow_from_full`），否则拿到的
-            # 父科目是整棵子树之和，数值不对。
-            hit = cache.get(self._moves_key(None, o))
-            if hit is not None and scope is not None:
-                hit = self._narrow_from_full(hit, scope)
-            if hit is None and scope is not None:
-                hit = cache.get(self._moves_key(scope, o))
-            if hit is None:
-                missing.append(o)
-            else:
-                got[o] = hit
+            # 1) 优先命中实例内全账套切片
+            full_hit = self._inst_full_slices.get(o)
+            if full_hit is None:
+                # 2) 再查跨请求全账套切片
+                full_hit = cache.get(self._moves_key(None, o))
+                if full_hit is not None:
+                    self._inst_full_slices[o] = full_hit
+            if full_hit is not None:
+                if scope is None or not exact_ancestors:
+                    got[o] = full_hit
+                else:
+                    got[o] = self._narrow_from_full(full_hit, scope)
+                continue
+
+            # 3) 窄 scope 查实例内缓存（含更宽 scope 覆盖）/ 跨请求缓存
+            if scope is not None:
+                hit = None
+                for sc, sc_slices in donor_scoped:
+                    if o in sc_slices:
+                        raw_hit = sc_slices[o]
+                        if sc == scope or not exact_ancestors:
+                            hit = raw_hit
+                        else:
+                            hit = self._narrow_from_full(raw_hit, scope)
+                        break
+                if hit is None:
+                    hit = cache.get(self._moves_key(scope, o))
+                if hit is not None:
+                    got[o] = hit
+                    continue
+            missing.append(o)
 
         if missing:
+            # 若调用方是逐科目取数（widen_on_miss=True），一旦发生 miss 直接扩为
+            # 全账套 scope=None 拉取全部缺失期，后续科目全部 0 SQL 命中。
+            if scope is not None and widen_on_miss:
+                scope = None
+                subject_ids = None
             slices, versions = self._fetch_slices(missing, subject_ids, use_initial=True)
-            # **两个时点不能拼成一份余额**（2026-11-08 对抗式复核）。
-            #
-            # 命中的那些期是「构造这个引擎那一刻」的切片，刚补回来的期是
-            # 「现在」的。单期写不会让它们打架（改这一期不影响别期的发生额），
-            # 但**一次事务里跨期写**会：改凭证日期跨月、批量退回记账、
-            # 年度结转，都在同一个事务里顶起两个及以上的期。这时混着用，
-            # 逐期滚出来的余额**在任何已提交状态里都不存在** —— 而且看起来
-            # 完全正常，试算也平，没有任何闸门能发现。
-            #
-            # 判据是版本号：补回来的期里只要有一期的版本与构造时不同，
-            # 就说明有写落在了窗口里。这一趟整批重取（一条语句，内部一致），
-            # 旧命中全部作废；取不出来的那一趟就不进缓存，只保证这次是对的。
             drifted = versions is None or any(
                 versions.get(o, 0) != self._period_versions.get(o, 0) for o in missing)
             if drifted:
@@ -681,10 +685,13 @@ class LedgerEngine:
                 got = dict(slices)
             else:
                 got.update(slices)
-            # 仅将全账套 scope=None 切片写入全局缓存，防止窄 scope 污染有限 LRU 槽位。
-            if versions and scope is None:
-                for o, slice_ in slices.items():
-                    cache.set(self._moves_key(None, o, versions.get(o)), slice_)
+            if scope is None:
+                self._inst_full_slices.update(slices)
+                if versions:
+                    for o, slice_ in slices.items():
+                        cache.set(self._moves_key(None, o, versions.get(o)), slice_)
+            else:
+                self._inst_scoped_slices.setdefault(scope, {}).update(slices)
 
         merged: dict[tuple[int, int], tuple[Decimal, Decimal]] = {}
         for o in wanted:
@@ -711,13 +718,7 @@ class LedgerEngine:
 
     def _query_movements_uncached(self, ords: list[int], subject_ids: list[int] | None
                                   ) -> dict[int, dict[tuple[int, int], tuple[Decimal, Decimal]]]:
-        """真正发 SQL 的那一半：一次查回**多个期间**，按期间分好再返回。
-
-        按期间分是因为缓存也是按期存的（见 :meth:`_moves_key`）——
-        一次 SQL 拆成 N 份小结果，各自进各自的键。
-        """
-        # 仅在需要按凭证状态/结转/单张排除过滤时才 JOIN Voucher；
-        # 省略无用 JOIN 可恢复 ix_entry_book_period 的 Index-Only Scan（Heap Fetches=0）。
+        """真正发 SQL 的那一半：一次查回**多个期间**，按期间分好再返回。"""
         need_voucher = (
             not self.include_unposted
             or self.exclude_carry_forward
@@ -735,21 +736,25 @@ class LedgerEngine:
         )
         if need_voucher:
             stmt = stmt.join(Voucher, Voucher.id == Entry.voucher_id)
-        stmt = (
-            stmt.where(Entry.book_id == self.book_id, Entry.period_ord == any_(ords))
-            .group_by(Entry.subject_id, Entry.period_ord)
-        )
+        stmt = stmt.where(Entry.book_id == self.book_id)
+        if len(ords) > 1 and ords[-1] - ords[0] + 1 == len(ords):
+            stmt = stmt.where(Entry.period_ord >= ords[0], Entry.period_ord <= ords[-1])
+        else:
+            stmt = stmt.where(Entry.period_ord == any_(ords))
+        stmt = stmt.group_by(Entry.subject_id, Entry.period_ord)
         if subject_ids:
             # 空列表**不**过滤（那等于「什么都不要」，不是「全都要」）。
             # 使用 = ANY(:ids) 单数组参数，避免巨型 IN 列表触发 psycopg._split_query 开销。
             stmt = stmt.where(Entry.subject_id == any_(subject_ids))
+        if need_voucher:
+            stmt = stmt.where(Voucher.book_id == self.book_id)
+            pmap = self._period_map()
+            pids = [pmap[o].id for o in ords if o in pmap]
+            if pids and len(pids) == len(ords):
+                stmt = stmt.where(Voucher.period_id == any_(pids))
         if not self.include_unposted:
             stmt = stmt.where(Voucher.status == "POSTED")
         if self.exclude_carry_forward:
-            # 结转判据的子查询按**同一批期间**收窄 —— 外层已经限定
-            # ``period_ord IN ords``，一张凭证的分录又同属一个期间，
-            # 所以按 ``min(ords)..max(ords)`` 看子查询与看全账等价，
-            # 但 LIKE 少扫掉绝大部分分录（见 organize.carry_forward_clause）。
             stmt = stmt.where(not_(carry_forward_clause(
                 self.book_id,
                 from_ord=min(ords) if ords else None,
@@ -928,20 +933,12 @@ class LedgerEngine:
     def range_movements_by_period(
         self, subject_ids: list[int], from_ord: int, to_ord: int
     ) -> dict[int, dict[int, tuple[Decimal, Decimal]]]:
-        """按期间分组的区间发生额：period_ord -> {subject_id: (借方, 贷方)}。
-
-        优先复用已命中的全账套/更宽范围实例缓存（例如报表求值后紧跟利润表核对），
-        未命中时仅查询 ``[from_ord, to_ord]`` 窗口，不扫历年期间、不冲刷全局缓存。
-        """
+        """按期间分组的区间发生额：period_ord -> {subject_id: (借方, 贷方)}。"""
         if not subject_ids or from_ord > to_ord:
             return {}
-        expanded = self._expand_scope(subject_ids)
-        scope = tuple(expanded)
-        donor = self._pick_donor(scope, to_ord)
-        if donor is not None:
-            moves = donor[1]
-        else:
-            moves = self._query_movements(to_ord, expanded, from_ord=from_ord)
+        moves = self._cum_movements(
+            to_ord, subject_ids, from_ord=from_ord, exact_ancestors=False
+        )
         want = set(subject_ids)
         by_period: dict[int, dict[int, tuple[Decimal, Decimal]]] = {}
         for (sid, o), (dr, cr) in moves.items():
@@ -996,25 +993,31 @@ class LedgerEngine:
         # 优化要消掉的那笔开销。
         narrowed = subject_ids
         if subject_ids is None:
-            # 不过滤 active：这是**默认的全科目集**，报表总额、账簿汇总都走它。
-            # 停用科目被排除的话，上级科目合计会偏小、报表总额会缺一块，
-            # 而用户完全看不出少了什么。写路径的停用闸门在 vouchers.py。
-            #
-            # **全科目集 = 目标期间所属年度的那一份科目表。**
-            # 科目表每个年度各有一份（迁移 0032），不圈定年度的话这里会把
-            # 2026 和 2027 的科目一起捞进来 —— 同一个编码出现两次，
-            # 报表按编码取数时哪一份生效就成了抛硬币。
             year = self._year_of(top)
-            stmt = select(Subject.id).where(Subject.book_id == self.book_id)
             if year is not None:
-                stmt = stmt.where(Subject.year == year)
-            subject_ids = list(self.db.scalars(stmt).all())
-            # narrowed 保持 None：全科目集不等于「把 317 个 id 塞进 IN」。
-            # 两者结果相同，但 IN 列表越长规划器越难选计划，而「不带科目
-            # 条件」正是 ``ix_entry_subject_ord`` 首列 book_id 最擅长的形态。
+                syears = self._subject_years()
+                subject_ids = [sid for sid, sy in syears.items() if sy == year]
+            else:
+                subject_ids = list(self._subject_years().keys())
             narrowed = None
 
-        moves = self._cum_movements(top, narrowed, widen_on_miss=widen_on_miss)
+        min_ord = None if before_book else self._min_ord_for_subjects(subject_ids)
+        if not before_book and min_ord is not None and top < min_ord:
+            result_empty: dict[int, Figures] = {}
+            for sid in subject_ids:
+                f = Figures(subject_id=sid, ord=top)
+                self._figures[(sid, top)] = f
+                self._computed_through[sid] = top
+                result_empty[sid] = f
+            return result_empty
+
+        moves = self._cum_movements(
+            top,
+            narrowed,
+            widen_on_miss=widen_on_miss,
+            from_ord=min_ord,
+            exact_ancestors=False,
+        )
         moves_by_sid = self._index_moves_by_sid(moves)
         snaps_by_sid = self._openings_by_sid()
 
@@ -1209,7 +1212,13 @@ class LedgerEngine:
 
         # 区间模式：一次拉取发生额，只对首年科目算期初、对末年科目算本年累计，
         # 区间发生额直接从已索引的 moves_by_sid 单趟汇总（省去重复 compute 与 range_movements）。
-        moves_dict = self._cum_movements(to_ord, None if len(ids) >= 100 else ids)
+        min_ord = self._min_ord_for_subjects(ids)
+        moves_dict = self._cum_movements(
+            to_ord,
+            None if len(ids) >= 100 else ids,
+            from_ord=min_ord,
+            exact_ancestors=False,
+        )
         moves_by_sid = self._index_moves_by_sid(moves_dict)
         first_ids = list({members[0].id for members in groups.values()})
         last_ids = list({members[-1].id for members in groups.values()})

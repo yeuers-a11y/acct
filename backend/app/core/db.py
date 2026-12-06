@@ -60,13 +60,15 @@ def bind_session_defaults(
         ("statement_timeout", str(int(statement_timeout_ms))),
         ("application_name", application_name),
         ("jit", "off"),
+        ("work_mem", "16MB"),
     )
 
     @event.listens_for(target, "connect")
     def _apply(dbapi_conn, _record) -> None:  # noqa: ANN001
+        sql = "SELECT " + ", ".join("set_config(%s, %s, false)" for _ in pragmas)
+        params = tuple(v for pair in pragmas for v in pair)
         with dbapi_conn.cursor() as cur:
-            for name, value in pragmas:
-                cur.execute("SELECT set_config(%s, %s, false)", (name, value))
+            cur.execute(sql, params)
         # 关键：SET 是事务性的，不提交就会随连接归还池时的 rollback 一起消失。
         dbapi_conn.commit()
 

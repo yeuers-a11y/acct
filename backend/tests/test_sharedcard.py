@@ -2636,7 +2636,12 @@ def test_确认核对只读被选中那本账的明细账(continuous_case, clien
 
     判据：**确认核对这一次请求里，科目表只碰到被选中的那一本账**。
     """
+    from app.ledger.cache import clear_all
+
     path, workspace, tx, entry, payload = continuous_case
+    # continuous_case 前置 GET /workspace 已预热跨请求科目目录缓存；清空后再测冷探针，
+    # 验证 POST /reconciliations 仅加载被选中那本账（entry['book_id']）的科目表。
+    clear_all()
     with _count_subject_books() as books:
         _json(client.post(path + '/reconciliations', headers=auth, json=payload))
     assert books, "一次科目表都没读 —— 这条用例本身失效了"

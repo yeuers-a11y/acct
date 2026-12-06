@@ -4,12 +4,13 @@ from __future__ import annotations
 from time import perf_counter
 
 from fastapi import APIRouter, Depends, Query, Response
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.api.books import _archived_count, list_my_books, list_periods
+from app.api.books import _books_payload, list_periods
 from app.core.db import get_db
 from app.core.deps import get_current_user
-from app.models import Book, SysUser
+from app.models import Book, SysUser, UserBook
 
 router = APIRouter(prefix="/api/bootstrap", tags=["启动上下文"])
 
@@ -40,12 +41,21 @@ def bootstrap(
     db: Session = Depends(get_db),
 ):
     started = perf_counter()
-    books = list_my_books(user=user, db=db)
+    all_rows = db.execute(
+        select(Book, UserBook.role, UserBook.archived)
+        .join(UserBook, UserBook.book_id == Book.id)
+        .where(UserBook.user_id == user.id)
+        .order_by(UserBook.sort_order.asc().nulls_last(), Book.company_name, Book.name)
+    ).all()
+    active_rows = [(b, role) for b, role, arch in all_rows if not arch]
+    archived_count = sum(1 for _b, _role, arch in all_rows if arch)
+    books = _books_payload(db, active_rows)
+    books_by_id = {b.id: b for b, _role in active_rows}
     selected_book = _select_book(books, book_id)
     periods: list[dict] = []
     selected_period = None
     if selected_book:
-        book = db.get(Book, selected_book["id"])
+        book = books_by_id.get(selected_book["id"])
         if book is not None:
             periods = list_periods(book=book, db=db)
             selected_period = _select_period(periods, period_id)
@@ -62,7 +72,7 @@ def bootstrap(
         "books": books,
         # 收着的那一批有几本。前端拿它决定「这个手势要不要有反应」——
         # 没有就完全不动，连请求都不发。
-        "archived_count": _archived_count(db, user.id),
+        "archived_count": archived_count,
         "selected_book_id": selected_book.get("id") if selected_book else None,
         "selected_period_id": selected_period.get("id") if selected_period else None,
         "periods": periods,

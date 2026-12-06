@@ -47,9 +47,10 @@ import json
 from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation
 
-from fastapi import Depends, File, HTTPException, UploadFile
+from fastapi import Depends, File, HTTPException, Request, UploadFile
 from sqlalchemy.exc import DBAPIError
 
+from app.core.version_cache import cached_response
 from app.sharedcard.ctx import Ctx, ctx_dep
 
 CARD_TABLE = "sharedcard_card"
@@ -1806,73 +1807,94 @@ def _live_workspace(ctx, card_id, only_book=None, with_ledger=True, book_only=Fa
     # 工作台会给出不同的分录清单 —— 页面选得到的分录，服务器却认不出来。
     month_gate = sorted(set(query_labels) | {previous_month(query_labels[0])})
     entries, anchors, errors = [], [], []
+    batch_ledger_fn = getattr(ctx, "batch_live_ledger", None)
+    if with_ledger and batch_ledger_fn is not None:
+        raw_entries, raw_leaf_anchors, errors = batch_ledger_fn(
+            visible_books, members, query_labels, only_book=only_book,
+        )
+        for item in raw_entries:
+            item["amount"] = _money(item.get("amount"))
+            entries.append(item)
+        for item in raw_leaf_anchors:
+            anchors.append({
+                "book_id": item["book_id"],
+                "subject_code": item["subject_code"],
+                "month": item["month"],
+                "status": item["status"],
+                **{k: _money(item[k]) for k in ("opening", "debit", "credit", "closing")},
+            })
+    elif with_ledger:
+        for book in visible_books:
+            bid = book["id"]
+            if only_book is not None and bid != only_book:
+                continue
+            try:
+                periods = ctx.period_list(bid)
+            except HTTPException as exc:
+                # 这本账的期间表读不了（归档会话过期、没权限）—— 记下来并跳过，
+                # 别让一本账的读错误把整条线都带走。
+                errors.append({"book_id": bid, "error": _detail(exc)})
+                continue
+            by_month = {_month_label(int(p["year"]), int(p["month"])): p for p in periods}
+            if periods:
+                first = min(periods, key=lambda p: p["ord"])
+                book.update(start_year=first["year"], start_month=first["month"])
+            roots = sorted({m["subject_code"] for m in members if m["book_id"] == bid})
+            roots = [code for code in roots if not any(code != other and code.startswith(other) for other in roots)]
+            for year in sorted({int(m[:4]) for m in query_labels}):
+                wanted = [label for label in query_labels if label.startswith(str(year)) and label in by_month]
+                if not wanted:
+                    continue
+                try:
+                    subjects = ctx.subject_read(bid, year)
+                    leaf_codes = [s["code"] for s in subjects if s.get("is_leaf") and any(s["code"].startswith(code) for code in roots)]
+                    if not leaf_codes:
+                        errors.append({"book_id": bid, "year": year, "error": "登记范围没有可读的末级科目"})
+                        continue
+                    result = ctx.detail_ledger_read(bid, leaf_codes, by_month[wanted[0]]["id"],
+                                                    by_month[wanted[-1]]["id"], include_unposted=True)
+                    leaf_anchors = []
+                    for subject in result.get("subjects", []):
+                        if not subject.get("ok"):
+                            errors.append({"book_id": bid, "year": year, "error": subject.get("error")})
+                            continue
+                        running = None
+                        for index, row in enumerate(subject.get("rows", [])):
+                            kind = row.get("kind")
+                            if kind == "OPENING":
+                                running = _signed_balance(row)
+                            elif kind == "MONTH_TOTAL":
+                                leaf_anchors.append({"book_id": bid, "subject_code": subject["code"],
+                                    "month": row["period"], "opening": _money(running),
+                                    "debit": _money(row.get("debit")), "credit": _money(row.get("credit")),
+                                    "closing": _money(_signed_balance(row)), "status": "OK"})
+                                running = _signed_balance(row)
+                            elif kind == "ENTRY":
+                                debit, credit = _decimal(row.get("debit")), _decimal(row.get("credit"))
+                                side = "DEBIT" if debit and not credit else "CREDIT" if credit and not debit else "UNKNOWN"
+                                amount = debit if side == "DEBIT" else credit if side == "CREDIT" else None
+                                entries.append({"id": -(len(entries) + 1), "book_id": bid,
+                                    "voucher_id": row.get("voucher_id"), "voucher_no": row.get("voucher_no") or "",
+                                    "voucher_date": row.get("voucher_date"), "voucher_status": row.get("status"),
+                                    "entry_id": row.get("entry_id"),
+                                    "year": year, "month": int(row["period"][5:]), "period": row["period"],
+                                    "subject_code": row.get("subject_code"), "subject_name": row.get("subject_name"),
+                                    "summary": row.get("summary") or "", "direction": side, "amount": _money(amount),
+                                    "line_no": index, "reference_ok": False})
+                    for root in roots:
+                        for month in wanted:
+                            parts = [a for a in leaf_anchors if a["month"] == month and a["subject_code"].startswith(root)]
+                            expected = [code for code in leaf_codes if code.startswith(root)]
+                            if len(parts) != len(expected) or not parts or any(cents(a.get(k)) is None for a in parts for k in ("opening", "debit", "credit", "closing")):
+                                continue
+                            anchors.append({"book_id": bid, "subject_code": root, "month": month, "status": "OK",
+                                **{k: money(sum(cents(a[k]) for a in parts)) for k in ("opening", "debit", "credit", "closing")}})
+                except HTTPException as exc:
+                    errors.append({"book_id": bid, "year": year, "error": _detail(exc)})
     for book in visible_books:
         bid = book["id"]
         if not with_ledger or (only_book is not None and bid != only_book):
             continue
-        try:
-            periods = ctx.period_list(bid)
-        except HTTPException as exc:
-            # 这本账的期间表读不了（归档会话过期、没权限）—— 记下来并跳过，
-            # 别让一本账的读错误把整条线都带走。
-            errors.append({"book_id": bid, "error": _detail(exc)})
-            continue
-        by_month = {_month_label(int(p["year"]), int(p["month"])): p for p in periods}
-        if periods:
-            first = min(periods, key=lambda p: p["ord"])
-            book.update(start_year=first["year"], start_month=first["month"])
-        roots = sorted({m["subject_code"] for m in members if m["book_id"] == bid})
-        roots = [code for code in roots if not any(code != other and code.startswith(other) for other in roots)]
-        for year in sorted({int(m[:4]) for m in query_labels}):
-            wanted = [label for label in query_labels if label.startswith(str(year)) and label in by_month]
-            if not wanted:
-                continue
-            try:
-                subjects = ctx.subject_read(bid, year)
-                leaf_codes = [s["code"] for s in subjects if s.get("is_leaf") and any(s["code"].startswith(code) for code in roots)]
-                if not leaf_codes:
-                    errors.append({"book_id": bid, "year": year, "error": "登记范围没有可读的末级科目"})
-                    continue
-                result = ctx.detail_ledger_read(bid, leaf_codes, by_month[wanted[0]]["id"],
-                                                by_month[wanted[-1]]["id"], include_unposted=True)
-                leaf_anchors = []
-                for subject in result.get("subjects", []):
-                    if not subject.get("ok"):
-                        errors.append({"book_id": bid, "year": year, "error": subject.get("error")})
-                        continue
-                    running = None
-                    for index, row in enumerate(subject.get("rows", [])):
-                        kind = row.get("kind")
-                        if kind == "OPENING":
-                            running = _signed_balance(row)
-                        elif kind == "MONTH_TOTAL":
-                            leaf_anchors.append({"book_id": bid, "subject_code": subject["code"],
-                                "month": row["period"], "opening": _money(running),
-                                "debit": _money(row.get("debit")), "credit": _money(row.get("credit")),
-                                "closing": _money(_signed_balance(row)), "status": "OK"})
-                            running = _signed_balance(row)
-                        elif kind == "ENTRY":
-                            debit, credit = _decimal(row.get("debit")), _decimal(row.get("credit"))
-                            side = "DEBIT" if debit and not credit else "CREDIT" if credit and not debit else "UNKNOWN"
-                            amount = debit if side == "DEBIT" else credit if side == "CREDIT" else None
-                            entries.append({"id": -(len(entries) + 1), "book_id": bid,
-                                "voucher_id": row.get("voucher_id"), "voucher_no": row.get("voucher_no") or "",
-                                "voucher_date": row.get("voucher_date"), "voucher_status": row.get("status"),
-                                "entry_id": row.get("entry_id"),
-                                "year": year, "month": int(row["period"][5:]), "period": row["period"],
-                                "subject_code": row.get("subject_code"), "subject_name": row.get("subject_name"),
-                                "summary": row.get("summary") or "", "direction": side, "amount": _money(amount),
-                                "line_no": index, "reference_ok": False})
-                for root in roots:
-                    for month in wanted:
-                        parts = [a for a in leaf_anchors if a["month"] == month and a["subject_code"].startswith(root)]
-                        expected = [code for code in leaf_codes if code.startswith(root)]
-                        if len(parts) != len(expected) or not parts or any(cents(a.get(k)) is None for a in parts for k in ("opening", "debit", "credit", "closing")):
-                            continue
-                        anchors.append({"book_id": bid, "subject_code": root, "month": month, "status": "OK",
-                            **{k: money(sum(cents(a[k]) for a in parts)) for k in ("opening", "debit", "credit", "closing")}})
-            except HTTPException as exc:
-                errors.append({"book_id": bid, "year": year, "error": _detail(exc)})
         # Resolve actual Entry IDs through the host's existing read capability.
         # Buckets with indistinguishable voucher-side lines remain non-confirmable.
         local = [e for e in entries if e["book_id"] == bid and cents(e["amount"]) is not None and cents(e["amount"]) > 0]
@@ -2647,7 +2669,7 @@ def register_workspace(router):
 # 路由处理函数（模块级）
 # -------------------------------------------------------------------------
 
-def catalog(ctx: Ctx = Depends(ctx_dep)):
+def catalog(ctx: Ctx = Depends(ctx_dep), request: Request = None):
     """账套与科目候选。
 
     前端要能选「这张卡在哪个账套、用哪个科目」，候选必须来自**那本账
@@ -2658,8 +2680,80 @@ def catalog(ctx: Ctx = Depends(ctx_dep)):
     ``root_code``），前端不再自己拿编码前缀猜。
     """
     _require_caps()
+    books_list = _books(ctx)
+    batch_years_fn = getattr(ctx, "batch_books_and_years", None)
+    if batch_years_fn is not None:
+        if not books_list:
+            return cached_response("api_sharedcard_catalog", (int(ctx.user.id), ()), lambda: {"books": []}, request=request)
+        from app.ledger.catalog import get_year_catalogs_batch
+
+        bids = [int(b["id"]) for b in books_list]
+        years_map, versions_map = batch_years_fn(bids)
+        key = (
+            int(ctx.user.id),
+            tuple(
+                (
+                    int(b["id"]),
+                    bool(b.get("can_write")),
+                    b.get("name") or "",
+                    b.get("company_name") or "",
+                    years_map.get(int(b["id"])),
+                    versions_map.get(int(b["id"])),
+                )
+                for b in books_list
+            ),
+        )
+
+        def _produce_catalog():
+            pairs = [(int(b["id"]), years_map[int(b["id"])]) for b in books_list]
+            catalogs = get_year_catalogs_batch(ctx.db, pairs, versions=versions_map)
+            books = []
+            for book in books_list:
+                bid = int(book["id"])
+                resolved_year = years_map[bid]
+                cat = catalogs.get((bid, resolved_year))
+                subj_dicts = (
+                    [
+                        {
+                            "code": s.code,
+                            "name": s.name,
+                            "level": s.level,
+                            "is_leaf": bool(s.is_leaf),
+                            "active": bool(s.active),
+                        }
+                        for s in cat.items_by_category_code
+                    ]
+                    if cat is not None
+                    else []
+                )
+                year = resolved_year if subj_dicts else date.today().year
+                roots = _subject_roots(subj_dicts)
+                books.append({
+                    "id": bid,
+                    "name": book.get("name") or "",
+                    "company_name": book.get("company_name") or "",
+                    "can_write": bool(book.get("can_write")),
+                    "year": year,
+                    "roots": roots,
+                    "subjects": [
+                        {
+                            "code": _text(item["code"]),
+                            "name": _text(item["name"]),
+                            "level": item["level"],
+                            "is_leaf": True,
+                            "active": True,
+                            "root_code": _root_subject_code(_text(item["code"]), roots),
+                        }
+                        for item in subj_dicts
+                        if item["is_leaf"] and item["active"]
+                    ],
+                })
+            return {"books": books}
+
+        return cached_response("api_sharedcard_catalog", key, _produce_catalog, request=request)
+
     books = []
-    for book in _books(ctx):
+    for book in books_list:
         year = _current_year(ctx, book["id"])
         subjects = ctx.subject_read(book["id"], year)
         roots = _subject_roots(subjects)
@@ -4328,7 +4422,34 @@ def queue(card_id: int = None, ctx: Ctx = Depends(ctx_dep)):
     out.sort(key=lambda item: int(item.get("pending") or 0), reverse=True)
     return {"queue": out}
 
-def balance(card_id: int, stmt_id: int = None, ctx: Ctx = Depends(ctx_dep)):
+def _cached_card_endpoint(
+    ctx: Ctx,
+    cache_name: str,
+    card_id: int,
+    args_key: tuple,
+    producer,
+    *,
+    include_books: bool = True,
+    request=None,
+):
+    fp_fn = getattr(ctx, "card_version_fingerprint", None)
+    if fp_fn is None:
+        return producer()
+    books = _books(ctx)
+    book_ids = [int(b["id"]) for b in books]
+    fp = fp_fn(int(card_id), book_ids, include_books=include_books)
+    if fp is None:
+        return producer()
+    books_sig = tuple(
+        (int(b["id"]), bool(b.get("can_write")), b.get("name") or "", b.get("company_name") or "")
+        for b in books
+    )
+    key = (int(ctx.user.id), books_sig, args_key, fp)
+    return cached_response(cache_name, key, producer, request=request)
+
+
+def balance(card_id: int, stmt_id: int = None, ctx: Ctx = Depends(ctx_dep),
+            request: Request = None):
     """卡级余额核对：**各账套该科目的本期发生额 vs 归属到该账套的流水**。
 
     **为什么这么比**：插件**不制证** —— 账上的凭证是用户自己录的。所以核对
@@ -4356,200 +4477,247 @@ def balance(card_id: int, stmt_id: int = None, ctx: Ctx = Depends(ctx_dep)):
     金额），否则「各账套加起来」会比对账单少一块，而用户不知道少在哪。
     """
     _require_caps()
-    books = _books(ctx)
-    _card(ctx, card_id)
-    members = _members(ctx, card_id, books)
-    statements = _read_across(ctx, STMT_TABLE, books=books,
-                              where={"card_id": int(card_id)})
-    if not statements:
-        _fail("这张卡还没有上传过对账单")
-    stmt = None
-    if stmt_id:
-        stmt = next((item for item in statements if int(item["id"]) == int(stmt_id)), None)
-        if stmt is None:
-            _fail("这份对账单不属于这张卡")
-    else:
-        stmt = sorted(statements, key=lambda item: _text(item.get("period_end")))[-1]
-    period_start = _iso_date(stmt.get("period_start"))
-    period_end = _iso_date(stmt.get("period_end"))
-    # **按声明的匹配月份范围比**（1.4.0 起）：没声明就是这份对账单自己的
-    # 那几个月（1.3.0 的老行为，一字不变）。
-    #
-    # **为什么这一处也要跟着声明走**：账上取的是「那几个月」的本期发生
-    # 额，流水这边取的是这份对账单的全部流水 —— 两边必须对着**同一段
-    # 账**比。9 月的对账单去对 8 月的账，账上就该取 8 月的发生额；还按
-    # 9 月取，两边差的是「错位」本身，不是「少记」。
-    months = _match_months(stmt)
-    year = months[-1][0] if months else (period_end.year if period_end else None)
 
-    # ── 归属：每行落在哪本账、哪个科目 ──
-    allocs = _allocs(ctx, stmt["id"], books)
-    rows = {int(row["id"]): row for row in _stmt_rows(ctx, stmt["id"], books)}
-    groups = {}
-    assigned_ids = set()
-    for alloc in allocs:
-        row = rows.get(int(alloc["row_id"]))
-        if row is None:
-            continue
-        assigned_ids.add(int(row["id"]))
-        book_id = int(alloc.get("book_id") or 0)
-        member = _member_for(members, book_id)
-        code = _text(alloc.get("cash_subject_code")) \
-            or _text(member.get("subject_code") if member else "")
-        entry = groups.setdefault((book_id, code), {"book_id": book_id, "code": code,
-                                                   "rows": []})
-        entry["rows"].append(row)
-    unassigned = [row for row in rows.values() if int(row["id"]) not in assigned_ids]
-
-    # ── 要报告的「账套 × 科目」清单 ──
-    # 成员科目一定要列（哪怕一条流水都没归到它 —— 那个科目上动了钱、
-    # 却没有任何卡流水归过来，本身就是要报的事）；归属里出现过的科目也列。
-    pairs = []
-    for book in books:
-        member = _member_for(members, book["id"])
-        codes = []
-        if member is not None:
-            default_code = _text(member.get("subject_code"))
-            if default_code:
-                codes.append(default_code)
-        for (group_book, code) in groups:
-            if group_book == book["id"] and code and code not in codes:
-                codes.append(code)
-        for code in codes:
-            pairs.append((book, code))
-
-    # ── 逐账套逐科目：账上动了多少 vs 该记多少 ──
-    book_rows = []
-    short = []
-    missing_period = []
-    total_book_debit = Decimal("0")
-    total_book_credit = Decimal("0")
-    total_expect_debit = Decimal("0")
-    total_expect_credit = Decimal("0")
-    for (book, code) in pairs:
-        entry = groups.get((book["id"], code)) or {"rows": []}
-        expect_debit, expect_credit = _expect_sides(entry["rows"])
-        book_debit = Decimal("0")
-        book_credit = Decimal("0")
-        reason = ""
-        period_labels = []
-        book_year = year or _current_year(ctx, book["id"])
-        index = _subject_index(ctx, book["id"], book_year)
-        subject = index.get(code)
-        if subject is None:
-            reason = "账套「%s」的 %s 年科目表里没有科目 %s" % (
-                book.get("name") or book["id"], book_year, code)
-        elif not months:
-            reason = "这份对账单没有解析出期间，取不到账上的本期发生额"
+    def _produce_balance():
+        books = _books(ctx)
+        _card(ctx, card_id)
+        members = _members(ctx, card_id, books)
+        statements = _read_across(ctx, STMT_TABLE, books=books,
+                                  where={"card_id": int(card_id)})
+        if not statements:
+            _fail("这张卡还没有上传过对账单")
+        stmt = None
+        if stmt_id:
+            stmt = next((item for item in statements if int(item["id"]) == int(stmt_id)), None)
+            if stmt is None:
+                _fail("这份对账单不属于这张卡")
         else:
-            periods = ctx.period_list(book["id"])
-            hit = 0
-            for (m_year, m_month) in months:
-                period = _period_for(periods, m_year, m_month)
-                if period is None:
-                    missing_period.append("%s（%d-%02d）" % (
-                        book.get("name") or book["id"], m_year, m_month))
-                    continue
-                hit += 1
-                period_labels.append("%d-%02d" % (m_year, m_month))
-                balance_rows = ctx.ledger_read(book["id"], period["id"],
-                                               include_unposted=True)
-                found = next((item for item in (balance_rows.get("rows") or [])
-                              if int(item.get("subject_id") or 0)
-                              == int(subject["id"])), None)
-                if found is None:
-                    reason = "账套「%s」的科目余额表里没有科目 %s" % (
-                        book.get("name") or book["id"], code)
-                    continue
-                book_debit += _decimal(found.get("period_debit")) or Decimal("0")
-                book_credit += _decimal(found.get("period_credit")) or Decimal("0")
-            if not hit and not reason:
-                reason = "账套「%s」没有覆盖这份对账单期间的会计期间" % (
-                    book.get("name") or book["id"])
-        # **分两侧比**：少记了多少收款、多少支出。
-        short_debit = expect_debit - book_debit
-        short_credit = expect_credit - book_credit
-        missing = (short_debit if short_debit > 0 else Decimal("0")) \
-            + (short_credit if short_credit > 0 else Decimal("0"))
-        over = (-short_debit if short_debit < 0 else Decimal("0")) \
-            + (-short_credit if short_credit < 0 else Decimal("0"))
-        total_book_debit += book_debit
-        total_book_credit += book_credit
-        total_expect_debit += expect_debit
-        total_expect_credit += expect_credit
-        book_rows.append({
-            "book_id": book["id"],
-            "book_name": book.get("name") or "",
-            "subject_code": code,
-            "subject_name": _text((subject or {}).get("name")),
-            "period": "、".join(period_labels),
-            "book_debit": _money(book_debit),
-            "book_credit": _money(book_credit),
-            "expect_debit": _money(expect_debit),
-            "expect_credit": _money(expect_credit),
-            "short_debit": _money(short_debit if short_debit > 0 else Decimal("0")),
-            "short_credit": _money(short_credit if short_credit > 0 else Decimal("0")),
-            # 少记合计（金额口径，恒 ≥ 0）与多记合计。
-            "missing": _money(missing),
-            "over": _money(over),
-            # 净差额（账面净 - 该记净）：方向错了也能看出来。
-            "diff": _money((book_debit - book_credit)
-                           - (expect_debit - expect_credit)),
-            "rows": len(entry["rows"]),
-            "reason": reason,
-        })
-        if missing > 0:
-            # **这本账少记了** —— 直接点名，别让用户自己从一堆数里找。
-            short.append({
+            stmt = sorted(statements, key=lambda item: _text(item.get("period_end")))[-1]
+        period_start = _iso_date(stmt.get("period_start"))
+        period_end = _iso_date(stmt.get("period_end"))
+        months = _match_months(stmt)
+        year = months[-1][0] if months else (period_end.year if period_end else None)
+
+        allocs = _allocs(ctx, stmt["id"], books)
+        rows = {int(row["id"]): row for row in _stmt_rows(ctx, stmt["id"], books)}
+        groups = {}
+        assigned_ids = set()
+        for alloc in allocs:
+            row = rows.get(int(alloc["row_id"]))
+            if row is None:
+                continue
+            assigned_ids.add(int(row["id"]))
+            book_id = int(alloc.get("book_id") or 0)
+            member = _member_for(members, book_id)
+            code = _text(alloc.get("cash_subject_code")) \
+                or _text(member.get("subject_code") if member else "")
+            entry = groups.setdefault((book_id, code), {"book_id": book_id, "code": code,
+                                                       "rows": []})
+            entry["rows"].append(row)
+        unassigned = [row for row in rows.values() if int(row["id"]) not in assigned_ids]
+
+        pairs = []
+        for book in books:
+            member = _member_for(members, book["id"])
+            codes = []
+            if member is not None:
+                default_code = _text(member.get("subject_code"))
+                if default_code:
+                    codes.append(default_code)
+            for (group_book, code) in groups:
+                if group_book == book["id"] and code and code not in codes:
+                    codes.append(code)
+            for code in codes:
+                pairs.append((book, code))
+
+        book_rows = []
+        short = []
+        missing_period = []
+        total_book_debit = Decimal("0")
+        total_book_credit = Decimal("0")
+        total_expect_debit = Decimal("0")
+        total_expect_credit = Decimal("0")
+
+        batch_mov_fn = getattr(ctx, "batch_period_subject_movements", None)
+        if batch_mov_fn is not None and pairs:
+            codes_by_book: dict[int, list[str]] = {}
+            for book, code in pairs:
+                codes_by_book.setdefault(int(book["id"]), []).append(code)
+            book_years, period_by_ym, catalogs, movements = batch_mov_fn(
+                list(codes_by_book.keys()), codes_by_book, months, year=year,
+            )
+        else:
+            book_years = period_by_ym = catalogs = movements = None
+
+        for (book, code) in pairs:
+            entry = groups.get((book["id"], code)) or {"rows": []}
+            expect_debit, expect_credit = _expect_sides(entry["rows"])
+            book_debit = Decimal("0")
+            book_credit = Decimal("0")
+            reason = ""
+            period_labels = []
+            subject_name = ""
+            if book_years is not None:
+                bid = int(book["id"])
+                book_year = year or book_years.get(bid, date.today().year)
+                cat_b = catalogs.get((bid, int(book_year)))
+                subject_meta = cat_b.by_code.get(code) if cat_b is not None else None
+                subject_name = _text(subject_meta.name if subject_meta is not None else "")
+                if subject_meta is None:
+                    reason = "账套「%s」的 %s 年科目表里没有科目 %s" % (
+                        book.get("name") or book["id"], book_year, code)
+                elif not months:
+                    reason = "这份对账单没有解析出期间，取不到账上的本期发生额"
+                else:
+                    hit = 0
+                    for (m_year, m_month) in months:
+                        if (bid, int(m_year), int(m_month)) not in period_by_ym:
+                            missing_period.append("%s（%d-%02d）" % (
+                                book.get("name") or book["id"], m_year, m_month))
+                            continue
+                        hit += 1
+                        period_labels.append("%d-%02d" % (m_year, m_month))
+                        cat_m = catalogs.get((bid, int(m_year)))
+                        if cat_m is None or int(subject_meta.id) not in cat_m.by_id:
+                            reason = "账套「%s」的科目余额表里没有科目 %s" % (
+                                book.get("name") or book["id"], code)
+                            continue
+                        m_debit, m_credit = movements.get(
+                            (bid, int(m_year), int(m_month), int(subject_meta.id)),
+                            (Decimal("0"), Decimal("0")),
+                        )
+                        book_debit += m_debit
+                        book_credit += m_credit
+                    if not hit and not reason:
+                        reason = "账套「%s」没有覆盖这份对账单期间的会计期间" % (
+                            book.get("name") or book["id"])
+            else:
+                book_year = year or _current_year(ctx, book["id"])
+                index = _subject_index(ctx, book["id"], book_year)
+                subject = index.get(code)
+                subject_name = _text((subject or {}).get("name"))
+                if subject is None:
+                    reason = "账套「%s」的 %s 年科目表里没有科目 %s" % (
+                        book.get("name") or book["id"], book_year, code)
+                elif not months:
+                    reason = "这份对账单没有解析出期间，取不到账上的本期发生额"
+                else:
+                    periods = ctx.period_list(book["id"])
+                    hit = 0
+                    for (m_year, m_month) in months:
+                        period = _period_for(periods, m_year, m_month)
+                        if period is None:
+                            missing_period.append("%s（%d-%02d）" % (
+                                book.get("name") or book["id"], m_year, m_month))
+                            continue
+                        hit += 1
+                        period_labels.append("%d-%02d" % (m_year, m_month))
+                        balance_rows = ctx.ledger_read(book["id"], period["id"],
+                                                       include_unposted=True)
+                        found = next((item for item in (balance_rows.get("rows") or [])
+                                      if int(item.get("subject_id") or 0)
+                                      == int(subject["id"])), None)
+                        if found is None:
+                            reason = "账套「%s」的科目余额表里没有科目 %s" % (
+                                book.get("name") or book["id"], code)
+                            continue
+                        book_debit += _decimal(found.get("period_debit")) or Decimal("0")
+                        book_credit += _decimal(found.get("period_credit")) or Decimal("0")
+                    if not hit and not reason:
+                        reason = "账套「%s」没有覆盖这份对账单期间的会计期间" % (
+                            book.get("name") or book["id"])
+            short_debit = expect_debit - book_debit
+            short_credit = expect_credit - book_credit
+            missing = (short_debit if short_debit > 0 else Decimal("0")) \
+                + (short_credit if short_credit > 0 else Decimal("0"))
+            over = (-short_debit if short_debit < 0 else Decimal("0")) \
+                + (-short_credit if short_credit < 0 else Decimal("0"))
+            total_book_debit += book_debit
+            total_book_credit += book_credit
+            total_expect_debit += expect_debit
+            total_expect_credit += expect_credit
+            book_rows.append({
                 "book_id": book["id"],
                 "book_name": book.get("name") or "",
                 "subject_code": code,
-                "subject_name": _text((subject or {}).get("name")),
-                "missing": _money(missing),
+                "subject_name": subject_name,
+                "period": "、".join(period_labels),
+                "book_debit": _money(book_debit),
+                "book_credit": _money(book_credit),
+                "expect_debit": _money(expect_debit),
+                "expect_credit": _money(expect_credit),
                 "short_debit": _money(short_debit if short_debit > 0 else Decimal("0")),
                 "short_credit": _money(short_credit if short_credit > 0 else Decimal("0")),
+                "missing": _money(missing),
+                "over": _money(over),
+                "diff": _money((book_debit - book_credit)
+                               - (expect_debit - expect_credit)),
                 "rows": len(entry["rows"]),
+                "reason": reason,
             })
-    unassigned_debit, unassigned_credit = _expect_sides(unassigned)
-    return {
-        "card_id": int(card_id),
-        "statement_id": stmt.get("id"),
-        "period_start": _text(stmt.get("period_start")),
-        "period_end": _text(stmt.get("period_end")),
-        "months": ["%d-%02d" % (m_year, m_month) for (m_year, m_month) in months],
-        # 对账单这一期：收款与支出（流水那边的总账）。
-        "statement_debit": _money(stmt.get("income_total")),
-        "statement_credit": _money(stmt.get("expense_total")),
-        "books": book_rows,
-        "short": short,
-        "missing_period": missing_period,
-        "totals": {
-            "book_debit": _money(total_book_debit),
-            "book_credit": _money(total_book_credit),
-            "expect_debit": _money(total_expect_debit),
-            "expect_credit": _money(total_expect_credit),
-            "missing": _money(sum((Decimal(item["missing"]) for item in short),
-                                  Decimal("0"))),
-            "over": _money(sum((Decimal(item["over"]) for item in book_rows),
-                               Decimal("0"))),
-            "diff": _money((total_book_debit - total_book_credit)
-                           - (total_expect_debit - total_expect_credit)),
-        },
-        "unassigned": {
-            "count": len(unassigned),
-            "debit": _money(unassigned_debit),
-            "credit": _money(unassigned_credit),
-        },
-    }
+            if missing > 0:
+                short.append({
+                    "book_id": book["id"],
+                    "book_name": book.get("name") or "",
+                    "subject_code": code,
+                    "subject_name": subject_name,
+                    "missing": _money(missing),
+                    "short_debit": _money(short_debit if short_debit > 0 else Decimal("0")),
+                    "short_credit": _money(short_credit if short_credit > 0 else Decimal("0")),
+                    "rows": len(entry["rows"]),
+                })
+        unassigned_debit, unassigned_credit = _expect_sides(unassigned)
+        return {
+            "card_id": int(card_id),
+            "statement_id": stmt.get("id"),
+            "period_start": _text(stmt.get("period_start")),
+            "period_end": _text(stmt.get("period_end")),
+            "months": ["%d-%02d" % (m_year, m_month) for (m_year, m_month) in months],
+            "statement_debit": _money(stmt.get("income_total")),
+            "statement_credit": _money(stmt.get("expense_total")),
+            "books": book_rows,
+            "short": short,
+            "missing_period": missing_period,
+            "totals": {
+                "book_debit": _money(total_book_debit),
+                "book_credit": _money(total_book_credit),
+                "expect_debit": _money(total_expect_debit),
+                "expect_credit": _money(total_expect_credit),
+                "missing": _money(sum((Decimal(item["missing"]) for item in short),
+                                      Decimal("0"))),
+                "over": _money(sum((Decimal(item["over"]) for item in book_rows),
+                                   Decimal("0"))),
+                "diff": _money((total_book_debit - total_book_credit)
+                               - (total_expect_debit - total_expect_credit)),
+            },
+            "unassigned": {
+                "count": len(unassigned),
+                "debit": _money(unassigned_debit),
+                "credit": _money(unassigned_credit),
+            },
+        }
 
-def workspace(card_id: int, ctx: Ctx = Depends(ctx_dep)):
+    return _cached_card_endpoint(
+        ctx, "api_sharedcard_balance", card_id, (stmt_id,), _produce_balance, request=request,
+    )
+
+def workspace(card_id: int, ctx: Ctx = Depends(ctx_dep), request: Request = None):
     _require_caps()
-    return _live_workspace(ctx, card_id, book_only=True)
+    return _cached_card_endpoint(
+        ctx,
+        "api_sharedcard_workspace",
+        card_id,
+        (),
+        lambda: _live_workspace(ctx, card_id, book_only=True),
+        request=request,
+    )
+
 
 def fund_line(card_id: int, month: str = None, page: int = 1,
               page_size: int = LINE_PAGE_DEFAULT, ctx: Ctx = Depends(ctx_dep),
               *, order: str = "asc", keyword: str = None, direction: str = None,
-              min_amount=None, max_amount=None, allow_empty: bool = False):
+              min_amount=None, max_amount=None, allow_empty: bool = False,
+              request: Request = None):
     """银行侧连续资金线（只读）。
 
     ``allow_empty`` —— 这张卡**还没有可读流水**时不报错，回一条空线
@@ -4561,78 +4729,98 @@ def fund_line(card_id: int, month: str = None, page: int = 1,
     回的是一条带说明的空线** —— 同一个工具、同一种事实，两种形状。
     """
     _require_caps()
-    read_claimed = getattr(ctx.data, "read_claimed_ids", None)
-    if read_claimed is not None:
-        model = _live_workspace(ctx, card_id, with_ledger=False,
-                                include_history=False, include_extras=False,
-                                skip_recon=True)
-    else:
-        model = _live_workspace(ctx, card_id, with_ledger=False)
-    if model.get("empty"):
-        if allow_empty:
-            # 连一条流水都没有的卡上，月份筛选没有意义 —— 传了 month 也照空线回，
-            # 不拿「现有月份：无」去报错（那种报错读起来像「你参数写错了」，
-            # 而事实是「这张卡还没有对账单」）。
-            return _fund_line_view(
-                model, month=None, page=page, page_size=page_size, order=order,
-                keyword=keyword, direction=direction,
-                min_amount=min_amount, max_amount=max_amount,
-                reconciled_override=set() if read_claimed is not None else None)
-        _fail("这张卡还没有银行流水可读。")
-    reconciled_override = None
-    if read_claimed is not None:
-        claimed_rows = read_claimed(int(card_id), column="bank_row_id")
-        reconciled_override = {
-            _text(tx.get("id")) for tx in (model.get("transactions") or [])
-            if any(s.get("row_id") in claimed_rows for s in (tx.get("sources") or []))
-        }
-    return _fund_line_view(
-        model, month=month, page=page, page_size=page_size, order=order,
-        keyword=keyword, direction=direction,
-        min_amount=min_amount, max_amount=max_amount,
-        reconciled_override=reconciled_override)
+    args_key = (
+        month, page, page_size, order, keyword, direction,
+        str(min_amount) if min_amount is not None else None,
+        str(max_amount) if max_amount is not None else None,
+        bool(allow_empty),
+    )
+
+    def _produce_fund_line():
+        read_claimed = getattr(ctx.data, "read_claimed_ids", None)
+        if read_claimed is not None:
+            model = _live_workspace(ctx, card_id, with_ledger=False,
+                                    include_history=False, include_extras=False,
+                                    skip_recon=True)
+        else:
+            model = _live_workspace(ctx, card_id, with_ledger=False)
+        if model.get("empty"):
+            if allow_empty:
+                return _fund_line_view(
+                    model, month=None, page=page, page_size=page_size, order=order,
+                    keyword=keyword, direction=direction,
+                    min_amount=min_amount, max_amount=max_amount,
+                    reconciled_override=set() if read_claimed is not None else None)
+            _fail("这张卡还没有银行流水可读。")
+        reconciled_override = None
+        if read_claimed is not None:
+            claimed_rows = read_claimed(int(card_id), column="bank_row_id")
+            reconciled_override = {
+                _text(tx.get("id")) for tx in (model.get("transactions") or [])
+                if any(s.get("row_id") in claimed_rows for s in (tx.get("sources") or []))
+            }
+        return _fund_line_view(
+            model, month=month, page=page, page_size=page_size, order=order,
+            keyword=keyword, direction=direction,
+            min_amount=min_amount, max_amount=max_amount,
+            reconciled_override=reconciled_override)
+
+    return _cached_card_endpoint(
+        ctx, "api_sharedcard_fund_line", card_id, args_key, _produce_fund_line, request=request,
+    )
+
 
 def ledger_line(card_id: int, book_id: int = None, month: str = None,
                 page: int = 1, page_size: int = LINE_PAGE_DEFAULT, ctx: Ctx = Depends(ctx_dep),
-                *, reconciled: bool = None, posted: bool = None, direction: str = None):
+                *, reconciled: bool = None, posted: bool = None, direction: str = None,
+                request: Request = None):
     """账面侧资金线（只读）。"""
     _require_caps()
-    read_claimed = getattr(ctx.data, "read_claimed_ids", None)
-    bank_span = getattr(ctx.data, "bank_date_span", None)
-    if read_claimed is not None and bank_span is not None:
-        wanted_m = _text(month)
-        only_months = None
-        if wanted_m and len(wanted_m) == 7 and wanted_m[4] == "-" and wanted_m[:4].isdigit() and wanted_m[5:].isdigit():
-            only_months = {previous_month(wanted_m), wanted_m}
-        model = _live_workspace(ctx, card_id, only_book=book_id, book_only=True,
-                                include_history=False, include_extras=False,
-                                skip_bank=True, skip_recon=True,
-                                only_months=only_months)
+    args_key = (book_id, month, page, page_size, reconciled, posted, direction)
+
+    def _produce_ledger_line():
+        read_claimed = getattr(ctx.data, "read_claimed_ids", None)
+        bank_span = getattr(ctx.data, "bank_date_span", None)
+        if read_claimed is not None and bank_span is not None:
+            wanted_m = _text(month)
+            only_months = None
+            if wanted_m and len(wanted_m) == 7 and wanted_m[4] == "-" and wanted_m[:4].isdigit() and wanted_m[5:].isdigit():
+                only_months = {previous_month(wanted_m), wanted_m}
+            model = _live_workspace(ctx, card_id, only_book=book_id, book_only=True,
+                                    include_history=False, include_extras=False,
+                                    skip_bank=True, skip_recon=True,
+                                    only_months=only_months)
+            if model.get("empty"):
+                if model.get("members"):
+                    _fail("这张卡的成员账套读不到会计期间（可能已归档或没有权限），"
+                          "账面明细暂时读不出来。")
+                _fail("这张卡还没有可读的账面明细 —— 先在「成员账套」里登记账套与科目。")
+            reconciled_override = read_claimed(int(card_id), column="entry_id")
+            return _ledger_line_view(
+                model, book_id=book_id, month=month, page=page, page_size=page_size,
+                reconciled_filter=reconciled, posted_filter=posted, direction=direction,
+                reconciled_override=reconciled_override,
+                all_months=model.get("_all_months"))
+        model = _live_workspace(ctx, card_id, only_book=book_id, book_only=True)
         if model.get("empty"):
             if model.get("members"):
                 _fail("这张卡的成员账套读不到会计期间（可能已归档或没有权限），"
                       "账面明细暂时读不出来。")
             _fail("这张卡还没有可读的账面明细 —— 先在「成员账套」里登记账套与科目。")
-        reconciled_override = read_claimed(int(card_id), column="entry_id")
         return _ledger_line_view(
             model, book_id=book_id, month=month, page=page, page_size=page_size,
-            reconciled_filter=reconciled, posted_filter=posted, direction=direction,
-            reconciled_override=reconciled_override,
-            all_months=model.get("_all_months"))
-    model = _live_workspace(ctx, card_id, only_book=book_id, book_only=True)
-    if model.get("empty"):
-        if model.get("members"):
-            _fail("这张卡的成员账套读不到会计期间（可能已归档或没有权限），"
-                  "账面明细暂时读不出来。")
-        _fail("这张卡还没有可读的账面明细 —— 先在「成员账套」里登记账套与科目。")
-    return _ledger_line_view(
-        model, book_id=book_id, month=month, page=page, page_size=page_size,
-        reconciled_filter=reconciled, posted_filter=posted, direction=direction)
+            reconciled_filter=reconciled, posted_filter=posted, direction=direction)
+
+    return _cached_card_endpoint(
+        ctx, "api_sharedcard_ledger_line", card_id, args_key, _produce_ledger_line, request=request,
+    )
+
 
 def voucher_links(card_id: int, month: str = None, book_id: int = None,
                   tx_id: str = None, voucher_id: int = None,
                   voucher_no: str = None, page: int = 1,
-                  page_size: int = LINE_PAGE_DEFAULT, ctx: Ctx = Depends(ctx_dep)):
+                  page_size: int = LINE_PAGE_DEFAULT, ctx: Ctx = Depends(ctx_dep),
+                  request: Request = None):
     """流水 ↔ 凭证的关联（只读）。
 
     **只给已经记下来的人工核对关系**（有效核对组）—— 不给候选、不给
@@ -4647,100 +4835,107 @@ def voucher_links(card_id: int, month: str = None, book_id: int = None,
     **不改任何东西**：不落核对、不改归属、不制证。
     """
     _require_caps()
-    read_active = getattr(ctx.data, "read_active_recon", None)
-    stale_check = getattr(ctx, "entries_for_stale_check", None)
-    bank_span_fn = getattr(ctx.data, "bank_date_span", None)
-    if read_active is not None and stale_check is not None and bank_span_fn is not None:
-        card = _card(ctx, card_id)
-        books = _books(ctx)
-        members = [m for m in _members(ctx, card_id, books) if m.get("enabled", True)]
-        book_ids = {m["book_id"] for m in members}
-        visible_books = [dict(b) for b in books if b["id"] in book_ids]
-        records = read_active(int(card_id), include_history_all=False)
-        headers = {r["group_key"]: r for r in records if r["kind"] == "GROUP"}
-        active_hist = [r for r in records if r["kind"] == "HISTORY" and r.get("group_key") in headers]
-        bank_row_count, raw_min, raw_max = bank_span_fn(int(card_id))
-        min_d = raw_min.isoformat() if isinstance(raw_min, date) else (_text(raw_min) if raw_min else "")
-        max_d = raw_max.isoformat() if isinstance(raw_max, date) else (_text(raw_max) if raw_max else "")
-        need_bank = any(r["payload"].get("bank_snapshot") for r in active_hist)
-        transactions = []
-        tx_map = {}
-        if need_bank and bank_row_count > 0:
-            statements = _read_across(ctx, STMT_TABLE, books=books, where={"card_id": int(card_id)})
-            allocations = _read_across(ctx, ALLOC_TABLE, books=books, where={"card_id": int(card_id)})
-            rows = _stmt_rows_many(ctx, statements, books)
-            projection_members = [
-                {"book_id": b["id"], "card_id": int(card_id), "subject_code": "", "enabled": True}
-                for b in visible_books
+    args_key = (month, book_id, tx_id, voucher_id, voucher_no, page, page_size)
+
+    def _produce_voucher_links():
+        read_active = getattr(ctx.data, "read_active_recon", None)
+        stale_check = getattr(ctx, "entries_for_stale_check", None)
+        bank_span_fn = getattr(ctx.data, "bank_date_span", None)
+        if read_active is not None and stale_check is not None and bank_span_fn is not None:
+            card = _card(ctx, card_id)
+            books = _books(ctx)
+            members = [m for m in _members(ctx, card_id, books) if m.get("enabled", True)]
+            book_ids = {m["book_id"] for m in members}
+            visible_books = [dict(b) for b in books if b["id"] in book_ids]
+            records = read_active(int(card_id), include_history_all=False)
+            headers = {r["group_key"]: r for r in records if r["kind"] == "GROUP"}
+            active_hist = [r for r in records if r["kind"] == "HISTORY" and r.get("group_key") in headers]
+            bank_row_count, raw_min, raw_max = bank_span_fn(int(card_id))
+            min_d = raw_min.isoformat() if isinstance(raw_min, date) else (_text(raw_min) if raw_min else "")
+            max_d = raw_max.isoformat() if isinstance(raw_max, date) else (_text(raw_max) if raw_max else "")
+            need_bank = any(r["payload"].get("bank_snapshot") for r in active_hist)
+            transactions = []
+            tx_map = {}
+            if need_bank and bank_row_count > 0:
+                statements = _read_across(ctx, STMT_TABLE, books=books, where={"card_id": int(card_id)})
+                allocations = _read_across(ctx, ALLOC_TABLE, books=books, where={"card_id": int(card_id)})
+                rows = _stmt_rows_many(ctx, statements, books)
+                projection_members = [
+                    {"book_id": b["id"], "card_id": int(card_id), "subject_code": "", "enabled": True}
+                    for b in visible_books
+                ]
+                bank_snap = {"cards": [card], "books": visible_books, "members": projection_members,
+                             "statements": statements, "rows": rows, "allocations": allocations,
+                             "entries": [], "ledger_anchors": [], "ledger_months": []}
+                bank_model = build_model(bank_snap, int(card_id), allow_empty_bank=True, include_extras=False)
+                overrides = {}
+                for row in sorted([r for r in records if r["kind"] == "OWNER"], key=lambda r: r["id"]):
+                    overrides[row["payload"]["tx_id"]] = row["payload"]
+                for tx in bank_model["transactions"]:
+                    chosen = overrides.get(tx["id"])
+                    if chosen:
+                        tx["ownership"] = "MANUAL"
+                        tx["owner_book_id"] = chosen["book_id"]
+                        tx["owner_override"] = chosen
+                transactions = bank_model["transactions"]
+                tx_map = {tx["id"]: tx for tx in transactions}
+            if min_d and max_d:
+                lo = previous_month(min_d[:7])
+                hi = max_d[:7]
+                lo_index = int(lo[:4]) * 12 + int(lo[5:]) - 1
+                hi_index = int(hi[:4]) * 12 + int(hi[5:]) - 1
+                labels = ["%04d-%02d" % (n // 12, n % 12 + 1) for n in range(lo_index, hi_index + 1)]
+                ledger_months = set(labels) | {previous_month(labels[0])}
+            else:
+                labels = _book_period_labels(ctx, visible_books, None)
+                ledger_months = (set(labels) | {previous_month(labels[0])}) if labels else set()
+            needed_eids = [
+                int(e["id"])
+                for r in active_hist
+                for e in (r["payload"].get("entry_snapshot") or [])
+                if isinstance(e, dict) and e.get("id") is not None
             ]
-            bank_snap = {"cards": [card], "books": visible_books, "members": projection_members,
-                         "statements": statements, "rows": rows, "allocations": allocations,
-                         "entries": [], "ledger_anchors": [], "ledger_months": []}
-            bank_model = build_model(bank_snap, int(card_id), allow_empty_bank=True, include_extras=False)
-            overrides = {}
-            for row in sorted([r for r in records if r["kind"] == "OWNER"], key=lambda r: r["id"]):
-                overrides[row["payload"]["tx_id"]] = row["payload"]
-            for tx in bank_model["transactions"]:
-                chosen = overrides.get(tx["id"])
-                if chosen:
-                    tx["ownership"] = "MANUAL"
-                    tx["owner_book_id"] = chosen["book_id"]
-                    tx["owner_override"] = chosen
-            transactions = bank_model["transactions"]
-            tx_map = {tx["id"]: tx for tx in transactions}
-        if min_d and max_d:
-            lo = previous_month(min_d[:7])
-            hi = max_d[:7]
-            lo_index = int(lo[:4]) * 12 + int(lo[5:]) - 1
-            hi_index = int(hi[:4]) * 12 + int(hi[5:]) - 1
-            labels = ["%04d-%02d" % (n // 12, n % 12 + 1) for n in range(lo_index, hi_index + 1)]
-            ledger_months = set(labels) | {previous_month(labels[0])}
-        else:
-            labels = _book_period_labels(ctx, visible_books, None)
-            ledger_months = (set(labels) | {previous_month(labels[0])}) if labels else set()
-        needed_eids = [
-            int(e["id"])
-            for r in active_hist
-            for e in (r["payload"].get("entry_snapshot") or [])
-            if isinstance(e, dict) and e.get("id") is not None
-        ]
-        live_entries = stale_check(needed_eids, book_ids) if needed_eids else {}
-        valid_entry_map = {}
-        for eid, item in live_entries.items():
-            if item["book_id"] not in book_ids or item["period"] not in ledger_months:
-                continue
-            if not any(item["book_id"] == m["book_id"] and str(item["subject_code"]).startswith(m["subject_code"]) for m in members):
-                continue
-            valid_entry_map[eid] = item
-        groups = []
-        for row in active_hist:
-            group = dict(row["payload"])
-            group.update(id=group["root_id"], active=True)
-            group["books"] = _group_books(group)
-            group_books = {item["book_id"] for item in group["books"] if isinstance(item, dict)}
-            group_books.add(group["book_id"])
-            valid = all(tx_map.get(t["id"]) and _bank_signature(tx_map[t["id"]]) == t
-                        and (not group.get("entry_snapshot")
-                             or tx_map[t["id"]].get("owner_book_id") in (None, *group_books))
-                        and tx_map[t["id"]]["ownership"] != "CONFLICT" for t in group["bank_snapshot"]) \
-                and all(valid_entry_map.get(e["id"]) and _entry_signature(valid_entry_map[e["id"]]) == e
-                        for e in group["entry_snapshot"])
-            group["stale"] = not valid
-            groups.append(group)
-        light_model = {
-            "card": card, "books": visible_books, "members": members,
-            "transactions": transactions, "groups": groups,
-            "summary": {"transactions": bank_row_count},
-        }
-        return _voucher_links_view(light_model, month=month, book_id=book_id,
+            live_entries = stale_check(needed_eids, book_ids) if needed_eids else {}
+            valid_entry_map = {}
+            for eid, item in live_entries.items():
+                if item["book_id"] not in book_ids or item["period"] not in ledger_months:
+                    continue
+                if not any(item["book_id"] == m["book_id"] and str(item["subject_code"]).startswith(m["subject_code"]) for m in members):
+                    continue
+                valid_entry_map[eid] = item
+            groups = []
+            for row in active_hist:
+                group = dict(row["payload"])
+                group.update(id=group["root_id"], active=True)
+                group["books"] = _group_books(group)
+                group_books = {item["book_id"] for item in group["books"] if isinstance(item, dict)}
+                group_books.add(group["book_id"])
+                valid = all(tx_map.get(t["id"]) and _bank_signature(tx_map[t["id"]]) == t
+                            and (not group.get("entry_snapshot")
+                                 or tx_map[t["id"]].get("owner_book_id") in (None, *group_books))
+                            and tx_map[t["id"]]["ownership"] != "CONFLICT" for t in group["bank_snapshot"]) \
+                    and all(valid_entry_map.get(e["id"]) and _entry_signature(valid_entry_map[e["id"]]) == e
+                            for e in group["entry_snapshot"])
+                group["stale"] = not valid
+                groups.append(group)
+            light_model = {
+                "card": card, "books": visible_books, "members": members,
+                "transactions": transactions, "groups": groups,
+                "summary": {"transactions": bank_row_count},
+            }
+            return _voucher_links_view(light_model, month=month, book_id=book_id,
+                                       tx_id=tx_id, voucher_id=voucher_id,
+                                       voucher_no=voucher_no, page=page,
+                                       page_size=page_size)
+        model = _live_workspace(ctx, card_id, book_only=True)
+        return _voucher_links_view(model, month=month, book_id=book_id,
                                    tx_id=tx_id, voucher_id=voucher_id,
                                    voucher_no=voucher_no, page=page,
                                    page_size=page_size)
-    model = _live_workspace(ctx, card_id, book_only=True)
-    return _voucher_links_view(model, month=month, book_id=book_id,
-                               tx_id=tx_id, voucher_id=voucher_id,
-                               voucher_no=voucher_no, page=page,
-                               page_size=page_size)
+
+    return _cached_card_endpoint(
+        ctx, "api_sharedcard_voucher_links", card_id, args_key, _produce_voucher_links, request=request,
+    )
 
 def candidates(card_id: int, tx_id: str = None, book_id: int = None,
                month: str = None, page: int = 1,

@@ -19,7 +19,7 @@ from __future__ import annotations
 from decimal import Decimal
 from typing import Optional
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy.orm import Session
 
 from app.accounting import dashboard as svc
@@ -27,6 +27,7 @@ from app.accounting.years import resolve_year
 from app.core.db import get_db
 from app.core.deps import get_my_book
 from app.core.money import money_str
+from app.core.version_cache import book_version_stamp, cached_response
 from app.models import Book
 
 router = APIRouter(prefix="/api/books/{book_id}/dashboard", tags=["工作台"])
@@ -179,27 +180,44 @@ def overview(book_id: int,
               db: Session = Depends(get_db),
               year: Optional[int] = Query(None),
               period: Optional[str] = Query(None),
-              level: int = Query(2, ge=1, le=3)) -> dict:
-    """一屏看完：KPI、逐月收支、收入与费用构成、与上一年的同月对照。
-
-    ``year`` 不传时取**这个账套当前在记的那一年**（不是服务器日历年 ——
-    系统的会计年度是账套的属性，见 ``accounting.years.resolve_year``）。
-
-    ``period``（``YYYY-MM``）是**顶栏选中的月份**，决定这一屏的「本期」：
-    累计、构成、期末都截到它，环比与同比比的是它。不传时取本年最后一个
-    有凭证的期间（看板打开时的默认视图）。
-
-    **逐月趋势、利润柱与数据表永远是整年**，不受它影响 —— 那是形状，
-    不是某一期的数。把趋势图也截断，就看不到全年走势了。
-
-    ``level`` 是构成的**科目层级**：1 是「管理费用 / 主营业务收入」这种
-    粗口径，2 能拆到「物业成本 / 职工薪酬」乃至「星创空间 / 星悦荟商业」
-    这种业务维度。默认 2 —— 一级往往只有一项占九成，看不出构成。
-    """
+              level: int = Query(2, ge=1, le=3),
+              request: Request = None):
+    """一屏看完：KPI、逐月收支、收入与费用构成、与上一年的同月对照。"""
     picked = _parse_period(period)
-    y = picked[0] if picked else resolve_year(db, book, year)
+    stamp = book_version_stamp(db, book.id)
+    cache_key = (
+        book.id, book.name, book.company_name,
+        picked, year if picked is None else None, level, stamp,
+    )
 
-    all_months = svc.monthly_series(db, book, y)
+    def _produce() -> dict:
+        return _compute_overview(book, db, picked, year, level)
+
+    return cached_response(
+        "api_dashboard_overview",
+        cache_key,
+        _produce,
+        request=request,
+        verify_key=lambda: (
+            book.id, book.name, book.company_name,
+            picked, year if picked is None else None, level,
+            book_version_stamp(db, book.id),
+        ),
+    )
+
+
+def _compute_overview(
+    book: Book,
+    db: Session,
+    picked: Optional[tuple[int, int]],
+    year: Optional[int],
+    level: int,
+) -> dict:
+    y = picked[0] if picked else resolve_year(db, book, year)
+    ctx = svc._DashboardContext(db, book, list(range(y - 5, y + 1)))
+    ctx.prefetch_vouchers_years([y, y - 1])
+
+    all_months = svc.monthly_series(db, book, y, ctx=ctx)
     notes: list[str] = []
 
     if not all_months:
@@ -216,12 +234,6 @@ def overview(book_id: int,
             "notes": [f"该账套没有 {y} 年的会计期间 —— 这一年的收支是**未知**，不是 0。"],
         }
 
-    # **末尾还没录账的期间不摆出来。** 账套 2026 年开好了 12 个月，
-    # 但凭证只记到 10 月：11、12 月画出来是两根掉到 0 的线，
-    # 读起来像「两个月没生意」。它们是**还没发生**，不是「没有」。
-    #
-    # 中间没凭证的月份**保留**（那是真的过去、真的没业务），
-    # 由 ``has_vouchers`` 标志让前端画成空档。
     last_posted = max((i for i, m in enumerate(all_months) if m["has_vouchers"]),
                       default=len(all_months) - 1)
     months = all_months[:last_posted + 1]
@@ -230,56 +242,32 @@ def overview(book_id: int,
             f"{y} 年有 {len(all_months) - last_posted - 1} 个期间还没有凭证，"
             "未画在图上 —— 那几个月还没发生，不是「没有收入」。")
 
-    # **「本期」由顶栏选中的月份决定**，没选时才是「本年最后一个有凭证的
-    # 月份」。后者是不选时的兜底：末期还没结账、凭证没录时，拿它当本期，
-    # KPI 上是一排 0，看着像这门生意垮了。
-    #
-    # 索引取在 ``all_months`` 上而不是 ``months`` 上：末尾还没录账的期间
-    # 不在 ``months`` 里，但用户**可以选中它** —— 那时要给出这个月的数
-    # （多半是 0），而不是悄悄换回上一个月，让顶栏写着 11 月、卡片写着 10 月。
-    tip = svc.period_of(db, book, y, picked[1]) if picked else None
+    tip = svc.period_of(db, book, y, picked[1], ctx=ctx) if picked else None
     if picked and tip is None:
         notes.append(f"{y} 年没有 {picked[1]} 月这个会计期间，"
                      "改按本年最后一个有凭证的期间给数。")
     if tip is None:
-        tip = svc.latest_with_data(db, book, y)
+        tip = svc.latest_with_data(db, book, y, ctx=ctx)
     idx = next((i for i, m in enumerate(all_months)
                 if tip and m["month"] == tip["month"]), len(all_months) - 1)
     cur = all_months[idx]
     has_data = cur["has_vouchers"]
 
-    # **实际有数的那个月。** 选中月可能还没录凭证 —— 那时累积只到前一个
-    # 有数的月，而卡片上不能写「截至选中的那个月」：那个月的数根本没参与
-    # 计算，写上去就是把没覆盖的区间说成覆盖了。
     covered = next((m for m in reversed(all_months[:idx + 1]) if m["has_vouchers"]), None)
     end_month = covered["month"] if covered else cur["month"]
 
-    # 环比的基数：本期内上一个有数的月份；1 月落到上一年 12 月。
-    prior = svc.monthly_series(db, book, y - 1) if idx == 0 else []
+    prior = svc.monthly_series(db, book, y - 1, ctx=ctx) if idx == 0 else []
     prev = _mom_base(all_months, idx, prior)
 
     ytd_income = sum((m["income"] for m in all_months[:idx + 1]), ZERO)
     ytd_expense = sum((m["expense"] for m in all_months[:idx + 1]), ZERO)
 
-    yoy = svc.year_over_year(db, book, y)
+    yoy = svc.year_over_year(db, book, y, ctx=ctx)
     yoy_cur = next((m for m in yoy["months"] if m["month"] == cur["month"]), None)
 
-    # 累计的对照只能是**上年同期累计** —— 累计值没有「环比」：
-    # 它的上一期（上个月的累计）减出来正好是本月发生额，比的是同一件事。
-    #
-    # 而且必须**同口径**：只累加两年都有数、且**在选中月之前**的月份。
-    # 不截到选中月的话，累计是「1~3 月」、同比是「1~10 月」，两个百分比
-    # 比的是两段长短不同的时间，却会被当成同一件事直接写进汇报。
-    #
-    # **还要同月数**：基期只能取两年都有数的月份，上年缺一个月，可比的
-    # 就少一个月。那种百分比不能挂在累计金额旁边 —— 5,000 的累计配一个
-    # 「4,000 对 4,000」的同比，读者只会当成 5,000 的同比。宁可不给，
-    # 把缺哪个月说出来。
     yoy_gap = None
     common = _months_through(yoy["months"], cur["month"])
     contributing = [m for m in all_months[:idx + 1] if m["has_vouchers"]]
-    # 同一个响应里**只能有一个同比区间**：顶层那份同期的序列也截到选中月，
-    # 否则 kpi 里写「1-3 月」、顶层写「1-10 月」，读哪个都对不上。
     common_basis = (f"{svc.span_label(y, [m['month'] for m in common])} 对 {y - 1}年同期"
                     if common else yoy["basis"])
     ytd_yoy = None
@@ -289,8 +277,6 @@ def overview(book_id: int,
         p_income = sum((m["prev_income"] for m in common), ZERO)
         p_expense = sum((m["prev_expense"] for m in common), ZERO)
         ytd_yoy = {
-            # 区间要跟着一起说：写「1-10 月」而数只到 3 月，是最难发现的那种错。
-            # 同期的月份可能跳号，所以按实际比过的月份写，不是首尾拼区间。
             "basis": common_basis,
             "months": len(common),
             "income": _pct(c_income, p_income),
@@ -298,8 +284,6 @@ def overview(book_id: int,
             "net": _net_change(c_income - c_expense, p_income - p_expense),
         }
     elif common:
-        # 只描述「有对照但月数不够」这种。上年整个没有可比月份时，
-        # 下面那条「没有可比的同期数据」已经说清楚了，不再重复一遍。
         compared = {m["month"] for m in common}
         gap = [m["month"] for m in contributing if m["month"] not in compared]
         yoy_gap = f"同比缺 {svc.span_label(y - 1, gap)}"
@@ -318,27 +302,17 @@ def overview(book_id: int,
             "income": money_str(ytd_income),
             "expense": money_str(ytd_expense),
             "net": money_str(ytd_income - ytd_expense),
-            # **累计实际覆盖到哪个月**。选中月还没录凭证时，这里是它前面
-            # 那个有数的月 —— 卡片上的「截至」用它，不用 ``period``。
             "through": covered["period"] if covered else cur["period"],
-            # 本年累计对上年同期累计。基数为 0 或上年没有可比月份时是 None。
             "yoy": ytd_yoy,
-            # 有数但给不出同比时，**为什么**。页面不渲染 notes，卡片上要有一句。
             "yoy_gap": yoy_gap,
         },
-        # 环比：与本年上一期比。**这一期没凭证就没有环比** —— 0 对上一个
-        # 月算出来是 -100%，那不是「掉了」，是「还没录」。
         "mom": None if prev is None or not has_data else {
             "basis": f"{cur['period']} 对 {prev['period']}",
-            # 基期的期间号单给一份：卡片上要把「环比的是哪个月」写出来，
-            # 让人从 basis 那串字里切出来是在展示层解口径。
             "prev_period": prev["period"],
             "income": _pct(cur["income"], prev["income"]),
             "expense": _pct(cur["expense"], prev["expense"]),
-            # 净额上一个期间为负时不给百分比（方向会反），给方向词。
             "net": _net_change(cur["net"], prev["net"]),
         },
-        # 同比：与上一年**同期**比（不是上一期）
         "yoy": None if yoy_cur is None or not has_data else {
             "basis": f"{cur['period']} 对 {yoy_cur['prev_period']}",
             "income": _pct(cur["income"], yoy_cur["prev_income"]),
@@ -348,54 +322,33 @@ def overview(book_id: int,
     }
 
     if not has_data:
-        # 「没有已记账凭证」而不是「没有凭证」：录了还没记账的凭证也走到这里，
-        # 说成没有凭证，用户会以为录入丢了。
         notes.append(f"{cur['period']} 还没有已记账凭证 —— 这一期的收支是**未知**，不是 0。")
     elif prev is None:
-        # 只有 1 月（本年第一个期间）才去上一年 12 月取基期，这里照实说。
         notes.append("上一期没有有数的月份（含上一年 12 月），给不出环比。"
                      if idx == 0 else "上一期没有有数的月份，给不出环比。")
     if has_data and yoy_cur is None:
         notes.append(f"上一年（{y - 1}）没有可比的同期数据，给不出同比。")
 
-    # 构成：取哪一层由 ``level`` 决定。一级往往只有一项占九成
-    # （费用里 99% 是管理费用），二级才看得出「钱花在哪」。
-    # 区间与上面的累计一致 —— 截到选中月。
     income_top = svc.breakdown(db, book, y, side="income", level=level, top=6,
-                               through_month=end_month)
+                               through_month=end_month, ctx=ctx)
     expense_top = svc.breakdown(db, book, y, side="expense", level=level, top=6,
-                                through_month=end_month)
+                                through_month=end_month, ctx=ctx)
 
-    # 近六年的净额（Hero 卡里的迷你柱）：看「这几年什么时候开始转盈的」。
-    # 只统计到所选年度为止 —— 未来的年份没有数据，画出来是一排 0。
-    # **每一年都截到同一个月**（实际有数的那个月）：本年只有前几个月、
-    # 往年是整年的话，那排柱子比的是「3 个月 vs 12 个月」，看着像今年垮了。
-    # 开头一律按 1 月算：首年从启用月起，前面缺的月份利润是 0，图注照说 1 月。
     years_rows = svc.yearly_net(db, book, list(range(y - 5, y + 1)),
-                                through_month=end_month)
+                                through_month=end_month, ctx=ctx)
 
-    # 期末资产负债：取**本期实际记到的那个月**的期末，与余额表同一口径。
-    #
-    # 选中月还没记账时取它前面那个有数的月 —— 11 月一张凭证都没有，
-    # 写「2026-11 期末」等于说这个月结过账了，而余额一分钱没动。
-    # 金额本身两种取法一样（没发生额，余额不变），错的是那句话。
     balance = None
     if tip is not None:
         bal_tip = tip
         if covered is not None and covered["month"] != cur["month"]:
-            # 期间对象由 svc 一并带回来（它本来就是按账套查出来的），
-            # 这里不按 id 再取一次 —— 那条写法不带账套约束，要单独核归属。
-            bal_tip = svc.period_of(db, book, y, covered["month"]) or tip
-        b = svc.balance_summary(db, book, y, bal_tip["period_obj"])
+            bal_tip = svc.period_of(db, book, y, covered["month"], ctx=ctx) or tip
+        b = svc.balance_summary(db, book, y, bal_tip["period_obj"], ctx=ctx)
         balance = {
             "period": bal_tip["period"],
             "assets": money_str(b["assets"]),
             "liabilities": money_str(b["liabilities"]),
-            # 已结转的权益
             "equity": money_str(b["equity"]),
-            # 含未记账的未结转损益（未记账凭证不参与结转）
             "unposted_pl": money_str(b["unposted_pl"]),
-            # 能拿去和资产对的那个权益：已结转 + 未结转
             "equity_total": money_str(b["equity_total"]),
             "balanced": b["balanced"],
         }
@@ -413,12 +366,7 @@ def overview(book_id: int,
             "income": money_str(r["income"]),
             "expense": money_str(r["expense"]),
         } for r in years_rows],
-        # 迷你柱**实际比的月份区间**：各年都截到这个月末。选中月还没录凭证
-        # 时它是前面那个有数的月 —— 图注照它写，才不会说「1-11 月」而实际
-        # 只算到 10 月。
         "years_net_through": end_month,
-        # 收入/费用构成算的是哪一段：与累计同一个区间（年初到有数的那个月）。
-        # 两个字幕不写区间的话，读者只能猜它是本月还是全年。
         "breakdown_period": _span_label(y, all_months[0]["month"], end_month),
         "balance": balance,
         "yoy": {

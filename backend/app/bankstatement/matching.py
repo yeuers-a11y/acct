@@ -25,7 +25,7 @@ from datetime import date, timedelta
 from decimal import Decimal
 from typing import Any, Iterable, Optional
 
-from sqlalchemy import or_, select, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.orm import Session
 
 from app.bankstatement import allocate
@@ -152,7 +152,7 @@ def release_claims(db: Session, record_ids: Iterable[int]) -> None:
     db.execute(
         update(BankStatementRow)
         .where(BankStatementRow.matched_invoice_record_id.in_(ids))
-        .values(matched_invoice_record_id=None)
+        .values(matched_invoice_record_id=None, updated_at=func.clock_timestamp())
     )
 
 
@@ -170,7 +170,7 @@ def claim(db: Session, row_id: int, record_id: int) -> bool:
             BankStatementRow.status == STATUS_OPEN,
             BankStatementRow.matched_invoice_record_id.is_(None),
         )
-        .values(matched_invoice_record_id=int(record_id))
+        .values(matched_invoice_record_id=int(record_id), updated_at=func.clock_timestamp())
     )
     return result.rowcount == 1
 

@@ -10,6 +10,7 @@ import logging
 from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile
+from sqlalchemy import func, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -22,12 +23,21 @@ from app.api.schemas import (BankStatementConfigIn, BankStatementReparseIn,
                              BankStatementRuleIn, BankStatementRulePatch)
 from app.core.db import get_db
 from app.core.deps import get_current_user, get_my_book, require_book_write
+from app.core.version_cache import cached_response
 # 共享容量闸：读字节数有上限，超了翻成 413（见 app/core/uploads.py）。
 from app.core.uploads import (UploadTooLarge, human_bytes, read_upload_sync as read_upload)
 from app.bankstatement import fundline, service, suspicious
 from app.bankstatement import sharedcard as shared_cards
-from app.models import Book, SysUser, UserBook
+from app.models import Book, InvoiceRecord, Period, SysUser, UserBook
 from app.models.accounting import Subject
+from app.models.bankstatement import BankStatement, BankStatementRow
+from app.models.book import PeriodDataVersion
+from app.models.sharedcard import (
+    SharedCardAccess,
+    SharedCardCard,
+    SharedCardMember,
+    SharedCardStmt,
+)
 
 router = APIRouter(prefix="/api/books/{book_id}/bank-statements", tags=["流水对账"])
 
@@ -160,6 +170,57 @@ def _period_taken(items: list[dict], start: Optional[str],
 
 
 
+def _bank_statements_fingerprint(
+    db: Session,
+    book: Book,
+    user: SysUser,
+    *,
+    include_sharedcard: bool = False,
+) -> tuple:
+    """单条 SQL 构造本账套银行对账单与关联凭证/发票/期间的版本指纹。"""
+    bid = int(book.id)
+    uid = int(user.id)
+    cols = [
+        select(func.count(Period.id)).where(Period.book_id == bid).scalar_subquery(),
+        select(func.coalesce(func.max(Period.id), 0)).where(Period.book_id == bid).scalar_subquery(),
+        select(func.count(PeriodDataVersion.period_id))
+        .join(Period, Period.id == PeriodDataVersion.period_id)
+        .where(Period.book_id == bid)
+        .scalar_subquery(),
+        select(func.coalesce(func.sum(PeriodDataVersion.data_version), 0))
+        .join(Period, Period.id == PeriodDataVersion.period_id)
+        .where(Period.book_id == bid)
+        .scalar_subquery(),
+        select(func.coalesce(func.max(PeriodDataVersion.data_version), 0))
+        .join(Period, Period.id == PeriodDataVersion.period_id)
+        .where(Period.book_id == bid)
+        .scalar_subquery(),
+        select(func.count(BankStatement.id)).where(BankStatement.book_id == bid).scalar_subquery(),
+        select(func.coalesce(func.max(BankStatement.id), 0)).where(BankStatement.book_id == bid).scalar_subquery(),
+        select(func.max(BankStatement.updated_at)).where(BankStatement.book_id == bid).scalar_subquery(),
+        select(func.count(BankStatementRow.id)).where(BankStatementRow.book_id == bid).scalar_subquery(),
+        select(func.coalesce(func.max(BankStatementRow.id), 0)).where(BankStatementRow.book_id == bid).scalar_subquery(),
+        select(func.max(BankStatementRow.updated_at)).where(BankStatementRow.book_id == bid).scalar_subquery(),
+        select(func.count(InvoiceRecord.id)).where(InvoiceRecord.book_id == bid).scalar_subquery(),
+        select(func.coalesce(func.max(InvoiceRecord.id), 0)).where(InvoiceRecord.book_id == bid).scalar_subquery(),
+        select(func.max(InvoiceRecord.updated_at)).where(InvoiceRecord.book_id == bid).scalar_subquery(),
+    ]
+    if include_sharedcard:
+        cols.extend([
+            select(SharedCardAccess.revoked_at).where(SharedCardAccess.user_id == uid).scalar_subquery(),
+            select(SharedCardAccess.granted_at).where(SharedCardAccess.user_id == uid).scalar_subquery(),
+            select(func.count(SharedCardCard.id)).scalar_subquery(),
+            select(func.max(SharedCardCard.updated_at)).scalar_subquery(),
+            select(func.count(SharedCardMember.id)).where(SharedCardMember.book_id == bid).scalar_subquery(),
+            select(func.max(SharedCardMember.updated_at)).where(SharedCardMember.book_id == bid).scalar_subquery(),
+            select(func.count(SharedCardStmt.id)).scalar_subquery(),
+            select(func.max(SharedCardStmt.updated_at)).scalar_subquery(),
+        ])
+    row = db.execute(select(*cols)).first()
+    agg = tuple(v.isoformat() if hasattr(v, "isoformat") else v for v in (row or ()))
+    return (bid, int(book.data_version or 0), int(book.openings_version or 0), agg)
+
+
 @router.get("")
 def list_statements(request: Request, book: Book = Depends(get_my_book),
                     db: Session = Depends(get_db),
@@ -173,8 +234,14 @@ def list_statements(request: Request, book: Book = Depends(get_my_book),
     只读）：A 账套传过一次，B 账套这一页就该看得见，而不是再传一遍。
     """
     try:
-        items = service.list_statements(db, book.id)
-        return items + _card_statement_items(user, book, items)
+        fp = _bank_statements_fingerprint(db, book, user, include_sharedcard=True)
+        key = (int(book.id), int(user.id), fp)
+
+        def _produce():
+            items = service.list_statements(db, book.id)
+            return items + _card_statement_items(user, book, items)
+
+        return cached_response("api_bank_statements_list", key, _produce, request=request)
     except SQLAlchemyError as exc:
         db.rollback()
         raise _db_error(request, exc) from exc
@@ -232,7 +299,8 @@ def upload_statement(
 
 @router.get("/suspicious-vouchers")
 def get_suspicious_vouchers(request: Request, book: Book = Depends(get_my_book),
-                             db: Session = Depends(get_db)):
+                             db: Session = Depends(get_db),
+                             user: SysUser = Depends(get_current_user)):
     """存疑凭证：账上有、对账单里找不到对应流水的那些凭证。
 
     **这是流水对账的另一半**：流水明细页那条路是「对账单上有、账上没有」
@@ -245,7 +313,14 @@ def get_suspicious_vouchers(request: Request, book: Book = Depends(get_my_book),
     **只读**：它是给人「找错账」的清单，不改任何东西 —— 所以 VIEWER 也能看。
     """
     try:
-        return suspicious.suspicious_vouchers(db, book.id)
+        fp = _bank_statements_fingerprint(db, book, user, include_sharedcard=False)
+        key = (int(book.id), fp)
+        return cached_response(
+            "api_bank_statements_suspicious",
+            key,
+            lambda: suspicious.suspicious_vouchers(db, book.id),
+            request=request,
+        )
     except SQLAlchemyError as exc:
         db.rollback()
         raise _db_error(request, exc) from exc

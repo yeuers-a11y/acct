@@ -38,6 +38,8 @@ from app.core.deps import get_book_link, get_current_user, get_my_book, require_
 # 按这个名字守「每个上传入口都调了共享容量闸」，而这里要的其实是它的同步版
 # ``uploads.read_upload_sync``（端点已改成同步 ``def``，不能再 await）。
 from app.core.uploads import UploadTooLarge, read_upload_sync as read_upload
+from app.core.version_cache import book_version_stamp, cached_response
+from app.ledger.catalog import SubjectLabel, get_book_subject_labels
 from app.models import (Book, Entry, ImportBatch, Period, Subject, SysUser,
                      UserBook, Voucher)
 
@@ -86,14 +88,14 @@ def _filename(name: str) -> str:
 router = APIRouter(prefix="/api/books/{book_id}/vouchers", tags=["凭证"])
 
 
-def _book_subjects(db: Session, book_id: int) -> dict[int, Subject]:
-    """一次取回这个账套的全部科目，按 id 建索引。
+def _book_subjects(db: Session, book_id: int,
+                   data_version: int | None = None) -> dict[int, SubjectLabel]:
+    """一次取回这个账套的全部科目标签（代码 + 名称），按 id 建索引并按版本缓存。
 
-    序列化一张凭证要显示科目编码与名称，而序列化 200 张凭证如果每张查一次，
-    就是一个 200 页的列表接口发 200 条同样的 SELECT（审计 P3-12）。
+    序列化一张凭证只显示科目编码与名称，无需加载整套 ``Subject`` ORM 与
+    ``ext_attrs`` JSONB（大账套每次省下数千次 ``json.loads``）。
     """
-    return {s.id: s for s in db.scalars(
-        select(Subject).where(Subject.book_id == book_id)).all()}
+    return get_book_subject_labels(db, book_id, data_version=data_version)
 
 
 def _book_periods(db: Session, book_id: int, period_ids: set[int]) -> dict[int, Period]:
@@ -209,8 +211,8 @@ def query(book: Book = Depends(get_my_book), db: Session = Depends(get_db),
         max_amount=max_amount, subject_id=subject_id, page=page, page_size=page_size,
         sort=sort,
     )
-    # 科目一次取好，逐张序列化共用（审计 P3-12：200 行的页原来发 200 条同样的查询）
-    subs = _book_subjects(db, book.id)
+    # 科目标签按 (book_id, data_version) 缓存复用，避免每次水化数千 ORM 对象
+    subs = _book_subjects(db, book.id, data_version=book.data_version) if rows else {}
     # 期间同样一次取好：每张凭证都要报出自己所属的会计年度（见 _serialize 的说明）
     periods = _book_periods(db, book.id, {v.period_id for v in rows})
     return {"total": total, "page": page, "page_size": page_size,
@@ -1071,7 +1073,7 @@ def split(voucher_id: int, payload: SplitIn, book: Book = Depends(get_my_book),
     except (ValueError, ArithmeticError) as e:
         db.rollback()
         raise HTTPException(400, str(e))
-    subs = _book_subjects(db, book.id)
+    subs = _book_subjects(db, book.id, data_version=book.data_version)
     # 两张的期间一次取好（一条查询），年度随凭证一起出去
     periods = _book_periods(db, book.id,
                             {result["original"].period_id, result["created"].period_id})
@@ -1088,5 +1090,6 @@ def detail(voucher_id: int, book: Book = Depends(get_my_book), db: Session = Dep
     if v is None or v.book_id != book.id:
         raise HTTPException(404, "凭证不存在")
     # 期间一次取好（一条查询），年度随凭证一起出去（见 _serialize 的说明）
-    return _serialize(db, v, periods=_book_periods(db, book.id, {v.period_id}),
-                               version=True)
+    subs = _book_subjects(db, book.id, data_version=book.data_version)
+    return _serialize(db, v, subs=subs, periods=_book_periods(db, book.id, {v.period_id}),
+                      version=True)
