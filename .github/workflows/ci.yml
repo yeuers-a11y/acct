@@ -91,6 +91,22 @@ jobs:
       - name: 段号契约闸门的反向测试（证明闸门真能拦住）
         run: node --test tools/archdoc-refs.test.mjs
 
+      # 发布流水的「三件事」原来是文件开头的一段散文（上了什么 / 跑了哪些闸门 /
+      # 留下了什么已知问题），没人验就等于没写。现在只验**最新一条** ——
+      # 历史 139 条不达标也不会让闸门当天被关掉。
+      - name: 发布流水格式（最新一条必须写清三件事）
+        run: python3 tools/check-release-log.py
+
+      # 文档只增不减是这套仓库踩过的坑：64 份 / 3.2 MB 的说明性文本里，
+      # 12 份在 4100 多份会话记录里一次都没被打开过。孤儿 = 没有读者 = 该删。
+      - name: 没有孤儿文档（每份文档都要被引用）
+        run: python3 tools/check-doc-orphans.py
+
+      # 「所有 action 都 pin 到 commit SHA」原来只是本文件里的一段注释：
+      # 加一条 `uses: actions/foo@v4` 不会有任何东西变红。
+      - name: action 必须 pin 到 commit SHA
+        run: python3 tools/check-workflow-pins.py
+
   # ------------------------------------------------------------------ 后端
   backend:
     name: 后端全量测试
@@ -449,6 +465,16 @@ jobs:
             echo "❌ 只收集到 ${n:-0} 条用例（下限 2000）—— 测试范围被收窄了？"
             exit 1
           fi
+
+      # 三条「加一行代码就静默失效」的硬约束（报表引擎不用 eval / nginx 只 reload /
+      # MCP SDK 定版）。它们原来只写在注释与文档里。
+      - name: 禁用写法（eval/exec、nginx restart、MCP 非定版）
+        run: python3 tools/check-forbidden.py
+
+      # 闸门自己也要有人盯着：塞一条违规进去，它必须变红。
+      # 不然「检查条件写松了」这种事没人会发现 —— 闸门会一直绿着，什么都不拦。
+      - name: 闸门自己的回归用例（证明闸门真能拦住）
+        run: python -m pytest tools/test_gates.py -q
 
       - name: §7 路线图 50 项终审（退出码就是结论）
         working-directory: .

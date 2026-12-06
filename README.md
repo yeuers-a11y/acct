@@ -310,7 +310,7 @@ cd backend && .venv/bin/python scripts/data_health_check.py
 ├── tools/
 │   ├── uitest/               Playwright 一次性 UI 探测脚本（不是回归测试）
 │   └── desktop-shell/        Windows 桌面壳
-├── docs/                     设计文档与整改记录
+├── docs/                     设计文档、路线图与发布流水
 ├── dev.sh                    开发环境一键脚本
 └── ARCHITECTURE.md           架构说明（细节级，长文档）
 ```
