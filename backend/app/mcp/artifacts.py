@@ -171,13 +171,21 @@ def _meta_path_of(data_path: Path) -> Path:
 
 
 def _owner_user_id_from_ctx(ctx) -> Optional[int]:
-    if ctx is None:
-        return None
+    if ctx is not None:
+        try:
+            from app.mcp.asgi import PRINCIPAL_KEY
+            request = ctx.request_context.request
+            state = (getattr(request, "scope", None) or {}).get("state") or {}
+            principal = state.get(PRINCIPAL_KEY)
+            uid = getattr(principal, "user_id", None)
+            if uid is not None:
+                return int(uid)
+        except Exception:
+            pass
     try:
-        from app.mcp.asgi import PRINCIPAL_KEY
-        request = ctx.request_context.request
-        state = (getattr(request, "scope", None) or {}).get("state") or {}
-        principal = state.get(PRINCIPAL_KEY)
+        from app.mcp.asgi import current_request_capability
+        cap = current_request_capability()
+        principal = cap.get("principal") if isinstance(cap, dict) else None
         uid = getattr(principal, "user_id", None)
         return int(uid) if uid is not None else None
     except Exception:
@@ -558,18 +566,22 @@ def resolve(artifact_id: str) -> Optional[Path]:
 
 
 def _check_artifact_owner(path: Path, owner_user_id: Optional[int]) -> None:
-    """校验 MCP 读取产物时的属主权限（有 meta 侧车则严格比对 user_id）。"""
+    """校验 MCP 读取产物时的属主权限（按 fail-closed 原则严格校验 meta 侧车）。"""
     from app.mcp.errors import McpForbiddenError
 
+    if owner_user_id is None:
+        return
     meta_path = _meta_path_of(path)
     if not meta_path.exists():
-        return
+        raise McpForbiddenError("大结果文件缺少有效属主元信息，拒绝通过 MCP 读取")
     try:
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
-    except Exception:
-        return
+    except Exception as exc:
+        raise McpForbiddenError("大结果文件缺少有效属主元信息，拒绝通过 MCP 读取") from exc
+    if not isinstance(meta, dict) or meta.get("owner_user_id") is None:
+        raise McpForbiddenError("大结果文件缺少有效属主元信息，拒绝通过 MCP 读取")
     expected = meta.get("owner_user_id")
-    if expected is not None and owner_user_id is not None and int(expected) != int(owner_user_id):
+    if int(expected) != int(owner_user_id):
         raise McpForbiddenError("无权读取其他账号生成的大结果文件")
 
 
@@ -642,7 +654,7 @@ def read_artifact_slice(
 
     chosen = (field or "").strip()
     if not chosen:
-        for pref in ("items", "rows", "book_rows", "period_rows", "periods", "vouchers", "links", "sources"):
+        for pref in ("items", "rows", "book_rows", "period_rows", "periods", "vouchers", "links", "sources", "results"):
             if pref in lists:
                 chosen = pref
                 break

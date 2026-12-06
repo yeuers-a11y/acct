@@ -52,7 +52,7 @@ class BookSummary(_Row):
     current_year: Optional[int] = Field(
         default=None, description="当前在记的那一年度（**不是**服务器日历年）")
     year_count: int = Field(default=0, description="有会计期间的年度数")
-    years: list[YearProgress] = Field(default_factory=list, description="各年度的结账进度；list_books(brief=true) 时为空数组，改看 current_year / year_count")
+    years: list[YearProgress] = Field(default_factory=list, description="各年度的结账进度；账套数超阈值自动摘要时为空数组，改看 current_year / year_count")
     current_year_progress: Optional[YearProgress] = Field(
         default=None,
         description="**当前在记那一年的结账进度**（brief 模式也带着这一条 —— "
@@ -88,16 +88,6 @@ class PeriodRow(_Row):
     carry_forward_vouchers: int = Field(
         default=0,
         description="该期**损益结转凭证的张数**（从 vouchers 里单列出来的）")
-
-class ListPeriodsResult(McpResult):
-    """``list_periods`` 的出参：账套的全部会计期间。"""
-
-    book_id: int = Field(description="账套 id")
-    items: list[PeriodRow] = Field(default_factory=list, description="期间清单")
-    total: int = Field(description="期间总数")
-    statement_coverage: Optional[str] = Field(
-        default=None,
-        description="**银行侧对账单覆盖到哪一天**（最近一份的结束日）。没有导入过对账单时为 null —— 银行侧没有数据，**不代表那些月份没有收支**")
 
 class SubjectRow(_Row):
     """一个科目。"""
@@ -186,17 +176,12 @@ class BookBrief(_Row):
     subject_code_rule: str = Field(description="科目编码规则")
 
 class ContextYear(YearProgress):
-    """``accounting_context`` 的年度行：在结账进度之外再加科目数。"""
+    """``get_book_overview`` 的年度行：在结账进度之外再加科目数。"""
 
     subject_count: int = Field(description="该年度科目表里的科目数")
 
 class ContextPeriod(_Row):
-    """``accounting_context`` 里的「当前那一期」。
-
-    **它与 ``list_periods`` 的期间行形状不同**：这里只回答「现在在记哪一期」，
-    不带凭证计数（那是 ``list_periods`` 的事）。两种形状各用一个模型 ——
-    用同一个模型硬套，多出来的字段只能填 0，而 0 会被读成「这一期没有凭证」。
-    """
+    """``get_book_overview`` 里的「当前那一期」（不带凭证计数，期间计数见 ``periods[]``）。"""
 
     id: int = Field(description="期间 id")
     code: str = Field(description="期间编码，形如 2026-12")
@@ -243,27 +228,6 @@ class PostingProgress(_Row):
                     "日历是 12 月，账可能只录到 10 月")
     last_voucher_period: Optional[str] = Field(
         default=None, description="最后一张凭证所在的期间（YYYY-MM）")
-
-class AccountingContextResult(McpResult):
-    """``accounting_context`` 的出参：这个账套现在是什么情况。"""
-
-    book: BookBrief = Field(description="账套信息")
-    posting_progress: Optional[PostingProgress] = Field(
-        default=None,
-        description="**结账与录单进度视图**：多少期已结账/未结账、连续未结账多久、"
-                    "最后一张凭证日期到哪天。问「结账/录单到哪一步了」看这一块就够")
-    years: list[ContextYear] = Field(default_factory=list, description="有科目表的年度")
-    current_accounting_year: int = Field(description="当前在记的那一年度（**不是**服务器日历年）")
-    current_period: Optional[ContextPeriod] = Field(
-        default=None, description="当前在记的那一期")
-    latest_closed_period: Optional[ClosedPeriod] = Field(
-        default=None, description="最近一期已结账的期间；还没结过账时为 null")
-    subject_count: int = Field(description="当前年度的科目数")
-    voucher_count: int = Field(description="当前年度的凭证数")
-    cash_subjects: list[CashSubject] = Field(
-        default_factory=list, description="现金类科目清单（1001/1002/1012）")
-    templates: list["ReportTemplateRef"] = Field(
-        default_factory=list, description="账套实际可用的报表模板；账套副本优先于内置基线")
 
 class UpdateBookNotesResult(McpResult):
     """``update_book_notes`` 的出参：AI 维护的账套口径备忘已落库。"""

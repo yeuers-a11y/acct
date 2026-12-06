@@ -23,9 +23,9 @@ from app.mcp.schemas import (
     ReportRow,
     ReportTemplateRef,
     SharedCardBrief,
-    SharedCardLedgerLineResult,
     SharedCardLedgerRow,
     SharedCardMember,
+    UnifiedFundLineResult,
 )
 from app.mcp.tools import ledger_detail as detail, sharedcard
 from app.models import AuditLog, McpToken, UserBook
@@ -133,11 +133,14 @@ def test_artifacts_preserve_structural_metadata_on_spill(tmp_path, monkeypatch):
     assert spilled_design.artifact is not None
     assert len(spilled_design.cols) == 1
 
-    sc = SharedCardLedgerLineResult(
+    sc = UnifiedFundLineResult(
         caliber="shared_card_ledger_line",
+        side="book",
+        source_id="shared_card:1",
+        kind="SHARED_CARD",
         card=SharedCardBrief(id=1, name="共享卡"),
         members=[SharedCardMember(book_id=1, book_name="甲", subject_code="1002")],
-        rows=[SharedCardLedgerRow(id=i, summary=f"摘要{i}") for i in range(1, 15)],
+        book_rows=[SharedCardLedgerRow(id=i, summary=f"摘要{i}") for i in range(1, 15)],
         total=14,
     )
     spilled_sc = artifacts.maybe_spill(sc, ctx=make_ctx())

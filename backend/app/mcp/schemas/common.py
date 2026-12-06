@@ -135,15 +135,6 @@ class Coverage(_Row):
         default="FULL",
         description="覆盖度：FULL 区间内有凭证 / NONE 区间内一张凭证都没有")
 
-class SubjectRef(_Row):
-    """科目的紧凑引用（付款类工具里出现）。"""
-
-    id: int = Field(description="科目 id（**年度专属**，跨年不通用）")
-    code: str = Field(description="科目编码")
-    name: str = Field(description="科目名")
-    category: str = Field(description="科目类别英文码：ASSET / LIABILITY / EQUITY / COST / PROFIT")
-    direction: str = Field(description="科目自然方向：DEBIT 借 / CREDIT 贷")
-
 class ReportTemplateRef(_Row):
     """报表模板。"""
 

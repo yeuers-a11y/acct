@@ -55,7 +55,6 @@ from app.mcp.tools.base import (
     FromPeriod,
     LooseText,
     Page,
-    Period,
     add_readonly_tool,
     current_tool_context,
     envelope,
@@ -81,7 +80,7 @@ _DESC_BALANCE = (
 
 def _period_entry_counts(db, book_id: int, window_periods,
                           subjects_by_year: dict) -> dict[tuple[str, str], int]:
-    """窗口内每个 (期间, 科目) 的**真实分录条数**。
+    """窗口内每个 (期间, 科目) 的**真实分录条数**（含向父科目编码向上汇总）。
 
     **为什么不用净发生额判「零发生」。** 红字冲销可能让某期的借贷净额为零，
     但那期**是有分录的** —— 用 ``debit == 0 and credit == 0`` 判，会把它
@@ -92,10 +91,10 @@ def _period_entry_counts(db, book_id: int, window_periods,
     """
     if not window_periods:
         return {}
-    id_to_code: dict[int, str] = {}
+    by_id: dict[int, Subject] = {}
     for subs in subjects_by_year.values():
         for s in subs:
-            id_to_code[int(s.id)] = s.code
+            by_id[int(s.id)] = s
     ords = [int(p.ord) for p in window_periods]
     stmt = (
         select(Entry.period_ord, Entry.subject_id, func.count(Entry.id))
@@ -108,10 +107,17 @@ def _period_entry_counts(db, book_id: int, window_periods,
     period_by_ord = {int(p.ord): p.code for p in window_periods}
     out: dict[tuple[str, str], int] = {}
     for ord_, sid, n in db.execute(stmt).all():
-        code = id_to_code.get(int(sid))
-        if code is None:
+        subj = by_id.get(int(sid))
+        if subj is None:
             continue
-        out[(period_by_ord.get(int(ord_), ""), code)] = int(n)
+        p_code = period_by_ord.get(int(ord_), "")
+        count_n = int(n)
+        cur: Optional[Subject] = subj
+        seen_ids: set[int] = set()
+        while cur is not None and int(cur.id) not in seen_ids:
+            seen_ids.add(int(cur.id))
+            out[(p_code, cur.code)] = out.get((p_code, cur.code), 0) + count_n
+            cur = by_id.get(int(cur.parent_id)) if cur.parent_id is not None else None
     return out
 
 
@@ -293,12 +299,26 @@ def ledger_balance(
     period_ords = {p.ord for p in book_periods
                    if p.year == period.year}
     year_first_ord = min(period_ords) if period_ords else period.ord
+    window_years = (
+        {p.year for p in book_periods if window_first_ord <= p.ord <= period.ord}
+        if group_by_period
+        else {period.year}
+    )
+    cf_first_ord = min(
+        [window_first_ord, year_first_ord]
+        + [p.ord for p in book_periods if p.year in window_years]
+    )
     # 仅在过滤结果里确实含损益类科目时才扫结转分录，查资产/负债/往来时省掉 LIKE 全扫。
     has_profit_rows = any(r.get("category") == "PROFIT" for r in rows)
+    cf_subjects = (
+        subjects_for_periods(db, book_id, [p for p in book_periods if p.year in window_years])
+        if (has_profit_rows and group_by_period and len(window_years) > 1)
+        else subjects
+    )
     cf_amounts = (
         _carry_forward_amounts(
-            db, book_id, min(window_first_ord, year_first_ord), period.ord,
-            subjects)
+            db, book_id, cf_first_ord, period.ord,
+            cf_subjects)
         if has_profit_rows else {}
     )
     cf_window = _fold_amounts(cf_amounts, window_first_ord, period.ord) if cf_amounts else {}
@@ -455,7 +475,7 @@ def ledger_balance(
             raise McpBadRequest(
                 f"group_by_period=true 要展开 {len(window_periods)} 期，"
                 f"超过单次上限 {MAX_PERIOD_EXPAND} 期；"
-                "请用 from_period_code 缩小区间后重试。")
+                "请用 from_period 缩小区间后重试。")
         expected = total * len(window_periods)
         if expected > max_rows:
             raise McpBadRequest(
@@ -600,10 +620,10 @@ def ledger_balance(
             "余额与上期相同，因为该期没有业务；用行上的 `entries`"
             "（该期该科目的分录条数，0 = 这期没分录）与 `zero_activity` 分辨；"
             "那不是「数据缺失」，也**不等于**「这期没记账」"
-            "（期数够不够看 list_periods）。")
+            "（期数够不够看 get_book_overview(include=['periods'])）。")
         if from_period is None:
             notes.append(
-                f"未指定 from_period_code，本次逐期覆盖该年度首期至 "
+                f"未指定 from_period，本次逐期覆盖该年度首期至 "
                 f"{period.code}。")
 
     # 期末余额依赖账套首期以来的全部发生额；coverage 覆盖首期至本期。
@@ -630,7 +650,14 @@ def ledger_balance(
             m_notes: list[str] = []
             try:
                 m_period = find_period_by_code(db, m_bid, period_code)
-                m_from = find_period_by_code(db, m_bid, from_period_code) if from_period_code else None
+                if from_period_code and str(from_period_code).strip().lower() == "earliest":
+                    m_all_p = all_periods(db, m_bid)
+                    if not m_all_p:
+                        raise _McpPeriodError("该账套还没有任何会计期间")
+                    m_from = m_all_p[0]
+                    m_notes.append(f"from_period='earliest'：已自动定位到账套首期 {m_from.code}。")
+                else:
+                    m_from = find_period_by_code(db, m_bid, from_period_code) if from_period_code else None
                 if m_from is not None:
                     check_range(m_from, m_period)
             except _McpPeriodError as exc:

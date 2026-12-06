@@ -26,10 +26,9 @@
 建它的人所有、账套按授权过滤、共享卡整体**逐个授权** —— 调用者始终是
 **那个用户**。
 
-**写只开一条窄路**：``link_shared_card_vouchers`` 能把流水与凭证**关联**
-起来、``unlink_shared_card_vouchers`` 能把一条关联**撤销**（写的都是核对
-记录，不是凭证、不是账上的数）。两者默认关着
-（``MCP_SHAREDCARD_WRITES_ENABLED``），且校验全部沿用页面那条路径。
+**写只开一条窄路**：``manage_shared_card_links(action="link"|"unlink")`` 能把流水与凭证
+**关联**起来或将整组**撤销**（写的都是核对记录，不是凭证、不是账上的数）。
+默认关着（``MCP_SHAREDCARD_WRITES_ENABLED``），且校验全部沿用页面那条路径。
 """
 from contextlib import contextmanager
 from decimal import Decimal, InvalidOperation
@@ -37,13 +36,14 @@ from typing import Annotated, Literal, Optional
 
 from fastapi import HTTPException
 from mcp.server.mcpserver import Context
-from pydantic import Field
+from pydantic import BeforeValidator, Field
 
+from app.accounting.util import input_text
 from app.core.config import settings
 from app.core.db import SessionLocal
 from app.core.money import MONEY_ROUNDING
 from app.mcp.auth import require_write_capability
-from app.mcp.caliber import check_enum, clamp_page, clamp_page_size, money_value
+from app.mcp.caliber import check_enum, clamp_page, clamp_page_size, money_value, split_keywords_with_overflow
 from app.mcp.errors import McpBadRequest, McpForbiddenError, McpInternalError, McpNotFoundError, McpNotSupportedError, McpTimeoutError
 from app.mcp.schemas import (
     ManageSharedCardLinksResult,
@@ -65,8 +65,7 @@ from app.sharedcard.ctx import Ctx
 # --------------------------------------------------------------------------- 参数契约
 
 CardId = Annotated[int, Field(description="共享卡 id，从 get_book_overview(include=['fund_sources']) 获取")]
-Month = Annotated[Optional[str], Field(
-    description="会计月份 YYYY-MM，如 2026-08；不传表示全部已导入的期间")]
+TxIdText = Annotated[str, BeforeValidator(input_text)]
 
 
 def _host_error(exc: HTTPException) -> Exception:
@@ -157,7 +156,7 @@ def card_for_subject(tc, book_id: int, subject_code: str) -> Optional[dict]:
     **卡的可见范围与共享卡自己的读作用域是同一份判据**
     （``app.sharedcard.ctx.visible_card_clause``）：归我的卡，以及主人打开
     「所有人可见」、而我已经拥有它**全部成员账套**的卡。从前这里自己写了
-    一份「只认 ``owner_user_id == 我``」，于是那种卡上 ``list_fund_sources``
+    一份「只认 ``owner_user_id == 我``」，于是那种卡上 ``get_book_overview``
     只列 ``shared_card:<id>``、拿 ``account:`` 来查却静默按单账套回答 ——
     同一件事实在两个工具里给出两种口径。
     """
@@ -210,7 +209,7 @@ def card_for_subject(tc, book_id: int, subject_code: str) -> Optional[dict]:
 
 
 def cards_for_book_mcp(tc, book_id: int) -> list[dict]:
-    """轻量列出某本账所属的共享卡（含成员与是否有对账单），供 list_fund_sources 使用。"""
+    """轻量列出某本账所属的共享卡（含成员与是否有对账单），供 get_book_overview 使用。"""
     if cards_of is not _DEFAULT_CARDS_OF:
         return [
             card for card in cards_of(tc)
@@ -344,6 +343,8 @@ def run_shared_card_ledger_line(
     period: Optional[str] = None,
     reconciled: Optional[bool] = None,
     direction: Optional[str] = None,
+    keyword: Optional[str] = None,
+    order: str = "asc",
     periods_mode: str = "auto",
     page: int = 1,
     page_size: Optional[int] = None,
@@ -352,18 +353,14 @@ def run_shared_card_ledger_line(
     want_dir = None
     if direction is not None and str(direction).strip():
         want_dir = check_enum(str(direction).strip().upper(), ("DEBIT", "CREDIT"), "direction")
+    order_norm = check_enum(order, ("asc", "desc"), "order")
     raw_periods_mode = check_enum(periods_mode, ("auto", "nonempty", "full", "none"), "periods_mode")
     effective_periods_mode = "nonempty" if raw_periods_mode == "auto" else raw_periods_mode
     current_page, size = clamp_page(page), clamp_page_size(page_size)
-    with _host_errors():
-        payload = service.ledger_line(
-            int(card_id), book_id=book_id, month=period, page=current_page,
-            page_size=size, ctx=_ctx(tc),
-            reconciled=reconciled, direction=want_dir,
-        )
-    rows = []
-    for row in payload.get("rows") or []:
-        rows.append({
+    kw_tokens, _dropped_kw = split_keywords_with_overflow(keyword)
+
+    def _row_view(row: dict) -> dict:
+        return {
             "id": row.get("id"),
             "voucher_id": row.get("voucher_id"),
             "book_id": row.get("book_id"),
@@ -379,7 +376,58 @@ def run_shared_card_ledger_line(
             "book_balance": _money(row.get("book_balance")),
             "aggregate_balance": _money(row.get("aggregate_balance")),
             "reconciled": bool(row.get("reconciled")),
-        })
+        }
+
+    with _host_errors():
+        if not kw_tokens and order_norm == "asc":
+            payload = service.ledger_line(
+                int(card_id), book_id=book_id, month=period, page=current_page,
+                page_size=size, ctx=_ctx(tc),
+                reconciled=reconciled, direction=want_dir,
+            )
+            rows = [_row_view(row) for row in (payload.get("rows") or [])]
+            total = int(payload.get("total") or 0)
+            resp_page = int(payload.get("page") or current_page)
+            resp_size = int(payload.get("page_size") or 0) or size
+        else:
+            batch_size = 200
+            first_payload = service.ledger_line(
+                int(card_id), book_id=book_id, month=period, page=1,
+                page_size=batch_size, ctx=_ctx(tc),
+                reconciled=reconciled, direction=want_dir,
+            )
+            payload = first_payload
+            raw_all = list(first_payload.get("rows") or [])
+            raw_total = int(first_payload.get("total") or len(raw_all))
+            fetch_page = 2
+            while len(raw_all) < raw_total and fetch_page <= 100:
+                nxt = service.ledger_line(
+                    int(card_id), book_id=book_id, month=period, page=fetch_page,
+                    page_size=batch_size, ctx=_ctx(tc),
+                    reconciled=reconciled, direction=want_dir,
+                )
+                nxt_rows = list(nxt.get("rows") or [])
+                if not nxt_rows:
+                    break
+                raw_all.extend(nxt_rows)
+                fetch_page += 1
+            if kw_tokens:
+                filtered = []
+                for r in raw_all:
+                    hay = " ".join(
+                        str(r.get(k) or "")
+                        for k in ("summary", "subject_code", "subject_name", "voucher_no", "book_name")
+                    ).casefold()
+                    if all(tok in hay for tok in kw_tokens):
+                        filtered.append(r)
+                raw_all = filtered
+            if order_norm == "desc":
+                raw_all = list(reversed(raw_all))
+            total = len(raw_all)
+            begin = (current_page - 1) * size
+            rows = [_row_view(row) for row in raw_all[begin:begin + size]]
+            resp_page = current_page
+            resp_size = size
     all_periods_out = []
     for item in payload.get("periods") or []:
         all_periods_out.append({
@@ -409,7 +457,6 @@ def run_shared_card_ledger_line(
         periods = all_periods_out
 
     summary = payload.get("summary") or {}
-    total = int(payload.get("total") or 0)
     notes: list[str] = []
     read_errors = list(payload.get("read_errors") or [])
     if read_errors:
@@ -421,6 +468,14 @@ def run_shared_card_ledger_line(
     if total == 0:
         notes.append("该范围内没有账面分录。")
 
+    closing_str = _money(summary.get("closing"))
+    closing_abs = None
+    closing_side = None
+    if closing_str is not None:
+        cval = money_value(closing_str)
+        closing_abs = _money(abs(cval))
+        closing_side = "借" if cval > 0 else ("贷" if cval < 0 else "平")
+
     return {
         "card": payload.get("card") or {},
         "members": payload.get("members") or [],
@@ -430,7 +485,9 @@ def run_shared_card_ledger_line(
             "chain_ok": bool(summary.get("chain_ok")),
             "issue_count": summary.get("issue_count") or 0,
             "opening": _money(summary.get("opening")),
-            "closing": _money(summary.get("closing")),
+            "closing": closing_str,
+            "closing_abs": closing_abs,
+            "side": closing_side,
             "debit": _money(summary.get("debit")),
             "credit": _money(summary.get("credit")),
             "scope_opening": _money(summary.get("scope_opening")),
@@ -440,8 +497,8 @@ def run_shared_card_ledger_line(
         },
         "issues": payload.get("issues") or [],
         "rows": rows,
-        "page": int(payload.get("page") or current_page),
-        "page_size": int(payload.get("page_size") or 0) or size,
+        "page": resp_page,
+        "page_size": resp_size,
         "total": total,
         "notes": notes,
     }
@@ -572,7 +629,7 @@ def manage_shared_card_links(
     ctx: Context,
     card_id: CardId,
     action: Annotated[Literal["link", "unlink"], Field(description="操作类型：link（新建/补流水/合并）或 unlink（撤销整组）")],
-    tx_ids: Annotated[Optional[list[LooseText]], Field(description="action=link 时的银行流水 id 列表（账面互抵传 []）")] = None,
+    tx_ids: Annotated[Optional[list[TxIdText]], Field(description="action=link 时的银行流水 id 列表（账面互抵传 []）")] = None,
     entry_ids: Annotated[Optional[list[int]], Field(description="action=link 时的账面分录 id 列表")] = None,
     note: Annotated[Optional[LooseText], Field(description="备注（两侧有差额时必填容缺原因）")] = None,
     group_id: Annotated[Optional[int], Field(description="action=unlink 必填待撤组 id；action=link 容缺补流水时传原组 id")] = None,
@@ -585,6 +642,11 @@ def manage_shared_card_links(
     if act == "unlink":
         if group_id is None:
             raise McpBadRequest("action='unlink' 必须传 group_id（要撤销的核对组 id）")
+        if tx_ids is not None or entry_ids is not None or merge_group_ids is not None or note is not None:
+            raise McpBadRequest(
+                "action='unlink' 仅支持按 group_id 撤销整组核对关联，"
+                "不能传 tx_ids / entry_ids / merge_group_ids / note。"
+            )
         require_write_capability(tc.db, tc.principal, subject="撤销共享卡核对关联")
         with _write_ctx(tc) as wctx:
             result = service.revoke(int(card_id), int(group_id), wctx)
@@ -611,7 +673,9 @@ def manage_shared_card_links(
     require_write_capability(tc.db, tc.principal, subject="建立共享卡核对关联")
     if group_id is not None and merge_group_ids is not None:
         raise McpBadRequest("不能同时传 group_id 与 merge_group_ids。")
-    t_list = list(tx_ids or [])
+    t_list = [str(x).strip() for x in (tx_ids or [])]
+    if any(not x for x in t_list):
+        raise McpBadRequest("tx_ids 不能包含空字符串。")
     e_list = [int(x) for x in (entry_ids or [])]
     if group_id is None and not merge_group_ids and not e_list and len(t_list) < 2:
         raise McpBadRequest("至少选一笔账面分录；若不选分录，银行流水须含等额收入与支出做收支互抵。")
@@ -624,11 +688,13 @@ def manage_shared_card_links(
         result = service.link(int(card_id), body, wctx)
     group = result.get("group") or {}
     new_gid = int(result.get("id") or 0)
+    replaced = [int(g) for g in (result.get("replaced_group_ids") or [])]
+    notes = [f"已原子合并并替换原容缺组：{replaced}。"] if replaced else []
     tc.count(1)
     return envelope(
         ManageSharedCardLinksResult,
         caliber="shared_card_voucher_links",
-        notes=[],
+        notes=notes,
         action="link",
         card_id=int(card_id),
         group_id=new_gid,

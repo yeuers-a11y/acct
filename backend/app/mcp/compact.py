@@ -151,7 +151,7 @@ _COUNT_TRUNCATION_PAIRS: tuple[tuple[str, str], ...] = (
 #: 静态样板 notes 压缩规则：固定口径已在 INSTRUCTIONS 声明，返回体只留动态事实。
 #: 替换值为 ``None`` 表示当对应结构字段已存在时可整条省略。
 _STATIC_NOTE_RULES: tuple[tuple[re.Pattern[str], str | None], ...] = (
-    (re.compile(r"^from_period_code='earliest'：已自动定位到账套首期 (\d{4}-\d{2})。?$"),
+    (re.compile(r"^from_period(?:_code)?='earliest'：已自动定位到账套首期 (\d{4}-\d{2})。?$"),
      r"earliest→\1"),
 )
 
@@ -755,6 +755,7 @@ def _build_truncated_footer(
         )
 
     # 分页仍有后续页
+    book_paging = payload.get("book_paging")
     if isinstance(paging, dict) and paging.get("has_more") is True:
         page_num = int(paging.get("page") or payload.get("page") or 1)
         returned = paging.get("returned")
@@ -765,11 +766,26 @@ def _build_truncated_footer(
                 primary_name = candidate
                 break
         if isinstance(returned, int) and isinstance(total_n, int) and total_n > returned:
-            return (
+            tail = (
                 f"[truncated] page {page_num} showing {returned} of {total_n} {primary_name} "
                 f"(has_more=true; request page={page_num + 1} for next page)"
             )
-        return f"[truncated] page {page_num} has_more=true (request page={page_num + 1} for next page)"
+        else:
+            tail = f"[truncated] page {page_num} has_more=true (request page={page_num + 1} for next page)"
+        if isinstance(book_paging, dict) and book_paging.get("has_more") is True:
+            b_ret = book_paging.get("returned", 0)
+            b_tot = payload.get("book_total", book_paging.get("total", 0))
+            tail += f"; book_rows showing {b_ret} of {b_tot} (book_has_more=true)"
+        return tail
+
+    if isinstance(book_paging, dict) and book_paging.get("has_more") is True:
+        page_num = int(book_paging.get("page") or payload.get("page") or 1)
+        b_ret = book_paging.get("returned", 0)
+        b_tot = payload.get("book_total", book_paging.get("total", 0))
+        return (
+            f"[truncated] page {page_num} showing {b_ret} of {b_tot} book_rows "
+            f"(book_has_more=true; request page={page_num + 1} for next page)"
+        )
 
     return None
 
@@ -802,6 +818,18 @@ def _render_batch_query(payload: dict[str, Any]) -> str:
     notes = [str(n).strip() for n in (payload.get("notes") or []) if str(n).strip()]
     if notes:
         sections.append("notes: " + " ; ".join(notes))
+    artifact = payload.get("artifact")
+    if isinstance(artifact, dict) and artifact.get("url"):
+        aid = artifact.get("artifact_id") or str(artifact["url"]).rstrip("/").rsplit("/", 1)[-1]
+        parts: list[str] = []
+        if aid:
+            parts.append(f"artifact_id={aid}")
+        parts.append(f"url={artifact['url']}")
+        if artifact.get("expires_at"):
+            parts.append(f"expires_at={artifact['expires_at']}")
+        if artifact.get("bytes") is not None:
+            parts.append(f"bytes={artifact['bytes']}")
+        sections.append("artifact: " + " ".join(parts))
     for item in payload.get("results") or []:
         if not isinstance(item, dict):
             continue
@@ -814,6 +842,9 @@ def _render_batch_query(payload: dict[str, Any]) -> str:
             ecode = item.get("error_code") or "error"
             emsg = str(item.get("error_message") or item.get("summary") or "").strip()
             sections.append(f"=== [{cid}] {tool_name} (ERROR: {ecode}) ===\n{emsg}")
+    truncated_footer = _build_truncated_footer(payload, [])
+    if truncated_footer:
+        sections.append(truncated_footer)
     return "\n\n".join(sections)
 
 

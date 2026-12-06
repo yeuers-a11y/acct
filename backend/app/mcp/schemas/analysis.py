@@ -141,14 +141,14 @@ class IncomeExpenseTrendResult(McpResult):
         description="是否已排除结转凭证（报表口径恒为真）")
     books: list[TrendBook] = Field(
         default_factory=list,
-        description="传了 book_ids 时的**附加账套**逐本结果（锚点账套就是上面这些"
+        description="传了 books 时的**附加账套**逐本结果（锚点账套就是上面这些"
                     "顶层字段，不在这个数组里）。每本的口径说明只对那一本有效；"
                     "本工具**不给跨账套合计**，不要自行相加当集团数。"
-                    "没传 book_ids（或去重后只剩锚点）时这个键不出现")
+                    "没传 books（或去重后只剩锚点）时这个键不出现")
 
     @model_serializer(mode="wrap")
     def _omit_cross_book(self, handler):
-        """没传 ``book_ids`` 时省略 books；未设的可选汇总字段不输出 null。"""
+        """没传 ``books`` 时省略 books；未设的可选汇总字段不输出 null。"""
         data = handler(self)
         if not data.get("books"):
             data.pop("books", None)
@@ -394,18 +394,18 @@ class RenderReportResult(McpResult):
                     "这些科目的金额**没有进这张表**，净利润会少掉一块")
     books: list[ReportBook] = Field(
         default_factory=list,
-        description="传了 book_ids 时**附加账套**逐本渲染的独立报表（锚点账套就是"
+        description="传了 books 时**附加账套**逐本渲染的独立报表（锚点账套就是"
                     "上面这些顶层字段，不在这个数组里）。各账套的表**没有合并**，"
                     "行不能相加；每本的口径说明只对那一本有效。"
-                    "没传 book_ids（或去重后只剩锚点）时这个键不出现")
+                    "没传 books（或去重后只剩锚点）时这个键不出现")
 
     @model_serializer(mode="wrap")
     def _omit_cross_book(self, handler):
-        """没传 ``book_ids`` 时省略 books；未设的可选汇总字段不输出 null。"""
+        """没传 ``books`` 时省略 books；未设的可选汇总字段不输出 null。"""
         data = handler(self)
         if not data.get("books"):
             data.pop("books", None)
-        for key in ("book_id", "book_name", "totals"):
+        for key in ("book_id", "book_name"):
             if data.get(key) is None:
                 data.pop(key, None)
         return data

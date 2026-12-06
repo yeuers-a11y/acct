@@ -4,12 +4,12 @@ from typing import Annotated, Any, Optional
 
 from mcp.server.mcpserver import Context
 from mcp.types import CallToolResult
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from app.mcp.artifacts import read_artifact_slice
 from app.mcp.audit import WRITE_TOOLS
-from app.mcp.compact import render_compact
-from app.mcp.errors import McpBadRequest, McpForbiddenError, to_mcp_error
+from app.mcp.compact import bind_compact_slot, render_compact, reset_compact_slot
+from app.mcp.errors import McpBadRequest, McpForbiddenError, _format_validation_error, to_mcp_error
 from app.mcp.params import normalize_tool_arguments
 from app.mcp.schemas import ArtifactSliceResult, BatchQueryResult
 from app.mcp.tools.base import (
@@ -128,6 +128,8 @@ def batch_query(
     # 释放外层只读连接，避免与子工具各自的 tool_context 嵌套占双连接
     tc.release_db()
 
+    from app.mcp.server import mcp_server
+
     registry = _readonly_tool_registry()
     results: list[dict[str, Any]] = []
     succeeded = 0
@@ -207,8 +209,36 @@ def batch_query(
             })
             continue
 
+        call_kwargs = norm_args
+        tool_meta = mcp_server._tool_manager.get_tool(tool_name)
+        arg_model = getattr(getattr(tool_meta, "fn_metadata", None), "arg_model", None)
+        if arg_model is not None:
+            try:
+                parsed = arg_model.model_validate(norm_args)
+            except ValidationError as exc:
+                failed += 1
+                results.append({
+                    "id": call_id,
+                    "tool": tool_name,
+                    "ok": False,
+                    "error_code": "bad_request",
+                    "error_message": _format_validation_error(exc),
+                    "summary": None,
+                    "data": None,
+                })
+                continue
+            call_kwargs = {
+                k: getattr(parsed, k)
+                for k in norm_args
+                if k in type(parsed).model_fields
+            }
+
         try:
-            sub_res = fn(ctx=ctx, **norm_args)
+            _, sub_slot_token = bind_compact_slot()
+            try:
+                sub_res = fn(ctx=ctx, **call_kwargs)
+            finally:
+                reset_compact_slot(sub_slot_token)
             if isinstance(sub_res, CallToolResult) and sub_res.is_error:
                 err_payload = (sub_res.structured_content or {}).get("error") or {}
                 failed += 1

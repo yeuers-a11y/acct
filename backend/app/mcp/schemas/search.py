@@ -166,7 +166,7 @@ class GlobalSearchResult(McpResult):
     touched_subjects: list[GlobalTouchedSubject] = Field(
         default_factory=list,
         description="命中凭证/摘要的分录最常落脚的科目汇总（含 subject_id 与完整 path；"
-                    "即使关键词只写在摘要里，也可直接据此下钻 get_account_ledger_line）")
+                    "即使关键词只写在摘要里，也可直接据此下钻 query_ledger_detail）")
     voucher_total: int = Field(default=0, description="跨账套命中的凭证总张数")
     vouchers: list[GlobalVoucherHit] = Field(default_factory=list, description="命中的凭证预览（按日期倒序）")
     fund_sources: list[GlobalFundSourceHit] = Field(

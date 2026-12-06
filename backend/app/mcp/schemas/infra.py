@@ -50,7 +50,7 @@ class BookOverviewResult(McpResult):
     current_period: Optional[ContextPeriod] = Field(default=None, description="当前在记期间")
     latest_closed_period: Optional[ClosedPeriod] = Field(default=None, description="最近已结账期间")
     posting_progress: Optional[PostingProgress] = Field(default=None, description="跨年度结账进度汇总")
-    cash_subjects: list[CashSubject] = Field(default_factory=list, description="当前年度现金类末级科目")
+    cash_subjects: list[CashSubject] = Field(default_factory=list, description="当前年度现金类科目（1001/1002/1012，含 is_leaf 标记）")
     templates: list[ReportTemplateRef] = Field(default_factory=list, description="可用报表模板")
     # periods 板块
     period_year_filter: Optional[int] = Field(default=None, description="periods 板块的年度筛选（null=全部年度）")
@@ -105,6 +105,8 @@ class LedgerDetailResult(McpResult):
         for key in ("filtered_summary", "table", "periods_total", "rows_compressed", "periods_compressed"):
             if data.get(key) is None:
                 data.pop(key, None)
+        if not data.get("zero_period_runs"):
+            data.pop("zero_period_runs", None)
         if self.selected_fields and isinstance(data.get("rows"), list):
             cols = self.selected_fields
             data["rows"] = [{k: row.get(k) for k in cols} for row in data["rows"]]
@@ -159,12 +161,17 @@ class UnifiedFundLineResult(McpResult):
     book_rows: list[Union[AccountLedgerRow, SharedCardLedgerRow]] = Field(
         default_factory=list, description="账面侧逐笔分录行"
     )
-    book_issues: list[FundLineIssue] = Field(default_factory=list, description="账面侧余额链异常")
+    book_issues: list[dict[str, Any]] = Field(default_factory=list, description="账面侧余额链异常")
+    book_total: Optional[int] = Field(default=None, description="side=both 时的账面侧总条数")
+    book_paging: Optional[Paging] = Field(default=None, description="side=both 时的账面侧分页自描述")
     # 双侧对照（side=both）
     comparison: Optional[FundLineComparison] = Field(default=None, description="side=both 时的双侧原始汇总对照")
     # 通用格式与分页
-    table: Optional[str] = Field(default=None, description="format=tsv 时的原始制表符表格")
-    total: int = Field(default=0, description="当前主列表过滤后总条数")
+    table: Optional[str] = Field(default=None, description="紧凑表原文（预留字段，默认省略）")
+    total: int = Field(
+        default=0,
+        description="**筛选后**的交易/记录总条数（受 row_status / keyword / direction / 金额筛选影响，不受分页影响）",
+    )
     page: int = Field(default=1, description="当前页码")
     page_size: int = Field(default=50, description="实际页长")
     paging: Optional[Paging] = Field(default=None, description="分页自描述")
@@ -175,6 +182,9 @@ class UnifiedFundLineResult(McpResult):
         data = handler(self)
         if not data.get("ignored_params"):
             data.pop("ignored_params", None)
+        for key in ("table", "book_total", "book_paging"):
+            if data.get(key) is None:
+                data.pop(key, None)
         return data
 
 
@@ -189,11 +199,17 @@ class ManageSharedCardLinksResult(McpResult):
     amount: Optional[str] = Field(default=None, description="流水侧净额（元）")
     voucher_amount: Optional[str] = Field(default=None, description="凭证侧净额（元）")
     difference: Optional[str] = Field(default=None, description="容缺差额（元）")
-    link: Optional[SharedCardVoucherLink] = Field(default=None, description="action=link 时建成的核对组视图")
     revoked_group_id: Optional[int] = Field(default=None, description="action=unlink 时被撤销的组 id")
     bank_ids: list[str] = Field(default_factory=list, description="关联或释放的银行流水 id（如 tx-2258）")
     entry_ids: list[int] = Field(default_factory=list, description="关联或释放的账面分录 id")
     note: str = Field(default="", description="容缺或撤销备注")
+
+    @model_serializer(mode="wrap")
+    def _omit_unused_branch_fields(self, handler):
+        data = handler(self)
+        if data.get("revoked_group_id") is None:
+            data.pop("revoked_group_id", None)
+        return data
 
 
 class ArtifactSliceResult(McpResult):

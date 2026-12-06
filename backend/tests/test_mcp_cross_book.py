@@ -252,7 +252,7 @@ def test_报表跨账套拒绝账套内id与缺共同参数(db, book, other_book
     failure = call_tool_expect_error(
         "render_report", principal, book_id=book.id, template_code="INCOME_SHEET",
         book_ids=[other_book.id])
-    assert failure.code == "bad_request" and "period_code" in failure.message
+    assert failure.code == "bad_request" and "period" in failure.message
 
     failure = call_tool_expect_error(
         "render_report", principal, book_id=book.id, period_code="2026-06",

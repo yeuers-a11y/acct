@@ -37,7 +37,6 @@ from mcp.server.mcpserver import Context
 from pydantic import Field
 from sqlalchemy import func, or_, select
 
-from app.accounting.years import subjects_of
 from app.core.config import settings
 from app.core.money import MONEY_ROUNDING, money_str_or_text
 from app.ledger.engine import LedgerEngine
@@ -74,7 +73,6 @@ from app.mcp.tools.base import (
     current_tool_context,
     envelope,
     mcp_tool,
-    require_book,
     resolve_book,
     resolve_books,
 )
@@ -394,7 +392,7 @@ def _buckets(periods: list[Period], granularity: str) -> list[tuple[str, list[Pe
 # 合计要么是「未抵消汇总」，要么就是一个错数：各账套的期间覆盖、科目表
 # 年度、模板、记账进度都可能不同，把它们的数直接相加，得到的不是任何
 # 已定义的口径（方案 §P2-3 的合计前置条件、§0「不生成未经定义的集团合计」）。
-# 所以这两个工具只把 `book_ids` 的账套各算一遍、放在 `books[]` 里，
+# 所以这两个工具只把 `books` 的账套各算一遍、放在 `books[]` 里，
 # 顶层字段仍是锚点账套的含义 —— 旧调用一个字节都不变。
 
 
@@ -1278,7 +1276,8 @@ def _render_one_book(tc, book, template: ReportTemplate, period: Period, *,
               "或者先修科目表 / 报表模板再问一次。",
             code="constraint_violation",
             detail={"quality": QUALITY_DEGRADED, "checks": checks,
-                    "reasons": reasons, "coverage": coverage},
+                    "reasons": reasons, "coverage": coverage,
+                    "uncovered_subjects": uncovered},
         )
 
     rows = []
@@ -1398,7 +1397,7 @@ def _render_one_book(tc, book, template: ReportTemplate, period: Period, *,
 
 def _failed_report_book(member_id: int, member_book, status: str,
                         message: str, *, checks=None, coverage=None,
-                        reasons=None, code: str = "") -> dict[str, Any]:
+                        reasons=None, uncovered_subjects=None, code: str = "") -> dict[str, Any]:
     """一个附加账套**没出表**时的 ``books[]`` 条目。
 
     原因分五类，**互不冒充**：``NO_PERIOD``（这本账没有这个期间）、
@@ -1413,6 +1412,7 @@ def _failed_report_book(member_id: int, member_book, status: str,
         "quality": QUALITY_DEGRADED if status == "DEGRADED" else None,
         "checks": checks,
         "coverage": coverage,
+        "uncovered_subjects": list(uncovered_subjects or []),
         "notes": list(reasons or ([message] if message else [])),
         "error": {"code": code or status.lower(), "message": message},
     }
@@ -1451,14 +1451,14 @@ def render_report(
         if period_id is not None:
             raise McpBadRequest(
                 "跨账套查询不能用 period_id（它是账套内的 id）；"
-                "请传共同的 period_code")
+                "请传共同的 period")
         if not (template_code or "").strip():
             raise McpBadRequest(
                 "跨账套查询必须传内置 template_code（如 INCOME_SHEET）；"
                 "自定义模板是账套自己的，不跨账套复用")
         if not (period_code or "").strip():
             raise McpBadRequest(
-                "跨账套查询必须显式指定 period_code —— 各账套的「当前期」不同，"
+                "跨账套查询必须显式指定 period —— 各账套的「当前期」不同，"
                 "不能用各自的当前期凑成同一个窗口")
 
     # 锚点照旧：账套自己的模板副本优先，期间按 id / code / 当前期解析。
@@ -1517,6 +1517,7 @@ def render_report(
                 "DEGRADED" if exc.code == "constraint_violation" else "ERROR",
                 exc.message, checks=detail.get("checks"),
                 coverage=detail.get("coverage"), reasons=detail.get("reasons"),
+                uncovered_subjects=detail.get("uncovered_subjects"),
                 code=exc.code))
             continue
         except McpError as exc:

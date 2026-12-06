@@ -7670,7 +7670,7 @@ POST 可制证清单      → 403（这个接口会写库，后端挂了写权�
   判定在数据层按 `UserBook` 实时收窄（`app/sharedcard/ctx.py`），少一本就
   看不见；没有成员的空卡也不外露。
   **这条判据只有一份**（`ctx.py::visible_card_clause`）：共享卡自己的读作用域、
-  MCP 的卡清单（`list_fund_sources`）、以及 `get_fund_line` 撞上「这个科目登记
+  MCP 的资金源清单（`get_book_overview(include=['fund_sources'])`）、以及 `get_fund_line` 撞上「这个科目登记
   在共享卡上」时的自动改道，三处用的是同一个条件。从前改道那一处自己写了一份
   `owner_user_id == 我`，于是「所有人可见」的卡上两个出口互相打架：卡清单只列
   `shared_card:<id>`（普通账户被成员关系吃掉、不再单列），拿
@@ -7828,7 +7828,7 @@ POST 可制证清单      → 403（这个接口会写库，后端挂了写权�
   防并发已被撤销），再插入新组 `GROUP` / `HISTORY` / `CLAIM`；任一步撞唯一约束或并发
   冲突即整笔回滚，原容缺组丝毫无损。
 - 页面在「对账工作台」（同时勾选多个容缺组或容缺组 + 新凭证）和「关联对照」（在容缺未平
-  卡片上勾选多个容缺组）两个入口均支持合并，并与 MCP `link_shared_card_vouchers(merge_group_ids=...)`
+  卡片上勾选多个容缺组）两个入口均支持合并，并与 MCP `manage_shared_card_links(action="link", merge_group_ids=...)`
   共用同一套校验与落库路径。
 
 #### 核对组说明可改：容缺原因不用重建组
@@ -7898,9 +7898,9 @@ POST 可制证清单      → 403（这个接口会写库，后端挂了写权�
 
 #### MCP
 
-两条资金线与归属核对记录都经 MCP 只读开放（`get_shared_card_ledger_line` /
-`get_shared_card_voucher_links`），关联的建立与撤销各有一把写开关
-（`link_shared_card_vouchers` / `unlink_shared_card_vouchers`，默认关）。MCP 直接
+两条资金线与归属核对记录都经 MCP 只读开放（`get_fund_line(side="bank"|"book"|"both")` /
+`get_shared_card_links`），关联的建立与撤销由同一写入入口提供
+（`manage_shared_card_links(action="link"|"unlink")`，默认关）。MCP 直接
 调宿主模块，没有「代调插件路由」那一层；口径只有一份：MCP 读的就是工作台算出来
 的那两条线与那些核对组，宿主不重算。
 
@@ -8288,15 +8288,14 @@ MCP 层**不自写聚合**。本项目历史上栽过「导出与页面显示对
 
 **跨年科目 id 混用回 400，不回空结果。** 科目表每个会计年度各有一份（迁移 0032），同一个编码在两个年度是两个 id、两个行。拿错年度的 id 去查**匹配不到任何分录** —— 而「空」是最坏的一种答法：agent 会把它读成「那一年没有这笔业务」，然后把这个结论告诉老板。所以凡是工具已经确定了「本次查的是哪一年/哪一期」，而调用方给的科目 id 来自别的年度，就回一条**结构化 400**（说清「每个会计年度各有一份科目表，请按本次查询的年度重新取科目」），让 agent 知道是**自己传错了 id**，它才能换个年度重取。空结果只在「按编码/关键字查询」时出现 —— 那时「没查到」确实是事实。
 
-**口径标识（`caliber`）是一份固定词表**：`navigation`（账套与年度进度）/ `period`（期间与结账状态）/ `subject`（科目表）/ `context`（账套当前上下文）/ `voucher`（凭证明细）/ `payment`（收付判定）/ `ledger`（**账簿口径，含结转凭证**）/ `report`（**报表口径，排除结转凭证**）/ `report_design`（**报表模板的结构**：行、列、单元格公式）/ `report_change`（**报表模板的改动回执**）/ `shared_card_ledger_line`（共享卡账面侧）/ `shared_card_voucher_links`（**共享卡流水与凭证的关联**：人已确认的核对组）。最后一个区分最要紧：同一个科目在 `ledger` 与 `report` 两种口径下的数，差额**恰是结转凭证金额** —— agent 把两者当同一个数，就会给出一个自相矛盾的结论。
+**口径标识（`caliber`）是一份固定词表**：`navigation`（账套清单）/ `book_overview`（账套一站式总览）/ `book_notes`（账套口径备忘更新）/ `subject`（科目表）/ `global_search`（全局定位）/ `voucher`（凭证明细）/ `ledger`（**账簿口径，含结转凭证**）/ `ledger_detail`（单科目滚动流水或科目前缀月明细）/ `report`（**报表口径，排除结转凭证**）/ `report_design`（**报表模板的结构**：行、列、单元格公式）/ `report_change`（**报表模板的改动回执**）/ `bank_statement_line`（银行侧资金线）/ `account_ledger_line` / `shared_card_ledger_line`（账面侧资金线）/ `fund_line_both`（双侧资金线对照）/ `shared_card_voucher_links`（**共享卡流水与凭证的关联**：人已确认的核对组）/ `proposal`（凭证/账务变更提案与状态）/ `artifact_slice`（大结果切片）/ `batch_query`（批量只读查询）。最关键的区分：`ledger` 与 `report` 两种口径下的损益差额**恰是结转凭证金额** —— agent 把两者当同一个数，就会给出一个自相矛盾的结论。
 
 #### 出参契约：`app/mcp/schemas/` 是唯一来源
 
-工具出参**一律用 Pydantic 模型定义**（`app/mcp/schemas/` 包，按领域拆为 10 个子模块并在 `schemas/__init__.py` 统一导出）。模型同时给三样东西：
+工具出参**一律用 Pydantic 模型定义**（`app/mcp/schemas/` 包，按领域拆为 10 个子模块并在 `schemas/__init__.py` 统一导出）。模型负责两样核心契约（自 2026-11-18 起 `tools/list` 不再发布 `outputSchema`，以压缩首包上下文，但运行时模型校验仍是唯一来源）：
 
-1. **发布出去的 JSON Schema** —— agent 在 `tools/list` 里看到的就是它，写 agent 代码的人靠它知道 `total` 是分页总数还是命中总数、`paid` 与 `accrued_only` 为什么互斥；
-2. **返回时的校验** —— 工具说「我返回的 `amount` 是字符串」，那它就必须是字符串。字段名拼错、类型漂了，在工具内部就现形，不会拖到 agent 那边才炸；
-3. **结构化输出 `structuredContent`** —— 没有出参模型时 SDK 不会把它一起回给客户端，agent 只能去解析那段文本。
+1. **返回时的校验** —— 工具说「我返回的 `amount` 是字符串」，那它就必须是字符串。字段名拼错、类型漂了，在工具内部就现形，不会拖到 agent 那边才炸；
+2. **结构化输出 `structuredContent` 与紧凑渲染基座** —— 运行时出参先经过模型校验，再经 `compact.py` 渲染为紧凑文本（配置允许时可同步保留 `structuredContent`）。
 
 模型化之后还有一处容易踩的坑：**`CallToolResult` 自己也是 Pydantic 模型**。测试助手（或任何调用方）如果要区分「成功出参」与「结构化错误回执」，必须**先判 `CallToolResult` 再判 `BaseModel`** —— 顺序反了，错误回执会被当成普通出参摊成 dict，用例于是读到一堆 `None`。
 
@@ -8410,7 +8409,7 @@ id。撞外键时审计 INSERT 整条写不进去，**最该留痕的失败路�
 
 #### 生产启用状态
 
-生产端点 `https://acct.xins.live/api/mcp` 首次开通时已通过端到端验收：`initialize` → `notifications/initialized`（202）→ `tools/list`（当时为十个工具）→ `list_books` / `list_periods` 真实取数。当前代码注册 22 个工具，不能把首次验收时的数量当成现行工具清单。
+生产端点 `https://acct.xins.live/api/mcp` 首次开通时已通过端到端验收：`initialize` → `notifications/initialized`（202）→ `tools/list`（当时为十个工具）→ `list_books` / `list_periods` 真实取数。当前代码注册 20 个工具（15 只读 + 5 写入），不能把首次验收时的数量当成现行工具清单。
 
 - **后端不用配**：`MCP_ENABLED` 默认 true，迁移 `0034_mcp_token` 已应用。生产 `.env` **后来按需加过三项**（2026-11-15，§11.15）：`MCP_WRITE_PROPOSALS_ENABLED=true`、`MCP_ACCOUNTING_PROPOSALS_ENABLED=true`、`MCP_REVIEW_BASE_URL=https://acct.xins.live`，其余仍走默认。`MCP_ALLOWED_HOSTS` 留空 = 传输层不校验 Host 头（令牌闸门仍在；开这层防护要设 `acct.xins.live,acct.xins.live:*` 并重启 `cwq-api`，配错的表现是请求被挡在传输层 400/421，**不是** 401）。**报表模板的写路径默认也是关的**（`MCP_REPORT_WRITES_ENABLED` 默认 false）—— 要在生产放开，得在 `.env` 里显式写 `MCP_REPORT_WRITES_ENABLED=true` 并重启 `cwq-api`；不写就是只读（工具在清单里，调用会被回一条结构化的 forbidden，一个字都不改）。
 - **nginx 块必须手工同步到宝塔 vhost**：生产站点是宝塔管理的 `/www/server/panel/vhost/nginx/acct.xins.live.conf`，**发布脚本不碰它** —— 仓库里 `deploy/nginx/cwq.conf` 那份是 `/opt/cwq` 布局用的，`deploy/nginx/acct.xins.live.conf` 才是生产形态的模板。同步时**不要照抄 `cwq.conf` 里的 `include /etc/nginx/cwq-include/cwq-rl-api*.conf;`**：那个目录只在 `/opt/cwq` 维护机布局下存在，生产没有，照抄过去 `nginx -t` 直接失败（§11.7.6 同一个坑的另一面）。生产当前生效的是手工插入的同名块，备份在 `acct.xins.live.conf.bak.20261022-093056-pre-mcp`。
@@ -8439,7 +8438,7 @@ id。撞外键时审计 INSERT 整条写不进去，**最该留痕的失败路�
 
 **老客户端怎么办。** 协议层**不静默忽略**这类参数：传 `include_unposted` /
 `posted` / `search_vouchers(status=…)` 一律回 `bad_request`，并给出明确中文
-提示（`server.py::_REMOVED_CALIBER_HINTS`）——「财务口径已统一纳入全部凭证，
+提示（`params.py::_REMOVED_CALIBER_HINTS`）——「财务口径已统一纳入全部凭证，
 不再区分已记账/未记账，请省略该参数」。静默忽略会让调用方以为筛过了，
 拿到的却是另一个口径的数，那是更难查的错。
 
@@ -8534,7 +8533,7 @@ id。撞外键时审计 INSERT 整条写不进去，**最该留痕的失败路�
 
 `get_fund_line` 以 **1002 末级银行账户**为单位，把跨对账单、跨期间的流水按日期、时间和余额链投影成一条连续资金线；它不是第七张业务表，上传、重解析或删除对账单后都会从现有流水实时重算。重复来源只做**可证明的合并**：有流水号时按流水号，没有时只有日期、时间、方向、金额、余额全部一致才合并；拿不准的保留并列入 `issues`。
 
-`rows` 只返回当前页，`summary` 与 `issues` 覆盖整个查询范围。`chain_status=BROKEN` 表示有明确余额断点，`UNVERIFIABLE` 表示缺余额、来源歧义或解析不完整；每条异常都带来源文件、原行号、相关流水行和差额。工具只读银行侧，账面侧继续用 `find_subjects` + `search_vouchers` / `ledger_balance`，不替调用方匹配或修改凭证。
+`rows` 只返回当前页，`summary` 与 `issues` 覆盖整个查询范围。`chain_status=BROKEN` 表示有明确余额断点，`UNVERIFIABLE` 表示缺余额、来源歧义或解析不完整；每条异常都带来源文件、原行号、相关流水行和差额。MCP v2 中 `get_fund_line` 同时统一提供 `side="bank"`（银行侧）、`side="book"`（账面侧）与 `side="both"`（双侧并排对照），但仍不替调用方自动核销或修改凭证。
 
 **「还没有流水」是事实，不是失败。** 共享卡连一条可读流水都没有时（还没上传对账单，或文件没解析出流水行），`get_fund_line` 回的是**空线**（`total=0`、`chain_status=UNVERIFIABLE`、`notes` 里说明「银行侧是空的」），而不是 `is_error=true` —— 与普通账户路径同一个形状。页面那边仍然报错（那是给用户去导入的提示），所以 `service.fund_line` 多了一个 `allow_empty` 岔路，只有 MCP 传。理由很实在：agent 拿到 `is_error` 会把「这张卡还没导入对账单」说成「查询失败」，还拿不到卡名与成员。
 
@@ -8568,7 +8567,7 @@ id。撞外键时审计 INSERT 整条写不进去，**最该留痕的失败路�
 
 ##### 记账进度要能一眼看出来
 
-「这一年的账录到哪一步了」是最关键、也最难自己拼出来的信息。`accounting_context`
+「这一年的账录到哪一步了」是最关键、也最难自己拼出来的信息。`get_book_overview`
 的 `posting_progress` 块给的是**结账与录单进度**：期间总数 / 已结账 / 未结账、
 连续未结账期数与起始期、以及**最后一张凭证的日期与所属期间**
 （`last_voucher_date` / `last_voucher_period`）。「今年每个月卖了多少」答到哪个月，
@@ -8589,10 +8588,10 @@ id。撞外键时审计 INSERT 整条写不进去，**最该留痕的失败路�
 
 ##### 共享卡的 caliber：两侧不可相减
 
-共享卡那组工具（前三个 2.4.0 起）用的是**另外两个 caliber**：`bank_statement_line`
-（银行侧）与 `shared_card_ledger_line`（账面侧），另加 `fund_sources`
-（卡清单）；关联查询是第四个 caliber `shared_card_voucher_links`
-（人已确认的核对组，一组可含多笔流水、多张凭证）。
+共享卡在 MCP v2 中统一收口至 `get_fund_line`（银行侧 `bank_statement_line` /
+账面侧 `shared_card_ledger_line` / 双侧对照 `fund_line_both`）、`get_book_overview`
+的 `fund_sources` 板块，以及关联查询 `get_shared_card_links`（`shared_card_voucher_links`：
+人已确认的核对组，一组可含多笔流水、多张凭证）。
 它们**不是** `ledger` / `report` 那一对 ——
 银行侧是「对账单原件解析出来的流水」，账面侧是「各账套登记科目上的分录」。
 
@@ -8601,24 +8600,24 @@ id。撞外键时审计 INSERT 整条写不进去，**最该留痕的失败路�
 应有余额**。这一条必须写进 `notes[]` —— agent 拿到两个数就想减，减出来的差值会被
 当成「账实不符」报上去。
 
-另有一条也要写进 `notes[]`：**两侧要各调一次，宿主不给候选配对、也不给两侧差额**
-（逐笔比由调用方自己来 —— 2026-11-16 起 MCP 不再暴露候选工具）。
+**`side="both"` 虽可在一次调用中并排返回双侧原始汇总与参考差额，但仍严禁直接作错账结论**
+（逐笔核对仍由调用方结合明细与核对组完成 —— 2026-11-16 起 MCP 不再暴露候选匹配工具）。
 
-前四个工具**只读不落库**；`link_shared_card_vouchers` / `unlink_shared_card_vouchers`
-（2.9.10 起）**直接写/删核对记录**（不是凭证、不动账上的数），默认关、需显式打开。
+只读入口不落库；`manage_shared_card_links(action="link"|"unlink")`
+**直接写/删核对记录**（不是凭证、不动账上的数），默认关、需显式打开。
 
 ##### 提案面：一份提案里可以同时新增、改、删
 
 *（2026-11-30 补）*
 
 `propose_voucher_changes` 原来只认「新增」与「修改」两种动作，且
-`year` / `period_code` 必填其一 —— 一份提案只能落在一个会计年度或
+`year` / `period` 必填其一 —— 一份提案只能落在一个会计年度或
 一个月里。现在三类动作可以在同一份提案里混用，范围也可以不声明：
 
 | 放开的地方 | 口径 |
 | --- | --- |
 | 动作 | 新增 `delete_voucher`（只删未记账凭证，删前先过 `preview_delete_vouchers` 的占用检查） |
-| 范围 | `year` / `period_code` 都可省略：不声明时按每条操作自己的日期（或原凭证所在期）落期，**支持跨年**；声明了仍是范围守卫 |
+| 范围 | `year` / `period` 都可省略：不声明时按每条操作自己的日期（或原凭证所在期）落期，**支持跨年**；声明了仍是范围守卫 |
 | 整理 | `ORGANIZE` 从「一次一份」放开为可覆盖多个期间（每个 `period_code` 只能出现一次） |
 
 **校验不再遇错就停**：批量校验一次性收集全部错误，每条带上「第 N 个动作
@@ -8850,7 +8849,7 @@ agent 一次提交十个动作时，**第一个错就停**意味着它得来回�
   `unpost_vouchers` 解锁），不再是「这笔业务算不算发生」。
 * 老参数**不静默忽略**：传 `include_unposted` / `posted` /
   `search_vouchers(status=…)` 一律回 `bad_request` 并给中文提示
-  （`server.py::_REMOVED_CALIBER_HINTS`）—— 静默忽略会让调用方以为筛过了。
+  （`params.py::_REMOVED_CALIBER_HINTS`）—— 静默忽略会让调用方以为筛过了。
 * `server.INSTRUCTIONS` 同步改写：口径表、回答口径的清单、紧凑响应格式说明
   （`coverage.posting` 一行删掉）、`POSTED` 一词的两义说明。
 * 底层引擎（`LedgerEngine`）与 REST / 界面那一侧**一个字没动** —— 界面报表页、

@@ -52,7 +52,7 @@ AUDITABLE_ARGS = (
     "allow_degraded", "page", "page_size", "limit", "offset", "as_of",
     "lookback_months", "subject_scope", "proposal_id",
     "card_id", "month", "tx_id", "tx_ids", "voucher_id", "voucher_no",
-    "entry_ids", "group_id", "action", "artifact_id", "field",
+    "entry_ids", "group_id", "merge_group_ids", "action", "artifact_id", "field",
 )
 
 #: 入参值的最大长度。超长的一律截断 —— 入参是外部 agent 给的，
@@ -77,8 +77,6 @@ _WRITE_ACTION = {
     "propose_accounting_changes": "mcp.propose",
     "modify_report": "mcp.write",
     "manage_shared_card_links": "mcp.write",
-    "link_shared_card_vouchers": "mcp.write",
-    "unlink_shared_card_vouchers": "mcp.write",
     "update_book_notes": "mcp.write",
 }
 

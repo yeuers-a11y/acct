@@ -1,6 +1,6 @@
 """MCP 提案类工具：把「想改账」交出去 —— 要复核的变成待审提案，免复核的直接落库。
 
-**这一组是 MCP 里唯一会写库的工具**，写的是什么分两种：
+写的是什么分两种：
 
 * **要身份验证的动作**：写的是**提案元数据**（一行提案记录：谁、哪个账套、
   哪一期、想改什么、冻结的预览摘要）；**凭证、分录、编号、占用、余额一个都
@@ -26,19 +26,21 @@
 **本模块刻意不写 ``from __future__ import annotations``**：MCP SDK 解析工具
 注解时用的是装饰器所在模块的全局命名空间，注解一旦变成字符串就解析不到。
 """
+import re
 import secrets
 from typing import Annotated, Any, Optional, Union
 
 from mcp.server.mcpserver import Context
 from pydantic import Field
 
+from app.core.config import settings
 from app.mcp.auth import (require_accounting_propose_capability,
                           require_propose_capability)
+from app.mcp.errors import McpBadRequest, McpForbiddenError
 from app.mcp.schemas import ProposalResult
 from app.mcp.tools.base import (
     BookRef,
     OptionalBookRef,
-    Period,
     add_proposal_tool,
     add_readonly_tool,
     current_tool_context,
@@ -46,6 +48,8 @@ from app.mcp.tools.base import (
     mcp_tool,
     resolve_book,
 )
+
+_PERIOD_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
 
 #: 「动作」的三种取值。**这是提案的载荷取值，不是写函数名** ——
 #: 提案领域层按它区分「新增一张」「修改一张」与「删除一张」。
@@ -77,7 +81,7 @@ def _proposal_api():
     """取提案领域层（``app.accounting.mcp_proposals``）。
 
     **延迟导入**：提案领域层与 MCP 是并行的两块。延迟导入让「领域层还没
-    落地」只影响提案入口，而不是让整个 MCP 服务（连同那 11 个只读工具）
+    落地」只影响提案入口，而不是让整个 MCP 服务（连同只读工具）
     一起起不来。
     """
     from app.accounting import mcp_proposals
@@ -162,7 +166,7 @@ def propose_voucher_changes(
     book: BookRef,
     operations: Annotated[list[dict[str, Any]], Field(
         description=(
-            f"动作列表（最多 500 个）：action 取 {_ACTION_CREATE}/{_ACTION_UPDATE}/{_ACTION_DELETE}；"
+            f"动作列表（1~500 个）：action 取 {_ACTION_CREATE}/{_ACTION_UPDATE}/{_ACTION_DELETE}；"
             "entries 含 {subject_id, direction, amount(两位小数字符串或数字), summary, aux_ref?}；"
             "remark 不给就沿用原值；update/delete 需 voucher_id + expected_version。"
         ),
@@ -171,19 +175,28 @@ def propose_voucher_changes(
     reason: Annotated[str, Field(description="变更依据（1~500 字）", min_length=1, max_length=500)],
     idempotency_key: IdempotencyKey = None,
     year: Annotated[Optional[int], Field(description="可选年度范围守卫", ge=1900, le=9999)] = None,
-    period: Annotated[Optional[str], Field(description="可选单月范围守卫 YYYY-MM", min_length=4, max_length=7)] = None,
+    period: Annotated[Optional[str], Field(description="可选单月范围守卫 YYYY-MM", min_length=7, max_length=7)] = None,
 ) -> ProposalResult:
     tc = current_tool_context(ctx)
+    if settings.mcp_proposals_kill_switch:
+        raise McpForbiddenError("MCP 受控写入已被紧急关闭")
+    if not settings.mcp_write_proposals_enabled:
+        raise McpForbiddenError("MCP 受控写入功能已关闭")
+    require_propose_capability(tc.db, tc.principal)
+    if not operations:
+        raise McpBadRequest("operations 至少包含 1 个动作")
+    if period is not None and not _PERIOD_RE.match(period.strip()):
+        raise McpBadRequest("period 必须是 YYYY-MM（如 2026-08）")
     resolved_book = resolve_book(tc, book)
     book_id = resolved_book.id
-    require_propose_capability(tc.db, tc.principal)
+    tc.release_db()
     api = _proposal_api()
     key = (str(idempotency_key) if idempotency_key is not None
            else f"auto-{secrets.token_urlsafe(12)}")
     payload = api.ProposalIn(
         book_id=book_id,
         year=year,
-        period_code=period,
+        period_code=(period.strip() if period is not None else None),
         idempotency_key=key,
         reason=reason,
         operations=operations,
@@ -205,10 +218,12 @@ def get_change_proposal(
     tc = current_tool_context(ctx)
     api = _proposal_api()
     if proposal_id:
+        tc.release_db()
         proposal = api.read_proposal(tc.principal, proposal_id)
         return envelope(ProposalResult, caliber="proposal",
                         notes=_notes_for(proposal), proposal=proposal)
     book_id = resolve_book(tc, book).id if book is not None else None
+    tc.release_db()
     items = api.list_my_proposals(
         tc.principal, book_id=book_id, status=status, limit=limit)
     tc.count(len(items))
@@ -288,9 +303,14 @@ def propose_accounting_changes(
     idempotency_key: IdempotencyKey = None,
 ) -> ProposalResult:
     tc = current_tool_context(ctx)
+    if settings.mcp_proposals_kill_switch:
+        raise McpForbiddenError("MCP 受控写入已被紧急关闭")
+    if not settings.mcp_accounting_proposals_enabled:
+        raise McpForbiddenError("MCP 账务变更提案功能已关闭")
+    require_accounting_propose_capability(tc.db, tc.principal)
     resolved_book = resolve_book(tc, book)
     book_id = resolved_book.id
-    require_accounting_propose_capability(tc.db, tc.principal)
+    tc.release_db()
     api = _accounting_api()
     key = (str(idempotency_key) if idempotency_key is not None
            else f"auto-{secrets.token_urlsafe(12)}")
@@ -311,11 +331,15 @@ def register(server) -> None:
 
     **说明文字一律取函数 docstring**（装饰器上的常量）—— 不在这里另写一份。
     """
-    for fn, title in (
-        (propose_voucher_changes, "提交凭证修改提案"),
-        (propose_accounting_changes, "提交账务变更"),
-    ):
-        add_proposal_tool(server, fn, name=fn.__name__, title=title)
+    add_proposal_tool(
+        server, propose_voucher_changes,
+        name=propose_voucher_changes.__name__, title="提交凭证修改提案",
+    )
+    add_proposal_tool(
+        server, propose_accounting_changes,
+        name=propose_accounting_changes.__name__, title="提交账务变更",
+        destructive=True,
+    )
     # 查提案是纯读（只读提案行、按本人收敛），按只读注解注册。
     add_readonly_tool(server, get_change_proposal,
                       name=get_change_proposal.__name__, title="查提案状态")

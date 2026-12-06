@@ -378,7 +378,7 @@ def test_大结果截断时periods也能一起裁剪(tmp_path, monkeypatch):
     """periods 已模型化为 LedgerPeriodRow，触发 artifact 阈值时会与 rows 同步裁剪。"""
     from app.core.config import settings
     from app.mcp import artifacts
-    from app.mcp.schemas import AccountLedgerLineResult, LedgerPeriodRow, SubjectRow
+    from app.mcp.schemas import LedgerDetailResult, LedgerPeriodRow, SubjectRow
     from tests.mcp_helpers import make_ctx
 
     monkeypatch.setattr(settings, "mcp_artifact_dir", str(tmp_path))
@@ -386,10 +386,10 @@ def test_大结果截断时periods也能一起裁剪(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "mcp_artifact_preview_rows", 3)
     monkeypatch.setattr(settings, "mcp_review_base_url", "https://acct.example.test")
 
-    res = AccountLedgerLineResult(
-        caliber="account_ledger_line",
+    res = LedgerDetailResult(
+        caliber="ledger_detail",
+        mode="account",
         book_id=1,
-        book_name="测试账套",
         subject=SubjectRow(
             id=1, code="2202", name="应付账款",
             category="LIABILITY", category_name="负债",

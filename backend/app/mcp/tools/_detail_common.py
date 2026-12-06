@@ -128,10 +128,16 @@ def _leaf_ids(db, book_id: int, year: int, subject_ids: Iterable[int]) -> list[i
 def _codes_with_descendants(
     subjects: Iterable[Subject], roots: Iterable[Subject]
 ) -> set[str]:
-    by_parent: dict[int, list[Subject]] = {}
-    for subject in subjects:
+    all_subs = list(subjects)
+    by_parent_id: dict[int, list[Subject]] = {}
+    by_id: dict[int, Subject] = {int(s.id): s for s in all_subs}
+    by_parent_code: dict[str, list[str]] = {}
+    for subject in all_subs:
         if subject.parent_id is not None:
-            by_parent.setdefault(subject.parent_id, []).append(subject)
+            by_parent_id.setdefault(int(subject.parent_id), []).append(subject)
+            parent = by_id.get(int(subject.parent_id))
+            if parent is not None and parent.code:
+                by_parent_code.setdefault(parent.code, []).append(subject.code)
     out: set[str] = set()
     for root in roots:
         stack = [root]
@@ -142,7 +148,14 @@ def _codes_with_descendants(
                 continue
             seen.add(current.id)
             out.add(current.code)
-            stack.extend(by_parent.get(current.id, []))
+            stack.extend(by_parent_id.get(int(current.id), []))
+    code_stack = list(out)
+    while code_stack:
+        code = code_stack.pop()
+        for child_code in by_parent_code.get(code, ()):
+            if child_code not in out:
+                out.add(child_code)
+                code_stack.append(child_code)
     return out
 
 

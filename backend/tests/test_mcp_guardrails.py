@@ -12,23 +12,21 @@
   写路径（用户 2026-11-19 定的）。它必须走服务层那一份实现（校验、审计
   快照、公式引用改写都只一份），不许自己另写一遍。
 
-**MCP 工具分类（共 21 个）**：
+**MCP 工具分类（共 20 个）**：
 
-* **查询工具（14 个）**：只读、幂等；
+* **查询与只读工具（15 个）**：只读、幂等；
 * **提案与回执工具（3 个）**：凭证提案写待审元数据；账务动作按服务端密码策略，
-  可能直接执行，也可能生成待审提案；提案回执工具只查状态。它们统一使用
-  ``read_only_hint=False`` 注解，不能据此推断每次调用都会改业务数据；
+  可能直接执行破坏性/状态变更动作，也可能生成待审提案（故 ``propose_accounting_changes``
+  标 ``destructive_hint=True``）；提案回执工具只查状态；
 * **报表模板工具（2 个）**：``get_report_design`` 只读结构；``modify_report``
   **直接改业务数据**，注解标成「非只读 + 破坏性 + 不幂等」；
-* **共享卡对账关联工具（2 个）**：``link_shared_card_vouchers`` 建立、
-  ``unlink_shared_card_vouchers`` 撤销，写/删的都是**核对记录**（插件的核对组），
-  不改凭证、不动账上的数，注解同样是「非只读」。
-  它写的是插件自己的表，因此业务表计数快照里看不到变化 —— 拦住它的是它自己
-  的全局开关与插件侧那一套校验。
+* **共享卡对账关联工具（1 个）**：``manage_shared_card_links``（``action="link"|"unlink"``），
+  写/删核对记录，不动凭证与账面数字；
+* **账套口径备忘工具（1 个）**：``update_book_notes`` 写 ``book.accounting_notes`` 元数据。
 
 四种形态的断言仍然保留：
 
-1. **白名单**：工具清单**恰好**是当前定义的 21 个 —— 多一个少一个都红。
+1. **白名单**：工具清单**恰好**是当前定义的 20 个 —— 多一个少一个都红。
    「少一个」也是错：有人悄悄删掉一个工具，agent 的能力就无声地变了。
 2. **词汇**：**除写工具白名单外**，工具名里不出现业务写入动词。
 3. **行为**：调用前后对业务表做计数快照，**一个数都不许变**。
@@ -159,8 +157,8 @@ def _registered_tool_names() -> set[str]:
 
 # --------------------------------------------------------------------- ① 白名单
 
-def test_工具清单恰好是计划定的那二十一个():
-    """工具清单**恰好**等于 14 个查询 + 3 个提案 + 2 个报表 + 2 个对账关联。
+def test_工具清单恰好是计划定的那二十个():
+    """工具清单**恰好**等于 15 只读 + 5 写入 = 20 个。
 
     多一个 = 有人加了能力（哪怕是只读的，也要走计划评审）；
     少一个 = 有人悄悄删了能力（agent 的能力就无声地变了）。
@@ -171,12 +169,10 @@ def test_工具清单恰好是计划定的那二十一个():
 def test_工具按分类标注读写属性():
     """**只读的标只读，落库的别谎标只读，破坏性的别瞒着。**
 
-    * ``propose_voucher_changes`` 写一行提案记录 —— 它标 ``read_only_hint=True``
-      的话，客户端不会弹写操作确认，那是**骗客户端**。反过来，把查询工具标成
-      非只读也是错的（会让每一次查询都多一次确认）；
-    * ``modify_report`` **直接改业务数据**（报表模板），而且能删行、删列、
-      删整张模板 —— ``destructive_hint`` 必须是 True，客户端据此提示用户；
-    * 它**不幂等**：同一份动作提交两遍，删行就是删两行。
+    * ``propose_voucher_changes`` 写一行提案记录 —— ``read_only_hint=False``；
+    * ``propose_accounting_changes`` 可免密直接删科目/记账/结账 —— ``destructive_hint=True``；
+    * ``modify_report`` / ``manage_shared_card_links`` / ``update_book_notes`` 直接改数据 ——
+      ``read_only_hint=False, destructive_hint=True, idempotent_hint=False``。
     """
     import asyncio
 
@@ -189,13 +185,13 @@ def test_工具按分类标注读写属性():
         assert tool.annotations.read_only_hint is read_only, (
             f"{name} 的 read_only_hint 应当是 {read_only}"
             f"（查询工具只读，写工具落库）")
-        destructive = name in WRITE_TOOLS
+        destructive = (name in WRITE_TOOLS) or (name == "propose_accounting_changes")
         assert tool.annotations.destructive_hint is destructive, (
             f"{name} 的 destructive_hint 应当是 {destructive}")
         idempotent = name not in WRITE_TOOLS
         assert tool.annotations.idempotent_hint is idempotent, (
             f"{name} 的 idempotent_hint 应当是 {idempotent}"
-            f"（modify_report 同一份动作提交两遍就是改两遍）")
+            f"（直接写工具同一份动作提交两遍就是改两遍）")
 
 
 def test_MCP端点真的挂上了():
@@ -238,9 +234,7 @@ def test_除白名单外没有写工具():
     """工具名里不出现**业务写入**动词 —— **写工具白名单除外**。
 
     白名单里有三个：``modify_report``（改报表模板）、
-    ``link_shared_card_vouchers``（写核对记录）与 ``unlink_shared_card_vouchers``
-    （撤核对记录）。名字里看不出来就弹错了 ——
-    客户端据此决定要不要弹写操作确认。
+    ``manage_shared_card_links``（建/撤核对记录）与 ``update_book_notes``（维护账套口径备忘）。
     """
     for name in _registered_tool_names():
         if name in WRITE_TOOLS:
@@ -251,6 +245,86 @@ def test_除白名单外没有写工具():
 
 
 # --------------------------------------------------------------------- ③ 行为
+
+def test_MCP调用不产生任何业务表写入(client, auth, admin_user, book, db, monkeypatch):
+    """调用只读工具与被开关拦截的写工具后，业务表行数保持完全不变。"""
+    from app.core.config import settings
+    from tests.test_mcp_auth import issue, mcp_post
+
+    monkeypatch.setattr(settings, "mcp_report_writes_enabled", False)
+    monkeypatch.setattr(settings, "mcp_sharedcard_writes_enabled", False)
+    monkeypatch.setattr(settings, "mcp_write_proposals_enabled", False)
+    monkeypatch.setattr(settings, "mcp_accounting_proposals_enabled", False)
+
+    token = issue(client, auth, admin_user.id)
+
+    def counts() -> dict:
+        with SessionLocal() as s:
+            tpl_ids = select(ReportTemplate.id).where(
+                ReportTemplate.book_id == book.id)
+            return {
+                "voucher": s.scalar(select(func.count()).select_from(Voucher)
+                                    .where(Voucher.book_id == book.id)) or 0,
+                "entry": s.scalar(select(func.count()).select_from(Entry)
+                                  .where(Entry.book_id == book.id)) or 0,
+                "subject": s.scalar(select(func.count()).select_from(Subject)
+                                    .where(Subject.book_id == book.id)) or 0,
+                "period": s.scalar(select(func.count()).select_from(Period)
+                                   .where(Period.book_id == book.id)) or 0,
+                "report_template": s.scalar(
+                    select(func.count()).select_from(ReportTemplate)
+                    .where(ReportTemplate.book_id == book.id)) or 0,
+                "report_row": s.scalar(
+                    select(func.count()).select_from(ReportRow)
+                    .where(ReportRow.template_id.in_(tpl_ids))) or 0,
+                "report_col": s.scalar(
+                    select(func.count()).select_from(ReportCol)
+                    .where(ReportCol.template_id.in_(tpl_ids))) or 0,
+                "report_cell": s.scalar(
+                    select(func.count()).select_from(ReportCell)
+                    .where(ReportCell.template_id.in_(tpl_ids))) or 0,
+            }
+
+    before = counts()
+
+    calls = [
+        ("tools/list", {}),
+        ("tools/call", {"name": "list_books", "arguments": {}}),
+        ("tools/call", {"name": "get_book_overview", "arguments": {"book": book.id}}),
+        ("tools/call", {"name": "find_subjects", "arguments": {"book": book.id, "keyword": "费"}}),
+        ("tools/call", {"name": "search_vouchers", "arguments": {"book": book.id}}),
+        ("tools/call", {"name": "ledger_balance", "arguments": {"book": book.id, "period": "2026-01"}}),
+        ("tools/call", {"name": "query_ledger_detail", "arguments": {"book": book.id, "code_prefix": "5602", "period": "2026-01"}}),
+        ("tools/call", {"name": "get_fund_line", "arguments": {"book": book.id, "subject_code": "1002"}}),
+        ("tools/call", {"name": "get_shared_card_links", "arguments": {"card_id": 999999}}),
+        ("tools/call", {"name": "income_expense_trend", "arguments": {"book": book.id, "year": 2026}}),
+        ("tools/call", {"name": "render_report", "arguments": {"book": book.id, "template_code": "INCOME_SHEET", "period": "2026-01"}}),
+        ("tools/call", {"name": "get_report_design", "arguments": {"book": book.id, "template_code": "BALANCE_SHEET"}}),
+        ("tools/call", {"name": "get_change_proposal", "arguments": {"proposal_id": "not-a-real-proposal"}}),
+        ("tools/call", {"name": "batch_query", "arguments": {"calls": [{"tool": "list_books", "arguments": {}}]}}),
+        ("tools/call", {"name": "propose_voucher_changes",
+                        "arguments": {"book": book.id, "period": "2026-01",
+                                      "idempotency_key": "guardrail-1",
+                                      "operations": [{"action": "delete_voucher", "voucher_id": 1, "expected_version": "x"}],
+                                      "reason": "护栏用例"}}),
+        ("tools/call", {"name": "propose_accounting_changes",
+                        "arguments": {"book": book.id,
+                                      "idempotency_key": "guardrail-2",
+                                      "operations": [{"action": "close_period", "period_code": "2026-01"}],
+                                      "reason": "护栏用例"}}),
+        ("tools/call", {"name": "modify_report",
+                        "arguments": {"book": book.id,
+                                      "operations": [{"action": "update_row", "template_code": "BALANCE_SHEET",
+                                                      "row_no": 1, "label": "护栏用例"}],
+                                      "reason": "护栏用例"}}),
+        ("tools/call", {"name": "manage_shared_card_links",
+                        "arguments": {"card_id": 1, "action": "unlink", "group_id": 1}}),
+    ]
+    for i, (method, params) in enumerate(calls):
+        mcp_post(client, token, method, params, request_id=i + 1)
+
+    after = counts()
+    assert after == before, f"MCP 调用前后业务表行数变了：{before} → {after}"
 
 def test_MCP调用不写凭证(client, auth, admin_user, book, db, make_voucher):
     """更具体的一条：调用**明细类**工具后，凭证与分录的**内容**也不许变。

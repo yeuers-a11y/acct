@@ -203,8 +203,10 @@ def _resolve_fund_target(
     subject_code: Optional[str],
     card_id: Optional[int],
     period: Optional[str],
+    from_date: Optional[str] = None,
+    to_date: Optional[str] = None,
 ) -> tuple[str, dict[str, Any]]:
-    """解析资金线目标，返回 ``('SHARED_CARD', {'card_id': ...})`` 或 ``('ACCOUNT', {'book': ..., 'subject_id': ...})``。"""
+    """解析资金线目标，返回 ``('SHARED_CARD', {'card_id': ...})`` 或 ``('ACCOUNT', {'book': ..., 'subject_id': ..., 'subject_code': ...})``。"""
     if card_id is not None:
         return "SHARED_CARD", {"card_id": int(card_id)}
 
@@ -223,7 +225,9 @@ def _resolve_fund_target(
             except ValueError as exc:
                 raise McpBadRequest("source 无效（期望 account:<book_id>:<subject_id>）") from exc
             book_obj = require_book(tc, bid)
-            return "ACCOUNT", {"book": book_obj, "subject_id": sid}
+            subj = tc.db.get(Subject, sid)
+            s_code = subj.code if (subj is not None and int(subj.book_id) == int(book_obj.id)) else None
+            return "ACCOUNT", {"book": book_obj, "subject_id": sid, "subject_code": s_code}
         raise McpBadRequest("source 须为 account:<book_id>:<subject_id> 或 shared_card:<card_id>")
 
     if book is not None and subject_code and str(subject_code).strip():
@@ -232,7 +236,15 @@ def _resolve_fund_target(
         target_year = None
         if period:
             target_year, _ = _validate_period_str(period)
-        else:
+        elif from_date or to_date:
+            try:
+                d_start, d_end = fundline.parse_date_range(from_date, to_date)
+            except ValueError as exc:
+                raise McpBadRequest(str(exc)) from exc
+            anchor = d_end or d_start
+            if anchor is not None:
+                target_year = anchor.year
+        if target_year is None:
             cur = current_period(tc.db, book_obj.id)
             target_year = cur.year if cur is not None else int(book_obj.start_year)
         subj = tc.db.scalar(
@@ -251,7 +263,7 @@ def _resolve_fund_target(
             )
         if subj is None:
             raise McpNotFoundError(f"账套「{book_obj.name}」中未找到科目编码 {code}")
-        return "ACCOUNT", {"book": book_obj, "subject_id": int(subj.id)}
+        return "ACCOUNT", {"book": book_obj, "subject_id": int(subj.id), "subject_code": subj.code}
 
     raise McpBadRequest(
         "请指定资金源：传 source（如 'account:31:45811' / 'shared_card:3'）、"
@@ -328,6 +340,8 @@ def _run_shared_card_bank(
         notes.append(f"format=tsv：数据在 table（列 {','.join(_fund_line_columns(fields))}），rows 为空。")
         rows = []
 
+    income_str = totals.get("income") or "0.00"
+    expense_str = totals.get("expense") or "0.00"
     return {
         "source_id": f"shared_card:{card_id}",
         "kind": "SHARED_CARD",
@@ -344,11 +358,11 @@ def _run_shared_card_bank(
             "raw_row_count": int(totals.get("raw_row_count") or total),
             "merged_source_count": int(totals.get("merged_source_count") or 0),
             "statement_count": int(totals.get("statement_count") or 0),
-            "income_total": totals.get("income") or "0.00",
-            "expense_total": totals.get("expense") or "0.00",
-            "net_change": money_str(money_value(totals.get("income")) - money_value(totals.get("expense"))),
-            "opening_balance": totals.get("opening"),
-            "closing_balance": totals.get("closing"),
+            "income_total": income_str,
+            "expense_total": expense_str,
+            "net_change": money_str(money_value(income_str) - money_value(expense_str)),
+            "opening_balance": (totals.get("opening") or None),
+            "closing_balance": (totals.get("closing") or None),
             "chain_status": chain_status,
             "issue_count": issue_total,
             "broken_count": broken_count,
@@ -496,12 +510,22 @@ def _run_account_bank(
     }
 
 
-def _build_comparison(bank_summary: Optional[dict], book_summary: Optional[dict], bank_available: bool) -> dict[str, Any]:
-    bank_closing = (bank_summary or {}).get("closing_balance") if bank_available else None
-    book_closing = (book_summary or {}).get("closing")
+def _build_comparison(
+    bank_summary: Optional[dict],
+    book_summary: Optional[dict],
+    bank_available: bool,
+    *,
+    skip_diff: bool = False,
+) -> dict[str, Any]:
+    raw_bank_closing = (bank_summary or {}).get("closing_balance") if bank_available else None
+    bank_closing = raw_bank_closing if raw_bank_closing not in (None, "") else None
+    raw_book_closing = (book_summary or {}).get("closing")
+    book_closing = raw_book_closing if raw_book_closing not in (None, "") else None
     diff = None
-    if bank_closing is not None and book_closing is not None:
+    if not skip_diff and bank_closing is not None and book_closing is not None:
         diff = money_str(money_value(book_closing) - money_value(bank_closing))
+    raw_inflow = (bank_summary or {}).get("income_total") if bank_available else None
+    raw_outflow = (bank_summary or {}).get("expense_total") if bank_available else None
     return {
         "bank_available": bank_available,
         "bank_closing": bank_closing,
@@ -509,8 +533,8 @@ def _build_comparison(bank_summary: Optional[dict], book_summary: Optional[dict]
         "book_closing_abs": (book_summary or {}).get("closing_abs"),
         "book_side": (book_summary or {}).get("side"),
         "closing_diff_book_minus_bank": diff,
-        "bank_inflow": (bank_summary or {}).get("income_total") if bank_available else None,
-        "bank_outflow": (bank_summary or {}).get("expense_total") if bank_available else None,
+        "bank_inflow": raw_inflow if raw_inflow not in (None, "") else None,
+        "bank_outflow": raw_outflow if raw_outflow not in (None, "") else None,
         "book_debit": (book_summary or {}).get("debit"),
         "book_credit": (book_summary or {}).get("credit"),
         "bank_tx_count": int((bank_summary or {}).get("transaction_count") or 0) if bank_available else 0,
@@ -599,12 +623,14 @@ def get_fund_line(
 
     tc = current_tool_context(ctx)
     kind, target = _resolve_fund_target(
-        tc, source=source, book=book, subject_code=subject_code, card_id=card_id, period=period,
+        tc, source=source, book=book, subject_code=subject_code, card_id=card_id,
+        period=period, from_date=from_date, to_date=to_date,
     )
 
     # 检查普通账户是否登记在共享卡上 → 自动改道至共享卡
     ignored_params: list[str] = []
     redirected = False
+    redirected_card_name: Optional[str] = None
     if kind == "ACCOUNT":
         card = _shared_card_of_subject(tc, target["book"].id, target["subject_id"])
         if card is not None:
@@ -612,6 +638,7 @@ def get_fund_line(
                 raise McpBadRequest("该科目属于共享卡，整张卡不支持 row_status 筛选，请省略该参数。")
             ignored_params = [n for n, g in (("from_date", from_date), ("to_date", to_date)) if g]
             redirected = True
+            redirected_card_name = str(card.get("name") or card["id"])
             kind = "SHARED_CARD"
             target = {"card_id": int(card["id"])}
 
@@ -640,23 +667,61 @@ def get_fund_line(
         if side_mode in ("book", "both"):
             from app.mcp.tools.sharedcard import run_shared_card_ledger_line
 
+            if side_mode == "book" and (redirected or ignored_params):
+                extra = f"，以下参数没有用上（已忽略）：{', '.join(ignored_params)}" if ignored_params else ""
+                notes.append(
+                    f"该科目属于共享卡「{redirected_card_name or cid}」，已自动按整张共享卡口径查询{extra}。"
+                )
+
             book_data = run_shared_card_ledger_line(
                 tc, cid, book_id=member_book_id, period=period,
                 reconciled=reconciled, direction=want_book_dir,
+                keyword=keyword, order=order,
                 periods_mode=periods_mode, page=page, page_size=page_size,
             )
             notes.extend(book_data["notes"])
 
         comparison = None
         if side_mode == "both" and bank_data and book_data:
-            comparison = _build_comparison(bank_data["summary"], book_data["summary"], bank_data["bank_available"])
-            notes.append("双侧对比口径提醒：账面侧为各成员登记科目合计（可能含非本卡业务），差额仅为待查线索，不等于错账。")
+            comparison = _build_comparison(
+                bank_data["summary"],
+                book_data["summary"],
+                bank_data["bank_available"],
+                skip_diff=(member_book_id is not None),
+            )
+            if member_book_id is not None:
+                notes.append(
+                    "双侧对比口径提醒：账面侧仅筛选单个成员账套，银行侧仍为整张共享卡，"
+                    "两侧范围不对等，未直接计算 closing_diff_book_minus_bank。"
+                )
+            else:
+                notes.append("双侧对比口径提醒：账面侧为各成员登记科目合计（可能含非本卡业务），差额仅为待查线索，不等于错账。")
 
         primary_total = (bank_data["total"] if bank_data else 0) if side_mode != "book" else (book_data["total"] if book_data else 0)
         primary_page = (bank_data["page"] if bank_data else book_data["page"])
         primary_size = (bank_data["page_size"] if bank_data else book_data["page_size"])
         primary_ret = (bank_data["returned"] if bank_data else len(book_data["rows"]))
         tc.count(primary_total)
+        primary_paging = paging_block(
+            page=primary_page, requested=page_size, effective=primary_size,
+            returned=primary_ret, total=primary_total,
+        )
+        book_total = book_data["total"] if (side_mode == "both" and book_data is not None) else None
+        book_paging = (
+            paging_block(
+                page=book_data["page"],
+                requested=page_size,
+                effective=book_data["page_size"],
+                returned=len(book_data["rows"]),
+                total=book_data["total"],
+            )
+            if (side_mode == "both" and book_data is not None)
+            else None
+        )
+        if book_paging and book_paging["has_more"] and not primary_paging["has_more"]:
+            notes.append(
+                f"账面侧 book_rows 共 {book_total} 条，本页仅返回前 {len(book_data['rows'])} 条；请翻页（page={book_data['page'] + 1}）查看剩余账面分录。"
+            )
 
         card_meta = (bank_data or book_data)["card"]
         members = (bank_data or book_data)["members"]
@@ -684,20 +749,26 @@ def get_fund_line(
             book_periods=(book_data or {}).get("periods", []),
             book_rows=(book_data or {}).get("rows", []),
             book_issues=(book_data or {}).get("issues", []),
+            book_total=book_total,
+            book_paging=book_paging,
             comparison=comparison,
             table=(bank_data or {}).get("table"),
             total=primary_total,
             page=primary_page,
             page_size=primary_size,
-            paging=paging_block(
-                page=primary_page, requested=page_size, effective=primary_size,
-                returned=primary_ret, total=primary_total,
-            ),
+            paging=primary_paging,
         )
 
     # 普通账户路径（ACCOUNT）
     book_obj = target["book"]
     subject_id = target["subject_id"]
+    target_subject_code = target.get("subject_code")
+    if from_date or to_date:
+        try:
+            fundline.parse_date_range(from_date, to_date)
+        except ValueError as exc:
+            raise McpBadRequest(str(exc)) from exc
+
     bank_data = None
     book_data = None
     notes = []
@@ -723,12 +794,18 @@ def get_fund_line(
                 inferred_period = to_date[:7]
             if from_date and len(from_date) >= 7:
                 inferred_from_period = from_date[:7]
+        ledger_subj_kwargs: dict[str, Any] = (
+            {"subject_code": target_subject_code}
+            if target_subject_code
+            else {"subject_id": subject_id}
+        )
         book_data = run_account_ledger(
             tc, book_obj,
-            subject_id=subject_id,
+            **ledger_subj_kwargs,
             period=inferred_period,
             from_period=inferred_from_period,
             keyword=keyword,
+            direction=want_book_dir,
             periods_mode=periods_mode,
             format=(fmt if side_mode == "book" else "json"),
             fields=(fields if side_mode == "book" else None),
@@ -739,6 +816,24 @@ def get_fund_line(
     comparison = None
     if side_mode == "both" and bank_data and book_data:
         comparison = _build_comparison(bank_data["summary"], book_data["summary"], bank_data["bank_available"])
+        if period is None and not from_date and not to_date:
+            notes.append(
+                f"双侧对比口径提醒：未指定期间/日期时，银行侧覆盖全部已导入对账单，账面侧默认仅查当前期间（{book_data.get('period') or ''}），"
+                "两侧时间范围不同，closing_diff_book_minus_bank 仅供参考。"
+            )
+        elif from_date or to_date:
+            is_partial = False
+            if from_date:
+                is_partial = is_partial or not from_date.strip().endswith("-01")
+            if to_date:
+                ty, tm = _validate_period_str(to_date.strip()[:7])
+                eom = f"{ty:04d}-{tm:02d}-{monthrange(ty, tm)[1]:02d}"
+                is_partial = is_partial or (to_date.strip() != eom)
+            if is_partial:
+                notes.append(
+                    "双侧对比口径提醒：银行侧按精确起止日期筛选，账面侧按完整会计期间汇总，"
+                    "两侧时间截止点不同，closing_diff_book_minus_bank 仅供参考。"
+                )
         notes.append("双侧对比口径提醒：closing_diff_book_minus_bank 仅是待查线索（可能来自未入账流水或时间性差异），需逐笔核对。")
 
     primary_total = (bank_data["total"] if bank_data else 0) if side_mode != "book" else (book_data["total"] if book_data else 0)
@@ -746,6 +841,26 @@ def get_fund_line(
     primary_size = (bank_data["page_size"] if bank_data else book_data["page_size"])
     primary_ret = (bank_data["returned"] if bank_data else book_data["paging"]["returned"])
     tc.count(primary_total)
+    primary_paging = paging_block(
+        page=primary_page, requested=page_size, effective=primary_size,
+        returned=primary_ret, total=primary_total,
+    )
+    book_total = book_data["total"] if (side_mode == "both" and book_data is not None) else None
+    book_paging = (
+        paging_block(
+            page=book_data["page"],
+            requested=page_size,
+            effective=book_data["page_size"],
+            returned=len(book_data["rows"]),
+            total=book_data["total"],
+        )
+        if (side_mode == "both" and book_data is not None)
+        else None
+    )
+    if book_paging and book_paging["has_more"] and not primary_paging["has_more"]:
+        notes.append(
+            f"账面侧 book_rows 共 {book_total} 条，本页仅返回前 {len(book_data['rows'])} 条；请翻页（page={book_data['page'] + 1}）查看剩余账面分录。"
+        )
 
     return envelope(
         UnifiedFundLineResult,
@@ -769,15 +884,14 @@ def get_fund_line(
         book_summary=(book_data or {}).get("summary"),
         book_periods=(book_data or {}).get("periods", []),
         book_rows=(book_data or {}).get("rows", []),
+        book_total=book_total,
+        book_paging=book_paging,
         comparison=comparison,
         table=(bank_data["table"] if bank_data else (book_data or {}).get("table")),
         total=primary_total,
         page=primary_page,
         page_size=primary_size,
-        paging=paging_block(
-            page=primary_page, requested=page_size, effective=primary_size,
-            returned=primary_ret, total=primary_total,
-        ),
+        paging=primary_paging,
         coverage=(book_data or {}).get("coverage"),
     )
 

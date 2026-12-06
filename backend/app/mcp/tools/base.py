@@ -115,6 +115,14 @@ PROPOSAL_ANNOTATIONS = ToolAnnotations(
     open_world_hint=False,
 )
 
+#: **可免密直接执行破坏性/状态变更动作**的账务提案工具注解（如删科目、记账、结账）。
+ACCOUNTING_PROPOSAL_ANNOTATIONS = ToolAnnotations(
+    read_only_hint=False,
+    destructive_hint=True,
+    idempotent_hint=True,
+    open_world_hint=False,
+)
+
 #: **直接写业务数据**的工具的注解（报表模板改动，2026-11-19）。
 #:
 #: * ``read_only_hint=False`` —— 它确实写库，标只读是骗客户端；
@@ -174,14 +182,15 @@ def add_readonly_tool(server, fn, *, name: str, title: str,
 
 
 def add_proposal_tool(server, fn, *, name: str, title: str,
-                      description: Optional[str] = None) -> None:
-    """注册一个**提案类**工具（落库的是提案元数据，不是业务数据）。
+                      description: Optional[str] = None,
+                      destructive: bool = False) -> None:
+    """注册一个**提案类**工具（落库的是提案元数据，或按策略直接执行账务动作）。
 
     与 :func:`add_readonly_tool` **只有一处不同**：注解不是只读。说明的
     同源校验是同一套（见那个函数的说明）。
     """
     _register_tool(server, fn, name=name, title=title, description=description,
-                   annotations=PROPOSAL_ANNOTATIONS)
+                   annotations=(ACCOUNTING_PROPOSAL_ANNOTATIONS if destructive else PROPOSAL_ANNOTATIONS))
 
 
 def add_write_tool(server, fn, *, name: str, title: str,
@@ -442,7 +451,7 @@ def resolve_book_with_link(tc: ToolContext, book: Union[int, str], *, include_ar
         tc.args.setdefault("book_id", int(resolved.id))
         return resolved, link
     raw = str(book or "").strip()
-    if raw.isdigit():
+    if raw.isascii() and raw.isdigit():
         resolved, link = require_book_with_link(tc, int(raw))
         tc.args.setdefault("book_id", int(resolved.id))
         return resolved, link
@@ -622,11 +631,12 @@ def mcp_tool(*, name: str, description: str = ""):
             tc = None
             try:
                 with tool_context(ctx, tool_name=name, args=_call_args(kwargs)) as tc:
+                    prev_tc = getattr(_state, "tc", None)
                     _state.tc = tc
                     try:
                         result = fn(*args, **kwargs)
                     finally:
-                        _state.tc = None
+                        _state.tc = prev_tc
                     if tc.result_count is None:
                         tc.result_count = _count_of(result)
                     # maybe_spill 是纯内存序列化 + 磁盘 I/O，提前归还 DB 连接避免占用小连接池。
@@ -673,6 +683,7 @@ def _call_args(kwargs: dict) -> dict:
 
 
 __all__ = [
+    "ACCOUNTING_PROPOSAL_ANNOTATIONS",
     "AGENT_ANSWER_GUIDE",
     "BookId", "BookRef", "BookRefs", "DateStr", "FromPeriod", "LooseText",
     "ModelT", "OptionalBookRef",

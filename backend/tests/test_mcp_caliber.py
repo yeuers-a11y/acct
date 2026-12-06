@@ -348,6 +348,7 @@ def test_工具清单的字段说明与只读注解完整():
 
     proposal_tools = {"propose_voucher_changes", "propose_accounting_changes"}
     write_tools = {"modify_report", "manage_shared_card_links", "update_book_notes"}
+    destructive_tools = write_tools | {"propose_accounting_changes"}
     tools = asyncio.run(mcp_server.list_tools())
     for tool in tools:
         assert tool.title, f"{tool.name} 没有 title"
@@ -358,8 +359,8 @@ def test_工具清单的字段说明与只读注解完整():
         assert tool.annotations.read_only_hint is (
             tool.name not in proposal_tools | write_tools), (
             f"{tool.name} 的 read_only_hint 标错了（提案与报表工具落库、查询工具只读）")
-        assert tool.annotations.destructive_hint is (tool.name in write_tools), (
-            f"{tool.name} 的 destructive_hint 标错了（modify_report 能删行删列删模板）")
+        assert tool.annotations.destructive_hint is (tool.name in destructive_tools), (
+            f"{tool.name} 的 destructive_hint 标错了（write_tools 与含直写路径的 propose_accounting_changes 应为 True）")
         assert tool.annotations.idempotent_hint is (tool.name not in write_tools), (
             f"{tool.name} 的 idempotent_hint 标错了（modify_report 同一份动作提交两遍就是改两遍）")
         props = (tool.input_schema or {}).get("properties", {})

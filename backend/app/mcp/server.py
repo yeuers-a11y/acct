@@ -23,7 +23,7 @@ from app.mcp.asgi import MCP_INNER_PATH, MCP_PATH, build_mcp_asgi
 
 log = logging.getLogger("cwq")
 
-#: 精简版连接说明（~4.4 KB，较 v1 缩减 >84%）。完整口径/符号/格式手册按需读资源 ``cwq://guide/caliber``。
+#: 精简版连接说明（~5.8 KB，较 v1 缩减 >75%）。完整口径/符号/格式手册按需读资源 ``cwq://guide/caliber``。
 INSTRUCTIONS = """\
 本服务是「财务记账系统」MCP v2 接口（20 工具：15 只读 + 5 写入；另提供 `cwq://` 资源与 6 个场景 Prompt）。完整口径/符号/格式手册见资源 `cwq://guide/caliber`。
 
@@ -40,7 +40,7 @@ INSTRUCTIONS = """\
 ## 统一参数语法
 
 * `book`：所有单账套工具统一用 `book`，直接接受账套 ID、账套名、公司名、别名或唯一关键字（无需先调 `list_books` 查 ID）；跨账套附加列表统一用 `books`（每项同样支持 ID 或名称）。
-* 时间参数全站统一：`period` / `from_period` / `to_period`（`YYYY-MM`，`from_period="earliest"` 自动定位首期，notes 中以 `earliest→YYYY-MM` 标注）、`from_date` / `to_date`（`YYYY-MM-DD`）。
+* 时间参数全站统一：`period` / `from_period`（`YYYY-MM`，`from_period="earliest"` 自动定位首期，notes 中以 `earliest→YYYY-MM` 标注）、`from_date` / `to_date`（`YYYY-MM-DD`）。
 * 常见同义参数名（如 `book_id`、`period_code`、`month`、`date_from`、`source_id`、`limit`）由网关自动透明归一；已废弃口径参数（`include_unposted` / `posted` / `search_vouchers.status`）会直接报错提示省略。
 
 ## 核心财务口径（必守红线）

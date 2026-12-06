@@ -11,7 +11,6 @@ from sqlalchemy import String, and_, any_, case, cast, desc, func, literal, not_
 from sqlalchemy.orm import selectinload
 
 from app.accounting.organize import (
-    carry_forward_clause,
     is_carry_forward,
 )
 from app.accounting.vouchers import (
@@ -24,7 +23,6 @@ from app.accounting.vouchers import (
 from app.accounting.years import subjects_of
 from app.core.config import settings
 from app.core.voucher_no import seq_expr
-from app.ledger.engine import display_side
 from app.mcp.auth import accessible_books
 from app.mcp.caliber import (
     CATEGORY_CN,
@@ -392,12 +390,6 @@ def _subject_code(entry, subject_of) -> str:
     return subject.code if subject else ""
 
 
-def _window_periods(db, book_id, from_period, to_period) -> list[Period]:
-    """窗口内**真实存在**的期间（按 ord 升序）。"""
-    return [p for p in all_periods(db, book_id)
-            if from_period.ord <= p.ord <= to_period.ord]
-
-
 def _matched_entry_count(db, book_id: int, selection, entry_filter,
                          *, selected_ids: Optional[list[int]] = None) -> int:
     """命中过滤条件的分录条数（跨全部分页，SQL 一次数完）。
@@ -423,120 +415,6 @@ def _matched_entry_count(db, book_id: int, selection, entry_filter,
         )
     )
     return int(db.scalar(stmt) or 0)
-
-
-def _signed_balance(amount, side: Optional[str]) -> Decimal:
-    """余额表的「方向 + 绝对金额」→ 带符号金额（借正贷负）。
-
-    余额表按**符号**判定方向（``ledger.engine.display_side``），展示的是
-    绝对值。逐期展开要的是**一串能连起来的数**（期初 + 借 − 贷 = 期末），
-    所以这里把方向还原成符号 —— 方向信息本来就在行里，不另算一遍。
-    """
-    if side == "借":
-        return amount
-    if side == "贷":
-        return -amount
-    return Decimal("0")
-
-
-_ZERO = Decimal("0")
-
-
-def _carry_forward_amounts(db, book_id: int, first_ord: int, last_ord: int,
-                           subjects: Iterable[Subject],
-                           ) -> dict[tuple[str, int], list[Decimal]]:
-    """结转凭证在窗口内的发生额：``{(科目编码, 期间 ord): [借, 贷]}``。
-
-    **按编码而不是科目 id，并且向上卷到所有上级科目。** 余额表可能同时列
-    父科目行与子科目行，父行的数字就是下级的汇总；只按叶子 id 记，父行会
-    留着结转没剔、``contains_carry_forward`` 也是 false —— 同一张表里两种
-    口径。按编码还顺带解决了跨年区间（同一编码在两年是两个 id）。
-
-    **一次聚合查询**，调用方按区间自己折。判据与 ``search_vouchers`` 的
-    ``exclude_carry_forward`` 同一条（``organize.carry_forward_clause``），
-    不在这里另写一份「什么是结转凭证」。统一纳入全部凭证，不区分记账状态。
-    """
-    stmt = (
-        select(Subject.code, Entry.direction, Entry.period_ord,
-               func.sum(Entry.amount))
-        .join(Subject, Subject.id == Entry.subject_id)
-        .join(Voucher, Voucher.id == Entry.voucher_id)
-        .where(
-            Entry.book_id == book_id,
-            Entry.period_ord >= first_ord,
-            Entry.period_ord <= last_ord,
-            Voucher.book_id == book_id,
-            Subject.category == "PROFIT",
-            carry_forward_clause(book_id, from_ord=first_ord, to_ord=last_ord),
-        )
-        .group_by(Subject.code, Entry.direction, Entry.period_ord))
-    rows = db.execute(stmt).all()
-    raw: dict[tuple[str, int], list[Decimal]] = {}
-    for code, direction, ord_, amount in rows:
-        slot = raw.setdefault((str(code), int(ord_)), [_ZERO, _ZERO])
-        slot[0 if direction == "DEBIT" else 1] += amount or _ZERO
-
-    by_id = {s.id: s for s in subjects}
-    parent_code = {
-        s.code: (by_id[s.parent_id].code if s.parent_id in by_id else None)
-        for s in subjects
-    }
-    out: dict[tuple[str, int], list[Decimal]] = {}
-    for (code, ord_), (debit, credit) in raw.items():
-        current: Optional[str] = code
-        seen: set[str] = set()
-        while current is not None and current not in seen:
-            seen.add(current)
-            slot = out.setdefault((current, ord_), [_ZERO, _ZERO])
-            slot[0] += debit
-            slot[1] += credit
-            current = parent_code.get(current)
-    return out
-
-
-def _fold_amounts(amounts: dict[tuple[str, int], list[Decimal]],
-                  first_ord: int, last_ord: int) -> dict[str, list[Decimal]]:
-    """逐期金额 → 按科目编码折合计数（区间 ``first_ord``~``last_ord``）。"""
-    out: dict[str, list[Decimal]] = {}
-    for (code, ord_), (debit, credit) in amounts.items():
-        if first_ord <= ord_ <= last_ord:
-            slot = out.setdefault(code, [_ZERO, _ZERO])
-            slot[0] += debit
-            slot[1] += credit
-    return out
-
-
-def _without_carry_forward(row: dict, debit: Decimal, credit: Decimal,
-                           ytd_debit: Decimal, ytd_credit: Decimal) -> dict:
-    """损益类行剔除结转后的样子（期末与 side 一起重算）。
-
-    结转分录把损益余额搬到「本年利润」：一张收入科目上「贷 11,247.58 +
-    借 11,247.58（结转）」，期末为 0。剔掉结转后，本期发生额与期末都回到
-    结转前的账（贷方 11,247.58、期末 −11,247.58）—— 那才是「本月收入」。
-
-    **本期减窗口内的结转，本年累计与期末减本年度的结转。** 期末余额装的是
-    「到本期为止的一切」，所以减结转时必须减**本年度全部**结转 —— 只减窗口
-    里的那些，9 月结转过的科目在 11 月查出来仍是一张「被结转冲平的账」，
-    而返回的说明写着「期末不含结转」。
-    """
-    # 期末回到「假如本年度没有结转」的余额：带符号余额减去本年度结转的
-    # 借方、加上结转的贷方。
-    signed = (_signed_balance(row["closing"], row.get("direction"))
-              - ytd_debit + ytd_credit)
-    side, amount = display_side(None, signed)
-    out = dict(row)
-    out["period_debit"] = row["period_debit"] - debit
-    out["period_credit"] = row["period_credit"] - credit
-    out["ytd_debit"] = row["ytd_debit"] - ytd_debit
-    out["ytd_credit"] = row["ytd_credit"] - ytd_credit
-    out["closing"] = amount
-    out["direction"] = side
-    return out
-
-
-def _has_amount(row: dict, keys: Iterable[str]) -> bool:
-    """这些列里有没有一个不是 0（用来隐藏「全 0」的科目行）。"""
-    return any(row.get(key) for key in keys)
 
 
 def _sort_groups(groups: list[dict], mode: str) -> list[dict]:
@@ -758,7 +636,7 @@ def _search_vouchers_zero_hints(
         if bank_hit_cnt > 0:
             hints.append(
                 f"账上未查到凭证，但本账套银行对账单里有 {bank_hit_cnt} 条匹配流水（可能尚未入账）；"
-                "可调用 list_fund_sources 与 get_fund_line 核对银行侧。")
+                "可调用 get_book_overview(include=['fund_sources']) 与 get_fund_line 核对银行侧。")
 
     # 5) 查其他有权限的活跃账套是否有命中 → 引导 global_search（最重，超预算直接跳过）
     if time.perf_counter() < deadline and (probe_tokens or min_amt is not None or max_amt is not None):
@@ -842,7 +720,7 @@ def search_vouchers(
     )] = "date_desc",
     group_by: Annotated[Optional[str], Field(
         description="透视维度：summary/subject/period/counterparty/direction",
-        json_schema_extra={"enum": ["summary", "subject", "period", "counterparty", "direction"]},
+        json_schema_extra={"enum": ["summary", "subject", "period", "counterparty", "direction", None]},
     )] = None,
     group_limit: Annotated[int, Field(description=f"分组返回条数上限（默认 50，最大 {settings.mcp_max_page_size}）")] = 50,
     group_page: Annotated[int, Field(description="分组页码（默认 1）")] = 1,
@@ -882,8 +760,8 @@ def search_vouchers(
     multi_year = bool(all_years or years is not None)
     if multi_year and (year is not None or target_period is not None):
         raise McpBadRequest(
-            "years / all_years 与单年参数 year / period_code 不能同时传入；"
-            "查单年请只传 year 或 period_code，查跨年请只传 years 或 all_years=true。")
+            "years / all_years 与单年参数 year / period 不能同时传入；"
+            "查单年请只传 year 或 period，查跨年请只传 years 或 all_years=true。")
     if years is not None and all_years:
         raise McpBadRequest("years 与 all_years=true 二选一即可，不要同时传。")
 
@@ -920,7 +798,7 @@ def search_vouchers(
             # 也在返回体的 ``year`` 字段里 —— 不再每次复述一句。
         if target_period is not None and year is not None and target_period.year != int(year):
             raise McpBadRequest(
-                f"period_code（{target_period.code}）与 year（{year}）不一致，请保持同一年度。")
+                f"period（{target_period.code}）与 year（{year}）不一致，请保持同一年度。")
         target_years = [resolved_year]
 
     # **字段含义只在「两个数真的不一样」时才解释。**
@@ -1002,7 +880,7 @@ def search_vouchers(
     year_last = date(target_years[-1], 12, 31)
     if d_from is not None and d_to is not None and d_from > d_to:
         raise McpBadRequest(
-            f"date_from（{d_from.isoformat()}）晚于 date_to"
+            f"from_date（{d_from.isoformat()}）晚于 to_date"
             f"（{d_to.isoformat()}）")
     # **按目标年度集合判，不按首末年兜住的区间判**：years=[2024, 2026] 时
     # 2025 落在首末之间，但根本没查 —— 放行会把「没查」当成「没有数据」。
@@ -1031,6 +909,7 @@ def search_vouchers(
     if not year_periods:
         notes.append(
             f"该账套在 {'、'.join(str(y) for y in target_years)} 年没有会计期间，返回空结果。")
+        tc.count(0)
         return envelope(SearchVouchersResult,
             caliber="voucher", notes=notes, book_id=book_id,
             carry_forward_excluded=exclude_carry_forward,
@@ -1042,7 +921,8 @@ def search_vouchers(
                                 capped_by=("max_page_size"
                                            if (requested_size or 0) > page_size else None)),
             items=[], groups=[], group_totals=None, matched_entries=0,
-            group_total=0, group_page=group_page, group_limit=group_limit)
+            group_total=0, group_page=group_page, group_limit=group_limit,
+            coverage=voucher_coverage(db, book_id, [], date_from=d_from, date_to=d_to))
     if target_period is not None:
         effective_periods = [target_period]
         from_period = target_period
@@ -1063,6 +943,7 @@ def search_vouchers(
         if not effective_periods:
             notes.append(
                 f"请求日期不在 {'、'.join(str(y) for y in target_years)} 年的会计期间内，返回空结果。")
+            tc.count(0)
             return envelope(SearchVouchersResult,
                 caliber="voucher", notes=notes, book_id=book_id,
                 carry_forward_excluded=exclude_carry_forward,
@@ -1074,7 +955,8 @@ def search_vouchers(
                                     capped_by=("max_page_size"
                                                if (requested_size or 0) > page_size else None)),
                 items=[], groups=[], group_totals=None, matched_entries=0,
-                group_total=0, group_page=group_page, group_limit=group_limit)
+                group_total=0, group_page=group_page, group_limit=group_limit,
+                coverage=voucher_coverage(db, book_id, [], date_from=d_from, date_to=d_to))
         from_period = effective_periods[0]
         to_period = effective_periods[-1]
     if multi_year:
@@ -1086,7 +968,7 @@ def search_vouchers(
             raise McpBadRequest(
                 f"本次跨年查询覆盖 {span} 个月、{len(effective_periods)} 个期间，"
                 f"超过单次上限 {max_months} 个月；"
-                "请减少 years 数量或配合 date_from/date_to 缩小查询区间。")
+                "请减少 years 数量或配合 from_date/to_date 缩小查询区间。")
     else:
         check_range(from_period, to_period)
 
@@ -1367,7 +1249,7 @@ def search_vouchers(
             if in_window:
                 zero_hints.append(
                     "这些 voucher_id 在本年度存在，但没通过本次筛选"
-                    "（status / 科目 / 金额 / 结转剔除等）—— 去掉多余筛选项再查。")
+                    "（科目 / 金额 / 摘要 / 结转剔除等）—— 去掉多余筛选项再查。")
             missing = [vid for vid in wanted_vids if vid not in found_ids]
             if missing:
                 zero_hints.append(
@@ -1436,8 +1318,8 @@ def search_vouchers(
                     # find_subjects 才能换到 id）—— 一并给出去，改一张凭证
                     # 才不用来回查两遍。
                     "subject_id": entry.subject_id,
-                    "subject_code": subject.code if subject else None,
-                    "subject_name": subject.name if subject else None,
+                    "subject_code": subject.code if subject else "",
+                    "subject_name": subject.name if subject else "",
                     "subject_path": (
                         subject_path_of.get(int(subject.id), subject.name)
                         if subject is not None else None
@@ -1472,7 +1354,7 @@ def search_vouchers(
             "entry_count": len(entries),
             "attachments": voucher.attachments or 0,
             "version": version_token(voucher.updated_at),
-            "period_code": period.code if period is not None else None,
+            "period_code": period.code if period is not None else "",
             "total_debit": money_str(debit),
             "total_credit": money_str(credit),
             "entries": entry_items,
@@ -1552,6 +1434,7 @@ def search_vouchers(
     if cov_note:
         notes.insert(0, cov_note)
 
+    tc.count(total)
     return envelope(SearchVouchersResult,
         caliber="voucher", notes=notes, book_id=book_id, year=resolved_year,
         years_searched=(target_years if multi_year else []),

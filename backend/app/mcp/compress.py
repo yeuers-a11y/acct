@@ -107,6 +107,16 @@ def columnar(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
     return out
 
 
+def _row_is_zero(row: dict[str, Any], amount_keys: Sequence[str]) -> bool:
+    if row.get("zero_activity") is False:
+        return False
+    if "entries" in row and int(row.get("entries") or 0) > 0:
+        return False
+    if "count" in row and int(row.get("count") or 0) > 0:
+        return False
+    return all(_is_zero(row.get(key)) for key in amount_keys)
+
+
 def _zero_run_payload(subject_id: Any, rows: Sequence[dict[str, Any]],
                       period_key: str) -> dict[str, Any]:
     """连续零发生期压成一段。调用方保证 rows 已按科目分组且组内按期序排好。"""
@@ -208,11 +218,10 @@ def normalize_compress(
             ordered = sorted(group, key=lambda r: str(r.get(period_key) or ""))
             i = 0
             while i < len(ordered):
-                is_zero = all(
-                    _is_zero(ordered[i].get(key)) for key in amount_keys)
+                is_zero = _row_is_zero(ordered[i], amount_keys)
                 j = i + 1
                 while j < len(ordered):
-                    if all(_is_zero(ordered[j].get(k)) for k in amount_keys) != is_zero:
+                    if _row_is_zero(ordered[j], amount_keys) != is_zero:
                         break
                     j += 1
                 if is_zero:

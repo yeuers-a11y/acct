@@ -586,10 +586,10 @@ def modify_report(
     expected_digests: Annotated[Optional[dict[str, str]], Field(description="乐观锁：{模板编码: structure_digest}")] = None,
 ) -> ReportModifyResult:
     tc = current_tool_context(ctx)
-    book = resolve_book(tc, book)
     # 三道闸：全局开关 → 令牌是本人现在在用的那枚 → 账套 OWNER 角色。
     _require_writes_enabled()
     require_write_capability(tc.db, tc.principal, subject="改动报表")
+    book = resolve_book(tc, book)
     user = tc.db.get(SysUser, tc.principal.user_id)
     if user is None:  # pragma: no cover - 令牌校验时已确认用户存在
         raise McpNotFoundError("账套不存在")

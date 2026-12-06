@@ -54,7 +54,7 @@ class FundLineRow(_Row):
         default=None,
         description="已经关联的凭证 id；未关联为 null。**共享卡不输出这组字段** —— "
                     "共用一张卡的多本账各自关联凭证，单值装不下，"
-                    "关联关系用 get_shared_card_voucher_links 查")
+                    "关联关系用 get_shared_card_links 查")
     source_row_ids: list[int] = Field(default_factory=list, description="合并前的全部流水行 id")
     source_statement_ids: list[int] = Field(default_factory=list, description="来源对账单 id")
     source_count: int = Field(default=0, description="这笔交易由多少份来源构成")
@@ -64,9 +64,12 @@ class FundLineRow(_Row):
     @model_serializer(mode="wrap")
     def _omit_empty_ownership(self, handler):
         data = handler(self)
+        is_shared = bool(data.get("ownership"))
         for key in ("ownership", "owner_book_id", "owner_name", "reconciled"):
             if data.get(key) is None or data.get(key) == "":
                 data.pop(key, None)
+        if is_shared and data.get("matched_voucher_id") is None:
+            data.pop("matched_voucher_id", None)
         return data
 
 class FundStatementCoverage(_Row):
@@ -123,51 +126,6 @@ class FundLineIssue(_Row):
     source_row_ids: list[int] = Field(default_factory=list, description="相关流水行 id")
     source_statement_ids: list[int] = Field(default_factory=list, description="相关对账单 id")
 
-class FundLineResult(McpResult):
-    """``get_fund_line`` 的出参：统一资金卡的银行侧连续资金线。"""
-
-    source_kind: str = Field(default="", description="资金卡类型：ACCOUNT=单账套账户 / SHARED_CARD=共享卡")
-    source_id: str = Field(default="", description="资金卡稳定标识，来自 list_fund_sources")
-    source_name: str = Field(default="", description="资金卡名称")
-    member_book_count: int = Field(default=0, description="组成这张资金卡的**启用**成员账套数（停用成员不计）；单账套资金卡恒为 1")
-    book_id: Optional[int] = Field(default=None, description="单账套资金卡所属账套 id")
-    account_subject_id: Optional[int] = Field(default=None, description="单账套资金卡对应的科目 id")
-    account_code: str = Field(default="", description="单账套资金卡对应的银行账户科目编码")
-    account_name: str = Field(default="", description="单账套资金卡对应的银行账户科目名")
-    account_subject_year: Optional[int] = Field(default=None, description="查询使用的科目所属年度")
-    bank_name: str = Field(default="", description="银行名称")
-    bank_account_no: str = Field(default="", description="银行账号；同一科目有多个账号时用顿号连接")
-    bank_account_nos: list[str] = Field(default_factory=list, description="识别到的全部银行账号")
-    from_date: str = Field(description="实际查询起始日期；未限定为空串")
-    to_date: str = Field(description="实际查询结束日期；未限定为空串")
-    total: int = Field(description="**筛选后**的交易数（受 row_status / keyword / direction / 金额筛选影响，不受分页影响）；一项筛选都没传时就是全范围交易数")
-    table: Optional[str] = Field(
-        default=None,
-        description="format=tsv 时的紧凑表（制表符分隔，首行是列名）；"
-                    "json 模式不输出这个字段")
-    page: int = Field(description="当前页")
-    page_size: int = Field(description="每页条数")
-    paging: Optional[Paging] = Field(
-        default=None,
-        description="分页自描述：请求的页长、实际页长、**本次内联行数**、还有没有下一页。"
-                    "翻页按 page_size_effective 算，不要按 returned")
-    ignored_params: list[str] = Field(
-        default_factory=list,
-        description="本次**没有生效**的参数名。只有自动改道到共享卡时会出现："
-                    "共享卡按 month 取数，from_date / to_date 不生效（names 会列在这里）")
-    order: str = Field(default="asc", description="rows 的交易顺序：asc 正序 / desc 倒序；不改变全范围余额链")
-    rows: list[FundLineRow] = Field(default_factory=list, description="当前页银行流水")
-    summary: FundLineSummary = Field(description="全范围资金线汇总")
-    issues: list[FundLineIssue] = Field(default_factory=list, description="资金线异常与无法校验项")
-
-    @model_serializer(mode="wrap")
-    def _omit_empty_ignored(self, handler):
-        """没有参数被忽略时**不输出这个键** —— 每次调用白带一个空数组是噪音。"""
-        data = handler(self)
-        if not data.get("ignored_params"):
-            data.pop("ignored_params", None)
-        return data
-
 class FundSource(_Row):
     """可供资金线查询的资金卡。"""
 
@@ -199,16 +157,6 @@ class FundSourceCoverage(_Row):
         default=0,
         description="没有对账单的卡片数 —— 这些卡片银行侧查不到流水，"
                     "**不代表它们没有收支**")
-
-class FundSourceListResult(McpResult):
-    """``list_fund_sources`` 的出参。"""
-
-    sources: list[FundSource] = Field(default_factory=list, description="指定账套可查询的资金卡（普通账户 + 这本账是其启用成员的共享卡）")
-    count: int = Field(default=0, description="资金卡数量")
-    statement_coverage: Optional[FundSourceCoverage] = Field(
-        default=None,
-        description="**银行侧的可查范围**：多少张卡导入过对账单。"
-                    "没导入对账单的卡不是「没有收支」，只是银行侧没有数据")
 
 class SharedCardBrief(_Row):
     """资金卡本身。"""
@@ -292,44 +240,6 @@ class SharedCardPeriodRow(_Row):
     missing_book_ids: list[int] = Field(default_factory=list, description="缺失数据的成员账套 id")
     unopened_book_ids: list[int] = Field(default_factory=list, description="尚未启用期间的成员账套 id")
 
-class SharedCardLedgerLineResult(McpResult):
-    """``get_shared_card_ledger_line`` 的出参：账面侧资金线。"""
-
-    card: SharedCardBrief = Field(default_factory=SharedCardBrief, description="这张卡")
-    members: list[SharedCardMember] = Field(default_factory=list, description="成员账套与登记科目")
-    #: 默认 True 是给**旧版共享卡对账端**的：2.4.x / 2.5.0 不回这个字段，缺键
-    #: 不能当成「银行侧是空的」—— 那会对有对账单的卡说假话。
-    bank_available: bool = Field(
-        default=True,
-        description="银行侧有没有可读的流水；false = 这张卡没有对账单，"
-                    "或上传的对账单没有解析出流水行")
-    periods_mode: str = Field(
-        default="nonempty",
-        description="periods 实际生效的输出模式：nonempty（仅含发生额或分录的期间）/ full（全量逐月）/ none（不输出）")
-    periods_total: Optional[int] = Field(
-        default=None,
-        description="全范围原有期间总数（仅当 periods 被精简或省略时输出）")
-    periods: list[SharedCardPeriodRow] = Field(default_factory=list, description="逐期的期初/借方/贷方/期末与覆盖情况")
-    bridges: list[dict[str, Any]] = Field(default_factory=list, description="账套期初接入（不是银行收支）")
-    summary: dict[str, Any] = Field(default_factory=dict, description="全范围合计与余额链状态")
-    issues: list[dict[str, Any]] = Field(default_factory=list, description="余额链断点与缺锚点")
-    read_errors: list[dict[str, Any]] = Field(default_factory=list, description="读取成员账套账面明细时的报错（若有）")
-    rows: list[SharedCardLedgerRow] = Field(default_factory=list, description="当前页账面分录")
-    page: int = Field(default=1, description="当前页")
-    page_size: int = Field(default=0, description="每页条数")
-    paging: Optional[Paging] = Field(
-        default=None,
-        description="分页自描述：请求的页长、实际页长（由服务端决定）、**本次内联行数**、"
-                    "还有没有下一页。翻页按 page_size_effective 算，不要按 returned")
-    total: int = Field(default=0, description="范围内总笔数")
-
-    @model_serializer(mode="wrap")
-    def _omit_optional_meta(self, handler):
-        data = handler(self)
-        if data.get("periods_total") is None:
-            data.pop("periods_total", None)
-        return data
-
 class SharedCardVoucherLinkBank(_Row):
     """一条流水↔凭证关联里的一笔**银行流水**。"""
 
@@ -349,7 +259,7 @@ class SharedCardVoucherLinkBank(_Row):
 class SharedCardVoucherLinkVoucher(_Row):
     """一条关联里的一笔**凭证分录**。"""
 
-    entry_id: Optional[int] = Field(default=None, description="分录 id，与 get_shared_card_ledger_line 的 rows[].id 是同一个")
+    entry_id: Optional[int] = Field(default=None, description="分录 id，与 get_fund_line(side='book') 的 book_rows[].id 是同一个")
     book_id: Optional[int] = Field(default=None, description="账套 id")
     book_name: str = Field(default="", description="账套名")
     voucher_id: Optional[int] = Field(default=None, description="凭证 id，与 search_vouchers 的 items[].voucher_id 是同一个")
@@ -411,43 +321,3 @@ class SharedCardVoucherLinksResult(McpResult):
         description="分页自描述：请求的页长、实际页长（由服务端决定）、**本次内联条数**、"
                     "还有没有下一页。翻页按 page_size_effective 算，不要按 returned")
     total: int = Field(default=0, description="范围内关联总条数（不受分页影响）")
-
-class SharedCardVoucherLinkCreatedResult(McpResult):
-    """``link_shared_card_vouchers`` 的出参：新建的那条关联的回执。
-
-    回执把刚建好的整组事实（方向、两侧金额、差额、备注、流水 id、分录 id）
-    一并带回，调用方不必再补查一次 ``get_shared_card_voucher_links``。
-    """
-
-    ok: bool = Field(default=False, description="已经写入（不是提案，也不需要二次确认）")
-    card_id: int = Field(default=0, description="共享卡 id")
-    group_id: int = Field(default=0, description="新建的核对组 id（撤销或后续核对时用）")
-    direction: str = Field(default="", description="这组的流水方向：IN / OUT / MIXED=收支净额抵平 / OFFSET=账面互抵")
-    amount: Optional[str] = Field(default=None, description="这组的流水侧净额（元）")
-    voucher_amount: Optional[str] = Field(default=None, description="这组的凭证侧净额（元）")
-    difference: Optional[str] = Field(default=None, description="这组的容缺差额（元）")
-    note: str = Field(default="", description="这组的备注（含容缺原因、账面互抵或银行收支互抵自动备注）")
-    bank_ids: list[str] = Field(default_factory=list,
-                                description="这组连着的银行流水 id")
-    entry_ids: list[int] = Field(default_factory=list,
-                                 description="这组连着的账面分录 id（银行收支自平时可为空）")
-
-class SharedCardVoucherLinkRevokedResult(McpResult):
-    """``unlink_shared_card_vouchers`` 的出参：撤销掉的那条关联的回执。
-
-    回执把**撤销掉的整组内容**带回来 —— 组已经没了，之后回查不到它；
-    不复述一遍，用户就没法确认「撤掉的正是那一组」。
-    """
-
-    ok: bool = Field(default=False, description="已经撤销（当场生效，不需要二次确认）")
-    card_id: int = Field(default=0, description="共享卡 id")
-    group_id: int = Field(default=0, description="被撤销的核对组 id")
-    direction: str = Field(default="", description="这组原来的流水方向：IN / OUT / MIXED=收支净额抵平 / OFFSET=账面互抵")
-    amount: Optional[str] = Field(default=None, description="这组原来的流水侧合计（元）")
-    voucher_amount: Optional[str] = Field(default=None, description="这组原来的凭证侧净额（元）")
-    difference: Optional[str] = Field(default=None, description="这组原来的容缺差额（元）")
-    note: str = Field(default="", description="这组原来的备注（容缺原因）")
-    bank_ids: list[str] = Field(default_factory=list,
-                                description="这组原来连着的银行流水 id（已回到待核对）")
-    entry_ids: list[int] = Field(default_factory=list,
-                                 description="这组原来连着的账面分录 id（已回到待核对）")

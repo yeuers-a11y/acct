@@ -2,8 +2,7 @@
 
 **这一块解决什么问题。**
 真实用户提问往往语焉不详：「帮我查一下最近给张三付的 5 万块」「那个尾号 3756 的
-卡最近进账是什么」「上个月美团的发票入账没」「物业费在哪个账套」。用户通常
-既不说 ``book_id``、也不说年度，甚至分不清关键词写在科目名、凭证摘要、银行
+卡最近进账是什么」「上个月美团的发票入账没」「物业费在哪个账套」。用户通常既不说 ``book``、也不说年度，甚至分不清关键词写在科目名、凭证摘要、银行
 流水还是发票里。
 
 如果让 agent 先调 ``list_books`` 再逐本账套、逐个年度循环试探，一次模糊提问
@@ -26,7 +25,7 @@
    * 纯数字 ``query``（如 ``"12800"``）自动同步触发精确金额反查（OR 语义），
      同时仍按文本匹配编号/尾号。
 4. **权限与安全闸门**：
-   * 显式传入 ``book_id`` / ``book_ids`` 时逐个先鉴权，任一无权整次 403；
+   * 显式传入 ``book`` / ``books`` 时逐个先鉴权，任一无权整次 403；
    * 共享卡严格复用 ``sharedcard.cards_of`` 的显式授权与可见性判据；
    * 强制至少提供一个过滤条件（关键词 / 金额 / 账套关键词 / 日期），拒绝无条件扫全库。
 
@@ -888,7 +887,7 @@ def _search_vouchers_global(
 
 
 def _visible_shared_cards(tc, target_book_ids: set[int], *, filter_by_books: bool) -> list[dict]:
-    """取当前用户可见的共享卡（复用 sharedcard.cards_of，与 list_fund_sources 同源鉴权）。"""
+    """取当前用户可见的共享卡（复用 sharedcard.cards_of，与 get_book_overview 同源鉴权）。"""
     if not target_book_ids:
         return []
     try:
@@ -1386,7 +1385,7 @@ def global_search(
     d_from = parse_date(date_from)
     d_to = parse_date(date_to)
     if d_from is not None and d_to is not None and d_from > d_to:
-        raise McpBadRequest(f"date_from（{d_from.isoformat()}）晚于 date_to（{d_to.isoformat()}）")
+        raise McpBadRequest(f"from_date（{d_from.isoformat()}）晚于 to_date（{d_to.isoformat()}）")
 
     # 强制至少有一个过滤条件，防止无条件拉空全库
     if not (tokens or has_explicit_amount or book_tokens or d_from or d_to or year is not None):
@@ -1521,7 +1520,7 @@ def global_search(
         )
     if (d_from is not None or d_to is not None) and "subjects" in active_scopes:
         notes.append(
-            "subjects[] 只按**年度**统计，不随 date_from / date_to 收窄 —— "
+            "subjects[] 只按**年度**统计，不随 from_date / to_date 收窄 —— "
             "带日期的查询里它仍可能包含区间外的命中。")
 
     fund_sources_out, bank_total, bank_hits_out = (

@@ -74,7 +74,7 @@ from app.mcp.tools.base import (
     paging_block,
     resolve_book,
 )
-from app.models import BankStatement, Entry, Subject, Voucher
+from app.models import BankStatement, Entry, SharedCardStmt, Subject, Voucher
 
 _ACCOUNT_LEDGER_ROW_FIELDS = frozenset({
     "id", "voucher_id", "book_id", "book_name", "period",
@@ -191,6 +191,7 @@ def run_account_ledger(
     from_period: Optional[str] = None,
     period_id: Optional[int] = None,
     keyword: Optional[str] = None,
+    direction: Optional[str] = None,
     include_counterparty: bool = False,
     periods_mode: str = "auto",
     format: str = "json",
@@ -252,7 +253,7 @@ def run_account_ledger(
                     f"超过单次上限 {limit} 个月；请分两段查询："
                     f"先查 {start_period.code} ~ {split_end}，再查 {split_from} ~ {target_period.code}"
                 )
-            notes.append(f"from_period_code='earliest'：已自动定位到账套首期 {start_period.code}。")
+            notes.append(f"from_period='earliest'：已自动定位到账套首期 {start_period.code}。")
         else:
             start_period = find_period_by_code(db, book_id, raw_from)
         check_range(start_period, target_period)
@@ -278,10 +279,7 @@ def run_account_ledger(
         raise McpBadRequest("单科目明细模式必须指定 subject_id 或 subject_code")
 
     if subject.year != target_period.year:
-        raise McpBadRequest(
-            f"科目 {subject.code} 的 id 属于 {subject.year} 年科目表，与目标期间 {target_period.year} 年不一致；"
-            "请改传跨年稳定的 subject_code。"
-        )
+        raise _cross_year_subject_error(subject, [target_period.year])
     if not subject.is_leaf:
         raise McpBadRequest(
             f"{subject.code} {subject.name} 不是末级科目：查整棵子树请改传 code_prefix={subject.code!r}"
@@ -404,8 +402,6 @@ def run_account_ledger(
             f"已按摘要「{str(keyword).strip()}」拆户：命中 {len(entries)}/{full_entry_count} 笔；"
             "summary 与 book_balance 仍为全科目口径，单户小计看 filtered_summary / filtered_balance。"
         )
-        if effective_periods_mode != "none":
-            notes.append("periods 仍按全科目逐月统计，拆户时建议 periods_mode='auto' 或 'none' 减少冗余。")
 
     is_cash_subj = is_cash_code(subject.code)
     bank_available = False
@@ -420,9 +416,15 @@ def run_account_ledger(
             ) is not None
         card = _shared_card_of_subject(tc, book_id, subject.code)
         if card is not None:
-            card_summary = card.get("summary") or {}
-            if card_summary:
-                bank_available = int(card_summary.get("row_count") or 0) > 0
+            summary_info = card.get("summary")
+            if isinstance(summary_info, dict) and summary_info.get("statement_id") is not None:
+                bank_available = True
+            else:
+                bank_available = db.scalar(
+                    select(SharedCardStmt.id)
+                    .where(SharedCardStmt.card_id == int(card["id"]))
+                    .limit(1)
+                ) is not None
 
     if is_cash_subj:
         notes.append("direction 为会计方向（DEBIT 借方=收钱 / CREDIT 贷方=付钱），与银行方向相反。")
@@ -433,6 +435,13 @@ def run_account_ledger(
         )
     elif is_cash_subj and not bank_available:
         notes.append("该账户没有可读的对账单流水（银行侧为空），以上仅为账面明细。")
+
+    want_dir = None
+    if direction is not None and str(direction).strip():
+        want_dir = check_enum(str(direction).strip().upper(), ("DEBIT", "CREDIT"), "direction")
+    if want_dir is not None:
+        entries = [e for e in entries if e.get("direction") == want_dir]
+        notes.append(f"已按方向 direction={want_dir} 过滤账面分录（summary 仍为全科目汇总）。")
 
     total = len(entries)
     if order == "desc":
@@ -522,6 +531,26 @@ def run_account_ledger(
     rows_compressed = None
     periods_compressed = None
     zero_period_runs: list[dict[str, Any]] = []
+    if effective_periods_mode == "nonempty" and all_periods_out:
+        kept_months = {p["month"] for p in periods_out}
+        zi = 0
+        while zi < len(all_periods_out):
+            if all_periods_out[zi]["month"] in kept_months:
+                zi += 1
+                continue
+            zj = zi + 1
+            while zj < len(all_periods_out) and all_periods_out[zj]["month"] not in kept_months:
+                zj += 1
+            run_slice = all_periods_out[zi:zj]
+            zero_period_runs.append({
+                "from": run_slice[0]["month"],
+                "to": run_slice[-1]["month"],
+                "months": len(run_slice),
+                "zero_activity": True,
+                "opening": run_slice[0]["opening"],
+                "closing": run_slice[-1]["closing"],
+            })
+            zi = zj
     is_compact_wire = getattr(settings, "mcp_response_format", "compact") == "compact"
     eff_compress = ("none" if is_compact_wire else "full") if compress == "auto" else compress
     if fmt == "tsv":
@@ -802,6 +831,23 @@ def query_ledger_detail(
         notes = data.pop("notes")
         tc.count(data["total"])
         return envelope(LedgerDetailResult, caliber="ledger_detail", notes=notes, **data)
+
+    bad_prefix_params: list[str] = []
+    if from_period is not None and str(from_period).strip():
+        bad_prefix_params.append("from_period")
+    if keyword is not None and str(keyword).strip():
+        bad_prefix_params.append("keyword")
+    if include_counterparty:
+        bad_prefix_params.append("include_counterparty")
+    if order != "asc":
+        bad_prefix_params.append("order")
+    if fields is not None:
+        bad_prefix_params.append("fields")
+    if bad_prefix_params:
+        raise McpBadRequest(
+            f"多科目/前缀明细模式（code_prefix/subject_ids）仅支持单期间汇总，不支持：{'、'.join(bad_prefix_params)}；"
+            "跨期、关键词或排序筛选请改用单科目 subject_code 或 search_vouchers。"
+        )
 
     data = _run_prefix_detail(
         tc, resolved_book,

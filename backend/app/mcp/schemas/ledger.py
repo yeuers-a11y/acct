@@ -8,15 +8,11 @@ from app.mcp.schemas.navigation import SubjectRow
 
 
 class BalanceRow(_Row):
-    """科目余额表的一行。
-
-    金额字段默认是两位小数字符串；``ledger_balance(numeric=true)`` 时是
-    JSON 数字（要自己把几十行加总时用，注意浮点误差）。
-    """
+    """科目余额表的一行（金额字段统一为两位小数字符串）。"""
 
     subject_id: int = Field(
-        description="科目 id（search_vouchers / get_account_ledger_line 要的就是它；"
-                    "余额行的 code 不能直接传进那两个工具）")
+        description="科目 id（search_vouchers / query_ledger_detail 要的就是它；"
+                    "跨年时建议改传稳定的 subject_code）")
     code: str = Field(description="科目编码")
     name: str = Field(description="科目名")
     subject_code: str = Field(default="", description="与 code 同一个值（别名：分录与科目表里的主键字段名是 subject_code）")
@@ -210,7 +206,7 @@ class LedgerBalanceResult(McpResult):
                     "**行数不变、字段不少**，读第 i 行就是 rows.opening[i]")
     period_rows_compressed: Optional[dict[str, Any]] = Field(
         default=None,
-        description="**压缩后的逐期行**（compress=full 且 group_by_period=true 时才有，"
+        description="**折叠零发生段后的逐期行**（group_by_period=true 且含零发生期时输出，"
                     "这时 period_rows 为空）。形状：{rows: 列式, subject_meta: "
                     "{subject_id: {科目级恒定属性}}, zero_period_runs: "
                     "[{subject_id, from, to, months, zero_activity}], counts: "
@@ -220,7 +216,7 @@ class LedgerBalanceResult(McpResult):
                     "余额方向 side 会随期变、不在科目表里")
     books: Optional[list[BalanceBook]] = Field(
         default=None,
-        description="传 book_ids 时的附加账套结果（逐本独立，不做跨账套合计）；单账套调用时不输出")
+        description="传 books 时的附加账套结果（逐本独立，不做跨账套合计）；单账套调用时不输出")
 
     @model_serializer(mode="wrap")
     def _omit_empty_period_rows(self, handler):
@@ -281,38 +277,6 @@ class MonthlySubjectTotal(_Row):
         default=1,
         description="科目级次：末级科目按它在科目表里的层级填；小计行填父级的层级")
 
-class MonthlyDetailResult(McpResult):
-    """``monthly_detail`` 的出参：按科目分组的当月凭证明细。"""
-
-    coverage: Optional[Coverage] = Field(
-        default=None, description="本次统计实际覆盖了多少凭证")
-    carry_forward_excluded: bool = Field(
-        default=True,
-        description="**本工具默认剔除损益结转分录**（与 ledger_balance / search_vouchers / render_report 默认**含**结转相反 —— 它们要显式传 exclude_carry_forward=true 才是同一口径）。看这个字段就知道这次的数是结转前还是结转后")
-
-    book_id: int = Field(description="账套 id")
-    year: int = Field(description="该期间所属年度")
-    period: str = Field(description="期间（YYYY-MM）")
-    code_prefix: Optional[str] = Field(
-        default=None, description="本次按编码前缀取的科目；用 subject_ids 时为 null")
-    subject_count: int = Field(default=0, description="本次覆盖的末级科目个数")
-    subject_totals: list[MonthlySubjectTotal] = Field(
-        default_factory=list,
-        description="**逐科目合计**（覆盖全部命中分录，不受分页影响）。"
-                    "明细表自带合计行，不用自己翻页加总；"
-                    "**含父级科目的小计行**（is_subtotal=true）—— "
-                    "「主营业务收入这个月多少」直接读小计行，"
-                    "别把末级行与小计行再一起加（同一笔钱会数两遍）")
-    total: int = Field(default=0, description="命中分录条数（不是本页条数）")
-    page: int = Field(default=1, description="当前页号")
-    page_size: int = Field(
-        default=50, description="每页条数（不传时 50）；超限会被夹住")
-    paging: Optional[Paging] = Field(
-        default=None,
-        description="分页自描述：请求的页长、实际页长、**本次内联行数**、还有没有下一页。"
-                    "翻页按 page_size_effective 算，不要按 returned")
-    rows: list[MonthlyDetailRow] = Field(default_factory=list, description="明细行")
-
 class LedgerPeriodRow(_Row):
     """普通账户/末级科目明细账的逐期汇总行（模型化，使大结果截断时也能裁剪 ``periods``）。"""
 
@@ -327,7 +291,7 @@ class LedgerPeriodRow(_Row):
         description="**这一期该科目一条分录都没有**（判据是真实分录条数 count==0，"
                     "不是净发生额 —— 红字冲销可能净额为零但有分录）。"
                     "true 说明「这期没有业务」，**不等于**「这期没记账」—— "
-                    "期数够不够要看 list_periods")
+                    "期数够不够要看 get_book_overview(include=['periods'])")
 
 class AccountLedgerRow(SharedCardLedgerRow):
     """普通账户账面侧的一笔分录。**字段与共享卡账面侧同一套**。
@@ -368,78 +332,4 @@ class AccountLedgerRow(SharedCardLedgerRow):
         ):
             if data.get(key) is None:
                 data.pop(key, None)
-        return data
-
-class AccountLedgerLineResult(McpResult):
-    """``get_account_ledger_line`` 的出参：普通账户/任意末级科目的账面侧明细账。"""
-
-    coverage: Optional[Coverage] = Field(
-        default=None,
-        description="本次统计实际覆盖了多少凭证（区分区间内无业务与按条件未命中）")
-
-    book_id: int = Field(description="账套 id")
-    book_name: str = Field(default="", description="账套名")
-    subject: SubjectRow = Field(description="这个账户对应的科目")
-    bank_available: bool = Field(
-        default=False,
-        description="银行侧有没有可读的流水（这个账户导入过、并解析出流水行的"
-                    "对账单）；false = 银行侧是空的，只有账面这一本")
-    from_period: str = Field(description="实际查询起始期间 YYYY-MM")
-    to_period: str = Field(description="实际查询结束期间 YYYY-MM")
-    periods_mode: str = Field(
-        default="nonempty",
-        description="periods 实际生效的输出模式：nonempty（仅含发生额或分录的期间）/ full（全量逐月）/ none（不输出）")
-    periods_total: Optional[int] = Field(
-        default=None,
-        description="查询区间内原有的总期间数（仅当 periods 被精简或省略时输出）")
-    periods: list[LedgerPeriodRow] = Field(
-        default_factory=list,
-        description="逐期的 {month, opening, debit, credit, closing, count, "
-                    "zero_activity}；金额**带符号**（借正贷负）；"
-                    "按 periods_mode 精简或省略")
-    rows_compressed: Optional[dict[str, Any]] = Field(
-        default=None,
-        description="**压缩后的分录行**（compress 参数生效时才有，这时 rows 为空）。"
-                    "形状：{rows: {列名: 标量|等长数组}} —— 行数不变、字段不少")
-    periods_compressed: Optional[dict[str, Any]] = Field(
-        default=None,
-        description="**压缩后的逐期行**（compress=full 且 periods_mode 生效时才有，"
-                    "这时 periods 为空）。形状同 rows_compressed，另带 counts "
-                    "（行数守恒核对数）")
-    summary: dict[str, Any] = Field(
-        default_factory=dict,
-        description="全范围合计 {opening, debit, credit, closing, closing_abs, entry_count, side}（始终为该科目全口径，不随 keyword 缩窄；closing 带符号借正贷负，closing_abs 为非负绝对值）")
-    filtered_summary: Optional[dict[str, Any]] = Field(
-        default=None,
-        description="传入 keyword 按分录摘要筛选时，命中分录的借/贷/净额小计"
-                    "（{keyword, tokens, entry_count, debit, credit, net, abs_net, side}）")
-    rows: list[AccountLedgerRow] = Field(default_factory=list, description="当前页账面分录")
-    table: Optional[str] = Field(
-        default=None,
-        description="紧凑表（format=tsv 时才有）：制表符分隔，首行是列名，列由 fields 指定；"
-                    "这时 rows 为空，total 仍是全部笔数")
-    page: int = Field(default=1, description="当前页")
-    page_size: int = Field(default=0, description="每页条数")
-    paging: Optional[Paging] = Field(
-        default=None,
-        description="分页自描述：请求的页长、实际页长、**本次内联行数**、还有没有下一页。"
-                    "翻页按 page_size_effective 算，不要按 returned")
-    total: int = Field(default=0, description="范围内账面分录总笔数（传 keyword 时为命中笔数，不受分页影响）")
-    selected_fields: Optional[list[str]] = Field(
-        default=None, exclude=True,
-        description="内部裁剪列清单（仅在 format=json 且传入 fields 时用于投影 rows 键）")
-
-    @model_serializer(mode="wrap")
-    def _omit_empty_and_project_rows(self, handler):
-        data = handler(self)
-        for key in ("filtered_summary", "table", "periods_total",
-                     "rows_compressed", "periods_compressed"):
-            if data.get(key) is None:
-                data.pop(key, None)
-        if self.selected_fields and isinstance(data.get("rows"), list):
-            cols = self.selected_fields
-            data["rows"] = [
-                {k: row.get(k) for k in cols}
-                for row in data["rows"]
-            ]
         return data

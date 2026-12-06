@@ -62,18 +62,13 @@ def make_ctx(principal: Optional[McpPrincipal] = None, *,
 
 
 def tool_fn(name: str):
-    """按名字取到已注册的工具函数。
+    """按名字取到已注册的工具函数（严格通过 ``mcp_server`` 工具表查找）。"""
+    from app.mcp.server import mcp_server
 
-    工具是模块级函数（``@mcp_tool`` 装饰过），装饰器保留了原函数的名字，
-    所以可以直接按名字找。
-    """
-    from app.mcp.tools import TOOL_MODULES
-
-    for module in TOOL_MODULES:
-        fn = getattr(module, name, None)
-        if fn is not None:
-            return fn
-    raise KeyError(f"没有名为 {name!r} 的工具")
+    tool = mcp_server._tool_manager.get_tool(name)
+    if tool is None:
+        raise KeyError(f"没有名为 {name!r} 的工具")
+    return tool.fn
 
 
 def _normalize_call_args(name: str, fn, args: dict[str, Any]) -> dict[str, Any]:

@@ -17,7 +17,7 @@ from typing import Any, Iterable, Optional, Union
 
 from sqlalchemy.orm import Session
 
-from app.mcp.auth import McpPrincipal, accessible_books, require_book
+from app.mcp.auth import McpPrincipal, accessible_books_with_archived, require_book
 from app.mcp.errors import McpBadRequest, McpNotFoundError
 
 _ALIAS_SPLIT_RE = re.compile(r"[,，;；、\r\n\t]+")
@@ -65,6 +65,7 @@ _CANONICAL_ALIASES: dict[str, tuple[str, ...]] = {
     # 资金源 / 科目
     "source_id": ("source",),
     "source": ("source_id",),
+    "bank_ids": ("tx_ids",),
     "subject_code": ("subject_code", "exact_code", "code_prefix"),
     # 分页 / 排序
     "limit": ("page_size",),
@@ -183,18 +184,17 @@ def resolve_book_ref(
     raw = str(book or "").strip()
     if not raw:
         raise McpBadRequest("book 不能为空：请传账套 id 或账套名称关键词")
-    if raw.isdigit():
+    if raw.isascii() and raw.isdigit():
         return require_book(db, principal, int(raw))
 
-    rows = accessible_books(db, principal)
+    rows = accessible_books_with_archived(db, principal)
     if not include_archived:
-        rows = [(b, role) for b, role in rows if not bool(getattr(b, "archived", False))]
+        rows = [(b, role, arch) for b, role, arch in rows if not arch]
     needle = raw.casefold()
 
     exact: list[tuple[Any, bool]] = []
     partial: list[tuple[Any, bool]] = []
-    for b, _role in rows:
-        archived = bool(getattr(b, "archived", False))
+    for b, _role, archived in rows:
         raw_aliases = getattr(b, "aliases", None)
         if isinstance(raw_aliases, str):
             aliases = [a.strip() for a in _ALIAS_SPLIT_RE.split(raw_aliases) if a.strip()]
@@ -223,7 +223,7 @@ def resolve_book_ref(
             detail={"query": raw, "candidates": cands},
         )
 
-    avail = [_book_label_row(b, bool(getattr(b, "archived", False))) for b, _role in rows if not getattr(b, "archived", False)][:12]
+    avail = [_book_label_row(b, arch) for b, _role, arch in rows if not arch][:12]
     raise McpNotFoundError(
         f"未找到名称匹配 {raw!r} 的已授权账套；请传正确的 book id（可先调 list_books 查看）。",
         detail={"query": raw, "available_books": avail},

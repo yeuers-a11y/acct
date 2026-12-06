@@ -179,9 +179,9 @@ def test_状态输入契约只加可选参数且明确枚举():
     assert spec.get("default") is None
     enum_spec = next(branch for branch in spec["anyOf"] if branch.get("type") == "string")
     assert set(enum_spec["enum"]) == {"OPEN", "POSTED", "IGNORED", "REVIEW"}
-    from app.mcp.schemas import FundLineResult, FundLineSummary
+    from app.mcp.schemas import FundLineSummary, UnifiedFundLineResult
 
-    assert "row_status" in FundLineResult.model_fields["total"].description
+    assert "row_status" in UnifiedFundLineResult.model_fields["total"].description
     assert "不随 row_status" in FundLineSummary.model_fields["transaction_count"].description
     validator = Draft202012Validator(spec)
     for value in (None, "OPEN", "POSTED", "IGNORED", "REVIEW", ["OPEN", "REVIEW"], ["OPEN", "OPEN"]):

@@ -656,10 +656,10 @@ _DESC_LIST_BOOKS = (
 )
 
 _DESC_BOOK_OVERVIEW = (
-    "一站式查看指定账套的现状总览（合并原 accounting_context + list_periods + list_fund_sources）："
+    "一站式查看指定账套的现状总览："
     "context 板块含 years[]、当前年度/期间、最近结账期、跨年结账进度 posting_progress、现金类科目、报表模板（优先 builtin=false 自定义模板）与口径备忘；"
     "periods[] 板块含会计期间、凭证数、损益结转张数、待转发票 pending_invoices、未关联流水 unmatched_transactions 与对账单覆盖截止日；"
-    "fund_sources[] 板块含 1002 银行账户与所属跨账套共享卡（source_id 可直接传 get_fund_line）。"
+    "fund_sources[] 板块含 1002 银行账户与所属跨账套共享卡（fund_sources[].id 可直接传 get_fund_line(source=...)）。"
     "默认全量返回三板块，可传 include 按需裁剪，periods 可按 year 筛单年。"
 )
 
@@ -711,6 +711,7 @@ def update_book_notes(
     tc = current_tool_context(ctx)
     if settings.mcp_proposals_kill_switch:
         raise McpForbiddenError("MCP 写入已被紧急关闭（总开关已打开），现在不能维护账套口径备忘")
+    require_write_capability(tc.db, tc.principal, subject="维护账套口径备忘")
 
     resolved = resolve_book(tc, book)
     target_book_id = int(resolved.id)
