@@ -12,6 +12,135 @@
 
 ---
 
+## 2026-12-06 · 生产机 43.138.178.174（MCP 取消「已记账 / 未记账」口径：统一纳入全部凭证）`b34dfc0dd35c`
+
+**上的是什么**：宿主整包，HEAD `b34dfc0dd35c`（线上被替换的那一版是
+`a1120997dc8d`）。1 个提交、36 个文件、+610/−1384：后端 `app/mcp/` 下 14 个
+模块（`coverage` / `caliber` / `compact` / `schemas` / `server` / `prompts` /
+`audit` 与 `tools/` 下 7 个），测试 21 个文件，外加 `ARCHITECTURE.md`
+（+108/−36，MCP 口径约定整节改写 + 一条 2026-12-06 变更记录）。
+**`deploy/` 逐字未变**；**前端逐字未动**；**无新迁移** —— schema 仍是
+`0074_taxdecl_drop_net_items (head)`，迁移是空操作。
+
+**这一趟要解决的事**：MCP 工具面把「已记账 / 未记账」当成一套**财务口径**，
+于是每个取数工具都带一组记账状态开关，回包要靠 `coverage` 的四个字段 +
+`caliber_label` + `incomplete_periods` 才能说清「这次取的是哪一边」。
+而在本系统里，凭证的 `POSTED` / `UNPOSTED` **只表示这张凭证有没有被锁定**
+（能不能直接改、删），**财务意义完全等价** —— 一笔该记的钱就是该记的钱。
+继续把这套东西留在工具面上，代价是：
+
+1. **同一个问题有两个数**（含草稿 / 只含已记账），调用方与用户各说各话；
+2. **agent 读不懂 `coverage`** —— `PARTIAL` 经常被当成「查询失败」；
+3. **同比里有一段自相矛盾的保护** —— 「本年收入为 0 且这一年还有未记账凭证」
+   就把收入同比整个屏蔽，是**用记账状态造出来的假象去挡另一个假象**：
+   未记账凭证也是真实发生的损益。
+
+### 改了什么
+
+* **工具签名去掉口径开关**：`include_unposted` / `posted` 全部去掉，
+  `search_vouchers` 的 `status` 参数**整个去掉**；底层一律
+  `LedgerEngine.for_ledger/for_report(..., True)`。
+* **`coverage` 收敛成三个字段**：`vouchers`（区间内凭证总张数）、
+  `periods_with_data` / `periods_total`、`completeness`
+  （`FULL` 有凭证 / `NONE` 一张都没有）。`posting` / `posted_vouchers` /
+  `unposted_vouchers` / `excluded_*` 全删，`PARTIAL` 这一档**不再存在**
+  （没有「因口径被排除」这回事了）。
+* **删掉随口径而存在的出参字段**：`caliber_label`、`incomplete_periods`、
+  `comparable_period`、`PeriodRow.posted/unposted`、`TrendIncompletePeriod`、
+  共享卡账面行与关联行的 `posted` / `voucher_status`、
+  `FundLineRow.matched_voucher_status`、`MonthlyDetailRow.status`、
+  `GlobalVoucherHit.status`。
+* **`PostingProgress` 改成「结账与录单进度」**：删 `unposted_vouchers` /
+  `unposted_by_year` / `last_posted_date` / `last_posted_period`，保留结账水位
+  与 `last_voucher_date` / `last_voucher_period`。`YearProgress` 删
+  `posted_vouchers` / `unposted_vouchers`。
+* **`search_vouchers` 的凭证项保留 `status`，但含义换了**：它回答的是
+  「这张凭证能不能直接改 / 删」（`POSTED` = 已锁定，改删前先走
+  `propose_accounting_changes` 的 `unpost_vouchers` 解锁），不再是
+  「这笔业务算不算发生」。
+* **老参数不静默忽略**：传 `include_unposted` / `posted` /
+  `search_vouchers(status=…)` 一律回 `bad_request` 并给中文提示
+  （`server.py::_REMOVED_CALIBER_HINTS`）—— 静默忽略会让调用方以为筛过了，
+  拿到的却是另一个口径的数。
+* **`server.INSTRUCTIONS` / `compact` 压缩规则 / `prompts` 同步改写**：
+  口径表、回答口径的清单、紧凑响应格式说明（`coverage.posting` 一行删掉）、
+  `POSTED` 一词的两义说明（资金流水行的 `POSTED` = 已关联凭证）。
+* **底层引擎与 REST / 界面一侧一个字没动**：界面报表页、打印、Excel 导出、
+  REST 报表接口仍然只看已记账（2026-11-16 用户拍板「先不动」）。所以
+  **同一本账，MCP 给的数仍比界面上看到的多出未记账那部分** —— 这条代价
+  本来就在，本轮没变。
+
+### 闸门
+
+| 闸门 | 结果 | 说明 |
+| --- | --- | --- |
+| 后端全量 pytest | **5083 passed / 0 failed / 26 skipped**（405.43s，`-n 2`） | 含 21 个 MCP 测试文件的改写（去掉 `include_unposted` / `status` 断言，改为断言新口径） |
+| 前端 `node --test tests/*.test.mjs` | **352 passed / 0 failed** | 本轮前端逐字未动，仍跑 |
+| 前端 `VITE_BASE=https://cdn.xins.live/ npm run build` | **通过** | brotli 预压缩 176 个文件，2499 KB → 722 KB |
+| 文档四闸（regroup / toc / refs / refs.test） | **通过**（7 passed） | `ARCHITECTURE.md` 改了 108 行，四闸重跑过 |
+| `deploy/tests/test_deploy.sh` | **通过**（365 / 0 failed） | 发布脚本沙箱演练 |
+| `tools/check-artifact-clean.py` | **通过**（后端 430 / deploy 48 / 前端 360 个成员） | 无 AppleDouble / `.DS_Store` / 编译缓存 |
+| `sha256sum --check` | 本地 3 个 OK；目标机再校验 3 个 OK | |
+| **GitHub Actions** | **没跑成** | 推送后 6 个 job 全部 1~3 秒失败、无日志（账户付费额度问题，与前几趟同因）；闸门全部落在本地 |
+| **docker** 那一轮（本地） | **未跑** | 离线环境装不了依赖；CI 上跑不了，等额度恢复 |
+
+### 投放与发布
+
+产物本地出（`dist-artifacts/release-b34dfc0dd35c/`，`COPYFILE_DISABLE=1`），
+五个文件投放 `/root/cwq-release-b34dfc0dd35c/artifact/`，发布脚本从产物里取
+（`tar -xzf cwq-deploy-b34dfc0dd35c.tar.gz -C /root/cwq-release-b34dfc0dd35c/`）。
+四个参数一次给全（`APP_DIR` / `BACKUP_DIR` / `ARTIFACT_DIR` /
+`CWQ_DEPLOY_ALLOW_NONSTANDARD_APP_DIR=1`），`setsid` 脱离 SSH 会话，日志落盘
+`/root/deploy-b34dfc0dd35c.log`、退出码 `/root/deploy-b34dfc0dd35c.exit`。
+
+| 时刻 | 事件 |
+| --- | --- |
+| 13:43:52 | 取到产物 `b34dfc0dd35c`；发布脚本与产物同版（`2bd107299862`）；回退辅助脚本已就位 |
+| 13:43:52 | 开始 2/7 备份当前版本 |
+| 13:44:02 | 数据库已备份（`.releases/20261206-134352/database-before-migration.sql`，267,814 行，非空） |
+| 13:44:04 | schema 版本 `0074_taxdecl_drop_net_items (head)`（与迁移前相同 ⇒ 迁移是空操作，库没动）；启动预检通过；socket 判定四项全过 |
+| 13:44:06 | 静态资源按哈希增量上传 OSS（178 个文件，**0 个新上传**，178 个已存在 —— 本轮前端逐字未动） |
+| 13:44:07 | 边缘校正 178 个带 ACAO，0 个异常 |
+| 13:44:19 | 属主归位到 `cwq`；前端 `dist -> releases/dist-b34dfc0dd35c-20261206-134352` |
+| 13:44:20~23 | `/api/health` 应答；前端在服务且线上跑的就是这一版 |
+| 13:44:26 | 7/7 发布后体检通过，**退出码 0，发布完成**（全程约 34 秒） |
+
+### 发布后核验（生产，只读）
+
+| 检查 | 结果 |
+| --- | --- |
+| `alembic current` | **0074_taxdecl_drop_net_items (head)**（与迁移前相同 ⇒ 本轮无迁移） |
+| `systemctl is-active cwq-api` / `/api/health` | `active` / `{"ok":true,"service":"cwq-accounting","env":"prod"}` |
+| 线上跑的这一版前端 | `runtime-config.js` 里是 `b34dfc0dd35c` |
+| CDN 静态资源 | 178 个文件全部命中 OSS 已有对象（0 个新上传）—— 本轮前端逐字未动 |
+| 线上后端代码 | `_REMOVED_CALIBER_HINTS` 3 处；`posting_caliber_label` **0 处**；`excluded_unposted_vouchers` **0 处**；`unposted_vouchers` **0 处** |
+| **线上工具清单实跑一遍** | 在生产机上 `asyncio.run(mcp_server.list_tools())`：**23 个工具**，逐个查 `input_schema.properties` —— 带 `include_unposted` / `posted` 的**0 个**；带 `status` 的只剩 `get_change_proposal`（那是**提案状态** PENDING/APPLIED/REJECTED…，与记账状态无关） |
+| `POST /api/mcp` | **401**（到达源站） |
+| 重启后日志 | `journalctl -p warning` 只有 systemd 的 `ssh-generator` 噪音，无业务告警 |
+
+**没做的核验**：没有在生产上用真 token 跑一遍 MCP 工具调用 ——
+`mcp_token` 表只存哈希（`token_hash`），拿不回明文令牌。替代证据是
+**线上代码实跑的 `list_tools()` 输出**（23 个工具、零个记账状态口径参数）
++ 线上源码的关键符号计数 + 后端全量与本地产物的逐字节一致。
+
+### 已知问题 / 待办
+
+1. **MCP 的回包形状又变了一次** —— 依赖 `coverage.posting` /
+   `posted_vouchers` / `excluded_*` / `caliber_label` / `incomplete_periods`
+   的客户端要改；靠 `include_unposted` / `search_vouchers(status=…)` 筛选的
+   调用方会拿到一条 `bad_request`（附中文提示），**不会静默按另一个口径取数**。
+   依赖更早的 JSON 形状的客户端仍可用 `.env` 里 `MCP_RESPONSE_FORMAT=json` /
+   `MCP_COMPACT_OMIT_STRUCTURED=false` 一键回退（要改 `.env` 后重启
+   `cwq-api`，不是运行时热切换）。
+2. **界面与 MCP 仍不完全对齐** —— 界面报表页 / 打印 / Excel 导出 / REST
+   报表接口仍然只看已记账，MCP 统一纳入全部凭证。同一本账，MCP 的数会比
+   界面上看到的多出未记账那部分。这是 2026-11-16 用户拍板的「先不动」，
+   要翻必须先问用户。
+3. **已打开着的浏览器窗口不用刷新** —— 本轮前端逐字未动，chunk 没变。
+4. **CI 仍然没跑成**（账户付费额度），闸门全部落在本地。
+5. `tests/test_scheduler.py::test_claim_lease_retry_reuses_same_occurrence`
+   仍是**墙钟依赖的既有 flaky**（本轮全量里它**过了**，与本轮无关，未修）。
+
 ## 2026-12-06 · 生产机 43.138.178.174（MCP 紧凑中间件第二轮返工：去掉 `@n` 字典别名，改固定列 Markdown 管道表）`a1120997dc8d`
 
 **上的是什么**：宿主整包，HEAD `a1120997dc8d`（线上被替换的那一版是
