@@ -309,6 +309,7 @@ def test_artifact截断后分录完整性字段同步(tmp_path, monkeypatch, db,
     monkeypatch.setattr(settings, "mcp_artifact_threshold_bytes", 2500)
     monkeypatch.setattr(settings, "mcp_artifact_preview_rows", 2)
     monkeypatch.setattr(settings, "mcp_review_base_url", "https://acct.example.test")
+    monkeypatch.setattr(settings, "mcp_response_format", "json")
     # **用真实的数据量触发截断，不靠口径说明把返回体撑大。**
     #
     # 原来只造 1 张凭证（3 条分录），2500 字节的阈值要靠 notes 里那几句口径
@@ -361,6 +362,7 @@ def test_截断报告不描述已被砍掉的行(tmp_path, monkeypatch, db, book
     monkeypatch.setattr(settings, "mcp_artifact_threshold_bytes", 2500)
     monkeypatch.setattr(settings, "mcp_artifact_preview_rows", 2)
     monkeypatch.setattr(settings, "mcp_review_base_url", "https://acct.example.test")
+    monkeypatch.setattr(settings, "mcp_response_format", "json")
     for day in range(1, 9):
         make_voucher(
             f"2026-03-{day:02d}",

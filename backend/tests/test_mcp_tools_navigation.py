@@ -285,8 +285,9 @@ def test_find_subjects_accepts_numeric_keyword_through_sdk(principal, book, keyw
         "find_subjects", {"book_id": book.id, "keyword": keyword},
         context=make_ctx(principal)))
     assert result.is_error is False, result.content[0].text
-    payload = json.loads(result.content[0].text)
+    payload = result.structured_content
     assert [item["code"] for item in payload["items"]] == ["1002"]
+    assert "|1002|" in result.content[0].text
 
 
 def test_find_subjects_keeps_years_apart(principal, book, db):

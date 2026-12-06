@@ -418,9 +418,11 @@ def test_tool_callable_through_sdk(db, book, make_voucher, ctx):
     result = asyncio.run(mcp_server.call_tool(
         "search_vouchers", {"book_id": book.id}, context=ctx))
     assert result.is_error is False
-    payload = json.loads(result.content[0].text)
+    payload = result.structured_content
     assert payload["total"] == 1
     assert payload["items"][0]["period_code"] == "2026-10"
+    assert "total=1" in result.content[0].text
+    assert "2026-10" in result.content[0].text
 
 
 def test_amount_filter_accepts_number_through_sdk(db, book, make_voucher, ctx):
@@ -442,7 +444,7 @@ def test_amount_filter_accepts_number_through_sdk(db, book, make_voucher, ctx):
         result = asyncio.run(mcp_server.call_tool(
             "search_vouchers", {"book_id": book.id, **filters}, context=ctx))
         assert result.is_error is False, result.content[0].text
-        return json.loads(result.content[0].text)["total"]
+        return result.structured_content["total"]
 
     # 门槛**夹住**这张 12800 的凭证：真筛了就是 0 条，筛子被忽略才会是 1。
     assert _total(min_amount=20000.0) == 0

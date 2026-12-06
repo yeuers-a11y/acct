@@ -268,8 +268,15 @@ agent 能选的：
 
 ## 出错时怎么读
 
-出错返回的 `structuredContent` 是一份统一结构的回执
-（所以它一定带 `caliber` 与 `notes[]`），错误本身在 `error` 里：
+出错返回 `isError=true`。默认紧凑模式下正文直接给出极简回执：
+
+```text
+error: bad_request | 中文错误说明
+detail: {...}
+notes: ...
+```
+
+若启用了 JSON 模式或保留了 `structuredContent`，同一份结构化回执为：
 
 ```json
 {"caliber": "error", "notes": ["..."], "error": {"code": "bad_request", "message": "...", "detail": {...}}}
@@ -278,7 +285,7 @@ agent 能选的：
 * `error.code` 给分支用：`unauthorized` / `forbidden` / `bad_request` /
   `not_found` / `constraint_violation` / `query_timeout` / `rate_limited` /
   `internal_error` / `not_supported`；
-* 业务错误同时放在 `content` 的 JSON 文本中；只读文本的客户端也能解析同一份回执。
+* 未知参数、参数校验失败与工具内部错误均走同一套错误格式；
 * `error.message` 是中文、可直接读；
 * `error.detail` 是原始异常的摘要 —— 出错先看它，不要只猜 `code`。
 
@@ -369,10 +376,15 @@ agent 能选的：
 
 ## 紧凑响应格式说明
 
-* 工具返回采用紧凑文本：顶层元信息按 `k=v` 排列，表格块按 `[块名 n=行数 常量列...] 列1|列2|...` 声明表头与全表常量，后续每行以 `|` 分列（主从嵌套表以 `> ` 标主行、缩进标子表）；
-* 出现 `[dict]` 块时为局部字符串字典，单元格中的数字（或逗号分隔如 `1,2,3`）对应字典原文；
-* 方向 `D`/`C` = 借/贷，`ALL` = 含未记账；未显式输出的字段按默认值理解（`currency=CNY`、`excluded=0`、`completeness=FULL`、`is_cash=false`、`bank_available=false`、`posted=true`）；
-* `periods` 若省略 `opening` 列，首期期初取 `summary.opening`，后续各期期初等于上一期 `closing`。
+* 工具返回采用紧凑文本：顶层元信息按 `k=v` 以 `|` 分隔排列，子对象按 `块名: k=v ...` 排列；含空格、`=`、`|`、`"`、`]` 或换行的值用 JSON 双引号包裹，保证键值边界无歧义；
+* 表格块按 `[块名 n=行数 核对/常量列...] 列1|列2|...` 声明表头与全表常量，后续每行以 `|` 分列（单元格内字面 `\`、`|`、换行分别转义为 `\\`、`\|`、`\n`）；主从嵌套表以 `> ` 标主行、缩进两格标统一列集的子表，空子表显式标 `[子表名 n=0]`；
+* `[块名 raw] ... [/块名]` 与 `[块名 tsv] ... [/块名]` 内为未经任何转义的原始文本（如 `accounting_notes`、`previous_notes`、`table`、`period_table`），回写 `expected_previous` 或按制表符解析时按原文读取；
+* 出现 `[dict]` 块时为响应级局部字符串字典（每行 `@编号=原文`）；正文中形如 `@0`、`@1` 的标记对应字典原文，纯数字一律是真实数值，不是字典下标；
+* 列表单元格统一以 `[a,b]` 表示（空列表为 `[]`），嵌套对象/对象数组以标准紧凑 JSON（`{...}` / `[...]`）表示，具有独立业务语义的空值（如 `before=null`、`has_statement=null`、`voucher_id=null`）显式写 `null`；
+* 短码与金额：方向 `direction` 中 `D`/`C` = 借/贷（`DEBIT`/`CREDIT`）；`coverage.posting` 中 `ALL` = `POSTED_AND_UNPOSTED`（含未记账），`POSTED_ONLY` / `UNPOSTED_ONLY` 原样输出（不与凭证 `status=POSTED` 混淆）；金额单位仍为元，紧凑文本中金额会省略小数尾零（如 `2500.00` 显示为 `2500`、`10.50` 显示为 `10.5`、`0.00` 显示为 `0`，`format=tsv` 原始表与 `profit_difference` 保持两位小数），向用户转述金额时按两位小数呈现；
+* 仅以下字段严格等于默认值时省略：`currency=CNY`、`excluded_unposted_vouchers=0`、`excluded_posted_vouchers=0`、`completeness=FULL`、`is_cash=false`、`bank_available=false`；其余字段（含 `posted` 与空列表）不按默认省略；
+* `notes` 中的 `earliest→YYYY-MM` 表示 `from_period_code='earliest'` 已自动定位到账套首期 `YYYY-MM`；列式压缩块（`rows_compressed` / `periods_compressed` / `period_rows_compressed`）在紧凑模式下会自动展开为 `[rows]` / `[periods]` / `[period_rows]` 管线表，行数核对字段（`total_rows` / `zero_months` / `subjects` / `check`）写在表头，附属表写作 `*_subjects` / `*_zero_runs`；
+* `periods` / `period_rows` 若省略 `opening` 列，首期期初取 `summary.opening`，后续各期期初等于上一期 `closing`。
 
 ## 账号可见性
 
@@ -546,6 +558,7 @@ class AcctMCPServer(MCPServer):
         from app.mcp.tools.base import _output_model_of
 
         tool = self._tool_manager.get_tool(name)
+        result = None
         if tool is not None and isinstance(arguments, dict):
             props = (tool.parameters or {}).get("properties")
             if isinstance(props, dict):
@@ -553,27 +566,29 @@ class AcctMCPServer(MCPServer):
                 unknown = sorted(k for k in arguments if k not in allowed)
                 if unknown:
                     msg = _unknown_args_message(name, unknown, allowed)
-                    return McpBadRequest(msg).to_result(_output_model_of(tool.fn))
+                    result = McpBadRequest(msg).to_result(_output_model_of(tool.fn))
 
-        try:
-            result = await super().call_tool(name, arguments, context)
-        except ToolError as exc:
-            if isinstance(exc.__cause__, ValidationError):
-                friendly = _format_validation_error(exc.__cause__)
-                # 与未知参数走同一条结构化路径：只读 structuredContent 的客户端
-                # 也能拿到 error.code，而不是一段纯文本。
-                if tool is not None:
-                    return McpBadRequest(friendly).to_result(
-                        _output_model_of(tool.fn))
-                raise ToolError(friendly) from exc.__cause__
-            raise
+        if result is None:
+            try:
+                result = await super().call_tool(name, arguments, context)
+            except ToolError as exc:
+                if isinstance(exc.__cause__, ValidationError):
+                    friendly = _format_validation_error(exc.__cause__)
+                    # 与未知参数走同一条结构化路径：保留 error.code，并统一走出口紧凑中间件。
+                    if tool is not None:
+                        result = McpBadRequest(friendly).to_result(
+                            _output_model_of(tool.fn))
+                    else:
+                        raise ToolError(friendly) from exc.__cause__
+                else:
+                    raise
 
         if getattr(settings, "mcp_response_format", "compact") == "compact":
             from app.mcp.compact import apply_compact_response
 
             result = apply_compact_response(
                 result,
-                omit_structured=bool(getattr(settings, "mcp_compact_omit_structured", False)),
+                omit_structured=bool(getattr(settings, "mcp_compact_omit_structured", True)),
             )
         return result
 

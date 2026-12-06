@@ -291,8 +291,9 @@ _DESC_BALANCE = (
     "每一列要么是标量（该列所有行相同）、要么是长度=行数的数组；"
     "**行数不变、字段不少**，读第 i 行就是 rows.opening[i]，体积实测降到 1/4~1/14。"
     "full 档再加科目级属性表（subject_meta）与连续零发生段（zero_period_runs）。"
-    "压缩后 rows / period_rows 为空，数据在 rows_compressed / period_rows_compressed，"
-    "counts 里有行数守恒核对数（row_count + zero_months == total_rows）。"
+    "压缩后 JSON 形态下 rows / period_rows 为空，数据在 rows_compressed / period_rows_compressed，"
+    "counts 里有行数守恒核对数（row_count + zero_months == total_rows）；"
+    "默认紧凑文本模式下会自动展开为 [rows] / [period_rows] 管线表（表头附 total_rows / zero_months / check，附属表为 *_subjects / *_zero_runs）。"
     "**要行数组原样**（自己写解析、或只取一两行）传 compress=\"none\"；"
     "**只要列式、不要科目表与零发生段**（还原步骤更少，但实测比 full 略大）传 compress=\"columns\"。"
     "**format=tsv 时逐期行在 period_table** —— 逐期行是最占体积的一块，别只把余额行进表。"
@@ -2191,8 +2192,9 @@ def ledger_balance(
                     "第 i 个元素；行数看 counts.row_count。"
                     "**full** = columns 再加科目级属性表（subject_meta）与连续"
                     "零发生段（zero_period_runs），多一步还原但更好读。"
-                    "压缩后 rows / period_rows 为空，数据在 rows_compressed / "
-                    "period_rows_compressed。本表有行数上限（≤mcp_max_page_size 行 / "
+                    "JSON 形态下压缩后 rows / period_rows 为空，数据在 rows_compressed / "
+                    "period_rows_compressed；默认紧凑文本模式下会自动展开为 [rows] / [period_rows] "
+                    "管线表（表头附 total_rows/zero_months/check）。本表有行数上限（≤mcp_max_page_size 行 / "
                     "≤24 期），压缩后体积远低于落盘阈值，始终内联返回")] = "full",
     page: Page = 1,
     # **本工具不传 page_size 时是一次返回整张表**（仍受 mcp_max_page_size
@@ -3869,8 +3871,8 @@ _DESC_ACCOUNT_LEDGER = (
     "支持 format=\"tsv\" 与 fields 裁剪返回列（与 ledger_balance 一致），大幅压缩大明细响应体积。"
     "**compress 参数（默认 full）**再把返回体压成**列式**：每一列要么是标量（该列所有行相同）、"
     "要么是长度=行数的数组，**行数不变、字段不少**；还原时先看列是标量还是数组：标量整列广播到每一行，数组取第 i 个元素（行数看 counts.row_count）；"
-    "full 档再加连续零发生段（zero_period_runs）。压缩后 rows / periods 为空，"
-    "数据在 rows_compressed / periods_compressed。"
+    "full 档再加连续零发生段（zero_period_runs）。JSON 形态下压缩后 rows / periods 为空，"
+    "数据在 rows_compressed / periods_compressed；默认紧凑文本模式下会自动展开为 [rows] / [periods] 管线表（表头附 total_rows / zero_months / check，零发生段见 *_zero_runs）。"
     "**要行数组原样**传 compress=\"none\"；**只要列式、不要零发生段**（还原步骤更少，但实测比 full 略大）传 compress=\"columns\"。"
     "行上的 `posted` 与 `voucher_status` 说的是**同一件事**（那张凭证记没记账）："
     "posted=false ⇔ voucher_status=UNPOSTED（未记账），它们不是两个维度，别当成两回事。"
@@ -3945,8 +3947,8 @@ def get_account_ledger_line(
                     "**先看列是标量还是数组**：标量整列广播到每一行，数组取"
                     "第 i 个元素；行数看 counts.row_count；体积实测降到 1/4~1/14。"
                     "**full** = columns 再加连续零发生段（zero_period_runs），"
-                    "多一步还原但更好读。压缩后 rows / periods 为空，数据在 "
-                    "rows_compressed / periods_compressed")] = "full",
+                    "多一步还原但更好读。JSON 形态下压缩后 rows / periods 为空，数据在 "
+                    "rows_compressed / periods_compressed；默认紧凑文本模式下会自动展开为 [rows] / [periods] 管线表（表头附 total_rows/zero_months/check）")] = "full",
 ) -> AccountLedgerLineResult:
     """读取末级科目的账面逐笔明细账/资金线。"""
     order = check_enum(order, ("asc", "desc"), "order")

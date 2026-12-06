@@ -161,10 +161,13 @@ os.environ["DB_ECHO"] = "false"
 # 上限；而且 SQLAlchemy 的池是懒建连的，跑不满也不会真开 20 条。
 os.environ["DB_POOL_SIZE"] = "10"
 os.environ["DB_POOL_MAX_OVERFLOW"] = "10"
-# 生产默认面向纯 LLM 客户端省略 structuredContent（config.py: mcp_compact_omit_structured=True）；
-# 既有结构化客户端与 artifact JSON 阈值回归测试依赖 structuredContent，测试进程默认保留，
-# 紧凑省略路径由 tests/test_mcp_compact.py 显式覆盖。
-os.environ.setdefault("MCP_COMPACT_OMIT_STRUCTURED", "false")
+# 生产默认面向纯 LLM 客户端启用紧凑文本并省略 structuredContent（config.py:
+# mcp_response_format="compact", mcp_compact_omit_structured=True）；
+# 测试进程显式钉死环境变量避免受本机 shell 环境变量漂移影响，既有结构化回归测试
+# 依赖 structuredContent 默认保留；生产默认（omit_structured=True）及紧凑阈值分支
+# 由 tests/test_mcp_compact.py 显式覆盖。
+os.environ["MCP_RESPONSE_FORMAT"] = "compact"
+os.environ["MCP_COMPACT_OMIT_STRUCTURED"] = "false"
 
 from fastapi.testclient import TestClient  # noqa: E402
 from sqlalchemy import create_engine, select, text, update  # noqa: E402

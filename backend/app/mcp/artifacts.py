@@ -215,18 +215,22 @@ def _size(payload: str) -> int:
 def _wire_size(model: BaseModel, raw_json: Optional[str] = None) -> int:
     """估算实际发往客户端的内联字节数。
 
-    当启用紧凑文本且省略 structuredContent 时，按紧凑文本字节数判阈值，
-    让单次内联可容纳 3~4 倍真实数据；若仍附带 structuredContent 或走 JSON，
-    则按原始 JSON 字节数守预算。
+    * ``compact`` + ``omit_structured=True``（默认）：线上只发紧凑文本，按紧凑文本字节数判阈值；
+    * ``compact`` + ``omit_structured=False``：线上同时发紧凑文本与 ``structuredContent`` JSON，
+      两者字节数相加守预算，避免合并回包突破阈值；
+    * ``json``：按原始 JSON 字节数守预算。
     """
-    if (
-        getattr(settings, "mcp_response_format", "compact") == "compact"
-        and bool(getattr(settings, "mcp_compact_omit_structured", False))
-    ):
+    raw = raw_json if raw_json is not None else model.model_dump_json()
+    if getattr(settings, "mcp_response_format", "compact") == "compact":
+        import json as _json
+
         from app.mcp.compact import render_compact
 
-        return _size(render_compact(model.model_dump(mode="json")))
-    return _size(raw_json if raw_json is not None else model.model_dump_json())
+        compact_size = _size(render_compact(_json.loads(raw)))
+        if bool(getattr(settings, "mcp_compact_omit_structured", True)):
+            return compact_size
+        return _size(raw) + compact_size
+    return _size(raw)
 
 
 def _set_returned_fields(row: BaseModel) -> None:
@@ -254,6 +258,7 @@ def maybe_spill(result, *, ctx=None):
         return result
 
     payload = result.model_dump_json()
+    full_json_bytes = _size(payload)
     size = _wire_size(result, payload)
     if size <= threshold:
         return result
@@ -421,7 +426,7 @@ def maybe_spill(result, *, ctx=None):
 
     result.artifact = ArtifactFile(
         url=f"{base}{ARTIFACT_URL_PATH}/{artifact_id}",
-        expires_at=expires_at, bytes=size, truncated=[])
+        expires_at=expires_at, bytes=full_json_bytes, truncated=[])
 
     def note_text() -> str:
         current = cuts()
@@ -459,18 +464,21 @@ def maybe_spill(result, *, ctx=None):
     # 两者不再相等，按页长念会让 agent 以为后面还有好几页没取（见 schemas.Paging）。
     paging = getattr(result, "paging", None)
     final_cuts = cuts()
+    paging_changed = False
     if paging is not None and final_cuts:
         # **本页被截了** —— 与「有没有下一页」是两件事：`has_more=false` 只说
         # 没有下一页，这一页本身仍可能少了行。agent 只看 has_more 会把「截过」
         # 读成「拿全了」。截了哪个字段都算（不只 items/rows/links）。
         paging.truncated = True
+        paging_changed = True
         for cut in final_cuts:
             if cut.field in ("items", "rows", "links"):
                 paging.returned = cut.returned
                 break
 
     result.artifact.truncated = final_cuts
-    size = _wire_size(result)
+    if paging_changed:
+        size = _wire_size(result)
     if size > threshold:
         result.notes.append(
             f"内联体仍为 {size} 字节，超过预算 {threshold} 字节："

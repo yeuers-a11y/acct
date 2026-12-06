@@ -36,12 +36,17 @@ class _Big(McpResult):
 
 @pytest.fixture
 def artifact_env(tmp_path, monkeypatch):
-    """把落盘目录、阈值、基址都钉住，免得碰真实配置。"""
+    """把落盘目录、阈值、基址都钉住，免得碰真实配置。
+
+    本组用例的预算（800 / 1500 / 2000 B）按原始 JSON 字节数标定，
+    紧凑模式（omit_structured=True / False）的阈值与 bytes 校验由下方独立用例覆盖。
+    """
     monkeypatch.setattr(settings, "mcp_artifact_dir", str(tmp_path))
     monkeypatch.setattr(settings, "mcp_artifact_threshold_bytes", 1500)
     monkeypatch.setattr(settings, "mcp_artifact_preview_rows", 3)
     monkeypatch.setattr(settings, "mcp_artifact_ttl_seconds", 900)
     monkeypatch.setattr(settings, "mcp_review_base_url", "https://acct.example.test")
+    monkeypatch.setattr(settings, "mcp_response_format", "json")
     return tmp_path
 
 
@@ -381,3 +386,59 @@ def test_单行就超预算时内联体照样收得回预算(artifact_env, monke
     path = artifacts.resolve(out.artifact.url.rsplit("/", 1)[-1])
     assert path is not None
     assert len(json.loads(path.read_text(encoding="utf-8"))["items"]) == 1
+
+
+def test_紧凑默认模式按紧凑字节判阈值且artifact_bytes记完整JSON大小(artifact_env, monkeypatch):
+    """覆盖生产默认分支（compact + omit_structured=True）与双载分支（omit_structured=False）。
+
+    守三条口径（审查第 15、24 条）：
+    1. ``artifact.bytes`` 始终记录落盘完整 JSON 文件的字节数，而非紧凑预览大小；
+    2. ``compact + omit_structured=True`` 按紧凑文本字节数判阈值并收敛；
+    3. ``compact + omit_structured=False`` 按「JSON + 紧凑文本」合计真实上线字节数收敛。
+    """
+    from app.mcp.compact import render_compact
+
+    monkeypatch.setattr(settings, "mcp_response_format", "compact")
+    monkeypatch.setattr(settings, "mcp_compact_omit_structured", True)
+
+    sample = _Big(items=[_Row(n=i, name=f"不同科目名称{i:03d}-明细说明") for i in range(60)])
+    raw_json_bytes = len(sample.model_dump_json().encode("utf-8"))
+    compact_bytes = len(render_compact(json.loads(sample.model_dump_json())).encode("utf-8"))
+    assert 600 < compact_bytes < raw_json_bytes
+
+    # 阈值介于紧凑字节与 JSON 字节之间：纯 LLM 紧凑模式下不落盘，保留全部 60 行内联
+    monkeypatch.setattr(settings, "mcp_artifact_threshold_bytes", compact_bytes + 50)
+    inlined = artifacts.maybe_spill(
+        _Big(items=[_Row(n=i, name=f"不同科目名称{i:03d}-明细说明") for i in range(60)]),
+        ctx=make_ctx(),
+    )
+    assert inlined.artifact is None
+    assert len(inlined.items) == 60
+
+    # 阈值低于紧凑字节：落盘，且 artifact.bytes 严格等于完整 JSON 文件大小
+    monkeypatch.setattr(settings, "mcp_artifact_threshold_bytes", 800)
+    spilled = artifacts.maybe_spill(
+        _Big(items=[_Row(n=i, name=f"不同科目名称{i:03d}-明细说明") for i in range(60)]),
+        ctx=make_ctx(),
+    )
+    assert spilled.artifact is not None
+    assert spilled.artifact.bytes == raw_json_bytes
+    spilled_compact_len = len(
+        render_compact(json.loads(spilled.model_dump_json())).encode("utf-8")
+    )
+    assert spilled_compact_len <= 800
+
+    # compact + omit_structured=False：真实上线字节 = JSON + 紧凑文本，两者之和须 <= 阈值
+    monkeypatch.setattr(settings, "mcp_compact_omit_structured", False)
+    monkeypatch.setattr(settings, "mcp_artifact_threshold_bytes", 1800)
+    both = artifacts.maybe_spill(
+        _Big(items=[_Row(n=i, name=f"不同科目名称{i:03d}-明细说明") for i in range(60)]),
+        ctx=make_ctx(),
+    )
+    assert both.artifact is not None
+    assert both.artifact.bytes == raw_json_bytes
+    both_json = both.model_dump_json()
+    both_wire = len(both_json.encode("utf-8")) + len(
+        render_compact(json.loads(both_json)).encode("utf-8")
+    )
+    assert both_wire <= 1800
