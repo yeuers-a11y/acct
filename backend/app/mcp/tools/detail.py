@@ -57,7 +57,7 @@ from typing import Annotated, Any, Iterable, Literal, Optional, Union, get_args
 
 from mcp.server.mcpserver import Context
 from pydantic import Field
-from sqlalchemy import String, and_, case, cast, func, not_, or_, select, true
+from sqlalchemy import String, and_, any_, case, cast, func, not_, or_, select, true, tuple_
 
 from app.accounting.organize import carry_forward_clause, is_carry_forward
 from app.accounting.vouchers import (
@@ -96,6 +96,7 @@ from app.mcp.caliber import (
     current_period,
     decompose_search_clauses,
     find_period_by_code,
+    get_subject_catalogs,
     is_cash_code,
     iso,
     match_keyword,
@@ -666,7 +667,9 @@ def _matching_entry_clause(subject_ids, keyword, any_keyword_tokens,
     return and_(Entry.direction == direction, match) if direction else match
 
 
-def _group_entries_sql(db, book_id, selected, group_by, entry_filter):
+def _group_entries_sql(db, book_id, selected, group_by, entry_filter,
+                       *, selected_ids: Optional[list[int]] = None,
+                       subject_names: Optional[dict[str, str]] = None):
     """简单维度（摘要/科目/期间/方向）的分组汇总，整段在数据库里算完。
 
     ``entry_filter`` 决定范围：``true()`` 是命中凭证的**全部**分录（默认
@@ -682,22 +685,33 @@ def _group_entries_sql(db, book_id, selected, group_by, entry_filter):
     }[group_by]
     debit = func.coalesce(func.sum(case((Entry.direction == "DEBIT", Entry.amount), else_=0)), 0)
     credit = func.coalesce(func.sum(case((Entry.direction == "CREDIT", Entry.amount), else_=0)), 0)
-    selected = selected.with_only_columns(Voucher.id).subquery()
-    base = (
-        select(Entry.id)
-        .join(Voucher, Voucher.id == Entry.voucher_id)
-        .join(Period, Period.id == Voucher.period_id)
-        .join(Subject, Subject.id == Entry.subject_id)
-        .where(
-            Entry.book_id == book_id,
-            Voucher.id.in_(select(selected.c.id)),
-            entry_filter,
-        )
-    )
+    base = select(Entry.id).join(Voucher, Voucher.id == Entry.voucher_id)
+    if group_by == "period":
+        base = base.join(Period, Period.id == Voucher.period_id)
+    if group_by == "subject":
+        base = base.join(Subject, Subject.id == Entry.subject_id)
+    if selected_ids is not None:
+        if not selected_ids:
+            return [], {"vouchers": 0, "entries": 0, "debit": "0.00", "credit": "0.00", "net": "0.00"}
+        vid_pred = Entry.voucher_id == any_(selected_ids)
+    else:
+        selected_sq = selected.with_only_columns(Voucher.id).subquery()
+        vid_pred = Voucher.id.in_(select(selected_sq.c.id))
+    base = base.where(Entry.book_id == book_id, vid_pred, entry_filter)
     aggregate = [func.count(func.distinct(Voucher.id)), func.count(Entry.id), debit, credit]
-    grouped = db.execute(base.with_only_columns(key, *aggregate).group_by(key)).all()
-    names = {}
-    if group_by == "subject" and grouped:
+    raw_rows = db.execute(
+        base.with_only_columns(key, func.grouping(key), *aggregate)
+        .group_by(func.grouping_sets(tuple_(key), tuple_()))
+    ).all()
+    grouped = []
+    totals = (0, 0, _ZERO, _ZERO)
+    for row in raw_rows:
+        if row[1] == 1:
+            totals = row[2:]
+        else:
+            grouped.append((row[0], *row[2:]))
+    names = subject_names if subject_names is not None else {}
+    if group_by == "subject" and grouped and subject_names is None:
         name_rows = db.execute(
             base.with_only_columns(Subject.code, Subject.name)
             .distinct(Subject.code)
@@ -711,17 +725,16 @@ def _group_entries_sql(db, book_id, selected, group_by, entry_filter):
 
     groups = []
     for group_key, vouchers, entries, dr, cr in grouped:
-        key = str(group_key or "")
-        label = key
+        k_str = str(group_key or "")
+        label = k_str
         if group_by == "subject":
-            label = f"{key} {names.get(group_key, '')}".strip()
+            label = f"{k_str} {names.get(group_key, '')}".strip()
         elif group_by == "summary":
-            label = key or "（空摘要）"
+            label = k_str or "（空摘要）"
         elif group_by == "direction":
             label = "借方" if group_key == "DEBIT" else "贷方"
-        groups.append({"key": key, "label": label,
+        groups.append({"key": k_str, "label": label,
                        **row_dict(vouchers, entries, dr, cr)})
-    totals = db.execute(base.with_only_columns(*aggregate)).one()
     return groups, row_dict(*totals)
 
 
@@ -796,20 +809,27 @@ def _window_periods(db, book_id, from_period, to_period) -> list[Period]:
             if from_period.ord <= p.ord <= to_period.ord]
 
 
-def _matched_entry_count(db, book_id: int, selection, entry_filter) -> int:
+def _matched_entry_count(db, book_id: int, selection, entry_filter,
+                         *, selected_ids: Optional[list[int]] = None) -> int:
     """命中过滤条件的分录条数（跨全部分页，SQL 一次数完）。
 
     凭证由 ``selection`` 选出（凭证级条件），分录再按 ``entry_filter``
     （科目/金额/摘要任一命中，方向是硬条件）过滤 —— 与 ``_entry_matches``
     同一套判据，所以不会出现「凭证命中了但一条分录都没给」。
     """
-    selected = selection.with_only_columns(Voucher.id).subquery()
+    if selected_ids is not None:
+        if not selected_ids:
+            return 0
+        vid_pred = Entry.voucher_id == any_(selected_ids)
+    else:
+        selected = selection.with_only_columns(Voucher.id).subquery()
+        vid_pred = Voucher.id.in_(select(selected.c.id))
     stmt = (
         select(func.count(Entry.id))
         .join(Voucher, Voucher.id == Entry.voucher_id)
         .where(
             Entry.book_id == book_id,
-            Voucher.id.in_(select(selected.c.id)),
+            vid_pred,
             entry_filter,
         )
     )
@@ -848,16 +868,19 @@ def _carry_forward_amounts(db, book_id: int, first_ord: int, last_ord: int,
     不在这里另写一份「什么是结转凭证」。统一纳入全部凭证，不区分记账状态。
     """
     stmt = (
-        select(Subject.code, Entry.direction, Period.ord,
+        select(Subject.code, Entry.direction, Entry.period_ord,
                func.sum(Entry.amount))
         .join(Subject, Subject.id == Entry.subject_id)
         .join(Voucher, Voucher.id == Entry.voucher_id)
-        .join(Period, Period.id == Voucher.period_id)
-        .where(Voucher.book_id == book_id,
-               and_(carry_forward_clause(book_id, from_ord=first_ord,
-                                         to_ord=last_ord),
-                    Period.ord >= first_ord, Period.ord <= last_ord))
-        .group_by(Subject.code, Entry.direction, Period.ord))
+        .where(
+            Entry.book_id == book_id,
+            Entry.period_ord >= first_ord,
+            Entry.period_ord <= last_ord,
+            Voucher.book_id == book_id,
+            Subject.category == "PROFIT",
+            carry_forward_clause(book_id, from_ord=first_ord, to_ord=last_ord),
+        )
+        .group_by(Subject.code, Entry.direction, Entry.period_ord))
     rows = db.execute(stmt).all()
     raw: dict[tuple[str, int], list[Decimal]] = {}
     for code, direction, ord_, amount in rows:
@@ -1636,73 +1659,55 @@ def search_vouchers(
             f"keyword 超过单次上限 8 个词元，以下 {len(dropped_kw)} 个词未参与筛选："
             f"{'、'.join(dropped_kw)}。")
 
+    kw_tokens_cf = [(t, t.casefold()) for t in kw_tokens]
+    any_tokens_cf = [(t, t.casefold(), set(sids)) for t, sids in (any_tokens_resolved or [])]
+    amt_lo = (abs(min_amt) if match_abs_amount else min_amt) if min_amt is not None else None
+    amt_hi = (abs(max_amt) if match_abs_amount else max_amt) if max_amt is not None else None
+
     def _entry_matches(entry: Entry, voucher: Voucher) -> bool:
-        """这条分录要不要在 match_only 下输出。
-
-        与 ``_matched_entry_count`` 同一套判据：科目、金额、摘要**任一**命中
-        就算（凭证级筛选也是「至少一条分录满足」的口径，两处用「全部满足」
-        会出现「凭证命中了但一条分录都没给」）。
-
-        **关键字按大小写不敏感匹配**，与 SQL 侧的 ``ilike`` 一致 —— 否则
-        「凭证命中了、entries 却空着」。
-
-        凭证号/备注命中时整张凭证的分录都算（那是凭证级命中，不是分录级）。
-
-        **方向是硬条件**：传了 direction 就只留方向匹配的分录 —— 凭证按
-        「有没有这样的分录」命中，返回的分录也只给这些，两处用同一个判据。
-        """
+        """这条分录要不要在 match_only 下输出。"""
         if direction is not None and entry.direction != direction:
             return False
         vno_cf = (voucher.voucher_no or "").casefold()
         rem_cf = (voucher.remark or "").casefold()
         summ_cf = (entry.summary or "").casefold()
-        if kw_tokens:
-            if any(t.casefold() in vno_cf or t.casefold() in rem_cf for t in kw_tokens):
+        if kw_tokens_cf:
+            if any(tcf in vno_cf or tcf in rem_cf for _t, tcf in kw_tokens_cf):
                 return True
-        if any_tokens_resolved:
-            if any(t.casefold() in vno_cf or t.casefold() in rem_cf for t, _sids in any_tokens_resolved):
+        if any_tokens_cf:
+            if any(tcf in vno_cf or tcf in rem_cf for _t, tcf, _sids in any_tokens_cf):
                 return True
         hit = False
         if ids and entry.subject_id in id_set:
             hit = True
-        if min_amt is not None or max_amt is not None:
+        if amt_lo is not None or amt_hi is not None:
             val = abs(entry.amount) if match_abs_amount else entry.amount
-            lo = (abs(min_amt) if match_abs_amount else min_amt) if min_amt is not None else None
-            hi = (abs(max_amt) if match_abs_amount else max_amt) if max_amt is not None else None
-            if (lo is None or val >= lo) and (hi is None or val <= hi):
+            if (amt_lo is None or val >= amt_lo) and (amt_hi is None or val <= amt_hi):
                 hit = True
-        if kw_tokens and any(t.casefold() in summ_cf for t in kw_tokens):
+        if kw_tokens_cf and any(tcf in summ_cf for _t, tcf in kw_tokens_cf):
             hit = True
-        if any_tokens_resolved and any(
-            (t.casefold() in summ_cf or (sids and entry.subject_id in sids))
-            for t, sids in any_tokens_resolved
+        if any_tokens_cf and any(
+            (tcf in summ_cf or (sids and entry.subject_id in sids))
+            for _t, tcf, sids in any_tokens_cf
         ):
             hit = True
-        if not (ids or min_amt is not None or max_amt is not None or kw_tokens or any_tokens_resolved):
+        if not (ids or amt_lo is not None or amt_hi is not None or kw_tokens_cf or any_tokens_cf):
             return True
         return hit
 
     def _entry_matched_tokens(entry: Entry, voucher: Voucher) -> list[str]:
-        """这条分录实际命中了哪几个关键词词元。
-
-        **为什么要有它。** 凭证级筛选是空格多词 AND，但 ``match_only``
-        给出的分录是「任一条件命中」—— 同一张合并凭证里别的租户的分录
-        会被一起带进来。只说「命中了筛选条件」不够，调用方要能分辨
-        「这条只命中了『装修』，不是命中『黄文力』」。
-        """
-        if not (kw_tokens or any_tokens_resolved):
+        """这条分录实际命中了哪几个关键词词元。"""
+        if not (kw_tokens_cf or any_tokens_cf):
             return []
         vno_cf = (voucher.voucher_no or "").casefold()
         rem_cf = (voucher.remark or "").casefold()
         summ_cf = (entry.summary or "").casefold()
         hits: list[str] = []
-        for t in kw_tokens:
-            tc = t.casefold()
-            if tc in vno_cf or tc in rem_cf or tc in summ_cf:
+        for t, tcf in kw_tokens_cf:
+            if tcf in vno_cf or tcf in rem_cf or tcf in summ_cf:
                 hits.append(t)
-        for t, sids in any_tokens_resolved or []:
-            tc = t.casefold()
-            if (tc in vno_cf or tc in rem_cf or tc in summ_cf
+        for t, tcf, sids in any_tokens_cf:
+            if (tcf in vno_cf or tcf in rem_cf or tcf in summ_cf
                     or (sids and entry.subject_id in sids)):
                 hits.append(t)
         return hits
@@ -1714,6 +1719,7 @@ def search_vouchers(
     selection = voucher_selection(
         book_id, from_period=from_period, to_period=to_period,
         years=(target_years if multi_year else None),
+        period_ids=[p.id for p in effective_periods],
         date_from=d_from, date_to=d_to, status=None,
         keyword=keyword, any_keyword_tokens=any_tokens_resolved or None,
         min_amount=min_amt, max_amount=max_amt,
@@ -1725,16 +1731,36 @@ def search_vouchers(
     )
     from app.accounting.vouchers import _apply_sort
     from sqlalchemy.orm import selectinload
-    total = int(db.scalar(select(func.count()).select_from(selection.subquery())) or 0)
+    _MATERIALIZE_CAP = 20000
+    matched_vids = list(db.scalars(
+        selection.with_only_columns(Voucher.id).limit(_MATERIALIZE_CAP + 1)
+    ).all())
+    if len(matched_vids) <= _MATERIALIZE_CAP:
+        total = len(matched_vids)
+        fast_ids: Optional[list[int]] = matched_vids
+    else:
+        total = int(db.scalar(select(func.count()).select_from(selection.subquery())) or 0)
+        fast_ids = None
     start = (page - 1) * page_size
-    rows = list(db.scalars(
-        _apply_sort(selection.join(Period, Voucher.period_id == Period.id), sort)
-        .offset(start).limit(page_size)
-        .options(selectinload(Voucher.entries))
-    ).unique().all())
+    if total == 0:
+        rows = []
+    else:
+        page_base = (
+            select(Voucher).where(Voucher.id == any_(fast_ids))
+            if fast_ids is not None else selection
+        )
+        rows = list(db.scalars(
+            _apply_sort(page_base.join(Period, Voucher.period_id == Period.id), sort)
+            .offset(start).limit(page_size)
+            .options(selectinload(Voucher.entries))
+        ).unique().all())
     sql_group = group_key in ("summary", "subject", "period", "direction")
     if group_key is not None and not sql_group:
-        hit_set = _fetch_all_matching(db, selection, sort=sort, limit_hint="透视")
+        hit_set = (_fetch_all_matching(
+            db,
+            select(Voucher).where(Voucher.id == any_(fast_ids)) if fast_ids is not None else selection,
+            sort=sort, limit_hint="透视",
+        ) if total else [])
 
     zero_hints: list[str] = []
     if total == 0:
@@ -1798,7 +1824,7 @@ def search_vouchers(
         if zero_hints:
             notes.append("0 命中排查线索：" + "；".join(zero_hints))
 
-    period_of = _period_map(db, [v.period_id for v in rows])
+    period_of = {p.id: p for p in effective_periods}
     subject_of = _subject_map(
         db, [e.subject_id for v in rows for e in v.entries])
     subject_path_of = (
@@ -1807,7 +1833,7 @@ def search_vouchers(
     )
 
     matched_entries = (
-        _matched_entry_count(db, book_id, selection, entry_filter)
+        _matched_entry_count(db, book_id, selection, entry_filter, selected_ids=fast_ids)
         if total else 0)
 
     # **``matched_entries`` 与 ``total`` 不等时才解释这两个数的区别。**
@@ -1918,9 +1944,17 @@ def search_vouchers(
     group_total = 0
     if group_key is not None:
         if sql_group:
+            subj_names_map: Optional[dict[str, str]] = None
+            if group_key == "subject" and total:
+                cats = get_subject_catalogs(db, [(book_id, y) for y in target_years])
+                subj_names_map = {}
+                for y in sorted(target_years):
+                    for entry_s in cats[(book_id, y)].entries:
+                        subj_names_map[entry_s.code] = entry_s.name
             groups, group_totals = _group_entries_sql(
                 db, book_id, selection, group_key,
-                entry_filter if group_scope == "match_only" else true())
+                entry_filter if group_scope == "match_only" else true(),
+                selected_ids=fast_ids, subject_names=subj_names_map)
         else:
             groups, group_totals = _group_vouchers(
                 hit_set or [], group_key, db,
@@ -2004,20 +2038,22 @@ def _period_entry_counts(db, book_id: int, window_periods,
     for subs in subjects_by_year.values():
         for s in subs:
             id_to_code[int(s.id)] = s.code
-    conds = [Voucher.period_id.in_([int(p.id) for p in window_periods])]
+    ords = [int(p.ord) for p in window_periods]
     stmt = (
-        select(Voucher.period_id, Entry.subject_id, func.count(Entry.id))
-        .join(Voucher, Voucher.id == Entry.voucher_id)
-        .where(*conds)
-        .group_by(Voucher.period_id, Entry.subject_id)
+        select(Entry.period_ord, Entry.subject_id, func.count(Entry.id))
+        .where(
+            Entry.book_id == book_id,
+            Entry.period_ord == any_(ords),
+        )
+        .group_by(Entry.period_ord, Entry.subject_id)
     )
-    period_by_id = {int(p.id): p.code for p in window_periods}
+    period_by_ord = {int(p.ord): p.code for p in window_periods}
     out: dict[tuple[str, str], int] = {}
-    for pid, sid, n in db.execute(stmt).all():
+    for ord_, sid, n in db.execute(stmt).all():
         code = id_to_code.get(int(sid))
         if code is None:
             continue
-        out[(period_by_id.get(int(pid), ""), code)] = int(n)
+        out[(period_by_ord.get(int(ord_), ""), code)] = int(n)
     return out
 
 
@@ -2870,37 +2906,47 @@ def _finalize_subject_total(row: dict, numeric: bool) -> dict:
     }
 
 
-def _with_parent_subtotals(db, leaf_totals: list[dict], numeric: bool) -> list[dict]:
-    """把末级科目的合计再按父级归拢出小计行。
-
-    **为什么要有。** 「这个月主营业务收入多少」要的是**父级**那个数，而明细表
-    只给末级 —— 调用方自己把小计加一遍，加错了没人兜底（实测子代理就是这么
-    加的，还差点把红字冲销当成「负收入」）。
-
-    小计行带 ``is_subtotal=true``、``subject_id`` 为 0 —— 别把它当末级科目用，
-    也别把末级行与小计行再一起加（同一笔钱会数两遍）。
-    """
+def _with_parent_subtotals(db, leaf_totals: list[dict], numeric: bool,
+                           *, catalog=None) -> list[dict]:
+    """把末级科目的合计再按父级归拢出小计行。"""
     if not leaf_totals:
         return []
-    # 祖先链：只查命中科目的上级，不扫整张科目表。
     ancestors: dict[int, dict] = {}
-    frontier = {row["parent_id"] for row in leaf_totals if row.get("parent_id")}
-    while frontier:
-        rows = db.execute(
-            select(Subject.id, Subject.code, Subject.name,
-                   Subject.parent_id, Subject.level)
-            .where(Subject.id.in_(frontier))
-        ).all()
-        nxt: set[int] = set()
-        for sid, code, name, parent_id, level in rows:
-            ancestors[int(sid)] = {
-                "subject_id": int(sid), "subject_code": code, "subject_name": name,
-                "parent_id": int(parent_id) if parent_id else None,
-                "level": int(level or 1),
-            }
-            if parent_id and int(parent_id) not in ancestors:
-                nxt.add(int(parent_id))
-        frontier = nxt - set(ancestors.keys())
+    if catalog is not None:
+        by_id = catalog.by_id
+        frontier = {row["parent_id"] for row in leaf_totals if row.get("parent_id")}
+        while frontier:
+            nxt: set[int] = set()
+            for sid in frontier:
+                s = by_id.get(sid)
+                if s is None:
+                    continue
+                ancestors[s.id] = {
+                    "subject_id": s.id, "subject_code": s.code, "subject_name": s.name,
+                    "parent_id": s.parent_id, "level": s.level,
+                }
+                if s.parent_id and s.parent_id not in ancestors:
+                    nxt.add(s.parent_id)
+            frontier = nxt - set(ancestors.keys())
+    else:
+        # 祖先链：只查命中科目的上级，不扫整张科目表。
+        frontier = {row["parent_id"] for row in leaf_totals if row.get("parent_id")}
+        while frontier:
+            rows = db.execute(
+                select(Subject.id, Subject.code, Subject.name,
+                       Subject.parent_id, Subject.level)
+                .where(Subject.id.in_(frontier))
+            ).all()
+            nxt: set[int] = set()
+            for sid, code, name, parent_id, level in rows:
+                ancestors[int(sid)] = {
+                    "subject_id": int(sid), "subject_code": code, "subject_name": name,
+                    "parent_id": int(parent_id) if parent_id else None,
+                    "level": int(level or 1),
+                }
+                if parent_id and int(parent_id) not in ancestors:
+                    nxt.add(int(parent_id))
+            frontier = nxt - set(ancestors.keys())
 
     subtotals: dict[int, dict] = {}
     for row in leaf_totals:
@@ -2983,10 +3029,11 @@ def monthly_detail(
             "请给 code_prefix（如 5602）或 subject_ids 圈定科目；"
             "整本账的凭证明细请用 search_vouchers 分页翻")
 
-    subjects = subjects_of(db, book_id, period.year)
-    roots: list[Subject] = []
+    catalog = get_subject_catalogs(db, [(book_id, period.year)])[(book_id, period.year)]
+    subjects = catalog.entries
+    roots = []
     if ids:
-        known = {s.id: s for s in subjects}
+        known = catalog.by_id
         for subject_id in ids:
             subject = known.get(subject_id)
             if subject is None:
@@ -3014,15 +3061,16 @@ def monthly_detail(
     size = clamp_page_size(page_size)
 
     # 补齐 Entry.period_ord == period.ord 走 ix_entry_subject_ord / ix_entry_book_period 索引，
-    # 不再冗余 JOIN Period。
+    # 标量投影避免 ORM 水化整行 Entry/Voucher/Subject。
     conditions = [Entry.book_id == book_id, Voucher.book_id == book_id,
                 Entry.period_ord == period.ord, Voucher.period_id == period.id,
-                Entry.subject_id.in_(leaf_ids)]
+                Entry.subject_id == any_(leaf_ids)]
     if exclude_carry_forward:
         conditions.append(not_(carry_forward_clause(
             book_id, from_ord=period.ord, to_ord=period.ord)))
     stmt = (
-        select(Entry, Voucher, Subject)
+        select(Voucher.id, Entry.subject_id, Voucher.voucher_date,
+               Voucher.voucher_no, Entry.summary, Entry.direction, Entry.amount)
         .join(Voucher, Voucher.id == Entry.voucher_id)
         .join(Subject, Subject.id == Entry.subject_id)
         .where(*conditions)
@@ -3034,20 +3082,21 @@ def monthly_detail(
         .limit(size)).all()
 
     out_rows = []
-    for entry, voucher, subject in selected:
-        amount = entry.amount or _ZERO
+    for vid, sid, vdate, vno, esummary, edir, eamount in selected:
+        subj_entry = catalog.by_id[int(sid)]
+        amount = eamount or _ZERO
         out_rows.append({
-            "voucher_id": voucher.id,
-            "subject_id": subject.id,
-            "subject_code": subject.code,
-            "subject_name": subject.name,
-            "date": iso(voucher.voucher_date),
-            "voucher_no": voucher.voucher_no,
-            "summary": entry.summary or "",
+            "voucher_id": int(vid),
+            "subject_id": subj_entry.id,
+            "subject_code": subj_entry.code,
+            "subject_name": subj_entry.name,
+            "date": iso(vdate),
+            "voucher_no": vno,
+            "summary": esummary or "",
             "debit": _money_view(
-                amount if entry.direction == "DEBIT" else _ZERO, numeric),
+                amount if edir == "DEBIT" else _ZERO, numeric),
             "credit": _money_view(
-                amount if entry.direction == "CREDIT" else _ZERO, numeric),
+                amount if edir == "CREDIT" else _ZERO, numeric),
         })
 
     totals_stmt = (
@@ -3075,7 +3124,7 @@ def monthly_detail(
         totals_stmt.order_by(Subject.code)).all()]
     # **分录条数只数末级** —— 小计行是末级的再归拢，加进去会翻倍。
     total = sum(row["entries"] for row in leaf_totals)
-    subject_totals = _with_parent_subtotals(db, leaf_totals, numeric)
+    subject_totals = _with_parent_subtotals(db, leaf_totals, numeric, catalog=catalog)
 
     notes.append(
         f"本次覆盖 {len(leaf_ids)} 个末级科目"
@@ -4235,10 +4284,15 @@ def list_fund_sources(ctx: Context, book_id: BookId) -> FundSourceListResult:
     """列出指定账套可用的普通银行账户与跨账套共享卡组成的统一资金卡清单。"""
     tc = current_tool_context(ctx)
     book = require_book(tc, book_id)
+    code_ranges = [
+        and_(Subject.code >= prefix,
+             Subject.code < prefix[:-1] + chr(ord(prefix[-1]) + 1))
+        for prefix in BANK_ACCOUNT_PREFIXES
+    ]
     subjects = list(tc.db.scalars(
         select(Subject).where(
             Subject.book_id == book_id,
-            or_(*[Subject.code.startswith(prefix) for prefix in BANK_ACCOUNT_PREFIXES]),
+            or_(*code_ranges),
         ).order_by(Subject.code, Subject.year.desc(), Subject.id.desc())
     ).all())
     # 只投影必要列，不水化大体积的 BankStatement.diagnosis JSONB。
@@ -4270,9 +4324,9 @@ def list_fund_sources(ctx: Context, book_id: BookId) -> FundSourceListResult:
     cards = []
     cards_unavailable = False
     try:
-        from app.mcp.tools.sharedcard import cards_of
+        from app.mcp.tools.sharedcard import cards_for_book_mcp
 
-        cards = cards_of(tc)
+        cards = cards_for_book_mcp(tc, book_id)
     except (McpForbiddenError, McpInternalError, McpNotFoundError, McpNotSupportedError):
         cards_unavailable = True
 

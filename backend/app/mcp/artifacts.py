@@ -23,6 +23,7 @@ Host 头是客户端给的。拿它拼给用户点的链接，等于让调用方
 """
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
@@ -212,25 +213,30 @@ def _size(payload: str) -> int:
     return len(payload.encode("utf-8"))
 
 
-def _wire_size(model: BaseModel, raw_json: Optional[str] = None) -> int:
-    """估算实际发往客户端的内联字节数。
+def _wire_size(
+    model: BaseModel,
+    raw_json: Optional[str] = None,
+    raw_dict: Optional[dict] = None,
+) -> tuple[int, Optional[str]]:
+    """估算实际发往客户端的内联字节数，并在紧凑模式下顺手返回已渲染文本。
 
     * ``compact`` + ``omit_structured=True``（默认）：线上只发紧凑文本，按紧凑文本字节数判阈值；
     * ``compact`` + ``omit_structured=False``：线上同时发紧凑文本与 ``structuredContent`` JSON，
       两者字节数相加守预算，避免合并回包突破阈值；
     * ``json``：按原始 JSON 字节数守预算。
     """
-    raw = raw_json if raw_json is not None else model.model_dump_json()
     if getattr(settings, "mcp_response_format", "compact") == "compact":
-        import json as _json
-
         from app.mcp.compact import render_compact
 
-        compact_size = _size(render_compact(_json.loads(raw)))
+        data = raw_dict if raw_dict is not None else model.model_dump(mode="json")
+        compact_text = render_compact(data)
+        compact_size = _size(compact_text)
         if bool(getattr(settings, "mcp_compact_omit_structured", True)):
-            return compact_size
-        return _size(raw) + compact_size
-    return _size(raw)
+            return compact_size, compact_text
+        raw = raw_json if raw_json is not None else json.dumps(data, ensure_ascii=False)
+        return _size(raw) + compact_size, compact_text
+    raw = raw_json if raw_json is not None else model.model_dump_json()
+    return _size(raw), None
 
 
 def _set_returned_fields(row: BaseModel) -> None:
@@ -257,16 +263,30 @@ def maybe_spill(result, *, ctx=None):
     if not candidates:
         return result
 
-    payload = result.model_dump_json()
+    is_compact = getattr(settings, "mcp_response_format", "compact") == "compact"
+    if is_compact:
+        raw_dict = result.model_dump(mode="json")
+        size, compact_text = _wire_size(result, raw_dict=raw_dict)
+        if size <= threshold:
+            if compact_text is not None:
+                from app.mcp.compact import store_prerendered_compact
+                store_prerendered_compact(compact_text)
+            return result
+        payload = json.dumps(raw_dict, ensure_ascii=False, separators=(",", ":"))
+    else:
+        payload = result.model_dump_json()
+        size, compact_text = _wire_size(result, raw_json=payload)
+        if size <= threshold:
+            return result
     full_json_bytes = _size(payload)
-    size = _wire_size(result, payload)
-    if size <= threshold:
-        return result
 
     base = _link_base(ctx)
     if not base:
         log.warning("MCP 返回体 %d 字节且没有可信的站点基址，"
                     "本次不生成文件链接（保持内联返回）", size)
+        if compact_text is not None:
+            from app.mcp.compact import store_prerendered_compact
+            store_prerendered_compact(compact_text)
         return result
 
     directory = _dir()
@@ -452,11 +472,12 @@ def maybe_spill(result, *, ctx=None):
     # 分录时 20 行仍可能超过阈值；预算连 artifact 与说明一起算。
     result.notes.append("")
     note_index = len(result.notes) - 1
+    final_compact: Optional[str] = None
     for _ in range(64):
         apply()
         result.artifact.truncated = cuts()
         result.notes[note_index] = note_text()
-        size = _wire_size(result)
+        size, final_compact = _wire_size(result)
         if size <= threshold or not trim_largest(size):
             break
 
@@ -478,11 +499,15 @@ def maybe_spill(result, *, ctx=None):
 
     result.artifact.truncated = final_cuts
     if paging_changed:
-        size = _wire_size(result)
+        size, final_compact = _wire_size(result)
     if size > threshold:
         result.notes.append(
             f"内联体仍为 {size} 字节，超过预算 {threshold} 字节："
             "固定字段本身已放不下，数据仍以 artifact 为准。")
+        final_compact = None
+    if final_compact is not None:
+        from app.mcp.compact import store_prerendered_compact
+        store_prerendered_compact(final_compact)
     log.info("MCP 返回体 %d 字节超阈值，已落文件：%s", size, artifact_id)
     return result
 

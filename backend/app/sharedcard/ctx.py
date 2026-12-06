@@ -25,7 +25,7 @@ from __future__ import annotations
 from decimal import Decimal
 
 from fastapi import Depends, HTTPException
-from sqlalchemy import and_, delete, exists, func, insert, or_, select, update
+from sqlalchemy import and_, any_, delete, exists, func, insert, or_, select, update
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
@@ -118,7 +118,7 @@ def _filter_scalar(value):
     raise HTTPException(400, "过滤值只能是标量")
 
 
-def _filter_clauses(model, where):
+def _filter_clauses(model, where, *, max_in: int | None = 200):
     """把 ``where`` 翻译成 SQLAlchemy 条件。
 
     字段必须是本表真实列，值只能是标量 —— 没有任何拼 SQL 的入口。
@@ -139,9 +139,10 @@ def _filter_clauses(model, where):
                 if operator not in FILTER_OPERATORS:
                     raise HTTPException(400, "过滤操作符不受支持")
                 if operator == "in":
-                    if not isinstance(operand, (list, tuple)) or not operand or len(operand) > 200:
+                    if not isinstance(operand, (list, tuple)) or not operand or (max_in is not None and len(operand) > max_in):
                         raise HTTPException(400, "过滤集合无效")
-                    clauses.append(column.in_([_filter_scalar(item) for item in operand]))
+                    vals = [_filter_scalar(item) for item in operand]
+                    clauses.append(column == any_(vals) if max_in is None else column.in_(vals))
                 elif operator == "like":
                     if not isinstance(operand, str) or len(operand) > 200:
                         raise HTTPException(400, "模糊匹配条件无效")
@@ -195,8 +196,8 @@ def _row_dict(model, obj) -> dict:
     return {c.name: getattr(obj, c.name) for c in model.__table__.columns}
 
 
-def _write(db: Session, run):
-    """执行一条写语句并提交；**失败先回滚，再原样抛**。
+def _write(db: Session, run, *, autocommit: bool = True):
+    """执行一条写语句并提交（或 flush）；**失败先回滚，再原样抛**。
 
     为什么不是「回滚 + 拼一句中文 400」：旧写法把 ``str(exc)`` 拼进提示，
     而 SQLAlchemy 的异常文本里带着 ``[SQL: ...]`` 与 ``[parameters: {...}]``
@@ -209,7 +210,10 @@ def _write(db: Session, run):
     """
     try:
         result = run()
-        db.commit()
+        if autocommit:
+            db.commit()
+        else:
+            db.flush()
         return result
     except Exception:
         db.rollback()
@@ -283,6 +287,91 @@ class _Data:
         stmt = stmt.offset(max(0, int(offset))).limit(max(1, min(int(limit), 500)))
         return [_row_dict(model, obj) for obj in db.scalars(stmt).all()]
 
+    def read_bulk(self, name: str, *, book_id=None, where=None,
+                  order_by=None, across_books=False, columns=None) -> list[dict]:
+        """宿主内部批量直读（无 500 行 OFFSET 分页、无 200 项 IN 上限，直接列映射避免 ORM 水化）。
+
+        范围鉴权仍严格走 ``_scope()``，与 :meth:`read` 100% 一致。
+        """
+        model, scope = self._table(name)
+        db = self._ctx.db
+        if columns:
+            cols = [getattr(model, c) for c in columns]
+        else:
+            cols = list(model.__table__.columns)
+        stmt = select(*cols)
+        stmt = stmt.where(self._scope(model, scope, book_id, across_books))
+        stmt = stmt.where(*_filter_clauses(model, where, max_in=None))
+        if order_by is not None:
+            stmt = stmt.order_by(*_order_clauses(model, order_by))
+        return [dict(row) for row in db.execute(stmt).mappings().all()]
+
+    def read_active_recon(self, card_id: int, *, include_history_all: bool = False) -> list[dict]:
+        """单次读取共享卡核对记录，跳过全部 CLAIM（必要时也跳过已撤销 HISTORY）。"""
+        db = self._ctx.db
+        scope_cond = self._scope(SharedCardRecon, "book", None, True)
+        cols = list(SharedCardRecon.__table__.columns)
+        if include_history_all:
+            cond = and_(
+                scope_cond,
+                SharedCardRecon.card_id == int(card_id),
+                SharedCardRecon.kind.in_(("GROUP", "HISTORY", "OWNER")),
+            )
+        else:
+            active_keys = (
+                select(SharedCardRecon.group_key)
+                .where(
+                    scope_cond,
+                    SharedCardRecon.card_id == int(card_id),
+                    SharedCardRecon.kind == "GROUP",
+                )
+            )
+            cond = and_(
+                scope_cond,
+                SharedCardRecon.card_id == int(card_id),
+                or_(
+                    SharedCardRecon.kind.in_(("GROUP", "OWNER")),
+                    and_(
+                        SharedCardRecon.kind == "HISTORY",
+                        SharedCardRecon.group_key.in_(active_keys),
+                    ),
+                ),
+            )
+        stmt = select(*cols).where(cond).order_by(SharedCardRecon.id.asc())
+        return [dict(row) for row in db.execute(stmt).mappings().all()]
+
+    def read_claimed_ids(self, card_id: int, *, column: str) -> set[int]:
+        """单次索引扫描取已占用的 entry_id 或 bank_row_id 集合（跳过 HISTORY JSONB）。"""
+        if column not in ("entry_id", "bank_row_id"):
+            raise HTTPException(400, "不支持的占用列")
+        col = getattr(SharedCardRecon, column)
+        db = self._ctx.db
+        scope_cond = self._scope(SharedCardRecon, "book", None, True)
+        stmt = select(col).where(
+            scope_cond,
+            SharedCardRecon.card_id == int(card_id),
+            SharedCardRecon.kind == "CLAIM",
+            col.isnot(None),
+        ).distinct()
+        return {int(v) for v in db.scalars(stmt).all() if v is not None}
+
+    def bank_date_span(self, card_id: int) -> tuple[int, object, object]:
+        """单条聚合 SQL 获取该卡银行流水条数及起止日期（ledger_line 快路径用）。"""
+        db = self._ctx.db
+        row_scope = self._scope(SharedCardRow, "book", None, True)
+        stmt_scope = self._scope(SharedCardStmt, "book", None, True)
+        stmt = (
+            select(
+                func.count(SharedCardRow.id),
+                func.min(SharedCardRow.tx_date),
+                func.max(SharedCardRow.tx_date),
+            )
+            .join(SharedCardStmt, SharedCardStmt.id == SharedCardRow.stmt_id)
+            .where(row_scope, stmt_scope, SharedCardStmt.card_id == int(card_id))
+        )
+        cnt, min_d, max_d = db.execute(stmt).one()
+        return int(cnt or 0), min_d, max_d
+
     def count(self, name: str, *, book_id=None, where=None, across_books=False) -> int:
         """符合条件的行数。与 :meth:`read` 用同一套受限过滤条件。"""
         model, scope = self._table(name)
@@ -311,7 +400,7 @@ class _Data:
             record["owner_user_id"] = self._stamp_owner(record, user)
         result = _write(db, lambda: db.execute(
             insert(model).values(**record).returning(*model.__table__.columns)
-        ).mappings().one())
+        ).mappings().one(), autocommit=self._ctx._autocommit)
         return dict(result)
 
     def insert_many(self, name: str, values_list: list, *, book_id=None) -> list[dict]:
@@ -347,7 +436,10 @@ class _Data:
         try:
             inserted = db.execute(
                 insert(model).values(records).returning(*model.__table__.columns)).mappings().all()
-            db.commit()
+            if self._ctx._autocommit:
+                db.commit()
+            else:
+                db.flush()
         except DBAPIError:
             # **不要把 ``str(exc)`` 拼进提示。** SQLAlchemy 的异常文本里带着
             # ``[SQL: ...]`` 与 ``[parameters: {...}]`` —— 用户的输入、库的
@@ -390,7 +482,10 @@ class _Data:
                 db.rollback()
                 raise HTTPException(
                     409, "这个核对组已撤销或发生变化，请刷新后重选。")
-            db.commit()
+            if self._ctx._autocommit:
+                db.commit()
+            else:
+                db.flush()
         except HTTPException:
             db.rollback()
             raise
@@ -413,7 +508,7 @@ class _Data:
             raise HTTPException(400, "更新字段不合法，不能修改主键、账套或归属用户")
         stmt = update(model).where(model.id == ident)
         stmt = stmt.where(self._scope(model, scope, book_id, False, write=True))
-        result = _write(db, lambda: db.execute(stmt.values(**values)))
+        result = _write(db, lambda: db.execute(stmt.values(**values)), autocommit=self._ctx._autocommit)
         return {"updated": result.rowcount}
 
     def delete(self, name: str, ident: int, *, book_id=None) -> dict:
@@ -429,7 +524,7 @@ class _Data:
             raise HTTPException(400, "此表要求 id 主键")
         stmt = delete(model).where(model.id == ident)
         stmt = stmt.where(self._scope(model, scope, book_id, False, write=True))
-        result = _write(db, lambda: db.execute(stmt))
+        result = _write(db, lambda: db.execute(stmt), autocommit=self._ctx._autocommit)
         return {"deleted": result.rowcount}
 
     def replace_recon_groups(
@@ -494,7 +589,10 @@ class _Data:
             inserted = db.execute(
                 insert(model).values(records).returning(*model.__table__.columns)
             ).mappings().all()
-            db.commit()
+            if self._ctx._autocommit:
+                db.commit()
+            else:
+                db.flush()
         except HTTPException:
             raise
         except DBAPIError:
@@ -538,9 +636,10 @@ class _Statement:
 class Ctx:
     """一次请求里的共享卡能力上下文。"""
 
-    def __init__(self, db: Session, user: SysUser):
+    def __init__(self, db: Session, user: SysUser, *, autocommit: bool = True):
         self.db = db
         self.user = user
+        self._autocommit = bool(autocommit)
         self.data = _Data(self)
         self.statement = _Statement(self)
         # 请求作用域的备忘。**不是跨请求缓存** —— 用户可见的数字必须实时
@@ -548,6 +647,7 @@ class Ctx:
         # 请求里「同一张表被不同层各要一遍」的重复读。
         self._subject_memo: dict[tuple[int, int], list] = {}
         self._period_memo: dict[int, list] = {}
+        self._engine_memo: dict[tuple[int, bool], object] = {}
 
     def _subject_rows(self, book_id: int, year: int | None = None):
         """本请求内的年度科目表（ORM 行），按 (账套, 年度) 只查一次。
@@ -568,6 +668,85 @@ class Ctx:
             rows = subject_tree(self.db, book.id, resolved)
             self._subject_memo[key] = rows
         return int(book.id), rows
+
+    def _ledger_engine(self, book_id: int, include_unposted: bool):
+        from app.ledger.engine import LedgerEngine
+
+        key = (int(book_id), bool(include_unposted))
+        eng = self._engine_memo.get(key)
+        if eng is None:
+            eng = LedgerEngine.for_ledger(self.db, int(book_id), bool(include_unposted))
+            self._engine_memo[key] = eng
+        return eng
+
+    def entries_for_stale_check(self, entry_ids: list[int], allowed_book_ids: set[int]) -> dict[int, dict]:
+        """单条 SQL 批量拉取核对组涉及分录的实时字段，用于 voucher_links 的 stale 校验（替代 276 条明细账 SQL）。"""
+        from app.models.accounting import Entry, Subject, Voucher
+        from app.models.book import Period
+
+        if not entry_ids or not allowed_book_ids:
+            return {}
+        authorized_books: set[int] = set()
+        for bid in allowed_book_ids:
+            try:
+                caps._book(self.db, self.user, int(bid))
+                authorized_books.add(int(bid))
+            except HTTPException:
+                continue
+        if not authorized_books:
+            return {}
+        stmt = (
+            select(
+                Entry.id,
+                Entry.book_id,
+                Entry.voucher_id,
+                Voucher.voucher_no,
+                Voucher.voucher_date,
+                Voucher.status,
+                Period.year,
+                Period.month,
+                Subject.code,
+                Entry.amount,
+                Entry.direction,
+                Entry.summary,
+            )
+            .join(Voucher, Voucher.id == Entry.voucher_id)
+            .join(Period, Period.id == Voucher.period_id)
+            .join(Subject, Subject.id == Entry.subject_id)
+            .where(
+                Entry.id == any_(list(entry_ids)),
+                Entry.book_id == any_(list(authorized_books)),
+            )
+        )
+        out: dict[int, dict] = {}
+        for row in self.db.execute(stmt).all():
+            eid, bid, vid, vno, vdate, vstatus, yr, mo, scode, amt, direction, summary = row
+            out[int(eid)] = {
+                "id": int(eid),
+                "book_id": int(bid),
+                "voucher_id": int(vid),
+                "voucher_no": vno or "",
+                "voucher_date": vdate.isoformat() if vdate is not None else "",
+                "voucher_status": vstatus,
+                "period": f"{int(yr):04d}-{int(mo):02d}",
+                "subject_code": scode or "",
+                "amount": amt,
+                "direction": direction,
+                "summary": summary or "",
+            }
+        return out
+
+    def entry_book_ids(self, entry_ids: list[int], allowed_book_ids: set[int]) -> set[int]:
+        """单条 SQL 查询这批分录属于哪些已授权账套，供 link() 走 only_book 窄路径。"""
+        from app.models.accounting import Entry
+
+        if not entry_ids or not allowed_book_ids:
+            return set()
+        stmt = select(Entry.book_id).where(
+            Entry.id == any_(list(entry_ids)),
+            Entry.book_id == any_(list(allowed_book_ids)),
+        ).distinct()
+        return {int(bid) for bid in self.db.scalars(stmt).all() if bid is not None}
 
     # -- 账套与用户 --------------------------------------------------------
     def user_read(self) -> dict:
@@ -593,14 +772,15 @@ class Ctx:
         from app.models.book import Period
 
         # 明细账按**止期那一年的**科目表解析编码 —— 把备忘里那份传下去，
-        # 别让它在里层再整表读一遍。
+        # 别让它在里层再整表读一遍；同时按 (book_id, include_unposted) 复用 LedgerEngine。
         to_period = self.db.get(Period, to_period_id)
         subjects = (self._subject_rows(book_id, to_period.year)[1]
                     if to_period is not None else None)
+        eng = self._ledger_engine(book_id, include_unposted)
         return caps.detail_ledger_read(self.db, self.user, book_id, subject_codes,
                                        from_period_id, to_period_id,
                                        include_unposted=include_unposted,
-                                       subjects=subjects)
+                                       subjects=subjects, eng=eng)
 
     def period_list(self, book_id: int):
         # 同一张卡里 ``period_list(bid)`` 每个账套会被要两遍（算月份标签一次、

@@ -92,7 +92,7 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import Select, and_, func, literal, not_, select, tuple_
+from sqlalchemy import Select, and_, any_, func, literal, not_, select, tuple_
 from sqlalchemy.orm import Session
 
 from app.accounting.organize import carry_forward_clause
@@ -235,7 +235,9 @@ class LedgerEngine:
     _moves_top: dict[Any, int] = field(default_factory=dict)
     _moves_full: dict[Any, dict[tuple[int, int], tuple[Decimal, Decimal]]] = field(default_factory=dict)
     _moves_views: dict[tuple[Any, int], dict[tuple[int, int], tuple[Decimal, Decimal]]] = field(default_factory=dict)
+    _moves_by_sid_cache: dict[int, dict[int, list[tuple[int, Decimal, Decimal]]]] = field(default_factory=dict)
     _openings_cache: dict[tuple[int, int], Decimal] | None = None
+    _openings_by_sid_cache: dict[int, list[tuple[int, Decimal]]] | None = None
     # 每个科目已经算到哪一期：重复请求同一科目不再重推一遍
     _computed_through: dict[int, int] = field(default_factory=dict)
 
@@ -360,7 +362,7 @@ class LedgerEngine:
 
     def _period_map(self) -> dict[int, Period]:
         if self._period_map_cache is None:
-            key = ("periods",) + self._key_salt
+            key = ("periods", self.book_id, self._data_version)
 
             def produce() -> dict[int, Period]:
                 rows = self.db.scalars(
@@ -402,7 +404,7 @@ class LedgerEngine:
         if self._ancestor_cache is not None:
             return self._ancestor_cache
 
-        key = ("ancestors",) + self._key_salt
+        key = ("ancestors", self.book_id, self._data_version)
 
         def produce() -> dict[int, list[int]]:
             rows = list(
@@ -468,7 +470,13 @@ class LedgerEngine:
           —— 整份报表仍然只跑一次聚合。
         """
         if subject_ids:
-            scope: Any = tuple(self._expand_scope(subject_ids))
+            # 科目数较多时直接走全账套 scope=None：既避免大数组过滤，又能复用/预热全局缓存。
+            if len(subject_ids) >= 100:
+                return self._cum_movements(up_to_ord, None)
+            expanded = self._expand_scope(subject_ids)
+            if len(expanded) >= 100:
+                return self._cum_movements(up_to_ord, None)
+            scope: Any = tuple(expanded)
             key = (scope, up_to_ord)
             cached = self._moves_views.get(key)
             if cached is not None:
@@ -495,16 +503,8 @@ class LedgerEngine:
         """把（缓存切片的）结果落到 ``_moves_views`` 并返回。"""
         key = (scope, up_to_ord)
         if donor is not None:
-            donor_scope, full, top = donor
-            if donor_scope is None and up_to_ord != top:
-                shared_key = (None, up_to_ord)
-                view = self._moves_views.get(shared_key)
-                if view is None:
-                    view = {k: v for k, v in full.items() if k[1] <= up_to_ord}
-                    self._moves_views[shared_key] = view
-            else:
-                view = full if up_to_ord == top else {
-                    k: v for k, v in full.items() if k[1] <= up_to_ord}
+            # 调用方（compute / range_movements）均显式按期间上界过滤，无需复制整张字典。
+            view = donor[1]
         else:
             view = self._query_movements(
                 up_to_ord, None if scope is None else list(scope))
@@ -595,14 +595,17 @@ class LedgerEngine:
         got: dict[int, Any] = {}
         missing: list[int] = []
         for o in wanted:
-            hit = cache.get(self._moves_key(scope, o))
+            # 窄 scope 优先借用已热的全账套 scope=None 切片，避免重复查库与缓存副本。
+            hit = cache.get(self._moves_key(None, o))
+            if hit is None and scope is not None:
+                hit = cache.get(self._moves_key(scope, o))
             if hit is None:
                 missing.append(o)
             else:
                 got[o] = hit
 
         if missing:
-            slices, versions = self._fetch_slices(missing, subject_ids)
+            slices, versions = self._fetch_slices(missing, subject_ids, use_initial=True)
             # **两个时点不能拼成一份余额**（2026-11-08 对抗式复核）。
             #
             # 命中的那些期是「构造这个引擎那一刻」的切片，刚补回来的期是
@@ -618,34 +621,34 @@ class LedgerEngine:
             drifted = versions is None or any(
                 versions.get(o, 0) != self._period_versions.get(o, 0) for o in missing)
             if drifted:
-                slices, versions = self._fetch_slices(wanted, subject_ids)
+                slices, versions = self._fetch_slices(wanted, subject_ids, use_initial=False)
                 got = dict(slices)
             else:
                 got.update(slices)
-            if versions:
+            # 仅将全账套 scope=None 切片写入全局缓存，防止窄 scope 污染有限 LRU 槽位。
+            if versions and scope is None:
                 for o, slice_ in slices.items():
-                    cache.set(self._moves_key(scope, o, versions.get(o)), slice_)
+                    cache.set(self._moves_key(None, o, versions.get(o)), slice_)
 
         merged: dict[tuple[int, int], tuple[Decimal, Decimal]] = {}
         for o in wanted:
             merged.update(got[o])
         return merged
 
-    def _fetch_slices(self, ords: list[int], subject_ids: list[int] | None
+    def _fetch_slices(self, ords: list[int], subject_ids: list[int] | None,
+                      *, use_initial: bool = True
                       ) -> tuple[dict[int, dict[tuple[int, int], tuple[Decimal, Decimal]]],
                                  dict[int, int] | None]:
         """取数，并把这个切片**属于哪个版本**一起确定下来（括号法）。
 
-        返回 ``(slices, versions)``。``versions is None`` 表示**这次判断不了**：
-        取数前后各读一次版本号，两次不同就说明这期间有写落地（版本号只增
-        不减），这次拿到的数可能是两个时点之间的东西 —— 调用方据此重取。
-
-        为什么不在数据 SQL 里顺手把版本号选出来：那要把 ``period`` /
-        ``period_data_version`` 挂进聚合的 join 与 group by，而这条语句的形状
-        是照着覆盖索引 ``ix_entry_book_period`` 调的（见迁移 0051 性能实测）。
-        两次只走索引的小查询便宜得多，也不动那条语句的执行计划。
+        正常路径复用 ``__post_init__`` 已读过的 ``self._period_versions`` 作为
+        ``before``（版本号单调不减，省 1 次 SQL）；仅在发生并发写漂移重取时
+        显式做前后括号查库。
         """
-        before = self._versions_of(ords)
+        if use_initial:
+            before = {o: self._period_versions.get(o, 0) for o in ords}
+        else:
+            before = self._versions_of(ords)
         slices = self._query_movements_uncached(ords, subject_ids)
         after = self._versions_of(ords)
         return slices, (before if before == after else None)
@@ -657,26 +660,33 @@ class LedgerEngine:
         按期间分是因为缓存也是按期存的（见 :meth:`_moves_key`）——
         一次 SQL 拆成 N 份小结果，各自进各自的键。
         """
+        # 仅在需要按凭证状态/结转/单张排除过滤时才 JOIN Voucher；
+        # 省略无用 JOIN 可恢复 ix_entry_book_period 的 Index-Only Scan（Heap Fetches=0）。
+        need_voucher = (
+            not self.include_unposted
+            or self.exclude_carry_forward
+            or bool(self.exclude_voucher_id)
+        )
+        stmt = select(
+            Entry.subject_id,
+            Entry.period_ord,
+            func.coalesce(
+                func.sum(Entry.amount).filter(Entry.direction == "DEBIT"), ZERO
+            ).label("dr"),
+            func.coalesce(
+                func.sum(Entry.amount).filter(Entry.direction == "CREDIT"), ZERO
+            ).label("cr"),
+        )
+        if need_voucher:
+            stmt = stmt.join(Voucher, Voucher.id == Entry.voucher_id)
         stmt = (
-            select(
-                Entry.subject_id,
-                Entry.period_ord,
-                func.coalesce(
-                    func.sum(Entry.amount).filter(Entry.direction == "DEBIT"), ZERO
-                ).label("dr"),
-                func.coalesce(
-                    func.sum(Entry.amount).filter(Entry.direction == "CREDIT"), ZERO
-                ).label("cr"),
-            )
-            .join(Voucher, Voucher.id == Entry.voucher_id)
-            .where(Entry.book_id == self.book_id, Entry.period_ord.in_(ords))
+            stmt.where(Entry.book_id == self.book_id, Entry.period_ord == any_(ords))
             .group_by(Entry.subject_id, Entry.period_ord)
         )
         if subject_ids:
             # 空列表**不**过滤（那等于「什么都不要」，不是「全都要」）。
-            # 调用方传 None 表示全账套，传非空列表表示收窄，两者语义不同，
-            # 所以这里判的是 truthy 而不是 `is not None`。
-            stmt = stmt.where(Entry.subject_id.in_(subject_ids))
+            # 使用 = ANY(:ids) 单数组参数，避免巨型 IN 列表触发 psycopg._split_query 开销。
+            stmt = stmt.where(Entry.subject_id == any_(subject_ids))
         if not self.include_unposted:
             stmt = stmt.where(Voucher.status == "POSTED")
         if self.exclude_carry_forward:
@@ -949,51 +959,60 @@ class LedgerEngine:
             narrowed = None
 
         moves = self._cum_movements(top, narrowed, widen_on_miss=widen_on_miss)
-        snapshots = self._openings()
+        moves_by_sid = self._index_moves_by_sid(moves)
+        snaps_by_sid = self._openings_by_sid()
 
-        # 逐期推进：
-        #   期初(P)     = 期初(P-1) + 本期借方(P-1) - 本期贷方(P-1)
-        #   本年借方累计(P) = 本年借方累计(P-1) + 本期借方(P)
-        # 注意这里用的是「本期发生额」而不是「累计发生额」——
-        # 用累计值会让期初逐月重复累加，余额虚增。
-        #
-        # ord 是跨年度连续的，所以「本年累计」必须在每个年度的 1 月归零。
-        # 不归零的话，2027 年 1 月的「本年累计」会把 2026 全年的数也算进去，
-        # 利润表 / 资产负债表的年初数就会变成「两年累计」。
+        # 稀疏推导（与逐期稠密推进数学完全等价）：
+        # - 无发生额且无期初快照的科目 O(1) 返回零 Figures；
+        # - 期初(top) = 最近一条 <= top 的快照值 + Σ[snap_ord <= o < top](dr - cr)；
+        # - 本年累计(top) = Σ[max(start, 本年1月ord) <= o <= top](dr, cr)。
+        jan_ord = ((top - 1) // 12) * 12 + 1
+        cum_start = start if start > jan_ord else jan_ord
+
         result: dict[int, Figures] = {}
         for sid in subject_ids:
             # 这个科目已经推算过、且推到了 top：直接取缓存（实例只读，不会过期）
             if self._computed_through.get(sid, -1) >= top and (sid, top) in self._figures:
                 f = self._figures[(sid, top)]
             else:
-                opening = snapshots.get((sid, start), ZERO)
-                dr_cum = cr_cum = ZERO
-                f = Figures(subject_id=sid, ord=top)
-                for o in range(start, top + 1):
-                    if (sid, o) in snapshots:
-                        opening = snapshots[(sid, o)]
-                    if o > start and (o - 1) % 12 == 0:
-                        # 跨进新的一年：期初延续（快照已在上一步写入），
-                        # 本年累计从零开始
-                        dr_cum = cr_cum = ZERO
-
-                    dr, cr = moves.get((sid, o), (ZERO, ZERO))
-                    dr_cum += dr
-                    cr_cum += cr
-
-                    if o == top:
-                        # **只留最后这一期。** 期初由 opening 游标带着往下走，
-                        # 中间各期算完即弃 —— 旧写法每一期都写进 _figures，
-                        # 于是峰值内存是 O(科目数 × 期间数)（500 科目 × 120 期
-                        # = 6 万个 Figures），而对外只有 top 这一期被用得上。
-                        # 要中间某期时 figures() 会重推那一条路径，纯算术、
-                        # 不发 SQL（见 _cum_movements 的记忆化）。
-                        f = Figures(
-                            subject_id=sid, ord=o, opening=opening,
-                            dr_cum=dr_cum, cr_cum=cr_cum, period_dr=dr, period_cr=cr,
-                        )
-
-                    opening = opening + dr - cr
+                s_snaps = snaps_by_sid.get(sid)
+                s_moves = moves_by_sid.get(sid)
+                if not s_snaps and not s_moves:
+                    f = Figures(subject_id=sid, ord=top)
+                else:
+                    snap_ord = start
+                    opening = ZERO
+                    if s_snaps:
+                        for so, sval in s_snaps:
+                            if so < start:
+                                continue
+                            if so > top:
+                                break
+                            snap_ord = so
+                            opening = sval
+                    dr_cum = ZERO
+                    cr_cum = ZERO
+                    period_dr = ZERO
+                    period_cr = ZERO
+                    if s_moves:
+                        for o, dr, cr in s_moves:
+                            if o < start:
+                                continue
+                            if o > top:
+                                break
+                            if snap_ord <= o < top:
+                                opening += dr - cr
+                            if o >= cum_start:
+                                dr_cum += dr
+                                cr_cum += cr
+                            if o == top:
+                                period_dr = dr
+                                period_cr = cr
+                    f = Figures(
+                        subject_id=sid, ord=top, opening=opening,
+                        dr_cum=dr_cum, cr_cum=cr_cum,
+                        period_dr=period_dr, period_cr=period_cr,
+                    )
 
                 self._figures[(sid, top)] = f
                 self._computed_through[sid] = top
@@ -1006,6 +1025,33 @@ class LedgerEngine:
                 self._figures[(sid, up_to_ord)] = f
             result[sid] = f
         return result
+
+    def _openings_by_sid(self) -> dict[int, list[tuple[int, Decimal]]]:
+        if self._openings_by_sid_cache is None:
+            by_sid: dict[int, list[tuple[int, Decimal]]] = {}
+            for (sid, o), amt in self._openings().items():
+                by_sid.setdefault(sid, []).append((o, amt))
+            for items in by_sid.values():
+                if len(items) > 1:
+                    items.sort(key=lambda x: x[0])
+            self._openings_by_sid_cache = by_sid
+        return self._openings_by_sid_cache
+
+    def _index_moves_by_sid(
+        self, moves: dict[tuple[int, int], tuple[Decimal, Decimal]]
+    ) -> dict[int, list[tuple[int, Decimal, Decimal]]]:
+        key = id(moves)
+        cached = self._moves_by_sid_cache.get(key)
+        if cached is not None:
+            return cached
+        by_sid: dict[int, list[tuple[int, Decimal, Decimal]]] = {}
+        for (sid, o), (dr, cr) in moves.items():
+            by_sid.setdefault(sid, []).append((o, dr, cr))
+        for items in by_sid.values():
+            if len(items) > 1:
+                items.sort(key=lambda x: x[0])
+        self._moves_by_sid_cache[key] = by_sid
+        return by_sid
 
     def batch_figures(self, subject_ids: list[int] | None = None,
                       up_to_ord: int | None = None) -> dict[int, Figures]:
@@ -1086,44 +1132,50 @@ class LedgerEngine:
                     "跨年区间要求各年度的科目表结构一致，请按年度分别查询")
 
         ids = [s.id for s in subjects]
-        fmap = self.compute(ids, to_ord)
         if from_ord is None:
-            open_map = None
-            moves = {sid: (fmap[sid].period_dr, fmap[sid].period_cr) for sid in ids}
-        else:
-            # **区间期初 = 起始期那一期的期初**（用区间自己这几年的科目行算）。
-            #
-            # 这里原来取的是「起始期的**上一期**期末」，即
-            # ``compute(ids, from_ord - 1).closing``。两者的口径在正常情况下
-            # 等价，但**跨年时不等价**，而且差得很离谱：
-            #
-            # 科目表每个年度各有一份，2025 年的 ``1002`` 与 2024 年的
-            # ``1002`` 是两行、两个 id，**分录与期初快照都挂在各自那一年的
-            # id 上**。拿 2025 的那行去算 2024-12 的期末 —— 那个时点上它
-            # 一行分录都没有、也没有期初快照 —— 算出来是 **0**。
-            #
-            # 于是「2025-01 ~ 2025-12」这个区间的期初恒为 0、期末也跟着错，
-            # 而**行内自洽**（期初 + 区间发生额 = 期末），只有与单期查询
-            # 交叉核对才看得出来。「给我 2025 年这一年的余额」是最自然的
-            # 提问之一，它拿到的是错数。
-            #
-            # 现在改成直接取**起始期自己的期初**（``compute(ids, from_ord)``），
-            # 口径与单期查询**逐字一致** —— 同一期末日期、两种查法，期末合计
-            # 必须相等（``balance_sheet_of_accounts`` 的区间闸门守着这条）。
-            open_map = self.compute(ids, from_ord)
-            moves = self.range_movements(ids, from_ord, to_ord)
+            fmap = self.compute(ids, to_ord)
+            out: list[MergedFigures] = []
+            for _code, members in groups.items():
+                first, last = members[0], members[-1]
+                opening = fmap[first.id].opening
+                dr = sum((fmap[m.id].period_dr for m in members), ZERO)
+                cr = sum((fmap[m.id].period_cr for m in members), ZERO)
+                out.append(MergedFigures(
+                    subject=last,
+                    opening=opening,
+                    period_dr=dr,
+                    period_cr=cr,
+                    ytd_dr=fmap[last.id].dr_cum,
+                    ytd_cr=fmap[last.id].cr_cum,
+                    closing=opening + dr - cr,
+                ))
+            return out
 
-        out: list[MergedFigures] = []
+        # 区间模式：一次拉取发生额，只对首年科目算期初、对末年科目算本年累计，
+        # 区间发生额直接从已索引的 moves_by_sid 单趟汇总（省去重复 compute 与 range_movements）。
+        moves_dict = self._cum_movements(to_ord, None if len(ids) >= 100 else ids)
+        moves_by_sid = self._index_moves_by_sid(moves_dict)
+        first_ids = list({members[0].id for members in groups.values()})
+        last_ids = list({members[-1].id for members in groups.values()})
+        fmap = self.compute(last_ids, to_ord)
+        open_map = self.compute(first_ids, from_ord)
+
+        out = []
         for _code, members in groups.items():
             first, last = members[0], members[-1]
-            if open_map is not None:
-                # ``first`` 是组里**最早**那一年的行 —— 也就是区间起始期
-                # 所属年度的那一行（区间涉及哪几年，取的就是哪几年的表）。
-                opening = open_map[first.id].opening
-            else:
-                opening = fmap[first.id].opening
-            dr = sum((moves.get(m.id, (ZERO, ZERO))[0] for m in members), ZERO)
-            cr = sum((moves.get(m.id, (ZERO, ZERO))[1] for m in members), ZERO)
+            opening = open_map[first.id].opening
+            dr = ZERO
+            cr = ZERO
+            for m in members:
+                s_moves = moves_by_sid.get(m.id)
+                if s_moves:
+                    for o, mdr, mcr in s_moves:
+                        if o < from_ord:
+                            continue
+                        if o > to_ord:
+                            break
+                        dr += mdr
+                        cr += mcr
             out.append(MergedFigures(
                 subject=last,
                 opening=opening,

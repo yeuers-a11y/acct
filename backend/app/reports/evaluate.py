@@ -170,6 +170,7 @@ class ReportContext:
         # 账套里真实存在的会计期间：(年, 月) -> Period。期间字面量必须指向
         # 其中一个（见 resolve_period）。
         self._known_periods_cache: Optional[dict[tuple[int, int], Period]] = None
+        self._cf_period_amount: Optional[Decimal] = None
         self._load_formulas()
 
     @property
@@ -409,6 +410,18 @@ class ReportContext:
         账套 / 期间 ord / 记账状态过滤），只把「排除 CARRY_FORWARD」换成
         「只要 CARRY_FORWARD」。它不是第三套口径。
         """
+        if self._cf_period_amount is not None:
+            return self._cf_period_amount
+        from app.ledger.cache import cache_for
+        cache = cache_for("report_cf_period", maxsize=1024, ttl_seconds=60.0)
+        cache_key = (
+            "cf_period_amt", self.book.id, self.period.id,
+            self.include_unposted, int(getattr(self.book, "data_version", 0) or 0),
+        )
+        cached = cache.get(cache_key)
+        if cached is not None:
+            self._cf_period_amount = cached
+            return cached
         stmt = (
             select(func.coalesce(
                 func.sum(Entry.amount).filter(Entry.direction == "DEBIT"), 0))
@@ -423,7 +436,10 @@ class ReportContext:
         if not self.include_unposted:
             stmt = stmt.where(Voucher.status == "POSTED")
         (dr,) = self.db.execute(stmt).one()
-        return Decimal(dr)
+        val = Decimal(dr)
+        cache.set(cache_key, val)
+        self._cf_period_amount = val
+        return val
 
     # -- 单元格（带记忆化与环检测） --
     def cell(self, row: int, col: int) -> Decimal:

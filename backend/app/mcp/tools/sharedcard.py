@@ -125,7 +125,7 @@ def _write_ctx(tc):
         if user is None:
             raise McpNotFoundError("当前账号不存在")
         require_sharedcard_access(db, user)
-        yield Ctx(db, user)
+        yield Ctx(db, user, autocommit=False)
         db.commit()
     except HTTPException as exc:
         db.rollback()
@@ -208,6 +208,83 @@ def card_for_subject(tc, book_id: int, subject_code: str) -> Optional[dict]:
             "account_no": card.account_no or "",
             "currency": card.currency or "CNY",
         }
+
+
+def cards_for_book_mcp(tc, book_id: int) -> list[dict]:
+    """轻量列出某本账所属的共享卡（含成员与是否有对账单），供 list_fund_sources 使用。"""
+    if cards_of is not _DEFAULT_CARDS_OF:
+        return [
+            card for card in cards_of(tc)
+            if any(int(m.get("book_id") or 0) == int(book_id) and m.get("enabled", True)
+                   for m in (card.get("members") or []))
+        ]
+    with _host_errors():
+        user = tc.db.get(SysUser, int(tc.principal.user_id))
+        if user is None:
+            return []
+        require_sharedcard_access(tc.db, user)
+        from sqlalchemy import func
+        from app.models import Book, SharedCardStmt
+        from app.sharedcard.ctx import visible_card_clause
+
+        cards = list(tc.db.scalars(
+            select(SharedCardCard)
+            .join(SharedCardMember, SharedCardMember.card_id == SharedCardCard.id)
+            .where(
+                visible_card_clause(user.id),
+                SharedCardMember.book_id == int(book_id),
+                SharedCardMember.enabled.is_(True),
+            )
+            .distinct()
+            .order_by(SharedCardCard.id.asc())
+        ).all())
+        if not cards:
+            return []
+        card_ids = [int(c.id) for c in cards]
+        member_rows = tc.db.execute(
+            select(
+                SharedCardMember.card_id,
+                SharedCardMember.book_id,
+                SharedCardMember.subject_code,
+                SharedCardMember.enabled,
+                Book.name,
+            )
+            .outerjoin(Book, Book.id == SharedCardMember.book_id)
+            .where(SharedCardMember.card_id.in_(card_ids))
+            .order_by(SharedCardMember.card_id.asc(), SharedCardMember.id.asc())
+        ).all()
+        members_by_card: dict[int, list[dict]] = {}
+        for cid, bid, scode, enabled, bname in member_rows:
+            members_by_card.setdefault(int(cid), []).append({
+                "book_id": int(bid),
+                "book_name": bname or "",
+                "subject_code": scode or "",
+                "enabled": bool(enabled),
+            })
+        stmt_by_card: dict[int, int] = {
+            int(cid): int(sid)
+            for cid, sid in tc.db.execute(
+                select(SharedCardStmt.card_id, func.max(SharedCardStmt.id))
+                .where(SharedCardStmt.card_id.in_(card_ids))
+                .group_by(SharedCardStmt.card_id)
+            ).all()
+            if sid is not None
+        }
+        out: list[dict] = []
+        for c in cards:
+            cid = int(c.id)
+            sid = stmt_by_card.get(cid)
+            out.append({
+                "id": cid,
+                "name": c.name or "",
+                "bank_name": c.bank_name or "",
+                "account_no": c.account_no or "",
+                "currency": c.currency or "CNY",
+                "members": members_by_card.get(cid, []),
+                "summary": {"statement_id": sid} if sid is not None else {},
+            })
+        return out
+
 
 
 def fund_line_of(tc, card_id: int, *, month: str | None = None,

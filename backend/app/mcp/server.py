@@ -461,7 +461,7 @@ _PARAM_HINTS: dict[str, tuple[str, ...]] = {
 
 
 def _strip_schema_titles(schema: object) -> None:
-    """递归移除 Pydantic JSON Schema 里冗余的 title 键，减少 tools/list 体积。"""
+    """递归移除 Pydantic JSON Schema 里冗余的 title、2 分支 anyOf[T, null] 与 default: null。"""
     if isinstance(schema, dict):
         schema.pop("title", None)
         props = schema.get("properties")
@@ -482,6 +482,26 @@ def _strip_schema_titles(schema: object) -> None:
             if isinstance(seq, list):
                 for item in seq:
                     _strip_schema_titles(item)
+        # 折叠 Pydantic 为 Optional[T] 生成的 2 分支 anyOf: [{type: T, ...}, {type: "null"}]，
+        # 转为 JSON Schema 2020-12 联合类型 type: [T, "null"] 并去掉冗余 default: null。
+        any_of = schema.get("anyOf")
+        if isinstance(any_of, list) and len(any_of) == 2:
+            null_idx = next(
+                (i for i, b in enumerate(any_of)
+                 if isinstance(b, dict) and b == {"type": "null"}),
+                None,
+            )
+            if null_idx is not None:
+                other = any_of[1 - null_idx]
+                if isinstance(other, dict) and isinstance(other.get("type"), str):
+                    schema.pop("anyOf", None)
+                    for k, v in other.items():
+                        if k == "type":
+                            schema["type"] = [v, "null"]
+                        elif k not in schema:
+                            schema[k] = v
+                    if "default" in schema and schema["default"] is None:
+                        schema.pop("default", None)
 
 
 _REMOVED_CALIBER_HINTS: dict[str, str] = {
@@ -550,8 +570,15 @@ class AcctMCPServer(MCPServer):
     """不对外发布 ``outputSchema``、按能力动态过滤写工具、拦截未知参数并中文化顶层校验错误的 MCP 服务端。"""
 
     async def list_tools(self):
+        hidden = frozenset(_hidden_write_tools())
+        cache = getattr(self, "_tools_list_cache", None)
+        if cache is None:
+            cache = {}
+            self._tools_list_cache = cache
+        cached = cache.get(hidden)
+        if cached is not None:
+            return cached
         tools = await super().list_tools()
-        hidden = _hidden_write_tools()
         visible = []
         for tool in tools:
             if hidden and tool.name in hidden:
@@ -560,6 +587,7 @@ class AcctMCPServer(MCPServer):
             if isinstance(tool.input_schema, dict):
                 _strip_schema_titles(tool.input_schema)
             visible.append(tool)
+        cache[hidden] = visible
         return visible
 
     async def call_tool(self, name: str, arguments: dict, context=None):
@@ -569,6 +597,7 @@ class AcctMCPServer(MCPServer):
         from app.mcp.errors import McpBadRequest, _format_validation_error
         from app.mcp.tools.base import _output_model_of
 
+        is_compact = getattr(settings, "mcp_response_format", "compact") == "compact"
         tool = self._tool_manager.get_tool(name)
         result = None
         if tool is not None and isinstance(arguments, dict):
@@ -580,7 +609,13 @@ class AcctMCPServer(MCPServer):
                     msg = _unknown_args_message(name, unknown, allowed)
                     result = McpBadRequest(msg).to_result(_output_model_of(tool.fn))
 
+        pre_rendered: Optional[str] = None
         if result is None:
+            slot = None
+            slot_token = None
+            if is_compact:
+                from app.mcp.compact import bind_compact_slot, reset_compact_slot
+                slot, slot_token = bind_compact_slot()
             try:
                 result = await super().call_tool(name, arguments, context)
             except ToolError as exc:
@@ -594,13 +629,20 @@ class AcctMCPServer(MCPServer):
                         raise ToolError(friendly) from exc.__cause__
                 else:
                     raise
+            finally:
+                if slot_token is not None:
+                    from app.mcp.compact import reset_compact_slot
+                    reset_compact_slot(slot_token)
+            if slot is not None:
+                pre_rendered = slot.get("text")
 
-        if getattr(settings, "mcp_response_format", "compact") == "compact":
+        if is_compact:
             from app.mcp.compact import apply_compact_response
 
             result = apply_compact_response(
                 result,
                 omit_structured=bool(getattr(settings, "mcp_compact_omit_structured", True)),
+                pre_rendered=pre_rendered,
             )
         return result
 

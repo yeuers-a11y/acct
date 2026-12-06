@@ -48,6 +48,7 @@ from app.mcp.caliber import (
     all_periods,
     current_period,
     find_period_by_code,
+    get_subject_catalogs,
     money_str,
     money_value,
     orient,
@@ -227,10 +228,10 @@ def _pl_subjects(db, book_id: int, year: int,
     末级的判据用 ``parent_id``（谁是谁的父），而不是 ``is_leaf`` 字段 ——
     引擎的上卷也是按 ``parent_id`` 走的，两边用同一套判据才不会分叉。
     """
-    subjects = subjects_of(db, book_id, year)
-    child_ids = {s.parent_id for s in subjects if s.parent_id is not None}
-    out: list[Subject] = []
-    for s in subjects:
+    catalog = get_subject_catalogs(db, [(book_id, year)])[(book_id, year)]
+    child_ids = set(catalog.children_by_parent.keys())
+    out = []
+    for s in catalog.entries:
         if (s.category or "") not in PL_CATEGORIES:
             continue
         if s.id in child_ids:
@@ -284,7 +285,7 @@ def _subject_buckets(db, book_id: int, year: int, subjects: list[Subject],
     这些名字，调用方只能靠反推 —— 而反推错了就会把收入与费用说反，
     数字看着仍然合理。
     """
-    by_id = {s.id: s for s in subjects_of(db, book_id, year)}
+    by_id = get_subject_catalogs(db, [(book_id, year)])[(book_id, year)].by_id
     buckets: dict[int, dict[str, Any]] = {}
     for s in subjects:
         root = s
@@ -855,7 +856,7 @@ def _pl_roots(db, book_id: int, year: int) -> list[Subject]:
     末级相加与父科目的引擎值**不是同一个数**。这里要的是「账上还开着多少
     损益」，必须取顶层科目的引擎值。
     """
-    subjects = subjects_of(db, book_id, year)
+    subjects = get_subject_catalogs(db, [(book_id, year)])[(book_id, year)].entries
     profit_ids = {s.id for s in subjects if (s.category or "") in PL_CATEGORIES}
     return [s for s in subjects
             if s.id in profit_ids and s.parent_id not in profit_ids]
@@ -1044,7 +1045,7 @@ def _report_checks(db, book_id: int, template: ReportTemplate, result: dict,
     reasons: list[str] = []
 
     subjects = (eval_ctx.subjects if eval_ctx is not None
-                else {s.code: s for s in subjects_of(db, book_id, period.year)})
+                else {s.code: s for s in get_subject_catalogs(db, [(book_id, period.year)])[(book_id, period.year)].entries})
     kind_of = {int(c["col_no"]): (c.get("kind") or "") for c in result.get("cols") or []}
 
     missing: list[str] = []

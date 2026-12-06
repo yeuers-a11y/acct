@@ -293,6 +293,8 @@ class McpPrincipal:
     username: str
     token_id: int
     token_name: str
+    #: ``None`` 表示未预取（单测直接构造时回退查库）；``True`` / ``False`` 由 ``verify_token`` 顺手带回。
+    is_readonly_all_books: Optional[bool] = None
 
     def describe(self) -> dict:
         return {
@@ -374,6 +376,7 @@ def verify_token(db: Session, raw: str) -> McpPrincipal:
         username=user.username,
         token_id=row.id,
         token_name=row.name,
+        is_readonly_all_books=bool(getattr(user, "is_readonly_all_books", False)),
     )
 
 
@@ -409,6 +412,13 @@ def require_book_access(db: Session, principal: McpPrincipal, book_id: int) -> U
     :func:`_require_current_token_row` 那道按**账号类型**拒的前置筛。
     「只读」两道闸，都不依赖本函数放不放行。
     """
+    if principal.is_readonly_all_books is True:
+        book = db.get(Book, book_id)
+        if book is None:
+            from app.mcp.errors import McpNotFoundError
+
+            raise McpNotFoundError("账套不存在")
+        return _synthetic_readonly_link(principal.user_id, book_id)
     link = db.scalar(
         select(UserBook).where(
             UserBook.user_id == principal.user_id,
@@ -416,7 +426,7 @@ def require_book_access(db: Session, principal: McpPrincipal, book_id: int) -> U
         )
     )
     if link is None:
-        if is_readonly_all_books(db, principal.user_id):
+        if principal.is_readonly_all_books is None and is_readonly_all_books(db, principal.user_id):
             book = db.get(Book, book_id)
             if book is None:
                 from app.mcp.errors import McpNotFoundError
@@ -448,6 +458,13 @@ def require_book_with_link(
     :func:`require_book` 再 :func:`require_book_access` 会把 ``sys_user_book``
     连查两遍，而两份答案本来就出自同一条授权事实。
     """
+    if principal.is_readonly_all_books is True:
+        book = db.get(Book, book_id)
+        if book is None:
+            from app.mcp.errors import McpNotFoundError
+
+            raise McpNotFoundError("账套不存在")
+        return book, _synthetic_readonly_link(principal.user_id, book_id)
     pair = db.execute(
         select(UserBook, Book)
         .outerjoin(Book, Book.id == UserBook.book_id)
@@ -458,7 +475,7 @@ def require_book_with_link(
     ).first()
     if pair is None:
         # 全局只读查询账号在授权表里没有行，但看得见所有账套。
-        if is_readonly_all_books(db, principal.user_id):
+        if principal.is_readonly_all_books is None and is_readonly_all_books(db, principal.user_id):
             book = db.get(Book, book_id)
             if book is None:
                 from app.mcp.errors import McpNotFoundError
@@ -485,10 +502,33 @@ def accessible_books(db: Session, principal: McpPrincipal) -> list[tuple[Book, s
     签发响应与管理面列表都回带它 —— 绑定一个 OWNER 的令牌意味着 agent
     能读该用户**所有**账套，签发人必须当场知情。
     """
-    return _book_rows(db, principal.user_id)
+    return _book_rows(db, principal.user_id, readonly_all=principal.is_readonly_all_books)
 
 
-def _book_rows(db: Session, user_id: int) -> list[tuple[Book, str]]:
+def accessible_books_with_archived(
+    db: Session, principal: McpPrincipal
+) -> list[tuple[Book, str, bool]]:
+    """同 :func:`accessible_books`，额外顺手带回 ``UserBook.archived``（省一次二次查表）。"""
+    readonly_all = (
+        principal.is_readonly_all_books
+        if principal.is_readonly_all_books is not None
+        else is_readonly_all_books(db, principal.user_id)
+    )
+    if readonly_all:
+        books = db.scalars(
+            select(Book).order_by(Book.company_name, Book.name)
+        ).all()
+        return [(book, READONLY_ALL_BOOKS_ROLE, False) for book in books]
+    rows = db.execute(
+        select(Book, UserBook.role, UserBook.archived)
+        .join(UserBook, UserBook.book_id == Book.id)
+        .where(UserBook.user_id == principal.user_id)
+        .order_by(UserBook.sort_order.asc().nulls_last(), Book.company_name, Book.name)
+    ).all()
+    return [(book, role, bool(archived)) for book, role, archived in rows]
+
+
+def _book_rows(db: Session, user_id: int, *, readonly_all: Optional[bool] = None) -> list[tuple[Book, str]]:
     """账套清单的**唯一一条查询**。
 
     可见性 100% 来自 ``sys_user_book``（见本模块开头的说明），所以
@@ -505,7 +545,8 @@ def _book_rows(db: Session, user_id: int) -> list[tuple[Book, str]]:
     迟早对不上（``app/models/mcp.py`` 文件头论证过并否决掉的形状）。全集
     没有第二份清单可以跟它对账，也就没有对不上的可能。
     """
-    if is_readonly_all_books(db, user_id):
+    is_ro = readonly_all if readonly_all is not None else is_readonly_all_books(db, user_id)
+    if is_ro:
         books = db.scalars(
             select(Book).order_by(Book.company_name, Book.name)
         ).all()

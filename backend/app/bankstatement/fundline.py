@@ -13,14 +13,14 @@
 from __future__ import annotations
 
 import re
-from collections import OrderedDict, defaultdict
+from collections import Counter, OrderedDict, defaultdict
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
 from typing import Any, Optional
 
-from sqlalchemy import or_, select
-from sqlalchemy.orm import Session
+from sqlalchemy import any_, or_, select
+from sqlalchemy.orm import Session, defer
 
 from app.bankstatement.caliber import BANK_ACCOUNT_PREFIXES
 from app.models import BankStatement, BankStatementRow, Subject
@@ -256,7 +256,11 @@ def _load_scope(db: Session, book_id: int, subject: Subject,
         or_(BankStatement.account_subject_id.in_(ids),
             BankStatement.account_subject_code.in_(codes)),
     )
-    statement_stmt = select(BankStatement).where(*statement_filter)
+    statement_stmt = (
+        select(BankStatement)
+        .options(defer(BankStatement.diagnosis))
+        .where(*statement_filter)
+    )
     if from_date is not None:
         statement_stmt = statement_stmt.where(or_(
             BankStatement.period_end.is_(None),
@@ -267,19 +271,27 @@ def _load_scope(db: Session, book_id: int, subject: Subject,
             BankStatement.period_start <= to_date))
     statements = list(db.scalars(statement_stmt.order_by(
         BankStatement.period_start, BankStatement.id)).all())
+    if not statements:
+        return [], []
+    stmt_by_id = {s.id: s for s in statements}
     stmt = (
-        select(BankStatementRow, BankStatement)
-        .join(BankStatement, BankStatement.id == BankStatementRow.statement_id)
-        .where(*statement_filter, BankStatementRow.book_id == book_id)
-        .order_by(BankStatement.period_start, BankStatement.id,
-                  BankStatementRow.seq, BankStatementRow.id)
+        select(BankStatementRow)
+        .where(
+            BankStatementRow.book_id == book_id,
+            BankStatementRow.statement_id == any_(list(stmt_by_id.keys())),
+        )
     )
     if from_date is not None:
         stmt = stmt.where(BankStatementRow.tx_date >= from_date)
     if to_date is not None:
         stmt = stmt.where(BankStatementRow.tx_date <= to_date)
-    sources = [_Source(row=row, statement=statement)
-               for row, statement in db.execute(stmt).tuples().all()]
+    rows = list(db.scalars(stmt).all())
+    rows.sort(key=lambda r: (
+        stmt_by_id[r.statement_id].period_start or date.max,
+        r.statement_id, r.seq, r.id,
+    ))
+    sources = [_Source(row=row, statement=stmt_by_id[row.statement_id])
+               for row in rows]
     return sources, statements
 
 
@@ -340,29 +352,38 @@ def _sort_transactions(txns: list[_Txn]) -> tuple[list[_Txn], list[dict[str, Any
         ambiguous = False
         if len(remaining) > 1:
             picked: list[_Txn] = []
-            while remaining:
+            before_of = {id(t): _before_balance(t) for t in remaining}
+            by_before: dict[Optional[Decimal], list[_Txn]] = defaultdict(list)
+            ending_counts: Counter = Counter()
+            alive = {id(t) for t in remaining}
+            for t in remaining:
+                by_before[before_of[id(t)]].append(t)
+                if t.balance is not None:
+                    ending_counts[t.balance] += 1
+            while alive:
                 if previous is not None:
-                    matches = [txn for txn in remaining
-                               if _before_balance(txn) == previous]
+                    matches = [t for t in by_before.get(previous, ()) if id(t) in alive]
                 else:
-                    ending = {txn.balance for txn in remaining if txn.balance is not None}
-                    matches = [txn for txn in remaining
-                               if _before_balance(txn) is not None
-                               and _before_balance(txn) not in ending]
+                    matches = [t for t in remaining
+                               if id(t) in alive and before_of[id(t)] is not None
+                               and ending_counts.get(before_of[id(t)], 0) == 0]
                 if len(matches) != 1:
-                    if remaining:
+                    rest = [t for t in remaining if id(t) in alive]
+                    if rest:
                         ambiguous = True
                         issues.append(_issue(
                             "AMBIGUOUS_ORDER",
                             "同一日期时间有多笔流水，余额链无法唯一确定先后；"
                             "已按来源顺序排列，请人工确认。",
-                            txn=remaining[0], severity="warning"))
-                    picked.extend(remaining)
+                            txn=rest[0], severity="warning"))
+                    picked.extend(rest)
                     break
                 txn = matches[0]
                 picked.append(txn)
-                remaining.remove(txn)
-                previous = txn.balance if txn.balance is not None else previous
+                alive.remove(id(txn))
+                if txn.balance is not None:
+                    ending_counts[txn.balance] -= 1
+                    previous = txn.balance
             ordered.extend(picked)
         else:
             ordered.extend(remaining)
@@ -612,7 +633,17 @@ def account_line(db: Session, book_id: int, subject_id: int,
     txns, merge_issues, raw_count = _merge_sources(sources)
     txns, order_issues = _sort_transactions(txns)
     statement_issues = _statement_checks(statements, sources, txns, from_date, to_date)
-    overlap_issues = _ambiguous_overlaps(txns)
+    has_stmt_overlap = False
+    if len(statements) >= 2:
+        dated_stmts = [s for s in statements if s.period_start and s.period_end]
+        for i, a in enumerate(dated_stmts):
+            for b in dated_stmts[i + 1:]:
+                if a.period_start <= b.period_end and b.period_start <= a.period_end:
+                    has_stmt_overlap = True
+                    break
+            if has_stmt_overlap:
+                break
+    overlap_issues = _ambiguous_overlaps(txns) if has_stmt_overlap else []
     chain_status, chain_issues, opening, closing = _chain_checks(txns)
     issues = [*statement_issues, *_account_conflicts(statements),
               *merge_issues, *order_issues, *overlap_issues, *chain_issues]

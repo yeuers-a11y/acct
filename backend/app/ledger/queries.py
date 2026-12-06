@@ -392,16 +392,23 @@ def detail_ledger(
     for period in periods:
         first_period_by_year.setdefault(period.year, period)
 
-    all_subjects = subjects if subjects is not None else subject_tree(db, book_id, year)
-    children: dict[int, list[Subject]] = defaultdict(list)
-    by_id = {s.id: s for s in all_subjects}
-    for child in all_subjects:
-        if child.parent_id in by_id:
-            children[child.parent_id].append(child)
-    for siblings in children.values():
-        siblings.sort(key=subject_code_order)
-
-    comprehensive = bool(children.get(subject.id))
+    leaf_fast = (subjects is None and bool(subject.is_leaf)
+                 and from_subject_id is None and to_subject_id is None)
+    if leaf_fast:
+        all_subjects = [subject]
+        children: dict[int, list[Subject]] = defaultdict(list)
+        by_id = {subject.id: subject}
+        comprehensive = False
+    else:
+        all_subjects = subjects if subjects is not None else subject_tree(db, book_id, year)
+        children = defaultdict(list)
+        by_id = {s.id: s for s in all_subjects}
+        for child in all_subjects:
+            if child.parent_id in by_id:
+                children[child.parent_id].append(child)
+        for siblings in children.values():
+            siblings.sort(key=subject_code_order)
+        comprehensive = bool(children.get(subject.id))
     selected_branches: list[Subject] = []
     range_start = range_end = None
     if comprehensive:
@@ -475,16 +482,34 @@ def detail_ledger(
     if len(years_in_range) > 1:
         from_year = min(years_in_range)
         code_to_row = {s.code: s for s in all_subjects}
-        for y in sorted(years_in_range):
-            for s in subject_tree(db, book_id, y):
-                target = code_to_row.get(s.code)
+        if not comprehensive:
+            cross_rows = db.execute(
+                select(Subject.id, Subject.year, Subject.code).where(
+                    Subject.book_id == book_id,
+                    Subject.year.in_(sorted(years_in_range)),
+                    Subject.code == subject.code,
+                )
+            ).all()
+            for sid, sy, scode in cross_rows:
+                target = code_to_row.get(scode)
                 if target is None:
                     continue
-                id_to_row[s.id] = target.id
+                id_to_row[int(sid)] = target.id
                 if target.id in query_ids:
-                    query_ids.add(s.id)
-                if y == from_year and target.id in selected_leaf_ids:
-                    opening_id_of[target.id] = s.id
+                    query_ids.add(int(sid))
+                if int(sy) == from_year and target.id in selected_leaf_ids:
+                    opening_id_of[target.id] = int(sid)
+        else:
+            for y in sorted(years_in_range):
+                for s in subject_tree(db, book_id, y):
+                    target = code_to_row.get(s.code)
+                    if target is None:
+                        continue
+                    id_to_row[s.id] = target.id
+                    if target.id in query_ids:
+                        query_ids.add(s.id)
+                    if y == from_year and target.id in selected_leaf_ids:
+                        opening_id_of[target.id] = s.id
 
     # 只计算本次范围内的末级科目。父级期初快照会包含所有子科目，不能直接拿来
     # 作为缩小范围后的期初余额；逐个汇总选中的末级科目才能排除范围外分支。

@@ -925,13 +925,25 @@ def find_subjects(
         if year is not None:
             target_pairs = [(bid, int(year)) for bid in sorted(target_ids)]
         else:
-            # 每本账按其「当前在记年度」查，通过 data_version 科目目录缓存零 CTE 完成筛选
-            yprog = _year_progress(db, target_ids)
+            # 每本账按其「当前在记年度」查：仅查 Period + EXISTS(Voucher) 求最大有凭证年度，
+            # 避免扫全库所有凭证计数。
+            from sqlalchemy import exists as sa_exists
+            max_v_year = dict(db.execute(
+                select(Period.book_id, func.max(Period.year))
+                .where(
+                    Period.book_id.in_(target_ids),
+                    sa_exists(
+                        select(1).where(
+                            Voucher.book_id == Period.book_id,
+                            Voucher.period_id == Period.id,
+                        )
+                    ),
+                )
+                .group_by(Period.book_id)
+            ).all())
             target_pairs = []
             for b in sorted(target_books, key=lambda x: x.id):
-                y_list = yprog.get(b.id, [])
-                with_v = [y["year"] for y in y_list if (y.get("vouchers") or 0) > 0]
-                cur_y = max(with_v) if with_v else int(b.start_year)
+                cur_y = int(max_v_year[b.id]) if max_v_year.get(b.id) is not None else int(b.start_year)
                 target_pairs.append((b.id, cur_y))
 
         catalogs = get_subject_catalogs(db, target_pairs)
@@ -1081,6 +1093,7 @@ def find_subjects(
     # 当年度命中很少、别的年度命中很多时，只回当年度的结果会让调用方以为
     # 「这个业务根本没有科目」。这里把分布直接说出来，调用方一眼能看出
     # 「换个说法再查」。
+    probed_other_years: Optional[list[int]] = None
     if (kw_clauses and not (clean_exact or clean_prefix or clean_parent)
             and total <= 20):
         # 年度清单走 book_year（**不是 subject**）：热缓存下这次探测不能扫
@@ -1090,6 +1103,7 @@ def find_subjects(
                 select(BookYear.year).where(BookYear.book_id == book_id)
             ).all()
             if int(y) != resolved_year)
+        probed_other_years = []
         if other_years:
             # 别的年度的科目树走**同一个目录缓存**（按 book.data_version 强一致），
             # 所以热缓存下这里不发 SQL。
@@ -1100,6 +1114,7 @@ def find_subjects(
                 n = len(_filter_catalog(cat)) if cat is not None else 0
                 if n:
                     others.append((y, n))
+                    probed_other_years.append(y)
             if others:
                 notes.append(
                     "同一关键词在其它会计年度的命中数："
@@ -1115,11 +1130,14 @@ def find_subjects(
             notes.append(
                 f"该账套 {resolved_year} 年还没有科目表；"
                 f"现有科目表的年度是 {known_years(db, book_id) or '（无）'}。")
-        # 单条 DISTINCT year SQL 直查持久化列 Subject.full_path（走 pg_trgm 索引，无递归 CTE）。
-        other_scope = and_(Subject.book_id == book_id, Subject.year != resolved_year)
-        other_conds = _sql_other_year_filters(other_scope)
-        other_stmt = select(Subject.year).where(other_scope, *other_conds).distinct()
-        other = sorted(int(y) for y in db.scalars(other_stmt).all())
+        if probed_other_years is not None:
+            other = probed_other_years
+        else:
+            # 单条 DISTINCT year SQL 直查持久化列 Subject.full_path（走 pg_trgm 索引，无递归 CTE）。
+            other_scope = and_(Subject.book_id == book_id, Subject.year != resolved_year)
+            other_conds = _sql_other_year_filters(other_scope)
+            other_stmt = select(Subject.year).where(other_scope, *other_conds).distinct()
+            other = sorted(int(y) for y in db.scalars(other_stmt).all())
         if other:
             what = "编码" if (clean_exact or clean_prefix or clean_parent) else "关键字"
             hint = (f"本次查的是 {resolved_year} 年度科目表，没有命中；"
@@ -1193,41 +1211,33 @@ def accounting_context(ctx: Context, book_id: BookId) -> AccountingContextResult
     current_subject_count = counts.get(current_year, 0)
     current_vouchers = progress.get(current_year, {}).get("vouchers", 0)
 
-    now = current_period(db, book_id)
+    # 一次拉出全部期间，内存直接推出 latest_closed_period，无凭证时直接推出 current_period。
+    all_periods_list = all_periods(db, book_id)
+    now = (current_period(db, book_id) if with_v_years
+           else (all_periods_list[-1] if all_periods_list else None))
     now_out = None
     if now is not None:
         now_out = {"code": now.code, "id": now.id, "year": now.year,
                    "month": now.month, "locked": bool(now.locked)}
 
-    closed = latest_closed_period(db, book_id)
+    locked_periods = [p for p in all_periods_list if p.locked]
+    closed = locked_periods[-1] if locked_periods else None
     closed_out = None
     if closed is not None:
         closed_out = {"code": closed.code, "id": closed.id,
                       "locked": bool(closed.locked), "closed_at": iso(closed.closed_at)}
 
-    # SQL 直接过滤现金类科目，避免水化整张年度 1,000+ 科目 ORM 对象。
+    # 复用进程内 SubjectCatalog 缓存筛现金类科目，热缓存 0 SQL。
     from app.mcp.caliber import CASH_SUBJECT_PREFIXES
-    cash_rows = db.scalars(
-        select(Subject)
-        .where(
-            Subject.book_id == book_id,
-            Subject.year == current_year,
-            or_(*[Subject.code.startswith(p) for p in CASH_SUBJECT_PREFIXES]),
-        )
-        .order_by(Subject.code)
-    ).all()
+    cur_cat = get_subject_catalogs(db, [(book_id, current_year)])[(book_id, current_year)]
     cash_subjects = [
         {"id": s.id, "code": s.code, "name": s.name, "year": s.year,
          "is_leaf": bool(s.is_leaf), "active": bool(s.active)}
-        for s in cash_rows
+        for s in cur_cat.entries
+        if s.code.startswith(CASH_SUBJECT_PREFIXES)
     ]
     templates = _available_templates(db, book_id)
 
-    # **记账进度视图** —— 「记到哪一步了」这个问题横跨三个工具，原来只能
-    # 三处拼（list_books 有张数没结账水位、accounting_context 有水位没张数、
-    # list_periods 有逐期明细没汇总）。实测「优雅」连续 18 期没结账，
-    # 这个事实从任何一个字段都读不出来。
-    all_periods_list = all_periods(db, book_id)
     posting_out = _posting_progress(
         db, book_id,
         periods=all_periods_list,

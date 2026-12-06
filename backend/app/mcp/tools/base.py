@@ -607,6 +607,8 @@ def mcp_tool(*, name: str, description: str = ""):
                         _state.tc = None
                     if tc.result_count is None:
                         tc.result_count = _count_of(result)
+                    # maybe_spill 是纯内存序列化 + 磁盘 I/O，提前归还 DB 连接避免占用小连接池。
+                    tc.release_db()
                     # 返回体过大 ⇒ 落文件、留预览（见 app/mcp/artifacts.py）。
                     # 截断后的行数**不进审计**：审计记的是这次查到了多少行。
                     try:

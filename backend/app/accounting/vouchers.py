@@ -7,7 +7,8 @@ from datetime import date, datetime, timezone
 from decimal import Decimal
 from typing import Optional, Sequence
 
-from sqlalchemy import Integer, Numeric, Select, and_, exists, func, not_, or_, select, tuple_
+from sqlalchemy import (Integer, Numeric, Select, and_, any_, exists, false, func,
+                        intersect, not_, or_, select, tuple_, union)
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, aliased, selectinload
 
@@ -2054,12 +2055,44 @@ def keyword_entry_exists(book_id: int, keyword: str, *, extra_subject_ids: list[
     ))
 
 
+def _token_voucher_ids_subquery(
+    book_id: int,
+    tok: str,
+    *,
+    extra_subject_ids: list[int] | None = None,
+    from_ord: int | None = None,
+    to_ord: int | None = None,
+):
+    """单关键词词元的非相关 UNION 凭证 ID 子查询，避免 OR + 相关 EXISTS SubPlan。"""
+    like = f"%{tok}%"
+    v_match = select(Voucher.id.label("vid")).where(
+        Voucher.book_id == book_id,
+        or_(Voucher.voucher_no.ilike(like), Voucher.remark.ilike(like)),
+    )
+    e_conds = [Entry.book_id == book_id, Entry.summary.ilike(like)]
+    if from_ord is not None:
+        e_conds.append(Entry.period_ord >= from_ord)
+    if to_ord is not None:
+        e_conds.append(Entry.period_ord <= to_ord)
+    e_match = select(Entry.voucher_id.label("vid")).where(*e_conds)
+    branches = [v_match, e_match]
+    if extra_subject_ids:
+        s_conds = [Entry.subject_id.in_(extra_subject_ids)]
+        if from_ord is not None:
+            s_conds.append(Entry.period_ord >= from_ord)
+        if to_ord is not None:
+            s_conds.append(Entry.period_ord <= to_ord)
+        branches.append(select(Entry.voucher_id.label("vid")).where(*s_conds))
+    return union(*branches)
+
+
 def voucher_selection(
     book_id: int,
     *,
     from_period: Period | None = None,
     to_period: Period | None = None,
     years: Sequence[int] | None = None,
+    period_ids: Sequence[int] | None = None,
     date_from: date | None = None,
     date_to: date | None = None,
     status: str | None = None,
@@ -2081,25 +2114,22 @@ def voucher_selection(
     if voucher_ids is not None:
         stmt = stmt.where(Voucher.id.in_(voucher_ids))
 
-    if from_period:
-        stmt = stmt.where(
-            Voucher.period_id.in_(
-                select(Period.id).where(Period.book_id == book_id, Period.ord >= from_period.ord)
-            )
-        )
-    if to_period:
-        stmt = stmt.where(
-            Voucher.period_id.in_(
-                select(Period.id).where(Period.book_id == book_id, Period.ord <= to_period.ord)
-            )
-        )
-    if years is not None:
-        year_list = sorted({int(y) for y in years})
-        stmt = stmt.where(
-            Voucher.period_id.in_(
-                select(Period.id).where(Period.book_id == book_id, Period.year.in_(year_list))
-            )
-        )
+    if period_ids is not None:
+        pids = list(dict.fromkeys(int(pid) for pid in period_ids))
+        if not pids:
+            stmt = stmt.where(false())
+        else:
+            stmt = stmt.where(Voucher.period_id == any_(pids))
+    elif from_period is not None or to_period is not None or years is not None:
+        p_conds = [Period.book_id == book_id]
+        if from_period is not None:
+            p_conds.append(Period.ord >= from_period.ord)
+        if to_period is not None:
+            p_conds.append(Period.ord <= to_period.ord)
+        if years is not None:
+            year_list = sorted({int(y) for y in years})
+            p_conds.append(Period.year.in_(year_list))
+        stmt = stmt.where(Voucher.period_id.in_(select(Period.id).where(*p_conds)))
     if date_from:
         stmt = stmt.where(Voucher.voucher_date >= date_from)
     if date_to:
@@ -2108,27 +2138,26 @@ def voucher_selection(
         stmt = stmt.where(Voucher.status == status)
     if source:
         stmt = stmt.where(Voucher.source == source)
+    from_ord = from_period.ord if from_period is not None else None
+    to_ord = to_period.ord if to_period is not None else None
+    token_queries = []
     if keyword:
-        tokens = split_keyword_tokens(keyword)
-        for tok in tokens:
-            like = f"%{tok}%"
-            stmt = stmt.where(
-                or_(
-                    Voucher.voucher_no.ilike(like),
-                    Voucher.remark.ilike(like),
-                    keyword_entry_exists(book_id, tok),
-                )
+        for tok in split_keyword_tokens(keyword):
+            token_queries.append(
+                _token_voucher_ids_subquery(book_id, tok, from_ord=from_ord, to_ord=to_ord)
             )
     if any_keyword_tokens:
         for tok, sids in any_keyword_tokens:
-            like = f"%{tok}%"
-            stmt = stmt.where(
-                or_(
-                    Voucher.voucher_no.ilike(like),
-                    Voucher.remark.ilike(like),
-                    keyword_entry_exists(book_id, tok, extra_subject_ids=sids or None),
+            token_queries.append(
+                _token_voucher_ids_subquery(
+                    book_id, tok, extra_subject_ids=sids or None,
+                    from_ord=from_ord, to_ord=to_ord,
                 )
             )
+    if len(token_queries) == 1:
+        stmt = stmt.where(Voucher.id.in_(token_queries[0]))
+    elif len(token_queries) > 1:
+        stmt = stmt.where(Voucher.id.in_(intersect(*token_queries)))
     if subject_id is not None and subject_ids:
         # 两个参数同时给：取**并集**（单值那个不能被静默丢掉 —— 少一个
         # 过滤条件，返回的凭证会比调用方要的宽）。

@@ -37,7 +37,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any, Optional
 
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import and_, func, or_, select, tuple_
 from sqlalchemy.orm import Session
 
 from app.models import Book, BookYear, Entry, Period, PeriodOpening, Subject, Voucher
@@ -246,8 +246,8 @@ def init_states(db: Session, books: list[Book],
         return {}
     ids = [b.id for b in books]
     year_of = years if years is not None else _current_years(db, books)
-    wanted = set(year_of.values())
-    if not wanted:
+    pairs = list(dict.fromkeys((b.id, int(year_of[b.id])) for b in books if b.id in year_of))
+    if not pairs:
         return {}
 
     def grouped(stmt) -> dict[tuple[int, int], int]:
@@ -255,20 +255,20 @@ def init_states(db: Session, books: list[Book],
 
     subjects = grouped(
         select(Subject.book_id, Subject.year, func.count())
-        .where(Subject.book_id.in_(ids), Subject.year.in_(wanted))
+        .where(tuple_(Subject.book_id, Subject.year).in_(pairs))
         .group_by(Subject.book_id, Subject.year)
     )
     if include_write_checks:
         vouchers = grouped(
             select(Period.book_id, Period.year, func.count(Voucher.id))
             .join(Voucher, Voucher.period_id == Period.id)
-            .where(Period.book_id.in_(ids), Period.year.in_(wanted))
+            .where(tuple_(Period.book_id, Period.year).in_(pairs))
             .group_by(Period.book_id, Period.year)
         )
         entries = grouped(
             select(Period.book_id, Period.year, func.count(Entry.id))
             .join(Entry, and_period_ord(Entry, Period))
-            .where(Period.book_id.in_(ids), Period.year.in_(wanted))
+            .where(tuple_(Period.book_id, Period.year).in_(pairs))
             .group_by(Period.book_id, Period.year)
         )
     else:
@@ -277,16 +277,15 @@ def init_states(db: Session, books: list[Book],
     openings = grouped(
         select(Period.book_id, Period.year, func.count(PeriodOpening.id))
         .join(PeriodOpening, PeriodOpening.period_id == Period.id)
-        .where(Period.book_id.in_(ids), Period.year.in_(wanted))
+        .where(tuple_(Period.book_id, Period.year).in_(pairs))
         .group_by(Period.book_id, Period.year)
     )
-    # 批量加载全部 (book_id, year) 的 BookYear，消除逐账套 N+1 查询。
+    # 批量加载全部 (book_id, year) 的 BookYear，精确 (book_id, year) 元组匹配避免笛卡尔积。
     book_years = {
         (by.book_id, by.year): by
         for by in db.scalars(
             select(BookYear).where(
-                BookYear.book_id.in_(ids),
-                BookYear.year.in_(wanted),
+                tuple_(BookYear.book_id, BookYear.year).in_(pairs),
             )
         ).all()
     }

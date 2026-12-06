@@ -224,7 +224,8 @@ def ledger_read(db, user, book_id: int, period_id: int, *,
 def detail_ledger_read(db, user, book_id: int, subject_codes: list[str],
                        from_period_id: int, to_period_id: int, *,
                        include_unposted: bool = True,
-                       subjects=None):
+                       subjects=None,
+                       eng=None):
     """某账套某段期间的**明细账**（逐笔 + 期初 + 本月合计 + 累计）。
 
     **为什么「余额怎么滚」只能有一份**：期初余额来自**引擎**（含结转、含跨年
@@ -277,7 +278,8 @@ def detail_ledger_read(db, user, book_id: int, subject_codes: list[str],
     by_code = {item.code: item for item in subjects}
     # **一个引擎算到底 + 先一次性预热全部目标科目的发生额**：
     # 避免 detail_ledger 逐科目调用 eng.compute([target.id]) 触发 N 次独立 SQL 聚合。
-    eng = LedgerEngine.for_ledger(db, book.id, bool(include_unposted))
+    if eng is None:
+        eng = LedgerEngine.for_ledger(db, book.id, bool(include_unposted))
     resolved_targets: list[tuple[str, Subject | None]] = []
     for code in codes:
         target = by_code.get(code)

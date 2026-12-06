@@ -1022,6 +1022,7 @@ def test_head_是本文件认识的那一版():
         "0072_subject_full_path_trgm",        # 科目全路径冗余列 + 双向同步触发器 + pg_trgm GIN 检索索引
         "0073_taxdecl_account_settings",      # 税务申报比对的科目设置表
         "0074_taxdecl_drop_net_items",        # 删掉「应交税费/应交增值税」两项设置（不比净额了）
+        "0075_mcp_perf_indexes",              # MCP 性能优化：共享卡、银行流水、凭证与发票高频查询索引补齐
     }, (
         f"head 变成了 {head_revision()!r} —— 迁移链是不是被改动了？"
         "（新增 revision 的话，把新 head 登记进上面那个集合）")

@@ -39,14 +39,15 @@ from typing import Annotated, Any, Optional, Union
 
 from mcp.server.mcpserver import Context
 from pydantic import Field
-from sqlalchemy import Numeric, and_, case, cast, exists, func, or_, select
+from sqlalchemy import Numeric, and_, any_, case, cast, column, exists, func, or_, select, union
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import aliased, selectinload
 
 from app.accounting.vouchers import side_totals
 from app.bankstatement.caliber import BANK_ACCOUNT_PREFIXES
 from app.invoice.search import _counterparty_clause, _item_clause
 from app.invoice.service import counterparty as invoice_counterparty
-from app.mcp.auth import accessible_books
+from app.mcp.auth import accessible_books_with_archived
 from app.mcp.caliber import (
     CATEGORY_CN,
     SearchClause,
@@ -191,9 +192,9 @@ def _invoice_abs_amount_expr(column_expr):
 _VOUCHER_IN_MEMORY_CAP = 5000
 
 
-#: 单个检索子句按科目 ID 枚举展开的上限；超过此数说明该词命中大面积父子树（如整栋楼），
-#: 不再把数千个 subject_id 拉回 Python 拼超大 IN(...)，改在 SQL 层按 Subject.full_path 关联匹配。
-_CLAUSE_SUBJECT_ENUM_CAP = 200
+#: 单个检索子句按科目 ID 枚举展开的上限（配合 PG ``= ANY(:sids)`` 单数组参数，
+#: 可安全覆盖跨 25 本账数百个同类科目如「装修押金」而不退化为全表扫）。
+_CLAUSE_SUBJECT_ENUM_CAP = 2000
 
 
 def _year_date_bounds(year: int) -> Optional[tuple[date, date]]:
@@ -206,6 +207,17 @@ def _year_date_bounds(year: int) -> Optional[tuple[date, date]]:
 def _clause_can_match_code(clause: SearchClause) -> bool:
     """科目编码仅含 ASCII 字符；含中文/非 ASCII 的子句不可能命中 Subject.code，省去多余 OR 让 GIN 索引直达 full_path。"""
     return any(v.isascii() for v in clause.variants)
+
+
+def _subject_text_pred(subj_model, clause: SearchClause):
+    """构造单子句匹配科目（code / full_path）的谓词：仅对纯 ASCII 变体匹配 Subject.code，
+    避免对 ``2号`` / ``2栋`` / ``2座`` 生成不可能命中的 ``code ILIKE``。"""
+    ascii_variants = tuple(v for v in clause.variants if v.isascii())
+    path_pred = clause_ilike_expr(subj_model.full_path, clause)
+    if not ascii_variants:
+        return path_pred
+    code_clause = SearchClause(raw=clause.raw, variants=ascii_variants, label=clause.label)
+    return or_(clause_ilike_expr(subj_model.code, code_clause), path_pred)
 
 
 def _search_subjects(
@@ -225,17 +237,7 @@ def _search_subjects(
     if not book_ids or not clauses:
         return 0, []
 
-    clause_conds = [
-        (
-            or_(
-                clause_ilike_expr(Subject.code, c),
-                clause_ilike_expr(Subject.full_path, c),
-            )
-            if _clause_can_match_code(c)
-            else clause_ilike_expr(Subject.full_path, c)
-        )
-        for c in clauses
-    ]
+    clause_conds = [_subject_text_pred(Subject, c) for c in clauses]
 
     if year is not None:
         paired = db.execute(
@@ -329,17 +331,11 @@ def _resolve_single_clause_subject_ids(
     * 命中 ≤ ``_CLAUSE_SUBJECT_ENUM_CAP`` 返回精确 id 列表；
     * 超过上限（如整栋楼/一级父科目）返回 ``None``，改由 SQL 层按主键查 ``Subject.full_path``。
     """
-    scope_conds = [Subject.book_id.in_(book_ids)]
+    scope_conds = [Subject.book_id == any_(book_ids)]
     if year is not None:
         scope_conds.append(Subject.year == int(year))
 
-    if _clause_can_match_code(clause):
-        text_pred = or_(
-            clause_ilike_expr(Subject.code, clause),
-            clause_ilike_expr(Subject.full_path, clause),
-        )
-    else:
-        text_pred = clause_ilike_expr(Subject.full_path, clause)
+    text_pred = _subject_text_pred(Subject, clause)
 
     rows = db.execute(
         select(Subject.id, Subject.book_id, Subject.year, Subject.code, Subject.full_path, Subject.is_leaf)
@@ -373,26 +369,31 @@ def _resolve_single_clause_subject_ids(
     return sorted(sids_acc)
 
 
-def _entry_clause_pred(e_model, clause: SearchClause, sids: Optional[list[int]]):
-    """构造单条分录命中单个 ``SearchClause`` 的 SQL 谓词（小集合用 IN，大集合用主键 EXISTS 查 full_path）。"""
+def _entry_clause_pred(e_model, clause: SearchClause, sids: Optional[list[int]], *, subj_model=None):
+    """构造单条分录命中单个 ``SearchClause`` 的 SQL 谓词。
+
+    * 传入已 JOIN 的 ``subj_model`` 时直接引用其列，避免在 ``WHERE`` / ``score`` / 窗口函数里
+      反复触发 ``Subject`` 全表扫描 SubPlan；
+    * 小/中集合 ``sids`` 使用 ``= ANY(:sids)`` 单数组参数。
+    """
     if sids is None:
-        s_alias = aliased(Subject)
-        subj_pred = (
-            or_(
-                clause_ilike_expr(s_alias.code, clause),
-                clause_ilike_expr(s_alias.full_path, clause),
+        if subj_model is not None:
+            return or_(
+                clause_ilike_expr(e_model.summary, clause),
+                _subject_text_pred(subj_model, clause),
             )
-            if _clause_can_match_code(clause)
-            else clause_ilike_expr(s_alias.full_path, clause)
-        )
+        s_alias = aliased(Subject)
         return or_(
             clause_ilike_expr(e_model.summary, clause),
-            exists(select(s_alias.id).where(s_alias.id == e_model.subject_id, subj_pred)),
+            exists(select(s_alias.id).where(
+                s_alias.id == e_model.subject_id,
+                _subject_text_pred(s_alias, clause),
+            )),
         )
     if sids:
         return or_(
             clause_ilike_expr(e_model.summary, clause),
-            e_model.subject_id.in_(sids),
+            e_model.subject_id == any_(sids),
         )
     return clause_ilike_expr(e_model.summary, clause)
 
@@ -489,35 +490,52 @@ def _search_vouchers_global(
             subject_ids_by_idx[cand_idx] = best_sids
             if best_sids is None:
                 continue
-            # 1) 凭证号 / 备注命中
-            v_stmt = select(Voucher.id).where(*conds, or_(
+            # 3 路索引驱动 UNION（凭证头 UNION 分录摘要 ix_entry_summary_trgm UNION 分录科目 ix_entry_subject_voucher），
+            # 彻底避免外层 OR 废掉 GIN/B-Tree 索引导致全表扫描 entry。
+            v_branch = select(Voucher.id.label("vid")).where(*conds, or_(
                 clause_ilike_expr(Voucher.voucher_no, best_clause),
                 clause_ilike_expr(Voucher.remark, best_clause),
             ))
             if year is not None:
-                v_stmt = v_stmt.join(Period, Period.id == Voucher.period_id)
-            v_direct = list(db.scalars(v_stmt.limit(_VOUCHER_IN_MEMORY_CAP + 1)).all())
+                v_branch = v_branch.join(Period, Period.id == Voucher.period_id)
 
-            # 2) 分录摘要 / 科目命中（直接走 ix_entry_summary_trgm 或 ix_entry_subject_ord）
-            e_stmt = (
-                select(Entry.voucher_id)
+            e_sum_branch = (
+                select(Entry.voucher_id.label("vid"))
                 .join(Voucher, Voucher.id == Entry.voucher_id)
                 .where(
-                    Entry.book_id.in_(book_ids),
-                    _entry_clause_pred(Entry, best_clause, best_sids),
+                    Entry.book_id == any_(book_ids),
+                    clause_ilike_expr(Entry.summary, best_clause),
                     *conds,
                 )
-                .distinct()
             )
             if year is not None:
-                e_stmt = e_stmt.join(Period, Period.id == Voucher.period_id)
-            e_direct = list(db.scalars(e_stmt.limit(_VOUCHER_IN_MEMORY_CAP + 1)).all())
+                e_sum_branch = e_sum_branch.join(Period, Period.id == Voucher.period_id)
 
-            cand_vids = sorted({int(x) for x in v_direct} | {int(x) for x in e_direct})
+            branches = [v_branch, e_sum_branch]
+            if best_sids:
+                e_subj_branch = (
+                    select(Entry.voucher_id.label("vid"))
+                    .join(Voucher, Voucher.id == Entry.voucher_id)
+                    .where(
+                        Entry.book_id == any_(book_ids),
+                        Entry.subject_id == any_(best_sids),
+                        *conds,
+                    )
+                )
+                if year is not None:
+                    e_subj_branch = e_subj_branch.join(Period, Period.id == Voucher.period_id)
+                branches.append(e_subj_branch)
+
+            union_q = union(*branches).subquery("gs_narrow_u")
+            cand_vids = sorted(
+                int(x) for x in db.scalars(
+                    select(union_q.c.vid).limit(_VOUCHER_IN_MEMORY_CAP + 1)
+                ).all()
+            )
             if not cand_vids:
                 return 0, [], [], [], None
             if len(cand_vids) <= _VOUCHER_IN_MEMORY_CAP:
-                conds.append(Voucher.id.in_(cand_vids))
+                conds.append(Voucher.id == any_(cand_vids))
                 narrowed_idx = cand_idx
                 break
 
@@ -667,9 +685,15 @@ def _search_vouchers_global(
         amt_conds.append(func.abs(Entry.amount) <= explicit_hi)
     explicit_amt_expr = and_(*amt_conds) if amt_conds else None
 
-    e_hit_conds: list[Any] = [Entry.voucher_id.in_(sample_vids)]
+    # 只要存在未枚举 subject_ids 的子句，就一次性 JOIN Subject 按主键取 full_path，
+    # 彻底消除 WHERE + score + MAX(score) OVER 里的 3× Subject 全表扫描 SubPlan。
+    need_subj_join = any(subject_ids_by_idx.get(idx) is None for idx in range(len(clauses)))
+    e_hit_conds: list[Any] = [Entry.voucher_id == any_(sample_vids)]
     clause_exprs: list[Any] = [
-        _entry_clause_pred(Entry, clause, subject_ids_by_idx.get(idx))
+        _entry_clause_pred(
+            Entry, clause, subject_ids_by_idx.get(idx),
+            subj_model=(Subject if need_subj_join else None),
+        )
         for idx, clause in enumerate(clauses)
     ]
 
@@ -690,18 +714,17 @@ def _search_vouchers_global(
         entry_score = score_terms[0]
         for term in score_terms[1:]:
             entry_score = entry_score + term
-        scored_e = (
-            select(
-                Entry.book_id.label("book_id"),
-                Entry.subject_id.label("subject_id"),
-                Entry.id.label("entry_id"),
-                Entry.voucher_id.label("voucher_id"),
-                entry_score.label("score"),
-                func.max(entry_score).over(partition_by=Entry.voucher_id).label("max_score"),
-            )
-            .where(*e_hit_conds)
-            .subquery("gs_scored_e")
+        scored_stmt = select(
+            Entry.book_id.label("book_id"),
+            Entry.subject_id.label("subject_id"),
+            Entry.id.label("entry_id"),
+            Entry.voucher_id.label("voucher_id"),
+            entry_score.label("score"),
+            func.max(entry_score).over(partition_by=Entry.voucher_id).label("max_score"),
         )
+        if need_subj_join:
+            scored_stmt = scored_stmt.join(Subject, Subject.id == Entry.subject_id)
+        scored_e = scored_stmt.where(*e_hit_conds).subquery("gs_scored_e")
         touched_rows = db.execute(
             select(
                 scored_e.c.book_id,
@@ -719,13 +742,16 @@ def _search_vouchers_global(
             .limit(limit)
         ).all()
     else:
+        touched_stmt = select(
+            Entry.book_id,
+            Entry.subject_id,
+            func.count(Entry.id).label("hit_entries"),
+            func.count(func.distinct(Entry.voucher_id)).label("hit_vouchers"),
+        )
+        if need_subj_join:
+            touched_stmt = touched_stmt.join(Subject, Subject.id == Entry.subject_id)
         touched_rows = db.execute(
-            select(
-                Entry.book_id,
-                Entry.subject_id,
-                func.count(Entry.id).label("hit_entries"),
-                func.count(func.distinct(Entry.voucher_id)).label("hit_vouchers"),
-            )
+            touched_stmt
             .where(*e_hit_conds)
             .group_by(Entry.book_id, Entry.subject_id)
             .order_by(
@@ -1046,16 +1072,26 @@ def _search_bank_global(
 
         text_clause = None
         if clauses:
+            # 先对小表 bank_statement 预匹配 statement_id，不命中时省略跨表列，让 PG 直接命中流水表 GIN 索引。
+            stmt_meta_rows = db.execute(
+                select(BankStatement.id, BankStatement.bank_name, BankStatement.account_no)
+                .where(BankStatement.book_id == any_(book_ids))
+            ).all()
             t_conds = []
             for clause in clauses:
-                t_conds.append(or_(
+                matched_stmt_ids = [
+                    int(sid) for sid, bname, ano in stmt_meta_rows
+                    if clause_matches_text(f"{bname or ''} {ano or ''}", clause)
+                ]
+                or_parts = [
                     clause_ilike_expr(BankStatementRow.summary, clause),
                     clause_ilike_expr(BankStatementRow.purpose, clause),
                     clause_ilike_expr(BankStatementRow.counterparty_name, clause),
                     clause_ilike_expr(BankStatementRow.counterparty_account, clause),
-                    clause_ilike_expr(BankStatement.bank_name, clause),
-                    clause_ilike_expr(BankStatement.account_no, clause),
-                ))
+                ]
+                if matched_stmt_ids:
+                    or_parts.append(BankStatementRow.statement_id == any_(matched_stmt_ids))
+                t_conds.append(or_(*or_parts))
             text_clause = and_(*t_conds)
 
         def _bank_amt(lo, hi):
@@ -1215,20 +1251,32 @@ def _search_invoices_global(
     if date_to is not None:
         conds.append(InvoiceRecord.issue_date <= date_to)
 
+    v_join = aliased(Voucher)
+
+    def _merged_item_clause(variants: tuple[str, ...]):
+        if len(variants) == 1:
+            return _item_clause(variants[0])
+        lines = InvoiceRecord.payload["lines"]
+        element = func.jsonb_array_elements(lines).table_valued(column("value", JSONB))
+        line_ors = []
+        for v in variants:
+            like = f"%{v.strip()}%"
+            line_ors.append(element.c.value["name"].astext.ilike(like))
+            line_ors.append(element.c.value["display_name"].astext.ilike(like))
+        return select(1).where(
+            func.jsonb_typeof(lines) == "array",
+            or_(*line_ors),
+        ).exists()
+
     text_clause = None
     if clauses:
         t_conds = []
         for clause in clauses:
-            v_alias = aliased(Voucher)
             t_conds.append(or_(
                 clause_ilike_expr(InvoiceRecord.invoice_no, clause),
                 or_(*[_counterparty_clause(v) for v in clause.variants]),
-                or_(*[_item_clause(v) for v in clause.variants]),
-                exists(select(v_alias.id).where(
-                    v_alias.id == InvoiceRecord.voucher_id,
-                    v_alias.book_id == InvoiceRecord.book_id,
-                    clause_ilike_expr(v_alias.voucher_no, clause),
-                )),
+                _merged_item_clause(clause.variants),
+                clause_ilike_expr(v_join.voucher_no, clause),
             ))
         text_clause = and_(*t_conds)
 
@@ -1253,22 +1301,22 @@ def _search_invoices_global(
     elif text_clause is not None:
         conds.append(text_clause)
 
+    # LEFT JOIN Voucher 替代每个子句的全表 Voucher 扫描，并一次顺手带回 voucher_no。
     paired = db.execute(
-        select(InvoiceRecord, func.count().over().label("_total"))
+        select(InvoiceRecord, v_join.voucher_no, func.count().over().label("_total"))
+        .outerjoin(
+            v_join,
+            and_(v_join.id == InvoiceRecord.voucher_id, v_join.book_id == InvoiceRecord.book_id),
+        )
         .where(*conds)
         .order_by(InvoiceRecord.issue_date.desc().nullslast(), InvoiceRecord.id.desc())
         .limit(limit)
     ).all()
     if not paired:
         return 0, []
-    total = int(paired[0][1] or 0)
-    rows = [r for r, _t in paired]
-
-    vids = {r.voucher_id for r in rows if r.voucher_id}
-    vno_map = {
-        v.id: v.voucher_no
-        for v in db.scalars(select(Voucher).where(Voucher.id.in_(vids))).all()
-    } if vids else {}
+    total = int(paired[0][2] or 0)
+    rows = [r for r, _vno, _t in paired]
+    vno_map = {r.voucher_id: (vno or "") for r, vno, _t in paired if r.voucher_id}
 
     items: list[dict[str, Any]] = []
     for r in rows:
@@ -1394,14 +1442,9 @@ def global_search(
 
     explicit_scoped = bool(explicit_ids)
     skipped_archived = 0
-    all_auth_rows = accessible_books(db, tc.principal)
-    all_auth_ids = [b.id for b, _role in all_auth_rows]
-    archived_map = dict(db.execute(
-        select(UserBook.book_id, UserBook.archived).where(
-            UserBook.user_id == tc.principal.user_id,
-            UserBook.book_id.in_(all_auth_ids),
-        )
-    ).all()) if all_auth_ids else {}
+    all_auth_full = accessible_books_with_archived(db, tc.principal)
+    all_auth_rows = [(b, role) for b, role, _arch in all_auth_full]
+    archived_map = {b.id: arch for b, _role, arch in all_auth_full}
 
     if explicit_scoped:
         # 逐个显式鉴权：任一无权整次 403
@@ -1629,12 +1672,16 @@ def global_search(
             f"可调用 get_account_ledger_line(book_id={ts0['book_id']}, subject_code='{ts0['code']}', "
             "from_period_code='earliest') 查看完整明细账或加 keyword 按摘要拆户（大明细可加 format='tsv'）。")
     last_period: dict[tuple[int, int], str] = {}
-    if target_book_ids:
+    need_period_books = sorted({
+        *(s["book_id"] for s in subjects_out[:1]),
+        *(t["book_id"] for t in touched_subjects_out[:1]),
+    })
+    if need_period_books:
         last_period = {
             (int(bid), int(yr)): f"{int(yr)}-{int(month):02d}"
             for bid, yr, month in db.execute(
                 select(Period.book_id, Period.year, func.max(Period.month))
-                .where(Period.book_id.in_(target_book_ids))
+                .where(Period.book_id == any_(need_period_books))
                 .group_by(Period.book_id, Period.year)
             ).all()
         }

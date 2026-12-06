@@ -277,6 +277,10 @@ def _read_all(ctx, table: str, book_id=None, where=None, order_by=None, across_b
     **只有真跨账套时才把这个参数发出去**：不跨账套的读一个参数都不多带，
     少一个「宿主不认的参数」就少一处出错的地方。
     """
+    read_bulk = getattr(ctx.data, "read_bulk", None)
+    if read_bulk is not None:
+        return read_bulk(table, book_id=book_id, where=where,
+                         order_by=order_by, across_books=across_books)
     rows = []
     offset = 0
     while True:
@@ -512,12 +516,19 @@ def _stmt_rows_many(ctx, statements, books=None):
     先后就是从这份顺序来的，顺序变了界面就跟着变。
     """
     ids = [int(stmt["id"]) for stmt in statements]
-    collected = []
-    for start in range(0, len(ids), IN_CHUNK):
-        chunk = ids[start:start + IN_CHUNK]
-        collected.extend(_read_across(ctx, ROW_TABLE, books=books,
-                                      where={"stmt_id": {"in": chunk}}, order_by="id",
-                                      sort_key=lambda row: int(row.get("seq") or 0)))
+    if not ids:
+        return []
+    if getattr(ctx.data, "read_bulk", None) is not None:
+        collected = _read_across(ctx, ROW_TABLE, books=books,
+                                 where={"stmt_id": {"in": ids}}, order_by="id",
+                                 sort_key=lambda row: int(row.get("seq") or 0))
+    else:
+        collected = []
+        for start in range(0, len(ids), IN_CHUNK):
+            chunk = ids[start:start + IN_CHUNK]
+            collected.extend(_read_across(ctx, ROW_TABLE, books=books,
+                                          where={"stmt_id": {"in": chunk}}, order_by="id",
+                                          sort_key=lambda row: int(row.get("seq") or 0)))
     by_stmt = defaultdict(list)
     for row in collected:
         by_stmt[int(row["stmt_id"])].append(row)
@@ -1246,8 +1257,10 @@ def build_ledger_line(snapshot, entries, members, books):
     # 分录按 (账套, 期间) 建索引：原来每个月 × 每本账都把整份分录清单
     # 扫一遍（期间数 × 账套数 × 分录数）。
     entries_by_book_period = defaultdict(list)
+    entries_by_period = defaultdict(list)
     for entry in entries:
         entries_by_book_period[(entry["book_id"], entry["period"])].append(entry)
+        entries_by_period[entry["period"]].append(entry)
     for month in sorted({a["month"] for a in anchors}):
         current = [a for a in anchors if a["month"] == month]
         covered, absent, unopened = [], [], []
@@ -1309,7 +1322,7 @@ def build_ledger_line(snapshot, entries, members, books):
         # 只要当月有可读到锚点的成员账套，就按已覆盖账套照常汇总（部分账套无后续期间时不拖空整月合计）。
         values = {key: sum(a[f"{key}_cents"] for a in covered) if covered else None
                   for key in ("opening", "debit", "credit", "closing")}
-        ordered = sorted([e for e in entries if e["period"] == month],
+        ordered = sorted(entries_by_period.get(month, []),
                          key=lambda e: (e["voucher_date"], e["book_id"], e["voucher_no"], e["line_no"], e["id"]))
         running = values["opening"]
         for entry in ordered:
@@ -1342,7 +1355,7 @@ def build_ledger_line(snapshot, entries, members, books):
             "bridges": bridges, "issues": issues, "summary": summary}
 
 
-def build_model(snapshot, card_id=None, allow_empty_bank=False):
+def build_model(snapshot, card_id=None, allow_empty_bank=False, *, include_extras=True):
     """把这张卡的快照算成工作台模型。
 
     ``allow_empty_bank`` —— **允许银行侧为空**（这张卡还没有对账单）。
@@ -1405,7 +1418,9 @@ def build_model(snapshot, card_id=None, allow_empty_bank=False):
                     "counterparty": alias.get("cp_name") or "",
                     "legacy_match_months": statements[alias["stmt_id"]].get("match_months") or ""}
                    for alias in group]
-        tx = {"id": tx_id, "card_id": card_id, "tx_date": row.get("tx_date"),
+        raw_date = row.get("tx_date")
+        tx_date_str = raw_date.isoformat() if isinstance(raw_date, date) else raw_date
+        tx = {"id": tx_id, "card_id": card_id, "tx_date": tx_date_str,
               "tx_time": row.get("tx_time"), "direction": row.get("direction"),
               "amount": money(amount), "amount_cents": amount,
               "balance": money(balance), "balance_cents": balance,
@@ -1444,9 +1459,13 @@ def build_model(snapshot, card_id=None, allow_empty_bank=False):
         return sum(item["amount_cents"] for item in items
                    if item["direction"] == direction and item["amount_cents"] is not None)
 
+    txs_by_month = defaultdict(list)
+    for tx in transactions:
+        if tx["tx_date"]:
+            txs_by_month[str(tx["tx_date"])[:7]].append(tx)
     months = []
-    for month in sorted({tx["tx_date"][:7] for tx in transactions if tx["tx_date"]}):
-        items = [tx for tx in transactions if str(tx["tx_date"] or "").startswith(month)]
+    for month in sorted(txs_by_month):
+        items = txs_by_month[month]
         months.append({"month": month, "count": len(items),
                        "income": money(total(items, "IN")), "expense": money(total(items, "OUT")),
                        "opening": money(items[0]["before_cents"]), "closing": items[-1]["balance"],
@@ -1473,48 +1492,60 @@ def build_model(snapshot, card_id=None, allow_empty_bank=False):
                      "period": period, "line_no": entry.get("line_no", 0),
                      "amount_cents": cents(entry["amount"]), "amount": money(cents(entry["amount"]))})
         entries.append(item)
-    entry_to_transactions = defaultdict(list)
-    # **候选分录按 (期间, 金额, 方向) 建索引**：原来每笔流水都把整份分录
-    # 清单扫一遍（流水数 × 分录数）—— 生产卡 3 是 2,000 × 1,148 ≈ 230 万次，
-    # 单这一段就是工作台 1/7 的时间。索引后与原来逐字等价：命中集合相同，
-    # **顺序也相同**（都按 ``entries`` 的原序）。
-    candidate_index = defaultdict(list)
-    for entry in entries:
-        value = entry["amount_cents"]
-        if value is not None and value > 0:
-            candidate_index[(entry["period"], value, entry["direction"])].append(entry["id"])
-    for tx in transactions:
-        month = previous_month(tx["tx_date"][:7]) if tx["tx_date"] else ""
-        tx["suggested_ledger_month"] = month
-        wanted = ("DEBIT" if tx["direction"] == "IN"
-                  else "CREDIT" if tx["direction"] == "OUT" else None)
-        tx["candidate_entry_ids"] = (candidate_index.get((month, tx["amount_cents"], wanted), [])
-                                     if wanted else [])
-        for entry_id in tx["candidate_entry_ids"]:
-            entry_to_transactions[entry_id].append(tx["id"])
-    for tx in transactions:
-        tx["candidate_reused"] = any(len(entry_to_transactions[eid]) > 1 for eid in tx["candidate_entry_ids"])
+    if include_extras:
+        entry_to_transactions = defaultdict(list)
+        # **候选分录按 (期间, 金额, 方向) 建索引**：原来每笔流水都把整份分录
+        # 清单扫一遍（流水数 × 分录数）—— 生产卡 3 是 2,000 × 1,148 ≈ 230 万次，
+        # 单这一段就是工作台 1/7 的时间。索引后与原来逐字等价：命中集合相同，
+        # **顺序也相同**（都按 ``entries`` 的原序）。
+        candidate_index = defaultdict(list)
+        for entry in entries:
+            value = entry["amount_cents"]
+            if value is not None and value > 0:
+                candidate_index[(entry["period"], value, entry["direction"])].append(entry["id"])
+        for tx in transactions:
+            month = previous_month(tx["tx_date"][:7]) if tx["tx_date"] else ""
+            tx["suggested_ledger_month"] = month
+            wanted = ("DEBIT" if tx["direction"] == "IN"
+                      else "CREDIT" if tx["direction"] == "OUT" else None)
+            tx["candidate_entry_ids"] = (candidate_index.get((month, tx["amount_cents"], wanted), [])
+                                         if wanted else [])
+            for entry_id in tx["candidate_entry_ids"]:
+                entry_to_transactions[entry_id].append(tx["id"])
+        for tx in transactions:
+            tx["candidate_reused"] = any(len(entry_to_transactions[eid]) > 1 for eid in tx["candidate_entry_ids"])
+    else:
+        for tx in transactions:
+            tx["suggested_ledger_month"] = ""
+            tx["candidate_entry_ids"] = []
+            tx["candidate_reused"] = False
     ledger = build_ledger_line(snapshot, entries, members, books)
 
     imports, seen = [], set()
-    for statement in sorted(statements.values(), key=lambda s: (s.get("period_start") or "", s["id"])):
-        source_rows = [r for r in rows if r["stmt_id"] == statement["id"]]
-        tx_ids = {row_to_transaction[r["id"]] for r in source_rows}
-        new_count, overlap_count = len(tx_ids - seen), len(tx_ids & seen)
-        source_ordered = [tx for tx in transactions if tx["id"] in tx_ids]
-        prior = [tx for tx in transactions if tx["id"] in seen]
-        imports.append({"id": statement["id"], "filename": statement["filename"],
-                        "raw_count": len(source_rows), "new_count": new_count, "overlap_count": overlap_count,
-                        "existing_before": len(seen), "after_count": len(seen | tx_ids),
-                        "period_start": statement.get("period_start"), "period_end": statement.get("period_end"),
-                        "declared_match_months": statement.get("match_months") or "",
-                        "opening_stated": statement.get("opening_balance"),
-                        "closing_stated": statement.get("closing_balance"),
-                        "last_observed_balance": source_ordered[-1]["balance"] if source_ordered else None,
-                        "before_latest_date": prior[-1]["tx_date"] if prior else None,
-                        "before_latest_balance": prior[-1]["balance"] if prior else None,
-                        "new_ids": sorted(tx_ids - seen), "transaction_ids": sorted(tx_ids)})
-        seen |= tx_ids
+    if include_extras:
+        def _stmt_date(v):
+            return v.isoformat() if isinstance(v, date) else (v or "")
+        for statement in sorted(statements.values(), key=lambda s: (_stmt_date(s.get("period_start")), s["id"])):
+            source_rows = [r for r in rows if r["stmt_id"] == statement["id"]]
+            tx_ids = {row_to_transaction[r["id"]] for r in source_rows}
+            new_count, overlap_count = len(tx_ids - seen), len(tx_ids & seen)
+            source_ordered = [tx for tx in transactions if tx["id"] in tx_ids]
+            prior = [tx for tx in transactions if tx["id"] in seen]
+            ps = statement.get("period_start")
+            pe = statement.get("period_end")
+            imports.append({"id": statement["id"], "filename": statement["filename"],
+                            "raw_count": len(source_rows), "new_count": new_count, "overlap_count": overlap_count,
+                            "existing_before": len(seen), "after_count": len(seen | tx_ids),
+                            "period_start": ps.isoformat() if isinstance(ps, date) else ps,
+                            "period_end": pe.isoformat() if isinstance(pe, date) else pe,
+                            "declared_match_months": statement.get("match_months") or "",
+                            "opening_stated": statement.get("opening_balance"),
+                            "closing_stated": statement.get("closing_balance"),
+                            "last_observed_balance": source_ordered[-1]["balance"] if source_ordered else None,
+                            "before_latest_date": prior[-1]["tx_date"] if prior else None,
+                            "before_latest_balance": prior[-1]["balance"] if prior else None,
+                            "new_ids": sorted(tx_ids - seen), "transaction_ids": sorted(tx_ids)})
+            seen |= tx_ids
 
     active_allocations = [alloc for row in rows for alloc in allocations[row["id"]]]
     summary = {"raw_rows": len(rows), "transactions": len(transactions), "statements": len(statements),
@@ -1693,7 +1724,9 @@ def _book_period_labels(ctx, visible_books, only_book=None):
     return sorted(labels)
 
 
-def _live_workspace(ctx, card_id, only_book=None, with_ledger=True, book_only=False):
+def _live_workspace(ctx, card_id, only_book=None, with_ledger=True, book_only=False,
+                    *, include_history=True, include_extras=True,
+                    skip_bank=False, skip_recon=False, only_months=None):
     """取这张卡的工作台模型。
 
     ``only_book`` —— 只算**这一本账**的账面侧（明细账、余额锚点、分录匹配）。
@@ -1717,36 +1750,61 @@ def _live_workspace(ctx, card_id, only_book=None, with_ledger=True, book_only=Fa
     if only_book is not None and only_book not in book_ids:
         _fail("这本账不是这张卡的成员账套。")
     visible_books = [dict(b) for b in books if b["id"] in book_ids]
-    # 对账单、归属、流水行：**跨账套各读一次**。从前是「按账套读一遍再合并」，
-    # 读几次随账套数涨；这些表**总共只有一百多行**，读一百多遍同一批数据
-    # （见 _read_across）。
-    statements = _read_across(ctx, STMT_TABLE, books=books, where={"card_id": int(card_id)})
-    allocations = _read_across(ctx, ALLOC_TABLE, books=books, where={"card_id": int(card_id)})
-    rows = _stmt_rows_many(ctx, statements, books)
-    labels = []
-    if rows:
-        days = sorted(_text(r.get("tx_date"))[:10] for r in rows if r.get("tx_date"))
-        if not days:
-            _fail("对账单没有可识别的银行日期，请在原始资料中校正解析。")
-        lo = previous_month(days[0][:7])
-        hi = days[-1][:7]
-        lo_index = int(lo[:4]) * 12 + int(lo[5:]) - 1
-        hi_index = int(hi[:4]) * 12 + int(hi[5:]) - 1
-        labels = ["%04d-%02d" % (n // 12, n % 12 + 1) for n in range(lo_index, hi_index + 1)]
-    elif book_only:
-        # **没有对账单也要能读账面侧**：期间来自各成员账套自己的会计期间。
-        labels = _book_period_labels(ctx, visible_books, only_book)
+    bank_row_count = 0
+    if skip_bank:
+        statements, allocations, rows = [], [], []
+        labels = []
+        bank_span_fn = getattr(ctx.data, "bank_date_span", None)
+        if bank_span_fn is not None:
+            bank_row_count, raw_min, raw_max = bank_span_fn(int(card_id))
+            min_d = raw_min.isoformat() if isinstance(raw_min, date) else (_text(raw_min) if raw_min else "")
+            max_d = raw_max.isoformat() if isinstance(raw_max, date) else (_text(raw_max) if raw_max else "")
+            if min_d and max_d:
+                lo = previous_month(min_d[:7])
+                hi = max_d[:7]
+                lo_index = int(lo[:4]) * 12 + int(lo[5:]) - 1
+                hi_index = int(hi[:4]) * 12 + int(hi[5:]) - 1
+                labels = ["%04d-%02d" % (n // 12, n % 12 + 1) for n in range(lo_index, hi_index + 1)]
+            elif bank_row_count > 0:
+                _fail("对账单没有可识别的银行日期，请在原始资料中校正解析。")
+        if not labels and book_only:
+            labels = _book_period_labels(ctx, visible_books, only_book)
+    else:
+        # 对账单、归属、流水行：**跨账套各读一次**。从前是「按账套读一遍再合并」，
+        # 读几次随账套数涨；这些表**总共只有一百多行**，读一百多遍同一批数据
+        # （见 _read_across）。
+        statements = _read_across(ctx, STMT_TABLE, books=books, where={"card_id": int(card_id)})
+        allocations = _read_across(ctx, ALLOC_TABLE, books=books, where={"card_id": int(card_id)})
+        rows = _stmt_rows_many(ctx, statements, books)
+        labels = []
+        if rows:
+            days = sorted(_text(r.get("tx_date"))[:10] for r in rows if r.get("tx_date"))
+            if not days:
+                _fail("对账单没有可识别的银行日期，请在原始资料中校正解析。")
+            lo = previous_month(days[0][:7])
+            hi = days[-1][:7]
+            lo_index = int(lo[:4]) * 12 + int(lo[5:]) - 1
+            hi_index = int(hi[:4]) * 12 + int(hi[5:]) - 1
+            labels = ["%04d-%02d" % (n // 12, n % 12 + 1) for n in range(lo_index, hi_index + 1)]
+        elif book_only:
+            # **没有对账单也要能读账面侧**：期间来自各成员账套自己的会计期间。
+            labels = _book_period_labels(ctx, visible_books, only_book)
     if not labels:
         # 空模型也带上**完整的卡行**：MCP 让 ``get_fund_line`` 在「没有可读流水」
         # 时降级成一条空线（而不是报错），那条线仍要说出银行名与账号尾号 ——
         # 只给 id 与 name 的话，agent 分不清自己问的是哪张卡。
         return {"empty": True, "card": card,
                 "members": members, "books": visible_books, "imports": []}
+    all_labels = list(labels)
+    if only_months:
+        query_labels = [m for m in labels if m in only_months] or list(labels)
+    else:
+        query_labels = list(labels)
     # 账簿覆盖哪些月份，由**这张卡的区间**决定：银行流水覆盖的区间（有对账单
     # 时），或各成员账套自己的会计期间（没有对账单时）—— 不由「哪几本账这一年
     # 有余额锚点」决定。否则「只算被选中那本账」的核对路径与「算全部账套」的
     # 工作台会给出不同的分录清单 —— 页面选得到的分录，服务器却认不出来。
-    month_gate = sorted(set(labels) | {previous_month(labels[0])})
+    month_gate = sorted(set(query_labels) | {previous_month(query_labels[0])})
     entries, anchors, errors = [], [], []
     for book in visible_books:
         bid = book["id"]
@@ -1765,8 +1823,8 @@ def _live_workspace(ctx, card_id, only_book=None, with_ledger=True, book_only=Fa
             book.update(start_year=first["year"], start_month=first["month"])
         roots = sorted({m["subject_code"] for m in members if m["book_id"] == bid})
         roots = [code for code in roots if not any(code != other and code.startswith(other) for other in roots)]
-        for year in sorted({int(m[:4]) for m in labels}):
-            wanted = [label for label in labels if label.startswith(str(year)) and label in by_month]
+        for year in sorted({int(m[:4]) for m in query_labels}):
+            wanted = [label for label in query_labels if label.startswith(str(year)) and label in by_month]
             if not wanted:
                 continue
             try:
@@ -1873,55 +1931,79 @@ def _live_workspace(ctx, card_id, only_book=None, with_ledger=True, book_only=Fa
         roots = sorted({m["subject_code"] for m in members if m["book_id"] == bid})
         roots = [code for code in roots if not any(code != other and code.startswith(other) for other in roots)]
         projection_members.append({"book_id": bid, "card_id": int(card_id), "subject_code": "", "enabled": True})
-        for month in labels:
+        for month in query_labels:
             parts = anchors_by_book_month.get((bid, month), [])
             row = {"book_id": bid, "subject_code": "", "month": month, "status": "NO_PERIOD"}
             if len(parts) == len(roots) and parts:
                 row.update(status="OK", **{k: money(sum(cents(a[k]) for a in parts)) for k in ("opening", "debit", "credit", "closing")})
             combined.append(row)
-    snapshot = _jsonable({"cards": [card], "books": visible_books, "members": projection_members,
+    snapshot = {"cards": [card], "books": visible_books, "members": projection_members,
         "statements": statements, "rows": rows, "allocations": allocations, "entries": entries,
         "ledger_anchors": combined, "ledger_months": month_gate,
-        "captured_at": datetime.now(timezone.utc).isoformat(), "source": "宿主实时账簿与银行原件"})
-    model = build_model(snapshot, int(card_id), allow_empty_bank=bool(book_only))
+        "captured_at": datetime.now(timezone.utc).isoformat(), "source": "宿主实时账簿与银行原件"}
+    model = build_model(snapshot, int(card_id), allow_empty_bank=bool(book_only or skip_bank),
+                        include_extras=include_extras)
+    if only_months is not None:
+        model["_all_months"] = all_labels
+    if skip_bank and bank_row_count > 0:
+        model["summary"]["transactions"] = bank_row_count
     model["members"] = _jsonable(members)
     model["ledger"]["read_errors"] = errors
     if errors:
         model["ledger"]["summary"]["chain_ok"] = False
-    records = _recon_rows(ctx, card_id, books)
-    overrides = {}
-    for row in sorted([r for r in records if r["kind"] == "OWNER"], key=lambda r: r["id"]):
-        overrides[row["payload"]["tx_id"]] = row["payload"]
-    for tx in model["transactions"]:
-        chosen = overrides.get(tx["id"])
-        if chosen:
-            tx["ownership"] = "MANUAL"
-            tx["owner_book_id"] = chosen["book_id"]
-            tx["owner_override"] = chosen
-    tx_map = {tx["id"]: tx for tx in model["transactions"]}
-    entry_map = {e["id"]: e for e in model["entries"]}
-    headers = {r["group_key"]: r for r in records if r["kind"] == "GROUP"}
-    groups, history = [], []
-    for row in records:
-        if row["kind"] != "HISTORY":
-            continue
-        group = dict(row["payload"])
-        group.update(id=group["root_id"], active=row["group_key"] in headers)
-        group["books"] = _group_books(group)
-        history.append(group)
-        if not group["active"]:
-            continue
-        group_books = {item["book_id"] for item in group["books"] if isinstance(item, dict)}
-        group_books.add(group["book_id"])
-        valid = all(tx_map.get(t["id"]) and _bank_signature(tx_map[t["id"]]) == t
-                    and (not group.get("entry_snapshot")
-                         or tx_map[t["id"]].get("owner_book_id") in (None, *group_books))
-                    and tx_map[t["id"]]["ownership"] != "CONFLICT" for t in group["bank_snapshot"]) \
-            and (not with_ledger
-                 or all(entry_map.get(e["id"]) and _entry_signature(entry_map[e["id"]]) == e
-                        for e in group["entry_snapshot"]))
-        group["stale"] = not valid
-        groups.append(group)
+    if skip_recon:
+        if not skip_bank:
+            owner_rows = _read_across(ctx, RECON_TABLE, books=books,
+                                      where={"card_id": int(card_id), "kind": "OWNER"})
+            overrides = {}
+            for row in sorted(owner_rows, key=lambda r: r["id"]):
+                overrides[row["payload"]["tx_id"]] = row["payload"]
+            for tx in model["transactions"]:
+                chosen = overrides.get(tx["id"])
+                if chosen:
+                    tx["ownership"] = "MANUAL"
+                    tx["owner_book_id"] = chosen["book_id"]
+                    tx["owner_override"] = chosen
+        groups, history = [], []
+    else:
+        read_active = getattr(ctx.data, "read_active_recon", None)
+        if read_active is not None:
+            records = read_active(int(card_id), include_history_all=include_history)
+        else:
+            records = _recon_rows(ctx, card_id, books)
+        overrides = {}
+        for row in sorted([r for r in records if r["kind"] == "OWNER"], key=lambda r: r["id"]):
+            overrides[row["payload"]["tx_id"]] = row["payload"]
+        for tx in model["transactions"]:
+            chosen = overrides.get(tx["id"])
+            if chosen:
+                tx["ownership"] = "MANUAL"
+                tx["owner_book_id"] = chosen["book_id"]
+                tx["owner_override"] = chosen
+        tx_map = {tx["id"]: tx for tx in model["transactions"]}
+        entry_map = {e["id"]: e for e in model["entries"]}
+        headers = {r["group_key"]: r for r in records if r["kind"] == "GROUP"}
+        groups, history = [], []
+        for row in records:
+            if row["kind"] != "HISTORY":
+                continue
+            group = dict(row["payload"])
+            group.update(id=group["root_id"], active=row["group_key"] in headers)
+            group["books"] = _group_books(group)
+            history.append(group)
+            if not group["active"]:
+                continue
+            group_books = {item["book_id"] for item in group["books"] if isinstance(item, dict)}
+            group_books.add(group["book_id"])
+            valid = all(tx_map.get(t["id"]) and _bank_signature(tx_map[t["id"]]) == t
+                        and (not group.get("entry_snapshot")
+                             or tx_map[t["id"]].get("owner_book_id") in (None, *group_books))
+                        and tx_map[t["id"]]["ownership"] != "CONFLICT" for t in group["bank_snapshot"]) \
+                and (not with_ledger
+                     or all(entry_map.get(e["id"]) and _entry_signature(entry_map[e["id"]]) == e
+                            for e in group["entry_snapshot"]))
+            group["stale"] = not valid
+            groups.append(group)
     model.update(groups=groups, history=history,
         can_write_books=[b["id"] for b in books if b.get("can_write")], empty=False)
     model["summary"]["owner_conflicts"] = sum(t["ownership"] == "CONFLICT" for t in model["transactions"])
@@ -2075,7 +2157,7 @@ def _chain_issue_view(issue, transactions, row_to_tx):
 
 def _fund_line_view(model, *, month=None, page=1, page_size=LINE_PAGE_DEFAULT,
                     order="asc", keyword=None, direction=None,
-                    min_amount=None, max_amount=None):
+                    min_amount=None, max_amount=None, reconciled_override=None):
     """银行侧连续资金线（整卡合并去重后按银行时间排列的一条线）。"""
     transactions = list(model.get("transactions") or [])
     # **改动前的原样**只用来回答「银行侧到底有没有东西」：下面的 direction /
@@ -2118,7 +2200,7 @@ def _fund_line_view(model, *, month=None, page=1, page_size=LINE_PAGE_DEFAULT,
     if order == "desc":
         transactions.reverse()
     window, index, size, total = _page_slice(transactions, page, page_size)
-    reconciled = _reconciled_ids(model)
+    reconciled = reconciled_override if reconciled_override is not None else _reconciled_ids(model)
 
     if wanted:
         summary = next((item for item in months if _text(item.get("month")) == wanted), {})
@@ -2202,7 +2284,8 @@ def _fund_line_view(model, *, month=None, page=1, page_size=LINE_PAGE_DEFAULT,
 
 def _ledger_line_view(model, *, book_id=None, month=None,
                       page=1, page_size=LINE_PAGE_DEFAULT,
-                      reconciled_filter=None, posted_filter=None, direction=None):
+                      reconciled_filter=None, posted_filter=None, direction=None,
+                      reconciled_override=None, all_months=None):
     """账面侧资金线（各成员账套登记科目上的逐笔分录与逐期余额）。"""
     entries = list(model.get("entries") or [])
     ledger = model.get("ledger") or {}
@@ -2215,7 +2298,7 @@ def _ledger_line_view(model, *, book_id=None, month=None,
         if not members:
             _fail("这本账不是这张卡的成员账套。")
     if wanted_month:
-        available = [_text(item.get("month")) for item in periods]
+        available = list(all_months) if all_months is not None else [_text(item.get("month")) for item in periods]
         if wanted_month not in available:
             _fail("账面资金线没有 %s 这个期间（现有期间：%s）。"
                   % (wanted_month, "、".join(available) if available else "无"))
@@ -2230,12 +2313,15 @@ def _ledger_line_view(model, *, book_id=None, month=None,
         m = _text(entry.get("period"))
         scoped_month_counts[m] = scoped_month_counts.get(m, 0) + 1
 
-    reconciled = set()
-    for group in model.get("groups") or []:
-        if not group.get("active"):
-            continue
-        for item in group.get("entries") or []:
-            reconciled.add(item)
+    if reconciled_override is not None:
+        reconciled = reconciled_override
+    else:
+        reconciled = set()
+        for group in model.get("groups") or []:
+            if not group.get("active"):
+                continue
+            for item in group.get("entries") or []:
+                reconciled.add(item)
 
     if reconciled_filter is not None:
         want_rec = bool(reconciled_filter)
@@ -4475,7 +4561,13 @@ def fund_line(card_id: int, month: str = None, page: int = 1,
     回的是一条带说明的空线** —— 同一个工具、同一种事实，两种形状。
     """
     _require_caps()
-    model = _live_workspace(ctx, card_id, with_ledger=False)
+    read_claimed = getattr(ctx.data, "read_claimed_ids", None)
+    if read_claimed is not None:
+        model = _live_workspace(ctx, card_id, with_ledger=False,
+                                include_history=False, include_extras=False,
+                                skip_recon=True)
+    else:
+        model = _live_workspace(ctx, card_id, with_ledger=False)
     if model.get("empty"):
         if allow_empty:
             # 连一条流水都没有的卡上，月份筛选没有意义 —— 传了 month 也照空线回，
@@ -4484,18 +4576,49 @@ def fund_line(card_id: int, month: str = None, page: int = 1,
             return _fund_line_view(
                 model, month=None, page=page, page_size=page_size, order=order,
                 keyword=keyword, direction=direction,
-                min_amount=min_amount, max_amount=max_amount)
+                min_amount=min_amount, max_amount=max_amount,
+                reconciled_override=set() if read_claimed is not None else None)
         _fail("这张卡还没有银行流水可读。")
+    reconciled_override = None
+    if read_claimed is not None:
+        claimed_rows = read_claimed(int(card_id), column="bank_row_id")
+        reconciled_override = {
+            _text(tx.get("id")) for tx in (model.get("transactions") or [])
+            if any(s.get("row_id") in claimed_rows for s in (tx.get("sources") or []))
+        }
     return _fund_line_view(
         model, month=month, page=page, page_size=page_size, order=order,
         keyword=keyword, direction=direction,
-        min_amount=min_amount, max_amount=max_amount)
+        min_amount=min_amount, max_amount=max_amount,
+        reconciled_override=reconciled_override)
 
 def ledger_line(card_id: int, book_id: int = None, month: str = None,
                 page: int = 1, page_size: int = LINE_PAGE_DEFAULT, ctx: Ctx = Depends(ctx_dep),
                 *, reconciled: bool = None, posted: bool = None, direction: str = None):
     """账面侧资金线（只读）。"""
     _require_caps()
+    read_claimed = getattr(ctx.data, "read_claimed_ids", None)
+    bank_span = getattr(ctx.data, "bank_date_span", None)
+    if read_claimed is not None and bank_span is not None:
+        wanted_m = _text(month)
+        only_months = None
+        if wanted_m and len(wanted_m) == 7 and wanted_m[4] == "-" and wanted_m[:4].isdigit() and wanted_m[5:].isdigit():
+            only_months = {previous_month(wanted_m), wanted_m}
+        model = _live_workspace(ctx, card_id, only_book=book_id, book_only=True,
+                                include_history=False, include_extras=False,
+                                skip_bank=True, skip_recon=True,
+                                only_months=only_months)
+        if model.get("empty"):
+            if model.get("members"):
+                _fail("这张卡的成员账套读不到会计期间（可能已归档或没有权限），"
+                      "账面明细暂时读不出来。")
+            _fail("这张卡还没有可读的账面明细 —— 先在「成员账套」里登记账套与科目。")
+        reconciled_override = read_claimed(int(card_id), column="entry_id")
+        return _ledger_line_view(
+            model, book_id=book_id, month=month, page=page, page_size=page_size,
+            reconciled_filter=reconciled, posted_filter=posted, direction=direction,
+            reconciled_override=reconciled_override,
+            all_months=model.get("_all_months"))
     model = _live_workspace(ctx, card_id, only_book=book_id, book_only=True)
     if model.get("empty"):
         if model.get("members"):
@@ -4524,6 +4647,95 @@ def voucher_links(card_id: int, month: str = None, book_id: int = None,
     **不改任何东西**：不落核对、不改归属、不制证。
     """
     _require_caps()
+    read_active = getattr(ctx.data, "read_active_recon", None)
+    stale_check = getattr(ctx, "entries_for_stale_check", None)
+    bank_span_fn = getattr(ctx.data, "bank_date_span", None)
+    if read_active is not None and stale_check is not None and bank_span_fn is not None:
+        card = _card(ctx, card_id)
+        books = _books(ctx)
+        members = [m for m in _members(ctx, card_id, books) if m.get("enabled", True)]
+        book_ids = {m["book_id"] for m in members}
+        visible_books = [dict(b) for b in books if b["id"] in book_ids]
+        records = read_active(int(card_id), include_history_all=False)
+        headers = {r["group_key"]: r for r in records if r["kind"] == "GROUP"}
+        active_hist = [r for r in records if r["kind"] == "HISTORY" and r.get("group_key") in headers]
+        bank_row_count, raw_min, raw_max = bank_span_fn(int(card_id))
+        min_d = raw_min.isoformat() if isinstance(raw_min, date) else (_text(raw_min) if raw_min else "")
+        max_d = raw_max.isoformat() if isinstance(raw_max, date) else (_text(raw_max) if raw_max else "")
+        need_bank = any(r["payload"].get("bank_snapshot") for r in active_hist)
+        transactions = []
+        tx_map = {}
+        if need_bank and bank_row_count > 0:
+            statements = _read_across(ctx, STMT_TABLE, books=books, where={"card_id": int(card_id)})
+            allocations = _read_across(ctx, ALLOC_TABLE, books=books, where={"card_id": int(card_id)})
+            rows = _stmt_rows_many(ctx, statements, books)
+            projection_members = [
+                {"book_id": b["id"], "card_id": int(card_id), "subject_code": "", "enabled": True}
+                for b in visible_books
+            ]
+            bank_snap = {"cards": [card], "books": visible_books, "members": projection_members,
+                         "statements": statements, "rows": rows, "allocations": allocations,
+                         "entries": [], "ledger_anchors": [], "ledger_months": []}
+            bank_model = build_model(bank_snap, int(card_id), allow_empty_bank=True, include_extras=False)
+            overrides = {}
+            for row in sorted([r for r in records if r["kind"] == "OWNER"], key=lambda r: r["id"]):
+                overrides[row["payload"]["tx_id"]] = row["payload"]
+            for tx in bank_model["transactions"]:
+                chosen = overrides.get(tx["id"])
+                if chosen:
+                    tx["ownership"] = "MANUAL"
+                    tx["owner_book_id"] = chosen["book_id"]
+                    tx["owner_override"] = chosen
+            transactions = bank_model["transactions"]
+            tx_map = {tx["id"]: tx for tx in transactions}
+        if min_d and max_d:
+            lo = previous_month(min_d[:7])
+            hi = max_d[:7]
+            lo_index = int(lo[:4]) * 12 + int(lo[5:]) - 1
+            hi_index = int(hi[:4]) * 12 + int(hi[5:]) - 1
+            labels = ["%04d-%02d" % (n // 12, n % 12 + 1) for n in range(lo_index, hi_index + 1)]
+            ledger_months = set(labels) | {previous_month(labels[0])}
+        else:
+            labels = _book_period_labels(ctx, visible_books, None)
+            ledger_months = (set(labels) | {previous_month(labels[0])}) if labels else set()
+        needed_eids = [
+            int(e["id"])
+            for r in active_hist
+            for e in (r["payload"].get("entry_snapshot") or [])
+            if isinstance(e, dict) and e.get("id") is not None
+        ]
+        live_entries = stale_check(needed_eids, book_ids) if needed_eids else {}
+        valid_entry_map = {}
+        for eid, item in live_entries.items():
+            if item["book_id"] not in book_ids or item["period"] not in ledger_months:
+                continue
+            if not any(item["book_id"] == m["book_id"] and str(item["subject_code"]).startswith(m["subject_code"]) for m in members):
+                continue
+            valid_entry_map[eid] = item
+        groups = []
+        for row in active_hist:
+            group = dict(row["payload"])
+            group.update(id=group["root_id"], active=True)
+            group["books"] = _group_books(group)
+            group_books = {item["book_id"] for item in group["books"] if isinstance(item, dict)}
+            group_books.add(group["book_id"])
+            valid = all(tx_map.get(t["id"]) and _bank_signature(tx_map[t["id"]]) == t
+                        and (not group.get("entry_snapshot")
+                             or tx_map[t["id"]].get("owner_book_id") in (None, *group_books))
+                        and tx_map[t["id"]]["ownership"] != "CONFLICT" for t in group["bank_snapshot"]) \
+                and all(valid_entry_map.get(e["id"]) and _entry_signature(valid_entry_map[e["id"]]) == e
+                        for e in group["entry_snapshot"])
+            group["stale"] = not valid
+            groups.append(group)
+        light_model = {
+            "card": card, "books": visible_books, "members": members,
+            "transactions": transactions, "groups": groups,
+            "summary": {"transactions": bank_row_count},
+        }
+        return _voucher_links_view(light_model, month=month, book_id=book_id,
+                                   tx_id=tx_id, voucher_id=voucher_id,
+                                   voucher_no=voucher_no, page=page,
+                                   page_size=page_size)
     model = _live_workspace(ctx, card_id, book_only=True)
     return _voucher_links_view(model, month=month, book_id=book_id,
                                tx_id=tx_id, voucher_id=voucher_id,
@@ -4665,7 +4877,7 @@ def set_owner(card_id: int, payload: dict, ctx: Ctx = Depends(ctx_dep)):
     if tx.get("has_legacy_voucher") or any(tx["id"] in g["bank"] for g in model["groups"]):
         _fail("这笔交易已有凭证或核对关系，请先核实并撤销关联。", 409)
     ctx.data.insert(RECON_TABLE, {"card_id": int(card_id), "kind": "OWNER", "group_key": str(uuid4()),
-        "payload": {"tx_id": tx["id"], "book_id": bid, "prior": tx["allocation_evidence"]}}, book_id=bid)
+        "payload": {"tx_id": tx["id"], "book_id": bid, "prior": _jsonable(tx["allocation_evidence"])}}, book_id=bid)
     ctx.audit_write("sharedcard_owner_confirmed")
     return {"ok": True}
 
@@ -4887,11 +5099,23 @@ def link(card_id: int, payload: dict, ctx: Ctx = Depends(ctx_dep)):
     """
     _require_caps()
     _owned_card(ctx, card_id)
-    model = _live_workspace(ctx, card_id, book_only=True)
     tx_ids = payload.get("bank") or []
     entry_ids = payload.get("entries") or []
     if not isinstance(tx_ids, list) or not isinstance(entry_ids, list):
         _fail("bank 与 entries 都要是列表。")
+    is_plain_link = payload.get("group_id") is None and payload.get("merge_group_ids") is None
+    if is_plain_link and not entry_ids:
+        model = _live_workspace(ctx, card_id, with_ledger=False, book_only=True,
+                                include_history=False, include_extras=False)
+    elif is_plain_link and getattr(ctx, "entry_book_ids", None) is not None:
+        allowed_books = {m["book_id"] for m in _members(ctx, card_id, _books(ctx)) if m.get("enabled", True)}
+        e_books = ctx.entry_book_ids(entry_ids, allowed_books)
+        only_b = next(iter(e_books)) if len(e_books) == 1 else None
+        model = _live_workspace(ctx, card_id, only_book=only_b, book_only=True,
+                                include_history=False, include_extras=False)
+    else:
+        model = _live_workspace(ctx, card_id, book_only=True,
+                                include_history=False, include_extras=False)
     tx_map = {t["id"]: t for t in model.get("transactions") or []}
     entry_map = {e["id"]: e for e in model.get("entries") or []}
     bank = [tx_map.get(key) for key in tx_ids]
@@ -4986,11 +5210,16 @@ def _top_up(ctx: Ctx, card_id: int, payload: dict, model: dict):
     amount = abs(new_bank_signed)
     entry_amount = abs(entry_signed)
     diff = amount - entry_amount
-    records = _recon_rows(ctx, card_id, _books(ctx))
-    header = next((r for r in records
-                   if r["kind"] == "GROUP" and int(r["id"]) == group_id), None)
-    history = next((r for r in records if r["kind"] == "HISTORY"
-                    and header and r.get("group_key") == header.get("group_key")), None)
+    books = _books(ctx)
+    header_rows = _read_across(ctx, RECON_TABLE, books=books,
+                               where={"card_id": int(card_id), "kind": "GROUP", "id": group_id})
+    header = header_rows[0] if header_rows else None
+    history = None
+    if header and header.get("group_key"):
+        hist_rows = _read_across(ctx, RECON_TABLE, books=books,
+                                 where={"card_id": int(card_id), "kind": "HISTORY",
+                                        "group_key": header["group_key"]})
+        history = hist_rows[0] if hist_rows else None
     if not header or not history:
         _fail("这个核对组已撤销或不存在，请刷新后重选。", 409)
     updated = {**history["payload"],
@@ -5201,9 +5430,17 @@ def _merge_groups(ctx: Ctx, card_id: int, payload: dict, model: dict):
         if diff and not note:
             _fail("合并后仍有容缺差额，请写明容缺原因再确认。")
 
-    recon_rows = _recon_rows(ctx, card_id, _books(ctx))
-    headers_by_id = {int(r["id"]): r for r in recon_rows if r["kind"] == "GROUP"}
-    history_by_key = {r.get("group_key"): r for r in recon_rows if r["kind"] == "HISTORY"}
+    books = _books(ctx)
+    header_rows = _read_across(ctx, RECON_TABLE, books=books,
+                               where={"card_id": int(card_id), "kind": "GROUP",
+                                      "id": {"in": merge_ids}})
+    headers_by_id = {int(r["id"]): r for r in header_rows}
+    keys = [r["group_key"] for r in header_rows if r.get("group_key")]
+    hist_rows = (_read_across(ctx, RECON_TABLE, books=books,
+                              where={"card_id": int(card_id), "kind": "HISTORY",
+                                     "group_key": {"in": keys}})
+                 if keys else [])
+    history_by_key = {r.get("group_key"): r for r in hist_rows}
     delete_headers: list[tuple[int, int]] = []
     archived_groups: list[dict] = []
     for gid in merge_ids:

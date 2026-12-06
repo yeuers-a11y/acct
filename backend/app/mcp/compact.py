@@ -28,6 +28,7 @@
 """
 from __future__ import annotations
 
+import contextvars
 import json
 import logging
 import re
@@ -978,10 +979,33 @@ def _extract_dict_from_result(
     return None
 
 
+_COMPACT_SLOT: contextvars.ContextVar[Optional[dict[str, Any]]] = contextvars.ContextVar(
+    "mcp_compact_slot", default=None
+)
+
+
+def bind_compact_slot() -> tuple[dict[str, Any], contextvars.Token]:
+    """为单次 ``call_tool`` 绑定预渲染槽位，供 ``maybe_spill`` 与出口中间件共享单次渲染结果。"""
+    slot: dict[str, Any] = {}
+    return slot, _COMPACT_SLOT.set(slot)
+
+
+def reset_compact_slot(token: contextvars.Token) -> None:
+    _COMPACT_SLOT.reset(token)
+
+
+def store_prerendered_compact(text: str) -> None:
+    """在 ``maybe_spill`` 中记下已算好的紧凑文本，出口直接复用避免二次 ``render_compact``。"""
+    slot = _COMPACT_SLOT.get()
+    if slot is not None:
+        slot["text"] = text
+
+
 def apply_compact_response(
     result: Any,
     *,
     omit_structured: bool = False,
+    pre_rendered: Optional[str] = None,
 ) -> Any:
     """在 ``AcctMCPServer.call_tool`` 出口把工具返回值替换为高可读性紧凑文本。
 
@@ -995,10 +1019,13 @@ def apply_compact_response(
     """
     try:
         if isinstance(result, CallToolResult):
-            payload = _extract_dict_from_result(result.content, result.structured_content)
-            if payload is None:
-                return result
-            compact_text = render_compact(payload)
+            if pre_rendered is not None and not result.is_error:
+                compact_text = pre_rendered
+            else:
+                payload = _extract_dict_from_result(result.content, result.structured_content)
+                if payload is None:
+                    return result
+                compact_text = render_compact(payload)
             return CallToolResult(
                 content=[TextContent(type="text", text=compact_text)],
                 structured_content=(
@@ -1009,10 +1036,13 @@ def apply_compact_response(
 
         if isinstance(result, tuple) and len(result) == 2:
             content, structured = result
-            payload = _extract_dict_from_result(content, structured)
-            if payload is None:
-                return result
-            compact_text = render_compact(payload)
+            if pre_rendered is not None:
+                compact_text = pre_rendered
+            else:
+                payload = _extract_dict_from_result(content, structured)
+                if payload is None:
+                    return result
+                compact_text = render_compact(payload)
             new_content = [TextContent(type="text", text=compact_text)]
             if omit_structured:
                 return CallToolResult(content=new_content, structured_content=None)
@@ -1024,5 +1054,8 @@ def apply_compact_response(
 
 __all__ = [
     "apply_compact_response",
+    "bind_compact_slot",
     "render_compact",
+    "reset_compact_slot",
+    "store_prerendered_compact",
 ]

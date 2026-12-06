@@ -191,7 +191,11 @@ class McpAuthMiddleware:
             # 手段，限流是唯一能压住「被拿去批量导出」的**事前**手段。
             # 放在令牌校验之后 —— 先确认这个令牌是真的，再去数它用了几次。
             check_rate_limit(principal.user_id)
-            readonly_all = is_readonly_all_books(db, principal.user_id)
+            readonly_all = (
+                bool(principal.is_readonly_all_books)
+                if principal.is_readonly_all_books is not None
+                else is_readonly_all_books(db, principal.user_id)
+            )
             # 仅在 verify_token 确实刷新了 last_used_at（节流窗口已过）时提交，
             # 避免每次只读调用都做一次 WAL fsync 与令牌行锁争抢。
             if db.dirty or db.new or db.deleted:

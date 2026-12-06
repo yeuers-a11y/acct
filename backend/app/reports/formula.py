@@ -343,12 +343,8 @@ def _scan_tokens(src: str) -> list[Token]:
         return []
 
 
-def subject_calls(src: str) -> list[tuple[str, Optional[str]]]:
-    """公式里每个科目取数调用 -> ``(编码, 取数口径字面量或 None)``。
-
-    第二个参数不是字符串字面量（例如引用单元格）时返回 ``None`` ——
-    保存期无从判断它实际会算成哪个口径，不拦。
-    """
+@lru_cache(maxsize=2048)
+def _subject_calls_cached(src: str) -> tuple[tuple[str, Optional[str]], ...]:
     tokens = _scan_tokens(src)
     out: list[tuple[str, Optional[str]]] = []
     for i, tok in enumerate(tokens):
@@ -359,7 +355,16 @@ def subject_calls(src: str) -> list[tuple[str, Optional[str]]]:
                 and tokens[i + 1].value == "," and tokens[i + 2].kind == "STRING"):
             measure = tokens[i + 2].value.strip()
         out.append((tok.value.strip(), measure))
-    return out
+    return tuple(out)
+
+
+def subject_calls(src: str) -> list[tuple[str, Optional[str]]]:
+    """公式里每个科目取数调用 -> ``(编码, 取数口径字面量或 None)``。
+
+    第二个参数不是字符串字面量（例如引用单元格）时返回 ``None`` ——
+    保存期无从判断它实际会算成哪个口径，不拦。
+    """
+    return list(_subject_calls_cached(src))
 
 
 def subject_codes(src: str) -> list[str]:

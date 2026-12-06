@@ -59,6 +59,7 @@ def bind_session_defaults(
         ("lock_timeout", "15s"),
         ("statement_timeout", str(int(statement_timeout_ms))),
         ("application_name", application_name),
+        ("jit", "off"),
     )
 
     @event.listens_for(target, "connect")
