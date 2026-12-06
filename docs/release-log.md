@@ -12,6 +12,121 @@
 
 ---
 
+## 2026-12-06 · 生产机 43.138.178.174（MCP 紧凑中间件第二轮返工：去掉 `@n` 字典别名，改固定列 Markdown 管道表）`a1120997dc8d`
+
+**上的是什么**：宿主整包，HEAD `a1120997dc8d`（线上被替换的那一版是
+`dc781753a668`）。1 个提交、7 个文件、+652/−326。后端 `app/mcp/{compact,
+server,schemas}.py`、`app/mcp/tools/{detail,navigation}.py`；测试
+`tests/{test_mcp_compact,test_mcp_tools_navigation}.py`。
+**`deploy/` 逐字未变**；**无新迁移** —— schema 仍是 `0074_taxdecl_drop_net_items`
+（head），迁移是空操作。
+
+**这一趟要解决的事**：上一趟上线的是「方案 B = 净收益字典 + 管线表」，
+靠 `[dict]` 块里的 `@0` / `@1` 跨表别名替换重复长串。这个形状有两个说不通的地方：
+
+1. **别名与真实数值同形** —— `@0` 里的 `0` 和金额的 `0` 长得一样，agent
+   读回包时得先知道「这一格是不是别名」才知道它是什么值；
+2. **列集合会漂** —— 某列恰好全表恒定时会被提升到表头，翻一页、换个过滤
+   参数，列就少一列、后面的列整体左移。
+
+这一版把「压缩」改成「**列集合钉死 + 单元格输出原文**」。
+
+### 改了什么
+
+* **去掉整层 `[dict]` 字典与 `@n` 别名**。所有单元格直接输出可读原文，
+  金额就是金额（如 `20000`），不再有「这个 `0` 是别名还是零」。响应里
+  不再出现 `[dict]` 块。
+* **表格改成标准 Markdown 管道表**：块头 `[块名 n=行数]` → 恒定元属性行
+  `const: k=v ...` → `| 列 | 列 |` 表头 + `| --- | --- |` 分隔行 + 数据行。
+  解析路径唯一，agent 与人都能直接读。
+* **核心列永久钉在列中**：`id` / `code` / `name` / `path` / `level` /
+  `parent_code` / `closing` / `side` / `summary` / `direction` / `amount` 等
+  标识、结构与业务数据列**不再因全表恒定被提升到 `const:`**。
+  `find_subjects` 的列序固定为 `id | code | name | path | level |
+  parent_code`（带余额时末尾追加 `closing | side`）。
+* **余额口径统一**：`get_account_ledger_line` 的 `summary` 增补非负
+  `closing_abs` 与 `side`，与 `find_subjects` / `ledger_balance` 的
+  `closing + side` 一一对应 —— 跨接口比对时不再把「带符号 -20000」和
+  「绝对值 20000 + 贷」当成两个数。INSTRUCTIONS 里补了两张对照表
+  （**输出形态取值域**、**余额类字段符号约定**）。
+* **显式 `[truncated]` 尾注**：artifact 落盘、预览条数截断、分页
+  `has_more=true` 三种截断，都在返回体末尾写明已显示条数与总数。
+* **列式压缩块三档统一展开**：紧凑文本下 `compress` 的 `none` / `columns` /
+  `full` 三档都展开为同一张管道表，行数守恒核对（`*_counts`）前置到顶层，
+  附属表写作 `*_subjects` / `*_zero_runs`（仅 JSON 模式或 artifact JSON
+  文件保留列式结构）。
+* 顺带把 `get_account_ledger_line` 的 `subject_id` 参数说明写清楚：
+  **同一编码跨年是两个 id**，跨年查询应传 `subject_code`。
+
+### 闸门
+
+| 闸门 | 结果 | 说明 |
+| --- | --- | --- |
+| 后端全量 pytest | **5082 passed / 0 failed / 26 skipped**（368.59s，`-n 2`） | 含 `tests/test_mcp_compact.py` 与 `test_mcp_tools_navigation.py` 的新断言（列序钉死、无 `@n` 别名、`const:` 行、管道表转义） |
+| 前端 `node --test tests/*.test.mjs` | **352 passed / 0 failed** | 本轮前端逐字未动 |
+| 前端 `VITE_BASE=https://cdn.xins.live/ npm run build` | **通过** | brotli 预压缩 176 个文件，2499 KB → 722 KB |
+| 文档四闸（regroup / toc / refs / refs.test） | **通过**（7 passed） | `ARCHITECTURE.md` 无改动 |
+| `deploy/tests/test_deploy.sh` | **通过**（365 / 0 failed） | 发布脚本沙箱演练 |
+| `tools/check-artifact-clean.py` | **通过**（后端 430 / deploy 48 / 前端 360 个成员） | 无 AppleDouble / `.DS_Store` / 编译缓存 |
+| `sha256sum --check` | 本地 3 个 OK；目标机再校验 3 个 OK | |
+| **GitHub Actions** | **没跑成** | 推送后 6 个 job 全部 4 秒失败、无日志（账户付费额度问题，与前几趟同因） |
+| `docker` 那一轮（本地） | **未跑** | 离线环境装不了依赖；CI 上跑不了，等额度恢复 |
+
+### 投放与发布
+
+产物本地出（`dist-artifacts/release-a1120997dc8d/`，`COPYFILE_DISABLE=1`），
+五个文件投放 `/root/cwq-release-a1120997dc8d/artifact/`，发布脚本从产物里取
+（`tar -xzf cwq-deploy-a1120997dc8d.tar.gz -C /root/cwq-release-a1120997dc8d/`）。
+四个参数一次给全（`APP_DIR` / `BACKUP_DIR` / `ARTIFACT_DIR` /
+`CWQ_DEPLOY_ALLOW_NONSTANDARD_APP_DIR=1`），`setsid` 脱离 SSH 会话，日志落盘
+`/root/deploy-a1120997dc8d.log`、退出码 `/root/deploy-a1120997dc8d.exit`。
+
+| 时刻 | 事件 |
+| --- | --- |
+| 12:47:49 | 按产物里的 `requirements.lock` 装完运行时依赖 |
+| 12:47:50 | 数据库已备份（`database-before-migration.sql`，非空） |
+| 12:47:53 | schema 版本：`0074_taxdecl_drop_net_items (head)`（与迁移前相同 ⇒ 迁移是空操作）；启动预检通过；socket 判定四项全过 |
+| 12:47:55 | 代码切到 `a1120997dc8d`；静态资源按哈希增量上传 OSS（178 个文件，0 个新上传，178 个已存在） |
+| 12:47:57 | 边缘校正 178 个带 ACAO，0 个异常 |
+| 12:48:08 | 属主归位到 `cwq`；前端 `dist -> releases/dist-a1120997dc8d-20261206-124741` |
+| 12:48:43 | `/api/health` 应答；前端在服务且线上跑的就是这一版 |
+| 12:48:45 | 7/7 发布后体检通过，**退出码 0，发布完成**（全程约 64 秒） |
+
+### 发布后核验（生产，只读）
+
+| 检查 | 结果 |
+| --- | --- |
+| `alembic current` | **0074_taxdecl_drop_net_items (head)**（与迁移前相同 ⇒ 本轮无迁移） |
+| `systemctl is-active cwq-api` / `/api/health` | `active` / `{"ok":true,"service":"cwq-accounting","env":"prod"}` |
+| 线上跑的这一版前端 | `runtime-config.js` 里是 `a1120997dc8d` |
+| CDN 静态资源 | 178 个文件全部命中 OSS 已有对象（0 个新上传）—— 本轮前端逐字未动，与上一版同内容 |
+| 线上后端代码 | `app/mcp/compact.py` 里 `_DICT_REF_RE` **0 处**（旧字典机制已不在）、`_PINNED_TABLE_COLS` 2 处 |
+| 线上代码实跑一遍渲染 | 同一份 `compact.py` 在生产机上渲染出 `[items n=2]` + `const: book_id=1 …` + `\| id \| code \| name \| path \| level \| parent_code \| closing \| side \| direction \|` 管道表；**文本里没有 `@0` 别名**；`structured_content` 已省略 |
+| 线上 `.env` | 无 `MCP_RESPONSE_FORMAT` / `MCP_COMPACT_OMIT_STRUCTURED` 覆盖 ⇒ 走默认值（紧凑 + 省略 structuredContent） |
+| `POST /api/mcp` | **401**（到达源站） |
+| 重启后日志 | `journalctl -p warning` 只有 systemd 的 `ssh-generator` 噪音，无业务告警 |
+
+**没做的核验**：没有在生产上用真 token 跑一遍 MCP 工具调用 ——
+`mcp_token` 表只存哈希（`token_hash`），拿不回明文令牌。替代证据是
+**线上代码实跑的渲染输出**（生产机上的同一份 `compact.py` 渲染出管道表、
+无 `@n` 别名）+ 线上配置默认值 + 后端全量与本地产物的逐字节一致。
+
+### 已知问题 / 待办
+
+1. **MCP 回包的形状又变了一次** —— 上一趟是「紧凑文本 + `@n` 别名」，
+   这一趟是「紧凑文本 + Markdown 管道表」。依赖上一趟那个形状（自己写
+   `[dict]` 解析、认 `@0`）的客户端要改；依赖更早的 JSON 形状的客户端
+   仍可用 `.env` 里 `MCP_RESPONSE_FORMAT=json` /
+   `MCP_COMPACT_OMIT_STRUCTURED=false` 一键回退（回退不用改代码，但要
+   改 `.env` 后重启 `cwq-api`，不是运行时热切换）。
+2. **已打开着的浏览器窗口要刷新一次** —— 旧 chunk 会 404。
+3. **体积比上一趟略大**：不再有字典别名，长文本（科目名、路径、摘要）
+   每个单元格都原样出现。换来的是「读到的就是原值」与「列不会漂」。
+   若后续要压体积，应从「减少重复字段」入手，不要再引入别名。
+4. **CI 仍然没跑成**（账户付费额度），闸门全部落在本地。
+5. `tests/test_scheduler.py::test_claim_lease_retry_reuses_same_occurrence`
+   仍是**墙钟依赖的既有 flaky**（与本轮无关，未修）。
+
 ## 2026-12-06 · 生产机 43.138.178.174（MCP 回包压缩：11 项性能优化 + 方案 B 紧凑中间件 + 审查返工）`dc781753a668`
 
 **上的是什么**：宿主整包，HEAD `dc781753a668`（线上被替换的那一版是
