@@ -12,6 +12,135 @@
 
 ---
 
+## 2026-12-06 · 生产机 43.138.178.174（MCP 回包压缩：11 项性能优化 + 方案 B 紧凑中间件 + 审查返工）`dc781753a668`
+
+**上的是什么**：宿主整包，HEAD `dc781753a668`（线上被替换的那一版是
+`432c91a927d1`）。3 个提交、25 个文件、+3526/−137。三个提交分别是
+`63165c6` perf(mcp)（11 项优化）、`4a98286` feat(mcp)（方案 B 紧凑中间件）、
+`dc78175` fix(mcp)（按审查意见返工）。后端 `app/mcp/{compact,server,artifacts,
+asgi,audit}.py`、`app/mcp/tools/{base,detail,navigation,search,analysis}.py`、
+`app/core/config.py`、`app/sharedcard/ctx.py`；测试 11 个文件；文档
+`docs/MCP紧凑响应中间件审查_20261206.md`、`MCP优化清单_2026-12-05.md`。
+**`deploy/` 逐字未变**；**无新迁移** —— schema 仍是 `0074_taxdecl_drop_net_items`
+（head），迁移是空操作。
+
+**这一趟要解决的事**：MCP 回包一直是原始 JSON，同一份数据发两遍
+（`content[0].text` + `structuredContent`），体积大、token 贵，agent 还得自己
+解析 JSON。这一版把回包改成**紧凑文本**并默认省略 `structuredContent`，
+同时把 11 项性能/准确性优化落地。
+
+### 改了什么
+
+**一、紧凑响应中间件（方案 B）**
+
+* `mcp_response_format` 默认 `compact`（`app/core/config.py:798`）：工具返回改成
+  紧凑文本（KV 头 + 净收益字典 + 管线表）；`mcp_compact_omit_structured` 默认
+  `true` —— 回包不再带 `structuredContent`。
+* 落盘阈值改按**紧凑文本的真实字节数**判（`artifacts.py::_wire_size`），
+  `artifact.bytes` 记完整 JSON 的字节数 —— 两处口径原本错位。
+* 列式压缩块（`rows_compressed` / `periods_compressed` / `period_rows_compressed`）
+  在紧凑模式下自动解包成 `[rows]` / `[periods]` / `[period_rows]` 管线表，
+  表头带 `total_rows` / `zero_months` / `check`，附属表写作 `*_subjects` / `*_zero_runs`。
+
+**二、审查返工**（审查报告 `docs/MCP紧凑响应中间件审查_20261206.md`，24 条）
+
+三条严重项全部修掉：
+
+* **字典下标与真实数值同形** —— 原来抽进字典的单元格换成 0 基整数下标，
+  而下标与真实金额没有任何标记区分，于是整列余额显示成 `0`（静默错数）。
+  改成 `@0` / `@1` 显式标记，纯数字与金额字符串**绝不进字典**。
+* **`accounting_notes` 等自由多行文本被有损改写** —— 换行换空格、`|` 换 `¦`，
+  乐观锁回填 `expected_previous` 因此逐字对不上，整段回写会把库里的原文改坏。
+  改成 `[字段 raw] ... [/字段]` 原样输出；`table` / `period_table` 走
+  `[字段 tsv]`，保留原始制表符与换行。
+* **既有客户端「`content[0].text` 是 JSON」的契约被打断** —— 仓库里的 SDK 用例
+  改为按紧凑文本解析；测试进程显式钉死 `MCP_RESPONSE_FORMAT=compact` /
+  `MCP_COMPACT_OMIT_STRUCTURED=false`，不再随本机环境变量漂移。
+
+另有 12 条主要项：同名块重复且与 `notes` 自相矛盾、`format=tsv` 的整张表被压成
+一行、列式块的 `counts` 核对数整块丢失、金额尾零与「两位小数字符串」口径冲突、
+语义空值（`null`）与空列表被剪掉、列表与嵌套对象改用 `[a,b]` 与紧凑 JSON、
+`coverage.posting` 短码 `POSTED` 与凭证 `status=POSTED` 撞名、列式块统一解包、
+落盘阈值与 `artifact.bytes` 口径对齐等。
+
+**三、11 项性能/准确性优化**（`63165c6`）
+
+* `tools/list` 默认隐藏当前未开启的写工具（`mcp_hide_disabled_tools`，全局只读
+  账号一律隐藏写工具）—— 少发一堆无关 Schema。
+* 只读审计交后台批处理线程异步落库（`mcp_audit_reads_async`）—— 每次只读调用
+  不再同步 WAL fsync。
+* 其余 9 项（快速落盘收敛等）见 `MCP优化清单_2026-12-05.md`。
+
+### 闸门
+
+| 闸门 | 结果 | 说明 |
+| --- | --- | --- |
+| 后端全量 pytest | **5078 passed / 0 failed / 26 skipped**（437.97s，`-n 2`） | 含新增 `tests/test_mcp_compact.py`（24 条渲染断言）与 `test_mcp_optimizations_2026_12_05.py` |
+| 前端 `node --test tests/*.test.mjs` | **352 passed / 0 failed** | 本轮前端逐字未动 |
+| 前端 `VITE_BASE=https://cdn.xins.live/ npm run build` | **通过** | brotli 预压缩 176 个文件，2499 KB → 722 KB |
+| 文档四闸（regroup / toc / refs / refs.test） | **通过**（7 passed） | `ARCHITECTURE.md` 无改动 |
+| `deploy/tests/test_deploy.sh` | **通过**（365 / 0 failed） | 发布脚本沙箱演练 |
+| `tools/check-artifact-clean.py` | **通过**（后端 430 / deploy 48 / 前端 360 个成员） | 无 AppleDouble / `.DS_Store` / 编译缓存 |
+| `sha256sum --check` | 本地 3 个 OK；目标机再校验 3 个 OK | |
+| **GitHub Actions** | **CI_RUN_CI_STATUS** | 推送后 CI 起了：`docs` / `frontend` / `deploy` / `docker` 四条绿，`backend` 在跑 |
+| `docker` 那一轮（本地） | **未跑** | 离线环境装不了依赖；CI 上跑了并通过 |
+
+### 投放与发布
+
+产物本地出（`dist-artifacts/release-dc781753a668/`，`COPYFILE_DISABLE=1`），
+五个文件投放 `/root/cwq-release-dc781753a668/artifact/`，发布脚本从产物里取
+（`tar -xzf cwq-deploy-dc781753a668.tar.gz -C /root/cwq-release-dc781753a668/`）。
+四个参数一次给全（`APP_DIR` / `BACKUP_DIR` / `ARTIFACT_DIR` /
+`CWQ_DEPLOY_ALLOW_NONSTANDARD_APP_DIR=1`），`setsid` 脱离 SSH 会话，日志落盘
+`/root/deploy-dc781753a668.log`、退出码 `/root/deploy-dc781753a668.exit`。
+
+| 时刻 | 事件 |
+| --- | --- |
+| 11:47:45 | 目标机守卫通过（授权标记 `43.138.178.174` ✅）；取产物，校验和通过 |
+| 11:47:46 | 产物版本 `dc781753a668`（commit `dc781753a66820116e1462a738a7fe534a060fd6`）；发布脚本与产物同版 |
+| 11:47:56 | 锁文件与现网一致 ⇒ 依赖不变、venv 未改写；按产物里的 `requirements.lock` 装完运行时依赖 |
+| 11:47:57 | 数据库已备份（`database-before-migration.sql`，267690 行）；迁移为空操作 |
+| 11:48:01 | 代码切到 `dc781753a668`；静态资源按哈希增量上传 OSS（178 个文件，0 个新上传，178 个已存在） |
+| 11:48:03 | 边缘校正 178 个带 ACAO，0 个异常 |
+| 11:48:14 | 属主归位到 `cwq`；前端 `dist -> releases/dist-dc781753a668-20261206-114746` |
+| 11:48:19 | `/api/health` 应答；前端在服务且线上跑的就是这一版 |
+| 11:48:22 | 7/7 发布后体检通过，**退出码 0，发布完成**（全程约 37 秒） |
+
+### 发布后核验（生产，只读）
+
+| 检查 | 结果 |
+| --- | --- |
+| `alembic current` | **0074_taxdecl_drop_net_items (head)**（与迁移前相同 ⇒ 本轮无迁移） |
+| `systemctl is-active cwq-api` / `/api/health` | `active` / `{"ok":true,"service":"cwq-accounting","env":"prod"}` |
+| 线上跑的这一版前端 | `runtime-config.js` 里是 `dc781753a668` |
+| CDN 入口 chunk（5 个） | **sha256 与本地构建逐字节一致**，均 200 |
+| 线上后端代码 | `app/mcp/compact.py` 有 `_DICT_REF_RE`；`app/mcp/server.py:589` 调 `apply_compact_response` |
+| 线上配置默认值 | `mcp_response_format=compact`、`mcp_compact_omit_structured=true`、`mcp_hide_disabled_tools=true`、`mcp_audit_reads_async=true`；`.env` 无覆盖 |
+| 线上代码实跑一遍渲染 | 重复长串 → `@0=…` 引用（金额仍是真实数值 `-12345678.9`，**不再是 0**）；`accounting_notes` → `[accounting_notes raw]` 原文逐字保留（含换行与 `|`） |
+| `POST /api/mcp` | **401**（到达源站） |
+| 重启后日志 | `journalctl -p warning` 只有 systemd 的 `ssh-generator` 噪音，无业务告警；`logs/api.err.log` 尾部只有启动完成与一条会话终止 |
+
+**没做的核验**：没有在生产上用真 token 跑一遍 MCP 工具调用 ——
+`mcp_token` 表只存哈希（`token_hash`），拿不回明文令牌。替代证据是
+**线上代码实跑的渲染输出**（同一份 `compact.py` 在生产机上渲染出 `@0` 标记与
+`raw` 原文块）+ 线上配置默认值 + 后端全量与 CI 的断言。
+
+### 已知问题 / 待办
+
+1. **MCP 回包的形状变了 —— 这是本轮最需要知会下游的一件事**：
+   `content[0].text` 不再是 JSON（是紧凑文本），`structuredContent` 默认省略。
+   依赖 JSON 的既有客户端要么改解析，要么在 `.env` 里设
+   `MCP_RESPONSE_FORMAT=json` / `MCP_COMPACT_OMIT_STRUCTURED=false` 一键回退
+   （回退不用改代码）。回退开关**没有**做成运行时热切换 —— 要改 `.env` 后重启
+   `cwq-api`。
+2. **已打开着的浏览器窗口要刷新一次** —— 旧 chunk 会 404。
+3. **`tools/list` 现在会隐藏未开启的写工具** —— 依赖「工具列表里能看见写工具」
+   的客户端会少看到几个；只读账号本来就看不到写工具。
+4. **只读审计改为异步批量落库** —— 审计行的可见性比原来晚一点
+   （单测环境自动退回同步写，保证审计查询用例即时可见）。
+5. `tests/test_scheduler.py::test_claim_lease_retry_reuses_same_occurrence`
+   仍是**墙钟依赖的既有 flaky**（与本轮无关，未修）。
+
 ## 2026-12-05 · 生产机 43.138.178.174（税务申报比对：科目设置页重排，去掉不比净额的两项，上传不再弹提示）`432c91a927d1`
 
 **上的是什么**：宿主整包，HEAD `432c91a927d1`（线上被替换的那一版是
