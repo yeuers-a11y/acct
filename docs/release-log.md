@@ -12,6 +12,72 @@
 
 ---
 
+## 2026-12-06 · 生产机 43.138.178.174（MCP v2 深度重构 + 审查缺陷修复）`def63805fa5f`
+
+**上的是什么**：宿主整包，HEAD `def63805fa5f`（commit
+`def63805fa5f8b289225a1404ba0eb366456cf8c`）。线上被替换的那一版是
+`d36bf0ac20d8`（今天 19:57 部署）。`6521d99..def6380` 共 2 个代码/文档提交、
+81 个文件、+12137/−10995：
+
+| 提交 | 内容 |
+| --- | --- |
+| `5288cab` | MCP v2 深度重构、默认即最优解与协议基础设施升级（工具合并精简、`batch_query` / `read_artifact` / MCP Resources & Prompts、`schemas/` 与 `tools/` 拆包、首包体积压降） |
+| `def6380` | 修复 `5288cab` 审查发现的 P0/P1/P2 缺陷（Resource 属主隔离与审计、写工具 fail-closed 前置校验、`batch_query` 并发槽位与参数校验、共享卡/跨年账务口径与 Schema 清理、恢复护栏与回归用例） |
+
+**迁移**：**本轮没有新迁移**。`alembic current` 迁移前后都是
+`0075_mcp_perf_indexes (head)` ⇒ 迁移是空操作，库结构没动。
+
+### 闸门
+
+| 闸门 | 结果 | 说明 |
+| --- | --- | --- |
+| 后端全量 pytest | **5092 passed / 0 failed / 26 skipped**（426.17s） | `--ignore=tests/test_zz_probe_balance.py --ignore=tests/test_zz_probe_batch.py -q -o addopts="" -n 2 -p no:randomly`，带 `PLUGIN_ENABLED=false MCP_REPORT_WRITES_ENABLED=false` |
+| 前端 `node --test tests/*.test.mjs` | **352 passed / 0 failed** | |
+| 前端 `VITE_BASE=https://cdn.xins.live/ npm run build` | **通过**（4.14s） | brotli 预压缩 176 个文件，2499 KB → 722 KB（前端源码未改动） |
+| 文档四闸（regroup / toc / refs / refs.test） | **通过** | `ARCHITECTURE.md` 重建后 `git diff --exit-code` 无差异；462 标题、44 条目录、0 断链；7/7 反向用例通过 |
+| `deploy/tests/test_deploy.sh` | **通过**（365 / 0 failed） | 发布脚本沙箱演练 |
+| `tools/check-artifact-clean.py` | **通过** | 无 AppleDouble / `.DS_Store` / 编译缓存；manifest 与校验和自洽 |
+| `sha256sum --check` | 本地 3 个 OK；目标机再校验 3 个 OK | |
+| **GitHub Actions** | **未等待/本地直发** | `master` 已推送 `origin`（`6521d99..def6380`），产物按本地出货流程构建并校验通过 |
+| **docker** | **未跑** | 离线环境未跑 Docker 镜像构建 |
+
+**过程中记下一件环境变量踩坑**：
+首次跑后端全量时额外带了 `MCP_WRITE_PROPOSALS_ENABLED=false`，导致 `tests/test_mcp_proposal_permissions.py` 中 2 条验证「令牌默认具备提案能力 / 宽限期旧密钥被拒绝」的用例按全局开关被拒（其余 5090 全过）。改回文档记录的 `PLUGIN_ENABLED=false MCP_REPORT_WRITES_ENABLED=false` 重跑后 **5092 passed / 0 failed / 26 skipped**。
+
+### 投放与发布
+
+产物本地出（`dist-artifacts/release-def63805fa5f/`，`COPYFILE_DISABLE=1`），
+5 个文件投放 `/root/cwq-release-def63805fa5f/artifact/`，脱离 SSH 会话（`setsid`）
+跑 `deploy/deploy.sh`，日志 `/root/deploy-def63805fa5f.log`、退出码 `/root/deploy-def63805fa5f.exit`。
+
+| 时刻 | 事件 |
+| --- | --- |
+| 21:55:46 | 校验并取得产物 `def63805fa5f`；发布脚本与产物同版（`2bd107299862`）；开始备份当前版本至 `.releases/20261206-215546` |
+| 21:55:55~59 | 依赖锁一致复用 `.venv`；库备份（267,927 行）；`alembic upgrade head` 空操作（`0075_mcp_perf_indexes`）；启动预检通过 |
+| 21:56:00~14 | 后端代码切到 `def63805fa5f`；静态资源按哈希增量同步 OSS（178 个文件，0 个新上传）；边缘校正 178 个带 ACAO、0 异常；`frontend/dist -> releases/dist-def63805fa5f-20261206-215546` |
+| 21:56:15~19 | 重启 `cwq-api`；`/api/health` 应答；线上 `runtime-config.js` 返回 `def63805fa5f` |
+| 21:56:20~21 | 7/7 发布后体检全部通过，**退出码 0，发布完成**（全程约 36 秒） |
+
+### 发布后核验（生产，只读）
+
+| 检查 | 结果 |
+| --- | --- |
+| `systemctl is-active cwq-api` / `/api/health` | `active` / `{"ok":true,"service":"cwq-accounting","env":"prod"}` |
+| `runtime-config.js` 的 `version` | `def63805fa5f`（`apiBase=/api`、`assetBase=https://cdn.xins.live/`） |
+| `alembic current` | **0075_mcp_perf_indexes (head)** |
+| `frontend/dist` 指向 | `/www/wwwroot/acct.xins.live/frontend/releases/dist-def63805fa5f-20261206-215546` |
+| `POST /api/mcp` | **401**（到达源站且鉴权生效） |
+| 重启后日志 | `journalctl -u cwq-api -p warning` 无条目；`backend/logs/api.err.log` 4 个 worker 正常启动且校验通过 |
+
+**未做的核验**：未在生产机通过浏览器实际登录点击界面（前端源码本轮未改，且 `runtime-config.js` 版本已确认切到 `def63805fa5f`）。
+
+### 已知问题 / 待办
+
+1. **主工作区遗留未跟踪临时文件**：`backend/tests/test_zz_probe_balance.py` 与 `backend/tests/test_zz_probe_batch.py` 保留在本地未纳入提交与部署产物（打包按 `backend/app`、`scripts`、`migrations`、`alembic.ini`、`requirements.lock`、`pytest.ini` 精确抽取，不含 `tests/`）。
+2. **`d36bf0ac20d8` 流水中的历史缓存写路径核对待办**依然保留，本次发布未改缓存策略本身。
+
+---
+
 ## 2026-12-06 · 生产机 43.138.178.174（MCP 全链路性能优化 + 账本引擎深度优化）`d36bf0ac20d8`
 
 **上的是什么**：宿主整包，HEAD `d36bf0ac20d8`（commit
