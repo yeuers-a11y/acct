@@ -481,11 +481,16 @@ class LedgerEngine:
             cached = self._moves_views.get(key)
             if cached is not None:
                 return cached
-            # 若全账套前缀切片已缓存，直接复用，避免逐科目重复拷贝整张发生额表。
+            # 若全账套的切片已经热了，**借它，但按本范围重算一遍上卷**
+            # （见 :meth:`_narrow_from_full`）：借来的是「多给」，而多给的
+            # 那些科目数值并不一样 —— 全账套视图里父科目的值是它整棵子树
+            # 之和，本范围的父科目却只该算范围内那几个科目的和。直接交出
+            # 全量视图，窄查询就会拿到偏大的父科目余额。
             full_prefix = self._moves_views.get((None, up_to_ord))
             if full_prefix is not None:
-                self._moves_views[key] = full_prefix
-                return full_prefix
+                narrowed = self._narrow_from_full(full_prefix, scope)
+                self._moves_views[key] = narrowed
+                return narrowed
             donor = self._pick_donor(scope, up_to_ord)
             if donor is None and widen_on_miss:
                 # 没有任何缓存盖住这个科目 —— 说明外面还有别的科目要来，
@@ -503,8 +508,15 @@ class LedgerEngine:
         """把（缓存切片的）结果落到 ``_moves_views`` 并返回。"""
         key = (scope, up_to_ord)
         if donor is not None:
-            # 调用方（compute / range_movements）均显式按期间上界过滤，无需复制整张字典。
-            view = donor[1]
+            if scope is not None and donor[0] is None:
+                # donor 是**全账套**的：父科目是整棵子树之和，与本范围的
+                # 上卷结果不等。借它的数据，但按本范围重算一遍上卷 ——
+                # 这样既不用再查一次库，数值又与「按范围查库」完全一致。
+                view = self._narrow_from_full(donor[1], scope, up_to_ord=up_to_ord)
+            else:
+                # 调用方（compute / range_movements）均显式按期间上界过滤，
+                # 无需复制整张字典。
+                view = donor[1]
         else:
             view = self._query_movements(
                 up_to_ord, None if scope is None else list(scope))
@@ -512,6 +524,46 @@ class LedgerEngine:
             self._moves_top[scope] = up_to_ord
         self._moves_views[key] = view
         return view
+
+    def _narrow_from_full(self, full: dict[tuple[int, int], tuple[Decimal, Decimal]],
+                          scope: Any, *, up_to_ord: int | None = None
+                          ) -> dict[tuple[int, int], tuple[Decimal, Decimal]]:
+        """把全账套的视图收窄成某个科目范围的视图。
+
+        **为什么要重算，而不是直接过滤。** 视图里的键是**上卷到父科目之后**
+        的：父科目 P 的值 = P 整棵子树之和。而「按范围查库」得到的视图里，
+        P 的值只是**范围内**落在 P 子树里的那几个科目之和 —— 直接过滤全量
+        视图，等于把范围外的钱算进了父科目，余额偏大，而且**不报错**
+        （账只是不平，不会崩）。
+
+        所以这里走的是与 :meth:`_query_movements_uncached` 同一套上卷：
+        只取范围内的**末级**科目（父科目身上没有分录），再沿祖先链上卷。
+        得到的数值与真的按范围查一次库**完全一致**。
+
+        **代价与收益。** 代价是一次纯 Python 的上卷（范围小、期间有限）；
+        收益是不必为了一个窄范围再查一次全账聚合 —— 那正是
+        「总账一页只跑一次全账聚合」那条护栏要守的东西。
+
+        ``up_to_ord`` 给了就把更晚期间的键剔掉（借来的全量切片可能比本次
+        要的上界更高）。
+        """
+        scope_set = set(scope)
+        children = self._children_map()
+        leaves = {s for s in scope_set if not children.get(s)}
+        if not leaves:
+            return {}
+        ancestors = self._ancestor_map() or {}
+        rolled: dict[tuple[int, int], list[Decimal]] = {}
+        for (sid, o), (dr, cr) in full.items():
+            if sid not in leaves:
+                continue
+            if up_to_ord is not None and o > up_to_ord:
+                continue
+            for node in ancestors.get(sid, [sid]):
+                cell = rolled.setdefault((node, o), [ZERO, ZERO])
+                cell[0] += dr
+                cell[1] += cr
+        return {k: (v[0], v[1]) for k, v in rolled.items()}
 
     def _children_map(self) -> dict[int, list[int]]:
         """科目 id -> 直接下级 id 列表，从 :meth:`_ancestor_map` 的链一次构建。
@@ -595,8 +647,12 @@ class LedgerEngine:
         got: dict[int, Any] = {}
         missing: list[int] = []
         for o in wanted:
-            # 窄 scope 优先借用已热的全账套 scope=None 切片，避免重复查库与缓存副本。
+            # 窄 scope 优先借用已热的全账套 scope=None 切片 —— 但借来之后
+            # 要按本范围重算上卷（见 :meth:`_narrow_from_full`），否则拿到的
+            # 父科目是整棵子树之和，数值不对。
             hit = cache.get(self._moves_key(None, o))
+            if hit is not None and scope is not None:
+                hit = self._narrow_from_full(hit, scope)
             if hit is None and scope is not None:
                 hit = cache.get(self._moves_key(scope, o))
             if hit is None:

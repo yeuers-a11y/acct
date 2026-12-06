@@ -129,7 +129,7 @@ if [ "${1:-}" = "--once" ]; then
   exit 0
 fi
 
-log "保活守护启动（容器=$CONTAINER，间隔=${INTERVAL}s）"
+log "保活守护启动（容器=${CONTAINER}，间隔=${INTERVAL}s）"
 while true; do
   check_once
   maybe_backup
