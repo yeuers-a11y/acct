@@ -12,6 +12,126 @@
 
 ---
 
+## 2026-12-06 · 生产机 43.138.178.174（MCP 全链路性能优化 + 账本引擎深度优化）`d36bf0ac20d8`
+
+**上的是什么**：宿主整包，HEAD `d36bf0ac20d8`（commit
+`d36bf0ac20d89289e3670f932b55528d90fa2ba7`）。线上被替换的那一版是
+`633efedee11b`（今天 15:58 部署的，**那一趟没写进本流水**，见「已知问题」）。
+`b34dfc0..HEAD` 共 6 个提交、50 个文件、+5692/−1902：
+
+| 提交 | 内容 |
+| --- | --- |
+| `558a9bd` | 文档：上一趟的发布流水 |
+| `b474fa8` | MCP 全链路性能优化 P0~P2 + **迁移 0075**（共享卡/流水/凭证/发票索引补齐） |
+| `c2c5cb0` | 本地开发库常驻（保活作业 + 每日备份 + tmux 守护） |
+| `633efed` | 账本：窄科目范围复用全账套切片时按范围重算上卷，修范围串扰 |
+| `ef96032` | 文档：生产 `work_mem` 抬到 16MB 的实测与内存核算 |
+| `d36bf0a` | 深度优化查询耗时、SQL 次数与 ORM 开销（版本键控响应缓存、科目目录缓存、共享卡与流水对账批处理） |
+
+**迁移**：**本轮没有新迁移**。0075 已随 15:58 那趟（`633efed`）上线，
+`alembic current` 迁移前后都是 `0075_mcp_perf_indexes (head)` ⇒ 迁移是空操作，
+库结构没动。
+
+**这一趟要解决的事**：查询慢 —— 总账/明细账/仪表盘/共享卡这些页每次都要把整本账
+的科目与分录拉进 ORM 对象再上卷。这一轮引入**版本键控的响应缓存**
+（`backend/app/core/version_cache.py`）与**科目目录缓存**
+（`backend/app/ledger/catalog.py`），把重复查询挡在数据库之前。
+
+**缓存的正确性靠什么**：不靠 TTL，靠**数据库里的版本号**。`book_version_stamp`
+在一条 SQL 里读 `Book.data_version` / `Book.openings_version` /
+`PeriodDataVersion.data_version`，构成缓存键；命中前先比对版本号，
+写回前再用 `verify_key` 复核一次版本号没漂移才写缓存。版本号住在库里，
+所以**多 worker 不会各看各的**（进程内缓存不跨 worker，但版本号是共享的）。
+`api_periods` / `api_openings` 的键是 `(data_version, openings_version, 表指纹)`，
+`api_subjects_flat` 的键里带 `book.data_version`，
+`api_subjects_frequent` 的键带整段按期版本号。
+
+### 闸门
+
+| 闸门 | 结果 | 说明 |
+| --- | --- | --- |
+| 后端全量 pytest | **5083 passed / 0 failed / 26 skipped**（469.78s） | 在**独立的干净 git worktree**（`git worktree add --detach d36bf0a`）上跑，`-n 2`，`PLUGIN_ENABLED=false MCP_REPORT_WRITES_ENABLED=false` |
+| 前端 `node --test tests/*.test.mjs` | **352 passed / 0 failed** | |
+| 前端 `VITE_BASE=https://cdn.xins.live/ npm run build` | **通过** | brotli 预压缩 176 个文件，2499 KB → 722 KB；入口 chunk 与上一版逐字相同（前端本轮未改） |
+| 文档四闸（regroup / toc / refs / refs.test） | **通过** | `ARCHITECTURE.md` 重建后**逐字未变** |
+| `deploy/tests/test_deploy.sh` | **通过**（365 / 0 failed） | 发布脚本沙箱演练 |
+| `tools/check-artifact-clean.py` | **通过** | 无 AppleDouble / `.DS_Store` / 编译缓存；manifest 与校验和自洽 |
+| `sha256sum --check` | 本地 3 个 OK；目标机再校验 3 个 OK | |
+| **GitHub Actions** | **没跑成** | 与前几趟同因：账户付费额度，job 起不来；闸门全部落在本地 |
+| **docker** | **未跑** | 离线环境装不了依赖 |
+
+**闸门过程中踩到的两件事（都不是回归，写下来免得下次再查一遍）**：
+
+1. 第一次跑全量报 **4 条失败**，看着像回归，其实是两处环境噪音：
+   - `test_备份目录的默认判定` 等三条**路径依赖** —— 用例自己断言
+     「跑的地方得是 git 检出」（`(repo_root/".git").exists()`），
+     在 `git archive` 出来的副本里跑必然失败；
+   - `test_MCP调用不产生任何业务表写入` —— 本地 `.env` 里
+     `MCP_REPORT_WRITES_ENABLED=true`，于是 `modify_report` 真的写了报表模板
+     （模板 0→1、行 0→33），护栏自然红。**关掉这个开关后该文件 16 条全过。**
+   本地 `.env` 还有一个 `PLUGIN_ENABLED=true`，同样会让 client 夹具类用例出错。
+2. **工作区正被另一个会话大改**（`backend/app/mcp/` 拆包重构，未提交，
+   `schemas.py` 已删、`schemas/` 未入库）。**产物不能从工作区打** ——
+   那会把半成品重构发上生产。因此这一趟另开了一个干净 HEAD 的
+   git worktree：闸门在它上面跑，产物也从它上面出（前端源码未改动，
+   用主工作区刚构建出的 `dist`）。
+
+### 投放与发布
+
+产物本地出（`dist-artifacts/release-d36bf0ac20d8/`，`COPYFILE_DISABLE=1`），
+五个文件投放 `/root/cwq-release-d36bf0ac20d8/artifact/`，发布脚本从产物里取
+（`tar -xzf cwq-deploy-d36bf0ac20d8.tar.gz -C /root/cwq-release-d36bf0ac20d8/`）。
+四个参数一次给全（`APP_DIR` / `BACKUP_DIR` / `ARTIFACT_DIR` /
+`CWQ_DEPLOY_ALLOW_NONSTANDARD_APP_DIR=1`），`setsid` 脱离 SSH 会话，
+日志落盘 `/root/deploy-d36bf0ac20d8.log`、退出码 `/root/deploy-d36bf0ac20d8.exit`。
+
+| 时刻 | 事件 |
+| --- | --- |
+| 19:56:34 | 取到产物 `d36bf0ac20d8`；发布脚本与产物同版（`2bd107299862`）；回退辅助脚本已就位 |
+| 19:56:35 | 开始 2/7 备份当前版本 |
+| 19:56:48 | 代码切到 `d36bf0ac20d8`；静态资源按哈希增量上传 OSS（178 个文件，**0 个新上传** —— 前端逐字未动） |
+| 19:56:50~02 | 边缘校正 178 个带 ACAO，0 个异常；前端 `dist -> releases/dist-d36bf0ac20d8-20261206-195635` |
+| 19:57:03~07 | 重启；`/api/health` 应答；前端在服务且线上跑的就是这一版 |
+| 19:57:07~10 | 7/7 发布后体检通过，**退出码 0，发布完成**（全程约 36 秒） |
+
+### 发布后核验（生产，只读）
+
+| 检查 | 结果 |
+| --- | --- |
+| `runtime-config.js` 的 `version` | `d36bf0ac20d8`（`apiBase=/api`、`assetBase=https://cdn.xins.live/`） |
+| `systemctl is-active cwq-api` / `/api/health` | `active` / `{"ok":true,"service":"cwq-accounting","env":"prod"}` |
+| `alembic current` | **0075_mcp_perf_indexes (head)**（与迁移前相同 ⇒ 本轮无迁移） |
+| `frontend/dist` 指向 | `releases/dist-d36bf0ac20d8-20261206-195635` |
+| CDN 入口 chunk | `assets/index-CJX6Rzaq.js` 的 sha256 `ca27231c…` **与本地构建逐字节相同**，200、341,148 字节 |
+| 边缘校正 | 178 个带 ACAO，0 个 JS 缺 ACAO / 取不到 / 内容类型不对 |
+| 备份产物 | `backups/db-2026-12-06.sql`，82,968,060 字节，非空 |
+| `POST /api/mcp` | **401**（到达源站） |
+| 重启后日志 | `journalctl -p warning` 无业务告警；`api.err.log` 只有正常启动记录 |
+
+**没做的核验**：没有在生产页面上用浏览器登录点一遍（自动模式登录分类器挡着）。
+替代证据是**字节一致性** —— 线上入口 chunk 与本地跑过 352 条前端用例的那份构建
+逐字节相同。
+
+### 已知问题 / 待办
+
+1. **已打开着的浏览器窗口要刷新一次** —— 旧 chunk 会 404。
+2. **缓存这一块只做了人工抽读，没有做完「过期复现」的完整审查**。已经确认的是：
+   缓存键由**库里的版本号**（不是 TTL）决定，大额取数路径（总账 / 明细账 /
+   凭证明细 / 仪表盘 / 科目树）都带 `verify_key` 复核版本号；
+   **还没逐一核对**的是那些键里只带表指纹或单列版本的路径
+   （`api_periods` / `api_openings` / `api_subjects_flat` / `api_bank_statements_list` /
+   `api_sharedcard_catalog`）—— **写路径是不是每一条都会更新它依赖的那个版本号**，
+   需要补一轮「写 → 立刻重读」的实际验证。审查工作流两次被叫停，没出结论。
+3. **`633efedee11b`（今天 15:58 那一趟）没有写进本流水** —— 那一版的闸门与
+   核验记录缺失，账上查不到。
+4. **工作区仍有另一个会话的未提交重构**（`backend/app/mcp/` 拆包），
+   **未上线**；本趟产物与之无关（从干净 worktree 出的）。
+5. 本地 `.env` 的 `MCP_REPORT_WRITES_ENABLED=true` / `PLUGIN_ENABLED=true`
+   会让后端全量 pytest 出现 4 条环境噪音失败 —— 跑测试要带
+   `PLUGIN_ENABLED=false MCP_REPORT_WRITES_ENABLED=false`。
+
+---
+
 ## 2026-12-06 · 生产机 43.138.178.174（MCP 取消「已记账 / 未记账」口径：统一纳入全部凭证）`b34dfc0dd35c`
 
 **上的是什么**：宿主整包，HEAD `b34dfc0dd35c`（线上被替换的那一版是
