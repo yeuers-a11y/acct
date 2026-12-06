@@ -188,7 +188,7 @@ API 只占 210%），应用侧再加进程只是让更多请求同时去挤 PG�
 | 参数 | 建议值 | 算式 |
 |---|---|---|
 | `shared_buffers` | **`160MB`**（**不动**） | 库只有 **95 MB**，`blks_hit` 202 M / `blks_read` 4.7 K —— **命中率已 99.998%**。抬到 1 GB 只是把永不回收的常驻内存换成一个用不上的缓存；而且它是 `postmaster` 级，要重启 PG 才生效 |
-| `work_mem` | **`8MB`** | **实测临界点**：2 MB 落盘排序（`external merge Disk: 1072kB`）、4 MB 仍溢写 240 kB、8 MB 起 HashAggregate 不溢写（57.7 → 47.4 ms）。最坏 40 连接 × 8 MB × `hash_mem_multiplier` 2 = **640 MB** |
+| `work_mem` | **`16MB`** | 2 MB 落盘排序（`external merge Disk: 1072kB`）、4 MB 仍溢写 240 kB、8 MB 起 HashAggregate 不溢写（57.7 → 47.4 ms）；**2026-12-06 起按 MCP 性能优化报告再抬到 16 MB**：全库分组聚合由 `Batches: 5 / Disk 1664kB / 87.6 ms` 变为 `Batches: 1 / 22545kB / 78.7 ms`（**快 10.2%**），消除落盘。最坏 40 连接 × 16 MB × `hash_mem_multiplier` 2 = **1280 MB** |
 | `max_connections` | **`40`**（**本轮从 30 抬上来**） | 见下面「为什么 `max_connections` 抬到 40 而不是 50」 |
 | `maintenance_work_mem` | **`256MB`** | 年结建索引 / VACUUM 一次性独占；4 GB 机器放得下。`sighup` 级，零停机 |
 | `effective_cache_size` | **`2GB`** | 规划器的**参考值**，不占内存。60% × 3729 ≈ 2 GB。原来的 640 MB 是 1.6 GB 时代的值 —— 规划器以为只有那么多缓存可用，会低估索引扫描的可信度 |
@@ -285,7 +285,7 @@ RSS 会把 `shared_buffers` 在每个 backend 上重复计一遍）：PG 全部�
 # ⚠️ 路径里的 16 是当前生产机（43.138.178.174）的 PG 大版本
 sudo -u postgres /usr/lib/postgresql/16/bin/psql -d cwq -c "
 ALTER SYSTEM SET shared_buffers='160MB';          -- postmaster，要重启 PG
-ALTER SYSTEM SET work_mem='8MB';                  -- sighup，reload 即生效
+ALTER SYSTEM SET work_mem='16MB';                 -- sighup，reload 即生效
 ALTER SYSTEM SET max_connections='40';            -- postmaster，要重启 PG
 ALTER SYSTEM SET maintenance_work_mem='256MB';    -- sighup
 ALTER SYSTEM SET effective_cache_size='2GB';      -- sighup
@@ -332,10 +332,10 @@ sudo systemctl restart postgresql
 |---|---|
 | API 稳态（4 worker） | **767**（实测每 worker 184.5 + 父进程 29.4） |
 | API 峰值（4 worker） | **~920**（实测峰值比稳态高 20%） |
-| PG 抬 `work_mem` 后最坏 | 288 + 640（40 × 8 MB × 2）+ 256（maintenance）+ 128（autovacuum）≈ **1310** |
+| PG 抬 `work_mem` 后最坏 | 288 + 1280（40 × 16 MB × 2）+ 256（maintenance）+ 128（autovacuum）≈ **1952** |
 | nginx | 50 |
 | 系统 + 腾讯云 agent | 400 |
-| **最坏叠加** | **3296 < 3729** ✅ 余 433 MB 给页缓存 |
+| **最坏叠加** | **2938 < 3729** ✅ 余 791 MB 给页缓存 |
 
 > **发票页编码器（`avifenc` 子进程）走 API 的同一个 cgroup**（2026-11-22 起）：
 > 每页峰值随像素走 —— 4.1 MP 约 100 MB，A4（8.4 MP）约 191 MB，A3 约 356 MB。
@@ -656,6 +656,16 @@ nginx -t && systemctl reload nginx    # 宝塔上用 nginx -s reload
 > swap 1 GiB **已用 0**），且**只跑这一个站点**（无 Docker、无另外 11 个子域）。
 > 下面 11.1 的参数值按新规格重算过。
 >
+> **2026-12-06 变更：`work_mem` 由 8 MB 抬到 16 MB**（依据
+> `docs/MCP性能优化探索报告_20261206.md` P2-2）。
+> 实测（生产机只读 EXPLAIN ANALYZE）：全库分组聚合由
+> `Batches: 5, Disk 1664kB, 87.6 ms` 降为 `Batches: 1, 22545kB, 78.7 ms`（**快 10.2%**），
+> 单账套聚合基本无变化（`Batches: 1` 恒定）。
+> 内存安全：最坏 40 连接 × 16 MB × `hash_mem_multiplier` 2 = **1280 MB**，
+> 全机最坏叠加 2938 MB < 3729 MB；常态只有 4~9 条连接，实际占用远低于此。
+> 改法：`ALTER SYSTEM SET work_mem='16MB'; SELECT pg_reload_conf();`（`sighup` 级，零停机）。
+> 生效确认：`SHOW work_mem;` → `16MB`，且 `pg_settings.source = 'configuration file'`。
+
 > **2026-11-01 变更：本机已配置 1 GB swap**（`/swapfile`）—— 详见 §11.7。
 > 此前这里记的是「无 swap」：该机从换机（2026-10-24）起一直是**零交换区**。
 >
@@ -678,7 +688,7 @@ nginx -t && systemctl reload nginx    # 宝塔上用 nginx -s reload
 | 参数 | 实测值（改之前） | 4 GB 档目标 | 要不要改 |
 |---|---|---|---|
 | `shared_buffers` | 160 MB | 160 MB | ✅ 不动 —— 库只有 95 MB，已 100% 命中；且 `postmaster` 级，改它要重启 PG |
-| `work_mem` | **2 MB** | **8 MB** | ⚠️ **改** —— 2 MB 会落盘排序（`external merge Disk: 1072kB`），8 MB 是消除溢写的临界点（57.7 → 47.4 ms） |
+| `work_mem` | **2 MB** | **16 MB** | ⚠️ **改** —— 2 MB 会落盘排序（`external merge Disk: 1072kB`）；8 MB 是消除溢写的临界点（57.7 → 47.4 ms），**2026-12-06 按 MCP 性能优化报告再抬到 16 MB**（全库分组聚合 `Batches: 5 → 1`，快 10.2%） |
 | `max_connections` | 30 | **40** | ⚠️ **改** —— 4 个 worker × 每进程 7 条 = 28，加其它进程预留 4 = 32，普通角色可用 37（40 − 3 预留）；30 的话每人只有 5 条，**装不下**（`postmaster` 级，要重启 PG） |
 | `maintenance_work_mem` | 64 MB | **256 MB** | ⚠️ **改** —— 年结建索引快 |
 | `effective_cache_size` | **640 MB** | **2 GB** | ⚠️ **改** —— 640 MB 是 1.6 GB 时代的值，规划器以为只有那么多缓存可用 |
@@ -699,7 +709,7 @@ nginx -t && systemctl reload nginx    # 宝塔上用 nginx -s reload
 # ⚠️ 路径里的 16 是当前生产机的 PG 大版本（15 是已下线旧机的）
 sudo -u postgres /usr/lib/postgresql/16/bin/psql -d cwq -c "
 ALTER SYSTEM SET shared_buffers='160MB';
-ALTER SYSTEM SET work_mem='8MB';
+ALTER SYSTEM SET work_mem='16MB';
 ALTER SYSTEM SET max_connections='40';
 ALTER SYSTEM SET maintenance_work_mem='256MB';
 ALTER SYSTEM SET effective_cache_size='2GB';
