@@ -180,6 +180,31 @@ cd backend && .venv/bin/python scripts/seed_demo.py
 - **启动成功以探到应答为准。** 探不到就清理、返回非零，绝不打印「好了」。
 - **停是 TERM → 等 → KILL 整个进程组。** uvicorn `--reload` 的 reloader 父进程阻塞在 `os_waitpid` 时，单发 SIGTERM 杀不掉。
 
+### 让开发库常驻
+
+本地开发库（Postgres 容器 `cwq-pg`）要一直在线、数据不丢，装这一套：
+
+```bash
+./deploy/scripts/devdb-install.sh     # 装：数据库保活 + 每日自动备份
+./deploy/scripts/devdb-install.sh --uninstall
+```
+
+装完的效果：
+
+- 容器被误 `docker stop` 了 → 一分钟内自己回来；
+- 容器在跑但数据库不接连接 → 自动重启；
+- 每天 03:10 自动 `pg_dump` 一份到 `data/dbbackup/`（不进 git）；
+- 机器重启后：OrbStack 登录自启 → Docker 拉起容器 → 保活作业兜底。
+
+后端与前端的常驻不在这一套里（launchd 读不到 `~/Documents` 下的代码，
+原因见 `docs/本地开发库持久化_20261206.md`），用 tmux 守护：
+
+```bash
+tmux new-session -d -s cwq-dev "bash deploy/scripts/dev-keepalive.sh"
+```
+
+它每 30 秒探一次真实应答，探不到就自动跑 `dev.sh doctor` 修。
+
 ---
 
 ## 四、常用命令
