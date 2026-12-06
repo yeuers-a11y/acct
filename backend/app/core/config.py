@@ -792,6 +792,15 @@ class Settings(BaseSettings):
     # 全局只读账号无论此开关如何，都会在 tools/list 中自动隐藏写工具）。
     mcp_hide_disabled_tools: bool = True
 
+    # MCP 工具返回给 LLM 的文本格式：
+    #   * "compact"（默认）：方案 B 紧凑文本（KV 头 + 净收益字典 + 管线表），无损省 ~70%~80% Token；
+    #   * "json"：原始 JSON 文本（用于排查或一键回滚）。
+    mcp_response_format: str = "compact"
+
+    # 紧凑模式下是否省略 MCP 回包里的 structuredContent（默认 True，面向纯 LLM 客户端
+    # 进一步把 HTTP 传输体积减半，并让 artifact 阈值按紧凑文本字节数计；需兼容结构化客户端时设为 False）。
+    mcp_compact_omit_structured: bool = True
+
     # 审核链接的**可信站点根地址**（如 ``https://cwq.example.com``）。
     #
     # 链接只由它 + ``/#/mcp-review/{id}?book_id={book_id}`` 拼出来，

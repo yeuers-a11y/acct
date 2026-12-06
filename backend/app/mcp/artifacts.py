@@ -212,6 +212,23 @@ def _size(payload: str) -> int:
     return len(payload.encode("utf-8"))
 
 
+def _wire_size(model: BaseModel, raw_json: Optional[str] = None) -> int:
+    """估算实际发往客户端的内联字节数。
+
+    当启用紧凑文本且省略 structuredContent 时，按紧凑文本字节数判阈值，
+    让单次内联可容纳 3~4 倍真实数据；若仍附带 structuredContent 或走 JSON，
+    则按原始 JSON 字节数守预算。
+    """
+    if (
+        getattr(settings, "mcp_response_format", "compact") == "compact"
+        and bool(getattr(settings, "mcp_compact_omit_structured", False))
+    ):
+        from app.mcp.compact import render_compact
+
+        return _size(render_compact(model.model_dump(mode="json")))
+    return _size(raw_json if raw_json is not None else model.model_dump_json())
+
+
 def _set_returned_fields(row: BaseModel) -> None:
     fields = type(row).model_fields
     if "entries_returned" in fields:
@@ -237,7 +254,7 @@ def maybe_spill(result, *, ctx=None):
         return result
 
     payload = result.model_dump_json()
-    size = _size(payload)
+    size = _wire_size(result, payload)
     if size <= threshold:
         return result
 
@@ -434,7 +451,7 @@ def maybe_spill(result, *, ctx=None):
         apply()
         result.artifact.truncated = cuts()
         result.notes[note_index] = note_text()
-        size = _size(result.model_dump_json())
+        size = _wire_size(result)
         if size <= threshold or not trim_largest(size):
             break
 
@@ -453,7 +470,7 @@ def maybe_spill(result, *, ctx=None):
                 break
 
     result.artifact.truncated = final_cuts
-    size = _size(result.model_dump_json())
+    size = _wire_size(result)
     if size > threshold:
         result.notes.append(
             f"内联体仍为 {size} 字节，超过预算 {threshold} 字节："

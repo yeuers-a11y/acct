@@ -367,6 +367,13 @@ agent 能选的：
 功能未部署、未启用或版本不支持时返回中文 `not_supported`，请联系管理员；
 账号没有权限时仍返回权限错误。不要把不可用或无权限读成「没有共享卡」。
 
+## 紧凑响应格式说明
+
+* 工具返回采用紧凑文本：顶层元信息按 `k=v` 排列，表格块按 `[块名 n=行数 常量列...] 列1|列2|...` 声明表头与全表常量，后续每行以 `|` 分列（主从嵌套表以 `> ` 标主行、缩进标子表）；
+* 出现 `[dict]` 块时为局部字符串字典，单元格中的数字（或逗号分隔如 `1,2,3`）对应字典原文；
+* 方向 `D`/`C` = 借/贷，`ALL` = 含未记账；未显式输出的字段按默认值理解（`currency=CNY`、`excluded=0`、`completeness=FULL`、`is_cash=false`、`bank_available=false`、`posted=true`）；
+* `periods` 若省略 `opening` 列，首期期初取 `summary.opening`，后续各期期初等于上一期 `closing`。
+
 ## 账号可见性
 
 你看到的账套范围＝令牌绑定那个用户被授权的账套范围。用户的权限变了
@@ -549,7 +556,7 @@ class AcctMCPServer(MCPServer):
                     return McpBadRequest(msg).to_result(_output_model_of(tool.fn))
 
         try:
-            return await super().call_tool(name, arguments, context)
+            result = await super().call_tool(name, arguments, context)
         except ToolError as exc:
             if isinstance(exc.__cause__, ValidationError):
                 friendly = _format_validation_error(exc.__cause__)
@@ -560,6 +567,15 @@ class AcctMCPServer(MCPServer):
                         _output_model_of(tool.fn))
                 raise ToolError(friendly) from exc.__cause__
             raise
+
+        if getattr(settings, "mcp_response_format", "compact") == "compact":
+            from app.mcp.compact import apply_compact_response
+
+            result = apply_compact_response(
+                result,
+                omit_structured=bool(getattr(settings, "mcp_compact_omit_structured", False)),
+            )
+        return result
 
 
 #: 一次服务实例的构造。**每次调用都新建一个。**
