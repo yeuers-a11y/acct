@@ -31,7 +31,7 @@ from app.core.config import settings
 from app.core.db import SessionLocal
 from app.mcp.asgi import PRINCIPAL_KEY
 from app.mcp.auth import McpPrincipal
-from app.mcp.tools import detail
+from app.mcp.tools import vouchers as detail
 from app.models import Subject
 from tests.mcp_helpers import error_of
 
@@ -60,7 +60,12 @@ def ctx(principal) -> Context:
 
 def _call(fn, **kwargs):
     """成功时摊成字典；出错时原样返回 ``CallToolResult``。"""
-    result = fn(**kwargs)
+    from tests.mcp_helpers import _normalize_call_args
+    ctx_val = kwargs.pop("ctx", None)
+    call_args = _normalize_call_args(fn.__name__, fn, kwargs)
+    if ctx_val is not None:
+        call_args["ctx"] = ctx_val
+    result = fn(**call_args)
     if isinstance(result, CallToolResult):
         return result
     return result.model_dump() if hasattr(result, "model_dump") else result
@@ -195,7 +200,7 @@ def test_区间上限只约束跨期查询_按年查询天然更严(db, book, ma
     result = _call(detail.search_vouchers, ctx=ctx, book_id=book.id, year=2026)
     assert not isinstance(result, CallToolResult), result
     description = detail._DESC_SEARCH
-    assert "一次只查一个会计年度" in description, description
+    assert "默认查单年" in description, description
     # 跨年怎么查，也得写在描述里 —— 措辞随实现演进（现在是「默认」一次只查
     # 一个会计年度，跨年走 years=[...] / all_years=true），但**必须有交代**。
     assert "跨年" in description, description

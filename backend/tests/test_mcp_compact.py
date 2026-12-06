@@ -568,11 +568,11 @@ def test_issue13_master_detail_subtables_have_uniform_columns():
 
 # --------------------------------------------------------------------- 次要 #16
 def test_issue16_instructions_match_compact_implementation():
-    """审查 #16：INSTRUCTIONS 默认值清单、@0 字典说明与实现严格一致，且不含装饰性 **。"""
+    """审查 #16：INSTRUCTIONS 默认值清单、@0 说明与实现严格一致，且不含装饰性 **。"""
     assert "**" not in INSTRUCTIONS
     for key in _DEFAULT_OMIT:
         assert key in INSTRUCTIONS, f"INSTRUCTIONS 缺少默认省略字段 {key}"
-    assert "posted=true" not in INSTRUCTIONS.split("## 紧凑响应格式说明", 1)[1]
+    assert "posted=true" not in INSTRUCTIONS.split("## 回复纪律与格式", 1)[1]
     assert "excluded=0" not in INSTRUCTIONS
     assert "@0" in INSTRUCTIONS
     assert "earliest→" in INSTRUCTIONS
@@ -719,7 +719,7 @@ def test_issue14_all_three_error_paths_consistent(admin_user, book, monkeypatch)
 
         # 路径 A：未知参数
         r_unknown = asyncio.run(mcp_server.call_tool(
-            "list_periods", {"book_id": book.id, "bogus_param": 1},
+            "get_book_overview", {"book": book.id, "bogus_param": 1},
             context=make_ctx(principal),
         ))
         assert r_unknown.is_error is True
@@ -729,7 +729,7 @@ def test_issue14_all_three_error_paths_consistent(admin_user, book, monkeypatch)
 
         # 路径 B：Pydantic 参数类型校验失败
         r_invalid = asyncio.run(mcp_server.call_tool(
-            "list_periods", {"book_id": "not-an-int"},
+            "get_book_overview", {"book": book.id, "year": "not-an-int"},
             context=make_ctx(principal),
         ))
         assert r_invalid.is_error is True
@@ -1012,8 +1012,8 @@ def test_accounting_notes_optimistic_lock_e2e_in_pure_llm_compact_mode(
 
     token = issue(client, auth, admin_user.id, name="备忘闭环")
     r_ctx = mcp_post(client, token, "tools/call", {
-        "name": "accounting_context",
-        "arguments": {"book_id": book.id},
+        "name": "get_book_overview",
+        "arguments": {"book": book.id, "include": ["context"]},
     })
     assert r_ctx.status_code == 200
     res_ctx = rpc_payload(r_ctx)["result"]
@@ -1200,33 +1200,28 @@ def test_feedback03_04_05_07_real_tools_consistency_and_docs(db, book, subjects,
     make_voucher("2026-03-10", dr=[("1002", "20000.00", "房屋押金/马国龙")],
                  cr=[("2202", "20000.00", "房屋押金/马国龙")], posted=True)
 
-    # 反馈 #3：compress=none / columns / full 在紧凑文本下输出完全一致的 Markdown 数据行，
-    # 且行数核对在顶层 rows_counts / periods_counts
-    outs = {}
-    for mode in ("none", "columns", "full"):
-        raw = call_tool(
-            "get_account_ledger_line", principal,
-            book_id=book.id, subject_code="2202",
-            period_code="2026-03", compress=mode,
-        )
-        outs[mode] = render_compact(raw)
-        assert "rows_compressed" not in outs[mode]
-        assert "| 2026-03-10 | 记0003 | 2202 | 应付账款 | 房屋押金/马国龙 | C | 20000 | -20000 | -20000 |" in outs[mode]
-    assert "rows_counts: total_rows=3 check=true" in outs["full"]
-    assert "rows_counts: total_rows=3 check=true" in outs["columns"]
+    # 反馈 #3：默认即最优解（无 compress 旋钮），在紧凑文本下直接输出一致的 Markdown 数据行
+    raw = call_tool(
+        "query_ledger_detail", principal,
+        book=book.id, subject_code="2202",
+        period="2026-03",
+    )
+    compact_text = render_compact(raw)
+    assert "rows_compressed" not in compact_text
+    assert "| 2026-03-10 | 记0003 | 2202 | 应付账款 | 房屋押金/马国龙 | C | 20000 | -20000 | -20000 |" in compact_text
 
     # 反馈 #5：三接口同一科目同一期间余额一致性（closing_abs + side 对齐 find_subjects 与 ledger_balance）
     line_raw = call_tool(
-        "get_account_ledger_line", principal,
-        book_id=book.id, subject_code="2202", period_code="2026-03",
+        "query_ledger_detail", principal,
+        book=book.id, subject_code="2202", period="2026-03",
     )
     subj_raw = call_tool(
         "find_subjects", principal,
-        book_id=book.id, exact_code="2202", period_code="2026-03", include_balance=True,
+        book=book.id, exact_code="2202", period="2026-03", include_balance=True,
     )
     bal_raw = call_tool(
         "ledger_balance", principal,
-        book_id=book.id, code_prefix="2202", period_code="2026-03", compress="none",
+        book=book.id, code_prefix="2202", period="2026-03",
     )
     assert line_raw["summary"]["closing"] == "-20000.00"
     assert line_raw["summary"]["closing_abs"] == "20000.00"
@@ -1238,14 +1233,15 @@ def test_feedback03_04_05_07_real_tools_consistency_and_docs(db, book, subjects,
     assert bal_row["side"] == "贷"
     assert "closing=-20000 closing_abs=20000" in render_compact(line_raw)
 
-    # 反馈 #4 & #5：INSTRUCTIONS 包含「取值域对照表」与「余额类字段符号约定对照表」
-    assert "不同输出形态取值域对照表" in INSTRUCTIONS
-    assert "余额类字段符号约定对照表" in INSTRUCTIONS
-    assert "closing_abs" in INSTRUCTIONS
+    # 反馈 #4 & #5：完整对照表已迁至 MCP 资源 cwq://guide/caliber，INSTRUCTIONS 含入口指引
+    from app.mcp.resources import CALIBER_GUIDE_MD
+    assert "cwq://guide/caliber" in INSTRUCTIONS
+    assert "余额类字段符号约定" in CALIBER_GUIDE_MD
+    assert "closing_abs" in CALIBER_GUIDE_MD
 
-    # 反馈 #7：get_account_ledger_line 的 subject_id schema 描述明确标明「年度专属」「不可跨年」
+    # 反馈 #7：query_ledger_detail 的 subject_id schema 描述明确标明「年度专属」「不可跨年」
     tools = asyncio.run(mcp_server.list_tools())
-    line_tool = next(t for t in tools if t.name == "get_account_ledger_line")
+    line_tool = next(t for t in tools if t.name == "query_ledger_detail")
     sid_desc = line_tool.input_schema["properties"]["subject_id"]["description"]
     assert "年度专属" in sid_desc and "不可跨年" in sid_desc and "subject_code" in sid_desc
 

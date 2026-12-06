@@ -15,7 +15,7 @@ from starlette.requests import Request
 
 from app.mcp.asgi import PRINCIPAL_KEY
 from app.mcp.auth import McpPrincipal
-from app.mcp.tools import detail
+from app.mcp.tools import books, fund_line as detail
 from app.models import BankStatement, BankStatementRow, Subject
 from tests.mcp_helpers import error_of
 
@@ -33,7 +33,12 @@ def _ctx(principal: McpPrincipal) -> Context:
 
 
 def _call(fn, **kwargs):
-    result = fn(**kwargs)
+    from tests.mcp_helpers import _normalize_call_args
+    ctx_val = kwargs.pop("ctx", None)
+    call_args = _normalize_call_args(fn.__name__, fn, kwargs)
+    if ctx_val is not None:
+        call_args["ctx"] = ctx_val
+    result = fn(**call_args)
     if isinstance(result, CallToolResult):
         return result
     if isinstance(result, BaseModel):
@@ -99,8 +104,8 @@ def _statement(db, book, account):
 def test_get_fund_line返回银行侧汇总断点和分页口径(db, book, ctx):
     account = _account(db, book)
     _statement(db, book, account)
-    sources = _call(detail.list_fund_sources, ctx=ctx, book_id=book.id)
-    assert f"account:{book.id}:{account.id}" in [item["id"] for item in sources["sources"]]
+    sources = _call(books.get_book_overview, ctx=ctx, book=book.id, include=["fund_sources"])
+    assert f"account:{book.id}:{account.id}" in [item["id"] for item in sources["fund_sources"]]
     compact = _call(detail.get_fund_line, ctx=ctx,
                     source_id=f"account:{book.id}:{account.id}", page=1, page_size=1)
     assert compact["rows"][0]["sources"] == []

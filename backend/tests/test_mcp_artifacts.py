@@ -196,7 +196,7 @@ def test_下载口返回完整文件(client, artifact_env):
 def test_工具调用会真的落文件(db, book, make_voucher, admin_user,
                      artifact_env, monkeypatch):
     """接在 ``mcp_tool`` 装饰器上：真工具的返回体过大时走同一条路。"""
-    from app.mcp.tools import detail
+    from app.mcp.tools import vouchers as detail
     from tests.mcp_helpers import make_principal
 
     monkeypatch.setattr(settings, "mcp_artifact_preview_rows", 1)
@@ -207,7 +207,7 @@ def test_工具调用会真的落文件(db, book, make_voucher, admin_user,
     result = detail.search_vouchers(
         ctx=make_ctx(make_principal(user_id=admin_user.id,
                                     username=admin_user.username)),
-        book_id=book.id)
+        book=book.id)
 
     assert result.artifact is not None
     assert result.artifact.truncated[0].total == 3
@@ -228,7 +228,7 @@ def test_工具调用会真的落文件(db, book, make_voucher, admin_user,
 def test_没截断时分页块说没截(db, book, make_voucher, admin_user,
                        artifact_env, monkeypatch):
     """反过来也要钉住：没落文件时 ``truncated`` 必须是 false。"""
-    from app.mcp.tools import detail
+    from app.mcp.tools import vouchers as detail
     from tests.mcp_helpers import make_principal
 
     monkeypatch.setattr(settings, "mcp_artifact_threshold_bytes", 10 * 1024 * 1024)
@@ -238,7 +238,7 @@ def test_没截断时分页块说没截(db, book, make_voucher, admin_user,
     result = detail.search_vouchers(
         ctx=make_ctx(make_principal(user_id=admin_user.id,
                                     username=admin_user.username)),
-        book_id=book.id)
+        book=book.id)
 
     assert result.artifact is None
     assert result.paging.truncated is False

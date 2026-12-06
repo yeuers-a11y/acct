@@ -1,47 +1,30 @@
-"""客户端参数形状兼容：剥掉通道层多包的 ``{"item": X}``。
+"""MCP 参数基础设施：通道解包、跨工具统一参数归一、账套名/ID 智能解析。
 
-**为什么需要。** 有的 MCP 客户端（Codex 桌面版，2026-11-19 实测）发送工具
-参数时，对**没有类型约束的嵌套属性**（schema 里只有
-``additionalProperties: true`` 的 ``operations[]`` 里的字段）会统一再包一层：
-
-* ``entries: [{...}, {...}]`` ⇒ 服务端收到 ``{"item": [{...}, {...}]}``；
-* 单元素数组还会先被压成标量 ⇒ ``{"item": 999999}``；
-* agent 自己写成 ``{"item": [...]}`` 时服务端收到 ``{"item": {"item": [...]}}``
-  —— 说明**任意**值都会被包，写什么都多一层。
-
-服务端模型要求这些字段是纯数组，收到 dict 就报
-``Input should be a valid list``。顶层数组（``operations`` 本身、``subject_ids``
-等）不受影响：客户端知道它们是数组，会按元素展开。
-
-**只在声明为数组的字段上剥**（不递归整个载荷）：递归剥会把业务数据里恰好
-叫 ``item`` 的键一起改掉，而那个键在列表字段上不可能是合法值。
-
-**加字段时别忘了。** ``operations[]`` 的 schema 是 ``additionalProperties:
-true`` 的自由对象，客户端对**里面每一个**数组/对象值都会包 —— 以后新增
-嵌套字段（数组用 ``BeforeValidator(unwrap_item_list)``，对象用
-``unwrap_item`` 再判类型）也要挂上，否则那个字段一上就被拒，或者更糟：
-像 ``style`` 那样被当成正常对象静默写进库。
-
-**为什么不干脆把 ``operations`` 的 schema 声明精确**（pydantic 模型进函数
-签名，客户端就知道哪个是数组、自然不再包）：那样入参校验会前移到 MCP SDK
-那一层，校验失败抛的是 ``ToolError("Error executing tool ...")`` ——
-一段纯文本，**绕过** ``errors.to_mcp_error`` 的结构化回执（``caliber`` /
-``notes`` / ``error.code`` 全没了），而这套结构化回执正是 agent 能自我
-修正的前提。宁可在这 4 个字段上剥一层，也不换掉错误契约。
+1. ``unwrap_item`` / ``unwrap_item_list``：兼容部分客户端对无 schema 嵌套对象多包
+   ``{"item": X}`` 的通道行为（被 ``accounting/mcp_proposals.py`` 与 ``mcp_actions.py`` 共用）。
+2. ``normalize_tool_arguments``：在协议入口层透明归一高频跨工具同义参数
+   （如 ``book_id`` → ``book``、``period_code`` / ``month`` → ``period``、
+   ``date_from`` → ``from_date``），彻底消除因参数命名漂移导致的无效重试；
+   同时对已移除的旧口径参数和真正未知参数给出可自愈的中文纠偏。
+3. ``resolve_book_ref`` / ``resolve_book_refs``：支持直接传账套 ID 或中文名称/关键词
+   （如 ``book="星悦荟"``），单命中直达、多命中返回候选清单、零命中返回可用账套。
 """
 from __future__ import annotations
 
-from typing import Any
+import difflib
+import re
+from typing import Any, Iterable, Optional, Union
+
+from sqlalchemy.orm import Session
+
+from app.mcp.auth import McpPrincipal, accessible_books, require_book
+from app.mcp.errors import McpBadRequest, McpNotFoundError
+
+_ALIAS_SPLIT_RE = re.compile(r"[,，;；、\r\n\t]+")
 
 
 def unwrap_item(value: Any) -> Any:
-    """剥掉 ``{"item": X}`` 这一层；不是这个形状就原样返回。
-
-    **循环剥，直到形状不是那样为止。** agent 看到报错里回显的
-    ``input_value={'item': ...}`` 后会照抄回去，通道再包一层 —— 服务端收到
-    ``{"item": {"item": [...]}}``。只剥一层的话，剩下的 ``{"item": ...}``
-    会被当成一个正常的分录/样式对象，报错更难懂、样式还会被静默写进库。
-    """
+    """剥掉 ``{"item": X}`` 这一层；不是这个形状就原样返回。"""
     while isinstance(value, dict) and len(value) == 1 and "item" in value:
         value = value["item"]
     return value
@@ -55,4 +38,222 @@ def unwrap_item_list(value: Any) -> Any:
     return [value]
 
 
-__all__ = ["unwrap_item", "unwrap_item_list"]
+#: 跨工具高频同义参数归一映射：``incoming_key -> tuple of preferred target keys``。
+#: 仅当 ``incoming_key`` 不在当前工具允许参数集合内，且某个目标键在允许集合内
+#: 且尚未传值时自动透明重写，做到「一次写对、零无效往返」。
+_CANONICAL_ALIASES: dict[str, tuple[str, ...]] = {
+    # 账套定位
+    "book_id": ("book",),
+    "book": ("book_id",),
+    "book_ids": ("books",),
+    "books": ("book_ids",),
+    # 期间定位
+    "period_code": ("period", "month"),
+    "month": ("period", "period_code"),
+    "period": ("period_code", "month"),
+    "from_period_code": ("from_period",),
+    "from_period": ("from_period_code",),
+    "to_period_code": ("period", "period_code"),
+    "to_period": ("period", "period_code"),
+    # 日期区间
+    "date_from": ("from_date",),
+    "start_date": ("from_date", "date_from"),
+    "from_date": ("date_from",),
+    "date_to": ("to_date",),
+    "end_date": ("to_date", "date_to"),
+    "to_date": ("date_to",),
+    # 资金源 / 科目
+    "source_id": ("source",),
+    "source": ("source_id",),
+    "subject_code": ("subject_code", "exact_code", "code_prefix"),
+    # 分页 / 排序
+    "limit": ("page_size",),
+    "page_size": ("limit",),
+    "order": ("sort",),
+    "sort": ("order",),
+}
+
+#: 已彻底移除的旧口径参数（绝不静默丢弃，必须给出清晰纠偏）。
+_REMOVED_CALIBER_HINTS: dict[str, str] = {
+    "include_unposted": "财务口径已统一纳入全部凭证，不再区分已记账/未记账，请省略该参数",
+    "posted": "财务口径已统一纳入全部凭证，不再按记账状态筛选，请省略该参数",
+}
+
+#: 仅做报错纠偏、不做静默映射的易混参数。
+_SUGGEST_ONLY_HINTS: dict[str, tuple[str, ...]] = {
+    "offset": ("page",),
+    "card_id": ("source", "card_id"),
+    "template_id": ("template_code",),
+}
+
+
+def normalize_tool_arguments(
+    tool_name: str,
+    arguments: dict[str, Any],
+    allowed: set[str],
+) -> tuple[dict[str, Any], list[str]]:
+    """对工具入参执行透明同义归一，并校验未知/已移除参数。
+
+    返回 ``(normalized_args, unknown_error_hints)``：
+    * ``unknown_error_hints`` 非空时调用方应立即返回结构化 ``McpBadRequest``；
+    * 为空时 ``normalized_args`` 可直接进入工具执行。
+    """
+    normalized: dict[str, Any] = {}
+    unknown: list[str] = []
+
+    # 第一遍：保留已合法的原始参数
+    for k, v in arguments.items():
+        if k in allowed:
+            normalized[k] = v
+
+    # 第二遍：对不在 allowed 内的参数尝试同义归一
+    for k, v in arguments.items():
+        if k in allowed:
+            continue
+        if k in _REMOVED_CALIBER_HINTS or (k == "status" and tool_name == "search_vouchers"):
+            unknown.append(k)
+            continue
+        mapped = None
+        for target in _CANONICAL_ALIASES.get(k, ()):
+            if target in allowed and target not in normalized:
+                mapped = target
+                break
+        if mapped is not None:
+            # sort <-> order 仅在取值明确为 asc/desc 时自动映射，避免语义错位
+            if {k, mapped} == {"sort", "order"} and str(v).lower() not in ("asc", "desc"):
+                unknown.append(k)
+                continue
+            normalized[mapped] = v
+        else:
+            unknown.append(k)
+
+    if not unknown:
+        return normalized, []
+
+    hints: list[str] = []
+    sorted_allowed = sorted(allowed)
+    for key in sorted(unknown):
+        if key in _REMOVED_CALIBER_HINTS:
+            hints.append(f"{key}（{_REMOVED_CALIBER_HINTS[key]}）")
+            continue
+        if key == "status" and tool_name == "search_vouchers":
+            hints.append("status（查询已统一纳入全部凭证，不再按已记账/未记账筛选，请省略该参数）")
+            continue
+        cands = [
+            c for c in (*_CANONICAL_ALIASES.get(key, ()), *_SUGGEST_ONLY_HINTS.get(key, ()))
+            if c in allowed
+        ]
+        if not cands:
+            cands = difflib.get_close_matches(key, sorted_allowed, n=2, cutoff=0.6)
+        if cands:
+            dedup = list(dict.fromkeys(cands))
+            hints.append(f"{key}（可改用 {' / '.join(dedup)}）")
+        else:
+            hints.append(key)
+    return normalized, hints
+
+
+def _book_label_row(book: Any, archived: bool = False) -> dict[str, Any]:
+    return {
+        "id": int(book.id),
+        "name": book.name,
+        "company_name": getattr(book, "company_name", "") or "",
+        "archived": bool(archived),
+    }
+
+
+def resolve_book_ref(
+    db: Session,
+    principal: McpPrincipal,
+    book: Union[int, str],
+    *,
+    include_archived: bool = True,
+) -> Any:
+    """把账套 ID 或名称/关键词解析为已鉴权的 ``Book`` 对象。
+
+    * 传整数（或纯数字字符串，如 ``30`` / ``"30"``）：直接走 ``require_book``，零额外查询；
+    * 传名称/关键词（如 ``"星悦荟"`` / ``"租金"``）：在当前账号已授权账套中按
+      「精确名/公司名/别名 → 唯一子串（优先活跃账套）」解析；
+      多命中或零命中均返回带候选清单的结构化错误，供 agent 一步纠偏。
+    """
+    if isinstance(book, bool):
+        raise McpBadRequest("book 必须是账套 id（整数）或账套名称关键词")
+    if isinstance(book, int):
+        return require_book(db, principal, book)
+    raw = str(book or "").strip()
+    if not raw:
+        raise McpBadRequest("book 不能为空：请传账套 id 或账套名称关键词")
+    if raw.isdigit():
+        return require_book(db, principal, int(raw))
+
+    rows = accessible_books(db, principal)
+    if not include_archived:
+        rows = [(b, role) for b, role in rows if not bool(getattr(b, "archived", False))]
+    needle = raw.casefold()
+
+    exact: list[tuple[Any, bool]] = []
+    partial: list[tuple[Any, bool]] = []
+    for b, _role in rows:
+        archived = bool(getattr(b, "archived", False))
+        raw_aliases = getattr(b, "aliases", None)
+        if isinstance(raw_aliases, str):
+            aliases = [a.strip() for a in _ALIAS_SPLIT_RE.split(raw_aliases) if a.strip()]
+        elif isinstance(raw_aliases, (list, tuple)):
+            aliases = [str(a).strip() for a in raw_aliases if str(a).strip()]
+        else:
+            aliases = []
+        names = [b.name or "", getattr(b, "company_name", "") or "", *aliases]
+        lowered = [n.casefold() for n in names if n]
+        if needle in lowered:
+            exact.append((b, archived))
+        elif any(needle in n for n in lowered):
+            partial.append((b, archived))
+
+    # 优先精确匹配，其次活跃子串唯一命中，其次全量唯一命中
+    for pool in (exact, [x for x in exact if not x[1]], partial, [x for x in partial if not x[1]]):
+        if len(pool) == 1:
+            return pool[0][0]
+
+    candidates_pool = exact or partial
+    if candidates_pool:
+        cands = [_book_label_row(b, arch) for b, arch in candidates_pool[:10]]
+        names_preview = "、".join(f"{c['id']}:{c['name']}" for c in cands)
+        raise McpBadRequest(
+            f"账套关键词 {raw!r} 匹配到多本账套（{names_preview}），请改传精确的 book id。",
+            detail={"query": raw, "candidates": cands},
+        )
+
+    avail = [_book_label_row(b, bool(getattr(b, "archived", False))) for b, _role in rows if not getattr(b, "archived", False)][:12]
+    raise McpNotFoundError(
+        f"未找到名称匹配 {raw!r} 的已授权账套；请传正确的 book id（可先调 list_books 查看）。",
+        detail={"query": raw, "available_books": avail},
+    )
+
+
+def resolve_book_refs(
+    db: Session,
+    principal: McpPrincipal,
+    books: Optional[Iterable[Union[int, str]]],
+    *,
+    include_archived: bool = True,
+) -> list[Any]:
+    """批量解析多个账套引用并去重保序。"""
+    if not books:
+        return []
+    out: list[Any] = []
+    seen: set[int] = set()
+    for ref in books:
+        b = resolve_book_ref(db, principal, ref, include_archived=include_archived)
+        if b.id not in seen:
+            seen.add(b.id)
+            out.append(b)
+    return out
+
+
+__all__ = [
+    "normalize_tool_arguments",
+    "resolve_book_ref",
+    "resolve_book_refs",
+    "unwrap_item",
+    "unwrap_item_list",
+]

@@ -6,7 +6,7 @@ from fastapi import HTTPException
 from mcp.types import CallToolResult
 
 from app.mcp.schemas import FundLineRow
-from app.mcp.tools import detail, sharedcard
+from app.mcp.tools import fund_line as detail, sharedcard
 from tests.mcp_helpers import call_tool, make_ctx, make_principal
 from tests.test_mcp_tools_fundline import _account, _statement
 from tests.test_mcp_client_e2e import _run_client, token  # noqa: F401
@@ -25,7 +25,7 @@ def test_list_books_posting_counts_match_context(book, principal, make_voucher):
     listing = call_tool("list_books", principal)
     row = next(item for item in listing["items"] if item["id"] == book.id)
     year = row["years"][0]
-    context = call_tool("accounting_context", principal, book_id=book.id)
+    context = call_tool("get_book_overview", principal, book_id=book.id)
     assert year["vouchers"] == 2
     assert "posted_vouchers" not in year and "unposted_vouchers" not in year
     assert year["vouchers"] == context["years"][0]["vouchers"]
@@ -39,16 +39,16 @@ def test_fund_sources_include_accounts_without_statements(db, book, principal, m
     account = _account(db, book)
     # 导航不能为了列账户把所有流水加载、去重和对账一遍。
     monkeypatch.setattr(detail.fundline, "account_line", lambda *a, **k: pytest.fail("扫描了资金线"))
-    result = call_tool("list_fund_sources", principal, book_id=book.id)
-    source = next(row for row in result["sources"] if row["subject_id"] == account.id)
+    result = call_tool("get_book_overview", principal, book=book.id, include=["fund_sources"])
+    source = next(row for row in result["fund_sources"] if row["subject_id"] == account.id)
     assert source["subject_name"] == "基本户"
     assert source["has_statement"] is False
     assert source["statement_note"] == "未导入对账单"
     assert source["account_no"] == ""
     account.active = False
     db.commit()
-    result = call_tool("list_fund_sources", principal, book_id=book.id)
-    assert all(row["subject_id"] != account.id for row in result["sources"])
+    result = call_tool("get_book_overview", principal, book=book.id, include=["fund_sources"])
+    assert all(row["subject_id"] != account.id for row in result["fund_sources"])
 
 
 def test_fund_sources_keep_statement_after_cross_year_rename(db, book, principal):
@@ -65,7 +65,7 @@ def test_fund_sources_keep_statement_after_cross_year_rename(db, book, principal
                                                   Subject.year == 2027, Subject.code == account.code))
     new_account.code = "100299"
     db.commit()
-    sources = call_tool("list_fund_sources", principal, book_id=book.id)["sources"]
+    sources = call_tool("get_book_overview", principal, book=book.id, include=["fund_sources"])["fund_sources"]
     bank = [row for row in sources if row["kind"] == "ACCOUNT" and row["book_id"] == book.id]
     assert len(bank) == 1
     assert bank[0]["subject_id"] == new_account.id
@@ -74,14 +74,14 @@ def test_fund_sources_keep_statement_after_cross_year_rename(db, book, principal
     assert bank[0]["account_no"] == "62220001"
     new_account.active = False
     db.commit()
-    sources = call_tool("list_fund_sources", principal, book_id=book.id)["sources"]
+    sources = call_tool("get_book_overview", principal, book=book.id, include=["fund_sources"])["fund_sources"]
     assert not [row for row in sources if row["kind"] == "ACCOUNT" and row["book_id"] == book.id]
 
 
 def test_fund_sources_metadata_and_descending_page(db, book, principal):
     account = _account(db, book)
     _statement(db, book, account)
-    sources = call_tool("list_fund_sources", principal, book_id=book.id)["sources"]
+    sources = call_tool("get_book_overview", principal, book=book.id, include=["fund_sources"])["fund_sources"]
     source = next(row for row in sources if row["subject_id"] == account.id)
     assert source["has_statement"] is True
     assert source["subject_name"] == "基本户"
@@ -141,7 +141,7 @@ def test_missing_shared_capability_returns_not_supported(db, principal, monkeypa
         raise HTTPException(503, "请升级到 2.4.0")
     # 503 由 ``_host_error`` 翻成 not_supported，并换成宿主自己的话。
     monkeypatch.setattr(sharedcard.service, "ledger_line", unavailable)
-    result = sharedcard.get_shared_card_ledger_line(ctx=make_ctx(principal), card_id=1)
+    result = detail.get_fund_line(ctx=make_ctx(principal), card_id=1, side="book")
     assert isinstance(result, CallToolResult) and result.is_error
     payload = result.structured_content
     assert payload["error"]["code"] == "not_supported"

@@ -36,7 +36,7 @@ def token(client, auth, admin_user) -> str:
     return issue(client, auth, admin_user.id)
 
 
-def _run_client(url: str, token: str, tool_args: dict, tool_name: str = "list_periods"):
+def _run_client(url: str, token: str, tool_args: dict, tool_name: str = "get_book_overview"):
     """用 SDK 客户端连一次端点，跑完 initialize → tools/list → tools/call。"""
     import anyio
     import httpx2
@@ -80,30 +80,27 @@ def test_真实客户端能握手并拿到完整工具清单(token, book, monkey
     assert init.server_info.name
     assert init.protocol_version
 
-    # 工具清单：14 个查询 + 3 个提案 + 2 个报表 + 2 个对账关联，一个不多一个不少，每个都有参数 schema
+    # 工具清单：MCP v2 共 20 工具（15 只读 + 5 写入），一个不多一个不少，每个都有参数 schema
     names = {t.name for t in tools.tools}
     assert names == {
         "global_search",
-        "list_books", "list_periods", "find_subjects", "search_vouchers",
-        "ledger_balance", "monthly_detail",
-        "get_fund_line", "income_expense_trend", "render_report", "accounting_context",
-        "list_fund_sources", "get_shared_card_ledger_line",
-        "get_account_ledger_line", "get_shared_card_voucher_links",
-        "link_shared_card_vouchers", "unlink_shared_card_vouchers",
-        "propose_voucher_changes", "propose_accounting_changes",
-        "get_change_proposal",
-        "get_report_design", "modify_report",
-        "update_book_notes",
+        "list_books", "get_book_overview", "find_subjects", "search_vouchers",
+        "ledger_balance", "query_ledger_detail",
+        "get_fund_line", "get_shared_card_links",
+        "income_expense_trend", "render_report", "get_report_design",
+        "get_change_proposal", "read_artifact", "batch_query",
+        "update_book_notes", "manage_shared_card_links",
+        "modify_report", "propose_voucher_changes", "propose_accounting_changes",
     }
     for tool in tools.tools:
         assert tool.description, f"工具 {tool.name} 没有说明"
         assert tool.input_schema, f"工具 {tool.name} 没有参数 schema"
 
-    # 工具调用：结构化内容客户端能解析
+    # 工具调用：结构化内容客户端能解析（同时也验证了旧参数名 book_id 自动归一到 book）
     assert not call.is_error
     payload = call.structured_content
-    assert payload["caliber"] == "period"
-    assert payload["book_id"] == book.id
+    assert payload["caliber"] == "book_overview"
+    assert payload["book"]["id"] == book.id
 
 
 def test_真实客户端传数字金额也能用(token, book):

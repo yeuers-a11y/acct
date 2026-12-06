@@ -183,11 +183,11 @@ def test_黄晓楠押金两步直达_完整复现真实场景(db, admin_user, pr
     # next_steps 如实说清 search_vouchers 的行为（整张凭证的全部分录），
     # 并引导 from_period_code='earliest' —— 不再承诺一个做不到的裁剪参数。
     assert any("返回整张凭证的全部分录" in s for s in gs["next_steps"])
-    assert any("from_period_code='earliest'" in s for s in gs["next_steps"])
+    assert any("from_period='earliest'" in s for s in gs["next_steps"])
 
     # Step 2: 一次调用 get_account_ledger_line 跨年拉全 + 按黄晓楠拆户 + 带对侧现金核对
     line = call_tool(
-        "get_account_ledger_line",
+        "query_ledger_detail",
         principal,
         book_id=b.id,
         subject_code="220204080012",
@@ -220,7 +220,7 @@ def test_黄晓楠押金两步直达_完整复现真实场景(db, admin_user, pr
 
     # 边界验证：keyword 查空时 filtered_summary 归零，但全科目 summary 仍完整保留
     line_miss = call_tool(
-        "get_account_ledger_line",
+        "query_ledger_detail",
         principal,
         book_id=b.id,
         subject_code="220204080012",
@@ -385,7 +385,7 @@ def test_ledger_balance_path与全路径过滤_以及复合凭证现金歧义提
 
     # 1.5) get_account_ledger_line(include_counterparty=True) 对同一复合凭证也统一标出 counterparty_cash_ambiguous
     line_comp = call_tool(
-        "get_account_ledger_line", principal,
+        "query_ledger_detail", principal,
         book_id=book.id, subject_code="5001", period_code="2026-04", include_counterparty=True,
     )
     assert len(rows_of(line_comp)) == 2
@@ -393,18 +393,18 @@ def test_ledger_balance_path与全路径过滤_以及复合凭证现金歧义提
     assert all(r["counterparty_cash_ambiguous"] is True for r in rows_of(line_comp))
     assert any("counterparty_cash_ambiguous=true" in n for n in line_comp["notes"])
 
-    # 2) ledger_balance 输出 path、支持跨祖先 keyword 过滤与 TSV path 列
-    lb = call_tool("ledger_balance", principal, book_id=book.id, period_code="2026-04", keyword="应收 甲客户")
+    # 2) ledger_balance 输出 path、支持跨祖先 keyword 过滤与按 subject_ids 精确查询
+    lb = call_tool("ledger_balance", principal, book=book.id, period="2026-04", keyword="应收 甲客户")
     assert len(rows_of(lb)) == 1
     assert rows_of(lb)[0]["code"] == "112201"
     assert " › 甲客户" in rows_of(lb)[0]["path"]
 
-    lb_tsv = call_tool(
-        "ledger_balance", principal, book_id=book.id, period_code="2026-04",
-        subject_ids=[sub_a.id], format="tsv", fields=["code", "path", "closing"],
+    lb_by_id = call_tool(
+        "ledger_balance", principal, book=book.id, period="2026-04",
+        subject_ids=[sub_a.id],
     )
-    assert "code\tpath\tclosing" in lb_tsv["table"]
-    assert " › 甲客户" in lb_tsv["table"]
+    assert len(rows_of(lb_by_id)) == 1
+    assert " › 甲客户" in rows_of(lb_by_id)[0]["path"]
 
 
 def test_book_accounting_notes_由AI通过MCP自主维护且无人工表单入口(
@@ -486,7 +486,7 @@ def test_book_accounting_notes_由AI通过MCP自主维护且无人工表单入�
     hit = next((item for item in lb["items"] if item["id"] == book.id), None)
     assert hit is not None and hit["accounting_notes"] == note_v2
 
-    ac = call_tool("accounting_context", p_ai, book_id=book.id)
+    ac = call_tool("get_book_overview", p_ai, book_id=book.id)
     assert ac["book"]["accounting_notes"] == note_v2
     assert any(note_v2 in n for n in ac["notes"])
 
@@ -516,7 +516,7 @@ def test_book_accounting_notes_由AI通过MCP自主维护且无人工表单入�
     assert "VIEWER" in err_viewer.message
 
     # 白名单 fail-closed：非 WRITE_ROLES 的未知角色必须拒绝
-    from app.mcp.tools import navigation as nav_mod
+    from app.mcp.tools import books as nav_mod
 
     monkeypatch.setattr(
         nav_mod,
@@ -588,7 +588,7 @@ def test_book_accounting_notes_由AI通过MCP自主维护且无人工表单入�
         {"name": "update_book_notes", "arguments": {"book_id": book.id, "accounting_notes": ""}},
     )
     assert r_mcp.status_code == 200
-    ac_after = call_tool("accounting_context", p_ai, book_id=book.id)
+    ac_after = call_tool("get_book_overview", p_ai, book_id=book.id)
     assert ac_after["book"]["accounting_notes"] == ""
 
 

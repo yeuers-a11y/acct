@@ -27,7 +27,7 @@ from app.mcp.schemas import (
     SharedCardLedgerRow,
     SharedCardMember,
 )
-from app.mcp.tools import detail, sharedcard
+from app.mcp.tools import ledger_detail as detail, sharedcard
 from app.models import AuditLog, McpToken, UserBook
 from tests.mcp_helpers import call_tool, make_ctx, make_principal
 
@@ -53,7 +53,7 @@ def test_get_account_ledger_line_on_shared_card_preserves_summary(
         },
     )
 
-    out = call_tool("get_account_ledger_line", principal, book_id=book.id,
+    out = call_tool("query_ledger_detail", principal, book_id=book.id,
                     subject_id=account.id, period_code="2026-03")
     assert out["bank_available"] is True
     assert out["summary"]["opening"] == "0.00"
@@ -80,11 +80,11 @@ def test_paging_capped_by_consistent_across_tools(
                     period_code="2026-03", page_size=big_page)
     assert bal["paging"]["capped_by"] == "max_page_size"
 
-    mon = call_tool("monthly_detail", principal, book_id=book.id,
+    mon = call_tool("query_ledger_detail", principal, book_id=book.id,
                     period_code="2026-03", code_prefix="5602", page_size=big_page)
     assert mon["paging"]["capped_by"] == "max_page_size"
 
-    acc = call_tool("get_account_ledger_line", principal, book_id=book.id,
+    acc = call_tool("query_ledger_detail", principal, book_id=book.id,
                     subject_id=subjects["1002"].id, period_code="2026-03",
                     page_size=big_page)
     assert acc["paging"]["capped_by"] == "max_page_size"
@@ -216,8 +216,8 @@ def test_link_shared_card_vouchers_returns_group_and_persists_audit(
     p = make_principal(user_id=admin_user.id, username=admin_user.username,
                        token_id=row.id, token_name=row.name)
     ctx = make_ctx(p)
-    created = sharedcard.link_shared_card_vouchers(
-        ctx=ctx, card_id=7, tx_ids=["tx-1"], entry_ids=[101, 102], note="次月补差")
+    created = sharedcard.manage_shared_card_links(
+        ctx=ctx, card_id=7, action="link", tx_ids=["tx-1"], entry_ids=[101, 102], note="次月补差")
     assert created.ok is True
     assert created.group_id == -12345
     assert created.direction == "OUT"
@@ -228,8 +228,8 @@ def test_link_shared_card_vouchers_returns_group_and_persists_audit(
     assert created.bank_ids == ["tx-1"]
     assert created.entry_ids == [101, 102]
 
-    revoked = sharedcard.unlink_shared_card_vouchers(
-        ctx=ctx, card_id=7, group_id=-12345)
+    revoked = sharedcard.manage_shared_card_links(
+        ctx=ctx, card_id=7, action="unlink", group_id=-12345)
     assert revoked.ok is True
 
     with SessionLocal() as s:
@@ -265,7 +265,7 @@ def test_audit_records_extended_args(db, book, make_voucher, client, auth, admin
     from tests.test_mcp_self_service import call_tool as http_call_tool
 
     token = issue(client, auth, admin_user.id, name="审计参数测试")
-    status, _ = http_call_tool(client, token, "monthly_detail", {
+    status, _ = http_call_tool(client, token, "query_ledger_detail", {
         "book_id": book.id, "period_code": "2026-03",
         "code_prefix": "5602", "exclude_carry_forward": False,
     })

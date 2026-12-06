@@ -28,23 +28,20 @@ import asyncio
 import pytest
 
 from app.mcp.server import mcp_server
-from app.mcp.tools import analysis, detail, navigation, proposals, reports, search, sharedcard
+from app.mcp.tools import TOOL_MODULES, books
 from app.mcp.tools.base import AGENT_ANSWER_GUIDE, add_readonly_tool
 
 
-#: 计划里的工具清单（15 个查询 + 3 个提案 + 2 个报表 + 2 个对账关联；与 ``test_mcp_guardrails.py`` 一致）。
+#: MCP v2 工具清单（15 只读 + 5 写入 = 20 工具；与 ``test_mcp_guardrails.py`` 一致）。
 EXPECTED_TOOLS = {
     "global_search",
-    "list_books", "list_periods", "find_subjects", "search_vouchers",
-    "ledger_balance", "monthly_detail",
-    "get_fund_line", "income_expense_trend", "render_report",
-    "accounting_context", "list_fund_sources", "get_shared_card_ledger_line",
-    "get_account_ledger_line", "get_shared_card_voucher_links",
-    "link_shared_card_vouchers", "unlink_shared_card_vouchers",
-    "propose_voucher_changes", "propose_accounting_changes",
-    "get_change_proposal",
-    "get_report_design", "modify_report",
-    "update_book_notes",
+    "list_books", "get_book_overview", "find_subjects", "search_vouchers",
+    "ledger_balance", "query_ledger_detail",
+    "get_fund_line", "get_shared_card_links",
+    "income_expense_trend", "render_report", "get_report_design",
+    "get_change_proposal", "read_artifact", "batch_query",
+    "update_book_notes", "manage_shared_card_links",
+    "modify_report", "propose_voucher_changes", "propose_accounting_changes",
 }
 
 #: 提案工具的说明里**必须出现**的几件事（方案 §5.1）：它没保存业务数据、
@@ -101,7 +98,7 @@ def _all_tools() -> list:
 def _tool_functions() -> dict:
     """工具名 → 工具函数（``fn.__doc__`` 就是它对外的说明来源）。"""
     found: dict = {}
-    for module in (navigation, search, detail, analysis, sharedcard, proposals, reports):
+    for module in TOOL_MODULES:
         for attr in dir(module):
             obj = getattr(module, attr)
             name = getattr(obj, "__name__", "")
@@ -180,19 +177,18 @@ def test_注册时另传说明会被拦下():
     stub = _StubServer()
     with pytest.raises(ValueError, match="docstring"):
         add_readonly_tool(
-            stub, navigation.list_books, name="list_books", title="列出账套",
+            stub, books.list_books, name="list_books", title="列出账套",
             description="一份另写的短说明",
         )
     assert stub.calls == [], "不一致的说明不该走到注册那一步"
 
-    # 传同一份就放行（analysis.py / sharedcard.py 曾经是这个写法）。
     stub2 = _StubServer()
     add_readonly_tool(
-        stub2, navigation.list_books, name="list_books", title="列出账套",
-        description=navigation.list_books.__doc__,
+        stub2, books.list_books, name="list_books", title="列出账套",
+        description=books.list_books.__doc__,
     )
     assert len(stub2.calls) == 1
-    assert stub2.calls[0][1]["description"].startswith(navigation.list_books.__doc__)
+    assert stub2.calls[0][1]["description"].startswith(books.list_books.__doc__)
 
 
 # --------------------------------------------------------------------- 闸门三
@@ -209,15 +205,15 @@ def test_最容易说错话的口径写进了说明(tools):
     required = {
         "search_vouchers": ["不搜科目名", "单条分录", "version",
                             "counterparty_cash", "整张凭证",
-                            # C1/C2（2026-11-19 外部反馈）：outputSchema 已不发布，
-                            # 字段名与数组路径只能写在说明里。
                             "items[]", "voucher_no", "paging"],
-        "ledger_balance": ["符号", "monthly_detail", "相反"],
-        "monthly_detail": ["search_vouchers", "相反", "paging"],
-        "find_subjects": ["两个 id", "分页"],
+        "ledger_balance": ["符号", "query_ledger_detail", "结转"],
+        "query_ledger_detail": ["search_vouchers", "相反", "paging"],
+        "find_subjects": ["年度", "分页"],
         "list_books": ["carried"],
-        "list_fund_sources": ["1002", "get_fund_line"],
+        "get_book_overview": ["1002", "get_fund_line"],
         "get_fund_line": ["BROKEN", "ignored_params"],
+        "read_artifact": ["artifact_id", "分页"],
+        "batch_query": ["只读"],
     }
     for tool_name, keywords in required.items():
         text = descriptions[tool_name]

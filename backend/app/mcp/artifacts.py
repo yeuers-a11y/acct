@@ -145,10 +145,13 @@ def _purge_expired(directory: Path, *, force: bool = False) -> None:
     deadline = now - _ttl()
     live: list[tuple[float, Path]] = []
     for path in directory.glob("*.json"):
+        if path.name.endswith(".meta.json"):
+            continue
         try:
             mtime = path.stat().st_mtime
             if mtime < deadline:
                 path.unlink()
+                _meta_path_of(path).unlink(missing_ok=True)
             else:
                 live.append((mtime, path))
         except OSError:  # pragma: no cover - 并发删/权限问题不该拖着调用失败
@@ -158,8 +161,27 @@ def _purge_expired(directory: Path, *, force: bool = False) -> None:
         for _mtime, old_path in live[:len(live) - _MAX_ARTIFACT_FILES]:
             try:
                 old_path.unlink()
+                _meta_path_of(old_path).unlink(missing_ok=True)
             except OSError:  # pragma: no cover
                 continue
+
+
+def _meta_path_of(data_path: Path) -> Path:
+    return data_path.with_suffix(".meta.json")
+
+
+def _owner_user_id_from_ctx(ctx) -> Optional[int]:
+    if ctx is None:
+        return None
+    try:
+        from app.mcp.asgi import PRINCIPAL_KEY
+        request = ctx.request_context.request
+        state = (getattr(request, "scope", None) or {}).get("state") or {}
+        principal = state.get(PRINCIPAL_KEY)
+        uid = getattr(principal, "user_id", None)
+        return int(uid) if uid is not None else None
+    except Exception:
+        return None
 
 
 #: 属于结构表头/成员元数据/跨账套定位概览的模型列表字段 —— 截断预览时必须保留完整，
@@ -298,6 +320,14 @@ def maybe_spill(result, *, ctx=None):
         tmp_path.write_text(payload, encoding="utf-8")
         os.replace(tmp_path, path)
         mtime = path.stat().st_mtime
+        owner_uid = _owner_user_id_from_ctx(ctx)
+        if owner_uid is not None:
+            meta_tmp = directory / f".{artifact_id}.{os.getpid()}.meta.tmp"
+            meta_tmp.write_text(
+                json.dumps({"owner_user_id": owner_uid}, separators=(",", ":")),
+                encoding="utf-8",
+            )
+            os.replace(meta_tmp, _meta_path_of(path))
     except Exception:
         try:
             tmp_path.unlink(missing_ok=True)
@@ -445,6 +475,7 @@ def maybe_spill(result, *, ctx=None):
         return False
 
     result.artifact = ArtifactFile(
+        artifact_id=artifact_id,
         url=f"{base}{ARTIFACT_URL_PATH}/{artifact_id}",
         expires_at=expires_at, bytes=full_json_bytes, truncated=[])
 
@@ -457,15 +488,10 @@ def maybe_spill(result, *, ctx=None):
         prefix = ("返回体较大：" + cut_text + "。") if cut_text else "返回体较大："
         return (
             prefix
-            + f"完整结果在 artifact.url（{max(1, _ttl() // 60)} 分钟内有效的临时"
-              "链接，JSON）。"
-            + ("**本次没有内联任何明细** —— 要看数据就打开链接；"
-               "别把链接转发到公开地方。"
+            + f"完整结果见 artifact.url（{max(1, _ttl() // 60)} 分钟有效）或调 read_artifact({artifact_id!r})。"
+            + ("没有内联明细，别转发链接。"
                if not any(kept.values()) else
-               "**不要把预览当全量**；需要全部数据时请让用户打开该链接下载，"
-               "别把链接转发到公开地方。"
-               "要证明「没有别的」，请换一个更精确的条件（按科目/编码反查）重查，"
-               "别拿这一页的命中数当全集。")
+               "不要把预览当全量，别转发链接。")
         )
 
     # **按实际序列化字节收敛**：preview_rows 只管「行数」，一行里塞几千条
@@ -524,11 +550,146 @@ def resolve(artifact_id: str) -> Optional[Path]:
     if time.time() - mtime > _ttl():
         try:
             path.unlink()
+            _meta_path_of(path).unlink(missing_ok=True)
         except OSError:  # pragma: no cover
             pass
         return None
     return path
 
 
-__all__ = ["ARTIFACT_URL_PATH", "ID_RE", "is_trusted_base", "maybe_spill",
-           "resolve"]
+def _check_artifact_owner(path: Path, owner_user_id: Optional[int]) -> None:
+    """校验 MCP 读取产物时的属主权限（有 meta 侧车则严格比对 user_id）。"""
+    from app.mcp.errors import McpForbiddenError
+
+    meta_path = _meta_path_of(path)
+    if not meta_path.exists():
+        return
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    except Exception:
+        return
+    expected = meta.get("owner_user_id")
+    if expected is not None and owner_user_id is not None and int(expected) != int(owner_user_id):
+        raise McpForbiddenError("无权读取其他账号生成的大结果文件")
+
+
+def _extract_sliceable_lists(payload: dict) -> dict[str, list[dict]]:
+    """从完整落盘 JSON 里提取可切片的列表字段（自动展开列式压缩块）。"""
+    from app.mcp.compact import _is_columnar_block, _unpack_columnar_rows
+
+    out: dict[str, list[dict]] = {}
+    for key, val in payload.items():
+        if key in ("notes", "artifact", "ignored_params"):
+            continue
+        if isinstance(val, list) and val and isinstance(val[0], dict):
+            out[key] = val
+        elif key in _COLUMNAR_FIELDS and _is_columnar_block(val):
+            base_key = key.removesuffix("_compressed")
+            unpacked = _unpack_columnar_rows(val)
+            if unpacked and base_key not in out:
+                out[base_key] = unpacked
+    return out
+
+
+def read_artifact_raw(artifact_id: str, *, owner_user_id: Optional[int] = None) -> dict:
+    """按属主校验读取完整落盘 JSON（供 MCP Resource 与 ``read_artifact`` 共用）。"""
+    from app.mcp.errors import McpBadRequest, McpNotFoundError
+
+    raw_id = (artifact_id or "").strip()
+    if "/" in raw_id:
+        raw_id = raw_id.rstrip("/").rsplit("/", 1)[-1]
+    if not ID_RE.match(raw_id):
+        raise McpBadRequest("artifact_id 格式无效：请传 artifact.artifact_id 或 artifact.url 末段 32 位随机串")
+    path = resolve(raw_id)
+    if path is None:
+        raise McpNotFoundError("大结果文件不存在或已过期（默认 15 分钟自动清理），请重新执行原查询")
+    _check_artifact_owner(path, owner_user_id)
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def read_artifact_slice(
+    artifact_id: str,
+    *,
+    owner_user_id: Optional[int] = None,
+    field: Optional[str] = None,
+    offset: int = 0,
+    limit: int = 50,
+    keyword: Optional[str] = None,
+    fields: Optional[list[str]] = None,
+) -> dict:
+    """分页、过滤、投影读取已落盘的大结果文件（零数据库查询）。"""
+    from app.mcp.errors import McpBadRequest
+
+    raw_id = (artifact_id or "").strip()
+    if "/" in raw_id:
+        raw_id = raw_id.rstrip("/").rsplit("/", 1)[-1]
+    payload = read_artifact_raw(raw_id, owner_user_id=owner_user_id)
+    lists = _extract_sliceable_lists(payload)
+    available = {k: len(v) for k, v in lists.items()}
+    if not available:
+        return {
+            "artifact_id": raw_id,
+            "available_fields": {},
+            "field": field or "",
+            "keyword": keyword,
+            "offset": 0,
+            "limit": max(1, min(int(limit or 50), 200)),
+            "matched_total": 0,
+            "returned": 0,
+            "has_more": False,
+            "rows": [],
+        }
+
+    chosen = (field or "").strip()
+    if not chosen:
+        for pref in ("items", "rows", "book_rows", "period_rows", "periods", "vouchers", "links", "sources"):
+            if pref in lists:
+                chosen = pref
+                break
+        if not chosen:
+            chosen = next(iter(lists))
+    if chosen not in lists:
+        raise McpBadRequest(
+            f"大结果文件里没有字段 {chosen!r}；可读字段：{', '.join(f'{k}({n})' for k, n in available.items())}",
+            detail={"available_fields": available},
+        )
+
+    rows = lists[chosen]
+    kw = (keyword or "").strip().casefold()
+    if kw:
+        tokens = [t for t in kw.split() if t]
+        filtered = []
+        for row in rows:
+            blob = json.dumps(row, ensure_ascii=False, separators=(",", ":")).casefold()
+            if all(tok in blob for tok in tokens):
+                filtered.append(row)
+        rows = filtered
+
+    eff_offset = max(0, int(offset or 0))
+    eff_limit = max(1, min(int(limit or 50), 200))
+    matched_total = len(rows)
+    sliced = rows[eff_offset: eff_offset + eff_limit]
+
+    if fields:
+        want = [str(f).strip() for f in fields if str(f).strip()]
+        if want:
+            sliced = [{k: r.get(k) for k in want if k in r} for r in sliced]
+
+    return {
+        "artifact_id": raw_id,
+        "available_fields": available,
+        "field": chosen,
+        "keyword": keyword.strip() if isinstance(keyword, str) and keyword.strip() else None,
+        "offset": eff_offset,
+        "limit": eff_limit,
+        "matched_total": matched_total,
+        "returned": len(sliced),
+        "has_more": (eff_offset + len(sliced)) < matched_total,
+        "rows": sliced,
+    }
+
+
+__all__ = [
+    "ARTIFACT_URL_PATH", "ID_RE", "is_trusted_base", "maybe_spill",
+    "read_artifact_raw", "read_artifact_slice", "resolve",
+]

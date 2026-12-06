@@ -31,7 +31,7 @@ from starlette.requests import Request
 
 from app.mcp.auth import McpPrincipal
 from app.mcp.asgi import PRINCIPAL_KEY
-from app.mcp.tools import detail
+from app.mcp.tools import balance, ledger_detail, vouchers
 from app.models import Subject
 from tests.mcp_helpers import error_of, period_rows_of, rows_of
 
@@ -65,18 +65,13 @@ def _make_ctx(principal: McpPrincipal) -> Context:
 
 
 def _call(fn, **kwargs):
-    """直接调一个工具，把出参**摊成字典**再返回。
-
-    出参是 Pydantic 模型（``app/mcp/schemas.py``）—— 模型化是为了给 agent
-    发布 JSON Schema 与结构化输出，不是为了让用例改写法。这里摊平，
-    用例读起来仍是 ``rows_of(result)``。
-
-    出错时工具回的是 ``CallToolResult``（带 ``is_error``）—— 那不是模型，
-    原样返回，让断言去查 ``is_error`` 与 ``structured_content``。
-    """
-    result = fn(**kwargs)
-    # **顺序要紧**：``CallToolResult`` 自己也是 Pydantic 模型，先判它 ——
-    # 错误回执要原样留着，用例查的是 ``is_error`` 与 ``structured_content``。
+    """直接调一个工具，把出参**摊成字典**再返回。"""
+    from tests.mcp_helpers import _normalize_call_args
+    ctx_val = kwargs.pop("ctx", None)
+    call_args = _normalize_call_args(fn.__name__, fn, kwargs)
+    if ctx_val is not None:
+        call_args["ctx"] = ctx_val
+    result = fn(**call_args)
     if isinstance(result, CallToolResult):
         return result
     if isinstance(result, BaseModel):
@@ -118,7 +113,7 @@ def outsider_ctx(plain_user) -> Context:
 def test_search_vouchers_normal(db, book, make_voucher, ctx):
     make_voucher("2026-10-08", dr=[("560207", "12800.00", "10月租金")],
                  cr=[("1002", "12800.00", "付租金")], posted=True)
-    result = _call(detail.search_vouchers, ctx=ctx, book_id=book.id,
+    result = _call(vouchers.search_vouchers, ctx=ctx, book_id=book.id,
                    include_entries=True)
 
     assert result["total"] == 1
@@ -144,14 +139,14 @@ def test_search_vouchers_default_is_compact(db, book, make_voucher, ctx):
     make_voucher("2026-10-08", dr=[("560207", "12800.00", "10月租金")],
                  cr=[("1002", "12800.00", "付租金")], posted=True)
 
-    result = _call(detail.search_vouchers, ctx=ctx, book_id=book.id)
+    result = _call(vouchers.search_vouchers, ctx=ctx, book_id=book.id)
     item = result["items"][0]
     assert item["voucher_id"] > 0
     assert item["entries"] == []
     assert item["total_debit"] == "12800.00"
     # 「默认只给凭证头」由**返回体本身**证明（entries 为空），怎么打开分录写在
     # 工具说明与入参 schema 里 —— 回包不再逐次复述那句参数说明。
-    from app.mcp.tools.detail import _DESC_SEARCH
+    from app.mcp.tools.vouchers import _DESC_SEARCH
     assert "include_entries=true" in _DESC_SEARCH
 
 
@@ -167,11 +162,11 @@ def test_search_vouchers_keyword_does_not_match_subject_name(
     make_voucher("2026-10-08", dr=[("560207", "12800.00", "10月房租")],
                  cr=[("1002", "12800.00", "付房租")], posted=True)
 
-    by_name = _call(detail.search_vouchers, ctx=ctx, book_id=book.id,
+    by_name = _call(vouchers.search_vouchers, ctx=ctx, book_id=book.id,
                                      keyword="房屋租赁费")
     assert by_name["total"] == 0
 
-    by_summary = _call(detail.search_vouchers, ctx=ctx, book_id=book.id,
+    by_summary = _call(vouchers.search_vouchers, ctx=ctx, book_id=book.id,
                                         keyword="房租")
     assert by_summary["total"] == 1
 
@@ -181,12 +176,12 @@ def test_search_vouchers_pagination_total_and_clamp(db, book, make_voucher, ctx)
         make_voucher(day, dr=[("560206", "100.00", "电费")],
                      cr=[("1002", "100.00", "付电费")], posted=True)
 
-    first = _call(detail.search_vouchers, ctx=ctx, book_id=book.id, page=1,
+    first = _call(vouchers.search_vouchers, ctx=ctx, book_id=book.id, page=1,
                                    page_size=2)
     assert first["total"] == 4          # total 是过滤后的总数，不是本页条数
     assert len(first["items"]) == 2
 
-    second = _call(detail.search_vouchers, ctx=ctx, book_id=book.id, page=2,
+    second = _call(vouchers.search_vouchers, ctx=ctx, book_id=book.id, page=2,
                                     page_size=2)
     assert second["total"] == 4
     assert len(second["items"]) == 2
@@ -194,7 +189,7 @@ def test_search_vouchers_pagination_total_and_clamp(db, book, make_voucher, ctx)
     assert len(numbers) == 4
 
     # 页长超限被夹住（mcp_max_page_size=200）
-    over = _call(detail.search_vouchers, ctx=ctx, book_id=book.id, page_size=9999)
+    over = _call(vouchers.search_vouchers, ctx=ctx, book_id=book.id, page_size=9999)
     assert over["page_size"] == 200
 
 
@@ -205,7 +200,7 @@ def test_search_vouchers_includes_unposted_by_default(db, book, make_voucher, ct
     make_voucher("2026-10-09", dr=[("560207", "5000.00", "10月补充租金")],
                  cr=[("1002", "5000.00", "付租金")], posted=True)
 
-    default = _call(detail.search_vouchers, ctx=ctx, book_id=book.id)
+    default = _call(vouchers.search_vouchers, ctx=ctx, book_id=book.id)
     assert default["total"] == 2
     assert {item["status"] for item in default["items"]} == {"POSTED", "UNPOSTED"}
 
@@ -216,7 +211,7 @@ def test_search_vouchers_notes_follow_the_effective_status(
     make_voucher("2026-10-08", dr=[("560207", "12800.00", "10月租金")],
                  cr=[("1002", "12800.00", "付租金")], posted=False)
 
-    out = _call(detail.search_vouchers, ctx=ctx, book_id=book.id)
+    out = _call(vouchers.search_vouchers, ctx=ctx, book_id=book.id)
     assert out["total"] == 1
     assert out["coverage"]["vouchers"] == 1
     assert "posting" not in out["coverage"]
@@ -231,7 +226,7 @@ def test_search_vouchers_group_totals_say_they_include_unposted(
     make_voucher("2026-10-09", dr=[("560206", "3260.00", "10月电费")],
                  cr=[("1002", "3260.00", "付电费")], posted=False)
 
-    out = _call(detail.search_vouchers, ctx=ctx, book_id=book.id,
+    out = _call(vouchers.search_vouchers, ctx=ctx, book_id=book.id,
                 group_by="summary")
     assert out["total"] == 2
     assert out["group_totals"]["debit"] == "4260.00"
@@ -246,7 +241,7 @@ def test_search_vouchers_coverage_narrows_to_the_requested_dates(
     make_voucher("2026-04-05", dr=[("560207", "200.00", "4月租金")],
                  cr=[("1002", "200.00", "付租金")], posted=True)
 
-    out = _call(detail.search_vouchers, ctx=ctx, book_id=book.id,
+    out = _call(vouchers.search_vouchers, ctx=ctx, book_id=book.id,
                 date_from="2026-04-01", date_to="2026-04-30")
     assert out["total"] == 1
     assert out["coverage"]["vouchers"] == 1, out["coverage"]
@@ -283,7 +278,7 @@ def test_search_vouchers_cross_year_subject_id_is_a_readable_400(
     # 两份科目表是两个 id —— 前提本身就是这条用例要守的东西
     assert subject_2026.id != subject_2027.id
 
-    result = _call(detail.search_vouchers, ctx=ctx, book_id=book.id, year=2027,
+    result = _call(vouchers.search_vouchers, ctx=ctx, book_id=book.id, year=2027,
                                      subject_ids=[subject_2026.id])
     assert result.is_error
     error = error_of(result)
@@ -293,7 +288,7 @@ def test_search_vouchers_cross_year_subject_id_is_a_readable_400(
     assert "年度科目表" in message or "每一份" in message, message
 
     # 用对年度的 id ⇒ 能查到（同一张凭证不会因为 id 用错就串到别的科目上）
-    right = _call(detail.search_vouchers, ctx=ctx, book_id=book.id, year=2027,
+    right = _call(vouchers.search_vouchers, ctx=ctx, book_id=book.id, year=2027,
                                     subject_ids=[subject_2027.id])
     assert right["total"] == 1
     assert right["items"][0]["voucher_date"] == "2027-03-05"
@@ -309,11 +304,11 @@ def test_search_vouchers_multi_subject_merges(db, book, make_voucher, ctx):
     subjects = {s.code: s for s in db.query(Subject).filter_by(
         book_id=book.id, year=2026).all()}
 
-    single = _call(detail.search_vouchers, ctx=ctx, book_id=book.id,
+    single = _call(vouchers.search_vouchers, ctx=ctx, book_id=book.id,
                                     subject_ids=[subjects["560207"].id])
     assert single["total"] == 1
 
-    both = _call(detail.search_vouchers, ctx=ctx, book_id=book.id,
+    both = _call(vouchers.search_vouchers, ctx=ctx, book_id=book.id,
                                    subject_ids=[subjects["560207"].id,
                                                 subjects["560206"].id])
     assert both["total"] == 2
@@ -333,7 +328,7 @@ def test_search_vouchers_red_letter_totals_are_column_sums(
     make_voucher("2026-10-08", dr=[("560207", "-100.00", "红字冲销")],
                  cr=[("1002", "-100.00", "红字冲销")], posted=True)
 
-    item = _call(detail.search_vouchers, ctx=ctx, book_id=book.id,
+    item = _call(vouchers.search_vouchers, ctx=ctx, book_id=book.id,
                  include_entries=True)["items"][0]
     assert item["total_debit"] == "-100.00"
     assert item["total_credit"] == "-100.00"
@@ -354,7 +349,7 @@ def test_search_vouchers_amount_filter_is_per_entry(db, book, make_voucher, ctx)
     make_voucher("2026-10-02", dr=[("560206", "300.00", "小额二")],
                  cr=[("1001", "300.00", "付")], posted=True)
 
-    result = _call(detail.search_vouchers, ctx=ctx, book_id=book.id, min_amount="500")
+    result = _call(vouchers.search_vouchers, ctx=ctx, book_id=book.id, min_amount="500")
     assert result["total"] == 1
     assert result["items"][0]["voucher_date"] == "2026-10-01"
 
@@ -414,7 +409,7 @@ def test_amount_filter_accepts_number_through_sdk(db, book, make_voucher, ctx):
 
 def test_search_vouchers_year_without_periods_is_empty(db, book, ctx):
     """问一个没有期间的年度 ⇒ 空结果 + 说明（不是 500，也不是串数据）。"""
-    result = _call(detail.search_vouchers, ctx=ctx, book_id=book.id, year=2031)
+    result = _call(vouchers.search_vouchers, ctx=ctx, book_id=book.id, year=2031)
     assert result["total"] == 0
     assert result["items"] == []
     assert any("2031" in n for n in result["notes"])
@@ -429,7 +424,7 @@ def test_search_vouchers_direction_filters_hit_entries(db, book, make_voucher, c
     make_voucher("2026-10-08", dr=[("560207", "12800.00", "10月租金")],
                  cr=[("1002", "12800.00", "付租金")], posted=True)
 
-    debit = _call(detail.search_vouchers, ctx=ctx, book_id=book.id,
+    debit = _call(vouchers.search_vouchers, ctx=ctx, book_id=book.id,
                   direction="DEBIT", include_entries=True)
     assert debit["total"] == 1
     assert [e["direction"] for e in debit["items"][0]["entries"]] == ["DEBIT"]
@@ -437,7 +432,7 @@ def test_search_vouchers_direction_filters_hit_entries(db, book, make_voucher, c
     assert debit["items"][0]["total_credit"] == "12800.00"
     assert debit["matched_entries"] == 1
 
-    credit = _call(detail.search_vouchers, ctx=ctx, book_id=book.id,
+    credit = _call(vouchers.search_vouchers, ctx=ctx, book_id=book.id,
                     direction="CREDIT", include_entries=True)
     assert credit["total"] == 1
     assert [e["direction"] for e in credit["items"][0]["entries"]] == ["CREDIT"]
@@ -455,10 +450,10 @@ def test_search_vouchers_direction_combines_with_subject_filter(db, book,
         book_id=book.id, year=2026, code="560207").one()
 
     # 租金那条是借方 ⇒ 要贷方的租金 ⇒ 0 张
-    assert _call(detail.search_vouchers, ctx=ctx, book_id=book.id,
+    assert _call(vouchers.search_vouchers, ctx=ctx, book_id=book.id,
                   subject_ids=[rent.id], direction="CREDIT")["total"] == 0
     # 要借方的租金 ⇒ 1 张
-    out = _call(detail.search_vouchers, ctx=ctx, book_id=book.id,
+    out = _call(vouchers.search_vouchers, ctx=ctx, book_id=book.id,
                 subject_ids=[rent.id], direction="DEBIT")
     assert out["total"] == 1
 
@@ -473,13 +468,13 @@ def test_search_vouchers_subject_keyword_hit_is_readable(db, book, make_voucher,
     make_voucher("2026-10-08", dr=[("560207", "12800.00", "10月租金")],
                  cr=[("1002", "12800.00", "付租金")], posted=True)
 
-    out = _call(detail.search_vouchers, ctx=ctx, book_id=book.id,
+    out = _call(vouchers.search_vouchers, ctx=ctx, book_id=book.id,
                 subject_keyword="租赁")
     notes = " ".join(out["notes"])
     assert "560207" in notes, notes          # 命中的科目要说出来
     assert out["total"] == 1
 
-    empty = _call(detail.search_vouchers, ctx=ctx, book_id=book.id,
+    empty = _call(vouchers.search_vouchers, ctx=ctx, book_id=book.id,
                    subject_keyword="折旧")
     notes = " ".join(empty["notes"])
     assert empty["total"] == 0
@@ -498,7 +493,7 @@ def test_monthly_detail_gives_subject_totals_over_all_pages(db, book,
         make_voucher(day, dr=[("560207", "100.00", f"{day}租金")],
                      cr=[("1002", "100.00", "付租金")], posted=True)
 
-    out = _call(detail.monthly_detail, ctx=ctx, book_id=book.id,
+    out = _call(ledger_detail.query_ledger_detail, ctx=ctx, book_id=book.id,
                 period_code="2026-10", code_prefix="5602", page_size=1)
     assert out["total"] == 3
     assert len(rows_of(out)) == 1              # 本页只有一条
@@ -534,7 +529,7 @@ def test_ledger_balance_matches_api_balance(db, book, make_voucher, ctx):
         db, book.id, subjects, period, True, from_period=None)
     api_by_code = {r["code"]: r for r in api_rows}
 
-    result = _call(detail.ledger_balance, ctx=ctx, book_id=book.id,
+    result = _call(balance.ledger_balance, ctx=ctx, book_id=book.id,
                                    period_code="2026-10")
     mcp_by_code = {r["code"]: r for r in rows_of(result)}
 
@@ -558,7 +553,7 @@ def test_ledger_balance_side_uses_sign_not_natural_direction(db, book, make_vouc
     make_voucher("2026-10-08", dr=[("2001", "1000.00", "归还借款")],
                  cr=[("1002", "1000.00", "还钱")], posted=True)
 
-    result = _call(detail.ledger_balance, ctx=ctx, book_id=book.id,
+    result = _call(balance.ledger_balance, ctx=ctx, book_id=book.id,
                                    period_code="2026-10")
     row = [r for r in rows_of(result) if r["code"] == "2001"]
     assert row, "科目表里应当有 2001 短期借款"
@@ -573,12 +568,12 @@ def test_ledger_balance_subject_scope(db, book, make_voucher, ctx):
 
     # include_zero=True：这条比的是**档位**（列不列父科目行），不能让
     # 默认的「只给非零行」先把行数削平。
-    every = _call(detail.ledger_balance, ctx=ctx, book_id=book.id,
+    every = _call(balance.ledger_balance, ctx=ctx, book_id=book.id,
                                    period_code="2026-10", include_zero=True)
-    leaf = _call(detail.ledger_balance, ctx=ctx, book_id=book.id,
+    leaf = _call(balance.ledger_balance, ctx=ctx, book_id=book.id,
                                   period_code="2026-10", subject_scope="leaf",
                                   include_zero=True)
-    top = _call(detail.ledger_balance, ctx=ctx, book_id=book.id,
+    top = _call(balance.ledger_balance, ctx=ctx, book_id=book.id,
                                  period_code="2026-10", subject_scope="top",
                                  include_zero=True)
 
@@ -597,7 +592,7 @@ def test_ledger_balance_range(db, book, make_voucher, ctx):
                  cr=[("1002", "12800.00", "付租金")], posted=True)
     period = db.query(Period).filter_by(book_id=book.id, year=2026, month=10).one()
 
-    result = _call(detail.ledger_balance, ctx=ctx, book_id=book.id,
+    result = _call(balance.ledger_balance, ctx=ctx, book_id=book.id,
                                    period_code="2026-10",
                                    from_period_code="2026-09")
     rent = [r for r in rows_of(result) if r["code"] == "560207"][0]
@@ -610,17 +605,17 @@ def test_ledger_balance_filters_and_paginates(db, book, make_voucher, ctx):
     subject = db.query(Subject).filter_by(
         book_id=book.id, year=2026, code="560207").one()
 
-    filtered = _call(detail.ledger_balance, ctx=ctx, book_id=book.id,
+    filtered = _call(balance.ledger_balance, ctx=ctx, book_id=book.id,
                      period_code="2026-10", subject_ids=[subject.id])
     assert filtered["total"] == 1
     assert [row["code"] for row in rows_of(filtered)] == ["560207"]
 
-    keyword = _call(detail.ledger_balance, ctx=ctx, book_id=book.id,
+    keyword = _call(balance.ledger_balance, ctx=ctx, book_id=book.id,
                     period_code="2026-10", keyword="租赁")
     assert keyword["total"] == 1
     assert rows_of(keyword)[0]["code"] == "560207"
 
-    paged = _call(detail.ledger_balance, ctx=ctx, book_id=book.id,
+    paged = _call(balance.ledger_balance, ctx=ctx, book_id=book.id,
                   period_code="2026-10", page=1, page_size=1)
     assert paged["total"] > 1
     assert len(rows_of(paged)) == 1
@@ -664,7 +659,7 @@ def test_跨年科目级次不一致时回400而不是栈(db, book, ctx):
     db.refresh(parent_2027)
     assert parent_2027.is_leaf is False, "挂了下级之后父科目不该还是末级"
 
-    result = _call(detail.ledger_balance, ctx=ctx, book_id=book.id,
+    result = _call(balance.ledger_balance, ctx=ctx, book_id=book.id,
                                     period_code="2027-02",
                                     from_period_code="2026-12")
     assert result.is_error is True
@@ -684,7 +679,7 @@ def test_tool_denies_book_without_grant(db, book, make_voucher, outsider_ctx):
     make_voucher("2026-10-08", dr=[("560207", "12800.00", "10月租金")],
                  cr=[("1002", "12800.00", "付租金")], posted=True)
 
-    result = _call(detail.search_vouchers, ctx=outsider_ctx, book_id=book.id)
+    result = _call(vouchers.search_vouchers, ctx=outsider_ctx, book_id=book.id)
     assert result.is_error is True
     error = error_of(result)
     assert error["code"] == "forbidden"
@@ -693,8 +688,8 @@ def test_tool_denies_book_without_grant(db, book, make_voucher, outsider_ctx):
 
 def test_every_tool_denies_book_without_grant(db, book, outsider_ctx):
     for call in (
-        lambda: _call(detail.search_vouchers, ctx=outsider_ctx, book_id=book.id),
-        lambda: _call(detail.ledger_balance, ctx=outsider_ctx, book_id=book.id),
+        lambda: _call(vouchers.search_vouchers, ctx=outsider_ctx, book_id=book.id),
+        lambda: _call(balance.ledger_balance, ctx=outsider_ctx, book_id=book.id),
     ):
         result = call()
         assert result.is_error is True
@@ -703,7 +698,7 @@ def test_every_tool_denies_book_without_grant(db, book, outsider_ctx):
 
 def test_tool_reports_bad_period_as_readable_error(db, book, ctx):
     """期间不存在 ⇒ 400 + 可读文案（不是 500）。"""
-    result = _call(detail.ledger_balance, ctx=ctx, book_id=book.id,
+    result = _call(balance.ledger_balance, ctx=ctx, book_id=book.id,
                                   period_code="2030-01")
     assert result.is_error is True
     assert error_of(result)["code"] == "bad_request"
@@ -715,7 +710,7 @@ def test_tool_hides_unknown_book_behind_forbidden(db, ctx):
     鉴权**先于**存在性检查（与 ``core/deps.get_my_book`` 同一顺序）：一个
     拿不到授权的主体不该靠「404 还是 403」探测出哪些账套存在。
     """
-    result = _call(detail.search_vouchers, ctx=ctx, book_id=999999)
+    result = _call(vouchers.search_vouchers, ctx=ctx, book_id=999999)
     assert result.is_error is True
     assert error_of(result)["code"] == "forbidden"
 
@@ -739,8 +734,8 @@ def test_detail_tools_do_not_write_business_tables(db, book, make_voucher, ctx):
                 db.query(Subject).count(), db.query(Period).count())
 
     before = counts()
-    _call(detail.search_vouchers, ctx=ctx, book_id=book.id)
-    _call(detail.ledger_balance, ctx=ctx, book_id=book.id, period_code="2026-10")
+    _call(vouchers.search_vouchers, ctx=ctx, book_id=book.id)
+    _call(balance.ledger_balance, ctx=ctx, book_id=book.id, period_code="2026-10")
     db.expire_all()
     assert counts() == before
 

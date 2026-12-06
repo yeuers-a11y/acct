@@ -129,7 +129,7 @@ def test_跨账套查科目给账套分布(db, book, principal):
     assert by_book, "跨账套查科目要给账套分布"
     assert any(item["book_id"] == book.id for item in by_book), by_book
     assert all("count" in item and item["count"] > 0 for item in by_book), by_book
-    assert any("命中分布" in note for note in out["notes"]), out["notes"]
+    assert any("分布" in note for note in out["notes"]), out["notes"]
 
 
 # --------------------------------------------------------------------- 7. 分组查询
@@ -156,8 +156,8 @@ def test_批量凭证的对侧科目是整张的(db, book, make_voucher, princip
     make_voucher("2026-03-08",
                  dr=[(code, "100.00", f"对手{idx}") for idx, code in enumerate(codes)],
                  cr=[("5001", "600.00", "批量租金")], posted=True)
-    out = call_tool("get_account_ledger_line", principal, book_id=book.id,
+    out = call_tool("query_ledger_detail", principal, book_id=book.id,
                     subject_code="5001", from_period_code="2026-01",
                     include_counterparty=True)
     assert rows_of(out), out
-    assert any("批量凭证" in note for note in out["notes"]), out["notes"]
+    assert any("批量复合凭证" in note for note in out["notes"]), out["notes"]

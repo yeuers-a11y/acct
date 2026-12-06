@@ -93,11 +93,14 @@ def _two_year_book(db, admin_user):
 # --------------------------------------------------------------------- 1. 摘要模式
 
 
-def test_账套摘要模式也带着当前年度的记账进度(db, book, make_voucher, principal):
-    """brief 省掉的是逐年明细，但仍带着当前年度的结账与总凭证进度（不再拆 posted/unposted）。"""
+def test_账套摘要模式也带着当前年度的记账进度(db, book, make_voucher, principal, monkeypatch):
+    """自动摘要模式省掉的是逐年明细，但仍带着当前年度的结账与总凭证进度（不再拆 posted/unposted）。"""
+    from app.mcp.tools import books as mcp_books
+
     make_voucher("2026-03-08", dr=[("1002", "3000.00", "收款")],
                  cr=[("5001", "3000.00", "收入")], posted=False)
-    out = call_tool("list_books", principal, brief=True)
+    monkeypatch.setattr(mcp_books, "_AUTO_BRIEF_THRESHOLD", 0)
+    out = call_tool("list_books", principal)
     row = next(item for item in out["items"] if item["id"] == book.id)
     assert row["years"] == [], "摘要模式确实把逐年明细收起来了"
     progress = row.get("current_year_progress")
@@ -124,9 +127,9 @@ def test_期间清单给出结转凭证张数(db, book, make_voucher, principal)
                  cr=[("5001", "3000.00", "期间损益结转")], posted=False)
     make_voucher("2026-04-08", dr=[("1002", "1000.00", "收款")],
                  cr=[("5001", "1000.00", "收入")], posted=False)
-    out = call_tool("list_periods", principal, book_id=book.id, year=2026)
-    march = next(item for item in out["items"] if item["code"] == "2026-03")
-    april = next(item for item in out["items"] if item["code"] == "2026-04")
+    out = call_tool("get_book_overview", principal, book=book.id, include=["periods"], year=2026)
+    march = next(item for item in out["periods"] if item["code"] == "2026-03")
+    april = next(item for item in out["periods"] if item["code"] == "2026-04")
     assert march["has_carry_forward"] is True
     assert march["carry_forward_vouchers"] == 1, march
     assert march["carry_forward_vouchers"] <= march["vouchers"]
@@ -142,7 +145,7 @@ def test_记账进度视图回答记到哪一步(db, book, make_voucher, princip
                  cr=[("5001", "3000.00", "收入")], posted=True)
     make_voucher("2026-04-08", dr=[("1002", "1000.00", "收款")],
                  cr=[("5001", "1000.00", "收入")], posted=False)
-    out = call_tool("accounting_context", principal, book_id=book.id)
+    out = call_tool("get_book_overview", principal, book_id=book.id)
     progress = out.get("posting_progress")
     assert progress, "要有进度视图"
     assert "unposted_vouchers" not in progress
@@ -232,7 +235,7 @@ def test_月度明细给出父级小计(db, book, make_voucher, principal):
                  cr=[("1002", "100.00", "付款")], posted=True)
     make_voucher("2026-03-09", dr=[("560202", "250.00", "费用二")],
                  cr=[("1002", "250.00", "付款")], posted=True)
-    out = call_tool("monthly_detail", principal, book_id=book.id,
+    out = call_tool("query_ledger_detail", principal, book_id=book.id,
                     period_code="2026-03", code_prefix="5602")
     rows = out["subject_totals"]
     subtotal = next((r for r in rows if r["is_subtotal"]), None)

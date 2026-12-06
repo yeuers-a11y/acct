@@ -67,31 +67,51 @@ def tool_fn(name: str):
     工具是模块级函数（``@mcp_tool`` 装饰过），装饰器保留了原函数的名字，
     所以可以直接按名字找。
     """
-    from app.mcp.tools import (analysis, detail, navigation, proposals,
-                               reports, search, sharedcard)
+    from app.mcp.tools import TOOL_MODULES
 
-    for module in (navigation, search, detail, analysis, reports, sharedcard,
-                   proposals):
+    for module in TOOL_MODULES:
         fn = getattr(module, name, None)
         if fn is not None:
             return fn
     raise KeyError(f"没有名为 {name!r} 的工具")
 
 
+def _normalize_call_args(name: str, fn, args: dict[str, Any]) -> dict[str, Any]:
+    """与 ``AcctMCPServer.call_tool`` 对齐：统一走 ``normalize_tool_arguments`` 归一别名参数。"""
+    import inspect
+    from app.mcp.errors import McpBadRequest
+    from app.mcp.params import normalize_tool_arguments
+
+    sig = inspect.signature(fn)
+    allowed = {k for k in sig.parameters if k != "ctx"}
+    normalized, err_hints = normalize_tool_arguments(name, args, allowed)
+    if err_hints:
+        allowed_str = "、".join(sorted(allowed)) if allowed else "无"
+        raise McpBadRequest(
+            f"工具 {name} 不接受未知参数：{'、'.join(err_hints)}。允许的参数：{allowed_str}"
+        )
+    return normalized
+
+
 def call_tool(name: str, principal: Optional[McpPrincipal] = None, **args):
     """调用一个工具，返回它的出参。
 
-    **出参现在是一个 Pydantic 模型**（``app/mcp/schemas.py``）—— 助手在这里
-    把它摊成字典再返回，这样用例读起来还是 ``result["caliber"]``，与模型化
-    之前一模一样（模型化是为了给 agent 发布 JSON Schema 与结构化输出，
-    不是为了让用例改写法）。
+    **出参现在是一个 Pydantic 模型**（``app/mcp/schemas/``）—— 助手在这里
+    把它摊成字典再返回，这样用例读起来还是 ``result["caliber"]``。
 
     出错时（工具返回了 ``is_error`` 的 ``CallToolResult``）**抛**
     ``McpToolFailure``，让用例里的断言读起来像普通异常而不是一堆字典取值。
     """
+    from app.mcp.errors import McpBadRequest
+    from app.mcp.tools.base import _output_model_of
+
     fn = tool_fn(name)
     ctx = make_ctx(principal)
-    result = fn(ctx=ctx, **args)
+    try:
+        call_args = _normalize_call_args(name, fn, args)
+    except McpBadRequest as exc:
+        raise McpToolFailure(name, exc.to_result(_output_model_of(fn)))
+    result = fn(ctx=ctx, **call_args)
     # **顺序要紧**：``CallToolResult`` 自己也是 Pydantic 模型，先判它。
     if isinstance(result, CallToolResult):
         if result.is_error:
@@ -143,9 +163,16 @@ def error_of(result: CallToolResult) -> dict:
 def call_tool_expect_error(name: str, principal: Optional[McpPrincipal] = None,
                             **args) -> McpToolFailure:
     """调用一个工具并**期望**它返回结构化错误。"""
+    from app.mcp.errors import McpBadRequest
+    from app.mcp.tools.base import _output_model_of
+
     fn = tool_fn(name)
     ctx = make_ctx(principal)
-    result = fn(ctx=ctx, **args)
+    try:
+        call_args = _normalize_call_args(name, fn, args)
+    except McpBadRequest as exc:
+        return McpToolFailure(name, exc.to_result(_output_model_of(fn)))
+    result = fn(ctx=ctx, **call_args)
     assert isinstance(result, CallToolResult) and result.is_error, (
         f"工具 {name} 本应报错，却返回了 {result!r}")
     return McpToolFailure(name, result)

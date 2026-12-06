@@ -38,7 +38,7 @@ def principal(db, admin_user):
 
 def test_list_tools_strips_redundant_pydantic_titles():
     tools = asyncio.run(mcp_server.list_tools())
-    assert len(tools) == 23
+    assert len(tools) == 20
 
     def _has_title(obj) -> bool:
         if isinstance(obj, dict):
@@ -55,30 +55,32 @@ def test_list_tools_strips_redundant_pydantic_titles():
 
 def test_unknown_argument_rejected_with_chinese_hint(book, principal):
     ctx = make_ctx(principal)
+    # 拼写错误的参数给出近似参数建议
     res1 = asyncio.run(mcp_server.call_tool(
         "search_vouchers",
-        {"book_id": book.id, "from_date": "2026-01-01"},
+        {"book": book.id, "peroid": "2026-01"},
         context=ctx,
     ))
     assert res1.is_error is True
     text1 = res1.content[0].text
-    assert "from_date" in text1 and "date_from" in text1
+    assert "peroid" in text1 and "period" in text1
 
+    # 未知参数在统一工具上也被中文报错拒绝
     res2 = asyncio.run(mcp_server.call_tool(
-        "get_shared_card_ledger_line",
-        {"card_id": 1, "period_code": "2026-01"},
+        "get_fund_line",
+        {"card_id": 1, "unknown_flag": True},
         context=ctx,
     ))
     assert res2.is_error is True
     text2 = res2.content[0].text
-    assert "period_code" in text2 and "month" in text2
+    assert "unknown_flag" in text2
 
 
 def test_validation_error_translated_to_chinese(book, principal):
     ctx = make_ctx(principal)
     result = asyncio.run(mcp_server.call_tool(
         "search_vouchers",
-        {"book_id": "not-an-int"},
+        {"book": book.id, "year": "not-an-int"},
         context=ctx,
     ))
     # 类型错误也走结构化错误信封（D-07）：只读 structuredContent 的客户端
@@ -86,7 +88,7 @@ def test_validation_error_translated_to_chinese(book, principal):
     assert result.is_error
     error = error_of(result)
     assert error["code"] == "bad_request"
-    assert "book_id" in error["message"] and "整数" in error["message"]
+    assert "year" in error["message"] and "整数" in error["message"]
 
 
 def test_token_last_used_at_throttled(db, admin_user):
@@ -201,17 +203,15 @@ def test_ledger_balance_cross_year_group_by_period_and_tsv_paging(db, book, make
     # 跨年逐期展开各自命中当年度科目 id，不串年归零
     assert p_rows["2027-01"]["subject_id"] != p_rows["2026-12"]["subject_id"]
 
-    # format=tsv 时 paging.returned 必须反映本页实际行数（非 0）
-    tsv_res = call_tool(
+    # paging.returned 必须反映本页实际行数（非 0）
+    paged = call_tool(
         "ledger_balance", principal,
-        book_id=book.id,
-        period_code="2026-12",
+        book=book.id,
+        period="2026-12",
         code_prefix="1002",
-        format="tsv",
     )
-    assert rows_of(tsv_res) == []
-    assert tsv_res["table"]
-    assert tsv_res["paging"]["returned"] == tsv_res["total"] and tsv_res["total"] >= 1
+    assert len(rows_of(paged)) == paged["paging"]["returned"]
+    assert paged["paging"]["returned"] == paged["total"] and paged["total"] >= 1
 
 
 def test_monthly_detail_voucher_id_and_account_ledger_line_by_code(book, make_voucher, principal):
@@ -229,7 +229,7 @@ def test_monthly_detail_voucher_id_and_account_ledger_line_by_code(book, make_vo
     )
 
     md = call_tool(
-        "monthly_detail", principal,
+        "query_ledger_detail", principal,
         book_id=book.id, period_code="2026-05", code_prefix="1002",
     )
     assert md["total"] == 2
@@ -237,7 +237,7 @@ def test_monthly_detail_voucher_id_and_account_ledger_line_by_code(book, make_vo
 
     # 用 subject_code + order="desc" 直接查询普通账户账面线
     line = call_tool(
-        "get_account_ledger_line", principal,
+        "query_ledger_detail", principal,
         book_id=book.id, subject_code="1002",
         period_code="2026-05", order="desc",
     )
@@ -309,13 +309,13 @@ def test_get_fund_line_compact_sources_and_filters(db, book, subjects, principal
 
 
 def test_navigation_enhancements(book, principal):
-    periods = call_tool("list_periods", principal, book_id=book.id, year=2026)
-    assert periods["items"] and all(p["year"] == 2026 for p in periods["items"])
+    periods = call_tool("get_book_overview", principal, book=book.id, include=["periods"], year=2026)
+    assert periods["periods"] and all(p["year"] == 2026 for p in periods["periods"])
 
     subjs = call_tool("find_subjects", principal, book_id=book.id, year=2026, code_prefix="1002")
     assert subjs["items"] and all(s["code"].startswith("1002") for s in subjs["items"])
 
-    ctx_res = call_tool("accounting_context", principal, book_id=book.id)
+    ctx_res = call_tool("get_book_overview", principal, book_id=book.id)
     assert ctx_res["book"]["role"] == "OWNER"
     assert ctx_res["book"]["archived"] is False
     assert ctx_res["cash_subjects"]
@@ -398,10 +398,10 @@ def test_report_design_compact_and_modify_returns_digests(db, book, admin_user, 
     ctx = make_ctx(p)
 
     compact = mcp_reports.get_report_design(
-        ctx=ctx, book_id=book.id, template_code="INCOME_SHEET"
+        ctx=ctx, book=book.id, template_code="INCOME_SHEET"
     ).model_dump()
     full = mcp_reports.get_report_design(
-        ctx=ctx, book_id=book.id, template_code="INCOME_SHEET", include_empty=True
+        ctx=ctx, book=book.id, template_code="INCOME_SHEET", include_empty=True
     ).model_dump()
     assert compact["structure_digest"] == full["structure_digest"]
     assert len(compact["cells"]) <= len(full["cells"])
@@ -411,7 +411,7 @@ def test_report_design_compact_and_modify_returns_digests(db, book, admin_user, 
     target_row = next(r for r in rows_of(compact) if r.get("label"))
     mod = mcp_reports.modify_report(
         ctx=ctx,
-        book_id=book.id,
+        book=book.id,
         expected_digests={"INCOME_SHEET": compact["structure_digest"]},
         operations=[{
             "action": "update_row",

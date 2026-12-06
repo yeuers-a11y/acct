@@ -155,26 +155,19 @@ def test_损益类结转可见且可剔除(db, book, make_voucher, admin_user, p
 # ------------------------------------------------------------------ 金额与体积
 
 
-def test_金额可选数字余额可选紧凑表(db, book, make_voucher, principal):
+def test_金额统一字符串且不再暴露格式旋钮(db, book, make_voucher, principal):
+    """默认即最优解：金额统一精确两位小数字符串，传输层自动紧凑编码，不再暴露 numeric/format 旋钮。"""
     make_voucher("2026-10-08", dr=[("560207", "12800.00", "10月租金")],
                  cr=[("1002", "12800.00", "付租金")], posted=True)
 
-    numeric = call_tool("ledger_balance", principal, book_id=book.id,
-                        period_code="2026-10", numeric=True)
-    assert isinstance(rows_of(numeric)[0]["closing"], float)
+    out = call_tool("ledger_balance", principal, book=book.id, period="2026-10")
+    assert isinstance(rows_of(out)[0]["closing"], str)
+    assert len(rows_of(out)) == out["total"]
 
-    table = call_tool("ledger_balance", principal, book_id=book.id,
-                      period_code="2026-10", format="tsv",
-                      fields=["code", "name", "closing"])
-    lines = table["table"].splitlines()
-    assert lines[0] == "code\tname\tclosing"
-    assert len(lines) == table["total"] + 1
-    assert rows_of(table) == []
-
-    failure = call_tool_expect_error(
-        "ledger_balance", principal, book_id=book.id,
-        period_code="2026-10", format="tsv", fields=["code", "不存在"])
-    assert failure.code == "bad_request"
+    for bad_kw in ({"numeric": True}, {"format": "tsv"}):
+        failure = call_tool_expect_error(
+            "ledger_balance", principal, book=book.id, period="2026-10", **bad_kw)
+        assert failure.code == "bad_request"
 
 
 def test_分页说明写清已省略多少行(db, book, make_voucher, principal):
@@ -242,7 +235,7 @@ def test_monthly_detail一次拼出当月明细表(db, book, make_voucher, princ
     make_voucher("2026-10-08", dr=[("560207", "12800.00", "9月餐费")],
                  cr=[("1002", "12800.00", "付租金")], posted=True)
 
-    out = call_tool("monthly_detail", principal, book_id=book.id,
+    out = call_tool("query_ledger_detail", principal, book_id=book.id,
                     period_code="2026-10", code_prefix="5602")
     assert out["total"] == 1
     row = rows_of(out)[0]
@@ -260,14 +253,14 @@ def test_monthly_detail默认剔除结转(db, book, make_voucher, admin_user, pr
                  cr=[("5001", "1000.00", "收入")], posted=True)
     _carry_forward(db, book, admin_user, "2026-10")
 
-    rows = rows_of(call_tool("monthly_detail", principal, book_id=book.id,
+    rows = rows_of(call_tool("query_ledger_detail", principal, book_id=book.id,
                      period_code="2026-10", code_prefix="50"))
     assert [r["summary"] for r in rows] == ["收入"], "结转凭证应当默认被剔除"
 
 
 def test_monthly_detail要求圈定科目(db, book, principal):
     failure = call_tool_expect_error(
-        "monthly_detail", principal, book_id=book.id, period_code="2026-10")
+        "query_ledger_detail", principal, book_id=book.id, period_code="2026-10")
     assert failure.code == "bad_request"
 
 

@@ -58,9 +58,16 @@ from app.mcp.errors import (McpBadRequest, McpError, McpForbiddenError,
                             McpNotFoundError)
 from app.mcp.params import unwrap_item, unwrap_item_list
 from app.mcp.schemas import ReportDesignResult, ReportModifyResult
-from app.mcp.tools.base import (BookId, _apply_statement_timeout, add_readonly_tool,
-                                add_write_tool, current_tool_context, envelope,
-                                mcp_tool, require_book)
+from app.mcp.tools.base import (
+    BookRef,
+    _apply_statement_timeout,
+    add_readonly_tool,
+    add_write_tool,
+    current_tool_context,
+    envelope,
+    mcp_tool,
+    resolve_book,
+)
 from app.reports import design as design_service
 from app.reports.formula import NON_FORMULA_KINDS, no_to_col
 
@@ -117,72 +124,16 @@ _OP_CHANGE_FIELDS: dict[str, tuple[str, ...]] = {
 }
 
 _DESC_GET = (
-    "读一张报表模板的**结构**：模板名与备注、每一行（行号、项目名、缩进、"
-    "加粗、隐藏、样式）、每一列（列号、列字母、标题、**这一列算的是什么数**）、"
-    "每个单元格的公式。**改表之前的必读一步** —— 公式里引用的行号与列号"
-    "要以这里读到的为准。"
-    "内置报表的原版（所有账套共看的那一份）也能读；改它的时候服务端会**先复制"
-    "一份到本账套**再改，别的账套看到的还是原版。"
-    "template_code 用 accounting_context 里列出的编码：内置表是 BALANCE_SHEET / "
-    "INCOME_SHEET，自建表是 CUSTOM_xxxxxxxxxx。"
-    "返回的 structure_digest 是这张表结构的指纹：**改表时带上它**，服务端会比对 "
-    "—— 对不上说明你读完之后有人改过这张表，整批拒绝，不会盖掉人家的改动。"
-    "**返回体形状（键名以这里为准）**：行在 `rows[]`、列在 `cols[]`、单元格公式在 `cells[]`。"
+    "读取报表模板**结构**（行/列/公式/structure_digest，不算数；要算报表数值用 render_report）。"
+    "修改模板前先调本工具确认行号/列号与 structure_digest；writable 表示当前账号与开关下能否修改。"
 )
 
 _DESC_MODIFY = (
-    "改报表模板：模板的属性（名称、备注）、行（增删改：项目名、缩进、加粗、"
-    "隐藏、样式）、列（增删改：标题、**这一列算的是什么数**）、单元格公式，"
-    "以及新建 / 复制 / 删除整张模板。"
-    "**改完直接落库，不需要二次审批**（报表改动本来就不需要身份验证）—— "
-    "业务数据已经变了，**没有审核链接**，也不需要用户确认。"
-    # 上限**从常量取**，不写死一个 50：写死的话，改上限那天说明会静默地
-    # 继续告诉 agent 旧数字（``_resolve_period`` 记过的同一类病：说明与实现
-    # 各说各话，工具照常工作、只有 agent 拿到的是错的）。
-    f"operations 是动作列表（最多 {MAX_OPERATIONS} 个），每个动作一个对象，字段如下："
-    "create_template（name 必填；remark；base_code —— 以哪张表为底稿，默认 "
-    "BALANCE_SHEET，给 null 表示空白模板）；"
-    "copy_template（template_code 必填，复制哪张；name）；"
-    "fork_template（template_code 必填，把内置原版复制一份到本账套）；"
-    "update_template（template_code 必填；name；remark —— **不给就沿用原值**）；"
-    "delete_template（template_code 必填 —— **只能删本账套自己那张**，内置原版删不掉）；"
-    "改内置原版时会**先复制一份到本账套**再改（回执 forked=true），别的账套不受影响；"
-    "add_row（template_code 必填；row_no 不给就插到最后；label；indent；bold；"
-    "hidden；style）；"
-    "update_row（template_code、row_no 必填；label；indent；bold；hidden；style）；"
-    "delete_row（template_code、row_no 必填）；"
-    "add_col（template_code 必填；col_no 不给就加到最后；label；kind；hidden；width）；"
-    "update_col（template_code、col_no 必填；label；kind；hidden；width）；"
-    "delete_col（template_code、col_no 必填）；"
-    "set_cells（template_code 必填；cells 是数组，每条 {row_no, col_no, formula}）。"
-    "**不允许出现上面这些字段以外的任何字段**（多一个字段就整批拒绝）。"
-    "style 是**逐键合并**（只改你给的键，其它键原样保留；值给 null 表示删掉这个键）"
-    "—— 双栏表（资产负债表）的**右栏项目名就在 style.label_right 里**，只改它不会"
-    "把右栏的缩进与行次一起抹掉。"
-    "**行号与列号以 get_report_design 读到的为准**；插行会让下面的行整体下移、"
-    "插列会让右边的列整体右移，**公式里的引用会自动跟着改**（回执里的 "
-    "formulas_shifted 是被改写的公式条数）；**删行 / 删列时指向它的引用按 0 处理**"
-    "（区域引用则是区间收缩，例如 B2:B8 → B2:B7），不会静默指向相邻的行；"
-    "**被牵走的引用会在回执的 references_dropped 里逐格列出来**"
-    "（每一处给改前改后的公式）—— 公式变了是静默的，别当成「合计没变」。"
-    "**动作按顺序执行，行号/列号是每一步执行到它时那张表上的编号**：同一批里"
-    "先删行再改后面的行，后面的编号要按删除之后的写；插删与改写混在一起时，"
-    "拿不准就分两次提交、中间重读一次。"
-    "**delete_template 必须是最后一个动作**（删掉的表后面没有可改的东西了）。"
-    "kind 是这一列算的是什么数：FORMULA（按单元格公式）/ BALANCE_CLOSING（期末余额）/ "
-    "BALANCE_OPENING（期初余额）/ PERIOD_AMOUNT（本期发生额）/ YTD_AMOUNT（本年累计）/ "
-    "PERIOD_DEBIT（本期借方）/ PERIOD_CREDIT（本期贷方）；改 kind 要与这一列的"
-    "公式口径一致，不一致会被拒。"
-    "reason 是你给出的变更依据（会进审计流水）。"
-    "expected_digests 可选：{模板编码: 你读到的 structure_digest}，带上就逐个比对，"
-    "对不上整批拒绝。"
-    "**这一批动作在同一个事务里**：有一条不过，整批都不生效。"
-    "**这个工具不幂等**（没有幂等键）：不带 expected_digests 时同一批动作提交"
-    "两次会改两次。要防重复提交，就把读到的 structure_digest 填进 "
-    "expected_digests —— 第二次会被指纹守卫整批拒绝（结构已经变了）。"
-    "**expected_digests 只保护「改已有模板」的动作**：create_template 没有 "
-    "template_code、copy_template 比对的是**源模板**（它没被改过），所以重试这两类"
-    "动作会各留下第二张表 —— 新建表要么只提交一次，要么先读回模板列表确认。"
+    f"编辑账套报表模板（最多 {MAX_OPERATIONS} 个动作，单事务直接落库，**不需要二次审批**；改内置原版自动 fork 副本）。"
+    "改前先调 get_report_design 读结构与 structure_digest；动作含 create/copy/fork/update/delete_template、"
+    "add/update/delete_row、add/update/delete_col、set_cells（严禁多余字段）。"
+    "插删行列自动改写公式引用（回执 formulas_shifted）；删行列时被指向的引用**按 0 处理**或区间收缩（见 references_dropped）。"
+    "**不幂等**：改已有模板请带 expected_digests 防重提（新建/复制模板不受指纹保护）。"
 )
 
 
@@ -415,23 +366,13 @@ def _may_write(db: Session, user: SysUser, book_id: int) -> bool:
 @mcp_tool(name="get_report_design", description=_DESC_GET)
 def get_report_design(
     ctx: Context,
-    book_id: BookId,
-    template_code: Annotated[Optional[str], Field(
-        description="模板编码（accounting_context 的「报表模板」里能看到）："
-                    "内置表 BALANCE_SHEET / INCOME_SHEET，"
-                    "自建表 CUSTOM_xxxxxxxxxx；与 template_id 二选一",
-        min_length=1, max_length=64)] = None,
-    template_id: Annotated[Optional[int], Field(
-        description="报表模板 id（与 template_code 二选一，优先匹配 id）")] = None,
-    include_empty: Annotated[bool, Field(
-        description="是否返回空公式单元格；默认 false（只返回写了公式的格，结构指纹仍按整表算）")] = False,
+    book: BookRef,
+    template_code: Annotated[Optional[str], Field(description="模板编码（BALANCE_SHEET / INCOME_SHEET / CUSTOM_...）", min_length=1, max_length=64)] = None,
+    template_id: Annotated[Optional[int], Field(description="模板 id（与 template_code 二选一，优先 id）")] = None,
+    include_empty: Annotated[bool, Field(description="包含空公式格（默认 false）")] = False,
 ) -> ReportDesignResult:
-    """读一张报表模板的结构。
-
-    对外说明见装饰器上的 ``_DESC_GET``（它才是发布给 agent 的那一份）。
-    """
     tc = current_tool_context(ctx)
-    book = require_book(tc, book_id)
+    book = resolve_book(tc, book)
     if template_id is not None:
         tpl = tc.db.get(ReportTemplate, template_id)
         if tpl is None or (tpl.book_id is not None and tpl.book_id != book.id):
@@ -636,29 +577,16 @@ def _check_digests(ctx: design_service.ReportCtx, ops: list[dict],
 @mcp_tool(name="modify_report", description=_DESC_MODIFY)
 def modify_report(
     ctx: Context,
-    book_id: BookId,
+    book: BookRef,
     operations: Annotated[list[dict[str, Any]], Field(
-        description=("动作列表（最多 50 个）。每个动作一个对象："
-                     "action 取 create_template / copy_template / fork_template / "
-                     "update_template / delete_template / add_row / update_row / "
-                     "delete_row / add_col / update_col / delete_col / set_cells；"
-                     "字段见工具说明。**不允许出现这些字段以外的任何字段**。"),
-        min_length=1, max_length=MAX_OPERATIONS)],
-    reason: Annotated[str, Field(
-        description="变更依据（你给出的说明，不是系统校验结论）。",
-        min_length=1, max_length=500)],
-    expected_digests: Annotated[Optional[dict[str, str]], Field(
-        description=("可选的结构指纹表：{模板编码: 你读到的 structure_digest}。"
-                     "带上就逐个比对 —— 对不上说明你读完之后有人改过这张表，"
-                     "整批拒绝，不会盖掉人家的改动。"),
-        default=None)] = None,
+        description=f"动作列表（最多 {MAX_OPERATIONS} 个，严禁多余字段）",
+        min_length=1, max_length=MAX_OPERATIONS,
+    )],
+    reason: Annotated[str, Field(description="变更依据（1~500 字）", min_length=1, max_length=500)],
+    expected_digests: Annotated[Optional[dict[str, str]], Field(description="乐观锁：{模板编码: structure_digest}")] = None,
 ) -> ReportModifyResult:
-    """改报表模板。
-
-    改完**直接落库**，不需要二次审批。对外说明见装饰器上的 ``_DESC_MODIFY``。
-    """
     tc = current_tool_context(ctx)
-    book = require_book(tc, book_id)
+    book = resolve_book(tc, book)
     # 三道闸：全局开关 → 令牌是本人现在在用的那枚 → 账套 OWNER 角色。
     _require_writes_enabled()
     require_write_capability(tc.db, tc.principal, subject="改动报表")

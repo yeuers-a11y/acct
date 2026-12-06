@@ -232,8 +232,8 @@ def test_本人改了授权_密钥立刻跟着变(client, plain_user, plain_auth
     status, content = call_tool(client, token, "list_books")
     assert status == 200
     assert [b["id"] for b in content["items"]] == [book.id]
-    assert call_tool(client, token, "list_periods",
-                     {"book_id": book.id})[0] == 200
+    assert call_tool(client, token, "get_book_overview",
+                     {"book": book.id, "include": ["periods"]})[0] == 200
 
     # 撤销授权
     link = db.scalar(select(UserBook).where(
@@ -250,7 +250,8 @@ def test_本人改了授权_密钥立刻跟着变(client, plain_user, plain_auth
     # **注意形态**：MCP 的工具级错误**不是 HTTP 状态码** —— 它回 200 +
     # ``isError: true`` 的结构化回执（`error.code` 才是给机器分支用的）。
     # 401（令牌本身失效）才是 HTTP 状态码那一层的。
-    status, content = call_tool(client, token, "list_periods", {"book_id": book.id})
+    status, content = call_tool(client, token, "get_book_overview",
+                                {"book": book.id, "include": ["periods"]})
     assert status == 200, content
     assert content["error"]["code"] == "forbidden", content
     assert "没有该账套的访问权限" in content["error"]["message"]

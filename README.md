@@ -95,7 +95,7 @@
 | **计划任务** | 外部 cron 驱动，租约领取 + 咨询锁；系统任务含 OSS 备份与周期记账每日扫描 |
 | **共享卡对账** | 一个银行账户被多本账共用：银行侧连续资金线 × 各成员账套的账面明细，人工确认后成组核对，允许容缺 |
 | **周期记账** | 每个账套的每月固定支出规则与跨期摊销计划，按月生成凭证；结账时补记漏月 |
-| **MCP 服务** | 15 个查询工具（含跨账套全库检索 `global_search`）+ 3 个提案工具 + 2 个报表工具 + 2 个对账关联工具（共 22 个），附 5 个内置 MCP Prompts；要身份验证的动作 AI 不能替人确认，免身份验证的账务动作由它直接执行；报表模板改动直接落库（不生成提案） |
+| **MCP 服务** | MCP v2 架构：20 个精炼工具（15 只读 + 5 写入，含 `global_search` / `get_book_overview` / `query_ledger_detail` / `get_fund_line` / `read_artifact` / `batch_query`）、7 个 `cwq://` MCP Resources/Templates、6 个内置 Prompts；统一参数语法 + 智能 `book` 解析 +「默认即最优解」（零技术格式/压缩旋钮）；要身份验证的动作 AI 不能替人确认，免身份验证的账务动作由它直接执行；报表模板改动与账套备忘直接落库 |
 
 ---
 
@@ -374,18 +374,17 @@ cd backend && .venv/bin/python scripts/data_health_check.py
 
 **原查询保持只读。要身份验证的修改只能提交提案，不能由 AI 执行**：用户必须打开本站审核链接，以本人 Web 身份核对双栏预览并重新输入当前密码，确认后才保存为未记账凭证。**免身份验证的账务动作（记账/反记账、结转损益、结账/反结账等）由 AI 直接执行并落库**，回执带 `executed_directly=true`，没有审核链接。**提案能力默认全开**：不再按密钥开关，界面上也没有这两个开关；真正拦住提案的是服务端总开关与轮换宽限期。
 
-| 分组 | 工具 |
+| 分组 | 工具 / 协议能力 |
 | --- | --- |
-| 全局检索 | `global_search`（不指定 `book_id` / `year` 也能一次跨账套搜索账套名/别名、科目、凭证、银行流水、发票；支持多词空格分词 AND、纯数字自动按金额定位，默认跳过已收起账套；不计算跨账套合计） |
-| 导航 | `list_books`（支持 `keyword` 搜账套名/主体/简称别名与 `include_archived` 过滤）、`list_periods`、`find_subjects`（`book_id` 可省略做跨账套找科目，`include_balance=true` 一次带出期末余额）、`accounting_context` |
-| 明细 | `search_vouchers`（支持 `any_keyword` 跨凭证文字与科目编码/名称检索、`match_abs_amount` 红字绝对值匹配、`years`/`all_years` 显式跨年与 0 命中智能诊断 `hints`）、`ledger_balance`（支持 `code_prefixes` 多科目段与 `book_ids` 跨账套批量查余额）、`monthly_detail`、`list_fund_sources`（`book_id` 必填）、`get_fund_line` |
-| 分析 | `income_expense_trend`、`render_report` |
-| 共享卡账面 | `get_shared_card_ledger_line`（银行侧用 `get_fund_line`，两侧由 agent 自己逐笔比） |
-| 共享卡关联 | `get_shared_card_voucher_links`（已记录的人工核对组：一条关联可含多笔流水、多张凭证）、`link_shared_card_vouchers`（建立关联）、`unlink_shared_card_vouchers`（撤销整组关联，改关系就先撤后建）；两者默认关，`MCP_SHAREDCARD_WRITES_ENABLED` 打开 |
-| 普通账户账面 | `get_account_ledger_line`（与共享卡账面侧同一套字段，余额带符号 `book_balance`） |
+| 全局检索 | `global_search`（不指定 `book` / `year` 也能一次跨账套搜索账套名/别名、科目、凭证、银行流水、发票、资金源；支持多词空格分词 AND、纯数字自动按金额定位，默认跳过已收起账套；不计算跨账套合计） |
+| 账套与导航 | `list_books`（支持 `keyword` 模糊搜账套/公司名/别名/备忘，账套较多时自动摘要）、`get_book_overview`（一站式总览：合并上下文、期间/结转/待处理单据与 1002/共享卡资金源清单，支持 `include` 裁剪与 `year` 筛选）、`update_book_notes`（维护长期口径备忘）、`find_subjects`（`book` 可省略跨账套查科目，`include_balance=true` 一次带出期末余额） |
+| 凭证与账簿 | `search_vouchers`（支持 `any_keyword`、`match_abs_amount` 红字绝对值、`years`/`all_years` 显式跨年与 0 命中诊断）、`ledger_balance`（支持 `code_prefixes`、`books` 跨账套、`group_by_period=true` 自动折叠连续零发生段）、`query_ledger_detail`（自动分流：传 `subject_code`/`subject_id` 走单科目滚动流水账与共户拆户；传 `code_prefix`/`subject_ids` 走多科目月明细与父级小计） |
+| 银行与共享卡对账 | `get_fund_line`（普通 1002 银行账户与跨账套共享卡统一入口，支持 `book+subject_code` 免查 `source_id`，`side="bank"|"book"|"both"` 一次返回银行流水、账面分录或双侧原始差额对照）、`get_shared_card_links`（查询已确认人工核对组）、`manage_shared_card_links`（`action="link"|"unlink"` 建立/补流水/合并/撤销核对组，受 `MCP_SHAREDCARD_WRITES_ENABLED` 控制） |
+| 分析与报表 | `income_expense_trend`（支持 `books` 跨账套与同比分析）、`render_report`（支持 `books` 跨账套与严格质量闸）、`get_report_design`（读模板结构与 `structure_digest`）、`modify_report`（直接修改模板属性/行列/公式） |
 | 提案与账务变更 | `propose_voucher_changes`、`propose_accounting_changes`、`get_change_proposal` |
-| 报表模板 | `get_report_design`（读结构：行、列、取数口径、每格公式、结构指纹）、`modify_report`（改属性/行列/公式、增删复制模板） |
-| 内置 Prompts | `locate_anything`、`cash_overview`、`check_payment`、`counterparty_balance`、`boss_monthly_brief`（MCP 原生 Prompt，向导化高频模糊提问） |
+| 效率基础设施 | `read_artifact`（对溢出的大结果文件做 owner 校验的分页切片、关键字 AND 过滤与列投影）、`batch_query`（单轮批量执行 ≤8 条只读查询并隔离单条错误） |
+| MCP Resources | 2 个静态资源（`cwq://guide/caliber` 完整口径手册、`cwq://books`）+ 5 个动态模板（`cwq://books/{book_id}/{overview\|notes\|periods\|fund-sources}`、`cwq://artifacts/{artifact_id}`） |
+| 内置 Prompts | `locate_anything`、`cash_overview`、`check_payment`、`counterparty_balance`、`boss_monthly_brief`、`reconcile_bank`（6 个 MCP 原生场景 Prompt） |
 
 管理员可在 `/api/system/mcp-tokens` 签发、轮换和吊销令牌；本人在“外部拓展”管理自己的密钥。有调用频次上限、单次最大页数、最大查询月数、语句超时，并记录审计日志。
 
@@ -395,22 +394,11 @@ cd backend && .venv/bin/python scripts/data_health_check.py
 
 **第二阶段：账务变更（`propose_accounting_changes`）。** 删除凭证、科目维护、记账/反记账、凭证整理、结转损益、结账/反结账。服务端按动作判定是否要身份验证：**要验证的**（删除凭证、有余额的科目改名、距今超两个月的整理）生成待审提案，本人复核当前密码后才落库；**免验证的**（记账/反记账、结转损益、结账/反结账、科目创建/删除、无余额的科目改名、科目改编码、两个月以内的整理）**当场直接执行并落库**，回执里 `executed_directly=true`，**不给审核链接**。服务端总闸 `MCP_ACCOUNTING_PROPOSALS_ENABLED`（默认关闭）管这一档，令牌侧不再单独开关。
 
-工具返回面向 agent 做了瘦身：`search_vouchers` 默认只给凭证头和合计（看分录时传
-`include_entries=true`），`ledger_balance` 可按
-科目过滤和分页。`render_report` 默认紧凑：只给有值的单元格，列名与列口径在顶层
-`columns[]` 里声明一次（不再逐格重复），隐藏行不返回（要全部单元格传
-`include_empty=true`、要隐藏行传 `include_hidden=true`、要公式传 `include_formula=true`）。
-**默认口径含未记账凭证**：取凭证金额的工具（`search_vouchers`、
-`ledger_balance`、`monthly_detail`、`income_expense_trend`、`render_report`、`get_account_ledger_line`）默认**已记账与未记账都读** ——
-当期通常还没结账，未记账凭证是常态，一次调用就该拿到完整事实，不必再补传参数
-重来一次；逐笔返回的凭证（`search_vouchers` 的 `items[]`）带 `status="UNPOSTED"`，
-余额、趋势、报表是聚合结果，账状态看 `coverage` —— 回答用户时要说明「有凭证，但还没记账」。
-要只看已记账传 `include_unposted=false`。
+工具接口遵循**统一参数语法**与**「默认即最优解」**原则：所有单账套工具统一用 `book`（直接接受 ID、账套名、公司名、别名或唯一关键字），时间统一用 `period` / `from_period` / `from_date` / `to_date`，常见历史同义参数名（如 `book_id`、`period_code`、`month`、`date_from`、`source_id`）由网关透明归一；移除了 `compress`、`format`、`numeric`、`periods_mode`、`mode`、`brief` 等非业务技术旋钮，传输层自动输出紧凑高可读文本与管道表。
+**统一纳入全部凭证口径**：本系统中已记账（`POSTED`）与未记账（`UNPOSTED`）仅表示凭证是否锁定，财务意义完全等价。所有查询、余额、明细、趋势、报表与对账工具均统一纳入全部凭证（不再提供 `include_unposted`/`posted`/`search_vouchers.status` 筛选）；逐笔返回的凭证（`search_vouchers` 的 `items[]`）仍保留 `status` 供改删前判断是否需先反记账解锁。
 「钱到底付出去没有」由 agent 用 `search_vouchers` 的分录（带 `counterparty_cash`）
 自己判：对方是现金类科目才是付了，对方是负债类只是计提，**对方是损益类（内部抵消）
 或权益类（结转）则不是付款依据**，`counterparty_cash=false` 不等于没付。
-**含未记账的余额与报表是「预计口径」** —— 那些凭证记上账（或被改、被删）后数会变，
-notes 里会写明「预计余额 / 草稿口径的预计报表」，别当定稿引用。
 **报表有质量闸**：模板引用了本科目表没有的科目、资产负债表不平且差额不是未结转损益、
 利润表净利润与同口径收支趋势对不上，这三种情况**直接报错、不给可能错的数字**；
 确实要拿降级结果时传 `allow_degraded=true`，返回体带 `quality=DEGRADED` 与
@@ -427,39 +415,24 @@ notes 里会写明「预计余额 / 草稿口径的预计报表」，别当定�
 `entries_filter="match_only"` 时看 `items[].entries_complete` 判断分录是否完整；
 `include_counterparty=true` 给出同凭证反方向科目的 `counterparty_totals` 汇总（非逐条核销或付款证明）。
 `global_search` 的 `actions[]` 给出可直接调用的结构化参数：收敛动作是 `global_search`
- 自己按账套/年度收窄、其余条件**原样重放**（不翻译成 `search_vouchers` 的参数 ——
+自己按账套/年度收窄、其余条件**原样重放**（不翻译成 `search_vouchers` 的参数 ——
 那会丢掉科目全路径与「单条分录 OR 凭证合计」的金额语义）；另有按 `voucher_id`
 精查单张凭证的动作。`find_subjects`
 的 `include_balance=true` 只计算本页科目余额。大结果预览按实际序列化字节收敛，
-包括嵌套分录；完整数据仍在短期 `artifact` 链接里。`ledger_balance` 传
-`group_by_period=true` 可一次拿到窗口内每一期的期初/借方/贷方/期末。
-`list_fund_sources` 必须传 `book_id`：只列**这一本账**的资金卡 —— 启用中的 1002 末级
-银行科目（无对账单的标记 `has_statement=false`，不再从账户清单消失），以及「这本账是它的
-**启用**成员」的跨账套共享卡；命中后 `members` 完整列出全部启用成员（不裁剪），
-`member_book_count` 也按启用成员计，停用成员既不命中也不展示。`book_id` 没有访问权限时
-报 `forbidden`，**不返回空列表**（空列表会被读成「这本账没有资金卡」）。
-科目名与所属年度明确返回。
-`get_fund_line` 按资金卡返回跨对账单的连续资金线，可用 `order=desc` 查最近交易；
-分页或倒序不改变全范围余额链。资金线合并可证明的重复来源，并把余额断点与无法校验项
-定位到来源文件、原行号和差额。流水 `POSTED` 仅表示已关联凭证，不代表凭证已记账。
-`get_shared_card_ledger_line` 读共享卡的**账面侧**（各成员账套登记科目上的逐笔分录
-与逐期余额）—— 它**不必先上传对账单**：没有对账单时期间来自各账套自己的会计期间，
-返回体标 `bank_available=false`，`notes[]` 说明银行侧是空的。
-`get_account_ledger_line` 读**普通账户**的账面侧：与共享卡账面侧**同一套行字段**
-（逐笔 + 每笔之后的余额、逐期期初/借方/贷方/期末），余额带符号（借正贷负）。
-普通账户没有人工核对组，`reconciled` 恒为 `false` —— 它只说明此刻不在任何有效组里，
-与两侧余额是否相等、凭证是否记账都无关，也不等于从未核对过；`id` 同样恒为 `null`
-（宿主明细账不暴露分录主键）。银行侧继续用 `get_fund_line`。
-`income_expense_trend` 与 `render_report` 可传 `book_ids` 一次查多本账：
-`book_id` 仍是**锚点**，顶层就是锚点那本的数，附加账套逐个放在 `books[]` 里
+包括嵌套分录；完整数据落盘后可直接调 `read_artifact(artifact_id=...)` 分页切片与关键字过滤，无需手工下载。
+`ledger_balance` 传 `group_by_period=true` 可一次拿到窗口内逐期明细（自动折叠连续零发生段）。
+`get_book_overview` 一次返回账套上下文、会计期间与资金源清单（`fund_sources[]` 含启用中的 1002 末级银行科目及所属跨账套共享卡），无权访问报 `forbidden`。
+`get_fund_line` 统一读取普通银行账户与跨账套共享卡的银行流水（`side="bank"`）、账面分录（`side="book"`）或双侧原始对照（`side="both"`），并支持 `book + subject_code` 直查（普通科目若登记在共享卡上会自动按整张共享卡口径改道）。`order=desc` 不改变全范围余额链，流水 `POSTED` 仅表示已关联凭证，双侧差额仅为待查线索而非错账结论。
+`ledger_balance`、`income_expense_trend` 与 `render_report` 可传 `books` 一次查多本账：
+`book` 仍是**锚点**，顶层就是锚点那本的数，附加账套逐个放在 `books[]` 里
 （各自 `status` / `coverage` / `error`）。**不提供跨账套合计** —— 没有抵消口径的
 汇总会把内部往来重复计数，需要集团口径请先在账上做抵消。
-报表跨账套要求 `period_code` 与内置 `template_code`（账套内的 `period_id` /
-`template_id` 各本各不相同，跨账套传它们会直接报错）；`book_ids` 只作用于它涉及的
+报表跨账套要求 `period` 与内置 `template_code`（账套内的 `period_id` /
+`template_id` 各本各不相同，跨账套传它们会直接报错）；`books` 只作用于它涉及的
 附加账套，列表去重后只剩锚点时就按单账套处理，返回体与不传完全一致。
 共享卡数据缺失时返回中文 `not_supported`，不暴露内部实现细节；
-业务错误同时以结构化回执和相同 JSON 文本返回，兼容只读文本的客户端。
-账套有自定义报表模板时，`accounting_context.templates` 会把它排在内置模板前面，
+业务错误同时以结构化回执和相同紧凑文本返回，兼容只读文本的客户端。
+账套有自定义报表模板时，`get_book_overview.templates` 会把它排在内置模板前面，
 并优先返回自定义模板的 `template_id`。
 
 MCP SDK **定版安装**（`mcp==2.3.0`），不写 `>=` —— 它的传输、工具注册方式与错误语义在 2.x 与 1.x 之间不兼容，而 MCP 的出参是给 AI agent 读的，行为漂移的表现是「agent 某天开始答错」，没有报错、没有堆栈。

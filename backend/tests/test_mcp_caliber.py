@@ -270,9 +270,9 @@ def test_出参带口径标识(principal, book):
     """
     for name, args in (
         ("list_books", {}),
-        ("list_periods", {"book_id": book.id}),
-        ("find_subjects", {"book_id": book.id}),
-        ("accounting_context", {"book_id": book.id}),
+        ("get_book_overview", {"book": book.id, "include": ["periods"]}),
+        ("find_subjects", {"book": book.id}),
+        ("get_book_overview", {"book": book.id}),
     ):
         payload = call_tool(name, principal, **args)
         assert "caliber" in payload, f"{name} 的出参没有 caliber"
@@ -288,7 +288,7 @@ def test_金额是字符串而不是浮点(principal, book):
     只要字段在、不管它是不是人民币，这条用例永远绿。字段存在却值错了
     （比如写成 ``"元"``、``"RMB"`` 或空串），agent 就会按错的单位去念数。
     """
-    payload = call_tool("accounting_context", principal, book_id=book.id)
+    payload = call_tool("get_book_overview", principal, book_id=book.id)
     # account_context 里没有金额，但结构里应当有 currency 标记位
     assert payload["currency"] == "CNY", (
         f"currency 应当是 CNY，实际是 {payload.get('currency')!r}")
@@ -347,8 +347,7 @@ def test_工具清单的字段说明与只读注解完整():
     from app.mcp.tools.base import AGENT_ANSWER_GUIDE
 
     proposal_tools = {"propose_voucher_changes", "propose_accounting_changes"}
-    write_tools = {"modify_report", "link_shared_card_vouchers",
-                   "unlink_shared_card_vouchers", "update_book_notes"}
+    write_tools = {"modify_report", "manage_shared_card_links", "update_book_notes"}
     tools = asyncio.run(mcp_server.list_tools())
     for tool in tools:
         assert tool.title, f"{tool.name} 没有 title"
@@ -373,9 +372,9 @@ def test_MCP连接说明指导用大白话解释口径():
     """服务说明必须提醒 agent 不要把内部状态直接当成用户答案，且明确不区分已记账/未记账口径。"""
     from app.mcp.server import INSTRUCTIONS
 
-    assert "口径要用大白话讲" in INSTRUCTIONS
+    assert "内部字段名/ID" in INSTRUCTIONS
     assert "不区分已记账/未记账财务口径" in INSTRUCTIONS
-    assert "结合本次结果里的 `notes[]` 和 `coverage`" in INSTRUCTIONS
+    assert "`coverage`" in INSTRUCTIONS and "`notes[]`" in INSTRUCTIONS
 
 
 def test_每个工具的真实出参都带currency(db, book, principal, periods,
@@ -395,18 +394,18 @@ def test_每个工具的真实出参都带currency(db, book, principal, periods,
 
     calls = (
         ("list_books", {}),
-        ("list_periods", {"book_id": book.id}),
-        ("find_subjects", {"book_id": book.id}),
-        ("accounting_context", {"book_id": book.id}),
-        ("search_vouchers", {"book_id": book.id}),
-        ("ledger_balance", {"book_id": book.id, "period_code": period.code}),
-        ("get_fund_line", {"source_id": f"account:{book.id}:{subjects['1002'].id}"}),
-        ("get_account_ledger_line", {"book_id": book.id,
-                                     "subject_id": subjects["1002"].id,
-                                     "period_code": "2026-04"}),
-        ("income_expense_trend", {"book_id": book.id, "year": 2026}),
-        ("render_report", {"book_id": book.id, "template_code": "INCOME_SHEET",
-                           "period_code": "2026-12"}),
+        ("get_book_overview", {"book": book.id, "include": ["periods"]}),
+        ("find_subjects", {"book": book.id}),
+        ("get_book_overview", {"book": book.id}),
+        ("search_vouchers", {"book": book.id}),
+        ("ledger_balance", {"book": book.id, "period": period.code}),
+        ("get_fund_line", {"source": f"account:{book.id}:{subjects['1002'].id}"}),
+        ("query_ledger_detail", {"book": book.id,
+                                 "subject_id": subjects["1002"].id,
+                                 "period": "2026-04"}),
+        ("income_expense_trend", {"book": book.id, "year": 2026}),
+        ("render_report", {"book": book.id, "template_code": "INCOME_SHEET",
+                           "period": "2026-12"}),
     )
 
     for name, args in calls:
@@ -467,12 +466,12 @@ def test_MCP查询工具统一不区分已记账与未记账口径(db, book, pri
     assert row_1002["closing"] == "3000.00"
     assert "caliber_label" not in bal
 
-    md = call_tool("monthly_detail", principal, book_id=book.id,
+    md = call_tool("query_ledger_detail", principal, book_id=book.id,
                    period_code="2026-04", code_prefix="5001")
     assert md["total"] == 2
     assert all("status" not in r for r in md["rows"])
 
-    al = call_tool("get_account_ledger_line", principal, book_id=book.id,
+    al = call_tool("query_ledger_detail", principal, book_id=book.id,
                    subject_id=subjects["1002"].id, period_code="2026-04")
     assert al["summary"]["closing"] == "3000.00"
     assert all("posted" not in r and "voucher_status" not in r for r in rows_of(al))

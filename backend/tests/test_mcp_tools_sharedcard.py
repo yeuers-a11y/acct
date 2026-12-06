@@ -35,10 +35,10 @@ from app.models.book import Book
 from app.models.system import UserBook
 from app.mcp.asgi import PRINCIPAL_KEY
 from app.mcp.auth import McpPrincipal
-from app.mcp.tools import detail, sharedcard
+from app.mcp.tools import books, fund_line as detail, sharedcard
 from app.sharedcard import service
 from tests.conftest import build_voucher_factory
-from tests.mcp_helpers import error_of
+from tests.mcp_helpers import _normalize_call_args, error_of
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
 FIXTURES = REPO / "backend" / "tests" / "fixtures" / "statements"
@@ -140,7 +140,11 @@ def ctx(principal):
 
 
 def _call(fn, **kwargs):
-    result = fn(**kwargs)
+    ctx = kwargs.pop("ctx", None)
+    norm = _normalize_call_args(fn.__name__, fn, kwargs)
+    if ctx is not None:
+        norm["ctx"] = ctx
+    result = fn(**norm)
     if isinstance(result, CallToolResult):
         return result
     if isinstance(result, BaseModel):
@@ -190,9 +194,9 @@ def _upload(shared, client, auth, card_id):
 def test_卡清单只列自己的卡(shared, client, auth, ctx, books2, cash_subjects):
     """MCP 令牌绑的是**用户** —— 它看到的共享卡就是那个用户自己的卡。"""
     card_id = _card_with_members(shared, client, auth, cash_subjects)
-    body = _call(detail.list_fund_sources, ctx=ctx, book_id=books2[0].id)
+    body = _call(books.get_book_overview, ctx=ctx, book=books2[0].id, include=["fund_sources"])
     source_id = f"shared_card:{card_id}"
-    source = next(item for item in body["sources"] if item["id"] == source_id)
+    source = next(item for item in body["fund_sources"] if item["id"] == source_id)
     assert source["name"] == "MCP共享卡", source
     # 成员账套与登记科目一起给出来 —— AI 才知道这条线跨了几本账。
     assert source["member_book_count"] == 2, source
@@ -209,8 +213,8 @@ def test_卡清单不读工作台的归属表(shared, client, auth, ctx, books2,
     card_id = _card_with_members(shared, client, auth, cash_subjects)
     _upload(shared, client, auth, card_id)  # 有对账单才有归属行可读
     with _count_table_reads("sharedcard_alloc") as reads:
-        body = _call(detail.list_fund_sources, ctx=ctx, book_id=books2[0].id)
-    assert any(item["id"] == f"shared_card:{card_id}" for item in body["sources"])
+        body = _call(books.get_book_overview, ctx=ctx, book=books2[0].id, include=["fund_sources"])
+    assert any(item["id"] == f"shared_card:{card_id}" for item in body["fund_sources"])
     assert not reads, f"列资金卡读了归属表：{reads}"
 
 
@@ -233,24 +237,24 @@ def test_银行资金线读得到且余额在整条线上算(shared, client, aut
     expense = sum((Decimal(r["amount"]) for r in body["rows"] if r["direction"] == "OUT"), Decimal("0"))
     assert Decimal(body["summary"]["income_total"]) == income
     assert Decimal(body["summary"]["expense_total"]) == expense
-    # 口径说明里必须写清「这是银行侧、账面侧在另一个工具」。
-    assert any("银行侧" in note for note in body["notes"]), body["notes"]
+    # 口径字段明确标注银行侧，工具说明写清 bank/book/both 三侧口径。
+    assert body["side"] == "bank", body
+    assert "银行流水" in detail._DESC_FUND_LINE and "账面明细" in detail._DESC_FUND_LINE
 
 
 def test_账面资金线带每笔之后的余额(shared, client, auth, ctx, books2, cash_subjects):
     """账面侧：逐笔分录 + 每笔之后该科目在本账的余额。"""
     card_id = _card_with_members(shared, client, auth, cash_subjects)
     _upload(shared, client, auth, card_id)
-    body = _call(sharedcard.get_shared_card_ledger_line, ctx=ctx, card_id=card_id)
+    body = _call(detail.get_fund_line, ctx=ctx, card_id=card_id, side="book")
     # 这份样例没有配套的凭证，所以账面侧是空的 —— 但**形状**要对：
     # 期间、成员、汇总都在，AI 才认得出这是一条线。
     assert body["members"], body
-    assert body["summary"]["entry_count"] == 0, body["summary"]
-    # 口径（登记科目、合计不等于应有余额、方向）都在工具说明里，回包不再复述；
+    assert body["book_summary"]["entry_count"] == 0, body["book_summary"]
+    # 口径（登记科目、差额不等于错账、方向）都在工具说明里，回包不再复述；
     # 空范围只解释这一次为什么是空的。
-    from app.mcp.tools.sharedcard import _DESC_LEDGER
-    assert "登记科目" in _DESC_LEDGER
-    assert "不等于这张卡的应有余额" in _DESC_LEDGER
+    assert "登记科目" in detail._DESC_FUND_LINE
+    assert "不等于错账结论" in detail._DESC_FUND_LINE
     assert any("没有账面分录" in note for note in body["notes"]), body["notes"]
     # **有对账单时不能说「银行侧是空的」** —— 那句话只在真没上传对账单时说。
     assert body["bank_available"] is True, body
@@ -276,16 +280,16 @@ def test_没有对账单的卡也能读账面明细账(shared, client, auth, ctx
     maker("2026-09-16", dr=[(first["cash"].code, Decimal("0.44"), "第二笔")],
           cr=[("2202", Decimal("0.44"), "第二笔")])
 
-    body = _call(sharedcard.get_shared_card_ledger_line, ctx=ctx, card_id=card_id)
-    assert len(body["rows"]) == 2, body
-    row = body["rows"][0]
+    body = _call(detail.get_fund_line, ctx=ctx, card_id=card_id, side="book")
+    assert len(body["book_rows"]) == 2, body
+    row = body["book_rows"][0]
     assert row["period"] == "2026-09", row
     assert row["summary"] == "记卡上的收款", row
     assert row["direction"] == "DEBIT", row
     assert row["amount"] == "1234.56", row
     assert row["book_balance"] == "1234.56", row
-    assert body["rows"][1]["amount"] == "0.44", body["rows"][1]
-    assert body["rows"][1]["book_balance"] == "1235.00", body["rows"][1]
+    assert body["book_rows"][1]["amount"] == "0.44", body["book_rows"][1]
+    assert body["book_rows"][1]["book_balance"] == "1235.00", body["book_rows"][1]
     # **银行侧是空的** —— 得说清「没有可对的对象」，别让 AI 以为核对过了。
     assert body["bank_available"] is False, body
     assert any("没有可读的对账单流水" in note for note in body["notes"]), body["notes"]
@@ -315,16 +319,16 @@ def test_读别人的卡读不到(db, shared, client, auth, ctx, admin_user, pla
     db.commit()
 
     # 1) 没有共享卡授权时，清单仍返回用户有权查看的普通账户，并注明共享卡不可用。
-    ungranted = _call(detail.list_fund_sources, ctx=other_ctx, book_id=books2[0].id)
-    assert any("共享卡对账功能未启用或当前账号不可用" in note for note in ungranted["notes"]), ungranted
-    assert f"shared_card:{card_id}" not in [item["id"] for item in ungranted["sources"]]
+    ungranted = _call(books.get_book_overview, ctx=other_ctx, book=books2[0].id, include=["fund_sources"])
+    assert any("共享卡" in note for note in ungranted["notes"]), ungranted
+    assert f"shared_card:{card_id}" not in [item["id"] for item in ungranted["fund_sources"]]
 
     # 2) 给了共享卡授权之后，他能用了 —— 但**这张卡不是他的**。
     grant_sharedcard_access(db, plain_user.id, granted_by=admin_user.id)
 
-    body = _call(detail.list_fund_sources, ctx=other_ctx, book_id=books2[0].id)
-    assert f"shared_card:{card_id}" not in [source["id"] for source in body["sources"]], body
-    result = detail.get_fund_line(ctx=other_ctx, source_id=f"shared_card:{card_id}")
+    body = _call(books.get_book_overview, ctx=other_ctx, book=books2[0].id, include=["fund_sources"])
+    assert f"shared_card:{card_id}" not in [source["id"] for source in body["fund_sources"]], body
+    result = detail.get_fund_line(ctx=other_ctx, source=f"shared_card:{card_id}")
     error = error_of(result)
     assert error["code"] == "not_found", error
     # 文案要说清是「不存在或不属于你」，而不是「权限不足」——
@@ -367,14 +371,14 @@ def test_别人可见的卡上按account查也要改道(db, shared, client, auth
     ctx_other = _ctx(other)
     item = cash_subjects[0]
 
-    listing = _call(detail.list_fund_sources, ctx=ctx_other, book_id=item["book"].id)
-    ids = [source["id"] for source in listing["sources"]]
+    listing = _call(books.get_book_overview, ctx=ctx_other, book=item["book"].id, include=["fund_sources"])
+    ids = [source["id"] for source in listing["fund_sources"]]
     assert f"shared_card:{card_id}" in ids, ids
     assert f"account:{item['book'].id}:{item['cash'].id}" not in ids, ids
 
     body = _call(detail.get_fund_line, ctx=ctx_other,
-                 source_id=f"account:{item['book'].id}:{item['cash'].id}")
-    assert body["source_kind"] == "SHARED_CARD", body
+                 source=f"account:{item['book'].id}:{item['cash'].id}")
+    assert body["kind"] == "SHARED_CARD", body
     assert body["source_id"] == f"shared_card:{card_id}", body
     assert any("属于共享卡" in note for note in body["notes"]), body["notes"]
 
@@ -393,14 +397,14 @@ def test_只拥有部分成员账套就看不见这张卡(db, shared, client, au
     ctx_other = _ctx(other)
     item = cash_subjects[0]
 
-    listing = _call(detail.list_fund_sources, ctx=ctx_other, book_id=item["book"].id)
-    ids = [source["id"] for source in listing["sources"]]
+    listing = _call(books.get_book_overview, ctx=ctx_other, book=item["book"].id, include=["fund_sources"])
+    ids = [source["id"] for source in listing["fund_sources"]]
     assert f"shared_card:{card_id}" not in ids, ids
     assert f"account:{item['book'].id}:{item['cash'].id}" in ids, ids
 
     body = _call(detail.get_fund_line, ctx=ctx_other,
-                 source_id=f"account:{item['book'].id}:{item['cash'].id}")
-    assert body["source_kind"] == "ACCOUNT", body
+                 source=f"account:{item['book'].id}:{item['cash'].id}")
+    assert body["kind"] == "ACCOUNT", body
 
 
 def test_没有对账单的卡回空线而不是报错(shared, client, auth, ctx, books2, cash_subjects):
@@ -412,12 +416,12 @@ def test_没有对账单的卡回空线而不是报错(shared, client, auth, ctx
     形状、同一种事实。现在两条路一致：``total=0`` + 一句「没有可读的流水」。
     """
     card_id = _card_with_members(shared, client, auth, cash_subjects)
-    body = _call(detail.get_fund_line, ctx=ctx, source_id=f"shared_card:{card_id}")
-    assert body["source_kind"] == "SHARED_CARD", body
+    body = _call(detail.get_fund_line, ctx=ctx, source=f"shared_card:{card_id}")
+    assert body["kind"] == "SHARED_CARD", body
     assert body["total"] == 0 and body["rows"] == [], body
     assert body["summary"]["income_total"] == "0.00", body["summary"]
     assert body["summary"]["chain_status"] == "UNVERIFIABLE", body["summary"]
-    assert body["source_name"] == "MCP共享卡", body
+    assert body["name"] == "MCP共享卡", body
     assert any("没有可读的对账单流水" in note for note in body["notes"]), body["notes"]
 
 
@@ -498,38 +502,35 @@ def test_reconciled只认有效的核对组(核对组素材, shared, client, aut
     source_id = f"shared_card:{card_id}"
 
     # 1) 谁都不在任何核对组里：两侧都是 false，而且键都在。
-    bank = _call(detail.get_fund_line, ctx=ctx, source_id=source_id)
+    bank = _call(detail.get_fund_line, ctx=ctx, source=source_id)
     assert all(row["reconciled"] is False for row in bank["rows"]), bank["rows"]
-    ledger = _call(sharedcard.get_shared_card_ledger_line, ctx=ctx, card_id=card_id)
-    assert all(row["reconciled"] is False for row in ledger["rows"]), ledger["rows"]
+    ledger = _call(detail.get_fund_line, ctx=ctx, card_id=card_id, side="book")
+    assert all(row["reconciled"] is False for row in ledger["book_rows"]), ledger["book_rows"]
 
     # 2) 建一个**有效**的组：组里的两笔流水、两笔分录是 true，组外的仍是 false。
     group = _json(client.post(shared + f"/cards/{card_id}/reconciliations", headers=auth,
                               json=case["payload"]))
-    bank = _call(detail.get_fund_line, ctx=ctx, source_id=source_id)
+    bank = _call(detail.get_fund_line, ctx=ctx, source=source_id)
     flagged = {row["id"]: row["reconciled"] for row in bank["rows"]}
     assert all(flagged[tx_id] is True for tx_id in case["bank_ids"]), flagged
     assert sum(1 for value in flagged.values() if value is True) == 2, flagged
-    ledger = _call(sharedcard.get_shared_card_ledger_line, ctx=ctx, card_id=card_id)
-    flagged_entries = {row["id"]: row["reconciled"] for row in ledger["rows"]}
+    ledger = _call(detail.get_fund_line, ctx=ctx, card_id=card_id, side="book")
+    flagged_entries = {row["id"]: row["reconciled"] for row in ledger["book_rows"]}
     assert all(flagged_entries[entry_id] is True for entry_id in case["entry_ids"]), flagged_entries
     assert sum(1 for value in flagged_entries.values() if value is True) == 2, flagged_entries
     # 统一口径下账面行不再输出 posted / voucher_status
-    assert all("posted" not in row and "voucher_status" not in row for row in ledger["rows"]), ledger["rows"]
+    assert all("posted" not in row and "voucher_status" not in row for row in ledger["book_rows"]), ledger["book_rows"]
 
     # 3) 撤销之后回到 false。
     _json(client.delete(shared + f"/cards/{card_id}/reconciliations/{group['id']}", headers=auth))
-    bank = _call(detail.get_fund_line, ctx=ctx, source_id=source_id)
+    bank = _call(detail.get_fund_line, ctx=ctx, source=source_id)
     assert all(row["reconciled"] is False for row in bank["rows"]), bank["rows"]
-    ledger = _call(sharedcard.get_shared_card_ledger_line, ctx=ctx, card_id=card_id)
-    assert all(row["reconciled"] is False for row in ledger["rows"]), ledger["rows"]
+    ledger = _call(detail.get_fund_line, ctx=ctx, card_id=card_id, side="book")
+    assert all(row["reconciled"] is False for row in ledger["book_rows"]), ledger["book_rows"]
 
 
 def test_账面侧的说明说清reconciled与银行侧用哪个工具(shared, ctx, monkeypatch):
-    """**说明要点名实际的工具** —— 别写「共享卡对账工具」这种泛称。
-
-    账面侧的银行对家是 ``get_fund_line(source_id="shared_card:<卡 id>")``；
-    两边要调两次、自己逐笔比 —— 宿主不给候选，也不给两侧差额。
+    """**说明要点名实际的工具口径** —— ``get_fund_line`` 统一覆盖银行/账面/双侧。
 
     这些是**静态口径**，只写在工具说明里；notes 只放这次调用特有的事实，
     不复述说明（否则每次回包都多背一遍同样的字）。
@@ -538,10 +539,10 @@ def test_账面侧的说明说清reconciled与银行侧用哪个工具(shared, c
                "summary": {"chain_ok": True}, "issues": [], "rows": [],
                "page": 1, "page_size": 50, "total": 0}
     monkeypatch.setattr(service, "ledger_line", lambda *a, **k: payload)
-    body = _call(sharedcard.get_shared_card_ledger_line, ctx=ctx, card_id=1)
-    assert "get_fund_line" in sharedcard._DESC_LEDGER, sharedcard._DESC_LEDGER
+    body = _call(detail.get_fund_line, ctx=ctx, card_id=1, side="book")
+    assert "side='bank'" in detail._DESC_FUND_LINE, detail._DESC_FUND_LINE
     # reconciled 的口径写在说明里：核对组，不是余额对平。
-    assert "核对组" in sharedcard._DESC_LEDGER, sharedcard._DESC_LEDGER
+    assert "核对组" in detail._DESC_FUND_LINE, detail._DESC_FUND_LINE
     assert not any("get_fund_line" in note for note in body["notes"]), body["notes"]
 
 
@@ -562,7 +563,7 @@ def test_没有可读对账单这句话只在银行侧为空时说(shared, ctx, 
     if bank_available is not None:
         payload["bank_available"] = bank_available
     monkeypatch.setattr(service, "ledger_line", lambda *a, **k: payload)
-    body = _call(sharedcard.get_shared_card_ledger_line, ctx=ctx, card_id=1)
+    body = _call(detail.get_fund_line, ctx=ctx, card_id=1, side="book")
     said = [note for note in body["notes"] if "没有可读的对账单流水" in note]
     assert bool(said) is 说没有可读对账单, body["notes"]
     # 缺键按「有」算 —— 对有对账单的卡说谎更糟。
@@ -587,7 +588,7 @@ def test_流水与凭证的关联按任一方向查都给回整组(核对组素�
     voucher_ids = {item["voucher_id"] for item in entries}
     assert len(voucher_ids) == 2, entries
 
-    body = _call(sharedcard.get_shared_card_voucher_links, ctx=ctx, card_id=card_id)
+    body = _call(sharedcard.get_shared_card_links, ctx=ctx, card_id=card_id)
     assert body["total"] == 1, body
     link = body["links"][0]
     # 一组两笔流水、两张凭证 —— 两侧都给全。
@@ -604,7 +605,7 @@ def test_流水与凭证的关联按任一方向查都给回整组(核对组素�
                for row in link["vouchers"]), link["vouchers"]
 
     # 按**一笔流水**查：整组都给回来，不只那一条。
-    one = _call(sharedcard.get_shared_card_voucher_links, ctx=ctx,
+    one = _call(sharedcard.get_shared_card_links, ctx=ctx,
                 card_id=card_id, tx_id=case["bank_ids"][0])
     assert one["total"] == 1, one
     assert len(one["links"][0]["vouchers"]) == 2, one["links"][0]
@@ -612,26 +613,26 @@ def test_流水与凭证的关联按任一方向查都给回整组(核对组素�
 
     # 按**一张凭证**查：同样给回整组，两笔流水都在。
     target = entries[0]
-    by_voucher = _call(sharedcard.get_shared_card_voucher_links, ctx=ctx,
+    by_voucher = _call(sharedcard.get_shared_card_links, ctx=ctx,
                        card_id=card_id, voucher_id=target["voucher_id"])
     assert by_voucher["total"] == 1, by_voucher
     assert {row["id"] for row in by_voucher["links"][0]["bank"]} == set(case["bank_ids"])
 
     # 按账面习惯（账套 + 凭证号）也查得到。
-    by_no = _call(sharedcard.get_shared_card_voucher_links, ctx=ctx, card_id=card_id,
-                  book_id=target["book_id"], voucher_no=target["voucher_no"])
+    by_no = _call(sharedcard.get_shared_card_links, ctx=ctx, card_id=card_id,
+                  book=target["book_id"], voucher_no=target["voucher_no"])
     assert by_no["total"] == 1, by_no
 
     # 关联只认**已经记下来的**：撤销之后就不再是关联。
     _json(client.delete(shared + f"/cards/{card_id}/reconciliations/{link['id']}",
                         headers=auth))
-    assert _call(sharedcard.get_shared_card_voucher_links, ctx=ctx,
+    assert _call(sharedcard.get_shared_card_links, ctx=ctx,
                  card_id=card_id)["total"] == 0
 
 
 def test_没有关联不等于账上没有凭证(核对组素材, ctx):
     """没有核对关系 ≠ 账上没有凭证 —— 这句话丢了，agent 会说「这张卡没有凭证」。"""
-    body = _call(sharedcard.get_shared_card_voucher_links, ctx=ctx,
+    body = _call(sharedcard.get_shared_card_links, ctx=ctx,
                  card_id=核对组素材["card_id"])
     assert body["total"] == 0, body
     assert any("不等于" in note and "凭证" in note for note in body["notes"]), body["notes"]
@@ -641,7 +642,7 @@ def test_没有关联不等于账上没有凭证(核对组素材, ctx):
 
 def test_按凭证号查必须给账套(核对组素材, ctx):
     """凭证号在同一本账的不同期间可能重复 —— 不带账套就成了撞运气的查询。"""
-    result = sharedcard.get_shared_card_voucher_links(
+    result = sharedcard.get_shared_card_links(
         ctx=ctx, card_id=核对组素材["card_id"], voucher_no="记-0002")
     error = error_of(result)
     assert error["code"] == "bad_request", error
@@ -672,8 +673,8 @@ def test_建关联默认关着(ctx, monkeypatch):
     """默认关：工具在清单里，但调用被拒 —— 与 modify_report 同一套灰度。"""
     monkeypatch.setattr(settings, "mcp_sharedcard_writes_enabled", False)
     monkeypatch.setattr(settings, "mcp_proposals_kill_switch", False)
-    error = error_of(sharedcard.link_shared_card_vouchers(
-        ctx=ctx, card_id=1, tx_ids=[], entry_ids=[1]))
+    error = error_of(sharedcard.manage_shared_card_links(
+        ctx=ctx, card_id=1, action="link", tx_ids=[], entry_ids=[1]))
     assert error["code"] == "forbidden", error
     assert "MCP_SHAREDCARD_WRITES_ENABLED" in error["message"], error
 
@@ -682,8 +683,8 @@ def test_总开关停掉建关联(ctx, monkeypatch):
     """``mcp_proposals_kill_switch`` 是「停掉 MCP 全部写入」的总开关。"""
     monkeypatch.setattr(settings, "mcp_sharedcard_writes_enabled", True)
     monkeypatch.setattr(settings, "mcp_proposals_kill_switch", True)
-    error = error_of(sharedcard.link_shared_card_vouchers(
-        ctx=ctx, card_id=1, tx_ids=[], entry_ids=[1]))
+    error = error_of(sharedcard.manage_shared_card_links(
+        ctx=ctx, card_id=1, action="link", tx_ids=[], entry_ids=[1]))
     assert error["code"] == "forbidden", error
     assert "紧急关闭" in error["message"], error
 
@@ -691,8 +692,8 @@ def test_总开关停掉建关联(ctx, monkeypatch):
 def test_没有分录不成一组(写令牌, monkeypatch):
     """纯流水没有「配对」这回事 —— 核对组必须有凭证那一侧。"""
     monkeypatch.setattr(settings, "mcp_sharedcard_writes_enabled", True)
-    error = error_of(sharedcard.link_shared_card_vouchers(
-        ctx=写令牌, card_id=1, tx_ids=["tx-1"], entry_ids=[]))
+    error = error_of(sharedcard.manage_shared_card_links(
+        ctx=写令牌, card_id=1, action="link", tx_ids=["tx-1"], entry_ids=[]))
     assert error["code"] == "bad_request", error
 
 
@@ -702,12 +703,12 @@ def test_建出来的就是一条真核对组且双向都查得到(
     monkeypatch.setattr(settings, "mcp_sharedcard_writes_enabled", True)
     case = 核对组素材
     card_id = case["card_id"]
-    body = _call(sharedcard.link_shared_card_vouchers, ctx=写令牌, card_id=card_id,
-                 tx_ids=case["bank_ids"], entry_ids=case["entry_ids"])
+    body = _call(sharedcard.manage_shared_card_links, ctx=写令牌, card_id=card_id,
+                 action="link", tx_ids=case["bank_ids"], entry_ids=case["entry_ids"])
     assert body["ok"] is True, body
     assert body["group_id"], body
 
-    links = _call(sharedcard.get_shared_card_voucher_links,
+    links = _call(sharedcard.get_shared_card_links,
                   ctx=写令牌, card_id=card_id, tx_id=case["bank_ids"][0])
     assert links["total"] == 1, links
     link = links["links"][0]
@@ -717,7 +718,7 @@ def test_建出来的就是一条真核对组且双向都查得到(
     _json(client.delete(
         shared + f"/cards/{card_id}/reconciliations/{body['group_id']}",
         headers=auth))
-    assert _call(sharedcard.get_shared_card_voucher_links,
+    assert _call(sharedcard.get_shared_card_links,
                  ctx=写令牌, card_id=card_id,
                  tx_id=case["bank_ids"][0])["total"] == 0
 
@@ -726,8 +727,8 @@ def test_两侧不等没写原因整组被拒(核对组素材, 写令牌, monkey
     """差额容许存在，但不许悄悄存在 —— 校验是插件那一份，MCP 原样转达。"""
     monkeypatch.setattr(settings, "mcp_sharedcard_writes_enabled", True)
     case = 核对组素材
-    error = error_of(sharedcard.link_shared_card_vouchers(
-        ctx=写令牌, card_id=case["card_id"],
+    error = error_of(sharedcard.manage_shared_card_links(
+        ctx=写令牌, card_id=case["card_id"], action="link",
         tx_ids=case["bank_ids"], entry_ids=case["entry_ids"][:1]))
     assert error["code"] == "bad_request", error
     assert "容缺原因" in error["message"], error
@@ -737,8 +738,8 @@ def test_流水不存在时整组不写入(核对组素材, 写令牌, monkeypat
     """来源变了就整组不写 —— 不会有「半组」。"""
     monkeypatch.setattr(settings, "mcp_sharedcard_writes_enabled", True)
     case = 核对组素材
-    error = error_of(sharedcard.link_shared_card_vouchers(
-        ctx=写令牌, card_id=case["card_id"],
+    error = error_of(sharedcard.manage_shared_card_links(
+        ctx=写令牌, card_id=case["card_id"], action="link",
         tx_ids=["tx-不存在"], entry_ids=case["entry_ids"]))
     assert error["code"] == "bad_request", error
     assert "不存在" in error["message"], error
@@ -754,8 +755,8 @@ def test_撤销关联默认关着(ctx, monkeypatch):
     """撤销与建立共用同一个开关 —— 默认关，调用被拒。"""
     monkeypatch.setattr(settings, "mcp_sharedcard_writes_enabled", False)
     monkeypatch.setattr(settings, "mcp_proposals_kill_switch", False)
-    error = error_of(sharedcard.unlink_shared_card_vouchers(
-        ctx=ctx, card_id=1, group_id=1))
+    error = error_of(sharedcard.manage_shared_card_links(
+        ctx=ctx, card_id=1, action="unlink", group_id=1))
     assert error["code"] == "forbidden", error
     assert "MCP_SHAREDCARD_WRITES_ENABLED" in error["message"], error
 
@@ -769,8 +770,8 @@ def test_撤销整组后回到待核对且能按新关系重建(
     group = _json(client.post(shared + f"/cards/{card_id}/reconciliations",
                               headers=auth, json=case["payload"]))
 
-    body = _call(sharedcard.unlink_shared_card_vouchers,
-                 ctx=写令牌, card_id=card_id, group_id=group["id"])
+    body = _call(sharedcard.manage_shared_card_links,
+                 ctx=写令牌, card_id=card_id, action="unlink", group_id=group["id"])
     assert body["ok"] is True, body
     assert body["group_id"] == group["id"], body
     # 组已经没了，之后回查不到它 —— 回执必须把撤掉的内容带回来。
@@ -779,21 +780,21 @@ def test_撤销整组后回到待核对且能按新关系重建(
     assert body["difference"] == "0.00", body
 
     # 关联没了，两边都回到「待核对」。
-    assert _call(sharedcard.get_shared_card_voucher_links,
+    assert _call(sharedcard.get_shared_card_links,
                  ctx=写令牌, card_id=card_id)["total"] == 0
-    ledger = _call(sharedcard.get_shared_card_ledger_line,
-                   ctx=写令牌, card_id=card_id)
-    assert all(row["reconciled"] is False for row in ledger["rows"]), ledger["rows"]
+    ledger = _call(detail.get_fund_line,
+                   ctx=写令牌, card_id=card_id, side="book")
+    assert all(row["reconciled"] is False for row in ledger["book_rows"]), ledger["book_rows"]
     # **凭证一个都没动**：分录还在账上，只是不再属于任何组。
-    assert {row["id"] for row in ledger["rows"]} >= set(case["entry_ids"]), ledger["rows"]
+    assert {row["id"] for row in ledger["book_rows"]} >= set(case["entry_ids"]), ledger["book_rows"]
 
     # 按新关系重建：只连第一对（素材里按金额一一配对，差额为 0）。
-    rebuilt = _call(sharedcard.link_shared_card_vouchers,
-                    ctx=写令牌, card_id=card_id,
+    rebuilt = _call(sharedcard.manage_shared_card_links,
+                    ctx=写令牌, card_id=card_id, action="link",
                     tx_ids=case["bank_ids"][:1], entry_ids=case["entry_ids"][:1])
     assert rebuilt["ok"] is True, rebuilt
     assert rebuilt["group_id"] != group["id"], rebuilt
-    links = _call(sharedcard.get_shared_card_voucher_links,
+    links = _call(sharedcard.get_shared_card_links,
                   ctx=写令牌, card_id=card_id)
     assert links["total"] == 1, links
     assert {row["id"] for row in links["links"][0]["bank"]} == set(case["bank_ids"][:1])
@@ -806,10 +807,10 @@ def test_撤销已撤销的组会被拒(核对组素材, shared, client, auth, �
     card_id = 核对组素材["card_id"]
     group = _json(client.post(shared + f"/cards/{card_id}/reconciliations",
                               headers=auth, json=核对组素材["payload"]))
-    _call(sharedcard.unlink_shared_card_vouchers,
-          ctx=写令牌, card_id=card_id, group_id=group["id"])
-    error = error_of(sharedcard.unlink_shared_card_vouchers(
-        ctx=写令牌, card_id=card_id, group_id=group["id"]))
+    _call(sharedcard.manage_shared_card_links,
+          ctx=写令牌, card_id=card_id, action="unlink", group_id=group["id"])
+    error = error_of(sharedcard.manage_shared_card_links(
+        ctx=写令牌, card_id=card_id, action="unlink", group_id=group["id"]))
     assert error["code"] == "bad_request", error
     assert "已撤销" in error["message"], error
 
@@ -835,8 +836,8 @@ def test_MCP支持收入与支出同组按净额抵平(
                  if any(s["row_id"] == tx_in_row["id"] for s in t["sources"]))
     entry = next(e for e in workspace["entries"] if e["voucher_id"] == voucher.id)
 
-    created = _call(sharedcard.link_shared_card_vouchers,
-                    ctx=写令牌, card_id=card_id,
+    created = _call(sharedcard.manage_shared_card_links,
+                    ctx=写令牌, card_id=card_id, action="link",
                     tx_ids=[tx_out["id"], tx_in["id"]],
                     entry_ids=[entry["id"]])
     assert created["ok"] is True, created
@@ -845,7 +846,7 @@ def test_MCP支持收入与支出同组按净额抵平(
     assert created["voucher_amount"] == "2379.00", created
     assert created["difference"] == "0.00", created
 
-    links = _call(sharedcard.get_shared_card_voucher_links,
+    links = _call(sharedcard.get_shared_card_links,
                   ctx=写令牌, card_id=card_id, tx_id=tx_in["id"])
     assert links["total"] == 1
     assert links["links"][0]["direction"] == "MIXED"
@@ -866,20 +867,20 @@ def test_MCP支持无银行流水的账面侧容缺核对与后续补流水(
                cr=[("2202", Decimal("4401"), "预记收款2")])
 
     # 尚无任何对账单时，也能先读账面线并建账面侧容缺组
-    ledger = _call(sharedcard.get_shared_card_ledger_line, ctx=写令牌, card_id=card_id)
+    ledger = _call(detail.get_fund_line, ctx=写令牌, card_id=card_id, side="book")
     assert ledger["bank_available"] is False
-    e1 = next(r for r in ledger["rows"] if r["voucher_id"] == v1.id)
-    e2 = next(r for r in ledger["rows"] if r["voucher_id"] == v2.id)
+    e1 = next(r for r in ledger["book_rows"] if r["voucher_id"] == v1.id)
+    e2 = next(r for r in ledger["book_rows"] if r["voucher_id"] == v2.id)
 
     # 未写原因被拒
-    err = error_of(sharedcard.link_shared_card_vouchers(
-        ctx=写令牌, card_id=card_id, tx_ids=[], entry_ids=[e1["id"], e2["id"]]))
+    err = error_of(sharedcard.manage_shared_card_links(
+        ctx=写令牌, card_id=card_id, action="link", tx_ids=[], entry_ids=[e1["id"], e2["id"]]))
     assert err["code"] == "bad_request", err
     assert "容缺原因" in err["message"], err
 
     # 写明原因后成组
-    created = _call(sharedcard.link_shared_card_vouchers,
-                    ctx=写令牌, card_id=card_id,
+    created = _call(sharedcard.manage_shared_card_links,
+                    ctx=写令牌, card_id=card_id, action="link",
                     tx_ids=[], entry_ids=[e1["id"], e2["id"]],
                     note="尚未导入银行对账单，先将两笔收款凭证归入同组")
     assert created["ok"] is True, created
@@ -891,7 +892,7 @@ def test_MCP支持无银行流水的账面侧容缺核对与后续补流水(
     assert set(created["entry_ids"]) == {e1["id"], e2["id"]}
 
     # 无对账单状态下也能回查到这条纯账面容缺关联，且不计入 offset_links
-    links = _call(sharedcard.get_shared_card_voucher_links, ctx=写令牌, card_id=card_id)
+    links = _call(sharedcard.get_shared_card_links, ctx=写令牌, card_id=card_id)
     assert links["bank_available"] is False
     assert links["total"] == 1
     assert links["counts"]["offset_links"] == 0
@@ -905,8 +906,8 @@ def test_MCP支持无银行流水的账面侧容缺核对与后续补流水(
     tx_in = next(t for t in ws["transactions"]
                  if any(s["row_id"] == tx_in_row["id"] for s in t["sources"]))
 
-    topped = _call(sharedcard.link_shared_card_vouchers,
-                   ctx=写令牌, card_id=card_id,
+    topped = _call(sharedcard.manage_shared_card_links,
+                   ctx=写令牌, card_id=card_id, action="link",
                    tx_ids=[tx_in["id"]], entry_ids=[e1["id"], e2["id"]],
                    group_id=created["group_id"])
     assert topped["ok"] is True, topped
@@ -929,24 +930,24 @@ def test_MCP支持合并多个容缺组为更大的容缺组并继续补流水(
     v2 = maker("2026-08-15", dr=[(cash_code, Decimal("5401"), "拆组2")],
                cr=[("2202", Decimal("5401"), "拆组2")])
 
-    ledger = _call(sharedcard.get_shared_card_ledger_line, ctx=写令牌, card_id=card_id)
-    e1 = next(r for r in ledger["rows"] if r["voucher_id"] == v1.id)
-    e2 = next(r for r in ledger["rows"] if r["voucher_id"] == v2.id)
+    ledger = _call(detail.get_fund_line, ctx=写令牌, card_id=card_id, side="book")
+    e1 = next(r for r in ledger["book_rows"] if r["voucher_id"] == v1.id)
+    e2 = next(r for r in ledger["book_rows"] if r["voucher_id"] == v2.id)
 
-    g1 = _call(sharedcard.link_shared_card_vouchers, ctx=写令牌, card_id=card_id,
-               tx_ids=[], entry_ids=[e1["id"]], note="原因A")
-    g2 = _call(sharedcard.link_shared_card_vouchers, ctx=写令牌, card_id=card_id,
-               tx_ids=[], entry_ids=[e2["id"]], note="原因B")
+    g1 = _call(sharedcard.manage_shared_card_links, ctx=写令牌, card_id=card_id,
+               action="link", tx_ids=[], entry_ids=[e1["id"]], note="原因A")
+    g2 = _call(sharedcard.manage_shared_card_links, ctx=写令牌, card_id=card_id,
+               action="link", tx_ids=[], entry_ids=[e2["id"]], note="原因B")
 
     # 不能同时传 group_id 与 merge_group_ids
-    conflict_err = error_of(sharedcard.link_shared_card_vouchers(
-        ctx=写令牌, card_id=card_id, tx_ids=[], entry_ids=[],
+    conflict_err = error_of(sharedcard.manage_shared_card_links(
+        ctx=写令牌, card_id=card_id, action="link", tx_ids=[], entry_ids=[],
         group_id=g1["group_id"], merge_group_ids=[g1["group_id"], g2["group_id"]]))
     assert conflict_err["code"] == "bad_request", conflict_err
 
     # 合并两个容缺组（不传 note -> 自动沿用原因A；原因B），合并后仍为容缺组（-7401.00）
-    merged = _call(sharedcard.link_shared_card_vouchers,
-                   ctx=写令牌, card_id=card_id,
+    merged = _call(sharedcard.manage_shared_card_links,
+                   ctx=写令牌, card_id=card_id, action="link",
                    tx_ids=[], entry_ids=[],
                    merge_group_ids=[g1["group_id"], g2["group_id"]])
     assert merged["ok"] is True, merged
@@ -958,7 +959,7 @@ def test_MCP支持合并多个容缺组为更大的容缺组并继续补流水(
     assert "原因A" in merged["note"] and "原因B" in merged["note"]
 
     # 回查只有合并后的这 1 组生效
-    links = _call(sharedcard.get_shared_card_voucher_links, ctx=写令牌, card_id=card_id)
+    links = _call(sharedcard.get_shared_card_links, ctx=写令牌, card_id=card_id)
     assert links["total"] == 1
     assert links["links"][0]["id"] == merged["group_id"]
 
@@ -970,8 +971,8 @@ def test_MCP支持合并多个容缺组为更大的容缺组并继续补流水(
     tx_in = next(t for t in ws["transactions"]
                  if any(s["row_id"] == tx_in_row["id"] for s in t["sources"]))
 
-    settled = _call(sharedcard.link_shared_card_vouchers,
-                    ctx=写令牌, card_id=card_id,
+    settled = _call(sharedcard.manage_shared_card_links,
+                    ctx=写令牌, card_id=card_id, action="link",
                     tx_ids=[tx_in["id"]], entry_ids=[],
                     group_id=merged["group_id"])
     assert settled["ok"] is True, settled
@@ -979,8 +980,8 @@ def test_MCP支持合并多个容缺组为更大的容缺组并继续补流水(
     assert settled["bank_ids"] == [tx_in["id"]]
 
 
-def test_共享卡账面线支持periods_mode过滤空期间(shared, ctx, monkeypatch):
-    """get_shared_card_ledger_line 与 get_account_ledger_line 对齐：默认 nonempty（保留有发生额或不完整期），支持 full / none。"""
+def test_共享卡账面线默认自动过滤无发生额的完整空期间(shared, ctx, monkeypatch):
+    """默认即最优解：共享卡账面侧自动仅保留有发生额或不完整期间，不暴露 periods_mode 旋钮。"""
     payload = {
         "card": {"id": 1, "name": "共享卡"},
         "members": [],
@@ -1001,17 +1002,5 @@ def test_共享卡账面线支持periods_mode过滤空期间(shared, ctx, monkey
     }
     monkeypatch.setattr(service, "ledger_line", lambda *a, **kw: payload)
 
-    auto_res = _call(sharedcard.get_shared_card_ledger_line, ctx=ctx, card_id=1)
-    assert auto_res["periods_mode"] == "nonempty"
-    assert auto_res["periods_total"] == 3
-    assert [p["month"] for p in auto_res["periods"]] == ["2026-01", "2026-03"]
-
-    full_res = _call(sharedcard.get_shared_card_ledger_line, ctx=ctx, card_id=1, periods_mode="full")
-    assert full_res["periods_mode"] == "full"
-    assert "periods_total" not in full_res
-    assert len(full_res["periods"]) == 3
-
-    none_res = _call(sharedcard.get_shared_card_ledger_line, ctx=ctx, card_id=1, periods_mode="none")
-    assert none_res["periods_mode"] == "none"
-    assert none_res["periods"] == []
-    assert none_res["periods_total"] == 3
+    auto_res = _call(detail.get_fund_line, ctx=ctx, card_id=1, side="book")
+    assert [p["month"] for p in auto_res["book_periods"]] == ["2026-01", "2026-03"]

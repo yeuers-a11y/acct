@@ -145,14 +145,13 @@ def test_match_only分录带matched_tokens(db, book, admin_user, make_voucher, p
 
 @pytest.mark.parametrize("tool,key", [
     ("list_books", "items[]"),
-    ("list_periods", "items[]"),
+    ("get_book_overview", "periods[]"),
+    ("get_book_overview", "fund_sources[]"),
     ("find_subjects", "items[]"),
     ("search_vouchers", "items[]"),
     ("ledger_balance", "rows[]"),
-    ("monthly_detail", "rows[]"),
-    ("list_fund_sources", "sources[]"),
+    ("query_ledger_detail", "rows[]"),
     ("get_fund_line", "rows[]"),
-    ("get_account_ledger_line", "rows[]"),
 ])
 def test_工具说明写了出参数组键名(tool, key):
     """出参的数组键名必须写在说明里 —— agent 没有别的办法知道它叫什么。"""
@@ -164,26 +163,24 @@ def test_工具说明写了出参数组键名(tool, key):
 def test_每个查询工具都说了自己的数组键名():
     """清单级把关：出参里只要有一个数组，说明里就得点出它的键名。"""
     from app.mcp.schemas import (
+        BookOverviewResult,
         FindSubjectsResult,
-        FundLineResult,
-        FundSourceListResult,
-        GlobalSearchResult,
         LedgerBalanceResult,
+        LedgerDetailResult,
         ListBooksResult,
-        ListPeriodsResult,
-        MonthlyDetailResult,
         SearchVouchersResult,
+        UnifiedFundLineResult,
     )
     from tests.mcp_helpers import tool_fn
     pairs = [
         ("list_books", ListBooksResult, "items"),
-        ("list_periods", ListPeriodsResult, "items"),
+        ("get_book_overview", BookOverviewResult, "periods"),
+        ("get_book_overview", BookOverviewResult, "fund_sources"),
         ("find_subjects", FindSubjectsResult, "items"),
         ("search_vouchers", SearchVouchersResult, "items"),
         ("ledger_balance", LedgerBalanceResult, "rows"),
-        ("monthly_detail", MonthlyDetailResult, "rows"),
-        ("list_fund_sources", FundSourceListResult, "sources"),
-        ("get_fund_line", FundLineResult, "rows"),
+        ("query_ledger_detail", LedgerDetailResult, "rows"),
+        ("get_fund_line", UnifiedFundLineResult, "rows"),
     ]
     for name, model, key in pairs:
         doc = (tool_fn(name).__doc__ or "")

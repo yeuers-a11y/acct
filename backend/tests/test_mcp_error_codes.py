@@ -14,7 +14,7 @@ import uuid
 import pytest
 
 from app.models import Book, UserBook
-from app.mcp.tools import analysis, detail
+from app.mcp.tools import analysis, balance, ledger_detail
 from tests.mcp_helpers import error_of, make_ctx, make_principal
 
 
@@ -40,11 +40,11 @@ def test_没有会计期间的账套统一报not_found(db, admin_user, ctx):
     book = _book_without_periods(db, admin_user)
 
     calls = (
-        ("ledger_balance", detail.ledger_balance, {"book_id": book.id}),
-        ("monthly_detail", detail.monthly_detail,
-         {"book_id": book.id, "subject_ids": [1]}),
-        ("get_account_ledger_line", detail.get_account_ledger_line,
-         {"book_id": book.id, "subject_code": "1002"}),
+        ("ledger_balance", balance.ledger_balance, {"book": book.id}),
+        ("query_ledger_detail", ledger_detail.query_ledger_detail,
+         {"book": book.id, "subject_ids": [1]}),
+        ("query_ledger_detail", ledger_detail.query_ledger_detail,
+         {"book": book.id, "subject_code": "1002"}),
     )
     messages = set()
     for name, fn, kwargs in calls:
@@ -68,7 +68,7 @@ def test_收支趋势在同类情形下也是同一个码(db, admin_user, ctx):
     ensure_book_year(db, book, 2026)
     db.commit()
 
-    result = analysis.income_expense_trend(ctx=ctx, book_id=book.id, year=2026)
+    result = analysis.income_expense_trend(ctx=ctx, book=book.id, year=2026)
     error = error_of(result)
     assert error["code"] == "not_found", error
     assert "还没有会计期间" in error["message"], error

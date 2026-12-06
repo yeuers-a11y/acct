@@ -35,22 +35,24 @@ _SAME = object()
 #: 允许记进审计的关键入参。**白名单**，不是黑名单 ——
 #: 白名单之外的键一律不记，将来给工具加参数时不会顺手把内容带进审计。
 AUDITABLE_ARGS = (
-    "book_id", "book_ids", "book_keyword", "year", "years", "all_years",
-    "period_code", "period_id",
+    "book", "books", "book_id", "book_ids", "book_keyword", "year", "years", "all_years",
+    "period", "from_period", "period_code", "period_id",
     "from_period_code", "to_period_code", "date_from", "date_to",
-    "from_date", "to_date", "subject_id", "subject_ids", "exact_code",
-    "code_prefix", "code_prefixes", "keyword", "subject_keyword",
+    "from_date", "to_date", "subject_id", "subject_ids", "subject_code", "exact_code",
+    "code_prefix", "code_prefixes", "path_prefix", "parent_code", "max_level",
+    "only_leaf", "active_only", "brief", "include", "side", "source", "source_id",
+    "keyword", "subject_keyword",
     "any_keyword", "query", "amount", "min_amount", "max_amount",
     "match_abs_amount", "scopes", "include_archived", "include_balance",
-    "status", "row_status",
-    "exclude_carry_forward", "group_by",
+    "status", "row_status", "reconciled",
+    "exclude_carry_forward", "group_by", "group_by_period",
     "group_scope", "entries_filter", "include_entries", "include_counterparty",
-    "direction", "voucher_ids", "sort", "format", "fields",
-    "granularity", "categories", "template_code", "template_id",
-    "allow_degraded", "page", "page_size", "limit", "as_of",
-    "lookback_months", "subject_scope", "source_id", "proposal_id",
+    "direction", "voucher_ids", "sort", "order", "fields",
+    "granularity", "categories", "category", "template_code", "template_id",
+    "allow_degraded", "page", "page_size", "limit", "offset", "as_of",
+    "lookback_months", "subject_scope", "proposal_id",
     "card_id", "month", "tx_id", "tx_ids", "voucher_id", "voucher_no",
-    "entry_ids", "group_id",
+    "entry_ids", "group_id", "action", "artifact_id", "field",
 )
 
 #: 入参值的最大长度。超长的一律截断 —— 入参是外部 agent 给的，
@@ -62,20 +64,19 @@ MAX_VALUE_LEN = 120
 #: （业务动作本身另有 ``MCP_PROPOSE`` / ``MCP_EXECUTE`` 两条，
 #: 与提案行同一个事务）。
 WRITE_TOOLS = frozenset({
-    "propose_voucher_changes", "propose_accounting_changes",
-    "modify_report", "link_shared_card_vouchers", "unlink_shared_card_vouchers",
+    "propose_voucher_changes",
+    "propose_accounting_changes",
+    "modify_report",
+    "manage_shared_card_links",
     "update_book_notes",
 })
 
 #: 写类工具的审计 action。
-#:
-#: **不都叫 ``mcp.propose``。** 报表改动是**当场改完了**（直接落库、不需要
-#: 二次审批），把它记成「propose」就是说它只是个提议 —— 与事实不符，
-#: 而这条审计正是事后查「谁让 AI 动过账」时唯一的线索。
 _WRITE_ACTION = {
     "propose_voucher_changes": "mcp.propose",
     "propose_accounting_changes": "mcp.propose",
     "modify_report": "mcp.write",
+    "manage_shared_card_links": "mcp.write",
     "link_shared_card_vouchers": "mcp.write",
     "unlink_shared_card_vouchers": "mcp.write",
     "update_book_notes": "mcp.write",

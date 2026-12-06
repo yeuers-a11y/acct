@@ -21,7 +21,7 @@ from starlette.requests import Request
 
 from app.mcp.asgi import PRINCIPAL_KEY
 from app.mcp.auth import McpPrincipal
-from app.mcp.tools import detail, sharedcard
+from app.mcp.tools import books, fund_line as detail, sharedcard
 from app.models import Subject
 
 CARD = {"id": 7, "name": "工行卡", "bank_name": "工行", "account_no": "6222",
@@ -41,7 +41,12 @@ def _ctx(principal: McpPrincipal) -> Context:
 
 
 def _call(fn, **kwargs):
-    result = fn(**kwargs)
+    from tests.mcp_helpers import _normalize_call_args
+    ctx_val = kwargs.pop("ctx", None)
+    call_args = _normalize_call_args(fn.__name__, fn, kwargs)
+    if ctx_val is not None:
+        call_args["ctx"] = ctx_val
+    result = fn(**call_args)
     if isinstance(result, CallToolResult):
         from tests.mcp_helpers import error_of
 
@@ -130,12 +135,11 @@ def test_科目在共享卡上时资金线改成整张卡(ctx, db, book, account
     out = _call(detail.get_fund_line, ctx=ctx,
                 source_id=f"account:{book.id}:{account.id}")
 
-    assert out["source_kind"] == "SHARED_CARD"
+    assert out["kind"] == "SHARED_CARD"
     assert out["source_id"] == "shared_card:7"
-    assert out["source_name"] == "工行卡"
-    # 改道必须说出来，否则 agent 以为自己查的只是那一本账。
+    assert out["name"] == "工行卡"
     assert "共享卡「工行卡」" in out["notes"][0]
-    assert "get_shared_card_ledger_line" in out["notes"][0]
+    assert "side='both'" in out["notes"][0]
 
 
 def test_改道时传的日期范围要说没用上(ctx, db, book, account, monkeypatch):
@@ -181,7 +185,7 @@ def test_科目不在卡上时照旧查单科目(ctx, db, book, account, monkeyp
     out = _call(detail.get_fund_line, ctx=ctx,
                 source_id=f"account:{book.id}:{account.id}")
 
-    assert out["source_kind"] == "ACCOUNT"
+    assert out["kind"] == "ACCOUNT"
     assert out["source_id"] == f"account:{book.id}:{account.id}"
 
 
@@ -196,19 +200,17 @@ def test_共享卡不可用时退回单科目口径(ctx, db, book, account, monk
     out = _call(detail.get_fund_line, ctx=ctx,
                 source_id=f"account:{book.id}:{account.id}")
 
-    assert out["source_kind"] == "ACCOUNT"
+    assert out["kind"] == "ACCOUNT"
 
 
 def test_共享卡的has_statement由卡列表给出(ctx, db, book, account, monkeypatch):
-    """共享卡的对账单状态**不是 null**：卡列表每张卡带 summary
-    （最近一份对账单），agent 不用逐卡补查。"""
     summary = {"statement_id": 3, "period_start": "2026-07-01",
                "period_end": "2026-07-31", "row_count": 12,
                "assigned": 12, "pending": 0}
     _patch(monkeypatch, book.id, cards=[_card(book.id, summary=summary)])
 
-    out = _call(detail.list_fund_sources, ctx=ctx, book_id=book.id)
-    card = next(item for item in out["sources"] if item["kind"] == "SHARED_CARD")
+    out = _call(books.get_book_overview, ctx=ctx, book=book.id, include=["fund_sources"])
+    card = next(item for item in out["fund_sources"] if item["kind"] == "SHARED_CARD")
     assert card["has_statement"] is True
     assert card["statement_note"] == "已导入对账单"
 
@@ -216,8 +218,8 @@ def test_共享卡的has_statement由卡列表给出(ctx, db, book, account, mon
 def test_共享卡没有对账单时说未导入(ctx, db, book, account, monkeypatch):
     _patch(monkeypatch, book.id, cards=[_card(book.id)])
 
-    out = _call(detail.list_fund_sources, ctx=ctx, book_id=book.id)
-    card = next(item for item in out["sources"] if item["kind"] == "SHARED_CARD")
+    out = _call(books.get_book_overview, ctx=ctx, book=book.id, include=["fund_sources"])
+    card = next(item for item in out["fund_sources"] if item["kind"] == "SHARED_CARD")
     assert card["has_statement"] is False
     assert card["statement_note"] == "未导入对账单"
 
@@ -225,8 +227,8 @@ def test_共享卡没有对账单时说未导入(ctx, db, book, account, monkeyp
 def test_资金源清单不再单列卡成员的科目(ctx, db, book, account, monkeypatch):
     _patch(monkeypatch, book.id)
 
-    out = _call(detail.list_fund_sources, ctx=ctx, book_id=book.id)
-    sources = out["sources"]
+    out = _call(books.get_book_overview, ctx=ctx, book=book.id, include=["fund_sources"])
+    sources = out["fund_sources"]
 
     ids = {item["id"] for item in sources}
     assert f"account:{book.id}:{account.id}" not in ids

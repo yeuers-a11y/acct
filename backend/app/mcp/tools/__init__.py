@@ -1,20 +1,72 @@
-"""MCP 工具集。
+"""MCP v2 工具包：按业务领域拆分的 12 个精炼模块（共 20 个工具：15 只读 + 5 写入）。
 
-本包显式导出三个基础模块，按业务语义切；共享卡与提案模块由服务端直接导入：
-
-* ``navigation`` —— 账套、期间、科目、上下文（**去哪儿看**）
-* ``detail`` —— 凭证明细、科目余额、资金卡清单与银行资金线（**看到了什么**）
-* ``analysis`` —— 收支趋势、内置报表（**算出了什么**）
-
-分开的理由不是行数好看，而是它们**动的库不一样**：导航类几乎不查业务表，
-明细类要碰凭证与分录，分析类要跑账簿引擎与报表求值器。放在一个文件里
-会让「哪些工具会跑聚合」这件事看不出来。
-
-三个基础模块各自导出 ``register(server)``；共享卡和提案模块由
-``app/mcp/server.py`` 直接导入注册。
+模块划分：
+* ``search``        —— ``global_search``（跨账套全库寻踪）
+* ``books``         —— ``list_books`` / ``get_book_overview`` / ``update_book_notes``
+* ``subjects``      —— ``find_subjects``
+* ``vouchers``      —— ``search_vouchers``
+* ``balance``       —— ``ledger_balance``
+* ``ledger_detail`` —— ``query_ledger_detail``（单科目流水账 + 科目前缀月明细二合一）
+* ``fund_line``     —— ``get_fund_line``（银行侧 + 账面侧 + 双方对账统一入口）
+* ``sharedcard``    —— ``get_shared_card_links`` / ``manage_shared_card_links``
+* ``analysis``      —— ``income_expense_trend`` / ``render_report``
+* ``reports``       —— ``get_report_design`` / ``modify_report``
+* ``proposals``     —— ``propose_voucher_changes`` / ``propose_accounting_changes`` / ``get_change_proposal``
+* ``infra``         —— ``read_artifact`` / ``batch_query``
 """
 from __future__ import annotations
 
-from app.mcp.tools import analysis, detail, navigation
+from app.mcp.tools import (
+    analysis,
+    balance,
+    books,
+    fund_line,
+    infra,
+    ledger_detail,
+    proposals,
+    reports,
+    search,
+    sharedcard,
+    subjects,
+    vouchers,
+)
 
-__all__ = ["analysis", "detail", "navigation"]
+#: 全部工具模块（按“寻踪 → 账套/科目 → 凭证/余额/明细 → 资金/对账 → 分析/报表 → 提案 → 基础设施”顺序注册）。
+TOOL_MODULES = (
+    search,
+    books,
+    subjects,
+    vouchers,
+    balance,
+    ledger_detail,
+    fund_line,
+    sharedcard,
+    analysis,
+    reports,
+    proposals,
+    infra,
+)
+
+
+def register_all(server) -> None:
+    """将全部 MCP 工具模块注册到服务实例。"""
+    for mod in TOOL_MODULES:
+        mod.register(server)
+
+
+__all__ = [
+    "TOOL_MODULES",
+    "analysis",
+    "balance",
+    "books",
+    "fund_line",
+    "infra",
+    "ledger_detail",
+    "proposals",
+    "register_all",
+    "reports",
+    "search",
+    "sharedcard",
+    "subjects",
+    "vouchers",
+]

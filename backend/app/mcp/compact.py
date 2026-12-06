@@ -724,12 +724,18 @@ def _build_truncated_footer(
         ]
         summary = ", ".join(cut_parts) if cut_parts else "response spilled to artifact"
         meta_bits: list[str] = []
+        aid = artifact.get("artifact_id") or str(artifact["url"]).rstrip("/").rsplit("/", 1)[-1]
+        if aid:
+            meta_bits.append(f"artifact_id={aid}")
         if artifact.get("expires_at"):
             meta_bits.append(f"expires_at={artifact['expires_at']}")
         if artifact.get("bytes") is not None:
             meta_bits.append(f"bytes={artifact['bytes']}")
         meta_suffix = f" ({', '.join(meta_bits)})" if meta_bits else ""
-        tail = f"[truncated] {summary}; full data: {artifact['url']}{meta_suffix}"
+        tail = (
+            f"[truncated] {summary}; full data: {artifact['url']}{meta_suffix}"
+            f"; call read_artifact(artifact_id=\"{aid}\") to inspect remaining rows"
+        )
         if isinstance(paging, dict) and paging.get("has_more") is True:
             page_num = int(paging.get("page") or payload.get("page") or 1)
             tail += f"; has_more=true (request page={page_num + 1} for next page)"
@@ -786,6 +792,31 @@ def _render_error(payload: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _render_batch_query(payload: dict[str, Any]) -> str:
+    """将 ``batch_query`` 的多子调用结果渲染为可读分段块，避免摘要被二次表格转义。"""
+    header = (
+        f"caliber=batch_query | total={payload.get('total', 0)} "
+        f"| succeeded={payload.get('succeeded', 0)} | failed={payload.get('failed', 0)}"
+    )
+    sections = [header]
+    notes = [str(n).strip() for n in (payload.get("notes") or []) if str(n).strip()]
+    if notes:
+        sections.append("notes: " + " ; ".join(notes))
+    for item in payload.get("results") or []:
+        if not isinstance(item, dict):
+            continue
+        cid = item.get("id", "")
+        tool_name = item.get("tool", "")
+        if item.get("ok"):
+            body = str(item.get("summary") or "").strip()
+            sections.append(f"=== [{cid}] {tool_name} (OK) ===\n{body}")
+        else:
+            ecode = item.get("error_code") or "error"
+            emsg = str(item.get("error_message") or item.get("summary") or "").strip()
+            sections.append(f"=== [{cid}] {tool_name} (ERROR: {ecode}) ===\n{emsg}")
+    return "\n\n".join(sections)
+
+
 def render_compact(payload: dict[str, Any]) -> str:
     """将任意 MCP 工具出参 dict 无损渲染为高可读性紧凑文本。"""
     if not isinstance(payload, dict):
@@ -793,6 +824,9 @@ def render_compact(payload: dict[str, Any]) -> str:
 
     if payload.get("caliber") == "error" or payload.get("error"):
         return _render_error(payload)
+
+    if payload.get("caliber") == "batch_query" and isinstance(payload.get("results"), list):
+        return _render_batch_query(payload)
 
     caliber = str(payload.get("caliber") or "")
 

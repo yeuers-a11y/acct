@@ -154,7 +154,7 @@ def test_科目编码被客户端转成数字也能精确查科目(client, propo
 
 def test_科目编码前缀被转成数字也能按月取数(client, proposal_token, book):
     """``code_prefix="1002"`` 同样会被转成数字；它不该把整次取数打成类型错。"""
-    status, payload = call_tool(client, proposal_token, "monthly_detail", {
+    status, payload = call_tool(client, proposal_token, "query_ledger_detail", {
         "book_id": book.id, "period_code": "2026-03", "code_prefix": 1002})
     assert status == 200, status
     assert payload.get("error") is None, payload

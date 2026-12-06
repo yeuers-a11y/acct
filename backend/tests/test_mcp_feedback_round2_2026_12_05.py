@@ -162,9 +162,9 @@ def test_资金卡清单给对账单覆盖率(db, book, principal):
     """银行侧能查的范围就这么多 —— 不给这个数，只能逐个 has_statement 去数。"""
     account = _account(db, book)
     _statement(db, book, account)
-    out = call_tool("list_fund_sources", principal, book_id=book.id)
-    coverage = out["statement_coverage"]
-    assert coverage["total"] == len(out["sources"])
+    out = call_tool("get_book_overview", principal, book=book.id, include=["fund_sources"])
+    coverage = out["fund_coverage"]
+    assert coverage["total"] == len(out["fund_sources"])
     assert coverage["with_statement"] == 1
     assert coverage["without_statement"] == coverage["total"] - 1
     assert coverage["ordinary_accounts"] + coverage["shared_cards"] == coverage["total"]
@@ -236,57 +236,44 @@ def test_余额行给科目编码别名(db, book, make_voucher, principal):
 # --------------------------------------------------------------------- 5. 账套清单
 
 
-def test_账套清单摘要模式体积更小(db, book, principal):
-    """25 本账的全量清单会被截断 —— 摘要模式先给「有哪些账、在记哪一年」。"""
+def test_账套清单超阈值自动摘要体积更小(db, book, principal, monkeypatch):
+    """默认即最优解：账套数超阈值时 list_books 自动折叠历史逐年明细，不暴露 brief 旋钮。"""
+    from app.mcp.tools import books as mcp_books
+
     full = call_tool("list_books", principal)
-    brief = call_tool("list_books", principal, brief=True)
+    monkeypatch.setattr(mcp_books, "_AUTO_BRIEF_THRESHOLD", 0)
+    brief = call_tool("list_books", principal)
 
     assert len(brief["items"]) == len(full["items"])
     item = brief["items"][0]
-    assert item["years"] == [], "摘要模式不带逐年进度"
+    assert item["years"] == [], "自动摘要模式不带逐年进度"
     assert item["init"] is None
     assert item["current_year"] is not None
     assert item["year_count"] >= 1
-    assert len(str(brief)) < len(str(full)), "摘要模式必须更小"
+    assert len(str(brief)) < len(str(full)), "自动摘要模式必须更小"
 
 
-# --------------------------------------------------------------------- 6. 紧凑表
+# --------------------------------------------------------------------- 6. 资金线全量与默认紧凑传输
 
 
-def test_资金线紧凑表给出全量明细(db, book, principal):
-    """明细多时靠 15 分钟就失效的临时链接没法给下游程序消费 —— 紧凑表可以。"""
+def test_资金线默认给出全量明细并拒绝废弃format旋钮(db, book, principal):
+    """默认即最优解：直接返回完整结构化 rows，传输层自动紧凑编码，不再暴露 format/fields 旋钮。"""
+    from app.mcp.compact import render_compact
+
     account = _account(db, book)
     _statement(db, book, account)
     out = call_tool("get_fund_line", principal,
-                    source_id=f"account:{book.id}:{account.id}", month="2026-07",
-                    format="tsv")
-    assert rows_of(out) == [], "tsv 模式下行数据在 table 里"
-    lines = str(out["table"]).split("\n")
-    assert lines[0].split("\t") == ["tx_date", "direction", "amount", "balance",
-                                    "summary", "counterparty_name", "status"]
-    assert len(lines) == 3, f"表头 + 两行流水：{lines}"
+                    source=f"account:{book.id}:{account.id}", period="2026-07")
+    assert len(rows_of(out)) == 2
     assert out["total"] == 2
-    assert any("tsv" in note for note in out["notes"]), out["notes"]
+    compact = render_compact(out)
+    assert "tx_date" in compact and "amount" in compact
 
-
-def test_资金线紧凑表可裁剪列(db, book, principal):
-    account = _account(db, book)
-    _statement(db, book, account)
-    out = call_tool("get_fund_line", principal,
-                    source_id=f"account:{book.id}:{account.id}", month="2026-07",
-                    format="tsv", fields=["tx_date", "amount"])
-    header = str(out["table"]).split("\n")[0].split("\t")
-    assert header == ["tx_date", "amount"]
-
-
-def test_资金线紧凑表拒绝不认识的列(db, book, principal):
-    account = _account(db, book)
-    _statement(db, book, account)
-    failure = call_tool_expect_error(
-        "get_fund_line", principal,
-        source_id=f"account:{book.id}:{account.id}", month="2026-07",
-        format="tsv", fields=["不存在的列"])
-    assert failure.code == "bad_request"
+    for bad_kw in ({"format": "tsv"}, {"fields": ["tx_date", "amount"]}):
+        failure = call_tool_expect_error(
+            "get_fund_line", principal,
+            source=f"account:{book.id}:{account.id}", period="2026-07", **bad_kw)
+        assert failure.code == "bad_request"
 
 
 # --------------------------------------------------------------------- 7. 报表校验

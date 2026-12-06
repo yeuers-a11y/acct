@@ -199,12 +199,12 @@ def test_带账套id的读工具也放行(client, auth, admin_user, db, book):
     ``list_books`` 用例照样全绿，而领导一查期间就是 403。
     """
     body = _issue_query_key(client, auth)
-    status, payload = call_tool(client, body["token"], "list_periods",
-                                {"book_id": book.id})
+    status, payload = call_tool(client, body["token"], "get_book_overview",
+                                {"book": book.id, "include": ["periods"]})
     assert status == 200, payload
     assert payload.get("error") is None, payload
-    assert payload["book_id"] == book.id, payload
-    assert payload["total"] >= 1, payload
+    assert payload["book"]["id"] == book.id, payload
+    assert len(payload["periods"]) >= 1, payload
 
 
 def test_账套概览里的角色是VIEWER不是空串(client, auth, admin_user, db, book):
@@ -215,7 +215,7 @@ def test_账套概览里的角色是VIEWER不是空串(client, auth, admin_user,
     会跟用户说「这本账你没权限」。
     """
     body = _issue_query_key(client, auth)
-    status, payload = call_tool(client, body["token"], "accounting_context",
+    status, payload = call_tool(client, body["token"], "get_book_overview",
                                 {"book_id": book.id})
     assert status == 200, payload
     assert payload["book"]["role"] == "VIEWER", payload["book"]
@@ -362,8 +362,8 @@ def test_共享卡关联也写不进去(client, auth, admin_user, db, book, monk
     monkeypatch.setattr(settings, "mcp_sharedcard_writes_enabled", True)
 
     body = _issue_query_key(client, auth)
-    status, payload = call_tool(client, body["token"], "link_shared_card_vouchers", {
-        "card_id": 1, "tx_ids": ["t1"], "entry_ids": [1],
+    status, payload = call_tool(client, body["token"], "manage_shared_card_links", {
+        "card_id": 1, "action": "link", "tx_ids": ["t1"], "entry_ids": [1],
     })
     assert status == 200, payload
     error = payload.get("error") or {}

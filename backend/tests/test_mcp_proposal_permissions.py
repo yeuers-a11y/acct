@@ -37,10 +37,10 @@ def test_轮换继承且宽限期旧密钥不能提案(client, plain_user, plain
     assert rotated.status_code == 200, rotated.text
     assert rotated.json()["can_propose_changes"] is True, "轮换没有继承提案能力"
 
-    status, payload = call_tool(client, body["token"], "list_periods",
-                                {"book_id": book.id})
+    status, payload = call_tool(client, body["token"], "get_book_overview",
+                                {"book": book.id, "include": ["periods"]})
     assert status == 200, status
-    assert payload.get("caliber") == "period", payload
+    assert payload.get("caliber") == "book_overview", payload
 
     status, payload = call_tool(client, body["token"], "propose_voucher_changes", {
         "book_id": book.id, "period_code": "2026-03",

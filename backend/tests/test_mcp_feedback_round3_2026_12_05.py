@@ -116,12 +116,12 @@ def test_期间清单给出还没进账的来源与对账单覆盖(db, book, pri
     _statement_with_row(db, book, account, tx_date=date(2026, 3, 8))
     _ready_invoice(db, book, issue_date=date(2026, 3, 20))
 
-    out = call_tool("list_periods", principal, book_id=book.id, year=2026)
-    march = next(item for item in out["items"] if item["code"] == "2026-03")
+    out = call_tool("get_book_overview", principal, book=book.id, include=["periods"], year=2026)
+    march = next(item for item in out["periods"] if item["code"] == "2026-03")
     assert march["pending_invoices"] == 1, "3 月还有一张发票没转凭证"
     assert march["unmatched_transactions"] == 1, "3 月有一笔流水没关联凭证"
     assert out["statement_coverage"] == "2026-03-31"
-    assert any("银行侧对账单覆盖到" in note for note in out["notes"]), out["notes"]
+    assert any("银行对账单覆盖至 2026-03-31" in note for note in out["notes"]), out["notes"]
 
 
 # --------------------------------------------------------------------- 2. 报表口径
@@ -146,10 +146,10 @@ def test_月度明细给结转口径字段(db, book, make_voucher, principal):
     """``monthly_detail`` 默认剔除结转 —— 这个口径要在返回体里看得见。"""
     make_voucher("2026-03-08", dr=[("1002", "3000.00", "收款")],
                  cr=[("5001", "3000.00", "收入")], posted=True)
-    default = call_tool("monthly_detail", principal, book_id=book.id,
+    default = call_tool("query_ledger_detail", principal, book_id=book.id,
                          period_code="2026-03", code_prefix="5001")
     assert default["carry_forward_excluded"] is True
-    with_cf = call_tool("monthly_detail", principal, book_id=book.id,
+    with_cf = call_tool("query_ledger_detail", principal, book_id=book.id,
                         period_code="2026-03", code_prefix="5001",
                         exclude_carry_forward=False)
     assert with_cf["carry_forward_excluded"] is False
@@ -174,11 +174,11 @@ def test_科目路径按空格分段也能命中(db, book, principal):
 
 def test_路径前缀没命中时说明写法(db, book, principal):
     """0 命中要分得清「写法不对」与「真没有」。"""
-    out = call_tool("find_subjects", principal, book_id=book.id, year=2026,
+    out = call_tool("find_subjects", principal, book=book.id, year=2026,
                     path_prefix="压根不存在的科目 前缀")
     assert out["total"] == 0
     assert out["hint"], "0 命中要给提示"
-    assert "分隔符" in out["hint"], out["hint"]
+    assert "›" in out["hint"], out["hint"]
 
 
 # --------------------------------------------------------------------- 5. 明细账方向
@@ -188,7 +188,7 @@ def test_明细账汇总给余额方向(db, book, make_voucher, principal):
     """贷方余额带负号，光看数字会把方向读反。"""
     make_voucher("2026-03-08", dr=[("1002", "3000.00", "收款")],
                  cr=[("2202", "3000.00", "欠供应商")], posted=True)
-    out = call_tool("get_account_ledger_line", principal, book_id=book.id,
+    out = call_tool("query_ledger_detail", principal, book_id=book.id,
                     subject_code="2202", from_period_code="earliest")
     assert out["summary"]["side"] == "贷", out["summary"]
     assert _money(out["summary"]["closing"]) < 0, "贷方余额是负数（借正贷负）"
@@ -210,11 +210,12 @@ def test_流水行给日期别名(db, book, principal):
 # --------------------------------------------------------------------- 7. 账套清单
 
 
-def test_账套清单提示摘要模式(db, book, admin_user, principal):
-    """账套一多全量清单会被截断 —— notes 里要指路。"""
+def test_账套清单超阈值自动摘要并说明(db, book, admin_user, principal, monkeypatch):
+    """账套数量超过阈值时自动折叠历史逐年进度并在 notes 中说明，无需手动传 brief。"""
     import uuid
 
     from app.accounting.periods import create_periods
+    from app.mcp.tools import books as mcp_books
     from app.models import Book, UserBook
     from app.seed.chart_of_accounts import install_chart
 
@@ -229,8 +230,10 @@ def test_账套清单提示摘要模式(db, book, admin_user, principal):
                   archived=False))
     db.commit()
 
+    monkeypatch.setattr(mcp_books, "_AUTO_BRIEF_THRESHOLD", 1)
     out = call_tool("list_books", principal)
-    assert any("brief=true" in note for note in out["notes"]), out["notes"]
+    assert all(item["years"] == [] for item in out["items"])
+    assert any("已自动折叠历史逐年明细" in note for note in out["notes"]), out["notes"]
 
 
 # --------------------------------------------------------------------- 8. 跨年科目

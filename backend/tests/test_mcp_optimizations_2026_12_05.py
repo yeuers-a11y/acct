@@ -16,7 +16,7 @@ from app.mcp.compress import columnar
 from app.mcp.schemas import LedgerBalanceResult
 from app.mcp.server import mcp_server
 from app.mcp.tools import analysis as mcp_analysis
-from app.mcp.tools import detail as mcp_detail
+from app.mcp.tools import ledger_detail, vouchers
 from app.models import AuditLog, Subject, SysUser
 from app.models.sharedcard import SharedCardCard, SharedCardMember
 from app.sharedcard.ctx import Ctx
@@ -53,13 +53,13 @@ def test_opt01_list_periods_single_carry_forward_query(db, book, make_voucher, p
     engine = db.get_bind()
     event.listen(engine, "before_cursor_execute", _on_sql)
     try:
-        res = call_tool("list_periods", principal, book_id=book.id, year=2026)
+        res = call_tool("get_book_overview", principal, book=book.id, include=["periods"], year=2026)
     finally:
         event.remove(engine, "before_cursor_execute", _on_sql)
 
     assert len(cf_sqls) == 1, f"期望只查 1 次结转 SQL，实际 {len(cf_sqls)} 次"
-    mar = next(p for p in res["items"] if p["code"] == "2026-03")
-    jan = next(p for p in res["items"] if p["code"] == "2026-01")
+    mar = next(p for p in res["periods"] if p["code"] == "2026-03")
+    jan = next(p for p in res["periods"] if p["code"] == "2026-01")
     assert mar["has_carry_forward"] is True
     assert mar["carry_forward_vouchers"] == 1
     assert jan["has_carry_forward"] is False
@@ -80,8 +80,8 @@ def test_opt02_money_param_rejects_non_finite(book, principal):
         assert "有限金额" in err.message
 
 
-def test_opt03_account_ledger_line_counts_and_broadcast_doc(book, make_voucher, principal):
-    """OPT-03: get_account_ledger_line 列式压缩 counts 与 ledger_balance 对齐，说明含标量广播规则。"""
+def test_opt03_account_ledger_line_default_clean_rows(book, make_voucher, principal):
+    """OPT-03（默认即最优解）：query_ledger_detail 默认直接返回干净行数组，传输层自动紧凑编码，零心智负担。"""
     make_voucher(
         "2026-03-10",
         dr=[("1002", "200.00", "收款1")],
@@ -89,18 +89,16 @@ def test_opt03_account_ledger_line_counts_and_broadcast_doc(book, make_voucher, 
         posted=True,
     )
     res = call_tool(
-        "get_account_ledger_line",
+        "query_ledger_detail",
         principal,
-        book_id=book.id,
+        book=book.id,
         subject_code="1002",
-        period_code="2026-03",
+        period="2026-03",
     )
-    counts = res["rows_compressed"]["counts"]
-    assert counts["row_count"] == 1
-    assert counts["total_rows"] == 1
-    assert counts["check"] is True
-    assert any("标量整列广播" in n for n in res["notes"])
-    assert "标量整列广播" in mcp_detail._DESC_ACCOUNT_LEDGER
+    assert res["total"] == 1
+    assert len(res["rows"]) == 1
+    assert not res.get("rows_compressed")
+    assert res["rows"][0]["amount"] == "200.00"
 
 
 def test_opt04_profit_mismatch_uses_parent_topology(db, book, make_voucher):
@@ -147,17 +145,17 @@ def test_opt04_profit_mismatch_uses_parent_topology(db, book, make_voucher):
 
 
 def test_opt05_list_tools_dynamic_filtering(monkeypatch, principal):
-    """OPT-05: 全局只读账号自动隐藏写工具；开启 mcp_hide_disabled_tools 按开关过滤；单测直调仍见 23 个。"""
-    # 1) 无 HTTP 请求上下文：保持全量 23 个
-    assert len(asyncio.run(mcp_server.list_tools())) == 23
+    """OPT-05: 全局只读账号自动隐藏写工具；开启 mcp_hide_disabled_tools 按开关过滤；单测直调仍见 20 个。"""
+    # 1) 无 HTTP 请求上下文：保持全量 20 个（15 只读 + 5 写入）
+    assert len(asyncio.run(mcp_server.list_tools())) == 20
 
-    # 2) 全局只读账号：自动隐藏 6 个写工具
+    # 2) 全局只读账号：自动隐藏 5 个写工具
     tok = _CURRENT_REQUEST_CAP.set({"principal": principal, "is_readonly_all_books": True})
     try:
         ro_names = {t.name for t in asyncio.run(mcp_server.list_tools())}
     finally:
         _CURRENT_REQUEST_CAP.reset(tok)
-    assert len(ro_names) == 17
+    assert len(ro_names) == 15
     assert not (ro_names & mcp_audit.WRITE_TOOLS)
 
     # 3) 普通账号 + 默认 mcp_hide_disabled_tools=True：按写入开关隐藏未开启的写工具
@@ -176,7 +174,7 @@ def test_opt05_list_tools_dynamic_filtering(monkeypatch, principal):
     assert "update_book_notes" in filtered_names
     assert "propose_accounting_changes" not in filtered_names
     assert "modify_report" not in filtered_names
-    assert "link_shared_card_vouchers" not in filtered_names
+    assert "manage_shared_card_links" not in filtered_names
 
 
 def test_opt07_maybe_spill_columnar_and_fast_convergence(monkeypatch, tmp_path):
@@ -319,7 +317,7 @@ def test_opt11_zero_hints_time_budget(db, book, principal):
     from types import SimpleNamespace
 
     tc = SimpleNamespace(db=db, principal=principal)
-    hints = mcp_detail._search_vouchers_zero_hints(
+    hints = vouchers._search_vouchers_zero_hints(
         tc,
         book_id=book.id,
         target_years=[2026],

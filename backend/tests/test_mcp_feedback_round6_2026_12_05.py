@@ -83,124 +83,42 @@ def test_逐期说明说的是真话(db, book, make_voucher, principal):
     assert any("entries" in n and "zero_activity" in n for n in notes), notes
 
 
-# --------------------------------------------------------------------- 2. 压缩
+# --------------------------------------------------------------------- 2. 默认即最优解（无压缩旋钮，逐期自动折叠零发生段）
 
 
-def test_compress默认就是full(db, book, make_voucher, principal):
-    """**默认档位是 full** —— 返回体默认就是压缩过的。
-
-    默认压缩意味着调用方拿到的不是行数组，而是列式；所以
-    ``rows`` / ``period_rows`` 默认是空的，数据在 ``*_compressed`` 里。
-    要拿行数组得显式传 ``compress="none"``。
-    """
+def test_ledger_balance默认直接返回干净行数组(db, book, make_voucher, principal):
+    """默认即最优解：rows 直接给出结构化行（传输层自动紧凑编码），不再要求 agent 选 compress 档位。"""
     make_voucher("2026-03-08", dr=[("5001", "100.00", "收入")],
                  cr=[("1002", "100.00", "收款")], posted=True)
-    out = call_tool("ledger_balance", principal, book_id=book.id,
-                    period_code="2026-03", code_prefix="1002")
-    assert not out.get("rows"), "默认压缩后 rows 要清空"
-    assert out.get("rows_compressed"), "默认压缩后数据在 rows_compressed"
-    # **数据没少**：还原出来的行与不压缩时逐字一致
-    plain = call_tool("ledger_balance", principal, book_id=book.id,
-                      period_code="2026-03", code_prefix="1002",
-                      compress="none")
-    assert plain["rows"], "compress=none 才是行数组"
-    assert rows_of(out) == plain["rows"]
-
-
-def test_compress_none才是行数组(db, book, make_voucher, principal):
-    """``compress="none"`` = 完全不压缩，行为与加压缩之前一致。"""
-    make_voucher("2026-03-08", dr=[("5001", "100.00", "收入")],
-                 cr=[("1002", "100.00", "收款")], posted=True)
-    out = call_tool("ledger_balance", principal, book_id=book.id,
-                    period_code="2026-03", code_prefix="1002",
-                    compress="none")
-    assert out["rows"], "compress=none 时 rows 是行数组"
+    out = call_tool("ledger_balance", principal, book=book.id,
+                    period="2026-03", code_prefix="1002")
+    assert out.get("rows"), "默认应直接返回结构化 rows"
     assert not out.get("rows_compressed")
+    assert rows_of(out) == out["rows"]
 
 
-def test_compress列式行数不变字段不少(db, book, make_voucher, principal):
-    """列式是**无损**的：行数不变、字段不少，只换排布。"""
+def test_逐期明细默认自动折叠零发生段且行数守恒(db, book, make_voucher, principal):
+    """group_by_period=true 默认自动合并连续零发生段，提供行数守恒校验且不把随期变化的 side 挪进科目表。"""
     make_voucher("2026-03-08", dr=[("5001", "100.00", "收入")],
                  cr=[("1002", "100.00", "收款")], posted=True)
-    plain = call_tool("ledger_balance", principal, book_id=book.id,
-                      from_period_code="2026-01", period_code="2026-12",
-                      code_prefix="1002", group_by_period=True)
-    packed = call_tool("ledger_balance", principal, book_id=book.id,
-                       from_period_code="2026-01", period_code="2026-12",
-                       code_prefix="1002", group_by_period=True,
-                       compress="columns")
-    assert packed["rows"] == [], "压缩后 rows 要清空（与 tsv 同一范式）"
-    assert not packed.get("period_rows"), "压缩后 period_rows 要清空"
-    cols = packed["period_rows_compressed"]["rows"]
-    original = period_rows_of(plain)
-    # 每一列要么是标量（所有行相同），要么是长度=行数的数组
-    for key, value in cols.items():
-        if isinstance(value, list):
-            assert len(value) == len(original), (key, len(value), len(original))
-        else:
-            assert all(r.get(key) == value for r in original), key
-    # 字段一个不少（除压缩本身带来的两列）
-    assert set(cols) >= {k for k in original[0]} - {"code", "name", "path",
-                                                       "category", "category_name"}
-    # 还原：按列拼回来，金额逐字对得上
-    rebuilt = []
-    for i in range(len(original)):
-        rebuilt.append({k: (v[i] if isinstance(v, list) else v)
-                        for k, v in cols.items()})
-    for got, want in zip(rebuilt, original):
-        for key in ("period_code", "opening", "debit", "credit", "closing"):
-            assert got[key] == want[key], (key, got, want)
-
-
-def test_compress_full行数守恒(db, book, make_voucher, principal):
-    """full 档合并了零发生段 —— 必须给行数守恒核对数。"""
-    make_voucher("2026-03-08", dr=[("5001", "100.00", "收入")],
-                 cr=[("1002", "100.00", "收款")], posted=True)
-    plain = call_tool("ledger_balance", principal, book_id=book.id,
-                      from_period_code="2026-01", period_code="2026-12",
-                      code_prefix="1002", group_by_period=True)
-    packed = call_tool("ledger_balance", principal, book_id=book.id,
-                       from_period_code="2026-01", period_code="2026-12",
-                       code_prefix="1002", group_by_period=True,
-                       compress="full")
-    block = packed["period_rows_compressed"]
+    out = call_tool("ledger_balance", principal, book=book.id,
+                    from_period="2026-01", period="2026-12",
+                    code_prefix="1002", group_by_period=True)
+    assert not out.get("period_rows"), "逐期行默认折叠进 period_rows_compressed"
+    block = out["period_rows_compressed"]
     counts = block["counts"]
-    assert counts["total_rows"] == len(period_rows_of(plain))
     assert counts["check"] is True, counts
     assert counts["row_count"] + counts["zero_months"] == counts["total_rows"]
+    assert counts["total_rows"] == len(period_rows_of(out))
+    assert counts["zero_months"] >= 1
     for run in block["zero_period_runs"]:
         assert run["zero_activity"] is True
         assert run["months"] >= 1
         assert run["from"] <= run["to"]
-
-
-def test_compress科目表不含随期变化的方向(db, book, make_voucher, principal):
-    """``side``（期末余额方向）会随期变 —— 挪进科目表就是静默出错。"""
-    make_voucher("2026-03-08", dr=[("5001", "100.00", "收入")],
-                 cr=[("1002", "100.00", "收款")], posted=True)
-    packed = call_tool("ledger_balance", principal, book_id=book.id,
-                       from_period_code="2026-01", period_code="2026-12",
-                       code_prefix="1002", group_by_period=True,
-                       compress="full")
-    block = packed["period_rows_compressed"]
     for meta in block["subject_meta"].values():
         assert "side" not in meta, meta
         assert "closing" not in meta, meta
-    # 方向仍在行里（每一期各自的方向）
     assert "side" in block["rows"], block["rows"].keys()
-
-
-def test_tsv逐期行进period_table(db, book, make_voucher, principal):
-    """TSV 模式别把最占体积的逐期行留在 JSON 里。"""
-    make_voucher("2026-03-08", dr=[("5001", "100.00", "收入")],
-                 cr=[("1002", "100.00", "收款")], posted=True)
-    out = call_tool("ledger_balance", principal, book_id=book.id,
-                    from_period_code="2026-01", period_code="2026-12",
-                    code_prefix="1002", group_by_period=True, format="tsv")
-    assert not out.get("period_rows"), "tsv 模式逐期行要进 period_table"
-    assert out.get("period_table"), "tsv 模式要有 period_table"
-    head = out["period_table"].split("\n")[0]
-    assert "period_code" in head and "entries" in head, head
 
 
 # --------------------------------------------------------------------- 3. 压缩 helper
@@ -273,36 +191,19 @@ def test_compress_rows_档位分层():
     assert full["counts"]["zero_months"] == 1
 
 
-# --------------------------------------------------------------------- 4. 默认档位钉在 schema 上
+# --------------------------------------------------------------------- 4. 默认即最优解（schema 不暴露技术格式/压缩旋钮）
 
 
-def test_压缩默认档位在运行时schema里就是full():
-    """**默认档位必须让 agent 看得见** —— 运行时 schema 里写的就是 ``full``。
-
-    只钉住行为还不够：agent 是靠 ``tools/list`` 里的入参 schema 判断
-    「不传会怎样」的。schema 里写着「默认 none」而代码其实默认 full，
-    agent 就会照旧信息做假设 —— 那正是本轮最典型的「说错话」。
-    """
+def test_运行时schema不暴露压缩和格式旋钮():
+    """默认即最优解：不再把 compress / format / numeric / periods_mode 旋钮丢给 agent 选择。"""
     import asyncio
 
     from app.mcp.server import mcp_server
 
     tools = {t.name: t for t in asyncio.run(mcp_server.list_tools())}
-    for name in ("ledger_balance", "get_account_ledger_line"):
-        prop = tools[name].input_schema["properties"]["compress"]
-        assert prop["default"] == "full", (name, prop)
-        assert set(prop["enum"]) == {"none", "columns", "full"}, (name, prop)
-
-
-def test_工具说明里也写明默认是full():
-    """说明里不能再留「none（默认）」—— 那是最先被读到的一句。"""
-    import asyncio
-
-    from app.mcp.server import mcp_server
-
-    tools = {t.name: t for t in asyncio.run(mcp_server.list_tools())}
-    for name in ("ledger_balance", "get_account_ledger_line"):
-        description = tools[name].description or ""
-        assert "none（默认）" not in description, name
-        assert "默认 full" in description or "默认 **full**" in description, name
+    forbidden_knobs = {"compress", "format", "numeric", "periods_mode", "mode", "brief"}
+    for name in ("ledger_balance", "query_ledger_detail", "get_fund_line", "list_books"):
+        props = set((tools[name].input_schema.get("properties") or {}).keys())
+        leaked = props & forbidden_knobs
+        assert not leaked, f"{name} 不应再暴露技术模式旋钮：{leaked}"
 

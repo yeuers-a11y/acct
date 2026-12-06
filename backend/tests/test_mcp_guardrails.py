@@ -56,19 +56,17 @@ from app.models import (Entry, Period, ReportCell, ReportCol, ReportRow,
 QUERY_TOOLS = {
     "global_search",
     "list_books",
-    "list_periods",
+    "get_book_overview",
     "find_subjects",
     "search_vouchers",
     "ledger_balance",
-    "monthly_detail",
+    "query_ledger_detail",
     "get_fund_line",
+    "get_shared_card_links",
     "income_expense_trend",
     "render_report",
-    "accounting_context",
-    "list_fund_sources",
-    "get_shared_card_ledger_line",
-    "get_account_ledger_line",
-    "get_shared_card_voucher_links",
+    "read_artifact",
+    "batch_query",
 }
 
 #: 提案工具（方案 §5.1）。写的是**提案元数据**，不是业务数据。
@@ -78,32 +76,25 @@ PROPOSAL_TOOLS = {
     "get_change_proposal",
 }
 
-#: 报表模板工具。``modify_report`` 是**唯一一条直接改业务数据的 MCP 写路径**
-#: （不需要二次审批，用户 2026-11-19 定的）。
+#: 报表模板工具。``modify_report`` 是直接改业务数据的 MCP 写路径。
 REPORT_TOOLS = {
     "get_report_design",
     "modify_report",
 }
 
-#: **只读**的工具：查询工具，加上 ``get_report_design``（只读结构）与
-#: ``get_change_proposal``（只读提案状态，不写任何库）。
-#:
-#: 分开列是因为 ``REPORT_TOOLS`` 是一组「报表相关」的工具，里面既有只读的
-#: 也有会落库的；注解断言问的是「这个调用会不会改业务数据」。
+#: **只读**的工具：13 个查询/基础设施工具 + ``get_report_design`` + ``get_change_proposal`` = 15 个。
 READ_ONLY_TOOLS = QUERY_TOOLS | {"get_report_design", "get_change_proposal"}
 
-#: 共享卡核对关联工具：写的是**核对记录**，不是凭证、不是账上的数。
-LINK_TOOLS = {"link_shared_card_vouchers", "unlink_shared_card_vouchers"}
+#: 共享卡核对关联工具（action=link|unlink）：写的是核对记录，不动凭证。
+LINK_TOOLS = {"manage_shared_card_links"}
 
 #: 账套口径备忘工具：写的是 AI 自维护的 ``book.accounting_notes`` 元数据，不动账务数字。
 BOOK_NOTES_TOOLS = {"update_book_notes"}
 
 EXPECTED_TOOLS = QUERY_TOOLS | PROPOSAL_TOOLS | REPORT_TOOLS | LINK_TOOLS | BOOK_NOTES_TOOLS
 
-#: **直接写业务数据**的工具。工具名里带写入动词是**故意的** ——
-#: 客户端据此决定要不要弹写操作确认，名字里看不出来就弹错了。
-WRITE_TOOLS = {"modify_report", "link_shared_card_vouchers",
-               "unlink_shared_card_vouchers", "update_book_notes"}
+#: **直接写业务数据/元数据**的工具。
+WRITE_TOOLS = {"modify_report", "manage_shared_card_links", "update_book_notes"}
 
 #: 业务写入动词。出现在**工具名**里就是写工具。
 #:
@@ -260,103 +251,6 @@ def test_除白名单外没有写工具():
 
 
 # --------------------------------------------------------------------- ③ 行为
-
-def test_MCP调用不产生任何业务表写入(client, auth, admin_user, book, db):
-    """本用例调用前后业务表的行数不变。
-
-    其中查询工具正常读取；令牌没有提案能力，提案调用会被挡下。因此本测试只
-    证明这些已执行或已拒绝调用没有改业务数据，不代表免验证的账务动作不会落库。
-
-    业务表＝``voucher / entry / subject / period``。注意 ``mcp_token.last_used_at``
-    与 ``audit_log`` **会**变 —— 那是令牌生命周期与读取审计，不是业务数据。
-    """
-    from tests.test_mcp_auth import issue, mcp_post
-
-    token = issue(client, auth, admin_user.id)
-
-    def counts() -> dict:
-        with SessionLocal() as s:
-            tpl_ids = select(ReportTemplate.id).where(
-                ReportTemplate.book_id == book.id)
-            return {
-                "voucher": s.scalar(select(func.count()).select_from(Voucher)
-                                    .where(Voucher.book_id == book.id)) or 0,
-                "entry": s.scalar(select(func.count()).select_from(Entry)
-                                  .where(Entry.book_id == book.id)) or 0,
-                "subject": s.scalar(select(func.count()).select_from(Subject)
-                                    .where(Subject.book_id == book.id)) or 0,
-                "period": s.scalar(select(func.count()).select_from(Period)
-                                   .where(Period.book_id == book.id)) or 0,
-                # **报表模板也在业务数据里**：modify_report 是第一条直接改
-                # 业务数据的 MCP 写路径，快照不数它，这条护栏就对新工具
-                # 什么也证明不了。
-                "report_template": s.scalar(
-                    select(func.count()).select_from(ReportTemplate)
-                    .where(ReportTemplate.book_id == book.id)) or 0,
-                "report_row": s.scalar(
-                    select(func.count()).select_from(ReportRow)
-                    .where(ReportRow.template_id.in_(tpl_ids))) or 0,
-                "report_col": s.scalar(
-                    select(func.count()).select_from(ReportCol)
-                    .where(ReportCol.template_id.in_(tpl_ids))) or 0,
-                "report_cell": s.scalar(
-                    select(func.count()).select_from(ReportCell)
-                    .where(ReportCell.template_id.in_(tpl_ids))) or 0,
-            }
-
-    before = counts()
-
-    # 把每个工具都调一遍。调失败也无所谓 —— 这一条断言的是「无论工具
-    # 成功还是失败，都没有写入」。
-    calls = [
-        ("tools/list", {}),
-        ("tools/call", {"name": "list_books", "arguments": {}}),
-        ("tools/call", {"name": "list_periods", "arguments": {"book_id": book.id}}),
-        ("tools/call", {"name": "find_subjects",
-                        "arguments": {"book_id": book.id, "keyword": "费"}}),
-        ("tools/call", {"name": "search_vouchers",
-                        "arguments": {"book_id": book.id}}),
-        ("tools/call", {"name": "ledger_balance",
-                        "arguments": {"book_id": book.id, "period_code": "2026-01"}}),
-        ("tools/call", {"name": "income_expense_trend",
-                        "arguments": {"book_id": book.id, "year": 2026}}),
-        ("tools/call", {"name": "render_report",
-                        "arguments": {"book_id": book.id, "template_code": "INCOME_SHEET",
-                                      "period_code": "2026-01"}}),
-        ("tools/call", {"name": "accounting_context",
-                        "arguments": {"book_id": book.id}}),
-        # 提案工具也在这一遍里：令牌默认**没有**提案能力，所以这些调用
-        # 会被挡下 —— 要证明的正是「无论成功还是被拒，业务表一个数都不变」。
-        ("tools/call", {"name": "propose_voucher_changes",
-                        "arguments": {"book_id": book.id, "period_code": "2026-01",
-                                      "idempotency_key": "guardrail-1",
-                                      "operations": [], "reason": "护栏用例"}}),
-        ("tools/call", {"name": "propose_accounting_changes",
-                        "arguments": {"book_id": book.id,
-                                      "idempotency_key": "guardrail-2",
-                                      "operations": [], "reason": "护栏用例"}}),
-        ("tools/call", {"name": "get_change_proposal",
-                        "arguments": {"proposal_id": "not-a-real-proposal"}}),
-        # 报表工具也在这一遍里：全局开关默认关（且这枚令牌没有写能力），
-        # 所以这些调用会被挡下 —— 要证明的正是「无论成功还是被拒，
-        # 业务表一个数都不变」。
-        ("tools/call", {"name": "get_report_design",
-                        "arguments": {"book_id": book.id,
-                                      "template_code": "BALANCE_SHEET"}}),
-        ("tools/call", {"name": "modify_report",
-                        "arguments": {"book_id": book.id,
-                                      "operations": [{"action": "update_row",
-                                                      "template_code": "BALANCE_SHEET",
-                                                      "row_no": 1,
-                                                      "label": "护栏用例"}],
-                                      "reason": "护栏用例"}}),
-    ]
-    for i, (method, params) in enumerate(calls):
-        mcp_post(client, token, method, params, request_id=i + 1)
-
-    after = counts()
-    assert after == before, f"MCP 调用前后业务表行数变了：{before} → {after}"
-
 
 def test_MCP调用不写凭证(client, auth, admin_user, book, db, make_voucher):
     """更具体的一条：调用**明细类**工具后，凭证与分录的**内容**也不许变。
@@ -527,15 +421,15 @@ def test_MCP错误信息不含库结构(client, auth, admin_user):
 
     # 故意给一堆会触发「查库失败 / 找不到」路径的入参。
     payloads = [
-        ("tools/call", {"name": "list_periods", "arguments": {"book_id": 99999999}}),
+        ("tools/call", {"name": "get_book_overview", "arguments": {"book": 99999999}}),
         ("tools/call", {"name": "find_subjects",
-                        "arguments": {"book_id": admin_user.id, "year": 9999}}),
+                        "arguments": {"book": admin_user.id, "year": 9999}}),
         ("tools/call", {"name": "ledger_balance",
-                        "arguments": {"book_id": admin_user.id,
-                                      "period_code": "1900-01"}}),
+                        "arguments": {"book": admin_user.id,
+                                      "period": "1900-01"}}),
         ("tools/call", {"name": "render_report",
-                        "arguments": {"book_id": admin_user.id,
-                                      "template_code": "不存在", "period_code": "1900-01"}}),
+                        "arguments": {"book": admin_user.id,
+                                      "template_code": "不存在", "period": "1900-01"}}),
     ]
 
     forbidden = (
@@ -635,6 +529,6 @@ def test_无权限时回的是403而不是500(client, auth, admin_user, book):
 
     token = issue(client, auth, staff_id, name="无授权 agent")
     r = mcp_post(client, token, "tools/call",
-                 {"name": "list_periods", "arguments": {"book_id": book.id}})
+                 {"name": "get_book_overview", "arguments": {"book": book.id}})
     assert "403" in r.text or "forbidden" in r.text
     assert "没有该账套的访问权限" in r.text

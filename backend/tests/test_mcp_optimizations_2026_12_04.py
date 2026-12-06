@@ -99,7 +99,7 @@ def test_global_search收敛动作原样重放条件且真的等价(db, book, ma
     assert out["voucher_total"] == 1
     scoped = [a for a in out["actions"] if a["tool"] == "global_search"]
     assert scoped, out["actions"]
-    assert scoped[0]["arguments"]["book_id"] == book.id
+    assert scoped[0]["arguments"]["book"] == book.id
     assert scoped[0]["arguments"]["year"] == 2026
     assert scoped[0]["arguments"]["query"] == "12800"
 
@@ -133,10 +133,10 @@ def test_global_search历史年度科目动作显式带期间(db, book, make_vou
     balance = [a for a in out["actions"] if a["tool"] == "ledger_balance"]
     assert balance
     subject = out["subjects"][0]
-    assert balance[0]["arguments"]["book_id"] == subject["book_id"]
+    assert balance[0]["arguments"]["book"] == subject["book_id"]
     assert balance[0]["arguments"]["subject_ids"] == [subject["subject_id"]]
     # 该年度最后一期（账套把 2026 全年期间都建出来了），余额仍按 3 月那笔算。
-    assert balance[0]["arguments"]["period_code"] == "2026-12"
+    assert balance[0]["arguments"]["period"] == "2026-12"
 
     rows = call_tool("ledger_balance", principal, **balance[0]["arguments"])
     by_id = {r["subject_id"]: r for r in rows_of(rows)}
@@ -444,17 +444,15 @@ def test_matched_entries只在与total不等时才解释(db, book, make_voucher,
 
 
 def test_工具描述尾巴压到一行且判据齐全():
-    """23 份尾巴是每次会话的固定开销，但不能为了省字节删掉任何一条判据。"""
+    """20 份尾巴是每次会话的固定开销，压短同时不能删掉核心回复判据。"""
     from app.mcp.tools.base import AGENT_ANSWER_GUIDE
 
-    assert "\n" not in AGENT_ANSWER_GUIDE, "尾巴压成一行：每多一行就多 23 份换行"
-    for keyword in ("只答所问", "不画表", "严禁主动附带", "不完整",
-                    "照抄", "artifact"):
+    assert "\n" not in AGENT_ANSWER_GUIDE, "尾巴压成一行：每多一行就多 20 份换行"
+    for keyword in ("只答所问", "不画表", "不提内部字段名", "不完整",
+                    "原样引述", "artifact"):
         assert keyword in AGENT_ANSWER_GUIDE, f"尾巴丢了判据：{keyword}"
     assert "未记账" not in AGENT_ANSWER_GUIDE
-    # 再压一轮：244 → 182 字符（666 → 500 字节），23 份合计每次会话少 ~3.8 KB。
-    # 判据一条没丢（上面逐个断言），只删例子与重复的修饰词。
-    assert len(AGENT_ANSWER_GUIDE) <= 190, len(AGENT_ANSWER_GUIDE)
+    assert len(AGENT_ANSWER_GUIDE) <= 120, len(AGENT_ANSWER_GUIDE)
 
 
 def test_INSTRUCTIONS不带装饰性加粗():

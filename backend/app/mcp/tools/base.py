@@ -33,7 +33,7 @@ import threading
 import typing
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Annotated, Any, Callable, Iterator, Optional, TypeVar
+from typing import Annotated, Any, Callable, Iterator, Optional, TypeVar, Union
 
 from mcp.server.mcpserver import Context
 from mcp.types import ToolAnnotations
@@ -63,38 +63,33 @@ ModelT = TypeVar("ModelT", bound=BaseModel)
 # 这些别名是**发布给 agent 的 JSON Schema 参数说明**。工具级 description 再详细，
 # 调用方组参数时看的仍是字段级 schema；只在 docstring 里写字，客户端看不到。
 
-BookId = Annotated[int, Field(description="账套 id，从 list_books 获取")]
+BookId = Annotated[int, Field(description="账套 id")]
+BookRef = Annotated[Union[int, str], Field(
+    description="账套 id 或名称/关键词（如 30 或 '星悦荟'）")]
+OptionalBookRef = Annotated[Optional[Union[int, str]], Field(
+    description="账套 id 或名称/关键词（可选）")]
+BookRefs = Annotated[Optional[list[Union[int, str]]], Field(
+    description="附加账套 id 或名称列表（逐本返回，不做跨账套合计）")]
 SubjectId = Annotated[Optional[int], Field(
-    description="科目 id；科目 id 按会计年度区分，跨年不能混用")]
-
-#: 文本入参的类型：**字符串，或客户端转过来的数字**。
-#:
-#: **为什么连文本也收数字。** 客户端会把「能解析成数字的字符串」自动转成
-#: JSON 数字 —— 「1002」（银行存款的科目编码）这种**合法的数字**也会被转走，
-#: 于是类型校验先一步拒掉，而 agent 改不掉（它写的本来就是编码）。
-#:
-#: **归一收在这里**（``BeforeValidator``），不在每个工具函数里手写一遍：
-#: 逐处手写的话，以后新加的文本入参只要漏一处，就有一条工具退回
-#: ``string_type``。字段上拿到的永远是字符串，工具函数不必再 ``str()``。
-#:
-#: **只给「数字也是合法取值」的文本入参用**（关键字、交易号）。期间、日期、
-#: 枚举、说明文字那些地方数字不是合法取值，让类型校验照旧拒掉更清楚。
+    description="科目 id（按会计年度区分，跨年不可混用）")]
 LooseText = Annotated[Optional[str], BeforeValidator(input_text)]
-
 SubjectKeyword = Annotated[LooseText, Field(
-    description="科目名称/编码关键字；命中多个时工具会合并或给出明确错误")]
-PeriodCode = Annotated[Optional[str], Field(
-    description="会计期间，格式 YYYY-MM，如 2026-10")]
+    description="科目名称/编码子串（多个时自动合并）")]
+Period = Annotated[Optional[str], Field(
+    description="会计期间 YYYY-MM（如 2026-10）")]
+FromPeriod = Annotated[Optional[str], Field(
+    description="起始期间 YYYY-MM，或 'earliest'（自动定位账套首期）")]
+PeriodCode = Period
+DateStr = Annotated[Optional[str], Field(
+    description="日期 YYYY-MM-DD")]
 Year = Annotated[Optional[int], Field(
-    description="会计年度；不传时按账套当前在记年度，不是服务器日历年")]
+    description="会计年度（默认账套当前在记年度）")]
 RequiredYear = Annotated[int, Field(
-    description="会计年度，必须显式指定")]
+    description="会计年度（必填）")]
 Page = Annotated[int, Field(
-    description="页码，从 1 开始；小于 1 会被夹到 1")]
+    description="页码（从 1 起）")]
 PageSize = Annotated[Optional[int], Field(
-    description=f"每页条数；不传时按 50，最多 {settings.mcp_max_page_size}"
-                "（超了会被静默夹住，不报错）。实际页长与内联条数看返回体的 "
-                "paging.page_size_effective / paging.returned")]
+    description=f"每页条数（默认 50，上限 {settings.mcp_max_page_size}）")]
 
 #: 所有工具都是只读、幂等、无外网副作用。协议级注解比在 description 里写
 #: “只读”更可靠：客户端会据此决定是否弹写操作确认。
@@ -151,13 +146,8 @@ WRITE_ANNOTATIONS = ToolAnnotations(
 #: 244 → 182 字符（666 → 500 字节）—— 23 份合计每次会话少约 3.8 KB。
 #: ``test_mcp_optimizations_2026_12_04`` 逐个钉住六条判据，并锁住长度上限。
 AGENT_ANSWER_GUIDE = (
-    "【回复约束】只答所问：单值 1～2 句给结论、不画表；"
-    "仅多项/多期/要明细时才用表格。"
-    "严禁主动附带未问的款项、同科目其他主体余额、排查过程，"
-    "或「另外/提醒/顺带」式延伸。"
-    "结果不完整或被截断时补一句口径提醒，其余不补。"
-    "数字、日期与凭证号照抄结果，不提字段名、状态值、id。"
-    "带 artifact 时说明「只显示前 N 行，完整数据在链接里（短期有效）」。"
+    "【回复】只答所问（单值 1～2 句不画表），原样引述数字/日期/凭证号，不提内部字段名/id；"
+    "结果不完整、截断或有口径差异时补一句提醒，带 artifact 时可调 read_artifact 或给链接。"
 )
 
 
@@ -436,6 +426,38 @@ def require_book(tc: ToolContext, book_id: int):
     return _require_book(tc.db, tc.principal, book_id)
 
 
+def resolve_book(tc: ToolContext, book: Union[int, str], *, include_archived: bool = True):
+    """解析账套 id 或名称关键词，并完成账套授权校验。"""
+    from app.mcp.params import resolve_book_ref
+
+    resolved = resolve_book_ref(tc.db, tc.principal, book, include_archived=include_archived)
+    tc.args.setdefault("book_id", int(resolved.id))
+    return resolved
+
+
+def resolve_book_with_link(tc: ToolContext, book: Union[int, str], *, include_archived: bool = True):
+    """解析账套 id 或名称关键词，并以单次授权查询返回 ``(book, link)``。"""
+    if isinstance(book, int) and not isinstance(book, bool):
+        resolved, link = require_book_with_link(tc, int(book))
+        tc.args.setdefault("book_id", int(resolved.id))
+        return resolved, link
+    raw = str(book or "").strip()
+    if raw.isdigit():
+        resolved, link = require_book_with_link(tc, int(raw))
+        tc.args.setdefault("book_id", int(resolved.id))
+        return resolved, link
+    resolved = resolve_book(tc, book, include_archived=include_archived)
+    _, link = require_book_with_link(tc, int(resolved.id))
+    return resolved, link
+
+
+def resolve_books(tc: ToolContext, books: Optional[list[Union[int, str]]], *, include_archived: bool = True):
+    """批量解析账套 id 或名称关键词，并逐本完成账套授权校验。"""
+    from app.mcp.params import resolve_book_refs
+
+    return resolve_book_refs(tc.db, tc.principal, books, include_archived=include_archived)
+
+
 def require_book_with_link(tc: ToolContext, book_id: int):
     """同 :func:`require_book`，但把授权行（``role`` / ``archived``）一并带回。"""
     from app.mcp.auth import require_book_with_link as _require_book_with_link
@@ -651,14 +673,16 @@ def _call_args(kwargs: dict) -> dict:
 
 
 __all__ = [
-    "BookId", "ModelT",
+    "AGENT_ANSWER_GUIDE",
+    "BookId", "BookRef", "BookRefs", "DateStr", "FromPeriod", "LooseText",
+    "ModelT", "OptionalBookRef",
     "PROPOSAL_ANNOTATIONS", "Page",
-    "PageSize", "PeriodCode",
+    "PageSize", "Period", "PeriodCode",
     "READ_ONLY_ANNOTATIONS", "RequiredYear", "SubjectId", "SubjectKeyword",
     "ToolContext", "WRITE_ANNOTATIONS", "Year", "add_proposal_tool",
     "add_readonly_tool", "add_write_tool",
     "current_tool_context",
     "envelope", "mcp_tool", "paging_block", "principal_of", "request_id_of",
-    "require_book", "require_book_with_link",
+    "require_book", "require_book_with_link", "resolve_book", "resolve_book_with_link", "resolve_books",
     "tool_context",
 ]

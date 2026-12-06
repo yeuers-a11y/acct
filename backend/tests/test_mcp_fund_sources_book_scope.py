@@ -19,7 +19,7 @@ import uuid
 import pytest
 
 from app.mcp.server import mcp_server
-from app.mcp.tools import detail, sharedcard
+from app.mcp.tools import books as detail, sharedcard
 from app.models import Book, UserBook
 from tests.mcp_helpers import call_tool, call_tool_expect_error, error_of, make_principal
 
@@ -76,22 +76,22 @@ def _member(book_id, enabled=True, code="1002"):
 
 def test_book_id在schema上是必填的():
     tools = {tool.name: tool for tool in asyncio.run(mcp_server.list_tools())}
-    assert tools["list_fund_sources"].input_schema["required"] == ["book_id"]
+    assert tools["get_book_overview"].input_schema["required"] == ["book"]
 
 
 def test_不传book_id在协议层直接参数错误():
-    """老调用（不传 book_id）**必须**报参数错误 —— 不能悄悄按旧口径全列。"""
-    result = asyncio.run(mcp_server.call_tool("list_fund_sources", {}))
+    """不传 book **必须**报参数错误。"""
+    result = asyncio.run(mcp_server.call_tool("get_book_overview", {}))
     assert result.is_error
     error = error_of(result)
     assert error["code"] == "bad_request"
-    assert "book_id" in error["message"]
+    assert "book" in error["message"]
 
 
 def test_没有权限的账套报forbidden不是空列表(db, plain_user, book):
     """空列表会被 agent 读成「这本账没有资金卡」—— 必须明说是没权限。"""
     outsider = make_principal(user_id=plain_user.id, username=plain_user.username)
-    failure = call_tool_expect_error("list_fund_sources", outsider, book_id=book.id)
+    failure = call_tool_expect_error("get_book_overview", outsider, book=book.id, include=["fund_sources"])
     assert failure.code == "forbidden"
 
 
@@ -102,13 +102,13 @@ def test_普通账户只列指定账套(db, book, admin_user, subjects, principa
     monkeypatch.setattr(sharedcard, "cards_of", _fake_cards())
     other = _new_book(db, admin_user)
 
-    out = call_tool("list_fund_sources", principal, book_id=book.id)
-    accounts = [row for row in out["sources"] if row["kind"] == "ACCOUNT"]
+    out = call_tool("get_book_overview", principal, book=book.id, include=["fund_sources"])
+    accounts = [row for row in out["fund_sources"] if row["kind"] == "ACCOUNT"]
     assert accounts, out
     assert {row["book_id"] for row in accounts} == {book.id}
 
-    out_other = call_tool("list_fund_sources", principal, book_id=other.id)
-    assert {row["book_id"] for row in out_other["sources"]} == {other.id}
+    out_other = call_tool("get_book_overview", principal, book=other.id, include=["fund_sources"])
+    assert {row["book_id"] for row in out_other["fund_sources"]} == {other.id}
 
 
 # --------------------------------------------------------------------- 启用成员
@@ -121,15 +121,15 @@ def test_停用成员不命中也不出现在members(db, book, admin_user, subje
     monkeypatch.setattr(sharedcard, "cards_of", _fake_cards(
         _card(9, _member(book.id, enabled=False), _member(other.id, enabled=True))))
 
-    out = call_tool("list_fund_sources", principal, book_id=book.id)
-    ids = {row["id"] for row in out["sources"]}
+    out = call_tool("get_book_overview", principal, book=book.id, include=["fund_sources"])
+    ids = {row["id"] for row in out["fund_sources"]}
     assert "shared_card:9" not in ids
     # 停用成员不能替本账把科目藏起来
     assert f"account:{book.id}:{subjects['1002'].id}" in ids
 
     # 另一本账看：卡命中，且只列启用成员（停用的那条不出现）
-    out_other = call_tool("list_fund_sources", principal, book_id=other.id)
-    card = next(row for row in out_other["sources"] if row["id"] == "shared_card:9")
+    out_other = call_tool("get_book_overview", principal, book=other.id, include=["fund_sources"])
+    card = next(row for row in out_other["fund_sources"] if row["id"] == "shared_card:9")
     assert [m["book_id"] for m in card["members"]] == [other.id]
     assert card["member_book_count"] == 1
 
@@ -141,36 +141,25 @@ def test_跨账套卡命中后members全列不裁剪(db, book, admin_user, subje
     monkeypatch.setattr(sharedcard, "cards_of", _fake_cards(
         _card(7, _member(book.id), _member(other.id))))
 
-    out = call_tool("list_fund_sources", principal, book_id=book.id)
-    card = next(row for row in out["sources"] if row["id"] == "shared_card:7")
+    out = call_tool("get_book_overview", principal, book=book.id, include=["fund_sources"])
+    card = next(row for row in out["fund_sources"] if row["id"] == "shared_card:7")
     assert {m["book_id"] for m in card["members"]} == {book.id, other.id}
     assert card["member_book_count"] == 2
-    # 登记在本账共享卡上的科目不再单独列成普通账户
     assert f"account:{book.id}:{subjects['1002'].id}" not in {
-        row["id"] for row in out["sources"]}
-    # 口径写在工具说明里（静态文档只发一次）：members 只列**本账号有账套
-    # 权限的**启用成员（看不到的成员不披露，member_book_count 也按它计）。
-    assert "本账号有" in detail._DESC_FUND_SOURCES
-    assert "启用成员" in detail._DESC_FUND_SOURCES
+        row["id"] for row in out["fund_sources"]}
+    assert "fund_sources[]" in detail._DESC_BOOK_OVERVIEW
     assert not any("完整列出全部启用成员" in note for note in out["notes"])
 
 
 def test_没有共享卡时不印共享卡的解释(db, book, admin_user, subjects, principal,
                               monkeypatch):
-    """账套没有共享卡时，那三条解释**不该印**。
-
-    从前不管有没有共享卡都印 300 多字解释「members 完整列出全部启用成员」——
-    那是在讲一件本次返回里根本不存在的事，agent 读到只会去找一个不存在的
-    ``members`` 字段。
-    """
     monkeypatch.setattr(sharedcard, "cards_of", _fake_cards())
 
-    out = call_tool("list_fund_sources", principal, book_id=book.id)
-    assert not any(row["kind"] == "SHARED_CARD" for row in out["sources"]), out
+    out = call_tool("get_book_overview", principal, book=book.id, include=["fund_sources"])
+    assert not any(row["kind"] == "SHARED_CARD" for row in out["fund_sources"]), out
     notes = "".join(out["notes"])
     assert "完整列出全部启用成员" not in notes, notes
     assert "登记在共享卡上的科目不再单独列出" not in notes, notes
     assert "卡只有一份对账单" not in notes, notes
-    # 「范围」与「id 格式」也搬进说明里了：它们每次相同，entry 的 book_id 已给出范围。
-    assert "account:账套 id:科目 id" in detail._DESC_FUND_SOURCES
+    assert "fund_sources[]" in detail._DESC_BOOK_OVERVIEW
     assert notes == "", notes

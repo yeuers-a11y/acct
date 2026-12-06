@@ -8163,6 +8163,29 @@ tick 不来，任务不被领取，**所有定时任务静默停摆**——而�
 - **撤销**沿用既有吊销端点；停用账号则密钥立即失效。**删除账号**同样可行（令牌随外键 CASCADE 一起消失），且它没有授权行 ⇒ 不会连带触发账套清理。
 
 
+#### 2026-12-06：MCP v2 深度重构与「默认即最优解」
+
+围绕 AI Agent 高频痛点对 `app/mcp/` 进行了彻底模块化重构与接口精炼：
+
+- **工具面收敛（23 → 20，15 只读 + 5 写入）**：
+  - `get_book_overview` 合并原 `accounting_context` + `list_periods` + `list_fund_sources`（默认返回全部三板块，支持 `include` 裁剪与 `year` 筛选）；
+  - `query_ledger_detail` 合并原 `get_account_ledger_line` + `monthly_detail`，根据入参自动分流（传 `subject_code`/`subject_id` 自动走单科目滚动流水账与共户拆户；传 `code_prefix`/`subject_ids` 自动走多科目月明细与父级小计）；
+  - `get_fund_line` 统一普通 1002 银行账户与跨账套共享卡的 `side="bank"|"book"|"both"`（支持 `book + subject_code` 免查 `source_id`，`side="both"` 直接给双侧原始对照 `comparison`）；
+  - `manage_shared_card_links(action="link"|"unlink")` 合并原建/撤核对组两个写工具；
+  - 新增两个效率基础设施只读工具：`read_artifact`（对落盘大结果文件做强 owner 校验的分页切片、关键字 AND 过滤与列投影）与 `batch_query`（单轮批量执行 ≤8 条只读查询，单条错隔离，禁止写工具与嵌套调用）。
+- **统一参数语法 + 智能 `book` 解析 + 透明别名归一（`app/mcp/params.py`）**：
+  - 全站统一 `book` / `books` / `period` / `from_period` / `from_date` / `to_date` / `source`；
+  - `book` / `books` 直接支持账套 ID、数字串、账套名、公司名、别名及唯一关键字，歧义返回候选清单、未找到返回可用账套清单；
+  - `AcctMCPServer.call_tool` 网关入口透明归一常见历史/同义参数（`book_id`→`book`、`period_code`/`month`→`period`、`date_from`/`date_to`→`from_date`/`to_date`、`source_id`→`source`、`limit`→`page_size`），拼写错给近似建议，已废弃口径参数（`include_unposted`/`posted`/`search_vouchers.status`）明确报错提示省略。
+- **「默认即最优解」：全面消除非业务技术旋钮**：
+  - 移除 `compress`（四档压缩）、`format`（json/tsv）、`numeric`、`periods_mode`、`mode`、`brief` 等让 Agent 产生选择困难的技术编码旋钮；
+  - 传输层统一输出结构化数据并自动走紧凑 Markdown 管道表渲染（`app/mcp/compact.py`），逐期明细自动折叠连续零发生段（`ledger_balance(group_by_period=true)`），共户拆户自动省略空期间，`list_books` 在账套数超过阈值（`_AUTO_BRIEF_THRESHOLD=10`）时自动折叠历史逐年进度；
+  - 仅保留真实业务语义参数（`side`、`action`、`group_by`、`granularity`、`subject_scope`、`order`、`fields` 语义列投影等）。
+- **标准 MCP Resources & Prompts + 首包上下文大幅瘦身**：
+  - 将完整口径/符号/格式参考手册迁入 MCP Resource `cwq://guide/caliber`，并暴露 `cwq://books`、`cwq://books/{book_id}/{overview|notes|periods|fund-sources}`、`cwq://artifacts/{artifact_id}` 共 2 个静态资源 + 5 个动态资源模板（`app/mcp/resources.py`），全部复用同一套鉴权与归属守卫；
+  - 内置 6 个场景化 Prompts（`locate_anything` / `cash_overview` / `check_payment` / `counterparty_balance` / `boss_monthly_brief` / `reconcile_bank`）；
+  - 首包上下文体积（`INSTRUCTIONS` + 20 工具说明 + 20 入参 Schema）由 v1 的 134,040 B 降至 **47,710 B（-64.4%）**。
+
 #### 为什么走主应用内模块
 
 MCP 要读凭证明细、账簿与报表 —— 那是宿主最核心的业务表与账簿引擎；它还要复用
@@ -8175,23 +8198,37 @@ MCP 要读凭证明细、账簿与报表 —— 那是宿主最核心的业务�
 
 ```
 app/mcp/
-├── server.py     MCPServer 构造、工具与 Prompt 注册、子应用工厂
-├── prompts.py    5 个内置 MCP Prompts（locate_anything / cash_overview / check_payment / counterparty_balance / boss_monthly_brief）
+├── server.py     AcctMCPServer 构造、工具/资源/Prompt 注册、参数归一与紧凑渲染中间件、子应用工厂
+├── params.py     统一参数别名归一、拼写纠偏、智能 book/books 名称/别名解析
+├── resources.py  2 个静态 MCP Resource + 5 个动态 Resource Template（cwq://...）
+├── prompts.py    6 个内置 MCP Prompts（locate_anything / cash_overview / check_payment / counterparty_balance / boss_monthly_brief / reconcile_bank）
+├── artifacts.py  大结果落盘、owner 归属校验与切片读取底座
+├── compact.py    高可读紧凑文本与 Markdown 管道表渲染器
+├── compress.py   逐期明细列式折叠与连续零发生段合并引擎
+├── coverage.py   期间数据覆盖度（coverage）统一构造
 ├── asgi.py       鉴权中间件 + 路径改写适配器（挂到主应用的 Route("/api/mcp")）
-├── auth.py       令牌校验、主体、账套授权判定
+├── auth.py       令牌校验、主体、账套授权与只读查询账号判定
 ├── caliber.py    口径规则（唯一来源）
-├── schemas.py    出参 Pydantic 模型（契约唯一来源）
-├── errors.py     异常 → 结构化错误（code + 中文 message）
-├── audit.py      mcp.read 读取审计
-└── tools/
-    ├── base.py       公共骨架：会话、异常兜底、envelope()
-    ├── search.py     1 个（global_search 跨账套全库模糊检索）
-    ├── navigation.py 4 个（list_books / list_periods / find_subjects / accounting_context）
-    ├── detail.py     6 个（search_vouchers / ledger_balance / monthly_detail / list_fund_sources / get_fund_line / get_account_ledger_line）
-    ├── analysis.py   2 个（income_expense_trend / render_report）
-    ├── sharedcard.py 4 个（get_shared_card_ledger_line / get_shared_card_voucher_links / link_shared_card_vouchers / unlink_shared_card_vouchers）
-    ├── proposals.py  3 个（propose_voucher_changes / propose_accounting_changes / get_change_proposal）
-    └── reports.py     2 个（get_report_design / modify_report）
+├── errors.py     异常 → 结构化错误（code + 中文 message + detail）
+├── audit.py      mcp.read 读取审计与写工具名册
+├── schemas/      出参 Pydantic 模型包（按领域拆为 10 个模块 + __init__.py 统一导出）
+│   ├── common.py / navigation.py / search.py / vouchers.py / ledger.py
+│   ├── fund.py / analysis.py / reports.py / proposals.py / infra.py
+└── tools/        12 个领域工具模块（共 20 工具：15 只读 + 5 写入）
+    ├── base.py          公共骨架：会话、异常兜底、envelope()、resolve_book()
+    ├── _detail_common.py 明细/余额共享工具函数
+    ├── search.py        1 个（global_search 跨账套全库模糊检索）
+    ├── books.py         3 个（list_books / get_book_overview / update_book_notes）
+    ├── subjects.py      1 个（find_subjects）
+    ├── vouchers.py      1 个（search_vouchers）
+    ├── balance.py       1 个（ledger_balance）
+    ├── ledger_detail.py 1 个（query_ledger_detail）
+    ├── fund_line.py     1 个（get_fund_line）
+    ├── sharedcard.py    2 个（get_shared_card_links / manage_shared_card_links）
+    ├── analysis.py      2 个（income_expense_trend / render_report）
+    ├── reports.py       2 个（get_report_design / modify_report）
+    ├── proposals.py     3 个（propose_voucher_changes / propose_accounting_changes / get_change_proposal）
+    └── infra.py         2 个（read_artifact / batch_query）
 
 app/reports/design.py       报表模板的**服务层**：改表规则只有这一份，REST 与 MCP 共用
 app/api/mcp_admin.py     管理员令牌接口（/api/system/mcp-tokens）
@@ -8199,7 +8236,7 @@ app/models/mcp.py        McpToken 表模型
 migrations/versions/0034_mcp_token.py
 ```
 
-**为什么工具按语义拆模块，而不是一个 `tools.py`。** 二十二个工具是七块独立的业务语义（全局检索 / 导航 / 明细 / 分析 / 共享卡 / 提案 / 报表），合在一个文件里会超过一千行，而真正共用的那部分（会话、异常兜底、审计、账套授权）已经抽到 `tools/base.py` 了 —— 共用的抽走，剩下按语义分开，比按「文件大小」分开更耐改。
+**为什么拆成细粒度领域模块，而不是巨石文件。** v1 时期 `tools/detail.py`（4,448 行）、`schemas.py`（2,522 行）和 `tools/navigation.py`（1,418 行）不断膨胀；v2 将其按领域拆解为 `schemas/` 包（10 模块）和 `tools/` 下 12 个独立工具模块，公共骨架（会话、异常兜底、审计、账套解析）沉淀在 `tools/base.py` 与 `params.py`，每个模块职责单一、易于维护和回归。
 
 #### 请求流
 
@@ -8253,9 +8290,9 @@ MCP 层**不自写聚合**。本项目历史上栽过「导出与页面显示对
 
 **口径标识（`caliber`）是一份固定词表**：`navigation`（账套与年度进度）/ `period`（期间与结账状态）/ `subject`（科目表）/ `context`（账套当前上下文）/ `voucher`（凭证明细）/ `payment`（收付判定）/ `ledger`（**账簿口径，含结转凭证**）/ `report`（**报表口径，排除结转凭证**）/ `report_design`（**报表模板的结构**：行、列、单元格公式）/ `report_change`（**报表模板的改动回执**）/ `shared_card_ledger_line`（共享卡账面侧）/ `shared_card_voucher_links`（**共享卡流水与凭证的关联**：人已确认的核对组）。最后一个区分最要紧：同一个科目在 `ledger` 与 `report` 两种口径下的数，差额**恰是结转凭证金额** —— agent 把两者当同一个数，就会给出一个自相矛盾的结论。
 
-#### 出参契约：`app/mcp/schemas.py` 是唯一来源
+#### 出参契约：`app/mcp/schemas/` 是唯一来源
 
-工具出参**一律用 Pydantic 模型定义**（`app/mcp/schemas.py`）。模型同时给三样东西：
+工具出参**一律用 Pydantic 模型定义**（`app/mcp/schemas/` 包，按领域拆为 10 个子模块并在 `schemas/__init__.py` 统一导出）。模型同时给三样东西：
 
 1. **发布出去的 JSON Schema** —— agent 在 `tools/list` 里看到的就是它，写 agent 代码的人靠它知道 `total` 是分页总数还是命中总数、`paid` 与 `accrued_only` 为什么互斥；
 2. **返回时的校验** —— 工具说「我返回的 `amount` 是字符串」，那它就必须是字符串。字段名拼错、类型漂了，在工具内部就现形，不会拖到 agent 那边才炸；

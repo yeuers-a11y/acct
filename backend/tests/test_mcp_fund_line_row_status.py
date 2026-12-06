@@ -8,7 +8,7 @@ from jsonschema import Draft202012Validator
 from sqlalchemy import select
 
 from app.mcp.server import INSTRUCTIONS, mcp_server
-from app.mcp.tools import detail, sharedcard
+from app.mcp.tools import fund_line as detail, sharedcard
 from app.models import BankStatementRow
 from tests.mcp_helpers import call_tool, call_tool_expect_error, make_principal
 from tests.test_mcp_client_e2e import _run_client, token  # noqa: F401
@@ -167,21 +167,16 @@ def test_状态筛选审计保留筛选条件():
 def test_状态输入契约只加可选参数且明确枚举():
     tools = asyncio.run(mcp_server.list_tools())
     schema = next(tool for tool in tools if tool.name == "get_fund_line").input_schema
-    assert schema["required"] == ["source_id"]
-    # **2026-12-05 第 2 轮加了两个可选参数**：format（json / tsv 紧凑表）
-    # 与 fields（紧凑表裁剪列）—— 明细一多时靠 15 分钟就失效的临时链接
-    # 给不了下游程序。两者都是可选的，required 仍是 source_id。
+    assert schema.get("required", []) == []
     assert set(schema["properties"]) == {
-        "source_id", "from_date", "to_date", "month", "page", "page_size", "order",
-        "row_status", "keyword", "direction", "min_amount", "max_amount",
-        "include_sources", "format", "fields",
+        "source", "book", "subject_code", "card_id", "side",
+        "period", "from_date", "to_date",
+        "row_status", "reconciled", "keyword", "direction",
+        "min_amount", "max_amount", "include_sources",
+        "order", "page", "page_size",
     }
-    fmt_spec = schema["properties"]["format"]
-    assert fmt_spec["default"] == "json"
-    assert set(fmt_spec["enum"]) == {"json", "tsv"}
-    assert "fields" in schema["properties"]
     spec = schema["properties"]["row_status"]
-    assert spec["default"] is None
+    assert spec.get("default") is None
     enum_spec = next(branch for branch in spec["anyOf"] if branch.get("type") == "string")
     assert set(enum_spec["enum"]) == {"OPEN", "POSTED", "IGNORED", "REVIEW"}
     from app.mcp.schemas import FundLineResult, FundLineSummary
@@ -194,9 +189,9 @@ def test_状态输入契约只加可选参数且明确枚举():
     for value in ("", "ALL", [], {}, 1, True, ["OPEN", "BAD"], [1]):
         assert not validator.is_valid(value), value
     text = next(tool for tool in tools if tool.name == "get_fund_line").description
-    assert "row_status" in text and "get_shared_card_ledger_line" in text
+    assert "side=" in text and "both" in text
     assert "共享卡对账工具" not in text and "候选匹配" not in text
-    assert "row_status" in INSTRUCTIONS and "有效人工核对组" in INSTRUCTIONS
+    assert "get_fund_line" in INSTRUCTIONS
 
 
 @pytest.mark.parametrize("status", ["POSTED", ["OPEN", "REVIEW", "OPEN"]])

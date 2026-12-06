@@ -27,8 +27,9 @@ from decimal import Decimal
 import pytest
 from pydantic import ValidationError
 
-from app.mcp.tools.detail import ledger_balance, search_vouchers
-from app.mcp.tools.navigation import find_subjects
+from app.mcp.tools.balance import ledger_balance
+from app.mcp.tools.vouchers import search_vouchers
+from app.mcp.tools.subjects import find_subjects
 from app.models import Book, UserBook
 from tests.conftest import build_voucher_factory
 from tests.mcp_helpers import (call_tool, call_tool_expect_error, make_ctx,
@@ -944,10 +945,10 @@ def test_期间清单_标出有结转凭证的期间(db, book, make_voucher, adm
                  cr=[("5001", "20000.00", "租金收入")], posted=True)
     _carry_forward(db, book, admin_user, "2026-03")
 
-    out = call_tool("list_periods", principal, book_id=book.id)
+    out = call_tool("get_book_overview", principal, book=book.id, include=["periods"])
 
-    march = next(p for p in out["items"] if p["code"] == "2026-03")
-    april = next(p for p in out["items"] if p["code"] == "2026-04")
+    march = next(p for p in out["periods"] if p["code"] == "2026-03")
+    april = next(p for p in out["periods"] if p["code"] == "2026-04")
     assert march["has_carry_forward"] is True
     assert april["has_carry_forward"] is False
     # 每期行不再重复贴年度科目数（64 行只有 6 个值，accounting_context 已按年给过）
@@ -959,7 +960,7 @@ def test_账套快照_给出每年的记账进度(db, book, make_voucher, princi
     make_voucher("2026-03-08", dr=[("1002", "20000.00", "收租")],
                  cr=[("5001", "20000.00", "租金收入")], posted=False)
 
-    out = call_tool("accounting_context", principal, book_id=book.id)
+    out = call_tool("get_book_overview", principal, book_id=book.id)
 
     year = next(y for y in out["years"] if y["year"] == 2026)
     assert year["vouchers"] == 1
@@ -1015,7 +1016,7 @@ def test_数字形态的文本入参被归一成字符串(fn, param):
 
     def _parse(raw):
         return getattr(arg_model.model_validate(
-            {"ctx": make_ctx(), "book_id": 1, "card_id": 1, param: raw}), param)
+            {"ctx": make_ctx(), "book": 1, "card_id": 1, param: raw}), param)
 
     for raw in (1002, 1002.0, Decimal("1002.00")):
         assert _parse(raw) == "1002", raw

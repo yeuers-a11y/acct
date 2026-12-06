@@ -21,7 +21,7 @@ from app.api import mcp_admin
 from app.core.config import settings
 from app.mcp import auth as mcp_auth
 from app.mcp.tools import base as base_mod
-from app.mcp.tools import detail, sharedcard
+from app.mcp.tools import fund_line as detail, sharedcard
 from app.models import AuditLog, BankStatement, McpToken, Subject
 from tests.mcp_helpers import call_tool, make_ctx, make_principal
 
@@ -218,7 +218,7 @@ def test_pure_shared_fund_line_uses_full_issue_count(monkeypatch):
                     lambda tc, card_id, **kwargs: payload)
 
     out = detail.get_fund_line(ctx=make_ctx(make_principal()),
-                               source_id="shared_card:5").model_dump()
+                               source="shared_card:5").model_dump()
 
     assert out["summary"]["issue_count"] == 120
     assert out["summary"]["broken_count"] == 1
@@ -375,8 +375,8 @@ def test_资金卡清单按活科目识别_改编码后账户不消失(db, book,
     account.code = "100299"
     db.commit()
 
-    body = call_tool("list_fund_sources",
+    body = call_tool("get_book_overview",
                      make_principal(admin_user.id, admin_user.username),
-                     book_id=book.id)
-    ids = [source["id"] for source in body["sources"]]
+                     book=book.id, include=["fund_sources"])
+    ids = [source["id"] for source in body["fund_sources"]]
     assert f"account:{book.id}:{account.id}" in ids, body

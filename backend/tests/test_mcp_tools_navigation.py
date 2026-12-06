@@ -163,17 +163,14 @@ def test_list_books_counts_vouchers_per_year(principal, book, make_voucher):
 # --------------------------------------------------------------------- list_periods
 
 def test_list_periods_lists_every_period(principal, book):
-    result = call_tool("list_periods", principal, book_id=book.id)
+    result = call_tool("get_book_overview", principal, book=book.id, include=["periods"])
 
-    assert result["book_id"] == book.id
-    assert result["caliber"]
-    # 字段口径写在工具说明里，notes 只留本次事实 —— 没有本次事实时它是空的，
-    # 不必每次把这 12 期的字段含义再复述一遍。
-    from app.mcp.tools.navigation import _DESC_LIST_PERIODS
-    assert "vouchers 是该期凭证总数" in _DESC_LIST_PERIODS
-    assert "has_carry_forward" in _DESC_LIST_PERIODS
+    assert result["book"]["id"] == book.id
+    assert result["caliber"] == "book_overview"
+    from app.mcp.tools.books import _DESC_BOOK_OVERVIEW
+    assert "periods[]" in _DESC_BOOK_OVERVIEW
     assert result["notes"] == []
-    items = result["items"]
+    items = result["periods"]
     assert len(items) == 12
     assert items[0]["code"] == f"{book.start_year}-01"
     assert items[-1]["code"] == f"{book.start_year}-12"
@@ -189,8 +186,8 @@ def test_list_periods_lists_every_period(principal, book):
 def test_list_periods_counts_vouchers_and_posted(principal, book, make_voucher):
     make_voucher("2026-05-10",
                  dr=[("1122", 100, "应收")], cr=[("1002", 100, "收款")])
-    result = call_tool("list_periods", principal, book_id=book.id)
-    row = next(p for p in result["items"] if p["code"] == f"{book.start_year}-05")
+    result = call_tool("get_book_overview", principal, book=book.id, include=["periods"])
+    row = next(p for p in result["periods"] if p["code"] == f"{book.start_year}-05")
     assert row["vouchers"] == 1
     assert "posted" not in row and "unposted" not in row
 
@@ -218,12 +215,10 @@ def test_list_periods_counts_vouchers_in_one_grouped_query(
             sqlalchemy.event.remove(app_engine, "before_cursor_execute", handler)
 
     with statements() as rows:
-        call_tool("list_periods", principal, book_id=book.id)
+        call_tool("get_book_overview", principal, book=book.id, include=["periods"])
 
     grouped = [sql for sql in rows
                if "FROM voucher" in sql and "GROUP BY" in sql]
-    # **两条分组聚合**（真实使用第 4 轮）：凭证计数 + 结转凭证张数。
-    # 两条都不是「一条期间一条 SQL」的逐期查询 —— 那才是 N+1。
     assert len(grouped) == 2, grouped
     per_period = [sql for sql in rows
                   if "FROM voucher" in sql and "GROUP BY" not in sql
@@ -380,12 +375,9 @@ def test_find_subjects_rejects_unknown_category(principal, book):
 # --------------------------------------------------------------------- accounting_context
 
 def test_accounting_context_reports_current_state(principal, book):
-    result = call_tool("accounting_context", principal, book_id=book.id)
+    result = call_tool("get_book_overview", principal, book=book.id, include=["context"])
 
-    assert result["caliber"]
-    # 字段含义在工具说明里；这本账没有口径备忘，notes 就该是空的 ——
-    # 从前那种「每次都把 current_period / years[] / templates 讲一遍」的
-    # 静态复述已经删了。
+    assert result["caliber"] == "book_overview"
     assert result["notes"] == []
     assert result["book"]["id"] == book.id
     assert result["book"]["name"] == book.name
@@ -394,27 +386,21 @@ def test_accounting_context_reports_current_state(principal, book):
     assert result["book"]["start_month"] == book.start_month
     assert result["book"]["subject_code_rule"] == book.subject_code_rule
 
-    assert result["current_accounting_year"] == book.start_year
+    assert result["current_year"] == book.start_year
     assert [row["year"] for row in result["years"]] == [book.start_year]
     assert result["years"][0]["subject_count"] > 0
     assert result["years"][0]["vouchers"] == 0
     assert result["years"][0]["closed"] == 0
-
-    assert result["subject_count"] > 0
-    assert result["voucher_count"] == 0
     assert result["latest_closed_period"] is None
 
 
 def test_accounting_context_has_current_period_without_vouchers(principal, book):
-    """账上一张凭证都没有时，**当前期仍然有值**（取最后一个期间）。
-
-    答「没有当前期」会让 agent 以为这本账不能用；它只是还没记第一张凭证。
-    """
-    result = call_tool("accounting_context", principal, book_id=book.id)
+    """账上一张凭证都没有时，**当前期仍然有值**（取最后一个期间）。"""
+    result = call_tool("get_book_overview", principal, book=book.id, include=["context"])
     assert result["current_period"] is not None
     assert result["current_period"]["code"] == f"{book.start_year}-12"
     assert result["current_period"]["locked"] is False
-    assert result["voucher_count"] == 0
+    assert result["years"][0]["vouchers"] == 0
 
 
 def test_accounting_context_reads_authorization_once(principal, book):
@@ -434,7 +420,7 @@ def test_accounting_context_reads_authorization_once(principal, book):
 
     sqlalchemy.event.listen(app_engine, "before_cursor_execute", handler)
     try:
-        call_tool("accounting_context", principal, book_id=book.id)
+        call_tool("get_book_overview", principal, book=book.id, include=["context"])
     finally:
         sqlalchemy.event.remove(app_engine, "before_cursor_execute", handler)
 
@@ -455,7 +441,7 @@ def test_accounting_context_prefers_user_templates(principal, book, db):
     db.add_all([override, custom])
     db.commit()
 
-    result = call_tool("accounting_context", principal, book_id=book.id)
+    result = call_tool("get_book_overview", principal, book_id=book.id)
     templates = result["templates"]
     by_code = {item["code"]: item for item in templates}
     assert by_code["INCOME_SHEET"]["id"] == override.id
@@ -463,7 +449,7 @@ def test_accounting_context_prefers_user_templates(principal, book, db):
     assert by_code["CUSTOM_CASH"]["name"] == "自定义现金表"
     assert templates[0]["builtin"] is False
     # 「用户模板优先」的取数规则写在工具说明里；返回体的**顺序**就是它生效的证据。
-    from app.mcp.tools.navigation import _DESC_ACCOUNTING_CONTEXT
+    from app.mcp.tools.books import _DESC_BOOK_OVERVIEW as _DESC_ACCOUNTING_CONTEXT
     assert "builtin=false" in _DESC_ACCOUNTING_CONTEXT
 
 
@@ -476,16 +462,15 @@ def test_accounting_context_uses_accounting_year_not_server_year(
     _make_voucher(db, prior_year_book, admin_user, date(year, 3, 10),
                   dr=[("1122", 100, "应收")], cr=[("1002", 100, "收款")])
 
-    result = call_tool("accounting_context", principal, book_id=prior_year_book.id)
-    assert result["current_accounting_year"] == year
+    result = call_tool("get_book_overview", principal, book=prior_year_book.id, include=["context"])
+    assert result["current_year"] == year
     assert result["current_period"]["code"] == f"{year}-03"
-    assert result["voucher_count"] == 1
     assert result["years"][0]["vouchers"] == 1
     assert result["years"][0]["year"] == year
 
 
 def test_accounting_context_cash_subjects_only_cash(principal, book):
-    result = call_tool("accounting_context", principal, book_id=book.id)
+    result = call_tool("get_book_overview", principal, book_id=book.id)
     codes = {item["code"] for item in result["cash_subjects"]}
     assert codes == {"1001", "1002", "1012"}
     assert all(item["code"].startswith(("1001", "1002", "1012"))
@@ -508,17 +493,14 @@ def test_accounting_context_counts_locked_periods(principal, book, db):
     )
     db.commit()
 
-    result = call_tool("accounting_context", principal, book_id=book.id)
+    result = call_tool("get_book_overview", principal, book=book.id, include=["context", "periods"])
     assert result["years"][0]["closed"] == 3
-    # 已结账的期间照读不误。
-    periods = call_tool("list_periods", principal, book_id=book.id)
-    assert sum(1 for p in periods["items"] if p["locked"]) == 3
+    assert sum(1 for p in result["periods"] if p["locked"]) == 3
 
 
 # --------------------------------------------------------------------- 权限
 
-@pytest.mark.parametrize("tool_name", ["list_periods", "find_subjects",
-                                       "accounting_context"])
+@pytest.mark.parametrize("tool_name", ["find_subjects", "get_book_overview"])
 def test_book_tools_forbid_without_grant(other_principal, book, tool_name):
     """令牌绑定的用户没有这本账的授权 ⇒ 结构化 forbidden，**不是**异常、不是 500。"""
     failure = call_tool_expect_error(tool_name, other_principal, book_id=book.id)

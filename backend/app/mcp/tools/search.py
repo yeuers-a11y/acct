@@ -73,12 +73,17 @@ from app.mcp.errors import (
 )
 from app.mcp.schemas import GlobalSearchResult
 from app.mcp.tools.base import (
+    BookRefs,
+    DateStr,
     LooseText,
+    OptionalBookRef,
     add_readonly_tool,
     current_tool_context,
     envelope,
     mcp_tool,
     require_book,
+    resolve_book,
+    resolve_books,
 )
 from app.models import (
     BankStatement,
@@ -97,27 +102,12 @@ ALL_SCOPES = ("books", "subjects", "vouchers", "bank", "invoices")
 MAX_GLOBAL_LIMIT = 50
 
 _DESC_GLOBAL_SEARCH = (
-    "跨账套、跨年度、跨实体的一站式模糊定位入口。**当用户没说清哪本账、哪一年、"
-    "或不确定关键词/金额藏在科目、凭证摘要、银行流水还是发票里时，优先调这个工具**。"
-    "不传 book_id 时自动扫描当前用户全部有权限的活跃账套（默认跳过已归档账套，"
-    "传 include_archived=true 可包含归档账套）；也支持用 book_keyword 按账套名/公司名/别名/口径备忘收敛。"
-    "query 支持空格分隔的多词 AND 匹配（如 '张三 租金'），并自动识别混合标识（如 '2#712'、'2#712黄晓楠'、"
-    "'云座2号/712'）按楼栋变体与房号/人名联合匹配完整科目路径与凭证摘要；纯数字 query（如 '12800'）会自动同步按绝对值反查金额。"
-    "amount / min_amount / max_amount 按**绝对值**反查（兼容红字负数），同时匹配单条分录、"
-    "整张凭证合计、银行/共享卡流水与发票价税合计。"
-    "原生支持跨年 date_from/date_to，不会被悄悄夹窄。"
-    "返回体包含：book_hits[]（凭证命中按账套×年度分布，**不做跨账套金额合计**）、"
-    "touched_subjects[]（命中凭证/摘要的分录最常落脚的科目及完整路径 path 与 subject_id，即使关键词只写在摘要里也能直接定位科目）、"
-    "books[] / subjects[]（含完整 path）/ vouchers[] / fund_sources[] / bank_hits[] / invoices[] 各维度 Top-N 预览"
-    "与 next_steps[] 精查指引（直接带出 book_id / year / subject_id / voucher_id / source_id）。"
-    "actions[] 给出可直接调用的结构化参数：收敛动作是 global_search 自己按账套/年度收窄、"
-    "其余条件原样重放（不翻译成 search_vouchers 的参数 —— 那会悄悄丢掉科目全路径与金额 OR 语义）；"
-    "预览动作按 voucher_id 精查单张凭证，不等于全部命中。"
-    "**返回体形状（键名以这里为准）**：命中分布 book_hits[]、账套 books[]、科目 subjects[]、"
-    "命中分录最常落脚的科目 touched_subjects[]、凭证预览 vouchers[]、资金卡 fund_sources[]、"
-    "银行流水 bank_hits[]、发票 invoices[]、下钻指引 next_steps[] 与 actions[]。"
-    "**vouchers[] 的 total_debit 是整张凭证的借方合计，不是命中金额** —— 一张凭证里合并了"
-    "几十个租户时它会到几十万；命中条目自己的金额看 matched_debit / matched_credit。"
+    "跨账套、跨年度、跨实体的一站式模糊定位入口（用户没说清账套/年度/来源时首选）。"
+    "默认扫全部活跃授权账套（include_archived=true 含归档）；支持空格多词 AND、混合标识（如 '2#712'）联合匹配科目路径与摘要，"
+    "纯数字 query 自动按绝对值同步反查金额；amount/min_amount/max_amount 按绝对值同时匹配分录、凭证合计、银行流水与发票。"
+    "返回 book_hits[]（账套×年度分布，不做集团合计）、touched_subjects[]（命中分录最常落脚的科目与 path）、"
+    "books/subjects/vouchers/fund_sources/bank_hits/invoices 预览及可直接调用的 actions[]。"
+    "注意：vouchers[].total_debit 是整张凭证合计，命中分录自身金额看 matched_debit/matched_credit。"
 )
 
 
@@ -1351,40 +1341,26 @@ def _search_invoices_global(
 @mcp_tool(name="global_search", description=_DESC_GLOBAL_SEARCH)
 def global_search(
     ctx: Context,
-    query: Annotated[LooseText, Field(
-        description="自由搜索词（支持空格多词 AND，如 '张三 租金'、'尾号3756'、'物业'）；"
-                    "纯数字（如 '12800'）会自动同步按绝对值反查金额")] = None,
-    amount: Annotated[Optional[Union[str, Decimal]], Field(
-        description="精确金额反查（元，字符串或数字都行；按绝对值匹配，兼容红字负数，"
-                    "同时命中分录、凭证合计、银行流水与发票）")] = None,
-    min_amount: Annotated[Optional[Union[str, Decimal]], Field(
-        description="金额下界（元，按绝对值匹配；与 amount 互斥）")] = None,
-    max_amount: Annotated[Optional[Union[str, Decimal]], Field(
-        description="金额上界（元，按绝对值匹配；与 amount 互斥）")] = None,
-    book_id: Annotated[Optional[int], Field(
-        description="可选：限定单个账套 id；不传则扫描当前用户全部有权限的活跃账套")] = None,
-    book_ids: Annotated[Optional[list[int]], Field(
-        description="可选：限定多个账套 id；任一无权整次报 forbidden")] = None,
-    book_keyword: Annotated[LooseText, Field(
-        description="可选：按账套名、公司名或别名模糊缩小账套范围（支持空格多词 AND）")] = None,
-    include_archived: Annotated[bool, Field(
-        description="跨账套扫描时是否包含已收起归档的账套；默认 false（仅扫活跃账套，提速降噪）")] = False,
-    year: Annotated[Optional[int], Field(
-        description="可选：限定单个年度（凭证/科目按会计期间年度，发票按开票日期自然年，银行流水按交易日期自然年）；不传则跨全部年度扫描")] = None,
-    date_from: Annotated[Optional[str], Field(
-        description="可选：日期下界（YYYY-MM-DD，原生支持跨年）")] = None,
-    date_to: Annotated[Optional[str], Field(
-        description="可选：日期上界（YYYY-MM-DD，原生支持跨年）")] = None,
-    scopes: Annotated[Optional[list[str]], Field(
-        description="可选：指定扫描维度，支持 books / subjects / vouchers / bank / invoices；"
-                    "不传表示全维度（仅查金额时自动聚焦 vouchers / bank / invoices）")] = None,
-    limit: Annotated[int, Field(
-        description=f"每个维度最多返回多少条预览；默认 10，最多 {MAX_GLOBAL_LIMIT}"
-                    "（凭证分布概览 book_hits 始终覆盖全部命中账套）")] = 10,
+    query: Annotated[LooseText, Field(description="自由搜索词（空格 AND，支持 '2#712'；纯数字自动反查金额）")] = None,
+    amount: Annotated[Optional[Union[str, Decimal]], Field(description="精确金额反查（绝对值，兼容红字）")] = None,
+    min_amount: Annotated[Optional[Union[str, Decimal]], Field(description="金额下界（绝对值，与 amount 互斥）")] = None,
+    max_amount: Annotated[Optional[Union[str, Decimal]], Field(description="金额上界（绝对值，与 amount 互斥）")] = None,
+    book: OptionalBookRef = None,
+    books: BookRefs = None,
+    book_keyword: Annotated[LooseText, Field(description="按账套名/公司名/别名模糊收窄范围")] = None,
+    include_archived: Annotated[bool, Field(description="跨账套时是否含归档账套（默认 false）")] = False,
+    year: Annotated[Optional[int], Field(description="限定单个年度（不传跨全部年度）")] = None,
+    from_date: DateStr = None,
+    to_date: DateStr = None,
+    scopes: Annotated[Optional[list[str]], Field(description="扫描维度：books/subjects/vouchers/bank/invoices")] = None,
+    limit: Annotated[int, Field(description=f"每维度预览条数（默认 10，上限 {MAX_GLOBAL_LIMIT}）")] = 10,
 ) -> GlobalSearchResult:
     """跨账套、跨年度、跨实体的一站式模糊定位。"""
     tc = current_tool_context(ctx)
     db = tc.db
+
+    date_from = from_date
+    date_to = to_date
 
     tokens, dropped_tokens = split_keywords_with_overflow(query)
     clauses, was_decomposed = decompose_search_clauses(tokens)
@@ -1423,36 +1399,30 @@ def global_search(
     )
     eff_limit = max(1, min(int(limit or 10), MAX_GLOBAL_LIMIT))
 
-    # 权限与账套范围解析（单次查库，绝不泄露无权账套）
-    explicit_ids: list[int] = []
-    if book_id is not None:
-        explicit_ids.append(int(book_id))
-    if book_ids is not None:
-        if not book_ids:
-            raise McpBadRequest("book_ids 不要传空数组；不限定账套请省略该参数")
-        for raw in book_ids:
-            try:
-                bid = int(raw)
-            except (TypeError, ValueError):
-                raise McpBadRequest(f"book_ids 里只能是账套 id（整数），收到 {raw!r}") from None
-            if bid <= 0:
-                raise McpBadRequest(f"book_ids 里的账套 id 必须为正整数，收到 {bid}")
-            if bid not in explicit_ids:
-                explicit_ids.append(bid)
+    # 权限与账套范围解析（支持 ID 或账套名/关键词，单次查库绝不泄露无权账套）
+    explicit_books: list[Book] = []
+    seen_explicit: set[int] = set()
+    if book is not None:
+        rb = resolve_book(tc, book)
+        seen_explicit.add(rb.id)
+        explicit_books.append(rb)
+    if books is not None:
+        if not books:
+            raise McpBadRequest("books 不要传空数组；不限定账套请省略该参数")
+        for rb in resolve_books(tc, books):
+            if rb.id not in seen_explicit:
+                seen_explicit.add(rb.id)
+                explicit_books.append(rb)
 
-    explicit_scoped = bool(explicit_ids)
+    explicit_scoped = bool(explicit_books)
     skipped_archived = 0
     all_auth_full = accessible_books_with_archived(db, tc.principal)
     all_auth_rows = [(b, role) for b, role, _arch in all_auth_full]
     archived_map = {b.id: arch for b, _role, arch in all_auth_full}
 
     if explicit_scoped:
-        # 逐个显式鉴权：任一无权整次 403
-        target_pairs: list[tuple[Book, str]] = []
         role_by_id = {b.id: role for b, role in all_auth_rows}
-        for bid in explicit_ids:
-            b = require_book(tc, bid)
-            target_pairs.append((b, role_by_id.get(b.id, "")))
+        target_pairs = [(b, role_by_id.get(b.id, "")) for b in explicit_books]
     else:
         target_pairs = []
         for b, role in all_auth_rows:
@@ -1608,7 +1578,7 @@ def global_search(
         """
         args: dict[str, Any] = {"scopes": list(active_scopes)}
         if target_book_id is not None:
-            args["book_id"] = int(target_book_id)
+            args["book"] = int(target_book_id)
         if target_year is not None:
             args["year"] = int(target_year)
         if query:
@@ -1620,15 +1590,15 @@ def global_search(
         if amt_max is not None:
             args["max_amount"] = money_str(amt_max)
         if d_from is not None:
-            args["date_from"] = d_from.isoformat()
+            args["from_date"] = d_from.isoformat()
         if d_to is not None:
-            args["date_to"] = d_to.isoformat()
+            args["to_date"] = d_to.isoformat()
         if include_archived:
             args["include_archived"] = True
         return args
 
     def add_preview_actions(hit) -> None:
-        args = {"book_id": hit["book_id"], "year": hit["year"],
+        args = {"book": hit["book_id"], "year": hit["year"],
                 "voucher_ids": [hit["voucher_id"]], "include_entries": True}
         actions.append({
             "tool": "search_vouchers",
@@ -1667,10 +1637,10 @@ def global_search(
             else f"命中 {ts0['hit_entries']} 条分录"
         )
         next_steps.append(
-            f"命中分录最常落脚在科目「{ts0['code']} {ts0['path']}」（book_id={ts0['book_id']}, {ts0['year']} 年，"
+            f"命中分录最常落脚在科目「{ts0['code']} {ts0['path']}」（book={ts0['book_id']}, {ts0['year']} 年，"
             f"subject_id={ts0['subject_id']}，{hit_desc}），"
-            f"可调用 get_account_ledger_line(book_id={ts0['book_id']}, subject_code='{ts0['code']}', "
-            "from_period_code='earliest') 查看完整明细账或加 keyword 按摘要拆户（大明细可加 format='tsv'）。")
+            f"可调用 query_ledger_detail(book={ts0['book_id']}, subject_code='{ts0['code']}', "
+            "from_period='earliest') 查看完整明细账或加 keyword 按摘要拆户。")
     last_period: dict[tuple[int, int], str] = {}
     need_period_books = sorted({
         *(s["book_id"] for s in subjects_out[:1]),
@@ -1690,18 +1660,18 @@ def global_search(
         s0 = subjects_out[0]
         s0_period = last_period.get((s0["book_id"], s0["year"]))
         next_steps.append(
-            f"科目命中「{s0['code']} {s0['path']}」（book_id={s0['book_id']}, {s0['year']} 年），"
-            + (f"可调用 ledger_balance(book_id={s0['book_id']}, subject_ids=[{s0['subject_id']}], "
-               f"period_code='{s0_period}') 查看该年度最后一期余额。"
+            f"科目命中「{s0['code']} {s0['path']}」（book={s0['book_id']}, {s0['year']} 年），"
+            + (f"可调用 ledger_balance(book={s0['book_id']}, subject_ids=[{s0['subject_id']}], "
+               f"period='{s0_period}') 查看该年度最后一期余额。"
                if s0_period else
                f"该账套 {s0['year']} 年还没有会计期间，暂无余额可查。"))
         if s0_period:
             actions.append({
                 "tool": "ledger_balance",
                 "arguments": {
-                    "book_id": s0["book_id"],
+                    "book": s0["book_id"],
                     "subject_ids": [s0["subject_id"]],
-                    "period_code": s0_period,
+                    "period": s0_period,
                 },
                 "description": f"{s0['year']} 年度最后一期的余额，不沿用当前在记年度",
             })
@@ -1710,25 +1680,25 @@ def global_search(
         t0_period = last_period.get((t0["book_id"], t0["year"]))
         if t0_period:
             actions.append({
-                "tool": "get_account_ledger_line",
+                "tool": "query_ledger_detail",
                 "arguments": {
-                    "book_id": t0["book_id"],
+                    "book": t0["book_id"],
                     "subject_id": t0["subject_id"],
-                    "period_code": t0_period,
-                    "from_period_code": "earliest",
+                    "period": t0_period,
+                    "from_period": "earliest",
                 },
                 "description": f"跨年查看 {t0['code']} 的完整明细账（区间超过上限时按提示分段）",
             })
     if fund_sources_out:
         f0 = fund_sources_out[0]
         next_steps.append(
-            f"资金卡命中「{f0['name']}」（source_id={f0['source_id']}），"
-            f"可调用 get_fund_line(source_id='{f0['source_id']}') 查看银行流水。")
+            f"资金卡命中「{f0['name']}」（source={f0['source_id']}），"
+            f"可调用 get_fund_line(source='{f0['source_id']}') 查看银行流水或传 side='both' 对比双侧。")
     elif bank_hits_out:
         b0 = bank_hits_out[0]
         next_steps.append(
             f"银行流水命中 {bank_total} 条（最新在 {b0['source_id']}），"
-            f"可调用 get_fund_line(source_id='{b0['source_id']}') 核对资金线。")
+            f"可调用 get_fund_line(source='{b0['source_id']}') 核对资金线。")
     if invoices_out:
         unvouchered = sum(1 for inv in invoices_out if not inv.get("voucher_id"))
         if unvouchered:

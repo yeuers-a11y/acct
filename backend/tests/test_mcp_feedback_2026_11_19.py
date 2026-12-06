@@ -84,7 +84,7 @@ def test_余额与月度明细也带同一套分页块(db, book, make_voucher, p
     assert balance["paging"]["total"] == balance["total"]
     assert balance["paging"]["page_size_effective"] == 2
 
-    detail = call_tool("monthly_detail", principal, book_id=book.id,
+    detail = call_tool("query_ledger_detail", principal, book_id=book.id,
                        period_code="2026-10", code_prefix="5602", page_size=1)
     assert detail["paging"]["returned"] == len(rows_of(detail)) == 1
     assert detail["paging"]["total"] == 2
@@ -101,7 +101,7 @@ def test_账户账面线也带分页块(db, book, make_voucher, principal):
     subject_id = db.scalar(select(Subject.id).where(
         Subject.book_id == book.id, Subject.year == 2026, Subject.code == "1002"))
 
-    out = call_tool("get_account_ledger_line", principal, book_id=book.id,
+    out = call_tool("query_ledger_detail", principal, book_id=book.id,
                     subject_id=subject_id, period_code="2026-10", page_size=1)
 
     assert out["paging"]["returned"] == len(rows_of(out)) == 1
@@ -115,9 +115,9 @@ def test_结转默认值差异写在两个工具的说明里():
     所以至少要在说明里写清「另一个工具默认相反」—— 同一笔收入两边数不一样
     时，agent 得先想到是这个差。
     """
-    from app.mcp.tools import detail
+    from app.mcp.tools import balance, ledger_detail
 
-    assert "monthly_detail" in detail.ledger_balance.__doc__
-    assert "相反" in detail.ledger_balance.__doc__
-    assert "search_vouchers" in detail.monthly_detail.__doc__
-    assert "相反" in detail.monthly_detail.__doc__
+    assert "query_ledger_detail" in balance.ledger_balance.__doc__
+    assert "相反" in balance.ledger_balance.__doc__
+    assert "search_vouchers" in ledger_detail.query_ledger_detail.__doc__
+    assert "相反" in ledger_detail.query_ledger_detail.__doc__

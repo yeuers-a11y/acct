@@ -19,13 +19,12 @@ from pydantic import BaseModel
 
 from app.core.config import settings
 from app.mcp.schemas import ProposalSummary
-from app.mcp.tools import (analysis, detail, navigation, proposals, reports,
-                           search, sharedcard)
+from app.mcp.tools import TOOL_MODULES
 
 from tests.test_mcp_auth import issue
 from tests.test_mcp_self_service import call_tool
 
-MODULES = (navigation, search, detail, analysis, reports, proposals, sharedcard)
+MODULES = TOOL_MODULES
 
 
 @pytest.fixture
@@ -67,22 +66,19 @@ def test_产出的每个顶层键都在出参模型里声明过(
     assert code == 200 and made.get("proposal"), made
 
     calls = {
-        "accounting_context": {"book_id": book.id},
-        "list_periods": {"book_id": book.id},
-        "find_subjects": {"book_id": book.id, "keyword": "银行"},
+        "get_book_overview": {"book": book.id},
+        "find_subjects": {"book": book.id, "keyword": "银行"},
         "list_books": {},
-        "ledger_balance": {"book_id": book.id, "period_code": "2026-03"},
-        "search_vouchers": {"book_id": book.id, "year": 2026, "include_entries": True},
-        "monthly_detail": {"book_id": book.id, "period_code": "2026-03",
-                           "code_prefix": "5602"},
-        "income_expense_trend": {"book_id": book.id, "year": 2026},
-        "render_report": {"book_id": book.id, "period_code": "2026-03",
+        "ledger_balance": {"book": book.id, "period": "2026-03"},
+        "search_vouchers": {"book": book.id, "year": 2026, "include_entries": True},
+        "query_ledger_detail": {"book": book.id, "period": "2026-03", "code_prefix": "5602"},
+        "income_expense_trend": {"book": book.id, "year": 2026},
+        "render_report": {"book": book.id, "period": "2026-03",
                           "template_code": "INCOME_SHEET"},
-        "get_report_design": {"book_id": book.id, "template_code": "INCOME_SHEET"},
-        "global_search": {"book_id": book.id, "query": "房租"},
-        "list_fund_sources": {"book_id": book.id},
-        "get_account_ledger_line": {"book_id": book.id, "subject_code": "1002",
-                                    "period_code": "2026-03"},
+        "get_report_design": {"book": book.id, "template_code": "INCOME_SHEET"},
+        "global_search": {"book": book.id, "query": "房租"},
+        "get_fund_line": {"book": book.id, "subject_code": "1002", "period": "2026-03", "side": "both"},
+        "batch_query": {"calls": [{"tool": "list_books", "arguments": {}}]},
         "get_change_proposal": {"proposal_id": made["proposal"]["id"]},
     }
     models = _output_models()

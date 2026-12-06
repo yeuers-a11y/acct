@@ -121,13 +121,13 @@ def test_撤销账套授权后agent立刻被挡住(db, book, admin_user, princip
 
     who = make_principal(user_id=staff.id, username=staff.username)
     # 授权在 ⇒ 读得到
-    assert call_tool("list_periods", who, book_id=book.id)["items"]
+    assert call_tool("get_book_overview", who, book=book.id, include=["periods"])["periods"]
 
     # 撤销授权 ⇒ 立刻 403
     db.delete(link)
     db.commit()
 
-    failure = call_tool_expect_error("list_periods", who, book_id=book.id)
+    failure = call_tool_expect_error("get_book_overview", who, book=book.id, include=["periods"])
     assert failure.code == "forbidden"
     assert failure.message == "没有该账套的访问权限"
 
@@ -150,13 +150,13 @@ def test_新增账套授权后agent立刻看得到(db, admin_user, principal):
     db.commit()
 
     who = make_principal(user_id=staff.id, username=staff.username)
-    failure = call_tool_expect_error("list_periods", who, book_id=book.id)
+    failure = call_tool_expect_error("get_book_overview", who, book=book.id, include=["periods"])
     assert failure.code == "forbidden"
 
     db.add(UserBook(user_id=staff.id, book_id=book.id, role="VIEWER"))
     db.commit()
 
-    assert call_tool("list_periods", who, book_id=book.id)["book_id"] == book.id
+    assert call_tool("get_book_overview", who, book=book.id, include=["periods"])["book"]["id"] == book.id
 
 
 # --------------------------------------------------------------------- 多 worker
@@ -173,7 +173,7 @@ def test_连续二十次调用都正常(client, auth, admin_user, book):
     token = issue(client, auth, admin_user.id)
     for i in range(20):
         r = mcp_post(client, token, "tools/call",
-                     {"name": "list_periods", "arguments": {"book_id": book.id}},
+                     {"name": "get_book_overview", "arguments": {"book": book.id, "include": ["periods"]}},
                      request_id=i + 1)
         assert r.status_code == 200, f"第 {i + 1} 次调用失败：{r.status_code} {r.text[:200]}"
         payload = json.loads(
@@ -206,16 +206,13 @@ def test_agent能拿到完整的工具清单(client, auth, admin_user, monkeypat
     names = {t["name"] for t in tools}
     assert names == {
         "global_search",
-        "list_books", "list_periods", "find_subjects", "search_vouchers",
-        "ledger_balance", "monthly_detail",
-        "get_fund_line", "income_expense_trend", "render_report", "accounting_context",
-        "list_fund_sources", "get_shared_card_ledger_line",
-        "get_account_ledger_line", "get_shared_card_voucher_links",
-        "link_shared_card_vouchers", "unlink_shared_card_vouchers",
-        "propose_voucher_changes", "propose_accounting_changes",
-        "get_change_proposal",
-        "get_report_design", "modify_report",
-        "update_book_notes",
+        "list_books", "get_book_overview", "find_subjects", "search_vouchers",
+        "ledger_balance", "query_ledger_detail",
+        "get_fund_line", "get_shared_card_links",
+        "income_expense_trend", "render_report", "get_report_design",
+        "get_change_proposal", "read_artifact", "batch_query",
+        "update_book_notes", "manage_shared_card_links",
+        "modify_report", "propose_voucher_changes", "propose_accounting_changes",
     }
     for tool in tools:
         assert tool.get("description"), f"工具 {tool['name']} 没有说明"

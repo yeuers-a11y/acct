@@ -115,7 +115,7 @@ def test_ledger_balance_code_prefixes_and_cross_book(db, book, admin_user, make_
         "ledger_balance", principal,
         book_id=book.id, book_ids=[other.id],
     )
-    assert err_no_pc.code == "bad_request" and "period_code" in err_no_pc.message
+    assert err_no_pc.code == "bad_request" and "period" in err_no_pc.message
 
     from app.models import Period, Subject
     p_2026_03 = db.query(Period).filter_by(book_id=book.id, year=2026, month=3).one()
@@ -165,7 +165,7 @@ def test_book_aliases_http_and_mcp_discovery(client, auth, db, admin_user, princ
     assert "3756" in lb["items"][0]["aliases"]
 
     # accounting_context 透出 aliases
-    ctx_out = call_tool("accounting_context", principal, book_id=bid)
+    ctx_out = call_tool("get_book_overview", principal, book_id=bid)
     assert "莫干山" in ctx_out["book"]["aliases"]
 
     # global_search 按别名直接定位账套
@@ -203,6 +203,7 @@ def test_mcp_prompts_registered_and_usable_e2e(client, auth, admin_user):
         "check_payment",
         "counterparty_balance",
         "boss_monthly_brief",
+        "reconcile_bank",
     }
 
     res = asyncio.run(mcp_server.get_prompt("locate_anything", {"query": "张三房租"}))
@@ -213,7 +214,7 @@ def test_mcp_prompts_registered_and_usable_e2e(client, auth, admin_user):
     # 审查 #13 回归：counterparty_balance 无参分支必须给出合法的 book_id + period_code 调用模板
     cp_res = asyncio.run(mcp_server.get_prompt("counterparty_balance", {}))
     cp_txt = cp_res.messages[0].content.text
-    assert "book_id=" in cp_txt and "period_code=" in cp_txt
+    assert "book=" in cp_txt and "period=" in cp_txt
 
     # 真实 MCP SDK 客户端走 Streamable HTTP 端到端调用 prompts/list & prompts/get
     import anyio
