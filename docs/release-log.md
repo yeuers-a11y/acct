@@ -12,6 +12,34 @@
 
 ---
 
+## 2026-12-07 · 本地（MCP 紧凑 JSON 行级冗余精简：12 项实测较旧管道表再降 20.5%）`4cc6216`
+
+**上的是什么**：**本轮仅本地提交，尚未发布到生产机**，生产机版本仍是 `def63805fa5f`。
+本轮 HEAD = `4cc6216`（2 个文件，+128 / −32）：
+
+- `query_ledger_detail(account)` 省略与顶层 `subject` 相同的每行 `sc`/`sn`；`prefix` 模式省略每行重复 `sid`/`sn` 与零金额列；
+- `ledger_balance` / `find_subjects` 将全行恒定的 `cat`/`dr` 提升至 `row_defaults`，省略零发生额列与未变动 `open`；
+- `search_vouchers` 纯列表省略乐观锁 `ver` 与冗余 `src`，平衡凭证合并为 `amt`（展开分录时保留 `ver`）；
+- `income_expense_trend` 仅对无凭证月份显式标 `has_vouchers=false`，`subjects_included` 省略零金额列。
+
+### 闸门
+
+| 闸门 | 结果 | 说明 |
+| --- | --- | --- |
+| `tests/test_mcp_compact.py` | **13 passed** | 含新增 `test_per_row_redundancy_trimming_rules` 回归用例 |
+| `tests/test_mcp_tools_detail.py` / `test_mcp_v2_infrastructure.py` / `test_mcp_output_contract.py` | **通过** | 与紧凑输出联动的核心契约与基础设施测试通过 |
+| 12 项真实查询体积基准 | **70,695 B** | 原始 JSON 163,890 B（−56.9%） / 旧版管道表 88,929 B（**−20.5%**） |
+| `tools/check-release-log.py` / `tools/check-forbidden.py` | **通过** | 流水格式与禁用写法检查通过 |
+
+**没跑的闸门**：未跑非 MCP 全量后端 pytest、未跑前端单测与构建、未发布生产机、未推送远端。
+
+### 已知问题 / 待办
+
+1. **待推送与按需发布生产**：`31f4bf8`、`4cc6216` 及对应流水提交均在本地 `master`。
+2. **主工作区遗留未跟踪临时文件**：`backend/tests/test_zz_probe_balance.py` 与 `backend/tests/test_zz_probe_batch.py` 未纳入提交。
+
+---
+
 ## 2026-12-07 · 本地（MCP v3 LLM 原生紧凑 JSON 返回体与全链路易用性升级）`31f4bf8`
 
 **上的是什么**：**本轮仅本地提交，尚未发布到生产机**，生产机版本仍是 `def63805fa5f`。
