@@ -12,6 +12,41 @@
 
 ---
 
+## 2026-12-07 · 本地（MCP v3 LLM 原生紧凑 JSON 返回体与全链路易用性升级）`31f4bf8`
+
+**上的是什么**：**本轮仅本地提交，尚未发布到生产机**，生产机版本仍是 `def63805fa5f`。
+本轮 HEAD = `31f4bf8`，16 个文件、+2734 / −2183：
+
+| 模块 | 内容 |
+| --- | --- |
+| 紧凑输出层（`compact.py`） | 由 Markdown 管道表 / 自定义 `k=v` DSL 升级为面向 LLM 的单行紧凑结构化 JSON：顶层统一 `tool`/`caliber`/`book`/`period`/`unit`/`sign`/`summary`/`total`/`returned`/`truncated`/`notes`/`next`，行数组采用短稳定键、精确裸数字与单字母方向 `D`/`C`，科目全路径 `sp` 仅首次出现输出，原生 JSON 无损承载多行 `accounting_notes` 与 `batch_query` 子结果 |
+| 口径与符号统一（`base.py` / `server.py` / `compact.py`） | `resolve_book` 自动向出口槽位写入账套名；`ledger_balance` 与 `find_subjects(include_balance=true)` 统一按「借正贷负」输出带符号余额；`truncated` 恒显式布尔声明 |
+| 摘要、分层与可行动错误（`vouchers.py` / `search.py` / `caliber.py` / `server.py`） | `search_vouchers` 单 SQL 补充命中分录借贷方合计 `summary`；`global_search` 下钻改为跨年 `subject_code` 并带入拆户 `keyword`、提升至 `next[0]`；明细/检索类工具未传 `page_size` 默认 20 条 + 全期 `summary`，`get_book_overview` 超 20 期自动折叠历史已结账期间；错误返回合法 JSON、剥离 Python 栈帧并附 `valid`/`example` 与候选账套 `next` |
+| 说明与测试（`server.py` / `resources.py` / `tests/test_mcp_*.py`） | 同步更新 `INSTRUCTIONS`、`cwq://guide/caliber` 资源手册与 MCP 回归用例 |
+
+**迁移**：本轮没有新迁移（库结构未变动）。
+
+### 闸门
+
+| 闸门 | 结果 | 说明 |
+| --- | --- | --- |
+| MCP 全量 pytest（`tests/test_mcp_*.py`） | **全部通过** | 首次全量 819 passed / 2 failed，修完 2 处后复跑 `test_mcp_compact.py` / `test_mcp_navigation_fund_quality.py` / `test_mcp_output_contract.py` 30/30 passed，最终 `test_mcp_compact.py` 12/12 passed（带 `PLUGIN_ENABLED=false MCP_REPORT_WRITES_ENABLED=false`） |
+| `tools/check-release-log.py` | **通过** | 最新一条流水三件事齐全 |
+| `tools/check-doc-orphans.py` | **通过** | 无孤儿文档 |
+| `tools/check-workflow-pins.py` | **通过** | workflow action 全部 pin 到 SHA |
+| `tools/check-forbidden.py` | **通过** | 无禁用写法 |
+| `node tools/archdoc-refs.mjs --check` | **通过** | 107 节基线未变、所有引用可解 |
+| 本机实时 MCP 联调（只读） | **通过** | 实测 `query_ledger_detail`、`get_book_overview`、`ledger_balance`、`search_vouchers`、`global_search` 及非法期间报错均输出预期紧凑 JSON |
+
+**没跑的闸门**：未跑非 MCP 后端全量 pytest（本轮仅修改 `backend/app/mcp/`、`config.py` 注释及 MCP 测试）；未跑前端单测与构建（未动前端）；未发布到生产机，未推送远端，无生产核验。
+
+### 已知问题 / 待办
+
+1. **待推送与按需发布生产**：`31f4bf8` 及本流水提交仅在本地 `master`，若需上线需走正常构建与生产发布流程（同时补跑全量后端 pytest）。
+2. **主工作区遗留未跟踪临时文件**：`backend/tests/test_zz_probe_balance.py` 与 `backend/tests/test_zz_probe_batch.py` 仍保持未纳入提交（与前几轮同）。
+
+---
+
 ## 2026-12-06~07 · 本地（代理文本审计与裁剪：删 27 份没人读的文档 + 4 道新闸门 + 2.6 KB 根指令）`6ffdd83`
 
 **上的是什么**：**本轮没有发布到生产机** —— 改的是文档、CI 闸门与一份根指令，
