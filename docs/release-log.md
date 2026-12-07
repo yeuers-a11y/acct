@@ -40,6 +40,106 @@
 
 ---
 
+## 2026-12-07 · 生产（LooseText 对外 JSON Schema 对齐 + 令牌缓存用例断言修复）`f7f77b1`
+
+**上的是什么**：本轮发布 `f7f77b196e47`（commit `f7f77b196e47021826fe4993abd22bce85d10602`，
+ref `master`）。生产机版本从 `ccadd0a006d2` 升到 `f7f77b196e47`，本轮包含
+自上次上线以来的三个提交：
+
+- `aa58ec0` fix(mcp)：对齐 `LooseText` 对外 JSON Schema 与运行时数字样文本防呆 ——
+  对外 schema 放行 `string | number`（网关把 `"122114"` 强转成整数时不再在转发前
+  被拦成 `got integer`），运行时仍由 `BeforeValidator` 严格兜底（继续拒绝
+  `bool` / `NaN` / `Inf` / 数组 / 对象）；
+- `7c103ca` docs(发布流水)：记下上一趟（aa58ec0）；
+- `f7f77b1` fix(tests)：令牌缓存泄漏用例的判据修复（见下面「途中插曲」）。
+
+**迁移**：本轮没有新迁移。目标机 `alembic current` 为 `0075_mcp_perf_indexes (head)`，
+与迁移前相同，迁移是空操作。
+
+### 途中插曲：一条既有用例的阈值断言在发布前炸了
+
+后端全量第一次跑出 **1 failed**：
+`tests/test_mcp_token_current_cache.py::test_缓存不会随调用次数一直涨`
+
+```
+AssertionError: 200 次调用之后还留着 128 条（其中 2 条的会话仍活着）
+```
+
+**查下来的结论：不是本轮代码的回归，是那条断言把「设计稳态」当成了「泄漏线」。**
+
+| 证据 | 结果 |
+| --- | --- |
+| `alive`（弱引用仍活着的会话数） | **2** —— 会话基本都被回收了，**没有内存泄漏** |
+| 条目数 `left` | 在 **16 ~ 128** 之间波动 —— 由 GC 回收时机 + 清理阈值（两个缓存各 64 条）共同决定 |
+| 原断言 | `left < 128` —— **恰好卡在波动上沿**，全量跑时在 127 / 128 之间摇摆 |
+| 上一版 `ccadd0a` 全量对照 | 5068 passed / 0 failed（那次落在 127） |
+| MCP 全集（837 条）单独跑 | 通过 —— 干扰源不在 MCP 用例内 |
+
+修法（`f7f77b1`）：判据换成泄漏的**真正症状** ——
+`alive <= 8`（会话被强引用攥住，实测 2）另加 `left < 200` 兜住
+「会话回收了但清理压根没跑」。**原缺陷（两个字典从 0 条涨到 120 条、
+一个都没清掉）仍被这两条判据抓住。**
+
+### 闸门
+
+| 闸门 | 结果 | 说明 |
+| --- | --- | --- |
+| 后端全量 pytest | **5074 passed / 26 skipped / 0 failed** | `PLUGIN_ENABLED=false MCP_REPORT_WRITES_ENABLED=false`，`-o addopts="" -n 2 -p no:randomly`，耗时 410 秒（修断言后重跑） |
+| 前端 `node --test tests/*.test.mjs` | **352 passed / 0 failed** | |
+| 前端构建 `VITE_BASE=https://cdn.xins.live/ pnpm run build` | **通过** | brotli 预压缩 176 个文件，2499 KB → 722 KB |
+| 文档四闸（regroup / toc / refs / refs.test） | **通过** | 目录 44 条断链 0；段号契约 107 个编号全解；反向测试 7 passed |
+| `bash deploy/tests/test_deploy.sh` | **365 通过 / 0 失败** | 发布脚本沙箱演练 |
+| 产物洁净性 `tools/check-artifact-clean.py` | **通过** | 后端 451 / deploy 52 / 前端 360 个成员，无 AppleDouble |
+| 本地 / 目标机 `sha256sum --check` | **各 3 个 OK** | |
+
+**没跑的闸门**：
+
+- **docker 构建那一轮未跑** —— 它要联网装依赖，本机离线环境跑不了（与前几趟同因）。
+- **GitHub Actions 未跑** —— 本项目自 2026-11-01 起产物在本地出，GitHub 只做备份存档。
+- **未在生产页面用浏览器登录点一遍** —— 自动模式登录分类器挡着；替代证据见下面的字节一致性核对。
+
+### 投放与发布
+
+产物本地出（`dist-artifacts/release-f7f77b196e47/`，`COPYFILE_DISABLE=1`），五个文件
+投放 `/root/cwq-release-f7f77b196e47/artifact/`；发布脚本从产物里取
+（`tar -xzf cwq-deploy-f7f77b196e47.tar.gz -C /root/cwq-release-f7f77b196e47/`）。
+四个参数一次给全（`APP_DIR` / `BACKUP_DIR` / `ARTIFACT_DIR` /
+`CWQ_DEPLOY_ALLOW_NONSTANDARD_APP_DIR=1`），`setsid` 脱离 SSH 会话，
+输出落 `/root/deploy-f7f77b196e47.log`，退出码落 `/root/deploy-f7f77b196e47.exit`。
+
+| 时刻 | 事件 |
+| --- | --- |
+| 13:20:57 | 目标机守卫通过（标记 `43.138.178.174`）；产物校验和通过，版本 `f7f77b196e47`；发布脚本与产物同版 |
+| 13:21:12 | 数据库已备份（`database-before-migration.sql`，非空）；schema `0075_mcp_perf_indexes (head)`，迁移空操作；启动预检通过 |
+| 13:21:12 | 代码切到 `f7f77b196e47`；静态资源按哈希增量上传 OSS（178 个文件全部已存在，0 个新上传） |
+| 13:21:28 | 前端 `dist -> releases/dist-f7f77b196e47-20261207-132057` |
+| 13:21:32 | `/api/health` 应答；线上前端版本对账通过 |
+| 13:21:34 | 7/7 发布后体检通过，**退出码 0，发布完成**（全程约 38 秒） |
+
+### 发布后核验（生产，只读）
+
+| 检查 | 结果 |
+| --- | --- |
+| `runtime-config.js` 的 `version` | `f7f77b196e47`（`apiBase=/api`、`assetBase=https://cdn.xins.live/`） |
+| 入口 chunk `index-CJX6Rzaq.js` | **CDN 与源站两份 sha256 均为 `ca27231c…`，且与本地构建逐字节相同**（341,148 字节）—— 前端源码本轮未变 |
+| 现网后端四个改动文件 | `app/mcp/server.py`、`app/mcp/tools/{base,balance,sharedcard}.py` 的 sha256 **与本地 HEAD 逐字节相同** —— `LooseText` schema 对齐确已上线 |
+| `systemctl is-active cwq-api` / `/api/health` | `active` / `{"ok":true,"service":"cwq-accounting","env":"prod"}` |
+| `frontend/dist` 指向 | `releases/dist-f7f77b196e47-20261207-132057` |
+| `POST /api/mcp` | `401`（到达源站） |
+| 备份与定时任务 | 定时备份已启用（下次 2026-12-08 03:17 CST）；最近一次备份 `db-2026-12-07.sql`（83 MB，非空）；调度看门狗已启用 |
+
+### 已知问题 / 待办
+
+1. **已打开着的浏览器窗口要刷新一次** —— 旧 chunk 会 404。
+2. **docker 构建那一轮未跑**（离线环境装不了依赖），见上面的「没跑的闸门」。
+3. **`_TOKEN_CURRENT_CACHE` / `_READONLY_FLAG_CACHE` 的清理是惰性的** ——
+   只有条目数超过 64 才触发对已死会话的清理，所以条目数会在 16 ~ 128 之间停住。
+   这不是泄漏（`alive` 实测 2），但**缓存的常驻内存与清理阈值同量级**；
+   真要更干净，可以改成「每次写入时顺手清一条最老的死条目」。
+   本轮只改了用例判据，没动实现 —— 实现改动属于行为变更，要另起一趟。
+
+---
+
 ## 2026-12-07 · 生产（MCP 返回体第二轮评审优化与表达一致性打磨上线）`ccadd0a`
 
 **上的是什么**：本轮发布 `ccadd0a006d2`（commit `ccadd0a006d29f03643b2d38a5485f3dd6482894`，
