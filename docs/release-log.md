@@ -12,6 +12,35 @@
 
 ---
 
+## 2026-12-07 · 本地（发票原件图片格式由 AVIF 切换为 WebP）`92a3f69`
+
+**上的是什么**：**本轮仅本地提交，尚未发布到生产机**，生产机版本仍是 `ee1cca02edc5`。
+本轮 HEAD = `92a3f69`（21 个文件，+178 / −220）：
+
+- **编码器与渲染链路切换为 WebP**：`backend/app/invoice/print_pages.py` 将 `avifenc` 替换为 `cwebp`（300 DPI 单通道灰度，PGM `P5` 标准输入 → WebP 标准输出，免临时文件；`WEBP_QUALITY = 70`、`WEBP_METHOD = 4`），保留跨 worker 编码锁（`/tmp/cwq-webp-encode.lock`），`RENDER_VERSION` 升至 `3` 并将 `cwebp -version` 与编码参数纳入 `_RENDER_SEED`，图片 URL 后缀改为 `.webp`；
+- **资源端点、OSS 预编码与启动预检同步**：`backend/app/api/print_invoice_assets.py` 白名单正则与 `media_type` 切换为 `.webp` / `image/webp`；`backend/app/cdn/warm.py` 同步 `.webp` 对象键与 `Content-Type`；`backend/scripts/preflight.py` 改为检测 `cwebp` 与 2×2 WebP 冒烟编码（缺包仍以退出码 `5` 拦截）；
+- **CI / Docker / 部署与测试同步**：更新 `.github/workflows/ci.yml`、`backend/Dockerfile`、`deploy/deploy.sh`、`deploy/nginx/*.conf`、`deploy/tests/nginx_conf_check.py`、`deploy/tuning.md`、`deploy/esa-mtls.md`、`README.md`、`backend/app/mcp/schemas/search.py`、`frontend/src/api/invoice.js` 与 5 个后端测试文件。
+
+### 闸门
+
+| 闸门 | 结果 | 说明 |
+| --- | --- | --- |
+| 后端发票与 MCP 专项回归（6 个测试文件：`test_print_invoice_pages`、`test_print_invoice_assets`、`test_cdn_warm`、`test_invoice_search`、`test_mcp_global_search`、`test_mcp_compact`） | **108 passed / 1 skipped / 0 failed** | `PLUGIN_ENABLED=false MCP_REPORT_WRITES_ENABLED=false`，`-o addopts="" -n 2`；另复测 `q=70` 下 `preflight.check_encoder()` 与 300 DPI WebP 编码通过 |
+| 发布流水格式闸门 `python3 tools/check-release-log.py` | **通过** | |
+
+**没跑的闸门**：
+
+- **后端全量 pytest 未跑** —— 本轮仅跑发票与 MCP 图片相关 6 个测试文件，待发布前再跑全量。
+- **前端测试与构建未跑** —— `frontend/` 仅修改一处注释。
+- **文档四闸 / 发布脚本沙箱演练 / Docker 构建 / 生产机发布均未跑** —— 仅本地提交，未触碰生产。
+
+### 已知问题 / 待办
+
+1. **生产机上线前需先安装 `webp` 包**（`apt-get install -y webp`），否则 `scripts/preflight.py` 会以退出码 5 拦截发布。
+2. 本轮仅本地提交（`master` 领先生产 `ee1cca02edc5`），尚未推送或上线；上线后存量发票页将由每小时预热任务自动补编 `.webp` 上传至 OSS。
+
+---
+
 ## 2026-12-07 · 生产（MCP 全局查询增强发票检索：记账状态反馈与原件图片链接）`ee1cca0`
 
 **上的是什么**：本轮发布 `ee1cca02edc5`（commit `ee1cca02edc541a344c6f842124ad9341f9b3057`，
