@@ -136,12 +136,13 @@ def test_account_ledger_llm_json_contract():
     }
     assert isinstance(data["summary"]["closing"], int)
 
-    # 行数组短键 + 裸数字 + 单字母方向 + 去冗余
+    # 行数组短键 + 裸数字 + 单字母方向 + 去冗余（与顶层 subject 相同的 sc/sn 省略）
+    assert data["subject"]["code"] == "2202050104"
     r0, r1 = data["rows"]
     assert r0["vn"] == "记0030"
     assert r0["dt"] == "2025-11-20"
     assert r0["pc"] == "2025-11"
-    assert r0["sc"] == "2202050104"
+    assert "sc" not in r0 and "sn" not in r0
     assert r0["dr"] == "C"
     assert r0["amt"] == 5000
     assert r0["bal"] == -8030
@@ -598,3 +599,50 @@ def test_compact_e2e_via_http_mcp_and_default_page_size(client, auth, db, book, 
     u2 = json.loads(res_upd2.content[0].text)
     assert u2["previous_notes"] == memo
     assert u2["accounting_notes"] == memo + "\n追加"
+
+
+def test_per_row_redundancy_trimming_rules():
+    """回归：行级去冗余（ledger_balance 常量提升与零发生省略、search_vouchers 列表省 ver、trend 仅标无凭证月）。"""
+    # 1) ledger_balance：全行同 cat/dr 提升到 row_defaults，无发生额的 0 列与未变动的 open 省略
+    lb = json.loads(render_compact({
+        "caliber": "ledger", "book_id": 30, "period": "2026-11", "total": 2,
+        "rows": [
+            {"subject_id": 1, "code": "220201", "name": "A", "path": "押金 › A",
+             "category": "LIABILITY", "category_name": "负债", "direction": "CREDIT",
+             "opening_side": "贷", "opening": "1000.00", "period_debit": "0.00", "period_credit": "0.00",
+             "ytd_debit": "0.00", "ytd_credit": "0.00", "closing": "1000.00", "side": "贷"},
+            {"subject_id": 2, "code": "220202", "name": "B", "path": "押金 › B",
+             "category": "LIABILITY", "category_name": "负债", "direction": "CREDIT",
+             "opening_side": "贷", "opening": "2000.00", "period_debit": "500.00", "period_credit": "0.00",
+             "ytd_debit": "500.00", "ytd_credit": "0.00", "closing": "1500.00", "side": "贷"},
+        ],
+    }))
+    assert lb["row_defaults"] == {"cat": "负债", "dr": "C"}
+    assert "cat" not in lb["rows"][0] and "p_dr" not in lb["rows"][0] and "open" not in lb["rows"][0]
+    assert lb["rows"][0]["bal"] == -1000
+    assert lb["rows"][1]["open"] == -2000 and lb["rows"][1]["p_dr"] == 500 and lb["rows"][1]["bal"] == -1500
+
+    # 2) search_vouchers：无分录列表省 ver 且借贷相等合并为 amt；带分录时保留 ver
+    sv_list = json.loads(render_compact({
+        "caliber": "voucher", "book_id": 30, "year": 2026, "total": 1, "matched_entries": 2,
+        "items": [{"voucher_id": 1, "voucher_no": "记0001", "voucher_date": "2026-08-01",
+                   "period_code": "2026-08", "status": "POSTED", "source": "IMPORT",
+                   "entry_count": 2, "total_debit": "500.00", "total_credit": "500.00",
+                   "version": "2026-11-06T04:38:01+00:00", "entries": []}],
+    }))
+    assert sv_list["rows"][0]["amt"] == 500
+    assert "ver" not in sv_list["rows"][0] and "debit" not in sv_list["rows"][0]
+
+    # 3) income_expense_trend：仅无凭证月份显式标 has_vouchers=false
+    tr = json.loads(render_compact({
+        "caliber": "report", "book_id": 30, "year": 2026,
+        "totals": {"income": "1000.00", "expense": "200.00", "net": "800.00",
+                   "subjects_included": [{"code": "5001", "name": "收入", "category": "PROFIT", "income": "1000.00", "expense": "0.00", "subject_count": 3}]},
+        "series": [
+            {"period": "2026-01", "income": "1000.00", "expense": "200.00", "net": "800.00", "has_vouchers": True},
+            {"period": "2026-12", "income": "0.00", "expense": "0.00", "net": "0.00", "has_vouchers": False},
+        ],
+    }))
+    assert "has_vouchers" not in tr["rows"][0]
+    assert tr["rows"][1]["has_vouchers"] is False
+    assert "expense" not in tr["subjects_included"][0]

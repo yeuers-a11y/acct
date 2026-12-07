@@ -653,17 +653,21 @@ def _render_query_ledger_detail(
                 for z in zruns if isinstance(z, dict)
             ]
 
+        subj_code_top = (subj or {}).get("code") if isinstance(subj, dict) else None
+        subj_name_top = (subj or {}).get("name") if isinstance(subj, dict) else None
         compact_rows: list[dict[str, Any]] = []
         for r in raw_rows:
             if not isinstance(r, dict):
                 continue
+            r_sc = r.get("subject_code")
+            r_sn = r.get("subject_name")
             row_out: dict[str, Any] = _strip_empty({
                 "vid": r.get("voucher_id"),
                 "vn": r.get("voucher_no"),
                 "dt": r.get("voucher_date") or r.get("date"),
                 "pc": r.get("period"),
-                "sc": r.get("subject_code"),
-                "sn": r.get("subject_name"),
+                "sc": r_sc if r_sc != subj_code_top else None,
+                "sn": r_sn if r_sn != subj_name_top else None,
                 "sm": r.get("summary"),
                 "dr": _short_dir(r.get("direction")),
                 "amt": _money_num(r.get("amount")),
@@ -671,8 +675,10 @@ def _render_query_ledger_detail(
                 "fbal": _money_num(r.get("filtered_balance")),
                 "cp": _compact_cp(r.get("counterparty_subjects")),
             })
-            if "counterparty_cash" in r and r["counterparty_cash"] is not None:
-                row_out["cash"] = bool(r["counterparty_cash"])
+            if r.get("counterparty_cash") is True:
+                row_out["cash"] = True
+            elif r.get("counterparty_cash") is False:
+                row_out["cash"] = False
             if r.get("counterparty_cash_ambiguous"):
                 row_out["ambig"] = True
             if r.get("reconciled"):
@@ -726,15 +732,17 @@ def _render_query_ledger_detail(
                 "sc": st.get("subject_code"),
                 "sn": st.get("subject_name"),
                 "cnt": st.get("entries", 0),
-                "debit": _dec_to_json_num(d_val),
-                "credit": _dec_to_json_num(c_val),
-                "net": _dec_to_json_num(d_val - c_val),
             }
+            if d_val != _ZERO:
+                t_row["debit"] = _dec_to_json_num(d_val)
+            if c_val != _ZERO:
+                t_row["credit"] = _dec_to_json_num(c_val)
+            if d_val != _ZERO and c_val != _ZERO:
+                t_row["net"] = _dec_to_json_num(d_val - c_val)
             if st.get("subject_id"):
                 t_row["sid"] = st["subject_id"]
             if is_sub:
                 t_row["sub"] = True
-            t_row["lv"] = st.get("level", 1)
             compact_totals.append(t_row)
 
         net_dec = sum_dr - sum_cr
@@ -751,18 +759,26 @@ def _render_query_ledger_detail(
             body["subject_totals"] = compact_totals
 
         compact_rows = []
+        seen_prefix_codes: set[str] = set()
         for r in raw_rows:
             if not isinstance(r, dict):
                 continue
             d_val = _to_decimal(r.get("debit")) or _ZERO
             c_val = _to_decimal(r.get("credit")) or _ZERO
+            r_sc = r.get("subject_code")
+            r_sn = r.get("subject_name")
+            show_sn = None
+            if r_sc and r_sc not in seen_prefix_codes:
+                seen_prefix_codes.add(r_sc)
+                show_sn = r_sn
+            elif not r_sc:
+                show_sn = r_sn
             row_out = _strip_empty({
                 "vid": r.get("voucher_id"),
                 "vn": r.get("voucher_no"),
                 "dt": r.get("date") or r.get("voucher_date"),
-                "sid": r.get("subject_id"),
-                "sc": r.get("subject_code"),
-                "sn": r.get("subject_name"),
+                "sc": r_sc,
+                "sn": show_sn,
                 "sm": r.get("summary"),
             })
             if d_val != _ZERO and c_val == _ZERO:
@@ -801,6 +817,21 @@ def _render_query_ledger_detail(
     return body, total, returned, truncated, next_calls
 
 
+def _hoist_row_defaults(rows: list[dict[str, Any]], keys: tuple[str, ...]) -> dict[str, Any]:
+    """当多行表格中某些静态属性全行一致时，提升到顶层 ``row_defaults`` 减少重复键开销。"""
+    if len(rows) < 2:
+        return {}
+    defaults: dict[str, Any] = {}
+    for k in keys:
+        if all(k in r for r in rows):
+            first = rows[0][k]
+            if not isinstance(first, (dict, list)) and all(type(r[k]) is type(first) and r[k] == first for r in rows):
+                defaults[k] = first
+                for r in rows:
+                    r.pop(k, None)
+    return defaults
+
+
 def _compact_balance_rows(raw_rows: list[Any], *, seen_codes: set[str]) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     for r in raw_rows:
@@ -810,6 +841,12 @@ def _compact_balance_rows(raw_rows: list[Any], *, seen_codes: set[str]) -> list[
         name = r.get("name") or r.get("subject_name")
         side = r.get("side")
         open_side = r.get("opening_side")
+        open_num = _signed_balance_num(r.get("opening"), open_side)
+        bal_num = _signed_balance_num(r.get("closing"), side)
+        p_dr = _money_num(r.get("period_debit"))
+        p_cr = _money_num(r.get("period_credit"))
+        ytd_dr = _money_num(r.get("ytd_debit"))
+        ytd_cr = _money_num(r.get("ytd_credit"))
         row: dict[str, Any] = _strip_empty({
             "sid": r.get("subject_id"),
             "sc": code,
@@ -817,12 +854,13 @@ def _compact_balance_rows(raw_rows: list[Any], *, seen_codes: set[str]) -> list[
             "sp": _emit_sp(r.get("path"), name, code, seen_codes),
             "cat": r.get("category_name") or r.get("category"),
             "dr": _short_dir(r.get("direction")),
-            "open": _signed_balance_num(r.get("opening"), open_side),
-            "p_dr": _money_num(r.get("period_debit")),
-            "p_cr": _money_num(r.get("period_credit")),
-            "ytd_dr": _money_num(r.get("ytd_debit")),
-            "ytd_cr": _money_num(r.get("ytd_credit")),
-            "bal": _signed_balance_num(r.get("closing"), side),
+            # 本期无变动且期初==期末时省略 open，零发生额列省略（按 0 理解）
+            "open": open_num if (open_num != bal_num or p_dr or p_cr) else None,
+            "p_dr": p_dr if p_dr else None,
+            "p_cr": p_cr if p_cr else None,
+            "ytd_dr": ytd_dr if ytd_dr else None,
+            "ytd_cr": ytd_cr if ytd_cr else None,
+            "bal": bal_num,
             "side": side,
         })
         if r.get("included_in_totals") is False:
@@ -906,6 +944,9 @@ def _render_ledger_balance(
         raw_rows = _unpack_columnar_rows(rc)
         rows_counts = rc.get("counts")
     compact_rows = _compact_balance_rows(raw_rows, seen_codes=seen_codes)
+    r_defaults = _hoist_row_defaults(compact_rows, ("cat", "dr"))
+    if r_defaults:
+        body["row_defaults"] = r_defaults
     body["rows"] = compact_rows
     if isinstance(rows_counts, dict) and rows_counts:
         body["rows_counts"] = _generic_clean(rows_counts)
@@ -1032,26 +1073,30 @@ def _render_search_vouchers(
     for v in raw_items:
         if not isinstance(v, dict):
             continue
+        raw_entries = v.get("entries")
+        has_entries = isinstance(raw_entries, list) and bool(raw_entries)
+        t_dr = _money_num(v.get("total_debit"))
+        t_cr = _money_num(v.get("total_credit"))
         v_row: dict[str, Any] = _strip_empty({
             "vid": v.get("voucher_id"),
             "vn": v.get("voucher_no"),
             "dt": v.get("voucher_date"),
             "pc": v.get("period_code"),
             "status": v.get("status"),
-            "src": v.get("source"),
             "rmk": v.get("remark"),
             "sm": v.get("summary_preview"),
             "cnt": v.get("entry_count"),
-            "debit": _money_num(v.get("total_debit")),
-            "credit": _money_num(v.get("total_credit")),
-            "ver": v.get("version"),
+            "amt": t_dr if t_dr == t_cr else None,
+            "debit": t_dr if t_dr != t_cr else None,
+            "credit": t_cr if t_dr != t_cr else None,
+            # 仅展开分录（准备核对/修改凭证）时附带乐观锁 version，纯列表浏览省去 ~52B/行
+            "ver": v.get("version") if has_entries else None,
         })
         if v.get("is_carry_forward"):
             v_row["cf"] = True
         if v.get("attachments"):
             v_row["att"] = v["attachments"]
-        raw_entries = v.get("entries")
-        if isinstance(raw_entries, list) and raw_entries:
+        if has_entries:
             e_list = []
             for e in raw_entries:
                 if not isinstance(e, dict):
@@ -1069,8 +1114,8 @@ def _render_search_vouchers(
                 })
                 if e.get("matched_tokens"):
                     e_out["hit"] = e["matched_tokens"]
-                if "counterparty_cash" in e:
-                    e_out["cash"] = bool(e["counterparty_cash"])
+                if e.get("counterparty_cash") is True:
+                    e_out["cash"] = True
                 if e.get("counterparty_cash_ambiguous"):
                     e_out["ambig"] = True
                 if e.get("aux_ref"):
@@ -1222,6 +1267,9 @@ def _render_find_subjects(
             for b in payload["by_book"] if isinstance(b, dict)
         ]
     body["summary"] = summary
+    fs_defaults = _hoist_row_defaults(compact_rows, ("cat", "dr"))
+    if fs_defaults:
+        body["row_defaults"] = fs_defaults
     body["rows"] = compact_rows
     if payload.get("hint"):
         body["hint"] = payload["hint"]
@@ -1789,9 +1837,8 @@ def _render_income_expense_trend(
             _strip_empty({
                 "sc": s.get("code"),
                 "sn": s.get("name"),
-                "cat": s.get("category"),
-                "income": _money_num(s.get("income")),
-                "expense": _money_num(s.get("expense")),
+                "income": _money_num(s.get("income")) or None,
+                "expense": _money_num(s.get("expense")) or None,
                 "cnt": s.get("subject_count"),
             })
             for s in totals["subjects_included"] if isinstance(s, dict)
@@ -1804,8 +1851,9 @@ def _render_income_expense_trend(
             "income": _money_num(pt.get("income")),
             "expense": _money_num(pt.get("expense")),
             "net": _money_num(pt.get("net")),
-            "has_vouchers": pt.get("has_vouchers"),
-        }, keep_null=frozenset({"has_vouchers"}))
+            # 仅无凭证月份显式标 false，区分真零发生与尚未录账期
+            "has_vouchers": False if pt.get("has_vouchers") is False else None,
+        })
         for pt in raw_series if isinstance(pt, dict)
     ]
 
