@@ -701,7 +701,12 @@ def read_artifact_slice(
     }
 
 
+def link_base(ctx) -> str:
+    """对外可访问的站点根地址（优先 ``MCP_REVIEW_BASE_URL``，其次请求基址）。"""
+    return _link_base(ctx)
+
+
 __all__ = [
-    "ARTIFACT_URL_PATH", "ID_RE", "is_trusted_base", "maybe_spill",
+    "ARTIFACT_URL_PATH", "ID_RE", "is_trusted_base", "link_base", "maybe_spill",
     "read_artifact_raw", "read_artifact_slice", "resolve",
 ]

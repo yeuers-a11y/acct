@@ -400,6 +400,26 @@ def page_image(batch_id: int, path: Path, page_index: int) -> tuple[str, int, in
     return page_url(batch_id, page_index, file_digest(path)), width, height
 
 
+def batch_pdf_info(file_path: str) -> tuple[str, int] | None:
+    """返回原件 PDF 的 ``(内容摘要, 总页数)``；原件缺失或不可读返回 ``None``。
+
+    供 MCP 全局检索等只读列表接口按批次一次获取摘要与页数上限，不触发栅格化。
+    """
+    if not file_path:
+        return None
+    try:
+        path = storage.path_for(file_path)
+        if not path.is_file():
+            return None
+        digest = file_digest(path)
+        with _render_lock, pdfium.PdfDocument(str(path)) as document:
+            total_pages = len(document)
+        return digest, total_pages
+    except (OSError, ValueError, IndexError, pdfium.PdfiumError) as exc:
+        log.warning("读取发票原件元信息失败（%s）：%s", file_path, exc)
+        return None
+
+
 def original_pages(db: Session, book_id: int, record_id: int) -> list[dict]:
     """这张发票的**原件**页（图片 URL 与尺寸）。
 

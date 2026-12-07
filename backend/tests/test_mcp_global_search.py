@@ -444,3 +444,324 @@ def test_global_search_overflow_tokens_and_year_caliber_note(db, book, principal
     assert len(out["tokens"]) == 8
     assert any("第九被忽略词" in n for n in out["notes"])
     assert any("开票日期自然年" in n for n in out["notes"])
+
+
+def test_global_search_invoice_recording_status_and_rich_matching(
+    db, book, admin_user, make_voucher, principal,
+):
+    """发票查询：支持按发票号/购销方/税号/项目/规格/备注/开票人/文件名/金额/日期检索，并准确反馈记账状态。"""
+    v1 = make_voucher(
+        "2026-06-15",
+        dr=[("560207", "12800.00", "恒大物业6月房租")],
+        cr=[("1002", "12800.00", "银行付款")],
+        posted=True,
+    )
+    hidden = _new_book(db, admin_user, name="无权发票账套", with_access=False)
+
+    batch = InvoiceBatch(
+        book_id=book.id,
+        filename="六月物业费合集.pdf",
+        file_path="",
+        status="COMMITTED",
+        total=4,
+    )
+    hidden_batch = InvoiceBatch(
+        book_id=hidden.id,
+        filename="私密发票.pdf",
+        file_path="",
+        status="PENDING",
+        total=1,
+    )
+    db.add_all([batch, hidden_batch])
+    db.flush()
+
+    # 1) 已记账发票（关联凭证 v1）
+    rec_recorded = InvoiceRecord(
+        batch_id=batch.id,
+        book_id=book.id,
+        page_index=0,
+        invoice_no="2441700000001111111001",
+        issue_date=date(2026, 6, 4),
+        invoice_type="INPUT",
+        status="COMMITTED",
+        voucher_id=v1.id,
+        payload={
+            "source_file": "恒大六月房租票.pdf",
+            "meta": {
+                "invoice_no": "2441700000001111111001",
+                "issue_date": "2026-06-04",
+                "seller_name": "恒大物业服务有限公司",
+                "seller_tax_id": "91440300MA5D11111X",
+                "buyer_name": "星悦商业管理有限公司",
+                "buyer_tax_id": "91350500MA3422222Y",
+                "total_excl_tax": "12190.48",
+                "total_tax": "609.52",
+                "total_incl_tax": "12800.00",
+                "remark": "2号楼712室六月物业租金",
+                "issuer": "陈开票",
+            },
+            "lines": [
+                {"name": "*经营租赁*房屋租赁费", "display_name": "房屋租赁费", "spec": "2#712-A型", "amount": "10000.00"},
+                {"name": "*物业服务*物业管理费", "display_name": "物业管理费", "spec": "标准档", "amount": "2190.48"},
+            ],
+        },
+    )
+    # 2) 未记账发票（READY）
+    rec_ready = InvoiceRecord(
+        batch_id=batch.id,
+        book_id=book.id,
+        page_index=1,
+        invoice_no="2441700000001111111002",
+        issue_date=date(2026, 6, 8),
+        invoice_type="OUTPUT",
+        status="READY",
+        voucher_id=None,
+        payload={
+            "meta": {
+                "invoice_no": "2441700000001111111002",
+                "issue_date": "2026-06-08",
+                "seller_name": "星悦商业管理有限公司",
+                "buyer_name": "泉州蓝海贸易有限公司",
+                "total_excl_tax": "1000.00",
+                "total_tax": "60.00",
+                "total_incl_tax": "1060.00",
+            },
+            "lines": [{"name": "*咨询服务*运营顾问费", "display_name": "运营顾问费", "amount": "1000.00"}],
+        },
+    )
+    # 3) 孤儿记录（status=COMMITTED 但 voucher_id=None，模拟关联凭证已被删除）
+    rec_orphan = InvoiceRecord(
+        batch_id=batch.id,
+        book_id=book.id,
+        page_index=2,
+        invoice_no="2441700000001111111003",
+        issue_date=date(2026, 6, 9),
+        invoice_type="INPUT",
+        status="COMMITTED",
+        voucher_id=None,
+        payload={
+            "meta": {
+                "invoice_no": "2441700000001111111003",
+                "issue_date": "2026-06-09",
+                "seller_name": "孤儿测试供应商",
+                "total_incl_tax": "500.00",
+            },
+            "lines": [{"name": "办公耗材", "display_name": "办公耗材"}],
+        },
+    )
+    # 4) 待处理 + 已忽略 + 脏 payload
+    rec_pending = InvoiceRecord(
+        batch_id=batch.id,
+        book_id=book.id,
+        page_index=3,
+        invoice_no="2441700000001111111004",
+        issue_date=date(2026, 6, 10),
+        invoice_type="INPUT",
+        status="PENDING",
+        voucher_id=None,
+        payload={"meta": "不是对象", "lines": "不是数组"},
+    )
+    # 5) 无权账套的同税号发票（绝不能泄露）
+    rec_hidden = InvoiceRecord(
+        batch_id=hidden_batch.id,
+        book_id=hidden.id,
+        page_index=0,
+        invoice_no="2441700000009999999001",
+        issue_date=date(2026, 6, 4),
+        invoice_type="INPUT",
+        status="READY",
+        voucher_id=None,
+        payload={
+            "meta": {
+                "seller_name": "恒大物业服务有限公司",
+                "seller_tax_id": "91440300MA5D11111X",
+                "total_incl_tax": "12800.00",
+            },
+        },
+    )
+    db.add_all([rec_recorded, rec_ready, rec_orphan, rec_pending, rec_hidden])
+    db.commit()
+
+    # 1) 按 20 位发票号查已记账发票：返回完整记账信息与关联凭证 + 精查动作
+    res_rec = call_tool("global_search", principal, query="2441700000001111111001", scopes=["invoices"])
+    assert res_rec["invoice_total"] == 1
+    inv = res_rec["invoices"][0]
+    assert inv["recorded"] is True
+    assert inv["status"] == "COMMITTED"
+    assert inv["recording_status"] == "已记账"
+    assert inv["voucher_id"] == v1.id
+    assert inv["voucher_no"] == v1.voucher_no
+    assert inv["voucher_date"] == "2026-06-15"
+    assert inv["period_code"] == "2026-06"
+    assert inv["buyer_name"] == "星悦商业管理有限公司"
+    assert inv["seller_name"] == "恒大物业服务有限公司"
+    assert inv["total_excl_tax"] == "12190.48"
+    assert inv["total_tax"] == "609.52"
+    assert inv["total_incl_tax"] == "12800.00"
+    assert inv["items"] == ["房屋租赁费", "物业管理费"]
+    assert inv["remark"] == "2号楼712室六月物业租金"
+    assert inv["image_urls"] == []
+    assert any(
+        a["tool"] == "search_vouchers" and a["arguments"].get("voucher_ids") == [v1.id]
+        for a in res_rec["actions"]
+    )
+
+    # 2) 按购方名 / 销方税号 / 规格 / 备注 / 开票人 / 来源文件名 / 批次文件名+关键词 / 金额 / 日期均能命中，且绝不泄露无权账套
+    for probe in (
+        "星悦商业管理 房屋租赁费",
+        "91440300MA5D11111X",
+        "91350500MA3422222Y",
+        "2#712-A型",
+        "六月物业租金",
+        "陈开票",
+        "恒大六月房租票",
+        "六月物业费合集 恒大物业",
+        "恒大物业 12800",
+        "恒大物业 2026-06-04",
+    ):
+        hit = call_tool("global_search", principal, query=probe, scopes=["invoices"])
+        assert [i["invoice_no"] for i in hit["invoices"]] == ["2441700000001111111001"], (probe, hit)
+
+    # 单独按批次文件名检索命中该批次全部 4 张票，绝不带出无权账套的票
+    hit_batch = call_tool("global_search", principal, query="六月物业费合集", scopes=["invoices"])
+    assert hit_batch["invoice_total"] == 4
+    assert all(i["book_id"] == book.id for i in hit_batch["invoices"])
+
+    # 多词金额匹配保持数值精确：1280 绝不前缀命中 12800.00
+    miss_prefix = call_tool("global_search", principal, query="恒大物业 1280", scopes=["invoices"])
+    assert miss_prefix["invoice_total"] == 0
+
+    # 3) 未记账发票（READY）明确反馈未记账
+    res_ready = call_tool("global_search", principal, query="蓝海贸易", scopes=["invoices"])
+    assert res_ready["invoice_total"] == 1
+    inv_ready = res_ready["invoices"][0]
+    assert inv_ready["recorded"] is False
+    assert inv_ready["status"] == "READY"
+    assert "未记账" in inv_ready["recording_status"]
+    assert inv_ready["voucher_id"] is None
+    assert inv_ready["voucher_no"] == ""
+    assert inv_ready["voucher_date"] == ""
+    assert inv_ready["period_code"] == ""
+
+    # 4) 孤儿记录（status=COMMITTED 但 voucher_id=None）按 effective_status 反馈为未记账 READY
+    res_orphan = call_tool("global_search", principal, query="孤儿测试供应商", scopes=["invoices"])
+    assert res_orphan["invoice_total"] == 1
+    inv_orphan = res_orphan["invoices"][0]
+    assert inv_orphan["recorded"] is False
+    assert inv_orphan["status"] == "READY"
+    assert "未记账" in inv_orphan["recording_status"]
+
+    # 5) 脏 payload 不炸查询，且按号码仍能定位并反馈 PENDING 未记账
+    res_dirty = call_tool("global_search", principal, query="1111111004", scopes=["invoices"])
+    assert res_dirty["invoice_total"] == 1
+    inv_dirty = res_dirty["invoices"][0]
+    assert inv_dirty["recorded"] is False
+    assert inv_dirty["status"] == "PENDING"
+    assert "未记账" in inv_dirty["recording_status"]
+
+
+def test_global_search_invoice_image_urls_single_multipage_and_base(
+    client, db, book, principal, tmp_path, monkeypatch,
+):
+    """发票原件图片链接：单页/分页票返回可真实访问的 AVIF URL，并正确应用 CDN / 站点根地址。"""
+    import pathlib
+    import shutil
+    import pypdfium2 as pdfium
+    from app.core.config import settings
+
+    inv_dir = tmp_path / "invoices"
+    inv_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(settings, "invoice_storage_dir", str(inv_dir))
+    monkeypatch.setattr(settings, "print_asset_base", "")
+    monkeypatch.setattr(settings, "mcp_review_base_url", "")
+
+    fixture_a = pathlib.Path(__file__).resolve().parent / "fixtures" / "invoices" / "inv_a.pdf"
+    fixture_b = pathlib.Path(__file__).resolve().parent / "fixtures" / "invoices" / "inv_b.pdf"
+    shutil.copy(fixture_a, inv_dir / "batch_single.pdf")
+
+    merged = pdfium.PdfDocument.new()
+    src_b = pdfium.PdfDocument(str(fixture_b))
+    try:
+        merged.import_pages(src_b)
+        merged.import_pages(src_b)
+        merged.save(str(inv_dir / "batch_multi.pdf"))
+    finally:
+        merged.close()
+        src_b.close()
+
+    b_single = InvoiceBatch(
+        book_id=book.id, filename="单页票.pdf", file_path="batch_single.pdf", status="PENDING", total=1,
+    )
+    b_multi = InvoiceBatch(
+        book_id=book.id, filename="分页票.pdf", file_path="batch_multi.pdf", status="PENDING", total=1,
+    )
+    db.add_all([b_single, b_multi])
+    db.flush()
+
+    db.add_all([
+        InvoiceRecord(
+            batch_id=b_single.id,
+            book_id=book.id,
+            page_index=0,
+            invoice_no="24417000000055550001",
+            issue_date=date(2026, 7, 1),
+            invoice_type="INPUT",
+            status="READY",
+            payload={
+                "page_span": 1,
+                "meta": {"seller_name": "单页图片供应商", "total_incl_tax": "320.00"},
+                "lines": [{"display_name": "快递费"}],
+            },
+        ),
+        InvoiceRecord(
+            batch_id=b_multi.id,
+            book_id=book.id,
+            page_index=0,
+            invoice_no="24417000000055550002",
+            issue_date=date(2026, 7, 2),
+            invoice_type="INPUT",
+            status="READY",
+            payload={
+                "page_span": 2,
+                "meta": {"seller_name": "分页图片供应商", "total_incl_tax": "980.00"},
+                "lines": [{"display_name": "装修材料"}],
+            },
+        ),
+    ])
+    db.commit()
+
+    # 1) 无前缀时返回相对路径，且该路径在应用内真实可取到 image/avif
+    res_single = call_tool("global_search", principal, query="单页图片供应商", scopes=["invoices"])
+    urls_single = res_single["invoices"][0]["image_urls"]
+    assert len(urls_single) == 1
+    assert urls_single[0].startswith(f"/api/print/invoices/{b_single.id}/0.")
+    assert urls_single[0].endswith(".avif")
+    img_resp = client.get(urls_single[0])
+    assert img_resp.status_code == 200, img_resp.text
+    assert img_resp.headers["content-type"] == "image/avif"
+
+    # 2) 分页票按页顺序返回 2 条 URL，且两页都能取到 200 AVIF
+    res_multi = call_tool("global_search", principal, query="分页图片供应商", scopes=["invoices"])
+    inv_multi = res_multi["invoices"][0]
+    assert inv_multi["page_span"] == 2
+    assert len(inv_multi["image_urls"]) == 2
+    assert f"/{b_multi.id}/0." in inv_multi["image_urls"][0]
+    assert f"/{b_multi.id}/1." in inv_multi["image_urls"][1]
+    for page_u in inv_multi["image_urls"]:
+        r = client.get(page_u)
+        assert r.status_code == 200, r.text
+        assert r.headers["content-type"] == "image/avif"
+
+    # 3) 配置 MCP_REVIEW_BASE_URL（未配 PRINT_ASSET_BASE）时自动拼出完整 HTTPS URL
+    monkeypatch.setattr(settings, "mcp_review_base_url", "https://acct.xins.live")
+    res_site = call_tool("global_search", principal, query="单页图片供应商", scopes=["invoices"])
+    assert res_site["invoices"][0]["image_urls"][0].startswith(
+        f"https://acct.xins.live/api/print/invoices/{b_single.id}/0."
+    )
+
+    # 4) 配置 PRINT_ASSET_BASE（CDN）时优先走 CDN 完整 URL
+    monkeypatch.setattr(settings, "print_asset_base", "https://cdn.xins.live")
+    res_cdn = call_tool("global_search", principal, query="单页图片供应商", scopes=["invoices"])
+    assert res_cdn["invoices"][0]["image_urls"][0].startswith(
+        f"https://cdn.xins.live/api/print/invoices/{b_single.id}/0."
+    )

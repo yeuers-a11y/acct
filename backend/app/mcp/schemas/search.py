@@ -126,20 +126,44 @@ class GlobalBankHit(_Row):
     matched_voucher_id: Optional[int] = Field(default=None, description="已关联凭证 id（如有）")
 
 class GlobalInvoiceHit(_Row):
-    """全局定位命中的发票台账记录。"""
+    """全局定位命中的发票台账记录（含记账状态、关联凭证与原件图片链接）。"""
 
     invoice_id: int = Field(description="发票记录 id")
     book_id: int = Field(description="账套 id")
     book_name: str = Field(default="", description="账套名")
     invoice_no: str = Field(default="", description="发票号码")
-    issue_date: str = Field(default="", description="开票日期")
+    issue_date: str = Field(default="", description="开票日期（YYYY-MM-DD）")
     invoice_type: str = Field(default="UNKNOWN", description="INPUT 进项 / OUTPUT 销项 / UNKNOWN")
-    status: str = Field(default="", description="状态：PENDING/READY/COMMITTED/REJECTED/DISCARDED")
+    status: str = Field(
+        default="",
+        description="有效状态：COMMITTED(已生成凭证)/READY(可生成凭证)/PENDING(待处理)/REJECTED(已忽略)/DISCARDED(已作废)",
+    )
+    recorded: bool = Field(
+        default=False,
+        description="是否已记账（true=已生成凭证；false=尚未生成凭证）",
+    )
+    recording_status: str = Field(
+        default="",
+        description="中文记账状态说明（如「已记账」「未记账（可生成凭证，待确认）」「未记账（待处理/存在异常）」等）",
+    )
     counterparty: str = Field(default="", description="对方单位（进项为销方，销项为购方）")
-    total_incl_tax: str = Field(default="", description="价税合计")
+    buyer_name: str = Field(default="", description="购方名称")
+    seller_name: str = Field(default="", description="销方名称")
+    total_excl_tax: str = Field(default="", description="不含税金额（两位小数字符串）")
+    total_tax: str = Field(default="", description="税额（两位小数字符串）")
+    total_incl_tax: str = Field(default="", description="价税合计（两位小数字符串）")
     voucher_id: Optional[int] = Field(default=None, description="已生成凭证 id（null 表示未生成凭证）")
     voucher_no: str = Field(default="", description="已生成凭证号")
+    voucher_date: str = Field(default="", description="已生成凭证日期（YYYY-MM-DD）")
+    period_code: str = Field(default="", description="已生成凭证所属期间（YYYY-MM）")
     item_preview: str = Field(default="", description="首条发票项目名预览")
+    items: list[str] = Field(default_factory=list, description="发票明细项目名列表")
+    remark: str = Field(default="", description="发票票面备注")
+    page_span: int = Field(default=1, description="原件页数（分页票 >1）")
+    image_urls: list[str] = Field(
+        default_factory=list,
+        description="发票原件图片完整 URL 列表（AVIF，分页票按页顺序返回；原件缺失时为空数组）",
+    )
 
 class ToolAction(_Row):
     tool: str = Field(description="下一步工具名")

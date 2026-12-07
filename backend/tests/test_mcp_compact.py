@@ -1240,3 +1240,83 @@ def test_review_round2_opt3_explicit_zero_false_and_notes_alignment():
     assert "period_rows[].cnt" in lb_p["notes"]
     assert "`entries`" not in lb_p["notes"] and "zero_activity" not in lb_p["notes"]
 
+
+def test_global_search_compact_invoice_recorded_and_image_urls():
+    """global_search 紧凑渲染：发票恒显式输出 recorded，并无损透出记账状态、凭证信息与 image_urls。"""
+    payload = {
+        "caliber": "global_search",
+        "query": "恒大物业",
+        "searched_book_count": 1,
+        "invoice_total": 2,
+        "invoices": [
+            {
+                "invoice_id": 101,
+                "book_id": 30,
+                "book_name": "物业",
+                "invoice_no": "2441700000001111111001",
+                "issue_date": "2026-06-04",
+                "invoice_type": "INPUT",
+                "status": "COMMITTED",
+                "recorded": True,
+                "recording_status": "已记账",
+                "counterparty": "恒大物业",
+                "seller_name": "恒大物业",
+                "buyer_name": "星悦商业",
+                "total_excl_tax": "12190.48",
+                "total_tax": "609.52",
+                "total_incl_tax": "12800.00",
+                "voucher_id": 501,
+                "voucher_no": "记0012",
+                "voucher_date": "2026-06-15",
+                "period_code": "2026-06",
+                "item_preview": "房屋租赁费",
+                "items": ["房屋租赁费", "物业管理费"],
+                "remark": "2#712租金",
+                "page_span": 2,
+                "image_urls": [
+                    "https://cdn.xins.live/api/print/invoices/9/0.0123456789abcdef.avif",
+                    "https://cdn.xins.live/api/print/invoices/9/1.0123456789abcdef.avif",
+                ],
+            },
+            {
+                "invoice_id": 102,
+                "book_id": 30,
+                "book_name": "物业",
+                "invoice_no": "2441700000001111111002",
+                "issue_date": "2026-06-08",
+                "invoice_type": "INPUT",
+                "status": "READY",
+                "recorded": False,
+                "recording_status": "未记账（可生成凭证，待确认）",
+                "counterparty": "恒大物业",
+                "total_incl_tax": "500.00",
+                "voucher_id": None,
+                "voucher_no": "",
+                "voucher_date": "",
+                "period_code": "",
+                "item_preview": "水电费",
+                "items": ["水电费"],
+                "image_urls": [],
+            },
+        ],
+    }
+    data = json.loads(render_compact(payload, tool_name="global_search"))
+    _assert_no_null_recursive(data)
+    inv0, inv1 = data["invoices"]
+    assert inv0["recorded"] is True
+    assert inv0["rec_st"] == "已记账"
+    assert inv0["vid"] == 501 and inv0["vn"] == "记0012"
+    assert inv0["vdt"] == "2026-06-15" and inv0["pc"] == "2026-06"
+    assert inv0["excl_tax"] == 12190.48 and inv0["tax"] == 609.52 and inv0["amt"] == 12800
+    assert inv0["items"] == ["房屋租赁费", "物业管理费"]
+    assert inv0["image_urls"] == [
+        "https://cdn.xins.live/api/print/invoices/9/0.0123456789abcdef.avif",
+        "https://cdn.xins.live/api/print/invoices/9/1.0123456789abcdef.avif",
+    ]
+    assert inv1["recorded"] is False
+    assert inv1["rec_st"] == "未记账（可生成凭证，待确认）"
+    assert "vid" not in inv1 and "vn" not in inv1 and "vdt" not in inv1 and "pc" not in inv1
+    assert "items" not in inv1  # 单项目与 item 重复时自动省略
+    assert "image_urls" not in inv1  # 空数组按无内容省略
+
+

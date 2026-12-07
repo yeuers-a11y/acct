@@ -44,8 +44,9 @@ from sqlalchemy.orm import aliased, selectinload
 
 from app.accounting.vouchers import side_totals
 from app.bankstatement.caliber import BANK_ACCOUNT_PREFIXES
-from app.invoice.search import _counterparty_clause, _item_clause
-from app.invoice.service import counterparty as invoice_counterparty
+from app.invoice import print_pages
+from app.invoice.service import counterparty as invoice_counterparty, effective_status as invoice_effective_status
+from app.mcp.artifacts import link_base as artifact_link_base
 from app.mcp.auth import accessible_books_with_archived
 from app.mcp.caliber import (
     CATEGORY_CN,
@@ -90,6 +91,7 @@ from app.models import (
     BankStatementRow,
     Book,
     Entry,
+    InvoiceBatch,
     InvoiceRecord,
     Period,
     Subject,
@@ -105,10 +107,40 @@ _DESC_GLOBAL_SEARCH = (
     "跨账套、跨年度、跨实体的一站式模糊定位入口（用户没说清账套/年度/来源时首选）。"
     "默认扫全部活跃授权账套（include_archived=true 含归档）；支持空格多词 AND、混合标识（如 '2#712'）联合匹配科目路径与摘要，"
     "纯数字 query 自动按绝对值同步反查金额；amount/min_amount/max_amount 按绝对值同时匹配分录、凭证合计、银行流水与发票。"
+    "发票查询（scopes=['invoices'] 或全维度）支持按发票号/尾号、购销方名称/税号、项目名/规格、备注、开票人、来源文件名、凭证号及价税合计定位，"
+    "每条命中直接返回是否已记账（recorded、recording_status 及关联凭证号/日期/期间）与发票原件图片链接（image_urls，分页票按页返回）。"
     "返回 book_hits[]（账套×年度分布，不做集团合计）、touched_subjects[]（命中分录最常落脚的科目与 path）、"
     "books/subjects/vouchers/fund_sources/bank_hits/invoices 预览及可直接调用的 actions[]。"
     "注意：vouchers[].total_debit 是整张凭证合计，命中分录自身金额看 matched_debit/matched_credit。"
 )
+
+_INVOICE_UNRECORDED_LABELS: dict[str, str] = {
+    "READY": "未记账（可生成凭证，待确认）",
+    "PENDING": "未记账（待处理/存在异常）",
+    "REJECTED": "未记账（已忽略）",
+    "DISCARDED": "未记账（批次已作废）",
+}
+
+
+def _money_display(raw: Any) -> str:
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    try:
+        val = money_value(text)
+    except (InvalidOperation, ArithmeticError, ValueError):
+        return text
+    return money_str(val) if val.is_finite() else text
+
+
+def _parse_exact_iso_date(raw: str) -> Optional[date]:
+    text = str(raw or "").strip()
+    if len(text) == 10 and text[4] == "-" and text[7] == "-":
+        try:
+            return date.fromisoformat(text)
+        except ValueError:
+            return None
+    return None
 
 
 def _money_opt(value: Any, name: str) -> Optional[Decimal]:
@@ -1218,6 +1250,7 @@ def _search_invoices_global(
     book_map: dict[int, Book],
     clauses: list[SearchClause],
     *,
+    ctx: Optional[Context] = None,
     year: Optional[int],
     date_from,
     date_to,
@@ -1242,10 +1275,10 @@ def _search_invoices_global(
         conds.append(InvoiceRecord.issue_date <= date_to)
 
     v_join = aliased(Voucher)
+    p_join = aliased(Period)
+    b_join = aliased(InvoiceBatch)
 
     def _merged_item_clause(variants: tuple[str, ...]):
-        if len(variants) == 1:
-            return _item_clause(variants[0])
         lines = InvoiceRecord.payload["lines"]
         element = func.jsonb_array_elements(lines).table_valued(column("value", JSONB))
         line_ors = []
@@ -1253,22 +1286,11 @@ def _search_invoices_global(
             like = f"%{v.strip()}%"
             line_ors.append(element.c.value["name"].astext.ilike(like))
             line_ors.append(element.c.value["display_name"].astext.ilike(like))
+            line_ors.append(element.c.value["spec"].astext.ilike(like))
         return select(1).where(
             func.jsonb_typeof(lines) == "array",
             or_(*line_ors),
         ).exists()
-
-    text_clause = None
-    if clauses:
-        t_conds = []
-        for clause in clauses:
-            t_conds.append(or_(
-                clause_ilike_expr(InvoiceRecord.invoice_no, clause),
-                or_(*[_counterparty_clause(v) for v in clause.variants]),
-                _merged_item_clause(clause.variants),
-                clause_ilike_expr(v_join.voucher_no, clause),
-            ))
-        text_clause = and_(*t_conds)
 
     def _inv_amt(lo, hi):
         expr1 = _invoice_abs_amount_expr(InvoiceRecord.payload["meta"]["total_incl_tax"].astext)
@@ -1282,6 +1304,38 @@ def _search_invoices_global(
             c2.append(expr2 <= hi)
         return or_(and_(*c1), and_(*c2))
 
+    text_clause = None
+    if clauses:
+        meta_json = InvoiceRecord.payload["meta"]
+        has_explicit_amt = explicit_lo is not None or explicit_hi is not None
+        t_conds = []
+        for clause in clauses:
+            clause_ors: list[Any] = [
+                clause_ilike_expr(InvoiceRecord.invoice_no, clause),
+                clause_ilike_expr(meta_json["invoice_no"].astext, clause),
+                clause_ilike_expr(meta_json["seller_name"].astext, clause),
+                clause_ilike_expr(meta_json["buyer_name"].astext, clause),
+                clause_ilike_expr(meta_json["seller_tax_id"].astext, clause),
+                clause_ilike_expr(meta_json["buyer_tax_id"].astext, clause),
+                clause_ilike_expr(meta_json["remark"].astext, clause),
+                clause_ilike_expr(meta_json["issuer"].astext, clause),
+                clause_ilike_expr(InvoiceRecord.payload["source_file"].astext, clause),
+                clause_ilike_expr(b_join.filename, clause),
+                _merged_item_clause(clause.variants),
+                clause_ilike_expr(v_join.voucher_no, clause),
+            ]
+            # 多词自由查询中直接带金额（如「恒大物业 12800」）或开票日期（如「恒大物业 2026-06-04」）时精确匹配
+            if auto_amount is None and not has_explicit_amt:
+                tok_amt = parse_loose_amount(clause.raw)
+                if tok_amt is not None:
+                    tok_abs = abs(tok_amt)
+                    clause_ors.append(_inv_amt(tok_abs, tok_abs))
+            tok_date = _parse_exact_iso_date(clause.raw)
+            if tok_date is not None:
+                clause_ors.append(InvoiceRecord.issue_date == tok_date)
+            t_conds.append(or_(*clause_ors))
+        text_clause = and_(*t_conds)
+
     if explicit_lo is not None or explicit_hi is not None:
         if text_clause is not None:
             conds.append(text_clause)
@@ -1291,12 +1345,26 @@ def _search_invoices_global(
     elif text_clause is not None:
         conds.append(text_clause)
 
-    # LEFT JOIN Voucher 替代每个子句的全表 Voucher 扫描，并一次顺手带回 voucher_no。
+    # 一次 LEFT JOIN 拿齐关联凭证（凭证号/日期/期间）与批次原件路径，避免 N+1。
     paired = db.execute(
-        select(InvoiceRecord, v_join.voucher_no, func.count().over().label("_total"))
+        select(
+            InvoiceRecord,
+            v_join.id,
+            v_join.voucher_no,
+            v_join.voucher_date,
+            p_join.year,
+            p_join.month,
+            b_join.file_path,
+            func.count().over().label("_total"),
+        )
         .outerjoin(
             v_join,
             and_(v_join.id == InvoiceRecord.voucher_id, v_join.book_id == InvoiceRecord.book_id),
+        )
+        .outerjoin(p_join, p_join.id == v_join.period_id)
+        .outerjoin(
+            b_join,
+            and_(b_join.id == InvoiceRecord.batch_id, b_join.book_id == InvoiceRecord.book_id),
         )
         .where(*conds)
         .order_by(InvoiceRecord.issue_date.desc().nullslast(), InvoiceRecord.id.desc())
@@ -1304,22 +1372,64 @@ def _search_invoices_global(
     ).all()
     if not paired:
         return 0, []
-    total = int(paired[0][2] or 0)
-    rows = [r for r, _vno, _t in paired]
-    vno_map = {r.voucher_id: (vno or "") for r, vno, _t in paired if r.voucher_id}
+    total = int(paired[0][7] or 0)
 
+    pdf_cache: dict[int, Optional[tuple[str, int]]] = {}
+    resolved_link_base: Optional[str] = None
     items: list[dict[str, Any]] = []
-    for r in rows:
+    for r, v_id, v_no, v_date, p_year, p_month, batch_file_path, _t in paired:
         payload = r.payload if isinstance(r.payload, dict) else {}
         meta = payload.get("meta") if isinstance(payload.get("meta"), dict) else {}
         lines = payload.get("lines") if isinstance(payload.get("lines"), list) else []
-        item_preview = ""
+        item_names: list[str] = []
         for ln in lines:
             if isinstance(ln, dict):
                 cand = str(ln.get("display_name") or ln.get("name") or "").strip()
                 if cand:
-                    item_preview = cand
-                    break
+                    item_names.append(cand)
+        item_preview = item_names[0] if item_names else ""
+
+        has_voucher = v_id is not None
+        eff_status = invoice_effective_status(r.status or "", v_id)
+        recording_status = (
+            "已记账"
+            if has_voucher
+            else _INVOICE_UNRECORDED_LABELS.get(eff_status, "未记账")
+        )
+        if has_voucher and p_year is not None and p_month is not None:
+            period_code = f"{int(p_year)}-{int(p_month):02d}"
+        elif has_voucher and v_date is not None:
+            period_code = v_date.strftime("%Y-%m")
+        else:
+            period_code = ""
+
+        try:
+            page_span = max(1, int(payload.get("page_span") or 1))
+        except (TypeError, ValueError):
+            page_span = 1
+
+        image_urls: list[str] = []
+        if batch_file_path:
+            if r.batch_id not in pdf_cache:
+                pdf_cache[r.batch_id] = print_pages.batch_pdf_info(batch_file_path)
+            pdf_info = pdf_cache[r.batch_id]
+            if pdf_info is not None:
+                digest, total_pages = pdf_info
+                start_page = max(0, int(r.page_index or 0))
+                for page_idx in range(start_page, min(start_page + page_span, total_pages)):
+                    raw_url = print_pages.page_url(r.batch_id, page_idx, digest)
+                    if raw_url.startswith("/"):
+                        if resolved_link_base is None:
+                            resolved_link_base = artifact_link_base(ctx)
+                        image_urls.append(
+                            f"{resolved_link_base}{raw_url}" if resolved_link_base else raw_url
+                        )
+                    else:
+                        image_urls.append(raw_url)
+
+        buyer_name = str(meta.get("buyer_name") or "").strip()
+        seller_name = str(meta.get("seller_name") or "").strip()
+        cp = invoice_counterparty(meta, r.invoice_type) or seller_name or buyer_name
         b = book_map.get(r.book_id)
         items.append({
             "invoice_id": r.id,
@@ -1328,12 +1438,24 @@ def _search_invoices_global(
             "invoice_no": r.invoice_no or str(meta.get("invoice_no") or "").strip(),
             "issue_date": iso(r.issue_date) or str(meta.get("issue_date") or "").strip(),
             "invoice_type": r.invoice_type or "UNKNOWN",
-            "status": r.status or "",
-            "counterparty": invoice_counterparty(meta, r.invoice_type),
-            "total_incl_tax": str(meta.get("total_incl_tax") or "").strip(),
-            "voucher_id": r.voucher_id,
-            "voucher_no": vno_map.get(r.voucher_id, "") if r.voucher_id else "",
+            "status": eff_status,
+            "recorded": has_voucher,
+            "recording_status": recording_status,
+            "counterparty": cp,
+            "buyer_name": buyer_name,
+            "seller_name": seller_name,
+            "total_excl_tax": _money_display(meta.get("total_excl_tax")),
+            "total_tax": _money_display(meta.get("total_tax")),
+            "total_incl_tax": _money_display(meta.get("total_incl_tax")),
+            "voucher_id": int(v_id) if has_voucher else None,
+            "voucher_no": (v_no or "") if has_voucher else "",
+            "voucher_date": (iso(v_date) or "") if has_voucher else "",
+            "period_code": period_code,
             "item_preview": item_preview,
+            "items": item_names,
+            "remark": str(meta.get("remark") or "").strip(),
+            "page_span": page_span,
+            "image_urls": image_urls,
         })
     return total, items
 
@@ -1539,6 +1661,7 @@ def global_search(
     invoice_total, invoices_out = (
         _search_invoices_global(
             db, target_book_ids, book_map, clauses,
+            ctx=ctx,
             year=year, date_from=d_from, date_to=d_to,
             explicit_lo=explicit_lo, explicit_hi=explicit_hi,
             auto_amount=abs(auto_amount) if auto_amount is not None else None,
@@ -1554,6 +1677,7 @@ def global_search(
         + [b["book_id"] for b in books_out]
         + [t["book_id"] for t in touched_subjects_out]
         + [s["book_id"] for s in subjects_out]
+        + [i["book_id"] for i in invoices_out]
     ):
         if bid in seen_note_books or len(seen_note_books) >= 3:
             continue
@@ -1726,10 +1850,48 @@ def global_search(
             f"银行流水命中 {bank_total} 条（最新在 {b0['source_id']}），"
             f"可调用 get_fund_line(source='{b0['source_id']}') 核对资金线。")
     if invoices_out:
-        unvouchered = sum(1 for inv in invoices_out if not inv.get("voucher_id"))
-        if unvouchered:
+        recorded_cnt = sum(1 for inv in invoices_out if inv.get("recorded"))
+        unvouchered = len(invoices_out) - recorded_cnt
+        if recorded_cnt and unvouchered:
             next_steps.append(
-                f"命中 {invoice_total} 张发票（预览中有 {unvouchered} 张尚未生成凭证，voucher_id=null）。")
+                f"命中 {invoice_total} 张发票（预览中 {recorded_cnt} 张已记账、{unvouchered} 张未记账）；"
+                "已记账发票可按 voucher_id 调 search_vouchers 查分录，原件图片见 image_urls。")
+        elif recorded_cnt:
+            next_steps.append(
+                f"命中 {invoice_total} 张发票（预览中 {recorded_cnt} 张均已记账）；"
+                "可按 voucher_id 调 search_vouchers 查分录，原件图片见 image_urls。")
+        else:
+            next_steps.append(
+                f"命中 {invoice_total} 张发票（预览中 {unvouchered} 张尚未生成凭证，recorded=false）；"
+                "原件图片见 image_urls。")
+        seen_preview_vids = {hit["voucher_id"] for hit in vouchers_out[:2]}
+        added_inv_actions = 0
+        for inv in invoices_out:
+            vid = inv.get("voucher_id")
+            if not vid or vid in seen_preview_vids or added_inv_actions >= 2:
+                continue
+            v_year = None
+            pc = inv.get("period_code") or ""
+            vdt = inv.get("voucher_date") or ""
+            if len(pc) >= 4 and pc[:4].isdigit():
+                v_year = int(pc[:4])
+            elif len(vdt) >= 4 and vdt[:4].isdigit():
+                v_year = int(vdt[:4])
+            if v_year is None:
+                continue
+            seen_preview_vids.add(vid)
+            added_inv_actions += 1
+            inv_label = inv.get("invoice_no") or f"#{inv['invoice_id']}"
+            actions.append({
+                "tool": "search_vouchers",
+                "arguments": {
+                    "book": inv["book_id"],
+                    "year": v_year,
+                    "voucher_ids": [vid],
+                    "include_entries": True,
+                },
+                "description": f"精查发票 {inv_label} 对应的已记账凭证 {inv.get('voucher_no') or vid}",
+            })
 
     total_hits = (
         len(books_out) + subject_total + voucher_total

@@ -52,6 +52,8 @@ _NON_MONEY_KEYS = frozenset({
     "version", "ver", "query", "title", "label", "left_label", "right_label",
     "caliber", "company_name", "company", "book_name", "bank_name", "bank",
     "counterparty", "counterparty_name", "cp", "owner_name", "item_preview",
+    "seller", "buyer", "seller_name", "buyer_name", "seller_tax_id", "buyer_tax_id",
+    "rec_st", "recording_status", "vdt", "image_urls",
     "summary_preview", "description", "why", "url", "review_url", "expires_at",
     "created_at", "closed_at", "closed_by", "structure_digest", "preview_digest",
     "token_name", "password_reason", "blocked_reason", "statement_filename",
@@ -1878,22 +1880,41 @@ def _render_global_search(
         ]
 
     if inv_list:
-        body["invoices"] = [
-            _strip_empty({
+        inv_rows: list[dict[str, Any]] = []
+        for i in inv_list:
+            if not isinstance(i, dict):
+                continue
+            vid = i.get("voucher_id")
+            recorded = i.get("recorded")
+            if recorded is None:
+                recorded = vid is not None
+            raw_items = i.get("items") or []
+            items_extra = raw_items if (isinstance(raw_items, list) and len(raw_items) > 1) else None
+            inv_rows.append(_strip_empty({
                 "id": i.get("invoice_id"),
                 "book": _book_ref(i.get("book_id"), i.get("book_name")),
                 "no": i.get("invoice_no"),
                 "dt": i.get("issue_date"),
                 "type": i.get("invoice_type"),
+                "recorded": bool(recorded),
                 "st": i.get("status"),
+                "rec_st": i.get("recording_status"),
                 "cp": i.get("counterparty"),
+                "seller": i.get("seller_name"),
+                "buyer": i.get("buyer_name"),
+                "excl_tax": _money_num(i.get("total_excl_tax")),
+                "tax": _money_num(i.get("total_tax")),
                 "amt": _money_num(i.get("total_incl_tax")),
-                "vid": i.get("voucher_id"),
+                "vid": vid,
                 "vn": i.get("voucher_no"),
+                "vdt": i.get("voucher_date"),
+                "pc": i.get("period_code"),
                 "item": i.get("item_preview"),
-            })
-            for i in inv_list if isinstance(i, dict)
-        ]
+                "items": items_extra,
+                "rmk": i.get("remark"),
+                "image_urls": i.get("image_urls") or None,
+            }))
+        body["invoices"] = inv_rows
 
     raw_actions = [
         {
