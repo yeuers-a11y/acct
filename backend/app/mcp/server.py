@@ -142,11 +142,14 @@ def _strip_schema_titles(schema: object) -> None:
                 )
                 if null_idx is not None:
                     other = any_of[1 - null_idx]
-                    if isinstance(other, dict) and isinstance(other.get("type"), str):
+                    if isinstance(other, dict) and isinstance(other.get("type"), (str, list)):
                         schema.pop("anyOf", None)
                         for k, v in other.items():
                             if k == "type":
-                                schema["type"] = [v, "null"]
+                                base_types = [v] if isinstance(v, str) else list(v)
+                                if "null" not in base_types:
+                                    base_types.append("null")
+                                schema["type"] = base_types
                             elif k not in schema:
                                 schema[k] = v
                         if "default" in schema and schema["default"] is None:

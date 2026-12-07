@@ -158,3 +158,102 @@ def test_科目编码前缀被转成数字也能按月取数(client, proposal_to
         "book_id": book.id, "period_code": "2026-03", "code_prefix": 1002})
     assert status == 200, status
     assert payload.get("error") is None, payload
+
+
+@pytest.mark.parametrize("subject_code", [1002, 1002.0, "1002"])
+def test_单科目编码被网关转成数字也能查明细账(client, proposal_token, book, subject_code):
+    """``query_ledger_detail(subject_code=1002 / 1002.0)`` 端到端正常返回单科目明细。"""
+    status, payload = call_tool(client, proposal_token, "query_ledger_detail", {
+        "book": book.id, "period": "2026-03", "subject_code": subject_code})
+    assert status == 200, status
+    assert payload.get("error") is None, payload
+    assert payload["subject"]["code"] == "1002"
+
+
+def test_编码参数传入布尔值依然严格拒绝(client, proposal_token, book):
+    """防呆只放行数值形态文本，绝不把 ``True``/``False`` 静默转成字符串或整数。"""
+    status, payload = call_tool(client, proposal_token, "query_ledger_detail", {
+        "book": book.id, "period": "2026-03", "subject_code": True})
+    assert status == 200, status
+    assert payload.get("error") is not None, payload
+    assert payload["error"]["code"] == "bad_request"
+
+
+def test_多编码前缀数组兼容浮点与整数并拒绝布尔(client, proposal_token, book):
+    """``ledger_balance.code_prefixes`` 与 ``LooseText`` 口径统一：收数字、拒布尔。"""
+    status, payload = call_tool(client, proposal_token, "ledger_balance", {
+        "book": book.id, "period": "2026-03", "code_prefixes": [1001, 1002.0]})
+    assert status == 200, status
+    assert payload.get("error") is None, payload
+
+    status_bad, payload_bad = call_tool(client, proposal_token, "ledger_balance", {
+        "book": book.id, "period": "2026-03", "code_prefixes": [True]})
+    assert status_bad == 200, status_bad
+    assert payload_bad.get("error") is not None, payload_bad
+    assert payload_bad["error"]["code"] == "bad_request"
+
+
+def test_对外JSON_Schema同步放行数字防止网关转发前拦截():
+    """``tools/list`` 导出的 ``input_schema`` 必须与 ``LooseText`` 运行时一致。
+
+    否则 MCP 网关把 ``subject_code="122114"`` 强转成整数 ``122114`` 后，
+    会在转发前直接按 ``inputSchema`` 报错 ``got integer``，请求到不了后端的
+    ``BeforeValidator(input_text)``。
+    """
+    import asyncio
+    import jsonschema
+    from app.mcp.server import mcp_server
+
+    tools = {t.name: t for t in asyncio.run(mcp_server.list_tools())}
+
+    expected_optional_loose = [
+        ("global_search", "query"),
+        ("global_search", "book_keyword"),
+        ("list_books", "keyword"),
+        ("find_subjects", "keyword"),
+        ("find_subjects", "exact_code"),
+        ("find_subjects", "code_prefix"),
+        ("find_subjects", "path_prefix"),
+        ("find_subjects", "parent_code"),
+        ("search_vouchers", "subject_keyword"),
+        ("search_vouchers", "keyword"),
+        ("search_vouchers", "any_keyword"),
+        ("ledger_balance", "keyword"),
+        ("ledger_balance", "code_prefix"),
+        ("query_ledger_detail", "subject_code"),
+        ("query_ledger_detail", "code_prefix"),
+        ("query_ledger_detail", "keyword"),
+        ("get_fund_line", "subject_code"),
+        ("get_fund_line", "keyword"),
+        ("get_shared_card_links", "tx_id"),
+        ("get_shared_card_links", "voucher_no"),
+        ("manage_shared_card_links", "note"),
+        ("read_artifact", "keyword"),
+    ]
+    for tool_name, field in expected_optional_loose:
+        prop = tools[tool_name].input_schema["properties"][field]
+        assert prop.get("type") == ["string", "number", "null"], (
+            f"{tool_name}.{field} schema 未对齐 LooseText：{prop}"
+        )
+
+    for tool_name, field in (
+        ("ledger_balance", "code_prefixes"),
+        ("manage_shared_card_links", "tx_ids"),
+    ):
+        prop = tools[tool_name].input_schema["properties"][field]
+        assert prop["items"].get("type") == ["string", "number"], (
+            f"{tool_name}.{field}[] schema 未对齐 RequiredLooseText：{prop}"
+        )
+
+    # 模拟网关按 JSON Schema 2020-12 校验：整数/浮点/字符串通过，布尔被拒
+    validator = jsonschema.Draft202012Validator(tools["query_ledger_detail"].input_schema)
+    for ok_args in (
+        {"book": 1, "subject_code": "122114"},
+        {"book": 1, "subject_code": 122114},
+        {"book": 1, "subject_code": 122114.0},
+        {"book": 1, "code_prefix": 5602},
+        {"book": 1, "keyword": 122114},
+    ):
+        validator.validate(ok_args)
+    with pytest.raises(jsonschema.ValidationError):
+        validator.validate({"book": 1, "subject_code": True})

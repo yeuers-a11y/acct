@@ -36,9 +36,8 @@ from typing import Annotated, Literal, Optional
 
 from fastapi import HTTPException
 from mcp.server.mcpserver import Context
-from pydantic import BeforeValidator, Field
+from pydantic import Field
 
-from app.accounting.util import input_text
 from app.core.config import settings
 from app.core.db import SessionLocal
 from app.core.money import MONEY_ROUNDING
@@ -50,9 +49,9 @@ from app.mcp.schemas import (
     SharedCardVoucherLinksResult,
 )
 from app.mcp.tools.base import (
-    LooseText, OptionalBookRef, Page, PageSize, Period, _apply_statement_timeout,
-    add_readonly_tool, add_write_tool, current_tool_context, envelope, mcp_tool,
-    paging_block, resolve_book,
+    LooseText, OptionalBookRef, Page, PageSize, Period, RequiredLooseText,
+    _apply_statement_timeout, add_readonly_tool, add_write_tool,
+    current_tool_context, envelope, mcp_tool, paging_block, resolve_book,
 )
 from sqlalchemy import select
 from app.models.sharedcard import SharedCardCard, SharedCardMember
@@ -65,7 +64,7 @@ from app.sharedcard.ctx import Ctx
 # --------------------------------------------------------------------------- 参数契约
 
 CardId = Annotated[int, Field(description="共享卡 id，从 get_book_overview(include=['fund_sources']) 获取")]
-TxIdText = Annotated[str, BeforeValidator(input_text)]
+TxIdText = RequiredLooseText
 
 
 def _host_error(exc: HTTPException) -> Exception:
@@ -631,7 +630,7 @@ def manage_shared_card_links(
     action: Annotated[Literal["link", "unlink"], Field(description="操作类型：link（新建/补流水/合并）或 unlink（撤销整组）")],
     tx_ids: Annotated[Optional[list[TxIdText]], Field(description="action=link 时的银行流水 id 列表（账面互抵传 []）")] = None,
     entry_ids: Annotated[Optional[list[int]], Field(description="action=link 时的账面分录 id 列表")] = None,
-    note: Annotated[Optional[LooseText], Field(description="备注（两侧有差额时必填容缺原因）")] = None,
+    note: Annotated[LooseText, Field(description="备注（两侧有差额时必填容缺原因）")] = None,
     group_id: Annotated[Optional[int], Field(description="action=unlink 必填待撤组 id；action=link 容缺补流水时传原组 id")] = None,
     merge_group_ids: Annotated[Optional[list[int]], Field(description="action=link 原子合并多个已有容缺组 id（与 group_id 互斥）")] = None,
 ) -> ManageSharedCardLinksResult:

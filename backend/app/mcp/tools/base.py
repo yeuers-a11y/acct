@@ -37,7 +37,9 @@ from typing import Annotated, Any, Callable, Iterator, Optional, TypeVar, Union
 
 from mcp.server.mcpserver import Context
 from mcp.types import ToolAnnotations
-from pydantic import BaseModel, BeforeValidator, Field
+from pydantic import BaseModel, BeforeValidator, Field, GetJsonSchemaHandler
+from pydantic.json_schema import JsonSchemaValue
+from pydantic_core import CoreSchema
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -72,7 +74,50 @@ BookRefs = Annotated[Optional[list[Union[int, str]]], Field(
     description="附加账套 id 或名称列表（逐本返回，不做跨账套合计）")]
 SubjectId = Annotated[Optional[int], Field(
     description="科目 id（按会计年度区分，跨年不可混用）")]
-LooseText = Annotated[Optional[str], BeforeValidator(input_text)]
+class _LooseTextJsonSchema:
+    """让 JSON Schema 与 ``BeforeValidator(input_text)`` 的运行时行为一致。
+
+    部分 MCP 网关/客户端会在转发 ``tools/call`` 前按 ``inputSchema`` 校验入参，
+    且会将形如数字的字符串（如 ``subject_code="122114"``）自动强转为整数/数字。
+    若只挂 ``BeforeValidator`` 而不放开 schema，请求会在网关侧被拦成
+    ``got integer``、到不了服务端。这里仅放开对外 JSON Schema 为
+    ``string | number``，运行时仍由 ``BeforeValidator(input_text)`` + ``str``
+    严格兜底（继续拒绝 ``bool`` / ``NaN`` / ``Inf`` / 数组 / 对象）。
+    """
+
+    def __get_pydantic_json_schema__(
+        self, core_schema: CoreSchema, handler: GetJsonSchemaHandler
+    ) -> JsonSchemaValue:
+        schema = handler(core_schema)
+        if schema.get("type") == "string":
+            return {**schema, "type": ["string", "number"]}
+        if isinstance(schema.get("type"), list) and "string" in schema["type"]:
+            types = list(schema["type"])
+            if "number" not in types:
+                types.insert(types.index("string") + 1, "number")
+            return {**schema, "type": types}
+        any_of = schema.get("anyOf")
+        if isinstance(any_of, list):
+            has_number = any(
+                isinstance(b, dict) and b.get("type") == "number"
+                for b in any_of
+            )
+            new_any: list[Any] = []
+            for b in any_of:
+                new_any.append(b)
+                if (
+                    not has_number
+                    and isinstance(b, dict)
+                    and b.get("type") == "string"
+                    and set(b.keys()) == {"type"}
+                ):
+                    new_any.append({"type": "number"})
+            return {**schema, "anyOf": new_any}
+        return schema
+
+
+RequiredLooseText = Annotated[str, BeforeValidator(input_text), _LooseTextJsonSchema()]
+LooseText = Annotated[Optional[str], BeforeValidator(input_text), _LooseTextJsonSchema()]
 SubjectKeyword = Annotated[LooseText, Field(
     description="科目名称/编码子串（多个时自动合并）")]
 Period = Annotated[Optional[str], Field(
@@ -698,7 +743,7 @@ __all__ = [
     "ModelT", "OptionalBookRef",
     "PROPOSAL_ANNOTATIONS", "Page",
     "PageSize", "Period", "PeriodCode",
-    "READ_ONLY_ANNOTATIONS", "RequiredYear", "SubjectId", "SubjectKeyword",
+    "READ_ONLY_ANNOTATIONS", "RequiredLooseText", "RequiredYear", "SubjectId", "SubjectKeyword",
     "ToolContext", "WRITE_ANNOTATIONS", "Year", "add_proposal_tool",
     "add_readonly_tool", "add_write_tool",
     "current_tool_context",

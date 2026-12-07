@@ -1,6 +1,6 @@
 """MCP v2 科目余额表工具：ledger_balance（与界面同源引擎，支持区间、逐期展开与多账套逐本对比）。"""
 from decimal import Decimal
-from typing import Annotated, Any, Iterable, Literal, Optional, Union
+from typing import Annotated, Any, Iterable, Literal, Optional
 
 from mcp.server.mcpserver import Context
 from pydantic import Field
@@ -55,6 +55,7 @@ from app.mcp.tools.base import (
     FromPeriod,
     LooseText,
     Page,
+    RequiredLooseText,
     add_readonly_tool,
     current_tool_context,
     envelope,
@@ -139,7 +140,7 @@ def ledger_balance(
     )] = None,
     keyword: Annotated[LooseText, Field(description="科目编码/全路径关键词（空格 AND）")] = None,
     code_prefix: Annotated[LooseText, Field(description="单个科目编码前缀（如 '1002'）")] = None,
-    code_prefixes: Annotated[Optional[list[Union[str, int]]], Field(description="多个编码前缀并集（如 ['1001','1002','1012']）")] = None,
+    code_prefixes: Annotated[Optional[list[RequiredLooseText]], Field(description="多个编码前缀并集（如 ['1001','1002','1012']）")] = None,
     books: BookRefs = None,
     category: Annotated[Optional[str], Field(description="科目类别：ASSET/LIABILITY/EQUITY/COST/PROFIT 或中文")] = None,
     include_zero: Annotated[bool, Field(description="是否含全 0 科目行（默认 false）")] = False,
