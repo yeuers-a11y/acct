@@ -53,6 +53,7 @@ from app.mcp.caliber import (
     build_subject_paths,
     clause_ilike_expr,
     clause_matches_text,
+    current_period,
     decompose_search_clauses,
     expand_catalog_subtree,
     get_subject_catalogs,
@@ -1575,7 +1576,9 @@ def global_search(
         OR 凭证合计）只在这个工具里成立，翻译成 ``search_vouchers`` 的参数
         只会得到一个**悄悄变窄**的结果 —— 那比不给动作更糟。
         """
-        args: dict[str, Any] = {"scopes": list(active_scopes)}
+        args: dict[str, Any] = {}
+        if scopes is not None:
+            args["scopes"] = list(active_scopes)
         if target_book_id is not None:
             args["book"] = int(target_book_id)
         if target_year is not None:
@@ -1676,19 +1679,37 @@ def global_search(
             })
     if touched_subjects_out:
         t0 = touched_subjects_out[0]
-        t0_period = last_period.get((t0["book_id"], t0["year"]))
-        if t0_period:
+        t0_bid = int(t0["book_id"])
+        t0_period = last_period.get((t0_bid, t0["year"]))
+        cur_p = current_period(db, t0_bid)
+        exists_in_cur = cur_p is not None and (
+            int(t0["year"]) == cur_p.year
+            or db.scalar(
+                select(Subject.id).where(
+                    Subject.book_id == t0_bid,
+                    Subject.year == cur_p.year,
+                    Subject.code == t0["code"],
+                    Subject.is_leaf.is_(True),
+                ).limit(1)
+            ) is not None
+        )
+        if exists_in_cur or t0_period:
             q_args: dict[str, Any] = {
-                "book": t0["book_id"],
+                "book": t0_bid,
                 "subject_code": t0["code"],
-                "period": t0_period,
                 "from_period": "earliest",
             }
+            if not exists_in_cur and t0_period:
+                # 该科目仅存在于历史年度、当前年度科目表已无此编码，须显式指定截止期间避免查不到
+                q_args["period"] = t0_period
+                scope_label = f"截至 {t0_period}（该科目最后存在年度）的完整明细账"
+            else:
+                scope_label = "完整明细账"
             if query and str(query).strip() and auto_amount is None:
                 q_args["keyword"] = str(query).strip()
-                desc = f"跨年查看 {t0['code']} 完整明细账并按「{q_args['keyword']}」拆户核对"
+                desc = f"跨年查看 {t0['code']} {scope_label}并按「{q_args['keyword']}」拆户核对"
             else:
-                desc = f"跨年查看 {t0['code']} 的完整明细账"
+                desc = f"跨年查看 {t0['code']} 的{scope_label}"
             actions.append({
                 "tool": "query_ledger_detail",
                 "arguments": q_args,

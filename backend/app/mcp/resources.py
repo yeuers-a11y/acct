@@ -86,7 +86,8 @@ CALIBER_GUIDE_MD = """\
 ## 6. 紧凑 JSON 响应格式与取值域对照
 
 * 默认响应为面向 LLM 消费的紧凑结构化 JSON（单行无多余空白），所有接口统一含顶层元信息：`tool`、`caliber`、`book`（`{id, name}`）、`period`（期间用 `from`/`to`/`current`，日期用 `date_from`/`date_to`）、`unit="元"`、`sign="借正贷负"`、`summary`、`total`、`returned`、`truncated`（恒显式布尔值），以及可选 `subject_paths`（多级科目全路径去重映射）、`notes`（自然语言提醒，提及的字段名与实际响应键名严格对齐）与 `next`（最多 3 条可直接执行的 `{tool, arguments, why}`）。
-* `next[].tool` 为本服务裸工具名（如 `query_ledger_detail`），`next[].arguments` 与 `batch_query` 的 `calls[].arguments` 同名同构、可直接复用于批量调用；若客户端为本服务工具加了服务前缀（如 `mcp__Finance__`），直调时请按客户端实际工具名补齐前缀。
+* **缺失方式全局统一**：无内容或不适用的可选字段直接省略该键（全站绝不输出 `null`）；业务度量（如 `hit_dr`/`hit_cr`/`open`/`p_dr`/`p_cr`/`debit`/`credit`）与业务布尔属性（如 `cash`/`ambig`/`leaf`/`cf`/`rec`/`entries_complete`/`has_vouchers`）恒显式输出 `0`/`false`，不用缺键表达「零」或「否」。
+* `next[].tool` 为本服务裸工具名（如 `query_ledger_detail`），`next[].arguments` 与 `batch_query` 的 `calls[].arguments` 同名同构、可直接复用于批量调用；`from_period="earliest"` 默认查至账套当前在记期，不与 `period` 无意义并列（仅历史停用科目或分段查询才显式限定 `period`）；若客户端为本服务工具加了服务前缀（如 `mcp__Finance__`），直调时请按客户端实际工具名补齐前缀。
 * 明细类工具（`query_ledger_detail` / `search_vouchers` / `find_subjects` / `get_fund_line`）未传 `page_size` 时默认返回 20 条 + 全期 `summary`（在 `batch_query` 子调用中同样生效），避免上下文爆炸；`get_book_overview` 历史期间超 20 期时自动保留近期与未结账期间并在 `next` 中给出按年展开调用。
 * 自由多行文本（`accounting_notes`、`previous_notes`、`table`）作为原生 JSON 字符串 100% 无损往返。
 

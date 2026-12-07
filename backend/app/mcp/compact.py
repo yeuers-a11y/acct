@@ -93,8 +93,6 @@ _NOTE_COMPACT_REWRITES: tuple[tuple[re.Pattern[str], str], ...] = (
      "已自动折叠历史逐年明细，rows[] 仅保留 cur_year/closed/vouchers 概览"),
     (re.compile(r"summary 与 book_balance 仍为全科目口径，单户小计看 filtered_summary / filtered_balance"),
      "summary 与 rows[].bal 仍为全科目口径，单户小计看 filtered_summary / rows[].fbal"),
-    (re.compile(r"direction 为会计方向（DEBIT 借方=收钱 / CREDIT 贷方=付钱）"),
-     "rows[].dr 为会计方向（D 借方=收钱 / C 贷方=付钱）"),
     (re.compile(r"counterparty_subjects 为整张凭证对侧"),
      "rows[].cp 为整张凭证对侧"),
     (re.compile(r"（counterparty_cash_ambiguous=true）"),
@@ -119,6 +117,8 @@ _NOTE_COMPACT_REWRITES: tuple[tuple[re.Pattern[str], str], ...] = (
      "收入科目的 rows[].bal 常是 0"),
     (re.compile(r"看当月数用 period_debit / period_credit，看本年累计用 ytd_debit / ytd_credit"),
      "看当月数用 p_dr/p_cr，看本年累计用 ytd_dr/ytd_cr"),
+    (re.compile(r"用行上的 `entries`（该期该科目的分录条数，0 = 这期没分录）与 `zero_activity` 分辨"),
+     "用 period_rows[].cnt（该期该科目的分录条数，0 = 这期没分录）分辨"),
     (re.compile(r"请按 book_id 单独查"),
      "请按 book 单独查"),
     (re.compile(r"读 totals\.subjects_included"),
@@ -129,7 +129,11 @@ _NOTE_COMPACT_REWRITES: tuple[tuple[re.Pattern[str], str], ...] = (
      "每项标有 sampled=true"),
     (re.compile(r"分布（by_book）"),
      "分布（summary.by_book）"),
+    (re.compile(r"voucher_id=null"),
+     "无 vid 字段"),
 )
+
+_DIR_NOTE_RE = re.compile(r"direction 为会计方向（DEBIT 借方=收钱 / CREDIT 贷方=付钱）")
 
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
@@ -536,11 +540,19 @@ def _extract_period(payload: dict[str, Any], tool: str) -> Optional[dict[str, An
     return p or None
 
 
-def _clean_notes(notes: Any, *, drop_zero_list: bool = True) -> Optional[str]:
+def _clean_notes(
+    notes: Any,
+    *,
+    drop_zero_list: bool = True,
+    tool: Optional[str] = None,
+) -> Optional[str]:
+    dir_target = "book_rows[].dr" if tool == "get_fund_line" else "rows[].dr"
+    dir_repl = f"{dir_target} 为会计方向（D 借方=收钱 / C 贷方=付钱）"
     if not isinstance(notes, list):
         text = str(notes).strip() if notes else ""
         if not text:
             return None
+        text = _DIR_NOTE_RE.sub(dir_repl, text)
         for pat, repl in _NOTE_COMPACT_REWRITES:
             text = pat.sub(repl, text)
         return text or None
@@ -559,6 +571,7 @@ def _clean_notes(notes: Any, *, drop_zero_list: bool = True) -> Optional[str]:
             m_zero = _ZERO_OMIT_NOTE_RE.match(text)
             if m_zero:
                 text = f"已隐藏 {m_zero.group(1)} 个全零科目（查看请传 include_zero=true）"
+        text = _DIR_NOTE_RE.sub(dir_repl, text)
         for pat, repl in _NOTE_COMPACT_REWRITES:
             text = pat.sub(repl, text)
         if text not in seen:
@@ -685,21 +698,20 @@ def _compact_cp_list(
     return out or None
 
 
-def _strip_empty(d: dict[str, Any], *, keep_null: frozenset[str] = frozenset()) -> dict[str, Any]:
+def _strip_empty(d: dict[str, Any]) -> dict[str, Any]:
+    """省略 ``None`` 与空字符串（保留自由文本字段及 ``0``/``False``）。"""
     out: dict[str, Any] = {}
     for k, v in d.items():
         if v is None:
-            if k in keep_null:
-                out[k] = None
             continue
-        if v == "" and k not in ("accounting_notes", "previous_notes"):
+        if v == "" and k not in ("accounting_notes", "previous_notes", "table", "period_table"):
             continue
         out[k] = v
     return out
 
 
 def _generic_clean(obj: Any, *, key: Optional[str] = None) -> Any:
-    """通用递归清理：金额转裸数字、方向转 D/C、去纯噪音字段。"""
+    """通用递归清理：金额转裸数字、方向转 D/C、省略所有 null 与非自由文本空串。"""
     if obj is None or isinstance(obj, bool):
         return obj
     if isinstance(obj, (int, float)):
@@ -711,17 +723,15 @@ def _generic_clean(obj: Any, *, key: Optional[str] = None) -> Any:
             return _short_dir(obj)
         return _money_num(obj, key=key)
     if isinstance(obj, list):
-        return [_generic_clean(x, key=key) for x in obj]
+        return [_generic_clean(x, key=key) for x in obj if x is not None]
     if isinstance(obj, dict):
         out: dict[str, Any] = {}
         for k, v in obj.items():
-            if v is None and k not in ("before", "has_statement", "voucher_id", "matched_voucher_id", "has_vouchers"):
+            if v is None:
                 continue
-            if k in ("currency",) and v == "CNY":
+            if v == "" and k not in ("accounting_notes", "previous_notes", "table", "period_table"):
                 continue
-            if k == "is_cash" and v is False:
-                continue
-            if k == "bank_available" and v is False:
+            if k == "currency" and v == "CNY":
                 continue
             if k == "completeness" and v == "FULL":
                 continue
@@ -843,14 +853,13 @@ def _render_query_ledger_detail(
                     subject_paths=subject_paths,
                 ),
             })
-            if r.get("counterparty_cash") is True:
-                row_out["cash"] = True
-            elif r.get("counterparty_cash") is False:
-                row_out["cash"] = False
-            if r.get("counterparty_cash_ambiguous"):
-                row_out["ambig"] = True
-            if r.get("reconciled"):
-                row_out["rec"] = True
+            if r.get("counterparty_cash") is not None:
+                row_out["cash"] = bool(r["counterparty_cash"])
+                row_out["ambig"] = bool(r.get("counterparty_cash_ambiguous"))
+            elif r.get("counterparty_cash_ambiguous") is not None:
+                row_out["ambig"] = bool(r["counterparty_cash_ambiguous"])
+            if r.get("reconciled") is not None:
+                row_out["rec"] = bool(r["reconciled"])
             compact_rows.append(row_out)
         if subject_paths:
             body["subject_paths"] = subject_paths
@@ -900,18 +909,14 @@ def _render_query_ledger_detail(
             t_row: dict[str, Any] = {
                 "sc": st.get("subject_code"),
                 "sn": st.get("subject_name"),
-                "cnt": st.get("entries", 0),
+                "cnt": int(st.get("entries") or 0),
+                "debit": _dec_to_json_num(d_val),
+                "credit": _dec_to_json_num(c_val),
+                "net": _dec_to_json_num(d_val - c_val),
+                "sub": is_sub,
             }
-            if d_val != _ZERO:
-                t_row["debit"] = _dec_to_json_num(d_val)
-            if c_val != _ZERO:
-                t_row["credit"] = _dec_to_json_num(c_val)
-            if d_val != _ZERO and c_val != _ZERO:
-                t_row["net"] = _dec_to_json_num(d_val - c_val)
             if st.get("subject_id"):
                 t_row["sid"] = st["subject_id"]
-            if is_sub:
-                t_row["sub"] = True
             compact_totals.append(t_row)
 
         net_dec = sum_dr - sum_cr
@@ -1023,19 +1028,16 @@ def _compact_balance_rows(raw_rows: list[Any], *, seen_codes: set[str]) -> list[
             "sp": _emit_sp(r.get("path"), name, code, seen_codes),
             "cat": r.get("category_name") or r.get("category"),
             "dr": _short_dir(r.get("direction")),
-            # 本期无变动且期初==期末时省略 open，零发生额列省略（按 0 理解）
-            "open": open_num if (open_num != bal_num or p_dr or p_cr) else None,
-            "p_dr": p_dr if p_dr else None,
-            "p_cr": p_cr if p_cr else None,
-            "ytd_dr": ytd_dr if ytd_dr else None,
-            "ytd_cr": ytd_cr if ytd_cr else None,
-            "bal": bal_num,
+            "open": open_num if open_num is not None else 0,
+            "p_dr": p_dr if p_dr is not None else 0,
+            "p_cr": p_cr if p_cr is not None else 0,
+            "ytd_dr": ytd_dr if ytd_dr is not None else 0,
+            "ytd_cr": ytd_cr if ytd_cr is not None else 0,
+            "bal": bal_num if bal_num is not None else 0,
             "side": side,
+            "leaf": bool(r.get("included_in_totals", True)),
+            "cf": bool(r.get("contains_carry_forward")),
         })
-        if r.get("included_in_totals") is False:
-            row["leaf"] = False
-        if r.get("contains_carry_forward") is True:
-            row["cf"] = True
         out.append(row)
     return out
 
@@ -1161,13 +1163,13 @@ def _render_ledger_balance(
                 "sc": pr_sc,
                 "sn": pr_sn if show_meta else None,
                 "sp": _emit_sp(pr.get("path"), pr_sn, pr_sc, seen_codes),
-                "open": pr_open if (pr_open != pr_bal or pr_dr or pr_cr) else None,
-                "debit": pr_dr if pr_dr else None,
-                "credit": pr_cr if pr_cr else None,
-                "bal": pr_bal,
+                "open": pr_open if pr_open is not None else 0,
+                "debit": pr_dr if pr_dr is not None else 0,
+                "credit": pr_cr if pr_cr is not None else 0,
+                "bal": pr_bal if pr_bal is not None else 0,
                 "side": pr.get("side"),
-                "cnt": pr.get("entries"),
-                "cf": True if pr.get("contains_carry_forward") else None,
+                "cnt": int(pr.get("entries") or 0),
+                "cf": bool(pr.get("contains_carry_forward")),
             }))
         body["period_rows"] = pr_rows_out
 
@@ -1193,7 +1195,7 @@ def _render_ledger_balance(
                 "row_defaults": b_defaults or None,
                 "rows": b_rows,
                 "total": b.get("total", 0),
-                "notes": _clean_notes(b.get("notes")),
+                "notes": _clean_notes(b.get("notes"), tool="ledger_balance"),
                 "error": b.get("error"),
             })
             compact_books.append(b_item)
@@ -1277,9 +1279,8 @@ def _render_search_vouchers(
             "credit": t_cr if t_dr != t_cr else None,
             # 仅展开分录（准备核对/修改凭证）时附带乐观锁 version，纯列表浏览省去 ~52B/行
             "ver": v.get("version") if has_entries else None,
+            "cf": bool(v.get("is_carry_forward")),
         })
-        if v.get("is_carry_forward"):
-            v_row["cf"] = True
         if v.get("attachments"):
             v_row["att"] = v["attachments"]
         if has_entries:
@@ -1300,16 +1301,18 @@ def _render_search_vouchers(
                 })
                 if e.get("matched_tokens"):
                     e_out["hit"] = e["matched_tokens"]
-                if e.get("counterparty_cash") is True:
-                    e_out["cash"] = True
-                if e.get("counterparty_cash_ambiguous"):
-                    e_out["ambig"] = True
+                if e.get("counterparty_cash") is not None:
+                    e_out["cash"] = bool(e["counterparty_cash"])
+                    e_out["ambig"] = bool(e.get("counterparty_cash_ambiguous"))
+                elif e.get("counterparty_cash_ambiguous") is not None:
+                    e_out["ambig"] = bool(e["counterparty_cash_ambiguous"])
                 if e.get("aux_ref"):
                     e_out["aux"] = e["aux_ref"]
                 e_list.append(e_out)
             v_row["entries"] = e_list
-            if not v.get("entries_complete", True):
-                v_row["entries_complete"] = False
+            is_complete = bool(v.get("entries_complete", True))
+            v_row["entries_complete"] = is_complete
+            if not is_complete:
                 v_row["entries_returned"] = len(e_list)
                 has_truncated_entries = True
         if v.get("counterparty_totals"):
@@ -1327,8 +1330,8 @@ def _render_search_vouchers(
                     "sn": c_sn,
                     "dr": _short_dir(c.get("direction")),
                     "amt": _money_num(c.get("amount")),
-                    "cnt": c.get("entries"),
-                    "cash": True if c.get("is_cash") else None,
+                    "cnt": int(c.get("entries") or 0),
+                    "cash": bool(c.get("is_cash")),
                 }))
             v_row["cp_totals"] = cp_totals_out
         compact_rows.append(v_row)
@@ -1437,9 +1440,9 @@ def _render_find_subjects(
             "parent": r.get("parent_code") if r.get("parent_code") is not None else None,
             "cat": r.get("category_name") or r.get("category"),
             "dr": _short_dir(r.get("direction")),
-            "leaf": r.get("is_leaf"),
-            "cash": True if r.get("is_cash") else None,
-            "active": False if r.get("active") is False else None,
+            "leaf": bool(r.get("is_leaf")),
+            "cash": bool(r.get("is_cash")),
+            "active": bool(r.get("active", True)),
         })
         if r.get("closing") is not None:
             row["bal"] = _signed_balance_num(r.get("closing"), r.get("side"))
@@ -1526,8 +1529,7 @@ def _render_list_books(
             row["aliases"] = b["aliases"]
         if b.get("accounting_notes"):
             row["accounting_notes"] = b["accounting_notes"]
-        if b.get("archived"):
-            row["archived"] = True
+        row["archived"] = bool(b.get("archived"))
         sy = b.get("start_year")
         ly = b.get("latest_year")
         if sy is not None and ly is not None:
@@ -1537,15 +1539,14 @@ def _render_list_books(
         if cur_p:
             row["closed"] = f"{cur_p.get('closed', 0)}/{cur_p.get('total', 12)}"
             row["vouchers"] = cur_p.get("vouchers", 0)
-            if cur_p.get("year_fully_closed"):
-                row["year_closed"] = True
+            row["year_closed"] = bool(cur_p.get("year_fully_closed"))
         if b.get("years"):
             row["years"] = [
                 {
                     "year": y.get("year"),
                     "closed": f"{y.get('closed', 0)}/{y.get('total', 12)}",
                     "vouchers": y.get("vouchers", 0),
-                    **({"fully_closed": True} if y.get("year_fully_closed") else {}),
+                    "fully_closed": bool(y.get("year_fully_closed")),
                 }
                 for y in b["years"] if isinstance(y, dict)
             ]
@@ -1603,7 +1604,7 @@ def _render_book_overview(
                 "closed": f"{y.get('closed', 0)}/{y.get('total', 12)}",
                 "vouchers": y.get("vouchers", 0),
                 "subjects": y.get("subject_count"),
-                "fully_closed": True if y.get("year_fully_closed") else None,
+                "fully_closed": bool(y.get("year_fully_closed")),
             })
             for y in payload["years"] if isinstance(y, dict)
         ]
@@ -1615,7 +1616,7 @@ def _render_book_overview(
                 "code": t.get("code"),
                 "name": t.get("name"),
                 "type": t.get("type"),
-                "builtin": True if t.get("builtin") else None,
+                "builtin": bool(t.get("builtin")),
             })
             for t in payload["templates"] if isinstance(t, dict)
         ]
@@ -1655,10 +1656,10 @@ def _render_book_overview(
             _strip_empty({
                 "pc": p.get("code"),
                 "locked": bool(p.get("locked")),
-                "vouchers": p.get("vouchers", 0),
-                "cf": p.get("carry_forward_vouchers") if p.get("carry_forward_vouchers") else None,
-                "pending_inv": p.get("pending_invoices") if p.get("pending_invoices") else None,
-                "unmatched_tx": p.get("unmatched_transactions") if p.get("unmatched_transactions") else None,
+                "vouchers": int(p.get("vouchers") or 0),
+                "cf_vouchers": int(p.get("carry_forward_vouchers") or 0),
+                "pending_inv": int(p.get("pending_invoices") or 0),
+                "unmatched_tx": int(p.get("unmatched_transactions") or 0),
             })
             for p in selected if isinstance(p, dict)
         ]
@@ -1685,7 +1686,7 @@ def _render_book_overview(
                 "has_statement": f.get("has_statement"),
                 "stmts": f.get("statement_count"),
                 "members": f.get("member_book_count") if f.get("kind") == "SHARED_CARD" else None,
-            }, keep_null=frozenset({"has_statement"}))
+            })
             for f in payload["fund_sources"] if isinstance(f, dict)
         ]
 
@@ -1763,7 +1764,7 @@ def _render_global_search(
                 "cat": t.get("category_name") or t.get("category"),
                 "entries": t.get("hit_entries"),
                 "vouchers": t.get("hit_vouchers"),
-                "sampled": True if t.get("sampled") else None,
+                "sampled": bool(t.get("sampled")),
             })
             for t in payload["touched_subjects"] if isinstance(t, dict)
         ]
@@ -1828,8 +1829,8 @@ def _render_global_search(
                 "dt": v.get("voucher_date"),
                 "pc": v.get("period_code"),
                 "sm": v.get("summary_preview"),
-                "hit_dr": hit_dr if hit_dr else None,
-                "hit_cr": hit_cr if hit_cr else None,
+                "hit_dr": hit_dr if hit_dr is not None else 0,
+                "hit_cr": hit_cr if hit_cr is not None else 0,
                 "total_dr": _money_num(v.get("total_debit")),
                 "cnt": v.get("entry_count"),
                 "subjects": struct_subjs or None,
@@ -1890,7 +1891,7 @@ def _render_global_search(
                 "vid": i.get("voucher_id"),
                 "vn": i.get("voucher_no"),
                 "item": i.get("item_preview"),
-            }, keep_null=frozenset({"vid"}))
+            })
             for i in inv_list if isinstance(i, dict)
         ]
 
@@ -1966,7 +1967,7 @@ def _render_fund_line(
             "opening": _money_num(s.get("opening_balance")),
             "closing": _money_num(s.get("closing_balance")),
             "chain": s.get("chain_status"),
-            "issues": s.get("issue_count") if s.get("issue_count") else None,
+            "issues": int(s.get("issue_count") or 0),
             "statements": compact_stmts,
         })
 
@@ -2003,8 +2004,8 @@ def _render_fund_line(
                 "debit": _money_num(bp.get("debit")),
                 "credit": _money_num(bp.get("credit")),
                 "bal": _money_num(bp.get("closing")),
-                "cnt": bp.get("count"),
-                "complete": False if bp.get("complete") is False else None,
+                "cnt": int(bp.get("count") or 0),
+                "complete": bool(bp.get("complete", True)),
             })
             for bp in payload["book_periods"] if isinstance(bp, dict)
         ]
@@ -2022,8 +2023,8 @@ def _render_fund_line(
             "st": r.get("status"),
             "vid": r.get("matched_voucher_id"),
             "owner": r.get("owner_name"),
-            "rec": r.get("reconciled"),
-        }, keep_null=frozenset({"vid"}))
+            "rec": bool(r["reconciled"]) if r.get("reconciled") is not None else None,
+        })
         for r in raw_rows if isinstance(r, dict)
     ]
     if compact_rows or payload.get("side") in ("bank", "both"):
@@ -2046,7 +2047,7 @@ def _render_fund_line(
                 "dr": _short_dir(r.get("direction")),
                 "amt": _money_num(r.get("amount")),
                 "bal": _money_num(r.get("book_balance")),
-                "rec": r.get("reconciled") if r.get("reconciled") else None,
+                "rec": bool(r["reconciled"]) if r.get("reconciled") is not None else None,
             })
             for r in raw_book_rows if isinstance(r, dict)
         ]
@@ -2097,8 +2098,7 @@ def _compact_trend_rows(raw_series: Any) -> list[dict[str, Any]]:
             "income": _money_num(pt.get("income")),
             "expense": _money_num(pt.get("expense")),
             "net": _money_num(pt.get("net")),
-            # 仅无凭证月份显式标 false，区分真零发生与尚未录账期
-            "has_vouchers": False if pt.get("has_vouchers") is False else None,
+            "has_vouchers": bool(pt["has_vouchers"]) if pt.get("has_vouchers") is not None else None,
         })
         for pt in (raw_series or []) if isinstance(pt, dict)
     ]
@@ -2126,9 +2126,9 @@ def _render_income_expense_trend(
             _strip_empty({
                 "sc": s.get("code"),
                 "sn": s.get("name"),
-                "income": _money_num(s.get("income")) or None,
-                "expense": _money_num(s.get("expense")) or None,
-                "cnt": s.get("subject_count"),
+                "income": _money_num(s.get("income")) if s.get("income") is not None else 0,
+                "expense": _money_num(s.get("expense")) if s.get("expense") is not None else 0,
+                "cnt": int(s.get("subject_count") or 0),
             })
             for s in totals["subjects_included"] if isinstance(s, dict)
         ]
@@ -2147,7 +2147,7 @@ def _render_income_expense_trend(
                 "yoy": _generic_clean(b.get("yoy")) if isinstance(b.get("yoy"), dict) and b.get("yoy") else None,
                 "rows": _compact_trend_rows(b.get("series")),
                 "coverage": _compact_coverage(b.get("coverage")),
-                "notes": _clean_notes(b.get("notes")),
+                "notes": _clean_notes(b.get("notes"), tool="income_expense_trend"),
                 "error": _generic_clean(b.get("error")) if b.get("error") else None,
             })
             for b in payload["books"] if isinstance(b, dict)
@@ -2236,8 +2236,8 @@ def _render_report_result(
             "balanced": checks.get("balanced"),
             "profit_vs_trend_ok": checks.get("profit_vs_trend_ok"),
             "carry_forward_amount": _money_num(payload.get("carry_forward_period_amount")),
-            "errors": len(errors) if errors else None,
-            "uncovered": len(uncovered) if uncovered else None,
+            "errors": len(errors),
+            "uncovered": len(uncovered),
         })
     if summary:
         body["summary"] = summary
@@ -2300,7 +2300,7 @@ def _render_report_result(
                 "uncovered_subjects": _compact_uncovered_subjects(b.get("uncovered_subjects")) or None,
                 "errors": b.get("errors") or None,
                 "coverage": _compact_coverage(b.get("coverage")),
-                "notes": _clean_notes(b.get("notes")),
+                "notes": _clean_notes(b.get("notes"), tool="render_report"),
                 "error": _generic_clean(b.get("error")) if b.get("error") else None,
             }))
         body["books"] = compact_books
@@ -2344,9 +2344,9 @@ def _render_shared_card_links(
             "id": lk.get("id"),
             "dr": lk.get("direction"),
             "amt": amt,
-            "v_amt": v_amt if v_amt != amt else None,
-            "diff": diff if diff else None,
-            "stale": True if lk.get("stale") else None,
+            "v_amt": v_amt if v_amt is not None else 0,
+            "diff": diff if diff is not None else 0,
+            "stale": bool(lk.get("stale")),
             "note": lk.get("note"),
             "created_at": lk.get("created_at"),
         })
@@ -2420,7 +2420,7 @@ def _render_fund_sources_resource(
             "has_statement": f.get("has_statement"),
             "stmts": f.get("statement_count"),
             "members": f.get("member_book_count") if f.get("kind") == "SHARED_CARD" else None,
-        }, keep_null=frozenset({"has_statement"}))
+        })
         for f in raw if isinstance(f, dict)
     ]
     body["rows"] = rows
@@ -2477,7 +2477,7 @@ def _render_batch_query(payload: dict[str, Any]) -> str:
             "arguments": {"artifact_id": artifact["id"], "offset": 0, "limit": 50},
             "why": "读取完整批量查询落盘结果",
         }]
-    notes = _clean_notes(payload.get("notes"))
+    notes = _clean_notes(payload.get("notes"), tool="batch_query")
     if notes:
         out["notes"] = notes
     return json.dumps(out, ensure_ascii=False, separators=(",", ":"), default=str)
@@ -2657,6 +2657,25 @@ def _render_error(
 
 # --------------------------------------------------------------------- 主入口
 
+def _normalize_next_item(
+    item: dict[str, Any],
+    *,
+    current_period_code: Optional[str] = None,
+) -> dict[str, Any]:
+    """清理 ``next[]`` 中的冗余/冲突参数：``from_period='earliest'`` 默认查至当前期，不与 ``period`` 无意义并列。"""
+    args = dict(item.get("arguments") or {})
+    why = str(item.get("why") or "")
+    if (
+        item.get("tool") == "query_ledger_detail"
+        and str(args.get("from_period") or "").strip().lower() == "earliest"
+        and "period" in args
+    ):
+        explicit_cutoff = any(tok in why for tok in ("截至", "分段", "~"))
+        if not explicit_cutoff or (current_period_code and args.get("period") == current_period_code):
+            args.pop("period", None)
+    return {**item, "arguments": args}
+
+
 def _append_paging_and_artifact_next(
     next_calls: list[dict[str, Any]],
     *,
@@ -2665,6 +2684,7 @@ def _append_paging_and_artifact_next(
     paging: dict[str, Any],
     artifact: Optional[dict[str, Any]],
     total: int,
+    current_period_code: Optional[str] = None,
 ) -> list[dict[str, Any]]:
     ordered: list[dict[str, Any]] = []
     if artifact and artifact.get("id"):
@@ -2680,7 +2700,8 @@ def _append_paging_and_artifact_next(
             "arguments": {**call_args, "page": next_page},
             "why": f"查看第 {next_page} 页（共 {total} 条）",
         })
-    for item in next_calls:
+    for raw_item in next_calls:
+        item = _normalize_next_item(raw_item, current_period_code=current_period_code)
         if item not in ordered:
             ordered.append(item)
     return ordered[:3]
@@ -2755,12 +2776,12 @@ def render_compact(
         }
         body = {}
         for k, v in payload.items():
-            if k in skip:
-                continue
-            if v is None and k not in ("before", "has_statement", "voucher_id", "matched_voucher_id"):
+            if k in skip or v is None:
                 continue
             if k in ("accounting_notes", "previous_notes", "table", "period_table"):
                 body[k] = v
+                continue
+            if v == "":
                 continue
             body[k] = _generic_clean(v, key=k)
         # get_report_design 去掉列上的默认 hidden=false、行上的空 style={}/indent=0 与冗余 template.book_id/remark
@@ -2821,9 +2842,9 @@ def render_compact(
     envelope_out["unit"] = "元"
     envelope_out["sign"] = "借正贷负"
 
-    # 业务主体（summary 在前，明细数组在后）
+    # 业务主体（summary 在前，明细数组在后；可选空字段一律省略，绝不输出 null）
     for k, v in body.items():
-        if k not in ("total", "returned", "truncated"):
+        if k not in ("total", "returned", "truncated") and v is not None:
             envelope_out[k] = v
 
     cov = _compact_coverage(payload.get("coverage"))
@@ -2847,10 +2868,11 @@ def render_compact(
     if artifact is not None:
         envelope_out["artifact"] = artifact
 
-    notes = _clean_notes(payload.get("notes"))
+    notes = _clean_notes(payload.get("notes"), tool=tool)
     if notes:
         envelope_out["notes"] = notes
 
+    cur_p_code = period.get("current") if isinstance(period, dict) else None
     final_next = _append_paging_and_artifact_next(
         next_calls,
         tool=tool,
@@ -2858,6 +2880,7 @@ def render_compact(
         paging=paging,
         artifact=artifact,
         total=total,
+        current_period_code=cur_p_code,
     )
     if final_next:
         envelope_out["next"] = final_next
