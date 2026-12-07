@@ -12,6 +12,98 @@
 
 ---
 
+## 2026-12-07 · 生产（发票原件图片格式由 AVIF 切换为 WebP）`dc4f384`
+
+**上的是什么**：本轮发布 `dc4f3846d761`（commit `dc4f3846d7615e545616166cd2c81bff7ebab417`，
+ref `master`）。生产机版本从 `ee1cca02edc5` 升到 `dc4f3846d761`，本轮包含
+自上次上线以来的两个提交：
+
+- `92a3f69` feat(发票)：发票原件图片格式由 AVIF 切换为 WebP（cwebp q70/m4）——
+  22 个文件、+287 / −264。发票页（300 DPI 灰度）改由 `cwebp` 编码，
+  文件名段形状从 `{页码}.{摘要}.avif` 改为 `{页码}.{摘要}.webp`，
+  响应 `media_type` 改为 `image/webp`；`preflight.py` 的编码器冒烟检查
+  （`--stdin` → Cmono → 编码）同步换成 PGM 输入 / WebP 输出；
+- `dc4f384` docs(发布流水)：记下上一趟（92a3f69）。
+
+**迁移**：本轮没有新迁移。目标机 `alembic current` 为 `0075_mcp_perf_indexes (head)`，
+与迁移前相同，迁移是空操作。
+
+### 发布前的前置动作：生产机装 `webp`
+
+这一版把发票页的编码器从 `avifenc`（`libavif-bin`）换成 `cwebp`（`webp` 包）。
+生产机**当时只有 `avifenc`**，缺 `cwebp` ⇒ `backend/scripts/preflight.py`
+会以**退出码 5** 拦下（缺编码器），发布根本过不了启动预检。
+
+发布前已在生产机装上：`apt-get install -y --no-install-recommends webp`
+→ `/usr/bin/cwebp`（1.5.0）。发布日志里那一步的原文是「✓ cwebp 就绪」。
+
+**nginx 不需要同步**：`deploy/nginx/*.conf` 这轮的改动**全是注释**
+（把注释里的 `.avif` 改成 `.webp`），不改任何行为；而这台机的 nginx 是手工配的、
+不在发布脚本的渲染范围内。
+
+### 闸门
+
+| 闸门 | 结果 | 说明 |
+| --- | --- | --- |
+| 后端全量 pytest | **5077 passed / 26 skipped / 0 failed** | `PLUGIN_ENABLED=false MCP_REPORT_WRITES_ENABLED=false`，`-o addopts="" -n 2 -p no:randomly`，耗时 487 秒 |
+| 前端 `node --test tests/*.test.mjs` | **352 passed / 0 failed** | |
+| 前端构建 `VITE_BASE=https://cdn.xins.live/ pnpm run build` | **通过** | brotli 预压缩 176 个文件，2499 KB → 722 KB |
+| 文档四闸（regroup / toc / refs / refs.test） | **通过** | 目录 44 条断链 0；段号契约 107 个编号全解；反向测试 7 passed |
+| `bash deploy/tests/test_deploy.sh` | **365 通过 / 0 失败** | 发布脚本沙箱演练 |
+| 产物洁净性 `tools/check-artifact-clean.py` | **通过** | 后端 451 / deploy 52 / 前端 360 个成员，无 AppleDouble |
+| 本地 / 目标机 `sha256sum --check` | **各 3 个 OK** | |
+
+**没跑的闸门**：
+
+- **docker 构建那一轮未跑** —— 它要联网装依赖，本机离线环境跑不了（与前几趟同因）。
+- **GitHub Actions 未跑** —— 本项目自 2026-11-01 起产物在本地出，GitHub 只做备份存档。
+- **未在生产页面用浏览器登录点一遍** —— 自动模式登录分类器挡着；替代证据见下面。
+
+### 投放与发布
+
+产物本地出（`dist-artifacts/release-dc4f3846d761/`，`COPYFILE_DISABLE=1`），五个文件
+投放 `/root/cwq-release-dc4f3846d761/artifact/`；发布脚本从产物里取
+（`tar -xzf cwq-deploy-dc4f3846d761.tar.gz -C /root/cwq-release-dc4f3846d761/`）。
+四个参数一次给全（`APP_DIR` / `BACKUP_DIR` / `ARTIFACT_DIR` /
+`CWQ_DEPLOY_ALLOW_NONSTANDARD_APP_DIR=1`），`setsid` 脱离 SSH 会话，
+输出落 `/root/deploy-dc4f3846d761.log`，退出码落 `/root/deploy-dc4f3846d761.exit`。
+
+| 时刻 | 事件 |
+| --- | --- |
+| 17:08:37 | 目标机守卫通过（标记 `43.138.178.174`）；产物校验和通过，版本 `dc4f3846d761`；发布脚本与产物同版 |
+| 17:08:50 | 数据库已备份；schema `0075_mcp_perf_indexes (head)`（与迁移前相同 ⇒ 空操作，库没动）；**启动预检「✓ cwebp 就绪」** |
+| 17:08:53 | 代码切到 `dc4f3846d761`；静态资源按哈希增量上传 OSS（178 个文件全部已存在，0 个新上传） |
+| 17:09:00 | 前端 `dist -> releases/dist-dc4f3846d761-20261207-170837` |
+| 17:09:00 | `/api/health` 应答；线上前端版本对账通过 |
+| 17:09:13 | 7/7 发布后体检通过，**退出码 0，发布完成**（全程约 36 秒） |
+
+### 发布后核验（生产，只读）
+
+| 检查 | 结果 |
+| --- | --- |
+| `runtime-config.js` 的 `version` | `dc4f3846d761`（`apiBase=/api`、`assetBase=https://cdn.xins.live/`） |
+| 入口 chunk `index-CJX6Rzaq.js` | **CDN 与源站两份 sha256 均为 `ca27231c…`，且与本地构建逐字节相同**（341,148 字节）—— 前端源码本轮未变 |
+| 现网后端五个改动文件 | `app/invoice/print_pages.py`、`app/api/print_invoice_assets.py`、`app/cdn/warm.py`、`app/mcp/schemas/search.py`、`scripts/preflight.py` 的 sha256 **与本地 HEAD 逐字节相同** |
+| **发票页实际出图（真出图，不是只验路由）** | 批次 12 的原件 `batch_12.pdf`（64 页）→ `batch_pdf_info` 给出摘要 `7e366f122699cc85`、URL `/api/print/invoices/12/0.7e366f122699cc85.webp`；源站与 CDN 均 **200 / `content-type: image/webp` / 93,262 字节**，文件头是 `RIFF….WEBP` |
+| 缓存头 | `public, max-age=31536000, immutable` + `nosniff`（与设计一致） |
+| `systemctl is-active cwq-api` / `/api/health` | `active` / `{"ok":true,"service":"cwq-accounting","env":"prod"}` |
+| `frontend/dist` 指向 | `releases/dist-dc4f3846d761-20261207-170837` |
+| `POST /api/mcp` | `401`（到达源站） |
+| 备份与定时任务 | 定时备份已启用（下次 2026-12-08 03:18 CST）；最近一次备份 `db-2026-12-07.sql`（83 MB，非空）；调度看门狗已启用 |
+
+### 已知问题 / 待办
+
+1. **已打开着的浏览器窗口要刷新一次** —— 旧 chunk 会 404。
+2. **docker 构建那一轮未跑**（离线环境装不了依赖），见上面的「没跑的闸门」。
+3. **存量 `.avif` 发票页 URL 全部失效** —— 文件名形状变了（`.avif` → `.webp`），
+   内容摘要也随编码器变了。旧 URL 不再被路由识别（实测 404），页面重新渲染即可；
+   但**别处若存过旧 URL**（聊天记录、外部链接、书签），那些链接已经打不开。
+   OSS / 边缘上的旧 `.avif` 对象成为孤儿，没有清。
+4. **生产机上 `avifenc` 与 `libavif-bin` 仍在** —— 本轮没卸。回退到旧版代码时它是必需的，
+   留着是刻意的（回滚不需要再装一次包）。
+
+---
+
 ## 2026-12-07 · 本地（发票原件图片格式由 AVIF 切换为 WebP）`92a3f69`
 
 **上的是什么**：**本轮仅本地提交，尚未发布到生产机**，生产机版本仍是 `ee1cca02edc5`。
