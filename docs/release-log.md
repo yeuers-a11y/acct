@@ -12,6 +12,34 @@
 
 ---
 
+## 2026-12-07 · 本地（MCP LooseText 对外 JSON Schema 与运行时数字样文本防呆对齐）`aa58ec0`
+
+**上的是什么**：**本轮仅本地提交，尚未发布到生产机**，生产机版本仍是 `ccadd0a006d2`。
+本轮 HEAD = `aa58ec0`（5 个文件，+161 / −14）：
+
+- **对齐 `LooseText` / `RequiredLooseText` 对外 JSON Schema**：在 `backend/app/mcp/tools/base.py` 新增 `_LooseTextJsonSchema` 钩子与 `RequiredLooseText`，让 `tools/list` 导出的全部 22 个可选 `LooseText` 参数（`subject_code`、`code_prefix`、`exact_code`、`parent_code`、`keyword`、`query`、`voucher_no`、`tx_id`、`note` 等）声明 `type: ["string", "number", "null"]`，避免 MCP 网关在将数字样字符串（如 `subject_code="122114"`）强转为整数后、于转发前按 `inputSchema` 报错 `got integer`；运行时继续保留 `BeforeValidator(input_text)` + `str` 严格校验（`1002.0` → `"1002"`，仍拒 `bool` / `NaN` / `Inf` / 数组 / 对象）；
+- **统一数组项编码参数口径**：`manage_shared_card_links.tx_ids` 与 `ledger_balance.code_prefixes` 统一改用 `RequiredLooseText`（导出 `items.type: ["string", "number"]`，兼容浮点并拒绝布尔），同时清理 `manage_shared_card_links.note` 冗余的 `Optional[LooseText]`；
+- **完善 `_strip_schema_titles` 折叠逻辑**：`backend/app/mcp/server.py` 支持列表型 `type` 与 `{"type": "null"}` 的合并折叠；
+- **补齐回归测试**：`backend/tests/test_mcp_param_wrapper.py` 增加 `query_ledger_detail(subject_code=1002 / 1002.0 / "1002" / True)`、`ledger_balance(code_prefixes=[1001, 1002.0] / [True])` 端到端测试及 `jsonschema.Draft202012Validator` 全量 schema 契约断言（首包上下文总体积 `48,845 B / 60,000 B`，仅增 `231 B`）。
+
+### 闸门
+
+| 闸门 | 结果 | 说明 |
+| --- | --- | --- |
+| 后端 MCP 专项回归（8 个测试文件：`test_mcp_param_wrapper`、`test_mcp_v2_infrastructure`、`test_mcp_tool_descriptions`、`test_mcp_deep_optimizations`、`test_mcp_tools_navigation`、`test_mcp_tools_sharedcard`、`test_mcp_p2_capabilities`、`test_mcp_client_e2e`） | **121 passed / 0 failed** | `PLUGIN_ENABLED=false MCP_REPORT_WRITES_ENABLED=false`，`-o addopts="" -n 2` |
+
+**没跑的闸门**：
+
+- **后端其余 MCP 与非 MCP 全量 pytest 未跑** —— 本轮仅改动 `backend/app/mcp/` 与 `backend/tests/test_mcp_param_wrapper.py`，未触及引擎/模型/REST；待合并发布前再跑全量。
+- **前端测试与构建未跑** —— 本轮未改动 `frontend/`。
+- **仓库 CI 门禁 / 发布脚本沙箱演练 / 产物打包 / 生产机发布均未跑** —— 仅本地提交，未触碰生产。
+
+### 已知问题 / 待办
+
+1. 本轮仅本地提交（`master` 领先生产 `ccadd0a006d2`），尚未推送或上线。
+
+---
+
 ## 2026-12-07 · 生产（MCP 返回体第二轮评审优化与表达一致性打磨上线）`ccadd0a`
 
 **上的是什么**：本轮发布 `ccadd0a006d2`（commit `ccadd0a006d29f03643b2d38a5485f3dd6482894`，
