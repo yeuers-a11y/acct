@@ -12,6 +12,83 @@
 
 ---
 
+## 2026-12-07 · 生产（MCP 发票原件 image_urls 约束原样发 WebP、禁转 PNG）`fdff5ba`
+
+**上的是什么**：本轮发布 `fdff5ba05be4`（commit `fdff5ba05be48c5c874e71f41612db127dcc450d`，
+ref `master`）。生产机版本从 `dc4f3846d761` 升到 `fdff5ba05be4`，本轮包含
+自上次上线以来的两个提交：
+
+- `04b418f` fix(mcp)：发票原件 `image_urls` 明确约束原样发送 WebP、禁止转码 PNG ——
+  6 个文件、+36 / −10。`global_search` 的工具说明、`INSTRUCTIONS` 与
+  `GlobalInvoiceHit.image_urls` 的字段描述都写明「请直接原样发送，严禁转码为
+  PNG/JPG」；命中里带 `image_urls` 时额外挂一条 `notes` 提醒，
+  三处 `next_steps` 文案同步；
+- `fdff5ba` docs(发布流水)：记下上一趟（04b418f）。
+
+**迁移**：本轮没有新迁移。目标机 `alembic current` 为 `0075_mcp_perf_indexes (head)`，
+与迁移前相同，迁移是空操作。
+
+### 闸门
+
+| 闸门 | 结果 | 说明 |
+| --- | --- | --- |
+| 后端全量 pytest | **5078 passed / 26 skipped / 0 failed** | `PLUGIN_ENABLED=false MCP_REPORT_WRITES_ENABLED=false`，`-o addopts="" -n 2 -p no:randomly`，耗时 454 秒 |
+| 前端 `node --test tests/*.test.mjs` | **352 passed / 0 failed** | |
+| 前端构建 `VITE_BASE=https://cdn.xins.live/ pnpm run build` | **通过** | brotli 预压缩 176 个文件，2499 KB → 722 KB |
+| 文档四闸（regroup / toc / refs / refs.test） | **通过** | 目录 44 条断链 0；段号契约 107 个编号全解；反向测试 7 passed |
+| `bash deploy/tests/test_deploy.sh` | **365 通过 / 0 失败** | 发布脚本沙箱演练 |
+| 产物洁净性 `tools/check-artifact-clean.py` | **通过** | 后端 451 / deploy 52 / 前端 360 个成员，无 AppleDouble |
+| 本地 / 目标机 `sha256sum --check` | **各 3 个 OK** | |
+
+**没跑的闸门**：
+
+- **docker 构建那一轮未跑** —— 它要联网装依赖，本机离线环境跑不了（与前几趟同因）。
+- **GitHub Actions 未跑** —— 本项目自 2026-11-01 起产物在本地出，GitHub 只做备份存档。
+- **未在生产页面用浏览器登录点一遍** —— 自动模式登录分类器挡着；替代证据见下面。
+- **本轮的约束是给 LLM 看的提示词**，它的效果要由 agent 侧的行为体现 ——
+  生产上只验了「约束文本已上线」，没有验证 agent 收到后是否真的不再转码。
+
+### 投放与发布
+
+产物本地出（`dist-artifacts/release-fdff5ba05be4/`，`COPYFILE_DISABLE=1`），五个文件
+投放 `/root/cwq-release-fdff5ba05be4/artifact/`；发布脚本从产物里取
+（`tar -xzf cwq-deploy-fdff5ba05be4.tar.gz -C /root/cwq-release-fdff5ba05be4/`）。
+四个参数一次给全（`APP_DIR` / `BACKUP_DIR` / `ARTIFACT_DIR` /
+`CWQ_DEPLOY_ALLOW_NONSTANDARD_APP_DIR=1`），`setsid` 脱离 SSH 会话，
+输出落 `/root/deploy-fdff5ba05be4.log`，退出码落 `/root/deploy-fdff5ba05be4.exit`。
+
+| 时刻 | 事件 |
+| --- | --- |
+| 17:37:20 | 目标机守卫通过（标记 `43.138.178.174`）；产物校验和通过，版本 `fdff5ba05be4`；发布脚本与产物同版 |
+| 17:37:34 | 数据库已备份；schema `0075_mcp_perf_indexes (head)`（与迁移前相同 ⇒ 空操作，库没动）；启动预检「✓ cwebp 就绪」，预检通过 |
+| 17:37:38 | 代码切到 `fdff5ba05be4`；静态资源按哈希增量上传 OSS（178 个文件全部已存在，0 个新上传） |
+| 17:37:45 | 前端 `dist -> releases/dist-fdff5ba05be4-20261207-173720` |
+| 17:37:48 | `/api/health` 应答；线上前端版本对账通过 |
+| 17:37:56 | 7/7 发布后体检通过，**退出码 0，发布完成**（全程约 36 秒） |
+
+### 发布后核验（生产，只读）
+
+| 检查 | 结果 |
+| --- | --- |
+| `runtime-config.js` 的 `version` | `fdff5ba05be4`（`apiBase=/api`、`assetBase=https://cdn.xins.live/`） |
+| 入口 chunk `index-CJX6Rzaq.js` | **CDN 与源站两份 sha256 均为 `ca27231c…`，且与本地构建逐字节相同**（341,148 字节）—— 前端源码本轮未变 |
+| 现网后端三个改动文件 | `app/mcp/tools/search.py`、`app/mcp/schemas/search.py`、`app/mcp/server.py` 的 sha256 **与本地 HEAD 逐字节相同** |
+| 新约束确已上线 | 现网三处均含「严禁（自行）转码为 PNG/JPG」字样（`search.py` 2 处、`server.py` 1 处、`schemas/search.py` 1 处） |
+| 上一版的发票页仍正常 | 批次 12 原件页 **200 / `image/webp` / 93,262 字节** —— 本轮没碰渲染链路 |
+| `systemctl is-active cwq-api` / `/api/health` | `active` / `{"ok":true,"service":"cwq-accounting","env":"prod"}` |
+| `frontend/dist` 指向 | `releases/dist-fdff5ba05be4-20261207-173720` |
+| `POST /api/mcp` | `401`（到达源站） |
+| 备份与定时任务 | 定时备份已启用；最近一次备份 `db-2026-12-07.sql`（83 MB，非空）；调度看门狗已启用 |
+
+### 已知问题 / 待办
+
+1. **已打开着的浏览器窗口要刷新一次** —— 旧 chunk 会 404。
+2. **docker 构建那一轮未跑**（离线环境装不了依赖），见上面的「没跑的闸门」。
+3. **约束是否真的生效，只能由 agent 侧的行为证明** —— 本轮验的是「约束文本已上线」。
+4. **上一轮留下的存量 `.avif` 孤儿对象仍未清**（见 `dc4f384` 那条），本轮没处理。
+
+---
+
 ## 2026-12-07 · 本地提交（MCP 发票原件 `image_urls` 明确约束原样发 WebP、禁转 PNG）`04b418f`
 
 **改了什么**：本趟仅本地提交（未发布生产、未推送远端），对应 `04b418f`（`fix(mcp): 发票原件 image_urls 明确约束原样发送 WebP 禁止转码 PNG`，6 个文件 +36 / −10）：
