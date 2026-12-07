@@ -12,6 +12,80 @@
 
 ---
 
+## 2026-12-07 · 生产（MCP v3 原生紧凑 JSON 与行级冗余精简上线）`857b58e`
+
+**上的是什么**：本轮发布 `857b58e96b5c`（commit `857b58e96b5c57c1356de8a75ab6231a318c3fd2`，
+ref `master`）。生产机版本从 `def63805fa5f` 升到 `857b58e96b5c`，本轮包含
+自上次上线以来的三个提交：
+
+- `31f4bf8` feat(mcp)：MCP v3 LLM 原生紧凑 JSON 返回体与全链路易用性升级
+  （紧凑输出层由 Markdown 管道表 / `k=v` DSL 升级为原生 JSON、口径与符号统一、
+  摘要分层与可行动错误）；
+- `4cc6216` perf(mcp)：精简紧凑 JSON 行级冗余字段（12 项实测较旧管道表再降 20.5%）；
+- `857b58e` docs(发布流水)：记下上一趟（4cc6216）。
+
+**迁移**：本轮没有新迁移。目标机 `alembic current` 为 `0075_mcp_perf_indexes (head)`，
+与迁移前相同，迁移是空操作。
+
+### 闸门
+
+| 闸门 | 结果 | 说明 |
+| --- | --- | --- |
+| 后端全量 pytest | **5062 passed / 26 skipped / 0 failed** | `PLUGIN_ENABLED=false MCP_REPORT_WRITES_ENABLED=false`，`-o addopts="" -n 2 -p no:randomly`，耗时 403 秒 |
+| 前端 `node --test tests/*.test.mjs` | **352 passed / 0 failed** | 含新增的年度范围导入相关用例 |
+| 前端构建 `VITE_BASE=https://cdn.xins.live/ pnpm run build` | **通过** | brotli 预压缩 176 个文件，2499 KB → 722 KB |
+| 文档四闸（regroup / toc / refs / refs.test） | **通过** | 目录 44 条断链 0；段号契约 107 个编号全解；反向测试 7 passed |
+| `bash deploy/tests/test_deploy.sh` | **365 通过 / 0 失败** | 发布脚本沙箱演练 |
+| 产物洁净性 `tools/check-artifact-clean.py` | **通过** | 后端 451 / deploy 52 / 前端 360 个成员，无 AppleDouble |
+| 本地 `sha256sum --check` | **3 个 OK** | |
+| 目标机 `sha256sum --check` | **3 个 OK** | 传输后复核 |
+
+**没跑的闸门**：
+
+- **docker 构建那一轮未跑** —— 它要联网装依赖，本机离线环境跑不了（与 2026-11-01 那次同因）。
+- **GitHub Actions 未跑** —— 本项目自 2026-11-01 起产物在本地出，GitHub 只做备份存档。
+- **未在生产页面用浏览器登录点一遍** —— 自动模式登录分类器挡着；替代证据见下面的字节一致性核对。
+
+### 投放与发布
+
+产物本地出（`dist-artifacts/release-857b58e96b5c/`，`COPYFILE_DISABLE=1`），五个文件
+投放 `/root/cwq-release-857b58e96b5c/artifact/`；发布脚本从产物里取
+（`tar -xzf cwq-deploy-857b58e96b5c.tar.gz -C /root/cwq-release-857b58e96b5c/`）。
+四个参数一次给全（`APP_DIR` / `BACKUP_DIR` / `ARTIFACT_DIR` /
+`CWQ_DEPLOY_ALLOW_NONSTANDARD_APP_DIR=1`），`setsid` 脱离 SSH 会话，
+输出落 `/root/deploy-857b58e96b5c.log`，退出码落 `/root/deploy-857b58e96b5c.exit`。
+
+| 时刻 | 事件 |
+| --- | --- |
+| 10:49:04 | 目标机守卫通过（标记 `43.138.178.174`）；产物校验和通过，版本 `857b58e96b5c`；发布脚本与产物同版 |
+| 10:49:18 | 数据库已备份（`database-before-migration.sql`，非空）；schema `0075_mcp_perf_indexes (head)`，迁移空操作；启动预检通过 |
+| 10:49:19 | 代码切到 `857b58e96b5c`；静态资源按哈希增量上传 OSS（178 个文件全部已存在，0 个新上传） |
+| 10:49:32 | 前端 `dist -> releases/dist-857b58e96b5c-20261207-104904` |
+| 10:49:37 | `/api/health` 应答；线上前端版本对账通过 |
+| 10:49:39 | 7/7 发布后体检通过，**退出码 0，发布完成**（全程约 45 秒） |
+
+### 发布后核验（生产，只读）
+
+| 检查 | 结果 |
+| --- | --- |
+| `runtime-config.js` 的 `version` | `857b58e96b5c`（`apiBase=/api`、`assetBase=https://cdn.xins.live/`） |
+| 入口 chunk `index-CJX6Rzaq.js` | **CDN 与源站两份 sha256 均为 `ca27231c…`，且与本地构建逐字节相同**（341,148 字节） |
+| `systemctl is-active cwq-api` / `/api/health` | `active` / `{"ok":true,"service":"cwq-accounting","env":"prod"}` |
+| `frontend/dist` 指向 | `releases/dist-857b58e96b5c-20261207-104904` |
+| `POST /api/mcp` | `401`（到达源站） |
+| 备份与定时任务 | 定时备份已启用（下次 2026-12-08 03:25 CST）；最近一次备份 `db-2026-12-07.sql`（83 MB，非空）；调度看门狗已启用 |
+| 重启后日志 | `journalctl -p warning` 只有 systemd 的 ssh-generator 噪音（与本项目无关）；`api.err.log` 尾部只有 `Application startup complete` |
+
+### 已知问题 / 待办
+
+1. **已打开着的浏览器窗口要刷新一次** —— 旧 chunk 会 404。
+2. **主工作区仍遗留未跟踪临时文件**：`backend/tests/test_zz_probe_balance.py` 与
+   `backend/tests/test_zz_probe_batch.py`（上一轮的临时探针，不在 `backend/tests` 之外的
+   打包范围里，未随本轮上线）。本轮后端全量 **包含**了这两个文件且通过。
+3. **docker 构建这一轮未跑**（离线环境装不了依赖），见上面的「没跑的闸门」。
+
+---
+
 ## 2026-12-07 · 本地（MCP 紧凑 JSON 行级冗余精简：12 项实测较旧管道表再降 20.5%）`4cc6216`
 
 **上的是什么**：**本轮仅本地提交，尚未发布到生产机**，生产机版本仍是 `def63805fa5f`。
