@@ -137,7 +137,14 @@ def test_account_ledger_llm_json_contract():
     assert isinstance(data["summary"]["closing"], int)
 
     # 行数组短键 + 裸数字 + 单字母方向 + 去冗余（与顶层 subject 相同的 sc/sn 省略）
-    assert data["subject"]["code"] == "2202050104"
+    assert data["subject"]["sc"] == "2202050104"
+    assert data["subject"]["sn"] == "商铺216-21、22"
+    assert data["subject"]["sp"] == "应付账款押金 › 紫欣研发楼 › 1层 › 商铺216-21、22"
+    assert "code" not in data["subject"] and "path" not in data["subject"]
+    assert data["subject_paths"] == {
+        "100202": "银行存款 › 建行永和支行-洪琼华",
+        "505103": "其他业务收入 › 补偿",
+    }
     r0, r1 = data["rows"]
     assert r0["vn"] == "记0030"
     assert r0["dt"] == "2025-11-20"
@@ -146,20 +153,26 @@ def test_account_ledger_llm_json_contract():
     assert r0["dr"] == "C"
     assert r0["amt"] == 5000
     assert r0["bal"] == -8030
-    assert r0["cp"] == "100202 银行存款 › 建行永和支行-洪琼华"
+    assert r0["cp"] == [{"sc": "100202", "sn": "建行永和支行-洪琼华"}]
     assert "ambig" not in r0
     assert "aggregate_balance" not in r0
     assert r1["dr"] == "D"
     assert r1["amt"] == 3030.5
     assert r1["ambig"] is True
-    assert isinstance(r1["cp"], list) and len(r1["cp"]) == 2
+    assert r1["cp"] == [
+        {"sc": "1122040504", "sn": "应收账款"},
+        {"sc": "505103", "sn": "补偿"},
+    ]
 
-    # notes 自然语言字符串，next 可直接执行
+    # notes 自然语言字符串（字段名已与紧凑键对齐），next 可直接执行且统一用 arguments
     assert "earliest→2022-01" in data["notes"]
+    assert "rows[].ambig=true" in data["notes"]
+    assert "counterparty_cash_ambiguous" not in data["notes"]
     assert isinstance(data["next"], list) and len(data["next"]) >= 1
     assert data["next"][0]["tool"] == "query_ledger_detail"
-    assert data["next"][0]["args"]["page"] == 2
-    assert data["next"][0]["args"]["subject_code"] == "2202050104"
+    assert data["next"][0]["arguments"]["page"] == 2
+    assert data["next"][0]["arguments"]["subject_code"] == "2202050104"
+    assert "args" not in data["next"][0]
     assert data["next"][0]["why"]
 
 
@@ -254,8 +267,11 @@ def test_subject_path_dedup_first_row_only():
     }
     data = json.loads(render_compact(payload))
     assert data["summary"] == {"vouchers": 2, "entries": 2, "debit": 1000, "credit": 1000, "net": 0}
-    assert data["rows"][0]["entries"][0]["sp"] == "预收账款 › 星悦荟 › 1层 › 169"
+    assert data["subject_paths"] == {"220302": "预收账款 › 星悦荟 › 1层 › 169"}
+    assert "sp" not in data["rows"][0]["entries"][0]
     assert "sp" not in data["rows"][1]["entries"][0]
+    assert data["rows"][0]["entries"][0]["sc"] == "220302"
+    assert data["rows"][0]["entries"][0]["sn"] == "169"
 
 
 def test_columnar_unpacked_and_counts_preserved():
@@ -340,7 +356,7 @@ def test_book_overview_folds_historical_periods():
     assert "2023-05" in pcs
     assert "2026-11" in pcs
     assert data["next"][0]["tool"] == "get_book_overview"
-    assert data["next"][0]["args"] == {"book": 30, "year": 2025, "include": ["periods"]}
+    assert data["next"][0]["arguments"] == {"book": 30, "year": 2025, "include": ["periods"]}
 
 
 def test_global_search_omits_empty_sections_and_gives_executable_next():
@@ -378,7 +394,7 @@ def test_global_search_omits_empty_sections_and_gives_executable_next():
     assert "invoices" not in data
     assert data["next"] == [{
         "tool": "query_ledger_detail",
-        "args": {"book": 30, "subject_code": "2202050104", "from_period": "earliest", "keyword": "黄文力"},
+        "arguments": {"book": 30, "subject_code": "2202050104", "from_period": "earliest", "keyword": "黄文力"},
         "why": "拆户查押金",
     }]
 
@@ -426,8 +442,8 @@ def test_actionable_error_json_strips_stack_and_adds_hints():
         call_args={"book": "星", "period": "2026-11"},
     ))
     assert len(err_book["next"]) == 2
-    assert err_book["next"][0]["args"] == {"book": 30, "period": "2026-11"}
-    assert err_book["next"][1]["args"] == {"book": 31, "period": "2026-11"}
+    assert err_book["next"][0]["arguments"] == {"book": 30, "period": "2026-11"}
+    assert err_book["next"][1]["arguments"] == {"book": 31, "period": "2026-11"}
 
 
 def test_batch_query_embeds_parsed_json_objects():
@@ -520,8 +536,8 @@ def test_real_tools_sign_unification_and_summary_e2e(db, book, subjects, make_vo
     sv_json = json.loads(render_compact(sv_raw, tool_name="search_vouchers", call_args={"book": book.id, "year": 2026, "keyword": "马国龙"}))
     assert sv_json["summary"] == {"vouchers": 1, "entries": 2, "debit": 20000, "credit": 20000, "net": 0}
     assert sv_json["next"][0]["tool"] == "search_vouchers"
-    assert sv_json["next"][0]["args"]["include_entries"] is True
-    assert sv_json["next"][0]["args"]["entries_filter"] == "match_only"
+    assert sv_json["next"][0]["arguments"]["include_entries"] is True
+    assert sv_json["next"][0]["arguments"]["entries_filter"] == "match_only"
 
 
 def test_compact_e2e_via_http_mcp_and_default_page_size(client, auth, db, book, subjects, make_voucher, admin_user, monkeypatch):
@@ -581,7 +597,7 @@ def test_compact_e2e_via_http_mcp_and_default_page_size(client, auth, db, book, 
     assert sv_data["summary"]["vouchers"] == 25
     assert sv_data["summary"]["debit"] == 2500
     assert sv_data["next"][0]["tool"] == "search_vouchers"
-    assert sv_data["next"][0]["args"]["page"] == 2
+    assert sv_data["next"][0]["arguments"]["page"] == 2
 
     # 2) 错误返回合法 JSON + 合法值域 + 示例，无 Python 栈帧泄露
     assert res_bad.is_error is True
@@ -646,3 +662,384 @@ def test_per_row_redundancy_trimming_rules():
     assert "has_vouchers" not in tr["rows"][0]
     assert tr["rows"][1]["has_vouchers"] is False
     assert "expense" not in tr["subjects_included"][0]
+
+
+def test_review_opt1_and_opt4_global_search_structured_subjects_and_unified_naming():
+    """优化 1 + 优化 4：global_search.vouchers[].subjects 结构化、日期改 date_from/date_to、账套统一 book.{id,name}。"""
+    payload = {
+        "caliber": "global_search",
+        "query": "黄文力",
+        "tokens": ["黄文力"],
+        "searched_book_count": 16,
+        "book_hits": [
+            {"book_id": 30, "book_name": "物业", "year": 2026, "vouchers": 10,
+             "earliest_date": "2026-01-10", "latest_date": "2026-08-17"},
+        ],
+        "touched_subjects": [
+            {"book_id": 30, "book_name": "物业", "year": 2026, "subject_id": 36145,
+             "code": "220205010004", "name": "商铺216-21、22",
+             "path": "应付账款押金 › 紫欣研发楼 › 1层 › 商铺216-21、22",
+             "category_name": "负债", "hit_entries": 10, "hit_vouchers": 8, "sampled": True, "sample_vouchers": 50},
+        ],
+        "books": [
+            {"book_id": 30, "book_name": "物业", "company_name": "物业有限公司", "start_year": 2022},
+        ],
+        "subjects": [
+            {"book_id": 30, "book_name": "物业", "year": 2026, "subject_id": 36145,
+             "code": "220205010004", "name": "商铺216-21、22",
+             "path": "应付账款押金 › 紫欣研发楼 › 1层 › 商铺216-21、22",
+             "category_name": "负债", "direction": "CREDIT", "is_leaf": True},
+        ],
+        "subject_total": 1,
+        "vouchers": [
+            {
+                "book_id": 30, "book_name": "物业", "year": 2026, "period_code": "2026-08",
+                "voucher_id": 16219, "voucher_no": "记0031", "voucher_date": "2026-08-17",
+                "summary_preview": "退租/黄文力", "total_debit": "6228.00",
+                "matched_debit": "0.00", "matched_credit": "6228.00", "entry_count": 4,
+                "matched_subjects": [
+                    "220205010004 应付账款押金 › 紫欣研发楼 › 1层 › 商铺216-21、22",
+                    "100202 银行存款 › 建行永和支行-洪琼华",
+                ],
+            },
+        ],
+        "voucher_total": 1,
+        "fund_sources": [
+            {"source_id": "account:30:10", "kind": "ACCOUNT", "name": "建行", "book_id": 30, "book_name": "物业", "subject_code": "100202"},
+            {"source_id": "shared_card:1", "kind": "SHARED_CARD", "name": "公卡", "book_id": None, "book_name": ""},
+        ],
+        "bank_hits": [
+            {"source_id": "account:30:10", "book_id": 30, "book_name": "物业", "tx_date": "2026-08-17",
+             "direction": "OUT", "amount": "6228.00", "counterparty_name": "黄文力", "summary": "退押金", "status": "POSTED"},
+        ],
+        "bank_total": 1,
+        "invoices": [
+            {"invoice_id": 9, "book_id": 30, "book_name": "物业", "invoice_no": "INV1",
+             "issue_date": "2026-08-17", "invoice_type": "OUTPUT", "status": "COMMITTED",
+             "counterparty": "黄文力", "total_incl_tax": "100.00", "voucher_id": None},
+        ],
+        "invoice_total": 1,
+        "notes": [
+            "命中凭证共 200 张，touched_subjects 仅基于最新 50 张命中凭证采样统计（非全量精确计数，更早年份出现的科目可能未计入；每项另带 sampled / sample_vouchers 字段）；如需精确全量分布，请加 year / 日期范围或更窄关键词收敛。",
+        ],
+    }
+    data = json.loads(render_compact(payload))
+    # 1) book_hits 用 book.{id,name} + date_from/date_to（不再用 book_id / from / to）
+    bh = data["book_hits"][0]
+    assert bh["book"] == {"id": 30, "name": "物业"}
+    assert bh["date_from"] == "2026-01-10" and bh["date_to"] == "2026-08-17"
+    assert "book_id" not in bh and "from" not in bh and "to" not in bh
+
+    # 2) vouchers[].subjects 结构化为 [{sc, sn}]，零 hit_dr 省略；未在 touched_subjects 出现过的多级路径进 subject_paths
+    v0 = data["vouchers"][0]
+    assert v0["book"] == {"id": 30, "name": "物业"}
+    assert "hit_dr" not in v0 and v0["hit_cr"] == 6228
+    assert v0["subjects"] == [
+        {"sc": "220205010004", "sn": "商铺216-21、22"},
+        {"sc": "100202", "sn": "建行永和支行-洪琼华"},
+    ]
+    assert data["subject_paths"] == {"100202": "银行存款 › 建行永和支行-洪琼华"}
+    assert "220205010004" not in data["subject_paths"]  # 已在 touched_subjects 输出，不重复
+
+    # 3) 其余维度全统一为 book.{id,name}（无 book_id 时省略 book）
+    assert data["books"][0]["id"] == 30 and data["books"][0]["name"] == "物业"
+    assert data["touched_subjects"][0]["book"] == {"id": 30, "name": "物业"}
+    assert data["subjects"][0]["book"] == {"id": 30, "name": "物业"}
+    assert data["fund_sources"][0]["book"] == {"id": 30, "name": "物业"}
+    assert "book" not in data["fund_sources"][1]
+    assert data["bank_hits"][0]["book"] == {"id": 30, "name": "物业"}
+    assert data["invoices"][0]["book"] == {"id": 30, "name": "物业"}
+    assert data["invoices"][0]["vid"] is None
+    assert "sampled=true" in data["notes"] and "sample_vouchers" not in data["notes"]
+
+
+def test_review_opt2_path_dedup_cp_and_search_vouchers_cp_totals():
+    """优化 2：query_ledger_detail.rows[].cp 首现给 sc+sn 后续仅给 sc + 顶层 subject_paths；search_vouchers entries & cp_totals 去重路径。"""
+    # 1) query_ledger_detail 多行重复对侧科目收敛
+    qld = _sample_account_ledger_payload()
+    qld["rows"].append({
+        "voucher_id": 16220, "book_id": 30, "book_name": "物业",
+        "period": "2026-09", "voucher_date": "2026-09-01", "voucher_no": "记0032",
+        "subject_code": "2202050104", "subject_name": "商铺216-21、22",
+        "summary": "补收押金/黄文力", "direction": "CREDIT", "amount": "1000.00",
+        "book_balance": "-14020.00", "reconciled": False,
+        "counterparty_cash": True,
+        "counterparty_subjects": ["100202 银行存款 › 建行永和支行-洪琼华"],
+        "counterparty_cash_ambiguous": False,
+    })
+    d_qld = json.loads(render_compact(qld, tool_name="query_ledger_detail"))
+    assert d_qld["rows"][0]["cp"] == [{"sc": "100202", "sn": "建行永和支行-洪琼华"}]
+    assert d_qld["rows"][2]["cp"] == [{"sc": "100202"}]  # 后续行仅给 sc，零路径与名称冗余
+    assert d_qld["subject_paths"]["100202"] == "银行存款 › 建行永和支行-洪琼华"
+
+    # 2) search_vouchers entries + cp_totals 统一去重至顶层 subject_paths
+    sv = json.loads(render_compact({
+        "caliber": "voucher", "book_id": 30, "year": 2026,
+        "actual_range": "2026-08-01 ~ 2026-08-31",
+        "total": 1, "matched_entries": 2,
+        "items": [{
+            "voucher_id": 1, "voucher_no": "记0001", "voucher_date": "2026-08-01",
+            "period_code": "2026-08", "status": "POSTED", "source": "MANUAL",
+            "entry_count": 3, "total_debit": "1000.00", "total_credit": "1000.00",
+            "entries_complete": True,
+            "entries": [
+                {"subject_id": 10, "subject_code": "220302", "subject_name": "169",
+                 "subject_path": "预收账款 › 星悦荟 › 1层 › 169", "direction": "DEBIT",
+                 "amount": "500.00", "summary": "管理费A", "counterparty_cash": True},
+                {"subject_id": 10, "subject_code": "220302", "subject_name": "169",
+                 "subject_path": "预收账款 › 星悦荟 › 1层 › 169", "direction": "DEBIT",
+                 "amount": "500.00", "summary": "管理费B", "counterparty_cash": True},
+            ],
+            "counterparty_totals": [
+                {"subject_id": 20, "subject_code": "100202",
+                 "subject_path": "银行存款 › 建行永和支行-洪琼华",
+                 "direction": "CREDIT", "amount": "1000.00", "entries": 1, "is_cash": True},
+            ],
+        }],
+        "notes": [
+            "counterparty_totals 是本次输出分录在同一张凭证内按反方向科目汇总的金额，不是与某条命中分录一一核销，也不是付款证明；完整性看 items[].entries_complete。",
+        ],
+    }))
+    assert sv["period"] == {"date_from": "2026-08-01", "date_to": "2026-08-31", "year": 2026}
+    assert sv["subject_paths"] == {
+        "220302": "预收账款 › 星悦荟 › 1层 › 169",
+        "100202": "银行存款 › 建行永和支行-洪琼华",
+    }
+    for e in sv["rows"][0]["entries"]:
+        assert "sp" not in e and e["sc"] == "220302" and e["sn"] == "169"
+    cp0 = sv["rows"][0]["cp_totals"][0]
+    assert cp0["sc"] == "100202" and cp0["sn"] == "建行永和支行-洪琼华" and "sp" not in cp0
+    assert "rows[].cp_totals" in sv["notes"] and "rows[].entries_complete" in sv["notes"]
+    assert "counterparty_totals" not in sv["notes"] and "items[]" not in sv["notes"]
+
+
+def test_review_opt3_notes_alignment_across_tools():
+    """优化 3 + 举一反三：list_books 及各工具 notes 提及的字段名与实际紧凑 JSON 键 100% 对齐。"""
+    lb = json.loads(render_compact({
+        "caliber": "navigation",
+        "items": [{
+            "id": 7, "name": "泉州星悦荟商业管理有限公司", "company_name": "泉州星悦荟商业管理有限公司",
+            "start_year": 2021, "latest_year": 2026, "current_year": 2026,
+            "current_year_progress": {"year": 2026, "closed": 9, "total": 12, "vouchers": 661},
+        }],
+        "total": 16,
+        "notes": [
+            "共 16 本账（超过 8 本），已自动折叠历史逐年明细仅保留 current_year_progress；看单本账完整年度与期间请调 get_book_overview。",
+        ],
+    }))
+    assert "current_year_progress" not in lb["notes"]
+    assert "cur_year/closed/vouchers" in lb["notes"]
+    assert lb["rows"][0]["cur_year"] == 2026 and lb["rows"][0]["closed"] == "9/12" and lb["rows"][0]["vouchers"] == 661
+
+    bal = json.loads(render_compact({
+        "caliber": "ledger", "book_id": 30, "period": "2026-11", "rows": [], "total": 0,
+        "notes": [
+            "已剔除结转：这些行不含结转，期末是结转前余额；check 合计仍是账簿口径（含结转），与行之和不再相等。",
+            "本次是含结转的账簿口径：有 3 个损益科目的期末余额已被冲平（收入科目的 closing 常是 0.00）。看当月数用 period_debit / period_credit，看本年累计用 ytd_debit / ytd_credit；要剔除结转请传 exclude_carry_forward=true。",
+        ],
+    }))
+    assert "trial_balance 合计" in bal["notes"] and "check 合计" not in bal["notes"]
+    assert "rows[].bal 常是 0" in bal["notes"] and "p_dr/p_cr" in bal["notes"] and "ytd_dr/ytd_cr" in bal["notes"]
+
+    tr = json.loads(render_compact({
+        "caliber": "report", "book_id": 30, "year": 2026, "series": [],
+        "totals": {"income": "0.00", "expense": "0.00", "net": "0.00"},
+        "notes": ["要按科目拆收入构成，读 totals.subjects_included。"],
+    }))
+    assert "读 subjects_included" in tr["notes"] and "totals.subjects_included" not in tr["notes"]
+
+
+def test_systemic_fixes_infer_tool_report_fundline_sharedcard_read_artifact():
+    """举一反三修复回归：get_fund_line/get_shared_card_links/render_report/read_artifact/fund_sources 全链路校验。"""
+    # 1) get_fund_line 各种 caliber 均能正确路由至 _render_fund_line，保留 subject / book_issues / statements(date_from/date_to)
+    fl = json.loads(render_compact({
+        "caliber": "bank_statement_line",
+        "source_id": "account:30:10",
+        "kind": "ACCOUNT",
+        "name": "建行账户",
+        "side": "both",
+        "from_date": "2026-01-01",
+        "to_date": "2026-03-31",
+        "bank_available": True,
+        "subject": {"id": 10, "code": "100202", "name": "建行", "path": "银行存款 › 建行", "direction": "DEBIT", "is_leaf": True},
+        "summary": {
+            "transaction_count": 1, "income_total": "500.00", "expense_total": "0.00",
+            "net_change": "500.00", "closing_balance": "500.00", "chain_status": "OK",
+            "statements": [{"statement_id": 1, "filename": "s.csv", "from_date": "2026-01-01", "to_date": "2026-03-31", "transaction_count": 1}],
+        },
+        "rows": [{"id": "1", "tx_date": "2026-01-05", "direction": "IN", "amount": "500.00", "balance": "500.00", "status": "OPEN", "matched_voucher_id": None}],
+        "book_rows": [{"id": 99, "voucher_id": 100, "voucher_no": "记0001", "voucher_date": "2026-01-05", "period": "2026-01",
+                       "subject_code": "100202", "subject_name": "建行", "summary": "收款", "direction": "DEBIT", "amount": "500.00", "book_balance": "500.00"}],
+        "book_issues": [{"kind": "GAP", "message": "断点"}],
+        "total": 1,
+    }))
+    assert fl["tool"] == "get_fund_line"
+    assert fl["period"] == {"date_from": "2026-01-01", "date_to": "2026-03-31"}
+    assert fl["subject"]["sc"] == "100202" and fl["subject"]["sp"] == "银行存款 › 建行"
+    assert fl["summary"]["statements"][0]["date_from"] == "2026-01-01"
+    assert fl["rows"][0]["dt"] == "2026-01-05" and fl["rows"][0]["amt"] == 500 and fl["rows"][0]["vid"] is None
+    assert fl["book_rows"][0]["eid"] == 99 and fl["book_rows"][0]["dr"] == "D"
+    assert fl["book_issues"] == [{"kind": "GAP", "message": "断点"}]
+
+    # 2) render_report：dict period / string quality / errors / uncovered_subjects / 剥离默认行属性 / cross-book
+    rr = json.loads(render_compact({
+        "caliber": "report",
+        "book_id": 30,
+        "book_name": "物业",
+        "template": {"id": 1, "code": "INCOME_SHEET", "name": "利润表", "type": "INCOME_SHEET"},
+        "period": {"id": 11, "code": "2026-11", "year": 2026, "month": 11, "locked": True},
+        "quality": "DEGRADED",
+        "checks": {"profit_vs_trend_ok": False, "profit_vs_trend_difference": "-947.18", "missing_subject_codes": []},
+        "columns": [{"col_no": 1, "label": "本月数", "kind": "PERIOD_AMOUNT", "hidden": False}],
+        "rows": [{"row_no": 1, "label": "营业收入", "right_label": "", "indent": 0, "bold": False, "hidden": False,
+                  "cells": [{"col_no": 1, "value": "1000.00"}]}],
+        "uncovered_subjects": [{"code": "500102", "name": "台购收入", "category": "PROFIT", "ytd_amount": "947.18", "net_effect": "947.18", "children": 0}],
+        "errors": ["行3公式除零"],
+        "books": [{"book_id": 31, "book_name": "租金", "status": "OK",
+                   "period": {"id": 22, "code": "2026-11", "year": 2026, "month": 11, "locked": False},
+                   "quality": "OK", "rows": []}],
+    }))
+    assert rr["tool"] == "render_report"
+    assert rr["period"] == {"current": "2026-11", "locked": True}
+    assert rr["summary"]["quality"] == "DEGRADED"
+    assert rr["summary"]["errors"] == 1 and rr["summary"]["uncovered"] == 1
+    assert "hidden" not in rr["columns"][0]
+    assert "indent" not in rr["rows"][0] and "bold" not in rr["rows"][0] and "hidden" not in rr["rows"][0]
+    assert rr["uncovered_subjects"][0]["sc"] == "500102" and rr["uncovered_subjects"][0]["net_effect"] == 947.18
+    assert rr["errors"] == ["行3公式除零"]
+    assert rr["books"][0]["book"] == {"id": 31, "name": "租金"} and rr["books"][0]["period"] == "2026-11"
+
+    # 3) get_shared_card_links 专属紧凑渲染 + 统一 book.{id,name}
+    scl = json.loads(render_compact({
+        "caliber": "shared_card_voucher_links",
+        "card": {"id": 1, "name": "公卡", "bank_name": "建行", "account_no": "8888"},
+        "members": [{"book_id": 30, "book_name": "物业", "subject_code": "100202", "subject_name": "建行"}],
+        "counts": {"links": 1, "bank_rows": 1, "vouchers": 1},
+        "links": [{
+            "id": 5, "direction": "IN", "amount": "500.00", "voucher_amount": "500.00", "difference": "0.00",
+            "books": [{"book_id": 30, "book_name": "物业", "amount": "500.00"}],
+            "bank": [{"id": "tx-1", "tx_date": "2026-01-05", "direction": "IN", "amount": "500.00", "counterparty": "张三"}],
+            "vouchers": [{"entry_id": 11, "book_id": 30, "book_name": "物业", "voucher_id": 22, "voucher_no": "记0001",
+                          "voucher_date": "2026-01-05", "period": "2026-01", "subject_code": "100202", "direction": "DEBIT", "amount": "500.00"}],
+        }],
+        "total": 1,
+    }))
+    assert scl["tool"] == "get_shared_card_links"
+    assert scl["members"][0] == {"book": {"id": 30, "name": "物业"}, "sc": "100202", "sn": "建行"}
+    assert scl["rows"][0]["vouchers"][0]["book"] == {"id": 30, "name": "物业"}
+    assert scl["rows"][0]["vouchers"][0]["dr"] == "D" and scl["rows"][0]["vouchers"][0]["amt"] == 500
+    assert "v_amt" not in scl["rows"][0] and "diff" not in scl["rows"][0]
+
+    # 4) read_artifact total 使用 matched_total，next 使用 arguments
+    ra = json.loads(render_compact(
+        {"caliber": "artifact_slice", "artifact_id": "a" * 32, "field": "items", "offset": 0,
+         "limit": 2, "matched_total": 10, "returned": 2, "has_more": True, "rows": [{"x": 1}, {"x": 2}]},
+        tool_name="read_artifact",
+        call_args={"artifact_id": "a" * 32, "offset": 0, "limit": 2},
+    ))
+    assert ra["total"] == 10 and ra["returned"] == 2 and ra["truncated"] is True
+    assert ra["next"][0]["arguments"]["offset"] == 2
+
+    # 5) fund_sources 资源计数与紧凑渲染
+    fs_res = json.loads(render_compact({
+        "caliber": "fund_sources", "book_id": 30, "book_name": "物业",
+        "fund_sources": [{"id": "account:30:1", "kind": "ACCOUNT", "name": "建行", "subject_code": "100202", "has_statement": True, "statement_count": 3}],
+        "fund_coverage": {"total": 1, "ordinary_accounts": 1, "shared_cards": 0, "with_statement": 1, "without_statement": 0},
+    }))
+    assert fs_res["caliber"] == "资金源清单"
+    assert fs_res["total"] == 1 and fs_res["returned"] == 1 and fs_res["rows"][0]["sc"] == "100202"
+
+
+def test_batch_query_ergonomics_args_alias_prefix_strip_and_default_page_size(db, book, subjects, make_voucher, admin_user, monkeypatch):
+    """举一反三：batch_query 兼容 args 别名、客户端工具名前缀自动剥离（仍严拦写工具）、默认 page_size=20 一致。"""
+    from tests.mcp_helpers import call_tool, make_principal
+
+    monkeypatch.setattr(settings, "mcp_response_format", "compact")
+    for i in range(23):
+        make_voucher(
+            f"2026-03-{i + 1:02d}",
+            dr=[("560207", "10.00", f"批量测试#{i + 1}")],
+            cr=[("1002", "10.00", f"付批量测试#{i + 1}")],
+            posted=True,
+        )
+    p = make_principal(user_id=admin_user.id, username=admin_user.username)
+    raw = call_tool(
+        "batch_query", p,
+        calls=[
+            {"id": "prefixed_ok", "tool": "mcp__Finance__list_books", "args": {}},
+            {"id": "default_ps", "tool": "search_vouchers", "arguments": {"book": book.id, "year": 2026}},
+            {"id": "prefixed_write", "tool": "mcp__Finance__propose_voucher_changes", "arguments": {}},
+        ],
+    )
+    out = json.loads(render_compact(raw, tool_name="batch_query"))
+    assert out["summary"] == {"total": 3, "succeeded": 2, "failed": 1}
+    assert "notes" not in out  # 冗余计数样板已剔除
+    r_ok, r_ps, r_wr = out["results"]
+    assert r_ok["ok"] is True and r_ok["tool"] == "list_books" and r_ok["data"]["tool"] == "list_books"
+    assert r_ps["ok"] is True and r_ps["data"]["total"] == 23 and r_ps["data"]["returned"] == 20 and r_ps["data"]["truncated"] is True
+    assert r_wr["ok"] is False and r_wr["error"]["code"] == "forbidden"
+
+
+def test_real_audit_polish_period_rows_dedup_report_design_book_and_split_range_error():
+    """举一反三深度打磨回归：period_rows 复用 rows 省重复 sid/sn/sp、get_report_design/get_fund_line 自动补顶层 book、超 60 期报错自动拆两段 next。"""
+    # 1) ledger_balance(group_by_period=true)：已在 rows 出现的科目在 period_rows 中省略重复 sid/sn/sp 与零发生额
+    lb = json.loads(render_compact({
+        "caliber": "ledger", "book_id": 7, "book_name": "星悦荟", "period": "2026-02",
+        "group_by_period": True, "total": 1,
+        "rows": [{
+            "subject_id": 100, "code": "222101", "name": "应交增值税", "path": "应交税费 › 应交增值税",
+            "category": "LIABILITY", "category_name": "负债", "direction": "CREDIT",
+            "opening_side": "贷", "opening": "100.00", "period_debit": "0.00", "period_credit": "50.00",
+            "ytd_debit": "0.00", "ytd_credit": "50.00", "closing": "150.00", "side": "贷",
+        }],
+        "period_rows": [
+            {"period_code": "2026-01", "subject_id": 100, "code": "222101", "name": "应交增值税",
+             "path": "应交税费 › 应交增值税", "opening": "-100.00", "debit": "0.00", "credit": "0.00",
+             "closing": "-100.00", "side": "贷", "entries": 0},
+            {"period_code": "2026-02", "subject_id": 100, "code": "222101", "name": "应交增值税",
+             "path": "应交税费 › 应交增值税", "opening": "-100.00", "debit": "0.00", "credit": "50.00",
+             "closing": "-150.00", "side": "贷", "entries": 1},
+        ],
+    }))
+    pr0, pr1 = lb["period_rows"]
+    assert pr0["sc"] == "222101" and "sid" not in pr0 and "sn" not in pr0 and "sp" not in pr0
+    assert "open" not in pr0 and "debit" not in pr0 and "credit" not in pr0 and pr0["bal"] == -100
+    assert pr1["open"] == -100 and "debit" not in pr1 and pr1["credit"] == 50 and pr1["bal"] == -150
+
+    # 2) get_report_design：template.book_id 提升至顶层 book，剥离空 remark 与默认列/行属性
+    rd = json.loads(render_compact({
+        "caliber": "report_design",
+        "template": {"id": 14, "code": "INCOME_SHEET", "name": "利润表", "type": "INCOME_SHEET", "remark": "", "is_builtin": False, "book_id": 7},
+        "rows": [{"row_no": 1, "label": "一、营业收入", "indent": 0, "style": {}}],
+        "cols": [{"col_no": 1, "letter": "A", "label": "项目", "kind": "STATIC", "hidden": False}],
+        "cells": [],
+        "structure_digest": "abc",
+        "writable": True,
+    }))
+    assert rd["book"] == {"id": 7}
+    assert "book_id" not in rd["template"] and "remark" not in rd["template"]
+    assert "indent" not in rd["rows"][0] and "style" not in rd["rows"][0]
+    assert "hidden" not in rd["cols"][0]
+
+    # 3) get_fund_line(ACCOUNT) 自动从 source_id 提升顶层 book
+    fl = json.loads(render_compact({
+        "caliber": "bank_statement_line", "source_id": "account:30:35393", "kind": "ACCOUNT",
+        "name": "光大银行", "side": "bank", "rows": [], "total": 0,
+    }))
+    assert fl["book"] == {"id": 30}
+
+    # 4) 超 60 个月上限错误自动生成两段可直接调用的 next[]
+    err_split = json.loads(render_compact(
+        {
+            "caliber": "error",
+            "error": {
+                "code": "bad_request",
+                "message": "from_period='earliest' 覆盖 2021-09 ~ 2026-12（共 64 个月），超过单次上限 60 个月；请分两段查询：先查 2021-09 ~ 2021-12，再查 2022-01 ~ 2026-12",
+            },
+        },
+        tool_name="query_ledger_detail",
+        call_args={"book": 7, "subject_code": "100202", "from_period": "earliest"},
+    ))
+    assert len(err_split["next"]) == 2
+    assert err_split["next"][0]["arguments"] == {"book": 7, "subject_code": "100202", "from_period": "2021-09", "period": "2021-12"}
+    assert err_split["next"][1]["arguments"] == {"book": 7, "subject_code": "100202", "from_period": "2022-01", "period": "2026-12"}

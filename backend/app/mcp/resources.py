@@ -85,23 +85,25 @@ CALIBER_GUIDE_MD = """\
 
 ## 6. 紧凑 JSON 响应格式与取值域对照
 
-* 默认响应为面向 LLM 消费的紧凑结构化 JSON（单行无多余空白），所有接口统一含顶层元信息：`tool`、`caliber`、`book`、`period`、`unit="元"`、`sign="借正贷负"`、`summary`、`total`、`returned`、`truncated`（恒显式布尔值），以及可选 `notes`（自然语言提醒）与 `next`（最多 3 条可直接执行的 `{tool, args, why}`）。
-* 明细类工具（`query_ledger_detail` / `search_vouchers` / `find_subjects` / `get_fund_line`）未传 `page_size` 时默认返回 20 条 + 全期 `summary`，避免上下文爆炸；`get_book_overview` 历史期间超 20 期时自动保留近期与未结账期间并在 `next` 中给出按年展开调用。
+* 默认响应为面向 LLM 消费的紧凑结构化 JSON（单行无多余空白），所有接口统一含顶层元信息：`tool`、`caliber`、`book`（`{id, name}`）、`period`（期间用 `from`/`to`/`current`，日期用 `date_from`/`date_to`）、`unit="元"`、`sign="借正贷负"`、`summary`、`total`、`returned`、`truncated`（恒显式布尔值），以及可选 `subject_paths`（多级科目全路径去重映射）、`notes`（自然语言提醒，提及的字段名与实际响应键名严格对齐）与 `next`（最多 3 条可直接执行的 `{tool, arguments, why}`）。
+* `next[].tool` 为本服务裸工具名（如 `query_ledger_detail`），`next[].arguments` 与 `batch_query` 的 `calls[].arguments` 同名同构、可直接复用于批量调用；若客户端为本服务工具加了服务前缀（如 `mcp__Finance__`），直调时请按客户端实际工具名补齐前缀。
+* 明细类工具（`query_ledger_detail` / `search_vouchers` / `find_subjects` / `get_fund_line`）未传 `page_size` 时默认返回 20 条 + 全期 `summary`（在 `batch_query` 子调用中同样生效），避免上下文爆炸；`get_book_overview` 历史期间超 20 期时自动保留近期与未结账期间并在 `next` 中给出按年展开调用。
 * 自由多行文本（`accounting_notes`、`previous_notes`、`table`）作为原生 JSON 字符串 100% 无损往返。
 
 ### 常用行字段短键表
 
 | 短键 | 含义 | 说明 |
 |---|---|---|
+| `book` | 账套引用 | 全站统一 `{id, name}`（不再混用 `book_id` / `book_name`） |
 | `vid` / `vn` | 凭证 id / 凭证号 | 如 `记0030` |
-| `dt` / `pc` | 日期 / 会计期间 | `YYYY-MM-DD` / `YYYY-MM` |
-| `sid` / `sc` / `sn` | 科目 id / 编码 / 名称 | 稳定短键 |
-| `sp` | 科目全路径 | **仅每个科目首次出现时给出**，后续行省略省 token |
+| `dt` / `pc` | 日期 / 会计期间 | `YYYY-MM-DD` / `YYYY-MM`；区间起止统一为期间 `from`/`to`、日期 `date_from`/`date_to` |
+| `sid` / `sc` / `sn` | 科目 id / 编码 / 名称 | 顶层 `subject` 与明细行一律统一短键 |
+| `sp` / `subject_paths` | 科目全路径 | 多级全路径按科目去重：凭证明细/对侧科目统一提升到顶层 `subject_paths[sc]`，余额/科目表仅首次出现输出 `sp` |
 | `sm` | 摘要 | 原文 |
 | `dr` | 方向 | `D`（借）/ `C`（贷）；银行侧为 `IN` / `OUT` |
 | `amt` | 金额 | 裸 JSON 数字（无 `¥`、无千分位），红字冲销为负 |
 | `bal` / `fbal` | 余额 / 拆户余额 | **全站统一借正贷负**（裸 JSON 数字）；`summary` 同时给 `closing`、`closing_abs` 与 `side` |
-| `cp` / `cash` / `ambig` | 对侧科目 / 触及资金 / 复合凭证歧义 | 仅在有值或 `ambig=true` 时输出 |
+| `cp` / `cash` / `ambig` | 对侧科目 / 触及资金 / 复合凭证歧义 | `cp` 为结构化数组 `[{sc, sn?}]`（首现带 `sn`，后续同码仅给 `sc`，全路径见 `subject_paths`） |
 
 ### 余额类字段符号约定
 

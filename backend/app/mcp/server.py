@@ -64,7 +64,7 @@ INSTRUCTIONS = """\
 ## 回复纪律与格式
 
 * 只答用户直接问的那一项：单值问题 1～2 句直给结论不画表；多期/多项/明细对比再画表。严禁附带未问款项、后台排查过程或内部字段名/ID。金额向用户转述时保留两位小数。
-* 默认响应为面向 LLM 的紧凑结构化 JSON：顶层恒含 `tool`、`caliber`、`unit="元"`、`sign="借正贷负"`、`total`、`returned`、`truncated`（恒显式布尔值），以及预聚合 `summary`、可选 `notes` 与可直接调用的 `next[]`（`{tool, args, why}`）。行数组使用短英文键（`vn` 凭证号、`dt` 日期、`pc` 期间、`sc`/`sn`/`sp` 科目编码/名称/首行全路径、`sm` 摘要、`dr` 方向 `D`/`C`、`amt` 裸数字金额、`bal` 借正贷负余额、`cp` 对侧科目）；明细类工具默认返回 20 条 + 全期 `summary`，需要深挖时按 `next[]` 翻页或按 `keyword` 拆户；`truncated=true` 时勿将预览当全量下结论。错误同样返回结构化 JSON（`error: {code, message, valid?, example?}`）。
+* 默认响应为面向 LLM 的紧凑结构化 JSON：顶层恒含 `tool`、`caliber`、`unit="元"`、`sign="借正贷负"`、`total`、`returned`、`truncated`（恒显式布尔值），以及预聚合 `summary`、可选 `notes` 与可直接调用的 `next[]`（`{tool, arguments, why}`，与 `batch_query` 的 `calls[]` 同构；`next[].tool` 为裸名，经 `batch_query` 直接传裸名，若客户端为本服务加了前缀如 `mcp__Finance__` 请按客户端工具名补齐）。全站字段名统一：账套引用一律 `book:{id,name}`，期间范围用 `period.{from,to,current}`，日期范围用 `date_from`/`date_to`，行数组短键稳定（`vn` 凭证号、`dt` 日期、`pc` 期间、`sc`/`sn`/`sp` 科目编码/名称/全路径、`sm` 摘要、`dr` 方向 `D`/`C`、`amt` 裸数字金额、`bal` 借正贷负余额、`cp` 结构化对侧科目 `[{sc,sn?}]`）；多级科目全路径统一去重放在顶层 `subject_paths` 或首行 `sp`；明细类工具默认返回 20 条 + 全期 `summary`，`truncated=true` 时勿将预览当全量下结论。错误同样返回结构化 JSON（`error: {code, message, valid?, example?}`）。
 """
 
 

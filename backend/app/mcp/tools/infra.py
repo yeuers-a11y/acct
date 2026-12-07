@@ -6,6 +6,7 @@ from mcp.server.mcpserver import Context
 from mcp.types import CallToolResult
 from pydantic import BaseModel, Field, ValidationError
 
+from app.core.config import settings
 from app.mcp.artifacts import read_artifact_slice
 from app.mcp.audit import WRITE_TOOLS
 from app.mcp.compact import bind_compact_slot, render_compact, reset_compact_slot
@@ -149,8 +150,15 @@ def batch_query(
             })
             continue
         call_id = str(item.get("id") or (idx + 1))
-        tool_name = str(item.get("tool") or "").strip()
-        raw_args = item.get("arguments")
+        raw_tool_name = str(item.get("tool") or "").strip()
+        tool_name = raw_tool_name
+        # 容忍客户端带服务前缀的工具名（如 mcp__Finance__ledger_balance → ledger_balance），
+        # 但写工具与 batch_query 自身无论是否带前缀一律严格拦截。
+        if tool_name not in registry and tool_name not in WRITE_TOOLS and tool_name != "batch_query" and "__" in tool_name:
+            bare_candidate = tool_name.rsplit("__", 1)[-1].strip()
+            if bare_candidate in registry or bare_candidate in WRITE_TOOLS or bare_candidate == "batch_query":
+                tool_name = bare_candidate
+        raw_args = item.get("arguments") if "arguments" in item else item.get("args")
         if raw_args is None:
             raw_args = {}
         if not isinstance(raw_args, dict):
@@ -208,6 +216,15 @@ def batch_query(
                 "data": None,
             })
             continue
+
+        # 与 AcctMCPServer.call_tool 保持一致：紧凑模式下明细/检索类工具未传 page_size 时默认 20 条
+        if (
+            getattr(settings, "mcp_response_format", "compact") == "compact"
+            and tool_name in ("query_ledger_detail", "search_vouchers", "find_subjects", "get_fund_line")
+            and "page_size" in allowed
+            and "page_size" not in norm_args
+        ):
+            norm_args = {**norm_args, "page_size": 20}
 
         call_kwargs = norm_args
         tool_meta = mcp_server._tool_manager.get_tool(tool_name)
