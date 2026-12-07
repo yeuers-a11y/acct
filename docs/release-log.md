@@ -12,6 +12,33 @@
 
 ---
 
+## 2026-12-07 · 本地提交（MCP 发票原件 `image_urls` 明确约束原样发 WebP、禁转 PNG）`04b418f`
+
+**改了什么**：本趟仅本地提交（未发布生产、未推送远端），对应 `04b418f`（`fix(mcp): 发票原件 image_urls 明确约束原样发送 WebP 禁止转码 PNG`，6 个文件 +36 / −10）：
+
+- `backend/app/mcp/tools/search.py`：当 `global_search` 命中带非空 `image_urls` 的发票时，在工具响应 `notes[]`（紧凑 JSON 会直接透出）注入明确约束：公开可访问的 WebP 原图请直接原样发送（优先直接传链接，需传文件时也原样保留 WebP），严禁自行转码为 PNG/JPG 等其它格式；同步更新 `_DESC_GLOBAL_SEARCH` 工具说明与 `next_steps`。
+- `backend/app/mcp/schemas/search.py` & `backend/app/mcp/server.py`：`GlobalInvoiceHit.image_urls` 字段说明与 `INSTRUCTIONS` 快速路由同步补充“直接原样发送 WebP、严禁转码 PNG/JPG”约束。
+- `backend/tests/test_mcp_global_search.py`、`test_mcp_compact.py`、`test_mcp_tool_descriptions.py`：补齐有图/无图 `notes` 断言、紧凑模式透传断言（并清理旧 `.avif` 夹具）以及工具说明/服务说明防漂移断言。
+
+**迁移**：无新迁移。
+
+### 闸门
+
+| 闸门 | 结果 | 说明 |
+| --- | --- | --- |
+| 后端 MCP 定向 pytest（6 个测试文件） | **83 passed / 0 failed** | `PLUGIN_ENABLED=false MCP_REPORT_WRITES_ENABLED=false`，`-o addopts="" -n 2`（`test_mcp_global_search` / `test_mcp_compact` / `test_mcp_tool_descriptions` / `test_mcp_optimizations_2026_12_04` / `test_mcp_v2_infrastructure` / `test_mcp_output_contract`） |
+
+**没跑的闸门**：
+
+- **后端全量 pytest、前端用例与构建、文档四闸、`test_deploy.sh` 未跑** —— 本趟为纯本地 MCP 提示/返回 `notes` 微调，未发布生产；真正发生产前需补跑全量闸门。
+
+### 已知问题 / 待办
+
+- **生产机未更新**：仍运行 `dc4f3846d761`，本提交 `04b418f` 仅在本地 `master`，待用户明确指令后再推送或发生产。
+- **外部 IM 渠道侧**：若调用方 Agent 自身的发图工具/IM 接口本身不支持 WebP 或其本地 System Prompt 硬性要求转 PNG，MCP 侧约束可拦住模型“自作主张”转码，但具体渠道限制仍需结合该渠道报错核实。
+
+---
+
 ## 2026-12-07 · 生产（发票原件图片格式由 AVIF 切换为 WebP）`dc4f384`
 
 **上的是什么**：本轮发布 `dc4f3846d761`（commit `dc4f3846d7615e545616166cd2c81bff7ebab417`，
