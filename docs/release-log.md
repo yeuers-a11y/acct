@@ -12,6 +12,86 @@
 
 ---
 
+## 2026-12-07 · 生产（MCP 返回体外部评审优化与全工具契约打磨上线）`5868ace`
+
+**上的是什么**：本轮发布 `5868aceeaaf3`（commit `5868aceeaaf3144eaae1779695500a4b88bf0212`，
+ref `master`）。生产机版本从 `857b58e96b5c` 升到 `5868aceeaaf3`，本轮包含
+自上次上线以来的两个提交：
+
+- `bb2223b` refactor(mcp)：统一紧凑 JSON 字段命名、结构化路径去重与全工具契约打磨
+  （`global_search` / `query_ledger_detail` / `search_vouchers` 的科目结构化为 `[{sc, sn}]`
+  并把多级路径去重汇总到顶层 `subject_paths`；全站期间 / 日期 / 科目 / 账套 / `next[]`
+  字段命名统一；`batch_query` 容忍 `args` 别名与工具名前缀剥离；补齐
+  `get_fund_line` / `get_shared_card_links` / `render_report` / `read_artifact` /
+  `get_report_design` / `fund_sources` 的路由与紧凑渲染缺陷；同步更新 `INSTRUCTIONS`
+  与 `cwq://guide/caliber`）；
+- `5868ace` docs(发布流水)：记下上一趟（bb2223b）。
+
+**迁移**：本轮没有新迁移。目标机 `alembic current` 为 `0075_mcp_perf_indexes (head)`，
+与迁移前相同，迁移是空操作。
+
+### 闸门
+
+| 闸门 | 结果 | 说明 |
+| --- | --- | --- |
+| 后端全量 pytest | **5068 passed / 26 skipped / 0 failed** | `PLUGIN_ENABLED=false MCP_REPORT_WRITES_ENABLED=false`，`-o addopts="" -n 2 -p no:randomly`，耗时 417 秒 |
+| 前端 `node --test tests/*.test.mjs` | **352 passed / 0 failed** | |
+| 前端构建 `VITE_BASE=https://cdn.xins.live/ pnpm run build` | **通过** | brotli 预压缩 176 个文件，2499 KB → 722 KB |
+| 文档四闸（regroup / toc / refs / refs.test） | **通过** | 目录 44 条断链 0；段号契约 107 个编号全解；反向测试 7 passed |
+| `bash deploy/tests/test_deploy.sh` | **365 通过 / 0 失败** | 发布脚本沙箱演练 |
+| 产物洁净性 `tools/check-artifact-clean.py` | **通过** | 后端 451 / deploy 52 / 前端 360 个成员，无 AppleDouble |
+| 本地 `sha256sum --check` | **3 个 OK** | |
+| 目标机 `sha256sum --check` | **3 个 OK** | 传输后复核 |
+
+**没跑的闸门**：
+
+- **docker 构建那一轮未跑** —— 它要联网装依赖，本机离线环境跑不了（与前两趟同因）。
+- **GitHub Actions 未跑** —— 本项目自 2026-11-01 起产物在本地出，GitHub 只做备份存档。
+- **未在生产页面用浏览器登录点一遍** —— 自动模式登录分类器挡着；替代证据见下面的字节一致性核对。
+- **`bb2223b` 那条流水里记的「本地开发库 20 工具只读契约审计」本轮未重跑** ——
+  它验的是本地开发库，本轮闸门由后端全量 + 契约用例覆盖；生产库上的实际响应体
+  未经同一套审计逐字节比对。
+
+### 投放与发布
+
+产物本地出（`dist-artifacts/release-5868aceeaaf3/`，`COPYFILE_DISABLE=1`），五个文件
+投放 `/root/cwq-release-5868aceeaaf3/artifact/`；发布脚本从产物里取
+（`tar -xzf cwq-deploy-5868aceeaaf3.tar.gz -C /root/cwq-release-5868aceeaaf3/`）。
+四个参数一次给全（`APP_DIR` / `BACKUP_DIR` / `ARTIFACT_DIR` /
+`CWQ_DEPLOY_ALLOW_NONSTANDARD_APP_DIR=1`），`setsid` 脱离 SSH 会话，
+输出落 `/root/deploy-5868aceeaaf3.log`，退出码落 `/root/deploy-5868aceeaaf3.exit`。
+
+| 时刻 | 事件 |
+| --- | --- |
+| 11:37:21 | 目标机守卫通过（标记 `43.138.178.174`）；产物校验和通过，版本 `5868aceeaaf3`；发布脚本与产物同版 |
+| 11:37:35 | 数据库已备份（`database-before-migration.sql`，非空）；schema `0075_mcp_perf_indexes (head)`，迁移空操作；启动预检通过 |
+| 11:37:35 | 代码切到 `5868aceeaaf3`；静态资源按哈希增量上传 OSS（178 个文件全部已存在，0 个新上传） |
+| 11:37:48 | 前端 `dist -> releases/dist-5868aceeaaf3-20261207-113721` |
+| 11:37:52 | `/api/health` 应答；线上前端版本对账通过 |
+| 11:37:55 | 7/7 发布后体检通过，**退出码 0，发布完成**（全程约 35 秒） |
+
+### 发布后核验（生产，只读）
+
+| 检查 | 结果 |
+| --- | --- |
+| `runtime-config.js` 的 `version` | `5868aceeaaf3`（`apiBase=/api`、`assetBase=https://cdn.xins.live/`） |
+| 入口 chunk `index-CJX6Rzaq.js` | **CDN 与源站两份 sha256 均为 `ca27231c…`，且与本地构建逐字节相同**（341,148 字节）—— 前端源码本轮未变，产物哈希与上一趟一致 |
+| 现网后端四个改动文件 | `app/mcp/{compact,resources,server}.py` 与 `app/mcp/tools/infra.py` 的 sha256 **与本地 HEAD 逐字节相同** —— 本轮 MCP 契约改动确已上线 |
+| `systemctl is-active cwq-api` / `/api/health` | `active` / `{"ok":true,"service":"cwq-accounting","env":"prod"}` |
+| `frontend/dist` 指向 | `releases/dist-5868aceeaaf3-20261207-113721` |
+| `POST /api/mcp` | `401`（到达源站） |
+| 备份与定时任务 | 定时备份已启用（下次 2026-12-08 03:25 CST）；最近一次备份 `db-2026-12-07.sql`（83 MB，非空）；调度看门狗已启用 |
+
+### 已知问题 / 待办
+
+1. **已打开着的浏览器窗口要刷新一次** —— 旧 chunk 会 404。
+2. **主工作区仍遗留未跟踪临时文件**：`backend/tests/test_zz_probe_balance.py` 与
+   `backend/tests/test_zz_probe_batch.py`（临时探针，不在 `backend/tests` 之外的
+   打包范围里，未随本轮上线）。本轮后端全量 **包含**了这两个文件且通过。
+3. **docker 构建这一轮未跑**（离线环境装不了依赖），见上面的「没跑的闸门」。
+
+---
+
 ## 2026-12-07 · 本地（MCP 返回体外部评审优化与全工具契约打磨）`bb2223b`
 
 **上的是什么**：**本轮仅本地提交，尚未发布到生产机**，生产机版本仍是 `857b58e96b5c`。
