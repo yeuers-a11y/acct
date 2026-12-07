@@ -730,17 +730,17 @@ def test_global_search_invoice_image_urls_single_multipage_and_base(
     ])
     db.commit()
 
-    # 1) 无前缀时返回相对路径，且该路径在应用内真实可取到 image/avif
+    # 1) 无前缀时返回相对路径，且该路径在应用内真实可取到 image/webp
     res_single = call_tool("global_search", principal, query="单页图片供应商", scopes=["invoices"])
     urls_single = res_single["invoices"][0]["image_urls"]
     assert len(urls_single) == 1
     assert urls_single[0].startswith(f"/api/print/invoices/{b_single.id}/0.")
-    assert urls_single[0].endswith(".avif")
+    assert urls_single[0].endswith(".webp")
     img_resp = client.get(urls_single[0])
     assert img_resp.status_code == 200, img_resp.text
-    assert img_resp.headers["content-type"] == "image/avif"
+    assert img_resp.headers["content-type"] == "image/webp"
 
-    # 2) 分页票按页顺序返回 2 条 URL，且两页都能取到 200 AVIF
+    # 2) 分页票按页顺序返回 2 条 URL，且两页都能取到 200 WebP
     res_multi = call_tool("global_search", principal, query="分页图片供应商", scopes=["invoices"])
     inv_multi = res_multi["invoices"][0]
     assert inv_multi["page_span"] == 2
@@ -750,7 +750,7 @@ def test_global_search_invoice_image_urls_single_multipage_and_base(
     for page_u in inv_multi["image_urls"]:
         r = client.get(page_u)
         assert r.status_code == 200, r.text
-        assert r.headers["content-type"] == "image/avif"
+        assert r.headers["content-type"] == "image/webp"
 
     # 3) 配置 MCP_REVIEW_BASE_URL（未配 PRINT_ASSET_BASE）时自动拼出完整 HTTPS URL
     monkeypatch.setattr(settings, "mcp_review_base_url", "https://acct.xins.live")

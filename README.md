@@ -128,7 +128,7 @@
 | Node.js | 22+ |
 | PostgreSQL | 16 |
 | Docker | 需要（本地跑数据库容器 `cwq-pg`） |
-| avifenc | 发票页图片编码器：Debian `libavif-bin`、macOS `brew install libavif`。**缺了 `scripts/preflight.py` 直接以退出码 5 拦下**（发票打印出不了图，别的功能照常） |
+| cwebp | 发票页图片编码器：Debian `webp`、macOS `brew install webp`。**缺了 `scripts/preflight.py` 直接以退出码 5 拦下**（发票打印出不了图，别的功能照常） |
 
 ### 拉起开发环境
 

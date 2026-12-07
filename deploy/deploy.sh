@@ -574,8 +574,8 @@ warn_db_migrated(){
     return 0
   fi
   if [[ $rc -eq 5 ]]; then
-    log "  ℹ️  库没问题；现网代码起不来是因为缺 avifenc（预检退出码 5）——"
-    log "     装 libavif-bin 之后重启就是安全的。"
+    log "  ℹ️  库没问题；现网代码起不来是因为缺 cwebp（预检退出码 5）——"
+    log "     装 webp 之后重启就是安全的。"
     return 0
   fi
   log "  ⚠️  库已经前进到新版本（${SCHEMA_REV:-<未知>}），而现网跑的仍是上一版（现网代码的预检退出码 ${rc}）"
@@ -1321,7 +1321,7 @@ if [[ "${CWQ_DEPLOY_DRILL_PREFLIGHT_FAIL:-0}" == "1" ]]; then
     fi
     die "演练拒绝执行：迁移前的预检没跑通（退出码 ${drill_rc}）。
    这不是「这一版带着新迁移」—— 是「迁移是不是空操作」这件事**没有被证实**
-   （4 = 数据库连不上，5 = 缺 avifenc，1 = 预检本身坏了，
+   （4 = 数据库连不上，5 = 缺 cwebp，1 = 预检本身坏了，
    见 backend/scripts/preflight.py）。
    演练要证明的前提既然验不了，就不允许它动库。
    **库一个字节都没动**，现网代码、产物与服务都没改。"
@@ -1435,7 +1435,7 @@ preflight_gate(){
   log "   预检的退出码是有含义的："
   log "     3 = schema 版本对不上 → 库没到这一版要求的 head（迁移没跑到位/打错了库）"
   log "     4 = 数据库连不上     → 查 postgresql.service / 网络 / 连接串"
-  log "     5 = 缺 avifenc       → 先 apt-get install -y libavif-bin 再发布"
+  log "     5 = 缺 cwebp         → 先 apt-get install -y webp 再发布"
   log "     1 = 其它（预检本身坏了，比如 migrations 目录没跟着代码走）"
   # **库已经前进了这件事必须在这里说清楚。** 接口上「发布没上线」是对的，
   # 但库**不是**没动的：这次发布唯一改了就回不去的东西就是它。

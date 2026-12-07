@@ -255,15 +255,15 @@ jobs:
             exit 1
           }
 
-      - name: 装发票页编码器（avifenc）
-        # 发票页是 300 DPI 灰度 → AVIF（``libavif-bin`` 里的 ``avifenc``）。
+      - name: 装发票页编码器（cwebp）
+        # 发票页是 300 DPI 灰度 → WebP（``webp`` 包里的 ``cwebp``）。
         # 打印/检索那批用例会**真的**渲染并编码一页，没有它整批必红 ——
         # 而且报错是「编码器调不起来」，不是断言失败，容易被误读成代码坏了。
-        # 顺手把版本打出来：AVIF 字节随 libavif/aom 版本变，日志里要留证据。
+        # 顺手把版本打出来：WebP 字节随 libwebp 版本变，日志里要留证据。
         run: |
           set -euo pipefail
-          sudo apt-get install -y --no-install-recommends libavif-bin
-          avifenc --version
+          sudo apt-get install -y --no-install-recommends webp
+          cwebp -version
 
       - name: 装锁定版本的依赖
         working-directory: backend

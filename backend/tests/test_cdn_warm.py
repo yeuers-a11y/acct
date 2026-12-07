@@ -58,7 +58,7 @@ def test_所有上传的发票页都预热(periods, make_voucher, db, book, stor
     assert keys[1].startswith(f"{warm_mod.INVOICE_PREFIX}/{linked.id}/1.")
     assert keys[2].startswith(f"{warm_mod.INVOICE_PREFIX}/{linked.id}/5.")
     # **键就是 URL 路径**（去掉开头的 /）—— CDN 拿路径当对象键取。
-    assert keys[0].endswith(".avif")
+    assert keys[0].endswith(".webp")
     assert "//" not in keys[0]
 
 
@@ -95,14 +95,14 @@ def test_只传桶里没有的那些(monkeypatch, periods, make_voucher, db, boo
                         lambda bucket, key, data, headers=None:
                         uploaded.append((key, data, headers or {})) or "etag")
     monkeypatch.setattr(warm_mod, "page_bytes",
-                        lambda path, index: (b"AVIF-" + str(index).encode(), 1, 1))
+                        lambda path, index: (b"WEBP-" + str(index).encode(), 1, 1))
 
     stats = warm_mod.warm(db)
 
     assert stats["missing"] == 1 and stats["uploaded"] == 1
     assert [key for key, _data, _h in uploaded] == [assets[1].key]
     headers = uploaded[0][2]
-    assert headers["Content-Type"] == "image/avif"
+    assert headers["Content-Type"] == "image/webp"
     # 内容寻址 ⇒ 真不可变，跟 nginx 那边同一套口径。
     assert headers["Cache-Control"] == warm_mod.IMMUTABLE_HEADERS["Cache-Control"]
 
@@ -149,24 +149,24 @@ def test_原件在摘要与渲染之间被替换就不传(monkeypatch, tmp_path)
     """
     path = tmp_path / "batch_1.pdf"
     path.write_bytes(b"old")
-    asset = warm_mod.PrintAsset(key="api/print/invoices/1/0.abc.avif",
+    asset = warm_mod.PrintAsset(key="api/print/invoices/1/0.abc.webp",
                                 page=(path, 0), stamp=warm_mod._stamp(path))
 
     path.write_bytes(b"new content")          # 重导入：同一路径换内容
-    monkeypatch.setattr(warm_mod, "page_bytes", lambda p, i: (b"avif", 1, 1))
+    monkeypatch.setattr(warm_mod, "page_bytes", lambda p, i: (b"webp", 1, 1))
 
     assert asset.read() is None
 
 
-def test_发票页的ContentType是avif而不是png():
-    """键本身以 ``.avif`` 结尾，Content-Type 必须照键走。
+def test_发票页的ContentType是webp而不是png():
+    """键本身以 ``.webp`` 结尾，Content-Type 必须照键走。
 
-    照 ``path`` 拼扩展名的那一版会得到 ``image/avif.png`` ⇒ mimetypes 猜成
+    照 ``path`` 拼扩展名的那一版会得到 ``image/webp.png`` ⇒ mimetypes 猜成
     ``image/png``；nginx 给这个前缀加了 ``nosniff``，浏览器拿到声明为 PNG 的
-    AVIF **不显示也不报错**，页面只是少张图。发票页没有 ``path``，正是这条。
+    WebP **不显示也不报错**，页面只是少张图。发票页没有 ``path``，正是这条。
     """
-    asset = warm_mod.PrintAsset(key=f"{warm_mod.INVOICE_PREFIX}/1/0.0123456789abcdef.avif")
-    assert asset.content_type() == "image/avif"
+    asset = warm_mod.PrintAsset(key=f"{warm_mod.INVOICE_PREFIX}/1/0.0123456789abcdef.webp")
+    assert asset.content_type() == "image/webp"
 
 
 def test_按批次预编码只取这一批(periods, make_voucher, db, book, store):
@@ -194,7 +194,7 @@ def _ready_oss(monkeypatch, put):
 
 
 def test_导入后整批编码上传不看凭证(monkeypatch, periods, db, book, store):
-    """上传的发票**哪怕一张凭证都没生成**，也要编成 AVIF 进 OSS。
+    """上传的发票**哪怕一张凭证都没生成**，也要编成 WebP 进 OSS。
 
     用户 2026-11-22 的硬要求；那一批的 ``voucher_id`` 此刻全是 None。
     """
@@ -202,14 +202,14 @@ def test_导入后整批编码上传不看凭证(monkeypatch, periods, db, book,
     uploaded: list[tuple[str, bytes, dict]] = []
     _ready_oss(monkeypatch, lambda bucket, key, data, headers=None:
                uploaded.append((key, data, headers or {})) or "etag")
-    monkeypatch.setattr(warm_mod, "page_bytes", lambda p, i: (b"AVIF-x", 1, 1))
+    monkeypatch.setattr(warm_mod, "page_bytes", lambda p, i: (b"WEBP-x", 1, 1))
 
     warm_mod.preencode_batch(batch.id)
 
     assert [key.rsplit("/", 1)[-1].split(".")[0] for key, _d, _h in uploaded] == [
         "0", "1", "5"]
-    assert all(key.endswith(".avif") for key, _d, _h in uploaded)
-    assert all(headers["Content-Type"] == "image/avif"
+    assert all(key.endswith(".webp") for key, _d, _h in uploaded)
+    assert all(headers["Content-Type"] == "image/webp"
                for _k, _d, headers in uploaded)
 
 
@@ -217,7 +217,7 @@ def test_预编码失败不动导入状态(monkeypatch, periods, db, book, store
     """上传炸了只记日志 —— 批次状态、异常都不该漏给导入那条路。"""
     batch = _batch(db, book, store, [(0, 1, None)])
     _ready_oss(monkeypatch, lambda *a, **kw: (_ for _ in ()).throw(OSError("桶没了")))
-    monkeypatch.setattr(warm_mod, "page_bytes", lambda p, i: (b"AVIF-x", 1, 1))
+    monkeypatch.setattr(warm_mod, "page_bytes", lambda p, i: (b"WEBP-x", 1, 1))
 
     warm_mod.preencode_batch(batch.id)          # 不抛
 

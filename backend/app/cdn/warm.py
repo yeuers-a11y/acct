@@ -3,7 +3,7 @@
 **为什么要有这个任务。** 打一次印要上百张发票页同时从 CDN 取（实测一个月份
 162 张）。第一次取的那批**每个都是冷回源**：CDN → OSS → 镜像回源到源站 →
 源站现渲染。OSS 的镜像回源**超时固定 10 秒**（控制台与 API 都改不了），
-而上百个请求一起涌进来时源站出网喂不动（AVIF 实测单张 75–105 KB，162 张约 14 MB）——
+而上百个请求一起涌进来时源站出网喂不动（WebP 单张约百 KB 级，162 张约十几 MB）——
 排在后面的请求超过 10 秒就被判成回源失败，前端于是卡在「发票原件还没加载完」，
 **整张打印出不来**。
 
@@ -86,14 +86,14 @@ class PrintAsset:
     def content_type(self) -> str:
         """按**对象键自己的扩展名**定 Content-Type。
 
-        **发票页必须走 ``self.key``**：键本身已经以 ``.avif`` 结尾，再拼一个
-        ``.png`` 会让整桶的 AVIF 都标成 ``image/png`` —— nginx 给这个前缀加了
-        ``nosniff``，浏览器拿到声明为 PNG 的 AVIF 直接不显示，页面只是
+        **发票页必须走 ``self.key``**：键本身已经以 ``.webp`` 结尾，再拼一个
+        ``.png`` 会让整桶的 WebP 都标成 ``image/png`` —— nginx 给这个前缀加了
+        ``nosniff``，浏览器拿到声明为 PNG 的 WebP 直接不显示，页面只是
         少张图、**不报错**。
         """
         name = self.path.name if self.path is not None else self.key
-        if name.endswith(".avif"):
-            return "image/avif"
+        if name.endswith(".webp"):
+            return "image/webp"
         guess, _ = mimetypes.guess_type(name)
         return guess or "application/octet-stream"
 
@@ -127,8 +127,8 @@ class PrintAsset:
 def image_assets(db: Session, batch_id: int | None = None) -> list[PrintAsset]:
     """**所有上传的发票页**，不看有没有配凭证。
 
-    口径是「上传过就是资源」（用户 2026-11-22：「所有上传的发票，哪怕没有生成
-    凭证，也要编译成 avif 上传到 oss，不需要省这么点资源」）。之前只算
+    口径是「上传过就是资源」（用户 2026-11-22 起要求所有上传的发票，哪怕没有生成
+    凭证，也要预编码上传到 oss；2026-12-07 起格式由 AVIF 改为 WebP）。之前只算
     ``voucher_id IS NOT NULL``，可那个字段是用户点「确认生成」时才写上去的 ——
     导入刚结束的批次照旧口径**一页都取不到**，首次打印全得冷回源。
 
@@ -175,7 +175,7 @@ def image_assets(db: Session, batch_id: int | None = None) -> list[PrintAsset]:
             continue
         for index in sorted(wanted):
             assets.append(PrintAsset(
-                key=f"{INVOICE_PREFIX}/{row_batch}/{index}.{digest}.avif",
+                key=f"{INVOICE_PREFIX}/{row_batch}/{index}.{digest}.webp",
                 page=(path, index),
                 stamp=stamp,
             ))

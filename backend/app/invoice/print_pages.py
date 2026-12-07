@@ -9,10 +9,10 @@
 在 Chrome 的打印预览里是**空的**（PDF 插件不参与页面打印）。所以那一页
 只能是图片。
 
-**为什么调 ``avifenc`` 子进程，而不是引 Pillow。** 运行环境里没有 Pillow、
-没有 numpy（``requirements.lock`` 里就没有这两个）；``avifenc`` 是 Debian
-``libavif-bin`` 包里那个命令行（591 KB，连带 aom），直接把灰度像素编成
-AVIF —— 不引 Python 依赖链，也不装 PHP/Imagick。
+**为什么调 ``cwebp`` 子进程，而不是引 Pillow。** 运行环境里没有 Pillow、
+没有 numpy（``requirements.lock`` 里就没有这两个）；``cwebp`` 是 Debian
+``webp`` 包里的命令行，直接从标准输入读取 PGM 灰度像素编成 WebP ——
+不引 Python 依赖链，也不装 PHP/Imagick；相比 AVIF 在各客户端兼容性更好。
 
 **为什么图片走独立 URL，而不是 base64 内联进打印页。** 2026-11-01 之前
 那张图是 ``data:image/png;base64,…`` 内联在打印页的 HTML 里 —— 17 张票
@@ -53,8 +53,8 @@ log = logging.getLogger("cwq.invoice.print")
 
 #: 一次打印最多带多少张发票页。
 #:
-#: **为什么要有这道闸**：一张发票页就是一次 300 DPI 渲染 + 一次 AVIF 编码
-#: （约 0.3 秒），一次几百张就是一两分钟的 CPU，那台机器还要同时记账。与 Excel 通道那道行数闸是同一件事：一次打印的量
+#: **为什么要有这道闸**：一张发票页就是一次 300 DPI 渲染 + 一次 WebP 编码
+#: （约 0.15 秒），一次几百张就是几十秒的 CPU，那台机器还要同时记账。与 Excel 通道那道行数闸是同一件事：一次打印的量
 #: 必须有上限，超了就明说，不静默截断（见 ``api/printing.py`` 里用它的地方）。
 MAX_INVOICE_PAGES = 200
 
@@ -63,22 +63,12 @@ MAX_INVOICE_PAGES = 200
 #: **300 DPI 是 2026-11-01 从 150 提上来的**（用户：「150 DPI 我感觉还差点意思」），
 #: 同一天还改成灰度渲染（用户：「打印发票不需要颜色」）。
 #:
-#: **2026-11-22 起编码换成 AVIF（q70 / speed 6）**。真实生产发票页实测：
+#: **2026-12-07 起编码从 AVIF 换成 WebP（q70 / method 4）**（AVIF 在部分客户端
+#: 不兼容；WebP 兼容度高，单页编码更快、内存更低）。这些图仍在**导入时预编码并进 OSS**
+#: （见 ``app/cdn/warm.py::preencode_batch``），请求路径的按需编码只当兜底。
 #:
-#: ======  =============  ============  ========  =============
-#:  页面      PNG           AVIF q70 s6   相对 PNG   编码耗时(本机)
-#: ======  =============  ============  ========  =============
-#:  半页票   152–173 KB     92–105 KB     55–62%    约 0.3 秒
-#:  整页票   122–159 KB     75–96 KB        61%    约 0.3 秒
-#: ======  =============  ============  ========  =============
-#:
-#: 省的是约 39% 的字节，换来的是**编码从 23 ms 变成约 0.3 秒**（本机；
-#: 生产 CPU 约慢 2 倍）。所以这些图必须**在导入时预编码并进 OSS**
-#: （见 ``app/cdn/warm.py::preencode_batch``），请求路径的按需编码只当兜底 ——
-#: 一页 0.3 秒乘以上百页，会撞上 OSS 镜像回源那个固定 10 秒超时。
-#:
-#: **清晰度不参与这个取舍**：分辨率仍是 300 DPI、仍是单通道灰度；AVIF 是有损的，
-#: 但 q70 下笔画、印章、二维码与原件肉眼无差（二维码解出来的字符串逐字相同）。
+#: **清晰度不参与这个取舍**：分辨率仍是 300 DPI、仍是单通道灰度；WebP q70 下
+#: 笔画、印章、二维码与原件清晰可辨。
 PAGE_DPI = 300
 _PAGE_SCALE = PAGE_DPI / 72
 _CACHE_LIMIT = 32 * 1024 * 1024
@@ -87,24 +77,21 @@ _cache_bytes = 0
 # 本打印路径串行调用 PDFium，同时保护有容量上限的缓存。
 _render_lock = RLock()
 
-#: AVIF 编码参数。**改动任何一项都必须让 URL 变**（见 ``_RENDER_SEED``）：
-#: 同一页换 ``-j`` 或 ``-s`` 编出来的字节都不一样。
-AVIF_QUALITY = 70
-AVIF_SPEED = 6
-#: 编码线程数固定 1。avifenc 的峰值内存按**页像素**线性涨（半页票约
-#: 100 MB，A4 整页约 190 MB），多线程只省十几毫秒，不值得为它多占内存。
-AVIF_JOBS = 1
-#: 单页编码硬超时（秒）。正常 0.3–0.6 秒；卡住不能把进程级渲染锁永久占住。
+#: WebP 编码参数。**改动任何一项都必须让 URL 变**（见 ``_RENDER_SEED``）：
+#: 同一页换 ``-q`` 或 ``-m`` 编出来的字节都不一样。不加 ``-mt``，默认单线程。
+WEBP_QUALITY = 70
+WEBP_METHOD = 4
+#: 单页编码硬超时（秒）。正常 0.1–0.3 秒；卡住不能把进程级渲染锁永久占住。
 ENCODE_TIMEOUT = 60
 
-_AVIFENC = shutil.which("avifenc") or "avifenc"
+_CWEBP = shutil.which("cwebp") or "cwebp"
 #: 跨 worker 的编码槽。``PrivateTmp=true`` 的 /tmp 是这个 unit 共享的，
 #: 4 个 worker 看到同一个文件。
-_ENCODE_SLOT = Path(tempfile.gettempdir()) / "cwq-avif-encode.lock"
+_ENCODE_SLOT = Path(tempfile.gettempdir()) / "cwq-webp-encode.lock"
 
 
 class EncoderUnavailable(RuntimeError):
-    """avifenc 不可用（没装 / 调用失败 / 输出不是 AVIF）。
+    """cwebp 不可用（没装 / 调用失败 / 输出不是 WebP）。
 
     **不能并进 ``ValueError``**：端点把 ``ValueError`` 当「这页渲染不出来」
     回 404，而编码器坏掉是服务端故障 —— 必须走 500 + ``no-store`` 并在日志里喊。
@@ -113,14 +100,13 @@ class EncoderUnavailable(RuntimeError):
 
 @lru_cache(maxsize=1)
 def encoder_version() -> str:
-    """``avifenc --version`` 的第一行（含 aom 的版本）。取不到返回 ``"missing"``。
+    """``cwebp -version`` 的第一行。取不到返回 ``"missing"``。
 
-    **aom 的版本也决定输出字节**，只拌 libavif 的版本不够。升级
-    libavif/libaom 之后要重启服务：种子是进程启动时算的，新二进制会往
-    旧 URL 下编出新字节，而 URL 带着 immutable 缓存一年。
+    **libwebp 的版本决定输出字节**。升级 webp 之后要重启服务：种子是进程启动时
+    算的，新二进制会往旧 URL 下编出新字节，而 URL 带着 immutable 缓存一年。
     """
     try:
-        proc = subprocess.run([_AVIFENC, "--version"], capture_output=True,
+        proc = subprocess.run([_CWEBP, "-version"], capture_output=True,
                               text=True, timeout=10)
     except OSError:
         return "missing"
@@ -133,8 +119,7 @@ def _encode_slot():
     """全程同一时刻只编一页（跨进程）。
 
     **``_render_lock`` 只管得住本进程**：4 个 worker 各编一页就是 4 个
-    avifenc 子进程，叠加在 920 MB 的基线上会越过 cgroup 的 ``MemoryHigh``，
-    再往上是 ``MemoryMax`` 的整单元 OOM —— 记账接口会一起被杀。
+    cwebp 子进程同时抢 CPU 与内存，串行化避免叠加在 920 MB 基线上顶到 cgroup 上限。
 
     flock 跟着文件描述符走：进程被杀内核自动放锁，不会留死锁。
     """
@@ -161,15 +146,16 @@ _digest_lock = RLock()
 #: 否则边缘会把旧参数渲染的图按 immutable 缓存一年，**而且不报错**。
 #:
 #: 2 = 2026-11-22 从手写 PNG 换成 avifenc（AVIF）。
-RENDER_VERSION = 2
+#: 3 = 2026-12-07 从 avifenc（AVIF）换成 cwebp（WebP），解决客户端兼容性问题。
+RENDER_VERSION = 3
 
 #: 摘要里拌进去的「渲染口径」：DPI、版本号、渲染库版本，以及**编码器的完整版本
-#: 与全部编码参数**。后两项不能省：升级 PDFium / libavif / aom，或者改
-#: ``-q``/``-s``/``-j``，都会改变输出字节而编码「看起来没动」——
+#: 与全部编码参数**。后两项不能省：升级 PDFium / libwebp，或者改
+#: ``-q``/``-m``，都会改变输出字节而编码「看起来没动」——
 #: 没人会想起来去 +1，URL 不变，边缘就把旧图按 immutable 钉一年。
 _RENDER_SEED = (
     f"{PAGE_DPI}:{RENDER_VERSION}:{pdfium.PDFIUM_INFO.version}:"
-    f"{encoder_version()}:{AVIF_QUALITY}:{AVIF_SPEED}:{AVIF_JOBS}")
+    f"{encoder_version()}:{WEBP_QUALITY}:{WEBP_METHOD}")
 
 #: 发票页图片的 URL 前缀。
 #:
@@ -207,63 +193,45 @@ class InvoicePrintPage:
     full_page: bool
 
 
-def _avif_bytes(width: int, height: int, rows: list[bytes]) -> bytes:
-    """把**灰度**行编成 AVIF（``Cmono`` y4m 从标准输入喂给 avifenc）。
+def _webp_bytes(width: int, height: int, rows: list[bytes]) -> bytes:
+    """把**灰度**行编成 WebP（二进制 PGM ``P5`` 从标准输入喂给 cwebp）。
 
-    **为什么走 y4m 而不是先编 PNG**：灰度位图本来就在手里，y4m 只是
-    一行文本头 + 原始像素；先编 PNG 等于多压一遍 zlib、再让 avifenc 解回来。
+    **为什么走 PGM 而不是先编 PNG**：灰度位图本来就在手里，PGM 只是
+    三行文本头 + 原始 0–255 像素；先编 PNG 等于多压一遍 zlib、再让 cwebp 解回来。
 
-    **``XCOLORRANGE=FULL`` 不能省**：源像素是 0–255 全范围，不带它
-    avifenc 会写成 Limited range（16–235），解码端可能按 Limited 拉伸对比度 ——
-    白底和细笔画会一起变。
-
-    **输出落临时文件而不是 ``/dev/stdout``**：AVIF 容器的 mdat 偏移要回填，
-    输出路径必须是可写的真实文件。临时文件在 /tmp（unit 的 ``PrivateTmp``
-    可写，代码目录在 ``ProtectSystem=strict`` 下是只读的），每次用唯一名字，
-    用完就删 —— 固定的临时路径会让 4 个 worker 互相踩。
+    **直接走标准输入/输出（``-o - -- -``）**：不落临时文件，不依赖临时目录空间，
+    也不会让多个 worker 踩到同一个临时路径。
     """
-    y4m = (f"YUV4MPEG2 W{width} H{height} F25:1 Ip A1:1 Cmono XCOLORRANGE=FULL\n"
-           f"FRAME\n").encode() + b"".join(rows)
-    handle, out_path = tempfile.mkstemp(suffix=".avif")
-    os.close(handle)
-    try:
-        with _encode_slot():
-            try:
-                proc = subprocess.run(
-                    # **不写 ``--input-format y4m``**：Debian trixie 的
-                    # libavif 1.2.1（aom 3.12）没有这个选项，写了直接
-                    # ``unrecognized option`` 退出 1；``--stdin`` 本身就只收
-                    # y4m，两版都认。
-                    [_AVIFENC, "--stdin", "-c", "aom",
-                     "-q", str(AVIF_QUALITY), "-s", str(AVIF_SPEED),
-                     "-j", str(AVIF_JOBS), out_path],
-                    input=y4m, capture_output=True, timeout=ENCODE_TIMEOUT)
-            except OSError as exc:
-                raise EncoderUnavailable(f"avifenc 调不起来：{exc}") from exc
-            except subprocess.TimeoutExpired as exc:
-                raise EncoderUnavailable(
-                    f"avifenc 超过 {ENCODE_TIMEOUT} 秒没有结束") from exc
-        if proc.returncode != 0:
+    pgm = f"P5\n{width} {height}\n255\n".encode() + b"".join(rows)
+    with _encode_slot():
+        try:
+            proc = subprocess.run(
+                [_CWEBP, "-quiet", "-q", str(WEBP_QUALITY),
+                 "-m", str(WEBP_METHOD), "-o", "-", "--", "-"],
+                input=pgm, capture_output=True, timeout=ENCODE_TIMEOUT)
+        except OSError as exc:
+            raise EncoderUnavailable(f"cwebp 调不起来：{exc}") from exc
+        except subprocess.TimeoutExpired as exc:
             raise EncoderUnavailable(
-                f"avifenc 退出码 {proc.returncode}："
-                f"{proc.stderr.decode('utf-8', 'replace')[:300]}")
-        data = Path(out_path).read_bytes()
-    finally:
-        Path(out_path).unlink(missing_ok=True)
-    # **返回码 0 不等于写了新文件**：avifenc 失败时可能把上一次的输出留在原地。
-    if len(data) < 12 or data[4:12] != b"ftypavif":
-        raise EncoderUnavailable(f"avifenc 输出不是 AVIF（{len(data)} 字节）")
+                f"cwebp 超过 {ENCODE_TIMEOUT} 秒没有结束") from exc
+    if proc.returncode != 0:
+        raise EncoderUnavailable(
+            f"cwebp 退出码 {proc.returncode}："
+            f"{proc.stderr.decode('utf-8', 'replace')[:300]}")
+    data = proc.stdout
+    if len(data) < 12 or data[:4] != b"RIFF" or data[8:12] != b"WEBP":
+        raise EncoderUnavailable(f"cwebp 输出不是 WebP（{len(data)} 字节）")
     return data
 
 
-def _render_page_avif(document: pdfium.PdfDocument, page_index: int) -> tuple[bytes, int, int]:
-    """把 PDF 的第 ``page_index`` 页（0 起）渲染成 AVIF 字节，返回 (数据, 宽, 高)。
+def _render_page_webp(document: pdfium.PdfDocument, page_index: int) -> tuple[bytes, int, int]:
+    """把 PDF 的第 ``page_index`` 页（0 起）渲染成 WebP 字节，返回 (数据, 宽, 高)。
 
     **灰度渲染**（``grayscale=True``，2026-11-01）：PDFium 直接输出 8 位灰度位图，
     缓冲区只有 RGB 的 1/3，要编码的字节也少 2/3。
 
     让 PDFium 直接输出像素，避免再在 Python 层复制、交换每行通道；
-    y4m 的每一行必须是**紧凑**的（PDFium 的 stride 会补齐到 4 字节）。
+    PGM 的每一行必须是**紧凑**的（PDFium 的 stride 会补齐到 4 字节）。
     """
     page = document[page_index]
     try:
@@ -278,14 +246,14 @@ def _render_page_avif(document: pdfium.PdfDocument, page_index: int) -> tuple[by
         page.close()
     if channels != 1:
         # 灰度位图必须只有 1 个通道 —— 通道数变了，下面的切行就切错了，
-        # 而 y4m 头会写成「单通道」但数据是彩色的（浏览器会显示成错颜色）。
+        # 而 PGM 头会写成「单通道」但数据是彩色的（浏览器会显示成错画面）。
         raise ValueError(f"发票页渲染不是灰度（通道数 {channels}）")
     rows = [raw[y * stride:y * stride + width * channels] for y in range(height)]
-    return _avif_bytes(width, height, rows), width, height
+    return _webp_bytes(width, height, rows), width, height
 
 
 def _store_page(key: tuple, rendered: tuple[bytes, int, int]) -> None:
-    """把一页 AVIF 记进 LRU（单页超过上限就不缓存）。调用方持 ``_render_lock``。"""
+    """把一页 WebP 记进 LRU（单页超过上限就不缓存）。调用方持 ``_render_lock``。"""
     global _cache_bytes
     size = len(rendered[0])
     if size > _CACHE_LIMIT:
@@ -348,7 +316,7 @@ def page_url(batch_id: int, page_index: int, digest: str) -> str:
     ``img-src``）：打印页的 CSP 是 ``default-src 'none'``，漏了就是一片裂图。
     """
     return (f"{settings.print_asset_base}"
-            f"{INVOICE_IMAGE_URL_PREFIX}/{int(batch_id)}/{int(page_index)}.{digest}.avif")
+            f"{INVOICE_IMAGE_URL_PREFIX}/{int(batch_id)}/{int(page_index)}.{digest}.webp")
 
 
 def _cache_key(path: Path, page_index: int) -> tuple:
@@ -357,7 +325,7 @@ def _cache_key(path: Path, page_index: int) -> tuple:
 
 
 def page_bytes(path: Path, page_index: int) -> tuple[bytes, int, int]:
-    """一页发票的 AVIF 字节与它的像素尺寸。
+    """一页发票的 WebP 字节与它的像素尺寸。
 
     走的是与打印那条**同一套**渲染与缓存（``PAGE_DPI``、灰度、进程内 LRU）——
     两处各渲染一遍，同一张票在屏幕上和在纸上就不是同一副样子了。
@@ -372,7 +340,7 @@ def page_bytes(path: Path, page_index: int) -> tuple[bytes, int, int]:
             _cache.move_to_end(key)
             return hit
         with pdfium.PdfDocument(str(path)) as document:
-            rendered = _render_page_avif(document, page_index)
+            rendered = _render_page_webp(document, page_index)
         # **缓存键一律用打开之前那次 stat，渲染完再看一眼原件。**
         # 批次原件是原地换的（重新导入 / 重新解析都写同一个 ``batch_{id}.pdf``）：
         # 打开了一个被换掉的旧文件、再按新文件的 stat 记账，就会把**旧票**记到
@@ -426,7 +394,7 @@ def original_pages(db: Session, book_id: int, record_id: int) -> list[dict]:
     发票在批次原件里占哪几页是**已知**的：``page_index`` 是它在合并 PDF 里的
     起始页，``payload.page_span`` 是它占几页（分页票 >1）。
 
-    渲染这条路与打印那条是同一套（``PAGE_DPI``、AVIF）—— 两处各渲染一遍，
+    渲染这条路与打印那条是同一套（``PAGE_DPI``、WebP）—— 两处各渲染一遍，
     同一张票在屏幕上和在纸上就不是同一副样子了。
 
     **2026-11-01：返回的不再是 data URI，而是独立 URL。**

@@ -8,7 +8,7 @@
 
 盯的是四件事：
 
-1. **拿到图**：URL 对得上 → 200 + ``image/avif`` + 可缓存的头；
+1. **拿到图**：URL 对得上 → 200 + ``image/webp`` + 可缓存的头；
 2. **URL 对不上就 404**：不发「摘要随便给、内容永远是当前这份」的响应 ——
    那样「同一个 URL 的字节永远不变」的前提就失效了；
 3. **错误不可缓存**：404 被边缘缓存住 = 那张图补上来之前一直取不到，
@@ -84,7 +84,7 @@ def _url_for(batch, page_index: int) -> str:
 
 
 def test_能取到图片且带可缓存的头(client, db, book, store):
-    """200 + ``image/avif`` + ``public, max-age=31536000, immutable``。
+    """200 + ``image/webp`` + ``public, max-age=31536000, immutable``。
 
     **必须有可缓存的头**：边缘缓存靠它决定「这条要不要存」。
     没有它 = 图片流量每次都回源 = 这次改造白做（而且不报错）。
@@ -94,9 +94,9 @@ def test_能取到图片且带可缓存的头(client, db, book, store):
 
     r = client.get(url)
     assert r.status_code == 200, r.text
-    assert r.headers["content-type"] == "image/avif"
+    assert r.headers["content-type"] == "image/webp"
     assert r.headers["cache-control"] == "public, max-age=31536000, immutable"
-    assert r.content[4:12] == b"ftypavif"
+    assert r.content[:4] == b"RIFF" and r.content[8:12] == b"WEBP"
 
 
 def test_不需要鉴权(client, db, book, store):
@@ -119,7 +119,7 @@ def test_摘要对不上就404且不可缓存(client, db, book, store):
     """
     batch = _batch(db, book, store)
     url = _url_for(batch, 0)
-    wrong = url[:-len(".avif")] + "0" * 16 + ".avif"
+    wrong = url[:-len(".webp")] + "0" * 16 + ".webp"
     if wrong == url:                       # 极小概率撞上同一个摘要
         pytest.skip("摘要碰巧相同")
 
@@ -132,12 +132,12 @@ def test_摘要对不上就404且不可缓存(client, db, book, store):
 def test_批次不存在或页码越界都404且不可缓存(client, db, book, store):
     batch = _batch(db, book, store)
 
-    missing = client.get("/api/print/invoices/999999/0.0123456789abcdef.avif")
+    missing = client.get("/api/print/invoices/999999/0.0123456789abcdef.webp")
     assert missing.status_code == 404
     assert missing.headers["cache-control"] == "no-store"
 
     out_of_range = client.get(
-        f"/api/print/invoices/{batch.id}/99.0123456789abcdef.avif")
+        f"/api/print/invoices/{batch.id}/99.0123456789abcdef.webp")
     assert out_of_range.status_code == 404
     assert out_of_range.headers["cache-control"] == "no-store"
 
@@ -145,8 +145,8 @@ def test_批次不存在或页码越界都404且不可缓存(client, db, book, s
 def test_文件名形状不对就404(client, db, book, store):
     """**白名单而不是「过滤非法字符」**：形状不对的根本进不来。"""
     batch = _batch(db, book, store)
-    for name in ("0.avif", "0.abc.avif", "0.0123456789abcdef.png",
-                 "0.0123456789abcdef.svg", "..%2Fetc.png"):
+    for name in ("0.webp", "0.abc.webp", "0.0123456789abcdef.avif",
+                 "0.0123456789abcdef.png", "0.0123456789abcdef.svg", "..%2Fetc.png"):
         r = client.get(f"/api/print/invoices/{batch.id}/{name}")
         assert r.status_code == 404, (name, r.text)
         assert r.headers["cache-control"] == "no-store"
@@ -184,7 +184,7 @@ def test_摘要取原件PDF字节(client, db, book, store):
     batch = _batch(db, book, store)
     url = _url_for(batch, 0)
     path = storage.path_for(batch.file_path)
-    assert f".{print_pages.file_digest(path)}.avif" in url
+    assert f".{print_pages.file_digest(path)}.webp" in url
 
     r = client.get(url)
     assert r.status_code == 200
@@ -260,7 +260,7 @@ def test_打印页里的图片URL就是这个端点(client, auth, book, periods,
         assert src.startswith("/api/print/invoices/")
         image = client.get(src)
         assert image.status_code == 200, (src, image.text)
-        assert image.headers["content-type"] == "image/avif"
+        assert image.headers["content-type"] == "image/webp"
 
 
 def test_同一批次的上百张图只查一次库(client, db, book, store, monkeypatch):
@@ -320,7 +320,7 @@ def test_换渲染版本就换URL(client, db, book, store, monkeypatch):
     after = print_pages.file_digest(path)
 
     assert after != before, "换了渲染版本 URL 却没变 —— 边缘会一年发旧图"
-    assert f".{after}.avif" in _url_for(batch, 0)
+    assert f".{after}.webp" in _url_for(batch, 0)
 
 
 def test_渲染期间原件被换掉就404_不发旧图(client, db, book, store, monkeypatch):

@@ -15,7 +15,7 @@ Authorization），那张 ``<img>`` 是**裸请求**，不带 Authorization —�
 
 **这是一个已知且被明确接受的风险**（用户 2026-11-01：「不用考虑授权」）：
 知道 URL 的人就能拿到那张发票原件图。URL 形如
-``/api/print/invoices/{批次}/{页码}.{摘要}.avif``。
+``/api/print/invoices/{批次}/{页码}.{摘要}.webp``。
 将来若要收口，成本很低：给每批次的 URL 加一段随机 salt（存 ``invoice_batch``
 或由它派生）即可 —— **边缘命中率不变**（同一张票所有用户共享同一个 URL），
 只是 URL 不可枚举，而且**不需要动 CDN 规则**。
@@ -92,12 +92,12 @@ def _stamp(path):
         return None
     return (str(path.resolve()), stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size)
 
-#: 文件名段的唯一合法形状：``{页码}.{内容摘要}.avif``。
+#: 文件名段的唯一合法形状：``{页码}.{内容摘要}.webp``。
 #:
 #: **白名单而不是「过滤非法字符」** —— 与打印字体那条同一个做法
 #: （见 ``app/api/print_assets.py``）：形状不对的根本进不来，
 #: 页码与摘要都不会被拿去拼路径。
-_INVOICE_PAGE_RE = re.compile(rf"^(\d+)\.([0-9a-f]{{{DIGEST_LEN}}})\.avif$")
+_INVOICE_PAGE_RE = re.compile(rf"^(\d+)\.([0-9a-f]{{{DIGEST_LEN}}})\.webp$")
 
 #: 图片的缓存头。
 #:
@@ -126,7 +126,7 @@ def _not_found():
 
 @router.get("/invoices/{batch_id}/{name:path}")
 def print_invoice_page(batch_id: int, name: str, db: Session = Depends(get_db)):
-    """取一页发票原件的 AVIF。
+    """取一页发票原件的 WebP。
 
     **URL 里的摘要要核对**：请求里的摘要与原件 PDF 现在的内容对不上 → 404。
     照抄打印字体那条的思路（``_version_ok``）：不发「摘要随便给、
@@ -153,7 +153,7 @@ def print_invoice_page(batch_id: int, name: str, db: Session = Depends(get_db)):
     file_path = _batch_file_path(db, batch_id)
     # **渲染之前就把连接还回去**（2026-11-12）。
     #
-    # 渲染是 300 DPI 栅格化 + AVIF 编码，**几百毫秒起步**（跨进程还限 1 路），而且
+    # 渲染是 300 DPI 栅格化 + WebP 编码，**百毫秒起步**（跨进程还限 1 路），而且
     # ``print_pages._render_lock`` 是**进程级**的 —— 一个进程同时只渲染一页，
     # 排队的请求攥着连接干等。
     #
@@ -189,4 +189,4 @@ def print_invoice_page(batch_id: int, name: str, db: Session = Depends(get_db)):
         return JSONResponse(status_code=500, content={"detail": "发票页无法读取"},
                             headers=dict(_NO_STORE))
 
-    return Response(content=data, media_type="image/avif", headers=dict(_CACHE))
+    return Response(content=data, media_type="image/webp", headers=dict(_CACHE))

@@ -245,7 +245,7 @@ def test_生成打印页不栅格化发票图(client, auth, book, periods, make_
     def boom(*args, **kwargs):
         raise AssertionError("生成打印页时栅格化了发票图 —— 预览又要几秒钟")
 
-    monkeypatch.setattr(print_pages, "_render_page_avif", boom)
+    monkeypatch.setattr(print_pages, "_render_page_webp", boom)
     html = _print(client, auth, book, periods[1].id,
                   template_id=_template(client, auth, book), print_invoices="true")
     assert "/api/print/invoices/" in html
@@ -266,7 +266,7 @@ def test_打印页放图片URL而不是内联base64(client, auth, book, periods,
 
 
 def test_发票页是单通道灰度且保持300DPI(db, book, store, monkeypatch):
-    """**灰度 + 300 DPI**（2026-11-01 的决定，2026-11-22 换成 AVIF 后不变）。
+    """**灰度 + 300 DPI**（2026-11-01 的决定，2026-12-07 换成 WebP 后不变）。
 
     盯两件事，缺一不可：
 
@@ -275,8 +275,8 @@ def test_发票页是单通道灰度且保持300DPI(db, book, store, monkeypatch
        只盯着「变小了」会漏掉「小到看不清了」这种更糟的改法。
     2. **不许悄悄回到真彩** —— 真彩每行是 3 倍字节，编码也慢一截。
 
-    AVIF 没有 PNG 的 IHDR 可查，所以这条拦在编码入口上；产物本身是不是
-    AVIF 由 ``test_发票页编码出来是AVIF`` 盯。
+    WebP 没有 PNG 的 IHDR 可查，所以这条拦在编码入口上；产物本身是不是
+    WebP 由 ``test_发票页编码出来是WebP`` 盯。
     """
     import math
 
@@ -287,14 +287,14 @@ def test_发票页是单通道灰度且保持300DPI(db, book, store, monkeypatch
 
     def record(width, height, rows):
         seen.update(width=width, height=height, row_len=len(rows[0]))
-        return b"\x00\x00\x00\x18ftypavif" + b"\x00" * 16
+        return b"RIFF\x10\x00\x00\x00WEBP" + b"\x00" * 16
 
-    monkeypatch.setattr(print_pages, "_avif_bytes", record)
+    monkeypatch.setattr(print_pages, "_webp_bytes", record)
     path = store / "batch_1.pdf"
     store.mkdir(parents=True, exist_ok=True)
     _test_pdf(path, [(210, 140)])
     raw, width, height = page_bytes(path, 0)
-    assert raw[4:12] == b"ftypavif", "原件要给的是 AVIF"
+    assert raw[:4] == b"RIFF" and raw[8:12] == b"WEBP", "原件要给的是 WebP"
     assert seen["row_len"] == seen["width"], "每行应当是紧凑的单通道（灰度）像素"
     assert (seen["width"], seen["height"]) == (width, height)
     # 210 mm 宽的票，300 DPI 下应当是 210/25.4*300 ≈ 2480 px
@@ -303,15 +303,15 @@ def test_发票页是单通道灰度且保持300DPI(db, book, store, monkeypatch
     assert seen["height"] == math.ceil(140 / 25.4 * 72 * PAGE_DPI / 72), (seen["height"], PAGE_DPI)
 
 
-def test_发票页编码出来是AVIF(store):
-    """真的调一次 avifenc：产物必须是 AVIF 容器。"""
+def test_发票页编码出来是WebP(store):
+    """真的调一次 cwebp：产物必须是 WebP 容器。"""
     from app.invoice.print_pages import page_bytes
 
-    path = store / "batch_avif.pdf"
+    path = store / "batch_webp.pdf"
     store.mkdir(parents=True, exist_ok=True)
     _test_pdf(path, [(210, 140)])
     raw, _width, _height = page_bytes(path, 0)
-    assert raw[4:12] == b"ftypavif"
+    assert raw[:4] == b"RIFF" and raw[8:12] == b"WEBP"
 
 
 def test_凭证与发票统一配对而不预留空格(client, auth, book, periods,
@@ -415,7 +415,7 @@ def test_同一批次只打开一次原件且不栅格化(tmp_path, monkeypatch)
     _test_pdf(path, ((210, 140), (210, 160)))
     monkeypatch.setattr(settings, "invoice_storage_dir", str(tmp_path))
     opens, renders = [], []
-    real_open, real_render = p.pdfium.PdfDocument, p._render_page_avif
+    real_open, real_render = p.pdfium.PdfDocument, p._render_page_webp
 
     def opened(*args, **kwargs):
         opens.append(args[0])
@@ -426,7 +426,7 @@ def test_同一批次只打开一次原件且不栅格化(tmp_path, monkeypatch)
         return real_render(*args)
 
     monkeypatch.setattr(p.pdfium, "PdfDocument", opened)
-    monkeypatch.setattr(p, "_render_page_avif", rendered)
+    monkeypatch.setattr(p, "_render_page_webp", rendered)
     refs = {n + 1: [p.InvoicePage(n + 1, 1, path.name, n, 1)] for n in range(2)}
     first = p.invoice_pages_html(refs)
     assert len(opens) == 1
@@ -481,16 +481,16 @@ def test_渲染期间原件被换掉时不把旧图记进缓存(tmp_path, monkey
     _test_pdf(path, ((210, 140),), "before")
     monkeypatch.setattr(p, "_cache", OrderedDict())
     monkeypatch.setattr(p, "_cache_bytes", 0)
-    real = p._render_page_avif
+    real = p._render_page_webp
 
     def render_then_replace(document, page_index):
         rendered = real(document, page_index)
         _test_pdf(path, ((210, 140),), "after")   # 渲染完、记账前把原件换掉
         return rendered
 
-    monkeypatch.setattr(p, "_render_page_avif", render_then_replace)
+    monkeypatch.setattr(p, "_render_page_webp", render_then_replace)
     data, _width, _height = p.page_bytes(path, 0)
-    assert data[4:12] == b"ftypavif"
+    assert data[:4] == b"RIFF" and data[8:12] == b"WEBP"
     assert not p._cache, "原件换了，还把这一份记进了新文件的缓存键"
 
 

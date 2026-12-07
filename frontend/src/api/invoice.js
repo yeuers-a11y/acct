@@ -94,7 +94,7 @@ export const searchRecords = (bookId, params) =>
 /**
  * 这张发票的**原件**（它在那份批次 PDF 里的那几页，渲染成图片）。
  *
- * **不进查询缓存**：返回的是一组图片 URL（AVIF，2026-11-22 前是 PNG data URI），
+ * **不进查询缓存**：返回的是一组图片 URL（WebP，2026-12-07 前为 AVIF，2026-11-22 前是 PNG data URI），
  * 缓存 JSON 换来的只是「同一张票再看一次不用重新要一遍」—— 而那个请求很轻。
  */
 export const getOriginal = (bookId, recordId) =>

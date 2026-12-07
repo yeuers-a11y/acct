@@ -43,9 +43,9 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /app
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        libpq5 tzdata libavif-bin \
+        libpq5 tzdata webp \
     && rm -rf /var/lib/apt/lists/* \
-    && avifenc --version
+    && cwebp -version
 
 # 装**锁文件**，不是 requirements.txt。
 # requirements.txt 全是「>=」，用它装镜像的话，构建结果取决于构建那天 PyPI 上
