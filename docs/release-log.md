@@ -12,6 +12,35 @@
 
 ---
 
+## 2026-12-07 · 本地（MCP 返回体外部评审优化与全工具契约打磨）`bb2223b`
+
+**上的是什么**：**本轮仅本地提交，尚未发布到生产机**，生产机版本仍是 `857b58e96b5c`。
+本轮 HEAD = `bb2223b`（5 个文件，+1186 / −166）：
+
+- `global_search.vouchers[].subjects` 结构化为 `[{sc, sn}]` 并省略零值 `hit_dr`/`hit_cr`，未展示的多级路径去重汇总至顶层 `subject_paths`；
+- `query_ledger_detail.rows[].cp` 结构化为 `[{sc, sn?}]`（同码首现带名称、后续仅给 `sc`）并提取路径至 `subject_paths`；`search_vouchers.entries[]` 与 `cp_totals[]` 剥离行内 `sp` 统一提升至 `subject_paths`；
+- 对齐 `list_books` 及全站 20 处 `notes` 字段名与实际紧凑 JSON 键名；
+- 全站字段命名统一：期间用 `period.{from,to,current}`、日期用 `date_from`/`date_to`，科目对象统一 `sc`/`sn`/`sp`，账套引用统一 `book.{id,name}`，`next[]` 参数统一用 `arguments`；
+- 增强 `batch_query`：容忍 `args` 别名与客户端工具名前缀剥离（仍严拦写工具），补齐紧凑模式默认 `page_size=20` 分层策略；
+- 补全 `get_fund_line` / `get_shared_card_links` / `render_report` / `read_artifact` / `get_report_design` / `fund_sources` 路由与紧凑渲染缺陷，`ledger_balance(group_by_period=true)` 复用 `rows` 去重 `period_rows`，超 60 期区间报错自动生成两段可执行 `next[]`；同步更新 `INSTRUCTIONS` 与 `cwq://guide/caliber`。
+
+### 闸门
+
+| 闸门 | 结果 | 说明 |
+| --- | --- | --- |
+| 全量 MCP 后端套件 `tests/test_mcp*.py` + `tests/test_reviewfix_mcp_limits.py` | **833 passed / 0 failed** | `PLUGIN_ENABLED=false MCP_REPORT_WRITES_ENABLED=false`，`-o addopts="" -n 2`，含 `test_mcp_compact.py` 新增 6 组回归用例（19 passed） |
+| 本地开发库 20 工具只读契约审计 | **0 违例** | 20 项真实查询总字节由 221,943 B 降至 114,756 B（−48.3%）；170 行复合凭证 −46.8%；`INSTRUCTIONS` = 6,660 B |
+| `tools/check-release-log.py` / `check-forbidden.py` / `check-doc-orphans.py` / `check-workflow-pins.py` / `test_gates.py` | **通过** | 4 项脚本闸门全过，`test_gates.py` 10 passed |
+
+**没跑的闸门**：未跑非 MCP 全量后端 pytest、未跑前端单测与构建、未发布生产机、未推送远端。
+
+### 已知问题 / 待办
+
+1. **待按需推送与发布生产**：`bb2223b` 及本条流水提交在本地 `master`。
+2. **主工作区遗留未跟踪临时文件**：`backend/tests/test_zz_probe_balance.py` 与 `backend/tests/test_zz_probe_batch.py` 未纳入提交。
+
+---
+
 ## 2026-12-07 · 生产（MCP v3 原生紧凑 JSON 与行级冗余精简上线）`857b58e`
 
 **上的是什么**：本轮发布 `857b58e96b5c`（commit `857b58e96b5c57c1356de8a75ab6231a318c3fd2`，
