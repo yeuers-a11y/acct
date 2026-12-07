@@ -165,8 +165,9 @@ def test_sdk_client_cross_year_subject_id_gets_structured_error(token, book, db,
     payload = result.structured_content
     assert payload["error"]["code"] == "bad_request"
     assert "2026" in payload["error"]["message"] and "2027" in payload["error"]["message"]
-    assert result.content[0].text.startswith("error: bad_request | ")
-    assert "2026" in result.content[0].text and "2027" in result.content[0].text
+    err_data = json.loads(result.content[0].text)
+    assert err_data["error"]["code"] == "bad_request"
+    assert "2026" in err_data["error"]["message"] and "2027" in err_data["error"]["message"]
 
 
 def test_shared_permission_and_card_not_found_stay_distinct():
@@ -184,5 +185,7 @@ def test_sdk_client_invalid_granularity_gets_structured_error(token, book):
     assert result.structured_content["caliber"] == "error"
     assert result.structured_content["error"]["code"] == "bad_request"
     assert "month" in result.structured_content["error"]["message"]
-    assert result.content[0].text.startswith("error: bad_request | ")
-    assert "month" in result.content[0].text
+    err_data = json.loads(result.content[0].text)
+    assert err_data["error"]["code"] == "bad_request"
+    assert "month" in err_data["error"]["message"]
+    assert "month" in (err_data["error"].get("valid") or [])

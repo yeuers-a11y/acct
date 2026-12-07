@@ -814,11 +814,13 @@ def test_batch_query_compact_wire_spill_and_validation(client, auth, db, admin_u
         ],
     })
     txt_bad = res_bad.content[0].text
-    assert "caliber=batch_query" in txt_bad
-    assert "=== [ok1] list_books (OK) ===" in txt_bad
-    assert "=== [bad_arg] read_artifact (ERROR: bad_request) ===" in txt_bad
+    bad_json = json.loads(txt_bad)
+    assert bad_json["tool"] == "batch_query"
+    assert bad_json["results"][0]["id"] == "ok1" and bad_json["results"][0]["ok"] is True
+    assert isinstance(bad_json["results"][0]["data"], dict)
+    assert bad_json["results"][1]["id"] == "bad_arg" and bad_json["results"][1]["error"]["code"] == "bad_request"
 
-    # 2) 当 batch_query 触发 artifact 落盘时，紧凑输出仍包含 artifact.url 与 [truncated]
+    # 2) 当 batch_query 触发 artifact 落盘时，紧凑输出仍包含 artifact 与 truncated=true
     monkeypatch.setattr(settings, "mcp_artifact_dir", str(tmp_path))
     monkeypatch.setattr(settings, "mcp_artifact_threshold_bytes", 120)
     monkeypatch.setattr(settings, "mcp_artifact_preview_rows", 1)
@@ -829,9 +831,9 @@ def test_batch_query_compact_wire_spill_and_validation(client, auth, db, admin_u
             {"id": "c2", "tool": "ledger_balance", "arguments": {"book": info["book"].id, "period": "2026-01"}},
         ],
     })
-    txt_spill = res_spill.content[0].text
-    assert "caliber=batch_query" in txt_spill
-    assert "artifact:" in txt_spill and "[truncated]" in txt_spill
+    spill_json = json.loads(res_spill.content[0].text)
+    assert spill_json["tool"] == "batch_query"
+    assert spill_json["artifact"]["url"] and spill_json["truncated"] is True
 
 
 def test_ledger_balance_cross_book_earliest_and_red_reversal(db, admin_user):

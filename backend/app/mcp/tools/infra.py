@@ -234,29 +234,30 @@ def batch_query(
             }
 
         try:
-            _, sub_slot_token = bind_compact_slot()
+            _, sub_slot_token = bind_compact_slot(tool_name=tool_name, call_args=call_kwargs)
             try:
                 sub_res = fn(ctx=ctx, **call_kwargs)
+                if isinstance(sub_res, CallToolResult) and sub_res.is_error:
+                    err_payload = (sub_res.structured_content or {}).get("error") or {}
+                    failed += 1
+                    results.append({
+                        "id": call_id,
+                        "tool": tool_name,
+                        "ok": False,
+                        "error_code": err_payload.get("code") or "error",
+                        "error_message": err_payload.get("message") or (
+                            sub_res.content[0].text if sub_res.content else "调用失败"
+                        ),
+                        "summary": None,
+                        "data": None,
+                    })
+                    continue
+                dumped = sub_res.model_dump(mode="json") if isinstance(sub_res, BaseModel) else (
+                    sub_res if isinstance(sub_res, dict) else {"value": sub_res}
+                )
+                sub_summary = render_compact(dumped, tool_name=tool_name, call_args=call_kwargs)
             finally:
                 reset_compact_slot(sub_slot_token)
-            if isinstance(sub_res, CallToolResult) and sub_res.is_error:
-                err_payload = (sub_res.structured_content or {}).get("error") or {}
-                failed += 1
-                results.append({
-                    "id": call_id,
-                    "tool": tool_name,
-                    "ok": False,
-                    "error_code": err_payload.get("code") or "error",
-                    "error_message": err_payload.get("message") or (
-                        sub_res.content[0].text if sub_res.content else "调用失败"
-                    ),
-                    "summary": None,
-                    "data": None,
-                })
-                continue
-            dumped = sub_res.model_dump(mode="json") if isinstance(sub_res, BaseModel) else (
-                sub_res if isinstance(sub_res, dict) else {"value": sub_res}
-            )
             succeeded += 1
             results.append({
                 "id": call_id,
@@ -264,7 +265,7 @@ def batch_query(
                 "ok": True,
                 "error_code": None,
                 "error_message": None,
-                "summary": render_compact(dumped),
+                "summary": sub_summary,
                 "data": dumped if include_raw else None,
             })
         except Exception as exc:

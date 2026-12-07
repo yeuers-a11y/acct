@@ -64,7 +64,7 @@ INSTRUCTIONS = """\
 ## 回复纪律与格式
 
 * 只答用户直接问的那一项：单值问题 1～2 句直给结论不画表；多期/多项/明细对比再画表。严禁附带未问款项、后台排查过程或内部字段名/ID。金额向用户转述时保留两位小数。
-* 默认响应为紧凑文本（`k=v` + Markdown 管道表，直接输出原文不使用 `@0` 别名；仅默认省略 `currency=CNY` / `completeness=FULL` / `is_cash=false` / `bank_available=false`；错误以 `error: <code> | <消息>` 返回）。若末尾出现 `[truncated]`，勿将预览当全量下结论，可调 `read_artifact` 继续核对。
+* 默认响应为面向 LLM 的紧凑结构化 JSON：顶层恒含 `tool`、`caliber`、`unit="元"`、`sign="借正贷负"`、`total`、`returned`、`truncated`（恒显式布尔值），以及预聚合 `summary`、可选 `notes` 与可直接调用的 `next[]`（`{tool, args, why}`）。行数组使用短英文键（`vn` 凭证号、`dt` 日期、`pc` 期间、`sc`/`sn`/`sp` 科目编码/名称/首行全路径、`sm` 摘要、`dr` 方向 `D`/`C`、`amt` 裸数字金额、`bal` 借正贷负余额、`cp` 对侧科目）；明细类工具默认返回 20 条 + 全期 `summary`，需要深挖时按 `next[]` 翻页或按 `keyword` 拆户；`truncated=true` 时勿将预览当全量下结论。错误同样返回结构化 JSON（`error: {code, message, valid?, example?}`）。
 """
 
 
@@ -228,7 +228,19 @@ class AcctMCPServer(MCPServer):
                 if err_hints:
                     allowed_str = "、".join(sorted(allowed)) if allowed else "无"
                     msg = f"工具 {name} 不接受未知参数：{'、'.join(err_hints)}。允许的参数：{allowed_str}"
-                    result = McpBadRequest(msg).to_result(_output_model_of(tool.fn))
+                    example = {k: v for k, v in call_args.items() if k in allowed}
+                    detail: dict = {"allowed": sorted(allowed)}
+                    if example:
+                        detail["example"] = example
+                    result = McpBadRequest(msg, detail=detail).to_result(_output_model_of(tool.fn))
+                elif (
+                    is_compact
+                    and name in ("query_ledger_detail", "search_vouchers", "find_subjects", "get_fund_line")
+                    and "page_size" in allowed
+                    and "page_size" not in call_args
+                ):
+                    # 分层默认返回策略：未显式指定 page_size 时默认 20 条 + 全期 summary，避免上下文膨胀
+                    call_args = {**call_args, "page_size": 20}
 
         pre_rendered: Optional[str] = None
         if result is None:
@@ -236,7 +248,10 @@ class AcctMCPServer(MCPServer):
             slot_token = None
             if is_compact:
                 from app.mcp.compact import bind_compact_slot
-                slot, slot_token = bind_compact_slot()
+                slot, slot_token = bind_compact_slot(
+                    tool_name=name,
+                    call_args=call_args if isinstance(call_args, dict) else None,
+                )
             try:
                 result = await super().call_tool(name, call_args, context)
             except ToolError as exc:
@@ -263,6 +278,8 @@ class AcctMCPServer(MCPServer):
                 result,
                 omit_structured=bool(getattr(settings, "mcp_compact_omit_structured", True)),
                 pre_rendered=pre_rendered,
+                tool_name=name,
+                call_args=call_args if isinstance(call_args, dict) else None,
             )
         return result
 

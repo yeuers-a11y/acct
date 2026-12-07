@@ -374,8 +374,9 @@ def test_tool_callable_through_sdk(db, book, make_voucher, ctx):
     payload = result.structured_content
     assert payload["total"] == 1
     assert payload["items"][0]["period_code"] == "2026-10"
-    assert "total=1" in result.content[0].text
-    assert "2026-10" in result.content[0].text
+    text_data = json.loads(result.content[0].text)
+    assert text_data["total"] == 1
+    assert text_data["rows"][0]["pc"] == "2026-10"
 
 
 def test_amount_filter_accepts_number_through_sdk(db, book, make_voucher, ctx):

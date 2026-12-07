@@ -793,8 +793,8 @@ class Settings(BaseSettings):
     mcp_hide_disabled_tools: bool = True
 
     # MCP 工具返回给 LLM 的文本格式：
-    #   * "compact"（默认）：方案 B 紧凑文本（KV 头 + 净收益字典 + 管线表），无损省 ~70%~80% Token；
-    #   * "json"：原始 JSON 文本（用于排查或一键回滚）。
+    #   * "compact"（默认）：v3 面向 LLM 的紧凑结构化 JSON（顶层口径自包含 + 短键行数组 + 裸数字 + summary + 可执行 next）；
+    #   * "json"：原始全量 Pydantic JSON 文本（用于排查或一键回滚）。
     mcp_response_format: str = "compact"
 
     # 紧凑模式下是否省略 MCP 回包里的 structuredContent（默认 True，面向纯 LLM 客户端

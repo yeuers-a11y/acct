@@ -1,34 +1,29 @@
-"""MCP 响应通用压缩中间件（方案 B：KV 元数据头 + 稳定列 Markdown 管道表）。
+"""MCP 响应 LLM 原生紧凑 JSON 渲染中间件（v3）。
 
 **定位与边界。**
-本模块挂载在 ``AcctMCPServer.call_tool`` 协议出口层，把任意工具返回的结构化
-载荷无损渲染为高可读性、低冗余的紧凑文本，替换 ``CallToolResult.content[0].text``：
+本模块挂载在 ``AcctMCPServer.call_tool`` 协议出口层，将工具返回的强类型 Pydantic
+载荷无损转换为**面向 LLM 消费的紧凑结构化 JSON**（替换 ``CallToolResult.content[0].text``）：
 
-* **零侵入工具本体**：23 个工具继续返回强类型 Pydantic ``BaseModel``，
-  ``envelope()`` 校验与直接调用工具函数的单元测试零改动；
-* **高可读且无损**：
-  - 表格单元格一律直接输出可读原文，不再使用跨表 ``[dict]`` / ``@0`` 别名替换业务文本；
-  - 自由多行文本（``accounting_notes`` / ``previous_notes``）与 TSV 原始表（``table`` / ``period_table``）
-    原样输出在 ``[字段 raw] ... [/字段]`` / ``[字段 tsv] ... [/字段]`` 块内，逐字无损；
-  - 列表单元格统一用 ``[a,b]``，嵌套对象/对象数组统一用紧凑 JSON ``{...}`` / ``[...]``，
-    绝不退化为 Python ``repr``；
-  - 语义空值（``before=null`` / ``has_statement=null`` / ``voucher_id=null`` 等）与语义空列表
-    完整保留，不与「字段缺失」或 ``false`` 混淆；
-* **列集合稳定 + 结构清晰**：
-  - 核心标识、结构与业务数据列（如 ``id`` / ``code`` / ``name`` / ``path`` / ``level`` /
-    ``parent_code`` / ``closing`` / ``side`` / ``summary`` / ``amount`` 等）永久钉在表格列中，
-    绝不因分页或筛选条件巧合而被提升消失导致列位漂移；
-  - 其余全表恒定的上下文元字段独立写在 ``const: ...`` 行，与 ``[表名 n=行数]`` 块头和
-    Markdown 管道表头 ``| col1 | col2 |`` / ``| --- | --- |`` 彻底分离；
-* **统一解包列式块**：自动识别 ``app/mcp/compress.py`` 的 ``full`` 与 ``columns`` 两档
-  ``rows_compressed`` / ``periods_compressed`` / ``period_rows_compressed``，
-  去除空占位同名块，并将行数守恒核对（``*_counts``）前置到返回体顶层；
-* **显式截断尾注**：凡发生 artifact 落盘、预览条数截断（如 ``global_search`` 的 ``*_total`` > 返回条数）
-  或分页 ``has_more=true``，均在返回体末尾显式输出 ``[truncated] ...`` 摘要。
+* **零侵入账务引擎与 Pydantic 契约**：内部模型、``structuredContent``、REST API 与
+  ``ledger/engine.py`` 继续严格保持两位小数金额字符串；出口层仅做面向模型消费的无损
+  序列化与口径自包含包装；
+* **可解析优先**：所有行数据一律使用 JSON 数组，不再使用 Markdown 管道表、自定义
+  ``k=v`` DSL 或 ``[dict]`` / ``@0`` 别名；自由多行文本（``accounting_notes`` /
+  ``previous_notes`` / ``table``）作为原生 JSON 字符串 100% 无损往返；
+* **顶层口径自包含**：统一输出 ``tool``、``caliber``、``book``、``period``、
+  ``unit="元"``、``sign="借正贷负"``、``summary``、``total``、``returned``、
+  ``truncated``（恒显式布尔值）、可选 ``notes``（自然语言）与 ``next``（可直接调用的
+  结构化下一步参数）；
+* **符号与数字统一**：金额统一为裸 JSON 数字（由两位小数字符串精确转换，不经浮点运算），
+  方向统一单字母 ``D`` / ``C``（银行侧 ``IN`` / ``OUT``），全站余额统一 ``借正贷负``；
+  科目全路径 ``sp`` 仅在每个科目首次出现时给出，后续行省略以节省 token；
+* **错误可行动**：失败时同样输出合法 JSON，剥离内部 Python 栈帧噪音，附带合法值域、
+  示例与可自愈的 ``next`` 建议。
 """
 from __future__ import annotations
 
 import contextvars
+from decimal import Decimal, InvalidOperation
 import json
 import logging
 import re
@@ -38,66 +33,28 @@ from mcp.types import CallToolResult, TextContent
 
 log = logging.getLogger("cwq")
 
-#: 金额字符串（两位小数）：去 ``.00`` 尾零，保留精确字符表示避免浮点误差。
+_ZERO = Decimal("0")
+
+#: 两位小数金额字符串匹配（正负整数 + 恰好两位小数）。
 _MONEY_RE = re.compile(r"^(-?\d+)\.(\d{2})$")
 
-#: 不做金额尾零裁剪的字段名（编码、编号、文本、公式、核对差额等保持原样）。
+#: 不做数字转换的字段名（编码、编号、文本、公式、核对差额、时间戳等保持原样字符串）。
 _NON_MONEY_KEYS = frozenset({
-    "code", "subject_code", "parent_code", "account_code", "template_code",
-    "period_code", "voucher_no", "invoice_no", "account_no", "bank_account_no",
-    "id", "source_id", "name", "path", "summary", "remark", "note", "reason",
-    "formula", "accounting_notes", "previous_notes", "aliases", "table",
-    "period_table", "version", "query", "title", "label", "left_label",
-    "right_label", "caliber", "company_name", "book_name",
-    "bank_name", "counterparty", "counterparty_name", "owner_name",
-    "item_preview", "summary_preview", "description", "url", "expires_at",
-    "created_at", "closed_at", "closed_by", "structure_digest",
-    "profit_difference",
+    "code", "sc", "subject_code", "parent_code", "parent", "account_code",
+    "template_code", "period_code", "period", "pc", "month", "from", "to",
+    "voucher_no", "vn", "invoice_no", "account_no", "bank_account_no", "acct",
+    "id", "sid", "vid", "source_id", "artifact_id", "name", "sn", "path", "sp",
+    "summary", "sm", "remark", "rmk", "note", "notes", "reason", "formula",
+    "accounting_notes", "previous_notes", "aliases", "table", "period_table",
+    "version", "ver", "query", "title", "label", "left_label", "right_label",
+    "caliber", "company_name", "company", "book_name", "bank_name", "bank",
+    "counterparty", "counterparty_name", "cp", "owner_name", "item_preview",
+    "summary_preview", "description", "why", "url", "review_url", "expires_at",
+    "created_at", "closed_at", "closed_by", "structure_digest", "preview_digest",
+    "token_name", "password_reason", "blocked_reason", "statement_filename",
+    "filename", "subject_code_rule", "yoy_basis", "income_change_pct",
+    "expense_change_pct",
 })
-
-#: 全局约定默认省略字段（仅当值严格等于默认值时省略；偏离默认值必输出）。
-#: 注意：与 ``server.py::INSTRUCTIONS`` 的「紧凑响应格式说明」严格一一对应。
-_DEFAULT_OMIT: dict[str, Any] = {
-    "currency": "CNY",
-    "completeness": "FULL",
-    "is_cash": False,
-    "bank_available": False,
-}
-
-#: 仅当这些纯噪音字段为空列表时才省略；其余空列表一律显式保留，
-#: 确保「查过且为空」与「没有这项」可明确区分。
-_OMIT_EMPTY_LISTS = frozenset({
-    "notes", "zero_period_runs", "ignored_params", "order_warnings",
-})
-
-#: 仅当这些内部包装字典为空时省略；其余显式空字典（如 ``arguments={}``）保留。
-_OMIT_EMPTY_DICTS = frozenset({
-    "subject_meta",
-})
-
-#: 具有独立业务语义的 null 字段，绝不裁剪（在输出中显式渲染为 ``null``）。
-_KEEP_NULL_KEYS = frozenset({
-    "before",
-    "has_statement",
-    "statement_coverage",
-    "voucher_id",
-    "matched_voucher_id",
-    "has_vouchers",
-})
-
-#: 必须原样无损输出的自由多行文本字段（不替换换行与 ``|``）。
-_VERBATIM_RAW_FIELDS = frozenset({
-    "accounting_notes",
-    "previous_notes",
-})
-
-#: TSV 原始表格字段（保留原始 ``\t`` 与 ``\n``）。
-_TSV_RAW_FIELDS = frozenset({
-    "table",
-    "period_table",
-})
-
-_ALL_VERBATIM_FIELDS = _VERBATIM_RAW_FIELDS | _TSV_RAW_FIELDS
 
 #: 列式压缩块字段名（与 ``app/mcp/artifacts.py::_COLUMNAR_FIELDS`` 对齐）。
 _COLUMNAR_FIELD_NAMES = frozenset({
@@ -108,39 +65,7 @@ _COLUMNAR_ALLOWED_KEYS = frozenset({
     "rows", "counts", "subject_meta", "zero_period_runs",
 })
 
-#: 永久钉在表格列中的核心标识、结构与业务数据列（绝不因巧合全行相等而被提升到 ``const:``，
-#: 彻底杜绝翻页或改过滤参数时列集合跳变、列位错位的问题）。
-_PINNED_TABLE_COLS = frozenset({
-    # 科目结构与余额核心列
-    "id", "subject_id", "code", "subject_code", "name", "subject_name",
-    "path", "subject_path", "level", "parent_code",
-    "closing", "closing_abs", "side", "opening", "opening_side",
-    "debit", "credit", "period_debit", "period_credit",
-    "ytd_debit", "ytd_credit",
-    # 凭证、明细账、资金流水核心数据列
-    "voucher_id", "voucher_no", "voucher_date", "period", "period_code",
-    "month", "tx_date", "summary", "summary_preview",
-    "direction", "amount", "book_balance", "aggregate_balance",
-    "filtered_balance", "total_debit", "total_credit",
-    "entry_count", "entries", "count",
-    # 检索、报表、提案核心数据列
-    "row_no", "col_no", "label", "right_label", "value", "formula",
-    "action", "before", "after", "impact", "status",
-    "invoice_id", "invoice_no", "total_incl_tax",
-    "matched_subjects", "matched_fields", "matched_amount",
-    "matched_entry_count", "matched_tokens",
-    "source_id", "kind", "has_statement",
-})
-
-#: ``find_subjects`` 表的固定核心列顺序（前部固定，可选余额列 ``closing`` / ``side`` 紧随其后，
-#: 非常量元属性列若出现则追加在末尾，绝不挤动前部列位）。
-_FIND_SUBJECTS_COL_ORDER: tuple[str, ...] = (
-    "book_id", "book_name", "id", "code", "name", "path",
-    "level", "parent_code", "closing", "side",
-)
-
-#: ``global_search`` 等接口的「总数键 ↔ 列表键」映射，用于在未触发 artifact 落盘时
-#: 也能在末尾输出醒目的 ``[truncated]`` 尾注。
+#: ``global_search`` 多维预览的「总数键 ↔ 列表键」映射。
 _COUNT_TRUNCATION_PAIRS: tuple[tuple[str, str], ...] = (
     ("voucher_total", "vouchers"),
     ("subject_total", "subjects"),
@@ -148,147 +73,179 @@ _COUNT_TRUNCATION_PAIRS: tuple[tuple[str, str], ...] = (
     ("invoice_total", "invoices"),
 )
 
-#: 静态样板 notes 压缩规则：固定口径已在 INSTRUCTIONS 声明，返回体只留动态事实。
-#: 替换值为 ``None`` 表示当对应结构字段已存在时可整条省略。
-_STATIC_NOTE_RULES: tuple[tuple[re.Pattern[str], str | None], ...] = (
-    (re.compile(r"^from_period(?:_code)?='earliest'：已自动定位到账套首期 (\d{4}-\d{2})。?$"),
-     r"earliest→\1"),
+#: 静态样板 notes 压缩/剔除规则（这些事实已由顶层结构化字段表达，无需散文复述）。
+_NOTE_DROP_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"^compress=(full|columns)：数据在 (?:rows_compressed|period_rows_compressed|periods_compressed)"),
+    re.compile(r"^未指定期间，取账套当前在记的那一期 \d{4}-\d{2}。?$"),
+    re.compile(r"^过滤后共 \d+ 行余额，本次返回第 \d+ 页的 \d+ 行"),
+    re.compile(r"^本次返回第 \d+ 页的 \d+ 张，\*\*后面还有未返回凭证\*\*"),
+    re.compile(r"^matched_entries（\d+）是\*\*命中过滤条件的分录条数\*\*"),
+    re.compile(r"^本次跨全账套扫描了 \d+ 本有权限的活跃账套。?$"),
 )
 
-#: 工具层写给 JSON 客户端的列式压缩说明，在紧凑模式自动解包后需改写避免自相矛盾。
-_COLUMNAR_NOTE_RE = re.compile(
-    r"^compress=(full|columns)：数据在 (?:rows_compressed|period_rows_compressed|periods_compressed)"
+_EARLIEST_NOTE_RE = re.compile(
+    r"^from_period(?:_code)?='earliest'：已自动定位到账套首期 (\d{4}-\d{2})。?$"
+)
+_ZERO_OMIT_NOTE_RE = re.compile(
+    r"^省略了 (\d+) 行全为 0 的科目.*$"
+)
+_PERIOD_DATE_RE = re.compile(r"\d{4}-\d{2}")
+
+_OVERVIEW_MAX_PERIODS = 20
+_OVERVIEW_RECENT_PERIODS = 15
+
+# --------------------------------------------------------------------- 槽位上下文
+
+_COMPACT_SLOT: contextvars.ContextVar[Optional[dict[str, Any]]] = contextvars.ContextVar(
+    "mcp_compact_slot", default=None
 )
 
 
-def _fmt_scalar_str(value: str, *, key: str | None = None) -> str:
-    """对标量字符串执行无损枚举短码与安全的金额尾零精简（不做分隔符转义）。"""
-    if key == "direction":
-        if value == "DEBIT":
-            return "D"
-        if value == "CREDIT":
-            return "C"
-
-    if key not in _NON_MONEY_KEYS:
-        m = _MONEY_RE.match(value)
-        if m:
-            whole, frac = m.group(1), m.group(2)
-            if frac == "00":
-                return whole
-            if frac.endswith("0"):
-                return f"{whole}.{frac[0]}"
-    return value
+def bind_compact_slot(
+    *,
+    tool_name: Optional[str] = None,
+    call_args: Optional[dict[str, Any]] = None,
+) -> tuple[dict[str, Any], contextvars.Token]:
+    """为单次 ``call_tool`` 绑定预渲染与上下文槽位。"""
+    slot: dict[str, Any] = {
+        "tool_name": tool_name,
+        "call_args": dict(call_args) if isinstance(call_args, dict) else None,
+        "book_names": {},
+    }
+    return slot, _COMPACT_SLOT.set(slot)
 
 
-def _escape_pipe_cell(text: str) -> str:
-    """表格单元格无损转义：仅转义 ``\\`` / ``|`` / 换行，可 100% 逆还原。"""
-    if "\\" in text:
-        text = text.replace("\\", "\\\\")
-    if "|" in text:
-        text = text.replace("|", "\\|")
-    if "\r" in text:
-        text = text.replace("\r\n", "\\n").replace("\r", "\\r")
-    if "\n" in text:
-        text = text.replace("\n", "\\n")
+def reset_compact_slot(token: contextvars.Token) -> None:
+    _COMPACT_SLOT.reset(token)
+
+
+def store_compact_book(book_id: int, book_name: str) -> None:
+    """在 ``resolve_book`` 解析完账套后记下名称，供出口层补齐 ``book: {id, name}``。"""
+    slot = _COMPACT_SLOT.get()
+    if slot is not None and book_id is not None and book_name:
+        books = slot.setdefault("book_names", {})
+        books[int(book_id)] = str(book_name)
+
+
+def store_prerendered_compact(text: str) -> None:
+    """在 ``maybe_spill`` 中记下已算好的紧凑文本，出口直接复用避免二次渲染。"""
+    slot = _COMPACT_SLOT.get()
+    if slot is not None:
+        slot["text"] = text
+
+
+def _slot_context() -> tuple[Optional[str], Optional[dict[str, Any]], dict[int, str]]:
+    slot = _COMPACT_SLOT.get()
+    if not isinstance(slot, dict):
+        return None, None, {}
+    return (
+        slot.get("tool_name"),
+        slot.get("call_args"),
+        slot.get("book_names") or {},
+    )
+
+
+# --------------------------------------------------------------------- 金额与数值精确转换
+
+def _to_decimal(val: Any) -> Optional[Decimal]:
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, Decimal):
+        return val
+    if isinstance(val, int):
+        return Decimal(val)
+    if isinstance(val, float):
+        return Decimal(str(val))
+    if isinstance(val, str):
+        s = val.strip()
+        if not s:
+            return None
+        try:
+            return Decimal(s)
+        except InvalidOperation:
+            return None
+    return None
+
+
+def _dec_to_json_num(dec: Decimal) -> int | float | str:
+    """将 ``Decimal`` 精确转为 JSON 裸数字（整数输出 int，小数经往返校验输出 float，绝不走浮点运算）。"""
+    if dec == _ZERO:
+        return 0
+    norm = dec.normalize()
+    sign, digits, exp = norm.as_tuple()
+    if isinstance(exp, int) and exp >= 0:
+        return int(norm)
+    text = format(norm, "f")
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    if not text or text == "-0":
+        return 0
+    if "." not in text:
+        return int(text)
+    fval = float(text)
+    if str(fval) == text:
+        return fval
     return text
 
 
-def _needs_kv_quoting(text: str) -> bool:
-    """判断 k=v 值是否需要 JSON 双引号以保证键值边界无歧义。"""
-    if not text:
-        return True
-    for ch in text:
-        if ch in (' ', '\t', '\n', '\r', '=', '|', '"', ']'):
-            return True
-    return False
+def _money_num(val: Any, *, key: Optional[str] = None) -> Any:
+    """将两位小数金额字符串安全转为 JSON 裸数字；非金额字段保持原值。"""
+    if val is None or isinstance(val, bool):
+        return val
+    if key in _NON_MONEY_KEYS:
+        return val
+    if isinstance(val, (int, float)):
+        if isinstance(val, float) and val.is_integer():
+            return int(val)
+        return val
+    if isinstance(val, Decimal):
+        return _dec_to_json_num(val)
+    if isinstance(val, str):
+        m = _MONEY_RE.match(val)
+        if m:
+            whole, frac = m.group(1), m.group(2)
+            if frac == "00":
+                return int(whole)
+            trimmed = frac.rstrip("0")
+            text = f"{whole}.{trimmed}"
+            fval = float(text)
+            return fval if str(fval) == text else text
+    return val
 
 
-def _needs_list_elem_quoting(text: str) -> bool:
-    """判断 ``[a,b]`` 列表元素是否需要 JSON 双引号。"""
-    if not text:
-        return True
-    for ch in text:
-        if ch in (',', ']', '[', '|', '\\', '\n', '\r', '"'):
-            return True
-    return False
+def _signed_balance_num(amount: Any, side: Optional[str]) -> Any:
+    """按「借正贷负」把非负余额 + 方向（借/贷/平）转为带符号裸数字。"""
+    dec = _to_decimal(amount)
+    if dec is None:
+        return _money_num(amount)
+    if side == "贷":
+        return _dec_to_json_num(-abs(dec))
+    if side == "借":
+        return _dec_to_json_num(abs(dec))
+    if side == "平":
+        return 0
+    return _dec_to_json_num(dec)
 
 
-def _compact_json(value: Any, *, for_pipe_cell: bool = False) -> str:
-    """将嵌套 dict / list[dict] 渲染为标准紧凑 JSON，绝不走 Python repr。"""
-    raw = json.dumps(value, ensure_ascii=False, separators=(",", ":"), default=str)
-    if for_pipe_cell and "|" in raw:
-        # \u007c 是标准合法 JSON，同时保证管线表中未转义的 | 只作列分隔符。
-        raw = raw.replace("|", "\\u007c")
-    return raw
+def _side_of_dec(dec: Decimal) -> str:
+    if dec > _ZERO:
+        return "借"
+    if dec < _ZERO:
+        return "贷"
+    return "平"
 
 
-def _fmt_list_elem(
-    elem: Any,
-    *,
-    key: str | None = None,
-    for_pipe_cell: bool = False,
-) -> str:
-    if elem is None:
-        return "null"
-    if isinstance(elem, bool):
-        return "true" if elem else "false"
-    if isinstance(elem, (dict, list)):
-        return _compact_json(elem, for_pipe_cell=for_pipe_cell)
-    if isinstance(elem, str):
-        s = _fmt_scalar_str(elem, key=key)
-        if _needs_list_elem_quoting(s):
-            return _compact_json(s, for_pipe_cell=for_pipe_cell)
-        return s
-    return str(elem)
+def _short_dir(val: Any) -> Any:
+    if val == "DEBIT":
+        return "D"
+    if val == "CREDIT":
+        return "C"
+    return val
 
 
-def _fmt_kv_value(
-    value: Any,
-    *,
-    key: str | None = None,
-) -> str:
-    """格式化 ``k=v``（顶层头、块级 k=v、``const:`` 行），保证边界无歧义。"""
-    if value is None:
-        return "null"
-    if isinstance(value, bool):
-        return "true" if value else "false"
-    if isinstance(value, dict):
-        return _compact_json(value)
-    if isinstance(value, list):
-        if not value:
-            return "[]"
-        if any(isinstance(x, (dict, list)) for x in value):
-            return _compact_json(value)
-        return "[" + ",".join(
-            _fmt_list_elem(x, key=key) for x in value
-        ) + "]"
-    if isinstance(value, str):
-        s = _fmt_scalar_str(value, key=key)
-        if _needs_kv_quoting(s):
-            return json.dumps(s, ensure_ascii=False)
-        return s
-    return str(value)
-
-
-def _render_raw_block(tag: str, text: str, *, kind: str = "raw", attrs: str = "") -> str:
-    """渲染未经任何转义的原始文本块（``accounting_notes`` / ``table`` 等）。"""
-    close_tag = f"[/{tag}]"
-    suffix = 0
-    while close_tag in text:
-        suffix += 1
-        close_tag = f"[/{tag}#{suffix}]"
-    header_parts = [tag]
-    if attrs:
-        header_parts.append(attrs)
-    header_parts.append(kind)
-    if suffix:
-        header_parts.append(f"end={tag}#{suffix}")
-    header = "[" + " ".join(header_parts) + "]"
-    return f"{header}\n{text}\n{close_tag}"
-
+# --------------------------------------------------------------------- 列式块解包
 
 def _is_columnar_block(value: Any) -> bool:
-    """判断是否是 ``app/mcp/compress.py`` 产出的列式压缩块（兼容 ``full`` 与 ``columns``）。"""
     if not isinstance(value, dict):
         return False
     rows = value.get("rows")
@@ -298,7 +255,6 @@ def _is_columnar_block(value: Any) -> bool:
 
 
 def _unpack_columnar_rows(block: dict[str, Any]) -> list[dict[str, Any]]:
-    """把列式压缩块里的 ``rows`` 解包回行列表，供统一 Markdown 管道表渲染。"""
     cols = block.get("rows") or {}
     if not isinstance(cols, dict) or not cols:
         return []
@@ -319,710 +275,1942 @@ def _unpack_columnar_rows(block: dict[str, Any]) -> list[dict[str, Any]]:
     ]
 
 
-def _prune_obj(obj: Any) -> Any:
-    """递归裁剪无语义 None、全局默认值与纯噪音空容器。
+# --------------------------------------------------------------------- 元信息推导
 
-    保留：
-    * ``_KEEP_NULL_KEYS`` 中的显式 ``None``（如 ``before=null`` / ``has_statement=null``）；
-    * 科目行中的 ``parent_code=None``（转为空串 ``""``，保证一级科目表也不丢失 ``parent_code`` 列）；
-    * 非 ``_OMIT_EMPTY_LISTS`` 的空列表（区分「查过且为空」与「没有这项」）；
-    * 原值即为空 dict 且不在 ``_OMIT_EMPTY_DICTS`` 中的字段（如 ``arguments={}``）；
-    * ``category_name`` 与 ``name``（保留中文类别名与可读科目名）。
-    """
-    if isinstance(obj, dict):
-        is_subject_row = ("code" in obj and "level" in obj)
-        out: dict[str, Any] = {}
-        for k, v in obj.items():
-            if v is None:
-                if k in _KEEP_NULL_KEYS:
-                    out[k] = None
-                elif k == "parent_code" and is_subject_row:
-                    out[k] = ""
-                continue
-            if k in _DEFAULT_OMIT and type(v) is type(_DEFAULT_OMIT[k]) and v == _DEFAULT_OMIT[k]:
-                continue
-            if isinstance(v, dict) and not v:
-                if k not in _OMIT_EMPTY_DICTS:
-                    out[k] = {}
-                continue
-            pv = _prune_obj(v)
-            if pv == [] and k in _OMIT_EMPTY_LISTS:
-                continue
-            if isinstance(pv, dict) and not pv and k in _OMIT_EMPTY_DICTS:
-                continue
-            out[k] = pv
+def _infer_tool_name(payload: dict[str, Any], explicit: Optional[str] = None) -> str:
+    if explicit:
+        return explicit
+    cal = str(payload.get("caliber") or "")
+    mapping = {
+        "navigation": "list_books",
+        "books": "list_books",
+        "book_overview": "get_book_overview",
+        "accounting_context": "get_book_overview",
+        "subject": "find_subjects",
+        "ledger": "ledger_balance",
+        "ledger_balance": "ledger_balance",
+        "ledger_detail": "query_ledger_detail",
+        "account_ledger_line": "query_ledger_detail",
+        "monthly_detail": "query_ledger_detail",
+        "voucher": "search_vouchers",
+        "global_search": "global_search",
+        "fund_line": "get_fund_line",
+        "shared_card_links": "get_shared_card_links",
+        "report_design": "get_report_design",
+        "report_modify": "modify_report",
+        "book_notes": "update_book_notes",
+        "batch_query": "batch_query",
+        "artifact_slice": "read_artifact",
+        "proposal": "get_change_proposal",
+    }
+    if cal in mapping:
+        return mapping[cal]
+    if cal == "report":
+        if "series" in payload or "totals" in payload:
+            return "income_expense_trend"
+        return "render_report"
+    if cal == "error" or payload.get("error"):
+        return "error"
+    return cal or "finance_mcp"
 
-        # 同级主键别名消解（schemas.py 显式声明 subject_id 是 id 的别名）
-        if "id" in out and out.get("subject_id") == out["id"]:
-            out.pop("subject_id", None)
+
+def _human_caliber(payload: dict[str, Any], tool: str) -> str:
+    raw_cal = str(payload.get("caliber") or "")
+    if raw_cal == "error" or payload.get("error"):
+        return "错误"
+    cf_excl = payload.get("carry_forward_excluded")
+    if tool == "query_ledger_detail":
+        mode = payload.get("mode")
+        if mode == "prefix" or raw_cal == "monthly_detail":
+            return "多科目明细·不含结转" if cf_excl is not False else "多科目明细·含结转"
+        return "单科目明细·含结转"
+    if tool == "ledger_balance":
+        base = "逐期科目余额" if payload.get("group_by_period") else "科目余额"
+        return f"{base}·不含结转" if cf_excl else f"{base}·含结转"
+    if tool == "search_vouchers":
+        return "凭证检索·不含结转" if cf_excl else "凭证检索·含结转"
+    if tool == "find_subjects":
+        return "跨账套科目表" if payload.get("book_id") is None else "科目表"
+    if tool == "list_books":
+        return "账套清单"
+    if tool == "get_book_overview":
+        return "账套概览"
+    if tool == "global_search":
+        return "跨账套全局定位"
+    if tool == "get_fund_line":
+        side = payload.get("side") or "bank"
+        side_label = {"bank": "银行侧", "book": "账面侧", "both": "双侧对照"}.get(side, str(side))
+        return f"资金流水·{side_label}"
+    if tool == "get_shared_card_links":
+        return "共享卡核对组"
+    if tool == "manage_shared_card_links":
+        return "共享卡核对操作"
+    if tool == "income_expense_trend":
+        return "收支趋势·不含结转"
+    if tool == "render_report":
+        return "财务报表·不含结转"
+    if tool == "get_report_design":
+        return "报表模板设计"
+    if tool == "modify_report":
+        return "报表模板修改"
+    if tool == "update_book_notes":
+        return "账套口径备忘"
+    if tool in ("propose_voucher_changes", "propose_accounting_changes", "get_change_proposal"):
+        return "账务变更提案"
+    if tool == "read_artifact":
+        return "落盘产物切片"
+    if tool == "batch_query":
+        return "批量查询"
+    return raw_cal or tool
+
+
+def _extract_book(payload: dict[str, Any], book_names: dict[int, str]) -> Optional[dict[str, Any]]:
+    raw_book = payload.get("book")
+    if isinstance(raw_book, dict) and raw_book.get("id") is not None:
+        bid = int(raw_book["id"])
+        bname = raw_book.get("name") or book_names.get(bid) or ""
+        out: dict[str, Any] = {"id": bid, "name": bname}
+        comp = raw_book.get("company_name")
+        if comp and comp != bname:
+            out["company"] = comp
+        if raw_book.get("aliases"):
+            out["aliases"] = raw_book["aliases"]
+        if raw_book.get("accounting_notes"):
+            out["accounting_notes"] = raw_book["accounting_notes"]
+        if raw_book.get("archived"):
+            out["archived"] = True
+        if raw_book.get("start_year") is not None:
+            sy = raw_book["start_year"]
+            sm = raw_book.get("start_month") or 1
+            out["start"] = f"{sy}-{int(sm):02d}"
+        if raw_book.get("subject_code_rule"):
+            out["code_rule"] = raw_book["subject_code_rule"]
         return out
-    if isinstance(obj, list):
-        return [_prune_obj(x) for x in obj]
-    return obj
+
+    bid = payload.get("book_id")
+    if bid is None:
+        prop = payload.get("proposal")
+        if isinstance(prop, dict) and prop.get("book_id"):
+            bid = prop.get("book_id")
+            bname = prop.get("book_name") or book_names.get(int(bid), "")
+            return {"id": int(bid), "name": bname}
+        return None
+
+    bid_int = int(bid)
+    bname = payload.get("book_name") or book_names.get(bid_int) or ""
+    if not bname:
+        for list_key in ("rows", "items", "book_rows"):
+            lst = payload.get(list_key)
+            if isinstance(lst, list) and lst and isinstance(lst[0], dict):
+                cand = lst[0].get("book_name")
+                if cand:
+                    bname = str(cand)
+                    break
+    return {"id": bid_int, "name": bname} if bname else {"id": bid_int}
 
 
-def _compact_notes(
-    notes: list[Any],
-    *,
-    unpacked_columnar_info: dict[str, bool],
-) -> list[str]:
-    """压缩静态样板提示，改写已解包的列式压缩说明，动态提示与告警原文保留。"""
+def _extract_period(payload: dict[str, Any], tool: str) -> Optional[dict[str, Any]]:
+    p: dict[str, Any] = {}
+    if payload.get("from_period"):
+        p["from"] = payload["from_period"]
+    elif payload.get("from_date"):
+        p["from"] = payload["from_date"]
+    if payload.get("to_period"):
+        p["to"] = payload["to_period"]
+    elif payload.get("to_date"):
+        p["to"] = payload["to_date"]
+    if payload.get("period"):
+        cur = payload["period"]
+        if "to" not in p and "from" in p:
+            p["to"] = cur
+        p["current"] = cur
+    elif isinstance(payload.get("current_period"), dict) and payload["current_period"].get("code"):
+        p["current"] = payload["current_period"]["code"]
+    if payload.get("actual_range") and "from" not in p:
+        parts = [s.strip() for s in str(payload["actual_range"]).split("~")]
+        if len(parts) == 2:
+            p["from"], p["to"] = parts[0], parts[1]
+    if payload.get("year") is not None and (not p or tool in ("search_vouchers", "income_expense_trend", "find_subjects")):
+        p["year"] = payload["year"]
+    if payload.get("years_searched"):
+        p["years"] = payload["years_searched"]
+    return p or None
+
+
+def _clean_notes(notes: Any, *, drop_zero_list: bool = True) -> Optional[str]:
+    if not isinstance(notes, list):
+        return str(notes).strip() or None if notes else None
     out: list[str] = []
-    has_unpacked = bool(unpacked_columnar_info)
+    seen: set[str] = set()
     for item in notes:
-        if not isinstance(item, str):
-            out.append(str(item))
-            continue
-        text = item.strip()
+        text = str(item or "").strip()
         if not text:
             continue
-        # 列式块已由紧凑中间件解包为标准 Markdown 管道表，避免 note 仍教 agent 去读 rows_compressed
-        if has_unpacked and _COLUMNAR_NOTE_RE.search(text):
-            extras: list[str] = []
-            if unpacked_columnar_info.get("has_counts"):
-                extras.append("行数核对见顶层 *_counts")
-            if unpacked_columnar_info.get("has_subjects"):
-                extras.append("科目恒定属性在 *_subjects")
-            if unpacked_columnar_info.get("has_zero_runs"):
-                extras.append("连续零发生期在 *_zero_runs")
-            if extras:
-                out.append("当前紧凑文本传输层已展开为统一表格（" + "，".join(extras) + "）。")
-            else:
-                out.append("当前紧凑文本传输层已展开为统一表格。")
+        if any(pat.search(text) for pat in _NOTE_DROP_PATTERNS):
             continue
-
-        drop = False
-        for pattern, repl in _STATIC_NOTE_RULES:
-            if pattern.search(text):
-                if repl is None:
-                    drop = True
-                else:
-                    text = pattern.sub(repl, text)
-                break
-        if not drop and text:
+        m_early = _EARLIEST_NOTE_RE.match(text)
+        if m_early:
+            text = f"earliest→{m_early.group(1)}"
+        elif drop_zero_list:
+            m_zero = _ZERO_OMIT_NOTE_RE.match(text)
+            if m_zero:
+                text = f"已隐藏 {m_zero.group(1)} 个全零科目（查看请传 include_zero=true）"
+        if text not in seen:
+            seen.add(text)
             out.append(text)
+    return "；".join(out) if out else None
+
+
+def _compact_artifact(artifact: Any) -> Optional[dict[str, Any]]:
+    if not isinstance(artifact, dict) or not artifact.get("url"):
+        return None
+    aid = artifact.get("artifact_id") or str(artifact["url"]).rstrip("/").rsplit("/", 1)[-1]
+    out: dict[str, Any] = {"id": aid, "url": artifact["url"]}
+    if artifact.get("bytes") is not None:
+        out["bytes"] = artifact["bytes"]
+    if artifact.get("expires_at"):
+        out["expires_at"] = artifact["expires_at"]
+    cuts = artifact.get("truncated")
+    if isinstance(cuts, list) and cuts:
+        out["cuts"] = [
+            {"field": c.get("field"), "returned": c.get("returned", 0), "total": c.get("total", 0)}
+            for c in cuts if isinstance(c, dict)
+        ]
     return out
 
 
-def _row_identifier_attr(row: dict[str, Any], index: int) -> str:
-    """为表格中抽出的逐行原始块生成稳定行标识（如 ``id=2`` 或 ``book_id=2``）。"""
-    for id_key in ("id", "book_id", "voucher_id", "subject_id", "source_id"):
-        if id_key in row and row[id_key] is not None:
-            return f"{id_key}={_fmt_kv_value(row[id_key], key=id_key)}"
-    return f"row={index}"
-
-
-def _is_pinned_col(col: str, *, caliber: str, table_name: str) -> bool:
-    """判断一列是否应永久钉在表格列中（不被提升到 ``const:``）。"""
-    # find_subjects 中的 direction 是科目类别自然方向，属于可提升的元属性；
-    # 其余表格（分录/明细账/核对组）中的 direction 是业务借贷/收支方向，必须钉在列中。
-    if caliber == "subject" and table_name == "items":
-        if col == "direction":
-            return False
-        if col in ("book_id", "book_name"):
-            return True
-    return col in _PINNED_TABLE_COLS
-
-
-def _order_active_cols(
-    cols: list[str],
-    *,
-    caliber: str,
-    table_name: str,
-) -> list[str]:
-    """按工具稳定列序重排活动列，防止不同页/参数下核心列位漂移。"""
-    if caliber == "subject" and table_name == "items":
-        col_set = set(cols)
-        ordered = [c for c in _FIND_SUBJECTS_COL_ORDER if c in col_set]
-        seen = set(ordered)
-        ordered.extend(c for c in cols if c not in seen)
-        return ordered
-    return cols
-
-
-def _prepare_table_plan(
-    name: str,
-    rows: list[dict[str, Any]],
-    *,
-    caliber: str = "",
-    drop_opening_if_chained: Any = None,
-) -> dict[str, Any]:
-    """预先分析表结构（列集、主从嵌套、非核心常量提升、原始文本抽出、可推导 opening 省略）。"""
-    plan: dict[str, Any] = {
-        "name": name,
-        "rows": rows,
-        "kind": "empty",
-        "extracted_raw": [],
+def _compact_coverage(cov: Any) -> Optional[dict[str, Any]]:
+    if not isinstance(cov, dict):
+        return None
+    comp = cov.get("completeness", "FULL")
+    out: dict[str, Any] = {
+        "vouchers": cov.get("vouchers", 0),
+        "periods": f"{cov.get('periods_with_data', 0)}/{cov.get('periods_total', 0)}",
     }
-    if not rows:
-        return plan
+    if comp != "FULL":
+        out["completeness"] = comp
+    return out
 
-    cols: list[str] = []
-    seen: set[str] = set()
-    for r in rows:
-        for k in r.keys():
-            if k not in seen:
-                seen.add(k)
-                cols.append(k)
 
-    # 表格中的自由多行文本字段（如 list_books.items[].accounting_notes）
-    # 若任一行非空，则抽成表下逐行 raw 块，避免破坏管线表或丢失换行/竖线。
-    extracted_raw: list[tuple[str, str, str, str]] = []
-    remaining_cols: list[str] = []
-    for c in cols:
-        if c in _ALL_VERBATIM_FIELDS:
-            non_empty = [
-                (idx, r, r.get(c))
-                for idx, r in enumerate(rows)
-                if isinstance(r.get(c), str) and r.get(c)
-            ]
-            if non_empty:
-                raw_kind = "tsv" if c in _TSV_RAW_FIELDS else "raw"
-                for idx, r, text in non_empty:
-                    extracted_raw.append((f"{name}.{c}", text, raw_kind, _row_identifier_attr(r, idx)))
+# --------------------------------------------------------------------- 通用行精简工具
+
+def _emit_sp(path: Optional[str], name: Optional[str], code: Optional[str], seen_codes: set[str]) -> Optional[str]:
+    """科目全路径仅在每个科目编码首次出现且与科目名不同时输出。"""
+    if not path or path == name:
+        return None
+    key = str(code or path)
+    if key in seen_codes:
+        return None
+    seen_codes.add(key)
+    return path
+
+
+def _compact_cp(cp: Any) -> Any:
+    if not cp:
+        return None
+    if isinstance(cp, list):
+        if len(cp) == 1:
+            return cp[0]
+        return cp
+    return cp
+
+
+def _strip_empty(d: dict[str, Any], *, keep_null: frozenset[str] = frozenset()) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in d.items():
+        if v is None:
+            if k in keep_null:
+                out[k] = None
+            continue
+        if v == "" and k not in ("accounting_notes", "previous_notes"):
+            continue
+        out[k] = v
+    return out
+
+
+def _generic_clean(obj: Any, *, key: Optional[str] = None) -> Any:
+    """通用递归清理：金额转裸数字、方向转 D/C、去纯噪音字段。"""
+    if obj is None or isinstance(obj, bool):
+        return obj
+    if isinstance(obj, (int, float)):
+        if isinstance(obj, float) and obj.is_integer():
+            return int(obj)
+        return obj
+    if isinstance(obj, str):
+        if key == "direction":
+            return _short_dir(obj)
+        return _money_num(obj, key=key)
+    if isinstance(obj, list):
+        return [_generic_clean(x, key=key) for x in obj]
+    if isinstance(obj, dict):
+        out: dict[str, Any] = {}
+        for k, v in obj.items():
+            if v is None and k not in ("before", "has_statement", "voucher_id", "matched_voucher_id", "has_vouchers"):
                 continue
-        remaining_cols.append(c)
-    cols = remaining_cols
-    plan["extracted_raw"] = extracted_raw
-
-    # 检测行内是否含嵌套对象数组（如 search_vouchers.items[].entries[]）
-    nested_cols = [
-        c for c in cols
-        if any(isinstance(r.get(c), list) and r[c] and isinstance(r[c][0], dict) for r in rows)
-    ]
-    if nested_cols:
-        parent_cols = [c for c in cols if c not in nested_cols]
-        # 为每个同名子表计算全表统一列集与非核心恒定列，防止不同父行子表列漂移。
-        sub_specs: dict[str, dict[str, Any]] = {}
-        for nc in nested_cols:
-            all_sub_rows: list[dict[str, Any]] = []
-            u_cols: list[str] = []
-            u_seen: set[str] = set()
-            for r in rows:
-                sub = r.get(nc)
-                if isinstance(sub, list) and sub and isinstance(sub[0], dict):
-                    for sr in sub:
-                        if isinstance(sr, dict):
-                            all_sub_rows.append(sr)
-                            for sk in sr.keys():
-                                if sk not in u_seen:
-                                    u_seen.add(sk)
-                                    u_cols.append(sk)
-            sub_hoisted: list[tuple[str, Any]] = []
-            sub_active_cols: list[str] = []
-            for sc in u_cols:
-                if (
-                    len(all_sub_rows) >= 2
-                    and sc not in _ALL_VERBATIM_FIELDS
-                    and not _is_pinned_col(sc, caliber=caliber, table_name=nc)
-                    and all(sc in sr for sr in all_sub_rows)
-                ):
-                    first = all_sub_rows[0][sc]
-                    if (
-                        (not isinstance(first, (list, dict)) or first == [])
-                        and all(type(sr[sc]) is type(first) and sr[sc] == first for sr in all_sub_rows)
-                    ):
-                        sub_hoisted.append((sc, first))
-                        continue
-                sub_active_cols.append(sc)
-            sub_specs[nc] = {
-                "hoisted": sub_hoisted,
-                "active_cols": sub_active_cols,
-            }
-
-        plan["kind"] = "master_detail"
-        plan["parent_cols"] = parent_cols
-        plan["nested_cols"] = nested_cols
-        plan["sub_specs"] = sub_specs
-        return plan
-
-    # 平表：仅提升非核心常量元列（标量或统一空列表，且至少 2 行才有提升收益）
-    hoisted: list[tuple[str, Any]] = []
-    active_cols: list[str] = []
-    for c in cols:
-        if (
-            len(rows) >= 2
-            and not _is_pinned_col(c, caliber=caliber, table_name=name)
-            and all(c in r for r in rows)
-        ):
-            first = rows[0][c]
-            if (
-                (not isinstance(first, (list, dict)) or first == [])
-                and all(type(r[c]) is type(first) and r[c] == first for r in rows)
-            ):
-                hoisted.append((c, first))
+            if k in ("currency",) and v == "CNY":
                 continue
-        active_cols.append(c)
-
-    # 逐期表可推导 opening 列省略（保留 closing 作为防 LLM 算错的余额锚点）
-    if (
-        drop_opening_if_chained is not None
-        and "opening" in active_cols
-        and "closing" in active_cols
-        and _fmt_kv_value(rows[0].get("opening"), key="opening")
-        == _fmt_kv_value(drop_opening_if_chained, key="opening")
-        and all(
-            _fmt_kv_value(rows[i].get("opening"), key="opening")
-            == _fmt_kv_value(rows[i - 1].get("closing"), key="closing")
-            for i in range(1, len(rows))
-        )
-    ):
-        active_cols.remove("opening")
-
-    active_cols = _order_active_cols(active_cols, caliber=caliber, table_name=name)
-
-    plan["kind"] = "flat"
-    plan["hoisted"] = hoisted
-    plan["active_cols"] = active_cols
-    return plan
+            if k == "is_cash" and v is False:
+                continue
+            if k == "bank_available" and v is False:
+                continue
+            if k == "completeness" and v == "FULL":
+                continue
+            out[k] = _generic_clean(v, key=k)
+        return out
+    return obj
 
 
-def _format_cell(
-    value: Any,
-    *,
-    key: str | None,
-    key_present: bool = True,
-) -> str:
-    """把单元格值编码为无损紧凑原文（不做 ``@n`` 别名替换）。"""
-    if not key_present:
-        return ""
-    if value is None:
-        return "null"
-    if isinstance(value, bool):
-        return "true" if value else "false"
-    if isinstance(value, str):
-        s = _fmt_scalar_str(value, key=key)
-        return _escape_pipe_cell(s)
-    if isinstance(value, dict):
-        return _compact_json(value, for_pipe_cell=True)
-    if isinstance(value, list):
-        if not value:
-            return "[]"
-        if any(isinstance(x, (dict, list)) for x in value):
-            return _compact_json(value, for_pipe_cell=True)
-        return "[" + ",".join(
-            _fmt_list_elem(x, key=key, for_pipe_cell=True)
-            for x in value
-        ) + "]"
-    return str(value)
+# --------------------------------------------------------------------- 各工具专属结构化渲染
 
-
-def _md_row(cells: list[str], *, prefix: str = "") -> str:
-    """渲染单行 Markdown 管道表行：``| c1 | c2 |``。"""
-    return f"{prefix}| " + " | ".join(cells) + " |"
-
-
-def _md_sep(col_count: int, *, prefix: str = "") -> str:
-    """渲染 Markdown 管道表分隔行：``| --- | --- |``。"""
-    return f"{prefix}| " + " | ".join("---" for _ in range(col_count)) + " |"
-
-
-def _render_planned_table(plan: dict[str, Any]) -> list[str]:
-    """将预规划好的表格渲染为结构分离的 Markdown 管道表（含表下抽出的原始文本块）。"""
-    name = plan["name"]
-    rows = plan["rows"]
-    kind = plan["kind"]
-    lines: list[str] = []
-
-    if kind == "empty":
-        lines.append(f"[{name} n=0]")
-    elif kind == "flat":
-        lines.append(f"[{name} n={len(rows)}]")
-        if plan["hoisted"]:
-            hoisted_strs = [
-                f"{c}={_fmt_kv_value(val, key=c)}"
-                for c, val in plan["hoisted"]
-            ]
-            lines.append("const: " + " ".join(hoisted_strs))
-        active_cols = plan["active_cols"]
-        if active_cols:
-            lines.append(_md_row(active_cols))
-            lines.append(_md_sep(len(active_cols)))
-            for r in rows:
-                lines.append(_md_row([
-                    _format_cell(r.get(c), key=c, key_present=(c in r))
-                    for c in active_cols
-                ]))
-    elif kind == "master_detail":
-        parent_cols = plan["parent_cols"]
-        nested_cols = plan["nested_cols"]
-        sub_specs = plan["sub_specs"]
-        lines.append(f"[{name} n={len(rows)}]")
-        if parent_cols:
-            lines.append(_md_row(parent_cols))
-            lines.append(_md_sep(len(parent_cols)))
-        for r in rows:
-            p_vals = [
-                _format_cell(r.get(c), key=c, key_present=(c in r))
-                for c in parent_cols
-            ]
-            lines.append(_md_row(p_vals, prefix="> "))
-            for nc in nested_cols:
-                sub = r.get(nc)
-                if isinstance(sub, list):
-                    if not sub:
-                        lines.append(f"  [{nc} n=0]")
-                    elif isinstance(sub[0], dict):
-                        spec = sub_specs[nc]
-                        lines.append(f"  [{nc} n={len(sub)}]")
-                        if spec["hoisted"]:
-                            s_hoisted = [
-                                f"{sc}={_fmt_kv_value(sv, key=sc)}"
-                                for sc, sv in spec["hoisted"]
-                            ]
-                            lines.append("  const: " + " ".join(s_hoisted))
-                        s_active = spec["active_cols"]
-                        if s_active:
-                            lines.append(_md_row(s_active, prefix="  "))
-                            lines.append(_md_sep(len(s_active), prefix="  "))
-                            for sr in sub:
-                                lines.append(_md_row([
-                                    _format_cell(
-                                        sr.get(sc), key=sc, key_present=(sc in sr),
-                                    )
-                                    for sc in s_active
-                                ], prefix="  "))
-                    else:
-                        lines.append(
-                            f"  {nc}: " + _fmt_kv_value(sub, key=nc)
-                        )
-
-    if plan["extracted_raw"]:
-        if lines:
-            lines.append("")
-        for idx, (rtag, rtext, rkind, rattrs) in enumerate(plan["extracted_raw"]):
-            if idx > 0:
-                lines.append("")
-            lines.append(_render_raw_block(rtag, rtext, kind=rkind, attrs=rattrs))
-    return lines
-
-
-def _columnar_count_meta(counts: Any) -> list[str]:
-    """提取列式块 ``counts`` 核对字段（保留 total_rows / zero_months / subjects / check）。"""
-    if not isinstance(counts, dict):
-        return []
-    meta: list[str] = []
-    for key in ("total_rows", "zero_months", "subjects", "check"):
-        if key in counts and counts[key] is not None:
-            meta.append(f"{key}={_fmt_kv_value(counts[key], key=key)}")
-    return meta
-
-
-def _build_truncated_footer(
+def _render_query_ledger_detail(
     payload: dict[str, Any],
-    plans: list[dict[str, Any]],
-) -> Optional[str]:
-    """在返回体末尾生成醒目的 ``[truncated]`` 标记（覆盖 artifact 落盘、预览条数截断与分页）。"""
-    artifact = payload.get("artifact")
-    paging = payload.get("paging")
-    if isinstance(artifact, dict) and artifact.get("url"):
-        cuts = artifact.get("truncated") or []
-        cut_parts = [
-            f"showing {c.get('returned', 0)} of {c.get('total', 0)} {c.get('field', 'items')}"
-            for c in cuts
-            if isinstance(c, dict)
+    *,
+    book: Optional[dict[str, Any]],
+    period: Optional[dict[str, Any]],
+    call_args: Optional[dict[str, Any]],
+) -> tuple[dict[str, Any], int, int, bool, list[dict[str, Any]]]:
+    mode = payload.get("mode") or ("prefix" if payload.get("code_prefix") or payload.get("subject_totals") else "account")
+    body: dict[str, Any] = {}
+    next_calls: list[dict[str, Any]] = []
+    bid = book["id"] if book else payload.get("book_id")
+
+    # 解包可能存在的列式压缩块
+    raw_rows = payload.get("rows") or []
+    if not raw_rows and _is_columnar_block(payload.get("rows_compressed")):
+        raw_rows = _unpack_columnar_rows(payload["rows_compressed"])
+    raw_periods = payload.get("periods") or []
+    if not raw_periods and _is_columnar_block(payload.get("periods_compressed")):
+        raw_periods = _unpack_columnar_rows(payload["periods_compressed"])
+
+    if mode == "account":
+        subj = payload.get("subject")
+        if isinstance(subj, dict):
+            s_out = _strip_empty({
+                "sid": subj.get("id") or subj.get("subject_id"),
+                "code": subj.get("code"),
+                "name": subj.get("name"),
+                "path": subj.get("path"),
+                "cat": subj.get("category_name") or subj.get("category"),
+                "dr": _short_dir(subj.get("direction")),
+                "leaf": subj.get("is_leaf"),
+            })
+            body["subject"] = s_out
+
+        raw_sum = payload.get("summary")
+        if isinstance(raw_sum, dict) and raw_sum:
+            closing_dec = _to_decimal(raw_sum.get("closing")) or _ZERO
+            closing_abs = _to_decimal(raw_sum.get("closing_abs"))
+            if closing_abs is None:
+                closing_abs = abs(closing_dec)
+            side = raw_sum.get("side") or _side_of_dec(closing_dec)
+            body["summary"] = _strip_empty({
+                "opening": _money_num(raw_sum.get("opening")),
+                "debit": _money_num(raw_sum.get("debit")),
+                "credit": _money_num(raw_sum.get("credit")),
+                "closing": _dec_to_json_num(closing_dec),
+                "closing_abs": _dec_to_json_num(closing_abs),
+                "side": side,
+                "entry_count": raw_sum.get("entry_count"),
+            })
+
+        f_sum = payload.get("filtered_summary")
+        if isinstance(f_sum, dict) and f_sum:
+            net_dec = _to_decimal(f_sum.get("net")) or _ZERO
+            abs_dec = _to_decimal(f_sum.get("abs_net"))
+            if abs_dec is None:
+                abs_dec = abs(net_dec)
+            body["filtered_summary"] = _strip_empty({
+                "keyword": f_sum.get("keyword"),
+                "debit": _money_num(f_sum.get("debit")),
+                "credit": _money_num(f_sum.get("credit")),
+                "net": _dec_to_json_num(net_dec),
+                "net_abs": _dec_to_json_num(abs_dec),
+                "side": f_sum.get("side") or _side_of_dec(net_dec),
+                "entry_count": f_sum.get("entry_count"),
+            })
+
+        if raw_periods:
+            body["periods"] = [
+                _strip_empty({
+                    "pc": pr.get("month") or pr.get("period"),
+                    "debit": _money_num(pr.get("debit")),
+                    "credit": _money_num(pr.get("credit")),
+                    "bal": _money_num(pr.get("closing")),
+                    "cnt": pr.get("count"),
+                })
+                for pr in raw_periods if isinstance(pr, dict)
+            ]
+
+        zruns = payload.get("zero_period_runs")
+        if isinstance(zruns, list) and zruns:
+            body["zero_runs"] = [
+                _strip_empty({
+                    "from": z.get("from"),
+                    "to": z.get("to"),
+                    "months": z.get("months"),
+                    "bal": _money_num(z.get("closing")),
+                })
+                for z in zruns if isinstance(z, dict)
+            ]
+
+        compact_rows: list[dict[str, Any]] = []
+        for r in raw_rows:
+            if not isinstance(r, dict):
+                continue
+            row_out: dict[str, Any] = _strip_empty({
+                "vid": r.get("voucher_id"),
+                "vn": r.get("voucher_no"),
+                "dt": r.get("voucher_date") or r.get("date"),
+                "pc": r.get("period"),
+                "sc": r.get("subject_code"),
+                "sn": r.get("subject_name"),
+                "sm": r.get("summary"),
+                "dr": _short_dir(r.get("direction")),
+                "amt": _money_num(r.get("amount")),
+                "bal": _money_num(r.get("book_balance")),
+                "fbal": _money_num(r.get("filtered_balance")),
+                "cp": _compact_cp(r.get("counterparty_subjects")),
+            })
+            if "counterparty_cash" in r and r["counterparty_cash"] is not None:
+                row_out["cash"] = bool(r["counterparty_cash"])
+            if r.get("counterparty_cash_ambiguous"):
+                row_out["ambig"] = True
+            if r.get("reconciled"):
+                row_out["rec"] = True
+            compact_rows.append(row_out)
+        body["rows"] = compact_rows
+
+        # 智能下一步建议
+        subj_code = (subj or {}).get("code") if isinstance(subj, dict) else None
+        if bid is not None and subj_code:
+            from_p = (call_args or {}).get("from_period")
+            if not from_p and payload.get("from_period") == payload.get("to_period"):
+                next_calls.append({
+                    "tool": "query_ledger_detail",
+                    "args": {"book": bid, "subject_code": subj_code, "from_period": "earliest"},
+                    "why": "查看该科目自首期以来的完整滚动明细与历史往来",
+                })
+            if compact_rows and not (call_args or {}).get("include_counterparty") and not any("cp" in r for r in compact_rows):
+                nc_args = {"book": bid, "subject_code": subj_code, "include_counterparty": True}
+                if from_p:
+                    nc_args["from_period"] = from_p
+                if (call_args or {}).get("keyword"):
+                    nc_args["keyword"] = call_args["keyword"]
+                next_calls.append({
+                    "tool": "query_ledger_detail",
+                    "args": nc_args,
+                    "why": "附带对侧科目与是否触及资金（核实实际收付款）",
+                })
+    else:
+        # mode == "prefix"
+        if payload.get("code_prefix"):
+            body["code_prefix"] = payload["code_prefix"]
+        raw_totals = payload.get("subject_totals") or []
+        sum_dr = _ZERO
+        sum_cr = _ZERO
+        sum_cnt = 0
+        leaf_cnt = 0
+        compact_totals: list[dict[str, Any]] = []
+        for st in raw_totals:
+            if not isinstance(st, dict):
+                continue
+            d_val = _to_decimal(st.get("debit")) or _ZERO
+            c_val = _to_decimal(st.get("credit")) or _ZERO
+            is_sub = bool(st.get("is_subtotal"))
+            if not is_sub:
+                sum_dr += d_val
+                sum_cr += c_val
+                sum_cnt += int(st.get("entries") or 0)
+                leaf_cnt += 1
+            t_row: dict[str, Any] = {
+                "sc": st.get("subject_code"),
+                "sn": st.get("subject_name"),
+                "cnt": st.get("entries", 0),
+                "debit": _dec_to_json_num(d_val),
+                "credit": _dec_to_json_num(c_val),
+                "net": _dec_to_json_num(d_val - c_val),
+            }
+            if st.get("subject_id"):
+                t_row["sid"] = st["subject_id"]
+            if is_sub:
+                t_row["sub"] = True
+            t_row["lv"] = st.get("level", 1)
+            compact_totals.append(t_row)
+
+        net_dec = sum_dr - sum_cr
+        body["summary"] = {
+            "debit": _dec_to_json_num(sum_dr),
+            "credit": _dec_to_json_num(sum_cr),
+            "net": _dec_to_json_num(net_dec),
+            "net_abs": _dec_to_json_num(abs(net_dec)),
+            "side": _side_of_dec(net_dec),
+            "entry_count": sum_cnt or int(payload.get("total") or 0),
+            "leaf_subjects": leaf_cnt,
+        }
+        if compact_totals:
+            body["subject_totals"] = compact_totals
+
+        compact_rows = []
+        for r in raw_rows:
+            if not isinstance(r, dict):
+                continue
+            d_val = _to_decimal(r.get("debit")) or _ZERO
+            c_val = _to_decimal(r.get("credit")) or _ZERO
+            row_out = _strip_empty({
+                "vid": r.get("voucher_id"),
+                "vn": r.get("voucher_no"),
+                "dt": r.get("date") or r.get("voucher_date"),
+                "sid": r.get("subject_id"),
+                "sc": r.get("subject_code"),
+                "sn": r.get("subject_name"),
+                "sm": r.get("summary"),
+            })
+            if d_val != _ZERO and c_val == _ZERO:
+                row_out["dr"] = "D"
+                row_out["amt"] = _dec_to_json_num(d_val)
+            elif c_val != _ZERO and d_val == _ZERO:
+                row_out["dr"] = "C"
+                row_out["amt"] = _dec_to_json_num(c_val)
+            else:
+                row_out["debit"] = _dec_to_json_num(d_val)
+                row_out["credit"] = _dec_to_json_num(c_val)
+            compact_rows.append(row_out)
+        body["rows"] = compact_rows
+
+        if bid is not None and compact_totals:
+            first_leaf = next((t for t in compact_totals if not t.get("sub") and t.get("sc")), None)
+            if first_leaf:
+                next_calls.append({
+                    "tool": "query_ledger_detail",
+                    "args": {"book": bid, "subject_code": first_leaf["sc"], "from_period": "earliest"},
+                    "why": f"下钻「{first_leaf['sc']} {first_leaf['sn']}」跨期滚动明细",
+                })
+
+    if isinstance(payload.get("table"), str) and payload["table"]:
+        body["table"] = payload["table"]
+
+    paging = payload.get("paging") if isinstance(payload.get("paging"), dict) else {}
+    total = int(payload.get("total") if payload.get("total") is not None else len(body.get("rows") or []))
+    returned = len(body.get("rows") or [])
+    truncated = bool(
+        payload.get("artifact")
+        or paging.get("has_more")
+        or paging.get("truncated")
+        or (total > returned)
+    )
+    return body, total, returned, truncated, next_calls
+
+
+def _compact_balance_rows(raw_rows: list[Any], *, seen_codes: set[str]) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for r in raw_rows:
+        if not isinstance(r, dict):
+            continue
+        code = r.get("code") or r.get("subject_code")
+        name = r.get("name") or r.get("subject_name")
+        side = r.get("side")
+        open_side = r.get("opening_side")
+        row: dict[str, Any] = _strip_empty({
+            "sid": r.get("subject_id"),
+            "sc": code,
+            "sn": name,
+            "sp": _emit_sp(r.get("path"), name, code, seen_codes),
+            "cat": r.get("category_name") or r.get("category"),
+            "dr": _short_dir(r.get("direction")),
+            "open": _signed_balance_num(r.get("opening"), open_side),
+            "p_dr": _money_num(r.get("period_debit")),
+            "p_cr": _money_num(r.get("period_credit")),
+            "ytd_dr": _money_num(r.get("ytd_debit")),
+            "ytd_cr": _money_num(r.get("ytd_credit")),
+            "bal": _signed_balance_num(r.get("closing"), side),
+            "side": side,
+        })
+        if r.get("included_in_totals") is False:
+            row["leaf"] = False
+        if r.get("contains_carry_forward") is True:
+            row["cf"] = True
+        out.append(row)
+    return out
+
+
+def _balance_summary_from_filtered(filtered: Any) -> Optional[dict[str, Any]]:
+    if not isinstance(filtered, dict):
+        return None
+    cd = _to_decimal(filtered.get("closing_debit")) or _ZERO
+    cc = _to_decimal(filtered.get("closing_credit")) or _ZERO
+    od = _to_decimal(filtered.get("opening_debit")) or _ZERO
+    oc = _to_decimal(filtered.get("opening_credit")) or _ZERO
+    closing_net = cd - cc
+    opening_net = od - oc
+    return {
+        "leaf_count": int(filtered.get("row_count") or 0),
+        "opening": _dec_to_json_num(opening_net),
+        "period_debit": _money_num(filtered.get("period_debit")),
+        "period_credit": _money_num(filtered.get("period_credit")),
+        "ytd_debit": _money_num(filtered.get("ytd_debit")),
+        "ytd_credit": _money_num(filtered.get("ytd_credit")),
+        "closing_debit": _dec_to_json_num(cd),
+        "closing_credit": _dec_to_json_num(cc),
+        "closing": _dec_to_json_num(closing_net),
+        "closing_abs": _dec_to_json_num(abs(closing_net)),
+        "side": _side_of_dec(closing_net),
+    }
+
+
+def _compact_trial_balance(check: Any) -> Optional[dict[str, Any]]:
+    if not isinstance(check, dict):
+        return None
+    balanced = bool(
+        check.get("opening_balanced", True)
+        and check.get("period_balanced", True)
+        and check.get("closing_balanced", True)
+    )
+    out: dict[str, Any] = {
+        "balanced": balanced,
+        "opening_debit": _money_num(check.get("total_opening_debit")),
+        "opening_credit": _money_num(check.get("total_opening_credit")),
+        "period_debit": _money_num(check.get("total_debit")),
+        "period_credit": _money_num(check.get("total_credit")),
+        "closing_debit": _money_num(check.get("total_closing_debit")),
+        "closing_credit": _money_num(check.get("total_closing_credit")),
+    }
+    if not balanced:
+        out["opening_balanced"] = bool(check.get("opening_balanced"))
+        out["period_balanced"] = bool(check.get("period_balanced"))
+        out["closing_balanced"] = bool(check.get("closing_balanced"))
+    return out
+
+
+def _render_ledger_balance(
+    payload: dict[str, Any],
+    *,
+    book: Optional[dict[str, Any]],
+    call_args: Optional[dict[str, Any]],
+) -> tuple[dict[str, Any], int, int, bool, list[dict[str, Any]]]:
+    body: dict[str, Any] = {}
+    next_calls: list[dict[str, Any]] = []
+    bid = book["id"] if book else payload.get("book_id")
+    seen_codes: set[str] = set()
+
+    summary = _balance_summary_from_filtered(payload.get("filtered"))
+    if summary is not None:
+        body["summary"] = summary
+    tb = _compact_trial_balance(payload.get("check"))
+    if tb is not None:
+        body["trial_balance"] = tb
+
+    raw_rows = payload.get("rows") or []
+    rows_counts = None
+    if not raw_rows and _is_columnar_block(payload.get("rows_compressed")):
+        rc = payload["rows_compressed"]
+        raw_rows = _unpack_columnar_rows(rc)
+        rows_counts = rc.get("counts")
+    compact_rows = _compact_balance_rows(raw_rows, seen_codes=seen_codes)
+    body["rows"] = compact_rows
+    if isinstance(rows_counts, dict) and rows_counts:
+        body["rows_counts"] = _generic_clean(rows_counts)
+
+    # 逐期展开行（group_by_period=true）
+    raw_pr = payload.get("period_rows") or []
+    pr_block = payload.get("period_rows_compressed")
+    if not raw_pr and _is_columnar_block(pr_block):
+        raw_pr = _unpack_columnar_rows(pr_block)
+        if isinstance(pr_block.get("subject_meta"), dict) and pr_block["subject_meta"]:
+            smeta = pr_block["subject_meta"]
+            for row in raw_pr:
+                sid = str(row.get("subject_id"))
+                if sid in smeta and isinstance(smeta[sid], dict):
+                    for mk, mv in smeta[sid].items():
+                        row.setdefault(mk, mv)
+        if isinstance(pr_block.get("zero_period_runs"), list) and pr_block["zero_period_runs"]:
+            body["zero_runs"] = _generic_clean(pr_block["zero_period_runs"])
+        if isinstance(pr_block.get("counts"), dict) and pr_block["counts"]:
+            body["period_counts"] = _generic_clean(pr_block["counts"])
+
+    if raw_pr:
+        pr_seen: set[str] = set()
+        body["period_rows"] = [
+            _strip_empty({
+                "pc": pr.get("period_code"),
+                "sid": pr.get("subject_id"),
+                "sc": pr.get("code"),
+                "sn": pr.get("name"),
+                "sp": _emit_sp(pr.get("path"), pr.get("name"), pr.get("code"), pr_seen),
+                "open": _money_num(pr.get("opening")),
+                "debit": _money_num(pr.get("debit")),
+                "credit": _money_num(pr.get("credit")),
+                "bal": _money_num(pr.get("closing")),
+                "side": pr.get("side"),
+                "cnt": pr.get("entries"),
+                "cf": True if pr.get("contains_carry_forward") else None,
+            })
+            for pr in raw_pr if isinstance(pr, dict)
         ]
-        summary = ", ".join(cut_parts) if cut_parts else "response spilled to artifact"
-        meta_bits: list[str] = []
-        aid = artifact.get("artifact_id") or str(artifact["url"]).rstrip("/").rsplit("/", 1)[-1]
-        if aid:
-            meta_bits.append(f"artifact_id={aid}")
-        if artifact.get("expires_at"):
-            meta_bits.append(f"expires_at={artifact['expires_at']}")
-        if artifact.get("bytes") is not None:
-            meta_bits.append(f"bytes={artifact['bytes']}")
-        meta_suffix = f" ({', '.join(meta_bits)})" if meta_bits else ""
-        tail = (
-            f"[truncated] {summary}; full data: {artifact['url']}{meta_suffix}"
-            f"; call read_artifact(artifact_id=\"{aid}\") to inspect remaining rows"
-        )
-        if isinstance(paging, dict) and paging.get("has_more") is True:
-            page_num = int(paging.get("page") or payload.get("page") or 1)
-            tail += f"; has_more=true (request page={page_num + 1} for next page)"
-        return tail
 
-    # global_search 等多维预览的计数截断（如 voucher_total=105 但 vouchers 只返回 50 条）
-    count_parts: list[str] = []
-    for total_key, list_key in _COUNT_TRUNCATION_PAIRS:
-        total_n = payload.get(total_key)
-        rows_val = payload.get(list_key)
-        if isinstance(total_n, int) and isinstance(rows_val, list) and total_n > len(rows_val):
-            count_parts.append(f"showing {len(rows_val)} of {total_n} {list_key}")
-    if count_parts:
-        return (
-            "[truncated] " + ", ".join(count_parts)
-            + " (narrow filters or use specialized tools with pagination to fetch remaining records)"
-        )
+    if isinstance(payload.get("table"), str) and payload["table"]:
+        body["table"] = payload["table"]
+    if isinstance(payload.get("period_table"), str) and payload["period_table"]:
+        body["period_table"] = payload["period_table"]
 
-    # 分页仍有后续页
-    book_paging = payload.get("book_paging")
-    if isinstance(paging, dict) and paging.get("has_more") is True:
-        page_num = int(paging.get("page") or payload.get("page") or 1)
-        returned = paging.get("returned")
-        total_n = payload.get("total")
-        primary_name = "rows"
-        for candidate in ("items", "rows", "links", "sources"):
-            if any(p["name"] == candidate for p in plans):
-                primary_name = candidate
-                break
-        if isinstance(returned, int) and isinstance(total_n, int) and total_n > returned:
-            tail = (
-                f"[truncated] page {page_num} showing {returned} of {total_n} {primary_name} "
-                f"(has_more=true; request page={page_num + 1} for next page)"
-            )
+    # 跨账套结果（严禁合并合计，逐本独立输出）
+    if isinstance(payload.get("books"), list) and payload["books"]:
+        compact_books = []
+        for b in payload["books"]:
+            if not isinstance(b, dict):
+                continue
+            b_seen: set[str] = set()
+            b_item = _strip_empty({
+                "book": {"id": b.get("book_id"), "name": b.get("book_name") or ""},
+                "status": b.get("status"),
+                "period": b.get("period"),
+                "summary": _balance_summary_from_filtered(b.get("filtered")),
+                "rows": _compact_balance_rows(b.get("rows") or [], seen_codes=b_seen),
+                "total": b.get("total", 0),
+                "notes": _clean_notes(b.get("notes")),
+                "error": b.get("error"),
+            })
+            compact_books.append(b_item)
+        body["books"] = compact_books
+
+    # 智能下一步
+    if bid is not None:
+        if not payload.get("carry_forward_excluded") and any(r.get("cf") for r in compact_rows):
+            next_args = dict(call_args or {"book": bid})
+            next_args["exclude_carry_forward"] = True
+            next_calls.append({
+                "tool": "ledger_balance",
+                "args": next_args,
+                "why": "当前含损益结转分录，剔除结转后查看真实收入/费用发生额",
+            })
+        leaf_row = next((r for r in compact_rows if r.get("leaf", True) and r.get("sc")), None)
+        if leaf_row:
+            next_calls.append({
+                "tool": "query_ledger_detail",
+                "args": {"book": bid, "subject_code": leaf_row["sc"], "from_period": "earliest"},
+                "why": f"查看「{leaf_row['sc']} {leaf_row.get('sn', '')}」逐笔滚动明细（共户可加 keyword 拆户）",
+            })
+
+    paging = payload.get("paging") if isinstance(payload.get("paging"), dict) else {}
+    total = int(payload.get("total") if payload.get("total") is not None else len(compact_rows))
+    returned = len(compact_rows)
+    truncated = bool(
+        payload.get("artifact")
+        or paging.get("has_more")
+        or paging.get("truncated")
+        or (total > returned)
+    )
+    return body, total, returned, truncated, next_calls
+
+
+def _render_search_vouchers(
+    payload: dict[str, Any],
+    *,
+    book: Optional[dict[str, Any]],
+    call_args: Optional[dict[str, Any]],
+) -> tuple[dict[str, Any], int, int, bool, list[dict[str, Any]]]:
+    body: dict[str, Any] = {}
+    next_calls: list[dict[str, Any]] = []
+    bid = book["id"] if book else payload.get("book_id")
+    seen_codes: set[str] = set()
+
+    total = int(payload.get("total") or 0)
+    matched_entries = int(payload.get("matched_entries") or 0)
+    sum_block: dict[str, Any] = {
+        "vouchers": total,
+        "entries": matched_entries,
+    }
+    raw_msum = payload.get("summary")
+    if isinstance(raw_msum, dict):
+        for k in ("debit", "credit", "net"):
+            if raw_msum.get(k) is not None:
+                sum_block[k] = _money_num(raw_msum[k])
+    body["summary"] = sum_block
+
+    raw_items = payload.get("items") or []
+    has_truncated_entries = False
+    compact_rows: list[dict[str, Any]] = []
+    for v in raw_items:
+        if not isinstance(v, dict):
+            continue
+        v_row: dict[str, Any] = _strip_empty({
+            "vid": v.get("voucher_id"),
+            "vn": v.get("voucher_no"),
+            "dt": v.get("voucher_date"),
+            "pc": v.get("period_code"),
+            "status": v.get("status"),
+            "src": v.get("source"),
+            "rmk": v.get("remark"),
+            "sm": v.get("summary_preview"),
+            "cnt": v.get("entry_count"),
+            "debit": _money_num(v.get("total_debit")),
+            "credit": _money_num(v.get("total_credit")),
+            "ver": v.get("version"),
+        })
+        if v.get("is_carry_forward"):
+            v_row["cf"] = True
+        if v.get("attachments"):
+            v_row["att"] = v["attachments"]
+        raw_entries = v.get("entries")
+        if isinstance(raw_entries, list) and raw_entries:
+            e_list = []
+            for e in raw_entries:
+                if not isinstance(e, dict):
+                    continue
+                sc = e.get("subject_code")
+                sn = e.get("subject_name")
+                e_out = _strip_empty({
+                    "sid": e.get("subject_id"),
+                    "sc": sc,
+                    "sn": sn,
+                    "sp": _emit_sp(e.get("subject_path"), sn, sc, seen_codes),
+                    "dr": _short_dir(e.get("direction")),
+                    "amt": _money_num(e.get("amount")),
+                    "sm": e.get("summary"),
+                })
+                if e.get("matched_tokens"):
+                    e_out["hit"] = e["matched_tokens"]
+                if "counterparty_cash" in e:
+                    e_out["cash"] = bool(e["counterparty_cash"])
+                if e.get("counterparty_cash_ambiguous"):
+                    e_out["ambig"] = True
+                if e.get("aux_ref"):
+                    e_out["aux"] = e["aux_ref"]
+                e_list.append(e_out)
+            v_row["entries"] = e_list
+            if not v.get("entries_complete", True):
+                v_row["entries_complete"] = False
+                v_row["entries_returned"] = len(e_list)
+                has_truncated_entries = True
+        if v.get("counterparty_totals"):
+            v_row["cp_totals"] = [
+                _strip_empty({
+                    "sid": c.get("subject_id"),
+                    "sc": c.get("subject_code"),
+                    "sp": c.get("subject_path"),
+                    "dr": _short_dir(c.get("direction")),
+                    "amt": _money_num(c.get("amount")),
+                    "cnt": c.get("entries"),
+                    "cash": True if c.get("is_cash") else None,
+                })
+                for c in v["counterparty_totals"] if isinstance(c, dict)
+            ]
+        compact_rows.append(v_row)
+    body["rows"] = compact_rows
+
+    if payload.get("groups") or payload.get("group_totals"):
+        if isinstance(payload.get("group_totals"), dict):
+            gt = payload["group_totals"]
+            body["group_summary"] = {
+                "vouchers": gt.get("vouchers", 0),
+                "entries": gt.get("entries", 0),
+                "debit": _money_num(gt.get("debit")),
+                "credit": _money_num(gt.get("credit")),
+                "net": _money_num(gt.get("net")),
+                "group_total": payload.get("group_total", 0),
+            }
+        body["groups"] = [
+            _strip_empty({
+                "key": g.get("key"),
+                "label": g.get("label") if g.get("label") != g.get("key") else None,
+                "vouchers": g.get("vouchers"),
+                "entries": g.get("entries"),
+                "debit": _money_num(g.get("debit")),
+                "credit": _money_num(g.get("credit")),
+                "net": _money_num(g.get("net")),
+            })
+            for g in (payload.get("groups") or []) if isinstance(g, dict)
+        ]
+
+    if payload.get("hints"):
+        body["hints"] = payload["hints"]
+
+    # 智能下一步
+    if bid is not None:
+        base_args = dict(call_args or {"book": bid})
+        if total > 0 and not base_args.get("include_entries"):
+            e_args = {**base_args, "include_entries": True}
+            if base_args.get("keyword") or base_args.get("any_keyword") or base_args.get("subject_keyword"):
+                e_args["entries_filter"] = "match_only"
+            next_calls.append({
+                "tool": "search_vouchers",
+                "args": e_args,
+                "why": "展开命中凭证的分录明细",
+            })
+        elif has_truncated_entries and base_args.get("entries_filter") != "match_only":
+            next_calls.append({
+                "tool": "search_vouchers",
+                "args": {**base_args, "include_entries": True, "entries_filter": "match_only"},
+                "why": "仅返回命中条件的分录，跳过复合凭证中的无关分录",
+            })
+        elif total == 0 and not base_args.get("all_years"):
+            wider = {k: v for k, v in base_args.items() if k not in ("year", "years", "period")}
+            wider["all_years"] = True
+            next_calls.append({
+                "tool": "search_vouchers",
+                "args": wider,
+                "why": "当前年度无命中，跨本账套全部年度扩大检索",
+            })
+
+    paging = payload.get("paging") if isinstance(payload.get("paging"), dict) else {}
+    returned = len(compact_rows)
+    truncated = bool(
+        payload.get("artifact")
+        or paging.get("has_more")
+        or paging.get("truncated")
+        or has_truncated_entries
+        or (total > returned)
+    )
+    return body, total, returned, truncated, next_calls
+
+
+def _render_find_subjects(
+    payload: dict[str, Any],
+    *,
+    book: Optional[dict[str, Any]],
+    call_args: Optional[dict[str, Any]],
+) -> tuple[dict[str, Any], int, int, bool, list[dict[str, Any]]]:
+    body: dict[str, Any] = {}
+    next_calls: list[dict[str, Any]] = []
+    raw_items = payload.get("items") or []
+    is_cross = payload.get("book_id") is None
+    has_bal = any(isinstance(r, dict) and r.get("closing") is not None for r in raw_items)
+    seen_codes: set[str] = set()
+
+    bal_period = None
+    leaf_on_page = 0
+    compact_rows: list[dict[str, Any]] = []
+    for r in raw_items:
+        if not isinstance(r, dict):
+            continue
+        code = r.get("code")
+        name = r.get("name")
+        if r.get("is_leaf"):
+            leaf_on_page += 1
+        if not bal_period and r.get("balance_period"):
+            bal_period = r["balance_period"]
+        row: dict[str, Any] = _strip_empty({
+            "book_id": r.get("book_id") if is_cross else None,
+            "book_name": r.get("book_name") if is_cross else None,
+            "sid": r.get("id") or r.get("subject_id"),
+            "sc": code,
+            "sn": name,
+            "sp": _emit_sp(r.get("path"), name, f"{r.get('book_id', '')}:{code}", seen_codes),
+            "lv": r.get("level"),
+            "parent": r.get("parent_code") if r.get("parent_code") is not None else None,
+            "cat": r.get("category_name") or r.get("category"),
+            "dr": _short_dir(r.get("direction")),
+            "leaf": r.get("is_leaf"),
+            "cash": True if r.get("is_cash") else None,
+            "active": False if r.get("active") is False else None,
+        })
+        if r.get("closing") is not None:
+            row["bal"] = _signed_balance_num(r.get("closing"), r.get("side"))
+            row["side"] = r.get("side")
+        compact_rows.append(row)
+
+    total = int(payload.get("total") if payload.get("total") is not None else len(compact_rows))
+    summary: dict[str, Any] = {
+        "total": total,
+        "returned": len(compact_rows),
+        "leaf_on_page": leaf_on_page,
+    }
+    if bal_period:
+        summary["balance_period"] = bal_period
+    if payload.get("by_book"):
+        summary["by_book"] = [
+            {"book_id": b.get("book_id"), "book_name": b.get("book_name"), "count": b.get("count")}
+            for b in payload["by_book"] if isinstance(b, dict)
+        ]
+    body["summary"] = summary
+    body["rows"] = compact_rows
+    if payload.get("hint"):
+        body["hint"] = payload["hint"]
+
+    # 智能下一步
+    if compact_rows:
+        if not has_bal and call_args is not None:
+            next_calls.append({
+                "tool": "find_subjects",
+                "args": {**call_args, "include_balance": True},
+                "why": "附带查询这些科目的最新期末余额",
+            })
+        leaf_hit = next((r for r in compact_rows if r.get("leaf") and r.get("sc")), None)
+        if leaf_hit:
+            target_book = leaf_hit.get("book_id") or (book["id"] if book else payload.get("book_id"))
+            if target_book is not None:
+                next_calls.append({
+                    "tool": "query_ledger_detail",
+                    "args": {"book": target_book, "subject_code": leaf_hit["sc"], "from_period": "earliest"},
+                    "why": f"查看末级科目「{leaf_hit['sc']} {leaf_hit.get('sn', '')}」滚动明细与余额",
+                })
+
+    paging = payload.get("paging") if isinstance(payload.get("paging"), dict) else {}
+    returned = len(compact_rows)
+    truncated = bool(
+        payload.get("artifact")
+        or paging.get("has_more")
+        or paging.get("truncated")
+        or (total > returned)
+    )
+    return body, total, returned, truncated, next_calls
+
+
+def _render_list_books(
+    payload: dict[str, Any],
+) -> tuple[dict[str, Any], int, int, bool, list[dict[str, Any]]]:
+    raw_items = payload.get("items") or []
+    compact_rows: list[dict[str, Any]] = []
+    active_cnt = 0
+    archived_cnt = 0
+    for b in raw_items:
+        if not isinstance(b, dict):
+            continue
+        if b.get("archived"):
+            archived_cnt += 1
         else:
-            tail = f"[truncated] page {page_num} has_more=true (request page={page_num + 1} for next page)"
-        if isinstance(book_paging, dict) and book_paging.get("has_more") is True:
-            b_ret = book_paging.get("returned", 0)
-            b_tot = payload.get("book_total", book_paging.get("total", 0))
-            tail += f"; book_rows showing {b_ret} of {b_tot} (book_has_more=true)"
-        return tail
+            active_cnt += 1
+        name = b.get("name") or ""
+        comp = b.get("company_name") or ""
+        cur_p = b.get("current_year_progress") if isinstance(b.get("current_year_progress"), dict) else None
+        row: dict[str, Any] = {
+            "id": b.get("id"),
+            "name": name,
+        }
+        if comp and comp != name:
+            row["company"] = comp
+        if b.get("aliases"):
+            row["aliases"] = b["aliases"]
+        if b.get("accounting_notes"):
+            row["accounting_notes"] = b["accounting_notes"]
+        if b.get("archived"):
+            row["archived"] = True
+        sy = b.get("start_year")
+        ly = b.get("latest_year")
+        if sy is not None and ly is not None:
+            row["years_span"] = f"{sy}~{ly}" if sy != ly else str(sy)
+        if b.get("current_year") is not None:
+            row["cur_year"] = b["current_year"]
+        if cur_p:
+            row["closed"] = f"{cur_p.get('closed', 0)}/{cur_p.get('total', 12)}"
+            row["vouchers"] = cur_p.get("vouchers", 0)
+            if cur_p.get("year_fully_closed"):
+                row["year_closed"] = True
+        if b.get("years"):
+            row["years"] = [
+                {
+                    "year": y.get("year"),
+                    "closed": f"{y.get('closed', 0)}/{y.get('total', 12)}",
+                    "vouchers": y.get("vouchers", 0),
+                    **({"fully_closed": True} if y.get("year_fully_closed") else {}),
+                }
+                for y in b["years"] if isinstance(y, dict)
+            ]
+        compact_rows.append(row)
 
-    if isinstance(book_paging, dict) and book_paging.get("has_more") is True:
-        page_num = int(book_paging.get("page") or payload.get("page") or 1)
-        b_ret = book_paging.get("returned", 0)
-        b_tot = payload.get("book_total", book_paging.get("total", 0))
-        return (
-            f"[truncated] page {page_num} showing {b_ret} of {b_tot} book_rows "
-            f"(book_has_more=true; request page={page_num + 1} for next page)"
-        )
+    total = int(payload.get("total") if payload.get("total") is not None else len(compact_rows))
+    returned = len(compact_rows)
+    body: dict[str, Any] = {
+        "summary": {"total": total, "active": active_cnt, "archived": archived_cnt},
+        "rows": compact_rows,
+    }
+    next_calls: list[dict[str, Any]] = []
+    if len(compact_rows) == 1 and compact_rows[0].get("id") is not None:
+        next_calls.append({
+            "tool": "get_book_overview",
+            "args": {"book": compact_rows[0]["id"]},
+            "why": f"查看「{compact_rows[0]['name']}」当前期间、资金源与报表模板",
+        })
+    truncated = bool(payload.get("artifact") or total > returned)
+    return body, total, returned, truncated, next_calls
 
-    return None
+
+def _render_book_overview(
+    payload: dict[str, Any],
+    *,
+    book: Optional[dict[str, Any]],
+) -> tuple[dict[str, Any], int, int, bool, list[dict[str, Any]]]:
+    body: dict[str, Any] = {}
+    next_calls: list[dict[str, Any]] = []
+    bid = book["id"] if book else None
+
+    pp = payload.get("posting_progress") if isinstance(payload.get("posting_progress"), dict) else {}
+    cur_p = payload.get("current_period") if isinstance(payload.get("current_period"), dict) else {}
+    last_c = payload.get("latest_closed_period") if isinstance(payload.get("latest_closed_period"), dict) else {}
+    fc = payload.get("fund_coverage") if isinstance(payload.get("fund_coverage"), dict) else {}
+
+    summary = _strip_empty({
+        "current_year": payload.get("current_year"),
+        "current_period": cur_p.get("code"),
+        "latest_closed": last_c.get("code"),
+        "periods_closed": f"{pp.get('periods_closed', 0)}/{pp.get('periods_total', 0)}" if pp else None,
+        "unclosed_since": pp.get("unclosed_since"),
+        "last_voucher_date": pp.get("last_voucher_date"),
+        "statement_coverage": payload.get("statement_coverage"),
+        "fund_sources": fc.get("total"),
+        "with_statement": fc.get("with_statement"),
+    })
+    if summary:
+        body["summary"] = summary
+
+    if payload.get("years"):
+        body["years"] = [
+            _strip_empty({
+                "year": y.get("year"),
+                "closed": f"{y.get('closed', 0)}/{y.get('total', 12)}",
+                "vouchers": y.get("vouchers", 0),
+                "subjects": y.get("subject_count"),
+                "fully_closed": True if y.get("year_fully_closed") else None,
+            })
+            for y in payload["years"] if isinstance(y, dict)
+        ]
+
+    if payload.get("templates"):
+        body["templates"] = [
+            _strip_empty({
+                "id": t.get("id"),
+                "code": t.get("code"),
+                "name": t.get("name"),
+                "type": t.get("type"),
+                "builtin": True if t.get("builtin") else None,
+            })
+            for t in payload["templates"] if isinstance(t, dict)
+        ]
+
+    if payload.get("cash_subjects"):
+        body["cash_subjects"] = [
+            _strip_empty({
+                "sid": c.get("id"),
+                "sc": c.get("code"),
+                "sn": c.get("name"),
+                "leaf": c.get("is_leaf"),
+            })
+            for c in payload["cash_subjects"] if isinstance(c, dict)
+        ]
+
+    # 期间列表：若未筛选年度且超过 20 期，默认只保留最近 15 期 + 所有未结账/有待办期间，避免上下文爆炸
+    raw_periods = payload.get("periods") or []
+    periods_total = len(raw_periods)
+    periods_folded = False
+    if raw_periods:
+        selected = raw_periods
+        if payload.get("period_year_filter") is None and len(raw_periods) > _OVERVIEW_MAX_PERIODS:
+            tail = raw_periods[-_OVERVIEW_RECENT_PERIODS:]
+            tail_ids = {id(x) for x in tail}
+            actionable = [
+                p for p in raw_periods[:-_OVERVIEW_RECENT_PERIODS]
+                if isinstance(p, dict) and (
+                    not p.get("locked")
+                    or (p.get("pending_invoices") or 0) > 0
+                    or (p.get("unmatched_transactions") or 0) > 0
+                )
+            ]
+            selected = actionable + [p for p in tail if id(p) in tail_ids]
+            periods_folded = len(selected) < len(raw_periods)
+
+        body["periods"] = [
+            _strip_empty({
+                "pc": p.get("code"),
+                "locked": bool(p.get("locked")),
+                "vouchers": p.get("vouchers", 0),
+                "cf": p.get("carry_forward_vouchers") if p.get("carry_forward_vouchers") else None,
+                "pending_inv": p.get("pending_invoices") if p.get("pending_invoices") else None,
+                "unmatched_tx": p.get("unmatched_transactions") if p.get("unmatched_transactions") else None,
+            })
+            for p in selected if isinstance(p, dict)
+        ]
+        if periods_folded:
+            body["periods_total"] = periods_total
+            years_avail = sorted({p.get("year") for p in raw_periods if isinstance(p, dict) and p.get("year")})
+            older_years = [y for y in years_avail if y != payload.get("current_year")]
+            if bid is not None and older_years:
+                next_calls.append({
+                    "tool": "get_book_overview",
+                    "args": {"book": bid, "year": older_years[-1], "include": ["periods"]},
+                    "why": f"已折叠历史期间（显示 {len(selected)}/{periods_total} 期）；查看 {older_years[-1]} 年全部期间",
+                })
+
+    if payload.get("fund_sources"):
+        body["fund_sources"] = [
+            _strip_empty({
+                "id": f.get("id"),
+                "kind": f.get("kind"),
+                "name": f.get("name"),
+                "bank": f.get("bank_name"),
+                "acct": f.get("account_no"),
+                "sc": f.get("subject_code"),
+                "has_statement": f.get("has_statement"),
+                "stmts": f.get("statement_count"),
+                "members": f.get("member_book_count") if f.get("kind") == "SHARED_CARD" else None,
+            }, keep_null=frozenset({"has_statement"}))
+            for f in payload["fund_sources"] if isinstance(f, dict)
+        ]
+
+    total = periods_total or len(body.get("years") or [])
+    returned = len(body.get("periods") or body.get("years") or [])
+    truncated = bool(payload.get("artifact") or periods_folded)
+    return body, total, returned, truncated, next_calls
 
 
-def _render_error(payload: dict[str, Any]) -> str:
-    """错误回执极简渲染：保留 error.code / message / detail 与非重复 notes。"""
-    err = payload.get("error") or {}
-    code = err.get("code", "error")
-    message = str(err.get("message") or "").strip()
-    lines = [f"error: {code} | {message}"]
-    detail = err.get("detail")
-    if detail:
-        lines.append(f"detail: {_compact_json(detail)}")
-    notes = [
-        str(n).strip() for n in (payload.get("notes") or [])
-        if str(n).strip() and str(n).strip() != message
+def _render_global_search(
+    payload: dict[str, Any],
+) -> tuple[dict[str, Any], int, int, bool, list[dict[str, Any]]]:
+    body: dict[str, Any] = {}
+    if payload.get("query") is not None:
+        body["query"] = payload["query"]
+    if payload.get("tokens"):
+        body["tokens"] = payload["tokens"]
+    if payload.get("auto_amount_matched"):
+        body["auto_amount"] = _money_num(payload["auto_amount_matched"])
+
+    books_list = payload.get("books") or []
+    subj_list = payload.get("subjects") or []
+    voucher_list = payload.get("vouchers") or []
+    bank_list = payload.get("bank_hits") or []
+    inv_list = payload.get("invoices") or []
+    fs_list = payload.get("fund_sources") or []
+
+    subj_total = int(payload.get("subject_total") or len(subj_list))
+    voucher_total = int(payload.get("voucher_total") or len(voucher_list))
+    bank_total = int(payload.get("bank_total") or len(bank_list))
+    inv_total = int(payload.get("invoice_total") or len(inv_list))
+
+    body["summary"] = {
+        "searched_books": int(payload.get("searched_book_count") or 0),
+        "books": len(books_list),
+        "subjects": subj_total,
+        "vouchers": voucher_total,
+        "fund_sources": len(fs_list),
+        "bank": bank_total,
+        "invoices": inv_total,
+    }
+
+    if payload.get("book_hits"):
+        body["book_hits"] = [
+            _strip_empty({
+                "book_id": h.get("book_id"),
+                "book_name": h.get("book_name"),
+                "year": h.get("year"),
+                "vouchers": h.get("vouchers"),
+                "from": h.get("earliest_date"),
+                "to": h.get("latest_date"),
+            })
+            for h in payload["book_hits"] if isinstance(h, dict)
+        ]
+
+    seen_codes: set[str] = set()
+    if payload.get("touched_subjects"):
+        body["touched_subjects"] = [
+            _strip_empty({
+                "book_id": t.get("book_id"),
+                "book_name": t.get("book_name"),
+                "year": t.get("year"),
+                "sid": t.get("subject_id"),
+                "sc": t.get("code"),
+                "sn": t.get("name"),
+                "sp": _emit_sp(t.get("path"), t.get("name"), f"{t.get('book_id')}:{t.get('code')}", seen_codes),
+                "cat": t.get("category_name") or t.get("category"),
+                "entries": t.get("hit_entries"),
+                "vouchers": t.get("hit_vouchers"),
+                "sampled": True if t.get("sampled") else None,
+            })
+            for t in payload["touched_subjects"] if isinstance(t, dict)
+        ]
+
+    if books_list:
+        body["books"] = [
+            _strip_empty({
+                "book_id": b.get("book_id"),
+                "book_name": b.get("book_name"),
+                "company": b.get("company_name") if b.get("company_name") != b.get("book_name") else None,
+                "aliases": b.get("aliases"),
+                "accounting_notes": b.get("accounting_notes"),
+                "start_year": b.get("start_year"),
+            })
+            for b in books_list if isinstance(b, dict)
+        ]
+
+    if subj_list:
+        body["subjects"] = [
+            _strip_empty({
+                "book_id": s.get("book_id"),
+                "book_name": s.get("book_name"),
+                "year": s.get("year"),
+                "sid": s.get("subject_id"),
+                "sc": s.get("code"),
+                "sn": s.get("name"),
+                "sp": _emit_sp(s.get("path"), s.get("name"), f"{s.get('book_id')}:{s.get('code')}", seen_codes),
+                "cat": s.get("category_name") or s.get("category"),
+                "dr": _short_dir(s.get("direction")),
+                "leaf": s.get("is_leaf"),
+            })
+            for s in subj_list if isinstance(s, dict)
+        ]
+
+    if voucher_list:
+        body["vouchers"] = [
+            _strip_empty({
+                "book_id": v.get("book_id"),
+                "book_name": v.get("book_name"),
+                "vid": v.get("voucher_id"),
+                "vn": v.get("voucher_no"),
+                "dt": v.get("voucher_date"),
+                "pc": v.get("period_code"),
+                "sm": v.get("summary_preview"),
+                "hit_dr": _money_num(v.get("matched_debit")),
+                "hit_cr": _money_num(v.get("matched_credit")),
+                "total_dr": _money_num(v.get("total_debit")),
+                "cnt": v.get("entry_count"),
+                "subjects": v.get("matched_subjects") or None,
+            })
+            for v in voucher_list if isinstance(v, dict)
+        ]
+
+    if fs_list:
+        body["fund_sources"] = [
+            _strip_empty({
+                "id": f.get("source_id"),
+                "kind": f.get("kind"),
+                "name": f.get("name"),
+                "bank": f.get("bank_name"),
+                "acct": f.get("account_no"),
+                "book_id": f.get("book_id"),
+                "book_name": f.get("book_name"),
+                "sc": f.get("subject_code"),
+            })
+            for f in fs_list if isinstance(f, dict)
+        ]
+
+    if bank_list:
+        body["bank_hits"] = [
+            _strip_empty({
+                "source": b.get("source_id"),
+                "book_id": b.get("book_id"),
+                "book_name": b.get("book_name"),
+                "dt": b.get("tx_date"),
+                "dr": b.get("direction"),
+                "amt": _money_num(b.get("amount")),
+                "cp": b.get("counterparty_name"),
+                "sm": b.get("summary"),
+                "st": b.get("status"),
+                "vid": b.get("matched_voucher_id"),
+            })
+            for b in bank_list if isinstance(b, dict)
+        ]
+
+    if inv_list:
+        body["invoices"] = [
+            _strip_empty({
+                "id": i.get("invoice_id"),
+                "book_id": i.get("book_id"),
+                "book_name": i.get("book_name"),
+                "no": i.get("invoice_no"),
+                "dt": i.get("issue_date"),
+                "type": i.get("invoice_type"),
+                "st": i.get("status"),
+                "cp": i.get("counterparty"),
+                "amt": _money_num(i.get("total_incl_tax")),
+                "vid": i.get("voucher_id"),
+                "vn": i.get("voucher_no"),
+                "item": i.get("item_preview"),
+            }, keep_null=frozenset({"vid"}))
+            for i in inv_list if isinstance(i, dict)
+        ]
+
+    raw_actions = [
+        {
+            "tool": act["tool"],
+            "args": dict(act.get("arguments") or {}),
+            "why": act.get("description") or "",
+        }
+        for act in (payload.get("actions") or [])
+        if isinstance(act, dict) and act.get("tool")
     ]
-    if notes:
-        lines.append("notes: " + " ; ".join(notes))
-    return "\n".join(lines)
+    # 按价值排序：优先放直接下钻（query_ledger_detail / get_fund_line / ledger_balance），其次收敛搜索与凭证精查
+    _prio = {"query_ledger_detail": 0, "get_fund_line": 1, "ledger_balance": 2, "global_search": 3, "search_vouchers": 4}
+    next_calls: list[dict[str, Any]] = []
+    seen_tools: dict[str, int] = {}
+    for item in sorted(raw_actions, key=lambda a: _prio.get(a["tool"], 5)):
+        t = item["tool"]
+        if seen_tools.get(t, 0) >= 2:
+            continue
+        seen_tools[t] = seen_tools.get(t, 0) + 1
+        next_calls.append(item)
+
+    total = len(books_list) + subj_total + voucher_total + len(fs_list) + bank_total + inv_total
+    returned = len(books_list) + len(subj_list) + len(voucher_list) + len(fs_list) + len(bank_list) + len(inv_list)
+    count_cut = any(
+        isinstance(payload.get(tk), int) and isinstance(payload.get(lk), list) and payload[tk] > len(payload[lk])
+        for tk, lk in _COUNT_TRUNCATION_PAIRS
+    )
+    truncated = bool(payload.get("artifact") or count_cut or total > returned)
+    return body, total, returned, truncated, next_calls
+
+
+def _render_fund_line(
+    payload: dict[str, Any],
+    *,
+    call_args: Optional[dict[str, Any]],
+) -> tuple[dict[str, Any], int, int, bool, list[dict[str, Any]]]:
+    body: dict[str, Any] = {}
+    next_calls: list[dict[str, Any]] = []
+    body["source"] = _strip_empty({
+        "id": payload.get("source_id"),
+        "kind": payload.get("kind"),
+        "name": payload.get("name"),
+        "bank": payload.get("bank_name"),
+        "acct": payload.get("bank_account_no"),
+        "bank_available": bool(payload.get("bank_available")),
+    })
+    if payload.get("side"):
+        body["side"] = payload["side"]
+
+    if isinstance(payload.get("summary"), dict) and payload["summary"]:
+        s = payload["summary"]
+        body["summary"] = _strip_empty({
+            "tx_count": s.get("transaction_count"),
+            "income": _money_num(s.get("income_total")),
+            "expense": _money_num(s.get("expense_total")),
+            "net": _money_num(s.get("net_change")),
+            "opening": _money_num(s.get("opening_balance")),
+            "closing": _money_num(s.get("closing_balance")),
+            "chain": s.get("chain_status"),
+            "issues": s.get("issue_count") if s.get("issue_count") else None,
+            "statements": _generic_clean(s.get("statements")) if s.get("statements") else None,
+        })
+
+    if isinstance(payload.get("book_summary"), dict) and payload["book_summary"]:
+        bs = payload["book_summary"]
+        bc = _to_decimal(bs.get("closing")) or _ZERO
+        body["book_summary"] = _strip_empty({
+            "opening": _money_num(bs.get("opening")),
+            "debit": _money_num(bs.get("debit")),
+            "credit": _money_num(bs.get("credit")),
+            "closing": _dec_to_json_num(bc),
+            "closing_abs": _dec_to_json_num(abs(bc)),
+            "side": bs.get("side") or _side_of_dec(bc),
+            "entry_count": bs.get("entry_count"),
+        })
+
+    if isinstance(payload.get("comparison"), dict) and payload["comparison"]:
+        body["comparison"] = _generic_clean(payload["comparison"])
+
+    if payload.get("members"):
+        body["members"] = _generic_clean(payload["members"])
+
+    raw_rows = payload.get("rows") or []
+    compact_rows = [
+        _strip_empty({
+            "id": r.get("id"),
+            "dt": r.get("tx_date") or r.get("date"),
+            "dr": r.get("direction"),
+            "amt": _money_num(r.get("amount")),
+            "bal": _money_num(r.get("balance")),
+            "cp": r.get("counterparty_name"),
+            "sm": r.get("summary") or r.get("purpose"),
+            "st": r.get("status"),
+            "vid": r.get("matched_voucher_id"),
+            "owner": r.get("owner_name"),
+            "rec": r.get("reconciled"),
+        }, keep_null=frozenset({"vid"}))
+        for r in raw_rows if isinstance(r, dict)
+    ]
+    if compact_rows or payload.get("side") in ("bank", "both"):
+        body["rows"] = compact_rows
+
+    raw_book_rows = payload.get("book_rows") or []
+    if raw_book_rows or payload.get("side") in ("book", "both"):
+        body["book_rows"] = [
+            _strip_empty({
+                "vid": r.get("voucher_id"),
+                "vn": r.get("voucher_no"),
+                "dt": r.get("voucher_date"),
+                "pc": r.get("period"),
+                "book_id": r.get("book_id") if payload.get("kind") == "SHARED_CARD" else None,
+                "book_name": r.get("book_name") if payload.get("kind") == "SHARED_CARD" else None,
+                "sc": r.get("subject_code"),
+                "sn": r.get("subject_name"),
+                "sm": r.get("summary"),
+                "dr": _short_dir(r.get("direction")),
+                "amt": _money_num(r.get("amount")),
+                "bal": _money_num(r.get("book_balance")),
+                "rec": r.get("reconciled") if r.get("reconciled") else None,
+            })
+            for r in raw_book_rows if isinstance(r, dict)
+        ]
+
+    if payload.get("issues"):
+        body["issues"] = _generic_clean(payload["issues"])
+
+    if call_args and payload.get("side") == "bank":
+        next_calls.append({
+            "tool": "get_fund_line",
+            "args": {**call_args, "side": "both"},
+            "why": "同步拉取账面侧分录与余额，进行银企双侧对照",
+        })
+
+    paging = payload.get("paging") if isinstance(payload.get("paging"), dict) else {}
+    bpaging = payload.get("book_paging") if isinstance(payload.get("book_paging"), dict) else {}
+    if payload.get("side") == "book":
+        total = int(payload.get("book_total") if payload.get("book_total") is not None else len(body.get("book_rows") or []))
+        returned = len(body.get("book_rows") or [])
+    else:
+        total = int(payload.get("total") if payload.get("total") is not None else len(compact_rows))
+        returned = len(compact_rows)
+    truncated = bool(
+        payload.get("artifact")
+        or paging.get("has_more")
+        or paging.get("truncated")
+        or bpaging.get("has_more")
+        or bpaging.get("truncated")
+        or (total > returned)
+    )
+    return body, total, returned, truncated, next_calls
+
+
+def _render_income_expense_trend(
+    payload: dict[str, Any],
+) -> tuple[dict[str, Any], int, int, bool, list[dict[str, Any]]]:
+    body: dict[str, Any] = {}
+    totals = payload.get("totals") if isinstance(payload.get("totals"), dict) else {}
+    summary = _strip_empty({
+        "income": _money_num(totals.get("income")),
+        "expense": _money_num(totals.get("expense")),
+        "net": _money_num(totals.get("net")),
+    })
+    if payload.get("yoy_basis"):
+        summary["yoy_basis"] = payload["yoy_basis"]
+    if isinstance(payload.get("yoy"), dict) and payload["yoy"]:
+        summary["yoy"] = _generic_clean(payload["yoy"])
+    if summary:
+        body["summary"] = summary
+
+    if isinstance(totals.get("subjects_included"), list) and totals["subjects_included"]:
+        body["subjects_included"] = [
+            _strip_empty({
+                "sc": s.get("code"),
+                "sn": s.get("name"),
+                "cat": s.get("category"),
+                "income": _money_num(s.get("income")),
+                "expense": _money_num(s.get("expense")),
+                "cnt": s.get("subject_count"),
+            })
+            for s in totals["subjects_included"] if isinstance(s, dict)
+        ]
+
+    raw_series = payload.get("series") or []
+    body["rows"] = [
+        _strip_empty({
+            "pc": pt.get("period"),
+            "income": _money_num(pt.get("income")),
+            "expense": _money_num(pt.get("expense")),
+            "net": _money_num(pt.get("net")),
+            "has_vouchers": pt.get("has_vouchers"),
+        }, keep_null=frozenset({"has_vouchers"}))
+        for pt in raw_series if isinstance(pt, dict)
+    ]
+
+    if "incomplete_periods" in payload and payload["incomplete_periods"] is not None:
+        body["incomplete_periods"] = payload["incomplete_periods"]
+    if payload.get("books"):
+        body["books"] = _generic_clean(payload["books"])
+
+    total = len(body["rows"])
+    return body, total, total, bool(payload.get("artifact")), []
+
+
+def _render_report_result(
+    payload: dict[str, Any],
+) -> tuple[dict[str, Any], int, int, bool, list[dict[str, Any]]]:
+    body: dict[str, Any] = {}
+    tpl = payload.get("template")
+    if isinstance(tpl, dict):
+        body["template"] = _strip_empty({
+            "code": tpl.get("code"),
+            "name": tpl.get("name"),
+            "type": tpl.get("type"),
+        })
+    if isinstance(payload.get("quality"), dict):
+        body["summary"] = _generic_clean(payload["quality"])
+    if payload.get("columns"):
+        body["columns"] = _generic_clean(payload["columns"])
+    raw_rows = payload.get("rows") or []
+    body["rows"] = _generic_clean(raw_rows)
+    if "checks" in payload and payload["checks"] is not None:
+        body["checks"] = _generic_clean(payload["checks"])
+    if payload.get("books"):
+        body["books"] = _generic_clean(payload["books"])
+    total = len(body["rows"])
+    return body, total, total, bool(payload.get("artifact")), []
 
 
 def _render_batch_query(payload: dict[str, Any]) -> str:
-    """将 ``batch_query`` 的多子调用结果渲染为可读分段块，避免摘要被二次表格转义。"""
-    header = (
-        f"caliber=batch_query | total={payload.get('total', 0)} "
-        f"| succeeded={payload.get('succeeded', 0)} | failed={payload.get('failed', 0)}"
-    )
-    sections = [header]
-    notes = [str(n).strip() for n in (payload.get("notes") or []) if str(n).strip()]
-    if notes:
-        sections.append("notes: " + " ; ".join(notes))
-    artifact = payload.get("artifact")
-    if isinstance(artifact, dict) and artifact.get("url"):
-        aid = artifact.get("artifact_id") or str(artifact["url"]).rstrip("/").rsplit("/", 1)[-1]
-        parts: list[str] = []
-        if aid:
-            parts.append(f"artifact_id={aid}")
-        parts.append(f"url={artifact['url']}")
-        if artifact.get("expires_at"):
-            parts.append(f"expires_at={artifact['expires_at']}")
-        if artifact.get("bytes") is not None:
-            parts.append(f"bytes={artifact['bytes']}")
-        sections.append("artifact: " + " ".join(parts))
+    results_out: list[dict[str, Any]] = []
     for item in payload.get("results") or []:
         if not isinstance(item, dict):
             continue
-        cid = item.get("id", "")
-        tool_name = item.get("tool", "")
+        entry: dict[str, Any] = {
+            "id": item.get("id", ""),
+            "tool": item.get("tool", ""),
+            "ok": bool(item.get("ok")),
+        }
         if item.get("ok"):
-            body = str(item.get("summary") or "").strip()
-            sections.append(f"=== [{cid}] {tool_name} (OK) ===\n{body}")
+            raw_sum = item.get("summary")
+            if isinstance(raw_sum, str) and raw_sum.lstrip().startswith("{"):
+                try:
+                    entry["data"] = json.loads(raw_sum)
+                except ValueError:
+                    entry["data"] = raw_sum
+            else:
+                entry["data"] = raw_sum
         else:
-            ecode = item.get("error_code") or "error"
-            emsg = str(item.get("error_message") or item.get("summary") or "").strip()
-            sections.append(f"=== [{cid}] {tool_name} (ERROR: {ecode}) ===\n{emsg}")
-    truncated_footer = _build_truncated_footer(payload, [])
-    if truncated_footer:
-        sections.append(truncated_footer)
-    return "\n\n".join(sections)
+            entry["error"] = _strip_empty({
+                "code": item.get("error_code") or "error",
+                "message": str(item.get("error_message") or item.get("summary") or "").strip(),
+            })
+        results_out.append(entry)
+
+    total = int(payload.get("total") or len(results_out))
+    returned = len(results_out)
+    artifact = _compact_artifact(payload.get("artifact"))
+    out: dict[str, Any] = {
+        "tool": "batch_query",
+        "caliber": "批量查询",
+        "summary": {
+            "total": total,
+            "succeeded": int(payload.get("succeeded") or 0),
+            "failed": int(payload.get("failed") or 0),
+        },
+        "results": results_out,
+        "total": total,
+        "returned": returned,
+        "truncated": bool(artifact or total > returned),
+    }
+    if artifact:
+        out["artifact"] = artifact
+        out["next"] = [{
+            "tool": "read_artifact",
+            "args": {"artifact_id": artifact["id"], "offset": 0, "limit": 50},
+            "why": "读取完整批量查询落盘结果",
+        }]
+    notes = _clean_notes(payload.get("notes"))
+    if notes:
+        out["notes"] = notes
+    return json.dumps(out, ensure_ascii=False, separators=(",", ":"), default=str)
 
 
-def render_compact(payload: dict[str, Any]) -> str:
-    """将任意 MCP 工具出参 dict 无损渲染为高可读性紧凑文本。"""
+def _render_proposal_result(
+    payload: dict[str, Any],
+    *,
+    tool: str,
+) -> tuple[dict[str, Any], int, int, bool, list[dict[str, Any]]]:
+    body: dict[str, Any] = {}
+    next_calls: list[dict[str, Any]] = []
+    prop = payload.get("proposal")
+    if isinstance(prop, dict):
+        cleaned = _generic_clean(prop)
+        body["proposal"] = cleaned
+        pid = cleaned.get("id")
+        if pid and cleaned.get("status") == "PENDING":
+            next_calls.append({
+                "tool": "get_change_proposal",
+                "args": {"proposal_id": pid},
+                "why": "查询用户复核状态与最终落库回执",
+            })
+        ops = cleaned.get("operations") or []
+        trunc_ops = int(cleaned.get("operations_truncated") or 0)
+        total = len(ops) + trunc_ops
+        return body, total, len(ops), bool(trunc_ops > 0 or payload.get("artifact")), next_calls
+
+    items = payload.get("items") or []
+    body["rows"] = [_generic_clean(x) for x in items]
+    total = len(items)
+    return body, total, total, bool(payload.get("artifact")), next_calls
+
+
+# --------------------------------------------------------------------- 可行动错误渲染
+
+def _enrich_error(
+    code: str,
+    message: str,
+    detail: Any,
+    *,
+    tool: str,
+    call_args: Optional[dict[str, Any]],
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    err_obj: dict[str, Any] = {"code": code, "message": message}
+    next_calls: list[dict[str, Any]] = []
+
+    # 剥离内部 Python 栈帧，保留业务结构化线索
+    if isinstance(detail, dict):
+        clean_detail: dict[str, Any] = {}
+        for k, v in detail.items():
+            if k == "exception":
+                continue
+            clean_detail[k] = _generic_clean(v, key=k)
+        if clean_detail:
+            for k in ("allowed", "valid", "valid_values", "example", "candidates", "available_books", "quality", "checks"):
+                if k in clean_detail:
+                    err_obj[k] = clean_detail.pop(k)
+            if clean_detail:
+                err_obj["detail"] = clean_detail
+
+    # 根据常见错误类型自动补充合法值域与直接可用的示例/下一步
+    if "YYYY-MM" in message and "valid" not in err_obj:
+        err_obj["valid"] = "YYYY-MM（如 '2026-11'），from_period 还支持 'earliest'"
+        if call_args:
+            ex = dict(call_args)
+            for pk in ("period", "from_period"):
+                if pk in ex and not re.match(r"^(\d{4}-\d{2}|earliest)$", str(ex[pk])):
+                    ex[pk] = "2026-11"
+            err_obj["example"] = ex
+    elif "YYYY-MM-DD" in message and "valid" not in err_obj:
+        err_obj["valid"] = "YYYY-MM-DD（如 '2026-11-01'）"
+    elif ("granularity" in message or "粒度" in message) and "valid" not in err_obj:
+        err_obj["valid"] = ["month", "quarter", "year"]
+        if call_args:
+            err_obj["example"] = {**call_args, "granularity": "month"}
+    elif "valid" not in err_obj:
+        m_opts = re.search(r"(?:可用取值|只支持)[：:]\s*([^\n。；]+)", message)
+        if m_opts:
+            opts = [s.strip() for s in re.split(r"[、,/，]", m_opts.group(1)) if s.strip()]
+            if opts:
+                err_obj["valid"] = opts
+
+    # 候选账套（book 名称多命中或未命中）→ 自动生成可直接调用的 next
+    cands = err_obj.get("candidates") or err_obj.get("available_books")
+    if isinstance(cands, list) and cands and tool and tool != "error":
+        for c in cands[:3]:
+            if isinstance(c, dict) and c.get("id") is not None:
+                c_args = dict(call_args or {})
+                c_args["book"] = c["id"]
+                next_calls.append({
+                    "tool": tool,
+                    "args": c_args,
+                    "why": f"改用明确账套「{c.get('name', c['id'])}」(id={c['id']})",
+                })
+
+    return err_obj, next_calls
+
+
+def _render_error(
+    payload: dict[str, Any],
+    *,
+    tool_name: Optional[str] = None,
+    call_args: Optional[dict[str, Any]] = None,
+) -> str:
+    tool = _infer_tool_name(payload, tool_name)
+    err = payload.get("error") if isinstance(payload.get("error"), dict) else {}
+    code = str(err.get("code") or "error")
+    message = str(err.get("message") or "").strip()
+    detail = err.get("detail")
+    err_obj, next_calls = _enrich_error(code, message, detail, tool=tool, call_args=call_args)
+
+    out: dict[str, Any] = {
+        "tool": tool,
+        "caliber": "错误",
+        "error": err_obj,
+        "total": 0,
+        "returned": 0,
+        "truncated": False,
+    }
+    # 保留 render_report 质量闸等挂在顶层的诊断对象
+    for diag_key in ("quality", "checks", "coverage"):
+        val = payload.get(diag_key)
+        if val and diag_key not in err_obj:
+            out[diag_key] = _generic_clean(val)
+    extra_notes = [
+        str(n).strip() for n in (payload.get("notes") or [])
+        if str(n).strip() and str(n).strip() != message
+    ]
+    if extra_notes:
+        out["notes"] = "；".join(extra_notes)
+    if next_calls:
+        out["next"] = next_calls[:3]
+    return json.dumps(out, ensure_ascii=False, separators=(",", ":"), default=str)
+
+
+# --------------------------------------------------------------------- 主入口
+
+def _append_paging_and_artifact_next(
+    next_calls: list[dict[str, Any]],
+    *,
+    tool: str,
+    call_args: Optional[dict[str, Any]],
+    paging: dict[str, Any],
+    artifact: Optional[dict[str, Any]],
+    total: int,
+) -> list[dict[str, Any]]:
+    ordered: list[dict[str, Any]] = []
+    if artifact and artifact.get("id"):
+        ordered.append({
+            "tool": "read_artifact",
+            "args": {"artifact_id": artifact["id"], "offset": 0, "limit": 50},
+            "why": "结果已落盘，分页读取完整数据",
+        })
+    if paging.get("has_more") and tool and call_args is not None:
+        next_page = int(paging.get("page") or 1) + 1
+        ordered.append({
+            "tool": tool,
+            "args": {**call_args, "page": next_page},
+            "why": f"查看第 {next_page} 页（共 {total} 条）",
+        })
+    for item in next_calls:
+        if item not in ordered:
+            ordered.append(item)
+    return ordered[:3]
+
+
+def render_compact(
+    payload: dict[str, Any],
+    *,
+    tool_name: Optional[str] = None,
+    call_args: Optional[dict[str, Any]] = None,
+) -> str:
+    """将任意 MCP 工具出参 dict 无损渲染为面向 LLM 消费的紧凑结构化 JSON。"""
     if not isinstance(payload, dict):
-        return _fmt_kv_value(payload)
+        return json.dumps(payload, ensure_ascii=False, separators=(",", ":"), default=str)
+
+    slot_tool, slot_args, book_names = _slot_context()
+    eff_tool_hint = tool_name or slot_tool
+    eff_args = call_args if call_args is not None else slot_args
 
     if payload.get("caliber") == "error" or payload.get("error"):
-        return _render_error(payload)
+        return _render_error(payload, tool_name=eff_tool_hint, call_args=eff_args)
 
     if payload.get("caliber") == "batch_query" and isinstance(payload.get("results"), list):
         return _render_batch_query(payload)
 
-    caliber = str(payload.get("caliber") or "")
+    tool = _infer_tool_name(payload, eff_tool_hint)
+    caliber = _human_caliber(payload, tool)
+    book = _extract_book(payload, book_names)
+    period = _extract_period(payload, tool)
 
-    # 先识别并记录顶层列式块与 TSV 表，防止 _prune_obj 误删空的 rows={} 或造成同名双块
-    raw_columnar: dict[str, dict[str, Any]] = {}
-    superseded_lists: set[str] = set()
-    for ck in _COLUMNAR_FIELD_NAMES:
-        cv = payload.get(ck)
-        if _is_columnar_block(cv):
-            raw_columnar[ck] = cv
-            superseded_lists.add(ck.removesuffix("_compressed"))
-
-    if isinstance(payload.get("table"), str) and payload["table"]:
-        superseded_lists.add("rows")
-    if isinstance(payload.get("period_table"), str) and payload["period_table"]:
-        superseded_lists.add("period_rows")
-
-    # 裁剪除列式块外的普通字段（列式块内部行解包后单独裁剪，counts 原样保留）
-    pruned_input = {
-        k: v for k, v in payload.items()
-        if k not in raw_columnar
-    }
-    data = _prune_obj(pruned_input)
-
-    # 清除已被 *_compressed 或 table/period_table 替代的空占位列表（防同名双块）
-    for s_key in superseded_lists:
-        if data.get(s_key) == []:
-            data.pop(s_key, None)
-
-    # 解包列式块，并将行数守恒核对（*_counts）前置到顶层块
-    unpacked_tables: list[tuple[str, list[dict[str, Any]]]] = []
-    unpacked_columnar_info: dict[str, bool] = {}
-    columnar_count_kvs: list[str] = []
-    for ck, cv in raw_columnar.items():
-        base_name = ck.removesuffix("_compressed")
-        unpacked_rows = _prune_obj(_unpack_columnar_rows(cv))
-        count_meta = _columnar_count_meta(cv.get("counts"))
-        unpacked_columnar_info["unpacked"] = True
-        if count_meta:
-            unpacked_columnar_info["has_counts"] = True
-            columnar_count_kvs.append(f"{base_name}_counts: " + " ".join(count_meta))
-        unpacked_tables.append((base_name, unpacked_rows))
-
-        smeta = cv.get("subject_meta")
-        if isinstance(smeta, dict) and smeta:
-            meta_rows = _prune_obj([
-                {"subject_id": sid, **attrs}
-                for sid, attrs in smeta.items()
-                if isinstance(attrs, dict)
-            ])
-            if meta_rows:
-                unpacked_columnar_info["has_subjects"] = True
-                unpacked_tables.append((f"{base_name}_subjects", meta_rows))
-
-        zruns = cv.get("zero_period_runs")
-        if isinstance(zruns, list) and zruns:
-            unpacked_columnar_info["has_zero_runs"] = True
-            unpacked_tables.append((f"{base_name}_zero_runs", _prune_obj(zruns)))
-
-    # 静态样板 notes 压缩与列式说明对齐
-    if isinstance(data.get("notes"), list):
-        notes = _compact_notes(
-            data["notes"],
-            unpacked_columnar_info=unpacked_columnar_info,
+    next_calls: list[dict[str, Any]] = []
+    if tool == "query_ledger_detail":
+        body, total, returned, truncated, next_calls = _render_query_ledger_detail(
+            payload, book=book, period=period, call_args=eff_args
         )
-        if notes:
-            data["notes"] = notes
-        else:
-            data.pop("notes", None)
-
-    # 未截断单页省略 page / page_size（兼容已解包的 rows_compressed）
-    if data.get("page") == 1 and not data.get("artifact"):
-        ps = data.get("page_size")
-        main_list = None
-        for key in ("rows", "items", "links", "sources"):
-            if isinstance(data.get(key), list):
-                main_list = data[key]
-                break
-        if main_list is None:
-            for ut_name, ut_rows in unpacked_tables:
-                if ut_name == "rows":
-                    main_list = ut_rows
-                    break
-        if isinstance(ps, int) and isinstance(main_list, list) and len(main_list) < ps:
-            data.pop("page", None)
-            data.pop("page_size", None)
-
-    header_scalars: list[str] = []
-    block_kvs: list[str] = []
-    raw_blocks: list[str] = []
-    table_specs: list[tuple[str, list[dict[str, Any]]]] = []
-
-    summary_obj = data.get("summary")
-    summary_open = summary_obj.get("opening") if isinstance(summary_obj, dict) else None
-
-    for k, v in data.items():
-        if k in _ALL_VERBATIM_FIELDS and isinstance(v, str):
-            if v:
-                rkind = "tsv" if k in _TSV_RAW_FIELDS else "raw"
-                raw_blocks.append(_render_raw_block(k, v, kind=rkind))
-            else:
-                header_scalars.append(f"{k}=\"\"")
-            continue
-
-        if isinstance(v, list) and (not v or isinstance(v[0], dict)):
-            table_specs.append((k, v))
-        elif isinstance(v, dict):
-            if not v:
-                header_scalars.append(f"{k}={{}}")
+    elif tool == "ledger_balance":
+        body, total, returned, truncated, next_calls = _render_ledger_balance(
+            payload, book=book, call_args=eff_args
+        )
+    elif tool == "search_vouchers":
+        body, total, returned, truncated, next_calls = _render_search_vouchers(
+            payload, book=book, call_args=eff_args
+        )
+    elif tool == "find_subjects":
+        body, total, returned, truncated, next_calls = _render_find_subjects(
+            payload, book=book, call_args=eff_args
+        )
+    elif tool == "list_books":
+        body, total, returned, truncated, next_calls = _render_list_books(payload)
+    elif tool == "get_book_overview":
+        body, total, returned, truncated, next_calls = _render_book_overview(payload, book=book)
+    elif tool == "global_search":
+        body, total, returned, truncated, next_calls = _render_global_search(payload)
+    elif tool == "get_fund_line":
+        body, total, returned, truncated, next_calls = _render_fund_line(payload, call_args=eff_args)
+    elif tool == "income_expense_trend":
+        body, total, returned, truncated, next_calls = _render_income_expense_trend(payload)
+    elif tool == "render_report":
+        body, total, returned, truncated, next_calls = _render_report_result(payload)
+    elif tool in ("propose_voucher_changes", "propose_accounting_changes", "get_change_proposal"):
+        body, total, returned, truncated, next_calls = _render_proposal_result(payload, tool=tool)
+    else:
+        # 通用工具（get_shared_card_links / manage_shared_card_links / get_report_design /
+        # modify_report / update_book_notes / read_artifact 等）
+        skip = {
+            "caliber", "notes", "currency", "error", "artifact", "coverage",
+            "paging", "book_id", "book_name", "book", "page", "page_size",
+        }
+        body = {}
+        for k, v in payload.items():
+            if k in skip:
                 continue
-            sub_kv: list[str] = []
-            for sk, sv in v.items():
-                if k == "artifact" and sk == "truncated":
-                    # artifact 截断详情已在末尾 [truncated] 醒目汇总，不再渲染冗余中段表
-                    continue
-                if sk in _ALL_VERBATIM_FIELDS and isinstance(sv, str):
-                    if sv:
-                        rkind = "tsv" if sk in _TSV_RAW_FIELDS else "raw"
-                        raw_blocks.append(_render_raw_block(f"{k}.{sk}", sv, kind=rkind))
-                    else:
-                        sub_kv.append(f"{sk}=\"\"")
-                elif isinstance(sv, list) and sv and isinstance(sv[0], dict):
-                    table_specs.append((f"{k}.{sk}", sv))
-                else:
-                    sub_kv.append(f"{sk}={_fmt_kv_value(sv, key=sk)}")
-            if sub_kv:
-                block_kvs.append(f"{k}: " + " ".join(sub_kv))
-        elif isinstance(v, list):
-            if k == "notes":
-                block_kvs.append("notes: " + " ; ".join(str(x).replace("\n", "\\n") for x in v))
-            else:
-                block_kvs.append(f"{k}: " + _fmt_kv_value(v, key=k))
-        else:
-            header_scalars.append(f"{k}={_fmt_kv_value(v, key=k)}")
-
-    block_kvs.extend(columnar_count_kvs)
-    table_specs.extend(unpacked_tables)
-
-    plans = [
-        _prepare_table_plan(
-            tname,
-            trows,
-            caliber=caliber,
-            drop_opening_if_chained=(summary_open if tname in ("periods", "period_rows") else None),
+            if v is None and k not in ("before", "has_statement", "voucher_id", "matched_voucher_id"):
+                continue
+            if k in ("accounting_notes", "previous_notes", "table", "period_table"):
+                body[k] = v
+                continue
+            body[k] = _generic_clean(v, key=k)
+        # 推断 total / returned / truncated
+        main_list = None
+        for lk in ("rows", "items", "links", "applied", "sources"):
+            if isinstance(body.get(lk), list):
+                main_list = body[lk]
+                break
+        returned = len(main_list) if main_list is not None else 1
+        total = int(payload.get("total")) if payload.get("total") is not None else returned
+        paging_raw = payload.get("paging") if isinstance(payload.get("paging"), dict) else {}
+        truncated = bool(
+            payload.get("artifact")
+            or payload.get("has_more")
+            or paging_raw.get("has_more")
+            or paging_raw.get("truncated")
+            or (total > returned)
         )
-        for tname, trows in table_specs
-    ]
+        if tool == "read_artifact" and payload.get("has_more") and eff_args:
+            next_off = int(payload.get("offset") or 0) + int(payload.get("returned") or 0)
+            next_calls.append({
+                "tool": "read_artifact",
+                "args": {**eff_args, "offset": next_off},
+                "why": f"继续读取产物下一批（已读 {next_off}/{total}）",
+            })
 
-    sections: list[str] = []
-    if header_scalars:
-        sections.append(" | ".join(header_scalars))
-    if block_kvs:
-        sections.append("\n".join(block_kvs))
-    if raw_blocks:
-        sections.extend(raw_blocks)
+    # 组装统一顶层信封（固定字段顺序，模型扫一眼即得答案）
+    envelope_out: dict[str, Any] = {
+        "tool": tool,
+        "caliber": caliber,
+    }
+    if book is not None:
+        envelope_out["book"] = book
+    if period is not None:
+        envelope_out["period"] = period
+    envelope_out["unit"] = "元"
+    envelope_out["sign"] = "借正贷负"
 
-    for plan in plans:
-        tlines = _render_planned_table(plan)
-        sections.append("\n".join(tlines))
+    # 业务主体（summary 在前，明细数组在后）
+    for k, v in body.items():
+        if k not in ("total", "returned", "truncated"):
+            envelope_out[k] = v
 
-    truncated_footer = _build_truncated_footer(payload, plans)
-    if truncated_footer:
-        sections.append(truncated_footer)
+    cov = _compact_coverage(payload.get("coverage"))
+    if cov is not None and (cov.get("completeness") == "NONE" or tool in ("ledger_balance", "query_ledger_detail", "search_vouchers", "income_expense_trend", "render_report")):
+        envelope_out["coverage"] = cov
 
-    return "\n\n".join(sections)
+    envelope_out["total"] = total
+    envelope_out["returned"] = returned
+    envelope_out["truncated"] = bool(truncated)
+
+    paging = payload.get("paging") if isinstance(payload.get("paging"), dict) else {}
+    if truncated or int(paging.get("page") or 1) > 1:
+        if paging:
+            envelope_out["paging"] = _strip_empty({
+                "page": paging.get("page", 1),
+                "page_size": paging.get("page_size_effective") or paging.get("page_size_requested"),
+                "has_more": bool(paging.get("has_more")),
+            })
+
+    artifact = _compact_artifact(payload.get("artifact"))
+    if artifact is not None:
+        envelope_out["artifact"] = artifact
+
+    notes = _clean_notes(payload.get("notes"))
+    if notes:
+        envelope_out["notes"] = notes
+
+    final_next = _append_paging_and_artifact_next(
+        next_calls,
+        tool=tool,
+        call_args=eff_args,
+        paging=paging,
+        artifact=artifact,
+        total=total,
+    )
+    if final_next:
+        envelope_out["next"] = final_next
+
+    return json.dumps(envelope_out, ensure_ascii=False, separators=(",", ":"), default=str)
 
 
 def _extract_dict_from_result(
@@ -1044,44 +2232,15 @@ def _extract_dict_from_result(
     return None
 
 
-_COMPACT_SLOT: contextvars.ContextVar[Optional[dict[str, Any]]] = contextvars.ContextVar(
-    "mcp_compact_slot", default=None
-)
-
-
-def bind_compact_slot() -> tuple[dict[str, Any], contextvars.Token]:
-    """为单次 ``call_tool`` 绑定预渲染槽位，供 ``maybe_spill`` 与出口中间件共享单次渲染结果。"""
-    slot: dict[str, Any] = {}
-    return slot, _COMPACT_SLOT.set(slot)
-
-
-def reset_compact_slot(token: contextvars.Token) -> None:
-    _COMPACT_SLOT.reset(token)
-
-
-def store_prerendered_compact(text: str) -> None:
-    """在 ``maybe_spill`` 中记下已算好的紧凑文本，出口直接复用避免二次 ``render_compact``。"""
-    slot = _COMPACT_SLOT.get()
-    if slot is not None:
-        slot["text"] = text
-
-
 def apply_compact_response(
     result: Any,
     *,
     omit_structured: bool = False,
     pre_rendered: Optional[str] = None,
+    tool_name: Optional[str] = None,
+    call_args: Optional[dict[str, Any]] = None,
 ) -> Any:
-    """在 ``AcctMCPServer.call_tool`` 出口把工具返回值替换为高可读性紧凑文本。
-
-    兼容 MCP Python SDK 的两种返回形态：
-    * ``CallToolResult`` 实例；
-    * ``(content_blocks, structured_dict)`` 二元组。
-
-    ``omit_structured=True`` 时成功与错误路径均一致省略 ``structuredContent``，
-    面向纯 LLM 客户端避免重复发送 JSON；``omit_structured=False`` 时保留原值。
-    遇到非 dict 或序列化异常时 fail-safe 原样返回，不阻断工具调用。
-    """
+    """在 ``AcctMCPServer.call_tool`` 出口把工具返回值替换为 LLM 原生紧凑 JSON。"""
     try:
         if isinstance(result, CallToolResult):
             if pre_rendered is not None and not result.is_error:
@@ -1090,7 +2249,7 @@ def apply_compact_response(
                 payload = _extract_dict_from_result(result.content, result.structured_content)
                 if payload is None:
                     return result
-                compact_text = render_compact(payload)
+                compact_text = render_compact(payload, tool_name=tool_name, call_args=call_args)
             return CallToolResult(
                 content=[TextContent(type="text", text=compact_text)],
                 structured_content=(
@@ -1107,7 +2266,7 @@ def apply_compact_response(
                 payload = _extract_dict_from_result(content, structured)
                 if payload is None:
                     return result
-                compact_text = render_compact(payload)
+                compact_text = render_compact(payload, tool_name=tool_name, call_args=call_args)
             new_content = [TextContent(type="text", text=compact_text)]
             if omit_structured:
                 return CallToolResult(content=new_content, structured_content=None)
@@ -1122,5 +2281,6 @@ __all__ = [
     "bind_compact_slot",
     "render_compact",
     "reset_compact_slot",
+    "store_compact_book",
     "store_prerendered_compact",
 ]

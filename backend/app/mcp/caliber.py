@@ -231,11 +231,18 @@ def find_period_by_code(db: Session, book_id: int, code: str) -> Period:
     first, last = rows[0], rows[-1]
     if norm < first.code:
         raise McpPeriodError(
-            f"该账套从 {first.code} 起才有会计期间，{norm} 在启用之前")
+            f"该账套从 {first.code} 起才有会计期间，{norm} 在启用之前",
+            detail={"valid": f"{first.code} ~ {last.code}", "example": {"period": first.code}},
+        )
     if norm > last.code:
         raise McpPeriodError(
-            f"该账套的最后一个会计期间是 {last.code}，{norm} 还没有到")
-    raise McpPeriodError(f"期间 {norm} 不在该账套的会计期间范围内")
+            f"该账套的最后一个会计期间是 {last.code}，{norm} 还没有到",
+            detail={"valid": f"{first.code} ~ {last.code}", "example": {"period": last.code}},
+        )
+    raise McpPeriodError(
+        f"期间 {norm} 不在该账套的会计期间范围内",
+        detail={"valid": f"{first.code} ~ {last.code}", "example": {"period": last.code}},
+    )
 
 
 def _split_period_code(code: str) -> tuple[int, int]:
@@ -338,7 +345,9 @@ def check_enum(value: Optional[str], allowed: tuple[str, ...], param: str) -> st
     canonical = {item.lower(): item for item in allowed}
     if text not in canonical:
         raise McpBadRequest(
-            f"{param} 只支持 {'、'.join(allowed)}；收到的是 {value!r}。")
+            f"{param} 只支持 {'、'.join(allowed)}；收到的是 {value!r}。",
+            detail={"valid": list(allowed), "example": {param: allowed[0]}},
+        )
     return canonical[text]
 
 
@@ -1072,14 +1081,15 @@ class McpPeriodError(Exception):
     try/except。
     """
 
-    def __init__(self, message: str):
+    def __init__(self, message: str, *, detail: Optional[dict] = None):
         super().__init__(message)
         self.message = message
+        self.detail = detail or {}
 
     def to_error(self):
         from app.mcp.errors import McpBadRequest
 
-        return McpBadRequest(self.message)
+        return McpBadRequest(self.message, detail=self.detail or None)
 
 
 def period_dict(period: Period, *, vouchers: int = 0) -> dict:

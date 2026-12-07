@@ -1678,15 +1678,21 @@ def global_search(
         t0 = touched_subjects_out[0]
         t0_period = last_period.get((t0["book_id"], t0["year"]))
         if t0_period:
+            q_args: dict[str, Any] = {
+                "book": t0["book_id"],
+                "subject_code": t0["code"],
+                "period": t0_period,
+                "from_period": "earliest",
+            }
+            if query and str(query).strip() and auto_amount is None:
+                q_args["keyword"] = str(query).strip()
+                desc = f"跨年查看 {t0['code']} 完整明细账并按「{q_args['keyword']}」拆户核对"
+            else:
+                desc = f"跨年查看 {t0['code']} 的完整明细账"
             actions.append({
                 "tool": "query_ledger_detail",
-                "arguments": {
-                    "book": t0["book_id"],
-                    "subject_id": t0["subject_id"],
-                    "period": t0_period,
-                    "from_period": "earliest",
-                },
-                "description": f"跨年查看 {t0['code']} 的完整明细账（区间超过上限时按提示分段）",
+                "arguments": q_args,
+                "description": desc,
             })
     if fund_sources_out:
         f0 = fund_sources_out[0]

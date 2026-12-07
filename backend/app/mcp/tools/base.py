@@ -431,29 +431,38 @@ def _write_read_audit(principal, tool_name: str, tc: ToolContext) -> None:
 def require_book(tc: ToolContext, book_id: int):
     """账套授权 + 账套存在（单次 JOIN 查询）。**每个带 book_id 的工具都要过这一道。**"""
     from app.mcp.auth import require_book as _require_book
+    from app.mcp.compact import store_compact_book
 
-    return _require_book(tc.db, tc.principal, book_id)
+    resolved = _require_book(tc.db, tc.principal, book_id)
+    store_compact_book(int(resolved.id), getattr(resolved, "name", "") or "")
+    return resolved
 
 
 def resolve_book(tc: ToolContext, book: Union[int, str], *, include_archived: bool = True):
     """解析账套 id 或名称关键词，并完成账套授权校验。"""
+    from app.mcp.compact import store_compact_book
     from app.mcp.params import resolve_book_ref
 
     resolved = resolve_book_ref(tc.db, tc.principal, book, include_archived=include_archived)
     tc.args.setdefault("book_id", int(resolved.id))
+    store_compact_book(int(resolved.id), getattr(resolved, "name", "") or "")
     return resolved
 
 
 def resolve_book_with_link(tc: ToolContext, book: Union[int, str], *, include_archived: bool = True):
     """解析账套 id 或名称关键词，并以单次授权查询返回 ``(book, link)``。"""
+    from app.mcp.compact import store_compact_book
+
     if isinstance(book, int) and not isinstance(book, bool):
         resolved, link = require_book_with_link(tc, int(book))
         tc.args.setdefault("book_id", int(resolved.id))
+        store_compact_book(int(resolved.id), getattr(resolved, "name", "") or "")
         return resolved, link
     raw = str(book or "").strip()
     if raw.isascii() and raw.isdigit():
         resolved, link = require_book_with_link(tc, int(raw))
         tc.args.setdefault("book_id", int(resolved.id))
+        store_compact_book(int(resolved.id), getattr(resolved, "name", "") or "")
         return resolved, link
     resolved = resolve_book(tc, book, include_archived=include_archived)
     _, link = require_book_with_link(tc, int(resolved.id))

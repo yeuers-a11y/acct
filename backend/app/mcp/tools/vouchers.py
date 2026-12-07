@@ -390,23 +390,22 @@ def _subject_code(entry, subject_of) -> str:
     return subject.code if subject else ""
 
 
-def _matched_entry_count(db, book_id: int, selection, entry_filter,
-                         *, selected_ids: Optional[list[int]] = None) -> int:
-    """命中过滤条件的分录条数（跨全部分页，SQL 一次数完）。
-
-    凭证由 ``selection`` 选出（凭证级条件），分录再按 ``entry_filter``
-    （科目/金额/摘要任一命中，方向是硬条件）过滤 —— 与 ``_entry_matches``
-    同一套判据，所以不会出现「凭证命中了但一条分录都没给」。
-    """
+def _matched_entry_stats(db, book_id: int, selection, entry_filter,
+                         *, selected_ids: Optional[list[int]] = None) -> tuple[int, Decimal, Decimal]:
+    """命中过滤条件的分录条数与借贷方合计（跨全部分页，单条 SQL 一次算完）。"""
     if selected_ids is not None:
         if not selected_ids:
-            return 0
+            return 0, _ZERO, _ZERO
         vid_pred = Entry.voucher_id == any_(selected_ids)
     else:
         selected = selection.with_only_columns(Voucher.id).subquery()
         vid_pred = Voucher.id.in_(select(selected.c.id))
     stmt = (
-        select(func.count(Entry.id))
+        select(
+            func.count(Entry.id),
+            func.coalesce(func.sum(case((Entry.direction == "DEBIT", Entry.amount), else_=0)), 0),
+            func.coalesce(func.sum(case((Entry.direction == "CREDIT", Entry.amount), else_=0)), 0),
+        )
         .join(Voucher, Voucher.id == Entry.voucher_id)
         .where(
             Entry.book_id == book_id,
@@ -414,7 +413,17 @@ def _matched_entry_count(db, book_id: int, selection, entry_filter,
             entry_filter,
         )
     )
-    return int(db.scalar(stmt) or 0)
+    row = db.execute(stmt).one_or_none()
+    if row is None:
+        return 0, _ZERO, _ZERO
+    return int(row[0] or 0), money_value(row[1]), money_value(row[2])
+
+
+def _matched_entry_count(db, book_id: int, selection, entry_filter,
+                         *, selected_ids: Optional[list[int]] = None) -> int:
+    cnt, _d, _c = _matched_entry_stats(
+        db, book_id, selection, entry_filter, selected_ids=selected_ids)
+    return cnt
 
 
 def _sort_groups(groups: list[dict], mode: str) -> list[dict]:
@@ -915,6 +924,7 @@ def search_vouchers(
             carry_forward_excluded=exclude_carry_forward,
             year=resolved_year,
             years_searched=(target_years if multi_year else []),
+            summary={"vouchers": 0, "entries": 0, "debit": "0.00", "credit": "0.00", "net": "0.00"},
             total=0, page=page, page_size=page_size,
             paging=paging_block(page=page, requested=requested_size,
                                 effective=page_size, returned=0, total=0,
@@ -949,6 +959,7 @@ def search_vouchers(
                 carry_forward_excluded=exclude_carry_forward,
                 year=resolved_year,
                 years_searched=(target_years if multi_year else []),
+                summary={"vouchers": 0, "entries": 0, "debit": "0.00", "credit": "0.00", "net": "0.00"},
                 total=0, page=page, page_size=page_size,
                 paging=paging_block(page=page, requested=requested_size,
                                     effective=page_size, returned=0, total=0,
@@ -1266,9 +1277,18 @@ def search_vouchers(
         if ((include_entries or include_counterparty) and subject_of) else {}
     )
 
-    matched_entries = (
-        _matched_entry_count(db, book_id, selection, entry_filter, selected_ids=fast_ids)
-        if total else 0)
+    if total:
+        matched_entries, matched_debit, matched_credit = _matched_entry_stats(
+            db, book_id, selection, entry_filter, selected_ids=fast_ids)
+    else:
+        matched_entries, matched_debit, matched_credit = 0, _ZERO, _ZERO
+    matched_summary = {
+        "vouchers": total,
+        "entries": matched_entries,
+        "debit": money_str(matched_debit),
+        "credit": money_str(matched_credit),
+        "net": money_str(matched_debit - matched_credit),
+    }
 
     # **``matched_entries`` 与 ``total`` 不等时才解释这两个数的区别。**
     # 相等说明本次每张凭证恰好只有一条分录命中 —— 那句「两者不是一回事」
@@ -1440,6 +1460,7 @@ def search_vouchers(
         years_searched=(target_years if multi_year else []),
         hints=zero_hints,
         carry_forward_excluded=exclude_carry_forward,
+        summary=matched_summary,
         total=total, page=page, page_size=page_size, items=items,
         paging=paging_block(page=page, requested=requested_size,
                             effective=page_size, returned=len(items),

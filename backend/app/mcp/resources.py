@@ -83,28 +83,30 @@ CALIBER_GUIDE_MD = """\
 * 凡取凭证金额的工具均返回 `coverage`：`vouchers`（区间总张数）、`periods_with_data / periods_total`、`completeness`（`FULL` 或 `NONE`）。`completeness=NONE` 时的 0 表示该区间无业务，不是算错。
 * 返回体过大时服务端自动落盘完整结果并内联预览，同时在 `artifact` 与末尾 `[truncated]` 给出 `artifact_id` 与下载链接。**优先调用 `read_artifact(artifact_id=..., offset=..., limit=..., keyword=..., fields=...)` 分页或筛选剩余行**，无需让用户手工下载；向用户转述时切勿将预览当全量下结论。
 
-## 6. 紧凑响应格式与取值域对照
+## 6. 紧凑 JSON 响应格式与取值域对照
 
-* 顶层元信息按 `k=v | ...` 排列，子对象按 `块名: k=v ...`；表格块输出为 `[块名 n=行数]` + 可选 `const:` + 标准 Markdown 管道表；原文块（`accounting_notes`、`table`）用 `[字段 raw]` / `[字段 tsv]` 无转义包裹。
-* 仅以下默认值省略：`currency=CNY`、`completeness=FULL`、`is_cash=false`、`bank_available=false`。
-* 连续零发生期在默认紧凑模式下自动折叠展示。
+* 默认响应为面向 LLM 消费的紧凑结构化 JSON（单行无多余空白），所有接口统一含顶层元信息：`tool`、`caliber`、`book`、`period`、`unit="元"`、`sign="借正贷负"`、`summary`、`total`、`returned`、`truncated`（恒显式布尔值），以及可选 `notes`（自然语言提醒）与 `next`（最多 3 条可直接执行的 `{tool, args, why}`）。
+* 明细类工具（`query_ledger_detail` / `search_vouchers` / `find_subjects` / `get_fund_line`）未传 `page_size` 时默认返回 20 条 + 全期 `summary`，避免上下文爆炸；`get_book_overview` 历史期间超 20 期时自动保留近期与未结账期间并在 `next` 中给出按年展开调用。
+* 自由多行文本（`accounting_notes`、`previous_notes`、`table`）作为原生 JSON 字符串 100% 无损往返。
 
-| 字段 | 默认紧凑文本（Markdown 表） | JSON / artifact 文件 |
+### 常用行字段短键表
+
+| 短键 | 含义 | 说明 |
 |---|---|---|
-| `direction` | `D`（借）/ `C`（贷） | `DEBIT` / `CREDIT` |
-| 金额字段 | 去小数尾零（`17000`、`10.5`；`profit_difference` 保留两位） | 两位小数字符串 |
-| 转义 | `\\` / `\\|` / `\\n` | 标准 JSON 转义 |
+| `vid` / `vn` | 凭证 id / 凭证号 | 如 `记0030` |
+| `dt` / `pc` | 日期 / 会计期间 | `YYYY-MM-DD` / `YYYY-MM` |
+| `sid` / `sc` / `sn` | 科目 id / 编码 / 名称 | 稳定短键 |
+| `sp` | 科目全路径 | **仅每个科目首次出现时给出**，后续行省略省 token |
+| `sm` | 摘要 | 原文 |
+| `dr` | 方向 | `D`（借）/ `C`（贷）；银行侧为 `IN` / `OUT` |
+| `amt` | 金额 | 裸 JSON 数字（无 `¥`、无千分位），红字冲销为负 |
+| `bal` / `fbal` | 余额 / 拆户余额 | **全站统一借正贷负**（裸 JSON 数字）；`summary` 同时给 `closing`、`closing_abs` 与 `side` |
+| `cp` / `cash` / `ambig` | 对侧科目 / 触及资金 / 复合凭证歧义 | 仅在有值或 `ambig=true` 时输出 |
 
 ### 余额类字段符号约定
 
-| 工具 / 数据块 | 余额字段 | 符号口径 | 方向字段 | 贷方 20000 元示例 |
-|---|---|---|---|---|
-| `find_subjects(include_balance=true)` | `closing` | 非负绝对值 | `side`（借/贷/平） | `closing=20000 side=贷` |
-| `ledger_balance.rows` | `opening` / `closing` | 非负绝对值 | `opening_side` / `side` | `closing=20000 side=贷` |
-| `ledger_balance.period_rows` | `opening` / `closing` | 带符号（借正贷负） | `side` | `closing=-20000 side=贷` |
-| `query_ledger_detail(subject_code=...).summary` | `closing` / `closing_abs` | `closing` 带符号，`closing_abs` 非负 | `side` | `closing=-20000 closing_abs=20000 side=贷` |
-| `query_ledger_detail(subject_code=...).rows` & `periods` | `opening` / `closing` / `book_balance` / `filtered_balance` | 带符号（借正贷负） | 见 `summary.side` | `book_balance=-20000` |
-| `get_fund_line(side="book"|"both")` 账面侧 | `opening` / `closing` / `book_balance` / `aggregate_balance` | 带符号（借正贷负） | `book_side` | `book_balance=-20000` |
+* 紧凑 JSON 出口中，**所有工具的余额字段（`bal`、`open`、`closing`、`book_closing`）均统一为「借正贷负」裸数字**，并与 `side`（`借`/`贷`/`平`）一致；`summary` 同时给 `closing`（带符号）、`closing_abs`（绝对值）与 `side`，彻底消除不同工具间符号口径混用。
+* 底层 `artifact` 完整 JSON 文件与内部 Pydantic 模型保持两位小数字符串（`currency="CNY"`）。
 
 向用户转述金额时按两位小数呈现。
 """

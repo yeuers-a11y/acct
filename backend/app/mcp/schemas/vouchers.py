@@ -111,6 +111,15 @@ class VoucherGroupTotals(_Row):
     credit: str = Field(default="0.00", description="贷方合计")
     net: str = Field(default="0.00", description="净额（借方 − 贷方）")
 
+class VoucherMatchedSummary(_Row):
+    """命中过滤条件的分录全量聚合摘要（覆盖全部分页，免去模型手工加总）。"""
+
+    vouchers: int = Field(default=0, description="命中的凭证总张数")
+    entries: int = Field(default=0, description="命中过滤条件的分录总条数")
+    debit: str = Field(default="0.00", description="命中分录借方合计")
+    credit: str = Field(default="0.00", description="命中分录贷方合计")
+    net: str = Field(default="0.00", description="命中分录净额（借方 − 贷方）")
+
 class SearchVouchersResult(McpResult):
     """``search_vouchers`` 的出参：凭证检索。"""
 
@@ -123,6 +132,9 @@ class SearchVouchersResult(McpResult):
 
     book_id: int = Field(description="账套 id")
     year: int = Field(description="本次查的是哪一年度")
+    summary: Optional[VoucherMatchedSummary] = Field(
+        default=None,
+        description="命中过滤条件的全量聚合摘要（凭证张数、分录条数、借方/贷方/净额合计）")
     items: list[VoucherRow] = Field(default_factory=list, description="命中的凭证")
     total: int = Field(description="命中的**凭证张数**（不是本页条数；分录条数看 matched_entries）")
     page: int = Field(description="当前页号")
