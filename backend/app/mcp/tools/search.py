@@ -108,7 +108,7 @@ _DESC_GLOBAL_SEARCH = (
     "默认扫全部活跃授权账套（include_archived=true 含归档）；支持空格多词 AND、混合标识（如 '2#712'）联合匹配科目路径与摘要，"
     "纯数字 query 自动按绝对值同步反查金额；amount/min_amount/max_amount 按绝对值同时匹配分录、凭证合计、银行流水与发票。"
     "发票查询（scopes=['invoices'] 或全维度）支持按发票号/尾号、购销方名称/税号、项目名/规格、备注、开票人、来源文件名、凭证号及价税合计定位，"
-    "每条命中直接返回是否已记账（recorded、recording_status 及关联凭证号/日期/期间）与发票原件图片链接（image_urls，分页票按页返回）。"
+    "每条命中直接返回是否已记账（recorded、recording_status 及关联凭证号/日期/期间）与发票原件 WebP 图片链接（image_urls，分页票按页返回；请直接原样发送，严禁自行转码为 PNG/JPG）。"
     "返回 book_hits[]（账套×年度分布，不做集团合计）、touched_subjects[]（命中分录最常落脚的科目与 path）、"
     "books/subjects/vouchers/fund_sources/bank_hits/invoices 预览及可直接调用的 actions[]。"
     "注意：vouchers[].total_debit 是整张凭证合计，命中分录自身金额看 matched_debit/matched_credit。"
@@ -1670,6 +1670,12 @@ def global_search(
         if "invoices" in active_scopes else (0, [])
     )
 
+    if any(inv.get("image_urls") for inv in invoices_out):
+        notes.append(
+            "发票原件 image_urls 为公开可访问的 WebP 原图，请直接原样发送"
+            "（优先直接传链接，需传文件时也原样保留 WebP），严禁自行转码为 PNG/JPG 等其它格式。"
+        )
+
     # 若命中账套配置了账套口径备忘，主动提示给 agent（最多 3 本，避免冗长）
     seen_note_books: set[int] = set()
     for bid in (
@@ -1855,15 +1861,15 @@ def global_search(
         if recorded_cnt and unvouchered:
             next_steps.append(
                 f"命中 {invoice_total} 张发票（预览中 {recorded_cnt} 张已记账、{unvouchered} 张未记账）；"
-                "已记账发票可按 voucher_id 调 search_vouchers 查分录，原件图片见 image_urls。")
+                "已记账发票可按 voucher_id 调 search_vouchers 查分录，原件 WebP 图片见 image_urls（请直接原样发送，勿转码为 PNG/JPG）。")
         elif recorded_cnt:
             next_steps.append(
                 f"命中 {invoice_total} 张发票（预览中 {recorded_cnt} 张均已记账）；"
-                "可按 voucher_id 调 search_vouchers 查分录，原件图片见 image_urls。")
+                "可按 voucher_id 调 search_vouchers 查分录，原件 WebP 图片见 image_urls（请直接原样发送，勿转码为 PNG/JPG）。")
         else:
             next_steps.append(
                 f"命中 {invoice_total} 张发票（预览中 {unvouchered} 张尚未生成凭证，recorded=false）；"
-                "原件图片见 image_urls。")
+                "原件 WebP 图片见 image_urls（请直接原样发送，勿转码为 PNG/JPG）。")
         seen_preview_vids = {hit["voucher_id"] for hit in vouchers_out[:2]}
         added_inv_actions = 0
         for inv in invoices_out:

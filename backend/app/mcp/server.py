@@ -29,7 +29,7 @@ INSTRUCTIONS = """\
 
 ## 快速路由（按场景选工具）
 
-* 模糊寻踪 / 不知哪本账或哪一年 / 查发票是否已记账或取发票原件图片 → `global_search`（跨全部活跃账套一次搜科目/凭证/流水/发票/资金源，发票返回 `recorded`/关联凭证与原件 `image_urls`，传 `scopes=["invoices"]` 可专查发票）。
+* 模糊寻踪 / 不知哪本账或哪一年 / 查发票是否已记账或取发票原件图片 → `global_search`（跨全部活跃账套一次搜科目/凭证/流水/发票/资金源，发票返回 `recorded`/关联凭证与原件 WebP `image_urls`（直接原样发送，严禁转码为 PNG/JPG），传 `scopes=["invoices"]` 可专查发票）。
 * 摸清账套现状 → `list_books`（清单）→ `get_book_overview`（一站式拿齐当前期、结账进度、待转发票/未对账流水、报表模板、资金源与口径备忘 `accounting_notes`）。
 * 查科目 / 凭证 / 余额 / 明细 → `find_subjects`（支持不传 `book` 跨账套 + `include_balance`）、`search_vouchers`（检索/分组/反查金额）、`ledger_balance`（科目余额表/逐月趋势，支持 `books` 跨账套）、`query_ledger_detail`（传 `subject_code`/`subject_id` 自动走单科目滚动流水账与共户拆户；传 `code_prefix`/`subject_ids` 自动走多科目月明细与父级小计）。
 * 银行流水与双侧对账 → `get_fund_line`（普通 1002 账户与共享卡统一入口，`side="bank"|"book"|"both"`）、`get_shared_card_links`（人工核对组）。

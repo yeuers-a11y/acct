@@ -162,7 +162,7 @@ class GlobalInvoiceHit(_Row):
     page_span: int = Field(default=1, description="原件页数（分页票 >1）")
     image_urls: list[str] = Field(
         default_factory=list,
-        description="发票原件图片完整 URL 列表（WebP，分页票按页顺序返回；原件缺失时为空数组）",
+        description="发票原件图片完整 URL 列表（WebP 原图，分页票按页顺序返回；原件缺失时为空数组；请直接原样发送，严禁转码为 PNG/JPG）",
     )
 
 class ToolAction(_Row):

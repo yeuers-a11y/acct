@@ -1248,6 +1248,10 @@ def test_global_search_compact_invoice_recorded_and_image_urls():
         "query": "恒大物业",
         "searched_book_count": 1,
         "invoice_total": 2,
+        "notes": [
+            "发票原件 image_urls 为公开可访问的 WebP 原图，请直接原样发送"
+            "（优先直接传链接，需传文件时也原样保留 WebP），严禁自行转码为 PNG/JPG 等其它格式。",
+        ],
         "invoices": [
             {
                 "invoice_id": 101,
@@ -1274,8 +1278,8 @@ def test_global_search_compact_invoice_recorded_and_image_urls():
                 "remark": "2#712租金",
                 "page_span": 2,
                 "image_urls": [
-                    "https://cdn.xins.live/api/print/invoices/9/0.0123456789abcdef.avif",
-                    "https://cdn.xins.live/api/print/invoices/9/1.0123456789abcdef.avif",
+                    "https://cdn.xins.live/api/print/invoices/9/0.0123456789abcdef.webp",
+                    "https://cdn.xins.live/api/print/invoices/9/1.0123456789abcdef.webp",
                 ],
             },
             {
@@ -1310,9 +1314,10 @@ def test_global_search_compact_invoice_recorded_and_image_urls():
     assert inv0["excl_tax"] == 12190.48 and inv0["tax"] == 609.52 and inv0["amt"] == 12800
     assert inv0["items"] == ["房屋租赁费", "物业管理费"]
     assert inv0["image_urls"] == [
-        "https://cdn.xins.live/api/print/invoices/9/0.0123456789abcdef.avif",
-        "https://cdn.xins.live/api/print/invoices/9/1.0123456789abcdef.avif",
+        "https://cdn.xins.live/api/print/invoices/9/0.0123456789abcdef.webp",
+        "https://cdn.xins.live/api/print/invoices/9/1.0123456789abcdef.webp",
     ]
+    assert "WebP" in data["notes"] and "PNG" in data["notes"]
     assert inv1["recorded"] is False
     assert inv1["rec_st"] == "未记账（可生成凭证，待确认）"
     assert "vid" not in inv1 and "vn" not in inv1 and "vdt" not in inv1 and "pc" not in inv1

@@ -404,3 +404,13 @@ def test_余额表分页说明与实际默认一致(tools):
     text = props.get("page_size", {}).get("description", "")
     assert "整张表" in text, text
     assert "不传时按 50" not in text, text
+
+
+def test_全局查询发票图片说明禁止转码PNG(tools):
+    """global_search 的工具说明与服务说明必须明确禁止将 WebP 原图转码为 PNG。"""
+    from app.mcp.server import INSTRUCTIONS
+
+    spec = next(t for t in tools if t.name == "global_search")
+    desc = spec.description or ""
+    assert "image_urls" in desc and "WebP" in desc and "PNG" in desc, desc
+    assert "image_urls" in INSTRUCTIONS and "WebP" in INSTRUCTIONS and "PNG" in INSTRUCTIONS
