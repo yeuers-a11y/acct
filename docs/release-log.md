@@ -12,6 +12,37 @@
 
 ---
 
+## 2026-12-07 · 本地（MCP 返回体第二轮评审优化与表达一致性打磨）`c865d04`
+
+**上的是什么**：**本轮仅本地提交，尚未发布到生产机**，生产机版本仍是 `5868aceeaaf3`。
+本轮 HEAD = `c865d04`（5 个文件，+376 / −134）：
+
+- **消除 `next[].arguments` 期间参数并列与冗余**：`global_search` 生成 `query_ledger_detail` 动作时，若科目在当前在记年度存在，仅传 `from_period="earliest"` 不再并列 `period`（同步修复历史年份命中最多导致误截断漏掉近年明细的隐患；仅历史停用科目保留 `period` 并在 `why` 明确写明「截至 YYYY-MM」）；默认全维度搜索不再输出冗余默认 `scopes`；`compact.py` 增加 `_normalize_next_item` 出口兜底清理；
+- **全站紧凑 JSON 递归零 `null`**：移除 `_strip_empty` 的 `keep_null` 与 `_generic_clean` 的 `None` 白名单，顶层信封拦截 `None`，`query_ledger_detail` 无多级对侧路径省略 `subject_paths`，未匹配银行流水/未入账发票省略 `vid`，未统计的 `has_statement` 省略，空字符串 `review_url: ""` 同步过滤；
+- **业务度量与布尔属性缺失方式全站统一**：无此对象时省略键，业务度量（`hit_dr`/`hit_cr`、`open`/`p_dr`/`p_cr`/`ytd_dr`/`ytd_cr`、`debit`/`credit`/`net`、`income`/`expense`、`v_amt`/`diff`、`cf_vouchers`/`pending_inv`/`unmatched_tx`、`summary.issues`/`errors`/`uncovered`）与业务布尔（`cash`/`ambig`/`leaf`/`cf`/`rec`/`entries_complete`/`has_vouchers`/`archived`/`year_closed`/`fully_closed`/`builtin`/`complete`/`active`/`stale`/`sampled`/`sub`）全站恒显式输出 `0`/`false`；将 `get_book_overview.periods[].cf` 更名为 `cf_vouchers` 消除与布尔 `cf` 的同名异型；
+- **修复 2 处 `notes` 错位/漏网字段名并同步文档**：`get_fund_line` notes 修正为 `book_rows[].dr`（不误指银行侧 `rows[].dr`），`ledger_balance(group_by_period=true)` notes 改写为 `period_rows[].cnt`；同步更新 `INSTRUCTIONS`（6,836 B < 8 KB）与 `cwq://guide/caliber`。
+
+### 闸门
+
+| 闸门 | 结果 | 说明 |
+| --- | --- | --- |
+| 后端 MCP 回归 `tests/test_mcp*.py tests/test_reviewfix_mcp_limits.py` | **836 passed / 0 failed** | `PLUGIN_ENABLED=false MCP_REPORT_WRITES_ENABLED=false`，`-o addopts="" -n 2`（含 `test_mcp_compact.py` 22/22 通过） |
+| 本地开发库 20 项只读契约审计 | **ISSUES=0** | 覆盖 16 本活跃账套、170 分录复合凭证、共享卡与超 60 期报错；总大小 `222,501 B → 126,435 B`（-43.2%），递归零 `null` |
+| 仓库 CI 门禁（`check-forbidden` / `check-doc-orphans` / `check-workflow-pins` / `tools/test_gates.py`） | **全部通过** | `tools/test_gates.py` 10 passed |
+
+**没跑的闸门**：
+
+- **后端非 MCP 全量 pytest 未跑** —— 本轮仅改动 `backend/app/mcp/` 与 `backend/tests/test_mcp_compact.py`，零侵入引擎/模型/REST；待合并发布前再跑全量。
+- **前端测试与构建未跑** —— 本轮未改动 `frontend/`。
+- **发布脚本沙箱演练 / 产物打包 / 生产机发布均未跑** —— 仅本地提交，未触碰生产。
+
+### 已知问题 / 待办
+
+1. 本轮仅本地提交（`master` 领先生产 `5868aceeaaf3`），尚未推送或上线。
+2. 工作区原有未跟踪文件 `backend/tests/test_zz_probe_balance.py` 与 `backend/tests/test_zz_probe_batch.py` 继续保留未纳入提交。
+
+---
+
 ## 2026-12-07 · 生产（MCP 返回体外部评审优化与全工具契约打磨上线）`5868ace`
 
 **上的是什么**：本轮发布 `5868aceeaaf3`（commit `5868aceeaaf3144eaae1779695500a4b88bf0212`，
