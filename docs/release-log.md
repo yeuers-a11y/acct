@@ -12,6 +12,35 @@
 
 ---
 
+## 2026-12-07 · 本地（MCP 全局查询增强发票检索：记账状态反馈与原件图片链接）`28b9bc2`
+
+**上的是什么**：**本轮仅本地提交，尚未发布到生产机**，生产机版本仍是 `f7f77b196e47`。
+本轮 HEAD = `28b9bc2`（8 个文件，+678 / −45）：
+
+- **增强 `global_search` 发票多维度检索**：`backend/app/mcp/tools/search.py` 扩展 `_search_invoices_global`，支持按发票号码/尾号（列值与 `meta.invoice_no`）、购销双方名称与税号、明细项目名与规格型号、票面备注、开票人、来源文件名/批次文件名、凭证号及自由多词中的金额（数值相等，不做前缀误匹配）/开票日期跨授权账套定位；
+- **明确反馈发票记账状态**：按是否已生成凭证的单一口径（复用 `app.invoice.service.effective_status` 兼容关联凭证被删的孤儿记录），一次 JOIN 带出 `recorded`（显式布尔）、`status`、`recording_status`（中文说明）及已记账凭证号/日期/期间，并在 `actions[]` 补充直达 `search_vouchers` 的精查动作；
+- **返回发票原件完整图片链接**：在 `backend/app/invoice/print_pages.py` 新增 `batch_pdf_info`（按批次只读摘要与页数、不触发栅格化）并在 `backend/app/mcp/artifacts.py` 导出 `link_base`，复用 `/api/print/invoices/{batch_id}/{page_index}.{digest}.avif` 生成完整 `image_urls`（优先 `PRINT_ASSET_BASE` CDN 基址，其次站点根地址，分页票按页返回多张）；
+- **同步紧凑 JSON 渲染、说明与测试**：`backend/app/mcp/schemas/search.py`、`backend/app/mcp/compact.py`、`backend/app/mcp/server.py` 同步更新出参契约与工具说明，`backend/tests/test_mcp_global_search.py` 与 `backend/tests/test_mcp_compact.py` 补齐记账状态、孤儿记录、权限隔离、多维度检索、单页/分页 AVIF 拉取与紧凑渲染用例。
+
+### 闸门
+
+| 闸门 | 结果 | 说明 |
+| --- | --- | --- |
+| 后端 MCP 与发票专项回归（11 个测试文件：`test_mcp_global_search`、`test_mcp_compact`、`test_mcp_search_perf`、`test_mcp_tool_descriptions`、`test_mcp_output_contract`、`test_mcp_guardrails`、`test_mcp_optimizations_2026_12_04/05`、`test_invoice_search`、`test_print_invoice_pages/assets`） | **162 passed / 1 skipped / 0 failed** | `PLUGIN_ENABLED=false MCP_REPORT_WRITES_ENABLED=false`，`-o addopts="" -n 2` |
+| 发布流水格式闸门 `python3 tools/check-release-log.py` | **通过** | |
+
+**没跑的闸门**：
+
+- **后端其余全量 pytest 未跑** —— 本轮仅改动 `backend/app/mcp/`、`backend/app/invoice/print_pages.py` 与对应测试，待合并发布前再跑全量。
+- **前端测试与构建未跑** —— 本轮未改动 `frontend/`。
+- **文档四闸 / 发布脚本沙箱演练 / 产物打包 / 生产机发布均未跑** —— 仅本地提交，未触碰生产。
+
+### 已知问题 / 待办
+
+1. 本轮仅本地提交（`master` 领先生产 `f7f77b196e47`），尚未推送或上线。
+
+---
+
 ## 2026-12-07 · 生产（LooseText 对外 JSON Schema 对齐 + 令牌缓存用例断言修复）`f7f77b1`
 
 **上的是什么**：本轮发布 `f7f77b196e47`（commit `f7f77b196e47021826fe4993abd22bce85d10602`，
