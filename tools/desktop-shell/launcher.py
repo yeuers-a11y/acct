@@ -64,6 +64,27 @@ DEFAULT_URL = "https://acct.xins.live"
 CONFIG_FILENAME = "shell.json"
 VERSION = "0.1.0"
 
+#: 壳在 User-Agent 里带的标记。**与服务端逐字一致** ——
+#: 服务端那份在 ``backend/app/core/shellmode.py``（``SHELL_UA_MARKER``）。
+#:
+#: **它是什么用的**：归档账套在普通浏览器里哪儿都不出现，
+#: 只有从这个壳里打开才看得见 —— 服务端靠这个标记分辨
+#: 「这个请求是不是从壳里发出的」。
+SHELL_UA_MARKER = "CWQ-Shell/1.0"
+
+#: 默认的浏览器 UA（不含壳标记）。
+#:
+#: **为什么写一个“像 Chrome”的**：Chromium 的 ``--user-agent`` 是**整体替换**，
+#: 没有「追加到原 UA 后面」这种用法。而 UA 被片段地标记成
+#: 「非常见浏览器」可能让站点走上兼容分支（打印、细浏览器）。
+#: 版本号写一个现代的，站点不按 UA 版本做功能开关（那种写法早被
+#: feature detection 取代了），UA-CH（``navigator.userAgentData``）**不受这个参数影响**，
+#: 那里报的仍然是浏览器真身。
+DEFAULT_BROWSER_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+
 # 应用模式窗口的默认尺寸。Chromium 的 ``--app`` 窗口默认偏小（约 1024x768），
 # 而这个系统的主界面是三栏布局（科目树 + 凭证 + 金额），太窄会挤成一团。
 # Chromium 会把超出屏幕的部分夹回可视区，所以给一个大值是安全的。
@@ -173,6 +194,28 @@ def find_browser(
     return None
 
 
+def shell_user_agent(extra: Sequence[str] = ()) -> str:
+    """壳的 User-Agent。**一定带着壳标记**。
+
+    **为什么壳要改 User-Agent。** 归档账套在普通浏览器里哪儿都不出现，
+    只有从这个壳里打开才看得见 —— 服务端靠 UA 里的标记分辨
+    「这个请求是不是从壳里发出的」（服务端那份约定在
+    ``backend/app/core/shellmode.py``，两边必须逐字一致）。
+
+    **自定义 UA 也行，但标记一定留着**：``extra`` 里若带了
+    ``--user-agent=``，就拿它当底、后面再接上标记 —— 壳模式判不出来
+    比「UA 不够像浏览器」严重得多。
+
+    :param extra: 额外参数（里面可能带 ``--user-agent=``）。
+    """
+    for arg in extra:
+        if arg.startswith("--user-agent="):
+            base = arg.split("=", 1)[1].strip()
+            if base:
+                return f"{base} {SHELL_UA_MARKER}"
+    return f"{DEFAULT_BROWSER_UA} {SHELL_UA_MARKER}"
+
+
 def build_app_args(
     url: str,
     profile_dir: str,
@@ -186,15 +229,21 @@ def build_app_args(
     :param window_size: 窗口尺寸 ``宽,高``。
     :param extra: 额外参数，追加在最后（用户自定义配置用）。
     """
+    # ``--user-agent`` 由壳自己定（要带壳标记），所以从 extra 里摘掉 ——
+    # 留在那儿会变成两个同名参数，Chromium 取最后一个，自定义那个把标记覆掉了。
+    rest = [a for a in extra if not a.startswith("--user-agent=")]
     return [
         f"--app={url}",
         f"--user-data-dir={profile_dir}",
         f"--window-size={window_size}",
+        # **壳标记**：服务端据此判断「这是从壳里打开的」——
+        # 归档账套只在壳里显示（见 backend/app/core/shellmode.py）。
+        f"--user-agent={shell_user_agent(extra)}",
         # 独立 profile 是全新的，Chromium 会弹「首次使用」向导。
         # 对一个记账系统来说，那个向导只会让人以为装错了东西。
         "--no-first-run",
         "--no-default-browser-check",
-        *extra,
+        *rest,
     ]
 
 

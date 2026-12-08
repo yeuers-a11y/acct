@@ -1024,6 +1024,7 @@ def test_head_是本文件认识的那一版():
         "0074_taxdecl_drop_net_items",        # 删掉「应交税费/应交增值税」两项设置（不比净额了）
         "0075_mcp_perf_indexes",              # MCP 性能优化：共享卡、银行流水、凭证与发票高频查询索引补齐
         "0076_book_groups",                   # 账套磁贴的**个人分组**：sys_user_book_group 表 + sys_user_book.group_id
+        "0077_global_archive",               # 账套归档改全局：book.internal_group + 删除旧的每人每账那四列
     }, (
         f"head 变成了 {head_revision()!r} —— 迁移链是不是被改动了？"
         "（新增 revision 的话，把新 head 登记进上面那个集合）")
@@ -1931,3 +1932,118 @@ def test_0049_降级把老列还回来(scratch_0048):
         names = _column_names(eng, schema)
         assert "rejected_voucher_ids" not in names, "降级后新列该没了"
         assert "review_voucher_id" not in names, "降级后待复核候选列该没了"
+
+
+# --------------------------------------------------------------------------
+# 0077：账套归档改全局（旧机制那四列 → 账套级的一列）
+# --------------------------------------------------------------------------
+
+
+@pytest.fixture
+def scratch_at_0076():
+    """一个**停在 0076** 的独立 schema —— 旧机制那四列还在。"""
+    name = "scratch_0077"
+    with engine.begin() as conn:
+        conn.exec_driver_sql(f"DROP SCHEMA IF EXISTS {name} CASCADE")
+        conn.exec_driver_sql(f"CREATE SCHEMA {name}")
+    eng = create_engine(
+        TEST_DB_URL, connect_args={"options": f"-c search_path={name}"})
+    _upgrade(eng, "0076_book_groups")
+    yield eng, name
+    eng.dispose()
+    with engine.begin() as conn:
+        conn.exec_driver_sql(f"DROP SCHEMA IF EXISTS {name} CASCADE")
+
+
+def _cols(eng, schema: str, table: str) -> set[str]:
+    """这个 schema 里某张表有哪些列。
+
+    **必须限定 schema**：information_schema 看的是所有 schema ——
+    主测试库里那张表也在这张视图里，不限定的话断言就成了
+    「主库里有没有这一列」，跟被测的那个 schema 无关。
+    """
+    with eng.connect() as conn:
+        return {r[0] for r in conn.execute(text(
+            "SELECT column_name FROM information_schema.columns "
+            "WHERE table_schema = :s AND table_name = :t"),
+            {"s": schema, "t": table}).all()}
+
+
+def _seed_old_mechanism_book(eng) -> None:
+    """旧机制下的数据：一本账，被某个用户收起过（授权行上的 archived）。"""
+    with eng.begin() as conn:
+        conn.execute(text("""
+            INSERT INTO book (id, company_name, name, start_year, start_month,
+                              subject_code_rule, status, data_version,
+                              created_at, updated_at)
+            VALUES (1, '旧机制公司', '旧机制账套', 2026, 1, '4-2-2-2', 'ACTIVE', 0,
+                    now(), now())
+        """))
+        # failed_logins / lock_level 是 NOT NULL 且**不留 server_default**
+        # （迁移 0002 / 0029 加完就撤了默认，撤默认是为了让人显式写）——
+        # 所以这里必须自己给值。
+        conn.execute(text("""
+            INSERT INTO sys_user (id, username, password_hash, real_name,
+                                  active, is_admin, failed_logins, token_version,
+                                  lock_level, created_at, updated_at)
+            VALUES (1, 'olduser', 'x', '', true, false, 0, 0, 0, now(), now())
+        """))
+        conn.execute(text("""
+            INSERT INTO sys_user_book (user_id, book_id, role, archived,
+                                       archive_hits, archive_at,
+                                       created_at, updated_at)
+            VALUES (1, 1, 'OWNER', true, 3, now(), now(), now())
+        """))
+
+
+def test_0077_升级把旧四列换成账套级一列(scratch_at_0076):
+    """升级：旧机制那四列删掉，账套上多一列 internal_group。
+
+    **旧数据不能丢**：旧机制下被收起过的那本账，在新机制里也收着 ——
+    否则升级后这些账会突然冒出来，比继续收着更糟。
+    """
+    eng, schema = scratch_at_0076
+    _seed_old_mechanism_book(eng)
+    _upgrade(eng, "head")
+
+    book_cols = _cols(eng, schema, "book")
+    link_cols = _cols(eng, schema, "sys_user_book")
+    user_cols = _cols(eng, schema, "sys_user")
+    with eng.connect() as conn:
+        flag = conn.execute(text(
+            "SELECT internal_group FROM book WHERE id = 1")).scalar()
+
+    assert "internal_group" in book_cols, "账套级那一列没加上"
+    assert "archived" not in book_cols, "不该留第二个判据列"
+    assert "archived" not in link_cols, "旧的每人每账那一列该删了"
+    assert "archive_hits" not in link_cols, "旧的计数列该删了"
+    assert "archive_at" not in link_cols, "旧的时刻列该删了"
+    assert "archive_until" not in user_cols, "旧的会话截止列该删了"
+    assert flag is True, "旧机制下收起过的账，升级后不该冒出来"
+
+
+def test_0077_降级把旧四列还回来(scratch_at_0076):
+    """降级：旧四列回来，收起状态按「每个人的那一行都收起了」写回去。
+
+    **新机制是全局的**，降级回每人每账时没有「谁收起的」这一层信息 ——
+    只能记成每个人的那一行都收起了（比原来宽松，但不会假装知道谁收的）。
+    """
+    eng, schema = scratch_at_0076
+    _seed_old_mechanism_book(eng)
+    _upgrade(eng, "head")
+    _downgrade(eng, "0076_book_groups")
+
+    book_cols = _cols(eng, schema, "book")
+    link_cols = _cols(eng, schema, "sys_user_book")
+    user_cols = _cols(eng, schema, "sys_user")
+    with eng.connect() as conn:
+        archived = conn.execute(text(
+            "SELECT archived FROM sys_user_book "
+            "WHERE user_id = 1 AND book_id = 1")).scalar()
+
+    assert "internal_group" not in book_cols, "降级后账套级那一列该没了"
+    assert "archived" in link_cols, "旧的每人每账那一列该回来"
+    assert "archive_hits" in link_cols, "旧的计数列该回来"
+    assert "archive_at" in link_cols, "旧的时刻列该回来"
+    assert "archive_until" in user_cols, "旧的会话截止列该回来"
+    assert archived is True, "收起的状态没写回去"

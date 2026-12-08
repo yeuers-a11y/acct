@@ -43,7 +43,7 @@ AUDITABLE_ARGS = (
     "only_leaf", "active_only", "brief", "include", "side", "source", "source_id",
     "keyword", "subject_keyword",
     "any_keyword", "query", "amount", "min_amount", "max_amount",
-    "match_abs_amount", "scopes", "include_archived", "include_balance",
+    "match_abs_amount", "scopes", "include_balance",
     "status", "row_status", "reconciled",
     "exclude_carry_forward", "group_by", "group_by_period",
     "group_scope", "entries_filter", "include_entries", "include_counterparty",

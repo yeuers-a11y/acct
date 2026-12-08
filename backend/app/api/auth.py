@@ -45,6 +45,8 @@ from app.api.schemas import LoginIn, RegisterIn, TokenOut
 from app.core import audit as core_audit
 from app.core import system_settings
 from app.core import lockout
+from app.accounting import archive
+from app.core import shellmode
 from app.core.config import is_trusted_proxy, settings
 from app.core.db import get_db
 from app.core.deps import (bearer, get_current_user, record_password_failure,
@@ -52,7 +54,7 @@ from app.core.deps import (bearer, get_current_user, record_password_failure,
 from app.core.security import (create_access_token, decode_access_token,
                                hash_password, password_needs_rehash,
                                password_policy_error, verify_password)
-from app.models import (REAL_NAME_MAX_LENGTH, AdminMfaChallenge, SysUser,
+from app.models import (REAL_NAME_MAX_LENGTH, AdminMfaChallenge, Book, SysUser,
                         SysTokenRevocation, UserBook)
 # LoginIpThrottle 直接从定义模块导入而没有走 app.models 的导出桶：
 # 那个桶不属于本条工作线的改动范围，而漏登记的实际后果只是「别人
@@ -1078,8 +1080,11 @@ def login(payload: LoginIn, request: Request, db: Session = Depends(get_db)):
     db.commit()
     token, expires = create_access_token(user.id, user.username, is_admin=bool(user.is_admin),
                                          token_version=user.token_version or 0)
-    books = db.scalars(select(UserBook).where(
-        UserBook.user_id == user.id, UserBook.archived.is_(False))).all()
+    visible_ids = _visible_book_ids(db, user.id, request)
+    roles = dict(db.execute(
+        select(UserBook.book_id, UserBook.role).where(
+            UserBook.user_id == user.id)
+    ).all())
     return TokenOut(
         access_token=token,
         expires_at=expires,
@@ -1088,7 +1093,7 @@ def login(payload: LoginIn, request: Request, db: Session = Depends(get_db)):
             "username": user.username,
             "real_name": user.real_name,
             "is_admin": user.is_admin,
-            "books": [{"id": b.book_id, "role": b.role} for b in books],
+            "books": [{"id": bid, "role": roles.get(bid, "")} for bid in visible_ids],
         },
     )
 
@@ -1104,16 +1109,33 @@ def _mfa_audit(db: Session, action: str, user, detail: str, **extra) -> None:
     core_audit.log_admin_mfa(db, action=action, user=user, detail=detail, **extra)
 
 
-def _mfa_user_payload(db: Session, user: SysUser) -> dict:
+def _visible_book_ids(db: Session, user_id: int, request: Optional[Request] = None) -> list[int]:
+    """这个用户**看得见**的账套 id（登录回执 / ``/me`` 用的那一份）。
+
+    **归档账套带不带进来，由壳模式决定**（见 ``core/shellmode.py``）：
+    普通浏览器里它们哪儿都不出现，壳里正常显示。
+
+    **归档是全局的**（记在 ``book`` 上，不是每人每账）—— 旧机制那套
+    ``sys_user_book.archived`` 已经整套废弃。
+    """
+    shell_mode = shellmode.is_shell_request(request)
+    return [int(book.id) for book, _role, _gid in archive.visible_books(
+        db, user_id, shell_mode=shell_mode)]
+
+
+def _mfa_user_payload(db: Session, user: SysUser, request: Optional[Request] = None) -> dict:
     """令牌里带回的用户信息（与 /login 的 TokenOut.user 同构）。"""
-    books = db.scalars(select(UserBook).where(
-        UserBook.user_id == user.id, UserBook.archived.is_(False))).all()
+    visible_ids = _visible_book_ids(db, user.id, request)
+    roles = dict(db.execute(
+        select(UserBook.book_id, UserBook.role).where(
+            UserBook.user_id == user.id)
+    ).all())
     return {
         "id": user.id,
         "username": user.username,
         "real_name": user.real_name,
         "is_admin": user.is_admin,
-        "books": [{"id": b.book_id, "role": b.role} for b in books],
+        "books": [{"id": bid, "role": roles.get(bid, "")} for bid in visible_ids],
     }
 
 
@@ -1364,7 +1386,7 @@ def mfa_poll(payload: MfaChallengeIn, request: Request,
                emergency=bool(result.emergency))
     db.commit()
     return MfaPollOut(status="VERIFIED", access_token=token, expires_at=expires,
-                      user=_mfa_user_payload(db, user))
+                      user=_mfa_user_payload(db, user, request))
 
 
 @router.post("/mfa/resend", response_model=MfaChallengeOut)
@@ -1551,15 +1573,19 @@ def logout(request: Request, db: Session = Depends(get_db),
 
 
 @router.get("/me")
-def me(user: SysUser = Depends(get_current_user), db: Session = Depends(get_db)):
-    books = db.scalars(select(UserBook).where(
-        UserBook.user_id == user.id, UserBook.archived.is_(False))).all()
+def me(request: Request, user: SysUser = Depends(get_current_user),
+       db: Session = Depends(get_db)):
+    visible_ids = _visible_book_ids(db, user.id, request)
+    roles = dict(db.execute(
+        select(UserBook.book_id, UserBook.role).where(
+            UserBook.user_id == user.id)
+    ).all())
     return {
         "id": user.id,
         "username": user.username,
         "real_name": user.real_name,
         "is_admin": user.is_admin,
-        "books": [{"id": b.book_id, "role": b.role} for b in books],
+        "books": [{"id": bid, "role": roles.get(bid, "")} for bid in visible_ids],
     }
 
 

@@ -17,7 +17,7 @@ from typing import Any, Iterable, Optional, Union
 
 from sqlalchemy.orm import Session
 
-from app.mcp.auth import McpPrincipal, accessible_books_with_archived, require_book
+from app.mcp.auth import McpPrincipal, accessible_books, require_book
 from app.mcp.errors import McpBadRequest, McpNotFoundError
 
 _ALIAS_SPLIT_RE = re.compile(r"[,，;；、\r\n\t]+")
@@ -78,6 +78,8 @@ _CANONICAL_ALIASES: dict[str, tuple[str, ...]] = {
 _REMOVED_CALIBER_HINTS: dict[str, str] = {
     "include_unposted": "财务口径已统一纳入全部凭证，不再区分已记账/未记账，请省略该参数",
     "posted": "财务口径已统一纳入全部凭证，不再按记账状态筛选，请省略该参数",
+    # 归档不再是数据侧的概念：归档账套与普通账套一模一样，一律纳入。
+    "include_archived": "归档只影响界面显示，数据侧不再区分，请省略该参数",
 }
 
 #: 仅做报错纠偏、不做静默映射的易混参数。
@@ -154,12 +156,11 @@ def normalize_tool_arguments(
     return normalized, hints
 
 
-def _book_label_row(book: Any, archived: bool = False) -> dict[str, Any]:
+def _book_label_row(book: Any) -> dict[str, Any]:
     return {
         "id": int(book.id),
         "name": book.name,
         "company_name": getattr(book, "company_name", "") or "",
-        "archived": bool(archived),
     }
 
 
@@ -167,14 +168,12 @@ def resolve_book_ref(
     db: Session,
     principal: McpPrincipal,
     book: Union[int, str],
-    *,
-    include_archived: bool = True,
 ) -> Any:
     """把账套 ID 或名称/关键词解析为已鉴权的 ``Book`` 对象。
 
     * 传整数（或纯数字字符串，如 ``30`` / ``"30"``）：直接走 ``require_book``，零额外查询；
     * 传名称/关键词（如 ``"星悦荟"`` / ``"租金"``）：在当前账号已授权账套中按
-      「精确名/公司名/别名 → 唯一子串（优先活跃账套）」解析；
+      「精确名/公司名/别名 → 唯一子串」解析；
       多命中或零命中均返回带候选清单的结构化错误，供 agent 一步纠偏。
     """
     if isinstance(book, bool):
@@ -187,14 +186,13 @@ def resolve_book_ref(
     if raw.isascii() and raw.isdigit():
         return require_book(db, principal, int(raw))
 
-    rows = accessible_books_with_archived(db, principal)
-    if not include_archived:
-        rows = [(b, role, arch) for b, role, arch in rows if not arch]
+    # **不按归档过滤**：归档只管界面显示，数据侧一律纳入。
+    rows = accessible_books(db, principal)
     needle = raw.casefold()
 
-    exact: list[tuple[Any, bool]] = []
-    partial: list[tuple[Any, bool]] = []
-    for b, _role, archived in rows:
+    exact: list[Any] = []
+    partial: list[Any] = []
+    for b, _role in rows:
         raw_aliases = getattr(b, "aliases", None)
         if isinstance(raw_aliases, str):
             aliases = [a.strip() for a in _ALIAS_SPLIT_RE.split(raw_aliases) if a.strip()]
@@ -205,25 +203,25 @@ def resolve_book_ref(
         names = [b.name or "", getattr(b, "company_name", "") or "", *aliases]
         lowered = [n.casefold() for n in names if n]
         if needle in lowered:
-            exact.append((b, archived))
+            exact.append(b)
         elif any(needle in n for n in lowered):
-            partial.append((b, archived))
+            partial.append(b)
 
-    # 优先精确匹配，其次活跃子串唯一命中，其次全量唯一命中
-    for pool in (exact, [x for x in exact if not x[1]], partial, [x for x in partial if not x[1]]):
+    # 优先精确匹配，其次子串唯一命中
+    for pool in (exact, partial):
         if len(pool) == 1:
-            return pool[0][0]
+            return pool[0]
 
     candidates_pool = exact or partial
     if candidates_pool:
-        cands = [_book_label_row(b, arch) for b, arch in candidates_pool[:10]]
+        cands = [_book_label_row(b) for b in candidates_pool[:10]]
         names_preview = "、".join(f"{c['id']}:{c['name']}" for c in cands)
         raise McpBadRequest(
             f"账套关键词 {raw!r} 匹配到多本账套（{names_preview}），请改传精确的 book id。",
             detail={"query": raw, "candidates": cands},
         )
 
-    avail = [_book_label_row(b, arch) for b, _role, arch in rows if not arch][:12]
+    avail = [_book_label_row(b) for b, _role in rows][:12]
     raise McpNotFoundError(
         f"未找到名称匹配 {raw!r} 的已授权账套；请传正确的 book id（可先调 list_books 查看）。",
         detail={"query": raw, "available_books": avail},
@@ -234,8 +232,6 @@ def resolve_book_refs(
     db: Session,
     principal: McpPrincipal,
     books: Optional[Iterable[Union[int, str]]],
-    *,
-    include_archived: bool = True,
 ) -> list[Any]:
     """批量解析多个账套引用并去重保序。"""
     if not books:
@@ -243,7 +239,7 @@ def resolve_book_refs(
     out: list[Any] = []
     seen: set[int] = set()
     for ref in books:
-        b = resolve_book_ref(db, principal, ref, include_archived=include_archived)
+        b = resolve_book_ref(db, principal, ref)
         if b.id not in seen:
             seen.add(b.id)
             out.append(b)

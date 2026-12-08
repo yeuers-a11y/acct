@@ -48,7 +48,10 @@ def _new_book(db, user, *, name: str, company: str = "", with_access: bool = Tru
     by.init_subjects_at = datetime.now(timezone.utc)
     by.init_subjects_source = "CHART"
     if with_access:
-        db.add(UserBook(user_id=user.id, book_id=b.id, role="OWNER", archived=archived))
+        db.add(UserBook(user_id=user.id, book_id=b.id, role="OWNER"))
+    # **归档落在账套上**（全局），不再是授权行上的一个标记。
+    if archived:
+        b.internal_group = True
     db.commit()
     db.refresh(b)
     return b
@@ -253,49 +256,51 @@ def test_global_search_shared_card_hits_and_cross_year(db, book, admin_user, mak
     assert out["bank_hits"][0]["source_id"] == f"shared_card:{card.id}"
 
 
-def test_global_search_archived_skip_and_guardrails(db, admin_user, principal):
-    """默认跳过归档账套并给恢复提示；无条件扫全库直接报 bad_request。"""
+def test_global_search_archived_book_is_searched_like_a_normal_one(db, admin_user, principal):
+    """**归档不再造成范围差异**（领导要求）；无条件扫全库直接报 bad_request。"""
     arch = _new_book(db, admin_user, name="老历史归档账", archived=True)
     make_arch = build_voucher_factory(db, arch, admin_user)
     make_arch("2026-02-10", dr=[("560207", "777.00", "独家归档词XYZ")], cr=[("1002", "777.00", "付")], posted=True)
 
-    # 默认不搜归档
-    miss = call_tool("global_search", principal, query="独家归档词XYZ")
-    assert miss["voucher_total"] == 0
-    assert miss["skipped_archived_count"] >= 1
-    assert any("include_archived=true" in s for s in miss["next_steps"])
-
-    # 打开 include_archived=true 命中
-    hit = call_tool("global_search", principal, query="独家归档词XYZ", include_archived=True)
+    # 归档账套照常被搜到，与普通账套一模一样
+    hit = call_tool("global_search", principal, query="独家归档词XYZ")
     assert hit["voucher_total"] == 1
     assert hit["book_hits"][0]["book_id"] == arch.id
+    # 输出里连「归档」这个维度都不存在了
+    assert "skipped_archived_count" not in hit
+
+    # include_archived 这个参数整套废弃了：传它会得到明确的纠偏报错
+    err_removed = call_tool_expect_error(
+        "global_search", principal, query="独家归档词XYZ", include_archived=True)
+    assert err_removed.code == "bad_request"
 
     # 无任何过滤条件 → 拒绝裸扫
     err = call_tool_expect_error("global_search", principal)
     assert err.code == "bad_request"
 
 
-def test_list_books_keyword_and_archived_filter(db, book, admin_user, principal):
-    """list_books 支持 keyword 过滤、include_archived=false 与活跃优先排序。"""
+def test_list_books_keyword_and_no_archive_filter(db, book, admin_user, principal):
+    """list_books 支持 keyword 过滤；**归档不再是一个筛选维度**。"""
     arch = _new_book(db, admin_user, name="旧民宿归档", archived=True)
     active = _new_book(db, admin_user, name="新民宿活跃", archived=False)
 
     all_res = call_tool("list_books", principal)
     ids = [row["id"] for row in all_res["items"]]
     assert active.id in ids and arch.id in ids
-    # 活跃账套排在归档账套前面
-    assert ids.index(active.id) < ids.index(arch.id)
+    # 归档账套在清单里与普通账套一样，输出里连标记都没有
+    row = next(r for r in all_res["items"] if r["id"] == arch.id)
+    assert "archived" not in row
 
-    only_active = call_tool("list_books", principal, include_archived=False)
-    active_ids = {row["id"] for row in only_active["items"]}
-    assert active.id in active_ids and arch.id not in active_ids
+    # include_archived 已废弃：传它会得到明确的纠偏报错
+    err_removed = call_tool_expect_error("list_books", principal, include_archived=False)
+    assert err_removed.code == "bad_request"
 
     by_kw = call_tool("list_books", principal, keyword="民宿 活跃")
     assert [row["id"] for row in by_kw["items"]] == [active.id]
 
 
 def test_global_search_sharedcard_respects_book_scope_archive_and_visibility(db, admin_user, principal):
-    """审查 #1 回归：共享卡流水必须严格受 book_ids / include_archived / 用户账套授权收窄。"""
+    """审查 #1 回归：共享卡流水必须严格受 book_ids / 用户账套授权收窄。"""
     from app.core.security import hash_password
     from app.models import (
         SharedCardCard,
@@ -366,11 +371,12 @@ def test_global_search_sharedcard_respects_book_scope_archive_and_visibility(db,
     assert only_a["bank_hits"][0]["book_id"] == book_a.id
     assert only_a["bank_hits"][0]["book_name"] == book_a.name
 
-    # 场景 2：include_archived=False 时不能返回归档账套 book_arch 里的共享卡流水
-    no_arch = call_tool(
-        "global_search", principal, query="隔离探针SC_ARCH", include_archived=False, scopes=["bank"],
+    # 场景 2：归档账套的共享卡流水照常可见（归档不是数据边界）
+    arch_rows = call_tool(
+        "global_search", principal, query="隔离探针SC_ARCH", scopes=["bank"],
     )
-    assert no_arch["bank_total"] == 0
+    assert arch_rows["bank_total"] == 1
+    assert arch_rows["bank_hits"][0]["book_id"] == book_arch.id
 
     # 场景 3：visible_to_all 卡（仅 book_a 为启用成员，因此 viewer 可见该卡），
     # 但其中一份对账单落在主人私有账套 book_private 里 → 仅授权 book_a 的普通用户绝不能读到 book_private 的流水
@@ -770,3 +776,30 @@ def test_global_search_invoice_image_urls_single_multipage_and_base(
     assert res_cdn["invoices"][0]["image_urls"][0].startswith(
         f"https://cdn.xins.live/api/print/invoices/{b_single.id}/0."
     )
+
+
+def test_mcp_output_has_no_archive_dimension(db, admin_user, principal):
+    """**MCP 输出里不该再有「归档」这个维度**（领导要求：数据侧不做区分）。
+
+    旧机制残留过三处：账套解析失败时的候选清单、list_books 的每一行、
+    压缩后的汇总。三处现在都必须查不到归档标记 —— 归档只管界面显示。
+    """
+    from app.mcp.compact import _render_list_books
+    from app.mcp.params import _book_label_row
+
+    b = _new_book(db, admin_user, name="口径一致", archived=True)
+
+    # 1) 候选清单（账套关键词多本匹配时的回执）
+    label = _book_label_row(b)
+    assert "archived" not in label
+    assert label["id"] == b.id
+
+    # 2) list_books 的每一行
+    res = call_tool("list_books", principal)
+    item = next(r for r in res["items"] if r["id"] == b.id)
+    assert "archived" not in item
+    assert "internal_group" not in item
+
+    # 3) 压缩视图的汇总
+    body, *_ = _render_list_books(res)
+    assert "archived" not in body["summary"]

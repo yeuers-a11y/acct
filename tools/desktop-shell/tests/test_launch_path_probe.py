@@ -161,11 +161,17 @@ class ExpectedArgsTest(unittest.TestCase):
         self.args = probe.expected_browser_args(self.layout)
 
     def test_shape(self):
-        self.assertEqual(len(self.args), 5)
+        self.assertEqual(len(self.args), 6)
         self.assertEqual(self.args[0], "--app=https://acct.xins.live")
         self.assertEqual(self.args[2], "--window-size=1360,880")
-        self.assertEqual(self.args[3], "--no-first-run")
-        self.assertEqual(self.args[4], "--no-default-browser-check")
+        self.assertEqual(self.args[4], "--no-first-run")
+        self.assertEqual(self.args[5], "--no-default-browser-check")
+
+    def test_user_agent_arg_carries_the_shell_marker(self):
+        """壳必须带 UA 标记 —— 归档账套靠它分辨。"""
+        ua = self.args[3]
+        self.assertTrue(ua.startswith("--user-agent="), ua)
+        self.assertIn(probe.EXPECTED_SHELL_UA_MARKER, ua)
 
     def test_profile_arg_is_absolute(self):
         """相对路径会被解析到随机的工作目录 —— 双击时那个目录是随机的。"""

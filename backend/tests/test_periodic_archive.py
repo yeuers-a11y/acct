@@ -5,6 +5,9 @@
 没有授权的人照样进不去；但**宿主自己的后台流程**（每日 07:17 的周期记账
 扫描、共享卡对账）该能碰到它。
 
+**那道闸门现在整套没了**（归档不拒读），这里的用例就是说明：
+归档不会把宿主的后台流程打断。
+
 2026-11-23 那次线上失败就是这么来的：``app/periodic/ctx.py`` 读自己那四张
 表时直接调 ``get_my_book``，撞上了归档会话闸门；两本收着的账（租金、物业）
 把整轮扫描拖成 FAILED，凭证一张也没记上。
@@ -25,14 +28,14 @@ from app.periodic.service import monthly_posting
 
 
 def _archive(db, user_id: int, book_id: int) -> None:
-    """把这本账收起来，并让用户的归档会话过期（闸门的判据）。"""
-    link = db.scalar(select(UserBook).where(
-        UserBook.user_id == user_id, UserBook.book_id == book_id))
-    link.archived = True
-    link.archive_hits = 5
-    link.archive_at = datetime.now(timezone.utc)
-    user = db.get(SysUser, user_id)
-    user.archive_until = datetime.now(timezone.utc) - timedelta(seconds=1)
+    """把这本账放进内置的「内部账套分组」（= 归档）。
+
+    **旧机制那套整套废弃了**：``sys_user_book.archived`` / ``archive_hits`` /
+    ``archive_at`` / ``sys_user.archive_until`` 都删了。归档现在是**全局**的、
+    **只管界面显示**的，不再是「会话到期就拒读」的一道闸门。
+    """
+    book = db.get(Book, book_id)
+    book.internal_group = True
     db.commit()
 
 

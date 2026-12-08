@@ -186,7 +186,7 @@ import { landingOf, menuKeyOf, navTree, visibleNav } from '@/router/nav'
 import { GRANTS_CHANGED_EVENT } from '@/utils/grantsEvent'
 import { notifyManualRefresh } from '@/utils/manualRefreshEvent'
 import { prefetchRouteChunk } from '@/utils/routePrefetch'
-import { bookSelectOptions, pushTap, resetTaps } from '@/utils/bookListSlot'
+import { bookSelectOptions } from '@/utils/bookListSlot'
 import { groupSections } from '@/utils/bookGroups'
 import { FOREGROUND_REFRESH_EVENT } from '@/composables/useForegroundRefresh'
 import { useDataVersionWatch } from '@/composables/useDataVersionWatch'
@@ -205,7 +205,7 @@ const tabs = useTabsStore()
 const route = useRoute()
 const router = useRouter()
 
-// 收起账套不在公开 store.books 里，顶栏仍要把当前这一本的名称显示出来。
+// 顶栏下拉的选项。列表里没有的那一本也补上去（下拉会把当前值显示成裸 id）。
 const topBookOptions = computed(() => bookSelectOptions(store.books, store.currentBook))
 
 /**
@@ -422,17 +422,6 @@ async function refreshView() {
 /** 当前标签页 / 侧栏高亮的 key —— 凭证三种路由共用一个入口，所以不能直接用 route.name */
 const activeKey = computed(() => menuKeyOf(route.name))
 
-// 收起会话到期或 403：先把当前数据页的标签收掉，再回公开账套列表。
-// 凭证页 URL 里没有账套 id，单靠标签路径判断不出它属于哪本账，所以这里
-// 只认当前标签 —— 这正是会话结束时唯一确定要撤走的那一页。
-watch(() => store.archiveExitPending, (pending) => {
-  if (!pending) return
-  store.archiveExitPending = false
-  if (route.name === 'books') return
-  if (activeKey.value) tabs.close(activeKey.value, activeKey.value)
-  void router.replace({ name: 'books' })
-})
-
 /** 当前该亮哪个顶部模块：以当前路由在菜单里的归属为准，而不是记住上次点的那个。
  *  记住会出岔子：手敲地址栏进 /users 时顶部还亮着「凭证处理」，侧栏也跟着空。 */
 const activeModuleObj = computed(
@@ -468,23 +457,12 @@ function prefetch(name) {
   prefetchRouteChunk(router, name)
 }
 
-/**
- * 连点计数。只在账套管理页上累积。
+/** 回首页：去账套管理页。
  *
- * 判定在 utils/bookListSlot.js（纯函数），这里只负责把点击翻译成一次计数。
+ * **旧的「连点三次开收起的那一批」整套废弃了**：归档现在是全局的、
+ * 只管界面显示的，不再需要一道手势才能看见它。
  */
-let taps = resetTaps()
-
 function onHomeClick() {
-  // 不在账套管理页上的那一次：计数清空 —— 这一页的点击不算账套管理页上的。
-  if (route.name !== 'books') {
-    taps = resetTaps()
-    router.push('/books')
-    return
-  }
-  const result = pushTap(taps, Date.now(), store.archiveLimits)
-  taps = result.taps
-  if (result.fired) void store.openArchivedList()
   router.push('/books')
 }
 
@@ -628,8 +606,6 @@ watch(() => `${route.name} ${route.fullPath || route.path}`, () => {
   // 用户点「新增凭证」重新开一张时，不该被带回刚才那张 ——
   // 那个记号只对「同一段路里的重挂」有用（重挂不换路由，所以这里也不会清它）。
   store.createdVoucher = null
-  // 会话到期了就退回公开的那一批。
-  store.checkArchiveSession?.()
 }, { immediate: true })
 
 // 登出把标签清掉：下一个登录的人不该看见上一个用户开着的页面
@@ -640,10 +616,6 @@ watch(
   () => route.name,
   (name) => {
     if (name !== 'books') store.setLastCreatedBook(0)
-    // 连点计数只在账套管理页上成立：离开那一页就清掉。
-    if (name !== 'books') taps = resetTaps()
-    // 会话到期了就退回公开的那一批。
-    store.checkArchiveSession()
   }
 )
 

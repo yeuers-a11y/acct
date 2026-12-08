@@ -397,12 +397,12 @@ def require_book_access(db: Session, principal: McpPrincipal, book_id: int) -> U
 
     **全局只读查询账号没有 ``UserBook`` 行**（它在授权表里一行都没有 ——
     它的可见范围是「全集」，不靠行来表达）。所以这里给它返回一条
-    **合成的、不落库的** ``UserBook``：``role=VIEWER``、``archived=False``。
+    **合成的、不落库的** ``UserBook``：``role=VIEWER``。
 
-    **为什么合成一条而不是返回 ``None``**：调用方要拿 ``link.role`` 与
-    ``link.archived``（如 ``mcp_proposals.py`` 的提案回读），返回 ``None``
+    **为什么合成一条而不是返回 ``None``**：调用方要拿 ``link.role``
+    （如 ``mcp_proposals.py`` 的提案回读），返回 ``None``
     会让它们各自去判「有没有行」—— 同一件事两处写法。对调用方来说，
-    「这个主体在这个账套上是 VIEWER、没归档」就是全部事实。
+    「这个主体在这个账套上是 VIEWER」就是全部事实。
 
     **合成行不会变成写入的通行证**：提案、账务动作、报表改动这三条写路径
     都**自己**查 ``UserBook``（提案 ``accounting/mcp_proposals.py``、
@@ -445,7 +445,7 @@ def _synthetic_readonly_link(user_id: int, book_id: int) -> UserBook:
     所以任何依赖「授权表里有没有这行」的写入口都会挡住它。
     """
     return UserBook(user_id=user_id, book_id=book_id,
-                    role=READONLY_ALL_BOOKS_ROLE, archived=False)
+                    role=READONLY_ALL_BOOKS_ROLE)
 
 
 def require_book_with_link(
@@ -453,7 +453,7 @@ def require_book_with_link(
 ) -> tuple[Book, UserBook]:
     """账套授权 + 账套存在，**一次 JOIN 同时拿到账套与角色**。
 
-    顺序与 ``core/deps.get_my_book`` 一致。需要 ``role`` / ``archived`` 的
+    顺序与 ``core/deps.get_my_book`` 一致。需要 ``role`` 的
     调用方（如 ``accounting_context``）用这一个函数就够了；先
     :func:`require_book` 再 :func:`require_book_access` 会把 ``sys_user_book``
     连查两遍，而两份答案本来就出自同一条授权事实。
@@ -503,29 +503,6 @@ def accessible_books(db: Session, principal: McpPrincipal) -> list[tuple[Book, s
     能读该用户**所有**账套，签发人必须当场知情。
     """
     return _book_rows(db, principal.user_id, readonly_all=principal.is_readonly_all_books)
-
-
-def accessible_books_with_archived(
-    db: Session, principal: McpPrincipal
-) -> list[tuple[Book, str, bool]]:
-    """同 :func:`accessible_books`，额外顺手带回 ``UserBook.archived``（省一次二次查表）。"""
-    readonly_all = (
-        principal.is_readonly_all_books
-        if principal.is_readonly_all_books is not None
-        else is_readonly_all_books(db, principal.user_id)
-    )
-    if readonly_all:
-        books = db.scalars(
-            select(Book).order_by(Book.company_name, Book.name)
-        ).all()
-        return [(book, READONLY_ALL_BOOKS_ROLE, False) for book in books]
-    rows = db.execute(
-        select(Book, UserBook.role, UserBook.archived)
-        .join(UserBook, UserBook.book_id == Book.id)
-        .where(UserBook.user_id == principal.user_id)
-        .order_by(UserBook.sort_order.asc().nulls_last(), Book.company_name, Book.name)
-    ).all()
-    return [(book, role, bool(archived)) for book, role, archived in rows]
 
 
 def _book_rows(db: Session, user_id: int, *, readonly_all: Optional[bool] = None) -> list[tuple[Book, str]]:

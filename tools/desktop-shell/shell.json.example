@@ -17,6 +17,8 @@
   "browser_args": [],
   "_browser_args": [
     "追加给浏览器的原始参数，可重复。",
-    "例：[\"--lang=zh-CN\", \"--force-device-scale-factor=1.25\"]"
+    "例：[\"--lang=zh-CN\", \"--force-device-scale-factor=1.25\"]",
+    "注意：壳会自己带一个 --user-agent（里面有 CWQ-Shell/1.0），",
+    "这里再写 --user-agent 的话，以你这个为底、壳标记仍然追在后面 —— 标记丢了就判不出来壳模式。"
   ]
 }

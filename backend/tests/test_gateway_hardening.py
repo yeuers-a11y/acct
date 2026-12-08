@@ -111,7 +111,7 @@ def test_护栏拒绝要写日志(client, auth, monkeypatch, caplog):
     唯一能看见的痕迹是用户截图里的那句报错。"""
     import app.api.system as system_mod
 
-    monkeypatch.setattr(system_mod, "_links_by_user", lambda db: (_ for _ in ()).throw(
+    monkeypatch.setattr(system_mod, "_links_by_user", lambda db, hidden=None: (_ for _ in ()).throw(
         _dbapi_error("23514", "凭证 记001 已记账，不能删除。请先反记账再删")))
 
     with caplog.at_level(logging.WARNING, logger="cwq"):
@@ -130,7 +130,7 @@ def test_护栏4xx仍然回中文提示(client, auth, monkeypatch):
     （``RAISE EXCEPTION`` 里的原文），不是数据库内部结构。"""
     import app.api.system as system_mod
 
-    monkeypatch.setattr(system_mod, "_links_by_user", lambda db: (_ for _ in ()).throw(
+    monkeypatch.setattr(system_mod, "_links_by_user", lambda db, hidden=None: (_ for _ in ()).throw(
         _dbapi_error("23514", "凭证 记001 已记账，不能删除。请先反记账再删")))
 
     r = client.get("/api/system/users", headers=auth)

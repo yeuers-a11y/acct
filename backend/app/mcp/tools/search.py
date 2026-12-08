@@ -15,8 +15,8 @@
    ``voucher_id`` / ``source_id`` / ``invoice_id``），不把跨账套金额混成一个
    未定义的集团总额。
 2. **单条批量 SQL 下推**：全部权限收窄都在 SQL 层通过 ``book_id = ANY(...)``
-   完成，不在 Python 里按账套循环查询；默认跳过已收起归档的账套
-   （``include_archived=false``），既降噪又提速。
+   完成，不在 Python 里按账套循环查询；**归档不再是范围差异**（归档账套照常纳入，
+   见 app/accounting/archive.py）。
 3. **防呆容错**：
    * 支持空格多词 AND 分词（``"张三 租金"`` 拆成同时命中 ``张三`` 和 ``租金``）；
    * 凭证检索同时搜凭证号、备注、分录摘要 **以及科目编码/名称**；
@@ -47,7 +47,7 @@ from app.bankstatement.caliber import BANK_ACCOUNT_PREFIXES
 from app.invoice import print_pages
 from app.invoice.service import counterparty as invoice_counterparty, effective_status as invoice_effective_status
 from app.mcp.artifacts import link_base as artifact_link_base
-from app.mcp.auth import accessible_books_with_archived
+from app.mcp.auth import accessible_books
 from app.mcp.caliber import (
     CATEGORY_CN,
     SearchClause,
@@ -105,7 +105,7 @@ MAX_GLOBAL_LIMIT = 50
 
 _DESC_GLOBAL_SEARCH = (
     "跨账套、跨年度、跨实体的一站式模糊定位入口（用户没说清账套/年度/来源时首选）。"
-    "默认扫全部活跃授权账套（include_archived=true 含归档）；支持空格多词 AND、混合标识（如 '2#712'）联合匹配科目路径与摘要，"
+    "扫全部授权账套（**归档账套照常纳入，归档不再是范围差异**）；支持空格多词 AND、混合标识（如 '2#712'）联合匹配科目路径与摘要，"
     "纯数字 query 自动按绝对值同步反查金额；amount/min_amount/max_amount 按绝对值同时匹配分录、凭证合计、银行流水与发票。"
     "发票查询（scopes=['invoices'] 或全维度）支持按发票号/尾号、购销方名称/税号、项目名/规格、备注、开票人、来源文件名、凭证号及价税合计定位，"
     "每条命中直接返回是否已记账（recorded、recording_status 及关联凭证号/日期/期间）与发票原件 WebP 图片链接（image_urls，分页票按页返回；请直接原样发送，严禁自行转码为 PNG/JPG）。"
@@ -1470,7 +1470,6 @@ def global_search(
     book: OptionalBookRef = None,
     books: BookRefs = None,
     book_keyword: Annotated[LooseText, Field(description="按账套名/公司名/别名模糊收窄范围")] = None,
-    include_archived: Annotated[bool, Field(description="跨账套时是否含归档账套（默认 false）")] = False,
     year: Annotated[Optional[int], Field(description="限定单个年度（不传跨全部年度）")] = None,
     from_date: DateStr = None,
     to_date: DateStr = None,
@@ -1537,30 +1536,17 @@ def global_search(
                 explicit_books.append(rb)
 
     explicit_scoped = bool(explicit_books)
-    skipped_archived = 0
-    all_auth_full = accessible_books_with_archived(db, tc.principal)
-    all_auth_rows = [(b, role) for b, role, _arch in all_auth_full]
-    archived_map = {b.id: arch for b, _role, arch in all_auth_full}
+    # **不再按归档过滤**（领导明确要求）：归档账套与普通账套一模一样，
+    # 跨账套扫描时一律纳入。
+    all_auth_rows = accessible_books(db, tc.principal)
 
     if explicit_scoped:
         role_by_id = {b.id: role for b, role in all_auth_rows}
         target_pairs = [(b, role_by_id.get(b.id, "")) for b in explicit_books]
     else:
-        target_pairs = []
-        for b, role in all_auth_rows:
-            is_arch = bool(archived_map.get(b.id, False))
-            if is_arch and not include_archived:
-                skipped_archived += 1
-                continue
-            target_pairs.append((b, role))
+        target_pairs = list(all_auth_rows)
 
-    archived_book_kw_matches = 0
     if book_tokens:
-        if not explicit_scoped and not include_archived:
-            archived_book_kw_matches = sum(
-                1 for b, _r in all_auth_rows
-                if bool(archived_map.get(b.id, False)) and _book_matches_tokens(b, book_tokens)
-            )
         target_pairs = [(b, role) for b, role in target_pairs if _book_matches_tokens(b, book_tokens)]
 
     target_book_ids = [b.id for b, _role in target_pairs]
@@ -1572,10 +1558,7 @@ def global_search(
         notes.append(f"本次限定扫描 {len(target_book_ids)} 本指定账套。")
     else:
         notes.append(
-            f"本次跨全账套扫描了 {len(target_book_ids)} 本有权限的"
-            + ("账套（含归档账套）。" if include_archived else "活跃账套")
-            + (f"（已跳过 {skipped_archived} 本已归档账套；传 include_archived=true 可纳入）。"
-               if (not include_archived and skipped_archived) else "。")
+            f"本次跨全账套扫描了 {len(target_book_ids)} 本有权限的账套。"
         )
     if was_decomposed:
         notes.append(
@@ -1615,7 +1598,6 @@ def global_search(
                 "aliases": getattr(b, "aliases", "") or "",
                 "accounting_notes": getattr(b, "accounting_notes", "") or "",
                 "role": role_map.get(b.id, ""),
-                "archived": bool(archived_map.get(b.id, False)),
                 "start_year": b.start_year,
             })
 
@@ -1725,8 +1707,6 @@ def global_search(
             args["from_date"] = d_from.isoformat()
         if d_to is not None:
             args["to_date"] = d_to.isoformat()
-        if include_archived:
-            args["include_archived"] = True
         return args
 
     def add_preview_actions(hit) -> None:
@@ -1915,13 +1895,7 @@ def global_search(
                 next_steps.append(
                     "组合条件未命中，可改用区分度更高的单词重试："
                     + " 或 ".join(f"query={t!r}" for t in retry_terms[:2]) + "。")
-        if archived_book_kw_matches:
-            next_steps.append(
-                f"活跃账套未命中 book_keyword，但有 {archived_book_kw_matches} 本已归档账套名称匹配；"
-                "请传 include_archived=true 重试。")
-        elif not explicit_scoped and not include_archived and skipped_archived:
-            next_steps.append(
-                f"活跃账套未命中，已跳过 {skipped_archived} 本归档账套；可传 include_archived=true 扩展到归档账套再查。")
+        # 归档不再造成范围差异，因此没有「补查归档账套」这一步。
         if year is not None or d_from or d_to:
             next_steps.append("当前限定了年度或日期范围，可去掉 year / 日期限制重新定位历史记录。")
 
@@ -1933,7 +1907,6 @@ def global_search(
         query=query,
         tokens=tokens,
         searched_book_count=len(target_book_ids),
-        skipped_archived_count=skipped_archived,
         scopes=active_scopes,
         auto_amount_matched=(
             money_str(abs(auto_amount)) if auto_amount is not None else None

@@ -224,17 +224,15 @@ def test_宽限期的旧密钥不能改报表(client, plain_user, plain_auth, au
 # --------------------------------------------------------------------- 写：落库
 
 
-def test_账套收起来了就不许改报表(client, plain_user, plain_auth, db, book,
+def test_账套归档了照样能改报表(client, plain_user, plain_auth, db, book,
                                  writes_on):
-    """收起来的账套（archived）⇒ 改报表也拒。
+    """**归档不再拦写。**
 
-    MCP 没有会话，**fail-closed** —— 与提案那一侧同一口径。MCP 的写入口
-    不能出现两套规则：提案拒收起来的账套，改报表却放行。
+    归档只是界面上的隐藏 —— 数据侧与普通账套一模一样（领导要求）。
+    不能因为「它被归档了」就拒绝一切写入：那又是一道数据边界。
     """
     grant_book(db, plain_user.id, book.id, role="OWNER")
-    link = db.scalar(select(UserBook).where(
-        UserBook.user_id == plain_user.id, UserBook.book_id == book.id))
-    link.archived = True
+    book.internal_group = True
     db.commit()
     body = issue_self(client, plain_auth, name="报表 agent")
     baseline = _baseline(db)
@@ -243,13 +241,17 @@ def test_账套收起来了就不许改报表(client, plain_user, plain_auth, db
     status, payload = call_tool(client, body["token"], "modify_report", {
         "book_id": book.id,
         "operations": [{"action": "update_row", "template_code": "BALANCE_SHEET",
-                        "row_no": 3, "label": "收起来的账套改的"}],
-        "reason": "账套收起来了",
+                        "row_no": 3, "label": "归档账套改的"}],
+        "reason": "归档账套照样改得动",
     })
     assert status == 200, status
-    assert _error(payload).get("code") == "forbidden", payload
-    assert "收起" in _error(payload).get("message", ""), payload
-    assert _labels(db, baseline.id) == before
+    assert not _error(payload), payload
+    # 写真的落了账：旧机制下这里是拒绝。
+    # 改的是**本账套自己那份副本**（内置原版不动）。
+    copy = _book_copy(db, book.id)
+    assert copy is not None, "本账套没有副本"
+    assert _labels(db, copy.id)[3] == "归档账套改的"
+    assert _labels(db, baseline.id) == before, "内置原版不能被改动"
 
 
 def test_改一行项目名直接落库并留审计(client, agent, db, book):

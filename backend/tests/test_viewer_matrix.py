@@ -59,14 +59,10 @@ _EXEMPT_EXACT = {
     "/api/books/groups",
     "/api/books/groups/{group_id}",
     "/api/books/group",
-    # 账套归档的**个人**可见性。写的是「这本账在我自己的列表里收没收起来」
-    # 与「我这个人的会话到什么时候」—— 都在本人那一行上，不碰凭证、科目、
-    # 期初，也影响不到别的用户。与上面那条磁贴排序同一类。
-    #
-    # **数据访问仍然受闸门管着**：会话没了，收着的账套照样读不到
-    # （app/core/deps.py::_link_or_403）。放开的只是「能不能改自己的显示」。
-    "/api/books/archive-session",
-    "/api/books/{book_id}/archive",
+    # **归档的新机制不在这里豁免**：放进内置的「内部账套分组」= 归档，
+    # 而归档是**全局**的（对所有人生效），不是个人的显示设置 ——
+    # 所以它必须挂 require_book_write：只读同事改不了，否则一个只读账号就能把整本账对所有人收起来。
+    # 路由：/api/books/{book_id}/internal-group
     # 驳回一张待审提案：写的是**本人名下那一行提案**（status → REJECTED），
     # **不碰任何一本账的数据** —— 业务数据一个字节都不变。
     # 与上面 /api/mcp-tokens 同一类：个人资源，不动别的账。

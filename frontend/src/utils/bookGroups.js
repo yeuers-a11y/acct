@@ -13,10 +13,35 @@
  *
  *  **分组是每个人各自一份**（与磁贴排序同源）：组序、组内序号、
  *  「谁在谁前面」都是**布局**，不写进账套本身。
+ *
+ * **还有一个内置分组，它不是个人的。**放进它就是**归档**（全局生效）：
+ * 普通浏览器打开时这些账套哪儿都不出现（后端已经筛掉了），
+ * 只有从 exe 壳打开才看得见（一个独立的段）。
  */
 
 /** 未分组。0 而不是 null：下拉框里 null 不好当值用。 */
 export const UNGROUPED = 0
+
+/**
+ * 内置分组的**名字**。**六个字**。
+ *
+ * **为什么名字也写在前端**：界面上就显示它，名字里的一个字改了就是另一个机制。
+ * 服务端那一份（``backend/app/accounting/archive.py``）是判据，这里是展示。
+ */
+export const INTERNAL_GROUP_NAME = '内部账套分组'
+
+/** 内置分组的 key。它不在「个人分组」那张表里，所以用一段不会撞上的前缀。 */
+export const INTERNAL_GROUP_KEY = 'internal'
+
+/** 内置分组的 id。负数：个人分组的 id 是自增正整数，不会碰上。 */
+export const INTERNAL_GROUP_ID = -1
+
+/**
+ * 这本账是不是在内置「内部账套分组」里（= 归档了）。
+ *
+ * **判据只有一个字段**（``internal_group``）：放进强制组 = 归档，两者是同一件事。
+ */
+export const isInternalBook = (book) => !!book?.internal_group
 
 /**
  * 这一本归哪个组（`UNGROUPED` = 未分组）。
@@ -27,12 +52,20 @@ export const UNGROUPED = 0
  */
 export const groupKeyOf = (book) => Number(book?.group_id) || UNGROUPED
 
+/**
+ * 这本账属于**哪一段**（拉动与编号都按这个走）。
+ *
+ * **个人分组的键是 ``g:<id>``，内置分组的键是另一个前缀**——两者不会碰上。
+ */
+export const sectionKeyOf = (book) =>
+  (isInternalBook(book) ? INTERNAL_GROUP_KEY : 'g:' + groupKeyOf(book))
+
 /** 组内序号：两位数，从 01 起。 */
 export const seqText = (n) => String(Number(n) || 0).padStart(2, '0')
 
 /**
  * 给一段组员连号。**跳号的那几本不给号**（`skipSeq`）——
- * 它们不参与这一段的编号（比如收着的那一本不在公开列表里）。
+ * 它们不参与这一段的编号（比如刚切账套、刚建的账套）。
  */
 function numbered(members, skip) {
   let n = 0
@@ -65,6 +98,15 @@ export function groupSections(books, groups, options = {}) {
     (a, b) => (Number(a.sort_order) || 0) - (Number(b.sort_order) || 0)
       || (Number(a.id) || 0) - (Number(b.id) || 0)
   )
+  // **内置分组的那几本单独成段。**
+  //
+  // 它们既不在某个个人分组里，也不该在「未分组」里——
+  // 一本账只能出现一次。
+  //
+  // 两个维度不同：个人分组每人一份（写进账套的授权行），
+  // 内置分组写进账套本身（**对所有人生效**）。
+  const internal = rows.filter(isInternalBook)
+  const rest = rows.filter((b) => !isInternalBook(b))
   const sections = []
   for (const g of list) {
     const gid = Number(g.id) || UNGROUPED
@@ -73,7 +115,8 @@ export function groupSections(books, groups, options = {}) {
       id: gid,
       name: g.name || '',
       isUngrouped: false,
-      books: numbered(rows.filter((b) => groupKeyOf(b) === gid), skip),
+      isInternal: false,
+      books: numbered(rest.filter((b) => groupKeyOf(b) === gid), skip),
     })
   }
   sections.push({
@@ -81,8 +124,22 @@ export function groupSections(books, groups, options = {}) {
     id: UNGROUPED,
     name: '未分组',
     isUngrouped: true,
-    books: numbered(rows.filter((b) => groupKeyOf(b) === UNGROUPED), skip),
+    isInternal: false,
+    books: numbered(rest.filter((b) => groupKeyOf(b) === UNGROUPED), skip),
   })
+  // **内置分组排在最后**：它是兜底位置（用户自己摆的那些组才是要看的东西），
+  // 而普通浏览器里这一段根本不会出现——后端已经把归档账套从列表里筛掉了
+  // （见 backend/app/core/shellmode.py）。
+  if (internal.length) {
+    sections.push({
+      key: INTERNAL_GROUP_KEY,
+      id: INTERNAL_GROUP_ID,
+      name: INTERNAL_GROUP_NAME,
+      isUngrouped: false,
+      isInternal: true,
+      books: numbered(internal, skip),
+    })
+  }
   return sections
 }
 
@@ -96,8 +153,10 @@ export function groupScope(list, id) {
   const rows = Array.isArray(list) ? list : []
   const target = rows.find((b) => b.id === id)
   if (!target) return null
-  const key = groupKeyOf(target)
-  return { key, members: rows.filter((b) => groupKeyOf(b) === key) }
+  // **别发现**：内置分组里的那几本不在任何个个人分组里（它们的个人分组可能是空），
+  // 而会被当成「未分组」的一员拖进去——拖动会把它当成另一个分组的成员。
+  const key = sectionKeyOf(target)
+  return { key, members: rows.filter((b) => sectionKeyOf(b) === key) }
 }
 
 /**

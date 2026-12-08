@@ -177,5 +177,51 @@ t('顶栏下拉按组分段，选项带组内序号', () => {
 })
 
 console.log('')
+console.log('== 内置的「内部账套分组」 ==')
+
+const INTERNAL_ONE = { id: 20, name: '内部账套分组', group_id: null, internal_group: true }
+const INTERNAL_TWO = { id: 21, name: '内部账套分组', group_id: null, internal_group: true }
+const MIXED = [b(10, 1), b(11, 2), b(12, 1), INTERNAL_ONE, b(13, 2)]
+
+t('归档的那本单独成一段，排在最后', () => {
+  const secs = groupSections(MIXED, GROUPS)
+  const last = secs[secs.length - 1]
+  assert.equal(last.name, '内部账套分组')
+  assert.equal(last.isInternal, true)
+  assert.deepEqual(ids(last.books), [20])
+})
+
+t('归档的那本不再出现在个人分组或未分组里', () => {
+  const secs = groupSections(MIXED, GROUPS)
+  for (const sec of secs) {
+    if (sec.isInternal) continue
+    assert.ok(!ids(sec.books).includes(20), '归档的那本在 ' + sec.name + ' 里又出现了一次')
+  }
+})
+
+t('内置分组自己也是从 01 起连号', () => {
+  const secs = groupSections([INTERNAL_ONE, INTERNAL_TWO], GROUPS)
+  const last = secs[secs.length - 1]
+  assert.deepEqual(seqs(last.books), ['01', '02'])
+})
+
+t('一个都没有时那一段不出现', () => {
+  const secs = groupSections(LIST, GROUPS)
+  assert.equal(secs.some((x) => x.isInternal), false)
+})
+
+t('内置分组里的账与别的不算一组（拖动不越段）', () => {
+  const scope = groupScope(MIXED, 20)
+  assert.deepEqual(ids(scope.members), [20])
+})
+
+t('内置分组那一段不是「未分组」，也不可改名/删除', () => {
+  const secs = groupSections(MIXED, GROUPS)
+  const last = secs[secs.length - 1]
+  assert.equal(last.isUngrouped, false)
+  assert.equal(last.isInternal, true)
+})
+
+console.log('')
 console.log(fail ? `通过 ${pass} / 失败 ${fail}` : `通过 ${pass} / 失败 0`)
 process.exit(fail ? 1 : 0)

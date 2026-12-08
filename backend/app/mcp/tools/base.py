@@ -483,18 +483,18 @@ def require_book(tc: ToolContext, book_id: int):
     return resolved
 
 
-def resolve_book(tc: ToolContext, book: Union[int, str], *, include_archived: bool = True):
+def resolve_book(tc: ToolContext, book: Union[int, str]):
     """解析账套 id 或名称关键词，并完成账套授权校验。"""
     from app.mcp.compact import store_compact_book
     from app.mcp.params import resolve_book_ref
 
-    resolved = resolve_book_ref(tc.db, tc.principal, book, include_archived=include_archived)
+    resolved = resolve_book_ref(tc.db, tc.principal, book)
     tc.args.setdefault("book_id", int(resolved.id))
     store_compact_book(int(resolved.id), getattr(resolved, "name", "") or "")
     return resolved
 
 
-def resolve_book_with_link(tc: ToolContext, book: Union[int, str], *, include_archived: bool = True):
+def resolve_book_with_link(tc: ToolContext, book: Union[int, str]):
     """解析账套 id 或名称关键词，并以单次授权查询返回 ``(book, link)``。"""
     from app.mcp.compact import store_compact_book
 
@@ -509,20 +509,20 @@ def resolve_book_with_link(tc: ToolContext, book: Union[int, str], *, include_ar
         tc.args.setdefault("book_id", int(resolved.id))
         store_compact_book(int(resolved.id), getattr(resolved, "name", "") or "")
         return resolved, link
-    resolved = resolve_book(tc, book, include_archived=include_archived)
+    resolved = resolve_book(tc, book)
     _, link = require_book_with_link(tc, int(resolved.id))
     return resolved, link
 
 
-def resolve_books(tc: ToolContext, books: Optional[list[Union[int, str]]], *, include_archived: bool = True):
+def resolve_books(tc: ToolContext, books: Optional[list[Union[int, str]]]):
     """批量解析账套 id 或名称关键词，并逐本完成账套授权校验。"""
     from app.mcp.params import resolve_book_refs
 
-    return resolve_book_refs(tc.db, tc.principal, books, include_archived=include_archived)
+    return resolve_book_refs(tc.db, tc.principal, books)
 
 
 def require_book_with_link(tc: ToolContext, book_id: int):
-    """同 :func:`require_book`，但把授权行（``role`` / ``archived``）一并带回。"""
+    """同 :func:`require_book`，但把授权行（``role``）一并带回。"""
     from app.mcp.auth import require_book_with_link as _require_book_with_link
 
     return _require_book_with_link(tc.db, tc.principal, book_id)

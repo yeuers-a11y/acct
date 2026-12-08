@@ -46,7 +46,6 @@ class BookSummary(_Row):
     accounting_notes: str = Field(
         default="", description="账套专属口径与业务备忘（如铺位编号对应关系、共户按摘要拆户规则等）")
     role: str = Field(description="当前用户在这个账套的角色：OWNER/ACCOUNTANT/VIEWER")
-    archived: bool = Field(default=False, description="是否已收起归档（归档账套可读不可写）")
     start_year: int = Field(description="账套启用年度")
     latest_year: int = Field(description="账套最近一个有会计期间的年度")
     current_year: Optional[int] = Field(
@@ -170,7 +169,6 @@ class BookBrief(_Row):
     accounting_notes: str = Field(
         default="", description="账套专属口径与业务备忘（如铺位编号对应关系、共户按摘要拆户规则等）")
     role: str = Field(default="", description="当前用户在这个账套的角色：OWNER/ACCOUNTANT/VIEWER")
-    archived: bool = Field(default=False, description="是否已收起归档（归档账套可读不可写）")
     start_year: int = Field(description="启用年度")
     start_month: int = Field(description="启用月份")
     subject_code_rule: str = Field(description="科目编码规则")

@@ -317,7 +317,8 @@ def test_navigation_enhancements(book, principal):
 
     ctx_res = call_tool("get_book_overview", principal, book_id=book.id)
     assert ctx_res["book"]["role"] == "OWNER"
-    assert ctx_res["book"]["archived"] is False
+    # **归档不再是数据侧的事** —— 输出里连字段都没有。
+    assert "archived" not in ctx_res["book"]
     assert ctx_res["cash_subjects"]
     assert all("is_leaf" in s and "active" in s for s in ctx_res["cash_subjects"])
 

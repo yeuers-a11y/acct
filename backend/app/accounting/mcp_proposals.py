@@ -1241,9 +1241,8 @@ def _create_proposal(principal: mcp_auth.McpPrincipal, payload: ProposalIn) -> d
         if link is None:
             raise ProposalForbidden("没有该账套的访问权限")
         _require_write_role(link)
-        if getattr(link, "archived", False):
-            # 归档账套在 Web 上要开会话才能用；MCP 没有会话，fail-closed。
-            raise ProposalForbidden("该账套已收起，MCP 不提供提案入口")
+        # **归档不再拦 MCP 的写**（领导明确要求：归档账套在数据侧与普通账套
+        # 一模一样）。归档只管界面上的显示。
         if db.get(Book, payload.book_id) is None:
             raise ProposalNotFound("账套不存在")
 
@@ -1564,8 +1563,6 @@ def _execute(db: Session, *, proposal_id: str, book_id: int,
         raise ProposalStale("当前账号在该账套已没有访问权限")
     if is_read_only(link.role):
         raise ProposalStale("当前账号在该账套已没有写权限")
-    if not archive.can_access(db, user.id, link):
-        raise ProposalStale("账套已收起且当前会话已结束，请重新打开账套后再确认")
 
     _lock_dependencies(db, row)
     problem = _freshness_problem(db, row)

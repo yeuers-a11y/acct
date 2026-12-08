@@ -148,22 +148,29 @@ def test_artifacts_preserve_structural_metadata_on_spill(tmp_path, monkeypatch):
     assert len(spilled_sc.members) == 1
 
 
-def test_get_report_design_writable_false_when_book_archived(
+def test_get_report_design_writable_true_when_book_archived(
         db, book, admin_user, client, auth):
-    """账套已收起时，get_report_design.writable 必须为 False，与 modify_report 一致。"""
+    """**归档不再挡写。**
+
+    归档只是界面上的隐藏 —— 数据侧与普通账套一模一样（领导要求）。
+    不允许「归档了就不能改报表」：那又是一道数据边界。
+    """
     from tests.test_mcp_auth import issue
     from tests.test_mcp_self_service import call_tool as http_call_tool
 
-    link = db.scalar(select(UserBook).where(
-        UserBook.user_id == admin_user.id, UserBook.book_id == book.id))
-    link.archived = True
-    db.commit()
-
     token = issue(client, auth, admin_user.id, name="归档报表读")
-    status, payload = http_call_tool(client, token, "get_report_design", {
+    status, before = http_call_tool(client, token, "get_report_design", {
         "book_id": book.id, "template_code": "BALANCE_SHEET"})
     assert status == 200
-    assert payload["writable"] is False
+
+    book.internal_group = True
+    db.commit()
+
+    status, after = http_call_tool(client, token, "get_report_design", {
+        "book_id": book.id, "template_code": "BALANCE_SHEET"})
+    assert status == 200
+    # **归档不改变可写性**：它只是界面上的隐藏。
+    assert after["writable"] == before["writable"]
 
 
 def test_link_shared_card_vouchers_returns_group_and_persists_audit(

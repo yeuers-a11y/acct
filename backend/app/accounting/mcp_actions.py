@@ -829,8 +829,6 @@ def _create_accounting_proposal(principal, payload: "AccountingProposalIn") -> d
             raise ProposalForbidden("没有该账套的访问权限")
         if is_read_only(link.role):
             raise ProposalForbidden("当前账套为只读权限，不能提交修改提案")
-        if getattr(link, "archived", False):
-            raise ProposalForbidden("该账套已收起，MCP 不提供提案入口")
         if db.get(Book, payload.book_id) is None:
             raise ProposalNotFound("账套不存在")
 

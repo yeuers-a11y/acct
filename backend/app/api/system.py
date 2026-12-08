@@ -29,6 +29,7 @@ from app.backup import oss_client
 from app.backup import service as backup_service
 from app.core import system_settings
 from app.core import lockout
+from app.core import shellmode
 from app.core.db import SessionLocal, get_db
 from app.core.deps import get_current_user, require_admin, require_recent_admin_mfa
 from app.core.security import (PASSWORD_MAX_LENGTH, PASSWORD_MIN_LENGTH,
@@ -122,9 +123,36 @@ def _purged_brief(purged: list[dict]) -> list[dict]:
     ]
 
 
-def _links_by_user(db: Session) -> dict[int, dict[int, str]]:
+def _hidden_book_ids(db: Session, request: Optional[Request] = None) -> set[int]:
+    """这一屏**不显示**的账套 id。
+
+    普通浏览器里 = 内置「内部账套分组」里的那些（= 归档账套）。
+    壳里空集 —— 壳里什么都显示（见 ``core/shellmode.py``）。
+
+    **为什么授权面板也要藏。** 领导的要求是「前端任何地方都不显示归档
+    账套」，而授权矩阵也是前端：它列着账套的名字，藏了才算数。
+
+    **但绝不能因为藏了就顺手把授权改没了。** 授权是**整份替换**
+    （``_apply_links``）：管理员在这页存一次，内部分组里的那几本因为
+    根本没出现在表里而**不会被送上来** —— 直接替换等于**静默收回**，
+    而收回最后一份授权还会**硬删整本账**（``purge_unowned_books``）。
+    所以保存时要把「这个人本来就有的、这一屏看不见的」那几行**并回去**
+    （见 ``set_books``）。
+    """
+    if shellmode.is_shell_request(request):
+        return set()
+    rows = db.execute(
+        select(Book.id).where(Book.internal_group.is_(True))).all()
+    return {int(bid) for (bid,) in rows}
+
+
+def _links_by_user(db: Session,
+                   hidden: Optional[set[int]] = None) -> dict[int, dict[int, str]]:
+    hidden = hidden or set()
     out: dict[int, dict[int, str]] = {}
     for link in db.scalars(select(UserBook)).all():
+        if link.book_id in hidden:
+            continue
         out.setdefault(link.user_id, {})[link.book_id] = link.role
     return out
 
@@ -316,10 +344,11 @@ def _check_roles(items: list[BookLinkIn]) -> None:
 
 
 @router.get("/users")
-def list_users(user: SysUser = Depends(get_current_user), db: Session = Depends(get_db)):
+def list_users(request: Request, user: SysUser = Depends(get_current_user),
+               db: Session = Depends(get_db)):
     # 这里能看到所有人的密码状态和账套授权，必须限管理员
     _require_admin(user)
-    links = _links_by_user(db)
+    links = _links_by_user(db, _hidden_book_ids(db, request))
     extensions = _extensions_by_user(db)
     rows = db.scalars(select(SysUser).order_by(SysUser.id)).all()
     return [{**_serialize(u, links.get(u.id, {})),
@@ -377,7 +406,8 @@ def create_user(payload: UserIn, user: SysUser = Depends(get_current_user),
 
 
 @router.patch("/users/{user_id}")
-def update_user(user_id: int, payload: UserPatch, user: SysUser = Depends(get_current_user),
+def update_user(user_id: int, payload: UserPatch, request: Request,
+                user: SysUser = Depends(get_current_user),
                 db: Session = Depends(get_db),
                 _mfa: SysUser = Depends(require_recent_admin_mfa)):
     """改他人口令 / 改账号状态 —— **高危动作**，要求「近期重新认证」。
@@ -456,21 +486,37 @@ def update_user(user_id: int, payload: UserPatch, user: SysUser = Depends(get_cu
             after={**_user_snapshot(target), "password_changed": password_changed,
                    **({"token_version": target.token_version} if revoked else {})})
     db.commit()
-    links = _links_by_user(db)
+    links = _links_by_user(db, _hidden_book_ids(db, request))
     return _serialize(target, links.get(target.id, {}))
 
 
 @router.put("/users/{user_id}/books")
-def set_books(user_id: int, books: list[BookLinkIn], user: SysUser = Depends(get_current_user),
+def set_books(user_id: int, books: list[BookLinkIn], request: Request,
+              user: SysUser = Depends(get_current_user),
               db: Session = Depends(get_db),
               _mfa: SysUser = Depends(require_recent_admin_mfa)):
-    """整份替换某用户的账套授权列表。**高危动作**，要求「近期重新认证」。"""
+    """整份替换某用户的账套授权列表。**高危动作**，要求「近期重新认证」。
+
+    **藏着的那几本不能被「整份替换」顺手收走。**
+    普通浏览器里内部账套分组的那几本连名字都不出现，管理员保存时
+    它们根本不会随请求送上来 —— 直接替换等于**静默收回**，
+    而收回最后一份授权还会**硬删整本账**（``purge_unowned_books``）。
+    所以这里先把「这个人本来就有的、这一屏看不见的」那几行并回去。
+    """
 
     _require_admin(user)
     target = db.get(SysUser, user_id)
     if target is None:
         raise HTTPException(404, "用户不存在")
     _check_roles(books)
+    hidden = _hidden_book_ids(db, request)
+    if hidden:
+        kept = db.scalars(
+            select(UserBook).where(
+                UserBook.user_id == user_id,
+                UserBook.book_id.in_(hidden))).all()
+        books = list(books) + [BookLinkIn(book_id=link.book_id, role=link.role)
+                               for link in kept]
     # P3-10：授权变更过去不留痕。它是整个权限体系的入口动作 ——
     # 出了「谁看到了不该看的数据」这种事，第一条要查的就是授权什么时候、
     # 被谁、升到了什么角色。这份表按账套逐条记，且**逐个账套写一条**：
@@ -516,7 +562,8 @@ def set_books(user_id: int, books: list[BookLinkIn], user: SysUser = Depends(get
     purged = purge_unowned_books(db, user, [int(b) for b in set(before) - set(after)],
                                  trigger=TRIGGER_REVOKE)
     db.commit()
-    out = _serialize(target, {b.book_id: b.role for b in books})
+    out = _serialize(target, {b.book_id: b.role for b in books
+                              if b.book_id not in hidden})
     out["deleted_books"] = _purged_brief(purged)
     return out
 
@@ -611,7 +658,8 @@ def delete_user(user_id: int, user: SysUser = Depends(get_current_user),
 
 
 @router.post("/users/{user_id}/unlock")
-def unlock_user(user_id: int, user: SysUser = Depends(get_current_user),
+def unlock_user(user_id: int, request: Request,
+                user: SysUser = Depends(get_current_user),
                 db: Session = Depends(get_db),
                 _mfa: SysUser = Depends(require_recent_admin_mfa)):
     """**提前解除锁定**，不等锁定自然到期。**高危动作**，要求「近期重新认证」。
@@ -666,23 +714,34 @@ def unlock_user(user_id: int, user: SysUser = Depends(get_current_user),
         before=before, after={**lockout.lock_summary(target)})
     db.commit()
     return {"ok": True, "was_locked": was_locked,
-            "user": _serialize(target, _links_by_user(db).get(target.id, {}))}
+            "user": _serialize(target,
+                               _links_by_user(db, _hidden_book_ids(db, request)).get(target.id, {}))}
 
 
 # --------------------------------------------------------------------- 账套
 
 
 @router.get("/books")
-def all_books(user: SysUser = Depends(get_current_user), db: Session = Depends(get_db)):
-    """授权界面需要看到全部账套，而不只是自己有权的那几个。"""
+def all_books(request: Request, user: SysUser = Depends(get_current_user),
+              db: Session = Depends(get_db)):
+    """授权界面需要看到全部账套，而不只是自己有权的那几个。
+
+    **归档账套照旧藏起来**（普通浏览器里）—— 归档只是界面上的隐藏，
+    而授权矩阵也是前端，它列着账套的名字。壳里照旧全部显示。
+
+    **藏了不能顾着修掉授权**：保存时要把藏着的那几行并回去
+    （见 ``set_books``）。
+    """
     _require_admin(user)
+    hidden = _hidden_book_ids(db, request)
     rows = db.execute(
         select(Book, func.count(UserBook.id))
         .outerjoin(UserBook, UserBook.book_id == Book.id)
         .group_by(Book.id).order_by(Book.company_name, Book.name)
     ).all()
     return [{"id": b.id, "company_name": b.company_name, "name": b.name,
-             "start_year": b.start_year, "member_count": n} for b, n in rows]
+             "start_year": b.start_year, "member_count": n}
+            for b, n in rows if b.id not in hidden]
 
 
 # --------------------------------------------------------------------- 全局审计

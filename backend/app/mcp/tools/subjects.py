@@ -179,7 +179,6 @@ def find_subjects(
     )] = None,
     only_leaf: Annotated[bool, Field(description="只看末级科目（默认 false）")] = False,
     active_only: Annotated[bool, Field(description="只看启用科目（默认 false）")] = False,
-    include_archived: Annotated[bool, Field(description="跨账套模式下是否含归档账套（默认 false）")] = False,
     include_balance: Annotated[bool, Field(description="顺带返回本页科目最新期末余额（默认 false）")] = False,
     period: Period = None,
     page: Page = 1,
@@ -292,16 +291,8 @@ def find_subjects(
             raise McpBadRequest("跨账套查科目不支持单账套 period；请省略 period 或指定 book")
         auth_rows = accessible_books(db, tc.principal)
         auth_ids = [b.id for b, _role in auth_rows]
-        arch_map = dict(db.execute(
-            select(UserBook.book_id, UserBook.archived).where(
-                UserBook.user_id == tc.principal.user_id,
-                UserBook.book_id.in_(auth_ids),
-            )
-        ).all()) if auth_ids else {}
-        target_books = [
-            b for b, _role in auth_rows
-            if include_archived or not bool(arch_map.get(b.id, False))
-        ]
+        # **不再按归档过滤**（领导明确要求）：归档账套与普通账套一模一样。
+        target_books = [b for b, _role in auth_rows]
         book_map = {b.id: b for b in target_books}
         target_ids = list(book_map.keys())
         if not target_ids:
@@ -373,7 +364,7 @@ def find_subjects(
 
         tc.count(total)
         notes = [
-            f"跨 {len(target_ids)} 本" + ("账套" if include_archived else "活跃账套")
+            f"跨 {len(target_ids)} 本账套"
             + ("查各自当前年度" if year is None else f"查 {int(year)} 年")
             + f"，共命中 {total} 个科目。",
         ]

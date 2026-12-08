@@ -159,6 +159,35 @@ class BuildAppArgsTest(unittest.TestCase):
         )
         self.assertEqual(args[-1], "--lang=zh-CN")
 
+    def test_carries_shell_user_agent(self):
+        """壳必须带 UA 标记 —— 服务端靠它分辨「是不是从壳里打开的」。"""
+        args = launcher.build_app_args("https://acct.xins.live", r"C:\p")
+        ua = [a for a in args if a.startswith("--user-agent=")]
+        self.assertEqual(len(ua), 1)
+        self.assertIn(launcher.SHELL_UA_MARKER, ua[0])
+
+    def test_user_agent_looks_like_a_modern_browser(self):
+        """UA 被整体替换了（Chromium 没有「追加」这种用法），
+        所以它得像一个浏览器——否则站点可能走上兼容分支。"""
+        args = launcher.build_app_args("https://acct.xins.live", r"C:\p")
+        ua = next(a for a in args if a.startswith("--user-agent="))
+        self.assertIn("Mozilla/5.0", ua)
+        self.assertIn("Chrome/", ua)
+
+    def test_custom_user_agent_keeps_the_marker(self):
+        """自定义 UA 也行，**但标记一定留着**。"""
+        args = launcher.build_app_args("https://acct.xins.live", r"C:\p",
+                                       "1200,800", ["--user-agent=MyApp/2.0"])
+        ua = [a for a in args if a.startswith("--user-agent=")]
+        self.assertEqual(len(ua), 1, "同名参数不能出现两个：Chromium 取最后一个")
+        self.assertIn("MyApp/2.0", ua[0])
+        self.assertIn(launcher.SHELL_UA_MARKER, ua[0])
+
+    def test_extra_args_appended_last_still_holds(self):
+        args = launcher.build_app_args("https://acct.xins.live", r"C:\p",
+                                       "1200,800", ["--lang=zh-CN"])
+        self.assertEqual(args[-1], "--lang=zh-CN")
+
     def test_url_is_not_separate_arg(self):
         # URL 必须写成 ``--app=<url>``：单独传一个裸 URL 会被 Chromium
         # 当成「要打开的页面」而不是「应用模式的地址」。

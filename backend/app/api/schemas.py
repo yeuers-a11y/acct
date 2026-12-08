@@ -129,6 +129,23 @@ class BookGroupAssignIn(BaseModel):
     group_id: Optional[int] = Field(default=None, ge=1)
 
 
+class InternalGroupIn(BaseModel):
+    """把一本账放进内置的「内部账套分组」，或者从里面取出来。
+
+    **为什么不用 :class:`BookGroupAssignIn` 复用那个 `group_id`**：
+    个人分组是**每人一份**的布局，内置分组是**全局**的（放进它 = 归档，
+    对所有人生效）。两者维度不同 —— 复用同一个字段会让调用方以为
+    「放进某个组」只是改自己的布局，而它其实把账套对所有人收起来了。
+
+    `internal_group` 默认 True（放进去）；取出来用 DELETE 那个端点。
+
+    **请求体里不带 book_id** —— 路径已经指明是哪一本账；
+    请求体再带一个只会被忽略（同一本账两个 id，迟早对不上）。
+    """
+
+    internal_group: bool = True
+
+
 class OpeningIn(BaseModel):
     subject_id: int
     amount: Decimal = Decimal("0")

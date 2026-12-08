@@ -227,7 +227,7 @@ def test_账套清单超阈值自动摘要并说明(db, book, admin_user, princi
     create_periods(db, other)
     install_chart(db, other.id)
     db.add(UserBook(user_id=admin_user.id, book_id=other.id, role="OWNER",
-                  archived=False))
+                  ))
     db.commit()
 
     monkeypatch.setattr(mcp_books, "_AUTO_BRIEF_THRESHOLD", 1)

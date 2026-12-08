@@ -157,7 +157,6 @@ def _require_template_write(db: Session, user: SysUser, book_id: Optional[int]) 
         link = design_service.template_write_link(db, user, book_id)
     except ReportDesignError as exc:
         raise _fail(exc) from None
-    archive.gate(db, user.id, link)
     try:
         design_service.require_template_write(db, user, book_id, link=link)
     except ReportDesignError as exc:

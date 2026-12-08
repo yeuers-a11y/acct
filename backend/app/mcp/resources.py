@@ -221,7 +221,7 @@ def read_books_directory() -> str:
     error_code: Optional[str] = None
     try:
         items, notes = build_books_list_payload(
-            db, principal, keyword=None, include_archived=True, brief=True,
+            db, principal, keyword=None, brief=True,
         )
         result_count = len(items)
         return render_compact({

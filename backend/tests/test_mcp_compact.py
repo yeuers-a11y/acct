@@ -1201,10 +1201,11 @@ def test_review_round2_opt3_explicit_zero_false_and_notes_alignment():
 
     lb_list = json.loads(render_compact({
         "caliber": "navigation", "total": 1,
-        "items": [{"id": 30, "name": "物业", "archived": False, "current_year": 2026,
+        "items": [{"id": 30, "name": "物业", "current_year": 2026,
                    "current_year_progress": {"closed": 10, "total": 12, "vouchers": 50, "year_fully_closed": False}}],
     }))
-    assert lb_list["rows"][0]["archived"] is False and lb_list["rows"][0]["year_closed"] is False
+    assert "archived" not in lb_list["rows"][0]
+    assert lb_list["rows"][0]["year_closed"] is False
 
     qld_pre = json.loads(render_compact({
         "caliber": "monthly_detail", "mode": "prefix", "book_id": 30, "period": "2026-11",

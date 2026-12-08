@@ -48,25 +48,6 @@ let clearSession = () => {
 export function onUnauthorized(fn) { clearSession = fn || clearSession }
 
 /**
- * 会话到期时后端回的**机器可读**错误码。
- *
- * 与后端同一个字符串（backend/app/accounting/archive.py::ARCHIVE_EXPIRED_CODE）——
- * 两边各认各的文案会漂，认字符串不会。
- */
-export const ARCHIVE_SESSION_EXPIRED = 'ARCHIVE_SESSION_EXPIRED'
-
-/**
- * 会话到期时的善后。**注入**，不 import store ——
- * 理由与上面 onUnauthorized 一样（那是环）。
- */
-let archiveExpired = () => {}
-export function onArchiveExpired(fn) { archiveExpired = fn || archiveExpired }
-
-/** 一趟指向某本账的请求。**注入**，理由同上。 */
-let archiveActivity = () => {}
-export function onArchiveActivity(fn) { archiveActivity = fn || archiveActivity }
-
-/**
  * 「高危动作撞到二次验证闸门」的处理函数。**注入**，不 import。
  *
  * 理由与上面 ``clearSession`` 完全一样：重新验证要走 ``api/auth.js``
@@ -99,22 +80,10 @@ export const MFA_REAUTH_REQUIRED = 'MFA_REAUTH_REQUIRED'
  */
 const MFA_RETRIED = '__cwqMfaRetried'
 
-/** 这趟请求指向哪本账。路径里的 ``/books/{id}`` 与参数里的 book_id 都认。 */
-function archiveBookIdOf(config) {
-  const url = String(config?.url || '')
-  const inPath = url.match(/\/books\/(\d+)(?:\/|$)/)
-  if (inPath) return Number(inPath[1])
-  const params = config?.params
-  const fromParams = params?.book_id ?? params?.bookId
-  if (fromParams != null && Number.isFinite(Number(fromParams))) return Number(fromParams)
-  return null
-}
 
 http.interceptors.request.use((config) => {
   const token = localStorage.getItem('cwq_token')
   if (token) config.headers.Authorization = `Bearer ${token}`
-  const bookId = archiveBookIdOf(config)
-  if (bookId != null && archiveActivity) archiveActivity(bookId)
   return config
 })
 
@@ -162,12 +131,6 @@ http.interceptors.response.use(
       // 没通过：处理器**已经把话说清楚了**（对话框里写着为什么不行），
       // 所以下面**不再**弹一次一样的 toast —— 同一件事说两遍只会让人
       // 更困惑（「到底成没成」）。
-      return Promise.reject(error)
-    }
-
-    if (status === 403 && detail?.code === ARCHIVE_SESSION_EXPIRED) {
-      // 会话到期：**不出声**，只走善后。
-      if (archiveExpired) archiveExpired()
       return Promise.reject(error)
     }
 

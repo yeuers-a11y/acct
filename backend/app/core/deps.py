@@ -24,7 +24,6 @@ from app.core import lockout
 from app.core.config import settings
 from app.core.db import get_db
 from app.core.security import decode_access_token, verify_password
-from app.accounting import archive
 from app.models import Book, SysTokenRevocation, SysUser, UserBook
 
 bearer = HTTPBearer(auto_error=False)
@@ -312,7 +311,8 @@ def _link_and_book(request: Optional[Request], db: Session,
             book_cache[book_id] = book
     if link is None:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "没有该账套的访问权限")
-    archive.gate(db, user_id, link, request)
+    # **不再有归档闸**：归档是界面上的隐藏，不是数据边界 —— 一本归档账
+    # 在数据侧与普通账套一模一样（领导明确要求）。
     return link, book
 
 
@@ -347,10 +347,8 @@ def _link_or_403(request: Optional[Request], db: Session,
             cache[key] = link
     if link is None:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "没有该账套的访问权限")
-    # 收着的账套另有一道闸：会话没了就拒。放在**授权之后** ——
-    # 没有授权的人拿到的仍然是那句「没有该账套的访问权限」，
-    # 不会因为这本书收着就多知道一件事。
-    archive.gate(db, user_id, link, request)
+    # **不再有归档闸**（同 ``_link_and_book``）：归档只管界面上的显示，
+    # 数据侧不做区分 —— 授权照查，读写照常。
     return link
 
 

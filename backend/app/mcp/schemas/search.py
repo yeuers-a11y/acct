@@ -15,7 +15,6 @@ class GlobalBookHit(_Row):
     accounting_notes: str = Field(
         default="", description="账套专属口径与业务备忘（如铺位编号对应关系、共户按摘要拆户规则等）")
     role: str = Field(default="", description="当前用户角色")
-    archived: bool = Field(default=False, description="是否已收起归档")
     start_year: int = Field(description="起始会计年度")
 
 class GlobalSubjectHit(_Row):
@@ -176,8 +175,6 @@ class GlobalSearchResult(McpResult):
     query: Optional[str] = Field(default=None, description="本次自由搜索关键词")
     tokens: list[str] = Field(default_factory=list, description="空格分词后的 AND 词元")
     searched_book_count: int = Field(default=0, description="本次扫描的授权账套数")
-    skipped_archived_count: int = Field(
-        default=0, description="因 include_archived=false 跳过的归档账套数")
     scopes: list[str] = Field(default_factory=list, description="本次扫描的维度列表")
     auto_amount_matched: Optional[str] = Field(
         default=None, description="从纯数字 query 自动识别并同步按绝对值反查的金额（无则为 null）")

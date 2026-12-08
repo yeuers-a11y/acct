@@ -20,13 +20,14 @@ from app.accounting.initialization import (OPENINGS_SOURCE_IMPORT, blocked_reaso
 from app.accounting.util import money
 from app.api.schemas import (BookEditIn, BookGroupAssignIn, BookGroupIn,
                            BookIn, BookOrderIn, CarryForwardIn, CloseIn,
-                           OpeningListIn, ProfitSubjectIn, RetainedSubjectIn,
-                           UncloseIn, YearEndIn)
+                           InternalGroupIn, OpeningListIn, ProfitSubjectIn,
+                           RetainedSubjectIn, UncloseIn, YearEndIn)
 from app.core import warnlog
 from app.core.config import settings
 from app.core.db import get_db
 from app.core.deps import (get_book_link, get_current_user, get_my_book, normalize_role,
                         require_admin, require_book_write)
+from app.core import shellmode
 from app.core.uploads import RowBudget, UploadTooLarge, check_archive_size
 # 本地别名保持函数名 ``read_upload`` 不变（守卫测试按这个名字认共享容量闸），
 # 指向的其实是同步版 —— 端点已改成同步 ``def``，不能再 await。
@@ -100,29 +101,17 @@ def _years_of(db: Session, book_ids: list[int]) -> dict[int, list[dict]]:
 
 
 def _book_rows(db: Session, user_id: int,
-                archived: bool) -> list[tuple[Book, str, Optional[int]]]:
+                *, shell_mode: bool = False
+                ) -> list[tuple[Book, str, Optional[int]]]:
     """这个用户的账套，按生效顺序排好。
 
-    ``archived`` 决定取收着的那一批还是没收着的那一批 —— **同一个查询**，
-    两种口径只有这一个参数不同。分成两条查询的话，两边的排序迟早对不上，
-    而对不上时用户看到的是「两个列表里同一本书位置不一样」。
-
-    **第三列是这一行归哪个分组**（``sys_user_book.group_id``，可空 = 未分组）。
-    它跟着授权行走，所以列表、收着的那一批、bootstrap 三处的口径天然一致 ——
-    分组是**每个人各自一份**的布局（见下面分组接口那一段）。
+    **口径只有一份**（``archive.visible_books``）：归档账套带不带进来，
+    只由 ``shell_mode`` 决定 —— 普通浏览器里它们哪儿都不出现，壳里正常
+    显示。**第三列是这一行归哪个个人分组**（``sys_user_book.group_id``，
+    可空 = 未分组），它跟着授权行走，所以列表与 bootstrap 两处的口径
+    天然一致 —— 个人分组是**每个人各自一份**的布局。
     """
-    stmt = (
-        select(Book, UserBook.role, UserBook.group_id)
-        .join(UserBook, UserBook.book_id == Book.id)
-        .where(UserBook.user_id == user_id, UserBook.archived.is_(archived))
-        # 先按**这个人自己排的顺序**，没排过的（NULL）沉到最后，
-        # 最后再退回 company_name/name —— 那个子句同时管住两件事：
-        # 从不拖动的用户看到的顺序和以前一模一样；同一个用户里多个
-        # NULL（新账套）之间也有稳定的次序，不会每次刷新都在跳。
-        .order_by(UserBook.sort_order.asc().nulls_last(),
-                  Book.company_name, Book.name)
-    )
-    return list(db.execute(stmt).all())
+    return archive.visible_books(db, user_id, shell_mode=shell_mode)
 
 
 def _books_payload(db: Session,
@@ -220,6 +209,15 @@ def _books_payload(db: Session,
             # 后端给的序号会立刻变旧。序号由前端按同一份顺序算（见
             # frontend/src/utils/bookGroups.js），磁贴与顶栏下拉共用它。
             "group_id": gid,
+            # **是不是在内置的「内部账套分组」里**（= 是不是归档了）。
+            #
+            # 这是**显示用的标记**：普通浏览器里这一行压根不会出现
+            # （后端筛掉了），壳里出现时前端要靠它把那一本摆进
+            # 「内部账套分组」那一段。
+            #
+            # 数据侧（MCP、报表、数据调用）**没有**这个字段 ——
+            # 归档账套在那边与普通账套一模一样。
+            "internal_group": bool(b.internal_group),
             # 年度是账套的属性，列表一行一个账套，年度由前端下拉选
             "years": years,
             "latest_year": years[-1]["year"] if years else b.start_year,
@@ -230,64 +228,57 @@ def _books_payload(db: Session,
     return out
 
 
-def _archived_count(db: Session, user_id: int) -> int:
-    """这个用户收着几本账。"""
-    return int(db.scalar(
-        select(func.count()).select_from(UserBook).where(
-            UserBook.user_id == user_id, UserBook.archived.is_(True))
-    ) or 0)
-
-
 @router.get("")
-def list_my_books(user: SysUser = Depends(get_current_user), db: Session = Depends(get_db)):
-    return _books_payload(db, _book_rows(db, user.id, archived=False))
+def list_my_books(request: Request,
+                  user: SysUser = Depends(get_current_user),
+                  db: Session = Depends(get_db)):
+    """账套列表。**归档账套带不带进来，由壳模式决定。**
+
+    普通浏览器（别人递过来的链接、日常打开）：归档账套**哪儿都不出现**。
+    exe 壳（自己双击打开的）：归档账套**正常显示**，与普通账套一样。
+
+    **判据只有一份**（``core/shellmode.py`` 按 User-Agent 判定），
+    前端拿到的列表**已经是筛过的**，它只管渲染 —— 前后端各写一遍判据，
+    两边迟早对不上。
+    """
+    shell_mode = shellmode.is_shell_request(request)
+    return _books_payload(
+        db, _book_rows(db, user.id, shell_mode=shell_mode))
 
 
-@router.get("/archived")
-def list_archived_books(user: SysUser = Depends(get_current_user),
-                         db: Session = Depends(get_db)):
-    """收着的那一批账套。会话没了就拒 —— 403 带机器可读的错误码，
-    前端据此退回公开列表，不弹红色报错。"""
-    if not archive.session_active(db, user.id):
-        raise HTTPException(
-            403,
-            {"code": archive.ARCHIVE_EXPIRED_CODE, "message": "会话已结束"},
-        )
-    return _books_payload(db, _book_rows(db, user.id, archived=True))
+@router.put("/{book_id}/internal-group")
+def set_book_internal_group(book_id: int, payload: InternalGroupIn,
+                             user: SysUser = Depends(get_current_user),
+                             db: Session = Depends(get_db),
+                             book: Book = Depends(get_my_book),
+                             _link: UserBook = Depends(require_book_write)):
+    """把一本账放进内置的「内部账套分组」，或者从里面取出来。
 
+    **放进那个组 = 归档**（两者是同一件事）。归档是**全局**的：这本账对
+    所有人收起来了 —— 旧的「每人每账」那套被废弃了。
 
-@router.get("/archive-limits")
-def archive_limits(user: SysUser = Depends(get_current_user),
-                   db: Session = Depends(get_db)):
-    """手势阈值。放在服务端下发，前端构建产物里不留这些数字。"""
-    return archive.tap_limits()
-
-
-@router.post("/archive-session", status_code=201)
-def open_archive_session(user: SysUser = Depends(get_current_user),
-                         db: Session = Depends(get_db)):
-    """开一个会话。"""
-    until = archive.open_session(db, user.id)
-    return {"ok": True, "until": until.isoformat()}
-
-
-@router.delete("/archive-session")
-def close_archive_session(user: SysUser = Depends(get_current_user),
-                          db: Session = Depends(get_db)):
-    """作废当前会话。切到没收着的账之后就调它 —— 幂等。"""
-    was = archive.close_session(db, user.id)
+    **权限：对该账套有写权限的人**（OWNER / ACCOUNTANT）。只读同事改不了。
+    """
+    was = archive.set_internal_group(db, book, bool(payload.internal_group))
     db.commit()
-    return {"ok": True, "was_open": was}
+    return {"ok": True, "book_id": book.id,
+            "internal_group": bool(payload.internal_group),
+            "was_internal_group": was}
 
 
-@router.delete("/{book_id}/archive")
-def clear_book_archive(book_id: int, user: SysUser = Depends(get_current_user),
-                        db: Session = Depends(get_db)):
-    """把一本账放回列表。只动**自己**那一行 —— 别人收着的账套与此人无关。"""
-    was = archive.clear_archive(db, user.id, book_id)
+@router.delete("/{book_id}/internal-group")
+def clear_book_internal_group(book_id: int,
+                                user: SysUser = Depends(get_current_user),
+                                db: Session = Depends(get_db),
+                                book: Book = Depends(get_my_book),
+                                _link: UserBook = Depends(require_book_write)):
+    """把一本账从内置的「内部账套分组」里取出来（= 取消归档）。
+
+    **幂等**：本来就不在里面时也回 200。
+    """
+    was = archive.set_internal_group(db, book, False)
     db.commit()
-    return {"ok": True, "book_id": book_id, "was_archived": was,
-            "archived_count": _archived_count(db, user.id)}
+    return {"ok": True, "book_id": book.id, "was_internal_group": was}
 
 
 
@@ -411,43 +402,47 @@ def reorder_books(payload: BookOrderIn, user: SysUser = Depends(get_current_user
         .order_by(UserBook.sort_order.asc().nulls_last(), Book.company_name, Book.name)
     ).all())
 
-    # 收着的那一批不在用户眼前，却仍然占着全局顺序里的位置。
-    # 归属判定必须**只看用户眼前的那一批** —— 把收着的也算进去，
-    # 位移会被它们挤歪，「用户动的是哪一本」就判错了。
-    archived_ids = set(db.scalars(
-        select(UserBook.book_id).where(
-            UserBook.user_id == user.id, UserBook.archived.is_(True))
-    ).all())
+    # 归档的那一批（在内部分组里的）不在用户眼前，却仍然占着全局顺序里的
+    # 位置 —— 它们**留在原来的槽位上**，不参与这次重排。
+    #
+    # 旧的「排序攒够 5 次就自动收起」那套计数与归属判定整套废弃了：
+    # 归档不再由排序触发，而是一次明确的操作（放进内部分组）。
+    # **口径只有一份**：哪些是归档账套，由 app/accounting/archive.py 说。
+    archived_ids = set(archive.archived_books(db, user.id))
     visible = [b for b in current if b not in archived_ids]
 
     # 提交里出现、但不属于这个用户的 id 一律拒掉：不然就成了
     # 「拿别人的账套 id 探自己有没有权限」的探测口。
-    mine = set(visible)
+    #
+    # **归档的那几本也算。**它们在普通浏览器里不出现（后端已筛掉），
+    # 但在壳里它们是在界面上的，用户可能顺手拖动它们 —— 那就得接住。
+    mine = set(current)
     alien = [i for i in ids if i not in mine]
     if alien:
         raise HTTPException(400, f"有 {len(alien)} 个账套不在你的列表里")
 
+    submitted = set(ids)
     # 用户眼前那部分的新顺序；没提交的那几本接在后面。
-    new_visible = ids + [i for i in visible if i not in set(ids)]
+    visible_set = set(visible)
+    new_visible = ([i for i in ids if i in visible_set]
+                   + [i for i in visible if i not in submitted])
+    # 归档的那几本**保留各自的槽位**（不与可见的那些交错），
+    # 但它们互相之间的先后按提交的顺序走。
+    hidden = [b for b in current if b in archived_ids]
+    hidden_set = set(hidden)
+    new_hidden = ([i for i in ids if i in hidden_set]
+                   + [i for i in hidden if i not in submitted])
 
-    # 收着的账套**留在原来的槽位上** —— 它们不显示，位置无所谓，
-    # 但整体挪到末尾的话，放回来时就会跑到列表最后而不是原来的位置附近。
     final: list[int] = []
     vi = 0
     ai = 0
-    hidden = [b for b in current if b in archived_ids]
     for book_id in current:
         if book_id in archived_ids:
-            final.append(hidden[ai])
+            final.append(new_hidden[ai])
             ai += 1
         else:
             final.append(new_visible[vi])
             vi += 1
-
-    # 这次变化算在哪本账头上：客户端报「用户动的是哪一本」，
-    # 服务端拿它跟独立算出来的位移核对 —— 核不上就不计数，排序照常落库。
-    if archive.attribute_move(visible, new_visible, payload.moved_book_id):
-        archive.note_change(db, user.id, payload.moved_book_id)
 
     links = {
         link.book_id: link
@@ -458,8 +453,7 @@ def reorder_books(payload: BookOrderIn, user: SysUser = Depends(get_current_user
     for pos, book_id in enumerate(final):
         links[book_id].sort_order = pos
     db.commit()
-    return {"ok": True, "book_ids": final,
-            "archived_count": _archived_count(db, user.id)}
+    return {"ok": True, "book_ids": final}
 
 
 

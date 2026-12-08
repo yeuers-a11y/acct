@@ -590,25 +590,30 @@ def test_cwq_artifact_resource_owner_isolation_and_audit(client, auth, db, admin
     assert "resource:book_fund_sources" in tools_logged
 
 
-def test_resolve_book_archived_disambiguation_and_unicode_digit(db, admin_user):
-    """resolve_book_ref 正确读取 UserBook.archived 优先活跃账套，且不被 Unicode 数字 '²' 弄崩。"""
+def test_resolve_book_ref_ignores_archive_and_survives_unicode_digit(db, admin_user):
+    """resolve_book_ref **不再按归档过滤**，且不被 Unicode 数字 '²' 弄崩。
+
+    归档只是界面上的隐藏（领导要求）：数据侧一律不区分。
+    """
     from app.mcp.params import resolve_book_ref
 
     b_active = Book(name="华贸广场", company_name="华贸甲", start_year=2026, start_month=1, subject_code_rule="4-2-2")
     b_arch = Book(name="华贸广场旧", company_name="华贸乙", start_year=2025, start_month=1, subject_code_rule="4-2-2")
     db.add_all([b_active, b_arch])
     db.flush()
-    db.add(UserBook(user_id=admin_user.id, book_id=b_active.id, role="OWNER", archived=False))
-    db.add(UserBook(user_id=admin_user.id, book_id=b_arch.id, role="OWNER", archived=True))
+    db.add(UserBook(user_id=admin_user.id, book_id=b_active.id, role="OWNER"))
+    db.add(UserBook(user_id=admin_user.id, book_id=b_arch.id, role="OWNER"))
+    b_arch.internal_group = True
     db.commit()
 
     p = make_principal(user_id=admin_user.id)
-    # 模糊词“华贸”同时命中活跃与归档时，自动消歧到唯一的活跃账套
-    assert resolve_book_ref(db, p, "华贸").id == b_active.id
-    # include_archived=False 时不命中归档账套
-    from app.mcp.errors import McpNotFoundError
-    with pytest.raises(McpNotFoundError):
-        resolve_book_ref(db, p, "华贸广场旧", include_archived=False)
+    # 模糊词“华贸”同时命中两本：**归档的那本不再被自动归到一边**，
+    # 两本同等、无法判断，所以报「匹配到多本」而不是猜一本。
+    from app.mcp.errors import McpBadRequest, McpNotFoundError
+    with pytest.raises(McpBadRequest):
+        resolve_book_ref(db, p, "华贸")
+    # 归档的那本照样命中（归档不再是数据边界）
+    assert resolve_book_ref(db, p, "华贸广场旧").id == b_arch.id
     # Unicode 上标数字 "²" 不会触发 ValueError
     with pytest.raises(McpNotFoundError):
         resolve_book_ref(db, p, "²")

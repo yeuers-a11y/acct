@@ -39,15 +39,15 @@ __all__ = [
 
 
 # --------------------------------------------------------------------------
-# 取一本账：授权照旧，归档闸不拦
+# 取一本账：只查授权
 # --------------------------------------------------------------------------
 
 def _book(db, user, book_id: int) -> Book:
-    """取一本账 —— **账套授权照查，收着（归档）的那本不拦**。
+    """取一本账 —— **只查账套授权**。
 
-    **为什么归档闸不拦**：归档是**界面上的隐藏**，不是数据边界。共享卡横跨
-    好几本账，其中一本被收起来了（攒够次数就自动收，用户未必察觉），不该
-    让整张卡整个打不开 —— 这与从前插件作用域里的判据逐字同一份。
+    **归档不拦**：归档是**界面上的隐藏**，不是数据边界（领导明确要求：
+    归档账套在数据侧与普通账套一模一样）。共享卡横跨好几本账，其中一本
+    被收起来了，不该让整张卡整个打不开。
 
     **授权一点没放松**：没有 ``UserBook`` 授权照样 403。
 
@@ -61,14 +61,11 @@ def _book(db, user, book_id: int) -> Book:
     而且**不引入任何「读到旧值」的窗口** —— 缓存的作用域是会话而不是时间。
     跨请求一律重查：撤授权、停用、改角色必须立刻生效。
     """
-    from app.accounting import archive
-
     key = (id(db), int(user.id), int(book_id))
     hit = _BOOK_CACHE.get(key)
     if hit is not None and hit[0]() is db:
         return hit[1]
-    with archive.cross_book_scope():
-        book = get_my_book(book_id, db, user)
+    book = get_my_book(book_id, db, user)
     _remember_book(db, key, book)
     return book
 
@@ -104,11 +101,8 @@ def _remember_book(db, key, book: Book) -> None:
 
 
 def _book_write(db, user, book_id: int):
-    """取一本账并校验写权限 —— 与 :func:`_book` 同一套归档判据。"""
-    from app.accounting import archive
-
-    with archive.cross_book_scope():
-        return require_book_write(book_id, db, user)
+    """取一本账并校验写权限。"""
+    return require_book_write(book_id, db, user)
 
 
 # --------------------------------------------------------------------------

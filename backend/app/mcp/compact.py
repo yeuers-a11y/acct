@@ -448,8 +448,7 @@ def _extract_book(payload: dict[str, Any], book_names: dict[int, str]) -> Option
             out["aliases"] = raw_book["aliases"]
         if raw_book.get("accounting_notes"):
             out["accounting_notes"] = raw_book["accounting_notes"]
-        if raw_book.get("archived"):
-            out["archived"] = True
+
         if raw_book.get("start_year") is not None:
             sy = raw_book["start_year"]
             sm = raw_book.get("start_month") or 1
@@ -1510,14 +1509,10 @@ def _render_list_books(
     raw_items = payload.get("items") or []
     compact_rows: list[dict[str, Any]] = []
     active_cnt = 0
-    archived_cnt = 0
     for b in raw_items:
         if not isinstance(b, dict):
             continue
-        if b.get("archived"):
-            archived_cnt += 1
-        else:
-            active_cnt += 1
+        active_cnt += 1
         name = b.get("name") or ""
         comp = b.get("company_name") or ""
         cur_p = b.get("current_year_progress") if isinstance(b.get("current_year_progress"), dict) else None
@@ -1531,7 +1526,6 @@ def _render_list_books(
             row["aliases"] = b["aliases"]
         if b.get("accounting_notes"):
             row["accounting_notes"] = b["accounting_notes"]
-        row["archived"] = bool(b.get("archived"))
         sy = b.get("start_year")
         ly = b.get("latest_year")
         if sy is not None and ly is not None:
@@ -1557,7 +1551,7 @@ def _render_list_books(
     total = int(payload.get("total") if payload.get("total") is not None else len(compact_rows))
     returned = len(compact_rows)
     body: dict[str, Any] = {
-        "summary": {"total": total, "active": active_cnt, "archived": archived_cnt},
+        "summary": {"total": total, "active": active_cnt},
         "rows": compact_rows,
     }
     next_calls: list[dict[str, Any]] = []

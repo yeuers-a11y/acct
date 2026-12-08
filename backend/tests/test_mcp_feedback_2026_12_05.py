@@ -56,7 +56,7 @@ def _book_2025(db, user):
     by = ensure_book_year(db, b, 2025)
     by.init_subjects_at = datetime.now(timezone.utc)
     by.init_subjects_source = "CHART"
-    db.add(UserBook(user_id=user.id, book_id=b.id, role="OWNER", archived=False))
+    db.add(UserBook(user_id=user.id, book_id=b.id, role="OWNER"))
     db.flush()
     return b
 

@@ -12,7 +12,7 @@ import router from './router'
 import './styles/tokens.css'
 import './styles/main.css'
 import './styles/element-theme.css'
-import { onUnauthorized, onMfaReauth, onArchiveExpired, onArchiveActivity } from './api/client'
+import { onUnauthorized, onMfaReauth } from './api/client'
 import {
   onBookChanged, EXTERNAL_CHANGE_EVENT, SUBJECT_CHANGED_EVENT,
 } from './utils/bookChangeBroadcast'
@@ -44,12 +44,6 @@ onUnauthorized(() => session.logout())
 onMfaReauth(() => session.requestMfaReauth())
 
 // 会话到期时的善后：退回公开的那一批账套。client.js 不能直接 import store
-// （那是环），所以在这里注入。
-onArchiveExpired(() => { session.exitArchivedMode({ toBooks: true }).catch(() => {}) })
-
-// 一趟指向某本账的请求：先看会话有没有过期，用得上就续上。
-onArchiveActivity((bookId) => session.touchArchiveActivity(bookId))
-
 // 别的标签页确认了一张 AI 提案（或改了这本账）：作废这本账的业务缓存，
 // 让**只读页**原地重取（不重挂），**编辑页**不重挂、不丢未保存的输入。
 // 跨浏览器那条路走服务端版本轮询（见 composables/useDataVersionWatch.js）。

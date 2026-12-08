@@ -5,7 +5,7 @@
         <h2 class="book-page-title">账套管理</h2>
         <span class="book-count">{{ tiles.length }} 个账套</span>
         <!-- 磁贴能拖这件事没有任何图标提示，不说一句就等于没有这个功能 -->
-        <span v-if="!store.archivedMode && tiles.length > 1" class="book-order-hint">
+        <span v-if="tiles.length > 1" class="book-order-hint">
           拖动磁贴可排序 · Alt/⌘ + ↑↓ 也可以
         </span>
       </div>
@@ -28,15 +28,17 @@
       <section v-for="sec in sections" :key="sec.key" class="book-group">
         <header class="book-group-head">
           <h3 class="book-group-title">{{ sec.name }}</h3>
+          <!-- 内置分组是系统的（内部账套分组），不是用户自己建的 ——
+               所以这一段不提供「改名」与「移除」两个入口。 -->
+          <el-tag v-if="sec.isInternal" size="small" type="info">内置</el-tag>
           <span class="book-group-count">{{ sec.books.length }} 个账套</span>
           <div class="book-group-ops">
-            <el-button v-if="!sec.isUngrouped" size="small" text @click="renameGroup(sec)">改名</el-button>
-            <el-button v-if="!sec.isUngrouped" size="small" text @click="removeGroup(sec)">移除分组</el-button>
+            <el-button v-if="!sec.isUngrouped && !sec.isInternal" size="small" text @click="renameGroup(sec)">改名</el-button>
+            <el-button v-if="!sec.isUngrouped && !sec.isInternal" size="small" text @click="removeGroup(sec)">移除分组</el-button>
           </div>
         </header>
         <section
           class="book-grid"
-          :class="{ 'is-locked': store.archivedMode }"
           v-loading="loading"
           :aria-label="`sec.name 里的账套`"
           @dragover.prevent
@@ -74,9 +76,16 @@
               <div class="book-tile-side">
                 <!-- 只在已结转时提示；未结转是常态，不必挂标签占版面 -->
                 <el-tag v-if="yearOf(row).carried" type="info" size="small">已结转</el-tag>
-                <el-button v-if="store.archivedMode"
-                           class="tile-action restore-book-button" @click="restoreBook(row)">
-                  放回列表
+                <!-- **归档 = 放进内置的「内部账套分组」。**
+                     这是**全局**动作：这本账对**所有人**收起来了，
+                     普通浏览器打开时它哪儿都不出现（只有从桌面壳打开才看得见）。
+                     所以只给有写权限的人按，归入之前还要确认一次。
+                     **而且只在壳里给这个入口**（领导定的）：普通浏览器里
+                     连按钮都不出现 —— 内部分组是壳侧的东西。 -->
+                <el-button v-if="store.shellMode && store.canWriteRole(row.role)"
+                           class="tile-action internal-group-button"
+                           @click="toggleInternalGroup(row)">
+                  {{ row.internal_group ? '移出内部账套分组' : '归入内部账套分组' }}
                 </el-button>
               </div>
             </div>
@@ -264,7 +273,7 @@ const initVisible = ref(false)
 const initBookId = ref(0)
 
 /** 这一屏显示哪一批账套。 */
-const tiles = computed(() => (store.archivedMode ? store.archivedBooks : store.books))
+const tiles = computed(() => store.books)
 
 /**
  * 按组切开的段落。**组内序号就在这里算**（utils/bookGroups.js）——
@@ -294,8 +303,6 @@ let rollback = null
 let landed = false
 
 function onDragStart(row, event) {
-  // 那一批不排顺序：拖起来没有落库的地方。
-  if (store.archivedMode) { event.preventDefault(); return }
   dragId.value = row.id
   rollback = store.books.slice()
   landed = false
@@ -332,7 +339,6 @@ function onDragOver(row, event) {
 }
 
 async function onDrop() {
-  if (store.archivedMode) return
   landed = true
   const next = store.books
   const prev = rollback
@@ -340,12 +346,8 @@ async function onDrop() {
   dragId.value = 0
   rollback = null
   if (!prev || sameOrder(prev, next)) return   // 拖了个寂寞就别打扰后端
-  const before = store.archiveCount
   try {
-    const res = await api.saveBookOrder(orderIds(next), movedId)
-    store.setArchiveCount(res?.archived_count)
-    // 数量变多了：列表要重新拉，那一本已经不在列表里了。
-    if (store.archiveCount > before) await store.loadBooks()
+    await api.saveBookOrder(orderIds(next), movedId)
   } catch (e) {
     // 前端已经换了序，不退回去的话用户眼前是一套**存不住**的顺序，
     // 刷新一下就弹回原样 —— 那比一开始就不动更让人不信这个功能
@@ -364,7 +366,6 @@ function onDragEnd() {
 
 /** 键盘排：原生拖拽只认鼠标，卡片可聚焦 + Alt/⌘ + ↑↓ 补上这一路 */
 async function onTileKeydown(row, event) {
-  if (store.archivedMode) return
   const delta = moveDelta(event)
   if (!delta) return
   event.preventDefault()
@@ -377,12 +378,8 @@ async function onTileKeydown(row, event) {
   if (!moved) return                            // 组内到头了
   const next = mergeScope(prev, scope, moved)
   store.books = next
-  const before = store.archiveCount
   try {
-    const res = await api.saveBookOrder(orderIds(next), row.id)
-    store.setArchiveCount(res?.archived_count)
-    // 数量变多了：列表要重新拉，那一本已经不在列表里了。
-    if (store.archiveCount > before) await store.loadBooks()
+    await api.saveBookOrder(orderIds(next), row.id)
   } catch (e) {
     store.books = prev
     ElMessage.error(e?.response?.data?.detail || '排序没存住，已还原')
@@ -475,18 +472,45 @@ async function askGroupName(title, label, initial = '') {
   }
 }
 
-/** 把一本账放回列表。 */
-async function restoreBook(row) {
+/**
+ * 归入 / 移出内置的「内部账套分组」—— **放进它就是归档**。
+ *
+ * **这是全局动作**：这本账对**所有人**收起来了 —— 普通浏览器打开时它哪儿都不出现，
+ * 只有从 exe 桌面壳打开才看得见（服务端靠 User-Agent 判定）。
+ *
+ * 所以：只给有写权限的人按（只读账号改不了全局状态），归入之前确认一次 ——
+ * 按错了别的用户那边也立刻看不见这本账。
+ */
+async function toggleInternalGroup(row) {
+  // **只在壳里能整理内部分组**（领导定的）。按钮本来就只在壳里出现，
+  // 这里再挡一道：界面没刷新、或者别处直接调了这个函数时，
+  // 也不该在普通浏览器里把一本账对所有人收起来。
+  if (!store.shellMode) {
+    ElMessage.warning('「内部账套分组」只能在桌面壳里整理')
+    return
+  }
+  const toInternal = !row.internal_group
+  if (toInternal) {
+    try {
+      await ElMessageBox.confirm(
+        `把「${row.name}」归入内部账套分组？
+
+` +
+        '这本账对**所有人**收起来了：普通浏览器打开时它哪儿都不出现，' +
+        '只有从桌面壳打开才看得见。',
+        '归入内部账套分组',
+        { type: 'warning', confirmButtonText: '归入', cancelButtonText: '算了' }
+      )
+    } catch { return }
+  }
   try {
-    const res = await api.clearBookArchive(row.id)
-    store.setArchiveCount(res?.archived_count)
-    store.archivedBooks = store.archivedBooks.filter((b) => b.id !== row.id)
-    // 一本都不剩了就回到公开的那一批。
-    if (!store.archivedBooks.length) await store.exitArchivedMode({ keepCurrentBook: true })
+    if (toInternal) await api.setInternalGroup(row.id, true)
+    else await api.clearInternalGroup(row.id)
+    // 归入后这本账在普通浏览器里会消失，列表重新拉一遍就好。
     await store.loadBooks()
-    ElMessage.success('已放回列表')
+    ElMessage.success(toInternal ? '已归入内部账套分组' : '已移出内部账套分组')
   } catch (e) {
-    ElMessage.error(errorText(e, '放回失败'))
+    ElMessage.error(errorText(e, toInternal ? '归入失败' : '移出失败'))
   }
 }
 
@@ -546,8 +570,7 @@ async function openInit(row) {
 
 /** 向导里做完一步：把账套列表整体拉一遍（向导只更新了那一个账套的 init） */
 async function onInitUpdated() {
-  if (store.archivedMode) await store.refreshArchivedBooks()
-  else await store.loadBooks()
+  await store.loadBooks()
 }
 
 async function submit() {
@@ -645,8 +668,7 @@ async function submitEdit() {
   saving.value = true
   try {
     const res = await api.updateBook(editTarget.value.id, { ...editForm })
-    if (store.archivedMode) await store.refreshArchivedBooks()
-    else await store.loadBooks()
+    await store.loadBooks()
     editVisible.value = false
     // 账套名改成「删除」时，**账套本身没了** —— 不是改了个名。
     // 那时磁贴会从列表里消失，提示一句「账套已删除」，

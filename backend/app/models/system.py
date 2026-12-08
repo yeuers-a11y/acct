@@ -117,10 +117,11 @@ class SysUser(Base, TimestampMixin):
     # 撤销只撤销了其中一份；重启即清零，等于没实现。
     token_version: Mapped[int] = mapped_column(Integer, default=0, nullable=False, server_default="0")
 
-    # 会话截止时刻（迁移 0050）。NULL = 没有进行中的会话。
-    archive_until: Mapped[datetime | None] = mapped_column(
-        DateTime(timezone=True), nullable=True, default=None
-    )
+    # **旧机制的「归档会话截止时刻」已废弃**（迁移 0077）。
+    # 那套「连点手势开 10 分钟会话才看得见归档账套」整套没了 ——
+    # 归档现在只管界面上的显示，不再有任何会话概念。
+    # 这一行**留空**是刻意的：删掉列会让存量库的迁移多一份风险，
+    # 而留着它 nobody 读 —— 但**不许再往里写**。
 
 
 class LoginIpThrottle(Base, TimestampMixin):
@@ -306,15 +307,10 @@ class UserBook(Base, TimestampMixin):
     group_id: Mapped[Optional[int]] = mapped_column(
         ForeignKey("sys_user_book_group.id", ondelete="SET NULL"), nullable=True)
 
-    # 归档标记与计数（迁移 0050）。
-    #
-    # ``archived`` = 这本账对这个用户是不是收起来了；``archive_hits`` /
-    # ``archive_at`` 是当前计数窗口的起点与已计次数。
-    archived: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
-    archive_hits: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
-    archive_at: Mapped[Optional[datetime]] = mapped_column(
-        DateTime(timezone=True), nullable=True
-    )
+    # **旧的「每人每账」归档三列已废弃**（迁移 0077）。
+    # 归档是**账套自己的属性**（``book.internal_group``），
+    # 不再是某个人的视图设置 —— 领导否掉的就是「每人一份」这一条。
+    # 原来的「排序攒够 5 次就自动收起」那套计数与手势会话一并没了。
 
     user: Mapped["SysUser"] = relationship()
     book: Mapped["Book"] = relationship()

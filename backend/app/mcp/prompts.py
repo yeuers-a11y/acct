@@ -17,7 +17,6 @@ def locate_anything(query: str) -> str:
         f"1. 第一步直接调用 `global_search(query={query!r})`，不要先盲目猜测账套；\n"
         "2. 结合 `book_hits[]`（逐账套×年度凭证分布）、`touched_subjects[]`（摘要/凭证命中的科目及完整路径 path 与 subject_id）、"
         "`subjects[]`、`vouchers[]`、`fund_sources[]`、`bank_hits[]` 和 `invoices[]` 判断核心落点；\n"
-        "3. 如果结果为空且 `skipped_archived_count > 0`，补查一次 `include_archived=true`；\n"
         "4. 定位到具体账套与科目/年度后，按需下钻 `query_ledger_detail(book=..., subject_code=..., from_period='earliest', keyword=..., include_counterparty=true)`、"
         "`search_vouchers(book=..., include_entries=true, entries_filter='match_only')` / `ledger_balance` / `get_fund_line` 核实细节；\n"
         "5. 用大白话先给业务结论，再列清楚涉及的账套、日期、凭证号与金额，"
@@ -30,12 +29,12 @@ def cash_overview(period: str = "") -> str:
     period_hint = (
         f"指定期间 `{period}`"
         if period.strip()
-        else "各账套当前在记期间（先用 `list_books(include_archived=false)` 确认活跃账套与共同最新期间）"
+        else "各账套当前在记期间（先用 `list_books` 确认账套清单与共同最新期间）"
     )
     return (
         f"请帮我盘点所有活跃账套在 {period_hint} 的货币资金余额（库存现金 1001、银行存款 1002、其他货币资金 1012）。\n"
         "执行步骤：\n"
-        "1. 先调 `list_books(include_archived=false)` 获取活跃账套清单；\n"
+        "1. 先调 `list_books` 获取账套清单；\n"
         "2. 若多本账覆盖同一期间，用 `ledger_balance(book=锚点, books=[其余活跃账套], "
         "period=共同期间, code_prefixes=['1001','1002','1012'], subject_scope='leaf')` 一次逐本拉出余额；"
         "缺共同期间的账套可用 `batch_query` 一次补查各自的当前期间；\n"
@@ -81,7 +80,7 @@ def counterparty_balance(name: str = "") -> str:
     return (
         "请帮我盘点各活跃账套当前的往来余额（应收账款 1122、其他应收款 1221、应付账款 2202、其他应付款 2241）。\n"
         "执行步骤：\n"
-        "1. 先调 `list_books(include_archived=false)` 拿到全部活跃账套；\n"
+        "1. 先调 `list_books` 拿到全部账套；\n"
         "2. 任选第一个活跃账套作为锚点 `book`，其余活跃账套放入 `books`，指定共同 `period`（如当前年月 `YYYY-MM`），"
         "调用 `ledger_balance(book=锚点, books=[其余...], period='YYYY-MM', "
         "code_prefixes=['1122','1221','2202','2241'], subject_scope='leaf')` 一次拉出各账套往来余额"
@@ -97,7 +96,7 @@ def boss_monthly_brief(book_hint: str = "", period: str = "") -> str:
     book_step = (
         f"1. 直接用 `get_book_overview(book={book_hint!r}, include=['context','periods'])` 一步锁定账套并获取当前年度、结账进度、待处理单据与自定义报表模板；\n"
         if book_hint.strip()
-        else "1. 先调 `list_books(include_archived=false)` 确认目标账套，再调 `get_book_overview(book=..., include=['context','periods'])`；\n"
+        else "1. 先调 `list_books` 确认目标账套，再调 `get_book_overview(book=..., include=['context','periods'])`；\n"
     )
     return (
         f"请为老板生成 {target} 在{period_str}的一页经营简报。\n"

@@ -652,14 +652,8 @@ def _search_vouchers_zero_hints(
         auth_rows = accessible_books(db, tc.principal)
         other_books = {b.id: b for b, _role in auth_rows if b.id != book_id}
         if other_books:
-            arch_ids = set(db.scalars(
-                select(UserBook.book_id).where(
-                    UserBook.user_id == tc.principal.user_id,
-                    UserBook.book_id.in_(list(other_books.keys())),
-                    UserBook.archived.is_(True),
-                )
-            ).all())
-            candidate_ids = [bid for bid in other_books if bid not in arch_ids]
+            # **不再排除归档账套**：归档只管界面显示，数据侧一律纳入。
+            candidate_ids = list(other_books.keys())
             if candidate_ids:
                 from sqlalchemy.orm import aliased as _aliased
                 ob_stmt = select(Voucher.book_id).where(Voucher.book_id.in_(candidate_ids)).distinct()

@@ -1445,8 +1445,7 @@ CREATE TRIGGER trg_period_dv_del AFTER DELETE ON period
 --
 -- TIMESTAMPTZ 而不是 TIMESTAMP：连接会话时区被钉成 UTC（app/core/db.py），
 -- 无时区的时间戳在换部署时会被当成当地时间。
-ALTER TABLE sys_user_book ADD COLUMN IF NOT EXISTS archived BOOLEAN NOT NULL DEFAULT false;
-ALTER TABLE sys_user_book ADD COLUMN IF NOT EXISTS archive_hits INTEGER NOT NULL DEFAULT 0;
-ALTER TABLE sys_user_book ADD COLUMN IF NOT EXISTS archive_at TIMESTAMPTZ;
-ALTER TABLE sys_user      ADD COLUMN IF NOT EXISTS archive_until TIMESTAMPTZ;
+-- 旧的「每人每账」归档四列已废弃（迁移 0077）：归档改成账套级的
+-- book.internal_group（放进内置的「内部账套分组」= 归档），不再有会话与计数。
+ALTER TABLE book ADD COLUMN IF NOT EXISTS internal_group BOOLEAN NOT NULL DEFAULT false;
 

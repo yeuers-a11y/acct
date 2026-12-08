@@ -58,22 +58,24 @@ export const deleteBookGroup = (id) =>
 export const setBookGroup = (bookId, groupId) =>
   http.put('/books/group', { book_id: bookId, group_id: groupId ?? null }).then(r => r.data)
 
-/** 收着的那一批账套。没有会话时后端回 403（detail.code = ARCHIVE_SESSION_EXPIRED）。 */
-export const listArchivedBooks = () => http.get('/books/archived', { cache: false }).then(r => r.data)
+/**
+ * 内置的「内部账套分组」—— **放进这个组 = 归档**（两者是同一件事）。
+ *
+ * **它是全局的**：这本账对所有人收起来了 —— 普通的浏览器
+ * 打开时它哪儿都不出现，只有从 exe 壳打开才看得见（服务端按
+ * User-Agent 判定）。
+ *
+ * **与「个人分组」是两回事**：个人分组是每人一份的布局（``setBookGroup``），
+ * 这里是账套自己的属性，维度不同，不混列。
+ */
 
-/** 连点计数与会话长度的阈值。 */
-export const getArchiveLimits = () => http.get('/books/archive-limits', { cache: false }).then(r => r.data)
+/** 把一本账放进「内部账套分组」（= 归档）。 */
+export const setInternalGroup = (id, member = true) =>
+  http.put(`/books/${id}/internal-group`, { internal_group: !!member }).then(r => r.data)
 
-/** 开一次会话，回执里带着截止时刻（ISO8601）。 */
-export const openArchiveSession = () => http.post('/books/archive-session').then(r => r.data)
-
-/** 关掉当前会话。幂等。 */
-export const closeArchiveSession = () =>
-  http.request({ method: 'delete', url: '/books/archive-session' }).then(r => r.data)
-
-/** 把一本账放回列表。 */
-export const clearBookArchive = (id) =>
-  http.request({ method: 'delete', url: `/books/${id}/archive` }).then(r => r.data)
+/** 从「内部账套分组」里取出来（= 取消归档）。幂等。 */
+export const clearInternalGroup = (id) =>
+  http.request({ method: 'delete', url: `/books/${id}/internal-group` }).then(r => r.data)
 export const getBook = (id) => http.get(`/books/${id}`).then(r => r.data)
 export const updateBook = (id, payload) => http.put(`/books/${id}`, payload).then(r => r.data)
 export const listPeriods = (id, config = {}) => http.get(`/books/${id}/periods`, config).then(r => r.data)

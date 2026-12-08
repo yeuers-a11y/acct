@@ -1,19 +1,36 @@
-"""账套归档（迁移 0050 引入的那套机制）的行为钉桩。"""
+"""账套归档的新机制：**全局 + 只管界面显示 + 壳模式**（迁移 0077）。
+
+**这份用例钉的是三件事。**
+
+1. **全局**：一本账收起来，对**所有人**都收起来（旧机制是每人每账 ——
+   那正是领导否掉的那一条）。
+2. **只管界面**：归档账套在数据侧与普通账套**一模一样** —— MCP 看得见、
+   报表读得到、数据调用不拦。**归档不是数据边界。**
+3. **壳模式**：普通浏览器里归档账套**哪儿都不出现**；从 exe 壳打开时
+   它们**正常显示**，并且归在内置的「内部账套分组」里。
+
+**为什么用 User-Agent 判定壳模式。** URL 参数人人可打、还会留在历史里；
+UA 是壳启动时带上的（见 ``app/core/shellmode.py``）。
+"""
 from __future__ import annotations
 
 import uuid
-from datetime import datetime, timedelta, timezone
 
 import pytest
-from sqlalchemy import select
 
 from app.accounting import archive
 from app.accounting.periods import create_periods
 from app.models import Book, SysUser, UserBook
 
+#: 壳模式下的 User-Agent（与服务端判据同一份约定）。
+SHELL_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0.0.0 CWQ-Shell/1.0"
+
+#: 普通浏览器。
+BROWSER_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0.0.0 Safari/537.36"
+
 
 def _books(db, user, count: int) -> list[Book]:
-    """给同一个用户造几本账（只铺期间，不装科目表 —— 排序与归档都不看科目）。"""
+    """给同一个用户造几本账（只铺期间，不装科目表）。"""
     out: list[Book] = []
     for _ in range(count):
         tag = uuid.uuid4().hex[:8]
@@ -31,8 +48,18 @@ def _books(db, user, count: int) -> list[Book]:
 
 
 @pytest.fixture
-def six_books(db, admin_user):
-    return _books(db, admin_user, 6)
+def three_books(db, admin_user):
+    return _books(db, admin_user, 3)
+
+
+def _shell(headers):
+    """带上壳的 User-Agent。"""
+    return {**headers, "user-agent": SHELL_UA}
+
+
+def _browser(headers):
+    """普通浏览器。"""
+    return {**headers, "user-agent": BROWSER_UA}
 
 
 def _ids(client, headers) -> list[int]:
@@ -41,344 +68,375 @@ def _ids(client, headers) -> list[int]:
     return [b["id"] for b in r.json()]
 
 
-def _reorder(client, headers, ids, moved=None):
-    r = client.put("/api/books/order",
-                   json={"book_ids": list(ids), "moved_book_id": moved},
-                   headers=headers)
+def _grant(user, books, db, role="VIEWER"):
+    """给某人授权这几本账。
+
+    **没有授权就根本看不到** —— 那不能用来证明
+    「归档对别人也生效」：没授权时不出现本身就是正常的。
+    """
+    for b in books:
+        db.add(UserBook(user_id=user.id, book_id=b.id, role=role))
+    db.commit()
+
+
+def _archive(book_id: int, client, auth):
+    """把一本账放进内置的「内部账套分组」（= 归档）。"""
+    r = client.put(f"/api/books/{book_id}/internal-group", headers=auth,
+                   json={"internal_group": True})
     assert r.status_code == 200, r.text
     return r.json()
 
 
-def _toggle(client, headers, order, moved):
-    """把 moved 在首尾之间来回挪一次。
+# --------------------------------------------------------------------------
+# 壳模式
+# --------------------------------------------------------------------------
 
-    每次提交都得是**一次真正的顺序变化** —— 同样的顺序再提交一遍，
-    位移全是 0，什么都不会被记。
+
+def test_普通浏览器里归档账套不出现(client, auth, db, admin_user, three_books):
+    """领导要求的第一条：正常浏览器通过链接打开时，归档账套哪儿都不出现。"""
+    target = three_books[0].id
+    _archive(target, client, auth)
+
+    assert target not in _ids(client, _browser(auth))
+
+
+def test_壳里归档账套正常显示(client, auth, db, admin_user, three_books):
+    """第二条：从 exe 壳打开时，归档账套正常显示，与普通账套一样。"""
+    target = three_books[0].id
+    _archive(target, client, auth)
+
+    assert target in _ids(client, _shell(auth))
+
+
+def test_壳里归档账套与普通账套只差一个显示标记(client, auth, db, admin_user, three_books):
+    """**一摸一样** —— 除了界面上那一个标记，没有任何区别。
+
+    **标记只有一个，而且只在显示用的列表里**：``internal_group``。
+    前端靠它把那一本摆进「内部账套分组」那一段。
+
+    **没有「归档」这个字段** —— 放进内部分组**就是**归档，
+    两者是同一件事，不应该有两个口径。
     """
-    rest = [i for i in order if i != moved]
-    new = rest + [moved] if order.index(moved) == 0 else [moved] + rest
-    _reorder(client, headers, new, moved=moved)
-    return new
+    target = three_books[0].id
+    _archive(target, client, auth)
 
-
-def _link(db, user_id, book_id) -> UserBook:
-    return db.scalar(select(UserBook).where(
-        UserBook.user_id == user_id, UserBook.book_id == book_id))
-
-
-def _hits(db, user_id, book_id) -> int:
-    link = _link(db, user_id, book_id)
-    return int(link.archive_hits or 0)
-
-
-def _archived(db, user_id, book_id) -> bool:
-    return bool(_link(db, user_id, book_id).archived)
-
-
-def _expire_session(db, user_id) -> None:
-    user = db.get(SysUser, user_id)
-    user.archive_until = datetime.now(timezone.utc) - timedelta(seconds=1)
-    db.commit()
-
-
-# ---------------------------------------------------------------------------
-
-
-def test_攒够次数就收起来_没攒够不收(client, auth, db, admin_user, six_books):
-    order = _ids(client, auth)
-    moved = order[0]
-    for _ in range(4):
-        order = _toggle(client, auth, order, moved)
-    assert not _archived(db, admin_user.id, moved)
-    assert _hits(db, admin_user.id, moved) == 4
-
-    _toggle(client, auth, order, moved)
-    assert _archived(db, admin_user.id, moved)
-
-
-def test_窗口外的次数不算(client, auth, db, admin_user, six_books, monkeypatch):
-    """第 1 次与第 5 次隔得比窗口长 → 不收起来。"""
-    order = _ids(client, auth)
-    moved = order[0]
-
-    clock = {"t": datetime(2026, 3, 1, 10, 0, tzinfo=timezone.utc)}
-    monkeypatch.setattr(archive, "utcnow", lambda: clock["t"])
-
-    order = _toggle(client, auth, order, moved)
-    for _ in range(4):
-        clock["t"] += timedelta(seconds=200)
-        order = _toggle(client, auth, order, moved)
-
-    assert not _archived(db, admin_user.id, moved)
-    assert _hits(db, admin_user.id, moved) == 1
-
-
-def test_一次拖拽只记在动得最远的那本上(client, auth, db, admin_user, six_books):
-    """把第 1 本拖到末尾：它挪了 5 格，被挤开的每本只挪 1 格。
-    只有前者被记一次，其余一本都不记。"""
-    order = _ids(client, auth)
-    dragged = order[0]
-    others = order[1:]
-
-    _reorder(client, auth, others + [dragged], moved=dragged)
-
-    assert _hits(db, admin_user.id, dragged) == 1
-    for book_id in others:
-        assert _hits(db, admin_user.id, book_id) == 0
-    assert not _archived(db, admin_user.id, dragged)
-
-
-def test_报了一本没动过的账套不计数(client, auth, db, admin_user, six_books):
-    order = _ids(client, auth)
-    # [a, b, c] → [a, c, b]：a 原地未动。
-    a, b, c = order[0], order[1], order[2]
-    _reorder(client, auth, [a, c, b], moved=a)
-    assert _hits(db, admin_user.id, a) == 0
-
-
-def test_报了一本只是被挤开的账套不计数(client, auth, db, admin_user, six_books):
-    """被挤开的那本只挪了 1 格，动得最远的那本挪了 5 格 —— 报被挤开的那个不算。"""
-    order = _ids(client, auth)
-    dragged = order[0]
-    displaced = order[1]
-    rest = order[1:]
-
-    _reorder(client, auth, rest + [dragged], moved=displaced)
-
-    assert _hits(db, admin_user.id, displaced) == 0
-    assert _hits(db, admin_user.id, dragged) == 0
-
-
-def test_报了别人的账套不计数也不回显(client, auth, db, admin_user, six_books,
-                                      plain_user):
-    ids = _ids(client, auth)
-    moved = ids[0]
-    rest = ids[1:]
-    other = _books(db, plain_user, 1)[0]
-
-    payload = _reorder(client, auth, rest + [moved], moved=other.id)
-
-    assert other.id not in payload["book_ids"]
-    assert _hits(db, admin_user.id, moved) == 0
-    assert other.id not in _ids(client, auth)
-
-
-def test_mcp那边照样看得见(client, auth, db, admin_user, six_books):
-    """MCP 不在这套机制的作用范围内 —— 收着的账套在 MCP 清单里照旧出现。"""
-    from app.mcp import auth as mcp_auth
-    from tests.mcp_helpers import call_tool, make_principal
-
-    ids = _ids(client, auth)
-    moved = ids[0]
-    _archive(client, auth, db, admin_user, moved)
-    assert _archived(db, admin_user.id, moved)
-
-    result = call_tool("list_books", principal=make_principal(user_id=admin_user.id))
-    assert moved in [item["id"] for item in result["items"]]
-
-    listed = mcp_auth.books_of_user(db, admin_user.id)
-    assert moved in [item["id"] for item in listed]
-
-
-def test_相邻对调算在动的那本上(client, auth, db, admin_user, six_books):
-    """键盘挪一格：两本各挪 1 格，谁在动算谁的。"""
-    ids = _ids(client, auth)
-    a, b = ids[0], ids[1]
-    rest = ids[2:]
-
-    _reorder(client, auth, [b, a] + rest, moved=a)
-
-    assert _hits(db, admin_user.id, a) == 1
-    assert _hits(db, admin_user.id, b) == 0
-
-
-def _archive(client, auth, db, admin_user, book_id):
-    """把一本账攒到收起来。"""
-    order = _ids(client, auth)
-    for _ in range(5):
-        order = _toggle(client, auth, order, book_id)
-    assert _archived(db, admin_user.id, book_id)
-
-
-def test_收起来之后默认列表里没有它(client, auth, db, admin_user, six_books):
-    order = _ids(client, auth)
-    moved = order[0]
-    _archive(client, auth, db, admin_user, moved)
-
-    assert moved not in _ids(client, auth)
-
-    r = client.post("/api/books/archive-session", headers=auth)
-    assert r.status_code == 201, r.text
-    listed = client.get("/api/books/archived", headers=auth)
-    assert listed.status_code == 200, listed.text
-    assert moved in [b["id"] for b in listed.json()]
-
-
-def test_会话没了就读不到那一批(client, auth, db, admin_user, six_books):
-    r = client.get("/api/books/archived", headers=auth)
-    assert r.status_code == 403, r.text
-    assert r.json()["detail"]["code"] == archive.ARCHIVE_EXPIRED_CODE
-
-
-def test_会话没了就读不到那本账(client, auth, db, admin_user, six_books):
-    order = _ids(client, auth)
-    moved = order[0]
-    _archive(client, auth, db, admin_user, moved)
-
-    _expire_session(db, admin_user.id)
-    r = client.get(f"/api/books/{moved}", headers=auth)
-    assert r.status_code == 403, r.text
-    assert r.json()["detail"]["code"] == archive.ARCHIVE_EXPIRED_CODE
-
-
-def test_会话没了报表模板那条路也读不到(client, auth, db, admin_user, six_books):
-    """报表模板的写路径走的是另一套授权查询 —— 收着的账套在会话过期后同样进不去。"""
-    order = _ids(client, auth)
-    moved = order[0]
-    _archive(client, auth, db, admin_user, moved)
-
-    _expire_session(db, admin_user.id)
-    r = client.post("/api/reports/templates",
-                    json={"code": "T", "name": "T", "type": "BALANCE_SHEET"},
-                    params={"book_id": moved}, headers=auth)
-    assert r.status_code == 403, r.text
-    assert r.json()["detail"]["code"] == archive.ARCHIVE_EXPIRED_CODE
-
-
-def test_会话还在就读得到而且会话被续期(client, auth, db, admin_user, six_books):
-    order = _ids(client, auth)
-    moved = order[0]
-    _archive(client, auth, db, admin_user, moved)
-
-    client.post("/api/books/archive-session", headers=auth)
-    db.expire_all()
-    before = db.get(SysUser, admin_user.id).archive_until
-
-    r = client.get(f"/api/books/{moved}", headers=auth)
+    r = client.get("/api/books", headers=_shell(auth))
     assert r.status_code == 200, r.text
+    rows = {b["id"]: b for b in r.json()}
+    archived_row = rows[target]
+    normal_row = rows[three_books[1].id]
 
-    db.expire_all()
-    after = db.get(SysUser, admin_user.id).archive_until
-    assert after >= before
-
-
-def test_只影响本人(client, auth, plain_auth, db, admin_user, plain_user, six_books):
-    order = _ids(client, auth)
-    moved = order[0]
-    _archive(client, auth, db, admin_user, moved)
-
-    db.add(UserBook(user_id=plain_user.id, book_id=moved, role="VIEWER"))
-    db.commit()
-
-    assert moved not in _ids(client, auth)
-    assert moved in _ids(client, plain_auth)
+    assert "archived" not in archived_row
+    assert archived_row["internal_group"] is True
+    assert normal_row["internal_group"] is False
+    # 除了那一个标记，两行的字段集合完全一样 —— 界面上它就是个普通账套。
+    assert set(archived_row.keys()) == set(normal_row.keys())
 
 
-def test_放回列表是幂等的_计数也一起清零(client, auth, db, admin_user, six_books):
-    order = _ids(client, auth)
-    moved = order[0]
-    _archive(client, auth, db, admin_user, moved)
+def test_启动上下文告诉前端是不是壳模式(client, auth, db, admin_user, three_books):
+    """**判据只有服务端一份** —— 前端靠这个字段决定按钮出不出。
 
-    r = client.delete(f"/api/books/{moved}/archive", headers=auth)
-    assert r.status_code == 200, r.text
-    assert r.json()["was_archived"] is True
+    前端自己判 User-Agent 的话，判据就散成两份，迟早对不上
+    （而且 UA 判据会进构建产物）。
+    """
+    r_browser = client.get("/api/bootstrap", headers=_browser(auth))
+    assert r_browser.status_code == 200, r_browser.text
+    assert r_browser.json()["shell_mode"] is False
 
-    db.expire_all()
-    assert not _archived(db, admin_user.id, moved)
-    assert _hits(db, admin_user.id, moved) == 0
-
-    r2 = client.delete(f"/api/books/{moved}/archive", headers=auth)
-    assert r2.status_code == 200, r2.text
-    assert r2.json()["was_archived"] is False
+    r_shell = client.get("/api/bootstrap", headers=_shell(auth))
+    assert r_shell.status_code == 200, r_shell.text
+    assert r_shell.json()["shell_mode"] is True
 
 
-def test_只有本人能放回自己的那一行(client, auth, plain_auth, db, admin_user,
-                                   plain_user, six_books):
-    order = _ids(client, auth)
-    moved = order[0]
-    _archive(client, auth, db, admin_user, moved)
+def test_启动上下文也按壳模式分叉(client, auth, db, admin_user, three_books):
+    """bootstrap 与列表接口是同一份口径（前端只拿一份判据）。"""
+    target = three_books[0].id
+    _archive(target, client, auth)
 
-    db.add(UserBook(user_id=plain_user.id, book_id=moved, role="VIEWER"))
-    db.commit()
+    browser = client.get("/api/bootstrap", headers=_browser(auth))
+    assert browser.status_code == 200, browser.text
+    assert target not in [b["id"] for b in browser.json()["books"]]
 
-    r = client.delete(f"/api/books/{moved}/archive", headers=plain_auth)
-    assert r.status_code == 200, r.text
-    assert r.json()["was_archived"] is False
-    db.expire_all()
-    assert _archived(db, admin_user.id, moved)
+    shell = client.get("/api/bootstrap", headers=_shell(auth))
+    assert shell.status_code == 200, shell.text
+    assert target in [b["id"] for b in shell.json()["books"]]
 
 
-def test_切到没收着的账之后会话立刻作废(client, auth, db, admin_user, six_books):
-    order = _ids(client, auth)
-    moved = order[0]
-    _archive(client, auth, db, admin_user, moved)
-
-    client.post("/api/books/archive-session", headers=auth)
-    assert client.get(f"/api/books/{moved}", headers=auth).status_code == 200
-
-    r = client.delete("/api/books/archive-session", headers=auth)
-    assert r.status_code == 200, r.text
-    assert r.json()["was_open"] is True
-
-    again = client.get(f"/api/books/{moved}", headers=auth)
-    assert again.status_code == 403, again.text
-    assert again.json()["detail"]["code"] == archive.ARCHIVE_EXPIRED_CODE
+# --------------------------------------------------------------------------
+# 全局：不是每人每账
+# --------------------------------------------------------------------------
 
 
-def test_作废会话是幂等的(client, auth):
-    r = client.delete("/api/books/archive-session", headers=auth)
-    assert r.status_code == 200, r.text
-    assert r.json()["was_open"] is False
+def test_归档是全局的_对别人也生效(client, auth, plain_auth, db, admin_user,
+                                 plain_user, three_books):
+    """**这本账收起来了，所有人那边都收起来了。**
+
+    **旧机制是每人每账** —— 甲收起的账在乙那边照旧出现。领导否掉的
+    就是这一条：归档是账套自己的属性，不是某个人的视图设置。
+    """
+    target = three_books[0].id
+    _grant(plain_user, three_books, db)
+    _archive(target, client, auth)
+
+    # 乙也有这本账的授权，但乙看到的是「收起来了」。
+    assert target not in _ids(client, _browser(plain_auth))
 
 
-def test_阈值是下发的(client, auth):
-    r = client.get("/api/books/archive-limits", headers=auth)
-    assert r.status_code == 200, r.text
-    body = r.json()
-    assert body["tap_count"] == archive.TAP_COUNT
-    assert body["tap_window_ms"] == archive.TAP_WINDOW_MS
-    assert body["tap_min_gap_ms"] == archive.TAP_MIN_GAP_MS
-    assert body["session_seconds"] == archive.ARCHIVE_SESSION_SECONDS
+def test_全局归档在壳里对别人也可见(client, auth, plain_auth, db, admin_user,
+                                  plain_user, three_books):
+    """壳模式下所有人都看得见 —— 归档只管显示，不挡读。"""
+    target = three_books[0].id
+    _grant(plain_user, three_books, db)
+    _archive(target, client, auth)
+
+    assert target in _ids(client, _shell(plain_auth))
 
 
-def test_启动上下文里带着收着的数量(client, auth, db, admin_user, six_books):
-    order = _ids(client, auth)
-    moved = order[0]
-    _archive(client, auth, db, admin_user, moved)
-
-    r = client.get("/api/bootstrap", headers=auth)
-    assert r.status_code == 200, r.text
-    assert r.json()["archived_count"] == 1
-
-
-def test_排序回执里带着收着的数量(client, auth, db, admin_user, six_books):
-    order = _ids(client, auth)
-    moved = order[0]
-    payload = _reorder(client, auth, order[1:] + [moved], moved=moved)
-    assert payload["archived_count"] == 0
-
-
-def test_归属判定是纯函数():
-    assert archive.attribute_move([1, 2, 3], [2, 3, 1], 1) is True
-    assert archive.attribute_move([1, 2, 3], [2, 3, 1], 2) is False
-    assert archive.attribute_move([1, 2, 3], [2, 3, 1], None) is False
-    assert archive.attribute_move([1, 2, 3], [1, 2, 3], 1) is False
-    # 相邻对调：两本并列最大，都算数
-    assert archive.attribute_move([1, 2, 3], [2, 1, 3], 1) is True
-    assert archive.attribute_move([1, 2, 3], [2, 1, 3], 2) is True
-
-
-def test_模型与库一致(db):
-    """四列都在，且类型对得上。"""
+def test_归档标记挂在账套上不在授权行上(db, admin_user, three_books):
+    """**判据只有一份**：落在 ``book`` 上，不落在 ``sys_user_book`` 上。"""
     from sqlalchemy import inspect
 
     insp = inspect(db.get_bind())
-    ub = {c["name"]: c for c in insp.get_columns("sys_user_book")}
-    assert "archived" in ub and "archive_hits" in ub and "archive_at" in ub
-    assert ub["archived"]["type"].python_type is bool
-    assert ub["archive_hits"]["type"].python_type is int
-    assert ub["archive_at"]["type"].python_type is datetime
+    book_cols = {c["name"] for c in insp.get_columns("book")}
+    # **只留一个判据**：放进内置的「内部账套分组」= 归档，不再有第二个 archived 列。
+    assert "internal_group" in book_cols
+    assert "archived" not in book_cols
 
-    su = {c["name"]: c for c in insp.get_columns("sys_user")}
-    assert "archive_until" in su
-    assert su["archive_until"]["type"].python_type is datetime
+    # 授权行上**不再有**归档列（旧机制那三列整套废弃）。
+    link_cols = {c["name"] for c in insp.get_columns("sys_user_book")}
+    assert "archived" not in link_cols
+    assert "archive_hits" not in link_cols
+    assert "archive_at" not in link_cols
+
+
+# --------------------------------------------------------------------------
+# 内部分组 = 归档
+# --------------------------------------------------------------------------
+
+
+def test_放进内部分组就是归档(client, auth, db, admin_user, three_books):
+    """**合并成一个**：放进内置的「内部账套分组」= 归档。"""
+    target = three_books[0].id
+    body = _archive(target, client, auth)
+
+    assert body["internal_group"] is True
+    assert body["was_internal_group"] is False
+
+    db.expire_all()
+    book = db.get(Book, target)
+    assert archive.is_archived(book) is True
+    assert book.internal_group is True
+
+
+def test_从内部分组取出来就是取消归档(client, auth, db, admin_user, three_books):
+    target = three_books[0].id
+    _archive(target, client, auth)
+
+    r = client.delete(f"/api/books/{target}/internal-group", headers=auth)
+    assert r.status_code == 200, r.text
+    assert r.json()["was_internal_group"] is True
+
+    db.expire_all()
+    assert archive.is_archived(db.get(Book, target)) is False
+    assert target in _ids(client, _browser(auth))
+
+
+def test_取出来是幂等的(client, auth, db, admin_user, three_books):
+    target = three_books[0].id
+    r = client.delete(f"/api/books/{target}/internal-group", headers=auth)
+    assert r.status_code == 200, r.text
+    assert r.json()["was_internal_group"] is False
+
+
+def test_内部分组的名字是六个字():
+    """领导点名要的那个名字。**六个字**。"""
+    assert archive.INTERNAL_GROUP_NAME == "内部账套分组"
+    assert len(archive.INTERNAL_GROUP_NAME) == 6
+
+
+# --------------------------------------------------------------------------
+# 权限：有写权限的人就能归档
+# --------------------------------------------------------------------------
+
+
+def test_有写权限的人能归档(client, auth, db, admin_user, three_books):
+    """领导定的口径：**任何有写权限的人**都能归档。"""
+    target = three_books[0].id
+    r = client.put(f"/api/books/{target}/internal-group", headers=auth,
+                   json={"book_id": target, "group_id": 1})
+    assert r.status_code == 200, r.text
+
+
+def test_只读的人不能归档(client, plain_auth, db, plain_user, three_books):
+    """只读同事改不了 —— 归档是全局的，不能让只读账号动。"""
+    target = three_books[0].id
+    db.add(UserBook(user_id=plain_user.id, book_id=target, role="VIEWER"))
+    db.commit()
+
+    r = client.put(f"/api/books/{target}/internal-group", headers=plain_auth,
+                   json={"book_id": target, "group_id": 1})
+    assert r.status_code == 403, r.text
+
+
+def test_归档一本没有授权的账套要拒(client, auth, db, admin_user,
+                                        plain_user, three_books):
+    """别人的账套不能归档。"""
+    other = _books(db, plain_user, 1)[0]
+    r = client.put(f"/api/books/{other.id}/internal-group", headers=auth,
+                   json={"book_id": other.id, "group_id": 1})
+    assert r.status_code == 403, r.text
+
+
+# --------------------------------------------------------------------------
+# 数据侧不做区分
+# --------------------------------------------------------------------------
+
+
+def test_mcp那边照样看得见(client, auth, db, admin_user, three_books):
+    """**MCP 与普通账套一模一样** —— 归档账套照旧出现。"""
+    from app.mcp import auth as mcp_auth
+    from tests.mcp_helpers import call_tool, make_principal
+
+    target = three_books[0].id
+    _archive(target, client, auth)
+
+    result = call_tool("list_books", principal=make_principal(user_id=admin_user.id))
+    assert target in [item["id"] for item in result["items"]]
+
+    listed = mcp_auth.books_of_user(db, admin_user.id)
+    assert target in [item["id"] for item in listed]
+
+
+def test_mcp清单里归档账套不带标记(client, auth, db, admin_user, three_books):
+    """MCP 那边**没有归档这回事** —— 输出里连字段都没有。"""
+    from tests.mcp_helpers import call_tool, make_principal
+
+    target = three_books[0].id
+    _archive(target, client, auth)
+
+    result = call_tool("list_books", principal=make_principal(user_id=admin_user.id))
+    row = next(item for item in result["items"] if item["id"] == target)
+    assert "archived" not in row
+
+
+def test_归档账套的数据读得到(client, auth, db, admin_user, three_books):
+    """归档**不挡读** —— 旧机制那道「会话没了就拒」的闸门整套废弃了。"""
+    target = three_books[0].id
+    _archive(target, client, auth)
+
+    r = client.get(f"/api/books/{target}", headers=_browser(auth))
+    assert r.status_code == 200, r.text
+
+
+def test_归档账套能改口径备忘(client, auth, db, admin_user, three_books):
+    """归档**不挡写** —— 与普通账套一模一样。"""
+    target = three_books[0].id
+    _archive(target, client, auth)
+
+    r = client.put(f"/api/books/{target}", headers=auth,
+                   json={"company_name": "公司X", "name": "账套X",
+                         "accounting_notes": "改得动"})
+    assert r.status_code == 200, r.text
+
+
+# --------------------------------------------------------------------------
+# 管理员授权面板：也要藏，但绝不能顺手把授权改没了
+# --------------------------------------------------------------------------
+
+
+def test_授权面板里普通浏览器看不到归档账套(client, auth, db, admin_user, three_books):
+    """「前端任何地方都不显示归档账套」—— 授权矩阵也是前端。
+
+    它列着账套的**名字**，藏了才算数。壳里照旧全部显示。
+    """
+    target = three_books[0].id
+    _archive(target, client, auth)
+
+    browser = client.get("/api/system/books", headers=_browser(auth))
+    assert browser.status_code == 200, browser.text
+    assert target not in [b["id"] for b in browser.json()]
+
+    shell = client.get("/api/system/books", headers=_shell(auth))
+    assert shell.status_code == 200, shell.text
+    assert target in [b["id"] for b in shell.json()]
+
+
+def test_普通浏览器里保存授权不会把归档账套的授权收走(client, auth, db, admin_user,
+                                                            plain_user, three_books):
+    """**藏起来 ≠ 收回授权。**
+
+    授权是**整份替换**：管理员在普通浏览器里保存时，内部分组里的那几本
+    根本没出现在表里、不会随请求送上来 —— 直接替换等于**静默收回**，
+    而收回最后一份授权还会**硬删整本账**（连同账、科目、期初一起没。）
+    """
+    target = three_books[0].id
+    _archive(target, client, auth)
+
+    r = client.put(f"/api/system/users/{plain_user.id}/books",
+                   headers=_browser(auth),
+                   json=[{"book_id": target, "role": "ACCOUNTANT"}])
+    assert r.status_code == 200, r.text
+
+    db.expire_all()
+    link = db.query(UserBook).filter(
+        UserBook.user_id == plain_user.id,
+        UserBook.book_id == target).first()
+    assert link is not None, "归档账套的授权被静默收走了"
+    assert link.role == "ACCOUNTANT"
+    assert db.get(Book, target) is not None, "整本账被硬删了"
+
+
+def test_壳里管理员可以收回归档账套的授权(client, auth, db, admin_user,
+                                               plain_user, three_books):
+    """藏着是为了**看不到**，不是为了**收回不了**。
+
+    壳里那一本昦显示着，管理员当然要能把它的授权收回去 ——
+    否则「藏起来」就变成了一个永远收不掉的授权。
+    """
+    target = three_books[0].id
+    _archive(target, client, auth)
+    r = client.put(f"/api/system/users/{plain_user.id}/books", headers=auth,
+                   json=[{"book_id": target, "role": "ACCOUNTANT"}])
+    assert r.status_code == 200, r.text
+
+    r = client.put(f"/api/system/users/{plain_user.id}/books", headers=_shell(auth),
+                   json=[])
+    assert r.status_code == 200, r.text
+
+    db.expire_all()
+    link = db.query(UserBook).filter(
+        UserBook.user_id == plain_user.id,
+        UserBook.book_id == target).first()
+    assert link is None, "壳里应该能收回授权"
+
+
+# --------------------------------------------------------------------------
+# 壳模式判定
+# --------------------------------------------------------------------------
+
+
+def test_壳模式按UA判定():
+    """判据只有一份，且在服务端。"""
+    from app.core import shellmode
+
+    class _FakeRequest:
+        def __init__(self, ua):
+            self.headers = {"user-agent": ua}
+
+    assert shellmode.is_shell_request(_FakeRequest(SHELL_UA)) is True
+    assert shellmode.is_shell_request(_FakeRequest(BROWSER_UA)) is False
+    assert shellmode.is_shell_request(_FakeRequest("")) is False
+    assert shellmode.is_shell_request(None) is False
+
+
+def test_壳标记两处逐字一致():
+    """壳侧与服务端侧是**同一个约定** —— 改一处必须改另一处。"""
+    from pathlib import Path
+
+    from app.core import shellmode
+
+    launcher = Path(__file__).resolve().parents[2] / "tools" / "desktop-shell" / "launcher.py"
+    assert launcher.exists(), "找不到桌面壳的 launcher.py"
+    text = launcher.read_text(encoding="utf-8")
+    assert shellmode.SHELL_UA_MARKER in text, (
+        "壳侧没有用服务端那个标记 —— 两边对不上，壳模式就永远判不出来")

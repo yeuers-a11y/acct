@@ -71,7 +71,7 @@ def _build_rent_book_scenario(db, admin_user):
     by = ensure_book_year(db, b, 2025)
     by.init_subjects_at = datetime.now(timezone.utc)
     by.init_subjects_source = "CHART"
-    db.add(UserBook(user_id=admin_user.id, book_id=b.id, role="OWNER", archived=False))
+    db.add(UserBook(user_id=admin_user.id, book_id=b.id, role="OWNER"))
     db.flush()
 
     def _get(code: str) -> Subject:
@@ -498,7 +498,7 @@ def test_book_accounting_notes_由AI通过MCP自主维护且无人工表单入�
     assert err_len.code == "bad_request"
 
     # 7) VIEWER 角色禁止写入；异常/未知角色白名单 fail-closed 拒绝；ACCOUNTANT 允许写入
-    ub_plain = UserBook(user_id=plain_user.id, book_id=book.id, role="VIEWER", archived=False)
+    ub_plain = UserBook(user_id=plain_user.id, book_id=book.id, role="VIEWER")
     db.add(ub_plain)
     v_row, _v_tok = issue_token(
         db, user=plain_user, name="viewer-agent", created_by="test"
@@ -522,7 +522,7 @@ def test_book_accounting_notes_由AI通过MCP自主维护且无人工表单入�
         nav_mod,
         "require_book_access",
         lambda _db, _principal, _bid: UserBook(
-            user_id=plain_user.id, book_id=book.id, role="UNKNOWN_ROLE", archived=False
+            user_id=plain_user.id, book_id=book.id, role="UNKNOWN_ROLE"
         ),
     )
     err_unknown = call_tool_expect_error(
@@ -570,18 +570,18 @@ def test_book_accounting_notes_由AI通过MCP自主维护且无人工表单入�
     ub_admin.role = "OWNER"
     db.commit()
 
-    # 8) 已归档账套禁止写入
-    ub_admin.archived = True
+    # 8) **归档不再拦写**：它只是界面上的隐藏，数据侧与普通账套一模一样
+    book.internal_group = True
     db.commit()
-    err_arch = call_tool_expect_error(
+    ok_arch = call_tool(
         "update_book_notes", p_ai,
-        book_id=book.id, accounting_notes="归档账套不该写得进去",
+        book_id=book.id, accounting_notes="归档账套照样写得进去",
     )
-    assert err_arch.code == "forbidden"
-    assert "归档" in err_arch.message
+    assert ok_arch["updated"] is True
+    assert ok_arch["accounting_notes"] == "归档账套照样写得进去"
 
     # 恢复非归档，验证空串清空与完整 HTTP MCP 调用链路
-    ub_admin.archived = False
+    book.internal_group = False
     db.commit()
     r_mcp = mcp_post(
         client, raw_token, "tools/call",

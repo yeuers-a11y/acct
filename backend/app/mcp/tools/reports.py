@@ -358,7 +358,7 @@ def _may_write(db: Session, user: SysUser, book_id: int) -> bool:
     """当前身份能不能改这张表（账套 OWNER 或管理员，且账套未收起）。"""
     try:
         link = design_service.require_template_write(db, user, book_id)
-        return not getattr(link, "archived", False)
+        return True
     except design_service.ReportDesignError:
         return False
 
@@ -614,8 +614,6 @@ def modify_report(
         design_ctx = design_service.ReportCtx(db=db, book=book_row,
                                                user=user_row, reason=reason)
         link = design_service.require_template_write(db, user_row, book_row.id)
-        if getattr(link, "archived", False):
-            raise McpForbiddenError("该账套已收起，MCP 不提供改报表入口")
         _check_digests(design_ctx, ops, expected_digests)
         for i, op in enumerate(ops):
             if op.get("action") == "delete_template" and i != len(ops) - 1:

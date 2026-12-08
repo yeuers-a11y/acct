@@ -75,6 +75,18 @@ EXPECTED_URL = "https://acct.xins.live"
 EXPECTED_WINDOW_SIZE = "1360,880"
 EXPECTED_APP_NAME = "财务记账系统"
 
+# 壳应该带在 User-Agent 里的标记。**与服务端逐字一致**（服务端那份在
+# ``backend/app/core/shellmode.py``）。同样**不 import**：探针要验的是「产物真的这么传」。
+EXPECTED_SHELL_UA_MARKER = "CWQ-Shell/1.0"
+
+# 壳传给浏览器的 UA（包含壳标记）。写死在这里，与 launcher.py 里的
+# DEFAULT_BROWSER_UA 同步。
+EXPECTED_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 "
+    f"{EXPECTED_SHELL_UA_MARKER}"
+)
+
 # 替身浏览器的文件名必须与 launcher.py 的 BROWSER_CANDIDATES 里写的一模一样 ——
 # 否则壳在那个位置根本找不到它，验到的会是「没找到浏览器」那条降级路径。
 STUB_FILENAME = "msedge.exe"
@@ -178,6 +190,7 @@ def expected_browser_args(layout: Mapping[str, Path]) -> list[str]:
         f"--app={EXPECTED_URL}",
         f"--user-data-dir={layout['profile']}",
         f"--window-size={EXPECTED_WINDOW_SIZE}",
+        f"--user-agent={EXPECTED_USER_AGENT}",
         "--no-first-run",
         "--no-default-browser-check",
     ]

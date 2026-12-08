@@ -268,27 +268,18 @@ def build_books_list_payload(
     principal,
     *,
     keyword: Optional[str] = None,
-    include_archived: bool = True,
     brief: Optional[bool] = None,
 ) -> tuple[list[dict[str, Any]], list[str]]:
-    """供 ``list_books`` 与 MCP Resource ``cwq://books`` 共用的账套清单构造器。"""
+    """供 ``list_books`` 与 MCP Resource ``cwq://books`` 共用的账套清单构造器。
+
+    **归档不做区分**（领导明确要求）：归档账套与普通账套**一模一样**地
+    出现在这里，一本都不少、也不排在后面。
+    """
     rows = accessible_books(db, principal)
-    all_ids = [book.id for book, _role in rows]
-    archived_map = dict(db.execute(
-        select(UserBook.book_id, UserBook.archived).where(
-            UserBook.user_id == principal.user_id,
-            UserBook.book_id.in_(all_ids),
-        )
-    ).all()) if all_ids else {}
 
     tokens, dropped_tokens = split_keywords_with_overflow(keyword)
     filtered_rows = []
-    skipped_archived = 0
     for book, role in rows:
-        is_arch = bool(archived_map.get(book.id, False))
-        if is_arch and not include_archived:
-            skipped_archived += 1
-            continue
         if tokens:
             hay = " ".join([
                 book.name or "",
@@ -298,12 +289,10 @@ def build_books_list_payload(
             ]).casefold()
             if not all(t.casefold() in hay for t in tokens):
                 continue
-        filtered_rows.append((book, role, is_arch))
-
-    filtered_rows.sort(key=lambda item: (item[2],))
+        filtered_rows.append((book, role))
     # 默认即最优解：<= 10 本账返回完整年度进度与初始化状态；超过阈值自动折叠历史年度避免撑爆上下文
     effective_brief = (len(filtered_rows) > _AUTO_BRIEF_THRESHOLD) if brief is None else bool(brief)
-    books = [book for book, _role, _arch in filtered_rows]
+    books = [book for book, _role in filtered_rows]
     book_ids = [book.id for book in books]
     years_by_book = _year_progress(db, book_ids)
     active_year_of: dict[int, int] = {}
@@ -321,7 +310,7 @@ def build_books_list_payload(
         state.pop("step", None)
 
     items: list[dict[str, Any]] = []
-    for book, role, is_arch in filtered_rows:
+    for book, role in filtered_rows:
         years = years_by_book.get(book.id, [])
         items.append({
             "id": book.id,
@@ -330,7 +319,6 @@ def build_books_list_payload(
             "aliases": getattr(book, "aliases", "") or "",
             "accounting_notes": (getattr(book, "accounting_notes", "") or "").strip(),
             "role": role,
-            "archived": is_arch,
             "start_year": book.start_year,
             "latest_year": years[-1]["year"] if years else book.start_year,
             "current_year": active_year_of.get(book.id),
@@ -345,8 +333,6 @@ def build_books_list_payload(
     notes: list[str] = []
     if is_readonly_all_books(db, principal.user_id):
         notes.append("当前为全局只读查询账号：可见全部账套且均只读。")
-    if skipped_archived:
-        notes.append(f"已隐藏 {skipped_archived} 本已归档账套。")
     if tokens and not items:
         notes.append(
             f"keyword「{keyword}」未命中账套名/公司名/别名/备忘（不搜科目表）；"
@@ -532,7 +518,6 @@ def build_book_overview_payload(
         "aliases": getattr(book, "aliases", "") or "",
         "accounting_notes": book_notes,
         "role": link.role if link is not None else "",
-        "archived": bool(getattr(link, "archived", False)),
         "start_year": book.start_year,
         "start_month": book.start_month,
         "subject_code_rule": book.subject_code_rule,
@@ -674,11 +659,10 @@ _DESC_UPDATE_BOOK_NOTES = (
 def list_books(
     ctx: Context,
     keyword: Annotated[LooseText, Field(description="按账套名/公司名/别名/备忘模糊筛选（空格 AND）")] = None,
-    include_archived: Annotated[bool, Field(description="是否含已归档账套（默认 true，活跃账套排前）")] = True,
 ) -> ListBooksResult:
     tc = current_tool_context(ctx)
     items, notes = build_books_list_payload(
-        tc.db, tc.principal, keyword=keyword, include_archived=include_archived,
+        tc.db, tc.principal, keyword=keyword,
     )
     tc.count(len(items))
     return envelope(ListBooksResult, caliber="navigation", notes=notes, items=items, total=len(items))
@@ -732,8 +716,6 @@ def update_book_notes(
             if locked_link is None:
                 raise McpForbiddenError("没有该账套的访问权限")
             link = locked_link
-        if getattr(link, "archived", False):
-            raise McpForbiddenError("该账套已收起归档，不能修改口径备忘")
         role_norm = normalize_role(link.role if link is not None else None)
         if is_read_only(role_norm):
             if role_norm == "VIEWER":

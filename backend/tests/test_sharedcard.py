@@ -4100,40 +4100,31 @@ def test_已连接组在流水上标明分账归属():
 
 
 def _archive_book(client, auth, db, user_id, book_id):
-    """把一本账拖到收起来：排序来回拖够次数就会自动收。"""
-    listed = client.get("/api/books", headers=auth)
-    assert listed.status_code == 200, listed.text
-    order = [b["id"] for b in listed.json()]
-    assert book_id in order, "这本账不在用户自己的列表里"
-    for _ in range(5):
-        rest = [i for i in order if i != book_id]
-        # 来回拖到最前/最后 —— 每次都是一次真正的位移（归属判定只认最大的那个）。
-        order = rest + [book_id] if order.index(book_id) == 0 else [book_id] + rest
-        moved = client.put("/api/books/order",
-                           json={"book_ids": order, "moved_book_id": book_id},
-                           headers=auth)
-        assert moved.status_code == 200, moved.text
+    """把一本账放进内置的「内部账套分组」（= 归档）。
+
+    **旧机制那套整套废弃了**：归档不再由「排序拖够次数」触发，
+    而是一次明确的操作；也不再有「会话到期就拒读」的那道闸门。
+    """
+    r = client.put(f"/api/books/{book_id}/internal-group", headers=auth,
+                   json={"book_id": book_id, "internal_group": True})
+    assert r.status_code == 200, r.text
     db.expire_all()
-    link = db.scalar(select(UserBook).where(UserBook.user_id == user_id,
-                                            UserBook.book_id == book_id))
-    assert link.archived, "这本账没有被收起来"
-    return link
+    return r.json()
 
 
-def test_收起来的账套插件照样读得到(shared, client, auth, db, admin_user, books3):
-    """插件读归档账套：放行。界面上那一道闸门：原样保留。"""
+def test_归档的账套插件照样读得到(shared, client, auth, db, admin_user, books3):
+    """**归档不是数据边界**：界面上它藏起来了，数据侧照旧读得到。"""
     target = books3[0].id
     _archive_book(client, auth, db, admin_user.id, target)
 
-    # 界面上它已经不见了 —— 归档是**视觉上的隐藏**。
+    # 普通浏览器里它不见了 —— 归档是**视觉上的隐藏**。
     visible = client.get("/api/books", headers=auth)
     assert visible.status_code == 200, visible.text
     assert target not in [b["id"] for b in visible.json()]
 
-    # 界面上直接去翻它：还是挡着（要先做那个手势、那个会话）。
-    denied = client.get(f"/api/books/{target}", headers=auth)
-    assert denied.status_code == 403, denied.text
-    assert denied.json()["detail"]["code"] == "ARCHIVE_SESSION_EXPIRED"
+    # 直接去翻它：放行 —— 旧机制那道「会话到期就拒读」的闸门整套废弃了。
+    detail = client.get(f"/api/books/{target}", headers=auth)
+    assert detail.status_code == 200, detail.text
 
     # 插件读它：放行。归档不是数据边界。
     catalog = _json(client.get(shared + "/catalog", headers=auth))
