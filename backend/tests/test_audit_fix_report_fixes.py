@@ -154,7 +154,12 @@ def _numeric_cells(response):
 
 def test_报表打印与导出支持include_unposted(client, auth, db, book, periods,
                                          make_voucher, tpl):
-    """一条未记账凭证：不带开关不可见，带开关要出现在纸上与文件里。"""
+    """一条未记账凭证：**默认可见**（含未记账），显式关掉开关才不可见。
+
+    口径是 2026-12-08 用户拍板改的：报表（页面/打印/导出）默认含未记账凭证，
+    与总账/明细账/科目余额表三页一致。老口径（只含已记账）没有删 ——
+    显式传 ``include_unposted=false`` 仍是它，只是**不再是默认**。
+    """
     old = _cell(db, tpl, 2, 3).formula
     r = client.put(f"/api/reports/{tpl}/cells?book_id={book.id}", headers=auth,
                    json=[{"row_no": 2, "col_no": 3,
@@ -164,22 +169,25 @@ def test_报表打印与导出支持include_unposted(client, auth, db, book, per
         make_voucher("2026-01-05", dr=[("1001", 500, "未记账测试")],
                      cr=[("1002", 500, "未记账测试")], posted=False)
         params = {"template_id": tpl, "period_id": periods[1].id}
-        html_yes = client.get(f"/api/books/{book.id}/print/report.html",
-                              headers=auth,
-                              params={**params, "include_unposted": "true"})
-        assert html_yes.status_code == 200, html_yes.text
-        assert "500.00" in html_yes.text
+        # 默认：含未记账 → 纸上、文件里都有这 500
+        html_def = client.get(f"/api/books/{book.id}/print/report.html",
+                              headers=auth, params=params)
+        assert html_def.status_code == 200, html_def.text
+        assert "500.00" in html_def.text
+
+        # 显式关掉：回到老口径
         html_no = client.get(f"/api/books/{book.id}/print/report.html",
-                             headers=auth, params=params)
+                             headers=auth,
+                             params={**params, "include_unposted": "false"})
         assert html_no.status_code == 200, html_no.text
         assert "500.00" not in html_no.text
 
-        x_yes = client.get(f"/api/books/{book.id}/print/report.xlsx", headers=auth,
-                           params={**params, "include_unposted": "true"})
-        assert x_yes.status_code == 200, x_yes.text
-        assert 500 in _numeric_cells(x_yes)
+        x_def = client.get(f"/api/books/{book.id}/print/report.xlsx", headers=auth,
+                           params=params)
+        assert x_def.status_code == 200, x_def.text
+        assert 500 in _numeric_cells(x_def)
         x_no = client.get(f"/api/books/{book.id}/print/report.xlsx", headers=auth,
-                          params=params)
+                          params={**params, "include_unposted": "false"})
         assert x_no.status_code == 200, x_no.text
         assert 500 not in _numeric_cells(x_no)
     finally:

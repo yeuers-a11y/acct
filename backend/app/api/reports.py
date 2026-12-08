@@ -237,9 +237,11 @@ def design(template_id: int, db: Session = Depends(get_db), book_id: Optional[in
 @router.get("/{template_id}/render")
 def render(template_id: int, book_id: int, period_id: int, request: Request,
            db: Session = Depends(get_db),
-           book: Book = Depends(get_my_book), include_unposted: bool = Query(False)):
+           book: Book = Depends(get_my_book), include_unposted: bool = Query(True)):
     from app.reports.evaluate import evaluate
 
+    # **默认含未记账凭证**（2026-12-08 用户拍板）：与总账/明细账/科目余额表
+    # 三页的默认一致，也与 MCP 那一侧一致。显式传 ``false`` 仍可回到老口径。
     # 求值前先确认这张模板对当前账套可见：别的账套的公式不该在这里被算出来。
     try:
         design_service.visible_template(db, template_id, book)
@@ -317,7 +319,7 @@ def persist(template_id: int, book_id: int, period_id: int, db: Session = Depend
     period = db.get(Period, period_id)
     if period is None or period.book_id != book.id:
         raise HTTPException(404, "会计期间不存在")
-    data = evaluate(db, template_id, book, period, False)
+    data = evaluate(db, template_id, book, period, True)
 
     db.query(ReportResult).filter(
         ReportResult.template_id == template_id, ReportResult.book_id == book.id,

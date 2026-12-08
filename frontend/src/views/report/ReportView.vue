@@ -1123,7 +1123,11 @@ async function load(keepDirty = false) {
   let res
   try {
     res = await run(() => api.render(templateId.value, {
-      book_id: store.bookId, period_id: store.periodId
+      book_id: store.bookId, period_id: store.periodId,
+      // 报表口径：**含未记账凭证**（2026-12-08 用户拍板，与总账/明细账/
+      // 科目余额表三页一致）。显式写出来而不是靠后端默认值 ——
+      // 口径是这一页的数据契约，不能靠「后端默认值恰好是它」。
+      include_unposted: true
     }))
   } catch {
     // 加载失败**不是**「没有数据」：这两件事在页面上长得一模一样。
@@ -1175,6 +1179,8 @@ const printPath = computed(() => `/books/${store.bookId}/print/report.html`)
  */
 const printParams = computed(() => ({
   template_id: templateId.value, period_id: store.periodId,
+  // 与屏幕同一口径：屏幕上是什么数，纸上就是什么数。
+  include_unposted: true,
 }))
 
 function previewHtml() {
@@ -1182,7 +1188,8 @@ function previewHtml() {
 }
 function exportXlsx() {
   downloadFile(`/books/${store.bookId}/print/report.xlsx`,
-    { template_id: templateId.value, period_id: store.periodId }, '报表.xlsx')
+    { template_id: templateId.value, period_id: store.periodId,
+      include_unposted: true }, '报表.xlsx')
 }
 
 onMounted(async () => {

@@ -1378,7 +1378,7 @@ def _render_scope(
     from_subject_id: Optional[int] = None,
     to_subject_id: Optional[int] = None,
     report_template_id: Optional[int] = None,
-    include_unposted: bool = False,
+    include_unposted: bool = True,
     leaf_only: bool = False,
     subject_scope: str = "all",
     status: Optional[str] = None,
@@ -1708,9 +1708,15 @@ def print_detail(book_id: int, subject_id: Optional[int] = None,
 def print_report(book_id: int, template_id: int, period_id: int,
                  print_template_id: Optional[int] = None,
                  orientation: Optional[str] = None,
-                 include_unposted: bool = Query(False),
+                 include_unposted: bool = Query(True),
                  book: Book = Depends(get_my_book), db: Session = Depends(get_db),
                   user: SysUser = Depends(get_current_user)):
+    """打一张报表。**默认含未记账凭证**（2026-12-08 用户拍板）——
+
+    与报表页（``/api/reports/{id}/render``）、报表导出（``report.xlsx``）
+    同一口径：屏幕上是什么数，纸上就是什么数。显式传
+    ``include_unposted=false`` 可回到「只含已记账」的老口径。
+    """
     tpl = _with_orientation(_tpl_dict(_template(db, book, "REPORT", print_template_id, user.id)), orientation)
     return _html_response(_render_scope(db, book, "REPORT", tpl, period_id=period_id,
                                         report_template_id=template_id,
@@ -1940,7 +1946,7 @@ def export_general(book_id: int, period_id: Optional[int] = None,
 @router.get("/report.xlsx")
 @_xlsx
 def export_report(book_id: int, template_id: int, period_id: int,
-                  include_unposted: bool = Query(False),
+                  include_unposted: bool = Query(True),
                   book: Book = Depends(get_my_book),
                   db: Session = Depends(get_db)):
     from app.printing import excel as xl

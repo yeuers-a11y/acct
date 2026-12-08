@@ -15,6 +15,22 @@
 前端据此在列头标注「本期金额已排除结转凭证」。README 开头「不存在某个报表和
 总账对不上」这句话靠的就是这两个口径**可区分且可对账**，而不是靠它们相等。
 
+**第三个开关：含不含未记账凭证（2026-12-08 用户拍板）**
+---------------------------------------------------------
+``include_unposted`` 决定**未记账凭证**（已制证、还没记账）算不算进报表。
+
+**以前**报表这一侧默认是「只含已记账」（界面/打印/导出/REST 都是
+``include_unposted=False``），而账簿三页（总账/明细账/科目余额表）默认含
+未记账 —— 两边各挑各的默认，报表与账簿页长期是两套数。
+
+**现在**：报表默认**含未记账凭证**，与账簿三页、MCP 那一侧一致。
+理由与账簿三页那次一样：月底集中记账之前，账上几乎全是未记账凭证，
+报表默认排除的话，资产负债表几乎是空的，看着像账丢了。
+
+**这不是「把两边口径统一」**：报表口径与账簿口径的差别（**排除结转凭证**）
+原样保留，改的只是「未记账凭证算不算数」这一维。谁想看老口径，
+显式传 ``include_unposted=False`` 即可（页面/打印/导出都留了这个口子）。
+
 **模板读权限的不变量（不要破坏）**
 ----------------------------------
 公式里**无法指定账套 ID**：``科目()`` 只解析 ``Subject.book_id == book.id``，
@@ -137,7 +153,7 @@ def caliber_conflicts(src: str, kind: str) -> list[str]:
 class ReportContext:
     """求值上下文：把账簿引擎和报表模板胶合起来。"""
 
-    def __init__(self, db: Session, book: Book, period: Period, include_unposted: bool = False):
+    def __init__(self, db: Session, book: Book, period: Period, include_unposted: bool = True):
         self.db = db
         self.book = book
         self.period = period
@@ -525,7 +541,7 @@ class ReportContext:
 
 class EvalContext(ReportContext):
     def __init__(self, db, book, period, formulas: dict[tuple[int, int], str],
-                 include_unposted=False, *, template_rows: Optional[set[int]] = None,
+                 include_unposted=True, *, template_rows: Optional[set[int]] = None,
                  template_cols: Optional[set[int]] = None):
         self._formulas = formulas
         super().__init__(db, book, period, include_unposted)
@@ -546,7 +562,7 @@ def evaluate(
     template_id: int,
     book: Book,
     period: Period,
-    include_unposted: bool = False,
+    include_unposted: bool = True,
     *,
     template_data: Optional[tuple[list[ReportRow], list[ReportCol], list[ReportCell]]] = None,
     out_ctx: Optional[list[ReportContext]] = None,
@@ -663,7 +679,12 @@ def evaluate(
         "display_scale": {
             "decimals": 2,
             "rounding": "HALF_EVEN",
-            "note": "报表数值按两位小数显示：页面、打印预览与 Excel 导出是同一个数。",
+            # 口径说明**跟着这一次求值的实际口径走**：报表现在默认含未记账
+            # 凭证（2026-12-08 起），显式传 ``include_unposted=False``
+            # 时这句话必须跟着变 —— 否则页面上写的口径与页面上算的数对不上。
+            "note": ("报表数值按两位小数显示：页面、打印预览与 Excel 导出是同一个数；"
+                     + ("本报表含未记账凭证。"
+                        if include_unposted else "本报表只含已记账凭证。")),
         },
         "notices": notices,
         "period": f"{period.year}-{period.month:02d}",
