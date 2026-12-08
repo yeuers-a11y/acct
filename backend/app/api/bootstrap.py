@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 from app.api.books import _books_payload, list_periods
 from app.core.db import get_db
 from app.core.deps import get_current_user
-from app.models import Book, SysUser, UserBook
+from app.models import Book, SysUser, UserBook, UserBookGroup
 
 router = APIRouter(prefix="/api/bootstrap", tags=["启动上下文"])
 
@@ -42,15 +42,22 @@ def bootstrap(
 ):
     started = perf_counter()
     all_rows = db.execute(
-        select(Book, UserBook.role, UserBook.archived)
+        select(Book, UserBook.role, UserBook.archived, UserBook.group_id)
         .join(UserBook, UserBook.book_id == Book.id)
         .where(UserBook.user_id == user.id)
         .order_by(UserBook.sort_order.asc().nulls_last(), Book.company_name, Book.name)
     ).all()
-    active_rows = [(b, role) for b, role, arch in all_rows if not arch]
-    archived_count = sum(1 for _b, _role, arch in all_rows if arch)
+    active_rows = [(b, role, gid) for b, role, arch, gid in all_rows if not arch]
+    # **分组也是**启动上下文的一部分：前端要按组分段渲染磁贴与顶栏下拉，
+    # 而组名不在账套列表里 —— 分组是**每个人各自一份**的布局。
+    groups = db.scalars(
+        select(UserBookGroup)
+        .where(UserBookGroup.user_id == user.id)
+        .order_by(UserBookGroup.sort_order, UserBookGroup.id)
+    ).all()
+    archived_count = sum(1 for _b, _role, arch, _gid in all_rows if arch)
     books = _books_payload(db, active_rows)
-    books_by_id = {b.id: b for b, _role in active_rows}
+    books_by_id = {b.id: b for b, _role, _gid in active_rows}
     selected_book = _select_book(books, book_id)
     periods: list[dict] = []
     selected_period = None
@@ -70,6 +77,9 @@ def bootstrap(
             "books": [{"id": book["id"], "role": book["role"]} for book in books],
         },
         "books": books,
+        # 这个人的分组（按组序）。前端拿它把磁贴与顶栏下拉按组分段。
+        "groups": [{"id": g.id, "name": g.name, "sort_order": g.sort_order}
+                   for g in groups],
         # 收着的那一批有几本。前端拿它决定「这个手势要不要有反应」——
         # 没有就完全不动，连请求都不发。
         "archived_count": archived_count,

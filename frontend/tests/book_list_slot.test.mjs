@@ -415,7 +415,10 @@ t('收起列表内的编辑与初始化会刷新那一批', () => {
 })
 
 t('顶栏账套下拉不是只读公开列表', () => {
-  assert.match(LAYOUT, /v-for="b in topBookOptions"/)
+  // 下拉现在**按组分段**渲染，选项从每一段里取（v-for="b in g.books"）。
+  // 收着的那一本仍然由 bookSelectOptions 补进来 —— 它在自己的那一段里
+  // 只露个名字（不占序号），换回去的路不能断。
+  assert.match(LAYOUT, /v-for="b in g\.books"/)
   assert.match(LAYOUT, /bookSelectOptions\(store\.books, store\.currentBook\)/)
 })
 

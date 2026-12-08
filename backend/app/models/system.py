@@ -206,6 +206,44 @@ class SystemSetting(Base, TimestampMixin):
     updated_by: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
 
 
+class UserBookGroup(Base, TimestampMixin):
+    """账套磁贴的**分组**（每人一份，见 `UserBook.group_id`）。
+
+    分组与 `UserBook.sort_order` 是**同一类东西**：工作台布局。
+    同一个账套，甲把它放进「星悦荟」那一组，乙根本不开它 ——
+    写进 `book` 就成了「甲分一下，乙的页面跟着变」。
+
+    **为什么单独一张表，而不是在 `sys_user_book` 上加一个 `group_name` 文本列。**
+    分组本身有名字、有先后、能改名也能删掉。用文本列的话：改组名要改该用户
+    所有相关行的文本；删组分不清「删掉这一组」与「这一组没名字」；
+    而**组内序号**要求分组是一个**实体** —— 序号是「这一组里的第几本」，
+    不是某一行文本的属性。单独的表还让「这本账归哪一组」落在
+    `sys_user_book.group_id` 上，与授权行同源：授权撤了，这一行也没了。
+
+    **组序**（`sort_order`）只管组与组之间的先后；**组内**的先后仍然是
+    `sys_user_book.sort_order` —— 拖动磁贴只管组内。
+    """
+
+    __tablename__ = "sys_user_book_group"
+    __table_args__ = (
+        # 同一个用户下不许有两个同名组：名字是组的标识，
+        # 重名会让「换组」这件事指向两个目标。
+        UniqueConstraint("user_id", "name", name="uq_user_book_group_name"),
+        # 按人取组是唯一一条查询路径（列账套时总要顺带列组）。
+        Index("ix_user_book_group_user", "user_id"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("sys_user.id", ondelete="CASCADE"), nullable=False)
+    # 组名是**用户自己填的自由文本**：与账套名、科目名同一类脏字符来源，
+    # 所以它也走模型层的文本守卫（见 app/models/text_guard.py）。
+    name: Mapped[str] = mapped_column(String(64), nullable=False)
+    # 组与组之间的先后。组内的先后在 `sys_user_book.sort_order` 上。
+    sort_order: Mapped[int] = mapped_column(
+        Integer, default=0, nullable=False, server_default="0")
+
+
 class UserBook(Base, TimestampMixin):
     """账套授权。role 决定该用户在此账套内的权限范围。
 
@@ -253,6 +291,20 @@ class UserBook(Base, TimestampMixin):
     # 完全不可见。建新账套不写这一列，新账套因此落在已排序的末尾，
     # 而不是把用户排好的布局顶开。
     sort_order: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+
+    # 这个**用户**把这本账放在哪个分组里（迁移 0076）。
+    #
+    # NULL = 没分组 —— 它落在「未分组」那一段里，序号照旧从 01 起。
+    # 删掉一个组时由外键 `ON DELETE SET NULL` 把它置空：
+    # 账套不会因为分组没了就不见了。
+    #
+    # **归属由应用层保证。** 外键只保证「这个组存在」，不保证「这个组是
+    # 这个人的」。要后者得用 `(user_id, group_id)` 的组合外键，而那种外键在
+    # `ON DELETE SET NULL` 时会把 **user_id 一起置空**（user_id 是 NOT NULL），
+    # 除非用 PostgreSQL 15+ 的 `SET NULL (列)` 语法 —— 为此把库版本抬上去
+    # 不值得。这一层由接口校验（见 api/books.py 的分组接口）。
+    group_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("sys_user_book_group.id", ondelete="SET NULL"), nullable=True)
 
     # 归档标记与计数（迁移 0050）。
     #

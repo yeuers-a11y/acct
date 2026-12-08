@@ -1,6 +1,6 @@
 from app.models.base import Base
 from app.models.system import (REAL_NAME_MAX_LENGTH, SysUser, SystemSetting,
-                             UserBook)
+                             UserBook, UserBookGroup)
 from app.models.book import (Book, BookYear, Period, PeriodDataVersion,
                            PeriodOpening, book_first_ord, ord_to_month,
                            period_ord, year_start_ord)
@@ -45,7 +45,7 @@ from app.models.taxdecl import TaxDeclaration, TaxdeclAccountSetting
 from app.models import text_guard  # noqa: F401
 
 __all__ = [
-    "Base", "SysUser", "UserBook", "SystemSetting",
+    "Base", "SysUser", "UserBook", "UserBookGroup", "SystemSetting",
     "Book", "BookYear", "Period", "PeriodDataVersion", "PeriodOpening",
     "period_ord", "year_start_ord", "ord_to_month", "book_first_ord",
     "Subject", "Voucher", "Entry",

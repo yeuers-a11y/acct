@@ -35,6 +35,7 @@ from sqlalchemy import event
 from app.core.text_clean import scrub_control_chars
 from app.models.accounting import Entry, Subject, Voucher
 from app.models.book import Book
+from app.models.system import UserBookGroup
 
 
 def _scrub(target, attrs: tuple[str, ...]) -> None:
@@ -73,3 +74,12 @@ def _guard_subject_text(mapper, connection, target) -> None:
 @event.listens_for(Book, "before_update")
 def _guard_book_text(mapper, connection, target) -> None:
     _scrub(target, ("name", "company_name"))
+
+
+#: 分组名 —— 同样是**用户自己填的自由文本**，与账套名、科目名同一类来源。
+#: 它会被印在磁贴的组标题与顶栏下拉的组标题上，脏字符落到那里同样会让
+#: 导出件与打印件出不去。
+@event.listens_for(UserBookGroup, "before_insert")
+@event.listens_for(UserBookGroup, "before_update")
+def _guard_group_text(mapper, connection, target) -> None:
+    _scrub(target, ("name",))

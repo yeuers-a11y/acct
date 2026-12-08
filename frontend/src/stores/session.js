@@ -192,6 +192,9 @@ const useSessionStoreBase = defineStore('session', {
     user,
     // 账套与期间只保存元数据快照；凭证、余额、报表和日志明细不会进入这里。
     books: snapshot?.books || [],
+    // 账套的**分组**（每人一份的布局，见 utils/bookGroups.js）。
+    // 分组名不在账套列表里 —— 账套那一行只带 group_id，名字在这里。
+    bookGroups: [],
     // 账套列表**问过了没有**。
     //
     // 空数组有两种完全不同的含义：「一个账套都没有」和「还没去问」。
@@ -806,6 +809,8 @@ const useSessionStoreBase = defineStore('session', {
         localStorage.setItem('cwq_user', JSON.stringify(data.user))
       }
       this.books = Array.isArray(data.books) ? data.books : []
+      // 分组跟着启动上下文一起来：少一次往返。
+      this.bookGroups = Array.isArray(data.groups) ? data.groups : []
       this.booksLoaded = true
       this.setArchiveCount(data.archived_count)
       const merged = {}
@@ -909,6 +914,8 @@ const useSessionStoreBase = defineStore('session', {
       this.token = ''
       this.user = null
       this.books = []
+      // 分组也是**这个人的账**：下一个登录的人不该接着看他的分组。
+      this.bookGroups = []
       // 二次验证进行中的状态也是**这个人的账**：上一个用户停在「等邮件」
       // 的时候，下一个人不该接着用他那个挑战。
       this.mfa = null
@@ -978,6 +985,10 @@ const useSessionStoreBase = defineStore('session', {
       // 期间接口失败不该把「账套列表问过了」这个事实也一起抹掉。
       this.booksLoaded = true
       this.contextStatus = 'ready'
+      // 分组也是布局的一部分，**顺手刷新一份**（不等它：它是锦上添花，
+      // 不该拖住「账套列表问过了」这个事实，也不该拖住旧账套的清理）。
+      // **拿不到不算失败** —— 分组只是界面上的一段段，没有它账套照样列得出来。
+      void this.loadBookGroups()
       // 列表里的 init 是**刚取回来的**，比 initByBook 里的任何一份都新，
       // 所以要顺手覆盖掉那份缓存。
       //
@@ -1186,6 +1197,63 @@ const useSessionStoreBase = defineStore('session', {
           return { ...b, init }
         })
       }
+    },
+
+    // ================================================================
+    // 账套的**分组**（每人一份的布局）
+    //
+    // 与磁贴排序同源：写的是「我这一屏怎么摆」，不碰账上的任何数字。
+    // **序号不在这里算** —— 序号跟着当前顺序走，而拖动时顺序先在本地变；
+    // 它由 utils/bookGroups.js 按同一份顺序算，磁贴与顶栏下拉共用它。
+
+    /** 拉一次分组。**拿不到不算失败** —— 分组只是界面上的一段段。 */
+    async loadBookGroups() {
+      try {
+        const groups = await bookApi.listBookGroups()
+        this.bookGroups = Array.isArray(groups) ? groups : []
+      } catch (e) {
+        console.warn('[session] 分组拉取失败，沿用上一次那份', e)
+      }
+      return this.bookGroups
+    },
+
+    /** 新建一个分组。新组排在已有组的后面（后端定的组序）。 */
+    async createBookGroup(name) {
+      const g = await bookApi.createBookGroup(name)
+      this.bookGroups = [...this.bookGroups, g]
+      return g
+    },
+
+    /** 改组名。组里的账套与组内先后都不动。 */
+    async renameBookGroup(id, name) {
+      const g = await bookApi.renameBookGroup(id, name)
+      this.bookGroups = this.bookGroups.map((x) => (x.id === g.id ? g : x))
+      return g
+    },
+
+    /**
+     * 删掉一个分组。
+     *
+     * **组里的账套一本都不少**：后端把它们送回「未分组」，这里把本地
+     * 那一列也一起改掉 —— 不改的话，磁贴还挂在一个已经不存在的组上，
+     * 界面上那一段会变成空的，而账套从列表里消失了。
+     */
+    async deleteBookGroup(id) {
+      await bookApi.deleteBookGroup(id)
+      this.bookGroups = this.bookGroups.filter((g) => g.id !== id)
+      const drop = (b) => (Number(b.group_id) === Number(id) ? { ...b, group_id: null } : b)
+      this.books = this.books.map(drop)
+      this.archivedBooks = (this.archivedBooks || []).map(drop)
+    },
+
+    /** 把一本账放进某个组（或放回「未分组」）。 */
+    async setBookGroup(bookId, groupId) {
+      const res = await bookApi.setBookGroup(bookId, groupId ?? null)
+      const gid = res?.group_id ?? null
+      const apply = (b) => (b.id === bookId ? { ...b, group_id: gid } : b)
+      this.books = this.books.map(apply)
+      this.archivedBooks = (this.archivedBooks || []).map(apply)
+      return gid
     },
 
     setPeriod(id) {

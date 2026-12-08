@@ -9,105 +9,145 @@
           拖动磁贴可排序 · Alt/⌘ + ↑↓ 也可以
         </span>
       </div>
-      <!-- 谁都能建账套，建完自己就是 OWNER；管理员授权管的是别人的账套 -->
-      <el-button type="primary" class="create-book-button" @click="openCreate">
-        <el-icon><Plus /></el-icon>
-        新建账套
-      </el-button>
+      <div class="book-page-ops">
+        <!-- 分组是**布局**：任何人都能建，建出来的组只在自己这一屏生效 -->
+        <el-button class="create-group-button" @click="openCreateGroup">新建分组</el-button>
+        <!-- 谁都能建账套，建完自己就是 OWNER；管理员授权管的是别人的账套 -->
+        <el-button type="primary" class="create-book-button" @click="openCreate">
+          <el-icon><Plus /></el-icon>
+          新建账套
+        </el-button>
+      </div>
     </div>
 
     <PageSkeleton v-if="loading && !tiles.length" />
-    <section
-      v-else
-      class="book-grid"
-      :class="{ 'is-locked': store.archivedMode }"
-      v-loading="loading"
-      aria-label="账套列表"
-      @dragover.prevent
-      @drop.prevent="onDrop"
-    >
-      <article
-        v-for="(row, i) in tiles"
-        :key="row.id"
-        class="book-tile"
-        :class="{ 'is-current': row.id === store.bookId, 'is-dragging': row.id === dragId }"
-        :aria-label="`账套：${row.name}`"
-        draggable="true"
-        tabindex="0"
-        @dragstart="onDragStart(row, $event)"
-        @dragend="onDragEnd"
-        @dragover.prevent="onDragOver(row, $event)"
-        @keydown="onTileKeydown(row, $event)"
-      >
-        <div class="book-tile-head">
-          <div class="book-tile-ident">
-            <span class="book-tile-icon" aria-hidden="true"><el-icon><Folder /></el-icon></span>
-            <div class="book-tile-title">
-              <el-link class="book-name-link" type="primary" @click="switchTo(row.id, pickedYear(row))">
-                {{ row.name }}
-              </el-link>
-              <el-tag v-if="row.id === store.bookId" size="small" type="success">当前</el-tag>
-              <!-- 「没做完初始化」要抢眼：它决定这本账能不能录凭证，
-                   藏在卡片角落就等于没提示（以前连这个标签都没有） -->
-              <el-tag v-if="uninitialized(row)" type="warning" size="small">待初始化</el-tag>
+    <!-- **按组分段。** 分组是每个人各自一份的布局；每一段里那串「01、02、03」
+         是**组内序号** —— 每组各自从 01 起（拖动磁贴只管组内先后，
+         跨组移动走磁贴上的分组下拉）。 -->
+    <template v-else>
+      <section v-for="sec in sections" :key="sec.key" class="book-group">
+        <header class="book-group-head">
+          <h3 class="book-group-title">{{ sec.name }}</h3>
+          <span class="book-group-count">{{ sec.books.length }} 个账套</span>
+          <div class="book-group-ops">
+            <el-button v-if="!sec.isUngrouped" size="small" text @click="renameGroup(sec)">改名</el-button>
+            <el-button v-if="!sec.isUngrouped" size="small" text @click="removeGroup(sec)">移除分组</el-button>
+          </div>
+        </header>
+        <section
+          class="book-grid"
+          :class="{ 'is-locked': store.archivedMode }"
+          v-loading="loading"
+          :aria-label="`sec.name 里的账套`"
+          @dragover.prevent
+          @drop.prevent="onDrop"
+        >
+          <article
+            v-for="row in sec.books"
+            :key="row.id"
+            class="book-tile"
+            :class="{ 'is-current': row.id === store.bookId, 'is-dragging': row.id === dragId }"
+            :aria-label="`账套：${row.name}（组内第 ${row.seq} 个）`"
+            draggable="true"
+            tabindex="0"
+            @dragstart="onDragStart(row, $event)"
+            @dragend="onDragEnd"
+            @dragover.prevent="onDragOver(row, $event)"
+            @keydown="onTileKeydown(row, $event)"
+          >
+            <div class="book-tile-head">
+              <div class="book-tile-ident">
+                <!-- 这个方块以前放的是文件夹图标 —— 一个「这是一本账」的装饰。
+                     而「这是我的第几本」才是天天要看的那件事：
+                     现在它显示**组内序号**（两位数，每组从 01 起）。 -->
+                <span class="book-tile-icon">{{ row.seqText }}</span>
+                <div class="book-tile-title">
+                  <el-link class="book-name-link" type="primary" @click="switchTo(row.id, pickedYear(row))">
+                    {{ row.name }}
+                  </el-link>
+                  <el-tag v-if="row.id === store.bookId" size="small" type="success">当前</el-tag>
+                  <!-- 「没做完初始化」要抢眼：它决定这本账能不能录凭证，
+                       藏在卡片角落就等于没提示（以前连这个标签都没有） -->
+                  <el-tag v-if="uninitialized(row)" type="warning" size="small">待初始化</el-tag>
+                </div>
+              </div>
+              <div class="book-tile-side">
+                <!-- 只在已结转时提示；未结转是常态，不必挂标签占版面 -->
+                <el-tag v-if="yearOf(row).carried" type="info" size="small">已结转</el-tag>
+                <el-button v-if="store.archivedMode"
+                           class="tile-action restore-book-button" @click="restoreBook(row)">
+                  放回列表
+                </el-button>
+              </div>
             </div>
-          </div>
-          <div class="book-tile-side">
-            <!-- 只在已结转时提示；未结转是常态，不必挂标签占版面 -->
-            <el-tag v-if="yearOf(row).carried" type="info" size="small">已结转</el-tag>
-            <el-button v-if="store.archivedMode"
-                       class="tile-action restore-book-button" @click="restoreBook(row)">
-              放回列表
-            </el-button>
-          </div>
-        </div>
 
-        <div class="book-tile-meta">
-          <div class="book-fact">
-            <span class="book-fact-label">会计年度</span>
-            <!-- 默认停在最新年度；选择其他年度会同步到顶栏 -->
-            <el-select
-              :model-value="pickedYear(row)"
-              class="book-year-select"
-              size="small"
-              @change="(v) => onYearPick(row, v)"
-              @click.stop
-            >
-              <el-option v-for="y in row.years" :key="y.year" :label="`${y.year} 年`" :value="y.year">
-                <span class="year-opt">
-                  <span>{{ y.year }} 年</span>
-                  <el-tag v-if="y.carried" size="small" type="info">已结完</el-tag>
-                </span>
-              </el-option>
-            </el-select>
-          </div>
-          <div class="book-fact book-fact-closed">
-            <span class="book-fact-label">已结账</span>
-            <strong :class="yearOf(row).carried ? 'ok' : ''">
-              {{ yearOf(row).closed }} / {{ yearOf(row).total }} 期
-            </strong>
-          </div>
-        </div>
+            <div class="book-tile-meta">
+              <div class="book-fact">
+                <span class="book-fact-label">会计年度</span>
+                <!-- 默认停在最新年度；选择其他年度会同步到顶栏 -->
+                <el-select
+                  :model-value="pickedYear(row)"
+                  class="book-year-select"
+                  size="small"
+                  @change="(v) => onYearPick(row, v)"
+                  @click.stop
+                >
+                  <el-option v-for="y in row.years" :key="y.year" :label="`${y.year} 年`" :value="y.year">
+                    <span class="year-opt">
+                      <span>{{ y.year }} 年</span>
+                      <el-tag v-if="y.carried" size="small" type="info">已结完</el-tag>
+                    </span>
+                  </el-option>
+                </el-select>
+              </div>
+              <div class="book-fact book-fact-closed">
+                <span class="book-fact-label">已结账</span>
+                <strong :class="yearOf(row).carried ? 'ok' : ''">
+                  {{ yearOf(row).closed }} / {{ yearOf(row).total }} 期
+                </strong>
+              </div>
+            </div>
 
-        <!-- 三颗控件必须同高。以前「进入账套」和「✎」各自被 CSS 硬改成 30px，
-             只有中间的「继续初始化」漏了（还挂在 size="small" 的 24px 上），
-             于是一行里三颗按钮三种高度。高度统一走 .tile-action 一条规则，
-             不要再单独给某颗写 height —— 漏一次就又歪了 -->
-        <div class="book-tile-actions">
-          <el-button type="primary" plain class="tile-action enter-book-button" @click="switchTo(row.id, pickedYear(row))">
-            进入账套<el-icon><Right /></el-icon>
-          </el-button>
-          <el-button v-if="uninitialized(row)" class="tile-action init-book-button" @click="openInit(row)">
-            继续初始化
-          </el-button>
-          <el-tooltip content="编辑账套" placement="top">
-            <el-button circle class="tile-action edit-book-button" :aria-label="`编辑账套 ${row.name}`" @click="openEdit(row)">
-              <el-icon><Edit /></el-icon>
-            </el-button>
-          </el-tooltip>
-        </div>
-      </article>
-    </section>
+            <!-- **分组下拉**：换组与新建组都走这里。
+                 组间移动**不做拖拽** —— 拖拽只管组内先后，跨组走这一个下拉，
+                 两条路各管一件事，序号才不会乱。 -->
+            <div class="book-tile-group">
+              <span class="book-fact-label">分组</span>
+              <el-select
+                :model-value="row.group_id ?? 0"
+                class="book-group-select"
+                size="small"
+                @change="(v) => onPickGroup(row, v)"
+                @click.stop
+                @mousedown.stop
+              >
+                <el-option label="未分组" :value="0" />
+                <el-option v-for="g in store.bookGroups" :key="g.id" :label="g.name" :value="g.id" />
+                <el-option label="＋ 新建分组…" :value="NEW_GROUP" />
+              </el-select>
+            </div>
+
+            <!-- 三颗控件必须同高。以前「进入账套」和「✎」各自被 CSS 硬改成 30px，
+                 只有中间的「继续初始化」漏了（还挂在 size="small" 的 24px 上），
+                 于是一行里三颗按钮三种高度。高度统一走 .tile-action 一条规则，
+                 不要单独给某颗写 height —— 漏一次就又歪了 -->
+            <div class="book-tile-actions">
+              <el-button type="primary" plain class="tile-action enter-book-button" @click="switchTo(row.id, pickedYear(row))">
+                进入账套<el-icon><Right /></el-icon>
+              </el-button>
+              <el-button v-if="uninitialized(row)" class="tile-action init-book-button" @click="openInit(row)">
+                继续初始化
+              </el-button>
+              <el-tooltip content="编辑账套" placement="top">
+                <el-button circle class="tile-action edit-book-button" :aria-label="`编辑账套 ${row.name}`" @click="openEdit(row)">
+                  <el-icon><Edit /></el-icon>
+                </el-button>
+              </el-tooltip>
+            </div>
+          </article>
+        </section>
+      </section>
+    </template>
 
     <el-dialog v-model="visible" title="新建账套" width="520px">
       <el-form :model="form" label-width="100px">
@@ -202,14 +242,15 @@
 <script setup>
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
-import { ElMessage } from 'element-plus'
-import { Edit, Folder, Plus, Right } from '@element-plus/icons-vue'
+import { ElMessage, ElMessageBox } from 'element-plus'
+import { Edit, Plus, Right } from '@element-plus/icons-vue'
 import * as api from '@/api/book'
 import { useSessionStore } from '@/stores/session'
 import BookInitDialog from '@/components/BookInitDialog.vue'
 import PageSkeleton from '@/components/PageSkeleton.vue'
 import { hasInit, initStep, STEP_DONE } from '@/utils/bookInit'
 import { dropInto, moveBy, moveDelta, moveTo, orderIds, sameOrder } from '@/utils/bookOrder'
+import { groupScope, groupSections, mergeScope, UNGROUPED } from '@/utils/bookGroups'
 import { startYearOptions } from '@/utils/startYear'
 import { errorText } from '@/utils/errorText'
 
@@ -224,6 +265,12 @@ const initBookId = ref(0)
 
 /** 这一屏显示哪一批账套。 */
 const tiles = computed(() => (store.archivedMode ? store.archivedBooks : store.books))
+
+/**
+ * 按组切开的段落。**组内序号就在这里算**（utils/bookGroups.js）——
+ * 顶栏下拉用的是同一份，所以同一本账在磁贴上是 02、在下拉里也是 02。
+ */
+const sections = computed(() => groupSections(tiles.value, store.bookGroups))
 
 /** 这本账的第 1 步还没做 → 卡片上挂「待初始化」+ 一个「继续初始化」。
  *  走 hasInit：拿不到 init（后端还没这字段）不等于「没做」，别凭空挂标签。 */
@@ -266,16 +313,22 @@ function onDragStart(row, event) {
  * 落库只发生在 drop 那一次。
  */
 function onDragOver(row, event) {
-  const index = store.books.findIndex((b) => b.id === row.id)
-  if (index < 0 || !dragId.value) return
+  if (!dragId.value) return
+  // **只在**被拖的那本**自己那一组**里让位。跨组移动走磁贴上的分组下拉 ——
+  // 组内序号是建立在「一段组内的先后」上的，跨组排会让两处序号对不上。
+  const scope = groupScope(store.books, dragId.value)
+  if (!scope) return
+  const index = scope.members.findIndex((b) => b.id === row.id)
+  if (index < 0) return          // 悬停的是别的组 —— 不让位
   const box = event.currentTarget.getBoundingClientRect()
   event.dataTransfer.dropEffect = 'move'
   // 光标在右半边 = 插到这张**后面**。少了这一支，想把 A 放到 B 后面
   // 就得先把 A 拖到 B 前面、再绕回去调一次。
   // 被指磁贴在结果里会挪到第几，由 dropInto 算（组件不碰那个 ±1）
-  const next = dropInto(store.books, dragId.value, index,
+  const nextMembers = dropInto(scope.members, dragId.value, index,
     event.clientX > box.left + box.width / 2)
-  if (next) store.books = next
+  if (!nextMembers) return
+  store.books = mergeScope(store.books, scope, nextMembers)
 }
 
 async function onDrop() {
@@ -316,8 +369,13 @@ async function onTileKeydown(row, event) {
   if (!delta) return
   event.preventDefault()
   const prev = store.books.slice()
-  const next = moveBy(prev, row.id, delta)
-  if (!next) return                            // 到头了
+  // 键盘排也只管**组内**（与拖拽同一条路）：在组员那一段里挪一格，
+  // 再并回整份列表。
+  const scope = groupScope(prev, row.id)
+  if (!scope) return
+  const moved = moveBy(scope.members, row.id, delta)
+  if (!moved) return                            // 组内到头了
+  const next = mergeScope(prev, scope, moved)
   store.books = next
   const before = store.archiveCount
   try {
@@ -328,6 +386,92 @@ async function onTileKeydown(row, event) {
   } catch (e) {
     store.books = prev
     ElMessage.error(e?.response?.data?.detail || '排序没存住，已还原')
+  }
+}
+
+// ---------------------------------------------------------------- 分组
+//
+// **分组是每个人各自一份的布局**（与磁贴排序同源）：写的是「我这一屏怎么摆」，
+// 不碰凭证、科目、期初，也影响不到别的用户。
+//
+// **组内序号不在这里算**：它跟着当前顺序走，而拖动时顺序先在本地变 ——
+// 由 utils/bookGroups.js 按同一份顺序算，磁贴与顶栏下拉共用它。
+
+/** 分组下拉里那个「＋ 新建分组…」的值。它不是组 id，只是一个动作标记。 */
+const NEW_GROUP = -1
+
+/** 新建一个分组。 */
+async function openCreateGroup() {
+  const name = await askGroupName('给这一组起个名字', '新建分组')
+  if (!name) return
+  try {
+    await store.createBookGroup(name)
+    ElMessage.success('分组建好了')
+  } catch (e) {
+    ElMessage.error(e?.response?.data?.detail || '分组没建成')
+  }
+}
+
+/** 改组名。组里的账套与组内先后都不动。 */
+async function renameGroup(sec) {
+  const name = await askGroupName('改这一组的名字', '分组改名', sec.name)
+  if (!name) return
+  try {
+    await store.renameBookGroup(sec.id, name)
+  } catch (e) {
+    ElMessage.error(e?.response?.data?.detail || '改名没成')
+  }
+}
+
+/** 删掉一个分组。**组里的账套回到「未分组」，一本都不少。 */
+async function removeGroup(sec) {
+  try {
+    await ElMessageBox.confirm(
+      `移除「${sec.name}」这一组？组里的 ${sec.books.length} 个账套会回到「未分组」，一本都不会少。`,
+      '移除分组',
+      { type: 'warning', confirmButtonText: '移除', cancelButtonText: '算了' }
+    )
+  } catch { return }          // 点了「算了」不算错误
+  try {
+    await store.deleteBookGroup(sec.id)
+    ElMessage.success('分组已删除')
+  } catch (e) {
+    ElMessage.error(e?.response?.data?.detail || '分组没删掉')
+  }
+}
+
+/** 磁贴上的分组下拉：换组，或者当场新建一个组再放进去。 */
+async function onPickGroup(row, v) {
+  try {
+    if (v === NEW_GROUP) {
+      const name = await askGroupName('给这一组起个名字', '新建分组')
+      if (!name) return
+      const g = await store.createBookGroup(name)
+      await store.setBookGroup(row.id, g.id)
+      return
+    }
+    await store.setBookGroup(row.id, v === UNGROUPED ? null : v)
+  } catch (e) {
+    ElMessage.error(e?.response?.data?.detail || '换组没成')
+  }
+}
+
+/**
+ * 问一个组名。**取消就是取消**，不弹错误提示 ——
+ * 用户按了「算了」不是出了错，弹一句红字只会让人以为系统有问题。
+ */
+async function askGroupName(title, label, initial = '') {
+  try {
+    const { value } = await ElMessageBox.prompt(title, label, {
+      inputValue: initial,
+      confirmButtonText: '定下来',
+      cancelButtonText: '算了',
+      inputPattern: /\S+/,
+      inputErrorMessage: '名字不能空'
+    })
+    return String(value).trim()
+  } catch {
+    return ''
   }
 }
 
@@ -627,10 +771,15 @@ onMounted(() => {
   height: 34px;
   flex: 0 0 34px;
   place-items: center;
-  color: #68788b;
+  color: #4d5b6d;
   background: #f1f4f7;
   border-radius: 9px;
-  font-size: 16px;
+  /* 里面是**组内序号**（两位数）。等宽数字：拖动时那个数一直在变，
+     不等宽的话每挪一次整块字都在微微跳。 */
+  font-size: 14px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.02em;
 }
 .book-tile.is-current .book-tile-icon {
   color: #2864a8;
@@ -654,6 +803,33 @@ onMounted(() => {
   white-space: normal;
 }
 .book-name-link :deep(.el-link__inner) { text-align: left; white-space: normal; overflow-wrap: anywhere; }
+/* ---- 分组：段标题与磁贴上的那一排 ---- */
+.book-group { margin-bottom: 22px; }
+.book-group-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+.book-group-title {
+  margin: 0;
+  color: var(--cwq-chrome-strong);
+  font-size: 15px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+}
+.book-group-count {
+  color: #8993a1;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.book-group-ops { display: flex; align-items: center; gap: 2px; margin-left: auto; }
+.book-group-ops :deep(.el-button) { padding: 0 6px; color: #778292; font-size: 12px; }
+.book-tile-group { display: flex; min-width: 0; align-items: center; gap: 7px; margin-top: 9px; }
+.book-group-select { width: 116px; flex: none; }
+.book-page-ops { display: flex; align-items: center; gap: 10px; }
+.create-group-button { min-height: 38px; padding: 0 14px; border-radius: 9px; }
+
 .book-tile-meta {
   display: grid;
   grid-template-columns: minmax(0, auto) minmax(0, 1fr);

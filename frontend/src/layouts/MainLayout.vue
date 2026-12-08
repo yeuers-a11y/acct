@@ -90,8 +90,19 @@
 
       <!-- 账套/期间是全局上下文，跟着顶栏走。菜单挪到左边之后这里成了
            顶栏唯一的「我现在在看哪本账」提示，不能再往侧栏里塞。 -->
+      <!-- 账套下拉**按组分段**：组标题就是分组名，选项前面是**组内序号**
+           （每组各自从 01 起）。序号与磁贴上那个是**同一份**
+           —— 两处各算一套的话，同一本账在磁贴上是 02、在下拉里是 03。
+           收起的那一本不在公开列表里，它不参与编号（只是把自己的名字露出来）。 -->
       <el-select v-model="store.bookId" class="ctx-select" @change="onBookChange">
-        <el-option v-for="b in topBookOptions" :key="b.id" :label="b.name" :value="b.id" />
+        <el-option-group v-for="g in topBookGroups" :key="g.key" :label="g.name">
+          <el-option v-for="b in g.books" :key="b.id" :label="b.name" :value="b.id">
+            <span class="book-opt">
+              <span class="book-opt-seq">{{ b.seqText }}</span>
+              <span class="book-opt-name">{{ b.name }}</span>
+            </span>
+          </el-option>
+        </el-option-group>
       </el-select>
       <span v-if="store.contextRefreshing" class="context-sync" aria-live="polite">同步中</span>
       <span v-if="syncError" class="context-sync context-error" aria-live="polite" :title="syncError">
@@ -176,6 +187,7 @@ import { GRANTS_CHANGED_EVENT } from '@/utils/grantsEvent'
 import { notifyManualRefresh } from '@/utils/manualRefreshEvent'
 import { prefetchRouteChunk } from '@/utils/routePrefetch'
 import { bookSelectOptions, pushTap, resetTaps } from '@/utils/bookListSlot'
+import { groupSections } from '@/utils/bookGroups'
 import { FOREGROUND_REFRESH_EVENT } from '@/composables/useForegroundRefresh'
 import { useDataVersionWatch } from '@/composables/useDataVersionWatch'
 import { periodicAccess } from '@/periodic/api'
@@ -195,6 +207,21 @@ const router = useRouter()
 
 // 收起账套不在公开 store.books 里，顶栏仍要把当前这一本的名称显示出来。
 const topBookOptions = computed(() => bookSelectOptions(store.books, store.currentBook))
+
+/**
+ * 顶栏下拉**按组分段**。
+ *
+ *  **序号与磁贴上是同一份**（utils/bookGroups.js）—— 两处各算一套的话，
+ *  同一本账在磁贴上是 02、在下拉里是 03，用户会以为是两个功能各自有一套号。
+ */
+const topBookGroups = computed(() => {
+  const publicIds = new Set(store.books.map((b) => b.id))
+  return groupSections(topBookOptions.value, store.bookGroups, {
+    // 收着的那一本不在公开列表里：它不参与那一段的编号 ——
+    // 那一段的序号是按公开列表算的（磁贴上也是这么算的）。
+    skipSeq: (b) => !publicIds.has(b.id),
+  }).filter((s) => s.books.length)
+})
 const userInitial = computed(() => {
   const name = String(store.user?.real_name || store.user?.username || '会').trim()
   return (name[0] || '会').toUpperCase()

@@ -18,7 +18,8 @@ from app.accounting.initialization import (OPENINGS_SOURCE_IMPORT, blocked_reaso
                                            init_state, init_states, mark_openings_ready,
                                            mark_subjects_ready)
 from app.accounting.util import money
-from app.api.schemas import (BookEditIn, BookIn, BookOrderIn, CarryForwardIn, CloseIn,
+from app.api.schemas import (BookEditIn, BookGroupAssignIn, BookGroupIn,
+                           BookIn, BookOrderIn, CarryForwardIn, CloseIn,
                            OpeningListIn, ProfitSubjectIn, RetainedSubjectIn,
                            UncloseIn, YearEndIn)
 from app.core import warnlog
@@ -35,7 +36,8 @@ from app.ledger.cache import cache_for
 from app.ledger.catalog import get_year_catalog
 from app.ledger.engine import LedgerEngine
 from app.models import (Book, BookYear, InvoiceRecord, Period, PeriodDataVersion,
-                        PeriodOpening, Subject, SysUser, UserBook, Voucher)
+                        PeriodOpening, Subject, SysUser, UserBook, UserBookGroup,
+                        Voucher)
 
 router = APIRouter(prefix="/api/books", tags=["账套与期间"])
 
@@ -97,15 +99,20 @@ def _years_of(db: Session, book_ids: list[int]) -> dict[int, list[dict]]:
     return out
 
 
-def _book_rows(db: Session, user_id: int, archived: bool) -> list[tuple[Book, str]]:
+def _book_rows(db: Session, user_id: int,
+                archived: bool) -> list[tuple[Book, str, Optional[int]]]:
     """这个用户的账套，按生效顺序排好。
 
     ``archived`` 决定取收着的那一批还是没收着的那一批 —— **同一个查询**，
     两种口径只有这一个参数不同。分成两条查询的话，两边的排序迟早对不上，
     而对不上时用户看到的是「两个列表里同一本书位置不一样」。
+
+    **第三列是这一行归哪个分组**（``sys_user_book.group_id``，可空 = 未分组）。
+    它跟着授权行走，所以列表、收着的那一批、bootstrap 三处的口径天然一致 ——
+    分组是**每个人各自一份**的布局（见下面分组接口那一段）。
     """
     stmt = (
-        select(Book, UserBook.role)
+        select(Book, UserBook.role, UserBook.group_id)
         .join(UserBook, UserBook.book_id == Book.id)
         .where(UserBook.user_id == user_id, UserBook.archived.is_(archived))
         # 先按**这个人自己排的顺序**，没排过的（NULL）沉到最后，
@@ -118,11 +125,12 @@ def _book_rows(db: Session, user_id: int, archived: bool) -> list[tuple[Book, st
     return list(db.execute(stmt).all())
 
 
-def _books_payload(db: Session, rows: list[tuple[Book, str]]) -> list[dict]:
+def _books_payload(db: Session,
+                 rows: list[tuple[Book, str, Optional[int]]]) -> list[dict]:
     """把账套行摊成列表接口的形状。"""
     if not rows:
         return []
-    bids = list(dict.fromkeys(int(b.id) for b, _role in rows))
+    bids = list(dict.fromkeys(int(b.id) for b, _role, _gid in rows))
     period_sigs = {
         int(bid): (
             int(pcnt or 0),
@@ -168,7 +176,7 @@ def _books_payload(db: Session, rows: list[tuple[Book, str]]) -> list[dict]:
     cached_meta: dict[int, tuple[list[dict], dict]] = {}
     missed_books: list[Book] = []
     cache_keys: dict[int, tuple] = {}
-    for b, _role in rows:
+    for b, _role, _gid in rows:
         bid = int(b.id)
         ck = (
             bid,
@@ -199,7 +207,7 @@ def _books_payload(db: Session, rows: list[tuple[Book, str]]) -> list[dict]:
             meta_cache.set(cache_keys[bid], val)
             cached_meta[bid] = val
     out = []
-    for b, role in rows:
+    for b, role, gid in rows:
         years, init_val = cached_meta[int(b.id)]
         out.append({
             "id": b.id, "name": b.name, "company_name": b.company_name,
@@ -207,6 +215,11 @@ def _books_payload(db: Session, rows: list[tuple[Book, str]]) -> list[dict]:
             "start_year": b.start_year, "start_month": b.start_month,
             "subject_code_rule": b.subject_code_rule,
             "role": role, "status": b.status,
+            # 归哪个分组（可空 = 未分组）。**组内序号不在这里算** ——
+            # 序号是「这一组里的第几本」，而拖动磁贴时顺序先在前端本地变，
+            # 后端给的序号会立刻变旧。序号由前端按同一份顺序算（见
+            # frontend/src/utils/bookGroups.js），磁贴与顶栏下拉共用它。
+            "group_id": gid,
             # 年度是账套的属性，列表一行一个账套，年度由前端下拉选
             "years": years,
             "latest_year": years[-1]["year"] if years else b.start_year,
@@ -448,6 +461,137 @@ def reorder_books(payload: BookOrderIn, user: SysUser = Depends(get_current_user
     return {"ok": True, "book_ids": final,
             "archived_count": _archived_count(db, user.id)}
 
+
+
+# ---------------------------------------------------------------- 账套分组
+#
+# **分组是每个人的工作台布局**，与磁贴排序（`sys_user_book.sort_order`）
+# 同一类东西：写的是「我这一屏怎么摆」，不碰凭证、科目、期初，也影响不到
+# 别的用户。所以这几个接口**不挂** `require_book_write` —— 只读同事打开
+# 自己的账套列表，同样有权把账套分进「自营」「租金」两组。
+# 豁免清单见 tests/test_viewer_matrix.py。
+#
+# **归属只有一处权威**：组属于创建它的那个人（`user_id`），
+# 「这本账归哪一组」写在授权行上（`sys_user_book.group_id`）。
+# 换组时两件事都要验：组是不是这个人的、这本账是不是这个人的 ——
+# 只验一件就成了「拿别人的组 id 改自己的账」或「拿别人的账套 id 改自己的组」。
+#
+# **组内序号不在这里算。** 序号是「这一组里的第几本」，它跟着**当前的
+# 顺序**走，而拖动磁贴时顺序先在前端本地变 —— 后端此刻给的序号会立刻变旧。
+# 序号由前端按同一份顺序算（`frontend/src/utils/bookGroups.js`），
+# 磁贴与顶栏下拉共用它，两处才不会各算一套。
+
+
+def _my_group(db: Session, user_id: int, group_id: int) -> UserBookGroup:
+    """这个人的那一组。**别人的组一律当「不存在」**（404，不泄露它存在）。"""
+    g = db.scalar(
+        select(UserBookGroup).where(
+            UserBookGroup.id == group_id, UserBookGroup.user_id == user_id)
+    )
+    if g is None:
+        raise HTTPException(404, "分组不存在")
+    return g
+
+
+def _group_payload(g: UserBookGroup) -> dict:
+    return {"id": g.id, "name": g.name, "sort_order": g.sort_order}
+
+
+@router.get("/groups")
+def list_book_groups(user: SysUser = Depends(get_current_user),
+                     db: Session = Depends(get_db)):
+    """这个人的分组，按他自己排的组序。
+
+    **组序只管组与组之间**；组内先后在 `sys_user_book.sort_order` 上。
+    """
+    rows = db.scalars(
+        select(UserBookGroup)
+        .where(UserBookGroup.user_id == user.id)
+        .order_by(UserBookGroup.sort_order, UserBookGroup.id)
+    ).all()
+    return [_group_payload(g) for g in rows]
+
+
+@router.post("/groups", status_code=201)
+def create_book_group(payload: BookGroupIn, user: SysUser = Depends(get_current_user),
+                      db: Session = Depends(get_db)):
+    """新建一个分组。新组排在已有组的后面。"""
+    name = (payload.name or "").strip()
+    if not name:
+        raise HTTPException(400, "分组名不能为空")
+    dup = db.scalar(
+        select(UserBookGroup).where(
+            UserBookGroup.user_id == user.id, UserBookGroup.name == name)
+    )
+    if dup is not None:
+        raise HTTPException(400, f"已经有叫「{name}」的分组了")
+    # 新组接在最后面：coalesce 让「一个组都没有」时算出 -1，于是第一个组
+    # 的组序是 0。**别写成 `nxt or -1`** —— 组序为 0 的那个组会让
+    # 0 变成 -1，新组就与它撞成同一个组序。
+    nxt = db.scalar(
+        select(func.coalesce(func.max(UserBookGroup.sort_order), -1))
+        .where(UserBookGroup.user_id == user.id)
+    )
+    g = UserBookGroup(user_id=user.id, name=name, sort_order=int(nxt) + 1)
+    db.add(g)
+    db.commit()
+    db.refresh(g)
+    return _group_payload(g)
+
+
+@router.put("/groups/{group_id}")
+def rename_book_group(group_id: int, payload: BookGroupIn,
+                      user: SysUser = Depends(get_current_user),
+                      db: Session = Depends(get_db)):
+    """改组名。改的是**这一组的标签**：组里的账套与组内先后都不动。"""
+    g = _my_group(db, user.id, group_id)
+    name = (payload.name or "").strip()
+    if not name:
+        raise HTTPException(400, "分组名不能为空")
+    dup = db.scalar(
+        select(UserBookGroup).where(
+            UserBookGroup.user_id == user.id, UserBookGroup.name == name,
+            UserBookGroup.id != g.id)
+    )
+    if dup is not None:
+        raise HTTPException(400, f"已经有叫「{name}」的分组了")
+    g.name = name
+    db.commit()
+    return _group_payload(g)
+
+
+@router.delete("/groups/{group_id}")
+def delete_book_group(group_id: int, user: SysUser = Depends(get_current_user),
+                      db: Session = Depends(get_db)):
+    """删掉一个组。
+
+    **组里的账套一本都不少**：外键 `ON DELETE SET NULL` 把它们送回
+    「未分组」。删组是整理工作台，不是删账。
+    """
+    g = _my_group(db, user.id, group_id)
+    db.delete(g)
+    db.commit()
+    return {"ok": True, "group_id": group_id}
+
+
+@router.put("/group")
+def set_book_group(payload: BookGroupAssignIn, user: SysUser = Depends(get_current_user),
+                   db: Session = Depends(get_db)):
+    """把一本账放进某个组，或从组里取出来（`group_id` 传 null）。
+
+    **只动本人这一行**：账套要是别人的、组要是别人的，一律拒。
+    """
+    link = db.scalar(
+        select(UserBook).where(
+            UserBook.user_id == user.id, UserBook.book_id == payload.book_id)
+    )
+    if link is None:
+        raise HTTPException(404, "账套不在你的列表里")
+    if payload.group_id is not None:
+        _my_group(db, user.id, payload.group_id)
+    link.group_id = payload.group_id
+    db.commit()
+    return {"ok": True, "book_id": payload.book_id, "group_id": payload.group_id}
 
 
 @router.get("/{book_id}")

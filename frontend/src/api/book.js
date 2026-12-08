@@ -29,6 +29,35 @@ export const createBook = (payload) => http.post('/books', payload).then(r => r.
 export const saveBookOrder = (ids, movedBookId) =>
   http.put('/books/order', { book_ids: ids, moved_book_id: movedBookId ?? null }).then(r => r.data)
 
+
+
+/**
+ * 账套的**分组**（每人一份）。
+ *
+ *  分组是**工作台布局**：写的是「这本账在我这一屏归哪一组」，
+ *  不碰凭证、科目、期初，也影响不到别的用户 —— 与磁贴排序同一类。
+ *  所以这几个接口**不挂**写权限闸门（见 backend/app/api/books.py 那一段）。
+ */
+
+/** 这个人的分组（按组序）。 */
+export const listBookGroups = () =>
+  http.get('/books/groups', { cache: false, silent: true }).then(r => r.data)
+
+/** 新建一个分组。 */
+export const createBookGroup = (name) => http.post('/books/groups', { name }).then(r => r.data)
+
+/** 改组名。 */
+export const renameBookGroup = (id, name) =>
+  http.put(`/books/groups/${id}`, { name }).then(r => r.data)
+
+/** 删掉一个分组。组里的账套回到「未分组」，一本都不少。 */
+export const deleteBookGroup = (id) =>
+  http.request({ method: 'delete', url: `/books/groups/${id}` }).then(r => r.data)
+
+/** 把一本账放进某个组；`groupId` 传 null = 回到「未分组」。 */
+export const setBookGroup = (bookId, groupId) =>
+  http.put('/books/group', { book_id: bookId, group_id: groupId ?? null }).then(r => r.data)
+
 /** 收着的那一批账套。没有会话时后端回 403（detail.code = ARCHIVE_SESSION_EXPIRED）。 */
 export const listArchivedBooks = () => http.get('/books/archived', { cache: false }).then(r => r.data)
 

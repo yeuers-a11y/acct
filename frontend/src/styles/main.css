@@ -364,6 +364,18 @@ body {
 
 .profit-subject-popper.el-popper { min-width: 240px !important; }
 
+/* 顶栏账套下拉：按组分段，选项前面是组内序号（全局样式：
+   下拉板挂在 body 上，组件里的 scoped 样式够不着它） */
+.book-opt { display: flex; align-items: center; gap: 8px; }
+.book-opt-seq {
+  min-width: 20px;
+  color: #8993a1;
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.book-opt-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
 /* ── 表格里的矩形选区（composables/useCellSelection.js）──────────────────── */
 table { user-select: none; -webkit-user-select: none; }
 .cwq-select-text { user-select: text; -webkit-user-select: text; }

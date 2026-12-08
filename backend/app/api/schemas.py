@@ -107,6 +107,28 @@ class BookOrderIn(BaseModel):
     moved_book_id: Optional[int] = None
 
 
+class BookGroupIn(BaseModel):
+    """账套分组的名字。
+
+    组名是**用户自己起的**：同一个用户下不许重名（重名会让「换组」指向
+    两个目标），长度上限 64 与 `sys_user_book_group.name` 的列宽一致 ——
+    超长在参数校验这一层就被挡下（422），而不是走到 INSERT 才被数据库截断
+    后回一句「数据库内部错误」。
+    """
+
+    name: str = Field(min_length=1, max_length=64)
+
+
+class BookGroupAssignIn(BaseModel):
+    """把一本账放进某个组，或从组里取出来。
+
+    `group_id` 传 null = 回到「未分组」（那一段里序号照旧从 01 起）。
+    """
+
+    book_id: int = Field(ge=1)
+    group_id: Optional[int] = Field(default=None, ge=1)
+
+
 class OpeningIn(BaseModel):
     subject_id: int
     amount: Decimal = Decimal("0")
