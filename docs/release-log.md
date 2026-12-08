@@ -12,6 +12,98 @@
 
 ---
 
+## 2026-12-08 · 生产（报表取数范围默认包含未记账凭证）`2341d98`
+
+**上的是什么**：本轮发布 `2341d98db239`（commit `2341d98db239896dd14a7262fb804deeb3780b4a`，
+ref `master`）。生产机版本从 `fdff5ba05be4` 升到 `2341d98db239`，本轮包含
+自上次上线以来的两个提交：
+
+- `2341d98` feat(报表)：**报表（页面/打印/导出/落库）默认含未记账凭证** ——
+  9 个文件、+117 / −26。求值器 `evaluate()` / `ReportContext` / `EvalContext`
+  的默认值改成 `True`；`/api/reports/{id}/render` 与 `/persist`、
+  `print/report.html`、`print/report.xlsx` 的 `Query` 默认值同步；
+  `_render_scope` 默认值同步（设计器预览与正式打印同口径）；
+  前端 `ReportView.vue` 的渲染/打印/导出三处**显式**带 `include_unposted=true`；
+  `display_scale.note` 改成跟着实际口径走（显式关掉时改说「只含已记账凭证」）；
+- `d2abf50` docs(发布流水)：记下上一趟（04b418f）。
+
+**口径变更本身**：以前报表这一侧默认只含已记账（`include_unposted=False`），
+而总账/明细账/科目余额表三页默认含未记账 —— 两边各挑各的默认，报表与账簿页
+长期是两套数。月底集中记账之前账上几乎全是未记账凭证，报表默认排除的话
+资产负债表几乎是空的，看着像账丢了。**2026-12-08 用户拍板**：报表默认含
+未记账凭证。老口径没删 —— 显式传 `include_unposted=false` 仍是它。
+
+**迁移**：本轮没有新迁移。目标机 `alembic current` 仍为 `0075_mcp_perf_indexes (head)`，
+与迁移前相同，迁移是空操作。
+
+### 闸门
+
+| 闸门 | 结果 | 说明 |
+| --- | --- | --- |
+| 后端报表/打印定向 pytest | **599 passed / 1 skipped / 0 failed** | `PLUGIN_ENABLED=false MCP_REPORT_WRITES_ENABLED=false`，`-o addopts="" -n 2`（`test_report_*` / `test_print_*` / `test_excel*` / `test_formula.py` / `test_reviewfix_report_misc.py` / `test_mcp_report_quality.py`） |
+| 后端口径专项 pytest | **49 passed / 0 failed** | 新增 `tests/test_report_unposted_caliber.py`（3 条）+ `tests/test_audit_fix_report_fixes.py`（8 条，F11 那条改成「默认含未记账 + 显式关掉才排除」） |
+| 前端 `node --test tests/*.test.mjs` | **352 passed / 0 failed** | |
+| 前端构建 `VITE_BASE=https://cdn.xins.live/ pnpm run build` | **通过** | brotli 预压缩 175 个文件，2499 KB → 722 KB |
+| 文档四闸（regroup / toc / refs / refs.test） | **通过** | 目录 44 条断链 0；段号契约 107 个编号全解；反向测试 7 passed |
+| `bash deploy/tests/test_deploy.sh` | **365 通过 / 0 失败** | 发布脚本沙箱演练 |
+| 产物洁净性 `tools/check-artifact-clean.py` | **通过** | 后端 451 / deploy 52 / 前端 359 个成员，无 AppleDouble |
+| 本地 / 目标机 `sha256sum --check` | **各 3 个 OK** | |
+
+**没跑的闸门**：
+
+- **后端全量 pytest 未跑** —— 用户明确指示「单独测试过了就行，后端全量测试延后再补」。
+  上一趟是 5078 passed；本趟**只跑了报表与打印这一片**（599 + 49 条）。
+  全量必须补跑（见「已知问题 / 待办」第 1 条）。
+- **docker 构建那一轮未跑** —— 它要联网装依赖，本机离线环境跑不了（与前几趟同因）。
+- **GitHub Actions 未跑** —— 本项目自 2026-11-01 起产物在本地出，GitHub 只做备份存档。
+- **未在生产页面用浏览器登录点一遍** —— 自动模式登录分类器挡着；替代证据见下。
+
+### 投放与发布
+
+产物本地出（`dist-artifacts/release-2341d98db239/`，`COPYFILE_DISABLE=1`），五个文件
+投放 `/root/cwq-release-2341d98db239/artifact/`；发布脚本从产物里取
+（`tar -xzf cwq-deploy-2341d98db239.tar.gz -C /root/cwq-release-2341d98db239/`）。
+四个参数一次给全（`APP_DIR` / `BACKUP_DIR` / `ARTIFACT_DIR` /
+`CWQ_DEPLOY_ALLOW_NONSTANDARD_APP_DIR=1`），`setsid` 脱离 SSH 会话，
+输出落 `/root/deploy-2341d98db239.log`，退出码落 `/root/deploy-2341d98db239.exit`。
+
+| 时刻 | 事件 |
+| --- | --- |
+| 17:32:03 | 目标机守卫通过（标记 `43.138.178.174`）；产物校验和通过，版本 `2341d98db239`；发布脚本与产物同版 |
+| 17:32:22 | 启动预检通过（这一版的代码 + 迁移后的库）；socket 判定通过（重启期间 :8000 不断） |
+| 17:32:22 | 代码切到 `2341d98db239`；静态资源按哈希增量上传 OSS（178 个文件，102 个新上传 / 跳过 76 个已存在） |
+| 17:32:41 | 前端 `dist -> releases/dist-2341d98db239-20261208-173203` |
+| 17:32:47 | `/api/health` 应答；线上前端版本对账通过 |
+| 17:32:49 | 7/7 发布后体检通过，**退出码 0，发布完成**（全程约 46 秒） |
+
+### 发布后核验（生产，只读）
+
+| 检查 | 结果 |
+| --- | --- |
+| `runtime-config.js` 的 `version` | `2341d98db239`（`apiBase=/api`、`assetBase=https://cdn.xins.live/`） |
+| 入口 chunk `index-D3nDEP5O.js` | **CDN、源站与本地构建三份 sha256 均为 `a51bc7801cc015c…`**，逐字节相同 |
+| 现网三个改动文件 | `app/reports/evaluate.py`、`app/api/reports.py`、`app/api/printing.py` 的 sha256 **与本地 HEAD 逐字节相同** |
+| 新口径确已上线 | 现网 `app/api/reports.py` 为 `include_unposted: bool = Query(True)`；`app/api/printing.py` 两处（`report.html` / `report.xlsx`）同为 `Query(True)`；`app/reports/evaluate.py` 两处默认为 `True` |
+| `systemctl is-active cwq-api` / `/api/health` | `active` / `{"ok":true,"service":"cwq-accounting","env":"prod"}` |
+| 备份与定时任务 | 定时备份已启用；最近一次备份 `db-2026-12-08.sql`（83 MB，非空）；调度看门狗已启用 |
+
+### 已知问题 / 待办
+
+1. **后端全量 pytest 欠着**（用户指示延后）—— 本趟只跑了报表/打印这一片
+   （599 + 49 条）。**下一趟发生产前必须补跑全量**（上一趟基线：5078 passed / 26 skipped），
+   否则这一版的后端其余部分等于没验过。
+2. **工作台看板（首页概览）仍只看已记账** —— 报表与看板之间现在口径不同：
+   首页的收支/构成/同比不含未记账凭证，利润表与资产负债表含。
+   这是**刻意没动的**：看板不是报表页，口径要不要一起改属于分歧，
+   按规矩得先问用户（用户本轮只点了报表）。待用户拍板后再改。
+3. **已打开着的浏览器窗口要刷新一次** —— 旧 chunk 会 404。
+4. **docker 构建那一轮未跑**（离线环境装不了依赖），见上面的「没跑的闸门」。
+5. **报表含未记账后，「报表等于已定稿」这个直觉不再成立** —— 界面上
+   `display_scale.note` 会写明「本报表含未记账凭证」，但页面上**没有开关**，
+   要看只含已记账的旧口径得显式传 `include_unposted=false`（页面暂未暴露这个口子）。
+
+---
+
 ## 2026-12-07 · 生产（MCP 发票原件 image_urls 约束原样发 WebP、禁转 PNG）`fdff5ba`
 
 **上的是什么**：本轮发布 `fdff5ba05be4`（commit `fdff5ba05be48c5c874e71f41612db127dcc450d`，
