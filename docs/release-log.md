@@ -12,6 +12,42 @@
 
 ---
 
+## 2026-12-09 · 仓库（把散在分支上的提交并进 master）`ad4c01a`
+
+**这趟不上生产** —— 是仓库整理：把还挂在本地分支上、没并进 master 的提交**全部**
+并进 master，让 master 成为唯一的主线（master 从 961 个提交变成 971 个）。
+
+**合并用的是 `git merge --no-ff -s ours`** —— 记录合并关系（分支的提交进入 master
+的历史），但**不改动 master 的文件内容**。原因是这四个分支的内容**都已被 master
+之后的工作取代**，直接合进去等于把 master 后来做的决定改回去。
+
+**代码树逐字未变**：合并后 `git diff --stat ec556b3 HEAD` 为空 —— 四次合并动的
+只有提交图，没有一行业务代码。
+
+| 合并 | 分支 | 内容 | 为什么 `-s ours` |
+| --- | --- | --- | --- |
+| `6338ab8` | `claude/quirky-carson-892f4a` | `d832aa8`（2026-11-07）README 从零重写 | master 的 README 后来又重写过（现版是「面向中小企业财务人员」那版），结构与章节都不一样。合进来是把新 README 覆盖成旧 README —— 内容倒退，不是补全 |
+| `28ba1cf` | `feat/ui-design-system-2026-11-25` | `01961a8`（2026-11-25）设计令牌层 + 重挑看板三色 + 全项目撤掉焦点环 | **这一趟有实质口径分歧**：master 两天后（`a8515ff`，2026-11-27，已上生产 `57ad244`）明确做相反的决定 —— 令牌层「只沉淀间距、圆角、阴影与字体」，颜色值与原版逐字一致、**不换皮**；并且在侧栏按钮上**保留了 `:focus-visible` 描边**。master 的决定更晚、且已上线 |
+| `a746272` | `wip/mcp-desc-wip2` | `2162946`（stash 形态，落后 master 479 个提交）MCP 工具说明单一来源 + 结转前科目改名要人确认 | master 上**两件事都有，而且更完整**：说明自检（`base.py`，不一致即启动失败）、`ARCHITECTURE.md`/`README.md` 同段文字、`test_mcp_tool_descriptions.py`；以及 `SubjectChangeConfirmRequired` + 409 `subject_changes` + 前端并排对照确认框 + `test_year_end_subject_change.py`。master 的确认还**同时绑住「编码 + 新名字」**（分支只记编码） |
+| `ad4c01a` | `wip/periodic-plugin-tests` | `3e67f3d`（2026-10-18）周期记账插件端到端用例四处失真修正 | master 已在 `c898dd7`（2026-11-22）**撤掉插件平台**，共享卡与周期记账**内化进宿主**，宿主自有 `backend/tests/test_periodic*.py`。那四条修正修的是**已不存在的插件路由形态**（`book_id` 走 query、插件授权 404、定时任务调度路径），合进来只会让用例指向不存在的接口 |
+
+**`01961a8` 附带的三条前端用例也没带进来**：`palette.test.mjs`、`no_focus_ring.test.mjs`、
+`design_tokens.test.mjs` 钉的正是 11-25 那套配色与「全项目无焦点环」，在 master
+现行样式下不成立 —— 带进来会让前端闸门红。配套的 `frontend/tools/palette_check.mjs`
+与 `tools/ui/migrate_colors.py` 同理（后者还是一次性迁移脚本，早已跑过）。
+
+### 闸门
+
+| 闸门 | 结果 | 说明 |
+| --- | --- | --- |
+| 后端全量 `backend/tests/`（`PLUGIN_ENABLED=false MCP_REPORT_WRITES_ENABLED=false`，`-o addopts="" -n 2 -p no:randomly`，真 PostgreSQL） | **5148 passed / 26 skipped / 0 failed**（468 秒） | 与 `ee41ffe` 那趟同数 —— 因为树逐字未变，符合预期 |
+| 前端 `node --test tests/*.test.mjs` | **354 passed / 0 failed** | 同上 |
+| `git diff --stat ec556b3 HEAD` | **空** | 四次合并只动提交图，业务代码零改动 |
+| 前端构建 / 文档四闸 / `deploy/tests/test_deploy.sh` / `tools/check-artifact-clean.py` | **没跑** | 树与上一趟上线版逐字相同，但按惯例仍写明「没跑」 |
+| `docker` 构建闸门 | **没跑** | 本机装不了离线依赖（长期如此） |
+
+---
+
 ## 2026-12-09 · 生产（功能文档页 + 流水规则按卡隔离 + 解析器修两份真对账单）`ee41ffe`
 
 **这趟把生产从 `4293acca4352` 推进到 `ee41ffe10f78`**，一次性上了**三条**之前只跑过本地闸门的线：
