@@ -9,6 +9,7 @@ from app.mcp import pipeline
 from app.mcp.artifacts import read_artifact_slice
 from app.mcp.compact import render_compact
 from app.mcp.errors import McpBadRequest, to_mcp_error
+from app.mcp.op_schemas import batch_call_schema, items_override
 from app.mcp.registry import BATCHABLE_TOOLS, TOOL_SPECS
 from app.mcp.schemas import ArtifactSliceResult, BatchQueryResult
 from app.mcp.tools.base import (
@@ -133,7 +134,8 @@ def batch_query(
     calls: Annotated[list[dict[str, Any]], Field(
         min_length=1,
         max_length=MAX_BATCH_CALLS,
-        description=f"要执行的只读调用列表（1~{MAX_BATCH_CALLS} 条）：每项 {{id?: str, tool: str, arguments?: dict}}",
+        description=f"要执行的只读调用列表（1~{MAX_BATCH_CALLS} 条）",
+        json_schema_extra=items_override(batch_call_schema),
     )],
     include_raw: Annotated[bool, Field(
         description="是否在每项中附带原始结构化 data 字典（默认 false，仅返回高可读紧凑 summary 节省上下文）"

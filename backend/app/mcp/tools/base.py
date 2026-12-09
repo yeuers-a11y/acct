@@ -153,9 +153,9 @@ WRITE_ANNOTATIONS = registry.WRITE_ANNOTATIONS
 #: 描述会随 tools/list 一起进入模型上下文。把回答方式挂在这里，才不依赖客户
 #: 端是否实现 optional 的 instructions 字段。
 #:
-#: **为什么要压到这么短。** 这段话会挂在**每一个**工具的描述尾巴上，20 个工具
-#: 就是 19 遍重复 —— 冗余既占上下文，又稀释工具之间的区分度（每条描述里真正
-#: 讲这个工具的部分被同一段模板挤小了）。完整版留在 ``server.INSTRUCTIONS``
+#: **为什么要压到这么短。** 这段话从前挂在**每一个**工具的描述尾巴上（20 个
+#: 工具就是 19 遍重复）；2026-12-09 起只挂一处（见 :data:`ANSWER_GUIDE_HOST`），
+#: 短仍然是美德。完整版留在 ``server.INSTRUCTIONS``
 #: 的「回答用户时：口径要用大白话讲」那一节里；这里是给丢 instructions 的
 #: 客户端留的兜底，够用即可。
 #:
@@ -168,6 +168,20 @@ AGENT_ANSWER_GUIDE = (
     "【回复】只答所问（单值 1～2 句不画表），原样引述数字/日期/凭证号，不提内部字段名/id；"
     "结果不完整、截断或有口径差异时补一句提醒，带 artifact 时可调 read_artifact 或给链接。"
 )
+
+#: 回答要求**只挂在这一个工具**的说明尾巴上（2026-12-09 起）。
+#:
+#: **为什么不再每个工具挂一份。** 兜底的目的是让丢 ``instructions`` 的客户端
+#: 也能看到这段话 —— 而 ``tools/list`` 是**整份**进模型上下文的，挂一份模型就
+#: 看得到；挂 20 份只是同一段话重复 20 遍（约 2.6K 字符，工具清单的 8%），还
+#: 稀释各工具说明的区分度。尾巴的引导语写明「适用于本服务全部工具」。
+#:
+#: **为什么挂在 ``global_search``。** 它是只读工具，任何账号、任何写开关组合下
+#: 都不会被 ``tools/list`` 隐藏，而且排在清单第一个。
+ANSWER_GUIDE_HOST = "global_search"
+
+#: 宿主工具说明与回答要求之间的分隔（测试据此切出工具自己的说明）。
+ANSWER_GUIDE_SEP = "\n\n回答要求（适用于本服务全部工具）："
 
 
 def add_readonly_tool(server, fn, *, name: str, title: str,
@@ -228,7 +242,8 @@ def _register_tool(server, fn, *, name: str, title: str,
         )
     server.add_tool(
         fn, name=name, title=title,
-        description=f"{doc}\n\n回答要求：{AGENT_ANSWER_GUIDE}",
+        description=(f"{doc}{ANSWER_GUIDE_SEP}{AGENT_ANSWER_GUIDE}"
+                     if name == ANSWER_GUIDE_HOST else doc),
         annotations=registry.annotations_of(name),
     )
 
@@ -700,6 +715,8 @@ def _call_args(kwargs: dict) -> dict:
 __all__ = [
     "ACCOUNTING_PROPOSAL_ANNOTATIONS",
     "AGENT_ANSWER_GUIDE",
+    "ANSWER_GUIDE_HOST",
+    "ANSWER_GUIDE_SEP",
     "BookId", "BookRef", "BookRefs", "DateStr", "FromPeriod", "LooseText",
     "ModelT", "OptionalBookRef",
     "DETAIL_PAGE_SIZE", "DetailPageSize",

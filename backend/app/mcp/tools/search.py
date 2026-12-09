@@ -109,6 +109,8 @@ _DESC_GLOBAL_SEARCH = (
     "纯数字 query 自动按绝对值同步反查金额；amount/min_amount/max_amount 按绝对值同时匹配分录、凭证合计、银行流水与发票。"
     "发票查询（scopes=['invoices'] 或全维度）支持按发票号/尾号、购销方名称/税号、项目名/规格、备注、开票人、来源文件名、凭证号及价税合计定位，"
     "每条命中直接返回是否已记账（recorded、recording_status 及关联凭证号/日期/期间）与发票原件图片链接（image_urls，分页票按页返回）。"
+    "发票原件图片按原件给用户；只有用户明确提出打不开、格式不兼容、发不出来这类问题时，才转成对方能收的格式，"
+    "否则不主动转换，也不向用户交代图片格式。"
     "返回 book_hits[]（账套×年度分布，不做集团合计）、touched_subjects[]（命中分录最常落脚的科目与 path）、"
     "books/subjects/vouchers/fund_sources/bank_hits/invoices 预览及可直接调用的 actions[]。"
     "注意：vouchers[].total_debit 是整张凭证合计，命中分录自身金额看 matched_debit/matched_credit。"

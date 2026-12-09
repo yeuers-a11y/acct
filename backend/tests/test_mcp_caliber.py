@@ -344,7 +344,7 @@ def test_工具清单的字段说明与只读注解完整():
     import asyncio
 
     from app.mcp.server import mcp_server
-    from app.mcp.tools.base import AGENT_ANSWER_GUIDE
+    from app.mcp.tools.base import AGENT_ANSWER_GUIDE, ANSWER_GUIDE_HOST
 
     proposal_tools = {"propose_voucher_changes", "propose_accounting_changes"}
     write_tools = {"modify_report", "manage_shared_card_links", "update_book_notes"}
@@ -352,9 +352,11 @@ def test_工具清单的字段说明与只读注解完整():
     tools = asyncio.run(mcp_server.list_tools())
     for tool in tools:
         assert tool.title, f"{tool.name} 没有 title"
-        assert AGENT_ANSWER_GUIDE in (tool.description or ""), (
-            f"{tool.name} 的工具描述没有回答方式引导；"
-            "忽略 initialize.instructions 的客户端会看不到这条要求")
+        # 回答方式引导整份清单挂一处即可（忽略 initialize.instructions 的客户端
+        # 也会读到整份 tools/list），见 ``tools/base.py::ANSWER_GUIDE_HOST``。
+        assert (AGENT_ANSWER_GUIDE in (tool.description or "")) is (
+            tool.name == ANSWER_GUIDE_HOST), (
+            f"{tool.name}：回答方式引导应只挂在 {ANSWER_GUIDE_HOST} 上")
         assert tool.annotations is not None, f"{tool.name} 没有 annotations"
         assert tool.annotations.read_only_hint is (
             tool.name not in proposal_tools | write_tools), (

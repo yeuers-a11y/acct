@@ -734,7 +734,12 @@ class Settings(BaseSettings):
     #
     # ``preview_rows`` 设 **0 = 一条都不内联，只给链接**（2026-11-20 定的）：
     # 明细一条不留，调用方只能打开 artifact.url 取数。设正整数才是「留前 N 条」。
-    mcp_artifact_threshold_bytes: int = 65536
+    #
+    # **阈值 24 KB（2026-12-09 从 64 KB 下调）。** 内联体整份进 agent 上下文：
+    # 64 KB 的紧凑 JSON（字母数字约 3.5 字节/token、汉字 3 字节/token）约 2 万
+    # token，一次结果就会撞客户端的工具输出上限告警（Claude Code 等）；24 KB
+    # 约 8K token。超出的部分由预览 + ``read_artifact`` 分页续读，不丢数据。
+    mcp_artifact_threshold_bytes: int = 24576
     mcp_artifact_preview_rows: int = 20
     mcp_artifact_ttl_seconds: int = 900
     mcp_artifact_dir: str = "data/mcp-artifacts"
