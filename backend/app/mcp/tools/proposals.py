@@ -37,6 +37,8 @@ from app.core.config import settings
 from app.mcp.auth import (require_accounting_propose_capability,
                           require_propose_capability)
 from app.mcp.errors import McpBadRequest, McpForbiddenError
+from app.mcp.op_schemas import (accounting_operation_schema, items_override,
+                                voucher_operation_schema)
 from app.mcp.schemas import ProposalResult
 from app.mcp.tools.base import (
     BookRef,
@@ -218,11 +220,11 @@ def propose_voucher_changes(
     book: BookRef,
     operations: Annotated[list[dict[str, Any]], Field(
         description=(
-            f"动作列表（1~500 个）：action 取 {_ACTION_CREATE}/{_ACTION_UPDATE}/{_ACTION_DELETE}；"
-            "entries 含 {subject_id, direction, amount(两位小数字符串或数字), summary, aux_ref?}；"
-            "remark 不给就沿用原值；update/delete 需 voucher_id + expected_version。"
+            f"动作列表（1~500 个），按 action 分支：{_ACTION_CREATE}/{_ACTION_UPDATE}/{_ACTION_DELETE}；"
+            "amount 为两位小数（字符串或数字），subject_id 须为末级科目；修改时 remark 不给就沿用原值。"
         ),
         max_length=500,
+        json_schema_extra=items_override(voucher_operation_schema),
     )],
     reason: Annotated[str, Field(description="变更依据（1~500 字）", min_length=1, max_length=500)],
     idempotency_key: IdempotencyKey = None,
@@ -353,8 +355,9 @@ def propose_accounting_changes(
     ctx: Context,
     book: BookRef,
     operations: Annotated[list[dict[str, Any]], Field(
-        description="同族动作列表（最多 20 个）：科目动作带 year，期间动作带 period_code。",
+        description="同族动作列表（最多 20 个，按 action 分支；一份提案只能是同一族动作）。",
         min_length=1, max_length=20,
+        json_schema_extra=items_override(accounting_operation_schema),
     )],
     reason: Annotated[str, Field(description="变更依据（1~500 字）", min_length=1, max_length=500)],
     idempotency_key: IdempotencyKey = None,

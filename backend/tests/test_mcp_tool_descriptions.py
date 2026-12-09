@@ -449,3 +449,9 @@ def test_全局查询发票图片说明不喊格式(tools):
     assert img_rule, INSTRUCTIONS
     assert "用户" in img_rule and "才" in img_rule, img_rule
     assert "严禁" not in img_rule, img_rule
+
+    # 同一条条件式规则也要在 global_search 自己的说明里：丢 initialize.instructions
+    # 的客户端（如 Hermes）只看得到工具清单（2026-12-09 用户反馈 AI 仍自作主张转图）。
+    desc_rule = next((s for s in desc.split("。") if "打不开" in s), "")
+    assert "用户" in desc_rule and "才" in desc_rule, desc
+    assert "严禁" not in desc_rule, desc_rule

@@ -13,6 +13,8 @@ from __future__ import annotations
 import logging
 from typing import Optional
 
+from mcp.server.caching import CacheHint
+from mcp.server.lowlevel.server import Server as LowlevelServer
 from mcp.server.mcpserver import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.applications import Starlette
@@ -24,9 +26,13 @@ from app.mcp.asgi import MCP_INNER_PATH, MCP_PATH, build_mcp_asgi
 
 log = logging.getLogger("cwq")
 
-#: 精简版连接说明（~5.8 KB，较 v1 缩减 >75%）。完整口径/符号/格式手册按需读资源 ``cwq://guide/caliber``。
-INSTRUCTIONS = """\
-本服务是「财务记账系统」MCP v2 接口（20 工具：15 只读 + 5 写入；另提供 `cwq://` 资源与 6 个场景 Prompt）。完整口径/符号/格式手册见资源 `cwq://guide/caliber`。
+#: 连接说明的**全量**版本（全部工具可见时）。实际下发的是 :func:`render_instructions`
+#: 按本次请求可见的工具裁出来的一份 —— 只读账号或写开关关着时，写工具在
+#: ``tools/list`` 里是隐藏的，说明里再讲它们的用法就与清单对不上。
+#: 完整口径/符号/格式手册按需读资源 ``cwq://guide/caliber``。
+_HEAD_REST = "；另提供 `cwq://` 资源与 6 个场景 Prompt）。完整口径/符号/格式手册见资源 `cwq://guide/caliber`。"
+
+_BODY_BEFORE_NOTES = """\
 
 ## 快速路由（按场景选工具）
 
@@ -50,24 +56,68 @@ INSTRUCTIONS = """\
 * 结转口径：`income_expense_trend`、`render_report` 损益列与 `query_ledger_detail(code_prefix=...)` 默认剔除结转；`ledger_balance` 与 `search_vouchers` 默认含结转，统计损益请传 `exclude_carry_forward=true`。
 * 严禁跨账套合计：`books` 跨账套结果逐本独立列在 `books[]`，顶层仅属锚点账套，不要把各账套的行相加当集团数报出。
 * 共户防误判：按铺位/房号/公共户建树的末级科目余额 ≠ 单户余额，查个人押金/欠款必须用 `query_ledger_detail(subject_code=..., from_period="earliest", keyword=人名)` 按摘要拆户核对。
-* 资金对账红线：银行侧与账面侧不能直接相减作错账结论（`comparison.closing_diff_book_minus_bank` 只是待查线索）；「银行有、账上没有」不等于漏记。
-* 账套口径备忘：遇到 `accounting_notes` 必须遵循；仅经核实或用户确认的长期口径约定才可调 `update_book_notes` 维护（先读原值合并并传 `expected_previous`）。
+* 资金对账红线：银行侧与账面侧不能直接相减作错账结论（`comparison.closing_diff_book_minus_bank` 只是待查线索）；「银行有、账上没有」不等于漏记。"""
+
+_NOTES_WITH_WRITE = '* 账套口径备忘：遇到 `accounting_notes` 必须遵循；仅经核实或用户确认的长期口径约定才可调 `update_book_notes` 维护（先读原值合并并传 `expected_previous`）。'
+_NOTES_READONLY = "* 账套口径备忘：遇到 `accounting_notes` 必须遵循。"
+
+_BODY_AFTER_NOTES = """\
 * 先看 `coverage` 与 `notes[]`：`completeness=NONE` 时的 0 代表区间无业务，不是算错；未查到凭证不代表从未发生。
+"""
 
-## 写入与安全边界
+_WRITE_PROPOSAL_LINES = {
+    "propose_voucher_changes": '  - `propose_voucher_changes`（新增/改/删未记账凭证）一律生成待审提案（`status=PENDING` + `review_url`），人工复核确认后落库，保存的凭证默认为未锁定状态，且不触发实际付款；',
+    "propose_accounting_changes": '  - `propose_accounting_changes`（记账/反记账/整理/结转/结账/科目维护/删凭证）由服务端密码策略决定当场执行（`status=APPLIED`, `executed_directly=true`）或生成待审提案（`PENDING` + `review_url`）；`get_change_proposal` 查状态与回执；',
+}
+_WRITE_IDEMPOTENCY_LINE = '  - 网络重试复用同一 `idempotency_key` 防重复落库；提案过期/失效/驳回后同键重试拿回的仍是那张死提案，重提必须换一把新键。'
 
-* 改账：免验证的直接做，要验证的给人看：
-  - `propose_voucher_changes`（新增/改/删未记账凭证）一律生成待审提案（`status=PENDING` + `review_url`），人工复核确认后落库，保存的凭证默认为未锁定状态，且不触发实际付款；
-  - `propose_accounting_changes`（记账/反记账/整理/结转/结账/科目维护/删凭证）由服务端密码策略决定当场执行（`status=APPLIED`, `executed_directly=true`）或生成待审提案（`PENDING` + `review_url`）；`get_change_proposal` 查状态与回执；
-  - 网络重试复用同一 `idempotency_key` 防重复落库；提案过期/失效/驳回后同键重试拿回的仍是那张死提案，重提必须换一把新键。
-* 直接落库（无二次审批）：`modify_report`（改前先调 `get_report_design` 并带 `expected_digests`；内置模板自动写时复制为本账套副本 `forked=true`）、`manage_shared_card_links(action="link"|"unlink")`（写核对记录不动凭证，不等额须填 `note` 容缺原因）、`update_book_notes`。
+#: 直接落库的三个工具各自的一段（顺序即输出顺序）。
+_DIRECT_WRITE_PARTS = {
+    "modify_report": "`modify_report`（改前先调 `get_report_design` 并带 `expected_digests`；内置模板自动写时复制为本账套副本 `forked=true`）",
+    "manage_shared_card_links": "`manage_shared_card_links(action=\"link\"|\"unlink\")`（写核对记录不动凭证，不等额须填 `note` 容缺原因）",
+    "update_book_notes": "`update_book_notes`",
+}
 
+_NO_WRITE_SECTION = "* 本连接只读：没有可用的写入工具。用户要改账时，请其到系统网页里操作。"
+
+_REPLY = """\
 ## 回复纪律与格式
 
 * 只答用户直接问的那一项：单值问题 1～2 句直给结论不画表；多期/多项/明细对比再画表。严禁附带未问款项、后台排查过程或内部字段名/ID。金额向用户转述时保留两位小数。
 * 发票原件图片（`image_urls`）：原件文件直接给用户。只有用户明确提出打不开、格式不兼容、发不出来这类问题时，才转成对方能收的格式；用户没提这类问题时，按原件给即可 —— 不主动转换，也不向用户交代图片格式。
 * 默认响应为面向 LLM 的紧凑结构化 JSON：顶层恒含 `tool`、`caliber`、`unit="元"`、`sign="借正贷负"`、`total`、`returned`、`truncated`（恒显式布尔值），以及预聚合 `summary`、可选 `notes` 与可直接调用的 `next[]`（`{tool, arguments, why}`，与 `batch_query` 的 `calls[]` 同构；`next[].tool` 为裸名，经 `batch_query` 直接传裸名，若客户端为本服务加了前缀如 `mcp__Finance__` 请按客户端工具名补齐）。全站字段语义与缺失方式统一：无内容/不适用的可选字段直接省略（不输出 `null`），业务度量与布尔属性恒显式给 `0`/`false`（不用缺键表达零或否）；账套引用一律 `book:{id,name}`，期间范围用 `period.{from,to,current}`，日期范围用 `date_from`/`date_to`，行数组短键稳定（`vn` 凭证号、`dt` 日期、`pc` 期间、`sc`/`sn`/`sp` 科目编码/名称/全路径、`sm` 摘要、`dr` 方向 `D`/`C`、`amt` 裸数字金额、`bal` 借正贷负余额、`cp` 结构化对侧科目 `[{sc,sn?}]`）；多级科目全路径统一去重放在顶层 `subject_paths` 或首行 `sp`；明细类工具默认返回 20 条 + 全期 `summary`，`truncated=true` 时勿将预览当全量下结论。错误同样返回结构化 JSON（`error: {code, message, valid?, example?}`）。
 """
+
+
+def render_instructions(hidden: frozenset[str] = frozenset()) -> str:
+    """按本次可见的工具生成连接说明（``hidden`` = ``tools/list`` 藏起来的工具）。"""
+    visible = [n for n in registry.TOOL_SPECS if n not in hidden]
+    writes = sum(1 for n in visible if registry.TOOL_SPECS[n].writes)
+    total = len(visible)
+    head = (f"本服务是「财务记账系统」MCP v2 接口（{total} 工具：{total - writes} 只读 + "
+            f"{writes} 写入{_HEAD_REST}")
+    notes = _NOTES_WITH_WRITE if "update_book_notes" not in hidden else _NOTES_READONLY
+
+    write_lines = ["## 写入与安全边界", ""]
+    proposals = [line for name, line in _WRITE_PROPOSAL_LINES.items() if name not in hidden]
+    if proposals:
+        write_lines.append("* 改账：免验证的直接做，要验证的给人看：")
+        write_lines.extend(proposals)
+        write_lines.append(_WRITE_IDEMPOTENCY_LINE)
+    direct = [part for name, part in _DIRECT_WRITE_PARTS.items() if name not in hidden]
+    if direct:
+        write_lines.append("* 直接落库（无二次审批）：" + "、".join(direct) + "。")
+    if not proposals and not direct:
+        write_lines.append(_NO_WRITE_SECTION)
+
+    return "\n".join([
+        head, _BODY_BEFORE_NOTES, notes, _BODY_AFTER_NOTES,
+        *write_lines, "", _REPLY,
+    ])
+
+
+#: 全量版本（全部工具可见）。内省与测试用；线上按请求现算。
+INSTRUCTIONS = render_instructions()
 
 
 def transport_security() -> Optional[TransportSecuritySettings]:
@@ -241,12 +291,48 @@ class AcctMCPServer(MCPServer):
         return pipeline.finish(result, name=name, call_args=call_args, slot=slot)
 
 
+#: 列表类结果的缓存提示（MCP 2026-07-28，SEP-2549：``ttlMs`` / ``cacheScope``）。
+#:
+#: **一律 ``private``。** ``tools/list`` 与连接说明都按令牌裁剪（只读账号看不到
+#: 写工具），同一个端点对不同令牌给的是不同的清单 —— 标 ``public`` 会让共享
+#: 缓存把甲令牌的清单发给乙。
+#:
+#: **TTL 5 分钟。** 写开关与紧急总闸都是启动期配置（改了要重启），清单在进程
+#: 生命周期内不变；客户端缓存过期前即使清单变了也无妨 —— 被关掉的写工具在
+#: 调用时照样被拒（``registry.write_enabled`` 在调用处现读）。
+#: ``resources/list`` / ``resources/read`` 是账套数据，保持 SDK 默认（立即过期）。
+LIST_CACHE_TTL_MS = 300_000
+CACHE_HINTS = {
+    method: CacheHint(ttl_ms=LIST_CACHE_TTL_MS, scope="private")
+    for method in ("tools/list", "prompts/list", "resources/templates/list", "server/discover")
+}
+
+
+class _PerRequestInstructionsServer(LowlevelServer):
+    """``instructions`` 按本次请求可见的工具现算（``initialize`` 与 ``server/discover`` 都读它）。
+
+    SDK 在每次握手/发现时读 ``server.instructions`` 现拼回执（流式 HTTP 不预存
+    ``init_options``），所以把它做成属性就能按请求裁剪，不必改 SDK 的握手流程。
+    非 HTTP 上下文（单测直调）没有请求能力，给全量版本。
+    """
+
+    @property
+    def instructions(self) -> str:
+        return render_instructions(frozenset(_hidden_write_tools()))
+
+    @instructions.setter
+    def instructions(self, value) -> None:  # SDK 构造时会赋一次，忽略即可
+        pass
+
+
 def _new_server() -> MCPServer:
     server = AcctMCPServer(
         name="cwq-accounting",
         version="2.0.0",
         instructions=INSTRUCTIONS,
+        cache_hints=CACHE_HINTS,
     )
+    server._lowlevel_server.__class__ = _PerRequestInstructionsServer
     register_tools(server)
     return server
 
@@ -273,6 +359,7 @@ def build_app(server: Optional[MCPServer] = None) -> tuple[MCPServer, object]:
 
 
 __all__ = [
-    "INSTRUCTIONS", "MCP_INNER_PATH", "MCP_PATH", "build_app",
-    "build_inner_app", "mcp_server", "register_tools", "transport_security",
+    "CACHE_HINTS", "INSTRUCTIONS", "MCP_INNER_PATH", "MCP_PATH", "build_app",
+    "build_inner_app", "mcp_server", "register_tools", "render_instructions",
+    "transport_security",
 ]
