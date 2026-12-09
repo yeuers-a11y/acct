@@ -331,7 +331,7 @@ cd backend && .venv/bin/python scripts/data_health_check.py
 | `/api/books/{book_id}/vouchers` | 凭证增删改查、记账 / 反记账、批量删除、整理、导入、拆分、期间检查 |
 | `/api/books/{book_id}/invoices` | 发票配置与规则、批次上传 / 预览 / 提交 / 作废 |
 | `/api/books/{book_id}/bank-statements` | 对账单上传 / 重新解析 / 流水行 / 制证计划与提交 / 余额核对 / 原件下载 |
-| `/api/books/{book_id}/bank-statement-rules`、`…-profiles` | 流水科目规则、格式画像 |
+| `/api/books/{book_id}/bank-statement-rules`、`…-profiles` | 流水科目规则（**按卡隔离**：每条规则绑定一张银行账户，不跨卡共享）、格式画像 |
 | `/api/books/{book_id}/ledger` | 余额表、总账、明细账、凭证余额 |
 | `/api/books/{book_id}/print` | 打印模板、凭证 / 余额表 / 总账 / 明细账 / 报表的 `.html` 与 `.xlsx`、预览 |
 | `/api/reports` | 报表模板、设计与渲染、单元格、行列增删改、复制、模板导入 |

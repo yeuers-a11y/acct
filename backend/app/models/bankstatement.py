@@ -326,16 +326,40 @@ class BankStatementRule(Base, TimestampMixin):
     粒度是**一条流水**。两者的关键词空间、冲突处理（这里优先级 + 关键词
     长度）、以及失效时机都不一样 —— 混在一张表里，最后一定会长出
     「这个字段在发票规则里是什么意思」这种没法回答的问题。
+
+    **规则属于哪一张卡（2026-12-09）**：一条规则只对**它绑定的那张银行
+    账户**生效，不再全账套共享。
+
+    **为什么必须限到卡**：同一个账套里挂着好几张卡时，「手续费」「利息」
+    这类关键词在不同卡上的含义并不一样 —— 一张卡的手续费记「银行手续费
+    支出」，另一张卡可能只是同行转账。规则账套级共享时，A 卡的规则会命中
+    B 卡的流水，于是 B 卡的流水被记到一个**看着像对的**科目上 —— 错得
+    连痕迹都看不出来。
+
+    **按科目编码存，不存 ``subject_id``**：科目表每个年度各有一份（2026 的
+    100201 与 2027 的 100201 是两行不同的记录），跨年 id 不是一回事，
+    而「这张规则管哪张卡」跨年也得认得出。对账单那边也是这么存的
+    （``BankStatement.account_subject_code``）。
     """
 
     __tablename__ = "bank_statement_rule"
     __table_args__ = (
         Index("ix_bank_statement_rule_book_active", "book_id", "active", "priority"),
-        UniqueConstraint("book_id", "match_field", "keyword", name="uq_bank_statement_rule_keyword"),
+        # **唯一键带上卡**：同一张卡里「摘要含手续费 → 某科目」只能有一条，
+        # 但**另一张卡可以有自己的「手续费」规则** —— 两张卡各记各的。
+        UniqueConstraint("book_id", "account_subject_code", "match_field", "keyword",
+                         name="uq_bank_statement_rule_keyword"),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     book_id: Mapped[int] = mapped_column(ForeignKey("book.id", ondelete="CASCADE"), nullable=False)
+    #: 这条规则管哪张卡（银行账户的**科目编码**，如 ``100201``）。
+    #:
+    #: **空串 = 还没指定卡**：迁移前的老规则在多卡账套里会落到这里
+    #: （迁移 0079）。它们**不参与匹配** —— 让一条说不清管哪张卡的规则
+    #: 继续对所有卡生效，就是把「全局共享」这个毛病留着。
+    account_subject_code: Mapped[str] = mapped_column(
+        String(32), default="", nullable=False)
     # SUMMARY / PURPOSE / CP_NAME —— 拿哪一列去匹配关键词。
     match_field: Mapped[str] = mapped_column(String(16), default="SUMMARY", nullable=False)
     keyword: Mapped[str] = mapped_column(String(128), nullable=False)

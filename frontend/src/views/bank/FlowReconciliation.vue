@@ -402,10 +402,26 @@
               <span class="muted">
                 按摘要 / 用途 / 对方户名里的关键词定对方科目；
                 优先级大的赢，同级取更长的关键词。
+                每条规则只对它所属的那张卡生效。
               </span>
             </div>
           </template>
           <el-form :inline="true" :model="ruleForm" class="flow-rule-form">
+            <el-form-item label="卡">
+              <el-select
+                v-model="ruleForm.account_subject_code"
+                filterable clearable :persistent="false"
+                placeholder="这条规则管哪张卡"
+                style="width: 200px"
+              >
+                <el-option
+                  v-for="s in leafCashSubjects"
+                  :key="s.code"
+                  :label="subjectLabel(s)"
+                  :value="s.code"
+                />
+              </el-select>
+            </el-form-item>
             <el-form-item label="匹配列">
               <el-select v-model="ruleForm.match_field" style="width: 120px">
                 <el-option label="摘要" value="SUMMARY" />
@@ -480,7 +496,34 @@
             </div>
           </div>
 
+          <div class="flow-rule-filter">
+            <span class="muted">只看这张卡：</span>
+            <el-select
+              v-model="ruleFilterAccount"
+              filterable clearable :persistent="false"
+              placeholder="全部卡"
+              style="width: 220px"
+            >
+              <el-option
+                v-for="s in leafCashSubjects"
+                :key="s.code"
+                :label="subjectLabel(s)"
+                :value="s.code"
+              />
+            </el-select>
+            <span class="muted small">
+              规则只对它所属的那张卡生效 —— 别的卡的流水不会被它命中。
+            </span>
+          </div>
           <el-table :data="rules" empty-text="还没有规则 —— 没有规则的流水会标成「待确认」">
+            <el-table-column label="卡" width="180">
+              <template #default="{ row }">
+                <span v-if="row.account_subject_code">
+                  {{ row.account_subject_code }} {{ row.account_subject_name }}
+                </span>
+                <el-tag v-else type="warning" size="small">未指定账户（不生效）</el-tag>
+              </template>
+            </el-table-column>
             <el-table-column label="匹配列" width="110">
               <template #default="{ row }">{{ row.match_label }}</template>
             </el-table-column>
@@ -1140,6 +1183,9 @@ const fundIssues = ref({ accounts: [], total: 0, broken_total: 0 })
 const fundIssuesOpen = ref(true)
 const highlightRowId = ref(null)
 const rules = ref([])
+
+/** 账套下的**全部**规则（不受「只看这张卡」影响）。 */
+const allRules = ref([])
 const profiles = ref([])
 const rows = ref([])
 const plan = ref(null)
@@ -1371,8 +1417,23 @@ const exportDialog = reactive({
   exporting: false,
 })
 const ruleForm = reactive({
-  match_field: 'SUMMARY', keyword: '', subject_id: null, priority: 0, active: true,
-  summary_template: '',
+  account_subject_code: '', match_field: 'SUMMARY', keyword: '',
+  subject_id: null, priority: 0, active: true, summary_template: '',
+})
+
+/** 表格上「只看这张卡」的筛选。空 = 全部卡都看。 */
+const ruleFilterAccount = ref('')
+
+/** 按「只看这张卡」筛一遍 —— 表格摆的是它。 */
+function applyRuleFilter() {
+  const list = allRules.value || []
+  rules.value = ruleFilterAccount.value
+    ? list.filter((r) => r.account_subject_code === ruleFilterAccount.value)
+    : list
+}
+
+watch(ruleFilterAccount, () => {
+  applyRuleFilter()
 })
 
 /**
@@ -1390,6 +1451,7 @@ const editingRuleKeyword = ref('')
 
 /** 表单清空成「新增」的样子。 */
 function resetRuleForm() {
+  ruleForm.account_subject_code = ''
   ruleForm.match_field = 'SUMMARY'
   ruleForm.keyword = ''
   ruleForm.subject_id = null
@@ -1407,6 +1469,7 @@ function resetRuleForm() {
 function startEditRule(row) {
   editingRuleId.value = row.id
   editingRuleKeyword.value = row.keyword
+  ruleForm.account_subject_code = row.account_subject_code || ''
   ruleForm.match_field = row.match_field
   ruleForm.keyword = row.keyword
   ruleForm.subject_id = row.subject_id
@@ -1646,7 +1709,8 @@ async function loadAll() {
     statements.value = (list || []).filter((s) => s.source !== 'shared_card')
     sharedStatements.value = (list || []).filter((s) => s.source === 'shared_card')
     subjects.value = flat || []
-    rules.value = ruleList || []
+    allRules.value = ruleList || []
+    applyRuleFilter()
     profiles.value = profileList || []
     fundIssues.value = issueData || { accounts: [], total: 0, broken_total: 0 }
     if (current.value) {
@@ -2270,6 +2334,10 @@ async function doCommit() {
 }
 
 async function saveRule() {
+  if (!ruleForm.account_subject_code) {
+    ElMessage.warning('先选这张卡 —— 规则只对它管的那张卡生效')
+    return
+  }
   if (!ruleForm.keyword || !ruleForm.subject_id) {
     ElMessage.warning('关键词与对方科目都要填')
     return
@@ -2285,6 +2353,7 @@ async function saveRule() {
   // **只发表单上有的字段**：``active`` 不在表单里（表格只显示它），
   // 发了就会把一条被停用的规则**偷偷改回启用**。
   const payload = {
+    account_subject_code: ruleForm.account_subject_code,
     match_field: ruleForm.match_field,
     keyword: ruleForm.keyword,
     subject_id: ruleForm.subject_id,

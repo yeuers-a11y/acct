@@ -6828,6 +6828,11 @@ settlement_source = MANUAL   人工指定
   **两页（流水明细页与存疑凭证页）用的是同一把尺子**。
 - **对方科目**：`bank_statement_rule` 命中即填（priority 大者优先，同级取更长
   关键词）；未命中 → `plan_status=PENDING`，页面逐行指定后置 `MANUAL`。
+  **规则只对它所属的那张卡生效**（2026-12-09，迁移 `0079`）：规则表多一列
+  `account_subject_code`（银行账户的**科目编码**，跨年认得出），匹配时只取
+  这张卡的规则 —— 同一本账里的几张卡各有各的「手续费」，A 卡的规则不再
+  命中 B 卡的流水。**没指定卡的旧规则不参与匹配**（迁移把它们自动归到
+  「该账套唯一的那张卡」，多卡的留在空值上等用户指派）。
   **同一个科目可以在同一行里出现多次**（2026-10-29 用户批注）——
   摘要是挂在「这一条对方科目」上的，同一个科目拆成两条、各写各的摘要
   本来就是这套设计的用法；原来的 `UNIQUE (row_id, subject_id)` 与
@@ -6981,7 +6986,7 @@ settlement_source = MANUAL   人工指定
 | `bank_statement` | 一份对账单（原件、账户、期间、期末余额、诊断） | `(book_id, account_subject_id, period_start, period_end)` **唯一** |
 | `bank_statement_row` | 一条条流水（方向、金额、状态、对方科目状态） | `(book_id, direction, amount, tx_date)`、`(book_id, status)` |
 | `bank_statement_row_subject` | 一行流水的**对方科目（可能不止一个）**：科目 + 金额 + 这一条自己的凭证摘要 | `(row_id, sort_no)`，`(row_id, subject_id)` 唯一 |
-| `bank_statement_rule` | 流水关键词 → 对方科目（+ 规则级摘要模板） | `(book_id, active, priority)` |
+| `bank_statement_rule` | 流水关键词 → 对方科目（+ 规则级摘要模板）；**规则属于一张卡**（`account_subject_code` = 银行账户的科目编码） | `(book_id, active, priority)`；`(book_id, account_subject_code, match_field, keyword)` 唯一 |
 | `bank_statement_profile` | 记住一种格式的列映射 | `(book_id, fingerprint)` 唯一 |
 | `bank_statement_config` | 账套级流水配置（**账套级摘要模板已下线**，这张表现在没人读了） | `(book_id)` 唯一 |
 

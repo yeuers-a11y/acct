@@ -483,8 +483,13 @@ class BankStatementReparseIn(BaseModel):
 
 
 class BankStatementRuleIn(BaseModel):
-    """流水科目规则：某列里的关键词 → 对方科目。"""
+    """流水科目规则：某列里的关键词 → 对方科目。
 
+    **规则属于一张卡**（2026-12-09）：``account_subject_code`` 是这张卡
+    （银行账户）的**科目编码**，必填 —— 规则不再全账套共享。
+    """
+
+    account_subject_code: str = Field(min_length=1, max_length=32)
     match_field: Literal["SUMMARY", "PURPOSE", "CP_NAME"] = "SUMMARY"
     keyword: str = Field(min_length=1, max_length=128)
     subject_id: int
@@ -495,6 +500,8 @@ class BankStatementRuleIn(BaseModel):
 
 
 class BankStatementRulePatch(BaseModel):
+    #: 改这条规则管哪张卡。**改完要查重**（同一张卡里关键词不能重复）。
+    account_subject_code: Optional[str] = Field(default=None, min_length=1, max_length=32)
     match_field: Optional[Literal["SUMMARY", "PURPOSE", "CP_NAME"]] = None
     keyword: Optional[str] = Field(default=None, min_length=1, max_length=128)
     subject_id: Optional[int] = None
