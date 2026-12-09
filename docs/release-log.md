@@ -12,6 +12,57 @@
 
 ---
 
+## 2026-12-08 · 本地（壳 exe 产物在哪 + 用 shell.json 把壳标记补上）`f722dae`
+
+**这轮没改代码**，记的是上一趟发布（`f722dae`）之后剩下的那件事：
+**「最新的壳 exe 在哪」**，以及手头这份 exe 怎么才能跑出壳模式。
+
+**最新的壳 exe 在 GitHub Actions 产物里 —— 仓库里没有，本机也没有**：
+
+- `tools/desktop-shell/` 只有源码，仓库里**没有**构建好的 exe，本机（macOS）也没有；
+- GitHub Actions 产物共 347 份，`cwq-desktop-shell-exe` 最新一份是
+  **2026-12-06 03:48**（artifact `15968686814` / run `47605000214` / 提交
+  `dc781753`，8.2 MB，sha256 `8ccc8450a4f64c34d0d16d49d129c8eeb3adc8053301626c86a21ac1463a9573`，
+  有效期到 2027-01-05）；安装包产物 `cwq-desktop-shell-installer` **一份都没有**；
+- 12-06 之后**没有任何新产物** —— 因为自 2026-12-06 04:12Z 起，仓库的 workflow
+  **54 次运行全红、没有一次成功**。
+
+**但那份 exe 不带本轮新增的壳标记**：把它当 PyInstaller 包拆开，内嵌 `launcher`
+代码对象里 `CWQ-Shell` / `--user-agent` 命中数 **0**，`browser_args` / `shell.json`
+命中 **1 / 3** —— 也就是它**认 `shell.json`、会把 `browser_args` 原样转交浏览器，
+但不会自己加 `--user-agent`**。单用它，壳模式判不出来，归档账套照旧看不见。
+
+**可用解法：旧 exe + 一份 shell.json（放同一目录）**：`browser_args` 里用
+`--user-agent=<Chrome 131 的 UA> CWQ-Shell/1.0` 把标记从外面补上。用**构建该 exe
+的同一份源码**（`dc781753`）跑 `build_app_args`，最终 argv 里 `--user-agent=`
+**只有 1 个**、标记在（不会出现两个同名参数互相覆盖）。服务端那边
+（`backend/app/core/shellmode.py` 的 `SHELL_UA_MARKER = "CWQ-Shell/1.0"`）已在生产
+`f722dae2fe47` 上就位（只读探针确认）。
+
+**新壳把这份配置当底、标记照旧追在后面**（`shell_user_agent(extra)`）—— 等 CI 能跑
+了重建出新壳，这份 `shell.json` 留着也不冲突，可以直接删。
+
+### 闸门
+
+| 闸门 | 结果 | 说明 |
+| --- | --- | --- |
+| 产物拆解 + 同版本源码算 argv | **通过** | `browser_args` / `shell.json` 命中 1 / 3、`CWQ-Shell` / `--user-agent` 命中 0 / 0；最终 argv 只有一个 `--user-agent=`，带标记 |
+| 打包（exe + 配置 + 说明） | **通过** | `dist-artifacts/shell-exe/cwq-shell-20261208.zip`，8.0 MB，三个文件，无 AppleDouble 残留 |
+| **真 Windows 上双击 `CWQ.exe`** | **没跑** | 本机是 macOS，PE 跑不了 —— 这一条**未验证** |
+| **GitHub Actions 重建** | **没跑** | 最近 30 次运行全红：job 在 2~3 秒内失败、`runner_name` 为空、`steps` 为空 —— **根本没分到 runner**。私有仓库 Actions 分钟/付费额度是最常见的原因，但账单接口当前 token 没有 `user` scope，读不到具体账单，**这一条是推断、不是已证事实** |
+| 后端 / 前端 / 壳的测试与构建 | **没跑** | 本轮**没有代码改动**，不重复跑 |
+
+### 已知问题 / 待办
+
+- **CI 跑不起来**：私有仓库 `Xinslive/diy` 的 Actions 自 2026-12-06 04:12Z 起就没再拿到过
+  runner（此后 54 次运行全红，job 2~3 秒内就挂、`runner_name` 为空）。要出「自带动标记」的正式 exe，得先修好额度，或在自己的 Windows
+  上跑 `tools/desktop-shell/build_windows.ps1` 打包。
+- **`master` 还没推远端**：`f722dae`、`3fbdf88` 留在本地（`origin/master` 在
+  `e162933`）。推上去会自动触发 Desktop Shell workflow（`tools/desktop-shell/**`
+  在 paths 过滤里）—— CI 一旦能跑就能出新包。
+- **shell.json 是「注入」不是「自足」**：换机器、重装 exe、删文件时别把它弄丢；
+  少了它壳模式会**静默失效**（界面看着正常，只是归档账套不出现）。
+
 ## 2026-12-08 · 生产（账套归档改全局：内置「内部账套分组」+ 壳模式才看得见）`f722dae`
 
 **上的是什么**：本轮发布 `f722dae2fe47`（commit
