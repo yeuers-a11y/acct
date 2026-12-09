@@ -12,6 +12,125 @@
 
 ---
 
+## 2026-12-09 · 生产（功能文档页 + 流水规则按卡隔离 + 解析器修两份真对账单）`ee41ffe`
+
+**这趟把生产从 `4293acca4352` 推进到 `ee41ffe10f78`**，一次性上了**三条**之前只跑过本地闸门的线：
+
+- `dcf3401` `feat(文档): 功能文档页 + 侧栏底部入口 + 配套示例数据与截图` ——
+  新增 `/docs` 页面（16 章说明书 + 25 张示例截图，侧栏最底部入口）；配套
+  `backend/scripts/seed_doc_demo.py`（造一本虚拟的《明远商贸》2026 年账当截图素材）与
+  `backend/scripts/doc_session_token.py`（给截图脚本签令牌）。
+- `59c72db` `fix(流水对账): 认得出招商的 TSV 导出与平安末尾汇总块` —— 分隔符嗅探改成
+  「一致行占比 + 段数」判据（TSV 认得出来，逗号 CSV 不变）；末尾汇总块改归**页脚**；
+  文件自报的合计抽出来当自检基准；期间改为**文件自报优先**。
+- `fd2434d` `feat(流水): 科目规则按卡隔离，不再全账套共享` —— `bank_statement_rule` 多一列
+  `account_subject_code`（卡），唯一键改成（账套 + **卡** + 匹配列 + 关键词）；匹配一律只取
+  **该行所属那张卡**的规则；**迁移 `0079`**。
+
+**两条线是分叉后合进来的。** `fd2434d` 原先在另一个 Codex worktree
+（`~/.codex/worktrees/1b31/`）上基于 `1e6458f` 做的一趟，没在 master 上，也从没上过生产。
+本次用 `merge --no-ff` 合入（`ee41ffe`），**两边改的文件不重叠**，只有 `docs/release-log.md`
+冲突（两条流水都插在最前），已按「`fd2434d` 更晚、排前面」手工重组。
+
+**本地开发库同步升级**：`0078_mcp_rate_bucket` → `0079_bank_statement_rule_account`（head）。
+升级前备份到 `data/backups/cwq-local-before-0079-20261209-034733.dump`（9.1 MB）。幂等复跑结构不变。
+本地回填结果核对过：`book=32`（单卡）4 条规则自动归到 `100201`；`book=7`（1 条）与
+`book=11`（6 条）是多卡，留在空值上不参与匹配 —— 与迁移设计一致。
+
+**跑了哪些闸门**：
+
+| 闸门 | 结果 |
+| --- | --- |
+| 后端全量 `backend/tests/`（`PLUGIN_ENABLED=false MCP_REPORT_WRITES_ENABLED=false`，`-o addopts="" -n 2 -p no:randomly`，真 PostgreSQL） | **5148 passed / 26 skipped / 0 failed**（401 秒，合并后重跑） |
+| 前端 `node --test tests/*.test.mjs` | **354 passed / 0 failed**（含新增 `feature_docs.test.mjs`） |
+| 前端构建 `pnpm install --frozen-lockfile && VITE_BASE=https://cdn.xins.live/ pnpm run build` | 成功（179 文件，brotli 2660 KB → 779 KB；`FeatureDocsView` 155.91 kB） |
+| 文档闸门 `archdoc-regroup / archdoc-toc / archdoc-refs` + `archdoc-refs.test.mjs` | 44 章、464 标题；段号契约 7 passed |
+| `tools/check-doc-orphans.py` / `tools/check-workflow-pins.py` / `tools/check-forbidden.py` | 通过（23 份文档有引用 / 20 处 action 全 pin 到 SHA / 25 个文件） |
+| 部署脚本 `bash deploy/tests/test_deploy.sh` | **365 passed / 0 failed** |
+| `tools/check-artifact-clean.py` | 通过（460 / 52 / 393 个成员，manifest 与校验和自洽） |
+| 本地开发库迁移 | `0078 → 0079 (head)`，幂等复跑结构不变，回填结果已核对 |
+
+**没跑的闸门（不等于过了）**：
+
+- **docker 构建闸门**：长期未跑（本机装不了离线依赖），这次也没跑。
+- **生产页面浏览器手点**：没做 —— 自动模式登录分类器挡着。生产核验只到 HTTP 层。
+- **生产库逐字节响应体契约审计**：没做，只有测试库证据。
+- **多卡账套的真实迁移演练**：本地只造了单卡与双卡的合成数据，没拿生产上「一个账套挂多张卡」
+  的样本演练过 0079 的回填与指派流程（生产是**发布前**只读探针查出来的，不是演练过的）。
+
+**投放与发布**：
+
+| 时刻（生产机 CST） | 动作 |
+| --- | --- |
+| 19:47 | 产物 `release-ee41ffe10f78`（3 个 tarball + `manifest.txt` + `SHA256SUMS`）投放 `/root/cwq-release-ee41ffe10f78/artifact/`，`sha256sum --check` 全过 |
+| 19:47:58 | 解包 `cwq-deploy-ee41ffe10f78.tar.gz` 到 `/root/deploy-stage-ee41ffe10f78/` |
+| 19:48:09 | 4/7 备份数据库 → `database-before-migration.sql`（271958 行） |
+| 19:48:11 | 迁移 `0078_mcp_rate_bucket → 0079_bank_statement_rule_account`，schema 就绪（head） |
+| 19:48:1x | 上传静态资源到 OSS（**新传 106 个 / 跳过 76 个已存在**），边缘校正 182 个带 ACAO、0 个异常 |
+| 19:48:39 | 前端产物切到 `ee41ffe10f78`（`dist -> releases/dist-ee41ffe10f78-20261209-194758`） |
+| 19:48:44 | 6/7 重启服务，`/api/health` 应答，前端在服务且跑的就是这一版 |
+| 19:48:47 | 7/7 发布后体检全过；**✅ 发布完成（`ee41ffe10f78`）**，退出码 0 |
+
+**发布后核验**：
+
+- `systemctl is-active cwq-api` → `active`；`/api/health` → `{"ok":true,"service":"cwq-accounting","env":"prod"}`
+- 源站 `runtime-config.js` → `version":"ee41ffe10f78"`；`https://acct.xins.live/` → 200，引用新入口 chunk
+- 入口 chunk `index-D1PwuRyB.js` 的**本地 / 源站 / CDN** 三方 sha256 一致（`7455dd86…41d47ce7`）
+- 文档截图在 CDN 上可取（`/docs/01-账套管理.png` 200 / 95608 B，`/docs/16-流水对账.png` 200 / 128986 B）
+- 本次改动的 **6 个后端文件**（`backend/app` + `backend/migrations`）在生产机上的 sha256
+  与本地 HEAD **逐字节相同**
+- 生产机 `alembic current` → `0079_bank_statement_rule_account (head)`；
+  唯一键已改成 `uq_bank_statement_rule_keyword (book_id, account_subject_code, match_field, keyword)`，
+  新索引 `ix_bank_statement_rule_book_account` 在位
+- 生产库回填结果核对过（**发布前只读探针 + 发布后复核，两次一致**）：
+  `book=32`（单卡）4 条规则归到 `100201`；`book=7`(1) / `11`(6) / `30`(1) / `31`(3) 共 **11 条留空**
+- **`source='RULE'` 的 398 行科目仍在**（迁移没有自动摘掉已匹配上的科目）
+- `POST /api/mcp`（未带凭据）→ **401**
+- 发布后 15 分钟内 `cwq-api` 日志中 error / traceback / exception **0 行**
+
+**生产上看得见的行为变化（要盯）**：
+
+1. **11 条流水科目规则变成「未指定账户（不生效）」**。生产上 5 个有规则的账套里，
+   `book=32` 只有一张卡（`100201`），4 条规则自动归位，**这一账套看不到任何变化**；
+   其余 4 个账套都是多卡（`book=7` 两张、`book=11` 两张、`book=30` 七张、`book=31` 两张），
+   按迁移设计老规则留在空值、**不再参与匹配** —— 这正是这次要改掉的「A 卡的规则命中 B 卡的流水」。
+2. **已挂上的 398 行科目不会自动掉**，但用户一旦点「重新解析」或「全量重算」，
+   这 398 行里靠这 11 条规则匹配出来的部分会退回「待确认」，需要逐条指派卡。
+   **这 398 行分布在 `book=7` / `11` / `30` / `31`，上线后建议先别点重算。**
+
+**留下的已知问题**：
+
+1. **`doc_session_token.py` 的「只对本机库签发」那道闸在生产上形同虚设** ——
+   它只判断 `DATABASE_URL` 的 host 是不是 `localhost` / `127.0.0.1`，而**生产的库就在生产机本地**
+   （`127.0.0.1:5432`）。也就是说**在生产机上跑这个脚本，能签出任意用户（含管理员）的访问令牌，
+   绕过登录的邮箱二次验证**。它已被打进后端产物（`backend/scripts/` 随包上生产机）。
+   利用它需要先在生产机上拿到执行权限 —— 那时对方本来就能改文件、重启服务 ——
+   但「拿到低权限 shell 就能提权到管理员」这条路径是这次新出现的，值得收紧
+   （改成检查 `APP_ENV` / 生产环境显式拒绝，或干脆从生产产物里排除这两个脚本）。
+2. **`seed_doc_demo.py` 没有任何「本机 / 生产」闸** —— 在生产机上跑它会往生产库里写一本
+   《明远商贸》示例账套（178 张凭证）。脚本本身只碰自己造的那本账，不破坏真实数据，
+   但那本假账会出现在账套列表里。
+3. **`fd2434d` 自带的已知问题**（原文照搬）：规则绑的是**科目编码**，而科目编码是可改的 ——
+   用户改了账户科目的码，那张卡的规则就「认不出来了」（对账单那条线有回落逻辑，规则这边还没做）；
+   规则只按编码跨年，跨年后对方科目仍指旧年度的科目 id（既有设计，这次没动）；
+   「卡」= 1002 银行存款下的明细账户（沿用流水对账这条线的既有口径）。
+4. **`fd2434d` 自带的已知问题**：多卡账套的老规则没拿真实样本演练过指派流程，
+   生产上首用要用户自己在界面上逐条指派。
+5. **`59c72db` 自带的已知问题**：期间口径从「行内日期」改成「文件自报优先」，改了用户看得见的字段；
+   招商那份 TSV 摘要里带真人姓名（夹具里整列换成了假摘要，真实文件本身没动 —— 生产上传的仍是原文件，
+   那属于用户自己的数据）。
+6. **CDN 上那两个陈旧文件还在**：`cdn.xins.live/runtime-config.js` 与 `cdn.xins.live/index.html`
+   仍是 2026-11-23 的旧版（`version` 显示 `a7c686871e32`）。原因是 `deploy/deploy.sh` 调
+   `publish_assets.py` 时**没带 `--include-html`**，这两个不带内容哈希的键从未被覆盖。
+   **当前不影响线上**（页面从源站取 `runtime-config.js`，入口 JS/CSS 走 CDN 且带内容哈希，已验新）。
+7. **文档截图的 CDN 键不带内容哈希**（`/docs/01-账套管理.png` 这种固定名），而 `publish_assets.py`
+   对非 `index.html` / `runtime-config.js` 的键是「已存在就跳过」——
+   **将来替换同名截图不会生效**（这跟第 6 条是同一个病根）。要治就改 `deploy.sh` 加 `--include-html`
+   并给截图改名带哈希。
+8. **OSS 上的存量 `.avif` 孤儿对象未清**（历史遗留，`dc4f384` 切换格式后旧 URL 全失效，实测 404）。
+9. **两个 MCP 缓存**（`_TOKEN_CURRENT_CACHE` / `_READONLY_FLAG_CACHE`）清理是惰性的，条目数常驻 16~128；
+   不是泄漏，但常驻内存与阈值同量级。要改实现需另起一趟。
+
 ## 2026-12-09 · 本地（流水科目规则按卡隔离）`fd2434d`
 
 **这趟修了一个「规则管错了卡」的毛病**：流水科目规则原来挂在**账套**上 ——
