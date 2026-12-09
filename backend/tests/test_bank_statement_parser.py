@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import pathlib
+import datetime
 from decimal import Decimal
 
 import pytest
@@ -1074,3 +1075,108 @@ def test_多页之间不按y混排(monkeypatch):
 
     assert grid is not None
     assert [row[1] for row in grid.rows[1:]] == ["261109", "261110"]
+
+
+# ----------------------------------------------------------------------
+# 11 月这两份新样例：招商的 TSV 与平安的末尾汇总块
+# ----------------------------------------------------------------------
+
+def test_TSV分隔的文件认得出制表符():
+    """招商 11 月那份是**制表符分隔**（还带 GBK 编码）。
+
+    段数不一致的行（注释头、页尾合计）不能把真分隔符否掉 —— 旧判据
+    要求「段数一致」才认，注释头跟数据行段数一比就出局，整份文件连
+    表头都认不出来（报「没能认出表头」）。
+    """
+    text = (
+        "# 招商银行交易记录\t\t\t\t\t\t\n"
+        "# 账    号: [一卡通:6214********7761   招商银行]\t\t\t\t\t\t\n"
+        "\t\t\t\t\t\t\n"
+        "交易日期\t交易时间\t收入\t支出\t余额\t交易类型\t交易备注\n"
+        "\t20261126\t\t23:35:12\t10000\t\t169831.11\t网联付款交易\t\t摘要\n"
+        "\t20261124\t\t19:08:59\t8400\t\t159831.11\t汇入汇款\t\t摘要\n"
+        "\t\t\t\t\t\t\n"
+        "# 收入合计: 2 笔，共 18400.00 元\t\t\t\t\t\t\n"
+    )
+    assert formats.sniff_delimiter(text) == "\t"
+
+
+def test_逗号分隔的仍然是逗号():
+    """别把 TSV 支持做成「一律选制表符」—— 原来那份逗号 CSV 得照旧。"""
+    text = (
+        '"# 招商银行交易记录"\r\n'
+        '"交易日期","交易时间","收入","支出","余额"\r\n'
+        '"20260928","","872100.00","","42319711.00"\r\n'
+    )
+    assert formats.sniff_delimiter(text) == ","
+
+
+def test_招商那份新样例解析得出来():
+    """``cmb_tsv.xlsx``：制表符分隔 + GBK + 引号里带制表符。"""
+    parsed = _parse("cmb_tsv.xlsx")
+
+    assert parsed.container == "CSV"
+    assert len(parsed.rows) == 9
+    assert parsed.header_row == 7
+    # 期间取**文件自报**的（11-01 ~ 11-30），不是行里最早的那天
+    assert parsed.meta.period_start == datetime.date(2026, 11, 1)
+    assert parsed.meta.period_end == datetime.date(2026, 11, 30)
+    # 账号：文件写的是「一卡通:6214********7761」，号前面带业务名
+    assert parsed.meta.account_no == "6214********7761"
+    assert parsed.meta.currency == "人民币"
+    # 文件自报「收入合计 9 笔」—— 自检要拿它当基准
+    # （金额在夹具里被 ×100 脱敏过，所以这里是 14398400.00）
+    assert parsed.meta.declared_income_count == 9
+    assert parsed.meta.declared_income_total == Decimal("14398400.00")
+    assert parsed.meta.declared_expense_count == 0
+    # 解析出的合计与文件自报的**一致** → 自检不该报任何一条
+    assert parsed.income_total == parsed.meta.declared_income_total
+    assert parsed.diagnosis == []
+
+
+def test_平安那份新样例的末尾汇总块归页脚():
+    """``pingan_xlsx.xlsx``：末尾几行是透视汇总，不是流水。"""
+    parsed = _parse("pingan_xlsx.xlsx")
+
+    assert len(parsed.rows) == 11
+    # 汇总块里的「收入 88756.07」是**文件自报的合计**（自检的基准）
+    # （金额在夹具里被 ×100 脱敏过）
+    assert parsed.meta.declared_income_total == Decimal("8875607.00")
+    assert parsed.income_total == parsed.meta.declared_income_total
+    # 期间取文件自报的 11-01 ~ 11-30（行里最早的一笔是 11-05）
+    assert parsed.meta.period_start == datetime.date(2026, 11, 1)
+    assert parsed.meta.period_end == datetime.date(2026, 11, 30)
+    # 末尾那几行归页脚，要**说出来**（不能静悄悄地吞掉）
+    assert any("已归入页脚" in note for note in parsed.diagnosis)
+
+
+def test_期间自报优先_自报缺失才用行内日期():
+    """自报期间是文件声明的账期；行内日期只是「这个月有流水的日子」。"""
+    meta = semantics.extract_meta(
+        ["起始日期: [20261101]   终止日期: [20261130]"],
+        [_row_on(datetime.date(2026, 11, 5)), _row_on(datetime.date(2026, 11, 26))])
+    assert meta.period_start == datetime.date(2026, 11, 1)
+    assert meta.period_end == datetime.date(2026, 11, 30)
+
+    # 自报缺失（或写得含糊，解析不出来）→ 用行内日期兜底
+    meta = semantics.extract_meta(
+        ["起始日期: [2026-11]"],
+        [_row_on(datetime.date(2026, 11, 5)), _row_on(datetime.date(2026, 11, 26))])
+    assert meta.period_start == datetime.date(2026, 11, 5)
+    assert meta.period_end == datetime.date(2026, 11, 26)
+
+
+def test_账号前面带业务名也挑得出号码():
+    meta = semantics.extract_meta(
+        ["# 账    号: [一卡通:6214********7761   招商银行]"], [])
+    assert meta.account_no == "6214********7761"
+
+
+def test_币种后面带方括号不把方括号抓出来():
+    meta = semantics.extract_meta(["# 币    种: [                         人民币]"], [])
+    assert meta.currency == "人民币"
+
+
+def _row_on(when) -> semantics.StatementRow:
+    return semantics.StatementRow(seq=1, tx_date=when, direction="IN",
+                                  amount=Decimal("1.00"))

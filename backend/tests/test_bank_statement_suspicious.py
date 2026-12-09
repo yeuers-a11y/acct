@@ -29,6 +29,7 @@ from app.models import Subject
 FIXTURES = pathlib.Path(__file__).resolve().parent / "fixtures" / "statements"
 
 #: 夹具对账单（cmb_csv.xlsx）的期间与流水行：
+#: 文件**自报**的期间是 2026-09-01 ~ 2026-09-30；流水行落在
 #: 2026-09-12 ~ 2026-09-28，5 行，**全是收入**。
 #:   seq1 2026-09-28  872100.00
 #:   seq2 2026-09-28  1000000.00
@@ -142,8 +143,8 @@ def test_清单里带对账单与账户的来龙去脉(client, auth, db, book, c
     assert group["account_subject_id"] == cash.id
     assert group["account_code"] == "100201"
     assert group["account_name"] == "基本户"
-    assert group["period_start"] == "2026-09-12"
-    assert group["period_end"] == "2026-09-28"
+    assert group["period_start"] == "2026-09-01"
+    assert group["period_end"] == "2026-09-30"
     assert group["row_count"] == 5
 
 

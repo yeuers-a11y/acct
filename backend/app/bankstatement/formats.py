@@ -100,17 +100,28 @@ def sniff_delimiter(text: str) -> str:
     """猜文本表格的分隔符。
 
     判据不是「哪种分隔符出现得多」——一张表里逗号可能只出现在某个字段
-    内部。真正的判据是**一致性**：同一份文件里每一行被同一种分隔符切成
-    **同样多**的段，这个分隔符才可能是真的。
+    内部。真正的判据是**一致性**：同一份文件里有**足够多**的行被同一种
+    分隔符切成**同样多**的段，这个分隔符才可能是真的。
 
     逐个候选试一遍：取前若干行分别按它切，段数一致且大于 1 才算通过；
-    通过的候选里选「平均段数最多」的（同样的段数时，逗号优先）。
+    通过的候选里选「一致行占的比例最高」的，其次段数最多的（同样的
+    段数时，逗号优先）。
+
+    **为什么不能要求「段数完全一致」**：网银导出的对账单里，注释头
+    （``# 账    号: [...]``）、空行、页尾的合计行，段数天然跟数据行
+    不一样 —— 要求完全一致就会把**真的**分隔符判成不是。招商那份
+    （``玲招商11月.xlsx``，制表符分隔、GBK 编码）就是这样：数据行的
+    段数与注释行不一致，段数众数跟次众数还打平，于是旧判据在平手时
+    挑错了分隔符，整份文件连表头都认不出来。
+
+    **为什么「众数」要按出现次数取**：段数相同的行越多，这个分隔符
+    越像真的；平手时（众数与次众数一样多）由候选顺序兜底（逗号优先）。
     """
     lines = [line for line in text.splitlines() if line.strip()][:30]
     if not lines:
         return ","
     best = ","
-    best_score = 0.0
+    best_key = (0.0, 0.0, 0.0)
     for index, delimiter in enumerate(_DELIMITERS):
         widths = []
         for line in lines:
@@ -119,15 +130,17 @@ def sniff_delimiter(text: str) -> str:
                 widths.append(width)
         if not widths:
             continue
-        if len(set(widths)) != 1:
-            # 段数不一致 → 不是它。允许少数几行例外（文件尾部的汇总行
-            # 常常少几个字段），只要**多数**行一致就算过。
-            common = max(set(widths), key=widths.count)
-            if widths.count(common) * 2 <= len(widths):
-                continue
-            widths = [common]
-        score = float(widths[0]) - index * 0.01
-        if score > best_score:
-            best_score = score
+        # **众数段数**：被切成同样多段的那几行。
+        mode = max(set(widths), key=widths.count)
+        count = widths.count(mode)
+        # 一致行要占**一半以上**才算通过（正好一半也算：招商那份
+        # ``玲招商11月.xlsx`` 恰好是一半 —— 注释头与数据行的段数各占
+        # 一半，谁也不占多数）。
+        if len(widths) > 2 and count * 2 < len(widths):
+            continue
+        # 评分三档：一致行占比 → 段数 → 候选顺序（逗号优先于制表符）。
+        key = (count / len(widths), float(mode), float(-index))
+        if key > best_key:
+            best_key = key
             best = delimiter
     return best

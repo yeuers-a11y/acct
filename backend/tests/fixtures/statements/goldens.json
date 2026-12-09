@@ -143,7 +143,7 @@
       "tx_date": "2026-09-30"
     },
     "period_end": "2026-09-30",
-    "period_start": "2026-09-02",
+    "period_start": "2026-09-01",
     "row_count": 6
   },
   "cib_construction_pdf.pdf": {
@@ -180,8 +180,8 @@
       "direction": "OUT",
       "tx_date": "2026-09-12"
     },
-    "period_end": "2026-09-22",
-    "period_start": "2026-09-12",
+    "period_end": "2026-09-30",
+    "period_start": "2026-09-01",
     "row_count": 4
   },
   "cib_pdf.pdf": {
@@ -218,8 +218,8 @@
       "direction": "OUT",
       "tx_date": "2026-09-03"
     },
-    "period_end": "2026-09-26",
-    "period_start": "2026-09-03",
+    "period_end": "2026-09-30",
+    "period_start": "2026-09-01",
     "row_count": 4
   },
   "cmb_csv.xlsx": {
@@ -234,8 +234,8 @@
       "TX_TYPE": 5
     },
     "container": "CSV",
-    "declared_expense_total": null,
-    "declared_income_total": null,
+    "declared_expense_total": "0.00",
+    "declared_income_total": "41296541.00",
     "declared_total_count": null,
     "diagnosis": [],
     "expense_total": "0",
@@ -253,9 +253,44 @@
       "direction": "IN",
       "tx_date": "2026-09-12"
     },
-    "period_end": "2026-09-28",
-    "period_start": "2026-09-12",
+    "period_end": "2026-09-30",
+    "period_start": "2026-09-01",
     "row_count": 5
+  },
+  "cmb_tsv.xlsx": {
+    "closing_balance": "16983111.00",
+    "column_mapping": {
+      "BALANCE": 4,
+      "DATE": 0,
+      "IN": 2,
+      "OUT": 3,
+      "SUMMARY": 6,
+      "TIME": 1,
+      "TX_TYPE": 5
+    },
+    "container": "CSV",
+    "declared_expense_total": "0.00",
+    "declared_income_total": "14398400.00",
+    "declared_total_count": null,
+    "diagnosis": [],
+    "expense_total": "0",
+    "first": {
+      "amount": "1000000.00",
+      "balance": "16983111.00",
+      "direction": "IN",
+      "tx_date": "2026-11-26"
+    },
+    "header_row": 7,
+    "income_total": "14398400.00",
+    "last": {
+      "amount": "1116900.00",
+      "balance": "3701611.00",
+      "direction": "IN",
+      "tx_date": "2026-11-02"
+    },
+    "period_end": "2026-11-30",
+    "period_start": "2026-11-01",
+    "row_count": 9
   },
   "cmbc_xlsx.xlsx": {
     "closing_balance": "75844188.00",
@@ -290,8 +325,8 @@
       "direction": "IN",
       "tx_date": "2026-09-21"
     },
-    "period_end": "2026-09-21",
-    "period_start": "2026-09-12",
+    "period_end": "2026-09-30",
+    "period_start": "2026-09-01",
     "row_count": 5
   },
   "nongshang_base.xls": {
@@ -403,7 +438,7 @@
       "tx_date": "2026-09-30"
     },
     "period_end": "2026-09-30",
-    "period_start": "2026-09-03",
+    "period_start": "2026-09-01",
     "row_count": 7
   },
   "nongshang_xlsx.xlsx": {
@@ -441,7 +476,7 @@
       "direction": "OUT",
       "tx_date": "2026-09-24"
     },
-    "period_end": "2026-09-24",
+    "period_end": "2026-09-30",
     "period_start": "2026-09-01",
     "row_count": 26
   },
@@ -480,8 +515,8 @@
       "direction": "IN",
       "tx_date": "2026-09-29"
     },
-    "period_end": "2026-09-29",
-    "period_start": "2026-09-21",
+    "period_end": "2026-09-30",
+    "period_start": "2026-09-01",
     "row_count": 2
   },
   "pingan.xls": {
@@ -505,7 +540,7 @@
     "declared_income_total": null,
     "declared_total_count": null,
     "diagnosis": [
-      "有 3 行没有日期，未计入流水（例如：庚科技有限公司、辛餐饮管理有限公司、21875）"
+      "有 3 行没有日期，已归入页脚（多半是文件末尾的汇总）（例如：庚科技有限公司、辛餐饮管理有限公司、21875）"
     ],
     "expense_total": "184330.00",
     "first": {
@@ -523,8 +558,50 @@
       "tx_date": "2026-09-02"
     },
     "period_end": "2026-09-30",
-    "period_start": "2026-09-02",
+    "period_start": "2026-09-01",
     "row_count": 15
+  },
+  "pingan_xlsx.xlsx": {
+    "closing_balance": "15539841.00",
+    "column_mapping": {
+      "AMOUNT": 6,
+      "BALANCE": 7,
+      "DATE": 0,
+      "EXTRA": 10,
+      "PAYEE_ACCOUNT": 4,
+      "PAYEE_NAME": 3,
+      "PAYER_ACCOUNT": 2,
+      "PAYER_NAME": 1,
+      "PURPOSE": 9,
+      "SUMMARY": 8,
+      "TIME": 0,
+      "TX_TYPE": 5
+    },
+    "container": "XLSX",
+    "declared_expense_total": null,
+    "declared_income_total": "8875607.00",
+    "declared_total_count": null,
+    "diagnosis": [
+      "有 4 行没有日期，已归入页脚（多半是文件末尾的汇总）（例如：收入、紫欣租金、商管）"
+    ],
+    "expense_total": "0",
+    "first": {
+      "amount": "869907.00",
+      "balance": "15539841.00",
+      "direction": "IN",
+      "tx_date": "2026-11-30"
+    },
+    "header_row": 1,
+    "income_total": "8875607.00",
+    "last": {
+      "amount": "398720.00",
+      "balance": "7062954.00",
+      "direction": "IN",
+      "tx_date": "2026-11-05"
+    },
+    "period_end": "2026-11-30",
+    "period_start": "2026-11-01",
+    "row_count": 11
   },
   "xingye_chongzhang.xls": {
     "closing_balance": "107418.11",
@@ -562,7 +639,7 @@
       "tx_date": "2026-04-02"
     },
     "period_end": "2026-04-30",
-    "period_start": "2026-04-02",
+    "period_start": "2026-04-01",
     "row_count": 7
   }
 }

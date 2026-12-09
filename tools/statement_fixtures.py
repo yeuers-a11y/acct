@@ -54,8 +54,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "backend"))
 
+from app.bankstatement import formats  # noqa: E402
 from app.bankstatement.grid import Grid, cell_text, read_grids  # noqa: E402
-from app.bankstatement.semantics import parse_grid, parse_statement  # noqa: E402
+from app.bankstatement.semantics import parse_date, parse_grid, parse_statement  # noqa: E402
 
 #: 假名池。按出现次序轮流取，同一段文本永远换成同一个名字。
 FAKE_NAMES = [
@@ -343,9 +344,79 @@ def write_csv(grid: Grid, target: Path) -> None:
         writer.writerow([str(cell or "") for cell in row])
     lines.append(buffer.getvalue().strip("\r\n"))
     text = "\r\n".join(lines) + "\r\n"
-    text += '"# 收入合计: 5 笔，共 412965.41 元"\r\n'
-    text += '"# 支出合计: 0 笔，共 0.00 元"\r\n'
+    # **自报合计必须跟明细等比放大**：明细被 ×100 了，合计不跟着放大，
+    # 自检就会报一句「文件自称收入 412965.41，解析出 41296541.00」
+    # 的**假警** —— 那是夹具脱敏的漏洞，不是解析器错了。合计照实写，
+    # 写死数字则会在明细变多时变成另一句假警。
+    income_count, income_total, expense_count, expense_total = _totals(grid)
+    text += f'"# 收入合计: {income_count} 笔，共 {income_total} 元"\r\n'
+    text += f'"# 支出合计: {expense_count} 笔，共 {expense_total} 元"\r\n'
     target.write_text(text, encoding="utf-8-sig")
+
+
+def _totals(grid: Grid) -> tuple[int, str, int, str]:
+    """一份网格的收支笔数与合计（金额保留两位小数）。"""
+    parsed = parse_grid(grid)
+    income = [row for row in parsed.rows if row.direction == "IN"]
+    expense = [row for row in parsed.rows if row.direction == "OUT"]
+    return (len(income), f"{parsed.income_total:.2f}",
+            len(expense), f"{parsed.expense_total:.2f}")
+
+
+def write_tsv_gbk(grid: Grid, target: Path) -> None:
+    """写成招商网银导出的那种「制表符分隔 + GBK + 引号里带制表符」的文本。
+
+    **为什么要原样复刻这种怪格式**：它就是真实的导出结果 —— 字段值里
+    带着制表符（``"\\t20261126"``）、整份文件是 GBK 编码、扩展名却是
+    ``.xlsx``。解析器要认的就是它，照着「正常 CSV」写一份出来，
+    测的就不是真问题了。
+
+    **摘要整列换成假文本**：真文件里的摘要带**真人姓名**（收款人名字），
+    那些不能进仓库。摘要的解析形态由别的夹具覆盖，这一列换掉不损失
+    覆盖面。
+    """
+    parsed = parse_grid(grid)
+    mapping = parsed.column_mapping
+
+    def column(row: list[str], field: str) -> str:
+        index = mapping.get(field)
+        if index is None or index >= len(row):
+            return ""
+        return str(row[index] or "").strip()
+
+    lines = [
+        "# 招商银行交易记录\t\t\t\t\t\t",
+        "# 导出时间: [            2026-12-02 10:26:32]\t\t\t\t\t\t",
+        "# 账    号: [一卡通:6214********7761   招商银行]\t\t\t\t\t\t",
+        "# 币    种: [                         人民币]\t\t\t\t\t\t",
+        "# 起始日期: [20261101]   终止日期: [20261130]\t\t\t\t\t\t",
+        "# 过滤设置:  无\t\t\t\t\t\t",
+        "\t\t\t\t\t\t",
+        "交易日期\t交易时间\t收入\t支出\t余额\t交易类型\t交易备注",
+    ]
+    fake_summaries = ["摘要甲", "摘要乙", "摘要丙", "摘要丁", "摘要戊",
+                       "摘要己", "摘要庚", "摘要辛", "摘要壬", "摘要癸"]
+    for index, row in enumerate(grid.rows):
+        if index <= parsed.header_row:
+            continue
+        cells = [cell_text(cell) for cell in row]
+        date_text = column(cells, "DATE")
+        # **只写真正的流水行**：页尾的合计行在源网格里也是一行，
+        # 它的「日期列」写着「# 收入合计: …」。日期解析不出来 → 不是流水 →
+        # 跳过（合计在下面按网格重算，免得沿用原文里没缩放的数字）。
+        if parse_date(date_text)[0] is None:
+            continue
+        time_text = column(cells, "TIME")
+        summary = fake_summaries[index % len(fake_summaries)]
+        lines.append(
+            f'"\t{date_text}"\t"\t{time_text}"\t{column(cells, "IN")}\t'
+            f'{column(cells, "OUT")}\t{column(cells, "BALANCE")}\t'
+            f'{column(cells, "TX_TYPE")}\t"\t{summary} "')
+    lines.append("\t\t\t\t\t\t")
+    income_count, income_total, expense_count, expense_total = _totals(grid)
+    lines.append(f"# 收入合计: {income_count} 笔，共 {income_total} 元\t\t\t\t\t\t")
+    lines.append(f"# 支出合计: {expense_count} 笔，共 {expense_total} 元\t\t\t\t\t\t")
+    target.write_bytes("\r\n".join(lines).encode("gbk"))
 
 
 # ----------------------------------------------------------------------
@@ -703,24 +774,34 @@ PDF_SPECS: list[dict] = [
 FIXTURE_NAMES = {
     "琼建9月.xls": "ccb.xls",
     "玲平安9月份.xls": "pingan.xls",
+    "玲平安11月份.xls": "pingan_xlsx.xlsx",
     "星悦荟基本户9月.xls": "nongshang_base.xls",
     "慧光大9月份.xls": "ceb_personal.xls",
     "超光大9月份.xls": "ceb_personal2.xls",
     "泓农商9月份.xls": "nongshang_html.xls",
     "秋农商9月份.xls": "nongshang_html2.xls",
     "玲招商9月.xlsx": "cmb_csv.xlsx",
+    "玲招商11月.xlsx": "cmb_tsv.xlsx",
     "紫欣一般户9月.xlsx": "nongshang_xlsx.xlsx",
     "星悦荟一般户9月.xlsx": "nongshang_xlsx2.xlsx",
     "新恒强投资基本户9月.xlsx": "cmbc_xlsx.xlsx",
 }
 
 
-def build(source: Path, target: Path) -> None:
+def build(source: Path, target: Path, only: list[str] | None = None,
+          merge: bool = False) -> None:
     target.mkdir(parents=True, exist_ok=True)
     goldens: dict[str, dict] = {}
+    if merge:
+        # 增量模式：只更新本次处理的条目，其余金标准原样保留。
+        golden_path = target / "goldens.json"
+        if golden_path.exists():
+            goldens = json.loads(golden_path.read_text(encoding="utf-8"))
 
     for path in sorted(source.iterdir()):
         if not path.is_file():
+            continue
+        if only and path.name not in only:
             continue
         if path.suffix.lower() == ".pdf":
             continue
@@ -743,14 +824,22 @@ def build(source: Path, target: Path) -> None:
         elif best.container == "HTML":
             write_html(scrubbed, out)
         else:
-            write_csv(scrubbed, out)
+            # 文本表格有**两种**真实形态：逗号分隔（招商 9 月那份）与
+            # 制表符分隔（招商 11 月那份，GBK 编码）。形态要照抄 ——
+            # 写成一个「正常 CSV」就测不到真问题了。
+            text, _encoding = formats.decode_text(data)
+            if "\t" in text and formats.sniff_delimiter(text) == "\t":
+                write_tsv_gbk(scrubbed, out)
+            else:
+                write_csv(scrubbed, out)
         goldens[out.name] = golden_of(out)
 
-    for spec in PDF_SPECS:
-        out = target / spec["name"]
-        # 先脱敏再排版：原文件里的户名、账号、金额全是真的。
-        write_pdf(_scrub_pdf_spec(spec), out)
-        goldens[out.name] = golden_of(out)
+    if not only:
+        for spec in PDF_SPECS:
+            out = target / spec["name"]
+            # 先脱敏再排版：原文件里的户名、账号、金额全是真的。
+            write_pdf(_scrub_pdf_spec(spec), out)
+            goldens[out.name] = golden_of(out)
 
     (target / "goldens.json").write_text(
         json.dumps(goldens, ensure_ascii=False, indent=2, sort_keys=True), encoding="utf-8")
@@ -800,5 +889,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="生成脱敏的对账单测试夹具")
     parser.add_argument("--source", default=str(Path.home() / "Downloads" / "银行流水"))
     parser.add_argument("--target", default=str(ROOT / "backend" / "tests" / "fixtures" / "statements"))
+    parser.add_argument("--only", default="",
+                        help="只处理这些源文件（逗号分隔）；不写则全量重跑")
+    parser.add_argument("--merge", action="store_true",
+                        help="增量模式：金标准合并进已有的 goldens.json，不覆盖")
     args = parser.parse_args()
-    build(Path(args.source), Path(args.target))
+    only = [name for name in args.only.split(",") if name] or None
+    build(Path(args.source), Path(args.target), only=only, merge=args.merge)

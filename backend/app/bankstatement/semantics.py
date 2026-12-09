@@ -519,6 +519,89 @@ def _search(pattern: str, text: str) -> str:
     return match.group(1).strip() if match else ""
 
 
+#: 「这一边」的自报合计用哪些词表示。
+_SIDE_WORDS: dict[str, tuple[str, ...]] = {
+    "IN": ("收入", "存入", "贷方"),
+    "OUT": ("支出", "付出", "借方"),
+}
+
+_SIDE_ALTERNATION = "|".join(
+    word for words in _SIDE_WORDS.values() for word in words)
+
+#: 「# 收入合计: 9 笔，共 143984.00 元」—— 招商网银导出的页尾写法。
+_DECLARED_COUNT_AND_TOTAL = re.compile(
+    r"^\s*#?\s*(" + _SIDE_ALTERNATION + r")\s*合计\s*[:：]?\s*"
+    r"(\d+)\s*笔[，,]\s*共\s*([\d,，.]+)")
+
+#: 「收入合计: 143984.00」—— 只有金额，没有笔数。
+_DECLARED_TOTAL = re.compile(
+    r"^\s*#?\s*(" + _SIDE_ALTERNATION + r")\s*合计\s*[:：]?\s*([\d,，.]+)\s*(?:元)?\s*$")
+
+#: 「收入    88756.07」—— 标签与金额分两格的写法（平安那份表的末尾
+#: 汇总块就是它：``收入 | 88756.07``）。整行只有这两样才算。
+_DECLARED_SIDE_LABEL = re.compile(
+    r"^\s*(" + _SIDE_ALTERNATION + r")\s+([\d,，.]+)\s*$")
+
+
+def _side_of(word: str) -> str:
+    for side, words in _SIDE_WORDS.items():
+        if word in words:
+            return side
+    return ""
+
+
+def _declared_from_lines(lines: list[str]) -> dict[str, tuple[int | None, Decimal | None]]:
+    """从页尾/元信息里抽文件**自报**的收支笔数与合计。
+
+    文件自己报的数字是解析器的**自检基准**：对不上就说明漏了行。
+    认两种写法：
+
+    - 「# 收入合计: 9 笔，共 143984.00 元」（招商网银导出）；
+    - 「收入    88756.07」（标签与金额分两格；平安那份表的末尾汇总块）。
+
+    返回 ``{"IN": (笔数, 合计), "OUT": (...)}``；认不出来的键不出现。
+    """
+    found: dict[str, tuple[int | None, Decimal | None]] = {}
+    for line in lines:
+        text = line.strip()
+        if not text:
+            continue
+        match = _DECLARED_COUNT_AND_TOTAL.match(text)
+        if match:
+            side = _side_of(match.group(1))
+            if side:
+                found[side] = (_int_or_none(match.group(2)),
+                               _decimal_or_none(match.group(3)))
+                continue
+        match = _DECLARED_TOTAL.match(text)
+        if match:
+            side = _side_of(match.group(1))
+            if side:
+                found.setdefault(side, (None, _decimal_or_none(match.group(2))))
+                continue
+        match = _DECLARED_SIDE_LABEL.match(text)
+        if match:
+            side = _side_of(match.group(1))
+            if side:
+                found.setdefault(side, (None, _decimal_or_none(match.group(2))))
+    return found
+
+
+def _clean_account(text: str) -> str:
+    """从一段文本里挑出**账号**。
+
+    招商网银导出的是「一卡通:6214********7761」—— 号前面带业务名，
+    后面可能还跟着银行名。所以先整块抓下来，再从里面挑出**含数字的
+    那一串**（允许银行自己打的脱敏星号）。
+    """
+    if not text:
+        return ""
+    for piece in re.findall(r"[0-9A-Za-z*\-]*\d[0-9A-Za-z*\-]*", text):
+        if len(piece) >= 4:
+            return piece
+    return ""
+
+
 def extract_meta(lines: list[str], rows: list[StatementRow]) -> StatementMeta:
     """从表头之外的自由文本里抽账户信息。"""
     blob = " ".join(lines)
@@ -527,17 +610,35 @@ def extract_meta(lines: list[str], rows: list[StatementRow]) -> StatementMeta:
     # 不设这道门槛就会把「对方单位名称」当成户名，抓出一截「称:」。
     # 冒号**可有可无**：中国银行的对账单印的是「账号 426082162015 账户名称
     # 泉州市… 开户行 中国银行泉州鲤城支行」，一个冒号都没有。
+    #
+    # 账号那一段**先整块抓下来再挑**：招商网银导出的是
+    # 「账    号: [一卡通:6214********7761   招商银行]」—— 冒号后面不是
+    # 数字，是「一卡通:」这样的前缀。原来那条正则要求冒号后紧跟数字，
+    # 于是整个账号抓了个空。
     meta.account_no = _first_of(
-        _search(r"(?:^|[\s，,；;、|])(?:账\s*号|卡\s*号)\s*[:：]?\s*\[?\s*([0-9A-Za-z*\-]+)", blob),
-        _search(r"(?:^|[\s，,；;、|])账户\s*[:：]?\s*\[?\s*([0-9A-Za-z*\-]+)", blob),
+        _clean_account(
+            _search(r"(?:^|[\s，,；;、|])(?:账\s*号|卡\s*号)\s*[:：]?\s*\[?\s*([^\s\]，,；;]+)", blob)),
+        _clean_account(
+            _search(r"(?:^|[\s，,；;、|])账户\s*[:：]?\s*\[?\s*([^\s\]，,；;]+)", blob)),
     )
     meta.account_name = _search(
         r"(?:^|[\s，,；;、|])(?:户\s*名|账户名称)\s*[:：]?\s*([^\s,，]+)", blob)
-    meta.bank_name = _search(r"(?:^|[\s，,；;、|])开户行\s*[:：]?\s*([^\s,，]+)", blob)
-    meta.currency = _search(r"(?:^|[\s，,；;、|])币\s*种\s*[:：]?\s*([^\s,，]+)", blob)
+    meta.bank_name = _first_of(
+        _search(r"(?:^|[\s，,；;、|])开户行\s*[:：]?\s*([^\s,，]+)", blob),
+        # 标题行里带银行名（「# 招商银行交易记录」）。放在开户行**后面**：
+        # 开户行是支行名，比总行名更具体。
+        _search(r"(?:^|[\s#])([\u4e00-\u9fff]{2,10}银行)", blob),
+    )
+    # 币种后面可能跟着方括号（「币    种: [    人民币]」）—— 方括号要排除，
+    # 否则抓出来的是「[」，界面上显示成「币种: [」。
+    # 冒号也要排除：排除之后正则没法在「[:：]? 不吃冒号」的情况下回溯，
+    # 抓出来的就不会是那个孤零零的「:」。
+    meta.currency = _search(
+        r"(?:^|[\s，,；;、|])币\s*种\s*[:：]?\s*\[?\s*([^\s,，\[\]:：]+)", blob)
 
-    start = _search(r"(?:起始日期|开始日期)[:：]?\s*([0-9\-/年月日\.]+)", blob)
-    end = _search(r"(?:结束日期|截至日期|终止日期)[:：]?\s*([0-9\-/年月日\.]+)", blob)
+    # 方括号要放过：招商网银写的是「起始日期: [20261101]」。
+    start = _search(r"(?:起始日期|开始日期)[:：]?\s*\[?\s*([0-9\-/年月日\.]+)", blob)
+    end = _search(r"(?:结束日期|截至日期|终止日期)[:：]?\s*\[?\s*([0-9\-/年月日\.]+)", blob)
     if not start or not end:
         span = re.search(r"本期时间范围[:：]?\s*([0-9\-/年月日\.\s:]+?)至\s*([0-9\-/年月日\.\s:]+)", blob)
         if span:
@@ -569,12 +670,39 @@ def extract_meta(lines: list[str], rows: list[StatementRow]) -> StatementMeta:
         or _search(r"贷方累计发生额[:：]?\s*([\d,，\. ]+)", blob)
         or _search(r"本期总收入金额[:：]?\s*([\d,，\. ]+)", blob))
 
-    # 期间以**行里的日期**为准：文件自报的期间可能写得含糊（"2026-09"），
-    # 而流水日期是实打实的。
+    # 文件自报的合计还有别的写法（页尾的「# 收入合计: 9 笔，共 143984.00 元」
+    # 与末尾汇总块的「收入 88756.07」）。上面那些正则认的是**标签+金额**
+    # 连着的写法，这两种认不出来 —— 在这里补上，**只补缺的**。
+    declared = _declared_from_lines(lines)
+    if "IN" in declared:
+        count, total = declared["IN"]
+        if meta.declared_income_count is None:
+            meta.declared_income_count = count
+        if meta.declared_income_total is None:
+            meta.declared_income_total = total
+    if "OUT" in declared:
+        count, total = declared["OUT"]
+        if meta.declared_expense_count is None:
+            meta.declared_expense_count = count
+        if meta.declared_expense_total is None:
+            meta.declared_expense_total = total
+
+    # 期间：**文件自报的优先，自报缺失（或写得含糊，解析不出来）才用
+    # 行里的日期兜底**。
+    #
+    # 自报优先的理由：网银导出写的是「起始日期: [20261101] 终止日期:
+    # [20261130]」，那是这份对账单**声明覆盖的账期**；行里的日期只是
+    # 「这个月里恰好有流水的日子」——月初没流水时，行里的最早日期是
+    # 11-05，用它会把「11 月的对账单」显示成「11-05 ~ 11-30」。
+    #
+    # 含糊写法（「2026-09」）解析不出日期（:func:`parse_date` 不吃它），
+    # 于是自然落到行内日期兜底 —— 两种情况都照顾到。
     dates = [row.tx_date for row in rows if row.tx_date]
     if dates:
-        meta.period_start = min(dates)
-        meta.period_end = max(dates)
+        if meta.period_start is None:
+            meta.period_start = min(dates)
+        if meta.period_end is None:
+            meta.period_end = max(dates)
     return meta
 
 
@@ -718,7 +846,9 @@ def parse_grid(grid: Grid, *, column_mapping: dict[str, int] | None = None,
 
     seq = 0
     dateless = 0
+    footer_rows = 0
     skipped: list[str] = []
+    footer_samples: list[str] = []
     mapped_indexes = {index for index in mapping.values()
                       if index is not None and index >= 0}
     for row in data_rows:
@@ -731,6 +861,24 @@ def parse_grid(grid: Grid, *, column_mapping: dict[str, int] | None = None,
             # 归页脚而不是直接扔掉：文件自报的总额常写在这些行里，
             # 后面「跟文件自己报的数字对一遍」要拿它当基准。
             footer_lines.append(" ".join(cells))
+            continue
+        # **日期列认出来了、但这一行日期是空的** → 这一行不是流水，
+        # 是页尾的汇总块。
+        #
+        # 平安那份表（``玲平安11月份.xls``）末尾就跟着三行透视汇总：
+        # 「收入 | 88756.07」「紫欣租金 | 52455.75 | …」「商管 | 36585.25 | …」。
+        # 它们没有日期，却正是**文件自报的合计**（自检要拿它当基准），
+        # 归页脚；不归的话使用者只会看到一句「有 3 行没有日期」，
+        # 以为丢了三笔交易 —— 其实那三行是报表自己的小计。
+        date_index = mapping.get("DATE")
+        if (date_index is not None and date_index < len(cells)
+                and not cells[date_index].strip()):
+            footer_lines.append(" ".join(cells))
+            footer_rows += 1
+            if len(footer_samples) < 3:
+                sample = next((value for value in cells if value.strip()), "")
+                if sample:
+                    footer_samples.append(sample[:24])
             continue
         # 只有首格有内容的行同样是标签行（「本期总收入金额：22.80」）。
         if _is_label_row(cells, mapped_indexes):
@@ -766,6 +914,10 @@ def parse_grid(grid: Grid, *, column_mapping: dict[str, int] | None = None,
     if dateless:
         detail = f"（例如：{'、'.join(skipped)}）" if skipped else ""
         result.diagnosis.append(f"有 {dateless} 行没有日期，未计入流水{detail}")
+    if footer_rows:
+        detail = f"（例如：{'、'.join(footer_samples)}）" if footer_samples else ""
+        result.diagnosis.append(
+            f"有 {footer_rows} 行没有日期，已归入页脚（多半是文件末尾的汇总）{detail}")
 
     result.meta = extract_meta(meta_lines + footer_lines, result.rows)
     if result.meta.closing_balance is None:
