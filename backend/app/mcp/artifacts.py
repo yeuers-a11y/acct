@@ -247,6 +247,8 @@ def _wire_size(
     model: BaseModel,
     raw_json: Optional[str] = None,
     raw_dict: Optional[dict] = None,
+    tool_name: Optional[str] = None,
+    measuring: bool = False,
 ) -> tuple[int, Optional[str]]:
     """估算实际发往客户端的内联字节数，并在紧凑模式下顺手返回已渲染文本。
 
@@ -259,7 +261,7 @@ def _wire_size(
         from app.mcp.compact import render_compact
 
         data = raw_dict if raw_dict is not None else model.model_dump(mode="json")
-        compact_text = render_compact(data)
+        compact_text = render_compact(data, tool_name=tool_name, check_notes=not measuring)
         compact_size = _size(compact_text)
         if bool(getattr(settings, "mcp_compact_omit_structured", True)):
             return compact_size, compact_text
@@ -267,6 +269,39 @@ def _wire_size(
         return _size(raw) + compact_size, compact_text
     raw = raw_json if raw_json is not None else model.model_dump_json()
     return _size(raw), None
+
+
+#: 比对截断时不看的顶层键：信封与导航，不是数据。
+_CUT_SKIP_KEYS = frozenset({"notes", "artifact", "next", "paging", "subject_paths"})
+
+
+def compact_list_cuts(full, preview, path: str = "") -> list[tuple[str, int, int]]:
+    """完整紧凑文档与内联紧凑文档之间，哪些「行列表」被截短了。
+
+    只比**元素是对象**的列表（数据行），按下标对齐往下递归（预览总是保留前缀），
+    返回 ``[(路径, 内联条数, 总条数)]``，路径与紧凑输出一致：``rows``、
+    ``rows[0].entries``。预览里整块被省略的列表按内联 0 条算。
+    """
+    out: list[tuple[str, int, int]] = []
+    if not isinstance(full, dict):
+        return out
+    preview = preview if isinstance(preview, dict) else {}
+    for key, fv in full.items():
+        if not path and key in _CUT_SKIP_KEYS:
+            continue
+        sub_path = f"{path}.{key}" if path else key
+        pv = preview.get(key)
+        if isinstance(fv, list):
+            if not fv or not all(isinstance(x, dict) for x in fv):
+                continue
+            pl = pv if isinstance(pv, list) else []
+            if len(pl) < len(fv):
+                out.append((sub_path, len(pl), len(fv)))
+            for index, (fi, pi) in enumerate(zip(fv, pl)):
+                out.extend(compact_list_cuts(fi, pi, f"{sub_path}[{index}]"))
+        elif isinstance(fv, dict):
+            out.extend(compact_list_cuts(fv, pv, sub_path))
+    return out
 
 
 def _set_returned_fields(row: BaseModel) -> None:
@@ -277,7 +312,7 @@ def _set_returned_fields(row: BaseModel) -> None:
         row.entries_complete = row.entries_returned >= row.entry_count
 
 
-def maybe_spill(result, *, ctx=None):
+def maybe_spill(result, *, ctx=None, tool_name: Optional[str] = None):
     """返回体过大时落文件、留预览。**拿不准就原样返回**（数据优先）。
 
     ``settings.mcp_artifact_threshold_bytes`` <= 0 时整个功能关闭。
@@ -294,15 +329,24 @@ def maybe_spill(result, *, ctx=None):
         return result
 
     is_compact = getattr(settings, "mcp_response_format", "compact") == "compact"
+    full_compact: Optional[dict] = None
     if is_compact:
         raw_dict = result.model_dump(mode="json")
-        size, compact_text = _wire_size(result, raw_dict=raw_dict)
+        size, compact_text = _wire_size(result, raw_dict=raw_dict, tool_name=tool_name)
         if size <= threshold:
             if compact_text is not None:
                 from app.mcp.compact import store_prerendered_compact
                 store_prerendered_compact(compact_text)
             return result
-        payload = json.dumps(raw_dict, ensure_ascii=False, separators=(",", ":"))
+        # **文件里放的是与内联同一套词汇的紧凑 JSON**：agent 内联看到的是
+        # ``rows[].vn``，``read_artifact`` 读回来的也得是 ``rows[].vn`` ——
+        # 从前文件里是出参模型的 ``items[].voucher_no``，续读时字段名全对不上。
+        payload = compact_text if compact_text is not None else json.dumps(
+            raw_dict, ensure_ascii=False, separators=(",", ":"))
+        try:
+            full_compact = json.loads(payload)
+        except ValueError:  # pragma: no cover - 渲染器只产出 JSON
+            full_compact = None
     else:
         payload = result.model_dump_json()
         size, compact_text = _wire_size(result, raw_json=payload)
@@ -487,8 +531,8 @@ def maybe_spill(result, *, ctx=None):
         url=f"{base}{ARTIFACT_URL_PATH}/{artifact_id}",
         expires_at=expires_at, bytes=full_json_bytes, truncated=[])
 
-    def note_text() -> str:
-        current = cuts()
+    def note_text(current=None) -> str:
+        current = cuts() if current is None else current
         cut_text = "、".join(
             (f"{c.field} 共 {c.total} 条、没有内联" if c.returned == 0
              else f"{c.field} 共 {c.total} 条、只内联了前 {c.returned} 条")
@@ -511,7 +555,8 @@ def maybe_spill(result, *, ctx=None):
         apply()
         result.artifact.truncated = cuts()
         result.notes[note_index] = note_text()
-        size, final_compact = _wire_size(result)
+        size, final_compact = _wire_size(result, tool_name=tool_name,
+                                         measuring=full_compact is not None)
         if size <= threshold or not trim_largest(size):
             break
 
@@ -533,7 +578,27 @@ def maybe_spill(result, *, ctx=None):
 
     result.artifact.truncated = final_cuts
     if paging_changed:
-        size, final_compact = _wire_size(result)
+        size, final_compact = _wire_size(result, tool_name=tool_name,
+                                         measuring=full_compact is not None)
+    if full_compact is not None and final_compact is not None:
+        # 截断报告改用**紧凑输出里的路径**（``rows`` / ``rows[0].entries``）：
+        # 按出参模型算出来的是 ``items``，而 agent 手里根本没有叫 items 的字段。
+        # 直接拿「完整紧凑文档」与「内联紧凑文档」逐个列表比长度，不依赖任何
+        # 字段名映射表。
+        try:
+            compact_cuts = [
+                ArtifactCut(field=path, returned=kept_n, total=total_n)
+                for path, kept_n, total_n in compact_list_cuts(
+                    full_compact, json.loads(final_compact))
+            ]
+        except ValueError:  # pragma: no cover
+            compact_cuts = None
+        # 比不出来（渲染器把被截的块当成不透明对象原样透出）时，保留按出参模型
+        # 算的那份 —— 宁可名字不对齐，也不能报成「什么都没截」。
+        if compact_cuts:
+            result.artifact.truncated = compact_cuts
+            result.notes[note_index] = note_text(compact_cuts)
+            size, final_compact = _wire_size(result, tool_name=tool_name)
     if size > threshold:
         result.notes.append(
             f"内联体仍为 {size} 字节，超过预算 {threshold} 字节："
@@ -591,7 +656,7 @@ def _extract_sliceable_lists(payload: dict) -> dict[str, list[dict]]:
 
     out: dict[str, list[dict]] = {}
     for key, val in payload.items():
-        if key in ("notes", "artifact", "ignored_params"):
+        if key in ("notes", "artifact", "ignored_params", "next"):
             continue
         if isinstance(val, list) and val and isinstance(val[0], dict):
             out[key] = val
@@ -682,12 +747,23 @@ def read_artifact_slice(
     matched_total = len(rows)
     sliced = rows[eff_offset: eff_offset + eff_limit]
 
+    # 紧凑格式里科目全路径 ``sp`` 只在每个科目**第一次出现**的那行给出；从中间
+    # 切一段出来，后面的行就没有路径可看。把这一段用到的路径补在 subject_paths 里。
+    subject_paths: dict[str, str] = {}
+    if any(isinstance(r, dict) and "sc" in r and "sp" not in r for r in sliced):
+        known = {str(r["sc"]): r["sp"] for r in lists[chosen]
+                 if isinstance(r, dict) and r.get("sc") is not None and r.get("sp")}
+        for r in sliced:
+            if isinstance(r, dict) and "sp" not in r and str(r.get("sc")) in known:
+                subject_paths[str(r["sc"])] = known[str(r["sc"])]
+
     if fields:
         want = [str(f).strip() for f in fields if str(f).strip()]
         if want:
             sliced = [{k: r.get(k) for k in want if k in r} for r in sliced]
 
     return {
+        "subject_paths": subject_paths or None,
         "artifact_id": raw_id,
         "available_fields": available,
         "field": chosen,

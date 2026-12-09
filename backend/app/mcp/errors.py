@@ -23,9 +23,7 @@
 
 **错误的形状。**
 工具出错时回 ``CallToolResult(is_error=True)``，``structured_content``
-是**一份按该工具出参模型拼装的统一结构体**（``caliber`` + ``notes[]`` +
-``error``；outputSchema 自 2026-11-18 起不再随 ``tools/list`` 发布，见
-``server.py`` 的 ``AcctMCPServer``，但模型仍是运行时契约）：
+是统一错误信封（:func:`error_payload`）：
 
 * ``error.code``：机器可读的短标识（``forbidden`` / ``not_found`` / …），
   agent 可以据此分支；
@@ -35,11 +33,8 @@
 * ``caliber="error"`` + ``notes=[message]``：让回执**同时**满足
   「机器读 ``error``」与「人读 ``notes``」。
 
-**为什么不能回 ``{"code","message"}``**（2026-10-22 评估报告 P0-2 的根因）：
-当时 ``outputSchema`` 随 ``tools/list`` 发布，客户端会拿它校验
-``structuredContent``，少一个必填字段就直接抛协议错 ``-32602`` ——
-**真正的错误原因被整个吞掉**，调用方只看到「结构不匹配」。形状保持不变
-仍然有价值：客户端、测试与 ``structuredContent`` 都按出参模型对账。
+紧凑格式（默认）下出口再把它渲染成紧凑错误 JSON，并按错误类型补合法取值、
+示例与可直接调用的 ``next``（``compact._render_error``）。
 
 这样 agent 拿到的是一个**可自我修正**的结构化回执，而不是一段 500 或
 一句堆栈。
@@ -50,7 +45,7 @@ import json
 import logging
 import os
 import traceback
-from typing import Any, Optional, Union, get_args, get_origin
+from typing import Any, Optional
 
 from fastapi import HTTPException
 from mcp.types import CallToolResult, TextContent
@@ -76,34 +71,13 @@ class McpError(Exception):
         self.detail = detail or {}
 
     def to_result(self, output_model: Optional[type[BaseModel]] = None) -> CallToolResult:
-        """出错时的回执。
+        """出错时的回执：``is_error=True``，结构体见 :func:`error_payload`。
 
-        **``structured_content`` 按出参模型拼装**（统一信封，不是「另一个
-        形状」）。
-
-        outputSchema 已于 2026-11-18 起不再随 ``tools/list`` 发布（见
-        ``server.py`` 的 ``AcctMCPServer``），但形状不变：出参模型仍是
-        运行时校验与 ``structuredContent`` 的唯一契约；旧版客户端缓存过
-        schema 时，``{"code","message"}`` 这种形状会直接抛协议错
-        ``-32602``（"missing required property 'caliber'"）—— **真正的
-        错误原因被吞掉，调用方只看到「结构不匹配」**，排查无从下手。
-
-        所以这里按工具的出参模型拼一个**形状对得上**的结构体：
-        必填字段补上类型正确的占位值，错误本身放在 ``error`` 字段里。
-        ``notes[]`` 同时写一句人话，``content`` 文本段放同一份 JSON，
-        兼容不读取 structuredContent 的客户端。
-
-        **连出参模型都认不出来时**（理论上不会：工具模块刻意不写
-        ``from __future__ import annotations``），退回**基类契约**
-        ``McpResult`` 也要拼一份合规结构体 —— 退回旧的 ``{code,message}``
-        就等于把 ``-32602`` 又放回来了，而那正是这一段要根治的东西。
+        ``content`` 文本段放同一份 JSON，兼容不读 structuredContent 的客户端
+        （紧凑格式下出口会把它换成紧凑错误 JSON，见 ``compact._render_error``）。
+        ``output_model`` 只用来认出哪些 detail 键该同时放到顶层。
         """
-        # 函数内导入：``schemas`` 不依赖本模块，但工具层两边都引，
-        # 模块加载期就把依赖关系定死没有好处。
-        from app.mcp.schemas import McpResult
-
-        structured = error_payload(output_model or McpResult, self.code,
-                                   self.message, self.detail)
+        structured = error_payload(output_model, self.code, self.message, self.detail)
         return CallToolResult(
             # 只读取 content 的客户端也能拿到同一份结构化错误。
             # ``default=str``：错误路径**不能再抛** —— 载荷里万一有
@@ -192,10 +166,6 @@ class McpTimeoutError(McpError):
 
 
 # --------------------------------------------------------------------- 出参形状
-#
-# 下面这一段解决的是「出错时回的结构体不符合 outputSchema」这件事。
-# 详见 ``McpError.to_result`` 的说明：客户端拿工具声明的 outputSchema 校验
-# structuredContent，形状对不上就是协议错 -32602，真正的异常反而看不见。
 
 #: 出错时 ``caliber`` 填什么。
 #:
@@ -205,87 +175,27 @@ class McpTimeoutError(McpError):
 ERROR_CALIBER = "error"
 
 
-def _placeholder(annotation: Any) -> Any:
-    """给某个类型标注造一个「类型对得上、值无害」的占位值。
-
-    **只造得出「无害的空值」**：空串、0、False、空列表。
-    这些值在错误回执里不会被当成业务数据读 —— 回执本身带 ``is_error``
-    与 ``error`` 字段，而那些必填字段（模板 id、期间 id……）在错误回执里
-    本来就无从得知。
-    """
-    origin = get_origin(annotation)
-    if origin is Union:
-        args = [a for a in get_args(annotation) if a is not type(None)]
-        if not args:
-            return None
-        return _placeholder(args[0])
-    if origin in (list, set, tuple, frozenset):
-        return []
-    if origin is dict:
-        return {}
-    if isinstance(annotation, type) and issubclass(annotation, BaseModel):
-        return _model_placeholder(annotation)
-    if annotation is str:
-        return ""
-    if annotation is bool:
-        return False
-    if annotation is int:
-        return 0
-    if annotation is float:
-        return 0.0
-    return None
-
-
-def _model_placeholder(model_cls: type[BaseModel]) -> dict[str, Any]:
-    """模型里**必填**字段的占位值。
-
-    只补必填的：有默认值的字段本来就合法，补了反而覆盖掉真实默认值。
-    """
-    out: dict[str, Any] = {}
-    for name, field in model_cls.model_fields.items():
-        if not field.is_required():
-            continue
-        out[name] = _placeholder(field.annotation)
-    return out
-
-
-def error_payload(model_cls: type[BaseModel], code: str, message: str,
+def error_payload(model_cls: Optional[type[BaseModel]], code: str, message: str,
                   detail: Optional[dict] = None) -> dict[str, Any]:
-    """按出参模型拼一个**符合 outputSchema** 的错误结构体。
+    """错误回执的结构体：``caliber="error"`` + ``notes=[message]`` + ``error={code,message,detail}``。
 
-    形状：``caliber="error"`` + ``notes=[message]`` + ``error={code,message,detail}``，
-    外加必填字段的类型正确占位值。
+    ``detail`` 里与出参模型**同名**的键（``render_report`` 的 quality/checks/coverage）
+    同时放到顶层 —— 顶层与 detail 说的是同一件事，读顶层的客户端也看得到诊断。
 
-    ``detail`` 里与出参同名的键会**同时放到顶层** —— 顶层与 detail 说的
-    该是同一件事，不能一个说「没发现问题」、另一个说「缺科目」。
-
-    兜底：模型将来加了本模块认不出的类型时，占位值可能填不上 ——
-    那时退回「尽力而为」的字典，而不是把协议层搞坏（协议层一坏，
-    调用方连这条错误都读不到）。
+    **不再按出参模型给每个必填字段造占位值。** 那一套是为了让错误回执通过
+    客户端按 outputSchema 做的校验（否则 ``-32602`` 吞掉真正的错误）；
+    outputSchema 自 2026-11-18 起不随 ``tools/list`` 发布，没有客户端再拿它校验，
+    而那些「类型对得上、值无害」的空串和 0 只会让人误以为是一份数据。
     """
-    payload: dict[str, Any] = {"code": code, "message": message}
+    err: dict[str, Any] = {"code": code, "message": message}
     if detail:
-        payload["detail"] = detail
-    base = _model_placeholder(model_cls)
-    base["caliber"] = ERROR_CALIBER
-    base["notes"] = [message]
-    base["error"] = payload
-    # detail 里与出参同名的键（render_report 的 quality/checks/coverage）也放到
-    # 顶层：否则顶层是空占位、detail 是真值，两处并存还互相矛盾
-    # （顶层 checks 说「没发现问题」、detail.checks 说「缺科目」）。
-    top = {**base,
-           **{k: v for k, v in (detail or {}).items()
-              if k in model_cls.model_fields}}
-    try:
-        return model_cls(**top).model_dump()
-    except Exception:  # pragma: no cover - detail 里的值与字段类型对不上
-        pass
-    try:
-        return model_cls(**base).model_dump()
-    except Exception:  # pragma: no cover - 占位值填不上时的兜底
-        log.warning("错误回执无法按出参模型拼装（模型=%s）", model_cls.__name__,
-                    exc_info=True)
-        return {**base, **payload}
+        err["detail"] = detail
+    payload: dict[str, Any] = {"caliber": ERROR_CALIBER, "notes": [message], "error": err}
+    fields = getattr(model_cls, "model_fields", None) or {}
+    for key, value in (detail or {}).items():
+        if key in fields and key not in payload:
+            payload[key] = value
+    return payload
 
 
 # --------------------------------------------------------------------- 脱敏

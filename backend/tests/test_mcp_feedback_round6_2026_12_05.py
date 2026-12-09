@@ -80,7 +80,8 @@ def test_逐期说明说的是真话(db, book, make_voucher, principal):
     notes = out["notes"]
     assert not any("整期不出现" in n for n in notes), notes
     assert any("零发生期照样出现" in n for n in notes), notes
-    assert any("entries" in n and "zero_activity" in n for n in notes), notes
+    # 判据只剩 `entries`（0 = 这期没分录）：紧凑格式里没有 zero_activity 字段，说明不能提它。
+    assert any("`entries`" in n and "0 = 这期没分录" in n for n in notes), notes
 
 
 # --------------------------------------------------------------------- 2. 默认即最优解（无压缩旋钮，逐期自动折叠零发生段）

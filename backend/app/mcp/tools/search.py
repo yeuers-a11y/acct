@@ -1620,7 +1620,7 @@ def global_search(
         notes.append(
             f"命中凭证共 {voucher_total} 张，touched_subjects 仅基于最新 {touched_sample_count} 张"
             "命中凭证采样统计（非全量精确计数，更早年份出现的科目可能未计入；"
-            "每项另带 sampled / sample_vouchers 字段）；"
+            "每项标有 sampled=true）；"
             "如需精确全量分布，请加 year / 日期范围或更窄关键词收敛。"
         )
     if (d_from is not None or d_to is not None) and "subjects" in active_scopes:

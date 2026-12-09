@@ -127,3 +127,27 @@ class McpToken(Base, TimestampMixin):
     created_by: Mapped[str] = mapped_column(String(64), default="", nullable=False)
 
     user: Mapped["SysUser"] = relationship()  # type: ignore[name-defined] # noqa: F821
+
+
+class McpRateBucket(Base):
+    """MCP 每小时调用计数：每个用户一行（迁移 0078）。
+
+    **为什么放进库里。** 生产是多 worker 多进程，计数放进程内存就是每进程一份：
+    实际上限是「配置值 × worker 数」，而且同一个用户落在哪个 worker 上，数出来的
+    就不一样。限流是「令牌永不过期」前提下唯一的**事前**防线，口径必须是一份。
+
+    **为什么是 UNLOGGED。** 这张表每次调用都写一次：不记 WAL，写就只是一次
+    行内更新，提交也不必等刷盘。代价是数据库崩溃后计数清零 —— 对「这一小时
+    用了几次」来说完全可以接受（最坏是让某个用户在崩溃那一小时多用一些）。
+
+    **没有外键。** 计数行不该挡住删用户，也不该因为用户被删而报错；一个用户
+    最多一行，不会随时间增长。
+    """
+
+    __tablename__ = "mcp_rate_bucket"
+    __table_args__ = {"prefixes": ["UNLOGGED"]}
+
+    user_id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
+    #: 当前窗口的起点（UTC 整点）。新的一小时到来时计数从 1 重新开始。
+    window_start: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    calls: Mapped[int] = mapped_column(Integer, nullable=False)

@@ -170,27 +170,22 @@ def _output_schema(model_cls) -> dict:
     return model_cls.model_json_schema()
 
 
-def test_错误回执符合工具声明的输出模型(db, book, principal):
-    """**P0-2 的核心回归**：出错时的结构体必须满足出参模型。
+def test_错误回执是统一错误信封(db, book, principal):
+    """出错时回 ``caliber="error"`` + ``notes`` + ``error``，不按出参模型造占位数据。
 
-    以前回的是 ``{"code", "message"}`` —— 四个必填字段全缺，客户端直接
-    抛 ``-32602``，调用方只看到「结构不匹配」。
+    outputSchema 自 2026-11-18 起不发布、生产默认也不发 structuredContent，
+    没有客户端再拿出参模型校验错误回执；占位的空串和 0 只会被误读成数据。
     """
-    import jsonschema
-
-    from app.mcp.schemas import RenderReportResult
-
-    # 期间不存在 ⇒ 工具出错
     failure = call_tool_expect_error("render_report", principal, book_id=book.id,
                                      template_code="INCOME_SHEET",
                                      period_code="1999-01")
     payload = failure.result.structured_content
-    assert payload is not None, "出错时必须回结构体（否则客户端无从校验）"
-    jsonschema.validate(instance=payload, schema=_output_schema(RenderReportResult))
-    # 错误本身要在结构体里，而且要能被人读懂
+    assert payload is not None
+    assert payload["caliber"] == "error"
     assert payload["error"]["code"]
     assert payload["error"]["message"]
-    assert payload["caliber"] == "error"
+    assert payload["notes"] == [payload["error"]["message"]]
+    assert "rows" not in payload and "template_id" not in payload
 
 
 def test_错误回执把原始异常放进文本段(db, book, principal):
@@ -204,26 +199,18 @@ def test_错误回执把原始异常放进文本段(db, book, principal):
     assert "McpPeriodError" in text or "原始异常" in text, text
 
 
-def test_出参模型的错误回执都能拼出来():
-    """**通用不变量**：每一个工具的出参模型都能拼出一个合法的错误回执。
-
-    以后新增工具、新增必填字段时，这条用例会立刻发现「错误回执拼不出来」
-    —— 那正是 ``-32602`` 的成因。
-    """
-    import jsonschema
-
+def test_错误回执只把出参同名的诊断键提到顶层():
+    """detail 里与出参模型同名的键（quality/checks）同时放顶层，其余只留在 detail。"""
     from app.mcp import schemas
     from app.mcp.errors import error_payload
 
-    models = [
-        getattr(schemas, name) for name in schemas.__all__
-        if isinstance(getattr(schemas, name, None), type)
-        and issubclass(getattr(schemas, name), schemas.McpResult)
-    ]
-    assert models, "一个出参模型都没找到"
-    for model in models:
-        payload = error_payload(model, "test_error", "这是一条测试错误")
-        jsonschema.validate(instance=payload, schema=_output_schema(model))
+    payload = error_payload(schemas.RenderReportResult, "constraint_violation", "缺科目",
+                            {"quality": "DEGRADED", "exception": "ValueError"})
+    assert payload["quality"] == "DEGRADED"
+    assert "exception" not in payload
+    assert payload["error"]["detail"]["exception"] == "ValueError"
+    assert error_payload(None, "x", "y") == {
+        "caliber": "error", "notes": ["y"], "error": {"code": "x", "message": "y"}}
 
 
 def test_认不出出参模型时错误回执也不退回旧形状():

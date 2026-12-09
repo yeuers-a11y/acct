@@ -18,7 +18,7 @@ from app.models.bankstatement import (DIRECTION_IN, DIRECTION_OUT,
                                      BankStatementRow, BankStatementRowSubject,
                                      BankStatementRule)
 from app.models.audit import AuditLog
-from app.models.mcp import McpToken
+from app.models.mcp import McpRateBucket, McpToken
 from app.models.mcp_proposal import (McpProposal, PROPOSAL_FORMAT_VERSION,
                                      ACCOUNTING_PROPOSAL_FORMAT_VERSION,
                                      PROPOSAL_STATUSES, STATUS_APPLIED,
@@ -50,7 +50,7 @@ __all__ = [
     "period_ord", "year_start_ord", "ord_to_month", "book_first_ord",
     "Subject", "Voucher", "Entry",
     "ReportTemplate", "ReportRow", "ReportCol", "ReportCell", "ReportResult",
-    "PrintTemplate", "AuditLog", "ImportBatch", "McpToken",
+    "PrintTemplate", "AuditLog", "ImportBatch", "McpRateBucket", "McpToken",
     "McpProposal", "PROPOSAL_STATUSES", "PROPOSAL_FORMAT_VERSION",
     "ACCOUNTING_PROPOSAL_FORMAT_VERSION",
     "SysTokenRevocation",

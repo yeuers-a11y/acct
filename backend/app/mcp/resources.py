@@ -190,7 +190,7 @@ def _read_book_resource(book_id: str, sections: list[str], *, resource_name: str
         payload = build_book_overview_payload(tc, book, link=link, include=sections)
         payload["caliber"] = "book_overview"
         result_count = len(payload.get("periods") or []) or len(payload.get("fund_sources") or []) or len(payload.get("years") or [])
-        return render_compact(payload)
+        return render_compact(payload, tool_name="get_book_overview")
     except McpError as exc:
         error_code = exc.code
         raise ValueError(f"[{exc.code}] {exc.message}") from exc
@@ -229,7 +229,7 @@ def read_books_directory() -> str:
             "notes": notes,
             "items": items,
             "total": len(items),
-        })
+        }, tool_name="list_books")
     except McpError as exc:
         error_code = exc.code
         raise ValueError(f"[{exc.code}] {exc.message}") from exc
@@ -306,7 +306,7 @@ def read_book_fund_sources_resource(book_id: str) -> str:
             "notes": notes,
             "fund_sources": sources,
             "fund_coverage": cov,
-        })
+        }, tool_name="fund_sources")
     except McpError as exc:
         error_code = exc.code
         raise ValueError(f"[{exc.code}] {exc.message}") from exc

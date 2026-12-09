@@ -89,53 +89,144 @@ _NOTE_DROP_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"^批量执行 \d+ 条只读查询：成功 \d+，失败 \d+。?$"),
 )
 
-#: 紧凑 JSON 出口 notes 字段名对齐规则（保证 notes 中提及的每个字段名都与实际返回体键名完全一致）。
-_NOTE_COMPACT_REWRITES: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"已自动折叠历史逐年明细仅保留 current_year_progress"),
-     "已自动折叠历史逐年明细，rows[] 仅保留 cur_year/closed/vouchers 概览"),
-    (re.compile(r"summary 与 book_balance 仍为全科目口径，单户小计看 filtered_summary / filtered_balance"),
-     "summary 与 rows[].bal 仍为全科目口径，单户小计看 filtered_summary / rows[].fbal"),
-    (re.compile(r"counterparty_subjects 为整张凭证对侧"),
-     "rows[].cp 为整张凭证对侧"),
-    (re.compile(r"（counterparty_cash_ambiguous=true）"),
-     "（rows[].ambig=true）"),
-    (re.compile(r"（已标 counterparty_cash_ambiguous=true）：counterparty_cash 按整张凭证判定"),
-     "（已标 entries[].ambig=true）：entries[].cash 按整张凭证判定"),
-    (re.compile(r"total_debit/total_credit 与 counterparty_cash 仍按"),
-     "凭证总额（amt/debit/credit）与 entries[].cash 仍按"),
-    (re.compile(r"counterparty_totals 是本次输出分录"),
-     "rows[].cp_totals 是本次输出分录"),
-    (re.compile(r"完整性看 items\[\]\.entries_complete"),
-     "完整性看 rows[].entries_complete"),
-    (re.compile(r"group_totals 与 group_total 覆盖全部"),
-     "group_summary（含 group_total）覆盖全部"),
-    (re.compile(r"group_total / group_totals 覆盖全部分组"),
-     "group_summary 覆盖全部分组"),
-    (re.compile(r"items\[\] 里的凭证清单本身按页截断"),
-     "rows[] 里的凭证清单本身按页截断"),
-    (re.compile(r"check 合计仍是账簿口径"),
-     "trial_balance 合计仍是账簿口径"),
-    (re.compile(r"收入科目的 closing 常是 0\.00"),
-     "收入科目的 rows[].bal 常是 0"),
-    (re.compile(r"看当月数用 period_debit / period_credit，看本年累计用 ytd_debit / ytd_credit"),
-     "看当月数用 p_dr/p_cr，看本年累计用 ytd_dr/ytd_cr"),
-    (re.compile(r"用行上的 `entries`（该期该科目的分录条数，0 = 这期没分录）与 `zero_activity` 分辨"),
-     "用 period_rows[].cnt（该期该科目的分录条数，0 = 这期没分录）分辨"),
-    (re.compile(r"请按 book_id 单独查"),
-     "请按 book 单独查"),
-    (re.compile(r"读 totals\.subjects_included"),
-     "读 subjects_included"),
-    (re.compile(r"（issue_count=(\d+)）"),
-     r"（summary.issues=\1）"),
-    (re.compile(r"每项另带 sampled / sample_vouchers 字段"),
-     "每项标有 sampled=true"),
-    (re.compile(r"分布（by_book）"),
-     "分布（summary.by_book）"),
-    (re.compile(r"voucher_id=null"),
-     "无 vid 字段"),
-)
+#: notes 里提到的**出参字段名 → 紧凑输出里的字段路径**，按工具分。
+#:
+#: 工具写 notes 时用的是出参模型的字段名（``json`` 格式与 ``structuredContent``
+#: 里就是这些名字）；紧凑格式改了键名，notes 也要跟着改，否则 agent 会去找一个
+#: 根本不存在的字段。**只替换整个标识符**（前后不能紧挨字母、数字、下划线），
+#: 不碰周围的中文措辞 —— 改一句 note 的说法不会让映射失效，只要它提到的字段名
+#: 在这张表里。表外的下划线字段名漏进紧凑 notes，由测试里的严格模式
+#: （:func:`orphan_note_fields`）当场抓出来。
+#:
+#: ``"*"`` 对所有工具生效。
+_NOTE_FIELD_NAMES: dict[str, dict[str, str]] = {
+    "*": {"book_id": "book"},
+    "list_books": {"current_year_progress": "rows[].cur_year/closed/vouchers"},
+    "query_ledger_detail": {
+        "book_balance": "rows[].bal",
+        "filtered_balance": "rows[].fbal",
+        "counterparty_subjects": "rows[].cp",
+        "counterparty_cash_ambiguous": "rows[].ambig",
+    },
+    "get_fund_line": {"issue_count": "summary.issues"},
+    "search_vouchers": {
+        "counterparty_cash_ambiguous": "entries[].ambig",
+        "counterparty_cash": "entries[].cash",
+        "counterparty_totals": "rows[].cp_totals",
+        "items": "rows",
+        "group_totals": "group_summary",
+        "group_total": "group_summary.group_total",
+    },
+    "ledger_balance": {
+        "check": "trial_balance",
+        "closing": "rows[].bal",
+        "opening": "rows[].open",
+        "included_in_totals": "rows[].leaf",
+        "period_debit": "p_dr", "period_credit": "p_cr",
+        "ytd_debit": "ytd_dr", "ytd_credit": "ytd_cr",
+        "entries": "period_rows[].cnt",
+    },
+    "income_expense_trend": {"totals.subjects_included": "subjects_included"},
+    "render_report": {"totals.subjects_included": "subjects_included"},
+    "find_subjects": {"by_book": "summary.by_book"},
+}
 
-_DIR_NOTE_RE = re.compile(r"direction 为会计方向（DEBIT 借方=收钱 / CREDIT 贷方=付钱）")
+_IDENT_EDGE_BEFORE = r"(?<![A-Za-z0-9_.])"
+_IDENT_EDGE_AFTER = r"(?![A-Za-z0-9_])"
+
+
+def _note_field_pattern(tool: Optional[str]) -> tuple[Optional[re.Pattern[str]], dict[str, str]]:
+    mapping = {**_NOTE_FIELD_NAMES["*"], **_NOTE_FIELD_NAMES.get(tool or "", {})}
+    cached = _NOTE_PATTERN_CACHE.get(tool or "")
+    if cached is None:
+        keys = sorted(mapping, key=len, reverse=True)
+        cached = re.compile(
+            _IDENT_EDGE_BEFORE + "(" + "|".join(re.escape(k) for k in keys) + ")" + _IDENT_EDGE_AFTER)
+        _NOTE_PATTERN_CACHE[tool or ""] = cached
+    return cached, mapping
+
+
+_NOTE_PATTERN_CACHE: dict[str, re.Pattern[str]] = {}
+
+
+def _rename_note_fields(text: str, tool: Optional[str]) -> str:
+    pattern, mapping = _note_field_pattern(tool)
+    return pattern.sub(lambda m: mapping[m.group(1)], text)
+
+
+def rename_output_fields(text: str, tool: str) -> str:
+    """把一段说明（工具 description）里的出参字段名换成紧凑输出里的名字。
+
+    与 notes 用**同一张表**：工具说明和 notes 都是按出参模型的字段名写的，
+    而默认发给 agent 的是紧凑格式 —— 说明里写 ``items[]`` / ``check`` /
+    ``period_debit``，agent 拿到的却是 ``rows[]`` / ``trial_balance`` / ``p_dr``。
+    """
+    return _rename_note_fields(text, tool) if text else text
+
+
+#: 严格模式（测试用）：渲染时把紧凑 notes 里「被紧凑格式改名或删掉」的字段名记下来。
+STRICT_NOTE_FIELDS = False
+NOTE_FIELD_ORPHANS: list[tuple[str, str, str]] = []
+
+_SNAKE_IDENT_RE = re.compile(r"(?<![A-Za-z0-9_.\[])([A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)+)(?![A-Za-z0-9_(])")
+_QUOTED_RE = re.compile(r"'[^']*'|\"[^\"]*\"")
+
+
+def _collect_keys(obj: Any, out: set[str], *, non_empty_only: bool = False) -> None:
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if not non_empty_only or v not in (None, "", [], {}):
+                out.add(str(k))
+            _collect_keys(v, out, non_empty_only=non_empty_only)
+    elif isinstance(obj, list):
+        for v in obj:
+            _collect_keys(v, out, non_empty_only=non_empty_only)
+
+
+def orphan_note_fields(envelope: dict[str, Any], payload: dict[str, Any],
+                       known: frozenset[str] = frozenset()) -> list[str]:
+    """紧凑 notes 里提到、却被紧凑格式改名或删掉的出参字段名。
+
+    判据要准，不能把「这次恰好没有这一块」当成错：只报**工具出参里确实有值**、
+    而紧凑输出里**没有这个键**的字段 —— 那正是 agent 会去找却找不到的名字。
+    引号里的内容（产物 id、``source="shared_card:1"`` 这类入参示例）不算；
+    ``known``（各工具的入参名、枚举值、工具名）不算。
+    """
+    notes = envelope.get("notes")
+    if not isinstance(notes, str) or not notes:
+        return []
+    out_keys: set[str] = set()
+    _collect_keys({k: v for k, v in envelope.items() if k != "notes"}, out_keys)
+    payload_keys: set[str] = set()
+    _collect_keys({k: v for k, v in payload.items() if k != "notes"}, payload_keys,
+                  non_empty_only=True)
+    return sorted({
+        ident for ident in _SNAKE_IDENT_RE.findall(_QUOTED_RE.sub("", notes))
+        if ident in payload_keys and ident not in out_keys and ident not in known
+    })
+
+
+_KNOWN_IDENTS: Optional[frozenset[str]] = None
+
+
+def _known_identifiers() -> frozenset[str]:
+    """严格模式下放过的标识符：工具名、全部工具的入参名与枚举取值
+    （notes 常让 agent「改传某参数」，那是入参，不是出参字段）。"""
+    global _KNOWN_IDENTS
+    if _KNOWN_IDENTS is None:
+        from app.mcp.registry import TOOL_SPECS
+        from app.mcp.server import mcp_server
+
+        known = set(TOOL_SPECS)
+        for spec in mcp_server._tool_manager.list_tools():
+            for name, prop in ((spec.parameters or {}).get("properties") or {}).items():
+                known.add(name)
+                for value in (prop or {}).get("enum") or []:
+                    if isinstance(value, str):
+                        known.add(value)
+        _KNOWN_IDENTS = frozenset(known)
+    return _KNOWN_IDENTS
+
 
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
@@ -333,56 +424,6 @@ def _unpack_columnar_rows(block: dict[str, Any]) -> list[dict[str, Any]]:
 
 # --------------------------------------------------------------------- 元信息推导
 
-def _infer_tool_name(payload: dict[str, Any], explicit: Optional[str] = None) -> str:
-    if explicit:
-        return explicit
-    cal = str(payload.get("caliber") or "")
-    # 资金线工具会按 side 返回 bank_statement_line / fund_line_both / shared_card_ledger_line / account_ledger_line
-    if payload.get("source_id") and cal in (
-        "fund_line", "fund_line_both", "bank_statement_line",
-        "shared_card_ledger_line", "account_ledger_line",
-    ):
-        return "get_fund_line"
-    if cal == "shared_card_voucher_links":
-        return "manage_shared_card_links" if "action" in payload else "get_shared_card_links"
-    mapping = {
-        "navigation": "list_books",
-        "books": "list_books",
-        "book_overview": "get_book_overview",
-        "accounting_context": "get_book_overview",
-        "fund_sources": "fund_sources",
-        "subject": "find_subjects",
-        "ledger": "ledger_balance",
-        "ledger_balance": "ledger_balance",
-        "ledger_detail": "query_ledger_detail",
-        "account_ledger_line": "query_ledger_detail",
-        "monthly_detail": "query_ledger_detail",
-        "voucher": "search_vouchers",
-        "global_search": "global_search",
-        "fund_line": "get_fund_line",
-        "fund_line_both": "get_fund_line",
-        "bank_statement_line": "get_fund_line",
-        "shared_card_ledger_line": "get_fund_line",
-        "shared_card_links": "get_shared_card_links",
-        "report_design": "get_report_design",
-        "report_modify": "modify_report",
-        "report_change": "modify_report",
-        "book_notes": "update_book_notes",
-        "batch_query": "batch_query",
-        "artifact_slice": "read_artifact",
-        "proposal": "get_change_proposal",
-    }
-    if cal in mapping:
-        return mapping[cal]
-    if cal == "report":
-        if "series" in payload or "totals" in payload:
-            return "income_expense_trend"
-        return "render_report"
-    if cal == "error" or payload.get("error"):
-        return "error"
-    return cal or "finance_mcp"
-
-
 def _human_caliber(payload: dict[str, Any], tool: str) -> str:
     raw_cal = str(payload.get("caliber") or "")
     if raw_cal == "error" or payload.get("error"):
@@ -547,16 +588,9 @@ def _clean_notes(
     drop_zero_list: bool = True,
     tool: Optional[str] = None,
 ) -> Optional[str]:
-    dir_target = "book_rows[].dr" if tool == "get_fund_line" else "rows[].dr"
-    dir_repl = f"{dir_target} 为会计方向（D 借方=收钱 / C 贷方=付钱）"
     if not isinstance(notes, list):
         text = str(notes).strip() if notes else ""
-        if not text:
-            return None
-        text = _DIR_NOTE_RE.sub(dir_repl, text)
-        for pat, repl in _NOTE_COMPACT_REWRITES:
-            text = pat.sub(repl, text)
-        return text or None
+        return _rename_note_fields(text, tool) if text else None
     out: list[str] = []
     seen: set[str] = set()
     for item in notes:
@@ -572,9 +606,7 @@ def _clean_notes(
             m_zero = _ZERO_OMIT_NOTE_RE.match(text)
             if m_zero:
                 text = f"已隐藏 {m_zero.group(1)} 个全零科目（查看请传 include_zero=true）"
-        text = _DIR_NOTE_RE.sub(dir_repl, text)
-        for pat, repl in _NOTE_COMPACT_REWRITES:
-            text = pat.sub(repl, text)
+        text = _rename_note_fields(text, tool)
         if text not in seen:
             seen.add(text)
             out.append(text)
@@ -2639,7 +2671,7 @@ def _render_error(
     tool_name: Optional[str] = None,
     call_args: Optional[dict[str, Any]] = None,
 ) -> str:
-    tool = _infer_tool_name(payload, tool_name)
+    tool = tool_name or "error"
     err = payload.get("error") if isinstance(payload.get("error"), dict) else {}
     code = str(err.get("code") or "error")
     message = str(err.get("message") or "").strip()
@@ -2722,13 +2754,53 @@ def _append_paging_and_artifact_next(
     return ordered[:3]
 
 
+#: 工具名 → 主体渲染器。**按工具名分派**，不再从 ``caliber`` 反推是哪个工具：
+#: 协议入口、``batch_query``、大结果溢出与资源读取都知道自己在渲染哪个工具，
+#: 反推只会在改 caliber 或加工具时悄悄走错分支。表外的工具走通用渲染。
+#: ``fund_sources`` 不是工具，是资源 ``cwq://books/{id}/fund-sources`` 的渲染名。
+_BODY_RENDERERS: dict[str, Any] = {
+    "query_ledger_detail": lambda p, *, tool, book, period, call_args:
+        _render_query_ledger_detail(p, book=book, period=period, call_args=call_args),
+    "ledger_balance": lambda p, *, tool, book, period, call_args:
+        _render_ledger_balance(p, book=book, call_args=call_args),
+    "search_vouchers": lambda p, *, tool, book, period, call_args:
+        _render_search_vouchers(p, book=book, call_args=call_args),
+    "find_subjects": lambda p, *, tool, book, period, call_args:
+        _render_find_subjects(p, book=book, call_args=call_args),
+    "list_books": lambda p, *, tool, book, period, call_args: _render_list_books(p),
+    "get_book_overview": lambda p, *, tool, book, period, call_args:
+        _render_book_overview(p, book=book),
+    "global_search": lambda p, *, tool, book, period, call_args: _render_global_search(p),
+    "get_fund_line": lambda p, *, tool, book, period, call_args:
+        _render_fund_line(p, call_args=call_args),
+    "get_shared_card_links": lambda p, *, tool, book, period, call_args:
+        _render_shared_card_links(p),
+    "fund_sources": lambda p, *, tool, book, period, call_args:
+        _render_fund_sources_resource(p),
+    "income_expense_trend": lambda p, *, tool, book, period, call_args:
+        _render_income_expense_trend(p),
+    "render_report": lambda p, *, tool, book, period, call_args: _render_report_result(p),
+    "propose_voucher_changes": lambda p, *, tool, book, period, call_args:
+        _render_proposal_result(p, tool=tool),
+    "propose_accounting_changes": lambda p, *, tool, book, period, call_args:
+        _render_proposal_result(p, tool=tool),
+    "get_change_proposal": lambda p, *, tool, book, period, call_args:
+        _render_proposal_result(p, tool=tool),
+}
+
+
 def render_compact(
     payload: dict[str, Any],
     *,
     tool_name: Optional[str] = None,
     call_args: Optional[dict[str, Any]] = None,
+    check_notes: bool = True,
 ) -> str:
-    """将任意 MCP 工具出参 dict 无损渲染为面向 LLM 消费的紧凑结构化 JSON。"""
+    """将任意 MCP 工具出参 dict 无损渲染为面向 LLM 消费的紧凑结构化 JSON。
+
+    ``check_notes=False``：只用来量字节的中间渲染（大结果溢出收敛时），不发给
+    agent，严格模式下不检查 notes 字段名。
+    """
     if not isinstance(payload, dict):
         return json.dumps(payload, ensure_ascii=False, separators=(",", ":"), default=str)
 
@@ -2742,46 +2814,16 @@ def render_compact(
     if payload.get("caliber") == "batch_query" and isinstance(payload.get("results"), list):
         return _render_batch_query(payload)
 
-    tool = _infer_tool_name(payload, eff_tool_hint)
+    tool = eff_tool_hint or "unknown"
     caliber = _human_caliber(payload, tool)
     book = _extract_book(payload, book_names)
     period = _extract_period(payload, tool)
 
     next_calls: list[dict[str, Any]] = []
-    if tool == "query_ledger_detail":
-        body, total, returned, truncated, next_calls = _render_query_ledger_detail(
-            payload, book=book, period=period, call_args=eff_args
-        )
-    elif tool == "ledger_balance":
-        body, total, returned, truncated, next_calls = _render_ledger_balance(
-            payload, book=book, call_args=eff_args
-        )
-    elif tool == "search_vouchers":
-        body, total, returned, truncated, next_calls = _render_search_vouchers(
-            payload, book=book, call_args=eff_args
-        )
-    elif tool == "find_subjects":
-        body, total, returned, truncated, next_calls = _render_find_subjects(
-            payload, book=book, call_args=eff_args
-        )
-    elif tool == "list_books":
-        body, total, returned, truncated, next_calls = _render_list_books(payload)
-    elif tool == "get_book_overview":
-        body, total, returned, truncated, next_calls = _render_book_overview(payload, book=book)
-    elif tool == "global_search":
-        body, total, returned, truncated, next_calls = _render_global_search(payload)
-    elif tool == "get_fund_line":
-        body, total, returned, truncated, next_calls = _render_fund_line(payload, call_args=eff_args)
-    elif tool == "get_shared_card_links":
-        body, total, returned, truncated, next_calls = _render_shared_card_links(payload)
-    elif tool == "fund_sources":
-        body, total, returned, truncated, next_calls = _render_fund_sources_resource(payload)
-    elif tool == "income_expense_trend":
-        body, total, returned, truncated, next_calls = _render_income_expense_trend(payload)
-    elif tool == "render_report":
-        body, total, returned, truncated, next_calls = _render_report_result(payload)
-    elif tool in ("propose_voucher_changes", "propose_accounting_changes", "get_change_proposal"):
-        body, total, returned, truncated, next_calls = _render_proposal_result(payload, tool=tool)
+    renderer = _BODY_RENDERERS.get(tool)
+    if renderer is not None:
+        body, total, returned, truncated, next_calls = renderer(
+            payload, tool=tool, book=book, period=period, call_args=eff_args)
     else:
         # 通用工具（manage_shared_card_links / get_report_design /
         # modify_report / update_book_notes / read_artifact 等）
@@ -2899,6 +2941,10 @@ def render_compact(
     )
     if final_next:
         envelope_out["next"] = final_next
+
+    if STRICT_NOTE_FIELDS and check_notes:
+        for ident in orphan_note_fields(envelope_out, payload, _known_identifiers()):
+            NOTE_FIELD_ORPHANS.append((tool, ident, str(envelope_out.get("notes"))))
 
     return json.dumps(envelope_out, ensure_ascii=False, separators=(",", ":"), default=str)
 

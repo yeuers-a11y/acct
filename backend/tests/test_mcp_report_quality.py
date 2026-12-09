@@ -96,7 +96,8 @@ def test_模板引用的科目不存在时默认不出数(db, book, subjects, pr
     payload = failure.result.structured_content
     assert payload["quality"] == "DEGRADED"
     assert payload["checks"]["missing_subject_codes"] == ["2232"]
-    assert payload["rows"] == []
+    # 错误回执不再按出参模型造「空数据」占位：没有算出来的行就不出现 rows 键。
+    assert "rows" not in payload
 
 
 def test_确认要降级结果时返回带标记的表(db, book, subjects, principal):

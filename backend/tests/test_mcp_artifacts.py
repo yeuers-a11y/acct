@@ -218,7 +218,7 @@ def test_工具调用会真的落文件(db, book, make_voucher, admin_user,
     # **预览不改页长**：paging.returned 说「这次内联了 1 条」，页长仍是 50 ——
     # 按 returned 估翻页次数会把一整年的账算成几十页（B1）。
     assert result.paging.returned == len(result.items)
-    assert result.paging.page_size_effective == 50
+    assert result.paging.page_size_effective == 20, "明细类工具签名默认 20 条"
     assert result.paging.has_more is False
     # **本页被截了**要写在分页块里：`has_more=false` 只说没有下一页，
     # 这一页本身少了行 —— 只看 has_more 会把「截过」读成「拿全了」。
@@ -422,7 +422,11 @@ def test_紧凑默认模式按紧凑字节判阈值且artifact_bytes记完整JSO
         ctx=make_ctx(),
     )
     assert spilled.artifact is not None
-    assert spilled.artifact.bytes == raw_json_bytes
+    # 文件里是完整的**紧凑** JSON（与内联同一套词汇），bytes 记的是文件本身的大小。
+    on_disk = artifacts.resolve(spilled.artifact.artifact_id).read_bytes()
+    assert spilled.artifact.bytes == len(on_disk)
+    assert json.loads(on_disk) == json.loads(render_compact(json.loads(sample.model_dump_json())))
+    assert raw_json_bytes > 0
     spilled_compact_len = len(
         render_compact(json.loads(spilled.model_dump_json())).encode("utf-8")
     )
@@ -436,7 +440,7 @@ def test_紧凑默认模式按紧凑字节判阈值且artifact_bytes记完整JSO
         ctx=make_ctx(),
     )
     assert both.artifact is not None
-    assert both.artifact.bytes == raw_json_bytes
+    assert both.artifact.bytes == len(artifacts.resolve(both.artifact.artifact_id).read_bytes())
     both_json = both.model_dump_json()
     both_wire = len(both_json.encode("utf-8")) + len(
         render_compact(json.loads(both_json)).encode("utf-8")

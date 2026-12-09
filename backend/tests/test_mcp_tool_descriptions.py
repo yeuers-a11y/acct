@@ -155,8 +155,15 @@ def test_对外说明与函数docstring同源(tools):
     assert set(functions) == EXPECTED_TOOLS, (
         f"没找齐工具函数：缺 {EXPECTED_TOOLS - set(functions)}"
     )
+    from app.mcp.compact import rename_output_fields
+    from app.mcp.pipeline import compact_enabled
+
     for t in tools:
         doc = functions[t.name].__doc__ or ""
+        # 紧凑格式下 list_tools 会把出参字段名换成紧凑输出里的名字（与 notes 同一张表），
+        # 这是出口的确定性改写，不是另写一份说明。
+        if compact_enabled():
+            doc = rename_output_fields(doc, t.name)
         assert _effective(t.description or "") == doc, (
             f"工具 {t.name} 的对外说明与函数 docstring 不一致 —— "
             f"对外：{_effective(t.description or '')[:60]!r}，"
@@ -200,12 +207,17 @@ def test_最容易说错话的口径写进了说明(tools):
     每条都对应一次真实可发生的错：把计提当付款、把科目名当能搜、把分录金额
     当凭证合计、把跨年科目 id 当同一个、把余额方向按自然方向反推。
     """
+    from app.mcp.pipeline import compact_enabled
+
     descriptions = {t.name: _effective(t.description or "") for t in tools}
 
     required = {
+        # 字段名按 agent 实际收到的格式钉（紧凑格式下 items[] → rows[]、
+        # counterparty_cash → entries[].cash，见 compact._NOTE_FIELD_NAMES）。
         "search_vouchers": ["不搜科目名", "单条分录", "version",
-                            "counterparty_cash", "整张凭证",
-                            "items[]", "voucher_no", "paging"],
+                            "cash=true", "整张凭证",
+                            "rows[]" if compact_enabled() else "items[]",
+                            "凭证号", "paging"],
         "ledger_balance": ["符号", "query_ledger_detail", "结转"],
         "query_ledger_detail": ["search_vouchers", "相反", "paging"],
         "find_subjects": ["年度", "分页"],

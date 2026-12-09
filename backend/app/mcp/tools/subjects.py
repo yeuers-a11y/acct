@@ -32,7 +32,8 @@ from app.mcp.tools.base import (
     LooseText,
     OptionalBookRef,
     Page,
-    PageSize,
+    DETAIL_PAGE_SIZE,
+    DetailPageSize,
     Period,
     Year,
     add_readonly_tool,
@@ -182,7 +183,7 @@ def find_subjects(
     include_balance: Annotated[bool, Field(description="顺带返回本页科目最新期末余额（默认 false）")] = False,
     period: Period = None,
     page: Page = 1,
-    page_size: PageSize = None,
+    page_size: DetailPageSize = DETAIL_PAGE_SIZE,
 ) -> FindSubjectsResult:
     tc = current_tool_context(ctx)
     db = tc.db

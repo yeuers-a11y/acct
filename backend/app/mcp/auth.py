@@ -39,13 +39,11 @@ from __future__ import annotations
 import hashlib
 import hmac
 import secrets
-import threading
-import weakref
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Any, Optional
+from typing import Optional
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
@@ -102,111 +100,70 @@ def now_utc() -> datetime:
 
 # --------------------------------------------------------------------- 限流
 
-#: 每小时调用次数的计数状态。键是**用户 id**，值是 ``(窗口起点, 次数)``。
+#: 每小时调用计数：**每个用户一行**，在 ``mcp_rate_bucket``（UNLOGGED，迁移 0078）。
 #:
-#: **为什么用内存而不是数据库。**
-#: 令牌**永不过期** ⇒ 泄漏窗口是无限的。吊销是唯一的事后手段，而限流是
-#: 唯一能压住「被拿去批量导出数据」这一形态的**事前**手段 —— 它要在每次
-#: 调用前给出判断，所以必须便宜。
+#: **为什么在库里、不在进程内存里。** 生产多 worker，内存计数是每进程一份：
+#: 实际上限是「配置值 × worker 数」，而且连接粘在哪个 worker 上，数出来就不一样
+#: （2026-11-29 撞 600 那次，全小时的请求全记在同一个 worker 上）。限流是
+#: 「令牌永不过期」前提下唯一的**事前**防线，口径必须只有一份。
 #:
-#: **多进程下它是每进程一份**（生产 4 worker）。但**连接会粘在少数 worker 上**
-#: （上游只有一个 server），所以真正卡人的往往不是「× worker 数」那个更大的
-#: 理论值，而是**某一个 worker 自己的那一份**。2026-11-29 撞 600 那次：
-#: 全小时总请求约 600（审计里 403 次工具调用 + 协议往返），全记在同一个
-#: worker 上 —— 上限 600 当场生效，×4 那个数没帮上忙。
+#: **为什么键是用户而不是令牌（审查 L-26）。** 键是令牌的话，同一个用户发
+#: 10 枚令牌就能拿到 10 倍配额。键是用户：**换令牌不换桶**。
 #:
 #: **数的不只是工具调用**：协议层往返（``initialize`` / ``tools/list`` /
-#: ``ping``）同样过鉴权、同样计一次数，而审计表只记真正的工具调用 ——
-#: 这就是「审计里 403 次却撞上 600」的原因，也是把它从 600 抬到 6000 的理由。
+#: ``ping``）同样过鉴权、同样计一次数 —— 所以上限是 6000 而不是审计里看到的
+#: 工具调用数量级。
 #:
-#: **后续项（DB 版）**：把这个字典换成一张计数表（或 Redis），就能把
-#: 「× worker 数」这个放大系数去掉，也能让「换一枚令牌」不再换桶。
-#: 那是较大的改动（每次调用一次写放大），这里先做前一半。
-#:
-#: **为什么键是用户而不是令牌（审查 L-26）。** 以前键是 ``token_id``，
-#: 于是「换一枚令牌」就换一个桶：同一个用户发 10 枚令牌就能拿到 10 倍的
-#: 配额，而令牌**永不过期**、泄漏窗口无限 —— 那等于限流形同虚设。键改成
-#: 用户之后，**换令牌不换桶**：一个人一共只能用一个桶。
-_RATE_STATE: dict[tuple[str, int], tuple[datetime, int]] = {}
-_RATE_LAST_PRUNED: Optional[datetime] = None
+#: 一条语句完成「新窗口清零 / 同窗口加一」并拿回计数，没有读后写的竞态。
+_RATE_BUMP_SQL = text("""
+    INSERT INTO mcp_rate_bucket (user_id, window_start, calls)
+    VALUES (:user_id, :window_start, 1)
+    ON CONFLICT (user_id) DO UPDATE SET
+        calls = CASE WHEN mcp_rate_bucket.window_start = EXCLUDED.window_start
+                     THEN mcp_rate_bucket.calls + 1 ELSE 1 END,
+        window_start = EXCLUDED.window_start
+    RETURNING calls
+""")
 
-#: **单次请求内**的「是不是全局只读查询账号」结果。键是 ``Session`` 的 id。
-#:
-#: **为什么只缓存一次请求、不跨请求。** 账号类型被改（把标记打开/关掉）之后，
-#: 下一次调用**必须**立刻按新类型判 —— 所以绝不能做带 TTL 的跨请求缓存。
-#:
-#: **为什么要缓存。** 一次工具调用里 ``is_readonly_all_books`` 会被问好几遍
-#: （``accessible_books`` 一遍、每个 ``require_book`` 在授权表查不到行时
-#: 又一遍），而这个标记**在一次调用里不可能变**（同一个事务快照）。
-#: 不缓存的话，「跨账套查 3 本账」就会把同一行 ``sys_user`` 读 4 遍。
-#:
-#: **键用会话对象而不是线程**：会话就是这次调用的事务边界，比线程局部更准
-#: （一个线程可能先后服务两次调用）。用 ``id()`` 做键、值里存会话的**弱引用**。
-#:
-#: **为什么是弱引用而不是会话本身。** 值里存会话本身会**持有强引用**，于是
-#: 那个会话永远不会被 GC：MCP 每次调用开一个会话、用完就关，可缓存把它攥在
-#: 手里不放，``_session_alive`` 于是恒为真、清理逻辑一次都不生效 —— 实测连着
-#: 调 120 次工具，这个字典从 0 条涨到 120 条，**一个都没清掉**。换成弱引用
-#: 之后会话一关就被回收，条目随之失效，清理才真的起作用。
-#:
-#: **弱引用为什么仍能防 ``id()`` 复用。** 弱引用活着 ⟺ 对象活着 ⟺ 那个 ``id()``
-#: 还是它的；弱引用死了（``ref() is None``）就说明对象已回收、那个 ``id()``
-#: 可能被别的对象复用 —— 此时这条缓存本来就该作废。
-_READONLY_FLAG_CACHE: dict[tuple[int, int], tuple["weakref.ref[Any]", bool]] = {}
-_READONLY_FLAG_LOCK = threading.Lock()
+
+#: 会话上记「一次请求内不会变的结论」的那个键（``Session.info`` 字典）。
+_SESSION_MEMO_KEY = "mcp_auth_memo"
+
+
+def _session_memo(db: Session, key: tuple, compute):
+    """在**这次调用的会话**上记一个结论：同一会话里再问，直接拿上次的答案。
+
+    **为什么只记一次请求、不跨请求。** 吊销、轮换、停用、改账号类型之后，
+    下一次调用**必须**立刻按新状态判 —— 所以绝不能做带 TTL 的跨请求缓存。
+
+    **为什么要记。** 一次写类调用里同一枚令牌的时效判据会被问好几遍（前置筛、
+    领域层入口、冻结出参时各一遍），一次跨账套查询里「是不是全局只读账号」
+    也会被问好几遍；而这些判据**在同一个事务快照里不可能变**。
+
+    **为什么挂在 ``Session.info`` 上。** 会话就是这次调用的事务边界，``info``
+    跟着会话生、跟着会话回收 —— 不需要模块级字典、弱引用与手动清理
+    （从前那套按 ``id(db)`` 做键的字典，曾因为值里攥着会话的强引用而一条都
+    清不掉）。键里带主体 id：同一个会话里问第二个账号不能命中第一个账号的答案。
+    ``None`` 也是一个结论（「不可用」），同样记住。
+    """
+    info = getattr(db, "info", None)
+    if not isinstance(info, dict):
+        return compute()
+    memo = info.setdefault(_SESSION_MEMO_KEY, {})
+    if key in memo:
+        return memo[key]
+    value = compute()
+    memo[key] = value
+    return value
 
 
 def _readonly_flag_cached(db: Session, user_id: int) -> bool:
-    """读账号类型标记，**同一次请求内**只查一次库。
+    """读账号类型标记，**同一次请求内**只查一次库。"""
+    def compute() -> bool:
+        user = db.get(SysUser, user_id)
+        return bool(user is not None and user.is_readonly_all_books)
 
-    **键里必须带 user_id。** 缓存的值是「某一个账号是不是全局只读查询
-    账号」—— 同一个会话里问第二个账号时，命中的是第一个账号的答案。而这个
-    标记决定「这个账号能不能看见全部账套」，与 :data:`_TOKEN_CURRENT_CACHE`
-    一样把主体 id 放进键里。
-    """
-    key = (id(db), int(user_id))
-    with _READONLY_FLAG_LOCK:
-        hit = _READONLY_FLAG_CACHE.get(key)
-        if hit is not None and hit[0]() is db:
-            return hit[1]
-    user = db.get(SysUser, user_id)
-    flag = bool(user is not None and user.is_readonly_all_books)
-    with _READONLY_FLAG_LOCK:
-        _READONLY_FLAG_CACHE[key] = (weakref.ref(db), flag)
-        # 只留当前活跃的会话：MCP 每次调用开一个会话，用完就关，
-        # 不清理的话这个字典会随着调用次数一直涨。
-        if len(_READONLY_FLAG_CACHE) > 64:
-            for stale in [k for k, (ref, _f) in _READONLY_FLAG_CACHE.items()
-                          if ref() is None]:
-                _READONLY_FLAG_CACHE.pop(stale, None)
-        if len(_READONLY_FLAG_CACHE) > 512:
-            for stale in list(_READONLY_FLAG_CACHE)[:len(_READONLY_FLAG_CACHE) - 256]:
-                _READONLY_FLAG_CACHE.pop(stale, None)
-    return flag
-
-
-#: **单次请求内**的「这枚令牌是不是本人现在在用的那枚」结果。
-#: 键是 ``(会话 id, token_id, owner_user_id)``。
-#:
-#: **为什么只缓存一次请求、不跨请求。** 吊销、轮换、停用、能力位被关掉之后，
-#: 下一次调用**必须**立刻按新状态判 —— 所以绝不能做带 TTL 的跨请求缓存。
-#:
-#: **为什么要缓存。** 一次写类调用里，同一枚令牌的时效判据会被问好几遍：
-#: MCP 前置筛一遍（``require_propose_capability`` 先 ``_require_current_token_row``
-#: 再 ``token_can_propose``，各查一次）、领域层入口一遍、冻结完出参时
-#: ``serialize`` 再一遍。实测 ``propose_accounting_changes`` 一次调用里
-#: ``mcp_token`` 被查 5 遍、``sys_user`` 3 遍 —— 而这个判据**在同一个事务
-#: 快照里不可能变**（一次调用跑在一个事务里，吊销是别人家的事）。
-#: 缓存的作用域是**会话**而不是时间，所以不引入任何「读到旧值」的窗口。
-#:
-#: **为什么缓存的是 ``None`` 也算命中**：``None`` 是「不可用」这个结论本身，
-#: 同一个事务里再问一遍仍然是同一个结论，不必重查一遍去确认。
-#:
-#: **值里存的是会话的弱引用**（理由与 :data:`_READONLY_FLAG_CACHE` 同一份）：
-#: 存会话本身会持有强引用、让会话永不 GC，于是清理逻辑一次都不生效。
-_TOKEN_CURRENT_CACHE: dict[tuple[int, int, int],
-                           tuple["weakref.ref[Any]", Optional["McpToken"]]] = {}
-_TOKEN_CURRENT_LOCK = threading.Lock()
+    return _session_memo(db, ("readonly_all_books", int(user_id)), compute)
 
 
 def _token_current_cached(db: Session, token_id: Optional[int],
@@ -214,63 +171,42 @@ def _token_current_cached(db: Session, token_id: Optional[int],
     """查这枚令牌是不是本人现在在用的那枚，**同一次请求内**只查一次库。"""
     if token_id is None:
         return None
-    key = (id(db), int(token_id), int(owner_user_id))
-    with _TOKEN_CURRENT_LOCK:
-        hit = _TOKEN_CURRENT_CACHE.get(key)
-        if hit is not None and hit[0]() is db:
-            return hit[1]
-    row = _token_is_current_uncached(db, token_id, owner_user_id)
-    with _TOKEN_CURRENT_LOCK:
-        _TOKEN_CURRENT_CACHE[key] = (weakref.ref(db), row)
-        if len(_TOKEN_CURRENT_CACHE) > 64:
-            for stale in [k for k, (ref, _row) in _TOKEN_CURRENT_CACHE.items()
-                          if ref() is None]:
-                _TOKEN_CURRENT_CACHE.pop(stale, None)
-        if len(_TOKEN_CURRENT_CACHE) > 512:
-            for stale in list(_TOKEN_CURRENT_CACHE)[:len(_TOKEN_CURRENT_CACHE) - 256]:
-                _TOKEN_CURRENT_CACHE.pop(stale, None)
-    return row
+    return _session_memo(
+        db, ("token_current", int(token_id), int(owner_user_id)),
+        lambda: _token_is_current_uncached(db, token_id, owner_user_id))
 
 
 #: ``mcp_token.last_used_at`` 写库节流间隔（秒）：``unused_days`` 按天统计，
 #: 60 秒内重复请求无需反复 UPDATE + COMMIT 同一行，避免并发调用在行锁上串行化。
 _LAST_USED_MIN_INTERVAL = timedelta(seconds=60)
-_RATE_LOCK = threading.Lock()
 
 
-def check_rate_limit(user_id: int, limit: Optional[int] = None) -> None:
+def check_rate_limit(user_id: int, limit: Optional[int] = None, *,
+                     db: Optional[Session] = None) -> None:
     """每小时调用次数上限。超了抛 ``McpRateLimited``。
 
-    **计数键是用户**（同一个用户的所有令牌共用一个桶），见 ``_RATE_STATE``
-    上面的说明。传进来的是**已经解析好的** user_id（``McpPrincipal.user_id``，
-    就是 ``verify_token`` 查出来的 ``mcp_token.user_id``），所以这里不再
-    回查令牌归属 —— 以前那次回查要另开一个会话、另借一条 PG 连接，而鉴权
-    本身已经开着一条；池里只剩一条空闲时，新请求就必然卡满 ``pool_timeout``
-    或被判成 401（2026-11-21 审查，见 ``asgi._verify``）。
-
-    窗口按**自然小时**对齐（``now`` 截断到整点）。固定窗口比滑动窗口便宜
+    窗口按**自然小时**对齐（``now`` 截断到整点）—— 固定窗口比滑动窗口便宜
     得多，而这里要的只是「一小时里别超过 N 次」这个量级的判断。
+
+    ``db``：在调用方的会话里计数（鉴权中间件传它自己那条会话 —— 不另借一条
+    连接：池里只剩一条空闲时，另开会话的请求会卡满 ``pool_timeout``，
+    见 ``asgi._verify``）。**计数由调用方提交**；这里把本事务的
+    ``synchronous_commit`` 关掉，提交不等刷盘。不传 ``db`` 时自己开一条短事务。
     """
-    global _RATE_LAST_PRUNED
     limit = settings.mcp_max_calls_per_hour if limit is None else limit
     if limit <= 0:
         return
-    now = now_utc()
-    window = now.replace(minute=0, second=0, microsecond=0)
-    key = ("user", user_id)
-    with _RATE_LOCK:
-        start, count = _RATE_STATE.get(key, (window, 0))
-        if start != window:
-            start, count = window, 0
-        count += 1
-        _RATE_STATE[key] = (window, count)
-        # 仅在进入新整点窗口时清理过期条目，避免每次调用都全量扫描字典。
-        if _RATE_LAST_PRUNED != window:
-            stale = [k for k, (started, _c) in _RATE_STATE.items()
-                     if started < window]
-            for stale_key in stale:
-                _RATE_STATE.pop(stale_key, None)
-            _RATE_LAST_PRUNED = window
+    window = now_utc().replace(minute=0, second=0, microsecond=0)
+    params = {"user_id": int(user_id), "window_start": window}
+    if db is None:
+        from app.core.db import SessionLocal
+
+        with SessionLocal.begin() as own:
+            own.execute(text("SET LOCAL synchronous_commit = off"))
+            count = int(own.execute(_RATE_BUMP_SQL, params).scalar_one())
+    else:
+        db.execute(text("SET LOCAL synchronous_commit = off"))
+        count = int(db.execute(_RATE_BUMP_SQL, params).scalar_one())
     if count > limit:
         # 桶键恒为用户：换一枚令牌不换桶，所以文案只能是「该用户」。
         raise McpRateLimited(
@@ -279,8 +215,10 @@ def check_rate_limit(user_id: int, limit: Optional[int] = None) -> None:
 
 def reset_rate_limits() -> None:
     """清空计数（测试用）。"""
-    with _RATE_LOCK:
-        _RATE_STATE.clear()
+    from app.core.db import SessionLocal
+
+    with SessionLocal.begin() as s:
+        s.execute(text("DELETE FROM mcp_rate_bucket"))
 
 
 # --------------------------------------------------------------------- 主体

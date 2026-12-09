@@ -68,6 +68,7 @@ from app.mcp.tools._detail_common import (
     _subject_ref,
 )
 from app.mcp.tools.base import (
+    DETAIL_PAGE_SIZE,
     BookRef,
     DateStr,
     LooseText,
@@ -92,7 +93,7 @@ _DESC_SEARCH = (
     "对方损益/权益类为内部抵消或结转不动钱；付款金额按整张凭证该科目分录合计。"
     "大复合凭证查明细请传 include_entries=true + entries_filter='match_only'（看 matched_tokens 判断分录命中）。"
     "exclude_carry_forward 默认 false（含结转，与 query_ledger_detail prefix 模式相反），统计损益请显式传 true。"
-    "列表在 items[]（含 voucher_no / version / total_debit / total_credit），total 为凭证张数，分页看 paging。"
+    "列表在 items[]（每张带凭证号、version 与借贷合计），total 为凭证张数，分页看 paging。"
 )
 
 
@@ -743,7 +744,7 @@ def search_vouchers(
     )] = "all",
     include_counterparty: Annotated[bool, Field(description="include_entries=true 时附带对侧科目汇总")] = False,
     page: Page = 1,
-    page_size: Annotated[int, Field(description=f"每页凭证数（默认 50，最大 {settings.mcp_max_page_size}）")] = 50,
+    page_size: Annotated[int, Field(description=f"每页凭证数（默认 {DETAIL_PAGE_SIZE}，最大 {settings.mcp_max_page_size}）")] = DETAIL_PAGE_SIZE,
 ) -> SearchVouchersResult:
     tc = current_tool_context(ctx)
     book_obj = resolve_book(tc, book)
@@ -1298,7 +1299,7 @@ def search_vouchers(
     if match_only:
         notes.append(
             "entries_filter=match_only：每张凭证只列出命中科目/金额/摘要过滤的"
-            "分录；total_debit/total_credit 与 counterparty_cash 仍按**整张凭证**算。")
+            "分录；凭证借贷合计与 counterparty_cash 仍按**整张凭证**算。")
     if include_counterparty:
         notes.append(
             "counterparty_totals 是本次输出分录在**同一张凭证内**按反方向科目汇总的金额，"

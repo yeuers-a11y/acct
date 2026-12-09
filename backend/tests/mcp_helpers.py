@@ -72,20 +72,11 @@ def tool_fn(name: str):
 
 
 def _normalize_call_args(name: str, fn, args: dict[str, Any]) -> dict[str, Any]:
-    """与 ``AcctMCPServer.call_tool`` 对齐：统一走 ``normalize_tool_arguments`` 归一别名参数。"""
-    import inspect
-    from app.mcp.errors import McpBadRequest
-    from app.mcp.params import normalize_tool_arguments
+    """与 ``AcctMCPServer.call_tool`` 同一个入口：``pipeline.normalize_arguments``。"""
+    from app.mcp import pipeline
+    from app.mcp.server import mcp_server
 
-    sig = inspect.signature(fn)
-    allowed = {k for k in sig.parameters if k != "ctx"}
-    normalized, err_hints = normalize_tool_arguments(name, args, allowed)
-    if err_hints:
-        allowed_str = "、".join(sorted(allowed)) if allowed else "无"
-        raise McpBadRequest(
-            f"工具 {name} 不接受未知参数：{'、'.join(err_hints)}。允许的参数：{allowed_str}"
-        )
-    return normalized
+    return pipeline.normalize_arguments(mcp_server._tool_manager.get_tool(name), name, args)
 
 
 def call_tool(name: str, principal: Optional[McpPrincipal] = None, **args):

@@ -90,12 +90,8 @@ class McpResult(BaseModel):
     )
     #: 出错的结构化回执。**成功时恒为 null**。
     #:
-    #: 为什么要把它**声明**在出参模型里（而不是只在出错时才塞进字典）：
-    #: 出参模型是运行时校验与 ``structuredContent`` 的唯一契约（outputSchema
-    #: 自 2026-11-18 起不再随 ``tools/list`` 发布，见 ``server.py`` 的
-    #: ``AcctMCPServer``）；出错时回的那个结构体也必须符合本模型 —— 必填
-    #: 字段补上类型对得上的占位值，错误本身放在 ``error`` 里。退回
-    #: ``{code, message}`` 会让按模型对账的客户端与测试直接判不合规。
+    #: 出错时的回执是统一错误信封（``errors.error_payload``）：
+    #: ``caliber="error"`` + ``notes`` + 这个 ``error`` 字段。
     error: Optional[dict[str, Any]] = Field(
         default=None,
         description=("出错的结构化回执：{code, message, detail}；成功时为 null。"

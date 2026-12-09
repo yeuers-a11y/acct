@@ -508,6 +508,30 @@ def _reset_notify_budget():
 
 
 @pytest.fixture(autouse=True)
+def _mcp_紧凑notes字段名严格模式():
+    """紧凑输出的 notes 里不许出现「输出里根本没有」的下划线字段名。
+
+    工具按出参模型的字段名写 notes，紧凑出口按 ``compact._NOTE_FIELD_NAMES``
+    换成紧凑名。哪天有人新写一句 note、提到的字段紧凑格式里改了名或删了，
+    agent 就会去找一个不存在的字段 —— 而这种错不报错、测试也照样绿。
+
+    这里让**每一条**用到紧凑渲染的用例顺手当一次哨兵：渲染时记下孤儿字段名，
+    用例结束时有就判红，并指明是哪个工具、哪句 note。
+    """
+    from app.mcp import compact
+
+    compact.STRICT_NOTE_FIELDS = True
+    compact.NOTE_FIELD_ORPHANS.clear()
+    yield
+    orphans = list(compact.NOTE_FIELD_ORPHANS)
+    compact.NOTE_FIELD_ORPHANS.clear()
+    compact.STRICT_NOTE_FIELDS = False
+    assert not orphans, (
+        "紧凑 notes 提到了输出里不存在的字段名（在 compact._NOTE_FIELD_NAMES 里补映射，"
+        f"或改 note 措辞）：{orphans[:5]}")
+
+
+@pytest.fixture(autouse=True)
 def _隔离原件目录(tmp_path_factory, monkeypatch):
     """把原件目录指到临时目录 —— **测试绝不碰开发者本机的 data/**。
 

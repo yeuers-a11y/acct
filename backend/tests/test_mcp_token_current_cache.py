@@ -170,64 +170,20 @@ def test_令牌不属于本人时一律不可用(token_row, admin_user, db):
             s, token_row.id, admin_user.id + 999)
 
 
-def test_缓存不会随调用次数一直涨(token_row, admin_user):
-    """会话关掉之后它留下的条目必须被清掉 —— 否则这就是一个内存泄漏。
+def test_缓存跟着会话走_不留模块级状态(token_row, admin_user):
+    """结论记在**这次调用的会话**上（``Session.info``），会话没了它也就没了。
 
-    **曾经的真缺陷。** 值里存的是会话本身（强引用），于是那个会话永远不会被
-    GC：``_session_alive`` 恒为真、清理逻辑一次都不生效。实测连着调 120 次
-    工具，两个字典都从 0 条涨到 120 条、**一个都没清掉**。改成弱引用之后会话
-    一关就被回收，条目随之失效。
+    **曾经的真缺陷。** 从前是模块级字典、按 ``id(db)`` 做键，值里一度攥着会话的
+    强引用，于是会话永远不被回收、条目一个都清不掉（连调 120 次涨到 120 条）。
+    现在不再有模块级字典：新会话一定是空的，旧会话的结论不会被别人读到。
     """
-    import gc
-
-    mcp_auth._TOKEN_CURRENT_CACHE.clear()
-    mcp_auth._READONLY_FLAG_CACHE.clear()
-    for index in range(200):
-        with SessionLocal() as s:
-            mcp_auth.token_can_propose(s, token_row.id, admin_user.id)
-            mcp_auth.is_readonly_all_books(s, admin_user.id)
-        # 周期性回收，避免整轮测试把 200 个会话全堆进老年代 —— 这条用例验的是
-        # 「缓存不持有强引用」，不是「CPython 什么时候才肯回收」。真持有强引用
-        # 的话，collect 多少次都不会掉，断言仍然会失败。
-        if index % 25 == 24:
-            gc.collect()
-        # 中途采一次样，只作报错上下文。**条目数本身不能当判据**：
-        # 它取决于 GC 什么时候回收会话，也取决于清理阈值（两个缓存各 64 条），
-        # 实测在 16 ~ 128 之间随机波动 —— 拿它做阈值断言就是在边界上摇摆。
-        # 真正的判据见下面：会话有没有被缓存攥住（alive）。
-        if index == 99:
-            gc.collect()
-            gc.collect()
-            left_mid = (len(mcp_auth._TOKEN_CURRENT_CACHE)
-                        + len(mcp_auth._READONLY_FLAG_CACHE))
-    gc.collect()
+    assert not hasattr(mcp_auth, "_TOKEN_CURRENT_CACHE")
+    assert not hasattr(mcp_auth, "_READONLY_FLAG_CACHE")
     with SessionLocal() as s:
         mcp_auth.token_can_propose(s, token_row.id, admin_user.id)
         mcp_auth.is_readonly_all_books(s, admin_user.id)
-    gc.collect()
-    gc.collect()
-    token_entries = mcp_auth._TOKEN_CURRENT_CACHE
-    flag_entries = mcp_auth._READONLY_FLAG_CACHE
-    left = len(token_entries) + len(flag_entries)
-    alive = (sum(1 for ref, _row in token_entries.values() if ref() is not None)
-             + sum(1 for ref, _flag in flag_entries.values() if ref() is not None))
-    # 判据是「缓存没有攥住会话」。
-    #
-    # **为什么不是条目数**：条目数由两件事决定 —— GC 何时回收会话，
-    # 以及清理阈值（两个缓存各自 64 条）。实测它在 16 ~ 128 之间随机波动，
-    # 恰好在 128 上撞到过 ``left < 128`` 的阈值，于是全量跑时随机红 ——
-    # 那不是回归，是断言把「设计稳态」当成了「泄漏线」。
-    #
-    # **泄漏的真正症状**是会话被强引用攥住（``ref() is not None``）：
-    # 强引用时这条用例早先实测两个字典从 0 条涨到 120 条、一个都没清掉，
-    # 活着的会话数接近调用次数。``alive <= 8`` 抓的正是这个。
-    #
-    # ``left < 200`` 是第二道：会话被回收但**清理完全没跑**时，
-    # 条目会与调用次数同量级（200 次 × 2 个缓存 = 400 条）。
-    assert alive <= 8, (
-        f"200 次调用之后还有 {alive} 条的会话**活着**"
-        f"（缓存条目合计 {left} 条，第 100 次时是 {left_mid} 条）："
-        "会话关了却被缓存攥住 = 内存泄漏")
-    assert left < 200, (
-        f"200 次调用之后还留着 {left} 条（其中 {alive} 条的会话仍活着）："
-        "条目数与调用次数同量级 = 缓存压根没在清理")
+        memo = s.info[mcp_auth._SESSION_MEMO_KEY]
+        assert ("token_current", token_row.id, admin_user.id) in memo
+        assert ("readonly_all_books", admin_user.id) in memo
+    with SessionLocal() as fresh:
+        assert mcp_auth._SESSION_MEMO_KEY not in fresh.info

@@ -1,17 +1,15 @@
 """MCP v2 基础设施超级工具：read_artifact（大结果切片读取）与 batch_query（单轮批量只读查询）。"""
-import inspect
 from typing import Annotated, Any, Optional
 
 from mcp.server.mcpserver import Context
 from mcp.types import CallToolResult
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field
 
-from app.core.config import settings
+from app.mcp import pipeline
 from app.mcp.artifacts import read_artifact_slice
-from app.mcp.audit import WRITE_TOOLS
-from app.mcp.compact import bind_compact_slot, render_compact, reset_compact_slot
-from app.mcp.errors import McpBadRequest, McpForbiddenError, _format_validation_error, to_mcp_error
-from app.mcp.params import normalize_tool_arguments
+from app.mcp.compact import render_compact
+from app.mcp.errors import McpBadRequest, to_mcp_error
+from app.mcp.registry import BATCHABLE_TOOLS, TOOL_SPECS
 from app.mcp.schemas import ArtifactSliceResult, BatchQueryResult
 from app.mcp.tools.base import (
     LooseText,
@@ -31,9 +29,9 @@ _DESC_READ_ARTIFACT = (
 )
 
 _DESC_BATCH_QUERY = (
-    f"单轮并发/连续执行最多 {MAX_BATCH_CALLS} 条只读 MCP 查询，大幅消除多账套盘点、老板月报等多轮工具往返。"
-    "仅允许只读工具（严禁写工具或嵌套 batch_query），每条子调用共享同一次鉴权与参数智能归一，"
-    "且错误完全隔离（单条失败不影响其余条）。"
+    f"一次调用按顺序执行最多 {MAX_BATCH_CALLS} 条只读 MCP 查询，省掉多账套盘点、老板月报这类多轮工具往返。"
+    "仅允许只读工具（写工具与嵌套 batch_query 一律拒绝），子调用与直接调用走同一套参数归一、校验与默认值，"
+    "且错误隔离（单条失败不影响其余条）。"
     "传 calls=[{id?, tool, arguments}]，返回按顺序排列的 results[]（含 ok / summary / error_code）。"
 )
 
@@ -69,43 +67,64 @@ def read_artifact(
     return envelope(ArtifactSliceResult, caliber="artifact_slice", notes=notes, **data)
 
 
-def _readonly_tool_registry() -> dict[str, Any]:
-    """懒加载全部只读工具函数映射（排除写工具与 batch_query 自身防递归）。"""
-    from app.mcp.tools import (
-        analysis,
-        balance,
-        books,
-        fund_line,
-        ledger_detail,
-        proposals,
-        reports,
-        search,
-        sharedcard,
-        subjects,
-        vouchers,
-    )
+def _server_of(ctx: Context):
+    """这次调用所在的服务实例（拿它的工具表）；单测直调时退回内省实例。"""
+    try:
+        return ctx.mcp_server
+    except Exception:  # pragma: no cover - 非请求上下文
+        from app.mcp.server import mcp_server
+        return mcp_server
 
-    candidates = (
-        books.list_books,
-        books.get_book_overview,
-        subjects.find_subjects,
-        search.global_search,
-        vouchers.search_vouchers,
-        balance.ledger_balance,
-        ledger_detail.query_ledger_detail,
-        fund_line.get_fund_line,
-        sharedcard.get_shared_card_links,
-        analysis.income_expense_trend,
-        analysis.render_report,
-        reports.get_report_design,
-        proposals.get_change_proposal,
-        read_artifact,
-    )
-    return {
-        fn.__name__: fn
-        for fn in candidates
-        if fn.__name__ not in WRITE_TOOLS and fn.__name__ != "batch_query"
-    }
+
+def _bare_tool_name(raw: str) -> str:
+    """容忍客户端带服务前缀的工具名（``mcp__Finance__ledger_balance`` → ``ledger_balance``）。"""
+    name = raw.strip()
+    if name in TOOL_SPECS or "__" not in name:
+        return name
+    bare = name.rsplit("__", 1)[-1].strip()
+    return bare if bare in TOOL_SPECS else name
+
+
+def _failed(call_id: str, tool_name: str, code: str, message: str) -> dict[str, Any]:
+    return {"id": call_id, "tool": tool_name, "ok": False, "error_code": code,
+            "error_message": message, "summary": None, "data": None}
+
+
+def _run_one(ctx: Context, server, idx: int, item: Any, include_raw: bool,
+             request_id: str) -> dict[str, Any]:
+    """执行一条子调用。任何失败都收成一条 ``ok=false`` 的结果，不往外抛。"""
+    if not isinstance(item, dict):
+        return _failed(str(idx + 1), "", "bad_request",
+                       f"第 {idx + 1} 项必须是对象 {{tool, arguments}}")
+    call_id = str(item.get("id") or (idx + 1))
+    tool_name = _bare_tool_name(str(item.get("tool") or ""))
+    if tool_name in TOOL_SPECS and tool_name not in BATCHABLE_TOOLS:
+        return _failed(call_id, tool_name, "forbidden",
+                       f"batch_query 仅允许调用只读查询工具，拒绝执行 {tool_name!r}")
+    tool = server._tool_manager.get_tool(tool_name) if tool_name in BATCHABLE_TOOLS else None
+    if tool is None:
+        return _failed(call_id, tool_name, "bad_request",
+                       f"未知只读工具 {tool_name!r}；可用：{', '.join(sorted(BATCHABLE_TOOLS))}")
+    raw_args = item.get("arguments") if "arguments" in item else item.get("args")
+    try:
+        call_args = pipeline.normalize_arguments(tool, tool_name, raw_args or {})
+        kwargs = pipeline.validate_arguments(tool, call_args)
+        with pipeline.compact_slot(tool_name, kwargs):
+            sub_res = tool.fn(ctx=ctx, **kwargs)
+            if isinstance(sub_res, CallToolResult) and sub_res.is_error:
+                err = (sub_res.structured_content or {}).get("error") or {}
+                return _failed(call_id, tool_name, err.get("code") or "error",
+                               err.get("message") or (
+                                   sub_res.content[0].text if sub_res.content else "调用失败"))
+            dumped = sub_res.model_dump(mode="json") if isinstance(sub_res, BaseModel) else (
+                sub_res if isinstance(sub_res, dict) else {"value": sub_res})
+            summary = render_compact(dumped, tool_name=tool_name, call_args=kwargs)
+    except Exception as exc:
+        err = to_mcp_error(exc, request_id=request_id)
+        return _failed(call_id, tool_name, err.code, err.message)
+    return {"id": call_id, "tool": tool_name, "ok": True, "error_code": None,
+            "error_message": None, "summary": summary,
+            "data": dumped if include_raw else None}
 
 
 @mcp_tool(name="batch_query", description=_DESC_BATCH_QUERY)
@@ -122,181 +141,17 @@ def batch_query(
 ) -> BatchQueryResult:
     tc = current_tool_context(ctx)
     if not isinstance(calls, list) or not calls:
-        raise McpBadRequest("calls 必须是非空数组（1~8 条只读调用）")
+        raise McpBadRequest(f"calls 必须是非空数组（1~{MAX_BATCH_CALLS} 条只读调用）")
     if len(calls) > MAX_BATCH_CALLS:
         raise McpBadRequest(f"batch_query 单次最多执行 {MAX_BATCH_CALLS} 条调用，本次收到 {len(calls)} 条")
 
-    # 释放外层只读连接，避免与子工具各自的 tool_context 嵌套占双连接
+    # 释放外层只读连接：每条子调用各自开会话，不嵌套占双连接。
     tc.release_db()
-
-    from app.mcp.server import mcp_server
-
-    registry = _readonly_tool_registry()
-    results: list[dict[str, Any]] = []
-    succeeded = 0
-    failed = 0
-
-    for idx, item in enumerate(calls):
-        if not isinstance(item, dict):
-            failed += 1
-            results.append({
-                "id": str(idx + 1),
-                "tool": "",
-                "ok": False,
-                "error_code": "bad_request",
-                "error_message": f"第 {idx + 1} 项必须是对象 {{tool, arguments}}",
-                "summary": None,
-                "data": None,
-            })
-            continue
-        call_id = str(item.get("id") or (idx + 1))
-        raw_tool_name = str(item.get("tool") or "").strip()
-        tool_name = raw_tool_name
-        # 容忍客户端带服务前缀的工具名（如 mcp__Finance__ledger_balance → ledger_balance），
-        # 但写工具与 batch_query 自身无论是否带前缀一律严格拦截。
-        if tool_name not in registry and tool_name not in WRITE_TOOLS and tool_name != "batch_query" and "__" in tool_name:
-            bare_candidate = tool_name.rsplit("__", 1)[-1].strip()
-            if bare_candidate in registry or bare_candidate in WRITE_TOOLS or bare_candidate == "batch_query":
-                tool_name = bare_candidate
-        raw_args = item.get("arguments") if "arguments" in item else item.get("args")
-        if raw_args is None:
-            raw_args = {}
-        if not isinstance(raw_args, dict):
-            failed += 1
-            results.append({
-                "id": call_id,
-                "tool": tool_name,
-                "ok": False,
-                "error_code": "bad_request",
-                "error_message": "arguments 必须是对象字典",
-                "summary": None,
-                "data": None,
-            })
-            continue
-
-        if tool_name in WRITE_TOOLS or tool_name == "batch_query":
-            failed += 1
-            results.append({
-                "id": call_id,
-                "tool": tool_name,
-                "ok": False,
-                "error_code": "forbidden",
-                "error_message": f"batch_query 仅允许调用只读查询工具，拒绝执行 {tool_name!r}",
-                "summary": None,
-                "data": None,
-            })
-            continue
-
-        fn = registry.get(tool_name)
-        if fn is None:
-            failed += 1
-            results.append({
-                "id": call_id,
-                "tool": tool_name,
-                "ok": False,
-                "error_code": "bad_request",
-                "error_message": f"未知只读工具 {tool_name!r}；可用：{', '.join(sorted(registry))}",
-                "summary": None,
-                "data": None,
-            })
-            continue
-
-        sig = inspect.signature(fn)
-        allowed = {p for p in sig.parameters if p != "ctx"}
-        norm_args, err_hints = normalize_tool_arguments(tool_name, raw_args, allowed)
-        if err_hints:
-            failed += 1
-            results.append({
-                "id": call_id,
-                "tool": tool_name,
-                "ok": False,
-                "error_code": "bad_request",
-                "error_message": f"未知或非法参数：{'、'.join(err_hints)}",
-                "summary": None,
-                "data": None,
-            })
-            continue
-
-        # 与 AcctMCPServer.call_tool 保持一致：紧凑模式下明细/检索类工具未传 page_size 时默认 20 条
-        if (
-            getattr(settings, "mcp_response_format", "compact") == "compact"
-            and tool_name in ("query_ledger_detail", "search_vouchers", "find_subjects", "get_fund_line")
-            and "page_size" in allowed
-            and "page_size" not in norm_args
-        ):
-            norm_args = {**norm_args, "page_size": 20}
-
-        call_kwargs = norm_args
-        tool_meta = mcp_server._tool_manager.get_tool(tool_name)
-        arg_model = getattr(getattr(tool_meta, "fn_metadata", None), "arg_model", None)
-        if arg_model is not None:
-            try:
-                parsed = arg_model.model_validate(norm_args)
-            except ValidationError as exc:
-                failed += 1
-                results.append({
-                    "id": call_id,
-                    "tool": tool_name,
-                    "ok": False,
-                    "error_code": "bad_request",
-                    "error_message": _format_validation_error(exc),
-                    "summary": None,
-                    "data": None,
-                })
-                continue
-            call_kwargs = {
-                k: getattr(parsed, k)
-                for k in norm_args
-                if k in type(parsed).model_fields
-            }
-
-        try:
-            _, sub_slot_token = bind_compact_slot(tool_name=tool_name, call_args=call_kwargs)
-            try:
-                sub_res = fn(ctx=ctx, **call_kwargs)
-                if isinstance(sub_res, CallToolResult) and sub_res.is_error:
-                    err_payload = (sub_res.structured_content or {}).get("error") or {}
-                    failed += 1
-                    results.append({
-                        "id": call_id,
-                        "tool": tool_name,
-                        "ok": False,
-                        "error_code": err_payload.get("code") or "error",
-                        "error_message": err_payload.get("message") or (
-                            sub_res.content[0].text if sub_res.content else "调用失败"
-                        ),
-                        "summary": None,
-                        "data": None,
-                    })
-                    continue
-                dumped = sub_res.model_dump(mode="json") if isinstance(sub_res, BaseModel) else (
-                    sub_res if isinstance(sub_res, dict) else {"value": sub_res}
-                )
-                sub_summary = render_compact(dumped, tool_name=tool_name, call_args=call_kwargs)
-            finally:
-                reset_compact_slot(sub_slot_token)
-            succeeded += 1
-            results.append({
-                "id": call_id,
-                "tool": tool_name,
-                "ok": True,
-                "error_code": None,
-                "error_message": None,
-                "summary": sub_summary,
-                "data": dumped if include_raw else None,
-            })
-        except Exception as exc:
-            err = to_mcp_error(exc, request_id=tc.request_id)
-            failed += 1
-            results.append({
-                "id": call_id,
-                "tool": tool_name,
-                "ok": False,
-                "error_code": err.code,
-                "error_message": err.message,
-                "summary": None,
-                "data": None,
-            })
+    server = _server_of(ctx)
+    results = [_run_one(ctx, server, idx, item, include_raw, tc.request_id)
+               for idx, item in enumerate(calls)]
+    succeeded = sum(1 for r in results if r["ok"])
+    failed = len(results) - succeeded
 
     tc.count(len(results))
     notes = [f"批量执行 {len(results)} 条只读查询：成功 {succeeded}，失败 {failed}。"]

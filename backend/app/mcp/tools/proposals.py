@@ -338,7 +338,6 @@ def register(server) -> None:
     add_proposal_tool(
         server, propose_accounting_changes,
         name=propose_accounting_changes.__name__, title="提交账务变更",
-        destructive=True,
     )
     # 查提案是纯读（只读提案行、按本人收敛），按只读注解注册。
     add_readonly_tool(server, get_change_proposal,

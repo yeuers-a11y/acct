@@ -59,7 +59,7 @@ MCP_INNER_PATH = "/mcp"
 PRINCIPAL_KEY = "mcp_principal"
 
 #: 当前 HTTP 请求的能力快照（用于 ``AcctMCPServer.list_tools`` 按账号能力动态过滤工具）。
-#: 直接在单测里调 ``mcp_server.list_tools()`` 时为 ``None``，返回完整 23 个工具。
+#: 直接在单测里调 ``mcp_server.list_tools()`` 时为 ``None``，返回注册表里的全部工具。
 _CURRENT_REQUEST_CAP: contextvars.ContextVar[Optional[dict]] = contextvars.ContextVar(
     "mcp_current_request_cap", default=None
 )
@@ -187,18 +187,21 @@ class McpAuthMiddleware:
     def _verify(raw: str) -> tuple[McpPrincipal, bool]:
         with SessionLocal() as db:
             principal = verify_token(db, raw)
-            # 限流：**令牌永不过期 ⇒ 泄漏窗口是无限的** ⇒ 吊销是唯一的事后
-            # 手段，限流是唯一能压住「被拿去批量导出」的**事前**手段。
-            # 放在令牌校验之后 —— 先确认这个令牌是真的，再去数它用了几次。
-            check_rate_limit(principal.user_id)
             readonly_all = (
                 bool(principal.is_readonly_all_books)
                 if principal.is_readonly_all_books is not None
                 else is_readonly_all_books(db, principal.user_id)
             )
-            # 仅在 verify_token 确实刷新了 last_used_at（节流窗口已过）时提交，
-            # 避免每次只读调用都做一次 WAL fsync 与令牌行锁争抢。
-            if db.dirty or db.new or db.deleted:
+            # 限流：**令牌永不过期 ⇒ 泄漏窗口是无限的** ⇒ 吊销是唯一的事后
+            # 手段，限流是唯一能压住「被拿去批量导出」的**事前**手段。
+            # 放在令牌校验之后 —— 先确认这个令牌是真的，再去数它用了几次。
+            #
+            # 计数行在 UNLOGGED 表里、本事务关了 synchronous_commit：每次都提交，
+            # 但提交不等刷盘。放在最后再提交，行锁只占这一小段。超限那次也提交 ——
+            # 被拒的请求同样算一次（与内存版行为一致）。
+            try:
+                check_rate_limit(principal.user_id, db=db)
+            finally:
                 db.commit()
             return principal, readonly_all
 

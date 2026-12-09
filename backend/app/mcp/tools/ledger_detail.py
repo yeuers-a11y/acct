@@ -65,7 +65,8 @@ from app.mcp.tools.base import (
     FromPeriod,
     LooseText,
     Page,
-    PageSize,
+    DETAIL_PAGE_SIZE,
+    DetailPageSize,
     Period,
     add_readonly_tool,
     current_tool_context,
@@ -427,7 +428,7 @@ def run_account_ledger(
                 ) is not None
 
     if is_cash_subj:
-        notes.append("direction 为会计方向（DEBIT 借方=收钱 / CREDIT 贷方=付钱），与银行方向相反。")
+        notes.append("账面行的借贷方向是会计方向（借方=收钱 / 贷方=付钱），与银行方向相反。")
     if card is not None:
         notes.append(
             f"该科目登记在共享卡「{card.get('name') or card.get('id')}」上，银行流水与整卡账面请用 "
@@ -801,7 +802,7 @@ def query_ledger_detail(
     )] = "asc",
     fields: Annotated[Optional[list[str]], Field(description="单科目模式可选列裁剪")] = None,
     page: Page = 1,
-    page_size: PageSize = None,
+    page_size: DetailPageSize = DETAIL_PAGE_SIZE,
 ) -> LedgerDetailResult:
     tc = current_tool_context(ctx)
     resolved_book = resolve_book(tc, book)

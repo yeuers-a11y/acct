@@ -26,6 +26,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import settings
 
+from app.mcp import registry
 from app.mcp.auth import McpPrincipal
 
 #: ``log_read`` 的 ``book_id_in_row`` 缺省值 —— 用来区分「没传」（跟
@@ -62,23 +63,8 @@ MAX_VALUE_LEN = 120
 #: 会**改数据**的工具（提议，或直接执行）。审计里它们不能自称「读取」——
 #: 审计员按「谁让 AI 动过账」筛写类 action 时，靠的就是这一条
 #: （业务动作本身另有 ``MCP_PROPOSE`` / ``MCP_EXECUTE`` 两条，
-#: 与提案行同一个事务）。
-WRITE_TOOLS = frozenset({
-    "propose_voucher_changes",
-    "propose_accounting_changes",
-    "modify_report",
-    "manage_shared_card_links",
-    "update_book_notes",
-})
-
-#: 写类工具的审计 action。
-_WRITE_ACTION = {
-    "propose_voucher_changes": "mcp.propose",
-    "propose_accounting_changes": "mcp.propose",
-    "modify_report": "mcp.write",
-    "manage_shared_card_links": "mcp.write",
-    "update_book_notes": "mcp.write",
-}
+#: 与提案行同一个事务）。集合与 action 都由注册表推出（``app/mcp/registry.py``）。
+WRITE_TOOLS = registry.WRITE_TOOLS
 
 
 def _safe_args(args: Optional[dict]) -> dict:
@@ -148,7 +134,7 @@ def log_read(db: Session, *, principal: McpPrincipal, tool: str,
         after["error_code"] = error_code
     audit_log(
         db,
-        action=_WRITE_ACTION.get(tool, "mcp.read"),
+        action=registry.audit_action(tool),
         entity="mcp_token",
         entity_id=principal.token_id,
         user=user,

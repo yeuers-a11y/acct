@@ -1025,6 +1025,7 @@ def test_head_是本文件认识的那一版():
         "0075_mcp_perf_indexes",              # MCP 性能优化：共享卡、银行流水、凭证与发票高频查询索引补齐
         "0076_book_groups",                   # 账套磁贴的**个人分组**：sys_user_book_group 表 + sys_user_book.group_id
         "0077_global_archive",               # 账套归档改全局：book.internal_group + 删除旧的每人每账那四列
+        "0078_mcp_rate_bucket",              # MCP 限流计数进库（UNLOGGED，每用户一行，多 worker 共用一份）
     }, (
         f"head 变成了 {head_revision()!r} —— 迁移链是不是被改动了？"
         "（新增 revision 的话，把新 head 登记进上面那个集合）")

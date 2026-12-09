@@ -227,6 +227,9 @@ class ArtifactSliceResult(McpResult):
     returned: int = Field(default=0, description="本次实际返回行数")
     has_more: bool = Field(default=False, description="是否还有更多行（下一批传 offset=offset+returned）")
     rows: list[dict[str, Any]] = Field(default_factory=list, description="本批切片行数据")
+    subject_paths: Optional[dict[str, str]] = Field(
+        default=None,
+        description="本批行里用到、但首次出现在别的批次的科目全路径（sc → sp）")
 
 
 class BatchQueryItemResult(_Row):

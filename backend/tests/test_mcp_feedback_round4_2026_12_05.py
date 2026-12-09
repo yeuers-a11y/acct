@@ -269,5 +269,5 @@ def test_余额表逐期说明说的是真话(db, book, make_voucher, principal)
     assert not any("整期不出现" in note for note in notes), notes
     # 改说「零发生期照样出现」，并给出判据。
     assert any("零发生期照样出现" in note for note in notes), notes
-    assert any("entries" in note and "zero_activity" in note
+    assert any("`entries`" in note and "0 = 这期没分录" in note
                for note in notes), notes

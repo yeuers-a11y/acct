@@ -70,7 +70,7 @@ Period = PeriodModel
 
 _DESC_BALANCE = (
     "科目余额表（与界面同源实现），默认隐藏全 0 行（include_zero=true 看全表）。"
-    "rows[] 余额为非负绝对值，方向按符号判（side 借/贷/平）；opening 为查询起始期的期初（=上一期期末），不是年初余额；"
+    "rows[] 每行的余额方向看 side（借/贷/平）；opening 为查询起始期的期初（=上一期期末），不是年初余额；"
     "本期列为 period_debit/period_credit，本年累计为 ytd_debit/ytd_credit。"
     "check 恒为全账簿末级试算合计（不受过滤影响）；本次过滤后的末级合计看顶层 filtered（勿把父科目行 included_in_totals=false 重复相加）。"
     "exclude_carry_forward 默认 false（含结转，与 query_ledger_detail prefix 模式相反）：损益类统计收入/费用或与利润表勾稽请显式传 true。"
@@ -619,7 +619,7 @@ def ledger_balance(
             "期初/借方/贷方/期末全为 0 的期不出现）；"
             "**挂着余额的科目（押金、应收应付等）零发生期照样出现** —— "
             "余额与上期相同，因为该期没有业务；用行上的 `entries`"
-            "（该期该科目的分录条数，0 = 这期没分录）与 `zero_activity` 分辨；"
+            "（该期该科目的分录条数，0 = 这期没分录）分辨；"
             "那不是「数据缺失」，也**不等于**「这期没记账」"
             "（期数够不够看 get_book_overview(include=['periods'])）。")
         if from_period is None:

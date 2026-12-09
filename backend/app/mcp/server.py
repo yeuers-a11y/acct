@@ -1,11 +1,12 @@
 """MCP v2 服务本体：工具/资源/Prompt 注册表、参数归一中间件与子应用工厂。
 
 **这一层做四件事**：
-1. 构造 ``AcctMCPServer`` 并注册全部 12 个领域工具模块（20 工具）、MCP Resources 与 Prompts；
-2. ``list_tools`` 按账号能力与写入开关动态裁剪写工具，并剥离冗余 schema 噪音；
-3. ``call_tool`` 入口先过 ``params.normalize_tool_arguments`` 做统一参数别名归一与友好纠偏，
-   出口过 ``compact.apply_compact_response`` 做高可读紧凑文本渲染；
-4. 提供无状态 Streamable HTTP 子应用工厂（``build_app``），适配 4 worker 多进程部署。
+1. 构造 ``AcctMCPServer`` 并注册全部工具模块、MCP Resources 与 Prompts；注册完与
+   ``registry.TOOL_SPECS`` 对账，表里有而没注册（或反过来）直接报错；
+2. ``list_tools`` 按账号能力与写入开关动态裁剪写工具（规则见 ``registry.hidden_tools``），
+   剥离冗余 schema 噪音，紧凑格式下把说明里的出参字段名换成紧凑名；
+3. ``call_tool`` 走 ``pipeline``：参数归一 → 执行 → 紧凑渲染（``batch_query`` 走同一套）；
+4. 提供无状态 Streamable HTTP 子应用工厂（``build_app``），适配多 worker 多进程部署。
 """
 from __future__ import annotations
 
@@ -18,7 +19,7 @@ from starlette.applications import Starlette
 
 from app.core.config import mcp_allowed_host_list, settings
 
-from app.mcp import params, prompts, resources, tools as mcp_tools
+from app.mcp import pipeline, prompts, registry, resources, tools as mcp_tools
 from app.mcp.asgi import MCP_INNER_PATH, MCP_PATH, build_mcp_asgi
 
 log = logging.getLogger("cwq")
@@ -64,7 +65,7 @@ INSTRUCTIONS = """\
 ## 回复纪律与格式
 
 * 只答用户直接问的那一项：单值问题 1～2 句直给结论不画表；多期/多项/明细对比再画表。严禁附带未问款项、后台排查过程或内部字段名/ID。金额向用户转述时保留两位小数。
-* 发票原件图片（`image_urls`）：原件文件直接给用户。只有**用户明确提出打不开、格式不兼容、发不出来**这类问题时，才转成对方能收的格式；用户没提这类问题时，按原件给即可 —— 不主动转换，也不向用户交代图片格式。
+* 发票原件图片（`image_urls`）：原件文件直接给用户。只有用户明确提出打不开、格式不兼容、发不出来这类问题时，才转成对方能收的格式；用户没提这类问题时，按原件给即可 —— 不主动转换，也不向用户交代图片格式。
 * 默认响应为面向 LLM 的紧凑结构化 JSON：顶层恒含 `tool`、`caliber`、`unit="元"`、`sign="借正贷负"`、`total`、`returned`、`truncated`（恒显式布尔值），以及预聚合 `summary`、可选 `notes` 与可直接调用的 `next[]`（`{tool, arguments, why}`，与 `batch_query` 的 `calls[]` 同构；`next[].tool` 为裸名，经 `batch_query` 直接传裸名，若客户端为本服务加了前缀如 `mcp__Finance__` 请按客户端工具名补齐）。全站字段语义与缺失方式统一：无内容/不适用的可选字段直接省略（不输出 `null`），业务度量与布尔属性恒显式给 `0`/`false`（不用缺键表达零或否）；账套引用一律 `book:{id,name}`，期间范围用 `period.{from,to,current}`，日期范围用 `date_from`/`date_to`，行数组短键稳定（`vn` 凭证号、`dt` 日期、`pc` 期间、`sc`/`sn`/`sp` 科目编码/名称/全路径、`sm` 摘要、`dr` 方向 `D`/`C`、`amt` 裸数字金额、`bal` 借正贷负余额、`cp` 结构化对侧科目 `[{sc,sn?}]`）；多级科目全路径统一去重放在顶层 `subject_paths` 或首行 `sp`；明细类工具默认返回 20 条 + 全期 `summary`，`truncated=true` 时勿将预览当全量下结论。错误同样返回结构化 JSON（`error: {code, message, valid?, example?}`）。
 """
 
@@ -91,6 +92,12 @@ def register_tools(server: MCPServer) -> None:
     if getattr(server, "_cwq_tools_registered", False):
         return
     mcp_tools.register_all(server)
+    registered = {t.name for t in server._tool_manager.list_tools()}
+    if registered != set(registry.TOOL_SPECS):
+        raise RuntimeError(
+            "注册的工具与 app/mcp/registry.py 的 TOOL_SPECS 对不上："
+            f"未注册 {sorted(set(registry.TOOL_SPECS) - registered)}，"
+            f"未声明 {sorted(registered - set(registry.TOOL_SPECS))}")
     resources.register(server)
     prompts.register(server)
     try:
@@ -160,33 +167,17 @@ def _strip_schema_titles(schema: object) -> None:
 def _hidden_write_tools() -> set[str]:
     """根据当前 HTTP 请求的账号能力与写入开关，决定 ``tools/list`` 应隐藏的写工具集合。
 
-    * 非 HTTP 上下文（例如单测直接调 ``mcp_server.list_tools()``）一律返回空集，
-      保证内省与全量 schema 回归测试始终看到全部 20 个工具；
-    * 全局只读查询账号（``is_readonly_all_books=True``）自动隐藏全部 5 个写工具；
-    * ``settings.mcp_hide_disabled_tools=True`` 时按各写入开关与总闸隐藏未启用写工具。
+    非 HTTP 上下文（例如单测直接调 ``mcp_server.list_tools()``）一律返回空集，
+    保证内省与全量 schema 回归测试始终看到全部工具；其余规则见
+    ``registry.hidden_tools``。
     """
     from app.mcp.asgi import current_request_capability
-    from app.mcp.audit import WRITE_TOOLS
 
     cap = current_request_capability()
     if cap is None:
         return set()
-    if cap.get("is_readonly_all_books"):
-        return set(WRITE_TOOLS)
-    if not getattr(settings, "mcp_hide_disabled_tools", True):
-        return set()
-    if settings.mcp_proposals_kill_switch:
-        return set(WRITE_TOOLS)
-    hidden: set[str] = set()
-    if not settings.mcp_write_proposals_enabled:
-        hidden.add("propose_voucher_changes")
-    if not settings.mcp_accounting_proposals_enabled:
-        hidden.add("propose_accounting_changes")
-    if not settings.mcp_report_writes_enabled:
-        hidden.add("modify_report")
-    if not settings.mcp_sharedcard_writes_enabled:
-        hidden.add("manage_shared_card_links")
-    return hidden
+    return registry.hidden_tools(
+        readonly_account=bool(cap.get("is_readonly_all_books")), settings=settings)
 
 
 class AcctMCPServer(MCPServer):
@@ -194,11 +185,12 @@ class AcctMCPServer(MCPServer):
 
     async def list_tools(self):
         hidden = frozenset(_hidden_write_tools())
+        key = (hidden, pipeline.compact_enabled())
         cache = getattr(self, "_tools_list_cache", None)
         if cache is None:
             cache = {}
             self._tools_list_cache = cache
-        cached = cache.get(hidden)
+        cached = cache.get(key)
         if cached is not None:
             return cached
         tools = await super().list_tools()
@@ -209,83 +201,44 @@ class AcctMCPServer(MCPServer):
             tool.output_schema = None
             if isinstance(tool.input_schema, dict):
                 _strip_schema_titles(tool.input_schema)
+            if pipeline.compact_enabled() and tool.description:
+                # 说明是按出参模型字段名写的；默认发出去的是紧凑格式，名字跟着换
+                # （与 notes 同一张表，见 ``compact._NOTE_FIELD_NAMES``）。
+                from app.mcp.compact import rename_output_fields
+                tool.description = rename_output_fields(tool.description, tool.name)
             visible.append(tool)
-        cache[hidden] = visible
+        cache[key] = visible
         return visible
 
     async def call_tool(self, name: str, arguments: dict, context=None):
+        """协议入口：归一参数 → 执行 → 出口渲染（步骤见 ``app/mcp/pipeline.py``）。"""
         from mcp.server.mcpserver.exceptions import ToolError
         from pydantic import ValidationError
 
-        from app.mcp.errors import McpBadRequest, _format_validation_error
+        from app.mcp.errors import McpBadRequest, McpError, _format_validation_error
         from app.mcp.tools.base import _output_model_of
 
-        is_compact = getattr(settings, "mcp_response_format", "compact") == "compact"
         tool = self._tool_manager.get_tool(name)
-        result = None
-        call_args = arguments
-        if tool is not None and isinstance(arguments, dict):
-            props = (tool.parameters or {}).get("properties")
-            if isinstance(props, dict):
-                allowed = set(props.keys())
-                call_args, err_hints = params.normalize_tool_arguments(name, arguments, allowed)
-                if err_hints:
-                    allowed_str = "、".join(sorted(allowed)) if allowed else "无"
-                    msg = f"工具 {name} 不接受未知参数：{'、'.join(err_hints)}。允许的参数：{allowed_str}"
-                    example = {k: v for k, v in call_args.items() if k in allowed}
-                    detail: dict = {"allowed": sorted(allowed)}
-                    if example:
-                        detail["example"] = example
-                    result = McpBadRequest(msg, detail=detail).to_result(_output_model_of(tool.fn))
-                elif (
-                    is_compact
-                    and name in ("query_ledger_detail", "search_vouchers", "find_subjects", "get_fund_line")
-                    and "page_size" in allowed
-                    and "page_size" not in call_args
-                ):
-                    # 分层默认返回策略：未显式指定 page_size 时默认 20 条 + 全期 summary，避免上下文膨胀
-                    call_args = {**call_args, "page_size": 20}
+        if tool is None:
+            # 未知工具：交给 SDK 报它自己的协议错误。
+            return await super().call_tool(name, arguments, context)
 
-        pre_rendered: Optional[str] = None
-        if result is None:
-            slot = None
-            slot_token = None
-            if is_compact:
-                from app.mcp.compact import bind_compact_slot
-                slot, slot_token = bind_compact_slot(
-                    tool_name=name,
-                    call_args=call_args if isinstance(call_args, dict) else None,
-                )
+        output_model = _output_model_of(tool.fn)
+        try:
+            call_args = pipeline.normalize_arguments(tool, name, arguments)
+        except McpError as err:
+            return pipeline.finish(err.to_result(output_model), name=name,
+                                   call_args=arguments if isinstance(arguments, dict) else None)
+
+        with pipeline.compact_slot(name, call_args) as slot:
             try:
                 result = await super().call_tool(name, call_args, context)
             except ToolError as exc:
-                if isinstance(exc.__cause__, ValidationError):
-                    friendly = _format_validation_error(exc.__cause__)
-                    if tool is not None:
-                        result = McpBadRequest(friendly).to_result(
-                            _output_model_of(tool.fn))
-                    else:
-                        raise ToolError(friendly) from exc.__cause__
-                else:
+                if not isinstance(exc.__cause__, ValidationError):
                     raise
-            finally:
-                if slot_token is not None:
-                    from app.mcp.compact import reset_compact_slot
-                    reset_compact_slot(slot_token)
-            if slot is not None:
-                pre_rendered = slot.get("text")
-
-        if is_compact:
-            from app.mcp.compact import apply_compact_response
-
-            result = apply_compact_response(
-                result,
-                omit_structured=bool(getattr(settings, "mcp_compact_omit_structured", True)),
-                pre_rendered=pre_rendered,
-                tool_name=name,
-                call_args=call_args if isinstance(call_args, dict) else None,
-            )
-        return result
+                friendly = _format_validation_error(exc.__cause__)
+                result = McpBadRequest(friendly).to_result(output_model)
+        return pipeline.finish(result, name=name, call_args=call_args, slot=slot)
 
 
 def _new_server() -> MCPServer:

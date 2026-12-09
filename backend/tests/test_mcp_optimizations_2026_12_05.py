@@ -231,9 +231,10 @@ def test_opt07_maybe_spill_columnar_and_fast_convergence(monkeypatch, tmp_path):
         return orig_dump(self, *args, **kwargs)
 
     monkeypatch.setattr(LedgerBalanceResult, "model_dump_json", _counting_dump)
-    out = mcp_artifacts.maybe_spill(res)
+    out = mcp_artifacts.maybe_spill(res, tool_name="ledger_balance")
     assert out.artifact is not None
-    assert any(c.field == "rows_compressed" for c in out.artifact.truncated)
+    # 紧凑格式把列式块展开成 rows[]，截断报告用 agent 看得到的名字。
+    assert any(c.field == "rows" for c in out.artifact.truncated)
     assert out.rows_compressed["counts"]["row_count"] < len(raw_rows)
     assert out.rows_compressed["counts"]["check"] is False
     assert dumps <= 10, f"期望快速收敛（<=10 次序列化），实际 {dumps} 次"

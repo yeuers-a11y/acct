@@ -30,7 +30,8 @@ from app.mcp.tools.base import (
     LooseText,
     OptionalBookRef,
     Page,
-    PageSize,
+    DETAIL_PAGE_SIZE,
+    DetailPageSize,
     Period,
     add_readonly_tool,
     current_tool_context,
@@ -580,7 +581,7 @@ def get_fund_line(
         json_schema_extra={"enum": ["asc", "desc"]},
     )] = "asc",
     page: Page = 1,
-    page_size: PageSize = None,
+    page_size: DetailPageSize = DETAIL_PAGE_SIZE,
 ) -> UnifiedFundLineResult:
     side_mode = check_enum(side, ("bank", "book", "both"), "side")
     order = check_enum(order, ("asc", "desc"), "order")

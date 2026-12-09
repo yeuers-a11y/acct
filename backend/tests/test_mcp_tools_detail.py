@@ -118,7 +118,7 @@ def test_search_vouchers_normal(db, book, make_voucher, ctx):
 
     assert result["total"] == 1
     assert result["page"] == 1
-    assert result["page_size"] == 50
+    assert result["page_size"] == 20  # 明细类工具签名默认 20 条
     item = result["items"][0]
     assert item["voucher_date"] == "2026-10-08"
     assert item["period_code"] == "2026-10"

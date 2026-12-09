@@ -36,7 +36,6 @@ from dataclasses import dataclass, field
 from typing import Annotated, Any, Callable, Iterator, Optional, TypeVar, Union
 
 from mcp.server.mcpserver import Context
-from mcp.types import ToolAnnotations
 from pydantic import BaseModel, BeforeValidator, Field, GetJsonSchemaHandler
 from pydantic.json_schema import JsonSchemaValue
 from pydantic_core import CoreSchema
@@ -48,6 +47,7 @@ from app.accounting.util import input_text
 from app.core.config import settings
 from app.core.db import SessionLocal
 
+from app.mcp import registry
 from app.mcp.audit import Timer, log_read
 from app.mcp.artifacts import maybe_spill
 from app.mcp.auth import McpPrincipal
@@ -136,59 +136,25 @@ Page = Annotated[int, Field(
 PageSize = Annotated[Optional[int], Field(
     description=f"每页条数（默认 50，上限 {settings.mcp_max_page_size}）")]
 
-#: 所有工具都是只读、幂等、无外网副作用。协议级注解比在 description 里写
-#: “只读”更可靠：客户端会据此决定是否弹写操作确认。
-READ_ONLY_ANNOTATIONS = ToolAnnotations(
-    read_only_hint=True,
-    destructive_hint=False,
-    idempotent_hint=True,
-    open_world_hint=False,
-)
+#: 明细/检索类工具不传 ``page_size`` 时的页长：只回前 20 条 + 全期 ``summary``，
+#: 避免一次调用把上下文撑爆。**默认值写在签名里**（而不是在协议入口偷偷注入），
+#: 这样发布出去的 schema 说的就是实际行为，``batch_query`` 也不用再抄一遍。
+DETAIL_PAGE_SIZE = 20
+DetailPageSize = Annotated[Optional[int], Field(
+    description=f"每页条数（默认 {DETAIL_PAGE_SIZE}，上限 {settings.mcp_max_page_size}）")]
 
-#: **提案类**工具的注解。
-#:
-#: ``read_only_hint`` **是 False** —— 提案工具会写一行提案记录（业务数据不动，
-#: 但它确实落库了）。把它标成只读是撒谎：客户端据此决定要不要弹写操作确认，
-#: 而「保存提案」本来就该被当成一次写操作对待。
-#:
-#: ``idempotent_hint`` 仍是 True —— 同一个幂等键重复提交返回**同一张**提案，
-#: 不会产生第二张。
-PROPOSAL_ANNOTATIONS = ToolAnnotations(
-    read_only_hint=False,
-    destructive_hint=False,
-    idempotent_hint=True,
-    open_world_hint=False,
-)
-
-#: **可免密直接执行破坏性/状态变更动作**的账务提案工具注解（如删科目、记账、结账）。
-ACCOUNTING_PROPOSAL_ANNOTATIONS = ToolAnnotations(
-    read_only_hint=False,
-    destructive_hint=True,
-    idempotent_hint=True,
-    open_world_hint=False,
-)
-
-#: **直接写业务数据**的工具的注解（报表模板改动，2026-11-19）。
-#:
-#: * ``read_only_hint=False`` —— 它确实写库，标只读是骗客户端；
-#: * ``destructive_hint=True`` —— 它能删行、删列、删整张模板、删公式；
-#: * ``idempotent_hint=False`` —— **同一份动作提交两遍，第二遍不是「再来一次」**：
-#:   删行是位移，两遍就是删两行；插行两遍就是插两行。标成幂等是骗客户端。
-#:
-#: ``open_world_hint=False`` —— 它只动自家账套的模板，不碰外部系统。
-WRITE_ANNOTATIONS = ToolAnnotations(
-    read_only_hint=False,
-    destructive_hint=True,
-    idempotent_hint=False,
-    open_world_hint=False,
-)
+#: 协议注解由注册表按工具种类给出（``app/mcp/registry.py``），这里只是转出口。
+READ_ONLY_ANNOTATIONS = registry.READ_ONLY_ANNOTATIONS
+PROPOSAL_ANNOTATIONS = registry.PROPOSAL_ANNOTATIONS
+ACCOUNTING_PROPOSAL_ANNOTATIONS = registry.ACCOUNTING_PROPOSAL_ANNOTATIONS
+WRITE_ANNOTATIONS = registry.WRITE_ANNOTATIONS
 
 #: 有些客户端（当前已知 Hermes）会丢掉 initialize 的 instructions，但工具
 #: 描述会随 tools/list 一起进入模型上下文。把回答方式挂在这里，才不依赖客户
 #: 端是否实现 optional 的 instructions 字段。
 #:
-#: **为什么要压到这么短。** 这段话会挂在**每一个**工具的描述尾巴上，23 个工具
-#: 就是 22 遍重复 —— 冗余既占上下文，又稀释工具之间的区分度（每条描述里真正
+#: **为什么要压到这么短。** 这段话会挂在**每一个**工具的描述尾巴上，20 个工具
+#: 就是 19 遍重复 —— 冗余既占上下文，又稀释工具之间的区分度（每条描述里真正
 #: 讲这个工具的部分被同一段模板挤小了）。完整版留在 ``server.INSTRUCTIONS``
 #: 的「回答用户时：口径要用大白话讲」那一节里；这里是给丢 instructions 的
 #: 客户端留的兜底，够用即可。
@@ -206,7 +172,7 @@ AGENT_ANSWER_GUIDE = (
 
 def add_readonly_tool(server, fn, *, name: str, title: str,
                       description: Optional[str] = None) -> None:
-    """注册一个带只读注解的工具。
+    """注册一个只读工具。
 
     **工具说明只有一个来源：函数自己的 ``__doc__``。**
 
@@ -217,44 +183,42 @@ def add_readonly_tool(server, fn, *, name: str, title: str,
     **为什么必须这么严。** MCP SDK 取说明的规则是
     ``description or fn.__doc__ or ""``（``mcp/server/mcpserver/tools/base.py``）——
     **显式参数优先于 docstring**。所以一旦注册时另传一份说明，那份会**静默
-    覆盖**装饰器里写好的说明：装饰器里那份「keyword 不搜科目名」「金额筛的
-    是单条分录不是整张凭证」再也进不了模型上下文，而注册处那份可能只剩一句
-    「按年度、科目、日期检索凭证」。工具照常工作、测试照常通过，只有 agent
-    拿到的是残缺说明 —— 这类漂移必须从结构上堵死，不能靠人记得同步。
+    覆盖**装饰器里写好的说明。这类漂移必须从结构上堵死，不能靠人记得同步。
+
+    **种类以注册表为准**（``app/mcp/registry.py``）：注册表里不是只读的工具
+    走这个入口会直接报错 —— 注解、审计、``batch_query`` 白名单都按注册表推，
+    注册入口与注册表说法不一，就是一处会被人看漏的分叉。
     """
     _register_tool(server, fn, name=name, title=title, description=description,
-                   annotations=READ_ONLY_ANNOTATIONS)
+                   kinds=(registry.ToolKind.READ,))
 
 
 def add_proposal_tool(server, fn, *, name: str, title: str,
-                      description: Optional[str] = None,
-                      destructive: bool = False) -> None:
-    """注册一个**提案类**工具（落库的是提案元数据，或按策略直接执行账务动作）。
+                      description: Optional[str] = None) -> None:
+    """注册一个**提案类**工具（落库提案元数据，或按策略直接执行账务动作）。
 
-    与 :func:`add_readonly_tool` **只有一处不同**：注解不是只读。说明的
-    同源校验是同一套（见那个函数的说明）。
+    注解按注册表里的种类给：``PROPOSAL`` 非破坏性，``ACCOUNTING`` 破坏性。
     """
     _register_tool(server, fn, name=name, title=title, description=description,
-                   annotations=(ACCOUNTING_PROPOSAL_ANNOTATIONS if destructive else PROPOSAL_ANNOTATIONS))
+                   kinds=(registry.ToolKind.PROPOSAL, registry.ToolKind.ACCOUNTING))
 
 
 def add_write_tool(server, fn, *, name: str, title: str,
                    description: Optional[str] = None) -> None:
-    """注册一个**直接写业务数据**的工具（如报表模板改动）。
-
-    与 :func:`add_readonly_tool` 的差别在**注解**：不是只读、可能是破坏性的
-    （它能删东西）、**不幂等**（同一份动作提交两遍就是改两遍）。
-
-    说明的同源校验是同一套（见 :func:`add_readonly_tool` 的说明）。
-    """
+    """注册一个**直接写业务数据**的工具（不是只读、可能破坏性、不幂等）。"""
     _register_tool(server, fn, name=name, title=title, description=description,
-                   annotations=WRITE_ANNOTATIONS)
+                   kinds=(registry.ToolKind.WRITE,))
 
 
 def _register_tool(server, fn, *, name: str, title: str,
                    description: Optional[str],
-                   annotations: ToolAnnotations) -> None:
-    """注册工具的共同部分：说明同源校验 + 挂上去。"""
+                   kinds: tuple[registry.ToolKind, ...]) -> None:
+    """注册工具的共同部分：注册表对账 + 说明同源校验 + 挂上去。"""
+    spec = registry.spec_of(name)
+    if spec.kind not in kinds:
+        raise ValueError(
+            f"工具 {name} 在注册表里是 {spec.kind.value}，却走了 "
+            f"{'/'.join(k.value for k in kinds)} 的注册入口")
     doc = fn.__doc__ or ""
     if description is not None and description != doc:
         raise ValueError(
@@ -265,7 +229,7 @@ def _register_tool(server, fn, *, name: str, title: str,
     server.add_tool(
         fn, name=name, title=title,
         description=f"{doc}\n\n回答要求：{AGENT_ANSWER_GUIDE}",
-        annotations=annotations,
+        annotations=registry.annotations_of(name),
     )
 
 
@@ -631,14 +595,11 @@ def _output_model_of(fn: Callable[..., Any]) -> Optional[type[BaseModel]]:
 
     **为什么工具模块不许写 ``from __future__ import annotations``** ——
     有了那条，返回标注会变成字符串，这里就认不出来（`isinstance(ann, type)`
-    为假）。认出来是**必须的**：出错时我们要按这个模型拼一份**结构对得上**
-    的回执（统一信封；见 ``errors.McpError.to_result``）。outputSchema 自
-    2026-11-18 起不再随 ``tools/list`` 发布，但出参模型仍是运行时校验
-    与 ``structuredContent`` 的唯一契约。
+    为假）。出错时要靠它认出 detail 里哪些键是出参同名的诊断字段、该同时
+    放到错误回执顶层（``errors.error_payload``）。
 
-    字符串标注仍然尽量还原（``get_type_hints``），但还原不了就返回
-    ``None`` —— 那时错误回执退回**基类契约** ``McpResult`` 拼（仍是一份
-    合规结构体，不是旧的 ``{code,message}``）。
+    字符串标注仍然尽量还原（``get_type_hints``），还原不了就返回 ``None``
+    —— 那时错误回执只是不提升诊断键，信封本身照常。
     """
     ann = getattr(fn, "__annotations__", {}).get("return")
     if isinstance(ann, str):
@@ -665,9 +626,9 @@ def mcp_tool(*, name: str, description: str = ""):
 
     装饰器做四件事：
 
-    * 兜住异常 ⇒ 翻成 ``CallToolResult(is_error=True)`` + 结构化 payload；
-    * **按出参模型拼错误回执**，让 ``structuredContent`` 仍是统一信封
-      （outputSchema 已不发布，但出参模型仍是运行时契约；见 ``errors``）；
+    * 兜住异常 ⇒ 翻成 ``CallToolResult(is_error=True)`` + 统一错误信封
+      （``errors.error_payload``）；
+    * 返回体过大时落文件、留预览（``artifacts.maybe_spill``）；
     * 开/关数据库会话、写读取审计；
     * 保留原函数的签名与注解（``functools.wraps``），让 SDK 生成出正确的
       JSON Schema。
@@ -698,7 +659,7 @@ def mcp_tool(*, name: str, description: str = ""):
                     # 返回体过大 ⇒ 落文件、留预览（见 app/mcp/artifacts.py）。
                     # 截断后的行数**不进审计**：审计记的是这次查到了多少行。
                     try:
-                        result = maybe_spill(result, ctx=ctx)
+                        result = maybe_spill(result, ctx=ctx, tool_name=name)
                     except Exception:  # 落盘失败不该把一次成功的查询变成错误
                         log.warning("MCP 大结果落文件失败（保持内联返回）",
                                     exc_info=True)
@@ -741,6 +702,7 @@ __all__ = [
     "AGENT_ANSWER_GUIDE",
     "BookId", "BookRef", "BookRefs", "DateStr", "FromPeriod", "LooseText",
     "ModelT", "OptionalBookRef",
+    "DETAIL_PAGE_SIZE", "DetailPageSize",
     "PROPOSAL_ANNOTATIONS", "Page",
     "PageSize", "Period", "PeriodCode",
     "READ_ONLY_ANNOTATIONS", "RequiredLooseText", "RequiredYear", "SubjectId", "SubjectKeyword",
