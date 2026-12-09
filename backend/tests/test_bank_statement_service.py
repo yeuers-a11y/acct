@@ -315,6 +315,7 @@ def test_规则命中则填对方科目_没命中标待确认(db, book, admin_us
     # 拿第一行的摘要配一条规则
     keyword = rows[0]["summary"][:4]
     service.create_rule(db, book.id, admin_user, {
+        "account_subject_code": cash.code,
         "match_field": "SUMMARY", "keyword": keyword,
         "subject_id": subjects["560202"].id, "priority": 0, "active": True})
     rows = service.list_rows(db, book.id, statement["id"])
@@ -335,9 +336,11 @@ def test_同级规则取更长关键词(db, book, admin_user, cash, store, subje
     if len(summary) < 6:
         pytest.skip("这份样例的摘要太短，凑不出长短两个关键词")
     service.create_rule(db, book.id, admin_user, {
+        "account_subject_code": cash.code,
         "match_field": "SUMMARY", "keyword": summary[:3],
         "subject_id": subjects["560202"].id, "priority": 0, "active": True})
     service.create_rule(db, book.id, admin_user, {
+        "account_subject_code": cash.code,
         "match_field": "SUMMARY", "keyword": summary[:6],
         "subject_id": subjects["560301"].id, "priority": 0, "active": True})
     rows = service.list_rows(db, book.id, statement["id"])
@@ -360,9 +363,11 @@ def test_优先级大的赢(db, book, admin_user, cash, store, subjects):
     if len(summary) < 4:
         pytest.skip("这份样例的摘要太短，凑不出长短两个关键词")
     service.create_rule(db, book.id, admin_user, {
+        "account_subject_code": cash.code,
         "match_field": "SUMMARY", "keyword": summary[:4],
         "subject_id": subjects["560202"].id, "priority": 0, "active": True})
     service.create_rule(db, book.id, admin_user, {
+        "account_subject_code": cash.code,
         "match_field": "SUMMARY", "keyword": summary[:2],
         "subject_id": subjects["560301"].id, "priority": 10, "active": True})
     rows = service.list_rows(db, book.id, statement["id"])
@@ -378,6 +383,7 @@ def test_删规则之后重回待确认(db, book, admin_user, cash, store, subje
     rows = service.list_rows(db, book.id, statement["id"])
     keyword = rows[0]["summary"][:4]
     rule = service.create_rule(db, book.id, admin_user, {
+        "account_subject_code": cash.code,
         "match_field": "SUMMARY", "keyword": keyword,
         "subject_id": subjects["560202"].id, "priority": 0, "active": True})
     service.delete_rule(db, book.id, rule["id"])

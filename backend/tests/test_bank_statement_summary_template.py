@@ -150,7 +150,7 @@ def test_两样都没有时用对方户名():
 # 存取
 # ----------------------------------------------------------------------
 
-def test_不认识的占位符在存的时候就拒(db, book, admin_user, subjects):
+def test_不认识的占位符在存的时候就拒(db, book, admin_user, subjects, cash):
     """**规则级模板**仍然当场拒 —— 那是现在唯一能设摘要模板的地方。
 
     账套级模板下线了，但「模板写错不许存」这条纪律没有跟着走：规则级
@@ -159,6 +159,7 @@ def test_不认识的占位符在存的时候就拒(db, book, admin_user, subjec
     """
     with pytest.raises(ValueError) as exc:
         service.create_rule(db, book.id, admin_user, {
+        "account_subject_code": cash.code,
             "match_field": "SUMMARY", "keyword": "运费",
             "subject_id": subjects["560202"].id, "priority": 0, "active": True,
             "summary_template": "{摘要}{瞎写的}"})
@@ -230,7 +231,7 @@ def test_账套级模板不再生效(statement, db, book, admin_user, subjects):
         f"摘要该用内置口径，实际是 {summary}")
 
 
-def test_规则级模板盖过内置口径(statement, db, book, admin_user, subjects):
+def test_规则级模板盖过内置口径(statement, db, book, admin_user, subjects, cash):
     """**取值序 = 规则级 > 内置口径**（账套级已下线）。
 
     规则级模板仍在：那是「这一类流水（运费、工资）要用另一种说法」的
@@ -238,6 +239,7 @@ def test_规则级模板盖过内置口径(statement, db, book, admin_user, subj
     """
     row = _row(db, book, statement)
     service.create_rule(db, book.id, admin_user, {
+        "account_subject_code": cash.code,
         "match_field": "SUMMARY", "keyword": row["summary"][:4],
         "subject_id": subjects["560202"].id, "priority": 0, "active": True,
         "summary_template": "规则级 {摘要}"})
@@ -249,7 +251,7 @@ def test_规则级模板盖过内置口径(statement, db, book, admin_user, subj
     assert summary == f"规则级 {row['summary']}", f"规则级模板没生效：{summary}"
 
 
-def test_人工指定的行用内置口径(statement, db, book, admin_user, subjects):
+def test_人工指定的行用内置口径(statement, db, book, admin_user, subjects, cash):
     """人工指定过的行不是规则定的 —— 规则级模板不该管它。
 
     **账套级模板下线后，人工指定的行落到内置口径上**（原来落到账套级
@@ -258,6 +260,7 @@ def test_人工指定的行用内置口径(statement, db, book, admin_user, subj
     """
     row = _row(db, book, statement)
     service.create_rule(db, book.id, admin_user, {
+        "account_subject_code": cash.code,
         "match_field": "SUMMARY", "keyword": row["summary"][:4],
         "subject_id": subjects["560202"].id, "priority": 0, "active": True,
         "summary_template": "规则级 {摘要}"})

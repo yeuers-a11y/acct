@@ -1073,7 +1073,8 @@ def upload_statement(db: Session, book_id: int, user: SysUser, filename: str,
                                      else PARSE_OK)
             existing.parse_message = _parse_message(parsed)
             existing.diagnosis = _diagnosis_of(parsed)
-            _append_rows(db, existing, fresh, list_rules(db, book_id))
+            _append_rows(db, existing, fresh,
+                          _rules_for_statement(db, existing))
         return _repeat_upload(db, existing, ignored, received)
     if not fresh:
         # 期间不完全相同、但流水全都在别的对账单里了 —— 不建一张空台账。
@@ -1125,7 +1126,7 @@ def upload_statement(db: Session, book_id: int, user: SysUser, filename: str,
                 f"这个账户在 {period_start} ~ {period_end} 期间已经有一份"
                 "对账单了（另一个请求正在写入）—— 请刷新后再看。") from exc
         return _repeat_upload(db, existing, ignored, received)
-    rules = list_rules(db, book_id)
+    rules = _rules_for_statement(db, statement)
     _store_rows(db, statement, parsed, rules)
     db.flush()
     result = serialize_statement(db, statement)
@@ -1289,7 +1290,7 @@ def reparse_statement(db: Session, book_id: int, statement_id: int, *,
     statement.parse_status = (PARSE_PARTIAL if parsed.diagnosis else PARSE_OK)
     statement.parse_message = _parse_message(parsed)
     statement.diagnosis = _diagnosis_of(parsed)
-    rules = list_rules(db, book_id)
+    rules = _rules_for_statement(db, statement)
     _store_rows(db, statement, parsed, rules, carry=carry)
     db.flush()
     return serialize_statement(db, statement)
@@ -1335,13 +1336,62 @@ RULE_FIELDS = {
 }
 
 
-def list_rules(db: Session, book_id: int) -> list[BankStatementRule]:
-    return list(db.scalars(
-        select(BankStatementRule)
-        .where(BankStatementRule.book_id == book_id)
-        .order_by(BankStatementRule.priority.desc(),
-                  BankStatementRule.id.desc())
-    ).all())
+def list_rules(db: Session, book_id: int,
+               account_subject_code: Optional[str] = None
+               ) -> list[BankStatementRule]:
+    """这个账套的规则 —— 或**某一张卡**的规则。
+
+    **给了 ``account_subject_code`` 就只要那一张卡的规则**（匹配走这条）；
+    不给就是全账套的规则（界面上那张表用）。
+
+    **空串不等于「全部」。** 空串是「还没指定卡」的老规则（迁移 0079 留下的），
+    它们**不参与匹配** —— 说不清管哪张卡的规则继续对所有卡生效，就是把
+    「全局共享」这个毛病留着。
+    """
+    stmt = select(BankStatementRule).where(BankStatementRule.book_id == book_id)
+    if account_subject_code is not None:
+        stmt = stmt.where(
+            BankStatementRule.account_subject_code == account_subject_code)
+    return list(db.scalars(stmt.order_by(
+        BankStatementRule.priority.desc(),
+        BankStatementRule.id.desc(),
+    )).all())
+
+
+def _rules_for_statement(db: Session,
+                          statement: BankStatement
+                          ) -> list[BankStatementRule]:
+    """这份对账单所在那张卡的规则。
+
+    **制证、重算、算默认摘要，走的都是这一条** —— 一份对账单属于一张卡，
+    它的流水只该由这张卡的规则来定对方科目。
+    """
+    return list_rules(db, statement.book_id, statement.account_subject_code)
+
+
+def _check_account_code(db: Session, book_id: int,
+                        code: str) -> str:
+    """校验「这条规则管哪张卡」，返回规范化的科目编码。
+
+    **按编码校验，不按 id**：科目表每个年度各有一份（2026 的 100201 与
+    2027 的 100201 是两行不同的记录），而规则是要跨年认得出的。
+    """
+    code = _text(code)
+    if not code:
+        raise ValueError("请选择这条规则管哪张卡（银行账户）")
+    subject = db.scalar(select(Subject).where(
+        Subject.book_id == book_id, Subject.code == code).limit(1))
+    if subject is None:
+        raise ValueError(f"账户「{code}」不在本账套的科目表里")
+    if not _looks_cash(subject):
+        raise ValueError(
+            f"「{subject.code} {subject.name}」不是银行账户 —— "
+            "科目规则只能绑在 1002 银行存款下面的明细科目上")
+    if not subject.is_leaf:
+        raise ValueError(
+            f"「{subject.code} {subject.name}」不是末级科目，"
+            "规则要绑到具体的银行账户上")
+    return subject.code
 
 
 def _pseudo_row(row: BankStatementRow) -> semantics.StatementRow:
@@ -1409,6 +1459,11 @@ def create_rule(db: Session, book_id: int, user: SysUser, payload: dict[str, Any
     keyword = _text(payload.get("keyword"))
     if not keyword:
         raise ValueError("关键词不能为空")
+    # **规则必须落到一张卡上**（2026-12-09）：规则不再全账套共享 ——
+    # 同一本账里几张卡的「手续费」不是一个意思，见
+    # :class:`app.models.bankstatement.BankStatementRule`。
+    account_code = _check_account_code(db, book_id,
+                                        payload.get("account_subject_code"))
     subject_id = payload.get("subject_id")
     if subject_id is None:
         raise ValueError("请选择对方科目")
@@ -1419,13 +1474,17 @@ def create_rule(db: Session, book_id: int, user: SysUser, payload: dict[str, Any
         raise ValueError(f"「{subject.code} {subject.name}」不是末级科目")
     exists = db.scalar(select(BankStatementRule).where(
         BankStatementRule.book_id == book_id,
+        BankStatementRule.account_subject_code == account_code,
         BankStatementRule.match_field == match_field,
         BankStatementRule.keyword == keyword,
     ))
     if exists is not None:
-        raise ValueError(f"「{RULE_FIELDS[match_field]}」里已经有「{keyword}」这条规则了")
+        raise ValueError(
+            f"这张卡（{account_code}）的「{RULE_FIELDS[match_field]}」里"
+            f"已经有「{keyword}」这条规则了")
     rule = BankStatementRule(
         book_id=book_id,
+        account_subject_code=account_code,
         match_field=match_field,
         keyword=keyword,
         subject_id=subject.id,
@@ -1465,6 +1524,21 @@ def update_rule(db: Session, book_id: int, rule_id: int,
     rule = db.get(BankStatementRule, rule_id)
     if rule is None or rule.book_id != book_id:
         raise ValueError("规则不存在")
+    if "account_subject_code" in payload and payload["account_subject_code"]:
+        code = _check_account_code(db, book_id, payload["account_subject_code"])
+        if code != rule.account_subject_code:
+            clash = db.scalar(select(BankStatementRule).where(
+                BankStatementRule.book_id == book_id,
+                BankStatementRule.account_subject_code == code,
+                BankStatementRule.match_field == rule.match_field,
+                BankStatementRule.keyword == rule.keyword,
+                BankStatementRule.id != rule.id,
+            ))
+            if clash is not None:
+                raise ValueError(
+                    f"这张卡（{code}）的「{RULE_FIELDS.get(rule.match_field, rule.match_field)}」里"
+                    f"已经有「{rule.keyword}」这条规则了")
+        rule.account_subject_code = code
     if "match_field" in payload and payload["match_field"]:
         if payload["match_field"] not in RULE_FIELDS:
             raise ValueError(f"匹配字段只能是 {'、'.join(RULE_FIELDS)}")
@@ -1484,6 +1558,20 @@ def update_rule(db: Session, book_id: int, rule_id: int,
         rule.active = bool(payload["active"])
     if "summary_template" in payload:
         rule.summary_template = _summary_template_of(payload)
+    # **改完关键词/匹配列也要查重** —— 唯一键是
+    # （账套 + 卡 + 匹配列 + 关键词），少查一维就会撞库层的唯一约束。
+    clash = db.scalar(select(BankStatementRule).where(
+        BankStatementRule.book_id == book_id,
+        BankStatementRule.account_subject_code == rule.account_subject_code,
+        BankStatementRule.match_field == rule.match_field,
+        BankStatementRule.keyword == rule.keyword,
+        BankStatementRule.id != rule.id,
+    ))
+    if clash is not None:
+        raise ValueError(
+            f"这张卡（{rule.account_subject_code}）的"
+            f"「{RULE_FIELDS.get(rule.match_field, rule.match_field)}」里"
+            f"已经有「{rule.keyword}」这条规则了")
     db.flush()
     _replan_rules(db, book_id)
     return serialize_rule(db, rule)
@@ -1515,7 +1603,17 @@ def _replan_rules(db: Session, book_id: int) -> None:
     这种拆分来，而拆分的金额只有用户知道（凭发票、凭单据）。
     要拆就人工指定。
     """
-    rules = list_rules(db, book_id)
+    # **规则按卡分组**（2026-12-09）：每一行只由**它那张卡**的规则来定
+    # 对方科目。共用一份规则的话，A 卡的「手续费」会命中 B 卡的流水，
+    # B 卡的流水被记到一个看着像对的科目上 —— 错得没有痕迹。
+    #
+    # 「还没指定卡」的老规则（编码为空）**不参与匹配**：说不清管哪张卡的
+    # 规则继续对所有卡生效，就是把「全局共享」这个毛病留着。
+    by_code: dict[str, list[BankStatementRule]] = {}
+    for rule in list_rules(db, book_id):
+        by_code.setdefault(rule.account_subject_code, []).append(rule)
+    codes = {s.id: s.account_subject_code for s in db.scalars(
+        select(BankStatement).where(BankStatement.book_id == book_id)).all()}
     rows = db.scalars(select(BankStatementRow).where(
         BankStatementRow.book_id == book_id,
         BankStatementRow.plan_status != PLAN_MANUAL,
@@ -1524,6 +1622,7 @@ def _replan_rules(db: Session, book_id: int) -> None:
     children = _children_of(db, [row.id for row in rows])
     for row in rows:
         pseudo = _pseudo_row(row)
+        rules = by_code.get(codes.get(row.statement_id, ""), [])
         subject_id, plan_status = _rule_subject(rules, pseudo)
         if row.direction == DIRECTION_UNKNOWN:
             # 方向都没定，「对方科目待确认」这句话是错的 —— 它等的是方向。
@@ -1542,8 +1641,16 @@ def _replan_rules(db: Session, book_id: int) -> None:
 
 def serialize_rule(db: Session, rule: BankStatementRule) -> dict[str, Any]:
     subject = db.get(Subject, rule.subject_id)
+    account = db.scalar(select(Subject).where(
+        Subject.book_id == rule.book_id,
+        Subject.code == (rule.account_subject_code or ""),
+    ).limit(1)) if rule.account_subject_code else None
     return {
         "id": rule.id,
+        #: 这条规则管哪张卡。**空串 = 还没指定卡**（迁移 0079 留下的老规则），
+        #: 界面上要把它标出来让人去指派 —— 它不参与匹配。
+        "account_subject_code": rule.account_subject_code or "",
+        "account_subject_name": account.name if account else "",
         "match_field": rule.match_field,
         "match_label": RULE_FIELDS.get(rule.match_field, rule.match_field),
         "keyword": rule.keyword,
@@ -2031,7 +2138,7 @@ def list_rows(db: Session, book_id: int, statement_id: int, *,
     allocation, _invoice_claims = _pair_rows(db, book_id, statement, list(rows))
     # 规则与账套配置**各读一次**：算每一行「按规则算出来的摘要」要用，
     # 一行一次查询就是几百次往返。
-    rules = _summary_context(db, book_id)
+    rules = _summary_context(db, statement)
     out: list[dict[str, Any]] = []
     for row in rows:
         items = children.get(row.id) or []
@@ -2303,7 +2410,7 @@ def update_row(db: Session, book_id: int, row_id: int,
     # 要显示**当前**该用的摘要 —— 人工改了对方科目之后，规则级的模板可能
     # 不再适用（规则级模板只在「这条科目是规则定的」时候算数），
     # 默认值得跟着变。
-    rules = _summary_context(db, book_id)
+    rules = _summary_context(db, db.get(BankStatement, row.statement_id))
     return serialize_row(
         db, row,
         default_summary=_default_summary_for(
@@ -2744,7 +2851,7 @@ def plan_vouchers(db: Session, book_id: int, statement_id: int,
     subjects = _subjects_of(db, book_id, subject_ids)
 
     # 规则与账套配置各读一次（算「按规则算出来的摘要」要用）。
-    rules = _summary_context(db, book_id)
+    rules = _summary_context(db, statement)
 
     def _ser(row: BankStatementRow, items: list[BankStatementRowSubject]) -> dict[str, Any]:
         return serialize_row(
@@ -2962,17 +3069,20 @@ def _row_summary(row: BankStatementRow, template: str = "") -> str:
     return render_summary(row, template)
 
 
-def _summary_context(db: Session, book_id: int) -> list[BankStatementRule]:
-    """算摘要要用的东西：**规则**。
+def _summary_context(db: Session, statement: BankStatement) -> list[BankStatementRule]:
+    """算摘要要用的东西：**这张卡的规则**。
 
     **只读一次，不是一行一次**：一份对账单几百行，一行一次查询就是几百次
     往返 —— 而规则整份对账单是同一份。
+
+    **按卡取**（2026-12-09）：一份对账单属于一张卡，它的摘要只能由那张卡
+    的规则算出来。
 
     **不再读账套级配置**（2026-10-28）：账套级摘要模板已下线，摘要一律
     「规则级 > 内置口径」。为什么下线见
     :func:`_summary_template_for`。
     """
-    return list_rules(db, book_id)
+    return _rules_for_statement(db, statement)
 
 
 def _default_summary_for(row: BankStatementRow,
@@ -3074,7 +3184,7 @@ def commit_vouchers(db: Session, book_id: int, statement_id: int,
     failures: list[dict[str, Any]] = []
     # 规则与账套配置**各读一次**，不是一行读一次：这一份对账单可能有几百行，
     # 一行一次查询就是几百次往返。
-    rules = list_rules(db, book_id)
+    rules = _rules_for_statement(db, statement)
     config = get_config(db, book_id)
     children = _children_of(db, [item["id"] for item in plan["candidates"]])
 

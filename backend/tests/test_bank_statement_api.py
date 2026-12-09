@@ -631,8 +631,9 @@ def test_只读账号连可制证清单都调不了(client, auth, db, book, cash
 # ---------------------------------------------------------------------- 规则与画像
 
 
-def test_流水科目规则的增删(client, auth, db, book, subjects):
+def test_流水科目规则的增删(client, auth, db, book, subjects, cash):
     r = client.post(f"/api/books/{book.id}/bank-statement-rules", headers=auth, json={
+        "account_subject_code": cash.code,
         "match_field": "SUMMARY", "keyword": "运费",
         "subject_id": subjects["560202"].id, "priority": 0, "active": True})
     assert r.status_code == 201, r.text

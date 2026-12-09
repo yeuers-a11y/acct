@@ -240,11 +240,12 @@ def test_两种写法不能同时给(statement, db, book, subjects):
 # 规则
 # ----------------------------------------------------------------------
 
-def test_规则命中给的是一条_金额就是流水金额(statement, db, book, admin_user, subjects):
+def test_规则命中给的是一条_金额就是流水金额(statement, db, book, admin_user, subjects, cash):
     """规则没有金额，配不出拆分来 —— 所以规则命中只给一条。"""
     rows = service.list_rows(db, book.id, statement["id"])
     keyword = rows[0]["summary"][:4]
     service.create_rule(db, book.id, admin_user, {
+        "account_subject_code": cash.code,
         "match_field": "SUMMARY", "keyword": keyword,
         "subject_id": subjects["560202"].id, "priority": 0, "active": True})
     rows = service.list_rows(db, book.id, statement["id"])
@@ -373,7 +374,7 @@ def test_已入账的行不能再指定对方科目(statement, db, book, admin_u
     assert [i["subject_id"] for i in after["plan_subjects"]] == [subjects["560202"].id]
 
 
-def test_规则重算不动已入账的行(statement, db, book, admin_user, subjects):
+def test_规则重算不动已入账的行(statement, db, book, admin_user, subjects, cash):
     """规则改的是「还没入账的行该怎么记」，碰不到已经记好的账。
 
     这是**另一扇门**：用户点不了「指定」，可改一条规则，全量重算一样会
@@ -382,6 +383,7 @@ def test_规则重算不动已入账的行(statement, db, book, admin_user, subj
     rows = service.list_rows(db, book.id, statement["id"])
     keyword = rows[0]["summary"][:4]
     rule = service.create_rule(db, book.id, admin_user, {
+        "account_subject_code": cash.code,
         "match_field": "SUMMARY", "keyword": keyword,
         "subject_id": subjects["560202"].id, "priority": 0, "active": True})
     db.commit()
