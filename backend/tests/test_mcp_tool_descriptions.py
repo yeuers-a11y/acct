@@ -29,7 +29,8 @@ import pytest
 
 from app.mcp.server import mcp_server
 from app.mcp.tools import TOOL_MODULES, books
-from app.mcp.tools.base import AGENT_ANSWER_GUIDE, add_readonly_tool
+from app.mcp.tools.base import (AGENT_ANSWER_GUIDE, ANSWER_GUIDE_HOST,
+                                ANSWER_GUIDE_SEP, add_readonly_tool)
 
 
 #: MCP v2 工具清单（15 只读 + 5 写入 = 20 工具；与 ``test_mcp_guardrails.py`` 一致）。
@@ -80,9 +81,9 @@ REPORT_REQUIRED = {
 #: 短说明平均只有 15~30 字，一旦漂移回去会**远低于**这个下限。
 MIN_EFFECTIVE_DESC = 60
 
-#: 说明尾巴的分隔符。``add_readonly_tool`` 用它把「工具自己的说明」与
-#: 「回答风格兜底」拼在一起；测试用它把前者切出来单独量。
-_TAIL_SEP = "\n\n回答要求："
+#: 说明尾巴的分隔符。注册时用它把宿主工具「自己的说明」与「回答风格兜底」
+#: 拼在一起；测试用它把前者切出来单独量。
+_TAIL_SEP = ANSWER_GUIDE_SEP
 
 
 def _effective(description: str) -> str:
@@ -129,17 +130,21 @@ def test_每个工具的说明都不是占位句(tools):
         )
 
 
-def test_说明尾巴只挂一次(tools):
-    """「回答要求」那段模板只应出现一次，不能被拼两遍。"""
+def test_说明尾巴整份清单只挂一次(tools):
+    """「回答要求」整份 ``tools/list`` 里只出现一次，挂在宿主工具上。
+
+    丢 ``instructions`` 的客户端靠它兜底 —— 工具清单整份进模型上下文，一份就
+    够；每个工具各挂一份只是把同一段话重复 20 遍。
+    """
+    hosts = [t.name for t in tools if AGENT_ANSWER_GUIDE in (t.description or "")]
+    assert hosts == [ANSWER_GUIDE_HOST], hosts
+    host = next(t for t in tools if t.name == ANSWER_GUIDE_HOST)
+    assert (host.description or "").count(_TAIL_SEP) == 1
+    assert (host.description or "").endswith(AGENT_ANSWER_GUIDE), "说明尾巴不是当前版本的模板"
+    assert "全部工具" in _TAIL_SEP, "引导语要讲明这段要求对所有工具都适用"
     for t in tools:
-        description = t.description or ""
-        assert description.count(_TAIL_SEP) == 1, (
-            f"工具 {t.name} 的回答要求尾巴出现了 "
-            f"{description.count(_TAIL_SEP)} 次"
-        )
-        assert description.endswith(AGENT_ANSWER_GUIDE), (
-            f"工具 {t.name} 的说明尾巴不是当前版本的模板"
-        )
+        if t.name != ANSWER_GUIDE_HOST:
+            assert "回答要求" not in (t.description or ""), t.name
 
 
 # --------------------------------------------------------------------- 闸门二

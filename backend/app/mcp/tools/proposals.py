@@ -59,7 +59,59 @@ _ACTION_DELETE = "delete_voucher"
 
 #: 幂等键的入参注解。**类型是「字符串或数字」，可选（省略时由服务端自动生成）。**
 IdempotencyKey = Annotated[Optional[Union[str, int]], Field(
-    description="可选幂等键（同请求重试传同一把键防重落；失效后须换新键）")]
+    description="可选幂等键（同请求重试传同一把键防重落；失效后须换新键）。"
+                "省略时按内容自动去重：10 分钟内同内容重提拿回同一张提案")]
+
+#: 省略幂等键时「同内容算同一次请求」的时间窗。
+#:
+#: **为什么要自动去重。** 两个提案工具都标了 ``idempotentHint=true``，客户端据此
+#: 可能自动重试；从前省略键时服务端每次发一把随机键，网络抖一下就落两张提案
+#: （账务动作免验证时就是真执行两遍）。现在省略键时按「令牌 + 请求内容摘要」
+#: 派生键：窗口内同内容重提拿回原来那张。
+#:
+#: **为什么要有窗口、而不是永久按内容去重。** 「结账 → 反结账 → 再结账」这种
+#: 内容完全相同的合法重复，过了窗口就该真的再执行一次；窗口内撞上时回执的
+#: notes 会明说「这是先前那次的结果」，要再执行一次就显式传一把新键。
+AUTO_KEY_WINDOW_SECONDS = 600
+
+
+def _auto_idempotency_key(tc, digest: str) -> tuple[str, bool]:
+    """省略幂等键时派生一把：``(键, 是否沿用了窗口内的旧键)``。
+
+    键形如 ``auto-<摘要前 40 位>-<秒级时间戳>-<6 位随机>``。窗口内找到同令牌、同摘要前缀
+    的最近一张提案就沿用它的键（领域层随后按键拿回那张提案）；找不到或已过窗口
+    就发一把新键 —— 时间戳加随机尾巴保证过窗后的重提不撞唯一约束（同一秒内
+    也不撞）。
+    """
+    from datetime import datetime, timezone
+
+    from sqlalchemy import select
+
+    from app.models.mcp_proposal import McpProposal
+
+    prefix = f"auto-{digest[:40]}-"
+    now = datetime.now(timezone.utc)
+    token_id = getattr(tc.principal, "token_id", None)
+    if token_id is not None:
+        row = tc.db.execute(
+            select(McpProposal.idempotency_key, McpProposal.created_at)
+            .where(McpProposal.source_token_id == token_id,
+                   McpProposal.idempotency_key.like(f"{prefix}%"))
+            .order_by(McpProposal.created_at.desc())
+            .limit(1)).first()
+        if row is not None and row.created_at is not None:
+            created = row.created_at
+            if created.tzinfo is None:
+                created = created.replace(tzinfo=timezone.utc)
+            if (now - created).total_seconds() <= AUTO_KEY_WINDOW_SECONDS:
+                return row.idempotency_key, True
+    return f"{prefix}{int(now.timestamp())}-{secrets.token_hex(3)}", False
+
+
+_REUSED_NOTE = (
+    "未传 idempotency_key，且 10 分钟内已提交过内容完全相同的请求：这里返回的是**先前那次**的"
+    "提案/回执，没有再生成或再执行一次。若确实要再提交一份相同内容，请显式传一把新的 idempotency_key。"
+)
 
 _DESC_PROPOSE = (
     "提交待人工审核的凭证变更提案（合并 create_voucher / update_voucher / delete_voucher，"
@@ -189,22 +241,27 @@ def propose_voucher_changes(
         raise McpBadRequest("period 必须是 YYYY-MM（如 2026-08）")
     resolved_book = resolve_book(tc, book)
     book_id = resolved_book.id
-    tc.release_db()
     api = _proposal_api()
-    key = (str(idempotency_key) if idempotency_key is not None
-           else f"auto-{secrets.token_urlsafe(12)}")
     payload = api.ProposalIn(
         book_id=book_id,
         year=year,
         period_code=(period.strip() if period is not None else None),
-        idempotency_key=key,
+        idempotency_key=(str(idempotency_key) if idempotency_key is not None else "auto"),
         reason=reason,
         operations=operations,
     )
+    reused = False
+    if idempotency_key is None:
+        key, reused = _auto_idempotency_key(tc, api._request_digest(payload))
+        payload = payload.model_copy(update={"idempotency_key": key})
+    tc.release_db()
     proposal = api.create_proposal(tc.principal, payload)
     tc.count(len(operations))
+    notes = _notes(proposal)
+    if reused:
+        notes = [_REUSED_NOTE, *notes]
     return envelope(ProposalResult, caliber="proposal",
-                    notes=_notes(proposal), proposal=proposal)
+                    notes=notes, proposal=proposal)
 
 
 @mcp_tool(name="get_change_proposal", description=_DESC_GET)
@@ -310,20 +367,25 @@ def propose_accounting_changes(
     require_accounting_propose_capability(tc.db, tc.principal)
     resolved_book = resolve_book(tc, book)
     book_id = resolved_book.id
-    tc.release_db()
     api = _accounting_api()
-    key = (str(idempotency_key) if idempotency_key is not None
-           else f"auto-{secrets.token_urlsafe(12)}")
     payload = api.AccountingProposalIn(
         book_id=book_id,
-        idempotency_key=key,
+        idempotency_key=(str(idempotency_key) if idempotency_key is not None else "auto"),
         reason=reason,
         operations=operations,
     )
+    reused = False
+    if idempotency_key is None:
+        key, reused = _auto_idempotency_key(tc, api.request_digest(payload))
+        payload = payload.model_copy(update={"idempotency_key": key})
+    tc.release_db()
     proposal = api.create_accounting_proposal(tc.principal, payload)
     tc.count(len(operations))
+    notes = _notes_accounting(proposal)
+    if reused:
+        notes = [_REUSED_NOTE, *notes]
     return envelope(ProposalResult, caliber="proposal",
-                    notes=_notes_accounting(proposal), proposal=proposal)
+                    notes=notes, proposal=proposal)
 
 
 def register(server) -> None:
