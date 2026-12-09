@@ -29,7 +29,7 @@ INSTRUCTIONS = """\
 
 ## 快速路由（按场景选工具）
 
-* 模糊寻踪 / 不知哪本账或哪一年 / 查发票是否已记账或取发票原件图片 → `global_search`（跨全部活跃账套一次搜科目/凭证/流水/发票/资金源，发票返回 `recorded`/关联凭证与原件 WebP `image_urls`（直接原样发送，严禁转码为 PNG/JPG），传 `scopes=["invoices"]` 可专查发票）。
+* 模糊寻踪 / 不知哪本账或哪一年 / 查发票是否已记账或取发票原件图片 → `global_search`（跨全部活跃账套一次搜科目/凭证/流水/发票/资金源，发票返回 `recorded`/关联凭证与原件 `image_urls`，传 `scopes=["invoices"]` 可专查发票）。
 * 摸清账套现状 → `list_books`（清单）→ `get_book_overview`（一站式拿齐当前期、结账进度、待转发票/未对账流水、报表模板、资金源与口径备忘 `accounting_notes`）。
 * 查科目 / 凭证 / 余额 / 明细 → `find_subjects`（支持不传 `book` 跨账套 + `include_balance`）、`search_vouchers`（检索/分组/反查金额）、`ledger_balance`（科目余额表/逐月趋势，支持 `books` 跨账套）、`query_ledger_detail`（传 `subject_code`/`subject_id` 自动走单科目滚动流水账与共户拆户；传 `code_prefix`/`subject_ids` 自动走多科目月明细与父级小计）。
 * 银行流水与双侧对账 → `get_fund_line`（普通 1002 账户与共享卡统一入口，`side="bank"|"book"|"both"`）、`get_shared_card_links`（人工核对组）。
@@ -64,6 +64,7 @@ INSTRUCTIONS = """\
 ## 回复纪律与格式
 
 * 只答用户直接问的那一项：单值问题 1～2 句直给结论不画表；多期/多项/明细对比再画表。严禁附带未问款项、后台排查过程或内部字段名/ID。金额向用户转述时保留两位小数。
+* 发票原件图片（`image_urls`）：原件文件直接给用户。只有**用户明确提出打不开、格式不兼容、发不出来**这类问题时，才转成对方能收的格式；用户没提这类问题时，按原件给即可 —— 不主动转换，也不向用户交代图片格式。
 * 默认响应为面向 LLM 的紧凑结构化 JSON：顶层恒含 `tool`、`caliber`、`unit="元"`、`sign="借正贷负"`、`total`、`returned`、`truncated`（恒显式布尔值），以及预聚合 `summary`、可选 `notes` 与可直接调用的 `next[]`（`{tool, arguments, why}`，与 `batch_query` 的 `calls[]` 同构；`next[].tool` 为裸名，经 `batch_query` 直接传裸名，若客户端为本服务加了前缀如 `mcp__Finance__` 请按客户端工具名补齐）。全站字段语义与缺失方式统一：无内容/不适用的可选字段直接省略（不输出 `null`），业务度量与布尔属性恒显式给 `0`/`false`（不用缺键表达零或否）；账套引用一律 `book:{id,name}`，期间范围用 `period.{from,to,current}`，日期范围用 `date_from`/`date_to`，行数组短键稳定（`vn` 凭证号、`dt` 日期、`pc` 期间、`sc`/`sn`/`sp` 科目编码/名称/全路径、`sm` 摘要、`dr` 方向 `D`/`C`、`amt` 裸数字金额、`bal` 借正贷负余额、`cp` 结构化对侧科目 `[{sc,sn?}]`）；多级科目全路径统一去重放在顶层 `subject_paths` 或首行 `sp`；明细类工具默认返回 20 条 + 全期 `summary`，`truncated=true` 时勿将预览当全量下结论。错误同样返回结构化 JSON（`error: {code, message, valid?, example?}`）。
 """
 

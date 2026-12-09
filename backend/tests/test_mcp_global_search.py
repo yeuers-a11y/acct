@@ -607,7 +607,7 @@ def test_global_search_invoice_recording_status_and_rich_matching(
     assert inv["items"] == ["房屋租赁费", "物业管理费"]
     assert inv["remark"] == "2号楼712室六月物业租金"
     assert inv["image_urls"] == []
-    assert not any("转码" in n for n in res_rec["notes"])
+    assert not any("image_urls" in n for n in res_rec["notes"])
     assert any(
         a["tool"] == "search_vouchers" and a["arguments"].get("voucher_ids") == [v1.id]
         for a in res_rec["actions"]
@@ -743,10 +743,8 @@ def test_global_search_invoice_image_urls_single_multipage_and_base(
     assert len(urls_single) == 1
     assert urls_single[0].startswith(f"/api/print/invoices/{b_single.id}/0.")
     assert urls_single[0].endswith(".webp")
-    assert any(
-        "WebP" in n and "PNG" in n and "image_urls" in n
-        for n in res_single["notes"]
-    ), res_single["notes"]
+    # 不再对图片格式/发图方式做任何叮嘱：给了链接，agent 自己知道怎么用
+    assert not any("image_urls" in n for n in res_single["notes"]), res_single["notes"]
     img_resp = client.get(urls_single[0])
     assert img_resp.status_code == 200, img_resp.text
     assert img_resp.headers["content-type"] == "image/webp"

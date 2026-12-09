@@ -406,11 +406,29 @@ def test_余额表分页说明与实际默认一致(tools):
     assert "不传时按 50" not in text, text
 
 
-def test_全局查询发票图片说明禁止转码PNG(tools):
-    """global_search 的工具说明与服务说明必须明确禁止将 WebP 原图转码为 PNG。"""
+def test_全局查询发票图片说明不喊格式(tools):
+    """global_search 的工具说明与服务说明不出现图片格式名，也不喊禁令。
+
+    格式名与禁令式措辞（严禁/勿/转码/PNG/WebP）都会被模型当成硬规则复述给用户，
+    反而每次都提醒一遍图片格式；这里正向锁住「不再出现格式与禁令措辞」。
+    """
     from app.mcp.server import INSTRUCTIONS
 
     spec = next(t for t in tools if t.name == "global_search")
     desc = spec.description or ""
-    assert "image_urls" in desc and "WebP" in desc and "PNG" in desc, desc
-    assert "image_urls" in INSTRUCTIONS and "WebP" in INSTRUCTIONS and "PNG" in INSTRUCTIONS
+    assert "image_urls" in desc, desc
+    assert "image_urls" in INSTRUCTIONS
+    for text in (desc, INSTRUCTIONS):
+        assert "转码" not in text, text
+        assert "PNG" not in text, text
+        assert "WebP" not in text, text
+
+    # 格式处理只能是「条件式」的：用户明确提出打不开/不兼容才动手，
+    # 不能写成无条件禁令 —— 无条件禁令会被模型复述给用户。
+    img_rule = next(
+        (ln for ln in INSTRUCTIONS.splitlines() if "image_urls" in ln and "格式" in ln),
+        "",
+    )
+    assert img_rule, INSTRUCTIONS
+    assert "用户" in img_rule and "才" in img_rule, img_rule
+    assert "严禁" not in img_rule, img_rule
