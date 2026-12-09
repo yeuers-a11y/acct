@@ -12,6 +12,89 @@
 
 ---
 
+## 2026-12-09 · 生产（MCP 基础设施重构 + 发票原件提示词）`4293acc`
+
+**这趟把生产从 `f722dae2fe47` 推进到 `4293acca4352`**（`master`，本地领先 `origin/master` 7 个提交，
+本次发布前已在本地跑完全量闸门）。**实质新增 2 个功能提交**：
+
+- `a56fa32` `fix(mcp): 发票原件图片不再强调格式与发图方式` —— 把 MCP 侧对发票图片的「绝对禁令」
+  改成条件式策略，删掉 6 处否定式祈使句，命中带图发票时不再往 `notes[]` 追加图片格式提示。
+- `e0276f0` `feat(mcp): 工具注册表 + 统一调用管道 + 紧凑字段名对齐 + 限流计数进库`（38 个文件，
+  +1412 / −1009）—— 新增 `app/mcp/registry.py`（工具种类与写入开关只登记一次，注解、审计动作、
+  `tools/list` 隐藏规则、`batch_query` 白名单都从它推出）与 `app/mcp/pipeline.py`（协议入口与
+  `batch_query` 子调用走同一套参数归一与紧凑渲染）；明细类工具默认 `page_size=20` 写进函数签名；
+  出参字段名按同一张表换成紧凑名；**限流计数从各 worker 内存挪进数据库**（迁移 `0078_mcp_rate_bucket`，
+  UNLOGGED，每用户一行）。
+
+**本地开发库同步升级**：`0076_book_groups` → `0077_global_archive` → `0078_mcp_rate_bucket`（head）。
+升级前用 `docker exec cwq-pg pg_dump -U cwq -Fc cwq` 备份到
+`data/backups/cwq-local-before-0078-20261208-211938.dump`（8.9 MB）。重复跑 `upgrade head` 结构不变（幂等）；
+核对新表 `sys_user_book_group`、`mcp_rate_bucket` 就位，`sys_user_book.group_id` 外键 `ON DELETE SET NULL` 到位。
+
+**跑了哪些闸门**：
+
+| 闸门 | 结果 |
+| --- | --- |
+| 后端全量 `backend/tests/`（`PLUGIN_ENABLED=false MCP_REPORT_WRITES_ENABLED=false`，`-o addopts="" -n 2 -p no:randomly`，真 PostgreSQL） | **5124 passed / 26 skipped / 0 failed**（398 秒） |
+| 前端 `node --test tests/*.test.mjs` | **353 passed / 0 failed** |
+| 前端构建 `pnpm install --frozen-lockfile && VITE_BASE=https://cdn.xins.live/ pnpm run build` | 成功（178 文件，brotli 2499 KB → 722 KB） |
+| 文档闸门 `archdoc-regroup / archdoc-toc / archdoc-refs` + `archdoc-refs.test.mjs` | 44 章、464 标题、断链 0；段号契约 7 passed |
+| 部署脚本 `bash deploy/tests/test_deploy.sh` | **365 passed / 0 failed** |
+| `tools/check-release-log.py` / `tools/check-forbidden.py` | 通过（25 个文件） |
+| `tools/check-artifact-clean.py` | 通过（457 / 52 / 364 个成员，无 AppleDouble / `.DS_Store` / 编译缓存） |
+| 本地开发库迁移 | `0076 → 0078 (head)`，幂等复跑结构不变 |
+
+**没跑的闸门（不等于过了）**：
+
+- **docker 构建闸门**：长期未跑（本机装不了离线依赖），这次也没跑。
+- **生产页面浏览器手点**：没做 —— 自动模式登录分类器挡着。生产核验只到 HTTP 层。
+- **生产库逐字节响应体契约审计**：没做，只有测试库证据。
+
+**投放与发布**：
+
+| 时刻（生产机 CST） | 动作 |
+| --- | --- |
+| 13:20 | 产物 `release-4293acca4352`（3 个 tarball + `manifest.txt` + `SHA256SUMS`）投放 `/root/cwq-release-4293acca4352/artifact/`，`sha256sum --check` 全过 |
+| 13:20:44 | 解包 `cwq-deploy-4293acca4352.tar.gz` 到 `/root/deploy-stage-4293acca4352/` |
+| 13:20:55 | 4/7 备份数据库 → `database-before-migration.sql`（270169 行） |
+| 13:20:56 | 迁移 `0077_global_archive → 0078_mcp_rate_bucket`，schema 就绪（head） |
+| 13:21:00 | 上传静态资源到 OSS（180 个全部已存在、跳过），边缘缓存校正 180 个带 ACAO、0 个异常 |
+| 13:21:15 | 前端产物切到 `4293acca4352`（`dist -> releases/dist-4293acca4352-20261209-132044`） |
+| 13:21:20 | 6/7 重启服务，`/api/health` 应答，前端在服务且跑的就是这一版 |
+| 13:21:22 | 7/7 发布后体检全过；**✅ 发布完成（`4293acca4352`）**，退出码 0 |
+
+**发布后核验**：
+
+- `systemctl is-active cwq-api` → `active`；`/api/health` → `{"ok":true,"service":"cwq-accounting","env":"prod"}`
+- `runtime-config.js`（源站）→ `version":"4293acca4352"`
+- 入口 chunk `index-BaNhj1v5.js` 的**本地 / 源站 / CDN** 三方 sha256 一致
+  （`cf1ddb1c…c893a8d`）；入口 CSS `index-D825SZLj.css` 本地与 CDN 一致（`4f27f176…2d211ea3b4`）
+- 本次改动的 **47 个后端文件**在生产机上的 sha256 与本地 HEAD **逐字节相同**
+- 生产机 `alembic current` → `0078_mcp_rate_bucket (head)`；`sys_user_book_group`、
+  `mcp_rate_bucket` 两张新表就位，`sys_user_book.group_id` 列存在
+- `POST /api/mcp`（未带凭据）→ **401**（鉴权没被绕开）
+- 发布后 10 分钟内 `cwq-api` 日志中 error / traceback / exception **0 行**
+- 站点首页 → 200，`https://acct.xins.live/` 返回的 `index.html` 引用新入口 chunk
+
+**留下的已知问题**：
+
+1. **MCP 实际限流变严**：从前计数在各 worker 内存里，实际上限约为「`mcp_max_calls_per_hour` × worker 数」
+   （4 worker 时约 24000/小时）；现在就是配置值本身（6000）。平时单用户用量超过 6000 的话会开始收到 429 ——
+   要不要调高这个配置请用户定。
+2. **错误回执形状变了**：出错时不再带出参模型的占位字段（统一成 `caliber="error"` + `notes` + `error` 信封）。
+   若有外部脚本按旧形状解析错误，需要跟着改。
+3. **`tools/list` 没做精简**：整份约 46 KB。工具说明里仍有少量只在 json 格式下出现的字段名，粗测大多是误报，未逐条核。
+4. **效果未在真实 agent 上验证**：只验了用例，没验 agent 拿到紧凑字段名后答题是否更准。
+5. **CDN 上有两个陈旧文件**：`cdn.xins.live/runtime-config.js` 与 `cdn.xins.live/index.html` 还是
+   2026-11-23 的旧版（`version` 显示 `a7c686871e32`）。原因是 `deploy.sh` 调 `publish_assets.py` 时
+   **没带 `--include-html`**，这两个不带内容哈希的键从未被覆盖。**当前不影响线上**：页面从源站取
+   `runtime-config.js`（相对路径 `/runtime-config.js`），入口 JS/CSS 走 CDN 且带内容哈希（已验新）。
+   要清的话在 `deploy/deploy.sh` 的 `publish_assets.py` 调用上加 `--include-html`，再单独刷一次边缘缓存。
+6. **OSS 上的存量 `.avif` 孤儿对象未清**（历史遗留，`dc4f384` 切换格式后旧 URL 全失效，实测 404）。
+7. **两个 MCP 缓存**（`_TOKEN_CURRENT_CACHE` / `_READONLY_FLAG_CACHE`）清理是惰性的，条目数常驻 16~128；
+   不是泄漏，但常驻内存与阈值同量级。要改实现需另起一趟。
+8. 生产机的 `avifenc` / `libavif-bin` **故意保留**（回滚旧版代码需要）。
+
 ## 2026-12-08 · 本地（MCP 基础设施收敛：注册表 + 统一管道 + 紧凑字段名 + 限流进库）`e0276f0`
 
 **这趟是 MCP 基础设施重构**（`e0276f0`，`feat(mcp): 工具注册表 + 统一调用管道 + 紧凑字段名对齐 + 限流计数进库`，
