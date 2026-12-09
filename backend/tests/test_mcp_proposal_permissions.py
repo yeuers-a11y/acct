@@ -4,12 +4,26 @@
 签出来就能提提案；轮换换的是密钥、不是授权。
 
 真正拦提案的是这三道，钉住它们就够：
-* 服务端总开关关着 ⇒ 提不了；
+* 服务端总开关关着 ⇒ 提不了（这里的用例显式打开它，见 ``_proposal_env``）；
 * 进了宽限期的旧密钥 ⇒ 只能查询，不能提提案。
 """
 from __future__ import annotations
 
+import pytest
+
+from app.core.config import settings
 from tests.test_mcp_self_service import call_tool, grant_book, issue_self
+
+
+@pytest.fixture(autouse=True)
+def _proposal_env(monkeypatch):
+    """显式打开受控写入总开关并给合法的审核链接基址。
+
+    ``mcp_write_proposals_enabled`` 默认 false；本机 ``.env`` 里开着、CI 没有 ``.env``，
+    不显式设的话这两条在 CI 上会先撞「MCP 受控写入功能已关闭」，测不到能力位和宽限期。
+    """
+    monkeypatch.setattr(settings, "mcp_write_proposals_enabled", True)
+    monkeypatch.setattr(settings, "mcp_review_base_url", "http://localhost:5173")
 
 
 def test_新密钥默认就能提提案(client, plain_user, plain_auth, db, book):
