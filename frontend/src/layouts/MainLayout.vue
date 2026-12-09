@@ -10,11 +10,11 @@
          「太空旷了」「完全可以加内容」），而顶栏那排模块按钮在侧栏里
          偏偏没有对应的位置 —— 现在两边用同一份分类（NAV_GROUPS）。 -->
     <aside class="sidebar no-print">
-      <div class="sb-head" :title="shownModule?.title">
+      <div class="sb-head" :title="sbTitle">
         <span class="sb-head-badge" aria-hidden="true">
-          <el-icon><component :is="shownModule?.icon" /></el-icon>
+          <el-icon><component :is="sbIcon" /></el-icon>
         </span>
-        <span class="sb-label">{{ shownModule?.title }}</span>
+        <span class="sb-label">{{ sbTitle }}</span>
       </div>
       <nav class="sb-tree" aria-label="功能导航">
         <section v-for="g in navGroups" :key="g.key" class="sb-group">
@@ -46,6 +46,24 @@
           </div>
         </section>
       </nav>
+
+      <!-- 功能文档：**贴着侧栏底部**，不占某个模块的菜单位。
+           它是给使用者翻的说明书，跟「这本账怎么记」不属于同一类事；
+           放进「基础资料」会让「科目表 / 期初余额」那条记账主线多一格。
+           折叠态只留图标，靠 title 说明。 -->
+      <div class="sb-foot">
+        <button
+          class="sb-doc-btn"
+          type="button"
+          title="功能文档"
+          :class="{ active: activeKey === 'feature-docs' }"
+          :aria-current="activeKey === 'feature-docs' ? 'page' : null"
+          @click="router.push({ name: 'feature-docs' })"
+        >
+          <el-icon><Reading /></el-icon>
+          <span class="sb-label">功能文档</span>
+        </button>
+      </div>
     </aside>
 
     <div class="main">
@@ -198,6 +216,7 @@ import FloatingCalculator from '@/components/FloatingCalculator.vue'
 import queryCache from '@/data/queryCache'
 import {
   ArrowDown, Expand, Fold, HomeFilled, Refresh,
+  Reading,
 } from '@element-plus/icons-vue'
 
 const store = useSessionStore()
@@ -442,6 +461,15 @@ const shownModule = computed(
   () => nav.value.find((m) => m.key === activeModule.value)
     || activeModuleObj.value
     || nav.value[0]
+)
+
+/** 侧栏顶格那行字与图标。功能文档不属于任何模块，但那一格不能空着 ——
+ *  空着看起来像「这个模块没名字」。 */
+const sbTitle = computed(
+  () => (activeKey.value === 'feature-docs' ? '功能文档' : shownModule.value?.title)
+)
+const sbIcon = computed(
+  () => (activeKey.value === 'feature-docs' ? Reading : shownModule.value?.icon)
 )
 
 /**

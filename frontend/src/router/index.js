@@ -30,6 +30,9 @@ const routes = [
       { path: 'plugin/com.cwq.periodic/:rest(.*)*', redirect: '/periodic' },
       { path: 'scheduler-tasks', name: 'scheduler-tasks', component: () => import('@/views/system/SchedulerTasks.vue'), meta: { title: '计划任务', adminOnly: true } },
       { path: 'books', name: 'books', component: () => import('@/views/book/BookManager.vue'), meta: { title: '账套管理' } },
+      // 功能文档：给使用者看的说明书。**不标 requiresBook** —— 刚登录还没建账
+      // 的人也该能先看说明书；也不占侧栏模块，入口在侧栏最底部。
+      { path: 'docs', name: 'feature-docs', component: () => import('@/views/docs/FeatureDocsView.vue'), meta: { title: '功能文档' } },
       { path: 'openings', name: 'openings', component: () => import('@/views/book/OpeningBalance.vue'), meta: { title: '期初余额', requiresBook: true } },
       { path: 'vouchers', name: 'vouchers', component: () => import('@/views/voucher/VoucherList.vue'), meta: { title: '凭证', requiresBook: true } },
       { path: 'vouchers/new', name: 'voucher-new', component: () => import('@/views/voucher/VoucherEdit.vue'), meta: { title: '新增凭证', requiresBook: true } },

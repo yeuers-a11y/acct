@@ -273,6 +273,9 @@ body {
   background: var(--cwq-chrome-2); color: var(--cwq-chrome-text);
   border-right: 1px solid var(--cwq-hairline);
   transition: width .2s cubic-bezier(.22, .61, .36, 1);
+  /* 纵向 flex：底部那一格（「功能文档」）用 margin-top:auto 顶到最下面，
+     菜单短时也不会吊在半空；菜单长时靠 sticky 继续贴在可视区底部。 */
+  display: flex; flex-direction: column; min-height: 100%;
 }
 .sb-head {
   display: flex; align-items: center; gap: 9px;
@@ -289,7 +292,29 @@ body {
   color: var(--cwq-primary); font-size: 13px;
 }
 
-.sb-tree { padding: 8px 8px 20px; }
+.sb-tree { flex: 0 0 auto; padding: 8px 8px 20px; }
+
+/* 侧栏底部：功能文档。贴在滚动容器底部，菜单再长也点得到。 */
+.sb-foot {
+  position: sticky; bottom: 0;
+  margin-top: auto;
+  padding: 8px;
+  border-top: 1px solid var(--cwq-hairline);
+  background: var(--cwq-chrome-2);
+}
+.sb-doc-btn {
+  display: flex; align-items: center; gap: 8px; width: 100%;
+  padding: 8px 10px; border: 0; border-radius: 8px;
+  background: transparent; text-align: left;
+  font-size: 13px; font-weight: 450;
+  color: var(--cwq-chrome-text); cursor: pointer;
+  transition: background .14s, color .14s;
+}
+.sb-doc-btn:hover { background: #eef1f6; color: var(--cwq-chrome-strong); }
+.sb-doc-btn:focus-visible { outline: 2px solid var(--cwq-chrome-active); outline-offset: -2px; }
+.sb-doc-btn.active { background: #e7efff; color: var(--cwq-chrome-active); font-weight: 600; }
+.sb-off .sb-doc-btn { justify-content: center; padding: 9px 0; }
+.sb-off .sb-doc-btn .el-icon { font-size: 17px; }
 .sb-group + .sb-group {
   margin-top: 8px;
   padding-top: 8px;
