@@ -12,6 +12,81 @@
 
 ---
 
+## 2026-12-10 · 生产（明细账页「僵尸实例」的修复上线）`1d5460ab3798`
+
+**上了生产。** 线上跑的那一版从 `6f440209d88b` 换成了 `1d5460ab3798`
+（commit `1d5460ab37985e02e5ec9157f301d024b0962f85`，
+ref `codex/fix-detail-ledger-zombie`）。
+
+这一版带的**唯一实质改动**是前端一个文件：明细账页那三个 `window` 监听
+从 `onMounted` 的两个 `await` **之后**挪到了**之前**（同步挂，卸载才摘得掉），
+外加一个 `alive` 标志与「起止期间是否属于当前账套」的检查 ——
+就是上一条流水里那个让后端弹「会计期间不存在」的僵尸实例。
+**后端代码一行没改**（后端 tarball 是一并部署的，但内容与现网完全一致），
+**数据库一行没动**（迁移是空操作：schema 版本迁移前后都是 `0079`）。
+
+### 上了什么
+
+| 位置 | 改动 |
+| --- | --- |
+| `frontend/src/views/ledger/DetailLedger.vue` | 同上：监听前置、`alive` 判死、`periodBelongsToBook()` 期间归属守卫 |
+| `frontend/tests/detail_ledger_zombie.test.mjs` | 新增 7 条 |
+| `frontend/tests/book_switch_stale_ids.test.mjs` | 补强 3 条 |
+| `ARCHITECTURE.md` §1.7 | 补「第三个变体：卸载之后还在发请求的僵尸实例」 |
+
+### 闸门
+
+| 闸门 | 结果 | 说明 |
+| --- | --- | --- |
+| 后端全量 pytest | **5172 passed / 26 skipped / 0 failed** | `-o addopts="" -n 2 -p no:randomly`，带 `PLUGIN_ENABLED=false MCP_REPORT_WRITES_ENABLED=false`；跑了 441 秒 |
+| 前端 `node --test tests/*.test.mjs` | **355 passed / 0 failed** | |
+| 前端构建 | **通过** | `VITE_BASE=https://cdn.xins.live/ npm run build`（基址必须带），brotli 预压缩 180 个文件，2660 KB → 779 KB |
+| 文档四闸 | **通过** | `archdoc-regroup.py` 重建后逐字未变、`archdoc-toc.mjs` 465 标题 0 断链、`archdoc-refs.mjs` 段号契约成立、`archdoc-refs.test.mjs` 全过 |
+| `python3 tools/check-doc-orphans.py` | **通过** | 23 份文档都有引用（例外 1 份） |
+| `python3 tools/check-forbidden.py` | **通过** | 24 个文件 |
+| `bash deploy/tests/test_deploy.sh` | **通过 365 / 失败 0** | 发布脚本沙箱演练 |
+| `python3 tools/check-artifact-clean.py` | **通过** | 产物洁净，没有 AppleDouble / `.DS_Store`；manifest 与校验和自洽 |
+| `docker build -t cwq-api:ci backend` | **没跑** | 离线环境装不了依赖 —— 记为「本次未跑」 |
+| 在生产页面上点一遍 | **没做** | 没有登录用户会话去点；只做了下面的机器侧核验 |
+
+### 发布过程
+
+本地出产物 → `scp` 投放 → 目标机 `sha256sum --check` → 目标机跑 `deploy.sh`
+（脱离 SSH 会话、`setsid`、日志落盘 `/root/deploy-1d5460ab3798.log`、退出码写
+`/root/deploy-1d5460ab3798.exit`）。**退出码 0**。
+
+发布脚本自己报的关键几步：锁文件与现网一致（依赖不变，venv 没被改写）→
+数据库已备份到 `.releases/20261210-201613/database-before-migration.sql`
+（274941 行）→ 迁移是空操作（`0079` → `0079`）→ 启动预检通过 →
+前端产物已切到 `1d5460ab3798` → `/api/health` 应答 →
+体检确认线上跑的就是这一版。
+
+### 发布后核验
+
+| 项 | 结果 |
+| --- | --- |
+| `systemctl is-active cwq-api` | **active** |
+| `curl http://127.0.0.1:8000/api/health` | **200** `{"ok":true,"service":"cwq-accounting","env":"prod"}` |
+| 线上 `runtime-config.js` | **version = `1d5460ab3798`** |
+| 线上 `index.html` 引用的入口 JS | `index-CuqKCaS4.js`（与本地这次构建逐字同名） |
+| `DetailLedger-DDE-A4pz.js` 的 sha256 | 本地构建 = 生产机 `dist` = CDN 上传后 = `494458d2…57d`（**三处一致**） |
+
+### 已知问题 / 待办
+
+1. **要刷新页面才生效** —— 静态资源按内容哈希分发，`index.html` 是 `no-cache`，
+   所以刷新一次就换到新版；不刷新的话旧的僵尸实例还留在那个标签页里。
+2. **这版是从工作分支发布的，`master` 还没合并这个修复** —— 待办：合并到
+   `master`，否则下一次别人从 `master` 出产物就会把它漏掉。
+3. **总账 / 余额表还没有「查期间归属」这道纵深防御** —— 这次只修了明细账页；
+   同类形状的毛病在这两页还没查（待办，见下一条）。
+4. **12-04 / 12-03 / 12-02 那几批 404 没有逐条重查** —— 形状相同（同接口、
+   同样的混搭），推断与本轮同源，未逐条验证。
+5. **修复是「不再发错请求」，不是「让后端接受错请求」** —— 后端那道 404 护栏
+   原样保留，账套之间不许串这条线没有松动。
+6. **`docker` 那一道闸门本次未跑**（离线环境）。
+
+---
+
 ## 2026-12-10 · 仓库（明细账页的「僵尸实例」：卸载后还在拿旧账套的期间发请求）`404b2bc`
 
 **这趟没动生产机。** 只改了前端一个文件与两条用例，线上跑的那一版
@@ -50,8 +125,8 @@ api.err.log 里另有 59 行「后端拒 + 前端提示」），
 
 ### 已知问题 / 待办
 
-1. **没发布** —— 生产上仍是 `6f440209d88b`，用户今天还会遇到这个弹窗；
-   要发前端产物才生效。
+1. **没发布**（写这条流水时的状态）—— 随后就发了，见上面 2026-12-10 的
+   生产条目（`1d5460ab3798`）：线上已换成修复后的前端。
 2. **其他页面没查同类毛病** —— 这次是把「async 的 `onMounted` 在 `await` 之后
    挂 `window` 监听」这个模式全站扫了一遍（只有明细账这一处），
    但**别的页面**若在 `await` 之后留下了陈年 id，仍可能有同类症状；
