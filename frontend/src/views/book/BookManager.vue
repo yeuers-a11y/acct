@@ -453,7 +453,8 @@ async function removeGroup(sec) {
  * 只是它背后的动作不一样：放进它 = 归档，是**全局**的（对所有人生效），
  * 个人分组只是我这一屏的布局。所以：
  *
- * - 选「内部账套」→ 先确认一次，再 ``setInternalGroup``；个人分组那一列不动，
+ * - 选「内部账套」→ 直接 ``setInternalGroup``，**不二次确认**（Xin 定的：
+ *   它和别的组一样是下拉里的一次选择）；个人分组那一列不动，
  *   以后挪出来时它照旧可以被改掉；
  * - 一本在内部账套里的账选了别的组 → 先从内部账套里取出来，再换个人分组。
  */
@@ -466,7 +467,6 @@ async function onPickGroup(row, v) {
         ElMessage.warning('「内部账套」只能在桌面壳里整理')
         return
       }
-      if (!(await confirmInternal(row))) return
       await store.setInternalGroup(row.id, true)
       ElMessage.success(`已放进「${INTERNAL_GROUP_NAME}」`)
       return
@@ -482,26 +482,6 @@ async function onPickGroup(row, v) {
     await store.setBookGroup(row.id, target === UNGROUPED ? null : target)
   } catch (e) {
     ElMessage.error(errorText(e, '换组没成'))
-  }
-}
-
-/**
- * 放进「内部账套」之前确认一次 —— **这是全局动作**：这本账对**所有人**
- * 收起来了，普通浏览器打开时它哪儿都不出现，只有从桌面壳打开才看得见。
- * 选错了别的用户那边也立刻看不见这本账。
- */
-async function confirmInternal(row) {
-  try {
-    await ElMessageBox.confirm(
-      `把「${row.name}」放进「${INTERNAL_GROUP_NAME}」？\n\n` +
-      '这本账对所有人收起来了：普通浏览器打开时它哪儿都不出现，' +
-      '只有从桌面壳打开才看得见。',
-      `放进「${INTERNAL_GROUP_NAME}」`,
-      { type: 'warning', confirmButtonText: '放进去', cancelButtonText: '算了' }
-    )
-    return true
-  } catch {
-    return false
   }
 }
 

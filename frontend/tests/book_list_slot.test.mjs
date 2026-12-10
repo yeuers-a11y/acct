@@ -123,9 +123,9 @@ t('「新建分组」的标记不与内部账套的 id 撞上', () => {
   assert.match(BOOKS, /const NEW_GROUP = 'new'/)
 })
 
-t('放进内部账套之前要确认一次（这是全局动作）', () => {
-  assert.match(BOOKS, /v === INTERNAL_GROUP_ID[\s\S]*confirmInternal\(row\)/)
-  assert.match(BOOKS, /function confirmInternal[\s\S]*ElMessageBox\.confirm/)
+t('放进内部账套**不二次确认**（和选别的组一样）', () => {
+  assert.doesNotMatch(BOOKS, /confirmInternal/)
+  assert.match(BOOKS, /v === INTERNAL_GROUP_ID[\s\S]*store\.setInternalGroup\(row\.id, true\)/)
 })
 
 t('挪出内部账套 = 先取出来，再换个人分组', () => {
