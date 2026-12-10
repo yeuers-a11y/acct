@@ -187,8 +187,8 @@ const useSessionStoreBase = defineStore('session', {
     // **是不是从桌面壳打开的**（服务端在启动上下文里告诉前端，见
     // backend/app/api/bootstrap.py 的 shell_mode）。
     //
-    // 只有它为真时，账套磁贴上才有「归入/移出内部账套分组」那个入口 ——
-    // 内部分组是**壳侧**的东西，普通浏览器里连按钮都不给。
+    // 只有它为真时，分组列表里才有「内部账套」那一段、磁贴的分组下拉里
+    // 才有「内部账套」那一项 —— 内部分组是**壳侧**的东西，普通浏览器里不露面。
     //
     // **判据不在前端**：User-Agent 的判法只有服务端一份（core/shellmode.py），
     // 前端自己判一遍就成了两套口径，迟早对不上。
@@ -1170,6 +1170,21 @@ const useSessionStoreBase = defineStore('session', {
       const apply = (b) => (b.id === bookId ? { ...b, group_id: gid } : b)
       this.books = this.books.map(apply)
       return gid
+    },
+
+    /**
+     * 把一本账放进「内部账套」或者取出来（= 归档 / 取消归档，**全局**生效）。
+     *
+     * 与 ``setBookGroup`` 并排：两者都是磁贴分组下拉里的一次选择。
+     * 只在壳模式下有这个入口；壳里内部账套照常显示，所以本地改一下那一列就行，
+     * 不必整份列表重拉。
+     */
+    async setInternalGroup(bookId, member) {
+      if (member) await bookApi.setInternalGroup(bookId, true)
+      else await bookApi.clearInternalGroup(bookId)
+      const apply = (b) => (b.id === bookId ? { ...b, internal_group: !!member } : b)
+      this.books = this.books.map(apply)
+      return !!member
     },
 
     setPeriod(id) {

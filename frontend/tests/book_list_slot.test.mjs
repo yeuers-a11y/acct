@@ -108,24 +108,47 @@ t('接口是 internal-group（放进它 = 归档）', () => {
   assert.match(API, /internal_group/)
 })
 
-t('磁贴上有归入/移出那颗按钮', () => {
-  assert.match(BOOKS, /toggleInternalGroup/)
-  assert.match(BOOKS, /row\.internal_group/)
+t('磁贴上**没有**单独的归入/移出按钮（内部账套走分组下拉）', () => {
+  assert.doesNotMatch(BOOKS, /toggleInternalGroup/)
+  assert.doesNotMatch(BOOKS, /internal-group-button/)
+  assert.doesNotMatch(BOOKS, /归入内部账套分组|移出内部账套分组/)
 })
 
-t('归入之前要确认一次（这是全局动作）', () => {
-  assert.match(BOOKS, /function toggleInternalGroup[\s\S]*ElMessageBox\.confirm/)
+t('分组下拉里有「内部账套」那一项，与个人分组并排', () => {
+  assert.match(BOOKS, /:label="INTERNAL_GROUP_NAME" :value="INTERNAL_GROUP_ID"/)
+  assert.match(BOOKS, /row\.internal_group \? INTERNAL_GROUP_ID/)
 })
 
-t('归入/移出那颗按钮**只在壳里**出现', () => {
+t('「新建分组」的标记不与内部账套的 id 撞上', () => {
+  assert.match(BOOKS, /const NEW_GROUP = 'new'/)
+})
+
+t('放进内部账套**不二次确认**（和选别的组一样）', () => {
+  assert.doesNotMatch(BOOKS, /confirmInternal/)
+  assert.match(BOOKS, /v === INTERNAL_GROUP_ID[\s\S]*store\.setInternalGroup\(row\.id, true\)/)
+})
+
+t('挪出内部账套 = 先取出来，再换个人分组', () => {
+  assert.match(BOOKS, /if \(row\.internal_group\) await store\.setInternalGroup\(row\.id, false\)/)
+  assert.match(SESSION, /async setInternalGroup\(bookId, member\)/)
+  assert.match(SESSION, /bookApi\.clearInternalGroup/)
+})
+
+t('「内部账套」那一项与那一段**只在壳里**出现', () => {
   // 判据在服务端（启动上下文里的 shell_mode），前端只照着渲染。
   assert.match(SESSION, /shell_mode/)
   assert.match(SESSION, /shellMode/)
-  assert.match(BOOKS, /v-if="store\.shellMode && store\.canWriteRole\(row\.role\)"/)
+  assert.match(BOOKS, /<el-option v-if="store\.shellMode" :label="INTERNAL_GROUP_NAME"/)
+  assert.match(BOOKS, /showInternal: store\.shellMode/)
 })
 
-t('普通浏览器里连入口都不给（函数里也挡一道）', () => {
+t('普通浏览器里放不进去（函数里也挡一道）', () => {
   assert.match(BOOKS, /if \(!store\.shellMode\)/)
+})
+
+t('只读账号选不了「内部账套」，也挪不出来', () => {
+  assert.match(BOOKS, /:disabled="!store\.canWriteRole\(row\.role\)"/)
+  assert.match(BOOKS, /:disabled="row\.internal_group && !store\.canWriteRole\(row\.role\)"/)
 })
 
 t('内置分组那一段不可改名也不可删', () => {

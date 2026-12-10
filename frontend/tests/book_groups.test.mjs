@@ -179,14 +179,15 @@ t('顶栏下拉按组分段，选项带组内序号', () => {
 console.log('')
 console.log('== 内置的「内部账套分组」 ==')
 
-const INTERNAL_ONE = { id: 20, name: '内部账套分组', group_id: null, internal_group: true }
-const INTERNAL_TWO = { id: 21, name: '内部账套分组', group_id: null, internal_group: true }
+const INTERNAL_ONE = { id: 20, name: '甲', group_id: null, internal_group: true }
+const INTERNAL_TWO = { id: 21, name: '乙', group_id: null, internal_group: true }
 const MIXED = [b(10, 1), b(11, 2), b(12, 1), INTERNAL_ONE, b(13, 2)]
 
 t('归档的那本单独成一段，排在最后', () => {
   const secs = groupSections(MIXED, GROUPS)
   const last = secs[secs.length - 1]
-  assert.equal(last.name, '内部账套分组')
+  // 分组列表里显示**简称**
+  assert.equal(last.name, '内部账套')
   assert.equal(last.isInternal, true)
   assert.deepEqual(ids(last.books), [20])
 })
@@ -205,9 +206,17 @@ t('内置分组自己也是从 01 起连号', () => {
   assert.deepEqual(seqs(last.books), ['01', '02'])
 })
 
-t('一个都没有时那一段不出现', () => {
+t('普通浏览器里（没有 showInternal）一个都没有时那一段不出现', () => {
   const secs = groupSections(LIST, GROUPS)
   assert.equal(secs.some((x) => x.isInternal), false)
+})
+
+t('壳模式下（showInternal）那一段空着也在，和自己建的空组一样', () => {
+  const secs = groupSections(LIST, GROUPS, { showInternal: true })
+  const last = secs[secs.length - 1]
+  assert.equal(last.isInternal, true)
+  assert.equal(last.name, '内部账套')
+  assert.deepEqual(ids(last.books), [])
 })
 
 t('内置分组里的账与别的不算一组（拖动不越段）', () => {

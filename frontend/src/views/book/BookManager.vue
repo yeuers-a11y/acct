@@ -28,9 +28,8 @@
       <section v-for="sec in sections" :key="sec.key" class="book-group">
         <header class="book-group-head">
           <h3 class="book-group-title">{{ sec.name }}</h3>
-          <!-- 内置分组是系统的（内部账套分组），不是用户自己建的 ——
-               所以这一段不提供「改名」与「移除」两个入口。 -->
-          <el-tag v-if="sec.isInternal" size="small" type="info">内置</el-tag>
+          <!-- 「内部账套」那一段与别的组长得一样（不挂额外标签），
+               只是它是系统的、不是用户自己建的 —— 所以不给「改名」与「移除」。 -->
           <span class="book-group-count">{{ sec.books.length }} 个账套</span>
           <div class="book-group-ops">
             <el-button v-if="!sec.isUngrouped && !sec.isInternal" size="small" text @click="renameGroup(sec)">改名</el-button>
@@ -76,17 +75,6 @@
               <div class="book-tile-side">
                 <!-- 只在已结转时提示；未结转是常态，不必挂标签占版面 -->
                 <el-tag v-if="yearOf(row).carried" type="info" size="small">已结转</el-tag>
-                <!-- **归档 = 放进内置的「内部账套分组」。**
-                     这是**全局**动作：这本账对**所有人**收起来了，
-                     普通浏览器打开时它哪儿都不出现（只有从桌面壳打开才看得见）。
-                     所以只给有写权限的人按，归入之前还要确认一次。
-                     **而且只在壳里给这个入口**（领导定的）：普通浏览器里
-                     连按钮都不出现 —— 内部分组是壳侧的东西。 -->
-                <el-button v-if="store.shellMode && store.canWriteRole(row.role)"
-                           class="tile-action internal-group-button"
-                           @click="toggleInternalGroup(row)">
-                  {{ row.internal_group ? '移出内部账套分组' : '归入内部账套分组' }}
-                </el-button>
               </div>
             </div>
 
@@ -117,21 +105,28 @@
               </div>
             </div>
 
-            <!-- **分组下拉**：换组与新建组都走这里。
+            <!-- **分组下拉**：换组与新建组都走这里，「内部账套」也在这里选 ——
+                 它和用户自己建的组并排，不再有单独的「归入/移出」按钮。
                  组间移动**不做拖拽** —— 拖拽只管组内先后，跨组走这一个下拉，
-                 两条路各管一件事，序号才不会乱。 -->
+                 两条路各管一件事，序号才不会乱。
+                 「内部账套」那一项**只在壳模式下出现**（与内部账套本身一样）；
+                 它是全局的，只读账号看得见、选不了；一本已在内部账套里的账，
+                 只读账号也挪不出来（挪出来 = 对所有人取消归档）。 -->
             <div class="book-tile-group">
               <span class="book-fact-label">分组</span>
               <el-select
-                :model-value="row.group_id ?? 0"
+                :model-value="groupValueOf(row)"
                 class="book-group-select"
                 size="small"
+                :disabled="row.internal_group && !store.canWriteRole(row.role)"
                 @change="(v) => onPickGroup(row, v)"
                 @click.stop
                 @mousedown.stop
               >
-                <el-option label="未分组" :value="0" />
+                <el-option label="未分组" :value="UNGROUPED" />
                 <el-option v-for="g in store.bookGroups" :key="g.id" :label="g.name" :value="g.id" />
+                <el-option v-if="store.shellMode" :label="INTERNAL_GROUP_NAME" :value="INTERNAL_GROUP_ID"
+                           :disabled="!store.canWriteRole(row.role)" />
                 <el-option label="＋ 新建分组…" :value="NEW_GROUP" />
               </el-select>
             </div>
@@ -259,7 +254,10 @@ import BookInitDialog from '@/components/BookInitDialog.vue'
 import PageSkeleton from '@/components/PageSkeleton.vue'
 import { hasInit, initStep, STEP_DONE } from '@/utils/bookInit'
 import { dropInto, moveBy, moveDelta, moveTo, orderIds, sameOrder } from '@/utils/bookOrder'
-import { groupScope, groupSections, mergeScope, UNGROUPED } from '@/utils/bookGroups'
+import {
+  groupScope, groupSections, mergeScope, UNGROUPED,
+  INTERNAL_GROUP_ID, INTERNAL_GROUP_NAME,
+} from '@/utils/bookGroups'
 import { startYearOptions } from '@/utils/startYear'
 import { errorText } from '@/utils/errorText'
 
@@ -279,7 +277,10 @@ const tiles = computed(() => store.books)
  * 按组切开的段落。**组内序号就在这里算**（utils/bookGroups.js）——
  * 顶栏下拉用的是同一份，所以同一本账在磁贴上是 02、在下拉里也是 02。
  */
-const sections = computed(() => groupSections(tiles.value, store.bookGroups))
+const sections = computed(() => groupSections(tiles.value, store.bookGroups, {
+  // 「内部账套」那一段只在壳模式下出现（与内部账套本身一样）
+  showInternal: store.shellMode,
+}))
 
 /** 这本账的第 1 步还没做 → 卡片上挂「待初始化」+ 一个「继续初始化」。
  *  走 hasInit：拿不到 init（后端还没这字段）不等于「没做」，别凭空挂标签。 */
@@ -394,8 +395,16 @@ async function onTileKeydown(row, event) {
 // **组内序号不在这里算**：它跟着当前顺序走，而拖动时顺序先在本地变 ——
 // 由 utils/bookGroups.js 按同一份顺序算，磁贴与顶栏下拉共用它。
 
-/** 分组下拉里那个「＋ 新建分组…」的值。它不是组 id，只是一个动作标记。 */
-const NEW_GROUP = -1
+/**
+ * 分组下拉里那个「＋ 新建分组…」的值。它不是组 id，只是一个动作标记。
+ *
+ * **用字符串而不是负数**：负数 -1 已经是「内部账套」的 id（INTERNAL_GROUP_ID），
+ * 两个撞上的话选「内部账套」会弹出新建分组的框。
+ */
+const NEW_GROUP = 'new'
+
+/** 下拉框当前显示哪一项：在内部账套里就是它，否则是个人分组（未分组 = 0）。 */
+const groupValueOf = (row) => (row.internal_group ? INTERNAL_GROUP_ID : (row.group_id ?? UNGROUPED))
 
 /** 新建一个分组。 */
 async function openCreateGroup() {
@@ -437,19 +446,42 @@ async function removeGroup(sec) {
   }
 }
 
-/** 磁贴上的分组下拉：换组，或者当场新建一个组再放进去。 */
+/**
+ * 磁贴上的分组下拉：换组、当场新建一个组再放进去，或者放进「内部账套」。
+ *
+ * **「内部账套」与别的组走同一个下拉**（不再有单独的归入/移出按钮）。
+ * 只是它背后的动作不一样：放进它 = 归档，是**全局**的（对所有人生效），
+ * 个人分组只是我这一屏的布局。所以：
+ *
+ * - 选「内部账套」→ 直接 ``setInternalGroup``，**不二次确认**（Xin 定的：
+ *   它和别的组一样是下拉里的一次选择）；个人分组那一列不动，
+ *   以后挪出来时它照旧可以被改掉；
+ * - 一本在内部账套里的账选了别的组 → 先从内部账套里取出来，再换个人分组。
+ */
 async function onPickGroup(row, v) {
   try {
+    if (v === INTERNAL_GROUP_ID) {
+      if (row.internal_group) return
+      // 只在壳里能放进内部账套（下拉里那一项本来就只在壳里出现，这里再挡一道）
+      if (!store.shellMode) {
+        ElMessage.warning('「内部账套」只能在桌面壳里整理')
+        return
+      }
+      await store.setInternalGroup(row.id, true)
+      ElMessage.success(`已放进「${INTERNAL_GROUP_NAME}」`)
+      return
+    }
+    let target = v
     if (v === NEW_GROUP) {
       const name = await askGroupName('给这一组起个名字', '新建分组')
       if (!name) return
       const g = await store.createBookGroup(name)
-      await store.setBookGroup(row.id, g.id)
-      return
+      target = g.id
     }
-    await store.setBookGroup(row.id, v === UNGROUPED ? null : v)
+    if (row.internal_group) await store.setInternalGroup(row.id, false)
+    await store.setBookGroup(row.id, target === UNGROUPED ? null : target)
   } catch (e) {
-    ElMessage.error(e?.response?.data?.detail || '换组没成')
+    ElMessage.error(errorText(e, '换组没成'))
   }
 }
 
@@ -469,48 +501,6 @@ async function askGroupName(title, label, initial = '') {
     return String(value).trim()
   } catch {
     return ''
-  }
-}
-
-/**
- * 归入 / 移出内置的「内部账套分组」—— **放进它就是归档**。
- *
- * **这是全局动作**：这本账对**所有人**收起来了 —— 普通浏览器打开时它哪儿都不出现，
- * 只有从 exe 桌面壳打开才看得见（服务端靠 User-Agent 判定）。
- *
- * 所以：只给有写权限的人按（只读账号改不了全局状态），归入之前确认一次 ——
- * 按错了别的用户那边也立刻看不见这本账。
- */
-async function toggleInternalGroup(row) {
-  // **只在壳里能整理内部分组**（领导定的）。按钮本来就只在壳里出现，
-  // 这里再挡一道：界面没刷新、或者别处直接调了这个函数时，
-  // 也不该在普通浏览器里把一本账对所有人收起来。
-  if (!store.shellMode) {
-    ElMessage.warning('「内部账套分组」只能在桌面壳里整理')
-    return
-  }
-  const toInternal = !row.internal_group
-  if (toInternal) {
-    try {
-      await ElMessageBox.confirm(
-        `把「${row.name}」归入内部账套分组？
-
-` +
-        '这本账对**所有人**收起来了：普通浏览器打开时它哪儿都不出现，' +
-        '只有从桌面壳打开才看得见。',
-        '归入内部账套分组',
-        { type: 'warning', confirmButtonText: '归入', cancelButtonText: '算了' }
-      )
-    } catch { return }
-  }
-  try {
-    if (toInternal) await api.setInternalGroup(row.id, true)
-    else await api.clearInternalGroup(row.id)
-    // 归入后这本账在普通浏览器里会消失，列表重新拉一遍就好。
-    await store.loadBooks()
-    ElMessage.success(toInternal ? '已归入内部账套分组' : '已移出内部账套分组')
-  } catch (e) {
-    ElMessage.error(errorText(e, toInternal ? '归入失败' : '移出失败'))
   }
 }
 
