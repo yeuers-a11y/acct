@@ -188,6 +188,23 @@ class ExpectedArgsTest(unittest.TestCase):
 class ExpectationDriftTest(unittest.TestCase):
     """探针的期望值与产品实际行为的一致性检查。"""
 
+    def test_argv_count_is_derived_from_the_expected_args(self):
+        """替身收到的**个数**必须从期望参数算出来，不许写死。
+
+        2026-12-09 第一次真的跑桌面壳 workflow 时，闸 3 红在这儿：探针把
+        个数写死成 6（自己 1 + 浏览器参数 5），而壳实际传 6 个浏览器参数
+        （多一个 ``--no-default-browser-check``）。期望列表是对的、个数是错的。
+
+        写死的个数是「参数增删」的一个旁路：上面那道漂移检查管列表，
+        管不到个数。这条用例把它钉成「个数 = 列表长度 + 1」。
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            layout = probe.build_layout(Path(tmp))
+            self.assertEqual(
+                probe.expected_argv_count(layout),
+                len(probe.expected_browser_args(layout)) + 1,
+            )
+
     def test_probe_expectation_matches_product_arguments(self):
         """探针写死的期望参数必须与产品实际会传的参数一致。
 

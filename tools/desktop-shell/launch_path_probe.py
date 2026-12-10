@@ -196,6 +196,21 @@ def expected_browser_args(layout: Mapping[str, Path]) -> list[str]:
     ]
 
 
+def expected_argv_count(layout: Mapping[str, Path]) -> int:
+    """替身应该收到的**命令行参数个数**（替身自己 1 个 + 浏览器参数）。
+
+    **为什么不写死。**
+    2026-12-09 第一次真的跑这条 workflow 时，红在这上面：探针把个数写死成
+    6（自己 1 + 浏览器参数 5），而壳实际传 6 个浏览器参数（多一个
+    ``--no-default-browser-check``）—— 于是**期望列表是对的、个数是错的**，
+    整条闸门红在一个跟产品行为毫无关系的地方。
+
+    写死个数 = 给「参数增删」留了一个不受漂移检查约束的旁路：列表会随
+    产品改，个数不会。个数必须从列表里算出来。
+    """
+    return len(expected_browser_args(layout)) + 1
+
+
 # ---------------------------------------------------------------------------
 # 替身浏览器的安放与观测
 # ---------------------------------------------------------------------------
@@ -344,9 +359,12 @@ def check_discovery_scenario(
     record = layout["root"] / "argv-discovery.json"
     argv = run_scenario(exe, (), record, base_env, layout, timeout)
 
+    expected = expected_browser_args(layout)
+    expected_count = expected_argv_count(layout)
     check(
-        len(argv) == 6,
-        f"替身收到的参数个数是 {len(argv)}，应该是 6（自己 1 个 + 浏览器参数 5 个）：\n"
+        len(argv) == expected_count,
+        f"替身收到的参数个数是 {len(argv)}，应该是 {expected_count}"
+        f"（自己 1 个 + 浏览器参数 {len(expected)} 个）：\n"
         f"{argv}",
     )
     check(
@@ -355,7 +373,6 @@ def check_discovery_scenario(
     )
 
     args = argv[1:]
-    expected = expected_browser_args(layout)
     check(
         args == expected,
         "替身收到的参数与期望不一致。\n"
