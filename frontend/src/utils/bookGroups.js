@@ -23,12 +23,13 @@
 export const UNGROUPED = 0
 
 /**
- * 内置分组的**名字**。**六个字**。
+ * 内置分组在**分组列表里显示的名字**：用简称「内部账套」（四个字）。
  *
- * **为什么名字也写在前端**：界面上就显示它，名字里的一个字改了就是另一个机制。
- * 服务端那一份（``backend/app/accounting/archive.py``）是判据，这里是展示。
+ * 全称是「内部账套分组」（服务端 ``backend/app/accounting/archive.py`` 那一份）；
+ * 分段标题、磁贴的分组下拉、顶栏下拉里一律显示简称 —— 它与用户自己建的组
+ * 并排出现在同一张列表里，带个「分组」后缀反而像是另一类东西。
  */
-export const INTERNAL_GROUP_NAME = '内部账套分组'
+export const INTERNAL_GROUP_NAME = '内部账套'
 
 /** 内置分组的 key。它不在「个人分组」那张表里，所以用一段不会撞上的前缀。 */
 export const INTERNAL_GROUP_KEY = 'internal'
@@ -88,7 +89,12 @@ function numbered(members, skip) {
  *
  * @param {Array} books 当前顺序的账套（有序！）
  * @param {Array} groups 分组（`{id, name, sort_order}`）
- * @param {{skipSeq?: (book: object) => boolean}} [options]
+ *  **「内部账套」那一段只在 ``showInternal`` 为真时出现**（壳模式，
+ *  即请求带着壳的标记时）—— 与用户自己建的组一样，空着也在。
+ *  普通浏览器里这一段与下拉里的那一项都不出现；万一列表里真有内部账套
+ *  （后端本该已经筛掉），也照样单独成段，一本账不会混进别的组。
+ *
+ * @param {{skipSeq?: (book: object) => boolean, showInternal?: boolean}} [options]
  * @returns {Array} 每一段：`{key, id, name, isUngrouped, books}`
  */
 export function groupSections(books, groups, options = {}) {
@@ -127,10 +133,10 @@ export function groupSections(books, groups, options = {}) {
     isInternal: false,
     books: numbered(rest.filter((b) => groupKeyOf(b) === UNGROUPED), skip),
   })
-  // **内置分组排在最后**：它是兜底位置（用户自己摆的那些组才是要看的东西），
-  // 而普通浏览器里这一段根本不会出现——后端已经把归档账套从列表里筛掉了
-  // （见 backend/app/core/shellmode.py）。
-  if (internal.length) {
+  // **内置分组排在最后**：它是兜底位置（用户自己摆的那些组才是要看的东西）。
+  // **只在壳模式下出现**（showInternal）：普通浏览器里后端已经把内部账套
+  // 从列表里筛掉了（见 backend/app/core/shellmode.py），这一段也不该露面。
+  if (options.showInternal || internal.length) {
     sections.push({
       key: INTERNAL_GROUP_KEY,
       id: INTERNAL_GROUP_ID,
