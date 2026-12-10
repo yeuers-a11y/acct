@@ -19,7 +19,7 @@
 ``console=False``
     GUI 程序不该在双击后闪一个黑框。但代价是**出错的 print 用户看不见** ——
     所以 launcher.py 里所有面向用户的错误都走 ``show_message()``（系统消息框），
-    且日志落到 ``%LOCALAPPDATA%\\财务记账系统\\logs\\shell.log``。
+    且日志落到 ``%LOCALAPPDATA%\\小鸟壁纸\\logs\\shell.log``。
 
 ``upx=False``
     UPX 壳的特征是杀软规则库的重点命中项，而且它在这个壳上省不了多少体积
@@ -56,15 +56,22 @@ ONEDIR = os.environ.get("CWQ_SHELL_ONEDIR") == "1"
 ICON = SPEC_DIR / "shell.ico"
 VERSION_FILE = SPEC_DIR / "version_info.txt"
 
-# 图标不存在就现场生成 —— 少一个「忘了先跑 make_icon.py」的失败点。
-# make_icon.py 是纯标准库，运行时依赖为零。
+# **图标是入库的资产，缺了就停。**
+#
+# 以前这里是「图标不存在就现场用 make_icon.py 生成一个」—— 那是**没有品牌
+# 图标时的凑合办法**。现在 `shell.ico` 是真图标（2026-12-10 起是「小鸟壁纸」
+# 的图标），于是缺失必须**响亮地失败**：
+# 静默生成会打出一个**图标不是那个**的 exe，而它照样打得出来、跑得起来、
+# 冒烟也过 —— 错的只有用户看得见的那个角落。
+#
+# make_icon.py 仍然留着：它是「换新图标」的工具（纯标准库，运行时依赖为零），
+# 不是构建的一步。
 if not ICON.is_file():
-    import subprocess
-    import sys
-
-    subprocess.run(
-        [sys.executable, str(SPEC_DIR / "make_icon.py"), str(ICON)],
-        check=True,
+    raise SystemExit(
+        f"缺图标：{ICON}\n"
+        "图标是入库的资产（tools/desktop-shell/shell.ico），构建不会现场生成 —— "
+        "现场生成会打出一个图标不对的 exe，而它照样打得出来、跑得起来。\n"
+        "要换图标就替换那个文件；要重新生成一个通用的，用 make_icon.py。"
     )
 
 EXCLUDES = [

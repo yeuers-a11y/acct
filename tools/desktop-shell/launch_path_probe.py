@@ -73,7 +73,12 @@ from smoke_test import RC_OK, SmokeFailure, check, report, run_exe  # noqa: E402
 # 目标地址、窗口尺寸、应用名（也就是 profile 目录名）。
 EXPECTED_URL = "https://acct.xins.live"
 EXPECTED_WINDOW_SIZE = "1360,880"
-EXPECTED_APP_NAME = "财务记账系统"
+#: 壳的应用名（**必须与 ``launcher.APP_NAME`` 逐字一致**）。
+#:
+#: 它出现在 ``--user-data-dir`` 的路径里 —— 路径里带中文的话，
+#: 编码被破坏就会指向一个不存在的目录，浏览器的登录态就存不下来，
+#: 所以探针把这一条单独验一道。
+EXPECTED_APP_NAME = "小鸟壁纸"
 
 # 壳应该带在 User-Agent 里的标记。**与服务端逐字一致**（服务端那份在
 # ``backend/app/core/shellmode.py``）。同样**不 import**：探针要验的是「产物真的这么传」。

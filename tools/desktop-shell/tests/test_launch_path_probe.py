@@ -70,14 +70,14 @@ class LayoutTest(unittest.TestCase):
     def test_profile_dir_holds_chinese_app_name(self):
         """profile 目录名里有中文 —— 这正是要验「中文路径没被编码破坏」的地方。"""
         layout = probe.build_layout(Path("/sandbox"))
-        self.assertIn("财务记账系统", str(layout["profile"]))
+        self.assertIn("小鸟壁纸", str(layout["profile"]))
         self.assertEqual(layout["profile"].name, "browser-profile")
 
     def test_log_path_is_under_local_appdata(self):
         layout = probe.build_layout(Path("/sandbox"))
         self.assertEqual(layout["log"].name, "shell.log")
         self.assertEqual(layout["log"].parent.name, "logs")
-        self.assertEqual(layout["log"].parent.parent.name, "财务记账系统")
+        self.assertEqual(layout["log"].parent.parent.name, "小鸟壁纸")
 
 
 class SetEnvTest(unittest.TestCase):
@@ -182,7 +182,7 @@ class ExpectedArgsTest(unittest.TestCase):
             self.assertTrue(Path(profile).is_absolute(), profile)
 
     def test_profile_arg_keeps_chinese_intact(self):
-        self.assertIn("财务记账系统", self.args[1])
+        self.assertIn("小鸟壁纸", self.args[1])
 
 
 class ExpectationDriftTest(unittest.TestCase):
@@ -246,11 +246,11 @@ class WaitForRecordTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "argv.json"
             path.write_text(
-                json.dumps(["msedge.exe", "--user-data-dir=C:\\财务记账系统"], ensure_ascii=False),
+                json.dumps(["msedge.exe", "--user-data-dir=C:\\小鸟壁纸"], ensure_ascii=False),
                 encoding="utf-8",
             )
             argv = probe.wait_for_record(path, timeout=5)
-            self.assertEqual(argv[1], "--user-data-dir=C:\\财务记账系统")
+            self.assertEqual(argv[1], "--user-data-dir=C:\\小鸟壁纸")
 
     def test_timeout_raises(self):
         """文件一直不出现就必须**报错退出**，不能静默通过。

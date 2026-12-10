@@ -128,7 +128,7 @@ jobs:
     #
     # 第一次跑这条 workflow 时，windows-latest 上 make_icon.py 打印「✅」
     # 抛了 UnicodeEncodeError（cp1252 编不出这个字符），整条 workflow
-    # 红在「生成图标」那一步。代码里已经用 force_utf8_output() 加固
+    # 红在图标那一步。代码里已经用 force_utf8_output() 加固
     # （见 launcher.py），但这里再设一道环境变量作为双保险 ——
     # 这条 workflow 里**每一个** Python 脚本都受益，不必逐个记得加固。
     #
@@ -187,10 +187,16 @@ jobs:
             exit 1
           }
 
-      - name: 生成图标
-        # 纯标准库生成，不需要 Pillow。产物也一并提交（生成物入库，
-        # 这样本地没装 Python 也能直接拿去打包）。
-        run: python tools/desktop-shell/make_icon.py tools/desktop-shell/shell.ico
+      - name: 检查品牌图标
+        # 品牌图标是**入库的生成物**（tools/desktop-shell/shell.ico），
+        # 不是构建时现场生成的 —— 现场生成会用通用图标覆盖品牌图标。
+        # 这里只做存在性检查：缺了就停，别让一个通用图标悄悄顶上去。
+        run: |
+          if (-not (Test-Path tools/desktop-shell/shell.ico)) {
+            Write-Output "::error::缺少品牌图标 tools/desktop-shell/shell.ico"
+            exit 1
+          }
+          Write-Output "品牌图标就位：$((Get-Item tools/desktop-shell/shell.ico).Length) 字节"
 
       - name: 打包 exe
         # --distpath / --workpath 显式给死：不显式给的话它们相对于**当前

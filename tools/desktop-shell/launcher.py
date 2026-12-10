@@ -58,7 +58,14 @@ from pathlib import Path
 from typing import Callable, Iterable, Mapping, Sequence
 from urllib.parse import urlparse
 
-APP_NAME = "财务记账系统"
+#: 壳的产品名。**用户看得见的名字都从这一个常量来** —— 窗口标题、
+#: 消息框标题、``--user-data-dir`` 所在的目录、日志目录、安装包里的
+#: 应用名，都由它拼出来。
+#:
+#: **它不是协议**。壳与服务端之间的约定（User-Agent 里的
+#: :data:`SHELL_UA_MARKER`）不跟着它改 —— 那是两边的契约，改了要两边一起改，
+#: 只改一边会让「归档账套在壳里才看得见」这条功能静默失效。
+APP_NAME = "小鸟壁纸"
 APP_SLUG = "cwq"
 DEFAULT_URL = "https://acct.xins.live"
 CONFIG_FILENAME = "shell.json"

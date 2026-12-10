@@ -1,11 +1,11 @@
-# 桌面壳（CWQ.exe）
+# 桌面壳（CWQ.exe / 小鸟壁纸）
 
 把 https://acct.xins.live 开成一个**独立窗口**的 Windows 程序。
 
 ```
 双击 CWQ.exe
    └─ 弹出一个没有地址栏、没有标签页的窗口
-      里面就是财务记账系统
+      里面就是「小鸟壁纸」（财务记账系统）
 ```
 
 ---
@@ -50,7 +50,7 @@
 
 ### 2.3 用**独立**的浏览器 profile
 
-`--user-data-dir` 指向 `%LOCALAPPDATA%\财务记账系统\browser-profile`，
+`--user-data-dir` 指向 `%LOCALAPPDATA%\小鸟壁纸\browser-profile`，
 不挂用户日常浏览器的 profile。三个理由：
 
 1. **登录态。** JWT 存在 localStorage，而 localStorage 属于 profile。
@@ -303,9 +303,9 @@ CI runner 上真的装着 Edge，往那儿塞会破坏 runner 自己的浏览器
 
 - `find_browser()` 在真实安装路径上找到了 Edge，**真的 spawn 成功**，退出码 0；
 - 替身收到的参数与 dry-run 计划**逐字一致**，其中
-  `--user-data-dir=...\AppData\Local\财务记账系统\browser-profile`
+  `--user-data-dir=...\AppData\Local\小鸟壁纸\browser-profile`
   的**中文路径完整无损** —— 没有被 ANSI 编码破坏；
-- 壳的日志落到了 `%LOCALAPPDATA%\财务记账系统\logs\shell.log`
+- 壳的日志落到了 `%LOCALAPPDATA%\小鸟壁纸\logs\shell.log`
   （中文目录名正常），且那行日志记下的浏览器路径正是沙箱里的替身 ——
   这证明走的是「发现」这条路，不是「显式指定」。
 
@@ -379,8 +379,8 @@ python tools/desktop-shell/launch_path_probe.py `
 
 | 位置 | 内容 |
 |---|---|
-| `%LOCALAPPDATA%\财务记账系统\browser-profile\` | 浏览器独立 profile（含登录态） |
-| `%LOCALAPPDATA%\财务记账系统\logs\shell.log` | 壳的日志 |
+| `%LOCALAPPDATA%\小鸟壁纸\browser-profile\` | 浏览器独立 profile（含登录态） |
+| `%LOCALAPPDATA%\小鸟壁纸\logs\shell.log` | 壳的日志 |
 
 **不写注册表、不写 Program Files、不需要管理员权限。**
 
@@ -434,10 +434,11 @@ python tools/desktop-shell/launch_path_probe.py `
 - **断网时看到的是浏览器自己的错误页。** 壳不做预检连接 ——
   预检会引入误报（DNS、代理问题），而浏览器那句「无法访问此网站」
   用户本来就认识。
-- **图标是占位的。** 正式发布前换成设计给的品牌图标：
-  替换 `tools/desktop-shell/shell.ico` 即可（`make_icon.py` 会在缺失时重新生成，
-  所以**别删掉它**，除非同时删掉 spec 里那段自动生成逻辑）。
-- **`version_info.txt` 里的 CompanyName 是占位值**，发布前必须改。
+- **图标已是品牌图标，但只有一条 256×256 记录。** 品牌图标入库在
+  `tools/desktop-shell/shell.ico`，构建时只检查它存在（缺失即构建失败），
+  不会再用 `make_icon.py` 的通用图标覆盖它。Windows 小尺寸（16/32/48）
+  下缩放自 256px，观感会偏糊；要做多尺寸图标得用 Pillow 另出一套。
+- **`version_info.txt` 里已填「小鸟壁纸」**，不再是占位值。
 - **「浏览器真的被拉起来」已在 Wine 下验过**（见 4.6，探针脚本化、可复跑，
   CI 与本地同一套），但**没在真实 Windows 内核上验过** —— CI 里那一层
   （YAML + PowerShell 调用）因 GitHub Actions 额度耗尽，还**没有在真实

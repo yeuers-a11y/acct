@@ -1,5 +1,5 @@
 ; ===========================================================================
-; 财务记账系统 桌面壳 —— Inno Setup 安装包脚本
+; 小鸟壁纸 —— Inno Setup 安装包脚本
 ;
 ; 装的是什么：一个 CWQ.exe。装完桌面上有个图标，双击打开
 ; https://acct.xins.live 到一个无地址栏的独立窗口里。
@@ -24,9 +24,9 @@
 ; 编译：ISCC.exe installer.iss    （在 tools/desktop-shell 下）
 ; ===========================================================================
 
-#define MyAppName "财务记账系统"
+#define MyAppName "小鸟壁纸"
 #define MyAppVersion "0.1.0"
-#define MyAppPublisher "财务记账系统"
+#define MyAppPublisher "小鸟壁纸"
 #define MyAppExeName "CWQ.exe"
 
 [Setup]

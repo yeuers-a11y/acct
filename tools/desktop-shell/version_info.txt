@@ -1,5 +1,5 @@
 # ===========================================================================
-# 财务记账系统 桌面壳 —— Windows VERSIONINFO
+# 小鸟壁纸 —— Windows VERSIONINFO
 #
 # ⚠️ **这个文件必须整体是一个「表达式」，不能有任何顶层赋值语句。**
 #
@@ -27,8 +27,11 @@
 # 描述是英文、版本号是 0.0.0.0」的可执行文件，在申诉时会被当成
 # 来路不明的程序。发布前必须处理的三件事见 tools/desktop-shell/README.md §7。
 #
-# ⚠️ 发布前请把 CompanyName / LegalCopyright 换成**真实的发行主体**。
-#    保留占位值不影响功能，但会让误报申诉更难通过。
+# CompanyName / LegalCopyright 现在写的是**真实发行主体**（小鸟壁纸）——
+# 2026-12-10 之前这里是占位值（「财务记账系统」），杀软误报申诉时
+# 「没有公司名 / 描述是英文」本身就是扣分项。
+# 仍要注意：这两个字段写着名字**不等于**这个程序有签名 ——
+# 签名要另办（见 README §7）。
 #
 # 2026-03-01 起，代码签名证书的最长有效期约 460 天（约 15 个月），
 # 比以前的 39 个月短了一截 —— 续签节奏要按这个算。
@@ -55,13 +58,13 @@ VSVersionInfo(
                     # 0804 = 简体中文（zh-CN），04B0 = Unicode
                     '080404B0',
                     [
-                        StringStruct('CompanyName', '财务记账系统'),
-                        StringStruct('FileDescription', '财务记账系统 桌面壳'),
+                        StringStruct('CompanyName', '小鸟壁纸'),
+                        StringStruct('FileDescription', '小鸟壁纸'),
                         StringStruct('FileVersion', '0.1.0.0'),
                         StringStruct('InternalName', 'cwq'),
-                        StringStruct('LegalCopyright', '财务记账系统'),
+                        StringStruct('LegalCopyright', '小鸟壁纸'),
                         StringStruct('OriginalFilename', 'CWQ.exe'),
-                        StringStruct('ProductName', '财务记账系统'),
+                        StringStruct('ProductName', '小鸟壁纸'),
                         StringStruct('ProductVersion', '0.1.0.0'),
                     ],
                 )
