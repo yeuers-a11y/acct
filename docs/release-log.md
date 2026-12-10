@@ -12,6 +12,55 @@
 
 ---
 
+## 2026-12-10 · 桌面壳（品牌换成「小鸟壁纸」）`cc11e9e`
+
+**这趟没动生产机。** 桌面壳只是个壳：它只负责把 https://acct.xins.live
+开成一个无地址栏的独立窗口，站点一行没动，所以这次**没有发布、没有重启、
+没有数据变更** —— 前一趟生产部署（`6f440209d88b`）仍然是线上跑的那一版。
+
+产出物来自 CI run `48463174326`（2/2 全绿），提交 `cc11e9e`
+（`feat(桌面壳): 换用小鸟壁纸品牌图标与名称`）。
+
+### 上了什么
+
+| 位置 | 改动 |
+| --- | --- |
+| `tools/desktop-shell/shell.ico` | 换成用户给的品牌图标（`5z8yu-fqolv-001.ico`，与该文件逐字节相同，49423 B） |
+| `tools/desktop-shell/launcher.py` | `APP_NAME` = 「小鸟壁纸」——窗口标题、消息框标题、profile 目录、日志目录都由它拼出来 |
+| `tools/desktop-shell/version_info.txt` | CompanyName / FileDescription / LegalCopyright / ProductName = 「小鸟壁纸」 |
+| `tools/desktop-shell/installer.iss` | 安装包的应用名 / 发布者 = 「小鸟壁纸」 |
+| `tools/desktop-shell/build_windows.ps1`、`launcher.spec`、`.github/workflows/desktop-shell.yml` | 图标从「缺失就现场生成通用图标」改成「缺失即构建失败」 |
+
+**文件名没改，仍是 `CWQ.exe` / `CWQ-Setup.exe`。** 中文文件名在 CI 产物上传、
+杀软、压缩工具上踩过坑（见 `installer.iss` 注释）。`APP_SLUG="cwq"` 与
+User-Agent 标记 `CWQ-Shell/1.0` **也没改** —— 后者是壳与服务端之间的逐字契约，
+只改一边会让「归档账套在壳里才看得见」静默失效。
+
+### 闸门
+
+| 闸门 | 结果 | 说明 |
+| --- | --- | --- |
+| **CI**（run `48463174326`） | **✅ 2/2 全绿** | 壳的单元测试 / 构建 Windows exe（含冒烟验证与「真把浏览器拉起来」的探针） |
+| 壳的单测（本机） | **✅ 118 passed / 6 skipped** | `python3 -m unittest discover -s tests -t tests` |
+| `tools/check-workflow-pins.py` | **通过** | 20 处 action 引用全部 pin 到 commit SHA |
+| 产物字节校验 | **通过** | exe 按 UTF-16LE 解码含「小鸟壁纸」4 处、不含「财务记账系统」；品牌图标数据已嵌入 exe 资源 |
+| 真 Windows 上人工点过 | **没做** | 只有 CI 的 runner 跑过，没有人在 Windows 桌面上双击过 |
+| 杀软误报实测 | **没做** | |
+
+### 已知问题 / 待办
+
+- **产物无代码签名。** 壳没签名，Windows SmartScreen 会拦；`version_info.txt`
+  里写了对的名字**不等于**有签名，签名要另办。
+- **图标只有一条 256×256 记录**（PNG 格式），Windows 小尺寸（16/32/48）下缩放
+  自 256px，观感偏糊。要多尺寸得用 Pillow 另出一套。
+- **任务栏图标仍是浏览器（Edge）的图标** —— 窗口是浏览器开的；品牌图标出现在
+  资源管理器里的 exe / 快捷方式上。
+- **exe 不可逐字节复现**：PyInstaller 打包结果随时间戳变化，只能靠版本信息与
+  图标校验，不能靠哈希对账。
+- 站点侧 `frontend/index.html` 仍没声明 favicon，浏览器标签页里是默认图标。
+
+---
+
 ## 2026-12-10 · 生产（账套分组：内部账套改走分组下拉）`6f44020`
 
 **这趟把生产从 `52849a9f3936` 推进到 `6f440209d88b`。** 产物取自 CI run
