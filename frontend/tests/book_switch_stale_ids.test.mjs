@@ -263,6 +263,14 @@ function makeLoad(source, deps) {
     const applyData = deps.applyData
     const ledgerCache = deps.ledgerCache
     const cachedAt = deps.cachedAt
+    // 2026-12-10 补的三样（明细账 load() 现在还问它们）：
+    //   alive —— 这一页是不是还在屏上（卸载后不许再发请求）
+    //   periodBelongsToBook —— 这个期间是不是当前账套的
+    //   anchorPeriods —— 条件不对时的归位动作
+    const alive = deps.alive === undefined ? true : deps.alive
+    const anchorPeriods = deps.anchorPeriods || (() => {})
+    const periodBelongsToBook = deps.periodBelongsToBook
+      || ((id) => (deps.store.periods || []).some((p) => p.id === id))
     ${body}
     return load
   `)
@@ -272,7 +280,11 @@ function makeLoad(source, deps) {
 /** 造一份能跑的依赖（默认：一切正常）。 */
 function loadDeps(over = {}) {
   const base = {
-    store: { bookId: 7, periodsReady: true, currentYear: 2026 },
+    store: {
+      bookId: 7, periodsReady: true, currentYear: 2026,
+      // 手上这批期间：当前账套的（判「期间归不归这本账」要用）
+      periods: [{ id: 3, code: '2026-11', year: 2026 }],
+    },
     subjectId: { value: 11 },
     fromId: { value: 3 },
     toId: { value: 3 },
@@ -291,6 +303,8 @@ function loadDeps(over = {}) {
     applyData: () => {},
     ledgerCache: { writeData: () => {} },
     cachedAt: { value: 0 },
+    alive: true,
+    anchorPeriods: () => {},
   }
   return { ...base, ...over }
 }
@@ -339,6 +353,55 @@ await t('明细账 load：一切正常时照常发请求（闸门没把正路也
   const load = makeLoad(DETAIL, deps)
   await load()
   assert.equal(asked, 1, '闸门把正常查询也堵住了')
+})
+
+await t('明细账 load：起止期间不是当前账套的 → 这一趟不发', async () => {
+  let asked = 0
+  let sent = null
+  const deps = loadDeps({
+    // from/to 是**上一个账套**的期间（账套 31 的 965，当前账套是 30）
+    fromId: { value: 965 },
+    toId: { value: 965 },
+    api: { detail: async (bookId, params) => {
+      asked++; sent = params; return { rows: [] }
+    } },
+  })
+  const load = makeLoad(DETAIL, deps)
+  await load()
+  assert.equal(asked, 0,
+    '拿别的账套的期间去查 —— 后端按 book_id 一查就 404「会计期间不存在」')
+  assert.equal(sent, null)
+})
+
+await t('明细账 load：期间不属于当前账套 → 先归位，再按归位后的条件发', async () => {
+  let asked = 0
+  let sent = null
+  const deps = loadDeps({
+    fromId: { value: 965 },
+    toId: { value: 965 },
+    // 归位动作：把起止期间落到当前账套当前那一期
+    anchorPeriods: () => { deps.fromId.value = 3; deps.toId.value = 3 },
+    api: { detail: async (bookId, params) => {
+      asked++; sent = params; return { rows: [] }
+    } },
+  })
+  const load = makeLoad(DETAIL, deps)
+  await load()
+  assert.equal(asked, 1, '归位之后这一趟就该照常发')
+  assert.equal(sent.from_period_id, 3, '发出去的还是没归位的那个 id')
+  assert.equal(sent.period_id, 3)
+})
+
+await t('明细账 load：页面已经不在屏上了（卸载后）→ 一个请求都不发', async () => {
+  let asked = 0
+  const deps = loadDeps({
+    alive: false,
+    api: { detail: async () => { asked++; return { rows: [] } } },
+  })
+  const load = makeLoad(DETAIL, deps)
+  await load()
+  assert.equal(asked, 0,
+    '僵尸实例还在发请求 —— 它手里的期间是上一个账套的，后端 404「会计期间不存在」')
 })
 
 console.log(`\n${fail ? 'FAIL' : 'PASS'}：${pass} 通过，${fail} 失败`)
