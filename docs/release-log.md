@@ -12,6 +12,91 @@
 
 ---
 
+## 2026-12-10 · 生产（账套分组：内部账套改走分组下拉）`6f44020`
+
+**这趟把生产从 `52849a9f3936` 推进到 `6f440209d88b`。** 产物取自 CI run
+`48456594445`（用户指名的那个 run，6/6 全绿）。
+
+**产物是 `6f44020` 的，master 的合并提交是 `5357d80` —— 两者树逐字相同**
+（`git diff --stat 6f44020 5357d80` 为空），所以线上跑的就是 master 的内容，
+版本串显示的是分支提交 `6f440209d88b`。manifest 里的 `ref` 也照实记着
+`claude/project-thread-6bd3g6`，不是 master —— 这是分支出产物的常态，不是错。
+
+两条提交，**纯前端 + 一份架构文档**，后端与数据库一行没动：
+
+| 提交 | 内容 |
+| --- | --- |
+| `8b562c6` | `feat(账套分组): 内部账套改走分组下拉，去掉单独的归入/移出按钮` |
+| `6f44020` | `fix(账套分组): 放进「内部账套」不再二次确认` |
+
+改动落在 `frontend/src/stores/session.js`、`frontend/src/utils/bookGroups.js`、
+`frontend/src/views/book/BookManager.vue`，配套两条前端用例
+（`book_groups.test.mjs`、`book_list_slot.test.mjs`）。
+
+### 闸门
+
+| 闸门 | 结果 | 说明 |
+| --- | --- | --- |
+| **CI**（run `48456594445`） | **✅ 6/6 全绿** | 文档四闸 / 后端全量 pytest（+护栏 +覆盖率 +用例数下限 +禁用写法 +回归 +§7 终审）/ 前端测试与构建 / docker 镜像 / 发布脚本沙箱演练 / 构建产物 |
+| 本地 `sha256sum --check` | **3 个 OK** | |
+| `tools/check-artifact-clean.py` | **通过** | 后端 461 / deploy 52 / 前端 393 个成员 |
+| 目标机 `sha256sum --check` | **3 个 OK** | |
+| 发布后体检 | **7/7 通过，退出码 0** | |
+| 本地全量 pytest | **没跑** | CI 跑了同一套 |
+| 生产页面浏览器手点 | **没做** | 自动模式登录分类器挡着，只到 HTTP 层 |
+
+### 投放与发布
+
+| 时刻（生产机 CST） | 事件 |
+| --- | --- |
+| 10:42 | 产物投放 `/root/cwq-release-6f440209d88b/artifact/`，`sha256sum --check` 全过 |
+| 10:42:57 | 发布脚本启动（`setsid` 脱离 SSH 会话），日志 `/root/deploy-6f440209d88b.log` |
+| 10:43:12 | schema `0079 (head)`，**与迁移前相同 ⇒ 迁移是空操作，库没动** |
+| 10:43:14 | 代码切到 `6f440209d88b`；静态资源上传 OSS：**新传 105 个 / 跳过 77 个已存在**（前端真的变了） |
+| 10:43:34 | 前端 `dist -> releases/dist-6f440209d88b-20261210-104258` |
+| 10:43:40 | `/api/health` 应答；线上跑的就是这一版 |
+| 10:43:42 | 7/7 体检全过，**✅ 发布完成（`6f440209d88b`）**，退出码 **0**（全程约 45 秒） |
+
+### 发布后核验（生产，只读）
+
+| 检查 | 结果 |
+| --- | --- |
+| `systemctl is-active cwq-api` / `/api/health` | `active` / `{"ok":true,"service":"cwq-accounting","env":"prod"}` |
+| 源站 `runtime-config.js` 的 `version` | `6f440209d88b` |
+| 入口 chunk `index-CFgMuGZC.js` | **本地产物 / 源站 / CDN 三方 sha256 一致**（`d1d0f4a4…8fa2c`）—— 上一版是 `index-D1PwuRyB.js`，**确实换了** |
+| `POST /api/mcp`（未带凭据） | **401** |
+| 重启后日志 | `cwq-api` 日志中 error / traceback / exception **0 行**；`journalctl -p warning` 无条目 |
+
+### 桌面壳
+
+壳的代码这趟**一行没改**（桌面壳 workflow 只在 `tools/desktop-shell/**` 变动时才跑），
+但还是按当前 master（`5357d80`）重新出了一份，用 `workflow_dispatch` 手动触发：
+
+| 产物 | 值 |
+| --- | --- |
+| run | `48458643422`（2/2 全绿：壳的单元测试 + 构建 Windows exe） |
+| `CWQ.exe` | 7.8 MB，PE32+ x86-64，sha256 `0e93373b…` |
+| `CWQ-Setup.exe` | 9.6 MB，PE32，sha256 `788c22f6…` |
+| 位置 | `~/Downloads/财务记账系统-桌面壳/`、仓库 `dist-artifacts/desktop-shell-5357d80/` |
+
+> exe 的 sha256 与上一份**不一样**（上一份 `ab72b4ad…`）—— PyInstaller 的产物
+> **不是逐字节可复现的**（内嵌时间戳等）。所以「sha256 变了」不等于「代码变了」。
+
+### 已知问题 / 待办
+
+1. **CDN 上的 `runtime-config.js` 仍是旧的 `a7c686871e32`** —— 病根没治
+   （`publish_assets.py` 没带 `--include-html`），**与前两趟同一条，非本次新增**。
+   页面从源站取这个文件，不影响线上。
+2. **版本信息还是占位**（`CompanyName` / `LegalCopyright` = 「财务记账系统」、
+   版本 `0.1.0.0`），**没有代码签名** —— 杀软误报的风险没消。两份 exe 都一样。
+3. **内部账套的交互改成了「分组下拉」** —— 用户可见的变化：归入/移出内部账套不再
+   有单独按钮，也不再二次确认。**没在生产页面上人工点过**（自动模式登录分类器挡着），
+   只验到 HTTP 层；建议上线后自己点一遍。
+4. **既有**：CDN 上文档截图的键不带内容哈希，同名替换不生效；OSS 上存量 `.avif`
+   孤儿对象未清；`doc_session_token.py` / `seed_doc_demo.py` 仍在生产产物里。
+
+---
+
 ## 2026-12-10 · 桌面壳（Windows exe 与安装包第一次真的产出）`da03abc`
 
 **这趟没有碰生产** —— 生产仍是 `52849a9f3936`。它解决的是一件更基础的事：
