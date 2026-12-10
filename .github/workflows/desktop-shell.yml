@@ -267,7 +267,21 @@ jobs:
           $iscc = Get-ChildItem "${env:ProgramFiles(x86)}\Inno Setup*" -Recurse -Filter ISCC.exe -ErrorAction SilentlyContinue | Select-Object -First 1
           if (-not $iscc) { $iscc = Get-ChildItem "${env:ProgramFiles}\Inno Setup*" -Recurse -Filter ISCC.exe -ErrorAction SilentlyContinue | Select-Object -First 1 }
           if (-not $iscc) { Write-Output "ISCC.exe 没找到"; exit 1 }
-          $iscc.FullName | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          # **GITHUB_ENV 的两件事，写错任何一件下游那步就拿不到变量。**
+          # ① 每行必须是 `KEY=VALUE` —— 原先写的是**光秃秃的路径**，
+          #    GitHub 报 `Invalid format 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'`。
+          # ② **不能带 BOM** —— Windows PowerShell 5.1 的 `Out-File -Encoding utf8`
+          #    会写 BOM，于是 GitHub 连 `env` 这条命令都解析不了
+          #    （`Unable to process file command 'env' successfully`），
+          #    变量根本没进环境，`编译安装包` 那步拿到的 `$iscc` 是空的。
+          # 2026-12-09 这条 workflow 第一次真跑时，两条都踩了 ——
+          # exe 那道硬闸是绿的，安装包却因为这个静默地没产出。
+          # 这里用 .NET 直接追加无 BOM 的 UTF-8，两版 PowerShell 行为一致。
+          [IO.File]::AppendAllText(
+            $env:GITHUB_ENV,
+            "ISCC=$($iscc.FullName)`n",
+            [Text.UTF8Encoding]::new($false)
+          )
           Write-Output "ISCC: $($iscc.FullName)"
 
       - name: 编译安装包
