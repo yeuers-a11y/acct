@@ -419,6 +419,17 @@ function anchorPeriods() {
   if (!pool.some((p) => p.id === toId.value)) toId.value = cur
 }
 
+/**
+ * 这个期间 id 是不是**当前账套**的。
+ *
+ *  判据是 store 手上那批期间（`periodsReady` 为真时，它就是当前账套的）。
+ *  注意别拿 `yearPeriods`（顶栏那个年份的子集）当判据 ——
+ * 跨年度的期间也是当前账套的，用子集判会把合法的期间判成「不属于这本账」。
+ */
+function periodBelongsToBook(id) {
+  return store.periods.some((p) => p.id === id)
+}
+
 /** 只认最新一趟：期间/科目下拉连点时，旧响应不许覆盖新数据。 */
 const { loading, error: loadError, run, isStale, invalidate } =
   useLatestLoad('ledger/detail')
@@ -426,6 +437,9 @@ const { loading, error: loadError, run, isStale, invalidate } =
 async function load(opts) {
   // **opts 可能是模板传进来的事件对象**（@change="load"），所以按 === true 判。
   const silent = opts?.silent === true
+  // **这一页已经不在屏上了**（切走明细账页、切账套重挂、刷新）：
+  // 一个查询都不发。发出去也是白发 —— 回来的数写进一个没人看的页面。
+  if (!alive) return
   if (!store.bookId || !subjectId.value) return
   // **期间还没到位（切账套那一瞬）就不查** —— 见 anchorPeriods 那段：
   // 手上那批期间可能还是上一本账的，拿它的 id 去查新账套，后端一律 404。
@@ -449,6 +463,24 @@ async function load(opts) {
   // 请求里压根没有 from/to，回来的数是另一段区间，页面上看着还像那么回事。
   // 与其先显示一个错的再纠正，不如等 store.periods 到位（下面的 watch 会再触发一次）。
   if (!yearPeriods.value.length) return
+  // **起止期间必须属于当前账套**：期间是账套的属性。
+  // 手上的 id 不是当前账套的期间 —— 拿它去查，后端按 book_id 一查就是
+  // 404「会计期间不存在」。
+  //
+  // 上一道闸（periodsReady / 树是哪本账的）只管**这一瞬的全局状态**，
+  // 管不了**这一页自己手里攥着的两个 id**：
+  // 组件被卸载后 watch 一起销毁，没人再校正它们；而事件监听还活着
+  // （见上面 alive 那段），于是它每 30 秒拿这份陈年的 id 发一趟查询。
+  //
+  // 生产实测（2026-12-10）：账套 31 的期间 **965** 拿到账套 30 上查，
+  // 32 次 404「会计期间不存在」。
+  //
+  // 落在池子外就**先把条件校正了**（anchorPeriods 会落到当前账套当前那一期），
+  // 校正不了（期间还没到位）就这一趟不发 —— 宁可晚一趟，也不能发一趟错的。
+  if (!periodBelongsToBook(fromId.value) || !periodBelongsToBook(toId.value)) {
+    anchorPeriods()
+    if (!periodBelongsToBook(fromId.value) || !periodBelongsToBook(toId.value)) return
+  }
   // **键在发请求时就算好**：这一趟回来的时候条件可能已经变了（顶栏换了期间、
   // 科目换了），那时候再算就等于把**旧条件**的数写进**新条件**的键下 ——
   // 下次进这一页，筛选条件与表里的数对不上，界面上却看不出哪里不对。
@@ -722,12 +754,51 @@ let subjectsBookId = 0
  *  后端按「止期所在年度」校验科目 → 404「科目不存在」。 */
 let subjectsYear = 0
 
+/**
+ * 这一页**还活着**吗。
+ *
+ *  **onMounted 是 async 的**：Vue 不会等它 —— 它返回的那个 promise 没人管。
+ *  于是「组件在 await 期间被卸载」是完全可能的：
+ *  切账套（viewKey 变 → 整页重挂）、切走明细账页、刷新 —— 都赶得上。
+ *
+ *  卸载之后 await 那一段**照样往下跑**（JS 的 await 不会因为组件没了就停），
+ *  于是后面注册的事件监听挂到了一个**已经没了的组件**上：
+ *  onUnmounted 早就跑过，removeEventListener 不会再跑第二次 ——
+ *  这个「僵尸实例」从此每 30 秒被版本轮询叫醒一次，
+ *  拿着**上一个账套的期间 id** 去查**当前账套**，
+ *  后端 404「会计期间不存在」，用户在页面上看到一条红字。
+ *
+ *  生产实测（2026-12-10，acct.xins.live）：
+ *  账套 31 的期间 **965** 被拿到账套 30 上查（科目已是账套 30 的
+ *  35311/35372/35377），18:00—19:21 共 32 次 404；
+ *  同一时段账套 29 也中过一次（965 → 820 才恢复）。
+ *
+ *  僵尸实例的 watch 随卸载销毁了 —— 没人再校正期间，
+ *  手里那份 965 就一直用着，直到用户把页面刷新掉。
+ */
+let alive = true
+
 onMounted(async () => {
+  // **监听先挂上，而且必须同步挂**：onUnmounted 只在监听已挂上时才摘得掉。
+  // 挂在 await 后面的话，组件在这期间被卸载 → onUnmounted 已经跑过 →
+  // 这些监听就成了没主的僵尸（见上面 alive 那段）。
+  //
+  // 顶栏那个刷新按钮：本地副本要作废（条件留着）
+  window.addEventListener(MANUAL_REFRESH_EVENT, onManualRefresh)
+  // 科目表在别处变了：换一份新的树（见 onExternalChange 的说明）
+  window.addEventListener(SUBJECT_CHANGED_EVENT, onExternalChange)
+  // 账上的数在别处变了：换一份新的数（见 onDataChanged 的说明）
+  window.addEventListener(FOREGROUND_REFRESH_EVENT, onDataChanged)
+
   toId.value = store.periodId
   anchorPeriods()
   // **subjectsBookId 由 loadSubjects 自己落**（树换好了才落）——
   // 提前落等于告诉页面「树已经是这本账的了」，而它其实还是上一本账的。
   await loadSubjects()
+  // 这一步 await 期间组件可能已经被卸载了（切账套重挂、切走页面）。
+  // 后面那些动作（复原条件、起请求）都属于一个**不在屏上的页面**了 ——
+  // 不做这一步，卸载后仍会把数据写进已经没人看的页面。
+  if (!alive) return
   // 条件从 URL 捡回来：标签栏切走再切回来时，标签记的完整地址带着它。
   // 科目 id 要等科目树到位才认得出来，所以这一步排在 loadSubjects 之后。
   const got = restore()
@@ -743,14 +814,11 @@ onMounted(async () => {
   // 数据：先看本地那份。命中就直接上屏，**一个请求都不发** ——
   // 这一页是高频页，用户 2026-11-23 定的规矩：进页面不刷新。
   await ensureData()
-  // 顶栏那个刷新按钮：本地副本要作废（条件留着）
-  window.addEventListener(MANUAL_REFRESH_EVENT, onManualRefresh)
-  // 科目表在别处变了：换一份新的树（见 onExternalChange 的说明）
-  window.addEventListener(SUBJECT_CHANGED_EVENT, onExternalChange)
-  // 账上的数在别处变了：换一份新的数（见 onDataChanged 的说明）
-  window.addEventListener(FOREGROUND_REFRESH_EVENT, onDataChanged)
 })
 onUnmounted(() => {
+  // **先把这页判死**：卸载之后 onMounted 的 await 那一段还会往下跑，
+  // 它后面做的任何事（发请求、写条件）都不该再发生。
+  alive = false
   window.removeEventListener(MANUAL_REFRESH_EVENT, onManualRefresh)
   window.removeEventListener(SUBJECT_CHANGED_EVENT, onExternalChange)
   window.removeEventListener(FOREGROUND_REFRESH_EVENT, onDataChanged)

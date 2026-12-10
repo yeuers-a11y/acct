@@ -5425,6 +5425,75 @@ GET /api/books/37/ledger/detail?subject_id=56582&from_period_id=1273&period_id=1
 （跨年度那道闸）、`frontend/tests/test_recheck_book_switch_prompt.test.mjs`
 （切账套后不再问后端）。
 
+#### 第三个变体：卸载之后还在发请求的「僵尸实例」
+
+*（2026-12-10 补。生产日志里冒出来的第四族，与前两族形状不同）*
+
+用户报「有时候莫名其妙弹『会计期间不存在』」。把当天生产日志里
+`ledger/detail` 的 404 与库里逐条对齐之后，形状是**当前账套的科目 +
+上一个账套的期间**：
+
+```
+GET /api/books/30/ledger/detail
+    ?subject_id=35311&from_period_id=965&period_id=965
+    &from_subject_id=35372&to_subject_id=35377&include_unposted=true
+  → 404 {"detail":"会计期间不存在"}
+```
+
+库里一查：期间 **965** 属于**账套 31**（账套 30 自己那一期是 905），
+科目 35311/35372/35377 全是**账套 30** 的 2026 年那张表。
+18:00—19:21 这么 **32 次**全是这一个接口（nginx 口径；api.err.log 里另有 59 行
+后端拒 + 前端提示），账套 29 也中过一次（965 → 820 才恢复）。
+
+**这一族前面几道闸都拦不住**，因为它压根不是「切账套那一瞬」：
+页面上的全局状态（`periodsReady`、科目树是哪本账的）**全是对的** ——
+错的是**那个页面实例自己手里攥着的两个期间 id**。
+
+根因是 **`onMounted` 是 async 的，而三个 `window.addEventListener` 原来挂在
+最后两个 `await` 之后**：
+
+```js
+onMounted(async () => {
+  await loadSubjects()
+  await ensureData()
+  window.addEventListener(FOREGROUND_REFRESH_EVENT, onDataChanged)  // ← 挂在这儿
+})
+```
+
+Vue **不等** async 的 `onMounted`（它返回的那个 promise 没人管）。
+组件在这两个 `await` 期间被卸载（切账套 → `viewKey` 变 → 整页重挂；
+切走明细账页；刷新），`onUnmounted` **早就跑过** ——
+后面这段代码照样往下跑，监听挂到了一个**已经没了的组件**上，
+而且**永远摘不掉**（`removeEventListener` 不会再跑第二次）。
+
+这个「僵尸实例」每 30 秒被版本轮询（`useDataVersionWatch`）叫醒一次，
+而它手里的东西是**混搭**的：
+
+| 它读到的东西 | 来自哪儿 | 是哪一年的 |
+|---|---|---|
+| `store.bookId` | store（**活的**） | 当前账套 |
+| 科目树 | `onExternalChange` 重拉的（**活的**） | 当前账套 |
+| 起止期间 id | **它自己的 ref**（死的） | 上一个账套 |
+
+于是请求打到当前账套、带着上一个账套的期间 → 后端按 `book_id` 一查
+就 404。僵尸实例的 **watch 随卸载销毁了** —— 没人再校正那两个 id，
+所以它一直错到用户刷新页面为止。
+
+修法三样：
+
+* **监听同步挂**：`onMounted` 一进来就挂上，`onUnmounted` 才一定摘得掉。
+* **卸载即判死**：`alive` 标志，`onMounted` 的 `await` 之后与 `load()`
+  发请求之前都要看 —— 页面不在屏上了，一个查询都不发。
+* **发请求前查归属**：起止期间必须属于当前账套（期间的属性是账套）。
+  落在池子外就先归位（`anchorPeriods`），归不了就这一趟不发 ——
+  这是纵深防御：前面那几道闸问的是**全局状态**，这一道问的是
+  **这一页自己手里的 id**。
+
+回归测试：`frontend/tests/detail_ledger_zombie.test.mjs`
+（监听不许挂在 await 之后、全站扫一遍、卸载即判死、查期间归属），
+`frontend/tests/book_switch_stale_ids.test.mjs`（把真源码抠出来跑：
+期间不归本账不发请求、卸载后不发请求）。
+
 #### 顺带一条：切账套还要清条件
 
 凭证列表的条件（凭证号、分录金额）住在 URL 里，而切账套会整页重挂
