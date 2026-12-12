@@ -8,8 +8,16 @@
     - 新增元素由父组件执行：id 要全局唯一，还要顺带把脏标记点起来，
       所以这里只 emit('add-element', type) 这个意图，不自己造元素。
     - 任何写操作都 emit('change')，父组件自己防抖刷预览；本组件不碰预览。
+
+    版面约定（2026-12-11 重排）：
+    - 短控件（开关、小数字、分段按钮）用 .row —— 标签在左、控件在右，一行一项；
+      长控件（文字、格式串、下拉）用 .fl —— 标签在上、控件占满整行。
+      原来所有项一律「标签在上」，一个开关也要占两行，左栏总是要滚。
+    - 二选一 / 三选一用分段按钮（.seg），不用下拉：选项一眼看全，少点一下。
+    - 格式串用 TokenInput：聚焦时下面出一排中文占位符，点一下插入，
+      不再靠一段常驻灰字教人背 {xxx} 的拼写。
   -->
-  <div class="ti">
+  <div ref="root" class="ti">
     <el-tabs v-model="tab" stretch>
       <!-- ══════════════════════════════ 页面 ══════════════════════════════ -->
       <el-tab-pane label="页面" name="page">
@@ -19,30 +27,45 @@
             <div class="f1">
               <div class="fl">
                 <span class="lb">模板方向</span>
-                <el-radio-group v-model="tpl.orientation" class="orient" size="small" :disabled="ro" @change="commit">
-                  <el-radio-button value="portrait">纵向</el-radio-button>
-                  <el-radio-button value="landscape">横向</el-radio-button>
+                <el-radio-group v-model="tpl.orientation" class="seg" size="small" :disabled="ro" @change="commit">
+                  <el-radio-button value="portrait"><el-icon><IconPortrait /></el-icon>纵向</el-radio-button>
+                  <el-radio-button value="landscape"><el-icon><IconLandscape /></el-icon>横向</el-radio-button>
                 </el-radio-group>
               </div>
               <!-- 一页几张凭证只在凭证模板里有意义；账簿报表放这句是噪音。 -->
               <div v-if="isVoucher" class="fl">
                 <span class="lb">每页凭证数</span>
-                <el-select :model-value="slots" size="small" :disabled="ro"
-                           class="w-full" @change="setSlots">
-                  <el-option v-for="n in SLOTS_OPTIONS" :key="n" :value="n"
-                             :label="`每页 ${n} 张`" />
-                </el-select>
+                <el-radio-group :model-value="slots" class="seg" size="small" :disabled="ro" @change="setSlots">
+                  <el-radio-button v-for="n in SLOTS_OPTIONS" :key="n" :value="n">
+                    <el-icon><component :is="n === 1 ? IconSlots1 : IconSlots2" /></el-icon>每页 {{ n }} 张
+                  </el-radio-button>
+                </el-radio-group>
               </div>
             </div>
           </section>
 
           <section class="sec">
-            <h4 class="sec-t">页边距（mm）</h4>
-            <div class="f">
-              <div v-for="side in SIDES" :key="side" class="fl">
-                <span class="lb">{{ SIDE_CN[side] }}边</span>
-                <el-input-number v-model="tpl.margins[side]" :min="0" :max="100" :step="1"
-                                 size="small" :controls="false" :disabled="ro" @change="commit" />
+            <h4 class="sec-t">
+              页边距<span class="unit">mm</span>
+              <span class="spacer" />
+              <!-- 四边一致：改任意一边，另外三边跟着变。多数人要的就是一圈一样宽。 -->
+              <button type="button" class="link-btn" :class="{ on: marginLinked }" :disabled="ro"
+                      :aria-pressed="marginLinked" title="打开后改任意一边，四边一起变"
+                      @click="toggleMarginLink">
+                <el-icon><IconLink /></el-icon>四边一致
+              </button>
+            </h4>
+            <!-- 四个输入框围着一张小纸摆：上在上、左在左 —— 看位置就知道哪个框管哪条边，
+                 不用再读「上边 / 右边 / 下边 / 左边」四个标签去对。 -->
+            <div class="mbox">
+              <div v-for="side in SIDES" :key="side" :class="['mb-in', 'mb-' + side]">
+                <el-input-number :model-value="tpl.margins[side]" :min="0" :max="100" :step="1"
+                                 size="small" :controls="false" :disabled="ro"
+                                 :aria-label="SIDE_CN[side] + '边距'" @change="(v) => setMargin(side, v)" />
+                <span class="mb-lb">{{ SIDE_CN[side] }}</span>
+              </div>
+              <div class="mb-paper" :class="{ land: tpl.orientation === 'landscape' }" aria-hidden="true">
+                <div class="mb-content" :style="marginPreviewStyle" />
               </div>
             </div>
             <!-- 「可以直接在预览的纸边上拖」这句话不在这里再摆一遍：页面工具栏
@@ -53,34 +76,6 @@
                这里只留字体名；正文字号仅非凭证显示 -->
           <section class="sec">
             <h4 class="sec-t">字体</h4>
-            <div class="f1">
-              <div class="fl">
-                <span class="lb">字体</span>
-                <!-- 锁定字体打开时，纸上用的是内嵌的那一份（后端把内嵌字体排在
-                     字体栈最前面，见 template.py::_font_stack），模板里的字体名
-                     只在内嵌字体没加载上时才兜底。
-                     原来这里摆的是一个**禁用掉的下拉**：总账 / 明细账 / 科目余额表
-                     的基线模板默认开着锁定，进设计器第一眼就是个灰框，
-                     界面上还没说为什么 —— 摆着改不动的框不如不摆。
-                     改成只报真正生效的那一份：字锁着，要换字先解锁。 -->
-                <el-tooltip v-if="embedOn" placement="top" :trigger="['hover', 'focus']"
-                            :content="`锁定时纸上用的是内嵌的思源宋体；模板里存的「${tpl.font.family}」只在内嵌字体没加载上时兜底。要换字体，先关掉「锁定字体」。`">
-                  <span class="lb-v" tabindex="0">思源宋体（锁定）</span>
-                </el-tooltip>
-                <el-select v-else v-model="tpl.font.family" size="small" :disabled="ro"
-                           @change="commit">
-                  <el-option v-for="f in fontOptions" :key="f" :label="f" :value="f" />
-                </el-select>
-              </div>
-              <div v-if="!isVoucher" class="fl">
-                <span class="lb">字号（pt）</span>
-                <!-- 下限由父组件给（minFontSize）：总账 / 明细账是 12pt，
-                     别的范围还是 6pt。设计器不许填出后端会抬走的值 ——
-                     填 9pt、存下去、加载时变 12pt，用户只会以为界面在骗人。 -->
-                <el-input-number v-model="tpl.font.size" :min="minFontSize" :max="24" :step="0.5"
-                                 size="small" :disabled="ro" @change="commit" />
-              </div>
-            </div>
             <!-- 「锁定字体」：把字体本身也钉死。
                  模板里的字体名（宋体…）是**系统字体** —— Windows 上是 SimSun，
                  macOS 上回退成 Songti SC，字宽、空格宽度、字形都不一样，
@@ -93,14 +88,38 @@
                  总账 / 明细账 / 科目余额表的**基线**默认开（用户 2026-10-31：
                  「把总账、明细账、科目余额表的基线模板的锁定字体开关设置成
                  打开」）—— 那三张是要拿给外部看的正式账簿与正式表。
-                 开关能进也能退：这一项关掉就回到系统字体。 -->
-            <div class="f">
-              <div class="fl">
+                 开关能进也能退：这一项关掉就回到系统字体。
+                 开关放在字体名前面：它决定了下面那一项是「下拉可选」还是「固定一份」。 -->
+            <div class="f1">
+              <div class="row">
                 <el-tooltip placement="top" :trigger="['hover', 'focus']"
                             content="锁定后所有设备都用同一份字体（思源宋体），不再跟随系统字体 —— 换台机器印出来一模一样。">
-                  <span class="lb" tabindex="0">锁定字体</span>
+                  <span class="lb help" tabindex="0">锁定字体</span>
                 </el-tooltip>
-                <el-switch v-model="embedOn" :disabled="ro" @change="commit" />
+                <el-switch v-model="embedOn" size="small" :disabled="ro" @change="commit" />
+              </div>
+              <div class="row">
+                <span class="lb">字体</span>
+                <!-- 锁定字体打开时，纸上用的是内嵌的那一份（后端把内嵌字体排在
+                     字体栈最前面，见 template.py::_font_stack），模板里的字体名
+                     只在内嵌字体没加载上时才兜底。
+                     摆一个禁用掉的下拉不如不摆：只报真正生效的那一份。 -->
+                <el-tooltip v-if="embedOn" placement="top" :trigger="['hover', 'focus']"
+                            :content="`锁定时纸上用的是内嵌的思源宋体；模板里存的「${tpl.font.family}」只在内嵌字体没加载上时兜底。要换字体，先关掉「锁定字体」。`">
+                  <span class="lb-v help" tabindex="0">思源宋体（锁定）</span>
+                </el-tooltip>
+                <el-select v-else v-model="tpl.font.family" size="small" class="ctl" :disabled="ro"
+                           @change="commit">
+                  <el-option v-for="f in fontOptions" :key="f" :label="f" :value="f" />
+                </el-select>
+              </div>
+              <div v-if="!isVoucher" class="row">
+                <span class="lb">字号（pt）</span>
+                <!-- 下限由父组件给（minFontSize）：总账 / 明细账是 12pt，
+                     别的范围还是 6pt。设计器不许填出后端会抬走的值 ——
+                     填 9pt、存下去、加载时变 12pt，用户只会以为界面在骗人。 -->
+                <el-input-number v-model="tpl.font.size" :min="minFontSize" :max="24" :step="0.5"
+                                 size="small" class="ctl num" controls-position="right" :disabled="ro" @change="commit" />
               </div>
             </div>
           </section>
@@ -121,16 +140,14 @@
                   <el-input v-model="tpl.title.text" size="small" :disabled="ro"
                             @input="touch" @change="commit" />
                 </div>
-                <div class="f">
-                  <div class="fl">
-                    <span class="lb">字号（pt）</span>
-                    <el-input-number v-model="tpl.title.size" :min="minTitleSize" :max="40"
-                                     size="small" :disabled="ro" @change="commit" />
-                  </div>
-                  <div class="fl">
-                    <span class="lb">加粗</span>
-                    <el-switch v-model="tpl.title.bold" size="small" :disabled="ro" @change="commit" />
-                  </div>
+                <div class="row">
+                  <span class="lb">字号（pt）</span>
+                  <el-input-number v-model="tpl.title.size" :min="minTitleSize" :max="40"
+                                   size="small" class="ctl num" controls-position="right" :disabled="ro" @change="commit" />
+                </div>
+                <div class="row">
+                  <span class="lb">加粗</span>
+                  <el-switch v-model="tpl.title.bold" size="small" :disabled="ro" @change="commit" />
                 </div>
                 <div class="fl" data-field="subtitle">
                   <span class="lb">副标题</span>
@@ -169,7 +186,7 @@
                   <el-input v-model="tpl.footer.text" size="small" placeholder="自定义页脚文字"
                             :disabled="ro" @input="touch" @change="commit" />
                 </div>
-                <div class="fl">
+                <div class="row">
                   <span class="lb">显示页码</span>
                   <el-switch v-model="tpl.footer.show_page_no" size="small" :disabled="ro" @change="commit" />
                 </div>
@@ -178,8 +195,8 @@
                   <!-- 不显示页码时格式串不参与渲染（后端 _footer_html 只在
                        show_page_no 为真时才用它），跟着置灰，别让人对着一个
                        不生效的输入框琢磨格式。 -->
-                  <el-input v-model="tpl.footer.format" size="small" :disabled="ro || !tpl.footer.show_page_no"
-                            @input="touch" @change="commit" />
+                  <TokenInput v-model="tpl.footer.format" :tokens="PAGE_TOKENS" :disabled="ro || !tpl.footer.show_page_no"
+                              @input="touch" @change="commit" />
                 </div>
               </div>
             </section>
@@ -189,58 +206,71 @@
                总账、明细账与科目余额表的页眉页脚不走通用那套（meta / footer）——
                账簿的页眉是「标题 + 右上角账簿信息 + 页号 + 本币名称」，页脚是
                「核算单位 / 制表 / 打印日期」三段。这几段都在这里设，
-               别的地方不重复摆控件。 -->
+               别的地方不重复摆控件。
+               原来七个输入框一字排开；现在按纸上的位置分成「页眉 / 页脚 / 行」三组，
+               页脚三段就叫「左 / 中 / 右」，与纸上的位置一一对应。 -->
           <section v-if="hasLedgerBook" class="sec" data-field="ledger-book">
             <h4 class="sec-t">账簿版式</h4>
-            <div class="f1">
-              <div class="fl">
-                <span class="lb">本币名称</span>
-                <el-input v-model="lb.currency_name" size="small" :disabled="ro"
-                          @input="touch" @change="commit" />
-              </div>
-              <div class="fl">
-                <span class="lb">右上角标记</span>
-                <el-input v-model="lb.book_label" size="small" placeholder="留空则不印"
-                          :disabled="ro" @input="touch" @change="commit" />
-              </div>
-              <div class="fl">
-                <span class="lb">科目标题</span>
-                <el-input v-model="lb.subject_caption" size="small" :disabled="ro"
-                          @input="touch" @change="commit" />
-              </div>
-              <div class="fl">
-                <span class="lb">页号格式</span>
-                <el-input v-model="lb.page_label" size="small" :disabled="ro"
-                          @input="touch" @change="commit" />
-              </div>
-              <div class="fl">
-                <span class="lb">页脚左段</span>
-                <el-input v-model="lb.footer_left" size="small" :disabled="ro"
-                          @input="touch" @change="commit" />
-              </div>
-              <div class="fl">
-                <span class="lb">页脚中段</span>
-                <el-input v-model="lb.footer_center" size="small" :disabled="ro"
-                          @input="touch" @change="commit" />
-              </div>
-              <div class="fl">
-                <span class="lb">页脚右段</span>
-                <el-input v-model="lb.footer_right" size="small" :disabled="ro"
-                          @input="touch" @change="commit" />
-              </div>
-              <div class="f">
+            <div class="grp">
+              <div class="grp-t">页眉</div>
+              <div class="f1">
                 <div class="fl">
-                  <el-tooltip placement="top" :trigger="['hover', 'focus']"
-                              content="纸面按字号与边距放不下这么多行时，实际每页会少几行。">
-                    <span class="lb" tabindex="0">每页账簿行数（上限）</span>
-                  </el-tooltip>
-                  <el-input-number v-model="lb.rows_per_page" :min="1" :max="100" :step="1"
-                                   size="small" :controls="false" :disabled="ro" @change="commit" />
+                  <span class="lb">本币名称</span>
+                  <el-input v-model="lb.currency_name" size="small" :disabled="ro"
+                            @input="touch" @change="commit" />
                 </div>
                 <div class="fl">
-                  <span class="lb">每行行高（mm）</span>
+                  <span class="lb">右上角标记</span>
+                  <TokenInput v-model="lb.book_label" :tokens="LEDGER_TOKENS" placeholder="留空则不印"
+                              :disabled="ro" @input="touch" @change="commit" />
+                </div>
+                <div class="fl">
+                  <span class="lb">科目标题</span>
+                  <TokenInput v-model="lb.subject_caption" :tokens="LEDGER_TOKENS" :disabled="ro"
+                              @input="touch" @change="commit" />
+                </div>
+                <div class="fl">
+                  <span class="lb">页号格式</span>
+                  <TokenInput v-model="lb.page_label" :tokens="LEDGER_PAGE_TOKENS" :disabled="ro"
+                              @input="touch" @change="commit" />
+                </div>
+              </div>
+            </div>
+            <div class="grp">
+              <div class="grp-t">页脚</div>
+              <div class="f1">
+                <div class="fl">
+                  <span class="lb">左段</span>
+                  <TokenInput v-model="lb.footer_left" :tokens="LEDGER_TOKENS" :disabled="ro"
+                              @input="touch" @change="commit" />
+                </div>
+                <div class="fl">
+                  <span class="lb">中段</span>
+                  <TokenInput v-model="lb.footer_center" :tokens="LEDGER_TOKENS" :disabled="ro"
+                              @input="touch" @change="commit" />
+                </div>
+                <div class="fl">
+                  <span class="lb">右段</span>
+                  <TokenInput v-model="lb.footer_right" :tokens="LEDGER_TOKENS" :disabled="ro"
+                              @input="touch" @change="commit" />
+                </div>
+              </div>
+            </div>
+            <div class="grp">
+              <div class="grp-t">行</div>
+              <div class="f1">
+                <div class="row">
+                  <el-tooltip placement="top" :trigger="['hover', 'focus']"
+                              content="纸面按字号与边距放不下这么多行时，实际每页会少几行。">
+                    <span class="lb help" tabindex="0">每页行数（上限）</span>
+                  </el-tooltip>
+                  <el-input-number v-model="lb.rows_per_page" :min="1" :max="100" :step="1"
+                                   size="small" class="ctl num" controls-position="right" :disabled="ro" @change="commit" />
+                </div>
+                <div class="row">
+                  <span class="lb">行高（mm）</span>
                   <el-input-number v-model="lb.row_height_mm" :min="3" :max="20" :step="0.5"
-                                   size="small" :controls="false" :disabled="ro" @change="commit" />
+                                   size="small" class="ctl num" controls-position="right" :disabled="ro" @change="commit" />
                 </div>
               </div>
               <!-- 「不打印无发生额科目」**不在模板里**：它是**这一次打印**的开关，
@@ -249,29 +279,14 @@
                    另一处不动，纸上出来的是旧值。后端 validate_template
                    也会把老模板里存的那份 skip_empty 清掉。 -->
             </div>
-            <!-- 占位符清单原来是常驻的三行灰字，占掉半屏。收进折叠里：要查
-                 语法的人点开看得到，不用查的人看不见。内容一个字没删 ——
-                 这是页眉页脚里 {print_date} 之类占位符的唯一参照。 -->
-            <el-collapse v-model="openPhGroup">
-              <el-collapse-item name="ph">
-                <template #title>
-                  <span class="gt">占位符</span>
-                </template>
-                <p class="tip">
-                  占位符：<code>{company}</code> 单位、<code>{preparer}</code> 制表人、
-                  <code>{print_date}</code> 打印日期、<code>{subject}</code> 科目名、
-                  <code>{subject_code}</code> 科目编码、<code>{page}</code>/<code>{pages}</code> 页码。
-                </p>
-              </el-collapse-item>
-            </el-collapse>
           </section>
 
           <section v-if="!isVoucher" class="sec" data-field="table">
             <h4 class="sec-t">表格</h4>
-            <div class="f">
+            <div class="f1">
               <!-- 凭证的表格框线是**元素自己的**开关（元素属性里的「框线」），
                    这里是账簿与余额表/报表的整表框线。 -->
-              <div class="fl">
+              <div class="row">
                 <span class="lb">边框</span>
                 <el-switch v-model="tpl.body.border" size="small" :disabled="ro" @change="commit" />
               </div>
@@ -279,7 +294,7 @@
                    连续的长表，翻页时靠 table-header-group 重复表头。凭证的表
                    固定装在槽位里、账簿每页都是一张独立的表（自带两行表头），
                    两者都不会跨页续排 —— 摆出来就是一个改了没反应的开关。 -->
-              <div v-if="isTableScope" class="fl">
+              <div v-if="isTableScope" class="row">
                 <span class="lb">重复表头</span>
                 <el-switch v-model="tpl.body.repeat_header" size="small" :disabled="ro" @change="commit" />
               </div>
@@ -288,26 +303,28 @@
 
           <section v-if="isVoucher" class="sec">
             <h4 class="sec-t">分页编号</h4>
-            <!-- 每页分录行数是**整份模板**的分页口径（voucher.rows_per_page），
-                 不是某个表格元素的属性 —— 放在元素属性里，没选中表格时就找不到，
-                 选中了也像是只管那一张表。 -->
-            <div class="fl">
-              <span class="lb">每页分录行数</span>
-              <el-input-number :model-value="rowCount" :min="1" :max="5" :step="1"
-                               size="small" :controls="false" :disabled="ro" @change="setRows" />
+            <div class="f1">
+              <!-- 每页分录行数是**整份模板**的分页口径（voucher.rows_per_page），
+                   不是某个表格元素的属性 —— 放在元素属性里，没选中表格时就找不到，
+                   选中了也像是只管那一张表。 -->
+              <div class="row">
+                <span class="lb">每页分录行数</span>
+                <el-input-number :model-value="rowCount" :min="1" :max="5" :step="1"
+                                 size="small" class="ctl num" controls-position="right" :disabled="ro" @change="setRows" />
+              </div>
+              <div class="fl">
+                <span class="lb">凭证字号格式</span>
+                <TokenInput v-model="tpl.voucher.split_format" :tokens="SPLIT_TOKENS" :disabled="ro"
+                            @input="touch" @change="commit" />
+              </div>
             </div>
-            <div class="fl">
-              <span class="lb">凭证字号格式</span>
-              <el-input v-model="tpl.voucher.split_format" size="small" :disabled="ro"
-                        @input="touch" @change="commit" />
+            <!-- 以前这里是一段四行的灰字，先讲规则再列占位符。规则用一个活例子就讲清了；
+                 占位符改成输入框下的可点标签（TokenInput），不用再背。 -->
+            <div class="example">
+              <span class="ex-k">一张 12 行的凭证拆成 {{ pages }} 张，第 1 张印作</span>
+              <b class="ex-v">{{ splitExample }}</b>
+              <span class="ex-k">不拆的凭证印作 001/001</span>
             </div>
-            <p class="tip">
-              按这个格式给凭证字号加分页号：<b class="ex">{{ splitExample }}</b>；
-              超过 {{ rowCountTip }} 行拆成多张时页码跟着变（如 002/{{ String(pages).padStart(3, '0') }}），
-              不拆的是 001/001。占位符
-              <code>{page}</code> 本张页码、<code>{pages}</code> 总页数、<code>{first}</code> 起始行、
-              <code>{last}</code> 结束行、<code>{lines}</code> 总行数，数字自动补零到三位。
-            </p>
           </section>
         </div>
       </el-tab-pane>
@@ -328,13 +345,17 @@
 
           <section class="sec">
             <h4 class="sec-t">元素<span class="cnt">{{ elements.length }}</span></h4>
+            <!-- 列表限高、自己滚：元素一多，属性区就被推到屏幕外，
+                 在纸上点了一个框还得往下找它的属性。 -->
             <ul v-if="elements.length" class="elist">
               <li v-for="(el, i) in elements" :key="el.id"
                   :class="{ on: el.id === selectedId, off: !isVisible(el) }"
                   @click="emit('select', el.id)">
+                <el-icon class="etype"><component :is="TYPE_ICON[el.type] || Document" /></el-icon>
                 <span class="ename">{{ elementName(el) }}</span>
                 <span class="eops">
                   <el-button link :icon="isVisible(el) ? View : Hide" :title="isVisible(el) ? '隐藏' : '显示'"
+                             :class="{ keep: !isVisible(el) }"
                              :disabled="ro" @click.stop="toggleVisible(el)" />
                   <el-button link :icon="Top" title="上移（叠放次序）" :disabled="ro || i === 0"
                              @click.stop="moveElement(i, -1)" />
@@ -348,148 +369,156 @@
             <p v-else class="tip">还没有控件，从上面挑一个加进来。</p>
           </section>
 
-          <section class="sec">
-            <h4 class="sec-t">属性</h4>
+          <section ref="propsSec" class="sec props">
+            <h4 class="sec-t">
+              属性
+              <template v-if="cur">
+                <span class="cur-name">{{ elementName(cur) }}</span>
+                <span class="cnt">{{ TYPE_CN[cur.type] }}</span>
+              </template>
+            </h4>
             <template v-if="cur">
-              <!-- 内容字段。表格/线条/矩形没有 bind 可选，显示类型名占位 -->
-              <div class="fl">
-                <span class="lb">内容字段</span>
-                <el-select v-if="cur.type === 'text'" v-model="cur.bind" size="small" filterable
-                           :disabled="ro" @change="onBindChange">
-                  <el-option v-for="f in FIELDS" :key="f.value" :label="f.label" :value="f.value" />
-                </el-select>
-                <span v-else class="ro-type">{{ TYPE_CN[cur.type] }}</span>
-              </div>
-
+              <!-- ── 文本 ── -->
               <template v-if="cur.type === 'text'">
-                <div class="fl">
-                  <span class="lb">文字</span>
-                  <el-input v-model="cur.text" type="textarea" :rows="2" :disabled="ro"
-                            placeholder="可直接输入；用 {字段} 插入数据"
-                            @input="touch" @change="commit" />
-                </div>
-                <div class="f">
+                <div class="f1">
                   <div class="fl">
+                    <span class="lb">内容字段</span>
+                    <el-select v-model="cur.bind" size="small" filterable
+                               :disabled="ro" @change="onBindChange">
+                      <el-option v-for="f in FIELDS" :key="f.value" :label="f.label" :value="f.value" />
+                    </el-select>
+                  </div>
+                  <div class="fl">
+                    <span class="lb">文字</span>
+                    <TokenInput v-model="cur.text" type="textarea" :autosize="{ minRows: 2, maxRows: 5 }"
+                                :tokens="TEXT_TOKENS" :disabled="ro" placeholder="直接输入，点下面的标签插入数据"
+                                @input="touch" @change="commit" />
+                  </div>
+                  <div class="row">
                     <span class="lb">字号（pt）</span>
                     <el-input-number v-model="cur.font_size" :min="6" :max="40" :step="1"
-                                     size="small" :disabled="ro" @change="commit" />
+                                     size="small" class="ctl num" controls-position="right" :disabled="ro" @change="commit" />
                   </div>
-                  <div class="fl">
+                  <div class="row">
                     <span class="lb">对齐</span>
-                    <el-select v-model="cur.align" size="small" :disabled="ro" @change="commit">
-                      <el-option label="左" value="left" />
-                      <el-option label="中" value="center" />
-                      <el-option label="右" value="right" />
-                    </el-select>
+                    <el-radio-group v-model="cur.align" class="seg seg-icon" size="small" :disabled="ro" @change="commit">
+                      <el-radio-button v-for="a in TEXT_ALIGNS" :key="a.value" :value="a.value" :title="a.label">
+                        <el-icon><component :is="a.icon" /></el-icon>
+                      </el-radio-button>
+                    </el-radio-group>
                   </div>
-                </div>
-                <div class="ops">
-                  <el-checkbox v-model="cur.bold" :disabled="ro" @change="commit">加粗</el-checkbox>
+                  <div class="row">
+                    <span class="lb">加粗</span>
+                    <el-switch v-model="cur.bold" size="small" :disabled="ro" @change="commit" />
+                  </div>
                   <!-- 拆页后只在尾页出现。合计大写默认开着：一张凭证拆成几张之后
                        只有最后一张是完整的，每张都印合计会让人以为是整张凭证的合计。 -->
-                  <el-checkbox v-model="lastPageOnly" :disabled="ro" @change="commit">仅在尾页显示</el-checkbox>
+                  <div class="row">
+                    <el-tooltip placement="top" :trigger="['hover', 'focus']"
+                                content="一张凭证超过每页行数拆成几张时，这一项只印在最后一张上。">
+                      <span class="lb help" tabindex="0">仅在尾页显示</span>
+                    </el-tooltip>
+                    <el-switch v-model="lastPageOnly" size="small" :disabled="ro" />
+                  </div>
                 </div>
               </template>
 
+              <!-- ── 表格 ── -->
               <template v-if="cur.type === 'table'">
-                <div class="fl">
-                  <span class="lb">分录行高（mm）</span>
-                  <el-input-number :model-value="Math.round(rowMm * 10) / 10" :min="3" :max="60" :step="0.5"
-                                   size="small" :controls="false" :disabled="ro"
-                                   @change="setRowMm" />
-                </div>
-                <p class="tip">分录行与合计行等高，改行高等于改表格高度（最多 5 行）。</p>
-
-                <div class="f">
-                  <div class="fl">
-                    <span class="lb">显示表头</span>
-                    <el-checkbox :model-value="cur.show_header !== false" :disabled="ro"
-                                 @change="setShowHeader">显示</el-checkbox>
+                <div class="f1">
+                  <div class="row">
+                    <el-tooltip placement="top" :trigger="['hover', 'focus']"
+                                content="分录行与合计行等高；改行高等于改表格高度（最多 5 行）。">
+                      <span class="lb help" tabindex="0">分录行高（mm）</span>
+                    </el-tooltip>
+                    <el-input-number :model-value="Math.round(rowMm * 10) / 10" :min="3" :max="60" :step="0.5"
+                                     size="small" class="ctl num" controls-position="right" :disabled="ro"
+                                     @change="setRowMm" />
                   </div>
-                  <div class="fl">
-                    <span class="lb">列头高（mm）</span>
+                  <div class="row">
+                    <span class="lb">显示表头</span>
+                    <el-switch :model-value="cur.show_header !== false" size="small" :disabled="ro"
+                               @change="setShowHeader" />
+                  </div>
+                  <div class="row">
+                    <el-tooltip placement="top" :trigger="['hover', 'focus']"
+                                content="表头高度只在表格内部重新分配；不显示表头时，这部分高度全部分给分录行。">
+                      <span class="lb help" tabindex="0">列头高（mm）</span>
+                    </el-tooltip>
                     <el-input-number :model-value="Math.round(headerMm * 10) / 10" :min="0" :max="60" :step="0.5"
-                                     size="small" :controls="false" :disabled="ro || cur.show_header === false"
+                                     size="small" class="ctl num" controls-position="right"
+                                     :disabled="ro || cur.show_header === false"
                                      @change="setHeaderMm" />
                   </div>
+                  <!-- 表格的这个开关管的是框线，不是显不显示：表格要是能被整个藏掉，
+                       「显示/隐藏」就得挪到元素列表去，那儿已经有了。 -->
+                  <div class="row">
+                    <span class="lb">框线</span>
+                    <el-switch :model-value="cur.border !== false" size="small" :disabled="ro"
+                               @change="setBorder" />
+                  </div>
+                  <div class="row">
+                    <span class="lb">合计文字</span>
+                    <el-input v-model="totalLabel" size="small" class="ctl" maxlength="8" :disabled="ro"
+                              @input="touch" @change="commit" />
+                  </div>
                 </div>
-                <p class="tip">不显示表头时，剩下的高度全部分给分录行和合计行。</p>
-
-                <div class="fl">
-                  <span class="lb">合计文字</span>
-                  <el-input v-model="totalLabel" size="small" maxlength="8" :disabled="ro"
-                            @input="touch" @change="commit" />
-                </div>
-
                 <!-- 列宽**不在这里设**：它归「列」页签（那张表管全部列的字段、
                      表头、宽度、对齐与顺序），改完还会直接在预览纸上拖列分隔线。
-                     这里再摆一份，两处改的是同一个字段，迟早对不上。 -->
-                <p class="tip">列宽在「列」页签里改，也可以直接在预览上左右拖列分隔线。</p>
+                     这里再摆一份，两处改的是同一个字段，迟早对不上。
+                     给一个直达按钮，省得人去找。 -->
+                <button type="button" class="goto" @click="tab = 'columns'">
+                  编辑表格列（字段、表头、宽度）<el-icon><ArrowRight /></el-icon>
+                </button>
               </template>
 
+              <!-- ── 线条 / 矩形 ── -->
               <template v-if="cur.type === 'line' || cur.type === 'rectangle'">
-                <div class="f">
-                  <div class="fl">
+                <div class="f1">
+                  <div class="row">
                     <span class="lb">线宽（mm）</span>
                     <el-input-number :model-value="cur.line_width ?? 0.3" :min="0.1" :max="3" :step="0.1"
-                                     size="small" :controls="false" :disabled="ro" @change="setLineWidth" />
+                                     size="small" class="ctl num" controls-position="right" :disabled="ro" @change="setLineWidth" />
                   </div>
-                  <div class="fl">
+                  <div class="row">
                     <span class="lb">线型</span>
-                    <el-select :model-value="cur.line_style || 'solid'" size="small" :disabled="ro"
-                               @change="setLineStyle">
-                      <el-option label="实线" value="solid" />
-                      <el-option label="虚线" value="dashed" />
-                      <el-option label="点线" value="dotted" />
-                    </el-select>
+                    <el-radio-group :model-value="cur.line_style || 'solid'" class="seg" size="small" :disabled="ro"
+                                    @change="setLineStyle">
+                      <el-radio-button value="solid">实线</el-radio-button>
+                      <el-radio-button value="dashed">虚线</el-radio-button>
+                      <el-radio-button value="dotted">点线</el-radio-button>
+                    </el-radio-group>
                   </div>
                 </div>
               </template>
 
-              <h4 class="sec-t">位置与尺寸（%）</h4>
-              <div class="f">
-                <div class="fl">
-                  <span class="lb">X</span>
-                  <el-input-number v-model="cur.x" :min="0" :max="100" :step="0.5" size="small"
-                                   :controls="false" :disabled="ro" @change="commitGeom" />
+              <!-- ── 位置与尺寸 ──
+                   模板里存的是「占凭证格的百分比」，但人在纸上想的是毫米：
+                   「标题离上边 6mm」比「Y = 3.4%」好懂得多。这里按毫米显示与输入，
+                   换算用 slotMm（与画布、后端同一套槽位尺寸），存回去仍是百分比。 -->
+              <div class="grp">
+                <div class="grp-t">位置与尺寸<span class="unit">mm · 从凭证格左上角量起</span></div>
+                <div class="geo">
+                  <label v-for="g in GEOM" :key="g.key" class="geo-in">
+                    <span class="geo-k">{{ g.label }}</span>
+                    <el-input-number :model-value="geomMm(g.key)" :min="0" :step="0.5" :precision="1"
+                                     size="small" :controls="false" :disabled="ro || (g.key === 'h' && cur.type === 'line')"
+                                     @change="(v) => setGeomMm(g.key, v)" />
+                  </label>
                 </div>
-                <div class="fl">
-                  <span class="lb">Y</span>
-                  <el-input-number v-model="cur.y" :min="0" :max="100" :step="0.5" size="small"
-                                   :controls="false" :disabled="ro" @change="commitGeom" />
-                </div>
-                <div class="fl">
-                  <span class="lb">宽</span>
-                  <el-input-number v-model="cur.w" :min="1" :max="100" :step="0.5" size="small"
-                                   :controls="false" :disabled="ro" @change="commitGeom" />
-                </div>
-                <div class="fl">
-                  <span class="lb">高</span>
-                  <el-input-number v-model="cur.h" :min="1" :max="100" :step="0.5" size="small"
-                                   :controls="false" :disabled="ro" @change="commitGeom" />
+                <div class="align-bar" role="toolbar" aria-label="在凭证格内对齐">
+                  <button v-for="a in BOX_ALIGNS" :key="a.key" type="button" class="ab"
+                          :class="{ gap: a.gap }" :title="a.label" :aria-label="a.label" :disabled="ro"
+                          @click="a.h ? alignH(a.h) : alignV(a.v)">
+                    <el-icon><component :is="a.icon" /></el-icon>
+                  </button>
                 </div>
               </div>
-              <div class="ops">
-                <el-button size="small" :disabled="ro" @click="alignH('left')">靠左</el-button>
-                <el-button size="small" :disabled="ro" @click="alignH('center')">水平居中</el-button>
-                <el-button size="small" :disabled="ro" @click="alignH('right')">靠右</el-button>
-                <el-button size="small" :disabled="ro" @click="alignV('top')">靠上</el-button>
-                <el-button size="small" :disabled="ro" @click="alignV('middle')">垂直居中</el-button>
-                <el-button size="small" :disabled="ro" @click="alignV('bottom')">靠下</el-button>
-              </div>
-
-              <!-- 表格的这个开关管的是框线，不是显不显示：表格要是能被整个藏掉，
-                   「显示/隐藏」就得挪到元素列表去，那儿已经有了。
-                   **元素自己的显隐也只在列表里做**（那只眼睛）—— 属性区再摆
+              <!-- **元素自己的显隐只在列表里做**（那只眼睛）—— 属性区再摆
                    一个同样的开关，两处改的是同一个字段，用户得先想「该改哪边」。
                    删除同理：列表里每个元素后面都有删除按钮，属性区不必再摆一份。 -->
-              <div v-if="cur.type === 'table'" class="fl">
-                <span class="lb">框线</span>
-                <el-switch :model-value="cur.border !== false" size="small" :disabled="ro"
-                           @change="setBorder" />
-              </div>
             </template>
-            <p v-else class="tip">在上面的元素列表里选一个控件，这里调它的属性。</p>
+            <p v-else class="tip">在纸上点一个控件，或在上面的列表里选一个，这里调它的属性。</p>
           </section>
         </div>
       </el-tab-pane>
@@ -500,70 +529,65 @@
            在这里改列，存下去也印不出来 —— 报表范围不摆这个页签。 -->
       <el-tab-pane v-if="!isReport" label="列" name="columns">
         <div class="ti-columns">
-          <el-table :data="tpl.columns" size="small" border class="cols">
-            <el-table-column label="字段" width="96">
-              <template #default="{ row }">
-                <el-select v-model="row.key" size="small" filterable :disabled="ro"
-                           @change="commit">
-                  <el-option v-for="k in columnKeys" :key="k" :label="k" :value="k" />
-                </el-select>
-              </template>
-            </el-table-column>
-            <el-table-column label="表头" width="84">
-              <template #default="{ row }">
-                <el-input v-model="row.label" size="small" :disabled="ro"
+          <!-- 列宽一览：一条按比例切开的横条，各列占多宽一眼看得出；点一段跳到那一列。
+               原来是一列「5.8824」这样的四位小数，读不出谁宽谁窄。 -->
+          <div class="wbar" aria-hidden="true">
+            <span v-for="(c, i) in tpl.columns" :key="i" class="wseg" :class="{ on: i === focusCol }"
+                  :style="{ flexGrow: Math.max(0.5, Number(c.width) || 0) }" :title="`${c.label || keyLabel(c.key)} · ${fmtPct(c.width)}%`"
+                  @click="focusColumn(i)">{{ c.label || keyLabel(c.key) }}</span>
+          </div>
+
+          <!-- 一列一张小卡片：300px 宽的左栏放不下五列的表格（原来「对齐」那列被挤出去，
+               要横向滚动才看得见）。卡片竖着排，每项都看得全。 -->
+          <ol class="clist">
+            <li v-for="(row, i) in tpl.columns" :key="i" :ref="(el) => (colRefs[i] = el)" class="ccard"
+                :class="{ on: i === focusCol }" @focusin="focusCol = i">
+              <div class="cc-head">
+                <span class="cc-no">{{ i + 1 }}</span>
+                <el-input v-model="row.label" size="small" class="cc-label" placeholder="表头文字" :disabled="ro"
                           @input="touch" @change="commit" />
-              </template>
-            </el-table-column>
-            <el-table-column label="宽度" width="84">
-              <template #default="{ row }">
-                <el-input-number v-model="row.width" :min="0.5" :step="0.5" size="small"
-                                 :controls="false" :disabled="ro" @change="commit" />
-              </template>
-            </el-table-column>
-            <el-table-column label="对齐" width="72">
-              <template #default="{ row }">
-                <el-select v-model="row.align" size="small" :disabled="ro" @change="commit">
-                  <el-option label="左" value="left" />
-                  <el-option label="中" value="center" />
-                  <el-option label="右" value="right" />
-                </el-select>
-              </template>
-            </el-table-column>
-            <el-table-column width="86" align="center">
-              <template #default="{ $index }">
-                <div class="ops">
-                  <el-button link :icon="Top" title="上移" :disabled="ro || $index === 0"
-                             @click="moveColumn($index, -1)" />
-                  <el-button link :icon="Bottom" title="下移" :disabled="ro || $index === tpl.columns.length - 1"
-                             @click="moveColumn($index, 1)" />
+                <span class="cc-ops">
+                  <el-button link :icon="Top" title="左移" :disabled="ro || i === 0"
+                             @click="moveColumn(i, -1)" />
+                  <el-button link :icon="Bottom" title="右移" :disabled="ro || i === tpl.columns.length - 1"
+                             @click="moveColumn(i, 1)" />
                   <!-- 至少留一列，否则模板是非法的（后端 validate_template 会拒收） -->
                   <el-button link type="danger" :icon="Delete" title="删除" :disabled="ro || tpl.columns.length <= 1"
-                             @click="removeColumn($index)" />
+                             @click="removeColumn(i)" />
+                </span>
+              </div>
+              <div class="cc-body">
+                <div class="cc-f cc-key">
+                  <span class="lb">字段</span>
+                  <!-- 下拉显示中文名，原始键名放在右侧小字 —— 以前下拉里只有
+                       line_no / summary，得翻到下面的「可用字段」对照表才知道是什么。 -->
+                  <el-select :model-value="row.key" size="small" filterable :disabled="ro"
+                             @change="(k) => setColumnKey(row, k)">
+                    <el-option v-for="k in columnKeys" :key="k" :label="keyLabel(k)" :value="k">
+                      <span>{{ keyLabel(k) }}</span><span class="opt-key">{{ k }}</span>
+                    </el-option>
+                  </el-select>
                 </div>
-              </template>
-            </el-table-column>
-          </el-table>
+                <label class="cc-f cc-w">
+                  <span class="lb">宽度 %</span>
+                  <el-input-number :model-value="Math.round((Number(row.width) || 0) * 10) / 10" :min="1" :max="95" :step="1"
+                                   :precision="1" size="small" :controls="false" :disabled="ro"
+                                   @change="(v) => setColumnWidth(i, v)" />
+                </label>
+                <div class="cc-f cc-a">
+                  <span class="lb">对齐</span>
+                  <el-radio-group v-model="row.align" class="seg seg-icon" size="small" :disabled="ro" @change="commit">
+                    <el-radio-button v-for="a in TEXT_ALIGNS" :key="a.value" :value="a.value" :title="a.label">
+                      <el-icon><component :is="a.icon" /></el-icon>
+                    </el-radio-button>
+                  </el-radio-group>
+                </div>
+              </div>
+            </li>
+          </ol>
 
           <el-button class="add-col" size="small" :icon="Plus" :disabled="ro" @click="addColumn">添加列</el-button>
-
-          <section class="sec">
-            <h4 class="sec-t">可用字段</h4>
-            <el-collapse v-model="openFieldGroup">
-              <el-collapse-item v-for="g in fieldGroups" :key="g.title" :name="g.title">
-                <template #title>
-                  <span class="gt">{{ g.title }}</span>
-                  <span class="cnt">{{ g.items.length }}</span>
-                </template>
-                <dl class="fdoc">
-                  <template v-for="f in g.items" :key="f.key">
-                    <dt><code>{{ f.key }}</code></dt>
-                    <dd>{{ f.desc }}</dd>
-                  </template>
-                </dl>
-              </el-collapse-item>
-            </el-collapse>
-          </section>
+          <p class="tip">改一列的宽度，其余各列按比例让出或补上，总宽始终 100%。凭证的列分隔线也可以直接在纸上拖。</p>
         </div>
       </el-tab-pane>
     </el-tabs>
@@ -571,9 +595,18 @@
 </template>
 
 <script setup>
-import { computed, ref, watch } from 'vue'
-import { Delete, Document, Hide, Minus, Plus, Top, Bottom, Tickets, View, Crop } from '@element-plus/icons-vue'
+import { computed, nextTick, ref, watch } from 'vue'
+import { ArrowRight, Delete, Document, Hide, Minus, Plus, Top, Bottom, Tickets, View, Crop } from '@element-plus/icons-vue'
+import TokenInput from '@/components/print/TokenInput.vue'
+import {
+  IconAlignBottom, IconAlignHCenter, IconAlignLeft, IconAlignRight, IconAlignTop, IconAlignVMiddle,
+  IconLandscape, IconLink, IconPortrait, IconSlots1, IconSlots2,
+  IconTextCenter, IconTextLeft, IconTextRight,
+} from '@/components/print/printIcons'
 import { SLOTS_OPTIONS, slotGapMm, slotsPerPage } from '@/utils/paper'
+import {
+  applyMargin, labelAfterKeyChange, marginsEqual, mmToPct, pctToMm, redistributeWidths,
+} from '@/utils/printInspector'
 
 const props = defineProps({
   activeTab: { type: String, default: 'page' },
@@ -606,8 +639,6 @@ const columnKeys = computed(() => {
     .filter((k) => k && !base.includes(k))
   return [...base, ...new Set(extra)]
 })
-/** 「可用字段」只列这一档真有的那几组。 */
-const fieldGroups = computed(() => FIELD_DOC.filter((g) => g.scopes.includes(props.scope)))
 
 /**
  * 「锁定字体」开关。
@@ -714,6 +745,65 @@ const COLUMN_KEYS_BY_SCOPE = {
     'closing_debit', 'closing_credit'],
 }
 
+/**
+ * 列字段的中文名：从 FIELD_DOC 的说明里取，去掉括号里的补充说明
+ * （「会计科目（编码 + 名称）」→「会计科目」）。
+ * 列下拉与列宽横条都显示中文名 —— 原来下拉里只有 line_no / summary 这样的键名，
+ * 得对着页签底部的「可用字段」对照表才知道是什么，那张表因此也不需要了。
+ */
+const KEY_CN = {}
+for (const g of FIELD_DOC) {
+  for (const it of g.items) if (!(it.key in KEY_CN)) KEY_CN[it.key] = it.desc.replace(/（[^）]*）/g, '')
+}
+const keyLabel = (k) => KEY_CN[k] || k
+const fmtPct = (v) => (Math.round((Number(v) || 0) * 10) / 10).toFixed(1)
+
+/**
+ * 各处格式串能插入的占位符（TokenInput 的标签）。**必须与后端填值的键一一对应**：
+ *  - TEXT_TOKENS  ↔ template.py::_element_values（凭证文本元素）
+ *  - SPLIT_TOKENS ↔ split_format 的渲染（凭证字号分页编号）
+ *  - LEDGER_TOKENS ↔ 账簿页眉页脚（render_ledger_book_page 经 _ledger_book_text 填 ctx）；
+ *    {page} / {pages} 只在「页号格式」里替换，所以只有 LEDGER_PAGE_TOKENS 带它们
+ *  - PAGE_TOKENS  ↔ _footer_html 的页码格式
+ * 多列一个后端不认的键，用户点了插进去，纸上就是空的。
+ */
+const TEXT_TOKENS = [
+  { key: 'company', label: '单位' }, { key: 'book', label: '账套' }, { key: 'period', label: '期间' },
+  { key: 'voucher_no', label: '凭证字号' }, { key: 'date', label: '日期' },
+  { key: 'attachments', label: '附单据' }, { key: 'accountant', label: '制单' },
+  { key: 'checker', label: '审核' }, { key: 'cashier', label: '出纳' }, { key: 'remark', label: '备注' },
+  { key: 'capital', label: '合计大写' }, { key: 'page', label: '页码' }, { key: 'total', label: '总页数' },
+]
+const SPLIT_TOKENS = [
+  { key: 'voucher_no', label: '凭证字号' }, { key: 'page', label: '本张页码' }, { key: 'pages', label: '总张数' },
+  { key: 'first', label: '起始行' }, { key: 'last', label: '结束行' }, { key: 'lines', label: '总行数' },
+]
+const LEDGER_TOKENS = [
+  { key: 'company', label: '单位' }, { key: 'preparer', label: '制表人' }, { key: 'print_date', label: '打印日期' },
+  { key: 'subject', label: '科目名' }, { key: 'subject_code', label: '科目编码' },
+]
+const LEDGER_PAGE_TOKENS = [...LEDGER_TOKENS, { key: 'page', label: '页码' }, { key: 'pages', label: '总页数' }]
+const PAGE_TOKENS = [{ key: 'page', label: '页码' }, { key: 'total', label: '总页数' }]
+
+const TEXT_ALIGNS = [
+  { value: 'left', label: '左对齐', icon: IconTextLeft },
+  { value: 'center', label: '居中', icon: IconTextCenter },
+  { value: 'right', label: '右对齐', icon: IconTextRight },
+]
+/** 元素在凭证格内的六种对齐，一排图标按钮（原来是六个文字按钮折成两行）。 */
+const BOX_ALIGNS = [
+  { key: 'l', h: 'left', label: '靠左', icon: IconAlignLeft },
+  { key: 'hc', h: 'center', label: '水平居中', icon: IconAlignHCenter },
+  { key: 'r', h: 'right', label: '靠右', icon: IconAlignRight },
+  { key: 't', v: 'top', label: '靠上', icon: IconAlignTop, gap: true },
+  { key: 'vm', v: 'middle', label: '垂直居中', icon: IconAlignVMiddle },
+  { key: 'b', v: 'bottom', label: '靠下', icon: IconAlignBottom },
+]
+const GEOM = [
+  { key: 'x', label: '距左' }, { key: 'y', label: '距上' },
+  { key: 'w', label: '宽' }, { key: 'h', label: '高' },
+]
+
 const PALETTE = [
   { key: 'text', label: '文本', icon: Document },
   { key: 'table', label: '表格', icon: Tickets },
@@ -721,6 +811,7 @@ const PALETTE = [
   { key: 'rectangle', label: '矩形', icon: Crop },
 ]
 const TYPE_CN = { text: '文本', table: '表格', line: '线条', rectangle: '矩形' }
+const TYPE_ICON = { text: Document, table: Tickets, line: Minus, rectangle: Crop }
 /**
  * 文本控件能绑的字段 —— **与后端 `template.py::ELEMENT_BINDS` 是同一份**。
  *
@@ -760,9 +851,8 @@ const fontOptions = computed(() => {
  *  不一致的话这里算出的行高和打印出来的对不上。 */
 const HEAD_PCT = 14
 
-const openFieldGroup = ref(['凭证分录'])
-/** 账簿版式那节里的「占位符」折叠，默认收起。 */
-const openPhGroup = ref([])
+const root = ref(null)
+const propsSec = ref(null)
 /** 只读态：所有写控件禁用，但仍照常显示 —— 用户得看得见自己这份版式长什么样 */
 const ro = computed(() => !props.canWrite)
 
@@ -856,6 +946,33 @@ function normalizeWidths() {
   cols.forEach((c) => { c.width = round((Number(c.width) || 0) / total * 100) })
 }
 
+// ------------------------------------------------------------------ 页边距
+/**
+ * 「四边一致」：打开时改任意一边，四边一起变。
+ * 不存进模板 —— 它只是一种输入方式；载入模板时按「四边是否本来就一样」决定初始状态。
+ */
+const marginLinked = ref(false)
+watch(() => props.tpl, (t) => { marginLinked.value = marginsEqual(t?.margins) }, { immediate: true })
+
+function setMargin(side, v) {
+  if (!props.tpl.margins) props.tpl.margins = {}
+  if (applyMargin(props.tpl.margins, side, v, marginLinked.value)) commit()
+}
+/** 打开联动时以「上边」为准把四边拉齐 —— 按钮按下去纸上立刻看得见效果。 */
+function toggleMarginLink() {
+  marginLinked.value = !marginLinked.value
+  if (marginLinked.value) setMargin('top', props.tpl.margins?.top ?? 10)
+}
+/** 中间那张小纸：内容区按真实比例缩进，边距改大改小一眼看得出。 */
+const marginPreviewStyle = computed(() => {
+  const land = props.tpl.orientation === 'landscape'
+  const w = land ? 297 : 210
+  const h = land ? 210 : 297
+  const m = props.tpl.margins || {}
+  const pct = (v, d) => Math.min(45, (Number(v) || 0) / d * 100) + '%'
+  return { left: pct(m.left, w), right: pct(m.right, w), top: pct(m.top, h), bottom: pct(m.bottom, h) }
+})
+
 function setSlots(n) {
   // 改「一页几张」要同时落到 voucher.slots_per_page —— 渲染层只读这一个字段
   // （slotMm 的毫米换算也跟着它走），写到别处等于改了没改。
@@ -879,9 +996,47 @@ function moveColumn(i, d) {
   ;[arr[i], arr[j]] = [arr[j], arr[i]]
   commit()
 }
+/** 新列默认取一个还没用上的字段，表头跟着填中文名 —— 不再是一列「summary / 新列」。 */
 function addColumn() {
-  props.tpl.columns.push({ key: 'summary', label: '新列', width: 10, align: 'left', indent: 0 })
+  const used = new Set((props.tpl.columns || []).map((c) => c.key))
+  const key = columnKeys.value.find((k) => !used.has(k)) || columnKeys.value[0] || 'summary'
+  props.tpl.columns.push({ key, label: keyLabel(key), width: 10, align: 'left', indent: 0 })
+  focusCol.value = props.tpl.columns.length - 1
   commit()
+}
+/** 换字段：表头还是默认名就跟着换（规则见 utils/printInspector.js::labelAfterKeyChange）。 */
+function setColumnKey(row, key) {
+  row.label = labelAfterKeyChange(row.label, row.key, key, keyLabel)
+  row.key = key
+  commit()
+}
+/** 改一列的宽度：填多少就是多少，其余列按比例让出（utils/printInspector.js::redistributeWidths）。 */
+function setColumnWidth(i, v) {
+  if (redistributeWidths(props.tpl.columns, i, v)) commit()
+}
+/** 列卡片的焦点：横条上点一段 → 滚到那张卡片，并高亮横条上对应的那一段。 */
+const focusCol = ref(-1)
+const colRefs = []
+function focusColumn(i) {
+  focusCol.value = i
+  nextTick(() => {
+    const card = colRefs[i]
+    scrollIntoInspector(card)
+    card?.querySelector('input')?.focus({ preventScroll: true })
+  })
+}
+
+/**
+ * 只滚动检查器自己。scrollIntoView 会把外层隐藏溢出的区域也滚走，连纸面都偏移
+ * （PrintTemplate.vue::focusHotspot 吃过这个亏）。已经整块看得见时不动。
+ */
+function scrollIntoInspector(el) {
+  const box = root.value
+  if (!el || !box) return
+  const t = el.getBoundingClientRect()
+  const v = box.getBoundingClientRect()
+  if (t.top >= v.top && t.top + Math.min(t.height, 160) <= v.bottom) return
+  box.scrollTo({ top: box.scrollTop + t.top - v.top - 8, behavior: 'smooth' })
 }
 function removeColumn(i) {
   if (props.tpl.columns.length <= 1) return   // 至少留一列，否则模板是非法的
@@ -944,16 +1099,36 @@ const totalLabel = computed({
   set: (v) => { if (cur.value) { cur.value.total_label = String(v ?? ''); commit() } },
 })
 
-/** 坐标和尺寸互为约束：改了 x 就不能超出右边界。两个一起夹，不去记是哪一项被改的。 */
+/**
+ * 坐标和尺寸互为约束：改了 x 就不能超出右边界。两个一起夹，不去记是哪一项被改的。
+ * 精度保留到 0.01%：属性区按毫米输入，0.1% 的步长在 A4 宽度上是 0.2mm，
+ * 填 12.0mm 回车变 11.8mm 会让人以为输入框不听话。
+ */
+function clampGeom(n, lo, hi) { return Math.round(Math.max(lo, Math.min(hi, Number(n) || 0)) * 100) / 100 }
 function commitGeom() {
   const el = cur.value
   if (!el) return
-  el.x = clamp(el.x, 0, 100 - (Number(el.w) || 0))
-  el.y = clamp(el.y, 0, 100 - (Number(el.h) || 0))
-  el.w = clamp(el.w, 1, 100 - el.x)
-  el.h = clamp(el.h, 1, 100 - el.y)
+  el.x = clampGeom(el.x, 0, 100 - (Number(el.w) || 0))
+  el.y = clampGeom(el.y, 0, 100 - (Number(el.h) || 0))
+  el.w = clampGeom(el.w, 1, 100 - el.x)
+  el.h = clampGeom(el.h, 1, 100 - el.y)
   commit()
 }
+/** x / w 按凭证格的宽换算，y / h 按高换算（slotMm 与画布、后端是同一套槽位尺寸）。 */
+function geomDim(key) { return key === 'x' || key === 'w' ? slotMm.value.w : slotMm.value.h }
+function geomMm(key) { return cur.value ? pctToMm(cur.value[key], geomDim(key)) : 0 }
+function setGeomMm(key, v) {
+  const pct = mmToPct(v, geomDim(key))
+  if (!cur.value || pct === null) return
+  cur.value[key] = pct
+  commitGeom()
+}
+
+/** 在纸上点了一个控件 → 属性区若在屏幕外，把它滚进来。 */
+watch(() => props.selectedId, (id) => {
+  if (!id || props.activeTab !== 'elements') return
+  nextTick(() => scrollIntoInspector(propsSec.value))
+})
 function alignH(pos) {
   if (!cur.value) return
   cur.value.x = pos === 'left' ? 0 : pos === 'right' ? 100 - cur.value.w : (100 - cur.value.w) / 2
@@ -1097,12 +1272,12 @@ function setRows(v) {
 }
 
 .f { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 10px; }
-/* ── 方向：整行分段控件 ──────────────────────────────────────
+/* ── 分段按钮（方向 / 每页张数 / 对齐 / 线型）──────────────────
    两个 46px 的小块缩在左边缘、右边空一大片，本身就像没画完。
    更要紧的是 Element 默认边框 #dcdfe6 太浅，紧贴白底时左边那截线几乎看不见，
-   读起来就是「框线显示不全」。这里换成一个看得见外框的轨道：两格等分填满整行，
+   读起来就是「框线显示不全」。这里换成一个看得见外框的轨道：各格等分填满，
    左边那道线由轨道自身的边框画出来，不再依赖那一格自己的 1px 边框。 */
-.orient {
+.seg {
   display: flex !important;
   width: 100%;
   gap: 2px;
@@ -1111,28 +1286,61 @@ function setRows(v) {
   border: 1px solid #d3d9e2;
   border-radius: 7px;
 }
-.orient :deep(.el-radio-button) { flex: 1 1 0; min-width: 0; }
-.orient :deep(.el-radio-button__inner) {
+.seg :deep(.el-radio-button) { flex: 1 1 0; min-width: 0; }
+.seg :deep(.el-radio-button__inner) {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
   width: 100%;
+  padding: 5px 6px;
   border: 0 !important;
   border-radius: 5px !important;
   box-shadow: none !important;
   background: transparent;
   transition: background .15s, color .15s;
 }
-.orient :deep(.el-radio-button.is-active .el-radio-button__inner) {
+.seg :deep(.el-radio-button.is-active .el-radio-button__inner) {
   background: #fff;
   color: var(--cwq-chrome-active, #2563eb);
-  box-shadow: 0 1px 2px rgba(15, 23, 42, .10);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, .10) !important;
 }
-.orient :deep(.el-radio-button.is-disabled .el-radio-button__inner) { color: var(--cwq-muted); }
+.seg :deep(.el-radio-button.is-disabled .el-radio-button__inner) { color: var(--cwq-muted); }
+.seg :deep(.el-icon) { font-size: 14px; }
+/* 只放图标的分段（对齐）：不撑满整行，三格紧凑地靠右 */
+.seg.seg-icon { width: auto; }
+.seg.seg-icon :deep(.el-radio-button) { flex: 0 0 auto; }
+.seg.seg-icon :deep(.el-radio-button__inner) { width: 30px; padding: 4px 0; }
 
 .f1 { display: grid; gap: 8px; }
 .fl { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+/* 一行一项：标签在左、控件在右。开关、小数字、图标分段都用这个 —— 一项只占一行。 */
+.row { display: flex; align-items: center; justify-content: space-between; gap: 10px; min-height: 26px; min-width: 0; }
+.row > .lb { flex: 1 1 auto; min-width: 0; font-size: 12.5px; color: var(--cwq-text); }
+.row > .ctl { flex: 0 0 132px; width: 132px; }
+.row > .ctl.num { flex-basis: 104px; width: 104px; }
+.row > .lb-v { text-align: right; }
+.spacer { flex: 1; }
+.unit { font-weight: 400; font-size: 11px; color: var(--cwq-muted); letter-spacing: 0; }
+/* 小组：一节里再按纸上的位置分几组（账簿版式的页眉 / 页脚 / 行，元素的位置与尺寸） */
+.grp { margin-top: 12px; }
+.grp:first-of-type { margin-top: 0; }
+.grp-t {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  margin: 0 0 7px;
+  padding-bottom: 4px;
+  border-bottom: 1px dashed var(--cwq-border, #e4e7ed);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--cwq-text);
+}
 .lb { font-size: 12px; color: var(--cwq-muted); }
 /* 带 hover 说明的标签：给个「这里有解释」的光标，键盘也能 Tab 到（tabindex=0）。
    没有这个提示，就只能靠人正好把鼠标停在字上才看得见说明。 */
 .lb[tabindex], .lb-v[tabindex] { cursor: help; }
+.help { text-decoration: underline dotted var(--cwq-muted); text-underline-offset: 3px; }
 /* 纸型只有一个值，按可编辑控件的尺寸摆出来，标签和控件左边缘才对得齐。 */
 .lb-v { font-size: 13px; line-height: 24px; color: var(--cwq-text); }
 .w-full { width: 100%; }
@@ -1144,7 +1352,72 @@ function setRows(v) {
   color: var(--cwq-muted);
   overflow-wrap: anywhere;     /* {page} 这种长占位符不换行会横向撑破左栏 */
 }
-.tip b.ex { color: var(--cwq-primary); }
+/* 分页编号的活例子：一眼看出格式串印出来是什么样 */
+.example {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--cwq-chrome-2, #f7f8fa);
+  font-size: 12px;
+}
+.ex-k { color: var(--cwq-muted); }
+.ex-v { font-size: 14px; color: var(--cwq-primary); letter-spacing: .3px; }
+
+/* ── 页边距：四个框围着一张小纸 ── */
+.link-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 22px;
+  padding: 0 7px;
+  border: 1px solid var(--cwq-border, #dcdfe6);
+  border-radius: 11px;
+  background: #fff;
+  font-size: 11.5px;
+  font-weight: 400;
+  color: var(--cwq-muted);
+  cursor: pointer;
+  letter-spacing: 0;
+}
+.link-btn.on { border-color: var(--cwq-primary); color: var(--cwq-primary); background: #f0f5ff; }
+.link-btn:disabled { opacity: .5; cursor: not-allowed; }
+.mbox {
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
+  grid-template-areas: ". top ." "left paper right" ". bottom .";
+  align-items: center;
+  justify-items: center;
+  gap: 6px 8px;
+}
+.mb-in { display: flex; align-items: center; gap: 4px; }
+.mb-in :deep(.el-input-number) { width: 58px; }
+.mb-in :deep(.el-input__inner) { text-align: center !important; }
+.mb-lb { font-size: 11px; color: var(--cwq-muted); }
+.mb-top { grid-area: top; }
+.mb-bottom { grid-area: bottom; }
+.mb-left { grid-area: left; justify-self: end; flex-direction: row-reverse; }
+.mb-right { grid-area: right; justify-self: start; }
+.mb-paper {
+  grid-area: paper;
+  position: relative;
+  width: 46px;
+  height: 64px;
+  border: 1px solid #c9d1dc;
+  border-radius: 2px;
+  background: #fff;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, .08);
+  transition: width .2s, height .2s;
+}
+.mb-paper.land { width: 64px; height: 46px; }
+.mb-content {
+  position: absolute;
+  border: 1px dashed var(--cwq-primary, #409eff);
+  background: rgba(64, 158, 255, .08);
+  transition: all .2s;
+}
 .tip code {
   padding: 0 3px;
   border-radius: 3px;
@@ -1173,8 +1446,49 @@ function setRows(v) {
 .pal-btn:hover:not(:disabled) { border-color: var(--cwq-primary); color: var(--cwq-primary); background: #f5f8ff; }
 .pal-btn:disabled { opacity: .5; cursor: not-allowed; }
 
+/* 「编辑表格列」直达按钮 */
+.goto {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  margin-top: 10px;
+  padding: 7px 10px;
+  border: 1px solid var(--cwq-border);
+  border-radius: 6px;
+  background: #fff;
+  font-size: 12.5px;
+  color: var(--cwq-text);
+  cursor: pointer;
+}
+.goto:hover { border-color: var(--cwq-primary); color: var(--cwq-primary); }
+
+/* 位置与尺寸：四个毫米框一排两个，下面一条对齐图标 */
+.geo { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 10px; }
+.geo-in { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.geo-k { flex: 0 0 28px; font-size: 12px; color: var(--cwq-muted); }
+.geo-in :deep(.el-input-number) { flex: 1; min-width: 0; }
+.align-bar { display: flex; gap: 2px; margin-top: 8px; padding: 2px; border: 1px solid #d3d9e2; border-radius: 7px; background: #f2f4f7; }
+.ab {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 26px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--cwq-text);
+  font-size: 15px;
+  cursor: pointer;
+}
+.ab.gap { margin-left: 6px; position: relative; }
+.ab.gap::before { content: ''; position: absolute; left: -4px; top: 5px; bottom: 5px; width: 1px; background: #d3d9e2; }
+.ab:hover:not(:disabled) { background: #fff; color: var(--cwq-primary); box-shadow: 0 1px 2px rgba(15, 23, 42, .10); }
+.ab:disabled { opacity: .45; cursor: not-allowed; }
+
 /* 元素列表 */
-.elist { margin: 0; padding: 0; list-style: none; border: 1px solid var(--cwq-border); border-radius: 6px; overflow: hidden; }
+.elist { max-height: 228px; margin: 0; padding: 0; list-style: none; border: 1px solid var(--cwq-border); border-radius: 6px; overflow: auto; }
 .elist li {
   display: flex;
   align-items: center;
@@ -1191,27 +1505,84 @@ function setRows(v) {
 /* 隐藏掉的元素：名字划掉，一眼看出「这块版式上有，但它不印」 */
 .elist li.off .ename { color: var(--cwq-muted); text-decoration: line-through; }
 .ename { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.etype { flex: 0 0 auto; color: var(--cwq-muted); font-size: 13px; }
+.elist li.on .etype { color: var(--cwq-primary); }
+/* 操作按钮平时收起，鼠标移上去或选中时才出现 —— 六行 × 四个图标常驻，列表就是一片图标。
+   隐藏掉的元素那只「闭眼」常驻，一眼看得出哪些不印。 */
 .eops { display: flex; flex: 0 0 auto; align-items: center; }
-.eops :deep(.el-button) { margin-left: 0; padding: 2px 4px; }
+.eops :deep(.el-button) { margin-left: 0; padding: 2px 4px; opacity: 0; transition: opacity .12s; }
+.eops :deep(.el-button.keep),
+.elist li:hover .eops :deep(.el-button),
+.elist li.on .eops :deep(.el-button),
+.elist li:focus-within .eops :deep(.el-button) { opacity: 1; }
+@media (hover: none) { .eops :deep(.el-button) { opacity: 1; } }
+.cur-name { color: var(--cwq-text); font-weight: 600; letter-spacing: 0; }
 
-/* 列页：表格自带横向滚动，这里只把它压紧一点 */
-.cols { width: 100%; }
-.cols :deep(.el-button) { margin-left: 0; }
-.add-col { width: 100%; margin: 8px 0 16px; }
-.gt { flex: 1; font-weight: 500; }
-.fdoc {
-  display: grid;
-  grid-template-columns: minmax(0, auto) minmax(0, 1fr);
-  gap: 4px 8px;
-  margin: 4px 0 8px;
+/* ── 列页 ── */
+.wbar {
+  display: flex;
+  gap: 2px;
+  height: 26px;
+  margin-bottom: 10px;
+  padding: 2px;
+  border: 1px solid #d3d9e2;
+  border-radius: 6px;
+  background: #f2f4f7;
 }
-.fdoc dt, .fdoc dd { margin: 0; min-width: 0; }
-.fdoc code {
-  padding: 1px 5px;
+.wseg {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  padding: 0 3px;
   border-radius: 4px;
-  background: var(--cwq-chrome-2, #f7f8fa);
+  background: #fff;
   font-size: 11px;
-  overflow-wrap: anywhere;
+  line-height: 20px;
+  text-align: center;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--cwq-muted);
+  cursor: pointer;
+  box-shadow: 0 1px 1px rgba(15, 23, 42, .06);
 }
-.fdoc dd { font-size: 12px; color: var(--cwq-muted); }
+.wseg.on { background: var(--cwq-primary, #409eff); color: #fff; }
+.clist { display: flex; flex-direction: column; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.ccard {
+  padding: 8px 8px 9px;
+  border: 1px solid var(--cwq-border);
+  border-radius: 8px;
+  background: #fff;
+  transition: border-color .15s, box-shadow .15s;
+}
+.ccard.on { border-color: var(--cwq-primary); box-shadow: 0 0 0 2px rgba(64, 158, 255, .12); }
+.cc-head { display: flex; align-items: center; gap: 6px; }
+.cc-no {
+  flex: 0 0 18px;
+  height: 18px;
+  border-radius: 9px;
+  background: var(--cwq-chrome-2, #f2f4f7);
+  font-size: 11px;
+  line-height: 18px;
+  text-align: center;
+  color: var(--cwq-muted);
+}
+.cc-label { flex: 1; min-width: 0; }
+.cc-ops { display: flex; flex: 0 0 auto; }
+.cc-ops :deep(.el-button) { margin-left: 0; padding: 2px 3px; }
+.cc-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 64px;
+  grid-template-areas: "key w" "a a";
+  gap: 6px 8px;
+  margin-top: 7px;
+  padding-left: 24px;
+}
+.cc-f { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.cc-f .lb { font-size: 11px; }
+.cc-key { grid-area: key; }
+.cc-w { grid-area: w; }
+.cc-a { grid-area: a; flex-direction: row; align-items: center; justify-content: space-between; }
+.cc-w :deep(.el-input-number) { width: 100%; }
+.opt-key { float: right; margin-left: 12px; font-size: 11px; color: var(--cwq-muted); }
+.add-col { width: 100%; margin: 10px 0 6px; }
 </style>

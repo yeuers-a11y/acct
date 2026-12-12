@@ -70,7 +70,7 @@ t('不显示页码时，页码格式跟着置灰', () => {
 console.log('== 重复表头：只给会跨页的长表格 ==')
 
 t('「重复表头」只在 isTableScope 出现', () => {
-  assert.match(CODE, /v-if="isTableScope" class="fl">\s*<span class="lb">重复表头/)
+  assert.match(CODE, /v-if="isTableScope" class="(?:fl|row)">\s*<span class="lb">重复表头/)
 })
 
 console.log('== 报表：主标题与列由后端说话 ==')
@@ -98,9 +98,12 @@ t('列字段按范围给，且报表没有可选键', () => {
   assert.doesNotMatch(CODE, /'value0'/)
 })
 
-t('可用字段按范围过滤', () => {
-  assert.match(CODE, /fieldGroups = computed\(\(\) => FIELD_DOC\.filter/)
-  assert.match(CODE, /v-for="g in fieldGroups"/)
+t('列字段下拉显示中文名（不再靠底部的「可用字段」对照表）', () => {
+  // 原来下拉里只有 line_no / summary 这样的键名，得对着页签底部的对照表才知道是什么。
+  // 现在中文名直接进下拉，对照表随之去掉；中文名仍出自 FIELD_DOC 这一份。
+  assert.match(CODE, /for \(const g of FIELD_DOC\)/)
+  assert.match(CODE, /v-for="k in columnKeys"[^>]*:label="keyLabel\(k\)"/)
+  assert.doesNotMatch(CODE, /v-for="g in fieldGroups"/)
 })
 
 console.log('== 元素属性区：同一个动作只留一处 ==')
@@ -215,17 +218,20 @@ t('锁定字体的说明挂在 hover 上', () => {
   assert.match(CODE, /<el-tooltip[^>]*content="锁定后所有设备都用同一份字体/)
 })
 
-t('账簿占位符清单收进折叠，内容一个字没少', () => {
-  // 原来那三行灰字是常驻的，收进 el-collapse：默认收起，要查语法的人点开看得到。
-  const collapseAt = CODE.indexOf('<el-collapse v-model="openPhGroup">')
-  assert.ok(collapseAt > 0, '占位符清单没收进折叠')
-  const phAt = CODE.indexOf('占位符：')
-  assert.ok(phAt > collapseAt, '占位符清单不在折叠里')
-  // 占位符本身还在（页眉页脚里 {print_date} 的唯一参照）
-  for (const ph of ['{company}', '{preparer}', '{print_date}', '{subject}',
-                    '{subject_code}', '{page}', '{pages}']) {
-    assert.ok(CODE.includes(ph), `占位符 ${ph} 不见了`)
+t('账簿占位符改成可点的标签，清单一个没少', () => {
+  // 原来是一段收在折叠里的灰字清单；现在每个格式输入框聚焦时下面出一排中文标签，
+  // 点一下插入。占位符本身还在（页眉页脚里 {print_date} 的唯一参照）。
+  for (const ph of ['company', 'preparer', 'print_date', 'subject', 'subject_code', 'page', 'pages']) {
+    assert.match(CODE, new RegExp(`key: '${ph}'`), `占位符 ${ph} 不见了`)
   }
+  for (const f of ['page_label', 'footer_left', 'footer_center', 'footer_right', 'subject_caption', 'book_label']) {
+    assert.match(CODE, new RegExp(`<TokenInput v-model="lb\\.${f}"`), `${f} 没有占位符标签`)
+  }
+  // {page}/{pages} 只在「页号格式」里替换（template.py 只对 page_label 做 .replace("{page}")），
+  // 别的字段不给页码标签，免得插进去印不出来。
+  assert.match(CODE, /<TokenInput v-model="lb\.page_label" :tokens="LEDGER_PAGE_TOKENS"/)
+  const ledger = CODE.match(/const LEDGER_TOKENS = \[([\s\S]*?)\]/)[1]
+  assert.doesNotMatch(ledger, /key: 'page'/)
 })
 
 console.log('== 两个「方向」不再同名 ==')
