@@ -12,6 +12,51 @@
 
 ---
 
+## 2026-12-11 · 仓库（一页两张凭证：第二张也带完整页边距）`d028015`
+
+**这趟没动生产机。** 只改了仓库里的打印版式（后端一处 CSS + 前端两处槽位换算），
+线上跑的那一版（`1d5460ab3798`）一字未动 —— 要等下次发布才生效。
+
+起因是用户在打印模板预览上批注：一张 A4 上两张凭证，第一张受页边距设置的效果，
+第二张却没受，沿中间裁开第二张的标题离纸边很近。根因是页边距只落在整张纸的两头，
+两格之间写死 3mm 缝，第二张上方离中线只剩 1.5mm。
+
+### 上了什么
+
+| 位置 | 改动 |
+| --- | --- |
+| `backend/app/printing/template.py` | `.voucher-sheet` 的 gap 从 3mm 改成两侧页边距之和（纵向上 + 下、横向左 + 右）；新增 `voucher_slot_gap_mm()` |
+| `frontend/src/utils/paper.js` | 新增 `slotGapMm()`，与后端同一算法 |
+| `frontend/src/components/print/PrintStage.vue` | 槽位矩形改用 `slotGapMm()` |
+| `frontend/src/components/print/TemplateInspector.vue` | 毫米换算（slotMm）改用 `slotGapMm()`，去掉 `SLOT_GAP = 3` |
+| `backend/tests/test_print_template.py` | 新增纵向 / 横向两条：gap = 边距之和、第二格起点 = 半张纸 + 上边距 |
+| `frontend/tests/print_paper.test.mjs` | 新增 `slotGapMm` 行为与「不再写死 3mm」 |
+
+数据库一行没动；模板存储格式不变。
+
+### 闸门
+
+| 闸门 | 结果 | 说明 |
+| --- | --- | --- |
+| 后端 pytest 全量（`-n 2`，`PLUGIN_ENABLED=false MCP_REPORT_WRITES_ENABLED=false`） | **5174 passed / 26 skipped / 0 failed** | 本地 PostgreSQL |
+| 前端 `node --test tests/*.test.mjs` | **355 passed / 0 failed** | 在只含本提交的暂存区快照上跑 |
+| 前端 `npm run check` | **通过** | |
+| `python3 tools/check-forbidden.py` | **通过** | |
+| `python3 tools/check-doc-orphans.py` | **通过** | |
+| 本地预览实测 | **通过** | 上下边距 10mm：第一格 10.0–138.5mm、第二格 158.5–287.0mm，两张标题 13.9 / 162.3mm（裁开后到纸边距离一致）；设计器画布槽位与之对齐 |
+| 真打印一张裁开比对 | **没做** | 只在浏览器预览里量了坐标 |
+| 在生产页面上看一遍 | **没做** | 这趟没发布 |
+
+### 已知问题 / 待办
+
+1. **没发布** —— 生产上仍是旧版式。
+2. **凭证内容会纵向略收紧**：格子比原来矮 (上 + 下 − 3) / 2 mm（上下 10mm 时约 8.5mm），
+   元素坐标是格内百分比，所以已有模板打出来整体略扁。用户调过的凭证模板
+   发布后最好打一张看看行高、合计行是否还合适。
+3. **横向两格**同样按左右边距之和留缝，只用用例验证过，没有在预览里实测横向模板。
+
+---
+
 ## 2026-12-10 · 生产（明细账页「僵尸实例」的修复上线）`1d5460ab3798`
 
 **上了生产。** 线上跑的那一版从 `6f440209d88b` 换成了 `1d5460ab3798`
