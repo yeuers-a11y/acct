@@ -12,6 +12,78 @@
 
 ---
 
+## 2026-12-11 · 生产机 43.138.178.174（打印模板检查器重排 + 一页两张凭证的页边距）`1b059ad`
+
+**上的是什么**：宿主整包，HEAD `1b059ad56f36`（线上被替换的那一版是 `1d5460ab3798`）。
+12 个文件、+1455/−362：后端 `printing/template.py`（一页两张凭证时的页边距换算），
+前端 `TemplateInspector.vue`（检查器整体重排）、`TokenInput.vue`、`printIcons.js`、
+`utils/printInspector.js`、`utils/paper.js`、`PrintStage.vue`，以及两侧测试。
+**`deploy/` 逐字未变**。入口 `index-1K8BZlum.js`。
+
+自上次上线（`1d5460ab3798`）以来仓库里攒了两趟功能提交，这一趟一起发上去：
+`d028015`（一页两张凭证时第二张也带完整页边距）与 `bc38aba`
+（打印模板检查器重排，编辑版式更顺手）。
+
+### 闸门
+
+| 闸门 | 结果 | 说明 |
+| --- | --- | --- |
+| 后端全量 pytest | **5174 passed / 26 skipped** | `-o addopts="" -n 2 -p no:randomly`，带 `PLUGIN_ENABLED=false MCP_REPORT_WRITES_ENABLED=false`；374.82 秒 |
+| 前端 `node --test tests/*.test.mjs` | **356 passed / 0 failed** | 含 `print_inspector_ux` 新增 22 条 |
+| 前端 `VITE_BASE=https://cdn.xins.live/ pnpm run build` | **通过** | vite 构建 + brotli 预压缩 177 个文件，2674 KB → 783 KB |
+| 文档四闸（regroup / toc / refs / refs 反测） | **通过** | 465 个标题、44 条目录链接断链 0；段号契约成立 |
+| `tools/check-release-log.py` / `check-doc-orphans.py` | **通过** | 23 份文档都有引用 |
+| `bash deploy/tests/test_deploy.sh` | **365 passed / 0 failed** | 发布脚本沙箱演练 |
+| `docker build -t cwq-api:ci backend` + 镜像内断言 | **通过** | 镜像里有 `alembic.ini` / `migrations/`，`alembic heads` = `0079_bank_statement_rule_account`，非 root 运行、`/app/data` 可写、`scripts/start_server.py` 入口与卷都在 —— **这一轮历史上常因离线跑不了，这次跑通了** |
+| `tools/check-artifact-clean.py` | **通过**（后端 461 / deploy 52 / 前端 389 个成员） | 没有 AppleDouble / `.DS_Store` / 编译缓存 |
+| `sha256sum --check` | 本地 3 个 OK；目标机再校验 3 个 OK | |
+| **GitHub Actions** | **没跑** | 产物在本地出，CI 只做备份存档 |
+
+### 投放与发布
+
+产物本地出（`dist-artifacts/release-1b059ad56f36/`，`COPYFILE_DISABLE=1`），
+五个文件投放 `/root/cwq-release-1b059ad56f36/artifact/`，发布脚本从产物里取
+（`tar -xzf cwq-deploy-1b059ad56f36.tar.gz -C /root/cwq-release-1b059ad56f36/`）。
+四个参数一次给全（`APP_DIR` / `BACKUP_DIR` / `ARTIFACT_DIR` /
+`CWQ_DEPLOY_ALLOW_NONSTANDARD_APP_DIR=1`），`setsid` 脱离 SSH 会话。
+
+| 时刻（生产机 CST） | 事件 |
+| --- | --- |
+| 14:25:35 | 目标机复核三个归档 OK；`schema 版本：0079_bank_statement_rule_account (head)`（与迁移前相同 ⇒ 迁移是空操作，库没动）；启动预检通过；socket 判定四项全过 |
+| 14:25:39 | 代码切到 `1b059ad56f36`；静态资源按哈希增量上传 OSS（180 个文件，上传 104 个，跳过 76 个已存在的）；边缘缓存带 Origin 重填，180 个带 ACAO、0 个异常 |
+| 14:25:58 | 前端 `dist -> releases/dist-1b059ad56f36-20261212-142519` |
+| 14:26:03 | `/api/health` 应答；前端在服务且版本对账通过 |
+| 14:26:06 | 7/7 发布后体检通过，**退出码 0，发布完成**（全程约 45 秒） |
+
+日志 `/root/deploy-1b059ad56f36.log`，退出码 `/root/deploy-1b059ad56f36.exit`（= **0**）。
+
+### 发布后核验（生产，只读）
+
+| 检查 | 结果 |
+| --- | --- |
+| `runtime-config.js` 的 `version` | `1b059ad56f36`（`apiBase=/api`、`assetBase=https://cdn.xins.live/`） |
+| 入口 `index-1K8BZlum.js`（CDN） | **sha256 与本地构建一致**（`eb4b3d7c…`），`200`、330,971 字节 |
+| `systemctl is-active cwq-api` / `/api/health` | `active` / `{"ok":true,"service":"cwq-accounting","env":"prod"}` |
+| `frontend/dist` 指向 | `releases/dist-1b059ad56f36-20261212-142519` |
+| 新检查器是否真的上线 | 线上 `PrintTemplate-*.js` 里能查到「四边一致」 |
+| `POST /api/mcp` | `401`（到达源站） |
+| 重启后日志 | `journalctl -p warning` 只有 `systemd-ssh-generator` 的既有噪音，无应用条目 |
+| 定时备份 | 已启用（下次 Sun 03:17），最近产物 `db-2026-12-12.sql`（88,467,084 字节，非空） |
+
+### 已知问题 / 待办
+
+1. **已打开着的浏览器窗口要刷新一次** —— 旧 chunk 会 404。
+2. **没有在生产页面上用浏览器登录点一遍新的打印模板检查器**（自动模式登录分类器挡着）。
+   替代证据是**字节一致性** —— 线上入口 chunk 与本地跑过 356 条前端用例的那份构建
+   逐字节相同。
+3. **画布上的列分隔线提示仍用原始键名**（表头为空的列在纸上拖列宽时提示
+   「拖动调整『line_no』的列宽」），属于 `VoucherCanvasLayer.vue`，本轮没动。
+4. **元素「合计文字」在基础模板上显示为空**（存的是空串），与改版前一致，没有追查。
+5. **GitHub Actions 依旧没跑** —— 产物在本地出，CI 只做备份存档；那一轮里的
+   docker 闸门这次在本机跑通了。
+
+---
+
 ## 2026-12-11 · 仓库（打印模板检查器重排）`bc38aba`
 
 **这趟没动生产机。** 只改了前端打印模板设计器的左栏检查器，
