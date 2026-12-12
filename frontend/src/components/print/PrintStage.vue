@@ -89,6 +89,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ArrowLeft, ArrowRight, FullScreen, ZoomIn, ZoomOut } from '@element-plus/icons-vue'
 import { fontsReady } from '@/utils/printFont'
+import { slotGapMm } from '@/utils/paper'
 
 const props = defineProps({
   /** 打印页的完整 HTML。 */
@@ -167,8 +168,9 @@ const contentBox = computed(() => {
 /**
  * 凭证槽位矩形，与后端 render_voucher_sheet 的 grid 完全同构：
  *   横向 → 左右两个格子；纵向 → 上下两个格子。
- * 槽位之间固定 3mm 缝（后端 .voucher-sheet 的 gap），少算这 3mm，
- * 第二张凭证的元素框就会整体偏 3mm，拖哪儿都对不上。
+ * 槽位之间的缝 = 两侧页边距之和（slotGapMm，与后端 .voucher-sheet 的 gap 同一个算法），
+ * 沿中线裁开每半张都带一套完整页边距。这里算错，第二张凭证的元素框就会整体偏移，
+ * 拖哪儿都对不上。
  *
  * **格子尺寸恒按「一页两张」算，放几张只决定返回前几个。**
  * 「每页一张」是两份里去掉一份，不是把剩下一份撑满整页：槽位一旦跟着张数
@@ -178,7 +180,7 @@ const contentBox = computed(() => {
  */
 const slotRects = computed(() => {
   const c = contentBox.value
-  const gap = mm(3)
+  const gap = mm(slotGapMm(props.margins, props.orientation))
   const cells = props.orientation === 'landscape'
     ? (() => { const w = (c.w - gap) / 2; return [0, 1].map((i) => ({ x: c.x + i * (w + gap), y: c.y, w, h: c.h })) })()
     : (() => { const h = (c.h - gap) / 2; return [0, 1].map((i) => ({ x: c.x, y: c.y + i * (h + gap), w: c.w, h })) })()

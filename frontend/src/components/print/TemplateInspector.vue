@@ -573,7 +573,7 @@
 <script setup>
 import { computed, ref, watch } from 'vue'
 import { Delete, Document, Hide, Minus, Plus, Top, Bottom, Tickets, View, Crop } from '@element-plus/icons-vue'
-import { SLOTS_OPTIONS, slotsPerPage } from '@/utils/paper'
+import { SLOTS_OPTIONS, slotGapMm, slotsPerPage } from '@/utils/paper'
 
 const props = defineProps({
   activeTab: { type: String, default: 'page' },
@@ -759,8 +759,6 @@ const fontOptions = computed(() => {
 /** 表头占表格高度的比例，与后端 VOUCHER_HEAD_PCT 保持一致；
  *  不一致的话这里算出的行高和打印出来的对不上。 */
 const HEAD_PCT = 14
-/** 两张凭证同页时中间留的缝（mm），与后端 render_voucher_sheet 一致 */
-const SLOT_GAP = 3
 
 const openFieldGroup = ref(['凭证分录'])
 /** 账簿版式那节里的「占位符」折叠，默认收起。 */
@@ -995,7 +993,8 @@ const slotMm = computed(() => {
   // **槽位尺寸与「放几张」无关。** 「每页一张」= 两张里去掉一张，不是把剩下
   // 那张拉到整页高：行高是从槽位高度反推的（rowMm），槽位一变高行高跟着变，
   // 一张凭证就被纵向抻开，而模板里一个坐标都没改过。这里恒按两张算。
-  const gap = SLOT_GAP
+  // 两格之间的缝 = 两侧页边距之和，与后端 .voucher-sheet 的 gap 同一个算法
+  const gap = slotGapMm(m, props.tpl.orientation)
   return land ? { w: (cw - gap) / 2, h: ch, gap } : { w: cw, h: (ch - gap) / 2, gap }
 })
 /**

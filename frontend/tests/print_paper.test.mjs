@@ -162,5 +162,24 @@ t('排布方向只看横竖，不看放几张', () => {
             '横排与否不该由张数决定')
 })
 
+console.log('== 一页两张：沿中线裁开，两半都带完整页边距 ==')
+
+t('两格之间的缝 = 两侧页边距之和', () => {
+  const m = { top: 12, right: 7, bottom: 9, left: 15 }
+  assert.equal(U.slotGapMm(m, 'portrait'), 21)
+  assert.equal(U.slotGapMm(m, 'landscape'), 22)
+  // 老数据里边距缺字段或不是数字时按 0 算，不能让槽位尺寸变成 NaN
+  assert.equal(U.slotGapMm({ top: 'x' }, 'portrait'), 0)
+  assert.equal(U.slotGapMm(null, 'portrait'), 0)
+})
+
+t('设计器两处都用 slotGapMm，不再写死 3mm', () => {
+  assert.ok(/slotGapMm\(props\.margins,\s*props\.orientation\)/.test(CODE.STAGE),
+            'PrintStage 的槽位缝没用 slotGapMm')
+  assert.ok(/slotGapMm\(m,\s*props\.tpl\.orientation\)/.test(CODE.INSPECTOR),
+            'TemplateInspector 的 slotMm 没用 slotGapMm')
+  assert.ok(!/mm\(3\)|SLOT_GAP/.test(CODE.STAGE + CODE.INSPECTOR), '还留着写死的 3mm 缝')
+})
+
 console.log('\n通过 ' + pass + ' / 失败 ' + fail)
 process.exit(fail ? 1 : 0)

@@ -59,6 +59,26 @@ export function slotsPerPage(tpl) {
 }
 
 /**
+ * 一页两张凭证时两格之间的缝（mm）= 两侧页边距之和：纵向是上 + 下，横向是左 + 右。
+ *
+ * 为什么不是固定小缝：页边距原先只落在整张纸的两头，两格中间只留 3mm，
+ * 沿中线裁开后第二张的标题离纸边只剩 1.5mm，第一张却有完整的上边距。
+ * 缝等于边距之和，两格就各占半张纸、各带一套页边距，裁开后两半一模一样。
+ *
+ * **与后端同一个算法**：``app/printing/template.py::voucher_slot_gap_mm``
+ * （以及 ``_page_css`` 里 ``.voucher-sheet`` 的 gap）。设计器的槽位矩形和
+ * 毫米换算都用这里，算错一处，第二张的元素框就和打出来的对不上。
+ *
+ * @param {{top?:number,right?:number,bottom?:number,left?:number}} margins 页边距（mm）
+ * @param {string} orientation ``'portrait'`` | ``'landscape'``
+ */
+export function slotGapMm(margins, orientation) {
+  const m = margins || {}
+  const n = (v) => { const x = Number(v); return Number.isFinite(x) ? x : 0 }
+  return orientation === 'landscape' ? n(m.left) + n(m.right) : n(m.top) + n(m.bottom)
+}
+
+/**
  * 正文字号的**下限**（pt）。
  *
  * 总账与明细账是拿给外部看的正式账簿，10pt 的正文在 A4 上看不清 ——

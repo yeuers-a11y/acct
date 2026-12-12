@@ -17,6 +17,7 @@ from app.printing.template import (
     to_cn_capital,
     validate_template,
     voucher_rows_per_page,
+    voucher_slot_gap_mm,
     voucher_slots_per_page,
     wrap_pages,
 )
@@ -2051,3 +2052,35 @@ def test_私有新建不挂forked_from_也不清基线的默认标记(client, db
     # 基线也没有从列表里消失（判据用错了的表现）
     rows = client.get(f"/api/books/{book.id}/print/templates", headers=plain_auth).json()
     assert base["id"] in [x["id"] for x in rows], "基线被 forked_from_id 误伤，从列表里消失了"
+
+
+def _sheet_gap_mm(doc: str) -> float:
+    m = re.search(r"\.voucher-sheet \{[^}]*gap:([0-9.]+)mm", doc)
+    assert m, "没找到 .voucher-sheet 的 gap"
+    return float(m.group(1))
+
+
+@pytest.mark.parametrize("orientation, margins, gap", [
+    ("portrait", {"top": 12, "right": 20, "bottom": 9, "left": 20}, 21.0),
+    ("landscape", {"top": 12, "right": 7, "bottom": 9, "left": 15}, 22.0),
+])
+def test_两张凭证之间的缝等于页边距之和(orientation, margins, gap):
+    """一张 A4 上两张凭证，沿中线裁开后两半都要带一套完整的页边距。
+
+    原先两格之间写死 3mm：页边距只落在整张纸的两头，第二张的标题离中线只剩
+    1.5mm。缝 = 两侧边距之和（纵向上 + 下，横向左 + 右），两格才各占半张纸。
+    """
+    tpl = validate_template("VOUCHER", {"orientation": orientation, "margins": margins,
+                                        "voucher": {"slots_per_page": 2}})
+    assert voucher_slot_gap_mm(tpl) == gap
+    doc = render_voucher_sheet(tpl, {}, [_voucher(), _voucher()], 1, 1)
+    assert _sheet_gap_mm(doc) == gap
+
+    # 第二格的起点正好是「半张纸 + 上（左）边距」：裁线就是纸的中线
+    # 两格排布的那条边：纵向是纸高，横向是纸宽 —— A4 两种情况都是 297mm
+    long_side = PAPERS["A4"]["h"]
+    lead, tail = (("left", "right") if orientation == "landscape" else ("top", "bottom"))
+    content = long_side - margins[lead] - margins[tail]
+    cell = (content - gap) / 2
+    second_start = margins[lead] + cell + gap
+    assert second_start == pytest.approx(long_side / 2 + margins[lead])

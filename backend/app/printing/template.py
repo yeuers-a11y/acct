@@ -962,6 +962,8 @@ def _page_css(tpl: dict) -> str:
             _num(raw.get("size"), default_size, *TITLE_SIZE_RANGE),
         )
 
+    slot_gap = (ml + mr) if landscape else (mt + mb)
+
     title_align, title_size = _title_like("title", 16)
     subtitle_align, subtitle_size = _title_like("subtitle", 11)
     title_bold = "700" if (tpl.get("title") or {}).get("bold", True) else "400"
@@ -1024,7 +1026,11 @@ table.grid tfoot td {{ font-weight:700; }}
    表格行高、标题字号、页脚位置全都跟着变形，而用户一个坐标都没改过。
    少放的那一格留空，纸下半截白着，这才是「去掉一张」本来的意思。 */
 .voucher-sheet-page {{ width:100%; height:calc({h}mm - {mt}mm - {mb}mm); overflow:hidden; }}
-.voucher-sheet {{ display:grid; gap:3mm; height:100%; }}
+/* 两格之间的缝 = 两侧页边距之和（纵向：下边距 + 上边距；横向：右 + 左）。
+   这样沿纸的中线裁开，每半张都带着一套完整的页边距 —— 原先写死 3mm，
+   页边距只落在整张纸的两头，第二张的标题离中线只剩 1.5mm。
+   设计器 PrintStage.vue / TemplateInspector.vue 用 utils/paper.js::slotGapMm 算同一个数。 */
+.voucher-sheet {{ display:grid; gap:{slot_gap}mm; height:100%; }}
 .voucher-sheet.flow-rows {{ grid-template-columns:minmax(0,1fr); grid-template-rows:repeat(2,minmax(0,1fr)); }}
 .voucher-sheet.flow-columns {{ grid-template-columns:repeat(2,minmax(0,1fr)); grid-template-rows:minmax(0,1fr); }}
 .voucher-slot {{ position:relative; min-width:0; min-height:0; overflow:hidden; }}
@@ -1968,6 +1974,19 @@ def voucher_slots_per_page(tpl: dict) -> int:
     except (TypeError, ValueError):
         return 2
     return 1 if n <= 1 else 2
+
+
+def voucher_slot_gap_mm(tpl: dict) -> float:
+    """一页两张凭证时两格之间的缝（mm），与 :func:`_page_css` 里的 gap 同一个算法。
+
+    缝 = 两侧页边距之和：纵向是上 + 下，横向是左 + 右。于是两格各占半张纸、
+    各自带一套页边距，沿中线裁开后两半一模一样。只留给测试和别的调用点对口径用。
+    """
+    m = tpl.get("margins", {})
+    if not isinstance(m, dict):
+        m = {}
+    keys = ("left", "right") if tpl.get("orientation") == "landscape" else ("top", "bottom")
+    return sum(_num(m.get(k), 10.0, *MARGIN_RANGE) for k in keys)
 
 
 #: 打印顺序的两种口径（``print_order`` 参数，管的是**怎么配对**）。
