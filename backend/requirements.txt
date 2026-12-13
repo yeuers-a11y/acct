@@ -47,6 +47,11 @@ openpyxl>=3.1.5
 pypdfium2>=4.30.0
 requests>=2.32.0
 
+# 安全下界：certifi 2026.7.22 内含已泄露私钥的 emSign 根证书
+# （GHSA-6q48-6c7w-9gw2）。2026.10.19 起才移除/恢复为未受影响的那几条根。
+# 它是 requests 的传递依赖，写在这里是为了下次重新生成 lock 时不会退回旧版。
+certifi>=2026.10.19
+
 # 用友等旧系统导出的 .xls 是 OLE 复合文档，openpyxl 只支持 .xlsx。
 xlrd>=2.0.2
 
@@ -122,3 +127,8 @@ python-dateutil>=2.9.0.post0
 # 新增的传递依赖（httpx2 / jsonschema / mcp-types / opentelemetry-api /
 # typing-inspection 等）随 lock 一起定版。
 mcp==2.3.0
+
+# 安全下界：opentelemetry-api 1.45.1 的 traceparent 解析存在 ReDoS
+# （GHSA-mf5v-w3w3-f6cg，修复于 1.45.2）。MCP SDK 默认启用 OTel 中间件，
+# _meta.traceparent 会进入这条解析。它是 mcp 的传递依赖，同样写死下界。
+opentelemetry-api>=1.45.2
