@@ -12,6 +12,65 @@
 
 ---
 
+## 2026-12-13 · 生产机 43.138.178.174（运行环境依赖安全升级）`8a4b5a4`
+
+**上的是什么**：宿主整包，HEAD `8a4b5a40b6fd`（线上被替换的是 `1b059ad56f36`）。
+只动运行环境依赖：`certifi 2026.7.22 → 2026.11.20`（GHSA-6q48-6c7w-9gw2）、
+`opentelemetry-api 1.45.1 → 1.46.1`（GHSA-mf5v-w3w3-f6cg）；
+`requirements.txt` 增加两条安全下界，`requirements.lock` / `requirements-dev.lock`
+同步版本与哈希，新增 `backend/tests/test_runtime_dependency_floors.py`。
+4 个文件、+61/−12，**无 schema 变更**。
+
+### 闸门
+
+| 闸门 | 结果 | 说明 |
+| --- | --- | --- |
+| 后端全量 pytest | **5174 passed / 26 skipped** | `-o addopts="" -n 2`，带 `PLUGIN_ENABLED=false MCP_REPORT_WRITES_ENABLED=false`；410.36 秒 |
+| 前端 `node --test tests/*.test.mjs` | **356 passed / 0 failed** | 退出码 0 |
+| 前端 `VITE_BASE=https://cdn.xins.live/ npm run build` | **通过** | vite 3.42 秒；brotli 预压缩 177 个文件，2674 KB → 783 KB |
+| `bash deploy/tests/test_deploy.sh` | **365 passed / 0 failed** | 发布脚本沙箱演练 |
+| `tools/check-artifact-clean.py` | **通过** | 后端 461 / deploy 52 / 前端 389 个成员，无 AppleDouble / `.DS_Store` / 编译缓存 |
+| `sha256sum --check SHA256SUMS` | 本地 3 个 OK；目标机再校验 3 个 OK | |
+| 文档四闸（regroup / toc / refs / refs 反测） | **未跑** | 本机缺 `tools/archdoc-toc/node_modules`，`archdoc-toc.mjs` 报 `ERR_MODULE_NOT_FOUND`；本次未改文档 |
+| `docker build` + 镜像内断言 | **未跑** | 本次只改运行时依赖，未重建镜像 |
+| **GitHub Actions** | **没跑** | 产物在本地出，CI 只做备份存档 |
+
+### 投放与发布
+
+产物本地出（`dist-artifacts/release-8a4b5a40b6fd/`，`COPYFILE_DISABLE=1`），
+五个文件投放 `/root/cwq-release-8a4b5a40b6fd/artifact/`，目标机复核校验和通过后，
+发布脚本从产物里取。四个参数一次给全（`APP_DIR` / `BACKUP_DIR` / `ARTIFACT_DIR` /
+`CWQ_DEPLOY_ALLOW_NONSTANDARD_APP_DIR=1`）。
+
+| 时刻（生产机 CST） | 事件 |
+| --- | --- |
+| 21:11:37 | 目标机授权标记 `43.138.178.174` ✅；三个归档校验和 OK；发布脚本与产物同版 |
+| 21:11:39 | 备份当前版本到 `.releases/20261213-211139`；按新锁文件装运行时依赖 |
+| 21:11:50 | 数据库备份完成（278668 行）；`schema 版本：0079_bank_statement_rule_account (head)`（与迁移前相同 ⇒ 迁移是空操作，库没动）；启动预检通过 |
+| 21:11:53 | socket 判定四项全过；代码切到 `8a4b5a40b6fd`；OSS 静态资源 180 个文件，上传 0 个、跳过 180 个已存在；边缘缓存 180 个带 ACAO、0 个异常 |
+| 21:12:08 | 前端 `dist -> releases/dist-8a4b5a40b6fd-20261213-211139` |
+| 21:12:13 | `/api/health` 应答；前端在服务且版本对账通过 |
+| 21:12:15 | 7/7 发布后体检通过，**退出码 0，发布完成**（全程约 38 秒） |
+
+日志 `/root/deploy-8a4b5a40b6fd.log`，退出码 `/root/deploy-8a4b5a40b6fd.exit`（= **0**）。
+
+### 发布后核验（生产，只读）
+
+| 检查 | 结果 |
+| --- | --- |
+| `systemctl is-active cwq-api` / `/api/health` | `active` / `{"ok":true,"service":"cwq-accounting","env":"prod"}` |
+| 站点首页 | HTTP `200` |
+| 生产 venv 实际版本 | `certifi 2026.11.20`、`opentelemetry-api 1.46.1` |
+| `runtime-config.js` 的 `version` | `8a4b5a40b6fd`（`apiBase=/api`、`assetBase=https://cdn.xins.live/`） |
+
+### 已知问题 / 待办
+
+- 本次只修运行环境依赖；审查中其余项（账簿 REST/打印默认口径、对账单解压体积闸、
+  两处 Excel 公式注入、共享卡导出 float、备份 SSE 等）**均未动**。
+- 文档四闸因本机缺 `tools/archdoc-toc/node_modules` 未跑；本次提交未改文档。
+
+---
+
 ## 2026-12-11 · 生产机 43.138.178.174（打印模板检查器重排 + 一页两张凭证的页边距）`1b059ad`
 
 **上的是什么**：宿主整包，HEAD `1b059ad56f36`（线上被替换的那一版是 `1d5460ab3798`）。
