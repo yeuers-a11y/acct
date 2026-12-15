@@ -12,6 +12,66 @@
 
 ---
 
+## 2026-12-15 · 生产机 43.138.178.174（UFO 报表模板兼容）`9dff21d`
+
+**上的是什么**：宿主整包，HEAD `9dff21d3075dcf9eadd6a9adbc080e78ab3ff5dd`（线上被替换的是 `8a4b5a40b6fd`）。
+2 个文件、+45/−3：`app/reports/importer.py` 兼容两类真实 UFO 模板变体 ——
+字体表声明数为 24、实际固定 12 槽；资产负债表表头写「年初数 / 期末数」且行次列无表头。
+新增两条回归用例。**无 schema 变更**，`deploy/` 逐字未变。
+
+用户提供的 4 个附件（《2025利润表》《2025资产负债表》各自的 `.rep` / `.rbk`）本地逐份解析通过：
+利润表 28 条公式、资产负债表 52 条公式，全部转换成功，不支持公式 0 条。
+
+### 闸门
+
+| 闸门 | 结果 | 说明 |
+| --- | --- | --- |
+| 后端全量 pytest | **5178 passed / 26 skipped** | `-o addopts="" -n 2 -p no:randomly`，带 `PLUGIN_ENABLED=false MCP_REPORT_WRITES_ENABLED=false`；452.09 秒 |
+| 导入专项 pytest | **32 passed / 0 failed** | `tests/test_report_template_import.py`、`tests/test_report_importer_amount_columns.py` |
+| 前端 `npm test` | **356 passed / 0 failed** | 退出码 0 |
+| 前端 `VITE_BASE=https://cdn.xins.live/ npm run build` | **通过** | vite 7.06 秒；brotli 预压缩 177 个文件，2674 KB → 783 KB |
+| 文档四闸（regroup / toc / refs / refs 反测） | **通过** | 465 个标题、44 条目录链接断链 0；段号契约成立 |
+| `tools/check-release-log.py` / `check-doc-orphans.py` | **通过** | 发布流水格式合规，23 份文档都有引用 |
+| `bash deploy/tests/test_deploy.sh` | **365 passed / 0 failed** | 发布脚本沙箱演练 |
+| `tools/check-artifact-clean.py` | **通过** | 后端 461 / deploy 52 / 前端 389 个成员，无 AppleDouble / `.DS_Store` / 编译缓存 |
+| `sha256sum --check` | 本地 3 个 OK；目标机再校验 3 个 OK | |
+| `docker build` + 镜像内断言 | **未跑** | 本次只改报表导入器，未改依赖、入口或镜像内容 |
+| **GitHub Actions** | **没跑** | 产物在本地出，CI 只做备份存档 |
+
+### 投放与发布
+
+产物本地出（`dist-artifacts/release-9dff21d3075d/`，`COPYFILE_DISABLE=1`），
+五个文件投放 `/root/cwq-release-9dff21d3075d/artifact/`，目标机复核校验和通过后，
+发布脚本从产物里取。四个参数一次给全（`APP_DIR` / `BACKUP_DIR` / `ARTIFACT_DIR` /
+`CWQ_DEPLOY_ALLOW_NONSTANDARD_APP_DIR=1`），`setsid` 脱离 SSH 会话。
+
+| 时刻（生产机 CST） | 事件 |
+| --- | --- |
+| 15:39:43 | 目标机授权标记 `43.138.178.174` ✅；三个归档校验和 OK；发布脚本与产物同版 |
+| 15:40:17 | 数据库备份完成（280400 行）；`schema 版本：0079_bank_statement_rule_account (head)`（与迁移前相同 ⇒ 迁移是空操作，库没动）；启动预检通过 |
+| 15:40:21 | 代码切到 `9dff21d3075d`；OSS 静态资源 180 个文件，上传 0 个、跳过 180 个已存在；边缘缓存 180 个带 ACAO、0 个异常 |
+| 15:40:39 | 前端 `dist -> releases/dist-9dff21d3075d-20261215-153943` |
+| 15:40:45 | `/api/health` 应答；前端在服务且版本对账通过 |
+| 15:40:47 | 7/7 发布后体检通过，**退出码 0，发布完成**（全程约 65 秒） |
+
+日志 `/root/deploy-9dff21d3075d.log`，退出码 `/root/deploy-9dff21d3075d.exit`（= **0**）。
+
+### 发布后核验（生产，只读）
+
+| 检查 | 结果 |
+| --- | --- |
+| `systemctl is-active cwq-api` / `https://acct.xins.live/api/health` | `active` / `{"ok":true,"service":"cwq-accounting","env":"prod"}` |
+| `runtime-config.js` 的 `version` | `9dff21d3075d` |
+| `frontend/dist` 指向 | `releases/dist-9dff21d3075d-20261215-153943` |
+| 线上导入器包含本次修复 | `dict.fromkeys((font_count, _FONT_SLOTS))` 已在生产代码中 |
+
+### 已知问题 / 待办
+
+- 本次只做模板解析兼容，没有替用户在生产账套里实际提交导入；需要用户在界面重新导入确认版式。
+- 文档四闸已补装 `tools/archdoc-toc` 依赖后跑通；`docker build` 与 GitHub Actions 未跑。
+
+---
+
 ## 2026-12-13 · 生产机 43.138.178.174（运行环境依赖安全升级）`8a4b5a4`
 
 **上的是什么**：宿主整包，HEAD `8a4b5a40b6fd`（线上被替换的是 `1b059ad56f36`）。
