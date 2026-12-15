@@ -256,6 +256,23 @@ def test_字体数声明小于字体表槽数时仍能定位公式(monkeypatch):
     assert parsed["rows"][0]["label"] == "主营业务收入"
 
 
+def test_字体数声明大于字体表槽数时仍能定位公式(monkeypatch):
+    """字体表固定按 12 槽预留，声明数也可能是 24，不能把 24 当表长。
+
+    真实来源：《2025利润表.rep》《2025资产负债表.rep》（两份都声明 24、表占 12）。
+    """
+    import app.reports.importer as importer
+
+    stream = _ufo_stream(_wide_income_cells(), rows=3, cols=7, font_count=24, font_slots=12)
+    monkeypatch.setattr(importer, "_stream", lambda raw: stream)
+
+    parsed = parse_ufo_report(b"fixture", "2025利润表.rep")
+
+    assert parsed["type"] == "INCOME_SHEET"
+    assert parsed["stats"]["formulas"] == 4
+    assert parsed["rows"][0]["label"] == "主营业务收入"
+
+
 # ------------------------------------------- 末行大类行：行次列走的是中文数字
 
 
@@ -710,3 +727,28 @@ def test_资产负债表金额列口径按表头认而不是按位置(monkeypatc
         ("负债和所有者权益", "STATIC"), ("行次", "LINE_NO"),
         ("年初余额", "BALANCE_OPENING"), ("期末余额", "BALANCE_CLOSING"),
     ]
+
+
+def test_资产负债表表头写年初数与期末数且没有行次时仍可导入(monkeypatch):
+    """真实模板把表头写成「年初数 / 期末数」，且行次列表头整列空着。"""
+    import app.reports.importer as importer
+
+    cells = {
+        (1, 1): ("资    产", ""), (1, 3): ("年初数", ""), (1, 4): ("期末数", ""),
+        (1, 5): ("负债和所有者权益", ""), (1, 7): ("年初数", ""), (1, 8): ("期末数", ""),
+        (2, 1): ("货币资金", ""), (2, 2): ("1", ""),
+        (2, 3): ("", 'QC("1001",全年,,,年,,)'), (2, 4): ("", 'QM("1001",月,,,年,,)'),
+        (2, 5): ("短期借款", ""), (2, 6): ("23", ""),
+        (2, 7): ("", 'QC("2001",全年,,,年,,)'), (2, 8): ("", 'QM("2001",月,,,年,,)'),
+    }
+    monkeypatch.setattr(
+        importer, "_stream", lambda raw: _ufo_stream(cells, rows=2, cols=8))
+
+    parsed = parse_ufo_report(b"fixture", "2025资产负债表.rep")
+
+    assert parsed["type"] == "BALANCE_SHEET"
+    assert [(c["kind"], c["label"]) for c in parsed["cols"][2:4]] == [
+        ("BALANCE_OPENING", "年初数"), ("BALANCE_CLOSING", "期末数")]
+    assert [(c["kind"], c["label"]) for c in parsed["cols"][6:8]] == [
+        ("BALANCE_OPENING", "年初数"), ("BALANCE_CLOSING", "期末数")]
+    assert parsed["stats"]["converted_formulas"] == 4

@@ -53,7 +53,7 @@ _AMOUNT_TEXT = re.compile(r"[+-]?\d+(?:\.\d+)?")
 # 未必写「金额」（也有「本期数」「本年累计数」）。认字眼比死认位置宽，
 # 但认不准时宁可拒收 —— 宁可人拿不到模板，也不能让人拿着对不上的报表去做账。
 _LINE_HEADER_WORDS = ("行次", "行号", "序号")
-_AMOUNT_HEADER_WORDS = ("金额", "余额", "累计", "本期", "本月", "数量", "合计")
+_AMOUNT_HEADER_WORDS = ("金额", "余额", "累计", "本期", "本月", "年初", "期末", "数量", "合计")
 
 
 class TemplateImportError(ValueError):
@@ -158,14 +158,14 @@ def _grid(data: bytes) -> tuple[list[list[dict]], str]:
         raise TemplateImportError("模板结构超出支持范围，请使用原系统导出的标准 UFO 模板")
     grid_start = 1816 + row_count * 16 + col_count * 12
     text_base = grid_start + row_count * col_count * 12
-    if text_base + font_count * 360 >= len(data):
+    if text_base + min(font_count, _FONT_SLOTS) * 360 >= len(data):
         raise TemplateImportError("模板行列或字体结构不完整")
     # **字体表按 12 槽预留，头里的字体数只表示「用了几个」。** 照「声明数 × 360」
     # 算文本区起点，声明 8 个字体的模板会少算 4 个槽（1440 字节），整块文本区
     # 往前挪，后面按 76 字节对齐的公式对象就一条也对不上 —— 报的却是「版本
     # 无法识别」，跟真正的原因毫无关系。先按声明数算（声明数就是表长的模板
     # 不能动），对不上 76 字节步长再按 12 槽算。
-    for font_slots in dict.fromkeys((font_count, max(font_count, _FONT_SLOTS))):
+    for font_slots in dict.fromkeys((font_count, _FONT_SLOTS)):
         text_start = text_base + font_slots * 360
         if text_start >= len(data):
             continue
