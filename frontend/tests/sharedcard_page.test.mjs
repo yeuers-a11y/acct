@@ -255,7 +255,6 @@ test('关联对照：按凭证号、金额（忽略千分位逗号）、摘要�
     {
       id: 1,
       active: true,
-      stale: false,
       direction: 'IN',
       amount_cents: 1428571,
       entry_amount_cents: 1428571,
@@ -276,7 +275,6 @@ test('关联对照：按凭证号、金额（忽略千分位逗号）、摘要�
     {
       id: 2,
       active: true,
-      stale: false,
       direction: 'OFFSET',
       amount_cents: 0,
       entry_amount_cents: 50000,
@@ -317,7 +315,6 @@ test('关联对照：按凭证号、金额（忽略千分位逗号）、摘要�
     {
       id: 3,
       active: true,
-      stale: false,
       direction: 'MIXED',
       amount_cents: 0,
       entry_amount_cents: 0,
@@ -441,17 +438,7 @@ test('容缺组补缺：勾选单张凭证时显示剩余缺口金额而非凭�
   }
   assert.equal(partialGroupGapSigned(overpaid), 400000)
 
-  // 场景 4：无写权限或 stale 容缺组在前端即被拦截
-  const staleGroup = { ...partialIn, stale: true }
-  const staleRes = evaluateVerdict({
-    ...baseCtx,
-    entryGroupOf: id => (id === 201 ? staleGroup : null),
-    pickedBank: [txIn8k],
-    pickedEntries: [entryIn10k],
-  })
-  assert.equal(staleRes.ok, false)
-  assert.match(staleRes.text, /来源已变化/)
-
+  // 场景 4：无写权限容缺组在前端即被拦截
   const noPermRes = evaluateVerdict({
     ...baseCtx,
     canWriteBooks: [],
@@ -637,7 +624,6 @@ test('无银行流水的账面侧容缺核对：建组校验、关联对照分�
   const ledgerOnlyPartial = {
     id: 61,
     active: true,
-    stale: false,
     direction: 'IN',
     amount_cents: 0,
     entry_amount_cents: 800000,
@@ -790,15 +776,7 @@ test('多容缺组合并：支持合并为更大容缺组、并入新凭证、�
   assert.equal(toOffset.offset, true)
   assert.equal(toOffset.diff, 0)
 
-  // 5. 含 stale 容缺组或无写权限 -> 被拦
-  const staleRes = evaluateMergeGroups({
-    groups: [{ ...g1, stale: true }, g2],
-    canWriteBooks: [1, 2],
-    bookMap,
-  })
-  assert.equal(staleRes.ok, false)
-  assert.match(staleRes.text, /来源已变化/)
-
+  // 5. 无写权限 -> 被拦
   const noPermRes = evaluateMergeGroups({
     groups: [g1, g2],
     canWriteBooks: [1],

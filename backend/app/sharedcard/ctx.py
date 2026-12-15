@@ -24,6 +24,7 @@ from __future__ import annotations
 
 from decimal import Decimal
 from typing import Any
+from uuid import uuid4
 
 from fastapi import Depends, HTTPException
 from sqlalchemy import and_, any_, delete, exists, func, insert, or_, select, tuple_, update
@@ -40,6 +41,10 @@ from app.models.sharedcard import (SharedCardAlloc, SharedCardCard,
 from app.models.system import SysUser, UserBook
 
 __all__ = ["Ctx", "ctx_dep", "TABLES", "visible_card_clause"]
+
+
+class _SkipReconRefresh(Exception):
+    """核对组在刷新期间已被撤销/合并 —— 跳过这一组，不把它写回去。"""
 
 
 def visible_card_clause(user_id: int):
@@ -624,6 +629,104 @@ class _Data:
             raise
         return [dict(row) for row in inserted]
 
+    def maintain_recon_groups(self, card_id: int, *, dissolves: list[dict],
+                              refreshes: list[dict]) -> None:
+        """随读维护核对组：解散失效组、刷新幸存组的快照与分录占用（单事务）。
+
+        这是系统按当前账簿重算的维护动作，不是用户发起的手工写操作：不要求
+        调用者对每本账都有写权限，但仍限定在用户有权读到的账套范围内。
+        被解散的组只删 ``GROUP`` 头（同时级联释放 ``CLAIM``），``HISTORY``
+        仍然留档，与手工撤销同一口径。
+        """
+        model, scope = self._table("sharedcard_recon")
+        db = self._ctx.db
+        scoped = self._scope(model, scope, None, True, write=True)
+        card_id = int(card_id)
+        try:
+            for item in dissolves:
+                db.execute(
+                    delete(model).where(
+                        model.id == int(item["header_id"]),
+                        model.book_id == int(item["header_book_id"]),
+                        model.kind == "GROUP",
+                        model.group_key == item["group_key"],
+                        model.card_id == card_id,
+                        scoped,
+                    )
+                )
+            for item in refreshes:
+                try:
+                    with db.begin_nested():
+                        header_id = db.scalar(
+                            select(model.id).where(
+                                model.id == int(item["header_id"]),
+                                model.book_id == int(item["header_book_id"]),
+                                model.kind == "GROUP",
+                                model.group_key == item["group_key"],
+                                model.card_id == card_id,
+                                scoped,
+                            ).limit(1)
+                        )
+                        if header_id is None:
+                            raise _SkipReconRefresh()
+                        result = db.execute(
+                            update(model).where(
+                                model.id == int(item["history_id"]),
+                                model.book_id == int(item["history_book_id"]),
+                                model.group_key == item["group_key"],
+                                model.kind == "HISTORY",
+                                model.card_id == card_id,
+                                scoped,
+                            ).values(payload=item["payload"])
+                        )
+                        if result.rowcount != 1:
+                            raise _SkipReconRefresh()
+                        db.execute(
+                            delete(model).where(
+                                model.card_id == card_id,
+                                model.kind == "CLAIM",
+                                model.root_id == int(item["root_id"]),
+                                model.entry_id.isnot(None),
+                                scoped,
+                            )
+                        )
+                        entry_ids = [int(eid) for eid in item.get("entry_ids") or []]
+                        if entry_ids:
+                            rows = [{
+                                "id": -int(uuid4().hex[:13], 16),
+                                "book_id": int(item["header_book_id"]),
+                                "card_id": card_id,
+                                "kind": "CLAIM",
+                                "group_key": item["group_key"],
+                                "root_id": int(item["root_id"]),
+                                "bank_row_id": None,
+                                "entry_id": eid,
+                                "payload": {},
+                            } for eid in entry_ids]
+                            db.execute(insert(model).values(rows))
+                except _SkipReconRefresh:
+                    continue
+                except DBAPIError:
+                    # 分录已被别的组占用（或并发变化）：这一组也不能再维持，
+                    # 在同一个事务里解散，组内占用随 GROUP 头级联释放。
+                    db.execute(
+                        delete(model).where(
+                            model.id == int(item["header_id"]),
+                            model.book_id == int(item["header_book_id"]),
+                            model.kind == "GROUP",
+                            model.group_key == item["group_key"],
+                            model.card_id == card_id,
+                            scoped,
+                        )
+                    )
+            if self._ctx._autocommit:
+                db.commit()
+            else:
+                db.flush()
+        except Exception:
+            db.rollback()
+            raise
+
     @staticmethod
     def _stamp_owner(record: dict, user) -> int:
         """用户作用域表的归属列 —— **宿主说了算**。
@@ -703,12 +806,20 @@ class Ctx:
             self._engine_memo[key] = eng
         return eng
 
-    def entries_for_stale_check(self, entry_ids: list[int], allowed_book_ids: set[int]) -> dict[int, dict]:
-        """单条 SQL 批量拉取核对组涉及分录的实时字段，用于 voucher_links 的 stale 校验（替代 276 条明细账 SQL）。"""
+    def entries_for_recon(self, entry_ids: list[int], allowed_book_ids: set[int],
+                          voucher_ids: list[int] | None = None) -> dict[int, dict]:
+        """单条 SQL 批量拉取核对组涉及分录的实时字段。
+
+        改凭证会删掉旧分录、重新插入新分录（旧分录 id 随之消失），所以除了
+        快照里记下的分录 id，还要按这些分录所属的凭证把**当前分录**一并读回来：
+        核对组据此判断「差额变没变」，没变就把快照迁到新分录上。
+        """
         from app.models.accounting import Entry, Subject, Voucher
         from app.models.book import Period
 
-        if not entry_ids or not allowed_book_ids:
+        entry_ids = [int(eid) for eid in (entry_ids or [])]
+        voucher_ids = [int(vid) for vid in (voucher_ids or []) if vid is not None]
+        if (not entry_ids and not voucher_ids) or not allowed_book_ids:
             return {}
         authorized_books: set[int] = set()
         for bid in allowed_book_ids:
@@ -719,11 +830,17 @@ class Ctx:
                 continue
         if not authorized_books:
             return {}
+        conditions = []
+        if entry_ids:
+            conditions.append(Entry.id == any_(entry_ids))
+        if voucher_ids:
+            conditions.append(Entry.voucher_id == any_(voucher_ids))
         stmt = (
             select(
                 Entry.id,
                 Entry.book_id,
                 Entry.voucher_id,
+                Entry.line_no,
                 Voucher.voucher_no,
                 Voucher.voucher_date,
                 Voucher.status,
@@ -738,23 +855,31 @@ class Ctx:
             .join(Period, Period.id == Voucher.period_id)
             .join(Subject, Subject.id == Entry.subject_id)
             .where(
-                Entry.id == any_(list(entry_ids)),
+                or_(*conditions),
                 Entry.book_id == any_(list(authorized_books)),
             )
         )
         out: dict[int, dict] = {}
         for row in self.db.execute(stmt).all():
-            eid, bid, vid, vno, vdate, vstatus, yr, mo, scode, amt, direction, summary = row
+            (eid, bid, vid, line_no, vno, vdate, vstatus, yr, mo,
+             scode, amt, direction, summary) = row
+            amount_cents = None
+            if amt is not None:
+                number = Decimal(str(amt))
+                if number.is_finite() and number * 100 == (number * 100).to_integral_value():
+                    amount_cents = int(number * 100)
             out[int(eid)] = {
                 "id": int(eid),
                 "book_id": int(bid),
                 "voucher_id": int(vid),
+                "line_no": int(line_no or 0),
                 "voucher_no": vno or "",
                 "voucher_date": vdate.isoformat() if vdate is not None else "",
                 "voucher_status": vstatus,
                 "period": f"{int(yr):04d}-{int(mo):02d}",
                 "subject_code": scode or "",
                 "amount": amt,
+                "amount_cents": amount_cents,
                 "direction": direction,
                 "summary": summary or "",
             }

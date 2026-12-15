@@ -401,14 +401,12 @@ function isHighlightedRow(row) {
 }
 
 function groupTagType(g) {
-  if (g.kind === 'stale') return 'danger'
   if (g.kind === 'partial' || g.kind === 'mixed') return 'warning'
   if (g.kind === 'offset') return 'info'
   return 'success'
 }
 
 function groupKindLabel(g) {
-  if (g.kind === 'stale') return '来源变化待复核'
   if (g.kind === 'partial') return `容缺 · 差额 ${cash(g.gap)}`
   if (g.kind === 'offset') return '账面互抵'
   if (g.kind === 'mixed') return '净额调账'

@@ -2393,7 +2393,6 @@ def _render_shared_card_links(
             "amt": amt,
             "v_amt": v_amt if v_amt is not None else 0,
             "diff": diff if diff is not None else 0,
-            "stale": bool(lk.get("stale")),
             "note": lk.get("note"),
             "created_at": lk.get("created_at"),
         })

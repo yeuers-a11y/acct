@@ -25,15 +25,6 @@
           容缺未平 <strong class="num">{{ partialCount }}</strong>
         </button>
         <button
-          v-if="staleCount > 0"
-          type="button"
-          class="quick-chip is-red"
-          :class="{ 'is-on': filters.status === 'stale' }"
-          @click="toggleStatus('stale')"
-        >
-          来源变化待复核 <strong class="num">{{ staleCount }}</strong>
-        </button>
-        <button
           v-if="revokedGroups.length > 0"
           type="button"
           class="quick-chip is-muted"
@@ -79,7 +70,6 @@
         <el-option label="净额调账" value="mixed" />
         <el-option label="容缺未平" value="partial" />
         <el-option label="账面互抵" value="offset" />
-        <el-option label="来源变化" value="stale" />
         <el-option label="已撤销历史" value="revoked" />
       </el-select>
 
@@ -346,8 +336,7 @@
           <div class="pair-bridge" aria-hidden="true">
             <span class="pair-bridge-line"></span>
             <span class="pair-bridge-icon" :class="`is-${g.kind}`">
-              <el-icon v-if="g.kind === 'stale'"><Warning /></el-icon>
-              <el-icon v-else-if="g.kind === 'offset'"><Switch /></el-icon>
+              <el-icon v-if="g.kind === 'offset'"><Switch /></el-icon>
               <el-icon v-else><Connection /></el-icon>
             </span>
             <span class="pair-bridge-line"></span>
@@ -391,9 +380,6 @@
                       effect="plain"
                     >
                       未记账
-                    </el-tag>
-                    <el-tag v-if="e.missingLive" size="small" type="danger" effect="plain">
-                      分录已变动
                     </el-tag>
                   </div>
                   <div class="pair-row-sub">
@@ -444,7 +430,7 @@
 
 <script setup>
 import { computed, reactive, ref, watch } from 'vue'
-import { Connection, Search, Switch, Warning } from '@element-plus/icons-vue'
+import { Connection, Search, Switch } from '@element-plus/icons-vue'
 import { formatDate } from '@/utils/datetime'
 import { bookTone, canWriteReconciliationGroup, cash, evaluateMergeGroups, filterReconciliationGroups } from '../model'
 
@@ -508,10 +494,6 @@ const partialCount = computed(() =>
 const mergeablePartialCount = computed(() =>
   props.activeGroups.filter(g => g.active && g.kind === 'partial' && canRevokeGroup(g)).length,
 )
-const staleCount = computed(() =>
-  props.activeGroups.filter(g => g.kind === 'stale').length,
-)
-
 const selectedMergeGroups = computed(() =>
   props.activeGroups.filter(g => selectedMergeIds.value.has(g.id) && g.active && g.kind === 'partial'),
 )
@@ -655,7 +637,6 @@ function clearNote(g) {
 
 function statusTagType(g) {
   if (!g.active) return 'info'
-  if (g.kind === 'stale') return 'danger'
   if (g.kind === 'partial' || g.kind === 'mixed') return 'warning'
   if (g.kind === 'offset') return ''
   return 'success'
@@ -663,7 +644,6 @@ function statusTagType(g) {
 
 function statusTagText(g) {
   if (!g.active) return '已撤销'
-  if (g.kind === 'stale') return '来源变化待复核'
   if (g.kind === 'partial') return '容缺未平'
   if (g.kind === 'offset') return '账面互抵'
   if (g.kind === 'mixed') return '净额调账'
@@ -873,10 +853,6 @@ function statusTagText(g) {
 
 .pair-card.is-offset {
   border-left-color: var(--cwq-primary, #2563eb);
-}
-
-.pair-card.is-stale {
-  border-left-color: var(--cwq-danger, #dc2626);
 }
 
 .pair-card.is-revoked {
@@ -1153,11 +1129,6 @@ function statusTagText(g) {
 .pair-bridge-icon.is-offset {
   background: #dbeafe;
   color: #1d4ed8;
-}
-
-.pair-bridge-icon.is-stale {
-  background: #fee2e2;
-  color: #b91c1c;
 }
 
 .pair-bridge-icon.is-revoked {

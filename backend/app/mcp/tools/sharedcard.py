@@ -508,7 +508,8 @@ def run_shared_card_ledger_line(
 _DESC_LINKS = (
     "查询共享卡上已确认的人工核对组（一对多/多对多流水↔凭证关联，不含候选推断）。"
     "支持按 tx_id / voucher_id / (book + voucher_no) / book / period（流水月份 YYYY-MM）筛选。"
-    "direction=OFFSET 为纯账面互抵；bank=[] 且 difference≠0 为账面侧容缺核对；stale=true 表示关联后源数据已变。"
+    "direction=OFFSET 为纯账面互抵；bank=[] 且 difference≠0 为账面侧容缺核对。"
+    "改账后差额变化或由平变不平的关联已自动解散，未解散的关联已同步到当前分录。"
     "无关联不代表账上无凭证（查账面请用 get_fund_line(side='book')）。列表在 links[]。"
 )
 
@@ -547,7 +548,6 @@ def get_shared_card_links(
     for item in payload.get("links") or []:
         links.append({
             "id": item.get("id"),
-            "stale": bool(item.get("stale")),
             "direction": item.get("direction") or "",
             "amount": _money(item.get("amount")),
             "voucher_amount": _money(item.get("voucher_amount")),
@@ -595,11 +595,7 @@ def get_shared_card_links(
         notes.append(
             "该卡无可读银行流水，仅含纯账面核对组。" if total else "该卡无可读银行流水。"
         )
-    if total:
-        stale = int(counts.get("stale_links") or 0)
-        if stale:
-            notes.append(f"其中 {stale} 条关联的来源数据已变化（stale=true）。")
-    else:
+    if not total:
         notes.append("该范围内无已确认关联（不等于账上没有凭证）；查账面分录请用 get_fund_line(side='book')。")
     return envelope(
         SharedCardVoucherLinksResult,

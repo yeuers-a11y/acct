@@ -936,7 +936,7 @@ def test_systemic_fixes_report_fundline_sharedcard_read_artifact():
     assert scl["members"][0] == {"book": {"id": 30, "name": "物业"}, "sc": "100202", "sn": "建行"}
     assert scl["rows"][0]["vouchers"][0]["book"] == {"id": 30, "name": "物业"}
     assert scl["rows"][0]["vouchers"][0]["dr"] == "D" and scl["rows"][0]["vouchers"][0]["amt"] == 500
-    assert scl["rows"][0]["v_amt"] == 500 and scl["rows"][0]["diff"] == 0 and scl["rows"][0]["stale"] is False
+    assert scl["rows"][0]["v_amt"] == 500 and scl["rows"][0]["diff"] == 0
 
     # 4) read_artifact total 使用 matched_total，next 使用 arguments
     ra = json.loads(render_compact(

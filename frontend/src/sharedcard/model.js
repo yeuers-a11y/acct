@@ -164,7 +164,7 @@ export function partialGroupGapSigned(group) {
 
 /**
  * 分录在配对/补缺时的目标带符号金额：
- * 处于有效（非 stale）容缺组时按该组待补缺口算，否则按分录自身借贷金额算。
+ * 处于有效容缺组时按该组待补缺口算，否则按分录自身借贷金额算。
  */
 export function entryTargetSigned(entry, group) {
   if (isPartialGroup(group)) return partialGroupGapSigned(group)
@@ -276,7 +276,7 @@ export function exactCandidates(tx, entries, inLedgerScope, entryGroupOf = null)
     if (inLedgerScope && !inLedgerScope(e)) return false
     const g = entryGroupOf ? entryGroupOf(e.id) : null
     if (g) {
-      if (!isPartialGroup(g) || g.stale) return false
+      if (!isPartialGroup(g)) return false
       return partialGroupGapSigned(g) === txSigned
     }
     return Number.isSafeInteger(e.amount_cents)
@@ -372,7 +372,7 @@ export function filterPendingLedgerEntries(entries, {
   const matchTargetOf = e => {
     const g = entryGroupOf ? entryGroupOf(e.id) : null
     if (g && isPartialGroup(g)) {
-      return g.stale ? 0 : partialGroupGapSigned(g)
+      return partialGroupGapSigned(g)
     }
     return signedEntry(e)
   }
@@ -515,10 +515,6 @@ export function evaluateMergeGroups({
   if (uniqueGroups.some(g => !isPartialGroup(g) || g.direction === 'OFFSET' || !(g.entry_snapshot?.length))) {
     return { ...base, text: '只有含账面分录且未核平的容缺组可以合并。' }
   }
-  if (uniqueGroups.some(g => g.stale)) {
-    return { ...base, text: '待合并的容缺组来源已变化，请先在「关联对照」核实原组或撤销后重对。' }
-  }
-
   const permBookIds = new Set(bookIds)
   for (const g of uniqueGroups) {
     if (g.book_id !== null && g.book_id !== undefined) permBookIds.add(g.book_id)
@@ -716,9 +712,6 @@ export function evaluateVerdict({
     }
     if (target.direction === 'OFFSET') {
       return { ...topupBase, text: '账面互抵组不能补流水。' }
-    }
-    if (target.stale) {
-      return { ...topupBase, text: '这个容缺组的来源已变化，请先在「关联对照」核实原组或撤销后重对。' }
     }
     const targetBookIds = [
       ...new Set([
@@ -968,15 +961,13 @@ export function enrichReconciliationGroups(groups = [], { txMap, entryMap, bookM
     const isMixed = g.direction === 'MIXED'
     const kind = !active
       ? 'revoked'
-      : g.stale
-        ? 'stale'
-        : isOffset
-          ? 'offset'
-          : gap !== 0
-            ? 'partial'
-            : isMixed
-              ? 'mixed'
-              : 'balanced'
+      : isOffset
+        ? 'offset'
+        : gap !== 0
+          ? 'partial'
+          : isMixed
+            ? 'mixed'
+            : 'balanced'
 
     const bankMonths = [...new Set(bankItems.map(t => String(t.tx_date || '').slice(0, 7)).filter(Boolean))].sort()
     const ledgerPeriods = [...new Set(entryItems.map(e => e.period).filter(Boolean))].sort()

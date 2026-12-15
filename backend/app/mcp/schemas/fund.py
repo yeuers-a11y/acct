@@ -286,10 +286,6 @@ class SharedCardVoucherLink(_Row):
     """
 
     id: Optional[int] = Field(default=None, description="关联（核对组）id")
-    stale: bool = Field(
-        default=False,
-        description="这条关联的**来源**在建立之后变了（对账单重新解析或凭证改动过）。"
-                    "关联本身仍然记着，要重新判断得回工作台核实")
     direction: str = Field(default="", description="流水方向：IN / OUT / MIXED=收支净额抵平（含收入与支出同组或银行收支自平）；OFFSET=账面互抵（两侧都是账面分录，没有银行流水）")
     amount: Optional[str] = Field(default=None, description="流水侧净额（元）")
     voucher_amount: Optional[str] = Field(default=None, description="凭证侧净额（元）——同组里的反向调账分录按净额抵掉")
@@ -312,7 +308,7 @@ class SharedCardVoucherLinksResult(McpResult):
     counts: dict[str, Any] = Field(
         default_factory=dict,
         description="**全范围**计数（不受分页影响）：{links 关联条数, bank_rows 流水笔数, "
-                    "vouchers 凭证张数, stale_links 来源已变化的条数, offset_links 账面互抵的条数}")
+                    "vouchers 凭证张数, offset_links 账面互抵的条数}")
     links: list[SharedCardVoucherLink] = Field(default_factory=list, description="当前页关联")
     page: int = Field(default=1, description="当前页")
     page_size: int = Field(default=0, description="每页条数")

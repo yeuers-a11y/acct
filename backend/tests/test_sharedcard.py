@@ -1341,7 +1341,7 @@ def test_核对组持久保存重复占用整组拒绝(continuous_case, client, 
     body = _json(client.post(path + '/reconciliations', headers=auth, json=payload))
     assert -(2**53) < body['id'] < 0
     fresh = _json(client.get(path + '/workspace', headers=auth))
-    assert len(fresh['groups']) == 1 and not fresh['groups'][0]['stale']
+    assert len(fresh['groups']) == 1
     response = client.post(path + '/reconciliations', headers=auth, json=payload)
     assert response.status_code == 409, response.text
     assert db.scalar(text("SELECT count(*) FROM sharedcard_recon WHERE kind='GROUP'")) == 1
@@ -1376,16 +1376,159 @@ def test_核对拒绝非法标识不写入(continuous_case, client, auth, db):
     assert db.scalar(text("SELECT count(*) FROM sharedcard_recon")) == 0
 
 
-def test_分录变化保留核对并提示复核(continuous_case, client, auth, db):
+def test_分录摘要变化保留核对并同步快照(continuous_case, client, auth, db):
     path, workspace, tx, entry, payload = continuous_case
     _json(client.post(path + '/reconciliations', headers=auth, json=payload))
     db.execute(text('UPDATE entry SET summary=:summary WHERE id=:id'),
                {'summary': '确认后修订摘要', 'id': entry['id']})
     db.commit()
     fresh = _json(client.get(path + '/workspace', headers=auth))
-    assert len(fresh['groups']) == 1 and fresh['groups'][0]['stale'] is True
-    assert fresh['groups'][0]['entry_snapshot'][0]['summary'] == entry['summary']
+    assert len(fresh['groups']) == 1
+    assert 'stale' not in fresh['groups'][0]
+    assert fresh['groups'][0]['entry_snapshot'][0]['summary'] == '确认后修订摘要'
     assert db.scalar(text("SELECT count(*) FROM sharedcard_recon WHERE kind='CLAIM'")) > 0
+
+
+def _rewrite_voucher_entries(db, admin_user, entry, *, amount=None, summary=None):
+    """走真实「改凭证」路径：旧分录整批删掉、新分录重新插入（id 会变）。"""
+    from app.accounting.vouchers import update_voucher
+    from app.models.accounting import Entry, Voucher
+
+    voucher = db.get(Voucher, entry["voucher_id"])
+    rows = list(db.scalars(select(Entry).where(Entry.voucher_id == voucher.id)
+                           .order_by(Entry.line_no)))
+    entries = [{
+        "subject_id": row.subject_id,
+        "direction": row.direction,
+        "amount": f"{Decimal(amount if amount is not None else row.amount):.2f}",
+        "summary": summary if summary is not None else row.summary,
+    } for row in rows]
+    update_voucher(db, voucher, admin_user, {"entries": entries})
+    return voucher
+
+
+def test_改凭证摘要保留核对并把快照迁到新分录(continuous_case, client, auth, db, admin_user):
+    """改账会重建分录行；差额没变时关系保留，占用和快照跟着迁到新分录。"""
+    path, workspace, tx, entry, payload = continuous_case
+    from app.models.accounting import Entry
+
+    group = _json(client.post(path + '/reconciliations', headers=auth, json=payload))['group']
+    assert group['diff_cents'] == 0
+    voucher = _rewrite_voucher_entries(db, admin_user, entry, summary='改账后的摘要')
+    rows = list(db.scalars(select(Entry).where(Entry.voucher_id == voucher.id)))
+    new_entry = next(row for row in rows if row.direction == entry['direction'])
+    assert new_entry.id != entry['id']
+
+    fresh = _json(client.get(path + '/workspace', headers=auth))
+    assert len(fresh['groups']) == 1
+    active = fresh['groups'][0]
+    assert active['id'] == group['id']
+    assert active['diff_cents'] == 0
+    assert active['entries'] == [new_entry.id]
+    assert active['entry_snapshot'][0]['summary'] == '改账后的摘要'
+    claims = {row[0] for row in db.execute(text(
+        "SELECT entry_id FROM sharedcard_recon WHERE kind='CLAIM' AND entry_id IS NOT NULL"
+    )).all()}
+    assert claims == {new_entry.id}
+
+
+def test_改账使原对平组变不平自动解散(continuous_case, client, auth, db, admin_user):
+    """原本对平的关联，改账后不平 → 自动解散，不再显示「来源已变化」。"""
+    path, workspace, tx, entry, payload = continuous_case
+    group = _json(client.post(path + '/reconciliations', headers=auth, json=payload))['group']
+    assert group['diff_cents'] == 0
+    _rewrite_voucher_entries(
+        db, admin_user, entry, amount=Decimal(entry['amount_cents']) / 100 + Decimal('10.00'))
+
+    fresh = _json(client.get(path + '/workspace', headers=auth))
+    assert fresh['groups'] == []
+    assert db.scalar(text("SELECT count(*) FROM sharedcard_recon WHERE kind='GROUP'")) == 0
+    assert db.scalar(text("SELECT count(*) FROM sharedcard_recon WHERE kind='CLAIM'")) == 0
+    history = [item for item in fresh['history'] if item['id'] == group['id']]
+    assert history and history[0]['active'] is False
+    links = _json(client.get(path + '/voucher-links', headers=auth))
+    assert links['total'] == 0
+
+
+def test_改账把一笔现金拆成两笔但净额不变时保留关联(
+        continuous_case, client, auth, db, admin_user):
+    """凭证里一笔拆两笔，总额与银行侧仍相等 —— 关联不该因为分录条数变了而解散。"""
+    from app.accounting.vouchers import update_voucher
+    from app.models.accounting import Entry, Voucher
+
+    path, workspace, tx, entry, payload = continuous_case
+    group = _json(client.post(path + '/reconciliations', headers=auth, json=payload))['group']
+    voucher = db.get(Voucher, entry['voucher_id'])
+    rows = list(db.scalars(select(Entry).where(Entry.voucher_id == voucher.id)
+                           .order_by(Entry.line_no)))
+    cash = next(row for row in rows if row.direction == entry['direction'])
+    other = next(row for row in rows if row.id != cash.id)
+    half = cash.amount / 2
+    update_voucher(db, voucher, admin_user, {"entries": [
+        {"subject_id": cash.subject_id, "direction": cash.direction,
+         "amount": f"{half:.2f}", "summary": cash.summary},
+        {"subject_id": cash.subject_id, "direction": cash.direction,
+         "amount": f"{half:.2f}", "summary": cash.summary},
+        {"subject_id": other.subject_id, "direction": other.direction,
+         "amount": f"{other.amount:.2f}", "summary": other.summary},
+    ]})
+
+    fresh = _json(client.get(path + '/workspace', headers=auth))
+    assert len(fresh['groups']) == 1
+    active = fresh['groups'][0]
+    assert active['id'] == group['id']
+    assert active['diff_cents'] == 0
+    assert len(active['entries']) == 2
+    assert active['entry_amount_cents'] == group['entry_amount_cents']
+    claims = {row[0] for row in db.execute(text(
+        "SELECT entry_id FROM sharedcard_recon WHERE kind='CLAIM' AND entry_id IS NOT NULL"
+    )).all()}
+    assert claims == set(active['entries'])
+
+
+def test_改账使容缺差额变化自动解散_摘要变化则保留(
+        shared, client, auth, db, admin_user, loaded, cash_subjects):
+    """容缺组的差额变了才解散；只改摘要时保留并把快照迁到新分录。"""
+    rows = _rows(shared, client, auth, loaded['stmt_id'])
+    row = _seq_row(rows, 1)
+    item = cash_subjects[0]
+    maker = build_voucher_factory(db, item['book'], admin_user)
+    value = Decimal(str(row['amount'])) - Decimal('780.00')
+    voucher = maker('2026-08-31',
+                    dr=[(item['counter'].code, value, '容缺待补')],
+                    cr=[(item['cash'].code, value, '容缺待补')])
+    path = shared + f'/cards/{loaded["card_id"]}'
+    workspace = _json(client.get(path + '/workspace', headers=auth))
+    tx = next(t for t in workspace['transactions']
+              if any(s['row_id'] == row['id'] for s in t['sources']))
+    entry = next(e for e in workspace['entries'] if e['voucher_id'] == voucher.id)
+    bank_keys = ('id', 'card_id', 'tx_date', 'tx_time', 'direction', 'amount_cents', 'balance_cents')
+    entry_keys = ('id', 'book_id', 'voucher_id', 'voucher_no', 'voucher_date', 'period',
+                  'subject_code', 'amount_cents', 'direction', 'summary', 'voucher_status')
+    group = _json(client.post(path + '/reconciliations', headers=auth, json={
+        'bank': [tx['id']],
+        'entries': [entry['id']],
+        'bank_snapshot': [{k: tx.get(k) for k in bank_keys}],
+        'entry_snapshot': [{k: entry.get(k) for k in entry_keys}],
+        'note': '流水少记，待补',
+    }))['group']
+    assert group['diff_cents'] == 78000
+
+    _rewrite_voucher_entries(db, admin_user, entry, summary='只改摘要')
+    kept = _json(client.get(path + '/workspace', headers=auth))
+    assert len(kept['groups']) == 1
+    assert kept['groups'][0]['diff_cents'] == 78000
+    assert kept['groups'][0]['entry_snapshot'][0]['summary'] == '只改摘要'
+    new_entry_id = kept['groups'][0]['entries'][0]
+    assert new_entry_id != entry['id']
+
+    current = next(e for e in kept['entries'] if e['id'] == new_entry_id)
+    _rewrite_voucher_entries(
+        db, admin_user, current,
+        amount=Decimal(current['amount_cents']) / 100 - Decimal('100.00'))
+    dissolved = _json(client.get(path + '/workspace', headers=auth))
+    assert dissolved['groups'] == []
+    assert db.scalar(text("SELECT count(*) FROM sharedcard_recon WHERE kind='CLAIM'")) == 0
 
 
 def test_有效核对原件不能删除或重解析(continuous_case, client, auth, loaded):
@@ -2739,7 +2882,6 @@ def test_跨账套等额可以确认并记下每本账的金额(cross_book_case,
     assert group['book_id'] == group['books'][0]['book_id']
     fresh = _json(client.get(path + '/workspace', headers=auth))
     active = fresh['groups'][0]
-    assert active['stale'] is False
     assert active['books'] == group['books']
 
 
@@ -2815,7 +2957,6 @@ def test_容缺对应对得上的一部分也记下差额与原因(cross_book_ca
     assert group['note'] == '美团款次月到账'
     fresh = _json(client.get(path + '/workspace', headers=auth))
     active = fresh['groups'][0]
-    assert active['stale'] is False
     assert active['diff_cents'] == group['diff_cents']
 
 
@@ -2873,7 +3014,6 @@ def test_容缺组可以补进后来到账的流水(shared, client, auth, db, ad
     fresh = _json(client.get(path + '/workspace', headers=auth))
     assert len(fresh['groups']) == 1, fresh['groups']
     active = fresh['groups'][0]
-    assert active['stale'] is False
     assert active['diff_cents'] == 0
     assert sorted(active['bank']) == sorted([tx['id'], top['id']])
 
@@ -3016,7 +3156,6 @@ def test_账面互抵_不选流水也能确认(shared, client, auth, db, admin_u
     assert group['diff_cents'] == 0
     assert group['note'].startswith('账面互抵')
     active = _json(client.get(path + '/workspace', headers=auth))['groups'][0]
-    assert active['stale'] is False
 
 
 def test_账面互抵借贷不等不确认(shared, client, auth, db, admin_user, loaded, cash_subjects):
@@ -3122,7 +3261,7 @@ def test_无银行流水的账面侧容缺核对可建组并后续补流水抵�
     assert settled['diff_cents'] == 0
     assert set(settled['bank']) == {tx1['id'], tx4['id']}
     fresh = _json(client.get(path + '/workspace', headers=auth))
-    assert len(fresh['groups']) == 1 and fresh['groups'][0]['stale'] is False
+    assert len(fresh['groups']) == 1
 
 
 def test_未导入任何对账单的卡片也可做账面侧容缺核对(
@@ -3171,7 +3310,7 @@ def test_未导入任何对账单的卡片也可做账面侧容缺核对(
     assert links['links'][0]['id'] == created['id']
 
     fresh = _json(client.get(path + '/workspace', headers=auth))
-    assert len(fresh['groups']) == 1 and fresh['groups'][0]['stale'] is False
+    assert len(fresh['groups']) == 1
 
     _json(client.delete(path + f'/reconciliations/{created["id"]}', headers=auth))
     after_revoke = _json(client.get(path + '/voucher-links', headers=auth))
@@ -3251,7 +3390,7 @@ def test_多个容缺组可原子合并为更大的容缺组并继续补流水�
     # 旧组已不在生效列表里，但历史记录仍保留
     mid_ws = _json(client.get(path + '/workspace', headers=auth))
     assert [g['id'] for g in mid_ws['groups']] == [big['id']]
-    assert mid_ws['groups'][0]['stale'] is False
+    assert len(mid_ws['groups']) == 1
     assert len([h for h in mid_ws['history'] if not h['active']]) == 2
 
     # 2. 继续把新凭证 B1(750) + 剩余流水 tx1(9780) 并入 big，直接核平归零
@@ -3338,7 +3477,7 @@ def test_收入与支出同组按净额抵平可以确认(shared, client, auth, 
     assert group['entry_amount_cents'] == int(abs(net) * 100), group
     assert group['diff_cents'] == 0, group
     fresh = _json(client.get(path + '/workspace', headers=auth))
-    assert len(fresh['groups']) == 1 and fresh['groups'][0]['stale'] is False
+    assert len(fresh['groups']) == 1
 
 
 def test_收支混合配比多笔双向分录并跨账套抵平(shared, client, auth, db, admin_user, loaded, cash_subjects):
@@ -3419,7 +3558,7 @@ def test_银行收支等额自平不选分录也能确认(shared, client, auth, 
     assert group['diff_cents'] == 0
     assert group['note'].startswith('银行收支互抵')
     fresh = _json(client.get(path + '/workspace', headers=auth))
-    assert len(fresh['groups']) == 1 and fresh['groups'][0]['stale'] is False
+    assert len(fresh['groups']) == 1
 
 
 def test_多付容缺组可以补入反向退款流水抵平(shared, client, auth, db, admin_user, loaded, cash_subjects):
@@ -4239,7 +4378,6 @@ def test_核对组说明支持添加修改和删除(shared, client, auth, db, ad
     by_id = {g['id']: g for g in fresh['groups']}
     assert by_id[partial_group['id']]['note'] == '重新补充容缺说明'
     assert by_id[balanced_group['id']]['note'] == '已核对回单编号 8801'
-    assert by_id[partial_group['id']]['stale'] is False
 
     links = _json(client.get(path + '/voucher-links', headers=auth))
     links_by_id = {item['id']: item for item in links['links']}

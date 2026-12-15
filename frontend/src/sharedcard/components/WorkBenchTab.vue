@@ -504,8 +504,7 @@
                     <span v-if="e.voucher_status !== 'POSTED'" class="wb-mini-tag is-amber">未记账</span>
                     <span
                       v-if="partialGroupOf(e)"
-                      class="wb-mini-tag"
-                      :class="partialGroupOf(e).stale ? 'is-red' : 'is-amber'"
+                      class="wb-mini-tag is-amber"
                     >
                       {{ partialTagText(partialGroupOf(e)) }}
                     </span>
@@ -934,11 +933,9 @@ const currentVerdict = computed(() =>
 const remainingBankNeeded = computed(() => {
   const v = currentVerdict.value
   if (v.mergeGroups?.length) {
-    if (v.mergeGroups.some(g => g.stale)) return 0
     return (v.entryTotal || 0) - (v.bankTotal || 0)
   }
   if (v.topup) {
-    if (v.topup.stale) return 0
     return partialGroupGapSigned(v.topup) - v.bankTotal
   }
   if (v.entries.length && !v.offset && v.entryTotal !== 0) {
@@ -1169,7 +1166,6 @@ function partialGroupOf(e) {
 
 function partialTagText(g) {
   if (!g) return ''
-  if (g.stale) return '容缺 · 来源已变'
   const countPart = (g.entries?.length || 0) > 1 ? `(${g.entries.length}笔同组)` : ''
   if (!(g.bank?.length)) {
     return `账面容缺${countPart} · 缺 ${cash(Math.abs(g.diff_cents))}`
@@ -1181,14 +1177,12 @@ function partialTagText(g) {
 function isExactSignedMatch(e) {
   if (!bankTargetSigned.value) return false
   const g = partialGroupOf(e)
-  if (g?.stale) return false
   return entryTargetSigned(e, g) === bankTargetSigned.value
 }
 
 function isOppositeSignedMatch(e) {
   if (!bankTargetSigned.value) return false
   const g = partialGroupOf(e)
-  if (g?.stale) return false
   const s = entryTargetSigned(e, g)
   return s !== bankTargetSigned.value && Math.abs(s) === Math.abs(bankTargetSigned.value)
 }

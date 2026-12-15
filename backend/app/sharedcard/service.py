@@ -1590,7 +1590,7 @@ def _recon_rows(ctx, card_id, books=None):
 
     核对组天然跨账套：一组可以含**好几本账**的凭证（2.2.0 起），组的行
     落在其中一本账里，但**读**要读全部账套（撤销要找到那一组、
-    stale 判定要看到全部组）。
+    随账重核也要看到全部组）。
     """
     return _read_across(ctx, RECON_TABLE, books=books, where={"card_id": int(card_id)})
 
@@ -1611,6 +1611,255 @@ def _entry_signature(entry):
 def _bank_signature(tx):
     return {key: tx.get(key) for key in (
         "id", "card_id", "tx_date", "tx_time", "direction", "amount_cents", "balance_cents")}
+
+
+def _recon_amounts(bank_txs, entries):
+    """按当前银行流水与账面分录算核对组的金额与差额；方向不成立返回 ``None``。
+
+    口径与 ``_confirm`` / ``_merge_groups`` 完全一致：银行 IN 正 / OUT 负，
+    分录 DEBIT 正 / CREDIT 负。
+    """
+    if any(e.get("amount_cents") is None for e in entries) \
+            or any(t.get("amount_cents") is None for t in bank_txs):
+        return None
+    debit = sum(e["amount_cents"] for e in entries if e.get("direction") == "DEBIT")
+    credit = sum(e["amount_cents"] for e in entries if e.get("direction") == "CREDIT")
+    entry_signed = debit - credit
+    bank_signed = sum(_signed_tx_cents(t) for t in bank_txs)
+    bank_dirs = {t.get("direction") for t in bank_txs}
+    if not bank_txs:
+        if not entries:
+            return None
+        if entry_signed == 0:
+            return {"amount_cents": 0, "entry_amount_cents": debit + credit,
+                    "diff_cents": 0, "direction": "OFFSET"}
+        return {"amount_cents": 0, "entry_amount_cents": abs(entry_signed),
+                "diff_cents": -abs(entry_signed),
+                "direction": "IN" if entry_signed > 0 else "OUT"}
+    if not entries:
+        if bank_signed != 0 or len(bank_dirs) < 2:
+            return None
+        return {"amount_cents": 0, "entry_amount_cents": 0,
+                "diff_cents": 0, "direction": "MIXED"}
+    if bank_signed == 0:
+        if entry_signed != 0:
+            return None
+    else:
+        if entry_signed == 0 or (bank_signed > 0) != (entry_signed > 0):
+            return None
+    return {
+        "amount_cents": abs(bank_signed),
+        "entry_amount_cents": abs(entry_signed),
+        "diff_cents": abs(bank_signed) - abs(entry_signed),
+        "direction": next(iter(bank_dirs)) if len(bank_dirs) == 1 else "MIXED",
+    }
+
+
+def _recon_shares(entries, has_bank):
+    """按当前分录重算各账套认领金额（与 ``_confirm`` 同口径）。"""
+    if not entries:
+        return []
+    shares = {}
+    entry_signed_all = sum(_signed_entry_cents(e) for e in entries)
+    if has_bank or entry_signed_all != 0:
+        signed = {}
+        for entry in entries:
+            book_id = entry["book_id"]
+            signed[book_id] = signed.get(book_id, 0) + _signed_entry_cents(entry)
+        for book_id, value in signed.items():
+            shares[book_id] = abs(value)
+    else:
+        for entry in entries:
+            book_id = entry["book_id"]
+            shares[book_id] = shares.get(book_id, 0) + abs(entry["amount_cents"])
+    return [{"book_id": book_id, "amount_cents": shares[book_id]}
+            for book_id in sorted(shares, key=lambda item: (-shares[item], item))]
+
+
+def _match_group_entries(snaps, entry_by_id, by_voucher):
+    """把核对组的分录快照对到当前分录。
+
+    凭证一改，旧分录会被整批删掉重插、id 随之变化。先按 id 直接对；对不上
+    的再按同一凭证下的现金分录对 —— 优先同科目同方向同金额，其次同科目同
+    方向、同方向，最后取剩下的。若改了凭证后全凭证现金分录的带符号净额没变
+    （例如一笔拆成两笔），整张凭证的现金分录都认作这一组。对不上返回 ``None``。
+    """
+    resolved, unresolved = [], []
+    used = set()
+    for snap in snaps:
+        live = entry_by_id.get(snap.get("id"))
+        if live is not None and live["id"] not in used:
+            resolved.append(live)
+            used.add(live["id"])
+        else:
+            unresolved.append(snap)
+    snap_counts, snap_signed = defaultdict(int), defaultdict(int)
+    for snap in snaps:
+        key = (snap.get("book_id"), snap.get("voucher_id"))
+        snap_counts[key] += 1
+        if type(snap.get("amount_cents")) is int and snap.get("direction") in ("DEBIT", "CREDIT"):
+            snap_signed[key] += _signed_entry_cents(snap)
+    buckets = defaultdict(list)
+    for snap in unresolved:
+        buckets[(snap.get("book_id"), snap.get("voucher_id"))].append(snap)
+    preference = (
+        lambda s, e: (s.get("subject_code") == e.get("subject_code")
+                      and s.get("direction") == e.get("direction")
+                      and s.get("amount_cents") == e.get("amount_cents")),
+        lambda s, e: (s.get("subject_code") == e.get("subject_code")
+                      and s.get("direction") == e.get("direction")),
+        lambda s, e: s.get("direction") == e.get("direction"),
+        lambda s, e: True,
+    )
+    for key, snaps_bucket in buckets.items():
+        if key[1] is None:
+            return None
+        candidates = [e for e in by_voucher.get(key, []) if e["id"] not in used]
+        if len(snaps_bucket) == snap_counts[key] and candidates:
+            if sum(_signed_entry_cents(e) for e in candidates) == snap_signed[key]:
+                for entry in candidates:
+                    resolved.append(entry)
+                    used.add(entry["id"])
+                continue
+        pending = list(snaps_bucket)
+        for prefer in preference:
+            for position, snap in enumerate(list(pending)):
+                if snap is None:
+                    continue
+                for entry in candidates:
+                    if entry["id"] in used:
+                        continue
+                    if prefer(snap, entry):
+                        resolved.append(entry)
+                        used.add(entry["id"])
+                        pending[position] = None
+                        break
+            if all(snap is None for snap in pending):
+                break
+        if any(snap is not None for snap in pending):
+            return None
+    return resolved
+
+
+def _evaluate_recon_groups(ctx, card_id, active, tx_map, live_entries):
+    """按当前账簿与银行流水重核生效组，并落库维护结果。
+
+    ``active`` 里每项是 ``(GROUP 头, HISTORY 行, 组 payload)``。规则：
+
+    * 原本对平（``diff_cents == 0``）的组，改账后不平 → 自动解散；
+    * 原本容缺（``diff_cents != 0``）的组，改账后差额变化 → 自动解散；
+    * 其余保留，并把快照/分录占用迁到当前分录（改凭证后分录 id 会变）。
+
+    解散只删 GROUP 头（级联释放 CLAIM），HISTORY 留档；不再有「来源已变化」
+    这种中间状态。
+    """
+    entry_by_id = {}
+    by_voucher = defaultdict(list)
+    for entry in live_entries:
+        entry_id = entry.get("id")
+        if type(entry_id) is not int or entry_id <= 0:
+            continue
+        entry_by_id[entry_id] = entry
+        if entry.get("voucher_id") is not None:
+            by_voucher[(entry.get("book_id"), entry.get("voucher_id"))].append(entry)
+    for rows in by_voucher.values():
+        rows.sort(key=lambda e: (e.get("line_no") or 0, e["id"]))
+
+    kept, dissolved_keys, dissolves, refreshes = [], set(), [], []
+    for header, history, group in active:
+        key = header["group_key"]
+        group = dict(group)
+        group_books = {item["book_id"] for item in _group_books(group) if isinstance(item, dict)}
+        if group.get("book_id") is not None:
+            group_books.add(group["book_id"])
+        bank_snaps = [t for t in group.get("bank_snapshot") or [] if isinstance(t, dict)]
+        entry_snaps = [e for e in group.get("entry_snapshot") or [] if isinstance(e, dict)]
+        live_bank = []
+        ok = True
+        for snap in bank_snaps:
+            tx = tx_map.get(snap.get("id"))
+            if tx is None or tx.get("ownership") == "CONFLICT":
+                ok = False
+                break
+            if entry_snaps and tx.get("owner_book_id") not in (None, *group_books):
+                ok = False
+                break
+            live_bank.append(tx)
+        matched = _match_group_entries(entry_snaps, entry_by_id, by_voucher) if ok else None
+        if ok and matched is None:
+            ok = False
+        computed = _recon_amounts(live_bank, matched) if ok else None
+        stored_diff = group.get("diff_cents")
+        if ok:
+            if computed is None or type(stored_diff) is not int:
+                ok = False
+            elif stored_diff == 0:
+                ok = computed["diff_cents"] == 0
+            else:
+                ok = computed["diff_cents"] == stored_diff
+        if not ok:
+            dissolved_keys.add(key)
+            dissolves.append({"header_id": header["id"],
+                              "header_book_id": header["book_id"], "group_key": key})
+            continue
+        updated = dict(group)
+        updated["bank"] = [tx["id"] for tx in live_bank]
+        updated["entries"] = [entry["id"] for entry in matched]
+        updated["bank_snapshot"] = [_bank_signature(tx) for tx in live_bank]
+        updated["entry_snapshot"] = [_entry_signature(entry) for entry in matched]
+        updated.update(computed)
+        if matched:
+            updated["books"] = _recon_shares(matched, bool(live_bank))
+        updated["books"] = _group_books(updated)
+        changed = any(updated.get(field) != group.get(field) for field in (
+            "bank", "entries", "bank_snapshot", "entry_snapshot",
+            "amount_cents", "entry_amount_cents", "diff_cents", "direction", "books"))
+        if changed:
+            payload = {k: v for k, v in _jsonable(updated).items()
+                       if k not in ("id", "active", "stale")}
+            refreshes.append({
+                "header_id": header["id"], "header_book_id": header["book_id"],
+                "history_id": history["id"], "history_book_id": history["book_id"],
+                "group_key": key, "root_id": group.get("root_id") or header["id"],
+                "payload": payload, "entry_ids": updated["entries"],
+            })
+        kept.append((header["group_key"], updated))
+    maintain = getattr(ctx.data, "maintain_recon_groups", None)
+    if maintain is not None and (dissolves or refreshes):
+        maintain(int(card_id), dissolves=dissolves, refreshes=refreshes)
+    return kept, dissolved_keys
+
+
+def _live_entries_for_groups(ctx, members, book_ids, groups, fallback_entries=None):
+    """取生效核对组涉及分录（含同凭证重建后的新分录）的实时字段。
+
+    不按月份收窄：凭证改期后分录仍在同一本账里，差额没变就该保留关联。
+    """
+    entry_ids, voucher_ids = [], []
+    for group in groups:
+        for snap in group.get("entry_snapshot") or []:
+            if not isinstance(snap, dict):
+                continue
+            if type(snap.get("id")) is int:
+                entry_ids.append(snap["id"])
+            if snap.get("voucher_id") is not None:
+                voucher_ids.append(snap["voucher_id"])
+    fetch = getattr(ctx, "entries_for_recon", None)
+    if fetch is None:
+        rows = list(fallback_entries or [])
+    elif entry_ids or voucher_ids:
+        rows = list(fetch(sorted(set(entry_ids)), set(book_ids),
+                          sorted(set(voucher_ids))).values())
+    else:
+        rows = []
+    out = []
+    for entry in rows:
+        if not any(entry.get("book_id") == m["book_id"]
+                   and str(entry.get("subject_code") or "").startswith(m.get("subject_code") or "")
+                   for m in members):
+            continue
+        out.append(entry)
+    return out
 
 
 def _group_books(group):
@@ -1671,14 +1920,14 @@ def _signed_entry_cents(entry):
     return entry["amount_cents"] * (1 if entry.get("direction") == "DEBIT" else -1)
 
 
-def _group_view(group, active=True, stale=False):
+def _group_view(group, active=True):
     """核对组给页面的形状 —— 与工作台 ``groups`` 里的那一份同款。
 
     页面在「确认核对」之后**不再重拉整个工作台**（那份要 0.9 MB、
     一次往返一秒多），改用这一份直接打补丁；所以这里的字段必须
     和工作台里的完全一致，否则页面上的核对状态会和工作台对不上。
     """
-    return {**group, "id": group["root_id"], "active": active, "stale": stale}
+    return {**group, "id": group["root_id"], "active": active}
 
 
 def _target_book_hint(payload):
@@ -1735,8 +1984,7 @@ def _live_workspace(ctx, card_id, only_book=None, with_ledger=True, book_only=Fa
     传错范围会让「页面选得到的分录服务器认不出」。
 
     ``with_ledger=False`` —— 账面侧整段不算（只需要银行侧时用）。
-    这时核对组的「来源已变化」判定只看银行侧 —— 账面侧没读，
-    就没有「分录变没变」的依据，不能凭空说它变了。
+    这时没有「分录变没变」的依据，核对组原样带出，不做自动解散。
 
     ``book_only=True`` —— **只读账面侧**（银行侧可以没有）。
     这张卡还没上传对账单时，账面那条线照样读得到：期间改由**各成员账套自己的
@@ -2003,29 +2251,43 @@ def _live_workspace(ctx, card_id, only_book=None, with_ledger=True, book_only=Fa
                 tx["owner_book_id"] = chosen["book_id"]
                 tx["owner_override"] = chosen
         tx_map = {tx["id"]: tx for tx in model["transactions"]}
-        entry_map = {e["id"]: e for e in model["entries"]}
         headers = {r["group_key"]: r for r in records if r["kind"] == "GROUP"}
+        active_rows = []
+        for row in records:
+            if row["kind"] != "HISTORY" or row["group_key"] not in headers:
+                continue
+            active_rows.append((headers[row["group_key"]], row, dict(row["payload"])))
+        updated_active, dissolved = {}, set()
+        if active_rows and with_ledger:
+            live_entries = _live_entries_for_groups(
+                ctx, members, book_ids, [group for _h, _r, group in active_rows],
+                fallback_entries=model["entries"])
+            kept, dissolved = _evaluate_recon_groups(
+                ctx, card_id, active_rows, tx_map, live_entries)
+            updated_active = {key: group for key, group in kept}
+        elif active_rows:
+            for _header, _row, group in active_rows:
+                group["books"] = _group_books(group)
+                updated_active[_header["group_key"]] = group
         groups, history = [], []
         for row in records:
             if row["kind"] != "HISTORY":
                 continue
-            group = dict(row["payload"])
-            group.update(id=group["root_id"], active=row["group_key"] in headers)
+            group_key = row["group_key"]
+            active = group_key in headers
+            if active and group_key in dissolved:
+                active = False
+                if not include_history:
+                    continue
+            if active and group_key in updated_active:
+                group = dict(updated_active[group_key])
+            else:
+                group = dict(row["payload"])
+            group.update(id=group.get("root_id"), active=active)
             group["books"] = _group_books(group)
             history.append(group)
-            if not group["active"]:
-                continue
-            group_books = {item["book_id"] for item in group["books"] if isinstance(item, dict)}
-            group_books.add(group["book_id"])
-            valid = all(tx_map.get(t["id"]) and _bank_signature(tx_map[t["id"]]) == t
-                        and (not group.get("entry_snapshot")
-                             or tx_map[t["id"]].get("owner_book_id") in (None, *group_books))
-                        and tx_map[t["id"]]["ownership"] != "CONFLICT" for t in group["bank_snapshot"]) \
-                and (not with_ledger
-                     or all(entry_map.get(e["id"]) and _entry_signature(entry_map[e["id"]]) == e
-                            for e in group["entry_snapshot"]))
-            group["stale"] = not valid
-            groups.append(group)
+            if active:
+                groups.append(group)
     model.update(groups=groups, history=history,
         can_write_books=[b["id"] for b in books if b.get("can_write")], empty=False)
     model["summary"]["owner_conflicts"] = sum(t["ownership"] == "CONFLICT" for t in model["transactions"])
@@ -2501,10 +2763,8 @@ def _voucher_links_view(model, *, month=None, book_id=None, tx_id=None,
     **只给已经记下来的关联**（有效的人工核对组）：不给候选、不给推断 ——
     候选是结论，不是事实。
 
-    两侧都以**组里存下的快照**为准：源文件重新解析之后交易可能已经不在
-    资金线上了，但「当初连的是哪几笔」不能因此消失；还在的那一笔顺带补上
-    摘要、对方户名、归属这些实时字段。``stale`` 是「这条关联的**来源**在
-    建立之后变了」，不是「关联失效」。
+    改账后仍成立的组会在读取时把快照迁到当前分录；差额变化或由平变不平
+    的组则已经自动解散（只留 HISTORY），因此这里只给仍然有效的关联。
 
     按**流水**查传 ``tx_id``，按**凭证**查传 ``voucher_id``（或 ``book_id`` +
     ``voucher_no``）；``month`` 按**流水月份**筛，``book_id`` 按**凭证在
@@ -2586,7 +2846,6 @@ def _voucher_links_view(model, *, month=None, book_id=None, tx_id=None,
     for group, bank, vouchers in window:
         links.append({
             "id": group.get("root_id"),
-            "stale": bool(group.get("stale")),
             "direction": _text(group.get("direction")),
             "amount": money(group.get("amount_cents")),
             "voucher_amount": money(group.get("entry_amount_cents")),
@@ -2624,7 +2883,6 @@ def _voucher_links_view(model, *, month=None, book_id=None, tx_id=None,
         "counts": {"links": len(picked),
                    "bank_rows": sum(len(bank) for _g, bank, _v in picked),
                    "vouchers": len(all_vouchers),
-                   "stale_links": sum(1 for group, _b, _v in picked if group.get("stale")),
                    "offset_links": sum(
                        1 for group, bank, _v in picked
                        if group.get("direction") == "OFFSET"
@@ -4832,16 +5090,18 @@ def voucher_links(card_id: int, month: str = None, book_id: int = None,
     ``voucher_no``。``month`` 按**流水月份**筛，``book_id`` 按**凭证在
     哪本账**筛。
 
-    **不改任何东西**：不落核对、不改归属、不制证。
+    **不改凭证与账面数字**：不落新核对、不改归属、不制证。核对组本身会随
+    当前账簿维护 —— 差额变化或由平变不平的组自动解散，仍成立的组把快照
+    迁到当前分录。
     """
     _require_caps()
     args_key = (month, book_id, tx_id, voucher_id, voucher_no, page, page_size)
 
     def _produce_voucher_links():
         read_active = getattr(ctx.data, "read_active_recon", None)
-        stale_check = getattr(ctx, "entries_for_stale_check", None)
+        fetch_entries = getattr(ctx, "entries_for_recon", None)
         bank_span_fn = getattr(ctx.data, "bank_date_span", None)
-        if read_active is not None and stale_check is not None and bank_span_fn is not None:
+        if read_active is not None and fetch_entries is not None and bank_span_fn is not None:
             card = _card(ctx, card_id)
             books = _books(ctx)
             members = [m for m in _members(ctx, card_id, books) if m.get("enabled", True)]
@@ -4850,9 +5110,7 @@ def voucher_links(card_id: int, month: str = None, book_id: int = None,
             records = read_active(int(card_id), include_history_all=False)
             headers = {r["group_key"]: r for r in records if r["kind"] == "GROUP"}
             active_hist = [r for r in records if r["kind"] == "HISTORY" and r.get("group_key") in headers]
-            bank_row_count, raw_min, raw_max = bank_span_fn(int(card_id))
-            min_d = raw_min.isoformat() if isinstance(raw_min, date) else (_text(raw_min) if raw_min else "")
-            max_d = raw_max.isoformat() if isinstance(raw_max, date) else (_text(raw_max) if raw_max else "")
+            bank_row_count, _raw_min, _raw_max = bank_span_fn(int(card_id))
             need_bank = any(r["payload"].get("bank_snapshot") for r in active_hist)
             transactions = []
             tx_map = {}
@@ -4879,44 +5137,19 @@ def voucher_links(card_id: int, month: str = None, book_id: int = None,
                         tx["owner_override"] = chosen
                 transactions = bank_model["transactions"]
                 tx_map = {tx["id"]: tx for tx in transactions}
-            if min_d and max_d:
-                lo = previous_month(min_d[:7])
-                hi = max_d[:7]
-                lo_index = int(lo[:4]) * 12 + int(lo[5:]) - 1
-                hi_index = int(hi[:4]) * 12 + int(hi[5:]) - 1
-                labels = ["%04d-%02d" % (n // 12, n % 12 + 1) for n in range(lo_index, hi_index + 1)]
-                ledger_months = set(labels) | {previous_month(labels[0])}
-            else:
-                labels = _book_period_labels(ctx, visible_books, None)
-                ledger_months = (set(labels) | {previous_month(labels[0])}) if labels else set()
-            needed_eids = [
-                int(e["id"])
-                for r in active_hist
-                for e in (r["payload"].get("entry_snapshot") or [])
-                if isinstance(e, dict) and e.get("id") is not None
-            ]
-            live_entries = stale_check(needed_eids, book_ids) if needed_eids else {}
-            valid_entry_map = {}
-            for eid, item in live_entries.items():
-                if item["book_id"] not in book_ids or item["period"] not in ledger_months:
-                    continue
-                if not any(item["book_id"] == m["book_id"] and str(item["subject_code"]).startswith(m["subject_code"]) for m in members):
-                    continue
-                valid_entry_map[eid] = item
+            active_rows = [(headers[row["group_key"]], row, dict(row["payload"]))
+                           for row in active_hist]
+            live_entries = _live_entries_for_groups(
+                ctx, members, book_ids,
+                [group for _h, _r, group in active_rows]) \
+                if active_rows else []
+            kept, _dissolved = _evaluate_recon_groups(
+                ctx, card_id, active_rows, tx_map, live_entries)
             groups = []
-            for row in active_hist:
-                group = dict(row["payload"])
+            for _key, group in kept:
+                group = dict(group)
                 group.update(id=group["root_id"], active=True)
                 group["books"] = _group_books(group)
-                group_books = {item["book_id"] for item in group["books"] if isinstance(item, dict)}
-                group_books.add(group["book_id"])
-                valid = all(tx_map.get(t["id"]) and _bank_signature(tx_map[t["id"]]) == t
-                            and (not group.get("entry_snapshot")
-                                 or tx_map[t["id"]].get("owner_book_id") in (None, *group_books))
-                            and tx_map[t["id"]]["ownership"] != "CONFLICT" for t in group["bank_snapshot"]) \
-                    and all(valid_entry_map.get(e["id"]) and _entry_signature(valid_entry_map[e["id"]]) == e
-                            for e in group["entry_snapshot"])
-                group["stale"] = not valid
                 groups.append(group)
             light_model = {
                 "card": card, "books": visible_books, "members": members,
@@ -4972,7 +5205,7 @@ def candidates(card_id: int, tx_id: str = None, book_id: int = None,
         transactions = [tx for tx in transactions
                         if _text(tx.get("id")) == _text(tx_id)]
         if not transactions:
-            _fail("找不到这笔交易 —— 它可能已经因为来源变化被合并或移除。")
+            _fail("找不到这笔交易 —— 它可能已经被合并或移除。")
     if not transactions:
         _fail("这个范围内没有银行交易。")
 
@@ -5068,7 +5301,7 @@ def set_owner(card_id: int, payload: dict, ctx: Ctx = Depends(ctx_dep)):
         _fail("请选择有写权限的成员账套。", 403)
     tx = next((t for t in model["transactions"] if t["id"] == payload.get("tx_id")), None)
     if not tx:
-        _fail("交易不存在或来源已改变，请刷新。", 409)
+        _fail("交易不存在，请刷新。", 409)
     if tx.get("has_legacy_voucher") or any(tx["id"] in g["bank"] for g in model["groups"]):
         _fail("这笔交易已有凭证或核对关系，请先核实并撤销关联。", 409)
     ctx.data.insert(RECON_TABLE, {"card_id": int(card_id), "kind": "OWNER", "group_key": str(uuid4()),
@@ -5083,13 +5316,10 @@ def _confirm(ctx: Ctx, card_id: int, payload: dict, model=None):
     原来这里又重建一份，等于同一件事读两遍（那一条路由 2.4s 里有一半在
     重复读）。复用之后只读一遍。
 
-    **复用之后「来源已变化」还灵不灵**：页面那条路（页面送自己的快照来）
-    **完全没动** —— 仍然是服务器重读一遍、拿页面那份快照逐字段比。变的是
-    MCP 那条路：它的快照本来就是服务器自己刚读出来的（MCP 只送 id），
-    所以那份「两个时点比对」防的是**读与写之间那一秒里**数据变了 ——
-    复用之后这个窗口没有了，代价是：如果真的在那一秒里有人改了凭证，
-    这一组会照当时读到的那份写下去（写进去的快照与校验用的是同一份，
-    所以组内自洽；之后它会被「来源已变化」那条标出来）。
+    **复用之后组内仍然自洽**：页面那条路（页面送自己的快照来）仍然由服务器
+    重读一遍、拿页面那份快照逐字段比；MCP 那条路的快照本来就是服务器自己
+    刚读出来的，写进去的快照与校验用的是同一份。之后再改账时，核对组会按
+    当前账簿重核：差额变了或由平变不平就自动解散，没变就把快照迁到新分录。
     """
     # **一组可以跨账套**（1.5.0 起）：一段银行到账对应几本账的凭证时
     # （共享卡被多个账套共用），只要两侧合计相等就成立。
@@ -5101,7 +5331,7 @@ def _confirm(ctx: Ctx, card_id: int, payload: dict, model=None):
         _fail("不能同时指定 group_id 与 merge_group_ids。")
     if model is None:
         # 补流水或合并容缺组时，原组可能跨账套，不能用客户端送来的分录快照提示缩小读取范围，
-        # 否则只读一本账会把其余账套的分录误判为「来源已变化（stale）」。
+        # 否则只读一本账会把其余账套的分录误判为已失效。
         only_book = (
             None
             if payload.get("group_id") is not None or payload.get("merge_group_ids") is not None
@@ -5126,7 +5356,7 @@ def _confirm(ctx: Ctx, card_id: int, payload: dict, model=None):
     entries = [entry_map.get(key) for key in entry_ids]
     if (tx_ids and not all(bank)) or (entry_ids and not all(entries)) \
             or any(not e.get("reference_ok") for e in entries):
-        _fail("来源已变化或无法取得唯一分录标识，请刷新后重选。", 409)
+        _fail("无法取得唯一分录标识，请刷新后重选。", 409)
     if any(t["amount_cents"] is None or t["amount_cents"] <= 0 for t in bank + entries):
         _fail("核对金额必须明确且大于零。")
     if any(t.get("direction") not in ("IN", "OUT") for t in bank):
@@ -5316,9 +5546,9 @@ def link(card_id: int, payload: dict, ctx: Ctx = Depends(ctx_dep)):
     bank = [tx_map.get(key) for key in tx_ids]
     entries = [entry_map.get(key) for key in entry_ids]
     if any(item is None for item in bank):
-        _fail("所选银行交易不存在或来源已变化，请重新查询后再连。", 409)
+        _fail("所选银行交易不存在，请重新查询后再连。", 409)
     if any(item is None for item in entries):
-        _fail("所选账面分录不存在或来源已变化，请重新查询后再连。", 409)
+        _fail("所选账面分录不存在，请重新查询后再连。", 409)
     confirm_payload = {
         "bank": tx_ids, "entries": entry_ids,
         "note": payload.get("note"),
@@ -5349,8 +5579,6 @@ def _top_up(ctx: Ctx, card_id: int, payload: dict, model: dict):
                   if int(g.get("id")) == group_id), None)
     if not group:
         _fail("这个核对组已撤销或不存在，请刷新后重选。", 409)
-    if group.get("stale"):
-        _fail("这个核对组的来源已变化，请先核实原组再补流水。", 409)
     gap = group.get("diff_cents")
     if not isinstance(gap, int) or gap == 0:
         _fail("这个核对组没有待补的差额，不需要补流水。")
@@ -5366,7 +5594,7 @@ def _top_up(ctx: Ctx, card_id: int, payload: dict, model: dict):
         _fail("请选择要补进这个核对组的银行交易。")
     bank = [tx_map.get(key) for key in tx_ids]
     if not all(bank):
-        _fail("来源已变化或交易不存在，请刷新后重选。", 409)
+        _fail("交易不存在，请刷新后重选。", 409)
     claimed = {key for g in model.get("groups") or [] for key in g.get("bank") or []}
     if any(t["id"] in claimed for t in bank):
         _fail("所选银行交易已被另一核对组占用，请先撤销原核对。", 409)
@@ -5468,8 +5696,6 @@ def _merge_groups(ctx: Ctx, card_id: int, payload: dict, model: dict):
         group = group_by_id.get(gid)
         if not group:
             _fail("待合并的核对组已撤销或不存在，请刷新后重选。", 409)
-        if group.get("stale"):
-            _fail("待合并的容缺组来源已变化，请先核实原组再合并。", 409)
         gap = group.get("diff_cents")
         if not isinstance(gap, int) or gap == 0:
             _fail("只有未核平的容缺组可以合并。")
@@ -5519,13 +5745,13 @@ def _merge_groups(ctx: Ctx, card_id: int, payload: dict, model: dict):
 
     new_bank = [tx_map.get(key) for key in new_tx_ids]
     if new_tx_ids and not all(new_bank):
-        _fail("来源已变化或交易不存在，请刷新后重选。", 409)
+        _fail("交易不存在，请刷新后重选。", 409)
     if any(t["id"] in claimed_bank for t in new_bank):
         _fail("所选银行交易已被另一核对组占用，请先撤销原核对。", 409)
 
     new_entries = [entry_map.get(key) for key in new_entry_ids]
     if new_entry_ids and (not all(new_entries) or any(not e.get("reference_ok") for e in new_entries)):
-        _fail("来源已变化或无法取得唯一分录标识，请刷新后重选。", 409)
+        _fail("无法取得唯一分录标识，请刷新后重选。", 409)
     if any(e["id"] in claimed_other_entries for e in new_entries):
         _fail("所选账面分录已被另一核对组占用，请先撤销原核对。", 409)
 
@@ -5540,7 +5766,7 @@ def _merge_groups(ctx: Ctx, card_id: int, payload: dict, model: dict):
     existing_entries = [entry_map.get(key) for key in existing_entry_ids]
     if (existing_bank_ids and not all(existing_bank)) or not all(existing_entries) \
             or any(not e.get("reference_ok") for e in existing_entries):
-        _fail("待合并的容缺组来源已变化，请刷新后重选。", 409)
+        _fail("待合并的容缺组已失效，请刷新后重选。", 409)
 
     all_bank = existing_bank + new_bank
     all_entries = existing_entries + new_entries
