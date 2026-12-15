@@ -12,6 +12,75 @@
 
 ---
 
+## 2026-12-15 · 生产机 43.138.178.174（共享卡：改账按差额自动维护核对关联）`6a27db6`
+
+**上的是什么**：宿主整包，HEAD `6a27db686b40063791c0cf734462975b15ec9d75`（线上被替换的是 `9dff21d3075d`）。
+13 个文件、+633/−211：去掉共享卡对账的「来源已变化 / 来源变化待复核」状态与提示；
+改账后按当前账簿与流水重核生效核对组 —— 原本对平变不平的组自动解散，原本容缺且差额
+发生变化的组自动解散；差额不变或仍对平的组保留，并把分录快照、分录 id 与 CLAIM 占用
+迁到当前分录（支持改凭证重建分录及一笔拆成两笔但净额不变）。自动解散只删 `GROUP` 头、
+级联释放 `CLAIM`，`HISTORY` 留档，与手工撤销同口径。同步更新 MCP 输出、前端模型/组件、
+`ARCHITECTURE.md` 与两侧回归用例。**无 schema 变更**，`deploy/` 逐字未变。
+
+### 闸门
+
+| 闸门 | 结果 | 说明 |
+| --- | --- | --- |
+| 后端全量 pytest | **5182 passed / 26 skipped** | `-o addopts="" -n 2 -p no:randomly`，带 `PLUGIN_ENABLED=false MCP_REPORT_WRITES_ENABLED=false`；402.59 秒 |
+| 前端 `npm test` | **356 passed / 0 failed** | 含共享卡改账自动解散/保留关系与移除来源变化提示用例 |
+| 前端 `VITE_BASE=https://cdn.xins.live/ npm run build` | **通过** | vite 4.67 秒；brotli 预压缩 178 个文件，2672 KB → 782 KB |
+| 文档四闸（regroup / toc / refs / refs 反测） | **通过** | 465 个标题、44 条目录链接断链 0；段号契约成立 |
+| `tools/check-release-log.py` / `check-doc-orphans.py` | **通过** | 发布流水格式合规，23 份文档都有引用 |
+| `bash deploy/tests/test_deploy.sh` | **365 passed / 0 failed** | 发布脚本沙箱演练 |
+| `tools/check-artifact-clean.py` | **通过** | 后端 461 / deploy 52 / 前端 390 个成员，无 AppleDouble / `.DS_Store` / 编译缓存 |
+| `sha256sum --check` | 本地 3 个 OK；目标机再校验 3 个 OK | |
+| `docker build` + 镜像内断言 | **未跑** | 本次未改依赖、入口或镜像内容 |
+| **GitHub Actions** | **没跑** | 产物在本地出，CI 只做备份存档 |
+
+### 投放与发布
+
+产物本地出（`dist-artifacts/release-6a27db686b40/`，`COPYFILE_DISABLE=1`），
+五个文件投放 `/root/cwq-release-6a27db686b40/artifact/`，目标机复核校验和通过后，
+发布脚本从产物里取。四个参数一次给全（`APP_DIR` / `BACKUP_DIR` / `ARTIFACT_DIR` /
+`CWQ_DEPLOY_ALLOW_NONSTANDARD_APP_DIR=1`），`setsid` 脱离 SSH 会话。
+
+| 时刻（生产机 CST） | 事件 |
+| --- | --- |
+| 18:39:31 | 读取站点级发布参数（API `/api`、静态基址 `https://cdn.xins.live/`、OSS 上传开启） |
+| 18:39:33 | 目标机授权标记 `43.138.178.174` ✅；三个归档校验和 OK；发布脚本与现网同版（`14a1eaed335a`） |
+| 18:39:42 | 锁文件与现网一致，依赖不变；按 `requirements.lock` 完成依赖检查 |
+| 18:39:43 | 数据库备份完成（89,626,859 字节）；`schema 版本：0079_bank_statement_rule_account (head)`（与迁移前相同 ⇒ 迁移是空操作，库没动） |
+| 18:39:46 | 启动预检通过；socket 判定四项全过（`--fd` / `Requires+After` / socket active / `Listen=127.0.0.1:8000`） |
+| 18:39:47 | 代码切到 `6a27db686b40`；OSS 静态资源 180 个文件，上传 103 个、跳过 77 个已存在 |
+| 18:39:52 | 边缘缓存校正 180 个带 ACAO、0 个异常 |
+| 18:40:06 | 前端 `dist -> releases/dist-6a27db686b40-20261215-183933` |
+| 18:40:12 | `/api/health` 应答；前端在服务且版本对账通过 |
+| 18:40:14 | 7/7 发布后体检通过，**退出码 0，发布完成**（全程约 43 秒） |
+
+日志 `/root/deploy-6a27db686b40.log`，退出码 `/root/deploy-6a27db686b40.exit`（= **0**）。
+
+### 发布后核验（生产，只读）
+
+| 检查 | 结果 |
+| --- | --- |
+| `systemctl is-active cwq-api` / `cwq-api.socket` | `active` / `active`；`NRestarts=0` |
+| `https://acct.xins.live/api/health` | `200`，`{"ok":true,"service":"cwq-accounting","env":"prod"}` |
+| `runtime-config.js` 的 `version` | `6a27db686b40` |
+| `frontend/dist` 指向 | `releases/dist-6a27db686b40-20261215-183933` |
+| 入口 `index-BMuyW6aD.js`（CDN） | **sha256 与本地构建一致**（`4c7d6079…`），`200`、330,971 字节 |
+| 线上后端包含本次维护逻辑 | `_evaluate_recon_groups` 已在生产 `sharedcard/service.py` |
+| 线上前端无「来源已变化」提示 | `dist/assets` 中检索无命中 |
+| `POST /api/mcp` | `401`（到达源站） |
+| 重启后日志 | `journalctl -u cwq-api --since 18:40:06 -p warning` 无条目 |
+
+### 已知问题 / 待办
+
+- 没有在生产页面上用浏览器登录实操一遍改账后的自动解散；替代证据是完整后端/前端用例与线上入口 chunk 字节一致。
+- 已打开着的浏览器窗口要刷新一次，旧 chunk 会 404。
+- `docker build` 与 GitHub Actions 未跑；产物由本地按 CI 同款命令生成。
+
+---
+
 ## 2026-12-15 · 生产机 43.138.178.174（UFO 报表模板兼容）`9dff21d`
 
 **上的是什么**：宿主整包，HEAD `9dff21d3075dcf9eadd6a9adbc080e78ab3ff5dd`（线上被替换的是 `8a4b5a40b6fd`）。
