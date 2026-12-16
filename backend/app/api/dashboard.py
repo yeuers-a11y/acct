@@ -26,7 +26,7 @@ from app.accounting import dashboard as svc
 from app.accounting.years import resolve_year
 from app.core.db import get_db
 from app.core.deps import get_my_book
-from app.core.money import money_str
+from app.core.money import MONEY_ROUNDING, money_str
 from app.core.version_cache import book_version_stamp, cached_response
 from app.models import Book
 
@@ -48,7 +48,8 @@ def _pct(current: Decimal, base: Decimal) -> Optional[str]:
     """
     if base == ZERO:
         return None
-    value = ((current - base) / base * Decimal(100)).quantize(Decimal("0.01"))
+    value = ((current - base) / base * Decimal(100)).quantize(
+        Decimal("0.01"), rounding=MONEY_ROUNDING)
     return f"{value:f}"
 
 
@@ -105,7 +106,8 @@ def _breakdown(data: dict) -> dict:
             "amount": money_str(r["amount"]),
             # 占比给百分比字符串（两位小数），前端不再自己算 ——
             # 占比是口径的一部分，不该由展示层推。
-            "share": (r["share"] * 100).quantize(Decimal("0.01")).__format__("f"),
+            "share": (r["share"] * 100).quantize(
+                Decimal("0.01"), rounding=MONEY_ROUNDING).__format__("f"),
         } for r in rows],
         # 有发生额的科目数、以及前 N 名之外那一截的合计。
         # 页面把它并成一条「其他（N 项）」—— 只列前六名而不说
@@ -115,7 +117,8 @@ def _breakdown(data: dict) -> dict:
         # 尾巴那一截的占比：**按全量算**，跟前面几条同一把尺。
         # 不给的话「其他」那条只剩金额与条长，读者得自己拿总去除 ——
         # 而条长是按最大项归一的，跟占比不是一回事。
-        "rest_share": ((rest / total) * 100).quantize(Decimal("0.01")).__format__("f") if total else "0.00",
+        "rest_share": ((rest / total) * 100).quantize(
+            Decimal("0.01"), rounding=MONEY_ROUNDING).__format__("f") if total else "0.00",
         "total": money_str(total),
     }
 

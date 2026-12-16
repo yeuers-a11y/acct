@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import calendar
 import functools
+import hashlib
 import html
 import urllib.parse
 from copy import deepcopy
@@ -21,11 +22,12 @@ from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pydantic import BaseModel, Field
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
 from app.api.vouchers import _book_subjects, _serialize
+from app.core.business_time import business_today
 from app.core.db import get_db
 from app.core.deps import (get_book_link, get_current_user, get_my_book, normalize_role,
                             require_book_write)
@@ -429,6 +431,11 @@ def create_template(payload: TemplateIn, book: Book = Depends(get_my_book),
         content = validate_template(payload.scope, payload.content)
     except ValueError as e:
         raise HTTPException(400, str(e))
+    if payload.is_default:
+        _lock_default_group(
+            db, payload.scope,
+            user.id if payload.private else None,
+            None if payload.private else book.id)
     t = PrintTemplate(
         book_id=None if payload.private else book.id,
         user_id=user.id if payload.private else None,
@@ -480,6 +487,12 @@ def update_template(template_id: int, payload: TemplatePatch, book: Book = Depen
         _require_global_template_write(link, user)
     # 私有副本（t.user_id == user.id）：只有主人自己看得见，也就只有他自己有资格
     # 改 —— 管理员也不开后门，「仅自己可见」要真的只有自己。
+    will_be_default = (
+        payload.is_default if payload.is_default is not None else t.is_default)
+    if will_be_default:
+        # 必须在改自身内容、尤其是 flush 之前拿组锁。否则两个并发切换会先
+        # 各锁住自己那一行，再抢组锁去清对方那一行，形成反向等待。
+        _lock_default_group(db, t.scope, t.user_id, t.book_id)
     before = t.content
     # 局部更新：先把补丁叠到「已保存的模板」上，再叠加内置默认值兜底。
     # 直接把补丁丢给 validate_template 会让默认值里的 paper/margins 盖掉用户已保存的值。
@@ -565,6 +578,7 @@ def _clear_other_defaults(db: Session, keep: PrintTemplate) -> None:
     #
     # NULL 在这里是「某一层的全体」，不是「没填」，所以两个条件都写成
     # 三值逻辑里的 IS NULL 分支（照抄 book_id 的老写法）。
+    _lock_default_group(db, keep.scope, keep.user_id, keep.book_id)
     db.query(PrintTemplate).filter(
         PrintTemplate.scope == keep.scope, PrintTemplate.id != keep.id,
         PrintTemplate.is_default.is_(True),
@@ -573,6 +587,17 @@ def _clear_other_defaults(db: Session, keep: PrintTemplate) -> None:
         PrintTemplate.book_id == keep.book_id if keep.book_id is not None
         else PrintTemplate.book_id.is_(None)
     ).update({PrintTemplate.is_default: False}, synchronize_session=False)
+
+
+def _lock_default_group(db: Session, scope: str, user_id: Optional[int],
+                        book_id: Optional[int]) -> None:
+    """把同一个默认模板组的切换串行化，锁必须先于修改组内任何模板行。"""
+    digest = hashlib.blake2b(
+        f"print-default:{scope}:{user_id}:{book_id}".encode("utf-8"),
+        digest_size=8,
+    ).digest()
+    db.execute(select(func.pg_advisory_xact_lock(
+        int.from_bytes(digest, "big", signed=True))))
 
 
 def _fork_private(db: Session, user: SysUser, src: PrintTemplate) -> PrintTemplate:
@@ -595,6 +620,8 @@ def _fork_private(db: Session, user: SysUser, src: PrintTemplate) -> PrintTempla
     )
     if existing is not None:
         return existing
+    if src.is_default:
+        _lock_default_group(db, src.scope, user.id, None)
     t = PrintTemplate(
         book_id=None, user_id=user.id, forked_from_id=src.id,
         scope=src.scope, name=src.name, paper=src.paper,
@@ -1087,7 +1114,7 @@ def _ledger_book_context(db: Session, book: Book, period: Period,
     ctx["subject"] = subject_name or ""
     ctx["subject_code"] = subject_code or ""
     ctx["preparer"] = (user.real_name or user.username or "") if user else ""
-    ctx["print_date"] = print_date or date.today().strftime("%Y.%m.%d")
+    ctx["print_date"] = print_date or business_today().strftime("%Y.%m.%d")
     return ctx
 
 
@@ -1455,7 +1482,7 @@ def _render_scope(
             db, book, period,
             period=ledger_book_period_label(bal_from.code if bal_from else None,
                                             period.code))
-        ctx["print_date"] = print_date or date.today().strftime("%Y.%m.%d")
+        ctx["print_date"] = print_date or business_today().strftime("%Y.%m.%d")
         # 分页按**纸面高度**算（表头折行、科目名折行都会让行变高）：
         # 固定行数切页会把页脚挤到第二张纸上，而页眉还印着「1-1」。
         chunks = balance_page_plan(tpl, pv_rows)
@@ -1621,7 +1648,7 @@ def print_vouchers(book_id: int, period_id: Optional[int] = None,
 @router.get("/balance.html")
 def print_balance(book_id: int, period_id: Optional[int] = None,
                   from_period_id: Optional[int] = None,
-                  template_id: Optional[int] = None, include_unposted: bool = Query(False),
+                  template_id: Optional[int] = None, include_unposted: bool = Query(True),
                   subject_scope: str = Query("all"),
                   orientation: Optional[str] = None,
                   book: Book = Depends(get_my_book), db: Session = Depends(get_db),
@@ -1650,7 +1677,7 @@ def _print_date_arg(raw: Optional[str]) -> Optional[str]:
 @router.get("/general-ledger.html")
 def print_general(book_id: int, period_id: Optional[int] = None,
                   from_period_id: Optional[int] = None, template_id: Optional[int] = None,
-                  include_unposted: bool = Query(False),
+                  include_unposted: bool = Query(True),
                   subject_id: Optional[int] = None,
                   print_date: Optional[str] = None,
                   skip_empty: bool = Query(True),
@@ -1683,7 +1710,7 @@ def print_detail(book_id: int, subject_id: Optional[int] = None,
                  period_id: Optional[int] = None,
                  from_period_id: Optional[int] = None, template_id: Optional[int] = None,
                  from_subject_id: Optional[int] = None, to_subject_id: Optional[int] = None,
-                 include_unposted: bool = Query(False),
+                 include_unposted: bool = Query(True),
                  print_date: Optional[str] = None,
                  skip_empty: bool = Query(True),
                  orientation: Optional[str] = None,
@@ -1835,7 +1862,7 @@ def export_vouchers(book_id: int, period_id: Optional[int] = None, book: Book = 
 def export_balance(book_id: int, period_id: Optional[int] = None,
                    from_period_id: Optional[int] = None,
                    book: Book = Depends(get_my_book),
-                   db: Session = Depends(get_db), include_unposted: bool = Query(False),
+                   db: Session = Depends(get_db), include_unposted: bool = Query(True),
                    subject_scope: str = Query("all")):
     """科目余额表导出。带 from_period_id 导出的是那一段区间。
 
@@ -1877,7 +1904,7 @@ def export_general(book_id: int, period_id: Optional[int] = None,
                    print_date: Optional[str] = None,
                    skip_empty: bool = Query(True),
                    book: Book = Depends(get_my_book), db: Session = Depends(get_db),
-                   include_unposted: bool = Query(False),
+                   include_unposted: bool = Query(True),
                    user: SysUser = Depends(get_current_user)):
     from app.printing import excel as xl
     """总账导出（用友式）：**一个一级科目一张工作表**。
@@ -1974,7 +2001,7 @@ def export_detail_ledger(book_id: int, subject_id: Optional[int] = None,
                          from_period_id: Optional[int] = None,
                          from_subject_id: Optional[int] = None,
                          to_subject_id: Optional[int] = None,
-                         include_unposted: bool = Query(False),
+                         include_unposted: bool = Query(True),
                          print_date: Optional[str] = None,
                          skip_empty: bool = Query(True),
                          book: Book = Depends(get_my_book), db: Session = Depends(get_db),

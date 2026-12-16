@@ -22,6 +22,8 @@
 """
 from __future__ import annotations
 
+import logging
+from collections.abc import Iterator
 from decimal import Decimal
 from typing import Any
 from uuid import uuid4
@@ -41,6 +43,8 @@ from app.models.sharedcard import (SharedCardAlloc, SharedCardCard,
 from app.models.system import SysUser, UserBook
 
 __all__ = ["Ctx", "ctx_dep", "TABLES", "visible_card_clause"]
+
+log = logging.getLogger("cwq.sharedcard")
 
 
 class _SkipReconRefresh(Exception):
@@ -755,7 +759,14 @@ class _Statement:
     def read(self, book_id: int):
         return caps.statement_read(self._ctx.db, self._ctx.user, book_id)
 
-    def delete(self, relative_path: str, *, book_id=None):
+    def delete(self, relative_path: str, *, book_id=None, defer=False):
+        if defer and not self._ctx._autocommit:
+            path = caps.statement_delete_path(
+                self._ctx.db, self._ctx.user, relative_path, book_id=book_id)
+            from app.bankstatement import storage as bs_storage
+
+            self._ctx.after_commit(lambda: bs_storage.delete(path))
+            return {"deleted": True}
         return caps.statement_delete(self._ctx.db, self._ctx.user, relative_path,
                                      book_id=book_id)
 
@@ -767,6 +778,7 @@ class Ctx:
         self.db = db
         self.user = user
         self._autocommit = bool(autocommit)
+        self._after_commit = []
         self.data = _Data(self)
         self.statement = _Statement(self)
         # 请求作用域的备忘。**不是跨请求缓存** —— 用户可见的数字必须实时
@@ -775,6 +787,37 @@ class Ctx:
         self._subject_memo: dict[tuple[int, int], list] = {}
         self._period_memo: dict[int, list] = {}
         self._engine_memo: dict[tuple[int, bool], object] = {}
+
+    def after_commit(self, callback) -> None:
+        """把不可回滚的副作用排到数据库提交成功之后。"""
+        if self._autocommit:
+            callback()
+        else:
+            self._after_commit.append(callback)
+
+    def on_rollback(self, callback) -> None:
+        """登记只在请求事务回滚时执行的清理；自动提交模式没有可回滚的外层事务。"""
+        if not self._autocommit:
+            from app.core.hooks import rollback_cleanup
+            rollback_cleanup(self.db, callback)
+
+    def commit(self) -> None:
+        try:
+            self.db.commit()
+        except Exception:
+            self.db.rollback()
+            self._after_commit.clear()
+            raise
+        callbacks, self._after_commit = self._after_commit, []
+        for callback in callbacks:
+            try:
+                callback()
+            except Exception:  # noqa: BLE001 - 业务已提交，清理失败不能伪装成回滚
+                log.exception("共享卡提交后的文件清理失败")
+
+    def rollback(self) -> None:
+        self.db.rollback()
+        self._after_commit.clear()
 
     def _subject_rows(self, book_id: int, year: int | None = None):
         """本请求内的年度科目表（ORM 行），按 (账套, 年度) 只查一次。
@@ -1455,10 +1498,14 @@ class Ctx:
             raise HTTPException(400, "审计事件标识无效")
         log(self.db, action="sharedcard." + action, entity="sharedcard",
             entity_id=action[:64], user=self.user)
+        if self._autocommit:
+            self.db.commit()
+        else:
+            self.db.flush()
 
 
 def ctx_dep(db: Session = Depends(get_db),
-            user: SysUser = Depends(get_current_user)) -> Ctx:
+            user: SysUser = Depends(get_current_user)) -> Iterator[Ctx]:
     """请求作用域的上下文。
 
     **顺带做授权**：共享卡是「管理员逐个授权」的（插件时代 ``access_default``
@@ -1468,4 +1515,11 @@ def ctx_dep(db: Session = Depends(get_db),
     from app.sharedcard.access import require_sharedcard_access
 
     require_sharedcard_access(db, user)
-    return Ctx(db, user)
+    ctx = Ctx(db, user, autocommit=False)
+    try:
+        yield ctx
+    except Exception:
+        ctx.rollback()
+        raise
+    else:
+        ctx.commit()

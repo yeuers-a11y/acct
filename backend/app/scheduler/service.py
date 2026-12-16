@@ -11,13 +11,13 @@ import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
-from zoneinfo import ZoneInfo
 
 from croniter import croniter
 from sqlalchemy import and_, func, or_, select, text, update
 
 from app.accounting.audit_helper import log as write_audit
 from app.backup import service as backup_service
+from app.core.business_time import BUSINESS_TZ
 from app.core import system_settings
 from app.core.db import SessionLocal
 from app.maintenance import prune_log_tables
@@ -26,7 +26,6 @@ from app.models import (SCOPE_SYSTEM, STATUS_FAILED, TIER_DAILY, AuditLog, Backu
 from app.models.system import SysUser
 
 log = logging.getLogger(__name__)
-BUSINESS_TZ = ZoneInfo("Asia/Shanghai")
 LEASE_SECONDS = 600
 #: 租约续期的间隔（秒）。**必须显著小于租约本身** —— 续期失败到租约过期
 #: 之间留出的时间，就是「另一个 worker 接管而前一个还在跑」的窗口。

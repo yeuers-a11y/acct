@@ -224,6 +224,35 @@ DROP TRIGGER IF EXISTS trg_entry_lock_guard ON entry;
 CREATE TRIGGER trg_entry_lock_guard BEFORE INSERT OR UPDATE OR DELETE ON entry
     FOR EACH ROW EXECUTE FUNCTION fn_entry_lock_guard();
 
+-- UPDATE 分录还允许修改 voucher_id。原守卫只看新凭证的状态，于是把分录从一张
+-- 已记账的普通凭证改挂到未记账凭证，就能从源头搬空已记账凭证。
+-- 此触发器名排在 ``trg_entry_lock_guard`` 之后：前一个触发器已经拿到新旧期间的
+-- 共享锁，与结账互斥，这里再读旧凭证状态不会被并发记账穿透。
+CREATE OR REPLACE FUNCTION fn_entry_move_guard() RETURNS trigger AS $$
+DECLARE
+    v_status text;
+    v_source text;
+    v_no     text;
+BEGIN
+    SELECT status, source, voucher_no
+      INTO v_status, v_source, v_no
+      FROM voucher
+     WHERE id = OLD.voucher_id;
+
+    IF v_status = 'POSTED' AND v_source <> 'CARRY_FORWARD' THEN
+        RAISE EXCEPTION '凭证 % 已记账，不能把它的分录改挂到别的凭证；如需改动请先反记账',
+            v_no USING ERRCODE = 'check_violation';
+    END IF;
+    RETURN NEW;
+END; $$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_entry_lock_guard_move ON entry;
+CREATE TRIGGER trg_entry_lock_guard_move
+    BEFORE UPDATE OF voucher_id ON entry
+    FOR EACH ROW
+    WHEN (OLD.voucher_id IS DISTINCT FROM NEW.voucher_id)
+    EXECUTE FUNCTION fn_entry_move_guard();
+
 -- ---------- 2b. 已记账凭证锁定 ----------
 -- 「已记账」意味着这张凭证的每一笔分录已经被总账、科目余额表、报表引用。
 -- 事后直接改它，报表里的数和凭证里写的数就对不上，而且没有任何痕迹说明
@@ -235,6 +264,16 @@ CREATE TRIGGER trg_entry_lock_guard BEFORE INSERT OR UPDATE OR DELETE ON entry
 --   3) 结转凭证（CARRY_FORWARD）由系统生成，「重新结转损益」要能整张重做
 CREATE OR REPLACE FUNCTION fn_posted_voucher_guard() RETURNS trigger AS $$
 BEGIN
+    -- source 决定这张凭证是否享有系统结转凭证的改删豁免，取值只能由创建者
+    -- 在 INSERT 时确定。若允许 UPDATE 重标来源，一张手工凭证可以在变成
+    -- POSTED 的同一条语句里改成 CARRY_FORWARD，此后分录保护与已记账保护
+    -- 都会把它当成系统凭证放行。当前所有业务路径都不改来源；这里让
+    -- “来源是创建事实”成为库级不变量。
+    IF TG_OP = 'UPDATE' AND NEW.source IS DISTINCT FROM OLD.source THEN
+        RAISE EXCEPTION '凭证 % 的来源创建后不可修改', OLD.voucher_no
+            USING ERRCODE = 'check_violation';
+    END IF;
+
     IF TG_OP = 'UPDATE' THEN
         -- 唯一合法的状态跳转：未记账 → 已记账，及它的反向
         IF NEW.status IS DISTINCT FROM OLD.status THEN
@@ -283,27 +322,52 @@ CREATE TRIGGER trg_posted_voucher_guard BEFORE UPDATE OR DELETE ON voucher
 CREATE OR REPLACE FUNCTION fn_check_voucher_balance() RETURNS trigger AS $$
 DECLARE
     v_voucher_id bigint;
+    v_voucher_ids bigint[];
     v_debit  numeric;
     v_credit numeric;
+    v_count  bigint;
+    v_status text;
+    v_i integer;
 BEGIN
     IF TG_TABLE_NAME = 'voucher' THEN
         -- 空凭证检查：触发器挂在 voucher 上
-        v_voucher_id := CASE WHEN TG_OP = 'DELETE' THEN OLD.id ELSE NEW.id END;
+        v_voucher_ids := ARRAY[
+            CASE WHEN TG_OP = 'DELETE' THEN OLD.id ELSE NEW.id END
+        ];
     ELSIF TG_OP = 'DELETE' THEN
-        v_voucher_id := OLD.voucher_id;
+        v_voucher_ids := ARRAY[OLD.voucher_id];
+    ELSIF TG_OP = 'UPDATE' THEN
+        -- 分录改挂凭证时，移出凭证也必须重新平衡；只查新凭证会把旧凭证留在
+        -- 不平或空壳状态，而提交时不会再有人复核它。
+        v_voucher_ids := ARRAY[OLD.voucher_id, NEW.voucher_id];
     ELSE
-        v_voucher_id := NEW.voucher_id;
+        v_voucher_ids := ARRAY[NEW.voucher_id];
     END IF;
 
-    SELECT COALESCE(SUM(amount) FILTER (WHERE direction = 'DEBIT'),  0),
-           COALESCE(SUM(amount) FILTER (WHERE direction = 'CREDIT'), 0)
-      INTO v_debit, v_credit
-      FROM entry WHERE voucher_id = v_voucher_id;
+    FOR v_i IN 1..array_length(v_voucher_ids, 1) LOOP
+        v_voucher_id := v_voucher_ids[v_i];
+        IF v_i > 1 AND v_voucher_id = v_voucher_ids[v_i - 1] THEN
+            CONTINUE;
+        END IF;
 
-    IF v_debit <> v_credit THEN
-        RAISE EXCEPTION '凭证 % 借贷不平衡：借方 % / 贷方 %', v_voucher_id, v_debit, v_credit
-            USING ERRCODE = 'check_violation';
-    END IF;
+        SELECT COUNT(*),
+               COALESCE(SUM(amount) FILTER (WHERE direction = 'DEBIT'),  0),
+               COALESCE(SUM(amount) FILTER (WHERE direction = 'CREDIT'), 0)
+          INTO v_count, v_debit, v_credit
+          FROM entry WHERE voucher_id = v_voucher_id;
+
+        SELECT status INTO v_status FROM voucher WHERE id = v_voucher_id;
+        IF v_status = 'POSTED' AND v_count = 0 THEN
+            RAISE EXCEPTION '已记账凭证 % 没有任何分录', v_voucher_id
+                USING ERRCODE = 'check_violation';
+        END IF;
+
+        IF v_debit <> v_credit THEN
+            RAISE EXCEPTION '凭证 % 借贷不平衡：借方 % / 贷方 %',
+                v_voucher_id, v_debit, v_credit
+                USING ERRCODE = 'check_violation';
+        END IF;
+    END LOOP;
     RETURN NULL;
 END; $$ LANGUAGE plpgsql;
 
@@ -315,17 +379,13 @@ CREATE CONSTRAINT TRIGGER trg_entry_balance
 
 -- 凭证层的**借贷平衡复核**（延迟到事务提交时校验）。
 --
--- **它不拦空凭证。** 一条分录都没有时，借方合计与贷方合计都是 0，
--- 而 0 = 0 —— 平衡检查是过的，本触发器放行。
--- （本条注释原来宣称本触发器会拦住「一条分录都没有」的凭证，与实现不符：
---  实现里只有 ``v_debit <> v_credit`` 这一条判据，没有「分录条数为 0」的判据。
---  空凭证是在**应用层**拦的 —— ``accounting/vouchers._validate_entries``
---  的「凭证至少需要一条分录」。**这里刻意不改触发器的行为**：
---  改触发器函数体就得让存量库重放一遍（迁移），那是另一件事，
---  而应用层那道闸已经挡住了空凭证。）
+-- 凭证在进入已记账状态时，以及分录被删到一条不剩时，都必须在提交前复核。
+-- 只有已记账凭证受这条约束：尚未完成的草稿仍由应用层拒绝空提交，数据库不把
+-- 中间态当成已经进入账簿的事实。凭证删除后分录级联消失时，v_status 为空，
+-- 不会被误判成空凭证。
 DROP TRIGGER IF EXISTS trg_voucher_balance ON voucher;
 CREATE CONSTRAINT TRIGGER trg_voucher_balance
-    AFTER INSERT ON voucher
+    AFTER INSERT OR UPDATE OF status ON voucher
     DEFERRABLE INITIALLY DEFERRED
     FOR EACH ROW EXECUTE FUNCTION fn_check_voucher_balance();
 
@@ -394,20 +454,18 @@ BEGIN
         --
         -- 与 app/accounting/subjects.py::subject_facts / update_subject 同口径，
         -- 两边都错才会被 tests/test_subject_year_code_subtree.py 的同源断言抓住。
-        -- 深度上限 32 与引擎的 guard < 32 对齐：科目树不该有环，万一有也不能把
-        -- 触发器挂死在这里。
+        -- 用 UNION（不是 UNION ALL）自动去重，既不限制合法科目树深度，也能在
+        -- 存量脏数据意外成环时停止扩展；不能再按固定层数截断，否则深层余额和
+        -- 凭证会被漏看，父科目反而能被改编码/改造口径。
         IF EXISTS (
             WITH RECURSIVE sub AS (
-                SELECT s.id, 0 AS depth
-                FROM subject s
-                WHERE s.id = OLD.id
-                UNION ALL
-                SELECT c.id, sub.depth + 1
+                SELECT s.id FROM subject s WHERE s.id = OLD.id
+                UNION
+                SELECT c.id
                 FROM subject c
                 JOIN sub ON c.parent_id = sub.id
                 WHERE c.book_id = OLD.book_id
                   AND c.year = OLD.year
-                  AND sub.depth < 32
             )
             SELECT 1
             FROM entry e
@@ -419,16 +477,13 @@ BEGIN
               AND v.status = 'POSTED'
         ) OR EXISTS (
             WITH RECURSIVE sub AS (
-                SELECT s.id, 0 AS depth
-                FROM subject s
-                WHERE s.id = OLD.id
-                UNION ALL
-                SELECT c.id, sub.depth + 1
+                SELECT s.id FROM subject s WHERE s.id = OLD.id
+                UNION
+                SELECT c.id
                 FROM subject c
                 JOIN sub ON c.parent_id = sub.id
                 WHERE c.book_id = OLD.book_id
                   AND c.year = OLD.year
-                  AND sub.depth < 32
             )
             SELECT 1
             FROM period_opening po
@@ -445,8 +500,39 @@ BEGIN
     IF TG_OP = 'UPDATE'
        AND (NEW.direction IS DISTINCT FROM OLD.direction
          OR NEW.category IS DISTINCT FROM OLD.category) THEN
-        IF EXISTS (SELECT 1 FROM entry WHERE subject_id = OLD.id) THEN
-            RAISE EXCEPTION '科目 % 已被凭证使用，不能修改类别/余额方向', OLD.code
+        -- 类别与方向决定这笔余额归到哪张报表、以及正负如何解释。只查本科目
+        -- 自己不够：父科目通常没有自己的分录，余额全在子树上；只有期初、
+        -- 尚无凭证的科目也一样会被改向重新解释。两者都与编码守卫使用同一棵
+        -- 子树范围，未记账分录同样算真实引用（改了类别后将来一记账就变账）。
+        IF EXISTS (
+            WITH RECURSIVE sub AS (
+                SELECT s.id FROM subject s WHERE s.id = OLD.id
+                UNION
+                SELECT c.id
+                  FROM subject c
+                  JOIN sub ON c.parent_id = sub.id
+                 WHERE c.book_id = OLD.book_id
+                   AND c.year = OLD.year
+            )
+            SELECT 1 FROM entry
+             WHERE subject_id IN (SELECT id FROM sub)
+        ) OR EXISTS (
+            WITH RECURSIVE sub AS (
+                SELECT s.id FROM subject s WHERE s.id = OLD.id
+                UNION
+                SELECT c.id
+                  FROM subject c
+                  JOIN sub ON c.parent_id = sub.id
+                 WHERE c.book_id = OLD.book_id
+                   AND c.year = OLD.year
+            )
+            SELECT 1 FROM period_opening
+             WHERE subject_id IN (SELECT id FROM sub)
+               AND amount <> 0
+        ) THEN
+            RAISE EXCEPTION
+                '科目 % 或其下级已被凭证使用、已有非零期初，不能修改类别/余额方向',
+                OLD.code
                 USING ERRCODE = 'check_violation';
         END IF;
     END IF;
@@ -541,6 +627,60 @@ CREATE CONSTRAINT TRIGGER trg_subject_leaf_parent_guard
     AFTER INSERT OR UPDATE OF parent_id ON subject
     DEFERRABLE INITIALLY DEFERRED
     FOR EACH ROW EXECUTE FUNCTION fn_subject_leaf_parent_guard();
+
+-- 父子关系必须是一棵树。两个并发请求各自把对方设为父级时，单看每一行都合法，
+-- 提交后却形成环；账簿上卷遇环只能按深度截断，余额会静默漏掉祖先。
+-- 先按账套和年度取事务级锁，再沿新父级向上找自己：后到者必须等先到者提交，
+-- 因而能看到对方刚建立的父子关系并拒绝补上环的最后一条边。
+CREATE OR REPLACE FUNCTION fn_subject_cycle_guard() RETURNS trigger AS $$
+DECLARE
+    v_cycle boolean;
+BEGIN
+    IF NEW.parent_id IS NULL THEN
+        RETURN NEW;
+    END IF;
+    IF TG_OP = 'UPDATE' AND NEW.parent_id IS NOT DISTINCT FROM OLD.parent_id THEN
+        RETURN NEW;
+    END IF;
+
+    PERFORM pg_advisory_xact_lock(
+        hashtextextended(
+            'subject-tree:' || NEW.book_id::text || ':' || NEW.year::text, 0
+        )
+    );
+
+    IF NEW.parent_id = NEW.id THEN
+        RAISE EXCEPTION '科目 % 不能把自己设为上级', NEW.id
+            USING ERRCODE = 'check_violation';
+    END IF;
+
+    WITH RECURSIVE ancestors(id, parent_id, seen) AS (
+        SELECT p.id, p.parent_id, ARRAY[p.id]
+          FROM subject p
+         WHERE p.id = NEW.parent_id
+           AND p.book_id = NEW.book_id
+           AND p.year = NEW.year
+        UNION ALL
+        SELECT p.id, p.parent_id, a.seen || p.id
+          FROM ancestors a
+          JOIN subject p ON p.id = a.parent_id
+         WHERE p.book_id = NEW.book_id
+           AND p.year = NEW.year
+           AND NOT p.id = ANY(a.seen)
+    )
+    SELECT EXISTS (SELECT 1 FROM ancestors WHERE id = NEW.id) INTO v_cycle;
+
+    IF v_cycle THEN
+        RAISE EXCEPTION '科目 % 不能挂到自己的下级 % 下面（会形成循环）',
+            NEW.id, NEW.parent_id USING ERRCODE = 'check_violation';
+    END IF;
+    RETURN NEW;
+END; $$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_subject_cycle_guard ON subject;
+CREATE TRIGGER trg_subject_cycle_guard
+    BEFORE INSERT OR UPDATE OF parent_id ON subject
+    FOR EACH ROW EXECUTE FUNCTION fn_subject_cycle_guard();
 
 -- ---------- 5c. 年度一致性：科目、分录、期初必须在同一个年度 ----------
 --
@@ -733,7 +873,10 @@ END; $$ LANGUAGE plpgsql;
 
 CREATE OR REPLACE FUNCTION fn_subject_full_path_cascade() RETURNS trigger AS $$
 BEGIN
-    IF pg_trigger_depth() < 16 AND NEW.full_path IS DISTINCT FROM OLD.full_path THEN
+    -- 科目树不能成环已有 fn_subject_cycle_guard 独立保证，级联因此必然收敛。
+    -- 这里不能再按深度截断：路径会被搜索与展示直接当读模型使用，深层科目
+    -- 保留旧祖先名时不会报错，只会让它们从新名称下"消失"。
+    IF NEW.full_path IS DISTINCT FROM OLD.full_path THEN
         UPDATE subject
            SET full_path = NEW.full_path || ' › ' || COALESCE(name, '')
          WHERE parent_id = NEW.id
@@ -776,6 +919,28 @@ END; $$ LANGUAGE plpgsql;
 DROP TRIGGER IF EXISTS trg_opening_guard ON period_opening;
 CREATE TRIGGER trg_opening_guard BEFORE UPDATE ON period_opening
     FOR EACH ROW EXECUTE FUNCTION fn_opening_guard();
+
+-- 期初的科目必须与期初行属于同一账套。年度另有
+-- fn_opening_subject_year_guard 把关，两者合起来才是完整归属。
+CREATE OR REPLACE FUNCTION fn_period_opening_book_guard() RETURNS trigger AS $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1
+          FROM subject s
+         WHERE s.id = NEW.subject_id
+           AND s.book_id = NEW.book_id
+    ) THEN
+        RAISE EXCEPTION '期初科目 % 不属于账套 %，不能写入这条期初余额',
+            NEW.subject_id, NEW.book_id
+            USING ERRCODE = 'check_violation';
+    END IF;
+    RETURN NEW;
+END; $$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_period_opening_book_guard ON period_opening;
+CREATE TRIGGER trg_period_opening_book_guard
+    BEFORE INSERT OR UPDATE ON period_opening
+    FOR EACH ROW EXECUTE FUNCTION fn_period_opening_book_guard();
 
 -- =====================================================================
 -- 迁移：取消「公司」实体，公司名下沉为账套属性
@@ -1108,15 +1273,25 @@ BEGIN
         ALTER TABLE period ADD CONSTRAINT uq_period_book_ord UNIQUE (book_id, ord);
     END IF;
 
-    -- 按**列**找现存外键再删，而不是按名字：0003 的幂等性漏洞（P3-2）就在这里 ——
-    -- 「约束同名但删除动作不同」时它会因为名字相同而不删、紧接着 ADD 同名约束，
-    -- 于是 upgrade 直接失败。这里按列找、按名字删，对任何状态都收敛。
+    -- 按**完整的列组合**找现存外键再删，而不是按名字，也不是只碰
+    -- 「含 book_id 的任意一条」。entry 后来又有了 book_id + subject_id
+    -- 的复合外键；只凭 book_id 加 LIMIT 1 会随机挑中它，误把它删掉后再新增
+    -- 一条已经存在的 fk_entry_book_period，迁移在重放本文件时当场失败。
+    -- 约束被换过名字时仍要收敛，所以按两列的有序 attnum 组合认。
     SELECT c.conname INTO v_fk
       FROM pg_constraint c
-      JOIN pg_attribute a
-        ON a.attrelid = c.conrelid AND a.attnum = ANY (c.conkey)
-       AND a.attname = 'book_id' AND a.attnum > 0 AND NOT a.attisdropped
-     WHERE c.conrelid = 'entry'::regclass AND c.contype = 'f'
+     WHERE c.conrelid = 'entry'::regclass
+       AND c.contype = 'f'
+       AND c.conkey = ARRAY[
+           (SELECT a.attnum FROM pg_attribute a
+             WHERE a.attrelid = 'entry'::regclass
+               AND a.attname = 'book_id'
+               AND a.attnum > 0 AND NOT a.attisdropped),
+           (SELECT a.attnum FROM pg_attribute a
+             WHERE a.attrelid = 'entry'::regclass
+               AND a.attname = 'period_ord'
+               AND a.attnum > 0 AND NOT a.attisdropped)
+       ]
      LIMIT 1;
     IF v_fk IS DISTINCT FROM 'fk_entry_book_period' THEN
         IF v_fk IS NOT NULL THEN

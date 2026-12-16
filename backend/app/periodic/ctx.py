@@ -83,7 +83,18 @@ class _Data:
         stmt = stmt.offset(max(0, int(offset))).limit(max(1, min(int(limit), 500)))
         return [_row_dict(model, obj) for obj in self._ctx.db.scalars(stmt).all()]
 
-    def insert(self, name: str, values: dict, *, book_id=None) -> dict:
+    def lock(self, name: str, ident: int, *, book_id=None) -> dict | None:
+        """锁住一行并返回当前值，供“先检查关联记录、再改配置”的入口使用。"""
+        model, _ = self._table(name)
+        stmt = (select(model)
+                .where(self._scope(model, book_id, write=True),
+                       model.id == int(ident))
+                .with_for_update())
+        obj = self._ctx.db.scalar(stmt)
+        return _row_dict(model, obj) if obj is not None else None
+
+    def insert(self, name: str, values: dict, *, book_id=None,
+               commit: bool = True) -> dict:
         """插入一行。**账套表必须点名 book_id**。"""
         model, _ = self._table(name)
         self._scope(model, book_id, write=True)
@@ -96,7 +107,10 @@ class _Data:
             row = db.execute(
                 insert(model).values(**record).returning(*model.__table__.columns)
             ).mappings().one()
-            db.commit()
+            if commit:
+                db.commit()
+            else:
+                db.flush()
         except Exception:
             # **必须回滚**：唯一约束冲突要能被上层当成「这一期已被占」，
             # 而上层紧接着就要用同一个会话读回那一行。
@@ -104,7 +118,8 @@ class _Data:
             raise
         return dict(row)
 
-    def update(self, name: str, ident: int, values: dict, *, book_id=None) -> dict:
+    def update(self, name: str, ident: int, values: dict, *, book_id=None,
+               commit: bool = True) -> dict:
         """更新一行。不能改主键或账套。"""
         model, _ = self._table(name)
         self._scope(model, book_id, write=True)
@@ -113,18 +128,36 @@ class _Data:
                 or set(values) & {"id", "book_id"}:
             raise HTTPException(400, "更新字段不合法，不能修改主键或账套")
         db = self._ctx.db
-        result = db.execute(update(model).where(model.id == ident, model.book_id == book_id)
-                            .values(**values))
-        db.commit()
+        try:
+            result = db.execute(
+                update(model).where(model.id == ident, model.book_id == book_id)
+                .values(**values)
+            )
+            if commit:
+                db.commit()
+            else:
+                db.flush()
+        except Exception:
+            db.rollback()
+            raise
         return {"updated": result.rowcount}
 
-    def delete(self, name: str, ident: int, *, book_id=None) -> dict:
+    def delete(self, name: str, ident: int, *, book_id=None,
+               commit: bool = True) -> dict:
         """删一行。"""
         model, _ = self._table(name)
         self._scope(model, book_id, write=True)
         db = self._ctx.db
-        result = db.execute(delete(model).where(model.id == ident, model.book_id == book_id))
-        db.commit()
+        try:
+            result = db.execute(
+                delete(model).where(model.id == ident, model.book_id == book_id))
+            if commit:
+                db.commit()
+            else:
+                db.flush()
+        except Exception:
+            db.rollback()
+            raise
         return {"deleted": result.rowcount}
 
 
@@ -190,7 +223,8 @@ class Ctx:
         return caps.period_list(self.db, self.user, book_id)
 
     # -- 写入 --------------------------------------------------------------
-    def voucher_batch_create(self, book_id: int, drafts: list[dict]) -> list[dict]:
+    def voucher_batch_create(self, book_id: int, drafts: list[dict], *,
+                             commit: bool = True) -> list[dict]:
         """建凭证（一张到多张）。当前用户就是要落的审计身份。"""
         from app.accounting.vouchers import create_voucher
 
@@ -210,20 +244,28 @@ class Ctx:
                     commit=False,
                 )
                 created.append({"id": voucher.id, "voucher_no": voucher.voucher_no})
-            self.db.commit()
+            if commit:
+                self.db.commit()
+            else:
+                self.db.flush()
         except Exception:
             self.db.rollback()
             raise
         return created
 
-    def audit_write(self, action: str):
+    def audit_write(self, action: str, *, book_id: int | None = None,
+                    commit: bool = True):
         """写一条审计。**只含标识与结果**。"""
         from app.accounting.audit_helper import log
 
         if not isinstance(action, str) or not action or len(action) > 32:
             raise HTTPException(400, "审计事件标识无效")
         log(self.db, action="periodic." + action, entity="periodic",
-            entity_id=action[:64], user=self.user)
+            entity_id=action[:64], user=self.user, book_id=book_id)
+        if commit:
+            self.db.commit()
+        else:
+            self.db.flush()
 
 
 def ctx_dep(db: Session = Depends(get_db),

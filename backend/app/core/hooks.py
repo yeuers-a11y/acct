@@ -46,6 +46,21 @@ _COMMIT_MARK = '_hook_commit_marked'
 #: 排在 ``db.info`` 里的结账事件，等顶层事务结束再结算。
 _EVENTS = 'period_close_events'
 
+#: 顶层事务回滚时要执行的外部资源清理（文件等），提交时直接作废。
+_ROLLBACK_CLEANUPS = 'transaction_rollback_cleanups'
+
+
+def rollback_cleanup(db, callback) -> None:
+    """登记一个只在**顶层事务回滚**时执行的外部副作用清理。
+
+    文件写入不能跟随数据库回滚。若上传先把原件落盘，随后建行、刷子表或
+    提交任一步失败，数据库里没有引用却留下文件。回调在提交时作废，回滚时
+    逐个执行；保存点回滚不执行，因为外层事务还可能继续提交并引用这份资源。
+    """
+    if not db.in_transaction():
+        db.begin()
+    db.info.setdefault(_ROLLBACK_CLEANUPS, []).append(callback)
+
 
 def period_closed(db, *, user_id, book_id, period_id):
     """记下「这一次结账」。真正跑订阅者要等顶层事务提交之后。"""
@@ -88,8 +103,14 @@ def transaction_end(db, transaction):
         return
     was_committed = db.info.pop(_COMMIT_MARK, False)
     events = db.info.pop(_EVENTS, [])
+    cleanups = db.info.pop(_ROLLBACK_CLEANUPS, [])
     if not was_committed:
         # 顶层是回滚：事件作废（回滚后账也没结成，不该收到通知）。
+        for callback in cleanups:
+            try:
+                callback()
+            except Exception:  # noqa: BLE001 - 数据库已经回滚，清理失败只记日志
+                log.warning("事务回滚后的资源清理失败", exc_info=True)
         return
     for payload in events:
         if payload["name"] == "on_period_close":

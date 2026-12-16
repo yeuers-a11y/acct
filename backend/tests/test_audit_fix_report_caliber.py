@@ -101,6 +101,8 @@ def test_除法结果按两位小数给出():
     third = Decimal(1) / Decimal(3)
     assert len(str(third)) > 10, "前置条件：1/3 本来就该有很长的小数位"
     assert money_str_or_text(third) == "0.33"
+    assert money_str_or_text(Decimal("1.005")) == "1.01"
+    assert money_str_or_text(Decimal("-1.005")) == "-1.01"
 
 
 def test_不是金额的文本原样带出去():
@@ -178,6 +180,7 @@ def test_口径说明随数据一起走(db, book, periods):
 
     scale = payload["display_scale"]
     assert scale["decimals"] == 2
+    assert scale["rounding"] == "HALF_UP"
     assert scale["note"], "口径说明不能是空串 —— 界面要能把它显示出来"
     # notices 的契约没被动过
     assert isinstance(payload["notices"], list)

@@ -12,7 +12,9 @@ from sqlalchemy.orm import Session
 
 from app.accounting import periods as svc
 from app.accounting import archive
+from app.accounting.subject_code_locks import lock_subject_code_configuration
 from app.accounting.book_deletion import (DELETION_NAME, TRIGGER_RENAME, delete_book,
+                                          discard_deleted_book_originals,
                                           is_deletion_name)
 from app.accounting.initialization import (OPENINGS_SOURCE_IMPORT, blocked_reason,
                                            init_state, init_states, mark_openings_ready,
@@ -670,6 +672,7 @@ def keep_chart_subjects(
     from app.accounting.initialization import subject_import_state
     from app.accounting.years import ensure_book_year, resolve_year
 
+    db.execute(select(Book.id).where(Book.id == book.id).with_for_update()).scalar_one()
     resolved = resolve_year(db, book, year)
     counts = subject_import_state(db, book.id, resolved)
     if counts["subject_count"] == 0:
@@ -719,6 +722,7 @@ def skip_openings(
                                                subject_import_state)
     from app.accounting.years import ensure_book_year, resolve_year
 
+    db.execute(select(Book.id).where(Book.id == book.id).with_for_update()).scalar_one()
     resolved = resolve_year(db, book, year)
     counts = subject_import_state(db, book.id, resolved)
     if counts["opening_count"] > 0:
@@ -771,6 +775,7 @@ def _delete_by_rename(book: Book, db: Session, link: UserBook, user: SysUser) ->
             409, f"这个账套还有 {len(grants)} 个授权用户，不能改名。")
     result = delete_book(db, book, user, trigger=TRIGGER_RENAME)
     db.commit()
+    discard_deleted_book_originals([result])
     return {"id": result["id"], "company_name": result["company_name"],
             "name": result["name"], "deleted": True}
 
@@ -1250,6 +1255,12 @@ def set_openings(book_id: int, payload: OpeningListIn, year: int | None = None,
     """
     from app.accounting.audit_helper import log
 
+    # 期初不是逐行增量，而是整年快照的删除加重建。年结也会在同一账套上刷新
+    # 下一年的期初；两边若不共用一把锁，各自都可能按修改前状态通过检查，
+    # 最后提交者留下的一份看似完整、实际混有两次意图的期初。账套锁也让同一
+    # 年度同时发来的两次保存按顺序执行，避免“谁先删、谁后插”决定最终账面。
+    db.execute(select(Book.id).where(Book.id == book.id).with_for_update()).scalar_one()
+
     # 初始化第 1 步没做完就写不了期初，与 openings/parse 是同一道闸。
     # 两处都要：只拦解析的话，用户仍可以手一把数 POST 进来 ——
     # 而那正是最需要拦住的路径（期初一旦存歪，之后每个月都跟着歪）。
@@ -1263,6 +1274,13 @@ def set_openings(book_id: int, payload: OpeningListIn, year: int | None = None,
     editable, reason = _openings_editable(db, book, first)
     if not editable:
         raise HTTPException(400, reason)
+
+    seen_subjects = set()
+    for item in payload:
+        if item.subject_id in seen_subjects:
+            raise HTTPException(
+                400, f"科目 {item.subject_id} 在同一份期初清单里重复出现")
+        seen_subjects.add(item.subject_id)
 
     # 期初快照有数据库触发器保护（禁止 UPDATE），这里整体重建。
     # 旧值必须**先取出来**：整体重建之后原值就没了，而审计恰恰要靠它。
@@ -1362,7 +1380,8 @@ def set_openings(book_id: int, payload: OpeningListIn, year: int | None = None,
     #
     # 与 SET_OPENINGS 同一次事务：状态与数据要么一起成立，要么一起回滚。
     # 单独提交会出现「期初写失败了但向导显示已完成」的反过来情形。
-    first_openings = mark_openings_ready(db, book_year, OPENINGS_SOURCE_IMPORT)
+    first_openings = mark_openings_ready(
+        db, book_year, OPENINGS_SOURCE_IMPORT, refresh_source=True)
     db.commit()
     # **把最新的 init 一并带回来。** keep/skip/导入科目这几个口子都这么做，
     # 只有保存期初没有 —— 于是前端只能靠「保存完再发一次 GET /init」才知道
@@ -1432,6 +1451,7 @@ def set_profit_subject(book_id: int, year: int, payload: ProfitSubjectIn,
       · 已停用 —— 停用的语义是「不让再挂新的分录」。
     """
     _require_year(db, book.id, year)
+    lock_subject_code_configuration(db, book.id)
     code = (payload.code or "").strip()
     if code:
         subject = db.scalar(
@@ -1488,6 +1508,7 @@ def set_retained_subject(book_id: int, year: int, payload: RetainedSubjectIn,
     不是末级科目、已停用 —— 都是「设了也用不了」的情况，挡在写入之前。
     """
     _require_year(db, book.id, year)
+    lock_subject_code_configuration(db, book.id)
     code = (payload.code or "").strip()
     if code:
         subject = db.scalar(

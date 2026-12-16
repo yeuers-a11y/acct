@@ -1,6 +1,6 @@
 """科目余额表、月度明细与账面明细账出参模型。"""
 from __future__ import annotations
-from typing import Any, Optional, Union
+from typing import Any, Optional
 from pydantic import Field, model_serializer, model_validator
 from app.mcp.schemas.common import Coverage, McpResult, Paging, _Row
 from app.mcp.schemas.fund import SharedCardLedgerRow
@@ -23,15 +23,15 @@ class BalanceRow(_Row):
     direction: Optional[str] = Field(default=None, description="科目的自然方向")
     opening_side: Optional[str] = Field(
         default=None, description="期初余额所在的借贷方：借/贷/平（按符号判定）")
-    opening: Union[str, float] = Field(
+    opening: str = Field(
         description="**本次查询区间第一期的期初余额**（**绝对值**；方向看 opening_side）。"
                     "**这不是年初余额** —— 查 2026-12 拿到的是 2026-11 月末的数；"
                     "要年初到现在的发生额看 ytd_debit / ytd_credit")
-    period_debit: Union[str, float] = Field(description="本期借方发生额")
-    period_credit: Union[str, float] = Field(description="本期贷方发生额")
-    ytd_debit: Union[str, float] = Field(description="本年累计借方")
-    ytd_credit: Union[str, float] = Field(description="本年累计贷方")
-    closing: Union[str, float] = Field(
+    period_debit: str = Field(description="本期借方发生额")
+    period_credit: str = Field(description="本期贷方发生额")
+    ytd_debit: str = Field(description="本年累计借方")
+    ytd_credit: str = Field(description="本年累计贷方")
+    closing: str = Field(
         description="期末余额（**绝对值**；方向看 side）")
     side: str = Field(description="期末余额所在的借贷方：借/贷/平（**按符号**判定）")
     included_in_totals: bool = Field(
@@ -57,14 +57,14 @@ class BalanceTotals(_Row):
         default="本次过滤后的末级科目行（全部页合计，不是当前页）",
         description="这块合计的口径")
     row_count: int = Field(default=0, description="参与合计的末级行数")
-    opening_debit: Union[str, float] = Field(default="0.00", description="期初借方合计")
-    opening_credit: Union[str, float] = Field(default="0.00", description="期初贷方合计")
-    period_debit: Union[str, float] = Field(default="0.00", description="本期借方合计")
-    period_credit: Union[str, float] = Field(default="0.00", description="本期贷方合计")
-    ytd_debit: Union[str, float] = Field(default="0.00", description="本年累计借方合计")
-    ytd_credit: Union[str, float] = Field(default="0.00", description="本年累计贷方合计")
-    closing_debit: Union[str, float] = Field(default="0.00", description="期末借方合计")
-    closing_credit: Union[str, float] = Field(default="0.00", description="期末贷方合计")
+    opening_debit: str = Field(default="0.00", description="期初借方合计")
+    opening_credit: str = Field(default="0.00", description="期初贷方合计")
+    period_debit: str = Field(default="0.00", description="本期借方合计")
+    period_credit: str = Field(default="0.00", description="本期贷方合计")
+    ytd_debit: str = Field(default="0.00", description="本年累计借方合计")
+    ytd_credit: str = Field(default="0.00", description="本年累计贷方合计")
+    closing_debit: str = Field(default="0.00", description="期末借方合计")
+    closing_credit: str = Field(default="0.00", description="期末贷方合计")
 
 class BalanceCheck(_Row):
     """试算平衡结果。"""
@@ -79,14 +79,14 @@ class BalanceCheck(_Row):
     opening_balanced: bool = Field(description="期初是否平衡")
     period_balanced: bool = Field(description="本期发生额是否平衡")
     closing_balanced: bool = Field(description="期末是否平衡")
-    total_opening_debit: Union[str, float] = Field(description="期初借方合计")
-    total_opening_credit: Union[str, float] = Field(description="期初贷方合计")
-    total_debit: Union[str, float] = Field(description="本期借方合计")
-    total_credit: Union[str, float] = Field(description="本期贷方合计")
-    total_ytd_debit: Union[str, float] = Field(description="本年累计借方合计")
-    total_ytd_credit: Union[str, float] = Field(description="本年累计贷方合计")
-    total_closing_debit: Union[str, float] = Field(description="期末借方合计")
-    total_closing_credit: Union[str, float] = Field(description="期末贷方合计")
+    total_opening_debit: str = Field(description="期初借方合计")
+    total_opening_credit: str = Field(description="期初贷方合计")
+    total_debit: str = Field(description="本期借方合计")
+    total_credit: str = Field(description="本期贷方合计")
+    total_ytd_debit: str = Field(description="本年累计借方合计")
+    total_ytd_credit: str = Field(description="本年累计贷方合计")
+    total_closing_debit: str = Field(description="期末借方合计")
+    total_closing_credit: str = Field(description="期末贷方合计")
 
 class PeriodBalanceRow(_Row):
     """**逐期**的科目余额行（``group_by_period=true`` 时给出）。
@@ -106,10 +106,10 @@ class PeriodBalanceRow(_Row):
     path: str = Field(default="", description="完整科目路径")
     category: str = Field(description="科目类别")
     category_name: str = Field(description="类别的中文名")
-    opening: Union[str, float] = Field(description="该期期初余额（带符号：借正贷负）")
-    debit: Union[str, float] = Field(description="该期借方发生额")
-    credit: Union[str, float] = Field(description="该期贷方发生额")
-    closing: Union[str, float] = Field(description="该期期末余额（带符号：借正贷负）")
+    opening: str = Field(description="该期期初余额（带符号：借正贷负）")
+    debit: str = Field(description="该期借方发生额")
+    credit: str = Field(description="该期贷方发生额")
+    closing: str = Field(description="该期期末余额（带符号：借正贷负）")
     side: str = Field(
         default="平",
         description="该期期末余额所在的借贷方：借/贷/平（**按符号**判定，与 closing 的符号一致）")
@@ -249,9 +249,9 @@ class MonthlyDetailRow(_Row):
     date: str = Field(description="凭证日期（YYYY-MM-DD）")
     voucher_no: str = Field(description="凭证号")
     summary: str = Field(description="分录摘要")
-    debit: Union[str, float] = Field(
+    debit: str = Field(
         description="借方金额（贷方分录为 0；红字为负数）")
-    credit: Union[str, float] = Field(
+    credit: str = Field(
         description="贷方金额（借方分录为 0；红字为负数）")
 
 class MonthlySubjectTotal(_Row):
@@ -265,9 +265,9 @@ class MonthlySubjectTotal(_Row):
     subject_code: str = Field(description="科目编码（小计行是父级编码）")
     subject_name: str = Field(description="科目名")
     entries: int = Field(default=0, description="该科目的命中分录条数")
-    debit: Union[str, float] = Field(
+    debit: str = Field(
         description="借方合计（贷方分录为 0；红字为负数）")
-    credit: Union[str, float] = Field(
+    credit: str = Field(
         description="贷方合计（借方分录为 0；红字为负数）")
     is_subtotal: bool = Field(
         default=False,

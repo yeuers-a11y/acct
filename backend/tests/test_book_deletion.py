@@ -20,8 +20,16 @@ from decimal import Decimal
 import pytest
 from sqlalchemy import func, select, text
 
-from app.models import (AuditLog, Book, Entry, InvoiceConfig, InvoiceRule, Period,
-                        PeriodOpening, ReportResult, Subject, SysUser, UserBook, Voucher)
+from app.accounting.book_deletion import TRIGGER_RENAME, delete_book
+from app.bankstatement import storage as statement_storage
+from app.core.config import settings
+from app.invoice import storage as invoice_storage
+from app.models import (AuditLog, BankStatement, BankStatementSource, Book, Entry,
+                        InvoiceBatch, InvoiceConfig,
+                        InvoiceRule, Period, PeriodOpening, ReportResult,
+                        SharedCardCard, SharedCardStmt, Subject, SysUser,
+                        TaxDeclaration, UserBook, Voucher)
+from app.taxdecl import storage as tax_storage
 
 
 def _count(db, model, **where) -> int:
@@ -134,6 +142,88 @@ def test_普通改名照旧能用(client, auth, db, book):
     assert r.status_code == 200, r.text
     assert r.json().get("deleted") is None
     assert db.scalar(select(Book.name).where(Book.id == book.id)) == "新的账套名"
+
+
+def test_删账提交后清理发票和对账单原件(client, auth, db, book, tmp_path, monkeypatch):
+    """数据库删除提交后，账套自己的两种原件和未合并源文件都要一起清掉。"""
+    monkeypatch.setattr(settings, "invoice_storage_dir", str(tmp_path / "invoices"))
+    monkeypatch.setattr(settings, "statement_storage_dir", str(tmp_path / "statements"))
+    monkeypatch.setattr(settings, "tax_storage_dir", str(tmp_path / "tax"))
+
+    invoice_relative = "batch_delete.pdf"
+    invoice_storage.path_for(invoice_relative).write_bytes(b"invoice")
+    batch = InvoiceBatch(book_id=book.id, filename="发票.pdf", file_path=invoice_relative)
+    db.add(batch)
+    db.flush()
+    source_relative = f"batch_{batch.id}_src_0.pdf"
+    invoice_storage.path_for(source_relative).write_bytes(b"source")
+    invoice_storage.write_sources(batch.id, [(source_relative, "源文件.pdf")])
+
+    statement_relative = f"{book.id}/statement.csv"
+    statement_storage.path_for(statement_relative).parent.mkdir(parents=True)
+    statement_storage.path_for(statement_relative).write_bytes(b"statement")
+    subject_id = db.scalar(select(Subject.id).where(Subject.book_id == book.id))
+    statement = BankStatement(
+        book_id=book.id, account_subject_id=subject_id,
+        account_subject_code="1002", filename="对账单.csv",
+        file_path=statement_relative,
+    )
+    db.add(statement)
+    db.flush()
+    earlier_relative = f"{book.id}/statement-earlier.csv"
+    statement_storage.path_for(earlier_relative).write_bytes(b"earlier statement")
+    db.add(BankStatementSource(
+        book_id=book.id, statement_id=statement.id, filename="早先.csv",
+        file_path=earlier_relative, container_format="CSV",
+    ))
+    tax_sha = "a" * 64
+    tax_relative = tax_storage.save_bytes(book.id, tax_sha, b"tax declaration")
+    db.add(TaxDeclaration(
+        book_id=book.id, form="VAT_SME", year=2026, quarter=1,
+        filename="申报表.pdf", stored_name=tax_relative, sha256=tax_sha,
+    ))
+    card = SharedCardCard(name="共享卡")
+    db.add(card)
+    db.flush()
+    shared_relative = "shared/" + "b" * 32 + ".xlsx"
+    statement_storage.path_for(shared_relative).parent.mkdir(parents=True, exist_ok=True)
+    statement_storage.path_for(shared_relative).write_bytes(b"shared card statement")
+    db.add(SharedCardStmt(
+        book_id=book.id, card_id=card.id, filename="共享对账单.xlsx",
+        file_path=shared_relative, column_mapping={}, meta={}, diagnosis=[],
+    ))
+    db.commit()
+
+    response = client.put(f"/api/books/{book.id}", json={"name": "删除"}, headers=auth)
+    assert response.status_code == 200, response.text
+    assert not invoice_storage.path_for(invoice_relative).exists()
+    assert not invoice_storage.path_for(source_relative).exists()
+    assert not invoice_storage.path_for(invoice_storage.sources_name(batch.id)).exists()
+    assert not statement_storage.path_for(statement_relative).exists()
+    assert not statement_storage.path_for(earlier_relative).exists()
+    assert not statement_storage.path_for(shared_relative).exists()
+    assert not tax_storage.path_for(tax_relative).exists()
+
+
+def test_删账回滚不碰原件(db, book, tmp_path, monkeypatch):
+    """清单只交给提交后的清理；事务回滚时账和原件都还在。"""
+    monkeypatch.setattr(settings, "invoice_storage_dir", str(tmp_path / "invoices"))
+    invoice_relative = "batch_rollback.pdf"
+    invoice_storage.path_for(invoice_relative).write_bytes(b"invoice")
+    db.add(InvoiceBatch(book_id=book.id, filename="发票.pdf", file_path=invoice_relative))
+    db.commit()
+
+    actor = db.scalar(
+        select(SysUser).join(UserBook, UserBook.user_id == SysUser.id)
+        .where(UserBook.book_id == book.id)
+    )
+    detached_book = db.get(Book, book.id)
+    delete_book(db, detached_book, actor, trigger=TRIGGER_RENAME)
+    assert invoice_storage.path_for(invoice_relative).exists()
+    db.rollback()
+
+    assert db.scalar(select(func.count()).select_from(Book).where(Book.id == book.id)) == 1
+    assert invoice_storage.path_for(invoice_relative).exists()
 
 
 # ====================================================================== 路径一

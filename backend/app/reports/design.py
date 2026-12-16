@@ -40,9 +40,11 @@ from dataclasses import dataclass
 from typing import Any, Optional
 
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.accounting.audit_helper import log
+from app.accounting.subject_code_locks import lock_subject_code_configuration
 from app.core.deps import normalize_role
 from app.models import (Book, ReportCell, ReportCol, ReportRow, ReportTemplate,
                         SysUser, UserBook)
@@ -329,6 +331,24 @@ def structure_digest(design: dict) -> str:
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
 
+def _lock_template(ctx: ReportCtx, tpl: ReportTemplate) -> ReportTemplate:
+    """锁住并刷新模板行，串行化同一张表的全部结构修改。
+
+    写操作不是单条 UPDATE：插一行会移位整段行号并改公式，改单元格会先查
+    再决定更新还是插入。各请求若都拿修改前的骨架来写，会撞唯一约束或用旧
+    结构覆盖新结构。锁模板行后，后到者拿到锁时重新读一遍现状再决定怎样改；
+    别的账套读基线不拿这把锁，不会被编辑阻塞。
+    """
+    locked = ctx.db.scalar(
+        select(ReportTemplate)
+        .where(ReportTemplate.id == tpl.id)
+        .with_for_update()
+        .execution_options(populate_existing=True))
+    if locked is None:
+        raise ReportDesignError("报表模板不存在", status=404)
+    return locked
+
+
 # --------------------------------------------------------------------- 内部改写
 
 
@@ -503,6 +523,7 @@ def fork_template(ctx: ReportCtx, template_id: int) -> dict:
     新 id，前端十几处都要跟着切。现在把复制收在**进入设计模式这一个
     时刻**，写路径就完全不用知道写时复制这件事了。
     """
+    lock_subject_code_configuration(ctx.db, int(ctx.book.id))
     src = visible_template(ctx.db, template_id, ctx.book)
     if src.book_id == ctx.book.id:
         return {"id": src.id, "code": src.code, "name": src.name, "forked": False}
@@ -511,17 +532,28 @@ def fork_template(ctx: ReportCtx, template_id: int) -> dict:
     if existing is not None:
         return {"id": existing.id, "code": existing.code, "name": existing.name,
                 "forked": False}
+    src = _lock_template(ctx, src)
     tpl = ReportTemplate(code=src.code, book_id=ctx.book.id, name=src.name,
                          type=src.type, remark=src.remark, is_builtin=False)
-    ctx.db.add(tpl)
-    ctx.db.flush()
-    _clone_skeleton(ctx.db, src.id, tpl.id)
-    # **必须 flush**：``_clone_skeleton`` 只把行列 ``db.add`` 进去，而本仓的
-    # Session 是 ``autoflush=False`` 的 —— 不 flush 就查，**这张副本看起来
-    # 是空的**（``SELECT`` 看不到本轮 add 的行）。网页那条路靠路由末尾的
-    # commit 兜住了，MCP 那条路是「复制完立刻改这一份」，中间没有 commit，
-    # 于是改行会回一句「行不存在」。
-    ctx.db.flush()
+    try:
+        with ctx.db.begin_nested():
+            ctx.db.add(tpl)
+            ctx.db.flush()
+            _clone_skeleton(ctx.db, src.id, tpl.id)
+            # **必须 flush**：``_clone_skeleton`` 只把行列 ``db.add`` 进去，而本仓的
+            # Session 是 ``autoflush=False`` 的 —— 不 flush 就查，**这张副本看起来
+            # 是空的**（``SELECT`` 看不到本轮 add 的行）。网页那条路靠路由末尾的
+            # commit 兜住了，MCP 那条路是「复制完立刻改这一份」，中间没有 commit，
+            # 于是改行会回一句「行不存在」。
+            ctx.db.flush()
+    except IntegrityError:
+        existing = ctx.db.scalar(select(ReportTemplate).where(
+            ReportTemplate.book_id == ctx.book.id,
+            ReportTemplate.code == src.code))
+        if existing is None:
+            raise
+        return {"id": existing.id, "code": existing.code, "name": existing.name,
+                "forked": False}
     log(ctx.db, action="FORK_REPORT_TEMPLATE", entity="report_template",
         entity_id=tpl.id, user=ctx.user, book_id=ctx.book.id,
         detail=_detail(ctx, f"复制内置报表 {src.name}（{src.code}）到当前账套"),
@@ -537,6 +569,7 @@ def create_template(ctx: ReportCtx, *, name: str, remark: str = "",
     新模板**一出生就归属当前账套**（``book_id``），不是「先全局、再按需
     隔离」。自建模板没有「先让所有人看到一份原版」的必要，留个归属更省心。
     """
+    lock_subject_code_configuration(ctx.db, int(ctx.book.id))
     tpl = ReportTemplate(code=f"CUSTOM_{uuid.uuid4().hex[:10].upper()}",
                          book_id=ctx.book.id, name=name, type="CUSTOM",
                          remark=remark, is_builtin=False)
@@ -570,6 +603,7 @@ def create_template(ctx: ReportCtx, *, name: str, remark: str = "",
             "先读一次模板清单，按那里列的编码写；要空白表就传 null",
             status=400)
     if base is not None:
+        base = _lock_template(ctx, base)
         _clone_skeleton(ctx.db, base.id, tpl.id)
     else:
         # 空白表也要有第 1 列「项目」：它是固定列，而 add_col 拒绝插入第 1 列
@@ -605,6 +639,8 @@ def copy_template(ctx: ReportCtx, src: ReportTemplate, name: Optional[str] = Non
     当前账套。code 用新的 UUID，所以同一个源可以在不同账套各复制一份而
     不撞唯一索引。
     """
+    lock_subject_code_configuration(ctx.db, int(ctx.book.id))
+    src = _lock_template(ctx, src)
     tpl = ReportTemplate(code=f"CUSTOM_{uuid.uuid4().hex[:10].upper()}",
                          book_id=ctx.book.id, name=name or f"{src.name} 副本",
                          type="CUSTOM", remark=src.remark, is_builtin=False)
@@ -631,6 +667,7 @@ def update_template(ctx: ReportCtx, tpl: ReportTemplate, *, name: Optional[str] 
     P3-09：**改名也是改口径**。报表清单、打印抬头、导出文件名都用这个名字，
     改掉它就等于「这张表以后叫什么」变了 —— 审计流水里必须留下改前改后。
     """
+    tpl = _lock_template(ctx, tpl)
     before = {"name": tpl.name, "remark": tpl.remark}
     if name is not None:
         tpl.name = name
@@ -654,6 +691,7 @@ def delete_template(ctx: ReportCtx, tpl: ReportTemplate) -> dict:
     P3-09：删掉之后**没法还原**（不像公式那样还在单元格里），所以删除
     那一侧的快照必须留着 —— 这与「删科目要留 before」是同一条理由。
     """
+    tpl = _lock_template(ctx, tpl)
     # 兜底，不再是主路径：基线（book_id IS NULL）已在 owned_template 里以
     # 400 挡下，走不到这里 —— 留给「book_id 非空却是内置模板」这种
     # 说不清来路的存量/脏数据。留着是因为它便宜且 fail-closed，而删掉它
@@ -691,6 +729,7 @@ def add_row(ctx: ReportCtx, tpl: ReportTemplate, *, row_no: Optional[int] = None
     P3-09：插进来的这一行带着**项目名**，也是报表上印给人看的口径，
     必须留痕（before 为空：这一行原先不存在）。
     """
+    tpl = _lock_template(ctx, tpl)
     rows = list(ctx.db.scalars(select(ReportRow).where(ReportRow.template_id == tpl.id)
                                .order_by(ReportRow.row_no)).all())
     # **不用 ``row_no or 末尾``**：``0`` 是假值，会被当成「没给」静默追加到
@@ -749,6 +788,7 @@ def update_row(ctx: ReportCtx, tpl: ReportTemplate, row_no: int, *,
     缩进与行次就此消失，而报表照样渲染得出来。合并模式下**值为 null 的键
     表示删掉该键**，于是「清空右栏项目名」也表达得出来。
     """
+    tpl = _lock_template(ctx, tpl)
     row = ctx.db.scalar(select(ReportRow).where(ReportRow.template_id == tpl.id,
                                                  ReportRow.row_no == row_no))
     if row is None:
@@ -808,6 +848,7 @@ def delete_row(ctx: ReportCtx, tpl: ReportTemplate, row_no: int) -> dict:
     P3-09：删掉的项目名与那一行上的公式**都没法还原**了，所以删除侧的
     快照必须留着（与「删科目要留 before」同一条理由）。
     """
+    tpl = _lock_template(ctx, tpl)
     row = ctx.db.scalar(select(ReportRow).where(ReportRow.template_id == tpl.id,
                                                  ReportRow.row_no == row_no))
     if row is None:
@@ -856,6 +897,7 @@ def add_col(ctx: ReportCtx, tpl: ReportTemplate, *, col_no: Optional[int] = None
     P3-09：**取数口径（``kind``）就是这一列算的是什么数** —— 期末还是期初、
     本期发生额还是本年累计。插一列就是往这张表的口径上加了一列，必须留痕。
     """
+    tpl = _lock_template(ctx, tpl)
     cols = list(ctx.db.scalars(select(ReportCol).where(ReportCol.template_id == tpl.id)
                                .order_by(ReportCol.col_no)).all())
     # 同 add_row：``0`` 是假值，不能让它变成「追加到末尾」。
@@ -908,6 +950,7 @@ def update_col(ctx: ReportCtx, tpl: ReportTemplate, col_no: int, *,
     没有任何一条指向这次改动 —— 审计报告点名的那条路径。改前的 ``kind``
     与 ``label`` 必须进 before。
     """
+    tpl = _lock_template(ctx, tpl)
     col = ctx.db.scalar(select(ReportCol).where(ReportCol.template_id == tpl.id,
                                                  ReportCol.col_no == col_no))
     if col is None:
@@ -960,6 +1003,7 @@ def delete_col(ctx: ReportCtx, tpl: ReportTemplate, col_no: int) -> dict:
     P3-09：删掉之后列的口径与那一列上的公式**都没法还原**，所以删除侧的
     快照必须留着。
     """
+    tpl = _lock_template(ctx, tpl)
     col = ctx.db.scalar(select(ReportCol).where(ReportCol.template_id == tpl.id,
                                                  ReportCol.col_no == col_no))
     if col is None:
@@ -1021,6 +1065,8 @@ def set_cells(ctx: ReportCtx, tpl: ReportTemplate,
     失败，一行都不写 —— 半批写入会让「保存失败」变成「保存了一半」，
     而用户无从知道是哪一半。
     """
+    lock_subject_code_configuration(ctx.db, int(ctx.book.id))
+    tpl = _lock_template(ctx, tpl)
     if len(cells) > MAX_SAVE_CELLS:
         raise ReportDesignError(
             f"一次最多保存 {MAX_SAVE_CELLS} 个单元格公式", status=400)

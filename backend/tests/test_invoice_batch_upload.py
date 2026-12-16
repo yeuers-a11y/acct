@@ -329,6 +329,33 @@ def test_作废会删掉记录与原件(db, store, configured, admin_user):
     assert not (store / file_path).exists(), "原件 PDF 应当被删掉"
     kept = db.get(InvoiceBatch, first.id)
     assert kept is not None and kept.status == "DISCARDED", "批次行留着，历史才看得见"
+    assert kept.file_path == "", "原件已删，库里不能继续宣称它还引用那个文件"
+
+
+def test_作废时提交失败不删记录与原件(
+        db, store, configured, admin_user, monkeypatch):
+    first = service.create_batch(
+        db, configured.id, admin_user,
+        [("提交会失败.pdf", _pdf_bytes("inv_a.pdf"))])
+    service.preview_batch(db, first)
+    record_id = first.invoices[0].id
+    file_path = first.file_path
+    assert (store / file_path).exists()
+
+    deleted = []
+    monkeypatch.setattr(storage, "delete", deleted.append)
+    with monkeypatch.context() as patch:
+        patch.setattr(db, "commit",
+                      lambda: (_ for _ in ()).throw(RuntimeError("提交失败")))
+        with pytest.raises(RuntimeError, match="提交失败"):
+            service.discard_batch(db, first, admin_user)
+
+    db.rollback()
+    assert deleted == []
+    assert (store / file_path).exists()
+    assert db.get(InvoiceRecord, record_id) is not None
+    kept = db.get(InvoiceBatch, first.id)
+    assert kept is not None and kept.status == "PENDING"
 
 
 def test_待确认的批次仍然挡住重复上传(db, store, configured, admin_user):

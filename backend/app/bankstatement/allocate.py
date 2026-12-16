@@ -79,6 +79,8 @@ from datetime import date
 from decimal import Decimal
 from typing import Iterable, Optional
 
+from app.core.money import MONEY_ROUNDING
+
 #: **自动判「已入账」的窗口**（天）。
 #:
 #: 同一天同金额同科目的两笔款是常事（付两笔一样的运费），没有窗口就会
@@ -124,7 +126,8 @@ def amount_key(value: object) -> str:
     if value is None:
         return ""
     try:
-        return str(Decimal(str(value)).quantize(Decimal("0.01")))
+        return str(Decimal(str(value)).quantize(
+            Decimal("0.01"), rounding=MONEY_ROUNDING))
     except (ArithmeticError, ValueError):
         return str(value)
 

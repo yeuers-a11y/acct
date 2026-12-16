@@ -27,6 +27,7 @@ from app.core.version_cache import cached_response
 # 共享容量闸：读字节数有上限，超了翻成 413（见 app/core/uploads.py）。
 from app.core.uploads import (UploadTooLarge, human_bytes, read_upload_sync as read_upload)
 from app.bankstatement import fundline, service, suspicious
+from app.bankstatement import storage as statement_storage
 from app.bankstatement import sharedcard as shared_cards
 from app.models import Book, InvoiceRecord, Period, SysUser, UserBook
 from app.models.accounting import Subject
@@ -116,7 +117,15 @@ def _card_statement_items(user: SysUser, book: Book,
         return []
     out: list[dict] = []
     for card in cards:
-        codes = {str(m.get("subject_code") or "") for m in card.get("members") or []}
+        members = [
+            member for member in card.get("members") or []
+            if int(member.get("book_id") or 0) == int(book.id)
+            and member.get("enabled", True)
+        ]
+        # 对账单属于整张卡，不属于某个成员。本账只登记一个科目时可以
+        # 无歧义地标出来；登记了多个时，这张列表没有“选中哪一个”的
+        # 上下文，不能按成员表顺序猜一个。
+        member = members[0] if len(members) == 1 else {}
         try:
             rows = shared_cards.card_statements(user.id, int(card["id"]))
         except HTTPException:
@@ -124,8 +133,6 @@ def _card_statement_items(user: SysUser, book: Book,
         for row in rows:
             if _period_taken(items, row.get("period_start"), row.get("period_end")):
                 continue
-            member = next((m for m in card.get("members") or []
-                           if str(m.get("subject_code") or "") in codes), {})
             out.append({
                 "id": None,
                 "source": "shared_card",
@@ -437,8 +444,16 @@ def delete_statement(statement_id: int, request: Request,
                      book: Book = Depends(get_my_book), db: Session = Depends(get_db),
                      _link: UserBook = Depends(require_book_write)):
     try:
-        result = service.delete_statement(db, book.id, statement_id)
+        result = service.delete_statement(db, book.id, statement_id,
+                                          delete_file=False)
+        file_paths = result.pop("_file_paths", [])
         db.commit()
+        for file_path in file_paths:
+            try:
+                statement_storage.delete(file_path)
+            except OSError:
+                log.warning("对账单已删除，但原件清理失败 statement=%s", statement_id,
+                            exc_info=True)
         return result
     except ValueError as exc:
         db.rollback()

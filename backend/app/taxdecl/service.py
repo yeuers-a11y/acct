@@ -12,9 +12,10 @@ from pathlib import Path
 
 from fastapi import HTTPException
 from sqlalchemy import delete as sql_delete
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from app.core.hooks import rollback_cleanup
 from app.models import Book, TaxDeclaration
 from app.taxdecl import forms as F
 from app.taxdecl import settings as S
@@ -77,9 +78,23 @@ def list_declarations(db: Session, book_id: int) -> list[dict]:
     return [serialize(row) for row in rows]
 
 
+def _lock_file(db: Session, book_id: int, sha256: str) -> None:
+    """按账套 + 内容摘要串行化同一个原件的写引用与删盘。"""
+    digest = hashlib.blake2b(
+        f"taxdecl-file:{book_id}:{sha256}".encode("ascii"),
+        digest_size=8,
+    ).digest()
+    key = int.from_bytes(digest, "big", signed=True)
+    db.execute(select(func.pg_advisory_xact_lock(key)))
+
+
 def _store(db: Session, book: Book, user, filename: str, data: bytes) -> list[dict]:
     """一份 PDF 解析出来的每张可比对的表落一行。"""
     sha = hashlib.sha256(data).hexdigest()
+    # 内容寻址的原件可以被同一账套的多条申报记录共用。上传从“查重”到“落行
+    # 并提交”必须与删除的二次引用检查串行，否则删除看到无引用后，正在上传
+    # 的事务还能提交一条指向同一路径的新行，随后旧请求把文件删掉。
+    _lock_file(db, book.id, sha)
     existing = db.scalars(select(TaxDeclaration).where(
         TaxDeclaration.book_id == book.id, TaxDeclaration.sha256 == sha)).all()
     if existing and {row.form for row in existing}:
@@ -87,15 +102,18 @@ def _store(db: Session, book: Book, user, filename: str, data: bytes) -> list[di
         return [serialize(row) for row in existing]
 
     relative = storage.save_bytes(book.id, sha, data)
+    rollback_cleanup(db, lambda path=relative: storage.remove(path))
     try:
         parsed = parse_declaration(str(storage.path_for(relative)), filename)
     except Exception as exc:  # 坏 PDF、加密 PDF、扫描件
         storage.remove(relative)
+        db.rollback()
         raise HTTPException(400, f"「{filename}」解析失败：{exc}") from exc
 
     supported = [f for f in parsed.forms if f.form in F.SUPPORTED_FORMS]
     if not supported:
         storage.remove(relative)
+        db.rollback()
         raise HTTPException(400, f"「{filename}」里没有可参与比对的申报表")
 
     created: list[TaxDeclaration] = []
@@ -147,16 +165,30 @@ def ingest(db: Session, book: Book, user, filename: str, data: bytes) -> list[di
 
 
 def remove(db: Session, book_id: int, declaration_id: int) -> None:
-    row = db.get(TaxDeclaration, declaration_id)
+    row = db.scalar(select(TaxDeclaration).where(
+        TaxDeclaration.id == declaration_id,
+        TaxDeclaration.book_id == book_id,
+    ))
     if row is None or row.book_id != book_id:
         raise HTTPException(404, "这份申报表不存在")
-    db.execute(sql_delete(TaxDeclaration).where(TaxDeclaration.id == declaration_id))
+    sha256 = row.sha256
+    stored_name = row.stored_name
+    _lock_file(db, book_id, sha256)
+    db.execute(sql_delete(TaxDeclaration).where(
+        TaxDeclaration.id == declaration_id,
+        TaxDeclaration.book_id == book_id,
+    ))
     db.commit()
-    # 内容寻址：删行之后如果这本书里没人再引用这个文件，才删盘上的原件。
+
+    # 提交会释放账套行锁，因此引用判断必须在新的锁事务里重做。上传拿到这把
+    # 锁后即使插入了同内容的新行，这里也会看见；若这里先拿锁，则它会在原件
+    # 删完、再提交之后才保存文件。两种顺序都不会留下指向空路径的记录。
+    _lock_file(db, book_id, sha256)
     still = db.scalar(select(TaxDeclaration.id).where(
-        TaxDeclaration.book_id == book_id, TaxDeclaration.stored_name == row.stored_name))
+        TaxDeclaration.book_id == book_id, TaxDeclaration.stored_name == stored_name))
     if still is None:
-        storage.remove(row.stored_name)
+        storage.remove(stored_name)
+    db.commit()
 
 
 # --------------------------------------------------------------------------

@@ -29,11 +29,14 @@
 """
 from __future__ import annotations
 
+import threading
+
 from sqlalchemy import select
 
 from app.accounting import vouchers as voucher_service
+from app.core.db import SessionLocal
 from app.invoice import service
-from app.models import InvoiceBatch, InvoiceRecord, Voucher
+from app.models import InvoiceBatch, InvoiceRecord, SysUser, Voucher
 
 
 def _config(db, book, subjects):
@@ -202,6 +205,105 @@ def test_没删凭证的发票不会被重算成可生成(db, book, subjects, ad
     statuses = sorted(row["status"] for row in preview["invoices"])
     assert statuses == ["COMMITTED", "READY"], statuses
     assert len(_vouchers(db, book)) == 1, "没删的那张凭证不能动"
+
+
+def test_删凭证与补生成并发时不会互相覆盖批次汇总(
+        db, book, subjects, admin_user, monkeypatch):
+    """删除与补生成都必须先锁同一张批次，后提交的一方不能写回过期计数。"""
+    _config(db, book, subjects)
+    batch = _batch_with(db, book, 2)
+    service.preview_batch(db, batch)
+    records = list(db.scalars(
+        select(InvoiceRecord)
+        .where(InvoiceRecord.batch_id == batch.id)
+        .order_by(InvoiceRecord.page_index)
+    ).all())
+    service.preview_batch(db, batch, {
+        str(records[1].id): {"ignored": True},
+    })
+    service.commit_batch(db, batch, admin_user)
+    batch_id, voucher_id = batch.id, records[0].voucher_id
+    service.preview_batch(db, batch, {
+        str(records[1].id): {"ignored": False},
+    })
+
+    original_release = voucher_service._release_bank_rows
+    deleting = threading.Event()
+    release_delete = threading.Event()
+
+    def pause_delete(db_session, voucher_ids):
+        if voucher_id in voucher_ids:
+            deleting.set()
+            if not release_delete.wait(10):
+                raise TimeoutError("删凭证线程没有被放行")
+        return original_release(db_session, voucher_ids)
+
+    monkeypatch.setattr(voucher_service, "_release_bank_rows", pause_delete)
+    errors: dict[str, list[BaseException]] = {"delete": [], "commit": []}
+    finished = {"delete": threading.Event(), "commit": threading.Event()}
+    created: list[dict] = []
+
+    def delete_old_voucher():
+        try:
+            with SessionLocal() as session:
+                voucher_service.delete_voucher(
+                    session,
+                    session.get(Voucher, voucher_id),
+                    session.get(SysUser, admin_user.id),
+                )
+        except BaseException as exc:  # noqa: BLE001
+            errors["delete"].append(exc)
+        finally:
+            finished["delete"].set()
+
+    def replenish_invoice():
+        try:
+            with SessionLocal() as session:
+                created.append(service.commit_batch(
+                    session,
+                    session.get(InvoiceBatch, batch_id),
+                    session.get(SysUser, admin_user.id),
+                ))
+        except BaseException as exc:  # noqa: BLE001
+            errors["commit"].append(exc)
+        finally:
+            finished["commit"].set()
+
+    deleting_thread = threading.Thread(target=delete_old_voucher, daemon=True)
+    deleting_thread.start()
+    assert deleting.wait(10), "删除线程没有走到提交前"
+    replenishing_thread = threading.Thread(target=replenish_invoice, daemon=True)
+    replenishing_thread.start()
+    try:
+        assert not finished["commit"].wait(0.5), (
+            "补生成没有等待正在删除凭证的批次锁")
+    finally:
+        release_delete.set()
+        deleting_thread.join(timeout=20)
+        replenishing_thread.join(timeout=20)
+    assert not deleting_thread.is_alive() and not replenishing_thread.is_alive()
+    assert not errors["delete"], errors
+    assert not errors["commit"], errors
+
+    db.expire_all()
+    saved = db.get(InvoiceBatch, batch_id)
+    actual = db.scalar(
+        select(InvoiceRecord.id).where(
+            InvoiceRecord.batch_id == batch_id,
+            InvoiceRecord.status == "COMMITTED",
+            InvoiceRecord.voucher_id.is_not(None),
+        ).limit(1)
+    )
+    committed = list(db.scalars(
+        select(InvoiceRecord).where(
+            InvoiceRecord.batch_id == batch_id,
+            InvoiceRecord.status == "COMMITTED",
+            InvoiceRecord.voucher_id.is_not(None),
+        )
+    ).all())
+    assert actual is not None
+    assert saved.status == "COMMITTED"
+    assert saved.committed_count == len(committed) == 2
 
 
 # --------------------------------------------------------------------------

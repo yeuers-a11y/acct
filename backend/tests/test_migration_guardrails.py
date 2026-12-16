@@ -1027,6 +1027,16 @@ def test_head_是本文件认识的那一版():
         "0077_global_archive",               # 账套归档改全局：book.internal_group + 删除旧的每人每账那四列
         "0078_mcp_rate_bucket",              # MCP 限流计数进库（UNLOGGED，每用户一行，多 worker 共用一份）
         "0079_bank_statement_rule_account",  # 流水科目规则按卡隔离：加 account_subject_code 一列
+        "0080_book_scoped_links",             # 凭证、分录、期初与科目父级绑定账套的复合外键
+        "0081_posted_requires_entries",          # 已记账凭证必须至少有一条分录
+        "0082_subject_tree_cycle_guard",         # 科目父子关系不能成环
+        "0083_subject_full_path_unbounded",       # 科目路径刷新不按深度静默截断
+        "0084_voucher_source_immutable",          # 凭证来源决定改删豁免，创建后不可重标
+        "0085_subject_caliber_scope",             # 科目类别/方向变更检查整棵子树和期初
+        "0086_book_scoped_aux_links",          # 附属表引用的科目/凭证/发票/期间必须同账套
+        "0087_sharedcard_links",                # 共享卡子表必须挂到真实卡、对账单与流水
+        "0088_bank_statement_sources",          # 对账单来源逐份登记，多原件重解析与清理
+        "0089_subject_tree_unbounded",          # 科目子树守卫不按固定层数漏看深层余额
     }, (
         f"head 变成了 {head_revision()!r} —— 迁移链是不是被改动了？"
         "（新增 revision 的话，把新 head 登记进上面那个集合）")
@@ -1819,7 +1829,7 @@ def _seed_review_rows(eng) -> None:
         conn.execute(text("""
             INSERT INTO voucher (id, book_id, voucher_no, voucher_date, period_id,
                                  status, source, created_at, updated_at)
-            VALUES (1, 1, '记0001', '2026-09-01', 1, 'POSTED', 'MANUAL',
+            VALUES (1, 1, '记0001', '2026-09-01', 1, 'UNPOSTED', 'MANUAL',
                     now(), now())
         """))
         conn.execute(text("""

@@ -33,6 +33,7 @@ __all__ = [
     "user_read", "book_read", "book_list", "book_write",
     "upload_read", "ledger_read", "detail_ledger_read", "period_list",
     "statement_parse", "statement_read", "statement_delete",
+    "statement_delete_path",
     "subject_read", "entry_match", "export_xlsx",
     "iso_day", "window_days",
 ]
@@ -504,8 +505,8 @@ def statement_read(db, user, book_id: int) -> list[dict]:
     return result
 
 
-def statement_delete(db, user, relative_path: str, *, book_id=None) -> dict:
-    """删除一份**由 ``statement.parse`` 落盘**的共享原件。
+def statement_delete_path(db, user, relative_path: str, *, book_id=None) -> str:
+    """校验并返回一份**由 ``statement.parse`` 落盘**的共享原件路径。
 
     共享卡的对账单不属于任何账套，宿主只按 ``shared/<uuid>.<ext>`` 这个形状
     认它。删除守三道门，**不允许任意路径删除**：
@@ -518,8 +519,6 @@ def statement_delete(db, user, relative_path: str, *, book_id=None) -> dict:
     import re
     from pathlib import PurePosixPath
 
-    from app.bankstatement import storage as bs_storage
-
     if not isinstance(relative_path, str) or not relative_path or len(relative_path) > 512:
         raise HTTPException(400, "对账单原件路径无效")
     if type(book_id) is not int:
@@ -530,7 +529,18 @@ def statement_delete(db, user, relative_path: str, *, book_id=None) -> dict:
                                 path.parts[1]):
         raise HTTPException(400, "只能删除解析时落在 shared/ 下的对账单原件")
     _book(db, user, book_id)
-    bs_storage.delete(relative_path)
+    return relative_path
+
+
+def statement_delete(db, user, relative_path: str, *, book_id=None) -> dict:
+    """删除一份**由 ``statement.parse`` 落盘**的共享原件。
+
+    路径与账套校验先完成，真正删盘可以延后到事务提交成功之后。
+    """
+    from app.bankstatement import storage as bs_storage
+
+    path = statement_delete_path(db, user, relative_path, book_id=book_id)
+    bs_storage.delete(path)
     return {"deleted": True}
 
 
@@ -653,8 +663,9 @@ def entry_match(db, user, book_id: int, subject_codes: list[str], rows: list[dic
         )
     ).all()
     rows_found = db.execute(
-        select(Entry, Voucher)
+        select(Entry, Voucher, Subject)
         .join(Voucher, Voucher.id == Entry.voucher_id)
+        .join(Subject, Subject.id == Entry.subject_id)
         .where(
             Voucher.book_id == book.id,
             Entry.book_id == book.id,
@@ -663,14 +674,16 @@ def entry_match(db, user, book_id: int, subject_codes: list[str], rows: list[dic
             Voucher.voucher_date <= hi,
         )
     ).all()
-    entry_sides = [
-        EntrySide(
+    entry_sides = []
+    entry_codes = {}
+    for entry, voucher, subject in rows_found:
+        entry_sides.append(EntrySide(
             id=int(entry.id), voucher_id=int(entry.voucher_id),
             voucher_no=voucher.voucher_no or "",
             voucher_date=voucher.voucher_date,
             amount=Decimal(str(entry.amount)), direction=entry.direction)
-        for entry, voucher in rows_found
-    ]
+        )
+        entry_codes[int(entry.id)] = subject.code or ""
 
     result = allocate(sides, entry_sides, primary_window=primary_window,
                       review_window=review_window)
@@ -681,6 +694,7 @@ def entry_match(db, user, book_id: int, subject_codes: list[str], rows: list[dic
         "voucher_no": pair.voucher_no,
         "voucher_date": pair.voucher_date.isoformat(),
         "amount": str(pair.amount),
+        "subject_code": entry_codes.get(int(pair.entry_id), ""),
         "days_diff": pair.days_diff,
         "in_primary": bool(pair.in_primary),
     } for pair in result.pairs.values()]
@@ -742,6 +756,7 @@ def export_xlsx(filename: str, columns: list[dict] | None = None,
     keys: list[str] = []
     titles: list[str] = []
     widths: list[float] = []
+    numeric: list[bool] = []
     for column in columns:
         if not isinstance(column, dict):
             raise HTTPException(400, "导出列格式无效")
@@ -755,6 +770,7 @@ def export_xlsx(filename: str, columns: list[dict] | None = None,
         titles.append(title)
         width = column.get("width")
         widths.append(float(width) if isinstance(width, (int, float)) else 14.0)
+        numeric.append(column.get("numeric") is True)
 
     wb = Workbook()
     ws = wb.active
@@ -767,10 +783,29 @@ def export_xlsx(filename: str, columns: list[dict] | None = None,
         cell.alignment = Alignment(horizontal="center", vertical="center")
     for index, width in enumerate(widths, start=1):
         ws.column_dimensions[ws.cell(row=1, column=index).column_letter].width = width
+    from decimal import Decimal as _Decimal, InvalidOperation as _InvalidOperation
+
+    from app.printing.excel import _num as _excel_num
+
     for row in rows:
         if not isinstance(row, dict):
             raise HTTPException(400, "导出行格式无效")
-        ws.append([row.get(key, "") for key in keys])
+        values = []
+        for key, is_numeric in zip(keys, numeric):
+            value = row.get(key, "")
+            if is_numeric and value not in (None, ""):
+                try:
+                    value = _excel_num(value)
+                except (_InvalidOperation, ValueError, TypeError):
+                    # 格式异常的值保持原文，不能在导出阶段被猜成一个数字。
+                    pass
+            values.append(value)
+        ws.append(values)
+        row_index = ws.max_row
+        for column_index, is_numeric in enumerate(numeric, start=1):
+            if is_numeric and isinstance(
+                    ws.cell(row=row_index, column=column_index).value, _Decimal):
+                ws.cell(row=row_index, column=column_index).number_format = "#,##0.00"
     buf = io.BytesIO()
     wb.save(buf)
     name = filename if isinstance(filename, str) and filename.strip() else "导出.xlsx"

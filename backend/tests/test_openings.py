@@ -12,7 +12,12 @@ import io
 from decimal import Decimal
 
 from openpyxl import Workbook, load_workbook
-from sqlalchemy import func, select
+import pytest
+from sqlalchemy import func, select, text
+from sqlalchemy.exc import DBAPIError
+from app.api.books import set_openings
+from app.core.db import SessionLocal
+from app.models import Book, SysUser
 from tests.accounting_helpers import close_any
 
 XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
@@ -40,6 +45,19 @@ def _sid_of(db, book, code, year):
 
     return db.scalar(select(Subject.id).where(
         Subject.book_id == book.id, Subject.year == year, Subject.code == code))
+
+
+def test_保存期初开始前先锁住账套(db, book, admin_user):
+    db.execute(select(Book.id).where(Book.id == book.id).with_for_update())
+    with SessionLocal() as other:
+        other.execute(text("SET LOCAL lock_timeout = '100ms'"))
+        other_book = other.get(Book, book.id)
+        other_user = other.get(SysUser, admin_user.id)
+        with pytest.raises(DBAPIError, match="lock timeout"):
+            set_openings(
+                book.id, [], book=other_book, db=other, user=other_user, _link=None)
+        other.rollback()
+    db.rollback()
 
 
 # ------------------------------------------------------------------ 读写往返
@@ -71,6 +89,29 @@ def test_round_trip_preserves_reverse_balance(client, auth, book_id, subjects):
 
     bank = by_code["1121"]
     assert Decimal(bank["signed"]) == Decimal("100000") and bank["side"] == "借"
+
+
+def test_同一科目重复出现时拒绝且保留原期初(client, auth, book_id, subjects):
+    first = [
+        {"subject_id": subjects["1121"].id, "amount": "10"},
+        {"subject_id": subjects["1122"].id, "amount": "-10"},
+    ]
+    assert client.post(f"/api/books/{book_id}/periods", headers=auth,
+                       json=first).status_code == 200
+    duplicate = [
+        {"subject_id": subjects["1121"].id, "amount": "100"},
+        {"subject_id": subjects["1121"].id, "amount": "-100"},
+    ]
+
+    response = client.post(f"/api/books/{book_id}/periods", headers=auth,
+                           json=duplicate)
+
+    assert response.status_code == 400
+    assert "重复出现" in response.json()["detail"]
+    got = client.get(f"/api/books/{book_id}/openings", headers=auth).json()
+    by_code = {row["code"]: row for row in got["subjects"]}
+    assert Decimal(by_code["1121"]["signed"]) == Decimal("10.00")
+    assert Decimal(by_code["1122"]["signed"]) == Decimal("-10.00")
 
 
 def test_round_trip_keeps_balance_ledger_consistent(client, auth, book_id, subjects):

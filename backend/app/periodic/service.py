@@ -38,11 +38,14 @@
 """
 
 import re
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
+
+from app.core.money import MONEY_ROUNDING
 
 from fastapi import Depends, HTTPException
 
+from app.core.business_time import business_today
 from app.core import warnlog
 from app.periodic.ctx import Ctx, ctx_dep
 
@@ -52,11 +55,6 @@ AMORT_PLAN_TABLE = "periodic_amort_plan"
 AMORT_RUN_TABLE = "periodic_amort_run"
 MARK = "cwq_periodic"
 RULES_VERSION = "periodic-v1"
-
-# 宿主调度器以 Asia/Shanghai 为业务时区，插件的「这个月」必须和它一致。
-# 用固定 +08:00 而不是 ZoneInfo：中国自 1991 年起不再使用夏令时，两者等价，
-# 但精简容器镜像常常没装 tzdata，ZoneInfo 会在运行时抛异常。
-BUSINESS_TZ = timezone(timedelta(hours=8))
 
 START_LABEL_RE = re.compile(r"(\d{4})-(\d{1,2})")
 
@@ -79,7 +77,7 @@ def _text(value):
 
 
 def _money(value):
-    return str(Decimal(value).quantize(Decimal("0.01")))
+    return str(Decimal(value).quantize(Decimal("0.01"), rounding=MONEY_ROUNDING))
 
 
 def _decimal(value):
@@ -101,7 +99,7 @@ def _decimal(value):
         raise HTTPException(422, "金额必须是有限数字")
     if raw <= 0:
         raise HTTPException(422, "金额必须大于 0（费用支出为正数，方向由分录借贷决定）")
-    if raw != raw.quantize(Decimal("0.01")):
+    if raw != raw.quantize(Decimal("0.01"), rounding=MONEY_ROUNDING):
         raise HTTPException(422, "金额最多两位小数")
     if abs(raw) >= Decimal("1000000000"):
         raise HTTPException(422, "金额过大")
@@ -137,14 +135,7 @@ def _resolve_day(year, month, day):
 
 
 def _today():
-    """业务时区的今天。
-
-    不能用 ``date.today()``：那取的是插件 worker 进程所在容器的本地时区。容器
-    常驻 UTC 时，北京时间 07:17 的定时任务在 UTC 里还是「昨天 23:17」，跨月
-    的头几天会记到上一个月去。宿主调度器已经把业务时区定为 Asia/Shanghai，
-    插件这边必须跟它对齐。
-    """
-    return datetime.now(BUSINESS_TZ).date()
+    return business_today()
 
 
 def _shift_month(year, month, delta):
@@ -580,7 +571,8 @@ def _runs_of(ctx, book_id, rule_ids=None, *, year=None, month=None):
             for row in rows}
 
 
-def _plan(ctx, book_id, year, month, only=None, include_done=False):
+def _plan(ctx, book_id, year, month, only=None, include_done=False,
+          log_warnings=True):
     """算出这个月该生成哪些凭证，返回 (计划, 跳过的规则, 问题)。
 
     这里不碰任何宿主数据，只做规则判断，所以页面可以在生成前先给人看一遍。
@@ -619,14 +611,15 @@ def _plan(ctx, book_id, year, month, only=None, include_done=False):
         # 这一条规则的告警**用户看得见**（页面上一行黄字），也要留痕 ——
         # 它不影响生成结果（变量原样写进凭证），所以属于「莫名其妙但没影响」
         # 的那一类。
-        for warning in warnings:
-            warnlog.log_notice_safe(
-                kind="周期记账告警",
-                detail=warning,
-                source="后端",
-                book=book_id,
-                trigger=f"周期规则「{_text(row.get('name'))}」{year}-{month} 试算",
-            )
+        if log_warnings:
+            for warning in warnings:
+                warnlog.log_notice_safe(
+                    kind="周期记账告警",
+                    detail=warning,
+                    source="后端",
+                    book=book_id,
+                    trigger=f"周期规则「{_text(row.get('name'))}」{year}-{month} 试算",
+                )
     return plan, skipped, problems
 
 
@@ -714,7 +707,8 @@ def _claim_and_create(ctx, book_id, table, claim_values, draft, lookup):
     - ``"failed"`` —— 明细是失败原因（文字）。
     """
     try:
-        claimed = ctx.data.insert(table, claim_values, book_id=book_id)
+        claimed = ctx.data.insert(table, claim_values, book_id=book_id,
+                                  commit=False)
     except Exception:
         # 唯一约束冲突 = 这一期已经有执行者了。读回那一行，把凭证号报给用户，
         # 免得页面上只显示一句没有指向的「失败」。
@@ -723,25 +717,26 @@ def _claim_and_create(ctx, book_id, table, claim_values, draft, lookup):
             return "taken", {"run_id": record.get("id"),
                              "voucher_no": _text(record.get("voucher_no"))}
         return "failed", "占用本期记账名额失败，请稍后重试"
-    # 占位成功，建凭证。
+    # 占位、建凭证、回填执行结果必须在**同一个事务**里。分开提交时，进程
+    # 若恰好在前两次提交之间退出，台账已经落库而凭证从未生成；重试又会被
+    # 唯一约束当成「本期已记」，这一期费用就永久漏掉。唯一约束仍负责挡并发：
+    # 后到事务会等先到事务提交，然后撞约束并读回那条完整台账。
     try:
-        vouchers = ctx.voucher_batch_create(book_id, [draft])
-    except HTTPException as exc:
-        ctx.data.delete(table, claimed["id"], book_id=book_id)
-        return "failed", _detail(exc)
-    except (ValueError, ArithmeticError) as exc:
-        ctx.data.delete(table, claimed["id"], book_id=book_id)
-        return "failed", str(exc)[:200]
-    voucher = vouchers[0] if vouchers else {}
-    try:
+        vouchers = ctx.voucher_batch_create(book_id, [draft], commit=False)
+        voucher = vouchers[0] if vouchers else {}
         ctx.data.update(table, claimed["id"], {
             "voucher_id": voucher.get("id"),
             "voucher_no": _text(voucher.get("voucher_no")),
-        }, book_id=book_id)
-    except Exception as exc:  # 凭证已建、台账回填失败：明确报出，不静默
-        return "failed", ("凭证已生成（%s），但台账回填失败：%s；"
-                          "本期不会重复记账，请到「执行记录」核对凭证号"
-                          % (_text(voucher.get("voucher_no")) or "?", str(exc)[:120]))
+        }, book_id=book_id, commit=False)
+        ctx.db.commit()
+    except Exception as exc:
+        ctx.db.rollback()
+        if isinstance(exc, HTTPException):
+            return "failed", _detail(exc)
+        if isinstance(exc, (ValueError, ArithmeticError)):
+            return "failed", str(exc)[:200]
+        return "failed", ("本期记账未落库，可稍后重试：%s"
+                          % (str(exc)[:120] or exc.__class__.__name__))
     return "created", {"voucher_id": voucher.get("id"),
                        "voucher_no": _text(voucher.get("voucher_no"))}
 
@@ -763,11 +758,32 @@ def _execute(ctx, book_id, year, month, only, trigger):
     占位成功后再调宿主建凭证；建失败就把占位删掉，让这个月还能重试 —— 否则
     一条配置写错的规则会把这个月永久「占住」，改好了也记不上。
     """
-    plan, skipped, problems = _plan(ctx, book_id, year, month, only)
+    plan, skipped, problems = _plan(
+        ctx, book_id, year, month, only, log_warnings=False)
     created, failed = [], []
     if problems:
         return {"created": created, "skipped": skipped, "failed": failed, "problems": problems}
-    for item in plan:
+    for initial in plan:
+        rule_id = initial["rule"].get("id")
+        # 删除规则会沿外键级联删掉执行台账。只靠子表外键挡不住“删除先
+        # 检查空台账、执行随后提交、删除再等待并级联”的顺序，那会留下凭证
+        # 却清空该月已记账凭据，使下一次任务重复生成。执行与删除必须在
+        # 规则行上共用一把锁，执行还要在锁后按当前规则重新构造草稿。
+        row = ctx.data.lock(RULE_TABLE, rule_id, book_id=book_id)
+        if row is None:
+            skipped.append({"id": rule_id, "name": _text(initial["rule"].get("name")),
+                            "reason": "规则不存在，可能已被删除"})
+            continue
+        current, current_skipped, current_problems = _plan(
+            ctx, book_id, year, month, only=[rule_id])
+        skipped.extend(current_skipped)
+        if current_problems:
+            failed.append({"id": rule_id, "name": _text(row.get("name")),
+                           "reason": "；".join(current_problems)[:200]})
+            continue
+        if not current:
+            continue
+        item = current[0]
         row, draft = item["rule"], item["draft"]
         rule_id = row.get("id")
         status, detail = _claim_and_create(
@@ -797,7 +813,7 @@ def _execute(ctx, book_id, year, month, only, trigger):
                             "voucher_id": detail.get("voucher_id"),
                             "amount": row.get("amount"), "voucher_date": draft["voucher_date"]})
     if created:
-        ctx.audit_write("period_run")
+        ctx.audit_write("period_run", book_id=book_id)
     return {"created": created, "skipped": skipped, "failed": failed, "problems": problems}
 
 
@@ -882,7 +898,7 @@ def _amort_amount(total, periods, index):
     """
     if periods < 1 or index < 1 or index > periods:
         return None
-    cents = int(total.quantize(Decimal("0.01")) * 100)
+    cents = int(total.quantize(Decimal("0.01"), rounding=MONEY_ROUNDING) * 100)
     base, extra = divmod(cents, periods)
     return Decimal(base + (1 if index > periods - extra else 0)) / 100
 
@@ -1077,9 +1093,28 @@ def _execute_amort(ctx, book_id, year, month, only, trigger):
     created, failed = [], []
     if problems:
         return {"created": created, "skipped": skipped, "failed": failed, "problems": problems}
-    for item in plan:
+    for initial in plan:
+        plan_id = initial["plan"].get("id")
+        # 台账外键只会锁住计划的被引用列，挡不住并发修改总额、期数或科目。
+        # “已有台账就不能改这些字段”的检查必须与执行占住同一行，并在锁后
+        # 重新读取计划、构造草稿；否则更新可以先通过空台账检查，再让正在
+        # 执行的旧计划落下一张与修改后计划不一致的凭证。
+        row = ctx.data.lock(AMORT_PLAN_TABLE, plan_id, book_id=book_id)
+        if row is None:
+            skipped.append({"id": plan_id, "name": _text(initial["plan"].get("name")),
+                            "reason": "摊销计划不存在，可能已被删除"})
+            continue
+        current, current_skipped, current_problems = _amort_plan(
+            ctx, book_id, year, month, only=[plan_id])
+        skipped.extend(current_skipped)
+        if current_problems:
+            failed.append({"id": plan_id, "name": _text(row.get("name")),
+                           "reason": "；".join(current_problems)[:200]})
+            continue
+        if not current:
+            continue
+        item = current[0]
         row, draft = item["plan"], item["draft"]
-        plan_id = row.get("id")
         status, detail = _claim_and_create(
             ctx, book_id, AMORT_RUN_TABLE, {
                 "plan_id": plan_id,
@@ -1108,7 +1143,7 @@ def _execute_amort(ctx, book_id, year, month, only, trigger):
                             "amount": item["amount"], "voucher_date": draft["voucher_date"],
                             "index": item["index"]})
     if created:
-        ctx.audit_write("amort_run")
+        ctx.audit_write("amort_run", book_id=book_id)
     return {"created": created, "skipped": skipped, "failed": failed, "problems": problems}
 
 
@@ -1203,22 +1238,22 @@ def register(registrar):
             if any(_text(row.get("name")) == cleaned["name"] for row in rows):
                 _fail("这个账套已经有同名规则「%s」" % cleaned["name"])
             created = ctx.data.insert(RULE_TABLE, cleaned, book_id=book_id)
-            ctx.audit_write("rule_created")
+            ctx.audit_write("rule_created", book_id=book_id)
             return _present(created)
         ident = int(ident)
-        row = _rule_row(ctx, book_id, ident)
+        row = ctx.data.lock(RULE_TABLE, ident, book_id=book_id)
         if row is None:
             _fail("规则不存在，可能已被删除")
         for other in _rules_of(ctx, book_id):
             if other.get("id") != ident and _text(other.get("name")) == cleaned["name"]:
                 _fail("这个账套已经有同名规则「%s」" % cleaned["name"])
         changed = ctx.data.update(RULE_TABLE, ident, cleaned, book_id=book_id)
-        ctx.audit_write("rule_updated")
+        ctx.audit_write("rule_updated", book_id=book_id)
         return _present({**row, **cleaned, "id": ident, "updated": changed.get("updated")})
 
     def delete_rule(book_id: int, rule_id: int, ctx: Ctx = Depends(ctx_dep)):
         ctx.book_write(book_id)
-        row = _rule_row(ctx, book_id, int(rule_id))
+        row = ctx.data.lock(RULE_TABLE, int(rule_id), book_id=book_id)
         if row is None:
             _fail("规则不存在")
         runs = _read_runs(ctx, book_id, where={"rule_id": int(rule_id)})
@@ -1226,7 +1261,7 @@ def register(registrar):
             _fail("这条规则已经在 %d 个月记过账，先在「执行记录」里撤销对应记录再删除"
                   % len({(item.get("period_year"), item.get("period_month")) for item in runs}))
         ctx.data.delete(RULE_TABLE, int(rule_id), book_id=book_id)
-        ctx.audit_write("rule_deleted")
+        ctx.audit_write("rule_deleted", book_id=book_id)
         return {"deleted": 1, "name": _text(row.get("name"))}
 
     def preview(book_id: int, payload: dict, ctx: Ctx = Depends(ctx_dep)):
@@ -1265,7 +1300,7 @@ def register(registrar):
         if target is None:
             _fail("执行记录不存在")
         ctx.data.delete(RUN_TABLE, run_id, book_id=book_id)
-        ctx.audit_write("run_undone")
+        ctx.audit_write("run_undone", book_id=book_id)
         return {"deleted": 1, "rule_id": target.get("rule_id"),
                 "voucher_no": _text(target.get("voucher_no"))}
 
@@ -1303,10 +1338,10 @@ def register(registrar):
             if any(_text(row.get("name")) == cleaned["name"] for row in rows):
                 _fail("这个账套已经有同名计划「%s」" % cleaned["name"])
             created = ctx.data.insert(AMORT_PLAN_TABLE, cleaned, book_id=book_id)
-            ctx.audit_write("amort_plan_created")
+            ctx.audit_write("amort_plan_created", book_id=book_id)
             return _present_amort(created, [], set())
         ident = int(ident)
-        row = _plan_row(ctx, book_id, ident)
+        row = ctx.data.lock(AMORT_PLAN_TABLE, ident, book_id=book_id)
         if row is None:
             _fail("计划不存在，可能已被删除")
         for other in _plans_of(ctx, book_id):
@@ -1325,12 +1360,12 @@ def register(registrar):
                       "要改请先到「摊销记录」里把记录撤销。"
                       % (len(runs), "、".join(frozen)))
         ctx.data.update(AMORT_PLAN_TABLE, ident, cleaned, book_id=book_id)
-        ctx.audit_write("amort_plan_updated")
+        ctx.audit_write("amort_plan_updated", book_id=book_id)
         return _present_amort({**row, **cleaned, "id": ident}, [], set())
 
     def delete_plan(book_id: int, plan_id: int, ctx: Ctx = Depends(ctx_dep)):
         ctx.book_write(book_id)
-        row = _plan_row(ctx, book_id, int(plan_id))
+        row = ctx.data.lock(AMORT_PLAN_TABLE, int(plan_id), book_id=book_id)
         if row is None:
             _fail("计划不存在")
         runs = _amort_runs(ctx, book_id, [int(plan_id)])
@@ -1338,7 +1373,7 @@ def register(registrar):
             _fail("这条计划已经摊过 %d 期，先在「摊销记录」里撤销对应记录再删除"
                   % len(runs))
         ctx.data.delete(AMORT_PLAN_TABLE, int(plan_id), book_id=book_id)
-        ctx.audit_write("amort_plan_deleted")
+        ctx.audit_write("amort_plan_deleted", book_id=book_id)
         return {"deleted": 1, "name": _text(row.get("name"))}
 
     def amort_preview(book_id: int, payload: dict, ctx: Ctx = Depends(ctx_dep)):
@@ -1377,7 +1412,7 @@ def register(registrar):
         if target is None:
             _fail("摊销记录不存在")
         ctx.data.delete(AMORT_RUN_TABLE, run_id, book_id=book_id)
-        ctx.audit_write("amort_run_undone")
+        ctx.audit_write("amort_run_undone", book_id=book_id)
         return {"deleted": 1, "plan_id": target.get("plan_id"),
                 "voucher_no": _text(target.get("voucher_no"))}
 

@@ -83,6 +83,19 @@ def test_every_table_is_classified():
         assert scopes[t.name].kind in ("book", "direct", "indirect", "global")
 
 
+def test_系统备份不携带只属于单本账的账套行(db, book, tmp_path):
+    """系统备份若带账套壳，会把“先恢复系统再恢复账”的组合变成主键冲突。"""
+    db.commit()
+    system_path = tmp_path / "system.json.gz"
+    export_mod.export_system(db, system_path)
+    assert export_mod.read_snapshot(system_path)["tables"]["book"]["rows"] == []
+
+    book_path = tmp_path / "book.json.gz"
+    export_mod.export_book(db, book, book_path)
+    rows = export_mod.read_snapshot(book_path)["tables"]["book"]["rows"]
+    assert [row["id"] for row in rows] == [book.id]
+
+
 # ------------------------------------------------------------ 分级
 
 
@@ -177,6 +190,53 @@ def test_daily_keeps_30_days_weekly_keeps_a_year():
         ["p/daily/book-1/b.json.gz"]
     assert [k for k, _ in retention.plan_deletions(weekly, "weekly", keep["weekly"], now)] == \
         ["p/weekly/book-1/b.json.gz"]
+
+
+def test_保护仍在运行的目标时不会删掉它最后一份备份():
+    """备份连续失败时，旧备份已超过天数也仍是唯一退路，不能随清理消失。"""
+    now = datetime(2026, 12, 15, tzinfo=timezone.utc)
+    objects = [
+        RemoteObject(
+            key="p/daily/book-1/old.json.gz", size=1,
+            last_modified=now - timedelta(days=90),
+        ),
+        RemoteObject(
+            key="p/daily/book-1/latest.json.gz", size=1,
+            last_modified=now - timedelta(days=40),
+        ),
+        RemoteObject(
+            key="p/daily/book-2/only.json.gz", size=1,
+            last_modified=now - timedelta(days=40),
+        ),
+    ]
+
+    assert [key for key, _ in retention.plan_deletions(
+        objects, "daily", 30, now,
+        protected_dirs={"p/daily/book-1"},
+    )] == [
+        "p/daily/book-1/old.json.gz",
+        "p/daily/book-2/only.json.gz",
+    ]
+
+
+def test_受保护目标的对象时间不可判断时整组暂不清理():
+    """有对象连修改时间都读不出来，就无法证明哪份才是最后一份。"""
+    now = datetime(2026, 12, 15, tzinfo=timezone.utc)
+    objects = [
+        RemoteObject(
+            key="p/daily/book-1/known-old.json.gz", size=1,
+            last_modified=now - timedelta(days=90),
+        ),
+        RemoteObject(
+            key="p/daily/book-1/unknown-new.json.gz", size=1,
+            last_modified=None,
+        ),
+    ]
+
+    assert retention.plan_deletions(
+        objects, "daily", 30, now,
+        protected_dirs={"p/daily/book-1"},
+    ) == []
 
 
 def test_monthly_is_never_deleted():
@@ -455,8 +515,10 @@ def _posted_voucher_in_a_locked_period(db, book, make_voucher):
     """
     voucher = make_voucher("2026-03-10", dr=[("1002", "6666.66", "款")],
                            cr=[("5001", "6666.66", "收入")], posted=True)
-    db.execute(update(Period).where(Period.id == voucher.period_id)
-               .values(locked=True))
+    period = db.get(Period, voucher.period_id)
+    db.execute(update(Period).where(
+        Period.book_id == book.id, Period.ord <= period.ord
+    ).values(locked=True))
     db.commit()
     return voucher
 
@@ -524,6 +586,68 @@ def test_failed_restore_rolls_back_and_keeps_guard_triggers_enabled(db, book, ma
     assert db.get(Book, book.id) is not None
     assert _guard_trigger_states(db) == {
         "trg_voucher_guard": "O", "trg_entry_lock_guard": "O"}
+
+
+def test_恢复拒绝单张合法但期间链断裂的归档(db, book, tmp_path, monkeypatch):
+    book_id = book.id
+    out = tmp_path / "broken-period-state.json.gz"
+    export_mod.export_book(db, book, out)
+    data = export_mod.read_snapshot(out)
+    rows = sorted(data["tables"]["period"]["rows"], key=lambda row: row["ord"])
+    assert rows[0]["locked"] is False
+    rows[1]["locked"] = True
+
+    db.execute(text("DELETE FROM book WHERE id = :id"), {"id": book_id})
+    db.commit()
+    monkeypatch.setattr(export_mod, "read_snapshot", lambda _path: data)
+
+    with pytest.raises(ExportRefused, match="整体状态无法由正常结账流程产生"):
+        export_mod.restore(db, out)
+    db.rollback()
+    assert db.get(Book, book_id) is None
+
+
+def test_恢复拒绝已锁期间里的未记账凭证(db, book, make_voucher, tmp_path, monkeypatch):
+    voucher = _posted_voucher_in_a_locked_period(db, book, make_voucher)
+    book_id = book.id
+    out = tmp_path / "unposted-in-locked.json.gz"
+    export_mod.export_book(db, book, out)
+    data = export_mod.read_snapshot(out)
+    row = next(
+        row for row in data["tables"]["voucher"]["rows"]
+        if row["id"] == voucher.id
+    )
+    row["status"] = "UNPOSTED"
+
+    db.execute(update(Period).where(Period.book_id == book_id).values(locked=False))
+    db.execute(update(Voucher).where(Voucher.book_id == book_id)
+               .values(status="UNPOSTED"))
+    db.execute(text("DELETE FROM audit_log WHERE book_id = :id"), {"id": book_id})
+    db.execute(text("DELETE FROM book WHERE id = :id"), {"id": book_id})
+    db.commit()
+    monkeypatch.setattr(export_mod, "read_snapshot", lambda _path: data)
+
+    with pytest.raises(ExportRefused, match="已锁期间里还有未记账凭证"):
+        export_mod.restore(db, out)
+    db.rollback()
+    assert db.get(Book, book_id) is None
+
+
+def test_恢复拒绝头部与实际账套不一致的归档(db, book, tmp_path, monkeypatch):
+    book_id = book.id
+    out = tmp_path / "wrong-book-header.json.gz"
+    export_mod.export_book(db, book, out)
+    data = export_mod.read_snapshot(out)
+    data["header"]["book_id"] = book_id + 100000
+
+    db.execute(text("DELETE FROM book WHERE id = :id"), {"id": book_id})
+    db.commit()
+    monkeypatch.setattr(export_mod, "read_snapshot", lambda _path: data)
+
+    with pytest.raises(ExportRefused, match="头部与内容不一致"):
+        export_mod.restore(db, out)
+    db.rollback()
+    assert db.get(Book, book_id) is None
 
 
 def test_restore_resets_sequence(db, book, tmp_path):
@@ -884,6 +1008,24 @@ def test_second_run_same_day_drops_to_daily(db, book, admin_user, oss):
     result = service_mod.run_backup(db, actor=admin_user, now=NOW, book_ids=[book.id])
     assert [r.tier for r in result.runs] == [TIER_WEEKLY]   # 月度已占位，本周还没
     assert sorted(k.split("/")[1] for k in oss.objects) == ["monthly", "weekly"]
+
+
+def test_same_timestamp_backups_do_not_overwrite_each_other(
+        db, book, admin_user, oss):
+    """同一秒内跑两轮也必须留下两个对象，不能让后一轮覆盖前一轮。"""
+    from app.backup import service as service_mod
+
+    before = set(oss.objects)
+    for _ in range(2):
+        result = service_mod.run_backup(
+            db, actor=admin_user, now=NOW, book_ids=[book.id],
+            force_tier=TIER_MONTHLY, prune=False)
+        assert result.ok
+    added = {
+        key for key in set(oss.objects) - before
+        if f"/monthly/book-{book.id}/" in key
+    }
+    assert len(added) == 2, added
 
 
 def test_run_backup_prunes_expired_daily_but_never_monthly(db, book, admin_user, oss,
@@ -1703,7 +1845,7 @@ def test_清理失败是另一件事_不该把整轮判成失败(db, book, admin
     而且它必须有地方可查 —— 否则就是「静默地不清理」：退路窗口越缩越短，
     而界面上永远一片绿。
     """
-    def boom(bucket, prefix, keep_days, now=None, dry_run=False):
+    def boom(bucket, prefix, keep_days, now=None, dry_run=False, **kwargs):
         raise oss_mod.OssError("列举 acct-backup/daily/ 失败：AccessDenied")
 
     monkeypatch.setattr(retention, "apply_retention", boom)
@@ -1716,7 +1858,7 @@ def test_清理失败是另一件事_不该把整轮判成失败(db, book, admin
 
 def test_清理失败要留审计痕迹(db, book, admin_user, oss, monkeypatch):
     """清理失败要能在审计日志里查到 —— 那是运维唯一会主动翻的地方。"""
-    def boom(bucket, prefix, keep_days, now=None, dry_run=False):
+    def boom(bucket, prefix, keep_days, now=None, dry_run=False, **kwargs):
         raise oss_mod.OssError("列举 acct-backup/daily/ 失败：AccessDenied")
 
     monkeypatch.setattr(retention, "apply_retention", boom)
@@ -1727,6 +1869,22 @@ def test_清理失败要留审计痕迹(db, book, admin_user, oss, monkeypatch):
                      .order_by(AuditLog.id.desc())).first()
     assert row is not None
     assert "AccessDenied" in row.detail, row.detail
+
+
+def test_清理会保护本轮所有备份目标(db, book, admin_user, oss, monkeypatch):
+    """清理拿到的是本轮目标，而不是由失败/成功记录推测哪些账套还该保留。"""
+    captured = {}
+
+    def capture(bucket, prefix, keep_days, now=None, dry_run=False,
+                protected_dirs=None):
+        captured["dirs"] = protected_dirs
+        return []
+
+    monkeypatch.setattr(retention, "apply_retention", capture)
+    service.run_backup(db, actor=admin_user, now=NOW)
+
+    assert f"acct-backup/daily/book-{book.id}" in captured["dirs"]
+    assert f"acct-backup/weekly/book-{book.id}" in captured["dirs"]
 
 
 def test_备份把原件放进池子_快照带着清单(db, book, admin_user, oss_sdk):
@@ -1747,7 +1905,11 @@ def test_备份把原件放进池子_快照带着清单(db, book, admin_user, os
     db.commit()
 
     result = service.run_backup(db, actor=admin_user, now=NOW)
-    assert result.ok, [(r.scope, r.status, r.message[:200]) for r in result.runs]
+    assert result.ok, [(r.scope, r.book_id, r.status, r.message[:500])
+                       for r in result.runs if r.status == STATUS_FAILED]
+    own = [r for r in result.runs if r.scope == SCOPE_BOOK and r.book_id == book.id]
+    assert len(own) == 1 and own[0].status == STATUS_SUCCESS, [
+        r.message[:1000] for r in own]
 
     键序 = list(oss_sdk.objects)          # dict 保序 = 上传先后
     池 = [k for k in 键序 if k.startswith("acct-backup/blobs/")]
@@ -1760,6 +1922,27 @@ def test_备份把原件放进池子_快照带着清单(db, book, admin_user, os
     header = json.loads(gzip.decompress(oss_sdk.objects[快照[0]]))["header"]
     assert header["files"]["items"] == {"invoices/batch_1.pdf": 指纹}
     assert 键序.index(池[0]) < 键序.index(快照[0]), "原件必须先于快照传上去"
+
+
+def test_原件在快照后变化时不把不一致的快照传上去(
+        db, book, admin_user, oss_sdk, monkeypatch):
+    """快照已经写下清单，上传前文件却变了；宁可这次失败，不能传坏退路。"""
+    original = service.files_mod.upload_pool
+
+    def changed(bucket, prefix, sources):
+        manifest, stats = original(bucket, prefix, sources)
+        manifest["invoices/late-change.pdf"] = "0" * 64
+        return manifest, stats
+
+    monkeypatch.setattr(service.files_mod, "upload_pool", changed)
+    result = service.run_backup(
+        db, actor=admin_user, book_ids=[book.id], now=NOW, prune=False)
+
+    assert result.failed and not result.ok
+    assert "原件在快照生成后发生了变化" in result.failed[0].message
+    assert not any(
+        f"/book-{book.id}/" in key and key.endswith(".json.gz")
+        for key in oss_sdk.objects)
 
 
 def test_判龄看到不像时间的东西时宁可多留():

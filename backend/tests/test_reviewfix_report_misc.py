@@ -141,16 +141,11 @@ def test_期初快照不是结账时冻结的():
     assert "结账时冻结" not in src, "期初快照的来源描述与实现不符"
 
 
-def test_空凭证触发器的注释与实现一致():
-    """``trg_voucher_balance`` 只查借贷平衡，0 = 0 是放行的。
-
-    空凭证由**应用层**拦（``_validate_entries``：「凭证至少需要一条分录」）。
-    触发器的**行为不许改**（改触发器函数体要动迁移）。
-    """
+def test_已记账空凭证由数据库拦住():
+    """应用层拒绝空草稿，数据库保证已进入账簿的凭证不是空壳。"""
     src = _source("app/core/db_init.sql")
-    assert "空凭证（一条分录都没有）同样要拦住" not in src, \
-        "触发器的注释仍在宣称它会拦空凭证 —— 与实现不符"
-    assert "它不拦空凭证" in src, "注释应当说清它拦什么、不拦什么"
+    assert "IF v_status = 'POSTED' AND v_count = 0 THEN" in src
+    assert "AFTER INSERT OR UPDATE OF status ON voucher" in src
 
 
 def test_账簿引擎只用两个工厂():

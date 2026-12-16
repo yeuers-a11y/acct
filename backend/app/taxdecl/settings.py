@@ -32,7 +32,8 @@ from dataclasses import dataclass
 from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
-from app.models import Subject, TaxdeclAccountSetting
+from app.models import Book, Subject, TaxdeclAccountSetting
+from app.accounting.subject_code_locks import lock_subject_code_configuration
 
 __all__ = ["ITEMS", "ITEM_BY_KEY", "GENERIC_YEAR", "ItemSpec", "resolve",
            "codes_for", "load", "save", "known_codes", "known_years"]
@@ -190,6 +191,7 @@ def save(db: Session, book_id: int, year: int,
       结果永远是 0，比出来的是假的「一致」；
     * 同一项里同一个编码写了两遍 —— 重复的科目会把数算两遍。
     """
+    lock_subject_code_configuration(db, book_id)
     year = int(year)
     if year < 0:
         raise ValueError("年度不合法")
@@ -210,6 +212,10 @@ def save(db: Session, book_id: int, year: int,
             if code not in known:
                 raise ValueError(f"这本账的科目表里没有编码 {code} 的科目")
 
+    # 覆盖式保存是“删旧行、插新行”。同一账套的两个保存若穿插执行，可能
+    # 同时留下对方删过的旧行，或在同一个科目上撞唯一约束。锁账套行让整个
+    # 覆盖过程串行，后提交的一份完整生效，不做两边的混合结果。
+    db.execute(select(Book.id).where(Book.id == book_id).with_for_update())
     for key in items:
         db.execute(delete(TaxdeclAccountSetting).where(
             TaxdeclAccountSetting.book_id == book_id,

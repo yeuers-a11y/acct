@@ -13,6 +13,7 @@ from __future__ import annotations
 from typing import Any
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.models import SystemSetting
@@ -49,8 +50,22 @@ def get_value(db: Session, key: str, default: str = "") -> str:
 def set_value(db: Session, key: str, value: str, *, updated_by: str | None = None) -> None:
     row = db.get(SystemSetting, key)
     if row is None:
-        row = SystemSetting(key=key)
-        db.add(row)
+        candidate = SystemSetting(key=key, value=value, updated_by=updated_by)
+        try:
+            with db.begin_nested():
+                db.add(candidate)
+                db.flush()
+            row = candidate
+        except IntegrityError as exc:
+            diag = getattr(getattr(exc, "orig", None), "diag", None)
+            if getattr(diag, "constraint_name", "") != "sys_setting_pkey":
+                raise
+            row = db.scalar(
+                select(SystemSetting)
+                .where(SystemSetting.key == key)
+                .with_for_update())
+            if row is None:
+                raise
     row.value = value
     if updated_by is not None:
         row.updated_by = updated_by

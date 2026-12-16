@@ -1007,14 +1007,22 @@ def delete_gap_impact(db: Session, book_id: int, period: Period,
     （提案预览）都调这一份 —— 预览若另写一套「近似」号段算法，用户确认的
     右栏就会与实际删完之后的号段不一致。
     """
-    rows = list(db.scalars(
-        select(Voucher).where(
-            Voucher.period_id == period.id, Voucher.book_id == book_id)
-    ).all())
-    removed = [v.voucher_no for v in rows if v.id in deleting]
-    keep = [v for v in rows if v.id not in deleting]
+    # 用列查询而不是 ORM：本函数要在删除写路径的锁内做最终判断，而调用方
+    # 会话里可能还持有同期间其他凭证的旧对象（例如先普通查询过列表）。ORM
+    # 会直接返回 identity map 里的旧状态，导致刚提交的并发记账被漏看。
+    rows = db.execute(
+        select(
+            Voucher.id, Voucher.voucher_no,
+            Voucher.voucher_date, Voucher.status,
+        ).where(
+            Voucher.period_id == period.id,
+            Voucher.book_id == book_id,
+        )
+    ).all()
+    removed = [row.voucher_no for row in rows if row.id in deleting]
+    keep = [row for row in rows if row.id not in deleting]
     before = _analyze_rows([
-        _VoucherRow(v.voucher_no, v.voucher_date, v.status) for v in rows])
+        _VoucherRow(row.voucher_no, row.voucher_date, row.status) for row in rows])
     out = {
         "period_id": period.id,
         "period": period_label(period.year, period.month),
@@ -1254,6 +1262,7 @@ def apply_organize(
 
     result: list[dict] = []
     total_changed = 0
+    all_before: dict[int, str] = {}
 
     for plan in plans:
         before = {
@@ -1264,6 +1273,7 @@ def apply_organize(
         if before:
             _renumber(db, plan)
             total_changed += len(before)
+            all_before.update(before)
         result.append(plan.to_dict())
 
     db.flush()
@@ -1275,7 +1285,7 @@ def apply_organize(
         user=user,
         book_id=book_id,
         detail=f"整理凭证（{strategy}）：改号 {total_changed} 张",
-        before={"old": {str(k): v for k, v in before.items()}} if before else None,
+        before={"old": {str(k): v for k, v in all_before.items()}} if all_before else None,
         after={"count": total_changed},
     )
     if commit:

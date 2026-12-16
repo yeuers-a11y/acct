@@ -32,7 +32,11 @@ def relative_name(book_id: int, sha256: str) -> str:
 
 
 def path_for(relative: str) -> Path:
-    return root() / relative
+    base = root().resolve()
+    path = (base / relative).resolve()
+    if base not in path.parents:
+        raise ValueError("税务申报原件路径非法")
+    return path
 
 
 def save_bytes(book_id: int, sha256: str, data: bytes) -> str:

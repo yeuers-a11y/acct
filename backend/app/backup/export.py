@@ -41,14 +41,15 @@ import hashlib
 import json
 import logging
 from dataclasses import dataclass, field
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timezone
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Iterator, Optional
+from typing import Any, Callable, Iterator, Optional
 
 from sqlalchemy import func, select, text, update
 from sqlalchemy.orm import Session
 
+from app.accounting.data_health import period_state_violations
 from app.core.schema_version import BACKEND_ROOT
 
 from app.models import McpProposal, SCOPE_BOOK, SCOPE_SYSTEM
@@ -287,6 +288,10 @@ class ExportStats:
     size_bytes: int = 0         # 压缩后（= OSS 上占的字节）
     checksum: str = ""
     tables: dict[str, int] = field(default_factory=dict)
+    #: 本次快照实际列出的原件清单（含 version/pool/items）与待上传文件列表。
+    #: 都由同一个 REPEATABLE READ 事务生成，供调用方在事务外上传。
+    files_manifest: Optional[dict] = None
+    file_sources: Any = None
 
 
 class ExportRefused(Exception):
@@ -430,7 +435,11 @@ def tables_for(scope: str) -> list[TableScope]:
 def _predicate(ts: TableScope, scope: str, book_id: Optional[int]):
     """这一行属不属于「这份备份的范围」。返回 None 表示全表。"""
     if ts.kind == "book":
-        return ts.table.c.id == book_id if scope == SCOPE_BOOK else None
+        # 系统备份只带系统和全库数据。账套行本身属于某一本账：把它单独带进
+        # 系统备份，会恢复出没有任何期间、科目、凭证的空壳账套；之后再恢复
+        # 该账套的完整备份又会在同一主键上冲突。账套行随单本账备份一起走。
+        return (ts.table.c.id == book_id if scope == SCOPE_BOOK
+                else ts.table.c.id.is_(None))
     if ts.kind == "global":
         return None
     if ts.kind == "direct":
@@ -565,7 +574,10 @@ def _decode(value: Any) -> Any:
 def export_scope(db: Session, *, scope: str, book_id: Optional[int],
                  book_label: str, out_path: Path,
                  now: Optional[datetime] = None,
-                 files_manifest: Optional[dict] = None) -> ExportStats:
+                 files_manifest: Optional[dict] = None,
+                 files_collector: Optional[
+                     Callable[[Any], tuple[dict, Any]]
+                 ] = None) -> ExportStats:
     """导出一份快照并压缩落盘。
 
     **整个导出在一条 REPEATABLE READ 的连接里完成** —— 见下面那段注释，
@@ -584,6 +596,8 @@ def export_scope(db: Session, *, scope: str, book_id: Optional[int],
 
     stats = ExportStats(path=out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    if files_collector is not None and files_manifest is not None:
+        raise ValueError("files_manifest 与 files_collector 只能给一个")
 
     # **导出走自己的连接，不复用调用方那个 Session。**
     #
@@ -616,6 +630,11 @@ def export_scope(db: Session, *, scope: str, book_id: Optional[int],
             # 前者只放过这一条，后者是让所有人都陪着等。
             # 必须排在 SET TRANSACTION 之后：那条语句要求是事务里的第一条。
             conn.execute(text("SET LOCAL statement_timeout = 0"))
+            if files_collector is not None:
+                # 回调收到的就是后面逐表读取的同一连接、同一事务。它必须先
+                # 查完清单再交还，后续其它会话的提交不会改变这个快照。
+                files_manifest, stats.file_sources = files_collector(conn)
+            stats.files_manifest = files_manifest
             with open(out_path, "wb") as raw_fh:
                 digest = hashlib.sha256()
                 # 校验和对的是**压缩后**写进文件的那串字节 —— 那才是 OSS 上存着的
@@ -628,7 +647,7 @@ def export_scope(db: Session, *, scope: str, book_id: Optional[int],
                     header = {
                         "format": FORMAT, "version": VERSION, "scope": scope,
                         "book_id": book_id, "book_label": book_label,
-                        "exported_at": (now or datetime.now()).isoformat(),
+                        "exported_at": (now or datetime.now(timezone.utc)).isoformat(),
                     }
                     if files_manifest is not None:
                         # 原件清单（相对路径 → sha256）。**原件本身不在这个文件里**，
@@ -966,11 +985,56 @@ def restore(db: Session, path: Path, *, dry_run: bool = False,
             counts[table.name] = len(payloads)
             _reset_sequence(db, table)
 
+    _assert_restored_period_state(db, tables, data["header"])
+
     # **恢复出来后，旧审核链接一律不可执行**（方案 §8）。
     # 与数据在同一个事务里：恢复失败就一起回滚；成功则旧预览立刻作废。
     _revoke_pending_proposals(db, data["header"])
 
     return counts
+
+
+def _assert_restored_period_state(
+    db: Session, tables: dict, header: dict
+) -> None:
+    """确认归档实际带入的每本账，其期间状态都能由正常流程产生。"""
+    rows = tables.get("book", {}).get("rows", [])
+    actual = {int(row["id"]) for row in rows if row.get("id") is not None}
+    declared = (
+        int(header["book_id"])
+        if header.get("scope") == SCOPE_BOOK and header.get("book_id") is not None
+        else None
+    )
+    if declared is not None and declared not in actual:
+        raise ExportRefused(
+            f"恢复被拒绝：归档头说这是账套 {declared}，但归档里的账套记录是 "
+            f"{sorted(actual) or '空'}。头部与内容不一致，不能判断该检查哪本账。"
+        )
+    for book_id in sorted(actual):
+        violations = period_state_violations(db, book_id=book_id)
+        if not violations:
+            continue
+        gaps = [v for v in violations if v["kind"] == "locked_after_open"]
+        unposted = [
+            v for v in violations if v["kind"] == "unposted_in_locked_period"
+        ]
+        parts = []
+        if gaps:
+            parts.append(
+                "后续期间已锁但更早期间仍未锁："
+                + "、".join(f"{v['year']}-{v['month']:02d}" for v in gaps[:5])
+            )
+        if unposted:
+            parts.append(
+                "已锁期间里还有未记账凭证："
+                + "、".join(f"{v['voucher_no']}（{v['year']}-{v['month']:02d}）"
+                            for v in unposted[:5])
+            )
+        raise ExportRefused(
+            f"恢复被拒绝：账套 {book_id} 的单张凭证和期间各自合法，但整体状态无法由"
+            f"正常结账流程产生。{'；'.join(parts)}。"
+            "请改用可正常导出的备份；不要靠手工改锁标记来绕过。"
+        )
 
 
 def _revoke_pending_proposals(db: Session, header: dict) -> None:

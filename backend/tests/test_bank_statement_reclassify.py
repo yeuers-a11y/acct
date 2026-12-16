@@ -344,6 +344,43 @@ def test_改科目留了审计痕迹(statement, db, book, admin_user, subjects, 
     assert log is not None, "改科目没有留下审计 —— 事后没人查得出这张怎么变的"
 
 
+def test_改科目中途失败不会留下已改凭证和未入账流水(
+        statement, db, book, admin_user, subjects, other_cash, monkeypatch):
+    from app.core.db import SessionLocal
+    from app.models.bankstatement import BankStatementRow
+
+    row = _first_row(db, book, statement)
+    voucher = _voucher_on_cash(db, book, admin_user, subjects, row, other_cash)
+    entry = db.scalars(select(Entry).where(
+        Entry.voucher_id == voucher.id,
+        Entry.subject_id == other_cash.id)).one()
+    db.commit()
+
+    original = service.voucher_service.update_voucher
+
+    def fail_after_update(*args, **kwargs):
+        original(*args, **kwargs)
+        raise RuntimeError("模拟更新流水前失败")
+
+    monkeypatch.setattr(
+        service.voucher_service, "update_voucher", fail_after_update)
+
+    with pytest.raises(RuntimeError):
+        service.reclassify_row_subject(
+            db, book.id, row["id"], entry.id, admin_user)
+    db.rollback()
+
+    with SessionLocal() as other:
+        subject_ids = set(other.scalars(select(Entry.subject_id).where(
+            Entry.voucher_id == voucher.id)).all())
+        assert other_cash.id in subject_ids
+        assert subjects["100201"].id not in subject_ids
+
+        persisted_row = other.get(BankStatementRow, row["id"])
+        assert persisted_row.status != STATUS_POSTED
+        assert persisted_row.matched_voucher_id is None
+
+
 def test_已记账的凭证改不了(statement, db, book, admin_user, subjects, other_cash):
     row = _first_row(db, book, statement)
     voucher = _voucher_on_cash(db, book, admin_user, subjects, row, other_cash)

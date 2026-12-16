@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import re
 from datetime import date
-from decimal import Decimal, DecimalException, ROUND_HALF_UP
+from decimal import Decimal, DecimalException
+
+from app.core.money import MONEY_ROUNDING
 
 TWO = Decimal("0.01")
 ZERO = Decimal("0")
@@ -47,7 +49,7 @@ def money(value) -> Decimal:
             f"金额 {value} 超出可表示范围（最大 ±{MONEY_LIMIT}，"
             "与库里 Numeric(20,2) 的上界一致）")
     try:
-        return d.quantize(TWO, rounding=ROUND_HALF_UP)
+        return d.quantize(TWO, rounding=MONEY_ROUNDING)
     except (DecimalException, ArithmeticError) as exc:
         # 到这里只剩「位数太多量化不动」这一种可能（上面已经挡掉量级）。
         raise ValueError(f"金额 {value} 无法按两位小数量化") from exc

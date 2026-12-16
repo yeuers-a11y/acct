@@ -13,13 +13,16 @@ from __future__ import annotations
 
 import io
 from datetime import date, datetime
-from decimal import ROUND_HALF_UP, Decimal
+from decimal import Decimal
 from typing import Optional
 
 from openpyxl import Workbook
+
+from app.core.money import MONEY_ROUNDING
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
+from app.core.business_time import business_today
 from app.printing.template import ledger_book_period_label
 
 ZERO = Decimal("0")
@@ -472,7 +475,8 @@ def balance_excel(payload: dict, *, book_name: str) -> bytes:
     # 于是一格方向列里躺着一个金额，而真正的「期末」列空着。
     for col, key in ((4, "opening_debit"), (5, "period_debit"), (6, "period_credit"),
                      (7, "ytd_debit"), (8, "ytd_credit"), (10, "closing_debit")):
-        c = ws.cell(row=r, column=col, value=totals[key].quantize(CENT, rounding=ROUND_HALF_UP))
+        c = ws.cell(row=r, column=col, value=totals[key].quantize(
+            CENT, rounding=MONEY_ROUNDING))
         c.font = Font(bold=True)
     for c in range(1, 11):
         ws.cell(row=r, column=c).border = HEADER_BOX
@@ -636,7 +640,7 @@ def general_ledger_excel(payload: dict, *, book_name: str,
     total_rows = sum(len(s.get("rows") or []) for s in subjects)
     _check_size("总账", total_rows)
 
-    print_date = print_date or date.today().strftime("%Y.%m.%d")
+    print_date = print_date or business_today().strftime("%Y.%m.%d")
     # 标题下面那一行的期间（与打印件同一串字）。
     period_label = ledger_book_period_label(
         payload.get("from_period"), payload.get("to_period"))
@@ -670,7 +674,7 @@ def general_ledger_excel(payload: dict, *, book_name: str,
             subject_code="",
             subject_name="",
             rows=[],
-            year_label=f"{date.today().year}年",
+            year_label=f"{business_today().year}年",
             company=company or book_name,
             preparer=preparer,
             print_date=print_date,
@@ -935,7 +939,7 @@ def detail_ledger_excel(payload: dict, *, book_name: str,
     total_rows = sum(len(s.get("rows") or []) for s in subjects)
     _check_size("明细账", total_rows)
 
-    print_date = print_date or date.today().strftime("%Y.%m.%d")
+    print_date = print_date or business_today().strftime("%Y.%m.%d")
     from_period = payload.get("from_period")
     to_period = payload.get("to_period")
     for index, subject in enumerate(subjects):
@@ -970,7 +974,7 @@ def detail_ledger_excel(payload: dict, *, book_name: str,
             subject_code="",
             subject_name="",
             rows=[],
-            year_label=f"{date.today().year}年",
+            year_label=f"{business_today().year}年",
             with_subject=False,
             company=company or book_name,
             preparer=preparer,

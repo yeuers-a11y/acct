@@ -31,15 +31,12 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 from typing import Optional
-from zoneinfo import ZoneInfo
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from app.core.business_time import BUSINESS_TZ
 from app.models import (STATUS_SUCCESS, TIER_DAILY, TIER_MONTHLY, TIER_WEEKLY, BackupRun)
-
-# 「这是哪个月的账」用的业务日历。见模块说明为什么它不跟随部署机的 TZ。
-BUSINESS_TZ = ZoneInfo("Asia/Shanghai")
 
 
 def local_now(now_utc: Optional[datetime] = None) -> datetime:
@@ -130,7 +127,7 @@ def stamp(moment: datetime) -> str:
 
 
 def object_key(prefix: str, tier: str, scope: str, book_id: Optional[int],
-               moment: datetime) -> str:
+               moment: datetime, *, token: str = "") -> str:
     """拼出产物对象键。
 
         acct-backup/monthly/book-3/20261001-031700.json.gz
@@ -140,7 +137,8 @@ def object_key(prefix: str, tier: str, scope: str, book_id: Optional[int],
     那样将来某个人改目录布局时，清理会跟着改到别的地方去。
     """
     parts = [p for p in ((prefix or "").strip("/"), tier, scope_dir(scope, book_id)) if p]
-    return "/".join(parts + [f"{stamp(moment)}.json.gz"])
+    suffix = f"-{token}" if token else ""
+    return "/".join(parts + [f"{stamp(moment)}{suffix}.json.gz"])
 
 
 def tier_prefix(prefix: str, tier: str) -> str:

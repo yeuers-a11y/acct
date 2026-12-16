@@ -32,9 +32,10 @@ from copy import deepcopy
 from datetime import datetime
 from typing import Any
 
-from decimal import ROUND_HALF_UP, Decimal
+from decimal import Decimal
 
 from app.core.config import settings
+from app.core.money import MONEY_ROUNDING
 
 from .fonts import (DEFAULT_EMBEDDED, EMBEDDED_FONTS, embedded_family,
                     embedded_key, font_stylesheet_link)
@@ -743,7 +744,8 @@ def to_cn_capital(amount: Decimal | float | int | str) -> str:
     同一张凭证，合计小写写 0.13、大写印「壹角贰分」，财务当场就能看出不对。
     """
     try:
-        value = Decimal(str(amount)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        value = Decimal(str(amount)).quantize(
+            Decimal("0.01"), rounding=MONEY_ROUNDING)
     except Exception:  # noqa: BLE001
         return ""
     neg = value < 0

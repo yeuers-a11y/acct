@@ -47,7 +47,18 @@ def _ctx(user_id: int) -> Iterator[Ctx]:
         if user is None or not user.active:
             raise HTTPException(404, "共享卡对账不可用")
         require_sharedcard_access(db, user)
-        yield Ctx(db, user)
+        # 与 REST 的 ``ctx_dep`` 同一个事务口径：一次调用的多条写入要在
+        # 同一个事务里提交，``_lock_card`` 的咨询锁才会一直持有到落库完成。
+        # 用默认的 autocommit=True 时，对账单行先提交并释放卡锁，随后流水
+        # 写失败会留下“有对账单记录、原件已删、没有流水”的半批数据。
+        ctx = Ctx(db, user, autocommit=False)
+        try:
+            yield ctx
+        except Exception:
+            ctx.rollback()
+            raise
+        else:
+            ctx.commit()
     finally:
         db.close()
 

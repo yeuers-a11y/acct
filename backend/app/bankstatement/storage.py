@@ -67,7 +67,7 @@ def store(book_id: int, container: str, data: bytes) -> str:
         except OSError:
             pass
         raise
-    final_name = f"{Path(temp_name).stem.lstrip('.upload-')}{suffix}"
+    final_name = f"{uuid.uuid4().hex}{suffix}"
     os.replace(temp_name, directory / final_name)
     return f"{int(book_id)}/{final_name}"
 
@@ -88,12 +88,8 @@ def store_shared(container: str, data: bytes) -> str:
     """把共享卡对账单原件落盘，返回**相对**路径（``shared/xxx.ext``）。
 
     与 :func:`store` 同样的写盘纪律：先写临时文件再 ``os.replace``（同目录内
-    改名是原子的，不会出现「读到半个文件」）。
-
-    **文件名用 uuid 而不是临时名**：``store`` 里那句
-    ``Path(temp_name).stem.lstrip('.upload-')`` 是按**字符集**剥前缀的 ——
-    随机串里只要以 ``u``/``p``/``l``/``o``/``a``/``d``/``-`` 开头就会被吃掉
-    一截（``upload-abc`` 会变成 ``bc``）。这里不沿用那句，另起 uuid。
+    改名是原子的，不会出现「读到半个文件」），并以 uuid 生成不依赖随机临时名
+    形状的正式文件名。
     """
     directory = shared_dir()
     suffix = extension_for(container)

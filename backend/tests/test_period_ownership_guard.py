@@ -45,11 +45,6 @@ API_DIR = BACKEND / "app" / "api"
 #: 键是 ``(文件名, 所在函数名)``，值是安全理由。**新增例外必须写理由** ——
 #: 一条没有理由的例外等于把检查关掉。
 ALLOWLIST: dict[tuple[str, str], str] = {
-    ("vouchers.py", "_assert_no_dead_gap"):
-        "这里的 period_id 来自 by_period 的键，而 by_period 是按「本账套的凭证」"
-        "分组出来的 —— 凭证本身已按 book_id 过滤过，取出的 period 必然属于本账套；"
-        "而且该 period 紧接着就被交给 svc_organize.irreparable_gaps(db, book.id, period, …)，"
-        "book.id 一路传到底。这不是用户传进来的参数。",
     ("vouchers.py", "insert_preview"):
         "取的是 v.period_id —— **凭证自己**的期间，而 v 在上一行已经被"
         "「v.book_id != book.id → 404」核过。不是外部传入的期间标识。",

@@ -102,13 +102,13 @@ CALIBER_GUIDE_MD = """\
 | `sp` / `subject_paths` | 科目全路径 | 多级全路径按科目去重：凭证明细/对侧科目统一提升到顶层 `subject_paths[sc]`，余额/科目表仅首次出现输出 `sp` |
 | `sm` | 摘要 | 原文 |
 | `dr` | 方向 | `D`（借）/ `C`（贷）；银行侧为 `IN` / `OUT` |
-| `amt` | 金额 | 裸 JSON 数字（无 `¥`、无千分位），红字冲销为负 |
+| `amt` | 金额 | 两位小数字符串（无 `¥`、无千分位），红字冲销为负 |
 | `bal` / `fbal` | 余额 / 拆户余额 | **全站统一借正贷负**（裸 JSON 数字）；`summary` 同时给 `closing`、`closing_abs` 与 `side` |
 | `cp` / `cash` / `ambig` | 对侧科目 / 触及资金 / 复合凭证歧义 | `cp` 为结构化数组 `[{sc, sn?}]`（首现带 `sn`，后续同码仅给 `sc`，全路径见 `subject_paths`） |
 
 ### 余额类字段符号约定
 
-* 紧凑 JSON 出口中，**所有工具的余额字段（`bal`、`open`、`closing`、`book_closing`）均统一为「借正贷负」裸数字**，并与 `side`（`借`/`贷`/`平`）一致；`summary` 同时给 `closing`（带符号）、`closing_abs`（绝对值）与 `side`，彻底消除不同工具间符号口径混用。
+* 紧凑 JSON 出口中，**所有工具的余额字段（`bal`、`open`、`closing`、`book_closing`）均统一为「借正贷负」两位小数字符串**，并与 `side`（`借`/`贷`/`平`）一致；`summary` 同时给 `closing`（带符号）、`closing_abs`（绝对值）与 `side`，彻底消除不同工具间符号口径混用。金额不输出 JSON 浮点数。
 * 底层 `artifact` 完整 JSON 文件与内部 Pydantic 模型保持两位小数字符串（`currency="CNY"`）。
 
 向用户转述金额时按两位小数呈现。

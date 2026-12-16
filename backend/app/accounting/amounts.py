@@ -51,6 +51,9 @@ _MINUSES = {
 
 # 千分位分隔符：逗号（中英文）与各种空白
 _SEPARATORS = re.compile(r"[,\s]")
+_GROUPED_NUMBER = re.compile(
+    r"^[+-]?\d{1,3}(?:[,\s]\d{3})+(?:\.\d+)?$"
+)
 
 
 def _cell_text(value: Any) -> str:
@@ -86,7 +89,8 @@ def normalize_amount_text(raw: Any) -> str:
         negative = True
         text = matched.group(1).strip()
     text = _CURRENCY_PREFIX.sub("", text).strip()
-    text = _SEPARATORS.sub("", text)
+    if _GROUPED_NUMBER.fullmatch(text):
+        text = _SEPARATORS.sub("", text)
     if negative and not text.startswith("-"):
         text = "-" + text
     return text

@@ -37,6 +37,31 @@ from sqlalchemy.orm import Session
 from app.models import InvoiceBatch, InvoiceRecord
 
 
+def lock_batches_for_vouchers(db: Session, voucher_ids: Iterable[int]) -> None:
+    """按固定顺序锁住这些凭证关联到的发票批次。
+
+    删除凭证会放回发票并修改批次汇总，补生成则同时修改批次、记录并建立新
+    凭证。两条路径必须共用批次行锁，否则后提交的一方会用旧汇总覆盖另一方。
+    多方同时牵涉多个批次时按 id 排序加锁，避免互相等待。
+    """
+    ids = [int(v) for v in voucher_ids if v]
+    if not ids:
+        return
+    batch_ids = list(db.scalars(
+        select(InvoiceRecord.batch_id)
+        .where(InvoiceRecord.voucher_id.in_(ids))
+        .distinct()
+        .order_by(InvoiceRecord.batch_id)
+    ).all())
+    if batch_ids:
+        list(db.scalars(
+            select(InvoiceBatch)
+            .where(InvoiceBatch.id.in_(batch_ids))
+            .order_by(InvoiceBatch.id)
+            .with_for_update()
+        ).all())
+
+
 def release_records_for_vouchers(db: Session, voucher_ids: Iterable[int]) -> int:
     """把「由这些凭证生成出来的发票记录」放回可生成，返回放掉了几张。
 
@@ -80,11 +105,10 @@ def release_records_for_vouchers(db: Session, voucher_ids: Iterable[int]) -> int
 
     matching.release_claims(db, [record.id for record in records])
 
-    for batch_id, released in released_per_batch.items():
+    for batch_id in released_per_batch:
         batch = db.get(InvoiceBatch, batch_id)
         if batch is None:
             continue
-        batch.committed_count = max(0, (batch.committed_count or 0) - released)
         # 这个批次里还剩几张是「已入账」的？（有凭证的那种才算）
         remaining = db.scalar(
             select(func.count(InvoiceRecord.id)).where(
@@ -93,6 +117,7 @@ def release_records_for_vouchers(db: Session, voucher_ids: Iterable[int]) -> int
                 InvoiceRecord.voucher_id.is_not(None),
             )
         ) or 0
+        batch.committed_count = remaining
         if not remaining and batch.status == "COMMITTED":
             batch.status = "PENDING"
             batch.message = "凭证已删除，可以重新生成"

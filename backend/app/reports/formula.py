@@ -64,9 +64,11 @@ from __future__ import annotations
 import re
 from contextlib import contextmanager
 from dataclasses import dataclass
-from decimal import ROUND_HALF_UP, Decimal, DecimalException
+from decimal import Decimal, DecimalException
 from functools import lru_cache
 from typing import Any, Callable, Iterator, Optional
+
+from app.core.money import MONEY_ROUNDING
 
 ZERO = Decimal("0")
 
@@ -858,7 +860,7 @@ class Evaluator:
                 f"四舍五入的位数 {digits} 超出范围（{MIN_ROUND_DIGITS} ~ {MAX_ROUND_DIGITS}）")
         try:
             quant = Decimal(1).scaleb(-digits)
-            return value.quantize(quant, rounding=ROUND_HALF_UP)
+            return value.quantize(quant, rounding=MONEY_ROUNDING)
         except DecimalException as e:
             # 位数合法但金额太大：结果位数超出 context 精度，同样是 DecimalException
             raise FormulaError(

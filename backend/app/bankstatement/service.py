@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import logging
 import os
 import re
@@ -33,7 +34,8 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.accounting import vouchers as voucher_service
-from app.accounting.util import find_period, money
+from app.accounting.subject_code_locks import lock_subject_code_configuration
+from app.accounting.util import constraint_name, find_period, money
 from app.bankstatement import (
     allocate,
     formats,
@@ -42,6 +44,7 @@ from app.bankstatement import (
     semantics,
     storage,
 )
+from app.core.hooks import rollback_cleanup
 from app.models import (
     BankStatement,
     BankStatementConfig,
@@ -49,6 +52,7 @@ from app.models import (
     BankStatementRow,
     BankStatementRowSubject,
     BankStatementRule,
+    BankStatementSource,
     Book,
     Entry,
     InvoiceRecord,
@@ -974,7 +978,8 @@ def _row_identity(row) -> tuple:
 
 
 def _account_rows(db: Session, book_id: int,
-                  account_subject_id: int) -> list[BankStatementRow]:
+                  account_subject_id: int,
+                  exclude_statement_id: Optional[int] = None) -> list[BankStatementRow]:
     """这个账户在库里已经有的全部流水（按**科目编码**跨年度查）。"""
     subject = db.get(Subject, account_subject_id)
     if subject is None:
@@ -988,12 +993,31 @@ def _account_rows(db: Session, book_id: int,
         )
     statement_ids = select(BankStatement.id).where(
         BankStatement.book_id == book_id, account_filter)
+    if exclude_statement_id is not None:
+        statement_ids = statement_ids.where(
+            BankStatement.id != int(exclude_statement_id))
     return list(db.scalars(select(BankStatementRow).where(
         BankStatementRow.statement_id.in_(statement_ids))))
 
 
+def _lock_account(db: Session, book_id: int, account_subject_id: int,
+                  account_code: str = "") -> None:
+    """把同一个银行账户的流水增删改排成一条顺序。"""
+    subject = db.get(Subject, account_subject_id)
+    key = (subject.code if subject is not None and subject.code else
+           account_code or f"id:{account_subject_id}")
+    digest = hashlib.blake2b(
+        f"bank-account:{book_id}:{key}".encode("utf-8"),
+        digest_size=8,
+    ).digest()
+    db.execute(select(func.pg_advisory_xact_lock(
+        int.from_bytes(digest, "big", signed=True))))
+
+
 def _drop_known_rows(db: Session, book_id: int, account_subject_id: int,
-                     rows: list[semantics.StatementRow]
+                     rows: list[semantics.StatementRow], *,
+                     exclude_statement_id: Optional[int] = None,
+                     keep_seqs: set[int] | None = None,
                      ) -> tuple[list[semantics.StatementRow], Optional[int]]:
     """去掉账上已经有的流水（同一笔出现几次就只抵几次）。
 
@@ -1002,13 +1026,18 @@ def _drop_known_rows(db: Session, book_id: int, account_subject_id: int,
     """
     known: Counter = Counter()
     holders: dict[tuple, int] = {}
-    for row in _account_rows(db, book_id, account_subject_id):
+    for row in _account_rows(db, book_id, account_subject_id,
+                             exclude_statement_id=exclude_statement_id):
         key = _row_identity(row)
         known[key] += 1
         holders.setdefault(key, row.statement_id)
     fresh: list[semantics.StatementRow] = []
     holder_id: Optional[int] = None
+    keep_seqs = keep_seqs or set()
     for row in rows:
+        if row.seq in keep_seqs:
+            fresh.append(row)
+            continue
         key = _row_identity(row)
         if known[key] > 0:
             known[key] -= 1
@@ -1047,6 +1076,7 @@ def upload_statement(db: Session, book_id: int, user: SysUser, filename: str,
             f"这份对账单有 {len(parsed.rows)} 行，超过上限 {MAX_STATEMENT_ROWS} 行。"
             "请确认传的是对账单而不是明细流水")
 
+    _lock_account(db, book_id, subject.id, subject.code)
     period_start, period_end = effective_period(parsed)
     received = len(parsed.rows)
     # **同一份流水传两遍不拦，只忽略重复的行。** 账上已经有的流水
@@ -1057,25 +1087,11 @@ def upload_statement(db: Session, book_id: int, user: SysUser, filename: str,
     existing = _existing_statement(db, book_id, account_subject_id,
                                    period_start, period_end)
     if existing is not None:
-        # 同一期再传：重复的行丢掉，库里没有的行接在后面。
-        if fresh:
-            # 原件换成这一份：后面重新解析时，读到的行才与库里对得上。
-            # 旧原件留在磁盘上，不删（它是先前那些行的出处）。
-            existing.file_path = storage.store(book_id, container, data)
-            existing.filename = filename or existing.filename
-            # 表头跟着这一份刷新（期间没变）：期末余额、收支合计与自检结论
-            # 都是「这一期」的属性，用最新的那一份才与它自己的流水对得上。
-            existing.opening_balance = _opening_balance(parsed)
-            existing.closing_balance = _dec(parsed.meta.closing_balance)
-            existing.income_total = parsed.income_total
-            existing.expense_total = parsed.expense_total
-            existing.parse_status = (PARSE_PARTIAL if parsed.diagnosis
-                                     else PARSE_OK)
-            existing.parse_message = _parse_message(parsed)
-            existing.diagnosis = _diagnosis_of(parsed)
-            _append_rows(db, existing, fresh,
-                          _rules_for_statement(db, existing))
-        return _repeat_upload(db, existing, ignored, received)
+        return _merge_existing_upload(
+            db, existing, parsed, fresh,
+            filename=filename, data=data, container=container,
+            received=received,
+        )
     if not fresh:
         # 期间不完全相同、但流水全都在别的对账单里了 —— 不建一张空台账。
         holder = db.get(BankStatement, holder_id) if holder_id else None
@@ -1085,6 +1101,7 @@ def upload_statement(db: Session, book_id: int, user: SysUser, filename: str,
     parsed.rows = fresh
 
     relative = storage.store(book_id, container, data)
+    rollback_cleanup(db, lambda path=relative: storage.delete(path))
     statement = BankStatement(
         book_id=book_id,
         account_subject_id=subject.id,
@@ -1107,27 +1124,41 @@ def upload_statement(db: Session, book_id: int, user: SysUser, filename: str,
         diagnosis=_diagnosis_of(parsed),
         uploaded_by=getattr(user, "username", "") or "",
     )
-    db.add(statement)
     try:
         # SAVEPOINT：两个并发上传可以同时通过上面那次普通查询，后一个在
         # 唯一约束上撞库。撞上了就回到「已有那一份」的重复上传口径，
         # 而不是把用户挡回去（F35 的孤儿原件问题也一并保住）。
+        #
+        # ``add`` 必须放进 SAVEPOINT：若先 add 再 begin_nested，SQLAlchemy
+        # 会在建立保存点之前先自动 flush，唯一冲突发生后整个事务已经失败，
+        # 这里的补救查询根本执行不了。
         with db.begin_nested():
+            db.add(statement)
             db.flush()
     except IntegrityError as exc:
-        storage.delete(relative)
         if "uq_bank_statement_book_subject_period" not in str(
                 getattr(exc, "orig", exc)):
+            storage.delete(relative)
             raise
         existing = _existing_statement(db, book_id, account_subject_id,
                                        period_start, period_end)
         if existing is None:
+            storage.delete(relative)
             raise ValueError(
                 f"这个账户在 {period_start} ~ {period_end} 期间已经有一份"
                 "对账单了（另一个请求正在写入）—— 请刷新后再看。") from exc
-        return _repeat_upload(db, existing, ignored, received)
+        # 撞车时最初那次去重发生在对方提交之前；现在必须按已提交的现状
+        # 重算，才能把双方都有的行去掉、把对方没有的新行接进去。
+        fresh, _ = _drop_known_rows(
+            db, book_id, account_subject_id, parsed.rows)
+        return _merge_existing_upload(
+            db, existing, parsed, fresh,
+            filename=filename, data=data, container=container,
+            received=received, relative=relative,
+        )
     rules = _rules_for_statement(db, statement)
     _store_rows(db, statement, parsed, rules)
+    _add_source(db, statement, filename, relative, container)
     db.flush()
     result = serialize_statement(db, statement)
     result.update(duplicates_ignored=ignored, rows_received=received)
@@ -1142,6 +1173,59 @@ def _repeat_upload(db: Session, statement: BankStatement, ignored: int,
     return result
 
 
+def _merge_existing_upload(
+    db: Session,
+    statement: BankStatement,
+    parsed: semantics.ParsedStatement,
+    fresh: list[semantics.StatementRow],
+    *,
+    filename: str,
+    data: bytes,
+    container: str,
+    received: int,
+    relative: str | None = None,
+) -> dict[str, Any]:
+    """把一份补传并进已有对账单；普通路径与唯一约束兜底共用同一份实现。"""
+    if not fresh:
+        if relative is not None:
+            storage.delete(relative)
+        return _repeat_upload(db, statement, received, received)
+
+    if relative is None:
+        relative = storage.store(statement.book_id, container, data)
+        rollback_cleanup(db, lambda path=relative: storage.delete(path))
+    statement.file_path = relative
+    statement.filename = filename or statement.filename
+    _add_source(db, statement, filename, relative, container)
+    # 表头跟着这一份刷新（期间没变）：期末余额、收支合计与自检结论
+    # 都是「这一期」的属性，用最新的那一份才与它自己的流水对得上。
+    statement.opening_balance = _opening_balance(parsed)
+    statement.closing_balance = _dec(parsed.meta.closing_balance)
+    statement.income_total = parsed.income_total
+    statement.expense_total = parsed.expense_total
+    statement.parse_status = (PARSE_PARTIAL if parsed.diagnosis else PARSE_OK)
+    statement.parse_message = _parse_message(parsed)
+    statement.diagnosis = _diagnosis_of(parsed)
+    _append_rows(
+        db, statement, fresh,
+        _rules_for_statement(db, statement),
+    )
+    return _repeat_upload(db, statement, received - len(fresh), received)
+
+
+def _add_source(db: Session, statement: BankStatement, filename: str,
+                relative: str, container: str) -> BankStatementSource:
+    source = BankStatementSource(
+        book_id=statement.book_id,
+        statement_id=statement.id,
+        filename=filename or "对账单",
+        file_path=relative,
+        container_format=container,
+    )
+    db.add(source)
+    return source
+
+
 def _record_failed_statement(db: Session, book_id: int, subject: Subject,
                              filename: str, data: bytes, container: str,
                              message: str) -> None:
@@ -1152,6 +1236,7 @@ def _record_failed_statement(db: Session, book_id: int, subject: Subject,
     能确认「文件确实到了系统里」的地方。
     """
     relative = storage.store(book_id, container, data)
+    rollback_cleanup(db, lambda path=relative: storage.delete(path))
     statement = BankStatement(
         book_id=book_id,
         account_subject_id=subject.id,
@@ -1166,6 +1251,7 @@ def _record_failed_statement(db: Session, book_id: int, subject: Subject,
     )
     db.add(statement)
     db.flush()
+    _add_source(db, statement, filename, relative, container)
 
 
 def _existing_statement(db: Session, book_id: int, account_subject_id: int,
@@ -1228,17 +1314,17 @@ def reparse_statement(db: Session, book_id: int, statement_id: int, *,
     凭证，于是连「刷新一下期末余额」都做不了 —— 而他要的正是这个。）
     """
     statement = _statement(db, book_id, statement_id)
-    if not storage.exists(statement.file_path):
-        raise ValueError("原件已不在磁盘上，无法重新解析")
-
-    data = storage.read(statement.file_path)
-    if formats.sniff(data) == formats.CONTAINER_PDF:
-        parsed = semantics.parse_grid(
-            _pdf_grid(db, data), column_mapping=column_mapping,
-            header_row=header_row)
-    else:
-        parsed = semantics.parse_statement(
-            data, column_mapping=column_mapping, header_row=header_row)
+    _lock_account(db, book_id, statement.account_subject_id,
+                  statement.account_subject_code)
+    statement = db.scalar(
+        select(BankStatement)
+        .where(BankStatement.id == statement_id,
+               BankStatement.book_id == book_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if statement is None:
+        raise ValueError("对账单不存在")
     # **先锁住整份对账单的流水行，锁内再读旧行、算 keep** —— 与
     # ``commit_vouchers`` 同一把锁、同一顺序。不锁的话，并发制证可以在
     # 这里读完旧行之后给某行挂上凭证，随后 DELETE 把那条已经挂了凭证的
@@ -1246,6 +1332,12 @@ def reparse_statement(db: Session, book_id: int, statement_id: int, *,
     db.scalars(select(BankStatementRow).where(
         BankStatementRow.statement_id == statement.id
     ).with_for_update()).all()
+    # **解析必须在锁内。** 来源清单是这次重解析的输入；锁前解析的话，
+    # 期间补传进来的新原件会在这两步之间落库，随后重解析按旧清单重建行，
+    # 把刚补进来的流水从对账单上覆盖掉（原件还在，但界面上已经缺行）。
+    # 上传与入库共用同一把账户锁，锁内的来源清单就是这次重解析看到的那一份。
+    parsed = _parse_all_sources(
+        db, statement, column_mapping=column_mapping, header_row=header_row)
     old_rows = db.scalars(select(BankStatementRow).where(
         BankStatementRow.statement_id == statement.id)).all()
     keep = [row for row in old_rows if _must_keep(row)]
@@ -1261,6 +1353,10 @@ def reparse_statement(db: Session, book_id: int, statement_id: int, *,
             "同金额、同方向的那一行。不能硬挂：挂错了等于把甲流水的金额"
             "记到乙头上。请把这份对账单删掉重新上传（原文件还在），"
             "或者先把对应的凭证删掉。")
+    fresh, _ = _drop_known_rows(
+        db, book_id, statement.account_subject_id, parsed.rows,
+        exclude_statement_id=statement.id, keep_seqs=set(carry))
+    parsed.rows = fresh
     period_start, period_end = effective_period(parsed)
     # 排掉它自己：重解析的那一份当然「已经有一份」。
     clash = _existing_statement(db, book_id, statement.account_subject_id,
@@ -1296,13 +1392,100 @@ def reparse_statement(db: Session, book_id: int, statement_id: int, *,
     return serialize_statement(db, statement)
 
 
-def delete_statement(db: Session, book_id: int, statement_id: int) -> dict[str, Any]:
+def _source_files(db: Session, statement: BankStatement
+                  ) -> list[tuple[str, str, str]]:
+    """这份对账单的全部原件，按上传先后排列。
+
+    历史数据在迁移前可能只留得住 ``BankStatement.file_path``，没有来源行时
+    退回这一份，避免测试或恢复数据里手工建出的对账单突然无法重解析。
+    """
+    rows = db.scalars(
+        select(BankStatementSource)
+        .where(BankStatementSource.statement_id == statement.id)
+        .order_by(BankStatementSource.id)
+    ).all()
+    if rows:
+        return [
+            (row.filename, row.file_path, row.container_format)
+            for row in rows if row.file_path
+        ]
+    if statement.file_path:
+        return [(statement.filename, statement.file_path,
+                 statement.container_format)]
+    return []
+
+
+def _parse_all_sources(db: Session, statement: BankStatement, *,
+                       column_mapping: dict[str, int] | None = None,
+                       header_row: int | None = None
+                       ) -> semantics.ParsedStatement:
+    """把累计收过的原件全部解析后合并成一份流水清单。
+
+    补传时多份原件里的重复行已经丢掉、新行接到同一份对账单上；重解析
+    必须按同样顺序重演，否则只读最后一份会把先前那些行连同凭证关联一起
+    弄丢。人工列映射只作用于最后一份原件 —— 界面上点“重新解析”看的
+    就是最新上传的那份。
+    """
+    files = _source_files(db, statement)
+    if not files:
+        raise ValueError("原件已不在磁盘上，无法重新解析")
+    parsed_sources: list[semantics.ParsedStatement] = []
+    for index, (filename, relative, _container) in enumerate(files):
+        if not storage.exists(relative):
+            raise ValueError(
+                f"原件「{filename or relative}」已不在磁盘上，无法重新解析")
+        data = storage.read(relative)
+        mapping = column_mapping if index == len(files) - 1 else None
+        header = header_row if index == len(files) - 1 else None
+        if formats.sniff(data) == formats.CONTAINER_PDF:
+            parsed = semantics.parse_grid(
+                _pdf_grid(db, data), column_mapping=mapping, header_row=header)
+        else:
+            parsed = semantics.parse_statement(
+                data, column_mapping=mapping, header_row=header)
+        parsed_sources.append(parsed)
+
+    # 与上传时的去重保持同一含义：后一份原件只补先前没有的行；同一份
+    # 文件内部本来就相同的两笔钱仍要保留。
+    prior: Counter = Counter()
+    combined: list[semantics.StatementRow] = []
+    for parsed in parsed_sources:
+        remaining = Counter(prior)
+        added: Counter = Counter()
+        for row in parsed.rows:
+            key = _row_identity(row)
+            if remaining[key] > 0:
+                remaining[key] -= 1
+                continue
+            combined.append(row)
+            added[key] += 1
+        prior.update(added)
+    for seq, row in enumerate(combined, start=1):
+        row.seq = seq
+    latest = parsed_sources[-1]
+    latest.rows = combined
+    return latest
+
+
+def delete_statement(db: Session, book_id: int, statement_id: int, *,
+                     delete_file: bool = True) -> dict[str, Any]:
     """删掉一份对账单。
 
     **已经有凭证的行不许删** —— 凭证在账上，对账单一删就查不到那笔钱从哪来。
     这里点名告诉用户哪几条挡住了。
     """
     statement = _statement(db, book_id, statement_id)
+    _lock_account(db, book_id, statement.account_subject_id,
+                  statement.account_subject_code)
+    statement = db.scalar(
+        select(BankStatement)
+        .where(BankStatement.id == statement_id,
+               BankStatement.book_id == book_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if statement is None:
+        raise ValueError("对账单不存在")
     # **锁住流水行后再判「有没有凭证」**：与 ``commit_vouchers`` 同一把锁、
     # 同一顺序。不锁的话，检查通过之后、DELETE 之前，并发制证可能刚给某行
     # 挂上凭证 —— 那份对账单连同有凭证的行一起被删掉（F39）。
@@ -1318,10 +1501,17 @@ def delete_statement(db: Session, book_id: int, statement_id: int) -> dict[str, 
         raise ValueError(
             f"这份对账单里的流水已经生成了凭证（{names}），不能删除。"
             "请先删掉对应的凭证。")
-    storage.delete(statement.file_path)
+    file_paths = sorted({
+        path for _name, path, _container in _source_files(db, statement)
+        if path
+    } | ({statement.file_path} if statement.file_path else set()))
     db.delete(statement)
     db.flush()
-    return {"deleted": True, "id": statement_id}
+    if delete_file:
+        for path in file_paths:
+            storage.delete(path)
+    return ({"deleted": True, "id": statement_id} if delete_file
+            else {"deleted": True, "id": statement_id, "_file_paths": file_paths})
 
 
 # ----------------------------------------------------------------------
@@ -1453,6 +1643,7 @@ def _rule_subject(rules: Iterable[BankStatementRule],
 
 
 def create_rule(db: Session, book_id: int, user: SysUser, payload: dict[str, Any]) -> dict:
+    lock_subject_code_configuration(db, book_id)
     match_field = payload.get("match_field") or "SUMMARY"
     if match_field not in RULE_FIELDS:
         raise ValueError(f"匹配字段只能是 {'、'.join(RULE_FIELDS)}")
@@ -1493,8 +1684,16 @@ def create_rule(db: Session, book_id: int, user: SysUser, payload: dict[str, Any
         summary_template=_summary_template_of(payload),
         created_by=getattr(user, "username", "") or "",
     )
-    db.add(rule)
-    db.flush()
+    try:
+        with db.begin_nested():
+            db.add(rule)
+            db.flush()
+    except IntegrityError as exc:
+        if constraint_name(exc) != "uq_bank_statement_rule_keyword":
+            raise
+        raise ValueError(
+            f"这张卡（{account_code}）的「{RULE_FIELDS[match_field]}」里"
+            f"已经有「{keyword}」这条规则了") from exc
     _replan_rules(db, book_id)
     return serialize_rule(db, rule)
 
@@ -1521,6 +1720,7 @@ def _summary_template_of(payload: dict[str, Any]) -> str:
 
 def update_rule(db: Session, book_id: int, rule_id: int,
                 payload: dict[str, Any]) -> dict:
+    lock_subject_code_configuration(db, book_id)
     rule = db.get(BankStatementRule, rule_id)
     if rule is None or rule.book_id != book_id:
         raise ValueError("规则不存在")
@@ -1572,7 +1772,16 @@ def update_rule(db: Session, book_id: int, rule_id: int,
             f"这张卡（{rule.account_subject_code}）的"
             f"「{RULE_FIELDS.get(rule.match_field, rule.match_field)}」里"
             f"已经有「{rule.keyword}」这条规则了")
-    db.flush()
+    try:
+        with db.begin_nested():
+            db.flush()
+    except IntegrityError as exc:
+        if constraint_name(exc) != "uq_bank_statement_rule_keyword":
+            raise
+        raise ValueError(
+            f"这张卡（{rule.account_subject_code}）的"
+            f"「{RULE_FIELDS.get(rule.match_field, rule.match_field)}」里"
+            f"已经有「{rule.keyword}」这条规则了") from exc
     _replan_rules(db, book_id)
     return serialize_rule(db, rule)
 
@@ -1609,16 +1818,30 @@ def _replan_rules(db: Session, book_id: int) -> None:
     #
     # 「还没指定卡」的老规则（编码为空）**不参与匹配**：说不清管哪张卡的
     # 规则继续对所有卡生效，就是把「全局共享」这个毛病留着。
+    # 规则重算会整体替换子科目。必须先锁住候选行再读：人工指定科目、
+    # 制证、删除对账单也都锁这些行。否则重算读到“非人工、未入账”后，
+    # 另一事务可先提交人工科目或凭证，重算再按旧判断写回，覆盖已经成立
+    # 的结论，甚至给已经制证的行换掉对方科目。按 id 固定顺序加锁，
+    # 多条规则的并发重算不会互相形成等待环。
+    rows = db.scalars(
+        select(BankStatementRow)
+        .where(
+            BankStatementRow.book_id == book_id,
+            BankStatementRow.plan_status != PLAN_MANUAL,
+            BankStatementRow.matched_voucher_id.is_(None),
+        )
+        .order_by(BankStatementRow.id)
+        .with_for_update()
+    ).all()
+    # 规则本身也要在拿到行锁之后才读。两个管理员可以同时改两条不同规则：
+    # 后到者若在等行锁之前就缓存了规则表，会看到先到者尚未提交的旧版本；
+    # 等锁释放后仍按那份旧规则重写全账套，把先到者刚禁用的规则又算回来。
+    # 行锁串行化重算之后，在锁内发起新语句即可读到先到者已提交的规则。
     by_code: dict[str, list[BankStatementRule]] = {}
     for rule in list_rules(db, book_id):
         by_code.setdefault(rule.account_subject_code, []).append(rule)
     codes = {s.id: s.account_subject_code for s in db.scalars(
         select(BankStatement).where(BankStatement.book_id == book_id)).all()}
-    rows = db.scalars(select(BankStatementRow).where(
-        BankStatementRow.book_id == book_id,
-        BankStatementRow.plan_status != PLAN_MANUAL,
-        BankStatementRow.matched_voucher_id.is_(None),
-    )).all()
     children = _children_of(db, [row.id for row in rows])
     for row in rows:
         pseudo = _pseudo_row(row)
@@ -1760,11 +1983,26 @@ def save_profile(db: Session, book_id: int, payload: dict[str, Any]) -> dict[str
         BankStatementProfile.fingerprint == fingerprint,
     ))
     if profile is None:
-        profile = BankStatementProfile(
+        candidate = BankStatementProfile(
             book_id=book_id, fingerprint=fingerprint, column_mapping=clean)
-        db.add(profile)
-    else:
-        profile.column_mapping = clean
+        try:
+            with db.begin_nested():
+                db.add(candidate)
+                db.flush()
+            profile = candidate
+        except IntegrityError as exc:
+            if constraint_name(exc) != "uq_bank_statement_profile_fingerprint":
+                raise
+            profile = db.scalar(
+                select(BankStatementProfile)
+                .where(
+                    BankStatementProfile.book_id == book_id,
+                    BankStatementProfile.fingerprint == fingerprint,
+                )
+                .with_for_update())
+            if profile is None:
+                raise
+    profile.column_mapping = clean
     db.flush()
     return {
         "id": profile.id,
@@ -2339,6 +2577,25 @@ def _parse_plan_payload(db: Session, book_id: int, row: BankStatementRow,
     return items
 
 
+def _lock_row(db: Session, book_id: int, row_id: int) -> BankStatementRow:
+    """锁住并刷新一行流水。
+
+    制证会先锁住整份流水再重算；人工改科目、改状态、确认复核如果不拿同一把
+    行锁，就会先读到 ``matched_voucher_id is None``，等制证提交后再把旧判断
+    写上去，产生“已经挂凭证却仍被忽略/换了对方科目”的状态。
+    """
+    row = db.scalar(
+        select(BankStatementRow)
+        .where(BankStatementRow.id == row_id,
+               BankStatementRow.book_id == book_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if row is None:
+        raise ValueError("流水行不存在")
+    return row
+
+
 def update_row(db: Session, book_id: int, row_id: int,
                payload: dict[str, Any]) -> dict[str, Any]:
     """改一行：指定对方科目（可能好几个），或忽略 / 恢复这一行。
@@ -2348,9 +2605,7 @@ def update_row(db: Session, book_id: int, row_id: int,
     一行流水只有一个「整张凭证的摘要」那种写法已经被去掉了 ——
     原因见 :func:`_make_voucher_for_row`。
     """
-    row = db.get(BankStatementRow, row_id)
-    if row is None or row.book_id != book_id:
-        raise ValueError("流水行不存在")
+    row = _lock_row(db, book_id, row_id)
     # **旧的行级摘要写法，明确报错而不是当没看见。**
     #
     # 请求体在进到这里之前已经被 pydantic 按 schema 过滤过了
@@ -2426,9 +2681,7 @@ def set_row_direction(db: Session, book_id: int, row_id: int,
     """
     if direction not in (DIRECTION_IN, DIRECTION_OUT):
         raise ValueError("方向只能是 IN（收入）或 OUT（支出）")
-    row = db.get(BankStatementRow, row_id)
-    if row is None or row.book_id != book_id:
-        raise ValueError("流水行不存在")
+    row = _lock_row(db, book_id, row_id)
     if row.matched_voucher_id:
         raise ValueError("这一行已经生成了凭证，不能改方向")
     row.direction = direction
@@ -2444,9 +2697,7 @@ def set_row_direction(db: Session, book_id: int, row_id: int,
 # ----------------------------------------------------------------------
 
 def _review_row(db: Session, book_id: int, row_id: int) -> BankStatementRow:
-    row = db.get(BankStatementRow, row_id)
-    if row is None or row.book_id != book_id:
-        raise ValueError("流水行不存在")
+    row = _lock_row(db, book_id, row_id)
     if row.status != STATUS_REVIEW:
         raise ValueError("这一行不在待复核状态 —— 重新算一次可制证清单再看")
     return row
@@ -3174,6 +3425,21 @@ def commit_vouchers(db: Session, book_id: int, statement_id: int,
     保证重复提交不会生成第二张凭证。
     """
     statement = _statement(db, book_id, statement_id)
+    # 凭证编辑、删除与结账都按“期间 → 凭证/分录”的顺序加锁；分录触发器
+    # 也会对期间取共享锁。流水制证若先锁流水行、等写分录时才去碰期间，
+    # 就会与“删/改凭证先拿期间、随后解绑流水行”形成相反顺序：一边持有
+    # 流水等期间，一边持有期间等流水，数据库只能回滚一方。
+    #
+    # 一行流水可能落在本账套任一年度期间，所以先按 ord 顺序锁齐本账套
+    # 期间，再进入现有的流水行锁与制证流程。账套只有十二行一个年度的
+    # 期间表，锁齐的规模很小，却让所有会同时改期间和流水的路径共用同一
+    # 条锁序。
+    db.scalars(
+        select(Period)
+        .where(Period.book_id == book_id)
+        .order_by(Period.ord)
+        .with_for_update()
+    ).all()
     # 两个请求可能同时拿到同一份 plan。先锁住整份对账单的流水行，再重算
     # 清单；后到的请求会等前一个事务提交，随后看到 POSTED 状态而不再制证。
     db.scalars(select(BankStatementRow).where(
@@ -3390,7 +3656,7 @@ def reclassify_row_subject(db: Session, book_id: int, row_id: int,
     # 的改动覆盖回去（那张凭证的分录会被整体重建，不比对就会丢改动）。
     token = voucher_service.version_token(voucher.updated_at)
     voucher_service.update_voucher(db, voucher, user, {"entries": entries},
-                                   expected_version=token)
+                                   expected_version=token, commit=False)
     # **这一行现在就是「已入账」了**：钱已经在本账户上了。
     #
     # 不等下一次 ``plan_vouchers`` 去推 —— 那条推法是「扫一遍有没有同账户

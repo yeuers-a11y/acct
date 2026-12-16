@@ -22,6 +22,7 @@
 from __future__ import annotations
 
 import io
+import threading
 import uuid
 
 from openpyxl import Workbook
@@ -76,6 +77,16 @@ def _openings_xlsx() -> bytes:
     buf = io.BytesIO()
     wb.save(buf)
     return buf.getvalue()
+
+
+def _opening_payload(db, book_id) -> list[dict]:
+    subs = {s.code: s for s in db.scalars(
+        select(Subject).where(Subject.book_id == book_id)).all()}
+    codes = sorted(c for c, s in subs.items() if s.is_leaf)
+    return [
+        {"subject_id": subs[codes[0]].id, "amount": "100"},
+        {"subject_id": subs[codes[1]].id, "amount": "-100"},
+    ]
 
 
 # ------------------------------------------------------------------ 新账套的起点
@@ -214,6 +225,19 @@ def test_导入外部科目表也算第1步完成(client, auth, db):
     assert init["step"] == 2
 
 
+def test_确认标准表后再导入外部科目表来源改为导入(client, auth):
+    book = _new_book(client, auth)
+    first = client.post(
+        f"/api/books/{book['id']}/init/subjects/keep", headers=auth).json()
+    r = client.post(
+        f"/api/books/{book['id']}/subjects/import", headers=auth,
+        files={"file": ("会计科目.xls", _subject_xlsx(), XLSX_MIME)})
+    assert r.status_code == 200, r.text
+    init = r.json()["init"]
+    assert init["subjects_source"] == "IMPORT"
+    assert init["subjects_at"] == first["init"]["subjects_at"]
+
+
 def test_没有科目的账套不能确认沿用(client, auth, db, admin_user):
     """空账套点「沿用标准科目表」等于什么都没确认 —— 必须挡。"""
     tag = uuid.uuid4().hex[:8]
@@ -274,6 +298,129 @@ def test_保存期初要把最新init一起带回来(client, auth, db):
     assert init["openings_ready"] is True
     assert init["step"] == 0, "两步都走完时 step 应为 0"
     assert init["opening_count"] == 2
+
+
+def test_声明无期初后再导入期初来源改为导入(client, auth, db):
+    book = _new_book(client, auth)
+    client.post(f"/api/books/{book['id']}/init/subjects/keep", headers=auth)
+    first = client.post(
+        f"/api/books/{book['id']}/init/openings/skip", headers=auth).json()
+    r = client.post(
+        f"/api/books/{book['id']}/periods", headers=auth,
+        json=_opening_payload(db, book["id"]))
+    assert r.status_code == 200, r.text
+    init = r.json()["init"]
+    assert init["openings_source"] == "IMPORT"
+    assert init["opening_count"] == 2
+    assert init["openings_at"] == first["init"]["openings_at"]
+
+
+def test_声明无期初与保存期初并发不会把有期初写成无期初(
+        client, auth, db, monkeypatch):
+    book = _new_book(client, auth)
+    client.post(f"/api/books/{book['id']}/init/subjects/keep", headers=auth)
+    payload = _opening_payload(db, book["id"])
+
+    import app.accounting.initialization as init_service
+
+    original_count = init_service.subject_import_state
+    counted = threading.Event()
+    resume = threading.Event()
+
+    def slow_count(*args, **kwargs):
+        value = original_count(*args, **kwargs)
+        counted.set()
+        resume.wait(5)
+        return value
+
+    monkeypatch.setattr(init_service, "subject_import_state", slow_count)
+    responses = {}
+
+    def skip_later():
+        responses["skip"] = client.post(
+            f"/api/books/{book['id']}/init/openings/skip", headers=auth)
+
+    first = threading.Thread(target=skip_later, daemon=True)
+    first.start()
+    assert counted.wait(2), "声明入口没有进入期初计数"
+
+    def save_later():
+        responses["save"] = client.post(
+            f"/api/books/{book['id']}/periods", headers=auth, json=payload)
+
+    second = threading.Thread(target=save_later, daemon=True)
+    second.start()
+    second.join(timeout=1.0)
+    blocked_until_first_commits = second.is_alive()
+    resume.set()
+    first.join(timeout=5)
+    second.join(timeout=5)
+
+    assert blocked_until_first_commits, "保存期初没有等待声明事务结束"
+    assert responses["skip"].status_code == 200, responses["skip"].text
+    assert responses["save"].status_code == 200, responses["save"].text
+    init = _init(client, auth, book["id"])
+    assert init["opening_count"] == 2
+    assert init["openings_source"] == "IMPORT"
+
+
+def test_确认标准表与导入科目并发不会把已导入写成标准表(
+        client, auth, monkeypatch):
+    book = _new_book(client, auth)
+
+    import app.accounting.initialization as init_service
+    import app.api.subjects as subjects_api
+
+    original_count = init_service.subject_import_state
+    counted = threading.Event()
+    resume = threading.Event()
+    first_call = True
+
+    def slow_count(*args, **kwargs):
+        nonlocal first_call
+        value = original_count(*args, **kwargs)
+        if first_call:
+            first_call = False
+            counted.set()
+            resume.wait(5)
+        return value
+
+    monkeypatch.setattr(init_service, "subject_import_state", slow_count)
+    original_state = subjects_api._subject_import_state
+    imported = threading.Event()
+
+    def observed_state(*args, **kwargs):
+        imported.set()
+        return original_state(*args, **kwargs)
+
+    monkeypatch.setattr(subjects_api, "_subject_import_state", observed_state)
+    responses = {}
+
+    def keep_later():
+        responses["keep"] = client.post(
+            f"/api/books/{book['id']}/init/subjects/keep", headers=auth)
+
+    first = threading.Thread(target=keep_later, daemon=True)
+    first.start()
+    assert counted.wait(2), "确认入口没有进入科目计数"
+
+    def import_later():
+        responses["import"] = client.post(
+            f"/api/books/{book['id']}/subjects/import", headers=auth,
+            files={"file": ("会计科目.xlsx", _subject_xlsx(), XLSX_MIME)})
+
+    second = threading.Thread(target=import_later, daemon=True)
+    second.start()
+    import_reached_state = imported.wait(1.0)
+    resume.set()
+    first.join(timeout=5)
+    second.join(timeout=5)
+
+    assert not import_reached_state, "科目导入没有等待确认事务结束"
+    assert responses["keep"].status_code == 200, responses["keep"].text
+    assert responses["import"].status_code == 200, responses["import"].text
+    init = _init(client, auth, book["id"])
+    assert init["subjects_source"] == "IMPORT"
 
 
 def test_完成第1步后就能导入期初(client, auth):

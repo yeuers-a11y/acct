@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import pathlib
+import threading
 from decimal import Decimal
 
 import pytest
@@ -14,8 +15,10 @@ from sqlalchemy import select
 
 from app.bankstatement import service
 from app.core.config import settings
-from app.models import (BankStatement, BankStatementRow, InvoiceBatch,
-                         InvoiceRecord, Subject, Voucher)
+from app.core.db import SessionLocal
+from app.models import (BankStatement, BankStatementRow, BankStatementRule,
+                         BankStatementSource, InvoiceBatch,
+                         InvoiceRecord, Subject, SysUser, Voucher)
 from app.models.bankstatement import (
     DIRECTION_IN,
     DIRECTION_OUT,
@@ -26,6 +29,7 @@ from app.models.bankstatement import (
     STATUS_OPEN,
     STATUS_POSTED,
 )
+from app.models.bankstatement import BankStatementRowSubject
 
 FIXTURES = pathlib.Path(__file__).resolve().parent / "fixtures" / "statements"
 
@@ -138,6 +142,46 @@ def test_同一期补传只接进库里没有的新行(db, book, admin_user, cas
     rows = db.scalars(select(BankStatementRow).where(
         BankStatementRow.statement_id == uploaded["id"])).all()
     assert len(rows) == 6
+
+
+def test_补传后保留全部原件且重解析不丢先前流水(
+        db, book, admin_user, cash, store, uploaded):
+    """同一份对账单收过多份文件时，重解析必须按上传顺序重演全部原件。"""
+    data = (FIXTURES / "cmb_csv.xlsx").read_bytes()
+    marker = "交易日期,交易时间,收入,支出,余额,交易类型,交易备注".encode()
+    data = data.replace(
+        marker,
+        marker + "\r\n20260920,09:00:00,500.00,,37000000.00,汇入汇款,新增一笔".encode())
+    service.upload_statement(db, book.id, admin_user, "招商9月-补.xlsx",
+                             data, cash.id)
+
+    sources = db.scalars(select(BankStatementSource).where(
+        BankStatementSource.statement_id == uploaded["id"]
+    ).order_by(BankStatementSource.id)).all()
+    assert len(sources) == 2
+    assert {source.filename for source in sources} == {"招商9月.xlsx", "招商9月-补.xlsx"}
+    assert all((store / source.file_path).exists() for source in sources)
+
+    again = service.reparse_statement(db, book.id, uploaded["id"])
+    assert again["row_count"] == 6
+
+
+def test_删除对账单会清理它收过的全部原件(
+        db, book, admin_user, cash, store, uploaded):
+    data = (FIXTURES / "cmb_csv.xlsx").read_bytes()
+    marker = "交易日期,交易时间,收入,支出,余额,交易类型,交易备注".encode()
+    data = data.replace(
+        marker,
+        marker + "\r\n20260920,09:00:00,500.00,,37000000.00,汇入汇款,新增一笔".encode())
+    service.upload_statement(db, book.id, admin_user, "招商9月-补.xlsx",
+                             data, cash.id)
+    paths = [source.file_path for source in db.scalars(select(BankStatementSource).where(
+        BankStatementSource.statement_id == uploaded["id"]))]
+    assert len(paths) == 2
+
+    service.delete_statement(db, book.id, uploaded["id"])
+    db.commit()
+    assert all(not (store / path).exists() for path in paths)
 
 
 def test_期间不同但流水全都重复时不建第二份(db, book, admin_user, cash, store, uploaded):
@@ -475,6 +519,80 @@ def test_制证_支出方向反过来(db, book, admin_user, uploaded, subjects):
     # **付钱：借 对方科目 / 贷 现金科目**
     assert credit.subject_id == uploaded["account_subject_id"]
     assert debit.subject_id == subjects["560202"].id
+
+
+def test_删除流水生成的凭证会把流水放回待制证(
+        db, book, admin_user, uploaded, subjects):
+    from app.accounting.vouchers import delete_voucher
+
+    design = _prepare_row(db, book, uploaded, subjects, direction=DIRECTION_IN)
+    result = service.commit_vouchers(db, book.id, uploaded["id"], admin_user)
+    voucher = db.get(Voucher, result["created"][0]["voucher_id"])
+    assert db.get(BankStatementRow, design["id"]).status == STATUS_POSTED
+
+    delete_voucher(db, voucher, admin_user)
+    db.expire_all()
+    row = db.get(BankStatementRow, design["id"])
+    assert row.status == STATUS_OPEN
+    assert row.matched_voucher_id is None
+
+
+def test_改掉凭证金额后不再覆盖流水会解除已入账关联(
+        db, book, admin_user, uploaded, subjects):
+    from app.accounting.vouchers import update_voucher
+
+    design = _prepare_row(db, book, uploaded, subjects, direction=DIRECTION_IN)
+    result = service.commit_vouchers(db, book.id, uploaded["id"], admin_user)
+    voucher = db.get(Voucher, result["created"][0]["voucher_id"])
+    entries = [
+        {"subject_id": entry.subject_id, "direction": entry.direction,
+         "amount": "999.00", "summary": entry.summary}
+        for entry in voucher.entries
+    ]
+
+    update_voucher(db, voucher, admin_user, {"entries": entries})
+    db.expire_all()
+    row = db.get(BankStatementRow, design["id"])
+    assert row.status == STATUS_OPEN
+    assert row.matched_voucher_id is None
+
+
+def test_拆分凭证后流水改挂到实际覆盖它的新凭证(
+        db, book, admin_user, uploaded, subjects):
+    from datetime import date as _date
+
+    from app.accounting.vouchers import create_voucher, split_voucher
+
+    row = service.list_rows(db, book.id, uploaded["id"])[0]
+    service.set_row_direction(db, book.id, row["id"], DIRECTION_IN)
+    amount = row["amount"]
+    other_id = subjects["560202"].id
+    voucher = create_voucher(
+        db, book_id=book.id, user=admin_user,
+        voucher_date=_date(2026, 9, 15),
+        entries=[
+            {"subject_id": other_id, "direction": "DEBIT",
+             "amount": amount, "summary": "配对一"},
+            {"subject_id": other_id, "direction": "CREDIT",
+             "amount": amount, "summary": "配对一"},
+            {"subject_id": uploaded["account_subject_id"],
+             "direction": "DEBIT", "amount": amount, "summary": "银行"},
+            {"subject_id": other_id, "direction": "CREDIT",
+             "amount": amount, "summary": "银行"},
+        ],
+        commit=False,
+    )
+    db.flush()
+    statement_row = db.get(BankStatementRow, row["id"])
+    statement_row.status = STATUS_POSTED
+    statement_row.matched_voucher_id = voucher.id
+    db.commit()
+
+    result = split_voucher(db, voucher, admin_user, at_line=2)
+    db.expire_all()
+    fresh = db.get(BankStatementRow, row["id"])
+    assert fresh.matched_voucher_id == result["created"].id
+    assert fresh.status == STATUS_POSTED
 
 
 def test_制证_source是IMPORT_备注点明来源(db, book, admin_user, uploaded, subjects):
@@ -905,3 +1023,336 @@ def test_有文本层的PDF_不走OCR(db, book, admin_user, cash, store):
 
     assert pdf_table.has_text_layer((FIXTURES / "cib_pdf.pdf").read_bytes())
     assert not pdf_table.has_text_layer(_blank_pdf())
+
+
+def test_规则重算不会覆盖并发提交的人工科目(
+        db, book, admin_user, cash, store, uploaded, subjects, monkeypatch):
+    """重算先锁候选行，人工指定必须等它提交后再明确覆盖。"""
+    row = db.scalar(
+        select(BankStatementRow)
+        .where(BankStatementRow.statement_id == uploaded["id"])
+        .order_by(BankStatementRow.seq)
+    )
+    match_field, keyword = next(
+        (key, value) for key, value in (
+            ("SUMMARY", row.summary),
+            ("PURPOSE", row.purpose),
+            ("CP_NAME", row.counterparty_name),
+        ) if value
+    )
+    service.create_rule(db, book.id, admin_user, {
+        "account_subject_code": cash.code,
+        "match_field": match_field,
+        "keyword": keyword,
+        "subject_id": subjects["560201"].id,
+        "priority": 0,
+        "active": True,
+    })
+    db.commit()
+
+    original_write = service._write_plan_subjects
+    replan_at_write = threading.Event()
+    release_replan = threading.Event()
+    replan_done = threading.Event()
+    manual_done = threading.Event()
+    errors: dict[str, list[BaseException]] = {"replan": [], "manual": []}
+
+    def pause_replan(db_session, target, items, source, existing=None):
+        if threading.current_thread().name == "replan" and target.id == row.id:
+            replan_at_write.set()
+            if not release_replan.wait(10):
+                raise TimeoutError("规则重算没有被放行")
+        return original_write(
+            db_session, target, items, source, existing=existing)
+
+    def replan():
+        try:
+            with SessionLocal() as session:
+                service._replan_rules(session, book.id)
+                session.commit()
+        except BaseException as exc:  # noqa: BLE001
+            errors["replan"].append(exc)
+        finally:
+            replan_done.set()
+
+    def choose_manual_subject():
+        try:
+            with SessionLocal() as session:
+                service.update_row(
+                    session, book.id, row.id,
+                    {"plan_subject_id": subjects["560202"].id})
+                session.commit()
+        except BaseException as exc:  # noqa: BLE001
+            errors["manual"].append(exc)
+        finally:
+            manual_done.set()
+
+    monkeypatch.setattr(service, "_write_plan_subjects", pause_replan)
+    replan_thread = threading.Thread(target=replan, name="replan", daemon=True)
+    replan_thread.start()
+    assert replan_at_write.wait(10), "规则重算没有走到写科目"
+    manual_thread = threading.Thread(
+        target=choose_manual_subject, name="manual", daemon=True)
+    manual_thread.start()
+    try:
+        assert not manual_done.wait(0.5), (
+            "人工指定没有等待规则重算持有的行锁")
+    finally:
+        release_replan.set()
+        replan_thread.join(timeout=20)
+        manual_thread.join(timeout=20)
+    assert not replan_thread.is_alive() and not manual_thread.is_alive()
+    assert not errors["replan"], errors
+    assert not errors["manual"], errors
+
+    db.expire_all()
+    saved = db.get(BankStatementRow, row.id)
+    children = list(db.scalars(
+        select(BankStatementRowSubject)
+        .where(BankStatementRowSubject.row_id == row.id)
+        .order_by(BankStatementRowSubject.sort_no)
+    ).all())
+    assert saved.plan_status == PLAN_MANUAL
+    assert [item.subject_id for item in children] == [subjects["560202"].id]
+
+
+def test_两条规则并发修改时后到重算读取锁后的规则(
+        db, book, admin_user, cash, store, uploaded, subjects, monkeypatch):
+    """后到者若在等行锁前缓存规则表，会把先到者刚禁用的规则算回来。"""
+    rows = list(db.scalars(
+        select(BankStatementRow)
+        .where(BankStatementRow.statement_id == uploaded["id"])
+        .order_by(BankStatementRow.seq)
+        .limit(2)
+    ).all())
+    rows[0].summary = "甲类独有摘要"
+    rows[1].summary = "乙类独有摘要"
+    db.flush()
+    first_rule = service.create_rule(db, book.id, admin_user, {
+        "account_subject_code": cash.code,
+        "match_field": "SUMMARY",
+        "keyword": "甲类独有摘要",
+        "subject_id": subjects["560201"].id,
+        "priority": 0,
+        "active": True,
+    })
+    second_rule = service.create_rule(db, book.id, admin_user, {
+        "account_subject_code": cash.code,
+        "match_field": "SUMMARY",
+        "keyword": "乙类独有摘要",
+        "subject_id": subjects["560202"].id,
+        "priority": 0,
+        "active": True,
+    })
+    db.commit()
+
+    original_write = service._write_plan_subjects
+    first_at_write = threading.Event()
+    release_first = threading.Event()
+    done = {"first": threading.Event(), "second": threading.Event()}
+    errors: dict[str, list[BaseException]] = {"first": [], "second": []}
+
+    def pause_first(db_session, target, items, source, existing=None):
+        if (threading.current_thread().name == "first-rule"
+                and not first_at_write.is_set()):
+            first_at_write.set()
+            if not release_first.wait(10):
+                raise TimeoutError("第一条规则重算没有被放行")
+        return original_write(
+            db_session, target, items, source, existing=existing)
+
+    def disable(name, rule_id):
+        try:
+            with SessionLocal() as session:
+                service.update_rule(
+                    session, book.id, rule_id, {"active": False})
+                session.commit()
+        except BaseException as exc:  # noqa: BLE001
+            errors[name].append(exc)
+        finally:
+            done[name].set()
+
+    monkeypatch.setattr(service, "_write_plan_subjects", pause_first)
+    first = threading.Thread(
+        target=disable, args=("first", first_rule["id"]),
+        name="first-rule", daemon=True)
+    second = threading.Thread(
+        target=disable, args=("second", second_rule["id"]),
+        name="second-rule", daemon=True)
+    first.start()
+    assert first_at_write.wait(10), "第一条规则没有走到写科目"
+    second.start()
+    assert not done["second"].wait(0.5), "第二条规则没有等待行锁"
+    release_first.set()
+    first.join(timeout=20)
+    second.join(timeout=20)
+    assert not first.is_alive() and not second.is_alive()
+    assert not errors["first"] and not errors["second"], errors
+
+    db.expire_all()
+    saved = [db.get(BankStatementRow, item.id) for item in rows]
+    children = list(db.scalars(
+        select(BankStatementRowSubject).where(
+            BankStatementRowSubject.row_id.in_([item.id for item in rows]))
+    ).all())
+    assert [item.plan_status for item in saved] == [PLAN_PENDING, PLAN_PENDING]
+    assert children == []
+
+
+def test_流水制证与删除旧凭证并发不会形成锁序环(
+        db, book, admin_user, cash, store, uploaded, subjects, monkeypatch):
+    """制证必须先锁期间再锁流水，与凭证删除和分录触发器的锁序一致。"""
+    from app.accounting import vouchers as voucher_service
+
+    rows = list(db.scalars(
+        select(BankStatementRow)
+        .where(
+            BankStatementRow.statement_id == uploaded["id"],
+            BankStatementRow.tx_date.is_not(None),
+        )
+        .order_by(BankStatementRow.seq)
+        .limit(2)
+    ).all())
+    old_voucher = voucher_service.create_voucher(
+        db,
+        book_id=book.id,
+        user=admin_user,
+        voucher_date=rows[0].tx_date,
+        entries=[
+            {"subject_id": subjects["1001"].id, "direction": "DEBIT",
+             "amount": "10.00", "summary": "并发删除"},
+            {"subject_id": subjects["560201"].id, "direction": "CREDIT",
+             "amount": "10.00", "summary": "并发删除"},
+        ],
+        remark="待并发删除的旧凭证",
+    )
+    old_voucher_id = old_voucher.id
+    rows[0].matched_voucher_id = old_voucher.id
+    rows[0].status = STATUS_POSTED
+    service.update_row(
+        db, book.id, rows[1].id,
+        {"plan_subject_id": subjects["560202"].id})
+    db.commit()
+
+    original_make = service._make_voucher_for_row
+    original_release = voucher_service._release_bank_rows
+    commit_at_voucher = threading.Event()
+    release_commit = threading.Event()
+    delete_reached_release = threading.Event()
+    errors: dict[str, list[BaseException]] = {"commit": [], "delete": []}
+    committed: dict[str, object] = {}
+    deleted: list[int] = []
+
+    def pause_make(db_session, *args, **kwargs):
+        commit_at_voucher.set()
+        if not release_commit.wait(10):
+            raise TimeoutError("流水制证没有被放行")
+        return original_make(db_session, *args, **kwargs)
+
+    def mark_delete_release(db_session, voucher_ids):
+        delete_reached_release.set()
+        return original_release(db_session, voucher_ids)
+
+    def commit_statement():
+        try:
+            with SessionLocal() as session:
+                committed.update(service.commit_vouchers(
+                    session, book.id, uploaded["id"],
+                    session.get(SysUser, admin_user.id)))
+                session.commit()
+        except BaseException as exc:  # noqa: BLE001
+            errors["commit"].append(exc)
+
+    def delete_old():
+        try:
+            with SessionLocal() as session:
+                deleted.append(voucher_service.delete_vouchers(
+                    session, book.id, [old_voucher_id],
+                    session.get(SysUser, admin_user.id)))
+        except BaseException as exc:  # noqa: BLE001
+            errors["delete"].append(exc)
+
+    monkeypatch.setattr(service, "_make_voucher_for_row", pause_make)
+    monkeypatch.setattr(
+        voucher_service, "_release_bank_rows", mark_delete_release)
+    first = threading.Thread(target=commit_statement, daemon=True)
+    second = threading.Thread(target=delete_old, daemon=True)
+    first.start()
+    assert commit_at_voucher.wait(10), "流水制证没有走到建凭证"
+    second.start()
+    delete_reached_release.wait(timeout=2)
+    release_commit.set()
+    first.join(timeout=20)
+    second.join(timeout=20)
+    assert not first.is_alive() and not second.is_alive()
+    assert not errors["commit"], errors
+    assert not errors["delete"], errors
+    assert committed["created_count"] == 1, committed
+    assert committed["failures"] == [], committed
+    assert deleted == [1]
+
+    db.expire_all()
+    assert db.get(Voucher, old_voucher_id) is None
+    assert len(list(db.scalars(
+        select(Voucher).where(Voucher.book_id == book.id)
+    ).all())) == 1
+
+
+def test_并发创建同一条流水规则得到重复提示而不是数据库错误(
+        db, book, admin_user, cash, store, uploaded, subjects, monkeypatch):
+    payload = {
+        "account_subject_code": cash.code,
+        "match_field": "SUMMARY",
+        "keyword": "并发唯一关键词",
+        "subject_id": subjects["560201"].id,
+        "priority": 0,
+        "active": True,
+    }
+    original_replan = service._replan_rules
+    first_inserted = threading.Event()
+    release_first = threading.Event()
+    errors: dict[str, list[BaseException]] = {"first": [], "second": []}
+
+    def pause_first_replan(session, book_id):
+        if (threading.current_thread().name == "first-rule-create"
+                and not first_inserted.is_set()):
+            first_inserted.set()
+            if not release_first.wait(10):
+                raise TimeoutError("第一条规则创建没有被放行")
+        return original_replan(session, book_id)
+
+    def create_rule(name):
+        try:
+            with SessionLocal() as session:
+                service.create_rule(
+                    session, book.id, session.get(SysUser, admin_user.id),
+                    payload)
+                session.commit()
+        except BaseException as exc:  # noqa: BLE001
+            errors[name].append(exc)
+
+    monkeypatch.setattr(service, "_replan_rules", pause_first_replan)
+    first = threading.Thread(
+        target=create_rule, args=("first",),
+        name="first-rule-create", daemon=True)
+    second = threading.Thread(
+        target=create_rule, args=("second",),
+        name="second-rule-create", daemon=True)
+    first.start()
+    assert first_inserted.wait(10), "第一条规则没有完成预占"
+    second.start()
+    release_first.set()
+    first.join(timeout=20)
+    second.join(timeout=20)
+    assert not first.is_alive() and not second.is_alive()
+    assert not errors["first"], errors
+    assert len(errors["second"]) == 1, errors
+    assert isinstance(errors["second"][0], ValueError)
+    assert "已经有" in str(errors["second"][0])
+
+    db.expire_all()
+    rules = list(db.scalars(
+        select(BankStatementRule).where(
+            BankStatementRule.book_id == book.id)
+    ).all())
+    assert len(rules) == 1

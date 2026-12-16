@@ -76,6 +76,12 @@ def test_解析不了要抛出来而不是静默变0():
         amounts.parse_amount(True)   # bool 不是金额
 
 
+@pytest.mark.parametrize("raw", ["12,34", "1,2,3", "1234,567", "12 34"])
+def test_千分位分组不合法时不能删掉分隔符猜金额(raw):
+    with pytest.raises(ValueError):
+        amounts.parse_amount(raw)
+
+
 def test_百分比是格式问题不是金额():
     assert amounts.is_percent("50%")
     assert not amounts.is_percent("50")

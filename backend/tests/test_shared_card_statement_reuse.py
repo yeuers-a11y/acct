@@ -143,6 +143,31 @@ def test_本账套台账里列出卡上的对账单(client, auth, db, book, cash
     assert shared[0]["id"] is None
 
 
+def test_同账套登记多个科目时不把第一项冒充成对账单账户(
+        client, auth, db, book, cash, store, monkeypatch):
+    """对账单属于整张卡；没有成员选择上下文时不能猜一个现金科目。"""
+    card = _card(book, cash.code)
+    card["members"].append({
+        "book_id": book.id, "subject_code": "100202",
+        "subject_name": "一般户", "enabled": True,
+    })
+    monkeypatch.setattr(api.shared_cards, "cards_of_book", lambda *a, **k: [card])
+    monkeypatch.setattr(api.shared_cards, "card_statements", lambda *a, **k: [{
+        "id": 11, "filename": "9月.xlsx", "period_start": "2026-09-01",
+        "period_end": "2026-09-30", "row_count": 3, "income_total": "100.00",
+        "expense_total": "50.00", "closing_balance": "50.00",
+    }])
+
+    response = client.get(f"/api/books/{book.id}/bank-statements", headers=auth)
+
+    assert response.status_code == 200
+    shared = [item for item in response.json()
+              if item.get("source") == "shared_card"]
+    assert len(shared) == 1
+    assert shared[0]["account_subject_code"] == ""
+    assert shared[0]["account_subject_name"] == ""
+
+
 def test_共享卡不可用时台账照常(client, auth, db, book, cash, store, monkeypatch):
     from fastapi import HTTPException
 

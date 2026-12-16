@@ -15,6 +15,7 @@ from app.models.bankstatement import (DIRECTION_IN, DIRECTION_OUT,
                                      STATUS_OPEN, STATUS_POSTED, STATUS_REVIEW,
                                      BankStatement,
                                      BankStatementConfig, BankStatementProfile,
+                                     BankStatementSource,
                                      BankStatementRow, BankStatementRowSubject,
                                      BankStatementRule)
 from app.models.audit import AuditLog
@@ -55,7 +56,8 @@ __all__ = [
     "ACCOUNTING_PROPOSAL_FORMAT_VERSION",
     "SysTokenRevocation",
     "InvoiceConfig", "InvoiceRule", "InvoiceBatch", "InvoiceRecord",
-    "BankStatement", "BankStatementRow", "BankStatementRule", "BankStatementProfile",
+    "BankStatement", "BankStatementSource", "BankStatementRow", "BankStatementRule",
+    "BankStatementProfile",
     "BankStatementRowSubject", "BankStatementConfig",
     "DIRECTION_IN", "DIRECTION_OUT", "DIRECTION_UNKNOWN",
     "STATUS_OPEN", "STATUS_POSTED", "STATUS_IGNORED", "STATUS_REVIEW",

@@ -44,13 +44,18 @@
 from __future__ import annotations
 
 import json
+import hashlib
 from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation
 
 from fastapi import Depends, File, HTTPException, Request, UploadFile
+from sqlalchemy import func, select
 from sqlalchemy.exc import DBAPIError
 
+from app.core.business_time import business_today
+from app.core.money import MONEY_ROUNDING
 from app.core.version_cache import cached_response
+from app.accounting.subject_code_locks import lock_subject_code_configuration
 from app.sharedcard.ctx import Ctx, ctx_dep
 
 CARD_TABLE = "sharedcard_card"
@@ -137,7 +142,7 @@ def _money(value) -> str:
         value = _decimal(value)
         if value is None:
             return ""
-    return str(value.quantize(Decimal("0.01")))
+    return str(value.quantize(Decimal("0.01"), rounding=MONEY_ROUNDING))
 
 
 def _decimal(value):
@@ -165,6 +170,22 @@ def _decimal(value):
 
 def _fail(message, status=422):
     raise HTTPException(status, message)
+
+
+def _lock_card(ctx: Ctx, card_id: int) -> None:
+    """把同一张共享卡上的状态变更排成先后顺序。
+
+    核对组、归属证据、对账单行和归属记录合起来才是一份完整工作台。只靠
+    单行唯一约束，可以挡住同一笔流水被两组占用，却挡不住两个请求分别拿
+    同一份旧快照改 HISTORY、合并或撤销整组。这里用请求事务级咨询锁，锁住
+    从重建工作台到提交的整段判断；不同共享卡互不等待。
+    """
+    digest = hashlib.blake2b(
+        f"sharedcard-card:{int(card_id)}".encode("ascii"),
+        digest_size=8,
+    ).digest()
+    key = int.from_bytes(digest, "big", signed=True)
+    ctx.db.execute(select(func.pg_advisory_xact_lock(key)))
 
 
 def _claim_conflict(exc: DBAPIError, message: str) -> None:
@@ -641,7 +662,7 @@ def _current_year(ctx, book_id: int):
     """
     subjects = ctx.subject_read(book_id, None)
     years = [int(item["year"]) for item in subjects if item.get("year")]
-    return max(years) if years else date.today().year
+    return max(years) if years else business_today().year
 
 
 def _book_title(ctx, book_id: int) -> str:
@@ -760,7 +781,7 @@ def _amount_key(value):
     number = _decimal(value)
     if number is None:
         return ""
-    return str(number.quantize(Decimal("0.01")))
+    return str(number.quantize(Decimal("0.01"), rounding=MONEY_ROUNDING))
 
 
 def _row_signature(row):
@@ -2301,7 +2322,7 @@ def _protect_statement_matches(ctx, stmt, books):
             _fail("这份原件仍有有效核对关系，请先在对账工作台撤销后再删除或重新解析。", 409)
 
 
-def _delete_original(ctx, relative_path, book_id):
+def _delete_original(ctx, relative_path, book_id, *, after_commit=False):
     """删除宿主 ``shared/`` 里这份对账单的原件（F43）。
 
     宿主只接受 ``shared/<uuid>.<ext>`` 这个形状并校验账套访问权；插件这边
@@ -2313,7 +2334,7 @@ def _delete_original(ctx, relative_path, book_id):
     if not path.startswith("shared/"):
         return False
     try:
-        ctx.statement.delete(path, book_id=int(book_id))
+        ctx.statement.delete(path, book_id=int(book_id), defer=after_commit)
     except AttributeError:
         return False
     except HTTPException:
@@ -2984,7 +3005,7 @@ def catalog(ctx: Ctx = Depends(ctx_dep), request: Request = None):
                     if cat is not None
                     else []
                 )
-                year = resolved_year if subj_dicts else date.today().year
+                year = resolved_year if subj_dicts else business_today().year
                 roots = _subject_roots(subj_dicts)
                 books.append({
                     "id": bid,
@@ -3225,6 +3246,7 @@ def card_detail(card_id: int, ctx: Ctx = Depends(ctx_dep)):
 
 def update_card(card_id: int, payload: dict, ctx: Ctx = Depends(ctx_dep)):
     _require_caps()
+    _lock_card(ctx, card_id)
     card = _owned_card(ctx, card_id)
     values = {}
     for key, limit in (("name", 120), ("bank_name", 64), ("account_no", 64),
@@ -3255,6 +3277,7 @@ def delete_card(card_id: int, ctx: Ctx = Depends(ctx_dep)):
     写入只放行管理员。现在不需要了：归属就是权限。
     """
     _require_caps()
+    _lock_card(ctx, card_id)
     card = _owned_card(ctx, card_id)
     books = _books(ctx)
     if _recon_rows(ctx, card_id, books):
@@ -3269,12 +3292,13 @@ def delete_card(card_id: int, ctx: Ctx = Depends(ctx_dep)):
         ctx.data.delete(RULE_TABLE, rule["id"], book_id=int(rule["book_id"]))
     for stmt in _read_across(ctx, STMT_TABLE, books=books,
                              where={"card_id": int(card_id)}):
-        for row in _stmt_rows(ctx, int(stmt["id"]), books):
-            ctx.data.delete(ROW_TABLE, row["id"], book_id=int(row["book_id"]))
         for alloc in _allocs(ctx, int(stmt["id"]), books):
             ctx.data.delete(ALLOC_TABLE, alloc["id"], book_id=int(alloc["book_id"]))
+        for row in _stmt_rows(ctx, int(stmt["id"]), books):
+            ctx.data.delete(ROW_TABLE, row["id"], book_id=int(row["book_id"]))
         ctx.data.delete(STMT_TABLE, stmt["id"], book_id=int(stmt["book_id"]))
-        _delete_original(ctx, stmt.get("file_path"), stmt["book_id"])
+        _delete_original(ctx, stmt.get("file_path"), stmt["book_id"],
+                         after_commit=True)
     ctx.data.delete(CARD_TABLE, card["id"])
     ctx.audit_write("card_deleted")
     return {"deleted": True}
@@ -3302,9 +3326,13 @@ def create_member(card_id: int, payload: dict, ctx: Ctx = Depends(ctx_dep)):
     对不上。
     """
     _require_caps()
+    target_book = int(payload.get("book_id") or 0)
+    if target_book:
+        lock_subject_code_configuration(ctx.db, target_book)
+    _lock_card(ctx, card_id)
     card = _owned_card(ctx, card_id)
     books = _books(ctx)
-    book_id = int(payload.get("book_id") or 0)
+    book_id = target_book
     book = next((item for item in books if item["id"] == book_id), None)
     if book is None:
         _fail("选中的账套不在你能访问的账套里")
@@ -3328,6 +3356,7 @@ def create_member(card_id: int, payload: dict, ctx: Ctx = Depends(ctx_dep)):
 def delete_member(card_id: int, member_id: int, ctx: Ctx = Depends(ctx_dep)):
     _require_caps()
     # **卡是私有的**（2.4.0 起）：能访问那本账的人不该能拆掉别人那张卡的成员。
+    _lock_card(ctx, card_id)
     _owned_card(ctx, card_id)
     books = _books(ctx)
     for item in _read_across(ctx, MEMBER_TABLE, books=books, where={"id": int(member_id)}):
@@ -3426,6 +3455,7 @@ def upload_statement(card_id: int, files: list[UploadFile] = File(...),
     界面不再让用户选它；不传就由后端挑第一本可写的账套。
     """
     _require_caps()
+    _lock_card(ctx, card_id)
     _owned_card(ctx, card_id)
     books = _books(ctx)
     # 存储位置：优先这张卡的**成员账套**（它本来就用着这张卡）。
@@ -3440,6 +3470,10 @@ def upload_statement(card_id: int, files: list[UploadFile] = File(...),
     # F43：parse 已经落了一份原件。后面任何一步失败（重复期间、写行失败）
     # 都要把它收回，否则 shared/ 只增不减。
     new_path = _text((result.get("file") or {}).get("relative_path"))
+    if new_path:
+        from app.bankstatement import storage as bs_storage
+
+        ctx.on_rollback(lambda path=new_path: bs_storage.delete(path))
     try:
         period_start = _iso_date(result.get("period_start"))
         period_end = _iso_date(result.get("period_end"))
@@ -3548,6 +3582,8 @@ def reparse_statement(stmt_id: int, files: list[UploadFile] = File(...),
     _require_caps()
     books = _books(ctx)
     stmt = _owned_stmt(ctx, stmt_id, books)
+    _lock_card(ctx, int(stmt["card_id"]))
+    stmt = _owned_stmt(ctx, stmt_id, books)
     _protect_statement_matches(ctx, stmt, books)
     book_id = int(stmt["book_id"])
     mapping = _parse_mapping(column_mapping)
@@ -3559,6 +3595,10 @@ def reparse_statement(stmt_id: int, files: list[UploadFile] = File(...),
                                  column_mapping=mapping)
     # F43：parse 落了新原件；下面任何一步失败都收回它。
     new_path = _text((result.get("file") or {}).get("relative_path"))
+    if new_path:
+        from app.bankstatement import storage as bs_storage
+
+        ctx.on_rollback(lambda path=new_path: bs_storage.delete(path))
     try:
         new_rows = result.get("rows") or []
         old_rows = _stmt_rows(ctx, stmt_id, books)
@@ -3671,7 +3711,7 @@ def reparse_statement(stmt_id: int, files: list[UploadFile] = File(...),
         raise
     # 新原件已写进台账，旧原件不再被引用。
     if _text(stmt.get("file_path")) != new_path:
-        _delete_original(ctx, stmt.get("file_path"), book_id)
+        _delete_original(ctx, stmt.get("file_path"), book_id, after_commit=True)
     ctx.audit_write("statement_reparsed")
     return {"rows": len(new_by_seq), "refreshed": refreshed,
             "unchanged": unchanged, "added": len(added), "removed": removed,
@@ -3690,6 +3730,8 @@ def delete_statement(stmt_id: int, ctx: Ctx = Depends(ctx_dep)):
     _require_caps()
     books = _books(ctx)
     stmt = _owned_stmt(ctx, stmt_id, books)
+    _lock_card(ctx, int(stmt["card_id"]))
+    stmt = _owned_stmt(ctx, stmt_id, books)
     _protect_statement_matches(ctx, stmt, books)
     allocs = _allocs(ctx, stmt_id, books)
     posted = [alloc for alloc in allocs
@@ -3702,7 +3744,8 @@ def delete_statement(stmt_id: int, ctx: Ctx = Depends(ctx_dep)):
     for row in _stmt_rows(ctx, stmt_id, books):
         ctx.data.delete(ROW_TABLE, row["id"], book_id=stmt["book_id"])
     ctx.data.delete(STMT_TABLE, stmt["id"], book_id=stmt["book_id"])
-    _delete_original(ctx, stmt.get("file_path"), stmt["book_id"])
+    _delete_original(ctx, stmt.get("file_path"), stmt["book_id"],
+                     after_commit=True)
     ctx.audit_write("statement_deleted")
     return {"deleted": True}
 
@@ -3843,6 +3886,9 @@ def assign(stmt_id: int, payload: dict, ctx: Ctx = Depends(ctx_dep)):
     books = _books(ctx)
     stmt = _owned_stmt(ctx, stmt_id, books)
     card_id = int(stmt.get("card_id"))
+    _lock_card(ctx, card_id)
+    stmt = _owned_stmt(ctx, stmt_id, books)
+    card_id = int(stmt.get("card_id"))
     members = _members(ctx, card_id, books)
     book_id = int(payload.get("book_id") or 0)
     book = next((item for item in books if item["id"] == book_id), None)
@@ -3850,9 +3896,25 @@ def assign(stmt_id: int, payload: dict, ctx: Ctx = Depends(ctx_dep)):
         _fail("选中的账套不在你能访问的账套里")
     if not book.get("can_write"):
         _fail("账套「%s」是只读的，不能把流水归给它" % book.get("name"))
-    member = _member_for(members, book_id)
-    if member is None:
+    enabled_members = [
+        item for item in members
+        if int(item.get("book_id") or 0) == book_id
+        and item.get("enabled", True)
+    ]
+    if not enabled_members:
         _fail("这张卡还没有登记在账套「%s」名下，先加一个成员" % book.get("name"))
+    requested_code = _text(payload.get("cash_subject_code"))
+    if requested_code:
+        member = next((item for item in enabled_members
+                       if _text(item.get("subject_code")) == requested_code), None)
+        if member is None:
+            _fail("所选现金科目没有登记在这张卡的账套「%s」名下"
+                  % book.get("name"))
+    elif len(enabled_members) == 1:
+        member = enabled_members[0]
+    else:
+        _fail("账套「%s」在这张卡上登记了多个现金科目，请明确选择科目"
+              % book.get("name"))
     row_ids = payload.get("rows")
     if not isinstance(row_ids, list) or not row_ids:
         _fail("请选择要指定归属的流水行")
@@ -3929,6 +3991,8 @@ def _prescreen_candidates(ctx, stmt, books, members, rows):
     names = _book_names(books)
     codes_by_book = {}
     for member in members:
+        if not member.get("enabled", True):
+            continue
         book_id = int(member.get("book_id") or 0)
         code = _text(member.get("subject_code"))
         if not code:
@@ -3978,6 +4042,7 @@ def _prescreen_candidates(ctx, stmt, books, members, rows):
                 "voucher_no": _text(pair.get("voucher_no")),
                 "voucher_date": _text(pair.get("voucher_date")),
                 "amount": _money(pair.get("amount")),
+                "subject_code": _text(pair.get("subject_code")),
                 "days_diff": int(pair.get("days_diff") or 0),
                 "in_primary": bool(pair.get("in_primary")),
             })
@@ -4017,6 +4082,9 @@ def prescreen(stmt_id: int, ctx: Ctx = Depends(ctx_dep)):
         _fail("宿主还没有提供「按金额初筛」的能力（%s），请升级宿主后再用。"
               % "、".join(_SOFT_MISSING), 503)
     books = _books(ctx)
+    stmt = _owned_stmt(ctx, stmt_id, books)
+    card_id = int(stmt.get("card_id"))
+    _lock_card(ctx, card_id)
     stmt = _owned_stmt(ctx, stmt_id, books)
     card_id = int(stmt.get("card_id"))
     members = _members(ctx, card_id, books)
@@ -4091,7 +4159,14 @@ def prescreen(stmt_id: int, ctx: Ctx = Depends(ctx_dep)):
     values_by_book = {}
     for row, best in hits:
         member = _member_for(members, best["book_id"])
-        cash_code = _text(member.get("subject_code")) if member else ""
+        registered_codes = {
+            _text(item.get("subject_code")) for item in members
+            if int(item.get("book_id") or 0) == int(best["book_id"])
+            and item.get("enabled", True)
+        }
+        matched_code = _text(best.get("subject_code"))
+        cash_code = matched_code if matched_code in registered_codes else (
+            _text(member.get("subject_code")) if member else "")
         reason = "按账上同额分录初筛（凭证 %s，日期差 %d 天）" % (
             best["voucher_no"] or "?", best["days_diff"])
         values_by_book.setdefault(best["book_id"], []).append({
@@ -4136,7 +4211,9 @@ def prescreen_undo(stmt_id: int, ctx: Ctx = Depends(ctx_dep)):
     """
     _require_caps()
     books = _books(ctx)
-    _owned_stmt(ctx, stmt_id, books)
+    stmt = _owned_stmt(ctx, stmt_id, books)
+    _lock_card(ctx, int(stmt["card_id"]))
+    stmt = _owned_stmt(ctx, stmt_id, books)
     allocs = _allocs(ctx, stmt_id, books)
     removed = 0
     for alloc in allocs:
@@ -4164,6 +4241,8 @@ def update_match_months(stmt_id: int, payload: dict, ctx: Ctx = Depends(ctx_dep)
     """
     _require_caps()
     books = _books(ctx)
+    stmt = _owned_stmt(ctx, stmt_id, books)
+    _lock_card(ctx, int(stmt["card_id"]))
     stmt = _owned_stmt(ctx, stmt_id, books)
     raw = payload.get("months")
     if raw is None:
@@ -4241,7 +4320,7 @@ def export_statement(stmt_id: int, ctx: Ctx = Depends(ctx_dep)):
             "tx_date": _text(row.get("tx_date")),
             "direction": direction_label.get(_text(row.get("direction")),
                                             _text(row.get("direction"))),
-            "amount": float(amount) if amount is not None else "",
+            "amount": _money(amount) if amount is not None else "",
             "cp_name": _text(row.get("cp_name")),
             "cp_account": _text(row.get("cp_account")),
             "summary": _text(row.get("summary")),
@@ -4257,7 +4336,7 @@ def export_statement(stmt_id: int, ctx: Ctx = Depends(ctx_dep)):
         {"key": "seq", "title": "行号", "width": 6},
         {"key": "tx_date", "title": "日期", "width": 12},
         {"key": "direction", "title": "方向", "width": 8},
-        {"key": "amount", "title": "金额", "width": 14},
+        {"key": "amount", "title": "金额", "width": 14, "numeric": True},
         {"key": "cp_name", "title": "对方户名", "width": 22},
         {"key": "cp_account", "title": "对方账号", "width": 22},
         {"key": "summary", "title": "摘要", "width": 20},
@@ -4459,7 +4538,7 @@ def export_ledger(card_id: int, stmt_id: int = None, months: str = None, ctx: Ct
             else:
                 side, amount = "平", Decimal("0")
             entry["direction"] = side
-            entry["balance"] = float(amount)
+            entry["balance"] = _money(amount)
         else:
             entry["direction"] = ""
             entry["balance"] = ""
@@ -4469,8 +4548,8 @@ def export_ledger(card_id: int, stmt_id: int = None, months: str = None, ctx: Ct
             "voucher_date": entry["voucher_date"],
             "voucher_no": entry["voucher_no"],
             "summary": entry["summary"],
-            "debit": float(entry["debit"]) if entry["debit"] is not None else "",
-            "credit": float(entry["credit"]) if entry["credit"] is not None else "",
+            "debit": _money(entry["debit"]) if entry["debit"] is not None else "",
+            "credit": _money(entry["credit"]) if entry["credit"] is not None else "",
             "direction": entry["direction"],
             "balance": entry["balance"],
         })
@@ -4484,10 +4563,10 @@ def export_ledger(card_id: int, stmt_id: int = None, months: str = None, ctx: Ct
         {"key": "voucher_date", "title": "日期", "width": 12},
         {"key": "voucher_no", "title": "凭证号", "width": 14},
         {"key": "summary", "title": "摘要", "width": 26},
-        {"key": "debit", "title": "借方", "width": 14},
-        {"key": "credit", "title": "贷方", "width": 14},
+        {"key": "debit", "title": "借方", "width": 14, "numeric": True},
+        {"key": "credit", "title": "贷方", "width": 14, "numeric": True},
         {"key": "direction", "title": "方向", "width": 8},
-        {"key": "balance", "title": "余额", "width": 14},
+        {"key": "balance", "title": "余额", "width": 14, "numeric": True},
     ]
     card_name = _text((card or {}).get("name")) or "共享卡"
     label = "、".join(_month_label(y, m) for (y, m) in months_effective)
@@ -4610,9 +4689,9 @@ def export_flow(card_id: int, months: str = None, ctx: Ctx = Depends(ctx_dep)):
         {"key": "seq", "title": "序号", "width": 8},
         {"key": "tx_date", "title": "日期", "width": 12},
         {"key": "tx_time", "title": "时间", "width": 10},
-        {"key": "income", "title": "收入", "width": 14},
-        {"key": "expense", "title": "支出", "width": 14},
-        {"key": "balance", "title": "余额", "width": 14},
+        {"key": "income", "title": "收入", "width": 14, "numeric": True},
+        {"key": "expense", "title": "支出", "width": 14, "numeric": True},
+        {"key": "balance", "title": "余额", "width": 14, "numeric": True},
         {"key": "counterparty_name", "title": "对方户名", "width": 20},
         {"key": "counterparty_account", "title": "对方账号", "width": 22},
         {"key": "summary", "title": "摘要", "width": 28},
@@ -4817,7 +4896,7 @@ def balance(card_id: int, stmt_id: int = None, ctx: Ctx = Depends(ctx_dep),
             subject_name = ""
             if book_years is not None:
                 bid = int(book["id"])
-                book_year = year or book_years.get(bid, date.today().year)
+                book_year = year or book_years.get(bid, business_today().year)
                 cat_b = catalogs.get((bid, int(book_year)))
                 subject_meta = cat_b.by_code.get(code) if cat_b is not None else None
                 subject_name = _text(subject_meta.name if subject_meta is not None else "")
@@ -5290,6 +5369,7 @@ def candidates(card_id: int, tx_id: str = None, book_id: int = None,
     }
 
 def set_owner(card_id: int, payload: dict, ctx: Ctx = Depends(ctx_dep)):
+    _lock_card(ctx, card_id)
     _owned_card(ctx, card_id)
     # 指定归属只看银行侧（这笔交易归哪本账），账面侧整段不必算。
     model = _live_workspace(ctx, card_id, with_ledger=False)
@@ -5321,6 +5401,7 @@ def _confirm(ctx: Ctx, card_id: int, payload: dict, model=None):
     刚读出来的，写进去的快照与校验用的是同一份。之后再改账时，核对组会按
     当前账簿重核：差额变了或由平变不平就自动解散，没变就把快照迁到新分录。
     """
+    _lock_card(ctx, card_id)
     # **一组可以跨账套**（1.5.0 起）：一段银行到账对应几本账的凭证时
     # （共享卡被多个账套共用），只要两侧合计相等就成立。
     #
@@ -5507,6 +5588,7 @@ def confirm(card_id: int, payload: dict, ctx: Ctx = Depends(ctx_dep)):
     **签名不许改**（宿主按签名重建路由）：要复用工作台模型的是
     ``link``，走的是内部那个 ``_confirm``。
     """
+    _lock_card(ctx, card_id)
     _owned_card(ctx, card_id)
     return _confirm(ctx, card_id, payload)
 
@@ -5523,6 +5605,7 @@ def link(card_id: int, payload: dict, ctx: Ctx = Depends(ctx_dep)):
     读两遍）。复用之后那条路由少读一遍。
     """
     _require_caps()
+    _lock_card(ctx, card_id)
     _owned_card(ctx, card_id)
     tx_ids = payload.get("bank") or []
     entry_ids = payload.get("entries") or []
@@ -5924,6 +6007,7 @@ def update_reconciliation(card_id: int, group_id: int, payload: dict, ctx: Ctx =
     返回更新后的核对组对象供页面原地打补丁，无需重拉整个工作台。
     """
     _require_caps()
+    _lock_card(ctx, card_id)
     _owned_card(ctx, card_id)
     if not isinstance(payload, dict) or "note" not in payload:
         _fail("请提供 note 字段。")
@@ -5975,6 +6059,7 @@ def update_reconciliation(card_id: int, group_id: int, payload: dict, ctx: Ctx =
     return {"id": int(group_id), "ok": True, "group": _group_view(updated)}
 
 def revoke(card_id: int, group_id: int, ctx: Ctx = Depends(ctx_dep)):
+    _lock_card(ctx, card_id)
     _owned_card(ctx, card_id)
     books = _books(ctx)
     # 跨账套精准按 id / group_key 查 2 行，替代全表扫描整张 sharedcard_recon。
@@ -6098,8 +6183,8 @@ def export_view(card_id: int, payload: dict, ctx: Ctx = Depends(ctx_dep)):
                 "direction": direction_label.get(_text(tx.get("direction")), _text(tx.get("direction"))),
                 # **amount_cents 已经是分** —— 别再过一遍 ``cents()``
                 # （那个函数是把「元」换算成「分」的，过两遍会放大 100 倍）。
-                "amount": float(tx.get("amount_cents") or 0) / 100,
-                "balance": float(tx.get("balance_cents") or 0) / 100,
+                "amount": money(tx.get("amount_cents") or 0),
+                "balance": money(tx.get("balance_cents") or 0),
                 "counterparty": _text(tx.get("counterparty")),
                 "purpose": _text(tx.get("purpose")),
                 "summary": _text(tx.get("summary")),
@@ -6114,8 +6199,8 @@ def export_view(card_id: int, payload: dict, ctx: Ctx = Depends(ctx_dep)):
             {"key": "tx_date", "title": "银行日期", "width": 12},
             {"key": "tx_time", "title": "时间", "width": 10},
             {"key": "direction", "title": "方向", "width": 8},
-            {"key": "amount", "title": "金额", "width": 14},
-            {"key": "balance", "title": "交易后余额", "width": 14},
+            {"key": "amount", "title": "金额", "width": 14, "numeric": True},
+            {"key": "balance", "title": "交易后余额", "width": 14, "numeric": True},
             {"key": "counterparty", "title": "对方户名", "width": 20},
             {"key": "purpose", "title": "用途", "width": 18},
             {"key": "summary", "title": "摘要", "width": 20},
@@ -6143,7 +6228,7 @@ def export_view(card_id: int, payload: dict, ctx: Ctx = Depends(ctx_dep)):
                 "subject_code": _text(entry.get("subject_code")),
                 "summary": _text(entry.get("summary")),
                 "direction": "借方" if entry.get("direction") == "DEBIT" else "贷方",
-                "amount": float(entry.get("amount_cents") or 0) / 100,
+                "amount": money(entry.get("amount_cents") or 0),
                 "voucher_status": "已记账" if entry.get("voucher_status") == "POSTED" else "未记账",
                 "reconciled": "已核对" if group else "待核对",
                 "group_amount": group_amount(group),
@@ -6157,7 +6242,7 @@ def export_view(card_id: int, payload: dict, ctx: Ctx = Depends(ctx_dep)):
             {"key": "subject_code", "title": "科目", "width": 10},
             {"key": "summary", "title": "摘要", "width": 26},
             {"key": "direction", "title": "方向", "width": 8},
-            {"key": "amount", "title": "金额", "width": 14},
+            {"key": "amount", "title": "金额", "width": 14, "numeric": True},
             {"key": "voucher_status", "title": "凭证状态", "width": 10},
             {"key": "reconciled", "title": "核对状态", "width": 10},
             {"key": "group_amount", "title": "核对金额", "width": 14},

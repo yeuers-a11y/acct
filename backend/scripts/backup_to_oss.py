@@ -303,11 +303,12 @@ def _restore(session, args) -> int:
     print("恢复完成：")
     for name, n in counts.items():
         print(f"  {name:20} {n}")
+    restore_code = 0
     if manifest:
         print()
         print("取回原件（发票 PDF、对账单）…")
-        code = _取回原件(session, manifest)
-        if code != 0:
+        restore_code = _取回原件(session, manifest)
+        if restore_code != 0:
             print("数据库已经恢复好了；原件没取回的那部分，用 --restore-files 补。",
                   file=sys.stderr)
     待填 = _待重填的凭据(session)
@@ -318,7 +319,7 @@ def _restore(session, args) -> int:
         for key in 待填:
             print(f"     - {key}")
         print("    在「系统管理 → 数据安全」与「邮件通知」页重新填写即可。")
-    return 0
+    return restore_code
 
 
 if __name__ == "__main__":

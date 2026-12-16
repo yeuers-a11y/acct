@@ -20,8 +20,9 @@ from app.core.voucher_no import seq_expr
 # 删凭证时要把「由它生成的发票」放回可生成 —— 那个模块**不 import 任何
 # accounting 模块**，所以这里 import 它不会成环（app.invoice.service 会
 # import 本模块，所以那一个不能在这里 import）。
-from app.invoice.release import release_records_for_vouchers
+from app.invoice.release import lock_batches_for_vouchers, release_records_for_vouchers
 from app.models import (BankStatementRow, Book, Entry, InvoiceRecord, Period,
+                        STATUS_OPEN, STATUS_POSTED, STATUS_REVIEW,
                         Subject, SysUser, Voucher)
 
 # 凭证号在期间内唯一。撞号时数据库只会说「违反唯一约束」，看到的人
@@ -984,6 +985,20 @@ def update_voucher(
         new_date = payload["voucher_date"]
         new_period = target_period          # 加锁前就算好了（见上面的锁序说明）
         if new_period.id != voucher.period_id:
+            # 搬走一张凭证与删掉它在原期间的号段影响完全一样：留下的洞若被
+            # 后面的已记账凭证撑住，整理凭证也无能为力。删除入口已经用同一
+            # 判据拦住了这条路，换期不能成为绕行入口。此时源期间与目标期间
+            # 都已按 ord 锁住，号段分析读取的是同一事务内的最新状态。
+            impact = svc_organize.delete_gap_impact(
+                db, voucher.book_id, period, {voucher.id})
+            if impact["stuck"]:
+                raise ValueError(
+                    f"凭证 {voucher.voucher_no} 改到 {new_period.code} 后，"
+                    f"原期间 {period.code} 的号段会断在 "
+                    f"{'、'.join(impact['stuck'])}，而这个洞「整理凭证」补不上"
+                    f"（它只给未记账的凭证重新发号，已记账的那些号动不了）。"
+                    f"请先对 {period.code} 执行「反结账」，再移动这张凭证。"
+                )
             # **换了期间 = 换了号段**。
             #
             # 凭证号是**按期间唯一**的（``uq_voucher_period_no``），而每个月的号
@@ -1160,6 +1175,9 @@ def update_voucher(
     voucher.updated_at = datetime.now(timezone.utc)
 
     db.flush()
+    if "entries" in payload:
+        _release_invalid_bank_links(db, voucher)
+        db.flush()
     log(
         db,
         action="UPDATE",
@@ -1192,6 +1210,7 @@ def delete_voucher(db: Session, voucher: Voucher, user: SysUser,
     批量删到第 5 张失败时，前 4 张不该已经落在库里 ——
     用户收到的是 400「删失败」，而账上少了 4 张，且没人告诉他少了哪几张。
     """
+    lock_batches_for_vouchers(db, [voucher.id])
     if voucher.status == "POSTED":
         raise ValueError(
             f"凭证 {voucher.voucher_no} 已记账，不能删除。"
@@ -1217,9 +1236,117 @@ def delete_voucher(db: Session, voucher: Voucher, user: SysUser,
     # 找得到要放掉的是哪几张；等删完，外键的 ``ON DELETE SET NULL``
     # 已经把 ``voucher_id`` 清空了，就认不出是哪几张发票了。
     release_records_for_vouchers(db, [voucher.id])
+    _release_bank_rows(db, [voucher.id])
     db.delete(voucher)
     if commit:
         db.commit()
+
+
+def _release_bank_rows(db: Session, voucher_ids: list[int]) -> None:
+    """释放以这些凭证为入账结果或复核候选的银行流水。
+
+    外键只会把 ``matched_voucher_id`` / ``review_voucher_id`` 置空，不会改
+    流水的 ``status``：原本的 ``POSTED`` 或 ``REVIEW`` 会留下来，界面于是
+    说这一行“已入账”或“待复核”，却再也找不到那张凭证，而且重算前不会
+    重新进入可制证队列。
+    """
+    ids = [int(v) for v in voucher_ids if v]
+    if not ids:
+        return
+    rows = db.scalars(
+        select(BankStatementRow).where(
+            or_(
+                BankStatementRow.matched_voucher_id.in_(ids),
+                BankStatementRow.review_voucher_id.in_(ids),
+            )
+        ).with_for_update()
+    ).all()
+    for row in rows:
+        if row.matched_voucher_id in ids:
+            row.matched_voucher_id = None
+            if row.status == STATUS_POSTED:
+                row.status = STATUS_OPEN
+        if row.review_voucher_id in ids:
+            row.review_voucher_id = None
+            if row.status == STATUS_REVIEW:
+                row.status = STATUS_OPEN
+        rejected = [int(v) for v in (row.rejected_voucher_ids or [])
+                    if int(v) not in ids]
+        if rejected != list(row.rejected_voucher_ids or []):
+            row.rejected_voucher_ids = rejected
+
+
+def _release_invalid_bank_links(db: Session, voucher: Voucher) -> None:
+    """编辑凭证后，解除已经不再覆盖它的银行流水关联。
+
+    只改摘要或日期时凭证仍能覆盖同一笔流水，关联应当保留；但只要金额、
+    方向或结算科目被改掉，流水继续显示“已入账”就会挡住它重新制证。
+    """
+    rows = db.scalars(
+        select(BankStatementRow).where(
+            or_(
+                BankStatementRow.matched_voucher_id == voucher.id,
+                BankStatementRow.review_voucher_id == voucher.id,
+            )
+        ).with_for_update()
+    ).all()
+    if not rows:
+        return
+    from app.bankstatement.service import _voucher_covers
+    from app.models import BankStatement
+
+    for row in rows:
+        statement = db.get(BankStatement, row.statement_id)
+        if statement is not None and _voucher_covers(
+                db, voucher.book_id, statement, row, voucher.id):
+            continue
+        if row.matched_voucher_id == voucher.id:
+            row.matched_voucher_id = None
+        if row.review_voucher_id == voucher.id:
+            row.review_voucher_id = None
+        if row.status in (STATUS_POSTED, STATUS_REVIEW):
+            row.status = STATUS_OPEN
+
+
+def _sync_bank_links_after_split(
+        db: Session, original: Voucher, created: Voucher) -> None:
+    """拆分凭证后，把仍指向原凭证的流水改挂到真正覆盖它的那一半。
+
+    拆分可能把银行结算分录移进新凭证：此时原凭证不再覆盖这一行，
+    继续指向原凭证会让界面拿一张不含这笔钱分录的凭证证明“已入账”。
+    如果新凭证覆盖它，就把引用改到新凭证；两半都不覆盖才释放回待制证。
+    """
+    rows = db.scalars(
+        select(BankStatementRow).where(
+            or_(
+                BankStatementRow.matched_voucher_id == original.id,
+                BankStatementRow.review_voucher_id == original.id,
+            )
+        ).with_for_update()
+    ).all()
+    if not rows:
+        return
+    from app.bankstatement.service import _voucher_covers
+    from app.models import BankStatement
+
+    for row in rows:
+        statement = db.get(BankStatement, row.statement_id)
+        if statement is not None and _voucher_covers(
+                db, original.book_id, statement, row, original.id):
+            continue
+        if statement is not None and _voucher_covers(
+                db, original.book_id, statement, row, created.id):
+            if row.matched_voucher_id == original.id:
+                row.matched_voucher_id = created.id
+            if row.review_voucher_id == original.id:
+                row.review_voucher_id = created.id
+            continue
+        if row.matched_voucher_id == original.id:
+            row.matched_voucher_id = None
+        if row.review_voucher_id == original.id:
+            row.review_voucher_id = None
+        if row.status in (STATUS_POSTED, STATUS_REVIEW):
+            row.status = STATUS_OPEN
 
 
 def _decorate_snapshot(snapshot: dict, subjects: dict[int, Subject]) -> dict:
@@ -1434,14 +1561,19 @@ def _legacy_counter(entries: list[Entry]) -> Counter:
     return Counter((e.subject_id, e.direction, money(e.amount)) for e in entries)
 
 
-def _reject_split(voucher: Voucher) -> None:
-    """两张与并发无关的硬闸：已记账、结转损益。
+def _reject_split(db: Session, voucher: Voucher) -> None:
+    """拆票当前的硬闸：已记账、结转损益、被发票记录引用。
 
     **结转损益为什么不能拆**：``periods._drop_carry_forward`` 在
     「重新结转损益」时按 ``source == "CARRY_FORWARD"`` **加签名**删本期
     结转凭证。拆一张出来，那张新凭证的 source 仍是 CARRY_FORWARD、
     签名却对不上了 —— 重新结转时它既不会被删、也就不再是系统凭证，
     账上会留一张半结转的孤儿。
+
+    **发票生成的凭证为什么不能拆**：``invoice_record.voucher_id`` 只能指向
+    一张凭证，记录里又没有保存“哪几条分录属于哪张发票”。拆成两张后无论
+    留在原票还是改挂新票，都会有一部分发票正文落在另一张无关联的凭证上；
+    之后删除原票释放发票时，就可能把这部分重新生成一遍。
     """
     if voucher.status == "POSTED":
         raise ValueError(
@@ -1450,6 +1582,15 @@ def _reject_split(voucher: Voucher) -> None:
     if voucher.source == "CARRY_FORWARD":
         raise ValueError(
             "结转损益凭证由系统生成，不能拆分。请先到「期末结账」重新结转损益。")
+    invoice_id = db.scalar(
+        select(InvoiceRecord.id)
+        .where(InvoiceRecord.voucher_id == voucher.id)
+        .limit(1)
+    )
+    if invoice_id is not None:
+        raise ValueError(
+            f"凭证 {voucher.voucher_no} 已关联发票，拆分后发票无法继续对应"
+            "整张凭证。请先撤销发票生成，或改为手工录入两张凭证。")
 
 
 def split_preview(db: Session, voucher: Voucher) -> dict:
@@ -1462,6 +1603,7 @@ def split_preview(db: Session, voucher: Voucher) -> dict:
     一次返回全部候选，而不是让页面为每个边界发一次请求 ——
     候选数 = 分录数 - 1，一张几十行的凭证就是几十个请求。
     """
+    _reject_split(db, voucher)
     entries = _split_entries(voucher)
     candidates = []
     for k in range(1, len(entries)):
@@ -1498,7 +1640,7 @@ def split_voucher(db: Session, voucher: Voucher, user: SysUser,
     后面同期的号整体顺延 +1。
     """
     # ---- 闸门 0：与并发无关的那两条（先挡掉，省一次锁）
-    _reject_split(voucher)
+    _reject_split(db, voucher)
 
     period = db.get(Period, voucher.period_id)
     if period is None:
@@ -1524,7 +1666,7 @@ def split_voucher(db: Session, voucher: Voucher, user: SysUser,
     db.expire(voucher, ["entries"])
 
     # ---- 闸门 1：以锁后重读的状态为准
-    _reject_split(voucher)
+    _reject_split(db, voucher)
     if period.locked:
         raise ValueError(f"{period.code} 已结账，不能拆分凭证")
 
@@ -1593,6 +1735,11 @@ def split_voucher(db: Session, voucher: Voucher, user: SysUser,
     # 后半段的行从关系里摘掉 → delete-orphan 级联删行。
     for e in second:
         voucher.entries.remove(e)
+    # 拆票只改分录关系时，原凭证行本身没有净变化，SQLAlchemy 不会发出
+    # UPDATE，乐观锁令牌 ``updated_at`` 也就不会前进。拆前打开页面的
+    # 客户端因此仍能拿旧令牌写回整套分录，把已拆出的后半段又留一份在
+    # 原票里。这里显式推进原票版本，再由库层触发器写入新的时间。
+    voucher.updated_at = datetime.now(timezone.utc)
     db.flush()
 
     # ---- 新凭证：往后拿那个号；日期与摘要沿用；**附单据数留在原凭证**（不重复计数）。
@@ -1614,6 +1761,8 @@ def split_voucher(db: Session, voucher: Voucher, user: SysUser,
         row = _entry_payload(e)
         payload.append(dict(row, line_no=i))
         db.add(Entry(voucher_id=created.id, line_no=i, **row))
+    db.flush()
+    _sync_bank_links_after_split(db, voucher, created)
     db.flush()
 
     # ---- 审计三条：拆了什么、拆出来的是什么、谁让了位。
@@ -1702,9 +1851,14 @@ def _missing_error(missing: list[int]) -> ValueError:
         + ("…" if len(missing) > 10 else ""))
 
 
-def _lock_status_targets(db: Session, book_id: int, voucher_ids: list[int]
-                         ) -> tuple[list[Period], list[Voucher]]:
-    """记账/反记账前按全项目统一的锁序锁住对象：**期间 ord → 凭证 id**。
+def _lock_write_targets(
+    db: Session,
+    book_id: int,
+    voucher_ids: list[int],
+    *,
+    operation: str,
+) -> tuple[list[Period], list[Voucher]]:
+    """写凭证前按全项目统一的锁序锁住对象：**期间 ord → 凭证 id**。
 
     锁期间而不是只锁凭证：结账/整理也先锁期间，而 ``fn_entry_lock_guard``
     对期间取 FOR SHARE —— 两把锁互斥，于是「记账」与「结账/整理」被串行化。
@@ -1712,9 +1866,13 @@ def _lock_status_targets(db: Session, book_id: int, voucher_ids: list[int]
     identity map，别人刚提交的 POSTED / locked 才看得见），**返回刷新后的
     这一份** —— 调用方若还用锁之前的旧对象，等于没加锁。
 
-    顺带承担 ``_resolve_vouchers`` 的归属校验：整批里有一个越界就全拒。
+    顺带承担归属校验：整批里有一个不存在或属于别的账套就全拒。锁完后的凭证
+    与分录都用 ``populate_existing`` 刷新，调用方不能继续拿会话里的旧状态
+    做判断。
     """
     wanted = sorted(set(voucher_ids))
+    if not wanted:
+        return [], []
     period_ids = sorted(set(db.scalars(
         select(Voucher.period_id)
         .where(Voucher.id.in_(wanted), Voucher.book_id == book_id)
@@ -1748,7 +1906,60 @@ def _lock_status_targets(db: Session, book_id: int, voucher_ids: list[int]
         .order_by(Voucher.id)
         .execution_options(populate_existing=True)
     ).all())
+    locked_period_ids = {p.id for p in periods}
+    actual_period_ids = {v.period_id for v in vouchers}
+    if not actual_period_ids.issubset(locked_period_ids):
+        raise ValueError(
+            f"凭证所属期间刚刚发生变化，本次{operation}未执行；请刷新后重试"
+        )
     return periods, vouchers
+
+
+def _lock_status_targets(db: Session, book_id: int, voucher_ids: list[int]
+                         ) -> tuple[list[Period], list[Voucher]]:
+    """记账/反记账的加锁入口；锁序与删除共用同一份实现。"""
+    return _lock_write_targets(
+        db, book_id, voucher_ids, operation="记账/反记账",
+    )
+
+
+def delete_vouchers(
+    db: Session,
+    book_id: int,
+    voucher_ids: list[int],
+    user: SysUser,
+    *,
+    commit: bool = True,
+) -> int:
+    """原子删除一批凭证，并在同一把锁内完成全部删除前校验。
+
+    删除是否会造成「整理补不上的断号」取决于同期间**其他凭证最新的记账状态**。
+    在锁外预检、逐张删除会与并发记账交错：预检时后方凭证仍未记账，删除本来
+    可以整理；随后并发记账提交，再删掉中间凭证就留下被已记账凭证撑住的死洞。
+
+    因此先按项目统一的「期间 ord → 凭证 id」顺序加锁并刷新，再检查已记账状态
+    和断号影响；校验与删除之间没有其他写路径能改这些期间。调用方负责在异常时
+    回滚会话；``commit=True`` 时由本函数提交整批。
+    """
+    lock_batches_for_vouchers(db, voucher_ids)
+    _periods, vouchers = _lock_write_targets(
+        db, book_id, voucher_ids, operation="删除",
+    )
+    posted = [v.voucher_no for v in vouchers if v.status == "POSTED"]
+    if posted:
+        raise ValueError(
+            "已记账的凭证不能删除，请到「期末结账」反结账后再删："
+            + "、".join(posted[:10])
+            + ("…" if len(posted) > 10 else "")
+        )
+    reason = svc_organize.delete_blocked_reason(db, book_id, vouchers)
+    if reason:
+        raise ValueError(reason)
+    for voucher in vouchers:
+        delete_voucher(db, voucher, user, commit=False)
+    if commit:
+        db.commit()
+    return len(vouchers)
 
 
 def _post_blocker(db: Session, book_id: int, vouchers: list[Voucher],

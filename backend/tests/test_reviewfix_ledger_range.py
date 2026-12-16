@@ -160,3 +160,28 @@ def test_区间内没有科目表的空年度不误伤(db, book, make_voucher):
     eng = LedgerEngine.for_ledger(db, book.id)
     merged = eng.merge_by_code(subjects, last.ord, first.ord)
     assert merged, "空年度不该让正常的区间查询报错"
+
+
+def test_同编码跨年换了余额方向时拒绝合并(db, book):
+    from app.ledger.engine import LedgerEngine
+    from app.ledger.queries import subject_tree
+    from app.models import Subject
+
+    _open_years(db, book, [2027])
+    changed = db.scalar(
+        select(Subject).where(
+            Subject.book_id == book.id,
+            Subject.year == 2027,
+            Subject.code == "1002",
+        )
+    )
+    changed.direction = "CREDIT"
+    db.commit()
+
+    subjects = subject_tree(db, book.id, 2026) + subject_tree(db, book.id, 2027)
+    with pytest.raises(ValueError, match="编码已经换了会计含义"):
+        LedgerEngine.for_ledger(db, book.id).merge_by_code(
+            subjects,
+            _period(db, book, 2027, 12).ord,
+            _period(db, book, 2026, 1).ord,
+        )

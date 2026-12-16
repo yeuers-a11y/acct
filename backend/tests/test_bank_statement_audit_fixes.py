@@ -445,6 +445,50 @@ def test_F35_并发撞唯一约束给人话且不留孤儿原件(db, book, admin
     assert after == before, "回滚后磁盘上留下了没人引用的孤儿原件"
 
 
+def test_唯一约束兜底命中已有对账单时仍须并入新流水和原件(
+    db, book, admin_user, store, monkeypatch,
+):
+    cash = _add_cash(db, book)
+    first = _upload(db, book, admin_user, cash)
+    db.commit()
+
+    data = (FIXTURES / "cmb_csv.xlsx").read_bytes()
+    marker = "交易日期,交易时间,收入,支出,余额,交易类型,交易备注".encode()
+    changed = data.replace(
+        marker,
+        marker + "\r\n20260920,09:00:00,500.00,,37000000.00,汇入汇款,新增一笔".encode(),
+    )
+
+    original = service._existing_statement
+    calls = 0
+
+    def miss_first(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return None if calls == 1 else original(*args, **kwargs)
+
+    monkeypatch.setattr(service, "_existing_statement", miss_first)
+    uploaded = service.upload_statement(
+        db, book.id, admin_user, "招商9月-并发补传.xlsx", changed, cash.id)
+    db.commit()
+    db.expire_all()
+
+    assert uploaded["id"] == first["id"]
+    assert uploaded["rows_received"] == 6
+    assert uploaded["duplicates_ignored"] == 5
+    assert uploaded["row_count"] == 6
+    rows = db.scalars(select(BankStatementRow).where(
+        BankStatementRow.statement_id == first["id"])).all()
+    assert len(rows) == 6
+
+    from app.models import BankStatementSource
+    sources = db.scalars(select(BankStatementSource).where(
+        BankStatementSource.statement_id == first["id"]).order_by(
+        BankStatementSource.id)).all()
+    assert [source.filename for source in sources][-1] == "招商9月-并发补传.xlsx"
+    assert (pathlib.Path(store) / sources[-1].file_path).exists()
+
+
 def test_F37_跨年对账单按科目编码取另一年度余额(db, book, admin_user,
                                           make_voucher):
     from app.accounting.periods import ensure_periods

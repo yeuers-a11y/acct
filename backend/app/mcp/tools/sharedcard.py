@@ -116,19 +116,27 @@ def _write_ctx(tc):
     user_id = int(tc.principal.user_id)
     tc.release_db()
     db = SessionLocal()
+    ctx = None
     try:
         _apply_statement_timeout(db)
         user = db.get(SysUser, user_id)
         if user is None:
             raise McpNotFoundError("当前账号不存在")
         require_sharedcard_access(db, user)
-        yield Ctx(db, user, autocommit=False)
-        db.commit()
+        ctx = Ctx(db, user, autocommit=False)
+        yield ctx
+        ctx.commit()
     except HTTPException as exc:
-        db.rollback()
+        if ctx is None:
+            db.rollback()
+        else:
+            ctx.rollback()
         raise _host_error(exc) from exc
     except Exception:
-        db.rollback()
+        if ctx is None:
+            db.rollback()
+        else:
+            ctx.rollback()
         raise
     finally:
         db.close()
@@ -323,7 +331,7 @@ def _cents(value) -> Optional[str]:
 
 
 def _money(value) -> Optional[str]:
-    """金额统一成两位小数的字符串（显式 BANKER 舍入）；空值仍是空值。"""
+    """金额统一成两位小数的字符串（显式 HALF_UP 舍入）；空值仍是空值。"""
     if value is None or value == "":
         return None
     try:

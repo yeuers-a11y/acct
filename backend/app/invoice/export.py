@@ -36,6 +36,7 @@ from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
+from app.core.business_time import business_now
 from app.core.text_clean import filename_part
 from app.invoice import duplicates, service
 from app.printing.excel import (MAX_EXPORT_ROWS, ExportTooLarge, _num, _text,
@@ -241,7 +242,7 @@ def _fill_sheet(ws, book, batch, rows: list[dict[str, Any]]) -> None:
         f"异常 {counts['异常']} 张",
         f"可能重复记账 {counts['可能重复记账']} 张",
         f"已忽略 {counts['已忽略']} 张",
-        f"导出于 {datetime.now().strftime('%Y-%m-%d %H:%M')}",
+        f"导出于 {business_now().strftime('%Y-%m-%d %H:%M')}",
     ])
     book_name = filename_part(getattr(book, "name", "") or "")
     if book_name:

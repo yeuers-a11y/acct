@@ -5,11 +5,11 @@ MCP 受控写入必须调用**同一套**校验（父级、末级、余额、引
 这里，API 只剩薄包装。本模块不 import ``app.api``，依赖方向仍是
 ``api → accounting → ledger → models``。
 
-**编码守卫（第二阶段，用户 2026-11-14 确认）：** 改编码只在
-「本科目年度整棵子树有已记账余额（含期初）」或「本年存在 POSTED 凭证」
-时禁止。未记账的非零发生额不再单独构成禁令；它仍然是真实引用，所以
-**删除**科目时照样挡住。数据库 ``fn_subject_guard`` 与这里的
-:func:`subject_facts` 同口径。
+**编码守卫：** 余额、期初与 POSTED 凭证由数据库 ``fn_subject_guard``
+守住；应用层还检查下级、跨年同码以及所有把编码本身当身份的配置
+（年结科目、税务映射、流水规则、共享卡和报表公式）。凭证仍按
+``subject.id`` 引用，因此未记账凭证不单独锁编码。两边汇总后的权威
+结论统一由 :func:`subject_facts` 给出。
 """
 from __future__ import annotations
 
@@ -21,10 +21,12 @@ from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session
 
 from app.accounting.audit_helper import log
+from app.accounting.subject_code_locks import lock_subject_code_configuration
 from app.ledger.engine import LedgerEngine
 from app.models import (
     BankStatement, BankStatementRowSubject, BankStatementRule, Book, BookYear,
-    Entry, InvoiceConfig, InvoiceRule, Period, PeriodOpening, Subject, Voucher,
+    Entry, InvoiceConfig, InvoiceRule, Period, PeriodOpening, ReportCell,
+    ReportTemplate, SharedCardMember, Subject, TaxdeclAccountSetting, Voucher,
 )
 
 _CATEGORY_LABELS = {
@@ -35,7 +37,7 @@ _CATEGORY_LABELS = {
     "PROFIT": "损益类",
 }
 
-#: 改编码禁令的统一文案。API 与 MCP 预览都从这里取，避免两处措辞漂移。
+#: 余额与已记账判据的统一文案。API 与 MCP 预览都从这里取，避免两处措辞漂移。
 CODE_LOCKED_HINT = "本年度已有余额或已记账凭证，不能修改编码"
 
 
@@ -514,6 +516,8 @@ def subject_facts(db: Session, subject: Subject) -> dict:
             "has_nonzero_opening": False,
             "has_posted_entries": False,
             "can_change_code": True,
+            "code_blockers": [],
+            "code_lock_reasons": [],
             "code_locked_hint": CODE_LOCKED_HINT,
             "delete_blockers": [],
             "can_delete": False,
@@ -535,6 +539,11 @@ def subject_facts(db: Session, subject: Subject) -> dict:
     ) is not None
     has_balance = bool(nonzero_ids)
     delete_blockers = subject_delete_blockers(db, subject)
+    code_blockers = subject_code_reference_blockers(db, subject)
+    code_lock_reasons = []
+    if has_balance or has_posted or has_nonzero_opening:
+        code_lock_reasons.append(CODE_LOCKED_HINT)
+    code_lock_reasons.extend(code_blockers)
     return {
         "snapshot": subject_snapshot(subject),
         "scope_subject_ids": sorted(scope_ids),
@@ -546,11 +555,104 @@ def subject_facts(db: Session, subject: Subject) -> dict:
         # 编码守卫还要带上「非零期初」：没有 POSTED 时余额就等于期初，
         # 但极端历史数据里多条期初可能互相抵消；DB 触发器按存在性判，
         # 应用层跟着一起严，两层才不会给出相反结论。
-        "can_change_code": not (has_balance or has_posted or has_nonzero_opening),
+        "can_change_code": not code_lock_reasons,
+        "code_blockers": code_blockers,
+        "code_lock_reasons": code_lock_reasons,
         "code_locked_hint": CODE_LOCKED_HINT,
         "delete_blockers": delete_blockers,
         "can_delete": not delete_blockers,
     }
+
+
+def subject_code_reference_blockers(db: Session, subject: Subject) -> list[str]:
+    """改码前要保住的按编码引用。
+
+    凭证、分录、期初等按 ``subject.id`` 保存，改码后自然跟随。这里只列
+    「把编码本身当成身份」的配置：它们不会随 ``Subject.code`` 改变，放行
+    改码就会在年结、税务比对、报表公式或跨年流水线上留下旧码。
+
+    历史结果与快照（已出报表、流水上传时的账户码、共享卡分配记录）不在此列：
+    它们记录的是当时事实，不应被一次改码改写。
+    """
+    from app.reports.formula import FormulaError, subject_codes
+
+    code = subject.code
+    blockers: list[str] = []
+
+    child_count = db.scalar(
+        select(func.count()).select_from(Subject).where(
+            Subject.parent_id == subject.id)
+    ) or 0
+    if child_count:
+        blockers.append(f"{child_count} 个下级科目")
+
+    peer_count = db.scalar(
+        select(func.count()).select_from(Subject).where(
+            Subject.book_id == subject.book_id,
+            Subject.code == code,
+            Subject.year != subject.year,
+        )
+    ) or 0
+    if peer_count:
+        blockers.append(f"{peer_count} 个其他年度的同编码科目")
+
+    year_row = db.scalar(select(BookYear).where(
+        BookYear.book_id == subject.book_id,
+        BookYear.year == subject.year,
+    ))
+    if year_row is not None:
+        if (year_row.profit_subject_code or "").strip() == code:
+            blockers.append("本年利润科目设置")
+        if (year_row.retained_subject_code or "").strip() == code:
+            blockers.append("未分配利润科目设置")
+
+    tax_count = db.scalar(
+        select(func.count()).select_from(TaxdeclAccountSetting).where(
+            TaxdeclAccountSetting.book_id == subject.book_id,
+            TaxdeclAccountSetting.subject_code == code,
+            TaxdeclAccountSetting.year.in_((0, subject.year)),
+        )
+    ) or 0
+    if tax_count:
+        blockers.append(f"{tax_count} 项税务比对科目设置")
+
+    bank_rule_count = db.scalar(
+        select(func.count()).select_from(BankStatementRule).where(
+            BankStatementRule.book_id == subject.book_id,
+            BankStatementRule.account_subject_code == code,
+        )
+    ) or 0
+    if bank_rule_count:
+        blockers.append(f"{bank_rule_count} 条流水科目规则")
+
+    member_count = db.scalar(
+        select(func.count()).select_from(SharedCardMember).where(
+            SharedCardMember.book_id == subject.book_id,
+            or_(SharedCardMember.subject_code == code,
+                SharedCardMember.counterparty_code == code),
+        )
+    ) or 0
+    if member_count:
+        blockers.append(f"{member_count} 条共享卡科目配置")
+
+    report_cells = db.scalars(
+        select(ReportCell.formula)
+        .join(ReportTemplate, ReportTemplate.id == ReportCell.template_id)
+        .where(or_(ReportTemplate.book_id.is_(None),
+                   ReportTemplate.book_id == subject.book_id))
+    ).all()
+    report_count = 0
+    for src in report_cells:
+        try:
+            hit = code in subject_codes(src)
+        except FormulaError:
+            hit = code in (src or "")
+        if hit:
+            report_count += 1
+    if report_count:
+        blockers.append(f"{report_count} 个报表公式")
+
+    return blockers
 
 
 def subject_delete_blockers(db: Session, subject: Subject) -> list[str]:
@@ -646,6 +748,8 @@ def update_subject(
     commit: bool = True,
 ) -> Subject:
     """修改科目。编码、类别/方向、父级的业务禁令与 Web 老行为一致。"""
+    if "code" in (changes or {}):
+        lock_subject_code_configuration(db, int(book.id))
     s = db.get(Subject, subject_id)
     if s is None or s.book_id != book.id:
         raise SubjectWriteError("科目不存在", 404)
@@ -679,15 +783,31 @@ def update_subject(
         _reject_carry_forward(s.code, s.name, new_category)
 
     if "code" in changed:
-        # 判据是**整棵子树**、**本科目所属年度**：有余额（含期初、已记账口径）
-        # 或存在 POSTED 凭证就禁止。未记账发生额不单独构成禁令。
-        # 与 fn_subject_guard 同源，统一从 subject_facts 取结论。
-        if not subject_facts(db, s)["can_change_code"]:
-            raise SubjectWriteError(f"科目 {s.code} {CODE_LOCKED_HINT}")
+        # 余额与 POSTED 判据由数据库触发器同库守住；按编码保存的配置只在
+        # 服务层能识别，统一由 subject_facts 汇总，API 与 MCP 不能各判一套。
+        facts = subject_facts(db, s)
+        if not facts["can_change_code"]:
+            raise SubjectWriteError(
+                f"科目 {s.code} 不能修改编码：" +
+                "；".join(facts["code_lock_reasons"]))
 
-    used = db.scalar(select(Entry.id).where(Entry.subject_id == subject_id).limit(1)) is not None
-    if used and any(field in changed for field in ("direction", "category")):
-        raise SubjectWriteError("科目已被凭证使用，不能修改类别 / 余额方向")
+    if any(field in changed for field in ("direction", "category")):
+        scope_ids = subject_scope_ids(db, subject_id)
+        used = db.scalar(
+            select(Entry.id).where(Entry.subject_id.in_(scope_ids)).limit(1)
+        ) is not None
+        has_opening = db.scalar(
+            select(PeriodOpening.id)
+            .where(
+                PeriodOpening.subject_id.in_(scope_ids),
+                PeriodOpening.amount != 0,
+            )
+            .limit(1)
+        ) is not None
+        if used or has_opening:
+            raise SubjectWriteError(
+                "科目或其下级已被凭证使用、已有非零期初，不能修改类别 / 余额方向"
+            )
 
     if "code" in changed:
         duplicate = db.scalar(select(Subject.id).where(

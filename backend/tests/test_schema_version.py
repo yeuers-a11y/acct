@@ -521,12 +521,14 @@ def test_会计护栏触发器确实装上了(db):
         # 借贷平衡（延迟到提交时校验）
         "trg_entry_balance", "trg_voucher_balance",
         # 结账禁写：三处守卫必须齐全，缺一处就多一条绕过路径（P1-2）
-        "trg_entry_lock_guard", "trg_voucher_guard", "trg_voucher_delete_guard",
+        "trg_entry_lock_guard", "trg_entry_lock_guard_move",
+        "trg_voucher_guard", "trg_voucher_delete_guard",
         # 凭证状态与分录冗余列：两个方向都要有（P2-05）
         "trg_posted_voucher_guard", "trg_entry_sync", "trg_voucher_resync",
         # 科目：编码/类别不可变、is_leaf 自洽（被改行两个方向 + 父节点侧延迟校验，P2-04）
         "trg_subject_guard", "trg_subject_leaf_guard",
         "trg_subject_leaf_parent_guard",
+        "trg_subject_cycle_guard",
         # 科目完整路径冗余列（迁移 0072）：本行改名/换父级时重算自身，
         # 父级改名时级联刷新整棵子树 —— 两个方向缺一个 full_path 就会悄悄过期
         "trg_subject_full_path_sync", "trg_subject_full_path_cascade",
@@ -541,6 +543,29 @@ def test_会计护栏触发器确实装上了(db):
         # 年度一致性：科目、分录、期初必须在同一个年度（迁移 0033）
         "trg_entry_subject_year_guard", "trg_opening_subject_year_guard",
         "trg_subject_parent_year_guard",
+            # 账套一致性：期初科目必须与期初行属于同一账套（迁移 0080）
+            "trg_period_opening_book_guard",
+            # 附属表引用的科目、凭证、发票、期间必须与记录属于同一账套（迁移 0086）
+            "trg_bank_statement_account_subject_id_book",
+            "trg_bank_statement_row_statement_id_book",
+            "trg_bank_statement_row_matched_voucher_id_book",
+            "trg_bank_statement_row_review_voucher_id_book",
+            "trg_bank_statement_row_matched_invoice_record_id_book",
+                "trg_bank_statement_source_statement_book",
+            "trg_bank_statement_rule_subject_id_book",
+            "trg_invoice_config_output_tax_subject_id_book",
+            "trg_invoice_config_input_credit_subject_id_book",
+            "trg_invoice_config_output_debit_subject_id_book",
+            "trg_invoice_config_input_fallback_subject_id_book",
+            "trg_invoice_config_output_fallback_subject_id_book",
+            "trg_invoice_record_batch_id_book",
+            "trg_invoice_record_voucher_id_book",
+            "trg_invoice_rule_subject_id_book",
+            "trg_mcp_proposal_period_id_book",
+            "trg_report_result_period_id_book",
+            "trg_report_result_template_id_book",
+            "trg_voucher_idempotency_voucher_id_book",
+            "trg_bank_row_subject_book",
     }
     # 数据版本号（迁移 0015 + 0051）：subject / period 是**整本**级的，三个一组
     # （增/改/删）；voucher / entry / period_opening 是**按期**级的 —— 改要拆

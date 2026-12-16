@@ -14,8 +14,10 @@ import pathlib
 
 import pytest
 from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 
 from app.bankstatement import service
+from app.bankstatement import storage as statement_storage
 from app.core.config import settings
 from app.models import BankStatement, BankStatementRow, Subject
 
@@ -144,6 +146,33 @@ def test_重复上传只忽略重复流水(client, auth, book, cash, store):
 def test_只读账号不能上传(client, db, book, cash, store, plain_auth):
     r = _upload(client, plain_auth, book, cash)
     assert r.status_code == 403, r.text
+
+
+def test_删除对账单提交失败时保留原件(
+        client, auth, db, book, cash, store, monkeypatch):
+    created = _upload(client, auth, book, cash).json()
+    statement_id = created["id"]
+    file_path = db.get(BankStatement, statement_id).file_path
+    original = store / file_path
+    deleted = []
+    monkeypatch.setattr(statement_storage, "delete", deleted.append)
+
+    from sqlalchemy.orm import Session
+
+    def fail_commit(session):
+        raise SQLAlchemyError("forced commit failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Session, "commit", fail_commit)
+        response = client.delete(
+            f"/api/books/{book.id}/bank-statements/{statement_id}",
+            headers=auth)
+
+    assert response.status_code == 500
+    assert deleted == []
+    assert original.exists()
+    db.expire_all()
+    assert db.get(BankStatement, statement_id) is not None
 
 
 # ---------------------------------------------------------------------- 明细

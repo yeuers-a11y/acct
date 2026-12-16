@@ -230,6 +230,8 @@ class Period(Base, TimestampMixin):
         # 也就无从被库层钉住。ord 本来就由 (year - start_year) * 12 + month
         # 唯一决定，加约束不会与存量数据冲突。
         UniqueConstraint("book_id", "ord", name="uq_period_book_ord"),
+        # 复合外键的目标：引用期间的账套行必须同时带上所属账套。
+        UniqueConstraint("book_id", "id", name="uq_period_book_id"),
         # **每个会计期间必须挂在一个已登记的年度账套上**（迁移 0032）。
         #
         # 这条组合外键把「期间属于哪个账套的哪一年」与「年度账套登记的是
@@ -296,11 +298,16 @@ class PeriodOpening(Base, TimestampMixin):
         # 期初汇总查询（ledger/engine._roll_up_openings：WHERE book_id = ?）
         # 原来**一个 book_id 索引都没有**，PG 只能扫全表再过滤。实测：见 0006。
         Index("ix_period_opening_book", "book_id", "period_id"),
+        ForeignKeyConstraint(
+            ["book_id", "period_id"], ["period.book_id", "period.id"],
+            name="fk_period_opening_book_period_scope", ondelete="CASCADE",
+            deferrable=True, initially="DEFERRED",
+        ),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     book_id: Mapped[int] = mapped_column(ForeignKey("book.id", ondelete="CASCADE"), nullable=False)
-    period_id: Mapped[int] = mapped_column(ForeignKey("period.id", ondelete="CASCADE"), nullable=False)
+    period_id: Mapped[int] = mapped_column(nullable=False)
     # **RESTRICT，不是 CASCADE**（审计 P1-05 / P1-10）。
     #
     # 这条外键上分歧过：库里是 RESTRICT（db_init.sql 的 DO 块 + 0003 都写死
@@ -314,7 +321,12 @@ class PeriodOpening(Base, TimestampMixin):
     # 模型侧必须和库一致，否则 autogenerate 就是一台「把护栏改回缺陷」的机器。
     # 防回归不靠自觉：tests/test_migration_guardrails.py 里有一条
     # compare_metadata 用例，断言模型与库的外键集合零差异。
-    subject_id: Mapped[int] = mapped_column(ForeignKey("subject.id", ondelete="RESTRICT"), nullable=False)
+    subject_id: Mapped[int] = mapped_column(
+        ForeignKey(
+            "subject.id", ondelete="RESTRICT", name="fk_period_opening_subject"
+        ),
+        nullable=False,
+    )
     amount: Mapped[Decimal] = mapped_column(Numeric(20, 2), default=Decimal("0"), nullable=False)
 
 

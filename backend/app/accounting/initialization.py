@@ -359,39 +359,54 @@ def blocked_reason(book_year: BookYear) -> Optional[str]:
     )
 
 
-def mark_subjects_ready(db: Session, book_year: BookYear, source: str) -> bool:
+def mark_subjects_ready(db: Session, book_year: BookYear, source: str, *,
+                        refresh_source: bool = False) -> bool:
     """记下「第 1 步已完成」。返回状态是否**这次**才发生变化。
+
+    ``refresh_source`` 只给真正写入科目表的外部导入使用：完成时间仍保留
+    首次落地的那一刻，来源则改成当前实际来源，避免先确认标准表、后来
+    导入外部表之后界面仍声称在用标准表。
 
     幂等是有意义的：用户可能反复点「沿用标准科目表」，
     每次都重写时间戳的话，审计日志里就会留下一串看不出差别的记录，
     「这一步是什么时候完成的」也就没了。所以只在第一次落地时写时间戳。
     """
-    if book_year.init_subjects_at is not None:
-        return False
-    now = datetime.now(timezone.utc)
-    book_year.init_subjects_at = now
-    book_year.init_subjects_source = source
-    db.flush()
-    return True
+    if book_year.init_subjects_at is None:
+        book_year.init_subjects_at = datetime.now(timezone.utc)
+        book_year.init_subjects_source = source
+        db.flush()
+        return True
+    if refresh_source and book_year.init_subjects_source != source:
+        book_year.init_subjects_source = source
+        db.flush()
+    return False
 
 
 def mark_openings_ready(db: Session, book_year: BookYear,
-                        source: str = OPENINGS_SOURCE_IMPORT) -> bool:
+                        source: str = OPENINGS_SOURCE_IMPORT, *,
+                        refresh_source: bool = False) -> bool:
     """第 2 步完成时记下时间与来源。返回状态是否**这次**才发生变化。
 
     ``source`` 两种：``IMPORT``（真的写进了期初余额）与 ``NONE``（本期本来就没有）。
     只记时间不记来源的话，这两种在库里长得一模一样 —— 而事后要查的恰恰
     是「当时账上到底有没有数」。
 
+    ``refresh_source`` 只给真正写入期初的操作使用：完成时间保留首次落地
+    的那一刻，来源改成当前实际来源，避免先声明「无期初」、后来导入期初
+    之后界面仍显示「本期无期初余额」。
+
     口径是**存进库了**，不是「页面上填了数」—— 预览里读进来一堆数、
     用户看一眼没保存就走了，账上并没有期初，那初始化就还没做完。
     """
-    if book_year.init_openings_at is not None:
-        return False
-    book_year.init_openings_at = datetime.now(timezone.utc)
-    book_year.init_openings_source = source
-    db.flush()
-    return True
+    if book_year.init_openings_at is None:
+        book_year.init_openings_at = datetime.now(timezone.utc)
+        book_year.init_openings_source = source
+        db.flush()
+        return True
+    if refresh_source and book_year.init_openings_source != source:
+        book_year.init_openings_source = source
+        db.flush()
+    return False
 
 
 __all__ = [

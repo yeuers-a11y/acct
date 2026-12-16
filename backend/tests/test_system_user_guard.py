@@ -272,6 +272,24 @@ def test_删普通账号不影响管理员数(client, db, auth, 只有这一个�
     assert _admin_count(db) == before
 
 
+def test_名下有共享卡的账号不能直接删(client, db, auth, plain_user):
+    """删号不能顺手让共享卡失去唯一能改它的归属人。"""
+    from app.models.sharedcard import SharedCardCard
+
+    card = SharedCardCard(name="离职人员留下的共享卡", owner_user_id=plain_user.id)
+    db.add(card)
+    db.commit()
+    db.refresh(card)
+
+    r = client.delete(f"/api/system/users/{plain_user.id}", headers=auth)
+
+    assert r.status_code == 409, r.text
+    assert card.name in r.json()["detail"], r.text
+    db.expire_all()
+    assert db.get(SysUser, plain_user.id) is not None
+    assert db.get(SharedCardCard, card.id) is not None
+
+
 def test_停用普通账号不受这个守卫管(client, db, auth, plain_user):
     """守卫只看管理员 —— 普通账号停用是日常操作，不能被卡住。"""
     r = client.patch(f"/api/system/users/{plain_user.id}", headers=auth,

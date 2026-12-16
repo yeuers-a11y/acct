@@ -160,7 +160,9 @@ def _codes_with_descendants(
 
 
 def _money_view(value: Decimal, numeric: bool):
-    return float(value) if numeric else money_str(value)
+    # 金额协议只有一种：两位小数的字符串。``numeric`` 是旧调用形状留下的参数，
+    # 不再允许把金额换成 JSON 数字，否则同样一笔数会随入口不同而改变精度类型。
+    return money_str(value)
 
 
 def _filtered_totals(rows: list[dict], numeric: bool) -> dict:

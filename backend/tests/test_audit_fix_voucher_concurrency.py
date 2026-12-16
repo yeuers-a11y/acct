@@ -291,14 +291,16 @@ def test_结转凭证的分录仍然可以整张重做(db, book, subjects, make_
     """护栏不许**削弱**已有的例外：结转凭证由系统生成，
     「重新结转损益」要能把它整张删掉重做（``periods._drop_carry_forward``）。
 
-    删的是**整张凭证的分录**（借贷两边一起删）—— 删一半会让凭证不平，
-    那道延迟平衡触发器会挡下来（那是另一条护栏，与本条无关）。
+    重做时删的是**整张凭证**，分录随凭证级联删除，不能留下一个仍标为已记账
+    却没有分录的空壳。系统在提交前删掉凭证本身，因此不受“已记账必须非空”限制。
     """
     v = make_voucher(date(2026, 1, 5),
                      dr=[("1001", 100, "x")], cr=[("5001", 100, "x")],
                      posted=True, source="CARRY_FORWARD")
-    # 删得掉（系统重做结转凭证时走的就是这条路）
-    db.execute(text("DELETE FROM entry WHERE voucher_id = :v"), {"v": v.id})
+    # 整张删掉，分录随外键级联处理。
+    db.execute(text("DELETE FROM voucher WHERE id = :v"), {"v": v.id})
     db.commit()
+    assert db.scalar(
+        select(func.count()).select_from(Voucher).where(Voucher.id == v.id)) == 0
     assert db.scalar(
         select(func.count()).select_from(Entry).where(Entry.voucher_id == v.id)) == 0

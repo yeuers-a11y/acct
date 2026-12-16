@@ -38,7 +38,7 @@ def test_money_preserves_18_digit_precision():
 def test_money_keeps_null_and_quantizes_two_decimals():
     assert _money(None) is None, "总账的空金额仍是 null，不能写成 0.00"
     assert _money(Decimal("100")) == "100.00"
-    assert _money(Decimal("0.005")) == "0.00"     # HALF_EVEN，与报表口径一致
+    assert _money(Decimal("0.005")) == "0.01"     # HALF_UP，与报表口径一致
 
 
 def test_money_row_only_converts_the_named_fields():

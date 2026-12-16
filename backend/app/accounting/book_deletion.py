@@ -80,15 +80,19 @@ INSERT 时会撞外键（账套已经不存在了）。
 """
 from __future__ import annotations
 
+import logging
 from typing import Iterable, Optional
 
 from sqlalchemy import bindparam, delete, func, select, text, update
 from sqlalchemy.orm import Session
 
 from app.accounting.audit_helper import log
-from app.models import (BankStatement, BankStatementRule, Book, Entry, InvoiceConfig,
-                        InvoiceRule, Period, PeriodOpening, ReportResult, Subject,
-                        UserBook, Voucher)
+from app.models import (BankStatement, BankStatementRule, BankStatementSource,
+                        Book, Entry, InvoiceBatch,
+                        InvoiceConfig, InvoiceRule, Period, PeriodOpening, ReportResult,
+                        SharedCardStmt, Subject, TaxDeclaration, UserBook, Voucher)
+
+logger = logging.getLogger("cwq")
 
 #: 保留名。账套改名叫它 = 删掉这本账（见模块说明）。
 DELETION_NAME = "删除"
@@ -289,10 +293,40 @@ def delete_book(db: Session, book: Book, actor, *, trigger: str) -> dict:
 
     返回的是**纯字典**，不是 ORM 对象：账套行已经没了，
     之后再读 ``book`` 的任何属性都会变成 ``ObjectDeletedError``。
+
+    原件路径也在删库之前记入返回值。调用方提交成功后必须把返回值交给
+    :func:`discard_deleted_book_originals`；提交前不能删文件，否则事务回滚
+    会留下仍在库里的批次或对账单，却已经读不到原件。
     """
     book_id = book.id
     company_name = book.company_name
     name = book.name
+    # 先锁账套行，再记原件路径。插入批次/对账单的事务要先取得该行的 KEY SHARE
+    # 锁；锁住以后，不会再有一份原件在这份清单写完以后、账套删掉以前接进来。
+    db.execute(select(Book.id).where(Book.id == book_id).with_for_update())
+    invoice_batches = db.execute(
+        select(InvoiceBatch.id, InvoiceBatch.file_path)
+        .where(InvoiceBatch.book_id == book_id)
+    ).all()
+    statement_paths = set(db.scalars(
+        select(BankStatement.file_path).where(BankStatement.book_id == book_id)
+    ).all()) | set(db.scalars(
+        select(BankStatementSource.file_path)
+        .where(BankStatementSource.book_id == book_id)
+    ).all()) | set(db.scalars(
+        select(SharedCardStmt.file_path).where(SharedCardStmt.book_id == book_id)
+    ).all())
+    tax_paths = db.scalars(
+        select(TaxDeclaration.stored_name).where(TaxDeclaration.book_id == book_id)
+    ).all()
+    originals = {
+        "invoice_batches": [
+            {"id": int(batch_id), "path": path or ""}
+            for batch_id, path in invoice_batches
+        ],
+        "statement_paths": [path for path in statement_paths if path],
+        "tax_paths": [path for path in tax_paths if path],
+    }
     # 先探明「谁会挡住删除」—— 审计日志在后面才写，
     # 所以这些行数必须**现在**数好，才能进快照。
     blocking = _blocking_children(db)
@@ -362,7 +396,60 @@ def delete_book(db: Session, book: Book, actor, *, trigger: str) -> dict:
     # 留在会话里只会在 commit 时触发一次「刷新一个不存在的行」。
     db.expunge(book)
     return {"id": book_id, "company_name": company_name, "name": name,
-            "trigger": trigger, "before": snapshot}
+            "trigger": trigger, "before": snapshot, "_originals": originals}
+
+
+def discard_deleted_book_originals(deletions: Iterable[dict]) -> None:
+    """删除已提交账套在磁盘上的发票及银行对账单原件。
+
+    只能在删账事务提交成功后调用。删除失败不能反过来把已经提交的业务报成
+    失败，也不能挡住同一批其它文件的清理，所以逐个记录并继续。
+    """
+    from app.bankstatement import storage as statement_storage
+    from app.invoice import storage as invoice_storage
+    from app.taxdecl import storage as tax_storage
+
+    originals = [deletion.pop("_originals", {}) or {} for deletion in deletions]
+    batches = [item for original in originals for item in original.get("invoice_batches", [])]
+    invoice_paths = {
+        item.get("path")
+        for item in batches
+        if item.get("path")
+    }
+    statement_paths = {
+        path
+        for original in originals
+        for path in original.get("statement_paths", [])
+        if path
+    }
+    tax_paths = {
+        path for original in originals for path in original.get("tax_paths", []) if path
+    }
+    batch_ids = {
+        int(item["id"])
+        for item in batches
+        if item.get("id") is not None
+    }
+    for batch_id in sorted(batch_ids):
+        try:
+            invoice_storage.discard_sources(batch_id)
+        except Exception:  # noqa: BLE001 - 数据库已提交，清理失败只能留下告警
+            logger.exception("删除账套后清理发票源文件失败 batch_id=%s", batch_id)
+    for path in sorted(invoice_paths):
+        try:
+            invoice_storage.delete(path)
+        except Exception:  # noqa: BLE001
+            logger.exception("删除账套后清理发票原件失败 path=%s", path)
+    for path in sorted(statement_paths):
+        try:
+            statement_storage.delete(path)
+        except Exception:  # noqa: BLE001
+            logger.exception("删除账套后清理银行对账单原件失败 path=%s", path)
+    for path in sorted(tax_paths):
+        try:
+            tax_storage.remove(path)
+        except Exception:  # noqa: BLE001
+            logger.exception("删除账套后清理税务申报原件失败 path=%s", path)
 
 
 def purge_unowned_books(

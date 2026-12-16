@@ -257,27 +257,30 @@ def test_改名零余额直接执行_有余额要密码(db, book, subjects, admi
 def test_改编码仅草稿允许_有已记账禁止且密码不能覆盖(db, book, subjects,
                                        admin_user, auth, client, make_voucher):
     token = _token(db, admin_user)
+    draft_subject = svc_subjects.create_subject(
+        db, book=book, year=2026, code="9952", name="草稿改码科目",
+        category="ASSET", direction="DEBIT")
     # 只有未记账分录：允许改编码，且免密码 —— 直接执行。
-    make_voucher(WHEN, dr=[("1001", "10.00", "借")],
+    make_voucher(WHEN, dr=[("9952", "10.00", "借")],
                  cr=[("1002", "10.00", "贷")])
     db.expire_all()
-    draft_subject = db.get(Subject, subjects["1001"].id)
+    draft_subject = db.get(Subject, draft_subject.id)
     proposal = _create(db, token, admin_user, book, [{
         "action": "recode_subject", "year": 2026,
-        "subject_id": draft_subject.id, "code": "1001A"}])
+        "subject_id": draft_subject.id, "code": "9952A"}])
     _direct(proposal)
     db.expire_all()
-    assert db.get(Subject, subjects["1001"].id).code == "1001A"
+    assert db.get(Subject, draft_subject.id).code == "9952A"
 
     # 本年已有已记账凭证：改编码直接禁止，给密码也不能覆盖。
     make_voucher(WHEN, dr=[("1002", "1.00", "借")],
-                 cr=[("1001A", "1.00", "贷")], posted=True)
+                 cr=[("9952A", "1.00", "贷")], posted=True)
     db.expire_all()
-    posted_subject = _subject(db, book, "1001A")
+    posted_subject = _subject(db, book, "9952A")
     with pytest.raises(McpBadRequest):
         _create(db, token, admin_user, book, [{
             "action": "recode_subject", "year": 2026,
-            "subject_id": posted_subject.id, "code": "1001B"}])
+            "subject_id": posted_subject.id, "code": "9952B"}])
 
 
 def test_改编码写成数字也能用(db, book, admin_user):

@@ -39,6 +39,7 @@ from app.accounting import periods as svc_periods
 from app.accounting import subjects as svc_subjects
 from app.accounting import vouchers as svc_vouchers
 from app.accounting.audit_helper import log, voucher_snapshot
+from app.core.business_time import business_today
 from app.accounting.mcp_proposals import (
     MAX_OPERATIONS, PROPOSAL_TTL_MINUTES, ProposalConflict, ProposalError,
     ProposalForbidden, ProposalInvalid, ProposalNotFound, ProposalStale,
@@ -300,6 +301,8 @@ def _subject_dep(db: Session, subject: Subject) -> dict:
         "has_posted_entries": bool(facts["has_posted_entries"]),
         "has_nonzero_opening": bool(facts["has_nonzero_opening"]),
         "can_change_code": bool(facts["can_change_code"]),
+        "code_blockers": list(facts["code_blockers"]),
+        "code_lock_reasons": list(facts["code_lock_reasons"]),
         "delete_blockers": list(facts["delete_blockers"]),
         "balances": facts["balances"],
         "nonzero_balance_subject_ids": facts["nonzero_balance_subject_ids"],
@@ -340,8 +343,8 @@ def _check_subject_name(name: str) -> str:
 
 
 def current_month_index() -> int:
-    """应用统一业务时区下的自然年/月序号（进程 TZ 由部署决定）。"""
-    today = date.today()
+    """业务日历下的自然年/月序号（不取进程本地日期）。"""
+    today = business_today()
     return today.year * 12 + today.month
 
 
@@ -508,7 +511,9 @@ def _freeze(db: Session, *, book_id: int, payload: "AccountingProposalIn") -> Fr
             deps["subjects"][str(subject.id)] = _subject_dep(db, subject)
             facts = deps["subjects"][str(subject.id)]
             if not facts["can_change_code"]:
-                raise _invalid(f"科目 {subject.code} {svc_subjects.CODE_LOCKED_HINT}")
+                raise _invalid(
+                    f"科目 {subject.code} 不能修改编码：" +
+                    "；".join(facts["code_lock_reasons"]))
             code = _call(svc_subjects.normalize_code, op.code)
             duplicate = db.scalar(select(Subject.id).where(
                 Subject.book_id == book_id, Subject.year == subject.year,
@@ -1104,6 +1109,7 @@ def _subject_deps_core(deps: dict, ops: list[dict]) -> dict:
             item["has_posted_entries"] = bool(info.get("has_posted_entries"))
             item["has_nonzero_opening"] = bool(info.get("has_nonzero_opening"))
             item["can_change_code"] = bool(info.get("can_change_code"))
+            item["code_blockers"] = list(info.get("code_blockers") or [])
         if need_delete_blockers:
             item["delete_blockers"] = list(info.get("delete_blockers") or [])
         out[sid] = item

@@ -33,6 +33,7 @@ from sqlalchemy.orm import Session, selectinload
 
 from app.accounting import organize as svc_organize
 from app.accounting.audit_helper import log, voucher_snapshot
+from app.accounting.subject_code_locks import lock_subject_code_configuration
 from app.accounting.util import ZERO, money, period_label
 from app.ledger.engine import LedgerEngine
 from app.models import (
@@ -228,6 +229,7 @@ def set_profit_subject_setting(db: Session, book_id: int, year: int,
     """
     from app.accounting.years import book_year_of, ensure_book_year
 
+    lock_subject_code_configuration(db, book_id)
     value = (code or "").strip() or None
     row = book_year_of(db, book_id, year)
     if row is None:
@@ -309,6 +311,7 @@ def set_retained_subject_setting(db: Session, book_id: int, year: int,
     """
     from app.accounting.years import book_year_of, ensure_book_year
 
+    lock_subject_code_configuration(db, book_id)
     value = (code or "").strip() or None
     row = book_year_of(db, book_id, year)
     if row is None:
@@ -2082,6 +2085,12 @@ def year_end_carry(db: Session, book: Book, user: SysUser,
     from app.accounting.vouchers import create_voucher, post_vouchers
     from app.accounting.years import copy_chart, subjects_of
 
+    # 一次年结会解锁旧年最后一个月、重做系统凭证、追加下一年的期间和科目表，
+    # 再重写次年期初。两个请求若同时读到“还没结转”的旧状态，会在各自事务里
+    # 做一遍这些步骤，最终留下重复凭证或让后提交者覆盖前者的结果。先锁账套：
+    # 后到请求必须等先到者提交或回滚，之后从实际期间和余额重新判断。
+    db.execute(select(Book.id).where(Book.id == book.id).with_for_update()).scalar_one()
+
     periods = list(
         db.scalars(select(Period).where(Period.book_id == book.id).order_by(Period.ord)).all()
     )
@@ -2418,8 +2427,10 @@ def year_end_carry(db: Session, book: Book, user: SysUser,
                                                mark_openings_ready)
     from app.accounting.years import ensure_book_year
 
-    mark_openings_ready(db, ensure_book_year(db, book, target_year),
-                        OPENINGS_SOURCE_CARRY)
+    mark_openings_ready(
+        db, ensure_book_year(db, book, target_year), OPENINGS_SOURCE_CARRY,
+        refresh_source=True,
+    )
 
     # **要留痕的两件事各自独立**：科目改名与「利润没结转完」可以同时发生，
     # 用一个三元表达式就会丢掉其中一件。

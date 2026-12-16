@@ -26,6 +26,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
 from app.core.config import settings
+from app.core.db import SessionLocal
 from app.invoice import service
 from app.models import InvoiceBatch, InvoiceRecord, Voucher
 
@@ -188,6 +189,88 @@ def test_顺序再点一次确认也是409(client, auth, configured, store):
     second = client.post(url, headers=auth)
     assert second.status_code == 409, second.text
     assert "COMMITTED" in second.json()["detail"]
+
+
+@pytest.mark.parametrize("action", ["discard", "ignore"])
+def test_确认与批次改写并发时必须等锁后拒绝旧状态(
+        db, configured, admin_user, store, monkeypatch, action):
+    batch = service.create_batch(
+        db, configured.id, admin_user,
+        [("并发作废.pdf", _pdf_bytes("inv_a.pdf"))])
+    service.preview_batch(db, batch)
+    batch_id = batch.id
+
+    entered = threading.Event()
+    release = threading.Event()
+    stale_loaded = threading.Event()
+    original = service.voucher_service.create_voucher
+
+    def parked_create(session, **kwargs):
+        entered.set()
+        if not release.wait(10):
+            raise TimeoutError("确认线程没有被放行")
+        return original(session, **kwargs)
+
+    monkeypatch.setattr(service.voucher_service, "create_voucher", parked_create)
+
+    def launch(fn):
+        done = threading.Event()
+        box = {}
+
+        def target():
+            session = SessionLocal()
+            try:
+                box["result"] = fn(session)
+            except BaseException as exc:
+                box["error"] = exc
+            finally:
+                session.close()
+                done.set()
+
+        thread = threading.Thread(target=target, daemon=True)
+        thread.start()
+        return thread, done, box
+
+    def commit(session):
+        current = session.get(InvoiceBatch, batch_id)
+        return service.commit_batch(session, current, admin_user)
+
+    def mutate(session):
+        stale = session.get(InvoiceBatch, batch_id)
+        records = list(stale.invoices)
+        stale_loaded.set()
+        if action == "discard":
+            return service.discard_batch(session, stale, admin_user)
+        record = next(row for row in records
+                      if row.invoice_no == FAKE_INVOICE_NO)
+        return service.set_record_ignored(session, stale, record, True)
+
+    commit_thread, commit_done, commit_box = launch(commit)
+    try:
+        assert entered.wait(10), "确认线程没有取得批次锁并进入生成凭证"
+        mutation_thread, mutation_done, mutation_box = launch(mutate)
+        assert stale_loaded.wait(10), "批次改写请求没有读到旧状态"
+        assert not mutation_done.wait(0.3), (
+            "批次改写请求没有等待确认事务释放批次锁")
+    finally:
+        release.set()
+
+    assert commit_done.wait(20)
+    assert mutation_done.wait(20)
+    commit_thread.join(timeout=1)
+    mutation_thread.join(timeout=1)
+
+    assert "error" not in commit_box, commit_box
+    assert isinstance(mutation_box.get("error"), ValueError), mutation_box
+
+    db.expire_all()
+    kept = db.get(InvoiceBatch, batch_id)
+    assert kept is not None and kept.status == "COMMITTED"
+    record = db.scalar(select(InvoiceRecord).where(
+        InvoiceRecord.batch_id == batch_id,
+        InvoiceRecord.invoice_no == FAKE_INVOICE_NO))
+    assert record is not None and record.voucher_id is not None
+    assert db.get(Voucher, record.voucher_id) is not None
 
 
 # ----------------------------------------------------------------- P1-1 / P1-2

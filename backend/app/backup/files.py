@@ -36,12 +36,15 @@ import gzip
 import hashlib
 import json
 import logging
+import os
+import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
 from sqlalchemy import select
+from sqlalchemy.engine import Connection
 from sqlalchemy.orm import Session
 
 from app.backup import export as export_mod
@@ -72,8 +75,9 @@ MANIFEST_VERSION = 1
 #: 一片 4 MiB 约 7 秒，两个同时传也只有 13 秒，离超时还差着一个数量级。
 _WORKERS = 2
 
-#: 相对路径第一段 → 恢复时落到哪个根目录。
-_HEADS = ("invoices", "statements")
+#: 相对路径第一段 → 恢复时落到哪个根目录。收集侧新增原件目录时，这里必须
+#: 同步登记；漏登记的后果不是少恢复一份，而是整批原件被当成恶意路径拒绝。
+_HEADS = ("invoices", "statements", "tax")
 
 
 def _restore_target(rel: str) -> Path:
@@ -148,6 +152,8 @@ def dest_root(head: str) -> Path:
         return Path(settings.invoice_storage_dir).expanduser()
     if head == "statements":
         return Path(settings.statement_storage_dir).expanduser()
+    if head == "tax":
+        return Path(settings.tax_storage_dir).expanduser()
     raise ValueError(f"未知的原件目录 {head!r}")
 
 
@@ -168,7 +174,8 @@ def _files_in(directory: Path, rel_prefix: str) -> list[SourceFile]:
     return out
 
 
-def collect(db: Session, scope: str, book_id: Optional[int]) -> list[SourceFile]:
+def collect(db: Session | Connection, scope: str,
+            book_id: Optional[int]) -> list[SourceFile]:
     """列出属于这个备份目标的原件。
 
     **账套级**取两样：本账套目录下的对账单原件（宿主按账套分目录存放），
@@ -182,27 +189,91 @@ def collect(db: Session, scope: str, book_id: Optional[int]) -> list[SourceFile]
     """
     from app.bankstatement import storage as statement_storage
     from app.invoice import storage as invoice_storage
-    from app.models import SCOPE_BOOK
+    from app.models import (
+        SCOPE_BOOK,
+        BankStatement,
+        BankStatementSource,
+        TaxDeclaration,
+    )
     from app.models.invoice import InvoiceBatch
 
     out: list[SourceFile] = []
+
+    def _referenced(rel: str, path: Path) -> SourceFile:
+        if not path.is_file():
+            raise export_mod.ExportRefused(
+                f"数据库仍引用原件 {rel}，但磁盘上已经没有这个文件。"
+                "拒绝把缺证据的快照标成成功；请先核实该记录或从既有备份补回原件。")
+        return SourceFile(rel=rel, path=path)
+
     if scope == SCOPE_BOOK:
         if book_id is None:
             raise ValueError("账套级备份必须给出 book_id。")
         statement_base = statement_storage.root()
-        out.extend(_files_in(statement_base / str(int(book_id)),
-                              f"statements/{int(book_id)}"))
-        invoice_base = invoice_storage.root()
-        for batch in db.scalars(
-                select(InvoiceBatch).where(InvoiceBatch.book_id == book_id)).all():
-            rel = (batch.file_path or "").strip()
+        statement_book = str(int(book_id))
+        statement_book_root = (statement_base / statement_book).resolve()
+        out.extend(_files_in(statement_base / statement_book,
+                              f"statements/{statement_book}"))
+        statement_sources = {
+            source.rel: source for source in out
+        }
+        for table in (BankStatement, BankStatementSource):
+            for stored_path in db.scalars(
+                    select(table.file_path).where(
+                        table.book_id == book_id)).all():
+                rel = (stored_path or "").strip()
+                if not rel:
+                    continue
+                path = statement_storage.path_for(rel)
+                if path == statement_book_root or not path.is_relative_to(
+                        statement_book_root):
+                    raise ValueError(
+                        f"对账单原件路径非法：{rel!r} 不属于账套 {book_id}")
+                archived = f"statements/{rel}"
+                if archived not in statement_sources:
+                    statement_sources[archived] = _referenced(archived, path)
+        out = list(statement_sources.values())
+        for batch_id, file_path, status in db.execute(
+                select(InvoiceBatch.id, InvoiceBatch.file_path,
+                       InvoiceBatch.status).where(
+                    InvoiceBatch.book_id == book_id)).all():
+            # 作废批次的原件按业务定义已经删除，留下旧 file_path 只是历史行；
+            # 它不构成“库里仍引用一件应当存在的证据”，不能因此卡住整本账备份。
+            if status == "DISCARDED":
+                continue
+            rel = (file_path or "").strip()
             if not rel:
                 continue
-            out.append(SourceFile(rel=f"invoices/{rel}", path=invoice_base / rel))
+            out.append(_referenced(
+                f"invoices/{rel}", invoice_storage.path_for(rel)))
+        from app.taxdecl import storage as tax_storage
+        for stored_name in db.scalars(
+                select(TaxDeclaration.stored_name).where(
+                    TaxDeclaration.book_id == book_id)).all():
+            rel = (stored_name or "").strip()
+            if not rel:
+                continue
+            out.append(_referenced(
+                f"tax/{rel}", tax_storage.path_for(rel)))
     else:
         statement_base = statement_storage.root()
         out.extend(_files_in(statement_base / "shared", "statements/shared"))
-    return [f for f in out if f.path.is_file()]
+    return out
+
+
+def collect_for_snapshot(
+        db: Session | Connection, scope: str, book_id: Optional[int]
+) -> tuple[dict, list[SourceFile]]:
+    """在调用方的数据库快照里收集原件，并把清单与文件列表一起交给导出。
+
+    清单与数据库行必须来自同一个 REPEATABLE READ 快照。若先另起事务查文件、
+    再导数据库，中间新确认的发票或申报会进入快照，却不在清单里：备份格式
+    完全正常，恢复时那条记录却永久缺原件。
+    """
+    sources = collect(db, scope, book_id)
+    items = {source.rel: export_mod.file_sha256(source.path)
+             for source in sources}
+    return manifest_section(items), sources
 
 
 def manifest_section(items: dict[str, str]) -> dict:
@@ -351,20 +422,57 @@ def restore_pool(bucket, prefix: str, items: dict[str, str]) -> tuple[int, int]:
     # 恢复必须整批失败，而不是「写进去一半、剩下的没有」。
     targets = {rel: _restore_target(rel) for rel in items}
 
-    def _one(item: tuple[str, str]) -> int:
+    def _one(item: tuple[str, str]) -> tuple[Path, Path, int]:
         rel, sha = item
         target = targets[rel]
         target.parent.mkdir(parents=True, exist_ok=True)
         data = oss_client.get_bytes(bucket, blob_key(prefix, sha))
         if hashlib.sha256(data).hexdigest() != sha:
             raise ValueError(f"原件 {rel} 的内容与它的键对不上，拒绝落盘")
-        target.write_bytes(data)
-        return len(data)
+        fd, temp_name = tempfile.mkstemp(
+            prefix=f".{target.name}.", suffix=".restore", dir=target.parent)
+        temp_path = Path(temp_name)
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())
+        except BaseException:
+            temp_path.unlink(missing_ok=True)
+            raise
+        return target, temp_path, len(data)
 
     written = 0
     total = 0
-    with ThreadPoolExecutor(max_workers=_WORKERS) as pool:
-        for size in pool.map(_one, sorted(items.items())):
-            written += 1
-            total += size
+    futures = []
+    staged: list[tuple[Path, Path, int]] = []
+    try:
+        with ThreadPoolExecutor(max_workers=_WORKERS) as pool:
+            futures = [pool.submit(_one, item) for item in sorted(items.items())]
+            for future in futures:
+                staged.append(future.result())
+    except BaseException:
+        for future in futures:
+            if not future.done() or future.cancelled():
+                continue
+            try:
+                _target, temp_path, _size = future.result()
+            except BaseException:
+                continue
+            temp_path.unlink(missing_ok=True)
+        raise
+
+    # 下载与指纹校验全部通过后才替换正式文件；中途网络失败或某份内容不对，
+    # 目标目录里一个正式文件都不会出现。临时文件与目标同目录，replace 不跨盘。
+    while staged:
+        target, temp_path, size = staged.pop(0)
+        try:
+            os.replace(temp_path, target)
+        except BaseException:
+            temp_path.unlink(missing_ok=True)
+            for _target, remaining, _size in staged:
+                remaining.unlink(missing_ok=True)
+            raise
+        written += 1
+        total += size
     return written, total

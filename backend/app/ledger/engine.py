@@ -435,11 +435,10 @@ class LedgerEngine:
             def chain(sid: int) -> list[int]:
                 if sid in cache:
                     return cache[sid]
-                out, cur, guard = [sid], parent.get(sid), 0
-                while cur and cur not in out and guard < 32:
+                out, cur = [sid], parent.get(sid)
+                while cur and cur not in out:
                     out.append(cur)
                     cur = parent.get(cur)
-                    guard += 1
                 cache[sid] = out
                 return out
 
@@ -891,26 +890,57 @@ class LedgerEngine:
         ords = {o for (_sid, o) in own}
         resolved: dict[tuple[int, int], Decimal] = {}
 
-        def subtree_total(sid: int, o: int, depth: int = 0) -> Decimal:
-            key = (sid, o)
-            if key in resolved:
-                return resolved[key]
-            own_row = own.get(key)
-            subs = children.get(sid, []) if depth < 16 else []
-            # 「自身快照是 0」与「没有自身快照」必须分开（审查 F18）：
-            # 父级身上留了一条 0 快照时，它下面的明细仍各有余额，把 0 当基准
-            # 会把父级期初上卷成 0，与明细合计对不上。0 快照只对**没有下级**
-            # 的科目才作数（那才是「它自己确实是 0」）。
-            base = own_row if (own_row is not None and (own_row != ZERO or not subs)) else None
-            if not subs:
-                total = base if base is not None else ZERO
-            elif base is not None:
-                total = base + sum(
-                    (subtree_total(c, o, depth + 1) - own.get((c, o), ZERO) for c in subs), ZERO)
-            else:
-                total = sum((subtree_total(c, o, depth + 1) for c in subs), ZERO)
-            resolved[key] = total
-            return total
+        def subtree_total(sid: int, o: int) -> Decimal:
+            root_key = (sid, o)
+            if root_key in resolved:
+                return resolved[root_key]
+            # 显式后序栈，不依赖 Python 递归深度，也不设隐藏的层数上限。
+            # 合法科目树没有环；万一存量库被绕过触发器改成环，这里宁可明确
+            # 报错，也不能截断后给出一个少算的余额。
+            stack: list[tuple[int, bool]] = [(sid, False)]
+            active: set[tuple[int, int]] = set()
+            while stack:
+                node, expanded = stack.pop()
+                key = (node, o)
+                if key in resolved:
+                    continue
+                subs = children.get(node, [])
+                if not subs:
+                    own_row = own.get(key)
+                    resolved[key] = own_row if own_row is not None else ZERO
+                    continue
+                if not expanded:
+                    active.add(key)
+                    stack.append((node, True))
+                    for child in reversed(subs):
+                        child_key = (child, o)
+                        if child_key in active:
+                            raise RuntimeError("科目父子关系成环，无法汇总期初")
+                        if child_key not in resolved:
+                            stack.append((child, False))
+                    continue
+                active.discard(key)
+                child_totals = {
+                    child: resolved.get((child, o), ZERO) for child in subs
+                }
+                own_row = own.get(key)
+                # 「自身快照是 0」与「没有自身快照」必须分开（审查 F18）：
+                # 父级身上留了一条 0 快照时，它下面的明细仍各有余额，把 0 当基准
+                # 会把父级期初上卷成 0，与明细合计对不上。0 快照只对**没有下级**
+                # 的科目才作数（那才是「它自己确实是 0」）。
+                base = own_row if (
+                    own_row is not None
+                    and (own_row != ZERO or not subs)
+                ) else None
+                if base is not None:
+                    total = base + sum(
+                        (child_totals[c] - own.get((c, o), ZERO) for c in subs),
+                        ZERO,
+                    )
+                else:
+                    total = sum(child_totals.values(), ZERO)
+                resolved[key] = total
+            return resolved[root_key]
 
         out: dict[tuple[int, int], Decimal] = {}
         # 「这一格有信息吗」= 自己有快照，或者子树里任意一级有快照。
@@ -1178,7 +1208,7 @@ class LedgerEngine:
         for members in groups.values():
             members.sort(key=lambda s: s.year)
 
-        # ---- 结构一致性：同一编码的末级性必须一致 ----
+        # ---- 结构一致性：同一编码的层次、类别和自然方向必须一致 ----
         for code, members in groups.items():
             if len(members) < 2:
                 continue
@@ -1189,6 +1219,14 @@ class LedgerEngine:
                 raise ValueError(
                     f"科目 {code} 在各年度的级次不一致（{detail}）—— "
                     "跨年区间要求各年度的科目表结构一致，请按年度分别查询")
+            meanings = {(m.category, m.direction) for m in members}
+            if len(meanings) > 1:
+                detail = "、".join(
+                    f"{m.year} 年是 {m.category}/{m.direction}" for m in members)
+                raise ValueError(
+                    f"科目 {code} 在各年度的类别或余额方向不一致（{detail}）—— "
+                    "编码已经换了会计含义，不能把两个年度的金额合并；"
+                    "请按年度分别查询并建立显式科目对应关系")
 
         ids = [s.id for s in subjects]
         if from_ord is None:

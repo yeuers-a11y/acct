@@ -23,7 +23,9 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.accounting.audit_helper import log
-from app.accounting.book_deletion import TRIGGER_REVOKE, purge_unowned_books
+from app.accounting.book_deletion import (
+    TRIGGER_REVOKE, discard_deleted_book_originals, purge_unowned_books,
+)
 from app.backup import config as backup_config
 from app.backup import oss_client
 from app.backup import service as backup_service
@@ -38,6 +40,7 @@ from app.models import (REAL_NAME_MAX_LENGTH, SCOPE_SYSTEM, STATUS_FAILED,
                         TIER_DAILY, AuditLog, BackupRun, Book, SysUser,
                         UserBook)
 from app.models.scheduler import ScheduledTask, ScheduledTaskRun
+from app.models.sharedcard import SharedCardCard
 from app.notify import config as notify_config
 from app.notify import events as notify_events
 from app.notify import mailer as notify_mailer
@@ -67,6 +70,15 @@ router = APIRouter(
     # 与 ``_require_admin`` 都只看 ``user.is_admin``）。
     dependencies=[Depends(require_admin)],
 )
+
+#: 管理员状态变更必须共用的一把事务锁。停用与删除都先数「除目标外还有几个
+#: 可用管理员」；若两路各拿到不同的管理员行，就都会看见对方仍在，然后各自
+#: 提交，最后一个也不剩。
+_ADMIN_MUTATION_LOCK = 0x43575155534552
+
+
+def _lock_admin_mutation(db: Session) -> None:
+    db.execute(select(func.pg_advisory_xact_lock(_ADMIN_MUTATION_LOCK)))
 
 ROLES = ("OWNER", "ACCOUNTANT", "VIEWER")
 
@@ -418,7 +430,10 @@ def update_user(user_id: int, payload: UserPatch, request: Request,
     换不到新令牌，高危动作同样不该放行。
     """
     _require_admin(user)
-    target = db.get(SysUser, user_id)
+    _lock_admin_mutation(db)
+    target = db.scalar(
+        select(SysUser).where(SysUser.id == user_id).with_for_update()
+    )
     if target is None:
         raise HTTPException(404, "用户不存在")
     before = _user_snapshot(target)
@@ -505,7 +520,9 @@ def set_books(user_id: int, books: list[BookLinkIn], request: Request,
     """
 
     _require_admin(user)
-    target = db.get(SysUser, user_id)
+    target = db.scalar(
+        select(SysUser).where(SysUser.id == user_id).with_for_update()
+    )
     if target is None:
         raise HTTPException(404, "用户不存在")
     _check_roles(books)
@@ -562,6 +579,7 @@ def set_books(user_id: int, books: list[BookLinkIn], request: Request,
     purged = purge_unowned_books(db, user, [int(b) for b in set(before) - set(after)],
                                  trigger=TRIGGER_REVOKE)
     db.commit()
+    discard_deleted_book_originals(purged)
     out = _serialize(target, {b.book_id: b.role for b in books
                               if b.book_id not in hidden})
     out["deleted_books"] = _purged_brief(purged)
@@ -618,7 +636,10 @@ def delete_user(user_id: int, user: SysUser = Depends(get_current_user),
     _require_admin(user)
     if user_id == user.id:
         raise HTTPException(400, "不能删除当前登录的用户")
-    target = db.get(SysUser, user_id)
+    _lock_admin_mutation(db)
+    target = db.scalar(
+        select(SysUser).where(SysUser.id == user_id).with_for_update()
+    )
     if target is None:
         raise HTTPException(404, "用户不存在")
     # R2-1：**最后一个管理员不许删**。
@@ -637,6 +658,20 @@ def delete_user(user_id: int, user: SysUser = Depends(get_current_user),
             "系统管理面将无人可用（唯一出口是运维跑脚本）。"
             "请先新建另一个管理员并给它授权，再删这一个。",
         )
+    owned_cards = db.scalars(
+        select(SharedCardCard.name)
+        .where(SharedCardCard.owner_user_id == target.id)
+        .order_by(SharedCardCard.id)
+    ).all()
+    if owned_cards:
+        shown = "、".join(owned_cards[:3])
+        more = f"等 {len(owned_cards)} 张" if len(owned_cards) > 3 else ""
+        raise HTTPException(
+            409,
+            f"该账号名下还有共享卡「{shown}」{more}。共享卡的归属人不能随账号"
+            "一起消失，否则卡里的原件和核对证据将无人可读、也无人能继续处理。"
+            "请先处理这些共享卡，再由运维明确转交归属后删除账号。",
+        )
     # P2-03：删除过去不留痕。删完之后连「曾经有过这么一个账号」都没地方查 ——
     # 而账号名册是要用来回答「这个账上的人都有谁」的。快照必须在 delete 之前取。
     before = _user_snapshot(target)
@@ -652,6 +687,7 @@ def delete_user(user_id: int, user: SysUser = Depends(get_current_user),
     purged = purge_unowned_books(db, user, [int(b) for b in before["books"]],
                                  trigger=TRIGGER_REVOKE)
     db.commit()
+    discard_deleted_book_originals(purged)
     # 删掉一个账号，连带**永久删掉**只有他一人有权的整本账（凭证 + 科目 +
     # 期初）。这句以前不告诉调用方，见 ``set_books`` 里同一处的注释。
     return {"ok": True, "deleted_books": _purged_brief(purged)}

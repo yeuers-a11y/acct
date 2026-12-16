@@ -157,6 +157,38 @@ class BankStatement(Base, TimestampMixin):
     rows: Mapped[list["BankStatementRow"]] = relationship(
         back_populates="statement", cascade="all, delete-orphan", order_by="BankStatementRow.seq"
     )
+    sources: Mapped[list["BankStatementSource"]] = relationship(
+        back_populates="statement", cascade="all, delete-orphan",
+        order_by="BankStatementSource.id",
+    )
+
+
+class BankStatementSource(Base, TimestampMixin):
+    """一份对账单累计收过的每一个上传原件。
+
+    同一账户同一期间可以补传多份文件，库里的流水会合并到一条对账单上。
+    若只记最后一次的 ``file_path``，先前那些行的原件既无法重新解析，也会
+    在删账时因为没有任何库记录指向它而留在磁盘上。这里按上传先后保留每份
+    文件，重解析与清理都以完整清单为准。
+    """
+
+    __tablename__ = "bank_statement_source"
+    __table_args__ = (
+        Index("ix_bank_statement_source_statement", "statement_id", "id"),
+        Index("ix_bank_statement_source_book", "book_id", "id"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    book_id: Mapped[int] = mapped_column(
+        ForeignKey("book.id", ondelete="CASCADE"), nullable=False)
+    statement_id: Mapped[int] = mapped_column(
+        ForeignKey("bank_statement.id", ondelete="CASCADE"), nullable=False)
+    filename: Mapped[str] = mapped_column(String(256), default="", nullable=False)
+    file_path: Mapped[str] = mapped_column(String(512), nullable=False)
+    container_format: Mapped[str] = mapped_column(
+        String(8), default="", nullable=False)
+
+    statement: Mapped["BankStatement"] = relationship(back_populates="sources")
 
 
 class BankStatementRow(Base, TimestampMixin):

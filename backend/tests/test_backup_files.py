@@ -26,8 +26,15 @@ from app.backup import retention
 from app.backup.export import ExportRefused
 from app.backup.oss_client import RemoteObject
 from app.core.config import settings
-from app.models import SCOPE_BOOK, SCOPE_SYSTEM
+from app.models import (
+    BankStatement,
+    BankStatementSource,
+    SCOPE_BOOK,
+    SCOPE_SYSTEM,
+    TaxDeclaration,
+)
 from app.models.invoice import InvoiceBatch
+from app.taxdecl import storage as tax_storage
 
 
 class _FakeBucket:
@@ -59,6 +66,7 @@ def 存储目录(tmp_path, monkeypatch):
     """把原件目录指到 tmp_path —— 测试不该碰真实的 data/。"""
     monkeypatch.setattr(settings, "invoice_storage_dir", str(tmp_path / "invoices"))
     monkeypatch.setattr(settings, "statement_storage_dir", str(tmp_path / "statements"))
+    monkeypatch.setattr(settings, "tax_storage_dir", str(tmp_path / "tax"))
     return tmp_path
 
 
@@ -98,6 +106,115 @@ def test_collect_skips_batches_without_a_file(db, book, 存储目录):
     db.add(InvoiceBatch(book_id=book.id, filename="a.pdf", file_path=""))
     db.commit()
     assert files_mod.collect(db, SCOPE_BOOK, book.id) == []
+
+
+def test_collect_refuses_referenced_file_missing_from_disk(db, book, 存储目录):
+    """库里有引用、盘上没文件时不能静默跳过，否则备份会缺原件还报成功。"""
+    db.add(InvoiceBatch(
+        book_id=book.id, filename="失踪.pdf", file_path="missing.pdf"))
+    db.commit()
+
+    with pytest.raises(ExportRefused, match="数据库仍引用原件"):
+        files_mod.collect(db, SCOPE_BOOK, book.id)
+
+
+def test_collect_ignores_discarded_invoice_originals(db, book, 存储目录):
+    """作废批次按定义已删原件；残留的历史路径不能让整本账永远备不了份。"""
+    db.add(InvoiceBatch(
+        book_id=book.id, filename="作废.pdf", file_path="already-deleted.pdf",
+        status="DISCARDED"))
+    db.commit()
+
+    assert files_mod.collect(db, SCOPE_BOOK, book.id) == []
+
+
+def test_collect_refuses_invoice_path_outside_storage(db, book, 存储目录):
+    """损坏的库记录不能把发票目录外的文件当成原件上传。"""
+    secret = 存储目录 / "outside.pdf"
+    secret.write_bytes(b"not an invoice")
+    db.add(InvoiceBatch(
+        book_id=book.id, filename="伪造.pdf", file_path="../outside.pdf"))
+    db.commit()
+
+    with pytest.raises(ValueError, match="路径非法"):
+        files_mod.collect(db, SCOPE_BOOK, book.id)
+
+
+def test_collect_refuses_missing_bank_statement_source(
+        db, book, subjects, 存储目录):
+    """补传留下的来源行也在库里；盘上缺一份就不能把备份照样标成功。"""
+    statement = BankStatement(
+        book_id=book.id,
+        account_subject_id=subjects["1002"].id,
+        account_subject_code="1002",
+        filename="对账单.csv",
+        file_path="",
+    )
+    db.add(statement)
+    db.flush()
+    db.add(BankStatementSource(
+        book_id=book.id,
+        statement_id=statement.id,
+        filename="补传.csv",
+        file_path=f"{book.id}/missing-source.csv",
+        container_format="CSV",
+    ))
+    db.commit()
+
+    # 同目录仍有另一份文件：目录枚举本身不是“库里每份原件都在”的证明。
+    _放原件(存储目录, f"statements/{book.id}/still-there.csv", b"a,b")
+    with pytest.raises(ExportRefused, match="数据库仍引用原件"):
+        files_mod.collect(db, SCOPE_BOOK, book.id)
+
+
+def test_collect_refuses_missing_legacy_bank_statement_file(
+        db, book, subjects, 存储目录):
+    """没有来源行的老对账单只看 ``file_path``，缺文件也必须拒绝。"""
+    db.add(BankStatement(
+        book_id=book.id,
+        account_subject_id=subjects["1002"].id,
+        account_subject_code="1002",
+        filename="老对账单.csv",
+        file_path=f"{book.id}/missing-legacy.csv",
+    ))
+    db.commit()
+
+    _放原件(存储目录, f"statements/{book.id}/still-there.csv", b"a,b")
+    with pytest.raises(ExportRefused, match="数据库仍引用原件"):
+        files_mod.collect(db, SCOPE_BOOK, book.id)
+
+
+def test_collect_refuses_bank_statement_path_outside_book(
+        db, book, subjects, 存储目录):
+    """损坏的对账单记录不能把共享目录或别的账套原件带进账套备份。"""
+    _放原件(存储目录, "statements/shared/existing.csv", b"a,b")
+    db.add(BankStatement(
+        book_id=book.id,
+        account_subject_id=subjects["1002"].id,
+        account_subject_code="1002",
+        filename="错放的对账单.csv",
+        file_path="shared/existing.csv",
+    ))
+    db.commit()
+
+    with pytest.raises(ValueError, match="不属于账套"):
+        files_mod.collect(db, SCOPE_BOOK, book.id)
+
+
+def test_collect_includes_tax_declaration_originals(db, book, 存储目录):
+    """申报表的数据库行在账套快照里，它指向的 PDF 也必须进同一份备份。"""
+    sha = "a" * 64
+    stored = tax_storage.save_bytes(book.id, sha, b"%PDF tax return")
+    db.add(TaxDeclaration(
+        book_id=book.id, form="VAT_SME", year=2026, quarter=1,
+        filename="申报表.pdf", stored_name=stored, sha256=sha,
+    ))
+    db.commit()
+
+    assert {item.rel for item in files_mod.collect(db, SCOPE_BOOK, book.id)} == {
+        f"tax/{stored}",
+    }
+    assert files_mod.dest_root("tax") == 存储目录 / "tax"
 
 
 # ------------------------------------------------------------ 增量：不重复占空间
@@ -225,6 +342,45 @@ def test_snapshot_header_carries_the_manifest(db, book, tmp_path):
     assert files_mod.read_manifest(data) == {"invoices/batch_1.pdf": "abc"}
 
 
+def test_snapshot_manifest_and_rows_share_one_repeatable_read_snapshot(
+        db, book, tmp_path):
+    """清单查询之后提交的新批次，不能出现在同一份数据库快照里。"""
+    from sqlalchemy import select
+
+    from app.backup import export as export_mod
+    from app.core.db import SessionLocal
+    from app.models.invoice import InvoiceBatch
+
+    out = tmp_path / "b.json.gz"
+    inserted: list[int] = []
+
+    def collect_manifest(conn):
+        # 第一个 SELECT 建立 REPEATABLE READ 快照；随后另一个事务提交新批次。
+        assert conn.scalar(
+            select(InvoiceBatch.id).where(InvoiceBatch.book_id == book.id)
+        ) is None
+        other = SessionLocal()
+        try:
+            batch = InvoiceBatch(
+                book_id=book.id, filename="延迟提交.pdf", file_path="")
+            other.add(batch)
+            other.commit()
+            inserted.append(batch.id)
+        finally:
+            other.close()
+        return files_mod.manifest_section({}), []
+
+    export_mod.export_scope(
+        db, scope=SCOPE_BOOK, book_id=book.id, book_label="测试账套",
+        out_path=out, files_collector=collect_manifest)
+    data = export_mod.read_snapshot(out)
+    exported_ids = {row["id"] for row in data["tables"]["invoice_batch"]["rows"]}
+
+    assert inserted and inserted[0] not in exported_ids
+    assert db.scalar(
+        select(InvoiceBatch.id).where(InvoiceBatch.id == inserted[0])) == inserted[0]
+
+
 def test_old_archive_without_manifest_is_fine():
     """加「原件入备份」之前导出的归档没有这一段 —— 恢复照样能跑。"""
     assert files_mod.read_manifest({"header": {}}) == {}
@@ -281,6 +437,31 @@ def test_restore_pool_writes_originals_back(db, book, 存储目录, monkeypatch)
     assert (存储目录 / "statements" / str(book.id) / "a.csv").read_bytes() == b"a,b"
 
 
+def test_restore_pool_writes_tax_declaration_originals_back(
+        db, book, 存储目录, monkeypatch):
+    """税务申报原件也必须能从同一个池子恢复到 tax 根目录。"""
+    content = b"%PDF tax return"
+    sha = "c" * 64
+    stored = tax_storage.save_bytes(book.id, sha, content)
+    db.add(TaxDeclaration(
+        book_id=book.id, form="VAT_SME", year=2026, quarter=1,
+        filename="申报表.pdf", stored_name=stored, sha256=sha,
+    ))
+    db.commit()
+
+    bucket = _FakeBucket()
+    _fake_oss(monkeypatch, bucket)
+    sources = files_mod.collect(db, SCOPE_BOOK, book.id)
+    清单, _ = files_mod.upload_pool(bucket, "acct-backup", sources)
+    target = tax_storage.path_for(stored)
+    target.unlink()
+
+    写的, 字节 = files_mod.restore_pool(bucket, "acct-backup", 清单)
+
+    assert 写的 == 1 and 字节 == len(content)
+    assert target.read_bytes() == content
+
+
 def test_restore_refuses_content_that_does_not_match_its_key(存储目录, monkeypatch):
     """键就是指纹；对不上就拒绝落盘。
 
@@ -294,6 +475,66 @@ def test_restore_refuses_content_that_does_not_match_its_key(存储目录, monke
     with pytest.raises(ValueError):
         files_mod.restore_pool(bucket, "acct-backup",
                                {"invoices/batch_1.pdf": "a" * 64})
+
+
+def test_restore_pool_failure_mid_batch_does_not_leave_earlier_files(
+        存储目录, monkeypatch):
+    """后一份原件校验失败时，前一份已经下载好的也不能提前落到正式路径。"""
+    import hashlib
+
+    bucket = _FakeBucket()
+    _fake_oss(monkeypatch, bucket)
+    good = b"good original"
+    good_sha = hashlib.sha256(good).hexdigest()
+    bad_sha = "b" * 64
+    bucket.objects[files_mod.blob_key("acct-backup", good_sha)] = good
+    bucket.objects[files_mod.blob_key("acct-backup", bad_sha)] = b"not matching"
+
+    with pytest.raises(ValueError):
+        files_mod.restore_pool(bucket, "acct-backup", {
+            "invoices/a_good.pdf": good_sha,
+            "invoices/z_bad.pdf": bad_sha,
+        })
+
+    assert not (存储目录 / "invoices" / "a_good.pdf").exists()
+    assert not list((存储目录 / "invoices").glob("*.restore"))
+
+
+def _restore_script():
+    import importlib.util
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parents[1] / "scripts" / "backup_to_oss.py"
+    spec = importlib.util.spec_from_file_location("backup_to_oss_test_module", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_restore_command_fails_when_originals_cannot_be_fetched(tmp_path, monkeypatch):
+    """数据库已恢复也不能把“原件没回来”报成整次成功。"""
+    from types import SimpleNamespace
+
+    script = _restore_script()
+    archive = tmp_path / "book.json.gz"
+    archive.write_bytes(b"placeholder")
+    monkeypatch.setattr(script.files_mod, "read_header", lambda _path: {"files": {}})
+    monkeypatch.setattr(
+        script.files_mod, "read_manifest",
+        lambda _data: {"invoices/a.pdf": "a" * 64},
+    )
+    monkeypatch.setattr(
+        script.export_mod, "restore",
+        lambda _session, _path, dry_run=False: {"book": 1},
+    )
+    monkeypatch.setattr(script, "_取回原件", lambda _session, _manifest: 4)
+    monkeypatch.setattr(script, "_待重填的凭据", lambda _session: [])
+    session = SimpleNamespace(commit=lambda: None)
+
+    code = script._restore(session, SimpleNamespace(
+        restore=str(archive), restore_dry_run=False))
+
+    assert code == 4
 
 
 def test_restore_拒绝逃出存储根的路径(存储目录, monkeypatch):

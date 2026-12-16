@@ -24,9 +24,10 @@ import base64
 import json
 import pathlib
 import re
+import threading
 import uuid
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from decimal import Decimal
 
 import pytest
@@ -480,6 +481,30 @@ def test_按规则自动归属已下线(shared, client, auth, loaded):
     response = client.post(shared + f"/statements/{stmt_id}/allocate", headers=auth)
     assert response.status_code == 422, response.text
     assert "下线" in response.json()["detail"], response.text
+
+
+def test_桥接登记写流水失败不会留下半批对账单(
+        shared, client, auth, db, admin_user, cash_subjects, monkeypatch):
+    """流水表与对账单必须同一个事务：写流水失败时不能留下空壳台账。"""
+    from app.bankstatement import sharedcard as bridge
+    from app.models.sharedcard import SharedCardStmt
+    from app.sharedcard import service
+
+    card_id = _card_with_members(shared, client, auth, cash_subjects)
+    data = (FIXTURES / SAMPLE).read_bytes()
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("写入流水失败")
+
+    monkeypatch.setattr(service, "_store_rows", boom)
+    with pytest.raises(RuntimeError):
+        bridge.register_statement(
+            admin_user.id, card_id,
+            book_id=cash_subjects[0]["book"].id,
+            filename=SAMPLE, data=data)
+
+    db.expire_all()
+    assert db.scalars(select(SharedCardStmt)).all() == []
 
 
 def test_流水行不再有规则命中信息(shared, client, auth, loaded):
@@ -1317,6 +1342,7 @@ def test_少了一行时资金线要报出断点(shared, client, auth, db, loade
     """
     rows = _rows(shared, client, auth, loaded['stmt_id'])
     missing = _seq_row(rows, 3)
+    db.execute(text('DELETE FROM sharedcard_alloc WHERE row_id=:id'), {'id': missing['id']})
     db.execute(text('DELETE FROM sharedcard_row WHERE id=:id'), {'id': missing['id']})
     db.commit()
     path = shared + f'/cards/{loaded["card_id"]}'
@@ -1581,6 +1607,88 @@ def test_账上同额分录命中_自动归属(shared, client, auth, db, admin_u
     assert voucher.voucher_no in hit["alloc"]["reason"]
     # 其余四行**一行都没被动过**。
     assert [row_item["alloc"] for row_item in rows if int(row_item["seq"]) != 4] == [None] * 4
+
+
+def test_同账套双科目时初筛采用命中的科目而不是第一成员(
+        shared, client, auth, db, admin_user, prescreen_ready, cash_subjects):
+    """账上的证据已经指明现金科目，不能再按成员顺序改成另一个科目。"""
+    stmt_id = prescreen_ready["stmt_id"]
+    card_id = prescreen_ready["card_id"]
+    row = _seq_row(prescreen_ready["rows"], 4)
+    item = cash_subjects[0]
+    second = _leaf(db, item["book"], "1002", "100204", "银行存款-专户")
+    added = client.post(shared + f"/cards/{card_id}/members", headers=auth, json={
+        "book_id": item["book"].id, "subject_code": second.code})
+    assert added.status_code == 200, added.text
+
+    maker = build_voucher_factory(db, item["book"], admin_user)
+    _record_cash(maker, {"cash": second, "counter": item["counter"]},
+                 row, "2026-09-14")
+
+    body = _json(client.post(shared + f"/statements/{stmt_id}/prescreen",
+                             headers=auth))
+
+    assert body["assigned"] == 1, body
+    hit = _seq_row(_rows(shared, client, auth, stmt_id), 4)
+    assert hit["alloc"]["book_id"] == item["book"].id
+    assert hit["alloc"]["cash_subject_code"] == second.code
+
+
+def test_同账套双科目时人工归属必须明确选择科目(
+        shared, client, auth, db, prescreen_ready, cash_subjects):
+    stmt_id = prescreen_ready["stmt_id"]
+    card_id = prescreen_ready["card_id"]
+    row = _seq_row(prescreen_ready["rows"], 4)
+    item = cash_subjects[0]
+    second = _leaf(db, item["book"], "1002", "100204", "银行存款-专户")
+    added = client.post(shared + f"/cards/{card_id}/members", headers=auth, json={
+        "book_id": item["book"].id, "subject_code": second.code})
+    assert added.status_code == 200, added.text
+
+    ambiguous = client.post(shared + f"/statements/{stmt_id}/assign", headers=auth,
+                            json={"rows": [row["id"]], "book_id": item["book"].id})
+
+    assert ambiguous.status_code == 422
+    assert "多个现金科目" in ambiguous.json()["detail"]
+    assert _seq_row(_rows(shared, client, auth, stmt_id), 4)["alloc"] is None
+
+    chosen = client.post(shared + f"/statements/{stmt_id}/assign", headers=auth,
+                         json={"rows": [row["id"]], "book_id": item["book"].id,
+                               "cash_subject_code": second.code})
+
+    assert chosen.status_code == 200, chosen.text
+    hit = _seq_row(_rows(shared, client, auth, stmt_id), 4)
+    assert hit["alloc"]["cash_subject_code"] == second.code
+
+
+def test_初筛不使用已停用成员作为现金科目(
+        shared, client, auth, db, admin_user, prescreen_ready, cash_subjects):
+    from app.models.sharedcard import SharedCardMember
+
+    stmt_id = prescreen_ready["stmt_id"]
+    card_id = prescreen_ready["card_id"]
+    row = _seq_row(prescreen_ready["rows"], 4)
+    item = cash_subjects[0]
+    second = _leaf(db, item["book"], "1002", "100204", "银行存款-专户")
+    added = client.post(shared + f"/cards/{card_id}/members", headers=auth, json={
+        "book_id": item["book"].id, "subject_code": second.code})
+    assert added.status_code == 200, added.text
+    member = db.scalar(select(SharedCardMember).where(
+        SharedCardMember.card_id == card_id,
+        SharedCardMember.book_id == item["book"].id,
+        SharedCardMember.subject_code == second.code))
+    member.enabled = False
+    db.commit()
+
+    maker = build_voucher_factory(db, item["book"], admin_user)
+    _record_cash(maker, {"cash": second, "counter": item["counter"]},
+                 row, "2026-09-14")
+
+    body = _json(client.post(shared + f"/statements/{stmt_id}/prescreen",
+                             headers=auth))
+
+    assert body["assigned"] == 0, body
+    assert _seq_row(_rows(shared, client, auth, stmt_id), 4)["alloc"] is None
 
 
 def test_两本账都有同额分录_不自动归属_报出来待复核(shared, client, auth, db, admin_user,
@@ -3018,6 +3126,182 @@ def test_容缺组可以补进后来到账的流水(shared, client, auth, db, ad
     assert sorted(active['bank']) == sorted([tx['id'], top['id']])
 
 
+def test_同一容缺组并发补两笔流水不会丢快照(
+        shared, client, auth, db, admin_user, loaded, cash_subjects, monkeypatch):
+    """两个补流水请求都从旧快照出发时，不能后写的 HISTORY 覆盖先补的流水。
+
+    占用唯一的流水有数据库唯一键兜底；但 HISTORY 是整个 JSON 快照。
+    两个请求各补一笔不同流水时，两个唯一键都能落库，后写的旧快照却会
+    把先补的那一笔从组里抹掉，留下“占用还在、工作台看不见”的分裂状态。
+    """
+    from app.models.sharedcard import SharedCardAlloc, SharedCardRow, SharedCardStmt
+    from app.sharedcard import service
+    from app.sharedcard.ctx import Ctx
+
+    path, workspace, tx, top, entry, payload = _partial_case(
+        shared, client, auth, db, admin_user, loaded, cash_subjects)
+    group = _json(client.post(path + '/reconciliations', headers=auth, json=payload))['group']
+    target_book_id = int(entry['book_id'])
+    target = next(item for item in cash_subjects if item['book'].id == target_book_id)
+    stmt = db.get(SharedCardStmt, loaded['stmt_id'])
+
+    added_rows = []
+    for seq, amount in ((6, Decimal('1.00')), (7, Decimal('2.00'))):
+        row = SharedCardRow(
+            book_id=stmt.book_id, stmt_id=stmt.id, seq=seq, tx_date=date(2026, 8, 31),
+            direction='OUT', amount=amount, balance=Decimal('0.00'),
+            summary='并发补流水-%d' % seq, purpose='', cp_name='并发测试',
+            extra={}, problems=[])
+        db.add(row)
+        db.flush()
+        db.add(SharedCardAlloc(
+            book_id=target_book_id, card_id=loaded['card_id'], stmt_id=stmt.id,
+            row_id=row.id, seq=seq, status='ALLOCATED', reason='并发测试',
+            rule_id=None, cash_subject_code=target['cash'].code,
+            subject_code='', voucher_id=None, voucher_no='', error=''))
+        added_rows.append(row)
+    stmt.row_count += len(added_rows)
+    db.commit()
+
+    fresh = _json(client.get(path + '/workspace', headers=auth))
+    by_row = {source['row_id']: item
+              for item in fresh['transactions'] for source in item['sources']}
+    added = [by_row[row.id] for row in added_rows]
+    bank_keys = ('id', 'card_id', 'tx_date', 'tx_time', 'direction',
+                 'amount_cents', 'balance_cents')
+    payloads = [{
+        'group_id': group['id'], 'bank': [item['id']],
+        'bank_snapshot': [{key: item.get(key) for key in bank_keys}],
+    } for item in added]
+
+    original = service._live_workspace
+    count_lock = threading.Lock()
+    reads = [0]
+    first_reading = threading.Event()
+    second_reading = threading.Event()
+    release = threading.Event()
+
+    def hooked_live_workspace(*args, **kwargs):
+        with count_lock:
+            reads[0] += 1
+            number = reads[0]
+        if number == 1:
+            first_reading.set()
+            if not release.wait(10):
+                raise TimeoutError('第一笔补流水没有被放行')
+        elif number == 2:
+            second_reading.set()
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(service, '_live_workspace', hooked_live_workspace)
+    results = {}
+    errors = []
+
+    def run(key, body):
+        session = SessionLocal()
+        try:
+            ctx = Ctx(session, admin_user, autocommit=False)
+            results[key] = service.confirm(loaded['card_id'], body, ctx)
+            ctx.commit()
+        except BaseException as exc:  # noqa: BLE001 —— 把线程异常带回主线程
+            errors.append(exc)
+            session.rollback()
+        finally:
+            session.close()
+
+    first = threading.Thread(target=run, args=('甲', payloads[0]), daemon=True)
+    second = threading.Thread(target=run, args=('乙', payloads[1]), daemon=True)
+    first.start()
+    assert first_reading.wait(10)
+    second.start()
+    overlapped = second_reading.wait(0.5)
+    release.set()
+    first.join(timeout=20)
+    second.join(timeout=20)
+
+    assert not first.is_alive() and not second.is_alive()
+    assert not errors, errors
+    assert set(results) == {'甲', '乙'}, results
+    assert not overlapped, '第二个补流水请求没有等待同一张卡上的前一笔提交'
+
+    final = _json(client.get(path + '/workspace', headers=auth))
+    active = next(item for item in final['groups'] if item['id'] == group['id'])
+    assert set(active['bank']) == {tx['id'], added[0]['id'], added[1]['id']}, active
+
+
+def test_确认与改归属共用同一把卡锁(continuous_case, db, admin_user, loaded, monkeypatch):
+    """确认刚把流水收进核对组时，并发的改归属不能再按旧视图报成功。"""
+    from fastapi import HTTPException
+
+    from app.sharedcard import service
+    from app.sharedcard.ctx import Ctx
+
+    path, workspace, tx, entry, payload = continuous_case
+    card_id = int(loaded['card_id'])
+    original = service._live_workspace
+    count_lock = threading.Lock()
+    reads = [0]
+    first_reading = threading.Event()
+    second_reading = threading.Event()
+    release = threading.Event()
+
+    def hooked_live_workspace(*args, **kwargs):
+        with count_lock:
+            reads[0] += 1
+            number = reads[0]
+        if number == 1:
+            first_reading.set()
+            if not release.wait(10):
+                raise TimeoutError('确认请求没有被放行')
+        elif number == 2:
+            second_reading.set()
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(service, '_live_workspace', hooked_live_workspace)
+    outcomes = {}
+
+    def confirm_group():
+        session = SessionLocal()
+        try:
+            ctx = Ctx(session, admin_user, autocommit=False)
+            outcomes['confirm'] = ('ok', service.confirm(card_id, payload, ctx))
+            ctx.commit()
+        except BaseException as exc:  # noqa: BLE001
+            session.rollback()
+            outcomes['confirm'] = ('error', exc)
+        finally:
+            session.close()
+
+    def change_owner():
+        session = SessionLocal()
+        try:
+            ctx = Ctx(session, admin_user, autocommit=False)
+            result = service.set_owner(
+                card_id, {'tx_id': tx['id'], 'book_id': entry['book_id']}, ctx)
+            outcomes['owner'] = ('ok', result)
+            ctx.commit()
+        except HTTPException as exc:
+            session.rollback()
+            outcomes['owner'] = ('http', exc.status_code)
+        finally:
+            session.close()
+
+    first = threading.Thread(target=confirm_group, daemon=True)
+    second = threading.Thread(target=change_owner, daemon=True)
+    first.start()
+    assert first_reading.wait(10)
+    second.start()
+    overlapped = second_reading.wait(0.5)
+    release.set()
+    first.join(timeout=20)
+    second.join(timeout=20)
+
+    assert not first.is_alive() and not second.is_alive()
+    assert outcomes['confirm'][0] == 'ok', outcomes
+    assert outcomes['owner'] == ('http', 409), outcomes
+    assert not overlapped, '改归属请求没有等待同一张卡上的确认提交'
+
+
 def test_补流水只能补进原来那一组(shared, client, auth, db, admin_user, loaded, cash_subjects):
     """补流水不是新建组：分录必须属于这一组，流水也不能已经被别的组占用。"""
     path, workspace, tx, top, entry, payload = _partial_case(
@@ -3735,7 +4019,8 @@ def test_导出银行交易按页面给的id列表(cross_book_case, client, auth
     assert len(rows) == 1, rows
     row = dict(zip(header, rows[0]))
     assert row["银行日期"] == tx["tx_date"]
-    assert row["金额"] == float(tx["amount_cents"]) / 100
+    assert not isinstance(row["金额"], str)
+    assert Decimal(str(row["金额"])) == Decimal(tx["amount_cents"]) / 100
     assert row["核对状态"] == "待核对"
     assert body["filename"].endswith(".xlsx")
 
@@ -3748,7 +4033,8 @@ def test_导出的金额以服务器为准_不采信页面送来的数(cross_boo
                                    "amount": 1, "rows": [{"amount": 1}]}))
     header, rows = _xlsx_rows(body)
     row = dict(zip(header, rows[0]))
-    assert row["金额"] == float(tx["amount_cents"]) / 100
+    assert not isinstance(row["金额"], str)
+    assert Decimal(str(row["金额"])) == Decimal(tx["amount_cents"]) / 100
     assert row["金额"] != 1
 
 

@@ -41,6 +41,11 @@ class Subject(Base, TimestampMixin):
         # 唯一键带上年度：同一套编码在两个年度各有一份，互不冲突。
         # 少了 year 这一维，2027 年导入一张编码相同的科目表就会撞 2026 年的行。
         UniqueConstraint("book_id", "year", "code", name="uq_subject_book_year_code"),
+        # 下面两条唯一键本身也是复合外键的目标：分录、期初和科目父级都必须
+        # 引用同一账套里的科目。id 虽然是全局主键，但单独引用它挡不住
+        # 「A 账套的分录挂 B 账套的科目」。
+        UniqueConstraint("book_id", "id", name="uq_subject_book_id"),
+        UniqueConstraint("book_id", "year", "id", name="uq_subject_book_year_id"),
         Index("ix_subject_book_year_tree", "book_id", "year", "parent_id", "sort_no"),
         # 跨年度按 (book_id, code) 查别名/银行科目（迁移 0066）。
         Index("ix_subject_book_code", "book_id", "code"),
@@ -60,6 +65,12 @@ class Subject(Base, TimestampMixin):
             ["book_id", "year"], ["book_year.book_id", "book_year.year"],
             name="fk_subject_book_year", ondelete="CASCADE",
         ),
+        ForeignKeyConstraint(
+            ["book_id", "year", "parent_id"],
+            ["subject.book_id", "subject.year", "subject.id"],
+            name="fk_subject_parent_scope",
+            deferrable=True, initially="DEFERRED",
+        ),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -73,7 +84,7 @@ class Subject(Base, TimestampMixin):
     # 完整层级路径（如「应付账款押金 › 云座2号 › 7层 › 712」），由数据库触发器自动维护，
     # 供全路径检索与展示直接读取，无需每次递归拼树（迁移 0072）。
     full_path: Mapped[str] = mapped_column(Text, default="", server_default="", nullable=False)
-    parent_id: Mapped[Optional[int]] = mapped_column(ForeignKey("subject.id"))
+    parent_id: Mapped[Optional[int]] = mapped_column(nullable=True)
     level: Mapped[int] = mapped_column(SmallInteger, default=1, nullable=False)
     # ASSET 资产 / LIABILITY 负债 / EQUITY 所有者权益 / COST 成本 / PROFIT 损益
     category: Mapped[str] = mapped_column(String(16), nullable=False)
@@ -128,6 +139,11 @@ class Voucher(Base, TimestampMixin):
             "source IN ('MANUAL','IMPORT','INVOICE','CARRY_FORWARD')",
             name="ck_voucher_source",
         ),
+        ForeignKeyConstraint(
+            ["book_id", "period_id"], ["period.book_id", "period.id"],
+            name="fk_voucher_book_period_scope",
+            deferrable=True, initially="DEFERRED",
+        ),
         Index("ix_voucher_book_date", "book_id", "voucher_date"),
         Index("ix_voucher_book_status", "book_id", "status"),
         # 按期间汇总凭证数与记账状态（coverage / 趋势 / 期间进度，迁移 0066）。
@@ -136,7 +152,7 @@ class Voucher(Base, TimestampMixin):
 
     id: Mapped[int] = mapped_column(primary_key=True)
     book_id: Mapped[int] = mapped_column(ForeignKey("book.id", ondelete="CASCADE"), nullable=False)
-    period_id: Mapped[int] = mapped_column(ForeignKey("period.id"), nullable=False)
+    period_id: Mapped[int] = mapped_column(nullable=False)
     # 凭证字 + 编号，例如 记-001
     voucher_no: Mapped[str] = mapped_column(String(32), nullable=False)
     voucher_date: Mapped[date] = mapped_column(Date, nullable=False)
@@ -181,6 +197,11 @@ class Entry(Base, TimestampMixin):
         ForeignKeyConstraint(
             ["book_id", "period_ord"], ["period.book_id", "period.ord"],
             name="fk_entry_book_period", ondelete="CASCADE",
+        ),
+        ForeignKeyConstraint(
+            ["book_id", "subject_id"], ["subject.book_id", "subject.id"],
+            name="fk_entry_book_subject_scope",
+            deferrable=True, initially="DEFERRED",
         ),
         # **库级 CHECK 约束，模型侧必须同名同义**（审计 P3-2）。
         #
@@ -246,7 +267,7 @@ class Entry(Base, TimestampMixin):
     # 派生列与来源列类型不一致，是「模型改了类型、库没跟上」那类化石的同款。
     period_ord: Mapped[int] = mapped_column(Integer, nullable=False)
     line_no: Mapped[int] = mapped_column(SmallInteger, nullable=False)
-    subject_id: Mapped[int] = mapped_column(ForeignKey("subject.id"), nullable=False)
+    subject_id: Mapped[int] = mapped_column(nullable=False)
     # DEBIT 借 / CREDIT 贷
     direction: Mapped[str] = mapped_column(String(8), nullable=False)
     amount: Mapped[Decimal] = mapped_column(Numeric(20, 2), nullable=False)

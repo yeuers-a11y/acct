@@ -26,7 +26,7 @@ def _json_default(obj: Any) -> Any:
     if isinstance(obj, (datetime, date)):
         return obj.isoformat()
     if isinstance(obj, Decimal):
-        return float(obj)
+        return str(obj)
     return jsonable_encoder(obj)
 
 

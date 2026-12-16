@@ -128,7 +128,11 @@ class SharedCardMember(Base, TimestampMixin):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     book_id: Mapped[int] = mapped_column(ForeignKey("book.id"), nullable=False)
-    card_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    card_id: Mapped[int] = mapped_column(
+        ForeignKey("sharedcard_card.id", name="fk_sharedcard_member_card",
+                   ondelete="RESTRICT"),
+        nullable=False,
+    )
     subject_code: Mapped[str] = mapped_column(String(32), nullable=False)
     subject_name: Mapped[str] = mapped_column(String(120), nullable=False, server_default="")
     #: 默认对方科目：规则没指定对方科目时用它。为空表示「这条流水暂时没有
@@ -149,7 +153,11 @@ class SharedCardRule(Base, TimestampMixin):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     book_id: Mapped[int] = mapped_column(ForeignKey("book.id"), nullable=False)
-    card_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    card_id: Mapped[int] = mapped_column(
+        ForeignKey("sharedcard_card.id", name="fk_sharedcard_rule_card",
+                   ondelete="RESTRICT"),
+        nullable=False,
+    )
     priority: Mapped[int] = mapped_column(Integer, nullable=False, server_default="100")
     match_field: Mapped[str] = mapped_column(String(16), nullable=False, server_default="cp_name")
     match_mode: Mapped[str] = mapped_column(String(16), nullable=False, server_default="contains")
@@ -165,6 +173,8 @@ class SharedCardStmt(Base, TimestampMixin):
 
     __tablename__ = "sharedcard_stmt"
     __table_args__ = (
+        UniqueConstraint("id", "book_id", name="uq_sharedcard_stmt_id_book"),
+        UniqueConstraint("id", "card_id", name="uq_sharedcard_stmt_id_card"),
         # 同一张卡同一期只能有一份对账单。PostgreSQL 把 NULL 视作互不相等，
         # 所以「解析不出期间」时这道约束不拦 —— 上传时自己再挡一次。
         UniqueConstraint("book_id", "card_id", "period_start", "period_end",
@@ -174,7 +184,11 @@ class SharedCardStmt(Base, TimestampMixin):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     book_id: Mapped[int] = mapped_column(ForeignKey("book.id"), nullable=False)
-    card_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    card_id: Mapped[int] = mapped_column(
+        ForeignKey("sharedcard_card.id", name="fk_sharedcard_stmt_card",
+                   ondelete="RESTRICT"),
+        nullable=False,
+    )
     period_start: Mapped[date | None] = mapped_column(Date)
     period_end: Mapped[date | None] = mapped_column(Date)
     filename: Mapped[str] = mapped_column(String(256), nullable=False, server_default="")
@@ -207,6 +221,13 @@ class SharedCardRow(Base):
 
     __tablename__ = "sharedcard_row"
     __table_args__ = (
+        UniqueConstraint("id", "stmt_id", name="uq_sharedcard_row_id_stmt"),
+        ForeignKeyConstraint(
+            ["stmt_id", "book_id"],
+            ["sharedcard_stmt.id", "sharedcard_stmt.book_id"],
+            name="fk_sharedcard_row_stmt_book",
+            ondelete="RESTRICT",
+        ),
         UniqueConstraint("book_id", "stmt_id", "seq",
                          name="uq_sharedcard_row_book_stmt_seq"),
         Index("ix_sharedcard_row_stmt", "stmt_id"),
@@ -240,6 +261,18 @@ class SharedCardAlloc(Base, TimestampMixin):
 
     __tablename__ = "sharedcard_alloc"
     __table_args__ = (
+        ForeignKeyConstraint(
+            ["stmt_id", "card_id"],
+            ["sharedcard_stmt.id", "sharedcard_stmt.card_id"],
+            name="fk_sharedcard_alloc_stmt_card",
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["row_id", "stmt_id"],
+            ["sharedcard_row.id", "sharedcard_row.stmt_id"],
+            name="fk_sharedcard_alloc_row_stmt",
+            ondelete="RESTRICT",
+        ),
         UniqueConstraint("book_id", "stmt_id", "row_id",
                          name="uq_sharedcard_alloc_book_stmt_row"),
         Index("ix_sharedcard_alloc_stmt", "stmt_id"),
@@ -248,7 +281,11 @@ class SharedCardAlloc(Base, TimestampMixin):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     book_id: Mapped[int] = mapped_column(ForeignKey("book.id"), nullable=False)
-    card_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    card_id: Mapped[int] = mapped_column(
+        ForeignKey("sharedcard_card.id", name="fk_sharedcard_alloc_card",
+                   ondelete="RESTRICT"),
+        nullable=False,
+    )
     stmt_id: Mapped[int] = mapped_column(Integer, nullable=False)
     row_id: Mapped[int] = mapped_column(Integer, nullable=False)
     seq: Mapped[int] = mapped_column(Integer, nullable=False)
@@ -290,11 +327,19 @@ class SharedCardRecon(Base):
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
     book_id: Mapped[int] = mapped_column(ForeignKey("book.id"), nullable=False)
-    card_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    card_id: Mapped[int] = mapped_column(
+        ForeignKey("sharedcard_card.id", name="fk_sharedcard_recon_card",
+                   ondelete="RESTRICT"),
+        nullable=False,
+    )
     kind: Mapped[str] = mapped_column(String(12), nullable=False)
     group_key: Mapped[str] = mapped_column(String(36), nullable=False)
     root_id: Mapped[int | None] = mapped_column(BigInteger)
-    bank_row_id: Mapped[int | None] = mapped_column(Integer, unique=True)
+    bank_row_id: Mapped[int | None] = mapped_column(
+        ForeignKey("sharedcard_row.id", name="fk_sharedcard_recon_bank_row",
+                   ondelete="RESTRICT"),
+        unique=True,
+    )
     entry_id: Mapped[int | None] = mapped_column(Integer, unique=True)
     payload: Mapped[dict] = mapped_column(JSONB, nullable=False)
     created_at: Mapped[datetime] = mapped_column(

@@ -284,7 +284,7 @@ def _subject_buckets(db, book_id: int, year: int, subjects: list[Subject],
 
 
 def _change_pct(current: Decimal, base: Decimal) -> Optional[str]:
-    """同比变化百分比（显式 BANKER 舍入）。基数 <= 0 时返回 None 避免符号反转误导。"""
+    """同比变化百分比（显式 HALF_UP 舍入）。基数 <= 0 时返回 None 避免符号反转误导。"""
     if base <= 0:
         return None
     value = ((current - base) / base * Decimal(100)).quantize(

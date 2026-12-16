@@ -924,6 +924,17 @@ def commit(db: Session, batch: ImportBatch, user: SysUser) -> dict:
     from app.accounting import vouchers as svc
     from app.accounting import organize as svc_organize
 
+    # 调用方可能拿的是页面早先读到的 PENDING 对象。状态判断必须发生在拿到
+    # 批次行锁之后：与另一个提交或作废请求并发时，先读完再写会让后到者覆盖
+    # 已提交结果，而工作簿不带凭证号时两边还会各自合法地领到不同的号。
+    batch = db.scalar(
+        select(ImportBatch)
+        .where(ImportBatch.id == batch.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if batch is None:
+        raise ValueError("导入批次不存在")
     if batch.status != "PENDING":
         raise ValueError(f"该导入批次已是「{batch.status}」状态，不能重复提交")
 
@@ -1034,6 +1045,14 @@ def commit(db: Session, batch: ImportBatch, user: SysUser) -> dict:
 
 
 def discard(db: Session, batch: ImportBatch) -> None:
+    batch = db.scalar(
+        select(ImportBatch)
+        .where(ImportBatch.id == batch.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if batch is None:
+        raise ValueError("导入批次不存在")
     if batch.status != "PENDING":
         raise ValueError(f"该导入批次已是「{batch.status}」状态")
     batch.status = "DISCARDED"

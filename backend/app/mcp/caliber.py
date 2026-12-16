@@ -681,7 +681,7 @@ def build_subject_paths_from_loaded(subjects: Iterable[Subject]) -> dict[int, st
         chain: list[str] = []
         seen: set[int] = set()
         cur_id: Optional[int] = sid
-        while cur_id is not None and cur_id not in seen and len(chain) < 16:
+        while cur_id is not None and cur_id not in seen:
             seen.add(cur_id)
             node = by_id.get(cur_id)
             if node is None:
@@ -724,9 +724,7 @@ def build_subject_paths(db: Session, subjects: Iterable[Subject]) -> dict[int, s
         for s in missing
     }
     frontier = {pid for pid, _name in nodes.values() if pid is not None and pid not in nodes}
-    depth = 0
-    while frontier and depth < 16:
-        depth += 1
+    while frontier:
         rows = db.execute(
             select(Subject.id, Subject.parent_id, Subject.name, Subject.full_path)
             .where(Subject.id.in_(frontier))
@@ -750,7 +748,7 @@ def build_subject_paths(db: Session, subjects: Iterable[Subject]) -> dict[int, s
         seen: set[int] = set()
         cur: Optional[int] = sid
         prefix = ""
-        while cur is not None and cur not in seen and len(chain) < 16:
+        while cur is not None and cur not in seen:
             seen.add(cur)
             if cur in out:
                 prefix = out[cur]
@@ -771,7 +769,7 @@ def build_subject_paths(db: Session, subjects: Iterable[Subject]) -> dict[int, s
 
 
 def subject_path_cte(scope_clause=None, *, name: str = "subj_path"):
-    """构造 PostgreSQL 递归 CTE，输出 ``(id, path)``，支持全路径过滤与排序（深度上限 16）。"""
+    """构造 PostgreSQL 递归 CTE，输出 ``(id, path)``，支持全路径过滤与排序。"""
     anchor = select(
         Subject.id.label("id"),
         cast(Subject.name, Text).label("path"),
@@ -785,7 +783,7 @@ def subject_path_cte(scope_clause=None, *, name: str = "subj_path"):
         child.id.label("id"),
         (base.c.path + literal(SUBJECT_PATH_SEP) + child.name).label("path"),
         (base.c.depth + 1).label("depth"),
-    ).where(child.parent_id == base.c.id, base.c.depth < 16)
+    ).where(child.parent_id == base.c.id)
     return base.union_all(rec)
 
 

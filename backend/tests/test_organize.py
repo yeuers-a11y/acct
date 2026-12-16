@@ -20,17 +20,17 @@ from app.accounting.organize import (
     split_no,
 )
 from app.accounting.vouchers import delete_voucher
-from app.models import Subject, Voucher
+from app.models import AuditLog, Subject, Voucher
 
 
-def _mk(db, book, admin_user, subjects, date_, no=None, amount=10):
+def _mk(db, book, admin_user, subjects, date_, no=None, amount=10, source="MANUAL"):
     from datetime import date as _d
 
     from app.accounting.vouchers import create_voucher
     d = _d.fromisoformat(date_) if isinstance(date_, str) else date_
     v = create_voucher(
         db, book_id=book.id, user=admin_user, voucher_date=d,
-        voucher_no=no,
+        voucher_no=no, source=source,
         entries=[
             {"subject_id": subjects["1002"].id, "direction": "DEBIT",
              "amount": str(amount), "summary": "x"},
@@ -148,11 +148,10 @@ def test_只有升序没有倒序(db, book, periods, subjects, admin_user):
 
 def test_结转损益排在最后(db, book, periods, subjects, admin_user):
     a = _mk(db, book, admin_user, subjects, "2026-01-05", no="记0001")
-    cf1 = _mk(db, book, admin_user, subjects, "2026-01-31", no="记0002")
-    cf2 = _mk(db, book, admin_user, subjects, "2026-01-31", no="记0003")
-    for v in (cf1, cf2):
-        v.source = "CARRY_FORWARD"
-    db.commit()
+    cf1 = _mk(db, book, admin_user, subjects, "2026-01-31", no="记0002",
+              source="CARRY_FORWARD")
+    cf2 = _mk(db, book, admin_user, subjects, "2026-01-31", no="记0003",
+              source="CARRY_FORWARD")
 
     plans = plan_organize(db, book_id=book.id, period_id=periods[1].id, strategy="SORT_DATE")
     new_no = {c.voucher_id: c.new_no for c in plans[0].changes}
@@ -276,9 +275,9 @@ def test_导入进来的损益结转凭证也垫底(db, book, periods, subjects,
     from app.models import Entry
 
     m1 = _mk(db, book, admin_user, subjects, "2026-01-05", no="记0001")
-    cf = _mk(db, book, admin_user, subjects, "2026-01-20", no="记0002")
+    cf = _mk(db, book, admin_user, subjects, "2026-01-20", no="记0002",
+             source="IMPORT")
     m3 = _mk(db, book, admin_user, subjects, "2026-01-25", no="记0003")
-    cf.source = "IMPORT"          # 导入进来的结转凭证就是这样
     cf.entries[0].summary = "期间损益结转"
     db.commit()
     assert cf.source != "CARRY_FORWARD", "这个用例的前提就是它不是系统生成的"
@@ -317,9 +316,8 @@ def test_结转凭证垫底_录入单在前(db, book, periods, subjects, admin_u
     """
     m1 = _mk(db, book, admin_user, subjects, "2026-01-05", no="记0001")
     m2 = _mk(db, book, admin_user, subjects, "2026-01-06", no="记0003")
-    cf = _mk(db, book, admin_user, subjects, "2026-01-31", no="记0002")
-    cf.source = "CARRY_FORWARD"
-    db.commit()
+    cf = _mk(db, book, admin_user, subjects, "2026-01-31", no="记0002",
+             source="CARRY_FORWARD")
 
     apply_organize(db, book_id=book.id, user=admin_user,
                    period_id=periods[1].id, strategy="SORT_DATE")
@@ -331,10 +329,9 @@ def test_结转凭证垫底_录入单在前(db, book, periods, subjects, admin_u
 
 def test_按当前顺序重排时结转也在最后(db, book, periods, subjects, admin_user):
     """RENUM 保持存储顺序，但结转键在最高位，所以照样垫底。"""
-    cf = _mk(db, book, admin_user, subjects, "2026-01-10", no="记0001")
-    cf.source = "CARRY_FORWARD"
+    cf = _mk(db, book, admin_user, subjects, "2026-01-10", no="记0001",
+             source="CARRY_FORWARD")
     m = _mk(db, book, admin_user, subjects, "2026-01-20", no="记0002")
-    db.commit()
 
     apply_organize(db, book_id=book.id, user=admin_user,
                    period_id=periods[1].id, strategy="RENUM")
@@ -376,6 +373,21 @@ def test_整账套整理按期间分组(db, book, periods, subjects, admin_user)
     db.expire_all()
     nos = sorted(n for _i, n in _nos(db, book))
     assert nos == ["记0001", "记0001"]            # 各自期间内都压成 0001
+
+
+def test_整账套整理的审计快照保留每一期的旧号(
+        db, book, periods, subjects, admin_user):
+    first = _mk(db, book, admin_user, subjects, "2026-01-05", no="记0005")
+    second = _mk(db, book, admin_user, subjects, "2026-02-05", no="记0005")
+
+    apply_organize(db, book_id=book.id, user=admin_user, strategy="RENUM")
+    row = db.scalar(
+        select(AuditLog).where(
+            AuditLog.book_id == book.id, AuditLog.action == "ORGANIZE")
+    )
+    old = (row.before or {})["old"]
+    assert old[str(first.id)] == "记0005"
+    assert old[str(second.id)] == "记0005"
 
 
 def test_未知整理方式报错(db, book, admin_user):
@@ -422,13 +434,13 @@ def test_结转判据按期间收窄后集合不变(db, book, periods, subjects,
     from app.accounting.organize import carry_forward_clause
     from app.models import Voucher
 
-    cf = _mk(db, book, admin_user, subjects, "2026-01-20", no="记0001")
-    cf.source = "IMPORT"          # 导入进来的结转凭证（生产上全是这种）
+    cf = _mk(db, book, admin_user, subjects, "2026-01-20", no="记0001",
+             source="IMPORT")
     cf.entries[0].summary = "期间损益结转"
     # 另一条命中分支：靠 source 认出来的结转凭证，摘要里没有那个短语。
     # 不收窄的判据里这条分支不问期间，收窄之后它也必须还在。
-    cf2 = _mk(db, book, admin_user, subjects, "2026-01-21", no="记0002")
-    cf2.source = "CARRY_FORWARD"
+    cf2 = _mk(db, book, admin_user, subjects, "2026-01-21", no="记0002",
+              source="CARRY_FORWARD")
     db.commit()
 
     def _hit(clause):
@@ -455,8 +467,8 @@ def test_结转判据不收窄时与从前一样(db, book, periods, subjects, ad
     from app.accounting.organize import carry_forward_clause
     from app.models import Voucher
 
-    cf = _mk(db, book, admin_user, subjects, "2026-01-20", no="记0001")
-    cf.source = "IMPORT"
+    cf = _mk(db, book, admin_user, subjects, "2026-01-20", no="记0001",
+             source="IMPORT")
     cf.entries[0].summary = "期间损益结转"
     db.commit()
 

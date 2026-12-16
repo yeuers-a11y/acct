@@ -439,7 +439,7 @@ def import_subjects(
         # 导入科目表就是初始化第 1 步的完成动作 —— 无论这个动作是从初始化
         # 向导里点的，还是从「科目表」页面上点的。与 SET_OPENINGS 的标记
         # 一样放在同一个事务里：状态与数据要么一起成立，要么一起回滚。
-        mark_subjects_ready(db, book_year, "IMPORT")
+        mark_subjects_ready(db, book_year, "IMPORT", refresh_source=True)
         log(
             db,
             action="IMPORT_SUBJECTS",

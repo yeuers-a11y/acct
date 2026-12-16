@@ -24,6 +24,7 @@ from decimal import Decimal
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from app.core.business_time import business_today
 from app.ledger.engine import ZERO, LedgerEngine
 from app.models import Book, Subject, Voucher
 from app.taxdecl import forms as F
@@ -607,7 +608,7 @@ def _missing_filings(filings: list[Filing],
     四个季度都有上传（哪怕某一类缺）时，再要求一份整年度所得税年报；
     季度都没齐、或账套本来就没有完整四季时，不催年报。
     """
-    today = today or date.today()
+    today = today or business_today()
     if not filings:
         return
     years = {f.year for f in filings if f.year}

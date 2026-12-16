@@ -79,7 +79,9 @@ def _age_days(obj_last_modified: Optional[datetime], now: datetime) -> float:
 
 
 def plan_deletions(objects: Iterable, tier: str, keep_days: int,
-                   now: datetime) -> list[tuple[str, float]]:
+                   now: datetime,
+                   protected_dirs: Optional[set[str]] = None
+                   ) -> list[tuple[str, float]]:
     """从已列出的对象里挑出该删的。纯函数，好测。
 
     **月度在这里也早退**，而不仅仅是在 :func:`apply_retention` 里被跳过。
@@ -90,9 +92,33 @@ def plan_deletions(objects: Iterable, tier: str, keep_days: int,
     """
     if tier == TIER_MONTHLY or keep_days <= 0:
         return []
+    ours = [obj for obj in objects if obj.key.endswith(_OUR_SUFFIX)]
+    protected = protected_dirs or set()
+    newest: dict[str, tuple[datetime, str]] = {}
+    protected_unknown: set[str] = set()
+    for obj in ours:
+        directory = obj.key.rsplit("/", 1)[0]
+        if directory not in protected:
+            continue
+        lm = obj.last_modified
+        if not isinstance(lm, datetime):
+            protected_unknown.add(directory)
+            continue
+        if lm.tzinfo is None:
+            lm = lm.replace(tzinfo=timezone.utc)
+        lm = lm.astimezone(timezone.utc)
+        current = newest.get(directory)
+        if current is None or (lm, obj.key) > current:
+            newest[directory] = (lm, obj.key)
+
     out = []
-    for obj in objects:
-        if not obj.key.endswith(_OUR_SUFFIX):
+    for obj in ours:
+        directory = obj.key.rsplit("/", 1)[0]
+        # 一个目标正在备份，失败的外部表现是「这次没有新对象」，而不是「旧对象
+        # 可以一起清掉」。保留它最近一份；若目录里还混着时间不可识别的对象，
+        # 我们连哪份最新都无法确定，整组这轮都不删。
+        if (directory in protected_unknown
+                or (directory in newest and newest[directory][1] == obj.key)):
             continue
         age = _age_days(obj.last_modified, now)
         if age > keep_days:
@@ -102,7 +128,8 @@ def plan_deletions(objects: Iterable, tier: str, keep_days: int,
 
 def apply_retention(bucket, prefix: str, keep_days: dict[str, int],
                     now: Optional[datetime] = None,
-                    dry_run: bool = False) -> list[Deleted]:
+                    dry_run: bool = False,
+                    protected_dirs: Optional[set[str]] = None) -> list[Deleted]:
     """按档位清理过期产物，返回实际（dry_run 时为将）删掉的对象。"""
     now = now or datetime.now(timezone.utc)
     deleted: list[Deleted] = []
@@ -118,7 +145,8 @@ def apply_retention(bucket, prefix: str, keep_days: dict[str, int],
             continue
         p = tier_mod.tier_prefix(prefix, t)
         objects = list(iter_objects(bucket, p))
-        for key, age in plan_deletions(objects, t, keep, now):
+        for key, age in plan_deletions(
+                objects, t, keep, now, protected_dirs=protected_dirs):
             if not dry_run:
                 # **对象受保留策略保护（WORM / 合规保留）时，删不掉是正常的。**
                 # 那种桶里「删不掉」= 保留策略在正常工作；把它算成清理失败，

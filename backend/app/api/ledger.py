@@ -62,7 +62,7 @@ def _period(db: Session, book_id: int, period_id: int | None) -> Period:
 def balance(book_id: int, period_id: Optional[int] = None,
             from_period_id: Optional[int] = None,
             book: Book = Depends(get_my_book),
-            db: Session = Depends(get_db), include_unposted: bool = Query(False),
+            db: Session = Depends(get_db), include_unposted: bool = Query(True),
             request: Request = None):
     """科目余额表。带 ``from_period_id`` 就是查**一段连续区间**（止期仍是 period_id）。"""
     period = _period(db, book.id, period_id)
@@ -109,7 +109,7 @@ def balance(book_id: int, period_id: Optional[int] = None,
 def general(book_id: int, period_id: Optional[int] = None, from_period_id: Optional[int] = None,
             subject_id: Optional[int] = None,
             book: Book = Depends(get_my_book), db: Session = Depends(get_db),
-            include_unposted: bool = Query(False), leaf_only: bool = Query(False),
+            include_unposted: bool = Query(True), leaf_only: bool = Query(False),
             request: Request = None):
     """总账（用友式）：**选一个一级科目**，看它在这段区间里的月度台账。"""
     to_period = _period(db, book.id, period_id)
@@ -172,7 +172,7 @@ def general(book_id: int, period_id: Optional[int] = None, from_period_id: Optio
 @router.get("/detail")
 def detail(book_id: int, subject_id: int, period_id: Optional[int] = None,
            from_period_id: Optional[int] = None, book: Book = Depends(get_my_book),
-           db: Session = Depends(get_db), include_unposted: bool = Query(False),
+           db: Session = Depends(get_db), include_unposted: bool = Query(True),
            from_subject_id: Optional[int] = None, to_subject_id: Optional[int] = None,
            request: Request = None):
     """明细账。倒置区间由 ``queries.detail_ledger`` 自己挡（400，同一条消息）。"""

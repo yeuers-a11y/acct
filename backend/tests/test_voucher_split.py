@@ -18,12 +18,16 @@ from sqlalchemy import select, update
 
 from app.accounting.organize import NO_WIDTH, check_period, split_no
 from app.accounting.vouchers import (
+    VoucherVersionConflict,
     create_voucher,
     side_totals,
     split_preview,
     split_voucher,
+    update_voucher,
+    version_token,
 )
-from app.models import AuditLog, Entry, Period, Subject, Voucher
+from app.models import (AuditLog, Entry, InvoiceBatch, InvoiceRecord, Period,
+                        Subject, Voucher)
 
 
 # --------------------------------------------------------------------- 夹具
@@ -125,6 +129,26 @@ def test_原凭证的id与号都不变_只是行数少了(db, book, admin_user, 
     assert original.voucher_no == old_no
     assert [e.line_no for e in original.entries] == [1, 2]
     assert [e.line_no for e in result["created"].entries] == [1, 2]
+
+
+def test_拆分推进原凭证版本_旧页面不能写回拆前分录(db, book, admin_user, subjects):
+    voucher = _make(db, book, admin_user, subjects, PAIR_A + PAIR_B)
+    old_token = version_token(voucher.updated_at)
+
+    result = split_voucher(db, voucher, admin_user, 2)
+    original = result["original"]
+
+    assert version_token(original.updated_at) != old_token
+    stale_entries = _entries(subjects, PAIR_A + PAIR_B)
+    with pytest.raises(VoucherVersionConflict):
+        update_voucher(
+            db, original, admin_user,
+            {"entries": stale_entries},
+            expected_version=old_token,
+        )
+    db.rollback()
+    fresh = db.get(Voucher, voucher.id)
+    assert len(fresh.entries) == 2
 
 
 def test_新凭证沿用日期与摘要_附单据数留在原凭证(db, book, admin_user, subjects):
@@ -352,6 +376,31 @@ def test_已记账不能拆(db, book, admin_user, subjects):
     # 提示必须指名那个**现在还存在的**入口 —— 凭证列表上的「反记账」早撤了
     assert "期末结账" in str(ei.value)
     db.rollback()
+
+
+def test_发票关联的凭证不能拆(db, book, admin_user, subjects):
+    voucher = _make(db, book, admin_user, subjects, PAIR_A + PAIR_B)
+    batch = InvoiceBatch(
+        book_id=book.id, filename="发票.pdf", status="COMMITTED",
+    )
+    db.add(batch)
+    db.flush()
+    record = InvoiceRecord(
+        batch_id=batch.id, book_id=book.id, page_index=0,
+        invoice_no="001", invoice_type="INPUT", status="COMMITTED",
+        payload={}, voucher_id=voucher.id,
+    )
+    db.add(record)
+    db.commit()
+
+    with pytest.raises(ValueError, match="已关联发票"):
+        split_preview(db, voucher)
+    with pytest.raises(ValueError, match="已关联发票"):
+        split_voucher(db, voucher, admin_user, 2)
+
+    db.expire_all()
+    assert len(db.get(Voucher, voucher.id).entries) == 4
+    assert db.get(InvoiceRecord, record.id).voucher_id == voucher.id
 
 
 def test_已结账期间不能拆(db, book, admin_user, subjects):

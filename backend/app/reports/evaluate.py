@@ -678,7 +678,7 @@ def evaluate(
         # 通道（没结转时必须是空数组），口径说明是常驻的，两回事。
         "display_scale": {
             "decimals": 2,
-            "rounding": "HALF_EVEN",
+            "rounding": "HALF_UP",
             # 口径说明**跟着这一次求值的实际口径走**：报表现在默认含未记账
             # 凭证（2026-12-08 起），显式传 ``include_unposted=False``
             # 时这句话必须跟着变 —— 否则页面上写的口径与页面上算的数对不上。

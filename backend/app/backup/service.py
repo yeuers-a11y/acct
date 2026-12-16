@@ -26,6 +26,7 @@ from __future__ import annotations
 import logging
 import os
 import tempfile
+import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -276,7 +277,13 @@ def _run_backup_with_bucket(db: Session, cfg: dict, bucket, *, actor=None,
         if tier not in ("daily", "weekly", "monthly"):
             raise ValueError(f"未知备份档位 {tier!r}，可选：daily/weekly/monthly")
         moment = tier_mod.local_now(now_utc)
-        key = tier_mod.object_key(cfg["prefix"], tier, scope, book_id, moment)
+        # 键里的秒级时间只负责可读性，不是唯一身份。手动备份与定时任务可以
+        # 在同一秒覆盖同一账套；若直接用它当键，后上传的一份会覆盖前一份，
+        # 两条成功记录却保留不同的校验和。每次实际上传都带一个随机标识，
+        # 让并发运行各自留下完整制品。
+        key = tier_mod.object_key(
+            cfg["prefix"], tier, scope, book_id, moment,
+            token=uuid.uuid4().hex[:12])
         tmp = _new_temp(workdir, label)
         cipher_path = None
         started = datetime.now(timezone.utc)
@@ -285,23 +292,24 @@ def _run_backup_with_bucket(db: Session, cfg: dict, bucket, *, actor=None,
             status=STATUS_FAILED, oss_key="", started_at=started,
         )
         try:
-            # **原件先进池子，再导快照。** 顺序不能反：快照里带着一张
-            # 「这一份备份带了哪些原件」的清单，而原件本身在池子里 ——
-            # 先传快照再传原件，中途挂掉就留下一份**指向空原件**的备份，
-            # 而它看上去跟好的一样。原件传失败（网络、权限、桶不通）时，
-            # 这一整个目标判失败，不产出快照。
-            sources = files_mod.collect(db, scope, book_id)
-            # **收完清单就把只读事务结束掉。** 下一步是往 OSS 传原件 ——
-            # 首次大备份按分钟计，这期间连接会一直 idle in transaction：
-            # 占着该 worker 的池名额，还持着快照 xmin，让 VACUUM 清不掉
-            # 这之后删掉的死行（审计清理、凭证删除都在删行）。
-            # 快照导出走的是另开的 REPEATABLE READ 连接，不依赖这个事务。
+            # **先把数据库与原件清单从同一个 REPEATABLE READ 快照里导出，再传。**
+            # 清单不能另用一个更早的事务先查：中间新增的发票/申报会出现在
+            # 数据库快照里，却永远不在原件清单里。导出只在本地写临时文件，
+            # 传上 OSS 时仍坚持原件先进池子、快照最后上传，避免留下指向
+            # 空池子的备份。
             db.commit()
-            manifest, file_stats = files_mod.upload_pool(bucket, cfg["prefix"], sources)
             stats = export_mod.export_scope(
                 db, scope=scope, book_id=book_id, book_label=label,
                 out_path=tmp, now=now_utc,
-                files_manifest=files_mod.manifest_section(manifest))
+                files_collector=lambda conn: files_mod.collect_for_snapshot(
+                    conn, scope, book_id))
+            manifest, file_stats = files_mod.upload_pool(
+                bucket, cfg["prefix"], stats.file_sources or [])
+            expected = files_mod.read_manifest(
+                {"header": {"files": stats.files_manifest}})
+            if manifest != expected:
+                raise export_mod.ExportRefused(
+                    "原件在快照生成后发生了变化，本次制品未上传；请重新运行备份")
             # **上传的就是这份 gzip 本身**（2026-10-26 起不再在客户端加密），
             # 所以校验和与字节数直接取导出那一层的 —— 那已经是**压缩后**、
             # 写进文件里的那串字节，正是 OSS 上存着的那份。
@@ -344,8 +352,16 @@ def _run_backup_with_bucket(db: Session, cfg: dict, bucket, *, actor=None,
     prune_error: Optional[str] = None
     if prune:
         try:
+            protected_dirs = {
+                tier_mod.object_key(
+                    cfg["prefix"], tier, scope, book_id, now_utc
+                ).rsplit("/", 1)[0]
+                for scope, book_id, _label, _book in targets
+                for tier in ("daily", "weekly")
+            }
             deleted = retention.apply_retention(
-                bucket, cfg["prefix"], cfg_mod.retention_days(db), now=now_utc)
+                bucket, cfg["prefix"], cfg_mod.retention_days(db), now=now_utc,
+                protected_dirs=protected_dirs)
         except Exception as exc:                       # noqa: BLE001
             prune_error = f"{type(exc).__name__}: {exc}"
             logger.warning("OSS 备份已完成，但清理过期产物失败：%s",

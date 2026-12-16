@@ -27,6 +27,7 @@ from decimal import Decimal
 from typing import Any, Optional
 
 from sqlalchemy import delete, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.models import Book, BookYear, Period, PeriodOpening, Subject
@@ -50,9 +51,22 @@ def ensure_book_year(db: Session, book: Book, year: int) -> BookYear:
     created = BookYear(
         book_id=book.id, year=year, subject_code_rule=book.subject_code_rule
     )
-    db.add(created)
-    db.flush()
-    return created
+    try:
+        with db.begin_nested():
+            db.add(created)
+            db.flush()
+        return created
+    except IntegrityError as exc:
+        if "uq_book_year" not in str(getattr(exc, "orig", exc)):
+            raise
+        row = db.scalar(
+            select(BookYear).where(
+                BookYear.book_id == book.id, BookYear.year == year)
+            .execution_options(populate_existing=True)
+        )
+        if row is None:
+            raise
+        return row
 
 
 def book_year_of(db: Session, book_id: int, year: int) -> Optional[BookYear]:

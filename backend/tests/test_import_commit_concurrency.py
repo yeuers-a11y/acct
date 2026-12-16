@@ -268,3 +268,21 @@ def test_两个并发提交只会导入一次(db, book, admin_user, pending_batc
         f"并发提交把同一批凭证导了两遍：账上 {total} 张，成功那一次只说导入 "
         f"{created} 张。旧实现会在这里拿到 {created * 2} —— 凭证号不同、"
         "唯一约束不触发，用户点一次确认账上多出一份。")
+
+
+def test_旧PENDING对象不能把已提交批次改作废(db, book, admin_user, pending_batch):
+    stale_pending = pending_batch
+    with SessionLocal() as other:
+        other_book = other.get(Book, book.id)
+        other_user = other.get(SysUser, admin_user.id)
+        result = commit_import(
+            pending_batch.id, book=other_book, db=other, _link=None, user=other_user)
+        assert result["ok"] is True
+
+    with pytest.raises(ValueError, match="COMMITTED"):
+        svc_import.discard(db, stale_pending)
+    db.rollback()
+    db.expire_all()
+    current = db.get(ImportBatch, pending_batch.id)
+    assert current.status == "COMMITTED"
+    assert _voucher_count(db, book.id) == _EXPECTED

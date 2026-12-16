@@ -30,7 +30,8 @@ from __future__ import annotations
 from datetime import date
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, text
+from sqlalchemy.exc import DBAPIError
 
 from app.accounting import periods as svc
 from app.accounting.vouchers import create_voucher
@@ -119,6 +120,33 @@ def test_客户端正常来源仍然可用(db, book, subjects, admin_user, clien
     r = client.post(f"/api/books/{book.id}/vouchers", headers=auth, json=payload)
     assert r.status_code == 201, r.text[:300]
     assert r.json()["source"] == "MANUAL"
+
+
+def test_数据库拒绝在记账时把普通凭证改标成结转凭证(
+    db, book, admin_user, subjects, make_voucher
+):
+    voucher = make_voucher(
+        "2026-01-10",
+        dr=[("1002", 100, "x")],
+        cr=[("5001", 100, "x")],
+        posted=False,
+    )
+
+    with pytest.raises(DBAPIError, match="来源创建后不可修改"):
+        db.execute(
+            text(
+                "UPDATE voucher SET status = 'POSTED', source = 'CARRY_FORWARD' "
+                "WHERE id = :id"
+            ),
+            {"id": voucher.id},
+        )
+        db.commit()
+    db.rollback()
+
+    row = db.execute(
+        select(Voucher.status, Voucher.source).where(Voucher.id == voucher.id)
+    ).one()
+    assert tuple(row) == ("UNPOSTED", "MANUAL")
 
 
 # --------------------------------------------------------------------- 2. 豁免只认 internal

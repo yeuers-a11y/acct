@@ -14,8 +14,8 @@
   ``unit="元"``、``sign="借正贷负"``、``summary``、``total``、``returned``、
   ``truncated``（恒显式布尔值）、可选 ``notes``（自然语言）与 ``next``（可直接调用的
   结构化下一步参数）；
-* **符号与数字统一**：金额统一为裸 JSON 数字（由两位小数字符串精确转换，不经浮点运算），
-  方向统一单字母 ``D`` / ``C``（银行侧 ``IN`` / ``OUT``），全站余额统一 ``借正贷负``；
+* **符号与数字统一**：金额统一为两位小数字符串，不经浮点转换；方向统一单字母
+  ``D`` / ``C``（银行侧 ``IN`` / ``OUT``），全站余额统一 ``借正贷负``；
   科目全路径 ``sp`` 仅在每个科目首次出现时给出，后续行省略以节省 token；
 * **错误可行动**：失败时同样输出合法 JSON，剥离内部 Python 栈帧噪音，附带合法值域、
   示例与可自愈的 ``next`` 建议。
@@ -31,9 +31,12 @@ from typing import Any, Optional
 
 from mcp.types import CallToolResult, TextContent
 
+from app.core.money import money_str
+
 log = logging.getLogger("cwq")
 
 _ZERO = Decimal("0")
+_ZERO_MONEY = "0.00"
 
 #: 两位小数金额字符串匹配（正负整数 + 恰好两位小数）。
 _MONEY_RE = re.compile(r"^(-?\d+)\.(\d{2})$")
@@ -314,54 +317,32 @@ def _to_decimal(val: Any) -> Optional[Decimal]:
     return None
 
 
-def _dec_to_json_num(dec: Decimal) -> int | float | str:
-    """将 ``Decimal`` 精确转为 JSON 裸数字（整数输出 int，小数经往返校验输出 float，绝不走浮点运算）。"""
-    if dec == _ZERO:
-        return 0
-    norm = dec.normalize()
-    sign, digits, exp = norm.as_tuple()
-    if isinstance(exp, int) and exp >= 0:
-        return int(norm)
-    text = format(norm, "f")
-    if "." in text:
-        text = text.rstrip("0").rstrip(".")
-    if not text or text == "-0":
-        return 0
-    if "." not in text:
-        return int(text)
-    fval = float(text)
-    if str(fval) == text:
-        return fval
-    return text
+def _dec_to_json_num(dec: Decimal) -> str:
+    """金额统一输出两位小数的字符串，不生成 JSON 浮点数。
+
+    函数名保留是为了不改动几十处金额字段的调用形状；它已经不产生裸数字。
+    """
+    return money_str(dec)
 
 
 def _money_num(val: Any, *, key: Optional[str] = None) -> Any:
-    """将两位小数金额字符串安全转为 JSON 裸数字；非金额字段保持原值。"""
+    """把金额字段规范成两位小数字符串；非金额字段保持原值。"""
     if val is None or isinstance(val, bool):
         return val
     if key in _NON_MONEY_KEYS:
         return val
-    if isinstance(val, (int, float)):
-        if isinstance(val, float) and val.is_integer():
-            return int(val)
-        return val
-    if isinstance(val, Decimal):
-        return _dec_to_json_num(val)
+    if isinstance(val, (int, float, Decimal)):
+        dec = _to_decimal(val)
+        return _dec_to_json_num(dec) if dec is not None else val
     if isinstance(val, str):
         m = _MONEY_RE.match(val)
         if m:
-            whole, frac = m.group(1), m.group(2)
-            if frac == "00":
-                return int(whole)
-            trimmed = frac.rstrip("0")
-            text = f"{whole}.{trimmed}"
-            fval = float(text)
-            return fval if str(fval) == text else text
+            return _dec_to_json_num(Decimal(val))
     return val
 
 
 def _signed_balance_num(amount: Any, side: Optional[str]) -> Any:
-    """按「借正贷负」把非负余额 + 方向（借/贷/平）转为带符号裸数字。"""
+    """按「借正贷负」把非负余额 + 方向转成带符号的两位小数金额字符串。"""
     dec = _to_decimal(amount)
     if dec is None:
         return _money_num(amount)
@@ -370,7 +351,7 @@ def _signed_balance_num(amount: Any, side: Optional[str]) -> Any:
     if side == "借":
         return _dec_to_json_num(abs(dec))
     if side == "平":
-        return 0
+        return _ZERO_MONEY
     return _dec_to_json_num(dec)
 
 
@@ -744,7 +725,7 @@ def _strip_empty(d: dict[str, Any]) -> dict[str, Any]:
 
 
 def _generic_clean(obj: Any, *, key: Optional[str] = None) -> Any:
-    """通用递归清理：金额转裸数字、方向转 D/C、省略所有 null 与非自由文本空串。"""
+    """通用递归清理：金额保留两位小数字符串、方向转 D/C、省略空值。"""
     if obj is None or isinstance(obj, bool):
         return obj
     if isinstance(obj, (int, float)):
@@ -1061,12 +1042,12 @@ def _compact_balance_rows(raw_rows: list[Any], *, seen_codes: set[str]) -> list[
             "sp": _emit_sp(r.get("path"), name, code, seen_codes),
             "cat": r.get("category_name") or r.get("category"),
             "dr": _short_dir(r.get("direction")),
-            "open": open_num if open_num is not None else 0,
-            "p_dr": p_dr if p_dr is not None else 0,
-            "p_cr": p_cr if p_cr is not None else 0,
-            "ytd_dr": ytd_dr if ytd_dr is not None else 0,
-            "ytd_cr": ytd_cr if ytd_cr is not None else 0,
-            "bal": bal_num if bal_num is not None else 0,
+            "open": open_num if open_num is not None else _ZERO_MONEY,
+            "p_dr": p_dr if p_dr is not None else _ZERO_MONEY,
+            "p_cr": p_cr if p_cr is not None else _ZERO_MONEY,
+            "ytd_dr": ytd_dr if ytd_dr is not None else _ZERO_MONEY,
+            "ytd_cr": ytd_cr if ytd_cr is not None else _ZERO_MONEY,
+            "bal": bal_num if bal_num is not None else _ZERO_MONEY,
             "side": side,
             "leaf": bool(r.get("included_in_totals", True)),
             "cf": bool(r.get("contains_carry_forward")),
@@ -1196,10 +1177,10 @@ def _render_ledger_balance(
                 "sc": pr_sc,
                 "sn": pr_sn if show_meta else None,
                 "sp": _emit_sp(pr.get("path"), pr_sn, pr_sc, seen_codes),
-                "open": pr_open if pr_open is not None else 0,
-                "debit": pr_dr if pr_dr is not None else 0,
-                "credit": pr_cr if pr_cr is not None else 0,
-                "bal": pr_bal if pr_bal is not None else 0,
+                "open": pr_open if pr_open is not None else _ZERO_MONEY,
+                "debit": pr_dr if pr_dr is not None else _ZERO_MONEY,
+                "credit": pr_cr if pr_cr is not None else _ZERO_MONEY,
+                "bal": pr_bal if pr_bal is not None else _ZERO_MONEY,
                 "side": pr.get("side"),
                 "cnt": int(pr.get("entries") or 0),
                 "cf": bool(pr.get("contains_carry_forward")),
@@ -1857,8 +1838,8 @@ def _render_global_search(
                 "dt": v.get("voucher_date"),
                 "pc": v.get("period_code"),
                 "sm": v.get("summary_preview"),
-                "hit_dr": hit_dr if hit_dr is not None else 0,
-                "hit_cr": hit_cr if hit_cr is not None else 0,
+                "hit_dr": hit_dr if hit_dr is not None else _ZERO_MONEY,
+                "hit_cr": hit_cr if hit_cr is not None else _ZERO_MONEY,
                 "total_dr": _money_num(v.get("total_debit")),
                 "cnt": v.get("entry_count"),
                 "subjects": struct_subjs or None,
@@ -2173,8 +2154,8 @@ def _render_income_expense_trend(
             _strip_empty({
                 "sc": s.get("code"),
                 "sn": s.get("name"),
-                "income": _money_num(s.get("income")) if s.get("income") is not None else 0,
-                "expense": _money_num(s.get("expense")) if s.get("expense") is not None else 0,
+                "income": _money_num(s.get("income")) if s.get("income") is not None else _ZERO_MONEY,
+                "expense": _money_num(s.get("expense")) if s.get("expense") is not None else _ZERO_MONEY,
                 "cnt": int(s.get("subject_count") or 0),
             })
             for s in totals["subjects_included"] if isinstance(s, dict)
@@ -2391,8 +2372,8 @@ def _render_shared_card_links(
             "id": lk.get("id"),
             "dr": lk.get("direction"),
             "amt": amt,
-            "v_amt": v_amt if v_amt is not None else 0,
-            "diff": diff if diff is not None else 0,
+            "v_amt": v_amt if v_amt is not None else _ZERO_MONEY,
+            "diff": diff if diff is not None else _ZERO_MONEY,
             "note": lk.get("note"),
             "created_at": lk.get("created_at"),
         })

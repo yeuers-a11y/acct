@@ -31,6 +31,7 @@ from app.accounting import organize as svc_organize
 from app.accounting import vouchers as svc
 from app.accounting.util import constraint_name, find_period, money
 from app.api.schemas import BatchIds, VoucherIn
+from app.core.business_time import business_today
 from app.core import idempotency as idem
 from app.core.db import get_db
 from app.core.deps import get_book_link, get_current_user, get_my_book, require_book_write
@@ -418,49 +419,14 @@ def update(voucher_id: int, payload: VoucherIn, book: Book = Depends(get_my_book
                        version=True)
 
 
-def _assert_no_dead_gap(db: Session, book: Book, rows: list[Voucher]) -> None:
-    """删掉这些凭证之后，号段会不会变成**「整理凭证」也补不回来**的死路
-    （审计 P1-3）。
-
-    死路长这样：期间里有「记0001（未记账） + 记0003（已记账）」，中间那张
-    被删了 → 记0002 空出来。整理只给**未记账**的凭证重新发号，0003 已经
-    记账、动不了，于是整理**改 0 张**、洞一直在原地。而
-    ``accounting/organize.assert_tidy`` 又拦着断号不让记账、不让结账 ——
-    该月在界面上就无路可走了（以前那句报错还让人「去整理凭证」，
-    正是那个无效动作）。
-
-    所以在**删除的入口**就把它拦下来，并说清真正的出路：先反结账，
-    把已记账的凭证退回未记账，整理才排得动。
-
-    删一张和删一批走同一道闸（批量那几行更要命：一次删 3 张能一次性
-    把整段号打乱）。判据已经下沉到 ``accounting/organize.delete_blocked_reason``，
-    Web 路由、MCP 预览与整理自己用的是**同一份**号段语义。
-
-    **判据的口径是「整理跑完之后这个号还是不是一个断号」**（不是「断号的
-    序号大不大于整理发出去的最大序号」那个启发式 —— 审计报告 §3.17 的
-    真旁路：号段顶端那张若是未记账的凭证，整理会把整段压短、那些高位空号
-    因此不再是断号，整理一次就补上了；用启发式判会把这种状态误判成死路，
-    **误拦一次本来合法的删除**）。
-
-    **报错里「已记账的那些号动不了」这句话有保证是真的**：这个闸只有在
-    「整理补不上」时才拦，而整理补不上的断号**必然**有已记账的凭证占在
-    它后面（已记账的号原样留着，把整段的上限撑着）—— 所以这里不存在
-    「其实没有已记账凭证、却让人去反结账」的死路建议。
-    """
-    reason = svc_organize.delete_blocked_reason(db, book.id, rows)
-    if reason:
-        raise HTTPException(400, reason)
-
-
 @router.delete("/{voucher_id}")
 def remove(voucher_id: int, book: Book = Depends(get_my_book), db: Session = Depends(get_db),
            _link: UserBook = Depends(require_book_write), user: SysUser = Depends(get_current_user)):
     v = db.get(Voucher, voucher_id)
     if v is None or v.book_id != book.id:
         raise HTTPException(404, "凭证不存在")
-    _assert_no_dead_gap(db, book, [v])
     try:
-        svc.delete_voucher(db, v, user)
+        svc.delete_vouchers(db, book.id, [v.id], user)
     except (ValueError, ArithmeticError) as e:
         db.rollback()
         raise HTTPException(400, str(e))
@@ -492,40 +458,12 @@ def unpost_many(payload: BatchIds, book: Book = Depends(get_my_book), db: Sessio
 @router.post("/batch-delete")
 def batch_delete(payload: BatchIds, book: Book = Depends(get_my_book), db: Session = Depends(get_db),
                  _link: UserBook = Depends(require_book_write), user: SysUser = Depends(get_current_user)):
-    rows = list(db.scalars(select(Voucher).where(
-        Voucher.id.in_(payload.ids), Voucher.book_id == book.id)).all())
-    # ID 集合必须解析完整。少了哪张就整批拒绝，不做「删掉找得到的那些」。
-    # 原来这里直接把查询结果拿去删：传 3 个 id、其中 1 个不存在（或属于别的
-    # 账套），返回 {"deleted": 2} 且不置一词 —— 用户以为自己删了 3 张，
-    # 实际 2 张，那 1 张还好好地躺在列表里。
-    # 列表页状态过期、并发删除、跨账套误选都会走到这条路。
-    wanted = sorted(set(payload.ids))
-    found = {v.id for v in rows}
-    missing = [i for i in wanted if i not in found]
-    if missing:
-        raise HTTPException(
-            400, f"凭证不存在或不属于当前账套，已整批拒绝："
-                 f"{', '.join(str(i) for i in missing[:10])}"
-                 + ("…" if len(missing) > 10 else ""))
-    # 先整批体检再删：批量选中 20 张、其中 1 张已记账时，
-    # 逐张删到那张才报错的话，用户只知道「删失败」却不知道是哪一张。
-    posted = [v.voucher_no for v in rows if v.status == "POSTED"]
-    if posted:
-        raise HTTPException(
-            400, f"已记账的凭证不能删除，请到「期末结账」反结账后再删：{'、'.join(posted[:10])}"
-                 + ("…" if len(posted) > 10 else ""))
-    _assert_no_dead_gap(db, book, rows)
     try:
-        # 一批要么全删要么一张不删。逐张各自 commit 的话，删到第 5 张失败时
-        # 前 4 张已经落在库里，回滚也回滚不回来 —— 用户收到 400，
-        # 账上却少了 4 张，且没有「哪几张成功了」的信息。
-        for v in rows:
-            svc.delete_voucher(db, v, user, commit=False)
-        db.commit()
+        deleted = svc.delete_vouchers(db, book.id, payload.ids, user)
     except (ValueError, ArithmeticError) as e:
         db.rollback()
         raise HTTPException(400, str(e))
-    return {"deleted": len(rows)}
+    return {"deleted": deleted}
 
 
 # ===================================================================== 整理凭证
@@ -773,7 +711,7 @@ def next_voucher(period_id: Optional[int] = None, book: Book = Depends(get_my_bo
     否则页面上预填「记0001」、存下去却是「银0004」，用户看到的与存进去的
     不是一回事；而真按预填的号去改，客户端又不采信手工号。
     """
-    period = db.get(Period, period_id) if period_id else find_period(db, book.id, date.today())
+    period = db.get(Period, period_id) if period_id else find_period(db, book.id, business_today())
     if period is None or period.book_id != book.id:
         raise HTTPException(404, "会计期间不存在")
     last = db.scalar(
@@ -848,7 +786,7 @@ def period_check(period_id: Optional[int] = None, book: Book = Depends(get_my_bo
     —— 前端把两颗按钮摆给只读账号看，后端却在拒，那才是「界面能点、点了被拒」。
     所以它放开了，而这里没有。**别照着 neighbour 把这里也放开。**
     """
-    period = db.get(Period, period_id) if period_id else find_period(db, book.id, date.today())
+    period = db.get(Period, period_id) if period_id else find_period(db, book.id, business_today())
     if period is None or period.book_id != book.id:
         raise HTTPException(404, "会计期间不存在")
     return svc_organize.check_period(db, period)

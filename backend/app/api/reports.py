@@ -20,6 +20,7 @@ from sqlalchemy.orm import Session
 
 from app.accounting import archive
 from app.accounting.audit_helper import log
+from app.accounting.subject_code_locks import lock_subject_code_configuration
 from app.api.schemas import CellIn
 from app.core import warnlog
 from app.core.db import get_db
@@ -320,6 +321,19 @@ def persist(template_id: int, book_id: int, period_id: int, db: Session = Depend
         raise HTTPException(404, "会计期间不存在")
     data = evaluate(db, template_id, book, period, True)
 
+    # 落库是“删掉这份报表在本期的旧结果，再插一整份新结果”。两个保存
+    # 同时跨过删除时，谁都看不到对方尚未提交的行，后插的一方就会撞唯一
+    # 约束；没有冲突的新行也可能两边各留一部分。锁住期间，让整份结果按
+    # 提交顺序覆盖，最终只保留最后完成的一次完整快照。
+    locked_period = db.scalar(
+        select(Period)
+        .where(Period.id == period.id, Period.book_id == book.id)
+        .with_for_update()
+        .execution_options(populate_existing=True))
+    if locked_period is None:
+        raise HTTPException(404, "会计期间不存在")
+    period = locked_period
+
     db.query(ReportResult).filter(
         ReportResult.template_id == template_id, ReportResult.book_id == book.id,
         ReportResult.period_id == period.id
@@ -327,21 +341,20 @@ def persist(template_id: int, book_id: int, period_id: int, db: Session = Depend
 
     from decimal import Decimal
 
-    # **落库前先量化**（审查修复）：``report_result.value`` 是 ``Numeric(20,2)``，
-    # 而这里原来直接把求值出来的原值丢进去 —— 数据库会**静默四舍五入**
-    # （1/3 → 0.33），而页面上显示的是未量化的原值。于是「页面上是 0.3333…」、
-    # 「导出/落库是 0.33」，两份数对不上，而且没人知道差在哪。
-    #
-    # 量化口径用全系统唯一的那一份（``app.accounting.util.money``：两位小数、
-    # 四舍五入），别在这里另写一套 —— 报表的数与账簿的数必须是同一个口径。
+    # **落库前先量化**：``report_result.value`` 是 ``Numeric(20,2)``，不能把
+    # 未量化的原值交给数据库静默处理。报表展示与导出已经统一使用
+    # ``core.money`` 的 HALF_UP 口径；这里必须沿用它，否则公式算出 x.xx5
+    # 时页面显示一个数、落库保存的却是另一个数。量完仍交给 ``util.money``
+    # 做有限数、量级与两位小数的统一校验，避免超范围值落到数据库才报错。
     from app.accounting.util import money
+    from app.core.money import quantize_money
 
     for row in data["rows"]:
         for idx, cell in enumerate(row["cells"]):
             col_no = data["cols"][idx]["col_no"]
             raw = cell["value"]
             try:
-                value = money(Decimal(raw)) if raw else None
+                value = money(quantize_money(Decimal(raw))) if raw else None
             except ValueError as exc:
                 # 公式能算出超量级/非法的数（``money`` 会拒）—— 那时候给
                 # 一句人话，而不是让数据库抛 ``NumericValueOutOfRange``。
@@ -425,6 +438,7 @@ def import_templates(payload: ImportTemplates, book_id: Optional[int] = None,
         _require_template_write(db, user, book_id)
     except ReportDesignError as exc:
         raise _fail(exc) from None
+    lock_subject_code_configuration(db, int(book_id or 0))
     from app.reports.importer import subject_codes, validate_formula
     resolved = _template_year(db, book_id, year)
     book_codes = set(db.scalars(select(Subject.code).where(

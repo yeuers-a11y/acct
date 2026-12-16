@@ -23,22 +23,21 @@ HTML 打印、MCP 的 ``render_report``。审计 §3.26 的原症状就是「屏
 """
 from __future__ import annotations
 
-from decimal import Decimal, InvalidOperation, ROUND_HALF_EVEN
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 
 #: 金额的小数位：两位。
 MONEY_SCALE = Decimal("0.01")
 
-#: 舍入规则：**四舍六入五成双**（HALF_EVEN）。
+#: 舍入规则：**四舍五入**（HALF_UP，负数按绝对值进位后保留符号）。
 #:
-#: 为什么是它而不是「四舍五入」：这套口径原本就在 MCP 通道上跑着
-#: （旧 ``app/mcp/caliber.py`` 的 ``money_str``，用的就是 Decimal 的默认
-#: 上下文舍入）。报表通道要跟它对齐，就沿用它 —— 改规则会让**已经在用**的
-#: 那条通道变形，而「四舍六入五成双」本身也是会计准则（IAS 8）在汇总口径上
-#: 推荐的写法，聚合时偏差最小。
+#: 财务人员、发票、税额与法定打印件都按最普通的「四舍五入」理解。系统此前
+#: 一边在凭证、流水解析和中文大写金额里用 HALF_UP，另一边又靠 Decimal 默认
+#: 值在接口显示里用 HALF_EVEN，导致同一个 ``1.005`` 在不同入口变成 ``1.01``
+#: 或 ``1.00``。舍入模式只有一个权威值，所有入口显式引用它，不再依赖默认值。
 #:
-#: 规则写在这里（而不是靠 Decimal 的默认值）是刻意的：默认值会变，
-#: 金额的口径不能跟着变。
-MONEY_ROUNDING = ROUND_HALF_EVEN
+#: 规则写在这里而不是靠 Decimal 的默认值，是刻意的：默认值会变，金额口径
+#: 不能跟着变。中间计算保留完整 Decimal，只在确实要落成分或对外显示时舍入。
+MONEY_ROUNDING = ROUND_HALF_UP
 
 
 def quantize_money(value) -> Decimal:

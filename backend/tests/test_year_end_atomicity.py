@@ -21,17 +21,32 @@ from datetime import date
 from decimal import Decimal
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, text
+from sqlalchemy.exc import DBAPIError
 
 from app.accounting.periods import (carry_forward_profit, close_period,
                                     year_end_carry)
+from app.core.db import SessionLocal
 from app.ledger.engine import LedgerEngine
-from app.models import Entry, Period, PeriodOpening, Subject, Voucher
+from app.models import Book, Entry, Period, PeriodOpening, Subject, SysUser, Voucher
 from tests.accounting_helpers import close_any
 
 
 def sid(subjects, code):
     return subjects[code].id
+
+
+def test_年度结转开始前先锁住账套(db, book, admin_user):
+    db.execute(select(Book.id).where(Book.id == book.id).with_for_update())
+    with SessionLocal() as other:
+        other.execute(text("SET LOCAL lock_timeout = '100ms'"))
+        other_book = other.get(Book, book.id)
+        other_user = other.get(SysUser, admin_user.id)
+        with pytest.raises(DBAPIError, match="lock timeout"):
+            year_end_carry(
+                other, other_book, other_user, 2026, 2027, commit=False)
+        other.rollback()
+    db.rollback()
 
 
 def _seed_2027_placeholder(db, book, subjects, admin_user):

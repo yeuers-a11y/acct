@@ -101,3 +101,59 @@ def describe_duplicate(dup: tuple[int, list[int], int]) -> str:
     """
     voucher_id, lines, n = dup
     return (f"凭证 {voucher_id}（voucher_id={voucher_id}）的行号 {lines} 各有 {n} 条")
+
+
+def period_state_violations(bind, *, book_id: int | None = None) -> list[dict]:
+    """找出无法由正常结账/反结账路径产生的期间状态。
+
+    正常路径只允许已锁期间构成此前缀：结账从前往后封，反结账从后往前开。
+    已锁期间还会先把凭证全部记完，结账后才能封。单看凭证或期间各自合法，
+    无法发现这些跨行关系；备份恢复会临时停用在线写守卫，因此要在提交前单独
+    验证恢复出来的账套。
+    """
+    scope = "AND p.book_id = :book_id" if book_id is not None else ""
+    params = {"book_id": book_id} if book_id is not None else {}
+    gaps = bind.execute(sa.text(f"""
+        SELECT p.book_id, p.id, p.year, p.month, p.ord
+          FROM period p
+         WHERE p.locked
+           {scope}
+           AND EXISTS (
+               SELECT 1
+                 FROM period earlier
+                WHERE earlier.book_id = p.book_id
+                  AND earlier.ord < p.ord
+                  AND NOT earlier.locked
+           )
+         ORDER BY p.book_id, p.ord
+    """), params).all()
+    unposted = bind.execute(sa.text(f"""
+        SELECT v.book_id, v.id, v.voucher_no, p.year, p.month
+          FROM voucher v
+          JOIN period p ON p.id = v.period_id
+         WHERE p.locked
+           AND v.status <> 'POSTED'
+           {scope}
+         ORDER BY v.book_id, p.ord, v.id
+    """), params).all()
+    return [
+        {
+            "kind": "locked_after_open",
+            "book_id": int(r[0]),
+            "period_id": int(r[1]),
+            "year": int(r[2]),
+            "month": int(r[3]),
+            "ord": int(r[4]),
+        }
+        for r in gaps
+    ] + [
+        {
+            "kind": "unposted_in_locked_period",
+            "book_id": int(r[0]),
+            "voucher_id": int(r[1]),
+            "voucher_no": str(r[2]),
+            "year": int(r[3]),
+            "month": int(r[4]),
+        }
+        for r in unposted
+    ]

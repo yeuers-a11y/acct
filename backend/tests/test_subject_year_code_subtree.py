@@ -18,8 +18,8 @@
 
 **为什么这样断言。** 判据必须是「这个科目**当前**管着的钱」，即自身 ∪ 全部后代。
 所以父 / 子 / 孙三个深度各钉一条：只测子级的话，把实现写成「查直接下级」照样能过，
-递归深度就没人管了。反过来也要钉一条「子树干净时父级仍可改编码」——
-守卫一旦被改成「凡是父级都不许改编码」，就从一个 bug 变成另一个拦路虎。
+递归深度就没人管了。按编码护栏收紧后，带下级的父科目即使没有余额也不能
+单独改码；真正无余额、无引用、无下级的叶子科目仍要两条写路径都能放行。
 
 **两侧都测。** 应用层 + 数据库触发器是这套护栏一贯的双保险（结账、凭证编辑、
 期初不可变都是这么兜的）。只改一边等于没防住：绕过接口直接 ``UPDATE`` 就是
@@ -153,14 +153,10 @@ def test_子级有本年发生额时父科目仍然能改名(
     assert db.get(Subject, parent.id).code == "2221", "改名不该顺带动编码"
 
 
-def test_子树没有本年发生额时父科目仍然能改编码(
+def test_子树没有本年发生额时带下级的父科目仍不能改编码(
     client, auth, db, book, subjects, periods
 ):
-    """防过度拦截：守卫不能退化成「凡是父级都不许改编码」。
-
-    没有下级发生额时 2221 的本年发生额就是 0，改编码是安全的 ——
-    它和 1001 库存现金这些干净科目没有任何区别。
-    """
+    """余额判据虽未命中，下级仍按父级编码组成一棵树，不能单独改父码。"""
     parent = subjects["2221"]
     assert _direct_entries(db, parent.id) == 0, "前置：父科目自己没记账"
     for child in db.scalars(
@@ -169,9 +165,10 @@ def test_子树没有本年发生额时父科目仍然能改编码(
         assert _direct_entries(db, child.id) == 0, f"前置：下级 {child.code} 有分录"
 
     r = _patch(client, auth, book, parent.id, code="2221X")
-    assert r.status_code == 200, f"干净的父科目被无端拦住：HTTP {r.status_code} {r.text}"
+    assert r.status_code == 400, r.text
+    assert "个下级科目" in r.json()["detail"]
     db.expire_all()
-    assert db.get(Subject, parent.id).code == "2221X", "编码没真的改掉"
+    assert db.get(Subject, parent.id).code == "2221"
 
 
 def test_孙级有本年发生额时祖父级也不能改编码(
@@ -311,15 +308,17 @@ def test_两层同源_接口挡住的场景裸UPDATE也挡得住(
 def test_两层同源_接口放行的场景裸UPDATE也放行(
     client, auth, db, book, subjects, periods
 ):
-    """同口径的另一半：触发器不能比应用层更严。
+    """无余额、无引用、无下级的叶子科目，两层都不能误拦。"""
+    created = client.post(f"/api/books/{book.id}/subjects", headers=auth, json={
+        "code": "9953", "name": "两层同源干净科目",
+        "category": "ASSET", "direction": "DEBIT",
+    })
+    assert created.status_code == 201, created.text
+    subject_id = created.json()["id"]
 
-    只测「都挡住」的话，触发器哪天被写成「凡是父级都不许改编码」也照样绿，
-    而那会让所有按编码更新科目的脚本（期初导入、报表重导）集体失败。
-    """
-    parent = subjects["2221"]
-
-    r = _patch(client, auth, book, parent.id, code="2221X")
+    r = _patch(client, auth, book, subject_id, code="9953X")
     assert r.status_code == 200, f"应用层误拦：HTTP {r.status_code} {r.text}"
+    _raw_update_code(db, subject_id, "9953Y")
 
     db.expire_all()
-    assert db.get(Subject, parent.id).code == "2221X", "接口返回 200 却没真的改掉"
+    assert db.get(Subject, subject_id).code == "9953Y"

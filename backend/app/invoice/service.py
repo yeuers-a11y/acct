@@ -8,7 +8,6 @@ from datetime import date, datetime, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Iterable
-from zoneinfo import ZoneInfo
 
 from sqlalchemy import and_, case, delete, func, or_, select, update
 from sqlalchemy.engine import Connection
@@ -18,6 +17,7 @@ from sqlalchemy.orm import Session, selectinload
 from app.accounting import vouchers as voucher_service
 from app.accounting.audit_helper import log
 from app.accounting.util import constraint_name, find_period, money, period_label
+from app.core.business_time import BUSINESS_TZ
 from app.core.config import settings
 from app.core.system_settings import ocr_config
 from app.invoice import duplicates, storage
@@ -45,12 +45,6 @@ _ADMIN_CHARS = "省市区县"
 #: 去掉行政区划之后，关键词至少要剩这么多字才拿来比 —— 「市区」去掉「区」
 #: 只剩「区」，那不是关键词，是个通配符。
 _LOOSE_KEYWORD_MIN = 4
-
-#: 「这个批次是哪个月上传的」用的业务日历。与 ``backup/tier.py``、``scheduler``
-#: 同一个东八区常量：``created_at`` 存的是 UTC，按部署机 TZ 算会在月初/月末
-#: 那 8 小时里把批次归错月。
-BUSINESS_TZ = ZoneInfo("Asia/Shanghai")
-
 
 class BatchConflict(ValueError):
     """批次状态冲突：同一个批次的第二次「确认生成」，或发票已被别的批次认领。
@@ -110,6 +104,9 @@ CONFIG_SUBJECT_KEYS = (
     "input_fallback_subject_id",
     "output_fallback_subject_id",
 )
+
+# 并发首次保存发票配置时由这个约束串行化，不能把所有 IntegrityError 都当成它。
+INVOICE_CONFIG_UNIQUE_CONSTRAINT = "uq_invoice_config_book"
 
 
 def _money(value: Any) -> Decimal:
@@ -365,13 +362,31 @@ def save_config(db: Session, book_id: int, payload: dict[str, Any]) -> dict[str,
     # 「我把这一项清掉了」变成「怎么又变回 1001 了」。
     values = {key: payload.get(key) for key in CONFIG_SUBJECT_KEYS}
     _ensure_leaf_subjects(db, book_id, list(values.values()), "发票默认科目")
+
+    def apply(target: InvoiceConfig) -> None:
+        target.taxpayer_id = _text(payload.get("taxpayer_id"))
+        for key, value in values.items():
+            setattr(target, key, value)
+
     config = db.scalar(select(InvoiceConfig).where(InvoiceConfig.book_id == book_id))
     if config is None:
-        config = InvoiceConfig(book_id=book_id)
-        db.add(config)
-    config.taxpayer_id = _text(payload.get("taxpayer_id"))
-    for key, value in values.items():
-        setattr(config, key, value)
+        candidate = InvoiceConfig(book_id=book_id)
+        apply(candidate)
+        try:
+            with db.begin_nested():
+                db.add(candidate)
+                db.flush()
+            config = candidate
+        except IntegrityError as exc:
+            if constraint_name(exc) != INVOICE_CONFIG_UNIQUE_CONSTRAINT:
+                raise
+            config = db.scalar(
+                select(InvoiceConfig)
+                .where(InvoiceConfig.book_id == book_id)
+                .with_for_update())
+            if config is None:
+                raise
+    apply(config)
     # 必须 commit，不能只 flush。
     #
     # get_db() 只是 close 掉会话，不会替我们提交（app/core/db.py）。只 flush 的
@@ -910,7 +925,9 @@ def _type_from_counterparty(rules: list[InvoiceRule], subjects: dict[int, Subjec
 
 
 def _decimal_string(value: Decimal) -> str:
-    return format(value.quantize(Decimal("0.01")), "f")
+    from app.core.money import quantize_money
+
+    return format(quantize_money(value), "f")
 
 
 # ----------------------------------------------------------------------
@@ -1931,10 +1948,10 @@ def _stage_batch(db: Session, book_id: int, user: SysUser,
     batch = InvoiceBatch(book_id=book_id, filename=filename, created_by=user.username,
                          status="PARSING", message=message)
     db.add(batch)
-    db.flush()
     staged_paths: list[str] = []
     temps = [relative for _, relative in staged]
     try:
+        db.flush()
         if len(staged) == 1:
             # 单份：原文件原样落盘，**不重写**（改名不改内容）。
             batch.file_path = storage.promote(temps[0], f"batch_{batch.id}.pdf")
@@ -2120,6 +2137,10 @@ def process_batch(batch_id: int) -> None:
                     _parse_staged(db, batch, spans)
                     # 在同一个事务里先算好预览，再提交。用户轮询到 PENDING 时，
                     # 拿到的已经是可确认的结果，而不是还要再等一次预览。
+                    # 预览入口要拿批次行锁并刷新数据库里的权威状态；本事务刚
+                    # 解析出的状态和记录必须先 flush，否则刷新会把它们读回
+                    # 旧的 PARSING。
+                    db.flush()
                     preview_batch(db, batch)
                 except _DuplicateInvoice as dup:
                     db.rollback()
@@ -2203,6 +2224,29 @@ def batch_sources(db: Session, batch_id: int) -> list[str]:
     return sorted({_text((row or {}).get("source_file")) for row in rows} - {""})
 
 
+def _lock_batch(db: Session, batch_id: int) -> InvoiceBatch:
+    batch = db.scalar(
+        select(InvoiceBatch)
+        .where(InvoiceBatch.id == batch_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+        .options(selectinload(InvoiceBatch.invoices))
+    )
+    if batch is None:
+        raise ValueError("发票批次不存在")
+    return batch
+
+
+def _lock_batch_record(
+    db: Session, batch: InvoiceBatch, record: InvoiceRecord,
+) -> tuple[InvoiceBatch, InvoiceRecord]:
+    batch = _lock_batch(db, batch.id)
+    current = next((item for item in batch.invoices if item.id == record.id), None)
+    if current is None:
+        raise ValueError("这张发票不在这个批次里")
+    return batch, current
+
+
 def preview_batch(db: Session, batch: InvoiceBatch, overrides: dict[str, dict] | None = None) -> dict[str, Any]:
     # **已生成过的批次也允许重新预览。**
     #
@@ -2213,6 +2257,7 @@ def preview_batch(db: Session, batch: InvoiceBatch, overrides: dict[str, dict] |
     #
     # 安全性靠的是 ``_build_preview`` 里那条规矩：**已入账的记录不重算**，
     # 所以重新预览不会把它们变回「可生成」，也就不会生成第二张凭证。
+    batch = _lock_batch(db, batch.id)
     if batch.status not in ("PENDING", "REJECTED", "COMMITTED"):
         raise ValueError(f"该批次已是「{batch.status}」状态，不能重新预览")
     config = get_config(db, batch.book_id)
@@ -2285,6 +2330,7 @@ def set_record_ignored(
     与金额校验，该报的问题要重新报出来（当年没配置的结算科目、缺发票号
     这些，得让人重新处理，而不是无声地变成「可生成」）。
     """
+    batch, record = _lock_batch_record(db, batch, record)
     if record.status == "COMMITTED":
         raise ValueError("已生成凭证的发票不能忽略")
     if batch.status not in ("PENDING", "REJECTED", "COMMITTED"):
@@ -2325,6 +2371,7 @@ def preview_record(db: Session, batch: InvoiceBatch, record: InvoiceRecord,
     新日期生成凭证，不能还等用户再点一次「重新计算预览」。跟「忽略这张」
     同一条道理：立刻落库、只重算这一张。
     """
+    batch, record = _lock_batch_record(db, batch, record)
     if record.status == "COMMITTED" and record.voucher_id is not None:
         raise ValueError("已生成凭证的发票不能改入账时间")
     if batch.status not in ("PENDING", "REJECTED", "COMMITTED"):
@@ -2370,9 +2417,11 @@ def reparse_record(
     # 就再也没人管了 —— 那种要先删凭证（删了它自己回到「可生成」）。
     # 没凭证的那些（可生成 / 已忽略 / 凭证已删）换掉是安全的，换完走
     # 「确认生成」补一张凭证即可。
+    incoming_voucher_id = record.voucher_id
+    batch, record = _lock_batch_record(db, batch, record)
     if batch.status not in ("PENDING", "REJECTED", "COMMITTED"):
         raise ValueError(f"该批次已是「{batch.status}」状态，不能重新解析")
-    if record.voucher_id is not None:
+    if record.voucher_id is not None or incoming_voucher_id is not None:
         raise ValueError("这张发票已经生成过凭证：先在凭证页删掉那张凭证（删掉后它回到「可生成」），再来重新解析")
     if not batch.file_path:
         raise ValueError("这个批次没有留下原始文件，无法重新解析")
@@ -2450,11 +2499,10 @@ def reparse_record(
 def commit_batch(db: Session, batch: InvoiceBatch, user: SysUser) -> dict[str, Any]:
     """把批次里通过校验的发票生成凭证。
 
-    **锁顺序：批次锁 → 记录锁。**
-
-    批次锁由接口层取得（``api/invoices.py::_batch`` 的 ``SELECT … FOR UPDATE``），
-    **一直持有到本函数末尾的 ``db.commit()``**；失败路径上的 ``db.rollback()``
-    会随事务回滚把锁释放掉。锁提前释放（提交之前）或释放得太晚都不对。
+    **锁顺序：批次锁 → 记录锁。** 服务入口自己重新锁批次并刷新状态，不能只
+    依赖某个路由先替它加锁；直接调用或将来新增入口同样要满足这一不变量。
+    锁一直持有到本函数末尾的 ``db.commit()``；失败路径上的 ``db.rollback()``
+    会随事务回滚把锁释放掉。
 
     顺序是**写死的**：先锁批次行，再锁记录行（下面那条条件写 UPDATE 会取到
     记录行的行锁）。将来若有人在别的路径上按**相反**顺序加锁
@@ -2480,6 +2528,7 @@ def commit_batch(db: Session, batch: InvoiceBatch, user: SysUser) -> dict[str, A
     #
     # 补生成**不会**重复入账：targets 只取 READY 的记录，已经 COMMITTED
     # 的那些压根不在里面（见下面 targets 那一行）。
+    batch = _lock_batch(db, batch.id)
     if batch.status not in ("PENDING", "COMMITTED"):
         raise BatchConflict(f"该批次已是「{batch.status}」状态，不能确认")
     records = db.scalars(select(InvoiceRecord).where(InvoiceRecord.batch_id == batch.id).order_by(InvoiceRecord.page_index)).all()
@@ -2638,6 +2687,17 @@ def commit_batch(db: Session, batch: InvoiceBatch, user: SysUser) -> dict[str, A
         # 拼进给人看的文案等于把账务数据抄送给调用方（审计 P1-2）。
         db.rollback()
         raise
+    # 汇总数是「当前有几张带凭证的已入账记录」，不能靠历史值加减。删凭证、
+    # 补生成、旧数据留下的孤儿记录都可能让历史值漂移；这里在批次锁内按
+    # 真实记录重算一次，批次摘要与发票状态就只有一个答案。
+    db.flush()
+    batch.committed_count = db.scalar(
+        select(func.count(InvoiceRecord.id)).where(
+            InvoiceRecord.batch_id == batch.id,
+            InvoiceRecord.status == "COMMITTED",
+            InvoiceRecord.voucher_id.is_not(None),
+        )
+    ) or 0
     batch.status = "COMMITTED"
     # 「可生成」的张数要跟着实际状态走：确认完就没有待生成的了。
     #
@@ -2646,9 +2706,6 @@ def commit_batch(db: Session, batch: InvoiceBatch, user: SysUser) -> dict[str, A
     # 概要那一行还会自相矛盾：「21 张可生成，21 张已入账」（可 23 张发票）。
     batch.ready_count = 0
     batch.error_count = sum(1 for record in records if record.status == "REJECTED")
-    # 补生成时**累加**：第一次确认了 10 张、这次又补 10 张，批次的
-    # 「已生成凭证」该是 20 张，不是 10 张。
-    batch.committed_count = (batch.committed_count or 0) + created
     batch.committed_at = datetime.now(timezone.utc)
     batch.committed_by = user.username
     # 「已忽略」要**数忽略的那几张**，不能拿「总数减掉这次生成的」——
@@ -2663,10 +2720,13 @@ def commit_batch(db: Session, batch: InvoiceBatch, user: SysUser) -> dict[str, A
 
 
 def discard_batch(db: Session, batch: InvoiceBatch, user: SysUser) -> None:
+    batch = _lock_batch(db, batch.id)
     if batch.status not in ("PENDING", "FAILED"):
         raise ValueError(f"该批次已是「{batch.status}」状态，不能作废")
+    saved_path = batch.file_path
     batch.status = "DISCARDED"
     batch.message = "已作废"
+    batch.file_path = ""
     # **发票记录与原件文件一起删掉。**
     #
     # 为什么要删：一张几十页的合并 PDF 就有好几 MB，解析出来的 payload 更是
@@ -2681,18 +2741,18 @@ def discard_batch(db: Session, batch: InvoiceBatch, user: SysUser) -> None:
     # 删掉的是**发票记录**和**原件**。
     for record in list(batch.invoices):
         db.delete(record)
-    if batch.file_path:
-        # 文件删不掉不该让整批作废失败：记录已经标成作废了，文件留着只是
-        # 占点地方。
-        try:
-            storage.delete(batch.file_path)
-        except OSError:
-            pass
-    storage.discard_sources(batch.id)
     log(db, action="DISCARD_INVOICES", entity="invoice_batch", entity_id=batch.id,
         user=user, book_id=batch.book_id,
         detail=f"作废发票批次并删除记录与原件（{batch.filename}）")
     db.commit()
+    # 文件删除不可回滚，必须排在数据库提交之后；提交失败时批次和记录仍在，
+    # 原件也保留，用户还能再点一次作废。
+    if saved_path:
+        try:
+            storage.delete(saved_path)
+        except OSError:
+            pass
+    storage.discard_sources(batch.id)
 
 
 def effective_status(status: str, voucher_id: int | None) -> str:

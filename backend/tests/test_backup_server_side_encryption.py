@@ -321,7 +321,8 @@ def test_清理时遇到受保护对象_跳过它而不是报错(monkeypatch):
                              size=1, last_modified=None)
     monkeypatch.setattr(ret, "iter_objects", lambda b, p: [老对象])
     monkeypatch.setattr(ret, "plan_deletions",
-                        lambda objs, tier, keep, now: [(objs[0].key, 999.0)])
+                            lambda objs, tier, keep, now, **kwargs:
+                            [(objs[0].key, 999.0)])
 
     def 删不掉(bucket, key):
         raise oss_mod.ObjectProtected(f"受保护：{key}")

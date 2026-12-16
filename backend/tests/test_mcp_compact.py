@@ -2,7 +2,7 @@
 
 覆盖：
 * 返回体设计规范全项验收：JSON 数组承载数据、顶层口径自包含（tool/caliber/book/period/
-  unit/sign/total/returned/truncated）、预聚合 summary、可执行 next[]、裸 JSON 数字、
+  unit/sign/total/returned/truncated）、预聚合 summary、可执行 next[]、两位小数金额字符串、
   方向单字母 D/C、路径 sp 仅首行给、默认分层返回（20 条 / 历史期间折叠）、可行动错误；
 * 历史 24 项无损/兼容问题回归（无 @0 别名、accounting_notes 多行竖线无损往返、列式块解包、
   语义空值保留、三路径错误统一、omit_structured 一致性）；
@@ -15,6 +15,7 @@ import json
 
 import pytest
 from mcp.types import CallToolResult, TextContent
+from pydantic import ValidationError
 
 from app.core.config import Settings, settings
 from app.mcp.compact import apply_compact_response, render_compact
@@ -124,19 +125,19 @@ def test_account_ledger_llm_json_contract():
     assert data["returned"] == 2
     assert data["truncated"] is True
 
-    # 摘要自带答案（裸数字 + closing + closing_abs + side）
+    # 摘要自带答案（两位小数金额 + closing + closing_abs + side）
     assert data["summary"] == {
-        "opening": 0,
-        "debit": 12030,
-        "credit": 25050,
-        "closing": -13020,
-        "closing_abs": 13020,
+        "opening": "0.00",
+        "debit": "12030.00",
+        "credit": "25050.00",
+        "closing": "-13020.00",
+        "closing_abs": "13020.00",
         "side": "贷",
         "entry_count": 13,
     }
-    assert isinstance(data["summary"]["closing"], int)
+    assert isinstance(data["summary"]["closing"], str)
 
-    # 行数组短键 + 裸数字 + 单字母方向 + 去冗余（与顶层 subject 相同的 sc/sn 省略）
+    # 行数组短键 + 金额字符串 + 单字母方向 + 去冗余（与顶层 subject 相同的 sc/sn 省略）
     assert data["subject"]["sc"] == "2202050104"
     assert data["subject"]["sn"] == "商铺216-21、22"
     assert data["subject"]["sp"] == "应付账款押金 › 紫欣研发楼 › 1层 › 商铺216-21、22"
@@ -151,15 +152,15 @@ def test_account_ledger_llm_json_contract():
     assert r0["pc"] == "2025-11"
     assert "sc" not in r0 and "sn" not in r0
     assert r0["dr"] == "C"
-    assert r0["amt"] == 5000
-    assert r0["bal"] == -8030
+    assert r0["amt"] == "5000.00"
+    assert r0["bal"] == "-8030.00"
     assert r0["cp"] == [{"sc": "100202", "sn": "建行永和支行-洪琼华"}]
     assert r0["cash"] is True
     assert r0["ambig"] is False
     assert r0["rec"] is False
     assert "aggregate_balance" not in r0
     assert r1["dr"] == "D"
-    assert r1["amt"] == 3030.5
+    assert r1["amt"] == "3030.50"
     assert r1["ambig"] is True
     assert r1["cp"] == [
         {"sc": "1122040504", "sn": "应收账款"},
@@ -202,11 +203,27 @@ def test_no_dict_aliases_and_exact_bare_numbers():
     # 贷方余额按「借正贷负」统一输出负数；code "1002.10" 保持原字符串
     assert data["sign"] == "借正贷负"
     assert data["rows"][0]["sc"] == "1002.10"
-    assert data["rows"][0]["bal"] == -12345678.9
+    assert data["rows"][0]["bal"] == "-12345678.90"
     assert data["rows"][0]["side"] == "贷"
-    assert data["rows"][1]["bal"] == 0
+    assert data["rows"][1]["bal"] == "0.00"
     assert data["rows"][1]["side"] == "平"
     assert data["truncated"] is False
+
+
+def test_mcp余额响应模型不接受浮点金额():
+    """紧凑出口之外，结构化响应的模型本身也必须守住两位小数字符串协议。"""
+    from app.mcp.schemas.ledger import BalanceTotals
+
+    fields = {
+        name: 1.25
+        for name in (
+            "opening_debit", "opening_credit", "period_debit", "period_credit",
+            "ytd_debit", "ytd_credit", "closing_debit", "closing_credit",
+        )
+    }
+    with pytest.raises(ValidationError):
+        BalanceTotals(**fields)
+    assert BalanceTotals(**{name: "1.25" for name in fields}).period_debit == "1.25"
 
 
 def test_accounting_notes_verbatim_roundtrip():
@@ -268,7 +285,10 @@ def test_subject_path_dedup_first_row_only():
         ],
     }
     data = json.loads(render_compact(payload, tool_name="search_vouchers"))
-    assert data["summary"] == {"vouchers": 2, "entries": 2, "debit": 1000, "credit": 1000, "net": 0}
+    assert data["summary"] == {
+        "vouchers": 2, "entries": 2,
+        "debit": "1000.00", "credit": "1000.00", "net": "0.00",
+    }
     assert data["subject_paths"] == {"220302": "预收账款 › 星悦荟 › 1层 › 169"}
     assert "sp" not in data["rows"][0]["entries"][0]
     assert "sp" not in data["rows"][1]["entries"][0]
@@ -319,11 +339,11 @@ def test_columnar_unpacked_and_counts_preserved():
     data = json.loads(render_compact(payload, tool_name="ledger_balance"))
     assert "rows_compressed" not in data
     assert len(data["rows"]) == 2
-    assert data["rows"][0]["bal"] == 100
+    assert data["rows"][0]["bal"] == "100.00"
     assert data["rows_counts"]["check"] is True
     assert len(data["period_rows"]) == 2
     assert data["period_rows"][0]["sc"] == "1001"
-    assert data["period_rows"][1]["bal"] == -200
+    assert data["period_rows"][1]["bal"] == "-200.00"
     assert data["period_counts"]["zero_months"] == 2
     assert len(data["zero_runs"]) == 1
 
@@ -509,16 +529,16 @@ def test_real_tools_sign_unification_and_summary_e2e(db, book, subjects, make_vo
         call_tool("ledger_balance", principal, book=book.id, code_prefix="2202", period="2026-03"),
         tool_name="ledger_balance",
     ))
-    assert line_json["summary"]["closing"] == -20000
-    assert line_json["summary"]["closing_abs"] == 20000
+    assert line_json["summary"]["closing"] == "-20000.00"
+    assert line_json["summary"]["closing_abs"] == "20000.00"
     assert line_json["summary"]["side"] == "贷"
-    assert subj_json["rows"][0]["bal"] == -20000
+    assert subj_json["rows"][0]["bal"] == "-20000.00"
     assert subj_json["rows"][0]["side"] == "贷"
     bal_2202 = next(r for r in bal_json["rows"] if r["sc"] == "2202")
-    assert bal_2202["bal"] == -20000
+    assert bal_2202["bal"] == "-20000.00"
     assert bal_2202["side"] == "贷"
-    assert bal_json["summary"]["closing"] == -20000
-    assert bal_json["summary"]["closing_abs"] == 20000
+    assert bal_json["summary"]["closing"] == "-20000.00"
+    assert bal_json["summary"]["closing_abs"] == "20000.00"
     assert bal_json["summary"]["side"] == "贷"
 
     # 2) query_ledger_detail prefix 模式自动给 top-level summary
@@ -527,8 +547,8 @@ def test_real_tools_sign_unification_and_summary_e2e(db, book, subjects, make_vo
         tool_name="query_ledger_detail",
     ))
     assert prefix_json["caliber"] == "多科目明细·不含结转"
-    assert prefix_json["summary"]["debit"] == 3500.5
-    assert prefix_json["summary"]["net"] == 3500.5
+    assert prefix_json["summary"]["debit"] == "3500.50"
+    assert prefix_json["summary"]["net"] == "3500.50"
     assert prefix_json["summary"]["side"] == "借"
 
     # 3) search_vouchers 自带全量命中 summary（借贷方合计）
@@ -536,7 +556,10 @@ def test_real_tools_sign_unification_and_summary_e2e(db, book, subjects, make_vo
     assert sv_raw["summary"]["vouchers"] == 1
     assert sv_raw["summary"]["debit"] == "20000.00"
     sv_json = json.loads(render_compact(sv_raw, tool_name="search_vouchers", call_args={"book": book.id, "year": 2026, "keyword": "马国龙"}))
-    assert sv_json["summary"] == {"vouchers": 1, "entries": 2, "debit": 20000, "credit": 20000, "net": 0}
+    assert sv_json["summary"] == {
+        "vouchers": 1, "entries": 2,
+        "debit": "20000.00", "credit": "20000.00", "net": "0.00",
+    }
     assert sv_json["next"][0]["tool"] == "search_vouchers"
     assert sv_json["next"][0]["arguments"]["include_entries"] is True
     assert sv_json["next"][0]["arguments"]["entries_filter"] == "match_only"
@@ -597,7 +620,7 @@ def test_compact_e2e_via_http_mcp_and_default_page_size(client, auth, db, book, 
     assert sv_data["returned"] == 20
     assert sv_data["truncated"] is True
     assert sv_data["summary"]["vouchers"] == 25
-    assert sv_data["summary"]["debit"] == 2500
+    assert sv_data["summary"]["debit"] == "2500.00"
     assert sv_data["next"][0]["tool"] == "search_vouchers"
     assert sv_data["next"][0]["arguments"]["page"] == 2
 
@@ -637,11 +660,11 @@ def test_per_row_redundancy_trimming_rules():
     }, tool_name="ledger_balance"))
     assert lb["row_defaults"] == {"cat": "负债", "dr": "C"}
     assert "cat" not in lb["rows"][0] and "dr" not in lb["rows"][0]
-    assert lb["rows"][0]["open"] == -1000 and lb["rows"][0]["p_dr"] == 0 and lb["rows"][0]["p_cr"] == 0
-    assert lb["rows"][0]["ytd_dr"] == 0 and lb["rows"][0]["ytd_cr"] == 0 and lb["rows"][0]["bal"] == -1000
+    assert lb["rows"][0]["open"] == "-1000.00" and lb["rows"][0]["p_dr"] == "0.00" and lb["rows"][0]["p_cr"] == "0.00"
+    assert lb["rows"][0]["ytd_dr"] == "0.00" and lb["rows"][0]["ytd_cr"] == "0.00" and lb["rows"][0]["bal"] == "-1000.00"
     assert lb["rows"][0]["leaf"] is True and lb["rows"][0]["cf"] is False
-    assert lb["rows"][1]["open"] == -2000 and lb["rows"][1]["p_dr"] == 500 and lb["rows"][1]["p_cr"] == 0
-    assert lb["rows"][1]["bal"] == -1500
+    assert lb["rows"][1]["open"] == "-2000.00" and lb["rows"][1]["p_dr"] == "500.00" and lb["rows"][1]["p_cr"] == "0.00"
+    assert lb["rows"][1]["bal"] == "-1500.00"
 
     # 2) search_vouchers：无分录列表省 ver 且借贷相等合并为 amt；cf 恒显式给 bool
     sv_list = json.loads(render_compact({
@@ -651,7 +674,7 @@ def test_per_row_redundancy_trimming_rules():
                    "entry_count": 2, "total_debit": "500.00", "total_credit": "500.00",
                    "version": "2026-11-06T04:38:01+00:00", "entries": []}],
     }, tool_name="search_vouchers"))
-    assert sv_list["rows"][0]["amt"] == 500 and sv_list["rows"][0]["cf"] is False
+    assert sv_list["rows"][0]["amt"] == "500.00" and sv_list["rows"][0]["cf"] is False
     assert "ver" not in sv_list["rows"][0] and "debit" not in sv_list["rows"][0]
 
     # 3) income_expense_trend：has_vouchers 与 subjects_included 金额恒显式给 true/false 与 0
@@ -666,8 +689,8 @@ def test_per_row_redundancy_trimming_rules():
     }, tool_name="income_expense_trend"))
     assert tr["rows"][0]["has_vouchers"] is True
     assert tr["rows"][1]["has_vouchers"] is False
-    assert tr["subjects_included"][0]["income"] == 1000
-    assert tr["subjects_included"][0]["expense"] == 0
+    assert tr["subjects_included"][0]["income"] == "1000.00"
+    assert tr["subjects_included"][0]["expense"] == "0.00"
 
 
 def test_review_opt1_and_opt4_global_search_structured_subjects_and_unified_naming():
@@ -739,7 +762,7 @@ def test_review_opt1_and_opt4_global_search_structured_subjects_and_unified_nami
     # 2) vouchers[].subjects 结构化为 [{sc, sn}]，hit_dr/hit_cr 恒显式（0 给 0）；未在 touched_subjects 出现过的多级路径进 subject_paths
     v0 = data["vouchers"][0]
     assert v0["book"] == {"id": 30, "name": "物业"}
-    assert v0["hit_dr"] == 0 and v0["hit_cr"] == 6228
+    assert v0["hit_dr"] == "0.00" and v0["hit_cr"] == "6228.00"
     assert v0["subjects"] == [
         {"sc": "220205010004", "sn": "商铺216-21、22"},
         {"sc": "100202", "sn": "建行永和支行-洪琼华"},
@@ -884,7 +907,7 @@ def test_systemic_fixes_report_fundline_sharedcard_read_artifact():
     assert fl["period"] == {"date_from": "2026-01-01", "date_to": "2026-03-31"}
     assert fl["subject"]["sc"] == "100202" and fl["subject"]["sp"] == "银行存款 › 建行"
     assert fl["summary"]["statements"][0]["date_from"] == "2026-01-01"
-    assert fl["rows"][0]["dt"] == "2026-01-05" and fl["rows"][0]["amt"] == 500 and "vid" not in fl["rows"][0]
+    assert fl["rows"][0]["dt"] == "2026-01-05" and fl["rows"][0]["amt"] == "500.00" and "vid" not in fl["rows"][0]
     assert fl["summary"]["issues"] == 0
     assert fl["book_rows"][0]["eid"] == 99 and fl["book_rows"][0]["dr"] == "D"
     assert fl["book_issues"] == [{"kind": "GAP", "message": "断点"}]
@@ -913,7 +936,7 @@ def test_systemic_fixes_report_fundline_sharedcard_read_artifact():
     assert rr["summary"]["errors"] == 1 and rr["summary"]["uncovered"] == 1
     assert "hidden" not in rr["columns"][0]
     assert "indent" not in rr["rows"][0] and "bold" not in rr["rows"][0] and "hidden" not in rr["rows"][0]
-    assert rr["uncovered_subjects"][0]["sc"] == "500102" and rr["uncovered_subjects"][0]["net_effect"] == 947.18
+    assert rr["uncovered_subjects"][0]["sc"] == "500102" and rr["uncovered_subjects"][0]["net_effect"] == "947.18"
     assert rr["errors"] == ["行3公式除零"]
     assert rr["books"][0]["book"] == {"id": 31, "name": "租金"} and rr["books"][0]["period"] == "2026-11"
 
@@ -935,8 +958,8 @@ def test_systemic_fixes_report_fundline_sharedcard_read_artifact():
     assert scl["tool"] == "get_shared_card_links"
     assert scl["members"][0] == {"book": {"id": 30, "name": "物业"}, "sc": "100202", "sn": "建行"}
     assert scl["rows"][0]["vouchers"][0]["book"] == {"id": 30, "name": "物业"}
-    assert scl["rows"][0]["vouchers"][0]["dr"] == "D" and scl["rows"][0]["vouchers"][0]["amt"] == 500
-    assert scl["rows"][0]["v_amt"] == 500 and scl["rows"][0]["diff"] == 0
+    assert scl["rows"][0]["vouchers"][0]["dr"] == "D" and scl["rows"][0]["vouchers"][0]["amt"] == "500.00"
+    assert scl["rows"][0]["v_amt"] == "500.00" and scl["rows"][0]["diff"] == "0.00"
 
     # 4) read_artifact total 使用 matched_total，next 使用 arguments
     ra = json.loads(render_compact(
@@ -1011,8 +1034,8 @@ def test_real_audit_polish_period_rows_dedup_report_design_book_and_split_range_
     }, tool_name="ledger_balance"))
     pr0, pr1 = lb["period_rows"]
     assert pr0["sc"] == "222101" and "sid" not in pr0 and "sn" not in pr0 and "sp" not in pr0
-    assert pr0["open"] == -100 and pr0["debit"] == 0 and pr0["credit"] == 0 and pr0["bal"] == -100 and pr0["cnt"] == 0 and pr0["cf"] is False
-    assert pr1["open"] == -100 and pr1["debit"] == 0 and pr1["credit"] == 50 and pr1["bal"] == -150 and pr1["cnt"] == 1 and pr1["cf"] is False
+    assert pr0["open"] == "-100.00" and pr0["debit"] == "0.00" and pr0["credit"] == "0.00" and pr0["bal"] == "-100.00" and pr0["cnt"] == 0 and pr0["cf"] is False
+    assert pr1["open"] == "-100.00" and pr1["debit"] == "0.00" and pr1["credit"] == "50.00" and pr1["bal"] == "-150.00" and pr1["cnt"] == 1 and pr1["cf"] is False
 
     # 2) get_report_design：template.book_id 提升至顶层 book，剥离空 remark 与默认列/行属性
     rd = json.loads(render_compact({
@@ -1215,7 +1238,7 @@ def test_review_round2_opt3_explicit_zero_false_and_notes_alignment():
                             "entries": 1, "debit": "0.00", "credit": "500.00", "is_subtotal": False}],
     }, tool_name="query_ledger_detail"))
     st0 = qld_pre["subject_totals"][0]
-    assert st0["debit"] == 0 and st0["credit"] == 500 and st0["net"] == -500 and st0["sub"] is False
+    assert st0["debit"] == "0.00" and st0["credit"] == "500.00" and st0["net"] == "-500.00" and st0["sub"] is False
 
     # 3) get_fund_line notes 不再误写 rows[].dr，正确指向 book_rows[].dr；且 book_rows[].rec 与 rows[].rec 一致
     fl = json.loads(render_compact({
@@ -1312,7 +1335,7 @@ def test_global_search_compact_invoice_recorded_and_image_urls():
     assert inv0["rec_st"] == "已记账"
     assert inv0["vid"] == 501 and inv0["vn"] == "记0012"
     assert inv0["vdt"] == "2026-06-15" and inv0["pc"] == "2026-06"
-    assert inv0["excl_tax"] == 12190.48 and inv0["tax"] == 609.52 and inv0["amt"] == 12800
+    assert inv0["excl_tax"] == "12190.48" and inv0["tax"] == "609.52" and inv0["amt"] == "12800.00"
     assert inv0["items"] == ["房屋租赁费", "物业管理费"]
     assert inv0["image_urls"] == [
         "https://cdn.xins.live/api/print/invoices/9/0.0123456789abcdef.webp",

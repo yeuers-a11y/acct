@@ -60,17 +60,19 @@ def _create_child(client, auth, book, parent_id, code, name="测试下级"):
 def test_未记账发生额不阻止改编码_接口(
     client, auth, db, book, subjects, make_voucher
 ):
-    make_voucher("2026-03-10", dr=[("1001", Decimal("100"), "未记账")],
+    subject_id = _create_root(client, auth, book, "9950", "未记账改码")
+    make_voucher("2026-03-10", dr=[("9950", Decimal("100"), "未记账")],
                  cr=[("5001", Decimal("100"), "未记账")], posted=False)
 
-    facts = subject_facts(db, subjects["1001"])
+    subject = db.get(Subject, subject_id)
+    facts = subject_facts(db, subject)
     assert facts["has_posted_entries"] is False, "未记账凭证不该被算成 POSTED"
     assert facts["has_balance"] is False, "未记账分录不进余额"
 
-    r = _patch(client, auth, book, subjects["1001"].id, code="1001X")
+    r = _patch(client, auth, book, subject_id, code="9950X")
     assert r.status_code == 200, f"未记账发生额仍被当成改编码禁令：{r.text}"
     db.expire_all()
-    assert db.get(Subject, subjects["1001"].id).code == "1001X"
+    assert db.get(Subject, subject_id).code == "9950X"
 
 
 def test_未记账发生额不阻止改编码_裸UPDATE(
@@ -106,6 +108,99 @@ def test_非零期初阻止改编码_接口与触发器同源(
     db.rollback()
     db.expire_all()
     assert db.get(Subject, subjects["1002"].id).code == "1002"
+
+
+def test_非零期初阻止修改类别和方向_接口(
+    client, auth, db, book, periods
+):
+    subject_id = _create_root(client, auth, book, "9910", "期初不可改向")
+    _add_opening(db, book, periods[1], subject_id, "100.00")
+
+    r = _patch(client, auth, book, subject_id, direction="CREDIT")
+    assert r.status_code == 400, r.text
+    assert "不能修改类别 / 余额方向" in r.json()["detail"]
+
+    db.expire_all()
+    assert db.get(Subject, subject_id).direction == "DEBIT"
+
+
+def test_只有期初的科目也由数据库阻止改类别(db, book, periods):
+    subject = Subject(
+        book_id=book.id,
+        year=2026,
+        code="9911",
+        name="期初数据库守卫",
+        level=1,
+        category="ASSET",
+        direction="DEBIT",
+        is_leaf=True,
+        carry_forward=False,
+        qty_calc=False,
+        aux_calc=False,
+        fx_calc=False,
+        sort_no=0,
+        active=True,
+        ext_attrs={},
+    )
+    db.add(subject)
+    db.flush()
+    db.add(PeriodOpening(
+        book_id=book.id,
+        period_id=periods[1].id,
+        subject_id=subject.id,
+        amount=Decimal("100.00"),
+    ))
+    db.commit()
+
+    with pytest.raises(DBAPIError, match="已有非零期初"):
+        db.execute(
+            text("UPDATE subject SET category = 'LIABILITY' WHERE id = :id"),
+            {"id": subject.id},
+        )
+        db.commit()
+    db.rollback()
+    db.expire_all()
+    assert db.get(Subject, subject.id).category == "ASSET"
+
+
+def test_下级有分录时父科目不能改余额方向_接口(
+    client, auth, db, book, make_voucher
+):
+    parent_id = _create_root(client, auth, book, "9912", "汇总不可改向")
+    _create_child(client, auth, book, parent_id, "991201")
+    make_voucher(
+        "2026-03-10",
+        dr=[("991201", 100, "下级分录")],
+        cr=[("5001", 100, "下级分录")],
+        posted=False,
+    )
+
+    r = _patch(client, auth, book, parent_id, direction="CREDIT")
+    assert r.status_code == 400, r.text
+    assert "科目或其下级已被凭证使用" in r.json()["detail"]
+
+
+def test_下级有分录时父科目改类别由数据库阻止(
+    client, auth, db, book, make_voucher
+):
+    parent_id = _create_root(client, auth, book, "9913", "汇总数据库守卫")
+    child_id = _create_child(client, auth, book, parent_id, "991301")
+    make_voucher(
+        "2026-03-10",
+        dr=[("991301", 100, "下级分录")],
+        cr=[("5001", 100, "下级分录")],
+        posted=False,
+    )
+
+    with pytest.raises(DBAPIError, match="或其下级已被凭证使用"):
+        db.execute(
+            text("UPDATE subject SET category = 'LIABILITY' WHERE id = :id"),
+            {"id": parent_id},
+        )
+        db.commit()
+    db.rollback()
+    assert db.get(Subject, parent_id).category == "ASSET"
+    assert db.get(Subject, child_id).id == child_id
 
 
 def test_下级正负相抵不是无余额(
@@ -162,12 +257,13 @@ def test_余额按已记账口径计算_冲销为0不算余额但POSTED仍锁编
 
 
 def test_干净科目仍可改编码(client, auth, db, book, subjects):
-    facts = subject_facts(db, subjects["1001"])
+    subject_id = _create_root(client, auth, book, "9951", "无引用可改码")
+    facts = subject_facts(db, db.get(Subject, subject_id))
     assert facts["has_balance"] is False
     assert facts["has_posted_entries"] is False
     assert facts["can_change_code"] is True
 
-    r = _patch(client, auth, book, subjects["1001"].id, code="1001X")
+    r = _patch(client, auth, book, subject_id, code="9951X")
     assert r.status_code == 200, r.text
 
 
