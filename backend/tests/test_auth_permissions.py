@@ -13,9 +13,10 @@ from __future__ import annotations
 import uuid
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import event, select
 
-from app.models import SysUser, SystemSetting, UserBook
+from app.core.db import engine
+from app.models import Book, SysUser, SystemSetting, UserBook
 
 
 # --------------------------------------------------------------------- 注册
@@ -414,6 +415,87 @@ def test_合法授权仍然正常生效(client, auth, book, db):
     link = db.scalar(select(UserBook).where(
         UserBook.user_id == user.id, UserBook.book_id == book.id))
     assert link is not None and link.role == "ACCOUNTANT"
+
+
+def test_整批替换授权只查询一次账套存在性(db, admin_user):
+    from app.api import system as system_api
+    from app.api.system import BookLinkIn
+
+    target = SysUser(
+        username=f"批量授权{uuid.uuid4().hex[:6]}",
+        password_hash="x",
+        real_name="批量授权",
+        active=True,
+        is_admin=False,
+    )
+    books = [
+        Book(company_name=f"授权公司{i}", name=f"授权账套{i}",
+             start_year=2026, start_month=1)
+        for i in range(12)
+    ]
+    db.add_all([target, *books])
+    db.commit()
+    statements: list[str] = []
+
+    @event.listens_for(engine, "before_cursor_execute")
+    def _capture(conn, cursor, statement, params, context, executemany):  # noqa: ANN001
+        if statement.lstrip().upper().startswith("SELECT") and "FROM book" in statement:
+            statements.append(statement)
+
+    try:
+        system_api._apply_links(db, target, [
+            *[BookLinkIn(book_id=book.id, role="VIEWER") for book in books],
+            BookLinkIn(book_id=999_999_999, role="OWNER"),
+        ])
+        db.commit()
+    finally:
+        event.remove(engine, "before_cursor_execute", _capture)
+
+    assert len(statements) == 1, statements
+    assert "book.id IN" in statements[0]
+    linked = {
+        link.book_id: link.role
+        for link in db.scalars(
+            select(UserBook).where(UserBook.user_id == target.id)
+        ).all()
+    }
+    assert linked == {book.id: "VIEWER" for book in books}
+
+
+def test_单个用户响应只查该用户授权(client, auth, db, plain_user, book):
+    db.add(UserBook(user_id=plain_user.id, book_id=book.id, role="VIEWER"))
+    for index in range(6):
+        other = SysUser(
+            username=f"其他授权人{index}_{uuid.uuid4().hex[:4]}",
+            password_hash="x",
+            real_name="其他",
+            active=True,
+        )
+        db.add(other)
+        db.flush()
+        db.add(UserBook(user_id=other.id, book_id=book.id, role="VIEWER"))
+    db.commit()
+    statements: list[str] = []
+
+    @event.listens_for(engine, "before_cursor_execute")
+    def _capture(conn, cursor, statement, params, context, executemany):  # noqa: ANN001
+        if statement.lstrip().upper().startswith("SELECT") and \
+                "FROM sys_user_book" in statement:
+            statements.append(statement)
+
+    try:
+        response = client.patch(
+            f"/api/system/users/{plain_user.id}",
+            json={"real_name": "只改姓名"},
+            headers=auth,
+        )
+    finally:
+        event.remove(engine, "before_cursor_execute", _capture)
+
+    assert response.status_code == 200, response.text
+    assert response.json()["books"] == [{"book_id": book.id, "role": "VIEWER"}]
+    assert len(statements) == 1, statements
+    assert "WHERE sys_user_book.user_id" in statements[0]
 
 
 def test_普通用户只能看自己被授权的账套(client, plain_auth, db, plain_user, book):

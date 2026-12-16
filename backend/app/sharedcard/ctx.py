@@ -29,7 +29,8 @@ from typing import Any
 from uuid import uuid4
 
 from fastapi import Depends, HTTPException
-from sqlalchemy import and_, any_, delete, exists, func, insert, or_, select, tuple_, update
+from sqlalchemy import (and_, any_, column, delete, exists, func, insert, or_,
+                        select, tuple_, update, values)
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
@@ -45,6 +46,10 @@ from app.models.system import SysUser, UserBook
 __all__ = ["Ctx", "ctx_dep", "TABLES", "visible_card_clause"]
 
 log = logging.getLogger("cwq.sharedcard")
+
+#: 批量删除按主键分块，避免一条 IN 语句塞进过多绑定参数。
+DELETE_BATCH_SIZE = 2000
+UPDATE_BATCH_SIZE = 500
 
 
 class _SkipReconRefresh(Exception):
@@ -560,6 +565,134 @@ class _Data:
         result = _write(db, lambda: db.execute(stmt), autocommit=self._ctx._autocommit)
         return {"deleted": result.rowcount}
 
+    def delete_many(self, name: str, idents: list[int], *, book_id=None) -> dict:
+        """批量删同一账套的多行，整批一个事务。
+
+        逐行删上千条流水会发上千次 DELETE；这里按主键分块，但仍在一个
+        ``_write`` 事务里执行。权限和范围继续由宿主判：单本账先校验写权限，
+        删除语句再带 :meth:`_scope`，不能借一批 id 越过账套边界。
+        """
+        model, scope = self._table(name)
+        db = self._ctx.db
+        user = self._ctx.user
+        if scope == "book":
+            if type(book_id) is not int:
+                raise HTTPException(400, "账套表需要 book_id")
+            caps.book_write(db, user, book_id)
+        if "id" not in model.__table__.c:
+            raise HTTPException(400, "此表要求 id 主键")
+        unique = sorted({int(ident) for ident in idents})
+        if not unique:
+            return {"deleted": 0}
+
+        def _do_delete() -> int:
+            deleted = 0
+            for start in range(0, len(unique), DELETE_BATCH_SIZE):
+                chunk = unique[start:start + DELETE_BATCH_SIZE]
+                stmt = delete(model).where(model.id.in_(chunk))
+                stmt = stmt.where(
+                    self._scope(model, scope, book_id, False, write=True))
+                deleted += db.execute(stmt).rowcount
+            return deleted
+
+        result = _write(
+            db, _do_delete, autocommit=self._ctx._autocommit)
+        return {"deleted": result}
+
+    def update_many(self, name: str, updates: list[dict], *, book_id=None) -> dict:
+        """按主键批量更新同一账套的多行，整批一个事务。
+
+        每一行必须是 ``{"id": ..., 列名: 值, ...}``，且各行列集合一致。
+        值通过 ``UPDATE ... FROM (VALUES ...)`` 一次写入；不修改主键、
+        账套或归属用户，范围仍由 :meth:`_scope` 限定。
+
+        流水行更新后，父对账单的 ``updated_at`` 只刷新一次 —— 逐行更新
+        原实现会额外对同一份对账单重复写 N 次时间戳。
+        """
+        model, scope = self._table(name)
+        db = self._ctx.db
+        user = self._ctx.user
+        if scope == "book":
+            if type(book_id) is not int:
+                raise HTTPException(400, "账套表需要 book_id")
+            caps.book_write(db, user, book_id)
+        if "id" not in model.__table__.c:
+            raise HTTPException(400, "此表要求 id 主键")
+        if not isinstance(updates, list) or not updates:
+            raise HTTPException(400, "批量更新至少需要一行")
+        if len(updates) > 20000:
+            raise HTTPException(400, "一次最多更新 20000 行")
+        allowed = set(model.__table__.c.keys())
+        forbidden = {"id", "book_id", "owner_user_id"}
+        records: list[tuple[int, dict[str, Any]]] = []
+        keys: list[str] | None = None
+        seen: set[int] = set()
+        for index, item in enumerate(updates, 1):
+            if not isinstance(item, dict) or "id" not in item:
+                raise HTTPException(400, f"第 {index} 行缺少主键")
+            ident = int(item["id"])
+            if ident in seen:
+                raise HTTPException(400, f"第 {index} 行的主键重复")
+            seen.add(ident)
+            payload = {key: value for key, value in item.items() if key != "id"}
+            if not payload or set(payload) - allowed or set(payload) & forbidden:
+                raise HTTPException(400, f"第 {index} 行的更新字段不合法")
+            current_keys = sorted(payload)
+            if keys is None:
+                keys = current_keys
+            elif current_keys != keys:
+                raise HTTPException(400, "批量更新的各行字段集合必须一致")
+            records.append((ident, payload))
+        assert keys is not None
+
+        def _do_update() -> int:
+            updated = 0
+            touched_statements: set[int] = set()
+            for start in range(0, len(records), UPDATE_BATCH_SIZE):
+                chunk = records[start:start + UPDATE_BATCH_SIZE]
+                pending = values(
+                    column("id", model.__table__.c.id.type),
+                    *(column(key, model.__table__.c[key].type) for key in keys),
+                    name="updates",
+                ).data([
+                    (ident, *(payload[key] for key in keys))
+                    for ident, payload in chunk
+                ])
+                returning = [model.id]
+                if name == "sharedcard_row":
+                    returning.append(SharedCardRow.stmt_id)
+                stmt = (
+                    update(model)
+                    .where(model.id == pending.c.id)
+                    .where(
+                        self._scope(model, scope, book_id, False, write=True))
+                    .values({
+                        key: pending.c[key]
+                        for key in keys
+                    })
+                    .returning(*returning)
+                    .execution_options(synchronize_session=False)
+                )
+                rows = db.execute(stmt).mappings().all()
+                updated += len(rows)
+                if name == "sharedcard_row":
+                    touched_statements.update(
+                        int(row["stmt_id"]) for row in rows)
+            if touched_statements:
+                db.execute(
+                    update(SharedCardStmt)
+                    .where(
+                        SharedCardStmt.id.in_(sorted(touched_statements)),
+                        SharedCardStmt.book_id == book_id,
+                    )
+                    .values(updated_at=func.clock_timestamp())
+                )
+            return updated
+
+        result = _write(
+            db, _do_update, autocommit=self._ctx._autocommit)
+        return {"updated": result}
+
     def replace_recon_groups(
         self,
         delete_headers: list[tuple[int, int]],
@@ -587,14 +720,20 @@ class _Data:
 
         # 写权限一次性校验：涉及到的全部旧组落点账套 + 新组落点账套都要有写权限。
         checked_books: set[int] = set()
-        for _hid, hbook in delete_headers:
+        delete_keys: list[tuple[int, int]] = []
+        for hid, hbook in delete_headers:
             if type(hbook) is not int:
                 raise HTTPException(400, "待合并核对组的账套不合法")
+            delete_keys.append((int(hid), hbook))
             if hbook not in checked_books:
                 caps.book_write(db, user, hbook)
                 checked_books.add(hbook)
         if book_id not in checked_books:
             caps.book_write(db, user, book_id)
+        delete_keys.sort()
+        if len(set(delete_keys)) != len(delete_keys):
+            db.rollback()
+            raise HTTPException(409, "待合并的核对组已撤销或发生变化，请刷新后重选。")
 
         columns = set(model.__table__.c.keys())
         records = []
@@ -608,17 +747,20 @@ class _Data:
             records.append(record)
 
         try:
-            for hid, hbook in delete_headers:
-                stmt = (
+            removed = 0
+            for start in range(0, len(delete_keys), DELETE_BATCH_SIZE):
+                chunk = delete_keys[start:start + DELETE_BATCH_SIZE]
+                removed += len(db.execute(
                     delete(model)
-                    .where(model.id == int(hid))
-                    .where(model.kind == "GROUP")
-                    .where(self._scope(model, scope, int(hbook), False))
-                )
-                res = db.execute(stmt)
-                if res.rowcount != 1:
-                    db.rollback()
-                    raise HTTPException(409, "待合并的核对组已撤销或发生变化，请刷新后重选。")
+                    .where(
+                        tuple_(model.id, model.book_id).in_(chunk),
+                        model.kind == "GROUP",
+                    )
+                    .returning(model.id)
+                ).all())
+            if removed != len(delete_keys):
+                db.rollback()
+                raise HTTPException(409, "待合并的核对组已撤销或发生变化，请刷新后重选。")
             inserted = db.execute(
                 insert(model).values(records).returning(*model.__table__.columns)
             ).mappings().all()
@@ -647,31 +789,53 @@ class _Data:
         scoped = self._scope(model, scope, None, True, write=True)
         card_id = int(card_id)
         try:
-            for item in dissolves:
+            dissolve_keys = sorted({
+                (int(item["header_id"]), int(item["header_book_id"]),
+                 str(item["group_key"]))
+                for item in dissolves
+            })
+            for start in range(0, len(dissolve_keys), DELETE_BATCH_SIZE):
+                chunk = dissolve_keys[start:start + DELETE_BATCH_SIZE]
                 db.execute(
                     delete(model).where(
-                        model.id == int(item["header_id"]),
-                        model.book_id == int(item["header_book_id"]),
+                        tuple_(model.id, model.book_id, model.group_key).in_(
+                            chunk),
                         model.kind == "GROUP",
-                        model.group_key == item["group_key"],
                         model.card_id == card_id,
                         scoped,
                     )
                 )
+            refresh_keys = sorted({
+                (int(item["header_id"]), int(item["header_book_id"]),
+                 str(item["group_key"]))
+                for item in refreshes
+            })
+            valid_headers = set()
+            for start in range(0, len(refresh_keys), UPDATE_BATCH_SIZE):
+                chunk = refresh_keys[start:start + UPDATE_BATCH_SIZE]
+                valid_headers.update({
+                    (int(row_id), int(book_id), str(group_key))
+                    for row_id, book_id, group_key in db.execute(
+                        select(model.id, model.book_id, model.group_key)
+                        .where(
+                            tuple_(model.id, model.book_id, model.group_key).in_(
+                                chunk),
+                            model.kind == "GROUP",
+                            model.card_id == card_id,
+                            scoped,
+                        )
+                        .order_by(model.id)
+                    ).all()
+                })
             for item in refreshes:
+                header_key = (
+                    int(item["header_id"]),
+                    int(item["header_book_id"]),
+                    str(item["group_key"]),
+                )
                 try:
                     with db.begin_nested():
-                        header_id = db.scalar(
-                            select(model.id).where(
-                                model.id == int(item["header_id"]),
-                                model.book_id == int(item["header_book_id"]),
-                                model.kind == "GROUP",
-                                model.group_key == item["group_key"],
-                                model.card_id == card_id,
-                                scoped,
-                            ).limit(1)
-                        )
-                        if header_id is None:
+                        if header_key not in valid_headers:
                             raise _SkipReconRefresh()
                         result = db.execute(
                             update(model).where(
@@ -787,6 +951,7 @@ class Ctx:
         self._subject_memo: dict[tuple[int, int], list] = {}
         self._period_memo: dict[int, list] = {}
         self._engine_memo: dict[tuple[int, bool], object] = {}
+        self._book_list_memo: list[dict] | None = None
 
     def after_commit(self, callback) -> None:
         """把不可回滚的副作用排到数据库提交成功之后。"""
@@ -864,13 +1029,8 @@ class Ctx:
         voucher_ids = [int(vid) for vid in (voucher_ids or []) if vid is not None]
         if (not entry_ids and not voucher_ids) or not allowed_book_ids:
             return {}
-        authorized_books: set[int] = set()
-        for bid in allowed_book_ids:
-            try:
-                caps._book(self.db, self.user, int(bid))
-                authorized_books.add(int(bid))
-            except HTTPException:
-                continue
+        authorized_books = set(
+            caps._books(self.db, self.user, allowed_book_ids))
         if not authorized_books:
             return {}
         conditions = []
@@ -1078,6 +1238,8 @@ class Ctx:
 
         authorized_books: list[dict] = []
         book_objs: dict[int, Any] = {}
+        caps._books(
+            self.db, self.user, [int(book["id"]) for book in target_books])
         for book in target_books:
             bid = int(book["id"])
             try:
@@ -1307,6 +1469,7 @@ class Ctx:
 
         ZERO = Decimal("0")
         unique_bids = list(dict.fromkeys(int(b) for b in book_ids))
+        caps._books(self.db, self.user, unique_bids)
         for bid in unique_bids:
             caps._book(self.db, self.user, bid)
         if not unique_bids:
@@ -1434,7 +1597,10 @@ class Ctx:
         return caps.book_read(self.db, self.user, book_id)
 
     def book_list(self) -> list[dict]:
-        return caps.book_list(self.db, self.user)
+        """当前请求内的账套授权快照；返回浅拷贝，调用方改动不会污染备忘。"""
+        if self._book_list_memo is None:
+            self._book_list_memo = caps.book_list(self.db, self.user)
+        return [dict(book) for book in self._book_list_memo]
 
     def book_write(self, book_id: int) -> dict:
         return caps.book_write(self.db, self.user, book_id)

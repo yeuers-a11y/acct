@@ -20,10 +20,10 @@
 
 **已知边界**（写在这里，别当成没有）：
 
-* 走 Core 层批量 ``update()`` 的写入**不会**触发这两个事件。本仓里
-  这样的写入只有两处，写的都是 ``status`` / ``parent_id`` / ``locked``
-  这类非文本列（见 ``accounting/book_deletion.py`` 与
-  ``seed/chart_of_accounts.py``），不碰文本。
+* 走 Core 层批量写入**不会**触发这两个事件。没有自由文本的批量写入
+  （状态、父子键、期初金额、报表单元格）不依赖它们；凭证分录走 Core
+  ``INSERT`` 绕过工作单元时，由 ``vouchers._insert_entry_rows`` 在入口
+  显式清洗摘要。以后新增带用户自由文本的 Core 写入，也必须自己先洗。
 * 已经躺在库里的历史脏数据不会被这个守卫自动清掉（它只在**写**的时候
   生效）。历史脏数据由一次性订正脚本清（``backend/scripts/``），
   导出层还有一道兜底（``app/printing/excel.py`` 的 ``_scrub_workbook``）。

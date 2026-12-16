@@ -26,9 +26,10 @@ from sqlalchemy import and_, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
+from app.accounting.util import constraint_name
 from app.api.vouchers import _book_subjects, _serialize
 from app.core.business_time import business_today
-from app.core.db import get_db
+from app.core.db import begin_repeatable_read, get_db
 from app.core.deps import (get_book_link, get_current_user, get_my_book, normalize_role,
                             require_book_write)
 from app.models import Book, Period, PrintTemplate, ReportTemplate, Subject, SysUser, UserBook, Voucher
@@ -627,18 +628,17 @@ def _fork_private(db: Session, user: SysUser, src: PrintTemplate) -> PrintTempla
         scope=src.scope, name=src.name, paper=src.paper,
         content=deepcopy(src.content or {}),
         is_default=src.is_default, remark=src.remark)
-    db.add(t)
     try:
-        db.flush()
-    except IntegrityError:
+        with db.begin_nested():
+            db.add(t)
+            db.flush()
+    except IntegrityError as exc:
         # 唯一索引 uq_print_template_user_fork 兜住了「两个窗口同时保存同一份
         # 基线」：先查后插在真并发下仍会双双插进去，那时由索引把第二个拦下。
         # 这里不把它当错误抛出去，而是认了同一份副本继续走 —— 用户看到的结果
         # 就是「保存成功，两边改到同一份上」，而不是一个 500。
-        #
-        # 回滚是安全的：``_fork_private`` 在 ``update_template`` 里是**第一件**
-        # 改动，本次请求此刻还没往事务里写别的东西。
-        db.rollback()
+        if constraint_name(exc) != "uq_print_template_user_fork":
+            raise
         existing = db.scalar(
             select(PrintTemplate)
             .where(PrintTemplate.user_id == user.id,
@@ -846,7 +846,8 @@ def _voucher_html(db: Session, book: Book, period: Period, tpl: dict,
     ``period_ids`` 是**一次印多个期间**（用户 2026-11-21「批量打印」）：
     给了它就按这批期间的凭证取数，与 ``voucher_ids``（点名要哪几张）互不冲突。
     """
-    from app.accounting.vouchers import query_vouchers
+    from app.accounting.vouchers import (query_vouchers, query_vouchers_for_output,
+                                          voucher_output_counts)
 
     if voucher_ids is None and period_ids:
         # **一次印多个期间**（用户 2026-11-21「批量打印」）：按期间 id 的**集合**
@@ -859,8 +860,16 @@ def _voucher_html(db: Session, book: Book, period: Period, tpl: dict,
             stmt = stmt.where(Voucher.status == status)
         vouchers = list(db.scalars(stmt).unique().all())
     elif voucher_ids is None:
-        vouchers, _ = query_vouchers(db, book.id, from_period=period, to_period=period,
-                                     status=status, page_size=5000)
+        if max_pages:
+            vouchers, _ = query_vouchers(
+                db, book.id, from_period=period, to_period=period,
+                status=status, page_size=max_pages, sort="date_asc")
+        else:
+            _, entry_count = voucher_output_counts(
+                db, book.id, period=period, status=status)
+            _check_print_line_count(entry_count, "记账凭证")
+            vouchers = query_vouchers_for_output(
+                db, book.id, period=period, status=status)
     else:
         ids = list(dict.fromkeys(voucher_ids))
         # **分录一次性捞出来**（与 ``query_vouchers`` 同一个坑的同一处修法）：
@@ -928,7 +937,7 @@ def _voucher_html(db: Session, book: Book, period: Period, tpl: dict,
     # 科目一次取好，下面逐张共用（审计严重 2）。这里原来只传两个参数，
     # 于是走 `_serialize` 的兜底分支，每张凭证发一条「全账套科目」查询 ——
     # 列表接口早已在 vouchers.py::query 修好同一个坑（一次取好复用，审计 P3-12），
-    # 打印层漏了：这里 page_size=5000，满月的账就是 5000 次同样的 SELECT。
+    # 打印层漏了：旧实现按凭证逐张查询，满月的账就是几千次同样的 SELECT。
     subs = _book_subjects(db, book.id)
     subj_paths = _subject_paths(subs)
     pieces: list[dict] = []
@@ -1009,7 +1018,7 @@ def _with_note(doc: str, note: str) -> str:
                        f'<p class="page-note">{html.escape(note)}</p><div class="page">', 1)
 
 
-def _check_print_line_count(n: int, kind: str) -> None:
+def _check_print_line_count(n: int, kind: str, *, action: str = "打印") -> None:
     """HTML 打印通道的行数闸（**按行数判**，不按行数列表判）。
 
     为什么单独拆一个「按个数」版本：凭证打印页拿到的是**凭证对象**，
@@ -1020,7 +1029,7 @@ def _check_print_line_count(n: int, kind: str) -> None:
     from app.printing import excel as xl
     if n > xl.MAX_EXPORT_ROWS:
         raise xl.ExportTooLarge(
-            f"{kind}共 {n:,} 行，超过单次打印上限 {xl.MAX_EXPORT_ROWS:,} 行。"
+            f"{kind}共 {n:,} 行，超过单次{action}上限 {xl.MAX_EXPORT_ROWS:,} 行。"
             "请缩小查询范围（按科目或按期间分段打印）后重试。")
 
 
@@ -1526,10 +1535,12 @@ def _render_scope(
         return _with_note(doc, note)
 
     if scope == "REPORT":
+        from app.core.db import begin_repeatable_read
         from app.reports.evaluate import evaluate
 
         if not report_template_id:
             raise HTTPException(400, "报表预览需要先选择一张报表")
+        begin_repeatable_read(db)
         # 归属校验与 evaluate 之前：报表名/行标签/列标签/取数公式整份都会
         # 出现在纸上，钱虽不漏，口径会漏（理由见 _scoped_report_template）。
         rtpl = _scoped_report_template(db, book, report_template_id)
@@ -1605,6 +1616,7 @@ def print_vouchers(book_id: int, period_id: Optional[int] = None,
     逗号分隔的期间 id —— 与 ``period_id`` / ``voucher_ids`` 一样，
     它是「这一次打印的范围」，不进模板。
     """
+    begin_repeatable_read(db)
     selected_ids = None
     if voucher_ids is not None:
         try:
@@ -1653,6 +1665,7 @@ def print_balance(book_id: int, period_id: Optional[int] = None,
                   orientation: Optional[str] = None,
                   book: Book = Depends(get_my_book), db: Session = Depends(get_db),
                   user: SysUser = Depends(get_current_user)):
+    begin_repeatable_read(db)
     tpl = _with_orientation(_tpl_dict(_template(db, book, "BALANCE", template_id, user.id)), orientation)
     return _html_response(_render_scope(db, book, "BALANCE", tpl,
                                         period_id=period_id, from_period_id=from_period_id,
@@ -1696,6 +1709,7 @@ def print_general(book_id: int, period_id: Optional[int] = None,
     总账的单位是**一级科目**（用友的「总分类账」）。留着是为了不打断老调用方，
     它不再影响任何输出。
     """
+    begin_repeatable_read(db)
     tpl = _with_orientation(_tpl_dict(_template(db, book, "LEDGER", template_id, user.id)), orientation)
     return _html_response(_render_scope(db, book, "LEDGER", tpl, period_id=period_id,
                                         from_period_id=from_period_id,
@@ -1721,6 +1735,7 @@ def print_detail(book_id: int, subject_id: Optional[int] = None,
     ``subject_id`` **不给了就是整册**（全账套的一级科目连续排下来），
     给了就只打那一个科目 —— 父科目则打它下面那几个（可用起止科目再框一段）。
     """
+    begin_repeatable_read(db)
     tpl = _with_orientation(_tpl_dict(_template(db, book, "DETAIL_LEDGER", template_id, user.id)), orientation)
     return _html_response(_render_scope(db, book, "DETAIL_LEDGER", tpl, period_id=period_id,
                                         from_period_id=from_period_id, subject_id=subject_id,
@@ -1744,6 +1759,7 @@ def print_report(book_id: int, template_id: int, period_id: int,
     同一口径：屏幕上是什么数，纸上就是什么数。显式传
     ``include_unposted=false`` 可回到「只含已记账」的老口径。
     """
+    begin_repeatable_read(db)
     tpl = _with_orientation(_tpl_dict(_template(db, book, "REPORT", print_template_id, user.id)), orientation)
     return _html_response(_render_scope(db, book, "REPORT", tpl, period_id=period_id,
                                         report_template_id=template_id,
@@ -1774,6 +1790,7 @@ def preview_draft(payload: PreviewIn, book: Book = Depends(get_my_book),
                   db: Session = Depends(get_db),
                   user: SysUser = Depends(get_current_user)):
     """按草稿模板渲染一页 HTML。预览与正式打印共用 _render_scope，排版不会走样。"""
+    begin_repeatable_read(db)
     if payload.scope not in SCOPES:
         raise HTTPException(400, f"未知打印范围：{payload.scope}")
     try:
@@ -1844,12 +1861,17 @@ def _xlsx(fn):
 @_xlsx
 def export_vouchers(book_id: int, period_id: Optional[int] = None, book: Book = Depends(get_my_book),
                     db: Session = Depends(get_db), status: Optional[str] = None):
-    from app.accounting.vouchers import query_vouchers
+    from app.accounting.vouchers import (query_vouchers_for_output,
+                                          voucher_output_counts)
     from app.printing import excel as xl
 
+    begin_repeatable_read(db)
     period = _period(db, book.id, period_id)
-    rows, _ = query_vouchers(db, book.id, from_period=period, to_period=period,
-                             status=status, page_size=5000)
+    _, entry_count = voucher_output_counts(
+        db, book.id, period=period, status=status)
+    _check_print_line_count(entry_count, "记账凭证", action="导出")
+    rows = query_vouchers_for_output(
+        db, book.id, period=period, status=status)
     # 科目一次取好逐张复用（审计严重 2）—— 与 `_voucher_html` 同一个坑的同一处修法。
     subs = _book_subjects(db, book.id)
     data = xl.vouchers_excel([_serialize(db, v, subs) for v in rows], period=period.code)
@@ -1873,6 +1895,7 @@ def export_balance(book_id: int, period_id: Optional[int] = None,
     from app.ledger import queries
     from app.printing import excel as xl
 
+    begin_repeatable_read(db)
     period = _period(db, book.id, period_id)
     from_period = None
     if from_period_id:
@@ -1907,6 +1930,7 @@ def export_general(book_id: int, period_id: Optional[int] = None,
                    include_unposted: bool = Query(True),
                    user: SysUser = Depends(get_current_user)):
     from app.printing import excel as xl
+    begin_repeatable_read(db)
     """总账导出（用友式）：**一个一级科目一张工作表**。
 
     原来这个接口**只认 period_id**，把 from/to 都当成同一期：前端页面显示的
@@ -1976,9 +2000,11 @@ def export_report(book_id: int, template_id: int, period_id: int,
                   include_unposted: bool = Query(True),
                   book: Book = Depends(get_my_book),
                   db: Session = Depends(get_db)):
+    from app.core.db import begin_repeatable_read
     from app.printing import excel as xl
     from app.reports.evaluate import evaluate
 
+    begin_repeatable_read(db)
     period = _period(db, book.id, period_id)
     # 与打印同一道闸：导出的那份 xlsx 会带上报表名与全部取数公式，
     # 「能打出来但导不出来」不是理由，理由见 _scoped_report_template。
@@ -2028,6 +2054,7 @@ def export_detail_ledger(book_id: int, subject_id: Optional[int] = None,
     from app.printing import excel as xl
     from app.ledger import queries
 
+    begin_repeatable_read(db)
     to_period = _period(db, book.id, period_id)
     if to_period.book_id != book.id:
         raise HTTPException(404, "会计期间不存在")

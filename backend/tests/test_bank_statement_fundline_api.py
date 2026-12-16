@@ -81,6 +81,93 @@ def test_fund_line_issue_api拒绝倒置日期(book, client, auth):
     assert "起始日期不能晚于结束日期" in response.json()["detail"]
 
 
+def test_资金线异常接口固定同一数据库快照(db, book, monkeypatch):
+    from types import SimpleNamespace
+
+    from sqlalchemy import select, update
+
+    from app.api.bank_statements import get_fund_line_issues
+    from app.bankstatement import fundline
+    from app.core.db import SessionLocal
+    from app.models import Book
+
+    seen: dict[str, int] = {}
+
+    def probe(db_arg, *args, **kwargs):
+        seen["before"] = db_arg.scalar(
+            select(Book.data_version).where(Book.id == book.id))
+        with SessionLocal() as other:
+            other.execute(
+                update(Book)
+                .where(Book.id == book.id)
+                .values(data_version=Book.data_version + 1)
+            )
+            other.commit()
+        seen["after"] = db_arg.scalar(
+            select(Book.data_version).where(Book.id == book.id))
+        return {"accounts": [], "total": 0, "broken_total": 0}
+
+    monkeypatch.setattr(fundline, "all_issues", probe)
+    result = get_fund_line_issues(
+        SimpleNamespace(state=SimpleNamespace(request_id="test")),
+        book=book, db=db, from_date=None, to_date=None)
+
+    assert result == {"accounts": [], "total": 0, "broken_total": 0}
+    assert seen["after"] == seen["before"]
+
+
+def test_资金线导出固定同一数据库快照(db, book, monkeypatch):
+    from types import SimpleNamespace
+
+    from sqlalchemy import select, update
+
+    from app.api.bank_statements import export_fund_line
+    from app.bankstatement import export, fundline
+    from app.core.db import SessionLocal
+    from app.models import Book
+
+    account = _account(db, book)
+    account_code = account.code
+    account_name = account.name
+    seen: dict[str, int] = {}
+
+    def probe(db_arg, *args, **kwargs):
+        seen["before"] = db_arg.scalar(
+            select(Book.data_version).where(Book.id == book.id))
+        with SessionLocal() as other:
+            other.execute(
+                update(Book)
+                .where(Book.id == book.id)
+                .values(data_version=Book.data_version + 1)
+            )
+            other.commit()
+        seen["after"] = db_arg.scalar(
+            select(Book.data_version).where(Book.id == book.id))
+        return {
+            "account_code": account_code,
+            "account_name": account_name,
+            "bank_name": "测试银行",
+            "bank_account_no": "62220001",
+            "summary": {},
+            "transactions": [{"tx_date": "2026-07-01"}],
+        }
+
+    monkeypatch.setattr(fundline, "account_line", probe)
+    monkeypatch.setattr(export, "make_workbook", lambda line: b"xlsx")
+    response = export_fund_line(
+        SimpleNamespace(state=SimpleNamespace(request_id="test")),
+        account_subject_id=account.id,
+        from_date=None,
+        to_date=None,
+        book=book,
+        db=db,
+    )
+
+    assert response.status_code == 200
+    assert response.body == b"xlsx"
+    assert seen["after"] == seen["before"]
+
+
 def test_导出资金线只含流水并按实际首末笔标范围(book, client, auth, db, make_voucher):
     account = _account(db, book)
     counterparty = "福建省高速公路集团有限公司电子收费管理中心"

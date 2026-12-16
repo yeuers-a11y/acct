@@ -27,12 +27,15 @@ error 日志 —— 「最该留痕的失败路径反而没有痕迹」。
 """
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
 from app.mcp.errors import McpForbiddenError
 from app.mcp.tools import base as base_mod
+from app.mcp import audit as mcp_audit
 from app.models import AuditLog
 from tests.mcp_helpers import make_ctx, make_principal
 
@@ -78,8 +81,13 @@ def test_audit_survives_nonexistent_book_id(db, admin_user):
 class _FakeSession:
     """假会话：提交时可以按需抛外键错。"""
 
-    def __init__(self, fail_on_commit: bool = False) -> None:
+    def __init__(
+        self,
+        fail_on_commit: bool = False,
+        constraint_name: str = "audit_log_book_id_fkey",
+    ) -> None:
         self.fail_on_commit = fail_on_commit
+        self.constraint_name = constraint_name
         self.commits = 0
         self.rollbacks = 0
         self.closed = False
@@ -92,8 +100,10 @@ class _FakeSession:
     def commit(self) -> None:
         self.commits += 1
         if self.fail_on_commit and self.commits == 1:
+            error = SimpleNamespace(
+                diag=SimpleNamespace(constraint_name=self.constraint_name))
             raise IntegrityError("INSERT INTO audit_log ...", None,
-                                 Exception("foreign key violation"))
+                                 error)
 
     def rollback(self) -> None:
         self.rollbacks += 1
@@ -117,8 +127,13 @@ class _FakeSessionFactory:
     **只有审计会话会失败** —— 业务会话是只读的，永远不提交。
     """
 
-    def __init__(self, first_audit_fails: bool) -> None:
+    def __init__(
+        self,
+        first_audit_fails: bool,
+        constraint_name: str = "audit_log_book_id_fkey",
+    ) -> None:
         self.first_audit_fails = first_audit_fails
+        self.constraint_name = constraint_name
         self.sessions: list[_FakeSession] = []
         self.audit_sessions: list[_FakeSession] = []
 
@@ -129,7 +144,9 @@ class _FakeSessionFactory:
 
     def begin(self) -> _FakeSession:
         session = _FakeSession(
-            fail_on_commit=self.first_audit_fails and not self.audit_sessions)
+            fail_on_commit=self.first_audit_fails and not self.audit_sessions,
+            constraint_name=self.constraint_name,
+        )
         self.sessions.append(session)
         self.audit_sessions.append(session)
         return session
@@ -183,6 +200,49 @@ def test_audit_does_not_retry_when_write_succeeds(monkeypatch):
 
     assert len(calls) == 1
     assert "book_id_in_row" not in calls[0]
+
+
+def test_audit_does_not_swallow_unrelated_integrity_error(monkeypatch):
+    """别的约束坏了时不能误判成「账套外键」，更不能改数据重试。"""
+    factory = _FakeSessionFactory(
+        first_audit_fails=True, constraint_name="ck_audit_other")
+    calls: list[dict] = []
+    monkeypatch.setattr(base_mod, "SessionLocal", factory)
+    monkeypatch.setattr(base_mod.settings, "mcp_audit_reads", True)
+    monkeypatch.setattr(base_mod, "log_read",
+                        lambda db, **kwargs: calls.append(kwargs))
+
+    principal = make_principal(user_id=7, username="mcp_tester")
+    ctx = make_ctx(principal)
+    with base_mod.tool_context(ctx, tool_name="list_fund_sources",
+                               args={"book_id": 1}):
+        pass
+
+    assert len(calls) == 1
+    assert len(factory.audit_sessions) == 1
+
+
+def test_audit_batch_does_not_split_for_unrelated_integrity_error(monkeypatch):
+    """批量审计撞到别的约束时整批记失败，不能逐条重放放大错误。"""
+    factory = _FakeSessionFactory(
+        first_audit_fails=True, constraint_name="ck_audit_other")
+    calls: list[dict] = []
+    monkeypatch.setattr(mcp_audit, "SessionLocal", factory)
+    monkeypatch.setattr(mcp_audit, "log_read",
+                        lambda db, **kwargs: calls.append(kwargs))
+    principal = make_principal(user_id=7, username="mcp_tester")
+    item = {
+        "request_id": "batch-1",
+        "principal": principal,
+        "tool": "list_books",
+        "book_id": 1,
+        "args": {},
+    }
+
+    mcp_audit._flush_batch([item, dict(item, request_id="batch-2")])
+
+    assert len(calls) == 2
+    assert len(factory.audit_sessions) == 1
 
 
 def test_audit_skipped_when_switch_off(monkeypatch):

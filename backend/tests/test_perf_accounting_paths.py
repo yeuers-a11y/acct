@@ -31,12 +31,16 @@ from sqlalchemy import select, update
 
 from tests.accounting_helpers import close_any
 from app.accounting import organize as svc_organize
+from app.accounting import initialization as svc_initialization
+from app.accounting import mcp_proposals as svc_proposals
 from app.accounting import periods as svc_periods
+from app.accounting import subjects as svc_subjects
 from app.accounting import vouchers as svc
 from app.accounting.audit_helper import voucher_snapshot
 from app.core.db import SessionLocal
 from app.core.db import engine as app_engine
-from app.models import AuditLog, Period, Voucher
+from app.models import AuditLog, Period, Subject, Voucher
+from app.accounting.vouchers import version_token
 
 
 @contextmanager
@@ -147,6 +151,72 @@ def test_建凭证时的取号不再整表拉回(db, book, period, subjects, adm
             entries=_pairs(subjects), commit=False)
     assert not _whole_period_readback(stmts), "create_voucher 仍在整表拉取凭证号"
     assert len(_no_aggregates(stmts)) == 1
+
+
+def _slot_scans(stmts) -> list[str]:
+    return [
+        " ".join(sql.split())
+        for sql in stmts
+        if "SELECT voucher.id, voucher.book_id, voucher.period_id, voucher.voucher_no"
+        in " ".join(sql.split())
+        and "voucher.period_id =" in sql
+        and "voucher.voucher_no =" not in sql
+        and "FOR UPDATE" not in sql
+    ]
+
+
+def test_插入凭证锁内只扫一次整期号池(db, book, period, subjects, admin_user):
+    stack = [
+        svc.create_voucher(
+            db, book_id=book.id, user=admin_user, voucher_date=_day(period, day),
+            entries=_pairs(subjects), commit=False)
+        for day in range(1, 9)
+    ]
+    db.commit()
+    db.expire_all()
+
+    with _statements() as stmts:
+        created = svc.create_voucher(
+            db, book_id=book.id, user=admin_user, voucher_date=_day(period, 4),
+            entries=_pairs(subjects), insert_after_id=stack[2].id,
+            insert_position="after", commit=False)
+
+    assert created.voucher_no == "记0004"
+    assert len(_slot_scans(stmts)) == 1, (
+        "插入凭证在锁内重复扫描了整期号池：\n" + "\n".join(stmts))
+    assert [db.get(Voucher, voucher.id).voucher_no for voucher in stack] == [
+        f"记{i:0{svc_organize.NO_WIDTH}d}" for i in (1, 2, 3, 5, 6, 7, 8, 9)
+    ]
+
+
+def test_拆分凭证锁内只扫一次整期号池(db, book, period, subjects, admin_user):
+    four_lines = [
+        {"subject_id": subjects["1002"].id, "direction": "DEBIT",
+         "amount": "10.00", "summary": "前半"},
+        {"subject_id": subjects["5001"].id, "direction": "CREDIT",
+         "amount": "10.00", "summary": "前半"},
+        {"subject_id": subjects["1002"].id, "direction": "DEBIT",
+         "amount": "20.00", "summary": "后半"},
+        {"subject_id": subjects["5001"].id, "direction": "CREDIT",
+         "amount": "20.00", "summary": "后半"},
+    ]
+    target = svc.create_voucher(
+        db, book_id=book.id, user=admin_user, voucher_date=_day(period, 1),
+        entries=four_lines, commit=False)
+    for day in range(2, 8):
+        svc.create_voucher(
+            db, book_id=book.id, user=admin_user, voucher_date=_day(period, day),
+            entries=_pairs(subjects), commit=False)
+    db.commit()
+    db.expire_all()
+
+    with _statements() as stmts:
+        result = svc.split_voucher(db, target, admin_user, 2)
+
+    assert result["created"].voucher_no == "记0002"
+    assert len(result["moved"]) == 6
+    assert len(_slot_scans(stmts)) == 1, (
+        "拆分凭证在锁内重复扫描了整期号池：\n" + "\n".join(stmts))
 
 
 def test_记9记10与手工号混存时下一个号仍是记0011(db, period, seed_nos):
@@ -333,6 +403,57 @@ def test_结账不再逐行取期间(db, book, periods, admin_user):
                for s in stmts), "没有看到那条按 id 集合批量取期间的查询"
 
 
+def test_整条链体检只查一次凭证行(db, book, periods, make_voucher):
+    """结账链上的整理体检按整批期间取一次三列投影，不逐期往返。"""
+    for month in (1, 2, 3):
+        make_voucher(f"2026-{month:02d}-10", dr=[("1122", 100, "挂应收")],
+                     cr=[("1002", 100, "收款")])
+
+    with _statements() as stmts:
+        svc_organize.assert_tidy(
+            db, [db.get(Period, periods[m].id) for m in (1, 2, 3)])
+
+    loaded = [
+        s for s in stmts
+        if re.search(r"SELECT\s+voucher\.voucher_no", s, re.I)
+        and "FROM voucher" in s and "voucher.period_id" in s
+    ]
+    assert len(loaded) == 1, loaded
+
+
+def test_结账链未记账凭证不再逐期查询(db, book, periods, admin_user,
+                                     make_voucher):
+    """预览与执行都一次查出整条链的未记账凭证，并按期间生效。"""
+    for month in (1, 2, 3):
+        make_voucher(f"2026-{month:02d}-10", dr=[("1122", 100, "挂应收")],
+                     cr=[("1002", 100, "收款")])
+
+    def _unposted_selects(stmts):
+        return [
+            s for s in stmts
+            if "FROM voucher" in s and re.search(r"voucher\.status\s*=", s)
+        ]
+
+    target = db.get(Period, periods[3].id)
+    with _statements() as preview_stmts:
+        preview = svc_periods.preview_close(db, book.id, target)
+    assert preview["auto_posted_count"] == 3
+    assert len(_unposted_selects(preview_stmts)) == 1, preview_stmts
+
+    with _statements() as close_stmts:
+        result = svc_periods.close_period(
+            db, target, admin_user, auto_post=True, commit=False)
+    assert result["auto_posted"] == 3
+    assert len(_unposted_selects(close_stmts)) == 1, close_stmts
+    db.commit()
+    posted_rows = db.scalars(
+        select(Voucher).where(
+            Voucher.period_id.in_([periods[m].id for m in (1, 2, 3)]))
+    ).all()
+    assert len(posted_rows) == 3
+    assert all(v.status == "POSTED" for v in posted_rows)
+
+
 def test_结账的顺带结账与版本号不变(db, book, periods, admin_user):
     """链上每一期都锁、version 各加 1、结果里的「顺带结账」列表照旧。"""
     before = {m: periods[m].version for m in (1, 2, 3)}
@@ -470,3 +591,171 @@ def test_体检挂在空期间上不炸(db, period):
     assert rep["total"] == 0
     assert rep["clean"] is True
     assert rep["period"] == f"{period.year}-{period.month:02d}"
+
+
+# ----------------------------------------------------------------- 科目树写入
+
+
+def test_新建子科目不再回查父节点有没有孩子(db, book, admin_user):
+    parent = svc_subjects.create_subject(
+        db, book=book, year=2026, code="9930", name="新建父科目",
+        category="ASSET", user=admin_user, commit=False)
+    assert parent.is_leaf is True
+
+    with _statements() as stmts:
+        child = svc_subjects.create_subject(
+            db, book=book, year=2026, code="993001", name="新建子科目",
+            category="ASSET", parent_id=parent.id, user=admin_user,
+            commit=False)
+
+    assert parent.is_leaf is False
+    assert child.is_leaf is True
+    leaf_lookups = [
+        statement for statement in stmts
+        if re.search(r"FROM\s+subject\s", statement, re.I)
+        and re.search(r"subject\.parent_id\s*=\s*%", statement, re.I)
+    ]
+    assert not leaf_lookups, leaf_lookups
+
+
+def test_改挂子科目一次判断新旧父节点末级状态(db, book, admin_user):
+    old_parent = svc_subjects.create_subject(
+        db, book=book, year=2026, code="9930", name="原父科目",
+        category="ASSET", user=admin_user, commit=False)
+    new_parent = svc_subjects.create_subject(
+        db, book=book, year=2026, code="9940", name="新父科目",
+        category="ASSET", user=admin_user, commit=False)
+    child = svc_subjects.create_subject(
+        db, book=book, year=2026, code="993001", name="待改挂科目",
+        category="ASSET", parent_id=old_parent.id, user=admin_user,
+        commit=False)
+
+    with _statements() as stmts:
+        svc_subjects.update_subject(
+            db, book=book, subject_id=child.id,
+            changes={"parent_id": new_parent.id}, user=admin_user, commit=False)
+
+    assert old_parent.is_leaf is True
+    assert new_parent.is_leaf is False
+    leaf_checks = [
+        statement for statement in stmts
+        if re.search(r"SELECT\s+DISTINCT\s+subject\.parent_id", statement, re.I)
+        and re.search(r"FROM\s+subject\s", statement, re.I)
+    ]
+    assert len(leaf_checks) == 1, leaf_checks
+    year_loads = [
+        statement for statement in stmts
+        if re.search(
+            r"SELECT\s+subject\.id,\s+subject\.book_id,\s+subject\.year,\s+subject\.code",
+            statement, re.I)
+        and re.search(r"subject\.year\s*(?:=|IN\s*\()\s*%", statement, re.I)
+    ]
+    assert len(year_loads) == 1, "\n".join(stmts)
+
+
+def test_删除科目引用计数合并为一条查询(db, subjects):
+    subject = db.get(Subject, subjects["1001"].id)
+
+    with _statements() as stmts:
+        blockers = svc_subjects.subject_delete_blockers(db, subject)
+
+    assert isinstance(blockers, list)
+    count_queries = [
+        statement for statement in stmts
+        if re.search(r"SELECT\s+count\(\*\)", statement, re.I)
+        and re.search(r"FROM\s+(?:entry|period_opening|invoice_config)\s",
+                      statement, re.I)
+    ]
+    assert len(count_queries) == 1, count_queries
+
+
+def test_改码引用计数合并为一条查询(db, subjects):
+    subject = db.get(Subject, subjects["1001"].id)
+
+    with _statements() as stmts:
+        blockers = svc_subjects.subject_code_reference_blockers(db, subject)
+
+    assert isinstance(blockers, list)
+    count_queries = [
+        statement for statement in stmts
+        if re.search(r"SELECT\s+count\(\*\)", statement, re.I)
+        and re.search(r"FROM\s+(?:subject|taxdecl_account_setting|sharedcard_member)\s",
+                      statement, re.I)
+    ]
+    assert len(count_queries) == 1, count_queries
+
+
+def test_科目完整判据一次查齐删除与改码引用(db, subjects):
+    subject = db.get(Subject, subjects["1001"].id)
+
+    with _statements() as stmts:
+        facts = svc_subjects.subject_facts(db, subject)
+
+    assert isinstance(facts["delete_blockers"], list)
+    assert isinstance(facts["code_blockers"], list)
+    reference_queries = [
+        statement for statement in stmts
+        if "count(*)" in statement.lower()
+        and "FROM invoice_config" in statement
+        and "FROM taxdecl_account_setting" in statement
+    ]
+    assert len(reference_queries) == 1, reference_queries
+
+
+def test_批量冻结跨期凭证一次预载会计期间(db, book, subjects, make_voucher):
+    vouchers = [
+        make_voucher(
+            date(2026, month, 10),
+            dr=[("1001", "10.00", "跨期")],
+            cr=[("1002", "10.00", "跨期")])
+        for month in (9, 10, 11)
+    ]
+    entries = [
+        {"subject_id": subjects["1001"].id, "direction": "DEBIT",
+         "amount": "10.00", "summary": "跨期"},
+        {"subject_id": subjects["1002"].id, "direction": "CREDIT",
+         "amount": "10.00", "summary": "跨期"},
+    ]
+    payload = svc_proposals.ProposalIn(
+        book_id=book.id, idempotency_key="freeze-period-preload",
+        operations=[{
+            "action": "update_voucher",
+            "voucher_id": voucher.id,
+            "expected_version": version_token(voucher.updated_at),
+            "voucher_date": voucher.voucher_date,
+            "entries": entries,
+        } for voucher in vouchers],
+    )
+
+    with _statements() as stmts:
+        operations, _dependencies, _digest, _scope = svc_proposals._freeze(
+            db, book_id=book.id, payload=payload)
+
+    assert len(operations) == 3
+    assert all(op["action"] == "update_voucher" for op in operations)
+    assert len({op["period_code"] for op in operations}) == 3
+
+    period_loads = [
+        statement for statement in stmts
+        if re.search(r"SELECT\s+period\.id,\s+period\.book_id", statement, re.I)
+        and re.search(r"FROM\s+period\s", statement, re.I)
+    ]
+    assert period_loads, "冻结过程应当预载目标凭证所在期间"
+    assert all("period.id IN" in statement for statement in period_loads), period_loads
+    assert any("ORDER BY period.id" in statement for statement in period_loads), period_loads
+
+
+def test_科目覆盖导入闸门一次算齐全部引用(db, book):
+    with _statements() as stmts:
+        state = svc_initialization.subject_import_state(db, book.id, 2026)
+
+    assert state["year"] == 2026
+    assert state["can_overwrite"] is True
+    gate_queries = [
+        statement for statement in stmts
+        if "count(*)" in statement.lower()
+        and "FROM subject" in statement
+        and "FROM entry" in statement
+        and "FROM invoice_config" in statement
+    ]
+    assert len(gate_queries) == 1, gate_queries

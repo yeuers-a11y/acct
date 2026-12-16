@@ -20,7 +20,7 @@ from __future__ import annotations
 import concurrent.futures
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, text
 
 from app.core import idempotency as idem
 from app.models import Voucher, VoucherIdempotency
@@ -83,6 +83,15 @@ def test_不同的账套用同一把键不算冲突(db, book):
     claimed_b, _ = idem.claim(db, book_id=other.id, key="vch-x", request_hash="h1")
     assert claimed_a is True and claimed_b is True
     db.commit()
+
+
+def test_删除凭证级联使用的幂等外键有索引(db):
+    exists = db.execute(text(
+        "SELECT 1 FROM pg_indexes WHERE schemaname = current_schema() "
+        "AND tablename = 'voucher_idempotency' "
+        "AND indexname = 'ix_voucher_idempotency_voucher_id'"
+    )).scalar()
+    assert exists == 1
 
 
 def test_交结果之后占位行记着那张凭证(db, book, make_voucher):

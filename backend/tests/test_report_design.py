@@ -621,3 +621,34 @@ def test_column_kind_can_be_chosen_explicitly(client, auth, tpl_id, db, book):
                        ).status_code == 201
     new = db.scalar(select(ReportCol).where(ReportCol.template_id == tpl_id, ReportCol.col_no == 4))
     assert new.kind == "YTD_AMOUNT", new.kind
+
+
+def test_报表设计结构固定同一数据库快照(db, book, admin_user, tpl_id, monkeypatch):
+    """行、列、公式必须来自同一个数据库快照，不能混入并发改到一半的结构。"""
+    from sqlalchemy import update
+
+    from app.api import reports as reports_api
+    from app.core.db import SessionLocal
+
+    seen: dict[str, str] = {}
+
+    def probe(db_arg, tpl):
+        seen["before"] = db_arg.scalar(
+            select(ReportTemplate.name).where(ReportTemplate.id == tpl.id))
+        with SessionLocal() as other:
+            other.execute(
+                update(ReportTemplate)
+                .where(ReportTemplate.id == tpl.id)
+                .values(name=ReportTemplate.name + "改")
+            )
+            other.commit()
+        seen["after"] = db_arg.scalar(
+            select(ReportTemplate.name).where(ReportTemplate.id == tpl.id))
+        return {"template": {"id": tpl.id}}
+
+    monkeypatch.setattr(reports_api.design_service, "design_of", probe)
+    result = reports_api.design(
+        template_id=tpl_id, db=db, book_id=book.id, user=admin_user, book=book)
+
+    assert result == {"template": {"id": tpl_id}}
+    assert seen["after"] == seen["before"]

@@ -17,7 +17,7 @@ import re
 from decimal import Decimal
 from typing import Optional
 
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import and_, any_, func, or_, select
 from sqlalchemy.orm import Session
 
 from app.accounting.audit_helper import log
@@ -198,19 +198,21 @@ def subject_snapshot(s: Subject) -> dict:
 
 
 def descendant_ids(db: Session, subject_id: int) -> set[int]:
-    """某科目下所有后代（含各级子孙）。科目树通常只有几百条。"""
-    out: set[int] = set()
-    frontier = [subject_id]
-    while frontier:
-        rows = list(db.scalars(
-            select(Subject.id).where(Subject.parent_id.in_(frontier))
-        ).all())
-        rows = [r for r in rows if r not in out]
-        if not rows:
-            break
-        out.update(rows)
-        frontier = rows
-    return out
+    """某科目下所有后代（含各级子孙），单条递归查询取完。
+
+    以前按层做 BFS：每深一层就多一次往返，二十层科目树要发二十条 SQL。
+    ``UNION`` 而不是 ``UNION ALL`` 顺便兜住重复节点，不会因脏数据成环而
+    无限递归；正常的树（库层已有成环守卫）结果完全一致。
+    """
+    children = (
+        select(Subject.id.label("id"))
+        .where(Subject.parent_id == subject_id)
+        .cte(name="subject_descendants", recursive=True)
+    )
+    child = select(Subject.id.label("id")).where(
+        Subject.parent_id == children.c.id)
+    tree = children.union(child)
+    return set(db.scalars(select(tree.c.id)).all())
 
 
 def subject_scope_ids(db: Session, subject_id: int) -> set[int]:
@@ -218,8 +220,8 @@ def subject_scope_ids(db: Session, subject_id: int) -> set[int]:
     return {subject_id} | descendant_ids(db, subject_id)
 
 
-def lock_subject_year(db: Session, book_id: int, year: int) -> None:
-    """锁住一个年度的整张科目表，作为余额/引用检查的共享锁协议。
+def lock_subject_years(db: Session, book_id: int, years) -> list[Subject]:
+    """锁住若干年度的整张科目表，作为余额/引用检查的共享锁协议。
 
     **先期间、后科目**，与全项目锁序一致：
 
@@ -235,19 +237,26 @@ def lock_subject_year(db: Session, book_id: int, year: int) -> None:
     锁整年而不是只锁一棵子树：``subject`` 表一年最多几百行，换来的确定性
     比逐节点加锁高得多。
     """
+    wanted = sorted({int(year) for year in years})
+    if not wanted:
+        return []
     db.execute(
         select(Period.id)
-        .where(Period.book_id == book_id, Period.year == year)
+        .where(Period.book_id == book_id, Period.year.in_(wanted))
         .order_by(Period.ord)
         .with_for_update(read=True)
     ).all()
-    db.execute(
+    return list(db.execute(
         select(Subject)
-        .where(Subject.book_id == book_id, Subject.year == year)
+        .where(Subject.book_id == book_id, Subject.year.in_(wanted))
         .order_by(Subject.id)
         .with_for_update()
         .execution_options(populate_existing=True)
-    ).scalars().all()
+    ).scalars().all())
+
+
+def lock_subject_year(db: Session, book_id: int, year: int) -> list[Subject]:
+    return lock_subject_years(db, book_id, [year])
 
 
 def check_parent(db: Session, book: Book, parent_id: Optional[int],
@@ -355,7 +364,8 @@ def assert_no_own_balance(db: Session, subject: Subject, action: str) -> None:
     )
 
 
-def _recompute_subtree(db: Session, book_id: int, root_id: int, year: int) -> None:
+def _recompute_subtree(db: Session, book_id: int, root_id: int, year: int,
+                       subjects: Optional[list[Subject]] = None) -> None:
     """从 root_id 起递归重算整棵子树的 level 与 is_leaf（审计 P3-01 / P1-01）。
 
     **整年科目一次取齐，不在 BFS 里逐个 ``db.get``。** 一棵三百节点的子树
@@ -367,7 +377,7 @@ def _recompute_subtree(db: Session, book_id: int, root_id: int, year: int) -> No
     所以「父子表按会话里的新值建还是按库里的旧值建」结果相同
     （``db.scalars`` 返回的是 identity map 里的同一个对象，读到的是新值）。
     """
-    rows = db.scalars(select(Subject).where(
+    rows = subjects if subjects is not None else db.scalars(select(Subject).where(
         Subject.book_id == book_id, Subject.year == year)).all()
     by_id = {subject.id: subject for subject in rows}
     children: dict[int, list[int]] = {}
@@ -396,67 +406,131 @@ def _recompute_subtree(db: Session, book_id: int, root_id: int, year: int) -> No
 def _sync_leaf_flags(db: Session, old_parent_id: Optional[int],
                      new_parent_id: Optional[int]) -> None:
     """改父 / 删子之后，把新旧两个父节点的 is_leaf 重新算一遍。"""
-    for pid in {old_parent_id, new_parent_id}:
-        if pid is None:
-            continue
-        # 会话是 autoflush=False：刚改的 parent_id 还没落库，先 flush 再判。
-        db.flush()
-        has_child = db.scalar(
-            select(Subject.id).where(Subject.parent_id == pid).limit(1)
-        ) is not None
+    parent_ids = sorted({pid for pid in (old_parent_id, new_parent_id)
+                         if pid is not None})
+    if not parent_ids:
+        return
+    # 会话是 autoflush=False：刚改的 parent_id 还没落库，先 flush 再判。
+    db.flush()
+    parents_with_children = set(db.scalars(
+        select(Subject.parent_id)
+        .where(Subject.parent_id.in_(parent_ids))
+        .distinct()
+    ).all())
+    for pid in parent_ids:
         parent = db.get(Subject, pid)
-        if parent is not None and parent.is_leaf != (not has_child):
-            parent.is_leaf = not has_child
+        is_leaf = pid not in parents_with_children
+        if parent is not None and parent.is_leaf != is_leaf:
+            parent.is_leaf = is_leaf
 
 
 def _recompute_root_leaf_flags(db: Session, book_id: int, year: int) -> None:
     """重算树根的 is_leaf（删掉根的直接下级时用）。"""
     db.flush()
-    for root in db.scalars(select(Subject).where(
-            Subject.book_id == book_id, Subject.year == year,
-            Subject.parent_id.is_(None))).all():
-        has_child = db.scalar(
-            select(Subject.id).where(Subject.parent_id == root.id).limit(1)
-        ) is not None
-        if root.is_leaf != (not has_child):
-            root.is_leaf = not has_child
+    roots = db.scalars(select(Subject).where(
+        Subject.book_id == book_id, Subject.year == year,
+        Subject.parent_id.is_(None))).all()
+    if not roots:
+        return
+    parent_with_children = set(db.scalars(
+        select(Subject.parent_id)
+        .where(Subject.parent_id == any_([int(root.id) for root in roots]))
+        .distinct()
+    ).all())
+    for root in roots:
+        is_leaf = root.id not in parent_with_children
+        if root.is_leaf != is_leaf:
+            root.is_leaf = is_leaf
 
 
 # --------------------------------------------------------------------- 判据
 
 
-def _config_references(db: Session, subject_id: int) -> dict[str, int]:
-    """发票 / 资金线配置对科目的引用计数（都是 RESTRICT 外键）。
+def _subject_reference_counts(
+    db: Session, subject: Subject, *, include_delete: bool, include_code: bool,
+) -> dict:
+    """删除 / 改码判据所需的标量引用统计，一次查询算齐。
 
-    删除科目时先把它们点出来，否则真正 DELETE 撞 23503，用户只看到
-    「引用了不存在的关联数据」，不知道是哪张表挡着。
+    两个判据在 ``subject_facts`` 里总是同时需要；拆成两组查询只是多一次
+    往返。单独调用某个判据时仍只选它自己的列，不额外扫描另一组表。
     """
-    return {
-        "invoice_config_count": db.scalar(
-            select(func.count()).select_from(InvoiceConfig).where(or_(
+    def count(model, *conditions):
+        return select(func.count()).select_from(model).where(*conditions).scalar_subquery()
+
+    subject_id = subject.id
+    columns = []
+    if include_delete:
+        columns.extend((
+            count(Subject, Subject.parent_id == subject_id).label("child_count"),
+            count(Entry, Entry.subject_id == subject_id).label("entry_count"),
+            count(PeriodOpening, PeriodOpening.subject_id == subject_id).label(
+                "opening_count"),
+            count(InvoiceConfig, or_(
                 InvoiceConfig.output_tax_subject_id == subject_id,
                 InvoiceConfig.input_credit_subject_id == subject_id,
                 InvoiceConfig.output_debit_subject_id == subject_id,
                 InvoiceConfig.input_fallback_subject_id == subject_id,
                 InvoiceConfig.output_fallback_subject_id == subject_id,
-            ))
-        ) or 0,
-        "invoice_rule_count": db.scalar(
-            select(func.count()).select_from(InvoiceRule).where(
-                InvoiceRule.subject_id == subject_id)
-        ) or 0,
-        "bank_statement_count": db.scalar(
-            select(func.count()).select_from(BankStatement).where(
-                BankStatement.account_subject_id == subject_id)
-        ) or 0,
-        "bank_statement_rule_count": db.scalar(
-            select(func.count()).select_from(BankStatementRule).where(
-                BankStatementRule.subject_id == subject_id)
-        ) or 0,
-        "bank_statement_row_subject_count": db.scalar(
-            select(func.count()).select_from(BankStatementRowSubject).where(
-                BankStatementRowSubject.subject_id == subject_id)
-        ) or 0,
+            )).label("invoice_config_count"),
+            count(InvoiceRule, InvoiceRule.subject_id == subject_id).label(
+                "invoice_rule_count"),
+            count(BankStatement,
+                  BankStatement.account_subject_id == subject_id).label(
+                "bank_statement_count"),
+            count(BankStatementRule,
+                  BankStatementRule.subject_id == subject_id).label(
+                "bank_statement_rule_count"),
+            count(BankStatementRowSubject,
+                  BankStatementRowSubject.subject_id == subject_id).label(
+                "bank_statement_row_subject_count"),
+        ))
+    if include_code:
+        code = subject.code
+        if not include_delete:
+            columns.append(
+                count(Subject, Subject.parent_id == subject_id).label("child_count"))
+        columns.extend((
+            count(Subject,
+                  Subject.book_id == subject.book_id,
+                  Subject.code == code,
+                  Subject.year != subject.year).label("peer_count"),
+            count(TaxdeclAccountSetting,
+                  TaxdeclAccountSetting.book_id == subject.book_id,
+                  TaxdeclAccountSetting.subject_code == code,
+                  TaxdeclAccountSetting.year.in_((0, subject.year))).label(
+                "tax_count"),
+            count(BankStatementRule,
+                  BankStatementRule.book_id == subject.book_id,
+                  BankStatementRule.account_subject_code == code).label(
+                "bank_rule_count"),
+            count(SharedCardMember,
+                  SharedCardMember.book_id == subject.book_id,
+                  or_(SharedCardMember.subject_code == code,
+                      SharedCardMember.counterparty_code == code)).label(
+                "member_count"),
+            count(PeriodicAmortPlan,
+                  PeriodicAmortPlan.book_id == subject.book_id,
+                  or_(PeriodicAmortPlan.debit_code == code,
+                      PeriodicAmortPlan.credit_code == code)).label("plan_count"),
+            select(BookYear.profit_subject_code)
+            .where(BookYear.book_id == subject.book_id,
+                   BookYear.year == subject.year)
+            .limit(1)
+            .scalar_subquery()
+            .label("profit_subject_code"),
+            select(BookYear.retained_subject_code)
+            .where(BookYear.book_id == subject.book_id,
+                   BookYear.year == subject.year)
+            .limit(1)
+            .scalar_subquery()
+            .label("retained_subject_code"),
+        ))
+    if not columns:
+        return {}
+    row = db.execute(select(*columns)).mappings().one()
+    return {
+        key: value if key.endswith("_code") else int(value or 0)
+        for key, value in row.items()
     }
 
 
@@ -539,8 +613,12 @@ def subject_facts(db: Session, subject: Subject) -> dict:
         .limit(1)
     ) is not None
     has_balance = bool(nonzero_ids)
-    delete_blockers = subject_delete_blockers(db, subject)
-    code_blockers = subject_code_reference_blockers(db, subject)
+    reference_counts = _subject_reference_counts(
+        db, subject, include_delete=True, include_code=True)
+    delete_blockers = subject_delete_blockers(
+        db, subject, counts=reference_counts)
+    code_blockers = subject_code_reference_blockers(
+        db, subject, counts=reference_counts)
     code_lock_reasons = []
     if has_balance or has_posted or has_nonzero_opening:
         code_lock_reasons.append(CODE_LOCKED_HINT)
@@ -565,7 +643,9 @@ def subject_facts(db: Session, subject: Subject) -> dict:
     }
 
 
-def subject_code_reference_blockers(db: Session, subject: Subject) -> list[str]:
+def subject_code_reference_blockers(
+    db: Session, subject: Subject, *, counts: Optional[dict] = None,
+) -> list[str]:
     """改码前要保住的按编码引用。
 
     凭证、分录、期初等按 ``subject.id`` 保存，改码后自然跟随。这里只列
@@ -579,60 +659,31 @@ def subject_code_reference_blockers(db: Session, subject: Subject) -> list[str]:
 
     code = subject.code
     blockers: list[str] = []
+    row = counts if counts is not None else _subject_reference_counts(
+        db, subject, include_delete=False, include_code=True)
 
-    child_count = db.scalar(
-        select(func.count()).select_from(Subject).where(
-            Subject.parent_id == subject.id)
-    ) or 0
+    child_count = int(row["child_count"] or 0)
     if child_count:
         blockers.append(f"{child_count} 个下级科目")
 
-    peer_count = db.scalar(
-        select(func.count()).select_from(Subject).where(
-            Subject.book_id == subject.book_id,
-            Subject.code == code,
-            Subject.year != subject.year,
-        )
-    ) or 0
+    peer_count = int(row["peer_count"] or 0)
     if peer_count:
         blockers.append(f"{peer_count} 个其他年度的同编码科目")
 
-    year_row = db.scalar(select(BookYear).where(
-        BookYear.book_id == subject.book_id,
-        BookYear.year == subject.year,
-    ))
-    if year_row is not None:
-        if (year_row.profit_subject_code or "").strip() == code:
-            blockers.append("本年利润科目设置")
-        if (year_row.retained_subject_code or "").strip() == code:
-            blockers.append("未分配利润科目设置")
+    if (row["profit_subject_code"] or "").strip() == code:
+        blockers.append("本年利润科目设置")
+    if (row["retained_subject_code"] or "").strip() == code:
+        blockers.append("未分配利润科目设置")
 
-    tax_count = db.scalar(
-        select(func.count()).select_from(TaxdeclAccountSetting).where(
-            TaxdeclAccountSetting.book_id == subject.book_id,
-            TaxdeclAccountSetting.subject_code == code,
-            TaxdeclAccountSetting.year.in_((0, subject.year)),
-        )
-    ) or 0
+    tax_count = int(row["tax_count"] or 0)
     if tax_count:
         blockers.append(f"{tax_count} 项税务比对科目设置")
 
-    bank_rule_count = db.scalar(
-        select(func.count()).select_from(BankStatementRule).where(
-            BankStatementRule.book_id == subject.book_id,
-            BankStatementRule.account_subject_code == code,
-        )
-    ) or 0
+    bank_rule_count = int(row["bank_rule_count"] or 0)
     if bank_rule_count:
         blockers.append(f"{bank_rule_count} 条流水科目规则")
 
-    member_count = db.scalar(
-        select(func.count()).select_from(SharedCardMember).where(
-            SharedCardMember.book_id == subject.book_id,
-            or_(SharedCardMember.subject_code == code,
-                SharedCardMember.counterparty_code == code),
-        )
-    ) or 0
+    member_count = int(row["member_count"] or 0)
     if member_count:
         blockers.append(f"{member_count} 条共享卡科目配置")
 
@@ -649,13 +700,7 @@ def subject_code_reference_blockers(db: Session, subject: Subject) -> list[str]:
     if rule_count:
         blockers.append(f"{rule_count} 条周期记账规则")
 
-    plan_count = db.scalar(
-        select(func.count()).select_from(PeriodicAmortPlan).where(
-            PeriodicAmortPlan.book_id == subject.book_id,
-            or_(PeriodicAmortPlan.debit_code == code,
-                PeriodicAmortPlan.credit_code == code),
-        )
-    ) or 0
+    plan_count = int(row["plan_count"] or 0)
     if plan_count:
         blockers.append(f"{plan_count} 条摊销计划")
 
@@ -679,29 +724,23 @@ def subject_code_reference_blockers(db: Session, subject: Subject) -> list[str]:
     return blockers
 
 
-def subject_delete_blockers(db: Session, subject: Subject) -> list[str]:
+def subject_delete_blockers(
+    db: Session, subject: Subject, *, counts: Optional[dict] = None,
+) -> list[str]:
     """物理删除的阻塞对象。不级联删、不清空、不替换引用来凑删除条件。"""
     blockers: list[str] = []
-    child_count = db.scalar(
-        select(func.count()).select_from(Subject).where(
-            Subject.parent_id == subject.id)
-    ) or 0
+    counts = counts if counts is not None else _subject_reference_counts(
+        db, subject, include_delete=True, include_code=False)
+    child_count = counts["child_count"]
     if child_count:
         blockers.append(f"{child_count} 个下级科目")
-    entry_count = db.scalar(
-        select(func.count()).select_from(Entry).where(
-            Entry.subject_id == subject.id)
-    ) or 0
+    entry_count = counts["entry_count"]
     if entry_count:
         blockers.append(f"{entry_count} 条凭证分录（含未记账）")
-    opening_count = db.scalar(
-        select(func.count()).select_from(PeriodOpening).where(
-            PeriodOpening.subject_id == subject.id)
-    ) or 0
+    opening_count = counts["opening_count"]
     if opening_count:
         blockers.append(f"{opening_count} 期期初余额")
 
-    refs = _config_references(db, subject.id)
     labels = {
         "invoice_config_count": "份发票配置",
         "invoice_rule_count": "条发票科目规则",
@@ -710,8 +749,8 @@ def subject_delete_blockers(db: Session, subject: Subject) -> list[str]:
         "bank_statement_row_subject_count": "条流水对方科目",
     }
     for key, suffix in labels.items():
-        if refs[key]:
-            blockers.append(f"{refs[key]} {suffix}")
+        if counts[key]:
+            blockers.append(f"{counts[key]} {suffix}")
     return blockers
 
 
@@ -753,7 +792,8 @@ def create_subject(
         sort_no=sort_no, active=True, ext_attrs={},
     )
     db.add(s)
-    _sync_leaf_flags(db, None, parent_id)
+    if parent is not None and parent.is_leaf:
+        parent.is_leaf = False
     db.flush()
     log(db, action="CREATE_SUBJECT", entity="subject", entity_id=s.id, user=user,
         book_id=book.id,
@@ -777,7 +817,7 @@ def update_subject(
     s = db.get(Subject, subject_id)
     if s is None or s.book_id != book.id:
         raise SubjectWriteError("科目不存在", 404)
-    lock_subject_year(db, book.id, s.year)
+    year_subjects = lock_subject_year(db, book.id, s.year)
     db.refresh(s)
     before = subject_snapshot(s)
     was_active = s.active
@@ -865,7 +905,8 @@ def update_subject(
         old_parent_id = s.parent_id
         s.parent_id = changes["parent_id"]
         s.level = (parent.level + 1) if parent else 1
-        _recompute_subtree(db, book.id, subject_id, s.year)
+        _recompute_subtree(db, book.id, subject_id, s.year,
+                           subjects=year_subjects)
         _sync_leaf_flags(db, old_parent_id, changes["parent_id"])
 
     for field in ("code", "name", "category", "direction", "carry_forward", "sort_no",

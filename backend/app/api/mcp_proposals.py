@@ -21,7 +21,7 @@ from sqlalchemy.orm import Session
 
 from app.accounting import mcp_proposals as svc
 from app.accounting.audit_helper import log
-from app.core.db import get_db
+from app.core.db import begin_repeatable_read, get_db
 from app.core.deps import (get_current_user, get_my_book, raise_gate_failure,
                            require_book_write, verify_current_password)
 from app.models import Book, McpProposal, SysUser, UserBook
@@ -62,14 +62,14 @@ def _no_store(response: Response) -> None:
 
 
 def _load_owned(db: Session, proposal_id: str, book_id: int,
-                user: SysUser) -> McpProposal:
+                user_id: int) -> McpProposal:
     """按「路径账套 + 本人」取提案。**不是本人/不是本账套 ⇒ 404。**
 
     404 而不是 403：403 会回答「这份提案存在，只是不是你的」—— 那就成了
     一个提案存在性探测器。
     """
     row = db.get(McpProposal, proposal_id)
-    if row is None or row.book_id != book_id or row.owner_user_id != user.id:
+    if row is None or row.book_id != book_id or row.owner_user_id != user_id:
         raise HTTPException(404, "提案不存在")
     return row
 
@@ -81,17 +81,20 @@ def list_proposals(response: Response,
                    user: SysUser = Depends(get_current_user)):
     """本人在这本账里的提案（新到旧）。用于找回丢失的审核链接。"""
     _no_store(response)
+    target_book_id = book.id
+    owner_id = user.id
+    begin_repeatable_read(db)
     rows = list(db.scalars(
         select(McpProposal)
-        .where(McpProposal.book_id == book.id,
-               McpProposal.owner_user_id == user.id)
+        .where(McpProposal.book_id == target_book_id,
+               McpProposal.owner_user_id == owner_id)
         .order_by(McpProposal.created_at.desc(), McpProposal.id.desc())
         .limit(LIST_LIMIT)
     ).all())
     # 列表只为「找回审核链接」：动作明细一条都不内联（最多 50 张 × 500 个动作，
     # 全量塞进一次响应要几百 MB）。要看对照请打开详情。
-    return {"items": [svc.serialize(db, row, operations_limit=0,
-                                    include_similar=False) for row in rows]}
+    return {"items": svc.serialize_many(
+        db, rows, operations_limit=0, include_similar=False)}
 
 
 @router.get("/{proposal_id}")
@@ -101,7 +104,10 @@ def get_proposal(proposal_id: str, response: Response,
                  user: SysUser = Depends(get_current_user)):
     """双栏预览 + **当前**可执行性（依赖变了就显示不可确认）。"""
     _no_store(response)
-    row = _load_owned(db, proposal_id, book.id, user)
+    target_book_id = book.id
+    owner_id = user.id
+    begin_repeatable_read(db)
+    row = _load_owned(db, proposal_id, target_book_id, owner_id)
     return svc.serialize(db, row, validate=True)
 
 
@@ -114,7 +120,7 @@ def confirm_proposal(proposal_id: str, payload: ConfirmIn, response: Response,
     """本人确认并执行。业务变更 + 提案消费 + 审计**一次提交**。"""
     _no_store(response)
     # 先确认存在与归属，别拿别人的提案触发密码校验（那是白送的限速入口）。
-    row = _load_owned(db, proposal_id, book.id, user)
+    row = _load_owned(db, proposal_id, book.id, user.id)
 
     # 旧格式保持首期规则：每次确认都要当前密码。新格式按服务端冻结策略；
     # 免密码动作**不调用**密码失败计数流程。
@@ -155,7 +161,7 @@ def reject_proposal(proposal_id: str, payload: RejectIn, response: Response,
     关掉 —— 它不产生任何账务变化。
     """
     _no_store(response)
-    _load_owned(db, proposal_id, book.id, user)
+    _load_owned(db, proposal_id, book.id, user.id)
     try:
         return svc.reject_proposal(
             db, proposal_id=proposal_id, book_id=book.id,

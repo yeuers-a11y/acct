@@ -21,7 +21,7 @@ from app.api.schemas import (BankStatementConfigIn, BankStatementReparseIn,
                              BankStatementRowReclassifyIn,
                              BankStatementProfileIn,
                              BankStatementRuleIn, BankStatementRulePatch)
-from app.core.db import get_db
+from app.core.db import begin_repeatable_read, get_db
 from app.core.deps import get_current_user, get_my_book, require_book_write
 from app.core.version_cache import cached_response
 # 共享容量闸：读字节数有上限，超了翻成 413（见 app/core/uploads.py）。
@@ -43,6 +43,9 @@ from app.models.sharedcard import (
 router = APIRouter(prefix="/api/books/{book_id}/bank-statements", tags=["流水对账"])
 
 log = logging.getLogger("cwq")
+
+_CARDS_OF_BOOK_DEFAULT = shared_cards.cards_of_book
+_CARD_STATEMENTS_DEFAULT = shared_cards.card_statements
 
 
 def _db_error(request: Request, exc: Exception) -> HTTPException:
@@ -106,15 +109,30 @@ def _register_with_card(user: SysUser, request: Request, card: dict,
 
 
 def _card_statement_items(user: SysUser, book: Book,
-                          items: list[dict]) -> list[dict]:
+                          items: list[dict], *, db: Optional[Session] = None) -> list[dict]:
     """这本账在用的那几张卡上的对账单，做成**只读**条目给页面引用。
 
     期间已经被本账套自己的对账单占了的，就不再列 —— 一个期间只该有一份。
     """
-    try:
-        cards = shared_cards.cards_of_book(user.id, book.id)
-    except HTTPException:
-        return []
+    statement_map: Optional[dict[int, list[dict]]] = None
+    if (db is not None
+            and shared_cards.cards_of_book is _CARDS_OF_BOOK_DEFAULT
+            and shared_cards.card_statements is _CARD_STATEMENTS_DEFAULT):
+        try:
+            batch = shared_cards.cards_in_book_with_statements(
+                user.id, book.id, db=db, user=user)
+        except HTTPException:
+            return []
+        cards = batch.get("cards") or []
+        statement_map = {
+            int(card_id): rows
+            for card_id, rows in (batch.get("statements") or {}).items()
+        }
+    else:
+        try:
+            cards = shared_cards.cards_of_book(user.id, book.id)
+        except HTTPException:
+            return []
     out: list[dict] = []
     for card in cards:
         members = [
@@ -126,10 +144,13 @@ def _card_statement_items(user: SysUser, book: Book,
         # 无歧义地标出来；登记了多个时，这张列表没有“选中哪一个”的
         # 上下文，不能按成员表顺序猜一个。
         member = members[0] if len(members) == 1 else {}
-        try:
-            rows = shared_cards.card_statements(user.id, int(card["id"]))
-        except HTTPException:
-            continue
+        if statement_map is not None:
+            rows = statement_map.get(int(card.get("id") or 0), [])
+        else:
+            try:
+                rows = shared_cards.card_statements(user.id, int(card["id"]))
+            except HTTPException:
+                continue
         for row in rows:
             if _period_taken(items, row.get("period_start"), row.get("period_end")):
                 continue
@@ -241,12 +262,13 @@ def list_statements(request: Request, book: Book = Depends(get_my_book),
     只读）：A 账套传过一次，B 账套这一页就该看得见，而不是再传一遍。
     """
     try:
+        begin_repeatable_read(db)
         fp = _bank_statements_fingerprint(db, book, user, include_sharedcard=True)
         key = (int(book.id), int(user.id), fp)
 
         def _produce():
             items = service.list_statements(db, book.id)
-            return items + _card_statement_items(user, book, items)
+            return items + _card_statement_items(user, book, items, db=db)
 
         return cached_response("api_bank_statements_list", key, _produce, request=request)
     except SQLAlchemyError as exc:
@@ -320,6 +342,7 @@ def get_suspicious_vouchers(request: Request, book: Book = Depends(get_my_book),
     **只读**：它是给人「找错账」的清单，不改任何东西 —— 所以 VIEWER 也能看。
     """
     try:
+        begin_repeatable_read(db)
         fp = _bank_statements_fingerprint(db, book, user, include_sharedcard=False)
         key = (int(book.id), fp)
         return cached_response(
@@ -353,6 +376,7 @@ def get_fund_line_issues(request: Request, book: Book = Depends(get_my_book),
     """
     try:
         start, end = fundline.parse_date_range(from_date, to_date)
+        begin_repeatable_read(db)
         return fundline.all_issues(db, book.id, start, end)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
@@ -370,6 +394,7 @@ def export_fund_line(request: Request, account_subject_id: int = Query(...),
     """导出银行资金流水。"""
     try:
         start, end = fundline.parse_date_range(from_date, to_date)
+        begin_repeatable_read(db)
         line = fundline.account_line(db, book.id, account_subject_id, start, end)
         if not line["transactions"]:
             raise HTTPException(422, "该账户在所选日期范围没有已解析的银行流水")
@@ -399,6 +424,7 @@ def export_fund_line(request: Request, account_subject_id: int = Query(...),
 def get_statement(statement_id: int, book: Book = Depends(get_my_book),
                    db: Session = Depends(get_db)):
     try:
+        begin_repeatable_read(db)
         statement = service._statement(db, book.id, statement_id)
         return service.serialize_statement(db, statement)
     except ValueError as exc:
@@ -409,6 +435,7 @@ def get_statement(statement_id: int, book: Book = Depends(get_my_book),
 def get_rows(statement_id: int, book: Book = Depends(get_my_book),
              db: Session = Depends(get_db)):
     try:
+        begin_repeatable_read(db)
         return service.list_rows(db, book.id, statement_id)
     except ValueError as exc:
         raise HTTPException(404, str(exc)) from exc
@@ -703,7 +730,8 @@ rules_router = APIRouter(prefix="/api/books/{book_id}/bank-statement-rules",
 
 @rules_router.get("")
 def list_rules(book: Book = Depends(get_my_book), db: Session = Depends(get_db)):
-    return [service.serialize_rule(db, rule) for rule in service.list_rules(db, book.id)]
+    begin_repeatable_read(db)
+    return service.serialize_rules(db, service.list_rules(db, book.id))
 
 
 @rules_router.post("", status_code=201)

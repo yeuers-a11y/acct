@@ -45,10 +45,10 @@ from sqlalchemy.orm import Session
 
 from app.accounting.util import input_text
 from app.core.config import settings
-from app.core.db import SessionLocal
+from app.core.db import SessionLocal, begin_repeatable_read
 
 from app.mcp import registry
-from app.mcp.audit import Timer, log_read
+from app.mcp.audit import Timer, is_missing_book_fk, log_read
 from app.mcp.artifacts import maybe_spill
 from app.mcp.auth import McpPrincipal
 from app.mcp.errors import McpAuthError, McpError, to_mcp_error
@@ -435,10 +435,15 @@ def _write_read_audit(principal, tool_name: str, tc: ToolContext) -> None:
         with SessionLocal.begin() as audit_db:
             log_read(audit_db, **kwargs)
         return
-    except IntegrityError:
-        log.warning("MCP 读取审计的 book_id 在库里不存在，外键列置空重写 "
-                    "rid=%s tool=%s book_id=%s",
-                    tc.request_id, tool_name, kwargs["book_id"])
+    except IntegrityError as exc:
+        if is_missing_book_fk(exc):
+            log.warning("MCP 读取审计的 book_id 在库里不存在，外键列置空重写 "
+                        "rid=%s tool=%s book_id=%s",
+                        tc.request_id, tool_name, kwargs["book_id"])
+        else:
+            log.exception("MCP 读取审计写入撞到非账套外键约束 rid=%s tool=%s",
+                          tc.request_id, tool_name)
+            return
     except Exception:  # pragma: no cover - 审计不该拖垮业务
         log.exception("MCP 读取审计写入失败 rid=%s tool=%s",
                       tc.request_id, tool_name)
@@ -661,6 +666,7 @@ def mcp_tool(*, name: str, description: str = ""):
             tc = None
             try:
                 with tool_context(ctx, tool_name=name, args=_call_args(kwargs)) as tc:
+                    _prepare_tool_session(tc, name)
                     prev_tc = getattr(_state, "tc", None)
                     _state.tc = tc
                     try:
@@ -694,6 +700,15 @@ def mcp_tool(*, name: str, description: str = ""):
         return wrapper
 
     return decorator
+
+
+def _prepare_tool_session(tc: ToolContext, tool_name: str) -> None:
+    """只读工具整个调用共用一张数据库快照；写工具保留各自事务语义。"""
+    if tool_name in registry.WRITE_TOOLS:
+        return
+    begin_repeatable_read(tc.db)
+    # begin 回滚了包装层先前的事务，SET LOCAL 语句超时要重新挂上。
+    _apply_statement_timeout(tc.db)
 
 
 def _pick_context(args: tuple, kwargs: dict) -> Optional[Context]:

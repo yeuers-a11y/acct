@@ -41,7 +41,7 @@ import hmac
 import secrets
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Optional
+from typing import Iterable, Optional
 
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
@@ -174,6 +174,58 @@ def _token_current_cached(db: Session, token_id: Optional[int],
     return _session_memo(
         db, ("token_current", int(token_id), int(owner_user_id)),
         lambda: _token_is_current_uncached(db, token_id, owner_user_id))
+
+
+def warm_token_current(
+    db: Session,
+    pairs: Iterable[tuple[Optional[int], int]],
+) -> None:
+    """一次请求内部批量预热多枚令牌的当前时效判断。
+
+    列表可能引用许多不同来源令牌。逐枚调用 :func:`token_can_propose` 会按
+    令牌数各查一次 ``mcp_token`` 与 ``sys_user``；这里只取两张表各一次，再
+    用同一个 :func:`_token_is_current_row` 判据填进会话记忆。不跨请求复用，
+    下次请求仍按最新库状态重判。
+    """
+    info = getattr(db, "info", None)
+    if not isinstance(info, dict):
+        return
+    memo = info.setdefault(_SESSION_MEMO_KEY, {})
+    pending = sorted({
+        (int(token_id), int(owner_user_id))
+        for token_id, owner_user_id in pairs
+        if token_id is not None
+        and ("token_current", int(token_id), int(owner_user_id)) not in memo
+    })
+    if not pending:
+        return
+    token_ids = sorted({token_id for token_id, _ in pending})
+    tokens = {
+        int(row.id): row
+        for row in db.scalars(
+            select(McpToken)
+            .where(McpToken.id.in_(token_ids))
+            .execution_options(populate_existing=True)
+        ).all()
+    }
+    user_ids = sorted(
+        {owner_user_id for _, owner_user_id in pending}
+        | {int(row.user_id) for row in tokens.values()}
+    )
+    users = {
+        int(row.id): row
+        for row in db.scalars(
+            select(SysUser)
+            .where(SysUser.id.in_(user_ids))
+            .execution_options(populate_existing=True)
+        ).all()
+    } if user_ids else {}
+    for token_id, owner_user_id in pending:
+        memo[("token_current", token_id, owner_user_id)] = _token_is_current_row(
+            tokens.get(token_id),
+            owner_user_id,
+            users.get(owner_user_id),
+        )
 
 
 #: ``mcp_token.last_used_at`` 写库节流间隔（秒）：``unused_days`` 按天统计，
@@ -660,11 +712,20 @@ def _token_is_current_uncached(db: Session, token_id: Optional[int],
     if token_id is None:
         return None
     row = db.get(McpToken, token_id)
+    user = db.get(SysUser, row.user_id) if row is not None else None
+    return _token_is_current_row(row, owner_user_id, user)
+
+
+def _token_is_current_row(
+    row: Optional[McpToken],
+    owner_user_id: int,
+    user: Optional[SysUser],
+) -> Optional[McpToken]:
+    """已取回令牌与账号行时的唯一时效判据。"""
     if row is None or row.user_id != owner_user_id:
         return None
     if not row.enabled or row.revoked_at is not None or row.grace_until is not None:
         return None
-    user = db.get(SysUser, row.user_id)
     if user is None or not user.active:
         return None
     return row

@@ -91,25 +91,6 @@ def subject_import_state(db: Session, book_id: int, year: int) -> dict:
     ``years.attach_openings``）。搬不动的（编码在新表里没有、余额非零）
     在导入时拒绝并列出差异 —— 宁可报错，也不让钱凭空消失。
     """
-    subject_count = db.scalar(
-        select(func.count()).select_from(Subject).where(
-            Subject.book_id == book_id, Subject.year == year)
-    ) or 0
-    voucher_count = db.scalar(
-        select(func.count()).select_from(Voucher)
-        .join(Period, Period.id == Voucher.period_id)
-        .where(Period.book_id == book_id, Period.year == year)
-    ) or 0
-    entry_count = db.scalar(
-        select(func.count()).select_from(Entry)
-        .join(Period, and_period_ord(Entry, Period))
-        .where(Period.book_id == book_id, Period.year == year)
-    ) or 0
-    opening_count = db.scalar(
-        select(func.count()).select_from(PeriodOpening)
-        .join(Period, Period.id == PeriodOpening.period_id)
-        .where(Period.book_id == book_id, Period.year == year)
-    ) or 0
     # **期初不再硬挡，但要按编码搬家。**
     #
     # 以前期初也挡：期初挂着科目，科目要删，期初就没地方挂。旧模型里
@@ -134,51 +115,68 @@ def subject_import_state(db: Session, book_id: int, year: int) -> dict:
     # 预览说「可以导入」，真正删科目时撞 23503，全局处理器回一句
     # 「引用了不存在的关联数据」—— 既不点名是哪张表，用户也查不出原因。
     # 只数**本年度科目行**被引用的配置：别的年度的科目这次不动，不该拦。
-    subject_ids = list(db.scalars(
-        select(Subject.id).where(Subject.book_id == book_id, Subject.year == year)
-    ).all())
-    invoice_config_count = invoice_rule_count = 0
-    bank_statement_count = bank_statement_rule_count = 0
-    bank_statement_row_subject_count = 0
-    if subject_ids:
-        from app.models import (BankStatement, BankStatementRowSubject,
-                                BankStatementRule, InvoiceConfig, InvoiceRule)
+    from app.models import (BankStatement, BankStatementRowSubject,
+                            BankStatementRule, InvoiceConfig, InvoiceRule)
 
-        invoice_config_count = db.scalar(
-            select(func.count()).select_from(InvoiceConfig).where(
-                InvoiceConfig.book_id == book_id,
-                or_(
-                    InvoiceConfig.output_tax_subject_id.in_(subject_ids),
-                    InvoiceConfig.input_credit_subject_id.in_(subject_ids),
-                    InvoiceConfig.output_debit_subject_id.in_(subject_ids),
-                    InvoiceConfig.input_fallback_subject_id.in_(subject_ids),
-                    InvoiceConfig.output_fallback_subject_id.in_(subject_ids),
-                ),
-            )
-        ) or 0
-        invoice_rule_count = db.scalar(
-            select(func.count()).select_from(InvoiceRule).where(
-                InvoiceRule.book_id == book_id,
-                InvoiceRule.subject_id.in_(subject_ids),
-            )
-        ) or 0
-        bank_statement_count = db.scalar(
-            select(func.count()).select_from(BankStatement).where(
-                BankStatement.book_id == book_id,
-                BankStatement.account_subject_id.in_(subject_ids),
-            )
-        ) or 0
-        bank_statement_rule_count = db.scalar(
-            select(func.count()).select_from(BankStatementRule).where(
-                BankStatementRule.book_id == book_id,
-                BankStatementRule.subject_id.in_(subject_ids),
-            )
-        ) or 0
-        bank_statement_row_subject_count = db.scalar(
-            select(func.count()).select_from(BankStatementRowSubject).where(
-                BankStatementRowSubject.subject_id.in_(subject_ids),
-            )
-        ) or 0
+    def count(model, *conditions):
+        return select(func.count()).select_from(model).where(*conditions).scalar_subquery()
+
+    year_subjects = select(Subject.id).where(
+        Subject.book_id == book_id, Subject.year == year).cte("year_subjects")
+    year_subject_ids = select(year_subjects.c.id)
+    row = db.execute(select(
+        select(func.count()).select_from(year_subjects).scalar_subquery().label(
+            "subject_count"),
+        count(Voucher, Period.book_id == book_id, Period.year == year)
+        .select_from(Voucher)
+        .join(Period, Period.id == Voucher.period_id)
+        .scalar_subquery()
+        .label("voucher_count"),
+        count(Entry, Period.book_id == book_id, Period.year == year)
+        .select_from(Entry)
+        .join(Period, and_period_ord(Entry, Period))
+        .scalar_subquery()
+        .label("entry_count"),
+        count(PeriodOpening, Period.book_id == book_id, Period.year == year)
+        .select_from(PeriodOpening)
+        .join(Period, Period.id == PeriodOpening.period_id)
+        .scalar_subquery()
+        .label("opening_count"),
+        count(InvoiceConfig,
+              InvoiceConfig.book_id == book_id,
+              or_(
+                  InvoiceConfig.output_tax_subject_id.in_(year_subject_ids),
+                  InvoiceConfig.input_credit_subject_id.in_(year_subject_ids),
+                  InvoiceConfig.output_debit_subject_id.in_(year_subject_ids),
+                  InvoiceConfig.input_fallback_subject_id.in_(year_subject_ids),
+                  InvoiceConfig.output_fallback_subject_id.in_(year_subject_ids),
+              )).label("invoice_config_count"),
+        count(InvoiceRule,
+              InvoiceRule.book_id == book_id,
+              InvoiceRule.subject_id.in_(year_subject_ids)).label(
+            "invoice_rule_count"),
+        count(BankStatement,
+              BankStatement.book_id == book_id,
+              BankStatement.account_subject_id.in_(year_subject_ids)).label(
+            "bank_statement_count"),
+        count(BankStatementRule,
+              BankStatementRule.book_id == book_id,
+              BankStatementRule.subject_id.in_(year_subject_ids)).label(
+            "bank_statement_rule_count"),
+        count(BankStatementRowSubject,
+              BankStatementRowSubject.subject_id.in_(year_subject_ids)).label(
+            "bank_statement_row_subject_count"),
+    )).mappings().one()
+    counts = {key: int(value or 0) for key, value in row.items()}
+    subject_count = counts["subject_count"]
+    voucher_count = counts["voucher_count"]
+    entry_count = counts["entry_count"]
+    opening_count = counts["opening_count"]
+    invoice_config_count = counts["invoice_config_count"]
+    invoice_rule_count = counts["invoice_rule_count"]
+    bank_statement_count = counts["bank_statement_count"]
+    bank_statement_rule_count = counts["bank_statement_rule_count"]
+    bank_statement_row_subject_count = counts["bank_statement_row_subject_count"]
 
     invoice_refs = invoice_config_count + invoice_rule_count
     bank_refs = (bank_statement_count + bank_statement_rule_count

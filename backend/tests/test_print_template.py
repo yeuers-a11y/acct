@@ -1743,6 +1743,129 @@ def _fork_baseline(client, headers, book_id, title, scope="VOUCHER"):
     return base, r.json()["id"]
 
 
+def test_私有副本并发兜底只认唯一索引且保留外层事务(
+        db, book, plain_user, monkeypatch):
+    from types import SimpleNamespace
+
+    from sqlalchemy import select
+    from sqlalchemy.exc import IntegrityError
+
+    from app.api.printing import _fork_private
+    from app.models import PrintTemplate
+
+    baseline = db.scalar(select(PrintTemplate).where(
+        PrintTemplate.book_id.is_(None),
+        PrintTemplate.user_id.is_(None),
+        PrintTemplate.scope == "VOUCHER",
+        PrintTemplate.is_default.is_(True),
+    ))
+    assert baseline is not None
+    baseline_id = baseline.id
+    original_name = baseline.name
+    baseline.name = f"{original_name}-待保存"
+    original_flush = db.flush
+
+    def fail_private_fork_flush(*args, **kwargs):
+        if any(
+            isinstance(obj, PrintTemplate) and obj.user_id == plain_user.id
+            for obj in db.new
+        ):
+            orig = Exception("private fork insert failed")
+            orig.diag = SimpleNamespace(constraint_name="fk_print_template_user")
+            raise IntegrityError("INSERT INTO print_template", {}, orig)
+        return original_flush(*args, **kwargs)
+
+    monkeypatch.setattr(db, "flush", fail_private_fork_flush)
+    with pytest.raises(IntegrityError, match="private fork insert failed"):
+        _fork_private(db, plain_user, baseline)
+
+    try:
+        db.commit()
+        db.expire_all()
+        assert db.get(PrintTemplate, baseline_id).name.endswith("-待保存")
+    finally:
+        db.rollback()
+        row = db.get(PrintTemplate, baseline_id)
+        if row is not None and row.name != original_name:
+            row.name = original_name
+            db.commit()
+
+
+def test_并发改同一基线只生成一份私有副本(db, book, plain_user, monkeypatch):
+    import threading
+
+    from sqlalchemy import select
+
+    from app.api import printing
+    from app.core.db import SessionLocal
+    from app.models import Book, PrintTemplate, SysUser
+
+    baseline_id = db.scalar(select(PrintTemplate.id).where(
+        PrintTemplate.book_id.is_(None),
+        PrintTemplate.user_id.is_(None),
+        PrintTemplate.scope == "VOUCHER",
+        PrintTemplate.is_default.is_(True),
+    ))
+    assert baseline_id is not None
+    db.commit()
+
+    original_lock = printing._lock_default_group
+    first_locked = threading.Event()
+    second_waiting = threading.Event()
+    release_first = threading.Event()
+    count_lock = threading.Lock()
+    calls = 0
+
+    def hooked_lock(*args, **kwargs):
+        nonlocal calls
+        with count_lock:
+            calls += 1
+            call_no = calls
+        if call_no == 1:
+            original_lock(*args, **kwargs)
+            first_locked.set()
+            if not release_first.wait(10):
+                raise TimeoutError("第一条私有副本未被放行")
+        else:
+            second_waiting.set()
+            original_lock(*args, **kwargs)
+
+    monkeypatch.setattr(printing, "_lock_default_group", hooked_lock)
+    results: dict[str, int] = {}
+    errors: list[BaseException] = []
+
+    def fork_in_thread(key: str):
+        session = SessionLocal()
+        try:
+            source = session.get(PrintTemplate, baseline_id)
+            user = session.get(SysUser, plain_user.id)
+            results[key] = printing._fork_private(session, user, source).id
+            session.commit()
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+            session.rollback()
+        finally:
+            session.close()
+
+    first = threading.Thread(target=fork_in_thread, args=("甲",), daemon=True)
+    second = threading.Thread(target=fork_in_thread, args=("乙",), daemon=True)
+    first.start()
+    assert first_locked.wait(10)
+    second.start()
+    assert second_waiting.wait(10)
+    release_first.set()
+    first.join(timeout=15)
+    second.join(timeout=15)
+
+    assert not first.is_alive() and not second.is_alive()
+    assert not errors, errors
+    assert results["甲"] == results["乙"]
+    assert db.scalar(select(PrintTemplate.id).where(
+        PrintTemplate.user_id == plain_user.id,
+        PrintTemplate.forked_from_id == baseline_id,
+    )) == results["甲"]
+
+
 def test_改基线落成我的私有副本_基线一个字节不动(client, db, book, plain_user, plain_auth):
     _as_accountant(db, book.id, plain_user)
     base = _baseline(client, plain_auth, book.id)

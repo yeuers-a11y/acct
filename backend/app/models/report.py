@@ -117,6 +117,9 @@ class ReportResult(Base, TimestampMixin):
     __tablename__ = "report_result"
     __table_args__ = (
         UniqueConstraint("template_id", "book_id", "period_id", "row_no", "col_no", name="uq_report_result"),
+        # 删除账套时按 book_id 整批清理；唯一键以 template_id 打头，
+        # 不能让清理只碰本账套的结果行。
+        Index("ix_report_result_book", "book_id"),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)

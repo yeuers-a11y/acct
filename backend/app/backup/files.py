@@ -49,6 +49,7 @@ from sqlalchemy.orm import Session
 
 from app.backup import export as export_mod
 from app.backup import oss_client
+from app.core.durable_files import replace_durable
 
 logger = logging.getLogger(__name__)
 
@@ -426,21 +427,22 @@ def restore_pool(bucket, prefix: str, items: dict[str, str]) -> tuple[int, int]:
         rel, sha = item
         target = targets[rel]
         target.parent.mkdir(parents=True, exist_ok=True)
-        data = oss_client.get_bytes(bucket, blob_key(prefix, sha))
-        if hashlib.sha256(data).hexdigest() != sha:
-            raise ValueError(f"原件 {rel} 的内容与它的键对不上，拒绝落盘")
         fd, temp_name = tempfile.mkstemp(
             prefix=f".{target.name}.", suffix=".restore", dir=target.parent)
+        os.close(fd)
         temp_path = Path(temp_name)
         try:
-            with os.fdopen(fd, "wb") as handle:
-                handle.write(data)
+            oss_client.download_file(bucket, blob_key(prefix, sha), str(temp_path))
+            if export_mod.file_sha256(temp_path) != sha:
+                raise ValueError(f"原件 {rel} 的内容与它的键对不上，拒绝落盘")
+            with open(temp_path, "r+b") as handle:
                 handle.flush()
                 os.fsync(handle.fileno())
+            size = temp_path.stat().st_size
         except BaseException:
             temp_path.unlink(missing_ok=True)
             raise
-        return target, temp_path, len(data)
+        return target, temp_path, size
 
     written = 0
     total = 0
@@ -467,7 +469,7 @@ def restore_pool(bucket, prefix: str, items: dict[str, str]) -> tuple[int, int]:
     while staged:
         target, temp_path, size = staged.pop(0)
         try:
-            os.replace(temp_path, target)
+            replace_durable(temp_path, target)
         except BaseException:
             temp_path.unlink(missing_ok=True)
             for _target, remaining, _size in staged:

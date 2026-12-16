@@ -78,6 +78,22 @@ from collections import OrderedDict
 from typing import Any, Callable, Hashable
 
 
+class _InFlight:
+    """同键只算一次的在途结果。
+
+    结果或异常放在对象里而不是再由等待者查缓存：生产者可能因为版本校验
+    失败而不把结果写入缓存，但同一批等待者仍然应当拿到这一次计算的结果，
+    而不是醒来后各自重算一遍。
+    """
+
+    __slots__ = ("event", "value", "error")
+
+    def __init__(self) -> None:
+        self.event = threading.Event()
+        self.value: Any = None
+        self.error: BaseException | None = None
+
+
 class BoundedTTLCache:
     """线程安全的有界 LRU + TTL 缓存。
 
@@ -94,8 +110,13 @@ class BoundedTTLCache:
         self._ttl = ttl_seconds
         self._lock = threading.Lock()
         self._data: "OrderedDict[Hashable, tuple[float, Any]]" = OrderedDict()
+        self._inflight: dict[Hashable, _InFlight] = {}
+        # clear() 之后，旧的在途计算不能再把结果写回缓存（否则清缓存的那一瞬间
+        # 会被一个迟到的结果重新污染）。
+        self._generation = 0
         self.hits = 0
         self.misses = 0
+        self.coalesced = 0
 
     def get(self, key: Hashable) -> Any:
         """只读地取一次，**不命中就返回 None，绝不调用 produce**。
@@ -133,12 +154,71 @@ class BoundedTTLCache:
         统计算成两遍。
         """
         with self._lock:
-            self._data[key] = (time.monotonic() + self._ttl, value)
-            self._data.move_to_end(key)
-            while len(self._data) > self._maxsize:
-                self._data.popitem(last=False)   # 挤掉最久没用的
+            self._store_locked(key, value)
+
+    def generation(self) -> int:
+        """读取当前清理代际；长计算应在开始前取它，完成时交回写入校验。"""
+        with self._lock:
+            return self._generation
+
+    def set_if_current(
+            self, key: Hashable, value: Any, generation: int) -> bool:
+        """仅在清理代际未变时写入；旧计算不得污染新缓存。"""
+        with self._lock:
+            if generation != self._generation:
+                return False
+            self._store_locked(key, value)
+            return True
+
+    def _store_locked(self, key: Hashable, value: Any) -> None:
+        self._data[key] = (time.monotonic() + self._ttl, value)
+        self._data.move_to_end(key)
+        while len(self._data) > self._maxsize:
+            self._data.popitem(last=False)   # 挤掉最久没用的
+
+    def coalesce(self, key: Hashable, produce: Callable[[], Any]) -> Any:
+        """同一个键的并发调用只执行一次 ``produce``，其余等待并复用结果。
+
+        锁只保护登记/摘除在途项，**绝不在锁内执行 produce**：produce 通常
+        要查数据库，持锁执行会把所有热点请求串成一条线。等待者拿到的是
+        生产者的返回值或同一个异常；生产者失败后登记项立即移除，下一次
+        调用可以正常重试，不会把一次瞬时失败永久钉在键上。
+        """
+        with self._lock:
+            flight = self._inflight.get(key)
+            if flight is None:
+                flight = _InFlight()
+                self._inflight[key] = flight
+                leader = True
+            else:
+                self.coalesced += 1
+                leader = False
+
+        if not leader:
+            flight.event.wait()
+            if flight.error is not None:
+                raise flight.error
+            return flight.value
+
+        try:
+            value = produce()
+        except BaseException as exc:
+            with self._lock:
+                flight.error = exc
+                if self._inflight.get(key) is flight:
+                    self._inflight.pop(key, None)
+                flight.event.set()
+            raise
+        else:
+            with self._lock:
+                flight.value = value
+                if self._inflight.get(key) is flight:
+                    self._inflight.pop(key, None)
+                flight.event.set()
+            return value
 
     def get_or_set(self, key: Hashable, produce: Callable[[], Any]) -> Any:
+        """命中缓存则返回；未命中时同键并发只计算一次并写入缓存。"""
         now = time.monotonic()
         with self._lock:
             entry = self._data.get(key)
@@ -150,18 +230,42 @@ class BoundedTTLCache:
                     return value
                 # 过期只影响「何时让位」，不影响正确性：版本号已经在键里了。
                 self._data.pop(key, None)
-            self.misses += 1
 
-        # **produce 必须在锁外调用。** 它会去查库，锁内查库意味着
-        # 一个慢查询会把所有并发请求堵在同一个锁上 —— 那比不缓存还糟。
-        value = produce()
+        def load() -> Any:
+            # 上一个持有同键的调用可能刚写完缓存；成为 leader 后必须再查一次，
+            # 否则最先到达的请求算完后，排在后面的请求仍会再算一遍。
+            now_inside = time.monotonic()
+            with self._lock:
+                entry = self._data.get(key)
+                if entry is not None:
+                    expires_at, value = entry
+                    if now_inside < expires_at:
+                        self._data.move_to_end(key)
+                        self.hits += 1
+                        return value
+                    self._data.pop(key, None)
+                generation = self._generation
+                self.misses += 1
 
-        self.set(key, value)
-        return value
+            value = produce()
+
+            with self._lock:
+                if generation == self._generation:
+                    self._data[key] = (time.monotonic() + self._ttl, value)
+                    self._data.move_to_end(key)
+                    while len(self._data) > self._maxsize:
+                        self._data.popitem(last=False)
+            return value
+
+        return self.coalesce(key, load)
 
     def clear(self) -> None:
         with self._lock:
             self._data.clear()
+            self._generation += 1
+            # 清空后到达的请求必须开一轮新计算，不能加入清理前的旧单飞；
+            # 旧持有者完成时按对象身份摘除在途项，避免误删新一轮的登记。
+            self._inflight.clear()
 
     def __len__(self) -> int:
         with self._lock:
@@ -169,7 +273,12 @@ class BoundedTTLCache:
 
     def stats(self) -> dict[str, int]:
         with self._lock:
-            return {"hits": self.hits, "misses": self.misses, "size": len(self._data)}
+            return {
+                "hits": self.hits,
+                "misses": self.misses,
+                "coalesced": self.coalesced,
+                "size": len(self._data),
+            }
 
 
 # 进程内单例。每个 worker 一份 —— 与 nginx upstream keepalive 缓存同理，

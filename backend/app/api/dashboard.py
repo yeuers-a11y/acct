@@ -24,7 +24,7 @@ from sqlalchemy.orm import Session
 
 from app.accounting import dashboard as svc
 from app.accounting.years import resolve_year
-from app.core.db import get_db
+from app.core.db import begin_repeatable_read, get_db
 from app.core.deps import get_my_book
 from app.core.money import MONEY_ROUNDING, money_str
 from app.core.version_cache import book_version_stamp, cached_response
@@ -186,6 +186,9 @@ def overview(book_id: int,
               level: int = Query(2, ge=1, le=3),
               request: Request = None):
     """一屏看完：KPI、逐月收支、收入与费用构成、与上一年的同月对照。"""
+    # 版本戳和后面几张图必须来自同一个数据库快照：否则并发提交可以落在
+    # 两次查询之间，让同一屏的累计、构成和五年柱各来自不同时点。
+    begin_repeatable_read(db)
     picked = _parse_period(period)
     stamp = book_version_stamp(db, book.id)
     cache_key = (

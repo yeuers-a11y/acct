@@ -197,3 +197,127 @@ def test_查不到卡上有什么时也放行上传(client, auth, db, book, cash
     # 卡那边查不了，是它的事：宿主这一份照样落库，只是没同步过去。
     assert r.status_code == 201, r.text
     assert r.json()["shared_card"]["synced"] is False
+
+
+def test_本账套台账批量读取共享卡不随卡数增长(client, auth, db, book, admin_user):
+    from datetime import date
+    from decimal import Decimal
+
+    from sqlalchemy import event
+
+    from app.core.db import engine
+    from app.ledger.cache import clear_all
+    from app.models.sharedcard import SharedCardCard, SharedCardMember, SharedCardStmt
+    from app.sharedcard.access import grant_sharedcard_access
+
+    grant_sharedcard_access(db, admin_user.id, granted_by=admin_user.id)
+    db.commit()
+
+    def add_card(index: int) -> None:
+        card = SharedCardCard(
+            name=f"共享卡{index}",
+            bank_name="测试银行",
+            account_no=f"6222000{index}",
+            owner_user_id=admin_user.id,
+        )
+        db.add(card)
+        db.flush()
+        db.add(SharedCardMember(
+            book_id=book.id,
+            card_id=card.id,
+            subject_code=f"10020{index}",
+            subject_name=f"账户{index}",
+            enabled=True,
+        ))
+        db.add(SharedCardStmt(
+            book_id=book.id,
+            card_id=card.id,
+            filename=f"卡{index}.xlsx",
+            period_start=date(2026, index, 1),
+            period_end=date(2026, index, 28),
+            closing_balance=Decimal("100.00"),
+            income_total=Decimal("10.00"),
+            expense_total=Decimal("5.00"),
+            row_count=3,
+            column_mapping={},
+            meta={},
+            diagnosis=[],
+        ))
+        db.commit()
+
+    def fetch() -> tuple[list[dict], list[str]]:
+        statements: list[str] = []
+
+        def capture(_conn, _cursor, sql, _params, _context, _executemany):
+            if "from sharedcard_" in sql.lower():
+                statements.append(sql)
+
+        clear_all()
+        event.listen(engine, "before_cursor_execute", capture)
+        try:
+            response = client.get(
+                f"/api/books/{book.id}/bank-statements", headers=auth)
+        finally:
+            event.remove(engine, "before_cursor_execute", capture)
+        assert response.status_code == 200, response.text
+        return response.json(), statements
+
+    try:
+        add_card(1)
+        one, one_sql = fetch()
+        add_card(2)
+        add_card(3)
+        three, three_sql = fetch()
+    finally:
+        clear_all()
+
+    shared_one = [item for item in one if item.get("source") == "shared_card"]
+    shared_three = [item for item in three if item.get("source") == "shared_card"]
+    assert len(shared_one) == 1
+    assert len(shared_three) == 3
+    assert sorted(item["filename"] for item in shared_three) == [
+        "卡1.xlsx", "卡2.xlsx", "卡3.xlsx"]
+    assert len(three_sql) == len(one_sql), (one_sql, three_sql)
+
+
+def test_共享卡台账复用宿主请求快照(db, book, admin_user, monkeypatch):
+    from sqlalchemy import select, update
+
+    from app.api.bank_statements import list_statements
+    from app.core.db import SessionLocal
+    from app.ledger.cache import clear_all
+    from app.models import Book
+    from app.sharedcard import service as sharedcard_service
+    from app.sharedcard.access import grant_sharedcard_access
+
+    grant_sharedcard_access(db, admin_user.id, granted_by=admin_user.id)
+    db.commit()
+    seen: dict[str, object] = {}
+
+    def probe(book_id, ctx):
+        seen["same_db"] = ctx.db is db
+        seen["before"] = ctx.db.scalar(
+            select(Book.data_version).where(Book.id == book.id))
+        with SessionLocal() as other:
+            other.execute(
+                update(Book)
+                .where(Book.id == book.id)
+                .values(data_version=Book.data_version + 1)
+            )
+            other.commit()
+        seen["after"] = ctx.db.scalar(
+            select(Book.data_version).where(Book.id == book.id))
+        return {"cards": [], "statements": {}}
+
+    monkeypatch.setattr(
+        sharedcard_service, "cards_for_book_with_statements", probe)
+    clear_all()
+    try:
+        result = list_statements(
+            request=None, book=book, db=db, user=admin_user)
+    finally:
+        clear_all()
+
+    assert result == []
+    assert seen["same_db"] is True
+    assert seen["after"] == seen["before"]

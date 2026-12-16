@@ -102,10 +102,11 @@ def _resolve_period(
     return None
 
 
-def _leaf_ids(db, book_id: int, year: int, subject_ids: Iterable[int]) -> list[int]:
-    rows = subjects_of(db, book_id, year)
+def _leaf_ids(db, book_id: int, year: int, subject_ids: Iterable[int],
+              *, rows: Optional[list[Subject]] = None) -> list[int]:
+    subject_rows = list(rows) if rows is not None else subjects_of(db, book_id, year)
     children: dict[int, list[int]] = {}
-    for subject in rows:
+    for subject in subject_rows:
         if subject.parent_id is not None:
             children.setdefault(subject.parent_id, []).append(subject.id)
     out: set[int] = {int(s) for s in subject_ids}

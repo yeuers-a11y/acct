@@ -243,6 +243,42 @@ def _get(client, auth, book, **params):
     return r.json()
 
 
+def test_工作台整屏固定同一数据库快照(db, book, monkeypatch):
+    from sqlalchemy import select, update
+
+    from app.api import dashboard as dashboard_api
+    from app.core.db import SessionLocal
+    from app.ledger import cache as ledger_cache
+    from app.models import Book
+
+    ledger_cache.clear_all()
+    seen = {}
+
+    def probe(_book, db, _picked, _year, _level):
+        seen["before"] = db.scalar(
+            select(Book.data_version).where(Book.id == book.id))
+        with SessionLocal() as other:
+            other.execute(
+                update(Book)
+                .where(Book.id == book.id)
+                .values(data_version=Book.data_version + 1)
+            )
+            other.commit()
+        seen["after"] = db.scalar(
+            select(Book.data_version).where(Book.id == book.id))
+        return {"ok": True}
+
+    monkeypatch.setattr(dashboard_api, "_compute_overview", probe)
+    try:
+        result = dashboard_api.overview(
+            book.id, book=book, db=db, year=None, period=None, level=2)
+    finally:
+        ledger_cache.clear_all()
+
+    assert result == {"ok": True}
+    assert seen["after"] == seen["before"]
+
+
 def test_选中月份决定本期与累计(db, client, auth, book, make_voucher):
     _seed(book, make_voucher)
     d = _get(client, auth, book, period="2026-02")

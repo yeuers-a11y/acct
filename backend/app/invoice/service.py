@@ -9,14 +9,17 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Iterable
 
-from sqlalchemy import and_, case, delete, func, or_, select, update
+from sqlalchemy import Integer, and_, case, column, delete, func, or_, select, update, values
 from sqlalchemy.engine import Connection
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
+from sqlalchemy.orm.attributes import set_committed_value
 
 from app.accounting import vouchers as voucher_service
+from app.accounting.vouchers import VoucherNumberAllocator
 from app.accounting.audit_helper import log
 from app.accounting.util import constraint_name, find_period, money, period_label
+from app.accounting.years import SubjectYearCache
 from app.core.business_time import BUSINESS_TZ
 from app.core.config import settings
 from app.core.system_settings import ocr_config
@@ -168,8 +171,31 @@ def _year_of(db: Session, book_id: int, when: date | None) -> int:
     return current_accounting_year(db, book) if book is not None else 0
 
 
+class _BookPeriodCache:
+    """按年月复用期间，避免同一批发票逐张查询同一个期间。"""
+
+    def __init__(self, db: Session, book_id: int) -> None:
+        self.db = db
+        self.book_id = book_id
+        self._by_month: dict[tuple[int, int], Any] = {}
+
+    def get(self, when: date | None):
+        if when is None:
+            return None
+        key = (when.year, when.month)
+        if key not in self._by_month:
+            try:
+                period = find_period(self.db, self.book_id, when)
+            except ValueError:
+                period = None
+            self._by_month[key] = period
+        return self._by_month[key]
+
+
 def _resolve_book_date(db: Session, book_id: int, issue_date: date | None,
-                       override: dict[str, Any]) -> tuple[date | None, str, list[str], Any]:
+                       override: dict[str, Any],
+                       periods: _BookPeriodCache | None = None
+                       ) -> tuple[date | None, str, list[str], Any]:
     """这张发票**实际入账**的日期、界面上的模式、要报的问题、那天的期间。
 
     默认是**开票日期** —— 跟过去完全一样（制证时凭证日期就是开票日期）。
@@ -194,10 +220,13 @@ def _resolve_book_date(db: Session, book_id: int, issue_date: date | None,
         when = issue_date
     if when is None:
         return None, mode or "ISSUE", [], None
-    try:
-        period = find_period(db, book_id, when)
-    except ValueError:
-        period = None
+    if periods is None:
+        try:
+            period = find_period(db, book_id, when)
+        except ValueError:
+            period = None
+    else:
+        period = periods.get(when)
     problems: list[str] = []
     if period is None:
         problems.append(f"入账时间 {when} 不在本账套的会计期间范围内")
@@ -251,26 +280,7 @@ def _remap_to_year(db: Session, book_id: int, year: int,
 
     已经是目标年度的科目原样返回，映射是恒等的。
     """
-    ids = {int(s) for s in subject_ids if s is not None}
-    if not ids:
-        return {}, []
-    src = db.scalars(select(Subject).where(
-        Subject.book_id == book_id, Subject.id.in_(ids))).all()
-    mapping: dict[int, int] = {s.id: s.id for s in src}
-    need = [s for s in src if s.year != year]
-    if not need:
-        return mapping, []
-    dst = db.scalars(select(Subject).where(
-        Subject.book_id == book_id, Subject.year == year)).all()
-    by_code = {s.code: s for s in dst}
-    missing: list[str] = []
-    for s in need:
-        hit = by_code.get(s.code)
-        if hit is None:
-            missing.append(f"{s.code} {s.name}")
-        else:
-            mapping[s.id] = hit.id
-    return mapping, missing
+    return SubjectYearCache(db, book_id).remap(year, subject_ids)
 
 
 def _ensure_leaf_subjects(db: Session, book_id: int, ids: list[int | None], label: str) -> dict[int, Subject]:
@@ -924,6 +934,42 @@ def _type_from_counterparty(rules: list[InvoiceRule], subjects: dict[int, Subjec
     return "UNKNOWN"
 
 
+def _resolve_invoice_type(
+    record: InvoiceRecord,
+    override: dict[str, Any],
+    meta: dict[str, Any],
+    config: dict[str, Any],
+    rules: list[InvoiceRule],
+    subjects: dict[int, Subject],
+    own_names: Iterable[str],
+) -> tuple[str, str]:
+    """这张发票的进项/销项方向，以及该方向的判定依据。
+
+    方向优先级是「人工指定 > 上次判定 > 自动判定」；自动判定按
+    税号 → 单位名称 → 对方单位角色逐级回落。
+    """
+    manual = _text(override.get("invoice_type"))
+    if manual not in ("INPUT", "OUTPUT"):
+        manual = ""
+    stored = str(record.invoice_type or "UNKNOWN")
+    stored_source = str(((record.payload or {}).get("resolution") or {})
+                        .get("direction_source") or "")
+    detected, source = _detect_invoice_type(
+        meta, config.get("taxpayer_id", ""), own_names)
+    if detected == "UNKNOWN":
+        detected = _type_from_counterparty(rules, subjects, meta, own_names)
+        source = "COUNTERPARTY" if detected != "UNKNOWN" else "UNKNOWN"
+    if manual:
+        return manual, "MANUAL"
+    if stored in ("INPUT", "OUTPUT"):
+        if stored_source == "COUNTERPARTY" and detected != "UNKNOWN":
+            return detected, source
+        if detected == "UNKNOWN" or detected != stored:
+            return stored, "SAVED"
+        return stored, source
+    return detected, source
+
+
 def _decimal_string(value: Decimal) -> str:
     from app.core.money import quantize_money
 
@@ -961,14 +1007,10 @@ def _release_statement_claims(db: Session, batch: InvoiceBatch,
     matching.release_claims(db, [row.id for row in targets])
 
 
-def _claim_statement_row(db: Session, row_id: int, record_id: int) -> bool:
-    from app.bankstatement import matching
-
-    return matching.claim(db, row_id, record_id)
-
-
 def _statement_settlement(db: Session, book_id: int, total: Decimal,
-                           invoice_type: str, claimed_rows: set[int]
+                           invoice_type: str, claimed_rows: set[int],
+                           candidates: list[dict[str, Any]] | None = None,
+                           accounts: dict[int, Subject] | None = None,
                            ) -> tuple[dict[str, Any] | None, str]:
     """按「金额 + 收支方向」去对账单里找这条发票的结算账户。
 
@@ -984,10 +1026,10 @@ def _statement_settlement(db: Session, book_id: int, total: Decimal,
     direction = matching.direction_for_invoice(invoice_type)
     if not direction or total == 0:
         return None, ""
+    if candidates is None:
+        candidates = matching.candidates_for(db, book_id, total, direction)
     candidates = [
-        item for item in matching.candidates_for(db, book_id, total, direction)
-        if item["row_id"] not in claimed_rows
-    ]
+        item for item in candidates if item["row_id"] not in claimed_rows]
     if not candidates:
         return None, ""
     hit, hint = matching.pick(candidates)
@@ -995,7 +1037,12 @@ def _statement_settlement(db: Session, book_id: int, total: Decimal,
         return None, hint
     # 命中的那个科目必须是**本账套的末级启用科目** —— 对账单可以是别的
     # 账套传进来的（跨账套共享一个网银账户的情况），那种科目不能拿来记账。
-    subject = db.get(Subject, hit["account_subject_id"])
+    account_subject_id = int(hit["account_subject_id"])
+    subject = (
+        accounts.get(account_subject_id)
+        if accounts is not None
+        else db.get(Subject, account_subject_id)
+    )
     if subject is None or subject.book_id != book_id:
         return None, "命中的账户科目不属于本账套，需人工指定"
     if not subject.is_leaf:
@@ -1003,6 +1050,66 @@ def _statement_settlement(db: Session, book_id: int, total: Decimal,
     if not subject.active:
         return None, "命中的账户科目已停用，需人工指定"
     return hit, ""
+
+
+def _statement_account_subjects(
+    db: Session,
+    statement_candidates: dict[tuple[str, Decimal], list[dict[str, Any]]],
+) -> dict[int, Subject]:
+    """一次取回候选流水引用的账户科目，供整批发票共用。"""
+    ids = sorted({
+        int(item["account_subject_id"])
+        for candidates in statement_candidates.values()
+        for item in candidates
+    })
+    if not ids:
+        return {}
+    return {
+        int(row.id): row
+        for row in db.scalars(select(Subject).where(Subject.id.in_(ids))).all()
+    }
+
+
+def _prefetch_statement_candidates(
+    db: Session,
+    book_id: int,
+    record_rows: list[InvoiceRecord],
+    rules: list[InvoiceRule],
+    config: dict[str, Any],
+    subjects: dict[int, Subject],
+    own_names: Iterable[str],
+    overrides: dict[str, dict],
+    saved_overrides: dict[int, dict],
+    only_ids: set[str] | None,
+) -> dict[tuple[str, Decimal], list[dict[str, Any]]]:
+    """按整批发票的金额预取对账单候选，避免每张发票各查一次。"""
+    from app.bankstatement import matching
+
+    requests: list[tuple[Decimal, str]] = []
+    for record in record_rows:
+        if only_ids is not None and str(record.id) not in only_ids:
+            continue
+        if record.status == "COMMITTED" and record.voucher_id is not None:
+            continue
+        override = _override(record, overrides, saved_overrides.get(record.id))
+        if _is_ignored(record, override) or override.get("settlement_subject_id"):
+            continue
+        invoice_type, _ = _resolve_invoice_type(
+            record, override, _meta(record), config, rules, subjects, own_names)
+        direction = matching.direction_for_invoice(invoice_type)
+        if direction is None:
+            continue
+        excluded = {
+            int(index) for index in override.get("exclude_lines", [])
+            if str(index).isdigit()
+        }
+        _, _, total = _booked_totals(_meta(record), _lines(record), excluded)
+        if total == 0:
+            continue
+        requests.append((total, direction))
+    if not requests:
+        return {}
+    return matching.candidates_for_many(db, book_id, requests)
 
 
 def _booked_totals(meta: dict[str, Any], lines: list[dict[str, Any]],
@@ -1040,6 +1147,80 @@ def _booked_totals(meta: dict[str, Any], lines: list[dict[str, Any]],
     return base, tax, total
 
 
+def _plan_statement_settlements(
+    db: Session,
+    book_id: int,
+    record_rows: list[InvoiceRecord],
+    rules: list[InvoiceRule],
+    config: dict[str, Any],
+    subjects: dict[int, Subject],
+    own_names: Iterable[str],
+    overrides: dict[str, dict],
+    saved_overrides: dict[int, dict],
+    only_ids: set[str] | None,
+) -> tuple[
+    dict[int, tuple[dict[str, Any] | None, str]],
+    dict[int, Subject],
+]:
+    """先按页序选定流水，再批量认领。
+
+    候选流水已经整批预取，但认领原先仍逐张 UPDATE。这里把两件事分开：
+    先在内存里按「同批次先到先得」确定每张发票最多认领哪一行，再调用
+    :func:`matching.claim_many` 一次写入。条件更新仍由数据库判断，预取后
+    被别人占用或已经入账的行不会成功；失败的那张按原口径回落配置科目，
+    并保留「流水已被占用」的提示。
+    """
+    from app.bankstatement import matching
+
+    statement_candidates = _prefetch_statement_candidates(
+        db, book_id, record_rows, rules, config, subjects, own_names,
+        overrides, saved_overrides, only_ids)
+    statement_accounts = _statement_account_subjects(db, statement_candidates)
+    planned: dict[int, tuple[dict[str, Any] | None, str]] = {}
+    claimed_rows: set[int] = set()
+    assignments: list[tuple[int, int]] = []
+    for record in record_rows:
+        if only_ids is not None and str(record.id) not in only_ids:
+            continue
+        if record.status == "COMMITTED" and record.voucher_id is not None:
+            continue
+        meta = _meta(record)
+        lines = _lines(record)
+        override = _override(record, overrides, saved_overrides.get(record.id))
+        if _is_ignored(record, override) or override.get("settlement_subject_id"):
+            continue
+        invoice_type, _ = _resolve_invoice_type(
+            record, override, meta, config, rules, subjects, own_names)
+        direction = matching.direction_for_invoice(invoice_type)
+        if direction is None:
+            continue
+        excluded = {
+            int(index) for index in override.get("exclude_lines", [])
+            if str(index).isdigit()
+        }
+        _, _, total = _booked_totals(meta, lines, excluded)
+        if total == 0:
+            continue
+        matched, hint = _statement_settlement(
+            db, book_id, total, invoice_type, claimed_rows,
+            candidates=statement_candidates.get((direction, total), []),
+            accounts=statement_accounts)
+        planned[record.id] = (matched, hint)
+        if matched is not None:
+            row_id = int(matched["row_id"])
+            claimed_rows.add(row_id)
+            assignments.append((row_id, int(record.id)))
+
+    if assignments:
+        claimed = matching.claim_many(db, assignments)
+        for record_id, (matched, hint) in list(planned.items()):
+            if matched is None or int(matched["row_id"]) in claimed:
+                continue
+            planned[record_id] = (
+                None, "流水已被其他操作占用或已入账，需人工指定")
+    return planned, statement_accounts
+
+
 def _build_preview(
     db: Session,
     batch: InvoiceBatch,
@@ -1067,8 +1248,8 @@ def _build_preview(
     _release_statement_claims(db, batch, record_rows, only_ids)
     default_ids = [config.get(key) for key in CONFIG_SUBJECT_KEYS]
     subjects = _ensure_leaf_subjects(db, batch.book_id, default_ids, "发票默认科目")
-    for rule in rules:
-        subjects.update(_ensure_leaf_subjects(db, batch.book_id, [rule.subject_id], "发票规则科目"))
+    subjects.update(_ensure_leaf_subjects(
+        db, batch.book_id, [rule.subject_id for rule in rules], "发票规则科目"))
     # **落库的**人工覆盖项：先剔掉指向已不可用科目的那些，再垫在这次
     # 传进来的覆盖项底下（见 :func:`_override` 的说明）。
     #
@@ -1094,13 +1275,23 @@ def _build_preview(
     own_names = _own_names(db, batch.book_id)
     # 与对方单位**同名**的往来科目 —— 规则没配、但科目早建好了的那种。
     accounts = _counterparty_accounts(db, batch.book_id)
+    subject_years = SubjectYearCache(
+        db,
+        batch.book_id,
+        [
+            *subjects.values(),
+            *(subject for rows in accounts.values() for subject in rows),
+        ],
+    )
+    periods = _BookPeriodCache(db, batch.book_id)
 
     previews: list[dict[str, Any]] = []
     ready = 0
     errors = 0
-    # 本次重算里**已经被占用的流水**。同一批次内一行流水只被一张发票占用，
-    # 后来的发票只能回落配置科目。
-    claimed_rows: set[int] = set()
+    # 先确定整批发票各用哪条流水并一次认领，循环里不再逐张 UPDATE。
+    planned_settlements, statement_accounts = _plan_statement_settlements(
+        db, batch.book_id, record_rows, rules, config, subjects, own_names,
+        overrides, saved_overrides, only_ids)
     for record in record_rows:
         if only_ids is not None and str(record.id) not in only_ids:
             continue
@@ -1149,39 +1340,8 @@ def _build_preview(
         # 自动判定按可靠程度排三档：税号 → 单位名称 → 对方单位角色。
         # 判出来是什么依据要**记下来** —— 用户得看得出这个方向是凭什么
         # 判的，判错了才改得动。
-        manual = _text(override.get("invoice_type"))
-        if manual not in ("INPUT", "OUTPUT"):
-            manual = ""
-        stored = str(record.invoice_type or "UNKNOWN")
-        # 上次这个方向**是怎么来的** —— 「猜的」还是「按事实判的」。
-        # 猜的是对方角色的推断（COUNTERPARTY），事实是税号或单位名。
-        stored_source = str(((record.payload or {}).get("resolution") or {})
-                            .get("direction_source") or "")
-        detected, source = _detect_invoice_type(meta, config.get("taxpayer_id", ""), own_names)
-        if detected == "UNKNOWN":
-            # 税号和名称都认不出本方（关联公司开的票、票面税号解析错了）：
-            # 用**对方单位在这个账套里的角色**反推 —— 对方是客户就是我方
-            # 卖出去的（销项），对方是供应商就是我方买进来的（进项）。
-            detected = _type_from_counterparty(rules, subjects, meta, own_names)
-            source = "COUNTERPARTY" if detected != "UNKNOWN" else "UNKNOWN"
-        if manual:
-            invoice_type, source = manual, "MANUAL"
-        elif stored in ("INPUT", "OUTPUT"):
-            if stored_source == "COUNTERPARTY" and detected != "UNKNOWN":
-                # 上一版是**猜**的（对方角色的推断），而现在有**事实**能判 ——
-                # 用事实。猜的不算数：配置改对了、方向判对了，却因为上一次
-                # 猜错而一直沿用，用户把税号填对了也救不回来。
-                invoice_type = detected
-            else:
-                # 方向照旧，但**依据按现在算出来的标**：依据仍然是税号（事实）
-                # 就不必标；判出来是推断（对方单位的角色）就得标出来；现在判
-                # 不出来（配置改了）或判出来的不一样，依据已经变了 —— 标
-                # 「沿用上次」，用户得知道这个方向不是按现在的配置判的。
-                invoice_type = stored
-                if detected == "UNKNOWN" or detected != stored:
-                    source = "SAVED"
-        else:
-            invoice_type = detected
+        invoice_type, source = _resolve_invoice_type(
+            record, override, meta, config, rules, subjects, own_names)
         problems: list[str] = []
         issue_date = _date(meta.get("issue_date"))
         invoice_no = _text(meta.get("invoice_no"))
@@ -1195,7 +1355,7 @@ def _build_preview(
             problems.append(record.parse_warning)
         # **入账时间**：默认开票时间（跟过去完全一样），人工改过就按改的来。
         book_date, book_mode, book_problems, book_period = _resolve_book_date(
-            db, batch.book_id, issue_date, override)
+            db, batch.book_id, issue_date, override, periods)
         problems.extend(book_problems)
 
         party = counterparty(meta, invoice_type)
@@ -1278,8 +1438,7 @@ def _build_preview(
         if settlement_subject_id:
             settlement_source = "MANUAL"
         else:
-            matched, hint = _statement_settlement(
-                db, batch.book_id, total, invoice_type, claimed_rows)
+            matched, hint = planned_settlements.get(record.id, (None, ""))
             if matched is not None:
                 settlement_subject_id = matched["account_subject_id"]
                 settlement_source = "STATEMENT"
@@ -1287,14 +1446,10 @@ def _build_preview(
                     f"命中流水：{matched['filename']} 第 {matched['seq']} 行"
                     f"（{matched['tx_date']}，{matched['account_subject_code']}"
                     f" {matched['account_name']}）")
-                if _claim_statement_row(db, matched["row_id"], record.id):
-                    claimed_rows.add(matched["row_id"])
-                else:
-                    # 候选查询与条件更新之间可能已经有人制证/认领；
-                    # 这张发票必须回落配置，不能把过期候选写进凭证快照。
-                    matched = None
-                    settlement_subject_id = None
-                    settlement_note = "流水已被其他操作占用或已入账，需人工指定"
+                account_subject = statement_accounts.get(
+                    int(settlement_subject_id))
+                if account_subject is not None:
+                    subjects[account_subject.id] = account_subject
             if matched is None:
                 settlement_subject_id = config.get(
                     "input_credit_subject_id" if invoice_type == "INPUT"
@@ -1406,8 +1561,8 @@ def _build_preview(
             # 退回开票日期那一年 —— 这一张已经标了红，不该再让整批预览炸掉。
             target_year = (book_period.year if book_period is not None
                            else _safe_year_of(db, batch.book_id, issue_date))
-            mapping, missing = _remap_to_year(
-                db, batch.book_id, target_year, [int(e["subject_id"]) for e in entries])
+            mapping, missing = subject_years.remap(
+                target_year, [int(e["subject_id"]) for e in entries])
             if missing:
                 problems.append(
                     f"这些科目在 {target_year} 年度的科目表里不存在，"
@@ -1988,18 +2143,25 @@ def _ensure_merged(db: Session, batch: InvoiceBatch) -> list[tuple[str, int, int
     sources = storage.read_sources(batch.id)
     if not sources:
         raise ValueError("这批上传的源文件不在了，无法合并，请重新上传")
+    saved = ""
     try:
         # 先合并再数页：坏文件在 merge_pdfs 里会变成一句点名的人话，
         # 而数页抛的是 pdfium 的原始异常（用户看不懂，也不知道是哪个文件）。
         saved = storage.merge_pdfs([(relative, name) for name, relative in sources], batch.id)
         spans = _page_sources([name for name, _ in sources],
                               [relative for _, relative in sources])
+        batch.file_path = saved
+        db.flush()
+        return spans
+    except Exception:
+        # 合并成功后若算页码或 flush 失败，调用方还不知道这个路径，
+        # 必须在这里删掉，否则会在磁盘上留下没有引用的合并件。
+        if saved:
+            storage.delete(saved)
+        raise
     finally:
         # 合成功合失败都不留源文件：失败时这一批已经没法解析了。
         storage.discard_sources(batch.id)
-    batch.file_path = saved
-    db.flush()
-    return spans
 
 
 def _parse_staged(db: Session, batch: InvoiceBatch,
@@ -2496,6 +2658,76 @@ def reparse_record(
     return preview_batch(db, batch, overrides)
 
 
+_COMMIT_CLAIM_BATCH_SIZE = 500
+
+
+def _claim_records_for_commit(db: Session, records: list[InvoiceRecord]) -> None:
+    """整批认领待生成凭证的发票记录。
+
+    批次行锁已经串行化正常确认路径；这里的条件更新仍是第二道兜底。
+    认领与后续凭证生成在同一事务里，任何一张不满足条件都会使整批回滚。
+    """
+    ids = sorted(record.id for record in records)
+    if not ids:
+        return
+    claimed: set[int] = set()
+    for start in range(0, len(ids), _COMMIT_CLAIM_BATCH_SIZE):
+        chunk = ids[start:start + _COMMIT_CLAIM_BATCH_SIZE]
+        rows = db.scalars(
+            update(InvoiceRecord)
+            .where(
+                InvoiceRecord.id.in_(chunk),
+                or_(
+                    InvoiceRecord.status == "READY",
+                    and_(
+                        InvoiceRecord.status == "COMMITTED",
+                        InvoiceRecord.voucher_id.is_(None),
+                    ),
+                ),
+            )
+            .values(status="COMMITTED", voucher_id=None)
+            .returning(InvoiceRecord.id)
+            .execution_options(synchronize_session=False)
+        ).all()
+        claimed.update(int(record_id) for record_id in rows)
+    if claimed != set(ids):
+        raise BatchConflict("该发票已被其它批次确认，不能重复生成凭证")
+    for record in records:
+        set_committed_value(record, "status", "COMMITTED")
+        set_committed_value(record, "voucher_id", None)
+
+
+def _link_vouchers_for_commit(
+    db: Session,
+    links: list[tuple[InvoiceRecord, int]],
+) -> None:
+    """把本批新凭证 id 批量写回发票记录，避免 ORM 逐行 UPDATE。"""
+    if not links:
+        return
+    ordered = sorted((record.id, int(voucher_id)) for record, voucher_id in links)
+    for start in range(0, len(ordered), _COMMIT_CLAIM_BATCH_SIZE):
+        chunk = ordered[start:start + _COMMIT_CLAIM_BATCH_SIZE]
+        pending = values(
+            column("record_id", Integer),
+            column("voucher_id", Integer),
+            name="links",
+        ).data(chunk)
+        rows = db.execute(
+            update(InvoiceRecord)
+            .where(
+                InvoiceRecord.id == pending.c.record_id,
+                InvoiceRecord.status == "COMMITTED",
+            )
+            .values(voucher_id=pending.c.voucher_id)
+            .returning(InvoiceRecord.id)
+            .execution_options(synchronize_session=False)
+        ).all()
+        if len(rows) != len(chunk):
+            raise BatchConflict("发票记录状态已变化，不能写入凭证关联")
+    for record, voucher_id in links:
+        set_committed_value(record, "voucher_id", int(voucher_id))
+
+
 def commit_batch(db: Session, batch: InvoiceBatch, user: SysUser) -> dict[str, Any]:
     """把批次里通过校验的发票生成凭证。
 
@@ -2564,52 +2796,38 @@ def commit_batch(db: Session, batch: InvoiceBatch, user: SysUser) -> dict[str, A
     #
     # **判据是「有凭证」**：凭证已经被删掉的那几张不算「已入账」——
     # 它们本来就是要重新生成一票的，别自己把自己挡住。
-    existing = {
-        value for value in db.scalars(select(InvoiceRecord.invoice_no).where(
-            InvoiceRecord.book_id == batch.book_id,
-            InvoiceRecord.invoice_no.is_not(None),
-            InvoiceRecord.status == "COMMITTED",
-            InvoiceRecord.voucher_id.is_not(None),
-        )).all() if value
-    }
-    numbers = [record.invoice_no for record in targets if record.invoice_no]
-    duplicate = sorted(set(numbers) & existing)
+    numbers = {record.invoice_no for record in targets if record.invoice_no}
+    existing: set[str] = set()
+    if numbers:
+        existing = {
+            value for value in db.scalars(select(InvoiceRecord.invoice_no).where(
+                InvoiceRecord.book_id == batch.book_id,
+                InvoiceRecord.invoice_no.is_not(None),
+                InvoiceRecord.invoice_no.in_(sorted(numbers)),
+                InvoiceRecord.status == "COMMITTED",
+                InvoiceRecord.voucher_id.is_not(None),
+            )).all() if value
+        }
+    duplicate = sorted(numbers & existing)
     if duplicate:
         raise ValueError(f"发票已存在，不能重复生成凭证：{'、'.join(duplicate)}")
+    subject_years = SubjectYearCache(db, batch.book_id)
+    subject_years.preload(
+        int(entry["subject_id"])
+        for record in targets
+        for entry in (((record.payload or {}).get("resolution") or {}).get("entries") or [])
+        if entry.get("subject_id") is not None
+    )
+    periods = _BookPeriodCache(db, batch.book_id)
+    number_allocator = VoucherNumberAllocator(db)
     created = 0
+    voucher_links: list[tuple[InvoiceRecord, int]] = []
     try:
+        # 一次 UPDATE 认领整批记录，避免几十上百张发票各打一条同形语句。
+        # 条件仍是「READY」或「COMMITTED 且 voucher_id 为空」，校验与后续
+        # 生成同事务；少认领一张就以冲突回滚，不会留下半批状态。
+        _claim_records_for_commit(db, targets)
         for record in targets:
-            # **条件写**：只有「可生成」的（以及「孤儿」）记录能被认领。
-            #
-            # 这是第二道兜底（第一道是批次锁）：万一将来有别的路径绕过批次锁
-            # 直接改这张记录，``rowcount != 1`` 就说明它已经不是「可生成」了
-            # （被别的批次确认过，或已被作废），这里必须停下 ——
-            # 否则同一张发票会生成第二张凭证。
-            #
-            # 「孤儿」（状态是「已生成」但凭证已删）也能被认领：它其实不在
-            # 账上，重新生成一张是对的。认领时顺手把 voucher_id 清空 ——
-            # 新凭证的 id 紧接着就写上去了。
-            claimed = db.execute(
-                update(InvoiceRecord)
-                .where(
-                    InvoiceRecord.id == record.id,
-                    or_(
-                        InvoiceRecord.status == "READY",
-                        and_(
-                            InvoiceRecord.status == "COMMITTED",
-                            InvoiceRecord.voucher_id.is_(None),
-                        ),
-                    ),
-                )
-                .values(status="COMMITTED", voucher_id=None)
-                .execution_options(synchronize_session=False)
-            )
-            if claimed.rowcount != 1:
-                raise BatchConflict("该发票已被其它批次确认，不能重复生成凭证")
-            # 上面那条 UPDATE 已经把库里的状态改掉了；ORM 这边还拿着旧值，
-            # 手动同步一份，免得随后的 flush 又按旧值写回去。
-            record.status = "COMMITTED"
-            record.voucher_id = None
             resolution = (record.payload or {}).get("resolution") or {}
             entries = resolution.get("entries") or []
             # **凭证日期 = 入账时间**（默认就是开票日期，与过去一致）。
@@ -2634,9 +2852,11 @@ def commit_batch(db: Session, batch: InvoiceBatch, user: SysUser) -> dict[str, A
             # 开票日期所在的那一年。预览时已经搬过一次，这里是权威的一遍 ——
             # 预览到确认之间可能隔着一次年度结转，那之后科目表就不是同一张了。
             if entries:
-                target_year = _year_of(db, batch.book_id, book_date)
-                mapping, missing = _remap_to_year(
-                    db, batch.book_id, target_year, [int(e["subject_id"]) for e in entries])
+                target_period = periods.get(book_date)
+                target_year = (target_period.year if target_period is not None
+                               else _year_of(db, batch.book_id, book_date))
+                mapping, missing = subject_years.remap(
+                    target_year, [int(e["subject_id"]) for e in entries])
                 if missing:
                     raise ValueError(
                         f"这些科目在 {target_year} 年度的科目表里不存在，"
@@ -2669,9 +2889,13 @@ def commit_batch(db: Session, batch: InvoiceBatch, user: SysUser) -> dict[str, A
                 attachments=1,
                 source="INVOICE",
                 commit=False,
+                period_id=target_period.id if target_period is not None else None,
+                preloaded_subjects=subject_years.subjects,
+                number_allocator=number_allocator,
             )
-            record.voucher_id = voucher.id
+            voucher_links.append((record, voucher.id))
             created += 1
+        _link_vouchers_for_commit(db, voucher_links)
     except BatchConflict:
         db.rollback()
         raise

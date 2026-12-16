@@ -109,18 +109,21 @@ def is_deletion_name(name: Optional[str]) -> bool:
 
 def _counts(db: Session, book_id: int) -> dict:
     """这本账里各有多少行 —— 删掉之后就查不到了，删之前先记下来。"""
-
-    def n(model) -> int:
-        stmt = select(func.count()).select_from(model).where(model.book_id == book_id)
-        return int(db.scalar(stmt) or 0)
-
+    raw = _child_row_counts(db, book_id, [
+        ("subject", ["book_id"]),
+        ("period", ["book_id"]),
+        ("voucher", ["book_id"]),
+        ("entry", ["book_id"]),
+        ("period_opening", ["book_id"]),
+        ("sys_user_book", ["book_id"]),
+    ])
     return {
-        "subjects": n(Subject),
-        "periods": n(Period),
-        "vouchers": n(Voucher),
-        "entries": n(Entry),
-        "openings": n(PeriodOpening),
-        "grants": n(UserBook),
+        "subjects": raw["subject"],
+        "periods": raw["period"],
+        "vouchers": raw["voucher"],
+        "entries": raw["entry"],
+        "openings": raw["period_opening"],
+        "grants": raw["sys_user_book"],
     }
 
 
@@ -243,16 +246,24 @@ def _quote(db: Session, identifier: str) -> str:
 def _child_row_counts(db: Session, book_id: int,
                       children: list[tuple[str, list[str]]]) -> dict[str, int]:
     """这些表里、属于本账套的各有多少行 —— 删掉就查不到了，删之前先记下。"""
-    counts: dict[str, int] = {}
-    for name, cols in children:
+    if not children:
+        return {}
+    parts: list[str] = []
+    params: dict[str, object] = {"book_id": book_id}
+    for index, (name, cols) in enumerate(children):
         quoted_table = _quote(db, name)
         where = " AND ".join(f"{_quote(db, col)} = :book_id" for col in cols)
-        row = db.execute(
-            text(f"SELECT count(*) FROM {quoted_table} WHERE {where}"),
-            {"book_id": book_id},
-        ).scalar()
-        counts[name] = int(row or 0)
-    return counts
+        name_param = f"table_name_{index}"
+        params[name_param] = name
+        parts.append(
+            f"SELECT CAST(:{name_param} AS TEXT) AS table_name, "
+            f"count(*) AS row_count FROM {quoted_table} WHERE {where}")
+    rows = db.execute(
+        text(" UNION ALL ".join(parts)), params).mappings().all()
+    return {
+        str(row["table_name"]): int(row["row_count"] or 0)
+        for row in rows
+    }
 
 
 def _clear_blocking_children(db: Session, book_id: int,
@@ -470,20 +481,35 @@ def purge_unowned_books(
     返回被删掉的账套（纯字典列表）。
     """
     out: list[dict] = []
-    for book_id in dict.fromkeys(int(b) for b in book_ids):
-        # 锁住账套行：并发授权要往 sys_user_book 插一行，那条插入得先对账套行
-        # 拿 KEY SHARE 锁 —— 锁住之后别人插不进来，
-        # 「刚查完没人授权」到「删掉」之间不会冒出半个授权。
-        exists = db.execute(
-            select(Book.id).where(Book.id == book_id).with_for_update()
-        ).scalar()
-        if exists is None:
-            continue          # 账套已经没了
-        if db.scalar(
-            select(func.count()).select_from(UserBook).where(UserBook.book_id == book_id)
-        ):
+    ordered_ids = sorted(dict.fromkeys(int(b) for b in book_ids))
+    if not ordered_ids:
+        return out
+    # 多本账要在同一个事务里加锁。调用方常从集合传来，顺序不稳定；
+    # 统一按 id 排序，避免两组重叠的回收请求以相反顺序拿锁而死锁。
+    locked_ids = list(db.scalars(
+        select(Book.id).where(Book.id.in_(ordered_ids))
+        .order_by(Book.id).with_for_update()
+    ).all())
+    if not locked_ids:
+        return out
+    # 锁住账套行之后，并发授权无法再往 sys_user_book 插行（外键要拿
+    # 账套行的 KEY SHARE 锁，与 FOR UPDATE 互斥）。所以这批占用集合在
+    # 后续删除前是稳定的，可以一次查完，不必逐本数。
+    owned_ids = set(db.scalars(
+        select(UserBook.book_id)
+        .where(UserBook.book_id.in_(locked_ids))
+        .distinct()
+    ).all())
+    books = {
+        book.id: book
+        for book in db.scalars(
+            select(Book).where(Book.id.in_(locked_ids)).order_by(Book.id)
+        ).all()
+    } if len(owned_ids) < len(locked_ids) else {}
+    for book_id in locked_ids:
+        if book_id in owned_ids:
             continue          # 还有人有权，不动
-        book = db.get(Book, book_id)
+        book = books.get(book_id)
         if book is None:
             continue
         out.append(delete_book(db, book, actor, trigger=trigger))

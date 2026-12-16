@@ -49,6 +49,7 @@ class InvoiceRule(Base, TimestampMixin):
     __table_args__ = (
         Index("ix_invoice_rule_book_active", "book_id", "active", "priority"),
         Index("ix_invoice_rule_book_type", "book_id", "match_type", "invoice_type"),
+        Index("ix_invoice_rule_subject", "subject_id"),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)

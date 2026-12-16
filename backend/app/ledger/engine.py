@@ -621,7 +621,8 @@ class LedgerEngine:
         避免趋势/同比/当年报表扫描历年全部期间并把大量空字典灌进全局 LRU 缓存。
         """
         scope = tuple(subject_ids) if subject_ids else None
-        cache = shared("moves", scope)
+        full_cache = shared("moves", None)
+        scope_cache = shared("moves_scoped", scope) if scope is not None else None
         wanted = sorted(
             o for o in self._period_map()
             if o <= up_to_ord and (from_ord is None or o >= from_ord)
@@ -642,7 +643,7 @@ class LedgerEngine:
             full_hit = self._inst_full_slices.get(o)
             if full_hit is None:
                 # 2) 再查跨请求全账套切片
-                full_hit = cache.get(self._moves_key(None, o))
+                full_hit = full_cache.get(self._moves_key(None, o))
                 if full_hit is not None:
                     self._inst_full_slices[o] = full_hit
             if full_hit is not None:
@@ -664,7 +665,7 @@ class LedgerEngine:
                             hit = self._narrow_from_full(raw_hit, scope)
                         break
                 if hit is None:
-                    hit = cache.get(self._moves_key(scope, o))
+                    hit = scope_cache.get(self._moves_key(scope, o))
                 if hit is not None:
                     got[o] = hit
                     continue
@@ -673,24 +674,56 @@ class LedgerEngine:
         if missing:
             # 若调用方是逐科目取数（widen_on_miss=True），一旦发生 miss 直接扩为
             # 全账套 scope=None 拉取全部缺失期，后续科目全部 0 SQL 命中。
-            if scope is not None and widen_on_miss:
-                scope = None
-                subject_ids = None
-            slices, versions = self._fetch_slices(missing, subject_ids, use_initial=True)
-            drifted = versions is None or any(
-                versions.get(o, 0) != self._period_versions.get(o, 0) for o in missing)
-            if drifted:
-                slices, versions = self._fetch_slices(wanted, subject_ids, use_initial=False)
-                got = dict(slices)
-            else:
-                got.update(slices)
-            if scope is None:
-                self._inst_full_slices.update(slices)
+            fetch_scope = None if (scope is not None and widen_on_miss) else scope
+            fetch_subject_ids = None if fetch_scope is None else subject_ids
+            fetch_cache = full_cache if fetch_scope is None else scope_cache
+            batch_key = (
+                "moves_batch",
+                exact_ancestors,
+                tuple(self._moves_key(fetch_scope, o) for o in missing),
+            )
+
+            def produce_missing() -> dict[int, Any]:
+                # 排在同一把单飞锁后面的请求可能已经被前一个生产者填好缓存，
+                # leader 先把现有条目收起来，只查真正还缺的期间。
+                fetched: dict[int, Any] = {}
+                still_missing: list[int] = []
+                for o in missing:
+                    hit_slice = fetch_cache.get(self._moves_key(fetch_scope, o))
+                    if hit_slice is not None:
+                        fetched[o] = hit_slice
+                    else:
+                        still_missing.append(o)
+                if not still_missing:
+                    return fetched
+
+                slices, versions = self._fetch_slices(
+                    still_missing, fetch_subject_ids, use_initial=True)
+                drifted = versions is None or any(
+                    versions.get(o, 0) != self._period_versions.get(o, 0)
+                    for o in still_missing)
+                if drifted:
+                    slices, versions = self._fetch_slices(
+                        wanted, fetch_subject_ids, use_initial=False)
+                fresh = dict(slices)
+                fetched.update(slices)
+
                 if versions:
-                    for o, slice_ in slices.items():
-                        cache.set(self._moves_key(None, o, versions.get(o)), slice_)
+                    for o, slice_ in fresh.items():
+                        version = versions.get(o)
+                        if version is not None:
+                            fetch_cache.set(
+                                self._moves_key(fetch_scope, o, version),
+                                slice_,
+                            )
+                return fetched
+
+            fetched = fetch_cache.coalesce(batch_key, produce_missing)
+            got.update(fetched)
+            if fetch_scope is None:
+                self._inst_full_slices.update(fetched)
             else:
-                self._inst_scoped_slices.setdefault(scope, {}).update(slices)
+                self._inst_scoped_slices.setdefault(fetch_scope, {}).update(fetched)
 
         merged: dict[tuple[int, int], tuple[Decimal, Decimal]] = {}
         for o in wanted:
@@ -887,7 +920,6 @@ class LedgerEngine:
             if len(chain) > 1:
                 children.setdefault(chain[1], []).append(sid)
 
-        ords = {o for (_sid, o) in own}
         resolved: dict[tuple[int, int], Decimal] = {}
 
         def subtree_total(sid: int, o: int) -> Decimal:
@@ -944,18 +976,19 @@ class LedgerEngine:
 
         out: dict[tuple[int, int], Decimal] = {}
         # 「这一格有信息吗」= 自己有快照，或者子树里任意一级有快照。
-        # 从每个快照沿祖先链**向上**标记：一遍搞定，与遍历顺序无关。
+        # 只从实际存在的快照出发沿祖先链**向上**标记；过去这里是「每个科目 ×
+        # 每个有快照的期间」，科目多、期初行稀时会白跑大量空组合。
         # 不能只看直接下级 —— 孙级才录了期初时，中间那层和顶层同样有信息。
         informed: set[tuple[int, int]] = set()
-        for sid, chain in ancestors.items():
+        ords_by_sid: dict[int, set[int]] = {}
+        for sid, o in own:
+            ords_by_sid.setdefault(sid, set()).add(o)
+        for sid, ords in ords_by_sid.items():
+            chain = ancestors.get(sid, [sid])
             for o in ords:
-                if (sid, o) in own:
-                    informed.update((node, o) for node in chain)
-        for sid in ancestors:
-            for o in ords:
-                key = (sid, o)
-                if key in informed:
-                    out[key] = subtree_total(sid, o)
+                informed.update((node, o) for node in chain)
+        for sid, o in informed:
+            out[(sid, o)] = subtree_total(sid, o)
         for key, amount in own.items():
             out.setdefault(key, amount)
         return out

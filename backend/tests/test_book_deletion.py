@@ -516,6 +516,114 @@ def test_路径一也留痕(client, auth, db, book):
     assert "删除账套" in rows[0].detail
 
 
+def test_无主账套按固定锁序回收(db, admin_user, monkeypatch):
+    from app.accounting import book_deletion
+
+    created = []
+    for index in range(3):
+        row = Book(
+            company_name=f"待回收公司{index}",
+            name=f"待回收账套{index}",
+            start_year=2026,
+            start_month=1,
+        )
+        db.add(row)
+        created.append(row)
+    db.flush()
+    requested = [created[2].id, created[0].id, created[1].id]
+    locked: list[int] = []
+
+    def _capture(db_session, row, actor, *, trigger):
+        locked.append(row.id)
+        return {"id": row.id}
+
+    monkeypatch.setattr(book_deletion, "delete_book", _capture)
+
+    result = book_deletion.purge_unowned_books(db, admin_user, requested)
+
+    assert locked == sorted(requested)
+    assert result == [{"id": book_id} for book_id in sorted(requested)]
+
+
+def test_批量回收无主账套的查询数不随账套数增长(db, admin_user, monkeypatch):
+    from sqlalchemy import event
+
+    from app.accounting import book_deletion
+
+    books = []
+    for index in range(8):
+        row = Book(
+            company_name=f"待回收批量{index}",
+            name=f"待回收批量账套{index}",
+            start_year=2026,
+            start_month=1,
+        )
+        db.add(row)
+        books.append(row)
+    db.flush()
+    db.add(UserBook(user_id=admin_user.id, book_id=books[-1].id, role="OWNER"))
+    db.commit()
+    requested = [book.id for book in reversed(books)]
+
+    monkeypatch.setattr(
+        book_deletion, "delete_book",
+        lambda db_session, book, actor, *, trigger: {"id": book.id},
+    )
+    statements: list[str] = []
+    bind = db.get_bind()
+
+    def _capture(conn, cursor, statement, params, context, executemany):  # noqa: ANN001
+        if statement.lstrip().upper().startswith("SELECT"):
+            statements.append(statement)
+
+    event.listen(bind, "before_cursor_execute", _capture)
+    try:
+        purged = book_deletion.purge_unowned_books(db, admin_user, requested)
+    finally:
+        event.remove(bind, "before_cursor_execute", _capture)
+
+    assert purged == [{"id": book.id} for book in books[:-1]]
+    book_queries = [sql for sql in statements if "FROM book" in sql]
+    link_queries = [sql for sql in statements if "FROM sys_user_book" in sql]
+    assert len(book_queries) == 2, book_queries
+    assert len(link_queries) == 1, link_queries
+    assert "ORDER BY book.id" in book_queries[0]
+    assert "FOR UPDATE" in book_queries[0]
+
+
+def test_删除账套前一次统计全部阻塞子表行数(db, book):
+    from sqlalchemy import event
+
+    from app.accounting import book_deletion
+
+    children = [
+        ("invoice_config", ["book_id"]),
+        ("invoice_rule", ["book_id"]),
+    ]
+    statements: list[str] = []
+    bind = db.get_bind()
+
+    def _capture(conn, cursor, statement, params, context, executemany):  # noqa: ANN001
+        statements.append(statement)
+
+    event.listen(bind, "before_cursor_execute", _capture)
+    try:
+        counts = book_deletion._child_row_counts(db, book.id, children)
+        assert len(statements) == 1, statements
+        assert "UNION ALL" in statements[0]
+        statements.clear()
+        base_counts = book_deletion._counts(db, book.id)
+    finally:
+        event.remove(bind, "before_cursor_execute", _capture)
+
+    assert counts == {"invoice_config": 0, "invoice_rule": 0}
+    assert set(base_counts) == {
+        "subjects", "periods", "vouchers", "entries", "openings", "grants",
+    }
+    assert len(statements) == 1, statements
+    assert "UNION ALL" in statements[0]
+
+
 def test_非授权用户不能碰账套(client, plain_auth, db, book):
     """外人连改名这条路都走不到。"""
     r = client.put(f"/api/books/{book.id}", json={"name": "删除"}, headers=plain_auth)

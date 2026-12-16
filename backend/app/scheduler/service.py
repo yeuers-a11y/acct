@@ -34,6 +34,7 @@ LEASE_RENEW_SECONDS = 60
 #: 每进程的连接池是 4 + 3 = 7（``DB_POOL_SIZE`` / ``DB_POOL_MAX_OVERFLOW``），
 #: 调度与接口共用；4 条 claim 已经占了池子的 4/7，再大就是自己把池子抢干。
 MAX_PARALLEL_CLAIMS = 4
+TICK_PRUNE_BATCH_SIZE = 2000
 #: 运行记录的保留期**不在这里** —— 它和其余日志类表的保留期一起放在
 #: ``app/maintenance.py``，那才是「全系统留多久」的唯一真相。
 SCHEDULER_LOCK = 0x4357515343484544
@@ -122,10 +123,16 @@ def lock_scheduler_sync(db):
 def sync_system_tasks(db, now):
     from app.backup.config import is_enabled
 
+    keys = [task_key(name) for name in SYSTEM_TASKS]
+    existing = {
+        row.task_key: row for row in db.scalars(
+            select(ScheduledTask).where(ScheduledTask.task_key.in_(keys))
+        ).all()
+    }
     for name, spec in SYSTEM_TASKS.items():
         key = task_key(name)
         enabled = is_enabled(db) if name == "oss_backup" else True
-        row = db.get(ScheduledTask, key)
+        row = existing.get(key)
         if row is None:
             db.add(ScheduledTask(task_key=key, owner_type="SYSTEM", task_name=name,
                                  schedule=spec["schedule"], enabled=enabled,
@@ -215,15 +222,13 @@ def claim_due(*, now=None, max_tasks=20):
                 claim = _claim(db, row, now)
                 if claim is not None:
                     claimed.append(claim)
-        # **日志类表的清理在这里顺手做。**
-        #
-        # 为什么放在领取任务这一步：它是系统里唯一的周期性入口 —— 再挂一个常驻
-        # 清理线程就是第二套调度器（见 ARCHITECTURE §11.13「宿主不起自己的常驻
-        # 调度循环」）；而 tick 停了会有人知道（cwq-scheduler-watchdog 专盯这
-        # 件事），于是「清理停摆」这件事也是会被发现的。
-        #
-        # 保留期全部在 app/maintenance.py 里，这里不写任何数字。
-        prune_log_tables(db, now=now)
+    # 清理不占着任务领取事务：大批日志删除的 WAL、行锁和 I/O 不应拖住
+    # 已经到期的任务。每次只删一批，下一分钟的 tick 继续追积压。
+    try:
+        with SessionLocal.begin() as prune_db:
+            prune_log_tables(prune_db, now=now, batch_size=TICK_PRUNE_BATCH_SIZE)
+    except Exception:
+        log.exception("scheduled log pruning failed")
     return claimed
 
 
@@ -408,14 +413,15 @@ def _finish(claim, status_value, now, *, error_code="", message=""):
         row = db.scalar(select(ScheduledTask).where(
             ScheduledTask.task_key == claim["task_key"]).with_for_update())
         if not row or row.lease_token != claim["token"] or row.current_run_id != claim["run_id"]:
-            return
+            return False
         run = db.get(ScheduledTaskRun, claim["run_id"])
         if not run:
-            return
+            return False
         run.status, run.finished_at = status_value, now
         run.error_code, run.message = error_code[:64], message[:4000]
         row.last_run_at = now
         row.lease_token, row.lease_until, row.current_run_id = "", None, None
+        return True
 
 
 def _notify_failure(claim, error_code: str, message: str) -> None:
@@ -485,21 +491,23 @@ def execute_claim(claim):
         outcome = _run_system(claim["task_name"],
                               idempotency_key=system_idempotency_key(claim),
                               lease=lease_lost)
-        _finish(claim, outcome["status"], utcnow(),
-                error_code=outcome.get("error_code", ""),
-                message=outcome.get("message", ""))
-        if outcome["status"] == "SKIPPED":
+        settled = _finish(claim, outcome["status"], utcnow(),
+                          error_code=outcome.get("error_code", ""),
+                          message=outcome.get("message", ""))
+        if settled and outcome["status"] == "SKIPPED":
             log.warning("scheduled task skipped key=%s run_id=%s code=%s",
                         claim["task_key"], claim["run_id"], outcome.get("error_code", ""))
-        if outcome["status"] == "FAILED":
+        if settled and outcome["status"] == "FAILED":
             # 任务失败是**要有人知道**的：它跑在凌晨，界面上没人盯着，
             # 发现延迟等于「到第二天有人问为什么昨天的数据没同步」。
             _notify_failure(claim, outcome.get("error_code", ""),
                             outcome.get("message", ""))
     except Exception as exc:
         log.exception("scheduled task failed key=%s run_id=%s", claim["task_key"], claim["run_id"])
-        _finish(claim, "FAILED", utcnow(), error_code=type(exc).__name__, message=str(exc))
-        _notify_failure(claim, type(exc).__name__, str(exc))
+        settled = _finish(claim, "FAILED", utcnow(),
+                          error_code=type(exc).__name__, message=str(exc))
+        if settled:
+            _notify_failure(claim, type(exc).__name__, str(exc))
     finally:
         stop.set()
         heartbeat.join(timeout=2)

@@ -109,6 +109,8 @@ class BankStatement(Base, TimestampMixin):
     __tablename__ = "bank_statement"
     __table_args__ = (
         Index("ix_bank_statement_book_id", "book_id", "id"),
+        # 删除科目时的引用检查与 RESTRICT 外键校验都按科目 id 定位。
+        Index("ix_bank_statement_account_subject", "account_subject_id"),
         # 跨年度按科目编码查对账单（迁移 0066）。
         Index("ix_bank_statement_book_subject_code", "book_id", "account_subject_code"),
         # **重复上传的守卫**：同一个账户、同一个起止期间只能有一份对账单。
@@ -306,6 +308,8 @@ class BankStatementRowSubject(Base, TimestampMixin):
     __tablename__ = "bank_statement_row_subject"
     __table_args__ = (
         Index("ix_bank_statement_row_subject_row", "row_id", "sort_no"),
+        # 一行可能有多个对方科目；删科目时要找引用，不能扫遍所有流水行。
+        Index("ix_bank_statement_row_subject_subject", "subject_id"),
         # **同一个科目可以在同一行里出现多次**（2026-10-29 用户批注）。
         #
         # 原来这里有 ``UNIQUE (row_id, subject_id)``，并且应用层也报
@@ -377,6 +381,7 @@ class BankStatementRule(Base, TimestampMixin):
     __tablename__ = "bank_statement_rule"
     __table_args__ = (
         Index("ix_bank_statement_rule_book_active", "book_id", "active", "priority"),
+        Index("ix_bank_statement_rule_subject", "subject_id"),
         # **唯一键带上卡**：同一张卡里「摘要含手续费 → 某科目」只能有一条，
         # 但**另一张卡可以有自己的「手续费」规则** —— 两张卡各记各的。
         UniqueConstraint("book_id", "account_subject_code", "match_field", "keyword",

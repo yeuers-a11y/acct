@@ -219,6 +219,9 @@ class Ctx:
     def subject_read(self, book_id: int, year: int | None = None):
         return caps.subject_read(self.db, self.user, book_id, year)
 
+    def subject_read_codes(self, book_id: int, year: int | None, codes: list[str]):
+        return caps.subject_read_codes(self.db, self.user, book_id, year, codes)
+
     def period_list(self, book_id: int):
         return caps.period_list(self.db, self.user, book_id)
 

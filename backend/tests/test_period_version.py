@@ -181,6 +181,24 @@ def test_重复建期间是幂等的(db, book):
     assert len(rows) == 12, f"期间被重复插入了 {len(rows)} 行"
 
 
+def test_已有部分期间时补齐缺失月份(db, book):
+    from app.accounting.years import ensure_book_year
+    from app.models.book import period_ord
+
+    ensure_book_year(db, book, 2027)
+    db.add(Period(
+        book_id=book.id, year=2027, month=1,
+        ord=period_ord(2027, 1, book.start_year), locked=False))
+    db.commit()
+
+    rows = ensure_periods(db, book, 2027)
+
+    assert len(rows) == 12
+    assert {row.month for row in rows} == set(range(1, 13))
+    assert len(db.scalars(select(Period).where(
+        Period.book_id == book.id, Period.year == 2027)).all()) == 12
+
+
 def test_建期间时会锁住账套行(db, book):
     """串行化靠的是账套行上的 FOR UPDATE —— 这一步不能被优化掉。"""
     from sqlalchemy import event
@@ -230,3 +248,47 @@ def test_插入失败不会连累调用方已经做的工作(db, book, periods, 
     again = ensure_periods(db, book, 2027)
     assert len(again) == 12
     db.commit()
+
+
+def test_建期间只把并发唯一键冲突当作幂等(db, book, monkeypatch):
+    """外键、检查约束等失败不能被当成「并发另一方已经建好了」。"""
+    from types import SimpleNamespace
+
+    from sqlalchemy.exc import IntegrityError
+
+    original_flush = db.flush
+
+    def fail_period_flush(*args, **kwargs):
+        if any(isinstance(obj, Period) for obj in db.new):
+            orig = Exception("period insert failed")
+            orig.diag = SimpleNamespace(constraint_name="fk_period_book_year")
+            raise IntegrityError("INSERT INTO period", {}, orig)
+        return original_flush(*args, **kwargs)
+
+    monkeypatch.setattr(db, "flush", fail_period_flush)
+    with pytest.raises(IntegrityError, match="period insert failed"):
+        ensure_periods(db, book, 2027)
+    db.rollback()
+
+
+def test_年度账套登记的其它完整性错误不误报成账套不存在(
+        db, book, monkeypatch):
+    from types import SimpleNamespace
+
+    from sqlalchemy.exc import IntegrityError
+
+    from app.models import BookYear
+
+    original_flush = db.flush
+
+    def fail_book_year_flush(*args, **kwargs):
+        if any(isinstance(obj, BookYear) for obj in db.new):
+            orig = Exception("book year check failed")
+            orig.diag = SimpleNamespace(constraint_name="ck_book_year_rule")
+            raise IntegrityError("INSERT INTO book_year", {}, orig)
+        return original_flush(*args, **kwargs)
+
+    monkeypatch.setattr(db, "flush", fail_book_year_flush)
+    with pytest.raises(IntegrityError, match="book year check failed"):
+        ensure_periods(db, book, 2027)
+    db.rollback()

@@ -31,11 +31,12 @@ from __future__ import annotations
 
 import threading
 
-from sqlalchemy import select
+from sqlalchemy import event, select
 
 from app.accounting import vouchers as voucher_service
-from app.core.db import SessionLocal
+from app.core.db import SessionLocal, engine
 from app.invoice import service
+from app.invoice.release import release_records_for_vouchers
 from app.models import InvoiceBatch, InvoiceRecord, SysUser, Voucher
 
 
@@ -205,6 +206,64 @@ def test_没删凭证的发票不会被重算成可生成(db, book, subjects, ad
     statuses = sorted(row["status"] for row in preview["invoices"])
     assert statuses == ["COMMITTED", "READY"], statuses
     assert len(_vouchers(db, book)) == 1, "没删的那张凭证不能动"
+
+
+def test_批量释放跨多个发票批次查询数固定(db, book, make_voucher):
+    released, kept = [
+        make_voucher(
+            f"2026-10-{10 + index}",
+            dr=[("1001", 10, "批量释放")],
+            cr=[("5001", 10, "批量释放")],
+        )
+        for index in range(2)
+    ]
+    batch_ids: list[int] = []
+    for index in range(6):
+        batch = InvoiceBatch(
+            book_id=book.id, filename=f"批次{index}.pdf", file_path="",
+            status="COMMITTED", total=2, committed_count=2, created_by="tester",
+        )
+        db.add(batch)
+        db.flush()
+        for page, voucher in enumerate((released, kept)):
+            db.add(InvoiceRecord(
+                batch_id=batch.id, book_id=book.id, page_index=page,
+                invoice_no=f"RELEASE-{index}-{page}", invoice_type="INPUT",
+                status="COMMITTED",
+                payload={"不应读取": "释放流程不需要完整发票载荷"},
+                errors=["不应读取"],
+                voucher_id=voucher.id,
+            ))
+        batch_ids.append(batch.id)
+    db.commit()
+    db.expunge_all()
+
+    statements: list[str] = []
+
+    @event.listens_for(engine, "before_cursor_execute")
+    def _capture(conn, cursor, statement, params, context, executemany):  # noqa: ANN001
+        if statement.lstrip().upper().startswith("SELECT"):
+            statements.append(statement)
+
+    try:
+        assert release_records_for_vouchers(db, [released.id]) == 6
+        db.flush()
+    finally:
+        event.remove(engine, "before_cursor_execute", _capture)
+
+    record_queries = [sql for sql in statements if "FROM invoice_record" in sql]
+    batch_queries = [sql for sql in statements if "FROM invoice_batch" in sql]
+    assert len(record_queries) == 2, record_queries
+    assert len(batch_queries) == 1, batch_queries
+    assert all("invoice_record.payload" not in sql for sql in record_queries)
+    assert all("invoice_record.errors" not in sql for sql in record_queries)
+
+    batches = db.scalars(
+        select(InvoiceBatch).where(InvoiceBatch.id.in_(batch_ids))
+    ).all()
+    assert len(batches) == 6
+    assert all(batch.committed_count == 1 for batch in batches)
+    assert all(batch.status == "COMMITTED" for batch in batches)
 
 
 def test_删凭证与补生成并发时不会互相覆盖批次汇总(

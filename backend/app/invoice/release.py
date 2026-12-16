@@ -32,7 +32,7 @@ from __future__ import annotations
 from typing import Iterable
 
 from sqlalchemy import func, select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, load_only
 
 from app.models import InvoiceBatch, InvoiceRecord
 
@@ -83,7 +83,14 @@ def release_records_for_vouchers(db: Session, voucher_ids: Iterable[int]) -> int
     if not ids:
         return 0
     records = db.scalars(
-        select(InvoiceRecord).where(InvoiceRecord.voucher_id.in_(ids))
+        select(InvoiceRecord)
+        .options(load_only(
+            InvoiceRecord.id,
+            InvoiceRecord.batch_id,
+            InvoiceRecord.status,
+            InvoiceRecord.voucher_id,
+        ))
+        .where(InvoiceRecord.voucher_id.in_(ids))
     ).all()
     if not records:
         return 0
@@ -105,18 +112,23 @@ def release_records_for_vouchers(db: Session, voucher_ids: Iterable[int]) -> int
 
     matching.release_claims(db, [record.id for record in records])
 
-    for batch_id in released_per_batch:
-        batch = db.get(InvoiceBatch, batch_id)
-        if batch is None:
-            continue
-        # 这个批次里还剩几张是「已入账」的？（有凭证的那种才算）
-        remaining = db.scalar(
-            select(func.count(InvoiceRecord.id)).where(
-                InvoiceRecord.batch_id == batch.id,
-                InvoiceRecord.status == "COMMITTED",
-                InvoiceRecord.voucher_id.is_not(None),
-            )
-        ) or 0
+    batch_ids = list(released_per_batch)
+    remaining_by_batch = dict(db.execute(
+        select(InvoiceRecord.batch_id, func.count(InvoiceRecord.id))
+        .where(
+            InvoiceRecord.batch_id.in_(batch_ids),
+            InvoiceRecord.status == "COMMITTED",
+            InvoiceRecord.voucher_id.is_not(None),
+        )
+        .group_by(InvoiceRecord.batch_id)
+    ).all())
+    batches = db.scalars(
+        select(InvoiceBatch)
+        .where(InvoiceBatch.id.in_(batch_ids))
+        .order_by(InvoiceBatch.id)
+    ).all()
+    for batch in batches:
+        remaining = remaining_by_batch.get(batch.id, 0)
         batch.committed_count = remaining
         if not remaining and batch.status == "COMMITTED":
             batch.status = "PENDING"

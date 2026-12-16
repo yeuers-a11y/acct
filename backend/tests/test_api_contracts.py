@@ -328,6 +328,30 @@ def test_科目列表的本年发生额按账套的会计年度判定(client, au
         "2025 年的发生额没被算成「本年发生额」—— 判据用的是服务器日历年")
 
 
+def test_账套列表缓存键包含初始化来源(db, book, admin_user):
+    from sqlalchemy import select
+
+    from app.api.books import _book_rows, _books_payload
+    from app.ledger.cache import clear_all
+    from app.models import BookYear
+
+    clear_all()
+    try:
+        rows = _book_rows(db, admin_user.id)
+        first = _books_payload(db, rows)[0]
+        assert first["init"]["subjects_source"] == "CHART"
+
+        book_year = db.scalar(select(BookYear).where(
+            BookYear.book_id == book.id, BookYear.year == book.start_year))
+        book_year.init_subjects_source = "IMPORT"
+        db.flush()
+
+        second = _books_payload(db, _book_rows(db, admin_user.id))[0]
+        assert second["init"]["subjects_source"] == "IMPORT"
+    finally:
+        clear_all()
+
+
 # ---------------------------------------------------------------------------
 # 金额在 JSON 上的表示（审查 M-18 / D-14）
 #

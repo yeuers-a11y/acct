@@ -9,7 +9,10 @@
 """
 from __future__ import annotations
 
+import types
+
 import pytest
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 from app.core.db import get_db
@@ -38,3 +41,30 @@ def test_池超时回503并带Retry_After(exhausted_pool, caplog):
     # 请求号要留在响应的头里，用户报障时能对上服务端日志
     assert r.headers["x-request-id"]
     assert any("连接池超时" in rec.getMessage() for rec in caplog.records)
+
+
+@pytest.mark.parametrize("sqlstate", ["40001", "40P01", "55P03", "57014"])
+def test_数据库瞬时冲突回503并提示稍后重试(client, caplog, sqlstate):
+    orig = RuntimeError("deadlock detected; internal table voucher")
+    orig.sqlstate = sqlstate
+    orig.diag = types.SimpleNamespace(message_primary=str(orig))
+
+    def boom():
+        raise DBAPIError("SELECT 1", {}, orig)
+
+    app.dependency_overrides[get_db] = boom
+    try:
+        r = client.get("/api/books")
+    finally:
+        app.dependency_overrides.pop(get_db, None)
+
+    assert r.status_code == 503, r.text
+    assert r.headers["retry-after"] == "2"
+    assert r.headers["x-request-id"]
+    assert "稍后重试" in r.json()["detail"]
+    assert "deadlock" not in r.text
+    assert sqlstate not in r.text
+    assert any(
+        "数据库瞬时冲突" in rec.getMessage() and f"sqlstate={sqlstate}" in rec.getMessage()
+        for rec in caplog.records
+    )

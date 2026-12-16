@@ -574,3 +574,19 @@ def test_重开批次仍报得出几张被忽略(client, auth, configured, store
     assert listed.status_code == 200, listed.text
     assert next(b for b in listed.json() if b["id"] == batch_id)["ignored_count"] == 1, \
         "历史列表也要算得出已忽略张数"
+
+
+def test_合并后算页码失败不留下孤儿合并件(db, book, admin_user, store, monkeypatch):
+    """合并已成功、随后算页码或 flush 失败时，调用方还不知道路径，必须当场删掉。"""
+    def boom(*args, **kwargs):
+        raise RuntimeError("页码读取失败")
+
+    monkeypatch.setattr(service, "_page_sources", boom)
+    with pytest.raises(RuntimeError, match="页码读取失败"):
+        service.create_batch(db, book.id, admin_user, [
+            ("a.pdf", _pdf_bytes("inv_a.pdf")),
+            ("b.pdf", _pdf_bytes("inv_b.pdf")),
+        ])
+
+    assert db.scalar(select(InvoiceBatch.id).where(InvoiceBatch.book_id == book.id)) is None
+    assert not list(store.iterdir()), "合并件与源文件都应当清理干净"

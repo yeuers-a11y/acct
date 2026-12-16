@@ -18,12 +18,16 @@ import pathlib
 from decimal import Decimal
 
 import pytest
+import sqlalchemy
 from sqlalchemy import select
 
 from app.bankstatement import service
 from app.core.config import settings
 from app.models import Entry, Subject, Voucher
 from app.models.bankstatement import (
+    BankStatementRow,
+    BankStatementRowSubject,
+    BankStatementRule,
     DIRECTION_IN,
     DIRECTION_OUT,
     PLAN_MANUAL,
@@ -99,6 +103,43 @@ def test_一行流水可以拆到多个对方科目(statement, db, book, subject
         subjects["560202"].id, subjects["560204"].id}
 
 
+def test_多个对方科目只批量查一次科目(statement, db, book):
+    import sqlalchemy
+
+    row = _row(db, book, statement)
+    subject_ids = list(db.scalars(
+        select(Subject.id)
+        .where(Subject.book_id == book.id, Subject.is_leaf.is_(True))
+        .order_by(Subject.id)
+        .limit(5)
+    ).all())
+    assert len(subject_ids) == 5
+    total = Decimal(row["amount"])
+    each = (total / 5).quantize(Decimal("0.01"))
+    amounts = [each] * 4 + [total - each * 4]
+
+    seen: list[str] = []
+
+    def _watch(conn, cursor, statement_text, parameters, context, executemany):
+        if "FROM subject" in statement_text:
+            seen.append(statement_text)
+
+    engine = db.get_bind()
+    sqlalchemy.event.listen(engine, "before_cursor_execute", _watch)
+    try:
+        result = service.update_row(db, book.id, row["id"], {
+            "plan_subjects": [
+                {"subject_id": subject_id, "amount": str(amount)}
+                for subject_id, amount in zip(subject_ids, amounts)
+            ],
+        })
+    finally:
+        sqlalchemy.event.remove(engine, "before_cursor_execute", _watch)
+
+    assert len(result["plan_subjects"]) == 5
+    assert len(seen) == 1, seen
+
+
 def test_合计不等于流水金额要拒绝(statement, db, book, subjects):
     row = _row(db, book, statement)
     with pytest.raises(ValueError) as exc:
@@ -152,6 +193,42 @@ def test_同一个科目出现两次_合计不对照样要拒绝(statement, db, 
                 {"subject_id": subjects["560202"].id, "amount": "1.00"},
             ]})
     assert "不一致" in str(exc.value), f"提示没说出为什么不能改：{exc.value}"
+
+
+def test_重新解析保留对方科目人工摘要并批量重建(
+        statement, db, book, admin_user, subjects):
+    row = _row(db, book, statement)
+    first, second = _half(row["amount"])
+    service.update_row(db, book.id, row["id"], {
+        "plan_subjects": [
+            {"subject_id": subjects["560202"].id, "amount": first,
+             "summary": "第一段摘要"},
+            {"subject_id": subjects["560204"].id, "amount": second,
+             "summary": "第二段摘要"},
+        ],
+    })
+
+    seen: list[str] = []
+    bind = db.get_bind()
+
+    def capture(conn, cursor, sql, params, context, executemany):  # noqa: ANN001
+        if "INSERT INTO bank_statement_row_subject" in sql:
+            seen.append(sql)
+
+    sqlalchemy.event.listen(bind, "before_cursor_execute", capture)
+    try:
+        service.reparse_statement(db, book.id, statement["id"])
+    finally:
+        sqlalchemy.event.remove(bind, "before_cursor_execute", capture)
+
+    after = next(item for item in service.list_rows(
+        db, book.id, statement["id"]) if item["seq"] == row["seq"])
+    assert [item["summary_override"] for item in after["plan_subjects"]] == [
+        "第一段摘要", "第二段摘要"]
+    assert [item["subject_id"] for item in after["plan_subjects"]] == [
+        subjects["560202"].id, subjects["560204"].id]
+    assert len(seen) == 1, seen
+    assert "RETURNING" not in seen[0].upper()
 
 
 def test_重写对方科目时人工摘要各自跟回自己那一条(statement, db, book, subjects):
@@ -372,6 +449,57 @@ def test_已入账的行不能再指定对方科目(statement, db, book, admin_u
     after = next(r for r in service.list_rows(db, book.id, statement["id"])
                  if r["id"] == row["id"])
     assert [i["subject_id"] for i in after["plan_subjects"]] == [subjects["560202"].id]
+
+
+def test_规则重算整批替换对方科目而不是逐行刷库(
+        statement, db, book, subjects, cash):
+    rows = list(db.scalars(
+        select(BankStatementRow)
+        .where(BankStatementRow.statement_id == statement["id"])
+        .order_by(BankStatementRow.id)
+    ).all())
+    assert len(rows) >= 5
+    for row in rows:
+        row.plan_status = PLAN_RULE
+        db.add(BankStatementRowSubject(
+            row_id=row.id, subject_id=subjects["560202"].id,
+            amount=row.amount, source=PLAN_RULE, sort_no=1))
+        db.add(BankStatementRule(
+            book_id=book.id,
+            account_subject_code=cash.code,
+            match_field="SUMMARY",
+            keyword=row.summary,
+            subject_id=subjects["560204"].id,
+            priority=0,
+            active=True,
+            summary_template="",
+        ))
+    db.commit()
+
+    writes: list[str] = []
+    bind = db.get_bind()
+
+    def capture(_conn, _cursor, text, _params, _context, _many):
+        head = text.lstrip().split(None, 1)[0].upper()
+        if head in ("DELETE", "INSERT") \
+                and "bank_statement_row_subject" in text:
+            writes.append(head)
+
+    sqlalchemy.event.listen(bind, "before_cursor_execute", capture)
+    try:
+        service._replan_rules(db, book.id)
+    finally:
+        sqlalchemy.event.remove(bind, "before_cursor_execute", capture)
+
+    assert writes, "规则重算没有写入对方科目"
+    assert len(writes) <= 2, (
+        f"{len(rows)} 行规则重算拆成了 {len(writes)} 条写语句：{writes}")
+    children = list(db.scalars(
+        select(BankStatementRowSubject)
+        .where(BankStatementRowSubject.row_id.in_([row.id for row in rows]))
+    ).all())
+    assert len(children) == len(rows)
+    assert {item.subject_id for item in children} == {subjects["560204"].id}
 
 
 def test_规则重算不动已入账的行(statement, db, book, admin_user, subjects, cash):

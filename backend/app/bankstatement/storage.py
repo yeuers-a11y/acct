@@ -21,6 +21,7 @@ import uuid
 from pathlib import Path
 
 from app.core.config import settings
+from app.core.durable_files import replace_durable, sync_file
 
 #: 容器类型 → 落盘扩展名。认的是**文件头**（见 :mod:`app.bankstatement.formats`），
 #: 不是上传时的文件名 —— 那一批样例里有三份扩展名是假的。
@@ -61,6 +62,7 @@ def store(book_id: int, container: str, data: bytes) -> str:
     try:
         with os.fdopen(fd, "wb") as handle:
             handle.write(data)
+            sync_file(handle)
     except Exception:
         try:
             os.unlink(temp_name)
@@ -68,7 +70,7 @@ def store(book_id: int, container: str, data: bytes) -> str:
             pass
         raise
     final_name = f"{uuid.uuid4().hex}{suffix}"
-    os.replace(temp_name, directory / final_name)
+    replace_durable(temp_name, directory / final_name)
     return f"{int(book_id)}/{final_name}"
 
 
@@ -97,6 +99,7 @@ def store_shared(container: str, data: bytes) -> str:
     try:
         with os.fdopen(fd, "wb") as handle:
             handle.write(data)
+            sync_file(handle)
     except Exception:
         try:
             os.unlink(temp_name)
@@ -104,7 +107,7 @@ def store_shared(container: str, data: bytes) -> str:
             pass
         raise
     final_name = f"{uuid.uuid4().hex}{suffix}"
-    os.replace(temp_name, directory / final_name)
+    replace_durable(temp_name, directory / final_name)
     return f"shared/{final_name}"
 
 
@@ -121,8 +124,10 @@ def rename_to(book_id: int, relative: str, container: str) -> str:
     if target == source:
         return relative
     try:
-        os.replace(source, target)
+        replace_durable(source, target)
     except OSError:
+        if target.exists() and not source.exists():
+            return f"{int(book_id)}/{target.name}"
         return relative
     return f"{int(book_id)}/{target.name}"
 

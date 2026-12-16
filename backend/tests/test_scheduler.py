@@ -10,7 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy import delete, select
+from sqlalchemy import delete, event, select
 from starlette.requests import Request
 from starlette.responses import Response
 
@@ -219,6 +219,35 @@ def test_concurrent_first_ticks_discover_and_claim_only_once(scheduler_db, monke
     assert len(list(scheduler_db.scalars(select(ScheduledTaskRun)))) == 1
 
 
+def test_同步系统任务一次读取全部现有任务(scheduler_db, monkeypatch):
+    monkeypatch.setattr(service, "SYSTEM_TASKS", {
+        "test_one": {"schedule": {"type": "cron", "expression": "* * * * *"}},
+        "test_two": {"schedule": {"type": "cron", "expression": "5 * * * *"}},
+        "test_three": {"schedule": {"type": "cron", "expression": "9 * * * *"}},
+    })
+    statements: list[str] = []
+    bind = scheduler_db.get_bind()
+
+    @event.listens_for(bind, "before_cursor_execute")
+    def capture(conn, cursor, statement, params, context, executemany):  # noqa: ANN001
+        if "sys_scheduled_task" in statement:
+            statements.append(statement)
+
+    try:
+        service.sync_tasks(scheduler_db, service.utcnow())
+    finally:
+        event.remove(bind, "before_cursor_execute", capture)
+
+    task_reads = [
+        statement for statement in statements
+        if statement.lstrip().upper().startswith("SELECT")
+        and "FROM sys_scheduled_task" in statement
+    ]
+    assert len(task_reads) == 1, task_reads
+    assert "task_key IN" in task_reads[0]
+    assert len(scheduler_db.scalars(select(ScheduledTask)).all()) == 3
+
+
 def test_backup_switch_stops_expired_run_replay(scheduler_db):
     now = service.utcnow()
     key = "system:oss_backup"
@@ -384,6 +413,44 @@ def test_任务失败会发告警邮件(scheduler_db, monkeypatch):
     scheduler_db.expire_all()
     run = scheduler_db.get(ScheduledTaskRun, claim["run_id"])
     assert run.status == "FAILED"
+
+
+def test_租约已被接管后旧执行失败不误发告警(scheduler_db, monkeypatch):
+    发出的 = _拦下告警(monkeypatch)
+
+    def fail_run(name, **kwargs):
+        raise RuntimeError("旧执行失败")
+
+    monkeypatch.setattr(service, "_run_system", fail_run)
+    now = _建到期任务(scheduler_db, "system:stale_task", "stale_task")
+    stale = next(item for item in service.claim_due(now=now)
+                 if item["task_key"] == "system:stale_task")
+    replacement = next(item for item in service.claim_due(
+        now=now + timedelta(seconds=service.LEASE_SECONDS + 1))
+        if item["task_key"] == "system:stale_task")
+    monkeypatch.setattr(service, "_renew_lease", lambda claim: True)
+
+    service.execute_claim(stale)
+
+    assert 发出的 == []
+    scheduler_db.expire_all()
+    row = scheduler_db.get(ScheduledTask, "system:stale_task")
+    assert row.lease_token == replacement["token"]
+    assert scheduler_db.get(ScheduledTaskRun, stale["run_id"]).status == "RUNNING"
+
+
+def test_日志清理失败不影响已领取任务的提交(scheduler_db, monkeypatch):
+    monkeypatch.setattr(service, "prune_log_tables",
+                        lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("清理失败")))
+    now = _建到期任务(scheduler_db, "system:keep_claim", "keep_claim")
+
+    claim = next(item for item in service.claim_due(now=now)
+                 if item["task_key"] == "system:keep_claim")
+
+    scheduler_db.expire_all()
+    row = scheduler_db.get(ScheduledTask, "system:keep_claim")
+    assert row.current_run_id == claim["run_id"]
+    assert row.lease_token == claim["token"]
 
 
 def test_备份任务失败发的是备份告警(scheduler_db, monkeypatch):

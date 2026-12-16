@@ -58,7 +58,11 @@ def _fake_oss(monkeypatch, bucket: _FakeBucket) -> None:
         return "etag"
 
     monkeypatch.setattr(files_mod.oss_client, "put_file", _put)
-    monkeypatch.setattr(files_mod.oss_client, "get_bytes", lambda b, key: b.objects[key])
+
+    def _download(b, key, path):
+        Path(path).write_bytes(b.objects[key])
+
+    monkeypatch.setattr(files_mod.oss_client, "download_file", _download)
 
 
 @pytest.fixture
@@ -435,6 +439,33 @@ def test_restore_pool_writes_originals_back(db, book, 存储目录, monkeypatch)
     assert 写的 == 2 and 字节 == len(b"%PDF-1.4 one") + len(b"a,b")
     assert (存储目录 / "invoices" / "batch_1.pdf").read_bytes() == b"%PDF-1.4 one"
     assert (存储目录 / "statements" / str(book.id) / "a.csv").read_bytes() == b"a,b"
+
+
+def test_下载大对象按块流式落盘(tmp_path):
+    from app.backup import oss_client
+
+    chunks = [b"abc", b"defg", b""]
+
+    class _Result:
+        def __init__(self):
+            self.requested = []
+
+        def read(self, size):
+            self.requested.append(size)
+            return chunks.pop(0)
+
+    result = _Result()
+
+    class _Bucket:
+        def get_object(self, key):
+            assert key == "large.bin"
+            return result
+
+    target = tmp_path / "large.bin"
+    oss_client.download_file(_Bucket(), "large.bin", str(target))
+
+    assert target.read_bytes() == b"abcdefg"
+    assert result.requested == [oss_client.DOWNLOAD_CHUNK] * 3
 
 
 def test_restore_pool_writes_tax_declaration_originals_back(

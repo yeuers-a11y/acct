@@ -7,7 +7,7 @@ from typing import Optional
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile
 from fastapi.responses import JSONResponse, Response
-from sqlalchemy import any_, case, func, select
+from sqlalchemy import any_, case, delete, func, insert, select
 from sqlalchemy.orm import Session
 
 from app.accounting import periods as svc
@@ -26,7 +26,7 @@ from app.api.schemas import (BookEditIn, BookGroupAssignIn, BookGroupIn,
                            RetainedSubjectIn, UncloseIn, YearEndIn)
 from app.core import warnlog
 from app.core.config import settings
-from app.core.db import get_db
+from app.core.db import begin_repeatable_read, get_db
 from app.core.deps import (get_book_link, get_current_user, get_my_book, normalize_role,
                         require_admin, require_book_write)
 from app.core import shellmode
@@ -147,17 +147,22 @@ def _books_payload(db: Session,
             int(cnt or 0),
             max_sa.isoformat() if max_sa is not None else None,
             max_oa.isoformat() if max_oa is not None else None,
-            int(ss_cnt or 0),
-            int(os_cnt or 0),
+            tuple(source_sig or ()),
         )
-        for bid, cnt, max_sa, max_oa, ss_cnt, os_cnt in db.execute(
+        for bid, cnt, max_sa, max_oa, source_sig in db.execute(
             select(
                 BookYear.book_id,
                 func.count(BookYear.id),
                 func.max(BookYear.init_subjects_at),
                 func.max(BookYear.init_openings_at),
-                func.count(BookYear.init_subjects_source),
-                func.count(BookYear.init_openings_source),
+                func.array_agg(
+                    func.concat(
+                        BookYear.year, ":",
+                        func.coalesce(BookYear.init_subjects_source, ""), ":",
+                        func.coalesce(BookYear.init_openings_source, ""),
+                    ),
+                    order_by=BookYear.year,
+                ),
             )
             .where(BookYear.book_id == any_(bids))
             .group_by(BookYear.book_id)
@@ -174,7 +179,7 @@ def _books_payload(db: Session,
             int(b.data_version or 0),
             int(b.openings_version or 0),
             period_sigs.get(bid, (0, 0, 0, 0)),
-            by_sigs.get(bid, (0, None, None, 0, 0)),
+            by_sigs.get(bid, (0, None, None, ())),
         )
         cache_keys[bid] = ck
         hit = meta_cache.get(ck)
@@ -592,6 +597,7 @@ def set_book_group(payload: BookGroupAssignIn, user: SysUser = Depends(get_curre
 
 @router.get("/{book_id}")
 def get_book(book: Book = Depends(get_my_book), db: Session = Depends(get_db)):
+    begin_repeatable_read(db)
     return {
         "id": book.id, "company_name": book.company_name, "name": book.name,
         "aliases": book.aliases or "",
@@ -837,6 +843,7 @@ def list_periods(book: Book = Depends(get_my_book), db: Session = Depends(get_db
     from sqlalchemy import Integer
     from app.models import Voucher
 
+    begin_repeatable_read(db)
     bid = int(book.id)
     fp_row = db.execute(
         select(
@@ -1014,6 +1021,7 @@ def get_openings(book_id: int, year: int | None = None, period_id: int | None = 
     口径是**年度**，不是期间：切到 2026 年的哪个月，拿到的都是 2026 年度
     那一份数。``period_id`` 仍收（老调用方），但只用来定年度。
     """
+    begin_repeatable_read(db)
     first = _openings_period(db, book, year=year, period_id=period_id)
     bid = int(book.id)
     yr = int(first.year)
@@ -1086,6 +1094,7 @@ def export_openings(book_id: int, year: int | None = None, period_id: int | None
     """导出成可再导入的 Excel —— 既是备份，也是给下一个人填的模板。"""
     from app.printing import excel as xl
 
+    begin_repeatable_read(db)
     # 导的必须是屏幕上那**一年**：页面跟着顶栏的年度走，导出还停在启用年的话，
     # 备份下来的数字和眼前看到的对不上，出了错根本查不出是哪一份。
     first = _openings_period(db, book, year=year, period_id=period_id)
@@ -1288,10 +1297,6 @@ def set_openings(book_id: int, payload: OpeningListIn, year: int | None = None,
         PeriodOpening.period_id == first.id)).all()
     before = {str(o.subject_id): str(o.amount) for o in before_rows}
 
-    for row in before_rows:
-        db.delete(row)
-    db.flush()
-
     # 先在内存里过一遍校验并试算平衡，确认没问题再落库：
     # 期初一旦存歪，后面每个月的账都跟着歪，而且很难看出是哪一步错的。
     #
@@ -1354,9 +1359,20 @@ def set_openings(book_id: int, payload: OpeningListIn, year: int | None = None,
         raise HTTPException(
             400, f"期初试算不平：借方合计 {dr}，贷方合计 {cr}，差额 {dr - cr}")
 
-    for subject_id, amount in planned:
-        db.add(PeriodOpening(book_id=book.id, period_id=first.id,
-                             subject_id=subject_id, amount=amount))
+    # 校验通过之后才动旧快照。整批替换用 Core 一次删除、一次 inline INSERT：
+    # 期初行不需要回传主键，不应为大清单逐行经过 ORM 并支付 RETURNING。
+    db.execute(
+        delete(PeriodOpening)
+        .where(PeriodOpening.period_id == first.id)
+        .execution_options(synchronize_session="evaluate")
+    )
+    opening_values = [
+        {"book_id": book.id, "period_id": first.id,
+         "subject_id": subject_id, "amount": amount}
+        for subject_id, amount in planned
+    ]
+    if opening_values:
+        db.execute(insert(PeriodOpening).inline(), opening_values)
 
     # P3-10：期初写入过去完全不留痕。期初是账面数字的起点，
     # 一旦存歪，之后每个月、每张账簿、每份报表都会跟着歪，而且极难回溯

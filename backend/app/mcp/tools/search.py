@@ -1137,7 +1137,15 @@ def _search_bank_global(
 
         ord_rows = db.execute(
             select(
-                BankStatementRow,
+                BankStatementRow.book_id,
+                BankStatementRow.tx_date,
+                BankStatementRow.direction,
+                BankStatementRow.amount,
+                BankStatementRow.counterparty_name,
+                BankStatementRow.summary,
+                BankStatementRow.purpose,
+                BankStatementRow.status,
+                BankStatementRow.matched_voucher_id,
                 BankStatement.account_subject_id,
                 BankStatement.bank_name,
                 BankStatement.account_no,
@@ -1149,23 +1157,37 @@ def _search_bank_global(
             .limit(limit)
         ).all()
         if ord_rows:
-            total_bank += int(ord_rows[0][4] or 0)
-            for row, subj_id, bname, ano, _t in ord_rows:
-                b = book_map.get(row.book_id)
+            total_bank += int(ord_rows[0][-1] or 0)
+            for (
+                book_id,
+                tx_date,
+                direction,
+                amount,
+                counterparty_name,
+                summary,
+                purpose,
+                status,
+                matched_voucher_id,
+                subj_id,
+                bname,
+                ano,
+                _total,
+            ) in ord_rows:
+                b = book_map.get(book_id)
                 hits.append({
-                    "source_id": f"account:{row.book_id}:{subj_id}",
+                    "source_id": f"account:{book_id}:{subj_id}",
                     "source_kind": "ACCOUNT",
                     "source_name": " ".join(x for x in (bname, ano) if x).strip(),
-                    "book_id": row.book_id,
+                    "book_id": book_id,
                     "book_name": b.name if b else "",
                     "card_id": None,
-                    "tx_date": iso(row.tx_date),
-                    "direction": row.direction or "UNKNOWN",
-                    "amount": money_str(row.amount) if row.amount is not None else None,
-                    "counterparty_name": row.counterparty_name or "",
-                    "summary": (row.summary or row.purpose or "").strip(),
-                    "status": row.status or "",
-                    "matched_voucher_id": row.matched_voucher_id,
+                    "tx_date": iso(tx_date),
+                    "direction": direction or "UNKNOWN",
+                    "amount": money_str(amount) if amount is not None else None,
+                    "counterparty_name": counterparty_name or "",
+                    "summary": (summary or purpose or "").strip(),
+                    "status": status or "",
+                    "matched_voucher_id": matched_voucher_id,
                 })
 
     # 3) 共享卡银行流水检索（严格按本次扫描的 book_ids 收窄，绝不越界返回范围外/归档/无权账套的流水行）
@@ -1215,29 +1237,49 @@ def _search_bank_global(
             sc_conds.append(sc_text)
 
         sc_rows = db.execute(
-            select(SharedCardRow, SharedCardStmt.card_id, func.count().over().label("_total"))
+            select(
+                SharedCardRow.book_id,
+                SharedCardRow.tx_date,
+                SharedCardRow.direction,
+                SharedCardRow.amount,
+                SharedCardRow.cp_name,
+                SharedCardRow.summary,
+                SharedCardRow.purpose,
+                SharedCardStmt.card_id,
+                func.count().over().label("_total"),
+            )
             .join(SharedCardStmt, SharedCardStmt.id == SharedCardRow.stmt_id)
             .where(*sc_conds)
             .order_by(SharedCardRow.tx_date.desc().nullslast(), SharedCardRow.id.desc())
             .limit(limit)
         ).all()
         if sc_rows:
-            total_bank += int(sc_rows[0][2] or 0)
-            for row, card_id, _t in sc_rows:
+            total_bank += int(sc_rows[0][-1] or 0)
+            for (
+                book_id,
+                tx_date,
+                direction,
+                amount,
+                cp_name,
+                summary,
+                purpose,
+                card_id,
+                _total,
+            ) in sc_rows:
                 card = visible_card_map.get(int(card_id), {})
-                b = book_map.get(row.book_id)
+                b = book_map.get(book_id)
                 hits.append({
                     "source_id": f"shared_card:{card_id}",
                     "source_kind": "SHARED_CARD",
                     "source_name": card.get("name") or card.get("bank_name") or f"共享卡#{card_id}",
-                    "book_id": row.book_id,
+                    "book_id": book_id,
                     "book_name": b.name if b else "",
                     "card_id": int(card_id),
-                    "tx_date": iso(row.tx_date),
-                    "direction": row.direction or "UNKNOWN",
-                    "amount": money_str(row.amount) if row.amount is not None else None,
-                    "counterparty_name": row.cp_name or "",
-                    "summary": (row.summary or row.purpose or "").strip(),
+                    "tx_date": iso(tx_date),
+                    "direction": direction or "UNKNOWN",
+                    "amount": money_str(amount) if amount is not None else None,
+                    "counterparty_name": cp_name or "",
+                    "summary": (summary or purpose or "").strip(),
                     "status": "",
                     "matched_voucher_id": None,
                 })
@@ -1350,7 +1392,17 @@ def _search_invoices_global(
     # 一次 LEFT JOIN 拿齐关联凭证（凭证号/日期/期间）与批次原件路径，避免 N+1。
     paired = db.execute(
         select(
-            InvoiceRecord,
+            InvoiceRecord.id,
+            InvoiceRecord.book_id,
+            InvoiceRecord.batch_id,
+            InvoiceRecord.page_index,
+            InvoiceRecord.invoice_no,
+            InvoiceRecord.issue_date,
+            InvoiceRecord.invoice_type,
+            InvoiceRecord.status,
+            InvoiceRecord.payload["meta"],
+            InvoiceRecord.payload["lines"],
+            InvoiceRecord.payload["page_span"],
             v_join.id,
             v_join.voucher_no,
             v_join.voucher_date,
@@ -1374,15 +1426,33 @@ def _search_invoices_global(
     ).all()
     if not paired:
         return 0, []
-    total = int(paired[0][7] or 0)
+    total = int(paired[0][-1] or 0)
 
     pdf_cache: dict[int, Optional[tuple[str, int]]] = {}
     resolved_link_base: Optional[str] = None
     items: list[dict[str, Any]] = []
-    for r, v_id, v_no, v_date, p_year, p_month, batch_file_path, _t in paired:
-        payload = r.payload if isinstance(r.payload, dict) else {}
-        meta = payload.get("meta") if isinstance(payload.get("meta"), dict) else {}
-        lines = payload.get("lines") if isinstance(payload.get("lines"), list) else []
+    for (
+        record_id,
+        record_book_id,
+        record_batch_id,
+        record_page_index,
+        record_invoice_no,
+        record_issue_date,
+        record_invoice_type,
+        record_status,
+        payload_meta,
+        payload_lines,
+        payload_page_span,
+        v_id,
+        v_no,
+        v_date,
+        p_year,
+        p_month,
+        batch_file_path,
+        _t,
+    ) in paired:
+        meta = payload_meta if isinstance(payload_meta, dict) else {}
+        lines = payload_lines if isinstance(payload_lines, list) else []
         item_names: list[str] = []
         for ln in lines:
             if isinstance(ln, dict):
@@ -1392,7 +1462,7 @@ def _search_invoices_global(
         item_preview = item_names[0] if item_names else ""
 
         has_voucher = v_id is not None
-        eff_status = invoice_effective_status(r.status or "", v_id)
+        eff_status = invoice_effective_status(record_status or "", v_id)
         recording_status = (
             "已记账"
             if has_voucher
@@ -1406,20 +1476,20 @@ def _search_invoices_global(
             period_code = ""
 
         try:
-            page_span = max(1, int(payload.get("page_span") or 1))
+            page_span = max(1, int(payload_page_span or 1))
         except (TypeError, ValueError):
             page_span = 1
 
         image_urls: list[str] = []
         if batch_file_path:
-            if r.batch_id not in pdf_cache:
-                pdf_cache[r.batch_id] = print_pages.batch_pdf_info(batch_file_path)
-            pdf_info = pdf_cache[r.batch_id]
+            if record_batch_id not in pdf_cache:
+                pdf_cache[record_batch_id] = print_pages.batch_pdf_info(batch_file_path)
+            pdf_info = pdf_cache[record_batch_id]
             if pdf_info is not None:
                 digest, total_pages = pdf_info
-                start_page = max(0, int(r.page_index or 0))
+                start_page = max(0, int(record_page_index or 0))
                 for page_idx in range(start_page, min(start_page + page_span, total_pages)):
-                    raw_url = print_pages.page_url(r.batch_id, page_idx, digest)
+                    raw_url = print_pages.page_url(record_batch_id, page_idx, digest)
                     if raw_url.startswith("/"):
                         if resolved_link_base is None:
                             resolved_link_base = artifact_link_base(ctx)
@@ -1431,15 +1501,15 @@ def _search_invoices_global(
 
         buyer_name = str(meta.get("buyer_name") or "").strip()
         seller_name = str(meta.get("seller_name") or "").strip()
-        cp = invoice_counterparty(meta, r.invoice_type) or seller_name or buyer_name
-        b = book_map.get(r.book_id)
+        cp = invoice_counterparty(meta, record_invoice_type) or seller_name or buyer_name
+        b = book_map.get(record_book_id)
         items.append({
-            "invoice_id": r.id,
-            "book_id": r.book_id,
+            "invoice_id": record_id,
+            "book_id": record_book_id,
             "book_name": b.name if b else "",
-            "invoice_no": r.invoice_no or str(meta.get("invoice_no") or "").strip(),
-            "issue_date": iso(r.issue_date) or str(meta.get("issue_date") or "").strip(),
-            "invoice_type": r.invoice_type or "UNKNOWN",
+            "invoice_no": record_invoice_no or str(meta.get("invoice_no") or "").strip(),
+            "issue_date": iso(record_issue_date) or str(meta.get("issue_date") or "").strip(),
+            "invoice_type": record_invoice_type or "UNKNOWN",
             "status": eff_status,
             "recorded": has_voucher,
             "recording_status": recording_status,

@@ -38,7 +38,7 @@ from __future__ import annotations
 
 from decimal import Decimal
 from datetime import date, timedelta
-from typing import Any, Optional
+from typing import Any, NamedTuple, Optional
 
 from sqlalchemy import and_, any_, or_, select
 from sqlalchemy.orm import Session
@@ -53,6 +53,76 @@ NEAR_PERIOD_DAYS = 30
 
 #: 凭证状态：已记账与未记账的凭证都算数（用户往往先录凭证再对账）。
 VOUCHER_STATUSES = ("POSTED", "UNPOSTED")
+
+
+class _EntryRow(NamedTuple):
+    id: int
+    voucher_id: int
+    subject_id: int
+    amount: Decimal
+    direction: str
+    line_no: int
+    summary: str | None
+
+
+class _VoucherRow(NamedTuple):
+    id: int
+    voucher_no: str | None
+    voucher_date: date
+    status: str
+
+
+class _StatementRow(NamedTuple):
+    id: int
+    statement_id: int
+    seq: int
+    tx_date: date | None
+    direction: str
+    amount: Decimal | None
+    summary: str | None
+    counterparty_name: str | None
+    status: str
+    matched_voucher_id: int | None
+    matched_invoice_record_id: int | None
+    rejected_voucher_ids: list[int]
+    review_voucher_id: int | None
+
+
+_ENTRY_COLUMNS = (
+    Entry.id,
+    Entry.voucher_id,
+    Entry.subject_id,
+    Entry.amount,
+    Entry.direction,
+    Entry.line_no,
+    Entry.summary,
+)
+_VOUCHER_COLUMNS = (
+    Voucher.id,
+    Voucher.voucher_no,
+    Voucher.voucher_date,
+    Voucher.status,
+)
+_STATEMENT_ROW_COLUMNS = (
+    BankStatementRow.id,
+    BankStatementRow.statement_id,
+    BankStatementRow.seq,
+    BankStatementRow.tx_date,
+    BankStatementRow.direction,
+    BankStatementRow.amount,
+    BankStatementRow.summary,
+    BankStatementRow.counterparty_name,
+    BankStatementRow.status,
+    BankStatementRow.matched_voucher_id,
+    BankStatementRow.matched_invoice_record_id,
+    BankStatementRow.rejected_voucher_ids,
+    BankStatementRow.review_voucher_id,
+)
+
+
+def _pair_from_row(row: Any) -> tuple[_EntryRow, _VoucherRow]:
+    split = len(_ENTRY_COLUMNS)
+    return _EntryRow(*row[:split]), _VoucherRow(*row[split:split + len(_VOUCHER_COLUMNS)])
 
 
 def _amount_key(value: Any) -> str:
@@ -74,15 +144,17 @@ def _cash_direction(row_direction: str) -> Optional[str]:
     return allocate.cash_direction(row_direction)
 
 
-def _rows_of(db: Session, statement_id: int) -> list[BankStatementRow]:
-    return list(db.scalars(
-        select(BankStatementRow)
+def _rows_of(db: Session, statement_id: int) -> list[_StatementRow]:
+    rows = db.execute(
+        select(*_STATEMENT_ROW_COLUMNS)
         .where(BankStatementRow.statement_id == statement_id)
-        .order_by(BankStatementRow.seq)).all())
+        .order_by(BankStatementRow.seq)
+    )
+    return [_StatementRow(*row) for row in rows]
 
 
 def _entries_on_account(db: Session, book_id: int, account_code: str,
-                        lo: date, hi: date) -> list[tuple[Entry, Voucher]]:
+                        lo: date, hi: date) -> list[tuple[_EntryRow, _VoucherRow]]:
     """某个现金科目上、凭证日期落在 [lo, hi] 里的分录（连同凭证）。
 
     **按科目编码取，不按 id。** 科目表每个年度各有一份（2026 的 1002 与
@@ -93,8 +165,8 @@ def _entries_on_account(db: Session, book_id: int, account_code: str,
     """
     if not account_code:
         return []
-    return list(db.execute(
-        select(Entry, Voucher)
+    rows = db.execute(
+        select(*_ENTRY_COLUMNS, *_VOUCHER_COLUMNS)
         .join(Voucher, Voucher.id == Entry.voucher_id)
         .join(Subject, Subject.id == Entry.subject_id)
         .where(
@@ -105,7 +177,8 @@ def _entries_on_account(db: Session, book_id: int, account_code: str,
             Voucher.voucher_date <= hi,
             Voucher.status.in_(VOUCHER_STATUSES),
         )
-    ).all())
+    )
+    return [_pair_from_row(row) for row in rows]
 
 
 def _internal_transfer_vouchers(db: Session, voucher_ids: set[int]) -> set[int]:
@@ -134,7 +207,7 @@ def _internal_transfer_vouchers(db: Session, voucher_ids: set[int]) -> set[int]:
     rows = db.execute(
         select(Entry.voucher_id, Subject.code)
         .join(Subject, Subject.id == Entry.subject_id)
-        .where(Entry.voucher_id.in_(voucher_ids))
+        .where(Entry.voucher_id == any_(sorted(voucher_ids)))
     ).all()
     cash_by_voucher: dict[int, set[int]] = {}
     for voucher_id, code in rows:
@@ -144,8 +217,73 @@ def _internal_transfer_vouchers(db: Session, voucher_ids: set[int]) -> set[int]:
             if len(codes_set) >= 2}
 
 
-def _clues(rows: list[BankStatementRow], entry: Entry,
-           voucher_date: date) -> list[dict[str, Any]]:
+class _ClueIndex:
+    """流水线索的只读索引，避免每条存疑分录都重扫并重算整份流水。"""
+
+    def __init__(self, rows: list[_StatementRow]) -> None:
+        self._by_key: dict[
+            tuple[str, str | None], list[tuple[int, _StatementRow]]
+        ] = {}
+        self._by_date: dict[date, list[tuple[int, _StatementRow, str]]] = {}
+        for position, row in enumerate(rows):
+            if row.tx_date is None:
+                continue
+            key = (_amount_key(row.amount), _cash_direction(row.direction))
+            self._by_key.setdefault(key, []).append((position, row))
+            self._by_date.setdefault(row.tx_date, []).append(
+                (position, row, key[0])
+            )
+
+    @staticmethod
+    def _clue(kind: str, best: _StatementRow) -> dict[str, Any]:
+        return {
+            "kind": kind,
+            "seq": best.seq,
+            "tx_date": best.tx_date.isoformat(),
+            "amount": str(best.amount),
+            "direction": best.direction,
+            "days_diff": 0,
+            "summary": best.summary or "",
+            "counterparty_name": best.counterparty_name or "",
+        }
+
+    def clues(self, entry: Entry | _EntryRow,
+              voucher_date: date) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        amount_key = _amount_key(entry.amount)
+        same_amount = self._by_key.get((amount_key, entry.direction))
+        if same_amount:
+            position, best = min(
+                same_amount,
+                key=lambda item: (
+                    abs((item[1].tx_date - voucher_date).days), item[0]
+                ),
+            )
+            clue = self._clue("AMOUNT", best)
+            clue["days_diff"] = abs((best.tx_date - voucher_date).days)
+            out.append(clue)
+
+        near: list[tuple[int, _StatementRow]] = []
+        for offset in range(-3, 4):
+            day = voucher_date + timedelta(days=offset)
+            for position, row, row_amount_key in self._by_date.get(day, ()):
+                if row_amount_key != amount_key:
+                    near.append((position, row))
+        if near:
+            _position, best = min(
+                near,
+                key=lambda item: (
+                    abs((item[1].tx_date - voucher_date).days), item[0]
+                ),
+            )
+            clue = self._clue("DATE", best)
+            clue["days_diff"] = abs((best.tx_date - voucher_date).days)
+            out.append(clue)
+        return out
+
+
+def _clues(rows: list[_StatementRow], entry: Entry | _EntryRow,
+           voucher_date: date, *, index: _ClueIndex | None = None) -> list[dict[str, Any]]:
     """给这条存疑分录找**线索** —— 它最可能错在哪。
 
     **只进 API，不上界面**（2026-10-28 用户定的口径：页面上只说
@@ -157,43 +295,7 @@ def _clues(rows: list[BankStatementRow], entry: Entry,
     * ``AMOUNT`` —— **金额对得上、日期对不上**（最常见：记账晚了）；
     * ``DATE`` —— **日期附近有流水、金额对不上**（金额记错了）。
     """
-    out: list[dict[str, Any]] = []
-    key = (_amount_key(entry.amount), entry.direction)
-    same_amount = [r for r in rows
-                   if r.tx_date is not None
-                   and _amount_key(r.amount) == key[0]
-                   and _cash_direction(r.direction) == key[1]]
-    if same_amount:
-        best = min(same_amount,
-                   key=lambda r: abs((r.tx_date - voucher_date).days))
-        out.append({
-            "kind": "AMOUNT",
-            "seq": best.seq,
-            "tx_date": best.tx_date.isoformat(),
-            "amount": str(best.amount),
-            "direction": best.direction,
-            "days_diff": abs((best.tx_date - voucher_date).days),
-            "summary": best.summary or "",
-            "counterparty_name": best.counterparty_name or "",
-        })
-    # 同日期附近、**金额不同**的流水 —— 说了「这天有一笔，但不是这笔」。
-    near = [r for r in rows
-            if r.tx_date is not None
-            and _amount_key(r.amount) != key[0]
-            and abs((r.tx_date - voucher_date).days) <= 3]
-    if near:
-        best = min(near, key=lambda r: abs((r.tx_date - voucher_date).days))
-        out.append({
-            "kind": "DATE",
-            "seq": best.seq,
-            "tx_date": best.tx_date.isoformat(),
-            "amount": str(best.amount),
-            "direction": best.direction,
-            "days_diff": abs((best.tx_date - voucher_date).days),
-            "summary": best.summary or "",
-            "counterparty_name": best.counterparty_name or "",
-        })
-    return out
+    return (index or _ClueIndex(rows)).clues(entry, voucher_date)
 
 
 def _reason() -> str:
@@ -222,11 +324,11 @@ def _one_statement(
     book_id: int,
     statement: BankStatement,
     *,
-    rows: list[BankStatementRow] | None = None,
+    rows: list[_StatementRow] | None = None,
     account: Subject | None = None,
     has_preloaded_account: bool = False,
     preloaded_invoice_claims: dict[int, int] | None = None,
-    code_entries: list[tuple[Entry, Voucher]] | None = None,
+    code_entries: list[tuple[_EntryRow, _VoucherRow]] | None = None,
     internal_ids_map: set[int] | None = None,
 ) -> dict[str, Any]:
     """一份对账单 → 它那个账户上的存疑凭证。"""
@@ -312,7 +414,7 @@ def _one_statement(
             statement.period_start, statement.period_end)]
 
     matched_entry_ids = {pair.entry_id for pair in allocation.pairs.values()}
-    candidates: list[tuple[Entry, Voucher]] = []
+    candidates: list[tuple[_EntryRow, _VoucherRow]] = []
     matched = 0
     for entry, voucher in entries:
         if entry.id in matched_entry_ids:
@@ -346,9 +448,10 @@ def _one_statement(
         near_uncounted += 1
 
     vouchers: list[dict[str, Any]] = []
+    clue_index = _ClueIndex(rows)
     for entry, voucher in sorted(real, key=lambda p: (p[1].voucher_date,
                                                        p[1].voucher_no)):
-        clues = _clues(rows, entry, voucher.voucher_date)
+        clues = _clues(rows, entry, voucher.voucher_date, index=clue_index)
         vouchers.append({
             "voucher_id": voucher.id,
             "voucher_no": voucher.voucher_no,
@@ -403,12 +506,14 @@ def suspicious_vouchers(db: Session, book_id: int) -> dict[str, Any]:
         }
 
     stmt_ids = [int(st.id) for st in statements]
-    all_rows = list(db.scalars(
-        select(BankStatementRow)
+    all_rows = [
+        _StatementRow(*row) for row in db.execute(
+            select(*_STATEMENT_ROW_COLUMNS)
         .where(BankStatementRow.statement_id == any_(stmt_ids))
         .order_by(BankStatementRow.statement_id, BankStatementRow.seq)
-    ).all())
-    rows_by_stmt: dict[int, list[BankStatementRow]] = {sid: [] for sid in stmt_ids}
+        )
+    ]
+    rows_by_stmt: dict[int, list[_StatementRow]] = {sid: [] for sid in stmt_ids}
     for row in all_rows:
         rows_by_stmt.setdefault(int(row.statement_id), []).append(row)
 
@@ -450,7 +555,7 @@ def suspicious_vouchers(db: Session, book_id: int) -> dict[str, Any]:
             elif row.matched_voucher_id:
                 all_claim_vids.add(int(row.matched_voucher_id))
 
-    entries_by_code: dict[str, list[tuple[Entry, Voucher]]] = {}
+    entries_by_code: dict[str, list[tuple[_EntryRow, _VoucherRow]]] = {}
     if account_codes:
         date_filters = []
         if min_date is not None and max_date is not None:
@@ -459,7 +564,7 @@ def suspicious_vouchers(db: Session, book_id: int) -> dict[str, Any]:
             date_filters.append(Entry.voucher_id == any_(sorted(all_claim_vids)))
         if date_filters:
             stmt = (
-                select(Entry, Voucher, Subject.code)
+                select(*_ENTRY_COLUMNS, *_VOUCHER_COLUMNS, Subject.code)
                 .join(Voucher, Voucher.id == Entry.voucher_id)
                 .join(Subject, Subject.id == Entry.subject_id)
                 .where(
@@ -470,15 +575,24 @@ def suspicious_vouchers(db: Session, book_id: int) -> dict[str, Any]:
                     or_(*date_filters),
                 )
             )
-            for entry, voucher, scode in db.execute(stmt).all():
+            for row in db.execute(stmt):
+                entry, voucher = _pair_from_row(row)
+                scode = row[len(_ENTRY_COLUMNS) + len(_VOUCHER_COLUMNS)]
                 entries_by_code.setdefault(scode, []).append((entry, voucher))
 
     # 预先跑完各对账单的配对，汇总全部未匹配候选凭证后只查 1 次 _internal_transfer_vouchers。
-    pre_results: list[tuple[BankStatement, list[BankStatementRow], Subject | None, dict[str, Any]]] = []
     all_cand_vids: set[int] = set()
     # 先只计算不依赖 internal_ids 的第一遍；为了零 SQL 复用同一组 code_entries，
     # 若先把全部 statement 的 candidates 汇总，再统一判一次内部转账，最后填回即可。
-    st_prepared: list[tuple[BankStatement, list[BankStatementRow], Subject | None, list[tuple[Entry, Voucher]], set[int], list[tuple[Entry, Voucher]], int, int]] = []
+    st_prepared: list[tuple[
+        BankStatement,
+        list[_StatementRow],
+        Subject | None,
+        list[tuple[_EntryRow, _VoucherRow]],
+        list[tuple[_EntryRow, _VoucherRow]],
+        int,
+        int,
+    ]] = []
     groups_map: dict[int, dict[str, Any]] = {}
     for st in statements:
         s_rows = rows_by_stmt.get(int(st.id), [])
@@ -539,7 +653,7 @@ def suspicious_vouchers(db: Session, book_id: int) -> dict[str, Any]:
             (e, v) for e, v in code_ents
             if st.period_start <= v.voucher_date <= st.period_end
         ] if acc is not None else []
-        candidates: list[tuple[Entry, Voucher]] = []
+        candidates: list[tuple[_EntryRow, _VoucherRow]] = []
         matched = 0
         for entry, voucher in entries:
             if entry.id in matched_entry_ids:
@@ -566,8 +680,9 @@ def suspicious_vouchers(db: Session, book_id: int) -> dict[str, Any]:
         internal = [pair for pair in candidates if pair[1].id in all_internal_ids]
         real = [pair for pair in candidates if pair[1].id not in all_internal_ids]
         vouchers: list[dict[str, Any]] = []
+        clue_index = _ClueIndex(s_rows)
         for entry, voucher in sorted(real, key=lambda p: (p[1].voucher_date, p[1].voucher_no)):
-            clues = _clues(s_rows, entry, voucher.voucher_date)
+            clues = _clues(s_rows, entry, voucher.voucher_date, index=clue_index)
             vouchers.append({
                 "voucher_id": voucher.id,
                 "voucher_no": voucher.voucher_no,
@@ -600,7 +715,6 @@ def suspicious_vouchers(db: Session, book_id: int) -> dict[str, Any]:
             "vouchers": vouchers,
         }
 
-    del pre_results
     groups = [groups_map[int(st.id)] for st in statements]
     return {
         "groups": groups,

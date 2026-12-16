@@ -16,12 +16,13 @@
 from __future__ import annotations
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import event, select
 
 from app.accounting.periods import (PROFIT_SOURCE_AUTO, PROFIT_SOURCE_MISSING,
                                     PROFIT_SOURCE_SETTING, carry_forward_profit,
                                     carry_forward_subjects, resolve_profit_subject,
                                     set_profit_subject_setting)
+from app.core.db import engine
 from app.models import Entry, Period, Subject, Voucher
 
 
@@ -61,6 +62,31 @@ def test_没设定时按候选编码自动识别(db, book, subjects):
     assert subject is not None
     assert subject.code == "3103"
     assert source == PROFIT_SOURCE_AUTO
+
+
+def test_候选编码合并查询且保持优先级(db, book, subjects):
+    """多个候选编码只查一次，命中顺序仍按候选列表而非数据库顺序。"""
+    from app.accounting.periods import _subject_by_any_code
+
+    legacy = _add_subject(db, book, "4103", "旧本年利润", "EQUITY")
+    statements: list[str] = []
+
+    @event.listens_for(engine, "before_cursor_execute")
+    def _record_subject_selects(conn, cursor, statement, params, context, executemany):  # noqa: ANN001
+        if "from subject" in statement.lower():
+            statements.append(statement)
+
+    try:
+        fallback = _subject_by_any_code(
+            db, book.id, book.start_year, ("9999", "4103"))
+        preferred = _subject_by_any_code(
+            db, book.id, book.start_year, ("4103", "3103"))
+    finally:
+        event.remove(engine, "before_cursor_execute", _record_subject_selects)
+
+    assert fallback is not None and fallback.id == legacy.id
+    assert preferred is not None and preferred.id == legacy.id
+    assert len(statements) == 2, statements
 
 
 def test_手工设定优先于自动识别(db, book):

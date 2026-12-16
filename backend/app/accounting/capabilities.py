@@ -26,7 +26,7 @@ from typing import Any, Optional
 from fastapi import HTTPException
 from sqlalchemy import or_, select
 
-from app.core.deps import WRITE_ROLES, get_my_book, require_book_write
+from app.core.deps import WRITE_ROLES, get_my_book, require_write
 from app.models.book import Book
 
 __all__ = [
@@ -34,7 +34,7 @@ __all__ = [
     "upload_read", "ledger_read", "detail_ledger_read", "period_list",
     "statement_parse", "statement_read", "statement_delete",
     "statement_delete_path",
-    "subject_read", "entry_match", "export_xlsx",
+    "subject_read", "subject_read_codes", "entry_match", "export_xlsx",
     "iso_day", "window_days",
 ]
 
@@ -71,6 +71,38 @@ def _book(db, user, book_id: int) -> Book:
     return book
 
 
+def _books(db, user, book_ids) -> dict[int, Book]:
+    """一次查询预载多本账的授权，并复用 :func:`_book` 的会话缓存。
+
+    只返回存在且已授权的账套；调用方需要逐账套错误详情时，仍可随后调用
+    :func:`_book`，命中缓存的账套不会再次查询。
+    """
+    from app.models.system import UserBook
+
+    ids = sorted({int(book_id) for book_id in book_ids})
+    found: dict[int, Book] = {}
+    missing: list[int] = []
+    for book_id in ids:
+        key = (id(db), int(user.id), book_id)
+        hit = _BOOK_CACHE.get(key)
+        if hit is not None and hit[0]() is db:
+            found[book_id] = hit[1]
+        else:
+            missing.append(book_id)
+    if missing:
+        rows = db.scalars(
+            select(Book)
+            .join(UserBook, UserBook.book_id == Book.id)
+            .where(UserBook.user_id == user.id, Book.id.in_(missing))
+        ).all()
+        for book in rows:
+            book_id = int(book.id)
+            found[book_id] = book
+            _remember_book(
+                db, (id(db), int(user.id), book_id), book)
+    return found
+
+
 #: **单次请求内**的「授权 + 账套行」缓存。键里的 ``id(db)`` 配上值里会话的
 #: **弱引用**。
 #:
@@ -85,6 +117,8 @@ def _book(db, user, book_id: int) -> Book:
 #: 可能被别的对象复用 —— 此时这条缓存本来就该作废。
 _BOOK_CACHE: dict[tuple[int, int, int], tuple["weakref.ref[Any]", Book]] = {}
 _BOOK_CACHE_LOCK = threading.Lock()
+_WRITE_LINK_CACHE: dict[tuple[int, int, int], tuple["weakref.ref[Any]", Any]] = {}
+_WRITE_LINK_CACHE_LOCK = threading.Lock()
 
 
 def _remember_book(db, key, book: Book) -> None:
@@ -101,9 +135,36 @@ def _remember_book(db, key, book: Book) -> None:
                 _BOOK_CACHE.pop(stale, None)
 
 
+def _write_link(db, user, book_id: int):
+    """同会话复用成功查到的授权行；角色结论仍由 ``require_write`` 现算。"""
+    from app.models.system import UserBook
+
+    key = (id(db), int(user.id), int(book_id))
+    with _WRITE_LINK_CACHE_LOCK:
+        hit = _WRITE_LINK_CACHE.get(key)
+        if hit is not None and hit[0]() is db:
+            return hit[1]
+    link = db.scalar(select(UserBook).where(
+        UserBook.user_id == user.id, UserBook.book_id == book_id))
+    if link is None:
+        raise HTTPException(403, "没有该账套的访问权限")
+    with _WRITE_LINK_CACHE_LOCK:
+        _WRITE_LINK_CACHE[key] = (weakref.ref(db), link)
+        if len(_WRITE_LINK_CACHE) > 512:
+            for stale in [k for k, (ref, _link) in _WRITE_LINK_CACHE.items()
+                          if ref() is None]:
+                _WRITE_LINK_CACHE.pop(stale, None)
+        if len(_WRITE_LINK_CACHE) > 512:
+            for stale in list(_WRITE_LINK_CACHE)[:len(_WRITE_LINK_CACHE) - 256]:
+                _WRITE_LINK_CACHE.pop(stale, None)
+    return link
+
+
 def _book_write(db, user, book_id: int):
     """取一本账并校验写权限。"""
-    return require_book_write(book_id, db, user)
+    link = _write_link(db, user, book_id)
+    require_write(None, user, link)  # type: ignore[arg-type]
+    return link
 
 
 # --------------------------------------------------------------------------
@@ -319,12 +380,31 @@ def period_list(db, user, book_id: int) -> list[dict]:
     from app.models.book import Period
 
     book = _book(db, user, book_id)
-    rows = db.scalars(select(Period).where(
-        Period.book_id == book.id).order_by(Period.ord)).all()
+    rows = db.execute(
+        select(
+            Period.id,
+            Period.year,
+            Period.month,
+            Period.ord,
+            Period.locked,
+            Period.closed_at,
+        )
+        .where(Period.book_id == book.id)
+        .order_by(Period.ord)
+    ).all()
     return [{"id": row.id, "year": row.year, "month": row.month, "ord": row.ord,
              "locked": bool(row.locked),
              "closed_at": row.closed_at.isoformat() if row.closed_at else ""}
             for row in rows]
+
+
+def _subject_payload(subject) -> dict:
+    return {
+        "id": subject.id, "code": subject.code, "name": subject.name,
+        "level": subject.level, "category": subject.category,
+        "direction": subject.direction, "is_leaf": subject.is_leaf,
+        "active": subject.active, "year": subject.year,
+    }
 
 
 def subject_read(db, user, book_id: int, year: int | None = None, *, rows=None) -> list[dict]:
@@ -347,15 +427,53 @@ def subject_read(db, user, book_id: int, year: int | None = None, *, rows=None) 
     book = _book(db, user, book_id)
     if rows is None:
         resolved = resolve_year(db, book, year)
-        rows = db.scalars(
-            select(Subject)
+        rows = db.execute(
+            select(
+                Subject.id,
+                Subject.code,
+                Subject.name,
+                Subject.level,
+                Subject.category,
+                Subject.direction,
+                Subject.is_leaf,
+                Subject.active,
+                Subject.year,
+            )
             .where(Subject.book_id == book.id, Subject.year == resolved)
             .order_by(Subject.code)
         ).all()
-    return [{"id": s.id, "code": s.code, "name": s.name, "level": s.level,
-             "category": s.category, "direction": s.direction,
-             "is_leaf": s.is_leaf, "active": s.active, "year": s.year}
-            for s in rows]
+    return [_subject_payload(s) for s in rows]
+
+
+def subject_read_codes(db, user, book_id: int, year: int | None,
+                       codes: list[str]) -> list[dict]:
+    """只读指定编码的科目行，校验口径与 :func:`subject_read` 相同。"""
+    from app.accounting.years import resolve_year
+    from app.models.accounting import Subject
+
+    book = _book(db, user, book_id)
+    resolved = resolve_year(db, book, year)
+    wanted = sorted({str(code) for code in codes if code})
+    if not wanted:
+        return []
+    rows = db.execute(
+        select(
+            Subject.id,
+            Subject.code,
+            Subject.name,
+            Subject.level,
+            Subject.category,
+            Subject.direction,
+            Subject.is_leaf,
+            Subject.active,
+            Subject.year,
+        ).where(
+            Subject.book_id == book.id,
+            Subject.year == resolved,
+            Subject.code.in_(wanted),
+        )
+    ).all()
+    return [_subject_payload(row) for row in rows]
 
 
 # --------------------------------------------------------------------------
@@ -473,36 +591,50 @@ def statement_read(db, user, book_id: int) -> list[dict]:
     科目码取**活科目**，没有活科目才回落快照列 —— 与宿主流水对账页面同一份
     判据（``caliber.account_subject_code``）。
     """
-    from app.bankstatement.caliber import account_subject_code
     from app.models.accounting import Subject
     from app.models.bankstatement import BankStatement
 
     book = _book(db, user, book_id)
-    statements = db.scalars(select(BankStatement).where(
-        BankStatement.book_id == book.id).order_by(
-        BankStatement.period_start.desc().nullslast(),
-        BankStatement.id.desc())).all()
-    result = []
-    for statement in statements:
-        subject = db.get(Subject, statement.account_subject_id)
-        result.append({
-            "id": statement.id,
-            "account_subject_id": statement.account_subject_id,
-            "account_subject_code": account_subject_code(subject, statement),
-            "account_subject_name": subject.name if subject else "",
-            "filename": statement.filename,
-            "bank_name": statement.bank_name,
-            "account_no": statement.account_no,
-            "period_start": (statement.period_start.isoformat()
-                             if statement.period_start else ""),
-            "period_end": (statement.period_end.isoformat()
-                           if statement.period_end else ""),
-            "closing_balance": (str(statement.closing_balance)
-                                 if statement.closing_balance is not None else ""),
-            "row_count": statement.row_count,
-            "parse_status": statement.parse_status,
-        })
-    return result
+    rows = db.execute(
+        select(
+            BankStatement.id,
+            BankStatement.account_subject_id,
+            BankStatement.account_subject_code,
+            Subject.code,
+            Subject.name,
+            BankStatement.filename,
+            BankStatement.bank_name,
+            BankStatement.account_no,
+            BankStatement.period_start,
+            BankStatement.period_end,
+            BankStatement.closing_balance,
+            BankStatement.row_count,
+            BankStatement.parse_status,
+        )
+        .outerjoin(Subject, Subject.id == BankStatement.account_subject_id)
+        .where(BankStatement.book_id == book.id)
+        .order_by(
+            BankStatement.period_start.desc().nullslast(),
+            BankStatement.id.desc(),
+        )
+    ).all()
+    return [{
+        "id": row.id,
+        "account_subject_id": row.account_subject_id,
+        # 活科目优先，快照兜底 —— 与 caliber.account_subject_code 同一口径。
+        "account_subject_code": (row.code if row.code is not None
+                                 else row.account_subject_code),
+        "account_subject_name": row.name or "",
+        "filename": row.filename,
+        "bank_name": row.bank_name,
+        "account_no": row.account_no,
+        "period_start": row.period_start.isoformat() if row.period_start else "",
+        "period_end": row.period_end.isoformat() if row.period_end else "",
+        "closing_balance": (str(row.closing_balance)
+                            if row.closing_balance is not None else ""),
+        "row_count": row.row_count,
+        "parse_status": row.parse_status,
+    } for row in rows]
 
 
 def statement_delete_path(db, user, relative_path: str, *, book_id=None) -> str:
@@ -662,8 +794,13 @@ def entry_match(db, user, book_id: int, subject_codes: list[str], rows: list[dic
             or_(*[Subject.code.startswith(code) for code in codes]),
         )
     ).all()
+    # 只取配对要用的列，不把整行 Entry/Voucher/Subject 水化成 ORM 实体：
+    # 这个窗口可能覆盖几千条分录，摘要、辅助核算、备注等宽字段对配对没有用处。
     rows_found = db.execute(
-        select(Entry, Voucher, Subject)
+        select(
+            Entry.id, Entry.voucher_id, Entry.amount, Entry.direction,
+            Voucher.voucher_no, Voucher.voucher_date, Subject.code,
+        )
         .join(Voucher, Voucher.id == Entry.voucher_id)
         .join(Subject, Subject.id == Entry.subject_id)
         .where(
@@ -676,14 +813,14 @@ def entry_match(db, user, book_id: int, subject_codes: list[str], rows: list[dic
     ).all()
     entry_sides = []
     entry_codes = {}
-    for entry, voucher, subject in rows_found:
+    for entry_id, voucher_id, amount, direction, voucher_no, voucher_date, code in rows_found:
         entry_sides.append(EntrySide(
-            id=int(entry.id), voucher_id=int(entry.voucher_id),
-            voucher_no=voucher.voucher_no or "",
-            voucher_date=voucher.voucher_date,
-            amount=Decimal(str(entry.amount)), direction=entry.direction)
+            id=int(entry_id), voucher_id=int(voucher_id),
+            voucher_no=voucher_no or "",
+            voucher_date=voucher_date,
+            amount=Decimal(str(amount)), direction=direction)
         )
-        entry_codes[int(entry.id)] = subject.code or ""
+        entry_codes[int(entry_id)] = code or ""
 
     result = allocate(sides, entry_sides, primary_window=primary_window,
                       review_window=review_window)

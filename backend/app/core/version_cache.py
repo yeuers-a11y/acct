@@ -100,10 +100,20 @@ def cached_response(
             return Response(content=hit, media_type="application/json", headers=headers)
         return json.loads(hit)
 
-    data = producer()
-    payload_bytes = dump_json_bytes(data)
-    if verify_key is None or verify_key() == key:
-        cache.set(key, payload_bytes)
+    def load() -> tuple[bytes, Any]:
+        # 同键请求里只有 leader 进入这里。再查一次缓存，避免刚有别的请求
+        # 算完并写入后，本请求仍重复执行一次昂贵的报表计算。
+        existing = cache.get(key)
+        if existing is not None:
+            return existing, None
+        generation = cache.generation()
+        data = producer()
+        payload_bytes = dump_json_bytes(data)
+        if verify_key is None or verify_key() == key:
+            cache.set_if_current(key, payload_bytes, generation)
+        return payload_bytes, data
+
+    payload_bytes, data = cache.coalesce(("response", key), load)
     if request is not None:
         return Response(content=payload_bytes, media_type="application/json", headers=headers)
-    return data
+    return data if data is not None else json.loads(payload_bytes)

@@ -67,7 +67,7 @@ import os
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import delete
+from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
 from app.models import AdminMfaChallenge, AuditLog, BackupRun, ScheduledTaskRun
@@ -156,7 +156,9 @@ def effective_days(policy: Policy) -> int:
     return _days_from_env(policy)
 
 
-def prune_log_tables(db: Session, *, now: datetime | None = None) -> dict[str, int]:
+def prune_log_tables(
+    db: Session, *, now: datetime | None = None, batch_size: int = 5000
+) -> dict[str, int]:
     """删掉所有超过保留期的日志行。返回 ``{表名: 删掉几行}``。
 
     **每张表单独 try。** 一张表删失败（缺列、表不存在、锁超时）不该让其余几张
@@ -167,6 +169,7 @@ def prune_log_tables(db: Session, *, now: datetime | None = None) -> dict[str, i
     """
     moment = now or datetime.now(timezone.utc)
     removed: dict[str, int] = {}
+    limit = max(1, int(batch_size))
     for policy in POLICIES:
         days = effective_days(policy)
         if days <= 0:
@@ -181,7 +184,16 @@ def prune_log_tables(db: Session, *, now: datetime | None = None) -> dict[str, i
             # 于是「audit_log 删失败」会连带把 sys_backup_run 的清理也撤销，
             # 而那正是「一张表失败不牵连其余」要防的事。
             with db.begin_nested():
-                result = db.execute(delete(policy.model).where(column < cutoff))
+                table = policy.model.__table__
+                primary_key = next(iter(table.primary_key.columns))
+                ids = list(db.scalars(
+                    select(primary_key).where(column < cutoff)
+                    .order_by(column, primary_key).limit(limit)
+                ))
+                if not ids:
+                    removed[policy.table] = 0
+                    continue
+                result = db.execute(delete(policy.model).where(primary_key.in_(ids)))
                 count = int(result.rowcount or 0)
             removed[policy.table] = count
         except Exception as exc:                       # noqa: BLE001 - 一张表失败不牵连其余

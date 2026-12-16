@@ -455,6 +455,7 @@ def _leaf_ids_for_years(
     subject_ids: Iterable[int],
     *,
     map_by_code: bool = False,
+    rows: Optional[list[Subject]] = None,
 ) -> list[int]:
     """把传入科目展开到末级（支持跨多个年度科目表，按年度各自展开）。
 
@@ -462,21 +463,21 @@ def _leaf_ids_for_years(
     所有目标年度的同编码科目，再按各年度各自展开末级 —— 避免跨年查同一科目时
     只传一个年度 id 而静默漏掉其他年度。
     """
-    rows = list(db.scalars(
+    subject_rows = list(rows) if rows is not None else list(db.scalars(
         select(Subject).where(
             Subject.book_id == book_id,
             Subject.year.in_(target_years),
         )
     ).all())
     children: dict[int, list[int]] = {}
-    for subject in rows:
+    for subject in subject_rows:
         if subject.parent_id is not None:
             children.setdefault(subject.parent_id, []).append(subject.id)
     seed_ids: set[int] = {int(s) for s in subject_ids}
     if map_by_code and seed_ids:
-        seed_codes = {s.code for s in rows if s.id in seed_ids}
+        seed_codes = {s.code for s in subject_rows if s.id in seed_ids}
         if seed_codes:
-            seed_ids |= {s.id for s in rows if s.code in seed_codes}
+            seed_ids |= {s.id for s in subject_rows if s.code in seed_codes}
     out: set[int] = set(seed_ids)
     for sid in seed_ids:
         stack = [int(sid)]
@@ -1059,8 +1060,12 @@ def search_vouchers(
 
     if ids:
         leaves = (
-            _leaf_ids_for_years(db, book_id, target_years, ids, map_by_code=True)
-            if multi_year else _leaf_ids(db, book_id, resolved_year, ids)
+            _leaf_ids_for_years(
+                db, book_id, target_years, ids, map_by_code=True,
+                rows=scope_subjects if multi_year else None,
+            )
+            if multi_year
+            else _leaf_ids(db, book_id, resolved_year, ids, rows=scope_subjects)
         )
         if multi_year and set(leaves) != set(ids):
             notes.append(
@@ -1082,8 +1087,10 @@ def search_vouchers(
         for tok in raw_any_tokens:
             seed_ids = [s.id for s in (scope_subjects or []) if match_keyword(s, tok)]
             expanded = (
-                (_leaf_ids_for_years(db, book_id, target_years, seed_ids)
-                 if multi_year else _leaf_ids(db, book_id, resolved_year, seed_ids))
+                (_leaf_ids_for_years(db, book_id, target_years, seed_ids,
+                                     rows=scope_subjects)
+                 if multi_year else _leaf_ids(db, book_id, resolved_year, seed_ids,
+                                              rows=scope_subjects))
                 if seed_ids else []
             )
             any_tokens_resolved.append((tok, expanded))

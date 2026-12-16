@@ -256,6 +256,170 @@ def test_global_search_shared_card_hits_and_cross_year(db, book, admin_user, mak
     assert out["bank_hits"][0]["source_id"] == f"shared_card:{card.id}"
 
 
+def test_global_search_流水检索不加载大JSON列(
+    db, book, subjects, admin_user, principal,
+):
+    from sqlalchemy import event
+
+    from app.core.db import engine
+
+    account = subjects["1002"]
+    statement = BankStatement(
+        book_id=book.id,
+        account_subject_id=account.id,
+        account_subject_code=account.code,
+        bank_name="招商银行",
+        account_no="6225****7711",
+        filename="projection.xlsx",
+        file_path="projection.xlsx",
+        period_start=date(2026, 7, 1),
+        period_end=date(2026, 7, 31),
+        row_count=1,
+    )
+    db.add(statement)
+    db.flush()
+    db.add(BankStatementRow(
+        statement_id=statement.id,
+        book_id=book.id,
+        seq=1,
+        tx_date=date(2026, 7, 5),
+        direction="IN",
+        amount=Decimal("321.00"),
+        summary="投影探针银行流水",
+        extra={"不应读取": "银行大字段"},
+        problems=["不应读取"],
+    ))
+
+    grant_sharedcard_access(db, admin_user.id, granted_by=admin_user.id)
+    card = SharedCardCard(
+        name="投影探针卡",
+        bank_name="民生银行",
+        account_no="7788",
+        owner_user_id=admin_user.id,
+    )
+    db.add(card)
+    db.flush()
+    db.add(SharedCardMember(
+        book_id=book.id, card_id=card.id, subject_code="1002", enabled=True,
+    ))
+    card_statement = SharedCardStmt(
+        book_id=book.id,
+        card_id=card.id,
+        period_start=date(2026, 7, 1),
+        period_end=date(2026, 7, 31),
+        column_mapping={},
+        meta={},
+        diagnosis=[],
+        row_count=1,
+    )
+    db.add(card_statement)
+    db.flush()
+    db.add(SharedCardRow(
+        book_id=book.id,
+        stmt_id=card_statement.id,
+        seq=1,
+        tx_date=date(2026, 7, 6),
+        direction="OUT",
+        amount=Decimal("123.00"),
+        summary="投影探针共享卡流水",
+        extra={"不应读取": "共享卡大字段"},
+        problems=["不应读取"],
+    ))
+    db.commit()
+
+    statements: list[str] = []
+
+    def on_sql(conn, cursor, sql, params, context, executemany):  # noqa: ANN001
+        statements.append(sql)
+
+    event.listen(engine, "before_cursor_execute", on_sql)
+    try:
+        result = call_tool(
+            "global_search", principal, query="投影探针",
+            book_id=book.id, scopes=["bank"],
+        )
+    finally:
+        event.remove(engine, "before_cursor_execute", on_sql)
+
+    assert result["bank_total"] == 2
+    bank_scan = next(
+        sql for sql in statements
+        if "FROM bank_statement_row" in sql
+        and "bank_statement_row.summary" in sql
+    )
+    assert "bank_statement_row.extra" not in bank_scan
+    assert "bank_statement_row.problems" not in bank_scan
+    assert "bank_statement_row.balance" not in bank_scan
+    shared_scan = next(
+        sql for sql in statements
+        if "FROM sharedcard_row" in sql
+        and "sharedcard_row.summary" in sql
+    )
+    assert "sharedcard_row.extra" not in shared_scan
+    assert "sharedcard_row.problems" not in shared_scan
+    assert "sharedcard_row.balance" not in shared_scan
+
+
+def test_global_search_发票检索不加载无关大字段(db, book, principal):
+    from sqlalchemy import event
+
+    from app.core.db import engine
+
+    batch = InvoiceBatch(
+        book_id=book.id,
+        filename="invoice-projection.pdf",
+        file_path="invoice-projection.pdf",
+        status="PENDING",
+    )
+    db.add(batch)
+    db.flush()
+    db.add(InvoiceRecord(
+        batch_id=batch.id,
+        book_id=book.id,
+        page_index=0,
+        invoice_no="FJ-PROJECTION-1",
+        issue_date=date(2026, 7, 8),
+        invoice_type="INPUT",
+        status="READY",
+        parse_warning="不应读取的解析告警",
+        errors=["不应读取的错误大字段"],
+        payload={
+            "meta": {
+                "seller_name": "发票投影探针",
+                "total_incl_tax": "456.00",
+            },
+            "lines": [{"display_name": "投影项目"}],
+            "page_span": 1,
+            "overrides": {"不应读取": "无关的大覆盖数据"},
+        },
+    ))
+    db.commit()
+
+    statements: list[str] = []
+
+    def on_sql(conn, cursor, sql, params, context, executemany):  # noqa: ANN001
+        statements.append(sql)
+
+    event.listen(engine, "before_cursor_execute", on_sql)
+    try:
+        result = call_tool(
+            "global_search", principal, query="发票投影探针",
+            book_id=book.id, scopes=["invoices"],
+        )
+    finally:
+        event.remove(engine, "before_cursor_execute", on_sql)
+
+    assert result["invoice_total"] == 1
+    assert result["invoices"][0]["item_preview"] == "投影项目"
+    invoice_scan = next(
+        sql for sql in statements
+        if "FROM invoice_record" in sql and "_total" in sql
+    )
+    assert "invoice_record.errors" not in invoice_scan
+    assert "invoice_record.parse_warning" not in invoice_scan
+    assert "invoice_record.updated_at" not in invoice_scan
+
+
 def test_global_search_archived_book_is_searched_like_a_normal_one(db, admin_user, principal):
     """**归档不再造成范围差异**（领导要求）；无条件扫全库直接报 bad_request。"""
     arch = _new_book(db, admin_user, name="老历史归档账", archived=True)

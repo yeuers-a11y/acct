@@ -61,7 +61,7 @@ def _count(db, book_id):
 
 
 def test_批量删除中途失败时一张都不该少(client, auth, db, book, monkeypatch):
-    """**构造真正的中途失败**：第 2 张删除时抛错，断言 3 张一张都没少。
+    """**构造真正的中途失败**：批量释放时抛错，断言 3 张一张都没少。
 
     这是 P2-05 的要害。原来 ``delete_voucher`` 自带 ``commit()``，
     ``batch_delete`` 逐张调用它 —— 删到第 2 张失败时，第 1 张已经落库，
@@ -74,22 +74,20 @@ def test_批量删除中途失败时一张都不该少(client, auth, db, book, m
 
     ids = [_mk(client, auth, book.id, "2026-01-0%d" % (i + 1)) for i in range(3)]
     n_before = _count(db, book.id)
+    calls = []
 
-    real = api_vouchers.svc.delete_voucher
-    calls = {"n": 0}
+    def fail_release(db_, voucher_ids):
+        calls.append(list(voucher_ids))
+        raise ValueError("模拟批量删除的释放阶段失败")
 
-    def flaky(db_, v, user, commit=True):
-        calls["n"] += 1
-        if calls["n"] == 2:
-            raise ValueError("模拟第 2 张删除失败")
-        return real(db_, v, user, commit=commit)
-
-    monkeypatch.setattr(api_vouchers.svc, "delete_voucher", flaky)
+    monkeypatch.setattr(
+        api_vouchers.svc, "release_records_for_vouchers", fail_release)
 
     r = client.post(f"/api/books/{book.id}/vouchers/batch-delete", headers=auth,
                     json={"ids": ids})
     assert r.status_code == 400, r.text
-    assert calls["n"] == 2, "用例没构造出中途失败，测不到原子性"
+    assert len(calls) == 1, "用例没构造出批量释放阶段，测不到原子性"
+    assert sorted(calls[0]) == sorted(ids)
 
     db.expire_all()
     assert _count(db, book.id) == n_before, (

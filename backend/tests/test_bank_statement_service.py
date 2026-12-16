@@ -11,7 +11,7 @@ import threading
 from decimal import Decimal
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import event, select
 
 from app.bankstatement import service
 from app.core.config import settings
@@ -124,6 +124,37 @@ def test_同一账户同一期间重复上传只忽略重复流水(db, book, adm
         BankStatement, uploaded["id"])]
 
 
+def test_重复上传只查询身份键候选列(db, book, admin_user, cash, store, uploaded):
+    data = (FIXTURES / "cmb_csv.xlsx").read_bytes()
+    statements: list[str] = []
+    bind = db.get_bind()
+
+    def capture(_conn, _cursor, statement, _params, _context, _executemany):
+        if statement.lstrip().upper().startswith("SELECT") \
+                and "FROM bank_statement_row" in statement:
+            statements.append(statement)
+
+    event.listen(bind, "before_cursor_execute", capture)
+    try:
+        again = service.upload_statement(db, book.id, admin_user, "招商9月.xlsx",
+                                         data, cash.id)
+    finally:
+        event.remove(bind, "before_cursor_execute", capture)
+
+    assert again["duplicates_ignored"] == 5
+    identity_queries = [
+        sql for sql in statements
+        if "bank_statement_row.tx_date IN" in sql
+        and "bank_statement_row.amount IN" in sql
+    ]
+    assert identity_queries, statements
+    sql = identity_queries[0]
+    assert "bank_statement_row.extra ->>" in sql
+    assert "bank_statement_row.extra," not in sql
+    assert "bank_statement_row.rejected_voucher_ids" not in sql
+    assert "bank_statement_row.problems" not in sql
+
+
 def test_同一期补传只接进库里没有的新行(db, book, admin_user, cash, store, uploaded):
     """同一份对账单多了一行再传：重复的忽略，新的接在后面。"""
     data = (FIXTURES / "cmb_csv.xlsx").read_bytes()
@@ -223,6 +254,31 @@ def test_删除对账单会清理它收过的全部原件(
     service.delete_statement(db, book.id, uploaded["id"])
     db.commit()
     assert all(not (store / path).exists() for path in paths)
+
+
+def test_流水行加锁只取主键并按固定顺序(db, uploaded):
+    statements: list[str] = []
+    bind = db.get_bind()
+
+    def capture(_conn, _cursor, sql, _params, _context, _executemany):
+        if sql.lstrip().upper().startswith("SELECT") \
+                and "FROM bank_statement_row" in sql:
+            statements.append(" ".join(sql.split()))
+
+    event.listen(bind, "before_cursor_execute", capture)
+    try:
+        service._lock_statement_rows(db, uploaded["id"])
+    finally:
+        event.remove(bind, "before_cursor_execute", capture)
+        db.rollback()
+
+    lock_queries = [sql for sql in statements if "FOR UPDATE" in sql]
+    assert len(lock_queries) == 1, lock_queries
+    sql = lock_queries[0]
+    assert sql.startswith("SELECT bank_statement_row.id FROM bank_statement_row")
+    assert "ORDER BY bank_statement_row.id" in sql
+    assert "bank_statement_row.extra" not in sql
+    assert "bank_statement_row.problems" not in sql
 
 
 def test_期间不同但流水全都重复时不建第二份(db, book, admin_user, cash, store, uploaded):
@@ -550,6 +606,81 @@ def test_制证_一张流水一张凭证_借贷方向正确(db, book, admin_user
     assert debit.amount == credit.amount == Decimal(row["amount"])
 
 
+def test_批量制证共享已锁期间与科目映射缓存(
+        db, book, admin_user, uploaded, subjects):
+    for row in service.list_rows(db, book.id, uploaded["id"]):
+        service.set_row_direction(
+            db, book.id, row["id"], DIRECTION_IN)
+        service.update_row(db, book.id, row["id"], {
+            "plan_subject_id": subjects["560202"].id})
+    subjects_seen: list[str] = []
+    periods_seen: list[str] = []
+    number_scans: list[str] = []
+    row_reads: list[str] = []
+
+    def _watch(conn, cursor, statement, parameters, context, executemany):
+        if "FROM subject" in statement:
+            subjects_seen.append(statement)
+        if "FROM period" in statement:
+            periods_seen.append(statement)
+        if "substring" in statement:
+            number_scans.append(statement)
+        if "FROM bank_statement_row" in statement:
+            row_reads.append(" ".join(statement.split()))
+
+    engine = db.get_bind()
+    event.listen(engine, "before_cursor_execute", _watch)
+    try:
+        result = service.commit_vouchers(db, book.id, uploaded["id"], admin_user)
+    finally:
+        event.remove(engine, "before_cursor_execute", _watch)
+
+    assert result["created_count"] == 5
+    # 一次是计划接口批量取展示科目，一次是制证前批量取待映射科目；都固定
+    # 与流水行数无关，逐行映射和逐张校验不再各自发查询。
+    assert len(subjects_seen) == 2, subjects_seen
+    assert len(periods_seen) == 1, periods_seen
+    assert len(number_scans) == 2, number_scans
+    assert not [
+        sql for sql in row_reads if "bank_statement_row.id =" in sql
+    ], row_reads
+    assert len([
+        sql for sql in row_reads if "bank_statement_row.id IN" in sql
+    ]) == 1, row_reads
+
+
+def test_流水单行回滚后发号器不留下空号(
+        db, book, admin_user, uploaded, subjects, monkeypatch):
+    from app.accounting import vouchers as voucher_service
+
+    for row in service.list_rows(db, book.id, uploaded["id"])[:3]:
+        service.set_row_direction(db, book.id, row["id"], DIRECTION_IN)
+        service.update_row(db, book.id, row["id"], {
+            "plan_subject_id": subjects["560202"].id})
+    original_log = voucher_service.log
+    created_calls = 0
+
+    def _fail_second(db_session, **kwargs):
+        nonlocal created_calls
+        if kwargs.get("action") == "CREATE":
+            created_calls += 1
+            if created_calls == 2:
+                raise RuntimeError("模拟第二张凭证写入失败")
+        return original_log(db_session, **kwargs)
+
+    monkeypatch.setattr(voucher_service, "log", _fail_second)
+    result = service.commit_vouchers(db, book.id, uploaded["id"], admin_user)
+
+    assert result["created_count"] == 2
+    assert len(result["failures"]) == 1
+    numbers = db.scalars(
+        select(Voucher.voucher_no)
+        .where(Voucher.book_id == book.id)
+        .order_by(Voucher.id)
+    ).all()
+    assert numbers == ["记0001", "记0002"]
+
+
 def test_制证_支出方向反过来(db, book, admin_user, uploaded, subjects):
     row = _prepare_row(db, book, uploaded, subjects, direction=DIRECTION_OUT)
     service.commit_vouchers(db, book.id, uploaded["id"], admin_user)
@@ -671,6 +802,175 @@ def test_拆分凭证后流水改挂到实际覆盖它的新凭证(
     fresh = db.get(BankStatementRow, row["id"])
     assert fresh.matched_voucher_id == result["created"].id
     assert fresh.status == STATUS_POSTED
+
+
+def test_凭证联动批量判断覆盖关系不随流水行数逐行查分录(
+        db, book, admin_user, uploaded, subjects):
+    from datetime import date as _date
+
+    from sqlalchemy import event
+
+    from app.accounting.vouchers import _release_invalid_bank_links, create_voucher
+
+    design = _prepare_row(db, book, uploaded, subjects, direction=DIRECTION_IN)
+    amount = design["amount"]
+    voucher = create_voucher(
+        db, book_id=book.id, user=admin_user,
+        voucher_date=_date(2026, 9, 15),
+        entries=[
+            {"subject_id": uploaded["account_subject_id"],
+             "direction": "DEBIT",
+             "amount": amount, "summary": "覆盖流水"},
+            {"subject_id": subjects["560202"].id, "direction": "CREDIT",
+             "amount": amount, "summary": "覆盖流水"},
+        ],
+        commit=False,
+    )
+    db.flush()
+    all_rows = db.scalars(select(BankStatementRow).where(
+        BankStatementRow.statement_id == uploaded["id"])).all()
+    for item in all_rows:
+        item.matched_voucher_id = voucher.id
+        item.status = STATUS_POSTED
+    db.commit()
+
+    entry_selects: list[str] = []
+    engine = db.get_bind()
+
+    @event.listens_for(engine, "before_cursor_execute")
+    def _capture(conn, cursor, statement, params, context, executemany):  # noqa: ANN001
+        if "FROM entry" in statement and statement.lstrip().upper().startswith("SELECT"):
+            entry_selects.append(statement)
+
+    try:
+        _release_invalid_bank_links(db, voucher)
+        db.flush()
+    finally:
+        event.remove(engine, "before_cursor_execute", _capture)
+
+    assert len(entry_selects) == 1
+    fresh = db.get(BankStatementRow, design["id"])
+    assert fresh.matched_voucher_id == voucher.id
+    assert fresh.status == STATUS_POSTED
+    assert all(
+        item.matched_voucher_id is None
+        for item in all_rows
+        if item.id != design["id"]
+    )
+
+
+def test_批量解除失效流水关联只查一次并保留仍覆盖的关联(
+        db, book, admin_user, uploaded, subjects):
+    from sqlalchemy import event
+
+    from app.accounting.vouchers import (release_invalid_bank_links,
+                                         update_voucher)
+
+    rows = service.list_rows(db, book.id, uploaded["id"])
+    for row in rows[:2]:
+        service.set_row_direction(db, book.id, row["id"], DIRECTION_IN)
+        service.update_row(db, book.id, row["id"], {
+            "plan_subject_id": subjects["560202"].id})
+    result = service.commit_vouchers(db, book.id, uploaded["id"], admin_user)
+    assert result["created_count"] == 2
+    first_id, second_id = (
+        item["voucher_id"] for item in result["created"][:2])
+    first = db.get(Voucher, first_id)
+    second = db.get(Voucher, second_id)
+
+    other_id = subjects["560202"].id
+    update_voucher(
+        db, first, admin_user,
+        {"entries": [
+            {"subject_id": other_id, "direction": "DEBIT",
+             "amount": "999.00", "summary": "不再覆盖"},
+            {"subject_id": other_id, "direction": "CREDIT",
+             "amount": "999.00", "summary": "不再覆盖"},
+        ]},
+        commit=False, release_bank_links=False)
+
+    statements: list[str] = []
+    engine = db.get_bind()
+
+    @event.listens_for(engine, "before_cursor_execute")
+    def _capture(conn, cursor, statement, params, context, executemany):  # noqa: ANN001
+        if statement.lstrip().upper().startswith("SELECT"):
+            statements.append(statement)
+
+    try:
+        release_invalid_bank_links(db, [first, second])
+        db.flush()
+    finally:
+        event.remove(engine, "before_cursor_execute", _capture)
+
+    bank_queries = [s for s in statements if "FROM bank_statement_row" in s]
+    entry_queries = [s for s in statements if "FROM entry" in s]
+    assert len(bank_queries) == 1, bank_queries
+    assert len(entry_queries) == 1, entry_queries
+
+    db.expire_all()
+    fresh_rows = {
+        row.id: row for row in db.scalars(
+            select(BankStatementRow).where(
+                BankStatementRow.statement_id == uploaded["id"])).all()
+    }
+    assert fresh_rows[rows[0]["id"]].matched_voucher_id is None
+    assert fresh_rows[rows[1]["id"]].matched_voucher_id == second.id
+    assert fresh_rows[rows[1]["id"]].status == STATUS_POSTED
+
+
+def test_批量删除凭证只查一次发票和银行流水(
+        db, book, admin_user, uploaded, subjects):
+    from datetime import date as _date
+
+    from sqlalchemy import event
+
+    from app.accounting.vouchers import create_voucher, delete_vouchers
+
+    rows = db.scalars(select(BankStatementRow).where(
+        BankStatementRow.statement_id == uploaded["id"]
+    ).order_by(BankStatementRow.seq)).all()
+    vouchers = [
+        create_voucher(
+            db, book_id=book.id, user=admin_user,
+            voucher_date=_date(2026, 9, 10 + index),
+            entries=[
+                {"subject_id": subjects["560202"].id, "direction": "DEBIT",
+                 "amount": "10.00", "summary": "待删除"},
+                {"subject_id": subjects["1001"].id, "direction": "CREDIT",
+                 "amount": "10.00", "summary": "待删除"},
+            ],
+        )
+        for index in range(len(rows))
+    ]
+    for row, voucher in zip(rows, vouchers):
+        row.status = STATUS_POSTED
+        row.matched_voucher_id = voucher.id
+    db.commit()
+
+    statements: list[str] = []
+    engine = db.get_bind()
+
+    @event.listens_for(engine, "before_cursor_execute")
+    def _capture(conn, cursor, statement, params, context, executemany):  # noqa: ANN001
+        if statement.lstrip().upper().startswith("SELECT"):
+            statements.append(statement)
+
+    try:
+        delete_vouchers(
+            db, book.id, [voucher.id for voucher in vouchers], admin_user,
+            commit=False)
+        db.flush()
+    finally:
+        event.remove(engine, "before_cursor_execute", _capture)
+
+    invoice_queries = [s for s in statements if "FROM invoice_record" in s]
+    bank_queries = [s for s in statements if "FROM bank_statement_row" in s]
+    # 删除前校验会统一读一次发票引用，释放阶段再读一次；两者都不随凭证张数增长。
+    assert len(invoice_queries) <= 2, "\n".join(invoice_queries)
+    assert len(bank_queries) == 1, "\n".join(bank_queries)
+    assert all(row.matched_voucher_id is None for row in rows)
+    assert all(row.status == STATUS_OPEN for row in rows)
 
 
 def test_制证_source是IMPORT_备注点明来源(db, book, admin_user, uploaded, subjects):
@@ -875,6 +1175,40 @@ def test_余额核对_差额被未入账流水解释(db, book, admin_user, uploa
     assert Decimal(result["difference"]) == net
     assert result["verdict"] == "EXPLAINED", result
     assert "未入账流水" in result["explanation"]
+
+
+def test_余额核对与对账单列表只投影未入账流水所需列(db, book, uploaded):
+    statement = db.get(BankStatement, uploaded["id"])
+    if statement.closing_balance is None:
+        statement.closing_balance = Decimal("0.00")
+        db.flush()
+    statements: list[str] = []
+    bind = db.get_bind()
+
+    def capture(_conn, _cursor, sql, _params, _context, _executemany):
+        if sql.lstrip().upper().startswith("SELECT") \
+                and "FROM bank_statement_row" in sql:
+            statements.append(sql)
+
+    event.listen(bind, "before_cursor_execute", capture)
+    try:
+        result = service.reconcile_balance(db, book.id, uploaded["id"])
+        listed = service.list_statements(db, book.id)
+    finally:
+        event.remove(bind, "before_cursor_execute", capture)
+
+    assert result["available"] is True
+    assert listed[0]["reconcile"]["available"] is True
+    open_queries = [
+        sql for sql in statements if "bank_statement_row.amount" in sql
+    ]
+    assert len(open_queries) >= 2, statements
+    for sql in open_queries:
+        assert "bank_statement_row.direction" in sql
+        assert "bank_statement_row.matched_invoice_record_id" in sql
+        assert "bank_statement_row.extra" not in sql
+        assert "bank_statement_row.summary" not in sql
+        assert "bank_statement_row.rejected_voucher_ids" not in sql
 
 
 def test_余额核对_已提交发票覆盖的流水不算未入账(db, book, admin_user, uploaded,
@@ -1127,6 +1461,11 @@ def test_规则重算不会覆盖并发提交的人工科目(
         "active": True,
     })
     db.commit()
+    child = db.scalar(select(BankStatementRowSubject).where(
+        BankStatementRowSubject.row_id == row.id))
+    assert child is not None
+    child.subject_id = subjects["560202"].id
+    db.commit()
 
     original_write = service._write_plan_subjects
     replan_at_write = threading.Event()
@@ -1135,13 +1474,13 @@ def test_规则重算不会覆盖并发提交的人工科目(
     manual_done = threading.Event()
     errors: dict[str, list[BaseException]] = {"replan": [], "manual": []}
 
-    def pause_replan(db_session, target, items, source, existing=None):
+    def pause_replan(db_session, target, items, source, existing=None, **kwargs):
         if threading.current_thread().name == "replan" and target.id == row.id:
             replan_at_write.set()
             if not release_replan.wait(10):
                 raise TimeoutError("规则重算没有被放行")
         return original_write(
-            db_session, target, items, source, existing=existing)
+            db_session, target, items, source, existing=existing, **kwargs)
 
     def replan():
         try:
@@ -1230,14 +1569,15 @@ def test_两条规则并发修改时后到重算读取锁后的规则(
     done = {"first": threading.Event(), "second": threading.Event()}
     errors: dict[str, list[BaseException]] = {"first": [], "second": []}
 
-    def pause_first(db_session, target, items, source, existing=None):
+    def pause_first(db_session, target, items, source, existing=None,
+                    **kwargs):
         if (threading.current_thread().name == "first-rule"
                 and not first_at_write.is_set()):
             first_at_write.set()
             if not release_first.wait(10):
                 raise TimeoutError("第一条规则重算没有被放行")
         return original_write(
-            db_session, target, items, source, existing=existing)
+            db_session, target, items, source, existing=existing, **kwargs)
 
     def disable(name, rule_id):
         try:
@@ -1258,7 +1598,9 @@ def test_两条规则并发修改时后到重算读取锁后的规则(
         target=disable, args=("second", second_rule["id"]),
         name="second-rule", daemon=True)
     first.start()
-    assert first_at_write.wait(10), "第一条规则没有走到写科目"
+    assert first_at_write.wait(10), (
+        f"第一条规则没有走到写科目：errors={errors!r}，"
+        f"done={{{', '.join(f'{name}: {done[name].is_set()}' for name in done)}}}")
     second.start()
     assert not done["second"].wait(0.5), "第二条规则没有等待行锁"
     release_first.set()
@@ -1391,13 +1733,14 @@ def test_并发创建同一条流水规则得到重复提示而不是数据库�
     release_first = threading.Event()
     errors: dict[str, list[BaseException]] = {"first": [], "second": []}
 
-    def pause_first_replan(session, book_id):
+    def pause_first_replan(session, book_id, account_subject_codes=None):
         if (threading.current_thread().name == "first-rule-create"
                 and not first_inserted.is_set()):
             first_inserted.set()
             if not release_first.wait(10):
                 raise TimeoutError("第一条规则创建没有被放行")
-        return original_replan(session, book_id)
+        return original_replan(
+            session, book_id, account_subject_codes=account_subject_codes)
 
     def create_rule(name):
         try:
@@ -1417,7 +1760,8 @@ def test_并发创建同一条流水规则得到重复提示而不是数据库�
         target=create_rule, args=("second",),
         name="second-rule-create", daemon=True)
     first.start()
-    assert first_inserted.wait(10), "第一条规则没有完成预占"
+    assert first_inserted.wait(10), (
+        f"第一条规则没有完成预占：errors={errors!r}")
     second.start()
     release_first.set()
     first.join(timeout=20)

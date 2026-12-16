@@ -22,12 +22,22 @@ import time
 from types import SimpleNamespace
 from typing import Any, Optional
 
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
 
 from app.mcp import registry
 from app.mcp.auth import McpPrincipal
+
+_AUDIT_BOOK_FK = "audit_log_book_id_fkey"
+
+
+def is_missing_book_fk(exc: IntegrityError) -> bool:
+    """只把「审计引用了不存在的账套」认成可清空外键的那一种错误。"""
+    from app.accounting.util import constraint_name
+
+    return constraint_name(exc) == _AUDIT_BOOK_FK
 
 #: ``log_read`` 的 ``book_id_in_row`` 缺省值 —— 用来区分「没传」（跟
 #: ``book_id`` 一样）与「显式置空」（审计行不挂账套）。
@@ -203,12 +213,19 @@ def write_read_audit_sync(payload: dict[str, Any]) -> None:
         with SessionLocal.begin() as audit_db:
             log_read(audit_db, **kwargs)
         return
-    except IntegrityError:
-        _audit_log.warning(
-            "MCP 读取审计的 book_id 在库里不存在，外键列置空重写 "
-            "rid=%s tool=%s book_id=%s",
-            request_id, kwargs["tool"], kwargs["book_id"],
-        )
+    except IntegrityError as exc:
+        if is_missing_book_fk(exc):
+            _audit_log.warning(
+                "MCP 读取审计的 book_id 在库里不存在，外键列置空重写 "
+                "rid=%s tool=%s book_id=%s",
+                request_id, kwargs["tool"], kwargs["book_id"],
+            )
+        else:
+            _audit_log.exception(
+                "MCP 读取审计写入撞到非账套外键约束 rid=%s tool=%s",
+                request_id, kwargs["tool"],
+            )
+            return
     except Exception:  # pragma: no cover - 审计不该拖垮业务
         _audit_log.exception(
             "MCP 读取审计写入失败 rid=%s tool=%s", request_id, kwargs["tool"]
@@ -245,7 +262,13 @@ def _flush_batch(batch: list[dict[str, Any]]) -> None:
                     error_code=item.get("error_code"),
                 )
         return
-    except IntegrityError:
+    except IntegrityError as exc:
+        if not is_missing_book_fk(exc):
+            _audit_log.exception(
+                "MCP 读取审计批量落库撞到非账套外键约束（批大小=%d）",
+                len(batch),
+            )
+            return
         # 批次里有无效 book_id 时退回逐条写入，保证同批其余正常审计不丢失。
         for item in batch:
             write_read_audit_sync(item)

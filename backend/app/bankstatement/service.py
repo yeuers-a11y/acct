@@ -27,15 +27,17 @@ import tempfile
 from collections import Counter
 from datetime import date, timedelta
 from decimal import Decimal
-from typing import Any, Iterable, Optional
+from typing import Any, Iterable, NamedTuple, Optional
 
-from sqlalchemy import any_, delete, func, or_, select
+from sqlalchemy import and_, any_, delete, func, insert, or_, select
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, load_only
 
 from app.accounting import vouchers as voucher_service
+from app.accounting.vouchers import VoucherNumberAllocator
 from app.accounting.subject_code_locks import lock_subject_code_configuration
 from app.accounting.util import constraint_name, find_period, money
+from app.accounting.years import SubjectYearCache
 from app.bankstatement import (
     allocate,
     formats,
@@ -861,7 +863,7 @@ def _store_rows(db: Session, statement: BankStatement,
         db.add(new_row)
         pending.append((new_row, children))
     db.flush()
-    _attach_children(pending)
+    _attach_children(db, pending)
 
 
 def _build_row(statement: BankStatement, row: semantics.StatementRow,
@@ -929,14 +931,23 @@ def _build_row(statement: BankStatement, row: semantics.StatementRow,
     return new_row, children
 
 
-def _attach_children(pending: list[tuple[BankStatementRow,
+def _attach_children(db: Session,
+                     pending: list[tuple[BankStatementRow,
                                          list[BankStatementRowSubject]]]) -> None:
-    """子表行要等父行拿到 id 才建得出来。"""
+    """子表行要等父行拿到 id 才建得出来；一次批量写入，不回传无用主键。"""
+    values: list[dict[str, Any]] = []
     for new_row, children in pending:
         for index, child in enumerate(children, start=1):
-            new_row.plan_subjects.append(BankStatementRowSubject(
-                subject_id=child.subject_id, amount=child.amount,
-                source=child.source, sort_no=index))
+            values.append({
+                "row_id": new_row.id,
+                "subject_id": child.subject_id,
+                "amount": child.amount,
+                "source": child.source,
+                "sort_no": index,
+                "summary_override": child.summary_override or "",
+            })
+    if values:
+        db.execute(insert(BankStatementRowSubject).inline(), values)
 
 
 def _append_rows(db: Session, statement: BankStatement,
@@ -951,8 +962,33 @@ def _append_rows(db: Session, statement: BankStatement,
         db.add(new_row)
         pending.append((new_row, children))
     db.flush()
-    _attach_children(pending)
+    _attach_children(db, pending)
     statement.row_count = int(statement.row_count or 0) + len(rows)
+
+
+class _IdentityRow(NamedTuple):
+    statement_id: int
+    tx_date: Optional[date]
+    tx_time: str
+    direction: str
+    amount: Optional[Decimal]
+    balance: Optional[Decimal]
+    summary: str
+    purpose: str
+    counterparty_name: str
+    counterparty_account: str
+    extra_serial: Optional[str]
+
+    @property
+    def extra(self) -> dict[str, Any]:
+        return {"extra": self.extra_serial} if self.extra_serial else {}
+
+
+class _OpenRow(NamedTuple):
+    statement_id: int
+    amount: Optional[Decimal]
+    direction: str
+    matched_invoice_record_id: Optional[int]
 
 
 def _row_identity(row) -> tuple:
@@ -977,10 +1013,38 @@ def _row_identity(row) -> tuple:
             row.counterparty_account)
 
 
+_IDENTITY_COLUMNS = (
+    BankStatementRow.statement_id,
+    BankStatementRow.tx_date,
+    BankStatementRow.tx_time,
+    BankStatementRow.direction,
+    BankStatementRow.amount,
+    BankStatementRow.balance,
+    BankStatementRow.summary,
+    BankStatementRow.purpose,
+    BankStatementRow.counterparty_name,
+    BankStatementRow.counterparty_account,
+)
+
+_OPEN_ROW_COLUMNS = (
+    BankStatementRow.statement_id,
+    BankStatementRow.amount,
+    BankStatementRow.direction,
+    BankStatementRow.matched_invoice_record_id,
+)
+
+
 def _account_rows(db: Session, book_id: int,
                   account_subject_id: int,
-                  exclude_statement_id: Optional[int] = None) -> list[BankStatementRow]:
-    """这个账户在库里已经有的全部流水（按**科目编码**跨年度查）。"""
+                  exclude_statement_id: Optional[int] = None,
+                  *, incoming: list[semantics.StatementRow] | None = None,
+                  ) -> list[Any]:
+    """这个账户在库里已经有的流水（按**科目编码**跨年度查）。
+
+    去重只需要身份键里的几列。上传时若已知待比对的行，先用所有键型都
+    共有的日期、方向、金额、余额把数据库侧候选集缩小；只投影这些列，
+    避免把账户几年的完整 ORM 行与 JSON 字段全读回 Python。
+    """
     subject = db.get(Subject, account_subject_id)
     if subject is None:
         account_filter = BankStatement.account_subject_id == account_subject_id
@@ -996,8 +1060,20 @@ def _account_rows(db: Session, book_id: int,
     if exclude_statement_id is not None:
         statement_ids = statement_ids.where(
             BankStatement.id != int(exclude_statement_id))
-    return list(db.scalars(select(BankStatementRow).where(
-        BankStatementRow.statement_id.in_(statement_ids))))
+    stmt = select(
+        *_IDENTITY_COLUMNS,
+        BankStatementRow.extra["extra"].astext,
+    ).where(
+        BankStatementRow.book_id == book_id,
+        BankStatementRow.statement_id.in_(statement_ids),
+    )
+    if incoming:
+        for name in ("tx_date", "direction", "amount", "balance"):
+            values = {getattr(row, name) for row in incoming}
+            if not values or None in values:
+                continue
+            stmt = stmt.where(getattr(BankStatementRow, name).in_(values))
+    return [_IdentityRow(*row) for row in db.execute(stmt)]
 
 
 def _lock_account(db: Session, book_id: int, account_subject_id: int,
@@ -1014,6 +1090,16 @@ def _lock_account(db: Session, book_id: int, account_subject_id: int,
         int.from_bytes(digest, "big", signed=True))))
 
 
+def _lock_statement_rows(db: Session, statement_id: int) -> None:
+    """锁住一份对账单的全部流水行，按主键固定顺序避免并发等待环。"""
+    db.scalars(
+        select(BankStatementRow.id)
+        .where(BankStatementRow.statement_id == statement_id)
+        .order_by(BankStatementRow.id)
+        .with_for_update()
+    ).all()
+
+
 def _drop_known_rows(db: Session, book_id: int, account_subject_id: int,
                      rows: list[semantics.StatementRow], *,
                      exclude_statement_id: Optional[int] = None,
@@ -1024,10 +1110,13 @@ def _drop_known_rows(db: Session, book_id: int, account_subject_id: int,
     返回 ``(全新的行, 装着重叠流水的那份对账单 id)``。后者用来在「整份
     都是重复」时不建一张空台账，而是把已有的那一份还给页面。
     """
+    if not rows:
+        return [], None
     known: Counter = Counter()
     holders: dict[tuple, int] = {}
     for row in _account_rows(db, book_id, account_subject_id,
-                             exclude_statement_id=exclude_statement_id):
+                             exclude_statement_id=exclude_statement_id,
+                             incoming=rows):
         key = _row_identity(row)
         known[key] += 1
         holders.setdefault(key, row.statement_id)
@@ -1136,8 +1225,7 @@ def upload_statement(db: Session, book_id: int, user: SysUser, filename: str,
             db.add(statement)
             db.flush()
     except IntegrityError as exc:
-        if "uq_bank_statement_book_subject_period" not in str(
-                getattr(exc, "orig", exc)):
+        if constraint_name(exc) != "uq_bank_statement_book_subject_period":
             storage.delete(relative)
             raise
         existing = _existing_statement(db, book_id, account_subject_id,
@@ -1329,9 +1417,7 @@ def reparse_statement(db: Session, book_id: int, statement_id: int, *,
     # ``commit_vouchers`` 同一把锁、同一顺序。不锁的话，并发制证可以在
     # 这里读完旧行之后给某行挂上凭证，随后 DELETE 把那条已经挂了凭证的
     # 行删掉重建，凭证还在、来源没了（F39）。
-    db.scalars(select(BankStatementRow).where(
-        BankStatementRow.statement_id == statement.id
-    ).with_for_update()).all()
+    _lock_statement_rows(db, statement.id)
     # **解析必须在锁内。** 来源清单是这次重解析的输入；锁前解析的话，
     # 期间补传进来的新原件会在这两步之间落库，随后重解析按旧清单重建行，
     # 把刚补进来的流水从对账单上覆盖掉（原件还在，但界面上已经缺行）。
@@ -1534,9 +1620,7 @@ def delete_statement(db: Session, book_id: int, statement_id: int, *,
     # **锁住流水行后再判「有没有凭证」**：与 ``commit_vouchers`` 同一把锁、
     # 同一顺序。不锁的话，检查通过之后、DELETE 之前，并发制证可能刚给某行
     # 挂上凭证 —— 那份对账单连同有凭证的行一起被删掉（F39）。
-    db.scalars(select(BankStatementRow).where(
-        BankStatementRow.statement_id == statement.id
-    ).with_for_update()).all()
+    _lock_statement_rows(db, statement.id)
     blocked = db.scalars(select(BankStatementRow).where(
         BankStatementRow.statement_id == statement.id,
         BankStatementRow.matched_voucher_id.is_not(None),
@@ -1739,7 +1823,7 @@ def create_rule(db: Session, book_id: int, user: SysUser, payload: dict[str, Any
         raise ValueError(
             f"这张卡（{account_code}）的「{RULE_FIELDS[match_field]}」里"
             f"已经有「{keyword}」这条规则了") from exc
-    _replan_rules(db, book_id)
+    _replan_rules(db, book_id, {account_code})
     return serialize_rule(db, rule)
 
 
@@ -1769,6 +1853,7 @@ def update_rule(db: Session, book_id: int, rule_id: int,
     rule = db.get(BankStatementRule, rule_id)
     if rule is None or rule.book_id != book_id:
         raise ValueError("规则不存在")
+    previous_account_code = rule.account_subject_code
     if "account_subject_code" in payload and payload["account_subject_code"]:
         code = _check_account_code(db, book_id, payload["account_subject_code"])
         if code != rule.account_subject_code:
@@ -1827,7 +1912,9 @@ def update_rule(db: Session, book_id: int, rule_id: int,
             f"这张卡（{rule.account_subject_code}）的"
             f"「{RULE_FIELDS.get(rule.match_field, rule.match_field)}」里"
             f"已经有「{rule.keyword}」这条规则了") from exc
-    _replan_rules(db, book_id)
+    _replan_rules(db, book_id, {
+        previous_account_code, rule.account_subject_code,
+    })
     return serialize_rule(db, rule)
 
 
@@ -1835,14 +1922,20 @@ def delete_rule(db: Session, book_id: int, rule_id: int) -> dict:
     rule = db.get(BankStatementRule, rule_id)
     if rule is None or rule.book_id != book_id:
         raise ValueError("规则不存在")
+    account_code = rule.account_subject_code
     db.delete(rule)
     db.flush()
-    _replan_rules(db, book_id)
+    _replan_rules(db, book_id, {account_code})
     return {"deleted": True, "id": rule_id}
 
 
-def _replan_rules(db: Session, book_id: int) -> None:
-    """规则变了，重算所有行的对方科目。
+def _replan_rules(db: Session, book_id: int,
+                  account_subject_codes: set[str] | None = None) -> None:
+    """规则变了，重算受影响卡片的流水的对方科目。
+
+    ``account_subject_codes`` 由规则写入口传入：新增只影响该卡，删除只影响
+    原卡，规则换卡则同时影响新旧两张卡。不传时重算全账套，供显式的内部
+    重建入口使用。无关卡片既不扫描也不加锁，避免改一张卡的规则卡住全账套。
 
     只重算**还没定下来**的行：人工指定过的（``MANUAL``）不动 ——
     那是用户亲手挑的，不该被一条新规则覆盖掉。
@@ -1856,6 +1949,8 @@ def _replan_rules(db: Session, book_id: int) -> None:
     一条规则只有一个科目 —— 规则没有金额，配不出「800 房租 + 200 押金」
     这种拆分来，而拆分的金额只有用户知道（凭发票、凭单据）。
     要拆就人工指定。
+
+    算出的科目、金额和来源都没变时保留原有子行，不删了重建。
     """
     # **规则按卡分组**（2026-12-09）：每一行只由**它那张卡**的规则来定
     # 对方科目。共用一份规则的话，A 卡的「手续费」会命中 B 卡的流水，
@@ -1868,13 +1963,37 @@ def _replan_rules(db: Session, book_id: int) -> None:
     # 另一事务可先提交人工科目或凭证，重算再按旧判断写回，覆盖已经成立
     # 的结论，甚至给已经制证的行换掉对方科目。按 id 固定顺序加锁，
     # 多条规则的并发重算不会互相形成等待环。
+    scope = None
+    if account_subject_codes is not None:
+        scope = {str(code) for code in account_subject_codes if code}
+        if not scope:
+            return
+    row_conditions = [
+        BankStatementRow.book_id == book_id,
+        BankStatementRow.plan_status != PLAN_MANUAL,
+        BankStatementRow.matched_voucher_id.is_(None),
+    ]
+    if scope is not None:
+        row_conditions.append(BankStatementRow.statement_id.in_(
+            select(BankStatement.id).where(
+                BankStatement.book_id == book_id,
+                BankStatement.account_subject_code.in_(scope),
+            )
+        ))
     rows = db.scalars(
         select(BankStatementRow)
-        .where(
-            BankStatementRow.book_id == book_id,
-            BankStatementRow.plan_status != PLAN_MANUAL,
-            BankStatementRow.matched_voucher_id.is_(None),
-        )
+        .options(load_only(
+            BankStatementRow.id,
+            BankStatementRow.statement_id,
+            BankStatementRow.seq,
+            BankStatementRow.direction,
+            BankStatementRow.amount,
+            BankStatementRow.summary,
+            BankStatementRow.purpose,
+            BankStatementRow.counterparty_name,
+            BankStatementRow.plan_status,
+        ))
+        .where(*row_conditions)
         .order_by(BankStatementRow.id)
         .with_for_update()
     ).all()
@@ -1885,8 +2004,16 @@ def _replan_rules(db: Session, book_id: int) -> None:
     by_code: dict[str, list[BankStatementRule]] = {}
     for rule in list_rules(db, book_id):
         by_code.setdefault(rule.account_subject_code, []).append(rule)
-    codes = {s.id: s.account_subject_code for s in db.scalars(
-        select(BankStatement).where(BankStatement.book_id == book_id)).all()}
+    statement_query = select(
+        BankStatement.id, BankStatement.account_subject_code
+    ).where(BankStatement.book_id == book_id)
+    if scope is not None:
+        statement_query = statement_query.where(
+            BankStatement.account_subject_code.in_(scope))
+    codes = {
+        statement_id: code
+        for statement_id, code in db.execute(statement_query).all()
+    }
     children = _children_of(db, [row.id for row in rows])
     for row in rows:
         pseudo = _pseudo_row(row)
@@ -1901,18 +2028,29 @@ def _replan_rules(db: Session, book_id: int) -> None:
                       "source": PLAN_RULE}]
         elif subject_id:
             plan_status = PLAN_NONE
-        _write_plan_subjects(db, row, items, PLAN_RULE,
-                             existing=children.get(row.id) or [])
+        existing = children.get(row.id) or []
+        unchanged = (
+            (not items and not existing)
+            or (
+                len(items) == 1
+                and len(existing) == 1
+                and int(existing[0].subject_id) == int(items[0]["subject_id"])
+                and existing[0].amount == items[0]["amount"]
+                and existing[0].source == PLAN_RULE
+                and int(existing[0].sort_no or 0) == 1
+            )
+        )
+        if not unchanged:
+            _write_plan_subjects(db, row, items, PLAN_RULE,
+                                 existing=existing, flush=False, expire=False)
         row.plan_status = plan_status
     db.flush()
+    for row in rows:
+        db.expire(row, ["plan_subjects"])
 
 
-def serialize_rule(db: Session, rule: BankStatementRule) -> dict[str, Any]:
-    subject = db.get(Subject, rule.subject_id)
-    account = db.scalar(select(Subject).where(
-        Subject.book_id == rule.book_id,
-        Subject.code == (rule.account_subject_code or ""),
-    ).limit(1)) if rule.account_subject_code else None
+def _rule_payload(rule: BankStatementRule, subject: Optional[Subject],
+                  account: Optional[Subject]) -> dict[str, Any]:
     return {
         "id": rule.id,
         #: 这条规则管哪张卡。**空串 = 还没指定卡**（迁移 0079 留下的老规则），
@@ -1929,6 +2067,56 @@ def serialize_rule(db: Session, rule: BankStatementRule) -> dict[str, Any]:
         "active": rule.active,
         "summary_template": rule.summary_template or "",
     }
+
+
+def serialize_rule(db: Session, rule: BankStatementRule) -> dict[str, Any]:
+    subject = db.get(Subject, rule.subject_id)
+    account = db.scalar(select(Subject).where(
+        Subject.book_id == rule.book_id,
+        Subject.code == (rule.account_subject_code or ""),
+    ).order_by(Subject.year.desc(), Subject.id.desc()).limit(1)) \
+        if rule.account_subject_code else None
+    return _rule_payload(rule, subject, account)
+
+
+def serialize_rules(db: Session, rules: Iterable[BankStatementRule]) -> list[dict[str, Any]]:
+    """批量序列化规则：科目与卡名称各一次查询，不随规则条数增长。"""
+    rows = list(rules)
+    if not rows:
+        return []
+    subject_ids = sorted({int(rule.subject_id) for rule in rows if rule.subject_id})
+    subjects = (
+        {int(subject.id): subject for subject in db.scalars(
+            select(Subject).where(Subject.id == any_(subject_ids))
+        ).all()}
+        if subject_ids else {}
+    )
+    wanted: dict[int, set[str]] = {}
+    for rule in rows:
+        code = rule.account_subject_code or ""
+        if code:
+            wanted.setdefault(int(rule.book_id), set()).add(code)
+    accounts: dict[tuple[int, str], Subject] = {}
+    if wanted:
+        clauses = [
+            and_(Subject.book_id == book_id, Subject.code == any_(sorted(codes)))
+            for book_id, codes in wanted.items()
+        ]
+        for subject in db.scalars(
+            select(Subject)
+            .where(or_(*clauses))
+            .order_by(Subject.year.desc(), Subject.id.desc())
+        ).all():
+            accounts.setdefault(
+                (int(subject.book_id), subject.code or ""), subject)
+    return [
+        _rule_payload(
+            rule,
+            subjects.get(int(rule.subject_id)) if rule.subject_id else None,
+            accounts.get((int(rule.book_id), rule.account_subject_code or "")),
+        )
+        for rule in rows
+    ]
 
 
 # ----------------------------------------------------------------------
@@ -2142,7 +2330,8 @@ def _serialize_plan_subjects(items: list[BankStatementRowSubject],
 
 def _write_plan_subjects(db: Session, row: BankStatementRow,
                          items: list[dict[str, Any]], source: str,
-                         existing: list[BankStatementRowSubject] | None = None
+                         existing: list[BankStatementRowSubject] | None = None,
+                         *, flush: bool = True, expire: bool = True,
                          ) -> None:
     """把一行的对方科目整个换掉。
 
@@ -2164,6 +2353,9 @@ def _write_plan_subjects(db: Session, row: BankStatementRow,
     **写完把关系属性 expire 掉**：会话里那份 ``row.plan_subjects`` 可能还
     留着刚删掉的旧行（它是被 ``db.delete`` 删的，不是从集合里摘掉的），
     谁再读它就会读到已经不在库里的行。expire 之后下次访问重新读库。
+
+    ``flush=False`` / ``expire=False`` 供批量重算把删除与新增合成一次
+    落库，并在整批结尾统一过期关系属性；单行写入口保持默认行为。
     """
     olds = list(existing) if existing is not None else list(row.plan_subjects)
     # **先记下旧的人工摘要，再删** —— 删完就查不到了。
@@ -2180,7 +2372,8 @@ def _write_plan_subjects(db: Session, row: BankStatementRow,
             kept.setdefault(int(old.subject_id), []).append(text)
     for old in olds:
         db.delete(old)
-    db.flush()
+    if flush:
+        db.flush()
     for index, item in enumerate(items, start=1):
         subject_id = int(item["subject_id"])
         # ``summary`` **没给** = 沿用同一科目上原来那句（``None``）；
@@ -2199,8 +2392,10 @@ def _write_plan_subjects(db: Session, row: BankStatementRow,
             sort_no=index,
             summary_override=summary,
         ))
-    db.flush()
-    db.expire(row, ["plan_subjects"])
+    if flush:
+        db.flush()
+    if expire:
+        db.expire(row, ["plan_subjects"])
 
 
 def _plan_status_of(items: list[Any],
@@ -2324,16 +2519,19 @@ def list_statements(db: Session, book_id: int) -> list[dict[str, Any]]:
         status_by_stmt.setdefault(s_int, {})[st] = int(cnt)
         pending_by_stmt[s_int] = pending_by_stmt.get(s_int, 0) + int(pend or 0)
 
-    all_open_rows = db.scalars(
-        select(BankStatementRow).where(
-            BankStatementRow.book_id == book_id,
-            BankStatementRow.statement_id == any_(stmt_ids),
-            BankStatementRow.status == STATUS_OPEN,
-            BankStatementRow.direction.in_((DIRECTION_IN, DIRECTION_OUT)),
-            BankStatementRow.matched_voucher_id.is_(None),
+    all_open_rows = [
+        _OpenRow(*row)
+        for row in db.execute(
+            select(*_OPEN_ROW_COLUMNS).where(
+                BankStatementRow.book_id == book_id,
+                BankStatementRow.statement_id == any_(stmt_ids),
+                BankStatementRow.status == STATUS_OPEN,
+                BankStatementRow.direction.in_((DIRECTION_IN, DIRECTION_OUT)),
+                BankStatementRow.matched_voucher_id.is_(None),
+            )
         )
-    ).all()
-    open_rows_by_stmt: dict[int, list[BankStatementRow]] = {sid: [] for sid in stmt_ids}
+    ]
+    open_rows_by_stmt: dict[int, list[_OpenRow]] = {sid: [] for sid in stmt_ids}
     claimed_inv_ids: set[int] = set()
     for r in all_open_rows:
         open_rows_by_stmt.setdefault(int(r.statement_id), []).append(r)
@@ -2585,8 +2783,8 @@ def _parse_plan_payload(db: Session, book_id: int, row: BankStatementRow,
         return []
     if not isinstance(raw, list):
         raise ValueError("对方科目必须是一个列表")
-    items: list[dict[str, Any]] = []
-    total = Decimal("0")
+    pending: list[tuple[dict[str, Any], int]] = []
+    subject_ids: set[int] = set()
     for entry in raw:
         if not isinstance(entry, dict):
             raise ValueError("对方科目的每一项都要有科目与金额")
@@ -2594,10 +2792,26 @@ def _parse_plan_payload(db: Session, book_id: int, row: BankStatementRow,
         if subject_id in (None, "", 0):
             raise ValueError("对方科目不能为空")
         try:
-            subject = db.get(Subject, int(subject_id))
+            subject_id = int(subject_id)
         except (TypeError, ValueError):
             raise ValueError("对方科目的 id 必须是整数")
-        if subject is None or subject.book_id != book_id:
+        pending.append((entry, subject_id))
+        subject_ids.add(subject_id)
+    subjects = {
+        subject.id: subject
+        for subject in db.scalars(
+            select(Subject).where(
+                Subject.book_id == book_id,
+                Subject.id.in_(subject_ids),
+            )
+        ).all()
+    } if subject_ids else {}
+
+    items: list[dict[str, Any]] = []
+    total = Decimal("0")
+    for entry, subject_id in pending:
+        subject = subjects.get(subject_id)
+        if subject is None:
             raise ValueError("选择的科目不属于本账套")
         if not subject.is_leaf:
             raise ValueError(f"「{subject.code} {subject.name}」不是末级科目")
@@ -2789,6 +3003,72 @@ def _voucher_covers(db: Session, book_id: int, statement: BankStatement,
         .limit(1)
     ).first()
     return hit is not None
+
+
+def _voucher_cover_flags(
+        db: Session, book_id: int, rows: Iterable[BankStatementRow],
+        voucher_ids: Iterable[int]) -> dict[tuple[int, int], bool]:
+    """批量判断若干凭证是否覆盖若干流水行。
+
+    编辑、拆分凭证时会一次解除或改挂一张凭证下的所有流水。逐行走
+    :func:`_voucher_covers` 会让分录查询随流水行数线性增长；这里一次取回
+    凭证分录、对账单账户和匹配键，保持同一口径，但查询数固定。
+    """
+    row_list = list(rows)
+    ids = sorted({int(voucher_id) for voucher_id in voucher_ids})
+    result = {
+        (int(row.id), voucher_id): False
+        for row in row_list
+        for voucher_id in ids
+    }
+    if not row_list or not ids:
+        return result
+
+    valid_vouchers = set(db.scalars(
+        select(Voucher.id).where(
+            Voucher.id.in_(ids),
+            Voucher.book_id == book_id,
+            Voucher.status.in_(("POSTED", "UNPOSTED")),
+        )
+    ).all())
+    if not valid_vouchers:
+        return result
+
+    statement_ids = sorted({int(row.statement_id) for row in row_list})
+    account_code_by_statement = {
+        int(statement_id): code
+        for statement_id, code in db.execute(
+            select(BankStatement.id, Subject.code)
+            .join(Subject, Subject.id == BankStatement.account_subject_id)
+            .where(BankStatement.id.in_(statement_ids))
+        ).all()
+    }
+
+    cover_keys: dict[int, set[tuple[str, str, Decimal]]] = {
+        voucher_id: set() for voucher_id in valid_vouchers
+    }
+    for voucher_id, code, direction, amount in db.execute(
+        select(Entry.voucher_id, Subject.code, Entry.direction, Entry.amount)
+        .join(Subject, Subject.id == Entry.subject_id)
+        .where(
+            Entry.voucher_id.in_(valid_vouchers),
+            Subject.book_id == book_id,
+        )
+    ).all():
+        cover_keys[int(voucher_id)].add((code, direction, amount))
+
+    for row in row_list:
+        account_code = account_code_by_statement.get(int(row.statement_id))
+        if account_code is None or row.amount is None:
+            continue
+        entry_direction = allocate.cash_direction(row.direction)
+        if entry_direction is None:
+            continue
+        key = (account_code, entry_direction, row.amount)
+        for voucher_id in ids:
+            if voucher_id in valid_vouchers:
+                result[(int(row.id), voucher_id)] = key in cover_keys[voucher_id]
+    return result
 
 
 def confirm_row_review(db: Session, book_id: int, row_id: int,
@@ -3141,7 +3421,8 @@ def plan_vouchers(db: Session, book_id: int, statement_id: int,
     statement = _statement(db, book_id, statement_id)
     rows = db.scalars(select(BankStatementRow).where(
         BankStatementRow.statement_id == statement.id
-    ).order_by(BankStatementRow.seq)).all()
+    ).order_by(BankStatementRow.seq)
+     .execution_options(populate_existing=True)).all()
     children = _children_of(db, [row.id for row in rows])
     subject_ids = {item.subject_id for items in children.values() for item in items}
     subjects = _subjects_of(db, book_id, subject_ids)
@@ -3479,17 +3760,16 @@ def commit_vouchers(db: Session, book_id: int, statement_id: int,
     # 期间，再进入现有的流水行锁与制证流程。账套只有十二行一个年度的
     # 期间表，锁齐的规模很小，却让所有会同时改期间和流水的路径共用同一
     # 条锁序。
-    db.scalars(
+    periods = db.scalars(
         select(Period)
         .where(Period.book_id == book_id)
         .order_by(Period.ord)
         .with_for_update()
     ).all()
+    periods_by_month = {(period.year, period.month): period for period in periods}
     # 两个请求可能同时拿到同一份 plan。先锁住整份对账单的流水行，再重算
     # 清单；后到的请求会等前一个事务提交，随后看到 POSTED 状态而不再制证。
-    db.scalars(select(BankStatementRow).where(
-        BankStatementRow.statement_id == statement.id
-    ).with_for_update()).all()
+    _lock_statement_rows(db, statement.id)
     plan = plan_vouchers(db, book_id, statement_id)
     created: list[dict[str, Any]] = []
     failures: list[dict[str, Any]] = []
@@ -3497,10 +3777,33 @@ def commit_vouchers(db: Session, book_id: int, statement_id: int,
     # 一行一次查询就是几百次往返。
     rules = _rules_for_statement(db, statement)
     config = get_config(db, book_id)
-    children = _children_of(db, [item["id"] for item in plan["candidates"]])
+    candidate_ids = [int(item["id"]) for item in plan["candidates"]]
+    children = _children_of(db, candidate_ids)
+    candidate_rows = (
+        {
+            int(row.id): row
+            for row in db.scalars(
+                select(BankStatementRow).where(
+                    BankStatementRow.statement_id == statement.id,
+                    BankStatementRow.id.in_(candidate_ids),
+                ).execution_options(populate_existing=True)
+            ).all()
+        }
+        if candidate_ids else {}
+    )
+    subject_years = SubjectYearCache(db, book_id)
+    subject_years.preload([
+        statement.account_subject_id,
+        *(
+            item.subject_id
+            for items in children.values()
+            for item in items
+        ),
+    ])
+    number_allocator = VoucherNumberAllocator(db)
 
     for item in plan["candidates"]:
-        row = db.get(BankStatementRow, item["id"])
+        row = candidate_rows.get(int(item["id"]))
         if row is None or row.status != STATUS_OPEN:
             continue
         savepoint = db.begin_nested()
@@ -3509,7 +3812,10 @@ def commit_vouchers(db: Session, book_id: int, statement_id: int,
             voucher = _make_voucher_for_row(
                 db, book_id, statement, row, user,
                 plan_subjects=plan_items,
-                summary_template=_summary_template_for(rules, row, plan_items))
+                summary_template=_summary_template_for(rules, row, plan_items),
+                periods_by_month=periods_by_month,
+                subject_years=subject_years,
+                number_allocator=number_allocator)
             row.status = STATUS_POSTED
             row.matched_voucher_id = voucher.id
             # 上一次失败留下的原因到此作废 —— 错误还在的话，界面会对着
@@ -3525,6 +3831,12 @@ def commit_vouchers(db: Session, book_id: int, statement_id: int,
             })
         except Exception as exc:  # noqa: BLE001 —— 单行失败不许连累整批
             savepoint.rollback()
+            failed_period = (
+                periods_by_month.get((row.tx_date.year, row.tx_date.month))
+                if row.tx_date is not None else None
+            )
+            if failed_period is not None:
+                number_allocator.reset(failed_period.id)
             message = str(exc) or exc.__class__.__name__
             # **保留失败前的 plan_status**：改制证失败为 PENDING 的话，
             # 界面显示「对方科目待确认」，而这一行其实有科目、只是这次没
@@ -3544,7 +3856,10 @@ def commit_vouchers(db: Session, book_id: int, statement_id: int,
 def _make_voucher_for_row(db: Session, book_id: int, statement: BankStatement,
                           row: BankStatementRow, user: SysUser, *,
                           plan_subjects: list[BankStatementRowSubject] | None = None,
-                          summary_template: str = ""):
+                          summary_template: str = "",
+                          periods_by_month: dict[tuple[int, int], Period] | None = None,
+                          subject_years: SubjectYearCache | None = None,
+                          number_allocator: VoucherNumberAllocator | None = None):
     """一条流水 → 一张凭证。
 
     **对方科目可以有好几个**，所以分录不止两条：现金那一条 + 对方那几条。
@@ -3564,13 +3879,20 @@ def _make_voucher_for_row(db: Session, book_id: int, statement: BankStatement,
     items = list(plan_subjects) if plan_subjects is not None else list(row.plan_subjects)
     if not items:
         raise ValueError("对方科目还没确定")
-    period = find_period(db, book_id, row.tx_date)
+    period = (
+        periods_by_month.get((row.tx_date.year, row.tx_date.month))
+        if periods_by_month is not None else None
+    )
+    if period is None:
+        period = find_period(db, book_id, row.tx_date)
     if period.locked:
         raise ValueError(f"{period.code} 已结账，不能新增凭证")
 
-    mapping, missing = _remap_subjects(
-        db, book_id, period.year,
-        [statement.account_subject_id] + [item.subject_id for item in items])
+    subject_ids = [statement.account_subject_id] + [item.subject_id for item in items]
+    if subject_years is None:
+        mapping, missing = _remap_subjects(db, book_id, period.year, subject_ids)
+    else:
+        mapping, missing = subject_years.remap(period.year, subject_ids)
     if missing:
         raise ValueError(
             f"这些科目在 {period.year} 年度的科目表里不存在：{'、'.join(missing)}。"
@@ -3610,6 +3932,9 @@ def _make_voucher_for_row(db: Session, book_id: int, statement: BankStatement,
         # 归到 IMPORT 与它本来的意思一致 —— 不改那个 CHECK 约束。
         source="IMPORT",
         commit=False,
+        period_id=period.id,
+        preloaded_subjects=subject_years.subjects if subject_years is not None else None,
+        number_allocator=number_allocator,
     )
 
 
@@ -3818,13 +4143,18 @@ def reconcile_balance(db: Session, book_id: int, statement_id: int,
 
     # 未入账流水的净额：收入减支出。**只算这个账户的**。
     if open_rows is _UNSET:
-        stmt_open_rows = db.scalars(select(BankStatementRow).where(
-            BankStatementRow.book_id == book_id,
-            BankStatementRow.statement_id == statement.id,
-            BankStatementRow.status == STATUS_OPEN,
-            BankStatementRow.direction.in_((DIRECTION_IN, DIRECTION_OUT)),
-            BankStatementRow.matched_voucher_id.is_(None),
-        )).all()
+        stmt_open_rows = [
+            _OpenRow(*row)
+            for row in db.execute(
+                select(*_OPEN_ROW_COLUMNS).where(
+                    BankStatementRow.book_id == book_id,
+                    BankStatementRow.statement_id == statement.id,
+                    BankStatementRow.status == STATUS_OPEN,
+                    BankStatementRow.direction.in_((DIRECTION_IN, DIRECTION_OUT)),
+                    BankStatementRow.matched_voucher_id.is_(None),
+                )
+            )
+        ]
     else:
         stmt_open_rows = list(open_rows)
     if committed_invoice_ids is _UNSET:

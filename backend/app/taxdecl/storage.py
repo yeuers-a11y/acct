@@ -12,13 +12,17 @@
 """
 from __future__ import annotations
 
+import hashlib
 import os
 import tempfile
 from pathlib import Path
 
 from app.core.config import settings
+from app.core.durable_files import replace_durable, sync_file
 
 __all__ = ["root", "relative_name", "path_for", "save_bytes", "remove"]
+
+_HASH_CHUNK = 64 * 1024
 
 
 def root() -> Path:
@@ -49,12 +53,21 @@ def save_bytes(book_id: int, sha256: str, data: bytes) -> str:
     target = path_for(relative)
     target.parent.mkdir(parents=True, exist_ok=True)
     if target.exists():
-        return relative
+        try:
+            digest = hashlib.sha256()
+            with target.open("rb") as existing:
+                while chunk := existing.read(_HASH_CHUNK):
+                    digest.update(chunk)
+            if digest.hexdigest() == sha256:
+                return relative
+        except OSError:
+            pass
     fd, temp = tempfile.mkstemp(prefix=".upload-", suffix=".pdf", dir=target.parent)
     try:
         with os.fdopen(fd, "wb") as handle:
             handle.write(data)
-        os.replace(temp, target)
+            sync_file(handle)
+        replace_durable(temp, target)
     except Exception:
         try:
             os.unlink(temp)

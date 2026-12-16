@@ -2,16 +2,66 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
+import stat
 import tempfile
+from datetime import datetime, timezone
 from pathlib import Path
 
 from app.core.config import settings
+from app.core.durable_files import replace_durable, sync_file, sync_path
+
+logger = logging.getLogger("cwq")
+
+#: 上传、合并与来源清单的临时文件命名都只在本模块内产生。超过这个时长
+#: 仍未改名/删除的只可能是进程被强杀后的孤儿；不能按「当前没有请求」判断，
+#: 因为同一目录可能同时有其他 worker 在上传。
+STALE_TEMP_HOURS = 6
+_TEMP_PATTERNS = (".upload-*", ".*.tmp")
+
 
 def root() -> Path:
     path = Path(settings.invoice_storage_dir).expanduser()
     path.mkdir(parents=True, exist_ok=True)
     return path
+
+
+def prune_stale_temps(*, now: datetime | None = None) -> int:
+    """删除超过保留窗口的本模块临时文件，返回删除数量。
+
+    ``fail_interrupted_parses`` 只能按数据库里的批次收尾；上传请求或合并
+    进程在数据库行建立/提交之前被强杀时，磁盘上还会留下 ``.upload-*`` 或
+    ``.*.tmp``。这些文件不在任何批次路径里，过期后永远不会再被访问。
+
+    只匹配本模块生成的两类隐藏文件名，并要求 mtime 超过窗口：
+    - 不碰正式原件（``batch_*.pdf``、uuid 文件）；
+    - 不碰其他 worker 正在写入的新临时文件；
+    - 单条清理失败只告警，不能反过来阻止服务启动。
+    """
+    base = Path(settings.invoice_storage_dir).expanduser()
+    if not base.is_dir():
+        return 0
+    moment = now or datetime.now(timezone.utc)
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    cutoff = moment.timestamp() - STALE_TEMP_HOURS * 3600
+    removed = 0
+    for pattern in _TEMP_PATTERNS:
+        for path in base.glob(pattern):
+            try:
+                info = path.lstat()
+                if not stat.S_ISREG(info.st_mode) or info.st_mtime >= cutoff:
+                    continue
+                path.unlink()
+                removed += 1
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                logger.warning("清理过期发票临时文件失败（跳过 %s）：%s", path, exc)
+    if removed:
+        logger.warning("清理了 %d 份过期的发票临时文件（%s）", removed, base)
+    return removed
 
 
 def _write_temp(directory: Path, writer) -> str:
@@ -25,6 +75,7 @@ def _write_temp(directory: Path, writer) -> str:
     try:
         with os.fdopen(fd, "wb") as handle:
             writer(handle)
+            sync_file(handle)
     except Exception:
         try:
             os.unlink(temp_name)
@@ -50,7 +101,7 @@ def promote(temp_relative: str, final_relative: str) -> str:
     **改名而不是重写**：内容原样保留（单文件上传时落盘的就是用户传上来的
     原文件，一个字节都不改 —— 这是既有行为，改名天然满足）。
     """
-    os.replace(path_for(temp_relative), path_for(final_relative))
+    replace_durable(path_for(temp_relative), path_for(final_relative))
     return final_relative
 
 
@@ -110,7 +161,8 @@ def merge_pdfs(sources: list[tuple[str, str]], batch_id: int) -> str:
         document.save(temp_name)
         document.close()
         document = None
-        os.replace(temp_name, target)
+        sync_path(temp_name)
+        replace_durable(temp_name, target)
     except Exception:
         if document is not None:
             document.close()
@@ -132,10 +184,24 @@ def write_sources(batch_id: int, sources: list[tuple[str, str]]) -> None:
     合并挪到后台任务之后（用户 2026-11-03：上传后不许再等合并），而**原始
     文件名只在这份清单里有** —— 合并完就算页码来源，随即删掉。
     """
-    path_for(sources_name(batch_id)).write_text(
-        json.dumps([{"name": name, "file": relative} for name, relative in sources],
-                   ensure_ascii=False),
-        encoding="utf-8")
+    directory = root()
+    target = path_for(sources_name(batch_id))
+    fd, temp_name = tempfile.mkstemp(
+        prefix=f".{target.name}.", suffix=".tmp", dir=directory)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(json.dumps(
+                [{"name": name, "file": relative}
+                 for name, relative in sources],
+                ensure_ascii=False).encode("utf-8"))
+            sync_file(handle)
+        replace_durable(temp_name, target)
+    except Exception:
+        try:
+            os.unlink(temp_name)
+        except OSError:
+            pass
+        raise
 
 
 def read_sources(batch_id: int) -> list[tuple[str, str]]:

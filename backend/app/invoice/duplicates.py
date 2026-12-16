@@ -46,7 +46,7 @@ from datetime import date
 from decimal import Decimal
 from typing import Any, Iterable, Sequence
 
-from sqlalchemy import select
+from sqlalchemy import select, tuple_
 from sqlalchemy.orm import Session
 
 from app.accounting.util import money
@@ -126,15 +126,24 @@ def find_matches(
     items: list[Probe] = list(probes)
     if not items:
         return {}
+    keys = {
+        (p.period_ord, p.direction, p.amount, p.subject_id)
+        for p in items
+    }
     stmt = (
-        select(Entry, Voucher)
+        select(
+            Entry.period_ord, Entry.direction, Entry.amount,
+            Entry.subject_id, Entry.summary,
+            Voucher.id, Voucher.voucher_no, Voucher.voucher_date,
+            Voucher.status, Voucher.source,
+        )
         .join(Voucher, Voucher.id == Entry.voucher_id)
         .where(
             Entry.book_id == book_id,
-            Entry.period_ord.in_({p.period_ord for p in items}),
-            Entry.direction.in_({p.direction for p in items}),
-            Entry.amount.in_({p.amount for p in items}),
-            Entry.subject_id.in_({p.subject_id for p in items}),
+            tuple_(
+                Entry.period_ord, Entry.direction,
+                Entry.amount, Entry.subject_id,
+            ).in_(sorted(keys)),
         )
     )
     exclude = {int(v) for v in exclude_voucher_ids if v}
@@ -145,32 +154,36 @@ def find_matches(
         return {}
     # 命中的科目未必是这张发票自己用的那些（手工记账用的科目五花八门），
     # 所以科目表在这里另查一次 —— 仍然是一次，不按分录逐条查。
+    subject_ids = {int(subject_id) for *_prefix, subject_id, _summary,
+                   _vid, _vno, _vdate, _vstatus, _vsource in rows}
     subjects = {
         row.id: row
         for row in db.scalars(
-            select(Subject).where(Subject.id.in_({entry.subject_id for entry, _ in rows}))
+            select(Subject).where(Subject.id.in_(subject_ids))
         ).all()
     }
     hits: dict[tuple[int, str, Decimal, int], list[dict[str, Any]]] = {}
-    for entry, voucher in rows:
-        amount = money(entry.amount)
-        key = (entry.period_ord, entry.direction, amount, entry.subject_id)
-        subject = subjects.get(entry.subject_id)
+    for (period_ord, direction, raw_amount, subject_id, summary,
+         voucher_id, voucher_no, voucher_date, voucher_status,
+         voucher_source) in rows:
+        amount = money(raw_amount)
+        key = (period_ord, direction, amount, subject_id)
+        subject = subjects.get(subject_id)
         hits.setdefault(key, []).append({
-            "voucher_id": voucher.id,
-            "voucher_no": voucher.voucher_no,
-            "voucher_date": voucher.voucher_date.isoformat() if voucher.voucher_date else "",
+            "voucher_id": voucher_id,
+            "voucher_no": voucher_no,
+            "voucher_date": voucher_date.isoformat() if voucher_date else "",
             # 已记账 / 未记账：用户手工做的那笔常常还没过账，但**重复的
             # 风险一样存在**（那张凭证迟早会被记账）。所以两种都列出来，
             # 让用户自己看是哪一张。
-            "voucher_status": voucher.status,
-            "voucher_source": voucher.source,
-            "subject_id": entry.subject_id,
+            "voucher_status": voucher_status,
+            "voucher_source": voucher_source,
+            "subject_id": subject_id,
             "subject_code": subject.code if subject else "",
             "subject_name": subject.name if subject else "",
-            "direction": entry.direction,
+            "direction": direction,
             "amount": format(amount, "f"),
-            "summary": entry.summary or "",
+            "summary": summary or "",
         })
     for found in hits.values():
         found.sort(key=lambda item: (item["voucher_date"], item["voucher_no"], item["voucher_id"]))

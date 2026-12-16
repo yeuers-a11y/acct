@@ -12,10 +12,11 @@ from __future__ import annotations
 import uuid
 from datetime import date, datetime, timezone
 from decimal import Decimal
+from types import SimpleNamespace
 
 import pytest
 from pydantic import ValidationError
-from sqlalchemy import select
+from sqlalchemy import event, select
 
 from app.accounting import mcp_actions as svc
 from app.accounting import subjects as svc_subjects
@@ -25,7 +26,7 @@ from app.mcp.auth import McpPrincipal, token_digest
 from app.mcp.errors import McpBadRequest, McpForbiddenError
 from app.models import (AuditLog, McpProposal, McpToken, Period, PeriodOpening,
                         Subject, SysUser, Voucher)
-from app.models.mcp_proposal import STATUS_APPLIED
+from app.models.mcp_proposal import STATUS_APPLIED, STATUS_PENDING
 
 PERIOD = "2026-09"
 WHEN = "2026-09-10"
@@ -463,6 +464,42 @@ def test_直接执行时业务校验没过要说清楚(db, book, subjects, admin
     assert "已经结账" in (failed[-1].detail or ""), "留痕要写清楚失败原因"
 
 
+def test_直接执行失败审计不依赖回滚后的提案对象(
+    db, book, admin_user, monkeypatch
+):
+    token = _token(db, admin_user)
+    created = _create(db, token, admin_user, book, [{
+        "action": "create_subject", "year": 2026, "code": "9925",
+        "name": "失败审计科目", "category": "ASSET"}])
+    db.expire_all()
+    row = db.get(McpProposal, created["id"])
+    row.status = STATUS_PENDING
+    db.commit()
+    db.refresh(row)
+    proposal_id = row.id
+    reason = row.reason
+
+    monkeypatch.setattr(svc, "lock_dependencies", lambda db_, row_: None)
+    monkeypatch.setattr(svc, "freshness_problem", lambda db_, row_: "账变了")
+    original_rollback = db.rollback
+
+    def rollback_and_detach():
+        original_rollback()
+        db.expunge_all()
+
+    monkeypatch.setattr(db, "rollback", rollback_and_detach)
+    with pytest.raises(svc.ProposalStale):
+        svc._execute_directly(db, _principal(token, admin_user), row)
+
+    with SessionLocal() as verify:
+        failed = verify.scalar(select(AuditLog).where(
+            AuditLog.action == "MCP_EXECUTE_FAILED",
+            AuditLog.entity_id == proposal_id))
+    assert failed is not None, "原会话已把提案对象摘掉，失败审计仍须用回滚前快照写成"
+    assert failed.after["reason"] == reason
+    assert failed.after["actions"] == ["create_subject"]
+
+
 def test_十二月重新结转不被年度结转凭证拖累(db, book, subjects, periods,
                                         admin_user, make_voucher):
     """年度结转那张「2026年 结转本年利润」也是 CARRY_FORWARD。
@@ -886,3 +923,145 @@ def test_删凭证提案先锁发票批次再锁期间_不与确认生成交叉�
     assert outcome and outcome[0].status_code == 200, outcome[0].text
     db.expire_all()
     assert db.scalar(select(Voucher.id).where(Voucher.id == voucher_id)) is None
+
+
+def test_MCP批量删除复用已锁定批次_查询数不随凭证数增长(
+        db, book, subjects, admin_user, make_voucher):
+    from app.models import InvoiceBatch, InvoiceRecord
+
+    voucher_ids: list[int] = []
+    batch_ids: list[int] = []
+    for index in range(6):
+        voucher = make_voucher(
+            f"2026-09-{10 + index}",
+            dr=[("1001", "10.00", "批量删除")],
+            cr=[("1002", "10.00", "批量删除")],
+        )
+        batch = InvoiceBatch(
+            book_id=book.id, filename=f"删除{index}.pdf", file_path="",
+            status="COMMITTED", total=1, committed_count=1, created_by="tester",
+        )
+        db.add(batch)
+        db.flush()
+        db.add(InvoiceRecord(
+            batch_id=batch.id, book_id=book.id, page_index=0,
+            invoice_no=f"MCP-DELETE-{index}", invoice_type="INPUT",
+            status="COMMITTED", payload={}, voucher_id=voucher.id,
+        ))
+        voucher_ids.append(voucher.id)
+        batch_ids.append(batch.id)
+    db.commit()
+
+    token = _token(db, admin_user)
+    proposal = _create(db, token, admin_user, book, [{
+        "action": "delete_voucher", "voucher_ids": voucher_ids}])
+    _pending(proposal)
+    row = db.get(McpProposal, proposal["id"])
+    svc.lock_dependencies(db, row)
+
+    statements: list[str] = []
+    bind = db.get_bind()
+
+    @event.listens_for(bind, "before_cursor_execute")
+    def _capture(conn, cursor, statement, params, context, executemany):  # noqa: ANN001
+        if statement.lstrip().upper().startswith("SELECT"):
+            statements.append(statement)
+
+    try:
+        svc._exec_delete_voucher(db, row, admin_user, row.operations[0])
+        db.flush()
+    finally:
+        event.remove(bind, "before_cursor_execute", _capture)
+
+    record_queries = [sql for sql in statements if "FROM invoice_record" in sql]
+    bank_queries = [sql for sql in statements if "FROM bank_statement_row" in sql]
+    # 释放前读关联、按批次回收计数、删除后核对占用；三者都不随凭证张数增长。
+    assert len(record_queries) == 3, record_queries
+    assert len(bank_queries) == 1, bank_queries
+    assert db.scalar(select(Voucher.id).where(
+        Voucher.id.in_(voucher_ids)).limit(1)) is None
+    records = db.scalars(select(InvoiceRecord).where(
+        InvoiceRecord.batch_id.in_(batch_ids)
+    )).all()
+    assert all(record.status == "READY" and record.voucher_id is None
+               for record in records)
+    batches = db.scalars(
+        select(InvoiceBatch).where(InvoiceBatch.id.in_(batch_ids))
+    ).all()
+    assert all(batch.committed_count == 0 and batch.status == "PENDING"
+               for batch in batches)
+
+
+def test_账务提案加锁一次补齐期间与凭证并预载分录(
+        db, book, subjects, admin_user, make_voucher):
+    voucher_ids = []
+    for month, day in ((9, 10), (9, 11), (10, 12), (10, 13)):
+        voucher = make_voucher(
+            f"2026-{month:02d}-{day:02d}",
+            dr=[("1001", "10.00", "批量删除")],
+            cr=[("1002", "10.00", "批量删除")],
+        )
+        voucher_ids.append(voucher.id)
+    token = _token(db, admin_user)
+    proposal = _create(db, token, admin_user, book, [{
+        "action": "delete_voucher", "voucher_ids": voucher_ids}])
+    row = db.get(McpProposal, proposal["id"])
+
+    statements: list[str] = []
+    bind = db.get_bind()
+
+    @event.listens_for(bind, "before_cursor_execute")
+    def _capture(conn, cursor, statement, params, context, executemany):  # noqa: ANN001
+        if statement.lstrip().upper().startswith("SELECT"):
+            statements.append(statement)
+
+    try:
+        svc.lock_dependencies(db, row)
+    finally:
+        event.remove(bind, "before_cursor_execute", _capture)
+
+    period_queries = [sql for sql in statements if "FROM period" in sql]
+    voucher_queries = [sql for sql in statements if "FROM voucher" in sql]
+    entry_queries = [sql for sql in statements if "FROM entry" in sql]
+    assert len(period_queries) == 1, period_queries
+    assert "FOR UPDATE" in period_queries[0]
+    assert len(voucher_queries) == 1, voucher_queries
+    assert "FOR UPDATE" in voucher_queries[0]
+    assert len(entry_queries) == 1, entry_queries
+    locked = db.scalars(
+        select(Voucher).where(Voucher.id.in_(voucher_ids))).all()
+    assert len(locked) == 4
+
+
+def test_跨年度提案合并加锁整段科目表(db, book):
+    row = SimpleNamespace(
+        book_id=book.id,
+        dependencies={
+            "periods": {},
+            "vouchers": {},
+            "subject_years": [book.start_year, 2099],
+        },
+    )
+    statements: list[str] = []
+    bind = db.get_bind()
+
+    @event.listens_for(bind, "before_cursor_execute")
+    def _capture(conn, cursor, statement, params, context, executemany):  # noqa: ANN001
+        if statement.lstrip().upper().startswith("SELECT"):
+            statements.append(statement)
+
+    try:
+        svc.lock_dependencies(db, row)
+    finally:
+        event.remove(bind, "before_cursor_execute", _capture)
+
+    period_queries = [sql for sql in statements if "FROM period" in sql]
+    subject_queries = [sql for sql in statements if "FROM subject" in sql]
+    assert len(period_queries) == 1, period_queries
+    assert "period.book_id =" in period_queries[0]
+    assert "period.year IN" in period_queries[0]
+    assert "FOR SHARE" in period_queries[0]
+    assert len(subject_queries) == 1, subject_queries
+    assert "subject.book_id =" in subject_queries[0]
+    assert "subject.year IN" in subject_queries[0]
+    assert "FOR UPDATE" in subject_queries[0]

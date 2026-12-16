@@ -298,6 +298,9 @@ class PeriodOpening(Base, TimestampMixin):
         # 期初汇总查询（ledger/engine._roll_up_openings：WHERE book_id = ?）
         # 原来**一个 book_id 索引都没有**，PG 只能扫全表再过滤。实测：见 0006。
         Index("ix_period_opening_book", "book_id", "period_id"),
+        # 删除科目、判断未解释期初时按科目查；唯一键以 period_id 打头，
+        # 挡不住这两条查询随全账期初行数增长。
+        Index("ix_period_opening_subject", "subject_id"),
         ForeignKeyConstraint(
             ["book_id", "period_id"], ["period.book_id", "period.id"],
             name="fk_period_opening_book_period_scope", ondelete="CASCADE",

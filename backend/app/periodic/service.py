@@ -427,12 +427,15 @@ def _resolve_codes(ctx, book_id, codes, year):
     **规则与摊销共用这一把尺子** —— 两边对「科目能不能记账」的判断必须是同一条，
     否则同一件事在两个入口给出两种结论。
     """
-    index = {_text(subject["code"]): subject for subject in ctx.subject_read(book_id, year)}
     wanted = []
     for raw in codes:
         code = _text(raw)
         if code and code not in wanted:
             wanted.append(code)
+    read_codes = getattr(ctx, "subject_read_codes", None)
+    rows = (read_codes(book_id, year, wanted) if read_codes is not None
+            else ctx.subject_read(book_id, year))
+    index = {_text(subject["code"]): subject for subject in rows}
     resolved, problems = {}, []
     for code in wanted:
         subject = index.get(code)
@@ -583,7 +586,15 @@ def _plan(ctx, book_id, year, month, only=None, include_done=False,
     11 月这张凭证准备好（日期仍写 11-25），而不是拖到 25 号才生成。手工记账、
     定时任务、结账补记三条路因此是同一个口径 —— 差在哪个月该补，就补哪个。
     """
-    rules = _rules_of(ctx, book_id)
+    return _plan_rule_rows(
+        ctx, book_id, _rules_of(ctx, book_id), year, month,
+        only=only, include_done=include_done, log_warnings=log_warnings,
+    )
+
+
+def _plan_rule_rows(ctx, book_id, rules, year, month, only=None,
+                    include_done=False, log_warnings=True):
+    """用给定的规则行构造计划；锁后复验只传刚锁住的那一行。"""
     if only:
         wanted = set(only)
         rules = [row for row in rules if row.get("id") in wanted]
@@ -775,8 +786,8 @@ def _execute(ctx, book_id, year, month, only, trigger):
             skipped.append({"id": rule_id, "name": _text(initial["rule"].get("name")),
                             "reason": "规则不存在，可能已被删除"})
             continue
-        current, current_skipped, current_problems = _plan(
-            ctx, book_id, year, month, only=[rule_id])
+        current, current_skipped, current_problems = _plan_rule_rows(
+            ctx, book_id, [row], year, month, only=[rule_id])
         skipped.extend(current_skipped)
         if current_problems:
             failed.append({"id": rule_id, "name": _text(row.get("name")),
@@ -1039,7 +1050,15 @@ def _amort_plan(ctx, book_id, year, month, only=None, include_done=False):
     与规则那边的 ``_plan`` 是一套口径：**先查台账，命中就算已摊过**，页面因此
     能在生成之前先给人看一遍。
     """
-    plans = _plans_of(ctx, book_id)
+    return _amort_plan_rows(
+        ctx, book_id, _plans_of(ctx, book_id), year, month,
+        only=only, include_done=include_done,
+    )
+
+
+def _amort_plan_rows(ctx, book_id, plans, year, month, only=None,
+                     include_done=False):
+    """用给定的计划行构造摊销方案；锁后复验只传刚锁住的那一行。"""
     if only:
         wanted = set(only)
         plans = [row for row in plans if row.get("id") in wanted]
@@ -1105,8 +1124,8 @@ def _execute_amort(ctx, book_id, year, month, only, trigger):
             skipped.append({"id": plan_id, "name": _text(initial["plan"].get("name")),
                             "reason": "摊销计划不存在，可能已被删除"})
             continue
-        current, current_skipped, current_problems = _amort_plan(
-            ctx, book_id, year, month, only=[plan_id])
+        current, current_skipped, current_problems = _amort_plan_rows(
+            ctx, book_id, [row], year, month, only=[plan_id])
         skipped.extend(current_skipped)
         if current_problems:
             failed.append({"id": plan_id, "name": _text(row.get("name")),

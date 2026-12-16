@@ -124,6 +124,60 @@ def test_明细账行里的字段一个都不少(db, book, periods, subjects, ma
     assert row["voucher_id"], "凭证 id 没了"
 
 
+def test_明细账分录查询使用服务端流式游标(
+        db, book, periods, subjects, make_voucher, monkeypatch):
+    make_voucher("2026-01-10", dr=[("1001", 100, "现金收入")],
+                 cr=[("5001", 100, "收入")], posted=True)
+    seen: list[dict] = []
+    original = db.execute
+
+    def spy(stmt, *args, **kwargs):
+        sql = str(stmt).lower()
+        if "from entry" in sql and "order by" in sql:
+            seen.append(dict(stmt.get_execution_options()))
+        return original(stmt, *args, **kwargs)
+
+    monkeypatch.setattr(db, "execute", spy)
+    queries.detail_ledger(
+        db, book.id, subjects["1001"].id,
+        periods[1], periods[1], include_unposted=False)
+
+    assert seen
+    assert all(opts.get("stream_results") and opts.get("yield_per")
+               for opts in seen), seen
+
+
+def test_流式分录游标提前关闭也会释放():
+    class Result:
+        closed = False
+
+        def tuples(self):
+            return self
+
+        def __iter__(self):
+            return iter([(1,), (2,)])
+
+        def close(self):
+            self.closed = True
+
+    class Db:
+        def __init__(self):
+            self.result = Result()
+            self.options = {}
+
+        def execute(self, stmt):
+            self.options = dict(stmt.get_execution_options())
+            return self.result
+
+    fake = Db()
+    rows = queries._stream_rows(fake, select(1))
+    assert next(rows) == (1,)
+    rows.close()
+    assert fake.result.closed
+    assert fake.options["stream_results"] is True
+    assert fake.options["yield_per"] == queries._STREAM_BATCH
+
+
 # --------------------------------------------------------------------- 2. 缓存上界
 
 

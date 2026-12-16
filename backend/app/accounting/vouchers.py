@@ -5,12 +5,14 @@ import re
 from collections import Counter
 from datetime import date, datetime, timezone
 from decimal import Decimal
-from typing import Optional, Sequence
+from typing import Iterable, Optional, Sequence
 
 from sqlalchemy import (Integer, Numeric, Select, and_, any_, exists, false, func,
-                        intersect, not_, or_, select, tuple_, union)
+                        insert, inspect as sa_inspect, intersect, not_, or_, select,
+                        tuple_, union)
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session, aliased, selectinload
+from sqlalchemy.orm import Session, aliased, load_only, selectinload
+from sqlalchemy.orm.attributes import set_committed_value
 
 from app.accounting import organize as svc_organize
 from app.accounting.audit_helper import log, voucher_snapshot
@@ -28,6 +30,7 @@ from app.models import (BankStatementRow, Book, Entry, InvoiceRecord, Period,
 # 凭证号在期间内唯一。撞号时数据库只会说「违反唯一约束」，看到的人
 # 不知道该改哪个字段，所以把它翻成人话时要认得出**是哪一条**约束。
 _NO_UNIQUE = "uq_voucher_period_no"
+_MAX_NUMBER_ATTEMPTS = 32
 
 
 def _is_no_collision(exc: IntegrityError) -> bool:
@@ -129,7 +132,103 @@ def next_voucher_no(db: Session, period: Period, prefix: str = "记") -> str:
     return f"{prefix}{int(top or 0) + 1:0{svc_organize.NO_WIDTH}d}"
 
 
+class VoucherNumberAllocator:
+    """同一事务内批量发号：每个期间只读一次前缀和最大号。"""
+
+    def __init__(self, db: Session) -> None:
+        self.db = db
+        self._prefixes: dict[int, str] = {}
+        self._next_seq: dict[tuple[int, str], int] = {}
+
+    def prefix_for(self, period: Period) -> str:
+        prefix = self._prefixes.get(period.id)
+        if prefix is None:
+            prefix = svc_organize.period_prefix(self.db, period, fallback="记")
+            self._prefixes[period.id] = prefix
+        return prefix
+
+    def next(self, period: Period, prefix: str | None = None) -> str:
+        prefix = prefix or self.prefix_for(period)
+        key = (period.id, prefix)
+        seq = self._next_seq.get(key)
+        if seq is None:
+            number = next_voucher_no(self.db, period, prefix=prefix)
+            _, current = svc_organize.split_no(number)
+            self._next_seq[key] = current + 1
+            return number
+        number = f"{prefix}{seq:0{svc_organize.NO_WIDTH}d}"
+        self._next_seq[key] = seq + 1
+        return number
+
+    def refresh(self, period: Period, prefix: str) -> str:
+        number = next_voucher_no(self.db, period, prefix=prefix)
+        _, current = svc_organize.split_no(number)
+        self._next_seq[(period.id, prefix)] = current + 1
+        return number
+
+    def reset(self, period_id: int) -> None:
+        """某次发号所在事务已回滚时，丢弃本地基准，下次重新从库里读。"""
+        self._prefixes.pop(period_id, None)
+        for key in [key for key in self._next_seq if key[0] == period_id]:
+            self._next_seq.pop(key, None)
+
+
 # --------------------------------------------------------------------- 插入位
+
+
+def _insert_slot_plan(
+        db: Session, anchor: Voucher, position: str = "before",
+) -> tuple[dict, list[tuple[Voucher, str]], dict[str, int]]:
+    """计算插入号池，同时带回要改号的凭证与当前全量占用索引。
+
+    调用方拿到计划后，只要仍持有「期间 → 参照凭证」的锁，就能原样交给
+    :func:`_apply_shift`，不必再扫一遍整期号池。``populate_existing``
+    保证会话里缓存的旧号不会遮住数据库刚刚提交的新号。
+    """
+    if position not in ("before", "after"):
+        raise ValueError("插入位置只能是 before 或 after")
+    # 参照凭证自己的号先归一：库里有历史遗留的「记-0003」时，顺延出来的号
+    # 也必须是「记0004」，不能一半新形态一半旧形态。比较用的序号来自归一后的号，
+    # 所以下面每张参与比较的凭证也要归一 —— 否则「记-」和「记」是两个不相等的
+    # 前缀，那几张根本不会被顺延，会当场撞 uq_voucher_period_no。
+    canon_anchor = svc_organize.normalize_no(anchor.voucher_no)
+    prefix, seq = svc_organize.split_no(canon_anchor or anchor.voucher_no)
+    if seq == 0:
+        raise ValueError(
+            f"凭证号 {anchor.voucher_no} 不是「凭证字 + 序号」，插入凭证要照着它顺位，请先整理凭证"
+        )
+    if position == "after":
+        seq += 1
+    rows = list(db.scalars(
+        select(Voucher)
+        .where(Voucher.period_id == anchor.period_id)
+        .execution_options(populate_existing=True)
+    ).all())
+    existing_by_no = {v.voucher_no: v.id for v in rows}
+    candidates: list[tuple[Voucher, str, str]] = []
+    for v in rows:
+        canon = svc_organize.normalize_no(v.voucher_no)
+        p, s = svc_organize.split_no(canon or v.voucher_no)
+        # before 顺延「参照及其以后」；after 顺延「>= 新号」，而新号已经
+        # 比参照大 1，所以参照自己（s = 原序号）不满足 s >= seq，天然不动。
+        if p == prefix and s >= seq:
+            to = f"{prefix}{s + 1:0{svc_organize.NO_WIDTH}d}"
+            candidates.append((v, v.voucher_no, to))
+    candidates.sort(key=lambda item: item[1])
+    moved = [
+        {"id": v.id, "from": old_no, "to": new_no}
+        for v, old_no, new_no in candidates
+    ]
+    targets = [(v, new_no) for v, _old_no, new_no in candidates]
+    slot = {
+        "prefix": prefix,
+        "seq": seq,
+        "no": f"{prefix}{seq:0{svc_organize.NO_WIDTH}d}",
+        "anchor_no": anchor.voucher_no,
+        "position": position,
+        "moved": moved,
+    }
+    return slot, targets, existing_by_no
 
 
 def insert_slot(db: Session, anchor: Voucher, position: str = "before") -> dict:
@@ -153,54 +252,27 @@ def insert_slot(db: Session, anchor: Voucher, position: str = "before") -> dict:
     这里只算不改。改号和建凭证必须落在同一个事务里：中途放弃一张空凭证，
     后面那叠号就该原封不动 —— 空凭证占着号、把别的凭证顶走，才是真事故。
     """
-    if position not in ("before", "after"):
-        raise ValueError("插入位置只能是 before 或 after")
-    # 参照凭证自己的号先归一：库里有历史遗留的「记-0003」时，顺延出来的号
-    # 也必须是「记0004」，不能一半新形态一半旧形态。比较用的序号来自归一后的号，
-    # 所以下面每张参与比较的凭证也要归一 —— 否则「记-」和「记」是两个不相等的
-    # 前缀，那几张根本不会被顺延，会当场撞 uq_voucher_period_no。
-    canon_anchor = svc_organize.normalize_no(anchor.voucher_no)
-    prefix, seq = svc_organize.split_no(canon_anchor or anchor.voucher_no)
-    if seq == 0:
-        raise ValueError(
-            f"凭证号 {anchor.voucher_no} 不是「凭证字 + 序号」，插入凭证要照着它顺位，请先整理凭证"
-        )
-    if position == "after":
-        seq += 1
-    rows = list(db.scalars(
-        select(Voucher).where(Voucher.period_id == anchor.period_id)
-    ).all())
-    moved = []
-    for v in rows:
-        canon = svc_organize.normalize_no(v.voucher_no)
-        p, s = svc_organize.split_no(canon or v.voucher_no)
-        # before 顺延「参照及其以后」；after 顺延「>= 新号」，而新号已经
-        # 比参照大 1，所以参照自己（s = 原序号）不满足 s >= seq，天然不动。
-        if p == prefix and s >= seq:
-            moved.append({"id": v.id, "from": v.voucher_no,
-                          "to": f"{prefix}{s + 1:0{svc_organize.NO_WIDTH}d}"})
-    moved.sort(key=lambda m: m["from"])
-    return {"prefix": prefix, "seq": seq,
-            "no": f"{prefix}{seq:0{svc_organize.NO_WIDTH}d}",
-            "anchor_no": anchor.voucher_no, "position": position, "moved": moved}
+    return _insert_slot_plan(db, anchor, position)[0]
 
 
-def _apply_shift(db: Session, anchor: Voucher, position: str = "before") -> list[dict]:
+def _apply_shift(
+        db: Session, anchor: Voucher, position: str = "before", *,
+        slot: dict | None = None,
+        targets: list[tuple[Voucher, str]] | None = None,
+) -> list[dict]:
     """把参照凭证及其后面的号整体 +1。两阶段改号，避开即时唯一约束。
 
     直接把 记006 改成 记007 会当场撞上原来那张记007 —— ``uq_voucher_period_no``
     是即时约束，不像平衡检查那样延迟到提交。所以先整体挪到 ∥<id> 临时号再写最终号，
     跟整理凭证用的是同一套路子。
     """
-    plan = insert_slot(db, anchor, position)
+    if slot is None or targets is None:
+        slot, targets, _existing_by_no = _insert_slot_plan(db, anchor, position)
+    plan = slot
     moved = plan["moved"]
     if not moved:
         return moved
 
-    targets = []
-    for m in moved:
-        v = db.get(Voucher, m["id"])
-        targets.append((v, m["to"]))
     for v, _new_no in targets:
         v.voucher_no = f"{svc_organize.PARK_PREFIX}{v.id}"
     db.flush()
@@ -353,7 +425,8 @@ def _missing_subjects_message(db: Session, book_id: int, year: int,
 def _validate_entries(db: Session, book_id: int, entries: list[dict],
                       year: int,
                       allow_inactive: bool = False,
-                      legacy_non_leaf: Counter | None = None) -> int:
+                      legacy_non_leaf: Counter | None = None,
+                      preloaded_subjects: dict[int, Subject] | None = None) -> int:
     """校验分录。返回**本次被豁免的历史非末级分录条数**（审计 P2-21）。
 
     末级科目这道关口是硬的：分录挂在上级科目上，明细账、科目余额表都按末级出账，
@@ -413,14 +486,23 @@ def _validate_entries(db: Session, book_id: int, entries: list[dict],
         )
 
     subject_ids = {e["subject_id"] for e in entries}
-    stmt = select(Subject.id, Subject.code, Subject.name, Subject.is_leaf).where(
-        Subject.book_id == book_id,
-        Subject.year == year,
-        Subject.id.in_(subject_ids),
-    )
-    if not allow_inactive:
-        stmt = stmt.where(Subject.active.is_(True))
-    rows = db.execute(stmt).all()
+    if preloaded_subjects is None:
+        stmt = select(Subject.id, Subject.code, Subject.name, Subject.is_leaf).where(
+            Subject.book_id == book_id,
+            Subject.year == year,
+            Subject.id.in_(subject_ids),
+        )
+        if not allow_inactive:
+            stmt = stmt.where(Subject.active.is_(True))
+        rows = db.execute(stmt).all()
+    else:
+        rows = [
+            subject for sid in subject_ids
+            if (subject := preloaded_subjects.get(sid)) is not None
+            and subject.book_id == book_id
+            and subject.year == year
+            and (allow_inactive or subject.active)
+        ]
     found = {r.id for r in rows}
     missing = subject_ids - found
     if missing:
@@ -453,7 +535,8 @@ def _validate_entries(db: Session, book_id: int, entries: list[dict],
 
 def validate_new_voucher(db: Session, *, book_id: int, voucher_date: date,
                          entries: list[dict], period_id: int | None = None,
-                         insert_after_id: int | None = None, internal: bool = False):
+                         insert_after_id: int | None = None, internal: bool = False,
+                         preloaded_subjects: dict[int, Subject] | None = None):
     """无写入地校验新凭证，返回期间、标准化分录和插入锚点。"""
     period = db.get(Period, period_id) if period_id else find_period(db, book_id, voucher_date)
     if period is None:
@@ -507,7 +590,10 @@ def validate_new_voucher(db: Session, *, book_id: int, voucher_date: date,
     ]
     # allow_inactive 只认 internal —— 见函数 docstring。原来是
     # ``source in SYSTEM_SOURCES``，而 source 由客户端提交。
-    _validate_entries(db, book_id, payload, period.year, allow_inactive=internal)
+    _validate_entries(
+        db, book_id, payload, period.year, allow_inactive=internal,
+        preloaded_subjects=preloaded_subjects,
+    )
 
     return period, payload, anchor
 
@@ -534,6 +620,31 @@ def _clean_entry_payload(entries: list[dict]) -> list[dict]:
                 e = dict(e, summary=cleaned)
         out.append(e)
     return out
+
+
+def _insert_entry_rows(db: Session, voucher_id: int,
+                       rows: list[dict]) -> None:
+    """把一张凭证的全部分录一次写给数据库。
+
+    分录主键与数据库触发器维护的冗余列都不需要回传：显式清洗摘要后走
+    inline INSERT，既不经过 ORM 工作单元，也不让数据库做无用的 RETURNING。
+    ``book_id`` / ``period_ord`` 仍由 ``fn_entry_sync`` 在 BEFORE INSERT
+    中按凭证回填，口径与逐行业务写入完全一致。
+    """
+    values = [
+        {
+            "voucher_id": voucher_id,
+            "line_no": line_no,
+            "subject_id": int(row["subject_id"]),
+            "direction": row["direction"],
+            "amount": money(row["amount"]),
+            "summary": scrub_control_chars(row.get("summary") or ""),
+            "aux_ref": row.get("aux_ref") or {},
+        }
+        for line_no, row in enumerate(rows, start=1)
+    ]
+    if values:
+        db.execute(insert(Entry).inline(), values)
 
 
 def assert_date_order(db: Session, period: Period, voucher_date: date) -> None:
@@ -578,6 +689,9 @@ def create_voucher(
     internal: bool = False,
     enforce_date_order: bool = False,
     renumber_if_taken: bool = False,
+    preloaded_subjects: dict[int, Subject] | None = None,
+    number_allocator: VoucherNumberAllocator | None = None,
+    taken_numbers: set[str] | None = None,
 ) -> Voucher:
     """建一张凭证。
 
@@ -625,7 +739,8 @@ def create_voucher(
 
     period, payload, anchor = validate_new_voucher(
         db, book_id=book_id, voucher_date=voucher_date, entries=entries,
-        period_id=period_id, insert_after_id=insert_after_id, internal=internal)
+        period_id=period_id, insert_after_id=insert_after_id, internal=internal,
+        preloaded_subjects=preloaded_subjects)
 
     # 上号的三个来源：插入位（占参照的号）、自动发号、以及**导入时表里带的号**。
     # 三者都要过 require_no 归一 + 校验：用户 2026-10-19 定的是「凭证号一律
@@ -633,11 +748,37 @@ def create_voucher(
     # 的话「记-0001」会和自动发的「记0002」混在一个期间里，把发号正则打瞎。
     moved: list[dict] = []
     moving_ids: set[int] = set()
+    slot: dict | None = None
+    shift_targets: list[tuple[Voucher, str]] | None = None
+    slot_existing: dict[str, int] | None = None
+    given_no: str | None = None
+    allocation_prefix: str | None = None
+    auto_generated = False
+    can_reallocate = False
+    batch_allocated = False
     if anchor is not None:
-        slot = insert_slot(db, anchor, insert_position)
+        # 插入凭证要重算并改写整段号池。期间行锁与拆分、整理共用同一把锁，
+        # 锁序也一致（期间 → 凭证）；否则两个同时插入的请求会各自看到旧号池，
+        # 算出一模一样的顺延计划。锁后必须重查参照凭证，避免它刚被别人挪走。
+        db.execute(select(Period.id).where(Period.id == period.id).with_for_update()).all()
+        db.refresh(period)
+        if period.locked:
+            raise ValueError(f"{period.code} 已结账，不能新增凭证")
+        anchor = db.scalar(
+            select(Voucher).where(Voucher.id == anchor.id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        if anchor is None or anchor.book_id != book_id:
+            raise ValueError("插入位置的参照凭证不存在")
+        if anchor.period_id != period.id:
+            raise ValueError("参照凭证的期间已变化，请刷新后重试")
+        slot, shift_targets, slot_existing = _insert_slot_plan(
+            db, anchor, insert_position)
         moved = slot["moved"]
         moving_ids = {m["id"] for m in moved}
         no = svc_organize.require_no(voucher_no) or slot["no"]
+        allocation_prefix = svc_organize.split_no(no)[0] or "记"
     else:
         # **凭证字取这个期间在用的那个**（审计报告 §3.18）。
         #
@@ -665,9 +806,18 @@ def create_voucher(
         given_no = svc_organize.require_no(voucher_no)
         if given_no:
             no = given_no
+            allocation_prefix = svc_organize.split_no(given_no)[0] or "记"
+            can_reallocate = renumber_if_taken
         else:
-            prefix = svc_organize.period_prefix(db, period, fallback="记")
-            no = next_voucher_no(db, period, prefix=prefix)
+            auto_generated = True
+            if number_allocator is not None:
+                allocation_prefix = number_allocator.prefix_for(period)
+                no = number_allocator.next(period, allocation_prefix)
+                batch_allocated = True
+            else:
+                allocation_prefix = svc_organize.period_prefix(db, period, fallback="记")
+                no = next_voucher_no(db, period, prefix=allocation_prefix)
+            can_reallocate = True
         # **日期不能早于本期已存在的最后一张**（审计报告 §3.18 的后半句）。
         #
         # 新凭证拿的是本期**最大**的号（排在最后），而「整理就绪」体检要求
@@ -696,71 +846,86 @@ def create_voucher(
         if enforce_date_order and given_no is None:
             assert_date_order(db, period, voucher_date)
 
-    # 页面上会预填下一个号（/vouchers/next），两个人同时开一张就会撞号。
-    # 撞了就报人话 —— 数据库只会说「违反唯一约束 uq_voucher_period_no」，
-    # 看到的人不知道该改哪个字段。
-    #
-    # 必须在顺位**之前**查一次：号被顶走是这一笔唯一不可逆的副作用，
-    # 先顺位再发现撞号，事务虽然会回滚，可这一层代码不该依赖调用方记得回滚。
-    # 顺位会把参照凭证的旧号腾出来，所以占用检查要把「待顺位的那几张」排除掉。
-    taken = db.scalar(select(Voucher.id).where(
-        Voucher.period_id == period.id, Voucher.voucher_no == no))
-    if taken is not None and taken not in moving_ids:
-        if not renumber_if_taken:
-            raise ValueError(f"凭证号 {no} 在 {period.code} 已经有一张了，请改一个号")
-        # 号被占了：按**表里那个号自己的凭证字**在本期末尾顺延（别把「银」期间
-        # 改成「记」，那会让这个月混用凭证字，记账/结账一起过不去）。
-        prefix = svc_organize.split_no(no)[0] or "记"
-        no = next_voucher_no(db, period, prefix=prefix)
-        taken = db.scalar(select(Voucher.id).where(
-            Voucher.period_id == period.id, Voucher.voucher_no == no))
+    attempts = _MAX_NUMBER_ATTEMPTS if can_reallocate else 1
+    for attempt in range(attempts):
+        if attempt:
+            if number_allocator is not None and batch_allocated:
+                no = number_allocator.refresh(period, allocation_prefix)
+            elif number_allocator is not None and renumber_if_taken:
+                # 导入撞号改号也走本地发号器：第一个撞号的凭证读一次库里的
+                # 最大号，整批其余撞号都在内存里递增，不再逐张做聚合扫描。
+                no = number_allocator.next(period, allocation_prefix)
+                batch_allocated = True
+            else:
+                no = next_voucher_no(db, period, prefix=allocation_prefix)
+
+        # 页面上会预填下一个号（/vouchers/next），两个人同时开一张就会撞号。
+        # 必须在顺位**之前**查一次：先顺位再发现撞号，后续调用方即使忘了
+        # 回滚，也会先产生不必要的改号副作用。
+        if batch_allocated:
+            taken = None
+        elif slot_existing is not None:
+            taken = slot_existing.get(no)
+        elif taken_numbers is not None and not moving_ids:
+            taken = no if no in taken_numbers else None
+        else:
+            taken = db.scalar(select(Voucher.id).where(
+                Voucher.period_id == period.id, Voucher.voucher_no == no))
         if taken is not None and taken not in moving_ids:
-            # 理论上到不了这里（next_voucher_no 取的是本期最大号 +1）。
-            # 真撞上只可能是同一瞬间别人占了号 —— 照旧报人话，让调用方回滚。
+            if not auto_generated and not renumber_if_taken:
+                raise ValueError(f"凭证号 {no} 在 {period.code} 已经有一张了，请改一个号")
+            if can_reallocate:
+                if attempt + 1 < attempts:
+                    continue
+                raise ValueError(
+                    f"凭证号 {no} 在 {period.code} 已经有一张了（可能刚被另一条记录占用），"
+                    "请刷新后重试")
+            else:
+                # 插入凭证不能带着已经顺位过的号重试；这条一次性的顺延仍按
+                # 原语义执行，随后若仍撞号就交给调用方回滚。
+                no = next_voucher_no(db, period, prefix=allocation_prefix)
+                taken = db.scalar(select(Voucher.id).where(
+                    Voucher.period_id == period.id, Voucher.voucher_no == no))
+                if taken is not None and taken not in moving_ids:
+                    raise ValueError(
+                        f"凭证号 {no} 在 {period.code} 已经有一张了（可能刚被另一条记录占用），"
+                        "请刷新后重试")
+
+        voucher = Voucher(
+            book_id=book_id,
+            period_id=period.id,
+            voucher_no=no,
+            voucher_date=voucher_date,
+            status="UNPOSTED",
+            source=source,
+            remark=remark,
+            attachments=attachments,
+            created_by=user.username,
+        )
+        # 唯一约束是发号的最后一道闸。自动发号与导入降级都允许重算一次号；
+        # 显式号仍按调用方给的号报错。savepoint 保证批量事务中只有这一次
+        # INSERT 被回滚，前面已经写入的凭证不受影响。
+        try:
+            with db.begin_nested():
+                if moved:
+                    _apply_shift(
+                        db, anchor, insert_position,
+                        slot=slot, targets=shift_targets)
+                db.add(voucher)
+                db.flush()
+        except IntegrityError as exc:
+            if not _is_no_collision(exc):
+                raise
+            if can_reallocate and attempt + 1 < attempts:
+                continue
             raise ValueError(
                 f"凭证号 {no} 在 {period.code} 已经有一张了（可能刚被另一条记录占用），"
-                "请刷新后重试")
+                "请刷新后换一个号重试") from exc
+        if taken_numbers is not None:
+            taken_numbers.add(no)
+        break
 
-    if moved:
-        moved = _apply_shift(db, anchor, insert_position)
-
-    voucher = Voucher(
-        book_id=book_id,
-        period_id=period.id,
-        voucher_no=no,
-        voucher_date=voucher_date,
-        status="UNPOSTED",
-        source=source,
-        remark=remark,
-        attachments=attachments,
-        created_by=user.username,
-    )
-    # 撞号在数据库上是唯一约束，在这里是 ValueError。
-    #
-    # 上面那次「占用检查」和 ``next_voucher_no`` 的「取全表求 max」都没有锁，
-    # 两个人同时开一张必然双双查到「没被占」。DB 侧有 ``uq_voucher_period_no``
-    # 兜底，所以**不会产生脏数据**，问题只在于撞号抛的是 IntegrityError：
-    # 导入侧 ``except ValueError`` 接不住（``importer.commit``），
-    # 一整批导入就变成 HTTP 500，用户看到的是「服务器错误」而不是
-    # 「凭证号重复」—— 而后者只要换一个号就能解决。
-    #
-    # savepoint 而不是裸 flush：IntegrityError 会把整个事务标记为失败，
-    # 而这一段可能在调用方（批量导入）已经写了几张凭证之后才撞上，
-    # 一次并发不该把那几张一起废掉。
-    try:
-        with db.begin_nested():
-            db.add(voucher)
-            db.flush()
-    except IntegrityError as exc:
-        if not _is_no_collision(exc):
-            raise
-        raise ValueError(
-            f"凭证号 {no} 在 {period.code} 已经有一张了（可能刚被另一条记录占用），"
-            "请刷新后换一个号重试") from exc
-
-    for i, e in enumerate(payload, start=1):
-        db.add(Entry(voucher_id=voucher.id, line_no=i, **e))
-
+    _insert_entry_rows(db, voucher.id, payload)
     db.flush()
     if moved:
         # 号被顶走这件事必须留痕：事后有人问「记007 怎么变成这笔了」，
@@ -817,10 +982,50 @@ def version_token(updated_at: datetime | None) -> str:
     return updated_at.isoformat() if updated_at is not None else ""
 
 
+def lock_vouchers_for_update(
+        db: Session, voucher_ids: Iterable[int]) -> dict[int, Voucher]:
+    """一次性按 id 顺序锁住凭证并载入最新分录。
+
+    给批量执行路径复用：调用方已经按「发票批次 → 期间 → 凭证」锁序拿到
+    期间锁，这里再把全部目标凭证一次锁住、用 ``populate_existing`` 覆盖
+    会话里的陈旧属性，然后用一条查询把全部旧分录装回关系上。
+    后续 ``update_voucher(..., locked=True)`` 就不必逐张重新加锁、刷新、
+    再懒加载一次分录。
+    """
+    ids = sorted({int(voucher_id) for voucher_id in voucher_ids if voucher_id})
+    if not ids:
+        return {}
+    vouchers = {
+        voucher.id: voucher
+        for voucher in db.scalars(
+            select(Voucher)
+            .where(Voucher.id.in_(ids))
+            .order_by(Voucher.id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        ).all()
+    }
+    entries_by_voucher: dict[int, list[Entry]] = {}
+    for entry in db.scalars(
+        select(Entry)
+        .where(Entry.voucher_id.in_(ids))
+        .order_by(Entry.voucher_id, Entry.line_no)
+    ).all():
+        entries_by_voucher.setdefault(entry.voucher_id, []).append(entry)
+    for voucher_id, voucher in vouchers.items():
+        set_committed_value(
+            voucher, "entries", entries_by_voucher.get(voucher_id, []))
+    return vouchers
+
+
 def update_voucher(
     db: Session, voucher: Voucher, user: SysUser, payload: dict,
     expected_version: str | None = None,
     commit: bool = True,
+    preloaded_subjects: dict[int, Subject] | None = None,
+    locked: bool = False,
+    preloaded_periods: dict[int, Period] | None = None,
+    release_bank_links: bool = True,
 ) -> Voucher:
     """修改一张未记账凭证。
 
@@ -828,6 +1033,12 @@ def update_voucher(
     同一个参数、同一个含义。MCP 受控写入必须用它：业务变更、提案消费与
     成功审计要落在**同一个 commit** 里，分成两次就会留下「账改了、提案还是
     待审」的中间态。默认 ``True``，历史调用方一字不改。
+
+    ``locked=True`` 只给批量协调方使用：调用方必须已经按「期间 → 凭证」的
+    全局锁序持有源期间与目标期间的 ``FOR UPDATE``，并用
+    :func:`lock_vouchers_for_update` 把凭证行锁住、覆盖成最新状态、预载好
+    分录。此时本函数不再逐张重复加锁、刷新与回查状态；``preloaded_periods``
+    是同一批已锁期间的 id 映射。单张入口保持默认 ``False``，行为不变。
     """
     # ==================================================================
     # 并发闸门（审计报告 §3.15 —— 本仓最严重的一条）
@@ -876,37 +1087,67 @@ def update_voucher(
     # 才知道要锁哪两行。
     target_period = None
     if payload.get("voucher_date"):
-        target_period = find_period(db, voucher.book_id, payload["voucher_date"])
-    lock_ids = {voucher.period_id}
-    if target_period is not None:
-        lock_ids.add(target_period.id)
-    period_locked = dict(db.execute(
-        select(Period.id, Period.locked)
-        .where(Period.id.in_(lock_ids))
-        .order_by(Period.ord)
-        .with_for_update()
-    ).all())
-    period = db.get(Period, voucher.period_id)
-    if period_locked.get(period.id):
-        raise ValueError(f"{period.code} 已结账，不能修改凭证")
+        when = payload["voucher_date"]
+        if locked:
+            target_period = next((
+                period for period in (preloaded_periods or {}).values()
+                if period.book_id == voucher.book_id
+                and period.year == when.year
+                and period.month == when.month
+            ), None)
+            if target_period is None:
+                raise ValueError(
+                    f"{when.year}-{when.month:02d} 不在本账套的会计期间范围内")
+        else:
+            target_period = find_period(db, voucher.book_id, when)
 
-    # 这张凭证行也要锁：它挡的是**并发改这一张**。
-    # 锁到手后重新读一遍 —— 改的是**当下**这一张，不是进入函数时看到的那一份。
-    db.execute(
-        select(Voucher.id).where(Voucher.id == voucher.id).with_for_update()
-    ).all()
-    db.refresh(voucher)
-    db.expire(voucher, ["entries"])
+    if locked:
+        unloaded = sa_inspect(voucher).unloaded
+        if "entries" in unloaded or "status" in unloaded or "updated_at" in unloaded:
+            raise ValueError("locked=True 时凭证必须已锁行并预载分录")
+        period = (preloaded_periods or {}).get(voucher.period_id)
+        if period is None:
+            raise ValueError("预锁期间里缺少凭证当前所在期间")
+        if period.locked or (
+                target_period is not None and target_period.locked):
+            locked_period = target_period if (
+                target_period is not None and target_period.locked) else period
+            raise ValueError(f"{locked_period.code} 已结账，不能修改凭证")
+        # 调用方已用 ``populate_existing`` 在行锁下重新载入凭证，
+        # 这两项就是库里此刻提交后的状态。
+        fresh_status, fresh_updated_at = voucher.status, voucher.updated_at
+    else:
+        lock_ids = {voucher.period_id}
+        if target_period is not None:
+            lock_ids.add(target_period.id)
+        period_locked = dict(db.execute(
+            select(Period.id, Period.locked)
+            .where(Period.id.in_(lock_ids))
+            .order_by(Period.ord)
+            .with_for_update()
+        ).all())
+        period = db.get(Period, voucher.period_id)
+        if period_locked.get(period.id):
+            raise ValueError(f"{period.code} 已结账，不能修改凭证")
 
-    # **status 必须用列查询读**（绕开 identity map）。
-    # ``db.refresh`` 已经把对象刷新过一遍，但同一个会话里 identity map 里
-    # 可能还留着别的代码路径写进去的值；列查询返回的是**行**，不经过
-    # identity map —— 读到的就是库里此刻的样子。
-    # 判据用错来源的后果很具体：会话里那份是 UNPOSTED（其实别人已经记账了），
-    # 放行 → 改写已经进账簿的数字。
-    fresh_status, fresh_updated_at = db.execute(
-        select(Voucher.status, Voucher.updated_at).where(Voucher.id == voucher.id)
-    ).one()
+        # 这张凭证行也要锁：它挡的是**并发改这一张**。
+        # 锁到手后重新读一遍 —— 改的是**当下**这一张，不是进入函数时看到的那一份。
+        db.execute(
+            select(Voucher.id).where(Voucher.id == voucher.id).with_for_update()
+        ).all()
+        db.refresh(voucher)
+        db.expire(voucher, ["entries"])
+
+        # **status 必须用列查询读**（绕开 identity map）。
+        # ``db.refresh`` 已经把对象刷新过一遍，但同一个会话里 identity map 里
+        # 可能还留着别的代码路径写进去的值；列查询返回的是**行**，不经过
+        # identity map —— 读到的就是库里此刻的样子。
+        # 判据用错来源的后果很具体：会话里那份是 UNPOSTED（其实别人已经记账了），
+        # 放行 → 改写已经进账簿的数字。
+        fresh_status, fresh_updated_at = db.execute(
+            select(Voucher.status, Voucher.updated_at)
+            .where(Voucher.id == voucher.id)
+        ).one()
 
     # ---- 乐观锁：客户端带了版本就比，不一致就抛冲突（路由层翻成 409）----
     #
@@ -1098,7 +1339,8 @@ def update_voucher(
         # 实际是服务端拿错了年份。
         target_year = new_period.year if new_period is not None else period.year
         grandfathered = _validate_entries(db, voucher.book_id, entries,
-                                          target_year, legacy_non_leaf=legacy)
+                                          target_year, legacy_non_leaf=legacy,
+                                          preloaded_subjects=preloaded_subjects)
         # ---- 先删旧分录，**再挪期间**，最后插新分录 ----
         #
         # 这个顺序不是审美问题，是**跨年度挪凭证能不能成的关键**。
@@ -1175,7 +1417,7 @@ def update_voucher(
     voucher.updated_at = datetime.now(timezone.utc)
 
     db.flush()
-    if "entries" in payload:
+    if "entries" in payload and release_bank_links:
         _release_invalid_bank_links(db, voucher)
         db.flush()
     log(
@@ -1215,31 +1457,58 @@ def delete_voucher(db: Session, voucher: Voucher, user: SysUser,
         raise ValueError(
             f"凭证 {voucher.voucher_no} 已记账，不能删除。"
             f"请到「期末结账」对本期执行「反结账」后再删。")
-    snapshot = voucher_snapshot(voucher)
-    log(
-        db,
-        action="DELETE",
-        entity="voucher",
-        entity_id=voucher.id,
-        user=user,
-        book_id=voucher.book_id,
-        detail=f"删除凭证 {voucher.voucher_no}",
-        before=snapshot,
-    )
-    # **把这张凭证生成出来的发票放回「可生成」。**
+    _delete_vouchers_after_checks(db, [voucher], user)
+    if commit:
+        db.commit()
+
+
+def _delete_vouchers_after_checks(
+        db: Session, vouchers: Sequence[Voucher], user: SysUser) -> None:
+    """删除已校验、已加载的凭证，整批释放其发票与流水占用。
+
+    审计快照先一次取完；随后发票与银行流水各按整批查一次并释放，最后统一
+    标记删除。所有步骤仍在调用方事务里，任何一步失败都会整批回滚。
+    """
+    rows = [(voucher, voucher_snapshot(voucher)) for voucher in vouchers]
+    for voucher, snapshot in rows:
+        log(
+            db,
+            action="DELETE",
+            entity="voucher",
+            entity_id=voucher.id,
+            user=user,
+            book_id=voucher.book_id,
+            detail=f"删除凭证 {voucher.voucher_no}",
+            before=snapshot,
+        )
+
+    voucher_ids = [voucher.id for voucher, _snapshot in rows]
+    # **把凭证生成出来的发票放回「可生成」。**
     #
     # 不放回去的话，账上那笔账没了，而那张发票还挂着「已生成」的标记 ——
     # 服务端对「已生成」的记录跳过重算，它不会变回「可生成」，
     # 于是用户**再也用这张发票生成不了凭证**。
     #
-    # 放在 ``db.delete`` 之前：这时 ``voucher_id`` 还指着这张凭证，
+    # 放在 ``db.delete`` 之前：这时 ``voucher_id`` 还指着这些凭证，
     # 找得到要放掉的是哪几张；等删完，外键的 ``ON DELETE SET NULL``
     # 已经把 ``voucher_id`` 清空了，就认不出是哪几张发票了。
-    release_records_for_vouchers(db, [voucher.id])
-    _release_bank_rows(db, [voucher.id])
-    db.delete(voucher)
+    release_records_for_vouchers(db, voucher_ids)
+    _release_bank_rows(db, voucher_ids)
+    for voucher, _snapshot in rows:
+        db.delete(voucher)
+
+
+def delete_vouchers_after_checks(
+        db: Session, vouchers: Sequence[Voucher], user: SysUser,
+        *, commit: bool = True) -> int:
+    """删除调用方已加锁并校验完毕的凭证。
+
+    不重复加锁或重跑断号校验，供沿用调用方既有校验口径的内部入口使用。
+    """
+    _delete_vouchers_after_checks(db, vouchers, user)
     if commit:
         db.commit()
+    return len(vouchers)
 
 
 def _release_bank_rows(db: Session, voucher_ids: list[int]) -> None:
@@ -1254,7 +1523,15 @@ def _release_bank_rows(db: Session, voucher_ids: list[int]) -> None:
     if not ids:
         return
     rows = db.scalars(
-        select(BankStatementRow).where(
+        select(BankStatementRow)
+        .options(load_only(
+            BankStatementRow.id,
+            BankStatementRow.matched_voucher_id,
+            BankStatementRow.review_voucher_id,
+            BankStatementRow.status,
+            BankStatementRow.rejected_voucher_ids,
+        ))
+        .where(
             or_(
                 BankStatementRow.matched_voucher_id.in_(ids),
                 BankStatementRow.review_voucher_id.in_(ids),
@@ -1276,41 +1553,65 @@ def _release_bank_rows(db: Session, voucher_ids: list[int]) -> None:
             row.rejected_voucher_ids = rejected
 
 
-def _release_invalid_bank_links(db: Session, voucher: Voucher) -> None:
-    """编辑凭证后，解除已经不再覆盖它的银行流水关联。
+def release_invalid_bank_links(db: Session, vouchers: Sequence[Voucher]) -> None:
+    """批量解除已经不再覆盖凭证的银行流水关联。
 
     只改摘要或日期时凭证仍能覆盖同一笔流水，关联应当保留；但只要金额、
     方向或结算科目被改掉，流水继续显示“已入账”就会挡住它重新制证。
+    一次按 id 顺序锁住整批流水、一次算完所有凭证的覆盖关系，避免批量
+    修改凭证时每张都白白发一次流水查询。
     """
-    rows = db.scalars(
-        select(BankStatementRow).where(
-            or_(
-                BankStatementRow.matched_voucher_id == voucher.id,
-                BankStatementRow.review_voucher_id == voucher.id,
-            )
-        ).with_for_update()
-    ).all()
-    if not rows:
-        return
-    from app.bankstatement.service import _voucher_covers
-    from app.models import BankStatement
+    by_book: dict[int, list[int]] = {}
+    for voucher in vouchers:
+        by_book.setdefault(int(voucher.book_id), []).append(int(voucher.id))
 
-    for row in rows:
-        statement = db.get(BankStatement, row.statement_id)
-        if statement is not None and _voucher_covers(
-                db, voucher.book_id, statement, row, voucher.id):
+    for book_id, raw_ids in by_book.items():
+        ids = sorted(set(raw_ids))
+        if not ids:
             continue
-        # 状态只跟着**被解除的那条**关联回退，与 ``_release_bank_rows`` 同一口径：
-        # 流水可能已由另一张凭证入账、这张只是复核候选；解除候选不能把
-        # 「已入账」也打回待处理（那会让它再被制证一遍）。
-        if row.matched_voucher_id == voucher.id:
-            row.matched_voucher_id = None
-            if row.status == STATUS_POSTED:
-                row.status = STATUS_OPEN
-        if row.review_voucher_id == voucher.id:
-            row.review_voucher_id = None
-            if row.status == STATUS_REVIEW:
-                row.status = STATUS_OPEN
+        rows = db.scalars(
+            select(BankStatementRow)
+            .options(load_only(
+                BankStatementRow.id,
+                BankStatementRow.statement_id,
+                BankStatementRow.amount,
+                BankStatementRow.direction,
+                BankStatementRow.matched_voucher_id,
+                BankStatementRow.review_voucher_id,
+                BankStatementRow.status,
+            ))
+            .where(
+                or_(
+                    BankStatementRow.matched_voucher_id.in_(ids),
+                    BankStatementRow.review_voucher_id.in_(ids),
+                )
+            )
+            .order_by(BankStatementRow.id)
+            .with_for_update()
+        ).all()
+        if not rows:
+            continue
+        from app.bankstatement.service import _voucher_cover_flags
+
+        covered = _voucher_cover_flags(db, book_id, rows, ids)
+        for row in rows:
+            # 状态只跟着**被解除的那条**关联回退，与 ``_release_bank_rows``
+            # 同一口径：流水可能已由另一张凭证入账、这张只是复核候选；
+            # 解除候选不能把「已入账」也打回待处理（那会让它再被制证一遍）。
+            matched_id = row.matched_voucher_id
+            if matched_id in ids and not covered[(int(row.id), int(matched_id))]:
+                row.matched_voucher_id = None
+                if row.status == STATUS_POSTED:
+                    row.status = STATUS_OPEN
+            review_id = row.review_voucher_id
+            if review_id in ids and not covered[(int(row.id), int(review_id))]:
+                row.review_voucher_id = None
+                if row.status == STATUS_REVIEW:
+                    row.status = STATUS_OPEN
+
+
+def _release_invalid_bank_links(db: Session, voucher: Voucher) -> None:
+    release_invalid_bank_links(db, [voucher])
 
 
 def _sync_bank_links_after_split(
@@ -1322,7 +1623,17 @@ def _sync_bank_links_after_split(
     如果新凭证覆盖它，就把引用改到新凭证；两半都不覆盖才释放回待制证。
     """
     rows = db.scalars(
-        select(BankStatementRow).where(
+        select(BankStatementRow)
+        .options(load_only(
+            BankStatementRow.id,
+            BankStatementRow.statement_id,
+            BankStatementRow.amount,
+            BankStatementRow.direction,
+            BankStatementRow.matched_voucher_id,
+            BankStatementRow.review_voucher_id,
+            BankStatementRow.status,
+        ))
+        .where(
             or_(
                 BankStatementRow.matched_voucher_id == original.id,
                 BankStatementRow.review_voucher_id == original.id,
@@ -1331,16 +1642,14 @@ def _sync_bank_links_after_split(
     ).all()
     if not rows:
         return
-    from app.bankstatement.service import _voucher_covers
-    from app.models import BankStatement
+    from app.bankstatement.service import _voucher_cover_flags
 
+    covered = _voucher_cover_flags(
+        db, original.book_id, rows, [original.id, created.id])
     for row in rows:
-        statement = db.get(BankStatement, row.statement_id)
-        if statement is not None and _voucher_covers(
-                db, original.book_id, statement, row, original.id):
+        if covered[(int(row.id), int(original.id))]:
             continue
-        if statement is not None and _voucher_covers(
-                db, original.book_id, statement, row, created.id):
+        if covered[(int(row.id), int(created.id))]:
             if row.matched_voucher_id == original.id:
                 row.matched_voucher_id = created.id
             if row.review_voucher_id == original.id:
@@ -1375,26 +1684,55 @@ def preview_delete_vouchers(db: Session, book_id: int,
     vouchers = _resolve_vouchers(db, book_id, voucher_ids)
     ids = [v.id for v in vouchers]
 
-    records = list(db.scalars(
-        select(InvoiceRecord).where(InvoiceRecord.voucher_id.in_(ids))
-        .order_by(InvoiceRecord.id)).all())
+    records = list(db.execute(
+        select(
+            InvoiceRecord.id,
+            InvoiceRecord.batch_id,
+            InvoiceRecord.invoice_no,
+            InvoiceRecord.status,
+            InvoiceRecord.voucher_id,
+        )
+        .where(InvoiceRecord.voucher_id.in_(ids))
+        .order_by(InvoiceRecord.id)
+    ).all())
     record_ids = [r.id for r in records]
     claim_clauses = [BankStatementRow.matched_voucher_id.in_(ids)]
     if record_ids:
         claim_clauses.append(
             BankStatementRow.matched_invoice_record_id.in_(record_ids))
-    claims = list(db.scalars(
-        select(BankStatementRow).where(or_(*claim_clauses))
-        .order_by(BankStatementRow.id)).all())
+    claims = list(db.execute(
+        select(
+            BankStatementRow.id,
+            BankStatementRow.tx_date,
+            BankStatementRow.amount,
+            BankStatementRow.matched_voucher_id,
+            BankStatementRow.matched_invoice_record_id,
+        )
+        .where(or_(*claim_clauses))
+        .order_by(BankStatementRow.id)
+    ).all())
 
     subject_ids = {int(e.subject_id) for v in vouchers for e in v.entries}
     subjects = ({s.id: s for s in db.scalars(
         select(Subject).where(Subject.id.in_(subject_ids))).all()}
         if subject_ids else {})
 
+    record_ids_by_voucher: dict[int, list[int]] = {}
+    record_voucher = {r.id: r.voucher_id for r in records}
+    for record in records:
+        record_ids_by_voucher.setdefault(record.voucher_id, []).append(record.id)
+    bank_ids_by_voucher: dict[int, set[int]] = {}
+    for row in claims:
+        if row.matched_voucher_id is not None:
+            bank_ids_by_voucher.setdefault(
+                row.matched_voucher_id, set()).add(row.id)
+        invoice_voucher_id = record_voucher.get(row.matched_invoice_record_id)
+        if invoice_voucher_id is not None:
+            bank_ids_by_voucher.setdefault(
+                invoice_voucher_id, set()).add(row.id)
+
     items, blocked = [], []
     for v in vouchers:
-        ids_of_this = {r.id for r in records if r.voucher_id == v.id}
         if v.status == "POSTED":
             blocked.append(
                 f"凭证 {v.voucher_no} 已记账，不能删除。"
@@ -1407,29 +1745,36 @@ def preview_delete_vouchers(db: Session, book_id: int,
             "period_id": v.period_id,
             "version": version_token(v.updated_at),
             "snapshot": _decorate_snapshot(voucher_snapshot(v), subjects),
-            "invoice_record_ids": sorted(ids_of_this),
-            "bank_statement_row_ids": sorted(
-                row.id for row in claims
-                if row.matched_voucher_id == v.id
-                or row.matched_invoice_record_id in ids_of_this),
+            "invoice_record_ids": sorted(record_ids_by_voucher.get(v.id, [])),
+            "bank_statement_row_ids": sorted(bank_ids_by_voucher.get(v.id, ())),
         })
-
-    # 断号死路判据：与 Web 删除路由 / 整理执行共用同一份。
-    gap_reason = svc_organize.delete_blocked_reason(db, book_id, vouchers)
-    if gap_reason:
-        blocked.append(gap_reason)
 
     by_period: dict[int, set[int]] = {}
     for v in vouchers:
         by_period.setdefault(v.period_id, set()).add(v.id)
-    impacts = []
-    for period_id in sorted(by_period):
-        period = db.scalar(select(Period).where(
-            Period.id == period_id, Period.book_id == book_id))
-        if period is None:
-            continue
-        impacts.append(svc_organize.delete_gap_impact(
-            db, book_id, period, by_period[period_id]))
+    periods = {
+        period.id: period
+        for period in db.scalars(select(Period).where(
+            Period.id.in_(sorted(by_period)), Period.book_id == book_id,
+        )).all()
+    }
+    impact_by_period = {
+        period_id: svc_organize.delete_gap_impact(
+            db, book_id, periods[period_id], by_period[period_id])
+        for period_id in sorted(by_period)
+        if period_id in periods
+    }
+    # 断号死路判据：与 Web 删除路由 / 整理执行共用同一份，复用上面的计算。
+    gap_reason = next((
+        reason
+        for period_id in by_period
+        if period_id in impact_by_period
+        and (reason := svc_organize.delete_blocked_reason_for_impact(
+            periods[period_id], impact_by_period[period_id])) is not None
+    ), None)
+    if gap_reason:
+        blocked.append(gap_reason)
+    impacts = [impact_by_period[period_id] for period_id in sorted(impact_by_period)]
 
     return {
         "vouchers": items,
@@ -1716,14 +2061,13 @@ def split_voucher(db: Session, voucher: Voucher, user: SysUser,
             f"凭证号 {voucher.voucher_no} 不是「凭证字 + 序号」，"
             "拆分要照着它顺位，请先整理凭证"
         )
-    slot = insert_slot(db, voucher, "after")
+    slot, shift_targets, slot_existing = _insert_slot_plan(db, voucher, "after")
     no = slot["no"]
     moving_ids = {m["id"] for m in slot["moved"]}
 
     # 占用检查：新号此刻可能被**后面某张**占着（它马上要让位），
     # 所以要把「待顺位的那几张」排除掉 —— 与 ``create_voucher`` 同一套写法。
-    taken = db.scalar(select(Voucher.id).where(
-        Voucher.period_id == period.id, Voucher.voucher_no == no))
+    taken = slot_existing.get(no)
     if taken is not None and taken not in moving_ids:
         raise ValueError(f"凭证号 {no} 在 {period.code} 已经有一张了，请改一个号")
 
@@ -1733,7 +2077,8 @@ def split_voucher(db: Session, voucher: Voucher, user: SysUser,
     old_no = voucher.voucher_no
 
     # ---- 顺延（两阶段改号）。**原凭证不在其中** —— 它的号不动。
-    moved = _apply_shift(db, voucher, "after")
+    moved = _apply_shift(
+        db, voucher, "after", slot=slot, targets=shift_targets)
 
     # ---- 原凭证只留前半段。
     # 前半段的 line_no 本来就是 1..at_line（连续，上面查过了），不用重排；
@@ -1765,7 +2110,7 @@ def split_voucher(db: Session, voucher: Voucher, user: SysUser,
     for i, e in enumerate(second, start=1):
         row = _entry_payload(e)
         payload.append(dict(row, line_no=i))
-        db.add(Entry(voucher_id=created.id, line_no=i, **row))
+    _insert_entry_rows(db, created.id, payload)
     db.flush()
     _sync_bank_links_after_split(db, voucher, created)
     db.flush()
@@ -1878,39 +2223,33 @@ def _lock_write_targets(
     wanted = sorted(set(voucher_ids))
     if not wanted:
         return [], []
-    period_ids = sorted(set(db.scalars(
-        select(Voucher.period_id)
-        .where(Voucher.id.in_(wanted), Voucher.book_id == book_id)
-    ).all()))
-    rows = db.execute(
-        select(Period.id, Period.locked)
-        .where(Period.id.in_(period_ids), Period.book_id == book_id)
-        .order_by(Period.ord)
-        .with_for_update()
-    ).all()
+    # 一条语句同时定位、按 ord 顺序锁住并刷新这些凭证所在期间。以前先查
+    # period_id、再锁列、再补 ORM 对象，三次往返做的还是同一件事。
     periods = list(db.scalars(
         select(Period)
-        .where(Period.id.in_([r[0] for r in rows]))
+        .where(
+            Period.book_id == book_id,
+            Period.id.in_(select(Voucher.period_id).where(
+                Voucher.id.in_(wanted), Voucher.book_id == book_id)),
+        )
         .order_by(Period.ord)
+        .with_for_update()
         .execution_options(populate_existing=True)
     ).all())
 
-    found = set(db.scalars(
-        select(Voucher.id)
-        .where(Voucher.id.in_(wanted), Voucher.book_id == book_id)
-        .order_by(Voucher.id)
-        .with_for_update()
-    ).all())
-    missing = [i for i in wanted if i not in found]
-    if missing:
-        raise _missing_error(missing)
+    # 锁完期间再锁凭证，并一次载回分录；锁序仍是「期间 ord → 凭证 id」。
     vouchers = list(db.scalars(
         select(Voucher)
         .where(Voucher.id.in_(wanted), Voucher.book_id == book_id)
         .options(selectinload(Voucher.entries))
         .order_by(Voucher.id)
+        .with_for_update()
         .execution_options(populate_existing=True)
     ).all())
+    found = {voucher.id for voucher in vouchers}
+    missing = [i for i in wanted if i not in found]
+    if missing:
+        raise _missing_error(missing)
     locked_period_ids = {p.id for p in periods}
     actual_period_ids = {v.period_id for v in vouchers}
     if not actual_period_ids.issubset(locked_period_ids):
@@ -1957,11 +2296,11 @@ def delete_vouchers(
             + "、".join(posted[:10])
             + ("…" if len(posted) > 10 else "")
         )
-    reason = svc_organize.delete_blocked_reason(db, book_id, vouchers)
+    reason = svc_organize.delete_blocked_reason(
+        db, book_id, vouchers, periods=_periods)
     if reason:
         raise ValueError(reason)
-    for voucher in vouchers:
-        delete_voucher(db, voucher, user, commit=False)
+    _delete_vouchers_after_checks(db, vouchers, user)
     if commit:
         db.commit()
     return len(vouchers)
@@ -2518,3 +2857,44 @@ def query_vouchers(
         rows = []
         total = (db.scalar(select(func.count()).select_from(base_stmt.subquery())) or 0) if page > 1 else 0
     return rows, total
+
+
+def voucher_output_counts(
+    db: Session,
+    book_id: int,
+    *,
+    period: Period,
+    status: str | None = None,
+) -> tuple[int, int]:
+    """导出/打印前统计凭证数与分录行数，避免先加载大结果再拒绝。"""
+    voucher_ids = voucher_selection(
+        book_id,
+        from_period=period,
+        to_period=period,
+        status=status,
+    ).with_only_columns(Voucher.id).subquery()
+    vouchers = db.scalar(select(func.count()).select_from(voucher_ids)) or 0
+    entries = db.scalar(
+        select(func.count(Entry.id)).where(
+            Entry.voucher_id.in_(select(voucher_ids.c.id))
+        )
+    ) or 0
+    return int(vouchers), int(entries)
+
+
+def query_vouchers_for_output(
+    db: Session,
+    book_id: int,
+    *,
+    period: Period,
+    status: str | None = None,
+) -> list[Voucher]:
+    """按导出默认顺序读取完整凭证集合，不套列表分页上限。"""
+    stmt = voucher_selection(
+        book_id,
+        from_period=period,
+        to_period=period,
+        status=status,
+    ).join(Period, Voucher.period_id == Period.id)
+    stmt = _apply_sort(stmt, "no_desc").options(selectinload(Voucher.entries))
+    return list(db.scalars(stmt).unique().all())

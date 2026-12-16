@@ -169,6 +169,19 @@ def _links_by_user(db: Session,
     return out
 
 
+def _links_for_user(db: Session, user_id: int,
+                    hidden: Optional[set[int]] = None) -> dict[int, str]:
+    """只取一个用户的授权；单用户响应不该扫描整张授权表。"""
+    hidden = hidden or set()
+    return {
+        link.book_id: link.role
+        for link in db.scalars(
+            select(UserBook).where(UserBook.user_id == user_id)
+        ).all()
+        if link.book_id not in hidden
+    }
+
+
 def _extensions_by_user(db: Session) -> dict[int, dict[str, bool]]:
     """每个用户「拓展功能」的授权状态 —— 用户列表那一列用它。
 
@@ -336,9 +349,16 @@ def _apply_links(db: Session, user: SysUser, books: list[BookLinkIn]) -> None:
     # 这里仍保留 ``.get`` 的写法：role 的合法性由 _check_roles 统一管，
     # 而账套不存在（合法 int 但库里没有）在这里静默跳过 —— 那是「授权一个
     # 不存在的账套」，与「payload 结构错了」不是一回事。
+    requested = {link.book_id: link.role for link in books}
+    existing_book_ids = (
+        set(db.scalars(
+            select(Book.id).where(Book.id.in_(sorted(requested)))
+        ).all())
+        if requested else set()
+    )
     valid = {
-        b.book_id: b.role for b in books
-        if db.get(Book, b.book_id) is not None
+        book_id: role for book_id, role in requested.items()
+        if book_id in existing_book_ids
     }
     for link in db.scalars(select(UserBook).where(UserBook.user_id == user.id)).all():
         if link.book_id not in valid:
@@ -501,8 +521,8 @@ def update_user(user_id: int, payload: UserPatch, request: Request,
             after={**_user_snapshot(target), "password_changed": password_changed,
                    **({"token_version": target.token_version} if revoked else {})})
     db.commit()
-    links = _links_by_user(db, _hidden_book_ids(db, request))
-    return _serialize(target, links.get(target.id, {}))
+    return _serialize(
+        target, _links_for_user(db, target.id, _hidden_book_ids(db, request)))
 
 
 @router.put("/users/{user_id}/books")
@@ -538,15 +558,19 @@ def set_books(user_id: int, books: list[BookLinkIn], request: Request,
     # 出了「谁看到了不该看的数据」这种事，第一条要查的就是授权什么时候、
     # 被谁、升到了什么角色。这份表按账套逐条记，且**逐个账套写一条**：
     # 授权的粒度是 (用户, 账套)，合并成一条就看不出是哪个账套被动了。
-    before = {str(link.book_id): link.role for link in db.scalars(
-        select(UserBook).where(UserBook.user_id == user_id)).all()}
+    before = {
+        str(book_id): role
+        for book_id, role in _links_for_user(db, user_id).items()
+    }
     _apply_links(db, target, books)
     # 会话是 autoflush=False（app/core/db.py），_apply_links 刚 add 的
     # UserBook 在 flush 之前对查询不可见 —— 不 flush 的话 after 永远是空的，
     # 于是「新增授权」这种最该留痕的情况反而一条审计都不写。
     db.flush()
-    after = {str(link.book_id): link.role for link in db.scalars(
-        select(UserBook).where(UserBook.user_id == user_id)).all()}
+    after = {
+        str(book_id): role
+        for book_id, role in _links_for_user(db, user_id).items()
+    }
 
     for book_id in set(before) | set(after):
         old_role, new_role = before.get(book_id), after.get(book_id)
@@ -749,9 +773,14 @@ def unlock_user(user_id: int, request: Request,
                + ("" if was_locked else "（该账号当时并未处于锁定中）"),
         before=before, after={**lockout.lock_summary(target)})
     db.commit()
-    return {"ok": True, "was_locked": was_locked,
-            "user": _serialize(target,
-                               _links_by_user(db, _hidden_book_ids(db, request)).get(target.id, {}))}
+    return {
+        "ok": True,
+        "was_locked": was_locked,
+        "user": _serialize(
+            target,
+            _links_for_user(db, target.id, _hidden_book_ids(db, request)),
+        ),
+    }
 
 
 # --------------------------------------------------------------------- 账套

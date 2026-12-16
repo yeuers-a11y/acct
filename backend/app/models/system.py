@@ -255,6 +255,8 @@ class UserBook(Base, TimestampMixin):
     __tablename__ = "sys_user_book"
     __table_args__ = (
         UniqueConstraint("user_id", "book_id", name="uq_user_book"),
+        # 按账套查授权、判断是否还有用户、删除账套清授权都不能扫全部关系。
+        Index("ix_sys_user_book_book", "book_id"),
         # 角色白名单下沉到数据库（审计 P2-12）。
         #
         # 应用层已经改成白名单语义（core/deps.py::is_read_only），但那只挡

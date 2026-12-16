@@ -599,3 +599,34 @@ def test_非所有者改不了账套名(client, db, plain_auth, plain_user, book
     db.commit()
     r = client.put(f"/api/books/{book.id}", json={"name": "改名"}, headers=plain_auth)
     assert r.status_code == 403
+
+
+def test_期初导出固定同一数据库快照(db, book, monkeypatch):
+    """科目、快照/账簿取数必须在同一个 REPEATABLE READ 快照里读。"""
+    from sqlalchemy import select, update
+
+    from app.api import books as books_api
+    from app.core.db import SessionLocal
+
+    seen: dict[str, int] = {}
+
+    def probe(db_arg, *args, **kwargs):
+        seen["before"] = db_arg.scalar(
+            select(Book.openings_version).where(Book.id == book.id))
+        with SessionLocal() as other:
+            other.execute(
+                update(Book)
+                .where(Book.id == book.id)
+                .values(openings_version=Book.openings_version + 1)
+            )
+            other.commit()
+        seen["after"] = db_arg.scalar(
+            select(Book.openings_version).where(Book.id == book.id))
+        return {}
+
+    monkeypatch.setattr(books_api, "_openings_amounts", probe)
+    response = books_api.export_openings(
+        book.id, year=None, period_id=None, book=book, db=db)
+
+    assert response.status_code == 200
+    assert seen["after"] == seen["before"]

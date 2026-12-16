@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 
 from app.accounting import vouchers as svc
 from app.ledger import queries
-from app.core.db import get_db
+from app.core.db import begin_repeatable_read, get_db
 from app.core.deps import get_my_book
 from app.core.money import money_str
 from app.core.version_cache import book_version_stamp, cached_response
@@ -65,6 +65,7 @@ def balance(book_id: int, period_id: Optional[int] = None,
             db: Session = Depends(get_db), include_unposted: bool = Query(True),
             request: Request = None):
     """科目余额表。带 ``from_period_id`` 就是查**一段连续区间**（止期仍是 period_id）。"""
+    begin_repeatable_read(db)
     period = _period(db, book.id, period_id)
     from_period = None
     if from_period_id:
@@ -112,6 +113,7 @@ def general(book_id: int, period_id: Optional[int] = None, from_period_id: Optio
             include_unposted: bool = Query(True), leaf_only: bool = Query(False),
             request: Request = None):
     """总账（用友式）：**选一个一级科目**，看它在这段区间里的月度台账。"""
+    begin_repeatable_read(db)
     to_period = _period(db, book.id, period_id)
     if from_period_id:
         from_period = db.get(Period, from_period_id)
@@ -176,6 +178,7 @@ def detail(book_id: int, subject_id: int, period_id: Optional[int] = None,
            from_subject_id: Optional[int] = None, to_subject_id: Optional[int] = None,
            request: Request = None):
     """明细账。倒置区间由 ``queries.detail_ledger`` 自己挡（400，同一条消息）。"""
+    begin_repeatable_read(db)
     to_period = _period(db, book.id, period_id)
     if from_period_id:
         from_period = db.get(Period, from_period_id)
@@ -243,6 +246,7 @@ def voucher_balances(book_id: int, period_id: Optional[int] = None,
                      book: Book = Depends(get_my_book), db: Session = Depends(get_db),
                      request: Request = None):
     """凭证录入页每行科目格左下角那个数字。"""
+    begin_repeatable_read(db)
     period = _period(db, book.id, period_id)
     position = None
     if voucher_id:

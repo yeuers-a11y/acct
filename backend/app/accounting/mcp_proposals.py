@@ -32,20 +32,24 @@ from typing import Annotated, Any, Literal, Optional
 
 from pydantic import (BaseModel, BeforeValidator, ConfigDict, Field,
                       field_validator, model_validator)
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, or_, select, tuple_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
 from app.accounting import archive
 from app.accounting import organize as svc_organize
 from app.accounting.audit_helper import log, voucher_snapshot
-from app.accounting.util import amount_text, find_period, money
-from app.accounting.vouchers import (create_voucher, delete_voucher,
+from app.accounting.util import amount_text, constraint_name, find_period, money
+from app.accounting.vouchers import (create_voucher,
+                                     delete_vouchers_after_checks,
+                                     lock_vouchers_for_update,
                                      preview_delete_vouchers,
+                                     release_invalid_bank_links,
                                      update_voucher, validate_new_voucher,
-                                     version_token, _validate_entries)
+                                     version_token, _validate_entries,
+                                     VoucherNumberAllocator)
 from app.core.config import settings
-from app.core.db import SessionLocal
+from app.core.db import SessionLocal, begin_repeatable_read
 from app.core.deps import is_read_only, normalize_role
 from app.core.idempotency import request_hash
 from app.core.text_clean import scrub_control_chars
@@ -64,6 +68,16 @@ from app.models.mcp_proposal import (PROPOSAL_FORMAT_VERSION, PROPOSAL_STATUSES,
                                      STATUS_REVOKED, STATUS_STALE)
 
 log_ = logging.getLogger("cwq.mcp_proposals")
+
+_PROPOSAL_KEY_UNIQUE = "uq_mcp_proposal_token_key"
+
+
+def _is_proposal_key_conflict(exc: IntegrityError) -> bool:
+    """只有提案幂等键的唯一约束才能走「取回先落地那份」的兜底。"""
+    name = constraint_name(exc)
+    return name == _PROPOSAL_KEY_UNIQUE or (
+        not name and _PROPOSAL_KEY_UNIQUE in str(getattr(exc, "orig", exc))
+    )
 
 #: 一份提案的硬上限（方案 §3.1）。凭证提案按**一个会计年度**成批提交：
 #: 上限要能装下一年里分散在各个月的凭证，否则 agent 只能按月份拆成几十张。
@@ -538,14 +552,20 @@ def _period_order_warnings(db: Session, timeline: list[dict]) -> list[str]:
         p.id: p for p in db.scalars(
             select(Period).where(Period.id.in_(by_period)).order_by(Period.ord)).all()
     }
+    rows_by_period: dict[int, list[tuple[str, date]]] = {
+        period_id: [] for period_id in by_period
+    }
+    for period_id, voucher_no, voucher_date in db.execute(
+        select(Voucher.period_id, Voucher.voucher_no, Voucher.voucher_date)
+        .where(Voucher.period_id.in_(by_period))
+    ).all():
+        rows_by_period[int(period_id)].append((voucher_no, voucher_date))
 
     warnings: list[str] = []
     for period_id in sorted(by_period, key=lambda pid: periods[pid].ord):
         period = periods[period_id]
         events = by_period[period_id]
-        rows = db.execute(
-            select(Voucher.voucher_no, Voucher.voucher_date)
-            .where(Voucher.period_id == period_id)).all()
+        rows = rows_by_period.get(period_id, [])
         removed = deleted_by_period.get(period_id, set()) | moved_out_by_period.get(period_id, set())
         same_period_dates: dict[str, date] = {}
         appended: list[tuple[str, date]] = []
@@ -603,6 +623,43 @@ def _format_batch_errors(errors: list[str]) -> str:
     ) + tail
 
 
+def _delete_previews(
+    db: Session,
+    book_id: int,
+    voucher_ids,
+) -> tuple[dict[int, dict], dict[int, str]]:
+    """批量读取删除预览与各期间联合删除后的断号拦截原因。"""
+    ids = sorted({int(voucher_id) for voucher_id in voucher_ids})
+    if not ids:
+        return {}, {}
+    preview = preview_delete_vouchers(db, book_id, ids)
+    items = {int(item["id"]): item for item in preview.get("vouchers") or []}
+    gap_reasons: dict[int, str] = {}
+    impacts = list(preview.get("gap_impact") or [])
+    period_ids = sorted({
+        int(impact["period_id"]) for impact in impacts
+        if impact.get("period_id") is not None
+    })
+    periods = {
+        int(period.id): period
+        for period in db.scalars(
+            select(Period).where(
+                Period.book_id == book_id,
+                Period.id.in_(period_ids),
+            )
+        ).all()
+    } if period_ids else {}
+    for impact in impacts:
+        period_id = int(impact["period_id"])
+        period = periods.get(period_id)
+        if period is None:
+            continue
+        reason = svc_organize.delete_blocked_reason_for_impact(period, impact)
+        if reason:
+            gap_reasons[period_id] = reason
+    return items, gap_reasons
+
+
 def _freeze(db: Session, *, book_id: int, payload: ProposalIn) \
         -> tuple[list[dict], dict, str, dict]:
     """把入参变成**服务端规范化后的冻结载荷**。
@@ -624,6 +681,91 @@ def _freeze(db: Session, *, book_id: int, payload: ProposalIn) \
     if len(_canonical(payload.model_dump()).encode("utf-8")) > MAX_PAYLOAD_BYTES:
         raise ProposalInvalid(
             f"提案请求体超过 {MAX_PAYLOAD_BYTES // (1024 * 1024)} MiB 上限")
+
+    preloaded_subject_ids = {
+        int(entry.subject_id)
+        for op in payload.operations
+        for entry in (op.entries or [])
+    }
+    preloaded_subjects = (
+        {
+            subject.id: subject
+            for subject in db.scalars(
+                select(Subject).where(
+                    Subject.book_id == book_id,
+                    Subject.id.in_(sorted(preloaded_subject_ids)),
+                )
+            ).all()
+        }
+        if preloaded_subject_ids else {}
+    )
+    target_voucher_ids = sorted({
+        int(op.voucher_id)
+        for op in payload.operations
+        if op.voucher_id is not None
+    })
+    preloaded_vouchers = (
+        {
+            voucher.id: voucher
+            for voucher in db.scalars(
+                select(Voucher).options(selectinload(Voucher.entries))
+                .where(
+                    Voucher.book_id == book_id,
+                    Voucher.id.in_(target_voucher_ids),
+                )
+            ).all()
+        }
+        if target_voucher_ids else {}
+    )
+    periods_by_id = {single.id: single} if single is not None else {}
+    missing_period_ids = sorted(
+        {int(voucher.period_id) for voucher in preloaded_vouchers.values()}
+        - set(periods_by_id)
+    )
+    period_cache: dict[tuple[int, int], Period] = {
+        (period.year, period.month): period
+        for period in periods_by_id.values()
+    }
+    wanted_months = sorted({
+        (op.voucher_date.year, op.voucher_date.month)
+        for op in payload.operations
+        if op.voucher_date is not None
+        and (op.voucher_date.year, op.voucher_date.month) not in period_cache
+    })
+    period_clauses = []
+    if missing_period_ids:
+        period_clauses.append(Period.id.in_(missing_period_ids))
+    if wanted_months:
+        period_clauses.append(
+            tuple_(Period.year, Period.month).in_(wanted_months))
+    if period_clauses:
+        for period in db.scalars(
+            select(Period)
+            .where(
+                Period.book_id == book_id,
+                or_(*period_clauses),
+            )
+            .order_by(Period.id)
+        ).all():
+            periods_by_id[period.id] = period
+            period_cache[(period.year, period.month)] = period
+    delete_previews, delete_gap_reasons = _delete_previews(
+        db,
+        book_id,
+        [
+            int(op.voucher_id) for op in payload.operations
+            if op.action == "delete_voucher"
+            and op.voucher_id in preloaded_vouchers
+        ],
+    )
+
+    def period_for(voucher_date: date) -> Period:
+        key = (voucher_date.year, voucher_date.month)
+        period = period_cache.get(key)
+        if period is None:
+            period = find_period(db, book_id, voucher_date)
+            period_cache[key] = period
+        return period
 
     operations: list[dict] = []
     subject_ids: set[int] = set()
@@ -647,14 +789,12 @@ def _freeze(db: Session, *, book_id: int, payload: ProposalIn) \
                 errors.append(f"{prefix}：同一张凭证（id={op.voucher_id}）在一份提案里只能操作一次")
                 continue
             seen_targets.add(op.voucher_id)
-            loaded_voucher = db.scalar(
-                select(Voucher).options(selectinload(Voucher.entries))
-                .where(Voucher.id == op.voucher_id, Voucher.book_id == book_id))
+            loaded_voucher = preloaded_vouchers.get(op.voucher_id)
             if loaded_voucher is None:
                 errors.append(f"{prefix}：凭证 id={op.voucher_id} 不存在或不属于本账套")
                 continue
             prefix = _op_error_prefix(idx, op, loaded_voucher)
-            source = db.get(Period, loaded_voucher.period_id)
+            source = periods_by_id.get(loaded_voucher.period_id)
             if source is None:
                 errors.append(f"{prefix}：凭证 {loaded_voucher.voucher_no} 的会计期间已不存在")
                 continue
@@ -676,13 +816,13 @@ def _freeze(db: Session, *, book_id: int, payload: ProposalIn) \
             if version_token(loaded_voucher.updated_at) != op.expected_version:
                 errors.append(f"{prefix}：凭证 {loaded_voucher.voucher_no} 的版本已变化，请重新查询后再提交")
                 continue
-            try:
-                del_preview = preview_delete_vouchers(db, book_id, [loaded_voucher.id])
-            except ValueError as exc:
-                errors.append(f"{prefix}：{exc}")
+            gap_reason = delete_gap_reasons.get(source.id)
+            if gap_reason:
+                errors.append(f"{prefix}：{gap_reason}")
                 continue
-            if not del_preview["deletable"]:
-                errors.append(f"{prefix}：{del_preview['blocked_reason'] or '该凭证不能删除'}")
+            preview_item = delete_previews.get(loaded_voucher.id)
+            if preview_item is None:
+                errors.append(f"{prefix}：该凭证不能删除")
                 continue
             subject_ids.update(int(e.subject_id) for e in loaded_voucher.entries)
             operations.append({
@@ -698,9 +838,11 @@ def _freeze(db: Session, *, book_id: int, payload: ProposalIn) \
                 "_remark": "",
                 "_attachments": 0,
                 "_released_invoice_ids": sorted(
-                    r["id"] for r in del_preview["invoice_records"]),
+                    int(record_id)
+                    for record_id in preview_item["invoice_record_ids"]),
                 "_released_bank_ids": sorted(
-                    r["id"] for r in del_preview["bank_statement_rows"]),
+                    int(row_id)
+                    for row_id in preview_item["bank_statement_row_ids"]),
             })
             timeline.append({
                 "action": "delete_voucher",
@@ -713,7 +855,7 @@ def _freeze(db: Session, *, book_id: int, payload: ProposalIn) \
             continue
 
         try:
-            target = find_period(db, book_id, op.voucher_date)
+            target = period_for(op.voucher_date)
         except ValueError as exc:
             errors.append(f"{prefix}：{exc}")
             continue
@@ -742,7 +884,8 @@ def _freeze(db: Session, *, book_id: int, payload: ProposalIn) \
             try:
                 _period, normalized, _anchor = validate_new_voucher(
                     db, book_id=book_id, voucher_date=op.voucher_date,
-                    entries=entries)
+                    entries=entries, period_id=target.id,
+                    preloaded_subjects=preloaded_subjects)
             except ValueError as exc:
                 errors.append(f"{prefix}：{exc}")
                 continue
@@ -752,15 +895,13 @@ def _freeze(db: Session, *, book_id: int, payload: ProposalIn) \
                     f"{prefix}：同一张凭证（id={op.voucher_id}）在一份提案里只能操作一次")
                 continue
             seen_targets.add(op.voucher_id)
-            loaded_voucher = db.scalar(
-                select(Voucher).options(selectinload(Voucher.entries))
-                .where(Voucher.id == op.voucher_id, Voucher.book_id == book_id))
+            loaded_voucher = preloaded_vouchers.get(op.voucher_id)
             if loaded_voucher is None:
                 errors.append(f"{prefix}：凭证 id={op.voucher_id} 不存在或不属于本账套")
                 continue
             prefix = _op_error_prefix(idx, op, loaded_voucher)
             voucher = loaded_voucher
-            source = db.get(Period, voucher.period_id)
+            source = periods_by_id.get(voucher.period_id)
             if source is None:
                 errors.append(f"{prefix}：凭证 {voucher.voucher_no} 的会计期间已不存在")
                 continue
@@ -796,7 +937,8 @@ def _freeze(db: Session, *, book_id: int, payload: ProposalIn) \
                 for e in voucher.entries)
             try:
                 _validate_entries(db, book_id, entries, target.year,
-                                  legacy_non_leaf=legacy)
+                                  legacy_non_leaf=legacy,
+                                  preloaded_subjects=preloaded_subjects)
             except ValueError as exc:
                 errors.append(f"{prefix}：{exc}")
                 continue
@@ -829,7 +971,10 @@ def _freeze(db: Session, *, book_id: int, payload: ProposalIn) \
     if errors:
         raise ProposalInvalid(_format_batch_errors(errors))
 
-    subjects = _subject_map(db, subject_ids)
+    subjects = {
+        **preloaded_subjects,
+        **_subject_map(db, subject_ids - set(preloaded_subjects)),
+    }
     missing = sorted(subject_ids - set(subjects))
     if missing:
         raise ProposalInvalid(f"科目不存在：{missing}")
@@ -1087,6 +1232,10 @@ def summarize(db: Session, rows: list[McpProposal], *,
     就是 2N 次跳表。
     """
     now = now or _now()
+    mcp_auth.warm_token_current(
+        db,
+        ((row.source_token_id, row.owner_user_id) for row in rows),
+    )
     items: list[dict] = []
     for row in rows:
         book, role = facts.get(row.book_id, (None, None))
@@ -1116,50 +1265,48 @@ def summarize(db: Session, rows: list[McpProposal], *,
     return items
 
 
-def serialize(db: Session, row: McpProposal, *, validate: bool = False,
-              operations_limit: Optional[int] = None,
-              include_similar: bool = True) -> dict:
-    """单张提案的全部出参。**金额一律字符串，不经过浮点。**
-
-    ``validate=True``（详情/读接口）会按当前库再核一遍依赖；列表用
-    ``False``，只有打开详情才做逐项核验 —— 列表只要够找到提案就行。
-
-    **列表不要调这个**，调 :func:`summarize`：这里每行都带着动作与回执快照，
-    ``validate=True`` 时还要再付一次完整预演 ``_freeze``。
-
-    ``include_similar=False`` 省掉「你可能刚提过一份一样的」那条提示 ——
-    那是提交当下的追问，列表与「找回审核链接」的入口不看它（还省一人一行子查询）。
-    """
-    now = _now()
-    book = db.get(Book, row.book_id)
-    link = db.scalar(select(UserBook).where(
-        UserBook.user_id == row.owner_user_id, UserBook.book_id == row.book_id))
+def _serialize_loaded(
+    db: Session,
+    row: McpProposal,
+    *,
+    book: Optional[Book],
+    role: Optional[str],
+    now: datetime,
+    validate: bool,
+    operations_limit: Optional[int],
+    include_similar: bool,
+) -> dict:
     status, blocked = _status_and_blocker(
-        db, row, role=link.role if link is not None else None,
+        db, row, role=role,
         now=now, deep=validate)
     is_format2 = int(row.format_version or 0) >= 2
     if is_format2:
         from app.accounting import mcp_actions
 
-        operations = mcp_actions.serialize_operations(row)
         requires_password = bool(row.requires_password)
         password_reason = row.password_reason or ""
         action_family = row.action_family
     else:
-        operations = [{
-            "action": op.get("action"),
-            "voucher_id": op.get("voucher_id"),
-            "before": op.get("before"),
-            "after": op.get("after"),
-            "impact": None,
-        } for op in (row.operations or [])]
         requires_password = True
         password_reason = "凭证内容一改，账上的数就跟着变"
         action_family = "VOUCHER_EDIT"
 
-    total_operations = len(operations)
-    if operations_limit is not None and total_operations > operations_limit:
-        operations = operations[:operations_limit]
+    total_operations = len(row.operations or [])
+    if operations_limit == 0:
+        operations = []
+    else:
+        if is_format2:
+            operations = mcp_actions.serialize_operations(row)
+        else:
+            operations = [{
+                "action": op.get("action"),
+                "voucher_id": op.get("voucher_id"),
+                "before": op.get("before"),
+                "after": op.get("after"),
+                "impact": None,
+            } for op in (row.operations or [])]
+        if operations_limit is not None and total_operations > operations_limit:
+            operations = operations[:operations_limit]
     total_results = len(row.result or [])
     result_rows = (row.result or [])[:operations_limit] \
         if operations_limit is not None else (row.result or [])
@@ -1198,6 +1345,87 @@ def serialize(db: Session, row: McpProposal, *, validate: bool = False,
     if order_warnings:
         out["order_warnings"] = order_warnings
     return out
+
+
+def serialize(db: Session, row: McpProposal, *, validate: bool = False,
+              operations_limit: Optional[int] = None,
+              include_similar: bool = True) -> dict:
+    """单张提案的全部出参。**金额一律字符串，不经过浮点。**
+
+    ``validate=True``（详情/读接口）会按当前库再核一遍依赖；列表用
+    ``False``，只有打开详情才做逐项核验 —— 列表只要够找到提案就行。
+
+    **列表不要调这个**，调 :func:`summarize` 或 :func:`serialize_many`：
+    逐行这里会重复查账套与授权行，``validate=True`` 时还要再付一次完整预演
+    ``_freeze``。
+
+    ``include_similar=False`` 省掉「你可能刚提过一份一样的」那条提示 ——
+    那是提交当下的追问，列表与「找回审核链接」的入口不看它（还省一人一行子查询）。
+    """
+    now = _now()
+    book = db.get(Book, row.book_id)
+    link = db.scalar(select(UserBook).where(
+        UserBook.user_id == row.owner_user_id, UserBook.book_id == row.book_id))
+    return _serialize_loaded(
+        db,
+        row,
+        book=book,
+        role=link.role if link is not None else None,
+        now=now,
+        validate=validate,
+        operations_limit=operations_limit,
+        include_similar=include_similar,
+    )
+
+
+def serialize_many(
+    db: Session,
+    rows: list[McpProposal],
+    *,
+    validate: bool = False,
+    operations_limit: Optional[int] = None,
+    include_similar: bool = True,
+) -> list[dict]:
+    """批量生成完整出参：账套、授权与来源令牌各批量取一次。"""
+    if not rows:
+        return []
+    now = _now()
+    book_ids = sorted({int(row.book_id) for row in rows})
+    books = {
+        int(book.id): book
+        for book in db.scalars(
+            select(Book).where(Book.id.in_(book_ids))
+        ).all()
+    }
+    pairs = sorted({
+        (int(row.owner_user_id), int(row.book_id))
+        for row in rows
+    })
+    roles = {
+        (int(link.user_id), int(link.book_id)): link.role
+        for link in db.scalars(
+            select(UserBook).where(
+                tuple_(UserBook.user_id, UserBook.book_id).in_(pairs)
+            )
+        ).all()
+    }
+    mcp_auth.warm_token_current(
+        db,
+        ((row.source_token_id, row.owner_user_id) for row in rows),
+    )
+    return [
+        _serialize_loaded(
+            db,
+            row,
+            book=books.get(int(row.book_id)),
+            role=roles.get((int(row.owner_user_id), int(row.book_id))),
+            now=now,
+            validate=validate,
+            operations_limit=operations_limit,
+            include_similar=include_similar,
+        )
+        for row in rows
+    ]
 
 
 # --------------------------------------------------------------------- 公开给 MCP
@@ -1299,9 +1527,11 @@ def _create_proposal(principal: mcp_auth.McpPrincipal, payload: ProposalIn) -> d
         )
         try:
             db.commit()
-        except IntegrityError:
+        except IntegrityError as exc:
             # 幂等边界：同一个 (令牌, 幂等键) 只允许一份提案。
             db.rollback()
+            if not _is_proposal_key_conflict(exc):
+                raise
             existing = db.scalar(select(McpProposal).where(
                 McpProposal.source_token_id == principal.token_id,
                 McpProposal.idempotency_key == payload.idempotency_key))
@@ -1322,6 +1552,7 @@ def read_proposal(principal: mcp_auth.McpPrincipal, proposal_id: str) -> dict:
     """MCP 入口：查询本人提案的状态与回执。**每次重验账套访问权限。**"""
     db = SessionLocal()
     try:
+        begin_repeatable_read(db)
         row = db.get(McpProposal, proposal_id)
         if row is None or row.owner_user_id != principal.user_id:
             raise McpNotFoundError("提案不存在")
@@ -1352,6 +1583,7 @@ def list_my_proposals(
 
     db = SessionLocal()
     try:
+        begin_repeatable_read(db)
         # 一次拿齐「账套 + 我在该账套的角色」：摘要里每一行都要这两样，
         # 逐行再查就是 N 次跳表（``accessible_books`` 本来就是唯一口径）。
         facts = {book.id: (book, role)
@@ -1389,13 +1621,15 @@ def list_my_proposals(
 # --------------------------------------------------------------------- 依赖复验
 
 
-def _lock_dependencies(db: Session, row: McpProposal) -> None:
+def _lock_dependencies(
+        db: Session, row: McpProposal,
+) -> tuple[Optional[dict[int, Subject]], dict[int, Voucher], dict[int, Period]]:
     """系统一致锁序：发票批次 → 期间 → 按固定顺序的凭证 → 科目依赖。"""
     if int(row.format_version or 0) >= 2:
         from app.accounting import mcp_actions
 
         mcp_actions.lock_dependencies(db, row)
-        return
+        return None, {}, {}
     # **发票批次排在期间之前**：删凭证会改批次汇总（delete_voucher 里锁批次），
     # 而「确认生成」与批量删除都是先锁批次、再锁期间。这里先锁期间、到执行时
     # 才锁批次，两边交叉就会互相等待，被数据库判死锁中止其中一边。
@@ -1407,23 +1641,32 @@ def _lock_dependencies(db: Session, row: McpProposal) -> None:
     # 提案可能横跨多期：按账套内先后锁住**每一个**涉及的期间。
     period_ids = sorted({int(p["id"]) for p in _proposal_periods(row)
                          if p.get("id") is not None})
+    periods_by_id: dict[int, Period] = {}
     if period_ids:
-        db.execute(select(Period.id).where(Period.id.in_(period_ids))
-                   .order_by(Period.ord).with_for_update()).all()
-        list(db.scalars(
-            select(Period).where(Period.id.in_(period_ids)).order_by(Period.ord)
-            .execution_options(populate_existing=True)).all())
+        periods_by_id = {
+            period.id: period for period in db.scalars(
+                select(Period).where(Period.id.in_(period_ids))
+                .order_by(Period.ord)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            ).all()
+        }
     voucher_ids = sorted({
         int(op["voucher_id"]) for op in (row.operations or [])
         if op.get("voucher_id") is not None})
-    if voucher_ids:
-        db.execute(select(Voucher.id).where(Voucher.id.in_(voucher_ids))
-                   .order_by(Voucher.id).with_for_update()).all()
+    vouchers = (
+        lock_vouchers_for_update(db, voucher_ids) if voucher_ids else {})
     subject_ids = sorted(int(k) for k in (row.dependencies or {}).get("subjects", {}))
-    _subject_map(db, subject_ids, share_lock=True)
+    return _subject_map(db, subject_ids, share_lock=True), vouchers, periods_by_id
 
 
-def _freshness_problem(db: Session, row: McpProposal) -> Optional[str]:
+def _freshness_problem(
+    db: Session,
+    row: McpProposal,
+    *,
+    preloaded_subjects: Optional[dict[int, Subject]] = None,
+    preloaded_vouchers: Optional[dict[int, Voucher]] = None,
+) -> Optional[str]:
     """按**当前库**核冻结依赖。返回不可确认的原因，没问题返回 ``None``。"""
     if int(row.format_version or 0) >= 2:
         from app.accounting import mcp_actions
@@ -1440,7 +1683,11 @@ def _freshness_problem(db: Session, row: McpProposal) -> Optional[str]:
     dependencies = row.dependencies or {}
     frozen_subjects = dependencies.get("subjects") or {}
     subject_ids = sorted(int(k) for k in frozen_subjects)
-    subjects = _subject_map(db, subject_ids)
+    subjects = (
+        preloaded_subjects
+        if preloaded_subjects is not None
+        else _subject_map(db, subject_ids)
+    )
     for key, frozen in frozen_subjects.items():
         subject = subjects.get(int(key))
         if subject is None:
@@ -1457,12 +1704,24 @@ def _freshness_problem(db: Session, row: McpProposal) -> Optional[str]:
                   if op.get("action") in ("update_voucher", "delete_voucher")
                   and op.get("voucher_id") is not None]
     vouchers = {}
-    if target_ids:
+    if target_ids and preloaded_vouchers is None:
         vouchers = {
             v.id: v for v in db.scalars(
                 select(Voucher).options(selectinload(Voucher.entries))
                 .where(Voucher.id.in_(target_ids))).all()
         }
+    elif preloaded_vouchers is not None:
+        vouchers = preloaded_vouchers
+    delete_ids = [
+        int(op["voucher_id"]) for op in operations
+        if op.get("action") == "delete_voucher"
+        and int(op["voucher_id"]) in vouchers
+    ]
+    try:
+        delete_previews, delete_gap_reasons = _delete_previews(
+            db, row.book_id, delete_ids)
+    except ValueError as exc:
+        return str(exc)
     for op in operations:
         action = op.get("action")
         if action not in ("update_voucher", "delete_voucher"):
@@ -1475,14 +1734,16 @@ def _freshness_problem(db: Session, row: McpProposal) -> Optional[str]:
         if _snapshot(voucher, voucher.entries, subjects) != op.get("before"):
             return "原凭证内容已变化"
         if action == "delete_voucher":
-            try:
-                del_preview = preview_delete_vouchers(db, row.book_id, [voucher.id])
-            except ValueError as exc:
-                return str(exc)
-            if not del_preview["deletable"]:
-                return del_preview["blocked_reason"] or "原凭证当前不能删除"
-            inv_ids = sorted(r["id"] for r in del_preview["invoice_records"])
-            bank_ids = sorted(r["id"] for r in del_preview["bank_statement_rows"])
+            gap_reason = delete_gap_reasons.get(voucher.period_id)
+            if gap_reason:
+                return gap_reason
+            preview_item = delete_previews.get(voucher.id)
+            if preview_item is None:
+                return "原凭证当前不能删除"
+            inv_ids = sorted(
+                int(record_id) for record_id in preview_item["invoice_record_ids"])
+            bank_ids = sorted(
+                int(row_id) for row_id in preview_item["bank_statement_row_ids"])
             if (inv_ids != list(op.get("released_invoice_record_ids") or [])
                     or bank_ids != list(op.get("released_bank_statement_row_ids") or [])):
                 return f"凭证 {voucher.voucher_no} 关联的发票或银行流水已变化，请重新提交"
@@ -1572,8 +1833,10 @@ def _execute(db: Session, *, proposal_id: str, book_id: int,
     if is_read_only(link.role):
         raise ProposalStale("当前账号在该账套已没有写权限")
 
-    _lock_dependencies(db, row)
-    problem = _freshness_problem(db, row)
+    locked_subjects, locked_vouchers, locked_periods = _lock_dependencies(db, row)
+    problem = _freshness_problem(
+        db, row, preloaded_subjects=locked_subjects,
+        preloaded_vouchers=locked_vouchers)
     if problem:
         raise ProposalStale(problem)
 
@@ -1595,6 +1858,15 @@ def _execute(db: Session, *, proposal_id: str, book_id: int,
     else:
         ops = row.operations or []
         saved: list[tuple[int, dict, Optional[Voucher]]] = []
+        number_allocator = VoucherNumberAllocator(db)
+        subjects = (
+            locked_subjects
+            if locked_subjects is not None
+            else _subject_map(
+                db,
+                sorted(int(k) for k in (row.dependencies or {}).get("subjects", {})),
+            )
+        )
 
         def _exec_key(i: int):
             op = ops[i]
@@ -1611,19 +1883,36 @@ def _execute(db: Session, *, proposal_id: str, book_id: int,
             # **先删除、再修改、最后按 (期间, 日期, 原序) 新增**：
             # 同批新增自动按日期升序发号，避免数组顺序造成假倒序；
             # 未记账补录允许早于已有凭证日期（与导入一致），记账/结账前统一整理。
-            for index in sorted(range(len(ops)), key=_exec_key):
+            ordered_indexes = sorted(range(len(ops)), key=_exec_key)
+            delete_items: list[tuple[int, dict, Voucher]] = []
+            for index in ordered_indexes:
+                op = ops[index]
+                if op["action"] != "delete_voucher":
+                    continue
+                voucher = locked_vouchers.get(int(op["voucher_id"]))
+                if voucher is None or voucher.book_id != book_id:
+                    raise ProposalStale("原凭证已被删除")
+                if voucher.status != "UNPOSTED":
+                    raise ProposalStale(f"凭证 {voucher.voucher_no} 已记账，不能删除")
+                expected_version = op.get("expected_version")
+                if expected_version and \
+                        version_token(voucher.updated_at) != expected_version:
+                    raise ProposalStale(
+                        f"凭证 {voucher.voucher_no} 已被改动，请重新提交")
+                delete_items.append((index, op, voucher))
+            if delete_items:
+                delete_vouchers_after_checks(
+                    db, [voucher for _, _, voucher in delete_items],
+                    user, commit=False)
+                saved.extend(
+                    (index, op, None) for index, op, _voucher in delete_items)
+
+            updated_vouchers: list[Voucher] = []
+            for index in ordered_indexes:
                 op = ops[index]
                 action = op["action"]
                 if action == "delete_voucher":
-                    voucher = db.get(Voucher, int(op["voucher_id"]))
-                    if voucher is None or voucher.book_id != book_id:
-                        raise ProposalStale("原凭证已被删除")
-                    if voucher.status != "UNPOSTED":
-                        raise ProposalStale(f"凭证 {voucher.voucher_no} 已记账，不能删除")
-                    delete_voucher(db, voucher, user, commit=False)
-                    saved.append((index, op, None))
                     continue
-
                 after = op["after"]
                 entries = [{
                     "subject_id": int(entry["subject_id"]),
@@ -1639,12 +1928,14 @@ def _execute(db: Session, *, proposal_id: str, book_id: int,
                         db, book_id=book_id, user=user, voucher_date=when,
                         entries=entries, remark=after.get("remark") or "",
                         attachments=int(after.get("attachments") or 0),
-                        source="MANUAL", commit=False, enforce_date_order=False)
+                        source="MANUAL", commit=False, enforce_date_order=False,
+                        preloaded_subjects=subjects,
+                        number_allocator=number_allocator)
                     expected_period = op.get("period_id") or row.period_id
                     if voucher.period_id != expected_period:
                         raise ProposalStale("新增凭证落到了别的会计期间，已整批撤销")
                 else:
-                    voucher = db.get(Voucher, int(op["voucher_id"]))
+                    voucher = locked_vouchers.get(int(op["voucher_id"]))
                     if voucher is None or voucher.book_id != book_id:
                         raise ProposalStale("原凭证已被删除")
                     update_voucher(
@@ -1652,41 +1943,78 @@ def _execute(db: Session, *, proposal_id: str, book_id: int,
                         {"voucher_date": when, "entries": entries,
                          "remark": after.get("remark") or "",
                          "attachments": int(after.get("attachments") or 0)},
-                        expected_version=op.get("expected_version"), commit=False)
+                        expected_version=op.get("expected_version"), commit=False,
+                        preloaded_subjects=subjects, locked=True,
+                        preloaded_periods=locked_periods,
+                        release_bank_links=False)
+                    updated_vouchers.append(voucher)
                 saved.append((index, op, voucher))
+            if updated_vouchers:
+                release_invalid_bank_links(db, updated_vouchers)
             saved.sort(key=lambda item: item[0])   # 回执按提案原顺序，不是执行顺序
 
             db.flush()
         except ValueError as exc:
             raise ProposalStale(f"执行时业务校验未通过：{exc}") from exc
 
-        subject_ids = {
-            int(entry["subject_id"])
-            for op in (row.operations or [])
-            if op.get("after")
-            for entry in (op["after"].get("entries") or [])
-        }
-        subjects = _subject_map(db, subject_ids)
+        deleted_saved = [
+            (index, op, voucher) for index, op, voucher in saved
+            if op["action"] == "delete_voucher"
+        ]
+        live_saved = [
+            (index, op, voucher) for index, op, voucher in saved
+            if op["action"] != "delete_voucher" and voucher is not None
+        ]
+        deleted_ids = sorted(int(op["voucher_id"]) for _, op, _ in deleted_saved)
+        if deleted_ids and db.scalar(
+            select(Voucher.id).where(Voucher.id.in_(deleted_ids)).limit(1)
+        ) is not None:
+            raise ProposalStale("删除后凭证仍然存在，已整批撤销")
+        released_invoice_ids = sorted({
+            int(i)
+            for _, op, _ in deleted_saved
+            for i in (op.get("released_invoice_record_ids") or [])
+        })
+        if released_invoice_ids and db.scalar(
+            select(InvoiceRecord.id).where(
+                InvoiceRecord.id.in_(released_invoice_ids),
+                InvoiceRecord.voucher_id.is_not(None),
+            ).limit(1)
+        ) is not None:
+            raise ProposalStale("删除后发票仍挂着凭证，已整批撤销")
+        released_bank_ids = sorted({
+            int(i)
+            for _, op, _ in deleted_saved
+            for i in (op.get("released_bank_statement_row_ids") or [])
+        })
+        if released_bank_ids and db.scalar(
+            select(BankStatementRow.id).where(
+                BankStatementRow.id.in_(released_bank_ids),
+                or_(BankStatementRow.matched_voucher_id.is_not(None),
+                    BankStatementRow.matched_invoice_record_id.is_not(None)),
+            ).limit(1)
+        ) is not None:
+            raise ProposalStale("删除后对账流水仍被占用，已整批撤销")
+        live_ids = sorted(voucher.id for _, _, voucher in live_saved)
+        live_vouchers = (
+            {
+                voucher.id: voucher
+                for voucher in db.scalars(
+                    select(Voucher).options(selectinload(Voucher.entries))
+                    .where(Voucher.id.in_(live_ids))
+                    .execution_options(populate_existing=True)
+                ).all()
+            }
+            if live_ids else {}
+        )
 
         results = []
         vouchers_audit = []
         for _, op, voucher in saved:
             if op["action"] == "delete_voucher":
                 vid = int(op["voucher_id"])
-                if db.get(Voucher, vid) is not None:
-                    raise ProposalStale("删除后凭证仍然存在，已整批撤销")
                 rec_ids = [int(i) for i in (op.get("released_invoice_record_ids") or [])]
                 bank_ids = [int(i) for i in (op.get("released_bank_statement_row_ids") or [])]
-                if rec_ids and db.scalars(select(InvoiceRecord.id).where(
-                        InvoiceRecord.id.in_(rec_ids),
-                        InvoiceRecord.voucher_id.is_not(None))).first() is not None:
-                    raise ProposalStale("删除后发票仍挂着凭证，已整批撤销")
-                if bank_ids and db.scalars(select(BankStatementRow.id).where(
-                        BankStatementRow.id.in_(bank_ids),
-                        or_(BankStatementRow.matched_voucher_id.is_not(None),
-                            BankStatementRow.matched_invoice_record_id.is_not(None))
-                )).first() is not None:
-                    raise ProposalStale("删除后对账流水仍被占用，已整批撤销")
                 before = op.get("before") or {}
                 results.append({
                     "action": "delete_voucher",
@@ -1705,8 +2033,10 @@ def _execute(db: Session, *, proposal_id: str, book_id: int,
                 })
                 continue
 
-            db.expire(voucher, ["entries"])
-            real = _snapshot(voucher, voucher.entries, subjects)
+            saved_voucher = live_vouchers.get(voucher.id)
+            if saved_voucher is None:
+                raise ProposalStale("保存后的凭证不存在，已整批撤销")
+            real = _snapshot(saved_voucher, saved_voucher.entries, subjects)
             actual = real
             expected = op["after"]
             if op["action"] == "create_voucher" or (
@@ -1718,7 +2048,10 @@ def _execute(db: Session, *, proposal_id: str, book_id: int,
             if actual != expected:
                 raise ProposalStale("保存结果与已确认的预览不一致，已整批撤销")
             results.append(real)
-            vouchers_audit.append({"id": voucher.id, "voucher_no": voucher.voucher_no})
+            vouchers_audit.append({
+                "id": saved_voucher.id,
+                "voucher_no": saved_voucher.voucher_no,
+            })
         log_after = {
             "proposal_id": row.id,
             "source_token_id": row.source_token_id,

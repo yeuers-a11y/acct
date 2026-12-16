@@ -101,6 +101,19 @@ def test_fund_sources_metadata_and_descending_page(db, book, principal):
     assert not {"ownership", "owner_name", "owner_book_id", "reconciled"} & desc["rows"][0].keys()
 
 
+def test_fund_sources_statement_count_dedupes_id_and_code_match(db, book, principal):
+    account = _account(db, book)
+    _statement(db, book, account)
+
+    sources = call_tool(
+        "get_book_overview", principal, book=book.id, include=["fund_sources"])[
+            "fund_sources"]
+    source = next(row for row in sources if row["subject_id"] == account.id)
+
+    assert source["has_statement"] is True
+    assert source["statement_count"] == 1
+
+
 @pytest.mark.parametrize("page, expected", [(1, [5, 4]), (2, [3, 2]), (3, [1]), (4, [])])
 @pytest.mark.parametrize("requested_size", [2, 3])
 def test_shared_bank_line_descending_pages(book, principal, monkeypatch, page, expected, requested_size):

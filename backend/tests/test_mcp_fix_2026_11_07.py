@@ -37,6 +37,9 @@ class _FakeSession:
         self.closed = False
         self.executed = []
         self.added = []
+        self.new = []
+        self.dirty = []
+        self.deleted = []
 
     def execute(self, statement, *args, **kwargs):
         self.executed.append(statement)

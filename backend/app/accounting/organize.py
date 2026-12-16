@@ -829,9 +829,27 @@ def plan_organize(
     if not periods:
         raise ValueError("没有可整理的会计期间")
 
+    entry_loader = selectinload(Voucher.entries)
+    if strategy == "SORT_DATE":
+        entry_loader = entry_loader.selectinload(Entry.subject)
+    all_rows = db.scalars(
+        select(Voucher)
+        .where(Voucher.period_id.in_([period.id for period in periods]))
+        .options(entry_loader)
+    ).all()
+    rows_by_period: dict[int, list[Voucher]] = {period.id: [] for period in periods}
+    for voucher in all_rows:
+        rows_by_period[voucher.period_id].append(voucher)
+
     plans: list[PeriodPlan] = []
     for period in periods:
-        rep = check_period(db, period)
+        rows = rows_by_period[period.id]
+        # 体检与后面的排序必须看同一批凭证；一次装载后直接复用它，
+        # 也避免对同一期间再跑一趟只取四列的查询。
+        rep = check_period(
+            db, period,
+            rows=[_VoucherRow(v.voucher_no, v.voucher_date, v.status) for v in rows],
+        )
         plan = PeriodPlan(period_id=period.id, label=period_label(period.year, period.month))
         plan.gaps = rep["gaps"]
 
@@ -842,16 +860,6 @@ def plan_organize(
                 f"{rep['period']} 有 {len(rep['time_out_of_order'])} 处凭证号与日期不同序，"
                 "不能「按当前顺序重新编号」；请改用「按日期升序重排并编号」先排好时序"
             )
-
-        # entries + subject 一次取出来：_sort_key 的「先收后付再转账」要逐张看
-        # 分录里现金类科目在哪个方向。靠懒加载的话这里是 N+1（每张凭证一条
-        # entry 查询 + 每条 entry 一条 subject 查询），一个月几百张就是上千次
-        # 往返 —— 整理是个「点一次、等一会儿」的动作，这种延迟最容易被误读
-        # 成页面卡死。两级 selectinload 压成 2 条查询。
-        rows = list(db.scalars(
-            select(Voucher).where(Voucher.period_id == period.id)
-            .options(selectinload(Voucher.entries).selectinload(Entry.subject))
-        ).all())
 
         # 已记账的凭证不动：它们占着的号原样留着，其余凭证只在空出来的号里发号。
         # 直接把已记账的排除在外再压紧成 1..N，N 一多半就会踩到它们占的号上。
@@ -1041,8 +1049,22 @@ def delete_gap_impact(db: Session, book_id: int, period: Period,
     return out
 
 
+def delete_blocked_reason_for_impact(period: Period, impact: dict) -> str | None:
+    """把一份已算好的号段影响翻成删除拦截原因。"""
+    if not impact["stuck"]:
+        return None
+    return (
+        f"删掉之后 {period.code} 的号段会断在 {'、'.join(impact['stuck'])}，"
+        f"而这个洞「整理凭证」补不上（它只给未记账的凭证重新发号，"
+        f"已记账的那些号动不了）—— 那样这个月就既不能记账也不能结账了。"
+        f"请先到「期末结账」对 {period.code} 执行「反结账」"
+        f"（把已记账的凭证退回未记账），再删这几张。"
+    )
+
+
 def delete_blocked_reason(db: Session, book_id: int,
-                          rows: list[Voucher]) -> str | None:
+                          rows: list[Voucher],
+                          *, periods: list[Period] | None = None) -> str | None:
     """删除入口的断号死路判据（**只读**）。能删返回 ``None``。
 
     Web 删除路由与 MCP 预览共用这一份；路由层只把返回的字符串翻成 400。
@@ -1053,21 +1075,29 @@ def delete_blocked_reason(db: Session, book_id: int,
     by_period: dict[int, list[Voucher]] = {}
     for v in rows:
         by_period.setdefault(v.period_id, []).append(v)
-    for period_id, victims in by_period.items():
-        period = db.scalar(select(Period).where(
-            Period.id == period_id, Period.book_id == book_id))
+    if periods is not None:
+        periods_by_id = {
+            period.id: period for period in periods
+            if period.book_id == book_id
+        }
+    else:
+        periods_by_id = {
+            period.id: period for period in db.scalars(
+                select(Period).where(
+                    Period.id.in_(sorted(by_period)),
+                    Period.book_id == book_id,
+                )
+            ).all()
+        }
+    for period_id, victims in sorted(by_period.items()):
+        period = periods_by_id.get(period_id)
         if period is None:
             continue
         impact = delete_gap_impact(
             db, book_id, period, {v.id for v in victims})
-        if impact["stuck"]:
-            return (
-                f"删掉之后 {period.code} 的号段会断在 {'、'.join(impact['stuck'])}，"
-                f"而这个洞「整理凭证」补不上（它只给未记账的凭证重新发号，"
-                f"已记账的那些号动不了）—— 那样这个月就既不能记账也不能结账了。"
-                f"请先到「期末结账」对 {period.code} 执行「反结账」"
-                f"（把已记账的凭证退回未记账），再删这几张。"
-            )
+        reason = delete_blocked_reason_for_impact(period, impact)
+        if reason:
+            return reason
     return None
 
 
@@ -1131,11 +1161,11 @@ def assert_tidy(db: Session, periods: list[Period]) -> None:
     """
     bad: list[str] = []
     advice: list[str] = []
-    for p in periods:
-        if p.locked:
-            continue
+    open_periods = [p for p in periods if not p.locked]
+    loaded_rows = rows_by_period(db, open_periods)
+    for p in open_periods:
         # 行只查一次：断号清单（体检）与「补不补得上」（fixable_gaps）用的是同一批行。
-        rows = _period_rows(db, p)
+        rows = loaded_rows.get(p.id, [])
         rep = check_period(db, p, rows=rows)
         if not rep["blocking"]:
             continue
@@ -1384,6 +1414,17 @@ def _renumber(db: Session, plan: PeriodPlan) -> None:
     targets = [c for c in plan.changes if c.changed]
     if not targets:
         return
+    target_ids = sorted({int(change.voucher_id) for change in targets})
+    vouchers = {
+        int(voucher.id): voucher
+        for voucher in db.scalars(
+            select(Voucher).where(Voucher.id.in_(target_ids))
+        ).all()
+    }
+    missing = [voucher_id for voucher_id in target_ids if voucher_id not in vouchers]
+    if missing:
+        raise ValueError(
+            f"凭证不存在（可能已被删除）：{missing[0]}")
 
     # 阶段一：整体挪到 ∥<id>，这些值与任何真实凭证号都不冲突
     # 阶段二：写最终号，此时序列里已经没有旧号
@@ -1395,14 +1436,12 @@ def _renumber(db: Session, plan: PeriodPlan) -> None:
     try:
         with db.begin_nested():
             for c in targets:
-                v = db.get(Voucher, c.voucher_id)
-                if v is None:
-                    raise ValueError(f"凭证不存在（可能已被删除）：{c.voucher_id}")
+                v = vouchers[int(c.voucher_id)]
                 v.voucher_no = f"{PARK_PREFIX}{v.id}"
             db.flush()
 
             for c in targets:
-                v = db.get(Voucher, c.voucher_id)
+                v = vouchers[int(c.voucher_id)]
                 v.voucher_no = c.new_no
             db.flush()
     except IntegrityError as exc:

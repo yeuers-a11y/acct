@@ -33,7 +33,7 @@ from app.accounting.util import constraint_name, find_period, money
 from app.api.schemas import BatchIds, VoucherIn
 from app.core.business_time import business_today
 from app.core import idempotency as idem
-from app.core.db import get_db
+from app.core.db import begin_repeatable_read, get_db
 from app.core.deps import get_book_link, get_current_user, get_my_book, require_book_write
 # 本地别名保持函数名 ``read_upload`` 不变：``tests/test_upload_capacity_matrix.py``
 # 按这个名字守「每个上传入口都调了共享容量闸」，而这里要的其实是它的同步版
@@ -121,7 +121,7 @@ def _serialize(db: Session, v: Voucher, subs: dict[int, Subject] | None = None,
     # **年度由调用方给**：``periods`` 是「本次要序列化的这些凭证所属的期间」的索引。
     #
     # 这里**绝不按 id 自己去查** —— 序列化函数里逐张查库就是 N+1：
-    # 打印层一次最多序列化 5000 张凭证（page_size=5000），满月的账就是 5000 条
+    # 打印层一次可能序列化整月几千张凭证，过去逐张查询就是几千条
     # 同样的 SELECT，与当初审计发现的严重 2 是同一个坑（那里的科目一次取好就是
     # 为此修的）。所以年度要么由调用方**一次取好**传进来，要么这个字段就没有 ——
     # 绝不为了凑一个字段把打印拖慢。
@@ -204,6 +204,8 @@ def query(book: Book = Depends(get_my_book), db: Session = Depends(get_db),
           max_amount: Optional[Decimal] = None, subject_id: Optional[int] = None,
           sort: str = Query(svc.DEFAULT_SORT, pattern="^(no_asc|no_desc|date_asc|date_desc)$"),
           page: int = Query(1, ge=1), page_size: int = Query(50, ge=1, le=200)):
+    # 总数与本页来自不同 SQL：固定同一快照，并发新增/删除不会让二者错位。
+    begin_repeatable_read(db)
     fp = _book_period(db, book, from_period_id, "起始")
     tp = _book_period(db, book, to_period_id, "结束")
     rows, total = svc.query_vouchers(
@@ -711,6 +713,7 @@ def next_voucher(period_id: Optional[int] = None, book: Book = Depends(get_my_bo
     否则页面上预填「记0001」、存下去却是「银0004」，用户看到的与存进去的
     不是一回事；而真按预填的号去改，客户端又不采信手工号。
     """
+    begin_repeatable_read(db)
     period = db.get(Period, period_id) if period_id else find_period(db, book.id, business_today())
     if period is None or period.book_id != book.id:
         raise HTTPException(404, "会计期间不存在")
@@ -739,6 +742,7 @@ def insert_preview(after_id: int, position: str = "before",
     ``position`` ：``before`` = 向前插入（占参照自己的号），``after`` = 向后插入
     （拿参照号 +1，只有更大的号顺位）。
     """
+    begin_repeatable_read(db)
     v = db.get(Voucher, after_id)
     if v is None or v.book_id != book.id:
         raise HTTPException(404, "参照凭证不存在")
@@ -786,6 +790,7 @@ def period_check(period_id: Optional[int] = None, book: Book = Depends(get_my_bo
     —— 前端把两颗按钮摆给只读账号看，后端却在拒，那才是「界面能点、点了被拒」。
     所以它放开了，而这里没有。**别照着 neighbour 把这里也放开。**
     """
+    begin_repeatable_read(db)
     period = db.get(Period, period_id) if period_id else find_period(db, book.id, business_today())
     if period is None or period.book_id != book.id:
         raise HTTPException(404, "会计期间不存在")
@@ -887,6 +892,7 @@ def neighbour(voucher_id: int, book: Book = Depends(get_my_book), db: Session = 
     —— 只读账号压根没有那些按钮，那些接口对 VIEWER 是够不着的路径，
     挂着写权限是为了「那些动作不许 VIEWER 做」这件事只在一处判。
     """
+    begin_repeatable_read(db)
     # 一条查询把「这张凭证」和「它在顺序键里的位置」一起取回来：
     # 凭证归属（校验是不是这本账的）、所属期间、期间 ord、号段数字。
     # 合成一条是因为这里要守住「一次「前一张/后一张」只发 4 条业务查询」
@@ -985,6 +991,7 @@ def split_preview(voucher_id: int, book: Book = Depends(get_my_book),
     后端一份，页面自己猜就一定会猜错；而拆分会改掉原凭证及后面同期的号，
     先看清再确认。
     """
+    begin_repeatable_read(db)
     v = db.get(Voucher, voucher_id)
     if v is None or v.book_id != book.id:
         raise HTTPException(404, "凭证不存在")

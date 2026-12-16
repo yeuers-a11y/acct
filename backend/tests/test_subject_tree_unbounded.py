@@ -113,3 +113,28 @@ def test_mcp递归路径查询覆盖第二十层(db, book, periods):
     paths = dict(db.execute(select(path_cte.c.id, path_cte.c.path)).all())
 
     assert paths[deepest_id] == expected
+
+
+def test_科目后代查询深层树只发一条SQL(db, book, periods):
+    from sqlalchemy import event
+
+    from app.accounting.subjects import descendant_ids
+
+    nodes = _chain(db, book, periods[1].year, depth=30)
+    db.flush()
+    statements: list[str] = []
+    engine = db.get_bind()
+
+    @event.listens_for(engine, "before_cursor_execute")
+    def _capture(conn, cursor, statement, params, context, executemany):  # noqa: ANN001
+        if statement.lstrip().upper().startswith(("SELECT", "WITH")) \
+                and "FROM subject" in statement:
+            statements.append(statement)
+
+    try:
+        found = descendant_ids(db, nodes[0].id)
+    finally:
+        event.remove(engine, "before_cursor_execute", _capture)
+
+    assert found == {node.id for node in nodes[1:]}
+    assert len(statements) == 1, statements

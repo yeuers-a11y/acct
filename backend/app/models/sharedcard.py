@@ -276,6 +276,7 @@ class SharedCardAlloc(Base, TimestampMixin):
         UniqueConstraint("book_id", "stmt_id", "row_id",
                          name="uq_sharedcard_alloc_book_stmt_row"),
         Index("ix_sharedcard_alloc_stmt", "stmt_id"),
+        Index("ix_sharedcard_alloc_row_stmt", "row_id", "stmt_id"),
         Index("ix_sharedcard_alloc_card", "card_id"),
     )
 
@@ -323,6 +324,10 @@ class SharedCardRecon(Base):
             " OR (kind <> 'CLAIM' AND root_id IS NULL AND bank_row_id IS NULL AND entry_id IS NULL)",
             name="ck_sharedcard_recon_shape"),
         Index("ix_sharedcard_recon_card", "card_id", "book_id", "kind"),
+        # 账套删除与跨卡按账套范围查询都以 book_id 开头。
+        Index("ix_sharedcard_recon_book", "book_id"),
+        # 删 GROUP 头会按 (root_id, book_id) 级联 CLAIM；撤销核对组也按它清占用。
+        Index("ix_sharedcard_recon_root", "root_id", "book_id"),
     )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)

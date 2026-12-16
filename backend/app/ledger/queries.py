@@ -81,6 +81,25 @@ def _entry_stmt(book_id: int, include_unposted: bool) -> Select:
     return stmt
 
 
+_STREAM_BATCH = 1000
+
+
+def _stream_rows(db: Session, stmt):
+    """逐批读大结果集，避免把全部分录先复制进内存。
+
+    明细账的响应本身仍会包含这些行，但没必要在组装结果之外再保留一份
+    数据库驱动返回的完整元组列表。使用服务端游标，并在提前退出或异常时
+    显式关闭，确保后续语句不会碰到尚未释放的游标。
+    """
+    result = db.execute(
+        stmt.execution_options(stream_results=True, yield_per=_STREAM_BATCH)
+    ).tuples()
+    try:
+        yield from result
+    finally:
+        result.close()
+
+
 def subject_tree(db: Session, book_id: int, year: int) -> list[Subject]:
     """按会计科目表顺序返回**某个年度**的所有科目（含非明细级、**含停用**）。
 
@@ -525,7 +544,7 @@ def detail_ledger(
             .order_by(Entry.period_ord, Voucher.voucher_date, Voucher.voucher_no, Entry.line_no)
         )
         parent_by_id = {s.id: s.parent_id for s in all_subjects}
-        for row in db.execute(stmt).tuples().all():
+        for row in _stream_rows(db, stmt):
             sid, p_ord, amount, direction, summary, vid, vno, vdate, vstatus, eid = row
             debit = amount if direction == "DEBIT" else ZERO
             credit = amount if direction == "CREDIT" else ZERO
@@ -792,7 +811,7 @@ def detail_ledger_book(
             .order_by(Entry.period_ord, Voucher.voucher_date, Voucher.voucher_no, Entry.line_no)
         )
         for sid, p_ord, amount, direction, summary, vid, vno, vdate, vstatus, eid in (
-                db.execute(stmt).tuples().all()):
+                _stream_rows(db, stmt)):
             debit = amount if direction == "DEBIT" else ZERO
             credit = amount if direction == "CREDIT" else ZERO
             entry_id = id_to_row.get(sid, sid)

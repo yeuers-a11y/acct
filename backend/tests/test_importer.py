@@ -249,6 +249,64 @@ def test_同一期间的凭证只查一次会计期间(db, book, admin_user):
     assert len(seen) <= 4, seen
 
 
+def test_批量导入的凭证校验复用年度科目索引(db, book, admin_user):
+    """建凭证时不再为每张凭证重查刚用于解析的年度科目。"""
+    import sqlalchemy
+
+    rows = []
+    for day in range(1, 7):
+        rows.append([f"2026-03-{day:02d}", f"记-{day}", "收租金", "1001", 1000, 0])
+        rows.append([None, None, "收租金", "5001", 0, 1000])
+    data = _xlsx(["日期", "凭证号", "摘要", "科目编码", "借方", "贷方"], rows)
+    batch = stage(db, book.id, admin_user, "导入.xlsx", data)
+
+    seen: list[str] = []
+
+    def _watch(conn, cursor, statement, parameters, context, executemany):
+        if "FROM subject" in statement:
+            seen.append(statement)
+
+    engine = db.get_bind()
+    sqlalchemy.event.listen(engine, "before_cursor_execute", _watch)
+    try:
+        result = commit(db, batch, admin_user)
+    finally:
+        sqlalchemy.event.remove(engine, "before_cursor_execute", _watch)
+
+    assert result["ok"] is True and result["created"] == 6
+    assert len(seen) == 1, seen
+
+
+def test_同期间带号导入只扫一次已有凭证号(db, book, admin_user):
+    """确认入库不能为每张凭证都查一次号码占用。"""
+    import sqlalchemy
+
+    rows = []
+    for day in range(1, 9):
+        rows.append([f"2026-03-{day:02d}", f"记-{day}", "收租金", "1001", 1000, 0])
+        rows.append([None, None, "收租金", "5001", 0, 1000])
+    data = _xlsx(["日期", "凭证号", "摘要", "科目编码", "借方", "贷方"], rows)
+    batch = stage(db, book.id, admin_user, "导入.xlsx", data)
+
+    seen: list[str] = []
+
+    def _watch(conn, cursor, statement, parameters, context, executemany):
+        selected = statement.split("FROM", 1)[0].strip()
+        if selected == "SELECT voucher.voucher_no" and "FROM voucher" in statement:
+            seen.append(statement)
+
+    engine = db.get_bind()
+    sqlalchemy.event.listen(engine, "before_cursor_execute", _watch)
+    try:
+        result = commit(db, batch, admin_user)
+    finally:
+        sqlalchemy.event.remove(engine, "before_cursor_execute", _watch)
+
+    assert result["ok"] is True and result["created"] == 8
+    assert result["renumbered"] == []
+    assert len(seen) == 1, seen
+
+
 def test_重复提交被拒(db, book, admin_user):
     data = _xlsx(["日期", "凭证号", "摘要", "科目编码", "借方", "贷方"], _good_rows())
     batch = stage(db, book.id, admin_user, "导入.xlsx", data)
@@ -351,6 +409,48 @@ def test_同一份表里重号也顺延而不是整批失败(db, book, admin_use
     ).all()
     assert list(nos) == ["记0001", "记0002"]
     assert [(x["from"], x["to"]) for x in r["renumbered"]] == [("记0001", "记0002")]
+
+
+def test_批量撞号顺延只扫描一次最大号(db, book, admin_user, make_voucher):
+    """撞号改号不再逐张聚合扫描整期号段。
+
+    旧实现每张撞号凭证都调一次 ``next_voucher_no``，5000 张补导就是
+    5000 次对不断增长的整期凭证表做正则 + 聚合；改用批次发号器后，
+    首次读一次基准，其余在内存递增。
+    """
+    from sqlalchemy import event
+
+    from app.core.db import engine
+
+    make_voucher("2026-01-05", dr=[("1001", 1000, "已有")],
+                 cr=[("5001", 1000, "已有")], voucher_no="记0001")
+    rows = []
+    for day in range(1, 5):
+        rows.extend([
+            [f"2026-01-{day + 4:02d}", f"记-{day}", f"业务{day}", "1001", 1000, 0],
+            [None, None, f"业务{day}", "5001", 0, 1000],
+        ])
+    data = _xlsx(["日期", "凭证号", "摘要", "科目编码", "借方", "贷方"], rows)
+    batch = stage(db, book.id, admin_user, "补导.xlsx", data)
+
+    scans: list[str] = []
+
+    def capture(conn, cursor, statement, params, context, executemany):  # noqa: ANN001
+        if "substring" in statement:
+            scans.append(statement)
+
+    event.listen(engine, "before_cursor_execute", capture)
+    try:
+        r = commit(db, batch, admin_user)
+    finally:
+        event.remove(engine, "before_cursor_execute", capture)
+
+    assert r["ok"] is True and r["created"] == 4
+    assert len(scans) == 1, scans
+    assert [(x["from"], x["to"]) for x in r["renumbered"]] == [
+        ("记0001", "记0002"), ("记0002", "记0003"),
+        ("记0003", "记0004"), ("记0004", "记0005"),
+    ]
 
 
 def test_提交时的意外失败整体回滚(db, book, admin_user, subjects):

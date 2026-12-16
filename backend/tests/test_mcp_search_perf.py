@@ -117,6 +117,32 @@ def test_subject_full_path_触发器全链路维护(db, admin_user):
     assert db.get(Subject, r712.id).full_path == "应付账款押金 › 云座1号 › 7层 › 712"
 
 
+def test_any_keyword不按词元重复扫描科目表(db, book, principal):
+    """跨词元展开科目应复用本次请求已加载的科目表，而不是每个词元重查一次。"""
+    def subject_queries(any_keyword: str) -> list[str]:
+        captured: list[str] = []
+
+        def on_sql(conn, cursor, statement, params, context, executemany):  # noqa: ANN001
+            if "FROM subject" in statement:
+                captured.append(statement)
+
+        event.listen(app_engine, "before_cursor_execute", on_sql)
+        try:
+            call_tool(
+                "search_vouchers", principal, book_id=book.id,
+                year=book.start_year, any_keyword=any_keyword,
+            )
+        finally:
+            event.remove(app_engine, "before_cursor_execute", on_sql)
+        return captured
+
+    two_tokens = subject_queries("水电 租赁")
+    four_tokens = subject_queries("水电 租赁 交通 通讯")
+
+    assert len(four_tokens) == len(two_tokens), (two_tokens, four_tokens)
+    assert len(four_tokens) <= 2, four_tokens
+
+
 def test_pg_trgm_GIN索引已就位且规划器可命中(db):
     """0072 创建的 7 条 pg_trgm GIN 索引全部到位，且 ILIKE '%...%' 规划器可走索引。"""
     expected = {

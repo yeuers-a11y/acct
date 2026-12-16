@@ -17,7 +17,7 @@ from app.accounting.util import money
 from app.api.schemas import (InvoiceConfigIn, InvoiceIgnoreIn, InvoicePreviewIn,
                              InvoiceRuleIn, InvoiceRulePatch)
 from app.core.config import settings
-from app.core.db import get_db
+from app.core.db import begin_repeatable_read, get_db
 from app.core.deps import get_current_user, get_my_book, require_book_write
 # 本地别名保持函数名 ``read_upload`` 不变（守卫测试按这个名字认共享容量闸），
 # 指向的其实是同步版 —— 端点是同步 ``def``，不能再 await。
@@ -279,6 +279,7 @@ def search_invoices(request: Request, book: Book = Depends(get_my_book),
         except ValueError as exc:
             raise HTTPException(400, "含税金额不是合法数字") from exc
     try:
+        begin_repeatable_read(db)
         return search.search_records(
             db, book.id, invoice_no=invoice_no, counterparty=counterparty,
             item=item, voucher_no=voucher_no,
@@ -330,6 +331,7 @@ def list_invoice_batches(year: Optional[int] = Query(None, ge=2000, le=2200),
     if (year is None) != (month is None):
         # 只给一半就把过滤悄悄丢掉的接口最坑人：调用方以为筛过了。
         raise HTTPException(422, "会计期间要把年和月一起给")
+    begin_repeatable_read(db)
     rows = service.list_batches(db, book.id, year=year, month=month)
     # 一次分组查询算完所有批次的「已忽略」张数，别按批次逐个查。
     counts = service.status_counts(db, [row.id for row in rows])
@@ -346,11 +348,13 @@ def list_unmatched_invoices(year: int = Query(..., ge=2000, le=2200),
     「科目规则」页的「新建科目」按钮与弹窗都读它 —— 按当前规则现算，
     读的是发票的快照与规则表，**一个数都不改**。
     """
+    begin_repeatable_read(db)
     return service.unmatched_invoices(db, book.id, year, month)
 
 
 @router.get("/batches/{batch_id}")
 def get_invoice_batch(batch_id: int, book: Book = Depends(get_my_book), db: Session = Depends(get_db)):
+    begin_repeatable_read(db)
     batch = _batch(book, db, batch_id)
     records = db.scalars(select(InvoiceRecord).where(InvoiceRecord.batch_id == batch.id).order_by(InvoiceRecord.page_index)).all()
     counts = service.status_counts(db, [batch.id]).get(batch.id, {})
@@ -378,6 +382,7 @@ def export_invoice_exceptions(batch_id: int, request: Request,
     """
     from app.printing.excel import ExportTooLarge
 
+    begin_repeatable_read(db)
     batch = _batch(book, db, batch_id)
     records = db.scalars(select(InvoiceRecord).where(
         InvoiceRecord.batch_id == batch.id).order_by(InvoiceRecord.page_index)).all()

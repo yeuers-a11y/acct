@@ -10,7 +10,7 @@ from datetime import date
 from decimal import Decimal
 
 import pytest
-from sqlalchemy import func, select
+from sqlalchemy import event, func, select, update
 
 from app.accounting.vouchers import (
     create_voucher,
@@ -21,11 +21,14 @@ from app.accounting.vouchers import (
     delete_voucher,
     next_voucher_no,
     post_vouchers,
+    query_vouchers_for_output,
     query_vouchers,
     unpost_vouchers,
     update_voucher,
+    voucher_output_counts,
 )
-from app.models import Entry, Period, Voucher
+from app.core.db import SessionLocal
+from app.models import Book, Entry, Period, Voucher
 from tests.accounting_helpers import close_any
 
 
@@ -150,6 +153,26 @@ def test_不同期间各自从0001开始(db, book, periods, admin_user, subjects
     a = make_voucher("2026-01-05", dr=[("1001", 1, "x")], cr=[("5001", 1, "x")])
     b = make_voucher("2026-02-05", dr=[("1001", 1, "x")], cr=[("5001", 1, "x")])
     assert a.voucher_no == "记0001" and b.voucher_no == "记0001"
+
+
+def test_输出查询不按列表分页截断凭证(
+        db, book, periods, admin_user, subjects, make_voucher):
+    for day in range(1, 8):
+        make_voucher(
+            f"2026-01-{day:02d}",
+            dr=[("1001", 1, "x")],
+            cr=[("5001", 1, "x")],
+        )
+
+    period = periods[1]
+    page, total = query_vouchers(
+        db, book.id, from_period=period, to_period=period, page_size=2)
+    assert len(page) == 2 and total == 7
+
+    voucher_count, entry_count = voucher_output_counts(
+        db, book.id, period=period)
+    rows = query_vouchers_for_output(db, book.id, period=period)
+    assert (voucher_count, entry_count, len(rows)) == (7, 14, 7)
 
 
 def test_作废不留号_删除后序号复用(db, book, periods, admin_user, subjects, make_voucher):
@@ -353,6 +376,180 @@ def test_删除凭证要留内容快照(db, book, make_voucher, admin_user):
     assert before["voucher_no"] == vno
     assert before["remark"] == "原来的内容"
     assert len(before["entries"]) == 2
+
+
+def test_删除预览与执行不加载发票流水大字段(
+    db, book, subjects, make_voucher, admin_user,
+):
+    from app.core.db import engine
+    from app.models import BankStatement, BankStatementRow, InvoiceBatch, InvoiceRecord
+
+    voucher = make_voucher(
+        "2026-01-05",
+        dr=[("1001", 100, "删除投影")],
+        cr=[("5001", 100, "删除投影")],
+    )
+    account = subjects["1002"]
+    statement = BankStatement(
+        book_id=book.id,
+        account_subject_id=account.id,
+        account_subject_code=account.code,
+        bank_name="投影银行",
+        account_no="6225****0001",
+        filename="delete-projection.xlsx",
+        file_path="delete-projection.xlsx",
+        period_start=date(2026, 1, 1),
+        period_end=date(2026, 1, 31),
+        row_count=1,
+    )
+    db.add(statement)
+    db.flush()
+    batch = InvoiceBatch(
+        book_id=book.id,
+        filename="delete-projection.pdf",
+        file_path="delete-projection.pdf",
+        status="COMMITTED",
+    )
+    db.add(batch)
+    db.flush()
+    record = InvoiceRecord(
+        batch_id=batch.id,
+        book_id=book.id,
+        page_index=0,
+        invoice_no="DELETE-PROJECTION-1",
+        invoice_type="INPUT",
+        status="COMMITTED",
+        payload={"不应读取": "完整发票载荷"},
+        errors=["不应读取的发票错误"],
+        voucher_id=voucher.id,
+    )
+    db.add(record)
+    db.flush()
+    row = BankStatementRow(
+        statement_id=statement.id,
+        book_id=book.id,
+        seq=1,
+        tx_date=date(2026, 1, 5),
+        direction="IN",
+        amount=Decimal("100.00"),
+        summary="删除投影",
+        status="POSTED",
+        matched_voucher_id=voucher.id,
+        matched_invoice_record_id=record.id,
+        extra={"不应读取": "完整流水扩展"},
+        problems=["不应读取的流水问题"],
+    )
+    db.add(row)
+    db.commit()
+    voucher_id, record_id, row_id = voucher.id, record.id, row.id
+    db.expire_all()
+
+    def capture(fn):
+        statements: list[str] = []
+
+        def on_sql(conn, cursor, sql, params, context, executemany):  # noqa: ANN001
+            if sql.lstrip().upper().startswith("SELECT"):
+                statements.append(sql)
+
+        event.listen(engine, "before_cursor_execute", on_sql)
+        try:
+            return fn(), statements
+        finally:
+            event.remove(engine, "before_cursor_execute", on_sql)
+
+    preview, preview_sql = capture(
+        lambda: preview_delete_vouchers(db, book.id, [voucher_id])
+    )
+    assert preview["deletable"] is True
+    assert preview["invoice_records"][0]["id"] == record_id
+    assert preview["bank_statement_rows"][0]["id"] == row_id
+    assert all("invoice_record.payload" not in sql for sql in preview_sql)
+    assert all("bank_statement_row.extra" not in sql for sql in preview_sql)
+
+    _result, delete_sql = capture(
+        lambda: delete_voucher(db, db.get(Voucher, voucher_id), admin_user)
+    )
+    assert all("invoice_record.payload" not in sql for sql in delete_sql)
+    assert all("bank_statement_row.extra" not in sql for sql in delete_sql)
+    assert all("bank_statement_row.problems" not in sql for sql in delete_sql)
+
+    db.expire_all()
+    released_record = db.get(InvoiceRecord, record_id)
+    released_row = db.get(BankStatementRow, row_id)
+    assert released_record.status == "READY"
+    assert released_record.voucher_id is None
+    assert released_row.status == "OPEN"
+    assert released_row.matched_voucher_id is None
+    assert released_row.matched_invoice_record_id is None
+
+
+def test_删除预览按凭证归组发票与流水(db, book, subjects, make_voucher):
+    from app.models import BankStatement, BankStatementRow, InvoiceBatch, InvoiceRecord
+
+    first = make_voucher(
+        "2026-01-05", dr=[("1001", 10, "一")], cr=[("5001", 10, "一")])
+    second = make_voucher(
+        "2026-01-06", dr=[("1001", 20, "二")], cr=[("5001", 20, "二")])
+    account = subjects["1002"]
+    statement = BankStatement(
+        book_id=book.id,
+        account_subject_id=account.id,
+        account_subject_code=account.code,
+        bank_name="归组银行",
+        account_no="6225****0002",
+        filename="preview-groups.xlsx",
+        file_path="preview-groups.xlsx",
+        period_start=date(2026, 1, 1),
+        period_end=date(2026, 1, 31),
+        row_count=4,
+    )
+    batch = InvoiceBatch(
+        book_id=book.id,
+        filename="preview-groups.pdf",
+        file_path="preview-groups.pdf",
+        status="COMMITTED",
+    )
+    db.add_all([statement, batch])
+    db.flush()
+    first_record = InvoiceRecord(
+        batch_id=batch.id, book_id=book.id, page_index=0,
+        invoice_no="PREVIEW-GROUPS-1", invoice_type="INPUT",
+        status="COMMITTED", payload={}, voucher_id=first.id,
+    )
+    second_record = InvoiceRecord(
+        batch_id=batch.id, book_id=book.id, page_index=1,
+        invoice_no="PREVIEW-GROUPS-2", invoice_type="INPUT",
+        status="COMMITTED", payload={}, voucher_id=second.id,
+    )
+    db.add_all([first_record, second_record])
+    db.flush()
+    rows = [
+        BankStatementRow(
+            statement_id=statement.id, book_id=book.id, seq=index,
+            tx_date=date(2026, 1, 5), direction="IN", amount=Decimal("10.00"),
+            summary=f"归组{index}", status="POSTED",
+            matched_voucher_id=matched_voucher,
+            matched_invoice_record_id=matched_record,
+        )
+        for index, matched_voucher, matched_record in (
+            (1, first.id, None),
+            (2, None, first_record.id),
+            (3, second.id, second_record.id),
+            (4, first.id, second_record.id),
+        )
+    ]
+    db.add_all(rows)
+    db.commit()
+
+    preview = preview_delete_vouchers(
+        db, book.id, [first.id, second.id])
+    items = {item["id"]: item for item in preview["vouchers"]}
+    assert items[first.id]["invoice_record_ids"] == [first_record.id]
+    assert items[first.id]["bank_statement_row_ids"] == sorted(
+        [rows[0].id, rows[1].id, rows[3].id])
+    assert items[second.id]["invoice_record_ids"] == [second_record.id]
+    assert items[second.id]["bank_statement_row_ids"] == sorted(
+        [rows[2].id, rows[3].id])
 
 
 # --------------------------------------------------------------------- 查询
@@ -954,6 +1151,21 @@ def test_增加凭证的预填不落库也不会顶走号(db, book, periods, adm
     assert [db.get(Voucher, v.id).voucher_no for v in stack] == before
 
 
+def test_插入计划读取数据库里刚提交的新号(db, book, periods, admin_user, subjects, make_voucher):
+    """同一会话里对象还是旧号时，预填与顺位计划也必须以库里此刻的号为准。"""
+    stack = _stack(make_voucher, n=4)
+    assert db.get(Voucher, stack[-1].id).voucher_no == "记0004"
+
+    with SessionLocal() as other:
+        latest = other.get(Voucher, stack[-1].id)
+        latest.voucher_no = "记0010"
+        other.commit()
+
+    slot = insert_slot(db, stack[1], "after")
+    assert slot["moved"][-1] == {
+        "id": stack[-1].id, "from": "记0010", "to": "记0011"}
+
+
 def test_插入凭证拿到参照的号_后面的整体顺位(db, book, periods, admin_user, subjects, make_voucher):
     """记0001..记0010，打开记0006插入 → 新凭证拿记0006，原记0006..记0010 变记0007..记0011。"""
     stack = _stack(make_voucher)
@@ -975,6 +1187,43 @@ def test_插入凭证拿到参照的号_后面的整体顺位(db, book, periods,
     ]
     # 内容一条没动：顺位只改号，不碰分录
     assert db.get(Voucher, stack[0].id).entries[0].amount == Decimal("100.00")
+
+
+def test_插入凭证写入失败时已顺位的号一并回滚(
+        db, book, periods, admin_user, subjects, make_voucher):
+    from types import SimpleNamespace
+
+    from sqlalchemy.exc import IntegrityError
+    from sqlalchemy.orm import Session
+
+    stack = _stack(make_voucher, n=4)
+    before = [db.get(Voucher, voucher.id).voucher_no for voucher in stack]
+    period_id = stack[0].period_id
+
+    class _Orig:
+        diag = SimpleNamespace(constraint_name="uq_voucher_period_no")
+
+    def _fail_new_voucher(session, flush_context, instances):  # noqa: ANN001
+        if session is db and any(isinstance(obj, Voucher) for obj in session.new):
+            raise IntegrityError("INSERT", {}, _Orig())
+
+    event.listen(Session, "before_flush", _fail_new_voucher)
+    try:
+        with pytest.raises(ValueError, match="已经有一张了"):
+            create_voucher(
+                db, book_id=book.id, user=admin_user,
+                voucher_date=date(2026, 3, 2),
+                entries=_entries(subjects, [("1001", 50, "插")], [("5001", 50, "插")]),
+                insert_after_id=stack[1].id,
+            )
+    finally:
+        event.remove(Session, "before_flush", _fail_new_voucher)
+
+    assert [db.get(Voucher, voucher.id).voucher_no for voucher in stack] == before
+    assert db.scalar(
+        select(func.count()).select_from(Voucher).where(
+            Voucher.period_id == period_id)
+    ) == len(stack)
 
 
 def test_插入凭证顺延已经记账的号(db, book, admin_user, subjects, make_voucher):
@@ -1718,6 +1967,70 @@ def test_记账反记账预览在已结账期间给出阻塞原因(
     assert p["changed_ids"] == []
 
 
+@pytest.mark.parametrize("case", [
+    "next", "insert", "neighbour", "split", "period_check",
+])
+def test_凭证只读预填接口固定同一数据库快照(
+        case, db, book, periods, admin_user, make_voucher, monkeypatch):
+    from app.api import vouchers as vouchers_api
+
+    period = periods[1]
+    voucher = (
+        make_voucher("2026-01-05",
+                     dr=[("1001", 10, "x")], cr=[("5001", 10, "x")])
+        if case != "next" else None
+    )
+    seen: dict[str, object] = {}
+
+    def probe(*args, **kwargs):
+        seen["before"] = db.scalar(
+            select(Book.data_version).where(Book.id == book.id))
+        with SessionLocal() as other:
+            other.execute(
+                update(Book)
+                .where(Book.id == book.id)
+                .values(data_version=Book.data_version + 1)
+            )
+            other.commit()
+        seen["after"] = db.scalar(
+            select(Book.data_version).where(Book.id == book.id))
+        if case == "next":
+            return "记0001"
+        if case == "insert":
+            return {"position": "before", "no": "记0002", "moved": []}
+        if case == "neighbour":
+            return original_order_key()
+        return {}
+
+    if case == "next":
+        monkeypatch.setattr(vouchers_api.svc, "next_voucher_no", probe)
+        vouchers_api.next_voucher(
+            period_id=period.id, book=book, db=db, _link=None, user=admin_user)
+    elif case == "insert":
+        monkeypatch.setattr(vouchers_api.svc, "insert_slot", probe)
+        vouchers_api.insert_preview(
+            after_id=voucher.id, book=book, db=db,
+            _link=None, user=admin_user)
+    elif case == "neighbour":
+        original_order_key = vouchers_api.svc.order_key
+        monkeypatch.setattr(vouchers_api.svc, "order_key", probe)
+        vouchers_api.neighbour(
+            voucher_id=voucher.id, book=book, db=db,
+            _link=None, user=admin_user)
+    elif case == "split":
+        monkeypatch.setattr(vouchers_api.svc, "split_preview", probe)
+        vouchers_api.split_preview(
+            voucher_id=voucher.id, book=book, db=db,
+            _link=None, user=admin_user)
+    else:
+        monkeypatch.setattr(vouchers_api.svc_organize, "check_period", probe)
+        vouchers_api.period_check(
+            period_id=period.id, book=book, db=db, _link=None)
+
+    assert seen["before"] is not None
+    assert seen["after"] == seen["before"]
+
+
 def test_删除预览给出原值_占用释放与断号影响(db, book, admin_user, make_voucher):
     v = make_voucher("2026-01-05", dr=[("1001", 10, "x")], cr=[("5001", 10, "x")])
     p = preview_delete_vouchers(db, book.id, [v.id])
@@ -1733,3 +2046,32 @@ def test_删除预览给出原值_占用释放与断号影响(db, book, admin_us
     assert p["gap_impact"][0]["gaps_after"] == []
     # 只读：凭证还在
     assert db.get(Voucher, v.id) is not None
+
+
+def test_多期间删除预览只读一次期间并复用断号结果(
+        db, book, admin_user, make_voucher):
+    vouchers = [
+        make_voucher(f"2026-0{month}-10",
+                     dr=[("1001", 10, "预览")], cr=[("5001", 10, "预览")])
+        for month in (1, 2, 3)
+    ]
+    statements: list[str] = []
+    bind = db.get_bind()
+
+    @event.listens_for(bind, "before_cursor_execute")
+    def _capture(conn, cursor, statement, params, context, executemany):  # noqa: ANN001
+        if statement.lstrip().upper().startswith("SELECT"):
+            statements.append(statement)
+
+    try:
+        preview = preview_delete_vouchers(
+            db, book.id, [voucher.id for voucher in vouchers])
+    finally:
+        event.remove(bind, "before_cursor_execute", _capture)
+
+    period_queries = [sql for sql in statements if "FROM period" in sql]
+    voucher_queries = [sql for sql in statements if "FROM voucher" in sql]
+    assert len(period_queries) == 1, period_queries
+    assert len(voucher_queries) == 4, voucher_queries
+    assert preview["deletable"] is True
+    assert all(impact["removed_nos"] for impact in preview["gap_impact"])

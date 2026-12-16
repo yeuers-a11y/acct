@@ -15,7 +15,7 @@ from typing import Annotated, Optional
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile
 from pydantic import BaseModel, Field
-from sqlalchemy import func, select
+from sqlalchemy import func, insert, select
 from sqlalchemy.orm import Session
 
 from app.accounting import archive
@@ -226,7 +226,10 @@ def design(template_id: int, db: Session = Depends(get_db), book_id: Optional[in
     **行带 ``style``**（服务层 ``design.design_of``）：双栏资产负债表右栏的
     项目名、行次、缩进、加粗都只存在 ``style`` 里，没有它就只给了半张表。
     """
+    from app.core.db import begin_repeatable_read
+
     _ = user
+    begin_repeatable_read(db)
     try:
         tpl = design_service.visible_template(db, template_id, book)
     except ReportDesignError as exc:
@@ -238,8 +241,11 @@ def design(template_id: int, db: Session = Depends(get_db), book_id: Optional[in
 def render(template_id: int, book_id: int, period_id: int, request: Request,
            db: Session = Depends(get_db),
            book: Book = Depends(get_my_book), include_unposted: bool = Query(True)):
+    from app.core.db import begin_repeatable_read
     from app.reports.evaluate import evaluate
 
+    # 求值、缓存时间和告警诊断都看同一个账面时点，不能跨两次提交。
+    begin_repeatable_read(db)
     # **默认含未记账凭证**（2026-12-08 用户拍板）：与总账/明细账/科目余额表
     # 三页的默认一致，也与 MCP 那一侧一致。显式传 ``false`` 仍可回到老口径。
     # 求值前先确认这张模板对当前账套可见：别的账套的公式不该在这里被算出来。
@@ -319,7 +325,6 @@ def persist(template_id: int, book_id: int, period_id: int, db: Session = Depend
     period = db.get(Period, period_id)
     if period is None or period.book_id != book.id:
         raise HTTPException(404, "会计期间不存在")
-    data = evaluate(db, template_id, book, period, True)
 
     # 落库是“删掉这份报表在本期的旧结果，再插一整份新结果”。两个保存
     # 同时跨过删除时，谁都看不到对方尚未提交的行，后插的一方就会撞唯一
@@ -333,6 +338,10 @@ def persist(template_id: int, book_id: int, period_id: int, db: Session = Depend
     if locked_period is None:
         raise HTTPException(404, "会计期间不存在")
     period = locked_period
+    # 求值必须发生在锁内：账务写路径也按期间行锁串行化。先求值再等锁时，
+    # 后到者会拿着锁前的旧账面覆盖刚刚提交的新结果；求值过程中别的凭证
+    # 也可能穿插提交，让一次快照混入两个时点。
+    data = evaluate(db, template_id, book, period, True)
 
     db.query(ReportResult).filter(
         ReportResult.template_id == template_id, ReportResult.book_id == book.id,
@@ -349,6 +358,7 @@ def persist(template_id: int, book_id: int, period_id: int, db: Session = Depend
     from app.accounting.util import money
     from app.core.money import quantize_money
 
+    records: list[dict[str, object]] = []
     for row in data["rows"]:
         for idx, cell in enumerate(row["cells"]):
             col_no = data["cols"][idx]["col_no"]
@@ -362,12 +372,18 @@ def persist(template_id: int, book_id: int, period_id: int, db: Session = Depend
                     400,
                     f"报表结果落库失败：{row['label']}（第{row['row_no']}行 "
                     f"第{col_no}列）{exc}")
-            db.add(ReportResult(
-                template_id=template_id, book_id=book.id, period_id=period.id,
-                row_no=row["row_no"], col_no=col_no, formula=cell["formula"],
-                value=value,
-                error=cell["error"],
-            ))
+            records.append({
+                "template_id": template_id,
+                "book_id": book.id,
+                "period_id": period.id,
+                "row_no": row["row_no"],
+                "col_no": col_no,
+                "formula": cell["formula"],
+                "value": value,
+                "error": cell["error"],
+            })
+    if records:
+        db.execute(insert(ReportResult).inline(), records)
     db.commit()
     return {"saved": True, "errors": data["errors"]}
 

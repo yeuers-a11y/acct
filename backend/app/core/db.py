@@ -8,7 +8,7 @@ config.py 对应字段的注释里。
 from collections.abc import Iterator
 import os
 
-from sqlalchemy import create_engine, event
+from sqlalchemy import create_engine, event, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
@@ -99,6 +99,20 @@ SessionLocal = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False
 
 class Base(DeclarativeBase):
     pass
+
+
+def begin_repeatable_read(db: Session) -> None:
+    """把当前会话切到一个新的 REPEATABLE READ 只读快照。
+
+    报表求值要跨科目、期初、分录和模板多次查询。默认 READ COMMITTED 下，
+    并发记账可能在两次查询之间提交，一张表里于是混入两个时点的数。调用方
+    必须先完成鉴权且没有待写对象；这里回滚已有只读事务，再让下一条查询
+    开启带固定快照的事务。读事务在请求结束回滚连接时释放。
+    """
+    if db.new or db.dirty or db.deleted:
+        raise RuntimeError("一致读快照只能在没有待写入对象时开启")
+    db.rollback()
+    db.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"))
 
 
 def get_db() -> Iterator[Session]:

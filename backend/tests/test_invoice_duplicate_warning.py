@@ -26,8 +26,12 @@ from __future__ import annotations
 
 from decimal import Decimal
 
+from sqlalchemy import select
+from sqlalchemy.orm import Mapper
+
+from app.invoice import duplicates
 from app.invoice import service
-from app.models import InvoiceBatch, InvoiceRecord
+from app.models import Entry, InvoiceBatch, InvoiceRecord
 
 
 def _config(db, book, subjects):
@@ -105,6 +109,40 @@ def test_同月同额同向有提示(db, book, subjects, make_voucher, admin_use
     assert hit["amount"] == "100.00", hit
     assert hit["voucher_no"], hit
     assert hit["voucher_date"] == "2026-10-05", hit
+
+
+def test_查重只返回探测四元组且不物化ORM实体(
+        db, book, subjects, make_voucher, monkeypatch):
+    make_voucher("2026-10-05", dr=[("1002", 100, "甲")], cr=[("5001", 100, "甲")])
+    make_voucher("2026-10-06", dr=[("1002", 200, "乙")], cr=[("5001", 200, "乙")])
+    period_ord = int(db.scalar(
+        select(Entry.period_ord).where(Entry.book_id == book.id).limit(1)))
+    probes = [
+        duplicates.Probe(
+            period_ord=period_ord, direction="DEBIT",
+            amount=Decimal("100.00"), subject_id=subjects["1002"].id),
+        duplicates.Probe(
+            period_ord=period_ord, direction="CREDIT",
+            amount=Decimal("200.00"), subject_id=subjects["5001"].id),
+    ]
+    seen = []
+    original = db.execute
+
+    def spy(stmt, *args, **kwargs):
+        if "FROM entry" in str(stmt):
+            seen.append(stmt)
+        return original(stmt, *args, **kwargs)
+
+    monkeypatch.setattr(db, "execute", spy)
+    hits = duplicates.find_matches(db, book.id, probes)
+
+    assert set(hits) == {probe.key for probe in probes}
+    assert seen
+    entities = [
+        column for column in seen[0].selected_columns
+        if isinstance(getattr(column, "entity", None), Mapper)
+    ]
+    assert not entities, f"查重仍在物化 ORM 实体：{entities}"
 
 
 def test_提示只说不拦这张发票照样能生成(db, book, subjects, make_voucher, admin_user):

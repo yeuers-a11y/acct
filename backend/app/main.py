@@ -37,6 +37,11 @@ from app.taxdecl import api as taxdecl_api
 
 log = logging.getLogger("cwq")
 
+# PostgreSQL 的并发冲突与显式超时。它们表示这次事务没有做成、稍后可能成功，
+# 不是服务端缺陷；对写请求也不能由基础设施偷偷重放，只能把「可重试」告诉
+# 调用方，由用户或带幂等键的客户端决定是否再次提交。
+_TRANSIENT_DB_SQLSTATES = frozenset({"40001", "40P01", "55P03", "57014"})
+
 
 def configure_logging() -> None:
     """把日志级别钉在配置上，不看进程外面怎么配（审计 P3-14）。
@@ -130,6 +135,13 @@ async def _lifespan(application: FastAPI):
     # 失败，用户能看到真实结果，而不是永远等一个已经不存在的任务。
     from app.invoice import service as invoice_service
     invoice_service.fail_interrupted_parses()
+    try:
+        from app.invoice import storage as invoice_storage
+
+        invoice_storage.prune_stale_temps()
+    except Exception:                       # noqa: BLE001 - 清理失败不挡启动
+        log.warning("启动时清理过期发票临时文件失败（已忽略，不影响启动）",
+                    exc_info=True)
 
     # **启动时先清一次日志类表。**
     #
@@ -546,6 +558,25 @@ async def dbapi_error_handler(request, exc: DBAPIError):
         return JSONResponse(status_code=400,
                             content={"detail": detail},
                             headers={"X-Request-ID": rid})
+
+    if sqlstate in _TRANSIENT_DB_SQLSTATES:
+        detail = f"数据库正忙，本次操作未完成，请稍后重试（请求号 {rid}）"
+        log.warning(
+            "数据库瞬时冲突 %s sqlstate=%s：%s",
+            where, sqlstate, str(orig)[:500],
+        )
+        warnlog.log_notice_safe(
+            kind="系统繁忙",
+            detail=f"数据库并发冲突或超时（请求号 {rid}）",
+            source="后端",
+            request=request,
+            trigger=f"数据库瞬时错误 sqlstate={sqlstate}（503）",
+        )
+        return JSONResponse(
+            status_code=503,
+            content={"detail": detail},
+            headers={"X-Request-ID": rid, "Retry-After": "2"},
+        )
 
     log.exception("数据库异常 %s sqlstate=%s：%s", where, sqlstate, str(orig)[:500])
     warnlog.log_notice_safe(

@@ -27,14 +27,14 @@ from datetime import date
 from decimal import Decimal
 from typing import Optional
 
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, insert, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
 from app.accounting import organize as svc_organize
 from app.accounting.audit_helper import log, voucher_snapshot
 from app.accounting.subject_code_locks import lock_subject_code_configuration
-from app.accounting.util import ZERO, money, period_label
+from app.accounting.util import ZERO, constraint_name, money, period_label
 from app.ledger.engine import LedgerEngine
 from app.models import (
     Book,
@@ -177,12 +177,21 @@ def _subject_by_code(db: Session, book_id: int, year: int, code: str) -> Optiona
 
 def _subject_by_any_code(db: Session, book_id: int, year: int,
                          codes: tuple[str, ...]) -> Optional[Subject]:
-    """按候选编码依次查找，取第一个存在的。"""
-    for code in codes:
-        found = _subject_by_code(db, book_id, year, code)
-        if found is not None:
-            return found
-    return None
+    """按候选编码的优先级查找，取第一个存在的。
+
+    候选编码只有少数几个，但逐个查会让「靠后候选才存在」的账套多出数次
+    数据库往返。这里一次取回全部命中行，再按调用方给的顺序挑第一个，
+    优先级仍由 ``codes`` 决定而不是数据库返回顺序。
+    """
+    if not codes:
+        return None
+    rows = db.scalars(select(Subject).where(
+        Subject.book_id == book_id,
+        Subject.year == year,
+        Subject.code.in_(codes),
+    )).all()
+    by_code = {row.code: row for row in rows}
+    return next((by_code[code] for code in codes if code in by_code), None)
 
 
 # --------------------------------------------------------------------- 本年利润科目
@@ -718,11 +727,28 @@ def close_period(db: Session, period: Period, user: SysUser, auto_post: bool = T
         raise ValueError(_empty_periods_error(empty))
 
     auto_closed, auto_posted = [], 0
-    pending = []
-    for p in to_lock:
-        posted = _auto_post(db, p, user) if auto_post else _check_unposted(db, p)
-        auto_posted += posted
-        pending.append(p)
+    unposted = _unposted_by_period(db, [p.id for p in to_lock])
+    if auto_post:
+        rows_to_post = [
+            voucher
+            for p in to_lock
+            for voucher in unposted.get(p.id, [])
+        ]
+        for voucher in rows_to_post:
+            voucher.status = "POSTED"
+            voucher.posted_by = f"{user.username}(结账自动)"
+            voucher.posted_at = func.now()
+        db.flush()
+        auto_posted = len(rows_to_post)
+    else:
+        for p in to_lock:
+            rows = unposted.get(p.id, [])
+            if rows:
+                nos = sorted(voucher.voucher_no for voucher in rows)
+                raise ValueError(
+                    f"{p.code} 仍有 {len(nos)} 张未记账凭证：{'、'.join(nos[:10])}")
+        auto_posted = 0
+    pending = list(to_lock)
 
     # 链上**每一期**都要损益结平，不是只看最后那一期。
     #
@@ -817,13 +843,14 @@ def preview_close(db: Session, book_id: int, period: Period,
     if empty:
         blockers.append(_empty_periods_error(empty))
 
+    unposted = _unposted_by_period(db, [p.id for p in to_lock])
     auto_rows: dict[int, list[Voucher]] = {}
     if auto_post:
         for p in to_lock:
-            auto_rows[p.id] = _unposted_rows(db, p)
+            auto_rows[p.id] = unposted.get(p.id, [])
     else:
         for p in to_lock:
-            nos = [v.voucher_no for v in _unposted_rows(db, p)]
+            nos = [v.voucher_no for v in unposted.get(p.id, [])]
             if nos:
                 blockers.append(
                     f"{p.code} 仍有 {len(nos)} 张未记账凭证："
@@ -862,34 +889,22 @@ def preview_close(db: Session, book_id: int, period: Period,
     }
 
 
-def _unposted_rows(db: Session, period: Period) -> list[Voucher]:
-    """结账时将自动记账的凭证（按 id 稳定排序，预览与执行共用）。"""
-    return list(db.scalars(
-        select(Voucher).where(
-            Voucher.period_id == period.id, Voucher.status == "UNPOSTED")
-        .order_by(Voucher.id)
-    ).all())
-
-
-def _auto_post(db: Session, period: Period, user: SysUser) -> int:
-    rows = _unposted_rows(db, period)
-    for v in rows:
-        v.status = "POSTED"
-        v.posted_by = f"{user.username}(结账自动)"
-        v.posted_at = func.now()
-    db.flush()
-    return len(rows)
-
-
-def _check_unposted(db: Session, period: Period) -> int:
-    nos = db.scalars(
-        select(Voucher.voucher_no).where(
-            Voucher.period_id == period.id, Voucher.status == "UNPOSTED"
-        ).order_by(Voucher.voucher_no)
+def _unposted_by_period(db: Session, period_ids: list[int]) -> dict[int, list[Voucher]]:
+    """一次读出多个期间的未记账凭证，按期间分组、期间内按 id 稳定排序。"""
+    if not period_ids:
+        return {}
+    rows = db.scalars(
+        select(Voucher)
+        .where(
+            Voucher.period_id.in_(period_ids),
+            Voucher.status == "UNPOSTED",
+        )
+        .order_by(Voucher.period_id, Voucher.id)
     ).all()
-    if nos:
-        raise ValueError(f"{period.code} 仍有 {len(nos)} 张未记账凭证：{', '.join(nos[:10])}")
-    return 0
+    grouped: dict[int, list[Voucher]] = {}
+    for row in rows:
+        grouped.setdefault(int(row.period_id), []).append(row)
+    return grouped
 
 
 # --------------------------------------------------------------------- 批量反结账
@@ -1054,7 +1069,9 @@ def carry_forward_status(db: Session, period: Period) -> dict:
     """
     rows = list(
         db.scalars(
-            select(Voucher).where(
+            select(Voucher)
+            .options(selectinload(Voucher.entries))
+            .where(
                 Voucher.period_id == period.id,
                 svc_organize.carry_forward_clause(
                     period.book_id, from_ord=period.ord, to_ord=period.ord),
@@ -2023,16 +2040,22 @@ def _refresh_opening(db: Session, book_id: int, first: Period,
             "直接结转会让这笔钱凭空消失 —— 而借贷仍然平衡，系统自检查不出来。"
         )
 
-    # 重写而不是叠加：先清掉这一期旧的快照
-    db.query(PeriodOpening).filter(PeriodOpening.period_id == first.id).delete(
-        synchronize_session=False)
-
-    count = 0
-    for dst, amount in pairs:
-        db.add(PeriodOpening(book_id=book_id, period_id=first.id,
-                             subject_id=dst.id, amount=amount))
-        count += 1
-    return count
+    # 重写而不是叠加：先清掉这一期旧的快照，再一次性写入新快照。
+    # 这些行写完不需要回传主键，用 Core 的 inline INSERT 避免无用的
+    # RETURNING，也避免把整批期初逐行送入 ORM 工作单元。
+    db.execute(
+        delete(PeriodOpening)
+        .where(PeriodOpening.period_id == first.id)
+        .execution_options(synchronize_session="evaluate")
+    )
+    values = [
+        {"book_id": book_id, "period_id": first.id,
+         "subject_id": dst.id, "amount": amount}
+        for dst, amount in pairs
+    ]
+    if values:
+        db.execute(insert(PeriodOpening).inline(), values)
+    return len(values)
 
 
 def year_end_carry(db: Session, book: Book, user: SysUser,
@@ -2509,25 +2532,30 @@ def ensure_periods(db: Session, book: Book, year: int) -> list[Period]:
         # （账套不存在是参数错，不是服务器炸了）。
         with db.begin_nested():
             ensure_book_year(db, book, year)
-    except IntegrityError:
+    except IntegrityError as exc:
+        if constraint_name(exc) != "book_year_book_id_fkey":
+            raise
         raise ValueError(
             f"{year} 年的会计期间创建失败：年度账套登记被数据库拒绝"
             f"（账套 {book.id}）。请确认该账套存在。"
         )
 
+    months = range(book.start_month, 13) if year == book.start_year else range(1, 13)
+    expected_months = set(months)
     rows = list(
         db.scalars(
             select(Period).where(Period.book_id == book.id, Period.year == year)
             .order_by(Period.ord)
         ).all()
     )
-    if rows:
+    existing_months = {int(p.month) for p in rows}
+    if expected_months.issubset(existing_months):
         return rows
-    months = range(book.start_month, 13) if year == book.start_year else range(1, 13)
     out = [
         Period(book_id=book.id, year=year, month=m,
                ord=period_ord(year, m, book.start_year), locked=False)
         for m in months
+        if m not in existing_months
     ]
     try:
         # savepoint 而不是裸 flush：IntegrityError 会把整个事务标记为失败，
@@ -2537,7 +2565,9 @@ def ensure_periods(db: Session, book: Book, year: int) -> list[Period]:
             for p in out:
                 db.add(p)
             db.flush()
-    except IntegrityError:
+    except IntegrityError as exc:
+        if constraint_name(exc) not in {"uq_period", "uq_period_book_ord"}:
+            raise
         # 并发的另一方已经铺好了：以库里的现状为准，不报错。
         db.expire_all()
         rows = list(
@@ -2546,14 +2576,14 @@ def ensure_periods(db: Session, book: Book, year: int) -> list[Period]:
                 .order_by(Period.ord)
             ).all()
         )
-        if rows:
+        if expected_months.issubset({int(p.month) for p in rows}):
             return rows
         raise ValueError(
             f"{year} 年的会计期间创建失败：库里仍然没有这一年的期间，"
             f"但插入时被数据库拒绝（账套 {book.id}）。"
             "请检查该账套的期间数据是否有重复。"
         )
-    return out
+    return sorted([*rows, *out], key=lambda period: period.ord)
 
 
 def create_periods(db: Session, book: Book) -> list[Period]:

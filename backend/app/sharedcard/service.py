@@ -53,6 +53,7 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import DBAPIError
 
 from app.core.business_time import business_today
+from app.core.db import begin_repeatable_read
 from app.core.money import MONEY_ROUNDING
 from app.core.version_cache import cached_response
 from app.accounting.subject_code_locks import lock_subject_code_configuration
@@ -363,6 +364,45 @@ def _read_across(ctx, table: str, books=None, where=None, order_by=None, sort_ke
         sort_key = lambda row: (rank.get(int(row.get("book_id") or 0), len(rank)),
                                 int(row.get("id") or 0))
     return sorted(rows, key=sort_key)
+
+
+def _delete_rows(ctx, table: str, rows) -> int:
+    """按账套分组批量删行，兼容没有 ``delete_many`` 的旧上下文。"""
+    grouped: dict[int, list[int]] = {}
+    for row in rows:
+        book_id = int(row.get("book_id") or 0)
+        if not book_id:
+            continue
+        grouped.setdefault(book_id, []).append(int(row["id"]))
+    if not grouped:
+        return 0
+    bulk_delete = getattr(ctx.data, "delete_many", None)
+    deleted = 0
+    for book_id, ids in grouped.items():
+        if bulk_delete is not None:
+            result = bulk_delete(table, ids, book_id=book_id)
+            deleted += int(result.get("deleted") or 0)
+        else:
+            for ident in ids:
+                result = ctx.data.delete(table, ident, book_id=book_id)
+                deleted += int(result.get("deleted") or 0)
+    return deleted
+
+
+def _update_rows(ctx, table: str, updates: list[dict], *, book_id: int) -> int:
+    """批量更新流水行，兼容没有 ``update_many`` 的旧上下文。"""
+    if not updates:
+        return 0
+    bulk_update = getattr(ctx.data, "update_many", None)
+    if bulk_update is not None:
+        result = bulk_update(table, updates, book_id=book_id)
+        return int(result.get("updated") or 0)
+    updated = 0
+    for item in updates:
+        payload = {key: value for key, value in item.items() if key != "id"}
+        result = ctx.data.update(table, int(item["id"]), payload, book_id=book_id)
+        updated += int(result.get("updated") or 0)
+    return updated
 
 
 def _books(ctx):
@@ -2958,6 +2998,9 @@ def catalog(ctx: Ctx = Depends(ctx_dep), request: Request = None):
     1001 或 1002」筛现金科目 —— 这条规则**只有一份实现**（后端算好
     ``root_code``），前端不再自己拿编码前缀猜。
     """
+    db = getattr(ctx, "db", None)
+    if db is not None:
+        begin_repeatable_read(db)
     _require_caps()
     books_list = _books(ctx)
     batch_years_fn = getattr(ctx, "batch_books_and_years", None)
@@ -3143,6 +3186,63 @@ def _cards_snapshot(ctx: Ctx, *, review_counts: bool):
     return {"cards": out}
 
 
+def cards_for_book_with_statements(book_id: int, ctx: Ctx) -> dict[str, Any]:
+    """某本账的可见共享卡及其全部对账单，卡、成员、对账单各一次批量读。
+
+    流水对账页只需要对账单的文件名、期间与合计，不读归属行与待复核数。
+    本函数与 ``list_statements`` 使用同一卡可见范围与账套权限判据，但把
+    「每张卡各读一遍成员/对账单」收成固定几次查询，供请求快照内复用。
+    """
+    _require_caps()
+    target_book_id = int(book_id)
+    books = _books(ctx)
+    members_by_card: dict[int, list[dict]] = defaultdict(list)
+    for row in _read_across(ctx, MEMBER_TABLE, books=books):
+        if int(row.get("book_id") or 0) != target_book_id:
+            continue
+        if not row.get("enabled", True):
+            continue
+        members_by_card[int(row.get("card_id") or 0)].append(row)
+
+    cards: list[dict[str, Any]] = []
+    wanted: set[int] = set()
+    for card in _cards(ctx):
+        card_id = int(card.get("id") or 0)
+        members = members_by_card.get(card_id)
+        if not members:
+            continue
+        wanted.add(card_id)
+        cards.append({
+            "id": card.get("id"),
+            "name": _text(card.get("name")),
+            "bank_name": _text(card.get("bank_name")),
+            "account_no": _text(card.get("account_no")),
+            "members": members,
+        })
+    statements_by_card: dict[int, list[dict[str, Any]]] = {}
+    if wanted:
+        for row in _read_across(
+            ctx, STMT_TABLE, books=books, order_by="period_end desc",
+            sort_key=_book_only_key(books),
+        ):
+            card_id = int(row.get("card_id") or 0)
+            if card_id not in wanted:
+                continue
+            statements_by_card.setdefault(card_id, []).append({
+                "id": row.get("id"),
+                "filename": _text(row.get("filename")),
+                "period_start": _text(row.get("period_start")),
+                "period_end": _text(row.get("period_end")),
+                "closing_balance": _money(row.get("closing_balance")) or None,
+                "income_total": _money(row.get("income_total")) or None,
+                "expense_total": _money(row.get("expense_total")) or None,
+                "row_count": int(row.get("row_count") or 0),
+            })
+        for rows in statements_by_card.values():
+            rows.sort(key=lambda item: _text(item.get("period_end")), reverse=True)
+    return {"cards": cards, "statements": statements_by_card}
+
+
 def list_cards(ctx: Ctx = Depends(ctx_dep)):
     """卡列表（工作台用：带已归属 / 待复核角标）。"""
     return _cards_snapshot(ctx, review_counts=True)
@@ -3284,19 +3384,25 @@ def delete_card(card_id: int, ctx: Ctx = Depends(ctx_dep)):
         _fail("这张卡已有核对或归属历史，请保留卡片及原始证据。", 409)
     # 读一次跨账套的，删的时候**用每一行自己的 book_id** —— 写必须点名账套，
     # 这一点插件改不掉（宿主会按那一本账再查一次写权限）。
-    for member in _read_across(ctx, MEMBER_TABLE, books=books,
-                               where={"card_id": int(card_id)}):
-        ctx.data.delete(MEMBER_TABLE, member["id"], book_id=int(member["book_id"]))
-    for rule in _read_across(ctx, RULE_TABLE, books=books,
-                             where={"card_id": int(card_id)}):
-        ctx.data.delete(RULE_TABLE, rule["id"], book_id=int(rule["book_id"]))
-    for stmt in _read_across(ctx, STMT_TABLE, books=books,
-                             where={"card_id": int(card_id)}):
-        for alloc in _allocs(ctx, int(stmt["id"]), books):
-            ctx.data.delete(ALLOC_TABLE, alloc["id"], book_id=int(alloc["book_id"]))
-        for row in _stmt_rows(ctx, int(stmt["id"]), books):
-            ctx.data.delete(ROW_TABLE, row["id"], book_id=int(row["book_id"]))
-        ctx.data.delete(STMT_TABLE, stmt["id"], book_id=int(stmt["book_id"]))
+    members = _read_across(
+        ctx, MEMBER_TABLE, books=books, where={"card_id": int(card_id)})
+    rules = _read_across(
+        ctx, RULE_TABLE, books=books, where={"card_id": int(card_id)})
+    statements = _read_across(
+        ctx, STMT_TABLE, books=books, where={"card_id": int(card_id)})
+    statement_ids = [int(stmt["id"]) for stmt in statements]
+    allocs = _read_across(
+        ctx, ALLOC_TABLE, books=books,
+        where={"stmt_id": {"in": statement_ids}}) if statement_ids else []
+    rows = _read_across(
+        ctx, ROW_TABLE, books=books,
+        where={"stmt_id": {"in": statement_ids}}) if statement_ids else []
+    _delete_rows(ctx, MEMBER_TABLE, members)
+    _delete_rows(ctx, RULE_TABLE, rules)
+    _delete_rows(ctx, ALLOC_TABLE, allocs)
+    _delete_rows(ctx, ROW_TABLE, rows)
+    _delete_rows(ctx, STMT_TABLE, statements)
+    for stmt in statements:
         _delete_original(ctx, stmt.get("file_path"), stmt["book_id"],
                          after_commit=True)
     ctx.data.delete(CARD_TABLE, card["id"])
@@ -3638,12 +3744,13 @@ def reparse_statement(stmt_id: int, files: list[UploadFile] = File(...),
                   % (len(old_by_seq), len(new_by_seq), len(pending)))
 
         # ── 3. 消失的行：有归属的不能删（删了归属就悬空了）──
+        names = _book_names(books)
         for seq, old_row in sorted(old_by_seq.items()):
             if seq in new_by_seq:
                 continue
             alloc = alloc_by_row.get(int(old_row["id"]))
             if alloc is not None:
-                owner = _book_names(books).get(int(alloc.get("book_id") or 0), {})
+                owner = names.get(int(alloc.get("book_id") or 0), {})
                 _fail("第 %d 行已经归到账套「%s」，但重新解析之后它不在流水里了。"
                       "删掉这行会让那本账少一笔，留着这条归属又变成悬空 —— "
                       "这次先不动它：请把这份对账单删掉重新上传，"
@@ -3651,7 +3758,7 @@ def reparse_statement(stmt_id: int, files: list[UploadFile] = File(...),
                       % (seq, owner.get("name") or "?"))
 
         # ── 4. 同 seq 的行就地改内容（行 id 不变 → 归属不用动）──
-        refreshed = 0
+        updates: list[dict] = []
         unchanged = 0
         for seq, new_row in sorted(new_by_seq.items()):
             old_row = old_by_seq.get(seq)
@@ -3660,9 +3767,13 @@ def reparse_statement(stmt_id: int, files: list[UploadFile] = File(...),
             if _row_signature(old_row) == _row_signature(new_row):
                 unchanged += 1
                 continue
-            ctx.data.update(ROW_TABLE, int(old_row["id"]),
-                            _row_payload(new_row), book_id=book_id)
-            refreshed += 1
+            updates.append({
+                "id": int(old_row["id"]),
+                **_row_payload(new_row),
+            })
+        refreshed = _update_rows(ctx, ROW_TABLE, updates, book_id=book_id)
+        if refreshed != len(updates):
+            _fail("重新解析期间流水行发生了变化，请刷新后重试。", 409)
 
         # ── 5. 新增的行：一次事务插完 ──
         # （这些 seq 在旧行里不存在，撞不上 ``(book_id, stmt_id, seq)`` 唯一约束）
@@ -3678,12 +3789,11 @@ def reparse_statement(stmt_id: int, files: list[UploadFile] = File(...),
             ctx.data.insert_many(ROW_TABLE, added, book_id=book_id)
 
         # ── 6. 消失的行：删掉（上面已经确认过它们没有归属）──
-        removed = 0
-        for seq, old_row in sorted(old_by_seq.items()):
-            if seq in new_by_seq:
-                continue
-            ctx.data.delete(ROW_TABLE, int(old_row["id"]), book_id=book_id)
-            removed += 1
+        doomed_rows = [
+            old_row for seq, old_row in sorted(old_by_seq.items())
+            if seq not in new_by_seq
+        ]
+        removed = _delete_rows(ctx, ROW_TABLE, doomed_rows)
 
         meta = result.get("meta") or {}
         ctx.data.update(STMT_TABLE, stmt["id"], {
@@ -3739,10 +3849,8 @@ def delete_statement(stmt_id: int, ctx: Ctx = Depends(ctx_dep)):
     if posted:
         _fail("这份对账单有 %d 行在账上已经有凭证，删台账会让账与流水对不上。"
               "请先在账上处理掉这些凭证。" % len(posted))
-    for alloc in allocs:
-        ctx.data.delete(ALLOC_TABLE, alloc["id"], book_id=alloc["book_id"])
-    for row in _stmt_rows(ctx, stmt_id, books):
-        ctx.data.delete(ROW_TABLE, row["id"], book_id=stmt["book_id"])
+    _delete_rows(ctx, ALLOC_TABLE, allocs)
+    _delete_rows(ctx, ROW_TABLE, _stmt_rows(ctx, stmt_id, books))
     ctx.data.delete(STMT_TABLE, stmt["id"], book_id=stmt["book_id"])
     _delete_original(ctx, stmt.get("file_path"), stmt["book_id"],
                      after_commit=True)
@@ -3946,9 +4054,11 @@ def assign(stmt_id: int, payload: dict, ctx: Ctx = Depends(ctx_dep)):
               % (len(blocked), "、".join("第 %d 行（凭证号 %s）"
                                     % (item["seq"], item["voucher_no"] or "?")
                                     for item in blocked[:10])))
-    for row_id, alloc in existing.items():
-        if row_id in wanted and _text(alloc.get("status")) != LEGACY_VOUCHERED:
-            ctx.data.delete(ALLOC_TABLE, alloc["id"], book_id=alloc["book_id"])
+    replaced = [
+        alloc for row_id, alloc in existing.items()
+        if row_id in wanted and _text(alloc.get("status")) != LEGACY_VOUCHERED
+    ]
+    _delete_rows(ctx, ALLOC_TABLE, replaced)
     values = []
     for row in to_insert:
         values.append({
@@ -4215,12 +4325,11 @@ def prescreen_undo(stmt_id: int, ctx: Ctx = Depends(ctx_dep)):
     _lock_card(ctx, int(stmt["card_id"]))
     stmt = _owned_stmt(ctx, stmt_id, books)
     allocs = _allocs(ctx, stmt_id, books)
-    removed = 0
-    for alloc in allocs:
-        if _text(alloc.get("status")) != PRESCREENED:
-            continue
-        ctx.data.delete(ALLOC_TABLE, alloc["id"], book_id=alloc["book_id"])
-        removed += 1
+    doomed = [
+        alloc for alloc in allocs
+        if _text(alloc.get("status")) == PRESCREENED
+    ]
+    removed = _delete_rows(ctx, ALLOC_TABLE, doomed)
     if removed:
         ctx.audit_write("prescreen_undone")
     return {"removed": removed}
@@ -4769,6 +4878,9 @@ def _cached_card_endpoint(
     include_books: bool = True,
     request=None,
 ):
+    db = getattr(ctx, "db", None)
+    if db is not None:
+        begin_repeatable_read(db)
     fp_fn = getattr(ctx, "card_version_fingerprint", None)
     if fp_fn is None:
         return producer()

@@ -32,6 +32,7 @@ from typing import Annotated, Literal, Optional, Union
 
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, model_validator
 from sqlalchemy import or_, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
 from app.accounting import organize as svc_organize
@@ -43,7 +44,7 @@ from app.core.business_time import business_today
 from app.accounting.mcp_proposals import (
     MAX_OPERATIONS, PROPOSAL_TTL_MINUTES, ProposalConflict, ProposalError,
     ProposalForbidden, ProposalInvalid, ProposalNotFound, ProposalStale,
-    _as_mcp_error, _now, _review_base, serialize,
+    _as_mcp_error, _is_proposal_key_conflict, _now, _review_base, serialize,
 )
 from app.accounting.util import find_period, input_text
 from app.core.config import settings
@@ -359,18 +360,40 @@ def organize_password_distance(period: Period) -> int:
 # --------------------------------------------------------------------- 冻结
 
 
-def _freeze_voucher_deps(db: Session, deps: dict, voucher_ids) -> None:
+def _periods_by_id(db: Session, period_ids) -> dict[int, Period]:
+    wanted = {int(pid) for pid in period_ids if pid is not None}
+    if not wanted:
+        return {}
+    return {
+        row.id: row
+        for row in db.scalars(select(Period).where(Period.id.in_(sorted(wanted)))).all()
+    }
+
+
+def _subjects_by_id(db: Session, subject_ids) -> dict[int, Subject]:
+    wanted = {int(sid) for sid in subject_ids if sid is not None}
+    if not wanted:
+        return {}
+    return {
+        row.id: row
+        for row in db.scalars(select(Subject).where(Subject.id.in_(sorted(wanted)))).all()
+    }
+
+
+def _freeze_voucher_deps(db: Session, deps: dict, voucher_ids) -> dict[int, Period]:
     ids = sorted({int(i) for i in voucher_ids})
     if not ids:
-        return
+        return {}
     rows = db.scalars(
         select(Voucher).where(Voucher.id.in_(ids), Voucher.book_id == deps["book_id"])
         .order_by(Voucher.id)).all()
+    periods = _periods_by_id(db, (voucher.period_id for voucher in rows))
     for voucher in rows:
         deps["vouchers"][str(voucher.id)] = _voucher_dep(voucher)
-        period = db.get(Period, voucher.period_id)
+        period = periods.get(voucher.period_id)
         if period is not None:
             deps["periods"][str(period.id)] = _period_dep(period)
+    return periods
 
 
 def _freeze(db: Session, *, book_id: int, payload: "AccountingProposalIn") -> Frozen:
@@ -415,14 +438,14 @@ def _freeze(db: Session, *, book_id: int, payload: "AccountingProposalIn") -> Fr
             preview = _call(svc_vouchers.preview_delete_vouchers, db, book_id, ids)
             if not preview["deletable"]:
                 raise _invalid(preview["blocked_reason"] or "这些凭证不能删除")
+            periods = _freeze_voucher_deps(db, deps, ids)
             for row in preview["vouchers"]:
-                period = db.get(Period, row["period_id"])
+                period = periods.get(int(row["period_id"]))
                 if period is None:
                     raise _invalid("会计期间不存在")
                 if period.locked:
                     raise _invalid(f"{period.code} 已结账，不能删除凭证")
                 remember_period(period)
-            _freeze_voucher_deps(db, deps, ids)
             before = {
                 "vouchers": preview["vouchers"],
                 "invoice_records": preview["invoice_records"],
@@ -559,10 +582,10 @@ def _freeze(db: Session, *, book_id: int, payload: "AccountingProposalIn") -> Fr
             if not preview["changed_ids"]:
                 raise _invalid(
                     f"这些凭证当前都已经是 {target} 状态，没有需要变更的内容")
+            periods = _freeze_voucher_deps(db, deps, ids)
             for row in preview["vouchers"]:
-                period = db.get(Period, int(row.get("period_id"))) if row.get("period_id") else None
+                period = periods.get(int(row["period_id"])) if row.get("period_id") else None
                 remember_period(period)
-            _freeze_voucher_deps(db, deps, ids)
             after = {
                 "target_status": target,
                 "changed_ids": preview["changed_ids"],
@@ -638,14 +661,16 @@ def _freeze(db: Session, *, book_id: int, payload: "AccountingProposalIn") -> Fr
             }
             if preview.get("profit_subject"):
                 subject_ids.add(int(preview["profit_subject"]["subject_id"]))
+            subjects = _subjects_by_id(db, subject_ids)
             for sid in sorted(subject_ids):
-                subject = db.get(Subject, sid)
-                if subject is not None:
-                    deps["subjects"][str(subject.id)] = _subject_dep(db, subject)
-                    # 科目也要按年度加锁：只登记进 ``subjects`` 的话，
-                    # ``lock_dependencies`` 既不会锁这一年的科目行，也不会刷新
-                    # 它们，锁内重验读到的就是冻结时的旧余额。
-                    subject_years.add(subject.year)
+                subject = subjects.get(sid)
+                if subject is None:
+                    continue
+                deps["subjects"][str(subject.id)] = _subject_dep(db, subject)
+                # 科目也要按年度加锁：只登记进 ``subjects`` 的话，
+                # ``lock_dependencies`` 既不会锁这一年的科目行，也不会刷新
+                # 它们，锁内重验读到的就是冻结时的旧余额。
+                subject_years.add(subject.year)
             before = {
                 "period_id": period.id, "period": period.code,
                 "existing_ids": existing_ids,
@@ -679,8 +704,9 @@ def _freeze(db: Session, *, book_id: int, payload: "AccountingProposalIn") -> Fr
                 raise _invalid(preview["blocked_reason"])
             remember_period(period)
             chain_ids = [int(row["period_id"]) for row in preview["period_chain"]]
+            periods = _periods_by_id(db, chain_ids)
             for pid in chain_ids:
-                row = db.get(Period, pid)
+                row = periods.get(pid)
                 if row is not None:
                     deps["periods"][str(row.id)] = _period_dep(row)
             auto_ids = [
@@ -709,8 +735,10 @@ def _freeze(db: Session, *, book_id: int, payload: "AccountingProposalIn") -> Fr
                 raise _invalid(f"{period.code} 及其之后的期间都未结账，无需反结账")
             preview = _call(svc_periods.preview_unclose, db, book_id, period)
             remember_period(period)
-            for row in preview["period_chain"]:
-                p = db.get(Period, int(row["period_id"]))
+            chain_ids = [int(row["period_id"]) for row in preview["period_chain"]]
+            periods = _periods_by_id(db, chain_ids)
+            for pid in chain_ids:
+                p = periods.get(pid)
                 if p is not None:
                     deps["periods"][str(p.id)] = _period_dep(p)
             unpost_ids = [
@@ -913,8 +941,10 @@ def _commit_or_conflict(db: Session, principal, idempotency_key: str,
     """
     try:
         db.commit()
-    except Exception:
+    except Exception as exc:
         db.rollback()
+        if not isinstance(exc, IntegrityError) or not _is_proposal_key_conflict(exc):
+            raise
         existing = db.scalar(select(McpProposal).where(
             McpProposal.source_token_id == principal.token_id,
             McpProposal.idempotency_key == idempotency_key))
@@ -954,6 +984,13 @@ def _execute_directly(db: Session, principal, row: McpProposal) -> dict:
     user = db.get(SysUser, principal.user_id)
     if user is None:
         raise ProposalForbidden("令牌绑定的用户已不存在")
+    failure = {
+        "id": row.id,
+        "book_id": row.book_id,
+        "action_family": row.action_family,
+        "actions": [op.get("action") for op in row.operations or []],
+        "reason": row.reason or "",
+    }
     try:
         lock_dependencies(db, row)
         problem = freshness_problem(db, row)
@@ -1006,8 +1043,9 @@ def _execute_directly(db: Session, principal, row: McpProposal) -> dict:
         try:
             db.rollback()
         except Exception:  # pragma: no cover - 连接断了也不能改写原结论
-            log_.warning("直接执行失败后回滚失败 proposal=%s", row.id, exc_info=True)
-        _audit_direct_failure(principal, row, exc)
+            log_.warning("直接执行失败后回滚失败 proposal=%s",
+                         failure["id"], exc_info=True)
+        _audit_direct_failure(principal, failure, exc)
         raise
     # 提交之后账就落库了。**这里再出错也不能记成「执行失败」** ——
     # 那会让同一次改动既有成功审计又有失败审计。
@@ -1015,7 +1053,7 @@ def _execute_directly(db: Session, principal, row: McpProposal) -> dict:
     return serialize(db, row)
 
 
-def _audit_direct_failure(principal, row: McpProposal, exc: Exception) -> None:
+def _audit_direct_failure(principal, failure: dict, exc: Exception) -> None:
     """直接执行失败：**独立会话**留痕。
 
     业务事务已经回滚，这条审计若还挂在同一个事务上就一起没了 ——
@@ -1025,17 +1063,17 @@ def _audit_direct_failure(principal, row: McpProposal, exc: Exception) -> None:
         with SessionLocal.begin() as audit_db:
             log(
                 audit_db, action="MCP_EXECUTE_FAILED", entity="mcp_proposal",
-                entity_id=row.id,
+                entity_id=failure["id"],
                 user=SimpleNamespace(id=principal.user_id,
                                      username=principal.username),
-                book_id=row.book_id,
-                detail=(f"AI 直接执行账务变更 {row.id} 失败：{exc}"
+                book_id=failure["book_id"],
+                detail=(f"AI 直接执行账务变更 {failure['id']} 失败：{exc}"
                         "（本次改动已整批回滚，账上一个数都没变）"),
                 after={
-                    "action_family": row.action_family,
-                    "actions": [op["action"] for op in row.operations or []],
+                    "action_family": failure["action_family"],
+                    "actions": failure["actions"],
                     # 提案行随回滚一起没了 —— AI 给的理由得留在审计里。
-                    "reason": row.reason or "",
+                    "reason": failure["reason"],
                 },
             )
     except Exception:  # pragma: no cover - 审计失败不改变原结论
@@ -1062,26 +1100,27 @@ def lock_dependencies(db: Session, row: McpProposal) -> None:
         key=lambda item: item[0])
     period_ids = [pid for _ord, pid in period_rows]
     if period_ids:
-        db.execute(select(Period.id).where(Period.id.in_(period_ids))
-                   .order_by(Period.ord).with_for_update()).all()
         list(db.scalars(
-            select(Period).where(Period.id.in_(period_ids)).order_by(Period.ord)
+            select(Period)
+            .where(Period.book_id == row.book_id, Period.id.in_(period_ids))
+            .order_by(Period.ord)
+            .with_for_update()
             .execution_options(populate_existing=True)).all())
 
     voucher_ids = sorted(int(k) for k in (deps.get("vouchers") or {}))
     if voucher_ids:
-        db.execute(select(Voucher.id).where(Voucher.id.in_(voucher_ids))
-                   .order_by(Voucher.id).with_for_update()).all()
         # 与期间一样：锁完把 ORM 对象刷成库里的现状。只加锁不刷新的话，
         # 重验（``_freeze`` 再跑一遍）读到的还是 identity map 里的旧状态。
         list(db.scalars(
-            select(Voucher).where(Voucher.id.in_(voucher_ids))
+            select(Voucher)
+            .where(Voucher.book_id == row.book_id, Voucher.id.in_(voucher_ids))
             .order_by(Voucher.id)
             .options(selectinload(Voucher.entries))
+            .with_for_update()
             .execution_options(populate_existing=True)).all())
 
-    for year in sorted(int(y) for y in (deps.get("subject_years") or [])):
-        svc_subjects.lock_subject_year(db, row.book_id, year)
+    svc_subjects.lock_subject_years(
+        db, row.book_id, deps.get("subject_years") or [])
 
 
 def _delete_core(ops: list[dict]) -> list[dict]:
@@ -1238,17 +1277,28 @@ def execute_frozen(db: Session, row: McpProposal, user: SysUser) -> list[dict]:
 
 def _exec_delete_voucher(db: Session, row: McpProposal, user: SysUser, op: dict) -> dict:
     ids = [int(i) for i in op["after"]["deleted_voucher_ids"]]
+    vouchers = {
+        voucher.id: voucher
+        for voucher in db.scalars(
+            select(Voucher)
+            .where(Voucher.id.in_(ids), Voucher.book_id == row.book_id)
+            .order_by(Voucher.id)
+        ).all()
+    }
     for vid in ids:
-        voucher = db.get(Voucher, vid)
-        if voucher is None or voucher.book_id != row.book_id:
+        voucher = vouchers.get(vid)
+        if voucher is None:
             raise ProposalStale("原凭证已被删除，已整批撤销")
         if voucher.status != "UNPOSTED":
             raise ProposalStale(f"凭证 {voucher.voucher_no} 已记账，不能删除")
-        svc_vouchers.delete_voucher(db, voucher, user, commit=False)
+    ordered_vouchers = [vouchers[vid] for vid in dict.fromkeys(ids)]
+    if ordered_vouchers:
+        svc_vouchers.delete_vouchers_after_checks(
+            db, ordered_vouchers, user, commit=False)
     db.flush()
-    for vid in ids:
-        if db.get(Voucher, vid) is not None:
-            raise ProposalStale("删除后凭证仍然存在，已整批撤销")
+    if ids and db.scalar(
+            select(Voucher.id).where(Voucher.id.in_(ids)).limit(1)) is not None:
+        raise ProposalStale("删除后凭证仍然存在，已整批撤销")
     # 回执不能照抄冻结值：占用到底放没放，按库里的现状回读。
     # 只回读「凭证还在不在」会把「发票仍挂着已生成」说成「已放回可生成」。
     record_ids = [int(i) for i in op["after"]["released_invoice_record_ids"]]

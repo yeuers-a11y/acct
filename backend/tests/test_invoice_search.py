@@ -285,6 +285,62 @@ def test_结果带着批次名与项目明细(db, book):
     assert row["items"][0]["amount"] == "1092.04"
 
 
+def test_检索只扫一次且不加载无关大字段(db, book):
+    from sqlalchemy import event, select
+
+    from app.core.db import engine
+    from app.models import Subject
+
+    batch = _batch(db, book)
+    record = _record(db, book, batch, invoice_no="2441700000003333333999")
+    subject = db.scalar(
+        select(Subject)
+        .where(Subject.book_id == book.id, Subject.is_leaf.is_(True))
+        .order_by(Subject.id)
+        .limit(1)
+    )
+    assert subject is not None
+    record.parse_warning = "不应读取的解析告警"
+    record.errors = ["不应读取的错误大字段"]
+    record.payload = {
+        **record.payload,
+        "resolution": {
+            "line_resolution": [{
+                "subject_id": subject.id,
+                "excluded": False,
+            }],
+            "entries": [{"不应读取": "分录解析大字段"}],
+        },
+        "overrides": {"不应读取": "覆盖大字段"},
+        "page_span": 1,
+    }
+    db.commit()
+
+    statements: list[str] = []
+
+    def on_sql(conn, cursor, sql, params, context, executemany):  # noqa: ANN001
+        statements.append(sql)
+
+    event.listen(engine, "before_cursor_execute", on_sql)
+    try:
+        result = search.search_records(db, book.id, page=1, page_size=10)
+    finally:
+        event.remove(engine, "before_cursor_execute", on_sql)
+
+    assert result["total"] == 1
+    item = result["items"][0]
+    assert item["items"][0]["subject_code"] == subject.code
+    assert item["items"][0]["subject_name"] == subject.name
+    invoice_scans = [
+        sql for sql in statements if "FROM invoice_record" in sql
+    ]
+    assert len(invoice_scans) == 1
+    scan = invoice_scans[0]
+    assert "invoice_record.errors" not in scan
+    assert "invoice_record.parse_warning" not in scan
+    assert "invoice_record.updated_at" not in scan
+
+
 # ------------------------------------------------------------------ 接口层
 
 
@@ -417,3 +473,46 @@ def test_批次没有原件时明说没有(client, db, book, auth):
     r = client.get(f"/api/books/{book.id}/invoices/records/{record.id}/original", headers=auth)
     assert r.status_code == 404, r.text
     assert "原件" in r.json()["detail"], r.text
+
+
+def test_发票检索接口固定同一数据库快照(db, book, monkeypatch):
+    from types import SimpleNamespace
+
+    from sqlalchemy import select, update
+
+    from app.api import invoices as invoice_api
+    from app.core.db import SessionLocal
+    from app.models import Book
+
+    seen: dict[str, int] = {}
+
+    def probe(db_arg, *args, **kwargs):
+        seen["before"] = db_arg.scalar(
+            select(Book.data_version).where(Book.id == book.id))
+        with SessionLocal() as other:
+            other.execute(
+                update(Book)
+                .where(Book.id == book.id)
+                .values(data_version=Book.data_version + 1)
+            )
+            other.commit()
+        seen["after"] = db_arg.scalar(
+            select(Book.data_version).where(Book.id == book.id))
+        return {"total": 0, "page": 1, "page_size": 50, "items": []}
+
+    monkeypatch.setattr(invoice_api.search, "search_records", probe)
+    result = invoice_api.search_invoices(
+        request=SimpleNamespace(state=SimpleNamespace(request_id="test")),
+        book=book,
+        db=db,
+        invoice_no=None,
+        counterparty=None,
+        item=None,
+        voucher_no=None,
+        amount=None,
+        page=1,
+        page_size=50,
+    )
+
+    assert result == {"total": 0, "page": 1, "page_size": 50, "items": []}
+    assert seen["after"] == seen["before"]

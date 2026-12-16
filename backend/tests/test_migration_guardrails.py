@@ -1037,6 +1037,9 @@ def test_head_是本文件认识的那一版():
         "0087_sharedcard_links",                # 共享卡子表必须挂到真实卡、对账单与流水
         "0088_bank_statement_sources",          # 对账单来源逐份登记，多原件重解析与清理
         "0089_subject_tree_unbounded",          # 科目子树守卫不按固定层数漏看深层余额
+        "0090_idempotency_voucher_fk",          # 删除凭证时按 voucher_id 快速级联幂等占位
+        "0091_reference_indexes",               # 按实际引用补齐科目与账套清理索引
+        "0092_sharedcard_alloc_row_index",      # 共享卡流水复合外键补匹配索引
     }, (
         f"head 变成了 {head_revision()!r} —— 迁移链是不是被改动了？"
         "（新增 revision 的话，把新 head 登记进上面那个集合）")

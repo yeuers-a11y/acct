@@ -16,10 +16,15 @@ from __future__ import annotations
 import pathlib
 
 import pytest
+from sqlalchemy import event, select
 
 from app.bankstatement import service
 from app.core.config import settings
-from app.models.bankstatement import PLAN_PENDING, PLAN_RULE
+from app.models.bankstatement import (
+    BankStatementRowSubject,
+    PLAN_PENDING,
+    PLAN_RULE,
+)
 
 from .test_bank_statement_service import add_sub_subject
 
@@ -106,6 +111,155 @@ def test_两张卡各有各的同关键词规则(db, book, admin_user, card_a, c
 
     assert _plan_subject(db, book, stmt_a, keyword) == subjects["560202"].id
     assert _plan_subject(db, book, stmt_b, keyword) == subjects["560301"].id
+
+
+def test_规则变更只重算受影响卡片(
+        db, book, admin_user, card_a, card_b, store, subjects, monkeypatch):
+    stmt_a = _upload(db, book, admin_user, card_a)
+    stmt_b = _upload(db, book, admin_user, card_b, "招商9月工资户.xlsx")
+    keyword = _keyword_of(db, book, stmt_a)
+    touched: list[int] = []
+    original = service._write_plan_subjects
+
+    def spy(db_session, row, items, source, existing=None, **kwargs):
+        touched.append(int(row.statement_id))
+        return original(
+            db_session, row, items, source, existing=existing, **kwargs)
+
+    monkeypatch.setattr(service, "_write_plan_subjects", spy)
+    rule = service.create_rule(db, book.id, admin_user, {
+        "account_subject_code": card_a.code,
+        "match_field": "SUMMARY", "keyword": keyword,
+        "subject_id": subjects["560202"].id, "priority": 0, "active": True})
+    assert set(touched) == {stmt_a["id"]}, (
+        "修改 A 卡规则时重算了无关卡片的流水")
+
+    touched.clear()
+    service.update_rule(db, book.id, rule["id"], {
+        "account_subject_code": card_b.code})
+    assert set(touched) == {stmt_a["id"], stmt_b["id"]}, (
+        "规则换卡后，旧卡和新卡的流水都必须重算")
+
+    touched.clear()
+    service.delete_rule(db, book.id, rule["id"])
+    assert set(touched) == {stmt_b["id"]}, (
+        "删除 B 卡规则时重算了无关卡片的流水")
+
+
+def test_规则重算保留未变化的对方科目行(
+        db, book, admin_user, card_a, store, subjects):
+    stmt = _upload(db, book, admin_user, card_a)
+    keyword = _keyword_of(db, book, stmt)
+    rule = service.create_rule(db, book.id, admin_user, {
+        "account_subject_code": card_a.code,
+        "match_field": "SUMMARY", "keyword": keyword,
+        "subject_id": subjects["560202"].id, "priority": 0, "active": True})
+    before = next(
+        row for row in service.list_rows(db, book.id, stmt["id"])
+        if row["summary"].startswith(keyword))
+    child_ids = list(db.scalars(
+        select(BankStatementRowSubject.id)
+        .where(BankStatementRowSubject.row_id == before["id"])
+        .order_by(BankStatementRowSubject.id)
+    ).all())
+    assert child_ids
+
+    service.update_rule(db, book.id, rule["id"], {"priority": 1})
+    db.expire_all()
+    after = next(
+        row for row in service.list_rows(db, book.id, stmt["id"])
+        if row["summary"].startswith(keyword))
+    after_ids = list(db.scalars(
+        select(BankStatementRowSubject.id)
+        .where(BankStatementRowSubject.row_id == after["id"])
+        .order_by(BankStatementRowSubject.id)
+    ).all())
+    assert after_ids == child_ids
+
+
+def test_规则列表批量序列化不随规则数增长(
+        db, client, auth, book, card_a, subjects):
+    """规则列表的卡名与科目名批量读取，不按规则逐条查。"""
+    from app.models import BankStatementRule
+
+    card_code = card_a.code
+    card_name = card_a.name
+    target_id = subjects["560202"].id
+    target_name = subjects["560202"].name
+
+    def add_rules(start: int, end: int) -> None:
+        for index in range(start, end):
+            db.add(BankStatementRule(
+                book_id=book.id,
+                account_subject_code=card_code,
+                match_field="SUMMARY",
+                keyword=f"规则关键词{index}",
+                subject_id=target_id,
+                priority=index,
+                active=True,
+            ))
+        db.commit()
+
+    def fetch() -> tuple[list[dict], list[str]]:
+        selects: list[str] = []
+        bind = db.get_bind()
+
+        def capture(_conn, _cursor, sql, _params, _context, _executemany):
+            lowered = sql.lower()
+            if "from bank_statement_rule" in lowered or "from subject" in lowered:
+                selects.append(sql)
+
+        event.listen(bind, "before_cursor_execute", capture)
+        try:
+            response = client.get(
+                f"/api/books/{book.id}/bank-statement-rules", headers=auth)
+        finally:
+            event.remove(bind, "before_cursor_execute", capture)
+        assert response.status_code == 200, response.text
+        return response.json(), selects
+
+    add_rules(0, 2)
+    rows_two, sql_two = fetch()
+    add_rules(2, 12)
+    rows_twelve, sql_twelve = fetch()
+
+    assert len(rows_two) == 2
+    assert len(rows_twelve) == 12
+    assert len(sql_twelve) == len(sql_two), (sql_two, sql_twelve)
+    assert len(sql_twelve) <= 3, sql_twelve
+    assert all(
+        row["account_subject_name"] == card_name
+        and row["subject_name"] == target_name
+        for row in rows_twelve
+    )
+
+
+def test_规则重算只投影匹配所需流水列(
+        db, book, admin_user, card_a, store):
+    _upload(db, book, admin_user, card_a)
+    statements: list[str] = []
+    bind = db.get_bind()
+
+    def capture(_conn, _cursor, sql, _params, _context, _executemany):
+        if sql.lstrip().upper().startswith("SELECT") \
+                and "FROM bank_statement_row" in sql:
+            statements.append(sql)
+
+    event.listen(bind, "before_cursor_execute", capture)
+    try:
+        service._replan_rules(db, book.id, {card_a.code})
+    finally:
+        event.remove(bind, "before_cursor_execute", capture)
+
+    rule_queries = [sql for sql in statements if "FOR UPDATE" in sql]
+    assert len(rule_queries) == 1, rule_queries
+    sql = rule_queries[0]
+    assert "bank_statement_row.summary" in sql
+    assert "bank_statement_row.purpose" in sql
+    assert "bank_statement_row.counterparty_name" in sql
+    assert "bank_statement_row.extra" not in sql
+    assert "bank_statement_row.problems" not in sql
+    assert "bank_statement_row.rejected_voucher_ids" not in sql
 
 
 def test_同一张卡里同关键词不许重复(db, book, admin_user, card_a, store,

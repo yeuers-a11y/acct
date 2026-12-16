@@ -18,11 +18,12 @@ from __future__ import annotations
 from decimal import Decimal
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import event, select
 
 from app.bankstatement import service
 from app.bankstatement import matching
 from app.core.config import settings
+from app.core.db import engine
 from app.invoice import service as invoice_service
 from app.models import BankStatementRow, InvoiceBatch, InvoiceRecord, Subject
 
@@ -345,6 +346,43 @@ def test_过期发票候选不能认领已入账流水(db, book, admin_user, sub
     assert row.matched_invoice_record_id is None
 
 
+def test_批量认领只更新仍开放且未被占用的流水(
+        db, book, admin_user, subjects, store, invoice_store):
+    """批量 UPDATE 仍以数据库条件为准，不会抢回已入账或已被占用的行。"""
+    cash = _cash(db, book)
+    _upload(db, book, admin_user, cash, [
+        (1, "100.00", None, "货款一"),
+        (2, "100.00", None, "货款二"),
+    ])
+    rows = list(db.scalars(select(BankStatementRow).order_by(BankStatementRow.id)))
+    batch, first = _record(
+        db, book, total="100.00", base="100.00", tax="0.00",
+        invoice_type="OUTPUT", invoice_no="24417000000000000040")
+    second = InvoiceRecord(
+        batch_id=batch.id, book_id=book.id, page_index=1,
+        invoice_no="24417000000000000041", invoice_type="OUTPUT",
+        status="PENDING",
+        payload={
+            "meta": {
+                **first.payload["meta"],
+                "invoice_no": "24417000000000000041",
+            },
+            "lines": [dict(line) for line in first.payload["lines"]],
+        },
+    )
+    db.add(second)
+    rows[1].status = "POSTED"
+    db.commit()
+
+    claimed = matching.claim_many(
+        db, [(rows[0].id, first.id), (rows[1].id, second.id)])
+
+    assert claimed == {rows[0].id}
+    db.expire_all()
+    assert db.get(BankStatementRow, rows[0].id).matched_invoice_record_id == first.id
+    assert db.get(BankStatementRow, rows[1].id).matched_invoice_record_id is None
+
+
 def test_同批次里先到先得(db, book, admin_user, subjects, store, invoice_store):
     """两张同额发票：第一张占走流水，第二张回落。"""
     cash = _cash(db, book)
@@ -375,6 +413,139 @@ def test_同批次里先到先得(db, book, admin_user, subjects, store, invoice
     assert "STATEMENT" in sources, sources
     assert sources.count("STATEMENT") == 1, (
         f"一行流水被两张发票同时占用了：{sources}")
+
+
+def test_同批多张发票只查询一次候选流水(
+        db, book, admin_user, subjects, store, invoice_store):
+    """同批发票按金额 + 方向一次预取，且只取候选展示所需列。"""
+    cash = _cash(db, book)
+    _upload(db, book, admin_user, cash, [
+        (1, "100.00", None, "收款一"),
+        (2, "100.00", None, "收款二"),
+        (1, None, "100.00", "付款一"),
+        (2, None, "100.00", "付款二"),
+    ])
+    _config(db, book, subjects)
+    batch, first = _record(
+        db, book, total="100.00", base="100.00", tax="0.00",
+        invoice_type="OUTPUT", invoice_no="24417000000000000018")
+    for index, invoice_type in enumerate(("OUTPUT", "INPUT", "INPUT"), start=1):
+        number = f"244170000000000000{18 + index}"
+        payload = {
+            "meta": {**first.payload["meta"], "invoice_no": number},
+            "lines": [dict(line) for line in first.payload["lines"]],
+        }
+        db.add(InvoiceRecord(
+            batch_id=batch.id, book_id=book.id, page_index=index,
+            invoice_no=number, invoice_type=invoice_type, status="PENDING",
+            payload=payload,
+        ))
+    batch.total = 4
+    db.commit()
+
+    candidate_queries: list[str] = []
+    claim_updates: list[str] = []
+
+    @event.listens_for(engine, "before_cursor_execute")
+    def _record_selects(conn, cursor, statement, params, context, executemany):  # noqa: ANN001
+        lowered = statement.lstrip().lower()
+        if lowered.startswith("select") and "from bank_statement_row" in lowered:
+            candidate_queries.append(statement)
+        elif lowered.startswith("update bank_statement_row") \
+                and "from (values" in lowered:
+            claim_updates.append(statement)
+
+    try:
+        previews, ready, errors = invoice_service._build_preview(
+            db, batch, [], invoice_service.get_config(db, book.id), {})
+    finally:
+        event.remove(engine, "before_cursor_execute", _record_selects)
+
+    assert ready == 4 and errors == 0, previews
+    assert all(
+        item["resolution"]["settlement_source"] == "STATEMENT"
+        for item in previews), [item["resolution"] for item in previews]
+    assert len(candidate_queries) == 1, candidate_queries
+    sql = candidate_queries[0]
+    assert len(claim_updates) == 1, claim_updates
+    assert "matched_invoice_record_id=claims.record_id" in claim_updates[0]
+    assert "bank_statement_row.matched_invoice_record_id IS NULL" in claim_updates[0]
+    assert "bank_statement_row.summary" in sql
+    assert "bank_statement.account_subject_code" in sql
+    assert "subject.code" in sql
+    assert "bank_statement_row.extra" not in sql
+    assert "bank_statement_row.purpose" not in sql
+    assert "bank_statement.diagnosis" not in sql
+    assert "bank_statement.file_path" not in sql
+
+
+def test_同批多账户命中只预载一次账户科目(
+        db, book, admin_user, subjects, store, invoice_store):
+    accounts = [
+        (_cash(db, book, code=f"10020{index}", name=f"账户{index}"),
+         str(index * 100) + ".00")
+        for index in range(1, 4)
+    ]
+    for account, amount in accounts:
+        _upload(db, book, admin_user, account, [
+            (1, amount, None, f"{account.name}收款"),
+        ])
+    _config(db, book, subjects)
+    batch, first = _record(
+        db, book, total=accounts[0][1], base=accounts[0][1], tax="0.00",
+        invoice_type="OUTPUT", invoice_no="24417000000000000031")
+    for index, (_account, amount) in enumerate(accounts[1:], start=1):
+        number = f"244170000000000000{31 + index}"
+        payload = {
+            "meta": {
+                **first.payload["meta"],
+                "invoice_no": number,
+                "total_excl_tax": amount,
+                "total_incl_tax": amount,
+            },
+            "lines": [{
+                **first.payload["lines"][0],
+                "amount": amount,
+            }],
+        }
+        db.add(InvoiceRecord(
+            batch_id=batch.id, book_id=book.id, page_index=index,
+            invoice_no=number, invoice_type="OUTPUT", status="PENDING",
+            payload=payload,
+        ))
+    batch.total = len(accounts)
+    db.commit()
+
+    subject_queries: list[str] = []
+
+    @event.listens_for(engine, "before_cursor_execute")
+    def _capture_subjects(conn, cursor, sql, params, context, executemany):  # noqa: ANN001
+        if sql.lstrip().upper().startswith("SELECT") and "FROM subject" in sql:
+            subject_queries.append(sql)
+
+    try:
+        previews, ready, errors = invoice_service._build_preview(
+            db, batch, [], invoice_service.get_config(db, book.id), {})
+    finally:
+        event.remove(engine, "before_cursor_execute", _capture_subjects)
+
+    assert ready == len(accounts) and errors == 0, previews
+    assert not any("WHERE subject.id = " in sql for sql in subject_queries), (
+        subject_queries)
+    candidate_account_queries = [
+        sql for sql in subject_queries
+        if "WHERE subject.id IN" in sql
+    ]
+    assert len(candidate_account_queries) == 1, candidate_account_queries
+    expected = {account.id for account, _amount in accounts}
+    for preview in previews:
+        resolution = preview["resolution"]
+        assert resolution["settlement_source"] == "STATEMENT", resolution
+        debit_ids = {
+            entry["subject_id"] for entry in resolution["entries"]
+            if entry["direction"] == "DEBIT"
+        }
+        assert debit_ids & expected, resolution["entries"]
 
 
 # ----------------------------------------------------------------------

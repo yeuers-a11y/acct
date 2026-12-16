@@ -193,3 +193,22 @@ def test_月中补录期初不会把别的科目清零(db, book, periods, subjec
     assert eng2.opening(bank, 5) == Decimal("7777")
     assert eng2.opening(cash, 5) == before, (
         "没录期初的科目期初应该从上期滚过来，不该被这一期的快照清零")
+
+
+def test_稀疏期初只在真实快照对应的期间向上汇总(db, book, periods, subjects):
+    """两个分支在不同月份各自有快照时，不能生成另一分支那一月的伪条目。"""
+    db.add(PeriodOpening(
+        book_id=book.id, period_id=periods[1].id,
+        subject_id=subjects["110101"].id, amount=Decimal("700"),
+    ))
+    db.add(PeriodOpening(
+        book_id=book.id, period_id=periods[4].id,
+        subject_id=subjects["110102"].id, amount=Decimal("300"),
+    ))
+    db.commit()
+
+    rolled = LedgerEngine.for_ledger(db, book.id)._roll_up_openings()
+    assert rolled[(subjects["1101"].id, periods[1].ord)] == Decimal("700")
+    assert rolled[(subjects["1101"].id, periods[4].ord)] == Decimal("300")
+    assert (subjects["110102"].id, periods[1].ord) not in rolled
+    assert (subjects["110101"].id, periods[4].ord) not in rolled

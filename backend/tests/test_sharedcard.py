@@ -31,7 +31,7 @@ from datetime import date, datetime, timezone
 from decimal import Decimal
 
 import pytest
-from sqlalchemy import select, text
+from sqlalchemy import event, select, text
 
 from app.core.db import SessionLocal
 from app.models.accounting import Subject
@@ -300,6 +300,43 @@ def test_卡可以删(shared, client, auth, loaded, cash_subjects):
     # 对账单与它的行、归属也没了 —— 复核队列里不该再冒出这张卡的东西。
     queue = _json(client.get(shared + "/queue", headers=auth))["queue"]
     assert stmt_id not in [item["statement_id"] for item in queue]
+
+
+def test_删卡按表批量删除流水行(shared, client, auth, loaded):
+    """一份对账单的多行流水一次 DELETE，不再逐行发语句。"""
+    card_id = loaded["card_id"]
+    with _count_table_deletes("sharedcard_row") as deletes:
+        body = _json(client.delete(shared + f"/cards/{card_id}", headers=auth))
+    assert body["deleted"] is True
+    assert len(deletes) == 1, deletes
+    assert "sharedcard_row.id IN" in deletes[0]
+
+
+def test_共享卡批量写仍按账套隔离(
+        shared, client, auth, loaded, books3, admin_user):
+    """批量删除/更新不能借 id 越过账套范围，命中 0 行时数据原样保留。"""
+    from app.models.sharedcard import SharedCardRow
+    from app.models.system import SysUser
+    from app.sharedcard.ctx import Ctx
+
+    with SessionLocal() as session:
+        row = session.execute(
+            select(SharedCardRow.id, SharedCardRow.book_id, SharedCardRow.summary)
+            .limit(1)
+        ).one()
+        other_book = next(book.id for book in books3 if book.id != row.book_id)
+        ctx = Ctx(session, session.get(SysUser, admin_user.id), autocommit=False)
+        assert ctx.data.update_many(
+            "sharedcard_row", [{"id": row.id, "summary": "不应写入"}],
+            book_id=other_book) == {"updated": 0}
+        assert ctx.data.delete_many(
+            "sharedcard_row", [row.id], book_id=other_book) == {"deleted": 0}
+        session.rollback()
+
+    with SessionLocal() as verify:
+        saved = verify.get(SharedCardRow, row.id)
+        assert saved is not None
+        assert saved.summary == row.summary
 
 
 def test_1001族的账套也能认领共享卡(shared, client, auth, cash_subjects):
@@ -1067,6 +1104,12 @@ def _change_first_amount(sheet):
     sheet.cell(row=19, column=3).value = 9999
 
 
+def _change_all_customer_notes(sheet):
+    """五行流水的客户附言全改，迫使重新解析更新每一行。"""
+    for row in range(19, 24):
+        sheet.cell(row=row, column=7).value = f"批量重解析-{row}"
+
+
 def _change_second_amount(sheet):
     """第 2 行流水（丙供应链，贷方 100000000）的贷方发生额改成 99999999。"""
     sheet.cell(row=20, column=4).value = 99999999
@@ -1171,6 +1214,22 @@ def test_没归属的行按新解析刷新(shared, client, auth, loaded):
     # 对账单上的合计也跟着新解析走（不然表头与流水就对不上了）。
     detail = _json(client.get(shared + f"/statements/{stmt_id}", headers=auth))
     assert detail["expense_total"] == "30010749.00"
+
+
+def test_重新解析批量更新变化的流水(shared, client, auth, loaded):
+    """多行同时变化时合成一条批量更新，不逐行发 UPDATE。"""
+    stmt_id = loaded["stmt_id"]
+    data = _sample_bytes(_change_all_customer_notes)
+    with _count_table_updates("sharedcard_row") as row_updates, \
+            _count_table_updates("sharedcard_stmt") as stmt_updates:
+        body = _json(client.post(
+            shared + f"/statements/{stmt_id}/reparse", headers=auth,
+            files={"files": (SAMPLE, data, "application/octet-stream")}))
+    assert body["refreshed"] == 5, body
+    assert len(row_updates) == 1, row_updates
+    assert "FROM (VALUES" in row_updates[0]
+    # 行批量更新只刷新一次父对账单，再由结尾的详情更新写一次，不随行数增长。
+    assert len(stmt_updates) <= 2, stmt_updates
 
 
 # ---------------------------------------------------------------------------
@@ -1372,6 +1431,231 @@ def test_核对组持久保存重复占用整组拒绝(continuous_case, client, 
     assert response.status_code == 409, response.text
     assert db.scalar(text("SELECT count(*) FROM sharedcard_recon WHERE kind='GROUP'")) == 1
     assert db.scalar(text("SELECT count(*) FROM sharedcard_recon WHERE kind='CLAIM'")) == len(tx['sources']) + 1
+
+
+def test_核对组维护批量读取组头并批量解散失效组(
+    continuous_case, db, admin_user
+):
+    path, _workspace, _tx, entry, _payload = continuous_case
+    from app.models import SharedCardRecon
+    from app.sharedcard.ctx import Ctx
+
+    card_id = int(path.rsplit("/", 1)[1])
+    book_id = int(entry["book_id"])
+    dissolved = []
+    for index in range(3):
+        header_id = -910100 - index
+        group_key = str(uuid.uuid4())
+        db.add(SharedCardRecon(
+            id=header_id, book_id=book_id, card_id=card_id,
+            kind="GROUP", group_key=group_key, payload={"dissolve": index}))
+        dissolved.append({
+            "header_id": header_id,
+            "header_book_id": book_id,
+            "group_key": group_key,
+        })
+    refreshes = []
+    for index in range(2):
+        header_id = -910200 - index
+        history_id = -910300 - index
+        group_key = str(uuid.uuid4())
+        db.add_all([
+            SharedCardRecon(
+                id=header_id, book_id=book_id, card_id=card_id,
+                kind="GROUP", group_key=group_key, payload={"before": index}),
+            SharedCardRecon(
+                id=history_id, book_id=book_id, card_id=card_id,
+                kind="HISTORY", group_key=group_key, payload={"before": index}),
+        ])
+        refreshes.append({
+            "header_id": header_id,
+            "header_book_id": book_id,
+            "history_id": history_id,
+            "history_book_id": book_id,
+            "root_id": header_id,
+            "group_key": group_key,
+            "payload": {"after": index},
+            "entry_ids": [],
+        })
+    db.commit()
+
+    statements: list[str] = []
+    bind = db.get_bind()
+
+    @event.listens_for(bind, "before_cursor_execute")
+    def capture(conn, cursor, statement, params, context, executemany):  # noqa: ANN001
+        statements.append(statement)
+
+    ctx = Ctx(db, admin_user, autocommit=False)
+    try:
+        ctx.data.maintain_recon_groups(
+            card_id, dissolves=dissolved, refreshes=refreshes)
+    finally:
+        event.remove(bind, "before_cursor_execute", capture)
+    db.flush()
+
+    header_reads = [
+        statement for statement in statements
+        if statement.lstrip().upper().startswith("SELECT")
+        and "sharedcard_recon.id, sharedcard_recon.book_id, sharedcard_recon.group_key"
+        in statement
+    ]
+    deletes = [
+        statement for statement in statements
+        if statement.lstrip().upper().startswith("DELETE FROM SHAREDCARD_RECON")
+    ]
+    assert len(header_reads) == 1, header_reads
+    assert len(deletes) == 3, deletes
+    assert db.scalar(select(SharedCardRecon.id).where(
+        SharedCardRecon.id.in_(
+            [item["header_id"] for item in dissolved])).limit(1)) is None
+    updated = db.scalars(select(SharedCardRecon).where(
+        SharedCardRecon.id.in_(
+            [item["history_id"] for item in refreshes]))).all()
+    assert {row.payload["after"] for row in updated} == {0, 1}
+
+
+def test_分录实时读取批量校验账套授权(
+    continuous_case, db, admin_user, books3
+):
+    _path, _workspace, _tx, entry, _payload = continuous_case
+    from app.sharedcard.ctx import Ctx
+
+    statements: list[str] = []
+    bind = db.get_bind()
+
+    @event.listens_for(bind, "before_cursor_execute")
+    def capture(conn, cursor, statement, params, context, executemany):  # noqa: ANN001
+        statements.append(statement)
+
+    ctx = Ctx(db, admin_user, autocommit=False)
+    try:
+        rows = ctx.entries_for_recon(
+            [entry["id"]], {book.id for book in books3})
+    finally:
+        event.remove(bind, "before_cursor_execute", capture)
+
+    assert entry["id"] in rows
+    auth_reads = [
+        statement for statement in statements
+        if statement.lstrip().upper().startswith("SELECT")
+        and "sys_user_book" in statement
+    ]
+    assert len(auth_reads) == 1, auth_reads
+
+
+def test_合并核对组批量删除旧组头(continuous_case, db, admin_user):
+    path, _workspace, _tx, entry, _payload = continuous_case
+    from app.models import SharedCardRecon
+    from app.sharedcard.ctx import Ctx
+
+    card_id = int(path.rsplit("/", 1)[1])
+    book_id = int(entry["book_id"])
+    headers = []
+    for index in range(3):
+        header_id = -920100 - index
+        db.add(SharedCardRecon(
+            id=header_id, book_id=book_id, card_id=card_id,
+            kind="GROUP", group_key=str(uuid.uuid4()), payload={"id": index}))
+        headers.append((header_id, book_id))
+    new_id = -920200
+    db.commit()
+
+    statements: list[str] = []
+    bind = db.get_bind()
+
+    @event.listens_for(bind, "before_cursor_execute")
+    def capture(conn, cursor, statement, params, context, executemany):  # noqa: ANN001
+        statements.append(statement)
+
+    ctx = Ctx(db, admin_user, autocommit=False)
+    try:
+        inserted = ctx.data.replace_recon_groups(
+            headers,
+            [{
+                "id": new_id,
+                "book_id": book_id,
+                "card_id": card_id,
+                "kind": "GROUP",
+                "group_key": str(uuid.uuid4()),
+                "payload": {},
+            }],
+            book_id=book_id,
+        )
+    finally:
+        event.remove(bind, "before_cursor_execute", capture)
+
+    deletes = [
+        statement for statement in statements
+        if statement.lstrip().upper().startswith("DELETE FROM SHAREDCARD_RECON")
+    ]
+    assert len(deletes) == 1, deletes
+    assert [row["id"] for row in inserted] == [new_id]
+    assert db.scalar(select(SharedCardRecon.id).where(
+        SharedCardRecon.id.in_([ident for ident, _book in headers])).limit(1)) is None
+
+
+def test_共享卡账套目录同一请求只读一次(continuous_case, db, admin_user):
+    from app.sharedcard.ctx import Ctx
+
+    statements: list[str] = []
+    bind = db.get_bind()
+
+    @event.listens_for(bind, "before_cursor_execute")
+    def capture(conn, cursor, statement, params, context, executemany):  # noqa: ANN001
+        statements.append(statement)
+
+    ctx = Ctx(db, admin_user, autocommit=False)
+    try:
+        first = ctx.book_list()
+        second = ctx.book_list()
+        second[0]["name"] = "调用方修改"
+    finally:
+        event.remove(bind, "before_cursor_execute", capture)
+
+    reads = [
+        statement for statement in statements
+        if statement.lstrip().upper().startswith("SELECT")
+        and "FROM book JOIN sys_user_book" in statement
+    ]
+    assert len(reads) == 1, reads
+    assert first[0]["name"] != "调用方修改"
+
+
+def test_合并核对组缺任一旧组头时整批回滚(
+    continuous_case, db, admin_user
+):
+    path, _workspace, _tx, entry, _payload = continuous_case
+    from fastapi import HTTPException
+    from app.models import SharedCardRecon
+    from app.sharedcard.ctx import Ctx
+
+    card_id = int(path.rsplit("/", 1)[1])
+    book_id = int(entry["book_id"])
+    existing_id = -921100
+    db.add(SharedCardRecon(
+        id=existing_id, book_id=book_id, card_id=card_id,
+        kind="GROUP", group_key=str(uuid.uuid4()), payload={}))
+    db.commit()
+
+    ctx = Ctx(db, admin_user, autocommit=False)
+    with pytest.raises(HTTPException) as excinfo:
+        ctx.data.replace_recon_groups(
+            [(existing_id, book_id), (-921101, book_id)],
+            [{
+                "id": -921200,
+                "book_id": book_id,
+                "card_id": card_id,
+                "kind": "GROUP",
+                "group_key": str(uuid.uuid4()),
+                "payload": {},
+            }],
+            book_id=book_id,
+        )
+
+    assert excinfo.value.status_code == 409
+    assert db.get(SharedCardRecon, existing_id) is not None
+    assert db.get(SharedCardRecon, -921200) is None
 
 
 def test_撤销原子释放占用并保留历史(continuous_case, client, auth, db):
@@ -2805,6 +3089,46 @@ def _count_table_reads(fragment: str):
 
     try:
         yield reads
+    finally:
+        event.remove(engine, "before_cursor_execute", _before)
+
+
+@contextmanager
+def _count_table_deletes(fragment: str):
+    """只统计某个表真正发出去的 DELETE 次数。"""
+    from sqlalchemy import event
+
+    from app.core.db import engine
+
+    deletes = []
+
+    @event.listens_for(engine, "before_cursor_execute")
+    def _before(conn, cursor, statement, parameters, context, executemany):
+        if fragment in statement and statement.lstrip().upper().startswith("DELETE"):
+            deletes.append(statement)
+
+    try:
+        yield deletes
+    finally:
+        event.remove(engine, "before_cursor_execute", _before)
+
+
+@contextmanager
+def _count_table_updates(fragment: str):
+    """只统计某个表真正发出去的 UPDATE 次数。"""
+    from sqlalchemy import event
+
+    from app.core.db import engine
+
+    updates = []
+
+    @event.listens_for(engine, "before_cursor_execute")
+    def _before(conn, cursor, statement, parameters, context, executemany):
+        if fragment in statement and statement.lstrip().upper().startswith("UPDATE"):
+            updates.append(statement)
+
+    try:
+        yield updates
     finally:
         event.remove(engine, "before_cursor_execute", _before)
 

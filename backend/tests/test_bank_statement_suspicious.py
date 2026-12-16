@@ -148,6 +148,101 @@ def test_清单里带对账单与账户的来龙去脉(client, auth, db, book, c
     assert group["row_count"] == 5
 
 
+def test_存疑扫描只投影必要字段(db, book, cash, store, client, auth,
+                                 make_voucher, subjects):
+    from sqlalchemy import event
+
+    from app.bankstatement import suspicious
+    from app.core.db import engine
+
+    _upload(client, auth, book, cash)
+    make_voucher(ROW_DATE,
+                 dr=[(cash.id, "99999.99", "查无此账")],
+                 cr=[(subjects["560202"].id, "99999.99", "收入")],
+                 summary="摘要仍要在结果里")
+
+    sql: list[str] = []
+
+    def on_sql(conn, cursor, statement, params, context, executemany):  # noqa: ANN001
+        sql.append(statement)
+
+    event.listen(engine, "before_cursor_execute", on_sql)
+    try:
+        result = suspicious.suspicious_vouchers(db, book.id)
+    finally:
+        event.remove(engine, "before_cursor_execute", on_sql)
+
+    assert result["groups"][0]["vouchers"][0]["summary"] == "查无此账"
+    scan = next(
+        statement for statement in sql
+        if "FROM entry JOIN voucher" in statement
+        and "entry.summary" in statement
+    )
+    assert "entry.aux_ref" not in scan
+    assert "voucher.remark" not in scan
+    assert "voucher.ext_attrs" not in scan
+    assert "subject.name" not in scan
+    row_scan = next(
+        statement for statement in sql
+        if "FROM bank_statement_row" in statement
+        and "bank_statement_row.summary" in statement
+    )
+    assert "bank_statement_row.extra" not in row_scan
+    assert "bank_statement_row.problems" not in row_scan
+    assert "bank_statement_row.purpose" not in row_scan
+    assert "bank_statement_row.balance" not in row_scan
+    transfer_scan = next(
+        statement for statement in sql
+        if "FROM entry JOIN subject" in statement
+    )
+    assert "ANY" in transfer_scan
+    assert "entry.voucher_id IN" not in transfer_scan
+
+
+def test_线索索引只量化每条流水一次(monkeypatch):
+    from datetime import date
+    from decimal import Decimal
+    from types import SimpleNamespace
+
+    from app.bankstatement import suspicious
+
+    rows = [
+        SimpleNamespace(seq=1, tx_date=date(2026, 9, 8),
+                        amount=Decimal("90.00"), direction="IN"),
+        SimpleNamespace(seq=2, tx_date=date(2026, 9, 10),
+                        amount=Decimal("100.00"), direction="IN"),
+        SimpleNamespace(seq=3, tx_date=date(2026, 9, 11),
+                        amount=Decimal("100.00"), direction="IN"),
+        SimpleNamespace(seq=4, tx_date=date(2026, 9, 12),
+                        amount=Decimal("50.00"), direction="OUT"),
+        SimpleNamespace(seq=5, tx_date=date(2026, 9, 20),
+                        amount=Decimal("100.00"), direction="IN"),
+    ]
+    for row in rows:
+        row.summary = ""
+        row.counterparty_name = ""
+
+    calls: list[object] = []
+    amount_key = suspicious._amount_key
+
+    def counted(value):
+        calls.append(value)
+        return amount_key(value)
+
+    monkeypatch.setattr(suspicious, "_amount_key", counted)
+    index = suspicious._ClueIndex(rows)
+    entries = [
+        SimpleNamespace(amount=Decimal("100.00"), direction="DEBIT")
+        for _ in range(25)
+    ]
+    results = [index.clues(entry, date(2026, 9, 9)) for entry in entries]
+
+    assert len(calls) == len(rows) + len(entries)
+    assert [clue["kind"] for clue in results[0]] == ["AMOUNT", "DATE"]
+    assert results[0][0]["seq"] == 2
+    assert results[0][1]["seq"] == 1
+
+
 def test_金额对得上但日期差得远_理由直说_线索仍留给排查(client, auth, db, book,
                                                               cash, store,
                                                               make_voucher, subjects):

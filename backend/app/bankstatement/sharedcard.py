@@ -35,32 +35,36 @@ from app.sharedcard.ctx import Ctx
 
 
 @contextmanager
-def _ctx(user_id: int) -> Iterator[Ctx]:
+def _ctx(user_id: int, *, db=None, user: Optional[SysUser] = None) -> Iterator[Ctx]:
     """给一个用户造一份上下文。
 
     **会话自己开**：这个桥被流水对账页调用，而那里的请求会话正忙着别的事 ——
     这里读的是**卡自己的表**，与那次请求的事务无关。
     """
-    db = SessionLocal()
+    owns_session = db is None
+    session = SessionLocal() if owns_session else db
     try:
-        user = db.get(SysUser, int(user_id))
-        if user is None or not user.active:
+        current_user = user if user is not None else session.get(SysUser, int(user_id))
+        if current_user is None or not current_user.active:
             raise HTTPException(404, "共享卡对账不可用")
-        require_sharedcard_access(db, user)
+        require_sharedcard_access(session, current_user)
         # 与 REST 的 ``ctx_dep`` 同一个事务口径：一次调用的多条写入要在
         # 同一个事务里提交，``_lock_card`` 的咨询锁才会一直持有到落库完成。
         # 用默认的 autocommit=True 时，对账单行先提交并释放卡锁，随后流水
         # 写失败会留下“有对账单记录、原件已删、没有流水”的半批数据。
-        ctx = Ctx(db, user, autocommit=False)
+        ctx = Ctx(session, current_user, autocommit=False)
         try:
             yield ctx
         except Exception:
-            ctx.rollback()
+            if owns_session:
+                ctx.rollback()
             raise
         else:
-            ctx.commit()
+            if owns_session:
+                ctx.commit()
     finally:
-        db.close()
+        if owns_session:
+            session.close()
 
 
 def _cards(user_id: int) -> list[dict[str, Any]]:
@@ -105,6 +109,18 @@ def card_statements(user_id: int, card_id: int) -> list[dict[str, Any]]:
     return list(payload.get("statements") or [])
 
 
+def cards_in_book_with_statements(
+    user_id: int,
+    book_id: int,
+    *,
+    db=None,
+    user: Optional[SysUser] = None,
+) -> dict[str, Any]:
+    """在指定会话快照内一次取齐某本账的共享卡与全部对账单。"""
+    with _ctx(user_id, db=db, user=user) as ctx:
+        return service.cards_for_book_with_statements(int(book_id), ctx)
+
+
 def register_statement(user_id: int, card_id: int, *, book_id: int,
                        filename: str, data: bytes,
                        request_id: str = "-") -> dict[str, Any]:
@@ -118,5 +134,5 @@ def register_statement(user_id: int, card_id: int, *, book_id: int,
                                         book_id=book_id, ctx=ctx)
 
 
-__all__ = ["card_for_subject", "card_statements", "cards_of_book",
-           "register_statement"]
+__all__ = ["card_for_subject", "card_statements", "cards_in_book_with_statements",
+           "cards_of_book", "register_statement"]

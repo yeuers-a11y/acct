@@ -24,12 +24,13 @@
 from __future__ import annotations
 
 from decimal import Decimal
-from typing import Any, Optional
+from typing import Any, Iterable, Optional
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, insert, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.accounting.util import constraint_name
 from app.models import Book, BookYear, Period, PeriodOpening, Subject
 
 
@@ -57,7 +58,7 @@ def ensure_book_year(db: Session, book: Book, year: int) -> BookYear:
             db.flush()
         return created
     except IntegrityError as exc:
-        if "uq_book_year" not in str(getattr(exc, "orig", exc)):
+        if constraint_name(exc) != "uq_book_year":
             raise
         row = db.scalar(
             select(BookYear).where(
@@ -89,6 +90,85 @@ def subjects_of(db: Session, book_id: int, year: int,
     if not include_inactive:
         stmt = stmt.where(Subject.active.is_(True))
     return list(db.scalars(stmt.order_by(Subject.code)).all())
+
+
+def subjects_by_codes(db: Session, book_id: int, year: int,
+                      codes: Iterable[str]) -> list[Subject]:
+    """按编码窄查年度科目表；用于只需要少量科目的批量解析。"""
+    wanted = sorted({str(code) for code in codes if code})
+    if not wanted:
+        return []
+    return list(db.scalars(
+        select(Subject).where(
+            Subject.book_id == book_id,
+            Subject.year == year,
+            Subject.code.in_(wanted),
+        )
+    ).all())
+
+
+class SubjectYearCache:
+    """批量按编码映射跨年度科目，并复用已加载的科目对象。"""
+
+    def __init__(
+        self,
+        db: Session,
+        book_id: int,
+        subjects: Iterable[Subject] = (),
+    ) -> None:
+        self.db = db
+        self.book_id = book_id
+        self._known = {subject.id: subject for subject in subjects}
+        self._loaded_ids = set(self._known)
+        self._by_year: dict[int, dict[str, Subject]] = {}
+
+    def preload(self, subject_ids: Iterable[int | None]) -> None:
+        wanted = {int(value) for value in subject_ids if value is not None}
+        missing = wanted - self._loaded_ids
+        if missing:
+            rows = self.db.scalars(select(Subject).where(
+                Subject.book_id == self.book_id,
+                Subject.id.in_(missing),
+            )).all()
+            self._known.update({row.id: row for row in rows})
+        self._loaded_ids.update(wanted)
+
+    def remap(
+        self,
+        year: int,
+        subject_ids: Iterable[int],
+    ) -> tuple[dict[int, int], list[str]]:
+        ids = {int(value) for value in subject_ids if value is not None}
+        if not ids:
+            return {}, []
+        self.preload(ids)
+        src = [self._known[value] for value in ids if value in self._known]
+        mapping: dict[int, int] = {subject.id: subject.id for subject in src}
+        need = [subject for subject in src if subject.year != year]
+        if not need:
+            return mapping, []
+        by_code = self._by_year.get(year)
+        if by_code is None:
+            dst = self.db.scalars(select(Subject).where(
+                Subject.book_id == self.book_id,
+                Subject.year == year,
+            )).all()
+            by_code = {subject.code: subject for subject in dst}
+            self._by_year[year] = by_code
+            self._known.update({subject.id: subject for subject in dst})
+            self._loaded_ids.update(subject.id for subject in dst)
+        missing: list[str] = []
+        for subject in need:
+            hit = by_code.get(subject.code)
+            if hit is None:
+                missing.append(f"{subject.code} {subject.name}")
+            else:
+                mapping[subject.id] = hit.id
+        return mapping, missing
+
+    @property
+    def subjects(self) -> dict[int, Subject]:
+        return self._known
 
 
 def subject_by_code(db: Session, book_id: int, year: int, code: str) -> Optional[Subject]:
@@ -160,14 +240,17 @@ def copy_chart(db: Session, book_id: int, from_year: int, to_year: int) -> int:
     by_code = {s.code: s for s in subjects_of(db, book_id, to_year)}
     src_parent_code = {s.id: s.parent_id for s in src}
     src_by_id = {s.id: s for s in src}
-    created: set[str] = set()
     count = 0
 
-    # 按级次从浅到深建：父级先有 id，子级才能指过去。
+    # 按级次从浅到深建：父级先落库，子级插入时就能直接带上目标年度父键。
+    # 不再先把 parent_id 写成空、flush 后再逐条 UPDATE 回填 —— 后者会让每个
+    # 新科目多写一次，也会触发一轮 full_path 级联刷新。
     for level in range(1, max(s.level for s in src) + 1):
         for s in src:
             if s.level != level or s.code in by_code:
                 continue
+            parent_src = src_by_id.get(src_parent_code[s.id])
+            parent = by_code.get(parent_src.code) if parent_src else None
             new = Subject(
                 book_id=book_id,
                 year=to_year,
@@ -175,7 +258,7 @@ def copy_chart(db: Session, book_id: int, from_year: int, to_year: int) -> int:
                 name=s.name,
                 category=s.category,
                 direction=s.direction,
-                parent_id=None,
+                parent_id=parent.id if parent else None,
                 level=s.level,
                 is_leaf=s.is_leaf,
                 carry_forward=s.carry_forward,
@@ -188,22 +271,10 @@ def copy_chart(db: Session, book_id: int, from_year: int, to_year: int) -> int:
             )
             db.add(new)
             by_code[s.code] = new
-            created.add(s.code)
             count += 1
-        db.flush()
-        # 本级建完再连父指针：父级在上一轮已经 flush 过，id 有了。
-        for s in src:
-            if s.level != level or s.code not in created:
-                continue
-            parent_id = src_parent_code[s.id]
-            parent_src = src_by_id.get(parent_id)
-            parent = by_code.get(parent_src.code) if parent_src else None
-            if parent is None:
-                continue
-            by_code[s.code].parent_id = parent.id
-            # is_leaf 是派生字段：目标年度原本的末级科目一旦接上缺失下级，
-            # 就必须同步变成非末级，否则期初/凭证校验会把它当成可记账明细。
-            if parent.is_leaf:
+            # 目标年度原本的末级科目一旦接上缺失下级，就必须同步变成非末级，
+            # 否则期初/凭证校验会把它当成可记账明细（库层延迟约束也会拒绝）。
+            if parent is not None and parent.is_leaf:
                 parent.is_leaf = False
         db.flush()
 
@@ -298,21 +369,20 @@ def attach_openings(db: Session, book_id: int,
     找**不到**的跳过 —— 调用方必须先用 ``opening_code_gaps`` 把非零的挡在
     外面，到这里还出现就意味着有金额要丢。
     """
-    written = 0
+    values: list[dict[str, Any]] = []
     for period_id, code, amount in snapshots:
         subject = by_code.get(code)
         if subject is None:
             continue
-        db.add(PeriodOpening(
-            book_id=book_id,
-            period_id=period_id,
-            subject_id=subject.id,
-            amount=amount,
-        ))
-        written += 1
-    if written:
-        db.flush()
-    return written
+        values.append({
+            "book_id": book_id,
+            "period_id": period_id,
+            "subject_id": subject.id,
+            "amount": amount,
+        })
+    if values:
+        db.execute(insert(PeriodOpening).inline(), values)
+    return len(values)
 
 
 __all__ = [

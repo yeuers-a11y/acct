@@ -200,6 +200,34 @@ def test_删掉根科目的最后一个下级后根恢复末级(client, auth, db
     assert _is_leaf(db, book.id, root) is True, "根节点没有随下级一起恢复末级"
 
 
+def test_重算所有根叶子只查两次(db, book):
+    from sqlalchemy import event
+
+    from app.accounting.subjects import _recompute_root_leaf_flags
+    from app.core.db import engine
+
+    roots = db.scalars(select(Subject.id).where(
+        Subject.book_id == book.id,
+        Subject.year == book.start_year,
+        Subject.parent_id.is_(None),
+    )).all()
+    assert len(roots) > 1
+    db.flush()
+    statements: list[str] = []
+
+    def on_sql(conn, cursor, sql, params, context, executemany):  # noqa: ANN001
+        statements.append(sql)
+
+    event.listen(engine, "before_cursor_execute", on_sql)
+    try:
+        _recompute_root_leaf_flags(db, book.id, book.start_year)
+    finally:
+        event.remove(engine, "before_cursor_execute", on_sql)
+
+    assert len(statements) == 2, statements
+    assert "ANY" in statements[1]
+
+
 # --------------------------------------------------------------------- P3-01
 
 

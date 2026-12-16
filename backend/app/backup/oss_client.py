@@ -49,6 +49,7 @@ logger = logging.getLogger(__name__)
 OSS_CONNECT_TIMEOUT = 10
 OSS_IO_TIMEOUT = 60
 OSS_TIMEOUT = (OSS_CONNECT_TIMEOUT, OSS_IO_TIMEOUT)
+DOWNLOAD_CHUNK = 1024 * 1024
 
 # 「测试连接」是**给人点的按钮**，等一分钟才报错是不能接受的。
 # 它只写一个 17 字节的探针对象再删掉，正常链路是毫秒级。
@@ -407,6 +408,27 @@ def get_bytes(bucket, key: str) -> bytes:
     oss2 = _import_oss2()
     try:
         return bucket.get_object(key).read()
+    except oss2.exceptions.NoSuchKey as exc:
+        raise OssError(f"对象不存在：{key}") from exc
+    except oss2.exceptions.OssError as exc:
+        raise OssError(f"下载失败：{key} → {exc}{_note_for(bucket)}") from exc
+
+
+def download_file(bucket, key: str, path: str) -> None:
+    """按块把对象下载到文件，内存只占一个下载块。"""
+    oss2 = _import_oss2()
+
+    def once() -> None:
+        with open(path, "wb") as handle:
+            result = bucket.get_object(key)
+            while True:
+                chunk = result.read(DOWNLOAD_CHUNK)
+                if not chunk:
+                    break
+                handle.write(chunk)
+
+    try:
+        _retry(once, what=f"下载 {key}")
     except oss2.exceptions.NoSuchKey as exc:
         raise OssError(f"对象不存在：{key}") from exc
     except oss2.exceptions.OssError as exc:

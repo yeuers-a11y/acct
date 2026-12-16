@@ -6,11 +6,13 @@
 from __future__ import annotations
 
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import pytest
 from pydantic import ValidationError
 from sqlalchemy import select
+from sqlalchemy import event
+from sqlalchemy.orm import selectinload
 
 from app.accounting import mcp_proposals as svc
 from app.accounting.vouchers import version_token
@@ -309,6 +311,32 @@ def test_同一期里倒序新增凭证自动按日期排号(db, book, subjects,
         ("记0001", "2026-03-10"), ("记0002", "2026-03-20")]
 
 
+def test_日期倒序提醒一次查回所有受影响期间的凭证(db, periods):
+    from sqlalchemy import event
+
+    first, second = periods[1], periods[12]
+    timeline = [
+        {"action": "create_voucher", "period_id": first.id,
+         "date": date(first.year, first.month, 15), "source_period_id": None},
+        {"action": "create_voucher", "period_id": second.id,
+         "date": date(second.year, second.month, 15), "source_period_id": None},
+    ]
+    voucher_queries: list[str] = []
+    engine = db.get_bind()
+
+    @event.listens_for(engine, "before_cursor_execute")
+    def _capture(conn, cursor, statement, params, context, executemany):  # noqa: ANN001
+        if "FROM voucher" in statement and statement.lstrip().upper().startswith("SELECT"):
+            voucher_queries.append(statement)
+
+    try:
+        assert svc._period_order_warnings(db, timeline) == []
+    finally:
+        event.remove(engine, "before_cursor_execute", _capture)
+
+    assert len(voucher_queries) == 1
+
+
 def test_一年十二个月可以放进同一份提案_超过旧上限(db, book, subjects,
                                               admin_user, auth, client):
     """24 个动作跨过旧的「最多 20 个」——这正是把 68 个链接合并的用法。"""
@@ -342,6 +370,164 @@ def test_一年十二个月可以放进同一份提案_超过旧上限(db, book,
     assert sorted(numbers) == list(range(1, 13))
     for month, nos in numbers.items():
         assert sorted(nos) == ["记0001", "记0002"], f"{month} 月号不对：{nos}"
+
+
+def test_跨期提案冻结批量预取期间和科目(db, book, subjects):
+    from sqlalchemy import event
+
+    operations = [
+        _create_op(subjects, when=f"2026-{month:02d}-{day:02d}")
+        for month in range(1, 13) for day in (5, 15)
+    ]
+    payload = _year_payload(book, subjects, operations=operations)
+    statements: list[str] = []
+    engine = db.get_bind()
+
+    @event.listens_for(engine, "before_cursor_execute")
+    def _capture(conn, cursor, statement, params, context, executemany):  # noqa: ANN001
+        if statement.lstrip().upper().startswith("SELECT"):
+            statements.append(statement)
+
+    try:
+        svc._freeze(db, book_id=book.id, payload=payload)
+    finally:
+        event.remove(engine, "before_cursor_execute", _capture)
+
+    period_queries = [s for s in statements if "FROM period" in s]
+    subject_queries = [s for s in statements if "FROM subject" in s]
+    assert len(period_queries) <= 2, (
+        f"24 个动作跨 12 期，期间查询不应逐动作增长：{len(period_queries)} 条")
+    assert len(subject_queries) == 1, (
+        f"整批科目应只预取一次，实际 {len(subject_queries)} 条")
+
+
+def test_多张凭证提案冻结一次预载凭证和分录(
+        db, book, subjects, make_voucher):
+    from sqlalchemy import event
+
+    operations = []
+    for day in range(1, 7):
+        when = f"2026-01-{day:02d}"
+        voucher = make_voucher(
+            when,
+            dr=[("1001", "10.00", f"原凭证 {day}")],
+            cr=[("1002", "10.00", f"原凭证 {day}")],
+        )
+        operations.append({
+            "action": "update_voucher",
+            "voucher_id": voucher.id,
+            "expected_version": version_token(voucher.updated_at),
+            "voucher_date": when,
+            "entries": [
+                {"subject_id": subjects["1001"].id, "direction": "DEBIT",
+                 "amount": "10.00", "summary": f"修改 {day}"},
+                {"subject_id": subjects["1002"].id, "direction": "CREDIT",
+                 "amount": "10.00", "summary": f"修改 {day}"},
+            ],
+            "remark": "批量修改",
+        })
+    payload = _year_payload(book, subjects, operations=operations)
+    statements: list[str] = []
+    engine = db.get_bind()
+
+    @event.listens_for(engine, "before_cursor_execute")
+    def _capture(conn, cursor, statement, params, context, executemany):  # noqa: ANN001
+        if statement.lstrip().upper().startswith("SELECT"):
+            statements.append(statement)
+
+    try:
+        svc._freeze(db, book_id=book.id, payload=payload)
+    finally:
+        event.remove(engine, "before_cursor_execute", _capture)
+
+    voucher_queries = [s for s in statements if "FROM voucher" in s]
+    assert len(voucher_queries) == 2, (
+        "应只查一次待改凭证，再加一次倒序提醒查询：\n"
+        + "\n".join(voucher_queries))
+
+
+def test_多张凭证修改提案确认一次预锁并批量回载分录与流水(
+        db, book, subjects, admin_user, auth, client, make_voucher):
+    from sqlalchemy import event
+
+    operations = []
+    voucher_ids = []
+    for day in range(1, 9):
+        when = f"2026-01-{day:02d}"
+        voucher = make_voucher(
+            when,
+            dr=[("1001", "10.00", f"原凭证 {day}")],
+            cr=[("1002", "10.00", f"原凭证 {day}")],
+        )
+        voucher_ids.append(voucher.id)
+        operations.append({
+            "action": "update_voucher",
+            "voucher_id": voucher.id,
+            "expected_version": version_token(voucher.updated_at),
+            "voucher_date": when,
+            "entries": [
+                {"subject_id": subjects["1001"].id, "direction": "DEBIT",
+                 "amount": "30.00", "summary": f"批量修改 {day}"},
+                {"subject_id": subjects["1002"].id, "direction": "CREDIT",
+                 "amount": "30.00", "summary": f"批量修改 {day}"},
+            ],
+            "remark": f"批量修改 {day}",
+        })
+    token = _token(db, admin_user)
+    proposal = _proposal(
+        db, _principal(token, admin_user),
+        _year_payload(book, subjects, operations=operations))
+
+    statements: list[str] = []
+    engine = db.get_bind()
+
+    @event.listens_for(engine, "before_cursor_execute")
+    def _capture(conn, cursor, statement, params, context, executemany):  # noqa: ANN001
+        if statement.lstrip().upper().startswith("SELECT"):
+            statements.append(statement)
+
+    try:
+        response = client.post(
+            f"/api/books/{book.id}/mcp-proposals/{proposal['id']}/confirm",
+            json={"preview_digest": proposal["preview_digest"],
+                  "password": "admin123"},
+            headers=auth)
+    finally:
+        event.remove(engine, "before_cursor_execute", _capture)
+
+    assert response.status_code == 200, response.text
+    voucher_queries = [s for s in statements if "FROM voucher" in s]
+    entry_queries = [s for s in statements if "FROM entry" in s]
+    period_queries = [s for s in statements if "FROM period" in s]
+    bank_queries = [s for s in statements if "FROM bank_statement_row" in s]
+    assert len(voucher_queries) == 2, (
+        "八张凭证应只加锁一次、回执前回读一次：\n"
+        + "\n".join(voucher_queries))
+    assert len(entry_queries) == 2, (
+        "旧分录应一次预载、保存后一次回读：\n"
+        + "\n".join(entry_queries))
+    assert len(period_queries) <= 1, (
+        "全部期间应一次加锁，不再逐张按日期重查：\n"
+        + "\n".join(period_queries))
+    assert len(bank_queries) <= 1, (
+        "八张凭证的流水覆盖检查应合并为一次查询：\n"
+        + "\n".join(bank_queries))
+
+    db.expire_all()
+    saved = {
+        voucher.id: voucher
+        for voucher in db.scalars(
+            select(Voucher).options(selectinload(Voucher.entries))
+            .where(Voucher.id.in_(voucher_ids))).all()
+    }
+    assert set(saved) == set(voucher_ids)
+    for voucher_id in voucher_ids:
+        voucher = saved[voucher_id]
+        assert len(voucher.entries) == 2
+        assert sum(entry.amount for entry in voucher.entries
+                   if entry.direction == "DEBIT") == 30
+        assert sum(entry.amount for entry in voucher.entries
+                   if entry.direction == "CREDIT") == 30
 
 
 def test_把非首号凭证移到更早的空月份不会撞号(db, book, subjects, admin_user,
@@ -843,6 +1029,136 @@ def test_list_and_detail_are_owner_scoped_and_no_store(
     assert other.status_code == 404
 
 
+def test_列表摘要多枚来源令牌一次批量核验(db, book, admin_user):
+    """不同来源令牌只各批量取两张表一次，且停用/已删除令牌仍判不可确认。"""
+    tokens = [_token(db, admin_user) for _ in range(8)]
+    disabled = _token(db, admin_user, enabled=False)
+    missing_id = max([t.id for t in tokens] + [disabled.id]) + 10000
+    refs = [(t.id, t.name, True) for t in tokens] + [
+        (disabled.id, disabled.name, False),
+        (missing_id, "已删除的 agent", False),
+    ]
+    expected_ok: dict[str, bool] = {}
+    for token_id, token_name, ok in refs:
+        proposal_id = f"bulk-{uuid.uuid4().hex[:12]}"
+        expected_ok[proposal_id] = ok
+        db.add(McpProposal(
+            id=proposal_id,
+            book_id=book.id,
+            owner_user_id=admin_user.id,
+            source_token_id=token_id,
+            source_token_name=token_name,
+            period_code=PERIOD,
+            idempotency_key=f"key-{uuid.uuid4().hex[:16]}",
+            request_digest="a" * 64,
+            format_version=1,
+            reason="多令牌摘要测试",
+            operations=[],
+            dependencies={},
+            preview_digest="b" * 64,
+            status="PENDING",
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=30),
+        ))
+    db.commit()
+
+    statements: list[str] = []
+    bind = db.get_bind()
+
+    def capture(_conn, _cursor, statement, _params, _context, _executemany):
+        if statement.lstrip().upper().startswith("SELECT"):
+            statements.append(statement)
+
+    event.listen(bind, "before_cursor_execute", capture)
+    try:
+        items = svc.list_my_proposals(
+            _principal(tokens[0], admin_user), limit=50)
+    finally:
+        event.remove(bind, "before_cursor_execute", capture)
+
+    assert len(items) == len(refs)
+    assert all(item["can_confirm"] is expected_ok[item["id"]] for item in items)
+    token_queries = [
+        sql for sql in statements if "from mcp_token" in sql.lower()]
+    assert len(token_queries) == 1, (
+        f"多枚令牌应一次批量核验，实际 {len(token_queries)} 条：\n"
+        + "\n".join(token_queries))
+
+
+def test_Web提案列表批量装配并固定一致读快照(
+        db, book, subjects, admin_user, auth, client):
+    tokens = [_token(db, admin_user) for _ in range(6)]
+    for token in tokens:
+        _proposal(db, _principal(token, admin_user), _payload(book, subjects))
+
+    statements: list[str] = []
+    bind = db.get_bind()
+
+    def capture(_conn, _cursor, statement, _params, _context, _executemany):
+        statements.append(statement)
+
+    event.listen(bind, "before_cursor_execute", capture)
+    try:
+        listed = client.get(
+            f"/api/books/{book.id}/mcp-proposals", headers=auth)
+    finally:
+        event.remove(bind, "before_cursor_execute", capture)
+
+    assert listed.status_code == 200
+    items = listed.json()["items"]
+    assert len(items) == 6
+    assert all(item["operations"] == [] for item in items)
+    assert all(item["operations_truncated"] == 1 for item in items)
+    assert all(item["preview_digest"] for item in items)
+    assert any(
+        "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ" in sql
+        for sql in statements
+    )
+    token_queries = [
+        sql for sql in statements if "from mcp_token" in sql.lower()]
+    link_queries = [
+        sql for sql in statements if "from sys_user_book" in sql.lower()]
+    assert len(token_queries) == 1, token_queries
+    assert len(link_queries) <= 2, link_queries
+
+
+def test_Web与MCP提案只读接口固定一致读快照(
+        db, book, subjects, admin_user, auth, client):
+    token = _token(db, admin_user)
+    proposal = _proposal(
+        db, _principal(token, admin_user), _payload(book, subjects))
+    statements: list[str] = []
+    bind = db.get_bind()
+
+    def capture(_conn, _cursor, statement, _params, _context, _executemany):
+        statements.append(statement)
+
+    event.listen(bind, "before_cursor_execute", capture)
+    try:
+        web = client.get(
+            f"/api/books/{book.id}/mcp-proposals/{proposal['id']}", headers=auth)
+        assert web.status_code == 200
+        web_statements = list(statements)
+        statements.clear()
+        svc.read_proposal(
+            _principal(token, admin_user), proposal["id"])
+        mcp_statements = list(statements)
+        statements.clear()
+        svc.list_my_proposals(_principal(token, admin_user), limit=10)
+        mcp_list_statements = list(statements)
+    finally:
+        event.remove(bind, "before_cursor_execute", capture)
+
+    for label, seen in (
+        ("Web", web_statements),
+        ("MCP 详情", mcp_statements),
+        ("MCP 列表", mcp_list_statements),
+    ):
+        assert any(
+            "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ" in sql
+            for sql in seen
+        ), f"{label}没有固定一致读快照"
+
+
 # --------------------------------------------------------------------- 恢复
 
 
@@ -877,6 +1193,286 @@ def test_确认时提案行必须是刷新后的_否则同一批业务会落两�
         preview_digest=proposal["preview_digest"])
     assert out["status"] == "APPLIED"
     assert _rows(db, Voucher) == [], "第二个请求又落了一遍业务"
+
+
+def test_批量新增提案每期只查一次最大凭证号(db, book, subjects, admin_user):
+    token = _token(db, admin_user)
+    operations = [_create_op(subjects) for _ in range(8)]
+    proposal = _proposal(db, _principal(token, admin_user),
+                         _payload(book, subjects, operations=operations))
+    statements: list[str] = []
+    bind = db.get_bind()
+
+    def capture(_conn, _cursor, statement, _params, _context, _executemany):
+        if statement.lstrip().upper().startswith("SELECT"):
+            statements.append(statement)
+
+    event.listen(bind, "before_cursor_execute", capture)
+    try:
+        out = svc.execute_proposal(
+            db, proposal_id=proposal["id"], book_id=book.id,
+            user=admin_user, preview_digest=proposal["preview_digest"])
+    finally:
+        event.remove(bind, "before_cursor_execute", capture)
+
+    assert out["status"] == "APPLIED"
+    max_queries = [
+        sql for sql in statements
+        if "max(" in sql.lower() and "from voucher" in sql.lower()
+    ]
+    assert len(max_queries) == 1, max_queries
+    assert len(_rows(db, Voucher)) == 8
+
+
+def test_批量新增提案执行时复用科目并一次回读分录(
+        db, book, subjects, admin_user):
+    token = _token(db, admin_user)
+    operations = [
+        _create_op(subjects, when=f"2026-01-{day:02d}")
+        for day in range(1, 9)
+    ]
+    proposal = _proposal(
+        db, _principal(token, admin_user),
+        _payload(book, subjects, operations=operations),
+    )
+    statements: list[str] = []
+    bind = db.get_bind()
+
+    def capture(_conn, _cursor, statement, _params, _context, _executemany):
+        if statement.lstrip().upper().startswith("SELECT"):
+            statements.append(statement)
+
+    event.listen(bind, "before_cursor_execute", capture)
+    try:
+        out = svc.execute_proposal(
+            db, proposal_id=proposal["id"], book_id=book.id,
+            user=admin_user, preview_digest=proposal["preview_digest"])
+    finally:
+        event.remove(bind, "before_cursor_execute", capture)
+
+    assert out["status"] == "APPLIED"
+    subject_queries = [sql for sql in statements if "FROM subject" in sql]
+    entry_queries = [sql for sql in statements if "FROM entry" in sql]
+    assert len(subject_queries) == 1, subject_queries
+    assert len(entry_queries) == 1, entry_queries
+    assert len(_rows(db, Voucher)) == 8
+
+
+def test_同批删除按联合结果检查断号死洞(
+        db, book, subjects, admin_user, make_voucher):
+    from app.accounting.vouchers import post_vouchers
+
+    first = make_voucher("2026-01-02", dr=[("1001", "10.00", "一")],
+                         cr=[("1002", "10.00", "一")])
+    second = make_voucher("2026-01-03", dr=[("1001", "10.00", "二")],
+                          cr=[("1002", "10.00", "二")])
+    third = make_voucher("2026-01-04", dr=[("1001", "10.00", "三")],
+                         cr=[("1002", "10.00", "三")])
+    fourth = make_voucher("2026-01-05", dr=[("1001", "10.00", "四")],
+                          cr=[("1002", "10.00", "四")])
+    post_vouchers(db, book.id, [third.id], admin_user)
+    db.refresh(second)
+    db.refresh(fourth)
+    token = _token(db, admin_user)
+    operations = [
+        {
+            "action": "delete_voucher",
+            "voucher_id": voucher.id,
+            "expected_version": version_token(voucher.updated_at),
+        }
+        for voucher in (second, fourth)
+    ]
+
+    with pytest.raises(McpBadRequest) as exc:
+        _proposal(
+            db, _principal(token, admin_user),
+            svc.ProposalIn(
+                book_id=book.id,
+                period_code=PERIOD,
+                idempotency_key="joint-delete-gap",
+                reason="联合删除形成无法整理的断号",
+                operations=operations,
+            ),
+        )
+
+    assert "号段会断" in str(exc.value)
+    db.expire_all()
+    assert db.get(Voucher, first.id) is not None
+    assert db.get(Voucher, second.id) is not None
+    assert db.get(Voucher, third.id) is not None
+    assert db.get(Voucher, fourth.id) is not None
+
+
+def test_多张删除提案一次读取关联占用和断号(
+        db, book, subjects, admin_user, make_voucher):
+    vouchers = [
+        make_voucher(
+            f"2026-01-{day:02d}",
+            dr=[("1001", "10.00", f"删{day}")],
+            cr=[("1002", "10.00", f"删{day}")],
+        )
+        for day in range(2, 8)
+    ]
+    operations = [
+        {
+            "action": "delete_voucher",
+            "voucher_id": voucher.id,
+            "expected_version": version_token(voucher.updated_at),
+        }
+        for voucher in vouchers
+    ]
+    payload = _payload(book, subjects, operations=operations)
+    statements: list[str] = []
+    bind = db.get_bind()
+
+    def capture(_conn, _cursor, statement, _params, _context, _executemany):
+        if statement.lstrip().upper().startswith("SELECT"):
+            statements.append(statement)
+
+    event.listen(bind, "before_cursor_execute", capture)
+    try:
+        svc._freeze(db, book_id=book.id, payload=payload)
+    finally:
+        event.remove(bind, "before_cursor_execute", capture)
+
+    invoice_queries = [
+        sql for sql in statements if "FROM invoice_record" in sql]
+    bank_queries = [
+        sql for sql in statements if "FROM bank_statement_row" in sql]
+    gap_queries = [
+        sql for sql in statements
+        if sql.lstrip().startswith(
+            "SELECT voucher.id, voucher.voucher_no, voucher.voucher_date, voucher.status")
+    ]
+    assert len(invoice_queries) == 1, invoice_queries
+    assert len(bank_queries) == 1, bank_queries
+    assert len(gap_queries) == 1, gap_queries
+
+
+def test_删除提案跨期间断号检查一次预载全部期间(
+        db, book, monkeypatch):
+    periods = db.scalars(select(Period).where(
+        Period.book_id == book.id).order_by(Period.id).limit(3)).all()
+    assert len(periods) == 3
+    monkeypatch.setattr(
+        svc, "preview_delete_vouchers",
+        lambda *_args, **_kwargs: {
+            "vouchers": [],
+            "gap_impact": [
+                {"period_id": period.id, "gap": index}
+                for index, period in enumerate(periods, 1)
+            ],
+        },
+    )
+    monkeypatch.setattr(
+        svc.svc_organize, "delete_blocked_reason_for_impact",
+        lambda _period, _impact: "",
+    )
+    statements: list[str] = []
+    bind = db.get_bind()
+
+    def capture(_conn, _cursor, statement, _params, _context, _executemany):
+        if statement.lstrip().upper().startswith("SELECT"):
+            statements.append(statement)
+
+    event.listen(bind, "before_cursor_execute", capture)
+    try:
+        items, gap_reasons = svc._delete_previews(db, book.id, [1, 2, 3])
+    finally:
+        event.remove(bind, "before_cursor_execute", capture)
+
+    period_reads = [
+        sql for sql in statements
+        if "FROM period" in sql and "period.id IN" in sql
+    ]
+    assert items == {} and gap_reasons == {}
+    assert len(period_reads) == 1, period_reads
+
+
+def test_多张删除提案确认时一次释放关联并删除(
+        db, book, subjects, admin_user, make_voucher):
+    vouchers = [
+        make_voucher(
+            f"2026-01-{day:02d}",
+            dr=[("1001", "10.00", f"删{day}")],
+            cr=[("1002", "10.00", f"删{day}")],
+        )
+        for day in range(2, 8)
+    ]
+    token = _token(db, admin_user)
+    proposal = _proposal(
+        db, _principal(token, admin_user),
+        _payload(book, subjects, operations=[
+            {
+                "action": "delete_voucher",
+                "voucher_id": voucher.id,
+                "expected_version": version_token(voucher.updated_at),
+            }
+            for voucher in vouchers
+        ]),
+    )
+    statements: list[str] = []
+    bind = db.get_bind()
+
+    def capture(_conn, _cursor, statement, _params, _context, _executemany):
+        if statement.lstrip().upper().startswith("SELECT"):
+            statements.append(statement)
+
+    event.listen(bind, "before_cursor_execute", capture)
+    try:
+        out = svc.execute_proposal(
+            db, proposal_id=proposal["id"], book_id=book.id,
+            user=admin_user, preview_digest=proposal["preview_digest"])
+    finally:
+        event.remove(bind, "before_cursor_execute", capture)
+
+    assert out["status"] == "APPLIED"
+    assert _rows(db, Voucher) == []
+    invoice_queries = [
+        sql for sql in statements if "FROM invoice_record" in sql]
+    assert len(invoice_queries) == 3, invoice_queries
+
+
+def test_删除提案确认时复核版本令牌(
+        db, book, subjects, admin_user, make_voucher):
+    from app.accounting.vouchers import update_voucher
+
+    voucher = make_voucher(
+        "2026-01-02",
+        dr=[("1001", "10.00", "旧借")],
+        cr=[("1002", "10.00", "旧贷")],
+    )
+    token = _token(db, admin_user)
+    proposal = _proposal(
+        db, _principal(token, admin_user),
+        _payload(book, subjects, operations=[{
+            "action": "delete_voucher",
+            "voucher_id": voucher.id,
+            "expected_version": version_token(voucher.updated_at),
+        }]),
+    )
+    update_voucher(
+        db, voucher, admin_user,
+        {
+            "voucher_date": date(2026, 1, 2),
+            "entries": [
+                {"subject_id": subjects["1001"].id, "direction": "DEBIT",
+                 "amount": "10.00", "summary": "旧借"},
+                {"subject_id": subjects["1002"].id, "direction": "CREDIT",
+                 "amount": "10.00", "summary": "旧贷"},
+            ],
+            "remark": voucher.remark or "",
+        },
+        expected_version=version_token(voucher.updated_at),
+    )
+
+    with pytest.raises(svc.ProposalStale):
+        svc.execute_proposal(
+            db, proposal_id=proposal["id"], book_id=book.id,
+            user=admin_user, preview_digest=proposal["preview_digest"])
+
+    db.expire_all()
+    assert db.get(Voucher, voucher.id) is not None
 
 
 def test_驳回时提案行必须是刷新后的_不能把已执行的改回已驳回(

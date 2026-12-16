@@ -43,6 +43,7 @@ import io
 import zipfile
 
 from app.core.config import settings
+from app.core.durable_files import sync_file
 
 
 class UploadTooLarge(ValueError):
@@ -149,6 +150,7 @@ def save_upload_to_temp(fileobj, directory, *, limit: int, label: str = "文件"
                     raise UploadTooLarge(
                         f"{label} 超过上限 {human_bytes(limit)}，{hint}")
                 handle.write(chunk)
+            sync_file(handle)
     except Exception:
         try:
             os.unlink(temp_name)

@@ -42,6 +42,7 @@ class VoucherIdempotency(Base):
     __table_args__ = (
         # 同一账套内一把键只能占一行 —— 这条唯一约束就是去重的全部机制。
         Index("uq_voucher_idempotency_book_key", "book_id", "idem_key", unique=True),
+        Index("ix_voucher_idempotency_voucher_id", "voucher_id"),
         # 清理用：占位行只活到凭证被删为止，按 created_at 兜底清残留。
         Index("ix_voucher_idempotency_created_at", "created_at"),
     )

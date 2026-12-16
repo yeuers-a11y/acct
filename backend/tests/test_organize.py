@@ -4,7 +4,7 @@
 财务改号直接影响已经打印出去的纸质凭证，必须能先看清楚再点确认。
 """
 import pytest
-from sqlalchemy import select
+from sqlalchemy import event, select
 
 from app.accounting.organize import (
     PAYMENT,
@@ -850,3 +850,86 @@ def test_整理commit_False由调用方回滚(db, book, periods, subjects, admin
 
     db.rollback()
     assert db.get(Voucher, b.id).voucher_no == "记0003"
+
+
+def test_整理方案一次装载同时用于体检和排序(db, book, make_voucher):
+    first = make_voucher("2026-01-05", dr=[("1001", 10, "整理")],
+                         cr=[("5001", 10, "整理")])
+    make_voucher("2026-01-06", dr=[("1001", 20, "整理")],
+                 cr=[("5001", 20, "整理")])
+    statements: list[str] = []
+    bind = db.get_bind()
+
+    @event.listens_for(bind, "before_cursor_execute")
+    def _capture(conn, cursor, statement, params, context, executemany):  # noqa: ANN001
+        if statement.lstrip().upper().startswith("SELECT"):
+            statements.append(statement)
+
+    try:
+        plans = plan_organize(
+            db, book_id=book.id, period_id=first.period_id, strategy="RENUM")
+    finally:
+        event.remove(bind, "before_cursor_execute", _capture)
+
+    voucher_queries = [sql for sql in statements if "FROM voucher" in sql]
+    subject_queries = [sql for sql in statements if "FROM subject" in sql]
+    assert len(voucher_queries) == 1, voucher_queries
+    assert subject_queries == []
+    assert len(plans) == 1 and len(plans[0].changes) == 2
+
+
+def test_整账套整理一次装载全部期间的凭证与分录(
+        db, book, periods, make_voucher):
+    make_voucher("2026-01-05", dr=[("1001", 10, "整理")],
+                 cr=[("5001", 10, "整理")])
+    make_voucher("2026-02-06", dr=[("1001", 20, "整理")],
+                 cr=[("5001", 20, "整理")])
+    statements: list[str] = []
+    bind = db.get_bind()
+
+    @event.listens_for(bind, "before_cursor_execute")
+    def _capture(conn, cursor, statement, params, context, executemany):  # noqa: ANN001
+        if statement.lstrip().upper().startswith("SELECT"):
+            statements.append(statement)
+
+    try:
+        plans = plan_organize(
+            db, book_id=book.id, strategy="RENUM")
+    finally:
+        event.remove(bind, "before_cursor_execute", _capture)
+
+    voucher_queries = [sql for sql in statements if "FROM voucher" in sql]
+    entry_queries = [sql for sql in statements if "FROM entry" in sql]
+    assert len(voucher_queries) == 1, voucher_queries
+    assert len(entry_queries) == 1, entry_queries
+    assert len(plans) == 12
+
+
+def test_两阶段改号一次装载全部凭证(db, book, periods, subjects, admin_user):
+    from app.accounting.organize import _renumber
+
+    for day, no in ((5, "记0001"), (7, "记0003"), (9, "记0007")):
+        _mk(db, book, admin_user, subjects,
+            f"2026-01-{day:02d}", no=no)
+    plan = plan_organize(
+        db, book_id=book.id, period_id=periods[1].id, strategy="RENUM")[0]
+    db.expire_all()
+    statements: list[str] = []
+    bind = db.get_bind()
+
+    @event.listens_for(bind, "before_cursor_execute")
+    def _capture(conn, cursor, statement, params, context, executemany):  # noqa: ANN001
+        if statement.lstrip().upper().startswith("SELECT"):
+            statements.append(statement)
+
+    try:
+        _renumber(db, plan)
+        db.flush()
+    finally:
+        event.remove(bind, "before_cursor_execute", _capture)
+
+    voucher_queries = [sql for sql in statements if "FROM voucher" in sql]
+    assert len(voucher_queries) == 1, voucher_queries
+    assert {no for _voucher_id, no in _nos(db, book)} == {
+        "记0001", "记0002", "记0003",
+    }

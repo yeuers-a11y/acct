@@ -23,13 +23,13 @@ from __future__ import annotations
 
 from datetime import date, timedelta
 from decimal import Decimal
-from typing import Any, Iterable, Optional
+from typing import Any, Iterable, NamedTuple, Optional
 
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import Integer, and_, column, func, or_, select, update, values
 from sqlalchemy.orm import Session
 
 from app.bankstatement import allocate
-from app.bankstatement.caliber import BANK_ACCOUNT_PREFIXES, account_subject_code
+from app.bankstatement.caliber import BANK_ACCOUNT_PREFIXES
 from app.models import BankStatement, BankStatementRow, Entry, Period, Subject, Voucher
 from app.models.bankstatement import (
     DIRECTION_IN,
@@ -82,35 +82,118 @@ def candidates_for(db: Session, book_id: int, amount: Decimal,
     """
     if direction not in (DIRECTION_IN, DIRECTION_OUT):
         return []
+    return candidates_for_many(
+        db, book_id, [(amount, direction)]).get((direction, amount), [])
+
+
+class _CandidateRow(NamedTuple):
+    direction: str
+    amount: Decimal
+    row_id: int
+    seq: int
+    tx_date: date | None
+    summary: str
+    counterparty_name: str
+    statement_id: int
+    filename: str
+    account_subject_id: int
+    snapshot_account_subject_code: str
+    account_name: str
+    account_no: str
+    bank_name: str
+    subject_code: str | None
+
+
+def _candidate_item(row: _CandidateRow) -> dict[str, Any]:
+    return {
+        "row_id": row.row_id,
+        "seq": row.seq,
+        "tx_date": row.tx_date.isoformat() if row.tx_date else "",
+        "summary": row.summary,
+        "counterparty_name": row.counterparty_name,
+        "statement_id": row.statement_id,
+        "filename": row.filename,
+        "account_subject_id": row.account_subject_id,
+        # **活科目优先，快照兜底**（理由见 caliber.account_subject_code）。
+        "account_subject_code": (
+            row.subject_code
+            if row.subject_code is not None
+            else row.snapshot_account_subject_code
+        ),
+        "account_name": row.account_name or row.account_no,
+        "bank_name": row.bank_name,
+    }
+
+
+def candidates_for_many(
+    db: Session,
+    book_id: int,
+    requests: Iterable[tuple[Decimal, str]],
+) -> dict[tuple[str, Decimal], list[dict[str, Any]]]:
+    """一次取多组「金额 + 方向」的候选流水，按请求分组返回。
+
+    发票预览里每张票都要找结算账户，逐张查询会让一次批量预览产生与发票数
+    相同的数据库往返。这里把整批发票的金额合并成一次查询，返回的键是
+    ``(direction, amount)``，每组内的行仍按 ``(tx_date, id)`` 排序 ——
+    与 :func:`candidates_for`、:func:`pick` 的先到先得口径一致。
+    """
+    amounts_by_direction: dict[str, set[Decimal]] = {}
+    for amount, direction in requests:
+        if amount is None or direction not in (DIRECTION_IN, DIRECTION_OUT):
+            continue
+        amounts_by_direction.setdefault(direction, set()).add(amount)
+    if not amounts_by_direction:
+        return {}
+
+    clauses = [
+        and_(
+            BankStatementRow.direction == direction,
+            BankStatementRow.amount.in_(sorted(amounts)),
+        )
+        for direction, amounts in amounts_by_direction.items()
+    ]
     rows = db.execute(
-        select(BankStatementRow, BankStatement, Subject)
+        select(
+            BankStatementRow.direction,
+            BankStatementRow.amount,
+            BankStatementRow.id,
+            BankStatementRow.seq,
+            BankStatementRow.tx_date,
+            BankStatementRow.summary,
+            BankStatementRow.counterparty_name,
+            BankStatement.id,
+            BankStatement.filename,
+            BankStatement.account_subject_id,
+            BankStatement.account_subject_code,
+            BankStatement.account_name,
+            BankStatement.account_no,
+            BankStatement.bank_name,
+            Subject.code,
+        )
         .join(BankStatement, BankStatement.id == BankStatementRow.statement_id)
         # **左连接**：那一年的科目行没了也要把候选列出来 ——
         # 那时「这份流水属于哪个账户」只剩快照里那一份线索。
         .outerjoin(Subject, Subject.id == BankStatement.account_subject_id)
         .where(
             BankStatementRow.book_id == book_id,
-            BankStatementRow.direction == direction,
-            BankStatementRow.amount == amount,
             BankStatementRow.status == STATUS_OPEN,
             BankStatementRow.matched_invoice_record_id.is_(None),
+            or_(*clauses),
         )
         .order_by(BankStatementRow.tx_date, BankStatementRow.id)
     ).all()
-    return [{
-        "row_id": row.id,
-        "seq": row.seq,
-        "tx_date": row.tx_date.isoformat() if row.tx_date else "",
-        "summary": row.summary,
-        "counterparty_name": row.counterparty_name,
-        "statement_id": statement.id,
-        "filename": statement.filename,
-        "account_subject_id": statement.account_subject_id,
-        # **活科目优先，快照兜底**（理由见 caliber.account_subject_code）。
-        "account_subject_code": account_subject_code(subject, statement),
-        "account_name": statement.account_name or statement.account_no,
-        "bank_name": statement.bank_name,
-    } for row, statement, subject in rows]
+
+    grouped: dict[tuple[str, Decimal], list[dict[str, Any]]] = {
+        (direction, amount): []
+        for direction, amounts in amounts_by_direction.items()
+        for amount in amounts
+    }
+    for values in rows:
+        row = _CandidateRow(*values)
+        bucket = grouped.get((row.direction, row.amount))
+        if bucket is not None:
+            bucket.append(_candidate_item(row))
+    return grouped
 
 
 def pick(candidates: Iterable[dict[str, Any]]) -> tuple[Optional[dict[str, Any]], str]:
@@ -173,6 +256,61 @@ def claim(db: Session, row_id: int, record_id: int) -> bool:
         .values(matched_invoice_record_id=int(record_id), updated_at=func.clock_timestamp())
     )
     return result.rowcount == 1
+
+
+CLAIM_BATCH_SIZE = 500
+
+
+def claim_many(
+    db: Session,
+    assignments: Iterable[tuple[int, int]],
+) -> set[int]:
+    """批量认领仍开放且未被占用的流水，返回实际认领成功的行 id。
+
+    条件与单条 :func:`claim` 完全相同，但一批只发一条
+    ``UPDATE ... FROM (VALUES ...) RETURNING id``。发票预览里每张命中的发票
+    原先各发一条 UPDATE，一次几百张就是几百次往返；这里按 500 行分块，
+    同时保留数据库层的条件判断，不能把预取后刚被别人占用或入账的行抢回来。
+
+    同一行在同一次调用里不能分给两张发票。调用方按页序先到先得，已经
+    过滤过；这里仍显式拒绝冲突，避免调用方遗漏时静默覆盖归属。
+    """
+    by_row: dict[int, int] = {}
+    for raw_row_id, raw_record_id in assignments:
+        row_id = int(raw_row_id)
+        record_id = int(raw_record_id)
+        if row_id <= 0 or record_id <= 0:
+            raise ValueError("认领流水需要有效的流水 id 与发票记录 id")
+        previous = by_row.get(row_id)
+        if previous is not None and previous != record_id:
+            raise ValueError(f"流水 {row_id} 不能同时认领给两张发票")
+        by_row[row_id] = record_id
+
+    claimed: set[int] = set()
+    pairs = list(by_row.items())
+    for start in range(0, len(pairs), CLAIM_BATCH_SIZE):
+        chunk = pairs[start:start + CLAIM_BATCH_SIZE]
+        pending = values(
+            column("row_id", Integer),
+            column("record_id", Integer),
+            name="claims",
+        ).data(chunk)
+        result = db.execute(
+            update(BankStatementRow)
+            .where(
+                BankStatementRow.id == pending.c.row_id,
+                BankStatementRow.status == STATUS_OPEN,
+                BankStatementRow.matched_invoice_record_id.is_(None),
+            )
+            .values(
+                matched_invoice_record_id=pending.c.record_id,
+                updated_at=func.clock_timestamp(),
+            )
+            .returning(BankStatementRow.id)
+            .execution_options(synchronize_session=False)
+        )
+        claimed.update(int(row_id) for (row_id,) in result)
+    return claimed
 
 
 # ----------------------------------------------------------------------

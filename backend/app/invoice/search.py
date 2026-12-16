@@ -14,8 +14,9 @@
 """
 from __future__ import annotations
 
+from datetime import date
 from decimal import Decimal
-from typing import Any
+from typing import Any, NamedTuple
 
 from sqlalchemy import Numeric, case, cast, column, func, or_, select
 from sqlalchemy.dialects.postgresql import JSONB
@@ -23,6 +24,18 @@ from sqlalchemy.orm import Session
 
 from app.invoice.service import counterparty, subjects_by_id
 from app.models import InvoiceBatch, InvoiceRecord, Voucher
+
+
+class _SearchRecord(NamedTuple):
+    id: int
+    batch_id: int
+    page_index: int
+    invoice_no: str | None
+    issue_date: date | None
+    invoice_type: str
+    status: str
+    voucher_id: int | None
+    payload: dict[str, Any]
 
 
 def _like(text: str) -> str:
@@ -98,8 +111,8 @@ def _obj(value: Any) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
-def _serialize(record: InvoiceRecord, subjects: dict[int, Any],
-               voucher_no: str, batch: InvoiceBatch | None) -> dict[str, Any]:
+def _serialize(record: _SearchRecord | InvoiceRecord, subjects: dict[int, Any],
+               voucher_no: str, batch_filename: str) -> dict[str, Any]:
     """一条检索结果。**只带检索页要显示的东西**。
 
     不复用 ``service.serialize_record``：那个是批次预览用的，一条里带着整份
@@ -127,7 +140,7 @@ def _serialize(record: InvoiceRecord, subjects: dict[int, Any],
     return {
         "id": record.id,
         "batch_id": record.batch_id,
-        "batch_filename": batch.filename if batch else "",
+        "batch_filename": batch_filename,
         "page_index": record.page_index,
         "page_span": int(payload.get("page_span") or 1),
         "invoice_no": record.invoice_no or _text(meta.get("invoice_no")),
@@ -160,7 +173,20 @@ def search_records(
     **只查本账套**（``book_id``）—— 检索页是账套内的一张表，不该看见别家账套
     的票。凭证号那一条也是（子查询里带着 ``book_id``）。
     """
-    stmt = select(InvoiceRecord).where(InvoiceRecord.book_id == book_id)
+    stmt = select(
+        InvoiceRecord.id,
+        InvoiceRecord.batch_id,
+        InvoiceRecord.page_index,
+        InvoiceRecord.invoice_no,
+        InvoiceRecord.issue_date,
+        InvoiceRecord.invoice_type,
+        InvoiceRecord.status,
+        InvoiceRecord.voucher_id,
+        InvoiceRecord.payload["meta"],
+        InvoiceRecord.payload["lines"],
+        InvoiceRecord.payload["resolution"]["line_resolution"],
+        InvoiceRecord.payload["page_span"],
+    ).where(InvoiceRecord.book_id == book_id)
 
     if invoice_no:
         stmt = stmt.where(InvoiceRecord.invoice_no.ilike(_like(invoice_no)))
@@ -184,27 +210,78 @@ def search_records(
             _amount_eq(InvoiceRecord.payload["resolution"]["total"].astext, amount),
         ))
 
-    total = db.scalar(select(func.count()).select_from(stmt.subquery())) or 0
-    rows = db.scalars(
-        stmt.order_by(
+    rows = db.execute(
+        stmt.add_columns(func.count().over().label("_total"))
+        .order_by(
             InvoiceRecord.issue_date.desc().nullslast(),
             InvoiceRecord.id.desc(),
         )
         .offset((page - 1) * page_size)
         .limit(page_size)
     ).all()
+    if rows:
+        total = int(rows[0][-1] or 0)
+    else:
+        count_stmt = stmt.with_only_columns(
+            InvoiceRecord.id, maintain_column_froms=True
+        )
+        total = db.scalar(
+            select(func.count()).select_from(count_stmt.subquery())
+        ) or 0
+
+    records: list[_SearchRecord] = []
+    for (
+        record_id,
+        batch_id,
+        page_index,
+        invoice_no,
+        issue_date,
+        invoice_type,
+        status,
+        voucher_id,
+        raw_meta,
+        raw_lines,
+        raw_line_resolution,
+        raw_page_span,
+        _total,
+    ) in rows:
+        meta = raw_meta if isinstance(raw_meta, dict) else {}
+        lines = raw_lines if isinstance(raw_lines, list) else []
+        line_resolution = (
+            raw_line_resolution if isinstance(raw_line_resolution, list) else []
+        )
+        records.append(_SearchRecord(
+            id=record_id,
+            batch_id=batch_id,
+            page_index=page_index,
+            invoice_no=invoice_no,
+            issue_date=issue_date,
+            invoice_type=invoice_type,
+            status=status,
+            voucher_id=voucher_id,
+            payload={
+                "meta": meta,
+                "lines": lines,
+                "resolution": {"line_resolution": line_resolution},
+                "page_span": raw_page_span,
+            },
+        ))
 
     # 凭证号与批次名一次取好：逐条查就是每页几百次数据库往返
     # （与 vouchers 那边「科目一次取好」同一个道理）。
     vouchers: dict[int, str] = {}
-    voucher_ids = {row.voucher_id for row in rows if row.voucher_id}
+    voucher_ids = {row.voucher_id for row in records if row.voucher_id}
     if voucher_ids:
-        vouchers = {row.id: row.voucher_no for row in db.scalars(
-            select(Voucher).where(Voucher.id.in_(voucher_ids))).all()}
-    batch_ids = {row.batch_id for row in rows}
-    batches = {row.id: row for row in db.scalars(
-        select(InvoiceBatch).where(InvoiceBatch.id.in_(batch_ids))).all()}
-    subjects = subjects_by_id(db, book_id, rows)
+        vouchers = dict(db.execute(
+            select(Voucher.id, Voucher.voucher_no)
+            .where(Voucher.id.in_(voucher_ids))
+        ).all())
+    batch_ids = {row.batch_id for row in records}
+    batch_names = dict(db.execute(
+        select(InvoiceBatch.id, InvoiceBatch.filename)
+        .where(InvoiceBatch.id.in_(batch_ids))
+    ).all())
+    subjects = subjects_by_id(db, book_id, records)
 
     return {
         "total": total,
@@ -212,7 +289,7 @@ def search_records(
         "page_size": page_size,
         "items": [
             _serialize(row, subjects, vouchers.get(row.voucher_id, ""),
-                       batches.get(row.batch_id))
-            for row in rows
+                       batch_names.get(row.batch_id, ""))
+            for row in records
         ],
     }

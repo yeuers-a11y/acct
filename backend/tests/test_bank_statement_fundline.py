@@ -327,6 +327,136 @@ def test_资金线issues按账户返回(db, book):
     assert result["broken_total"] >= 1
 
 
+def test_资金线全量异常同一对账单只进入所属账户一次(db, book, monkeypatch):
+    """同一份对账单同时命中科目 id 与编码时，分组不得重复纳入。"""
+    account = _account(db, book)
+    statement = _statement(db, book, account, "断点.xlsx",
+                           date(2026, 7, 1), date(2026, 7, 31), [
+                               {"date": date(2026, 7, 1), "direction": "IN",
+                                "amount": "100", "balance": "1100"},
+                               {"date": date(2026, 7, 2), "direction": "OUT",
+                                "amount": "50", "balance": "900"},
+                           ], opening=Decimal("1000"), closing=Decimal("900"))
+    seen: list[tuple[str, list[int]]] = []
+    original = fundline._line_from_sources
+
+    def spy(subject, sources, statements, from_date=None, to_date=None):
+        seen.append((subject.code, [int(row.id) for row in statements]))
+        return original(subject, sources, statements, from_date, to_date)
+
+    monkeypatch.setattr(fundline, "_line_from_sources", spy)
+    fundline.all_issues(db, book.id)
+
+    assert [ids for code, ids in seen if code == account.code] == [[statement.id]]
+
+
+def test_资金线全量异常查询数不随账户数增长(db, book):
+    """all_issues 对每个账户各查一遍别名/对账单/流水会退化成 N+1。"""
+    from sqlalchemy import event
+
+    from app.core.db import engine
+
+    parent = db.scalar(select(Subject).where(
+        Subject.book_id == book.id, Subject.year == book.start_year,
+        Subject.code == "1002"))
+
+    def add_account(code: str, name: str) -> Subject:
+        parent.is_leaf = False
+        account = Subject(
+            book_id=book.id, year=book.start_year, code=code, name=name,
+            parent_id=parent.id, level=parent.level + 1, category="ASSET",
+            direction="DEBIT", is_leaf=True, carry_forward=False, sort_no=1,
+            active=True,
+        )
+        db.add(account)
+        db.commit()
+        db.refresh(account)
+        return account
+
+    def add_gap_statement(account: Subject, filename: str, account_no: str) -> None:
+        _statement(db, book, account, filename,
+                   date(2026, 7, 1), date(2026, 7, 31), [
+                       {"date": date(2026, 7, 1), "direction": "IN",
+                        "amount": "100", "balance": "1100"},
+                       {"date": date(2026, 7, 2), "direction": "OUT",
+                        "amount": "50", "balance": "900"},
+                   ], opening=Decimal("1000"), closing=Decimal("900"),
+                   account_no=account_no)
+
+    def capture(fn):
+        statements: list[str] = []
+
+        def on_sql(conn, cursor, statement, params, context, executemany):  # noqa: ANN001
+            statements.append(statement)
+
+        event.listen(engine, "before_cursor_execute", on_sql)
+        try:
+            return fn(), statements
+        finally:
+            event.remove(engine, "before_cursor_execute", on_sql)
+
+    first = add_account("100201", "一号户")
+    add_gap_statement(first, "A.xlsx", "A")
+    second = add_account("100202", "二号户")
+    add_gap_statement(second, "B.xlsx", "B")
+
+    db.expire_all()
+    two_result, two_sql = capture(lambda: fundline.all_issues(db, book.id))
+    assert {item["account_code"] for item in two_result["accounts"]} == {
+        "100201", "100202"}
+
+    third = add_account("100203", "三号户")
+    add_gap_statement(third, "C.xlsx", "C")
+
+    db.expire_all()
+    three_result, three_sql = capture(lambda: fundline.all_issues(db, book.id))
+    assert {item["account_code"] for item in three_result["accounts"]} == {
+        "100201", "100202", "100203"}
+    assert len(three_sql) == len(two_sql), (two_sql, three_sql)
+
+
+def test_资金线流水只投影必要列(db, book):
+    from sqlalchemy import event
+
+    from app.core.db import engine
+
+    account = _account(db, book)
+    _statement(db, book, account, "7月.xlsx", date(2026, 7, 1), date(2026, 7, 31), [
+        {
+            "date": date(2026, 7, 1),
+            "direction": "IN",
+            "amount": "100",
+            "balance": "1100",
+            "summary": "投影探针",
+            "extra": {
+                "extra": "SERIAL20260701001",
+                "不应读取": "完整流水扩展",
+            },
+        },
+    ], opening=Decimal("1000"), closing=Decimal("1100"))
+    db.expire_all()
+    statements: list[str] = []
+
+    def on_sql(conn, cursor, sql, params, context, executemany):  # noqa: ANN001
+        statements.append(sql)
+
+    event.listen(engine, "before_cursor_execute", on_sql)
+    try:
+        line = _line(db, book, account)
+    finally:
+        event.remove(engine, "before_cursor_execute", on_sql)
+
+    assert line["summary"]["transaction_count"] == 1
+    assert line["transactions"][0]["summary"] == "投影探针"
+    row_scan = next(
+        sql for sql in statements if "FROM bank_statement_row" in sql
+    )
+    assert "bank_statement_row.problems" not in row_scan
+    assert "bank_statement_row.plan_status" not in row_scan
+    assert "bank_statement_row.review_voucher_id" not in row_scan
+    assert "AS extra_serial" in row_scan
+
+
 def test_资金线Excel只含流水且保持文本公式为字符串(db, book, make_voucher, subjects):
     account = _account(db, book)
     _statement(db, book, account, "7月.xlsx", date(2026, 7, 1), date(2026, 7, 31), [

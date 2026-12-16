@@ -45,6 +45,7 @@ from sqlalchemy.orm import Session
 
 from app.accounting.audit_helper import log
 from app.accounting.subject_code_locks import lock_subject_code_configuration
+from app.accounting.util import constraint_name
 from app.core.deps import normalize_role
 from app.models import (Book, ReportCell, ReportCol, ReportRow, ReportTemplate,
                         SysUser, UserBook)
@@ -546,7 +547,9 @@ def fork_template(ctx: ReportCtx, template_id: int) -> dict:
             # commit 兜住了，MCP 那条路是「复制完立刻改这一份」，中间没有 commit，
             # 于是改行会回一句「行不存在」。
             ctx.db.flush()
-    except IntegrityError:
+    except IntegrityError as exc:
+        if constraint_name(exc) != "uq_report_template_book_code":
+            raise
         existing = ctx.db.scalar(select(ReportTemplate).where(
             ReportTemplate.book_id == ctx.book.id,
             ReportTemplate.code == src.code))

@@ -44,9 +44,50 @@ _UNVERIFIABLE_KINDS = {
 }
 
 
+@dataclass(frozen=True)
+class _FundRow:
+    id: int
+    statement_id: int
+    seq: int
+    tx_date: Optional[date]
+    tx_time: str
+    direction: str
+    amount: Optional[Decimal]
+    balance: Optional[Decimal]
+    summary: str
+    purpose: str
+    counterparty_name: str
+    counterparty_account: str
+    status: str
+    matched_voucher_id: Optional[int]
+    extra_serial: Any
+
+    @property
+    def extra(self) -> dict[str, Any]:
+        return {"extra": self.extra_serial} if self.extra_serial is not None else {}
+
+
+_FUND_ROW_COLUMNS = (
+    BankStatementRow.id,
+    BankStatementRow.statement_id,
+    BankStatementRow.seq,
+    BankStatementRow.tx_date,
+    BankStatementRow.tx_time,
+    BankStatementRow.direction,
+    BankStatementRow.amount,
+    BankStatementRow.balance,
+    BankStatementRow.summary,
+    BankStatementRow.purpose,
+    BankStatementRow.counterparty_name,
+    BankStatementRow.counterparty_account,
+    BankStatementRow.status,
+    BankStatementRow.matched_voucher_id,
+)
+
+
 @dataclass
 class _Source:
-    row: BankStatementRow
+    row: _FundRow
     statement: BankStatement
 
 
@@ -99,7 +140,7 @@ def _before_balance(txn: _Txn) -> Optional[Decimal]:
     return txn.balance - change
 
 
-def _serial_of(row: BankStatementRow) -> str:
+def _serial_of(row: BankStatementRow | _FundRow) -> str:
     """可当作流水号的附加编号。
 
     ``EXTRA`` 是一个笼统的保底列，里面也可能是对方开户行或币种。只收
@@ -275,7 +316,10 @@ def _load_scope(db: Session, book_id: int, subject: Subject,
         return [], []
     stmt_by_id = {s.id: s for s in statements}
     stmt = (
-        select(BankStatementRow)
+        select(
+            *_FUND_ROW_COLUMNS,
+            BankStatementRow.extra["extra"].astext.label("extra_serial"),
+        )
         .where(
             BankStatementRow.book_id == book_id,
             BankStatementRow.statement_id == any_(list(stmt_by_id.keys())),
@@ -285,7 +329,7 @@ def _load_scope(db: Session, book_id: int, subject: Subject,
         stmt = stmt.where(BankStatementRow.tx_date >= from_date)
     if to_date is not None:
         stmt = stmt.where(BankStatementRow.tx_date <= to_date)
-    rows = list(db.scalars(stmt).all())
+    rows = [_FundRow(*row) for row in db.execute(stmt)]
     rows.sort(key=lambda r: (
         stmt_by_id[r.statement_id].period_start or date.max,
         r.statement_id, r.seq, r.id,
@@ -630,6 +674,14 @@ def account_line(db: Session, book_id: int, subject_id: int,
         raise ValueError("请选择 1002 下的末级银行账户；父科目不能合并成一条资金线")
 
     sources, statements = _load_scope(db, book_id, subject, from_date, to_date)
+    return _line_from_sources(subject, sources, statements, from_date, to_date)
+
+
+def _line_from_sources(subject: Subject, sources: list[_Source],
+                       statements: list[BankStatement],
+                       from_date: Optional[date] = None,
+                       to_date: Optional[date] = None) -> dict[str, Any]:
+    """用已加载的流水与对账单算出资金线（纯内存，不查库）。"""
     txns, merge_issues, raw_count = _merge_sources(sources)
     txns, order_issues = _sort_transactions(txns)
     statement_issues = _statement_checks(statements, sources, txns, from_date, to_date)
@@ -714,6 +766,80 @@ def account_line(db: Session, book_id: int, subject_id: int,
     }
 
 
+def _batch_aliases(db: Session, book_id: int,
+                   subjects: list[Subject]) -> dict[int, list[Subject]]:
+    """一次批量解析多个账户的跨年度别名。
+
+    与 :func:`_account_aliases` 同一口径（编码优先；编码没覆盖的年度再按
+    「同一上级编码 + 同名且当年唯一」兜底），只是把 3*N 条查询压成固定几条。
+    """
+    if not subjects:
+        return {}
+    rows_by_code: dict[str, list[Subject]] = {}
+    codes = {s.code for s in subjects if s.code}
+    if codes:
+        for row in db.scalars(
+            select(Subject)
+            .where(Subject.book_id == book_id, Subject.code.in_(codes))
+            .order_by(Subject.year, Subject.id)
+        ).all():
+            rows_by_code.setdefault(row.code, []).append(row)
+
+    parent_ids = {s.parent_id for s in subjects if s.parent_id}
+    parent_code_by_id: dict[int, str] = {}
+    if parent_ids:
+        parent_code_by_id = {
+            int(pid): code
+            for pid, code in db.execute(
+                select(Subject.id, Subject.code).where(Subject.id.in_(parent_ids))
+            ).all()
+            if pid is not None and code
+        }
+    parent_codes = set(parent_code_by_id.values())
+    parent_ids_by_code: dict[str, list[int]] = {}
+    if parent_codes:
+        for pid, code in db.execute(
+            select(Subject.id, Subject.code).where(
+                Subject.book_id == book_id, Subject.code.in_(parent_codes)
+            )
+        ).all():
+            parent_ids_by_code.setdefault(code, []).append(int(pid))
+
+    names = {s.name for s in subjects if s.name}
+    all_parent_ids = {pid for ids in parent_ids_by_code.values() for pid in ids}
+    candidates_by_key: dict[tuple[str, int], list[Subject]] = {}
+    if names and all_parent_ids:
+        for row in db.scalars(
+            select(Subject)
+            .where(
+                Subject.book_id == book_id,
+                Subject.name.in_(names),
+                Subject.parent_id.in_(all_parent_ids),
+            )
+            .order_by(Subject.year, Subject.id)
+        ).all():
+            if row.parent_id is not None:
+                candidates_by_key.setdefault((row.name, int(row.parent_id)), []).append(row)
+
+    result: dict[int, list[Subject]] = {}
+    for subject in subjects:
+        aliases = list(rows_by_code.get(subject.code, []))
+        known_years = {row.year for row in aliases}
+        parent_code = parent_code_by_id.get(subject.parent_id) if subject.parent_id else None
+        if parent_code:
+            by_year: dict[int, list[Subject]] = {}
+            for pid in parent_ids_by_code.get(parent_code, []):
+                for row in candidates_by_key.get((subject.name, pid), []):
+                    if row.year in known_years:
+                        continue
+                    by_year.setdefault(row.year, []).append(row)
+            for rows in by_year.values():
+                if len(rows) == 1:
+                    aliases.append(rows[0])
+        result[int(subject.id)] = aliases
+    return result
+
+
 def all_issues(db: Session, book_id: int, from_date: Optional[date] = None,
                to_date: Optional[date] = None) -> dict[str, Any]:
     """全部 1002 末级账户里的资金线异常，供页面一次读回。"""
@@ -725,17 +851,109 @@ def all_issues(db: Session, book_id: int, from_date: Optional[date] = None,
     latest_by_code: dict[str, Subject] = {}
     for subject in subjects:
         latest_by_code.setdefault(subject.code, subject)
-    accounts = []
+    candidates = [latest_by_code[code] for code in sorted(latest_by_code)]
+    if not candidates:
+        return {"accounts": [], "total": 0, "broken_total": 0}
+    if from_date is not None and to_date is not None and from_date > to_date:
+        raise ValueError("起始日期不能晚于结束日期")
+
+    aliases_by_id = _batch_aliases(db, book_id, candidates)
+    groups: list[tuple[Subject, list[Subject]]] = []
     handled: set[int] = set()
-    for code in sorted(latest_by_code):
-        subject = latest_by_code[code]
+    for subject in candidates:
         # **同一账户只报一次**：改过编码的账户会出现在两个 code 分组里
         # （新旧编码各一份），按科目身份去重，否则同一个断点报两遍（F38）。
-        identity = {row.id for row in _account_aliases(db, book_id, subject)}
+        aliases = aliases_by_id.get(int(subject.id), [])
+        identity = {int(row.id) for row in aliases}
         if identity & handled:
             continue
         handled |= identity
-        line = account_line(db, book_id, subject.id, from_date, to_date)
+        groups.append((subject, aliases))
+
+    all_ids = sorted({
+        int(row.id) for _, aliases in groups for row in aliases
+    } | {int(subject.id) for subject, _ in groups})
+    all_codes = sorted({
+        str(row.code) for _, aliases in groups for row in aliases if row.code
+    } | {str(subject.code) for subject, _ in groups if subject.code})
+    stmt_query = (
+        select(BankStatement)
+        .options(defer(BankStatement.diagnosis))
+        .where(
+            BankStatement.book_id == book_id,
+            or_(
+                BankStatement.account_subject_id.in_(all_ids),
+                BankStatement.account_subject_code.in_(all_codes),
+            ),
+        )
+        .order_by(BankStatement.period_start, BankStatement.id)
+    )
+    if from_date is not None:
+        stmt_query = stmt_query.where(or_(
+            BankStatement.period_end.is_(None),
+            BankStatement.period_end >= from_date,
+        ))
+    if to_date is not None:
+        stmt_query = stmt_query.where(or_(
+            BankStatement.period_start.is_(None),
+            BankStatement.period_start <= to_date,
+        ))
+    statements = list(db.scalars(stmt_query).all())
+    stmt_by_id = {int(s.id): s for s in statements}
+    rows_by_stmt: dict[int, list[_FundRow]] = {}
+    if stmt_by_id:
+        rows_stmt = select(
+            *_FUND_ROW_COLUMNS,
+            BankStatementRow.extra["extra"].astext.label("extra_serial"),
+        ).where(
+            BankStatementRow.book_id == book_id,
+            BankStatementRow.statement_id == any_(sorted(stmt_by_id)),
+        )
+        if from_date is not None:
+            rows_stmt = rows_stmt.where(BankStatementRow.tx_date >= from_date)
+        if to_date is not None:
+            rows_stmt = rows_stmt.where(BankStatementRow.tx_date <= to_date)
+        for row in (_FundRow(*values) for values in db.execute(rows_stmt)):
+            rows_by_stmt.setdefault(int(row.statement_id), []).append(row)
+
+    stmt_order = {int(st.id): index for index, st in enumerate(statements)}
+    stmts_by_subject: dict[int, list[BankStatement]] = {}
+    stmts_by_code: dict[str, list[BankStatement]] = {}
+    for statement in statements:
+        if statement.account_subject_id:
+            stmts_by_subject.setdefault(
+                int(statement.account_subject_id), []).append(statement)
+        if statement.account_subject_code:
+            stmts_by_code.setdefault(
+                str(statement.account_subject_code), []).append(statement)
+
+    accounts = []
+    for subject, aliases in groups:
+        ids = {int(row.id) for row in aliases} or {int(subject.id)}
+        codes = {str(row.code) for row in aliases if row.code} or {str(subject.code)}
+        matched_stmts: dict[int, BankStatement] = {}
+        for subject_id in ids:
+            for statement in stmts_by_subject.get(subject_id, ()):
+                matched_stmts[int(statement.id)] = statement
+        for code in codes:
+            for statement in stmts_by_code.get(code, ()):
+                matched_stmts[int(statement.id)] = statement
+        group_statements = sorted(
+            matched_stmts.values(),
+            key=lambda statement: stmt_order[int(statement.id)],
+        )
+        group_rows: list[_FundRow] = []
+        for st in group_statements:
+            group_rows.extend(rows_by_stmt.get(int(st.id), []))
+        group_rows.sort(key=lambda r: (
+            stmt_by_id[r.statement_id].period_start or date.max,
+            r.statement_id, r.seq, r.id,
+        ))
+        sources = [
+            _Source(row=row, statement=stmt_by_id[row.statement_id])
+            for row in group_rows
+        ]
+        line = _line_from_sources(subject, sources, group_statements, from_date, to_date)
         if not line["issues"]:
             continue
         accounts.append({

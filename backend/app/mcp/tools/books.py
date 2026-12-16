@@ -371,6 +371,13 @@ def build_fund_sources_section(tc, book) -> tuple[list[dict[str, Any]], dict[str
             BankStatement.account_no,
         ).where(BankStatement.book_id == book_id)
     ).all()
+    stmts_by_subject: dict[int, list[tuple[int, Any]]] = {}
+    stmts_by_code: dict[str, list[tuple[int, Any]]] = {}
+    for index, row in enumerate(stmt_rows):
+        if row[0] is not None:
+            stmts_by_subject.setdefault(int(row[0]), []).append((index, row))
+        if row[1]:
+            stmts_by_code.setdefault(str(row[1]), []).append((index, row))
 
     by_id = {s.id: s for s in subjects}
     by_code: dict[str, list[Subject]] = {}
@@ -427,10 +434,14 @@ def build_fund_sources_section(tc, book) -> tuple[list[dict[str, Any]], dict[str
         handled.update(aliases)
         if not subject.active or (subject.code or "").strip() in member_of:
             continue
-        account_statements = [
-            row for row in stmt_rows
-            if row[0] in aliases or (row[1] and row[1] in alias_codes)
-        ]
+        matched: dict[int, Any] = {}
+        for subject_id in aliases:
+            for index, row in stmts_by_subject.get(int(subject_id), ()):
+                matched[index] = row
+        for code in alias_codes:
+            for index, row in stmts_by_code.get(str(code), ()):
+                matched[index] = row
+        account_statements = [matched[index] for index in sorted(matched)]
         bank_names = sorted({(row[2] or "").strip() for row in account_statements if (row[2] or "").strip()})
         account_nos = sorted({(row[3] or "").strip() for row in account_statements if (row[3] or "").strip()})
         sources.append({

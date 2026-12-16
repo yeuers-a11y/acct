@@ -697,3 +697,57 @@ def test_按状态筛选不会被最近的若干条淹没(client, db, book, admi
     # 过期是**算出来的**有效状态，行上的 status 仍是 PENDING。
     assert listed["items"][0]["status"] == "EXPIRED"
     assert listed["items"][0]["can_confirm"] is False
+
+
+def test_提案提交瞬时故障不被误报成幂等冲突():
+    """死锁/超时应当走 503；不能回滚后再查不到提案，就说「换个键重试」。"""
+    import types
+
+    from sqlalchemy.exc import OperationalError
+
+    from app.accounting.mcp_actions import _commit_or_conflict
+
+    class FakeDb:
+        rolled_back = False
+
+        def commit(self):
+            raise OperationalError("COMMIT", {}, RuntimeError("deadlock detected"))
+
+        def rollback(self):
+            self.rolled_back = True
+
+        def scalar(self, *_args, **_kwargs):
+            raise AssertionError("非幂等故障不应进入幂等键查询")
+
+    db = FakeDb()
+    with pytest.raises(OperationalError):
+        _commit_or_conflict(db, types.SimpleNamespace(token_id=1), "key", "digest")
+    assert db.rolled_back
+
+
+def test_非幂等唯一约束也不伪装成提案幂等冲突():
+    import types
+
+    from sqlalchemy.exc import IntegrityError
+
+    from app.accounting.mcp_actions import _commit_or_conflict
+
+    orig = RuntimeError("other constraint")
+    orig.diag = types.SimpleNamespace(constraint_name="ck_not_proposal_idempotency")
+
+    class FakeDb:
+        rolled_back = False
+
+        def commit(self):
+            raise IntegrityError("COMMIT", {}, orig)
+
+        def rollback(self):
+            self.rolled_back = True
+
+        def scalar(self, *_args, **_kwargs):
+            raise AssertionError("别的约束违反不应进入幂等键查询")
+
+    db = FakeDb()
+    with pytest.raises(IntegrityError):
+        _commit_or_conflict(db, types.SimpleNamespace(token_id=1), "key", "digest")
+    assert db.rolled_back

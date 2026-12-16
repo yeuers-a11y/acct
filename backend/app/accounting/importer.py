@@ -83,7 +83,7 @@ from app.accounting.util import find_period, is_summary_label, money
 from app.core.config import settings
 from app.core.uploads import (RowBudget, UploadTooLarge, check_archive_size,
                               read_upload)
-from app.models import ImportBatch, Subject, SysUser
+from app.models import ImportBatch, Subject, SysUser, Voucher
 
 # 字段别名：内部键 -> 可接受的表头（小写、已去空格）
 ALIASES: dict[str, tuple[str, ...]] = {
@@ -941,7 +941,10 @@ def commit(db: Session, batch: ImportBatch, user: SysUser) -> dict:
     created, failed, renumbered = 0, [], []
     imported: list[dict] = []
     subjects_by_year: dict[int, dict[str, Subject]] = {}
+    subjects_by_year_id: dict[int, dict[int, Subject]] = {}
     period_cache: dict[tuple[int, int], object] = {}
+    taken_numbers: dict[int, set[str]] = {}
+    number_allocator = svc.VoucherNumberAllocator(db)
     for v in batch.payload.get("vouchers", []):
         if not v.get("ok"):
             continue
@@ -952,9 +955,24 @@ def commit(db: Session, batch: ImportBatch, user: SysUser) -> dict:
             continue
         try:
             day = date.fromisoformat(v["voucher_date"])
+            subject_year = day.year
+            preloaded_subjects = subjects_by_year_id.get(subject_year)
+            if preloaded_subjects is None:
+                preloaded_subjects = {
+                    subject.id: subject
+                    for subject in subjects_by_year[subject_year].values()
+                }
+                subjects_by_year_id[subject_year] = preloaded_subjects
             # 期间**按 (年, 月) 查一次就够**（见 _period_of）：整批凭证里
             # 同一个月的凭证共用一个期间，没必要一张一查。
             period = _period_of(db, batch.book_id, day, period_cache)
+            period_numbers = taken_numbers.get(period.id)
+            if period_numbers is None:
+                period_numbers = set(db.scalars(
+                    select(Voucher.voucher_no).where(
+                        Voucher.period_id == period.id)
+                ).all())
+                taken_numbers[period.id] = period_numbers
             voucher = svc.create_voucher(
                 db,
                 book_id=batch.book_id,
@@ -970,6 +988,9 @@ def commit(db: Session, batch: ImportBatch, user: SysUser) -> dict:
                 # 号在该期被占用 → 顺延到本期末尾，而不是整批回滚。
                 # 用友每个月都从 0001 起编号，往已有凭证的月份补导时必然撞。
                 renumber_if_taken=True,
+                preloaded_subjects=preloaded_subjects,
+                taken_numbers=period_numbers,
+                number_allocator=number_allocator,
             )
             created += 1
             given = svc_organize.require_no(v.get("voucher_no"))

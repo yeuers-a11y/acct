@@ -240,3 +240,16 @@ def test_清理本身不抛异常(db, monkeypatch):
         maintenance.Policy("audit_log", AuditLog, "不存在的列", 365, "故意弄坏"),
     ))
     assert maintenance.prune_log_tables(db, now=NOW) == {"audit_log": 0}
+
+
+def test_单次清理有批次上限且下一批可以接着删(db):
+    for _ in range(5):
+        _audit(db, NOW - timedelta(days=400))
+    db.commit()
+
+    first = maintenance.prune_log_tables(db, now=NOW, batch_size=2)
+    assert first["audit_log"] == 2
+
+    second = maintenance.prune_log_tables(db, now=NOW, batch_size=2)
+    assert second["audit_log"] == 2
+    assert len(list(db.scalars(select(AuditLog)))) == 1

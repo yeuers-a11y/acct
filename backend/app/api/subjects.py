@@ -12,7 +12,7 @@ from app.accounting.subjects import (SubjectWriteError, create_subject as svc_cr
                                      normalize_code, update_subject as svc_update)
 from app.accounting.subject_importer import parse_subject_workbook
 from app.api.schemas import SubjectEditIn, SubjectIn
-from app.core.db import get_db
+from app.core.db import begin_repeatable_read, get_db
 from app.core.deps import get_current_user, get_my_book, require_book_write
 from app.core.uploads import UploadTooLarge, read_upload_sync as read_upload
 from app.core.version_cache import book_version_stamp, cached_response
@@ -68,6 +68,7 @@ def list_subjects(book: Book = Depends(get_my_book), db: Session = Depends(get_d
     老凭证上挂的那个科目可能已经停用，不返回的话格子里就空了。"""
     from app.accounting.years import resolve_year
 
+    begin_repeatable_read(db)
     resolved = resolve_year(db, book, year)
     stamp = book_version_stamp(db, book.id, years=[resolved])
     key = (book.id, resolved, include_inactive, stamp)
@@ -115,6 +116,7 @@ def flat_subjects(book: Book = Depends(get_my_book), db: Session = Depends(get_d
                   request: Request = None):
     from app.accounting.years import resolve_year
 
+    begin_repeatable_read(db)
     resolved = resolve_year(db, book, year)
     dv = int(book.data_version or 0)
     key = (book.id, resolved, include_parents, include_inactive, dv)
@@ -148,6 +150,7 @@ def frequent_subjects(book: Book = Depends(get_my_book), db: Session = Depends(g
     """
     from app.accounting.years import resolve_year
 
+    begin_repeatable_read(db)
     resolved = resolve_year(db, book, year)
     stamp = book_version_stamp(db, book.id, years=[resolved])
     key = (book.id, resolved, limit, stamp)
