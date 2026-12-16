@@ -1300,12 +1300,17 @@ def _release_invalid_bank_links(db: Session, voucher: Voucher) -> None:
         if statement is not None and _voucher_covers(
                 db, voucher.book_id, statement, row, voucher.id):
             continue
+        # 状态只跟着**被解除的那条**关联回退，与 ``_release_bank_rows`` 同一口径：
+        # 流水可能已由另一张凭证入账、这张只是复核候选；解除候选不能把
+        # 「已入账」也打回待处理（那会让它再被制证一遍）。
         if row.matched_voucher_id == voucher.id:
             row.matched_voucher_id = None
+            if row.status == STATUS_POSTED:
+                row.status = STATUS_OPEN
         if row.review_voucher_id == voucher.id:
             row.review_voucher_id = None
-        if row.status in (STATUS_POSTED, STATUS_REVIEW):
-            row.status = STATUS_OPEN
+            if row.status == STATUS_REVIEW:
+                row.status = STATUS_OPEN
 
 
 def _sync_bank_links_after_split(

@@ -41,6 +41,7 @@ import re
 from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 
+from app.accounting.subject_code_locks import lock_subject_code_configuration
 from app.core.money import MONEY_ROUNDING
 
 from fastapi import Depends, HTTPException
@@ -1231,6 +1232,9 @@ def register(registrar):
         ctx.book_write(book_id)
         ident = payload.get("id")
         cleaned = _clean_rule(payload)
+        # 规则按科目编码保存：与科目改码共用一把锁，免得改码查完引用后
+        # 这里又把旧码写进来（两边都成功，规则从此指向不存在的编码）。
+        lock_subject_code_configuration(ctx.db, book_id)
         if ident is None:
             rows = _rules_of(ctx, book_id)
             if len(rows) >= MAX_RULES:
@@ -1331,6 +1335,7 @@ def register(registrar):
         ctx.book_write(book_id)
         ident = payload.get("id")
         cleaned = _clean_plan(payload)
+        lock_subject_code_configuration(ctx.db, book_id)
         if ident is None:
             rows = _plans_of(ctx, book_id)
             if len(rows) >= MAX_PLANS:

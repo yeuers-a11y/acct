@@ -166,6 +166,47 @@ def test_补传后保留全部原件且重解析不丢先前流水(
     assert again["row_count"] == 6
 
 
+def _backdate_statement(db, statement_id):
+    """模拟迁移 0088 之前建的对账单：补登的来源晚于对账单本身。"""
+    from datetime import timedelta
+    statement = db.get(BankStatement, statement_id)
+    statement.created_at = statement.created_at - timedelta(days=30)
+    db.flush()
+
+
+def test_历史对账单原件清单不全时重解析拒绝丢行(
+        db, book, admin_user, cash, store, uploaded):
+    """迁移前合并过的对账单只补登了一份原件；重解析找不到的流水不能悄悄消失。"""
+    data = (FIXTURES / "cmb_csv.xlsx").read_bytes()
+    marker = "交易日期,交易时间,收入,支出,余额,交易类型,交易备注".encode()
+    data = data.replace(
+        marker,
+        marker + "\r\n20260920,09:00:00,500.00,,37000000.00,汇入汇款,新增一笔".encode())
+    service.upload_statement(db, book.id, admin_user, "招商9月-补.xlsx",
+                             data, cash.id)
+    # 迁移只登记了一份原件（这里留下不含补传那一行的那份）。
+    sources = db.scalars(select(BankStatementSource).where(
+        BankStatementSource.statement_id == uploaded["id"]
+    ).order_by(BankStatementSource.id)).all()
+    db.delete(sources[1])
+    _backdate_statement(db, uploaded["id"])
+    db.commit()
+
+    with pytest.raises(ValueError, match="1 行"):
+        service.reparse_statement(db, book.id, uploaded["id"])
+    db.rollback()
+    rows = db.scalars(select(BankStatementRow).where(
+        BankStatementRow.statement_id == uploaded["id"])).all()
+    assert len(rows) == 6
+
+
+def test_历史对账单原件齐全时照常重解析(db, book, uploaded):
+    _backdate_statement(db, uploaded["id"])
+    db.commit()
+    again = service.reparse_statement(db, book.id, uploaded["id"])
+    assert again["row_count"] == 5
+
+
 def test_删除对账单会清理它收过的全部原件(
         db, book, admin_user, cash, store, uploaded):
     data = (FIXTURES / "cmb_csv.xlsx").read_bytes()
@@ -555,6 +596,43 @@ def test_改掉凭证金额后不再覆盖流水会解除已入账关联(
     row = db.get(BankStatementRow, design["id"])
     assert row.status == STATUS_OPEN
     assert row.matched_voucher_id is None
+
+
+def test_解除复核候选不会把另一张凭证已入账的流水打回待处理(
+        db, book, admin_user, uploaded, subjects):
+    from datetime import date as _date
+
+    from app.accounting.vouchers import create_voucher, update_voucher
+
+    design = _prepare_row(db, book, uploaded, subjects, direction=DIRECTION_IN)
+    result = service.commit_vouchers(db, book.id, uploaded["id"], admin_user)
+    posted_id = result["created"][0]["voucher_id"]
+    other_id = subjects["560202"].id
+    candidate = create_voucher(
+        db, book_id=book.id, user=admin_user,
+        voucher_date=_date(2026, 9, 15),
+        entries=[
+            {"subject_id": other_id, "direction": "DEBIT",
+             "amount": "10.00", "summary": "候选"},
+            {"subject_id": other_id, "direction": "CREDIT",
+             "amount": "10.00", "summary": "候选"},
+        ],
+    )
+    row = db.get(BankStatementRow, design["id"])
+    row.review_voucher_id = candidate.id
+    db.commit()
+
+    entries = [
+        {"subject_id": entry.subject_id, "direction": entry.direction,
+         "amount": "20.00", "summary": entry.summary}
+        for entry in candidate.entries
+    ]
+    update_voucher(db, candidate, admin_user, {"entries": entries})
+    db.expire_all()
+    row = db.get(BankStatementRow, design["id"])
+    assert row.review_voucher_id is None
+    assert row.matched_voucher_id == posted_id
+    assert row.status == STATUS_POSTED
 
 
 def test_拆分凭证后流水改挂到实际覆盖它的新凭证(

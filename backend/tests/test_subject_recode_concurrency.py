@@ -124,3 +124,62 @@ def test_改码先开始时_按旧码设年结科目必须拒绝(client, auth, d
     year_row = db.scalar(select(BookYear).where(
         BookYear.book_id == book.id, BookYear.year == book.start_year))
     assert year_row is not None and year_row.profit_subject_code is None
+
+
+def test_改码进行中_保存周期记账规则要等改码事务结束(
+    client, auth, db, book, subjects, admin_user
+):
+    """规则按编码保存，与改码同一把配置锁：改码查完引用之前，规则写不进来。"""
+    from app.periodic.access import grant_periodic_access
+
+    grant_periodic_access(db, admin_user.id, granted_by=admin_user.id)
+    db.commit()
+    created = client.post(f"/api/books/{book.id}/subjects", headers=auth, json={
+        "code": "100295", "name": "并发改码周期规则", "category": "ASSET",
+        "direction": "DEBIT", "parent_id": subjects["1002"].id,
+    })
+    assert created.status_code == 201, created.text
+    subject_id = created.json()["id"]
+
+    locked = threading.Event()
+    release = threading.Event()
+    outcome: list[int] = []
+
+    def recode() -> None:
+        with SessionLocal() as racer:
+            lock_subject_code_configuration(racer, book.id)
+            locked.set()
+            assert release.wait(10), "测试没有及时放行改码事务"
+            racer.commit()
+
+    def save_rule() -> None:
+        response = client.post("/api/periodic/rules", headers=auth, json={
+            "book_id": book.id, "name": "并发改码周期规则", "day_of_month": 5,
+            "entries": [
+                {"code": "100295", "direction": "DEBIT", "summary": "", "amount": "10"},
+                {"code": "1002", "direction": "CREDIT", "summary": "", "amount": "10"},
+            ],
+            "remark": "", "attachments": 0, "enabled": True,
+            "start_label": "2026-01", "end_label": "", "note": "",
+        })
+        outcome.append(response.status_code)
+
+    recoder = threading.Thread(target=recode, daemon=True)
+    recoder.start()
+    assert locked.wait(10), "改码事务没拿到配置锁"
+    caller = threading.Thread(target=save_rule, daemon=True)
+    caller.start()
+    time.sleep(0.3)
+    assert not outcome, "周期规则保存没有等待正在进行的改码"
+
+    release.set()
+    recoder.join(timeout=5)
+    caller.join(timeout=10)
+    assert outcome == [200], outcome
+
+    # 规则落库之后，改码必须被它挡住。
+    response = client.patch(
+        f"/api/books/{book.id}/subjects/{subject_id}",
+        headers=auth, json={"code": "100294"})
+    assert response.status_code == 400, response.text
+    assert "周期记账规则" in response.json()["detail"]

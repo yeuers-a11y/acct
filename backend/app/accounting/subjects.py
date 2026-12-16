@@ -25,8 +25,9 @@ from app.accounting.subject_code_locks import lock_subject_code_configuration
 from app.ledger.engine import LedgerEngine
 from app.models import (
     BankStatement, BankStatementRowSubject, BankStatementRule, Book, BookYear,
-    Entry, InvoiceConfig, InvoiceRule, Period, PeriodOpening, ReportCell,
-    ReportTemplate, SharedCardMember, Subject, TaxdeclAccountSetting, Voucher,
+    Entry, InvoiceConfig, InvoiceRule, Period, PeriodicAmortPlan, PeriodicRule,
+    PeriodOpening, ReportCell, ReportTemplate, SharedCardMember, Subject,
+    TaxdeclAccountSetting, Voucher,
 )
 
 _CATEGORY_LABELS = {
@@ -634,6 +635,29 @@ def subject_code_reference_blockers(db: Session, subject: Subject) -> list[str]:
     ) or 0
     if member_count:
         blockers.append(f"{member_count} 条共享卡科目配置")
+
+    # 周期记账规则与摊销计划不分年度，按编码在每期执行时现查科目：改码后
+    # 旧码要么查不到（执行失败），要么日后被别的科目复用（悄悄记错科目）。
+    # 停用的规则同样算 —— 重新启用时就会按旧码执行。
+    rule_count = 0
+    for entries in db.scalars(
+        select(PeriodicRule.entries).where(PeriodicRule.book_id == subject.book_id)
+    ).all():
+        if any(isinstance(entry, dict) and str(entry.get("code") or "").strip() == code
+               for entry in (entries or [])):
+            rule_count += 1
+    if rule_count:
+        blockers.append(f"{rule_count} 条周期记账规则")
+
+    plan_count = db.scalar(
+        select(func.count()).select_from(PeriodicAmortPlan).where(
+            PeriodicAmortPlan.book_id == subject.book_id,
+            or_(PeriodicAmortPlan.debit_code == code,
+                PeriodicAmortPlan.credit_code == code),
+        )
+    ) or 0
+    if plan_count:
+        blockers.append(f"{plan_count} 条摊销计划")
 
     report_cells = db.scalars(
         select(ReportCell.formula)

@@ -1340,6 +1340,7 @@ def reparse_statement(db: Session, book_id: int, statement_id: int, *,
         db, statement, column_mapping=column_mapping, header_row=header_row)
     old_rows = db.scalars(select(BankStatementRow).where(
         BankStatementRow.statement_id == statement.id)).all()
+    _refuse_legacy_row_loss(db, statement, old_rows, parsed.rows)
     keep = [row for row in old_rows if _must_keep(row)]
     # **把「重建就丢不得」的行对回去。** 重建行会冲掉「已生成凭证 /
     # 已被发票占用 / 被用户忽略」这些标记 —— 凭证还在账上，那几行却变成
@@ -1390,6 +1391,50 @@ def reparse_statement(db: Session, book_id: int, statement_id: int, *,
     _store_rows(db, statement, parsed, rules, carry=carry)
     db.flush()
     return serialize_statement(db, statement)
+
+
+def _sources_predate_tracking(db: Session, statement: BankStatement) -> bool:
+    """这份对账单是不是在「逐份保存原件」之前建的。
+
+    新上传时对账单与第一条来源在同一个事务里落库，``created_at`` 相同；
+    迁移 0088 给历史对账单补登的来源晚于对账单本身。那些历史对账单当年
+    补传合并过的话，先前的原件没有登记（旧逻辑只留最后一份 ``file_path``），
+    来源清单并不完整。
+    """
+    first = db.scalar(
+        select(BankStatementSource)
+        .where(BankStatementSource.statement_id == statement.id)
+        .order_by(BankStatementSource.id)
+        .limit(1)
+    )
+    if first is None:
+        return statement.file_path != ""
+    return first.created_at > statement.created_at
+
+
+def _refuse_legacy_row_loss(db: Session, statement: BankStatement,
+                            old_rows, new_rows) -> None:
+    """历史对账单重解析时，现有流水在原件里找不到就整次拒绝。
+
+    来源清单不完整时，重解析只能重演登记过的那几份文件：当年从更早的
+    上传合并进来的行会悄悄从对账单上消失（没挂凭证的行不会触发
+    「对不回去」那道拒绝）。宁可不做，也不让流水无声缺行。
+    """
+    if not old_rows or not _sources_predate_tracking(db, statement):
+        return
+    available = Counter(_row_identity(row) for row in new_rows)
+    missing = 0
+    for row in old_rows:
+        key = _row_identity(row)
+        if available[key] > 0:
+            available[key] -= 1
+        else:
+            missing += 1
+    if missing:
+        raise ValueError(
+            f"这份对账单建于系统逐份保存原件之前，现在只登记了最后一次上传的"
+            f"原件；重新解析会让 {missing} 行在这份原件里找不到的流水从对账单上"
+            "消失。请先删掉这份对账单，再把当时上传过的文件依次重新上传。")
 
 
 def _source_files(db: Session, statement: BankStatement

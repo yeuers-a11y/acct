@@ -12,7 +12,7 @@
 是 ``operations[].after``（已冻结、已量化、已校验），因此不存在「确认一份
 预览、执行另一份载荷」的缝。
 
-**执行时的锁序**与现有写路径一致：提案行 → 期间 → 按固定顺序的凭证 →
+**执行时的锁序**与现有写路径一致：提案行 → 发票批次 → 期间 → 按固定顺序的凭证 →
 科目依赖（``FOR SHARE``）。科目那一步不是装饰：新增子科目会把一个末级科目
 变成非末级，而真实的科目写路径（``api/subjects.py::_sync_leaf_flags``）
 必须在同一事务里 ``UPDATE`` 父行才能通过库层的延迟触发器
@@ -1390,12 +1390,20 @@ def list_my_proposals(
 
 
 def _lock_dependencies(db: Session, row: McpProposal) -> None:
-    """系统一致锁序：期间 → 按固定顺序的凭证 → 科目依赖。"""
+    """系统一致锁序：发票批次 → 期间 → 按固定顺序的凭证 → 科目依赖。"""
     if int(row.format_version or 0) >= 2:
         from app.accounting import mcp_actions
 
         mcp_actions.lock_dependencies(db, row)
         return
+    # **发票批次排在期间之前**：删凭证会改批次汇总（delete_voucher 里锁批次），
+    # 而「确认生成」与批量删除都是先锁批次、再锁期间。这里先锁期间、到执行时
+    # 才锁批次，两边交叉就会互相等待，被数据库判死锁中止其中一边。
+    from app.invoice.release import lock_batches_for_vouchers
+
+    lock_batches_for_vouchers(db, sorted({
+        int(op["voucher_id"]) for op in (row.operations or [])
+        if op.get("voucher_id") is not None}))
     # 提案可能横跨多期：按账套内先后锁住**每一个**涉及的期间。
     period_ids = sorted({int(p["id"]) for p in _proposal_periods(row)
                          if p.get("id") is not None})

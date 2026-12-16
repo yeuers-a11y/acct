@@ -824,3 +824,65 @@ def test_反记账回执直接返回最新版本号(db, book, subjects, admin_us
     assert receipt_vouchers[0]["voucher_id"] == v.id
     assert receipt_vouchers[0]["status"] == "UNPOSTED"
     assert receipt_vouchers[0]["version"] == version_token(refreshed.updated_at)
+
+
+def test_删凭证提案先锁发票批次再锁期间_不与确认生成交叉死锁(
+        db, client, auth, book, subjects, admin_user, make_voucher):
+    """「确认生成」是先锁批次、再锁期间；提案执行必须同一顺序。
+
+    反过来（先锁期间、删凭证时才锁批次）时，两边各拿一把、互等另一把，
+    数据库只能中止其中一个事务。
+    """
+    import threading
+    import time
+
+    from sqlalchemy.exc import OperationalError
+
+    from app.models import InvoiceBatch, InvoiceRecord
+
+    voucher = make_voucher(WHEN, dr=[("1001", "10.00", "借")],
+                           cr=[("1002", "10.00", "贷")])
+    period_id = voucher.period_id
+    voucher_id = voucher.id
+    batch = InvoiceBatch(book_id=book.id, filename="九月.pdf", file_path="",
+                         status="COMMITTED", total=1, created_by="tester")
+    db.add(batch)
+    db.flush()
+    db.add(InvoiceRecord(
+        batch_id=batch.id, book_id=book.id, page_index=0,
+        invoice_no="2441700000003333998", invoice_type="INPUT",
+        status="COMMITTED", voucher_id=voucher.id, payload={}))
+    db.commit()
+    batch_id = batch.id
+
+    token = _token(db, admin_user)
+    proposal = _create(db, token, admin_user, book, [{
+        "action": "delete_voucher", "voucher_ids": [voucher.id]}])
+
+    outcome: list = []
+    with SessionLocal() as holder:
+        holder.scalar(select(InvoiceBatch).where(InvoiceBatch.id == batch_id)
+                      .with_for_update())
+
+        def confirm():
+            outcome.append(_confirm(client, auth, book, proposal,
+                                    password="admin123"))
+
+        caller = threading.Thread(target=confirm, daemon=True)
+        caller.start()
+        time.sleep(0.5)
+        assert not outcome, "批次被占着时提案执行应当等待"
+        with SessionLocal() as prober:
+            try:
+                prober.execute(select(Period.id).where(Period.id == period_id)
+                               .with_for_update(nowait=True)).all()
+            except OperationalError:
+                pytest.fail("提案在等批次时已经占住了期间锁 —— 锁序反了")
+            finally:
+                prober.rollback()
+        holder.rollback()
+
+    caller.join(timeout=15)
+    assert outcome and outcome[0].status_code == 200, outcome[0].text
+    db.expire_all()
+    assert db.scalar(select(Voucher.id).where(Voucher.id == voucher_id)) is None

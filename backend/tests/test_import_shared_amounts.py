@@ -82,6 +82,17 @@ def test_千分位分组不合法时不能删掉分隔符猜金额(raw):
         amounts.parse_amount(raw)
 
 
+@pytest.mark.parametrize("raw, expected", [
+    ("- 1,234.56", "-1234.56"),
+    ("+ 1,234.56", "1234.56"),
+    ("1, 234.00", "1234.00"),
+    ("1,234, 567.80", "1234567.80"),
+    ("￥- 1 234.50", "-1234.50"),
+])
+def test_符号后和逗号后带空白的合法分组照常识别(raw, expected):
+    assert amounts.parse_amount(raw) == Decimal(expected)
+
+
 def test_百分比是格式问题不是金额():
     assert amounts.is_percent("50%")
     assert not amounts.is_percent("50")

@@ -100,3 +100,41 @@ def test_下级和跨年同码科目阻止改码(client, auth, db, book):
     peer_facts = subject_facts(db, db.get(Subject, standalone_id))
     assert "1 个其他年度的同编码科目" in peer_facts["code_blockers"]
     assert _patch(client, auth, book, standalone_id, "9971X").status_code == 400
+
+
+def test_周期记账规则和摊销计划按编码引用也阻止改码(client, auth, db, book):
+    from app.models.periodic import PeriodicAmortPlan, PeriodicRule
+
+    subject_id = _create(client, auth, book, "9980", "周期记账引用")
+    other_id = _create(client, auth, book, "9981", "摊销计划引用")
+    db.add(PeriodicRule(
+        book_id=book.id, name="改码引用测试规则", day_of_month=1,
+        amount="100.00", enabled=False,
+        entries=[
+            {"code": "9980", "direction": "DEBIT", "amount": "100.00", "summary": ""},
+            {"code": "1002", "direction": "CREDIT", "amount": "100.00", "summary": ""},
+        ],
+    ))
+    db.add(PeriodicAmortPlan(
+        book_id=book.id, name="改码引用测试计划", total_amount="1200.00",
+        period_count=12, start_label="2026-01", day_of_month=1,
+        debit_code="1002", credit_code="9981",
+    ))
+    db.commit()
+
+    # 停用的规则也算：重新启用时就会按旧码执行。
+    rule_facts = subject_facts(db, db.get(Subject, subject_id))
+    assert "1 条周期记账规则" in rule_facts["code_blockers"]
+    response = _patch(client, auth, book, subject_id, "9980X")
+    assert response.status_code == 400, response.text
+    assert "周期记账规则" in response.json()["detail"]
+
+    plan_facts = subject_facts(db, db.get(Subject, other_id))
+    assert "1 条摊销计划" in plan_facts["code_blockers"]
+    response = _patch(client, auth, book, other_id, "9981X")
+    assert response.status_code == 400, response.text
+    assert "摊销计划" in response.json()["detail"]
+
+    db.expire_all()
+    assert db.get(Subject, subject_id).code == "9980"
+    assert db.get(Subject, other_id).code == "9981"

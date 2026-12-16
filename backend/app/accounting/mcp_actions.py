@@ -1046,8 +1046,17 @@ def _audit_direct_failure(principal, row: McpProposal, exc: Exception) -> None:
 
 
 def lock_dependencies(db: Session, row: McpProposal) -> None:
-    """系统一致锁序：期间 ord → 凭证 id → 科目年度。"""
+    """系统一致锁序：发票批次 → 期间 ord → 凭证 id → 科目年度。
+
+    批次排在最前，与「确认生成」、批量删除的顺序一致：删凭证时
+    ``delete_voucher`` 还要锁批次，若这里先拿期间，就会与先拿批次、
+    再等期间的那一边交叉死锁。
+    """
+    from app.invoice.release import lock_batches_for_vouchers
+
     deps = row.dependencies or {}
+    lock_batches_for_vouchers(
+        db, sorted(int(k) for k in (deps.get("vouchers") or {})))
     period_rows = sorted(
         ((int(v.get("ord", 0)), int(k)) for k, v in (deps.get("periods") or {}).items()),
         key=lambda item: item[0])

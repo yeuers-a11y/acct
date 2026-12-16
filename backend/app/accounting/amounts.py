@@ -51,9 +51,12 @@ _MINUSES = {
 
 # 千分位分隔符：逗号（中英文）与各种空白
 _SEPARATORS = re.compile(r"[,\s]")
+# 千分位分组：每组三位，分隔符是逗号（后面可以跟空白，"1, 234.00"）或空白。
 _GROUPED_NUMBER = re.compile(
-    r"^[+-]?\d{1,3}(?:[,\s]\d{3})+(?:\.\d+)?$"
+    r"^[+-]?\d{1,3}(?:(?:,\s*|\s+)\d{3})+(?:\.\d+)?$"
 )
+# 符号和数字之间的空白（"- 1,234.56"）：先贴紧，再判分组。
+_SIGN_GAP = re.compile(r"^([+-])\s+(?=\d)")
 
 
 def _cell_text(value: Any) -> str:
@@ -89,6 +92,7 @@ def normalize_amount_text(raw: Any) -> str:
         negative = True
         text = matched.group(1).strip()
     text = _CURRENCY_PREFIX.sub("", text).strip()
+    text = _SIGN_GAP.sub(r"\1", text)
     if _GROUPED_NUMBER.fullmatch(text):
         text = _SEPARATORS.sub("", text)
     if negative and not text.startswith("-"):
