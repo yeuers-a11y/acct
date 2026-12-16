@@ -12,6 +12,70 @@
 
 ---
 
+## 2026-12-16 · 生产机 43.138.178.174（底层性能与可靠性收口）`21f194c`
+
+**上的是什么**：宿主整包，HEAD `21f194cdced56aad1e117fdb9a791fc320fc4f6f`（线上被替换的是 `e24d4343eadc`）。
+132 个文件、+11033/−1580：补齐批量依赖读取、授权与结果缓存、MCP/报表一致读快照、凭证与科目并发锁序、
+幂等与文件耐久落盘，并补充引用与共享卡索引和回归用例。新增三条 schema 迁移：
+`0090_idempotency_voucher_fk`、`0091_reference_indexes`、`0092_sharedcard_alloc_row_index`。
+`deploy/` 未改。
+
+### 闸门
+
+| 闸门 | 结果 | 说明 |
+| --- | --- | --- |
+| 后端全量 pytest | **5499 passed / 26 skipped** | 带 `PLUGIN_ENABLED=false MCP_REPORT_WRITES_ENABLED=false` |
+| 前端 `npm run test` | **356 passed / 0 failed** | 本轮未改前端，用于全量回归 |
+| 前端 `VITE_BASE=https://cdn.xins.live/ pnpm run build` | **通过** | 生产静态构建 |
+| `bash deploy/tests/test_deploy.sh` | **365 passed / 0 failed** | 发布脚本回归 |
+| `tools/check-artifact-clean.py` | **通过** | 产物成员洁净性检查 |
+| `sha256sum --check` | 本地 3 个 OK；目标机再校验 3 个 OK | |
+| `docker build` + 镜像内断言 | **未跑** | 本次未改依赖、入口或镜像内容 |
+| **GitHub Actions** | **没跑** | 产物在本地出，CI 只做备份存档 |
+
+### 投放与发布
+
+产物本地出（`dist-artifacts/release-21f194cdced5/`），五个文件投放
+`/root/cwq-release-21f194cdced5/artifact/`，目标机复核校验和通过后由发布脚本取用。
+四个参数一次给全（`APP_DIR` / `BACKUP_DIR` / `ARTIFACT_DIR` /
+`CWQ_DEPLOY_ALLOW_NONSTANDARD_APP_DIR=1`），`setsid` 脱离 SSH 会话。
+
+| 时刻（生产机 CST） | 事件 |
+| --- | --- |
+| 22:27:20 | 读取站点级发布参数（API `/api`、静态基址 `https://cdn.xins.live/`） |
+| 22:27:22 | 目标机授权标记 `43.138.178.174` ✅；三个归档校验和 OK；发布脚本与产物同版（`14a1eaed335a`） |
+| 22:27:31 | 备份现网版本到 `.releases/20261216-222722`；锁文件与现网一致，依赖不变 |
+| 22:27:34 | 数据库备份完成（90,657,044 字节）；依次执行 `0090` → `0091` → `0092` 迁移 |
+| 22:27:36 | schema 版本 `0092_sharedcard_alloc_row_index (head)`；启动预检通过 |
+| 22:27:37 | socket 判定四项全过（`--fd` / `Requires+After` / socket active / `Listen=127.0.0.1:8000`） |
+| 22:27:38 | 代码切到 `21f194cdced5`；OSS 静态资源 180 个文件，跳过 180 个已存在；22:27:40 边缘缓存校正 180 个带 ACAO、0 个异常 |
+| 22:27:54 | 前端 `dist -> releases/dist-21f194cdced5-20261216-222722` |
+| 22:28:00 | `/api/health` 应答；前端在服务且版本对账通过 |
+| 22:28:02 | 7/7 发布后体检通过，**退出码 0，发布完成**（全程约 42 秒） |
+
+日志 `/root/deploy-21f194cdced5.log`，退出码 `/root/deploy-21f194cdced5.exit`（= **0**）。
+
+### 发布后核验（生产，只读）
+
+| 检查 | 结果 |
+| --- | --- |
+| `systemctl is-active cwq-api` / `cwq-api.socket` | `active` / `active`；`NRestarts=0` |
+| `https://acct.xins.live/api/health` | `200`，`{"ok":true,"service":"cwq-accounting","env":"prod"}` |
+| `runtime-config.js` 的 `version` | `21f194cdced5` |
+| `frontend/dist` 指向 | `releases/dist-21f194cdced5-20261216-222722` |
+| Alembic 当前版本 | `0092_sharedcard_alloc_row_index (head)` |
+| 入口 JS / CSS（CDN） | `index-BMuyW6aD.js` / `index-JUbNmAXS.css`，**sha256 与本地构建一致** |
+| 发布前库备份 | `.releases/20261216-222722/database-before-migration.sql`（90,657,044 字节） |
+| `POST /api/mcp` | `401`（源站可达、未授权请求被拒） |
+| 重启后日志 | `journalctl -u cwq-api --since "2026-12-16 22:27:20" -p warning` 无条目 |
+
+### 已知问题 / 待办
+
+- 生产只做了只读探针与服务健康检查，未在生产账套执行写操作；写路径正确性由全量自动化用例覆盖。
+- `docker build` 与 GitHub Actions 未跑；产物按同版本代码在本地生成并校验后投放。
+
+---
+
 ## 2026-12-15 · 生产机 43.138.178.174（共享卡：改账按差额自动维护核对关联）`6a27db6`
 
 **上的是什么**：宿主整包，HEAD `6a27db686b40063791c0cf734462975b15ec9d75`（线上被替换的是 `9dff21d3075d`）。
