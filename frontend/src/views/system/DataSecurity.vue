@@ -58,16 +58,17 @@
             v-model="akSecretInput" type="password" show-password autocomplete="off"
             :placeholder="form.access_key_secret_set ? `已配置 ${form.access_key_secret_hint}` : '粘贴 AccessKey Secret'"
           />
-          <el-button v-if="form.access_key_secret_set" link type="danger" @click="clearKey">清除</el-button>
+          <el-button v-if="form.access_key_secret_set" link type="danger" :disabled="actionBusy"
+                     @click="clearKey">清除</el-button>
           <span class="muted form-hint">
             建议用一个<b>只有上传与读取本前缀</b>权限的 AccessKey —— 备份不需要删除 Bucket 的权限。
           </span>
         </el-form-item>
 
         <el-form-item>
-          <el-button type="primary" :loading="saving" @click="save">保存</el-button>
-          <el-button :loading="testing" @click="testConnection">测试连接</el-button>
-          <el-button type="success" :loading="running" @click="runNow">立即备份一次</el-button>
+          <el-button type="primary" :loading="saving" :disabled="actionBusy" @click="save">保存</el-button>
+          <el-button :loading="testing" :disabled="actionBusy" @click="testConnection">测试连接</el-button>
+          <el-button type="success" :loading="running" :disabled="actionBusy" @click="runNow">立即备份一次</el-button>
         </el-form-item>
       </el-form>
     </div>
@@ -170,7 +171,7 @@
 </template>
 
 <script setup>
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import * as api from '@/api/system'
 import { formatDateTime } from '@/utils/datetime'
@@ -181,6 +182,9 @@ const TIER_TAG = { daily: 'info', weekly: 'warning', monthly: 'success' }
 const saving = ref(false)
 const testing = ref(false)
 const running = ref(false)
+// 保存、测试、清除密钥和立即备份都作用于同一份配置或同一轮后台任务。
+// 确认框或请求在途时再进来会重复写、并发测，甚至连点两次「立即备份」。
+const actionBusy = ref(false)
 const loadingRuns = ref(false)
 const runs = ref([])
 const scopeFilter = ref('all')
@@ -219,10 +223,38 @@ function fmtSize(bytes) {
   return `${(bytes / 1024 / 1024).toFixed(1)} MiB`
 }
 
+function applySavedConfig(saved) {
+  if (!saved) return
+  Object.assign(form, saved)
+  if (saved.keep_days) {
+    form.keep_daily_days = saved.keep_days.daily
+    form.keep_weekly_days = saved.keep_days.weekly
+  }
+}
+
 async function loadConfig() {
-  Object.assign(form, await api.getBackupConfig())
-  form.keep_daily_days = form.keep_days.daily
-  form.keep_weekly_days = form.keep_days.weekly
+  applySavedConfig(await api.getBackupConfig())
+}
+
+async function persistConfig() {
+  const payload = {
+    endpoint: form.endpoint,
+    bucket: form.bucket,
+    prefix: form.prefix,
+    enabled: form.enabled,
+    include_system: form.include_system,
+    keep_daily_days: form.keep_daily_days,
+    keep_weekly_days: form.keep_weekly_days,
+  }
+  // 两个 AccessKey 留空就是「不改」。后端不接受「空串 = 清空」，
+  // 所以这里空值干脆不往上传，天然不会误清已有凭据。
+  if (akIdInput.value) payload.access_key_id = akIdInput.value
+  if (akSecretInput.value) payload.access_key_secret = akSecretInput.value
+  const saved = await api.saveBackupConfig(payload)
+  applySavedConfig(saved)
+  akIdInput.value = ''
+  akSecretInput.value = ''
+  return saved
 }
 
 async function loadRuns() {
@@ -231,84 +263,140 @@ async function loadRuns() {
 }
 
 async function save() {
+  if (actionBusy.value) return false
+  actionBusy.value = true
   saving.value = true
   try {
-    const payload = {
-      endpoint: form.endpoint,
-      bucket: form.bucket,
-      prefix: form.prefix,
-      enabled: form.enabled,
-      include_system: form.include_system,
-      keep_daily_days: form.keep_daily_days,
-      keep_weekly_days: form.keep_weekly_days,
-    }
-    // 两个 AccessKey 留空就是「不改」。后端不接受「空串 = 清空」，
-    // 所以这里空值干脆不往上传，天然不会误清已有凭据。
-    if (akIdInput.value) payload.access_key_id = akIdInput.value
-    if (akSecretInput.value) payload.access_key_secret = akSecretInput.value
-    const saved = await api.saveBackupConfig(payload)
-    Object.assign(form, saved)
-    form.keep_daily_days = saved.keep_days.daily
-    form.keep_weekly_days = saved.keep_days.weekly
-    akIdInput.value = ''
-    akSecretInput.value = ''
+    await persistConfig()
     ElMessage.success('数据安全配置已保存')
-  } finally { saving.value = false }
+    return true
+  } catch {
+    return false
+  } finally {
+    saving.value = false
+    actionBusy.value = false
+  }
 }
 
 async function testConnection() {
+  if (actionBusy.value) return
+  actionBusy.value = true
   // 先把当前输入框里的内容存下去再测 —— 否则测的是磁盘上那份旧的，
   // 刚填完就点「测试」却因为用的是旧参数而失败，是最容易把人绕进去的一种。
-  await save()
-  testing.value = true
   try {
-    const r = await api.testBackupConnection()
-    ElMessage.success(r.message || '连接正常')
-  } finally { testing.value = false }
+    saving.value = true
+    try {
+      await persistConfig()
+      ElMessage.success('数据安全配置已保存')
+    } catch {
+      return
+    } finally {
+      saving.value = false
+    }
+    testing.value = true
+    try {
+      const r = await api.testBackupConnection()
+      ElMessage.success(r.message || '连接正常')
+    } catch {
+      // 失败文案由全局拦截器给出，入口只负责释放状态。
+    } finally {
+      testing.value = false
+    }
+  } finally {
+    actionBusy.value = false
+  }
 }
 
 async function clearKey() {
-  await ElMessageBox.confirm(
-    '清除后备份会立刻失败（第二天才会被发现）。确定清除 AccessKey 吗？',
-    '清除 AccessKey', { type: 'warning', confirmButtonText: '清除', cancelButtonText: '取消' },
-  )
-  saving.value = true
+  if (actionBusy.value) return
+  actionBusy.value = true
   try {
-    const saved = await api.saveBackupConfig({ clear_access_key: true })
-    Object.assign(form, saved)
-    akIdInput.value = ''
-    akSecretInput.value = ''
-    ElMessage.success('AccessKey 已清除')
-  } finally { saving.value = false }
+    try {
+      await ElMessageBox.confirm(
+        '清除后备份会立刻失败（第二天才会被发现）。确定清除 AccessKey 吗？',
+        '清除 AccessKey', { type: 'warning', confirmButtonText: '清除', cancelButtonText: '取消' },
+      )
+    } catch {
+      return
+    }
+    saving.value = true
+    try {
+      const saved = await api.saveBackupConfig({ clear_access_key: true })
+      applySavedConfig(saved)
+      akIdInput.value = ''
+      akSecretInput.value = ''
+      ElMessage.success('AccessKey 已清除')
+    } catch {
+      // 失败文案由全局拦截器给出。
+    } finally {
+      saving.value = false
+    }
+  } finally {
+    actionBusy.value = false
+  }
 }
 
 async function runNow() {
-  await ElMessageBox.confirm(
-    '现在会为每个账套导出一份压缩快照并上传到 OSS，账套较多时需要几分钟。确定开始吗？',
-    '立即备份', { type: 'info', confirmButtonText: '开始', cancelButtonText: '取消' },
-  )
-  running.value = true
+  if (actionBusy.value) return
+  actionBusy.value = true
   try {
-    const r = await api.triggerBackup()
-    ElMessage.success(r.message || '已开始')
-    // 备份在后台跑，这张表就是它的进度。轮询几轮就收工 —— 页面开着也不会一直转。
-    poll()
-  } finally { running.value = false }
+    try {
+      await ElMessageBox.confirm(
+        '现在会为每个账套导出一份压缩快照并上传到 OSS，账套较多时需要几分钟。确定开始吗？',
+        '立即备份', { type: 'info', confirmButtonText: '开始', cancelButtonText: '取消' },
+      )
+    } catch {
+      return
+    }
+    running.value = true
+    try {
+      const r = await api.triggerBackup()
+      ElMessage.success(r.message || '已开始')
+      // 备份在后台跑，这张表就是它的进度。轮询几轮就收工 —— 页面开着也不会一直转。
+      poll()
+    } catch {
+      // 失败文案由全局拦截器给出。
+    } finally {
+      running.value = false
+    }
+  } finally {
+    actionBusy.value = false
+  }
 }
 
 let timer = null
+let pollGeneration = 0
+function stopPolling() {
+  pollGeneration += 1
+  if (timer !== null) {
+    clearInterval(timer)
+    timer = null
+  }
+}
+
 function poll() {
-  clearInterval(timer)
+  stopPolling()
+  const mine = pollGeneration
   let tries = 0
+  let inFlight = false
   timer = setInterval(async () => {
-    tries += 1
-    await loadRuns()
-    // 最多轮询 40 次（每次 3 秒）。再久也没关系：记录留在表里，刷新页面能看到。
-    if (tries >= 40) clearInterval(timer)
+    if (inFlight) return
+    inFlight = true
+    try {
+      tries += 1
+      await loadRuns()
+    } catch {
+      // 单次轮询失败不终止后续重试，页面仍可手动刷新。
+    } finally {
+      inFlight = false
+    }
+    // 最多轮询 40 次（每次 3 秒）。旧轮次即使还有请求在途，也不能停掉新轮次。
+    if (mine === pollGeneration && tries >= 40) stopPolling()
   }, 3000)
 }
 
 onMounted(() => { loadConfig(); loadRuns() })
+onBeforeUnmount(stopPolling)
 </script>
 
 <style scoped>
