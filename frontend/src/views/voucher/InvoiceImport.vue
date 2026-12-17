@@ -824,8 +824,15 @@ const uploading = ref(false)
 const committing = ref(false)
 const previewing = ref(false)
 // 正在导出异常明细（按钮上的转圈）。导出会下载一个文件，
-// 用户等的是文件，所以按钮得给个「在动」的反馈。
-const exporting = ref(false)
+// 用户等的是文件，所以按钮得给个「在动」的反馈。按账套和批次记，
+// 切到别的批次时不能拿原批次的下载冒充当前批次还在处理。
+const exportingBatchKeys = ref(new Set())
+const exportKey = (bookId, batchId) => `${bookId}:${batchId}`
+const exporting = computed(() => {
+  const current = batch.value
+  if (!store.bookId || !current?.id) return false
+  return exportingBatchKeys.value.has(exportKey(store.bookId, current.id))
+})
 // 正在重新解析的那一张（按钮上的 loading）。用 id 而不是布尔量 ——
 // 一批几十张发票，哪一张转圈要能看出来。
 const reparsingId = ref(null)
@@ -1522,9 +1529,19 @@ async function recalculate() {
 // 导出这一批还没入账的发票明细（未入账、异常、可能重复记账、已忽略）。
 // 走带鉴权的下载（api/print.js 的 downloadFile），错误提示由它弹。
 async function exportExceptionDetail() {
-  if (!batch.value?.id) return
-  exporting.value = true
-  try { await invoiceApi.exportExceptions(store.bookId, batch.value.id) } finally { exporting.value = false }
+  const bookId = store.bookId
+  const batchId = batch.value?.id
+  if (!bookId || !batchId) return false
+  const key = exportKey(bookId, batchId)
+  if (exportingBatchKeys.value.has(key)) return false
+  exportingBatchKeys.value = new Set(exportingBatchKeys.value).add(key)
+  try {
+    return await invoiceApi.exportExceptions(bookId, batchId)
+  } finally {
+    const pending = new Set(exportingBatchKeys.value)
+    pending.delete(key)
+    exportingBatchKeys.value = pending
+  }
 }
 async function reparse(row) {
   if (reparsingId.value !== null || !store.bookId || !batch.value?.id) return

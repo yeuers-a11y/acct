@@ -90,7 +90,9 @@ t('按钮调的是导出那个动作', () => {
 })
 
 t('那个动作调的是接口层的导出', () => {
-  assert.match(VIEW, /invoiceApi\.exportExceptions\(store\.bookId, batch\.value\.id\)/)
+  const fn = VIEW.match(/async function exportExceptionDetail\(\)[\s\S]*?\n}/)
+  assert.ok(fn, '找不到 exportExceptionDetail')
+  assert.match(fn[0], /invoiceApi\.exportExceptions\(bookId, batchId\)/)
 })
 
 t('导出走带鉴权的下载（裸链接会 401）', () => {
