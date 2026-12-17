@@ -246,7 +246,7 @@ export function amountInputText(typed, next) {
 
 /** 这个金额是不是红字（负数）。落格显示、合计行、打印都按它决定上不上红。 */
 export function isNegativeAmount(v) {
-  return Number(v) < 0
+  return moneyCents(v) < 0n
 }
 
 /**
