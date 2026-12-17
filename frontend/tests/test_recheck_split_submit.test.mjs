@@ -65,6 +65,7 @@ function grabFn(name, src) {
 }
 
 const SUBMIT_SRC = grabFn('submit', DIALOG)
+const CLOSE_SRC = grabFn('close', DIALOG)
 
 console.log('== 抠取器自测（抠错了后面全是假绿）==')
 
@@ -155,6 +156,35 @@ t('**对称**：还不能确认（服务端没给可拆的地方）→ 一声不
 t('模板上那两颗也钉着（按钮灰着 + 转圈）', () => {
   assert.match(DIALOG, /:disabled="!canConfirm \|\| submitting"/, '按钮没被在途状态按住')
   assert.match(DIALOG, /:loading="submitting"/, '按钮没有转圈')
+})
+
+t('**行为**：拆分在途时 close 不能把弹窗关掉', () => {
+  const emitted = []
+  let value = true
+  const open = {
+    get value() { return value },
+    set value(next) { value = next; emitted.push(next) },
+  }
+  const factory = new Function('deps', `
+    const { submitting, open } = deps
+    ${CLOSE_SRC}
+    return close`)
+  const submitting = { value: true }
+  const close = factory({ submitting, open })
+  close()
+  assert.equal(value, true, '请求在途时仍把弹窗关掉了')
+  assert.deepEqual(emitted, [])
+  submitting.value = false
+  close()
+  assert.equal(value, false)
+  assert.deepEqual(emitted, [false])
+})
+
+t('拆分弹窗在途时冻结关闭、Esc、取消与切点', () => {
+  assert.match(DIALOG, /:close-on-press-escape="!submitting"/)
+  assert.match(DIALOG, /:show-close="!submitting"/)
+  assert.match(DIALOG, /<el-button :disabled="submitting" @click="close">取消<\/el-button>/)
+  assert.match(DIALOG, /<button[\s\S]{0,120}:disabled="submitting"[\s\S]{0,120}@click="atLine = i \+ 1"/)
 })
 
 for (const [name, fn] of tests) {

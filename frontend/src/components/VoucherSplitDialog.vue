@@ -12,6 +12,8 @@
     width="760px"
     align-center
     :close-on-click-modal="false"
+    :close-on-press-escape="!submitting"
+    :show-close="!submitting"
     @open="load"
   >
     <div class="vs">
@@ -42,6 +44,7 @@
                 <button
                   type="button"
                   class="vs__cut"
+                  :disabled="submitting"
                   :class="{ on: atLine === i + 1 }"
                   @click="atLine = i + 1"
                 >
@@ -80,7 +83,7 @@
     </div>
 
     <template #footer>
-      <el-button @click="close">取消</el-button>
+      <el-button :disabled="submitting" @click="close">取消</el-button>
       <!-- 在途守卫：双击「确认拆分」会并发两个 POST /vouchers/{id}/split，
            第二次看到凭证已被截短，当场回一句「分界处必须在第 1 行到第 n-1 行之间」——
            用户刚拆成功就看到一条红字报错（审计 §3.29）。 -->
@@ -172,6 +175,7 @@ async function load() {
 }
 
 function close() {
+  if (submitting.value) return
   open.value = false
 }
 
