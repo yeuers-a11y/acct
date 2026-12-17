@@ -780,6 +780,34 @@ def test_提交凭证提案时越界科目编号在校验层拒绝(db, book, sub
                   _payload(book, subjects, operations=operations))
 
 
+def test_修改凭证提案的越界凭证编号在校验层拒绝(db, book, subjects, admin_user):
+    token = _token(db, admin_user)
+    operation = {
+        "action": "update_voucher",
+        "voucher_id": 2147483648,
+        "expected_version": "v",
+        "voucher_date": WHEN,
+        "entries": _create_op(subjects)["entries"],
+    }
+
+    with pytest.raises(ValidationError):
+        _proposal(db, _principal(token, admin_user),
+                  _payload(book, subjects, operations=[operation]))
+
+
+def test_凭证提案的越界账套编号在校验层拒绝(db, book, subjects, admin_user):
+    token = _token(db, admin_user)
+
+    with pytest.raises(ValidationError):
+        _proposal(db, _principal(token, admin_user), svc.ProposalIn(
+            book_id=2147483648,
+            period_code=PERIOD,
+            idempotency_key="oversized-book",
+            reason="越界账套",
+            operations=[_create_op(subjects)],
+        ))
+
+
 def test_proposal_requires_enabled_flag(db, book, subjects, admin_user,
                                         monkeypatch):
     token = _token(db, admin_user)

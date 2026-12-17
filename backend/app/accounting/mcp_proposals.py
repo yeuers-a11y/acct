@@ -181,7 +181,7 @@ class ProposalOperationIn(BaseModel):
 
     action: Literal["create_voucher", "update_voucher", "delete_voucher"]
     #: 修改/删除时必须给；新增时**必须为空**（不允许夹带身份/对象）。
-    voucher_id: Optional[int] = Field(default=None, gt=0)
+    voucher_id: Optional[int] = Field(default=None, ge=1, le=DB_INT_MAX)
     #: 修改/删除时的乐观锁令牌（``accounting.vouchers.version_token``）。
     expected_version: Optional[str] = Field(default=None, max_length=64)
     #: 新增/修改必填；删除时必须为空。
@@ -231,7 +231,7 @@ class ProposalOperationIn(BaseModel):
 class ProposalIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    book_id: int = Field(gt=0)
+    book_id: int = Field(ge=1, le=DB_INT_MAX)
     #: 提案范围**均可省略**：都不给时按每条操作的日期（或原凭证所在期）自动落期，
     #: **支持跨年度**批量修改；显式给 ``year`` / ``period_code`` 时仍作为范围守卫。
     year: Optional[int] = Field(default=None, ge=1900, le=9999)
