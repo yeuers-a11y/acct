@@ -148,6 +148,15 @@ def _id_list(value, message: str):
     return value
 
 
+def _sort_no(value) -> int:
+    """把展示排序号收进数据库 INTEGER 范围；非法值回到默认次序 0。"""
+    try:
+        number = int(value or 0)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    return max(-DB_INT_MAX - 1, min(number, DB_INT_MAX))
+
+
 def _period_label(year, month):
     return "%d年%d月" % (year, month)
 
@@ -396,7 +405,7 @@ def _clean_rule(payload, existing=None):
         "start_label": start_label,
         "end_label": end_label,
         "note": _text(payload.get("note"))[:200],
-        "sort_no": int(payload.get("sort_no") or 0),
+        "sort_no": _sort_no(payload.get("sort_no")),
     }
 
 
@@ -988,10 +997,7 @@ def _clean_plan(payload):
     if not isinstance(attachments, int) or isinstance(attachments, bool):
         attachments = 1
     attachments = max(0, min(attachments, 99))
-    try:
-        sort_no = int(payload.get("sort_no") or 0)
-    except (TypeError, ValueError):
-        sort_no = 0
+    sort_no = _sort_no(payload.get("sort_no"))
     return {
         "name": name,
         "total_amount": _money(total),

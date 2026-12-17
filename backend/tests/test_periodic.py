@@ -411,3 +411,26 @@ def test_周期记账请求体编号与筛选编号越界被拒绝(
             json={"book_id": book.id, "year": 2026, "month": 1, key: [HUGE]})
         assert response.status_code == 422, (
             url, response.status_code, response.text[:200])
+
+
+def test_周期记账排序号无效或越界时安全规整(periodic, client, auth, book):
+    """排序号是展示次序，不是记账字段；非法或挤出 int32 时不能落成 500。"""
+    cases = (
+        ("not-an-int", 0),
+        (HUGE, 2_147_483_647),
+        (-HUGE, -2_147_483_648),
+    )
+    for index, (sort_no, expected) in enumerate(cases):
+        response = client.post(
+            periodic + "/rules", headers=auth,
+            json=_rule_payload(book, name=f"排序规则{index}", sort_no=sort_no))
+        assert response.status_code == 200, (
+            "rule", sort_no, response.status_code, response.text[:300])
+        assert response.json()["sort_no"] == expected, response.json()
+
+        response = client.post(
+            periodic + "/plans", headers=auth,
+            json=_plan_payload(book, name=f"排序计划{index}", sort_no=sort_no))
+        assert response.status_code == 200, (
+            "plan", sort_no, response.status_code, response.text[:300])
+        assert response.json()["sort_no"] == expected, response.json()
