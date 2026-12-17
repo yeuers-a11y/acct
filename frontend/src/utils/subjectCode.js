@@ -49,11 +49,17 @@ export function segmentOf(rule, level) {
  * 注意 children 要用树上的嵌套结构，不能按 parent_id 过滤 ——
  * /subjects 返回的树节点里没有 parent_id，按它过滤会一个子节点都找不到，
  * 每次新增都从 01 重新开始。
+ *
+ * 当前段排满后返回空串，像连续接号一样交给用户自己敲；不能截掉最高位再
+ * 回绕到 00。
  */
 export function nextCode(rule, parent, tree) {
   const level = parent ? (parent.level || 1) + 1 : 1
   const width = segmentOf(rule, level)
-  const pad = (n) => String(n).padStart(width, '0').slice(-width)
+  const pad = (n) => {
+    const text = String(n)
+    return text.length <= width ? text.padStart(width, '0') : ''
+  }
 
   if (!parent) {
     let max = 0
@@ -73,7 +79,8 @@ export function nextCode(rule, parent, tree) {
     const tail = String(c.code).slice(String(parent.code).length)
     if (/^\d+$/.test(tail)) max = Math.max(max, parseInt(tail, 10))
   }
-  return String(parent.code) + pad(Math.max(max + 1, 1))
+  const tail = pad(Math.max(max + 1, 1))
+  return tail ? String(parent.code) + tail : ''
 }
 
 /**
