@@ -108,6 +108,9 @@ function harness(over = {}) {
     reports: { value: [] },
     previewSubjectId: { value: 99 },
     previewReportId: { value: 99 },
+    previewHtml: { value: '' },
+    previewError: { value: '' },
+    invalidatePreview: () => {},
     runTemplateList: listGuard.run,
     isTemplateListStale: listGuard.isStale,
     invalidateTemplateList: listGuard.invalidate,
@@ -135,6 +138,7 @@ function harness(over = {}) {
     const {
       store, scope, templateId, list, tpl, savedSnapshot, selectedId, activeSlot,
       meta, subjects, reports, previewSubjectId, previewReportId,
+      previewHtml, previewError, invalidatePreview,
       runTemplateList, isTemplateListStale, invalidateTemplateList,
       runTemplateDetail, isTemplateDetailStale, invalidateTemplateDetail,
       runPreviewData, isPreviewDataStale, invalidatePreviewData,

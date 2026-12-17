@@ -470,8 +470,7 @@ const saveHint = computed(() => {
  */
 let previewTimer = null
 function onEdit() {
-  clearTimeout(previewTimer)
-  previewTimer = setTimeout(refreshPreview, 200)
+  schedulePreview(200)
 }
 
 /** 新增元素：id 必须唯一，且父组件持有数组，所以在这里生成。 */
@@ -563,6 +562,7 @@ async function onScopeChange() {
 
 async function loadTemplate(id) {
   clearTimeout(previewTimer)
+  invalidatePreview(true)
   const bookId = store.bookId
   const requestedScope = scope.value
   if (!bookId) {
@@ -643,7 +643,17 @@ function normalize() {
   schedulePreview()
 }
 
-function schedulePreview(delay = 250) {
+function invalidatePreview(clear = false) {
+  previewToken += 1
+  previewing.value = false
+  if (clear) {
+    previewHtml.value = ''
+    previewError.value = ''
+  }
+}
+
+function schedulePreview(delay = 250, clear = false) {
+  invalidatePreview(clear)
   clearTimeout(previewTimer)
   previewTimer = setTimeout(refreshPreview, delay)
 }
@@ -760,16 +770,17 @@ function previewPayload() {
 }
 
 async function refreshPreview() {
-  if (!store.bookId) return
+  const bookId = store.bookId
+  if (!bookId) return
   const token = ++previewToken
   previewing.value = true
   try {
-    const html = await printApi.previewHtml(store.bookId, previewPayload())
-    if (token !== previewToken) return              // 过期响应直接丢弃，避免旧结果盖掉新的
+    const html = await printApi.previewHtml(bookId, previewPayload())
+    if (token !== previewToken || store.bookId !== bookId) return
     previewHtml.value = html
     previewError.value = ''
   } catch (e) {
-    if (token !== previewToken) return
+    if (token !== previewToken || store.bookId !== bookId) return
     const detail = e.response?.data?.detail
     // 草稿处于半成品状态（列全删了、科目没选）是正常编辑过程，
     // 就地显示原因即可，不该弹一个红色报错打断。
@@ -1043,9 +1054,10 @@ onMounted(async () => {
 })
 
 // 顶栏切期间，预览跟着走 —— 期间不再是页面里的独立控件了
-watch(() => previewPeriodId.value, () => schedulePreview(0))
+watch(() => previewPeriodId.value, () => schedulePreview(0, true))
 
 watch(() => store.bookId, async () => {
+  invalidatePreview(true)
   if (store.bookId) {
     await loadTemplates()
     await loadPreviewData()
@@ -1074,6 +1086,7 @@ function toggleRail() {
 onMounted(() => { syncRail(); window.addEventListener('resize', syncRail) })
 onBeforeUnmount(() => {
   clearTimeout(previewTimer)
+  invalidatePreview()
   invalidateTemplateList()
   invalidateTemplateDetail()
   invalidatePreviewData()
