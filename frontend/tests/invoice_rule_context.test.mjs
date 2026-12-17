@@ -57,12 +57,19 @@ async function waitUntil(predicate, message) {
 
 function makeHarness(handlers = {}) {
   const calls = {
-    creates: [], deletes: [], lists: [], unmatched: [],
+    creates: [], deletes: [], lists: [], unmatched: [], confirms: [],
     success: [], warning: [],
   }
   const store = { bookId: 7, currentPeriod: { year: 2026, month: 12 } }
   const tab = ref('rules')
   const savingRule = ref(false)
+  const deletingRuleId = ref(null)
+  const quickSaving = ref(false)
+  const ruleMutationBusy = {
+    get value() {
+      return savingRule.value || quickSaving.value || deletingRuleId.value !== null
+    },
+  }
   const ruleVisible = ref(true)
   const ruleForm = {
     match_type: 'SELLER',
@@ -104,14 +111,15 @@ function makeHarness(handlers = {}) {
   }
   const ElMessageBox = {
     confirm(...args) {
+      calls.confirms.push(args)
       return (handlers.confirm || (async () => {}))(...args)
     },
   }
   const functions = new Function('deps', `
     let unmatchedSeq = 0
     const {
-      store, periodParams, tab, savingRule, ruleVisible, ruleForm, rules, unmatchedRows,
-      invoiceApi, ElMessage, ElMessageBox,
+      store, periodParams, tab, savingRule, deletingRuleId, ruleMutationBusy,
+      ruleVisible, ruleForm, rules, unmatchedRows, invoiceApi, ElMessage, ElMessageBox,
     } = deps
     ${[
       'rulePageContext', 'sameRulePageContext', 'refreshUnmatched',
@@ -123,6 +131,8 @@ function makeHarness(handlers = {}) {
     periodParams,
     tab,
     savingRule,
+    deletingRuleId,
+    ruleMutationBusy,
     ruleVisible,
     ruleForm,
     rules,
@@ -137,6 +147,8 @@ function makeHarness(handlers = {}) {
     store,
     tab,
     savingRule,
+    deletingRuleId,
+    ruleMutationBusy,
     ruleVisible,
     ruleForm,
     rules,
@@ -227,6 +239,52 @@ await test('保存按钮在途再次触发只发一趟规则请求', async () =>
   await Promise.all([first, second])
 })
 
+await test('规则删除确认框打开前取得写锁，连续点击只弹一次确认框', async () => {
+  const answer = deferred()
+  const page = makeHarness({ confirm: () => answer.promise })
+  const row = { id: 1, keyword: '旧规则' }
+  const first = page.removeRule(row)
+  const second = page.removeRule(row)
+
+  assert.equal(page.calls.confirms.length, 1)
+  assert.equal(page.deletingRuleId.value, 1)
+  assert.equal(page.ruleMutationBusy.value, true)
+  answer.resolve()
+  await Promise.all([first, second])
+
+  assert.equal(page.calls.deletes.length, 1)
+  assert.equal(page.deletingRuleId.value, null)
+  assert.equal(page.ruleMutationBusy.value, false)
+})
+
+await test('规则删除请求在途时禁止同时手工新增规则', async () => {
+  const reply = deferred()
+  const page = makeHarness({ delete: () => reply.promise })
+  const running = page.removeRule({ id: 1, keyword: '旧规则' })
+  await waitUntil(() => page.calls.deletes.length === 1, '没有发出删规则请求')
+
+  await page.createRule()
+  assert.equal(page.calls.creates.length, 0)
+  assert.equal(page.savingRule.value, false)
+
+  reply.resolve({})
+  await running
+  assert.equal(page.deletingRuleId.value, null)
+})
+
+await test('规则删除失败也释放写锁，允许用户重新操作', async () => {
+  const page = makeHarness({
+    delete: async () => { throw new Error('delete failed') },
+  })
+
+  await assert.rejects(
+    page.removeRule({ id: 1, keyword: '旧规则' }),
+    /delete failed/,
+  )
+  assert.equal(page.deletingRuleId.value, null)
+  assert.equal(page.ruleMutationBusy.value, false)
+})
+
 await test('删除确认被取消时静默结束，不发删除请求', async () => {
   const page = makeHarness({
     confirm: async () => { throw new Error('cancel') },
@@ -235,6 +293,8 @@ await test('删除确认被取消时静默结束，不发删除请求', async ()
 
   assert.equal(page.calls.deletes.length, 0)
   assert.equal(page.calls.lists.length, 0)
+  assert.equal(page.deletingRuleId.value, null)
+  assert.equal(page.ruleMutationBusy.value, false)
 })
 
 await test('删除确认期间切账套，确认后不再删除旧规则', async () => {
@@ -329,6 +389,12 @@ await test('手工建规则期间冻结表单、取消和全部关闭入口', ()
   assert.match(PAGE, /<el-form :model="ruleForm" label-width="90px" :disabled="savingRule">/)
   assert.match(PAGE, /<el-button :disabled="savingRule" @click="ruleVisible = false">取消<\/el-button>/)
   assert.match(PAGE, /:loading="savingRule" :disabled="savingRule" @click="createRule"/)
+})
+
+await test('规则写操作期间禁用新增与删除入口，删除中的行显示加载态', () => {
+  assert.match(PAGE, /<el-button type="primary" :disabled="!store\.canWrite \|\| ruleMutationBusy" @click="openRuleEntry">/)
+  assert.match(PAGE, /<el-button link type="danger" :loading="deletingRuleId === row\.id"/)
+  assert.match(PAGE, /:disabled="!store\.canWrite \|\| ruleMutationBusy"[\s\S]*?@click="removeRule\(row\)"/)
 })
 
 console.log(`\n${fail === 0 ? 'OK' : 'FAIL'}  invoice_rule_context: ${pass} passed, ${fail} failed`)

@@ -228,7 +228,7 @@
                   照着票把科目和规则一起定下来，不用来回跑两趟；一张都
                   不剩时，它开原来手工加一条规则那个弹窗。
                 -->
-                <el-button type="primary" :disabled="!store.canWrite" @click="openRuleEntry">
+                <el-button type="primary" :disabled="!store.canWrite || ruleMutationBusy" @click="openRuleEntry">
                   <el-icon><Plus /></el-icon>新增规则
                 </el-button>
               </div>
@@ -251,7 +251,9 @@
             </el-table-column>
             <el-table-column label="操作" width="110" fixed="right">
               <template #default="{ row }">
-                <el-button link type="danger" :disabled="!store.canWrite" @click="removeRule(row)">删除</el-button>
+                <el-button link type="danger" :loading="deletingRuleId === row.id"
+                           :disabled="!store.canWrite || ruleMutationBusy"
+                           @click="removeRule(row)">删除</el-button>
               </template>
             </el-table-column>
           </el-table>
@@ -856,6 +858,7 @@ const batchMutationBusy = computed(() => (
   || savingDateId.value !== null
 ))
 const savingRule = ref(false)
+const deletingRuleId = ref(null)
 // 兜底科目也在这里：saveConfig 整个 config 提交，少一个字段就等于把那一项清空。
 const config = reactive({
   taxpayer_id: '',
@@ -968,6 +971,9 @@ let unmatchedSeq = 0
 const quickVisible = ref(false)
 const quickRows = ref([])
 const quickSaving = ref(false)
+const ruleMutationBusy = computed(() => (
+  savingRule.value || quickSaving.value || deletingRuleId.value !== null
+))
 // 正在为哪一行建科目（弹窗保存后要把新科目填回这一行）。
 const quickSubjectRow = ref(null)
 const quickSubjectVisible = ref(false)
@@ -1677,10 +1683,15 @@ async function discard() {
  * 科目和规则一起定下来；一张都不剩 → 走手工加一条规则那个弹窗。
  */
 function openRuleEntry() {
+  if (ruleMutationBusy.value) return
   if (unmatchedRows.value.length) openQuickCreate()
   else openRule()
 }
-function openRule() { Object.assign(ruleForm, { match_type: 'SELLER', invoice_type: 'BOTH', keyword: '', subject_id: null, priority: 0, active: true }); ruleVisible.value = true }
+function openRule() {
+  if (ruleMutationBusy.value) return
+  Object.assign(ruleForm, { match_type: 'SELLER', invoice_type: 'BOTH', keyword: '', subject_id: null, priority: 0, active: true })
+  ruleVisible.value = true
+}
 
 function rulePageContext(bookId = store.bookId, params = periodParams.value) {
   return {
@@ -1701,7 +1712,7 @@ function sameRulePageContext(context) {
 }
 
 async function createRule() {
-  if (savingRule.value) return
+  if (ruleMutationBusy.value) return
   if (!ruleForm.keyword.trim() || !ruleForm.subject_id) { ElMessage.warning('请填写关键词并选择科目'); return }
   const context = rulePageContext()
   if (!context.bookId || context.tab !== 'rules') return
@@ -1729,30 +1740,36 @@ async function createRule() {
   } finally { savingRule.value = false }
 }
 async function removeRule(row) {
+  if (ruleMutationBusy.value) return
   const context = rulePageContext()
   if (!context.bookId || context.tab !== 'rules') return
+  deletingRuleId.value = row.id
   try {
-    await ElMessageBox.confirm(`确认删除规则「${row.keyword}」吗？`, '删除规则', { type: 'warning' })
-  } catch {
-    return
+    try {
+      await ElMessageBox.confirm(`确认删除规则「${row.keyword}」吗？`, '删除规则', { type: 'warning' })
+    } catch {
+      return
+    }
+    if (!sameRulePageContext(context)) {
+      ElMessage.warning('账套、期间或页签已切换，未删除原规则')
+      return
+    }
+    await invoiceApi.deleteRule(context.bookId, row.id)
+    if (!sameRulePageContext(context)) {
+      ElMessage.success('原账套的规则已删除')
+      return
+    }
+    const ruleRows = await invoiceApi.listRules(context.bookId)
+    if (!sameRulePageContext(context)) {
+      ElMessage.success('原账套的规则已删除')
+      return
+    }
+    rules.value = ruleRows
+    await refreshUnmatched(context)
+    if (!sameRulePageContext(context)) ElMessage.success('原账套的规则已删除')
+  } finally {
+    if (deletingRuleId.value === row.id) deletingRuleId.value = null
   }
-  if (!sameRulePageContext(context)) {
-    ElMessage.warning('账套、期间或页签已切换，未删除原规则')
-    return
-  }
-  await invoiceApi.deleteRule(context.bookId, row.id)
-  if (!sameRulePageContext(context)) {
-    ElMessage.success('原账套的规则已删除')
-    return
-  }
-  const ruleRows = await invoiceApi.listRules(context.bookId)
-  if (!sameRulePageContext(context)) {
-    ElMessage.success('原账套的规则已删除')
-    return
-  }
-  rules.value = ruleRows
-  await refreshUnmatched(context)
-  if (!sameRulePageContext(context)) ElMessage.success('原账套的规则已删除')
 }
 
 /** 本会计期间还没配上规则的发票，「新增规则」入口与快速弹窗都看它。 */
@@ -1863,7 +1880,7 @@ function onQuickSubjectSaved(created) {
  * 规则是一条条提交的，失败的那几条点名出来，已经建好的不回滚。
  */
 async function saveQuickRules() {
-  if (quickSaving.value) return
+  if (ruleMutationBusy.value) return
   const context = rulePageContext()
   if (!context.bookId || !context.year || !context.month || context.tab !== 'rules') return
   const groups = quickRows.value

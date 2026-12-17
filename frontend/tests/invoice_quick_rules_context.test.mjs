@@ -81,6 +81,13 @@ function makeHarness(handlers = {}) {
     },
   ])
   const quickSaving = ref(false)
+  const savingRule = ref(false)
+  const deletingRuleId = ref(null)
+  const ruleMutationBusy = {
+    get value() {
+      return savingRule.value || quickSaving.value || deletingRuleId.value !== null
+    },
+  }
   const quickVisible = ref(true)
   const quickSubjectRow = ref(null)
   const quickSubjectVisible = ref(false)
@@ -130,7 +137,7 @@ function makeHarness(handlers = {}) {
     let subjectTreeContext = ''
     let quickSubjectSeq = 0
     const {
-      store, periodParams, tab, quickRows, quickSaving, quickVisible,
+      store, periodParams, tab, quickRows, quickSaving, ruleMutationBusy, quickVisible,
       quickSubjectRow, quickSubjectVisible, quickSubjectPreset, subjectTree,
       subjects, rules, history, unmatchedRows, batch, overrides,
       invoiceApi, subjectApi, ElMessage,
@@ -150,6 +157,7 @@ function makeHarness(handlers = {}) {
     tab,
     quickRows,
     quickSaving,
+    ruleMutationBusy,
     quickVisible,
     quickSubjectRow,
     quickSubjectVisible,
@@ -172,6 +180,9 @@ function makeHarness(handlers = {}) {
     tab,
     quickRows,
     quickSaving,
+    savingRule,
+    deletingRuleId,
+    ruleMutationBusy,
     quickVisible,
     quickSubjectRow,
     quickSubjectVisible,
