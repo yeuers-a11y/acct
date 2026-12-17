@@ -77,9 +77,13 @@ def parse_code_rule(rule: Optional[str]) -> list[int]:
     parts: list[int] = []
     for chunk in str(rule or "").split("-"):
         chunk = chunk.strip()
-        if chunk.isdigit() and int(chunk) > 0:
-            parts.append(int(chunk))
-    return parts or list(DEFAULT_CODE_RULE)
+        if not chunk.isdigit():
+            return list(DEFAULT_CODE_RULE)
+        width = int(chunk)
+        if not 1 <= width <= 8:
+            return list(DEFAULT_CODE_RULE)
+        parts.append(width)
+    return parts
 
 
 def code_rule_of(db: Session, book: Book, year: int) -> list[int]:

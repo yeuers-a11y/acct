@@ -73,7 +73,8 @@ class BookIn(BaseModel):
     # 数字串 —— 超长值一路走到 INSERT 才被 PostgreSQL 截断（sqlstate 22001
     # StringDataRightTruncation），全局处理器把它翻成 **500**，
     # 用户看到的是「数据库内部错误」而不是「编码规则太长」。
-    subject_code_rule: str = Field("4-2-2-2", max_length=32, pattern=r"^\d+(-\d+)*$")
+    subject_code_rule: str = Field(
+        "4-2-2-2", max_length=32, pattern=r"^[1-8](-[1-8])*$")
 
 
 class BookEditIn(BaseModel):
@@ -85,7 +86,7 @@ class BookEditIn(BaseModel):
     # 改了规则只影响**今后**新增科目的自动接号，已有科目的编码一律不动
     # （长度上限同 ``BookIn.subject_code_rule``，理由见那里）
     subject_code_rule: Optional[str] = Field(
-        default=None, max_length=32, pattern=r"^\d+(-\d+)*$")
+        default=None, max_length=32, pattern=r"^[1-8](-[1-8])*$")
 
     def changes(self) -> dict:
         return {k: v for k, v in self.model_dump().items() if v is not None}
