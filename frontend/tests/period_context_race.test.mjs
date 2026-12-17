@@ -131,6 +131,7 @@ function carryHarness({ ask, apiResult, loadPeriods }) {
     prevPeriod: { value: { code: '2025-12' } },
     carryInfo: { value: { has: false, vouchers: [] } },
     carrying: { value: false },
+    operating: { value: false },
     ask,
     api: { carryForward: apiResult },
     storeLoadPeriods: loadPeriods,
@@ -145,14 +146,14 @@ function carryHarness({ ask, apiResult, loadPeriods }) {
   }
   const doCarry = new Function('deps', `
     const {
-      store, prevBlocked, prevPeriod, carryInfo, carrying, ask, api,
+      store, prevBlocked, prevPeriod, carryInfo, carrying, operating, ask, api,
       loadCarryInfo, ElMessage, failureText, Switch,
     } = deps
     store.loadPeriods = deps.storeLoadPeriods
     ${grabFn('doCarry')}
     return doCarry
   `)(deps)
-  return { store, said, carrying: deps.carrying, doCarry }
+  return { store, said, carrying: deps.carrying, operating: deps.operating, doCarry }
 }
 
 test('结转确认框打开期间换账套，确认后不再发请求', async () => {
@@ -170,6 +171,29 @@ test('结转确认框打开期间换账套，确认后不再发请求', async ()
   await request
 
   assert.equal(calls, 0)
+  assert.equal(page.carrying.value, false)
+})
+
+test('结转确认框打开时再次点击只弹一次，也不会覆盖原确认会话', async () => {
+  const answer = deferred()
+  let asks = 0
+  const page = carryHarness({
+    ask: () => {
+      asks += 1
+      return answer.promise
+    },
+    apiResult: async () => ({ replaced: false, vouchers: ['记-1'] }),
+    loadPeriods: async () => {},
+  })
+
+  const first = page.doCarry()
+  const second = page.doCarry()
+  assert.equal(asks, 1)
+  assert.equal(page.operating.value, true)
+  answer.resolve(false)
+  await Promise.all([first, second])
+
+  assert.equal(page.operating.value, false)
   assert.equal(page.carrying.value, false)
 })
 

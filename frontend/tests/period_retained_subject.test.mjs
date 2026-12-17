@@ -54,7 +54,7 @@ t('下拉第一项是「自动识别」（选它 = 回到系统的自动口径�
 t('找不到未分配利润科目时整行转琥珀色，按钮禁用并说清要先设', () => {
   assert.ok(/:class="\{ warn: retainedMissing \}"/.test(yearTile), '缺科目时这一行没有转成警示色')
   assert.ok(/retainedMissing \? '先设未分配利润科目'/.test(yearTile), '按钮没有说清「先设未分配利润科目」')
-  assert.ok(/:disabled="!store\.canWrite \|\| retainedMissing"/.test(yearTile),
+  assert.ok(/:disabled="!store\.canWrite \|\| operating \|\| retainedMissing"/.test(yearTile),
     '缺科目时按钮没禁用 —— 点下去只会撞一句后端报错')
 })
 

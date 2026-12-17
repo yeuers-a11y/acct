@@ -53,7 +53,7 @@ t('下拉里第一项是「自动识别」，而且它是一个真选项', () =>
 t('选中即生效：改值直接调接口，没有「保存」按钮', () => {
   assert.match(PERIOD, /@change="onProfitChange"/)
   assert.match(PERIOD, /async function onProfitChange\(code\)/)
-  assert.match(PERIOD, /api\.setProfitSubject\(store\.bookId, cur\.year,/)
+  assert.match(PERIOD, /api\.setProfitSubject\(bookId, year,/)
   // 失败时把下拉拨回原值：界面上留着一个没存上的选择，
   // 用户会以为已经改了（然后结转时冲错了科目）。
   assert.match(PERIOD, /profitFormCode\.value = before \|\| AUTO/)
