@@ -37,20 +37,52 @@ function deferred() {
   return { promise, resolve }
 }
 
+const STALE = Symbol('stale')
+function makeLatest() {
+  let seq = 0
+  const loading = { value: false }
+  const run = async (task) => {
+    const mine = ++seq
+    loading.value = true
+    try {
+      const value = await task()
+      return mine === seq ? value : STALE
+    } catch (error) {
+      if (mine !== seq) return STALE
+      throw error
+    } finally {
+      if (mine === seq) loading.value = false
+    }
+  }
+  return {
+    loading,
+    run,
+    isStale: (value) => value === STALE,
+    invalidate() {
+      seq++
+      loading.value = false
+    },
+  }
+}
+
 test('科目下拉响应落地前换了账套，旧账套科目不能覆盖新账套', async () => {
   const reply = deferred()
   const profitSubjects = { value: [] }
-  const profitLoading = { value: false }
+  const latest = makeLatest()
   const store = { bookId: 1, currentPeriod: { year: 2026 } }
   const loadProfitSubjects = new Function('deps', `
-    const { store, profitSubjects, profitLoading, subjectApi } = deps
+    const {
+      store, profitSubjects, subjectApi, runProfitSubjectsLoad,
+      isProfitSubjectsStale,
+    } = deps
     ${grabFn('loadProfitSubjects')}
     return loadProfitSubjects
   `)({
     store,
     profitSubjects,
-    profitLoading,
     subjectApi: { subjectFlat: () => reply.promise },
+    runProfitSubjectsLoad: latest.run,
+    isProfitSubjectsStale: latest.isStale,
   })
 
   const request = loadProfitSubjects(1, 2026)
@@ -62,17 +94,21 @@ test('科目下拉响应落地前换了账套，旧账套科目不能覆盖新�
 
   const retainedReply = deferred()
   const retainedSubjects = { value: [] }
-  const retainedLoading = { value: false }
+  const retainedLatest = makeLatest()
   const retainedStore = { bookId: 1, currentYear: 2026 }
   const loadRetainedSubjects = new Function('deps', `
-    const { store, retainedSubjects, retainedLoading, subjectApi } = deps
+    const {
+      store, retainedSubjects, subjectApi, runRetainedSubjectsLoad,
+      isRetainedSubjectsStale,
+    } = deps
     ${grabFn('loadRetainedSubjects')}
     return loadRetainedSubjects
   `)({
     store: retainedStore,
     retainedSubjects,
-    retainedLoading,
     subjectApi: { subjectFlat: () => retainedReply.promise },
+    runRetainedSubjectsLoad: retainedLatest.run,
+    isRetainedSubjectsStale: retainedLatest.isStale,
   })
 
   const retainedRequest = loadRetainedSubjects(1, 2026)
@@ -88,12 +124,14 @@ test('科目设置写请求返回前换了账套，旧结果不写当前页面',
   const profit = { value: { setting_code: '' } }
   const profitFormCode = { value: 'AUTO' }
   const profitAsked = { value: false }
+  const operating = { value: false }
+  const savingProfit = { value: false }
   const messages = []
   const store = { bookId: 1, currentPeriod: { year: 2026 } }
   const onProfitChange = new Function('deps', `
     const {
       store, profit, profitFormCode, profitAsked, api, ElMessage,
-      failureText, AUTO,
+      failureText, AUTO, operating, savingProfit,
     } = deps
     ${grabFn('onProfitChange')}
     return onProfitChange
@@ -102,6 +140,8 @@ test('科目设置写请求返回前换了账套，旧结果不写当前页面',
     profit,
     profitFormCode,
     profitAsked,
+    operating,
+    savingProfit,
     api: { setProfitSubject: () => reply.promise },
     ElMessage: { success: text => messages.push(text), error: text => messages.push(text) },
     failureText: (_error, fallback) => fallback,

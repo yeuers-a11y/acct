@@ -49,13 +49,14 @@
         <div class="tile-profit" :class="{ warn: profitMissing }">
           <span class="tile-profit-label">本年利润</span>
           <el-select v-model="profitFormCode" class="tile-profit-select" size="small"
-                     filterable :loading="profitLoading" :disabled="!store.canWrite || operating"
+                     filterable :loading="profitLoading || savingProfit"
+                     :disabled="!store.canWrite || operating || savingProfit"
                      popper-class="profit-subject-popper" @change="onProfitChange">
             <el-option v-for="o in profitOptions" :key="o.key" :value="o.code" :label="o.name" />
           </el-select>
         </div>
         <el-button class="tile-btn" type="primary" :loading="carrying"
-                   :disabled="!store.canWrite || operating || store.currentPeriod?.locked || prevBlocked || profitMissing"
+                   :disabled="!store.canWrite || operating || savingProfit || store.currentPeriod?.locked || prevBlocked || profitMissing"
                    @click="doCarry">
           {{ prevBlocked ? '先结上一月'
              : (profitMissing ? '先设本年利润科目'
@@ -131,13 +132,14 @@
         <div class="tile-profit" :class="{ warn: retainedMissing }">
           <span class="tile-profit-label">未分配利润</span>
           <el-select v-model="retainedFormCode" class="tile-profit-select" size="small"
-                     filterable :loading="retainedLoading" :disabled="!store.canWrite || operating"
+                     filterable :loading="retainedLoading || savingRetained"
+                     :disabled="!store.canWrite || operating || savingRetained"
                      popper-class="profit-subject-popper" @change="onRetainedChange">
             <el-option v-for="o in retainedOptions" :key="o.key" :value="o.code" :label="o.name" />
           </el-select>
         </div>
         <el-button class="tile-btn" :loading="yearEnding"
-                   :disabled="!store.canWrite || operating || retainedMissing" @click="doYearEnd">
+                   :disabled="!store.canWrite || operating || savingRetained || retainedMissing" @click="doYearEnd">
           {{ retainedMissing ? '先设未分配利润科目' : `结转到 ${store.currentYear + 1} 年` }}
         </el-button>
       </div>
@@ -187,6 +189,7 @@ import { ElMessage } from 'element-plus'
 import * as api from '@/api/book'
 import * as subjectApi from '@/api/subject'
 import { voucherPeriodCheck } from '@/api/voucher'
+import { useLatestLoad } from '@/composables/useLatestLoad'
 import { useSessionStore } from '@/stores/session'
 import { failureText } from '@/utils/errorText'
 import { fmt } from '@/utils/format'
@@ -279,9 +282,20 @@ function monthClass(p) {
  */
 const profit = ref(null)
 const profitAsked = ref(false)
-const profitLoading = ref(false)
+const savingProfit = ref(false)
 /** 这一年的**末级科目**（凭证只记在末级上，所以只给末级）。 */
 const profitSubjects = ref([])
+const {
+  run: runProfitLoad,
+  isStale: isProfitLoadStale,
+  invalidate: invalidateProfitLoad,
+} = useLatestLoad('period/profit-info')
+const {
+  loading: profitLoading,
+  run: runProfitSubjectsLoad,
+  isStale: isProfitSubjectsStale,
+  invalidate: invalidateProfitSubjectsLoad,
+} = useLatestLoad('period/profit-subjects')
 
 /** 确实找不到本年利润科目（**不是**「还没问过」）。 */
 const profitMissing = computed(() => profitAsked.value && !!profit.value && !profit.value.subject)
@@ -332,6 +346,9 @@ const profitOptions = computed(() => {
 async function loadProfit() {
   const cur = store.currentPeriod
   if (!cur) {
+    invalidateProfitLoad()
+    invalidateProfitSubjectsLoad()
+    profitSubjects.value = []
     profit.value = null
     profitAsked.value = true
     return
@@ -339,20 +356,21 @@ async function loadProfit() {
   const bookId = store.bookId
   const year = cur.year
   try {
-    const r = await api.getProfitSubject(bookId, year)
-    // 切账套/切年份时旧请求可能后到，迟到的响应会盖掉新状态
-    if (store.bookId !== bookId || store.currentPeriod?.year !== year) return
+    const r = await runProfitLoad(() => api.getProfitSubject(bookId, year))
+    if (isProfitLoadStale(r)
+      || store.bookId !== bookId
+      || store.currentPeriod?.year !== year) return
     profit.value = r
     // 下拉当前值 = 手工设定值（没有设定就是自动识别）
     profitFormCode.value = r.setting_code || AUTO
+    profitAsked.value = true
     loadProfitSubjects(bookId, year)
   } catch {
     if (store.bookId !== bookId || store.currentPeriod?.year !== year) return
     // 问过了但没问到：状态按「未知」处理，**不**当成「没有本年利润科目」——
     // 把网络故障说成「你这本账缺科目」，用户会去查一个不存在的问题。
     profit.value = null
-  } finally {
-    if (store.bookId === bookId && store.currentPeriod?.year === year) profitAsked.value = true
+    profitAsked.value = true
   }
 }
 
@@ -369,13 +387,19 @@ async function loadProfit() {
 async function onProfitChange(code) {
   const cur = store.currentPeriod
   if (!cur) return
+  if (operating.value || savingProfit.value) {
+    profitFormCode.value = profit.value?.setting_code || AUTO
+    return
+  }
   const bookId = store.bookId
   const year = cur.year
   const before = profit.value?.setting_code || ''
+  savingProfit.value = true
   try {
     const r = await api.setProfitSubject(bookId, year, code === AUTO ? null : code)
     if (store.bookId !== bookId || store.currentPeriod?.year !== year) return
     profit.value = r
+    profitFormCode.value = r.setting_code || AUTO
     profitAsked.value = true
     ElMessage.success(r.source === 'setting'
       ? `本年利润科目已设为 ${r.setting_code}`
@@ -384,23 +408,23 @@ async function onProfitChange(code) {
     if (store.bookId !== bookId || store.currentPeriod?.year !== year) return
     profitFormCode.value = before || AUTO
     ElMessage.error(failureText(e, '设定失败'))
+  } finally {
+    savingProfit.value = false
   }
 }
 
 /** 拉这一年的末级科目，供下拉选。 */
 async function loadProfitSubjects(bookId, year) {
-  profitLoading.value = true
   try {
-    const rows = await subjectApi.subjectFlat(bookId, { year })
-    if (store.bookId !== bookId || store.currentPeriod?.year !== year) return
+    const rows = await runProfitSubjectsLoad(
+      () => subjectApi.subjectFlat(bookId, { year }))
+    if (isProfitSubjectsStale(rows)
+      || store.bookId !== bookId
+      || store.currentPeriod?.year !== year) return
     profitSubjects.value = rows || []
   } catch {
     if (store.bookId !== bookId || store.currentPeriod?.year !== year) return
     profitSubjects.value = []
-  } finally {
-    if (store.bookId === bookId && store.currentPeriod?.year === year) {
-      profitLoading.value = false
-    }
   }
 }
 
@@ -421,9 +445,20 @@ async function loadProfitSubjects(bookId, year) {
  */
 const retained = ref(null)
 const retainedAsked = ref(false)
-const retainedLoading = ref(false)
+const savingRetained = ref(false)
 /** 这一年的**末级科目**（结转凭证只记在末级上）。 */
 const retainedSubjects = ref([])
+const {
+  run: runRetainedLoad,
+  isStale: isRetainedLoadStale,
+  invalidate: invalidateRetainedLoad,
+} = useLatestLoad('period/retained-info')
+const {
+  loading: retainedLoading,
+  run: runRetainedSubjectsLoad,
+  isStale: isRetainedSubjectsStale,
+  invalidate: invalidateRetainedSubjectsLoad,
+} = useLatestLoad('period/retained-subjects')
 
 /** 确实找不到未分配利润科目（**不是**「还没问过」）。 */
 const retainedMissing = computed(() => retainedAsked.value && !!retained.value && !retained.value.subject)
@@ -460,25 +495,30 @@ async function loadRetained() {
   const bookId = store.bookId
   const year = store.currentYear
   if (!bookId || !year) {
+    invalidateRetainedLoad()
+    invalidateRetainedSubjectsLoad()
+    retainedSubjects.value = []
     retained.value = null
     retainedAsked.value = true
     return
   }
   try {
-    const r = await api.getRetainedSubject(bookId, year)
-    // 切账套/切年份时旧请求可能后到，迟到的响应会盖掉新状态
-    if (store.bookId !== bookId || store.currentYear !== year) return
+    const r = await runRetainedLoad(
+      () => api.getRetainedSubject(bookId, year))
+    if (isRetainedLoadStale(r)
+      || store.bookId !== bookId
+      || store.currentYear !== year) return
     retained.value = r
     // 下拉当前值 = 手工设定值（没有设定就是自动识别）
     retainedFormCode.value = r.setting_code || AUTO
+    retainedAsked.value = true
     loadRetainedSubjects(bookId, year)
   } catch {
     if (store.bookId !== bookId || store.currentYear !== year) return
     // 问过了但没问到：状态按「未知」处理，**不**当成「没有未分配利润科目」——
     // 把网络故障说成「你这本账缺科目」，用户会去查一个不存在的问题。
     retained.value = null
-  } finally {
-    if (store.bookId === bookId && store.currentYear === year) retainedAsked.value = true
+    retainedAsked.value = true
   }
 }
 
@@ -490,12 +530,18 @@ async function loadRetained() {
 async function onRetainedChange(code) {
   const bookId = store.bookId
   const year = store.currentYear
-  if (!year) return
+  if (!bookId || !year) return
+  if (operating.value || savingRetained.value) {
+    retainedFormCode.value = retained.value?.setting_code || AUTO
+    return
+  }
   const before = retained.value?.setting_code || ''
+  savingRetained.value = true
   try {
     const r = await api.setRetainedSubject(bookId, year, code === AUTO ? null : code)
     if (store.bookId !== bookId || store.currentYear !== year) return
     retained.value = r
+    retainedFormCode.value = r.setting_code || AUTO
     retainedAsked.value = true
     ElMessage.success(r.source === 'setting'
       ? `未分配利润科目已设为 ${r.setting_code}`
@@ -504,23 +550,23 @@ async function onRetainedChange(code) {
     if (store.bookId !== bookId || store.currentYear !== year) return
     retainedFormCode.value = before || AUTO
     ElMessage.error(failureText(e, '设定失败'))
+  } finally {
+    savingRetained.value = false
   }
 }
 
 /** 拉这一年的末级科目，供下拉选。 */
 async function loadRetainedSubjects(bookId, year) {
-  retainedLoading.value = true
   try {
-    const rows = await subjectApi.subjectFlat(bookId, { year })
-    if (store.bookId !== bookId || store.currentYear !== year) return
+    const rows = await runRetainedSubjectsLoad(
+      () => subjectApi.subjectFlat(bookId, { year }))
+    if (isRetainedSubjectsStale(rows)
+      || store.bookId !== bookId
+      || store.currentYear !== year) return
     retainedSubjects.value = rows || []
   } catch {
     if (store.bookId !== bookId || store.currentYear !== year) return
     retainedSubjects.value = []
-  } finally {
-    if (store.bookId === bookId && store.currentYear === year) {
-      retainedLoading.value = false
-    }
   }
 }
 

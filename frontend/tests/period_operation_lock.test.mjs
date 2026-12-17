@@ -250,8 +250,8 @@ await test('四类入口按钮与目的科目下拉在期间操作期间统一�
     const button = PANEL.slice(PANEL.lastIndexOf('<el-button', at), at)
     assert.match(button, /operating/, `${action} 按钮没有受统一写入锁保护`)
   }
-  assert.match(PANEL, /:disabled="!store\.canWrite \|\| operating"[\s\S]{0,180}@change="onProfitChange"/)
-  assert.match(PANEL, /:disabled="!store\.canWrite \|\| operating"[\s\S]{0,180}@change="onRetainedChange"/)
+  assert.match(PANEL, /:disabled="!store\.canWrite \|\| operating \|\| savingProfit"[\s\S]{0,180}@change="onProfitChange"/)
+  assert.match(PANEL, /:disabled="!store\.canWrite \|\| operating \|\| savingRetained"[\s\S]{0,180}@change="onRetainedChange"/)
 })
 
 console.log(`\n${pass} 通过，${fail} 失败`)
