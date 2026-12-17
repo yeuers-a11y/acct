@@ -152,18 +152,69 @@ class _TableCollector(HTMLParser):
         self._colspan = 1
         self._rowspan = 1
         self._depth = 0
+        self._row_index = 0
+        self._spans: dict[int, tuple[int, str]] = {}
+
+    def _fill_spans(self) -> None:
+        """把仍有效的跨行格放到本行当前列，直到遇到第一个普通格位置。"""
+        if self._row is None:
+            self._row = []
+        while True:
+            column = len(self._row)
+            span = self._spans.get(column)
+            if span is None:
+                return
+            end_row, text = span
+            if self._row_index >= end_row:
+                del self._spans[column]
+                continue
+            self._row.append(text)
+
+    def _finish_cell(self) -> None:
+        if self._cell is None:
+            return
+        text = "".join(self._cell)
+        text = re.sub(r"[ \t\u3000]+", " ", text).strip()
+        if self._row is None:
+            self._row = []
+        self._fill_spans()
+        start_column = len(self._row)
+        for _ in range(self._colspan):
+            self._row.append(text)
+        if self._rowspan > 1:
+            end_row = self._row_index + self._rowspan
+            for column in range(start_column, start_column + self._colspan):
+                self._spans[column] = (end_row, text)
+        self._cell = None
+
+    def _finish_row(self) -> None:
+        if self._row is None:
+            return
+        self._fill_spans()
+        if self._table is None:
+            self._table = []
+        self._table.append(self._row)
+        self._row = None
+        self._row_index += 1
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         if tag == "table":
             self._depth += 1
             if self._depth == 1:
                 self._table = []
+                self._row = None
+                self._cell = None
+                self._row_index = 0
+                self._spans = {}
             return
         if self._depth != 1:
             return
         if tag == "tr":
+            self._finish_cell()
+            self._finish_row()
             self._row = []
         elif tag in ("td", "th"):
+            self._finish_cell()
             self._cell = []
             mapping = {key.lower(): (value or "") for key, value in attrs}
             try:
@@ -178,25 +229,19 @@ class _TableCollector(HTMLParser):
     def handle_endtag(self, tag: str) -> None:
         if tag == "table":
             if self._depth == 1 and self._table is not None:
+                self._finish_cell()
+                self._finish_row()
                 self.tables.append(self._table)
                 self._table = None
             self._depth = max(0, self._depth - 1)
             return
         if self._depth != 1:
             return
-        if tag in ("td", "th") and self._cell is not None:
-            text = "".join(self._cell)
-            text = re.sub(r"[ \t\u3000]+", " ", text).strip()
-            if self._row is None:
-                self._row = []
-            for _ in range(self._colspan):
-                self._row.append(text)
-            self._cell = None
-        elif tag == "tr" and self._row is not None:
-            if self._table is None:
-                self._table = []
-            self._table.append(self._row)
-            self._row = None
+        if tag in ("td", "th"):
+            self._finish_cell()
+        elif tag == "tr":
+            self._finish_cell()
+            self._finish_row()
 
     def handle_data(self, data: str) -> None:
         if self._cell is not None:
