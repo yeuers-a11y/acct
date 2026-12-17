@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field
 Direction = Literal["DEBIT", "CREDIT"]
 # PostgreSQL 主键是 INTEGER；Python 能接收的更大整数不能直接带到查询参数里。
 DbId = Annotated[int, Field(ge=1, le=2_147_483_647)]
+DbInt = Annotated[int, Field(ge=-2_147_483_648, le=2_147_483_647)]
 
 
 # ---- 认证 ----
@@ -206,7 +207,7 @@ class SubjectIn(BaseModel):
     # 字段保留是因为前端已经在提交它（新增表单固定传 true），
     # 删掉会让存量前端直接 422。服务端读都不读它。
     is_leaf: bool = True
-    sort_no: int = 0
+    sort_no: DbInt = 0
     qty_calc: bool = False
     aux_calc: bool = False
     fx_calc: bool = False
@@ -224,7 +225,7 @@ class SubjectEditIn(BaseModel):
     parent_id: Optional[DbId] = None
     carry_forward: Optional[bool] = None
     is_leaf: Optional[bool] = None
-    sort_no: Optional[int] = None
+    sort_no: Optional[DbInt] = None
     qty_calc: Optional[bool] = None
     aux_calc: Optional[bool] = None
     fx_calc: Optional[bool] = None
@@ -273,7 +274,7 @@ class VoucherIn(BaseModel):
     source: Literal["MANUAL", "IMPORT", "INVOICE"] = "MANUAL"
     # 「插入凭证」告诉后端插在谁的后面：新凭证拿这个号，后面的号整体顺位。
     # 留空就是普通的新增凭证（取期间内最大号 +1）。
-    insert_after: Optional[int] = None
+    insert_after: Optional[DbId] = None
     # 插在参照凭证的前面还是后面（用户 2026-10-19 定的口径）：
     #   before —— 「插入凭证」= 向前插入，占参照自己的号，参照及以后顺位；
     #   after  —— 「增加凭证」= 向后插入，拿参照号 +1，只有更大的号顺位。

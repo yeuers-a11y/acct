@@ -112,6 +112,14 @@ def test_超长科目名称返回422(client, auth, book):
     assert r.status_code == 422, f"超长科目名称返回了 {r.status_code}：{r.text}"
 
 
+def test_科目排序号超出数据库范围返回422(client, auth, book):
+    r = client.post(f"/api/books/{book.id}/subjects", headers=auth, json={
+        "code": "1905", "name": "排序越界", "category": "ASSET",
+        "direction": "DEBIT", "sort_no": 2_147_483_648,
+    })
+    assert r.status_code == 422, f"返回 {r.status_code}：{r.text}"
+
+
 def test_超长账套编码规则返回422(client, auth):
     """``book.subject_code_rule varchar(32)``。"""
     r = client.post("/api/books", headers=auth, json={

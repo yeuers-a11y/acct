@@ -1516,6 +1516,20 @@ def test_分录科目编号越界被拒_不是500(client, auth, book):
     assert r.status_code == 422, f"返回 {r.status_code}：{r.text}"
 
 
+def test_插入参照编号越界被拒_不是500(client, auth, book, subjects):
+    entries = _entries(subjects, [("1001", 100, "x")], [("5001", 100, "x")])
+    r = client.post(
+        f"/api/books/{book.id}/vouchers",
+        headers=auth,
+        json={
+            "voucher_date": "2026-01-15",
+            "entries": entries,
+            "insert_after": 2_147_483_648,
+        },
+    )
+    assert r.status_code == 422, f"返回 {r.status_code}：{r.text}"
+
+
 @pytest.mark.parametrize("field", ["from_period_id", "to_period_id", "subject_id"])
 def test_凭证查询的越界编号被拒_不是500(client, auth, book, field):
     r = client.get(
