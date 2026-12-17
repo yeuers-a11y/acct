@@ -65,7 +65,7 @@
 </template>
 
 <script setup>
-import { onMounted, reactive, ref } from 'vue'
+import { onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import * as api from '@/api/system'
 
@@ -82,11 +82,18 @@ const form = reactive({
   timeout_seconds: 600, poll_seconds: 5, token_set: false, token_hint: '',
 })
 
+let alive = true
+onBeforeUnmount(() => {
+  alive = false
+})
+
 async function load() {
-  if (actionBusy.value) return false
+  if (!alive || actionBusy.value) return false
   actionBusy.value = true
   try {
-    Object.assign(form, await api.getOcrConfig())
+    const loaded = await api.getOcrConfig()
+    if (!alive) return false
+    Object.assign(form, loaded)
     return true
   } catch {
     return false
@@ -96,6 +103,7 @@ async function load() {
 }
 
 async function persistConfig() {
+  if (!alive) return
   // token 留空就是「不改」。后端不接受「空串 = 清空」，所以这里
   // 空值干脆不往上传，天然不会误清。
   const payload = {
@@ -107,17 +115,19 @@ async function persistConfig() {
   }
   if (tokenInput.value) payload.api_token = tokenInput.value
   const saved = await api.saveOcrConfig(payload)
+  if (!alive) return saved
   Object.assign(form, saved)
   tokenInput.value = ''
   return saved
 }
 
 async function save() {
-  if (actionBusy.value) return false
+  if (!alive || actionBusy.value) return false
   actionBusy.value = true
   saving.value = true
   try {
     await persistConfig()
+    if (!alive) return false
     ElMessage.success('外部服务配置已保存')
     return true
   } catch {
@@ -129,7 +139,7 @@ async function save() {
 }
 
 async function clearToken() {
-  if (actionBusy.value) return
+  if (!alive || actionBusy.value) return
   actionBusy.value = true
   // 清令牌会让扫描件这条路直接失效（退回只支持文本层 PDF），所以明确问一次，
   // 而不是在保存时顺带做掉。
@@ -142,9 +152,12 @@ async function clearToken() {
     } catch {
       return
     }
+    if (!alive) return
     saving.value = true
     try {
-      Object.assign(form, await api.saveOcrConfig({ clear_token: true }))
+      const saved = await api.saveOcrConfig({ clear_token: true })
+      if (!alive) return
+      Object.assign(form, saved)
       tokenInput.value = ''
       ElMessage.success('访问令牌已清除')
     } catch {

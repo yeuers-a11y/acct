@@ -3,7 +3,8 @@
  *
  * 两个入口共用同一份 OCR 配置，确认或请求在途时必须互斥；取消清除要正常
  * 返回。提交时固定表单与待写令牌，并映射 model_name → model；成功后回写
- * 服务端配置并清掉内存令牌。
+ * 服务端配置并清掉内存令牌。离页后晚到的读取、保存与清除回包不能再改旧
+ * 表单、清输入或弹提示。
  */
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -78,8 +79,12 @@ function makeHarness(handlers = {}) {
   }
   const functions = new Function('deps', `
     const { saving, actionBusy, tokenInput, form, ElMessage, ElMessageBox, api } = deps
+    let alive = true
     ${['load', 'persistConfig', 'save', 'clearToken'].map(grabFn).join('\n')}
-    return { load, persistConfig, save, clearToken }
+    return {
+      load, persistConfig, save, clearToken,
+      unmount() { alive = false },
+    }
   `)(state)
   return { ...state, calls, functions }
 }
@@ -198,6 +203,85 @@ await test('保存失败只释放状态，不抛出未处理 rejection', async (
   assert.equal(page.saving.value, false)
   assert.equal(page.actionBusy.value, false)
   assert.equal(page.tokenInput.value, 'ocr-token', '失败后应保留令牌供修正重试')
+})
+
+console.log('== 离页后的读取与写操作 ==')
+
+await test('配置读取在途离页，晚到回包不改旧表单', async () => {
+  const reply = deferred()
+  const page = makeHarness({ load: () => reply.promise })
+  const originalUrl = page.form.api_url
+  const running = page.functions.load()
+  assert.equal(page.actionBusy.value, true)
+
+  page.functions.unmount()
+  reply.resolve({ ...page.form, api_url: 'https://late.example.com' })
+  await running
+
+  assert.equal(page.form.api_url, originalUrl)
+  assert.equal(page.actionBusy.value, false)
+})
+
+await test('保存请求在途离页，不回写表单、清令牌或弹成功提示', async () => {
+  const reply = deferred()
+  const page = makeHarness({ save: () => reply.promise })
+  const originalUrl = page.form.api_url
+  const running = page.functions.save()
+  assert.equal(page.calls.saves.length, 1)
+
+  page.functions.unmount()
+  reply.resolve({
+    ...page.form,
+    api_url: 'https://late.example.com',
+    token_set: true,
+  })
+  await running
+
+  assert.equal(page.form.api_url, originalUrl)
+  assert.equal(page.tokenInput.value, 'ocr-token')
+  assert.equal(page.calls.successes.length, 0)
+  assert.equal(page.saving.value, false)
+  assert.equal(page.actionBusy.value, false)
+})
+
+await test('清除令牌确认期间离页，确认后不再提交保存', async () => {
+  const answer = deferred()
+  const page = makeHarness({ confirm: () => answer.promise })
+  const running = page.functions.clearToken()
+  assert.equal(page.calls.confirms, 1)
+
+  page.functions.unmount()
+  answer.resolve(true)
+  await running
+
+  assert.equal(page.calls.saves.length, 0)
+  assert.equal(page.tokenInput.value, 'ocr-token')
+  assert.equal(page.calls.successes.length, 0)
+})
+
+await test('清除令牌请求在途离页，不回写表单、清输入或提示', async () => {
+  const reply = deferred()
+  const page = makeHarness({
+    confirm: async () => true,
+    save: () => reply.promise,
+  })
+  const running = page.functions.clearToken()
+  await Promise.resolve()
+  assert.deepEqual(page.calls.saves, [{ clear_token: true }])
+
+  page.functions.unmount()
+  reply.resolve({ ...page.form, token_set: false })
+  await running
+
+  assert.equal(page.form.token_set, true)
+  assert.equal(page.tokenInput.value, 'ocr-token')
+  assert.equal(page.calls.successes.length, 0)
+  assert.equal(page.saving.value, false)
+})
+
+await test('外部服务设置页卸载时关闭存活标记', () => {
+  assert.match(PAGE, /import \{[^}]*onBeforeUnmount[^}]*\} from 'vue'/)
+  assert.match(PAGE, /onBeforeUnmount\(\(\) => \{\s*alive = false\s*\}\)/)
 })
 
 await test('所有配置控件与两个按钮在操作期间禁用', () => {
