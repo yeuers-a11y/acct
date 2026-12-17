@@ -1,4 +1,4 @@
-import { ref } from 'vue'
+import { getCurrentScope, onScopeDispose, ref } from 'vue'
 import { isCanceled } from '@/api/client'
 
 /** 这一趟已经过期 —— 结果**不该**被采纳，调用方要原样跳过。 */
@@ -91,6 +91,7 @@ export function useLatestLoad(key) {
    */
   const error = ref('')
   let seq = 0
+  let alive = true
 
   /**
    * @param {() => Promise<any>} task 真正发请求的活
@@ -98,6 +99,7 @@ export function useLatestLoad(key) {
    * @returns {Promise<any>} 认账时的结果；过期/被取消时是 STALE 哨兵
    */
   async function run(task, { silent = false } = {}) {
+    if (!alive) return STALE
     const mine = ++seq
     // **静默的一趟不亮 loading**：切回前台的顺手重取就是这一档。
     // 表格的遮罩（z-index 2000）会盖住整张表 —— 用户刚点下去的那一下正好落在
@@ -105,18 +107,19 @@ export function useLatestLoad(key) {
     if (!silent) loading.value = true
     try {
       const value = await task()
-      if (mine === seq) error.value = ''
-      return mine === seq ? value : STALE
+      if (!alive || mine !== seq) return STALE
+      error.value = ''
+      return value
     } catch (e) {
       // 被自己掐掉的那一趟、以及过期的那一趟，都不是错：过期那趟对应的
       // 条件用户早就改掉了，报错只会把红字指在一个没人再看的条件上。
-      if (isCanceled(e) || mine !== seq) return STALE
+      if (!alive || isCanceled(e) || mine !== seq) return STALE
       error.value = e?.message || '加载失败'
       throw e
     } finally {
       // 只有最新一代配把 loading 收掉 —— 否则过期那趟的 finally 会把
       // 最新那趟的转圈提前关掉。
-      if (mine === seq) loading.value = false
+      if (alive && mine === seq) loading.value = false
     }
   }
 
@@ -132,7 +135,20 @@ export function useLatestLoad(key) {
     error.value = ''
   }
 
+  /** 所属组件/作用域销毁：在途请求作废，之后也不再发起新请求。 */
+  function dispose() {
+    if (!alive) return
+    alive = false
+    invalidate()
+  }
+
+  // 页面 setup 里的调用会自动挂到组件作用域；独立调用仍可按需使用 dispose()。
+  // typeof 让只抠出函数体做单测的旧用例无需额外注入 Vue 作用域 API。
+  if (typeof getCurrentScope === 'function' && getCurrentScope()) {
+    onScopeDispose(dispose)
+  }
+
   const isStale = (v) => v === STALE
 
-  return { loading, error, run, invalidate, isStale }
+  return { loading, error, run, invalidate, dispose, isStale }
 }
