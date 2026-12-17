@@ -230,16 +230,20 @@ function makeYearEndPage() {
   }
   const operating = { value: false }
   const yearEnding = { value: false }
+  const savingProfit = { value: false }
+  const savingRetained = { value: false }
   const doYearEnd = new Function('deps', `
     const {
-      store, operating, yearEnding, ask, submitYearEnd, ElMessage,
-      failureText, fmt, Calendar,
+      store, operating, savingProfit, savingRetained, yearEnding, ask,
+      submitYearEnd, ElMessage, failureText, fmt, Calendar,
     } = deps
     ${grabFn('doYearEnd')}
     return doYearEnd
   `)({
     store,
     operating,
+    savingProfit,
+    savingRetained,
     yearEnding,
     ask: async () => {
       calls.asks++

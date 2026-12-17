@@ -139,7 +139,7 @@
           </el-select>
         </div>
         <el-button class="tile-btn" :loading="yearEnding"
-                   :disabled="!store.canWrite || operating || savingRetained || retainedMissing" @click="doYearEnd">
+                   :disabled="!store.canWrite || operating || savingProfit || savingRetained || retainedMissing" @click="doYearEnd">
           {{ retainedMissing ? '先设未分配利润科目' : `结转到 ${store.currentYear + 1} 年` }}
         </el-button>
       </div>
@@ -940,7 +940,7 @@ async function doYearEnd() {
   const bookId = store.bookId
   const from = store.currentYear
   if (!bookId || !from) return
-  if (operating.value) return
+  if (operating.value || savingProfit.value || savingRetained.value) return
   const sameContext = () => store.bookId === bookId && store.currentYear === from
   operating.value = true
   try {

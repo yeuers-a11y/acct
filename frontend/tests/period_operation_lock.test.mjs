@@ -65,10 +65,13 @@ function makeStack() {
   const operating = { value: false }
   const carrying = { value: false }
   const yearEnding = { value: false }
+  const savingProfit = { value: false }
+  const savingRetained = { value: false }
   const calls = { check: 0, preview: 0, close: 0, unclose: 0, yearEnd: 0 }
   const functions = new Function('deps', `
     const {
-      store, operating, carrying, yearEnding, prevBlocked, prevPeriod, carryInfo,
+      store, operating, carrying, yearEnding, savingProfit, savingRetained,
+      prevBlocked, prevPeriod, carryInfo,
       ask, voucherPeriodCheck, closePeriodWithVersion, uncloseWithVersion,
       handlePeriodError, submitYearEnd, api, loadCarryInfo, ElMessage, failureText,
       fmt, Switch, Lock, Calendar, Unlock,
@@ -81,6 +84,8 @@ function makeStack() {
     operating,
     carrying,
     yearEnding,
+    savingProfit,
+    savingRetained,
     prevBlocked: { value: false },
     prevPeriod: { value: { code: '2025-12' } },
     carryInfo: { value: { has: false, vouchers: [] } },
@@ -115,7 +120,10 @@ function makeStack() {
     Calendar: Symbol('Calendar'),
     Unlock: Symbol('Unlock'),
   })
-  return { store, operating, carrying, yearEnding, calls, functions, ask: null }
+  return {
+    store, operating, carrying, yearEnding, savingProfit, savingRetained,
+    calls, functions, ask: null,
+  }
 }
 
 console.log('== 入口锁在第一个 await 之前生效 ==')
@@ -208,14 +216,16 @@ await test('年度结转确认框打开时连点不会开启第二个确认会�
   let asks = 0
   const doYearEnd = new Function('deps', `
     const {
-      store, operating, yearEnding, ask, submitYearEnd, ElMessage,
-      failureText, fmt, Calendar,
+      store, operating, savingProfit, savingRetained, yearEnding, ask,
+      submitYearEnd, ElMessage, failureText, fmt, Calendar,
     } = deps
     ${grabFn('doYearEnd')}
     return doYearEnd
   `)({
     store: stack.store,
     operating: stack.operating,
+    savingProfit: stack.savingProfit,
+    savingRetained: stack.savingRetained,
     yearEnding: stack.yearEnding,
     ask: () => {
       asks++
@@ -241,6 +251,53 @@ await test('年度结转确认框打开时连点不会开启第二个确认会�
   assert.equal(stack.calls.yearEnd, 0)
   assert.equal(stack.yearEnding.value, false)
   assert.equal(stack.operating.value, false)
+})
+
+await test('任一目的科目设定在途时，年度结转入口不得开始', async () => {
+  for (const busyName of ['savingProfit', 'savingRetained']) {
+    const stack = makeStack()
+    const flags = {
+      savingProfit: { value: busyName === 'savingProfit' },
+      savingRetained: { value: busyName === 'savingRetained' },
+    }
+    const calls = { ask: 0, submit: 0 }
+    const doYearEnd = new Function('deps', `
+      const {
+        store, operating, savingProfit, savingRetained, yearEnding,
+        ask, submitYearEnd, ElMessage, failureText, fmt, Calendar,
+      } = deps
+      ${grabFn('doYearEnd')}
+      return doYearEnd
+    `)({
+      store: stack.store,
+      operating: stack.operating,
+      savingProfit: flags.savingProfit,
+      savingRetained: flags.savingRetained,
+      yearEnding: stack.yearEnding,
+      ask: () => {
+        calls.ask++
+        return Promise.resolve(false)
+      },
+      submitYearEnd: () => {
+        calls.submit++
+        return Promise.resolve(null)
+      },
+      ElMessage: { warning() {}, error() {}, success() {} },
+      failureText: (_error, fallback) => fallback,
+      fmt: String,
+      Calendar: Symbol('Calendar'),
+    })
+
+    await doYearEnd()
+    assert.equal(calls.ask, 0, `${busyName} 在途时仍打开了年度结转确认`)
+    assert.equal(calls.submit, 0, `${busyName} 在途时仍提交了年度结转`)
+    assert.equal(stack.operating.value, false)
+  }
+
+  const at = PANEL.indexOf('@click="doYearEnd"')
+  const button = PANEL.slice(PANEL.lastIndexOf('<el-button', at), at)
+  assert.match(button, /savingProfit/)
+  assert.match(button, /savingRetained/)
 })
 
 await test('四类入口按钮与目的科目下拉在期间操作期间统一禁用', () => {
