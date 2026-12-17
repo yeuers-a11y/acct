@@ -26,6 +26,8 @@ from app.bankstatement import formats
 #: 单份对账单允许的最大行数。超了直接报错，不截断——
 #: 截断出来的对账单会让余额对不上，而用户看不出少了尾巴。
 MAX_GRID_ROWS = 20000
+#: 单个网页表格允许展开的最大列数，与 Excel 工作表列数上限一致。
+MAX_GRID_COLUMNS = 16384
 
 
 @dataclass
@@ -154,6 +156,7 @@ class _TableCollector(HTMLParser):
         self._depth = 0
         self._row_index = 0
         self._spans: dict[int, tuple[int, str]] = {}
+        self.too_many_columns = False
 
     def _fill_spans(self) -> None:
         """把仍有效的跨行格放到本行当前列，直到遇到第一个普通格位置。"""
@@ -179,6 +182,10 @@ class _TableCollector(HTMLParser):
             self._row = []
         self._fill_spans()
         start_column = len(self._row)
+        if start_column + self._colspan > MAX_GRID_COLUMNS:
+            self.too_many_columns = True
+            self._cell = None
+            return
         for _ in range(self._colspan):
             self._row.append(text)
         if self._rowspan > 1:
@@ -256,6 +263,8 @@ def _read_html(data: bytes) -> list[Grid]:
         collector.close()
     except Exception:  # noqa: BLE001 —— html.parser 遇到畸形 HTML 会抛
         pass
+    if collector.too_many_columns:
+        raise ValueError(f"这份表格超过 {MAX_GRID_COLUMNS} 列，太大了")
     grids: list[Grid] = []
     for index, table in enumerate(collector.tables):
         rows = [list(row) for row in table]
