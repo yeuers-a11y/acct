@@ -24,6 +24,19 @@ const ISO = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2}))?(?:\.\d+)?(
 
 const pad = n => String(n).padStart(2, '0')
 
+function utcTime(year, month, day, hour, minute, second) {
+  if (month < 1 || month > 12 || day < 1 || hour > 23 || minute > 59 || second > 59) {
+    return null
+  }
+  const date = new Date(0)
+  date.setUTCFullYear(year, month - 1, day)
+  date.setUTCHours(hour, minute, second, 0)
+  if (date.getUTCFullYear() !== year || date.getUTCMonth() !== month - 1
+    || date.getUTCDate() !== day || date.getUTCHours() !== hour
+    || date.getUTCMinutes() !== minute || date.getUTCSeconds() !== second) return null
+  return date.getTime()
+}
+
 /**
  * ISO 时间串 → UTC 毫秒（认后端那种 6 位微秒与可选时区）。
  *
@@ -34,14 +47,18 @@ export function dateTimeMs(value) {
   const parts = ISO.exec(String(value ?? '').trim())
   if (!parts) return null
   const [, year, month, day, hour, minute, second, zone] = parts
-  const offsetMinutes = !zone || zone.toUpperCase() === 'Z'
-    ? 0
-    : (zone[0] === '-' ? -1 : 1) *
-      (Number(zone.slice(1, 3)) * 60 + Number(zone.slice(-2)))
-  const utc = Date.UTC(
-    Number(year), Number(month) - 1, Number(day),
+  const utc = utcTime(
+    Number(year), Number(month), Number(day),
     Number(hour), Number(minute), Number(second || 0),
   )
+  if (utc === null) return null
+  let offsetMinutes = 0
+  if (zone && zone.toUpperCase() !== 'Z') {
+    const offsetHour = Number(zone.slice(1, 3))
+    const offsetMinute = Number(zone.slice(-2))
+    if (offsetHour > 23 || offsetMinute > 59) return null
+    offsetMinutes = (zone[0] === '-' ? -1 : 1) * (offsetHour * 60 + offsetMinute)
+  }
   return utc - offsetMinutes * MINUTE
 }
 
