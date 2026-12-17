@@ -56,26 +56,26 @@
                 <el-row :gutter="'0 28'">
                   <el-col :xs="24" :sm="12">
                     <el-form-item label="单位税号">
-                      <el-input v-model="config.taxpayer_id" :disabled="!store.canWrite" placeholder="请填写" />
+                      <el-input v-model="config.taxpayer_id" :disabled="!store.canWrite || !configReady" placeholder="请填写" />
                     </el-form-item>
                   </el-col>
                   <el-col :xs="24" :sm="12">
                     <el-form-item label="销项税额">
-                      <el-select v-model="config.output_tax_subject_id" :disabled="!store.canWrite" filterable clearable :persistent="false">
+                      <el-select v-model="config.output_tax_subject_id" :disabled="!store.canWrite || !configReady" filterable clearable :persistent="false">
                         <el-option v-for="s in subjects" :key="s.id" :label="subjectLabel(s)" :value="s.id" />
                       </el-select>
                     </el-form-item>
                   </el-col>
                   <el-col :xs="24" :sm="12">
                     <el-form-item label="进项贷方">
-                      <el-select v-model="config.input_credit_subject_id" :disabled="!store.canWrite" filterable clearable :persistent="false">
+                      <el-select v-model="config.input_credit_subject_id" :disabled="!store.canWrite || !configReady" filterable clearable :persistent="false">
                         <el-option v-for="s in subjects" :key="s.id" :label="subjectLabel(s)" :value="s.id" />
                       </el-select>
                     </el-form-item>
                   </el-col>
                   <el-col :xs="24" :sm="12">
                     <el-form-item label="销项借方">
-                      <el-select v-model="config.output_debit_subject_id" :disabled="!store.canWrite" filterable clearable :persistent="false">
+                      <el-select v-model="config.output_debit_subject_id" :disabled="!store.canWrite || !configReady" filterable clearable :persistent="false">
                         <el-option v-for="s in subjects" :key="s.id" :label="subjectLabel(s)" :value="s.id" />
                       </el-select>
                     </el-form-item>
@@ -91,14 +91,14 @@
                   -->
                   <el-col :xs="24" :sm="12">
                     <el-form-item label="进项借方">
-                      <el-select v-model="config.input_fallback_subject_id" :disabled="!store.canWrite" filterable clearable :persistent="false">
+                      <el-select v-model="config.input_fallback_subject_id" :disabled="!store.canWrite || !configReady" filterable clearable :persistent="false">
                         <el-option v-for="s in subjects" :key="s.id" :label="subjectLabel(s)" :value="s.id" />
                       </el-select>
                     </el-form-item>
                   </el-col>
                   <el-col :xs="24" :sm="12">
                     <el-form-item label="销项贷方">
-                      <el-select v-model="config.output_fallback_subject_id" :disabled="!store.canWrite" filterable clearable :persistent="false">
+                      <el-select v-model="config.output_fallback_subject_id" :disabled="!store.canWrite || !configReady" filterable clearable :persistent="false">
                         <el-option v-for="s in subjects" :key="s.id" :label="subjectLabel(s)" :value="s.id" />
                       </el-select>
                     </el-form-item>
@@ -899,10 +899,10 @@ function scheduleConfigSave() {
   configTimer = setTimeout(flushConfigSave, 400)
 }
 
-async function flushConfigSave() {
+async function flushConfigSave(afterUnmount = false) {
   clearTimeout(configTimer)
   configTimer = null
-  if (!configReady.value || !store.canWrite) return
+  if (!afterUnmount && (!configReady.value || !store.canWrite)) return
   if (configSaving) return              // 在飞：它落地后会再看一眼（见 finally）
   const bookId = pendingBookId || store.bookId
   const sent = configSnapshot()         // 这一次发出去的是哪一份
@@ -930,7 +930,7 @@ async function flushConfigSave() {
     configSaving = false
     // 成功之后再看一眼：期间又改了（表单与基线仍不同）就接着存。
     // 失败**不自动重试**：同样的内容再发一次还是同样的错，等用户再改。
-    if (ok && configHasPending()) flushConfigSave()
+    if (ok && configHasPending()) flushConfigSave(!configReady.value)
   }
 }
 
@@ -1237,7 +1237,8 @@ async function loadAll() {
   const unmatchedSeqAtStart = ++unmatchedSeq
   // **表单里有还没落库的改动时，回填会把它盖掉**（用户会以为刚敲的字被
   // 吃了）。首次回填之前 configReady 还是 false，那时谈不上「改动」。
-  const keepEdits = configReady.value && configHasPending()
+  const hadConfig = configReady.value
+  const keepEdits = hadConfig && configHasPending()
   // 回填期间不许触发自动保存（表单里的值还没跟服务端对齐）
   configReady.value = false
   let cfg, flat, ruleRows, batches, limits, misses
@@ -1267,7 +1268,10 @@ async function loadAll() {
     throw err
   }
   if (limits) uploadLimits.value = { maxFiles: limits.max_files, maxTotalBytes: limits.max_total_bytes }
-  if (!keepEdits) {
+  // 发起加载时还没有改动，不代表响应回来时用户没开始输入。落地前再判一次，
+  // 避免把等待期间的新草稿盖回服务端旧值。
+  const preserveEdits = hadConfig && configHasPending()
+  if (!keepEdits && !preserveEdits) {
     Object.assign(config, cfg)
     // 基线 = 现在这份（与后端一致）。之后表单与它不同，才是用户改了。
     knownConfig = configSnapshot()
@@ -1945,7 +1949,7 @@ onBeforeUnmount(() => {
   // 税号写进新账套）。pendingBookId 就是为这件事记的。
   clearTimeout(configTimer)
   configTimer = null
-  flushConfigSave()
+  flushConfigSave(true)
   // 卸载之后回来的响应一律不写。
   configReady.value = false
 })

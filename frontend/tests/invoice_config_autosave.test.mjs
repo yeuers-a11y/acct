@@ -75,9 +75,10 @@ t('拿「已知与服务端一致的那份值」当基线', () => {
 t('回填不拿服务端的旧值盖掉用户还没落库的改动', () => {
   // loadAll（刷新、切期间、上传完、批次解析完）都会跑。表单里有待存改动时
   // 保留它，改动照常存 —— 盖掉的话用户会以为刚敲的字被吃了。
-  assert.match(VIEW, /const keepEdits = configReady\.value && configHasPending\(\)/,
+  assert.match(VIEW,
+    /const hadConfig = configReady\.value[\s\S]{0,80}?const keepEdits = hadConfig && configHasPending\(\)/,
                '没判断「有没有待存的改动」')
-  assert.match(VIEW, /if \(!keepEdits\) \{[\s\S]*?Object\.assign\(config, cfg\)/,
+  assert.match(VIEW, /if \(!keepEdits && !preserveEdits\) \{[\s\S]*?Object\.assign\(config, cfg\)/,
                '回填没让开待存的改动')
   assert.match(VIEW, /if \(configHasPending\(\)\) scheduleConfigSave\(\)/, '回填后没补上那一趟保存')
 })
@@ -101,7 +102,8 @@ t('响应不回填表单', () => {
 
 t('在飞期间又改了 → 落地后接着存', () => {
   assert.match(VIEW, /if \(configSaving\) return/, '在飞时没有让路')
-  assert.match(VIEW, /if \(ok && configHasPending\(\)\) flushConfigSave\(\)/, '落地后没补存')
+  assert.match(VIEW, /if \(ok && configHasPending\(\)\) flushConfigSave\(!configReady\.value\)/,
+               '落地后没补存')
 })
 
 t('失败不自动重试，但状态要变', () => {
@@ -122,7 +124,7 @@ console.log('== 卸载与读失败 ==')
 t('卸载时把最后一趟补发到它该去的那本账', () => {
   assert.match(VIEW, /onBeforeUnmount\(\(\) => \{[\s\S]*?clearTimeout\(configTimer\)/,
                '卸载没清定时器（会写进换掉的账套）')
-  assert.match(VIEW, /onBeforeUnmount\(\(\) => \{[\s\S]*?flushConfigSave\(\)/,
+  assert.match(VIEW, /onBeforeUnmount\(\(\) => \{[\s\S]*?flushConfigSave\(true\)/,
                '卸载时最后 0.4 秒的输入丢了')
 })
 
