@@ -1233,24 +1233,26 @@ async function renameCol(col, label) {
 
 async function changeColKind(col, kind) {
   if (kind === col.kind) return
-  const context = currentReportSelection()
-  try {
-    await api.updateCol(context.templateId, col.col_no, { kind }, context.bookId)
-  } catch (e) {
+  await withStructureBusy(async () => {
+    const context = currentReportSelection()
+    try {
+      await api.updateCol(context.templateId, col.col_no, { kind }, context.bookId)
+    } catch (e) {
+      if (!sameReportSelection(context)) return
+      // 后端会拒绝「口径声明与这一列公式实际取数口径不一致」的修改（审计 F07）。
+      // 整条 PATCH 没写库，界面上必须把原因说清并保持原口径 —— 悄悄弹个红字
+      // 就走，用户会以为改成功了，而列头提示与数字仍然对不上。
+      const detail = e?.response?.data?.detail
+      await ElMessageBox.alert(
+        typeof detail === 'string' ? detail : '这一列的口径没有改动（未写入数据库）。',
+        '口径没有改成', { type: 'error', confirmButtonText: '知道了' }
+      ).catch(() => {})
+      return
+    }
+    col.kind = kind
     if (!sameReportSelection(context)) return
-    // 后端会拒绝「口径声明与这一列公式实际取数口径不一致」的修改（审计 F07）。
-    // 整条 PATCH 没写库，界面上必须把原因说清并保持原口径 —— 悄悄弹个红字
-    // 就走，用户会以为改成功了，而列头提示与数字仍然对不上。
-    const detail = e?.response?.data?.detail
-    await ElMessageBox.alert(
-      typeof detail === 'string' ? detail : '这一列的口径没有改动（未写入数据库）。',
-      '口径没有改成', { type: 'error', confirmButtonText: '知道了' }
-    ).catch(() => {})
-    return
-  }
-  col.kind = kind
-  if (!sameReportSelection(context)) return
-  await load()
+    await load()
+  })
 }
 
 async function renameTemplate() {

@@ -239,7 +239,9 @@ t('结构动作与行样式共用一个写锁，且有早退', () => {
   assert.match(s, /const structureBusy = ref\(false\)/)
   const fn = grabFn('withStructureBusy', s)
   assert.match(fn, /if \(reportWriteBusy\.value\) return/)
-  for (const name of ['insertRow', 'removeRow', 'insertCol', 'removeCol', 'toggleRow']) {
+  for (const name of [
+    'insertRow', 'removeRow', 'insertCol', 'removeCol', 'toggleRow', 'changeColKind',
+  ]) {
     assert.match(grabFn(name, s), /withStructureBusy\(/, `${name} 没走 withStructureBusy`)
   }
 })

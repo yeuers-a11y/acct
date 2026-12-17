@@ -356,5 +356,70 @@ await test('行样式按钮在共用写锁期间全部禁用', () => {
   }
 })
 
+await test('列口径写入在途时，插删列与第二次口径选择都不会发出', async () => {
+  const gate = deferred()
+  const changes = []
+  const state = sharedState()
+  state.api = {
+    ...state.api,
+    updateCol(...args) {
+      changes.push(args)
+      return gate.promise
+    },
+  }
+  const { changeColKind, insertCol } = buildFunctions([
+    'withStructureBusy', 'changeColKind', 'insertCol',
+  ], state)
+  const col = { col_no: 2, kind: 'TEXT' }
+
+  const saving = changeColKind(col, 'CURRENCY')
+  assert.equal(state.reportWriteBusy.value, true)
+  await insertCol(2)
+  await changeColKind(col, 'PERCENT')
+
+  assert.equal(state.calls.addCols.length, 0, '在途时仍发出了插列请求')
+  assert.equal(changes.length, 1, '同一列口径被重复提交')
+  assert.deepEqual(changes[0], [11, 2, { kind: 'CURRENCY' }, 7])
+
+  gate.resolve({})
+  await saving
+  assert.equal(col.kind, 'CURRENCY')
+  assert.equal(state.reportWriteBusy.value, false)
+  assert.equal(state.calls.loads.length, 1)
+})
+
+await test('列口径被拒后的错误提示未关，写锁也不提前释放', async () => {
+  const alertGate = deferred()
+  const state = sharedState()
+  let alerts = 0
+  state.api = {
+    ...state.api,
+    updateCol: () => Promise.reject(new Error('口径不一致')),
+  }
+  state.ElMessageBox = {
+    ...state.ElMessageBox,
+    alert() {
+      alerts++
+      return alertGate.promise
+    },
+  }
+  const { changeColKind, insertCol } = buildFunctions([
+    'withStructureBusy', 'changeColKind', 'insertCol',
+  ], state)
+  const col = { col_no: 2, kind: 'TEXT' }
+
+  const saving = changeColKind(col, 'CURRENCY')
+  await waitUntil(() => alerts === 1, '没有打开口径失败提示')
+  await insertCol(2)
+  assert.equal(state.calls.addCols.length, 0)
+  assert.equal(state.reportWriteBusy.value, true)
+  assert.equal(col.kind, 'TEXT')
+
+  alertGate.resolve()
+  await saving
+  assert.equal(state.reportWriteBusy.value, false)
+  assert.equal(col.kind, 'TEXT')
+})
+
 console.log(`\n${fail === 0 ? 'OK' : 'FAIL'}  report_write_context: ${pass} passed, ${fail} failed`)
 process.exit(fail === 0 ? 0 : 1)
