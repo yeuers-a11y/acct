@@ -81,7 +81,8 @@ function makeActionHarness() {
     rowDecisionBusy: { value: new Set() },
     directionBusy: { value: new Set() },
     savingPlan: { value: false },
-    planDialog: { row: null },
+    planDialog: { row: null, items: [], open: true },
+    planTotalOk: { value: true },
     statementBusy: { value: false },
     statementStructureBusy: { value: false },
     reclassifying: { value: false },
@@ -121,7 +122,7 @@ function makeActionHarness() {
   const functions = new Function('deps', `
     const {
       store, activeStatementId, rowDecisionBusy, directionBusy,
-      savingPlan, planDialog,
+      savingPlan, planDialog, planTotalOk,
       statementBusy, statementStructureBusy, reclassifying,
       reclassifyDialog, reparsing, deletingStatementId,
       current, statements, api, ElMessage, ElMessageBox,
@@ -135,11 +136,11 @@ function makeActionHarness() {
     ${grabFn('rowWriteBusy', SRC)}
     ${[
       'doReclassify', 'doConfirmReview', 'doDismissReview', 'doIgnore', 'doReparse',
-      'doDelete', 'applyManualMapping',
+      'doDelete', 'applyManualMapping', 'savePlan',
     ].map((name) => grabFn(name, SRC)).join('\n')}
     return {
       doReclassify, doConfirmReview, doDismissReview, doIgnore, doReparse,
-      doDelete, applyManualMapping,
+      doDelete, applyManualMapping, savePlan,
       unmount() { alive = false },
     }
   `)({
@@ -633,6 +634,70 @@ await test('排除复核请求在途离页，不刷新旧页也不提示', async
 
 await test('流水对账页卸载时关闭存活标记', () => {
   assert.match(SRC, /onBeforeUnmount\(\(\) => \{\s*alive = false\s*\}\)/)
+})
+
+await test('确认复核请求在途离页，不刷新旧页也不提示', async () => {
+  const harness = makeActionHarness()
+  const running = harness.doConfirmReview(harness.row)
+  await waitUntil(() => harness.calls.confirmReviews.length === 1, '没有发出确认复核')
+
+  harness.unmount()
+  harness.requests.confirmReview.resolve({})
+  await running
+
+  assert.equal(harness.calls.loadsRows, 0)
+  assert.equal(harness.calls.successes.length, 0)
+  assert.equal(harness.rowDecisionBusy.value.has(harness.row.id), false)
+})
+
+await test('忽略请求在途离页，不刷新旧页也不提示', async () => {
+  const harness = makeActionHarness()
+  const running = harness.doIgnore(harness.row)
+  await waitUntil(() => harness.calls.ignores.length === 1, '没有发出忽略请求')
+
+  harness.unmount()
+  harness.requests.ignore.resolve({})
+  await running
+
+  assert.equal(harness.calls.loadsRows, 0)
+  assert.equal(harness.calls.errors.length, 0)
+  assert.equal(harness.rowDecisionBusy.value.has(harness.row.id), false)
+})
+
+await test('手动列映射请求在途离页，不刷新旧页也不提示', async () => {
+  const harness = makeActionHarness()
+  const running = harness.applyManualMapping()
+  await waitUntil(() => harness.calls.reparses.length === 1, '没有发出手动映射重新解析')
+
+  harness.unmount()
+  harness.requests.reparse.resolve({ id: 101 })
+  await running
+
+  assert.equal(harness.calls.loadsAll, 0)
+  assert.equal(harness.calls.successes.length, 0)
+  assert.equal(harness.reparsing.value, false)
+})
+
+await test('对方科目请求在途离页，不关闭旧弹窗也不刷新', async () => {
+  const harness = makeActionHarness()
+  harness.planDialog.row = harness.row
+  harness.planDialog.items = [{
+    subject_id: 55,
+    amount: 10,
+    summary: '',
+    summaryTouched: false,
+  }]
+  const running = harness.savePlan()
+  await waitUntil(() => harness.calls.ignores.length === 1, '没有发出保存对方科目')
+
+  harness.unmount()
+  harness.requests.ignore.resolve({})
+  await running
+
+  assert.equal(harness.planDialog.open, true)
+  assert.equal(harness.calls.loadsRows, 0)
+  assert.equal(harness.calls.successes.length, 0)
+  assert.equal(harness.savingPlan.value, false)
 })
 
 await test('整份对账单写锁覆盖生成、上传、解析、删除、格式画像与全部行级写入', () => {

@@ -2016,7 +2016,8 @@ function jumpToPeriod(p) {
 }
 
 async function doUpload() {
-  if (uploading.value || statementBusy.value || !store.canWrite || !canUpload.value) return
+  if (!alive || uploading.value || statementBusy.value
+    || !store.canWrite || !canUpload.value) return
   const bookId = store.bookId
   const periodId = store.periodId
   const file = pickedFile.value
@@ -2026,6 +2027,7 @@ async function doUpload() {
   try {
     const created = await api.uploadStatement(
       bookId, file, accountSubjectId)
+    if (!alive) return
     if (store.bookId !== bookId || store.periodId !== periodId) {
       const scope = store.bookId === bookId ? '原对账单' : '原账套的对账单'
       if (created.duplicates_ignored) {
@@ -2040,7 +2042,7 @@ async function doUpload() {
       uploadForm.account_subject_id = null
     }
     await loadAll()
-    if (store.bookId !== bookId || store.periodId !== periodId) return
+    if (!alive || store.bookId !== bookId || store.periodId !== periodId) return
     current.value = statements.value.find((s) => s.id === created.id) || null
     resetManualMapping()
     // **这份对账单不在顶栏选中的期间里** → 把顶栏切到它所属的期间。
@@ -2049,7 +2051,7 @@ async function doUpload() {
     // 用户会以为没上传成功 —— 东西明明在库里，却看不见。
     if (current.value && !visibleStatements.value.some((s) => s.id === current.value.id)) {
       await switchToStatementPeriod(current.value)
-      if (store.bookId !== bookId) return
+      if (!alive || store.bookId !== bookId) return
     }
     // **重复上传不再报错**：同一份对账单再传一次，账上已有的行直接忽略。
     if (created.duplicates_ignored) {
@@ -2070,8 +2072,10 @@ async function doUpload() {
     }
     tab.value = 'statements'
   } catch (e) {
-    const detail = e?.response?.data?.detail || '上传失败'
-    ElMessage.error(store.bookId === bookId ? detail : `原账套上传失败：${detail}`)
+    if (alive) {
+      const detail = e?.response?.data?.detail || '上传失败'
+      ElMessage.error(store.bookId === bookId ? detail : `原账套上传失败：${detail}`)
+    }
   } finally {
     uploading.value = false
   }
@@ -2271,16 +2275,19 @@ async function doDelete(statement) {
 }
 
 async function doSetDirection(row, direction) {
-  if (statementStructureBusy.value || rowWriteBusy(row.id) || !store.canWrite) return false
+  if (!alive || statementStructureBusy.value
+    || rowWriteBusy(row.id) || !store.canWrite) return false
   const context = currentBankContext()
   directionBusy.value = new Set(directionBusy.value).add(row.id)
   try {
     await api.setRowDirection(context.bookId, row.id, direction)
+    if (!alive) return false
     if (!sameBankContext(context)) return false
     await loadRows()
+    if (!alive) return false
     return sameBankContext(context)
   } catch (e) {
-    if (sameBankContext(context)) {
+    if (alive && sameBankContext(context)) {
       ElMessage.error(e?.response?.data?.detail || '指定方向失败')
     }
     return false
@@ -2373,7 +2380,7 @@ function onPlanSubjectChange(item) {
 
 async function savePlan() {
   const row = planDialog.row
-  if (!row || !planTotalOk.value || savingPlan.value
+  if (!alive || !row || !planTotalOk.value || savingPlan.value
     || statementStructureBusy.value || rowWriteBusy(row.id)) return
   const context = currentBankContext()
   const items = planDialog.items.map((item) => ({ ...item }))
@@ -2394,6 +2401,7 @@ async function savePlan() {
       }),
     }
     await api.patchRow(context.bookId, row.id, payload)
+    if (!alive) return
     const stillHere = sameBankContext(context) && planDialog.row?.id === row.id
     if (!stillHere) {
       ElMessage.success('已保存原对账单的对方科目')
@@ -2401,11 +2409,13 @@ async function savePlan() {
     }
     planDialog.open = false
     await loadRows()
-    if (!sameBankContext(context)) return
+    if (!alive || !sameBankContext(context)) return
     ElMessage.success('已保存对方科目')
   } catch (e) {
-    const detail = e?.response?.data?.detail || '保存对方科目失败'
-    ElMessage.error(sameBankContext(context) ? detail : `原对账单保存失败：${detail}`)
+    if (alive) {
+      const detail = e?.response?.data?.detail || '保存对方科目失败'
+      ElMessage.error(sameBankContext(context) ? detail : `原对账单保存失败：${detail}`)
+    }
   } finally {
     savingPlan.value = false
   }
@@ -2475,16 +2485,17 @@ async function doReclassify(item) {
 }
 
 async function doIgnore(row) {
-  if (!row || statementStructureBusy.value || rowWriteBusy(row.id)) return
+  if (!alive || !row || statementStructureBusy.value || rowWriteBusy(row.id)) return
   const context = currentBankContext()
   const next = row.status === 'IGNORED' ? 'OPEN' : 'IGNORED'
   rowDecisionBusy.value = new Set(rowDecisionBusy.value).add(row.id)
   try {
     await api.patchRow(context.bookId, row.id, { status: next })
+    if (!alive) return
     if (!sameBankContext(context)) return
     await loadRows()
   } catch (e) {
-    if (sameBankContext(context)) {
+    if (alive && sameBankContext(context)) {
       ElMessage.error(e?.response?.data?.detail || '操作失败')
     }
   } finally {
@@ -2502,6 +2513,7 @@ async function doIgnore(row) {
  * 机器不敢替人认定（认错了就是钱记两遍），所以报出来让人点一下。
  */
 async function doConfirmReview(row) {
+  if (!alive) return
   const candidate = row?.review_candidate
   if (!candidate) {
     ElMessage.error('这一行没有待复核的候选凭证 —— 请刷新后重试')
@@ -2512,15 +2524,16 @@ async function doConfirmReview(row) {
   rowDecisionBusy.value = new Set(rowDecisionBusy.value).add(row.id)
   try {
     await api.confirmRowReview(context.bookId, row.id, candidate.voucher_id)
+    if (!alive) return
     if (!sameBankContext(context)) {
       ElMessage.success('已确认原对账单的复核')
       return
     }
     await loadRows()
-    if (!sameBankContext(context)) return
+    if (!alive || !sameBankContext(context)) return
     ElMessage.success('已标为已入账')
   } catch (e) {
-    if (sameBankContext(context)) {
+    if (alive && sameBankContext(context)) {
       ElMessage.error(e?.response?.data?.detail || '操作失败')
     }
   } finally {
@@ -2587,16 +2600,17 @@ async function doDismissReview(row) {
 async function doCommit() {
   const bookId = store.bookId
   const statementId = activeStatementId.value
-  if (!bookId || !statementId || committing.value || statementBusy.value) return
+  if (!alive || !bookId || !statementId || committing.value || statementBusy.value) return
   committing.value = true
   try {
     let result
     try {
       result = await api.commitVouchers(bookId, statementId)
     } catch (e) {
-      ElMessage.error(e?.response?.data?.detail || '生成凭证失败')
+      if (alive) ElMessage.error(e?.response?.data?.detail || '生成凭证失败')
       return
     }
+    if (!alive) return
     const failed = result.failures?.length || 0
     if (failed) {
       ElMessage.warning(`生成了 ${result.created_count} 张凭证，${failed} 条没生成（见流水明细里的原因）`)
@@ -2611,10 +2625,11 @@ async function doCommit() {
     plan.value = null
     try {
       await loadRows()
-      if (store.bookId !== bookId || activeStatementId.value !== statementId) return
+      if (!alive
+        || store.bookId !== bookId || activeStatementId.value !== statementId) return
       await loadAll()
     } catch {
-      if (store.bookId === bookId && activeStatementId.value === statementId) {
+      if (alive && store.bookId === bookId && activeStatementId.value === statementId) {
         ElMessage.warning('凭证已生成，但页面刷新失败，请手动刷新')
       }
     }
@@ -2624,7 +2639,7 @@ async function doCommit() {
 }
 
 async function saveRule() {
-  if (savingRule.value || deletingRuleId.value) return
+  if (!alive || savingRule.value || deletingRuleId.value) return
   if (!ruleForm.account_subject_code) {
     ElMessage.warning('先选这张卡 —— 规则只对它管的那张卡生效')
     return
@@ -2658,6 +2673,7 @@ async function saveRule() {
     } else {
       await api.createRule(bookId, { ...payload, active: true })
     }
+    if (!alive) return
     if (store.bookId !== bookId) {
       ElMessage.success(editing ? '已保存原账套的规则修改' : '已在原账套新增规则')
       return
@@ -2666,22 +2682,25 @@ async function saveRule() {
     editingRuleKeyword.value = ''
     resetRuleForm()
     await loadAll()
-    if (store.bookId !== bookId) return
+    if (!alive || store.bookId !== bookId) return
     ElMessage.success(editing ? '已保存这条规则' : '已新增规则')
   } catch (e) {
-    const detail = e?.response?.data?.detail || (editing ? '保存规则失败' : '新增规则失败')
-    ElMessage.error(store.bookId === bookId ? detail : `原账套规则保存失败：${detail}`)
+    if (alive) {
+      const detail = e?.response?.data?.detail || (editing ? '保存规则失败' : '新增规则失败')
+      ElMessage.error(store.bookId === bookId ? detail : `原账套规则保存失败：${detail}`)
+    }
   } finally {
     savingRule.value = false
   }
 }
 
 async function doDeleteRule(row) {
-  if (savingRule.value || deletingRuleId.value) return
+  if (!alive || savingRule.value || deletingRuleId.value) return
   const bookId = store.bookId
   deletingRuleId.value = row.id
   try {
     await api.deleteRule(bookId, row.id)
+    if (!alive) return
     if (store.bookId !== bookId) {
       ElMessage.success('已删除原账套的规则')
       return
@@ -2691,27 +2710,32 @@ async function doDeleteRule(row) {
     if (editingRuleId.value === row.id) cancelEditRule()
     await loadAll()
   } catch (e) {
-    const detail = e?.response?.data?.detail || '删除规则失败'
-    ElMessage.error(store.bookId === bookId ? detail : `原账套删除规则失败：${detail}`)
+    if (alive) {
+      const detail = e?.response?.data?.detail || '删除规则失败'
+      ElMessage.error(store.bookId === bookId ? detail : `原账套删除规则失败：${detail}`)
+    }
   } finally {
     deletingRuleId.value = null
   }
 }
 
 async function doDeleteProfile(row) {
-  if (statementBusy.value) return
+  if (!alive || statementBusy.value) return
   const bookId = store.bookId
   deletingProfileId.value = row.id
   try {
     await api.deleteProfile(bookId, row.id)
+    if (!alive) return
     if (store.bookId !== bookId) {
       ElMessage.success('已删除原账套的格式画像')
       return
     }
     await loadAll()
   } catch (e) {
-    const detail = e?.response?.data?.detail || '删除格式失败'
-    ElMessage.error(store.bookId === bookId ? detail : `原账套删除格式失败：${detail}`)
+    if (alive) {
+      const detail = e?.response?.data?.detail || '删除格式失败'
+      ElMessage.error(store.bookId === bookId ? detail : `原账套删除格式失败：${detail}`)
+    }
   } finally {
     deletingProfileId.value = null
   }
@@ -2722,7 +2746,7 @@ function resetManualMapping() {
 }
 
 async function applyManualMapping() {
-  if (!current.value || statementBusy.value) return
+  if (!alive || !current.value || statementBusy.value) return
   const bookId = store.bookId
   const statementId = current.value.id
   const selectedStatementId = activeStatementId.value
@@ -2732,12 +2756,13 @@ async function applyManualMapping() {
     const updated = await api.reparse(bookId, statementId, {
       column_mapping: mapping,
     })
+    if (!alive) return
     if (store.bookId !== bookId) {
       ElMessage.success('已按指定列重新解析原账套的对账单')
       return
     }
     await loadAll()
-    if (store.bookId !== bookId) return
+    if (!alive || store.bookId !== bookId) return
     if (activeStatementId.value !== selectedStatementId) {
       ElMessage.success('已按指定列重新解析原对账单')
       return
@@ -2745,16 +2770,18 @@ async function applyManualMapping() {
     current.value = statements.value.find((s) => s.id === updated.id) || current.value
     ElMessage.success('已按指定的列重新解析')
   } catch (e) {
-    ElMessage.error(store.bookId === bookId
-      ? (e?.response?.data?.detail || '重新解析失败')
-      : `原账套重新解析失败：${e?.response?.data?.detail || '请稍后重试'}`)
+    if (alive) {
+      ElMessage.error(store.bookId === bookId
+        ? (e?.response?.data?.detail || '重新解析失败')
+        : `原账套重新解析失败：${e?.response?.data?.detail || '请稍后重试'}`)
+    }
   } finally {
     reparsing.value = false
   }
 }
 
 async function rememberFormat() {
-  if (!current.value || statementBusy.value) return
+  if (!alive || !current.value || statementBusy.value) return
   const bookId = store.bookId
   const fingerprint = current.value.diagnosis?.fingerprint
   const mapping = toColumnMapping(manualMapping)
@@ -2764,16 +2791,19 @@ async function rememberFormat() {
       fingerprint,
       column_mapping: mapping,
     })
+    if (!alive) return
     if (store.bookId !== bookId) {
       ElMessage.success('已记住原账套的格式')
       return
     }
     await loadAll()
-    if (store.bookId !== bookId) return
+    if (!alive || store.bookId !== bookId) return
     ElMessage.success('已记住这个格式')
   } catch (e) {
-    const detail = e?.response?.data?.detail || '保存格式失败'
-    ElMessage.error(store.bookId === bookId ? detail : `原账套保存格式失败：${detail}`)
+    if (alive) {
+      const detail = e?.response?.data?.detail || '保存格式失败'
+      ElMessage.error(store.bookId === bookId ? detail : `原账套保存格式失败：${detail}`)
+    }
   } finally {
     savingProfile.value = false
   }

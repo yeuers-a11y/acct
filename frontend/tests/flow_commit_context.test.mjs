@@ -97,10 +97,14 @@ function harness(over = {}) {
       store, activeStatementId, committing, statementBusy, plan, api,
       loadRows, loadAll, ElMessage,
     } = deps
+    let alive = true
     ${COMMIT_SRC}
-    return doCommit
+    return {
+      doCommit,
+      unmount() { alive = false },
+    }
   `)(deps)
-  return { ...deps, doCommit, calls, said }
+  return { ...deps, ...doCommit, calls, said }
 }
 
 test('连续点击生成按钮只发一次提交', async () => {
@@ -154,6 +158,36 @@ test('生成请求在途换账套或对账单，成功后不刷新当前页面',
   assert.equal(page.calls.rows, 0)
   assert.equal(page.calls.all, 0)
   assert.equal(page.plan.value, newPlan)
+  assert.equal(page.committing.value, false)
+})
+
+test('生成请求在途离页，不提示也不刷新旧页面', async () => {
+  const started = deferred()
+  const reply = deferred()
+  const calls = []
+  const page = harness({
+    api: {
+      commitVouchers: (bookId, statementId) => {
+        calls.push({ bookId, statementId })
+        started.resolve()
+        return reply.promise
+      },
+    },
+  })
+
+  const request = page.doCommit()
+  await started.promise
+  page.unmount()
+  reply.resolve({ created_count: 2, failures: [] })
+  await request
+
+  assert.deepEqual(calls, [{ bookId: 1, statementId: 10 }])
+  assert.equal(page.calls.rows, 0)
+  assert.equal(page.calls.all, 0)
+  assert.equal(page.plan.value.candidate_count, 2)
+  assert.equal(page.said.success.length, 0)
+  assert.equal(page.said.warning.length, 0)
+  assert.equal(page.said.error.length, 0)
   assert.equal(page.committing.value, false)
 })
 

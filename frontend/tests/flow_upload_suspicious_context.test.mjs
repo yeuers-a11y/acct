@@ -106,14 +106,18 @@ function makeUploadPage(options = {}) {
     calls.loadAll++
     if (options.loadAll) await options.loadAll()
   }
-  const doUpload = new Function('deps', `
+  const lifecycle = new Function('deps', `
     const {
       store, uploading, statementBusy, canUpload, pickedFile, uploadForm, api,
       ElMessage, loadAll, current, statements, visibleStatements,
       resetManualMapping, switchToStatementPeriod, tab,
     } = deps
+    let alive = true
     ${grabFn('doUpload')}
-    return doUpload
+    return {
+      doUpload,
+      unmount() { alive = false },
+    }
   `)({
     ...state,
     api,
@@ -128,7 +132,7 @@ function makeUploadPage(options = {}) {
     async switchToStatementPeriod() { calls.switches++ },
   })
   return {
-    ...state, api, doUpload, calls, file, reply,
+    ...state, api, ...lifecycle, calls, file, reply,
   }
 }
 
@@ -350,6 +354,28 @@ await test('上传在途时模板控件禁用且不接受新文件', () => {
   assert.match(VIEW, /:disabled="!store\.canWrite \|\| uploading"[\s\S]{0,80}:on-change="onFile"/)
   assert.match(VIEW, /:disabled="!store\.canWrite \|\| !canUpload \|\| statementBusy"/)
   assert.match(VIEW, /function onFile\(file\) \{\s*if \(uploading\.value \|\| !store\.canWrite\) return/)
+})
+
+await test('上传请求在途离页，不刷新、改旧选择或提示', async () => {
+  const reply = deferred()
+  const page = makeUploadPage({ reply })
+  const running = page.doUpload()
+  await waitUntil(() => page.calls.uploads.length === 1, '没有发出上传请求')
+
+  page.unmount()
+  reply.resolve({ id: 2, row_count: 5 })
+  await running
+
+  assert.equal(page.calls.loadAll, 0)
+  assert.equal(page.calls.resets, 0)
+  assert.equal(page.calls.switches, 0)
+  assert.equal(page.pickedFile.value, page.file)
+  assert.equal(page.uploadForm.account_subject_id, 31)
+  assert.equal(page.current.value.id, 99)
+  assert.equal(page.tab.value, 'rules')
+  assert.equal(page.calls.successes.length, 0)
+  assert.equal(page.calls.infos.length, 0)
+  assert.equal(page.uploading.value, false)
 })
 
 console.log('\n== 存疑凭证加载 ==')

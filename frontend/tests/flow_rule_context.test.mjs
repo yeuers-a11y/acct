@@ -177,10 +177,14 @@ function makeRuleHarness() {
       api, ElMessage, resetRuleForm, cancelEditRule, loadAll,
       unknownTemplateFields, toColumnMapping,
     } = deps
+    let alive = true
     ${[
       'saveRule', 'doDeleteRule', 'doDeleteProfile', 'rememberFormat',
     ].map((name) => grabFn(name, SRC)).join('\n')}
-    return { saveRule, doDeleteRule, doDeleteProfile, rememberFormat }
+    return {
+      saveRule, doDeleteRule, doDeleteProfile, rememberFormat,
+      unmount() { alive = false },
+    }
   `)({
     ...state,
     api,
@@ -382,6 +386,68 @@ await test('格式画像按钮服从整份对账单写锁', () => {
     SRC,
     /:disabled="!store\.canWrite \|\| statementBusy"[\s\S]{0,80}@click="doDeleteProfile\(row\)"/,
   )
+})
+
+console.log('\n== 离页后的规则与画像写入 ==')
+
+await test('新增规则请求在途离页，不清表单也不刷新旧页', async () => {
+  const harness = makeRuleHarness()
+  const running = harness.saveRule()
+  await waitUntil(() => harness.calls.creates.length === 1, '没有发出新增规则')
+
+  harness.unmount()
+  harness.requests.save.resolve({})
+  await running
+
+  assert.equal(harness.ruleForm.keyword, '房租')
+  assert.equal(harness.calls.resets, 0)
+  assert.equal(harness.calls.loads, 0)
+  assert.equal(harness.calls.successes.length, 0)
+  assert.equal(harness.savingRule.value, false)
+})
+
+await test('删除规则请求在途离页，不取消旧编辑也不刷新', async () => {
+  const harness = makeRuleHarness()
+  harness.editingRuleId.value = 9
+  const running = harness.doDeleteRule({ id: 9 })
+  await waitUntil(() => harness.calls.deletes.length === 1, '没有删除规则')
+
+  harness.unmount()
+  harness.requests.remove.resolve({})
+  await running
+
+  assert.equal(harness.calls.cancels, 0)
+  assert.equal(harness.calls.loads, 0)
+  assert.equal(harness.calls.successes.length, 0)
+  assert.equal(harness.deletingRuleId.value, null)
+})
+
+await test('删除格式请求在途离页，不刷新旧页也不提示', async () => {
+  const harness = makeRuleHarness()
+  const running = harness.doDeleteProfile({ id: 31 })
+  await waitUntil(() => harness.calls.deletes.length === 1, '没有删除格式画像')
+
+  harness.unmount()
+  harness.requests.remove.resolve({})
+  await running
+
+  assert.equal(harness.calls.loads, 0)
+  assert.equal(harness.calls.successes.length, 0)
+  assert.equal(harness.deletingProfileId.value, null)
+})
+
+await test('记住格式请求在途离页，不刷新旧页也不提示', async () => {
+  const harness = makeRuleHarness()
+  const running = harness.rememberFormat()
+  await waitUntil(() => harness.calls.profiles.length === 1, '没有保存格式画像')
+
+  harness.unmount()
+  harness.requests.save.resolve({})
+  await running
+
+  assert.equal(harness.calls.loads, 0)
+  assert.equal(harness.calls.successes.length, 0)
+  assert.equal(harness.savingProfile.value, false)
 })
 
 console.log(`\n${fail === 0 ? 'OK' : 'FAIL'}  flow_rule_context: ${pass} passed, ${fail} failed`)

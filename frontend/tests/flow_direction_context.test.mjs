@@ -61,6 +61,7 @@ function makeHarness(handlers = {}) {
       rowDecisionBusy, savingPlan, planDialog, reclassifying, reclassifyDialog,
       api, ElMessage, loadRows,
     } = deps
+    let alive = true
     const directionBusy = ref(new Set())
     ${grabFn('currentBankContext')}
     ${grabFn('sameBankContext')}
@@ -69,6 +70,7 @@ function makeHarness(handlers = {}) {
     return {
       doSetDirection, directionBusy, statementStructureBusy, rowDecisionBusy,
       savingPlan, planDialog, reclassifying, reclassifyDialog,
+      unmount() { alive = false },
     }
   `)({
     ref: (value) => ({ value }),
@@ -142,6 +144,20 @@ await test('方向保存期间切走对账单，不再刷新新对账单', async
 
   assert.equal(await running, false)
   assert.equal(page.calls.rowLoads, 0)
+  assert.equal(page.directionBusy.value.size, 0)
+})
+
+await test('方向请求在途离页，不刷新旧页也不提示', async () => {
+  const gate = deferred()
+  const page = makeHarness({ write: () => gate.promise })
+  const running = page.doSetDirection({ id: 33 }, 'IN')
+
+  page.unmount()
+  gate.resolve({})
+
+  assert.equal(await running, false)
+  assert.equal(page.calls.rowLoads, 0)
+  assert.equal(page.calls.errors.length, 0)
   assert.equal(page.directionBusy.value.size, 0)
 })
 
