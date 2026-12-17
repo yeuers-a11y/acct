@@ -478,7 +478,7 @@ def batch_delete(payload: BatchIds, book: Book = Depends(get_my_book), db: Sessi
 
 
 class OrganizeIn(BaseModel):
-    period_id: Optional[int] = None      # 为空表示整个账套逐期整理
+    period_id: Optional[DbId] = None      # 为空表示整个账套逐期整理
     strategy: Literal["RENUM", "SORT_DATE"] = "SORT_DATE"
 
 

@@ -57,6 +57,15 @@ def test_拆凭证号():
     assert split_no("手工") == ("手工", 0)      # 解析不了就原样保留
 
 
+def test_预览整理传越界期间编号返回422(client, auth, book):
+    r = client.post(
+        f"/api/books/{book.id}/vouchers/organize/preview",
+        headers=auth,
+        json={"period_id": 2147483648, "strategy": "SORT_DATE"},
+    )
+    assert r.status_code == 422, f"返回 {r.status_code}：{r.text}"
+
+
 # --------------------------------------------------------------------- 体检
 
 
