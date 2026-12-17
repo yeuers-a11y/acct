@@ -199,6 +199,15 @@ def _db_id(value, label: str = "编号") -> int:
     return number
 
 
+def _db_ids(value, label: str = "编号") -> list[int]:
+    """校验请求体里的数据库主键列表，不把非法值带入 ORM 条件。"""
+    if not isinstance(value, list) or any(
+            type(item) is not int or not 1 <= item <= DB_INT_MAX
+            for item in value):
+        _fail("%s不合法。" % label)
+    return value
+
+
 def _lock_card(ctx: Ctx, card_id: int) -> None:
     """把同一张共享卡上的状态变更排成先后顺序。
 
@@ -4070,7 +4079,7 @@ def assign(stmt_id: DbPathId, payload: dict, ctx: Ctx = Depends(ctx_dep)):
         _fail("请选择要指定归属的流水行")
     if len(row_ids) > 2000:
         _fail("一次最多指定 2000 行")
-    wanted = {int(item) for item in row_ids}
+    wanted = set(_db_ids(row_ids, "流水行编号"))
     if any(r["kind"] == "CLAIM" and r.get("bank_row_id") in wanted for r in _recon_rows(ctx, stmt["card_id"], books)):
         _fail("所选交易已有核对关系，请先在工作台撤销。", 409)
     cash_code = _text(member.get("subject_code"))
@@ -5768,6 +5777,7 @@ def link(card_id: DbPathId, payload: dict, ctx: Ctx = Depends(ctx_dep)):
     entry_ids = payload.get("entries") or []
     if not isinstance(tx_ids, list) or not isinstance(entry_ids, list):
         _fail("bank 与 entries 都要是列表。")
+    entry_ids = _db_ids(entry_ids, "账面分录编号")
     is_plain_link = payload.get("group_id") is None and payload.get("merge_group_ids") is None
     if is_plain_link and not entry_ids:
         model = _live_workspace(ctx, card_id, with_ledger=False, book_only=True,

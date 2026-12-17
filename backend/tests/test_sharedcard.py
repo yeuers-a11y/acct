@@ -46,6 +46,8 @@ FIXTURES = REPO / "backend" / "tests" / "fixtures" / "statements"
 SAMPLE = "cmbc_xlsx.xlsx"
 #: 这份样例的期初余额（期末 75844188.00 减去本期净额 69996871.00）。
 OPENING = Decimal("5847317.00")
+#: 超出 PostgreSQL INTEGER 的编号，用来守入口校验。
+HUGE = 2_147_483_648
 
 
 @pytest.fixture
@@ -5109,3 +5111,28 @@ def test_共享卡路由越界编号在请求层拒绝(shared, client, auth, loa
             method, url, resp.status_code, resp.text[:300])
         assert isinstance(resp.json().get("detail"), list), (
             method, url, resp.json())
+
+
+def test_共享卡建立关联分录编号越界或类型不对在查库前拒绝(
+        shared, client, auth, loaded):
+    """POST voucher-links 的 entries 会先查分录所属账套，入口必须先收拢。"""
+    url = shared + f"/cards/{loaded['card_id']}/voucher-links"
+    for entries in ([HUGE], [0], [-1], ["not-an-int"]):
+        response = client.post(url, headers=auth,
+                               json={"bank": [], "entries": entries})
+        assert response.status_code == 422, (
+            entries, response.status_code, response.text[:300])
+
+
+def test_共享卡人工归属流水编号非法时返回422(
+        shared, client, auth, loaded):
+    """人工归属的 rows 元素不是合法主键时不能在半路抛 ValueError。"""
+    members = _json(client.get(
+        shared + f"/cards/{loaded['card_id']}/members", headers=auth))["members"]
+    url = shared + f"/statements/{loaded['stmt_id']}/assign"
+    for rows in (["not-an-int"], [None], [2147483648]):
+        response = client.post(
+            url, headers=auth,
+            json={"rows": rows, "book_id": members[0]["book_id"]})
+        assert response.status_code == 422, (
+            rows, response.status_code, response.text[:300])
