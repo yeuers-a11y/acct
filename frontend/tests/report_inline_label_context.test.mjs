@@ -186,6 +186,66 @@ await test('前一次失败但后一次仍在排队时，不回滚用户刚输�
   assert.equal(row.label, '第二次')
 })
 
+await test('项目名保存失败时，不覆盖仍在输入且尚未失焦的下一版', async () => {
+  const gate = deferred()
+  const page = makeHarness({
+    updateRow: () => gate.promise,
+  })
+  const row = page.data.value.rows[0]
+  page.rememberSavedLabels(page.data.value)
+  row.label = '正在保存的一版'
+  const saving = page.saveSideLabel(row, 0, '正在保存的一版')
+  await waitUntil(() => page.calls.updates.length === 1, '没有发出项目名保存')
+
+  row.label = '还没失焦的下一版'
+  gate.reject(new Error('失败'))
+  await saving
+
+  assert.equal(row.label, '还没失焦的下一版')
+})
+
+await test('右项目名保存失败时，不覆盖尚未失焦的新草稿', async () => {
+  const gate = deferred()
+  const page = makeHarness({
+    updateRow: () => gate.promise,
+  })
+  const row = page.data.value.rows[0]
+  page.rememberSavedLabels(page.data.value)
+  row.style = { ...row.style, label_right: '正在保存的一版' }
+  const saving = page.saveSideLabel(row, 1, '正在保存的一版')
+  await waitUntil(() => page.calls.updates.length === 1, '没有发出右项目名保存')
+
+  row.style = { ...row.style, label_right: '还没失焦的下一版' }
+  gate.reject(new Error('失败'))
+  await saving
+
+  assert.equal(row.style.label_right, '还没失焦的下一版')
+})
+
+await test('排队中的项目名写入遇到报表重载时不再提交旧行', async () => {
+  const gates = [deferred(), deferred()]
+  let count = 0
+  const page = makeHarness({
+    updateRow: () => gates[count++].promise,
+  })
+  const row = page.data.value.rows[0]
+  page.rememberSavedLabels(page.data.value)
+  row.label = '第一次'
+  const first = page.saveSideLabel(row, 0, '第一次')
+  await waitUntil(() => page.calls.updates.length === 1, '没有发出第一次保存')
+
+  row.label = '第二次'
+  const second = page.saveSideLabel(row, 0, '第二次')
+  page.data.value = {
+    cols: page.data.value.cols,
+    rows: [{ row_no: 3, label: '重载后的项目名', style: {} }],
+  }
+  gates[0].resolve({})
+  await Promise.all([first, second])
+
+  assert.equal(page.calls.updates.length, 1)
+})
+
 await test('成功保存会成为下一份回滚基线', async () => {
   let count = 0
   const page = makeHarness({
@@ -239,6 +299,48 @@ await test('列名请求失败后页面已卸载，不再改旧实例文字', as
   await page.renameCol(col, '失败的新列名')
 
   assert.equal(col.label, '失败的新列名')
+})
+
+await test('列名保存失败不覆盖仍在输入的新名称', async () => {
+  const gate = deferred()
+  const page = makeHarness({
+    updateCol: () => gate.promise,
+  })
+  const col = page.data.value.cols[0]
+  page.rememberSavedLabels(page.data.value)
+  col.label = '正在保存的列名'
+  const saving = page.renameCol(col, '正在保存的列名')
+  await waitUntil(() => page.calls.cols.length === 1, '没有发出列名保存')
+
+  col.label = '还没失焦的新列名'
+  gate.reject(new Error('失败'))
+  await saving
+
+  assert.equal(col.label, '还没失焦的新列名')
+})
+
+await test('排队中的列名写入遇到报表重载时不再提交旧列', async () => {
+  const gates = [deferred(), deferred()]
+  let count = 0
+  const page = makeHarness({
+    updateCol: () => gates[count++].promise,
+  })
+  const col = page.data.value.cols[0]
+  page.rememberSavedLabels(page.data.value)
+  col.label = '第一次'
+  const first = page.renameCol(col, '第一次')
+  await waitUntil(() => page.calls.cols.length === 1, '没有发出第一次改名')
+
+  col.label = '第二次'
+  const second = page.renameCol(col, '第二次')
+  page.data.value = {
+    cols: [{ col_no: 1, label: '重载后的列名' }],
+    rows: page.data.value.rows,
+  }
+  gates[0].resolve({})
+  await Promise.all([first, second])
+
+  assert.equal(page.calls.cols.length, 1)
 })
 
 console.log(`\n${fail === 0 ? 'OK' : 'FAIL'}  report_inline_label_context: ${pass} passed, ${fail} failed`)

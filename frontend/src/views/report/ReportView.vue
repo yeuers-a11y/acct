@@ -1128,6 +1128,10 @@ async function saveSideLabel(row, side, label) {
   const key = `row:${context.templateId}:${context.bookId}:${rowNo}:${side}`
   const style = side ? { ...(row.style || {}), label_right: label } : null
   await enqueueLabelWrite(key, async (seq) => {
+    // 排队期间报表重载、结构变动或页面离开后，旧对象和旧行号不能再拿来提交。
+    if (!sameReportSelection(context)
+        || !(data.value.rows || []).includes(row)
+        || row.row_no !== rowNo) return
     try {
       if (side === 0) {
         await api.updateRow(context.templateId, rowNo, { label }, context.bookId)
@@ -1143,8 +1147,12 @@ async function saveSideLabel(row, side, label) {
           || !(data.value.rows || []).includes(row)
           || seq !== labelWriteSequence.get(key)) return
       const saved = savedLabelValues.get(row) || {}
-      if (side === 0) row.label = saved.label ?? ''
-      else row.style = { ...(row.style || {}), label_right: saved.rightLabel ?? '' }
+      if (side === 0) {
+        // 请求在途时用户可能已经在输入下一版但还没失焦；失败不能吃掉新草稿。
+        if (row.label === label) row.label = saved.label ?? ''
+      } else if ((row.style?.label_right ?? '') === label) {
+        row.style = { ...(row.style || {}), label_right: saved.rightLabel ?? '' }
+      }
     }
   })
 }
@@ -1204,6 +1212,9 @@ async function renameCol(col, label) {
   const colNo = col.col_no
   const key = `col:${context.templateId}:${context.bookId}:${colNo}`
   await enqueueLabelWrite(key, async (seq) => {
+    if (!sameReportSelection(context)
+        || !(data.value.cols || []).includes(col)
+        || col.col_no !== colNo) return
     try {
       await api.updateCol(context.templateId, colNo, { label }, context.bookId)
       const saved = savedLabelValues.get(col) || {}
@@ -1213,7 +1224,7 @@ async function renameCol(col, label) {
           || !(data.value.cols || []).includes(col)
           || seq !== labelWriteSequence.get(key)) return
       const saved = savedLabelValues.get(col) || {}
-      col.label = saved.label ?? ''
+      if (col.label === label) col.label = saved.label ?? ''
     }
   })
 }
