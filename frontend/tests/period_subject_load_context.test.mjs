@@ -178,6 +178,7 @@ function makeChangeHarness(kind) {
   const fnName = kind === 'profit' ? 'onProfitChange' : 'onRetainedChange'
   const apiFn = kind === 'profit' ? 'setProfitSubject' : 'setRetainedSubject'
   const change = new Function('deps', `
+    let alive = true
     const {
       store, ${kind}, ${kind}FormCode, ${kind}Asked, operating,
       saving${kind === 'profit' ? 'Profit' : 'Retained'}, api, ElMessage,

@@ -129,6 +129,7 @@ test('科目设置写请求返回前换了账套，旧结果不写当前页面',
   const messages = []
   const store = { bookId: 1, currentPeriod: { year: 2026 } }
   const onProfitChange = new Function('deps', `
+    let alive = true
     const {
       store, profit, profitFormCode, profitAsked, api, ElMessage,
       failureText, AUTO, operating, savingProfit,
@@ -185,6 +186,7 @@ function carryHarness({ ask, apiResult, loadPeriods }) {
     Switch: Symbol('Switch'),
   }
   const doCarry = new Function('deps', `
+    let alive = true
     const {
       store, prevBlocked, prevPeriod, carryInfo, carrying, operating, ask, api,
       loadCarryInfo, ElMessage, failureText, Switch,

@@ -184,7 +184,7 @@
 </template>
 
 <script setup>
-import { computed, ref, watch, onMounted } from 'vue'
+import { computed, ref, watch, onMounted, onBeforeUnmount } from 'vue'
 import { ElMessage } from 'element-plus'
 import * as api from '@/api/book'
 import * as subjectApi from '@/api/subject'
@@ -219,6 +219,7 @@ const yearEnding = ref(false)
 // 确认期间再点另一块、或在请求在途时点别的操作，会让两张不同的写入
 // 互相穿插；同一入口连点两次还会覆盖 ask 的 resolver。
 const operating = ref(false)
+let alive = true
 
 // 期末结账只管当前年度：一次结一个年度，看别的年度先切顶栏
 const yearPeriods = computed(() => store.periodsOfYear(store.currentYear))
@@ -385,6 +386,7 @@ async function loadProfit() {
  * 用户会以为已经改了（然后结转时冲错了科目）。
  */
 async function onProfitChange(code) {
+  if (!alive) return
   const cur = store.currentPeriod
   if (!cur) return
   if (operating.value || savingProfit.value) {
@@ -397,7 +399,7 @@ async function onProfitChange(code) {
   savingProfit.value = true
   try {
     const r = await api.setProfitSubject(bookId, year, code === AUTO ? null : code)
-    if (store.bookId !== bookId || store.currentPeriod?.year !== year) return
+    if (!alive || store.bookId !== bookId || store.currentPeriod?.year !== year) return
     profit.value = r
     profitFormCode.value = r.setting_code || AUTO
     profitAsked.value = true
@@ -405,11 +407,11 @@ async function onProfitChange(code) {
       ? `本年利润科目已设为 ${r.setting_code}`
       : '本年利润科目回到自动识别')
   } catch (e) {
-    if (store.bookId !== bookId || store.currentPeriod?.year !== year) return
+    if (!alive || store.bookId !== bookId || store.currentPeriod?.year !== year) return
     profitFormCode.value = before || AUTO
     ElMessage.error(failureText(e, '设定失败'))
   } finally {
-    savingProfit.value = false
+    if (alive) savingProfit.value = false
   }
 }
 
@@ -528,6 +530,7 @@ async function loadRetained() {
  * 失败时把下拉拨回原值（界面上留着一个没存上的选择，用户会以为已经改了）。
  */
 async function onRetainedChange(code) {
+  if (!alive) return
   const bookId = store.bookId
   const year = store.currentYear
   if (!bookId || !year) return
@@ -539,7 +542,7 @@ async function onRetainedChange(code) {
   savingRetained.value = true
   try {
     const r = await api.setRetainedSubject(bookId, year, code === AUTO ? null : code)
-    if (store.bookId !== bookId || store.currentYear !== year) return
+    if (!alive || store.bookId !== bookId || store.currentYear !== year) return
     retained.value = r
     retainedFormCode.value = r.setting_code || AUTO
     retainedAsked.value = true
@@ -547,11 +550,11 @@ async function onRetainedChange(code) {
       ? `未分配利润科目已设为 ${r.setting_code}`
       : '未分配利润科目回到自动识别')
   } catch (e) {
-    if (store.bookId !== bookId || store.currentYear !== year) return
+    if (!alive || store.bookId !== bookId || store.currentYear !== year) return
     retainedFormCode.value = before || AUTO
     ElMessage.error(failureText(e, '设定失败'))
   } finally {
-    savingRetained.value = false
+    if (alive) savingRetained.value = false
   }
 }
 
@@ -600,6 +603,7 @@ function resolveAsk(ok) {
  * 删之前必须让人知道删的是哪几张。
  */
 async function doCarry() {
+  if (!alive) return
   const p = store.currentPeriod
   const bookId = store.bookId
   if (!p || !bookId) return
@@ -624,7 +628,7 @@ async function doCarry() {
           lead: '损益类科目本期发生额 → 本年利润',
           confirmText: '结转'
         })
-    if (!ok) return
+    if (!alive || !ok) return
     if (!sameContext()) return
 
     carrying.value = true
@@ -632,10 +636,12 @@ async function doCarry() {
     try {
       r = await api.carryForward(bookId, p.id, true)
     } catch (e) {
+      if (!alive) return
       const detail = failureText(e, '结转失败')
       ElMessage.error(sameContext() ? detail : `原账套结转失败：${detail}`)
       return
     }
+    if (!alive) return
     if (!sameContext()) {
       ElMessage.success(r.replaced
         ? `原账套 ${p.code} 已重新结转：${r.vouchers.join('、')}`
@@ -657,15 +663,17 @@ async function doCarry() {
     }
     try {
       await store.loadPeriods()
-      if (sameContext()) await loadCarryInfo()
+      if (alive && sameContext()) await loadCarryInfo()
     } catch {
-      if (sameContext()) {
+      if (alive && sameContext()) {
         ElMessage.warning('结转已完成，但期间列表刷新失败；请刷新页面后查看最新状态')
       }
     }
   } finally {
-    carrying.value = false
-    operating.value = false
+    if (alive) {
+      carrying.value = false
+      operating.value = false
+    }
   }
 }
 
@@ -701,6 +709,7 @@ async function loadCarryInfo() {
 }
 
 async function doClose() {
+  if (!alive) return
   const p = store.currentPeriod
   // 没有当前期间时按钮是亮着的（`:disabled` 里 `currentPeriod?.locked` 在 null 时
   // 是 undefined，falsy），这里补一道：宁可说一句「先选一个期间」，也别让
@@ -716,6 +725,7 @@ async function doClose() {
     // 就跟系统对不上了。与其等接口报错，不如在点确认之前就把差在哪儿说清楚。
     try {
       const chk = await voucherPeriodCheck(bookId, p.id)
+      if (!alive) return
       if (!sameContext()) return
       if (!chk.clean) {
         return ElMessage.warning(
@@ -725,17 +735,19 @@ async function doClose() {
       }
     } catch {
       // 体检只是提前说一声，体检挂了不该挡住结账 —— 真有问题的后端也会拦
+      if (!alive) return
       if (!sameContext()) return
     }
     if (!await ask({
       tone: 'success', icon: Lock, title: '结账', chips: [p.code],
       lead: '锁定后凭证不可再改。', confirmText: '结账'
     })) return
-    if (!sameContext()) return
+    if (!alive || !sameContext()) return
     let r
     try {
       r = await closePeriodWithVersion(bookId, p)
     } catch (e) {
+      if (!alive) return
       if (!sameContext()) {
         ElMessage.error(`原账套结账失败：${failureText(e, '结账失败')}`)
         return
@@ -743,6 +755,7 @@ async function doClose() {
       await handlePeriodError(e, '结账失败')
       return
     }
+    if (!alive) return
     const extra = r.auto_closed_periods?.length ? `，顺带结账 ${r.auto_closed_periods.join('、')}` : ''
     const posted = r.auto_posted ? `，自动记账 ${r.auto_posted} 张` : ''
     const message = `${p.code} 已结账${extra}${posted}`
@@ -754,12 +767,12 @@ async function doClose() {
     try {
       await store.loadPeriods()
     } catch {
-      if (sameContext()) {
+      if (alive && sameContext()) {
         ElMessage.warning('结账已完成，但期间列表刷新失败；请刷新页面后查看最新状态')
       }
     }
   } finally {
-    operating.value = false
+    if (alive) operating.value = false
   }
 }
 
@@ -806,6 +819,7 @@ async function handlePeriodError(e, fallback) {
 }
 
 async function previewUnclose() {
+  if (!alive) return
   const p = store.currentPeriod
   if (!p) return ElMessage.warning('先在顶栏选一个会计期间')
   const bookId = store.bookId
@@ -822,6 +836,7 @@ async function previewUnclose() {
     } catch {
       return
     }
+    if (!alive) return
     if (!sameContext()) return
     if (!r.periods.length) return ElMessage.info('所选期间及其之后没有已结账的期间，无需反结账')
 
@@ -831,12 +846,13 @@ async function previewUnclose() {
       confirmText: '反结账'
     })
     if (!ok) return
-    if (!sameContext()) return
+    if (!alive || !sameContext()) return
 
     let done
     try {
       done = await uncloseWithVersion(bookId, p)
     } catch (e) {
+      if (!alive) return
       if (!sameContext()) {
         ElMessage.error(`原账套反结账失败：${failureText(e, '反结账失败')}`)
         return
@@ -844,6 +860,7 @@ async function previewUnclose() {
       await handlePeriodError(e, '反结账失败')
       return
     }
+    if (!alive) return
     const message = `已解锁 ${done.periods.length} 个期间，${done.unposted_vouchers} 张凭证转未记账`
     if (!sameContext()) {
       ElMessage.success(`原账套${message}`)
@@ -853,12 +870,12 @@ async function previewUnclose() {
     try {
       await store.loadPeriods()
     } catch {
-      if (sameContext()) {
+      if (alive && sameContext()) {
         ElMessage.warning('反结账已完成，但期间列表刷新失败；请刷新页面后查看最新状态')
       }
     }
   } finally {
-    operating.value = false
+    if (alive) operating.value = false
   }
 }
 
@@ -916,7 +933,7 @@ function askSubjectChanges(data) {
 async function submitYearEnd(from, bookId = store.bookId) {
   let codes = []
   for (let round = 0; round < 3; round++) {
-    if (store.bookId !== bookId) return null
+    if (!alive || store.bookId !== bookId) return null
     if (store.currentYear !== from) return null
     try {
       return await api.yearEnd(bookId, from, from + 1, codes)
@@ -937,6 +954,7 @@ async function submitYearEnd(from, bookId = store.bookId) {
  * 第二次是「科目改了名字，这些余额还按编码搬吗」—— 只有真出现改名科目时才有。
  */
 async function doYearEnd() {
+  if (!alive) return
   const bookId = store.bookId
   const from = store.currentYear
   if (!bookId || !from) return
@@ -950,10 +968,11 @@ async function doYearEnd() {
       lead: '期末余额转为下一年 1 月期初',
       confirmText: `结转到 ${from + 1} 年`
     })) return
-    if (!sameContext()) return
+    if (!alive || !sameContext()) return
     yearEnding.value = true
     try {
       const r = await submitYearEnd(from, bookId)
+      if (!alive) return
       if (!r) return          // 在改名确认框里点了取消 —— 不是错误
       if (!sameContext()) {
         ElMessage.success(`原账套的 ${from} 年已结转到 ${r.new_year} 年`)
@@ -972,26 +991,35 @@ async function doYearEnd() {
       ElMessage.success(`已追加 ${r.new_year} 年度（${r.first_period} 起 12 期），结转 ${r.carried_subjects} 个科目期初余额${fixed}${renumbered}`)
       try {
         await store.loadBooks()
+        if (!alive) return
         if (!sameContext()) return
         await store.loadPeriods()
+        if (!alive) return
         if (!sameContext()) return
         store.setYear(r.new_year)
       } catch {
-        if (sameContext()) {
+        if (alive && sameContext()) {
           ElMessage.warning('年度结转已完成，但页面刷新失败；请刷新后再查看新年度')
         }
       }
     } catch (e) {
       // **统一走 failureText**：后端的 detail 有三种形态（纯字符串 / 结构化 /
       // 数组），取值逻辑收在一处（§4.5）—— 各地各写一遍就各会写错一遍。
+      if (!alive) return
       const detail = failureText(e, '年度结转失败')
       ElMessage.error(sameContext() ? detail : `原账套年度结转失败：${detail}`)
     }
   } finally {
-    yearEnding.value = false
-    operating.value = false
+    if (alive) {
+      yearEnding.value = false
+      operating.value = false
+    }
   }
 }
+
+onBeforeUnmount(() => {
+  alive = false
+})
 </script>
 
 <style scoped>

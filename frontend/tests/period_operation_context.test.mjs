@@ -89,6 +89,7 @@ function makeCarryPage() {
     async loadPeriods() { calls.loadPeriods++ },
   }
   const doCarry = new Function('deps', `
+    let alive = true
     const {
       store, prevBlocked, prevPeriod, carryInfo, carrying, operating, ask,
       api, loadCarryInfo, ElMessage, failureText, Switch,
@@ -135,6 +136,7 @@ function makeClosePage(options = {}) {
   }
   const operating = { value: false }
   const doClose = new Function('deps', `
+    let alive = true
     const {
       store, operating, voucherPeriodCheck, ask, closePeriodWithVersion,
       handlePeriodError, ElMessage, failureText, Lock,
@@ -179,6 +181,7 @@ function makeUnclosePage() {
   }
   const operating = { value: false }
   const previewUnclose = new Function('deps', `
+    let alive = true
     const {
       store, operating, api, ask, uncloseWithVersion, handlePeriodError,
       ElMessage, failureText, Unlock,
@@ -233,6 +236,7 @@ function makeYearEndPage() {
   const savingProfit = { value: false }
   const savingRetained = { value: false }
   const doYearEnd = new Function('deps', `
+    let alive = true
     const {
       store, operating, savingProfit, savingRetained, yearEnding, ask,
       submitYearEnd, ElMessage, failureText, fmt, Calendar,
@@ -461,6 +465,7 @@ await test('科目改名确认期间切年度，不再重提年度结转', async
   const confirm = deferred()
   const store = { bookId: 7, currentYear: 2026 }
   const submitYearEnd = new Function('deps', `
+    let alive = true
     const { store, api, askSubjectChanges } = deps
     ${grabFn('submitYearEnd')}
     return submitYearEnd

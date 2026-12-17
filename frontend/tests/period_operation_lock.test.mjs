@@ -69,6 +69,7 @@ function makeStack() {
   const savingRetained = { value: false }
   const calls = { check: 0, preview: 0, close: 0, unclose: 0, yearEnd: 0 }
   const functions = new Function('deps', `
+    let alive = true
     const {
       store, operating, carrying, yearEnding, savingProfit, savingRetained,
       prevBlocked, prevPeriod, carryInfo,
@@ -133,6 +134,7 @@ await test('结账体检在途时连点只体检一次，取消确认后释放�
   const check = deferred()
   let asks = 0
   const doClose = new Function('deps', `
+    let alive = true
     const {
       store, operating, voucherPeriodCheck, ask, closePeriodWithVersion,
       handlePeriodError, ElMessage, Lock,
@@ -175,6 +177,7 @@ await test('反结账范围预览在途时连点只请求一次', async () => {
   const stack = makeStack()
   const preview = deferred()
   const previewUnclose = new Function('deps', `
+    let alive = true
     const {
       store, operating, api, ask, uncloseWithVersion, handlePeriodError,
       ElMessage, Unlock,
@@ -215,6 +218,7 @@ await test('年度结转确认框打开时连点不会开启第二个确认会�
   const answer = deferred()
   let asks = 0
   const doYearEnd = new Function('deps', `
+    let alive = true
     const {
       store, operating, savingProfit, savingRetained, yearEnding, ask,
       submitYearEnd, ElMessage, failureText, fmt, Calendar,
@@ -262,6 +266,7 @@ await test('任一目的科目设定在途时，年度结转入口不得开始',
     }
     const calls = { ask: 0, submit: 0 }
     const doYearEnd = new Function('deps', `
+      let alive = true
       const {
         store, operating, savingProfit, savingRetained, yearEnding,
         ask, submitYearEnd, ElMessage, failureText, fmt, Calendar,

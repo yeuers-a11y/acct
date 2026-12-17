@@ -79,7 +79,7 @@ t('用户在差异清单上点取消 = 不是错误，不弹红字', () => {
 t('年度结转从确认到重提都固定发起时的账套', () => {
   assert.ok(/async function submitYearEnd\(from, bookId = store\.bookId\)/.test(PANEL),
     '结转重提没有固定发起账套')
-  assert.ok(/if \(store\.bookId !== bookId\) return null/.test(PANEL),
+  assert.ok(/if \(!alive \|\| store\.bookId !== bookId\) return null/.test(PANEL),
     '确认框打开期间换账套后仍会继续重提')
   assert.ok(/const r = await submitYearEnd\(from, bookId\)/.test(PANEL),
     '年度结转入口没有把发起账套交给重提函数')
