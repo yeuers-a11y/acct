@@ -193,7 +193,7 @@
     <BookInitDialog v-model="initVisible" :book-id="initBookId" @updated="onInitUpdated" />
 
     <el-dialog v-model="editVisible" title="编辑账套" width="560px">
-      <el-form :model="editForm" label-width="90px">
+      <el-form :model="editForm" label-width="90px" v-loading="editDetailLoading">
         <el-form-item label="单位名称" required>
           <el-input v-model="editForm.company_name" />
         </el-form-item>
@@ -235,7 +235,8 @@
       </el-form>
       <template #footer>
         <el-button @click="editVisible = false">取消</el-button>
-        <el-button type="primary" :loading="saving" :disabled="!canSaveEdit" @click="submitEdit">
+        <el-button type="primary" :loading="saving"
+                   :disabled="!canSaveEdit || editDetailLoading" @click="submitEdit">
           保存
         </el-button>
       </template>
@@ -250,6 +251,7 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { Edit, Plus, Right } from '@element-plus/icons-vue'
 import * as api from '@/api/book'
 import { useSessionStore } from '@/stores/session'
+import { useLatestLoad } from '@/composables/useLatestLoad'
 import BookInitDialog from '@/components/BookInitDialog.vue'
 import PageSkeleton from '@/components/PageSkeleton.vue'
 import { hasInit, initStep, STEP_DONE } from '@/utils/bookInit'
@@ -564,6 +566,7 @@ async function onInitUpdated() {
 }
 
 async function submit() {
+  if (saving.value) return
   saving.value = true
   try {
     const book = await api.createBook({ ...form })
@@ -592,6 +595,11 @@ async function submit() {
 const editVisible = ref(false)
 const editTarget = ref(null)
 const editForm = reactive({ company_name: '', name: '', aliases: '', subject_code_rule: '4-2-2-2' })
+const {
+  loading: editDetailLoading,
+  run: runEditDetail,
+  isStale: isEditDetailStale,
+} = useLatestLoad('book/edit-detail')
 const canSaveEdit = computed(() => editForm.company_name.trim() && editForm.name.trim())
 
 // ---- 科目编码设置 ----
@@ -638,16 +646,21 @@ function setWidth(i, v) {
 }
 
 async function openEdit(row) {
+  const targetId = row.id
   editTarget.value = row
   editForm.company_name = row.company_name
   editForm.name = row.name
   editForm.aliases = row.aliases || ''
   editForm.subject_code_rule = row.subject_code_rule || '4-2-2-2'
+  usedLevel.value = 2
   editVisible.value = true
   // 账上用到第几级，只有单账套的详情里才有（列表页不给，免得每个账套都多扫一次科目表）
   try {
-    const detail = await api.getBook(row.id)
-    editTarget.value = { ...row, ...detail }
+    const detail = await runEditDetail(() => api.getBook(targetId))
+    if (isEditDetailStale(detail)
+      || !editVisible.value
+      || editTarget.value?.id !== targetId) return
+    editTarget.value = { ...editTarget.value, ...detail }
     editForm.aliases = detail.aliases ?? editForm.aliases
     editForm.subject_code_rule = detail.subject_code_rule || editForm.subject_code_rule
     usedLevel.value = detail.subject_max_level || 2
@@ -655,19 +668,23 @@ async function openEdit(row) {
 }
 
 async function submitEdit() {
+  const target = editTarget.value
+  if (!target || saving.value || editDetailLoading.value) return
+  const payload = { ...editForm }
   saving.value = true
   try {
-    const res = await api.updateBook(editTarget.value.id, { ...editForm })
+    const res = await api.updateBook(target.id, payload)
     await store.loadBooks()
-    editVisible.value = false
+    const stillEditing = editVisible.value && editTarget.value === target
+    if (stillEditing) editVisible.value = false
     // 账套名改成「删除」时，**账套本身没了** —— 不是改了个名。
     // 那时磁贴会从列表里消失，提示一句「账套已删除」，
     // 不解释这套机制：界面上没有删除按钮，也没有「改名即删除」的说明，
     // 只有真去改这个名字的人会撞上它。
     if (res && res.deleted) {
-      ElMessage.success('账套已删除')
+      ElMessage.success(stillEditing ? '账套已删除' : '原账套已删除')
     } else {
-      ElMessage.success('已保存')
+      ElMessage.success(stillEditing ? '已保存' : '原账套已保存')
     }
   } catch (e) {
     ElMessage.error(e?.response?.data?.detail || '保存失败')
