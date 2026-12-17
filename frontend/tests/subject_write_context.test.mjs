@@ -60,7 +60,7 @@ async function waitUntil(predicate, message) {
 
 function makeFormHarness() {
   const requests = [deferred(), deferred()]
-  const calls = { creates: [], successes: [], saved: 0 }
+  const calls = { creates: [], successes: [], errors: [], saved: 0 }
   const state = {
     store: { bookId: 7, canWrite: true },
     form: {
@@ -74,7 +74,8 @@ function makeFormHarness() {
     emit() { calls.saved++ },
     ElMessage: {
       success(message) { calls.successes.push(message) },
-      warning() {}, error() {},
+      warning() {},
+      error(message) { calls.errors.push(message) },
     },
   }
   const functions = new Function('deps', `
@@ -82,11 +83,13 @@ function makeFormHarness() {
       store, form, props, targetYear, saving, visible, emit,
       validateSubjectForm, api, ElMessage,
     } = deps
+    let alive = true
     let sessionSeq = 0
     ${grabFn('submit', FORM)}
     return {
       submit,
       invalidateSession() { ++sessionSeq },
+      unmount() { alive = false },
       beforeClose: (() => {
         ${grabFn('beforeClose', FORM)}
         return beforeClose
@@ -107,7 +110,7 @@ function makeFormHarness() {
 
 function makeEditHarness() {
   const requests = [deferred()]
-  const calls = { updates: [], successes: [], saved: 0 }
+  const calls = { updates: [], successes: [], errors: [], saved: 0 }
   const state = {
     store: { bookId: 7, canWrite: true },
     props: { subject: { id: 51 } },
@@ -117,16 +120,19 @@ function makeEditHarness() {
     emit() { calls.saved++ },
     ElMessage: {
       success(message) { calls.successes.push(message) },
-      warning() {}, error() {},
+      warning() {},
+      error(message) { calls.errors.push(message) },
     },
   }
   const functions = new Function('deps', `
     const { store, props, form, saving, visible, emit, validateSubjectForm, api, ElMessage } = deps
+    let alive = true
     let sessionSeq = 0
     ${grabFn('submit', EDIT)}
     return {
       submit,
       invalidateSession() { ++sessionSeq },
+      unmount() { alive = false },
       beforeClose: (() => {
         ${grabFn('beforeClose', EDIT)}
         return beforeClose
@@ -364,6 +370,59 @@ await test('编辑弹窗关闭重开同一科目，旧请求不关闭新会话�
   await running
   assert.equal(harness.visible.value, true)
   assert.equal(harness.calls.saved, 0)
+})
+
+await test('新增请求离页后不再提示成功、关闭弹窗或通知列表', async () => {
+  const harness = makeFormHarness()
+  const running = harness.submit()
+  harness.unmount()
+  harness.requests[0].resolve({ id: 1, code: '1002', name: '银行存款' })
+  await running
+
+  assert.equal(harness.calls.successes.length, 0)
+  assert.equal(harness.calls.saved, 0)
+  assert.equal(harness.visible.value, true)
+  assert.equal(harness.saving.value, false)
+})
+
+await test('连续新增请求离页后不再接号、清名称或通知列表', async () => {
+  const harness = makeFormHarness()
+  harness.props.continuous = true
+  harness.form.name = '银行存款'
+  const running = harness.submit()
+  harness.unmount()
+  harness.requests[0].resolve({ id: 1, code: '1002', name: '银行存款' })
+  await running
+
+  assert.equal(harness.form.code, '1002')
+  assert.equal(harness.form.name, '银行存款')
+  assert.equal(harness.calls.saved, 0)
+  assert.equal(harness.calls.successes.length, 0)
+})
+
+await test('编辑请求离页后不再提示成功、关闭弹窗或通知列表', async () => {
+  const harness = makeEditHarness()
+  const running = harness.submit()
+  harness.unmount()
+  harness.requests[0].resolve({ code: '1002', name: '银行存款' })
+  await running
+
+  assert.equal(harness.calls.successes.length, 0)
+  assert.equal(harness.calls.saved, 0)
+  assert.equal(harness.visible.value, true)
+  assert.equal(harness.saving.value, false)
+})
+
+await test('新增与编辑失败回包在离页后不再弹兜底错误', async () => {
+  for (const harness of [makeFormHarness(), makeEditHarness()]) {
+    const running = harness.submit()
+    harness.unmount()
+    harness.requests[0].reject(new Error('network'))
+    await running
+
+    assert.equal(harness.calls.errors.length, 0)
+    assert.equal(harness.saving.value, false)
+  }
 })
 
 await test('科目新增与编辑在途时，取消与关闭入口都被锁住', () => {

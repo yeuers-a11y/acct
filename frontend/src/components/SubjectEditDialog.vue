@@ -21,7 +21,7 @@
 </template>
 
 <script setup>
-import { computed, reactive, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import * as api from '@/api/subject'
 import { useSessionStore } from '@/stores/session'
@@ -41,6 +41,11 @@ const visible = computed({
 })
 const codeLocked = computed(() => !!props.subject?.has_current_year_activity)
 let sessionSeq = 0
+let alive = true
+
+onBeforeUnmount(() => {
+  alive = false
+})
 
 watch(() => props.modelValue, (open) => {
   ++sessionSeq
@@ -55,7 +60,7 @@ function beforeClose(done) {
 }
 
 async function submit() {
-  if (saving.value) return
+  if (!alive || saving.value) return
   const bad = validateSubjectForm(store, form, '这个账套是只读的，不能编辑科目')
   if (bad !== true) return ElMessage.warning(bad)
   const bookId = store.bookId
@@ -67,6 +72,7 @@ async function submit() {
     const updated = await api.updateSubject(bookId, subjectId, {
       code: form.code.trim(), name: form.name.trim()
     })
+    if (!alive) return
     const sameTarget = store.bookId === bookId && props.subject?.id === subjectId
     if (session !== sessionSeq || !visible.value || !sameTarget) {
       ElMessage.success(sameTarget
@@ -78,7 +84,7 @@ async function submit() {
     visible.value = false
     emit('saved')
   } catch (error) {
-    if (!error.response?.data?.detail) ElMessage.error('保存科目失败')
+    if (alive && !error.response?.data?.detail) ElMessage.error('保存科目失败')
   } finally {
     saving.value = false
   }
