@@ -326,7 +326,7 @@ t('导入弹窗收 .xls（旧的上传只收 .xlsx，用友导出的是 .xls）'
 })
 t('期初/期末切换走的是重新解析，不是换个标签', () => {
   assert.ok(/has_closing/.test(IMPORT), '后端说有期末列却不给切换')
-  assert.match(IMPORT, /api\.parseOpenings\(store\.bookId, fd, b, store\.currentYear\)/,
+  assert.match(IMPORT, /const bookId = store\.bookId[\s\S]*const currentYear = store\.currentYear[\s\S]*api\.parseOpenings\(bookId, fd, b, currentYear\)/,
     'basis 没传进解析请求，或年度没带上（年度不带 → 后端拿错那张科目表 → 填不进去）')
   assert.match(IMPORT, /async function reparse\(b\)/, 'basis 变化没有触发重新解析')
 })

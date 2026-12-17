@@ -57,7 +57,7 @@ t('新建科目：年度进查询参数', () => {
     '年度没进查询参数 —— 后端会退回「账套当前在记的那一年」，认到另一张科目表')
 })
 t('新建科目：请求体里那份年度也留着（两处都收，查询参数优先）', () => {
-  assert.match(FORM, /year: targetYear\.value/, '表单没把年度带进请求')
+  assert.match(FORM, /const year = targetYear\.value[\s\S]*year,/, '表单没把年度带进请求')
 })
 
 t('解析期初：年度进查询参数', () => {
@@ -66,7 +66,7 @@ t('解析期初：年度进查询参数', () => {
     '年度没进查询参数 —— 解析会认到另一年的科目，填进去一个都对不上')
 })
 t('解析期初：弹窗把当前年度带上去', () => {
-  assert.match(IMPORT, /api\.parseOpenings\(store\.bookId, fd, b, store\.currentYear\)/)
+  assert.match(IMPORT, /const bookId = store\.bookId[\s\S]*const currentYear = store\.currentYear[\s\S]*api\.parseOpenings\(bookId, fd, b, currentYear\)/)
 })
 
 console.log('== 导入结果必须与页面对得上，否则当场拒绝（不许静默填错） ==')

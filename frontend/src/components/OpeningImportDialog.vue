@@ -128,7 +128,7 @@
 
     <template #footer>
       <el-button @click="visible = false">取消</el-button>
-      <el-button v-if="step === 'pick'" type="primary" :disabled="!file" :loading="parsing" @click="doParse">
+      <el-button v-if="step === 'pick'" type="primary" :disabled="!file || parsing" :loading="parsing" @click="doParse">
         <el-icon><View /></el-icon>&nbsp;解析并预览
       </el-button>
       <el-button v-if="step === 'preview'" type="primary" :disabled="!canConfirm" :loading="confirming" @click="confirm">
@@ -169,6 +169,7 @@ const reparsing = ref(false)
 const confirming = ref(false)
 const moreErrors = ref(false)
 const result = ref({ rows: [], errors: [] })
+let parseSeq = 0
 
 const PREVIEW_ROWS = 200
 const allErrors = computed(() => result.value.errors || [])
@@ -206,6 +207,12 @@ const sideOf = (row) => row.display_side
 /** 预览步得宽：那几列里除「名称」「说明」都是定宽，低于 780px 就要横向滚动 */
 const dialogWidth = 'min(820px, calc(100vw - 32px))'
 
+function invalidateParse() {
+  parseSeq += 1
+  parsing.value = false
+  reparsing.value = false
+}
+
 function onPick(uploadFile) {
   const name = uploadFile.raw?.name || uploadFile.name || ''
   // accept 只是给文件选择框的建议，拖进来的文件不经过它 —— 这里再拦一道，
@@ -214,6 +221,7 @@ function onPick(uploadFile) {
     ElMessage.warning('请选择 .xls 或 .xlsx 余额表')
     return
   }
+  invalidateParse()
   file.value = uploadFile.raw
   fileName.value = name
 }
@@ -230,21 +238,34 @@ function onPick(uploadFile) {
  * 这一页是期初余额页的一部分，它跟着顶栏的年度走 —— 这里就取同一个口径。
  */
 async function parseFile(b = basis.value) {
+  const seq = ++parseSeq
+  const bookId = store.bookId
+  const currentYear = store.currentYear
+  const selectedFile = file.value
   const fd = new FormData()
-  fd.append('file', file.value)
-  result.value = await api.parseOpenings(store.bookId, fd, b, store.currentYear)
+  fd.append('file', selectedFile)
+  const parsed = await api.parseOpenings(bookId, fd, b, currentYear)
+  if (seq !== parseSeq || store.bookId !== bookId
+    || store.currentYear !== currentYear || file.value !== selectedFile) return false
+  result.value = parsed
   step.value = 'preview'
+  return true
 }
 
 async function doParse() {
-  if (!file.value) return
+  if (!file.value || parsing.value || reparsing.value || confirming.value) return false
+  const seq = parseSeq + 1
   parsing.value = true
   try {
-    await parseFile()
+    const ok = await parseFile()
+    if (!ok || seq !== parseSeq) return false
+    return true
   } catch (e) {
+    if (seq !== parseSeq) return false
     ElMessage.error(e?.response?.data?.detail || '解析失败')
+    return false
   } finally {
-    parsing.value = false
+    if (seq === parseSeq) parsing.value = false
   }
 }
 
@@ -255,49 +276,72 @@ async function doParse() {
  *  拿旧结果换个标签就交出去，等于把一份期末数当成期初数写进账。
  */
 async function reparse(b) {
+  if (parsing.value || reparsing.value || confirming.value) {
+    basis.value = result.value?.basis === 'closing' ? 'closing' : 'opening'
+    return false
+  }
+  const seq = parseSeq + 1
   reparsing.value = true
   moreErrors.value = false
   try {
-    await parseFile(b)
+    const ok = await parseFile(b)
+    if (!ok || seq !== parseSeq) return false
+    return true
   } catch (e) {
+    if (seq !== parseSeq) return false
     ElMessage.error(e?.response?.data?.detail || '解析失败')
+    return false
   } finally {
-    reparsing.value = false
+    if (seq === parseSeq) reparsing.value = false
   }
 }
 
 async function confirm() {
-  // 借贷不平放行 —— 文件是用户自己的，可能他清楚差在哪（例如差的就是还没录的部分）。
-  // 但必须让他知道**保存时会怎样**，否则他填完、看着表格是平的、点保存才吃后端一句拒绝。
-  if (!balanced.value) {
-    try {
-      await ElMessageBox.confirm(
-        `这份余额表借贷不平，差额 ${moneyText(diff.value)}。`
-        + '导入后页面表格会照填，但点「保存期初余额」时会被后端拒绝。请确认你清楚差额来自哪里。',
-        '确认导入一份不平的余额表？',
-        { type: 'warning', confirmButtonText: '我清楚，仍然导入', cancelButtonText: '返回检查' }
-      )
-    } catch {
-      return
-    }
-  }
+  if (!canConfirm.value || parsing.value || reparsing.value || confirming.value) return false
+  const seq = ++parseSeq
+  const bookId = store.bookId
+  const currentYear = store.currentYear
+  const selectedFile = file.value
+  const preview = result.value
+  const previewBasis = basis.value
+  const isCurrent = () => seq === parseSeq && store.bookId === bookId
+    && store.currentYear === currentYear && file.value === selectedFile
+    && result.value === preview && basis.value === previewBasis
   confirming.value = true
   try {
+    // 借贷不平放行 —— 文件是用户自己的，可能他清楚差在哪（例如差的就是还没录的部分）。
+    // 但必须让他知道**保存时会怎样**，否则他填完、看着表格是平的、点保存才吃后端一句拒绝。
+    if (!balanced.value) {
+      try {
+        await ElMessageBox.confirm(
+          `这份余额表借贷不平，差额 ${moneyText(diff.value)}。`
+          + '导入后页面表格会照填，但点「保存期初余额」时会被后端拒绝。请确认你清楚差额来自哪里。',
+          '确认导入一份不平的余额表？',
+          { type: 'warning', confirmButtonText: '我清楚，仍然导入', cancelButtonText: '返回检查' }
+        )
+      } catch {
+        return false
+      }
+    }
+    if (!isCurrent()) return false
     // 只把解析结果交出去，落库仍是页面上的「保存期初余额」那一步
-    emit('imported', result.value)
+    emit('imported', preview)
     step.value = 'done'
+    return true
   } finally {
-    confirming.value = false
+    if (seq === parseSeq) confirming.value = false
   }
 }
 
 function reset() {
+  invalidateParse()
   step.value = 'pick'
   file.value = null
   fileName.value = ''
   basis.value = 'opening'
   moreErrors.value = false
   result.value = { rows: [], errors: [] }
+  confirming.value = false
 }
 </script>
 
