@@ -5136,3 +5136,65 @@ def test_共享卡人工归属流水编号非法时返回422(
             json={"rows": rows, "book_id": members[0]["book_id"]})
         assert response.status_code == 422, (
             rows, response.status_code, response.text[:300])
+
+
+def test_共享卡请求体账套编号非法时返回422(
+        shared, client, auth, loaded, cash_subjects):
+    """成员、人工归属与银行归属的 book_id 都要先按数据库主键校验。"""
+    created = _json(client.post(
+        shared + "/cards", headers=auth,
+        json={"name": "账套编号校验"}))["card"]
+    bad_books = ("not-an-int", "1", True, 1.5, HUGE, -1, 0, None)
+    for bad in bad_books:
+        response = client.post(
+            shared + f"/cards/{created['id']}/members", headers=auth,
+            json={"book_id": bad,
+                  "subject_code": cash_subjects[0]["cash"].code})
+        assert response.status_code == 422, (
+            "member", bad, response.status_code, response.text[:300])
+
+    row = next(row for row in _rows(shared, client, auth, loaded["stmt_id"])
+               if row.get("alloc") is None)
+    for bad in bad_books:
+        response = client.post(
+            shared + f"/statements/{loaded['stmt_id']}/assign", headers=auth,
+            json={"rows": [row["id"]], "book_id": bad})
+        assert response.status_code == 422, (
+            "assign", bad, response.status_code, response.text[:300])
+
+    workspace = _json(client.get(
+        shared + f"/cards/{loaded['card_id']}/workspace", headers=auth))
+    tx = workspace["transactions"][0]
+    for bad in bad_books:
+        response = client.post(
+            shared + f"/cards/{loaded['card_id']}/ownership", headers=auth,
+            json={"tx_id": tx["id"], "book_id": bad})
+        assert response.status_code == 422, (
+            "ownership", bad, response.status_code, response.text[:300])
+
+
+def test_共享卡确认与合并请求体分录编号越界时返回422(
+        continuous_case, client, auth):
+    """确认与容缺组合并的 entries 元素超出数据库范围时不能落成 409。"""
+    path, _workspace, _tx, entry, _payload = continuous_case
+    entry_keys = ('id', 'book_id', 'voucher_id', 'voucher_no', 'voucher_date',
+                  'period', 'subject_code', 'amount_cents', 'direction',
+                  'summary', 'voucher_status')
+    gap = _json(client.post(path + "/reconciliations", headers=auth, json={
+        "bank": [],
+        "entries": [entry["id"]],
+        "bank_snapshot": [],
+        "entry_snapshot": [{k: entry.get(k) for k in entry_keys}],
+        "note": "暂缺银行流水",
+    }))["group"]
+    assert gap["diff_cents"] != 0
+
+    response = client.post(path + "/reconciliations", headers=auth, json={
+        "bank": [], "entries": [HUGE],
+    })
+    assert response.status_code == 422, response.text[:300]
+
+    response = client.post(path + "/reconciliations", headers=auth, json={
+        "merge_group_ids": [gap["id"]], "bank": [], "entries": [HUGE],
+    })
+    assert response.status_code == 422, response.text[:300]

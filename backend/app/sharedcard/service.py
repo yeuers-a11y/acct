@@ -190,13 +190,11 @@ def _db_id(value, label: str = "编号") -> int:
     路由层已经用 FastAPI 的范围约束挡住越界值；这里兜住服务函数的直接调用方
     （内部桥接、MCP 工具等），避免把超范围整数带进 ORM 查询变成 500。
     """
-    try:
-        number = int(value)
-    except (TypeError, ValueError):
+    if type(value) is not int:
         _fail("%s无效。" % label)
-    if not 1 <= number <= DB_INT_MAX:
+    if not 1 <= value <= DB_INT_MAX:
         _fail("%s超出有效范围。" % label)
-    return number
+    return value
 
 
 def _db_ids(value, label: str = "编号") -> list[int]:
@@ -3476,9 +3474,8 @@ def create_member(card_id: DbPathId, payload: dict, ctx: Ctx = Depends(ctx_dep))
     对不上。
     """
     _require_caps()
-    target_book = int(payload.get("book_id") or 0)
-    if target_book:
-        lock_subject_code_configuration(ctx.db, target_book)
+    target_book = _db_id(payload.get("book_id"), "账套编号")
+    lock_subject_code_configuration(ctx.db, target_book)
     _lock_card(ctx, card_id)
     card = _owned_card(ctx, card_id)
     books = _books(ctx)
@@ -4048,8 +4045,8 @@ def assign(stmt_id: DbPathId, payload: dict, ctx: Ctx = Depends(ctx_dep)):
     _lock_card(ctx, card_id)
     stmt = _owned_stmt(ctx, stmt_id, books)
     card_id = int(stmt.get("card_id"))
+    book_id = _db_id(payload.get("book_id"), "账套编号")
     members = _members(ctx, card_id, books)
-    book_id = int(payload.get("book_id") or 0)
     book = next((item for item in books if item["id"] == book_id), None)
     if book is None:
         _fail("选中的账套不在你能访问的账套里")
@@ -5537,12 +5534,9 @@ def candidates(card_id: DbPathId, tx_id: str = None, book_id: DbQueryId = None,
 def set_owner(card_id: DbPathId, payload: dict, ctx: Ctx = Depends(ctx_dep)):
     _lock_card(ctx, card_id)
     _owned_card(ctx, card_id)
+    bid = _db_id(payload.get("book_id"), "账套编号")
     # 指定归属只看银行侧（这笔交易归哪本账），账面侧整段不必算。
     model = _live_workspace(ctx, card_id, with_ledger=False)
-    try:
-        bid = int(payload.get("book_id") or 0)
-    except (TypeError, ValueError):
-        _fail("请选择有效的成员账套。")
     if bid not in model.get("can_write_books", []) or bid not in {m["book_id"] for m in model["members"]}:
         _fail("请选择有写权限的成员账套。", 403)
     tx = next((t for t in model["transactions"] if t["id"] == payload.get("tx_id")), None)
@@ -5596,8 +5590,10 @@ def _confirm(ctx: Ctx, card_id: int, payload: dict, model=None):
             or (not tx_ids and not entry_ids) \
             or len(tx_ids) + len(entry_ids) > 5000 \
             or any(not isinstance(k, str) for k in tx_ids) \
-            or any(type(k) is not int for k in entry_ids) \
-            or len(set(tx_ids)) != len(tx_ids) or len(set(entry_ids)) != len(entry_ids):
+            or len(set(tx_ids)) != len(tx_ids):
+        _fail("请选择不重复的银行交易或账面分录。")
+    entry_ids = _db_ids(entry_ids, "账面分录编号")
+    if len(set(entry_ids)) != len(entry_ids):
         _fail("请选择不重复的银行交易或账面分录。")
     bank = [tx_map.get(key) for key in tx_ids]
     entries = [entry_map.get(key) for key in entry_ids]
@@ -5957,8 +5953,10 @@ def _merge_groups(ctx: Ctx, card_id: int, payload: dict, model: dict):
     entry_ids = payload.get("entries") if payload.get("entries") is not None else []
     if not isinstance(tx_ids, list) or not isinstance(entry_ids, list) \
             or any(not isinstance(k, str) for k in tx_ids) \
-            or any(type(k) is not int for k in entry_ids) \
-            or len(set(tx_ids)) != len(tx_ids) or len(set(entry_ids)) != len(entry_ids):
+            or len(set(tx_ids)) != len(tx_ids):
+        _fail("请选择不重复的银行交易或账面分录。")
+    entry_ids = _db_ids(entry_ids, "账面分录编号")
+    if len(set(entry_ids)) != len(entry_ids):
         _fail("请选择不重复的银行交易或账面分录。")
 
     existing_bank_ids: list[str] = []
