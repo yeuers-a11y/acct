@@ -179,6 +179,14 @@ def test_直接改内置基线必须被拒且基线内容不变(client, auth, db
     assert design(client, auth, baseline_id, book.id) == before, "内置基线的内容变了"
 
 
+def test_报表模板路径编号越界返回422(client, auth, book):
+    r = client.get(
+        f"/api/reports/2147483648/design?book_id={book.id}",
+        headers=auth,
+    )
+    assert r.status_code == 422, f"返回 {r.status_code}：{r.text}"
+
+
 def test_改别的账套的模板是404而不是403(client, auth, book, other_book):
     """**隔离**，不是权限不足。
 

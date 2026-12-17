@@ -21,7 +21,7 @@ from sqlalchemy.orm import Session
 from app.accounting import archive
 from app.accounting.audit_helper import log
 from app.accounting.subject_code_locks import lock_subject_code_configuration
-from app.api.schemas import CellIn
+from app.api.schemas import CellIn, DbId
 from app.core import warnlog
 from app.core.db import get_db
 from app.core.deps import (get_current_user, get_my_book, require_book_write)
@@ -79,7 +79,7 @@ def require_report_reader(
 
 
 @router.get("/templates")
-def templates(book_id: Optional[int] = None, db: Session = Depends(get_db),
+def templates(book_id: Optional[DbId] = None, db: Session = Depends(get_db),
               user: SysUser = Depends(require_report_reader),
               book: Book = Depends(get_my_book)):
     """报表模板列表：**官方内置基线 + 当前账套自己的**，按 code 去重。
@@ -133,7 +133,7 @@ def templates(book_id: Optional[int] = None, db: Session = Depends(get_db),
 # ``tests/test_audit_fix_report_input_types.py`` 盯着这件事）。
 
 
-def require_template_write(book_id: Optional[int] = None,
+def require_template_write(book_id: Optional[DbId] = None,
                             db: Session = Depends(get_db),
                             user: SysUser = Depends(get_current_user)) -> None:
     """依赖图里的「改报表模板」门禁（审计 P3-13）。
@@ -164,7 +164,7 @@ def _require_template_write(db: Session, user: SysUser, book_id: Optional[int]) 
         raise _fail(exc) from None
 
 
-def require_owned_template(template_id: int, book_id: Optional[int] = None,
+def require_owned_template(template_id: DbId, book_id: Optional[DbId] = None,
                             db: Session = Depends(get_db),
                             user: SysUser = Depends(get_current_user)) -> ReportCtx:
     """依赖图里的「改这张模板」门禁（审计 P3-13）。
@@ -194,7 +194,7 @@ def _ctx(db: Session, user: SysUser, book_id: Optional[int],
 
 
 @router.post("/templates/{template_id}/fork", status_code=201)
-def fork_template(template_id: int, book_id: Optional[int] = None,
+def fork_template(template_id: DbId, book_id: Optional[DbId] = None,
                   user: SysUser = Depends(get_current_user), db: Session = Depends(get_db),
                   book: Book = Depends(get_my_book),
                   _gate: None = Depends(require_template_write)):
@@ -215,7 +215,7 @@ def fork_template(template_id: int, book_id: Optional[int] = None,
 
 
 @router.get("/{template_id}/design")
-def design(template_id: int, db: Session = Depends(get_db), book_id: Optional[int] = None,
+def design(template_id: DbId, db: Session = Depends(get_db), book_id: Optional[DbId] = None,
            user: SysUser = Depends(require_report_reader), book: Book = Depends(get_my_book)):
     """模板的行 / 列 / 单元格公式结构。
 
@@ -238,7 +238,7 @@ def design(template_id: int, db: Session = Depends(get_db), book_id: Optional[in
 
 
 @router.get("/{template_id}/render")
-def render(template_id: int, book_id: int, period_id: int, request: Request,
+def render(template_id: DbId, book_id: DbId, period_id: DbId, request: Request,
            db: Session = Depends(get_db),
            book: Book = Depends(get_my_book), include_unposted: bool = Query(True)):
     from app.core.db import begin_repeatable_read
@@ -284,8 +284,8 @@ def render(template_id: int, book_id: int, period_id: int, request: Request,
 
 
 @router.put("/{template_id}/cells")
-def save_cells(template_id: int, payload: SaveCellsIn, db: Session = Depends(get_db),
-               book_id: Optional[int] = None, user=Depends(get_current_user),
+def save_cells(template_id: DbId, payload: SaveCellsIn, db: Session = Depends(get_db),
+               book_id: Optional[DbId] = None, user=Depends(get_current_user),
                _gate: ReportCtx = Depends(require_owned_template)):
     """改单元格公式。
 
@@ -307,7 +307,7 @@ def save_cells(template_id: int, payload: SaveCellsIn, db: Session = Depends(get
 
 
 @router.post("/{template_id}/persist")
-def persist(template_id: int, book_id: int, period_id: int, db: Session = Depends(get_db),
+def persist(template_id: DbId, book_id: DbId, period_id: DbId, db: Session = Depends(get_db),
             book: Book = Depends(get_my_book),
             _link: UserBook = Depends(require_book_write)):
     """把一次求值结果落库，便于导出和排查。"""
@@ -407,7 +407,7 @@ def _template_year(db: Session, book_id: int, year: int | None) -> int:
 
 
 @router.post("/templates/import/preview")
-def preview_template_import(file: UploadFile = File(...), book_id: Optional[int] = None,
+def preview_template_import(file: UploadFile = File(...), book_id: Optional[DbId] = None,
                             user: SysUser = Depends(get_current_user), db: Session = Depends(get_db),
                             year: Optional[int] = Query(None, description="会计年度；不传取账套当前在记的那一年"),
                             _gate: None = Depends(require_template_write)):
@@ -445,7 +445,7 @@ def preview_template_import(file: UploadFile = File(...), book_id: Optional[int]
 
 
 @router.post("/templates/import", status_code=201)
-def import_templates(payload: ImportTemplates, book_id: Optional[int] = None,
+def import_templates(payload: ImportTemplates, book_id: Optional[DbId] = None,
                      user: SysUser = Depends(get_current_user), db: Session = Depends(get_db),
                      year: Optional[int] = Query(None, description="会计年度；不传取账套当前在记的那一年"),
                      _gate: None = Depends(require_template_write)):
@@ -596,7 +596,7 @@ class ReportColAddIn(BaseModel):
 
 
 @router.post("/templates", status_code=201)
-def create_template(payload: ReportTemplateIn, book_id: Optional[int] = None,
+def create_template(payload: ReportTemplateIn, book_id: Optional[DbId] = None,
                     user: SysUser = Depends(get_current_user), db: Session = Depends(get_db),
                     book: Book = Depends(get_my_book),
                     _gate: None = Depends(require_template_write)):
@@ -623,7 +623,7 @@ def create_template(payload: ReportTemplateIn, book_id: Optional[int] = None,
 
 
 @router.post("/templates/{template_id}/copy")
-def copy_template(template_id: int, name: Optional[str] = None, book_id: Optional[int] = None,
+def copy_template(template_id: DbId, name: Optional[str] = None, book_id: Optional[DbId] = None,
                   user: SysUser = Depends(get_current_user), db: Session = Depends(get_db),
                   book: Book = Depends(get_my_book),
                   _gate: None = Depends(require_template_write)):
@@ -645,8 +645,8 @@ def copy_template(template_id: int, name: Optional[str] = None, book_id: Optiona
 
 
 @router.patch("/templates/{template_id}")
-def update_template(template_id: int, payload: ReportTemplatePatch,
-                    book_id: Optional[int] = None, user: SysUser = Depends(get_current_user),
+def update_template(template_id: DbId, payload: ReportTemplatePatch,
+                    book_id: Optional[DbId] = None, user: SysUser = Depends(get_current_user),
                     db: Session = Depends(get_db),
                     _gate: ReportCtx = Depends(require_owned_template)):
     """改模板的名字/备注。
@@ -667,7 +667,7 @@ def update_template(template_id: int, payload: ReportTemplatePatch,
 
 
 @router.delete("/templates/{template_id}")
-def delete_template(template_id: int, book_id: Optional[int] = None,
+def delete_template(template_id: DbId, book_id: Optional[DbId] = None,
                     user: SysUser = Depends(get_current_user), db: Session = Depends(get_db),
                     _gate: ReportCtx = Depends(require_owned_template)):
     """删报表。删掉的只能是本账套自己那份；官方内置基线永远留着。
@@ -690,7 +690,7 @@ def delete_template(template_id: int, book_id: Optional[int] = None,
 
 
 @router.patch("/templates/{template_id}/rows/{row_no}")
-def update_row(template_id: int, row_no: int, payload: ReportRowPatch, book_id: Optional[int] = None,
+def update_row(template_id: DbId, row_no: DbId, payload: ReportRowPatch, book_id: Optional[DbId] = None,
                user: SysUser = Depends(get_current_user), db: Session = Depends(get_db),
                _gate: ReportCtx = Depends(require_owned_template)):
     """改行的标签/缩进/加粗/隐藏/样式。
@@ -712,7 +712,7 @@ def update_row(template_id: int, row_no: int, payload: ReportRowPatch, book_id: 
 
 
 @router.post("/templates/{template_id}/rows")
-def add_row(template_id: int, payload: ReportRowAddIn, book_id: Optional[int] = None,
+def add_row(template_id: DbId, payload: ReportRowAddIn, book_id: Optional[DbId] = None,
             user: SysUser = Depends(get_current_user), db: Session = Depends(get_db),
             _gate: ReportCtx = Depends(require_owned_template)):
     """在指定位置插入一行，下方行的公式单元格整体下移，公式内容不变。
@@ -735,7 +735,7 @@ def add_row(template_id: int, payload: ReportRowAddIn, book_id: Optional[int] = 
 
 
 @router.delete("/templates/{template_id}/rows/{row_no}")
-def delete_row(template_id: int, row_no: int, book_id: Optional[int] = None,
+def delete_row(template_id: DbId, row_no: DbId, book_id: Optional[DbId] = None,
                user: SysUser = Depends(get_current_user), db: Session = Depends(get_db),
                _gate: ReportCtx = Depends(require_owned_template)):
     """删一行。
@@ -762,7 +762,7 @@ def delete_row(template_id: int, row_no: int, book_id: Optional[int] = None,
 
 
 @router.post("/templates/{template_id}/cols", status_code=201)
-def add_col(template_id: int, payload: ReportColAddIn, book_id: Optional[int] = None,
+def add_col(template_id: DbId, payload: ReportColAddIn, book_id: Optional[DbId] = None,
             user: SysUser = Depends(get_current_user), db: Session = Depends(get_db),
             _gate: ReportCtx = Depends(require_owned_template)):
     """在指定位置插入一列。默认沿用左边那一列的取数口径。
@@ -784,7 +784,7 @@ def add_col(template_id: int, payload: ReportColAddIn, book_id: Optional[int] = 
 
 
 @router.patch("/templates/{template_id}/cols/{col_no}")
-def update_col(template_id: int, col_no: int, payload: ReportColPatch, book_id: Optional[int] = None,
+def update_col(template_id: DbId, col_no: DbId, payload: ReportColPatch, book_id: Optional[DbId] = None,
                user: SysUser = Depends(get_current_user), db: Session = Depends(get_db),
                _gate: ReportCtx = Depends(require_owned_template)):
     """改一列。
@@ -808,7 +808,7 @@ def update_col(template_id: int, col_no: int, payload: ReportColPatch, book_id: 
 
 
 @router.delete("/templates/{template_id}/cols/{col_no}")
-def delete_col(template_id: int, col_no: int, book_id: Optional[int] = None,
+def delete_col(template_id: DbId, col_no: DbId, book_id: Optional[DbId] = None,
                user: SysUser = Depends(get_current_user), db: Session = Depends(get_db),
                _gate: ReportCtx = Depends(require_owned_template)):
     """删一列。
