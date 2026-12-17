@@ -103,22 +103,27 @@ async function renameTemplate(row) {
   if (!store.canWrite || renamingId.value !== null || removingId.value !== null) return
   const bookId = store.bookId
   if (!bookId) return
-  renamingId.value = row.id
+  const templateId = row.id
+  const oldName = row.name
+  renamingId.value = templateId
   try {
     const result = await ElMessageBox.prompt('输入新的报表名称', '重命名报表', {
-      inputValue: row.name,
+      inputValue: oldName,
       confirmButtonText: '保存',
       cancelButtonText: '取消',
       inputValidator: value => value.trim() ? true : '报表名称不能为空',
     }).catch(() => null)
     const name = result?.value?.trim()
-    if (!name || name === row.name) return
+    if (!name || name === oldName) return
     if (store.bookId !== bookId) {
       ElMessage.warning('账套已切换，原报表未改名')
       return
     }
-    await api.updateTemplate(row.id, { name }, bookId)
-    if (store.bookId === bookId) row.name = name
+    await api.updateTemplate(templateId, { name }, bookId)
+    if (store.bookId === bookId) {
+      templates.value = templates.value.map((item) =>
+        (item.id === templateId ? { ...item, name } : item))
+    }
     ElMessage.success(store.bookId === bookId ? '报表名称已更新' : '已重命名原账套的报表')
   } catch {
     // 接口失败由请求拦截器展示原因。

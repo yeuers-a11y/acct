@@ -186,6 +186,26 @@ await test('改名请求在途切账套时仍写原账套，但不动当前列�
   assert.equal(harness.renamingId.value, null)
 })
 
+await test('改名期间列表被刷新后，成功结果仍要更新当前行', async () => {
+  const harness = makeHarness()
+  const row = harness.templates.value[0]
+  const running = harness.renameTemplate(row)
+  await waitUntil(() => harness.calls.prompts === 1, '没有打开改名框')
+
+  const reloading = harness.load()
+  harness.requests.lists[0].resolve([{ id: 101, name: '旧名字' }])
+  await reloading
+  assert.notEqual(harness.templates.value[0], row, '列表应换成新的行对象')
+
+  harness.requests.prompts[0].resolve({ value: '新名字' })
+  await waitUntil(() => harness.calls.updates.length === 1, '没有发出改名请求')
+  harness.requests.writes[0].resolve({})
+  await running
+
+  assert.equal(harness.templates.value[0].name, '新名字')
+  assert.deepEqual(harness.calls.updates[0], [101, { name: '新名字' }, 7])
+})
+
 await test('点名框还在时重复点重命名只开一次', async () => {
   const harness = makeHarness()
   const first = harness.renameTemplate({ id: 101, name: '旧名字' })
