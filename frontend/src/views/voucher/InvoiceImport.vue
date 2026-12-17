@@ -701,15 +701,17 @@
       </el-card>
     </template>
 
-    <el-dialog v-model="ruleVisible" title="新增发票科目规则" width="520px">
-      <el-form :model="ruleForm" label-width="90px">
+    <el-dialog v-model="ruleVisible" title="新增发票科目规则" width="520px"
+               :close-on-click-modal="!savingRule" :close-on-press-escape="!savingRule"
+               :show-close="!savingRule">
+      <el-form :model="ruleForm" label-width="90px" :disabled="savingRule">
         <el-form-item label="匹配对象"><el-radio-group v-model="ruleForm.match_type"><el-radio value="SELLER">供应商/客户</el-radio><el-radio value="ITEM">项目名称</el-radio></el-radio-group></el-form-item>
         <el-form-item label="发票类型"><el-select v-model="ruleForm.invoice_type" style="width: 200px"><el-option label="进项和销项" value="BOTH" /><el-option label="仅进项" value="INPUT" /><el-option label="仅销项" value="OUTPUT" /></el-select></el-form-item>
         <el-form-item label="关键词"><el-input v-model="ruleForm.keyword" placeholder="如：办公用品、某某科技有限公司" /></el-form-item>
         <el-form-item label="入账科目"><el-select v-model="ruleForm.subject_id" filterable :persistent="false" style="width: 100%"><el-option v-for="s in subjects" :key="s.id" :label="subjectLabel(s)" :value="s.id" /></el-select></el-form-item>
         <el-form-item label="优先级"><el-input-number v-model="ruleForm.priority" :min="-1000" :max="1000" /></el-form-item>
       </el-form>
-      <template #footer><el-button @click="ruleVisible = false">取消</el-button><el-button type="primary" :loading="savingRule" @click="createRule">保存</el-button></template>
+      <template #footer><el-button :disabled="savingRule" @click="ruleVisible = false">取消</el-button><el-button type="primary" :loading="savingRule" :disabled="savingRule" @click="createRule">保存</el-button></template>
     </el-dialog>
 
     <!--
@@ -719,7 +721,9 @@
       只该有一条规则，不是有几个项目就填几个下拉；按「项目名称」匹配时反过来，
       一个项目一条。两种都摆在同一行里，切一下就换过来，不用逐项再改一遍。
     -->
-    <el-dialog v-model="quickVisible" width="min(960px, 94vw)" top="5vh" class="quick-dialog" :close-on-click-modal="false">
+    <el-dialog v-model="quickVisible" width="min(960px, 94vw)" top="5vh" class="quick-dialog"
+               :close-on-click-modal="false" :close-on-press-escape="!quickSaving"
+               :show-close="!quickSaving">
       <template #header>
         <div class="quick-head">
           <span class="quick-title">新建科目与规则</span>
@@ -737,29 +741,29 @@
             <span class="quick-badge">{{ row.items.length }} 项待配置</span>
           </header>
           <div class="quick-card-body">
-            <el-radio-group v-model="row.match_type" size="small" @change="switchMatchType(row)">
+            <el-radio-group v-model="row.match_type" size="small" :disabled="quickSaving" @change="switchMatchType(row)">
               <el-radio-button value="ITEM">按项目名称</el-radio-button>
               <el-radio-button value="SELLER">按供应商/客户</el-radio-button>
             </el-radio-group>
             <div v-if="row.match_type === 'SELLER'" class="quick-rule-row">
               <!-- 与「项目名称」那一列同宽，两种模式的行才对得齐；覆盖了哪些项目看 title -->
               <span class="quick-item-name quick-item-all" :title="row.items.map(i => i.name).join('、')">整票 {{ row.items.length }} 项</span>
-              <el-input v-model="row.keyword" size="small" placeholder="关键词" />
-              <el-select v-model="row.subject_id" size="small" filterable :persistent="false" placeholder="入账科目">
+              <el-input v-model="row.keyword" size="small" :disabled="quickSaving" placeholder="关键词" />
+              <el-select v-model="row.subject_id" size="small" :disabled="quickSaving" filterable :persistent="false" placeholder="入账科目">
                 <el-option v-for="s in subjects" :key="s.id" :label="subjectLabel(s)" :value="s.id" />
               </el-select>
-              <el-button link type="primary" size="small" @click="openQuickSubject(row)">
+              <el-button link type="primary" size="small" :disabled="quickSaving" @click="openQuickSubject(row)">
                 <el-icon><Plus /></el-icon>新建科目
               </el-button>
             </div>
             <div v-else class="quick-rule-list">
               <div v-for="(item, index) in row.items" :key="index" class="quick-rule-row">
                 <span class="quick-item-name" :title="item.name">{{ item.name }}</span>
-                <el-input v-model="item.keyword" size="small" placeholder="关键词" />
-                <el-select v-model="item.subject_id" size="small" filterable :persistent="false" placeholder="入账科目">
+                <el-input v-model="item.keyword" size="small" :disabled="quickSaving" placeholder="关键词" />
+                <el-select v-model="item.subject_id" size="small" :disabled="quickSaving" filterable :persistent="false" placeholder="入账科目">
                   <el-option v-for="s in subjects" :key="s.id" :label="subjectLabel(s)" :value="s.id" />
                 </el-select>
-                <el-button link type="primary" size="small" @click="openQuickSubject(item)">
+                <el-button link type="primary" size="small" :disabled="quickSaving" @click="openQuickSubject(item)">
                   <el-icon><Plus /></el-icon>新建科目
                 </el-button>
               </div>
@@ -775,9 +779,9 @@
               合并成同一个入口后，手工加一条规则的路不能断：未匹配的票只
               是眼下这几张，用户也可能要给将来同类的票先配好规则。
             -->
-            <el-button link type="primary" @click="openRule">手工新增规则</el-button>
-            <el-button @click="quickVisible = false">取消</el-button>
-            <el-button type="primary" :loading="quickSaving" @click="saveQuickRules">保存</el-button>
+            <el-button link type="primary" :disabled="quickSaving" @click="openRule">手工新增规则</el-button>
+            <el-button :disabled="quickSaving" @click="quickVisible = false">取消</el-button>
+            <el-button type="primary" :loading="quickSaving" :disabled="quickSaving" @click="saveQuickRules">保存</el-button>
           </div>
         </div>
       </template>

@@ -272,6 +272,19 @@ await test('批量保存在途再次触发只发一趟', async () => {
   assert.equal(page.calls.creates.length, 0)
 })
 
+await test('批量建规则期间冻结表单、步骤入口与全部关闭入口', () => {
+  const dialog = (PAGE.match(/<el-dialog(?=\s)[^>]*quickVisible[^>]*>/) || [''])[0]
+  assert.match(dialog, /:close-on-press-escape="!quickSaving"/)
+  assert.match(dialog, /:show-close="!quickSaving"/)
+  assert.match(PAGE, /<el-radio-group[^>]*:disabled="quickSaving"/)
+  assert.equal((PAGE.match(/<el-input[^>]*:disabled="quickSaving"/g) || []).length, 2)
+  assert.equal((PAGE.match(/<el-select[^>]*:disabled="quickSaving"/g) || []).length, 2)
+  assert.equal((PAGE.match(/<el-button[^>]*:disabled="quickSaving"[^>]*@click="openQuickSubject/g) || []).length, 2)
+  assert.match(PAGE, /:disabled="quickSaving" @click="openRule">手工新增规则/)
+  assert.match(PAGE, /:disabled="quickSaving" @click="quickVisible = false">取消/)
+  assert.match(PAGE, /:loading="quickSaving" :disabled="quickSaving" @click="saveQuickRules"/)
+})
+
 console.log('\n== 新建科目弹窗 ==')
 
 await test('科目树按当前账套和年度拉取，返回后才打开弹窗并预填关键词', async () => {

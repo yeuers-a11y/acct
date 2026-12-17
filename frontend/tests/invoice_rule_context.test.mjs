@@ -321,5 +321,15 @@ await test('整页回填与独立清单刷新共用代次，旧整页响应不�
   assert.match(PAGE, /unmatchedSeq \+= 1\n\s+stopBatchPolling\(\)/)
 })
 
+await test('手工建规则期间冻结表单、取消和全部关闭入口', () => {
+  const dialog = (PAGE.match(/<el-dialog(?=\s)[^>]*ruleVisible[^>]*>/) || [''])[0]
+  assert.match(dialog, /:close-on-click-modal="!savingRule"/)
+  assert.match(dialog, /:close-on-press-escape="!savingRule"/)
+  assert.match(dialog, /:show-close="!savingRule"/)
+  assert.match(PAGE, /<el-form :model="ruleForm" label-width="90px" :disabled="savingRule">/)
+  assert.match(PAGE, /<el-button :disabled="savingRule" @click="ruleVisible = false">取消<\/el-button>/)
+  assert.match(PAGE, /:loading="savingRule" :disabled="savingRule" @click="createRule"/)
+})
+
 console.log(`\n${fail === 0 ? 'OK' : 'FAIL'}  invoice_rule_context: ${pass} passed, ${fail} failed`)
 process.exit(fail === 0 ? 0 : 1)
