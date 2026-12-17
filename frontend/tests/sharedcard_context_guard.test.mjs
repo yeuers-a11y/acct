@@ -72,6 +72,7 @@ function makeOpenHarness() {
     },
   }
   const page = new Function('deps', `
+    let alive = true
     let cardOpenSeq = 0
     let workspaceLoadSeq = 0
     let statementsLoadSeq = 0
@@ -114,6 +115,7 @@ function makeWriteHarness() {
     },
   }
   const page = new Function('deps', `
+    let alive = true
     const { card, workspace, busy, isOwner, api, ElMessage, loadWorkspace } = deps
     ${grabFn('cardStillOpen')}
     ${grabFn('onConfirmReconciliation')}
@@ -139,6 +141,7 @@ function makeCardsHarness() {
   const cardsState = { value: 'loading' }
   const errors = []
   const loadCards = new Function('deps', `
+    let alive = true
     let cardsLoadSeq = 0
     const { cards, cardsState, api, ElMessage } = deps
     ${grabFn('loadCards')}

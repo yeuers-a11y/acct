@@ -385,7 +385,7 @@
 </template>
 
 <script setup>
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import {
   ArrowLeft,
@@ -421,6 +421,7 @@ let cardOpenSeq = 0
 let cardsLoadSeq = 0
 let workspaceLoadSeq = 0
 let statementsLoadSeq = 0
+let alive = true
 
 const catalog = ref({ books: [] })
 const cards = ref([])
@@ -534,59 +535,65 @@ function cardStillOpen(cardId) {
 
 async function loadCatalog() {
   try {
-    catalog.value = await api.get('/catalog')
+    const loaded = await api.get('/catalog')
+    if (!alive) return
+    catalog.value = loaded
   } catch (err) {
-    ElMessage.error(extractApiError(err, '账套目录读取失败'))
+    if (alive) ElMessage.error(extractApiError(err, '账套目录读取失败'))
   }
 }
 
 async function loadCards() {
+  if (!alive) return
   const seq = ++cardsLoadSeq
   cardsState.value = 'loading'
   try {
     const res = await api.get('/cards')
-    if (seq !== cardsLoadSeq) return
+    if (!alive || seq !== cardsLoadSeq) return
     cards.value = res.cards || []
     cardsState.value = 'ready'
   } catch (err) {
-    if (seq !== cardsLoadSeq) return
+    if (!alive || seq !== cardsLoadSeq) return
     cardsState.value = 'error'
     ElMessage.error(extractApiError(err, '共享卡列表读取失败'))
   }
 }
 
 async function loadStatements(cardId) {
+  if (!alive) return
   const seq = ++statementsLoadSeq
   statementsState.value = 'loading'
   try {
     const res = await api.get(`/cards/${cardId}/statements`)
-    if (seq !== statementsLoadSeq || !cardStillOpen(cardId)) return
+    if (!alive || seq !== statementsLoadSeq || !cardStillOpen(cardId)) return
     statements.value = res.statements || []
     statementsState.value = 'ready'
   } catch (err) {
-    if (seq !== statementsLoadSeq || !cardStillOpen(cardId)) return
+    if (!alive || seq !== statementsLoadSeq || !cardStillOpen(cardId)) return
     statementsState.value = 'error'
     ElMessage.error(extractApiError(err, '对账单列表读取失败'))
   }
 }
 
 async function loadWorkspace(cardId) {
+  if (!alive) return
   const seq = ++workspaceLoadSeq
   workspaceLoading.value = true
   workspaceError.value = ''
   try {
     const result = await api.get(`/cards/${cardId}/workspace`)
-    if (seq !== workspaceLoadSeq || !cardStillOpen(cardId)) return
+    if (!alive || seq !== workspaceLoadSeq || !cardStillOpen(cardId)) return
     workspace.value = result
   } catch (err) {
-    if (seq !== workspaceLoadSeq || !cardStillOpen(cardId)) return
+    if (!alive || seq !== workspaceLoadSeq || !cardStillOpen(cardId)) return
     workspaceError.value = extractApiError(err, '工作台数据读取失败')
   } finally {
-    if (seq === workspaceLoadSeq && cardStillOpen(cardId)) workspaceLoading.value = false
+    if (alive && seq === workspaceLoadSeq && cardStillOpen(cardId)) workspaceLoading.value = false
   }
 }
 
 async function openCard(id, keepTab = false) {
+  if (!alive) return
   const seq = ++cardOpenSeq
   workspaceLoadSeq++
   statementsLoadSeq++
@@ -603,10 +610,10 @@ async function openCard(id, keepTab = false) {
   statementsState.value = 'loading'
   try {
     const loaded = await api.get(`/cards/${id}`)
-    if (seq !== cardOpenSeq || view.value !== 'detail') return
+    if (!alive || seq !== cardOpenSeq || view.value !== 'detail') return
     card.value = loaded
   } catch (err) {
-    if (seq !== cardOpenSeq || view.value !== 'detail') return
+    if (!alive || seq !== cardOpenSeq || view.value !== 'detail') return
     ElMessage.error(extractApiError(err, '共享卡读取失败'))
     view.value = 'cards'
     return
@@ -628,7 +635,7 @@ async function backToCards() {
 }
 
 async function submitCreateCard() {
-  if (busy.value || !newCard.name.trim()) return
+  if (!alive || busy.value || !newCard.name.trim()) return
   busy.value = true
   try {
     await api.post('/cards', {
@@ -636,6 +643,7 @@ async function submitCreateCard() {
       bank_name: newCard.bank_name.trim(),
       account_no: newCard.account_no.trim(),
     })
+    if (!alive) return
     newCard.name = ''
     newCard.bank_name = ''
     newCard.account_no = ''
@@ -643,65 +651,69 @@ async function submitCreateCard() {
     ElMessage.success('共享卡已创建')
     await loadCards()
   } catch (err) {
-    ElMessage.error(extractApiError(err))
+    if (alive) ElMessage.error(extractApiError(err))
   } finally {
-    busy.value = false
+    if (alive) busy.value = false
   }
 }
 
 async function removeCard(id) {
-  if (busy.value) return
+  if (!alive || busy.value) return
   busy.value = true
   try {
     await api.delete(`/cards/${id}`)
+    if (!alive) return
     ElMessage.success('共享卡已删除')
     await loadCards()
   } catch (err) {
-    ElMessage.error(extractApiError(err))
+    if (alive) ElMessage.error(extractApiError(err))
   } finally {
-    busy.value = false
+    if (alive) busy.value = false
   }
 }
 
 async function onAddMember({ book_id, subject_code, onDone }) {
-  if (busy.value || !card.value) return
+  if (!alive || busy.value || !card.value) return
   const cardId = card.value.id
   busy.value = true
   try {
     await api.post(`/cards/${cardId}/members`, { book_id, subject_code })
+    if (!alive) return
     ElMessage.success('成员账套已添加')
     if (cardStillOpen(cardId)) {
       onDone?.()
       await reloadCurrentCard()
     }
   } catch (err) {
-    ElMessage.error(extractApiError(err))
+    if (alive) ElMessage.error(extractApiError(err))
   } finally {
-    busy.value = false
+    if (alive) busy.value = false
   }
 }
 
 async function onRemoveMember(memberId) {
-  if (busy.value || !card.value) return
+  if (!alive || busy.value || !card.value) return
   const cardId = card.value.id
   busy.value = true
   try {
     await api.delete(`/cards/${cardId}/members/${memberId}`)
+    if (!alive) return
     ElMessage.success('成员账套已移除')
     if (cardStillOpen(cardId)) await reloadCurrentCard()
   } catch (err) {
-    ElMessage.error(extractApiError(err))
+    if (alive) ElMessage.error(extractApiError(err))
   } finally {
-    busy.value = false
+    if (alive) busy.value = false
   }
 }
 
 async function onToggleVisible(visible) {
-  if (busy.value || !card.value || !isOwner.value) return
+  if (!alive || busy.value || !card.value || !isOwner.value) return
   const cardId = card.value.id
   busy.value = true
   try {
     const res = await api.patch(`/cards/${cardId}`, { visible_to_all: visible })
+    if (!alive) return
     if (cardStillOpen(cardId)) card.value = { ...card.value, ...(res.card || {}) }
     cards.value = cards.value.map(item =>
       Number(item.id) === Number(cardId)
@@ -710,18 +722,19 @@ async function onToggleVisible(visible) {
     )
     ElMessage.success(visible ? '已开放给拥有全部成员账套的用户查看' : '已关闭所有人可见')
   } catch (err) {
-    ElMessage.error(extractApiError(err))
+    if (alive) ElMessage.error(extractApiError(err))
   } finally {
-    busy.value = false
+    if (alive) busy.value = false
   }
 }
 
 async function onUploadStatement(file) {
-  if (busy.value || !card.value || !file) return
+  if (!alive || busy.value || !card.value || !file) return
   const cardId = card.value.id
   busy.value = true
   try {
     const res = await api.upload(`/cards/${cardId}/statements`, file)
+    if (!alive) return
     if ((res.diagnosis || []).length) {
       ElMessage.warning(`原件已接收，请在「对账单原件」查看解析诊断：${res.diagnosis.join('；')}`)
     } else if (res.duplicate) {
@@ -733,9 +746,9 @@ async function onUploadStatement(file) {
     }
     if (cardStillOpen(cardId)) await reloadCurrentCard()
   } catch (err) {
-    ElMessage.error(extractApiError(err))
+    if (alive) ElMessage.error(extractApiError(err))
   } finally {
-    busy.value = false
+    if (alive) busy.value = false
   }
 }
 
@@ -744,12 +757,12 @@ function onTopUpload(uploadFile) {
 }
 
 async function onConfirmReconciliation({ payload, message, onDone }) {
-  if (busy.value || !card.value) return
+  if (!alive || busy.value || !card.value) return
   const cardId = card.value.id
   busy.value = true
   try {
     const result = await api.post(`/cards/${cardId}/reconciliations`, payload)
-    if (!cardStillOpen(cardId)) return
+    if (!alive || !cardStillOpen(cardId)) return
     const group = result && result.group
     if (group && workspace.value) {
       const replaced = new Set((result.replaced_group_ids || []).map(Number))
@@ -773,14 +786,17 @@ async function onConfirmReconciliation({ payload, message, onDone }) {
       }
     } else {
       await loadWorkspace(cardId)
+      if (!alive || !cardStillOpen(cardId)) return
     }
     onDone?.()
     ElMessage.success(message || '核对关系已保存')
   } catch (err) {
-    ElMessage.error(extractApiError(err))
-    if (cardStillOpen(cardId)) await loadWorkspace(cardId)
+    if (alive) {
+      ElMessage.error(extractApiError(err))
+      if (cardStillOpen(cardId)) await loadWorkspace(cardId)
+    }
   } finally {
-    busy.value = false
+    if (alive) busy.value = false
   }
 }
 
@@ -805,7 +821,7 @@ async function onMergeGroups({ merge_group_ids, note, verdict, onDone }) {
 }
 
 async function onUpdateGroupNote({ groupId, note, onDone }) {
-  if (busy.value || !card.value || !isOwner.value) return
+  if (!alive || busy.value || !card.value || !isOwner.value) return
   const cardId = card.value.id
   busy.value = true
   try {
@@ -813,7 +829,7 @@ async function onUpdateGroupNote({ groupId, note, onDone }) {
     const result = await api.patch(`/cards/${cardId}/reconciliations/${groupId}`, {
       note: cleaned,
     })
-    if (!cardStillOpen(cardId)) return
+    if (!alive || !cardStillOpen(cardId)) return
     const savedNote = typeof result?.group?.note === 'string'
       ? result.group.note
       : cleaned
@@ -831,24 +847,27 @@ async function onUpdateGroupNote({ groupId, note, onDone }) {
       }
     } else {
       await loadWorkspace(cardId)
+      if (!alive || !cardStillOpen(cardId)) return
     }
     onDone?.()
     ElMessage.success(savedNote ? '说明已保存' : '说明已删除')
   } catch (err) {
-    ElMessage.error(extractApiError(err))
-    if (cardStillOpen(cardId)) await loadWorkspace(cardId)
+    if (alive) {
+      ElMessage.error(extractApiError(err))
+      if (cardStillOpen(cardId)) await loadWorkspace(cardId)
+    }
   } finally {
-    busy.value = false
+    if (alive) busy.value = false
   }
 }
 
 async function onRevokeGroup(groupId) {
-  if (busy.value || !card.value) return
+  if (!alive || busy.value || !card.value) return
   const cardId = card.value.id
   busy.value = true
   try {
     const result = await api.delete(`/cards/${cardId}/reconciliations/${groupId}`)
-    if (!cardStillOpen(cardId)) return
+    if (!alive || !cardStillOpen(cardId)) return
     const revokedGroup = result && result.group
     if (workspace.value) {
       const nextGroups = (workspace.value.groups || []).filter(g => Number(g.id) !== Number(groupId))
@@ -862,13 +881,16 @@ async function onRevokeGroup(groupId) {
       }
     } else {
       await loadWorkspace(cardId)
+      if (!alive || !cardStillOpen(cardId)) return
     }
     ElMessage.success('已撤销关联，两侧恢复待核对')
   } catch (err) {
-    ElMessage.error(extractApiError(err))
-    if (cardStillOpen(cardId)) await loadWorkspace(cardId)
+    if (alive) {
+      ElMessage.error(extractApiError(err))
+      if (cardStillOpen(cardId)) await loadWorkspace(cardId)
+    }
   } finally {
-    busy.value = false
+    if (alive) busy.value = false
   }
 }
 
@@ -931,7 +953,7 @@ function openExport(kind) {
 }
 
 async function onConfirmExport(monthsList) {
-  if (exportDialog.loading || !card.value || !monthsList?.length) return
+  if (!alive || exportDialog.loading || !card.value || !monthsList?.length) return
   const cardId = card.value.id
   exportDialog.loading = true
   try {
@@ -941,30 +963,40 @@ async function onConfirmExport(monthsList) {
     const label = isFlow ? '银行流水明细' : '账面明细账'
     const body = await api.get(endpoint, { months: monthsList.join(',') })
     const notes = downloadXlsxResponse(body, fallback)
+    if (!alive) return
     if (cardStillOpen(cardId)) exportDialog.open = false
     if (notes.length) ElMessage.warning(notes.join('；'))
     else ElMessage.success(`已导出${label}`)
   } catch (err) {
-    ElMessage.error(extractApiError(err))
+    if (alive) ElMessage.error(extractApiError(err))
   } finally {
-    exportDialog.loading = false
+    if (alive) exportDialog.loading = false
   }
 }
 
 async function onExportView({ kind, ids, label }) {
-  if (busy.value || !card.value || !ids?.length) return
+  if (!alive || busy.value || !card.value || !ids?.length) return
   const cardId = card.value.id
   busy.value = true
   try {
     const body = await api.post(`/cards/${cardId}/export-view`, { kind, ids })
     downloadXlsxResponse(body, '共享卡筛选导出.xlsx')
+    if (!alive) return
     ElMessage.success(`已导出 ${label} ${ids.length} 笔`)
   } catch (err) {
-    ElMessage.error(extractApiError(err))
+    if (alive) ElMessage.error(extractApiError(err))
   } finally {
-    busy.value = false
+    if (alive) busy.value = false
   }
 }
+
+onBeforeUnmount(() => {
+  alive = false
+  cardOpenSeq += 1
+  cardsLoadSeq += 1
+  workspaceLoadSeq += 1
+  statementsLoadSeq += 1
+})
 
 onMounted(async () => {
   await Promise.all([loadCatalog(), loadCards()])
