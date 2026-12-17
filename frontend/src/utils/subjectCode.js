@@ -28,7 +28,10 @@ export function needsPinyin(keyword) {
 
 /** '4-2-2-2' -> [4, 2, 2, 2]；写坏了就退回 4-2-2-2，别让新增科目整个卡住。 */
 export function parseRule(rule) {
-  const parts = String(rule || '').split('-').map((n) => parseInt(n, 10))
+  const parts = String(rule || '').split('-').map((n) => {
+    const text = n.trim()
+    return /^\d+$/.test(text) ? Number(text) : NaN
+  })
   return parts.length && parts.every((n) => n > 0 && n <= 8) ? parts : [4, 2, 2, 2]
 }
 
