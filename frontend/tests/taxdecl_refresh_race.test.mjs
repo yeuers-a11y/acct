@@ -182,6 +182,6 @@ test('批量上传与确认删除固定发起时的账套，中途换账套不�
 })
 
 test('科目设置加载期间禁止把上一档草稿保存到新年度', () => {
-  assert.match(VIEW, /:disabled="settingsLoading \|\| !settingsChanged"/)
+  assert.match(VIEW, /:disabled="settingsLoading \|\| !settingsChanged \|\| savingSettings"/)
   assert.match(SAVE_SETTINGS_SRC, /if \(settingsLoading\.value \|\| savingSettings\.value\) return/)
 })

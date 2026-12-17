@@ -237,5 +237,23 @@ await test('上传、文件夹与删除按钮共享档案忙碌态', () => {
   assert.match(PAGE, /:disabled="removingId !== null \|\| uploading \|\| folderUploading"/)
 })
 
+await test('档案上传、批量导入与删除期间冻结抽屉关闭入口', () => {
+  assert.match(PAGE, /const archiveBusy = computed\(\(\) => \([\s\S]{0,160}removingId\.value !== null/)
+  const drawer = (PAGE.match(/<el-drawer(?=\s)[^>]*archiveOpen[^>]*>/) || [''])[0]
+  assert.match(drawer, /:close-on-click-modal="!archiveBusy"/)
+  assert.match(drawer, /:close-on-press-escape="!archiveBusy"/)
+  assert.match(drawer, /:show-close="!archiveBusy"/)
+})
+
+await test('科目设置保存期间冻结抽屉、科目、取消和重复提交', () => {
+  const drawer = (PAGE.match(/<el-drawer(?=\s)[^>]*settingsOpen[^>]*>/) || [''])[0]
+  assert.match(drawer, /:close-on-click-modal="!savingSettings"/)
+  assert.match(drawer, /:close-on-press-escape="!savingSettings"/)
+  assert.match(drawer, /:show-close="!savingSettings"/)
+  assert.match(PAGE, /<el-select[\s\S]{0,180}:disabled="savingSettings"[\s\S]{0,180}class="card-select"/)
+  assert.match(PAGE, /<el-button :disabled="savingSettings" @click="settingsOpen = false">取消<\/el-button>/)
+  assert.match(PAGE, /:disabled="settingsLoading \|\| !settingsChanged \|\| savingSettings"/)
+})
+
 console.log(`\n${pass} 通过，${fail} 失败`)
 if (fail) process.exit(1)

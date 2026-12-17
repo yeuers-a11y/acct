@@ -163,7 +163,9 @@
     </section>
 
     <!-- 档案与上传：47 行不再把比对结果推到几屏之外。 -->
-    <el-drawer v-model="archiveOpen" size="520px">
+    <el-drawer v-model="archiveOpen" size="520px"
+               :close-on-click-modal="!archiveBusy"
+               :close-on-press-escape="!archiveBusy" :show-close="!archiveBusy">
       <template #header>
         <div class="drawer-head">
           <strong>申报表档案</strong>
@@ -256,7 +258,9 @@
 
     <!-- 科目设置：哪一项比对该看哪个科目。写死的编码一换科目表就哑了，
          每本账的科目表是各人自己的 —— 让用户自己设一次。 -->
-    <el-drawer v-model="settingsOpen" size="680px" class="settings-drawer">
+    <el-drawer v-model="settingsOpen" size="680px" class="settings-drawer"
+               :close-on-click-modal="!savingSettings"
+               :close-on-press-escape="!savingSettings" :show-close="!savingSettings">
       <template #header>
         <div class="drawer-head">
           <strong>科目设置</strong>
@@ -312,6 +316,7 @@
               v-model="item.codes"
               multiple
               filterable
+              :disabled="savingSettings"
               placeholder="不选 = 用上一档的科目"
               class="card-select"
             >
@@ -339,11 +344,11 @@
             <el-button :disabled="settingsLoading || savingSettings" @click="resetSettings">
               清空这一档
             </el-button>
-            <el-button @click="settingsOpen = false">取消</el-button>
+            <el-button :disabled="savingSettings" @click="settingsOpen = false">取消</el-button>
             <el-button
               type="primary"
               :loading="savingSettings"
-              :disabled="settingsLoading || !settingsChanged"
+              :disabled="settingsLoading || !settingsChanged || savingSettings"
               @click="saveSettings"
             >
               保存
@@ -398,6 +403,9 @@ const folderInput = ref(null)
 const folderUploading = ref(false)
 const folderProgress = ref('')
 const removingId = ref(null)
+const archiveBusy = computed(() => (
+  uploading.value || folderUploading.value || removingId.value !== null
+))
 // 科目设置抽屉
 const settingsOpen = ref(false)
 const settingsPayload = ref({ year: 0, years: [], items: [] })
