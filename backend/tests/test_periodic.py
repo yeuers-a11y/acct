@@ -338,3 +338,76 @@ def test_without_grant_the_route_is_not_there(client, auth):
     response = client.post("/api/periodic/variables", headers=auth,
                            json={"year": 2026, "month": 3, "template": "x"})
     assert response.status_code == 404, response.text
+
+
+# ---------------------------------------------------------------------------
+# 编号边界
+# ---------------------------------------------------------------------------
+
+HUGE = 2_147_483_648
+
+
+def _rule_payload(book, **extra):
+    return {
+        "book_id": book.id, "name": "办公室租金", "day_of_month": 5,
+        "entries": [
+            {"code": "560207", "direction": "DEBIT", "summary": "", "amount": "1000"},
+            {"code": "1002", "direction": "CREDIT", "summary": "", "amount": "1000"},
+        ],
+        "remark": "", "attachments": 0, "enabled": True,
+        "start_label": "2026-01", "end_label": "", "note": "",
+        **extra,
+    }
+
+
+def _plan_payload(book, **extra):
+    return {
+        "book_id": book.id, "name": "软件使用费", "total_amount": "3600",
+        "period_count": 12, "start_label": "2026-01", "day_of_month": 1,
+        "debit_code": "560211", "credit_code": "1801", "summary": "",
+        "remark": "", "attachments": 1, "enabled": True,
+        **extra,
+    }
+
+
+def test_周期记账路径与查询编号越界在请求层拒绝(periodic, client, auth, book):
+    """规则/计划/台账编号与查询里的账套编号越界时返回参数校验 422。"""
+    for url in (
+        f"/rules/{HUGE}/delete",
+        f"/plans/{HUGE}/delete",
+        f"/runs/{HUGE}/undo",
+        f"/amort/runs/{HUGE}/undo",
+    ):
+        response = client.post(periodic + url, headers=auth,
+                               json={"book_id": book.id})
+        assert response.status_code == 422, (url, response.status_code, response.text[:200])
+        assert isinstance(response.json().get("detail"), list), (url, response.json())
+
+    query = client.get(periodic + "/rules", headers=auth,
+                       params={"book_id": HUGE})
+    assert query.status_code == 422, query.text
+    assert isinstance(query.json().get("detail"), list), query.json()
+
+
+def test_周期记账请求体编号与筛选编号越界被拒绝(
+        periodic, client, auth, book):
+    """更新规则/计划时请求体里的 id，以及试算/执行筛选编号越界返回 422。"""
+    for url, payload in (
+        ("/rules", _rule_payload(book, id=HUGE)),
+        ("/plans", _plan_payload(book, id=HUGE)),
+    ):
+        response = client.post(periodic + url, headers=auth, json=payload)
+        assert response.status_code == 422, (
+            url, response.status_code, response.text[:200])
+
+    for url, key in (
+        ("/preview", "rule_ids"),
+        ("/run", "rule_ids"),
+        ("/amort/preview", "plan_ids"),
+        ("/amort/run", "plan_ids"),
+    ):
+        response = client.post(
+            periodic + url, headers=auth,
+            json={"book_id": book.id, "year": 2026, "month": 1, key: [HUGE]})
+        assert response.status_code == 422, (
+            url, response.status_code, response.text[:200])

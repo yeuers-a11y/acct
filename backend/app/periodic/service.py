@@ -40,15 +40,23 @@
 import re
 from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
+from typing import Annotated
 
 from app.accounting.subject_code_locks import lock_subject_code_configuration
 from app.core.money import MONEY_ROUNDING
 
-from fastapi import Depends, HTTPException
+from fastapi import Depends, HTTPException, Path, Query
 
 from app.core.business_time import business_today
 from app.core import warnlog
+from app.core.deps import DB_INT_MAX
 from app.periodic.ctx import Ctx, ctx_dep
+
+#: 周期记账路由由运行期注册器挂载：路径/查询参数声明数据库整数范围，
+#: 越界值在进入处理函数前直接返回 422，避免进 ORM 查询后变成 500。
+#: 请求体里的编号（更新时的 id、筛选列表）在服务入口用 :func:`_db_id` 校验。
+DbPathId = Annotated[int, Path(ge=1, le=DB_INT_MAX)]
+DbQueryId = Annotated[int, Query(ge=1, le=DB_INT_MAX)]
 
 RULE_TABLE = "periodic_rule"
 RUN_TABLE = "periodic_run"
@@ -109,6 +117,35 @@ def _decimal(value):
 
 def _fail(message, status=422):
     raise HTTPException(status, message)
+
+
+def _db_id(value, label: str = "编号") -> int:
+    """把编号收在数据库 INTEGER 范围内。
+
+    路由层的路径/查询参数已由 FastAPI 校验；请求体里的编号（更新主键、
+    试算/执行的筛选列表）不经过 FastAPI 标量校验，需要在服务入口收口，
+    避免超范围整数进入 ORM 条件后触发 PostgreSQL 22003。
+    """
+    if isinstance(value, bool):
+        _fail("%s无效。" % label)
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        _fail("%s无效。" % label)
+    if not 1 <= number <= DB_INT_MAX:
+        _fail("%s超出有效范围。" % label)
+    return number
+
+
+def _id_list(value, message: str):
+    """校验可选的编号筛选列表；缺省返回 ``None``。"""
+    if value is None:
+        return None
+    if not isinstance(value, list) or any(
+            isinstance(item, bool) or not isinstance(item, int)
+            or not 1 <= item <= DB_INT_MAX for item in value):
+        _fail(message)
+    return value
 
 
 def _period_label(year, month):
@@ -1227,16 +1264,18 @@ def _amort_missing(ctx, book_id, today, until=None, max_periods=4, locked=()):
 # --------------------------------------------------------------------------
 
 def register(registrar):
-    def chart(book_id: int, ctx: Ctx = Depends(ctx_dep)):
+    def chart(book_id: DbQueryId, ctx: Ctx = Depends(ctx_dep)):
+        book_id = _db_id(book_id, "账套编号")
         ctx.book_read(book_id)
         return ctx.subject_read(book_id)
 
-    def list_rules(book_id: int, ctx: Ctx = Depends(ctx_dep)):
+    def list_rules(book_id: DbQueryId, ctx: Ctx = Depends(ctx_dep)):
         """规则 + 执行台账。前端一次拿全，切账套不再发第二个请求。
 
         台账只回**最近 500 行**（按 id 倒序）：固定读最早 500 行时，行数一过
         500 最近月份就从页面上消失（F76）。需要整月记录时另有按月查询的路径。
         """
+        book_id = _db_id(book_id, "账套编号")
         ctx.book_read(book_id)
         rows = _rules_of(ctx, book_id)
         runs = ctx.data.read(RUN_TABLE, book_id=book_id, limit=500, order_by="id desc")
@@ -1246,8 +1285,10 @@ def register(registrar):
             "max_rules": MAX_RULES,
         }
 
-    def save_rule(book_id: int, payload: dict, ctx: Ctx = Depends(ctx_dep)):
+    def save_rule(book_id: DbQueryId, payload: dict,
+                  ctx: Ctx = Depends(ctx_dep)):
         """新增或更新一条规则。写入 book 级表，需要账套写权限。"""
+        book_id = _db_id(book_id, "账套编号")
         ctx.book_write(book_id)
         ident = payload.get("id")
         cleaned = _clean_rule(payload)
@@ -1263,7 +1304,7 @@ def register(registrar):
             created = ctx.data.insert(RULE_TABLE, cleaned, book_id=book_id)
             ctx.audit_write("rule_created", book_id=book_id)
             return _present(created)
-        ident = int(ident)
+        ident = _db_id(ident, "规则编号")
         row = ctx.data.lock(RULE_TABLE, ident, book_id=book_id)
         if row is None:
             _fail("规则不存在，可能已被删除")
@@ -1274,49 +1315,57 @@ def register(registrar):
         ctx.audit_write("rule_updated", book_id=book_id)
         return _present({**row, **cleaned, "id": ident, "updated": changed.get("updated")})
 
-    def delete_rule(book_id: int, rule_id: int, ctx: Ctx = Depends(ctx_dep)):
+    def delete_rule(book_id: DbQueryId, rule_id: DbPathId,
+                    ctx: Ctx = Depends(ctx_dep)):
+        book_id = _db_id(book_id, "账套编号")
+        rule_id = _db_id(rule_id, "规则编号")
         ctx.book_write(book_id)
-        row = ctx.data.lock(RULE_TABLE, int(rule_id), book_id=book_id)
+        row = ctx.data.lock(RULE_TABLE, rule_id, book_id=book_id)
         if row is None:
             _fail("规则不存在")
-        runs = _read_runs(ctx, book_id, where={"rule_id": int(rule_id)})
+        runs = _read_runs(ctx, book_id, where={"rule_id": rule_id})
         if runs:
             _fail("这条规则已经在 %d 个月记过账，先在「执行记录」里撤销对应记录再删除"
                   % len({(item.get("period_year"), item.get("period_month")) for item in runs}))
-        ctx.data.delete(RULE_TABLE, int(rule_id), book_id=book_id)
+        ctx.data.delete(RULE_TABLE, rule_id, book_id=book_id)
         ctx.audit_write("rule_deleted", book_id=book_id)
         return {"deleted": 1, "name": _text(row.get("name"))}
 
-    def preview(book_id: int, payload: dict, ctx: Ctx = Depends(ctx_dep)):
+    def preview(book_id: DbQueryId, payload: dict,
+                ctx: Ctx = Depends(ctx_dep)):
         """试算：只算不记。页面在执行前先让人看清楚这个月要生成什么。"""
+        book_id = _db_id(book_id, "账套编号")
         ctx.book_read(book_id)
         year, month = _year_month(payload)
-        plan, skipped, problems = _plan(ctx, book_id, year, month, only=payload.get("rule_ids"))
+        only = _id_list(payload.get("rule_ids"), "规则筛选参数不合法")
+        plan, skipped, problems = _plan(ctx, book_id, year, month, only=only)
         return {
             "year": year, "month": month,
             "plans": [_present_plan(item) for item in plan],
             "skipped": skipped, "problems": problems,
         }
 
-    def run(book_id: int, payload: dict, ctx: Ctx = Depends(ctx_dep)):
+    def run(book_id: DbQueryId, payload: dict,
+            ctx: Ctx = Depends(ctx_dep)):
         """手动执行。目标月份默认取当前月，可显式指定以补记之前的月份。"""
+        book_id = _db_id(book_id, "账套编号")
         ctx.book_write(book_id)
         year, month = _year_month(payload)
-        only = payload.get("rule_ids")
-        if only is not None and (not isinstance(only, list) or not all(isinstance(i, int) for i in only)):
-            _fail("规则筛选参数不合法")
+        only = _id_list(payload.get("rule_ids"), "规则筛选参数不合法")
         result = _execute(ctx, book_id, year, month, only, "manual")
         result.update(year=year, month=month)
         return result
 
-    def undo_run(book_id: int, run_id: int, ctx: Ctx = Depends(ctx_dep)):
+    def undo_run(book_id: DbQueryId, run_id: DbPathId,
+                 ctx: Ctx = Depends(ctx_dep)):
         """撤销一条执行记录。
 
         只删台账，**不动凭证**：凭证是账务事实，插件无权删。删完台账后这个月会
         重新变成「可生成」，用户可以在凭证页自己决定那张凭证去留。
         """
+        book_id = _db_id(book_id, "账套编号")
+        run_id = _db_id(run_id, "执行记录编号")
         ctx.book_write(book_id)
-        run_id = int(run_id)
         # 按主键精确读：固定 limit=500 时，行数一多最近那条就找不到（F76）。
         found = ctx.data.read(RUN_TABLE, book_id=book_id, limit=1, where={"id": run_id})
         target = found[0] if found else None
@@ -1329,12 +1378,13 @@ def register(registrar):
 
     # ------------------------------------------------------------ 跨期摊销
 
-    def list_plans(book_id: int, ctx: Ctx = Depends(ctx_dep)):
+    def list_plans(book_id: DbQueryId, ctx: Ctx = Depends(ctx_dep)):
         """摊销计划 + 摊销台账，并带上算出来的摊销状态。
 
         状态（总额 / 已摊 / 剩余 / 下一期）是**现算**的：已摊金额是台账金额的
         和，页面上看到的数不会与台账对不上。
         """
+        book_id = _db_id(book_id, "账套编号")
         ctx.book_read(book_id)
         rows = _plans_of(ctx, book_id)
         runs = _read_runs(ctx, book_id, order_by="id desc", table=AMORT_RUN_TABLE)
@@ -1349,8 +1399,10 @@ def register(registrar):
             "max_plans": MAX_PLANS,
         }
 
-    def save_plan(book_id: int, payload: dict, ctx: Ctx = Depends(ctx_dep)):
+    def save_plan(book_id: DbQueryId, payload: dict,
+                  ctx: Ctx = Depends(ctx_dep)):
         """新增或更新一条摊销计划。"""
+        book_id = _db_id(book_id, "账套编号")
         ctx.book_write(book_id)
         ident = payload.get("id")
         cleaned = _clean_plan(payload)
@@ -1364,7 +1416,7 @@ def register(registrar):
             created = ctx.data.insert(AMORT_PLAN_TABLE, cleaned, book_id=book_id)
             ctx.audit_write("amort_plan_created", book_id=book_id)
             return _present_amort(created, [], set())
-        ident = int(ident)
+        ident = _db_id(ident, "计划编号")
         row = ctx.data.lock(AMORT_PLAN_TABLE, ident, book_id=book_id)
         if row is None:
             _fail("计划不存在，可能已被删除")
@@ -1387,50 +1439,58 @@ def register(registrar):
         ctx.audit_write("amort_plan_updated", book_id=book_id)
         return _present_amort({**row, **cleaned, "id": ident}, [], set())
 
-    def delete_plan(book_id: int, plan_id: int, ctx: Ctx = Depends(ctx_dep)):
+    def delete_plan(book_id: DbQueryId, plan_id: DbPathId,
+                    ctx: Ctx = Depends(ctx_dep)):
+        book_id = _db_id(book_id, "账套编号")
+        plan_id = _db_id(plan_id, "计划编号")
         ctx.book_write(book_id)
-        row = ctx.data.lock(AMORT_PLAN_TABLE, int(plan_id), book_id=book_id)
+        row = ctx.data.lock(AMORT_PLAN_TABLE, plan_id, book_id=book_id)
         if row is None:
             _fail("计划不存在")
-        runs = _amort_runs(ctx, book_id, [int(plan_id)])
+        runs = _amort_runs(ctx, book_id, [plan_id])
         if runs:
             _fail("这条计划已经摊过 %d 期，先在「摊销记录」里撤销对应记录再删除"
                   % len(runs))
-        ctx.data.delete(AMORT_PLAN_TABLE, int(plan_id), book_id=book_id)
+        ctx.data.delete(AMORT_PLAN_TABLE, plan_id, book_id=book_id)
         ctx.audit_write("amort_plan_deleted", book_id=book_id)
         return {"deleted": 1, "name": _text(row.get("name"))}
 
-    def amort_preview(book_id: int, payload: dict, ctx: Ctx = Depends(ctx_dep)):
+    def amort_preview(book_id: DbQueryId, payload: dict,
+                      ctx: Ctx = Depends(ctx_dep)):
         """试算：这个月该摊哪些计划。只算不记。"""
+        book_id = _db_id(book_id, "账套编号")
         ctx.book_read(book_id)
         year, month = _year_month(payload)
+        only = _id_list(payload.get("plan_ids"), "计划筛选参数不合法")
         plan, skipped, problems = _amort_plan(ctx, book_id, year, month,
-                                               only=payload.get("plan_ids"))
+                                               only=only)
         return {
             "year": year, "month": month,
             "plans": [_present_amort_plan(item) for item in plan],
             "skipped": skipped, "problems": problems,
         }
 
-    def amort_run(book_id: int, payload: dict, ctx: Ctx = Depends(ctx_dep)):
+    def amort_run(book_id: DbQueryId, payload: dict,
+                  ctx: Ctx = Depends(ctx_dep)):
         """手动执行摊销。目标月份默认当前月，可显式指定以补记之前的月份。"""
+        book_id = _db_id(book_id, "账套编号")
         ctx.book_write(book_id)
         year, month = _year_month(payload)
-        only = payload.get("plan_ids")
-        if only is not None and (not isinstance(only, list) or not all(isinstance(i, int) for i in only)):
-            _fail("计划筛选参数不合法")
+        only = _id_list(payload.get("plan_ids"), "计划筛选参数不合法")
         result = _execute_amort(ctx, book_id, year, month, only, "manual")
         result.update(year=year, month=month)
         return result
 
-    def amort_undo(book_id: int, run_id: int, ctx: Ctx = Depends(ctx_dep)):
+    def amort_undo(book_id: DbQueryId, run_id: DbPathId,
+                   ctx: Ctx = Depends(ctx_dep)):
         """撤销一条摊销记录。
 
         只删台账，**不动凭证**：凭证是账务事实，插件无权删。删掉台账后这一期会
         重新变成「可摊」，用户可以在凭证页自己决定那张凭证去留。
         """
+        book_id = _db_id(book_id, "账套编号")
+        run_id = _db_id(run_id, "摊销记录编号")
         ctx.book_write(book_id)
-        run_id = int(run_id)
         found = ctx.data.read(AMORT_RUN_TABLE, book_id=book_id, limit=1, where={"id": run_id})
         target = found[0] if found else None
         if target is None:
