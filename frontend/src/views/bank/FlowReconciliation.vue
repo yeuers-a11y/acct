@@ -1636,7 +1636,7 @@ function fundRowClass({ row }) {
 }
 
 async function openFundIssue(issue) {
-  if (!issue?.statement_id) return
+  if (!alive || !issue?.statement_id) return
   const statement = statements.value.find((s) => s.id === issue.statement_id)
   if (!statement) {
     ElMessage.warning('这条异常对应的对账单已不在当前列表里')
@@ -1644,9 +1644,11 @@ async function openFundIssue(issue) {
   }
   if (!visibleStatements.value.some((s) => s.id === statement.id)) {
     await switchToStatementPeriod(statement)
+    if (!alive) return
   }
   highlightRowId.value = issue.row_id
   await openRows(statement)
+  if (!alive) return
   // **翻到那一行所在的那一页**（2026-11-18 加了分页之后）：不然高亮的那行
   // 在别的页上，用户点了看着像「没反应」。
   //
@@ -1670,7 +1672,7 @@ function openExportDialog() {
 }
 
 async function doExportFundLine() {
-  if (exportDialog.exporting
+  if (!alive || exportDialog.exporting
     || !store.bookId
     || !exportDialog.account_subject_id) return
   const bookId = store.bookId
@@ -1692,6 +1694,7 @@ async function doExportFundLine() {
       params,
       filename,
     )
+    if (!alive) return
     const stillSame = exported
       && store.bookId === bookId
       && exportDialog.open
@@ -1699,7 +1702,7 @@ async function doExportFundLine() {
       && JSON.stringify(exportDialog.range) === rangeKey
     if (stillSame) exportDialog.open = false
   } catch {
-    ElMessage.error('导出失败')
+    if (alive) ElMessage.error('导出失败')
   } finally {
     exportDialog.exporting = false
   }
@@ -1778,7 +1781,7 @@ const manualMappingCount = computed(() => Object.keys(manualMapping).filter(
 async function loadAll() {
   const bookId = store.bookId
   const year = store.currentYear
-  if (!bookId) return
+  if (!alive || !bookId) return
   try {
     const loaded = await runAllLoad(() => Promise.all([
       api.listStatements(bookId),
@@ -1789,7 +1792,7 @@ async function loadAll() {
       api.listProfiles(bookId),
       api.listFundLineIssues(bookId),
     ]))
-    if (isAllLoadStale(loaded)
+    if (!alive || isAllLoadStale(loaded)
       || store.bookId !== bookId
       || store.currentYear !== year) return
     const [list, flat, ruleList, profileList, issueData] = loaded
@@ -1808,7 +1811,7 @@ async function loadAll() {
       if (again) current.value = again
     }
   } catch (e) {
-    if (store.bookId !== bookId || store.currentYear !== year) return
+    if (!alive || store.bookId !== bookId || store.currentYear !== year) return
     ElMessage.error(e?.response?.data?.detail || '加载失败')
   }
 }
@@ -1900,13 +1903,14 @@ const suspiciousOtherPeriods = computed(() => suspiciousOtherPeriodsOf(
 
 async function loadSuspicious() {
   const bookId = store.bookId
+  if (!alive) return
   try {
     const data = await runSuspiciousLoad(
       () => api.getSuspiciousVouchers(bookId))
-    if (isSuspiciousStale(data) || store.bookId !== bookId) return
+    if (!alive || isSuspiciousStale(data) || store.bookId !== bookId) return
     suspicious.value = data
   } catch (e) {
-    if (store.bookId !== bookId) return
+    if (!alive || store.bookId !== bookId) return
     ElMessage.error(e?.response?.data?.detail || '加载存疑凭证失败')
   }
 }
@@ -2113,7 +2117,7 @@ async function openRows(statement) {
 async function loadRows() {
   const bookId = store.bookId
   const statementId = activeStatementId.value
-  if (!bookId || !statementId) return
+  if (!alive || !bookId || !statementId) return
   // **先算清单，再拉流水**（2026-10-30 改的顺序）。
   //
   // **为什么顺序要紧**：`planVouchers` 不只是给一份清单 —— 它**重算配对并
@@ -2125,15 +2129,18 @@ async function loadRows() {
   //
   // **清单失败不许连累流水行**：它挂了就挂在这一块（见 :func:`loadPlan`）。
   await loadPlan()
+  if (!alive) return
   try {
     const data = await rowsLoad.run(() => api.listRows(bookId, statementId))
     // 过期的一趟（后一次 loadRows 已接手）或对账单已经换人：都不写。
-    if (rowsLoad.isStale(data)
+    if (!alive
+      || rowsLoad.isStale(data)
       || store.bookId !== bookId
       || activeStatementId.value !== statementId) return
     rows.value = data
   } catch (e) {
-    if (store.bookId !== bookId || activeStatementId.value !== statementId) return
+    if (!alive
+      || store.bookId !== bookId || activeStatementId.value !== statementId) return
     ElMessage.error(e?.response?.data?.detail || '加载流水失败')
   }
 }
@@ -2142,7 +2149,7 @@ async function loadRows() {
 async function loadPlan() {
   const bookId = store.bookId
   const statementId = activeStatementId.value
-  if (!bookId || !statementId) return
+  if (!alive || !bookId || !statementId) return
   if (!store.canWrite) {
     plan.value = null
     return
@@ -2150,12 +2157,14 @@ async function loadPlan() {
   try {
     const data = await planLoad.run(
       () => api.planVouchers(bookId, statementId))
-    if (planLoad.isStale(data)
+    if (!alive
+      || planLoad.isStale(data)
       || store.bookId !== bookId
       || activeStatementId.value !== statementId) return
     plan.value = data
   } catch (e) {
-    if (store.bookId !== bookId || activeStatementId.value !== statementId) return
+    if (!alive
+      || store.bookId !== bookId || activeStatementId.value !== statementId) return
     // **静默降级**：拿不到清单只是「这一页少一块」，不是「页面坏了」。
     // 真出别的错（比如 500），让它照常报出来 —— 别把真错一起吞掉。
     const status = e?.response?.status
@@ -2220,15 +2229,17 @@ async function doReparse(statement) {
 }
 
 async function doDownload(statement) {
-  if (!statement || downloadingStatementId.value !== null) return
+  if (!alive || !statement || downloadingStatementId.value !== null) return
   const bookId = store.bookId
   if (!bookId) return
   downloadingStatementId.value = statement.id
   try {
     await api.downloadOriginal(bookId, statement.id, statement.filename)
   } catch (e) {
-    const detail = e?.message || '下载失败'
-    ElMessage.error(store.bookId === bookId ? detail : `原账套下载失败：${detail}`)
+    if (alive) {
+      const detail = e?.message || '下载失败'
+      ElMessage.error(store.bookId === bookId ? detail : `原账套下载失败：${detail}`)
+    }
   } finally {
     if (downloadingStatementId.value === statement.id) {
       downloadingStatementId.value = null
@@ -2811,6 +2822,7 @@ async function rememberFormat() {
 
 onMounted(async () => {
   await loadAll()
+  if (!alive) return
   // **带着 ?tab=suspicious 进来的**（从凭证页改完回来、或刷新页面）：
   // 存疑凭证是**懒加载**的 —— 只把页签选上不会有数据，得自己拉一次。
   if (tab.value === 'suspicious') loadSuspicious()

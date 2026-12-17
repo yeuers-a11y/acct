@@ -105,9 +105,13 @@ function makeExportPage(options = {}) {
       store, exportDialog, leafCashSubjects, activeStatement,
       fundLineExportParams, downloadFile, ElMessage,
     } = deps
+    let alive = true
     ${grabFn('openExportDialog')}
     ${grabFn('doExportFundLine')}
-    return { openExportDialog, doExportFundLine }
+    return {
+      openExportDialog, doExportFundLine,
+      unmount() { alive = false },
+    }
   `)({
     ...state,
     fundLineExportParams,
@@ -131,10 +135,14 @@ function makeOriginalDownloadPage(options = {}) {
       return options.download ? options.download(...args) : Promise.resolve()
     },
   }
-  const doDownload = new Function('deps', `
+  const lifecycle = new Function('deps', `
     const { store, downloadingStatementId, api, ElMessage } = deps
+    let alive = true
     ${grabFn('doDownload')}
-    return doDownload
+    return {
+      doDownload,
+      unmount() { alive = false },
+    }
   `)({
     ...state,
     api,
@@ -142,7 +150,7 @@ function makeOriginalDownloadPage(options = {}) {
       error(message) { calls.errors.push(message) },
     },
   })
-  return { ...state, doDownload, calls }
+  return { ...state, ...lifecycle, calls }
 }
 
 let pass = 0
@@ -249,6 +257,21 @@ await test('导出失败或异常时保留弹窗，并释放导出状态', async
   assert.deepEqual(thrown.calls.errors, ['导出失败'])
 })
 
+await test('导出请求在途离页，不关闭旧弹窗也不提示', async () => {
+  const reply = deferred()
+  const page = makeExportPage({ download: () => reply.promise })
+  const running = page.doExportFundLine()
+  await waitUntil(() => page.calls.downloads.length === 1, '没有发出导出请求')
+
+  page.unmount()
+  reply.resolve(true)
+  await running
+
+  assert.equal(page.exportDialog.open, true)
+  assert.equal(page.exportDialog.exporting, false)
+  assert.equal(page.calls.errors.length, 0)
+})
+
 await test('无账套/无账户/在途时不发导出，在途不能重开弹窗', async () => {
   const page = makeExportPage()
   page.exportDialog.exporting = true
@@ -310,6 +333,20 @@ await test('原件下载当前账套失败直接提示，空目标不发请求',
   page.store.bookId = null
   await page.doDownload({ id: 5, filename: '银行.xlsx' })
   assert.equal(page.calls.downloads.length, 1)
+})
+
+await test('原件下载请求在途离页，不显示旧失败也不改旧状态', async () => {
+  const reply = deferred()
+  const page = makeOriginalDownloadPage({ download: () => reply.promise })
+  const running = page.doDownload({ id: 5, filename: '银行.xlsx' })
+  await waitUntil(() => page.calls.downloads.length === 1, '没有发出原件下载')
+
+  page.unmount()
+  reply.reject(new Error('文件已丢失'))
+  await running
+
+  assert.deepEqual(page.calls.errors, [])
+  assert.equal(page.downloadingStatementId.value, null)
 })
 
 await test('模板在导出/下载在途时禁用相关入口', () => {

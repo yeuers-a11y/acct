@@ -176,13 +176,17 @@ function makeRowsHarness() {
   const store = { bookId: 7 }
   const activeStatementId = { value: 101 }
   const rows = { value: { marker: 'current' } }
-  const loadRows = new Function('deps', `
+  const lifecycle = new Function('deps', `
     const {
       store, activeStatementId, rows, rowsLoad,
       api, ElMessage, loadPlan,
     } = deps
+    let alive = true
     ${grabFn('loadRows', SRC)}
-    return loadRows
+    return {
+      loadRows,
+      unmount() { alive = false },
+    }
   `)({
     store,
     activeStatementId,
@@ -198,8 +202,44 @@ function makeRowsHarness() {
     loadPlan: async () => {},
   })
   return {
-    store, activeStatementId, rows, loadRows, calls,
+    store, activeStatementId, rows, ...lifecycle, calls,
     resolveRows: (value) => request.resolve(value),
+  }
+}
+
+function makePlanHarness() {
+  const request = deferred()
+  const calls = { planVouchers: [] }
+  const planLoad = { run: (task) => task(), isStale: () => false }
+  const store = { bookId: 7, canWrite: true }
+  const activeStatementId = { value: 101 }
+  const plan = { value: { marker: 'current' } }
+  const lifecycle = new Function('deps', `
+    const {
+      store, activeStatementId, plan, planLoad, api, ElMessage,
+    } = deps
+    let alive = true
+    ${grabFn('loadPlan', SRC)}
+    return {
+      loadPlan,
+      unmount() { alive = false },
+    }
+  `)({
+    store,
+    activeStatementId,
+    plan,
+    planLoad,
+    api: {
+      planVouchers(...args) {
+        calls.planVouchers.push(args)
+        return request.promise
+      },
+    },
+    ElMessage: { error() {} },
+  })
+  return {
+    store, activeStatementId, plan, ...lifecycle, calls,
+    resolvePlan: (value) => request.resolve(value),
   }
 }
 
@@ -736,6 +776,30 @@ await test('流水加载期间切账套，旧流水不能覆盖新页面', async
 
   assert.equal(harness.rows.value.marker, 'new-page')
   assert.deepEqual(harness.calls.listRows[0], [7, 101])
+})
+
+await test('流水加载请求在途离页，不覆盖旧页数据', async () => {
+  const harness = makeRowsHarness()
+  const loading = harness.loadRows()
+  await waitUntil(() => harness.calls.listRows.length === 1, '没有发出流水加载')
+
+  harness.unmount()
+  harness.resolveRows({ marker: 'old-page' })
+  await loading
+
+  assert.equal(harness.rows.value.marker, 'current')
+})
+
+await test('可制证清单请求在途离页，不覆盖旧页清单', async () => {
+  const harness = makePlanHarness()
+  const loading = harness.loadPlan()
+  await waitUntil(() => harness.calls.planVouchers.length === 1, '没有发出可制证清单')
+
+  harness.unmount()
+  harness.resolvePlan({ marker: 'old-plan' })
+  await loading
+
+  assert.equal(harness.plan.value.marker, 'current')
 })
 
 console.log(`\n${fail === 0 ? 'OK' : 'FAIL'}  flow_reconciliation_context: ${pass} passed, ${fail} failed`)

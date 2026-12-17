@@ -198,6 +198,7 @@ function flowHarness() {
   const factory = new Function('deps', `
     const { activeStatementId, rows, plan, store, ElMessage, api,
             rowsLoad, planLoad } = deps
+    let alive = true
     ${grabFn('loadPlan', VIEW)}
     ${grabFn('loadRows', VIEW)}
     return { loadRows, loadPlan }`)

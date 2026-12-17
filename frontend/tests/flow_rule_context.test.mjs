@@ -80,15 +80,19 @@ function makeLoadAllHarness() {
       return requests[1].promise
     },
   }
-  const loadAll = new Function('deps', `
+  const lifecycle = new Function('deps', `
     const {
       store, statements, sharedStatements, subjects,
       allRules, profiles, fundIssues, current,
       api, subjectApi, runAllLoad, isAllLoadStale, ElMessage,
       applyRuleFilter,
     } = deps
+    let alive = true
     ${grabFn('loadAll', SRC)}
-    return loadAll
+    return {
+      loadAll,
+      unmount() { alive = false },
+    }
   `)({
     ...state,
     api,
@@ -99,7 +103,7 @@ function makeLoadAllHarness() {
     applyRuleFilter() {},
   })
   return {
-    loadAll, ...state, calls,
+    ...state, ...lifecycle, calls,
     resolve: (index, value) => requests[index].resolve(value),
     reject: (index, error) => requests[index].reject(error),
   }
@@ -254,6 +258,28 @@ await test('旧账套整页加载失败，不给新页面补红字', async () =>
   harness.reject(0, new Error('旧账套超时'))
   await loading
 
+  assert.equal(harness.calls.errors.length, 0)
+})
+
+await test('整页加载在途离页，不写旧数据也不提示', async () => {
+  const harness = makeLoadAllHarness()
+  const loading = harness.loadAll()
+  await waitUntil(
+    () => harness.calls.statements.length === 1,
+    '没有发出整页加载',
+  )
+
+  harness.unmount()
+  harness.resolve(0, [{ id: 1, source: 'BANK' }])
+  harness.resolve(1, [{ id: 2 }])
+  harness.resolve(2, [])
+  harness.resolve(3, [])
+  harness.resolve(4, { accounts: [], total: 0, broken_total: 0 })
+  await loading
+
+  assert.deepEqual(harness.statements.value, { marker: 'current-statements' })
+  assert.deepEqual(harness.subjects.value, { marker: 'current-subjects' })
+  assert.deepEqual(harness.fundIssues.value, { marker: 'current-issues' })
   assert.equal(harness.calls.errors.length, 0)
 })
 

@@ -151,13 +151,17 @@ function makeSuspiciousPage(handler) {
       return handler(bookId)
     },
   }
-  const loadSuspicious = new Function('deps', `
+  const lifecycle = new Function('deps', `
     const {
       store, suspicious, api, runSuspiciousLoad, isSuspiciousStale,
       ElMessage,
     } = deps
+    let alive = true
     ${grabFn('loadSuspicious')}
-    return loadSuspicious
+    return {
+      loadSuspicious,
+      unmount() { alive = false },
+    }
   `)({
     ...state,
     api,
@@ -168,7 +172,7 @@ function makeSuspiciousPage(handler) {
     },
   })
   return {
-    ...state, api, loadSuspicious, requests, errors,
+    ...state, api, ...lifecycle, requests, errors,
   }
 }
 
@@ -443,6 +447,20 @@ await test('存疑清单当前账套失败仍报错并释放加载态', async ()
   await running
 
   assert.deepEqual(page.errors, ['加载存疑凭证失败-detail'])
+  assert.equal(page.loadingSuspicious.value, false)
+})
+
+await test('存疑清单请求在途离页，不回填旧页也不提示', async () => {
+  const reply = deferred()
+  const page = makeSuspiciousPage(() => reply.promise)
+  const running = page.loadSuspicious()
+
+  page.unmount()
+  reply.resolve({ groups: ['离页后返回'] })
+  await running
+
+  assert.deepEqual(page.suspicious.value.groups, ['原存疑凭证'])
+  assert.deepEqual(page.errors, [])
   assert.equal(page.loadingSuspicious.value, false)
 })
 
