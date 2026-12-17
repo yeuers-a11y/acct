@@ -10,6 +10,7 @@ import { isWritableRole } from '@/utils/roles'
 /** 已经装过「切账套」守卫的 store 实例（一个 store 只装一次）。 */
 const bookWatchInstalled = new WeakSet()
 const bootstrapPromises = new WeakMap()
+const bootstrapEpoch = new WeakMap()
 const periodLoadSeq = new WeakMap()
 const booksLoadSeq = new WeakMap()
 const bookGroupLoadSeq = new WeakMap()
@@ -22,6 +23,7 @@ function nextAuthFlowSeq(store) {
   const seq = (authFlowSeq.get(store) || 0) + 1
   authFlowSeq.set(store, seq)
   mfaResendInFlight.delete(store)
+  invalidateBootstrap(store)
   return seq
 }
 
@@ -31,6 +33,15 @@ function isLatestAuthFlow(store, seq) {
 
 function isCurrentMfaFlow(store, seq, challenge) {
   return isLatestAuthFlow(store, seq) && store.mfa === challenge
+}
+
+function invalidateBootstrap(store) {
+  bootstrapPromises.delete(store)
+  bootstrapEpoch.set(store, (bootstrapEpoch.get(store) || 0) + 1)
+}
+
+function isCurrentBootstrap(store, token, epoch) {
+  return store.token === token && (bootstrapEpoch.get(store) || 0) === epoch
 }
 
 function nextPeriodLoadSeq(store) {
@@ -501,6 +512,7 @@ const useSessionStoreBase = defineStore('session', {
      */
     applyToken(data) {
       if (!data?.access_token) return
+      invalidateBootstrap(this)
       if (data.user?.id != null && this.user?.id != null
           && String(data.user.id) !== String(this.user.id)) {
         queryCache.clear()
@@ -830,17 +842,21 @@ const useSessionStoreBase = defineStore('session', {
      * 这里只负责在后台把权威结果写回；同一个 store 的并发调用共享 promise。
      */
     async bootstrap({ force = false } = {}) {
-      if (!this.token) return null
+      const token = this.token
+      if (!token) return null
       const previous = bootstrapPromises.get(this)
-      if (previous && !force) return previous
-      if (previous && force) return previous
+      if (previous && previous.token === token) return previous.promise
 
+      const epoch = bootstrapEpoch.get(this) || 0
       this.contextStatus = this.books.length ? 'refreshing' : 'loading'
-      const promise = (async () => {
+      let promise
+      promise = (async () => {
         try {
           const data = await authApi.bootstrap(this.bookId, this.periodId)
+          if (!isCurrentBootstrap(this, token, epoch)) return null
           if (!data || !Array.isArray(data.books) || !Array.isArray(data.periods)) {
             await this.loadBooks()
+            if (!isCurrentBootstrap(this, token, epoch)) return null
             this.contextStatus = 'ready'
             return { books: this.books, periods: this.periods, user: this.user }
           }
@@ -850,17 +866,22 @@ const useSessionStoreBase = defineStore('session', {
           // 前后端短暂不同步时沿用旧的两个接口，避免新前端阻断登录。
           const status = error?.response?.status
           if (status === 404 || status === 405) {
+            if (!isCurrentBootstrap(this, token, epoch)) return null
             await this.loadBooks()
+            if (!isCurrentBootstrap(this, token, epoch)) return null
             this.contextStatus = 'ready'
             return { books: this.books, periods: this.periods, user: this.user }
           }
+          if (!isCurrentBootstrap(this, token, epoch)) return null
           this.contextStatus = this.books.length ? 'snapshot-error' : 'error'
           throw error
         } finally {
-          bootstrapPromises.delete(this)
+          if (bootstrapPromises.get(this)?.promise === promise) {
+            bootstrapPromises.delete(this)
+          }
         }
       })()
-      bootstrapPromises.set(this, promise)
+      bootstrapPromises.set(this, { token, epoch, promise })
       return promise
     },
 
