@@ -633,3 +633,12 @@ def test_MCP令牌管理入口的越界编号返回422(client, auth):
         if r.status_code != 422:
             failures.append(f"{r.status_code}: {r.text}")
     assert not failures, "越界 MCP 令牌编号没有在请求层被拒：" + "；".join(failures)
+
+
+def test_签发MCP令牌时越界用户编号返回422(client, auth):
+    r = client.post(
+        "/api/system/mcp-tokens",
+        headers=auth,
+        json={"name": "越界用户", "user_id": 2147483648},
+    )
+    assert r.status_code == 422, f"返回 {r.status_code}：{r.text}"

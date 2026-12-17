@@ -61,7 +61,7 @@ class IssueIn(BaseModel):
     """签发令牌。"""
 
     name: str = Field(min_length=1, max_length=64)
-    user_id: int
+    user_id: DbId
 
     @field_validator("name")
     @classmethod
