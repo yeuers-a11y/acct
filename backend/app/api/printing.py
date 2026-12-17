@@ -27,7 +27,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
 from app.accounting.util import constraint_name
-from app.api.schemas import DbId
+from app.api.schemas import DbId, DbInt
 from app.api.vouchers import _book_subjects, _serialize
 from app.core.business_time import business_today
 from app.core.db import begin_repeatable_read, get_db
@@ -1594,8 +1594,8 @@ def _print_order_arg(raw: Optional[str]) -> str:
 
 
 @router.get("/vouchers.html")
-def print_vouchers(book_id: int, period_id: Optional[int] = None,
-                   template_id: Optional[int] = None, status: Optional[str] = None,
+def print_vouchers(book_id: int, period_id: Optional[DbInt] = None,
+                   template_id: Optional[DbInt] = None, status: Optional[str] = None,
                    voucher_ids: Optional[str] = None,
                    period_ids: Optional[str] = None,
                    orientation: Optional[str] = None,
@@ -1663,9 +1663,9 @@ def print_vouchers(book_id: int, period_id: Optional[int] = None,
 
 
 @router.get("/balance.html")
-def print_balance(book_id: int, period_id: Optional[int] = None,
-                  from_period_id: Optional[int] = None,
-                  template_id: Optional[int] = None, include_unposted: bool = Query(True),
+def print_balance(book_id: int, period_id: Optional[DbInt] = None,
+                  from_period_id: Optional[DbInt] = None,
+                  template_id: Optional[DbInt] = None, include_unposted: bool = Query(True),
                   subject_scope: str = Query("all"),
                   orientation: Optional[str] = None,
                   book: Book = Depends(get_my_book), db: Session = Depends(get_db),
@@ -1693,10 +1693,10 @@ def _print_date_arg(raw: Optional[str]) -> Optional[str]:
 
 
 @router.get("/general-ledger.html")
-def print_general(book_id: int, period_id: Optional[int] = None,
-                  from_period_id: Optional[int] = None, template_id: Optional[int] = None,
+def print_general(book_id: int, period_id: Optional[DbInt] = None,
+                  from_period_id: Optional[DbInt] = None, template_id: Optional[DbInt] = None,
                   include_unposted: bool = Query(True),
-                  subject_id: Optional[int] = None,
+                  subject_id: Optional[DbInt] = None,
                   print_date: Optional[str] = None,
                   skip_empty: bool = Query(True),
                   orientation: Optional[str] = None,
@@ -1725,10 +1725,10 @@ def print_general(book_id: int, period_id: Optional[int] = None,
 
 
 @router.get("/detail-ledger.html")
-def print_detail(book_id: int, subject_id: Optional[int] = None,
-                 period_id: Optional[int] = None,
-                 from_period_id: Optional[int] = None, template_id: Optional[int] = None,
-                 from_subject_id: Optional[int] = None, to_subject_id: Optional[int] = None,
+def print_detail(book_id: int, subject_id: Optional[DbInt] = None,
+                 period_id: Optional[DbInt] = None,
+                 from_period_id: Optional[DbInt] = None, template_id: Optional[DbInt] = None,
+                 from_subject_id: Optional[DbInt] = None, to_subject_id: Optional[DbInt] = None,
                  include_unposted: bool = Query(True),
                  print_date: Optional[str] = None,
                  skip_empty: bool = Query(True),
@@ -1752,8 +1752,8 @@ def print_detail(book_id: int, subject_id: Optional[int] = None,
 
 
 @router.get("/report.html")
-def print_report(book_id: int, template_id: int, period_id: int,
-                 print_template_id: Optional[int] = None,
+def print_report(book_id: int, template_id: DbInt, period_id: DbInt,
+                 print_template_id: Optional[DbInt] = None,
                  orientation: Optional[str] = None,
                  include_unposted: bool = Query(True),
                  book: Book = Depends(get_my_book), db: Session = Depends(get_db),
@@ -1864,7 +1864,7 @@ def _xlsx(fn):
 
 @router.get("/vouchers.xlsx")
 @_xlsx
-def export_vouchers(book_id: int, period_id: Optional[int] = None, book: Book = Depends(get_my_book),
+def export_vouchers(book_id: int, period_id: Optional[DbInt] = None, book: Book = Depends(get_my_book),
                     db: Session = Depends(get_db), status: Optional[str] = None):
     from app.accounting.vouchers import (query_vouchers_for_output,
                                           voucher_output_counts)
@@ -1886,8 +1886,8 @@ def export_vouchers(book_id: int, period_id: Optional[int] = None, book: Book = 
 
 @router.get("/balance.xlsx")
 @_xlsx
-def export_balance(book_id: int, period_id: Optional[int] = None,
-                   from_period_id: Optional[int] = None,
+def export_balance(book_id: int, period_id: Optional[DbInt] = None,
+                   from_period_id: Optional[DbInt] = None,
                    book: Book = Depends(get_my_book),
                    db: Session = Depends(get_db), include_unposted: bool = Query(True),
                    subject_scope: str = Query("all")):
@@ -1926,9 +1926,9 @@ def export_balance(book_id: int, period_id: Optional[int] = None,
 
 @router.get("/general-ledger.xlsx")
 @_xlsx
-def export_general(book_id: int, period_id: Optional[int] = None,
-                   from_period_id: Optional[int] = None,
-                   subject_id: Optional[int] = None,
+def export_general(book_id: int, period_id: Optional[DbInt] = None,
+                   from_period_id: Optional[DbInt] = None,
+                   subject_id: Optional[DbInt] = None,
                    print_date: Optional[str] = None,
                    skip_empty: bool = Query(True),
                    book: Book = Depends(get_my_book), db: Session = Depends(get_db),
@@ -2001,7 +2001,7 @@ def export_general(book_id: int, period_id: Optional[int] = None,
 
 @router.get("/report.xlsx")
 @_xlsx
-def export_report(book_id: int, template_id: int, period_id: int,
+def export_report(book_id: int, template_id: DbInt, period_id: DbInt,
                   include_unposted: bool = Query(True),
                   book: Book = Depends(get_my_book),
                   db: Session = Depends(get_db)):
@@ -2027,11 +2027,11 @@ def export_report(book_id: int, template_id: int, period_id: int,
 
 @router.get("/detail-ledger.xlsx")
 @_xlsx
-def export_detail_ledger(book_id: int, subject_id: Optional[int] = None,
-                         period_id: Optional[int] = None,
-                         from_period_id: Optional[int] = None,
-                         from_subject_id: Optional[int] = None,
-                         to_subject_id: Optional[int] = None,
+def export_detail_ledger(book_id: int, subject_id: Optional[DbInt] = None,
+                         period_id: Optional[DbInt] = None,
+                         from_period_id: Optional[DbInt] = None,
+                         from_subject_id: Optional[DbInt] = None,
+                         to_subject_id: Optional[DbInt] = None,
                          include_unposted: bool = Query(True),
                          print_date: Optional[str] = None,
                          skip_empty: bool = Query(True),

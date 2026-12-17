@@ -232,6 +232,31 @@ def test_打印模板接口的越界模板编号返回422(client, auth, book):
     assert not failures, "越界打印模板编号没有在请求层被拒：" + "；".join(failures)
 
 
+def test_打印导出接口的越界查询编号返回422(client, auth, book, periods):
+    period_id = periods[1].id
+    requests = (
+        lambda: client.get(
+            f"/api/books/{book.id}/print/vouchers.html",
+            headers=auth, params={"period_id": 2_147_483_648}),
+        lambda: client.get(
+            f"/api/books/{book.id}/print/general-ledger.html",
+            headers=auth, params={"subject_id": 2_147_483_648}),
+        lambda: client.get(
+            f"/api/books/{book.id}/print/report.html",
+            headers=auth,
+            params={"template_id": 2_147_483_648, "period_id": period_id}),
+        lambda: client.get(
+            f"/api/books/{book.id}/print/vouchers.xlsx",
+            headers=auth, params={"period_id": 2_147_483_648}),
+    )
+    failures = []
+    for call in requests:
+        r = call()
+        if r.status_code != 422:
+            failures.append(f"{r.status_code}: {r.text}")
+    assert not failures, "越界打印导出查询编号没有在请求层被拒：" + "；".join(failures)
+
+
 def test_发票检索的超大页码返回422(client, auth, book):
     r = client.get(
         f"/api/books/{book.id}/invoices/search",
