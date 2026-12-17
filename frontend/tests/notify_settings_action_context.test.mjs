@@ -46,7 +46,7 @@ function deferred() {
 
 function makeHarness(handlers = {}) {
   const calls = {
-    saves: [], tests: 0, confirms: 0, successes: [], errors: [],
+    loads: 0, saves: [], tests: 0, confirms: 0, successes: [], errors: [],
   }
   const state = {
     saving: { value: false },
@@ -70,6 +70,10 @@ function makeHarness(handlers = {}) {
       },
     },
     api: {
+      getNotifyConfig() {
+        calls.loads += 1
+        return (handlers.load || (async () => ({ ...state.form })))()
+      },
       saveNotifyConfig(payload) {
         calls.saves.push(payload)
         return (handlers.save || (async () => ({ ...state.form, ...payload })))(payload)
@@ -86,8 +90,8 @@ function makeHarness(handlers = {}) {
       saving, testing, actionBusy, passwordInput, form, ElMessage, ElMessageBox,
       api, errorText,
     } = deps
-    ${['persistConfig', 'save', 'clearPassword', 'sendTest'].map(grabFn).join('\n')}
-    return { persistConfig, save, clearPassword, sendTest }
+    ${['load', 'persistConfig', 'save', 'clearPassword', 'sendTest'].map(grabFn).join('\n')}
+    return { load, persistConfig, save, clearPassword, sendTest }
   `)(state)
   return { ...state, calls, functions }
 }
@@ -106,6 +110,32 @@ async function test(name, fn) {
 }
 
 console.log('== 通知配置写操作 ==')
+
+await test('首次读取持有入口锁，在途时不能保存、测试或清除；失败也会释放', async () => {
+  const reply = deferred()
+  const page = makeHarness({ load: () => reply.promise })
+  const reading = page.functions.load()
+  assert.equal(page.actionBusy.value, true)
+  assert.equal(await page.functions.save(), false)
+  await page.functions.sendTest()
+  await page.functions.clearPassword()
+  assert.equal(await page.functions.load(), false)
+  assert.equal(page.calls.loads, 1)
+  assert.equal(page.calls.saves.length, 0)
+  assert.equal(page.calls.tests, 0)
+  assert.equal(page.calls.confirms, 0)
+
+  reply.resolve({ ...page.form, host: 'smtp.loaded.example.com' })
+  assert.equal(await reading, true)
+  assert.equal(page.form.host, 'smtp.loaded.example.com')
+  assert.equal(page.actionBusy.value, false)
+
+  const failed = makeHarness({
+    load: async () => { throw new Error('读取失败') },
+  })
+  assert.equal(await failed.functions.load(), false)
+  assert.equal(failed.actionBusy.value, false)
+})
 
 await test('保存连点只提交一次，请求内容固定且成功后清掉口令', async () => {
   const reply = deferred()

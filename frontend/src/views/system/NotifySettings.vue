@@ -159,7 +159,16 @@ const securityMode = computed({
 })
 
 async function load() {
-  Object.assign(form, await api.getNotifyConfig())
+  if (actionBusy.value) return false
+  actionBusy.value = true
+  try {
+    Object.assign(form, await api.getNotifyConfig())
+    return true
+  } catch {
+    return false
+  } finally {
+    actionBusy.value = false
+  }
 }
 
 async function persistConfig() {

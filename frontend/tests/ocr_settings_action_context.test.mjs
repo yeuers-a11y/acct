@@ -45,7 +45,7 @@ function deferred() {
 }
 
 function makeHarness(handlers = {}) {
-  const calls = { saves: [], confirms: 0, successes: [], errors: [] }
+  const calls = { loads: 0, saves: [], confirms: 0, successes: [], errors: [] }
   const state = {
     saving: { value: false },
     actionBusy: { value: false },
@@ -66,6 +66,10 @@ function makeHarness(handlers = {}) {
       },
     },
     api: {
+      getOcrConfig() {
+        calls.loads += 1
+        return (handlers.load || (async () => ({ ...state.form })))()
+      },
       saveOcrConfig(payload) {
         calls.saves.push(payload)
         return (handlers.save || (async () => ({ ...state.form, ...payload })))(payload)
@@ -74,8 +78,8 @@ function makeHarness(handlers = {}) {
   }
   const functions = new Function('deps', `
     const { saving, actionBusy, tokenInput, form, ElMessage, ElMessageBox, api } = deps
-    ${['persistConfig', 'save', 'clearToken'].map(grabFn).join('\n')}
-    return { persistConfig, save, clearToken }
+    ${['load', 'persistConfig', 'save', 'clearToken'].map(grabFn).join('\n')}
+    return { load, persistConfig, save, clearToken }
   `)(state)
   return { ...state, calls, functions }
 }
@@ -94,6 +98,30 @@ async function test(name, fn) {
 }
 
 console.log('== 外部服务配置写操作 ==')
+
+await test('首次读取持有入口锁，在途时不能保存或清除；失败也会释放', async () => {
+  const reply = deferred()
+  const page = makeHarness({ load: () => reply.promise })
+  const reading = page.functions.load()
+  assert.equal(page.actionBusy.value, true)
+  assert.equal(await page.functions.save(), false)
+  await page.functions.clearToken()
+  assert.equal(await page.functions.load(), false)
+  assert.equal(page.calls.loads, 1)
+  assert.equal(page.calls.saves.length, 0)
+  assert.equal(page.calls.confirms, 0)
+
+  reply.resolve({ ...page.form, api_url: 'https://loaded.example.com' })
+  assert.equal(await reading, true)
+  assert.equal(page.form.api_url, 'https://loaded.example.com')
+  assert.equal(page.actionBusy.value, false)
+
+  const failed = makeHarness({
+    load: async () => { throw new Error('读取失败') },
+  })
+  assert.equal(await failed.functions.load(), false)
+  assert.equal(failed.actionBusy.value, false)
+})
 
 await test('保存连点只提交一次，固定表单与令牌并正确映射模型字段', async () => {
   const reply = deferred()

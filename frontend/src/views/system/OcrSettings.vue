@@ -83,7 +83,16 @@ const form = reactive({
 })
 
 async function load() {
-  Object.assign(form, await api.getOcrConfig())
+  if (actionBusy.value) return false
+  actionBusy.value = true
+  try {
+    Object.assign(form, await api.getOcrConfig())
+    return true
+  } catch {
+    return false
+  } finally {
+    actionBusy.value = false
+  }
 }
 
 async function persistConfig() {
